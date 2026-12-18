@@ -1,0 +1,127 @@
+src/Export.antt: note: this answer rests on 3 native extension(s) enabled (--allow-native-ext, or the project file) (`antt report` has more, under `trust`)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.00s
+   Compiling simd-bridge v0.1.0 (/workspace/simd-bridge)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s
+     Running unittests src/lib.rs (target/debug/build/simd-bridge/eb99c6b3b1c7b54a/out/simd_bridge-eb99c6b3b1c7b54a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/contract.rs (target/debug/build/simd-bridge/17a33acd7b304089/out/contract-17a33acd7b304089)
+
+running 4 tests
+test upstream_eleven ... ok
+test selection ... ok
+test mismatch_is_rejected_before_first_store ... ok
+test differential ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/guard.rs (target/debug/build/simd-bridge/1a51ac4ccc5d42c1/out/guard-1a51ac4ccc5d42c1)
+
+running 1 test
+test avx2_respects_both_slice_boundaries ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests simd_bridge
+
+running 1 test
+test src/lib.rs - add_scaled (line 85) ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+   Compiling simd-bridge v0.1.0 (/workspace/simd-bridge)
+    Finished `release` profile [optimized] target(s) in 0.26s
+     Running unittests src/lib.rs (target/release/build/simd-bridge/fea32df33dca611a/out/simd_bridge-fea32df33dca611a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/contract.rs (target/release/build/simd-bridge/23568f96dad7901a/out/contract-23568f96dad7901a)
+
+running 4 tests
+test upstream_eleven ... ok
+test selection ... ok
+test mismatch_is_rejected_before_first_store ... ok
+test differential ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/guard.rs (target/release/build/simd-bridge/e7734b0fde67c4de/out/guard-e7734b0fde67c4de)
+
+running 1 test
+test avx2_respects_both_slice_boundaries ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests simd_bridge
+
+running 1 test
+test src/lib.rs - add_scaled (line 85) ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+   Compiling simd-bridge v0.1.0 (/workspace/simd-bridge)
+    Finished `release` profile [optimized] target(s) in 0.13s
+     Running unittests src/lib.rs (target/portable/release/build/simd-bridge/d552375441c3c4c6/out/simd_bridge-d552375441c3c4c6)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/contract.rs (target/portable/release/build/simd-bridge/ec66e345af1318c0/out/contract-ec66e345af1318c0)
+
+running 4 tests
+test upstream_eleven ... ok
+test selection ... ok
+test mismatch_is_rejected_before_first_store ... ok
+test differential ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/guard.rs (target/portable/release/build/simd-bridge/6409a2bb0aff3f6e/out/guard-6409a2bb0aff3f6e)
+
+running 1 test
+test avx2_respects_both_slice_boundaries ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests simd_bridge
+
+running 1 test
+test src/lib.rs - add_scaled (line 85) ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized] target(s) in 0.00s
+test_no_symbol_even_if_bytes_exist (__main__.KernelTests.test_no_symbol_even_if_bytes_exist) ... ok
+test_non_executable_or_writable_mapping (__main__.KernelTests.test_non_executable_or_writable_mapping) ... ok
+test_one_bit_per_byte (__main__.KernelTests.test_one_bit_per_byte) ... ok
+test_text_relocations (__main__.KernelTests.test_text_relocations) ... ok
+test_truncated (__main__.KernelTests.test_truncated) ... ok
+test_wrong_machine (__main__.KernelTests.test_wrong_machine) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.029s
+
+OK
+{
+  "file": "bench",
+  "elf_sha256": "c9bdf2e2d66dc6d3d1d02e7d15eb9acd3f591b2740c92c03f0ba639341161aea",
+  "symbol": "simd_bridge_add_scaled_avx2_v1",
+  "offset": 99936,
+  "bytes": 86,
+  "kernel_sha256": "ead5ab088b82b378589190a69e52c63cb824b56f80e95d44de092bb27c228fcc",
+  "identity": "matched",
+  "antt": "checked assembly contract and encoding",
+  "checker_sha256": "85954e1a954223e752cb3ce480dbc843271117d3a28d03389b6043a298c27cea",
+  "core_sha256": "a8e54190a39e834d69f1b0c4dffd2b7f88aa2a84fd1fef873da2c77768770990",
+  "rattle_commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+}
+-- content hash of the statement of "Rattle.Bridge.bridge": fa2e8925b11a5b5ba6e6f1332272e3be5869105e40ca5923cf551e63117de195; 0 level parameters
+-- it rests on 1915 other items; items that took an answer from native code: 524; axioms: none
+passed
+src/Bridge.antt:19:12: TypeMismatch: in `encoding`: computed as far as they go, the two types differ only where one has `1` (expected) and the other has `0` (found)

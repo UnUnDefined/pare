@@ -1,0 +1,11 @@
+src/assembly/specs/AddScaled.antt: 5 declaration(s) admitted, 0 rejected, 0 with holes
+src/assembly/specs/Lib.antt: 3 declaration(s) admitted, 0 rejected, 0 with holes
+src/Proof.antt: 8 declaration(s) admitted, 0 rejected, 0 with holes
+src/Bridge.antt:19:12: TypeMismatch: in `encoding`: computed as far as they go, the two types differ only where one has `1` (expected) and the other has `0` (found)
+  expected type `assemble false in_avx2.code ≡ some linked_bytes`, but this has type `assemble false in_avx2.code ≡ assemble false in_avx2.code`
+src/Bridge.antt:43:5: DependsOnUnadmitted: 1 declaration that depends on `encoding`, which was rejected, was not checked: bridge
+src/Bridge.antt: 3 declaration(s) admitted, 2 rejected, 0 with holes
+src/Lib.antt: 0 declaration(s) admitted, 0 rejected, 0 with holes
+src/assembly/Lib.antt: 0 declaration(s) admitted, 0 rejected, 0 with holes
+antt-project.json: library `Rattle`: 6 module(s) (1 with errors), 19 declaration(s) admitted, 2 not, with 72 module(s) of its dependencies (72 elaborated); native code enabled (nat, char, string: "native-extensions" in the project file): it answered in the checks of 944 kernel item(s) of this library or of what it reaches
+antt-project.json: 1 library checked together: 6 module(s), 1 with errors, 19 declaration(s) admitted, 2 not, in 2.16 s

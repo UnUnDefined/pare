@@ -1,0 +1,11 @@
+SIMD Bridge includes an adaptation of the Rattle AVX2 add_scaled example.
+
+Rattle
+Copyright 2026 Anthropic PBC
+
+This product includes software developed at Anthropic PBC.
+
+Source: https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/assembly
+The instruction list was converted into annotated x86-64 bytes for Rust.
+The original proof and encoder are read from a separate upstream checkout.
+This independent research prototype has no affiliation with Anthropic.

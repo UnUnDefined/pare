@@ -1,0 +1,11 @@
+-- Evaluate this definition with antt nf. No reference to the Rust artifact.
+-- Keep some, [] and cons in scope so nf prints unqualified constructors.
+from Prim.Native.Nat use ℕ
+from Rattle.assembly.specs use in_avx2
+from RattleAssembly.Encoding use assemble
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+
+pub octets : Option (List ℕ)
+octets = assemble false in_avx2.code
