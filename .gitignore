@@ -5,3 +5,4 @@ __pycache__/
 
 /tools/discover/target/
 /examples/discovery/target/
+/examples/synthesis/target/

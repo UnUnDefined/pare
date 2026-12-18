@@ -35,7 +35,7 @@ def arguments(parser):
     group.add_argument(
         "--tune",
         action="store_true",
-        help="benchmark the built-in operation for matches",
+        help="benchmark synthesized kernels or the built-in operation for matches",
     )
     source = group.add_mutually_exclusive_group()
     source.add_argument(
@@ -216,12 +216,16 @@ def attach(report, records):
         loop["llvm"] = status
 
 
-def annotate(report):
+def annotate(report, synthesis=False):
     # These are review priorities. Neither syntax nor an LLVM remark is a
     # performance measurement or an equivalence check.
     for loop in report["loops"]:
         candidate = loop["candidate"]
-        if candidate:
+        if synthesis and loop["ir"]:
+            loop["review"] = (
+                "verify the normalized expression against the source contract"
+            )
+        elif candidate:
             loop["review"] = "benchmark add_scaled, then verify the source contract"
             if (
                 Path(report["root"]) / loop["file"] == ROOT / "src/lib.rs"
@@ -306,12 +310,23 @@ def display(report, limit):
         print(
             f"{loc}  {row['function'] or '<item>'}  {row['kind']}  LLVM {row['llvm']}"
         )
-        print(f"  {row['review']}")
+        if "synthesis" in report:
+            print(
+                f"  {row.get('synthesis_status') or row.get('unsupported') or 'not selected'}"
+            )
+            if row.get("synthesis_call"):
+                print("  Review only: " + row["synthesis_call"])
+        else:
+            print(f"  {row['review']}")
         if row["features"]:
             print("  " + ", ".join(row["features"]))
         for note in row["remarks"]:
             print("  " + note["message"])
-        if row["candidate"] and "example_call" in row["candidate"]:
+        if (
+            "synthesis" not in report
+            and row["candidate"]
+            and "example_call" in row["candidate"]
+        ):
             print("  Review only: " + row["candidate"]["example_call"])
     if limit and len(rows) > limit:
         print(f"{len(rows) - limit} more sites. Pass --limit 0 or --json for all.")
@@ -319,11 +334,13 @@ def display(report, limit):
         print("{file}: {error}".format(**error), file=sys.stderr)
     if report.get("output"):
         print(f"Report: {report['output']}/discovery.json")
+    if report.get("synthesis"):
+        print(report["synthesis"]["message"])
     if report.get("tuning"):
         print(report["tuning"]["message"])
 
 
-def discover(args, tuner):
+def discover(args, tuner, synthesizer=None):
     if args.limit < 0:
         raise ValueError("--limit must be nonnegative")
     if args.package and not args.llvm:
@@ -339,18 +356,23 @@ def discover(args, tuner):
     report = parse(root, files)
     report["evidence"] = str(args.remarks) if args.remarks else args.llvm
     attach(report, records)
-    annotate(report)
+    annotate(report, synthesis=bool(synthesizer))
     out = None
     if args.out:
         out = args.out.resolve()
         out.mkdir(parents=True, exist_ok=False)
-    elif args.tune:
+    elif args.tune or synthesizer:
         (ROOT / "target").mkdir(exist_ok=True)
         out = Path(tempfile.mkdtemp(prefix="discovery-", dir=ROOT / "target"))
     if out:
         report["output"] = str(out)
     status = 1 if report["errors"] else 0
-    if args.tune:
+    if synthesizer:
+        if not report["errors"]:
+            status = synthesizer(args, report, out)
+        else:
+            report["synthesis"] = {"message": "Scan incomplete. Synthesis skipped."}
+    elif args.tune:
         if report["errors"] or not report["candidates"]:
             status = 1
             report["tuning"] = {

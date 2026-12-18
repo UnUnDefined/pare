@@ -177,7 +177,7 @@ def passes(score, pairs, minimum):
     return ratio >= minimum and wins * 6 >= pairs * 5
 
 
-def measure(elf, requests, stage, pairs, micros, out):
+def measure(elf, requests, stage, pairs, micros, out, *, argv=()):
     # Each phase runs in a new process. Rotate through different operand values.
     seed = {"train": 1, "confirm": 5, "validate": 9, "holdout": 14}[stage]
     lines = [
@@ -193,7 +193,7 @@ def measure(elf, requests, stage, pairs, micros, out):
             flush=True,
         )
         subprocess.run(
-            [elf], input="\n".join(lines), text=True, stdout=dest, check=True
+            [elf, *argv], input="\n".join(lines), text=True, stdout=dest, check=True
         )
     return read_scores(path, requests, pairs)
 
@@ -429,10 +429,14 @@ def main():
     parser.add_argument(
         "--require-all",
         action="store_true",
-        help="exit 2 unless both modes win every requested case",
+        help="exit 2 unless every case wins (dispatch for synthesis, both modes for the built-in operation)",
     )
     discovery.arguments(parser)
+    import synthesize
+
+    synthesize.arguments(parser)
     args = parser.parse_args()
+    synthesize.validate_options(parser, args)
     if not args.discover and (
         args.llvm
         or args.remarks
@@ -445,6 +449,7 @@ def main():
     if (
         args.discover
         and not args.tune
+        and not args.synthesize
         and (
             args.experimental
             or args.quick
@@ -458,7 +463,9 @@ def main():
         parser.error("pass --tune to use benchmark options during discovery")
     try:
         if args.discover:
-            return discovery.discover(args, run)
+            return discovery.discover(
+                args, run, synthesize.run if args.synthesize else None
+            )
         return run(args)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"Optimization stopped: {exc}", file=sys.stderr)

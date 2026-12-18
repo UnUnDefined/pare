@@ -6,7 +6,7 @@
 
 ## Scope
 
-The first experiment imports an existing Rattle `asm fn` with a public proof. LLVM already vectorizes the corresponding Rust loop, making it a demanding control. The second experiment derives four more bodies and proofs, then auto-tunes the choice for an explicit workload. Opt-in Rust intrinsics and const-generic versions extend the search outside the proof boundary. The implementation depends on AnTT for formal checks and avoids the full Rattle bootstrap. The scanner discovers loops in general Rust projects and recognizes a subset of source forms for this one operation. General translation validation and source rewriting remain future work.
+The first experiment imports an existing Rattle `asm fn` with a public proof. LLVM already vectorizes the corresponding Rust loop, making it a demanding control. The second experiment derives four more bodies and proofs, then auto-tunes the choice for an explicit workload. Opt-in Rust intrinsics and const-generic versions extend the search outside the proof boundary. The implementation depends on AnTT for formal checks and avoids the full Rattle bootstrap. A third experiment discovers loops across Rust projects and synthesizes new SIMD kernels, contracts and tests for a bounded family of unsigned integer transforms. General translation validation and source rewriting remain future work.
 
 The source of record is [Anthropic's assembly example](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/assembly). The proof checker uses that Git revision. Input files and the checker must come from a trusted checkout.
 
@@ -94,13 +94,45 @@ Assign a remark to the innermost unambiguous containing loop using the source pa
 
 Put matches for the existing contract first. Within each group, order misses, mixed results, analysis, unknowns and vectorized sites, then prefer arithmetic and break ties by location. This order helps review. Profiling is required to establish runtime importance.
 
-### Optimizer handoff
+### Built-in optimizer handoff
 
 The [matcher](tools/discover/src/pattern.rs) recognizes a whole function with one `&mut [u32]`, one `&[u32]` and a `u32` scale, an unconditional length assertion and one of three loop forms. It accepts a zero-based full range, a unit-step zero-based `while` with a length bound, or zipped mutable destination and immutable source iterators. The body must use explicit wrapping addition and multiplication with corresponding indices or paired values. Changed offsets, ordinary or saturating arithmetic, side effects and missing length guards are outside this matcher.
 
 Every match is provisional. For example, module imports can change the meaning of a name or assertion macro. The scanner neither resolves those names nor verifies the original function, even if both AnTT checkers pass. It never rewrites callers. A full scan with at least one match allows `--tune` to run the existing benchmark once against the reference using the specified workload. No target code enters the timing worker. Look for `discovery.json` at the output root and the normal policy and measurements under `tuning/`. A plain scan with no matches succeeds. A requested tuning run with no matches exits 1. The strict benchmark gate continues to use exit 2.
 
-## Automatic kernel selection
+## Automatic SIMD synthesis
+
+`cargo simd-synthesize PATH` invokes the same scanner as `cargo simd-optimize --synthesize --discover PATH`. Synthesis is opt-in. The `candidate` field describes the original built-in operation only. New transforms have an `ir` field with input roles, original parameter order and a normalized expression. Rejected sites have an `unsupported` reason. No project source is rewritten. A partial scan, an unmatched explicit selection, a failed test or a requested proof failure returns a nonzero status.
+
+### Source and arithmetic contract
+
+1. Accept a simple safe function returning unit with a destination `&mut [u32]`, optional source `&[u32]` and optional `u32` parameter in any order. Require an unconditional equal-length assertion for two slices. Accept a full zero-based indexed `for`, a zero-based unit-step `while`, an explicit zipped pair or mutable iteration over a single destination. Reject offsets, externally visible effects and nonlocal values.
+2. Inline up to eight immutable local bindings into one final assignment to the current element. Reject mutable or shadowed locals. Limit expanded expressions to 63 nodes and 16 levels. The scanner recognizes syntax before type checking. Names such as `u32`, assertion macros and methods must resolve as intended in the actual project.
+3. Evaluate each expression using only the current source and old destination values, the scalar argument and integer constants. Arithmetic is unsigned. Explicit wrapping addition, subtraction and multiplication reduce after each operation. Saturating addition and subtraction clamp to the `u32` range. Ordinary arithmetic with potentially different overflow semantics is rejected.
+4. Support bitwise AND, OR, XOR, complement, unsigned min/max, literal shifts below 32, wrapping shifts and rotations by a literal modulo 32. Expand constant nonzero rotations into complementary shifts and OR. Represent complement as XOR with `u32::MAX`. Preserve the order of noncommutative operands. The generated Rust interface checks lengths before writing. The exact panic message can differ.
+5. Feed only validated trees to code generation. The default worker executes the reconstructed expression. `--against-source` also includes a trusted standalone Rust file as a module and invokes the public top-level function as the baseline. This tests the actual function on the measured inputs. Its dependency graph, feature configuration and surrounding project can still differ from deployment.
+
+### Generation and correctness checks
+
+- [Rust emitter](tools/synth_codegen.py) generates a scalar reference, AVX2, AVX2 with a four-word cleanup and up to three scalar lanes, four-vector unrolling, a destination-alignment prefix and an AVX-512F masked tail. Vector code reuses identical intermediate values and implements saturation with unsigned min/max. Probe the CPU before entering a target-feature function. Unknown layouts use the Rust fallback in tuned mode. An untuned run defaults to checked assembly when available, otherwise unrolled AVX2.
+- [Z3 queries](tools/synth_smt.py) ask for a counterexample to per-lane equivalence between the scalar tree and the vector plan. Separate obligations check a generic partition of 64-bit indices into complete blocks of 4, 8, 16 and 32 words and a tail. `--prove` requires an unsatisfiable answer for every query. The model assumes valid slices and independent lanes. The prefix and tail obligations model index arithmetic, including mask construction. The solver does not inspect Rust source semantics, vector code generation, actual pointers or machine instructions.
+- [Assembly emitter](proof/synthesis/README.md) handles two slices and up to six binary operations after expansion. It emits a mathematical contract, scalar and eight-lane instruction lists, loop proofs and an encoding theorem. With `--rattle`, run both pinned AnTT checkers on the body whose bytes match the first linked symbol before execution. Require identical symbol bytes after each rebuild. Unsupported cases get a recorded reason and continue with Rust candidates unless `--require-rattle` is set. That flag excludes intrinsic candidates from the policy and timing search. The differential tests still exercise them.
+- [Native worker](tools/synth_driver.rs) compares the original or reconstructed Rust, every candidate and both policy entry points to a widened arithmetic oracle. Check edge values, unequal lengths for two slices, destination canaries, all pairs of word-aligned residues modulo 64, empty inputs and lengths around block boundaries. On x86-64 glibc Linux, also test read-only input and inaccessible pages bordering each buffer. The harness adapts in-place operations to its two-slice test signature using a dummy source. Repeat the matrix after freezing a tuned policy. During timing, compare each whole batch against the iterated oracle outside the clock.
+
+### Timing and policy
+
+Use the [training and confirmation thresholds](#decision-process) below with the native Rust driver. The policy key omits source alignment for in-place transforms. First rank the direct implementations on training batches. Send qualified choices through confirmation and validation twice, once with the per-call dispatch cost and once with the lookup outside the timed batches. A candidate can qualify for one mode and fail the other. Freeze both tables before holdout. Where there is no choice for length one, `apply` handles that fallback inline. A failed holdout never changes the table.
+
+| Holdout mode | What is timed |
+|---|---|
+| `dispatch` | `apply` checks the layout on every call, including misses. |
+| `cached` | Time the function pointer captured by `select` after a single lookup using the independently validated cached table. A reference remains a fallback even if it times well. |
+| `best_simd` | Time the training leader directly for each key, including keys where all candidates lost. A candidate can run a scalar tail for short inputs. |
+| `rattle` | Time the generated assembly directly where supported, independent of policy selection. |
+
+Only `dispatch` counts toward the synthesis `--require-all` gate. The CSV records paired wins, median time ratios, outcomes, selected implementation and evidence. The charts aggregate by the median of layout ratios and count individual layout wins. `tools/audit_synthesis.py` reconstructs decisions from raw timings and checks artifact hashes. Replay with `--prove` or `--rattle PATH` to redo the formal checks. Use `--kernel kernel-01 --elf PATH` to check a linked consumer. Hashes detect inconsistencies in a trusted archive and cannot authenticate a third-party report. The [trust boundary](#what-remains-trusted) applies throughout.
+
+## Built-in automatic kernel selection
 
 The optimizer searches a fixed registry of five Rattle encodings. The upstream loop handles eight words at once. The derived versions process 16 or 32 at once, use scalar instructions alone, or peel up to seven words from a Rust destination to reach a 32-byte boundary before the 32-word loop. All SIMD variants have scalar cleanup. The alignment proof allows both branches for arbitrary addresses. The code uses unaligned vector accesses even after peeling.
 

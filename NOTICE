@@ -10,4 +10,7 @@ The instruction list was converted into annotated x86-64 bytes for Rust.
 The generator also adapts the instruction list and proof steps for unrolling,
 scalar execution and alignment. The original proof and encoder are read from
 a separate upstream checkout.
+The synthesis generator derives new instruction lists, contracts and proof
+steps from the same example. The results archive includes these adapted
+AnTT sources and the corresponding assembly bytes in Rust modules.
 This independent research prototype has no affiliation with Anthropic.

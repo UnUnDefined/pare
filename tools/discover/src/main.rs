@@ -78,11 +78,17 @@ impl<'ast> Scan<'ast> {
         } else {
             None
         };
+        let lowered = match (self.depth, self.function) {
+            (0, Some((sig, body))) => pattern::lower(sig, body, expr),
+            (0, None) => Err("outside a function"),
+            _ => Err("nested loop"),
+        };
         let idx = self.loops.len();
         self.loops.push(json!({
             "kind":kind, "line":start.line, "column":start.column+1,
             "end_line":end.line, "end_column":end.column+1,
             "function":self.names.join("::"), "depth": self.depth,
+            "ir":lowered.as_ref().ok(), "unsupported":lowered.as_ref().err(),
             "candidate":candidate.map(|m|json!({
                 "operation":"add_scaled", "dst":m.dst,"src":m.src,"scale":m.scale
             })),

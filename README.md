@@ -1,6 +1,45 @@
 # SIMD Bridge
 
-Find loops in Rust projects, inspect LLVM vectorization decisions and benchmark matching kernels on your CPU. The scanner handles general Rust source. The optimizer currently supports **one operation** on equal-length `u32` slices.
+Discover Rust loops, generate SIMD implementations for elementwise `u32` transforms and measure them against Rust optimized for the same CPU. The tool emits standalone Rust modules for review. Your source stays unchanged.
+
+[**Performance chart**](results/synthesis/README.md) · [Interactive report](results/synthesis/performance.html) · [Specification](SPEC.md) · [Proof scope](proof/synthesis/README.md)
+
+## Synthesize SIMD for a Rust loop
+
+Run these commands in this repository with x86-64 Linux, AVX2, Rust 1.89+ including Cargo, a linker and Python 3.10+. The scanner's first build may fetch locked dependencies. Use a new output directory each time.
+
+```sh
+cargo simd-synthesize examples/synthesis --only blend --against-source \
+    --tune --sizes 1,7,8,15,31,64,257,1024,8192 --layouts 0:0,4:4 --out target/blend
+python3 tools/audit_synthesis.py target/blend
+```
+
+**Only use `--against-source` on trusted files.** It compiles and runs the original public top-level function in a standalone Rust module. `--llvm lib` separately builds the trusted project to capture compiler remarks. With neither option the tool parses the project and compiles only generated code. In that case the benchmark baseline is reconstructed Rust. Source equivalence needs review in both modes.
+
+- Omit `--only` to try every supported loop. You can also pass a single `.rs` file, a manifest or a project directory. `discovery.json` lists unsupported sites and the reason for each rejection.
+- The [six examples](examples/synthesis/src/lib.rs) include wrapping and saturating arithmetic, shifts, bitwise operations, unsigned min/max and immutable local bindings. Constant rotations and in-place updates are supported too. See the [accepted grammar](SPEC.md#automatic-simd-synthesis). The tool skips reductions, loop-carried dependencies, floating point and arbitrary function calls.
+- Without `--tune`, synthesis generates and tests a fixed implementation. With `--tune`, inspect `performance.html`, `performance.svg` and `summary.csv` for held-out comparisons. `--require-all` exits 2 unless automatic dispatch wins every requested case. Even a Rust fallback can have overhead.
+- `--prove` requires Z3. Install it in the Python environment used by Cargo with `python3 -m pip install z3-solver==4.16.0.0`. It checks the per-lane arithmetic and generic index bounds.
+- `--rattle "$upstream"` adds assembly for supported two-slice expressions and requires both AnTT checkers for each generated body. Follow [checker setup](#replay-the-proof) first. Add `--require-rattle` to reject unsupported expressions and restrict the policy to checked assembly or Rust fallback. See the [verification limits](SPEC.md#what-remains-trusted).
+
+Copy `target/blend/kernel-01/generated.rs` into your application's `src` directory after reviewing the source contract and timings. `apply` preserves the original parameter order. For repeated calls the tuner separately measures which kernels win when the lookup cost is paid once. Use `select` with the destination buffer first and the source buffer second, omitting the source for in-place transforms.
+
+```rust
+mod generated;
+
+fn blend_repeatedly(dst: &mut [u32], src: &[u32], masks: &[u32]) {
+    let blend = generated::select(dst, src);
+    for &mask in masks {
+        blend(dst, src, mask);
+    }
+}
+```
+
+Check the actual application on its deployment CPU. A cached choice remains safe with other valid slices, but its timings apply only to the tested length and alignment. If your application uses generated Rattle assembly, check its unstripped ELF against the matching kernel with `python3 tools/audit_synthesis.py target/my-run --kernel kernel-01 --elf "$app" --rattle "$upstream"`. Unused assembly may be removed by the linker.
+
+## Use the built-in scaled addition
+
+The original library API also works without the synthesizer.
 
 ```rust
 let mut dst = [1, u32::MAX];
@@ -35,7 +74,7 @@ cargo simd-discover /path/to/project --remarks /path/to/remarks.log
 
 The [demo](examples/discovery/src/lib.rs) has five sites. On the test machine LLVM vectorized `checksum` and reported a missed loop in `lookup`. The scanner left three sites unknown. Some diagnostics point into the standard library. A missing remark gives no evidence either way, and a missed vectorization can have a good reason.
 
-### Tune recognized loops
+### Tune built-in scaled additions
 
 ```sh
 cargo simd-discover examples/discovery --llvm lib --tune --sizes 1..32,64,1024 --out target/demo
@@ -123,6 +162,8 @@ Missing or modified symbols fail verification. If the policy uses only Rust, the
 [The theorem](proof/Bridge.antt) checks encoding equality, argument layout under stated assumptions and the behavior of each assembly routine in Rattle's model. The proof excludes Rust, runtime dispatch, the loader and actual x86 execution. Read the [trust boundary](SPEC.md#what-remains-trusted) and upstream [known limitations](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56#security-considerations) before drawing conclusions about safety.
 
 ## Development
+
+Run `tools/check-synthesis.sh` for parser, solver, generated-code and audit tests. Install the Z3 package above to exercise the solver. Pass a pinned upstream path to also check the synthesized proofs and negative controls.
 
 Run `tools/check-discovery.sh` for scanner tests, saved diagnostic formats, a live Cargo example and the optimizer handoff. Run `tools/check.sh` with Bash, rustfmt and Clippy for offline Rust tests, protected-page tests on glibc Linux, ELF mutation tests and a tuner smoke test on AVX2 machines. Providing the upstream path also regenerates all five assembly files for comparison, checks the upstream leaf and exercises a deliberately incorrect encoding. The full tuner command above checks all five proofs. Outside Linux x86-64, run `cargo test --features portable` for Rust only. `tools/measure.sh` reproduces the original single-kernel comparison with GNU binutils.
 

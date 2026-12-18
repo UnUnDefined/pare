@@ -2,3 +2,5 @@
 results/optimizer/*/*.csv linguist-generated=true
 results/optimizer/*/*.json linguist-generated=true
 results/optimizer/*/policy.rs linguist-generated=true
+results/synthesis/** linguist-generated=true
+results/synthesis/README.md linguist-generated=false

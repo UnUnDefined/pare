@@ -1,0 +1,312 @@
+{
+  "file": "src/lib.rs",
+  "line": 14,
+  "function": "saturating",
+  "source_sha256": "00500a3a13563023c349bfefbe771c489d158877cbcc42ec036e2ad24ca66c96",
+  "ir": {
+    "dst": "dst",
+    "expr": [
+      "sat_add",
+      "dst",
+      [
+        "mul",
+        "src",
+        "k"
+      ]
+    ],
+    "order": [
+      "dst",
+      "src",
+      "k"
+    ],
+    "scale": "k",
+    "src": "src"
+  },
+  "plan": [
+    "add_epi32",
+    "dst",
+    [
+      "min_epu32",
+      [
+        "mullo_epi32",
+        "src",
+        "k"
+      ],
+      [
+        "xor_si256",
+        "dst",
+        4294967295
+      ]
+    ]
+  ],
+  "smt": {
+    "solver": "Z3",
+    "version": "4.16.0",
+    "scope": "u32 lane IR equivalence and generic 64-bit slice index partition only",
+    "obligations": [
+      {
+        "file": "lane.smt2",
+        "status": "unsat",
+        "sha256": "a2b18352a7884e7a93b3d6a1f7e8b77afcbb118f2c357bdb64356885dd2b0aea"
+      },
+      {
+        "file": "bounds-4.smt2",
+        "status": "unsat",
+        "sha256": "4c4a2f08c5bc0a2d891fe6c06abb68b8f68c324d57565ab6f7d12710695ebb6c"
+      },
+      {
+        "file": "bounds-8.smt2",
+        "status": "unsat",
+        "sha256": "33537b9cdb57e51fe5b123c62c706036c32a1c15f23bd407b154b66ec223d32a"
+      },
+      {
+        "file": "bounds-16.smt2",
+        "status": "unsat",
+        "sha256": "da15f8ea9571c2c69da7b8d757fdf2ea8ade0b90298fb528db0e6c93c10c6f4e"
+      },
+      {
+        "file": "bounds-32.smt2",
+        "status": "unsat",
+        "sha256": "62ab8882950a0ab2b4a76eb5550a1b85bc8304362fd5eb5c656b60eeb29c0895"
+      }
+    ]
+  },
+  "rattle": {
+    "revision": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+    "checker_sha256": "85954e1a954223e752cb3ce480dbc843271117d3a28d03389b6043a298c27cea",
+    "core_sha256": "a8e54190a39e834d69f1b0c4dffd2b7f88aa2a84fd1fef873da2c77768770990",
+    "symbol": "bridge_synth_6a699c8cb65eb85f7e31aab2",
+    "bytes": 136,
+    "offset": 106304,
+    "sha256": "e3cc259741d3a0c2c0b11b7f0a5b28549c9c0ca49c06595644c2f67ec6bed6ab",
+    "elf_sha256": "6438025a08ebf3e317bb80d5a95b3c835de50bb5ca760ee371c7f693b8423057"
+  },
+  "choices": [
+    "avx2",
+    "compact",
+    "unroll4",
+    "aligned",
+    "avx512",
+    "rattle"
+  ],
+  "initial_check": {
+    "operations": 9,
+    "differential": 1451520,
+    "mismatches": 72,
+    "guard_placements": 3492
+  },
+  "train_elf": "113a950393a313affa7a3acebdaae59ccb04d008c355294dccd06dd93e3fcc7f",
+  "confirm_elf": "f2076148cdfecc03824d70001938f11a7c214ef89c02a9691bf9f28d7823b63b",
+  "validate_elf": "b089f086f2f5f449922ca456201338cd9d8d377ef946cb484254145ed4247028",
+  "picks": [
+    [
+      15,
+      0,
+      0,
+      "compact"
+    ],
+    [
+      15,
+      0,
+      16,
+      "compact"
+    ],
+    [
+      64,
+      0,
+      16,
+      "avx2"
+    ],
+    [
+      64,
+      4,
+      4,
+      "avx2"
+    ],
+    [
+      64,
+      32,
+      48,
+      "compact"
+    ],
+    [
+      257,
+      0,
+      16,
+      "avx2"
+    ],
+    [
+      257,
+      4,
+      4,
+      "avx2"
+    ],
+    [
+      1024,
+      4,
+      4,
+      "aligned"
+    ],
+    [
+      8192,
+      4,
+      4,
+      "aligned"
+    ],
+    [
+      65536,
+      4,
+      4,
+      "aligned"
+    ],
+    [
+      65536,
+      32,
+      48,
+      "aligned"
+    ],
+    [
+      1048576,
+      4,
+      4,
+      "aligned"
+    ]
+  ],
+  "cached_picks": [
+    [
+      7,
+      0,
+      0,
+      "compact"
+    ],
+    [
+      7,
+      0,
+      16,
+      "compact"
+    ],
+    [
+      7,
+      4,
+      4,
+      "compact"
+    ],
+    [
+      7,
+      32,
+      48,
+      "compact"
+    ],
+    [
+      15,
+      0,
+      0,
+      "compact"
+    ],
+    [
+      15,
+      0,
+      16,
+      "compact"
+    ],
+    [
+      15,
+      4,
+      4,
+      "compact"
+    ],
+    [
+      31,
+      0,
+      0,
+      "compact"
+    ],
+    [
+      31,
+      0,
+      16,
+      "compact"
+    ],
+    [
+      31,
+      32,
+      48,
+      "compact"
+    ],
+    [
+      64,
+      0,
+      16,
+      "avx2"
+    ],
+    [
+      64,
+      4,
+      4,
+      "avx2"
+    ],
+    [
+      64,
+      32,
+      48,
+      "compact"
+    ],
+    [
+      257,
+      0,
+      16,
+      "avx2"
+    ],
+    [
+      257,
+      4,
+      4,
+      "avx2"
+    ],
+    [
+      1024,
+      4,
+      4,
+      "aligned"
+    ],
+    [
+      8192,
+      4,
+      4,
+      "aligned"
+    ],
+    [
+      65536,
+      0,
+      16,
+      "aligned"
+    ],
+    [
+      65536,
+      4,
+      4,
+      "aligned"
+    ],
+    [
+      65536,
+      32,
+      48,
+      "aligned"
+    ],
+    [
+      1048576,
+      4,
+      4,
+      "aligned"
+    ]
+  ],
+  "final_check": {
+    "operations": 9,
+    "differential": 1451520,
+    "mismatches": 72,
+    "guard_placements": 3492
+  },
+  "holdout_elf": "6438025a08ebf3e317bb80d5a95b3c835de50bb5ca760ee371c7f693b8423057",
+  "trial_sha256": "6438025a08ebf3e317bb80d5a95b3c835de50bb5ca760ee371c7f693b8423057",
+  "module_sha256": "ecef86c97a04b697f537873eacaad075069964f54c9395781449af434b2fd700"
+}
