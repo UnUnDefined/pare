@@ -1,0 +1,14 @@
+{
+  "file": "bridge-trial",
+  "elf_sha256": "0923bee062b7c3f5c7f003a2fb2a913d44062ac89f2e70978872c49f49c4894e",
+  "symbol": "simd_bridge_variant_v4",
+  "offset": 96192,
+  "bytes": 224,
+  "kernel_sha256": "6e9b16c4b340546238e58824e13bfab3c363585c721dd7bfafa8b49c7e64ce1e",
+  "unroll": 4,
+  "identity": "matched",
+  "rattle_commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+  "antt": "checked assembly contract and encoding",
+  "checker_sha256": "85954e1a954223e752cb3ce480dbc843271117d3a28d03389b6043a298c27cea",
+  "core_sha256": "a8e54190a39e834d69f1b0c4dffd2b7f88aa2a84fd1fef873da2c77768770990"
+}

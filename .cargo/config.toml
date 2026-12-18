@@ -1,0 +1,2 @@
+[alias]
+simd-optimize = "run --quiet --release --bin cargo-simd-optimize --"

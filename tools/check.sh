@@ -7,6 +7,12 @@ mkdir -p target
 if [[ $# -gt 0 ]]; then
     python3 tools/export.py "$upstream" > target/from-rattle.s
     cmp kernels/add_scaled.s target/from-rattle.s
+    for version in 1 2 3 4; do
+        suffix=$version
+        if [[ $version = 1 ]]; then suffix=""; fi
+        python3 proof/variants/check.py "$upstream" --version "$version" --emit > "target/from-rattle-$version.s"
+        cmp "kernels/variant$suffix.s" "target/from-rattle-$version.s"
+    done
 fi
 unset CARGO_TARGET_DIR RUSTFLAGS CARGO_ENCODED_RUSTFLAGS BRIDGE_ELF
 cargo fmt --check
@@ -17,6 +23,12 @@ cargo test --locked --release --features portable --target-dir target/portable
 cargo build --locked --release --example bench
 elf=target/release/examples/bench
 python3 tools/test_kernel.py -v
+python3 tools/test_optimize.py -v
+for archive in results/optimizer/*/run.json; do
+    python3 tools/audit.py "$(dirname "$archive")"
+done
+cargo run --locked --release --example tuned
+python3 tools/audit.py results/optimizer/checked --elf target/release/examples/tuned
 if [[ $# -gt 0 ]]; then
     python3 tools/verify.py "$elf" --rattle "$upstream" --core 2>target/antt.log || {
         tail -n 30 target/antt.log >&2

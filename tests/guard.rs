@@ -6,7 +6,9 @@
     target_pointer_width = "64"
 ))]
 
-use simd_bridge::{add_scaled, has_kernel};
+use simd_bridge::{
+    add_scaled, add_scaled_aligned, add_scaled_scalar, add_scaled_x2, add_scaled_x4, candidates,
+};
 use std::{ffi::c_void, io, ptr, slice};
 
 const PROT_NONE: i32 = 0;
@@ -77,12 +79,7 @@ impl Drop for Mapping {
 }
 
 #[test]
-fn avx2_respects_both_slice_boundaries() {
-    if !has_kernel() {
-        eprintln!("skipping guard pages: SIMD kernel unavailable");
-        return;
-    }
-
+fn candidates_respect_both_slice_boundaries() {
     let src = Mapping::new();
     let dst = Mapping::new();
     let words = src.page / size_of::<u32>();
@@ -95,21 +92,34 @@ fn avx2_respects_both_slice_boundaries() {
     let input = unsafe { slice::from_raw_parts(src.middle(), words) };
     let output = unsafe { slice::from_raw_parts_mut(dst.middle(), words) };
 
-    for len in 0..=64 {
-        // Place each slice against either guard independently to vary relative alignment.
-        for start_in in [0, words - len] {
-            for start_out in [0, words - len] {
-                output.fill(17);
-                let range = start_out..start_out + len;
-                add_scaled(
-                    &mut output[range.clone()],
-                    &input[start_in..start_in + len],
-                    2,
-                );
-                // 17 + 2 * 0x8000_0003 wraps to 23. Check the writable side as well.
-                assert!(output[..range.start].iter().all(|&x| x == 17));
-                assert!(output[range.clone()].iter().all(|&x| x == 23));
-                assert!(output[range.end..].iter().all(|&x| x == 17));
+    // Exercise all vector tails both with short buffers and after long blocks.
+    for op in [
+        add_scaled,
+        add_scaled_aligned,
+        add_scaled_scalar,
+        add_scaled_x2,
+        add_scaled_x4,
+        candidates::short,
+        candidates::blocked,
+        candidates::aligned,
+        candidates::masked,
+    ] {
+        for len in (0..=64).chain(256..=271) {
+            // Place each slice against either guard independently to vary relative alignment.
+            for start_in in [0, words - len] {
+                for start_out in [0, words - len] {
+                    output.fill(17);
+                    let range = start_out..start_out + len;
+                    op(
+                        &mut output[range.clone()],
+                        &input[start_in..start_in + len],
+                        2,
+                    );
+                    // 17 + 2 * 0x8000_0003 wraps to 23. Check the writable side as well.
+                    assert!(output[..range.start].iter().all(|&x| x == 17));
+                    assert!(output[range.clone()].iter().all(|&x| x == 23));
+                    assert!(output[range.end..].iter().all(|&x| x == 17));
+                }
             }
         }
     }

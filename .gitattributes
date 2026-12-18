@@ -1,0 +1,4 @@
+# Keep raw benchmark output available without burying source diffs on GitHub.
+results/optimizer/*/*.csv linguist-generated=true
+results/optimizer/*/*.json linguist-generated=true
+results/optimizer/*/policy.rs linguist-generated=true

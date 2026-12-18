@@ -1,0 +1,14 @@
+{
+  "file": "tuned",
+  "elf_sha256": "97e09431dd26a2f188aed297153904b75264ecf318e4128c3c71233847b9016c",
+  "symbol": "simd_bridge_variant_v1",
+  "offset": 84928,
+  "bytes": 142,
+  "kernel_sha256": "cbae0059dc118bd17143d11ba962ab2723a5d1da95cc88f0c9bc2e9589c2b67b",
+  "unroll": 2,
+  "identity": "matched",
+  "rattle_commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+  "antt": "checked assembly contract and encoding",
+  "checker_sha256": "85954e1a954223e752cb3ce480dbc843271117d3a28d03389b6043a298c27cea",
+  "core_sha256": "a8e54190a39e834d69f1b0c4dffd2b7f88aa2a84fd1fef873da2c77768770990"
+}

@@ -1,5 +1,7 @@
 # Results · one AVX2 leaf in two Rust executables
 
+These measurements describe the original kernel at commit `b75edc8`. See the [autotuner results](optimizer/README.md) for the expanded search.
+
 **Keep ordinary Rust for general use.** The exported bytes survived linking and passed the model checks. Performance depended on the compiler target, input length and memory layout.
 
 ## Verification

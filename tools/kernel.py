@@ -31,11 +31,13 @@ class Kernel:
             raise ValueError("kernel SHA-256 mismatch")
 
 
-def extract(data: bytes) -> Kernel:
+def extract(data: bytes, name: bytes = NAME, size: int = SIZE) -> Kernel:
+    expected_size = size
+
     def region(start, size):
         if start + size > len(data):
             raise ValueError("truncated ELF")
-        return memoryview(data)[start:start + size]
+        return memoryview(data)[start : start + size]
 
     def table(record, start, stride, count):
         if stride != record.size or not count:
@@ -44,8 +46,12 @@ def extract(data: bytes) -> Kernel:
 
     hdr = HEADER.unpack(region(0, HEADER.size))
     ident, kind, machine, version, _, ph, sh, _, _, ps, pn, ss, sn, _ = hdr
-    if (ident[:7] != b"\x7fELF\x02\x01\x01" or kind not in (2, 3)
-            or machine != 62 or version != 1):
+    if (
+        ident[:7] != b"\x7fELF\x02\x01\x01"
+        or kind not in (2, 3)
+        or machine != 62
+        or version != 1
+    ):
         raise ValueError("expected a linked Linux x86-64 ELF")
     sections = list(table(SECTION, sh, ss, sn))
     symtabs = [s for s in sections if s[1] == 2]  # SHT_SYMTAB
@@ -56,18 +62,27 @@ def extract(data: bytes) -> Kernel:
         raise ValueError("invalid symbol or string table")
     names = bytes(region(*sections[link][4:6]))
     matches = [
-        sym for sym in table(SYMBOL, pos, stride, size // stride)
-        if names.startswith(NAME + b"\0", sym[0])
+        sym
+        for sym in table(SYMBOL, pos, stride, size // stride)
+        if names.startswith(name + b"\0", sym[0])
     ]
     if len(matches) != 1:
         raise ValueError("need exactly one kernel symbol")
     _, info, visibility, index, addr, length = matches[0]
-    if (info & 15 != 2 or (info >> 4 != 0 and visibility & 3 != 2)
-            or length != SIZE or not 0 < index < sn):
+    if (
+        info & 15 != 2
+        or (info >> 4 != 0 and visibility & 3 != 2)
+        or length != expected_size
+        or not 0 < index < sn
+    ):
         raise ValueError("wrong symbol type, visibility, length or section")
 
     _, typ, flags, va, off, size, *_ = sections[index]
-    if typ != 1 or flags & 7 != 6 or not (va <= addr and addr + SIZE <= va + size):
+    if (
+        typ != 1
+        or flags & 7 != 6
+        or not (va <= addr and addr + expected_size <= va + size)
+    ):
         raise ValueError("kernel outside executable section")
     offset = off + addr - va
     # Require a single, consistent, read/execute PT_LOAD covering all bytes.
@@ -83,13 +98,19 @@ def extract(data: bytes) -> Kernel:
             if tag == 22 or (tag == 30 and value & 4):  # DT_TEXTREL / DF_TEXTREL
                 raise ValueError("binary declares text relocations")
     covering = [
-        p for p in programs
-        if p[0] == 1 and p[3] < addr + SIZE and addr < p[3] + p[6]
+        p
+        for p in programs
+        if p[0] == 1 and p[3] < addr + expected_size and addr < p[3] + p[6]
     ]
     if len(covering) != 1:
         raise ValueError("ambiguous or missing load segment")
     _, flags, file_start, base, _, filesz, memsz, _ = covering[0]
-    if (flags != 5 or base > addr or addr + SIZE > base + filesz
-            or filesz > memsz or offset != file_start + addr - base):
+    if (
+        flags != 5
+        or base > addr
+        or addr + expected_size > base + filesz
+        or filesz > memsz
+        or offset != file_start + addr - base
+    ):
         raise ValueError("inconsistent file mapping or permissions")
-    return Kernel(addr, offset, bytes(region(offset, SIZE)))
+    return Kernel(addr, offset, bytes(region(offset, expected_size)))

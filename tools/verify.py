@@ -14,7 +14,7 @@ import kernel
 import proof
 
 
-def replay(upstream: Path, code: bytes, core: bool):
+def replay(upstream: Path, code: bytes, core: bool, transform=None):
     checker = upstream / "antt/target/release/antt"
     if not checker.is_file():
         raise ValueError(f"Build AnTT first (expected {checker})")
@@ -23,6 +23,8 @@ def replay(upstream: Path, code: bytes, core: bool):
     with tempfile.TemporaryDirectory(dir=base) as folder:
         directory = Path(folder)
         proof.create(directory, upstream, code)
+        if transform is not None:
+            transform(directory)
         # Check every project module. Checking just Lib.antt can skip children.
         result = {"checker_sha256": hashlib.sha256(checker.read_bytes()).hexdigest()}
         if core:
@@ -32,23 +34,49 @@ def replay(upstream: Path, code: bytes, core: bool):
             cache = directory / "cache"
             cache.mkdir()
             env = dict(os.environ, ANTT_CACHE_DIR=str(cache))
-            subprocess.run([checker, "check", "src"], cwd=directory, env=env,
-                           stdout=sys.stderr, check=True)
-            subprocess.run([recheck, "--show", "Rattle.Bridge.bridge", "--hashes",
-                            "--allow-native-ext", "nat,char,string", "-j", "3", cache],
-                           cwd=directory, stdout=sys.stderr, check=True)
+            subprocess.run(
+                [checker, "check", "src"],
+                cwd=directory,
+                env=env,
+                stdout=sys.stderr,
+                check=True,
+            )
+            subprocess.run(
+                [
+                    recheck,
+                    "--show",
+                    "Rattle.Bridge.bridge",
+                    "--hashes",
+                    "--allow-native-ext",
+                    "nat,char,string",
+                    "-j",
+                    "3",
+                    cache,
+                ],
+                cwd=directory,
+                stdout=sys.stderr,
+                check=True,
+            )
             result["core_sha256"] = hashlib.sha256(recheck.read_bytes()).hexdigest()
         else:
-            subprocess.run([checker, "check", "--no-cache", "src"], cwd=directory,
-                           stdout=sys.stderr, check=True)
+            subprocess.run(
+                [checker, "check", "--no-cache", "src"],
+                cwd=directory,
+                stdout=sys.stderr,
+                check=True,
+            )
     return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path, help="unstripped Cargo executable")
-    parser.add_argument("--rattle", type=Path, help="pinned upstream checkout with AnTT built")
-    parser.add_argument("--core", action="store_true", help="also run the second AnTT kernel")
+    parser.add_argument(
+        "--rattle", type=Path, help="pinned upstream checkout with AnTT built"
+    )
+    parser.add_argument(
+        "--core", action="store_true", help="also run the second AnTT kernel"
+    )
     args = parser.parse_args()
     if args.core and not args.rattle:
         parser.error("--core requires --rattle")

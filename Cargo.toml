@@ -2,8 +2,8 @@
 name = "simd-bridge"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.84"
-description = "Experiment linking a Rattle AVX2 kernel into Rust and checking its final bytes"
+rust-version = "1.89"
+description = "Autotune a Rust slice operation with Rattle assembly and check its linked bytes"
 license = "Apache-2.0"
 publish = false
 

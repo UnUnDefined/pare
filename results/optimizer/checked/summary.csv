@@ -1,0 +1,137 @@
+elements,src_mod64,dst_mod64,mode,operation,speedup,wins,pairs,outcome,evidence
+0,0,0,selected,reference,1.013379,8,12,fallback,Rust reference
+0,0,16,selected,reference,1.001859,6,12,fallback,Rust reference
+0,4,4,selected,reference,1.000141,8,12,fallback,Rust reference
+0,32,48,selected,reference,0.987059,6,12,fallback,Rust reference
+1,0,0,selected,reference,0.999959,6,12,fallback,Rust reference
+1,0,16,selected,reference,1.056357,7,12,fallback,Rust reference
+1,4,4,selected,reference,1.004206,6,12,fallback,Rust reference
+1,32,48,selected,reference,1.029023,7,12,fallback,Rust reference
+7,0,0,selected,reference,0.983652,5,12,fallback,Rust reference
+7,0,16,selected,reference,1.056433,9,12,fallback,Rust reference
+7,4,4,selected,reference,0.991144,5,12,fallback,Rust reference
+7,32,48,selected,reference,0.999992,6,12,fallback,Rust reference
+8,0,0,selected,reference,1.016244,7,12,fallback,Rust reference
+8,0,16,selected,reference,0.977852,5,12,fallback,Rust reference
+8,4,4,selected,reference,1.016917,8,12,fallback,Rust reference
+8,32,48,selected,reference,1.021707,8,12,fallback,Rust reference
+9,0,0,selected,reference,1.007449,7,12,fallback,Rust reference
+9,0,16,selected,reference,1.044999,9,12,fallback,Rust reference
+9,4,4,selected,reference,0.987924,5,12,fallback,Rust reference
+9,32,48,selected,reference,0.998294,6,12,fallback,Rust reference
+11,0,0,selected,reference,1.001785,7,12,fallback,Rust reference
+11,0,16,selected,reference,0.976010,4,12,fallback,Rust reference
+11,4,4,selected,reference,0.999072,6,12,fallback,Rust reference
+11,32,48,selected,reference,1.010172,7,12,fallback,Rust reference
+31,0,0,selected,reference,0.997519,5,12,fallback,Rust reference
+31,0,16,selected,reference,1.027033,10,12,fallback,Rust reference
+31,4,4,selected,reference,1.006902,7,12,fallback,Rust reference
+31,32,48,selected,reference,1.026303,7,12,fallback,Rust reference
+32,0,0,selected,reference,0.993754,6,12,fallback,Rust reference
+32,0,16,selected,reference,0.968090,5,12,fallback,Rust reference
+32,4,4,selected,reference,1.021486,7,12,fallback,Rust reference
+32,32,48,selected,reference,1.012720,7,12,fallback,Rust reference
+33,0,0,selected,reference,1.016222,7,12,fallback,Rust reference
+33,0,16,selected,reference,0.980059,5,12,fallback,Rust reference
+33,4,4,selected,reference,1.024754,9,12,fallback,Rust reference
+33,32,48,selected,reference,1.021819,6,12,fallback,Rust reference
+64,0,0,selected,reference,1.018737,8,12,fallback,Rust reference
+64,0,16,selected,add_scaled_x2,1.082234,11,12,unconfirmed,AnTT model + encoding
+64,4,4,selected,add_scaled_x4,1.027178,9,12,unconfirmed,AnTT model + encoding
+64,32,48,selected,add_scaled,1.167711,11,12,win,AnTT model + encoding
+257,0,0,selected,reference,1.016882,8,12,fallback,Rust reference
+257,0,16,selected,reference,0.938842,2,12,fallback,Rust reference
+257,4,4,selected,reference,1.031718,11,12,fallback,Rust reference
+257,32,48,selected,reference,1.071174,9,12,fallback,Rust reference
+1024,0,0,selected,reference,0.995768,6,12,fallback,Rust reference
+1024,0,16,selected,reference,1.043535,7,12,fallback,Rust reference
+1024,4,4,selected,add_scaled_aligned,1.378075,12,12,win,AnTT model + encoding
+1024,32,48,selected,reference,1.010093,6,12,fallback,Rust reference
+8192,0,0,selected,reference,1.012368,9,12,fallback,Rust reference
+8192,0,16,selected,add_scaled_aligned,1.093041,10,12,unconfirmed,AnTT model + encoding
+8192,4,4,selected,add_scaled_aligned,1.178927,12,12,win,AnTT model + encoding
+8192,32,48,selected,reference,0.972548,5,12,fallback,Rust reference
+65536,0,0,selected,reference,1.022195,9,12,fallback,Rust reference
+65536,0,16,selected,reference,0.982433,5,12,fallback,Rust reference
+65536,4,4,selected,reference,0.994850,5,12,fallback,Rust reference
+65536,32,48,selected,reference,1.025624,11,12,fallback,Rust reference
+262144,0,0,selected,reference,1.005885,7,12,fallback,Rust reference
+262144,0,16,selected,reference,0.995329,6,12,fallback,Rust reference
+262144,4,4,selected,add_scaled_aligned,1.097743,8,12,unconfirmed,AnTT model + encoding
+262144,32,48,selected,reference,0.948672,4,12,fallback,Rust reference
+1048576,0,0,selected,reference,1.061519,7,12,fallback,Rust reference
+1048576,0,16,selected,reference,0.999531,6,12,fallback,Rust reference
+1048576,4,4,selected,reference,0.994510,6,12,fallback,Rust reference
+1048576,32,48,selected,reference,1.009588,6,12,fallback,Rust reference
+8388608,0,0,selected,reference,1.006755,6,12,fallback,Rust reference
+8388608,0,16,selected,reference,0.955323,2,12,fallback,Rust reference
+8388608,4,4,selected,reference,1.007323,7,12,fallback,Rust reference
+8388608,32,48,selected,add_scaled_aligned,1.043938,8,12,unconfirmed,AnTT model + encoding
+0,0,0,dispatch,reference,1.168139,8,12,fallback,Rust reference
+0,0,16,dispatch,reference,0.624252,0,12,fallback,Rust reference
+0,4,4,dispatch,reference,0.636337,0,12,fallback,Rust reference
+0,32,48,dispatch,reference,0.713024,5,12,fallback,Rust reference
+1,0,0,dispatch,reference,0.633202,1,12,fallback,Rust reference
+1,0,16,dispatch,reference,0.589982,1,12,fallback,Rust reference
+1,4,4,dispatch,reference,0.601364,1,12,fallback,Rust reference
+1,32,48,dispatch,reference,0.587134,2,12,fallback,Rust reference
+7,0,0,dispatch,reference,1.107438,11,12,fallback,Rust reference
+7,0,16,dispatch,reference,1.153189,11,12,fallback,Rust reference
+7,4,4,dispatch,reference,1.064928,11,12,fallback,Rust reference
+7,32,48,dispatch,reference,0.789102,2,12,fallback,Rust reference
+8,0,0,dispatch,reference,1.029831,7,12,fallback,Rust reference
+8,0,16,dispatch,reference,1.016991,8,12,fallback,Rust reference
+8,4,4,dispatch,reference,1.024026,7,12,fallback,Rust reference
+8,32,48,dispatch,reference,1.031921,7,12,fallback,Rust reference
+9,0,0,dispatch,reference,1.067762,10,12,fallback,Rust reference
+9,0,16,dispatch,reference,1.097509,10,12,fallback,Rust reference
+9,4,4,dispatch,reference,1.072228,9,12,fallback,Rust reference
+9,32,48,dispatch,reference,1.001604,7,12,fallback,Rust reference
+11,0,0,dispatch,reference,1.072133,8,12,fallback,Rust reference
+11,0,16,dispatch,reference,1.072770,11,12,fallback,Rust reference
+11,4,4,dispatch,reference,1.081266,8,12,fallback,Rust reference
+11,32,48,dispatch,reference,1.000115,6,12,fallback,Rust reference
+31,0,0,dispatch,reference,1.037116,7,12,fallback,Rust reference
+31,0,16,dispatch,reference,1.045159,8,12,fallback,Rust reference
+31,4,4,dispatch,reference,0.969660,5,12,fallback,Rust reference
+31,32,48,dispatch,reference,0.925447,3,12,fallback,Rust reference
+32,0,0,dispatch,reference,0.960726,4,12,fallback,Rust reference
+32,0,16,dispatch,reference,0.940033,3,12,fallback,Rust reference
+32,4,4,dispatch,reference,0.957713,3,12,fallback,Rust reference
+32,32,48,dispatch,reference,0.998414,6,12,fallback,Rust reference
+33,0,0,dispatch,reference,0.942016,3,12,fallback,Rust reference
+33,0,16,dispatch,reference,0.830059,0,12,fallback,Rust reference
+33,4,4,dispatch,reference,0.856890,1,12,fallback,Rust reference
+33,32,48,dispatch,reference,0.817999,0,12,fallback,Rust reference
+64,0,0,dispatch,reference,0.888608,2,12,fallback,Rust reference
+64,0,16,dispatch,add_scaled_x2,0.985418,4,12,unconfirmed,AnTT model + encoding
+64,4,4,dispatch,add_scaled_x4,1.038997,7,12,unconfirmed,AnTT model + encoding
+64,32,48,dispatch,add_scaled,1.074534,9,12,unconfirmed,AnTT model + encoding
+257,0,0,dispatch,reference,1.010636,7,12,fallback,Rust reference
+257,0,16,dispatch,reference,1.064006,8,12,fallback,Rust reference
+257,4,4,dispatch,reference,0.975019,4,12,fallback,Rust reference
+257,32,48,dispatch,reference,0.998062,5,12,fallback,Rust reference
+1024,0,0,dispatch,reference,1.002767,6,12,fallback,Rust reference
+1024,0,16,dispatch,reference,0.970160,5,12,fallback,Rust reference
+1024,4,4,dispatch,add_scaled_aligned,1.427650,12,12,win,AnTT model + encoding
+1024,32,48,dispatch,reference,0.992634,6,12,fallback,Rust reference
+8192,0,0,dispatch,reference,0.998564,5,12,fallback,Rust reference
+8192,0,16,dispatch,add_scaled_aligned,1.163343,12,12,win,AnTT model + encoding
+8192,4,4,dispatch,add_scaled_aligned,1.174098,11,12,win,AnTT model + encoding
+8192,32,48,dispatch,add_scaled_x2,1.141462,12,12,win,AnTT model + encoding
+65536,0,0,dispatch,reference,0.992459,5,12,fallback,Rust reference
+65536,0,16,dispatch,reference,1.022251,7,12,fallback,Rust reference
+65536,4,4,dispatch,reference,0.989898,6,12,fallback,Rust reference
+65536,32,48,dispatch,add_scaled_x4,1.147375,11,12,win,AnTT model + encoding
+262144,0,0,dispatch,reference,0.984763,4,12,fallback,Rust reference
+262144,0,16,dispatch,reference,0.863752,4,12,fallback,Rust reference
+262144,4,4,dispatch,add_scaled_aligned,1.069550,7,12,unconfirmed,AnTT model + encoding
+262144,32,48,dispatch,reference,0.965648,3,12,fallback,Rust reference
+1048576,0,0,dispatch,reference,0.989965,6,12,fallback,Rust reference
+1048576,0,16,dispatch,reference,1.018797,7,12,fallback,Rust reference
+1048576,4,4,dispatch,add_scaled_aligned,1.209950,11,12,win,AnTT model + encoding
+1048576,32,48,dispatch,reference,1.001532,6,12,fallback,Rust reference
+8388608,0,0,dispatch,add_scaled,1.127033,10,12,win,AnTT model + encoding
+8388608,0,16,dispatch,reference,0.920588,2,12,fallback,Rust reference
+8388608,4,4,dispatch,reference,1.043443,9,12,fallback,Rust reference
+8388608,32,48,dispatch,reference,0.958430,5,12,fallback,Rust reference
