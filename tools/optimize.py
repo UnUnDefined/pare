@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 
+import discovery
 import kernel
 from proof import ROOT
 
@@ -118,6 +119,7 @@ def build(directory, prepared, oneshot):
         ["cargo", "build", "--quiet", "--offline", "--release"],
         cwd=directory,
         env=env,
+        stdout=sys.stdout,
         check=True,
     )
     return directory / "target/release/bridge-trial"
@@ -326,6 +328,7 @@ def run(args):
         ["cargo", "test", "--quiet", "--offline", "--release", "--locked", "--tests"],
         cwd=ROOT,
         env=test_env,
+        stdout=sys.stdout,
         check=True,
     )
     with tempfile.TemporaryDirectory(dir=base) as folder:
@@ -428,8 +431,34 @@ def main():
         action="store_true",
         help="exit 2 unless both modes win every requested case",
     )
+    discovery.arguments(parser)
     args = parser.parse_args()
+    if not args.discover and (
+        args.llvm
+        or args.remarks
+        or args.json
+        or args.tune
+        or args.package
+        or args.limit != 30
+    ):
+        parser.error("discovery options require --discover PATH")
+    if (
+        args.discover
+        and not args.tune
+        and (
+            args.experimental
+            or args.quick
+            or args.rattle
+            or args.keep_elf
+            or args.require_all
+            or args.sizes != SIZES
+            or args.layouts != LAYOUTS
+        )
+    ):
+        parser.error("pass --tune to use benchmark options during discovery")
     try:
+        if args.discover:
+            return discovery.discover(args, run)
         return run(args)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"Optimization stopped: {exc}", file=sys.stderr)

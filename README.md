@@ -1,6 +1,6 @@
 # SIMD Bridge
 
-Tune a Rust slice operation on your CPU and check the Rattle assembly in your linked executable. This independent research project handles **one operation** on equal-length `u32` slices.
+Find loops in Rust projects, inspect LLVM vectorization decisions and benchmark matching kernels on your CPU. The scanner handles general Rust source. The optimizer currently supports **one operation** on equal-length `u32` slices.
 
 ```rust
 let mut dst = [1, u32::MAX];
@@ -12,9 +12,41 @@ assert_eq!(dst, [7, 1]); // dst[i] += 2 * src[i], wrapping at 32 bits
 
 **No universal speedup.** Some sizes and alignments got faster on the test machine. Others lost speed, including cases where a dispatch decision took longer than the work it saved. The native compiler already vectorized this loop. See the [full results](results/optimizer/README.md), [spec](SPEC.md), [assembly variants](proof/variants/README.md) and [original single-kernel experiment](results/README.md).
 
-## Try it
+## Discover loops in a Rust project
 
-Use Linux x86-64 with AVX2, Rust 1.89 or newer, a C linker and Python 3.10+. These commands run at the repository root. The crate has no external Cargo dependencies. The Cargo alias lives in this checkout.
+From this checkout, pass a directory, a `Cargo.toml` or a single `.rs` file. The default scan parses Rust syntax without running Cargo in the scanned project. The first use builds the [separate parser](tools/discover/Cargo.toml) and may fetch its locked dependencies from crates.io. Rust, a linker and Python 3.10+ are required. Scanning works without AVX2 or Rattle.
+
+```sh
+cargo simd-discover /path/to/project
+cargo simd-discover examples/discovery --json
+cargo simd-optimize --discover examples/discovery --out target/scan
+```
+
+The two command forms use the same scanner. It lists source locations, containing functions, nesting, arithmetic, indexing, control flow and other features. It includes explicit `for`, `while`, `while let` and `loop` expressions, plus likely iterator consumers such as `fold`, `for_each`, `sum` and `collect`. It does not expand macros or resolve types. It includes inactive `cfg` branches. Use `--limit 0` for all text rows or `--json` for every entry, diagnostic and file error. `--out` writes `discovery.json` in a new directory.
+
+### Find LLVM misses
+
+**Only use `--llvm` with trusted projects.** This option builds a release target with native CPU flags and vectorization remarks. Cargo can execute build scripts and procedural macros. For a workspace, add `--package NAME`. Targets are `lib`, `bin:NAME` or `example:NAME`. To analyze existing diagnostics without building the project, use `--remarks FILE`.
+
+```sh
+cargo simd-discover examples/discovery --llvm lib
+cargo simd-discover /path/to/project --remarks /path/to/remarks.log
+```
+
+The [demo](examples/discovery/src/lib.rs) has five sites. On the test machine LLVM vectorized `checksum` and reported a missed loop in `lookup`. The scanner left three sites unknown. Some diagnostics point into the standard library. A missing remark gives no evidence either way, and a missed vectorization can have a good reason.
+
+### Tune recognized loops
+
+```sh
+cargo simd-discover examples/discovery --llvm lib --tune --sizes 1..32,64,1024 --out target/demo
+python3 tools/audit.py target/demo/tuning
+```
+
+This command finds the wrapping operation in `accumulate` and leaves the saturating version alone. It benchmarks the built-in `add_scaled` implementations once for all matches. The report suggests a call with the original argument names. Check the contract, inspect `tuning/summary.csv`, and benchmark the application before using `tuning/policy.rs`. The scanner never edits the project or executes extracted loop bodies. Matching syntax does not prove source equivalence. All other loops remain visible for profiling. See the [discovery rules](SPEC.md#source-discovery) and [test results](results/discovery.md).
+
+## Benchmark the built-in operation
+
+Use Linux x86-64 with AVX2, Rust 1.89 or newer, a C linker and Python 3.10+. These commands run at the repository root. The core library and tuner have no external Cargo dependencies. The Cargo aliases live in this checkout.
 
 ```sh
 cargo simd-optimize --quick --sizes 0..32,64,257 --layouts 0:0,4:4
@@ -92,6 +124,6 @@ Missing or modified symbols fail verification. If the policy uses only Rust, the
 
 ## Development
 
-Run `tools/check.sh` with Bash, rustfmt and Clippy for offline Rust tests, protected-page tests on glibc Linux, ELF mutation tests and a tuner smoke test on AVX2 machines. Providing the upstream path also regenerates all five assembly files for comparison, checks the upstream leaf and exercises a deliberately incorrect encoding. The full tuner command above checks all five proofs. Outside Linux x86-64, run `cargo test --features portable` for Rust only. `tools/measure.sh` reproduces the original single-kernel comparison with GNU binutils.
+Run `tools/check-discovery.sh` for scanner tests, saved diagnostic formats, a live Cargo example and the optimizer handoff. Run `tools/check.sh` with Bash, rustfmt and Clippy for offline Rust tests, protected-page tests on glibc Linux, ELF mutation tests and a tuner smoke test on AVX2 machines. Providing the upstream path also regenerates all five assembly files for comparison, checks the upstream leaf and exercises a deliberately incorrect encoding. The full tuner command above checks all five proofs. Outside Linux x86-64, run `cargo test --features portable` for Rust only. `tools/measure.sh` reproduces the original single-kernel comparison with GNU binutils.
 
 This project is independent of Anthropic. Licensed under Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

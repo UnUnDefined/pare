@@ -6,7 +6,7 @@
 
 ## Scope
 
-The first experiment imports an existing Rattle `asm fn` with a public proof. LLVM already vectorizes the corresponding Rust loop, making it a demanding control. The second experiment derives four more bodies and proofs, then auto-tunes the choice for an explicit workload. Opt-in Rust intrinsics and const-generic versions extend the search outside the proof boundary. The implementation depends on AnTT for formal checks and avoids the full Rattle bootstrap. Arbitrary Rust loop recognition, source rewriting and translation validation are future work.
+The first experiment imports an existing Rattle `asm fn` with a public proof. LLVM already vectorizes the corresponding Rust loop, making it a demanding control. The second experiment derives four more bodies and proofs, then auto-tunes the choice for an explicit workload. Opt-in Rust intrinsics and const-generic versions extend the search outside the proof boundary. The implementation depends on AnTT for formal checks and avoids the full Rattle bootstrap. The scanner discovers loops in general Rust projects and recognizes a subset of source forms for this one operation. General translation validation and source rewriting remain future work.
 
 The source of record is [Anthropic's assembly example](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/assembly). The proof checker uses that Git revision. Input files and the checker must come from a trusted checkout.
 
@@ -67,6 +67,39 @@ Use a release build with the default target and one tuned to this host. Record c
 
 For a first screening, flag only named sizes with **at least 1.10× median speedup and at least 10 of 12 wins against native Rust**. Empty calls are overhead controls. A flag calls for confirmation on independent runs and real workloads. It does not authorize automatic substitution. Reject a general replacement if it regresses common sizes or misses the native target. Never rely on these exploratory timings for a production decision.
 
+## Source discovery
+
+The discovery front end inventories loops across a source tree. It can run independently of the optimizer. The [Rust scanner](tools/discover/src/main.rs) uses `syn` to parse each file. The [driver](tools/discovery.py) walks inputs, joins optional compiler diagnostics, ranks findings and routes matching operations to the tuner.
+
+### Coverage and location
+
+- Scan a named Rust file or recursively walk a directory. A manifest selects its parent directory. Exclude symlink entries and directories named `.git`, `.hg`, `.svn`, `.deps`, `node_modules` and `target`. Files outside the tree referenced by `#[path]` or `include!` require their own scan. All other in-tree Rust files are eligible, including tests, examples and unused modules.
+- Inspect parseable source before macro expansion, conditional compilation, type checking or inlining. Count opaque macros separately. Record file errors and retain discoveries from the remaining files. A file error fails the command and prevents tuning.
+- Explicit loops are language constructs. In addition, count selected iterator consumer names with matching arity, including calls in closures and methods. These can be unrelated user-defined methods. A lazy `map` alone is insufficient. The scanner reports syntactic containment, which can differ from runtime nesting.
+- Locations are one-based with an exclusive end. The file path is relative to the scan root. The function name follows inline modules, types and enclosing functions. Features are observations about syntax in the current loop. An assignment, a branch or the absence of an `unsafe` block cannot establish data independence, cost or safety.
+
+### LLVM evidence
+
+A source-only scan never builds the target. `--llvm` invokes `cargo rustc --release` in the trusted project with `-C target-cpu=native -C debuginfo=1 -C codegen-units=1 -C remark=loop-vectorize` on the requested target. This is a diagnostic build whose code generation may differ from deployment. A saved log can instead supply rustc notes, Cargo JSON, rustc JSON or explicit LLVM vectorizer messages. Use logs from the same source revision.
+
+Assign a remark to the innermost unambiguous containing loop using the source path, line and column. If the column is missing, only a unique containing loop on that line qualifies. Preserve unattributed diagnostics in `unmatched_remarks`. Colocated or inlined code can make source attribution imprecise.
+
+| LLVM status | Interpretation |
+|---|---|
+| `missed` | A missed vectorization was reported at this location. |
+| `vectorized` | LLVM explicitly reported a vectorized loop here. |
+| `mixed` | Both outcomes were reported, possibly for different instances. |
+| `analysis` | An explanation or interleaving remark was available without a definitive attributed outcome. |
+| `unknown` | No diagnostic was attributable to this site. |
+
+Put matches for the existing contract first. Within each group, order misses, mixed results, analysis, unknowns and vectorized sites, then prefer arithmetic and break ties by location. This order helps review. Profiling is required to establish runtime importance.
+
+### Optimizer handoff
+
+The [matcher](tools/discover/src/pattern.rs) recognizes a whole function with one `&mut [u32]`, one `&[u32]` and a `u32` scale, an unconditional length assertion and one of three loop forms. It accepts a zero-based full range, a unit-step zero-based `while` with a length bound, or zipped mutable destination and immutable source iterators. The body must use explicit wrapping addition and multiplication with corresponding indices or paired values. Changed offsets, ordinary or saturating arithmetic, side effects and missing length guards are outside this matcher.
+
+Every match is provisional. For example, module imports can change the meaning of a name or assertion macro. The scanner neither resolves those names nor verifies the original function, even if both AnTT checkers pass. It never rewrites callers. A full scan with at least one match allows `--tune` to run the existing benchmark once against the reference using the specified workload. No target code enters the timing worker. Look for `discovery.json` at the output root and the normal policy and measurements under `tuning/`. A plain scan with no matches succeeds. A requested tuning run with no matches exits 1. The strict benchmark gate continues to use exit 2.
+
 ## Automatic kernel selection
 
 The optimizer searches a fixed registry of five Rattle encodings. The upstream loop handles eight words at once. The derived versions process 16 or 32 at once, use scalar instructions alone, or peel up to seven words from a Rust destination to reach a 32-byte boundary before the 32-word loop. All SIMD variants have scalar cleanup. The alignment proof allows both branches for arbitrary addresses. The code uses unaligned vector accesses even after peeling.
@@ -90,7 +123,7 @@ The native worker is a temporary Cargo application compiled with `-C target-cpu=
 
 The holdout changes data and allocation padding while keeping the measured keys and machine fixed. Repeated calls favor hot branches. No claim is made about cold caches, mixed lengths, different alignments, different machines or inline code. These gates screen for promising choices and do not bound statistical error. To use a result, measure the actual application and rerun the checkers on its unstripped ELF. Replaying a CSV or comparing hashes does not establish proof validity.
 
-## Future work on automatic discovery
+## Extending the optimizer to other operations
 
 1. Profile a real Cargo application and capture LLVM loop-vectorization remarks alongside disassembly. Select a measured, CPU-bound loop where native Rust lacks profitable SIMD. Exclude allocation, I/O, callbacks, shared mutable state, problematic aliasing and unwinding.
 2. Freeze a total integer specification and test the original function against it. Prove agreement with the Rust source separately before claiming translation equivalence. Floating-point reassociation requires its own accuracy contract.

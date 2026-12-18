@@ -2,3 +2,6 @@
 /.deps/
 __pycache__/
 *.pyc
+
+/tools/discover/target/
+/examples/discovery/target/

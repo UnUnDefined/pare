@@ -1,2 +1,3 @@
 [alias]
 simd-optimize = "run --quiet --release --bin cargo-simd-optimize --"
+simd-discover = "run --quiet --release --bin cargo-simd-optimize -- --discover"
