@@ -4,3 +4,5 @@ results/optimizer/*/*.json linguist-generated=true
 results/optimizer/*/policy.rs linguist-generated=true
 results/synthesis/** linguist-generated=true
 results/synthesis/README.md linguist-generated=false
+results/compact/** linguist-generated=true
+results/compact/README.md linguist-generated=false

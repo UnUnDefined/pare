@@ -15,6 +15,7 @@ import synth_rattle
 import verify
 
 
+SCALED = ["add", "dst", ["mul", "src", "k"]]
 EXPRESSIONS = [
     [
         "add",
@@ -34,7 +35,10 @@ def must_reject(upstream, code, case, message):
     with tempfile.TemporaryDirectory(dir=proof.ROOT / "target") as folder:
         project = Path(folder)
         proof.create(project, upstream, code)
-        synth_rattle.transform(project, EXPRESSIONS[0])
+        if case in {"wide", "xmm", "last"}:
+            synth_rattle.transform(project, SCALED, "rattle_compact")
+        else:
+            synth_rattle.transform(project, EXPRESSIONS[0])
         src = project / "src"
         if case == "bytes":
             module = "src/Bridge.antt"
@@ -48,11 +52,19 @@ def must_reject(upstream, code, case, message):
                 "scalar": ("narrow (sub ", "narrow (add "),
                 "vector": ("vpsub size32 ", "vpadd size32 "),
                 "constant": ("4294967295", "4294967294"),
+                "wide": ("indexed rdx rax size32 224", "indexed rdx rax size32 192"),
+                "xmm": ("narrow (vpadd size32", "narrow (vpmull size32"),
+                "last": ("narrow (imul rcx", "narrow (add rcx"),
             }[case]
             text = body.read_text(encoding="utf8")
+            head, marker, text = (
+                text.partition("∷ label last_one") if case == "last" else ("", "", text)
+            )
             if text.count(before) != 1:
                 raise AssertionError(f"mutation site changed for {case}")
-            body.write_text(text.replace(before, after), encoding="utf8")
+            body.write_text(
+                head + marker + text.replace(before, after), encoding="utf8"
+            )
         run = subprocess.run(
             [upstream / "antt/target/release/antt", "check", "--no-cache", module],
             cwd=project,
@@ -89,14 +101,14 @@ def check_consumer(upstream):
         (out / "app.rs").write_text(
             """#[path="kernel-01/generated.rs"] mod generated;
 fn main() {
-    let mut dst = [1u32; 17];
+    let mut dst = [1u32; 79];
     dst[0] = u32::MAX;
-    let src = [3; 17];
+    let src = [3; 79];
     let update = generated::select(&dst, &src);
     generated::apply(&mut dst, &src, 2);
     update(&mut dst, &src, 1);
     assert_eq!(dst[0], u32::MAX);
-    assert_eq!(dst[1..], [10; 16]);
+    assert_eq!(dst[1..], [10; 78]);
 }
 """
         )
@@ -108,6 +120,12 @@ fn main() {
 def main(upstream):
     (proof.ROOT / "target").mkdir(exist_ok=True)
     check_consumer(upstream)
+    # Check the modified instructions against the unchanged map contract.
+    # The encoding theorem is deliberately outside these three checks.
+    compact = synth_rattle.encode(upstream, SCALED, "rattle_compact")
+    must_reject(upstream, compact, "wide", "TacticRefused: in `by_wide`")
+    must_reject(upstream, compact, "xmm", "TacticRefused: in `by_fours`")
+    must_reject(upstream, compact, "last", "TacticRefused: in `by_last_one`")
     payloads = []
     for expr in EXPRESSIONS:
         code = synth_rattle.encode(upstream, expr)

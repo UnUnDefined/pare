@@ -26,7 +26,9 @@ def metrics(folder, run, meta, label):
     if "src" not in meta["ir"]["order"]:
         cases = sorted({(n, 0, d) for n, _, d in cases})
     training, pairs = (4, 6) if run["quick"] else (6, 12)
-    choices = ["rattle"] if run["require_rattle"] else meta["choices"]
+    choices = meta["choices"]
+    if run["require_rattle"]:
+        choices = [name for name in choices if name in gen.RATTLE_VARIANTS]
     jobs = dict.fromkeys(cases, choices)
     ranking = opt.read_scores(folder / "train.csv", jobs, training)
     leaders = {k: max(choices, key=lambda op: ranking[k, op]) for k in cases}
@@ -49,9 +51,12 @@ def metrics(folder, run, meta, label):
         k: {"best_simd": leaders[k], "dispatch": "dispatch", "cached": "cached"}
         for k in cases
     }
-    if meta["rattle"]:
-        for table in modes.values():
+    for table in modes.values():
+        if meta["rattle"]:
             table["rattle"] = "rattle"
+        if meta.get("rattle_compact"):
+            table["rattle_compact"] = "rattle_compact"
+            table["compact"] = "compact"
     jobs = {k: dict.fromkeys(table.values()) for k, table in modes.items()}
     scores = opt.read_scores(folder / "holdout.csv", jobs, pairs)
     for key, table in modes.items():
@@ -90,9 +95,9 @@ def smt(folder, meta, replay):
         print(f"{folder.name} passed fresh Z3 lane and bounds checks.")
 
 
-def assembly(folder, meta, elf, upstream):
-    expr, info = meta["ir"]["expr"], meta["rattle"]
-    name = gen.symbol(expr)
+def assembly(folder, meta, elf, upstream, variant="rattle"):
+    expr, info = meta["ir"]["expr"], meta[variant]
+    name = gen.symbol(expr, variant)
     require(
         info["symbol"] == name and info["revision"] == proof.REV,
         "wrong Rattle identity",
@@ -115,28 +120,33 @@ def assembly(folder, meta, elf, upstream):
     trial = folder / "trial"
     if trial.is_file():
         require(
-            linked(trial, expr, code).items() <= info.items(), "trial symbol differs"
+            linked(trial, expr, code, variant).items() <= info.items(),
+            f"{variant} trial symbol differs",
         )
-    if elf:
-        consumer = linked(elf, expr, code)
+    consumer = linked(elf, expr, code, variant) if elf else None
+    if consumer:
         print(json.dumps(consumer, indent=2))
     if upstream:
         verify.replay(
-            upstream.resolve(), code, True, lambda p: synth_rattle.transform(p, expr)
+            upstream.resolve(),
+            code,
+            True,
+            lambda p: synth_rattle.transform(p, expr, variant),
         )
         target = elf or (trial if trial.is_file() else None)
         if target:
             expected = consumer if elf else info
             require(
-                linked(target, expr, code).items() <= expected.items(),
+                linked(target, expr, code, variant).items() <= expected.items(),
                 "ELF changed during proof",
             )
         print(
             f"Both AnTT checkers passed for {name} in {target or folder / 'generated.rs'}."
         )
+    return consumer
 
 
-def audit(folder, kernel=None, elf=None, rattle=None, prove=False):
+def audit(folder, kernel=None, elf=None, rattle=None, prove=False, variant=None):
     run = json.loads((folder / "run.json").read_text())
     entries = run["kernels"]
     require(entries and not run["errors"], "empty or incomplete synthesis run")
@@ -161,15 +171,19 @@ def audit(folder, kernel=None, elf=None, rattle=None, prove=False):
         )
         gen.validate(meta["ir"])
         require(meta["plan"] == gen.lower(meta["ir"]["expr"]), "lowering differs")
-        choices, info = meta["choices"], meta["rattle"]
+        choices = meta["choices"]
+        variants = [v for v in gen.RATTLE_VARIANTS if meta.get(v) is not None]
         require(
             choices
             and len(set(choices)) == len(choices)
-            and set(choices) <= {*gen.CANDIDATES, "rattle"}
-            and ("rattle" in choices) == bool(info),
+            and set(choices) <= {*gen.CANDIDATES, *variants}
+            and set(variants) <= set(choices)
+            and ("rattle_compact" not in variants or "compact" in choices),
             "invalid candidate list",
         )
-        require(info or not run["require_rattle"], "missing required Rattle candidate")
+        require(
+            variants or not run["require_rattle"], "missing required Rattle candidate"
+        )
         require(
             meta["initial_check"]["operations"] == len(choices) + 3,
             "test coverage differs",
@@ -189,11 +203,23 @@ def audit(folder, kernel=None, elf=None, rattle=None, prove=False):
             require(meta["holdout_elf"] == trial_hash, "holdout executable differs")
         active = kernel is None or kernel == dest.name
         smt(dest, meta, active and prove)
-        if info:
-            require(info["elf_sha256"] == trial_hash, "proof executable differs")
-            assembly(dest, meta, active and elf, active and rattle)
-            checked += active
-    require(checked or not (elf or rattle), "no Rattle symbol for this selection")
+        consumer_hashes = set()
+        for name in variants:
+            require(
+                meta[name]["elf_sha256"] == trial_hash,
+                f"{name} proof executable differs",
+            )
+            # The selector narrows consumer and proof checks only. Always audit
+            # every assembly body in the archive and any saved trial.
+            selected = active and (variant is None or variant == name)
+            consumer = assembly(dest, meta, selected and elf, selected and rattle, name)
+            if consumer:
+                consumer_hashes.add(consumer["elf_sha256"])
+            checked += selected
+        require(len(consumer_hashes) <= 1, "ELF changed between variant checks")
+    require(
+        checked or not (elf or rattle or variant), "no Rattle symbol for this selection"
+    )
     summary = folder / "summary.csv"
     require(tuned == summary.exists(), "inconsistent summary status")
     if tuned:
@@ -215,6 +241,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, help="output from --synthesize")
     parser.add_argument("--kernel", help="limit optional checks to e.g. kernel-01")
+    parser.add_argument(
+        "--variant",
+        choices=gen.RATTLE_VARIANTS,
+        help="limit consumer and AnTT checks to one variant (default: all present)",
+    )
     parser.add_argument(
         "--elf", type=Path, help="check this consumer's --kernel symbol"
     )

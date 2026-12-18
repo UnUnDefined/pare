@@ -1,0 +1,1060 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1512" height="1304" viewBox="0 0 1512 1304" font-family="DejaVu Sans, sans-serif" role="img" aria-labelledby="ctitle cdesc">
+<title id="ctitle">Compact SIMD vs. native Rust</title><desc id="cdesc">Speedup over original Rust by array length in u32 elements. Higher is faster. Teal means faster and orange means slower. Columns are array lengths.</desc>
+<rect width="100%" height="100%" fill="#fff"/>
+<text x="40" y="34" fill="#086966" font-weight="700" font-size="16" text-anchor="start">SIMD BRIDGE    /    HOLDOUT RESULTS</text>
+<text x="40" y="83" fill="#122e3a" font-weight="700" font-size="40" text-anchor="start">Compact SIMD vs. native Rust</text>
+<text x="40" y="118" fill="#425e6a" font-weight="400" font-size="19" text-anchor="start">Speedup over original Rust by array length in u32 elements. Higher is faster.</text>
+<text x="40" y="149" fill="#425e6a" font-weight="400" font-size="16" text-anchor="start">AMD EPYC 9V74 80-Core Processor    ·    rustc 1.100.1    ·    -C opt-level=3 -C target-cpu=native</text>
+<text x="1078" y="34" fill="#425e6a" font-weight="700" font-size="16" text-anchor="start">Slower</text>
+<text x="1472" y="34" fill="#425e6a" font-weight="700" font-size="16" text-anchor="end">Faster</text>
+<rect x="1078.00" y="46" width="15.00" height="20" fill="#ab4513" rx="3"/>
+<rect x="1097.00" y="46" width="15.00" height="20" fill="#ba5b26" rx="3"/>
+<rect x="1116.00" y="46" width="15.00" height="20" fill="#c9723a" rx="3"/>
+<rect x="1135.00" y="46" width="15.00" height="20" fill="#d7884d" rx="3"/>
+<rect x="1154.00" y="46" width="15.00" height="20" fill="#e69f61" rx="3"/>
+<rect x="1173.00" y="46" width="15.00" height="20" fill="#f5b574" rx="3"/>
+<rect x="1192.00" y="46" width="15.00" height="20" fill="#f3c18d" rx="3"/>
+<rect x="1211.00" y="46" width="15.00" height="20" fill="#f2cda7" rx="3"/>
+<rect x="1230.00" y="46" width="15.00" height="20" fill="#f0d9c0" rx="3"/>
+<rect x="1249.00" y="46" width="15.00" height="20" fill="#efe5da" rx="3"/>
+<rect x="1268.00" y="46" width="15.00" height="20" fill="#edf1f3" rx="3"/>
+<rect x="1287.00" y="46" width="15.00" height="20" fill="#d4e9e9" rx="3"/>
+<rect x="1306.00" y="46" width="15.00" height="20" fill="#bce2df" rx="3"/>
+<rect x="1325.00" y="46" width="15.00" height="20" fill="#a3dad4" rx="3"/>
+<rect x="1344.00" y="46" width="15.00" height="20" fill="#8bd3ca" rx="3"/>
+<rect x="1363.00" y="46" width="15.00" height="20" fill="#72cbc0" rx="3"/>
+<rect x="1382.00" y="46" width="15.00" height="20" fill="#5bb6ad" rx="3"/>
+<rect x="1401.00" y="46" width="15.00" height="20" fill="#44a199" rx="3"/>
+<rect x="1420.00" y="46" width="15.00" height="20" fill="#2e8d86" rx="3"/>
+<rect x="1439.00" y="46" width="15.00" height="20" fill="#177872" rx="3"/>
+<rect x="1458.00" y="46" width="15.00" height="20" fill="#00635f" rx="3"/>
+<text x="1078" y="91" fill="#425e6a" font-weight="700" font-size="16" text-anchor="start">≤0.67×</text>
+<text x="1275" y="91" fill="#425e6a" font-weight="700" font-size="16" text-anchor="middle">1.00×</text>
+<text x="1472" y="91" fill="#425e6a" font-weight="700" font-size="16" text-anchor="end">≥1.50×</text>
+<rect x="25.00" y="169" width="1462.00" height="169" fill="#eef5f6" rx="8"/>
+<text x="40" y="199" fill="#122e3a" font-weight="700" font-size="23" text-anchor="start">All functions</text>
+<text x="1472" y="199" fill="#425e6a" font-weight="700" font-size="17" text-anchor="end">Wins</text>
+<text x="328.682" y="199" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">1</text>
+<text x="426.045" y="199" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">7</text>
+<text x="523.409" y="199" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">8</text>
+<text x="620.773" y="199" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">15</text>
+<text x="718.136" y="199" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">31</text>
+<text x="815.5" y="199" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">64</text>
+<text x="912.864" y="199" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">257</text>
+<text x="1010.23" y="199" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">1,024</text>
+<text x="1107.59" y="199" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">8 Ki</text>
+<text x="1204.95" y="199" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">64 Ki</text>
+<text x="1302.32" y="199" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">1 Mi</text>
+<text x="40" y="235" fill="#122e3a" font-weight="700" font-size="18" text-anchor="start">Original Rattle</text>
+<g data-mode="rattle" data-size="1" data-matched="yes"><title>Original Rattle · 1 elements · 0.7416× · 0/24 wins</title>
+<rect x="282.00" y="212" width="93.36" height="34" fill="#d28046" rx="4"/>
+<text x="328.682" y="236" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.74×</text>
+</g>
+<g data-mode="rattle" data-size="7" data-matched="yes"><title>Original Rattle · 7 elements · 0.7481× · 0/24 wins</title>
+<rect x="379.36" y="212" width="93.36" height="34" fill="#d5854a" rx="4"/>
+<text x="426.045" y="236" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.75×</text>
+</g>
+<g data-mode="rattle" data-size="8" data-matched="yes"><title>Original Rattle · 8 elements · 0.9969× · 0/24 wins</title>
+<rect x="476.73" y="212" width="93.36" height="34" fill="#edf0f1" rx="4"/>
+<text x="523.409" y="236" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.00×</text>
+</g>
+<g data-mode="rattle" data-size="15" data-matched="yes"><title>Original Rattle · 15 elements · 0.8490× · 0/24 wins</title>
+<rect x="574.09" y="212" width="93.36" height="34" fill="#f3c18c" rx="4"/>
+<text x="620.773" y="236" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.85×</text>
+</g>
+<g data-mode="rattle" data-size="31" data-matched="yes"><title>Original Rattle · 31 elements · 0.8535× · 0/24 wins</title>
+<rect x="671.45" y="212" width="93.36" height="34" fill="#f3c290" rx="4"/>
+<text x="718.136" y="236" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.85×</text>
+</g>
+<g data-mode="rattle" data-size="64" data-matched="yes"><title>Original Rattle · 64 elements · 1.4379× · 18/24 wins</title>
+<rect x="768.82" y="212" width="93.36" height="34" fill="#187973" rx="4"/>
+<text x="815.5" y="236" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.44×</text>
+</g>
+<g data-mode="rattle" data-size="257" data-matched="yes"><title>Original Rattle · 257 elements · 0.6843× · 0/24 wins</title>
+<rect x="866.18" y="212" width="93.36" height="34" fill="#b5531f" rx="4"/>
+<text x="912.864" y="236" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.68×</text>
+</g>
+<g data-mode="rattle" data-size="1024" data-matched="yes"><title>Original Rattle · 1,024 elements · 0.7496× · 0/24 wins</title>
+<rect x="963.55" y="212" width="93.36" height="34" fill="#d6864b" rx="4"/>
+<text x="1010.23" y="236" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.75×</text>
+</g>
+<g data-mode="rattle" data-size="8192" data-matched="yes"><title>Original Rattle · 8,192 elements · 0.9544× · 0/24 wins</title>
+<rect x="1060.91" y="212" width="93.36" height="34" fill="#efe3d6" rx="4"/>
+<text x="1107.59" y="236" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.95×</text>
+</g>
+<g data-mode="rattle" data-size="65536" data-matched="yes"><title>Original Rattle · 65,536 elements · 0.9606× · 0/24 wins</title>
+<rect x="1158.27" y="212" width="93.36" height="34" fill="#efe5da" rx="4"/>
+<text x="1204.95" y="236" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.96×</text>
+</g>
+<g data-mode="rattle" data-size="1048576" data-matched="yes"><title>Original Rattle · 1,048,576 elements · 0.9714× · 0/24 wins</title>
+<rect x="1255.64" y="212" width="93.36" height="34" fill="#eee8e1" rx="4"/>
+<text x="1302.32" y="236" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.97×</text>
+</g>
+<text x="1472" y="235" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">18 / 264</text>
+<text x="40" y="273" fill="#122e3a" font-weight="700" font-size="18" text-anchor="start">Compact Rattle</text>
+<g data-mode="rattle_compact" data-size="1" data-matched="yes"><title>Compact Rattle · 1 elements · 0.6841× · 0/24 wins</title>
+<rect x="282.00" y="250" width="93.36" height="34" fill="#b4531f" rx="4"/>
+<text x="328.682" y="274" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.68×</text>
+</g>
+<g data-mode="rattle_compact" data-size="7" data-matched="yes"><title>Compact Rattle · 7 elements · 1.3793× · 24/24 wins</title>
+<rect x="379.36" y="250" width="93.36" height="34" fill="#2f8e87" rx="4"/>
+<text x="426.045" y="274" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.38×</text>
+</g>
+<g data-mode="rattle_compact" data-size="8" data-matched="yes"><title>Compact Rattle · 8 elements · 0.9602× · 0/24 wins</title>
+<rect x="476.73" y="250" width="93.36" height="34" fill="#efe5da" rx="4"/>
+<text x="523.409" y="274" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.96×</text>
+</g>
+<g data-mode="rattle_compact" data-size="15" data-matched="yes"><title>Compact Rattle · 15 elements · 1.4601× · 24/24 wins</title>
+<rect x="574.09" y="250" width="93.36" height="34" fill="#0f716c" rx="4"/>
+<text x="620.773" y="274" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.46×</text>
+</g>
+<g data-mode="rattle_compact" data-size="31" data-matched="yes"><title>Compact Rattle · 31 elements · 1.3227× · 21/24 wins</title>
+<rect x="671.45" y="250" width="93.36" height="34" fill="#47a49b" rx="4"/>
+<text x="718.136" y="274" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.32×</text>
+</g>
+<g data-mode="rattle_compact" data-size="64" data-matched="yes"><title>Compact Rattle · 64 elements · 2.1153× · 18/24 wins</title>
+<rect x="768.82" y="250" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="274" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">2.12×</text>
+</g>
+<g data-mode="rattle_compact" data-size="257" data-matched="yes"><title>Compact Rattle · 257 elements · 0.9810× · 0/24 wins</title>
+<rect x="866.18" y="250" width="93.36" height="34" fill="#eeebe7" rx="4"/>
+<text x="912.864" y="274" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.98×</text>
+</g>
+<g data-mode="rattle_compact" data-size="1024" data-matched="yes"><title>Compact Rattle · 1,024 elements · 0.9621× · 0/24 wins</title>
+<rect x="963.55" y="250" width="93.36" height="34" fill="#efe6db" rx="4"/>
+<text x="1010.23" y="274" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.96×</text>
+</g>
+<g data-mode="rattle_compact" data-size="8192" data-matched="yes"><title>Compact Rattle · 8,192 elements · 1.0023× · 3/24 wins</title>
+<rect x="1060.91" y="250" width="93.36" height="34" fill="#ecf1f2" rx="4"/>
+<text x="1107.59" y="274" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.00×</text>
+</g>
+<g data-mode="rattle_compact" data-size="65536" data-matched="yes"><title>Compact Rattle · 65,536 elements · 0.9985× · 2/24 wins</title>
+<rect x="1158.27" y="250" width="93.36" height="34" fill="#edf1f2" rx="4"/>
+<text x="1204.95" y="274" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.00×</text>
+</g>
+<g data-mode="rattle_compact" data-size="1048576" data-matched="yes"><title>Compact Rattle · 1,048,576 elements · 0.9928× · 0/24 wins</title>
+<rect x="1255.64" y="250" width="93.36" height="34" fill="#edefee" rx="4"/>
+<text x="1302.32" y="274" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.99×</text>
+</g>
+<text x="1472" y="273" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">92 / 264</text>
+<text x="40" y="311" fill="#122e3a" font-weight="700" font-size="18" text-anchor="start">Compact Rust</text>
+<g data-mode="compact" data-size="1" data-matched="yes"><title>Compact Rust · 1 elements · 0.7598× · 0/24 wins</title>
+<rect x="282.00" y="288" width="93.36" height="34" fill="#db8d52" rx="4"/>
+<text x="328.682" y="312" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.76×</text>
+</g>
+<g data-mode="compact" data-size="7" data-matched="yes"><title>Compact Rust · 7 elements · 1.6733× · 24/24 wins</title>
+<rect x="379.36" y="288" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="426.045" y="312" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.67×</text>
+</g>
+<g data-mode="compact" data-size="8" data-matched="yes"><title>Compact Rust · 8 elements · 1.0119× · 0/24 wins</title>
+<rect x="476.73" y="288" width="93.36" height="34" fill="#e6eff0" rx="4"/>
+<text x="523.409" y="312" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.01×</text>
+</g>
+<g data-mode="compact" data-size="15" data-matched="yes"><title>Compact Rust · 15 elements · 1.5327× · 24/24 wins</title>
+<rect x="574.09" y="288" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="620.773" y="312" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.53×</text>
+</g>
+<g data-mode="compact" data-size="31" data-matched="yes"><title>Compact Rust · 31 elements · 1.4543× · 21/24 wins</title>
+<rect x="671.45" y="288" width="93.36" height="34" fill="#11736e" rx="4"/>
+<text x="718.136" y="312" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.45×</text>
+</g>
+<g data-mode="compact" data-size="64" data-matched="yes"><title>Compact Rust · 64 elements · 2.1139× · 19/24 wins</title>
+<rect x="768.82" y="288" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="312" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">2.11×</text>
+</g>
+<g data-mode="compact" data-size="257" data-matched="yes"><title>Compact Rust · 257 elements · 1.0780× · 5/24 wins</title>
+<rect x="866.18" y="288" width="93.36" height="34" fill="#bfe3e0" rx="4"/>
+<text x="912.864" y="312" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.08×</text>
+</g>
+<g data-mode="compact" data-size="1024" data-matched="yes"><title>Compact Rust · 1,024 elements · 1.0412× · 5/24 wins</title>
+<rect x="963.55" y="288" width="93.36" height="34" fill="#d4e9e9" rx="4"/>
+<text x="1010.23" y="312" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.04×</text>
+</g>
+<g data-mode="compact" data-size="8192" data-matched="yes"><title>Compact Rust · 8,192 elements · 1.0203× · 5/24 wins</title>
+<rect x="1060.91" y="288" width="93.36" height="34" fill="#e1edee" rx="4"/>
+<text x="1107.59" y="312" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.02×</text>
+</g>
+<g data-mode="compact" data-size="65536" data-matched="yes"><title>Compact Rust · 65,536 elements · 1.0253× · 1/24 wins</title>
+<rect x="1158.27" y="288" width="93.36" height="34" fill="#deeced" rx="4"/>
+<text x="1204.95" y="312" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.03×</text>
+</g>
+<g data-mode="compact" data-size="1048576" data-matched="yes"><title>Compact Rust · 1,048,576 elements · 0.9804× · 0/24 wins</title>
+<rect x="1255.64" y="288" width="93.36" height="34" fill="#eeebe7" rx="4"/>
+<text x="1302.32" y="312" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.98×</text>
+</g>
+<text x="1472" y="311" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">104 / 264</text>
+<rect x="40.00" y="346" width="1432.00" height="1" fill="#c6d7dd" rx="0"/>
+<text x="40" y="372" fill="#122e3a" font-weight="700" font-size="23" text-anchor="start">Original Rattle</text>
+<text x="1472" y="372" fill="#425e6a" font-weight="700" font-size="17" text-anchor="end">Wins</text>
+<text x="328.682" y="372" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">1</text>
+<text x="426.045" y="372" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">7</text>
+<text x="523.409" y="372" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">8</text>
+<text x="620.773" y="372" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">15</text>
+<text x="718.136" y="372" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">31</text>
+<text x="815.5" y="372" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">64</text>
+<text x="912.864" y="372" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">257</text>
+<text x="1010.23" y="372" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">1,024</text>
+<text x="1107.59" y="372" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">8 Ki</text>
+<text x="1204.95" y="372" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">64 Ki</text>
+<text x="1302.32" y="372" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">1 Mi</text>
+<text x="40" y="408" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">scaled_add</text>
+<g data-mode="rattle" data-size="1" data-fn="scaled_add"><title>scaled_add · 1 elements · 0.8092× · 0/4 wins</title>
+<rect x="282.00" y="385" width="93.36" height="34" fill="#f2b070" rx="4"/>
+<text x="328.682" y="409" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.81×</text>
+</g>
+<g data-mode="rattle" data-size="7" data-fn="scaled_add"><title>scaled_add · 7 elements · 0.7116× · 0/4 wins</title>
+<rect x="379.36" y="385" width="93.36" height="34" fill="#c36932" rx="4"/>
+<text x="426.045" y="409" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.71×</text>
+</g>
+<g data-mode="rattle" data-size="8" data-fn="scaled_add"><title>scaled_add · 8 elements · 1.0636× · 0/4 wins</title>
+<rect x="476.73" y="385" width="93.36" height="34" fill="#c8e5e3" rx="4"/>
+<text x="523.409" y="409" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.06×</text>
+</g>
+<g data-mode="rattle" data-size="15" data-fn="scaled_add"><title>scaled_add · 15 elements · 0.6762× · 0/4 wins</title>
+<rect x="574.09" y="385" width="93.36" height="34" fill="#b04d1a" rx="4"/>
+<text x="620.773" y="409" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.68×</text>
+</g>
+<g data-mode="rattle" data-size="31" data-fn="scaled_add"><title>scaled_add · 31 elements · 0.7073× · 0/4 wins</title>
+<rect x="671.45" y="385" width="93.36" height="34" fill="#c1662f" rx="4"/>
+<text x="718.136" y="409" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.71×</text>
+</g>
+<g data-mode="rattle" data-size="64" data-fn="scaled_add"><title>scaled_add · 64 elements · 1.6411× · 3/4 wins</title>
+<rect x="768.82" y="385" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="409" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.64×</text>
+</g>
+<g data-mode="rattle" data-size="257" data-fn="scaled_add"><title>scaled_add · 257 elements · 0.7164× · 0/4 wins</title>
+<rect x="866.18" y="385" width="93.36" height="34" fill="#c56d35" rx="4"/>
+<text x="912.864" y="409" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.72×</text>
+</g>
+<g data-mode="rattle" data-size="1024" data-fn="scaled_add"><title>scaled_add · 1,024 elements · 0.7670× · 0/4 wins</title>
+<rect x="963.55" y="385" width="93.36" height="34" fill="#de9256" rx="4"/>
+<text x="1010.23" y="409" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.77×</text>
+</g>
+<g data-mode="rattle" data-size="8192" data-fn="scaled_add"><title>scaled_add · 8,192 elements · 1.0496× · 0/4 wins</title>
+<rect x="1060.91" y="385" width="93.36" height="34" fill="#d0e8e7" rx="4"/>
+<text x="1107.59" y="409" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.05×</text>
+</g>
+<g data-mode="rattle" data-size="65536" data-fn="scaled_add"><title>scaled_add · 65,536 elements · 0.9924× · 0/4 wins</title>
+<rect x="1158.27" y="385" width="93.36" height="34" fill="#edefee" rx="4"/>
+<text x="1204.95" y="409" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.99×</text>
+</g>
+<g data-mode="rattle" data-size="1048576" data-fn="scaled_add"><title>scaled_add · 1,048,576 elements · 0.9963× · 0/4 wins</title>
+<rect x="1255.64" y="385" width="93.36" height="34" fill="#edf0f1" rx="4"/>
+<text x="1302.32" y="409" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.00×</text>
+</g>
+<text x="1472" y="408" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">3 / 44</text>
+<text x="40" y="446" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">saturating</text>
+<g data-mode="rattle" data-size="1" data-fn="saturating"><title>saturating · 1 elements · 0.6877× · 0/4 wins</title>
+<rect x="282.00" y="423" width="93.36" height="34" fill="#b65622" rx="4"/>
+<text x="328.682" y="447" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.69×</text>
+</g>
+<g data-mode="rattle" data-size="7" data-fn="saturating"><title>saturating · 7 elements · 0.6785× · 0/4 wins</title>
+<rect x="379.36" y="423" width="93.36" height="34" fill="#b14f1b" rx="4"/>
+<text x="426.045" y="447" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.68×</text>
+</g>
+<g data-mode="rattle" data-size="8" data-fn="saturating"><title>saturating · 8 elements · 1.0038× · 0/4 wins</title>
+<rect x="476.73" y="423" width="93.36" height="34" fill="#ebf0f2" rx="4"/>
+<text x="523.409" y="447" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.00×</text>
+</g>
+<g data-mode="rattle" data-size="15" data-fn="saturating"><title>saturating · 15 elements · 0.7534× · 0/4 wins</title>
+<rect x="574.09" y="423" width="93.36" height="34" fill="#d8894e" rx="4"/>
+<text x="620.773" y="447" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.75×</text>
+</g>
+<g data-mode="rattle" data-size="31" data-fn="saturating"><title>saturating · 31 elements · 0.7558× · 0/4 wins</title>
+<rect x="671.45" y="423" width="93.36" height="34" fill="#d98a4f" rx="4"/>
+<text x="718.136" y="447" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.76×</text>
+</g>
+<g data-mode="rattle" data-size="64" data-fn="saturating"><title>saturating · 64 elements · 1.4032× · 3/4 wins</title>
+<rect x="768.82" y="423" width="93.36" height="34" fill="#26857f" rx="4"/>
+<text x="815.5" y="447" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.40×</text>
+</g>
+<g data-mode="rattle" data-size="257" data-fn="saturating"><title>saturating · 257 elements · 0.6843× · 0/4 wins</title>
+<rect x="866.18" y="423" width="93.36" height="34" fill="#b5531f" rx="4"/>
+<text x="912.864" y="447" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.68×</text>
+</g>
+<g data-mode="rattle" data-size="1024" data-fn="saturating"><title>saturating · 1,024 elements · 0.7541× · 0/4 wins</title>
+<rect x="963.55" y="423" width="93.36" height="34" fill="#d8894e" rx="4"/>
+<text x="1010.23" y="447" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.75×</text>
+</g>
+<g data-mode="rattle" data-size="8192" data-fn="saturating"><title>saturating · 8,192 elements · 0.9751× · 0/4 wins</title>
+<rect x="1060.91" y="423" width="93.36" height="34" fill="#eeeae3" rx="4"/>
+<text x="1107.59" y="447" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.98×</text>
+</g>
+<g data-mode="rattle" data-size="65536" data-fn="saturating"><title>saturating · 65,536 elements · 0.9641× · 0/4 wins</title>
+<rect x="1158.27" y="423" width="93.36" height="34" fill="#eee6dc" rx="4"/>
+<text x="1204.95" y="447" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.96×</text>
+</g>
+<g data-mode="rattle" data-size="1048576" data-fn="saturating"><title>saturating · 1,048,576 elements · 0.9543× · 0/4 wins</title>
+<rect x="1255.64" y="423" width="93.36" height="34" fill="#efe3d6" rx="4"/>
+<text x="1302.32" y="447" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.95×</text>
+</g>
+<text x="1472" y="446" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">3 / 44</text>
+<text x="40" y="484" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">distance</text>
+<g data-mode="rattle" data-size="1" data-fn="distance"><title>distance · 1 elements · 0.8288× · 0/4 wins</title>
+<rect x="282.00" y="461" width="93.36" height="34" fill="#f4b97d" rx="4"/>
+<text x="328.682" y="485" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.83×</text>
+</g>
+<g data-mode="rattle" data-size="7" data-fn="distance"><title>distance · 7 elements · 0.7481× · 0/4 wins</title>
+<rect x="379.36" y="461" width="93.36" height="34" fill="#d5854a" rx="4"/>
+<text x="426.045" y="485" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.75×</text>
+</g>
+<g data-mode="rattle" data-size="8" data-fn="distance"><title>distance · 8 elements · 0.9537× · 0/4 wins</title>
+<rect x="476.73" y="461" width="93.36" height="34" fill="#efe3d5" rx="4"/>
+<text x="523.409" y="485" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.95×</text>
+</g>
+<g data-mode="rattle" data-size="15" data-fn="distance"><title>distance · 15 elements · 0.8782× · 0/4 wins</title>
+<rect x="574.09" y="461" width="93.36" height="34" fill="#f2cba2" rx="4"/>
+<text x="620.773" y="485" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.88×</text>
+</g>
+<g data-mode="rattle" data-size="31" data-fn="distance"><title>distance · 31 elements · 0.8573× · 0/4 wins</title>
+<rect x="671.45" y="461" width="93.36" height="34" fill="#f3c393" rx="4"/>
+<text x="718.136" y="485" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.86×</text>
+</g>
+<g data-mode="rattle" data-size="64" data-fn="distance"><title>distance · 64 elements · 1.4768× · 3/4 wins</title>
+<rect x="768.82" y="461" width="93.36" height="34" fill="#096b66" rx="4"/>
+<text x="815.5" y="485" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.48×</text>
+</g>
+<g data-mode="rattle" data-size="257" data-fn="distance"><title>distance · 257 elements · 0.6384× · 0/4 wins</title>
+<rect x="866.18" y="461" width="93.36" height="34" fill="#ab4513" rx="4"/>
+<text x="912.864" y="485" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.64×</text>
+</g>
+<g data-mode="rattle" data-size="1024" data-fn="distance"><title>distance · 1,024 elements · 0.6330× · 0/4 wins</title>
+<rect x="963.55" y="461" width="93.36" height="34" fill="#ab4513" rx="4"/>
+<text x="1010.23" y="485" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.63×</text>
+</g>
+<g data-mode="rattle" data-size="8192" data-fn="distance"><title>distance · 8,192 elements · 0.6944× · 0/4 wins</title>
+<rect x="1060.91" y="461" width="93.36" height="34" fill="#ba5b26" rx="4"/>
+<text x="1107.59" y="485" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.69×</text>
+</g>
+<g data-mode="rattle" data-size="65536" data-fn="distance"><title>distance · 65,536 elements · 0.7893× · 0/4 wins</title>
+<rect x="1158.27" y="461" width="93.36" height="34" fill="#e9a264" rx="4"/>
+<text x="1204.95" y="485" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.79×</text>
+</g>
+<g data-mode="rattle" data-size="1048576" data-fn="distance"><title>distance · 1,048,576 elements · 0.9931× · 0/4 wins</title>
+<rect x="1255.64" y="461" width="93.36" height="34" fill="#edefef" rx="4"/>
+<text x="1302.32" y="485" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.99×</text>
+</g>
+<text x="1472" y="484" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">3 / 44</text>
+<text x="40" y="522" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">blend</text>
+<g data-mode="rattle" data-size="1" data-fn="blend"><title>blend · 1 elements · 0.4874× · 0/4 wins</title>
+<rect x="282.00" y="499" width="93.36" height="34" fill="#ab4513" rx="4"/>
+<text x="328.682" y="523" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.49×</text>
+</g>
+<g data-mode="rattle" data-size="7" data-fn="blend"><title>blend · 7 elements · 0.6903× · 0/4 wins</title>
+<rect x="379.36" y="499" width="93.36" height="34" fill="#b85824" rx="4"/>
+<text x="426.045" y="523" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.69×</text>
+</g>
+<g data-mode="rattle" data-size="8" data-fn="blend"><title>blend · 8 elements · 0.8626× · 0/4 wins</title>
+<rect x="476.73" y="499" width="93.36" height="34" fill="#f3c596" rx="4"/>
+<text x="523.409" y="523" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.86×</text>
+</g>
+<g data-mode="rattle" data-size="15" data-fn="blend"><title>blend · 15 elements · 0.8223× · 0/4 wins</title>
+<rect x="574.09" y="499" width="93.36" height="34" fill="#f5b778" rx="4"/>
+<text x="620.773" y="523" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.82×</text>
+</g>
+<g data-mode="rattle" data-size="31" data-fn="blend"><title>blend · 31 elements · 0.8340× · 0/4 wins</title>
+<rect x="671.45" y="499" width="93.36" height="34" fill="#f4bb81" rx="4"/>
+<text x="718.136" y="523" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.83×</text>
+</g>
+<g data-mode="rattle" data-size="64" data-fn="blend"><title>blend · 64 elements · 1.3194× · 3/4 wins</title>
+<rect x="768.82" y="499" width="93.36" height="34" fill="#48a59c" rx="4"/>
+<text x="815.5" y="523" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.32×</text>
+</g>
+<g data-mode="rattle" data-size="257" data-fn="blend"><title>blend · 257 elements · 0.6299× · 0/4 wins</title>
+<rect x="866.18" y="499" width="93.36" height="34" fill="#ab4513" rx="4"/>
+<text x="912.864" y="523" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.63×</text>
+</g>
+<g data-mode="rattle" data-size="1024" data-fn="blend"><title>blend · 1,024 elements · 0.8000× · 0/4 wins</title>
+<rect x="963.55" y="499" width="93.36" height="34" fill="#eeaa6a" rx="4"/>
+<text x="1010.23" y="523" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.80×</text>
+</g>
+<g data-mode="rattle" data-size="8192" data-fn="blend"><title>blend · 8,192 elements · 0.9351× · 0/4 wins</title>
+<rect x="1060.91" y="499" width="93.36" height="34" fill="#f0ddc9" rx="4"/>
+<text x="1107.59" y="523" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.94×</text>
+</g>
+<g data-mode="rattle" data-size="65536" data-fn="blend"><title>blend · 65,536 elements · 0.9608× · 0/4 wins</title>
+<rect x="1158.27" y="499" width="93.36" height="34" fill="#efe5da" rx="4"/>
+<text x="1204.95" y="523" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.96×</text>
+</g>
+<g data-mode="rattle" data-size="1048576" data-fn="blend"><title>blend · 1,048,576 elements · 1.0195× · 0/4 wins</title>
+<rect x="1255.64" y="499" width="93.36" height="34" fill="#e1edee" rx="4"/>
+<text x="1302.32" y="523" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.02×</text>
+</g>
+<text x="1472" y="522" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">3 / 44</text>
+<text x="40" y="560" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">mix</text>
+<g data-mode="rattle" data-size="1" data-fn="mix"><title>mix · 1 elements · 0.7670× · 0/4 wins</title>
+<rect x="282.00" y="537" width="93.36" height="34" fill="#de9256" rx="4"/>
+<text x="328.682" y="561" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.77×</text>
+</g>
+<g data-mode="rattle" data-size="7" data-fn="mix"><title>mix · 7 elements · 0.7739× · 0/4 wins</title>
+<rect x="379.36" y="537" width="93.36" height="34" fill="#e1975a" rx="4"/>
+<text x="426.045" y="561" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.77×</text>
+</g>
+<g data-mode="rattle" data-size="8" data-fn="mix"><title>mix · 8 elements · 1.0132× · 0/4 wins</title>
+<rect x="476.73" y="537" width="93.36" height="34" fill="#e5eff0" rx="4"/>
+<text x="523.409" y="561" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.01×</text>
+</g>
+<g data-mode="rattle" data-size="15" data-fn="mix"><title>mix · 15 elements · 0.9118× · 0/4 wins</title>
+<rect x="574.09" y="537" width="93.36" height="34" fill="#f1d6b9" rx="4"/>
+<text x="620.773" y="561" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.91×</text>
+</g>
+<g data-mode="rattle" data-size="31" data-fn="mix"><title>mix · 31 elements · 0.8934× · 0/4 wins</title>
+<rect x="671.45" y="537" width="93.36" height="34" fill="#f1d0ac" rx="4"/>
+<text x="718.136" y="561" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.89×</text>
+</g>
+<g data-mode="rattle" data-size="64" data-fn="mix"><title>mix · 64 elements · 1.6676× · 3/4 wins</title>
+<rect x="768.82" y="537" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="561" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.67×</text>
+</g>
+<g data-mode="rattle" data-size="257" data-fn="mix"><title>mix · 257 elements · 0.7177× · 0/4 wins</title>
+<rect x="866.18" y="537" width="93.36" height="34" fill="#c66e36" rx="4"/>
+<text x="912.864" y="561" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.72×</text>
+</g>
+<g data-mode="rattle" data-size="1024" data-fn="mix"><title>mix · 1,024 elements · 0.7673× · 0/4 wins</title>
+<rect x="963.55" y="537" width="93.36" height="34" fill="#de9356" rx="4"/>
+<text x="1010.23" y="561" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.77×</text>
+</g>
+<g data-mode="rattle" data-size="8192" data-fn="mix"><title>mix · 8,192 elements · 0.9441× · 0/4 wins</title>
+<rect x="1060.91" y="537" width="93.36" height="34" fill="#efe0cf" rx="4"/>
+<text x="1107.59" y="561" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.94×</text>
+</g>
+<g data-mode="rattle" data-size="65536" data-fn="mix"><title>mix · 65,536 elements · 0.9703× · 0/4 wins</title>
+<rect x="1158.27" y="537" width="93.36" height="34" fill="#eee8e0" rx="4"/>
+<text x="1204.95" y="561" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.97×</text>
+</g>
+<g data-mode="rattle" data-size="1048576" data-fn="mix"><title>mix · 1,048,576 elements · 0.9410× · 0/4 wins</title>
+<rect x="1255.64" y="537" width="93.36" height="34" fill="#efdfcd" rx="4"/>
+<text x="1302.32" y="561" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.94×</text>
+</g>
+<text x="1472" y="560" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">3 / 44</text>
+<text x="40" y="598" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">threshold</text>
+<g data-mode="rattle" data-size="1" data-fn="threshold"><title>threshold · 1 elements · 0.7492× · 0/4 wins</title>
+<rect x="282.00" y="575" width="93.36" height="34" fill="#d6854b" rx="4"/>
+<text x="328.682" y="599" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.75×</text>
+</g>
+<g data-mode="rattle" data-size="7" data-fn="threshold"><title>threshold · 7 elements · 0.8395× · 0/4 wins</title>
+<rect x="379.36" y="575" width="93.36" height="34" fill="#f4bd85" rx="4"/>
+<text x="426.045" y="599" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.84×</text>
+</g>
+<g data-mode="rattle" data-size="8" data-fn="threshold"><title>threshold · 8 elements · 0.9904× · 0/4 wins</title>
+<rect x="476.73" y="575" width="93.36" height="34" fill="#edeeed" rx="4"/>
+<text x="523.409" y="599" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.99×</text>
+</g>
+<g data-mode="rattle" data-size="15" data-fn="threshold"><title>threshold · 15 elements · 0.8679× · 0/4 wins</title>
+<rect x="574.09" y="575" width="93.36" height="34" fill="#f3c79a" rx="4"/>
+<text x="620.773" y="599" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.87×</text>
+</g>
+<g data-mode="rattle" data-size="31" data-fn="threshold"><title>threshold · 31 elements · 0.8924× · 0/4 wins</title>
+<rect x="671.45" y="575" width="93.36" height="34" fill="#f1cfac" rx="4"/>
+<text x="718.136" y="599" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.89×</text>
+</g>
+<g data-mode="rattle" data-size="64" data-fn="threshold"><title>threshold · 64 elements · 1.7579× · 3/4 wins</title>
+<rect x="768.82" y="575" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="599" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.76×</text>
+</g>
+<g data-mode="rattle" data-size="257" data-fn="threshold"><title>threshold · 257 elements · 0.7272× · 0/4 wins</title>
+<rect x="866.18" y="575" width="93.36" height="34" fill="#cb753d" rx="4"/>
+<text x="912.864" y="599" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.73×</text>
+</g>
+<g data-mode="rattle" data-size="1024" data-fn="threshold"><title>threshold · 1,024 elements · 0.7376× · 0/4 wins</title>
+<rect x="963.55" y="575" width="93.36" height="34" fill="#d07d43" rx="4"/>
+<text x="1010.23" y="599" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.74×</text>
+</g>
+<g data-mode="rattle" data-size="8192" data-fn="threshold"><title>threshold · 8,192 elements · 0.9551× · 0/4 wins</title>
+<rect x="1060.91" y="575" width="93.36" height="34" fill="#efe3d6" rx="4"/>
+<text x="1107.59" y="599" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.96×</text>
+</g>
+<g data-mode="rattle" data-size="65536" data-fn="threshold"><title>threshold · 65,536 elements · 0.9266× · 0/4 wins</title>
+<rect x="1158.27" y="575" width="93.36" height="34" fill="#f0dac3" rx="4"/>
+<text x="1204.95" y="599" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.93×</text>
+</g>
+<g data-mode="rattle" data-size="1048576" data-fn="threshold"><title>threshold · 1,048,576 elements · 0.9316× · 0/4 wins</title>
+<rect x="1255.64" y="575" width="93.36" height="34" fill="#f0dcc7" rx="4"/>
+<text x="1302.32" y="599" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.93×</text>
+</g>
+<text x="1472" y="598" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">3 / 44</text>
+<rect x="40.00" y="633" width="1432.00" height="1" fill="#c6d7dd" rx="0"/>
+<text x="40" y="659" fill="#122e3a" font-weight="700" font-size="23" text-anchor="start">Compact Rattle</text>
+<text x="1472" y="659" fill="#425e6a" font-weight="700" font-size="17" text-anchor="end">Wins</text>
+<text x="328.682" y="659" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">1</text>
+<text x="426.045" y="659" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">7</text>
+<text x="523.409" y="659" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">8</text>
+<text x="620.773" y="659" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">15</text>
+<text x="718.136" y="659" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">31</text>
+<text x="815.5" y="659" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">64</text>
+<text x="912.864" y="659" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">257</text>
+<text x="1010.23" y="659" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">1,024</text>
+<text x="1107.59" y="659" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">8 Ki</text>
+<text x="1204.95" y="659" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">64 Ki</text>
+<text x="1302.32" y="659" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">1 Mi</text>
+<text x="40" y="695" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">scaled_add</text>
+<g data-mode="rattle_compact" data-size="1" data-fn="scaled_add"><title>scaled_add · 1 elements · 0.7257× · 0/4 wins</title>
+<rect x="282.00" y="672" width="93.36" height="34" fill="#ca743c" rx="4"/>
+<text x="328.682" y="696" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.73×</text>
+</g>
+<g data-mode="rattle_compact" data-size="7" data-fn="scaled_add"><title>scaled_add · 7 elements · 1.1720× · 4/4 wins</title>
+<rect x="379.36" y="672" width="93.36" height="34" fill="#8dd3cb" rx="4"/>
+<text x="426.045" y="696" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.17×</text>
+</g>
+<g data-mode="rattle_compact" data-size="8" data-fn="scaled_add"><title>scaled_add · 8 elements · 0.9943× · 0/4 wins</title>
+<rect x="476.73" y="672" width="93.36" height="34" fill="#edefef" rx="4"/>
+<text x="523.409" y="696" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.99×</text>
+</g>
+<g data-mode="rattle_compact" data-size="15" data-fn="scaled_add"><title>scaled_add · 15 elements · 1.2834× · 4/4 wins</title>
+<rect x="574.09" y="672" width="93.36" height="34" fill="#58b3aa" rx="4"/>
+<text x="620.773" y="696" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.28×</text>
+</g>
+<g data-mode="rattle_compact" data-size="31" data-fn="scaled_add"><title>scaled_add · 31 elements · 1.0841× · 1/4 wins</title>
+<rect x="671.45" y="672" width="93.36" height="34" fill="#bce2df" rx="4"/>
+<text x="718.136" y="696" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.08×</text>
+</g>
+<g data-mode="rattle_compact" data-size="64" data-fn="scaled_add"><title>scaled_add · 64 elements · 2.2145× · 3/4 wins</title>
+<rect x="768.82" y="672" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="696" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">2.21×</text>
+</g>
+<g data-mode="rattle_compact" data-size="257" data-fn="scaled_add"><title>scaled_add · 257 elements · 0.9877× · 0/4 wins</title>
+<rect x="866.18" y="672" width="93.36" height="34" fill="#ededeb" rx="4"/>
+<text x="912.864" y="696" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.99×</text>
+</g>
+<g data-mode="rattle_compact" data-size="1024" data-fn="scaled_add"><title>scaled_add · 1,024 elements · 0.9739× · 0/4 wins</title>
+<rect x="963.55" y="672" width="93.36" height="34" fill="#eee9e2" rx="4"/>
+<text x="1010.23" y="696" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.97×</text>
+</g>
+<g data-mode="rattle_compact" data-size="8192" data-fn="scaled_add"><title>scaled_add · 8,192 elements · 1.1090× · 3/4 wins</title>
+<rect x="1060.91" y="672" width="93.36" height="34" fill="#aeded9" rx="4"/>
+<text x="1107.59" y="696" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.11×</text>
+</g>
+<g data-mode="rattle_compact" data-size="65536" data-fn="scaled_add"><title>scaled_add · 65,536 elements · 1.1235× · 2/4 wins</title>
+<rect x="1158.27" y="672" width="93.36" height="34" fill="#a6dbd6" rx="4"/>
+<text x="1204.95" y="696" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.12×</text>
+</g>
+<g data-mode="rattle_compact" data-size="1048576" data-fn="scaled_add"><title>scaled_add · 1,048,576 elements · 1.0329× · 0/4 wins</title>
+<rect x="1255.64" y="672" width="93.36" height="34" fill="#d9ebeb" rx="4"/>
+<text x="1302.32" y="696" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.03×</text>
+</g>
+<text x="1472" y="695" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">17 / 44</text>
+<text x="40" y="733" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">saturating</text>
+<g data-mode="rattle_compact" data-size="1" data-fn="saturating"><title>saturating · 1 elements · 0.6299× · 0/4 wins</title>
+<rect x="282.00" y="710" width="93.36" height="34" fill="#ab4513" rx="4"/>
+<text x="328.682" y="734" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.63×</text>
+</g>
+<g data-mode="rattle_compact" data-size="7" data-fn="saturating"><title>saturating · 7 elements · 1.2144× · 4/4 wins</title>
+<rect x="379.36" y="710" width="93.36" height="34" fill="#77cdc2" rx="4"/>
+<text x="426.045" y="734" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.21×</text>
+</g>
+<g data-mode="rattle_compact" data-size="8" data-fn="saturating"><title>saturating · 8 elements · 0.9257× · 0/4 wins</title>
+<rect x="476.73" y="710" width="93.36" height="34" fill="#f0dac3" rx="4"/>
+<text x="523.409" y="734" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.93×</text>
+</g>
+<g data-mode="rattle_compact" data-size="15" data-fn="saturating"><title>saturating · 15 elements · 1.3562× · 4/4 wins</title>
+<rect x="574.09" y="710" width="93.36" height="34" fill="#39978f" rx="4"/>
+<text x="620.773" y="734" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.36×</text>
+</g>
+<g data-mode="rattle_compact" data-size="31" data-fn="saturating"><title>saturating · 31 elements · 1.1815× · 4/4 wins</title>
+<rect x="671.45" y="710" width="93.36" height="34" fill="#88d2c9" rx="4"/>
+<text x="718.136" y="734" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.18×</text>
+</g>
+<g data-mode="rattle_compact" data-size="64" data-fn="saturating"><title>saturating · 64 elements · 2.1676× · 3/4 wins</title>
+<rect x="768.82" y="710" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="734" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">2.17×</text>
+</g>
+<g data-mode="rattle_compact" data-size="257" data-fn="saturating"><title>saturating · 257 elements · 0.9393× · 0/4 wins</title>
+<rect x="866.18" y="710" width="93.36" height="34" fill="#efdecc" rx="4"/>
+<text x="912.864" y="734" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.94×</text>
+</g>
+<g data-mode="rattle_compact" data-size="1024" data-fn="saturating"><title>saturating · 1,024 elements · 0.9446× · 0/4 wins</title>
+<rect x="963.55" y="710" width="93.36" height="34" fill="#efe0cf" rx="4"/>
+<text x="1010.23" y="734" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.94×</text>
+</g>
+<g data-mode="rattle_compact" data-size="8192" data-fn="saturating"><title>saturating · 8,192 elements · 1.0022× · 0/4 wins</title>
+<rect x="1060.91" y="710" width="93.36" height="34" fill="#ecf1f2" rx="4"/>
+<text x="1107.59" y="734" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.00×</text>
+</g>
+<g data-mode="rattle_compact" data-size="65536" data-fn="saturating"><title>saturating · 65,536 elements · 1.0104× · 0/4 wins</title>
+<rect x="1158.27" y="710" width="93.36" height="34" fill="#e7eff0" rx="4"/>
+<text x="1204.95" y="734" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.01×</text>
+</g>
+<g data-mode="rattle_compact" data-size="1048576" data-fn="saturating"><title>saturating · 1,048,576 elements · 1.0186× · 0/4 wins</title>
+<rect x="1255.64" y="710" width="93.36" height="34" fill="#e2eeee" rx="4"/>
+<text x="1302.32" y="734" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.02×</text>
+</g>
+<text x="1472" y="733" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">15 / 44</text>
+<text x="40" y="771" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">distance</text>
+<g data-mode="rattle_compact" data-size="1" data-fn="distance"><title>distance · 1 elements · 0.9312× · 0/4 wins</title>
+<rect x="282.00" y="748" width="93.36" height="34" fill="#f0dcc6" rx="4"/>
+<text x="328.682" y="772" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.93×</text>
+</g>
+<g data-mode="rattle_compact" data-size="7" data-fn="distance"><title>distance · 7 elements · 1.3810× · 4/4 wins</title>
+<rect x="379.36" y="748" width="93.36" height="34" fill="#2e8d87" rx="4"/>
+<text x="426.045" y="772" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.38×</text>
+</g>
+<g data-mode="rattle_compact" data-size="8" data-fn="distance"><title>distance · 8 elements · 1.0406× · 0/4 wins</title>
+<rect x="476.73" y="748" width="93.36" height="34" fill="#d5eae9" rx="4"/>
+<text x="523.409" y="772" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.04×</text>
+</g>
+<g data-mode="rattle_compact" data-size="15" data-fn="distance"><title>distance · 15 elements · 1.4585× · 4/4 wins</title>
+<rect x="574.09" y="748" width="93.36" height="34" fill="#10716c" rx="4"/>
+<text x="620.773" y="772" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.46×</text>
+</g>
+<g data-mode="rattle_compact" data-size="31" data-fn="distance"><title>distance · 31 elements · 1.3227× · 4/4 wins</title>
+<rect x="671.45" y="748" width="93.36" height="34" fill="#47a49b" rx="4"/>
+<text x="718.136" y="772" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.32×</text>
+</g>
+<g data-mode="rattle_compact" data-size="64" data-fn="distance"><title>distance · 64 elements · 1.4664× · 3/4 wins</title>
+<rect x="768.82" y="748" width="93.36" height="34" fill="#0d6f6a" rx="4"/>
+<text x="815.5" y="772" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.47×</text>
+</g>
+<g data-mode="rattle_compact" data-size="257" data-fn="distance"><title>distance · 257 elements · 0.9790× · 0/4 wins</title>
+<rect x="866.18" y="748" width="93.36" height="34" fill="#eeebe6" rx="4"/>
+<text x="912.864" y="772" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.98×</text>
+</g>
+<g data-mode="rattle_compact" data-size="1024" data-fn="distance"><title>distance · 1,024 elements · 0.9574× · 0/4 wins</title>
+<rect x="963.55" y="748" width="93.36" height="34" fill="#efe4d8" rx="4"/>
+<text x="1010.23" y="772" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.96×</text>
+</g>
+<g data-mode="rattle_compact" data-size="8192" data-fn="distance"><title>distance · 8,192 elements · 0.9990× · 0/4 wins</title>
+<rect x="1060.91" y="748" width="93.36" height="34" fill="#edf1f2" rx="4"/>
+<text x="1107.59" y="772" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.00×</text>
+</g>
+<g data-mode="rattle_compact" data-size="65536" data-fn="distance"><title>distance · 65,536 elements · 0.9587× · 0/4 wins</title>
+<rect x="1158.27" y="748" width="93.36" height="34" fill="#efe5d9" rx="4"/>
+<text x="1204.95" y="772" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.96×</text>
+</g>
+<g data-mode="rattle_compact" data-size="1048576" data-fn="distance"><title>distance · 1,048,576 elements · 0.9021× · 0/4 wins</title>
+<rect x="1255.64" y="748" width="93.36" height="34" fill="#f1d2b2" rx="4"/>
+<text x="1302.32" y="772" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.90×</text>
+</g>
+<text x="1472" y="771" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">15 / 44</text>
+<text x="40" y="809" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">blend</text>
+<g data-mode="rattle_compact" data-size="1" data-fn="blend"><title>blend · 1 elements · 0.6083× · 0/4 wins</title>
+<rect x="282.00" y="786" width="93.36" height="34" fill="#ab4513" rx="4"/>
+<text x="328.682" y="810" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.61×</text>
+</g>
+<g data-mode="rattle_compact" data-size="7" data-fn="blend"><title>blend · 7 elements · 1.4524× · 4/4 wins</title>
+<rect x="379.36" y="786" width="93.36" height="34" fill="#12746e" rx="4"/>
+<text x="426.045" y="810" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.45×</text>
+</g>
+<g data-mode="rattle_compact" data-size="8" data-fn="blend"><title>blend · 8 elements · 0.9426× · 0/4 wins</title>
+<rect x="476.73" y="786" width="93.36" height="34" fill="#efe0ce" rx="4"/>
+<text x="523.409" y="810" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.94×</text>
+</g>
+<g data-mode="rattle_compact" data-size="15" data-fn="blend"><title>blend · 15 elements · 1.6055× · 4/4 wins</title>
+<rect x="574.09" y="786" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="620.773" y="810" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.61×</text>
+</g>
+<g data-mode="rattle_compact" data-size="31" data-fn="blend"><title>blend · 31 elements · 1.5242× · 4/4 wins</title>
+<rect x="671.45" y="786" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="718.136" y="810" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.52×</text>
+</g>
+<g data-mode="rattle_compact" data-size="64" data-fn="blend"><title>blend · 64 elements · 2.1359× · 3/4 wins</title>
+<rect x="768.82" y="786" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="810" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">2.14×</text>
+</g>
+<g data-mode="rattle_compact" data-size="257" data-fn="blend"><title>blend · 257 elements · 1.0669× · 0/4 wins</title>
+<rect x="866.18" y="786" width="93.36" height="34" fill="#c6e5e3" rx="4"/>
+<text x="912.864" y="810" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.07×</text>
+</g>
+<g data-mode="rattle_compact" data-size="1024" data-fn="blend"><title>blend · 1,024 elements · 1.0176× · 0/4 wins</title>
+<rect x="963.55" y="786" width="93.36" height="34" fill="#e2eeef" rx="4"/>
+<text x="1010.23" y="810" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.02×</text>
+</g>
+<g data-mode="rattle_compact" data-size="8192" data-fn="blend"><title>blend · 8,192 elements · 1.0172× · 0/4 wins</title>
+<rect x="1060.91" y="786" width="93.36" height="34" fill="#e3eeef" rx="4"/>
+<text x="1107.59" y="810" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.02×</text>
+</g>
+<g data-mode="rattle_compact" data-size="65536" data-fn="blend"><title>blend · 65,536 elements · 1.0179× · 0/4 wins</title>
+<rect x="1158.27" y="786" width="93.36" height="34" fill="#e2eeef" rx="4"/>
+<text x="1204.95" y="810" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.02×</text>
+</g>
+<g data-mode="rattle_compact" data-size="1048576" data-fn="blend"><title>blend · 1,048,576 elements · 0.9817× · 0/4 wins</title>
+<rect x="1255.64" y="786" width="93.36" height="34" fill="#eeece7" rx="4"/>
+<text x="1302.32" y="810" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.98×</text>
+</g>
+<text x="1472" y="809" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">15 / 44</text>
+<text x="40" y="847" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">mix</text>
+<g data-mode="rattle_compact" data-size="1" data-fn="mix"><title>mix · 1 elements · 0.6513× · 0/4 wins</title>
+<rect x="282.00" y="824" width="93.36" height="34" fill="#ab4513" rx="4"/>
+<text x="328.682" y="848" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.65×</text>
+</g>
+<g data-mode="rattle_compact" data-size="7" data-fn="mix"><title>mix · 7 elements · 1.4232× · 4/4 wins</title>
+<rect x="379.36" y="824" width="93.36" height="34" fill="#1e7e78" rx="4"/>
+<text x="426.045" y="848" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.42×</text>
+</g>
+<g data-mode="rattle_compact" data-size="8" data-fn="mix"><title>mix · 8 elements · 0.9336× · 0/4 wins</title>
+<rect x="476.73" y="824" width="93.36" height="34" fill="#f0ddc8" rx="4"/>
+<text x="523.409" y="848" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.93×</text>
+</g>
+<g data-mode="rattle_compact" data-size="15" data-fn="mix"><title>mix · 15 elements · 1.4669× · 4/4 wins</title>
+<rect x="574.09" y="824" width="93.36" height="34" fill="#0d6e6a" rx="4"/>
+<text x="620.773" y="848" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.47×</text>
+</g>
+<g data-mode="rattle_compact" data-size="31" data-fn="mix"><title>mix · 31 elements · 1.3347× · 4/4 wins</title>
+<rect x="671.45" y="824" width="93.36" height="34" fill="#429f97" rx="4"/>
+<text x="718.136" y="848" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.33×</text>
+</g>
+<g data-mode="rattle_compact" data-size="64" data-fn="mix"><title>mix · 64 elements · 2.0711× · 3/4 wins</title>
+<rect x="768.82" y="824" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="848" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">2.07×</text>
+</g>
+<g data-mode="rattle_compact" data-size="257" data-fn="mix"><title>mix · 257 elements · 0.9668× · 0/4 wins</title>
+<rect x="866.18" y="824" width="93.36" height="34" fill="#eee7de" rx="4"/>
+<text x="912.864" y="848" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.97×</text>
+</g>
+<g data-mode="rattle_compact" data-size="1024" data-fn="mix"><title>mix · 1,024 elements · 0.9066× · 0/4 wins</title>
+<rect x="963.55" y="824" width="93.36" height="34" fill="#f1d4b6" rx="4"/>
+<text x="1010.23" y="848" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.91×</text>
+</g>
+<g data-mode="rattle_compact" data-size="8192" data-fn="mix"><title>mix · 8,192 elements · 0.9919× · 0/4 wins</title>
+<rect x="1060.91" y="824" width="93.36" height="34" fill="#edefee" rx="4"/>
+<text x="1107.59" y="848" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.99×</text>
+</g>
+<g data-mode="rattle_compact" data-size="65536" data-fn="mix"><title>mix · 65,536 elements · 0.9841× · 0/4 wins</title>
+<rect x="1158.27" y="824" width="93.36" height="34" fill="#eeece9" rx="4"/>
+<text x="1204.95" y="848" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.98×</text>
+</g>
+<g data-mode="rattle_compact" data-size="1048576" data-fn="mix"><title>mix · 1,048,576 elements · 0.9748× · 0/4 wins</title>
+<rect x="1255.64" y="824" width="93.36" height="34" fill="#eee9e3" rx="4"/>
+<text x="1302.32" y="848" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.97×</text>
+</g>
+<text x="1472" y="847" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">15 / 44</text>
+<text x="40" y="885" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">threshold</text>
+<g data-mode="rattle_compact" data-size="1" data-fn="threshold"><title>threshold · 1 elements · 0.7659× · 0/4 wins</title>
+<rect x="282.00" y="862" width="93.36" height="34" fill="#de9255" rx="4"/>
+<text x="328.682" y="886" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.77×</text>
+</g>
+<g data-mode="rattle_compact" data-size="7" data-fn="threshold"><title>threshold · 7 elements · 1.4405× · 4/4 wins</title>
+<rect x="379.36" y="862" width="93.36" height="34" fill="#177872" rx="4"/>
+<text x="426.045" y="886" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.44×</text>
+</g>
+<g data-mode="rattle_compact" data-size="8" data-fn="threshold"><title>threshold · 8 elements · 0.9292× · 0/4 wins</title>
+<rect x="476.73" y="862" width="93.36" height="34" fill="#f0dbc5" rx="4"/>
+<text x="523.409" y="886" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.93×</text>
+</g>
+<g data-mode="rattle_compact" data-size="15" data-fn="threshold"><title>threshold · 15 elements · 1.5552× · 4/4 wins</title>
+<rect x="574.09" y="862" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="620.773" y="886" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.56×</text>
+</g>
+<g data-mode="rattle_compact" data-size="31" data-fn="threshold"><title>threshold · 31 elements · 1.3880× · 4/4 wins</title>
+<rect x="671.45" y="862" width="93.36" height="34" fill="#2c8b84" rx="4"/>
+<text x="718.136" y="886" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.39×</text>
+</g>
+<g data-mode="rattle_compact" data-size="64" data-fn="threshold"><title>threshold · 64 elements · 2.1670× · 3/4 wins</title>
+<rect x="768.82" y="862" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="886" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">2.17×</text>
+</g>
+<g data-mode="rattle_compact" data-size="257" data-fn="threshold"><title>threshold · 257 elements · 0.9724× · 0/4 wins</title>
+<rect x="866.18" y="862" width="93.36" height="34" fill="#eee9e1" rx="4"/>
+<text x="912.864" y="886" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.97×</text>
+</g>
+<g data-mode="rattle_compact" data-size="1024" data-fn="threshold"><title>threshold · 1,024 elements · 0.9180× · 0/4 wins</title>
+<rect x="963.55" y="862" width="93.36" height="34" fill="#f0d8bd" rx="4"/>
+<text x="1010.23" y="886" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.92×</text>
+</g>
+<g data-mode="rattle_compact" data-size="8192" data-fn="threshold"><title>threshold · 8,192 elements · 1.0029× · 0/4 wins</title>
+<rect x="1060.91" y="862" width="93.36" height="34" fill="#ebf0f2" rx="4"/>
+<text x="1107.59" y="886" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.00×</text>
+</g>
+<g data-mode="rattle_compact" data-size="65536" data-fn="threshold"><title>threshold · 65,536 elements · 0.9890× · 0/4 wins</title>
+<rect x="1158.27" y="862" width="93.36" height="34" fill="#edeeec" rx="4"/>
+<text x="1204.95" y="886" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.99×</text>
+</g>
+<g data-mode="rattle_compact" data-size="1048576" data-fn="threshold"><title>threshold · 1,048,576 elements · 0.9345× · 0/4 wins</title>
+<rect x="1255.64" y="862" width="93.36" height="34" fill="#f0ddc9" rx="4"/>
+<text x="1302.32" y="886" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.93×</text>
+</g>
+<text x="1472" y="885" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">15 / 44</text>
+<rect x="40.00" y="920" width="1432.00" height="1" fill="#c6d7dd" rx="0"/>
+<text x="40" y="946" fill="#122e3a" font-weight="700" font-size="23" text-anchor="start">Compact Rust</text>
+<text x="1472" y="946" fill="#425e6a" font-weight="700" font-size="17" text-anchor="end">Wins</text>
+<text x="328.682" y="946" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">1</text>
+<text x="426.045" y="946" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">7</text>
+<text x="523.409" y="946" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">8</text>
+<text x="620.773" y="946" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">15</text>
+<text x="718.136" y="946" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">31</text>
+<text x="815.5" y="946" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">64</text>
+<text x="912.864" y="946" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">257</text>
+<text x="1010.23" y="946" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">1,024</text>
+<text x="1107.59" y="946" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">8 Ki</text>
+<text x="1204.95" y="946" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">64 Ki</text>
+<text x="1302.32" y="946" fill="#425e6a" font-weight="700" font-size="17" text-anchor="middle">1 Mi</text>
+<text x="40" y="982" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">scaled_add</text>
+<g data-mode="compact" data-size="1" data-fn="scaled_add"><title>scaled_add · 1 elements · 0.7421× · 0/4 wins</title>
+<rect x="282.00" y="959" width="93.36" height="34" fill="#d28046" rx="4"/>
+<text x="328.682" y="983" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.74×</text>
+</g>
+<g data-mode="compact" data-size="7" data-fn="scaled_add"><title>scaled_add · 7 elements · 1.3392× · 4/4 wins</title>
+<rect x="379.36" y="959" width="93.36" height="34" fill="#409d95" rx="4"/>
+<text x="426.045" y="983" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.34×</text>
+</g>
+<g data-mode="compact" data-size="8" data-fn="scaled_add"><title>scaled_add · 8 elements · 1.0439× · 0/4 wins</title>
+<rect x="476.73" y="959" width="93.36" height="34" fill="#d3e9e8" rx="4"/>
+<text x="523.409" y="983" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.04×</text>
+</g>
+<g data-mode="compact" data-size="15" data-fn="scaled_add"><title>scaled_add · 15 elements · 1.5262× · 4/4 wins</title>
+<rect x="574.09" y="959" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="620.773" y="983" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.53×</text>
+</g>
+<g data-mode="compact" data-size="31" data-fn="scaled_add"><title>scaled_add · 31 elements · 1.5477× · 4/4 wins</title>
+<rect x="671.45" y="959" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="718.136" y="983" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.55×</text>
+</g>
+<g data-mode="compact" data-size="64" data-fn="scaled_add"><title>scaled_add · 64 elements · 2.1727× · 3/4 wins</title>
+<rect x="768.82" y="959" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="983" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">2.17×</text>
+</g>
+<g data-mode="compact" data-size="257" data-fn="scaled_add"><title>scaled_add · 257 elements · 1.0911× · 0/4 wins</title>
+<rect x="866.18" y="959" width="93.36" height="34" fill="#b8e1dd" rx="4"/>
+<text x="912.864" y="983" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.09×</text>
+</g>
+<g data-mode="compact" data-size="1024" data-fn="scaled_add"><title>scaled_add · 1,024 elements · 1.0581× · 1/4 wins</title>
+<rect x="963.55" y="959" width="93.36" height="34" fill="#cbe6e5" rx="4"/>
+<text x="1010.23" y="983" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.06×</text>
+</g>
+<g data-mode="compact" data-size="8192" data-fn="scaled_add"><title>scaled_add · 8,192 elements · 1.1077× · 2/4 wins</title>
+<rect x="1060.91" y="959" width="93.36" height="34" fill="#afded9" rx="4"/>
+<text x="1107.59" y="983" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.11×</text>
+</g>
+<g data-mode="compact" data-size="65536" data-fn="scaled_add"><title>scaled_add · 65,536 elements · 1.0968× · 1/4 wins</title>
+<rect x="1158.27" y="959" width="93.36" height="34" fill="#b5e0dc" rx="4"/>
+<text x="1204.95" y="983" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.10×</text>
+</g>
+<g data-mode="compact" data-size="1048576" data-fn="scaled_add"><title>scaled_add · 1,048,576 elements · 1.0225× · 0/4 wins</title>
+<rect x="1255.64" y="959" width="93.36" height="34" fill="#dfeded" rx="4"/>
+<text x="1302.32" y="983" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.02×</text>
+</g>
+<text x="1472" y="982" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">19 / 44</text>
+<text x="40" y="1020" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">saturating</text>
+<g data-mode="compact" data-size="1" data-fn="saturating"><title>saturating · 1 elements · 0.7290× · 0/4 wins</title>
+<rect x="282.00" y="997" width="93.36" height="34" fill="#cc763e" rx="4"/>
+<text x="328.682" y="1021" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.73×</text>
+</g>
+<g data-mode="compact" data-size="7" data-fn="saturating"><title>saturating · 7 elements · 1.4173× · 4/4 wins</title>
+<rect x="379.36" y="997" width="93.36" height="34" fill="#20807a" rx="4"/>
+<text x="426.045" y="1021" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.42×</text>
+</g>
+<g data-mode="compact" data-size="8" data-fn="saturating"><title>saturating · 8 elements · 0.9259× · 0/4 wins</title>
+<rect x="476.73" y="997" width="93.36" height="34" fill="#f0dac3" rx="4"/>
+<text x="523.409" y="1021" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.93×</text>
+</g>
+<g data-mode="compact" data-size="15" data-fn="saturating"><title>saturating · 15 elements · 1.3109× · 4/4 wins</title>
+<rect x="574.09" y="997" width="93.36" height="34" fill="#4ca89f" rx="4"/>
+<text x="620.773" y="1021" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.31×</text>
+</g>
+<g data-mode="compact" data-size="31" data-fn="saturating"><title>saturating · 31 elements · 1.2957× · 3/4 wins</title>
+<rect x="671.45" y="997" width="93.36" height="34" fill="#52aea5" rx="4"/>
+<text x="718.136" y="1021" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.30×</text>
+</g>
+<g data-mode="compact" data-size="64" data-fn="saturating"><title>saturating · 64 elements · 2.0771× · 3/4 wins</title>
+<rect x="768.82" y="997" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="1021" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">2.08×</text>
+</g>
+<g data-mode="compact" data-size="257" data-fn="saturating"><title>saturating · 257 elements · 1.0424× · 1/4 wins</title>
+<rect x="866.18" y="997" width="93.36" height="34" fill="#d4e9e9" rx="4"/>
+<text x="912.864" y="1021" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.04×</text>
+</g>
+<g data-mode="compact" data-size="1024" data-fn="saturating"><title>saturating · 1,024 elements · 1.0169× · 0/4 wins</title>
+<rect x="963.55" y="997" width="93.36" height="34" fill="#e3eeef" rx="4"/>
+<text x="1010.23" y="1021" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.02×</text>
+</g>
+<g data-mode="compact" data-size="8192" data-fn="saturating"><title>saturating · 8,192 elements · 1.0003× · 0/4 wins</title>
+<rect x="1060.91" y="997" width="93.36" height="34" fill="#edf1f3" rx="4"/>
+<text x="1107.59" y="1021" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.00×</text>
+</g>
+<g data-mode="compact" data-size="65536" data-fn="saturating"><title>saturating · 65,536 elements · 1.0167× · 0/4 wins</title>
+<rect x="1158.27" y="997" width="93.36" height="34" fill="#e3eeef" rx="4"/>
+<text x="1204.95" y="1021" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.02×</text>
+</g>
+<g data-mode="compact" data-size="1048576" data-fn="saturating"><title>saturating · 1,048,576 elements · 0.9999× · 0/4 wins</title>
+<rect x="1255.64" y="997" width="93.36" height="34" fill="#edf1f3" rx="4"/>
+<text x="1302.32" y="1021" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.00×</text>
+</g>
+<text x="1472" y="1020" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">15 / 44</text>
+<text x="40" y="1058" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">distance</text>
+<g data-mode="compact" data-size="1" data-fn="distance"><title>distance · 1 elements · 0.9765× · 0/4 wins</title>
+<rect x="282.00" y="1035" width="93.36" height="34" fill="#eeeae4" rx="4"/>
+<text x="328.682" y="1059" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.98×</text>
+</g>
+<g data-mode="compact" data-size="7" data-fn="distance"><title>distance · 7 elements · 1.7562× · 4/4 wins</title>
+<rect x="379.36" y="1035" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="426.045" y="1059" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.76×</text>
+</g>
+<g data-mode="compact" data-size="8" data-fn="distance"><title>distance · 8 elements · 1.0252× · 0/4 wins</title>
+<rect x="476.73" y="1035" width="93.36" height="34" fill="#deeced" rx="4"/>
+<text x="523.409" y="1059" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.03×</text>
+</g>
+<g data-mode="compact" data-size="15" data-fn="distance"><title>distance · 15 elements · 1.5570× · 4/4 wins</title>
+<rect x="574.09" y="1035" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="620.773" y="1059" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.56×</text>
+</g>
+<g data-mode="compact" data-size="31" data-fn="distance"><title>distance · 31 elements · 1.1913× · 2/4 wins</title>
+<rect x="671.45" y="1035" width="93.36" height="34" fill="#83d0c7" rx="4"/>
+<text x="718.136" y="1059" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.19×</text>
+</g>
+<g data-mode="compact" data-size="64" data-fn="distance"><title>distance · 64 elements · 1.8165× · 3/4 wins</title>
+<rect x="768.82" y="1035" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="1059" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.82×</text>
+</g>
+<g data-mode="compact" data-size="257" data-fn="distance"><title>distance · 257 elements · 1.1159× · 1/4 wins</title>
+<rect x="866.18" y="1035" width="93.36" height="34" fill="#aadcd7" rx="4"/>
+<text x="912.864" y="1059" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.12×</text>
+</g>
+<g data-mode="compact" data-size="1024" data-fn="distance"><title>distance · 1,024 elements · 1.0563× · 2/4 wins</title>
+<rect x="963.55" y="1035" width="93.36" height="34" fill="#cce7e5" rx="4"/>
+<text x="1010.23" y="1059" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.06×</text>
+</g>
+<g data-mode="compact" data-size="8192" data-fn="distance"><title>distance · 8,192 elements · 0.9817× · 0/4 wins</title>
+<rect x="1060.91" y="1035" width="93.36" height="34" fill="#eeece7" rx="4"/>
+<text x="1107.59" y="1059" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.98×</text>
+</g>
+<g data-mode="compact" data-size="65536" data-fn="distance"><title>distance · 65,536 elements · 0.9583× · 0/4 wins</title>
+<rect x="1158.27" y="1035" width="93.36" height="34" fill="#efe4d8" rx="4"/>
+<text x="1204.95" y="1059" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.96×</text>
+</g>
+<g data-mode="compact" data-size="1048576" data-fn="distance"><title>distance · 1,048,576 elements · 0.9272× · 0/4 wins</title>
+<rect x="1255.64" y="1035" width="93.36" height="34" fill="#f0dbc4" rx="4"/>
+<text x="1302.32" y="1059" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.93×</text>
+</g>
+<text x="1472" y="1058" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">16 / 44</text>
+<text x="40" y="1096" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">blend</text>
+<g data-mode="compact" data-size="1" data-fn="blend"><title>blend · 1 elements · 0.6090× · 0/4 wins</title>
+<rect x="282.00" y="1073" width="93.36" height="34" fill="#ab4513" rx="4"/>
+<text x="328.682" y="1097" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">0.61×</text>
+</g>
+<g data-mode="compact" data-size="7" data-fn="blend"><title>blend · 7 elements · 1.3720× · 4/4 wins</title>
+<rect x="379.36" y="1073" width="93.36" height="34" fill="#32918a" rx="4"/>
+<text x="426.045" y="1097" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.37×</text>
+</g>
+<g data-mode="compact" data-size="8" data-fn="blend"><title>blend · 8 elements · 1.0080× · 0/4 wins</title>
+<rect x="476.73" y="1073" width="93.36" height="34" fill="#e8eff1" rx="4"/>
+<text x="523.409" y="1097" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.01×</text>
+</g>
+<g data-mode="compact" data-size="15" data-fn="blend"><title>blend · 15 elements · 1.9199× · 4/4 wins</title>
+<rect x="574.09" y="1073" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="620.773" y="1097" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.92×</text>
+</g>
+<g data-mode="compact" data-size="31" data-fn="blend"><title>blend · 31 elements · 1.7938× · 4/4 wins</title>
+<rect x="671.45" y="1073" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="718.136" y="1097" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.79×</text>
+</g>
+<g data-mode="compact" data-size="64" data-fn="blend"><title>blend · 64 elements · 2.2336× · 4/4 wins</title>
+<rect x="768.82" y="1073" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="1097" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">2.23×</text>
+</g>
+<g data-mode="compact" data-size="257" data-fn="blend"><title>blend · 257 elements · 1.1166× · 2/4 wins</title>
+<rect x="866.18" y="1073" width="93.36" height="34" fill="#aadcd7" rx="4"/>
+<text x="912.864" y="1097" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.12×</text>
+</g>
+<g data-mode="compact" data-size="1024" data-fn="blend"><title>blend · 1,024 elements · 1.1602× · 2/4 wins</title>
+<rect x="963.55" y="1073" width="93.36" height="34" fill="#93d5ce" rx="4"/>
+<text x="1010.23" y="1097" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.16×</text>
+</g>
+<g data-mode="compact" data-size="8192" data-fn="blend"><title>blend · 8,192 elements · 1.1359× · 2/4 wins</title>
+<rect x="1060.91" y="1073" width="93.36" height="34" fill="#a0d9d3" rx="4"/>
+<text x="1107.59" y="1097" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.14×</text>
+</g>
+<g data-mode="compact" data-size="65536" data-fn="blend"><title>blend · 65,536 elements · 1.0911× · 0/4 wins</title>
+<rect x="1158.27" y="1073" width="93.36" height="34" fill="#b8e1dd" rx="4"/>
+<text x="1204.95" y="1097" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.09×</text>
+</g>
+<g data-mode="compact" data-size="1048576" data-fn="blend"><title>blend · 1,048,576 elements · 1.0331× · 0/4 wins</title>
+<rect x="1255.64" y="1073" width="93.36" height="34" fill="#d9ebeb" rx="4"/>
+<text x="1302.32" y="1097" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.03×</text>
+</g>
+<text x="1472" y="1096" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">22 / 44</text>
+<text x="40" y="1134" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">mix</text>
+<g data-mode="compact" data-size="1" data-fn="mix"><title>mix · 1 elements · 0.7703× · 0/4 wins</title>
+<rect x="282.00" y="1111" width="93.36" height="34" fill="#e09558" rx="4"/>
+<text x="328.682" y="1135" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.77×</text>
+</g>
+<g data-mode="compact" data-size="7" data-fn="mix"><title>mix · 7 elements · 1.7394× · 4/4 wins</title>
+<rect x="379.36" y="1111" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="426.045" y="1135" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.74×</text>
+</g>
+<g data-mode="compact" data-size="8" data-fn="mix"><title>mix · 8 elements · 1.0179× · 0/4 wins</title>
+<rect x="476.73" y="1111" width="93.36" height="34" fill="#e2eeef" rx="4"/>
+<text x="523.409" y="1135" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.02×</text>
+</g>
+<g data-mode="compact" data-size="15" data-fn="mix"><title>mix · 15 elements · 1.4688× · 4/4 wins</title>
+<rect x="574.09" y="1111" width="93.36" height="34" fill="#0c6e69" rx="4"/>
+<text x="620.773" y="1135" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.47×</text>
+</g>
+<g data-mode="compact" data-size="31" data-fn="mix"><title>mix · 31 elements · 1.4464× · 4/4 wins</title>
+<rect x="671.45" y="1111" width="93.36" height="34" fill="#147670" rx="4"/>
+<text x="718.136" y="1135" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.45×</text>
+</g>
+<g data-mode="compact" data-size="64" data-fn="mix"><title>mix · 64 elements · 2.1279× · 3/4 wins</title>
+<rect x="768.82" y="1111" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="1135" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">2.13×</text>
+</g>
+<g data-mode="compact" data-size="257" data-fn="mix"><title>mix · 257 elements · 1.0567× · 1/4 wins</title>
+<rect x="866.18" y="1111" width="93.36" height="34" fill="#cce7e5" rx="4"/>
+<text x="912.864" y="1135" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.06×</text>
+</g>
+<g data-mode="compact" data-size="1024" data-fn="mix"><title>mix · 1,024 elements · 0.9882× · 0/4 wins</title>
+<rect x="963.55" y="1111" width="93.36" height="34" fill="#ededec" rx="4"/>
+<text x="1010.23" y="1135" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.99×</text>
+</g>
+<g data-mode="compact" data-size="8192" data-fn="mix"><title>mix · 8,192 elements · 1.0014× · 0/4 wins</title>
+<rect x="1060.91" y="1111" width="93.36" height="34" fill="#ecf1f3" rx="4"/>
+<text x="1107.59" y="1135" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.00×</text>
+</g>
+<g data-mode="compact" data-size="65536" data-fn="mix"><title>mix · 65,536 elements · 1.0128× · 0/4 wins</title>
+<rect x="1158.27" y="1111" width="93.36" height="34" fill="#e5eff0" rx="4"/>
+<text x="1204.95" y="1135" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.01×</text>
+</g>
+<g data-mode="compact" data-size="1048576" data-fn="mix"><title>mix · 1,048,576 elements · 0.9569× · 0/4 wins</title>
+<rect x="1255.64" y="1111" width="93.36" height="34" fill="#efe4d7" rx="4"/>
+<text x="1302.32" y="1135" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.96×</text>
+</g>
+<text x="1472" y="1134" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">16 / 44</text>
+<text x="40" y="1172" fill="#122e3a" font-weight="400" font-size="18" text-anchor="start" font-family="DejaVu Sans Mono, monospace">threshold</text>
+<g data-mode="compact" data-size="1" data-fn="threshold"><title>threshold · 1 elements · 0.8357× · 0/4 wins</title>
+<rect x="282.00" y="1149" width="93.36" height="34" fill="#f4bc83" rx="4"/>
+<text x="328.682" y="1173" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.84×</text>
+</g>
+<g data-mode="compact" data-size="7" data-fn="threshold"><title>threshold · 7 elements · 1.6865× · 4/4 wins</title>
+<rect x="379.36" y="1149" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="426.045" y="1173" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.69×</text>
+</g>
+<g data-mode="compact" data-size="8" data-fn="threshold"><title>threshold · 8 elements · 0.9993× · 0/4 wins</title>
+<rect x="476.73" y="1149" width="93.36" height="34" fill="#edf1f3" rx="4"/>
+<text x="523.409" y="1173" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.00×</text>
+</g>
+<g data-mode="compact" data-size="15" data-fn="threshold"><title>threshold · 15 elements · 1.5535× · 4/4 wins</title>
+<rect x="574.09" y="1149" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="620.773" y="1173" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.55×</text>
+</g>
+<g data-mode="compact" data-size="31" data-fn="threshold"><title>threshold · 31 elements · 1.4431× · 4/4 wins</title>
+<rect x="671.45" y="1149" width="93.36" height="34" fill="#167772" rx="4"/>
+<text x="718.136" y="1173" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">1.44×</text>
+</g>
+<g data-mode="compact" data-size="64" data-fn="threshold"><title>threshold · 64 elements · 2.1814× · 3/4 wins</title>
+<rect x="768.82" y="1149" width="93.36" height="34" fill="#00635f" rx="4"/>
+<text x="815.5" y="1173" fill="#ffffff" font-weight="700" font-size="19" text-anchor="middle">2.18×</text>
+</g>
+<g data-mode="compact" data-size="257" data-fn="threshold"><title>threshold · 257 elements · 1.0419× · 0/4 wins</title>
+<rect x="866.18" y="1149" width="93.36" height="34" fill="#d4e9e9" rx="4"/>
+<text x="912.864" y="1173" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.04×</text>
+</g>
+<g data-mode="compact" data-size="1024" data-fn="threshold"><title>threshold · 1,024 elements · 1.0522× · 0/4 wins</title>
+<rect x="963.55" y="1149" width="93.36" height="34" fill="#cee7e6" rx="4"/>
+<text x="1010.23" y="1173" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.05×</text>
+</g>
+<g data-mode="compact" data-size="8192" data-fn="threshold"><title>threshold · 8,192 elements · 1.0844× · 1/4 wins</title>
+<rect x="1060.91" y="1149" width="93.36" height="34" fill="#bce2df" rx="4"/>
+<text x="1107.59" y="1173" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.08×</text>
+</g>
+<g data-mode="compact" data-size="65536" data-fn="threshold"><title>threshold · 65,536 elements · 1.0192× · 0/4 wins</title>
+<rect x="1158.27" y="1149" width="93.36" height="34" fill="#e1edee" rx="4"/>
+<text x="1204.95" y="1173" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">1.02×</text>
+</g>
+<g data-mode="compact" data-size="1048576" data-fn="threshold"><title>threshold · 1,048,576 elements · 0.9686× · 0/4 wins</title>
+<rect x="1255.64" y="1149" width="93.36" height="34" fill="#eee8df" rx="4"/>
+<text x="1302.32" y="1173" fill="#07191d" font-weight="700" font-size="19" text-anchor="middle">0.97×</text>
+</g>
+<text x="1472" y="1172" fill="#122e3a" font-weight="700" font-size="17" text-anchor="end">16 / 44</text>
+<rect x="40.00" y="1206" width="1432.00" height="1" fill="#c6d7dd" rx="0"/>
+<text x="40" y="1233" fill="#425e6a" font-weight="400" font-size="17" text-anchor="start">Cells show median speedup across alignments. The top panel pools only cases measured in all three modes.</text>
+<text x="40" y="1259" fill="#425e6a" font-weight="400" font-size="17" text-anchor="start">Wins count individual nonempty cases at ≥1.10× with faster batches in at least 10 of 12 pairs. A dash indicates missing data.</text>
+<text x="40" y="1285" fill="#425e6a" font-weight="400" font-size="16" text-anchor="start">A case combines one function, array length and source/destination alignment.    Ki = 1,024.    Mi = 1,048,576.</text>
+</svg>

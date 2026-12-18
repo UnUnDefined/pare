@@ -110,12 +110,28 @@ class _Loop:
     registers shared by disjoint subtrees, without stack spills.
     """
 
-    def __init__(self, expr, vector):
+    def __init__(self, expr, vector, compact=False):
         self.vector = vector
         self.ops = []
         self.accesses = []
         self.splats = {}
         self.saturation = []
+        self.compact = compact
+        self.commuted = []
+        self.reuse = {}
+        if vector and compact:
+            # Reuse a lane load across repeated reads of the same operand.
+            # The high registers stay live through this vector's last ALU op.
+            def uses(node, leaf):
+                if type(node) is not list:
+                    return int(node == leaf)
+                return uses(node[1], leaf) + uses(node[2], leaf)
+
+            for name in MEMORY:
+                if uses(expr, name) > 1:
+                    reg = str(15 - len(self.reuse))
+                    self.reuse[name] = reg
+                    self.ops.append(f"vmov {reg} (vaddress {self.memory(name)})")
         regs = ("0", "2", "3", "4") if vector else ("rcx", "r9", "r10", "r11")
         result = self.emit(expr, regs)
         store = "vstore" if vector else "store size32"
@@ -134,6 +150,8 @@ class _Loop:
         dst = regs[0]
         if type(node) is not list:
             if self.vector:
+                if node in self.reuse:
+                    return self.reuse[node]
                 if node not in MEMORY:
                     return self.splat(node)
                 self.ops.append(f"vmov {dst} (vaddress {self.memory(node)})")
@@ -163,12 +181,40 @@ class _Loop:
             and op not in ("sat_sub", "sat_add")
             and type(right) is str
             and right in MEMORY
+            and right not in self.reuse
         ):
             a = self.emit(left, regs)
             self.ops.append(
                 f"{vector} size32 {dst} {a} (vaddress {self.memory(right)})"
             )
             return dst
+
+        # A VEX three-operand instruction can read memory only in its
+        # final operand. Justify any exchange in the generated lane proof.
+        if (
+            self.compact
+            and self.vector
+            and op in ("mul", "add", "and", "or", "xor", "min", "max")
+            and type(left) is str
+            and left in MEMORY
+            and left not in self.reuse
+        ):
+            b = self.emit(right, regs)
+            self.ops.append(f"{vector} size32 {dst} {b} (vaddress {self.memory(left)})")
+            lemma = ("bit_" if op in ("and", "or", "xor") else "") + op + "_comm"
+            self.commuted.append((lemma, right, left))
+            return dst
+
+        if (
+            self.compact
+            and not self.vector
+            and op in ("mul", "add", "sub", "xor", "and", "or")
+            and type(right) is str
+        ):
+            a = self.emit(left, regs)
+            arg = "reg r8" if right == "k" else f"mem {self.memory(right)}"
+            self.ops.append(f"narrow ({scalar} {a} ({arg}))")
+            return a
 
         # Schedule either subtree first without commuting the operation.
         if _pressure(left) >= _pressure(right):
@@ -258,6 +304,28 @@ def _body(source, scalar, vector):
     )
 
 
+def _vector_rules(loop):
+    rules = [
+        "lane-joined",
+        "mod-mod",
+        "now.has_source",
+        "now.filled.above (i + k) omega",
+    ]
+    rules += ["spread" + reg for reg in loop.splats.values()]
+    rules.extend(["choose_min", "choose_max", "sub_carry", "add_carry"])
+    for lemma, left, right in loop.commuted:
+        rules.append(
+            f"{lemma} {_formula(left, lane=True)} {_formula(right, lane=True)}"
+        )
+    for lemma, left, right in loop.saturation:
+        # Specialize the bound obligations at this lane. Constant-only
+        # subtrees compute by reduction, so no rewrite is necessary.
+        parts = f"{_formula(left, lane=True)} {_formula(right, lane=True)}"
+        if "get_or" in parts or "scale" in parts:
+            rules.append(f"{lemma} {parts} omega omega")
+    return rules
+
+
 def _step(source, loop):
     name = "blocks" if loop.vector else "singles"
     start = source.index(f"    by_{name} :")
@@ -270,13 +338,7 @@ def _step(source, loop):
         "".join(f"              within {a} i omega (\n" for a in loop.accesses),
     )
     if loop.vector:
-        rules = [
-            "lane-joined",
-            "mod-mod",
-            "now.has_source",
-            "now.filled.above (i + k) omega",
-        ]
-        rules += ["spread" + reg for reg in loop.splats.values()]
+        rules = _vector_rules(loop)
         anchor = "                          simp (lane-joined,"
         prefix = ""
     else:
@@ -291,13 +353,7 @@ def _step(source, loop):
         ]
         anchor = "                          rw (lane-first"
         prefix = "                          let scale_mod : scale % 2 ^ 32 ≡ scale = omega now.has_scale in\n"
-    rules.extend(["choose_min", "choose_max", "sub_carry", "add_carry"])
-    for lemma, left, right in loop.saturation:
-        # Specialize the bound obligations at this lane. Constant-only
-        # subtrees compute by reduction, so no rewrite is necessary.
-        parts = f"{_formula(left, lane=True)} {_formula(right, lane=True)}"
-        if "get_or" in parts or "scale" in parts:
-            rules.append(f"{lemma} {parts} omega omega")
+        rules.extend(["choose_min", "choose_max", "sub_carry", "add_carry"])
     section = (
         section[: section.index(anchor)]
         + prefix
@@ -361,6 +417,16 @@ def _proof(source, scalar, vector):
     )
     if not names:
         source = _replace(source, "Registers, lane,", "Registers,")
+    for library, bitwise in (("Bits", True), ("Nat", False)):
+        lemmas = sorted(
+            {op for op, _, _ in vector.commuted if op.startswith("bit_") == bitwise}
+        )
+        if lemmas:
+            source = _replace(
+                source,
+                "from native.List use",
+                f"from native.{library} use {', '.join(lemmas)}\nfrom native.List use",
+            )
     # The per-lane bounds for saturation may mention any child operation.
     extra = [
         name
@@ -375,17 +441,32 @@ def _proof(source, scalar, vector):
     return source
 
 
-def transform(project: Path, expr):
+def transform(project: Path, expr, variant="rattle"):
     """Specialize a fresh proof.create project for encoding or linked proof replay."""
     if not supports(expr):
         raise ValueError("unsupported u32 expression")
-    scalar, vector = _Loop(expr, False), _Loop(expr, True)
+    compact = variant == "rattle_compact"
+    scalar, vector = _Loop(expr, False, compact), _Loop(expr, True, compact)
     src = project / "src"
     body = src / "assembly/specs/AddScaled.antt"
     body.write_text(_body(body.read_text(encoding="utf8"), scalar, vector))
     spec = body.with_name("Lib.antt")
     spec.write_text(_contract(spec.read_text(encoding="utf8"), expr))
     _install_proof(src, scalar, vector)
+    if variant == "rattle_compact":
+        from synth_four import add_four, add_singles
+        from synth_wide import add_wide
+
+        lemma = src / "Proof.antt"
+        text = lemma.read_text() if lemma.exists() else ""
+        asm, text = add_four(body.read_text(), text, vector)
+        asm, text = add_singles(asm, text, scalar)
+        asm, text = add_wide(asm, text, vector)
+        body.write_text(asm)
+        if text:
+            lemma.write_text(text)
+    elif variant != "rattle":
+        raise ValueError("unknown Rattle variant")
 
 
 def _contract(source, expr):
@@ -428,7 +509,7 @@ def _install_proof(src, scalar, vector):
         )
 
 
-def encode(upstream: Path, expr) -> bytes:
+def encode(upstream: Path, expr, variant="rattle") -> bytes:
     """Evaluate the Rattle assembler and accept only literal lists of bytes."""
     upstream = upstream.resolve()
     work = proof.ROOT / "target"
@@ -436,7 +517,7 @@ def encode(upstream: Path, expr) -> bytes:
     with tempfile.TemporaryDirectory(dir=work) as folder:
         project = Path(folder)
         proof.create(project, upstream, None)
-        transform(project, expr)
+        transform(project, expr, variant)
         checker = upstream / "antt/target/release/antt"
         normal = subprocess.check_output(
             [checker, "nf", "--no-cache", "src/Export.antt", "octets"],

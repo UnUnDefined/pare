@@ -2,7 +2,7 @@
 
 Discover Rust loops, generate SIMD implementations for elementwise `u32` transforms and measure them against Rust optimized for the same CPU. The tool emits standalone Rust modules for review. Your source stays unchanged.
 
-[**Performance chart**](results/synthesis/README.md) · [Interactive report](results/synthesis/performance.html) · [Specification](SPEC.md) · [Proof scope](proof/synthesis/README.md)
+[**Verified compact SIMD results**](results/compact/README.md) · [Interactive comparison](results/compact/comparison.html) · [Original synthesis benchmark](results/synthesis/README.md) · [Specification](SPEC.md) · [Proof scope](proof/synthesis/README.md)
 
 ## Synthesize SIMD for a Rust loop
 
@@ -22,6 +22,21 @@ python3 tools/audit_synthesis.py target/blend
 - `--prove` requires Z3. Install it in the Python environment used by Cargo with `python3 -m pip install z3-solver==4.16.0.0`. It checks the per-lane arithmetic and generic index bounds.
 - `--rattle "$upstream"` adds assembly for supported two-slice expressions and requires both AnTT checkers for each generated body. Follow [checker setup](#replay-the-proof) first. Add `--require-rattle` to reject unsupported expressions and restrict the policy to checked assembly or Rust fallback. See the [verification limits](SPEC.md#what-remains-trusted).
 
+### Compare the two Rattle generators
+
+Use a [pinned Rattle checkout with the checkers built](#replay-the-proof). The compact variant uses a 64-word main loop on all six examples, an eight-word loop, one optional four-word vector and at most three scalar updates. See [the instruction comparison](docs/compact-analysis.md) and [proof strategy](proof/synthesis/README.md).
+
+```sh
+cargo simd-synthesize examples/synthesis --only scaled_add --against-source \
+  --rattle "$upstream" --rattle-variant both --tune --keep-elf \
+  --sizes 1,7,8,15,31,64,257,1024 --layouts 0:0,4:4 --out target/compare
+python3 tools/audit_synthesis.py target/compare --rattle "$upstream"
+```
+
+With `--rattle`, tuning includes both variants by default. The untuned default is compact. Choose `--rattle-variant original`, `compact` or `both` explicitly to override this. A tuned run with both generates `comparison.html` and `comparison.svg` showing the original Rattle, compact Rattle and compact Rust bodies on identical cases. Compact Rust is always a comparison in this report, even when `--require-rattle` excludes it from selection.
+
+### Call a generated module
+
 Copy `target/blend/kernel-01/generated.rs` into your application's `src` directory after reviewing the source contract and timings. `apply` preserves the original parameter order. For repeated calls the tuner separately measures which kernels win when the lookup cost is paid once. Use `select` with the destination buffer first and the source buffer second, omitting the source for in-place transforms.
 
 ```rust
@@ -35,7 +50,7 @@ fn blend_repeatedly(dst: &mut [u32], src: &[u32], masks: &[u32]) {
 }
 ```
 
-Check the actual application on its deployment CPU. A cached choice remains safe with other valid slices, but its timings apply only to the tested length and alignment. If your application uses generated Rattle assembly, check its unstripped ELF against the matching kernel with `python3 tools/audit_synthesis.py target/my-run --kernel kernel-01 --elf "$app" --rattle "$upstream"`. Unused assembly may be removed by the linker.
+Check the actual application on its deployment CPU. A cached choice remains safe with other valid slices, but its timings apply only to the tested length and alignment. If your application uses generated Rattle assembly, check its unstripped ELF against the matching kernel with `python3 tools/audit_synthesis.py target/my-run --kernel kernel-01 --elf "$app" --rattle "$upstream"`. The default checks all generated variants. If the linker removed an unused body, add `--variant rattle_compact` or `--variant rattle` to check the one in use.
 
 ## Use the built-in scaled addition
 

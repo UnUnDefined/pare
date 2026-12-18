@@ -1,0 +1,1497 @@
+000000000001ad80 <<driver::generated::CHOICES::{closure#0} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once>:
+   1ad80:	48 83 fe 01          	cmp    rsi,0x1
+   1ad84:	75 19                	jne    1ad9f <<driver::generated::CHOICES::{closure#0} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once+0x1f>
+   1ad86:	48 83 f9 01          	cmp    rcx,0x1
+   1ad8a:	0f 85 6c 01 00 00    	jne    1aefc <<driver::generated::CHOICES::{closure#0} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once+0x17c>
+   1ad90:	c4 e2 38 f2 07       	andn   eax,r8d,DWORD PTR [rdi]
+   1ad95:	44 23 02             	and    r8d,DWORD PTR [rdx]
+   1ad98:	41 09 c0             	or     r8d,eax
+   1ad9b:	44 89 07             	mov    DWORD PTR [rdi],r8d
+   1ad9e:	c3                   	ret
+   1ad9f:	41 89 d1             	mov    r9d,edx
+   1ada2:	89 f8                	mov    eax,edi
+   1ada4:	41 83 e1 3c          	and    r9d,0x3c
+   1ada8:	83 e0 3c             	and    eax,0x3c
+   1adab:	48 81 fe ff 03 00 00 	cmp    rsi,0x3ff
+   1adb2:	7f 4e                	jg     1ae02 <<driver::generated::CHOICES::{closure#0} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once+0x82>
+   1adb4:	48 83 fe 07          	cmp    rsi,0x7
+   1adb8:	0f 84 82 00 00 00    	je     1ae40 <<driver::generated::CHOICES::{closure#0} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once+0xc0>
+   1adbe:	48 83 fe 0f          	cmp    rsi,0xf
+   1adc2:	0f 84 bb 00 00 00    	je     1ae83 <<driver::generated::CHOICES::{closure#0} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once+0x103>
+   1adc8:	48 83 fe 40          	cmp    rsi,0x40
+   1adcc:	0f 85 be 1c 00 00    	jne    1ca90 <driver::generated::reference>
+   1add2:	4d 85 c9             	test   r9,r9
+   1add5:	0f 84 f1 00 00 00    	je     1aecc <<driver::generated::CHOICES::{closure#0} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once+0x14c>
+   1addb:	41 83 f9 04          	cmp    r9d,0x4
+   1addf:	0f 84 d4 00 00 00    	je     1aeb9 <<driver::generated::CHOICES::{closure#0} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once+0x139>
+   1ade5:	41 83 f9 20          	cmp    r9d,0x20
+   1ade9:	0f 85 a1 1c 00 00    	jne    1ca90 <driver::generated::reference>
+   1adef:	83 f8 30             	cmp    eax,0x30
+   1adf2:	0f 85 98 1c 00 00    	jne    1ca90 <driver::generated::reference>
+   1adf8:	be 40 00 00 00       	mov    esi,0x40
+   1adfd:	e9 7e 17 00 00       	jmp    1c580 <driver::generated::compact>
+   1ae02:	48 81 fe 00 04 00 00 	cmp    rsi,0x400
+   1ae09:	74 56                	je     1ae61 <<driver::generated::CHOICES::{closure#0} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once+0xe1>
+   1ae0b:	48 81 fe 00 20 00 00 	cmp    rsi,0x2000
+   1ae12:	0f 84 85 00 00 00    	je     1ae9d <<driver::generated::CHOICES::{closure#0} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once+0x11d>
+   1ae18:	48 81 fe 00 00 01 00 	cmp    rsi,0x10000
+   1ae1f:	0f 85 8f 00 00 00    	jne    1aeb4 <<driver::generated::CHOICES::{closure#0} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once+0x134>
+   1ae25:	49 83 f1 04          	xor    r9,0x4
+   1ae29:	48 83 f0 04          	xor    rax,0x4
+   1ae2d:	4c 09 c8             	or     rax,r9
+   1ae30:	0f 85 5a 1c 00 00    	jne    1ca90 <driver::generated::reference>
+   1ae36:	be 00 00 01 00       	mov    esi,0x10000
+   1ae3b:	e9 f0 13 00 00       	jmp    1c230 <driver::generated::aligned>
+   1ae40:	4d 85 c9             	test   r9,r9
+   1ae43:	0f 85 47 1c 00 00    	jne    1ca90 <driver::generated::reference>
+   1ae49:	83 f8 10             	cmp    eax,0x10
+   1ae4c:	74 09                	je     1ae57 <<driver::generated::CHOICES::{closure#0} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once+0xd7>
+   1ae4e:	48 85 c0             	test   rax,rax
+   1ae51:	0f 85 39 1c 00 00    	jne    1ca90 <driver::generated::reference>
+   1ae57:	be 07 00 00 00       	mov    esi,0x7
+   1ae5c:	e9 1f 17 00 00       	jmp    1c580 <driver::generated::compact>
+   1ae61:	41 39 c1             	cmp    r9d,eax
+   1ae64:	0f 85 26 1c 00 00    	jne    1ca90 <driver::generated::reference>
+   1ae6a:	41 83 f9 04          	cmp    r9d,0x4
+   1ae6e:	74 6f                	je     1aedf <<driver::generated::CHOICES::{closure#0} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once+0x15f>
+   1ae70:	4d 85 c9             	test   r9,r9
+   1ae73:	0f 85 17 1c 00 00    	jne    1ca90 <driver::generated::reference>
+   1ae79:	be 00 04 00 00       	mov    esi,0x400
+   1ae7e:	e9 8d 0d 00 00       	jmp    1bc10 <driver::generated::avx2>
+   1ae83:	4d 85 c9             	test   r9,r9
+   1ae86:	74 61                	je     1aee9 <<driver::generated::CHOICES::{closure#0} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once+0x169>
+   1ae88:	41 83 f9 04          	cmp    r9d,0x4
+   1ae8c:	0f 85 fe 1b 00 00    	jne    1ca90 <driver::generated::reference>
+   1ae92:	83 f8 04             	cmp    eax,0x4
+   1ae95:	0f 85 f5 1b 00 00    	jne    1ca90 <driver::generated::reference>
+   1ae9b:	eb 55                	jmp    1aef2 <<driver::generated::CHOICES::{closure#0} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once+0x172>
+   1ae9d:	48 83 f0 10          	xor    rax,0x10
+   1aea1:	4c 09 c8             	or     rax,r9
+   1aea4:	0f 85 e6 1b 00 00    	jne    1ca90 <driver::generated::reference>
+   1aeaa:	be 00 20 00 00       	mov    esi,0x2000
+   1aeaf:	e9 5c 0d 00 00       	jmp    1bc10 <driver::generated::avx2>
+   1aeb4:	e9 d7 1b 00 00       	jmp    1ca90 <driver::generated::reference>
+   1aeb9:	83 f8 04             	cmp    eax,0x4
+   1aebc:	0f 85 ce 1b 00 00    	jne    1ca90 <driver::generated::reference>
+   1aec2:	be 40 00 00 00       	mov    esi,0x40
+   1aec7:	e9 a4 18 00 00       	jmp    1c770 <driver::generated::unroll4>
+   1aecc:	83 f8 10             	cmp    eax,0x10
+   1aecf:	0f 85 bb 1b 00 00    	jne    1ca90 <driver::generated::reference>
+   1aed5:	be 40 00 00 00       	mov    esi,0x40
+   1aeda:	e9 a1 16 00 00       	jmp    1c580 <driver::generated::compact>
+   1aedf:	be 00 04 00 00       	mov    esi,0x400
+   1aee4:	e9 47 13 00 00       	jmp    1c230 <driver::generated::aligned>
+   1aee9:	83 f8 10             	cmp    eax,0x10
+   1aeec:	0f 85 9e 1b 00 00    	jne    1ca90 <driver::generated::reference>
+   1aef2:	be 0f 00 00 00       	mov    esi,0xf
+   1aef7:	e9 84 16 00 00       	jmp    1c580 <driver::generated::compact>
+   1aefc:	50                   	push   rax
+   1aefd:	48 8d 3d 14 cb fe ff 	lea    rdi,[rip+0xfffffffffffecb14]        # 7a18 <anon.f1377aa39e5b57c58390929291538d64.45.llvm.12699201181645643111+0x74>
+   1af04:	48 8d 15 5d 07 04 00 	lea    rdx,[rip+0x4075d]        # 5b668 <anon.f1377aa39e5b57c58390929291538d64.54.llvm.12699201181645643111+0x58>
+   1af0b:	be 28 00 00 00       	mov    esi,0x28
+   1af10:	ff 15 ca 29 04 00    	call   QWORD PTR [rip+0x429ca]        # 5d8e0 <_DYNAMIC+0x2a0>
+   1af16:	cc                   	int3
+   1af17:	cc                   	int3
+   1af18:	cc                   	int3
+   1af19:	cc                   	int3
+   1af1a:	cc                   	int3
+   1af1b:	cc                   	int3
+   1af1c:	cc                   	int3
+   1af1d:	cc                   	int3
+   1af1e:	cc                   	int3
+   1af1f:	cc                   	int3
+
+000000000001af20 <<driver::generated::CHOICES::{closure#1} as core::ops::function::FnOnce<(&mut [u32], &[u32], u32)>>::call_once>:
+   1af20:	41 57                	push   r15
+   1af22:	41 56                	push   r14
+   1af24:	41 55                	push   r13
+   1af26:	41 54                	push   r12
+   1af28:	53                   	push   rbx
+   1af29:	44 89 c3             	mov    ebx,r8d
+   1af2c:	49 89 ce             	mov    r14,rcx
+   1af2f:	49 89 d7             	mov    r15,rdx
+   1af32:	49 89 f4             	mov    r12,rsi
+   1af35:	49 89 fd             	mov    r13,rdi
+   1af38:	e8 33 11 00 00       	call   1c070 <driver::generated::choose>
+   1af3d:	4c 89 ef             	mov    rdi,r13
+   1af40:	4c 89 e6             	mov    rsi,r12
+   1af43:	4c 89 fa             	mov    rdx,r15
+   1af46:	4c 89 f1             	mov    rcx,r14
+   1af49:	41 89 d8             	mov    r8d,ebx
+   1af4c:	5b                   	pop    rbx
+   1af4d:	41 5c                	pop    r12
+   1af4f:	41 5d                	pop    r13
+   1af51:	41 5e                	pop    r14
+   1af53:	41 5f                	pop    r15
+   1af55:	ff e0                	jmp    rax
+   1af57:	cc                   	int3
+   1af58:	cc                   	int3
+   1af59:	cc                   	int3
+   1af5a:	cc                   	int3
+   1af5b:	cc                   	int3
+   1af5c:	cc                   	int3
+   1af5d:	cc                   	int3
+   1af5e:	cc                   	int3
+   1af5f:	cc                   	int3
+
+000000000001afa0 <bridge_synth_40fa4d6c17b4721fcd9917f5>:
+   1afa0:	b8 00 00 00 00       	mov    eax,0x0
+   1afa5:	c4 c1 79 6e e8       	vmovd  xmm5,r8d
+   1afaa:	c4 e2 7d 58 ed       	vpbroadcastd ymm5,xmm5
+   1afaf:	41 b9 ff ff ff ff    	mov    r9d,0xffffffff
+   1afb5:	c4 c1 79 6e f1       	vmovd  xmm6,r9d
+   1afba:	c4 e2 7d 58 f6       	vpbroadcastd ymm6,xmm6
+   1afbf:	48 8d 48 08          	lea    rcx,[rax+0x8]
+   1afc3:	48 3b ce             	cmp    rcx,rsi
+   1afc6:	0f 87 27 00 00 00    	ja     1aff3 <bridge_synth_40fa4d6c17b4721fcd9917f5+0x53>
+   1afcc:	c5 d4 57 c6          	vxorps ymm0,ymm5,ymm6
+   1afd0:	c5 fc 10 14 87       	vmovups ymm2,YMMWORD PTR [rdi+rax*4]
+   1afd5:	c5 ec 54 c0          	vandps ymm0,ymm2,ymm0
+   1afd9:	c5 fc 10 14 82       	vmovups ymm2,YMMWORD PTR [rdx+rax*4]
+   1afde:	c5 ec 54 d5          	vandps ymm2,ymm2,ymm5
+   1afe2:	c5 fc 56 c2          	vorps  ymm0,ymm0,ymm2
+   1afe6:	c5 fc 11 04 87       	vmovups YMMWORD PTR [rdi+rax*4],ymm0
+   1afeb:	48 8b c1             	mov    rax,rcx
+   1afee:	e9 cc ff ff ff       	jmp    1afbf <bridge_synth_40fa4d6c17b4721fcd9917f5+0x1f>
+   1aff3:	48 3b c6             	cmp    rax,rsi
+   1aff6:	0f 83 2b 00 00 00    	jae    1b027 <bridge_synth_40fa4d6c17b4721fcd9917f5+0x87>
+   1affc:	41 8b c8             	mov    ecx,r8d
+   1afff:	41 b9 ff ff ff ff    	mov    r9d,0xffffffff
+   1b005:	41 33 c9             	xor    ecx,r9d
+   1b008:	44 8b 0c 87          	mov    r9d,DWORD PTR [rdi+rax*4]
+   1b00c:	44 23 c9             	and    r9d,ecx
+   1b00f:	8b 0c 82             	mov    ecx,DWORD PTR [rdx+rax*4]
+   1b012:	45 8b d0             	mov    r10d,r8d
+   1b015:	41 23 ca             	and    ecx,r10d
+   1b018:	44 0b c9             	or     r9d,ecx
+   1b01b:	44 89 0c 87          	mov    DWORD PTR [rdi+rax*4],r9d
+   1b01f:	48 ff c0             	inc    rax
+   1b022:	e9 cc ff ff ff       	jmp    1aff3 <bridge_synth_40fa4d6c17b4721fcd9917f5+0x53>
+   1b027:	c5 f8 77             	vzeroupper
+   1b02a:	c3                   	ret
+   1b02b:	cc                   	int3
+   1b02c:	cc                   	int3
+   1b02d:	cc                   	int3
+   1b02e:	cc                   	int3
+   1b02f:	cc                   	int3
+   1b030:	cc                   	int3
+   1b031:	cc                   	int3
+   1b032:	cc                   	int3
+   1b033:	cc                   	int3
+   1b034:	cc                   	int3
+   1b035:	cc                   	int3
+   1b036:	cc                   	int3
+   1b037:	cc                   	int3
+   1b038:	cc                   	int3
+   1b039:	cc                   	int3
+   1b03a:	cc                   	int3
+   1b03b:	cc                   	int3
+   1b03c:	cc                   	int3
+   1b03d:	cc                   	int3
+   1b03e:	cc                   	int3
+   1b03f:	cc                   	int3
+
+000000000001b040 <bridge_synth_40fa4d6c17b4721fcd9917f5_compact>:
+   1b040:	b8 00 00 00 00       	mov    eax,0x0
+   1b045:	c4 c1 79 6e e8       	vmovd  xmm5,r8d
+   1b04a:	c4 e2 7d 58 ed       	vpbroadcastd ymm5,xmm5
+   1b04f:	41 b9 ff ff ff ff    	mov    r9d,0xffffffff
+   1b055:	c4 c1 79 6e f1       	vmovd  xmm6,r9d
+   1b05a:	c4 e2 7d 58 f6       	vpbroadcastd ymm6,xmm6
+   1b05f:	48 8d 48 40          	lea    rcx,[rax+0x40]
+   1b063:	48 3b ce             	cmp    rcx,rsi
+   1b066:	0f 87 f9 00 00 00    	ja     1b165 <bridge_synth_40fa4d6c17b4721fcd9917f5_compact+0x125>
+   1b06c:	c5 d4 57 c6          	vxorps ymm0,ymm5,ymm6
+   1b070:	c5 fc 54 04 87       	vandps ymm0,ymm0,YMMWORD PTR [rdi+rax*4]
+   1b075:	c5 d4 54 14 82       	vandps ymm2,ymm5,YMMWORD PTR [rdx+rax*4]
+   1b07a:	c5 fc 56 fa          	vorps  ymm7,ymm0,ymm2
+   1b07e:	c5 d4 57 c6          	vxorps ymm0,ymm5,ymm6
+   1b082:	c5 fc 54 44 87 20    	vandps ymm0,ymm0,YMMWORD PTR [rdi+rax*4+0x20]
+   1b088:	c5 d4 54 54 82 20    	vandps ymm2,ymm5,YMMWORD PTR [rdx+rax*4+0x20]
+   1b08e:	c5 7c 56 c2          	vorps  ymm8,ymm0,ymm2
+   1b092:	c5 d4 57 c6          	vxorps ymm0,ymm5,ymm6
+   1b096:	c5 fc 54 44 87 40    	vandps ymm0,ymm0,YMMWORD PTR [rdi+rax*4+0x40]
+   1b09c:	c5 d4 54 54 82 40    	vandps ymm2,ymm5,YMMWORD PTR [rdx+rax*4+0x40]
+   1b0a2:	c5 7c 56 ca          	vorps  ymm9,ymm0,ymm2
+   1b0a6:	c5 d4 57 c6          	vxorps ymm0,ymm5,ymm6
+   1b0aa:	c5 fc 54 44 87 60    	vandps ymm0,ymm0,YMMWORD PTR [rdi+rax*4+0x60]
+   1b0b0:	c5 d4 54 54 82 60    	vandps ymm2,ymm5,YMMWORD PTR [rdx+rax*4+0x60]
+   1b0b6:	c5 7c 56 d2          	vorps  ymm10,ymm0,ymm2
+   1b0ba:	c5 d4 57 c6          	vxorps ymm0,ymm5,ymm6
+   1b0be:	c5 fc 54 84 87 80 00 	vandps ymm0,ymm0,YMMWORD PTR [rdi+rax*4+0x80]
+   1b0c5:	00 00
+   1b0c7:	c5 d4 54 94 82 80 00 	vandps ymm2,ymm5,YMMWORD PTR [rdx+rax*4+0x80]
+   1b0ce:	00 00
+   1b0d0:	c5 7c 56 da          	vorps  ymm11,ymm0,ymm2
+   1b0d4:	c5 d4 57 c6          	vxorps ymm0,ymm5,ymm6
+   1b0d8:	c5 fc 54 84 87 a0 00 	vandps ymm0,ymm0,YMMWORD PTR [rdi+rax*4+0xa0]
+   1b0df:	00 00
+   1b0e1:	c5 d4 54 94 82 a0 00 	vandps ymm2,ymm5,YMMWORD PTR [rdx+rax*4+0xa0]
+   1b0e8:	00 00
+   1b0ea:	c5 7c 56 e2          	vorps  ymm12,ymm0,ymm2
+   1b0ee:	c5 d4 57 c6          	vxorps ymm0,ymm5,ymm6
+   1b0f2:	c5 fc 54 84 87 c0 00 	vandps ymm0,ymm0,YMMWORD PTR [rdi+rax*4+0xc0]
+   1b0f9:	00 00
+   1b0fb:	c5 d4 54 94 82 c0 00 	vandps ymm2,ymm5,YMMWORD PTR [rdx+rax*4+0xc0]
+   1b102:	00 00
+   1b104:	c5 7c 56 ea          	vorps  ymm13,ymm0,ymm2
+   1b108:	c5 d4 57 c6          	vxorps ymm0,ymm5,ymm6
+   1b10c:	c5 fc 54 84 87 e0 00 	vandps ymm0,ymm0,YMMWORD PTR [rdi+rax*4+0xe0]
+   1b113:	00 00
+   1b115:	c5 d4 54 94 82 e0 00 	vandps ymm2,ymm5,YMMWORD PTR [rdx+rax*4+0xe0]
+   1b11c:	00 00
+   1b11e:	c5 fc 56 c2          	vorps  ymm0,ymm0,ymm2
+   1b122:	c5 fc 11 3c 87       	vmovups YMMWORD PTR [rdi+rax*4],ymm7
+   1b127:	c5 7c 11 44 87 20    	vmovups YMMWORD PTR [rdi+rax*4+0x20],ymm8
+   1b12d:	c5 7c 11 4c 87 40    	vmovups YMMWORD PTR [rdi+rax*4+0x40],ymm9
+   1b133:	c5 7c 11 54 87 60    	vmovups YMMWORD PTR [rdi+rax*4+0x60],ymm10
+   1b139:	c5 7c 11 9c 87 80 00 	vmovups YMMWORD PTR [rdi+rax*4+0x80],ymm11
+   1b140:	00 00
+   1b142:	c5 7c 11 a4 87 a0 00 	vmovups YMMWORD PTR [rdi+rax*4+0xa0],ymm12
+   1b149:	00 00
+   1b14b:	c5 7c 11 ac 87 c0 00 	vmovups YMMWORD PTR [rdi+rax*4+0xc0],ymm13
+   1b152:	00 00
+   1b154:	c5 fc 11 84 87 e0 00 	vmovups YMMWORD PTR [rdi+rax*4+0xe0],ymm0
+   1b15b:	00 00
+   1b15d:	48 8b c1             	mov    rax,rcx
+   1b160:	e9 fa fe ff ff       	jmp    1b05f <bridge_synth_40fa4d6c17b4721fcd9917f5_compact+0x1f>
+   1b165:	48 8d 48 08          	lea    rcx,[rax+0x8]
+   1b169:	48 3b ce             	cmp    rcx,rsi
+   1b16c:	0f 87 1f 00 00 00    	ja     1b191 <bridge_synth_40fa4d6c17b4721fcd9917f5_compact+0x151>
+   1b172:	c5 d4 57 c6          	vxorps ymm0,ymm5,ymm6
+   1b176:	c5 fc 54 04 87       	vandps ymm0,ymm0,YMMWORD PTR [rdi+rax*4]
+   1b17b:	c5 d4 54 14 82       	vandps ymm2,ymm5,YMMWORD PTR [rdx+rax*4]
+   1b180:	c5 fc 56 c2          	vorps  ymm0,ymm0,ymm2
+   1b184:	c5 fc 11 04 87       	vmovups YMMWORD PTR [rdi+rax*4],ymm0
+   1b189:	48 8b c1             	mov    rax,rcx
+   1b18c:	e9 d4 ff ff ff       	jmp    1b165 <bridge_synth_40fa4d6c17b4721fcd9917f5_compact+0x125>
+   1b191:	48 8d 48 04          	lea    rcx,[rax+0x4]
+   1b195:	48 3b ce             	cmp    rcx,rsi
+   1b198:	0f 87 1a 00 00 00    	ja     1b1b8 <bridge_synth_40fa4d6c17b4721fcd9917f5_compact+0x178>
+   1b19e:	c5 d0 57 c6          	vxorps xmm0,xmm5,xmm6
+   1b1a2:	c5 f8 54 04 87       	vandps xmm0,xmm0,XMMWORD PTR [rdi+rax*4]
+   1b1a7:	c5 d0 54 14 82       	vandps xmm2,xmm5,XMMWORD PTR [rdx+rax*4]
+   1b1ac:	c5 f8 56 c2          	vorps  xmm0,xmm0,xmm2
+   1b1b0:	c5 f8 11 04 87       	vmovups XMMWORD PTR [rdi+rax*4],xmm0
+   1b1b5:	48 8b c1             	mov    rax,rcx
+   1b1b8:	48 3b c6             	cmp    rax,rsi
+   1b1bb:	0f 83 78 00 00 00    	jae    1b239 <bridge_synth_40fa4d6c17b4721fcd9917f5_compact+0x1f9>
+   1b1c1:	41 8b c8             	mov    ecx,r8d
+   1b1c4:	41 b9 ff ff ff ff    	mov    r9d,0xffffffff
+   1b1ca:	41 33 c9             	xor    ecx,r9d
+   1b1cd:	44 8b 0c 87          	mov    r9d,DWORD PTR [rdi+rax*4]
+   1b1d1:	44 23 c9             	and    r9d,ecx
+   1b1d4:	8b 0c 82             	mov    ecx,DWORD PTR [rdx+rax*4]
+   1b1d7:	41 23 c8             	and    ecx,r8d
+   1b1da:	44 0b c9             	or     r9d,ecx
+   1b1dd:	44 89 0c 87          	mov    DWORD PTR [rdi+rax*4],r9d
+   1b1e1:	48 ff c0             	inc    rax
+   1b1e4:	48 3b c6             	cmp    rax,rsi
+   1b1e7:	0f 83 4c 00 00 00    	jae    1b239 <bridge_synth_40fa4d6c17b4721fcd9917f5_compact+0x1f9>
+   1b1ed:	41 8b c8             	mov    ecx,r8d
+   1b1f0:	41 b9 ff ff ff ff    	mov    r9d,0xffffffff
+   1b1f6:	41 33 c9             	xor    ecx,r9d
+   1b1f9:	44 8b 0c 87          	mov    r9d,DWORD PTR [rdi+rax*4]
+   1b1fd:	44 23 c9             	and    r9d,ecx
+   1b200:	8b 0c 82             	mov    ecx,DWORD PTR [rdx+rax*4]
+   1b203:	41 23 c8             	and    ecx,r8d
+   1b206:	44 0b c9             	or     r9d,ecx
+   1b209:	44 89 0c 87          	mov    DWORD PTR [rdi+rax*4],r9d
+   1b20d:	48 ff c0             	inc    rax
+   1b210:	48 3b c6             	cmp    rax,rsi
+   1b213:	0f 83 20 00 00 00    	jae    1b239 <bridge_synth_40fa4d6c17b4721fcd9917f5_compact+0x1f9>
+   1b219:	41 8b c8             	mov    ecx,r8d
+   1b21c:	41 b9 ff ff ff ff    	mov    r9d,0xffffffff
+   1b222:	41 33 c9             	xor    ecx,r9d
+   1b225:	44 8b 0c 87          	mov    r9d,DWORD PTR [rdi+rax*4]
+   1b229:	44 23 c9             	and    r9d,ecx
+   1b22c:	8b 0c 82             	mov    ecx,DWORD PTR [rdx+rax*4]
+   1b22f:	41 23 c8             	and    ecx,r8d
+   1b232:	44 0b c9             	or     r9d,ecx
+   1b235:	44 89 0c 87          	mov    DWORD PTR [rdi+rax*4],r9d
+   1b239:	c5 f8 77             	vzeroupper
+   1b23c:	c3                   	ret
+   1b23d:	cc                   	int3
+   1b23e:	cc                   	int3
+   1b23f:	cc                   	int3
+
+000000000001ba80 <driver::original::blend>:
+   1ba80:	48 83 ec 18          	sub    rsp,0x18
+   1ba84:	48 89 74 24 08       	mov    QWORD PTR [rsp+0x8],rsi
+   1ba89:	48 89 4c 24 10       	mov    QWORD PTR [rsp+0x10],rcx
+   1ba8e:	48 39 ce             	cmp    rsi,rcx
+   1ba91:	0f 85 08 01 00 00    	jne    1bb9f <driver::original::blend+0x11f>
+   1ba97:	48 85 f6             	test   rsi,rsi
+   1ba9a:	0f 84 36 01 00 00    	je     1bbd6 <driver::original::blend+0x156>
+   1baa0:	48 83 fe 08          	cmp    rsi,0x8
+   1baa4:	73 07                	jae    1baad <driver::original::blend+0x2d>
+   1baa6:	31 c0                	xor    eax,eax
+   1baa8:	e9 0d 01 00 00       	jmp    1bbba <driver::original::blend+0x13a>
+   1baad:	48 b9 c0 ff ff ff ff 	movabs rcx,0x1fffffffffffffc0
+   1bab4:	ff ff 1f
+   1bab7:	48 83 fe 40          	cmp    rsi,0x40
+   1babb:	73 07                	jae    1bac4 <driver::original::blend+0x44>
+   1babd:	31 c0                	xor    eax,eax
+   1babf:	e9 a4 00 00 00       	jmp    1bb68 <driver::original::blend+0xe8>
+   1bac4:	49 89 f1             	mov    r9,rsi
+   1bac7:	49 c1 e9 06          	shr    r9,0x6
+   1bacb:	45 89 c3             	mov    r11d,r8d
+   1bace:	41 f7 d3             	not    r11d
+   1bad1:	48 89 f0             	mov    rax,rsi
+   1bad4:	48 21 c8             	and    rax,rcx
+   1bad7:	62 d2 7d 48 7c c0    	vpbroadcastd zmm0,r8d
+   1badd:	45 31 d2             	xor    r10d,r10d
+   1bae0:	49 c1 e1 08          	shl    r9,0x8
+   1bae4:	62 d2 7d 48 7c cb    	vpbroadcastd zmm1,r11d
+   1baea:	66 0f 1f 44 00 00    	nop    WORD PTR [rax+rax*1+0x0]
+   1baf0:	62 b1 7d 48 db 14 12 	vpandd zmm2,zmm0,ZMMWORD PTR [rdx+r10*1]
+   1baf7:	62 b1 7d 48 db 5c 12 	vpandd zmm3,zmm0,ZMMWORD PTR [rdx+r10*1+0x40]
+   1bafe:	01
+   1baff:	62 b1 7d 48 db 64 12 	vpandd zmm4,zmm0,ZMMWORD PTR [rdx+r10*1+0x80]
+   1bb06:	02
+   1bb07:	62 b1 7d 48 db 6c 12 	vpandd zmm5,zmm0,ZMMWORD PTR [rdx+r10*1+0xc0]
+   1bb0e:	03
+   1bb0f:	62 b3 75 48 25 14 17 	vpternlogd zmm2,zmm1,ZMMWORD PTR [rdi+r10*1],0xf8
+   1bb16:	f8
+   1bb17:	62 b3 75 48 25 5c 17 	vpternlogd zmm3,zmm1,ZMMWORD PTR [rdi+r10*1+0x40],0xf8
+   1bb1e:	01 f8
+   1bb20:	62 b3 75 48 25 64 17 	vpternlogd zmm4,zmm1,ZMMWORD PTR [rdi+r10*1+0x80],0xf8
+   1bb27:	02 f8
+   1bb29:	62 b3 75 48 25 6c 17 	vpternlogd zmm5,zmm1,ZMMWORD PTR [rdi+r10*1+0xc0],0xf8
+   1bb30:	03 f8
+   1bb32:	62 b1 fe 48 7f 14 17 	vmovdqu64 ZMMWORD PTR [rdi+r10*1],zmm2
+   1bb39:	62 b1 fe 48 7f 5c 17 	vmovdqu64 ZMMWORD PTR [rdi+r10*1+0x40],zmm3
+   1bb40:	01
+   1bb41:	62 b1 fe 48 7f 64 17 	vmovdqu64 ZMMWORD PTR [rdi+r10*1+0x80],zmm4
+   1bb48:	02
+   1bb49:	62 b1 fe 48 7f 6c 17 	vmovdqu64 ZMMWORD PTR [rdi+r10*1+0xc0],zmm5
+   1bb50:	03
+   1bb51:	49 81 c2 00 01 00 00 	add    r10,0x100
+   1bb58:	4d 39 d1             	cmp    r9,r10
+   1bb5b:	75 93                	jne    1baf0 <driver::original::blend+0x70>
+   1bb5d:	48 39 c6             	cmp    rsi,rax
+   1bb60:	74 74                	je     1bbd6 <driver::original::blend+0x156>
+   1bb62:	40 f6 c6 38          	test   sil,0x38
+   1bb66:	74 52                	je     1bbba <driver::original::blend+0x13a>
+   1bb68:	48 83 c1 38          	add    rcx,0x38
+   1bb6c:	49 89 c1             	mov    r9,rax
+   1bb6f:	62 d2 7d 28 7c c0    	vpbroadcastd ymm0,r8d
+   1bb75:	48 89 c8             	mov    rax,rcx
+   1bb78:	48 21 f0             	and    rax,rsi
+   1bb7b:	0f 1f 44 00 00       	nop    DWORD PTR [rax+rax*1+0x0]
+   1bb80:	c4 a1 7d db 0c 8a    	vpand  ymm1,ymm0,YMMWORD PTR [rdx+r9*4]
+   1bb86:	62 b3 7d 28 25 0c 8f 	vpternlogd ymm1,ymm0,YMMWORD PTR [rdi+r9*4],0xf2
+   1bb8d:	f2
+   1bb8e:	c4 a1 7e 7f 0c 8f    	vmovdqu YMMWORD PTR [rdi+r9*4],ymm1
+   1bb94:	49 83 c1 08          	add    r9,0x8
+   1bb98:	4c 39 c8             	cmp    rax,r9
+   1bb9b:	75 e3                	jne    1bb80 <driver::original::blend+0x100>
+   1bb9d:	eb 32                	jmp    1bbd1 <driver::original::blend+0x151>
+   1bb9f:	4c 8d 0d 42 fb 03 00 	lea    r9,[rip+0x3fb42]        # 5b6e8 <anon.5d8efa6a8246be59f7e8965bd6c07bfc.0.llvm.14152097710785845986+0x48>
+   1bba6:	48 8d 74 24 08       	lea    rsi,[rsp+0x8]
+   1bbab:	48 8d 54 24 10       	lea    rdx,[rsp+0x10]
+   1bbb0:	31 ff                	xor    edi,edi
+   1bbb2:	31 c9                	xor    ecx,ecx
+   1bbb4:	ff 15 7e 1d 04 00    	call   QWORD PTR [rip+0x41d7e]        # 5d938 <_DYNAMIC+0x2f8>
+   1bbba:	44 8b 0c 82          	mov    r9d,DWORD PTR [rdx+rax*4]
+   1bbbe:	c4 e2 38 f2 0c 87    	andn   ecx,r8d,DWORD PTR [rdi+rax*4]
+   1bbc4:	45 21 c1             	and    r9d,r8d
+   1bbc7:	41 09 c9             	or     r9d,ecx
+   1bbca:	44 89 0c 87          	mov    DWORD PTR [rdi+rax*4],r9d
+   1bbce:	48 ff c0             	inc    rax
+   1bbd1:	48 39 c6             	cmp    rsi,rax
+   1bbd4:	75 e4                	jne    1bbba <driver::original::blend+0x13a>
+   1bbd6:	48 83 c4 18          	add    rsp,0x18
+   1bbda:	c5 f8 77             	vzeroupper
+   1bbdd:	c3                   	ret
+   1bbde:	cc                   	int3
+   1bbdf:	cc                   	int3
+
+000000000001bbe0 <driver::generated::rattle_compact>:
+   1bbe0:	48 39 ce             	cmp    rsi,rcx
+   1bbe3:	75 09                	jne    1bbee <driver::generated::rattle_compact+0xe>
+   1bbe5:	48 89 f1             	mov    rcx,rsi
+   1bbe8:	ff 25 b2 1d 04 00    	jmp    QWORD PTR [rip+0x41db2]        # 5d9a0 <_DYNAMIC+0x360>
+   1bbee:	50                   	push   rax
+   1bbef:	48 8d 3d 7a be fe ff 	lea    rdi,[rip+0xfffffffffffebe7a]        # 7a70 <anon.f1377aa39e5b57c58390929291538d64.45.llvm.12699201181645643111+0xcc>
+   1bbf6:	48 8d 15 1b fb 03 00 	lea    rdx,[rip+0x3fb1b]        # 5b718 <anon.5d8efa6a8246be59f7e8965bd6c07bfc.0.llvm.14152097710785845986+0x78>
+   1bbfd:	be 28 00 00 00       	mov    esi,0x28
+   1bc02:	ff 15 d8 1c 04 00    	call   QWORD PTR [rip+0x41cd8]        # 5d8e0 <_DYNAMIC+0x2a0>
+   1bc08:	cc                   	int3
+   1bc09:	cc                   	int3
+   1bc0a:	cc                   	int3
+   1bc0b:	cc                   	int3
+   1bc0c:	cc                   	int3
+   1bc0d:	cc                   	int3
+   1bc0e:	cc                   	int3
+   1bc0f:	cc                   	int3
+
+000000000001bc10 <driver::generated::avx2>:
+   1bc10:	55                   	push   rbp
+   1bc11:	41 57                	push   r15
+   1bc13:	41 56                	push   r14
+   1bc15:	53                   	push   rbx
+   1bc16:	50                   	push   rax
+   1bc17:	48 39 ce             	cmp    rsi,rcx
+   1bc1a:	0f 85 79 02 00 00    	jne    1be99 <driver::generated::avx2+0x289>
+   1bc20:	48 83 fe 08          	cmp    rsi,0x8
+   1bc24:	72 27                	jb     1bc4d <driver::generated::avx2+0x3d>
+   1bc26:	48 8d 46 f8          	lea    rax,[rsi-0x8]
+   1bc2a:	62 d2 7d 28 7c c0    	vpbroadcastd ymm0,r8d
+   1bc30:	49 89 c1             	mov    r9,rax
+   1bc33:	49 c1 e9 03          	shr    r9,0x3
+   1bc37:	49 ff c1             	inc    r9
+   1bc3a:	44 89 c9             	mov    ecx,r9d
+   1bc3d:	83 e1 07             	and    ecx,0x7
+   1bc40:	48 83 f8 38          	cmp    rax,0x38
+   1bc44:	73 0e                	jae    1bc54 <driver::generated::avx2+0x44>
+   1bc46:	31 c0                	xor    eax,eax
+   1bc48:	e9 e3 00 00 00       	jmp    1bd30 <driver::generated::avx2+0x120>
+   1bc4d:	31 c0                	xor    eax,eax
+   1bc4f:	e9 f7 00 00 00       	jmp    1bd4b <driver::generated::avx2+0x13b>
+   1bc54:	49 83 e1 f8          	and    r9,0xfffffffffffffff8
+   1bc58:	31 c0                	xor    eax,eax
+   1bc5a:	66 0f 1f 44 00 00    	nop    WORD PTR [rax+rax*1+0x0]
+   1bc60:	c5 fd db 0c 82       	vpand  ymm1,ymm0,YMMWORD PTR [rdx+rax*4]
+   1bc65:	c5 fd db 54 82 20    	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0x20]
+   1bc6b:	c5 fd db 5c 82 40    	vpand  ymm3,ymm0,YMMWORD PTR [rdx+rax*4+0x40]
+   1bc71:	62 f3 fd 28 25 0c 87 	vpternlogq ymm1,ymm0,YMMWORD PTR [rdi+rax*4],0xf2
+   1bc78:	f2
+   1bc79:	c5 fe 7f 0c 87       	vmovdqu YMMWORD PTR [rdi+rax*4],ymm1
+   1bc7e:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0x20],0xf2
+   1bc85:	01 f2
+   1bc87:	c5 fe 7f 54 87 20    	vmovdqu YMMWORD PTR [rdi+rax*4+0x20],ymm2
+   1bc8d:	c5 fd db 54 82 60    	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0x60]
+   1bc93:	62 f3 fd 28 25 5c 87 	vpternlogq ymm3,ymm0,YMMWORD PTR [rdi+rax*4+0x40],0xf2
+   1bc9a:	02 f2
+   1bc9c:	c5 fe 7f 5c 87 40    	vmovdqu YMMWORD PTR [rdi+rax*4+0x40],ymm3
+   1bca2:	c5 fd db 9c 82 80 00 	vpand  ymm3,ymm0,YMMWORD PTR [rdx+rax*4+0x80]
+   1bca9:	00 00
+   1bcab:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0x60],0xf2
+   1bcb2:	03 f2
+   1bcb4:	c5 fe 7f 54 87 60    	vmovdqu YMMWORD PTR [rdi+rax*4+0x60],ymm2
+   1bcba:	c5 fd db 94 82 a0 00 	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0xa0]
+   1bcc1:	00 00
+   1bcc3:	62 f3 fd 28 25 5c 87 	vpternlogq ymm3,ymm0,YMMWORD PTR [rdi+rax*4+0x80],0xf2
+   1bcca:	04 f2
+   1bccc:	c5 fe 7f 9c 87 80 00 	vmovdqu YMMWORD PTR [rdi+rax*4+0x80],ymm3
+   1bcd3:	00 00
+   1bcd5:	c5 fd db 9c 82 c0 00 	vpand  ymm3,ymm0,YMMWORD PTR [rdx+rax*4+0xc0]
+   1bcdc:	00 00
+   1bcde:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0xa0],0xf2
+   1bce5:	05 f2
+   1bce7:	c5 fe 7f 94 87 a0 00 	vmovdqu YMMWORD PTR [rdi+rax*4+0xa0],ymm2
+   1bcee:	00 00
+   1bcf0:	c5 fd db 94 82 e0 00 	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0xe0]
+   1bcf7:	00 00
+   1bcf9:	62 f3 fd 28 25 5c 87 	vpternlogq ymm3,ymm0,YMMWORD PTR [rdi+rax*4+0xc0],0xf2
+   1bd00:	06 f2
+   1bd02:	c5 fe 7f 9c 87 c0 00 	vmovdqu YMMWORD PTR [rdi+rax*4+0xc0],ymm3
+   1bd09:	00 00
+   1bd0b:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0xe0],0xf2
+   1bd12:	07 f2
+   1bd14:	c5 fe 7f 94 87 e0 00 	vmovdqu YMMWORD PTR [rdi+rax*4+0xe0],ymm2
+   1bd1b:	00 00
+   1bd1d:	48 83 c0 40          	add    rax,0x40
+   1bd21:	49 83 c1 f8          	add    r9,0xfffffffffffffff8
+   1bd25:	0f 85 35 ff ff ff    	jne    1bc60 <driver::generated::avx2+0x50>
+   1bd2b:	48 85 c9             	test   rcx,rcx
+   1bd2e:	74 1b                	je     1bd4b <driver::generated::avx2+0x13b>
+   1bd30:	c5 fd db 0c 82       	vpand  ymm1,ymm0,YMMWORD PTR [rdx+rax*4]
+   1bd35:	62 f3 fd 28 25 0c 87 	vpternlogq ymm1,ymm0,YMMWORD PTR [rdi+rax*4],0xf2
+   1bd3c:	f2
+   1bd3d:	c5 fe 7f 0c 87       	vmovdqu YMMWORD PTR [rdi+rax*4],ymm1
+   1bd42:	48 83 c0 08          	add    rax,0x8
+   1bd46:	48 ff c9             	dec    rcx
+   1bd49:	75 e5                	jne    1bd30 <driver::generated::avx2+0x120>
+   1bd4b:	48 89 f1             	mov    rcx,rsi
+   1bd4e:	48 29 c1             	sub    rcx,rax
+   1bd51:	0f 86 34 01 00 00    	jbe    1be8b <driver::generated::avx2+0x27b>
+   1bd57:	48 83 f9 08          	cmp    rcx,0x8
+   1bd5b:	73 08                	jae    1bd65 <driver::generated::avx2+0x155>
+   1bd5d:	49 89 c1             	mov    r9,rax
+   1bd60:	e9 0b 01 00 00       	jmp    1be70 <driver::generated::avx2+0x260>
+   1bd65:	49 ba c0 ff ff ff ff 	movabs r10,0x1fffffffffffffc0
+   1bd6c:	ff ff 1f
+   1bd6f:	48 83 f9 40          	cmp    rcx,0x40
+   1bd73:	73 08                	jae    1bd7d <driver::generated::avx2+0x16d>
+   1bd75:	45 31 db             	xor    r11d,r11d
+   1bd78:	e9 a7 00 00 00       	jmp    1be24 <driver::generated::avx2+0x214>
+   1bd7d:	49 89 cb             	mov    r11,rcx
+   1bd80:	44 89 c5             	mov    ebp,r8d
+   1bd83:	4d 21 d3             	and    r11,r10
+   1bd86:	f7 d5                	not    ebp
+   1bd88:	48 8d 9c 82 c0 00 00 	lea    rbx,[rdx+rax*4+0xc0]
+   1bd8f:	00
+   1bd90:	4c 8d b4 87 c0 00 00 	lea    r14,[rdi+rax*4+0xc0]
+   1bd97:	00
+   1bd98:	62 d2 7d 48 7c c0    	vpbroadcastd zmm0,r8d
+   1bd9e:	45 31 ff             	xor    r15d,r15d
+   1bda1:	4e 8d 0c 18          	lea    r9,[rax+r11*1]
+   1bda5:	62 f2 7d 48 7c cd    	vpbroadcastd zmm1,ebp
+   1bdab:	0f 1f 44 00 00       	nop    DWORD PTR [rax+rax*1+0x0]
+   1bdb0:	62 b1 7d 48 db 54 bb 	vpandd zmm2,zmm0,ZMMWORD PTR [rbx+r15*4-0xc0]
+   1bdb7:	fd
+   1bdb8:	62 b1 7d 48 db 5c bb 	vpandd zmm3,zmm0,ZMMWORD PTR [rbx+r15*4-0x80]
+   1bdbf:	fe
+   1bdc0:	62 b1 7d 48 db 64 bb 	vpandd zmm4,zmm0,ZMMWORD PTR [rbx+r15*4-0x40]
+   1bdc7:	ff
+   1bdc8:	62 b1 7d 48 db 2c bb 	vpandd zmm5,zmm0,ZMMWORD PTR [rbx+r15*4]
+   1bdcf:	62 93 75 48 25 54 be 	vpternlogd zmm2,zmm1,ZMMWORD PTR [r14+r15*4-0xc0],0xf8
+   1bdd6:	fd f8
+   1bdd8:	62 93 75 48 25 5c be 	vpternlogd zmm3,zmm1,ZMMWORD PTR [r14+r15*4-0x80],0xf8
+   1bddf:	fe f8
+   1bde1:	62 93 75 48 25 64 be 	vpternlogd zmm4,zmm1,ZMMWORD PTR [r14+r15*4-0x40],0xf8
+   1bde8:	ff f8
+   1bdea:	62 93 75 48 25 2c be 	vpternlogd zmm5,zmm1,ZMMWORD PTR [r14+r15*4],0xf8
+   1bdf1:	f8
+   1bdf2:	62 91 fe 48 7f 54 be 	vmovdqu64 ZMMWORD PTR [r14+r15*4-0xc0],zmm2
+   1bdf9:	fd
+   1bdfa:	62 91 fe 48 7f 5c be 	vmovdqu64 ZMMWORD PTR [r14+r15*4-0x80],zmm3
+   1be01:	fe
+   1be02:	62 91 fe 48 7f 64 be 	vmovdqu64 ZMMWORD PTR [r14+r15*4-0x40],zmm4
+   1be09:	ff
+   1be0a:	62 91 fe 48 7f 2c be 	vmovdqu64 ZMMWORD PTR [r14+r15*4],zmm5
+   1be11:	49 83 c7 40          	add    r15,0x40
+   1be15:	4d 39 fb             	cmp    r11,r15
+   1be18:	75 96                	jne    1bdb0 <driver::generated::avx2+0x1a0>
+   1be1a:	4c 39 d9             	cmp    rcx,r11
+   1be1d:	74 6c                	je     1be8b <driver::generated::avx2+0x27b>
+   1be1f:	f6 c1 38             	test   cl,0x38
+   1be22:	74 4c                	je     1be70 <driver::generated::avx2+0x260>
+   1be24:	49 83 c2 38          	add    r10,0x38
+   1be28:	48 8d 1c 82          	lea    rbx,[rdx+rax*4]
+   1be2c:	62 d2 7d 28 7c c0    	vpbroadcastd ymm0,r8d
+   1be32:	49 21 ca             	and    r10,rcx
+   1be35:	4e 8d 0c 10          	lea    r9,[rax+r10*1]
+   1be39:	48 8d 04 87          	lea    rax,[rdi+rax*4]
+   1be3d:	0f 1f 00             	nop    DWORD PTR [rax]
+   1be40:	c4 a1 7d db 0c 9b    	vpand  ymm1,ymm0,YMMWORD PTR [rbx+r11*4]
+   1be46:	62 b3 7d 28 25 0c 98 	vpternlogd ymm1,ymm0,YMMWORD PTR [rax+r11*4],0xf2
+   1be4d:	f2
+   1be4e:	c4 a1 7e 7f 0c 98    	vmovdqu YMMWORD PTR [rax+r11*4],ymm1
+   1be54:	49 83 c3 08          	add    r11,0x8
+   1be58:	4d 39 da             	cmp    r10,r11
+   1be5b:	75 e3                	jne    1be40 <driver::generated::avx2+0x230>
+   1be5d:	4c 39 d1             	cmp    rcx,r10
+   1be60:	74 29                	je     1be8b <driver::generated::avx2+0x27b>
+   1be62:	66 66 66 66 66 2e 0f 	data16 data16 data16 data16 cs nop WORD PTR [rax+rax*1+0x0]
+   1be69:	1f 84 00 00 00 00 00
+   1be70:	42 8b 0c 8a          	mov    ecx,DWORD PTR [rdx+r9*4]
+   1be74:	c4 a2 38 f2 04 8f    	andn   eax,r8d,DWORD PTR [rdi+r9*4]
+   1be7a:	44 21 c1             	and    ecx,r8d
+   1be7d:	09 c1                	or     ecx,eax
+   1be7f:	42 89 0c 8f          	mov    DWORD PTR [rdi+r9*4],ecx
+   1be83:	49 ff c1             	inc    r9
+   1be86:	4c 39 ce             	cmp    rsi,r9
+   1be89:	75 e5                	jne    1be70 <driver::generated::avx2+0x260>
+   1be8b:	48 83 c4 08          	add    rsp,0x8
+   1be8f:	5b                   	pop    rbx
+   1be90:	41 5e                	pop    r14
+   1be92:	41 5f                	pop    r15
+   1be94:	5d                   	pop    rbp
+   1be95:	c5 f8 77             	vzeroupper
+   1be98:	c3                   	ret
+   1be99:	48 8d 3d d0 bb fe ff 	lea    rdi,[rip+0xfffffffffffebbd0]        # 7a70 <anon.f1377aa39e5b57c58390929291538d64.45.llvm.12699201181645643111+0xcc>
+   1bea0:	48 8d 15 89 f8 03 00 	lea    rdx,[rip+0x3f889]        # 5b730 <anon.5d8efa6a8246be59f7e8965bd6c07bfc.0.llvm.14152097710785845986+0x90>
+   1bea7:	be 28 00 00 00       	mov    esi,0x28
+   1beac:	ff 15 2e 1a 04 00    	call   QWORD PTR [rip+0x41a2e]        # 5d8e0 <_DYNAMIC+0x2a0>
+   1beb2:	cc                   	int3
+   1beb3:	cc                   	int3
+   1beb4:	cc                   	int3
+   1beb5:	cc                   	int3
+   1beb6:	cc                   	int3
+   1beb7:	cc                   	int3
+   1beb8:	cc                   	int3
+   1beb9:	cc                   	int3
+   1beba:	cc                   	int3
+   1bebb:	cc                   	int3
+   1bebc:	cc                   	int3
+   1bebd:	cc                   	int3
+   1bebe:	cc                   	int3
+   1bebf:	cc                   	int3
+
+000000000001bec0 <driver::generated::avx512>:
+   1bec0:	48 39 ce             	cmp    rsi,rcx
+   1bec3:	0f 85 81 01 00 00    	jne    1c04a <driver::generated::avx512+0x18a>
+   1bec9:	62 d2 7d 48 7c c0    	vpbroadcastd zmm0,r8d
+   1becf:	48 83 fe 10          	cmp    rsi,0x10
+   1bed3:	72 21                	jb     1bef6 <driver::generated::avx512+0x36>
+   1bed5:	48 8d 46 f0          	lea    rax,[rsi-0x10]
+   1bed9:	49 89 c0             	mov    r8,rax
+   1bedc:	49 c1 e8 04          	shr    r8,0x4
+   1bee0:	49 ff c0             	inc    r8
+   1bee3:	44 89 c1             	mov    ecx,r8d
+   1bee6:	83 e1 07             	and    ecx,0x7
+   1bee9:	48 83 f8 70          	cmp    rax,0x70
+   1beed:	73 1a                	jae    1bf09 <driver::generated::avx512+0x49>
+   1beef:	31 c0                	xor    eax,eax
+   1bef1:	e9 fa 00 00 00       	jmp    1bff0 <driver::generated::avx512+0x130>
+   1bef6:	31 c0                	xor    eax,eax
+   1bef8:	48 89 f1             	mov    rcx,rsi
+   1befb:	48 39 f0             	cmp    rax,rsi
+   1befe:	0f 82 16 01 00 00    	jb     1c01a <driver::generated::avx512+0x15a>
+   1bf04:	e9 3d 01 00 00       	jmp    1c046 <driver::generated::avx512+0x186>
+   1bf09:	49 83 e0 f8          	and    r8,0xfffffffffffffff8
+   1bf0d:	31 c0                	xor    eax,eax
+   1bf0f:	90                   	nop
+   1bf10:	62 f1 fe 48 6f 0c 82 	vmovdqu64 zmm1,ZMMWORD PTR [rdx+rax*4]
+   1bf17:	62 f1 fe 48 6f 54 82 	vmovdqu64 zmm2,ZMMWORD PTR [rdx+rax*4+0x40]
+   1bf1e:	01
+   1bf1f:	62 f1 fe 48 6f 5c 82 	vmovdqu64 zmm3,ZMMWORD PTR [rdx+rax*4+0x80]
+   1bf26:	02
+   1bf27:	62 f3 7d 48 25 0c 87 	vpternlogd zmm1,zmm0,ZMMWORD PTR [rdi+rax*4],0xe2
+   1bf2e:	e2
+   1bf2f:	62 f1 fe 48 7f 0c 87 	vmovdqu64 ZMMWORD PTR [rdi+rax*4],zmm1
+   1bf36:	62 f3 7d 48 25 54 87 	vpternlogd zmm2,zmm0,ZMMWORD PTR [rdi+rax*4+0x40],0xe2
+   1bf3d:	01 e2
+   1bf3f:	62 f1 fe 48 7f 54 87 	vmovdqu64 ZMMWORD PTR [rdi+rax*4+0x40],zmm2
+   1bf46:	01
+   1bf47:	62 f1 fe 48 6f 54 82 	vmovdqu64 zmm2,ZMMWORD PTR [rdx+rax*4+0xc0]
+   1bf4e:	03
+   1bf4f:	62 f3 7d 48 25 5c 87 	vpternlogd zmm3,zmm0,ZMMWORD PTR [rdi+rax*4+0x80],0xe2
+   1bf56:	02 e2
+   1bf58:	62 f1 fe 48 7f 5c 87 	vmovdqu64 ZMMWORD PTR [rdi+rax*4+0x80],zmm3
+   1bf5f:	02
+   1bf60:	62 f1 fe 48 6f 5c 82 	vmovdqu64 zmm3,ZMMWORD PTR [rdx+rax*4+0x100]
+   1bf67:	04
+   1bf68:	62 f3 7d 48 25 54 87 	vpternlogd zmm2,zmm0,ZMMWORD PTR [rdi+rax*4+0xc0],0xe2
+   1bf6f:	03 e2
+   1bf71:	62 f1 fe 48 7f 54 87 	vmovdqu64 ZMMWORD PTR [rdi+rax*4+0xc0],zmm2
+   1bf78:	03
+   1bf79:	62 f1 fe 48 6f 54 82 	vmovdqu64 zmm2,ZMMWORD PTR [rdx+rax*4+0x140]
+   1bf80:	05
+   1bf81:	62 f3 7d 48 25 5c 87 	vpternlogd zmm3,zmm0,ZMMWORD PTR [rdi+rax*4+0x100],0xe2
+   1bf88:	04 e2
+   1bf8a:	62 f1 fe 48 7f 5c 87 	vmovdqu64 ZMMWORD PTR [rdi+rax*4+0x100],zmm3
+   1bf91:	04
+   1bf92:	62 f1 fe 48 6f 5c 82 	vmovdqu64 zmm3,ZMMWORD PTR [rdx+rax*4+0x180]
+   1bf99:	06
+   1bf9a:	62 f3 7d 48 25 54 87 	vpternlogd zmm2,zmm0,ZMMWORD PTR [rdi+rax*4+0x140],0xe2
+   1bfa1:	05 e2
+   1bfa3:	62 f1 fe 48 7f 54 87 	vmovdqu64 ZMMWORD PTR [rdi+rax*4+0x140],zmm2
+   1bfaa:	05
+   1bfab:	62 f1 fe 48 6f 54 82 	vmovdqu64 zmm2,ZMMWORD PTR [rdx+rax*4+0x1c0]
+   1bfb2:	07
+   1bfb3:	62 f3 7d 48 25 5c 87 	vpternlogd zmm3,zmm0,ZMMWORD PTR [rdi+rax*4+0x180],0xe2
+   1bfba:	06 e2
+   1bfbc:	62 f1 fe 48 7f 5c 87 	vmovdqu64 ZMMWORD PTR [rdi+rax*4+0x180],zmm3
+   1bfc3:	06
+   1bfc4:	62 f3 7d 48 25 54 87 	vpternlogd zmm2,zmm0,ZMMWORD PTR [rdi+rax*4+0x1c0],0xe2
+   1bfcb:	07 e2
+   1bfcd:	62 f1 fe 48 7f 54 87 	vmovdqu64 ZMMWORD PTR [rdi+rax*4+0x1c0],zmm2
+   1bfd4:	07
+   1bfd5:	48 83 e8 80          	sub    rax,0xffffffffffffff80
+   1bfd9:	49 83 c0 f8          	add    r8,0xfffffffffffffff8
+   1bfdd:	0f 85 2d ff ff ff    	jne    1bf10 <driver::generated::avx512+0x50>
+   1bfe3:	48 85 c9             	test   rcx,rcx
+   1bfe6:	74 27                	je     1c00f <driver::generated::avx512+0x14f>
+   1bfe8:	0f 1f 84 00 00 00 00 	nop    DWORD PTR [rax+rax*1+0x0]
+   1bfef:	00
+   1bff0:	62 f1 fe 48 6f 0c 82 	vmovdqu64 zmm1,ZMMWORD PTR [rdx+rax*4]
+   1bff7:	62 f3 7d 48 25 0c 87 	vpternlogd zmm1,zmm0,ZMMWORD PTR [rdi+rax*4],0xe2
+   1bffe:	e2
+   1bfff:	62 f1 fe 48 7f 0c 87 	vmovdqu64 ZMMWORD PTR [rdi+rax*4],zmm1
+   1c006:	48 83 c0 10          	add    rax,0x10
+   1c00a:	48 ff c9             	dec    rcx
+   1c00d:	75 e1                	jne    1bff0 <driver::generated::avx512+0x130>
+   1c00f:	48 89 f1             	mov    rcx,rsi
+   1c012:	48 29 c1             	sub    rcx,rax
+   1c015:	48 39 f0             	cmp    rax,rsi
+   1c018:	73 2c                	jae    1c046 <driver::generated::avx512+0x186>
+   1c01a:	be ff ff ff ff       	mov    esi,0xffffffff
+   1c01f:	c4 e2 71 f7 ce       	shlx   ecx,esi,ecx
+   1c024:	f7 d1                	not    ecx
+   1c026:	c5 fb 92 c9          	kmovd  k1,ecx
+   1c02a:	62 f1 7e c9 6f 0c 87 	vmovdqu32 zmm1{k1}{z},ZMMWORD PTR [rdi+rax*4]
+   1c031:	62 f1 7e c9 6f 14 82 	vmovdqu32 zmm2{k1}{z},ZMMWORD PTR [rdx+rax*4]
+   1c038:	62 f3 6d 48 25 c1 ca 	vpternlogd zmm0,zmm2,zmm1,0xca
+   1c03f:	62 f1 7e 49 7f 04 87 	vmovdqu32 ZMMWORD PTR [rdi+rax*4]{k1},zmm0
+   1c046:	c5 f8 77             	vzeroupper
+   1c049:	c3                   	ret
+   1c04a:	50                   	push   rax
+   1c04b:	48 8d 3d 1e ba fe ff 	lea    rdi,[rip+0xfffffffffffeba1e]        # 7a70 <anon.f1377aa39e5b57c58390929291538d64.45.llvm.12699201181645643111+0xcc>
+   1c052:	48 8d 15 ef f6 03 00 	lea    rdx,[rip+0x3f6ef]        # 5b748 <anon.5d8efa6a8246be59f7e8965bd6c07bfc.0.llvm.14152097710785845986+0xa8>
+   1c059:	be 28 00 00 00       	mov    esi,0x28
+   1c05e:	ff 15 7c 18 04 00    	call   QWORD PTR [rip+0x4187c]        # 5d8e0 <_DYNAMIC+0x2a0>
+   1c064:	cc                   	int3
+   1c065:	cc                   	int3
+   1c066:	cc                   	int3
+   1c067:	cc                   	int3
+   1c068:	cc                   	int3
+   1c069:	cc                   	int3
+   1c06a:	cc                   	int3
+   1c06b:	cc                   	int3
+   1c06c:	cc                   	int3
+   1c06d:	cc                   	int3
+   1c06e:	cc                   	int3
+   1c06f:	cc                   	int3
+
+000000000001c070 <driver::generated::choose>:
+   1c070:	41 89 d0             	mov    r8d,edx
+   1c073:	89 f9                	mov    ecx,edi
+   1c075:	41 83 e0 3c          	and    r8d,0x3c
+   1c079:	83 e1 3c             	and    ecx,0x3c
+   1c07c:	48 8d 05 0d 0a 00 00 	lea    rax,[rip+0xa0d]        # 1ca90 <driver::generated::reference>
+   1c083:	48 81 fe 00 01 00 00 	cmp    rsi,0x100
+   1c08a:	7e 4a                	jle    1c0d6 <driver::generated::choose+0x66>
+   1c08c:	48 81 fe ff 1f 00 00 	cmp    rsi,0x1fff
+   1c093:	0f 8e a6 00 00 00    	jle    1c13f <driver::generated::choose+0xcf>
+   1c099:	48 81 fe 00 20 00 00 	cmp    rsi,0x2000
+   1c0a0:	0f 84 d5 00 00 00    	je     1c17b <driver::generated::choose+0x10b>
+   1c0a6:	48 81 fe 00 00 01 00 	cmp    rsi,0x10000
+   1c0ad:	74 09                	je     1c0b8 <driver::generated::choose+0x48>
+   1c0af:	48 81 fe 00 00 10 00 	cmp    rsi,0x100000
+   1c0b6:	75 30                	jne    1c0e8 <driver::generated::choose+0x78>
+   1c0b8:	49 83 f0 04          	xor    r8,0x4
+   1c0bc:	48 83 f1 04          	xor    rcx,0x4
+   1c0c0:	48 8d 15 69 01 00 00 	lea    rdx,[rip+0x169]        # 1c230 <driver::generated::aligned>
+   1c0c7:	48 8d 05 c2 09 00 00 	lea    rax,[rip+0x9c2]        # 1ca90 <driver::generated::reference>
+   1c0ce:	4c 09 c1             	or     rcx,r8
+   1c0d1:	48 0f 44 c2          	cmove  rax,rdx
+   1c0d5:	c3                   	ret
+   1c0d6:	48 83 fe 1e          	cmp    rsi,0x1e
+   1c0da:	7f 0d                	jg     1c0e9 <driver::generated::choose+0x79>
+   1c0dc:	48 83 fe 07          	cmp    rsi,0x7
+   1c0e0:	74 38                	je     1c11a <driver::generated::choose+0xaa>
+   1c0e2:	48 83 fe 0f          	cmp    rsi,0xf
+   1c0e6:	74 32                	je     1c11a <driver::generated::choose+0xaa>
+   1c0e8:	c3                   	ret
+   1c0e9:	48 83 fe 1f          	cmp    rsi,0x1f
+   1c0ed:	74 2b                	je     1c11a <driver::generated::choose+0xaa>
+   1c0ef:	48 83 fe 40          	cmp    rsi,0x40
+   1c0f3:	75 f3                	jne    1c0e8 <driver::generated::choose+0x78>
+   1c0f5:	4d 85 c0             	test   r8,r8
+   1c0f8:	0f 84 e8 00 00 00    	je     1c1e6 <driver::generated::choose+0x176>
+   1c0fe:	41 83 f8 04          	cmp    r8d,0x4
+   1c102:	75 7d                	jne    1c181 <driver::generated::choose+0x111>
+   1c104:	83 f9 04             	cmp    ecx,0x4
+   1c107:	48 8d 0d 62 06 00 00 	lea    rcx,[rip+0x662]        # 1c770 <driver::generated::unroll4>
+   1c10e:	48 8d 05 7b 09 00 00 	lea    rax,[rip+0x97b]        # 1ca90 <driver::generated::reference>
+   1c115:	48 0f 44 c1          	cmove  rax,rcx
+   1c119:	c3                   	ret
+   1c11a:	4d 85 c0             	test   r8,r8
+   1c11d:	0f 84 96 00 00 00    	je     1c1b9 <driver::generated::choose+0x149>
+   1c123:	41 83 f8 04          	cmp    r8d,0x4
+   1c127:	75 58                	jne    1c181 <driver::generated::choose+0x111>
+   1c129:	83 f9 04             	cmp    ecx,0x4
+   1c12c:	48 8d 0d 4d 04 00 00 	lea    rcx,[rip+0x44d]        # 1c580 <driver::generated::compact>
+   1c133:	48 8d 05 56 09 00 00 	lea    rax,[rip+0x956]        # 1ca90 <driver::generated::reference>
+   1c13a:	48 0f 44 c1          	cmove  rax,rcx
+   1c13e:	c3                   	ret
+   1c13f:	48 81 fe 01 01 00 00 	cmp    rsi,0x101
+   1c146:	74 59                	je     1c1a1 <driver::generated::choose+0x131>
+   1c148:	48 81 fe 00 04 00 00 	cmp    rsi,0x400
+   1c14f:	75 97                	jne    1c0e8 <driver::generated::choose+0x78>
+   1c151:	41 39 c8             	cmp    r8d,ecx
+   1c154:	75 92                	jne    1c0e8 <driver::generated::choose+0x78>
+   1c156:	49 83 f8 04          	cmp    r8,0x4
+   1c15a:	48 8d 05 cf 00 00 00 	lea    rax,[rip+0xcf]        # 1c230 <driver::generated::aligned>
+   1c161:	48 8d 0d 28 09 00 00 	lea    rcx,[rip+0x928]        # 1ca90 <driver::generated::reference>
+   1c168:	48 0f 44 c8          	cmove  rcx,rax
+   1c16c:	4d 85 c0             	test   r8,r8
+   1c16f:	48 8d 05 9a fa ff ff 	lea    rax,[rip+0xfffffffffffffa9a]        # 1bc10 <driver::generated::avx2>
+   1c176:	48 0f 45 c1          	cmovne rax,rcx
+   1c17a:	c3                   	ret
+   1c17b:	41 83 f8 04          	cmp    r8d,0x4
+   1c17f:	74 4f                	je     1c1d0 <driver::generated::choose+0x160>
+   1c181:	41 83 f8 20          	cmp    r8d,0x20
+   1c185:	0f 85 5d ff ff ff    	jne    1c0e8 <driver::generated::choose+0x78>
+   1c18b:	83 f9 30             	cmp    ecx,0x30
+   1c18e:	48 8d 0d eb 03 00 00 	lea    rcx,[rip+0x3eb]        # 1c580 <driver::generated::compact>
+   1c195:	48 8d 05 f4 08 00 00 	lea    rax,[rip+0x8f4]        # 1ca90 <driver::generated::reference>
+   1c19c:	48 0f 44 c1          	cmove  rax,rcx
+   1c1a0:	c3                   	ret
+   1c1a1:	09 fa                	or     edx,edi
+   1c1a3:	f6 c2 3c             	test   dl,0x3c
+   1c1a6:	48 8d 0d d3 03 00 00 	lea    rcx,[rip+0x3d3]        # 1c580 <driver::generated::compact>
+   1c1ad:	48 8d 05 dc 08 00 00 	lea    rax,[rip+0x8dc]        # 1ca90 <driver::generated::reference>
+   1c1b4:	48 0f 44 c1          	cmove  rax,rcx
+   1c1b8:	c3                   	ret
+   1c1b9:	40 f6 c7 2c          	test   dil,0x2c
+   1c1bd:	48 8d 0d bc 03 00 00 	lea    rcx,[rip+0x3bc]        # 1c580 <driver::generated::compact>
+   1c1c4:	48 8d 05 c5 08 00 00 	lea    rax,[rip+0x8c5]        # 1ca90 <driver::generated::reference>
+   1c1cb:	48 0f 44 c1          	cmove  rax,rcx
+   1c1cf:	c3                   	ret
+   1c1d0:	83 f9 04             	cmp    ecx,0x4
+   1c1d3:	48 8d 0d 36 fa ff ff 	lea    rcx,[rip+0xfffffffffffffa36]        # 1bc10 <driver::generated::avx2>
+   1c1da:	48 8d 05 af 08 00 00 	lea    rax,[rip+0x8af]        # 1ca90 <driver::generated::reference>
+   1c1e1:	48 0f 44 c1          	cmove  rax,rcx
+   1c1e5:	c3                   	ret
+   1c1e6:	83 f9 10             	cmp    ecx,0x10
+   1c1e9:	48 8d 0d 90 03 00 00 	lea    rcx,[rip+0x390]        # 1c580 <driver::generated::compact>
+   1c1f0:	48 8d 05 99 08 00 00 	lea    rax,[rip+0x899]        # 1ca90 <driver::generated::reference>
+   1c1f7:	48 0f 44 c1          	cmove  rax,rcx
+   1c1fb:	c3                   	ret
+   1c1fc:	cc                   	int3
+   1c1fd:	cc                   	int3
+   1c1fe:	cc                   	int3
+   1c1ff:	cc                   	int3
+
+000000000001c200 <driver::generated::rattle>:
+   1c200:	48 39 ce             	cmp    rsi,rcx
+   1c203:	75 09                	jne    1c20e <driver::generated::rattle+0xe>
+   1c205:	48 89 f1             	mov    rcx,rsi
+   1c208:	ff 25 8a 17 04 00    	jmp    QWORD PTR [rip+0x4178a]        # 5d998 <_DYNAMIC+0x358>
+   1c20e:	50                   	push   rax
+   1c20f:	48 8d 3d 5a b8 fe ff 	lea    rdi,[rip+0xfffffffffffeb85a]        # 7a70 <anon.f1377aa39e5b57c58390929291538d64.45.llvm.12699201181645643111+0xcc>
+   1c216:	48 8d 15 43 f5 03 00 	lea    rdx,[rip+0x3f543]        # 5b760 <anon.5d8efa6a8246be59f7e8965bd6c07bfc.0.llvm.14152097710785845986+0xc0>
+   1c21d:	be 28 00 00 00       	mov    esi,0x28
+   1c222:	ff 15 b8 16 04 00    	call   QWORD PTR [rip+0x416b8]        # 5d8e0 <_DYNAMIC+0x2a0>
+   1c228:	cc                   	int3
+   1c229:	cc                   	int3
+   1c22a:	cc                   	int3
+   1c22b:	cc                   	int3
+   1c22c:	cc                   	int3
+   1c22d:	cc                   	int3
+   1c22e:	cc                   	int3
+   1c22f:	cc                   	int3
+
+000000000001c230 <driver::generated::aligned>:
+   1c230:	55                   	push   rbp
+   1c231:	41 57                	push   r15
+   1c233:	41 56                	push   r14
+   1c235:	53                   	push   rbx
+   1c236:	50                   	push   rax
+   1c237:	48 39 ce             	cmp    rsi,rcx
+   1c23a:	0f 85 09 03 00 00    	jne    1c549 <driver::generated::aligned+0x319>
+   1c240:	48 8d 47 1c          	lea    rax,[rdi+0x1c]
+   1c244:	48 83 e0 e0          	and    rax,0xffffffffffffffe0
+   1c248:	48 29 f8             	sub    rax,rdi
+   1c24b:	48 c1 e8 02          	shr    rax,0x2
+   1c24f:	48 39 f0             	cmp    rax,rsi
+   1c252:	48 0f 43 c6          	cmovae rax,rsi
+   1c256:	48 85 c0             	test   rax,rax
+   1c259:	0f 84 e6 00 00 00    	je     1c345 <driver::generated::aligned+0x115>
+   1c25f:	48 8d 48 ff          	lea    rcx,[rax-0x1]
+   1c263:	48 39 ce             	cmp    rsi,rcx
+   1c266:	48 0f 42 ce          	cmovb  rcx,rsi
+   1c26a:	48 83 f9 3f          	cmp    rcx,0x3f
+   1c26e:	77 07                	ja     1c277 <driver::generated::aligned+0x47>
+   1c270:	31 c9                	xor    ecx,ecx
+   1c272:	e9 a9 00 00 00       	jmp    1c320 <driver::generated::aligned+0xf0>
+   1c277:	48 ff c1             	inc    rcx
+   1c27a:	41 ba 40 00 00 00    	mov    r10d,0x40
+   1c280:	45 89 c3             	mov    r11d,r8d
+   1c283:	41 f7 d3             	not    r11d
+   1c286:	62 d2 7d 48 7c c0    	vpbroadcastd zmm0,r8d
+   1c28c:	41 89 c9             	mov    r9d,ecx
+   1c28f:	41 83 e1 3f          	and    r9d,0x3f
+   1c293:	62 d2 7d 48 7c cb    	vpbroadcastd zmm1,r11d
+   1c299:	4d 0f 45 d1          	cmovne r10,r9
+   1c29d:	45 31 c9             	xor    r9d,r9d
+   1c2a0:	4c 29 d1             	sub    rcx,r10
+   1c2a3:	66 66 66 66 2e 0f 1f 	data16 data16 data16 cs nop WORD PTR [rax+rax*1+0x0]
+   1c2aa:	84 00 00 00 00 00
+   1c2b0:	62 b1 7d 48 db 14 8a 	vpandd zmm2,zmm0,ZMMWORD PTR [rdx+r9*4]
+   1c2b7:	62 b1 7d 48 db 5c 8a 	vpandd zmm3,zmm0,ZMMWORD PTR [rdx+r9*4+0x40]
+   1c2be:	01
+   1c2bf:	62 b1 7d 48 db 64 8a 	vpandd zmm4,zmm0,ZMMWORD PTR [rdx+r9*4+0x80]
+   1c2c6:	02
+   1c2c7:	62 b1 7d 48 db 6c 8a 	vpandd zmm5,zmm0,ZMMWORD PTR [rdx+r9*4+0xc0]
+   1c2ce:	03
+   1c2cf:	62 b3 75 48 25 14 8f 	vpternlogd zmm2,zmm1,ZMMWORD PTR [rdi+r9*4],0xf8
+   1c2d6:	f8
+   1c2d7:	62 b3 75 48 25 5c 8f 	vpternlogd zmm3,zmm1,ZMMWORD PTR [rdi+r9*4+0x40],0xf8
+   1c2de:	01 f8
+   1c2e0:	62 b3 75 48 25 64 8f 	vpternlogd zmm4,zmm1,ZMMWORD PTR [rdi+r9*4+0x80],0xf8
+   1c2e7:	02 f8
+   1c2e9:	62 b3 75 48 25 6c 8f 	vpternlogd zmm5,zmm1,ZMMWORD PTR [rdi+r9*4+0xc0],0xf8
+   1c2f0:	03 f8
+   1c2f2:	62 b1 fe 48 7f 14 8f 	vmovdqu64 ZMMWORD PTR [rdi+r9*4],zmm2
+   1c2f9:	62 b1 fe 48 7f 5c 8f 	vmovdqu64 ZMMWORD PTR [rdi+r9*4+0x40],zmm3
+   1c300:	01
+   1c301:	62 b1 fe 48 7f 64 8f 	vmovdqu64 ZMMWORD PTR [rdi+r9*4+0x80],zmm4
+   1c308:	02
+   1c309:	62 b1 fe 48 7f 6c 8f 	vmovdqu64 ZMMWORD PTR [rdi+r9*4+0xc0],zmm5
+   1c310:	03
+   1c311:	49 83 c1 40          	add    r9,0x40
+   1c315:	4c 39 c9             	cmp    rcx,r9
+   1c318:	75 96                	jne    1c2b0 <driver::generated::aligned+0x80>
+   1c31a:	66 0f 1f 44 00 00    	nop    WORD PTR [rax+rax*1+0x0]
+   1c320:	48 39 ce             	cmp    rsi,rcx
+   1c323:	0f 84 39 02 00 00    	je     1c562 <driver::generated::aligned+0x332>
+   1c329:	44 8b 14 8a          	mov    r10d,DWORD PTR [rdx+rcx*4]
+   1c32d:	c4 62 38 f2 0c 8f    	andn   r9d,r8d,DWORD PTR [rdi+rcx*4]
+   1c333:	45 21 c2             	and    r10d,r8d
+   1c336:	45 09 ca             	or     r10d,r9d
+   1c339:	44 89 14 8f          	mov    DWORD PTR [rdi+rcx*4],r10d
+   1c33d:	48 ff c1             	inc    rcx
+   1c340:	48 39 c8             	cmp    rax,rcx
+   1c343:	75 db                	jne    1c320 <driver::generated::aligned+0xf0>
+   1c345:	48 89 f1             	mov    rcx,rsi
+   1c348:	48 29 c1             	sub    rcx,rax
+   1c34b:	48 83 f9 20          	cmp    rcx,0x20
+   1c34f:	72 6e                	jb     1c3bf <driver::generated::aligned+0x18f>
+   1c351:	62 d2 7d 28 7c c0    	vpbroadcastd ymm0,r8d
+   1c357:	66 0f 1f 84 00 00 00 	nop    WORD PTR [rax+rax*1+0x0]
+   1c35e:	00 00
+   1c360:	c5 fd db 0c 82       	vpand  ymm1,ymm0,YMMWORD PTR [rdx+rax*4]
+   1c365:	c5 fd db 54 82 20    	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0x20]
+   1c36b:	c5 fd db 5c 82 40    	vpand  ymm3,ymm0,YMMWORD PTR [rdx+rax*4+0x40]
+   1c371:	48 83 c1 e0          	add    rcx,0xffffffffffffffe0
+   1c375:	62 f3 fd 28 25 0c 87 	vpternlogq ymm1,ymm0,YMMWORD PTR [rdi+rax*4],0xf2
+   1c37c:	f2
+   1c37d:	c5 fe 7f 0c 87       	vmovdqu YMMWORD PTR [rdi+rax*4],ymm1
+   1c382:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0x20],0xf2
+   1c389:	01 f2
+   1c38b:	c5 fe 7f 54 87 20    	vmovdqu YMMWORD PTR [rdi+rax*4+0x20],ymm2
+   1c391:	c5 fd db 54 82 60    	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0x60]
+   1c397:	62 f3 fd 28 25 5c 87 	vpternlogq ymm3,ymm0,YMMWORD PTR [rdi+rax*4+0x40],0xf2
+   1c39e:	02 f2
+   1c3a0:	c5 fe 7f 5c 87 40    	vmovdqu YMMWORD PTR [rdi+rax*4+0x40],ymm3
+   1c3a6:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0x60],0xf2
+   1c3ad:	03 f2
+   1c3af:	c5 fe 7f 54 87 60    	vmovdqu YMMWORD PTR [rdi+rax*4+0x60],ymm2
+   1c3b5:	48 83 c0 20          	add    rax,0x20
+   1c3b9:	48 83 f9 1f          	cmp    rcx,0x1f
+   1c3bd:	77 a1                	ja     1c360 <driver::generated::aligned+0x130>
+   1c3bf:	48 83 f9 08          	cmp    rcx,0x8
+   1c3c3:	72 3b                	jb     1c400 <driver::generated::aligned+0x1d0>
+   1c3c5:	48 89 f1             	mov    rcx,rsi
+   1c3c8:	62 d2 7d 28 7c c0    	vpbroadcastd ymm0,r8d
+   1c3ce:	48 29 c1             	sub    rcx,rax
+   1c3d1:	66 66 66 66 66 66 2e 	data16 data16 data16 data16 data16 cs nop WORD PTR [rax+rax*1+0x0]
+   1c3d8:	0f 1f 84 00 00 00 00
+   1c3df:	00
+   1c3e0:	c5 fd db 0c 82       	vpand  ymm1,ymm0,YMMWORD PTR [rdx+rax*4]
+   1c3e5:	48 83 c1 f8          	add    rcx,0xfffffffffffffff8
+   1c3e9:	62 f3 fd 28 25 0c 87 	vpternlogq ymm1,ymm0,YMMWORD PTR [rdi+rax*4],0xf2
+   1c3f0:	f2
+   1c3f1:	c5 fe 7f 0c 87       	vmovdqu YMMWORD PTR [rdi+rax*4],ymm1
+   1c3f6:	48 83 c0 08          	add    rax,0x8
+   1c3fa:	48 83 f9 07          	cmp    rcx,0x7
+   1c3fe:	77 e0                	ja     1c3e0 <driver::generated::aligned+0x1b0>
+   1c400:	48 89 f1             	mov    rcx,rsi
+   1c403:	48 29 c1             	sub    rcx,rax
+   1c406:	0f 86 2f 01 00 00    	jbe    1c53b <driver::generated::aligned+0x30b>
+   1c40c:	48 83 f9 08          	cmp    rcx,0x8
+   1c410:	73 08                	jae    1c41a <driver::generated::aligned+0x1ea>
+   1c412:	49 89 c1             	mov    r9,rax
+   1c415:	e9 06 01 00 00       	jmp    1c520 <driver::generated::aligned+0x2f0>
+   1c41a:	49 ba c0 ff ff ff ff 	movabs r10,0x1fffffffffffffc0
+   1c421:	ff ff 1f
+   1c424:	48 83 f9 40          	cmp    rcx,0x40
+   1c428:	73 08                	jae    1c432 <driver::generated::aligned+0x202>
+   1c42a:	45 31 db             	xor    r11d,r11d
+   1c42d:	e9 a2 00 00 00       	jmp    1c4d4 <driver::generated::aligned+0x2a4>
+   1c432:	49 89 cb             	mov    r11,rcx
+   1c435:	44 89 c5             	mov    ebp,r8d
+   1c438:	4d 21 d3             	and    r11,r10
+   1c43b:	f7 d5                	not    ebp
+   1c43d:	48 8d 9c 82 c0 00 00 	lea    rbx,[rdx+rax*4+0xc0]
+   1c444:	00
+   1c445:	4c 8d b4 87 c0 00 00 	lea    r14,[rdi+rax*4+0xc0]
+   1c44c:	00
+   1c44d:	62 d2 7d 48 7c c0    	vpbroadcastd zmm0,r8d
+   1c453:	45 31 ff             	xor    r15d,r15d
+   1c456:	4e 8d 0c 18          	lea    r9,[rax+r11*1]
+   1c45a:	62 f2 7d 48 7c cd    	vpbroadcastd zmm1,ebp
+   1c460:	62 b1 7d 48 db 54 bb 	vpandd zmm2,zmm0,ZMMWORD PTR [rbx+r15*4-0xc0]
+   1c467:	fd
+   1c468:	62 b1 7d 48 db 5c bb 	vpandd zmm3,zmm0,ZMMWORD PTR [rbx+r15*4-0x80]
+   1c46f:	fe
+   1c470:	62 b1 7d 48 db 64 bb 	vpandd zmm4,zmm0,ZMMWORD PTR [rbx+r15*4-0x40]
+   1c477:	ff
+   1c478:	62 b1 7d 48 db 2c bb 	vpandd zmm5,zmm0,ZMMWORD PTR [rbx+r15*4]
+   1c47f:	62 93 75 48 25 54 be 	vpternlogd zmm2,zmm1,ZMMWORD PTR [r14+r15*4-0xc0],0xf8
+   1c486:	fd f8
+   1c488:	62 93 75 48 25 5c be 	vpternlogd zmm3,zmm1,ZMMWORD PTR [r14+r15*4-0x80],0xf8
+   1c48f:	fe f8
+   1c491:	62 93 75 48 25 64 be 	vpternlogd zmm4,zmm1,ZMMWORD PTR [r14+r15*4-0x40],0xf8
+   1c498:	ff f8
+   1c49a:	62 93 75 48 25 2c be 	vpternlogd zmm5,zmm1,ZMMWORD PTR [r14+r15*4],0xf8
+   1c4a1:	f8
+   1c4a2:	62 91 fe 48 7f 54 be 	vmovdqu64 ZMMWORD PTR [r14+r15*4-0xc0],zmm2
+   1c4a9:	fd
+   1c4aa:	62 91 fe 48 7f 5c be 	vmovdqu64 ZMMWORD PTR [r14+r15*4-0x80],zmm3
+   1c4b1:	fe
+   1c4b2:	62 91 fe 48 7f 64 be 	vmovdqu64 ZMMWORD PTR [r14+r15*4-0x40],zmm4
+   1c4b9:	ff
+   1c4ba:	62 91 fe 48 7f 2c be 	vmovdqu64 ZMMWORD PTR [r14+r15*4],zmm5
+   1c4c1:	49 83 c7 40          	add    r15,0x40
+   1c4c5:	4d 39 fb             	cmp    r11,r15
+   1c4c8:	75 96                	jne    1c460 <driver::generated::aligned+0x230>
+   1c4ca:	4c 39 d9             	cmp    rcx,r11
+   1c4cd:	74 6c                	je     1c53b <driver::generated::aligned+0x30b>
+   1c4cf:	f6 c1 38             	test   cl,0x38
+   1c4d2:	74 4c                	je     1c520 <driver::generated::aligned+0x2f0>
+   1c4d4:	49 83 c2 38          	add    r10,0x38
+   1c4d8:	48 8d 1c 82          	lea    rbx,[rdx+rax*4]
+   1c4dc:	62 d2 7d 28 7c c0    	vpbroadcastd ymm0,r8d
+   1c4e2:	49 21 ca             	and    r10,rcx
+   1c4e5:	4e 8d 0c 10          	lea    r9,[rax+r10*1]
+   1c4e9:	48 8d 04 87          	lea    rax,[rdi+rax*4]
+   1c4ed:	0f 1f 00             	nop    DWORD PTR [rax]
+   1c4f0:	c4 a1 7d db 0c 9b    	vpand  ymm1,ymm0,YMMWORD PTR [rbx+r11*4]
+   1c4f6:	62 b3 7d 28 25 0c 98 	vpternlogd ymm1,ymm0,YMMWORD PTR [rax+r11*4],0xf2
+   1c4fd:	f2
+   1c4fe:	c4 a1 7e 7f 0c 98    	vmovdqu YMMWORD PTR [rax+r11*4],ymm1
+   1c504:	49 83 c3 08          	add    r11,0x8
+   1c508:	4d 39 da             	cmp    r10,r11
+   1c50b:	75 e3                	jne    1c4f0 <driver::generated::aligned+0x2c0>
+   1c50d:	4c 39 d1             	cmp    rcx,r10
+   1c510:	74 29                	je     1c53b <driver::generated::aligned+0x30b>
+   1c512:	66 66 66 66 66 2e 0f 	data16 data16 data16 data16 cs nop WORD PTR [rax+rax*1+0x0]
+   1c519:	1f 84 00 00 00 00 00
+   1c520:	42 8b 0c 8a          	mov    ecx,DWORD PTR [rdx+r9*4]
+   1c524:	c4 a2 38 f2 04 8f    	andn   eax,r8d,DWORD PTR [rdi+r9*4]
+   1c52a:	44 21 c1             	and    ecx,r8d
+   1c52d:	09 c1                	or     ecx,eax
+   1c52f:	42 89 0c 8f          	mov    DWORD PTR [rdi+r9*4],ecx
+   1c533:	49 ff c1             	inc    r9
+   1c536:	4c 39 ce             	cmp    rsi,r9
+   1c539:	75 e5                	jne    1c520 <driver::generated::aligned+0x2f0>
+   1c53b:	48 83 c4 08          	add    rsp,0x8
+   1c53f:	5b                   	pop    rbx
+   1c540:	41 5e                	pop    r14
+   1c542:	41 5f                	pop    r15
+   1c544:	5d                   	pop    rbp
+   1c545:	c5 f8 77             	vzeroupper
+   1c548:	c3                   	ret
+   1c549:	48 8d 3d 20 b5 fe ff 	lea    rdi,[rip+0xfffffffffffeb520]        # 7a70 <anon.f1377aa39e5b57c58390929291538d64.45.llvm.12699201181645643111+0xcc>
+   1c550:	48 8d 15 21 f2 03 00 	lea    rdx,[rip+0x3f221]        # 5b778 <anon.5d8efa6a8246be59f7e8965bd6c07bfc.0.llvm.14152097710785845986+0xd8>
+   1c557:	be 28 00 00 00       	mov    esi,0x28
+   1c55c:	ff 15 7e 13 04 00    	call   QWORD PTR [rip+0x4137e]        # 5d8e0 <_DYNAMIC+0x2a0>
+   1c562:	48 8d 15 97 f1 03 00 	lea    rdx,[rip+0x3f197]        # 5b700 <anon.5d8efa6a8246be59f7e8965bd6c07bfc.0.llvm.14152097710785845986+0x60>
+   1c569:	48 89 f7             	mov    rdi,rsi
+   1c56c:	c5 f8 77             	vzeroupper
+   1c56f:	ff 15 e3 13 04 00    	call   QWORD PTR [rip+0x413e3]        # 5d958 <_DYNAMIC+0x318>
+   1c575:	cc                   	int3
+   1c576:	cc                   	int3
+   1c577:	cc                   	int3
+   1c578:	cc                   	int3
+   1c579:	cc                   	int3
+   1c57a:	cc                   	int3
+   1c57b:	cc                   	int3
+   1c57c:	cc                   	int3
+   1c57d:	cc                   	int3
+   1c57e:	cc                   	int3
+   1c57f:	cc                   	int3
+
+000000000001c580 <driver::generated::compact>:
+   1c580:	48 39 ce             	cmp    rsi,rcx
+   1c583:	0f 85 ca 01 00 00    	jne    1c753 <driver::generated::compact+0x1d3>
+   1c589:	48 83 fe 08          	cmp    rsi,0x8
+   1c58d:	72 27                	jb     1c5b6 <driver::generated::compact+0x36>
+   1c58f:	48 8d 46 f8          	lea    rax,[rsi-0x8]
+   1c593:	62 d2 7d 28 7c c0    	vpbroadcastd ymm0,r8d
+   1c599:	49 89 c1             	mov    r9,rax
+   1c59c:	49 c1 e9 03          	shr    r9,0x3
+   1c5a0:	49 ff c1             	inc    r9
+   1c5a3:	44 89 c9             	mov    ecx,r9d
+   1c5a6:	83 e1 07             	and    ecx,0x7
+   1c5a9:	48 83 f8 38          	cmp    rax,0x38
+   1c5ad:	73 1b                	jae    1c5ca <driver::generated::compact+0x4a>
+   1c5af:	31 c0                	xor    eax,eax
+   1c5b1:	e9 ea 00 00 00       	jmp    1c6a0 <driver::generated::compact+0x120>
+   1c5b6:	31 c0                	xor    eax,eax
+   1c5b8:	48 89 f1             	mov    rcx,rsi
+   1c5bb:	48 83 f9 03          	cmp    rcx,0x3
+   1c5bf:	0f 87 02 01 00 00    	ja     1c6c7 <driver::generated::compact+0x147>
+   1c5c5:	e9 19 01 00 00       	jmp    1c6e3 <driver::generated::compact+0x163>
+   1c5ca:	49 83 e1 f8          	and    r9,0xfffffffffffffff8
+   1c5ce:	31 c0                	xor    eax,eax
+   1c5d0:	c5 fd db 0c 82       	vpand  ymm1,ymm0,YMMWORD PTR [rdx+rax*4]
+   1c5d5:	c5 fd db 54 82 20    	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0x20]
+   1c5db:	c5 fd db 5c 82 40    	vpand  ymm3,ymm0,YMMWORD PTR [rdx+rax*4+0x40]
+   1c5e1:	62 f3 fd 28 25 0c 87 	vpternlogq ymm1,ymm0,YMMWORD PTR [rdi+rax*4],0xf2
+   1c5e8:	f2
+   1c5e9:	c5 fe 7f 0c 87       	vmovdqu YMMWORD PTR [rdi+rax*4],ymm1
+   1c5ee:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0x20],0xf2
+   1c5f5:	01 f2
+   1c5f7:	c5 fe 7f 54 87 20    	vmovdqu YMMWORD PTR [rdi+rax*4+0x20],ymm2
+   1c5fd:	c5 fd db 54 82 60    	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0x60]
+   1c603:	62 f3 fd 28 25 5c 87 	vpternlogq ymm3,ymm0,YMMWORD PTR [rdi+rax*4+0x40],0xf2
+   1c60a:	02 f2
+   1c60c:	c5 fe 7f 5c 87 40    	vmovdqu YMMWORD PTR [rdi+rax*4+0x40],ymm3
+   1c612:	c5 fd db 9c 82 80 00 	vpand  ymm3,ymm0,YMMWORD PTR [rdx+rax*4+0x80]
+   1c619:	00 00
+   1c61b:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0x60],0xf2
+   1c622:	03 f2
+   1c624:	c5 fe 7f 54 87 60    	vmovdqu YMMWORD PTR [rdi+rax*4+0x60],ymm2
+   1c62a:	c5 fd db 94 82 a0 00 	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0xa0]
+   1c631:	00 00
+   1c633:	62 f3 fd 28 25 5c 87 	vpternlogq ymm3,ymm0,YMMWORD PTR [rdi+rax*4+0x80],0xf2
+   1c63a:	04 f2
+   1c63c:	c5 fe 7f 9c 87 80 00 	vmovdqu YMMWORD PTR [rdi+rax*4+0x80],ymm3
+   1c643:	00 00
+   1c645:	c5 fd db 9c 82 c0 00 	vpand  ymm3,ymm0,YMMWORD PTR [rdx+rax*4+0xc0]
+   1c64c:	00 00
+   1c64e:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0xa0],0xf2
+   1c655:	05 f2
+   1c657:	c5 fe 7f 94 87 a0 00 	vmovdqu YMMWORD PTR [rdi+rax*4+0xa0],ymm2
+   1c65e:	00 00
+   1c660:	c5 fd db 94 82 e0 00 	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0xe0]
+   1c667:	00 00
+   1c669:	62 f3 fd 28 25 5c 87 	vpternlogq ymm3,ymm0,YMMWORD PTR [rdi+rax*4+0xc0],0xf2
+   1c670:	06 f2
+   1c672:	c5 fe 7f 9c 87 c0 00 	vmovdqu YMMWORD PTR [rdi+rax*4+0xc0],ymm3
+   1c679:	00 00
+   1c67b:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0xe0],0xf2
+   1c682:	07 f2
+   1c684:	c5 fe 7f 94 87 e0 00 	vmovdqu YMMWORD PTR [rdi+rax*4+0xe0],ymm2
+   1c68b:	00 00
+   1c68d:	48 83 c0 40          	add    rax,0x40
+   1c691:	49 83 c1 f8          	add    r9,0xfffffffffffffff8
+   1c695:	0f 85 35 ff ff ff    	jne    1c5d0 <driver::generated::compact+0x50>
+   1c69b:	48 85 c9             	test   rcx,rcx
+   1c69e:	74 1b                	je     1c6bb <driver::generated::compact+0x13b>
+   1c6a0:	c5 fd db 0c 82       	vpand  ymm1,ymm0,YMMWORD PTR [rdx+rax*4]
+   1c6a5:	62 f3 fd 28 25 0c 87 	vpternlogq ymm1,ymm0,YMMWORD PTR [rdi+rax*4],0xf2
+   1c6ac:	f2
+   1c6ad:	c5 fe 7f 0c 87       	vmovdqu YMMWORD PTR [rdi+rax*4],ymm1
+   1c6b2:	48 83 c0 08          	add    rax,0x8
+   1c6b6:	48 ff c9             	dec    rcx
+   1c6b9:	75 e5                	jne    1c6a0 <driver::generated::compact+0x120>
+   1c6bb:	48 89 f1             	mov    rcx,rsi
+   1c6be:	48 29 c1             	sub    rcx,rax
+   1c6c1:	48 83 f9 03          	cmp    rcx,0x3
+   1c6c5:	76 1c                	jbe    1c6e3 <driver::generated::compact+0x163>
+   1c6c7:	62 d2 7d 08 7c c0    	vpbroadcastd xmm0,r8d
+   1c6cd:	c5 fa 6f 0c 82       	vmovdqu xmm1,XMMWORD PTR [rdx+rax*4]
+   1c6d2:	62 f3 fd 08 25 0c 87 	vpternlogq xmm1,xmm0,XMMWORD PTR [rdi+rax*4],0xe2
+   1c6d9:	e2
+   1c6da:	c5 fa 7f 0c 87       	vmovdqu XMMWORD PTR [rdi+rax*4],xmm1
+   1c6df:	48 83 c8 04          	or     rax,0x4
+   1c6e3:	48 39 f0             	cmp    rax,rsi
+   1c6e6:	72 16                	jb     1c6fe <driver::generated::compact+0x17e>
+   1c6e8:	48 8d 48 01          	lea    rcx,[rax+0x1]
+   1c6ec:	48 39 f1             	cmp    rcx,rsi
+   1c6ef:	72 2a                	jb     1c71b <driver::generated::compact+0x19b>
+   1c6f1:	48 8d 48 02          	lea    rcx,[rax+0x2]
+   1c6f5:	48 39 f1             	cmp    rcx,rsi
+   1c6f8:	72 41                	jb     1c73b <driver::generated::compact+0x1bb>
+   1c6fa:	c5 f8 77             	vzeroupper
+   1c6fd:	c3                   	ret
+   1c6fe:	44 8b 0c 82          	mov    r9d,DWORD PTR [rdx+rax*4]
+   1c702:	c4 e2 38 f2 0c 87    	andn   ecx,r8d,DWORD PTR [rdi+rax*4]
+   1c708:	45 21 c1             	and    r9d,r8d
+   1c70b:	41 09 c9             	or     r9d,ecx
+   1c70e:	44 89 0c 87          	mov    DWORD PTR [rdi+rax*4],r9d
+   1c712:	48 8d 48 01          	lea    rcx,[rax+0x1]
+   1c716:	48 39 f1             	cmp    rcx,rsi
+   1c719:	73 d6                	jae    1c6f1 <driver::generated::compact+0x171>
+   1c71b:	44 8b 4c 82 04       	mov    r9d,DWORD PTR [rdx+rax*4+0x4]
+   1c720:	c4 e2 38 f2 4c 87 04 	andn   ecx,r8d,DWORD PTR [rdi+rax*4+0x4]
+   1c727:	45 21 c1             	and    r9d,r8d
+   1c72a:	41 09 c9             	or     r9d,ecx
+   1c72d:	44 89 4c 87 04       	mov    DWORD PTR [rdi+rax*4+0x4],r9d
+   1c732:	48 8d 48 02          	lea    rcx,[rax+0x2]
+   1c736:	48 39 f1             	cmp    rcx,rsi
+   1c739:	73 bf                	jae    1c6fa <driver::generated::compact+0x17a>
+   1c73b:	c4 e2 38 f2 4c 87 08 	andn   ecx,r8d,DWORD PTR [rdi+rax*4+0x8]
+   1c742:	44 23 44 82 08       	and    r8d,DWORD PTR [rdx+rax*4+0x8]
+   1c747:	41 09 c8             	or     r8d,ecx
+   1c74a:	44 89 44 87 08       	mov    DWORD PTR [rdi+rax*4+0x8],r8d
+   1c74f:	c5 f8 77             	vzeroupper
+   1c752:	c3                   	ret
+   1c753:	50                   	push   rax
+   1c754:	48 8d 3d 15 b3 fe ff 	lea    rdi,[rip+0xfffffffffffeb315]        # 7a70 <anon.f1377aa39e5b57c58390929291538d64.45.llvm.12699201181645643111+0xcc>
+   1c75b:	48 8d 15 2e f0 03 00 	lea    rdx,[rip+0x3f02e]        # 5b790 <anon.5d8efa6a8246be59f7e8965bd6c07bfc.0.llvm.14152097710785845986+0xf0>
+   1c762:	be 28 00 00 00       	mov    esi,0x28
+   1c767:	ff 15 73 11 04 00    	call   QWORD PTR [rip+0x41173]        # 5d8e0 <_DYNAMIC+0x2a0>
+   1c76d:	cc                   	int3
+   1c76e:	cc                   	int3
+   1c76f:	cc                   	int3
+
+000000000001c770 <driver::generated::unroll4>:
+   1c770:	55                   	push   rbp
+   1c771:	41 57                	push   r15
+   1c773:	41 56                	push   r14
+   1c775:	53                   	push   rbx
+   1c776:	50                   	push   rax
+   1c777:	48 39 ce             	cmp    rsi,rcx
+   1c77a:	0f 85 e9 02 00 00    	jne    1ca69 <driver::generated::unroll4+0x2f9>
+   1c780:	48 83 fe 20          	cmp    rsi,0x20
+   1c784:	0f 82 f8 00 00 00    	jb     1c882 <driver::generated::unroll4+0x112>
+   1c78a:	48 8d 4e e0          	lea    rcx,[rsi-0x20]
+   1c78e:	62 d2 7d 28 7c c0    	vpbroadcastd ymm0,r8d
+   1c794:	49 89 c9             	mov    r9,rcx
+   1c797:	49 c1 e9 05          	shr    r9,0x5
+   1c79b:	0f 84 f4 00 00 00    	je     1c895 <driver::generated::unroll4+0x125>
+   1c7a1:	49 ff c1             	inc    r9
+   1c7a4:	31 c0                	xor    eax,eax
+   1c7a6:	49 83 e1 fe          	and    r9,0xfffffffffffffffe
+   1c7aa:	66 0f 1f 44 00 00    	nop    WORD PTR [rax+rax*1+0x0]
+   1c7b0:	c5 fd db 0c 82       	vpand  ymm1,ymm0,YMMWORD PTR [rdx+rax*4]
+   1c7b5:	c5 fd db 54 82 20    	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0x20]
+   1c7bb:	c5 fd db 5c 82 40    	vpand  ymm3,ymm0,YMMWORD PTR [rdx+rax*4+0x40]
+   1c7c1:	62 f3 fd 28 25 0c 87 	vpternlogq ymm1,ymm0,YMMWORD PTR [rdi+rax*4],0xf2
+   1c7c8:	f2
+   1c7c9:	c5 fe 7f 0c 87       	vmovdqu YMMWORD PTR [rdi+rax*4],ymm1
+   1c7ce:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0x20],0xf2
+   1c7d5:	01 f2
+   1c7d7:	c5 fe 7f 54 87 20    	vmovdqu YMMWORD PTR [rdi+rax*4+0x20],ymm2
+   1c7dd:	c5 fd db 54 82 60    	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0x60]
+   1c7e3:	62 f3 fd 28 25 5c 87 	vpternlogq ymm3,ymm0,YMMWORD PTR [rdi+rax*4+0x40],0xf2
+   1c7ea:	02 f2
+   1c7ec:	c5 fe 7f 5c 87 40    	vmovdqu YMMWORD PTR [rdi+rax*4+0x40],ymm3
+   1c7f2:	c5 fd db 9c 82 80 00 	vpand  ymm3,ymm0,YMMWORD PTR [rdx+rax*4+0x80]
+   1c7f9:	00 00
+   1c7fb:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0x60],0xf2
+   1c802:	03 f2
+   1c804:	c5 fe 7f 54 87 60    	vmovdqu YMMWORD PTR [rdi+rax*4+0x60],ymm2
+   1c80a:	c5 fd db 94 82 a0 00 	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0xa0]
+   1c811:	00 00
+   1c813:	62 f3 fd 28 25 5c 87 	vpternlogq ymm3,ymm0,YMMWORD PTR [rdi+rax*4+0x80],0xf2
+   1c81a:	04 f2
+   1c81c:	c5 fe 7f 9c 87 80 00 	vmovdqu YMMWORD PTR [rdi+rax*4+0x80],ymm3
+   1c823:	00 00
+   1c825:	c5 fd db 9c 82 c0 00 	vpand  ymm3,ymm0,YMMWORD PTR [rdx+rax*4+0xc0]
+   1c82c:	00 00
+   1c82e:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0xa0],0xf2
+   1c835:	05 f2
+   1c837:	c5 fe 7f 94 87 a0 00 	vmovdqu YMMWORD PTR [rdi+rax*4+0xa0],ymm2
+   1c83e:	00 00
+   1c840:	c5 fd db 94 82 e0 00 	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0xe0]
+   1c847:	00 00
+   1c849:	62 f3 fd 28 25 5c 87 	vpternlogq ymm3,ymm0,YMMWORD PTR [rdi+rax*4+0xc0],0xf2
+   1c850:	06 f2
+   1c852:	c5 fe 7f 9c 87 c0 00 	vmovdqu YMMWORD PTR [rdi+rax*4+0xc0],ymm3
+   1c859:	00 00
+   1c85b:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0xe0],0xf2
+   1c862:	07 f2
+   1c864:	c5 fe 7f 94 87 e0 00 	vmovdqu YMMWORD PTR [rdi+rax*4+0xe0],ymm2
+   1c86b:	00 00
+   1c86d:	48 83 c0 40          	add    rax,0x40
+   1c871:	49 83 c1 fe          	add    r9,0xfffffffffffffffe
+   1c875:	0f 85 35 ff ff ff    	jne    1c7b0 <driver::generated::unroll4+0x40>
+   1c87b:	f6 c1 20             	test   cl,0x20
+   1c87e:	75 04                	jne    1c884 <driver::generated::unroll4+0x114>
+   1c880:	eb 15                	jmp    1c897 <driver::generated::unroll4+0x127>
+   1c882:	31 c0                	xor    eax,eax
+   1c884:	48 89 f1             	mov    rcx,rsi
+   1c887:	48 29 c1             	sub    rcx,rax
+   1c88a:	48 83 f9 08          	cmp    rcx,0x8
+   1c88e:	73 68                	jae    1c8f8 <driver::generated::unroll4+0x188>
+   1c890:	e9 8b 00 00 00       	jmp    1c920 <driver::generated::unroll4+0x1b0>
+   1c895:	31 c0                	xor    eax,eax
+   1c897:	c5 fd db 0c 82       	vpand  ymm1,ymm0,YMMWORD PTR [rdx+rax*4]
+   1c89c:	c5 fd db 54 82 20    	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0x20]
+   1c8a2:	c5 fd db 5c 82 40    	vpand  ymm3,ymm0,YMMWORD PTR [rdx+rax*4+0x40]
+   1c8a8:	62 f3 fd 28 25 0c 87 	vpternlogq ymm1,ymm0,YMMWORD PTR [rdi+rax*4],0xf2
+   1c8af:	f2
+   1c8b0:	c5 fe 7f 0c 87       	vmovdqu YMMWORD PTR [rdi+rax*4],ymm1
+   1c8b5:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0x20],0xf2
+   1c8bc:	01 f2
+   1c8be:	c5 fe 7f 54 87 20    	vmovdqu YMMWORD PTR [rdi+rax*4+0x20],ymm2
+   1c8c4:	c5 fd db 54 82 60    	vpand  ymm2,ymm0,YMMWORD PTR [rdx+rax*4+0x60]
+   1c8ca:	62 f3 fd 28 25 5c 87 	vpternlogq ymm3,ymm0,YMMWORD PTR [rdi+rax*4+0x40],0xf2
+   1c8d1:	02 f2
+   1c8d3:	c5 fe 7f 5c 87 40    	vmovdqu YMMWORD PTR [rdi+rax*4+0x40],ymm3
+   1c8d9:	62 f3 fd 28 25 54 87 	vpternlogq ymm2,ymm0,YMMWORD PTR [rdi+rax*4+0x60],0xf2
+   1c8e0:	03 f2
+   1c8e2:	c5 fe 7f 54 87 60    	vmovdqu YMMWORD PTR [rdi+rax*4+0x60],ymm2
+   1c8e8:	48 83 c0 20          	add    rax,0x20
+   1c8ec:	48 89 f1             	mov    rcx,rsi
+   1c8ef:	48 29 c1             	sub    rcx,rax
+   1c8f2:	48 83 f9 08          	cmp    rcx,0x8
+   1c8f6:	72 28                	jb     1c920 <driver::generated::unroll4+0x1b0>
+   1c8f8:	62 d2 7d 28 7c c0    	vpbroadcastd ymm0,r8d
+   1c8fe:	66 90                	xchg   ax,ax
+   1c900:	c5 fd db 0c 82       	vpand  ymm1,ymm0,YMMWORD PTR [rdx+rax*4]
+   1c905:	48 83 c1 f8          	add    rcx,0xfffffffffffffff8
+   1c909:	62 f3 fd 28 25 0c 87 	vpternlogq ymm1,ymm0,YMMWORD PTR [rdi+rax*4],0xf2
+   1c910:	f2
+   1c911:	c5 fe 7f 0c 87       	vmovdqu YMMWORD PTR [rdi+rax*4],ymm1
+   1c916:	48 83 c0 08          	add    rax,0x8
+   1c91a:	48 83 f9 07          	cmp    rcx,0x7
+   1c91e:	77 e0                	ja     1c900 <driver::generated::unroll4+0x190>
+   1c920:	48 89 f1             	mov    rcx,rsi
+   1c923:	48 29 c1             	sub    rcx,rax
+   1c926:	0f 86 2f 01 00 00    	jbe    1ca5b <driver::generated::unroll4+0x2eb>
+   1c92c:	48 83 f9 08          	cmp    rcx,0x8
+   1c930:	73 08                	jae    1c93a <driver::generated::unroll4+0x1ca>
+   1c932:	49 89 c1             	mov    r9,rax
+   1c935:	e9 06 01 00 00       	jmp    1ca40 <driver::generated::unroll4+0x2d0>
+   1c93a:	49 ba c0 ff ff ff ff 	movabs r10,0x1fffffffffffffc0
+   1c941:	ff ff 1f
+   1c944:	48 83 f9 40          	cmp    rcx,0x40
+   1c948:	73 08                	jae    1c952 <driver::generated::unroll4+0x1e2>
+   1c94a:	45 31 db             	xor    r11d,r11d
+   1c94d:	e9 a2 00 00 00       	jmp    1c9f4 <driver::generated::unroll4+0x284>
+   1c952:	49 89 cb             	mov    r11,rcx
+   1c955:	44 89 c5             	mov    ebp,r8d
+   1c958:	4d 21 d3             	and    r11,r10
+   1c95b:	f7 d5                	not    ebp
+   1c95d:	48 8d 9c 82 c0 00 00 	lea    rbx,[rdx+rax*4+0xc0]
+   1c964:	00
+   1c965:	4c 8d b4 87 c0 00 00 	lea    r14,[rdi+rax*4+0xc0]
+   1c96c:	00
+   1c96d:	62 d2 7d 48 7c c0    	vpbroadcastd zmm0,r8d
+   1c973:	45 31 ff             	xor    r15d,r15d
+   1c976:	4e 8d 0c 18          	lea    r9,[rax+r11*1]
+   1c97a:	62 f2 7d 48 7c cd    	vpbroadcastd zmm1,ebp
+   1c980:	62 b1 7d 48 db 54 bb 	vpandd zmm2,zmm0,ZMMWORD PTR [rbx+r15*4-0xc0]
+   1c987:	fd
+   1c988:	62 b1 7d 48 db 5c bb 	vpandd zmm3,zmm0,ZMMWORD PTR [rbx+r15*4-0x80]
+   1c98f:	fe
+   1c990:	62 b1 7d 48 db 64 bb 	vpandd zmm4,zmm0,ZMMWORD PTR [rbx+r15*4-0x40]
+   1c997:	ff
+   1c998:	62 b1 7d 48 db 2c bb 	vpandd zmm5,zmm0,ZMMWORD PTR [rbx+r15*4]
+   1c99f:	62 93 75 48 25 54 be 	vpternlogd zmm2,zmm1,ZMMWORD PTR [r14+r15*4-0xc0],0xf8
+   1c9a6:	fd f8
+   1c9a8:	62 93 75 48 25 5c be 	vpternlogd zmm3,zmm1,ZMMWORD PTR [r14+r15*4-0x80],0xf8
+   1c9af:	fe f8
+   1c9b1:	62 93 75 48 25 64 be 	vpternlogd zmm4,zmm1,ZMMWORD PTR [r14+r15*4-0x40],0xf8
+   1c9b8:	ff f8
+   1c9ba:	62 93 75 48 25 2c be 	vpternlogd zmm5,zmm1,ZMMWORD PTR [r14+r15*4],0xf8
+   1c9c1:	f8
+   1c9c2:	62 91 fe 48 7f 54 be 	vmovdqu64 ZMMWORD PTR [r14+r15*4-0xc0],zmm2
+   1c9c9:	fd
+   1c9ca:	62 91 fe 48 7f 5c be 	vmovdqu64 ZMMWORD PTR [r14+r15*4-0x80],zmm3
+   1c9d1:	fe
+   1c9d2:	62 91 fe 48 7f 64 be 	vmovdqu64 ZMMWORD PTR [r14+r15*4-0x40],zmm4
+   1c9d9:	ff
+   1c9da:	62 91 fe 48 7f 2c be 	vmovdqu64 ZMMWORD PTR [r14+r15*4],zmm5
+   1c9e1:	49 83 c7 40          	add    r15,0x40
+   1c9e5:	4d 39 fb             	cmp    r11,r15
+   1c9e8:	75 96                	jne    1c980 <driver::generated::unroll4+0x210>
+   1c9ea:	4c 39 d9             	cmp    rcx,r11
+   1c9ed:	74 6c                	je     1ca5b <driver::generated::unroll4+0x2eb>
+   1c9ef:	f6 c1 38             	test   cl,0x38
+   1c9f2:	74 4c                	je     1ca40 <driver::generated::unroll4+0x2d0>
+   1c9f4:	49 83 c2 38          	add    r10,0x38
+   1c9f8:	48 8d 1c 82          	lea    rbx,[rdx+rax*4]
+   1c9fc:	62 d2 7d 28 7c c0    	vpbroadcastd ymm0,r8d
+   1ca02:	49 21 ca             	and    r10,rcx
+   1ca05:	4e 8d 0c 10          	lea    r9,[rax+r10*1]
+   1ca09:	48 8d 04 87          	lea    rax,[rdi+rax*4]
+   1ca0d:	0f 1f 00             	nop    DWORD PTR [rax]
+   1ca10:	c4 a1 7d db 0c 9b    	vpand  ymm1,ymm0,YMMWORD PTR [rbx+r11*4]
+   1ca16:	62 b3 7d 28 25 0c 98 	vpternlogd ymm1,ymm0,YMMWORD PTR [rax+r11*4],0xf2
+   1ca1d:	f2
+   1ca1e:	c4 a1 7e 7f 0c 98    	vmovdqu YMMWORD PTR [rax+r11*4],ymm1
+   1ca24:	49 83 c3 08          	add    r11,0x8
+   1ca28:	4d 39 da             	cmp    r10,r11
+   1ca2b:	75 e3                	jne    1ca10 <driver::generated::unroll4+0x2a0>
+   1ca2d:	4c 39 d1             	cmp    rcx,r10
+   1ca30:	74 29                	je     1ca5b <driver::generated::unroll4+0x2eb>
+   1ca32:	66 66 66 66 66 2e 0f 	data16 data16 data16 data16 cs nop WORD PTR [rax+rax*1+0x0]
+   1ca39:	1f 84 00 00 00 00 00
+   1ca40:	42 8b 0c 8a          	mov    ecx,DWORD PTR [rdx+r9*4]
+   1ca44:	c4 a2 38 f2 04 8f    	andn   eax,r8d,DWORD PTR [rdi+r9*4]
+   1ca4a:	44 21 c1             	and    ecx,r8d
+   1ca4d:	09 c1                	or     ecx,eax
+   1ca4f:	42 89 0c 8f          	mov    DWORD PTR [rdi+r9*4],ecx
+   1ca53:	49 ff c1             	inc    r9
+   1ca56:	4c 39 ce             	cmp    rsi,r9
+   1ca59:	75 e5                	jne    1ca40 <driver::generated::unroll4+0x2d0>
+   1ca5b:	48 83 c4 08          	add    rsp,0x8
+   1ca5f:	5b                   	pop    rbx
+   1ca60:	41 5e                	pop    r14
+   1ca62:	41 5f                	pop    r15
+   1ca64:	5d                   	pop    rbp
+   1ca65:	c5 f8 77             	vzeroupper
+   1ca68:	c3                   	ret
+   1ca69:	48 8d 3d 00 b0 fe ff 	lea    rdi,[rip+0xfffffffffffeb000]        # 7a70 <anon.f1377aa39e5b57c58390929291538d64.45.llvm.12699201181645643111+0xcc>
+   1ca70:	48 8d 15 31 ed 03 00 	lea    rdx,[rip+0x3ed31]        # 5b7a8 <anon.5d8efa6a8246be59f7e8965bd6c07bfc.0.llvm.14152097710785845986+0x108>
+   1ca77:	be 28 00 00 00       	mov    esi,0x28
+   1ca7c:	ff 15 5e 0e 04 00    	call   QWORD PTR [rip+0x40e5e]        # 5d8e0 <_DYNAMIC+0x2a0>
+   1ca82:	cc                   	int3
+   1ca83:	cc                   	int3
+   1ca84:	cc                   	int3
+   1ca85:	cc                   	int3
+   1ca86:	cc                   	int3
+   1ca87:	cc                   	int3
+   1ca88:	cc                   	int3
+   1ca89:	cc                   	int3
+   1ca8a:	cc                   	int3
+   1ca8b:	cc                   	int3
+   1ca8c:	cc                   	int3
+   1ca8d:	cc                   	int3
+   1ca8e:	cc                   	int3
+   1ca8f:	cc                   	int3
+
+000000000001ca90 <driver::generated::reference>:
+   1ca90:	48 83 ec 18          	sub    rsp,0x18
+   1ca94:	48 89 74 24 08       	mov    QWORD PTR [rsp+0x8],rsi
+   1ca99:	48 89 4c 24 10       	mov    QWORD PTR [rsp+0x10],rcx
+   1ca9e:	48 39 ce             	cmp    rsi,rcx
+   1caa1:	0f 85 08 01 00 00    	jne    1cbaf <driver::generated::reference+0x11f>
+   1caa7:	48 85 f6             	test   rsi,rsi
+   1caaa:	0f 84 36 01 00 00    	je     1cbe6 <driver::generated::reference+0x156>
+   1cab0:	48 83 fe 08          	cmp    rsi,0x8
+   1cab4:	73 07                	jae    1cabd <driver::generated::reference+0x2d>
+   1cab6:	31 c0                	xor    eax,eax
+   1cab8:	e9 0d 01 00 00       	jmp    1cbca <driver::generated::reference+0x13a>
+   1cabd:	48 b9 c0 ff ff ff ff 	movabs rcx,0x1fffffffffffffc0
+   1cac4:	ff ff 1f
+   1cac7:	48 83 fe 40          	cmp    rsi,0x40
+   1cacb:	73 07                	jae    1cad4 <driver::generated::reference+0x44>
+   1cacd:	31 c0                	xor    eax,eax
+   1cacf:	e9 a4 00 00 00       	jmp    1cb78 <driver::generated::reference+0xe8>
+   1cad4:	49 89 f1             	mov    r9,rsi
+   1cad7:	49 c1 e9 06          	shr    r9,0x6
+   1cadb:	45 89 c3             	mov    r11d,r8d
+   1cade:	41 f7 d3             	not    r11d
+   1cae1:	48 89 f0             	mov    rax,rsi
+   1cae4:	48 21 c8             	and    rax,rcx
+   1cae7:	62 d2 7d 48 7c c0    	vpbroadcastd zmm0,r8d
+   1caed:	45 31 d2             	xor    r10d,r10d
+   1caf0:	49 c1 e1 08          	shl    r9,0x8
+   1caf4:	62 d2 7d 48 7c cb    	vpbroadcastd zmm1,r11d
+   1cafa:	66 0f 1f 44 00 00    	nop    WORD PTR [rax+rax*1+0x0]
+   1cb00:	62 b1 7d 48 db 14 12 	vpandd zmm2,zmm0,ZMMWORD PTR [rdx+r10*1]
+   1cb07:	62 b1 7d 48 db 5c 12 	vpandd zmm3,zmm0,ZMMWORD PTR [rdx+r10*1+0x40]
+   1cb0e:	01
+   1cb0f:	62 b1 7d 48 db 64 12 	vpandd zmm4,zmm0,ZMMWORD PTR [rdx+r10*1+0x80]
+   1cb16:	02
+   1cb17:	62 b1 7d 48 db 6c 12 	vpandd zmm5,zmm0,ZMMWORD PTR [rdx+r10*1+0xc0]
+   1cb1e:	03
+   1cb1f:	62 b3 75 48 25 14 17 	vpternlogd zmm2,zmm1,ZMMWORD PTR [rdi+r10*1],0xf8
+   1cb26:	f8
+   1cb27:	62 b3 75 48 25 5c 17 	vpternlogd zmm3,zmm1,ZMMWORD PTR [rdi+r10*1+0x40],0xf8
+   1cb2e:	01 f8
+   1cb30:	62 b3 75 48 25 64 17 	vpternlogd zmm4,zmm1,ZMMWORD PTR [rdi+r10*1+0x80],0xf8
+   1cb37:	02 f8
+   1cb39:	62 b3 75 48 25 6c 17 	vpternlogd zmm5,zmm1,ZMMWORD PTR [rdi+r10*1+0xc0],0xf8
+   1cb40:	03 f8
+   1cb42:	62 b1 fe 48 7f 14 17 	vmovdqu64 ZMMWORD PTR [rdi+r10*1],zmm2
+   1cb49:	62 b1 fe 48 7f 5c 17 	vmovdqu64 ZMMWORD PTR [rdi+r10*1+0x40],zmm3
+   1cb50:	01
+   1cb51:	62 b1 fe 48 7f 64 17 	vmovdqu64 ZMMWORD PTR [rdi+r10*1+0x80],zmm4
+   1cb58:	02
+   1cb59:	62 b1 fe 48 7f 6c 17 	vmovdqu64 ZMMWORD PTR [rdi+r10*1+0xc0],zmm5
+   1cb60:	03
+   1cb61:	49 81 c2 00 01 00 00 	add    r10,0x100
+   1cb68:	4d 39 d1             	cmp    r9,r10
+   1cb6b:	75 93                	jne    1cb00 <driver::generated::reference+0x70>
+   1cb6d:	48 39 c6             	cmp    rsi,rax
+   1cb70:	74 74                	je     1cbe6 <driver::generated::reference+0x156>
+   1cb72:	40 f6 c6 38          	test   sil,0x38
+   1cb76:	74 52                	je     1cbca <driver::generated::reference+0x13a>
+   1cb78:	48 83 c1 38          	add    rcx,0x38
+   1cb7c:	49 89 c1             	mov    r9,rax
+   1cb7f:	62 d2 7d 28 7c c0    	vpbroadcastd ymm0,r8d
+   1cb85:	48 89 c8             	mov    rax,rcx
+   1cb88:	48 21 f0             	and    rax,rsi
+   1cb8b:	0f 1f 44 00 00       	nop    DWORD PTR [rax+rax*1+0x0]
+   1cb90:	c4 a1 7d db 0c 8a    	vpand  ymm1,ymm0,YMMWORD PTR [rdx+r9*4]
+   1cb96:	62 b3 7d 28 25 0c 8f 	vpternlogd ymm1,ymm0,YMMWORD PTR [rdi+r9*4],0xf2
+   1cb9d:	f2
+   1cb9e:	c4 a1 7e 7f 0c 8f    	vmovdqu YMMWORD PTR [rdi+r9*4],ymm1
+   1cba4:	49 83 c1 08          	add    r9,0x8
+   1cba8:	4c 39 c8             	cmp    rax,r9
+   1cbab:	75 e3                	jne    1cb90 <driver::generated::reference+0x100>
+   1cbad:	eb 32                	jmp    1cbe1 <driver::generated::reference+0x151>
+   1cbaf:	4c 8d 0d 0a ec 03 00 	lea    r9,[rip+0x3ec0a]        # 5b7c0 <anon.5d8efa6a8246be59f7e8965bd6c07bfc.0.llvm.14152097710785845986+0x120>
+   1cbb6:	48 8d 74 24 08       	lea    rsi,[rsp+0x8]
+   1cbbb:	48 8d 54 24 10       	lea    rdx,[rsp+0x10]
+   1cbc0:	31 ff                	xor    edi,edi
+   1cbc2:	31 c9                	xor    ecx,ecx
+   1cbc4:	ff 15 6e 0d 04 00    	call   QWORD PTR [rip+0x40d6e]        # 5d938 <_DYNAMIC+0x2f8>
+   1cbca:	44 8b 0c 82          	mov    r9d,DWORD PTR [rdx+rax*4]
+   1cbce:	c4 e2 38 f2 0c 87    	andn   ecx,r8d,DWORD PTR [rdi+rax*4]
+   1cbd4:	45 21 c1             	and    r9d,r8d
+   1cbd7:	41 09 c9             	or     r9d,ecx
+   1cbda:	44 89 0c 87          	mov    DWORD PTR [rdi+rax*4],r9d
+   1cbde:	48 ff c0             	inc    rax
+   1cbe1:	48 39 c6             	cmp    rsi,rax
+   1cbe4:	75 e4                	jne    1cbca <driver::generated::reference+0x13a>
+   1cbe6:	48 83 c4 18          	add    rsp,0x18
+   1cbea:	c5 f8 77             	vzeroupper
+   1cbed:	c3                   	ret
+   1cbee:	cc                   	int3
+   1cbef:	cc                   	int3

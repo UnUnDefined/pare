@@ -23,6 +23,7 @@ OPS = {
 TYPES = {"dst": "&mut [u32]", "src": "&[u32]", "k": "u32"}
 BINARY = {"xor": "^", "or": "|", "and": "&", "shl": "<<", "shr": ">>"}
 CANDIDATES = ("avx2", "compact", "unroll4", "aligned", "avx512")
+RATTLE_VARIANTS = ("rattle", "rattle_compact")
 
 
 def validate(ir):
@@ -240,17 +241,21 @@ unsafe fn body_{name}({ARGS}) {{
     )
 
 
-def symbol(expr):
+def symbol(expr, variant="rattle"):
+    if variant not in RATTLE_VARIANTS:
+        raise ValueError("unknown Rattle variant")
+    # Keep the original name stable for existing modules and evidence.
     return (
         "bridge_synth_"
         + hashlib.sha256(json.dumps(expr, separators=(",", ":")).encode()).hexdigest()[
             :24
         ]
+        + ("_compact" if variant == "rattle_compact" else "")
     )
 
 
-def rattle(expr, code, guard):
-    name = symbol(expr)
+def rattle(expr, code, guard, variant="rattle"):
+    name = symbol(expr, variant)
     platform = 'target_arch="x86_64", target_os="linux", target_pointer_width="64"'
     body = f"{name}(dst.as_mut_ptr(), dst.len(), src.as_ptr(), src.len(), k);"
     rows = "\n".join(
@@ -277,7 +282,7 @@ core::arch::global_asm!(r#"
 unsafe extern "C" {{
     fn {name}(d:*mut u32,n:usize,s:*const u32,m:usize,k:u32);
 }}
-""" + wrapper("rattle", "avx2", body, guard, platform)
+""" + wrapper(variant, "avx2", body, guard, platform)
 
 
 def module(ir, plan, code=None, picks=None, cached=None):
@@ -307,16 +312,28 @@ pub(crate) fn reference({ARGS}) {{
 """
     for name in CANDIDATES:
         text += implementation(name, plan, guard, source)
-    if code:
-        if "src" not in roles:
-            raise ValueError("assembly requires two slices")
-        text += rattle(ir["expr"], code, guard)
+    # Also accept the original single-body API for archived callers.
+    if isinstance(code, bytes):
+        code = {"rattle": code}
+    if code is None:
+        code = {}
+    if not isinstance(code, dict) or not code.keys() <= set(RATTLE_VARIANTS):
+        raise ValueError("invalid Rattle assembly mapping")
+    if code and "src" not in roles:
+        raise ValueError("assembly requires two slices")
+    for variant, stream in code.items():
+        if not isinstance(stream, bytes) or not stream:
+            raise ValueError("empty or invalid Rattle encoding")
+        text += rattle(ir["expr"], stream, guard, variant)
     extra = ""
     if "src" not in roles:
         extra += "let src:&[u32]=&[];\n"
     if "k" not in roles:
         extra += "let k=0u32;\n"
-    default = ("rattle" if code else "unroll4") if picks is None else "reference"
+    default = "reference"
+    if picks is None:
+        # Prefer compact assembly only for the untuned static policy.
+        default = next((v for v in reversed(RATTLE_VARIANTS) if v in code), "unroll4")
     keys = (
         "dst.len(),src.as_ptr().addr()%64,dst.as_ptr().addr()%64"
         if "src" in roles
@@ -326,7 +343,7 @@ pub(crate) fn reference({ARGS}) {{
     def policy(table, suffix):
         arms = []
         for (n, s, d), name in sorted((table or {}).items()):
-            if name not in (*CANDIDATES, "rattle"):
+            if name not in CANDIDATES and name not in code:
                 raise ValueError("invalid kernel")
             key = (n, s, d) if "src" in roles else (n, d)
             arms.append((key, name))

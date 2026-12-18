@@ -1,0 +1,337 @@
+{
+  "file": "src/lib.rs",
+  "line": 51,
+  "function": "mix",
+  "source_sha256": "00500a3a13563023c349bfefbe771c489d158877cbcc42ec036e2ad24ca66c96",
+  "ir": {
+    "dst": "dst",
+    "expr": [
+      "add",
+      [
+        "mul",
+        [
+          "xor",
+          "src",
+          "k"
+        ],
+        31
+      ],
+      [
+        "shl",
+        "dst",
+        4
+      ]
+    ],
+    "order": [
+      "dst",
+      "src",
+      "k"
+    ],
+    "scale": "k",
+    "src": "src"
+  },
+  "plan": [
+    "add_epi32",
+    [
+      "mullo_epi32",
+      [
+        "xor_si256",
+        "src",
+        "k"
+      ],
+      31
+    ],
+    [
+      "slli_epi32",
+      "dst",
+      4
+    ]
+  ],
+  "smt": {
+    "solver": "Z3",
+    "version": "4.16.0",
+    "scope": "u32 lane IR equivalence and generic 64-bit slice index partition only",
+    "obligations": [
+      {
+        "file": "lane.smt2",
+        "status": "unsat",
+        "sha256": "3421871d412f57592f91871f055345e9cb571b8448bc461e4ea3d20c05928f3e"
+      },
+      {
+        "file": "bounds-4.smt2",
+        "status": "unsat",
+        "sha256": "4c4a2f08c5bc0a2d891fe6c06abb68b8f68c324d57565ab6f7d12710695ebb6c"
+      },
+      {
+        "file": "bounds-8.smt2",
+        "status": "unsat",
+        "sha256": "33537b9cdb57e51fe5b123c62c706036c32a1c15f23bd407b154b66ec223d32a"
+      },
+      {
+        "file": "bounds-16.smt2",
+        "status": "unsat",
+        "sha256": "da15f8ea9571c2c69da7b8d757fdf2ea8ade0b90298fb528db0e6c93c10c6f4e"
+      },
+      {
+        "file": "bounds-32.smt2",
+        "status": "unsat",
+        "sha256": "62ab8882950a0ab2b4a76eb5550a1b85bc8304362fd5eb5c656b60eeb29c0895"
+      }
+    ]
+  },
+  "rattle": {
+    "revision": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+    "checker_sha256": "85954e1a954223e752cb3ce480dbc843271117d3a28d03389b6043a298c27cea",
+    "core_sha256": "a8e54190a39e834d69f1b0c4dffd2b7f88aa2a84fd1fef873da2c77768770990",
+    "symbol": "bridge_synth_add07469532e361c75b14fc1",
+    "bytes": 139,
+    "offset": 106880,
+    "sha256": "21095f99dfe58bec8ef6f662624e86a23aa6db0f7eafec6ab25ffbd21bf22780",
+    "elf_sha256": "469422384b8ef48d85ed836a23fa5f8fab9b75bfcd0c814c45a1af2de20c58f9"
+  },
+  "rattle_compact": {
+    "revision": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+    "checker_sha256": "85954e1a954223e752cb3ce480dbc843271117d3a28d03389b6043a298c27cea",
+    "core_sha256": "a8e54190a39e834d69f1b0c4dffd2b7f88aa2a84fd1fef873da2c77768770990",
+    "symbol": "bridge_synth_add07469532e361c75b14fc1_compact",
+    "bytes": 563,
+    "offset": 107040,
+    "sha256": "8ce3a0947fd2104e8a34e2748cf4f9f6b1c84c2e95a55a27ea7ba865f3519dae",
+    "elf_sha256": "469422384b8ef48d85ed836a23fa5f8fab9b75bfcd0c814c45a1af2de20c58f9"
+  },
+  "choices": [
+    "avx2",
+    "compact",
+    "unroll4",
+    "aligned",
+    "avx512",
+    "rattle",
+    "rattle_compact"
+  ],
+  "initial_check": {
+    "operations": 10,
+    "differential": 1612800,
+    "mismatches": 80,
+    "guard_placements": 3880
+  },
+  "train_elf": "4d20de105def83c4322bd15f5ae20d59e71405714af4527106e819f198bb7348",
+  "confirm_elf": "0a6140f8f8a238ef600c5b342aa2acf53e923d0854014506fa1e4e6577d9b13b",
+  "validate_elf": "469422384b8ef48d85ed836a23fa5f8fab9b75bfcd0c814c45a1af2de20c58f9",
+  "picks": [
+    [
+      7,
+      0,
+      0,
+      "compact"
+    ],
+    [
+      7,
+      0,
+      16,
+      "compact"
+    ],
+    [
+      15,
+      0,
+      0,
+      "compact"
+    ],
+    [
+      15,
+      0,
+      16,
+      "compact"
+    ],
+    [
+      15,
+      4,
+      4,
+      "compact"
+    ],
+    [
+      15,
+      32,
+      48,
+      "rattle_compact"
+    ],
+    [
+      31,
+      0,
+      0,
+      "compact"
+    ],
+    [
+      31,
+      0,
+      16,
+      "compact"
+    ],
+    [
+      31,
+      4,
+      4,
+      "compact"
+    ],
+    [
+      31,
+      32,
+      48,
+      "compact"
+    ],
+    [
+      64,
+      0,
+      16,
+      "unroll4"
+    ],
+    [
+      64,
+      4,
+      4,
+      "compact"
+    ],
+    [
+      64,
+      32,
+      48,
+      "unroll4"
+    ],
+    [
+      257,
+      4,
+      4,
+      "compact"
+    ],
+    [
+      8192,
+      0,
+      16,
+      "aligned"
+    ],
+    [
+      8192,
+      4,
+      4,
+      "aligned"
+    ],
+    [
+      65536,
+      4,
+      4,
+      "aligned"
+    ]
+  ],
+  "cached_picks": [
+    [
+      7,
+      0,
+      0,
+      "compact"
+    ],
+    [
+      7,
+      0,
+      16,
+      "compact"
+    ],
+    [
+      7,
+      4,
+      4,
+      "compact"
+    ],
+    [
+      7,
+      32,
+      48,
+      "compact"
+    ],
+    [
+      15,
+      0,
+      0,
+      "compact"
+    ],
+    [
+      15,
+      0,
+      16,
+      "compact"
+    ],
+    [
+      15,
+      4,
+      4,
+      "compact"
+    ],
+    [
+      15,
+      32,
+      48,
+      "rattle_compact"
+    ],
+    [
+      31,
+      0,
+      0,
+      "compact"
+    ],
+    [
+      31,
+      0,
+      16,
+      "compact"
+    ],
+    [
+      31,
+      4,
+      4,
+      "compact"
+    ],
+    [
+      31,
+      32,
+      48,
+      "compact"
+    ],
+    [
+      64,
+      0,
+      16,
+      "unroll4"
+    ],
+    [
+      64,
+      32,
+      48,
+      "unroll4"
+    ],
+    [
+      8192,
+      0,
+      16,
+      "aligned"
+    ],
+    [
+      8192,
+      4,
+      4,
+      "aligned"
+    ],
+    [
+      65536,
+      4,
+      4,
+      "aligned"
+    ]
+  ],
+  "final_check": {
+    "operations": 10,
+    "differential": 1612800,
+    "mismatches": 80,
+    "guard_placements": 3880
+  },
+  "holdout_elf": "469422384b8ef48d85ed836a23fa5f8fab9b75bfcd0c814c45a1af2de20c58f9",
+  "trial_sha256": "469422384b8ef48d85ed836a23fa5f8fab9b75bfcd0c814c45a1af2de20c58f9",
+  "module_sha256": "a519dd4e577d3a6f7cd3e444a55ba6064893eea724eed429a672af3a747d1fc1"
+}

@@ -22,8 +22,16 @@ MODES = {
         "Fastest training candidate, even where all candidates lost.",
     ),
     "rattle": (
-        "Rattle assembly",
-        "Direct calls for expressions the assembly backend supports.",
+        "Original Rattle",
+        "Direct calls to the original Rattle loop.",
+    ),
+    "rattle_compact": (
+        "Compact Rattle",
+        "Direct calls to the compact Rattle loop.",
+    ),
+    "compact": (
+        "Compact Rust SIMD",
+        "Direct Rust intrinsics for comparison with the compact Rattle loop.",
     ),
 }
 COLUMNS = (

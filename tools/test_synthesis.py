@@ -38,6 +38,54 @@ class IR(unittest.TestCase):
         self.assertFalse(synth_rattle.supports(["add", expr, 0]))
         self.assertFalse(synth_rattle.supports(["shr", "dst", "k"]))
 
+    def test_compact_folds_and_reuses_memory_operands(self):
+        expr = ["add", "dst", ["mul", "src", "k"]]
+        original = synth_rattle._Loop(expr, True)
+        compact = synth_rattle._Loop(expr, True, compact=True)
+        self.assertEqual(original.accesses, compact.accesses)
+        self.assertEqual(len(original.ops), 5)
+        self.assertEqual(
+            [op.split()[0] for op in compact.ops], ["vpmull", "vpadd", "vstore"]
+        )
+        self.assertEqual([t[0] for t in compact.commuted], ["mul_comm", "add_comm"])
+        diff = ["sub", ["max", "dst", "src"], ["min", "dst", "src"]]
+        reused = synth_rattle._Loop(diff, True, compact=True)
+        self.assertEqual(reused.accesses, [0, 1, 0])
+        self.assertEqual(len(reused.reuse), 2)
+        self.assertEqual(reused.commuted, [])
+
+    def test_compact_four_and_eight_group_unrolling(self):
+        from synth_wide import add_wide
+
+        body = "eight elements at a time\nabbrev pub blocks\n    ∷ label blocks"
+        # Eight simultaneous broadcasts would overlap the eight live results.
+        dense = ["sat_add", 1, 2]
+        for value in range(3, 8):
+            dense = ["add", dense, value]
+        for expr, copies in [
+            ("k", 8),
+            ("src", 8),
+            (["sub", "dst", "src"], 8),
+            (dense, 4),
+        ]:
+            vector = synth_rattle._Loop(expr, True, compact=True)
+            asm, _ = add_wide(body, "", vector)
+            self.assertEqual(asm.count("∷ vstore "), copies)
+            for index in range(copies):
+                self.assertIn(f"vstore (indexed rdi rax size32 {32 * index})", asm)
+            self.assertIn(f"lea rcx (at rax {8 * copies})", asm)
+
+    def test_assembly_symbols_do_not_alias(self):
+        expr = ["mul", "src", "k"]
+        ir = {"expr": expr, "order": ["dst", "src", "k"]}
+        names = [gen.symbol(expr, v) for v in gen.RATTLE_VARIANTS]
+        self.assertEqual(len(set(names)), 2)
+        self.assertEqual(names[0], gen.symbol(expr))
+        with self.assertRaises(ValueError):
+            gen.module(ir, gen.lower(expr), picks={(7, 0, 0): "rattle_compact"})
+        with self.assertRaises(ValueError):
+            gen.module(ir, gen.lower(expr), code={"rattle_compact": b""})
+
     def test_cached_choices_can_survive_a_failed_dispatch(self):
         ir = {"expr": ["xor", "dst", 42], "order": ["dst"]}
         module = gen.module(

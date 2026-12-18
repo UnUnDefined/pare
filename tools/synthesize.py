@@ -57,6 +57,11 @@ def arguments(parser):
         help="require Z3 lane and index checks (z3-solver)",
     )
     group.add_argument(
+        "--rattle-variant",
+        choices=("original", "compact", "both"),
+        help="assembly forms to generate with --rattle (default both with --tune, compact otherwise)",
+    )
+    group.add_argument(
         "--require-rattle",
         action="store_true",
         help="require a Rattle implementation for every selected expression and restrict policy to it or native Rust",
@@ -70,13 +75,21 @@ def arguments(parser):
 
 def validate_options(parser, args):
     if not args.synthesize:
-        if args.only or args.prove or args.require_rattle or args.against_source:
+        if (
+            args.only
+            or args.prove
+            or args.require_rattle
+            or args.rattle_variant
+            or args.against_source
+        ):
             parser.error("synthesis options require --synthesize")
         return
     if not args.discover:
         parser.error("--synthesize requires --discover PATH")
     if args.experimental:
         parser.error("synthesis generates its own kernels. Omit --experimental")
+    if args.rattle_variant and not args.rattle:
+        parser.error("--rattle-variant needs --rattle PATH")
     if args.require_rattle and not args.rattle:
         parser.error("--require-rattle needs --rattle PATH")
     if not args.tune and (
@@ -144,32 +157,37 @@ pub const CHOICES:&[(&str,super::Op)] = &[{"".join(table)}];
 """
 
 
-def linked(elf, expr, code):
-    found = kernel.extract(elf.read_bytes(), gen.symbol(expr).encode(), len(code))
+def linked(elf, expr, code, variant="rattle"):
+    name = gen.symbol(expr, variant)
+    image = elf.read_bytes()
+    found = kernel.extract(image, name.encode(), len(code))
     if found.code != code:
         raise ValueError("post-link Rattle body changed")
     return {
-        "symbol": gen.symbol(expr),
+        "symbol": name,
         "bytes": len(code),
         "offset": found.offset,
         "sha256": sha256(code).hexdigest(),
-        "elf_sha256": digest(elf),
+        "elf_sha256": sha256(image).hexdigest(),
     }
 
 
-def replay(upstream, expr, code, out):
+def replay(upstream, expr, code, out, variant="rattle"):
+    if variant == "rattle_compact":
+        out = out / "compact"
+        out.mkdir()
     with (out / "checkers.log").open("w") as log, contextlib.redirect_stderr(log):
         checks = verify.replay(
             upstream,
             code,
             True,
-            transform=lambda project: synth_rattle.transform(project, expr),
+            transform=lambda project: synth_rattle.transform(project, expr, variant),
         )
     # Preserve the instantiated contract, instructions, theorem and proof.
     with tempfile.TemporaryDirectory() as scratch:
         project = Path(scratch)
         proof.create(project, upstream, code)
-        synth_rattle.transform(project, expr)
+        synth_rattle.transform(project, expr, variant)
         shutil.copytree(project / "src", out / "antt")
     return {"revision": proof.REV, **checks}
 
@@ -210,8 +228,8 @@ class Trial:
             cwd=self.work,
             check=True,
         )
-        if self.code:
-            linked(self.elf, self.ir["expr"], self.code)
+        for variant, stream in self.code.items():
+            linked(self.elf, self.ir["expr"], stream, variant)
 
     def check(self):
         return json.loads(subprocess.check_output([self.elf, "check"]))
@@ -220,7 +238,7 @@ class Trial:
 def evidence(name, checked):
     if name == "reference":
         return "Rust fallback"
-    if name == "rattle":
+    if name in gen.RATTLE_VARIANTS:
         return "AnTT model + encoding"
     return "Z3 lane + bounds" if checked else "differential tests"
 
@@ -263,20 +281,20 @@ def tune(trial, choices, cases, out, args, label, meta):
     meta["cached_picks"] = [[*key, name] for key, name in sorted(cached.items())]
     policies = {"dispatch": picks, "cached": cached}
     meta["final_check"] = trial.check()
+    # Time both assembly bodies directly even when neither led training.
+    # With --require-rattle, compact Rust is measured but cannot win a policy slot.
+    direct = list(trial.code)
+    if "rattle_compact" in direct:
+        direct.append("compact")
     jobs = {
-        k: list(
-            dict.fromkeys(
-                [leaders[k], "dispatch", "cached"] + (["rattle"] if trial.code else [])
-            )
-        )
+        k: list(dict.fromkeys([leaders[k], "dispatch", "cached", *direct]))
         for k in cases
     }
     scores = measure(jobs, "holdout")
     rows = []
     for key in cases:
         modes = {"best_simd": leaders[key], "dispatch": "dispatch", "cached": "cached"}
-        if trial.code:
-            modes["rattle"] = "rattle"
+        modes.update((name, name) for name in direct)
         for mode, op in modes.items():
             ratio, count = scores[key, op]
             actual = policies[mode].get(key, "reference") if mode in policies else op
@@ -323,12 +341,19 @@ def generate(row, report, args, out, choices, cases, label):
     }
     if args.prove:
         meta["smt"] = synth_smt.prove(expr, plan, out)
-    code = None
+    code = {}
     if args.rattle:
         upstream = args.rattle.resolve()
         if "src" in ir["order"] and synth_rattle.supports(expr):
-            print(f"{label}: generating Rattle assembly", file=sys.stderr)
-            code = synth_rattle.encode(upstream, expr)
+            selection = args.rattle_variant or ("both" if args.tune else "compact")
+            variants = {
+                "original": ("rattle",),
+                "compact": ("rattle_compact",),
+                "both": gen.RATTLE_VARIANTS,
+            }[selection]
+            for variant in variants:
+                print(f"{label}: generating {variant} assembly", file=sys.stderr)
+                code[variant] = synth_rattle.encode(upstream, expr, variant)
         elif args.require_rattle:
             raise ValueError("outside Rattle backend support")
         else:
@@ -339,7 +364,7 @@ def generate(row, report, args, out, choices, cases, label):
                 f"{label}: Rattle backend unsupported, generating Rust intrinsics only",
                 file=sys.stderr,
             )
-    available = [*choices] + (["rattle"] if code else [])
+    available = [*choices, *code]
     if "src" not in ir["order"]:
         cases = sorted({(n, 0, d) for n, _, d in cases})
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as folder:
@@ -352,24 +377,25 @@ def generate(row, report, args, out, choices, cases, label):
             code,
         )
         trial.build(None)
-        if code:
-            # The first linked stream must pass both checkers before execution.
-            meta["rattle"] = replay(upstream, expr, code, out)
+        # Every assembly body passes both checkers before the first execution.
+        # Trial.build rechecks all bytes on every subsequent link.
+        for variant, stream in code.items():
+            meta[variant] = replay(upstream, expr, stream, out, variant)
         meta["choices"] = available
         meta["initial_check"] = trial.check()
         rows = []
         if args.tune:
             rows = tune(
                 trial,
-                ["rattle"] if args.require_rattle else available,
+                list(code) if args.require_rattle else available,
                 cases,
                 out,
                 args,
                 label,
                 meta,
             )
-        if code:
-            meta["rattle"].update(linked(trial.elf, expr, code))
+        for variant, stream in code.items():
+            meta[variant].update(linked(trial.elf, expr, stream, variant))
         if meta["source_sha256"] != digest(source):
             raise ValueError("source changed during synthesis")
         meta["trial_sha256"] = digest(trial.elf)
@@ -483,6 +509,12 @@ def run(args, report, out):
         from synth_chart import render
 
         render(out)
+        if any(row[4] == "rattle_compact" for row in rows) and any(
+            row[4] == "rattle" for row in rows
+        ):
+            import compact_chart
+
+            compact_chart.render(out)
     message = f"Generated and tested {len(info['kernels'])} of {len(found)} eligible transforms."
     if rows:
         message += f" Dispatch wins {info['dispatch_wins']}/{info['cases']}."
