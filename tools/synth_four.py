@@ -28,6 +28,7 @@ _NARROW = {
     "vpsrl",
     "vxor",
     "vand",
+    "vandn",
     "vor",
 }
 

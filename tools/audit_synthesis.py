@@ -17,11 +17,11 @@ import proof
 import synth_codegen as gen
 import synth_rattle
 import synth_smt
-from synthesize import COLUMNS, digest, evidence, linked
+from synthesize import ASSEMBLY_FORMS, COLUMNS, digest, direct_modes, evidence, linked
 import verify
 
 
-def metrics(folder, run, meta, label):
+def metrics(folder, run, meta, label, direct):
     cases = opt.workload(run["sizes"], run["layouts"])
     if "src" not in meta["ir"]["order"]:
         cases = sorted({(n, 0, d) for n, _, d in cases})
@@ -52,11 +52,7 @@ def metrics(folder, run, meta, label):
         for k in cases
     }
     for table in modes.values():
-        if meta["rattle"]:
-            table["rattle"] = "rattle"
-        if meta.get("rattle_compact"):
-            table["rattle_compact"] = "rattle_compact"
-            table["compact"] = "compact"
+        table.update((name, name) for name in direct)
     jobs = {k: dict.fromkeys(table.values()) for k, table in modes.items()}
     scores = opt.read_scores(folder / "holdout.csv", jobs, pairs)
     for key, table in modes.items():
@@ -77,7 +73,7 @@ def metrics(folder, run, meta, label):
                 str(wins),
                 str(pairs),
                 result,
-                evidence(actual, meta["smt"]),
+                evidence(actual, meta["smt"], key[0]),
             ]
 
 
@@ -172,13 +168,17 @@ def audit(folder, kernel=None, elf=None, rattle=None, prove=False, variant=None)
         gen.validate(meta["ir"])
         require(meta["plan"] == gen.lower(meta["ir"]["expr"]), "lowering differs")
         choices = meta["choices"]
-        variants = [v for v in gen.RATTLE_VARIANTS if meta.get(v) is not None]
+        variants = tuple(v for v in gen.RATTLE_VARIANTS if meta.get(v) is not None)
+        if "rattle_scheduled" in variants:
+            require(
+                run.get("tiny_limit") == gen.TINY_LIMIT, "tiny path boundary differs"
+            )
+        direct = direct_modes(variants)
         require(
             choices
             and len(set(choices)) == len(choices)
-            and set(choices) <= {*gen.CANDIDATES, *variants}
-            and set(variants) <= set(choices)
-            and ("rattle_compact" not in variants or "compact" in choices),
+            and (not variants or variants in ASSEMBLY_FORMS.values())
+            and set(direct) <= set(choices) <= {*gen.CANDIDATES, *direct},
             "invalid candidate list",
         )
         require(
@@ -193,7 +193,7 @@ def audit(folder, kernel=None, elf=None, rattle=None, prove=False, variant=None)
             "inconsistent tuning status",
         )
         if tuned:
-            rows.extend(metrics(dest, run, meta, label))
+            rows.extend(metrics(dest, run, meta, label, direct))
             require(meta["final_check"] == meta["initial_check"], "test counts differ")
         trial = dest / "trial"
         trial_hash = meta["trial_sha256"]

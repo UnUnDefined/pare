@@ -1,0 +1,197 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Generated u32 map in AVX2: groups of 64, then sixteen, then eight, then four, then single elements.
+
+from Prim.Native.Nat use ℕ
+from RattleAssembly.Body use Body
+from RattleAssembly.Notation use
+    Instruction, above, above_or_equal, add, at, below, cmov, cmp, imm, inc, indexed, jcc, jmp, label, lea, mem, mov, narrow, r8, r9, rax, rcx, rdi, rdx, reg, ret, rsi, shr, size32, store, sub, vaddress, vmov, vmovd, vpbroadcast, vpmaxu, vpsrl, vpsub, vreg, vstore, vzeroupper
+from std.List use List, [], ◌∷◌
+
+abbrev pub batch : ℕ
+batch = 7
+
+abbrev pub gate : ℕ
+gate = 8
+
+abbrev pub remaining : ℕ
+remaining = 9
+
+abbrev pub wide : ℕ
+wide = 3
+
+abbrev pub last_eight : ℕ
+last_eight = 10
+
+abbrev pub blocks : ℕ
+blocks = 0
+
+abbrev pub fours : ℕ
+fours = 4
+
+abbrev pub singles : ℕ
+singles = 1
+
+abbrev pub last_two : ℕ
+last_two = 5
+
+abbrev pub last_one : ℕ
+last_one = 6
+
+abbrev pub finish : ℕ
+finish = 2
+
+-- `to` is in rdi and rsi, `from` in rdx and rcx, and `scale` in r8. rax is the index.
+abbrev pub code : List Instruction
+code =
+    mov rax (imm 0)
+    ∷ vmovd 5 r8
+    ∷ vpbroadcast size32 5 (vreg 5)
+    ∷ label wide
+    ∷ sub rcx (imm 64)
+    ∷ jcc below blocks
+    ∷ label batch
+    ∷ vmov 0 (vaddress (indexed rdx rax size32 0))
+    ∷ vmov 2 (vaddress (indexed rdx rax size32 32))
+    ∷ vmov 4 (vaddress (indexed rdx rax size32 64))
+    ∷ vmov 7 (vaddress (indexed rdx rax size32 96))
+    ∷ vmov 9 (vaddress (indexed rdx rax size32 128))
+    ∷ vmov 11 (vaddress (indexed rdx rax size32 160))
+    ∷ vmov 13 (vaddress (indexed rdx rax size32 192))
+    ∷ vpmaxu size32 1 0 (vreg 5)
+    ∷ vpmaxu size32 3 2 (vreg 5)
+    ∷ vpmaxu size32 6 4 (vreg 5)
+    ∷ vpmaxu size32 8 7 (vreg 5)
+    ∷ vpmaxu size32 10 9 (vreg 5)
+    ∷ vpmaxu size32 12 11 (vreg 5)
+    ∷ vpmaxu size32 14 13 (vreg 5)
+    ∷ vpsub size32 0 1 (vreg 5)
+    ∷ vpsub size32 2 3 (vreg 5)
+    ∷ vpsub size32 4 6 (vreg 5)
+    ∷ vpsub size32 7 8 (vreg 5)
+    ∷ vpsub size32 9 10 (vreg 5)
+    ∷ vpsub size32 11 12 (vreg 5)
+    ∷ vpsub size32 13 14 (vreg 5)
+    ∷ vpsrl size32 0 0 3
+    ∷ vpsrl size32 2 2 3
+    ∷ vpsrl size32 4 4 3
+    ∷ vpsrl size32 7 7 3
+    ∷ vpsrl size32 9 9 3
+    ∷ vpsrl size32 11 11 3
+    ∷ vpsrl size32 13 13 3
+    ∷ vpmaxu size32 0 0 (vaddress (indexed rdi rax size32 0))
+    ∷ vpmaxu size32 2 2 (vaddress (indexed rdi rax size32 32))
+    ∷ vpmaxu size32 4 4 (vaddress (indexed rdi rax size32 64))
+    ∷ vpmaxu size32 7 7 (vaddress (indexed rdi rax size32 96))
+    ∷ vpmaxu size32 9 9 (vaddress (indexed rdi rax size32 128))
+    ∷ vpmaxu size32 11 11 (vaddress (indexed rdi rax size32 160))
+    ∷ vpmaxu size32 13 13 (vaddress (indexed rdi rax size32 192))
+    ∷ vmov 1 (vaddress (indexed rdx rax size32 224))
+    ∷ vpmaxu size32 3 1 (vreg 5)
+    ∷ vpsub size32 1 3 (vreg 5)
+    ∷ vpsrl size32 1 1 3
+    ∷ vpmaxu size32 1 1 (vaddress (indexed rdi rax size32 224))
+    ∷ vstore (indexed rdi rax size32 0) 0
+    ∷ vstore (indexed rdi rax size32 32) 2
+    ∷ vstore (indexed rdi rax size32 64) 4
+    ∷ vstore (indexed rdi rax size32 96) 7
+    ∷ vstore (indexed rdi rax size32 128) 9
+    ∷ vstore (indexed rdi rax size32 160) 11
+    ∷ vstore (indexed rdi rax size32 192) 13
+    ∷ vstore (indexed rdi rax size32 224) 1
+    ∷ add rax (imm 64)
+    ∷ label gate
+    ∷ cmp rcx (reg rax)
+    ∷ jcc above_or_equal batch
+    ∷ label remaining
+    ∷ cmp rax (reg rsi)
+    ∷ jcc above_or_equal finish
+    ∷ label blocks
+    ∷ lea rcx (at rax 16)
+    ∷ cmp rcx (reg rsi)
+    ∷ jcc above last_eight
+    ∷ vmov 0 (vaddress (indexed rdx rax size32 0))
+    ∷ vmov 2 (vaddress (indexed rdx rax size32 32))
+    ∷ vpmaxu size32 1 0 (vreg 5)
+    ∷ vpmaxu size32 3 2 (vreg 5)
+    ∷ vpsub size32 0 1 (vreg 5)
+    ∷ vpsub size32 2 3 (vreg 5)
+    ∷ vpsrl size32 0 0 3
+    ∷ vpsrl size32 2 2 3
+    ∷ vpmaxu size32 0 0 (vaddress (indexed rdi rax size32 0))
+    ∷ vpmaxu size32 2 2 (vaddress (indexed rdi rax size32 32))
+    ∷ vstore (indexed rdi rax size32 0) 0
+    ∷ vstore (indexed rdi rax size32 32) 2
+    ∷ mov rax (reg rcx)
+    ∷ jmp blocks
+    ∷ label last_eight
+    ∷ lea rcx (at rax 8)
+    ∷ cmp rcx (reg rsi)
+    ∷ jcc above fours
+    ∷ vmov 0 (vaddress (indexed rdx rax size32 0))
+    ∷ vpmaxu size32 1 0 (vreg 5)
+    ∷ vpsub size32 0 1 (vreg 5)
+    ∷ vpsrl size32 0 0 3
+    ∷ vpmaxu size32 0 0 (vaddress (indexed rdi rax size32 0))
+    ∷ vstore (indexed rdi rax size32 0) 0
+    ∷ mov rax (reg rcx)
+    ∷ label fours
+    ∷ lea rcx (at rax 4)
+    ∷ cmp rcx (reg rsi)
+    ∷ jcc above singles
+    ∷ narrow (vmov 0 (vaddress (indexed rdx rax size32 0)))
+    ∷ narrow (vpmaxu size32 1 0 (vreg 5))
+    ∷ narrow (vpsub size32 0 1 (vreg 5))
+    ∷ narrow (vpsrl size32 0 0 3)
+    ∷ narrow (vpmaxu size32 0 0 (vaddress (indexed rdi rax size32 0)))
+    ∷ narrow (vstore (indexed rdi rax size32 0) 0)
+    ∷ mov rax (reg rcx)
+    ∷ label singles
+    ∷ cmp rax (reg rsi)
+    ∷ jcc above_or_equal finish
+    ∷ narrow (mov rcx (mem (indexed rdx rax size32 0)))
+    ∷ narrow (mov r9 (reg r8))
+    ∷ narrow (sub rcx (reg r9))
+    ∷ narrow (mov r9 (imm 0))
+    ∷ narrow (cmov below rcx (reg r9))
+    ∷ narrow (shr rcx 3)
+    ∷ narrow (mov r9 (mem (indexed rdi rax size32 0)))
+    ∷ narrow (cmp rcx (reg r9))
+    ∷ narrow (cmov below rcx (reg r9))
+    ∷ store size32 (indexed rdi rax size32 0) rcx
+    ∷ inc rax
+    ∷ label last_two
+    ∷ cmp rax (reg rsi)
+    ∷ jcc above_or_equal finish
+    ∷ narrow (mov rcx (mem (indexed rdx rax size32 0)))
+    ∷ narrow (mov r9 (reg r8))
+    ∷ narrow (sub rcx (reg r9))
+    ∷ narrow (mov r9 (imm 0))
+    ∷ narrow (cmov below rcx (reg r9))
+    ∷ narrow (shr rcx 3)
+    ∷ narrow (mov r9 (mem (indexed rdi rax size32 0)))
+    ∷ narrow (cmp rcx (reg r9))
+    ∷ narrow (cmov below rcx (reg r9))
+    ∷ store size32 (indexed rdi rax size32 0) rcx
+    ∷ inc rax
+    ∷ label last_one
+    ∷ cmp rax (reg rsi)
+    ∷ jcc above_or_equal finish
+    ∷ narrow (mov rcx (mem (indexed rdx rax size32 0)))
+    ∷ narrow (mov r9 (reg r8))
+    ∷ narrow (sub rcx (reg r9))
+    ∷ narrow (mov r9 (imm 0))
+    ∷ narrow (cmov below rcx (reg r9))
+    ∷ narrow (shr rcx 3)
+    ∷ narrow (mov r9 (mem (indexed rdi rax size32 0)))
+    ∷ narrow (cmp rcx (reg r9))
+    ∷ narrow (cmov below rcx (reg r9))
+    ∷ store size32 (indexed rdi rax size32 0) rcx
+    ∷ label finish
+    ∷ vzeroupper
+    ∷ ret
+    ∷ []
+
+abbrev pub body : Body
+body = record { code = code; Claims = Unit }

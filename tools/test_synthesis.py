@@ -68,23 +68,101 @@ class IR(unittest.TestCase):
             (["sub", "dst", "src"], 8),
             (dense, 4),
         ]:
-            vector = synth_rattle._Loop(expr, True, compact=True)
-            asm, _ = add_wide(body, "", vector)
-            self.assertEqual(asm.count("∷ vstore "), copies)
-            for index in range(copies):
-                self.assertIn(f"vstore (indexed rdi rax size32 {32 * index})", asm)
-            self.assertIn(f"lea rcx (at rax {8 * copies})", asm)
+            for scheduled in (False, True):
+                vector = synth_rattle._Loop(
+                    expr, True, compact=True, scheduled=scheduled
+                )
+                asm, _ = add_wide(body, "", vector, scheduled=scheduled)
+                self.assertEqual(asm.count("∷ vstore "), copies)
+                for index in range(copies):
+                    self.assertIn(f"vstore (indexed rdi rax size32 {32 * index})", asm)
+                self.assertIn(f"lea rcx (at rax {8 * copies})", asm)
+
+    def test_compact_scalar_subtraction_narrows_memory_first(self):
+        # The proof model gives the operand its u32 bound at the load.
+        sub = synth_rattle._Loop(["sub", "src", "dst"], False, compact=True)
+        self.assertEqual(sub.accesses, [1, 0, 0])
+        self.assertIn("narrow (mov r9 (mem (indexed rdi rax size32 0)))", sub.ops)
+        self.assertIn("narrow (sub rcx (reg r9))", sub.ops)
+        # A scalar parameter already has its bound on entry.
+        scale = synth_rattle._Loop(["sub", "src", "k"], False, compact=True)
+        self.assertIn("narrow (sub rcx (reg r8))", scale.ops)
+
+    def test_scheduled_masked_memory_keeps_the_lane_contract(self):
+        mask = ["xor", "k", 0xFFFFFFFF]
+        for operand in ("src", "dst"):
+            for expr in (["and", operand, mask], ["and", mask, operand]):
+                scheduled = synth_rattle._Loop(expr, True, compact=True, scheduled=True)
+                self.assertEqual(list(scheduled.splats), ["k"])
+                self.assertEqual(
+                    [op.split()[0] for op in scheduled.ops], ["vandn", "vstore"]
+                )
+                self.assertEqual(scheduled.accesses, [int(operand == "src"), 0])
+                self.assertIn("bit_xor", synth_rattle._formula(expr))
+                self.assertTrue(
+                    any(
+                        "invert_word" in rule
+                        for rule in synth_rattle._vector_rules(scheduled)
+                    )
+                )
+        # A different mask is not a bitwise complement.
+        expr = ["and", "dst", ["xor", "k", 17]]
+        self.assertFalse(synth_rattle._Loop(expr, True, True, True).andn)
 
     def test_assembly_symbols_do_not_alias(self):
         expr = ["mul", "src", "k"]
         ir = {"expr": expr, "order": ["dst", "src", "k"]}
         names = [gen.symbol(expr, v) for v in gen.RATTLE_VARIANTS]
-        self.assertEqual(len(set(names)), 2)
+        self.assertEqual(len(set(names)), len(gen.RATTLE_VARIANTS))
         self.assertEqual(names[0], gen.symbol(expr))
         with self.assertRaises(ValueError):
             gen.module(ir, gen.lower(expr), picks={(7, 0, 0): "rattle_compact"})
         with self.assertRaises(ValueError):
             gen.module(ir, gen.lower(expr), code={"rattle_compact": b""})
+
+    def test_scheduled_scaled_add_has_eight_independent_chains(self):
+        from synth_wide import add_wide
+
+        body = "eight elements at a time\nabbrev pub blocks\n    ∷ label blocks"
+        expr = ["add", "dst", ["mul", "src", "k"]]
+        vector = synth_rattle._Loop(expr, True, compact=True, scheduled=True)
+        asm, _ = add_wide(body, "", vector, scheduled=True)
+        ops = [line.split()[1:] for line in asm.splitlines() if "∷ v" in line]
+        self.assertEqual(
+            [op[0] for op in ops], ["vpmull"] * 8 + ["vpadd"] * 8 + ["vstore"] * 8
+        )
+        products = [op[2] for op in ops[:8]]
+        self.assertEqual(len(set(products)), 8)
+        self.assertNotIn(vector.splats["k"], products)
+        for i, (mul, add, store) in enumerate(zip(ops[:8], ops[8:16], ops[16:])):
+            self.assertEqual(mul[3], vector.splats["k"])
+            self.assertEqual(add[3], mul[2])
+            self.assertEqual(store[-1], add[2])
+            self.assertIn(f"indexed rdx rax size32 {32 * i})", " ".join(mul))
+            for op in (add, store):
+                self.assertIn(f"indexed rdi rax size32 {32 * i})", " ".join(op))
+
+    def test_hybrid_requires_scheduled_and_explicit_selection(self):
+        expr = ["sub", "src", "dst"]
+        ir = {"expr": expr, "order": ["src", "dst"]}
+        plan = gen.lower(expr)
+        picks = {(7, 4, 4): "hybrid"}
+        old = {"rattle_compact": b"test"}
+        self.assertNotIn("apply_hybrid", gen.module(ir, plan, old))
+        with self.assertRaises(ValueError):
+            gen.module(ir, plan, old, picks)
+        with self.assertRaises(ValueError):
+            gen.module(ir, plan, old, cached=picks)
+        with self.assertRaises(ValueError):
+            gen.symbol(expr, "hybrid")
+        # Source checks only. The proof suite runs verified encodings.
+        code = {**old, "rattle_scheduled": b"test"}
+        static = gen.module(ir, plan, code)
+        self.assertIn("pub fn apply_hybrid(", static)
+        self.assertIn("rattle_scheduled(dst, src, k)", static.split("pub fn apply(")[1])
+        tuned = gen.module(ir, plan, code, picks, picks)
+        self.assertIn("(7, 4, 4)=>hybrid,", tuned)
+        self.assertIn("(7, 4, 4)=>hybrid(dst, src, k)", tuned)
 
     def test_cached_choices_can_survive_a_failed_dispatch(self):
         ir = {"expr": ["xor", "dst", 42], "order": ["dst"]}

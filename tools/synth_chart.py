@@ -11,6 +11,8 @@ from pathlib import Path
 from statistics import median
 from string import Template
 
+from synth_codegen import TINY_LIMIT
+
 MODES = {
     "dispatch": ("Automatic dispatch", "Includes the lookup and any Rust fallbacks."),
     "cached": (
@@ -28,6 +30,14 @@ MODES = {
     "rattle_compact": (
         "Compact Rattle",
         "Direct calls to the compact Rattle loop.",
+    ),
+    "rattle_scheduled": (
+        "Scheduled Rattle",
+        "Direct calls to the rescheduled AVX2 assembly.",
+    ),
+    "hybrid": (
+        "Hybrid",
+        "Inline Rust below {cutoff} elements, then scheduled Rattle on AVX2.",
     ),
     "compact": (
         "Compact Rust SIMD",
@@ -208,8 +218,16 @@ def svg_chart(rows, meta):
     for mode in panels:
         for chunk in chunks:
             title, description = MODES[mode]
+            if mode == "compact" and "rattle_compact" not in panels:
+                description = "Direct calls to the compact Rust intrinsics."
             text(SIDE, top + 28, title, 25, INK, True)
-            text(SIDE + 350, top + 27, description, 17, MUTED)
+            text(
+                SIDE + 350,
+                top + 27,
+                description.format(cutoff=int(meta.get("tiny_limit", TINY_LIMIT))),
+                17,
+                MUTED,
+            )
             subset = [r for r in panel_rows[mode] if r["elements"] in chunk]
             wins = sum(r["outcome"] == "win" for r in subset)
             text(

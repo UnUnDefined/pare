@@ -23,6 +23,13 @@ import verify
 
 ROOT = proof.ROOT
 FLAGS = ["-C", "opt-level=3", "-C", "target-cpu=native"]
+ASSEMBLY_FORMS = {
+    "original": ("rattle",),
+    "compact": ("rattle_compact",),
+    "both": ("rattle", "rattle_compact"),
+    "scheduled": ("rattle_scheduled",),
+    "compare": ("rattle_compact", "rattle_scheduled"),
+}
 COLUMNS = [
     "function",
     "elements",
@@ -58,8 +65,9 @@ def arguments(parser):
     )
     group.add_argument(
         "--rattle-variant",
-        choices=("original", "compact", "both"),
-        help="assembly forms to generate with --rattle (default both with --tune, compact otherwise)",
+        choices=tuple(ASSEMBLY_FORMS),
+        help="generate original and compact with both, compact and scheduled with compare "
+        "(default both with --tune, compact otherwise). Scheduled also tests a tiny Rust path",
     )
     group.add_argument(
         "--require-rattle",
@@ -173,8 +181,8 @@ def linked(elf, expr, code, variant="rattle"):
 
 
 def replay(upstream, expr, code, out, variant="rattle"):
-    if variant == "rattle_compact":
-        out = out / "compact"
+    if variant != "rattle":
+        out = out / variant.removeprefix("rattle_")
         out.mkdir()
     with (out / "checkers.log").open("w") as log, contextlib.redirect_stderr(log):
         checks = verify.replay(
@@ -235,12 +243,26 @@ class Trial:
         return json.loads(subprocess.check_output([self.elf, "check"]))
 
 
-def evidence(name, checked):
+def evidence(name, checked, elements):
     if name == "reference":
         return "Rust fallback"
+    if name == "hybrid":
+        if elements < gen.TINY_LIMIT:
+            return "inline Rust + differential tests"
+        name = "rattle_scheduled"
     if name in gen.RATTLE_VARIANTS:
         return "AnTT model + encoding"
     return "Z3 lane + bounds" if checked else "differential tests"
+
+
+def direct_modes(variants):
+    """Measure every assembly form and its controls, even under --require-rattle."""
+    direct = list(variants)
+    if "rattle_compact" in variants or "rattle_scheduled" in variants:
+        direct.append("compact")
+    if "rattle_scheduled" in variants:
+        direct.append("hybrid")
+    return direct
 
 
 def tune(trial, choices, cases, out, args, label, meta):
@@ -281,11 +303,7 @@ def tune(trial, choices, cases, out, args, label, meta):
     meta["cached_picks"] = [[*key, name] for key, name in sorted(cached.items())]
     policies = {"dispatch": picks, "cached": cached}
     meta["final_check"] = trial.check()
-    # Time both assembly bodies directly even when neither led training.
-    # With --require-rattle, compact Rust is measured but cannot win a policy slot.
-    direct = list(trial.code)
-    if "rattle_compact" in direct:
-        direct.append("compact")
+    direct = direct_modes(trial.code)
     jobs = {
         k: list(dict.fromkeys([leaders[k], "dispatch", "cached", *direct]))
         for k in cases
@@ -317,7 +335,7 @@ def tune(trial, choices, cases, out, args, label, meta):
                     count,
                     pairs,
                     outcome,
-                    evidence(actual, args.prove),
+                    evidence(actual, args.prove, key[0]),
                 ]
             )
     return rows
@@ -346,12 +364,7 @@ def generate(row, report, args, out, choices, cases, label):
         upstream = args.rattle.resolve()
         if "src" in ir["order"] and synth_rattle.supports(expr):
             selection = args.rattle_variant or ("both" if args.tune else "compact")
-            variants = {
-                "original": ("rattle",),
-                "compact": ("rattle_compact",),
-                "both": gen.RATTLE_VARIANTS,
-            }[selection]
-            for variant in variants:
+            for variant in ASSEMBLY_FORMS[selection]:
                 print(f"{label}: generating {variant} assembly", file=sys.stderr)
                 code[variant] = synth_rattle.encode(upstream, expr, variant)
         elif args.require_rattle:
@@ -365,6 +378,8 @@ def generate(row, report, args, out, choices, cases, label):
                 file=sys.stderr,
             )
     available = [*choices, *code]
+    if "rattle_scheduled" in code:
+        available.append("hybrid")
     if "src" not in ir["order"]:
         cases = sorted({(n, 0, d) for n, _, d in cases})
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as folder:
@@ -469,6 +484,8 @@ def run(args, report, out):
         "kernels": [],
         "errors": [],
     }
+    if args.rattle_variant in ("scheduled", "compare"):
+        info["tiny_limit"] = gen.TINY_LIMIT
     counts = Counter(row["function"] for row in found)
     for i, row in enumerate(found):
         label = row["function"]
@@ -509,12 +526,15 @@ def run(args, report, out):
         from synth_chart import render
 
         render(out)
-        if any(row[4] == "rattle_compact" for row in rows) and any(
-            row[4] == "rattle" for row in rows
-        ):
+        modes = {row[4] for row in rows}
+        if {"rattle_compact", "rattle"} <= modes:
             import compact_chart
 
             compact_chart.render(out)
+        if {"rattle_compact", "rattle_scheduled"} <= modes:
+            import scheduled_chart
+
+            scheduled_chart.render(out)
     message = f"Generated and tested {len(info['kernels'])} of {len(found)} eligible transforms."
     if rows:
         message += f" Dispatch wins {info['dispatch_wins']}/{info['cases']}."

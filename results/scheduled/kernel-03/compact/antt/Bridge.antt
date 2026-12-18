@@ -1,0 +1,50 @@
+-- The harness fills the byte literal below from the final linked Rust ELF.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembly.specs use IsMap, in_avx2
+from Rattle.Proof use arguments, implements
+from RattleAssembly.Body use Implements, passed
+from RattleAssembly.Calls use Entry, Passes
+from RattleAssembly.State use r8, rcx, rdi, rdx, rsi, rsp
+from RattleAssembly.Encoding use assemble
+from native.List use length
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub linked_bytes : List ℕ
+linked_bytes = [ 184, 0, 0, 0, 0, 196, 193, 121, 110, 232, 196, 226, 125, 88, 237, 72, 141, 72, 64, 72, 59, 206, 15, 135, 81, 1, 0, 0, 197, 124, 16, 60, 135, 197, 124, 16, 52, 130, 196, 194, 5, 63, 198, 196, 194, 5, 59, 214, 197, 253, 250, 194, 196, 226, 125, 59, 245, 197, 124, 16, 124, 135, 32, 197, 124, 16, 116, 130, 32, 196, 194, 5, 63, 198, 196, 194, 5, 59, 214, 197, 253, 250, 194, 196, 226, 125, 59, 253, 197, 124, 16, 124, 135, 64, 197, 124, 16, 116, 130, 64, 196, 194, 5, 63, 198, 196, 194, 5, 59, 214, 197, 253, 250, 194, 196, 98, 125, 59, 197, 197, 124, 16, 124, 135, 96, 197, 124, 16, 116, 130, 96, 196, 194, 5, 63, 198, 196, 194, 5, 59, 214, 197, 253, 250, 194, 196, 98, 125, 59, 205, 197, 124, 16, 188, 135, 128, 0, 0, 0, 197, 124, 16, 180, 130, 128, 0, 0, 0, 196, 194, 5, 63, 198, 196, 194, 5, 59, 214, 197, 253, 250, 194, 196, 98, 125, 59, 213, 197, 124, 16, 188, 135, 160, 0, 0, 0, 197, 124, 16, 180, 130, 160, 0, 0, 0, 196, 194, 5, 63, 198, 196, 194, 5, 59, 214, 197, 253, 250, 194, 196, 98, 125, 59, 221, 197, 124, 16, 188, 135, 192, 0, 0, 0, 197, 124, 16, 180, 130, 192, 0, 0, 0, 196, 194, 5, 63, 198, 196, 194, 5, 59, 214, 197, 253, 250, 194, 196, 98, 125, 59, 229, 197, 124, 16, 188, 135, 224, 0, 0, 0, 197, 124, 16, 180, 130, 224, 0, 0, 0, 196, 194, 5, 63, 198, 196, 194, 5, 59, 214, 197, 253, 250, 194, 196, 226, 125, 59, 197, 197, 252, 17, 52, 135, 197, 252, 17, 124, 135, 32, 197, 124, 17, 68, 135, 64, 197, 124, 17, 76, 135, 96, 197, 124, 17, 148, 135, 128, 0, 0, 0, 197, 124, 17, 156, 135, 160, 0, 0, 0, 197, 124, 17, 164, 135, 192, 0, 0, 0, 197, 252, 17, 132, 135, 224, 0, 0, 0, 72, 139, 193, 233, 162, 254, 255, 255, 72, 141, 72, 8, 72, 59, 206, 15, 135, 42, 0, 0, 0, 197, 124, 16, 60, 135, 197, 124, 16, 52, 130, 196, 194, 5, 63, 198, 196, 194, 5, 59, 214, 197, 253, 250, 194, 196, 226, 125, 59, 197, 197, 252, 17, 4, 135, 72, 139, 193, 233, 201, 255, 255, 255, 72, 141, 72, 4, 72, 59, 206, 15, 135, 37, 0, 0, 0, 197, 120, 16, 60, 135, 197, 120, 16, 52, 130, 196, 194, 1, 63, 198, 196, 194, 1, 59, 214, 197, 249, 250, 194, 196, 226, 121, 59, 197, 197, 248, 17, 4, 135, 72, 139, 193, 72, 59, 198, 15, 131, 156, 0, 0, 0, 139, 12, 135, 68, 139, 12, 130, 68, 59, 201, 68, 15, 66, 201, 139, 12, 135, 68, 139, 20, 130, 65, 59, 202, 68, 15, 66, 209, 69, 43, 202, 65, 139, 200, 68, 59, 201, 65, 15, 66, 201, 137, 12, 135, 72, 255, 192, 72, 59, 198, 15, 131, 100, 0, 0, 0, 139, 12, 135, 68, 139, 12, 130, 68, 59, 201, 68, 15, 66, 201, 139, 12, 135, 68, 139, 20, 130, 65, 59, 202, 68, 15, 66, 209, 69, 43, 202, 65, 139, 200, 68, 59, 201, 65, 15, 66, 201, 137, 12, 135, 72, 255, 192, 72, 59, 198, 15, 131, 44, 0, 0, 0, 139, 12, 135, 68, 139, 12, 130, 68, 59, 201, 68, 15, 66, 201, 139, 12, 135, 68, 139, 20, 130, 65, 59, 202, 68, 15, 66, 209, 69, 43, 202, 65, 139, 200, 68, 59, 201, 65, 15, 66, 201, 137, 12, 135, 197, 248, 119, 195 ]
+
+pub encoding : assemble false in_avx2.code ≡ some linked_bytes
+encoding = refl
+
+-- Concrete register and range assumptions for the five SysV arguments.
+-- This only establishes Passes. IsEntry separately requires valid memory,
+-- nonoverlap (including the model's frame), and register width bounds.
+pub record Layout (e : Entry) (to from : List ℕ) (scale : ℕ) : Type 0 where
+  dst_end : e.general rdi + 4 * length to < 2 ^ 64
+  dst_size : 4 * length to < 2 ^ 63
+  dst_len : e.general rsi ≡ length to
+  src_end : e.general rdx + 4 * length from < 2 ^ 64
+  src_size : 4 * length from < 2 ^ 63
+  src_len : e.general rcx ≡ length from
+  scalar : e.general r8 % 2 ^ 32 ≡ scale
+  alignment : e.general rsp % 16 ≡ 8
+  frame : 1024 ≤ e.general rsp
+  stack_end : e.general rsp + 8 < 2 ^ 64
+
+pub registers : (to from : List ℕ) (scale : ℕ) (e : Entry) (after : List ℕ)
+    → Layout e to from scale
+    → Passes e (passed (arguments to from scale) (after, tt)) 0 0
+registers to from scale e after h =
+    ((h.dst_end, h.dst_size), (h.dst_len, ((h.src_end, h.src_size), (h.src_len,
+        (h.scalar, (h.alignment, h.frame, (omega h.stack_end, omega)))))))
+
+pub bridge : (to from : List ℕ) (scale : ℕ) → length to ≡ length from
+    → (assemble false in_avx2.code ≡ some linked_bytes)
+    × ((e : Entry) (after : List ℕ) → Layout e to from scale
+        → Passes e (passed (arguments to from scale) (after, tt)) 0 0)
+    × Implements in_avx2 (arguments to from scale) none
+        (λ _ left. IsMap to from scale left.0)
+bridge to from scale same =
+    (encoding, registers to from scale, implements to from scale same)

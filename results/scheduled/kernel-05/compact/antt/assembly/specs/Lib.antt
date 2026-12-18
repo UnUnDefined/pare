@@ -1,0 +1,20 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+pub mod AddScaled
+pub from AddScaled use body as in_avx2
+
+from Prim.Native.Nat use ℕ, ◌<◌, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from native.List use get_or, length
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub at : List ℕ → (index : ℕ) → ℕ
+at all i = get_or all i 0
+
+abbrev pub synthesized : (to from : List ℕ) (scale index : ℕ) → ℕ
+synthesized to from scale i = ((((((bit_xor (at from i % 2 ^ 32) scale) % 2 ^ 32) * 31) % 2 ^ 32) + (((at to i % 2 ^ 32) * 2 ^ (4 % 32)) % 2 ^ 32)) % 2 ^ 32)
+
+abbrev pub IsMap : (to from : List ℕ) (scale : ℕ) (sum : List ℕ) → Type 0
+IsMap to from scale sum =
+    (i : ℕ) → i < length to → at sum i ≡ synthesized to from scale i

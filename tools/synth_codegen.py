@@ -23,7 +23,8 @@ OPS = {
 TYPES = {"dst": "&mut [u32]", "src": "&[u32]", "k": "u32"}
 BINARY = {"xor": "^", "or": "|", "and": "&", "shl": "<<", "shr": ">>"}
 CANDIDATES = ("avx2", "compact", "unroll4", "aligned", "avx512")
-RATTLE_VARIANTS = ("rattle", "rattle_compact")
+RATTLE_VARIANTS = ("rattle", "rattle_compact", "rattle_scheduled")
+TINY_LIMIT = 16
 
 
 def validate(ir):
@@ -152,10 +153,12 @@ ARGS = "dst: &mut [u32], src: &[u32], k: u32"
 CALL = "(dst, src, k)"
 
 
-def wrapper(name, isa, body, guard, platform='target_arch = "x86_64"'):
+def wrapper(
+    name, isa, body, guard, platform='target_arch = "x86_64"', *, inline="never"
+):
     return f"""
 #[allow(dead_code,unused_variables)]
-#[inline(never)]
+#[inline({inline})]
 fn {name}({ARGS}) {{
     {guard}
     #[cfg(all({platform}))]
@@ -250,8 +253,25 @@ def symbol(expr, variant="rattle"):
         + hashlib.sha256(json.dumps(expr, separators=(",", ":")).encode()).hexdigest()[
             :24
         ]
-        + ("_compact" if variant == "rattle_compact" else "")
+        + variant.removeprefix("rattle")
     )
+
+
+def tiny_path():
+    # A constant trip count lets LLVM unroll and combine independent lanes.
+    # The equal-length guard must precede every store, even for one word.
+    arms = "\n".join(
+        f"{n} => {{ for i in 0..{n} {{ dst[i]=lane(dst[i], src[i], k); }} return; }}"
+        for n in range(1, TINY_LIMIT)
+    )
+    return f"""
+    // Safe Rust outside the assembly proof. No ISA dispatch on this path.
+    match dst.len() {{
+        0 => return,
+        {arms}
+        _ => {{}}
+    }}
+"""
 
 
 def rattle(expr, code, guard, variant="rattle"):
@@ -261,7 +281,7 @@ def rattle(expr, code, guard, variant="rattle"):
     rows = "\n".join(
         ".byte " + ",".join(map(str, code[i : i + 12])) for i in range(0, len(code), 12)
     )
-    return f"""
+    text = f"""
 // Derived from Rattle's AddScaled.antt. Copyright 2026 Anthropic PBC.
 // SPDX-License-Identifier: Apache-2.0
 #[cfg(all({platform}))]
@@ -283,6 +303,11 @@ unsafe extern "C" {{
     fn {name}(d:*mut u32,n:usize,s:*const u32,m:usize,k:u32);
 }}
 """ + wrapper(variant, "avx2", body, guard, platform)
+    if variant == "rattle_scheduled":
+        text += wrapper(
+            "hybrid", "avx2", body, guard + tiny_path(), platform, inline="always"
+        )
+    return text
 
 
 def module(ir, plan, code=None, picks=None, cached=None):
@@ -330,9 +355,22 @@ pub(crate) fn reference({ARGS}) {{
         extra += "let src:&[u32]=&[];\n"
     if "k" not in roles:
         extra += "let k=0u32;\n"
+    available = {*CANDIDATES, *code}
+    if "rattle_scheduled" in code:
+        available.add("hybrid")
+        text += f"""
+/// Inline Rust for fewer than {TINY_LIMIT} words. Longer slices use scheduled
+/// assembly on supported CPUs or the Rust fallback. Lengths must be equal.
+#[allow(dead_code,unused_variables)]
+#[inline(always)]
+pub fn apply_hybrid({arguments}) {{
+    {extra}
+    hybrid{CALL}
+}}
+"""
     default = "reference"
     if picks is None:
-        # Prefer compact assembly only for the untuned static policy.
+        # Prefer the newest available assembly in the untuned static policy.
         default = next((v for v in reversed(RATTLE_VARIANTS) if v in code), "unroll4")
     keys = (
         "dst.len(),src.as_ptr().addr()%64,dst.as_ptr().addr()%64"
@@ -343,7 +381,7 @@ pub(crate) fn reference({ARGS}) {{
     def policy(table, suffix):
         arms = []
         for (n, s, d), name in sorted((table or {}).items()):
-            if name not in CANDIDATES and name not in code:
+            if name not in available:
                 raise ValueError("invalid kernel")
             key = (n, s, d) if "src" in roles else (n, d)
             arms.append((key, name))

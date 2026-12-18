@@ -110,13 +110,15 @@ class _Loop:
     registers shared by disjoint subtrees, without stack spills.
     """
 
-    def __init__(self, expr, vector, compact=False):
+    def __init__(self, expr, vector, compact=False, scheduled=False):
         self.vector = vector
         self.ops = []
         self.accesses = []
         self.splats = {}
         self.saturation = []
         self.compact = compact
+        self.scheduled = scheduled
+        self.andn = False
         self.commuted = []
         self.reuse = {}
         if vector and compact:
@@ -174,6 +176,21 @@ class _Loop:
                 return dst
             self.ops.append(f"narrow ({scalar} {a} {right & 31})")
             return a
+        # VANDN combines the complement of a broadcast mask and one AND.
+        # Preserve the original XOR in the contract and scalar cleanup.
+        if self.scheduled and self.vector and op == "and":
+            for load, mask in ((left, right), (right, left)):
+                if load in ("dst", "src") and mask == ["xor", "k", MAX_U32]:
+                    self.andn = True
+                    if load == left:
+                        self.commuted.append(("bit_and_comm", mask, load))
+                    operand = (
+                        f"vreg {self.reuse[load]}"
+                        if load in self.reuse
+                        else f"vaddress {self.memory(load)}"
+                    )
+                    self.ops.append(f"vandn size32 {dst} {self.splat('k')} ({operand})")
+                    return dst
         # AVX2 can fold a right-hand load into an ALU operation. Saturation
         # uses that operand twice, so load it only once into a register.
         if (
@@ -210,6 +227,10 @@ class _Loop:
             and not self.vector
             and op in ("mul", "add", "sub", "xor", "and", "or")
             and type(right) is str
+            # Model memory words are naturals. Narrow them before bitwise
+            # operations and subtraction so operands match the contract
+            # and natural subtraction cannot saturate early. k is bounded.
+            and (op in ("add", "mul") or right == "k")
         ):
             a = self.emit(left, regs)
             arg = "reg r8" if right == "k" else f"mem {self.memory(right)}"
@@ -313,6 +334,8 @@ def _vector_rules(loop):
     ]
     rules += ["spread" + reg for reg in loop.splats.values()]
     rules.extend(["choose_min", "choose_max", "sub_carry", "add_carry"])
+    if loop.andn:
+        rules.append("invert_word scale (omega now.has_scale)")
     for lemma, left, right in loop.commuted:
         rules.append(
             f"{lemma} {_formula(left, lane=True)} {_formula(right, lane=True)}"
@@ -427,6 +450,21 @@ def _proof(source, scalar, vector):
                 "from native.List use",
                 f"from native.{library} use {', '.join(lemmas)}\nfrom native.List use",
             )
+    if vector.andn:
+        source = _replace(
+            source,
+            "mod _ (to from",
+            """invert_word : (x : ℕ) → x < 2 ^ 32
+    → 4294967295 - x ≡ bit_xor x 4294967295 % 2 ^ 32
+invert_word x bound = grind_qf (bit_xor-two-pow-sub-one 32 x)
+
+mod _ (to from""",
+        )
+        source = _replace(
+            source,
+            "from native.List use",
+            "from native.Bits use bit_xor-two-pow-sub-one\nfrom native.List use",
+        )
     # The per-lane bounds for saturation may mention any child operation.
     extra = [
         name
@@ -445,15 +483,17 @@ def transform(project: Path, expr, variant="rattle"):
     """Specialize a fresh proof.create project for encoding or linked proof replay."""
     if not supports(expr):
         raise ValueError("unsupported u32 expression")
-    compact = variant == "rattle_compact"
-    scalar, vector = _Loop(expr, False, compact), _Loop(expr, True, compact)
+    scheduled = variant == "rattle_scheduled"
+    compact = scheduled or variant == "rattle_compact"
+    scalar = _Loop(expr, False, compact)
+    vector = _Loop(expr, True, compact, scheduled)
     src = project / "src"
     body = src / "assembly/specs/AddScaled.antt"
     body.write_text(_body(body.read_text(encoding="utf8"), scalar, vector))
     spec = body.with_name("Lib.antt")
     spec.write_text(_contract(spec.read_text(encoding="utf8"), expr))
     _install_proof(src, scalar, vector)
-    if variant == "rattle_compact":
+    if compact:
         from synth_four import add_four, add_singles
         from synth_wide import add_wide
 
@@ -461,7 +501,11 @@ def transform(project: Path, expr, variant="rattle"):
         text = lemma.read_text() if lemma.exists() else ""
         asm, text = add_four(body.read_text(), text, vector)
         asm, text = add_singles(asm, text, scalar)
-        asm, text = add_wide(asm, text, vector)
+        asm, text = add_wide(asm, text, vector, scheduled=scheduled)
+        if scheduled:
+            from synth_wide import finish_schedule
+
+            asm, text = finish_schedule(asm, text, vector)
         body.write_text(asm)
         if text:
             lemma.write_text(text)

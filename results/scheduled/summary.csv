@@ -1,0 +1,1849 @@
+function,elements,src_mod64,dst_mod64,mode,operation,speedup,wins,pairs,outcome,evidence
+scaled_add,1,0,0,best_simd,hybrid,0.981041,5,12,unconfirmed,inline Rust + differential tests
+scaled_add,1,0,0,dispatch,reference,1.075877,9,12,fallback,Rust fallback
+scaled_add,1,0,0,cached,reference,0.980243,5,12,fallback,Rust fallback
+scaled_add,1,0,0,rattle_compact,rattle_compact,0.663612,0,12,unconfirmed,AnTT model + encoding
+scaled_add,1,0,0,rattle_scheduled,rattle_scheduled,0.589282,1,12,unconfirmed,AnTT model + encoding
+scaled_add,1,0,0,compact,compact,0.725713,1,12,unconfirmed,Z3 lane + bounds
+scaled_add,1,0,0,hybrid,hybrid,0.981041,5,12,unconfirmed,inline Rust + differential tests
+scaled_add,1,0,16,best_simd,rattle_compact,0.695635,0,12,unconfirmed,AnTT model + encoding
+scaled_add,1,0,16,dispatch,reference,1.154517,12,12,fallback,Rust fallback
+scaled_add,1,0,16,cached,reference,0.996301,5,12,fallback,Rust fallback
+scaled_add,1,0,16,rattle_compact,rattle_compact,0.695635,0,12,unconfirmed,AnTT model + encoding
+scaled_add,1,0,16,rattle_scheduled,rattle_scheduled,0.637001,0,12,unconfirmed,AnTT model + encoding
+scaled_add,1,0,16,compact,compact,0.773897,0,12,unconfirmed,Z3 lane + bounds
+scaled_add,1,0,16,hybrid,hybrid,1.031164,9,12,unconfirmed,inline Rust + differential tests
+scaled_add,1,4,4,best_simd,unroll4,0.841320,0,12,unconfirmed,Z3 lane + bounds
+scaled_add,1,4,4,dispatch,reference,1.148402,12,12,fallback,Rust fallback
+scaled_add,1,4,4,cached,reference,1.018558,9,12,fallback,Rust fallback
+scaled_add,1,4,4,rattle_compact,rattle_compact,0.719966,0,12,unconfirmed,AnTT model + encoding
+scaled_add,1,4,4,rattle_scheduled,rattle_scheduled,0.619620,0,12,unconfirmed,AnTT model + encoding
+scaled_add,1,4,4,compact,compact,0.742891,0,12,unconfirmed,Z3 lane + bounds
+scaled_add,1,4,4,hybrid,hybrid,1.042389,11,12,unconfirmed,inline Rust + differential tests
+scaled_add,1,32,48,best_simd,hybrid,1.163664,12,12,win,inline Rust + differential tests
+scaled_add,1,32,48,dispatch,reference,1.192983,12,12,fallback,Rust fallback
+scaled_add,1,32,48,cached,reference,1.017490,8,12,fallback,Rust fallback
+scaled_add,1,32,48,rattle_compact,rattle_compact,0.689698,0,12,unconfirmed,AnTT model + encoding
+scaled_add,1,32,48,rattle_scheduled,rattle_scheduled,0.628519,0,12,unconfirmed,AnTT model + encoding
+scaled_add,1,32,48,compact,compact,0.776294,0,12,unconfirmed,Z3 lane + bounds
+scaled_add,1,32,48,hybrid,hybrid,1.163664,12,12,win,inline Rust + differential tests
+scaled_add,7,0,0,best_simd,compact,1.518397,12,12,win,Z3 lane + bounds
+scaled_add,7,0,0,dispatch,reference,0.777010,0,12,fallback,Rust fallback
+scaled_add,7,0,0,cached,compact,1.544899,12,12,win,Z3 lane + bounds
+scaled_add,7,0,0,rattle_compact,rattle_compact,1.328310,12,12,win,AnTT model + encoding
+scaled_add,7,0,0,rattle_scheduled,rattle_scheduled,1.251697,12,12,win,AnTT model + encoding
+scaled_add,7,0,0,compact,compact,1.518397,12,12,win,Z3 lane + bounds
+scaled_add,7,0,0,hybrid,hybrid,1.653657,12,12,win,inline Rust + differential tests
+scaled_add,7,0,16,best_simd,compact,1.618542,12,12,win,Z3 lane + bounds
+scaled_add,7,0,16,dispatch,reference,0.885623,1,12,fallback,Rust fallback
+scaled_add,7,0,16,cached,compact,1.568039,12,12,win,Z3 lane + bounds
+scaled_add,7,0,16,rattle_compact,rattle_compact,1.309677,12,12,win,AnTT model + encoding
+scaled_add,7,0,16,rattle_scheduled,rattle_scheduled,1.343829,12,12,win,AnTT model + encoding
+scaled_add,7,0,16,compact,compact,1.618542,12,12,win,Z3 lane + bounds
+scaled_add,7,0,16,hybrid,hybrid,1.510332,12,12,win,inline Rust + differential tests
+scaled_add,7,4,4,best_simd,compact,1.533821,11,12,win,Z3 lane + bounds
+scaled_add,7,4,4,dispatch,reference,0.803815,0,12,fallback,Rust fallback
+scaled_add,7,4,4,cached,compact,1.517720,12,12,win,Z3 lane + bounds
+scaled_add,7,4,4,rattle_compact,rattle_compact,1.354239,12,12,win,AnTT model + encoding
+scaled_add,7,4,4,rattle_scheduled,rattle_scheduled,1.341404,12,12,win,AnTT model + encoding
+scaled_add,7,4,4,compact,compact,1.533821,11,12,win,Z3 lane + bounds
+scaled_add,7,4,4,hybrid,hybrid,1.556853,12,12,win,inline Rust + differential tests
+scaled_add,7,32,48,best_simd,rattle_compact,1.263116,10,12,win,AnTT model + encoding
+scaled_add,7,32,48,dispatch,reference,0.758241,1,12,fallback,Rust fallback
+scaled_add,7,32,48,cached,reference,0.966277,4,12,fallback,Rust fallback
+scaled_add,7,32,48,rattle_compact,rattle_compact,1.263116,10,12,win,AnTT model + encoding
+scaled_add,7,32,48,rattle_scheduled,rattle_scheduled,1.249462,9,12,unconfirmed,AnTT model + encoding
+scaled_add,7,32,48,compact,compact,1.574053,11,12,win,Z3 lane + bounds
+scaled_add,7,32,48,hybrid,hybrid,1.633425,11,12,win,inline Rust + differential tests
+scaled_add,8,0,0,best_simd,avx2,1.113781,12,12,win,Z3 lane + bounds
+scaled_add,8,0,0,dispatch,reference,0.712187,0,12,fallback,Rust fallback
+scaled_add,8,0,0,cached,reference,1.020894,9,12,fallback,Rust fallback
+scaled_add,8,0,0,rattle_compact,rattle_compact,0.804771,0,12,unconfirmed,AnTT model + encoding
+scaled_add,8,0,0,rattle_scheduled,rattle_scheduled,0.928713,0,12,unconfirmed,AnTT model + encoding
+scaled_add,8,0,0,compact,compact,0.980107,4,12,unconfirmed,Z3 lane + bounds
+scaled_add,8,0,0,hybrid,hybrid,1.227774,12,12,win,inline Rust + differential tests
+scaled_add,8,0,16,best_simd,unroll4,1.098510,12,12,unconfirmed,Z3 lane + bounds
+scaled_add,8,0,16,dispatch,reference,0.697112,0,12,fallback,Rust fallback
+scaled_add,8,0,16,cached,reference,1.051459,9,12,fallback,Rust fallback
+scaled_add,8,0,16,rattle_compact,rattle_compact,0.821147,0,12,unconfirmed,AnTT model + encoding
+scaled_add,8,0,16,rattle_scheduled,rattle_scheduled,0.918821,3,12,unconfirmed,AnTT model + encoding
+scaled_add,8,0,16,compact,compact,0.984064,5,12,unconfirmed,Z3 lane + bounds
+scaled_add,8,0,16,hybrid,hybrid,1.185545,12,12,win,inline Rust + differential tests
+scaled_add,8,4,4,best_simd,unroll4,1.132000,12,12,win,Z3 lane + bounds
+scaled_add,8,4,4,dispatch,reference,0.737983,0,12,fallback,Rust fallback
+scaled_add,8,4,4,cached,reference,1.006428,7,12,fallback,Rust fallback
+scaled_add,8,4,4,rattle_compact,rattle_compact,0.823529,0,12,unconfirmed,AnTT model + encoding
+scaled_add,8,4,4,rattle_scheduled,rattle_scheduled,0.921875,1,12,unconfirmed,AnTT model + encoding
+scaled_add,8,4,4,compact,compact,0.980207,4,12,unconfirmed,Z3 lane + bounds
+scaled_add,8,4,4,hybrid,hybrid,1.194732,12,12,win,inline Rust + differential tests
+scaled_add,8,32,48,best_simd,hybrid,1.213998,12,12,win,inline Rust + differential tests
+scaled_add,8,32,48,dispatch,reference,0.715907,0,12,fallback,Rust fallback
+scaled_add,8,32,48,cached,hybrid,1.203099,12,12,win,inline Rust + differential tests
+scaled_add,8,32,48,rattle_compact,rattle_compact,0.836185,0,12,unconfirmed,AnTT model + encoding
+scaled_add,8,32,48,rattle_scheduled,rattle_scheduled,0.928106,3,12,unconfirmed,AnTT model + encoding
+scaled_add,8,32,48,compact,compact,0.992216,6,12,unconfirmed,Z3 lane + bounds
+scaled_add,8,32,48,hybrid,hybrid,1.213998,12,12,win,inline Rust + differential tests
+scaled_add,15,0,0,best_simd,hybrid,2.182095,12,12,win,inline Rust + differential tests
+scaled_add,15,0,0,dispatch,hybrid,1.439398,12,12,win,inline Rust + differential tests
+scaled_add,15,0,0,cached,hybrid,1.855591,12,12,win,inline Rust + differential tests
+scaled_add,15,0,0,rattle_compact,rattle_compact,1.489178,12,12,win,AnTT model + encoding
+scaled_add,15,0,0,rattle_scheduled,rattle_scheduled,1.553770,12,12,win,AnTT model + encoding
+scaled_add,15,0,0,compact,compact,1.609290,12,12,win,Z3 lane + bounds
+scaled_add,15,0,0,hybrid,hybrid,2.182095,12,12,win,inline Rust + differential tests
+scaled_add,15,0,16,best_simd,hybrid,1.724208,12,12,win,inline Rust + differential tests
+scaled_add,15,0,16,dispatch,hybrid,1.448951,12,12,win,inline Rust + differential tests
+scaled_add,15,0,16,cached,hybrid,1.570729,12,12,win,inline Rust + differential tests
+scaled_add,15,0,16,rattle_compact,rattle_compact,1.485563,12,12,win,AnTT model + encoding
+scaled_add,15,0,16,rattle_scheduled,rattle_scheduled,1.448315,12,12,win,AnTT model + encoding
+scaled_add,15,0,16,compact,compact,1.581840,12,12,win,Z3 lane + bounds
+scaled_add,15,0,16,hybrid,hybrid,1.724208,12,12,win,inline Rust + differential tests
+scaled_add,15,4,4,best_simd,hybrid,2.116743,12,12,win,inline Rust + differential tests
+scaled_add,15,4,4,dispatch,hybrid,1.500374,12,12,win,inline Rust + differential tests
+scaled_add,15,4,4,cached,hybrid,1.936117,12,12,win,inline Rust + differential tests
+scaled_add,15,4,4,rattle_compact,rattle_compact,1.466071,12,12,win,AnTT model + encoding
+scaled_add,15,4,4,rattle_scheduled,rattle_scheduled,1.556736,12,12,win,AnTT model + encoding
+scaled_add,15,4,4,compact,compact,1.640319,12,12,win,Z3 lane + bounds
+scaled_add,15,4,4,hybrid,hybrid,2.116743,12,12,win,inline Rust + differential tests
+scaled_add,15,32,48,best_simd,hybrid,2.349758,12,12,win,inline Rust + differential tests
+scaled_add,15,32,48,dispatch,hybrid,1.568490,12,12,win,inline Rust + differential tests
+scaled_add,15,32,48,cached,hybrid,1.926582,12,12,win,inline Rust + differential tests
+scaled_add,15,32,48,rattle_compact,rattle_compact,1.496149,12,12,win,AnTT model + encoding
+scaled_add,15,32,48,rattle_scheduled,rattle_scheduled,1.535721,12,12,win,AnTT model + encoding
+scaled_add,15,32,48,compact,compact,1.648661,12,12,win,Z3 lane + bounds
+scaled_add,15,32,48,hybrid,hybrid,2.349758,12,12,win,inline Rust + differential tests
+scaled_add,31,0,0,best_simd,compact,1.365672,12,12,win,Z3 lane + bounds
+scaled_add,31,0,0,dispatch,reference,0.825776,0,12,fallback,Rust fallback
+scaled_add,31,0,0,cached,compact,1.349577,12,12,win,Z3 lane + bounds
+scaled_add,31,0,0,rattle_compact,rattle_compact,1.252467,12,12,win,AnTT model + encoding
+scaled_add,31,0,0,rattle_scheduled,rattle_scheduled,1.525342,12,12,win,AnTT model + encoding
+scaled_add,31,0,0,compact,compact,1.365672,12,12,win,Z3 lane + bounds
+scaled_add,31,0,0,hybrid,hybrid,1.395575,12,12,win,AnTT model + encoding
+scaled_add,31,0,16,best_simd,rattle_scheduled,1.398125,12,12,win,AnTT model + encoding
+scaled_add,31,0,16,dispatch,reference,0.847158,1,12,fallback,Rust fallback
+scaled_add,31,0,16,cached,rattle_scheduled,1.411497,12,12,win,AnTT model + encoding
+scaled_add,31,0,16,rattle_compact,rattle_compact,1.195934,12,12,win,AnTT model + encoding
+scaled_add,31,0,16,rattle_scheduled,rattle_scheduled,1.398125,12,12,win,AnTT model + encoding
+scaled_add,31,0,16,compact,compact,1.331741,12,12,win,Z3 lane + bounds
+scaled_add,31,0,16,hybrid,hybrid,1.350484,12,12,win,AnTT model + encoding
+scaled_add,31,4,4,best_simd,rattle_scheduled,1.510863,12,12,win,AnTT model + encoding
+scaled_add,31,4,4,dispatch,reference,0.892589,0,12,fallback,Rust fallback
+scaled_add,31,4,4,cached,rattle_scheduled,1.554004,12,12,win,AnTT model + encoding
+scaled_add,31,4,4,rattle_compact,rattle_compact,1.282612,11,12,win,AnTT model + encoding
+scaled_add,31,4,4,rattle_scheduled,rattle_scheduled,1.510863,12,12,win,AnTT model + encoding
+scaled_add,31,4,4,compact,compact,1.396379,12,12,win,Z3 lane + bounds
+scaled_add,31,4,4,hybrid,hybrid,1.429846,12,12,win,AnTT model + encoding
+scaled_add,31,32,48,best_simd,rattle_scheduled,1.472801,12,12,win,AnTT model + encoding
+scaled_add,31,32,48,dispatch,reference,0.821216,0,12,fallback,Rust fallback
+scaled_add,31,32,48,cached,rattle_scheduled,1.578885,12,12,win,AnTT model + encoding
+scaled_add,31,32,48,rattle_compact,rattle_compact,1.245157,11,12,win,AnTT model + encoding
+scaled_add,31,32,48,rattle_scheduled,rattle_scheduled,1.472801,12,12,win,AnTT model + encoding
+scaled_add,31,32,48,compact,compact,1.316418,11,12,win,Z3 lane + bounds
+scaled_add,31,32,48,hybrid,hybrid,1.432325,12,12,win,AnTT model + encoding
+scaled_add,64,0,0,best_simd,rattle_scheduled,1.073233,10,12,unconfirmed,AnTT model + encoding
+scaled_add,64,0,0,dispatch,reference,0.746769,3,12,fallback,Rust fallback
+scaled_add,64,0,0,cached,reference,0.988713,5,12,fallback,Rust fallback
+scaled_add,64,0,0,rattle_compact,rattle_compact,0.841324,4,12,unconfirmed,AnTT model + encoding
+scaled_add,64,0,0,rattle_scheduled,rattle_scheduled,1.073233,10,12,unconfirmed,AnTT model + encoding
+scaled_add,64,0,0,compact,compact,0.906892,2,12,unconfirmed,Z3 lane + bounds
+scaled_add,64,0,0,hybrid,hybrid,0.974023,4,12,unconfirmed,AnTT model + encoding
+scaled_add,64,0,16,best_simd,hybrid,1.671446,12,12,win,AnTT model + encoding
+scaled_add,64,0,16,dispatch,hybrid,1.337587,12,12,win,AnTT model + encoding
+scaled_add,64,0,16,cached,hybrid,1.590301,12,12,win,AnTT model + encoding
+scaled_add,64,0,16,rattle_compact,rattle_compact,1.391356,11,12,win,AnTT model + encoding
+scaled_add,64,0,16,rattle_scheduled,rattle_scheduled,1.665425,12,12,win,AnTT model + encoding
+scaled_add,64,0,16,compact,compact,1.622108,12,12,win,Z3 lane + bounds
+scaled_add,64,0,16,hybrid,hybrid,1.671446,12,12,win,AnTT model + encoding
+scaled_add,64,4,4,best_simd,rattle_scheduled,1.790039,12,12,win,AnTT model + encoding
+scaled_add,64,4,4,dispatch,rattle_scheduled,1.431762,12,12,win,AnTT model + encoding
+scaled_add,64,4,4,cached,rattle_scheduled,1.820298,12,12,win,AnTT model + encoding
+scaled_add,64,4,4,rattle_compact,rattle_compact,1.510711,12,12,win,AnTT model + encoding
+scaled_add,64,4,4,rattle_scheduled,rattle_scheduled,1.790039,12,12,win,AnTT model + encoding
+scaled_add,64,4,4,compact,compact,1.687276,12,12,win,Z3 lane + bounds
+scaled_add,64,4,4,hybrid,hybrid,1.729647,12,12,win,AnTT model + encoding
+scaled_add,64,32,48,best_simd,rattle_scheduled,1.720317,12,12,win,AnTT model + encoding
+scaled_add,64,32,48,dispatch,rattle_scheduled,1.402016,12,12,win,AnTT model + encoding
+scaled_add,64,32,48,cached,rattle_scheduled,1.784156,12,12,win,AnTT model + encoding
+scaled_add,64,32,48,rattle_compact,rattle_compact,1.445675,12,12,win,AnTT model + encoding
+scaled_add,64,32,48,rattle_scheduled,rattle_scheduled,1.720317,12,12,win,AnTT model + encoding
+scaled_add,64,32,48,compact,compact,1.639522,12,12,win,Z3 lane + bounds
+scaled_add,64,32,48,hybrid,hybrid,1.668452,11,12,win,AnTT model + encoding
+scaled_add,257,0,0,best_simd,avx512,1.056073,11,12,unconfirmed,Z3 lane + bounds
+scaled_add,257,0,0,dispatch,reference,0.947422,0,12,fallback,Rust fallback
+scaled_add,257,0,0,cached,reference,0.994194,4,12,fallback,Rust fallback
+scaled_add,257,0,0,rattle_compact,rattle_compact,0.930240,3,12,unconfirmed,AnTT model + encoding
+scaled_add,257,0,0,rattle_scheduled,rattle_scheduled,0.976103,5,12,unconfirmed,AnTT model + encoding
+scaled_add,257,0,0,compact,compact,1.044164,7,12,unconfirmed,Z3 lane + bounds
+scaled_add,257,0,0,hybrid,hybrid,1.002011,6,12,unconfirmed,AnTT model + encoding
+scaled_add,257,0,16,best_simd,avx2,1.229425,12,12,win,Z3 lane + bounds
+scaled_add,257,0,16,dispatch,reference,0.953989,2,12,fallback,Rust fallback
+scaled_add,257,0,16,cached,reference,0.990092,3,12,fallback,Rust fallback
+scaled_add,257,0,16,rattle_compact,rattle_compact,1.211770,12,12,win,AnTT model + encoding
+scaled_add,257,0,16,rattle_scheduled,rattle_scheduled,1.168222,12,12,win,AnTT model + encoding
+scaled_add,257,0,16,compact,compact,1.241689,12,12,win,Z3 lane + bounds
+scaled_add,257,0,16,hybrid,hybrid,1.173404,11,12,win,AnTT model + encoding
+scaled_add,257,4,4,best_simd,compact,1.226988,12,12,win,Z3 lane + bounds
+scaled_add,257,4,4,dispatch,reference,0.962168,3,12,fallback,Rust fallback
+scaled_add,257,4,4,cached,reference,1.022505,8,12,fallback,Rust fallback
+scaled_add,257,4,4,rattle_compact,rattle_compact,1.160468,11,12,win,AnTT model + encoding
+scaled_add,257,4,4,rattle_scheduled,rattle_scheduled,1.111087,9,12,unconfirmed,AnTT model + encoding
+scaled_add,257,4,4,compact,compact,1.226988,12,12,win,Z3 lane + bounds
+scaled_add,257,4,4,hybrid,hybrid,1.120784,11,12,win,AnTT model + encoding
+scaled_add,257,32,48,best_simd,avx2,1.002304,7,12,unconfirmed,Z3 lane + bounds
+scaled_add,257,32,48,dispatch,reference,0.965451,1,12,fallback,Rust fallback
+scaled_add,257,32,48,cached,reference,1.003124,7,12,fallback,Rust fallback
+scaled_add,257,32,48,rattle_compact,rattle_compact,1.019324,8,12,unconfirmed,AnTT model + encoding
+scaled_add,257,32,48,rattle_scheduled,rattle_scheduled,0.985617,4,12,unconfirmed,AnTT model + encoding
+scaled_add,257,32,48,compact,compact,1.106687,11,12,win,Z3 lane + bounds
+scaled_add,257,32,48,hybrid,hybrid,1.014134,7,12,unconfirmed,AnTT model + encoding
+scaled_add,1024,0,0,best_simd,compact,1.143848,12,12,win,Z3 lane + bounds
+scaled_add,1024,0,0,dispatch,reference,0.985329,5,12,fallback,Rust fallback
+scaled_add,1024,0,0,cached,reference,0.998083,5,12,fallback,Rust fallback
+scaled_add,1024,0,0,rattle_compact,rattle_compact,0.983145,3,12,unconfirmed,AnTT model + encoding
+scaled_add,1024,0,0,rattle_scheduled,rattle_scheduled,0.971959,2,12,unconfirmed,AnTT model + encoding
+scaled_add,1024,0,0,compact,compact,1.143848,12,12,win,Z3 lane + bounds
+scaled_add,1024,0,0,hybrid,hybrid,0.935146,4,12,unconfirmed,AnTT model + encoding
+scaled_add,1024,0,16,best_simd,aligned,1.063135,9,12,unconfirmed,Z3 lane + bounds
+scaled_add,1024,0,16,dispatch,aligned,1.075010,11,12,unconfirmed,Z3 lane + bounds
+scaled_add,1024,0,16,cached,aligned,1.067278,8,12,unconfirmed,Z3 lane + bounds
+scaled_add,1024,0,16,rattle_compact,rattle_compact,1.019621,7,12,unconfirmed,AnTT model + encoding
+scaled_add,1024,0,16,rattle_scheduled,rattle_scheduled,0.943399,4,12,unconfirmed,AnTT model + encoding
+scaled_add,1024,0,16,compact,compact,0.878948,1,12,unconfirmed,Z3 lane + bounds
+scaled_add,1024,0,16,hybrid,hybrid,0.926886,5,12,unconfirmed,AnTT model + encoding
+scaled_add,1024,4,4,best_simd,aligned,1.494918,11,12,win,Z3 lane + bounds
+scaled_add,1024,4,4,dispatch,aligned,1.435953,11,12,win,Z3 lane + bounds
+scaled_add,1024,4,4,cached,aligned,1.515775,12,12,win,Z3 lane + bounds
+scaled_add,1024,4,4,rattle_compact,rattle_compact,1.060691,8,12,unconfirmed,AnTT model + encoding
+scaled_add,1024,4,4,rattle_scheduled,rattle_scheduled,1.025706,7,12,unconfirmed,AnTT model + encoding
+scaled_add,1024,4,4,compact,compact,1.172238,10,12,win,Z3 lane + bounds
+scaled_add,1024,4,4,hybrid,hybrid,0.942921,5,12,unconfirmed,AnTT model + encoding
+scaled_add,1024,32,48,best_simd,aligned,1.177071,11,12,win,Z3 lane + bounds
+scaled_add,1024,32,48,dispatch,aligned,1.126462,10,12,win,Z3 lane + bounds
+scaled_add,1024,32,48,cached,aligned,1.179045,10,12,win,Z3 lane + bounds
+scaled_add,1024,32,48,rattle_compact,rattle_compact,0.999098,6,12,unconfirmed,AnTT model + encoding
+scaled_add,1024,32,48,rattle_scheduled,rattle_scheduled,1.004054,7,12,unconfirmed,AnTT model + encoding
+scaled_add,1024,32,48,compact,compact,1.028536,8,12,unconfirmed,Z3 lane + bounds
+scaled_add,1024,32,48,hybrid,hybrid,1.005086,8,12,unconfirmed,AnTT model + encoding
+scaled_add,8192,0,0,best_simd,avx2,1.004915,7,12,unconfirmed,Z3 lane + bounds
+scaled_add,8192,0,0,dispatch,reference,1.020242,9,12,fallback,Rust fallback
+scaled_add,8192,0,0,cached,reference,0.993398,5,12,fallback,Rust fallback
+scaled_add,8192,0,0,rattle_compact,rattle_compact,0.971437,4,12,unconfirmed,AnTT model + encoding
+scaled_add,8192,0,0,rattle_scheduled,rattle_scheduled,0.981320,4,12,unconfirmed,AnTT model + encoding
+scaled_add,8192,0,0,compact,compact,0.989132,5,12,unconfirmed,Z3 lane + bounds
+scaled_add,8192,0,0,hybrid,hybrid,0.993556,4,12,unconfirmed,AnTT model + encoding
+scaled_add,8192,0,16,best_simd,aligned,1.192727,12,12,win,Z3 lane + bounds
+scaled_add,8192,0,16,dispatch,aligned,1.092752,9,12,unconfirmed,Z3 lane + bounds
+scaled_add,8192,0,16,cached,aligned,1.187711,10,12,win,Z3 lane + bounds
+scaled_add,8192,0,16,rattle_compact,rattle_compact,1.072508,10,12,unconfirmed,AnTT model + encoding
+scaled_add,8192,0,16,rattle_scheduled,rattle_scheduled,1.070033,9,12,unconfirmed,AnTT model + encoding
+scaled_add,8192,0,16,compact,compact,1.076468,9,12,unconfirmed,Z3 lane + bounds
+scaled_add,8192,0,16,hybrid,hybrid,1.041312,7,12,unconfirmed,AnTT model + encoding
+scaled_add,8192,4,4,best_simd,aligned,1.223025,11,12,win,Z3 lane + bounds
+scaled_add,8192,4,4,dispatch,aligned,1.190117,10,12,win,Z3 lane + bounds
+scaled_add,8192,4,4,cached,aligned,1.297874,10,12,win,Z3 lane + bounds
+scaled_add,8192,4,4,rattle_compact,rattle_compact,1.055971,11,12,unconfirmed,AnTT model + encoding
+scaled_add,8192,4,4,rattle_scheduled,rattle_scheduled,1.087456,12,12,unconfirmed,AnTT model + encoding
+scaled_add,8192,4,4,compact,compact,1.087641,9,12,unconfirmed,Z3 lane + bounds
+scaled_add,8192,4,4,hybrid,hybrid,1.078767,10,12,unconfirmed,AnTT model + encoding
+scaled_add,8192,32,48,best_simd,aligned,1.241178,12,12,win,Z3 lane + bounds
+scaled_add,8192,32,48,dispatch,aligned,1.201646,11,12,win,Z3 lane + bounds
+scaled_add,8192,32,48,cached,aligned,1.223452,10,12,win,Z3 lane + bounds
+scaled_add,8192,32,48,rattle_compact,rattle_compact,1.044785,10,12,unconfirmed,AnTT model + encoding
+scaled_add,8192,32,48,rattle_scheduled,rattle_scheduled,1.063019,9,12,unconfirmed,AnTT model + encoding
+scaled_add,8192,32,48,compact,compact,1.106271,11,12,win,Z3 lane + bounds
+scaled_add,8192,32,48,hybrid,hybrid,1.060513,9,12,unconfirmed,AnTT model + encoding
+scaled_add,65536,0,0,best_simd,avx512,0.993004,6,12,unconfirmed,Z3 lane + bounds
+scaled_add,65536,0,0,dispatch,reference,0.990920,5,12,fallback,Rust fallback
+scaled_add,65536,0,0,cached,reference,0.999808,6,12,fallback,Rust fallback
+scaled_add,65536,0,0,rattle_compact,rattle_compact,0.966870,4,12,unconfirmed,AnTT model + encoding
+scaled_add,65536,0,0,rattle_scheduled,rattle_scheduled,0.988909,4,12,unconfirmed,AnTT model + encoding
+scaled_add,65536,0,0,compact,compact,1.008646,7,12,unconfirmed,Z3 lane + bounds
+scaled_add,65536,0,0,hybrid,hybrid,0.983396,4,12,unconfirmed,AnTT model + encoding
+scaled_add,65536,0,16,best_simd,aligned,1.116714,9,12,unconfirmed,Z3 lane + bounds
+scaled_add,65536,0,16,dispatch,aligned,1.144085,12,12,win,Z3 lane + bounds
+scaled_add,65536,0,16,cached,aligned,1.088360,10,12,unconfirmed,Z3 lane + bounds
+scaled_add,65536,0,16,rattle_compact,rattle_compact,1.095413,8,12,unconfirmed,AnTT model + encoding
+scaled_add,65536,0,16,rattle_scheduled,rattle_scheduled,1.132795,10,12,win,AnTT model + encoding
+scaled_add,65536,0,16,compact,compact,1.041327,8,12,unconfirmed,Z3 lane + bounds
+scaled_add,65536,0,16,hybrid,hybrid,1.120821,11,12,win,AnTT model + encoding
+scaled_add,65536,4,4,best_simd,aligned,1.191817,12,12,win,Z3 lane + bounds
+scaled_add,65536,4,4,dispatch,aligned,1.220621,11,12,win,Z3 lane + bounds
+scaled_add,65536,4,4,cached,aligned,1.170722,10,12,win,Z3 lane + bounds
+scaled_add,65536,4,4,rattle_compact,rattle_compact,1.121755,10,12,win,AnTT model + encoding
+scaled_add,65536,4,4,rattle_scheduled,rattle_scheduled,1.142619,9,12,unconfirmed,AnTT model + encoding
+scaled_add,65536,4,4,compact,compact,1.119178,10,12,win,Z3 lane + bounds
+scaled_add,65536,4,4,hybrid,hybrid,1.174577,11,12,win,AnTT model + encoding
+scaled_add,65536,32,48,best_simd,aligned,1.060378,8,12,unconfirmed,Z3 lane + bounds
+scaled_add,65536,32,48,dispatch,aligned,1.089056,8,12,unconfirmed,Z3 lane + bounds
+scaled_add,65536,32,48,cached,aligned,1.096132,9,12,unconfirmed,Z3 lane + bounds
+scaled_add,65536,32,48,rattle_compact,rattle_compact,1.056240,9,12,unconfirmed,AnTT model + encoding
+scaled_add,65536,32,48,rattle_scheduled,rattle_scheduled,1.115611,10,12,win,AnTT model + encoding
+scaled_add,65536,32,48,compact,compact,1.089227,8,12,unconfirmed,Z3 lane + bounds
+scaled_add,65536,32,48,hybrid,hybrid,0.987779,6,12,unconfirmed,AnTT model + encoding
+scaled_add,1048576,0,0,best_simd,hybrid,0.978484,4,12,unconfirmed,AnTT model + encoding
+scaled_add,1048576,0,0,dispatch,reference,0.971044,3,12,fallback,Rust fallback
+scaled_add,1048576,0,0,cached,reference,0.976606,5,12,fallback,Rust fallback
+scaled_add,1048576,0,0,rattle_compact,rattle_compact,1.017060,7,12,unconfirmed,AnTT model + encoding
+scaled_add,1048576,0,0,rattle_scheduled,rattle_scheduled,1.030293,8,12,unconfirmed,AnTT model + encoding
+scaled_add,1048576,0,0,compact,compact,0.993251,5,12,unconfirmed,Z3 lane + bounds
+scaled_add,1048576,0,0,hybrid,hybrid,0.978484,4,12,unconfirmed,AnTT model + encoding
+scaled_add,1048576,0,16,best_simd,aligned,1.044902,11,12,unconfirmed,Z3 lane + bounds
+scaled_add,1048576,0,16,dispatch,reference,1.003967,6,12,fallback,Rust fallback
+scaled_add,1048576,0,16,cached,reference,1.021548,7,12,fallback,Rust fallback
+scaled_add,1048576,0,16,rattle_compact,rattle_compact,0.982045,3,12,unconfirmed,AnTT model + encoding
+scaled_add,1048576,0,16,rattle_scheduled,rattle_scheduled,1.016344,7,12,unconfirmed,AnTT model + encoding
+scaled_add,1048576,0,16,compact,compact,1.013045,9,12,unconfirmed,Z3 lane + bounds
+scaled_add,1048576,0,16,hybrid,hybrid,1.034930,8,12,unconfirmed,AnTT model + encoding
+scaled_add,1048576,4,4,best_simd,rattle_scheduled,0.991070,5,12,unconfirmed,AnTT model + encoding
+scaled_add,1048576,4,4,dispatch,reference,0.920980,0,12,fallback,Rust fallback
+scaled_add,1048576,4,4,cached,reference,1.011131,8,12,fallback,Rust fallback
+scaled_add,1048576,4,4,rattle_compact,rattle_compact,0.971510,2,12,unconfirmed,AnTT model + encoding
+scaled_add,1048576,4,4,rattle_scheduled,rattle_scheduled,0.991070,5,12,unconfirmed,AnTT model + encoding
+scaled_add,1048576,4,4,compact,compact,1.023636,7,12,unconfirmed,Z3 lane + bounds
+scaled_add,1048576,4,4,hybrid,hybrid,0.948223,3,12,unconfirmed,AnTT model + encoding
+scaled_add,1048576,32,48,best_simd,compact,1.009878,9,12,unconfirmed,Z3 lane + bounds
+scaled_add,1048576,32,48,dispatch,reference,1.019158,9,12,fallback,Rust fallback
+scaled_add,1048576,32,48,cached,reference,1.003724,7,12,fallback,Rust fallback
+scaled_add,1048576,32,48,rattle_compact,rattle_compact,0.987482,5,12,unconfirmed,AnTT model + encoding
+scaled_add,1048576,32,48,rattle_scheduled,rattle_scheduled,1.010091,6,12,unconfirmed,AnTT model + encoding
+scaled_add,1048576,32,48,compact,compact,1.009878,9,12,unconfirmed,Z3 lane + bounds
+scaled_add,1048576,32,48,hybrid,hybrid,1.009194,8,12,unconfirmed,AnTT model + encoding
+saturating,1,0,0,best_simd,hybrid,0.967386,6,12,unconfirmed,inline Rust + differential tests
+saturating,1,0,0,dispatch,reference,1.054809,9,12,fallback,Rust fallback
+saturating,1,0,0,cached,reference,0.906776,5,12,fallback,Rust fallback
+saturating,1,0,0,rattle_compact,rattle_compact,0.713592,1,12,unconfirmed,AnTT model + encoding
+saturating,1,0,0,rattle_scheduled,rattle_scheduled,0.753734,1,12,unconfirmed,AnTT model + encoding
+saturating,1,0,0,compact,compact,0.984932,4,12,unconfirmed,Z3 lane + bounds
+saturating,1,0,0,hybrid,hybrid,0.967386,6,12,unconfirmed,inline Rust + differential tests
+saturating,1,0,16,best_simd,compact,0.864082,1,12,unconfirmed,Z3 lane + bounds
+saturating,1,0,16,dispatch,reference,1.088866,9,12,fallback,Rust fallback
+saturating,1,0,16,cached,reference,0.840757,2,12,fallback,Rust fallback
+saturating,1,0,16,rattle_compact,rattle_compact,0.633908,0,12,unconfirmed,AnTT model + encoding
+saturating,1,0,16,rattle_scheduled,rattle_scheduled,0.640913,1,12,unconfirmed,AnTT model + encoding
+saturating,1,0,16,compact,compact,0.864082,1,12,unconfirmed,Z3 lane + bounds
+saturating,1,0,16,hybrid,hybrid,0.951816,5,12,unconfirmed,inline Rust + differential tests
+saturating,1,4,4,best_simd,hybrid,0.970295,5,12,unconfirmed,inline Rust + differential tests
+saturating,1,4,4,dispatch,reference,1.083398,8,12,fallback,Rust fallback
+saturating,1,4,4,cached,reference,0.924442,5,12,fallback,Rust fallback
+saturating,1,4,4,rattle_compact,rattle_compact,0.666577,0,12,unconfirmed,AnTT model + encoding
+saturating,1,4,4,rattle_scheduled,rattle_scheduled,0.664892,0,12,unconfirmed,AnTT model + encoding
+saturating,1,4,4,compact,compact,0.904871,5,12,unconfirmed,Z3 lane + bounds
+saturating,1,4,4,hybrid,hybrid,0.970295,5,12,unconfirmed,inline Rust + differential tests
+saturating,1,32,48,best_simd,hybrid,1.092805,8,12,unconfirmed,inline Rust + differential tests
+saturating,1,32,48,dispatch,reference,1.173305,10,12,fallback,Rust fallback
+saturating,1,32,48,cached,reference,0.967086,4,12,fallback,Rust fallback
+saturating,1,32,48,rattle_compact,rattle_compact,0.777988,0,12,unconfirmed,AnTT model + encoding
+saturating,1,32,48,rattle_scheduled,rattle_scheduled,0.779402,1,12,unconfirmed,AnTT model + encoding
+saturating,1,32,48,compact,compact,0.958881,5,12,unconfirmed,Z3 lane + bounds
+saturating,1,32,48,hybrid,hybrid,1.092805,8,12,unconfirmed,inline Rust + differential tests
+saturating,7,0,0,best_simd,compact,1.432716,11,12,win,Z3 lane + bounds
+saturating,7,0,0,dispatch,reference,0.875307,2,12,fallback,Rust fallback
+saturating,7,0,0,cached,compact,1.408253,11,12,win,Z3 lane + bounds
+saturating,7,0,0,rattle_compact,rattle_compact,1.203637,10,12,win,AnTT model + encoding
+saturating,7,0,0,rattle_scheduled,rattle_scheduled,1.198608,10,12,win,AnTT model + encoding
+saturating,7,0,0,compact,compact,1.432716,11,12,win,Z3 lane + bounds
+saturating,7,0,0,hybrid,hybrid,1.510650,12,12,win,inline Rust + differential tests
+saturating,7,0,16,best_simd,compact,1.405905,12,12,win,Z3 lane + bounds
+saturating,7,0,16,dispatch,reference,0.869538,1,12,fallback,Rust fallback
+saturating,7,0,16,cached,compact,1.422296,12,12,win,Z3 lane + bounds
+saturating,7,0,16,rattle_compact,rattle_compact,1.201917,12,12,win,AnTT model + encoding
+saturating,7,0,16,rattle_scheduled,rattle_scheduled,1.186749,9,12,unconfirmed,AnTT model + encoding
+saturating,7,0,16,compact,compact,1.405905,12,12,win,Z3 lane + bounds
+saturating,7,0,16,hybrid,hybrid,1.551739,12,12,win,inline Rust + differential tests
+saturating,7,4,4,best_simd,compact,1.391615,12,12,win,Z3 lane + bounds
+saturating,7,4,4,dispatch,reference,0.840974,1,12,fallback,Rust fallback
+saturating,7,4,4,cached,compact,1.437733,12,12,win,Z3 lane + bounds
+saturating,7,4,4,rattle_compact,rattle_compact,1.226686,10,12,win,AnTT model + encoding
+saturating,7,4,4,rattle_scheduled,rattle_scheduled,1.255895,12,12,win,AnTT model + encoding
+saturating,7,4,4,compact,compact,1.391615,12,12,win,Z3 lane + bounds
+saturating,7,4,4,hybrid,hybrid,1.588581,12,12,win,inline Rust + differential tests
+saturating,7,32,48,best_simd,hybrid,1.519528,12,12,win,inline Rust + differential tests
+saturating,7,32,48,dispatch,reference,0.853980,0,12,fallback,Rust fallback
+saturating,7,32,48,cached,hybrid,1.575015,12,12,win,inline Rust + differential tests
+saturating,7,32,48,rattle_compact,rattle_compact,1.249354,12,12,win,AnTT model + encoding
+saturating,7,32,48,rattle_scheduled,rattle_scheduled,1.137145,12,12,win,AnTT model + encoding
+saturating,7,32,48,compact,compact,1.428650,12,12,win,Z3 lane + bounds
+saturating,7,32,48,hybrid,hybrid,1.519528,12,12,win,inline Rust + differential tests
+saturating,8,0,0,best_simd,compact,0.930832,2,12,unconfirmed,Z3 lane + bounds
+saturating,8,0,0,dispatch,reference,0.782264,0,12,fallback,Rust fallback
+saturating,8,0,0,cached,reference,1.013384,7,12,fallback,Rust fallback
+saturating,8,0,0,rattle_compact,rattle_compact,0.923213,1,12,unconfirmed,AnTT model + encoding
+saturating,8,0,0,rattle_scheduled,rattle_scheduled,0.923314,4,12,unconfirmed,AnTT model + encoding
+saturating,8,0,0,compact,compact,0.930832,2,12,unconfirmed,Z3 lane + bounds
+saturating,8,0,0,hybrid,hybrid,1.005686,7,12,unconfirmed,inline Rust + differential tests
+saturating,8,0,16,best_simd,compact,0.937665,3,12,unconfirmed,Z3 lane + bounds
+saturating,8,0,16,dispatch,reference,0.841581,0,12,fallback,Rust fallback
+saturating,8,0,16,cached,reference,1.014511,7,12,fallback,Rust fallback
+saturating,8,0,16,rattle_compact,rattle_compact,0.954897,3,12,unconfirmed,AnTT model + encoding
+saturating,8,0,16,rattle_scheduled,rattle_scheduled,0.948721,3,12,unconfirmed,AnTT model + encoding
+saturating,8,0,16,compact,compact,0.937665,3,12,unconfirmed,Z3 lane + bounds
+saturating,8,0,16,hybrid,hybrid,1.014826,8,12,unconfirmed,inline Rust + differential tests
+saturating,8,4,4,best_simd,hybrid,0.988480,6,12,unconfirmed,inline Rust + differential tests
+saturating,8,4,4,dispatch,reference,0.785752,0,12,fallback,Rust fallback
+saturating,8,4,4,cached,reference,0.986491,5,12,fallback,Rust fallback
+saturating,8,4,4,rattle_compact,rattle_compact,0.884798,0,12,unconfirmed,AnTT model + encoding
+saturating,8,4,4,rattle_scheduled,rattle_scheduled,0.939153,1,12,unconfirmed,AnTT model + encoding
+saturating,8,4,4,compact,compact,0.937192,4,12,unconfirmed,Z3 lane + bounds
+saturating,8,4,4,hybrid,hybrid,0.988480,6,12,unconfirmed,inline Rust + differential tests
+saturating,8,32,48,best_simd,unroll4,0.925071,2,12,unconfirmed,Z3 lane + bounds
+saturating,8,32,48,dispatch,reference,0.868653,1,12,fallback,Rust fallback
+saturating,8,32,48,cached,reference,0.985464,4,12,fallback,Rust fallback
+saturating,8,32,48,rattle_compact,rattle_compact,0.999950,6,12,unconfirmed,AnTT model + encoding
+saturating,8,32,48,rattle_scheduled,rattle_scheduled,0.995255,6,12,unconfirmed,AnTT model + encoding
+saturating,8,32,48,compact,compact,0.880150,1,12,unconfirmed,Z3 lane + bounds
+saturating,8,32,48,hybrid,hybrid,1.001012,6,12,unconfirmed,inline Rust + differential tests
+saturating,15,0,0,best_simd,hybrid,1.463725,12,12,win,inline Rust + differential tests
+saturating,15,0,0,dispatch,hybrid,1.543941,11,12,win,inline Rust + differential tests
+saturating,15,0,0,cached,hybrid,1.491447,12,12,win,inline Rust + differential tests
+saturating,15,0,0,rattle_compact,rattle_compact,1.344661,12,12,win,AnTT model + encoding
+saturating,15,0,0,rattle_scheduled,rattle_scheduled,1.324084,12,12,win,AnTT model + encoding
+saturating,15,0,0,compact,compact,1.338108,11,12,win,Z3 lane + bounds
+saturating,15,0,0,hybrid,hybrid,1.463725,12,12,win,inline Rust + differential tests
+saturating,15,0,16,best_simd,hybrid,1.566808,12,12,win,inline Rust + differential tests
+saturating,15,0,16,dispatch,hybrid,1.645940,12,12,win,inline Rust + differential tests
+saturating,15,0,16,cached,hybrid,1.693358,12,12,win,inline Rust + differential tests
+saturating,15,0,16,rattle_compact,rattle_compact,1.299344,12,12,win,AnTT model + encoding
+saturating,15,0,16,rattle_scheduled,rattle_scheduled,1.339499,12,12,win,AnTT model + encoding
+saturating,15,0,16,compact,compact,1.349828,12,12,win,Z3 lane + bounds
+saturating,15,0,16,hybrid,hybrid,1.566808,12,12,win,inline Rust + differential tests
+saturating,15,4,4,best_simd,hybrid,1.603173,12,12,win,inline Rust + differential tests
+saturating,15,4,4,dispatch,hybrid,1.504092,12,12,win,inline Rust + differential tests
+saturating,15,4,4,cached,hybrid,1.655793,12,12,win,inline Rust + differential tests
+saturating,15,4,4,rattle_compact,rattle_compact,1.331162,12,12,win,AnTT model + encoding
+saturating,15,4,4,rattle_scheduled,rattle_scheduled,1.354351,12,12,win,AnTT model + encoding
+saturating,15,4,4,compact,compact,1.358176,12,12,win,Z3 lane + bounds
+saturating,15,4,4,hybrid,hybrid,1.603173,12,12,win,inline Rust + differential tests
+saturating,15,32,48,best_simd,hybrid,1.535180,12,12,win,inline Rust + differential tests
+saturating,15,32,48,dispatch,hybrid,1.531780,11,12,win,inline Rust + differential tests
+saturating,15,32,48,cached,hybrid,1.532595,12,12,win,inline Rust + differential tests
+saturating,15,32,48,rattle_compact,rattle_compact,1.337100,12,12,win,AnTT model + encoding
+saturating,15,32,48,rattle_scheduled,rattle_scheduled,1.333955,12,12,win,AnTT model + encoding
+saturating,15,32,48,compact,compact,1.331177,12,12,win,Z3 lane + bounds
+saturating,15,32,48,hybrid,hybrid,1.535180,12,12,win,inline Rust + differential tests
+saturating,31,0,0,best_simd,hybrid,1.277199,12,12,win,AnTT model + encoding
+saturating,31,0,0,dispatch,reference,0.865398,0,12,fallback,Rust fallback
+saturating,31,0,0,cached,hybrid,1.240784,12,12,win,AnTT model + encoding
+saturating,31,0,0,rattle_compact,rattle_compact,1.151880,12,12,win,AnTT model + encoding
+saturating,31,0,0,rattle_scheduled,rattle_scheduled,1.249035,12,12,win,AnTT model + encoding
+saturating,31,0,0,compact,compact,1.268056,12,12,win,Z3 lane + bounds
+saturating,31,0,0,hybrid,hybrid,1.277199,12,12,win,AnTT model + encoding
+saturating,31,0,16,best_simd,hybrid,1.269471,12,12,win,AnTT model + encoding
+saturating,31,0,16,dispatch,hybrid,1.182762,12,12,win,AnTT model + encoding
+saturating,31,0,16,cached,hybrid,1.305219,11,12,win,AnTT model + encoding
+saturating,31,0,16,rattle_compact,rattle_compact,1.141504,12,12,win,AnTT model + encoding
+saturating,31,0,16,rattle_scheduled,rattle_scheduled,1.298979,12,12,win,AnTT model + encoding
+saturating,31,0,16,compact,compact,1.301649,12,12,win,Z3 lane + bounds
+saturating,31,0,16,hybrid,hybrid,1.269471,12,12,win,AnTT model + encoding
+saturating,31,4,4,best_simd,rattle_scheduled,1.325497,12,12,win,AnTT model + encoding
+saturating,31,4,4,dispatch,reference,0.886565,0,12,fallback,Rust fallback
+saturating,31,4,4,cached,rattle_scheduled,1.340577,11,12,win,AnTT model + encoding
+saturating,31,4,4,rattle_compact,rattle_compact,1.148483,12,12,win,AnTT model + encoding
+saturating,31,4,4,rattle_scheduled,rattle_scheduled,1.325497,12,12,win,AnTT model + encoding
+saturating,31,4,4,compact,compact,1.305218,11,12,win,Z3 lane + bounds
+saturating,31,4,4,hybrid,hybrid,1.229574,12,12,win,AnTT model + encoding
+saturating,31,32,48,best_simd,hybrid,1.266044,12,12,win,AnTT model + encoding
+saturating,31,32,48,dispatch,reference,0.896321,0,12,fallback,Rust fallback
+saturating,31,32,48,cached,hybrid,1.297923,12,12,win,AnTT model + encoding
+saturating,31,32,48,rattle_compact,rattle_compact,1.152994,11,12,win,AnTT model + encoding
+saturating,31,32,48,rattle_scheduled,rattle_scheduled,1.284862,12,12,win,AnTT model + encoding
+saturating,31,32,48,compact,compact,1.305867,12,12,win,Z3 lane + bounds
+saturating,31,32,48,hybrid,hybrid,1.266044,12,12,win,AnTT model + encoding
+saturating,64,0,0,best_simd,hybrid,1.022004,7,12,unconfirmed,AnTT model + encoding
+saturating,64,0,0,dispatch,reference,0.879776,0,12,fallback,Rust fallback
+saturating,64,0,0,cached,reference,1.015746,7,12,fallback,Rust fallback
+saturating,64,0,0,rattle_compact,rattle_compact,0.990970,5,12,unconfirmed,AnTT model + encoding
+saturating,64,0,0,rattle_scheduled,rattle_scheduled,1.027620,7,12,unconfirmed,AnTT model + encoding
+saturating,64,0,0,compact,compact,1.007749,7,12,unconfirmed,Z3 lane + bounds
+saturating,64,0,0,hybrid,hybrid,1.022004,7,12,unconfirmed,AnTT model + encoding
+saturating,64,0,16,best_simd,hybrid,2.266965,12,12,win,AnTT model + encoding
+saturating,64,0,16,dispatch,hybrid,2.011690,12,12,win,AnTT model + encoding
+saturating,64,0,16,cached,hybrid,2.175256,12,12,win,AnTT model + encoding
+saturating,64,0,16,rattle_compact,rattle_compact,2.191293,12,12,win,AnTT model + encoding
+saturating,64,0,16,rattle_scheduled,rattle_scheduled,2.214810,12,12,win,AnTT model + encoding
+saturating,64,0,16,compact,compact,2.125815,12,12,win,Z3 lane + bounds
+saturating,64,0,16,hybrid,hybrid,2.266965,12,12,win,AnTT model + encoding
+saturating,64,4,4,best_simd,rattle_scheduled,2.149985,12,12,win,AnTT model + encoding
+saturating,64,4,4,dispatch,rattle_scheduled,1.992674,12,12,win,AnTT model + encoding
+saturating,64,4,4,cached,rattle_scheduled,2.036746,12,12,win,AnTT model + encoding
+saturating,64,4,4,rattle_compact,rattle_compact,2.099539,12,12,win,AnTT model + encoding
+saturating,64,4,4,rattle_scheduled,rattle_scheduled,2.149985,12,12,win,AnTT model + encoding
+saturating,64,4,4,compact,compact,2.109380,12,12,win,Z3 lane + bounds
+saturating,64,4,4,hybrid,hybrid,2.029934,12,12,win,AnTT model + encoding
+saturating,64,32,48,best_simd,rattle_scheduled,2.219470,12,12,win,AnTT model + encoding
+saturating,64,32,48,dispatch,rattle_scheduled,1.859270,12,12,win,AnTT model + encoding
+saturating,64,32,48,cached,rattle_scheduled,2.059833,12,12,win,AnTT model + encoding
+saturating,64,32,48,rattle_compact,rattle_compact,2.121922,12,12,win,AnTT model + encoding
+saturating,64,32,48,rattle_scheduled,rattle_scheduled,2.219470,12,12,win,AnTT model + encoding
+saturating,64,32,48,compact,compact,2.075427,12,12,win,Z3 lane + bounds
+saturating,64,32,48,hybrid,hybrid,2.019205,12,12,win,AnTT model + encoding
+saturating,257,0,0,best_simd,avx512,0.910049,2,12,unconfirmed,Z3 lane + bounds
+saturating,257,0,0,dispatch,reference,0.972377,5,12,fallback,Rust fallback
+saturating,257,0,0,cached,reference,0.971391,3,12,fallback,Rust fallback
+saturating,257,0,0,rattle_compact,rattle_compact,0.910315,1,12,unconfirmed,AnTT model + encoding
+saturating,257,0,0,rattle_scheduled,rattle_scheduled,0.866030,2,12,unconfirmed,AnTT model + encoding
+saturating,257,0,0,compact,compact,0.883120,1,12,unconfirmed,Z3 lane + bounds
+saturating,257,0,0,hybrid,hybrid,0.838372,1,12,unconfirmed,AnTT model + encoding
+saturating,257,0,16,best_simd,compact,1.008395,6,12,unconfirmed,Z3 lane + bounds
+saturating,257,0,16,dispatch,reference,1.055251,8,12,fallback,Rust fallback
+saturating,257,0,16,cached,reference,0.939516,4,12,fallback,Rust fallback
+saturating,257,0,16,rattle_compact,rattle_compact,0.922801,2,12,unconfirmed,AnTT model + encoding
+saturating,257,0,16,rattle_scheduled,rattle_scheduled,0.977415,5,12,unconfirmed,AnTT model + encoding
+saturating,257,0,16,compact,compact,1.008395,6,12,unconfirmed,Z3 lane + bounds
+saturating,257,0,16,hybrid,hybrid,0.991229,5,12,unconfirmed,AnTT model + encoding
+saturating,257,4,4,best_simd,compact,1.120328,11,12,win,Z3 lane + bounds
+saturating,257,4,4,dispatch,reference,1.006005,7,12,fallback,Rust fallback
+saturating,257,4,4,cached,reference,0.981187,3,12,fallback,Rust fallback
+saturating,257,4,4,rattle_compact,rattle_compact,0.966701,4,12,unconfirmed,AnTT model + encoding
+saturating,257,4,4,rattle_scheduled,rattle_scheduled,0.976502,5,12,unconfirmed,AnTT model + encoding
+saturating,257,4,4,compact,compact,1.120328,11,12,win,Z3 lane + bounds
+saturating,257,4,4,hybrid,hybrid,0.998367,6,12,unconfirmed,AnTT model + encoding
+saturating,257,32,48,best_simd,rattle_compact,1.025152,7,12,unconfirmed,AnTT model + encoding
+saturating,257,32,48,dispatch,reference,1.019695,6,12,fallback,Rust fallback
+saturating,257,32,48,cached,reference,0.973780,5,12,fallback,Rust fallback
+saturating,257,32,48,rattle_compact,rattle_compact,1.025152,7,12,unconfirmed,AnTT model + encoding
+saturating,257,32,48,rattle_scheduled,rattle_scheduled,0.998482,6,12,unconfirmed,AnTT model + encoding
+saturating,257,32,48,compact,compact,1.142057,9,12,unconfirmed,Z3 lane + bounds
+saturating,257,32,48,hybrid,hybrid,0.982821,4,12,unconfirmed,AnTT model + encoding
+saturating,1024,0,0,best_simd,rattle_compact,0.940311,5,12,unconfirmed,AnTT model + encoding
+saturating,1024,0,0,dispatch,reference,1.060823,9,12,fallback,Rust fallback
+saturating,1024,0,0,cached,reference,1.040745,8,12,fallback,Rust fallback
+saturating,1024,0,0,rattle_compact,rattle_compact,0.940311,5,12,unconfirmed,AnTT model + encoding
+saturating,1024,0,0,rattle_scheduled,rattle_scheduled,0.972715,5,12,unconfirmed,AnTT model + encoding
+saturating,1024,0,0,compact,compact,0.950069,3,12,unconfirmed,Z3 lane + bounds
+saturating,1024,0,0,hybrid,hybrid,0.946250,4,12,unconfirmed,AnTT model + encoding
+saturating,1024,0,16,best_simd,unroll4,1.010824,7,12,unconfirmed,Z3 lane + bounds
+saturating,1024,0,16,dispatch,reference,0.989930,6,12,fallback,Rust fallback
+saturating,1024,0,16,cached,reference,0.945659,4,12,fallback,Rust fallback
+saturating,1024,0,16,rattle_compact,rattle_compact,0.844040,0,12,unconfirmed,AnTT model + encoding
+saturating,1024,0,16,rattle_scheduled,rattle_scheduled,0.956329,2,12,unconfirmed,AnTT model + encoding
+saturating,1024,0,16,compact,compact,1.008953,6,12,unconfirmed,Z3 lane + bounds
+saturating,1024,0,16,hybrid,hybrid,0.915714,1,12,unconfirmed,AnTT model + encoding
+saturating,1024,4,4,best_simd,aligned,1.202378,10,12,win,Z3 lane + bounds
+saturating,1024,4,4,dispatch,reference,1.037790,8,12,fallback,Rust fallback
+saturating,1024,4,4,cached,reference,1.023984,8,12,fallback,Rust fallback
+saturating,1024,4,4,rattle_compact,rattle_compact,0.876043,2,12,unconfirmed,AnTT model + encoding
+saturating,1024,4,4,rattle_scheduled,rattle_scheduled,0.977031,5,12,unconfirmed,AnTT model + encoding
+saturating,1024,4,4,compact,compact,1.044503,9,12,unconfirmed,Z3 lane + bounds
+saturating,1024,4,4,hybrid,hybrid,0.961787,2,12,unconfirmed,AnTT model + encoding
+saturating,1024,32,48,best_simd,aligned,1.057341,8,12,unconfirmed,Z3 lane + bounds
+saturating,1024,32,48,dispatch,reference,1.046529,7,12,fallback,Rust fallback
+saturating,1024,32,48,cached,reference,0.947700,4,12,fallback,Rust fallback
+saturating,1024,32,48,rattle_compact,rattle_compact,0.889228,1,12,unconfirmed,AnTT model + encoding
+saturating,1024,32,48,rattle_scheduled,rattle_scheduled,0.887246,1,12,unconfirmed,AnTT model + encoding
+saturating,1024,32,48,compact,compact,1.044157,9,12,unconfirmed,Z3 lane + bounds
+saturating,1024,32,48,hybrid,hybrid,0.886194,1,12,unconfirmed,AnTT model + encoding
+saturating,8192,0,0,best_simd,aligned,1.009703,7,12,unconfirmed,Z3 lane + bounds
+saturating,8192,0,0,dispatch,reference,1.053675,9,12,fallback,Rust fallback
+saturating,8192,0,0,cached,reference,0.969297,6,12,fallback,Rust fallback
+saturating,8192,0,0,rattle_compact,rattle_compact,0.992349,5,12,unconfirmed,AnTT model + encoding
+saturating,8192,0,0,rattle_scheduled,rattle_scheduled,0.989162,5,12,unconfirmed,AnTT model + encoding
+saturating,8192,0,0,compact,compact,0.959709,4,12,unconfirmed,Z3 lane + bounds
+saturating,8192,0,0,hybrid,hybrid,0.994381,5,12,unconfirmed,AnTT model + encoding
+saturating,8192,0,16,best_simd,avx2,1.026205,8,12,unconfirmed,Z3 lane + bounds
+saturating,8192,0,16,dispatch,reference,1.003793,6,12,fallback,Rust fallback
+saturating,8192,0,16,cached,reference,1.020619,8,12,fallback,Rust fallback
+saturating,8192,0,16,rattle_compact,rattle_compact,1.015690,8,12,unconfirmed,AnTT model + encoding
+saturating,8192,0,16,rattle_scheduled,rattle_scheduled,0.921837,4,12,unconfirmed,AnTT model + encoding
+saturating,8192,0,16,compact,compact,1.036022,7,12,unconfirmed,Z3 lane + bounds
+saturating,8192,0,16,hybrid,hybrid,0.929881,4,12,unconfirmed,AnTT model + encoding
+saturating,8192,4,4,best_simd,aligned,1.172863,11,12,win,Z3 lane + bounds
+saturating,8192,4,4,dispatch,aligned,1.174852,11,12,win,Z3 lane + bounds
+saturating,8192,4,4,cached,aligned,1.194216,11,12,win,Z3 lane + bounds
+saturating,8192,4,4,rattle_compact,rattle_compact,0.958396,5,12,unconfirmed,AnTT model + encoding
+saturating,8192,4,4,rattle_scheduled,rattle_scheduled,1.081064,8,12,unconfirmed,AnTT model + encoding
+saturating,8192,4,4,compact,compact,0.970842,3,12,unconfirmed,Z3 lane + bounds
+saturating,8192,4,4,hybrid,hybrid,0.999925,6,12,unconfirmed,AnTT model + encoding
+saturating,8192,32,48,best_simd,compact,0.965271,2,12,unconfirmed,Z3 lane + bounds
+saturating,8192,32,48,dispatch,reference,1.016411,9,12,fallback,Rust fallback
+saturating,8192,32,48,cached,reference,1.015030,8,12,fallback,Rust fallback
+saturating,8192,32,48,rattle_compact,rattle_compact,1.036028,8,12,unconfirmed,AnTT model + encoding
+saturating,8192,32,48,rattle_scheduled,rattle_scheduled,0.963453,1,12,unconfirmed,AnTT model + encoding
+saturating,8192,32,48,compact,compact,0.965271,2,12,unconfirmed,Z3 lane + bounds
+saturating,8192,32,48,hybrid,hybrid,0.962632,4,12,unconfirmed,AnTT model + encoding
+saturating,65536,0,0,best_simd,avx2,0.988101,5,12,unconfirmed,Z3 lane + bounds
+saturating,65536,0,0,dispatch,reference,1.014516,7,12,fallback,Rust fallback
+saturating,65536,0,0,cached,reference,0.988648,5,12,fallback,Rust fallback
+saturating,65536,0,0,rattle_compact,rattle_compact,0.963043,5,12,unconfirmed,AnTT model + encoding
+saturating,65536,0,0,rattle_scheduled,rattle_scheduled,0.871097,4,12,unconfirmed,AnTT model + encoding
+saturating,65536,0,0,compact,compact,1.046734,9,12,unconfirmed,Z3 lane + bounds
+saturating,65536,0,0,hybrid,hybrid,1.010959,6,12,unconfirmed,AnTT model + encoding
+saturating,65536,0,16,best_simd,compact,0.972877,6,12,unconfirmed,Z3 lane + bounds
+saturating,65536,0,16,dispatch,reference,0.938112,2,12,fallback,Rust fallback
+saturating,65536,0,16,cached,reference,0.977158,5,12,fallback,Rust fallback
+saturating,65536,0,16,rattle_compact,rattle_compact,0.940996,3,12,unconfirmed,AnTT model + encoding
+saturating,65536,0,16,rattle_scheduled,rattle_scheduled,0.985427,5,12,unconfirmed,AnTT model + encoding
+saturating,65536,0,16,compact,compact,0.972877,6,12,unconfirmed,Z3 lane + bounds
+saturating,65536,0,16,hybrid,hybrid,1.066162,7,12,unconfirmed,AnTT model + encoding
+saturating,65536,4,4,best_simd,aligned,1.142331,11,12,win,Z3 lane + bounds
+saturating,65536,4,4,dispatch,aligned,1.179867,9,12,unconfirmed,Z3 lane + bounds
+saturating,65536,4,4,cached,aligned,1.074711,9,12,unconfirmed,Z3 lane + bounds
+saturating,65536,4,4,rattle_compact,rattle_compact,1.021694,7,12,unconfirmed,AnTT model + encoding
+saturating,65536,4,4,rattle_scheduled,rattle_scheduled,1.056112,8,12,unconfirmed,AnTT model + encoding
+saturating,65536,4,4,compact,compact,1.008588,7,12,unconfirmed,Z3 lane + bounds
+saturating,65536,4,4,hybrid,hybrid,0.950294,5,12,unconfirmed,AnTT model + encoding
+saturating,65536,32,48,best_simd,avx2,0.985392,1,12,unconfirmed,Z3 lane + bounds
+saturating,65536,32,48,dispatch,reference,1.022051,7,12,fallback,Rust fallback
+saturating,65536,32,48,cached,reference,1.037787,8,12,fallback,Rust fallback
+saturating,65536,32,48,rattle_compact,rattle_compact,0.979140,5,12,unconfirmed,AnTT model + encoding
+saturating,65536,32,48,rattle_scheduled,rattle_scheduled,0.908209,1,12,unconfirmed,AnTT model + encoding
+saturating,65536,32,48,compact,compact,0.973213,3,12,unconfirmed,Z3 lane + bounds
+saturating,65536,32,48,hybrid,hybrid,0.960629,5,12,unconfirmed,AnTT model + encoding
+saturating,1048576,0,0,best_simd,compact,1.016127,8,12,unconfirmed,Z3 lane + bounds
+saturating,1048576,0,0,dispatch,reference,1.028495,8,12,fallback,Rust fallback
+saturating,1048576,0,0,cached,reference,0.970957,3,12,fallback,Rust fallback
+saturating,1048576,0,0,rattle_compact,rattle_compact,1.129227,9,12,unconfirmed,AnTT model + encoding
+saturating,1048576,0,0,rattle_scheduled,rattle_scheduled,1.057671,8,12,unconfirmed,AnTT model + encoding
+saturating,1048576,0,0,compact,compact,1.016127,8,12,unconfirmed,Z3 lane + bounds
+saturating,1048576,0,0,hybrid,hybrid,1.060122,9,12,unconfirmed,AnTT model + encoding
+saturating,1048576,0,16,best_simd,hybrid,1.033856,7,12,unconfirmed,AnTT model + encoding
+saturating,1048576,0,16,dispatch,reference,1.036532,8,12,fallback,Rust fallback
+saturating,1048576,0,16,cached,reference,1.042977,7,12,fallback,Rust fallback
+saturating,1048576,0,16,rattle_compact,rattle_compact,0.909937,2,12,unconfirmed,AnTT model + encoding
+saturating,1048576,0,16,rattle_scheduled,rattle_scheduled,0.942625,3,12,unconfirmed,AnTT model + encoding
+saturating,1048576,0,16,compact,compact,0.928632,4,12,unconfirmed,Z3 lane + bounds
+saturating,1048576,0,16,hybrid,hybrid,1.033856,7,12,unconfirmed,AnTT model + encoding
+saturating,1048576,4,4,best_simd,avx2,0.994563,4,12,unconfirmed,Z3 lane + bounds
+saturating,1048576,4,4,dispatch,reference,0.890936,4,12,fallback,Rust fallback
+saturating,1048576,4,4,cached,reference,1.182052,9,12,fallback,Rust fallback
+saturating,1048576,4,4,rattle_compact,rattle_compact,0.951126,3,12,unconfirmed,AnTT model + encoding
+saturating,1048576,4,4,rattle_scheduled,rattle_scheduled,1.008904,6,12,unconfirmed,AnTT model + encoding
+saturating,1048576,4,4,compact,compact,0.942006,2,12,unconfirmed,Z3 lane + bounds
+saturating,1048576,4,4,hybrid,hybrid,1.080457,8,12,unconfirmed,AnTT model + encoding
+saturating,1048576,32,48,best_simd,aligned,1.102382,8,12,unconfirmed,Z3 lane + bounds
+saturating,1048576,32,48,dispatch,reference,1.004473,7,12,fallback,Rust fallback
+saturating,1048576,32,48,cached,reference,0.962463,5,12,fallback,Rust fallback
+saturating,1048576,32,48,rattle_compact,rattle_compact,0.973085,5,12,unconfirmed,AnTT model + encoding
+saturating,1048576,32,48,rattle_scheduled,rattle_scheduled,0.938701,2,12,unconfirmed,AnTT model + encoding
+saturating,1048576,32,48,compact,compact,0.962331,4,12,unconfirmed,Z3 lane + bounds
+saturating,1048576,32,48,hybrid,hybrid,0.999986,6,12,unconfirmed,AnTT model + encoding
+distance,1,0,0,best_simd,unroll4,0.970117,5,12,unconfirmed,Z3 lane + bounds
+distance,1,0,0,dispatch,reference,1.089067,7,12,fallback,Rust fallback
+distance,1,0,0,cached,reference,0.991683,6,12,fallback,Rust fallback
+distance,1,0,0,rattle_compact,rattle_compact,0.886633,4,12,unconfirmed,AnTT model + encoding
+distance,1,0,0,rattle_scheduled,rattle_scheduled,0.739720,0,12,unconfirmed,AnTT model + encoding
+distance,1,0,0,compact,compact,0.975284,5,12,unconfirmed,Z3 lane + bounds
+distance,1,0,0,hybrid,hybrid,1.136934,7,12,unconfirmed,inline Rust + differential tests
+distance,1,0,16,best_simd,rattle_compact,0.833502,2,12,unconfirmed,AnTT model + encoding
+distance,1,0,16,dispatch,reference,1.218391,9,12,fallback,Rust fallback
+distance,1,0,16,cached,reference,1.125778,7,12,fallback,Rust fallback
+distance,1,0,16,rattle_compact,rattle_compact,0.833502,2,12,unconfirmed,AnTT model + encoding
+distance,1,0,16,rattle_scheduled,rattle_scheduled,0.779336,0,12,unconfirmed,AnTT model + encoding
+distance,1,0,16,compact,compact,0.961640,5,12,unconfirmed,Z3 lane + bounds
+distance,1,0,16,hybrid,hybrid,1.076173,7,12,unconfirmed,inline Rust + differential tests
+distance,1,4,4,best_simd,compact,1.096891,8,12,unconfirmed,Z3 lane + bounds
+distance,1,4,4,dispatch,reference,1.053179,9,12,fallback,Rust fallback
+distance,1,4,4,cached,reference,1.036764,7,12,fallback,Rust fallback
+distance,1,4,4,rattle_compact,rattle_compact,0.902251,3,12,unconfirmed,AnTT model + encoding
+distance,1,4,4,rattle_scheduled,rattle_scheduled,0.755855,0,12,unconfirmed,AnTT model + encoding
+distance,1,4,4,compact,compact,1.096891,8,12,unconfirmed,Z3 lane + bounds
+distance,1,4,4,hybrid,hybrid,1.197599,9,12,unconfirmed,inline Rust + differential tests
+distance,1,32,48,best_simd,aligned,0.871673,1,12,unconfirmed,Z3 lane + bounds
+distance,1,32,48,dispatch,reference,1.136164,9,12,fallback,Rust fallback
+distance,1,32,48,cached,reference,1.171244,8,12,fallback,Rust fallback
+distance,1,32,48,rattle_compact,rattle_compact,0.899940,3,12,unconfirmed,AnTT model + encoding
+distance,1,32,48,rattle_scheduled,rattle_scheduled,0.779998,1,12,unconfirmed,AnTT model + encoding
+distance,1,32,48,compact,compact,0.932179,5,12,unconfirmed,Z3 lane + bounds
+distance,1,32,48,hybrid,hybrid,1.169638,7,12,unconfirmed,inline Rust + differential tests
+distance,7,0,0,best_simd,hybrid,1.850487,11,12,win,inline Rust + differential tests
+distance,7,0,0,dispatch,hybrid,1.757060,12,12,win,inline Rust + differential tests
+distance,7,0,0,cached,hybrid,1.952458,12,12,win,inline Rust + differential tests
+distance,7,0,0,rattle_compact,rattle_compact,1.410150,11,12,win,AnTT model + encoding
+distance,7,0,0,rattle_scheduled,rattle_scheduled,1.492043,10,12,win,AnTT model + encoding
+distance,7,0,0,compact,compact,1.755508,11,12,win,Z3 lane + bounds
+distance,7,0,0,hybrid,hybrid,1.850487,11,12,win,inline Rust + differential tests
+distance,7,0,16,best_simd,compact,1.915960,11,12,win,Z3 lane + bounds
+distance,7,0,16,dispatch,compact,1.337131,10,12,win,Z3 lane + bounds
+distance,7,0,16,cached,compact,1.961709,11,12,win,Z3 lane + bounds
+distance,7,0,16,rattle_compact,rattle_compact,1.511303,10,12,win,AnTT model + encoding
+distance,7,0,16,rattle_scheduled,rattle_scheduled,1.321892,10,12,win,AnTT model + encoding
+distance,7,0,16,compact,compact,1.915960,11,12,win,Z3 lane + bounds
+distance,7,0,16,hybrid,hybrid,2.122477,12,12,win,inline Rust + differential tests
+distance,7,4,4,best_simd,compact,1.719774,11,12,win,Z3 lane + bounds
+distance,7,4,4,dispatch,reference,0.833569,3,12,fallback,Rust fallback
+distance,7,4,4,cached,compact,1.824325,12,12,win,Z3 lane + bounds
+distance,7,4,4,rattle_compact,rattle_compact,1.400028,12,12,win,AnTT model + encoding
+distance,7,4,4,rattle_scheduled,rattle_scheduled,1.219397,10,12,win,AnTT model + encoding
+distance,7,4,4,compact,compact,1.719774,11,12,win,Z3 lane + bounds
+distance,7,4,4,hybrid,hybrid,1.882004,11,12,win,inline Rust + differential tests
+distance,7,32,48,best_simd,hybrid,1.862496,12,12,win,inline Rust + differential tests
+distance,7,32,48,dispatch,hybrid,1.821619,12,12,win,inline Rust + differential tests
+distance,7,32,48,cached,hybrid,1.814973,12,12,win,inline Rust + differential tests
+distance,7,32,48,rattle_compact,rattle_compact,1.484896,11,12,win,AnTT model + encoding
+distance,7,32,48,rattle_scheduled,rattle_scheduled,1.304343,11,12,win,AnTT model + encoding
+distance,7,32,48,compact,compact,1.844022,12,12,win,Z3 lane + bounds
+distance,7,32,48,hybrid,hybrid,1.862496,12,12,win,inline Rust + differential tests
+distance,8,0,0,best_simd,unroll4,1.067059,8,12,unconfirmed,Z3 lane + bounds
+distance,8,0,0,dispatch,reference,0.958944,5,12,fallback,Rust fallback
+distance,8,0,0,cached,reference,1.070115,9,12,fallback,Rust fallback
+distance,8,0,0,rattle_compact,rattle_compact,1.032582,8,12,unconfirmed,AnTT model + encoding
+distance,8,0,0,rattle_scheduled,rattle_scheduled,0.995820,6,12,unconfirmed,AnTT model + encoding
+distance,8,0,0,compact,compact,1.012759,6,12,unconfirmed,Z3 lane + bounds
+distance,8,0,0,hybrid,hybrid,0.975221,6,12,unconfirmed,inline Rust + differential tests
+distance,8,0,16,best_simd,avx2,0.958763,4,12,unconfirmed,Z3 lane + bounds
+distance,8,0,16,dispatch,reference,1.036358,8,12,fallback,Rust fallback
+distance,8,0,16,cached,reference,1.046154,7,12,fallback,Rust fallback
+distance,8,0,16,rattle_compact,rattle_compact,1.017432,6,12,unconfirmed,AnTT model + encoding
+distance,8,0,16,rattle_scheduled,rattle_scheduled,1.001718,7,12,unconfirmed,AnTT model + encoding
+distance,8,0,16,compact,compact,1.029744,6,12,unconfirmed,Z3 lane + bounds
+distance,8,0,16,hybrid,hybrid,1.048173,7,12,unconfirmed,inline Rust + differential tests
+distance,8,4,4,best_simd,unroll4,1.014292,6,12,unconfirmed,Z3 lane + bounds
+distance,8,4,4,dispatch,reference,1.029941,7,12,fallback,Rust fallback
+distance,8,4,4,cached,reference,0.919966,5,12,fallback,Rust fallback
+distance,8,4,4,rattle_compact,rattle_compact,1.049911,8,12,unconfirmed,AnTT model + encoding
+distance,8,4,4,rattle_scheduled,rattle_scheduled,1.033739,7,12,unconfirmed,AnTT model + encoding
+distance,8,4,4,compact,compact,1.004265,6,12,unconfirmed,Z3 lane + bounds
+distance,8,4,4,hybrid,hybrid,1.016090,7,12,unconfirmed,inline Rust + differential tests
+distance,8,32,48,best_simd,rattle_scheduled,1.011384,7,12,unconfirmed,AnTT model + encoding
+distance,8,32,48,dispatch,reference,0.976416,4,12,fallback,Rust fallback
+distance,8,32,48,cached,reference,0.985874,5,12,fallback,Rust fallback
+distance,8,32,48,rattle_compact,rattle_compact,1.023745,8,12,unconfirmed,AnTT model + encoding
+distance,8,32,48,rattle_scheduled,rattle_scheduled,1.011384,7,12,unconfirmed,AnTT model + encoding
+distance,8,32,48,compact,compact,1.046406,8,12,unconfirmed,Z3 lane + bounds
+distance,8,32,48,hybrid,hybrid,1.010042,6,12,unconfirmed,inline Rust + differential tests
+distance,15,0,0,best_simd,hybrid,1.989590,12,12,win,inline Rust + differential tests
+distance,15,0,0,dispatch,compact,1.267523,9,12,unconfirmed,Z3 lane + bounds
+distance,15,0,0,cached,compact,1.519983,12,12,win,Z3 lane + bounds
+distance,15,0,0,rattle_compact,rattle_compact,1.512919,12,12,win,AnTT model + encoding
+distance,15,0,0,rattle_scheduled,rattle_scheduled,1.466537,12,12,win,AnTT model + encoding
+distance,15,0,0,compact,compact,1.529835,12,12,win,Z3 lane + bounds
+distance,15,0,0,hybrid,hybrid,1.989590,12,12,win,inline Rust + differential tests
+distance,15,0,16,best_simd,hybrid,1.916065,12,12,win,inline Rust + differential tests
+distance,15,0,16,dispatch,hybrid,2.051352,11,12,win,inline Rust + differential tests
+distance,15,0,16,cached,hybrid,1.860788,11,12,win,inline Rust + differential tests
+distance,15,0,16,rattle_compact,rattle_compact,1.457871,12,12,win,AnTT model + encoding
+distance,15,0,16,rattle_scheduled,rattle_scheduled,1.418412,11,12,win,AnTT model + encoding
+distance,15,0,16,compact,compact,1.642303,9,12,unconfirmed,Z3 lane + bounds
+distance,15,0,16,hybrid,hybrid,1.916065,12,12,win,inline Rust + differential tests
+distance,15,4,4,best_simd,hybrid,1.926290,12,12,win,inline Rust + differential tests
+distance,15,4,4,dispatch,hybrid,2.134086,12,12,win,inline Rust + differential tests
+distance,15,4,4,cached,hybrid,1.853288,11,12,win,inline Rust + differential tests
+distance,15,4,4,rattle_compact,rattle_compact,1.402428,11,12,win,AnTT model + encoding
+distance,15,4,4,rattle_scheduled,rattle_scheduled,1.590457,12,12,win,AnTT model + encoding
+distance,15,4,4,compact,compact,1.423820,12,12,win,Z3 lane + bounds
+distance,15,4,4,hybrid,hybrid,1.926290,12,12,win,inline Rust + differential tests
+distance,15,32,48,best_simd,hybrid,1.825239,12,12,win,inline Rust + differential tests
+distance,15,32,48,dispatch,hybrid,1.856601,12,12,win,inline Rust + differential tests
+distance,15,32,48,cached,hybrid,1.823541,12,12,win,inline Rust + differential tests
+distance,15,32,48,rattle_compact,rattle_compact,1.420752,11,12,win,AnTT model + encoding
+distance,15,32,48,rattle_scheduled,rattle_scheduled,1.309702,12,12,win,AnTT model + encoding
+distance,15,32,48,compact,compact,1.549638,12,12,win,Z3 lane + bounds
+distance,15,32,48,hybrid,hybrid,1.825239,12,12,win,inline Rust + differential tests
+distance,31,0,0,best_simd,compact,1.432065,11,12,win,Z3 lane + bounds
+distance,31,0,0,dispatch,compact,1.221545,12,12,win,Z3 lane + bounds
+distance,31,0,0,cached,compact,1.465237,12,12,win,Z3 lane + bounds
+distance,31,0,0,rattle_compact,rattle_compact,1.323124,10,12,win,AnTT model + encoding
+distance,31,0,0,rattle_scheduled,rattle_scheduled,1.297334,12,12,win,AnTT model + encoding
+distance,31,0,0,compact,compact,1.432065,11,12,win,Z3 lane + bounds
+distance,31,0,0,hybrid,hybrid,1.349551,12,12,win,AnTT model + encoding
+distance,31,0,16,best_simd,compact,1.331819,11,12,win,Z3 lane + bounds
+distance,31,0,16,dispatch,reference,0.858830,1,12,fallback,Rust fallback
+distance,31,0,16,cached,reference,0.997210,6,12,fallback,Rust fallback
+distance,31,0,16,rattle_compact,rattle_compact,1.153601,10,12,win,AnTT model + encoding
+distance,31,0,16,rattle_scheduled,rattle_scheduled,1.382973,11,12,win,AnTT model + encoding
+distance,31,0,16,compact,compact,1.331819,11,12,win,Z3 lane + bounds
+distance,31,0,16,hybrid,hybrid,1.347967,12,12,win,AnTT model + encoding
+distance,31,4,4,best_simd,compact,1.381222,12,12,win,Z3 lane + bounds
+distance,31,4,4,dispatch,compact,1.145005,11,12,win,Z3 lane + bounds
+distance,31,4,4,cached,compact,1.581104,12,12,win,Z3 lane + bounds
+distance,31,4,4,rattle_compact,rattle_compact,1.395547,12,12,win,AnTT model + encoding
+distance,31,4,4,rattle_scheduled,rattle_scheduled,1.349046,9,12,unconfirmed,AnTT model + encoding
+distance,31,4,4,compact,compact,1.381222,12,12,win,Z3 lane + bounds
+distance,31,4,4,hybrid,hybrid,1.322766,12,12,win,AnTT model + encoding
+distance,31,32,48,best_simd,compact,1.485834,12,12,win,Z3 lane + bounds
+distance,31,32,48,dispatch,compact,1.358779,11,12,win,Z3 lane + bounds
+distance,31,32,48,cached,compact,1.425598,12,12,win,Z3 lane + bounds
+distance,31,32,48,rattle_compact,rattle_compact,1.351613,12,12,win,AnTT model + encoding
+distance,31,32,48,rattle_scheduled,rattle_scheduled,1.320245,11,12,win,AnTT model + encoding
+distance,31,32,48,compact,compact,1.485834,12,12,win,Z3 lane + bounds
+distance,31,32,48,hybrid,hybrid,1.343223,12,12,win,AnTT model + encoding
+distance,64,0,0,best_simd,unroll4,0.963117,6,12,unconfirmed,Z3 lane + bounds
+distance,64,0,0,dispatch,reference,1.029437,7,12,fallback,Rust fallback
+distance,64,0,0,cached,reference,0.965490,4,12,fallback,Rust fallback
+distance,64,0,0,rattle_compact,rattle_compact,1.138638,9,12,unconfirmed,AnTT model + encoding
+distance,64,0,0,rattle_scheduled,rattle_scheduled,1.157356,12,12,win,AnTT model + encoding
+distance,64,0,0,compact,compact,1.062681,10,12,unconfirmed,Z3 lane + bounds
+distance,64,0,0,hybrid,hybrid,1.299387,11,12,win,AnTT model + encoding
+distance,64,0,16,best_simd,hybrid,2.172495,12,12,win,AnTT model + encoding
+distance,64,0,16,dispatch,hybrid,2.259354,12,12,win,AnTT model + encoding
+distance,64,0,16,cached,hybrid,2.274983,12,12,win,AnTT model + encoding
+distance,64,0,16,rattle_compact,rattle_compact,2.416830,12,12,win,AnTT model + encoding
+distance,64,0,16,rattle_scheduled,rattle_scheduled,2.281606,12,12,win,AnTT model + encoding
+distance,64,0,16,compact,compact,2.360950,12,12,win,Z3 lane + bounds
+distance,64,0,16,hybrid,hybrid,2.172495,12,12,win,AnTT model + encoding
+distance,64,4,4,best_simd,rattle_scheduled,2.066060,12,12,win,AnTT model + encoding
+distance,64,4,4,dispatch,rattle_scheduled,2.145134,12,12,win,AnTT model + encoding
+distance,64,4,4,cached,rattle_scheduled,2.299321,12,12,win,AnTT model + encoding
+distance,64,4,4,rattle_compact,rattle_compact,2.237346,12,12,win,AnTT model + encoding
+distance,64,4,4,rattle_scheduled,rattle_scheduled,2.066060,12,12,win,AnTT model + encoding
+distance,64,4,4,compact,compact,2.051753,12,12,win,Z3 lane + bounds
+distance,64,4,4,hybrid,hybrid,2.025495,12,12,win,AnTT model + encoding
+distance,64,32,48,best_simd,rattle_compact,2.045117,12,12,win,AnTT model + encoding
+distance,64,32,48,dispatch,rattle_compact,1.946103,12,12,win,AnTT model + encoding
+distance,64,32,48,cached,rattle_compact,2.209280,11,12,win,AnTT model + encoding
+distance,64,32,48,rattle_compact,rattle_compact,2.045117,12,12,win,AnTT model + encoding
+distance,64,32,48,rattle_scheduled,rattle_scheduled,2.128674,10,12,win,AnTT model + encoding
+distance,64,32,48,compact,compact,2.297781,12,12,win,Z3 lane + bounds
+distance,64,32,48,hybrid,hybrid,2.183044,12,12,win,AnTT model + encoding
+distance,257,0,0,best_simd,compact,0.884310,3,12,unconfirmed,Z3 lane + bounds
+distance,257,0,0,dispatch,reference,1.029647,8,12,fallback,Rust fallback
+distance,257,0,0,cached,reference,1.004670,7,12,fallback,Rust fallback
+distance,257,0,0,rattle_compact,rattle_compact,0.849616,2,12,unconfirmed,AnTT model + encoding
+distance,257,0,0,rattle_scheduled,rattle_scheduled,0.870739,1,12,unconfirmed,AnTT model + encoding
+distance,257,0,0,compact,compact,0.884310,3,12,unconfirmed,Z3 lane + bounds
+distance,257,0,0,hybrid,hybrid,0.804596,1,12,unconfirmed,AnTT model + encoding
+distance,257,0,16,best_simd,unroll4,1.089046,7,12,unconfirmed,Z3 lane + bounds
+distance,257,0,16,dispatch,reference,1.028267,7,12,fallback,Rust fallback
+distance,257,0,16,cached,unroll4,1.107569,9,12,unconfirmed,Z3 lane + bounds
+distance,257,0,16,rattle_compact,rattle_compact,1.076831,10,12,unconfirmed,AnTT model + encoding
+distance,257,0,16,rattle_scheduled,rattle_scheduled,1.031760,8,12,unconfirmed,AnTT model + encoding
+distance,257,0,16,compact,compact,1.138006,10,12,win,Z3 lane + bounds
+distance,257,0,16,hybrid,hybrid,1.123297,9,12,unconfirmed,AnTT model + encoding
+distance,257,4,4,best_simd,compact,1.237339,11,12,win,Z3 lane + bounds
+distance,257,4,4,dispatch,reference,0.961646,5,12,fallback,Rust fallback
+distance,257,4,4,cached,compact,1.208505,11,12,win,Z3 lane + bounds
+distance,257,4,4,rattle_compact,rattle_compact,1.038524,8,12,unconfirmed,AnTT model + encoding
+distance,257,4,4,rattle_scheduled,rattle_scheduled,1.058567,9,12,unconfirmed,AnTT model + encoding
+distance,257,4,4,compact,compact,1.237339,11,12,win,Z3 lane + bounds
+distance,257,4,4,hybrid,hybrid,1.059343,10,12,unconfirmed,AnTT model + encoding
+distance,257,32,48,best_simd,compact,1.067287,8,12,unconfirmed,Z3 lane + bounds
+distance,257,32,48,dispatch,reference,1.017058,6,12,fallback,Rust fallback
+distance,257,32,48,cached,reference,1.035107,7,12,fallback,Rust fallback
+distance,257,32,48,rattle_compact,rattle_compact,0.874582,2,12,unconfirmed,AnTT model + encoding
+distance,257,32,48,rattle_scheduled,rattle_scheduled,0.985152,5,12,unconfirmed,AnTT model + encoding
+distance,257,32,48,compact,compact,1.067287,8,12,unconfirmed,Z3 lane + bounds
+distance,257,32,48,hybrid,hybrid,0.995558,5,12,unconfirmed,AnTT model + encoding
+distance,1024,0,0,best_simd,avx512,1.106456,8,12,unconfirmed,Z3 lane + bounds
+distance,1024,0,0,dispatch,reference,0.962362,4,12,fallback,Rust fallback
+distance,1024,0,0,cached,reference,1.011192,7,12,fallback,Rust fallback
+distance,1024,0,0,rattle_compact,rattle_compact,0.970608,5,12,unconfirmed,AnTT model + encoding
+distance,1024,0,0,rattle_scheduled,rattle_scheduled,0.943069,2,12,unconfirmed,AnTT model + encoding
+distance,1024,0,0,compact,compact,0.938586,5,12,unconfirmed,Z3 lane + bounds
+distance,1024,0,0,hybrid,hybrid,0.955313,4,12,unconfirmed,AnTT model + encoding
+distance,1024,0,16,best_simd,avx2,1.035945,8,12,unconfirmed,Z3 lane + bounds
+distance,1024,0,16,dispatch,reference,1.061212,7,12,fallback,Rust fallback
+distance,1024,0,16,cached,reference,0.999662,6,12,fallback,Rust fallback
+distance,1024,0,16,rattle_compact,rattle_compact,0.920171,3,12,unconfirmed,AnTT model + encoding
+distance,1024,0,16,rattle_scheduled,rattle_scheduled,0.979128,6,12,unconfirmed,AnTT model + encoding
+distance,1024,0,16,compact,compact,1.030765,6,12,unconfirmed,Z3 lane + bounds
+distance,1024,0,16,hybrid,hybrid,0.929943,4,12,unconfirmed,AnTT model + encoding
+distance,1024,4,4,best_simd,aligned,1.286384,11,12,win,Z3 lane + bounds
+distance,1024,4,4,dispatch,reference,0.936045,5,12,fallback,Rust fallback
+distance,1024,4,4,cached,reference,0.902385,2,12,fallback,Rust fallback
+distance,1024,4,4,rattle_compact,rattle_compact,1.018155,7,12,unconfirmed,AnTT model + encoding
+distance,1024,4,4,rattle_scheduled,rattle_scheduled,0.984286,5,12,unconfirmed,AnTT model + encoding
+distance,1024,4,4,compact,compact,1.135590,8,12,unconfirmed,Z3 lane + bounds
+distance,1024,4,4,hybrid,hybrid,0.981119,4,12,unconfirmed,AnTT model + encoding
+distance,1024,32,48,best_simd,aligned,1.053257,7,12,unconfirmed,Z3 lane + bounds
+distance,1024,32,48,dispatch,reference,0.994570,5,12,fallback,Rust fallback
+distance,1024,32,48,cached,reference,1.052928,8,12,fallback,Rust fallback
+distance,1024,32,48,rattle_compact,rattle_compact,0.887217,1,12,unconfirmed,AnTT model + encoding
+distance,1024,32,48,rattle_scheduled,rattle_scheduled,1.010344,7,12,unconfirmed,AnTT model + encoding
+distance,1024,32,48,compact,compact,0.942727,5,12,unconfirmed,Z3 lane + bounds
+distance,1024,32,48,hybrid,hybrid,0.962514,5,12,unconfirmed,AnTT model + encoding
+distance,8192,0,0,best_simd,rattle_compact,0.968113,5,12,unconfirmed,AnTT model + encoding
+distance,8192,0,0,dispatch,reference,1.024114,7,12,fallback,Rust fallback
+distance,8192,0,0,cached,reference,0.983262,5,12,fallback,Rust fallback
+distance,8192,0,0,rattle_compact,rattle_compact,0.968113,5,12,unconfirmed,AnTT model + encoding
+distance,8192,0,0,rattle_scheduled,rattle_scheduled,0.960058,1,12,unconfirmed,AnTT model + encoding
+distance,8192,0,0,compact,compact,0.989525,6,12,unconfirmed,Z3 lane + bounds
+distance,8192,0,0,hybrid,hybrid,0.990571,6,12,unconfirmed,AnTT model + encoding
+distance,8192,0,16,best_simd,aligned,0.922601,3,12,unconfirmed,Z3 lane + bounds
+distance,8192,0,16,dispatch,reference,0.999691,6,12,fallback,Rust fallback
+distance,8192,0,16,cached,reference,0.980469,5,12,fallback,Rust fallback
+distance,8192,0,16,rattle_compact,rattle_compact,0.909868,4,12,unconfirmed,AnTT model + encoding
+distance,8192,0,16,rattle_scheduled,rattle_scheduled,0.964059,4,12,unconfirmed,AnTT model + encoding
+distance,8192,0,16,compact,compact,0.925113,2,12,unconfirmed,Z3 lane + bounds
+distance,8192,0,16,hybrid,hybrid,0.997243,6,12,unconfirmed,AnTT model + encoding
+distance,8192,4,4,best_simd,aligned,1.132004,11,12,win,Z3 lane + bounds
+distance,8192,4,4,dispatch,reference,0.945454,4,12,fallback,Rust fallback
+distance,8192,4,4,cached,reference,1.013997,8,12,fallback,Rust fallback
+distance,8192,4,4,rattle_compact,rattle_compact,0.983985,5,12,unconfirmed,AnTT model + encoding
+distance,8192,4,4,rattle_scheduled,rattle_scheduled,0.950450,4,12,unconfirmed,AnTT model + encoding
+distance,8192,4,4,compact,compact,0.973554,6,12,unconfirmed,Z3 lane + bounds
+distance,8192,4,4,hybrid,hybrid,1.017232,6,12,unconfirmed,AnTT model + encoding
+distance,8192,32,48,best_simd,aligned,1.044249,10,12,unconfirmed,Z3 lane + bounds
+distance,8192,32,48,dispatch,reference,0.995590,6,12,fallback,Rust fallback
+distance,8192,32,48,cached,reference,0.981830,5,12,fallback,Rust fallback
+distance,8192,32,48,rattle_compact,rattle_compact,0.993013,5,12,unconfirmed,AnTT model + encoding
+distance,8192,32,48,rattle_scheduled,rattle_scheduled,0.985421,5,12,unconfirmed,AnTT model + encoding
+distance,8192,32,48,compact,compact,0.946202,5,12,unconfirmed,Z3 lane + bounds
+distance,8192,32,48,hybrid,hybrid,1.001227,6,12,unconfirmed,AnTT model + encoding
+distance,65536,0,0,best_simd,rattle_compact,0.965414,5,12,unconfirmed,AnTT model + encoding
+distance,65536,0,0,dispatch,reference,1.010367,7,12,fallback,Rust fallback
+distance,65536,0,0,cached,reference,0.990040,5,12,fallback,Rust fallback
+distance,65536,0,0,rattle_compact,rattle_compact,0.965414,5,12,unconfirmed,AnTT model + encoding
+distance,65536,0,0,rattle_scheduled,rattle_scheduled,0.967129,6,12,unconfirmed,AnTT model + encoding
+distance,65536,0,0,compact,compact,1.001788,6,12,unconfirmed,Z3 lane + bounds
+distance,65536,0,0,hybrid,hybrid,0.967458,5,12,unconfirmed,AnTT model + encoding
+distance,65536,0,16,best_simd,aligned,1.024268,7,12,unconfirmed,Z3 lane + bounds
+distance,65536,0,16,dispatch,reference,0.945296,5,12,fallback,Rust fallback
+distance,65536,0,16,cached,reference,1.020828,7,12,fallback,Rust fallback
+distance,65536,0,16,rattle_compact,rattle_compact,0.954410,4,12,unconfirmed,AnTT model + encoding
+distance,65536,0,16,rattle_scheduled,rattle_scheduled,0.919191,3,12,unconfirmed,AnTT model + encoding
+distance,65536,0,16,compact,compact,0.841117,3,12,unconfirmed,Z3 lane + bounds
+distance,65536,0,16,hybrid,hybrid,0.951341,3,12,unconfirmed,AnTT model + encoding
+distance,65536,4,4,best_simd,aligned,1.056533,10,12,unconfirmed,Z3 lane + bounds
+distance,65536,4,4,dispatch,reference,0.993063,4,12,fallback,Rust fallback
+distance,65536,4,4,cached,reference,0.994139,5,12,fallback,Rust fallback
+distance,65536,4,4,rattle_compact,rattle_compact,0.920915,1,12,unconfirmed,AnTT model + encoding
+distance,65536,4,4,rattle_scheduled,rattle_scheduled,0.970870,5,12,unconfirmed,AnTT model + encoding
+distance,65536,4,4,compact,compact,0.891030,1,12,unconfirmed,Z3 lane + bounds
+distance,65536,4,4,hybrid,hybrid,0.896735,1,12,unconfirmed,AnTT model + encoding
+distance,65536,32,48,best_simd,unroll4,0.934705,3,12,unconfirmed,Z3 lane + bounds
+distance,65536,32,48,dispatch,reference,0.981515,4,12,fallback,Rust fallback
+distance,65536,32,48,cached,reference,1.010929,6,12,fallback,Rust fallback
+distance,65536,32,48,rattle_compact,rattle_compact,0.939657,4,12,unconfirmed,AnTT model + encoding
+distance,65536,32,48,rattle_scheduled,rattle_scheduled,1.023709,7,12,unconfirmed,AnTT model + encoding
+distance,65536,32,48,compact,compact,0.954609,5,12,unconfirmed,Z3 lane + bounds
+distance,65536,32,48,hybrid,hybrid,0.966416,3,12,unconfirmed,AnTT model + encoding
+distance,1048576,0,0,best_simd,compact,1.004667,7,12,unconfirmed,Z3 lane + bounds
+distance,1048576,0,0,dispatch,reference,0.986100,6,12,fallback,Rust fallback
+distance,1048576,0,0,cached,reference,1.046532,7,12,fallback,Rust fallback
+distance,1048576,0,0,rattle_compact,rattle_compact,0.884771,4,12,unconfirmed,AnTT model + encoding
+distance,1048576,0,0,rattle_scheduled,rattle_scheduled,0.926865,4,12,unconfirmed,AnTT model + encoding
+distance,1048576,0,0,compact,compact,1.004667,7,12,unconfirmed,Z3 lane + bounds
+distance,1048576,0,0,hybrid,hybrid,0.912069,3,12,unconfirmed,AnTT model + encoding
+distance,1048576,0,16,best_simd,aligned,0.967573,5,12,unconfirmed,Z3 lane + bounds
+distance,1048576,0,16,dispatch,reference,0.824443,5,12,fallback,Rust fallback
+distance,1048576,0,16,cached,reference,0.799107,4,12,fallback,Rust fallback
+distance,1048576,0,16,rattle_compact,rattle_compact,0.929224,4,12,unconfirmed,AnTT model + encoding
+distance,1048576,0,16,rattle_scheduled,rattle_scheduled,0.925833,3,12,unconfirmed,AnTT model + encoding
+distance,1048576,0,16,compact,compact,0.981039,6,12,unconfirmed,Z3 lane + bounds
+distance,1048576,0,16,hybrid,hybrid,1.034577,7,12,unconfirmed,AnTT model + encoding
+distance,1048576,4,4,best_simd,aligned,1.073039,6,12,unconfirmed,Z3 lane + bounds
+distance,1048576,4,4,dispatch,reference,1.073662,9,12,fallback,Rust fallback
+distance,1048576,4,4,cached,reference,0.999602,6,12,fallback,Rust fallback
+distance,1048576,4,4,rattle_compact,rattle_compact,0.957307,5,12,unconfirmed,AnTT model + encoding
+distance,1048576,4,4,rattle_scheduled,rattle_scheduled,0.959840,3,12,unconfirmed,AnTT model + encoding
+distance,1048576,4,4,compact,compact,0.926601,3,12,unconfirmed,Z3 lane + bounds
+distance,1048576,4,4,hybrid,hybrid,1.099324,8,12,unconfirmed,AnTT model + encoding
+distance,1048576,32,48,best_simd,compact,0.909142,3,12,unconfirmed,Z3 lane + bounds
+distance,1048576,32,48,dispatch,reference,1.014260,7,12,fallback,Rust fallback
+distance,1048576,32,48,cached,reference,0.939135,5,12,fallback,Rust fallback
+distance,1048576,32,48,rattle_compact,rattle_compact,0.925960,4,12,unconfirmed,AnTT model + encoding
+distance,1048576,32,48,rattle_scheduled,rattle_scheduled,0.928651,2,12,unconfirmed,AnTT model + encoding
+distance,1048576,32,48,compact,compact,0.909142,3,12,unconfirmed,Z3 lane + bounds
+distance,1048576,32,48,hybrid,hybrid,0.979834,6,12,unconfirmed,AnTT model + encoding
+blend,1,0,0,best_simd,hybrid,0.918118,6,12,unconfirmed,inline Rust + differential tests
+blend,1,0,0,dispatch,reference,0.981337,4,12,fallback,Rust fallback
+blend,1,0,0,cached,reference,0.862803,1,12,fallback,Rust fallback
+blend,1,0,0,rattle_compact,rattle_compact,0.690613,0,12,unconfirmed,AnTT model + encoding
+blend,1,0,0,rattle_scheduled,rattle_scheduled,0.631152,1,12,unconfirmed,AnTT model + encoding
+blend,1,0,0,compact,compact,0.824468,1,12,unconfirmed,Z3 lane + bounds
+blend,1,0,0,hybrid,hybrid,0.918118,6,12,unconfirmed,inline Rust + differential tests
+blend,1,0,16,best_simd,hybrid,0.661608,2,12,unconfirmed,inline Rust + differential tests
+blend,1,0,16,dispatch,reference,0.794674,3,12,fallback,Rust fallback
+blend,1,0,16,cached,reference,0.717995,0,12,fallback,Rust fallback
+blend,1,0,16,rattle_compact,rattle_compact,0.552648,0,12,unconfirmed,AnTT model + encoding
+blend,1,0,16,rattle_scheduled,rattle_scheduled,0.552557,0,12,unconfirmed,AnTT model + encoding
+blend,1,0,16,compact,compact,0.631645,0,12,unconfirmed,Z3 lane + bounds
+blend,1,0,16,hybrid,hybrid,0.661608,2,12,unconfirmed,inline Rust + differential tests
+blend,1,4,4,best_simd,hybrid,0.846910,0,12,unconfirmed,inline Rust + differential tests
+blend,1,4,4,dispatch,reference,1.046825,9,12,fallback,Rust fallback
+blend,1,4,4,cached,reference,0.897519,2,12,fallback,Rust fallback
+blend,1,4,4,rattle_compact,rattle_compact,0.541872,0,12,unconfirmed,AnTT model + encoding
+blend,1,4,4,rattle_scheduled,rattle_scheduled,0.570698,0,12,unconfirmed,AnTT model + encoding
+blend,1,4,4,compact,compact,0.687858,0,12,unconfirmed,Z3 lane + bounds
+blend,1,4,4,hybrid,hybrid,0.846910,0,12,unconfirmed,inline Rust + differential tests
+blend,1,32,48,best_simd,avx2,0.604314,1,12,unconfirmed,Z3 lane + bounds
+blend,1,32,48,dispatch,reference,0.810152,5,12,fallback,Rust fallback
+blend,1,32,48,cached,reference,0.709057,0,12,fallback,Rust fallback
+blend,1,32,48,rattle_compact,rattle_compact,0.562963,0,12,unconfirmed,AnTT model + encoding
+blend,1,32,48,rattle_scheduled,rattle_scheduled,0.548583,2,12,unconfirmed,AnTT model + encoding
+blend,1,32,48,compact,compact,0.656596,0,12,unconfirmed,Z3 lane + bounds
+blend,1,32,48,hybrid,hybrid,0.667065,0,12,unconfirmed,inline Rust + differential tests
+blend,7,0,0,best_simd,hybrid,1.455267,12,12,win,inline Rust + differential tests
+blend,7,0,0,dispatch,hybrid,1.287718,12,12,win,inline Rust + differential tests
+blend,7,0,0,cached,hybrid,1.426027,12,12,win,inline Rust + differential tests
+blend,7,0,0,rattle_compact,rattle_compact,1.128253,12,12,win,AnTT model + encoding
+blend,7,0,0,rattle_scheduled,rattle_scheduled,1.312245,12,12,win,AnTT model + encoding
+blend,7,0,0,compact,compact,1.316930,12,12,win,Z3 lane + bounds
+blend,7,0,0,hybrid,hybrid,1.455267,12,12,win,inline Rust + differential tests
+blend,7,0,16,best_simd,hybrid,1.406606,12,12,win,inline Rust + differential tests
+blend,7,0,16,dispatch,hybrid,1.297699,12,12,win,inline Rust + differential tests
+blend,7,0,16,cached,hybrid,1.406649,12,12,win,inline Rust + differential tests
+blend,7,0,16,rattle_compact,rattle_compact,1.130715,12,12,win,AnTT model + encoding
+blend,7,0,16,rattle_scheduled,rattle_scheduled,1.309906,12,12,win,AnTT model + encoding
+blend,7,0,16,compact,compact,1.297343,12,12,win,Z3 lane + bounds
+blend,7,0,16,hybrid,hybrid,1.406606,12,12,win,inline Rust + differential tests
+blend,7,4,4,best_simd,hybrid,1.405192,12,12,win,inline Rust + differential tests
+blend,7,4,4,dispatch,hybrid,1.299505,12,12,win,inline Rust + differential tests
+blend,7,4,4,cached,hybrid,1.402934,12,12,win,inline Rust + differential tests
+blend,7,4,4,rattle_compact,rattle_compact,1.133165,12,12,win,AnTT model + encoding
+blend,7,4,4,rattle_scheduled,rattle_scheduled,1.304121,12,12,win,AnTT model + encoding
+blend,7,4,4,compact,compact,1.300498,12,12,win,Z3 lane + bounds
+blend,7,4,4,hybrid,hybrid,1.405192,12,12,win,inline Rust + differential tests
+blend,7,32,48,best_simd,hybrid,1.405873,12,12,win,inline Rust + differential tests
+blend,7,32,48,dispatch,hybrid,1.297685,12,12,win,inline Rust + differential tests
+blend,7,32,48,cached,hybrid,1.404944,12,12,win,inline Rust + differential tests
+blend,7,32,48,rattle_compact,rattle_compact,1.124416,12,12,win,AnTT model + encoding
+blend,7,32,48,rattle_scheduled,rattle_scheduled,1.305818,12,12,win,AnTT model + encoding
+blend,7,32,48,compact,compact,1.302938,12,12,win,Z3 lane + bounds
+blend,7,32,48,hybrid,hybrid,1.405873,12,12,win,inline Rust + differential tests
+blend,8,0,0,best_simd,rattle_scheduled,0.922703,0,12,unconfirmed,AnTT model + encoding
+blend,8,0,0,dispatch,reference,0.938379,2,12,fallback,Rust fallback
+blend,8,0,0,cached,reference,0.980003,4,12,fallback,Rust fallback
+blend,8,0,0,rattle_compact,rattle_compact,0.921544,1,12,unconfirmed,AnTT model + encoding
+blend,8,0,0,rattle_scheduled,rattle_scheduled,0.922703,0,12,unconfirmed,AnTT model + encoding
+blend,8,0,0,compact,compact,1.005150,7,12,unconfirmed,Z3 lane + bounds
+blend,8,0,0,hybrid,hybrid,1.006478,9,12,unconfirmed,inline Rust + differential tests
+blend,8,0,16,best_simd,compact,1.008843,8,12,unconfirmed,Z3 lane + bounds
+blend,8,0,16,dispatch,reference,0.916084,1,12,fallback,Rust fallback
+blend,8,0,16,cached,reference,1.002459,6,12,fallback,Rust fallback
+blend,8,0,16,rattle_compact,rattle_compact,0.913890,2,12,unconfirmed,AnTT model + encoding
+blend,8,0,16,rattle_scheduled,rattle_scheduled,0.933738,1,12,unconfirmed,AnTT model + encoding
+blend,8,0,16,compact,compact,1.008843,8,12,unconfirmed,Z3 lane + bounds
+blend,8,0,16,hybrid,hybrid,0.993556,5,12,unconfirmed,inline Rust + differential tests
+blend,8,4,4,best_simd,compact,0.993287,5,12,unconfirmed,Z3 lane + bounds
+blend,8,4,4,dispatch,reference,0.893190,0,12,fallback,Rust fallback
+blend,8,4,4,cached,reference,0.971047,3,12,fallback,Rust fallback
+blend,8,4,4,rattle_compact,rattle_compact,0.936848,1,12,unconfirmed,AnTT model + encoding
+blend,8,4,4,rattle_scheduled,rattle_scheduled,0.921571,1,12,unconfirmed,AnTT model + encoding
+blend,8,4,4,compact,compact,0.993287,5,12,unconfirmed,Z3 lane + bounds
+blend,8,4,4,hybrid,hybrid,0.999021,5,12,unconfirmed,inline Rust + differential tests
+blend,8,32,48,best_simd,hybrid,1.005756,6,12,unconfirmed,inline Rust + differential tests
+blend,8,32,48,dispatch,reference,0.939669,2,12,fallback,Rust fallback
+blend,8,32,48,cached,reference,0.999305,5,12,fallback,Rust fallback
+blend,8,32,48,rattle_compact,rattle_compact,0.993311,5,12,unconfirmed,AnTT model + encoding
+blend,8,32,48,rattle_scheduled,rattle_scheduled,0.984927,5,12,unconfirmed,AnTT model + encoding
+blend,8,32,48,compact,compact,1.008328,8,12,unconfirmed,Z3 lane + bounds
+blend,8,32,48,hybrid,hybrid,1.005756,6,12,unconfirmed,inline Rust + differential tests
+blend,15,0,0,best_simd,hybrid,2.110310,12,12,win,inline Rust + differential tests
+blend,15,0,0,dispatch,hybrid,1.688864,12,12,win,inline Rust + differential tests
+blend,15,0,0,cached,hybrid,2.149386,12,12,win,inline Rust + differential tests
+blend,15,0,0,rattle_compact,rattle_compact,1.352186,12,12,win,AnTT model + encoding
+blend,15,0,0,rattle_scheduled,rattle_scheduled,1.491901,12,12,win,AnTT model + encoding
+blend,15,0,0,compact,compact,1.490055,12,12,win,Z3 lane + bounds
+blend,15,0,0,hybrid,hybrid,2.110310,12,12,win,inline Rust + differential tests
+blend,15,0,16,best_simd,hybrid,1.628898,12,12,win,inline Rust + differential tests
+blend,15,0,16,dispatch,hybrid,1.823885,12,12,win,inline Rust + differential tests
+blend,15,0,16,cached,hybrid,1.697445,12,12,win,inline Rust + differential tests
+blend,15,0,16,rattle_compact,rattle_compact,1.328232,11,12,win,AnTT model + encoding
+blend,15,0,16,rattle_scheduled,rattle_scheduled,1.473866,12,12,win,AnTT model + encoding
+blend,15,0,16,compact,compact,1.575403,12,12,win,Z3 lane + bounds
+blend,15,0,16,hybrid,hybrid,1.628898,12,12,win,inline Rust + differential tests
+blend,15,4,4,best_simd,hybrid,1.635329,12,12,win,inline Rust + differential tests
+blend,15,4,4,dispatch,hybrid,1.571186,12,12,win,inline Rust + differential tests
+blend,15,4,4,cached,hybrid,1.704107,12,12,win,inline Rust + differential tests
+blend,15,4,4,rattle_compact,rattle_compact,1.379834,12,12,win,AnTT model + encoding
+blend,15,4,4,rattle_scheduled,rattle_scheduled,1.424090,12,12,win,AnTT model + encoding
+blend,15,4,4,compact,compact,1.555447,12,12,win,Z3 lane + bounds
+blend,15,4,4,hybrid,hybrid,1.635329,12,12,win,inline Rust + differential tests
+blend,15,32,48,best_simd,hybrid,1.710260,12,12,win,inline Rust + differential tests
+blend,15,32,48,dispatch,hybrid,1.722300,12,12,win,inline Rust + differential tests
+blend,15,32,48,cached,hybrid,1.748405,12,12,win,inline Rust + differential tests
+blend,15,32,48,rattle_compact,rattle_compact,1.308487,12,12,win,AnTT model + encoding
+blend,15,32,48,rattle_scheduled,rattle_scheduled,1.447494,12,12,win,AnTT model + encoding
+blend,15,32,48,compact,compact,1.486791,11,12,win,Z3 lane + bounds
+blend,15,32,48,hybrid,hybrid,1.710260,12,12,win,inline Rust + differential tests
+blend,31,0,0,best_simd,rattle_scheduled,1.343651,12,12,win,AnTT model + encoding
+blend,31,0,0,dispatch,rattle_scheduled,1.107513,8,12,unconfirmed,AnTT model + encoding
+blend,31,0,0,cached,rattle_scheduled,1.332725,12,12,win,AnTT model + encoding
+blend,31,0,0,rattle_compact,rattle_compact,1.167062,10,12,win,AnTT model + encoding
+blend,31,0,0,rattle_scheduled,rattle_scheduled,1.343651,12,12,win,AnTT model + encoding
+blend,31,0,0,compact,compact,1.398859,12,12,win,Z3 lane + bounds
+blend,31,0,0,hybrid,hybrid,1.316960,12,12,win,AnTT model + encoding
+blend,31,0,16,best_simd,rattle_scheduled,1.353175,12,12,win,AnTT model + encoding
+blend,31,0,16,dispatch,reference,0.694290,1,12,fallback,Rust fallback
+blend,31,0,16,cached,rattle_scheduled,1.347643,12,12,win,AnTT model + encoding
+blend,31,0,16,rattle_compact,rattle_compact,1.170890,11,12,win,AnTT model + encoding
+blend,31,0,16,rattle_scheduled,rattle_scheduled,1.353175,12,12,win,AnTT model + encoding
+blend,31,0,16,compact,compact,1.405305,11,12,win,Z3 lane + bounds
+blend,31,0,16,hybrid,hybrid,1.315741,12,12,win,AnTT model + encoding
+blend,31,4,4,best_simd,compact,1.406744,12,12,win,Z3 lane + bounds
+blend,31,4,4,dispatch,compact,1.113009,10,12,win,Z3 lane + bounds
+blend,31,4,4,cached,compact,1.415988,12,12,win,Z3 lane + bounds
+blend,31,4,4,rattle_compact,rattle_compact,1.168339,12,12,win,AnTT model + encoding
+blend,31,4,4,rattle_scheduled,rattle_scheduled,1.401117,12,12,win,AnTT model + encoding
+blend,31,4,4,compact,compact,1.406744,12,12,win,Z3 lane + bounds
+blend,31,4,4,hybrid,hybrid,1.314070,12,12,win,AnTT model + encoding
+blend,31,32,48,best_simd,compact,1.376185,12,12,win,Z3 lane + bounds
+blend,31,32,48,dispatch,compact,1.157517,12,12,win,Z3 lane + bounds
+blend,31,32,48,cached,compact,1.413860,12,12,win,Z3 lane + bounds
+blend,31,32,48,rattle_compact,rattle_compact,1.142000,12,12,win,AnTT model + encoding
+blend,31,32,48,rattle_scheduled,rattle_scheduled,1.312663,12,12,win,AnTT model + encoding
+blend,31,32,48,compact,compact,1.376185,12,12,win,Z3 lane + bounds
+blend,31,32,48,hybrid,hybrid,1.321138,12,12,win,AnTT model + encoding
+blend,64,0,0,best_simd,avx512,0.935137,2,12,unconfirmed,Z3 lane + bounds
+blend,64,0,0,dispatch,reference,0.902160,1,12,fallback,Rust fallback
+blend,64,0,0,cached,reference,0.996366,5,12,fallback,Rust fallback
+blend,64,0,0,rattle_compact,rattle_compact,0.804763,0,12,unconfirmed,AnTT model + encoding
+blend,64,0,0,rattle_scheduled,rattle_scheduled,1.036356,6,12,unconfirmed,AnTT model + encoding
+blend,64,0,0,compact,compact,0.951626,5,12,unconfirmed,Z3 lane + bounds
+blend,64,0,0,hybrid,hybrid,1.004105,7,12,unconfirmed,AnTT model + encoding
+blend,64,0,16,best_simd,compact,1.725293,12,12,win,Z3 lane + bounds
+blend,64,0,16,dispatch,compact,1.254839,12,12,win,Z3 lane + bounds
+blend,64,0,16,cached,compact,1.712092,12,12,win,Z3 lane + bounds
+blend,64,0,16,rattle_compact,rattle_compact,1.700318,12,12,win,AnTT model + encoding
+blend,64,0,16,rattle_scheduled,rattle_scheduled,2.086013,12,12,win,AnTT model + encoding
+blend,64,0,16,compact,compact,1.725293,12,12,win,Z3 lane + bounds
+blend,64,0,16,hybrid,hybrid,1.990721,12,12,win,AnTT model + encoding
+blend,64,4,4,best_simd,compact,2.006029,12,12,win,Z3 lane + bounds
+blend,64,4,4,dispatch,compact,1.906068,12,12,win,Z3 lane + bounds
+blend,64,4,4,cached,compact,2.105586,12,12,win,Z3 lane + bounds
+blend,64,4,4,rattle_compact,rattle_compact,2.078386,12,12,win,AnTT model + encoding
+blend,64,4,4,rattle_scheduled,rattle_scheduled,2.020931,12,12,win,AnTT model + encoding
+blend,64,4,4,compact,compact,2.006029,12,12,win,Z3 lane + bounds
+blend,64,4,4,hybrid,hybrid,1.808917,12,12,win,AnTT model + encoding
+blend,64,32,48,best_simd,rattle_compact,1.263752,12,12,win,AnTT model + encoding
+blend,64,32,48,dispatch,rattle_compact,1.013527,6,12,unconfirmed,AnTT model + encoding
+blend,64,32,48,cached,rattle_compact,1.237322,12,12,win,AnTT model + encoding
+blend,64,32,48,rattle_compact,rattle_compact,1.263752,12,12,win,AnTT model + encoding
+blend,64,32,48,rattle_scheduled,rattle_scheduled,1.677108,12,12,win,AnTT model + encoding
+blend,64,32,48,compact,compact,1.608796,12,12,win,Z3 lane + bounds
+blend,64,32,48,hybrid,hybrid,1.625525,12,12,win,AnTT model + encoding
+blend,257,0,0,best_simd,compact,0.979206,5,12,unconfirmed,Z3 lane + bounds
+blend,257,0,0,dispatch,reference,0.945720,4,12,fallback,Rust fallback
+blend,257,0,0,cached,reference,0.992557,4,12,fallback,Rust fallback
+blend,257,0,0,rattle_compact,rattle_compact,0.980168,6,12,unconfirmed,AnTT model + encoding
+blend,257,0,0,rattle_scheduled,rattle_scheduled,0.933644,0,12,unconfirmed,AnTT model + encoding
+blend,257,0,0,compact,compact,0.979206,5,12,unconfirmed,Z3 lane + bounds
+blend,257,0,0,hybrid,hybrid,0.913434,0,12,unconfirmed,AnTT model + encoding
+blend,257,0,16,best_simd,avx512,1.054139,10,12,unconfirmed,Z3 lane + bounds
+blend,257,0,16,dispatch,reference,0.996450,5,12,fallback,Rust fallback
+blend,257,0,16,cached,reference,1.008741,8,12,fallback,Rust fallback
+blend,257,0,16,rattle_compact,rattle_compact,1.083844,10,12,unconfirmed,AnTT model + encoding
+blend,257,0,16,rattle_scheduled,rattle_scheduled,0.952232,2,12,unconfirmed,AnTT model + encoding
+blend,257,0,16,compact,compact,1.091771,12,12,unconfirmed,Z3 lane + bounds
+blend,257,0,16,hybrid,hybrid,0.939997,2,12,unconfirmed,AnTT model + encoding
+blend,257,4,4,best_simd,compact,1.161057,10,12,win,Z3 lane + bounds
+blend,257,4,4,dispatch,compact,1.136520,11,12,win,Z3 lane + bounds
+blend,257,4,4,cached,compact,1.143839,12,12,win,Z3 lane + bounds
+blend,257,4,4,rattle_compact,rattle_compact,1.067179,12,12,unconfirmed,AnTT model + encoding
+blend,257,4,4,rattle_scheduled,rattle_scheduled,0.945919,2,12,unconfirmed,AnTT model + encoding
+blend,257,4,4,compact,compact,1.161057,10,12,win,Z3 lane + bounds
+blend,257,4,4,hybrid,hybrid,0.938513,2,12,unconfirmed,AnTT model + encoding
+blend,257,32,48,best_simd,compact,1.102014,10,12,win,Z3 lane + bounds
+blend,257,32,48,dispatch,reference,0.999153,6,12,fallback,Rust fallback
+blend,257,32,48,cached,reference,1.014314,9,12,fallback,Rust fallback
+blend,257,32,48,rattle_compact,rattle_compact,0.939133,4,12,unconfirmed,AnTT model + encoding
+blend,257,32,48,rattle_scheduled,rattle_scheduled,0.927728,1,12,unconfirmed,AnTT model + encoding
+blend,257,32,48,compact,compact,1.102014,10,12,win,Z3 lane + bounds
+blend,257,32,48,hybrid,hybrid,0.970948,3,12,unconfirmed,AnTT model + encoding
+blend,1024,0,0,best_simd,compact,1.166293,11,12,win,Z3 lane + bounds
+blend,1024,0,0,dispatch,compact,1.147205,10,12,win,Z3 lane + bounds
+blend,1024,0,0,cached,compact,1.167535,11,12,win,Z3 lane + bounds
+blend,1024,0,0,rattle_compact,rattle_compact,1.044017,7,12,unconfirmed,AnTT model + encoding
+blend,1024,0,0,rattle_scheduled,rattle_scheduled,0.955073,0,12,unconfirmed,AnTT model + encoding
+blend,1024,0,0,compact,compact,1.166293,11,12,win,Z3 lane + bounds
+blend,1024,0,0,hybrid,hybrid,0.956025,0,12,unconfirmed,AnTT model + encoding
+blend,1024,0,16,best_simd,aligned,1.100539,11,12,win,Z3 lane + bounds
+blend,1024,0,16,dispatch,aligned,1.111630,11,12,win,Z3 lane + bounds
+blend,1024,0,16,cached,reference,0.997095,4,12,fallback,Rust fallback
+blend,1024,0,16,rattle_compact,rattle_compact,1.038338,12,12,unconfirmed,AnTT model + encoding
+blend,1024,0,16,rattle_scheduled,rattle_scheduled,0.940960,1,12,unconfirmed,AnTT model + encoding
+blend,1024,0,16,compact,compact,1.082530,12,12,unconfirmed,Z3 lane + bounds
+blend,1024,0,16,hybrid,hybrid,0.935477,2,12,unconfirmed,AnTT model + encoding
+blend,1024,4,4,best_simd,aligned,1.516720,12,12,win,Z3 lane + bounds
+blend,1024,4,4,dispatch,aligned,1.502454,12,12,win,Z3 lane + bounds
+blend,1024,4,4,cached,aligned,1.531192,12,12,win,Z3 lane + bounds
+blend,1024,4,4,rattle_compact,rattle_compact,1.056251,9,12,unconfirmed,AnTT model + encoding
+blend,1024,4,4,rattle_scheduled,rattle_scheduled,0.943417,1,12,unconfirmed,AnTT model + encoding
+blend,1024,4,4,compact,compact,1.147143,12,12,win,Z3 lane + bounds
+blend,1024,4,4,hybrid,hybrid,0.938083,1,12,unconfirmed,AnTT model + encoding
+blend,1024,32,48,best_simd,aligned,1.109270,12,12,win,Z3 lane + bounds
+blend,1024,32,48,dispatch,reference,1.003889,8,12,fallback,Rust fallback
+blend,1024,32,48,cached,reference,0.999723,6,12,fallback,Rust fallback
+blend,1024,32,48,rattle_compact,rattle_compact,1.014261,10,12,unconfirmed,AnTT model + encoding
+blend,1024,32,48,rattle_scheduled,rattle_scheduled,0.961728,1,12,unconfirmed,AnTT model + encoding
+blend,1024,32,48,compact,compact,1.017773,9,12,unconfirmed,Z3 lane + bounds
+blend,1024,32,48,hybrid,hybrid,0.976819,3,12,unconfirmed,AnTT model + encoding
+blend,8192,0,0,best_simd,unroll4,1.031104,8,12,unconfirmed,Z3 lane + bounds
+blend,8192,0,0,dispatch,reference,0.993057,4,12,fallback,Rust fallback
+blend,8192,0,0,cached,reference,1.014489,8,12,fallback,Rust fallback
+blend,8192,0,0,rattle_compact,rattle_compact,0.951043,0,12,unconfirmed,AnTT model + encoding
+blend,8192,0,0,rattle_scheduled,rattle_scheduled,0.996076,4,12,unconfirmed,AnTT model + encoding
+blend,8192,0,0,compact,compact,0.989936,4,12,unconfirmed,Z3 lane + bounds
+blend,8192,0,0,hybrid,hybrid,0.992952,4,12,unconfirmed,AnTT model + encoding
+blend,8192,0,16,best_simd,hybrid,1.106389,10,12,win,AnTT model + encoding
+blend,8192,0,16,dispatch,reference,1.001914,6,12,fallback,Rust fallback
+blend,8192,0,16,cached,reference,1.001118,7,12,fallback,Rust fallback
+blend,8192,0,16,rattle_compact,rattle_compact,0.997570,4,12,unconfirmed,AnTT model + encoding
+blend,8192,0,16,rattle_scheduled,rattle_scheduled,1.106709,10,12,win,AnTT model + encoding
+blend,8192,0,16,compact,compact,1.065449,12,12,unconfirmed,Z3 lane + bounds
+blend,8192,0,16,hybrid,hybrid,1.106389,10,12,win,AnTT model + encoding
+blend,8192,4,4,best_simd,aligned,1.141084,12,12,win,Z3 lane + bounds
+blend,8192,4,4,dispatch,aligned,1.147816,12,12,win,Z3 lane + bounds
+blend,8192,4,4,cached,aligned,1.132791,12,12,win,Z3 lane + bounds
+blend,8192,4,4,rattle_compact,rattle_compact,1.001625,6,12,unconfirmed,AnTT model + encoding
+blend,8192,4,4,rattle_scheduled,rattle_scheduled,1.107895,11,12,win,AnTT model + encoding
+blend,8192,4,4,compact,compact,1.100761,12,12,win,Z3 lane + bounds
+blend,8192,4,4,hybrid,hybrid,1.091630,12,12,unconfirmed,AnTT model + encoding
+blend,8192,32,48,best_simd,aligned,1.137494,12,12,win,Z3 lane + bounds
+blend,8192,32,48,dispatch,aligned,1.107192,11,12,win,Z3 lane + bounds
+blend,8192,32,48,cached,aligned,1.140824,11,12,win,Z3 lane + bounds
+blend,8192,32,48,rattle_compact,rattle_compact,1.022123,7,12,unconfirmed,AnTT model + encoding
+blend,8192,32,48,rattle_scheduled,rattle_scheduled,1.086949,11,12,unconfirmed,AnTT model + encoding
+blend,8192,32,48,compact,compact,1.113915,11,12,win,Z3 lane + bounds
+blend,8192,32,48,hybrid,hybrid,1.108840,11,12,win,AnTT model + encoding
+blend,65536,0,0,best_simd,avx512,1.009133,8,12,unconfirmed,Z3 lane + bounds
+blend,65536,0,0,dispatch,reference,0.990156,3,12,fallback,Rust fallback
+blend,65536,0,0,cached,reference,1.015304,9,12,fallback,Rust fallback
+blend,65536,0,0,rattle_compact,rattle_compact,0.997066,5,12,unconfirmed,AnTT model + encoding
+blend,65536,0,0,rattle_scheduled,rattle_scheduled,1.009829,7,12,unconfirmed,AnTT model + encoding
+blend,65536,0,0,compact,compact,1.001257,7,12,unconfirmed,Z3 lane + bounds
+blend,65536,0,0,hybrid,hybrid,1.002861,7,12,unconfirmed,AnTT model + encoding
+blend,65536,0,16,best_simd,aligned,1.118456,12,12,win,Z3 lane + bounds
+blend,65536,0,16,dispatch,aligned,1.113942,11,12,win,Z3 lane + bounds
+blend,65536,0,16,cached,aligned,1.120282,12,12,win,Z3 lane + bounds
+blend,65536,0,16,rattle_compact,rattle_compact,1.003072,6,12,unconfirmed,AnTT model + encoding
+blend,65536,0,16,rattle_scheduled,rattle_scheduled,1.104017,12,12,win,AnTT model + encoding
+blend,65536,0,16,compact,compact,1.115963,12,12,win,Z3 lane + bounds
+blend,65536,0,16,hybrid,hybrid,1.119047,12,12,win,AnTT model + encoding
+blend,65536,4,4,best_simd,aligned,1.139847,12,12,win,Z3 lane + bounds
+blend,65536,4,4,dispatch,aligned,1.162384,11,12,win,Z3 lane + bounds
+blend,65536,4,4,cached,aligned,1.146998,11,12,win,Z3 lane + bounds
+blend,65536,4,4,rattle_compact,rattle_compact,1.000106,6,12,unconfirmed,AnTT model + encoding
+blend,65536,4,4,rattle_scheduled,rattle_scheduled,1.076687,10,12,unconfirmed,AnTT model + encoding
+blend,65536,4,4,compact,compact,1.068944,9,12,unconfirmed,Z3 lane + bounds
+blend,65536,4,4,hybrid,hybrid,1.089408,11,12,unconfirmed,AnTT model + encoding
+blend,65536,32,48,best_simd,aligned,1.154242,12,12,win,Z3 lane + bounds
+blend,65536,32,48,dispatch,aligned,1.130845,11,12,win,Z3 lane + bounds
+blend,65536,32,48,cached,reference,0.995257,4,12,fallback,Rust fallback
+blend,65536,32,48,rattle_compact,rattle_compact,1.033275,11,12,unconfirmed,AnTT model + encoding
+blend,65536,32,48,rattle_scheduled,rattle_scheduled,1.112559,11,12,win,AnTT model + encoding
+blend,65536,32,48,compact,compact,1.128985,12,12,win,Z3 lane + bounds
+blend,65536,32,48,hybrid,hybrid,1.100150,10,12,win,AnTT model + encoding
+blend,1048576,0,0,best_simd,unroll4,1.038116,10,12,unconfirmed,Z3 lane + bounds
+blend,1048576,0,0,dispatch,reference,0.993976,5,12,fallback,Rust fallback
+blend,1048576,0,0,cached,reference,1.003996,7,12,fallback,Rust fallback
+blend,1048576,0,0,rattle_compact,rattle_compact,1.018829,9,12,unconfirmed,AnTT model + encoding
+blend,1048576,0,0,rattle_scheduled,rattle_scheduled,1.044114,10,12,unconfirmed,AnTT model + encoding
+blend,1048576,0,0,compact,compact,1.086730,11,12,unconfirmed,Z3 lane + bounds
+blend,1048576,0,0,hybrid,hybrid,1.047284,10,12,unconfirmed,AnTT model + encoding
+blend,1048576,0,16,best_simd,compact,1.048583,8,12,unconfirmed,Z3 lane + bounds
+blend,1048576,0,16,dispatch,reference,0.998773,6,12,fallback,Rust fallback
+blend,1048576,0,16,cached,reference,0.984890,5,12,fallback,Rust fallback
+blend,1048576,0,16,rattle_compact,rattle_compact,1.020437,6,12,unconfirmed,AnTT model + encoding
+blend,1048576,0,16,rattle_scheduled,rattle_scheduled,1.029503,7,12,unconfirmed,AnTT model + encoding
+blend,1048576,0,16,compact,compact,1.048583,8,12,unconfirmed,Z3 lane + bounds
+blend,1048576,0,16,hybrid,hybrid,1.007016,6,12,unconfirmed,AnTT model + encoding
+blend,1048576,4,4,best_simd,aligned,1.160941,10,12,win,Z3 lane + bounds
+blend,1048576,4,4,dispatch,reference,1.043710,9,12,fallback,Rust fallback
+blend,1048576,4,4,cached,aligned,1.112857,9,12,unconfirmed,Z3 lane + bounds
+blend,1048576,4,4,rattle_compact,rattle_compact,1.120734,10,12,win,AnTT model + encoding
+blend,1048576,4,4,rattle_scheduled,rattle_scheduled,0.980110,4,12,unconfirmed,AnTT model + encoding
+blend,1048576,4,4,compact,compact,1.035620,9,12,unconfirmed,Z3 lane + bounds
+blend,1048576,4,4,hybrid,hybrid,1.023301,9,12,unconfirmed,AnTT model + encoding
+blend,1048576,32,48,best_simd,avx2,0.942406,5,12,unconfirmed,Z3 lane + bounds
+blend,1048576,32,48,dispatch,reference,0.990242,5,12,fallback,Rust fallback
+blend,1048576,32,48,cached,reference,0.979588,4,12,fallback,Rust fallback
+blend,1048576,32,48,rattle_compact,rattle_compact,0.982015,5,12,unconfirmed,AnTT model + encoding
+blend,1048576,32,48,rattle_scheduled,rattle_scheduled,1.020285,8,12,unconfirmed,AnTT model + encoding
+blend,1048576,32,48,compact,compact,1.038453,9,12,unconfirmed,Z3 lane + bounds
+blend,1048576,32,48,hybrid,hybrid,1.062026,8,12,unconfirmed,AnTT model + encoding
+mix,1,0,0,best_simd,hybrid,0.860857,3,12,unconfirmed,inline Rust + differential tests
+mix,1,0,0,dispatch,reference,1.041662,9,12,fallback,Rust fallback
+mix,1,0,0,cached,reference,1.159990,9,12,fallback,Rust fallback
+mix,1,0,0,rattle_compact,rattle_compact,0.846777,2,12,unconfirmed,AnTT model + encoding
+mix,1,0,0,rattle_scheduled,rattle_scheduled,0.700747,0,12,unconfirmed,AnTT model + encoding
+mix,1,0,0,compact,compact,0.759721,1,12,unconfirmed,Z3 lane + bounds
+mix,1,0,0,hybrid,hybrid,0.860857,3,12,unconfirmed,inline Rust + differential tests
+mix,1,0,16,best_simd,hybrid,1.081876,8,12,unconfirmed,inline Rust + differential tests
+mix,1,0,16,dispatch,reference,1.344587,11,12,fallback,Rust fallback
+mix,1,0,16,cached,reference,1.282059,11,12,fallback,Rust fallback
+mix,1,0,16,rattle_compact,rattle_compact,0.992686,5,12,unconfirmed,AnTT model + encoding
+mix,1,0,16,rattle_scheduled,rattle_scheduled,0.859532,1,12,unconfirmed,AnTT model + encoding
+mix,1,0,16,compact,compact,0.951167,4,12,unconfirmed,Z3 lane + bounds
+mix,1,0,16,hybrid,hybrid,1.081876,8,12,unconfirmed,inline Rust + differential tests
+mix,1,4,4,best_simd,hybrid,0.929873,6,12,unconfirmed,inline Rust + differential tests
+mix,1,4,4,dispatch,reference,1.048488,8,12,fallback,Rust fallback
+mix,1,4,4,cached,reference,1.062512,8,12,fallback,Rust fallback
+mix,1,4,4,rattle_compact,rattle_compact,0.833537,4,12,unconfirmed,AnTT model + encoding
+mix,1,4,4,rattle_scheduled,rattle_scheduled,0.780947,1,12,unconfirmed,AnTT model + encoding
+mix,1,4,4,compact,compact,0.967011,5,12,unconfirmed,Z3 lane + bounds
+mix,1,4,4,hybrid,hybrid,0.929873,6,12,unconfirmed,inline Rust + differential tests
+mix,1,32,48,best_simd,hybrid,1.063129,9,12,unconfirmed,inline Rust + differential tests
+mix,1,32,48,dispatch,reference,1.332557,11,12,fallback,Rust fallback
+mix,1,32,48,cached,reference,1.346342,10,12,fallback,Rust fallback
+mix,1,32,48,rattle_compact,rattle_compact,0.960670,3,12,unconfirmed,AnTT model + encoding
+mix,1,32,48,rattle_scheduled,rattle_scheduled,0.852563,1,12,unconfirmed,AnTT model + encoding
+mix,1,32,48,compact,compact,1.290050,9,12,unconfirmed,Z3 lane + bounds
+mix,1,32,48,hybrid,hybrid,1.063129,9,12,unconfirmed,inline Rust + differential tests
+mix,7,0,0,best_simd,hybrid,2.071887,11,12,win,inline Rust + differential tests
+mix,7,0,0,dispatch,hybrid,2.026044,11,12,win,inline Rust + differential tests
+mix,7,0,0,cached,hybrid,2.033601,11,12,win,inline Rust + differential tests
+mix,7,0,0,rattle_compact,rattle_compact,1.791195,12,12,win,AnTT model + encoding
+mix,7,0,0,rattle_scheduled,rattle_scheduled,1.699740,11,12,win,AnTT model + encoding
+mix,7,0,0,compact,compact,1.970672,10,12,win,Z3 lane + bounds
+mix,7,0,0,hybrid,hybrid,2.071887,11,12,win,inline Rust + differential tests
+mix,7,0,16,best_simd,hybrid,2.429357,11,12,win,inline Rust + differential tests
+mix,7,0,16,dispatch,hybrid,1.948682,12,12,win,inline Rust + differential tests
+mix,7,0,16,cached,hybrid,2.522071,12,12,win,inline Rust + differential tests
+mix,7,0,16,rattle_compact,rattle_compact,1.661516,9,12,unconfirmed,AnTT model + encoding
+mix,7,0,16,rattle_scheduled,rattle_scheduled,1.499630,9,12,unconfirmed,AnTT model + encoding
+mix,7,0,16,compact,compact,1.844098,10,12,win,Z3 lane + bounds
+mix,7,0,16,hybrid,hybrid,2.429357,11,12,win,inline Rust + differential tests
+mix,7,4,4,best_simd,hybrid,1.912136,11,12,win,inline Rust + differential tests
+mix,7,4,4,dispatch,reference,1.005027,7,12,fallback,Rust fallback
+mix,7,4,4,cached,hybrid,1.969789,11,12,win,inline Rust + differential tests
+mix,7,4,4,rattle_compact,rattle_compact,1.658805,11,12,win,AnTT model + encoding
+mix,7,4,4,rattle_scheduled,rattle_scheduled,1.616594,11,12,win,AnTT model + encoding
+mix,7,4,4,compact,compact,1.842869,11,12,win,Z3 lane + bounds
+mix,7,4,4,hybrid,hybrid,1.912136,11,12,win,inline Rust + differential tests
+mix,7,32,48,best_simd,hybrid,2.087962,12,12,win,inline Rust + differential tests
+mix,7,32,48,dispatch,hybrid,1.869406,12,12,win,inline Rust + differential tests
+mix,7,32,48,cached,hybrid,2.000424,12,12,win,inline Rust + differential tests
+mix,7,32,48,rattle_compact,rattle_compact,1.718896,12,12,win,AnTT model + encoding
+mix,7,32,48,rattle_scheduled,rattle_scheduled,1.588801,12,12,win,AnTT model + encoding
+mix,7,32,48,compact,compact,1.829047,12,12,win,Z3 lane + bounds
+mix,7,32,48,hybrid,hybrid,2.087962,12,12,win,inline Rust + differential tests
+mix,8,0,0,best_simd,hybrid,1.278934,9,12,unconfirmed,inline Rust + differential tests
+mix,8,0,0,dispatch,reference,0.730937,1,12,fallback,Rust fallback
+mix,8,0,0,cached,reference,1.007426,6,12,fallback,Rust fallback
+mix,8,0,0,rattle_compact,rattle_compact,0.858155,1,12,unconfirmed,AnTT model + encoding
+mix,8,0,0,rattle_scheduled,rattle_scheduled,0.935077,2,12,unconfirmed,AnTT model + encoding
+mix,8,0,0,compact,compact,0.970542,4,12,unconfirmed,Z3 lane + bounds
+mix,8,0,0,hybrid,hybrid,1.278934,9,12,unconfirmed,inline Rust + differential tests
+mix,8,0,16,best_simd,hybrid,1.059550,10,12,unconfirmed,inline Rust + differential tests
+mix,8,0,16,dispatch,reference,0.915632,4,12,fallback,Rust fallback
+mix,8,0,16,cached,reference,1.000368,6,12,fallback,Rust fallback
+mix,8,0,16,rattle_compact,rattle_compact,0.951548,4,12,unconfirmed,AnTT model + encoding
+mix,8,0,16,rattle_scheduled,rattle_scheduled,0.916868,3,12,unconfirmed,AnTT model + encoding
+mix,8,0,16,compact,compact,1.013290,6,12,unconfirmed,Z3 lane + bounds
+mix,8,0,16,hybrid,hybrid,1.059550,10,12,unconfirmed,inline Rust + differential tests
+mix,8,4,4,best_simd,rattle_compact,0.824444,0,12,unconfirmed,AnTT model + encoding
+mix,8,4,4,dispatch,reference,0.732459,0,12,fallback,Rust fallback
+mix,8,4,4,cached,reference,1.025496,9,12,fallback,Rust fallback
+mix,8,4,4,rattle_compact,rattle_compact,0.824444,0,12,unconfirmed,AnTT model + encoding
+mix,8,4,4,rattle_scheduled,rattle_scheduled,0.931824,2,12,unconfirmed,AnTT model + encoding
+mix,8,4,4,compact,compact,0.989316,5,12,unconfirmed,Z3 lane + bounds
+mix,8,4,4,hybrid,hybrid,1.090103,9,12,unconfirmed,inline Rust + differential tests
+mix,8,32,48,best_simd,compact,1.013232,8,12,unconfirmed,Z3 lane + bounds
+mix,8,32,48,dispatch,reference,1.027396,8,12,fallback,Rust fallback
+mix,8,32,48,cached,reference,0.975045,5,12,fallback,Rust fallback
+mix,8,32,48,rattle_compact,rattle_compact,1.004067,6,12,unconfirmed,AnTT model + encoding
+mix,8,32,48,rattle_scheduled,rattle_scheduled,1.012221,7,12,unconfirmed,AnTT model + encoding
+mix,8,32,48,compact,compact,1.013232,8,12,unconfirmed,Z3 lane + bounds
+mix,8,32,48,hybrid,hybrid,1.019044,9,12,unconfirmed,inline Rust + differential tests
+mix,15,0,0,best_simd,hybrid,2.046494,12,12,win,inline Rust + differential tests
+mix,15,0,0,dispatch,hybrid,1.780018,12,12,win,inline Rust + differential tests
+mix,15,0,0,cached,hybrid,1.978026,12,12,win,inline Rust + differential tests
+mix,15,0,0,rattle_compact,rattle_compact,1.550946,12,12,win,AnTT model + encoding
+mix,15,0,0,rattle_scheduled,rattle_scheduled,1.767692,12,12,win,AnTT model + encoding
+mix,15,0,0,compact,compact,1.625120,12,12,win,Z3 lane + bounds
+mix,15,0,0,hybrid,hybrid,2.046494,12,12,win,inline Rust + differential tests
+mix,15,0,16,best_simd,hybrid,1.996833,12,12,win,inline Rust + differential tests
+mix,15,0,16,dispatch,hybrid,1.868798,12,12,win,inline Rust + differential tests
+mix,15,0,16,cached,hybrid,1.904006,12,12,win,inline Rust + differential tests
+mix,15,0,16,rattle_compact,rattle_compact,1.519024,11,12,win,AnTT model + encoding
+mix,15,0,16,rattle_scheduled,rattle_scheduled,1.660868,12,12,win,AnTT model + encoding
+mix,15,0,16,compact,compact,1.530669,12,12,win,Z3 lane + bounds
+mix,15,0,16,hybrid,hybrid,1.996833,12,12,win,inline Rust + differential tests
+mix,15,4,4,best_simd,hybrid,2.449245,12,12,win,inline Rust + differential tests
+mix,15,4,4,dispatch,hybrid,2.047014,12,12,win,inline Rust + differential tests
+mix,15,4,4,cached,hybrid,2.129757,12,12,win,inline Rust + differential tests
+mix,15,4,4,rattle_compact,rattle_compact,1.727680,12,12,win,AnTT model + encoding
+mix,15,4,4,rattle_scheduled,rattle_scheduled,1.667274,12,12,win,AnTT model + encoding
+mix,15,4,4,compact,compact,1.735938,12,12,win,Z3 lane + bounds
+mix,15,4,4,hybrid,hybrid,2.449245,12,12,win,inline Rust + differential tests
+mix,15,32,48,best_simd,hybrid,1.829880,12,12,win,inline Rust + differential tests
+mix,15,32,48,dispatch,hybrid,1.889954,12,12,win,inline Rust + differential tests
+mix,15,32,48,cached,hybrid,1.865713,12,12,win,inline Rust + differential tests
+mix,15,32,48,rattle_compact,rattle_compact,1.458530,12,12,win,AnTT model + encoding
+mix,15,32,48,rattle_scheduled,rattle_scheduled,1.599824,12,12,win,AnTT model + encoding
+mix,15,32,48,compact,compact,1.474804,12,12,win,Z3 lane + bounds
+mix,15,32,48,hybrid,hybrid,1.829880,12,12,win,inline Rust + differential tests
+mix,31,0,0,best_simd,hybrid,1.525249,12,12,win,AnTT model + encoding
+mix,31,0,0,dispatch,hybrid,1.348675,12,12,win,AnTT model + encoding
+mix,31,0,0,cached,hybrid,1.614415,11,12,win,AnTT model + encoding
+mix,31,0,0,rattle_compact,rattle_compact,1.419494,12,12,win,AnTT model + encoding
+mix,31,0,0,rattle_scheduled,rattle_scheduled,1.564775,11,12,win,AnTT model + encoding
+mix,31,0,0,compact,compact,1.559473,12,12,win,Z3 lane + bounds
+mix,31,0,0,hybrid,hybrid,1.525249,12,12,win,AnTT model + encoding
+mix,31,0,16,best_simd,rattle_scheduled,1.495548,12,12,win,AnTT model + encoding
+mix,31,0,16,dispatch,rattle_scheduled,1.294374,12,12,win,AnTT model + encoding
+mix,31,0,16,cached,rattle_scheduled,1.531431,12,12,win,AnTT model + encoding
+mix,31,0,16,rattle_compact,rattle_compact,1.500604,12,12,win,AnTT model + encoding
+mix,31,0,16,rattle_scheduled,rattle_scheduled,1.495548,12,12,win,AnTT model + encoding
+mix,31,0,16,compact,compact,1.533327,12,12,win,Z3 lane + bounds
+mix,31,0,16,hybrid,hybrid,1.570547,12,12,win,AnTT model + encoding
+mix,31,4,4,best_simd,compact,1.700659,11,12,win,Z3 lane + bounds
+mix,31,4,4,dispatch,compact,1.374914,12,12,win,Z3 lane + bounds
+mix,31,4,4,cached,compact,1.669287,12,12,win,Z3 lane + bounds
+mix,31,4,4,rattle_compact,rattle_compact,1.644632,11,12,win,AnTT model + encoding
+mix,31,4,4,rattle_scheduled,rattle_scheduled,1.867382,12,12,win,AnTT model + encoding
+mix,31,4,4,compact,compact,1.700659,11,12,win,Z3 lane + bounds
+mix,31,4,4,hybrid,hybrid,1.744441,12,12,win,AnTT model + encoding
+mix,31,32,48,best_simd,compact,1.713525,12,12,win,Z3 lane + bounds
+mix,31,32,48,dispatch,compact,1.333506,12,12,win,Z3 lane + bounds
+mix,31,32,48,cached,compact,1.727485,12,12,win,Z3 lane + bounds
+mix,31,32,48,rattle_compact,rattle_compact,1.707019,12,12,win,AnTT model + encoding
+mix,31,32,48,rattle_scheduled,rattle_scheduled,1.893700,12,12,win,AnTT model + encoding
+mix,31,32,48,compact,compact,1.713525,12,12,win,Z3 lane + bounds
+mix,31,32,48,hybrid,hybrid,1.826093,12,12,win,AnTT model + encoding
+mix,64,0,0,best_simd,avx512,1.159385,12,12,win,Z3 lane + bounds
+mix,64,0,0,dispatch,reference,0.680958,0,12,fallback,Rust fallback
+mix,64,0,0,cached,reference,1.212261,12,12,fallback,Rust fallback
+mix,64,0,0,rattle_compact,rattle_compact,0.810228,0,12,unconfirmed,AnTT model + encoding
+mix,64,0,0,rattle_scheduled,rattle_scheduled,1.007981,7,12,unconfirmed,AnTT model + encoding
+mix,64,0,0,compact,compact,0.887042,0,12,unconfirmed,Z3 lane + bounds
+mix,64,0,0,hybrid,hybrid,0.951174,3,12,unconfirmed,AnTT model + encoding
+mix,64,0,16,best_simd,compact,1.454314,12,12,win,Z3 lane + bounds
+mix,64,0,16,dispatch,compact,1.011986,7,12,unconfirmed,Z3 lane + bounds
+mix,64,0,16,cached,compact,1.463239,12,12,win,Z3 lane + bounds
+mix,64,0,16,rattle_compact,rattle_compact,1.371998,12,12,win,AnTT model + encoding
+mix,64,0,16,rattle_scheduled,rattle_scheduled,1.594832,12,12,win,AnTT model + encoding
+mix,64,0,16,compact,compact,1.454314,12,12,win,Z3 lane + bounds
+mix,64,0,16,hybrid,hybrid,1.538119,12,12,win,AnTT model + encoding
+mix,64,4,4,best_simd,hybrid,1.530953,12,12,win,AnTT model + encoding
+mix,64,4,4,dispatch,hybrid,1.183438,12,12,win,AnTT model + encoding
+mix,64,4,4,cached,hybrid,1.370956,12,12,win,AnTT model + encoding
+mix,64,4,4,rattle_compact,rattle_compact,1.292021,12,12,win,AnTT model + encoding
+mix,64,4,4,rattle_scheduled,rattle_scheduled,1.584370,12,12,win,AnTT model + encoding
+mix,64,4,4,compact,compact,1.465326,12,12,win,Z3 lane + bounds
+mix,64,4,4,hybrid,hybrid,1.530953,12,12,win,AnTT model + encoding
+mix,64,32,48,best_simd,hybrid,1.500481,12,12,win,AnTT model + encoding
+mix,64,32,48,dispatch,hybrid,1.135067,12,12,win,AnTT model + encoding
+mix,64,32,48,cached,hybrid,1.375590,12,12,win,AnTT model + encoding
+mix,64,32,48,rattle_compact,rattle_compact,1.300511,12,12,win,AnTT model + encoding
+mix,64,32,48,rattle_scheduled,rattle_scheduled,1.488387,12,12,win,AnTT model + encoding
+mix,64,32,48,compact,compact,1.365473,12,12,win,Z3 lane + bounds
+mix,64,32,48,hybrid,hybrid,1.500481,12,12,win,AnTT model + encoding
+mix,257,0,0,best_simd,avx2,0.890764,0,12,unconfirmed,Z3 lane + bounds
+mix,257,0,0,dispatch,reference,0.998399,6,12,fallback,Rust fallback
+mix,257,0,0,cached,reference,0.993902,6,12,fallback,Rust fallback
+mix,257,0,0,rattle_compact,rattle_compact,0.918449,0,12,unconfirmed,AnTT model + encoding
+mix,257,0,0,rattle_scheduled,rattle_scheduled,0.866817,0,12,unconfirmed,AnTT model + encoding
+mix,257,0,0,compact,compact,0.881955,0,12,unconfirmed,Z3 lane + bounds
+mix,257,0,0,hybrid,hybrid,0.839759,0,12,unconfirmed,AnTT model + encoding
+mix,257,0,16,best_simd,avx512,1.005427,8,12,unconfirmed,Z3 lane + bounds
+mix,257,0,16,dispatch,reference,0.974143,1,12,fallback,Rust fallback
+mix,257,0,16,cached,reference,0.996501,6,12,fallback,Rust fallback
+mix,257,0,16,rattle_compact,rattle_compact,0.968674,2,12,unconfirmed,AnTT model + encoding
+mix,257,0,16,rattle_scheduled,rattle_scheduled,0.909437,0,12,unconfirmed,AnTT model + encoding
+mix,257,0,16,compact,compact,1.045559,8,12,unconfirmed,Z3 lane + bounds
+mix,257,0,16,hybrid,hybrid,0.906319,0,12,unconfirmed,AnTT model + encoding
+mix,257,4,4,best_simd,compact,1.086266,12,12,unconfirmed,Z3 lane + bounds
+mix,257,4,4,dispatch,reference,1.008046,7,12,fallback,Rust fallback
+mix,257,4,4,cached,reference,0.998421,5,12,fallback,Rust fallback
+mix,257,4,4,rattle_compact,rattle_compact,0.976736,4,12,unconfirmed,AnTT model + encoding
+mix,257,4,4,rattle_scheduled,rattle_scheduled,0.903475,0,12,unconfirmed,AnTT model + encoding
+mix,257,4,4,compact,compact,1.086266,12,12,unconfirmed,Z3 lane + bounds
+mix,257,4,4,hybrid,hybrid,0.897325,0,12,unconfirmed,AnTT model + encoding
+mix,257,32,48,best_simd,unroll4,1.023758,10,12,unconfirmed,Z3 lane + bounds
+mix,257,32,48,dispatch,reference,0.985503,4,12,fallback,Rust fallback
+mix,257,32,48,cached,reference,0.987750,4,12,fallback,Rust fallback
+mix,257,32,48,rattle_compact,rattle_compact,0.986020,3,12,unconfirmed,AnTT model + encoding
+mix,257,32,48,rattle_scheduled,rattle_scheduled,0.951921,3,12,unconfirmed,AnTT model + encoding
+mix,257,32,48,compact,compact,1.064788,10,12,unconfirmed,Z3 lane + bounds
+mix,257,32,48,hybrid,hybrid,0.912317,1,12,unconfirmed,AnTT model + encoding
+mix,1024,0,0,best_simd,rattle_compact,0.993412,6,12,unconfirmed,AnTT model + encoding
+mix,1024,0,0,dispatch,reference,1.016293,7,12,fallback,Rust fallback
+mix,1024,0,0,cached,reference,0.968382,5,12,fallback,Rust fallback
+mix,1024,0,0,rattle_compact,rattle_compact,0.993412,6,12,unconfirmed,AnTT model + encoding
+mix,1024,0,0,rattle_scheduled,rattle_scheduled,1.036023,11,12,unconfirmed,AnTT model + encoding
+mix,1024,0,0,compact,compact,0.853906,0,12,unconfirmed,Z3 lane + bounds
+mix,1024,0,0,hybrid,hybrid,1.023043,7,12,unconfirmed,AnTT model + encoding
+mix,1024,0,16,best_simd,aligned,0.974728,3,12,unconfirmed,Z3 lane + bounds
+mix,1024,0,16,dispatch,reference,0.993508,5,12,fallback,Rust fallback
+mix,1024,0,16,cached,reference,1.007274,8,12,fallback,Rust fallback
+mix,1024,0,16,rattle_compact,rattle_compact,0.923143,2,12,unconfirmed,AnTT model + encoding
+mix,1024,0,16,rattle_scheduled,rattle_scheduled,0.892784,0,12,unconfirmed,AnTT model + encoding
+mix,1024,0,16,compact,compact,1.004638,7,12,unconfirmed,Z3 lane + bounds
+mix,1024,0,16,hybrid,hybrid,0.874891,0,12,unconfirmed,AnTT model + encoding
+mix,1024,4,4,best_simd,aligned,1.136500,12,12,win,Z3 lane + bounds
+mix,1024,4,4,dispatch,aligned,1.144214,11,12,win,Z3 lane + bounds
+mix,1024,4,4,cached,aligned,1.153108,12,12,win,Z3 lane + bounds
+mix,1024,4,4,rattle_compact,rattle_compact,0.905394,1,12,unconfirmed,AnTT model + encoding
+mix,1024,4,4,rattle_scheduled,rattle_scheduled,0.879115,2,12,unconfirmed,AnTT model + encoding
+mix,1024,4,4,compact,compact,1.006038,8,12,unconfirmed,Z3 lane + bounds
+mix,1024,4,4,hybrid,hybrid,0.870607,1,12,unconfirmed,AnTT model + encoding
+mix,1024,32,48,best_simd,aligned,1.033658,7,12,unconfirmed,Z3 lane + bounds
+mix,1024,32,48,dispatch,reference,0.926510,3,12,fallback,Rust fallback
+mix,1024,32,48,cached,reference,0.995868,6,12,fallback,Rust fallback
+mix,1024,32,48,rattle_compact,rattle_compact,0.949057,3,12,unconfirmed,AnTT model + encoding
+mix,1024,32,48,rattle_scheduled,rattle_scheduled,0.874685,3,12,unconfirmed,AnTT model + encoding
+mix,1024,32,48,compact,compact,0.974716,5,12,unconfirmed,Z3 lane + bounds
+mix,1024,32,48,hybrid,hybrid,0.900133,1,12,unconfirmed,AnTT model + encoding
+mix,8192,0,0,best_simd,unroll4,0.984321,5,12,unconfirmed,Z3 lane + bounds
+mix,8192,0,0,dispatch,reference,1.028708,8,12,fallback,Rust fallback
+mix,8192,0,0,cached,reference,0.948994,5,12,fallback,Rust fallback
+mix,8192,0,0,rattle_compact,rattle_compact,0.979698,3,12,unconfirmed,AnTT model + encoding
+mix,8192,0,0,rattle_scheduled,rattle_scheduled,1.010650,7,12,unconfirmed,AnTT model + encoding
+mix,8192,0,0,compact,compact,0.984430,4,12,unconfirmed,Z3 lane + bounds
+mix,8192,0,0,hybrid,hybrid,1.020720,7,12,unconfirmed,AnTT model + encoding
+mix,8192,0,16,best_simd,unroll4,1.037971,11,12,unconfirmed,Z3 lane + bounds
+mix,8192,0,16,dispatch,reference,0.923603,5,12,fallback,Rust fallback
+mix,8192,0,16,cached,reference,0.938667,3,12,fallback,Rust fallback
+mix,8192,0,16,rattle_compact,rattle_compact,0.960431,4,12,unconfirmed,AnTT model + encoding
+mix,8192,0,16,rattle_scheduled,rattle_scheduled,1.007406,6,12,unconfirmed,AnTT model + encoding
+mix,8192,0,16,compact,compact,0.988158,5,12,unconfirmed,Z3 lane + bounds
+mix,8192,0,16,hybrid,hybrid,0.975658,3,12,unconfirmed,AnTT model + encoding
+mix,8192,4,4,best_simd,aligned,1.181245,12,12,win,Z3 lane + bounds
+mix,8192,4,4,dispatch,aligned,1.165110,11,12,win,Z3 lane + bounds
+mix,8192,4,4,cached,aligned,1.183958,12,12,win,Z3 lane + bounds
+mix,8192,4,4,rattle_compact,rattle_compact,1.017048,7,12,unconfirmed,AnTT model + encoding
+mix,8192,4,4,rattle_scheduled,rattle_scheduled,1.006258,8,12,unconfirmed,AnTT model + encoding
+mix,8192,4,4,compact,compact,1.022964,7,12,unconfirmed,Z3 lane + bounds
+mix,8192,4,4,hybrid,hybrid,1.011856,8,12,unconfirmed,AnTT model + encoding
+mix,8192,32,48,best_simd,hybrid,0.965015,3,12,unconfirmed,AnTT model + encoding
+mix,8192,32,48,dispatch,reference,1.018839,7,12,fallback,Rust fallback
+mix,8192,32,48,cached,reference,1.012106,7,12,fallback,Rust fallback
+mix,8192,32,48,rattle_compact,rattle_compact,0.982168,5,12,unconfirmed,AnTT model + encoding
+mix,8192,32,48,rattle_scheduled,rattle_scheduled,0.995934,6,12,unconfirmed,AnTT model + encoding
+mix,8192,32,48,compact,compact,0.977401,5,12,unconfirmed,Z3 lane + bounds
+mix,8192,32,48,hybrid,hybrid,0.965015,3,12,unconfirmed,AnTT model + encoding
+mix,65536,0,0,best_simd,rattle_compact,0.971419,4,12,unconfirmed,AnTT model + encoding
+mix,65536,0,0,dispatch,reference,1.011481,8,12,fallback,Rust fallback
+mix,65536,0,0,cached,reference,1.012951,6,12,fallback,Rust fallback
+mix,65536,0,0,rattle_compact,rattle_compact,0.971419,4,12,unconfirmed,AnTT model + encoding
+mix,65536,0,0,rattle_scheduled,rattle_scheduled,0.975448,5,12,unconfirmed,AnTT model + encoding
+mix,65536,0,0,compact,compact,0.906099,2,12,unconfirmed,Z3 lane + bounds
+mix,65536,0,0,hybrid,hybrid,0.969730,3,12,unconfirmed,AnTT model + encoding
+mix,65536,0,16,best_simd,avx2,0.972931,2,12,unconfirmed,Z3 lane + bounds
+mix,65536,0,16,dispatch,reference,0.978223,3,12,fallback,Rust fallback
+mix,65536,0,16,cached,reference,1.021879,9,12,fallback,Rust fallback
+mix,65536,0,16,rattle_compact,rattle_compact,0.961796,0,12,unconfirmed,AnTT model + encoding
+mix,65536,0,16,rattle_scheduled,rattle_scheduled,0.968989,2,12,unconfirmed,AnTT model + encoding
+mix,65536,0,16,compact,compact,0.946604,3,12,unconfirmed,Z3 lane + bounds
+mix,65536,0,16,hybrid,hybrid,0.986660,5,12,unconfirmed,AnTT model + encoding
+mix,65536,4,4,best_simd,aligned,1.149675,11,12,win,Z3 lane + bounds
+mix,65536,4,4,dispatch,reference,1.013664,7,12,fallback,Rust fallback
+mix,65536,4,4,cached,aligned,1.148451,12,12,win,Z3 lane + bounds
+mix,65536,4,4,rattle_compact,rattle_compact,0.998992,5,12,unconfirmed,AnTT model + encoding
+mix,65536,4,4,rattle_scheduled,rattle_scheduled,1.023032,8,12,unconfirmed,AnTT model + encoding
+mix,65536,4,4,compact,compact,0.955941,5,12,unconfirmed,Z3 lane + bounds
+mix,65536,4,4,hybrid,hybrid,1.004454,6,12,unconfirmed,AnTT model + encoding
+mix,65536,32,48,best_simd,hybrid,0.929929,2,12,unconfirmed,AnTT model + encoding
+mix,65536,32,48,dispatch,reference,0.980985,5,12,fallback,Rust fallback
+mix,65536,32,48,cached,reference,1.018925,6,12,fallback,Rust fallback
+mix,65536,32,48,rattle_compact,rattle_compact,0.937723,4,12,unconfirmed,AnTT model + encoding
+mix,65536,32,48,rattle_scheduled,rattle_scheduled,0.998978,6,12,unconfirmed,AnTT model + encoding
+mix,65536,32,48,compact,compact,0.983079,4,12,unconfirmed,Z3 lane + bounds
+mix,65536,32,48,hybrid,hybrid,0.929929,2,12,unconfirmed,AnTT model + encoding
+mix,1048576,0,0,best_simd,hybrid,1.093561,9,12,unconfirmed,AnTT model + encoding
+mix,1048576,0,0,dispatch,reference,1.014654,6,12,fallback,Rust fallback
+mix,1048576,0,0,cached,reference,1.066896,7,12,fallback,Rust fallback
+mix,1048576,0,0,rattle_compact,rattle_compact,1.076366,10,12,unconfirmed,AnTT model + encoding
+mix,1048576,0,0,rattle_scheduled,rattle_scheduled,1.029379,7,12,unconfirmed,AnTT model + encoding
+mix,1048576,0,0,compact,compact,0.954634,3,12,unconfirmed,Z3 lane + bounds
+mix,1048576,0,0,hybrid,hybrid,1.093561,9,12,unconfirmed,AnTT model + encoding
+mix,1048576,0,16,best_simd,aligned,0.983929,5,12,unconfirmed,Z3 lane + bounds
+mix,1048576,0,16,dispatch,reference,0.994229,5,12,fallback,Rust fallback
+mix,1048576,0,16,cached,reference,0.995280,5,12,fallback,Rust fallback
+mix,1048576,0,16,rattle_compact,rattle_compact,0.940187,1,12,unconfirmed,AnTT model + encoding
+mix,1048576,0,16,rattle_scheduled,rattle_scheduled,0.959514,1,12,unconfirmed,AnTT model + encoding
+mix,1048576,0,16,compact,compact,0.945095,4,12,unconfirmed,Z3 lane + bounds
+mix,1048576,0,16,hybrid,hybrid,0.958468,2,12,unconfirmed,AnTT model + encoding
+mix,1048576,4,4,best_simd,aligned,1.044371,8,12,unconfirmed,Z3 lane + bounds
+mix,1048576,4,4,dispatch,reference,0.976892,5,12,fallback,Rust fallback
+mix,1048576,4,4,cached,reference,0.958071,4,12,fallback,Rust fallback
+mix,1048576,4,4,rattle_compact,rattle_compact,0.920064,2,12,unconfirmed,AnTT model + encoding
+mix,1048576,4,4,rattle_scheduled,rattle_scheduled,0.916266,1,12,unconfirmed,AnTT model + encoding
+mix,1048576,4,4,compact,compact,0.971540,4,12,unconfirmed,Z3 lane + bounds
+mix,1048576,4,4,hybrid,hybrid,0.923697,3,12,unconfirmed,AnTT model + encoding
+mix,1048576,32,48,best_simd,avx2,1.064974,7,12,unconfirmed,Z3 lane + bounds
+mix,1048576,32,48,dispatch,reference,0.836288,4,12,fallback,Rust fallback
+mix,1048576,32,48,cached,reference,0.987063,5,12,fallback,Rust fallback
+mix,1048576,32,48,rattle_compact,rattle_compact,0.936732,5,12,unconfirmed,AnTT model + encoding
+mix,1048576,32,48,rattle_scheduled,rattle_scheduled,0.955840,3,12,unconfirmed,AnTT model + encoding
+mix,1048576,32,48,compact,compact,0.941047,1,12,unconfirmed,Z3 lane + bounds
+mix,1048576,32,48,hybrid,hybrid,0.993260,6,12,unconfirmed,AnTT model + encoding
+threshold,1,0,0,best_simd,hybrid,0.907278,5,12,unconfirmed,inline Rust + differential tests
+threshold,1,0,0,dispatch,reference,0.907595,4,12,fallback,Rust fallback
+threshold,1,0,0,cached,reference,1.006072,6,12,fallback,Rust fallback
+threshold,1,0,0,rattle_compact,rattle_compact,0.759241,0,12,unconfirmed,AnTT model + encoding
+threshold,1,0,0,rattle_scheduled,rattle_scheduled,0.691606,0,12,unconfirmed,AnTT model + encoding
+threshold,1,0,0,compact,compact,0.819770,1,12,unconfirmed,Z3 lane + bounds
+threshold,1,0,0,hybrid,hybrid,0.907278,5,12,unconfirmed,inline Rust + differential tests
+threshold,1,0,16,best_simd,avx2,0.857358,0,12,unconfirmed,Z3 lane + bounds
+threshold,1,0,16,dispatch,reference,1.238457,8,12,fallback,Rust fallback
+threshold,1,0,16,cached,reference,1.125659,12,12,fallback,Rust fallback
+threshold,1,0,16,rattle_compact,rattle_compact,0.813730,0,12,unconfirmed,AnTT model + encoding
+threshold,1,0,16,rattle_scheduled,rattle_scheduled,0.724902,0,12,unconfirmed,AnTT model + encoding
+threshold,1,0,16,compact,compact,0.912191,1,12,unconfirmed,Z3 lane + bounds
+threshold,1,0,16,hybrid,hybrid,1.350163,9,12,unconfirmed,inline Rust + differential tests
+threshold,1,4,4,best_simd,aligned,0.816939,1,12,unconfirmed,Z3 lane + bounds
+threshold,1,4,4,dispatch,reference,1.008005,8,12,fallback,Rust fallback
+threshold,1,4,4,cached,reference,1.122575,12,12,fallback,Rust fallback
+threshold,1,4,4,rattle_compact,rattle_compact,0.812817,1,12,unconfirmed,AnTT model + encoding
+threshold,1,4,4,rattle_scheduled,rattle_scheduled,0.688424,0,12,unconfirmed,AnTT model + encoding
+threshold,1,4,4,compact,compact,0.900889,1,12,unconfirmed,Z3 lane + bounds
+threshold,1,4,4,hybrid,hybrid,1.490609,12,12,win,inline Rust + differential tests
+threshold,1,32,48,best_simd,rattle_compact,0.724025,0,12,unconfirmed,AnTT model + encoding
+threshold,1,32,48,dispatch,reference,0.884315,0,12,fallback,Rust fallback
+threshold,1,32,48,cached,reference,0.993899,5,12,fallback,Rust fallback
+threshold,1,32,48,rattle_compact,rattle_compact,0.724025,0,12,unconfirmed,AnTT model + encoding
+threshold,1,32,48,rattle_scheduled,rattle_scheduled,0.608228,0,12,unconfirmed,AnTT model + encoding
+threshold,1,32,48,compact,compact,0.797754,0,12,unconfirmed,Z3 lane + bounds
+threshold,1,32,48,hybrid,hybrid,0.889402,0,12,unconfirmed,inline Rust + differential tests
+threshold,7,0,0,best_simd,hybrid,2.016129,12,12,win,inline Rust + differential tests
+threshold,7,0,0,dispatch,hybrid,1.691759,12,12,win,inline Rust + differential tests
+threshold,7,0,0,cached,hybrid,1.795398,12,12,win,inline Rust + differential tests
+threshold,7,0,0,rattle_compact,rattle_compact,1.425261,12,12,win,AnTT model + encoding
+threshold,7,0,0,rattle_scheduled,rattle_scheduled,1.430777,12,12,win,AnTT model + encoding
+threshold,7,0,0,compact,compact,1.658232,12,12,win,Z3 lane + bounds
+threshold,7,0,0,hybrid,hybrid,2.016129,12,12,win,inline Rust + differential tests
+threshold,7,0,16,best_simd,hybrid,2.048334,12,12,win,inline Rust + differential tests
+threshold,7,0,16,dispatch,hybrid,1.659070,12,12,win,inline Rust + differential tests
+threshold,7,0,16,cached,hybrid,1.835369,12,12,win,inline Rust + differential tests
+threshold,7,0,16,rattle_compact,rattle_compact,1.474363,12,12,win,AnTT model + encoding
+threshold,7,0,16,rattle_scheduled,rattle_scheduled,1.438685,12,12,win,AnTT model + encoding
+threshold,7,0,16,compact,compact,1.655522,12,12,win,Z3 lane + bounds
+threshold,7,0,16,hybrid,hybrid,2.048334,12,12,win,inline Rust + differential tests
+threshold,7,4,4,best_simd,hybrid,2.004048,12,12,win,inline Rust + differential tests
+threshold,7,4,4,dispatch,hybrid,1.671298,12,12,win,inline Rust + differential tests
+threshold,7,4,4,cached,hybrid,1.806367,12,12,win,inline Rust + differential tests
+threshold,7,4,4,rattle_compact,rattle_compact,1.440447,12,12,win,AnTT model + encoding
+threshold,7,4,4,rattle_scheduled,rattle_scheduled,1.437680,12,12,win,AnTT model + encoding
+threshold,7,4,4,compact,compact,1.667127,12,12,win,Z3 lane + bounds
+threshold,7,4,4,hybrid,hybrid,2.004048,12,12,win,inline Rust + differential tests
+threshold,7,32,48,best_simd,hybrid,1.998885,12,12,win,inline Rust + differential tests
+threshold,7,32,48,dispatch,hybrid,1.655068,12,12,win,inline Rust + differential tests
+threshold,7,32,48,cached,hybrid,1.842353,12,12,win,inline Rust + differential tests
+threshold,7,32,48,rattle_compact,rattle_compact,1.424873,12,12,win,AnTT model + encoding
+threshold,7,32,48,rattle_scheduled,rattle_scheduled,1.418203,12,12,win,AnTT model + encoding
+threshold,7,32,48,compact,compact,1.656618,12,12,win,Z3 lane + bounds
+threshold,7,32,48,hybrid,hybrid,1.998885,12,12,win,inline Rust + differential tests
+threshold,8,0,0,best_simd,hybrid,0.991429,5,12,unconfirmed,inline Rust + differential tests
+threshold,8,0,0,dispatch,reference,0.863799,2,12,fallback,Rust fallback
+threshold,8,0,0,cached,reference,1.007803,9,12,fallback,Rust fallback
+threshold,8,0,0,rattle_compact,rattle_compact,0.991653,5,12,unconfirmed,AnTT model + encoding
+threshold,8,0,0,rattle_scheduled,rattle_scheduled,0.858332,0,12,unconfirmed,AnTT model + encoding
+threshold,8,0,0,compact,compact,0.997681,5,12,unconfirmed,Z3 lane + bounds
+threshold,8,0,0,hybrid,hybrid,0.991429,5,12,unconfirmed,inline Rust + differential tests
+threshold,8,0,16,best_simd,avx2,1.007467,7,12,unconfirmed,Z3 lane + bounds
+threshold,8,0,16,dispatch,reference,0.839494,0,12,fallback,Rust fallback
+threshold,8,0,16,cached,reference,1.013844,7,12,fallback,Rust fallback
+threshold,8,0,16,rattle_compact,rattle_compact,0.939612,2,12,unconfirmed,AnTT model + encoding
+threshold,8,0,16,rattle_scheduled,rattle_scheduled,0.889272,0,12,unconfirmed,AnTT model + encoding
+threshold,8,0,16,compact,compact,1.018165,7,12,unconfirmed,Z3 lane + bounds
+threshold,8,0,16,hybrid,hybrid,1.035955,9,12,unconfirmed,inline Rust + differential tests
+threshold,8,4,4,best_simd,compact,0.982253,4,12,unconfirmed,Z3 lane + bounds
+threshold,8,4,4,dispatch,reference,0.859925,0,12,fallback,Rust fallback
+threshold,8,4,4,cached,reference,0.992300,4,12,fallback,Rust fallback
+threshold,8,4,4,rattle_compact,rattle_compact,1.002672,8,12,unconfirmed,AnTT model + encoding
+threshold,8,4,4,rattle_scheduled,rattle_scheduled,0.842959,0,12,unconfirmed,AnTT model + encoding
+threshold,8,4,4,compact,compact,0.982253,4,12,unconfirmed,Z3 lane + bounds
+threshold,8,4,4,hybrid,hybrid,1.001630,7,12,unconfirmed,inline Rust + differential tests
+threshold,8,32,48,best_simd,hybrid,0.997489,5,12,unconfirmed,inline Rust + differential tests
+threshold,8,32,48,dispatch,reference,0.922635,0,12,fallback,Rust fallback
+threshold,8,32,48,cached,reference,0.999718,6,12,fallback,Rust fallback
+threshold,8,32,48,rattle_compact,rattle_compact,1.003509,8,12,unconfirmed,AnTT model + encoding
+threshold,8,32,48,rattle_scheduled,rattle_scheduled,0.923940,2,12,unconfirmed,AnTT model + encoding
+threshold,8,32,48,compact,compact,0.998721,3,12,unconfirmed,Z3 lane + bounds
+threshold,8,32,48,hybrid,hybrid,0.997489,5,12,unconfirmed,inline Rust + differential tests
+threshold,15,0,0,best_simd,hybrid,2.079253,12,12,win,inline Rust + differential tests
+threshold,15,0,0,dispatch,hybrid,1.914154,12,12,win,inline Rust + differential tests
+threshold,15,0,0,cached,hybrid,1.966703,12,12,win,inline Rust + differential tests
+threshold,15,0,0,rattle_compact,rattle_compact,1.541294,12,12,win,AnTT model + encoding
+threshold,15,0,0,rattle_scheduled,rattle_scheduled,1.580541,12,12,win,AnTT model + encoding
+threshold,15,0,0,compact,compact,1.565574,12,12,win,Z3 lane + bounds
+threshold,15,0,0,hybrid,hybrid,2.079253,12,12,win,inline Rust + differential tests
+threshold,15,0,16,best_simd,hybrid,2.099249,12,12,win,inline Rust + differential tests
+threshold,15,0,16,dispatch,hybrid,1.816319,12,12,win,inline Rust + differential tests
+threshold,15,0,16,cached,hybrid,1.946677,12,12,win,inline Rust + differential tests
+threshold,15,0,16,rattle_compact,rattle_compact,1.568238,12,12,win,AnTT model + encoding
+threshold,15,0,16,rattle_scheduled,rattle_scheduled,1.545861,12,12,win,AnTT model + encoding
+threshold,15,0,16,compact,compact,1.557210,11,12,win,Z3 lane + bounds
+threshold,15,0,16,hybrid,hybrid,2.099249,12,12,win,inline Rust + differential tests
+threshold,15,4,4,best_simd,hybrid,2.138526,12,12,win,inline Rust + differential tests
+threshold,15,4,4,dispatch,hybrid,2.006324,12,12,win,inline Rust + differential tests
+threshold,15,4,4,cached,hybrid,1.988459,12,12,win,inline Rust + differential tests
+threshold,15,4,4,rattle_compact,rattle_compact,1.614201,12,12,win,AnTT model + encoding
+threshold,15,4,4,rattle_scheduled,rattle_scheduled,1.580772,12,12,win,AnTT model + encoding
+threshold,15,4,4,compact,compact,1.622298,12,12,win,Z3 lane + bounds
+threshold,15,4,4,hybrid,hybrid,2.138526,12,12,win,inline Rust + differential tests
+threshold,15,32,48,best_simd,hybrid,2.086429,12,12,win,inline Rust + differential tests
+threshold,15,32,48,dispatch,hybrid,2.055597,12,12,win,inline Rust + differential tests
+threshold,15,32,48,cached,hybrid,2.064487,12,12,win,inline Rust + differential tests
+threshold,15,32,48,rattle_compact,rattle_compact,1.732406,12,12,win,AnTT model + encoding
+threshold,15,32,48,rattle_scheduled,rattle_scheduled,1.507925,11,12,win,AnTT model + encoding
+threshold,15,32,48,compact,compact,1.653015,12,12,win,Z3 lane + bounds
+threshold,15,32,48,hybrid,hybrid,2.086429,12,12,win,inline Rust + differential tests
+threshold,31,0,0,best_simd,hybrid,1.534752,12,12,win,AnTT model + encoding
+threshold,31,0,0,dispatch,hybrid,1.372616,10,12,win,AnTT model + encoding
+threshold,31,0,0,cached,hybrid,1.478013,12,12,win,AnTT model + encoding
+threshold,31,0,0,rattle_compact,rattle_compact,1.450849,11,12,win,AnTT model + encoding
+threshold,31,0,0,rattle_scheduled,rattle_scheduled,1.566776,12,12,win,AnTT model + encoding
+threshold,31,0,0,compact,compact,1.396257,12,12,win,Z3 lane + bounds
+threshold,31,0,0,hybrid,hybrid,1.534752,12,12,win,AnTT model + encoding
+threshold,31,0,16,best_simd,rattle_scheduled,1.472569,12,12,win,AnTT model + encoding
+threshold,31,0,16,dispatch,rattle_scheduled,1.225593,11,12,win,AnTT model + encoding
+threshold,31,0,16,cached,rattle_scheduled,1.425948,12,12,win,AnTT model + encoding
+threshold,31,0,16,rattle_compact,rattle_compact,1.392132,12,12,win,AnTT model + encoding
+threshold,31,0,16,rattle_scheduled,rattle_scheduled,1.472569,12,12,win,AnTT model + encoding
+threshold,31,0,16,compact,compact,1.455775,12,12,win,Z3 lane + bounds
+threshold,31,0,16,hybrid,hybrid,1.445505,12,12,win,AnTT model + encoding
+threshold,31,4,4,best_simd,hybrid,1.479443,12,12,win,AnTT model + encoding
+threshold,31,4,4,dispatch,hybrid,1.264103,12,12,win,AnTT model + encoding
+threshold,31,4,4,cached,hybrid,1.421209,11,12,win,AnTT model + encoding
+threshold,31,4,4,rattle_compact,rattle_compact,1.444583,12,12,win,AnTT model + encoding
+threshold,31,4,4,rattle_scheduled,rattle_scheduled,1.454622,12,12,win,AnTT model + encoding
+threshold,31,4,4,compact,compact,1.465821,11,12,win,Z3 lane + bounds
+threshold,31,4,4,hybrid,hybrid,1.479443,12,12,win,AnTT model + encoding
+threshold,31,32,48,best_simd,hybrid,1.527353,12,12,win,AnTT model + encoding
+threshold,31,32,48,dispatch,hybrid,1.230613,11,12,win,AnTT model + encoding
+threshold,31,32,48,cached,hybrid,1.511672,10,12,win,AnTT model + encoding
+threshold,31,32,48,rattle_compact,rattle_compact,1.474537,12,12,win,AnTT model + encoding
+threshold,31,32,48,rattle_scheduled,rattle_scheduled,1.438745,11,12,win,AnTT model + encoding
+threshold,31,32,48,compact,compact,1.496365,12,12,win,Z3 lane + bounds
+threshold,31,32,48,hybrid,hybrid,1.527353,12,12,win,AnTT model + encoding
+threshold,64,0,0,best_simd,avx512,1.007921,6,12,unconfirmed,Z3 lane + bounds
+threshold,64,0,0,dispatch,reference,0.847631,2,12,fallback,Rust fallback
+threshold,64,0,0,cached,reference,0.962962,4,12,fallback,Rust fallback
+threshold,64,0,0,rattle_compact,rattle_compact,0.918598,3,12,unconfirmed,AnTT model + encoding
+threshold,64,0,0,rattle_scheduled,rattle_scheduled,0.977141,5,12,unconfirmed,AnTT model + encoding
+threshold,64,0,0,compact,compact,0.951536,2,12,unconfirmed,Z3 lane + bounds
+threshold,64,0,0,hybrid,hybrid,1.006179,6,12,unconfirmed,AnTT model + encoding
+threshold,64,0,16,best_simd,rattle_scheduled,2.284107,12,12,win,AnTT model + encoding
+threshold,64,0,16,dispatch,rattle_scheduled,2.011671,12,12,win,AnTT model + encoding
+threshold,64,0,16,cached,rattle_scheduled,2.325803,12,12,win,AnTT model + encoding
+threshold,64,0,16,rattle_compact,rattle_compact,2.313860,12,12,win,AnTT model + encoding
+threshold,64,0,16,rattle_scheduled,rattle_scheduled,2.284107,12,12,win,AnTT model + encoding
+threshold,64,0,16,compact,compact,2.370332,12,12,win,Z3 lane + bounds
+threshold,64,0,16,hybrid,hybrid,2.373274,12,12,win,AnTT model + encoding
+threshold,64,4,4,best_simd,rattle_scheduled,2.129460,12,12,win,AnTT model + encoding
+threshold,64,4,4,dispatch,rattle_scheduled,2.023156,12,12,win,AnTT model + encoding
+threshold,64,4,4,cached,rattle_scheduled,2.191568,12,12,win,AnTT model + encoding
+threshold,64,4,4,rattle_compact,rattle_compact,2.006788,12,12,win,AnTT model + encoding
+threshold,64,4,4,rattle_scheduled,rattle_scheduled,2.129460,12,12,win,AnTT model + encoding
+threshold,64,4,4,compact,compact,2.044253,12,12,win,Z3 lane + bounds
+threshold,64,4,4,hybrid,hybrid,2.137020,12,12,win,AnTT model + encoding
+threshold,64,32,48,best_simd,hybrid,1.637582,12,12,win,AnTT model + encoding
+threshold,64,32,48,dispatch,hybrid,1.345419,12,12,win,AnTT model + encoding
+threshold,64,32,48,cached,hybrid,1.621240,12,12,win,AnTT model + encoding
+threshold,64,32,48,rattle_compact,rattle_compact,1.383522,12,12,win,AnTT model + encoding
+threshold,64,32,48,rattle_scheduled,rattle_scheduled,1.539368,12,12,win,AnTT model + encoding
+threshold,64,32,48,compact,compact,1.574247,12,12,win,Z3 lane + bounds
+threshold,64,32,48,hybrid,hybrid,1.637582,12,12,win,AnTT model + encoding
+threshold,257,0,0,best_simd,compact,1.046903,12,12,unconfirmed,Z3 lane + bounds
+threshold,257,0,0,dispatch,reference,0.999250,6,12,fallback,Rust fallback
+threshold,257,0,0,cached,reference,0.999280,6,12,fallback,Rust fallback
+threshold,257,0,0,rattle_compact,rattle_compact,0.909890,0,12,unconfirmed,AnTT model + encoding
+threshold,257,0,0,rattle_scheduled,rattle_scheduled,0.832756,0,12,unconfirmed,AnTT model + encoding
+threshold,257,0,0,compact,compact,1.046903,12,12,unconfirmed,Z3 lane + bounds
+threshold,257,0,0,hybrid,hybrid,0.833669,1,12,unconfirmed,AnTT model + encoding
+threshold,257,0,16,best_simd,avx2,0.995267,6,12,unconfirmed,Z3 lane + bounds
+threshold,257,0,16,dispatch,reference,0.980324,2,12,fallback,Rust fallback
+threshold,257,0,16,cached,reference,1.002597,7,12,fallback,Rust fallback
+threshold,257,0,16,rattle_compact,rattle_compact,0.993489,4,12,unconfirmed,AnTT model + encoding
+threshold,257,0,16,rattle_scheduled,rattle_scheduled,0.949017,1,12,unconfirmed,AnTT model + encoding
+threshold,257,0,16,compact,compact,1.040649,11,12,unconfirmed,Z3 lane + bounds
+threshold,257,0,16,hybrid,hybrid,0.947503,1,12,unconfirmed,AnTT model + encoding
+threshold,257,4,4,best_simd,compact,1.098662,11,12,unconfirmed,Z3 lane + bounds
+threshold,257,4,4,dispatch,reference,1.003646,6,12,fallback,Rust fallback
+threshold,257,4,4,cached,reference,1.003610,7,12,fallback,Rust fallback
+threshold,257,4,4,rattle_compact,rattle_compact,0.983276,2,12,unconfirmed,AnTT model + encoding
+threshold,257,4,4,rattle_scheduled,rattle_scheduled,0.946502,3,12,unconfirmed,AnTT model + encoding
+threshold,257,4,4,compact,compact,1.098662,11,12,unconfirmed,Z3 lane + bounds
+threshold,257,4,4,hybrid,hybrid,0.939873,0,12,unconfirmed,AnTT model + encoding
+threshold,257,32,48,best_simd,compact,1.050452,10,12,unconfirmed,Z3 lane + bounds
+threshold,257,32,48,dispatch,reference,0.971562,2,12,fallback,Rust fallback
+threshold,257,32,48,cached,reference,1.008612,7,12,fallback,Rust fallback
+threshold,257,32,48,rattle_compact,rattle_compact,0.968432,2,12,unconfirmed,AnTT model + encoding
+threshold,257,32,48,rattle_scheduled,rattle_scheduled,0.872583,0,12,unconfirmed,AnTT model + encoding
+threshold,257,32,48,compact,compact,1.050452,10,12,unconfirmed,Z3 lane + bounds
+threshold,257,32,48,hybrid,hybrid,0.904562,1,12,unconfirmed,AnTT model + encoding
+threshold,1024,0,0,best_simd,aligned,1.078955,8,12,unconfirmed,Z3 lane + bounds
+threshold,1024,0,0,dispatch,reference,1.011068,8,12,fallback,Rust fallback
+threshold,1024,0,0,cached,reference,0.997284,6,12,fallback,Rust fallback
+threshold,1024,0,0,rattle_compact,rattle_compact,1.013132,10,12,unconfirmed,AnTT model + encoding
+threshold,1024,0,0,rattle_scheduled,rattle_scheduled,0.954876,2,12,unconfirmed,AnTT model + encoding
+threshold,1024,0,0,compact,compact,1.116588,10,12,win,Z3 lane + bounds
+threshold,1024,0,0,hybrid,hybrid,0.956917,2,12,unconfirmed,AnTT model + encoding
+threshold,1024,0,16,best_simd,avx2,1.014048,9,12,unconfirmed,Z3 lane + bounds
+threshold,1024,0,16,dispatch,reference,1.019640,9,12,fallback,Rust fallback
+threshold,1024,0,16,cached,reference,1.011919,8,12,fallback,Rust fallback
+threshold,1024,0,16,rattle_compact,rattle_compact,0.913330,2,12,unconfirmed,AnTT model + encoding
+threshold,1024,0,16,rattle_scheduled,rattle_scheduled,0.881954,0,12,unconfirmed,AnTT model + encoding
+threshold,1024,0,16,compact,compact,1.029550,8,12,unconfirmed,Z3 lane + bounds
+threshold,1024,0,16,hybrid,hybrid,0.899443,1,12,unconfirmed,AnTT model + encoding
+threshold,1024,4,4,best_simd,aligned,1.442621,12,12,win,Z3 lane + bounds
+threshold,1024,4,4,dispatch,aligned,1.371205,12,12,win,Z3 lane + bounds
+threshold,1024,4,4,cached,aligned,1.430551,11,12,win,Z3 lane + bounds
+threshold,1024,4,4,rattle_compact,rattle_compact,0.913184,1,12,unconfirmed,AnTT model + encoding
+threshold,1024,4,4,rattle_scheduled,rattle_scheduled,0.920993,3,12,unconfirmed,AnTT model + encoding
+threshold,1024,4,4,compact,compact,1.089135,11,12,unconfirmed,Z3 lane + bounds
+threshold,1024,4,4,hybrid,hybrid,0.921828,2,12,unconfirmed,AnTT model + encoding
+threshold,1024,32,48,best_simd,aligned,1.066124,11,12,unconfirmed,Z3 lane + bounds
+threshold,1024,32,48,dispatch,reference,1.000326,6,12,fallback,Rust fallback
+threshold,1024,32,48,cached,reference,1.003001,6,12,fallback,Rust fallback
+threshold,1024,32,48,rattle_compact,rattle_compact,0.889582,0,12,unconfirmed,AnTT model + encoding
+threshold,1024,32,48,rattle_scheduled,rattle_scheduled,0.864790,0,12,unconfirmed,AnTT model + encoding
+threshold,1024,32,48,compact,compact,1.035585,9,12,unconfirmed,Z3 lane + bounds
+threshold,1024,32,48,hybrid,hybrid,0.870120,0,12,unconfirmed,AnTT model + encoding
+threshold,8192,0,0,best_simd,rattle_scheduled,1.008830,6,12,unconfirmed,AnTT model + encoding
+threshold,8192,0,0,dispatch,reference,0.999872,6,12,fallback,Rust fallback
+threshold,8192,0,0,cached,reference,0.995508,4,12,fallback,Rust fallback
+threshold,8192,0,0,rattle_compact,rattle_compact,0.976637,2,12,unconfirmed,AnTT model + encoding
+threshold,8192,0,0,rattle_scheduled,rattle_scheduled,1.008830,6,12,unconfirmed,AnTT model + encoding
+threshold,8192,0,0,compact,compact,1.016432,9,12,unconfirmed,Z3 lane + bounds
+threshold,8192,0,0,hybrid,hybrid,0.962946,3,12,unconfirmed,AnTT model + encoding
+threshold,8192,0,16,best_simd,aligned,1.109291,12,12,win,Z3 lane + bounds
+threshold,8192,0,16,dispatch,reference,1.033316,8,12,fallback,Rust fallback
+threshold,8192,0,16,cached,reference,1.010738,8,12,fallback,Rust fallback
+threshold,8192,0,16,rattle_compact,rattle_compact,0.945019,3,12,unconfirmed,AnTT model + encoding
+threshold,8192,0,16,rattle_scheduled,rattle_scheduled,0.994145,6,12,unconfirmed,AnTT model + encoding
+threshold,8192,0,16,compact,compact,1.059827,12,12,unconfirmed,Z3 lane + bounds
+threshold,8192,0,16,hybrid,hybrid,0.966708,4,12,unconfirmed,AnTT model + encoding
+threshold,8192,4,4,best_simd,aligned,1.214243,11,12,win,Z3 lane + bounds
+threshold,8192,4,4,dispatch,reference,1.000164,6,12,fallback,Rust fallback
+threshold,8192,4,4,cached,aligned,1.197366,10,12,win,Z3 lane + bounds
+threshold,8192,4,4,rattle_compact,rattle_compact,0.954192,0,12,unconfirmed,AnTT model + encoding
+threshold,8192,4,4,rattle_scheduled,rattle_scheduled,1.000603,6,12,unconfirmed,AnTT model + encoding
+threshold,8192,4,4,compact,compact,1.025828,8,12,unconfirmed,Z3 lane + bounds
+threshold,8192,4,4,hybrid,hybrid,1.010351,6,12,unconfirmed,AnTT model + encoding
+threshold,8192,32,48,best_simd,aligned,1.120577,12,12,win,Z3 lane + bounds
+threshold,8192,32,48,dispatch,reference,0.998961,6,12,fallback,Rust fallback
+threshold,8192,32,48,cached,reference,1.000655,7,12,fallback,Rust fallback
+threshold,8192,32,48,rattle_compact,rattle_compact,1.003181,7,12,unconfirmed,AnTT model + encoding
+threshold,8192,32,48,rattle_scheduled,rattle_scheduled,0.951425,2,12,unconfirmed,AnTT model + encoding
+threshold,8192,32,48,compact,compact,1.107230,10,12,win,Z3 lane + bounds
+threshold,8192,32,48,hybrid,hybrid,0.968587,2,12,unconfirmed,AnTT model + encoding
+threshold,65536,0,0,best_simd,avx512,1.000311,6,12,unconfirmed,Z3 lane + bounds
+threshold,65536,0,0,dispatch,reference,0.994165,6,12,fallback,Rust fallback
+threshold,65536,0,0,cached,reference,1.013134,7,12,fallback,Rust fallback
+threshold,65536,0,0,rattle_compact,rattle_compact,0.991585,4,12,unconfirmed,AnTT model + encoding
+threshold,65536,0,0,rattle_scheduled,rattle_scheduled,0.969099,3,12,unconfirmed,AnTT model + encoding
+threshold,65536,0,0,compact,compact,0.998350,5,12,unconfirmed,Z3 lane + bounds
+threshold,65536,0,0,hybrid,hybrid,0.982064,3,12,unconfirmed,AnTT model + encoding
+threshold,65536,0,16,best_simd,aligned,1.133991,11,12,win,Z3 lane + bounds
+threshold,65536,0,16,dispatch,reference,1.016933,8,12,fallback,Rust fallback
+threshold,65536,0,16,cached,reference,1.001583,9,12,fallback,Rust fallback
+threshold,65536,0,16,rattle_compact,rattle_compact,0.976369,3,12,unconfirmed,AnTT model + encoding
+threshold,65536,0,16,rattle_scheduled,rattle_scheduled,0.998064,5,12,unconfirmed,AnTT model + encoding
+threshold,65536,0,16,compact,compact,1.038141,9,12,unconfirmed,Z3 lane + bounds
+threshold,65536,0,16,hybrid,hybrid,0.993298,5,12,unconfirmed,AnTT model + encoding
+threshold,65536,4,4,best_simd,aligned,1.208330,12,12,win,Z3 lane + bounds
+threshold,65536,4,4,dispatch,aligned,1.210082,12,12,win,Z3 lane + bounds
+threshold,65536,4,4,cached,aligned,1.205878,12,12,win,Z3 lane + bounds
+threshold,65536,4,4,rattle_compact,rattle_compact,0.967074,2,12,unconfirmed,AnTT model + encoding
+threshold,65536,4,4,rattle_scheduled,rattle_scheduled,1.024949,8,12,unconfirmed,AnTT model + encoding
+threshold,65536,4,4,compact,compact,1.074540,11,12,unconfirmed,Z3 lane + bounds
+threshold,65536,4,4,hybrid,hybrid,1.024789,10,12,unconfirmed,AnTT model + encoding
+threshold,65536,32,48,best_simd,aligned,1.132988,12,12,win,Z3 lane + bounds
+threshold,65536,32,48,dispatch,aligned,1.118892,12,12,win,Z3 lane + bounds
+threshold,65536,32,48,cached,aligned,1.154753,12,12,win,Z3 lane + bounds
+threshold,65536,32,48,rattle_compact,rattle_compact,0.962979,5,12,unconfirmed,AnTT model + encoding
+threshold,65536,32,48,rattle_scheduled,rattle_scheduled,0.968382,2,12,unconfirmed,AnTT model + encoding
+threshold,65536,32,48,compact,compact,1.067837,11,12,unconfirmed,Z3 lane + bounds
+threshold,65536,32,48,hybrid,hybrid,0.968362,1,12,unconfirmed,AnTT model + encoding
+threshold,1048576,0,0,best_simd,avx2,1.021779,8,12,unconfirmed,Z3 lane + bounds
+threshold,1048576,0,0,dispatch,reference,0.993906,6,12,fallback,Rust fallback
+threshold,1048576,0,0,cached,reference,1.001479,7,12,fallback,Rust fallback
+threshold,1048576,0,0,rattle_compact,rattle_compact,1.066295,10,12,unconfirmed,AnTT model + encoding
+threshold,1048576,0,0,rattle_scheduled,rattle_scheduled,1.079438,11,12,unconfirmed,AnTT model + encoding
+threshold,1048576,0,0,compact,compact,1.046432,8,12,unconfirmed,Z3 lane + bounds
+threshold,1048576,0,0,hybrid,hybrid,1.041519,8,12,unconfirmed,AnTT model + encoding
+threshold,1048576,0,16,best_simd,aligned,0.938125,2,12,unconfirmed,Z3 lane + bounds
+threshold,1048576,0,16,dispatch,reference,1.013060,6,12,fallback,Rust fallback
+threshold,1048576,0,16,cached,reference,0.977247,5,12,fallback,Rust fallback
+threshold,1048576,0,16,rattle_compact,rattle_compact,0.891508,0,12,unconfirmed,AnTT model + encoding
+threshold,1048576,0,16,rattle_scheduled,rattle_scheduled,0.954732,5,12,unconfirmed,AnTT model + encoding
+threshold,1048576,0,16,compact,compact,0.964130,4,12,unconfirmed,Z3 lane + bounds
+threshold,1048576,0,16,hybrid,hybrid,0.958009,5,12,unconfirmed,AnTT model + encoding
+threshold,1048576,4,4,best_simd,aligned,1.081315,10,12,unconfirmed,Z3 lane + bounds
+threshold,1048576,4,4,dispatch,aligned,1.051468,10,12,unconfirmed,Z3 lane + bounds
+threshold,1048576,4,4,cached,reference,1.012049,7,12,fallback,Rust fallback
+threshold,1048576,4,4,rattle_compact,rattle_compact,0.984109,3,12,unconfirmed,AnTT model + encoding
+threshold,1048576,4,4,rattle_scheduled,rattle_scheduled,0.952281,4,12,unconfirmed,AnTT model + encoding
+threshold,1048576,4,4,compact,compact,0.969872,4,12,unconfirmed,Z3 lane + bounds
+threshold,1048576,4,4,hybrid,hybrid,0.918412,0,12,unconfirmed,AnTT model + encoding
+threshold,1048576,32,48,best_simd,compact,0.947659,3,12,unconfirmed,Z3 lane + bounds
+threshold,1048576,32,48,dispatch,reference,0.994579,6,12,fallback,Rust fallback
+threshold,1048576,32,48,cached,reference,1.066041,8,12,fallback,Rust fallback
+threshold,1048576,32,48,rattle_compact,rattle_compact,0.905336,2,12,unconfirmed,AnTT model + encoding
+threshold,1048576,32,48,rattle_scheduled,rattle_scheduled,0.938279,3,12,unconfirmed,AnTT model + encoding
+threshold,1048576,32,48,compact,compact,0.947659,3,12,unconfirmed,Z3 lane + bounds
+threshold,1048576,32,48,hybrid,hybrid,0.887504,1,12,unconfirmed,AnTT model + encoding

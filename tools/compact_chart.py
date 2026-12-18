@@ -24,9 +24,9 @@ def case(row):
     return row["function"], row["elements"], row["src_mod64"], row["dst_mod64"]
 
 
-def load(directory):
-    """Keep every relevant measurement and identify comparable triples."""
-    by_mode = {mode: set() for mode in MODES}
+def load(directory, modes=MODES):
+    """Keep every relevant measurement and identify comparable cases."""
+    by_mode = {mode: set() for mode in modes}
     rows = []
     with (directory / "summary.csv").open(encoding="utf8", newline="") as source:
         reader = csv.DictReader(source)
@@ -34,7 +34,7 @@ def load(directory):
             raise ValueError("Expected a SIMD synthesis summary.csv")
         for row in reader:
             mode = row["mode"]
-            if mode not in MODES:
+            if mode not in modes:
                 continue
             for name in ("elements", "wins", "pairs"):
                 row[name] = int(row[name])
@@ -53,12 +53,28 @@ def load(directory):
             rows.append(row)
     common = set.intersection(*by_mode.values())
     if not common:
-        raise ValueError("No matching cases for rattle, rattle_compact and compact")
+        raise ValueError("No matching cases for " + ", ".join(modes))
     for row in rows:
         row["matched"] = case(row) in common
     path = directory / "run.json"
     meta = json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
     return rows, meta
+
+
+def drawing_tools(out):
+    def text(x, y, value, size=18, color=INK, bold=False, anchor="start", mono=False):
+        face = ' font-family="DejaVu Sans Mono, monospace"' if mono else ""
+        out.append(
+            f'<text x="{x:g}" y="{y}" fill="{color}" font-weight="{700 if bold else 400}"'
+            f' font-size="{size}" text-anchor="{anchor}"{face}>{escape(value)}</text>'
+        )
+
+    def rect(x, y, w, h, color, r=0):
+        out.append(
+            f'<rect x="{x:.2f}" y="{y}" width="{w:.2f}" height="{h}" fill="{color}" rx="{r}"/>'
+        )
+
+    return text, rect
 
 
 def draw(rows, meta):
@@ -98,17 +114,7 @@ def draw(rows, meta):
         '<rect width="100%" height="100%" fill="#fff"/>',
     ]
 
-    def text(x, y, value, size=18, color=INK, bold=False, anchor="start", mono=False):
-        face = ' font-family="DejaVu Sans Mono, monospace"' if mono else ""
-        out.append(
-            f'<text x="{x:g}" y="{y}" fill="{color}" font-weight="{700 if bold else 400}"'
-            f' font-size="{size}" text-anchor="{anchor}"{face}>{escape(value)}</text>'
-        )
-
-    def rect(x, y, w, h, color, r=0):
-        out.append(
-            f'<rect x="{x:.2f}" y="{y}" width="{w:.2f}" height="{h}" fill="{color}" rx="{r}"/>'
-        )
+    text, rect = drawing_tools(out)
 
     text(left, 34, "SIMD BRIDGE    /    HOLDOUT RESULTS", 16, "#086966", True)
     if partial or meta.get("errors"):
@@ -254,7 +260,7 @@ def draw(rows, meta):
 
 PAGE = Template("""<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SIMD Bridge | Compact kernel comparison</title>
+<title>SIMD Bridge | $title</title>
 <style>
 *{box-sizing:border-box} body{margin:0;background:#f4f8fa;color:#122e3a;font:16px/1.48 system-ui,sans-serif}
 main{background:white;margin:auto;max-width:1512px} figure{overflow:auto;margin:0}
@@ -292,7 +298,7 @@ function refresh(){
     row.hidden=active.some(s=>row.dataset[s.name]!==s.value);
     if(!row.hidden) {count++; if(row.dataset.outcome==="win") wins++;}
   }
-  for(const g of cells) g.classList.toggle("selected",active.length===3&&active.every(s=>g.dataset[s.name]===s.value));
+  for(const g of cells) g.classList.toggle("selected",active.length===Object.keys(g.dataset).length&&active.every(s=>g.dataset[s.name]===s.value));
   document.querySelector("output").textContent=count+" of "+rows.length+" measurements shown · "+wins+" wins";
   document.querySelector(".table").scrollTop=0;
 }
@@ -318,7 +324,7 @@ refresh();
 </script></html>""")
 
 
-def webpage(rows, svg):
+def webpage(rows, svg, modes=MODES, title="Compact kernel comparison"):
     fields = {
         "fn": "Function",
         "size": "Elements",
@@ -359,7 +365,7 @@ def webpage(rows, svg):
         color, fg = colors(float(speed))
         table.append(
             f'<tr {attrs}><td><code>{escape(label)}</code></td><td data-num="{elements}">{elements:,}</td>'
-            f"<td>{escape(layout)}</td><td>{MODES[mode]}</td>"
+            f"<td>{escape(layout)}</td><td>{escape(modes[mode])}</td>"
             f'<td data-num="{escape(speed)}" style="background:{color};color:{fg}">{escape(speed)}×</td>'
             f'<td data-num="{row["wins"] / row["pairs"]}">{row["wins"]} / {row["pairs"]}</td>'
             f"<td>{escape(row['outcome'])}</td><td>{escape(row['evidence'])}</td></tr>"
@@ -370,10 +376,11 @@ def webpage(rows, svg):
             f'<label>{field}<select name="{key}"><option value="">All</option>'
         )
         for value in sorted(options[key], key=int if key == "size" else str):
-            name = MODES[value] if key == "mode" else value
+            name = modes[value] if key == "mode" else value
             filters.append(f'<option value="{escape(value)}">{escape(name)}</option>')
         filters.append("</select></label>")
     return PAGE.substitute(
+        title=escape(title),
         chart=svg,
         filters="".join(filters),
         table="\n".join(table),
