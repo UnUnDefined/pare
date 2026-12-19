@@ -39,6 +39,14 @@ MODES = {
         "Hybrid",
         "Inline Rust below {cutoff} elements, then scheduled Rattle on AVX2.",
     ),
+    "specialized": (
+        "Specialized",
+        "Fixed lengths for short calls and aligned AVX2 stores for long slices.",
+    ),
+    "peeled": (
+        "Aligned Rattle",
+        "Rust aligns the output, then calls the scheduled kernel.",
+    ),
     "compact": (
         "Compact Rust SIMD",
         "Direct Rust intrinsics for comparison with the compact Rattle loop.",

@@ -1,0 +1,22 @@
+{
+  "tiny_limit": 16,
+  "baseline": "original Rust",
+  "cpu": "AMD EPYC 9V74 80-Core Processor",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\nLLVM version: 23.1.5\n",
+  "flags": "-C opt-level=3 -C target-cpu=native",
+  "affinity": [
+    2
+  ],
+  "source_sha256": "ed8f69cb69179d2888ee8d627c9d39326ee92fc6e8ee941188354b0877561d23",
+  "sizes": "1..65,95..97,127..129,191..193,255..257,511..513,1023..1025",
+  "layouts": "0:0",
+  "pairs": 12,
+  "raw_sha256": {
+    "kernel-01": "97f9feb4008ecf758d4802ee8d96a2d584073fb978041805b24602a10593ac65",
+    "kernel-02": "aef60db4b8f8c8322099ce0b13271300e487c40eefc141983119ce4982d1e445",
+    "kernel-03": "da865590d3c31bc9e68c1ff3aba64626d1bbc4706be9b05db6b30b0a566ac9c7",
+    "kernel-04": "38a6e8fe2cc695370a3077c919c4f6d7aa81ca75f97ec4cb2f66d2e31856a845",
+    "kernel-05": "6bcfc4677c8c672b77b3e631a27ba9a11bed5092cb629c912a69ea3859d9757a",
+    "kernel-06": "7fbb35c0c84fb508e5e40eff2e32ec9bd82946e17118f7ebe9d83e4441be06dc"
+  }
+}

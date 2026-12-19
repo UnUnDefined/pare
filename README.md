@@ -2,7 +2,7 @@
 
 Discover Rust loops, generate SIMD implementations for elementwise `u32` transforms and measure them against Rust optimized for the same CPU. The tool emits standalone Rust modules for review. Your source stays unchanged.
 
-[**Scheduled AVX2 and short arrays**](results/scheduled/README.md) · [Interactive comparison](results/scheduled/comparison.html) · [Compact SIMD](results/compact/README.md) · [Original synthesis benchmark](results/synthesis/README.md) · [Specification](SPEC.md) · [Proof scope](proof/synthesis/README.md)
+[**Specialization and fusion**](results/specialized/README.md) · [Performance chart](results/specialized/comparison.html) · [Scheduled AVX2 and short arrays](results/scheduled/README.md) · [Interactive comparison](results/scheduled/comparison.html) · [Compact SIMD](results/compact/README.md) · [Original synthesis benchmark](results/synthesis/README.md) · [Specification](SPEC.md) · [Proof scope](proof/synthesis/README.md)
 
 ## Synthesize SIMD for a Rust loop
 
@@ -46,6 +46,33 @@ Open `target/compare/comparison.html` to compare the four direct calls or `perfo
 Whenever scheduled assembly is generated, the module also exposes `apply_hybrid` with the same arguments as `apply`. For 0–15 words it checks equal lengths and runs a fixed-length safe Rust loop inline. For 16 or more it enters the scheduled body on supported CPUs and falls back to Rust elsewhere. The Rust path is tested separately and lies outside the AnTT theorem. The tuner can choose this hybrid unless `--require-rattle` restricts training. The strict run still times it as a control. Untuned `apply` uses the newest requested assembly form when available.
 
 See the [proof strategy](proof/synthesis/README.md), [benchmark methods](results/scheduled/README.md) and [earlier instruction comparison](docs/compact-analysis.md).
+
+### Specialize for a workload
+
+Pass `--specialize --tune` and the lengths and alignments you actually use. This adds a direct `apply_specialized` entry point, a candidate for combining a Rust alignment prefix with scheduled assembly, and a cheaper per-length dispatch policy for short calls. The direct specialization uses Rust and intrinsics. The independently tuned `apply` can still choose other kernels or fall back. Application source and default builds stay unchanged.
+
+```sh
+cargo simd-synthesize examples/synthesis --only mix --against-source --prove \
+  --tune --specialize --sizes 1..65,127,128,129,257,512,1024 \
+  --layouts 0:0,4:4 --out target/special
+python3 tools/audit_synthesis.py target/special --prove
+```
+
+### Combine four calls
+
+If four updates read the same immutable source and the intermediate destination is unobserved, generate `apply_four(dst, src, [a, b, c, d])`. This requires a trusted standalone source file, a full original-source timing run with scheduled Rattle and the pinned checkers. For example, use the [benchmark commands](results/specialized/README.md#reproduce) or a single supported function.
+
+```sh
+cargo simd-synthesize examples/synthesis --only scaled_add --against-source --prove \
+  --rattle "$upstream" --rattle-variant scheduled --specialize --tune \
+  --sizes 1,7,8,15,31,64,257,1024 --layouts 0:0,4:4 --out target/single
+python3 tools/fuse.py target/single target/four --measure --rattle "$upstream" \
+  --source examples/synthesis/src/lib.rs
+python3 tools/fuse.py target/single target/four --prove
+python3 tools/update_chart.py target/single target/four
+```
+
+Review `target/four/kernel-01/generated.rs` and `target/single/comparison.html`. Use the four-update module on its own. Including both versions of the same assembly symbol in one executable can cause a duplicate definition. The tool tries to prove a way to combine the parameters, then generates a single pass. `--factor` also tests an algebraic shortcut for eligible shift recurrences. Rust fusion and glue code remain outside the assembly proof. See [contracts and verification](SPEC.md#four-update-fusion).
 
 ### Call a generated module
 

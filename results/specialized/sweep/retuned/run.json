@@ -1,0 +1,50 @@
+{
+  "cpu": "AMD EPYC 9V74 80-Core Processor",
+  "flags": "-C opt-level=3 -C target-cpu=native",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\nLLVM version: 23.1.5\n",
+  "quick": false,
+  "require_rattle": false,
+  "sizes": "1..65,95..97,127..129,191..193,255..257,511..513,1023..1025",
+  "layouts": "0:0",
+  "affinity": [
+    2
+  ],
+  "baseline": "original Rust",
+  "kernels": [
+    {
+      "function": "scaled_add",
+      "directory": "kernel-01",
+      "metadata_sha256": "5413d0f474931dbac45fc0314794c1f277c05f4c9e0ffac7bc2d6db463db8ee8"
+    },
+    {
+      "function": "saturating",
+      "directory": "kernel-02",
+      "metadata_sha256": "9c3e21e00d90f5da2aa95f733b5fd3d8377df8185b1ade3505008691c6dc59c8"
+    },
+    {
+      "function": "distance",
+      "directory": "kernel-03",
+      "metadata_sha256": "aa0c0eb029905c23007c2d0de37c59800c8acfbfe31889abfbf50e35e5bdef06"
+    },
+    {
+      "function": "blend",
+      "directory": "kernel-04",
+      "metadata_sha256": "7542f4d70383c961436874ac4c216916b7e0be7d17f3cc3e325935e6ac4af121"
+    },
+    {
+      "function": "mix",
+      "directory": "kernel-05",
+      "metadata_sha256": "da1cb5a671d4b32a4115c54a84502497429746b0908c0d4d47e27da63c2955ac"
+    },
+    {
+      "function": "threshold",
+      "directory": "kernel-06",
+      "metadata_sha256": "65686a8b220be84a27017679e9fd0aae234fcc92664dd978782c9b9bd6e0f398"
+    }
+  ],
+  "errors": [],
+  "specialize": true,
+  "tiny_limit": 16,
+  "dispatch_wins": 236,
+  "cases": 498
+}

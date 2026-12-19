@@ -15,6 +15,7 @@ from audit import require
 import optimize as opt
 import proof
 import synth_codegen as gen
+import specialize
 import synth_rattle
 import synth_smt
 from synthesize import ASSEMBLY_FORMS, COLUMNS, digest, direct_modes, evidence, linked
@@ -33,15 +34,21 @@ def metrics(folder, run, meta, label, direct):
     ranking = opt.read_scores(folder / "train.csv", jobs, training)
     leaders = {k: max(choices, key=lambda op: ranking[k, op]) for k in cases}
     trained = opt.train(jobs, ranking, training)
-    policies = {"dispatch": trained, "cached": trained}
+    pooled = run.get("specialize", False)
+    dispatch = (
+        specialize.pooled(cases, ranking, training, choices) if pooled else trained
+    )
+    policies = {"dispatch": dispatch, "cached": trained}
     for stage in ("confirm", "validate"):
         jobs = {
             key: [mode for mode, table in policies.items() if key in table]
-            for key in trained
+            for key in sorted(set(dispatch) | set(trained))
         }
         scores = opt.read_scores(folder / f"{stage}.csv", jobs, pairs)
         policies = {
-            mode: opt.validate(table, scores, pairs, mode)
+            mode: specialize.pooled(table, scores, pairs)
+            if pooled and mode == "dispatch"
+            else opt.validate(table, scores, pairs, mode)
             for mode, table in policies.items()
         }
     for mode, field in (("dispatch", "picks"), ("cached", "cached_picks")):
@@ -169,11 +176,19 @@ def audit(folder, kernel=None, elf=None, rattle=None, prove=False, variant=None)
         require(meta["plan"] == gen.lower(meta["ir"]["expr"]), "lowering differs")
         choices = meta["choices"]
         variants = tuple(v for v in gen.RATTLE_VARIANTS if meta.get(v) is not None)
-        if "rattle_scheduled" in variants:
+        specialized = run.get("specialize", False)
+        if specialized:
+            require(
+                tuned
+                and meta.get("fixed_lengths")
+                == specialize.lengths(opt.workload(run["sizes"], run["layouts"])),
+                "specialization lengths differ",
+            )
+        if specialized or "rattle_scheduled" in variants:
             require(
                 run.get("tiny_limit") == gen.TINY_LIMIT, "tiny path boundary differs"
             )
-        direct = direct_modes(variants)
+        direct = direct_modes(variants, specialized)
         require(
             choices
             and len(set(choices)) == len(choices)

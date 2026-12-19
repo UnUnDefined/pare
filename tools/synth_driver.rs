@@ -7,10 +7,29 @@ use std::{
 };
 
 mod generated;
-pub type Op = fn(&mut [u32], &[u32], u32);
+#[cfg(four_updates)]
+pub type Scale = [u32; 4];
+#[cfg(not(four_updates))]
+pub type Scale = u32;
+
+#[cfg(four_updates)]
+fn keys(k: u32) -> Scale {
+    [
+        k,
+        k.wrapping_mul(0x9e37_79b9).wrapping_add(3),
+        k.rotate_right(7) ^ 0x65b1_2539,
+        k.wrapping_add(0x53c9_78af).rotate_left(13),
+    ]
+}
+#[cfg(not(four_updates))]
+fn keys(k: u32) -> Scale {
+    k
+}
+
+pub type Op = fn(&mut [u32], &[u32], Scale);
 type Choice = (&'static str, Op);
 
-fn apply_oracle(dst: &mut [u32], src: &[u32], k: u32) {
+fn apply_oracle(dst: &mut [u32], src: &[u32], k: Scale) {
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = generated::oracle(*d, s, k);
     }
@@ -34,7 +53,7 @@ fn check_mismatches(choices: &[Choice]) -> usize {
             // Suppress the expected panic only for this call. The worker is single-threaded.
             let original = panic::take_hook();
             panic::set_hook(Box::new(|_| {}));
-            let caught = panic::catch_unwind(AssertUnwindSafe(|| op(&mut dst, &src, 7)));
+            let caught = panic::catch_unwind(AssertUnwindSafe(|| op(&mut dst, &src, keys(7))));
             panic::set_hook(original);
             assert!(
                 caught.is_err(),
@@ -68,6 +87,7 @@ fn differential(choices: &[Choice]) -> usize {
         let mut want = initial.clone();
         let mut got = initial.clone();
         for k in EDGE.into_iter().chain([random()]) {
+            let k = keys(k);
             // Fixed allocations allow both pointers to sweep every u32 residue mod 64.
             for s in 0..16 {
                 let input = &src[s..s + n];
@@ -81,7 +101,7 @@ fn differential(choices: &[Choice]) -> usize {
                         if got != want {
                             let i = got.iter().zip(&want).position(|(a, b)| a != b).unwrap();
                             panic!(
-                                "{name} n={n} src={s} dst={d} k={k} index={i}: got {}, expected {}",
+                                "{name} n={n} src={s} dst={d} k={k:?} index={i}: got {}, expected {}",
                                 got[i], want[i]
                             );
                         }
@@ -165,14 +185,14 @@ mod guard {
         // SAFETY: both mappings remain live with these protections through the calls.
         let input = unsafe { slice::from_raw_parts(src.middle(), words) };
         let output = unsafe { slice::from_raw_parts_mut(dst.middle(), words) };
-        let expected = generated::oracle(17, 0x8000_0003, 7);
+        let expected = generated::oracle(17, 0x8000_0003, super::keys(7));
         let mut count = 0;
         for &(name, op) in choices {
             for n in (0..=64).chain(256..=287) {
                 for s in [0, words - n] {
                     for d in [0, words - n] {
                         output.fill(17);
-                        op(&mut output[d..d + n], &input[s..s + n], 7);
+                        op(&mut output[d..d + n], &input[s..s + n], super::keys(7));
                         assert!(
                             output[..d].iter().all(|&x| x == 17)
                                 && output[d..d + n].iter().all(|&x| x == expected)
@@ -212,7 +232,7 @@ fn buffer(n: usize, residue: usize, mem: &mut [u32]) -> &mut [u32] {
 }
 
 #[inline(never)]
-fn batch(op: Op, dst: &mut [u32], src: &[u32], scale: u32, initial: u32, reps: u64) -> u64 {
+fn batch(op: Op, dst: &mut [u32], src: &[u32], scale: Scale, initial: u32, reps: u64) -> u64 {
     dst.fill(initial);
     let op = black_box(op);
     let scale = black_box(scale);
@@ -260,7 +280,7 @@ fn bench(line: &str) {
             *op = generated::cached(dst, src);
         }
     }
-    let scale = 0x9876_5431 ^ (seed as u32).wrapping_mul(0x14236);
+    let scale = keys(0x9876_5431 ^ (seed as u32).wrapping_mul(0x14236));
     let initial = 0xfedc_ba05 ^ (seed as u32).wrapping_mul(0x6ac47);
     let target = micros as u64 * 1000;
     let mut reps = 1;

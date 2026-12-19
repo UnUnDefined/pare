@@ -1,0 +1,321 @@
+{
+  "sizes": "1,7,8,15,31,64,257,1024,8192,65536,1048576",
+  "layouts": "0:0,0:16,4:4,32:48",
+  "cpu": "AMD EPYC 9V74 80-Core Processor",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\nLLVM version: 23.1.5\n",
+  "flags": "-C opt-level=3 -C target-cpu=native",
+  "affinity": [
+    2
+  ],
+  "cases": 264,
+  "baseline": "four original Rust calls",
+  "archive_sha256": "ed8f69cb69179d2888ee8d627c9d39326ee92fc6e8ee941188354b0877561d23",
+  "kernels": {
+    "kernel-01": {
+      "reducer": "add",
+      "lane": {
+        "solver": "Z3",
+        "version": "4.16.0",
+        "scope": "u32 lane IR equivalence and generic 64-bit slice index partition only",
+        "obligations": [
+          {
+            "file": "lane.smt2",
+            "status": "unsat",
+            "sha256": "67e89fa4e0ec768fe1119cd4b133d7ce8bb823733d848d3230b19a0634145d12"
+          },
+          {
+            "file": "bounds-4.smt2",
+            "status": "unsat",
+            "sha256": "4c4a2f08c5bc0a2d891fe6c06abb68b8f68c324d57565ab6f7d12710695ebb6c"
+          },
+          {
+            "file": "bounds-8.smt2",
+            "status": "unsat",
+            "sha256": "33537b9cdb57e51fe5b123c62c706036c32a1c15f23bd407b154b66ec223d32a"
+          },
+          {
+            "file": "bounds-16.smt2",
+            "status": "unsat",
+            "sha256": "da15f8ea9571c2c69da7b8d757fdf2ea8ade0b90298fb528db0e6c93c10c6f4e"
+          },
+          {
+            "file": "bounds-32.smt2",
+            "status": "unsat",
+            "sha256": "62ab8882950a0ab2b4a76eb5550a1b85bc8304362fd5eb5c656b60eeb29c0895"
+          }
+        ]
+      },
+      "checks": {
+        "operations": 4,
+        "differential": 645120,
+        "mismatches": 32,
+        "guard_placements": 1552
+      },
+      "assembly": {
+        "symbol": "bridge_synth_e60aa5b2c09bfed467cc1cbd_scheduled",
+        "bytes": 443,
+        "offset": 110592,
+        "sha256": "267d9faa438ce7dbf9d44c56332ab0ce4856633b34db6517657bcd4e24793e5a",
+        "elf_sha256": "22b839ce02842670e2e7966314396c15da05cf1bb1045f6163bdaf5f7fd1ecac"
+      },
+      "module_sha256": "01379aaa0343224f91cae3c85bf62c8731dc44726c95d9d0786c15ecee43fd76",
+      "raw_sha256": "6fdbffe68b5bef69e4aae07061af0b8664e6c35445123069a6c20fb6d1cf4d9f",
+      "reduction_sha256": "7c77cd9057878941600f3ccec1067e86b41d4087952bd4a37778f219a6f39fdf"
+    },
+    "kernel-02": {
+      "reducer": "saturating_prefix",
+      "lane": {
+        "solver": "Z3",
+        "version": "4.16.0",
+        "scope": "u32 lane IR equivalence and generic 64-bit slice index partition only",
+        "obligations": [
+          {
+            "file": "lane.smt2",
+            "status": "unsat",
+            "sha256": "a2b18352a7884e7a93b3d6a1f7e8b77afcbb118f2c357bdb64356885dd2b0aea"
+          },
+          {
+            "file": "bounds-4.smt2",
+            "status": "unsat",
+            "sha256": "4c4a2f08c5bc0a2d891fe6c06abb68b8f68c324d57565ab6f7d12710695ebb6c"
+          },
+          {
+            "file": "bounds-8.smt2",
+            "status": "unsat",
+            "sha256": "33537b9cdb57e51fe5b123c62c706036c32a1c15f23bd407b154b66ec223d32a"
+          },
+          {
+            "file": "bounds-16.smt2",
+            "status": "unsat",
+            "sha256": "da15f8ea9571c2c69da7b8d757fdf2ea8ade0b90298fb528db0e6c93c10c6f4e"
+          },
+          {
+            "file": "bounds-32.smt2",
+            "status": "unsat",
+            "sha256": "62ab8882950a0ab2b4a76eb5550a1b85bc8304362fd5eb5c656b60eeb29c0895"
+          }
+        ]
+      },
+      "checks": {
+        "operations": 4,
+        "differential": 645120,
+        "mismatches": 32,
+        "guard_placements": 1552
+      },
+      "assembly": {
+        "symbol": "bridge_synth_6a699c8cb65eb85f7e31aab2_scheduled",
+        "bytes": 648,
+        "offset": 109856,
+        "sha256": "64886fe40de8172e9d595f0c0286d2e3553f82445e8180bbf1da7149d4274447",
+        "elf_sha256": "baa5aa34c39bd3882bb71c4f147dec110dff805332fa6074840fe83f24793dbc"
+      },
+      "module_sha256": "49a9a6eaeaa17807f3e82b8434cc05a321be622c0c78d71c7bb8a83a0a8d0e99",
+      "raw_sha256": "0d1999e4bd5974340c246dfb42c6fdf7695a9f9eac00fb3dbbaa1d0c9a2cbe4a",
+      "reduction_sha256": "9fabaf7c6cc011f1743f7baf05668a8d594326dcd79dac0c823b7e9e198c632d"
+    },
+    "kernel-03": {
+      "reducer": null,
+      "lane": {
+        "solver": "Z3",
+        "version": "4.16.0",
+        "scope": "u32 lane IR equivalence and generic 64-bit slice index partition only",
+        "obligations": [
+          {
+            "file": "lane.smt2",
+            "status": "unsat",
+            "sha256": "9b49fc75a829229b15360da59d229377ac8d52571bfe7b73e39626b1339177d1"
+          },
+          {
+            "file": "bounds-4.smt2",
+            "status": "unsat",
+            "sha256": "4c4a2f08c5bc0a2d891fe6c06abb68b8f68c324d57565ab6f7d12710695ebb6c"
+          },
+          {
+            "file": "bounds-8.smt2",
+            "status": "unsat",
+            "sha256": "33537b9cdb57e51fe5b123c62c706036c32a1c15f23bd407b154b66ec223d32a"
+          },
+          {
+            "file": "bounds-16.smt2",
+            "status": "unsat",
+            "sha256": "da15f8ea9571c2c69da7b8d757fdf2ea8ade0b90298fb528db0e6c93c10c6f4e"
+          },
+          {
+            "file": "bounds-32.smt2",
+            "status": "unsat",
+            "sha256": "62ab8882950a0ab2b4a76eb5550a1b85bc8304362fd5eb5c656b60eeb29c0895"
+          }
+        ]
+      },
+      "checks": {
+        "operations": 4,
+        "differential": 645120,
+        "mismatches": 32,
+        "guard_placements": 1552
+      },
+      "assembly": {
+        "symbol": "bridge_synth_f8d13085e3b040bf5ac01fe5_scheduled",
+        "bytes": 744,
+        "offset": 107136,
+        "sha256": "687d51951af6ff687316de07722a165ae32ba0378225c3daa9f8f905326a30cc",
+        "elf_sha256": "513c1c1a255c8db4cef6710791bd42526ef58f5157c25900151df99a3b055130"
+      },
+      "module_sha256": "69c88d2b9d0de62335087f5acf52e2abcaed8afd7d9ced0d88d6c50fdb7668a7",
+      "raw_sha256": "d6444c1069dd6240d7f49e72dc5e425791f0543ac2015c590d9373b72a710141",
+      "reduction_sha256": null
+    },
+    "kernel-04": {
+      "reducer": "or",
+      "lane": {
+        "solver": "Z3",
+        "version": "4.16.0",
+        "scope": "u32 lane IR equivalence and generic 64-bit slice index partition only",
+        "obligations": [
+          {
+            "file": "lane.smt2",
+            "status": "unsat",
+            "sha256": "fcaae1de6d309787f2ebf787d87172a83590cd3050f57dfa4244a7b0b40bb0aa"
+          },
+          {
+            "file": "bounds-4.smt2",
+            "status": "unsat",
+            "sha256": "4c4a2f08c5bc0a2d891fe6c06abb68b8f68c324d57565ab6f7d12710695ebb6c"
+          },
+          {
+            "file": "bounds-8.smt2",
+            "status": "unsat",
+            "sha256": "33537b9cdb57e51fe5b123c62c706036c32a1c15f23bd407b154b66ec223d32a"
+          },
+          {
+            "file": "bounds-16.smt2",
+            "status": "unsat",
+            "sha256": "da15f8ea9571c2c69da7b8d757fdf2ea8ade0b90298fb528db0e6c93c10c6f4e"
+          },
+          {
+            "file": "bounds-32.smt2",
+            "status": "unsat",
+            "sha256": "62ab8882950a0ab2b4a76eb5550a1b85bc8304362fd5eb5c656b60eeb29c0895"
+          }
+        ]
+      },
+      "checks": {
+        "operations": 4,
+        "differential": 645120,
+        "mismatches": 32,
+        "guard_placements": 1552
+      },
+      "assembly": {
+        "symbol": "bridge_synth_40fa4d6c17b4721fcd9917f5_scheduled",
+        "bytes": 525,
+        "offset": 112672,
+        "sha256": "16b1476e90e2a81f5f77ac7e24bc2260a8c2d9a3f54358f7f121af8e4e511e7d",
+        "elf_sha256": "a8498d14c4d0789cf0b9b3da778f8cf552a5294ec7c2a87301abc283cd38d343"
+      },
+      "module_sha256": "581ba56e820cc6caa2bcb9781d8de43184936022dbb5e3749b3851a38854e774",
+      "raw_sha256": "d104b2b739b5fdd8fd73c23a8aa82ccade580c5c47795faa94fa07a548be2d83",
+      "reduction_sha256": "ecc9a6c4de6e309171a0fdf1016248b16733ca95d6f2953c4a4e584076c05740"
+    },
+    "kernel-05": {
+      "reducer": null,
+      "lane": {
+        "solver": "Z3",
+        "version": "4.16.0",
+        "scope": "u32 lane IR equivalence and generic 64-bit slice index partition only",
+        "obligations": [
+          {
+            "file": "lane.smt2",
+            "status": "unsat",
+            "sha256": "3421871d412f57592f91871f055345e9cb571b8448bc461e4ea3d20c05928f3e"
+          },
+          {
+            "file": "bounds-4.smt2",
+            "status": "unsat",
+            "sha256": "4c4a2f08c5bc0a2d891fe6c06abb68b8f68c324d57565ab6f7d12710695ebb6c"
+          },
+          {
+            "file": "bounds-8.smt2",
+            "status": "unsat",
+            "sha256": "33537b9cdb57e51fe5b123c62c706036c32a1c15f23bd407b154b66ec223d32a"
+          },
+          {
+            "file": "bounds-16.smt2",
+            "status": "unsat",
+            "sha256": "da15f8ea9571c2c69da7b8d757fdf2ea8ade0b90298fb528db0e6c93c10c6f4e"
+          },
+          {
+            "file": "bounds-32.smt2",
+            "status": "unsat",
+            "sha256": "62ab8882950a0ab2b4a76eb5550a1b85bc8304362fd5eb5c656b60eeb29c0895"
+          }
+        ]
+      },
+      "checks": {
+        "operations": 4,
+        "differential": 645120,
+        "mismatches": 32,
+        "guard_placements": 1552
+      },
+      "assembly": {
+        "symbol": "bridge_synth_add07469532e361c75b14fc1_scheduled",
+        "bytes": 659,
+        "offset": 108704,
+        "sha256": "b4325a38947443bb8dfa3fea2661f020b87d8aa54cae2a12c81093db838f4935",
+        "elf_sha256": "ae3fb87789892d4d5628305f51e11b33d57cba050d44b2ef033af08d8f0e9748"
+      },
+      "module_sha256": "e3c1e9f0ad80ceb91667ebb395722aa01626511b0fa9c71dfb8704cc9aee09b8",
+      "raw_sha256": "fdf378085d7fa2ccc1fe4f5ceecf6d7ba113db7a4f032350ab1884cd964f2c1e",
+      "reduction_sha256": null
+    },
+    "kernel-06": {
+      "reducer": "min",
+      "lane": {
+        "solver": "Z3",
+        "version": "4.16.0",
+        "scope": "u32 lane IR equivalence and generic 64-bit slice index partition only",
+        "obligations": [
+          {
+            "file": "lane.smt2",
+            "status": "unsat",
+            "sha256": "01cbbc51e44b8bddb3affb8e99635ccc8fd25aceadb6f99e47bc9c23d47167e6"
+          },
+          {
+            "file": "bounds-4.smt2",
+            "status": "unsat",
+            "sha256": "4c4a2f08c5bc0a2d891fe6c06abb68b8f68c324d57565ab6f7d12710695ebb6c"
+          },
+          {
+            "file": "bounds-8.smt2",
+            "status": "unsat",
+            "sha256": "33537b9cdb57e51fe5b123c62c706036c32a1c15f23bd407b154b66ec223d32a"
+          },
+          {
+            "file": "bounds-16.smt2",
+            "status": "unsat",
+            "sha256": "da15f8ea9571c2c69da7b8d757fdf2ea8ade0b90298fb528db0e6c93c10c6f4e"
+          },
+          {
+            "file": "bounds-32.smt2",
+            "status": "unsat",
+            "sha256": "62ab8882950a0ab2b4a76eb5550a1b85bc8304362fd5eb5c656b60eeb29c0895"
+          }
+        ]
+      },
+      "checks": {
+        "operations": 4,
+        "differential": 645120,
+        "mismatches": 32,
+        "guard_placements": 1552
+      },
+      "assembly": {
+        "symbol": "bridge_synth_c2a27fdb37c4be46e106b128_scheduled",
+        "bytes": 668,
+        "offset": 112640,
+        "sha256": "53c0614fe87de9052ae4852ee4086ef74a06aeed074e928cd6d07e9cece197d6",
+        "elf_sha256": "20d594f4b08f5945b5189a4ad304eb5484a80c3108da2ad69fe08cd162ba1a44"
+      },
+      "module_sha256": "e7d6b36429c913cf0921392c079fcfd193670dd22fb7c79941db44b233b23fc4",
+      "raw_sha256": "43082371c31f4da78179745048f49e7066c6621a4b1c3b7ff8fa5071db8533e5",
+      "reduction_sha256": "a309cae765740769c63fed630608f0b7bc0e0d38a0987aeb1adadae4f3976365"
+    }
+  }
+}

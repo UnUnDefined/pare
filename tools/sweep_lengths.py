@@ -14,6 +14,7 @@ from pathlib import Path
 
 from audit import require
 from audit_synthesis import audit
+import fuse
 import optimize
 import scheduled_chart
 from synthesize import COLUMNS, digest, dump, evidence
@@ -23,13 +24,20 @@ LAYOUTS = "0:0"
 PAIRS = 12
 
 
-def sweep(source, out, measure=False):
+def sweep(source, out, measure=False, four=None):
     audit(source)
     run = json.loads((source / "run.json").read_text())
     require(
         "tiny_limit" in run and not run["quick"], "need a full scheduled comparison"
     )
-    modes = list(scheduled_chart.MODES)
+    if four:
+        fuse.audit_four(source, four)
+        batch = json.loads((four / "run.json").read_text())
+        modes = ["rust_fused", "fused"]
+    elif run.get("specialize"):
+        modes = ["rattle_scheduled", "compact", "specialized"]
+    else:
+        modes = list(scheduled_chart.MODES)
     jobs = dict.fromkeys(optimize.workload(SIZES, LAYOUTS), modes)
     meta = {
         key: run[key]
@@ -42,6 +50,8 @@ def sweep(source, out, measure=False):
         pairs=PAIRS,
         raw_sha256={},
     )
+    if four:
+        meta.update(baseline=batch["baseline"], four_sha256=digest(four / "run.json"))
     if measure:
         require(
             meta["affinity"] == sorted(os.sched_getaffinity(0)),
@@ -54,24 +64,27 @@ def sweep(source, out, measure=False):
     for entry in run["kernels"]:
         name = entry["directory"]
         kernel = json.loads((source / name / "kernel.json").read_text())
-        require(
-            set(modes) <= set(kernel["choices"]),
-            f"{name} needs --rattle-variant compare",
-        )
+        if four:
+            record = batch["kernels"][name]
+            expected = record["assembly"]["elf_sha256"]
+        else:
+            require(
+                set(modes) <= set(kernel["choices"]),
+                f"{name} lacks requested direct controls",
+            )
+            expected = kernel["trial_sha256"]
         dest = out / name
         if measure:
-            trial = source / name / "trial"
+            trial = (four or source) / name / "trial"
             require(
-                trial.is_file() and digest(trial) == kernel["trial_sha256"],
+                trial.is_file() and digest(trial) == expected,
                 "missing or changed --keep-elf worker",
             )
             dest.mkdir()
             optimize.measure(
                 trial.resolve(), jobs, "holdout", PAIRS, 1000, dest, argv=("bench",)
             )
-            require(
-                digest(trial) == kernel["trial_sha256"], "worker changed during timing"
-            )
+            require(digest(trial) == expected, "worker changed during timing")
         raw = dest / "holdout.csv"
         meta["raw_sha256"][name] = digest(raw)
         scores = optimize.read_scores(raw, jobs, PAIRS)
@@ -87,7 +100,9 @@ def sweep(source, out, measure=False):
                     count,
                     PAIRS,
                     "win" if won else "unconfirmed",
-                    evidence(mode, kernel["smt"], key[0]),
+                    fuse.evidence(mode, record["reducer"], key[0])
+                    if four
+                    else evidence(mode, kernel["smt"], key[0]),
                 ]
             )
     summary = out / "summary.csv"
@@ -95,7 +110,8 @@ def sweep(source, out, measure=False):
     if measure:
         dump(manifest, meta)
         summary.write_text(output.getvalue())
-        scheduled_chart.render(out)
+        if not four and not run.get("specialize"):
+            scheduled_chart.render(out)
     require(
         json.loads(manifest.read_text()) == meta, "sweep metadata or raw timings differ"
     )
@@ -105,10 +121,13 @@ def sweep(source, out, measure=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="full --rattle-variant compare run")
+    parser.add_argument("source", type=Path, help="full scheduled or specialized run")
     parser.add_argument("out", type=Path, help="separate length sweep directory")
     parser.add_argument(
         "--measure", action="store_true", help="execute trusted local workers"
     )
+    parser.add_argument(
+        "--four", type=Path, help="measure the checked four-update workers instead"
+    )
     args = parser.parse_args()
-    sweep(args.source, args.out, args.measure)
+    sweep(args.source, args.out, args.measure, args.four)

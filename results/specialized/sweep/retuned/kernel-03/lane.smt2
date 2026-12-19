@@ -1,0 +1,8 @@
+(set-logic QF_BV)
+(declare-fun k () (_ BitVec 32))
+(declare-fun src () (_ BitVec 32))
+(declare-fun dst () (_ BitVec 32))
+(assert (let ((a!1 (bvsub (ite (bvuge dst src) dst src) (ite (bvule dst src) dst src)))
+      (a!2 (bvsub (ite (bvugt dst src) dst src) (ite (bvult dst src) dst src))))
+  (distinct (ite (bvule a!1 k) a!1 k) (ite (bvult a!2 k) a!2 k))))
+(check-sat)

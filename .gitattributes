@@ -8,3 +8,5 @@ results/compact/** linguist-generated=true
 results/compact/README.md linguist-generated=false
 results/scheduled/** linguist-generated=true
 results/scheduled/README.md linguist-generated=false
+results/specialized/** linguist-generated=true
+results/specialized/README.md linguist-generated=false

@@ -1,0 +1,793 @@
+function,elements,src_mod64,dst_mod64,mode,operation,speedup,wins,pairs,outcome,evidence
+scaled_add,1,0,0,fused,fused,2.484391,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,1,0,0,rust_fused,rust_fused,2.667151,12,12,win,fused scalar Rust + differential tests
+scaled_add,1,0,0,scheduled_four,scheduled_four,0.658034,0,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,1,0,16,fused,fused,2.502534,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,1,0,16,rust_fused,rust_fused,2.683228,12,12,win,fused scalar Rust + differential tests
+scaled_add,1,0,16,scheduled_four,scheduled_four,0.653434,0,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,1,4,4,fused,fused,2.400086,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,1,4,4,rust_fused,rust_fused,2.750083,12,12,win,fused scalar Rust + differential tests
+scaled_add,1,4,4,scheduled_four,scheduled_four,0.662085,0,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,1,32,48,fused,fused,2.393619,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,1,32,48,rust_fused,rust_fused,2.700227,12,12,win,fused scalar Rust + differential tests
+scaled_add,1,32,48,scheduled_four,scheduled_four,0.656355,0,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,7,0,0,fused,fused,4.525526,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,7,0,0,rust_fused,rust_fused,2.604370,12,12,win,fused scalar Rust + differential tests
+scaled_add,7,0,0,scheduled_four,scheduled_four,1.189107,12,12,win,four calls to AnTT-checked body
+scaled_add,7,0,16,fused,fused,4.335941,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,7,0,16,rust_fused,rust_fused,2.606868,12,12,win,fused scalar Rust + differential tests
+scaled_add,7,0,16,scheduled_four,scheduled_four,1.217841,12,12,win,four calls to AnTT-checked body
+scaled_add,7,4,4,fused,fused,4.639581,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,7,4,4,rust_fused,rust_fused,2.636128,12,12,win,fused scalar Rust + differential tests
+scaled_add,7,4,4,scheduled_four,scheduled_four,1.184804,12,12,win,four calls to AnTT-checked body
+scaled_add,7,32,48,fused,fused,4.609984,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,7,32,48,rust_fused,rust_fused,2.546115,12,12,win,fused scalar Rust + differential tests
+scaled_add,7,32,48,scheduled_four,scheduled_four,1.197332,12,12,win,four calls to AnTT-checked body
+scaled_add,8,0,0,fused,fused,4.049794,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,8,0,0,rust_fused,rust_fused,3.641719,12,12,win,fused scalar Rust + differential tests
+scaled_add,8,0,0,scheduled_four,scheduled_four,1.011233,9,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,8,0,16,fused,fused,4.052281,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,8,0,16,rust_fused,rust_fused,3.756963,12,12,win,fused scalar Rust + differential tests
+scaled_add,8,0,16,scheduled_four,scheduled_four,0.991256,3,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,8,4,4,fused,fused,4.047791,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,8,4,4,rust_fused,rust_fused,3.733187,12,12,win,fused scalar Rust + differential tests
+scaled_add,8,4,4,scheduled_four,scheduled_four,1.011293,9,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,8,32,48,fused,fused,4.049534,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,8,32,48,rust_fused,rust_fused,3.883539,12,12,win,fused scalar Rust + differential tests
+scaled_add,8,32,48,scheduled_four,scheduled_four,0.995122,5,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,15,0,0,fused,fused,4.988894,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,15,0,0,rust_fused,rust_fused,2.517357,12,12,win,fused scalar Rust + differential tests
+scaled_add,15,0,0,scheduled_four,scheduled_four,1.383055,12,12,win,four calls to AnTT-checked body
+scaled_add,15,0,16,fused,fused,5.032358,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,15,0,16,rust_fused,rust_fused,2.530153,12,12,win,fused scalar Rust + differential tests
+scaled_add,15,0,16,scheduled_four,scheduled_four,1.396080,12,12,win,four calls to AnTT-checked body
+scaled_add,15,4,4,fused,fused,4.994132,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,15,4,4,rust_fused,rust_fused,2.528829,12,12,win,fused scalar Rust + differential tests
+scaled_add,15,4,4,scheduled_four,scheduled_four,1.407746,12,12,win,four calls to AnTT-checked body
+scaled_add,15,32,48,fused,fused,4.716360,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,15,32,48,rust_fused,rust_fused,2.461832,12,12,win,fused scalar Rust + differential tests
+scaled_add,15,32,48,scheduled_four,scheduled_four,1.326150,12,12,win,four calls to AnTT-checked body
+scaled_add,31,0,0,fused,fused,5.055927,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,31,0,0,rust_fused,rust_fused,2.724755,12,12,win,fused scalar Rust + differential tests
+scaled_add,31,0,0,scheduled_four,scheduled_four,1.347453,12,12,win,four calls to AnTT-checked body
+scaled_add,31,0,16,fused,fused,4.806934,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,31,0,16,rust_fused,rust_fused,2.675309,12,12,win,fused scalar Rust + differential tests
+scaled_add,31,0,16,scheduled_four,scheduled_four,1.344449,11,12,win,four calls to AnTT-checked body
+scaled_add,31,4,4,fused,fused,4.733507,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,31,4,4,rust_fused,rust_fused,2.646255,12,12,win,fused scalar Rust + differential tests
+scaled_add,31,4,4,scheduled_four,scheduled_four,1.346188,12,12,win,four calls to AnTT-checked body
+scaled_add,31,32,48,fused,fused,4.411111,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,31,32,48,rust_fused,rust_fused,4.060126,12,12,win,fused scalar Rust + differential tests
+scaled_add,31,32,48,scheduled_four,scheduled_four,1.090181,12,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,64,0,0,fused,fused,3.426305,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,64,0,0,rust_fused,rust_fused,3.426011,12,12,win,fused scalar Rust + differential tests
+scaled_add,64,0,0,scheduled_four,scheduled_four,1.059549,11,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,64,0,16,fused,fused,7.028456,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,64,0,16,rust_fused,rust_fused,3.749647,12,12,win,fused scalar Rust + differential tests
+scaled_add,64,0,16,scheduled_four,scheduled_four,2.143633,12,12,win,four calls to AnTT-checked body
+scaled_add,64,4,4,fused,fused,6.950357,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,64,4,4,rust_fused,rust_fused,3.939263,12,12,win,fused scalar Rust + differential tests
+scaled_add,64,4,4,scheduled_four,scheduled_four,2.037381,12,12,win,four calls to AnTT-checked body
+scaled_add,64,32,48,fused,fused,6.880713,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,64,32,48,rust_fused,rust_fused,4.142727,12,12,win,fused scalar Rust + differential tests
+scaled_add,64,32,48,scheduled_four,scheduled_four,2.047490,12,12,win,four calls to AnTT-checked body
+scaled_add,257,0,0,fused,fused,3.239763,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,257,0,0,rust_fused,rust_fused,3.646607,12,12,win,fused scalar Rust + differential tests
+scaled_add,257,0,0,scheduled_four,scheduled_four,0.932949,0,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,257,0,16,fused,fused,3.902718,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,257,0,16,rust_fused,rust_fused,3.973762,12,12,win,fused scalar Rust + differential tests
+scaled_add,257,0,16,scheduled_four,scheduled_four,0.946744,1,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,257,4,4,fused,fused,3.781162,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,257,4,4,rust_fused,rust_fused,3.951232,12,12,win,fused scalar Rust + differential tests
+scaled_add,257,4,4,scheduled_four,scheduled_four,0.940165,1,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,257,32,48,fused,fused,3.827916,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,257,32,48,rust_fused,rust_fused,3.878451,12,12,win,fused scalar Rust + differential tests
+scaled_add,257,32,48,scheduled_four,scheduled_four,0.911591,0,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,1024,0,0,fused,fused,3.699273,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,1024,0,0,rust_fused,rust_fused,4.086304,12,12,win,fused scalar Rust + differential tests
+scaled_add,1024,0,0,scheduled_four,scheduled_four,0.903880,1,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,1024,0,16,fused,fused,3.771874,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,1024,0,16,rust_fused,rust_fused,4.103242,12,12,win,fused scalar Rust + differential tests
+scaled_add,1024,0,16,scheduled_four,scheduled_four,0.927922,0,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,1024,4,4,fused,fused,3.776677,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,1024,4,4,rust_fused,rust_fused,4.077502,12,12,win,fused scalar Rust + differential tests
+scaled_add,1024,4,4,scheduled_four,scheduled_four,0.913287,1,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,1024,32,48,fused,fused,3.707881,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,1024,32,48,rust_fused,rust_fused,4.051332,12,12,win,fused scalar Rust + differential tests
+scaled_add,1024,32,48,scheduled_four,scheduled_four,0.905055,0,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,8192,0,0,fused,fused,4.054250,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,8192,0,0,rust_fused,rust_fused,4.074816,12,12,win,fused scalar Rust + differential tests
+scaled_add,8192,0,0,scheduled_four,scheduled_four,1.001010,6,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,8192,0,16,fused,fused,4.533725,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,8192,0,16,rust_fused,rust_fused,4.098643,12,12,win,fused scalar Rust + differential tests
+scaled_add,8192,0,16,scheduled_four,scheduled_four,1.120210,12,12,win,four calls to AnTT-checked body
+scaled_add,8192,4,4,fused,fused,4.820195,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,8192,4,4,rust_fused,rust_fused,4.072010,12,12,win,fused scalar Rust + differential tests
+scaled_add,8192,4,4,scheduled_four,scheduled_four,1.178167,12,12,win,four calls to AnTT-checked body
+scaled_add,8192,32,48,fused,fused,4.545278,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,8192,32,48,rust_fused,rust_fused,4.100463,12,12,win,fused scalar Rust + differential tests
+scaled_add,8192,32,48,scheduled_four,scheduled_four,1.129982,12,12,win,four calls to AnTT-checked body
+scaled_add,65536,0,0,fused,fused,4.090931,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,65536,0,0,rust_fused,rust_fused,4.057232,12,12,win,fused scalar Rust + differential tests
+scaled_add,65536,0,0,scheduled_four,scheduled_four,0.998105,6,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,65536,0,16,fused,fused,4.810316,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,65536,0,16,rust_fused,rust_fused,4.083161,12,12,win,fused scalar Rust + differential tests
+scaled_add,65536,0,16,scheduled_four,scheduled_four,1.119471,12,12,win,four calls to AnTT-checked body
+scaled_add,65536,4,4,fused,fused,4.818955,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,65536,4,4,rust_fused,rust_fused,3.952986,12,12,win,fused scalar Rust + differential tests
+scaled_add,65536,4,4,scheduled_four,scheduled_four,1.205092,12,12,win,four calls to AnTT-checked body
+scaled_add,65536,32,48,fused,fused,4.486069,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,65536,32,48,rust_fused,rust_fused,4.075539,12,12,win,fused scalar Rust + differential tests
+scaled_add,65536,32,48,scheduled_four,scheduled_four,1.079533,9,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,1048576,0,0,fused,fused,4.218428,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,1048576,0,0,rust_fused,rust_fused,3.753411,12,12,win,fused scalar Rust + differential tests
+scaled_add,1048576,0,0,scheduled_four,scheduled_four,1.122085,11,12,win,four calls to AnTT-checked body
+scaled_add,1048576,0,16,fused,fused,3.905423,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,1048576,0,16,rust_fused,rust_fused,3.739155,12,12,win,fused scalar Rust + differential tests
+scaled_add,1048576,0,16,scheduled_four,scheduled_four,0.966345,4,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,1048576,4,4,fused,fused,4.028298,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,1048576,4,4,rust_fused,rust_fused,3.903670,12,12,win,fused scalar Rust + differential tests
+scaled_add,1048576,4,4,scheduled_four,scheduled_four,0.984394,4,12,unconfirmed,four calls to AnTT-checked body
+scaled_add,1048576,32,48,fused,fused,4.092341,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,1048576,32,48,rust_fused,rust_fused,3.896603,12,12,win,fused scalar Rust + differential tests
+scaled_add,1048576,32,48,scheduled_four,scheduled_four,1.016393,9,12,unconfirmed,four calls to AnTT-checked body
+saturating,1,0,0,fused,fused,2.766685,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,1,0,0,rust_fused,rust_fused,2.378445,12,12,win,fused scalar Rust + differential tests
+saturating,1,0,0,scheduled_four,scheduled_four,0.692010,0,12,unconfirmed,four calls to AnTT-checked body
+saturating,1,0,16,fused,fused,2.745369,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,1,0,16,rust_fused,rust_fused,2.487103,11,12,win,fused scalar Rust + differential tests
+saturating,1,0,16,scheduled_four,scheduled_four,0.685929,1,12,unconfirmed,four calls to AnTT-checked body
+saturating,1,4,4,fused,fused,2.844429,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,1,4,4,rust_fused,rust_fused,2.464555,11,12,win,fused scalar Rust + differential tests
+saturating,1,4,4,scheduled_four,scheduled_four,0.679528,1,12,unconfirmed,four calls to AnTT-checked body
+saturating,1,32,48,fused,fused,2.672537,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,1,32,48,rust_fused,rust_fused,2.364624,12,12,win,fused scalar Rust + differential tests
+saturating,1,32,48,scheduled_four,scheduled_four,0.611725,0,12,unconfirmed,four calls to AnTT-checked body
+saturating,7,0,0,fused,fused,2.089866,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,7,0,0,rust_fused,rust_fused,1.416883,11,12,win,fused scalar Rust + differential tests
+saturating,7,0,0,scheduled_four,scheduled_four,1.195987,12,12,win,four calls to AnTT-checked body
+saturating,7,0,16,fused,fused,2.038847,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,7,0,16,rust_fused,rust_fused,1.623672,12,12,win,fused scalar Rust + differential tests
+saturating,7,0,16,scheduled_four,scheduled_four,1.262592,12,12,win,four calls to AnTT-checked body
+saturating,7,4,4,fused,fused,2.017208,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,7,4,4,rust_fused,rust_fused,1.643124,12,12,win,fused scalar Rust + differential tests
+saturating,7,4,4,scheduled_four,scheduled_four,1.241118,12,12,win,four calls to AnTT-checked body
+saturating,7,32,48,fused,fused,2.016219,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,7,32,48,rust_fused,rust_fused,1.688634,12,12,win,fused scalar Rust + differential tests
+saturating,7,32,48,scheduled_four,scheduled_four,1.257380,12,12,win,four calls to AnTT-checked body
+saturating,8,0,0,fused,fused,2.160166,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,8,0,0,rust_fused,rust_fused,2.666970,12,12,win,fused scalar Rust + differential tests
+saturating,8,0,0,scheduled_four,scheduled_four,1.008239,8,12,unconfirmed,four calls to AnTT-checked body
+saturating,8,0,16,fused,fused,2.218834,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,8,0,16,rust_fused,rust_fused,2.596354,12,12,win,fused scalar Rust + differential tests
+saturating,8,0,16,scheduled_four,scheduled_four,0.992002,2,12,unconfirmed,four calls to AnTT-checked body
+saturating,8,4,4,fused,fused,2.150390,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,8,4,4,rust_fused,rust_fused,2.718276,12,12,win,fused scalar Rust + differential tests
+saturating,8,4,4,scheduled_four,scheduled_four,0.973653,1,12,unconfirmed,four calls to AnTT-checked body
+saturating,8,32,48,fused,fused,2.270589,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,8,32,48,rust_fused,rust_fused,2.541319,12,12,win,fused scalar Rust + differential tests
+saturating,8,32,48,scheduled_four,scheduled_four,1.007133,8,12,unconfirmed,four calls to AnTT-checked body
+saturating,15,0,0,fused,fused,2.178404,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,15,0,0,rust_fused,rust_fused,1.787002,12,12,win,fused scalar Rust + differential tests
+saturating,15,0,0,scheduled_four,scheduled_four,1.393564,11,12,win,four calls to AnTT-checked body
+saturating,15,0,16,fused,fused,2.137930,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,15,0,16,rust_fused,rust_fused,1.754478,12,12,win,fused scalar Rust + differential tests
+saturating,15,0,16,scheduled_four,scheduled_four,1.414952,12,12,win,four calls to AnTT-checked body
+saturating,15,4,4,fused,fused,2.102661,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,15,4,4,rust_fused,rust_fused,1.709735,12,12,win,fused scalar Rust + differential tests
+saturating,15,4,4,scheduled_four,scheduled_four,1.415196,12,12,win,four calls to AnTT-checked body
+saturating,15,32,48,fused,fused,2.231043,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,15,32,48,rust_fused,rust_fused,1.685262,12,12,win,fused scalar Rust + differential tests
+saturating,15,32,48,scheduled_four,scheduled_four,1.373215,12,12,win,four calls to AnTT-checked body
+saturating,31,0,0,fused,fused,2.697279,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,31,0,0,rust_fused,rust_fused,1.711279,12,12,win,fused scalar Rust + differential tests
+saturating,31,0,0,scheduled_four,scheduled_four,1.306212,12,12,win,four calls to AnTT-checked body
+saturating,31,0,16,fused,fused,1.424942,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,31,0,16,rust_fused,rust_fused,1.672693,12,12,win,fused scalar Rust + differential tests
+saturating,31,0,16,scheduled_four,scheduled_four,1.293831,12,12,win,four calls to AnTT-checked body
+saturating,31,4,4,fused,fused,1.498937,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,31,4,4,rust_fused,rust_fused,1.679644,12,12,win,fused scalar Rust + differential tests
+saturating,31,4,4,scheduled_four,scheduled_four,1.273826,12,12,win,four calls to AnTT-checked body
+saturating,31,32,48,fused,fused,3.553069,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,31,32,48,rust_fused,rust_fused,3.408093,12,12,win,fused scalar Rust + differential tests
+saturating,31,32,48,scheduled_four,scheduled_four,1.099539,12,12,unconfirmed,four calls to AnTT-checked body
+saturating,64,0,0,fused,fused,2.041144,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,64,0,0,rust_fused,rust_fused,1.602051,12,12,win,fused scalar Rust + differential tests
+saturating,64,0,0,scheduled_four,scheduled_four,1.129892,12,12,win,four calls to AnTT-checked body
+saturating,64,0,16,fused,fused,3.835375,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,64,0,16,rust_fused,rust_fused,2.711300,12,12,win,fused scalar Rust + differential tests
+saturating,64,0,16,scheduled_four,scheduled_four,2.077831,12,12,win,four calls to AnTT-checked body
+saturating,64,4,4,fused,fused,3.952304,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,64,4,4,rust_fused,rust_fused,2.765086,11,12,win,fused scalar Rust + differential tests
+saturating,64,4,4,scheduled_four,scheduled_four,1.894206,12,12,win,four calls to AnTT-checked body
+saturating,64,32,48,fused,fused,3.991419,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,64,32,48,rust_fused,rust_fused,2.816462,12,12,win,fused scalar Rust + differential tests
+saturating,64,32,48,scheduled_four,scheduled_four,1.911521,12,12,win,four calls to AnTT-checked body
+saturating,257,0,0,fused,fused,1.219773,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,257,0,0,rust_fused,rust_fused,1.107679,12,12,win,fused scalar Rust + differential tests
+saturating,257,0,0,scheduled_four,scheduled_four,0.866023,0,12,unconfirmed,four calls to AnTT-checked body
+saturating,257,0,16,fused,fused,1.578162,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,257,0,16,rust_fused,rust_fused,1.422504,12,12,win,fused scalar Rust + differential tests
+saturating,257,0,16,scheduled_four,scheduled_four,0.993135,4,12,unconfirmed,four calls to AnTT-checked body
+saturating,257,4,4,fused,fused,1.766681,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,257,4,4,rust_fused,rust_fused,1.614239,12,12,win,fused scalar Rust + differential tests
+saturating,257,4,4,scheduled_four,scheduled_four,0.969270,2,12,unconfirmed,four calls to AnTT-checked body
+saturating,257,32,48,fused,fused,1.559270,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,257,32,48,rust_fused,rust_fused,1.424953,12,12,win,fused scalar Rust + differential tests
+saturating,257,32,48,scheduled_four,scheduled_four,0.990983,4,12,unconfirmed,four calls to AnTT-checked body
+saturating,1024,0,0,fused,fused,1.611916,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,1024,0,0,rust_fused,rust_fused,1.419185,12,12,win,fused scalar Rust + differential tests
+saturating,1024,0,0,scheduled_four,scheduled_four,0.742944,1,12,unconfirmed,four calls to AnTT-checked body
+saturating,1024,0,16,fused,fused,2.103825,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,1024,0,16,rust_fused,rust_fused,1.886092,12,12,win,fused scalar Rust + differential tests
+saturating,1024,0,16,scheduled_four,scheduled_four,0.974819,2,12,unconfirmed,four calls to AnTT-checked body
+saturating,1024,4,4,fused,fused,1.809162,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,1024,4,4,rust_fused,rust_fused,1.564083,12,12,win,fused scalar Rust + differential tests
+saturating,1024,4,4,scheduled_four,scheduled_four,0.927792,1,12,unconfirmed,four calls to AnTT-checked body
+saturating,1024,32,48,fused,fused,1.617905,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,1024,32,48,rust_fused,rust_fused,1.374296,12,12,win,fused scalar Rust + differential tests
+saturating,1024,32,48,scheduled_four,scheduled_four,0.901043,0,12,unconfirmed,four calls to AnTT-checked body
+saturating,8192,0,0,fused,fused,2.034863,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,8192,0,0,rust_fused,rust_fused,1.693469,12,12,win,fused scalar Rust + differential tests
+saturating,8192,0,0,scheduled_four,scheduled_four,0.999969,6,12,unconfirmed,four calls to AnTT-checked body
+saturating,8192,0,16,fused,fused,2.295474,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,8192,0,16,rust_fused,rust_fused,1.997595,12,12,win,fused scalar Rust + differential tests
+saturating,8192,0,16,scheduled_four,scheduled_four,1.011359,7,12,unconfirmed,four calls to AnTT-checked body
+saturating,8192,4,4,fused,fused,2.428903,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,8192,4,4,rust_fused,rust_fused,2.071396,12,12,win,fused scalar Rust + differential tests
+saturating,8192,4,4,scheduled_four,scheduled_four,1.036455,12,12,unconfirmed,four calls to AnTT-checked body
+saturating,8192,32,48,fused,fused,2.349998,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,8192,32,48,rust_fused,rust_fused,2.006472,12,12,win,fused scalar Rust + differential tests
+saturating,8192,32,48,scheduled_four,scheduled_four,1.042675,10,12,unconfirmed,four calls to AnTT-checked body
+saturating,65536,0,0,fused,fused,1.990170,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,65536,0,0,rust_fused,rust_fused,1.780025,12,12,win,fused scalar Rust + differential tests
+saturating,65536,0,0,scheduled_four,scheduled_four,0.997156,6,12,unconfirmed,four calls to AnTT-checked body
+saturating,65536,0,16,fused,fused,2.354238,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,65536,0,16,rust_fused,rust_fused,2.009057,12,12,win,fused scalar Rust + differential tests
+saturating,65536,0,16,scheduled_four,scheduled_four,1.009476,7,12,unconfirmed,four calls to AnTT-checked body
+saturating,65536,4,4,fused,fused,2.487595,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,65536,4,4,rust_fused,rust_fused,2.116818,12,12,win,fused scalar Rust + differential tests
+saturating,65536,4,4,scheduled_four,scheduled_four,1.021975,10,12,unconfirmed,four calls to AnTT-checked body
+saturating,65536,32,48,fused,fused,2.351073,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,65536,32,48,rust_fused,rust_fused,2.022592,12,12,win,fused scalar Rust + differential tests
+saturating,65536,32,48,scheduled_four,scheduled_four,1.009187,9,12,unconfirmed,four calls to AnTT-checked body
+saturating,1048576,0,0,fused,fused,2.541424,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,1048576,0,0,rust_fused,rust_fused,2.189331,12,12,win,fused scalar Rust + differential tests
+saturating,1048576,0,0,scheduled_four,scheduled_four,1.040686,11,12,unconfirmed,four calls to AnTT-checked body
+saturating,1048576,0,16,fused,fused,2.766799,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,1048576,0,16,rust_fused,rust_fused,2.263859,11,12,win,fused scalar Rust + differential tests
+saturating,1048576,0,16,scheduled_four,scheduled_four,0.919566,0,12,unconfirmed,four calls to AnTT-checked body
+saturating,1048576,4,4,fused,fused,2.777608,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,1048576,4,4,rust_fused,rust_fused,2.466853,12,12,win,fused scalar Rust + differential tests
+saturating,1048576,4,4,scheduled_four,scheduled_four,0.930405,0,12,unconfirmed,four calls to AnTT-checked body
+saturating,1048576,32,48,fused,fused,2.640867,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,1048576,32,48,rust_fused,rust_fused,2.354742,12,12,win,fused scalar Rust + differential tests
+saturating,1048576,32,48,scheduled_four,scheduled_four,0.932068,0,12,unconfirmed,four calls to AnTT-checked body
+distance,1,0,0,fused,fused,2.014540,12,12,win,Z3 lane + differential tests
+distance,1,0,0,rust_fused,rust_fused,2.406918,12,12,win,fused scalar Rust + differential tests
+distance,1,0,0,scheduled_four,scheduled_four,0.590996,0,12,unconfirmed,four calls to AnTT-checked body
+distance,1,0,16,fused,fused,2.210959,12,12,win,Z3 lane + differential tests
+distance,1,0,16,rust_fused,rust_fused,2.424726,12,12,win,fused scalar Rust + differential tests
+distance,1,0,16,scheduled_four,scheduled_four,0.673519,0,12,unconfirmed,four calls to AnTT-checked body
+distance,1,4,4,fused,fused,2.179854,11,12,win,Z3 lane + differential tests
+distance,1,4,4,rust_fused,rust_fused,2.343632,11,12,win,fused scalar Rust + differential tests
+distance,1,4,4,scheduled_four,scheduled_four,0.682144,0,12,unconfirmed,four calls to AnTT-checked body
+distance,1,32,48,fused,fused,2.260859,12,12,win,Z3 lane + differential tests
+distance,1,32,48,rust_fused,rust_fused,2.384275,12,12,win,fused scalar Rust + differential tests
+distance,1,32,48,scheduled_four,scheduled_four,0.680664,0,12,unconfirmed,four calls to AnTT-checked body
+distance,7,0,0,fused,fused,2.635662,12,12,win,Z3 lane + differential tests
+distance,7,0,0,rust_fused,rust_fused,2.928474,12,12,win,fused scalar Rust + differential tests
+distance,7,0,0,scheduled_four,scheduled_four,1.325582,12,12,win,four calls to AnTT-checked body
+distance,7,0,16,fused,fused,2.606334,12,12,win,Z3 lane + differential tests
+distance,7,0,16,rust_fused,rust_fused,2.986461,12,12,win,fused scalar Rust + differential tests
+distance,7,0,16,scheduled_four,scheduled_four,1.296207,12,12,win,four calls to AnTT-checked body
+distance,7,4,4,fused,fused,2.590145,12,12,win,Z3 lane + differential tests
+distance,7,4,4,rust_fused,rust_fused,2.891427,12,12,win,fused scalar Rust + differential tests
+distance,7,4,4,scheduled_four,scheduled_four,1.298119,12,12,win,four calls to AnTT-checked body
+distance,7,32,48,fused,fused,2.563143,12,12,win,Z3 lane + differential tests
+distance,7,32,48,rust_fused,rust_fused,2.731222,12,12,win,fused scalar Rust + differential tests
+distance,7,32,48,scheduled_four,scheduled_four,1.331503,12,12,win,four calls to AnTT-checked body
+distance,8,0,0,fused,fused,2.265516,12,12,win,Z3 lane + differential tests
+distance,8,0,0,rust_fused,rust_fused,2.027237,12,12,win,fused scalar Rust + differential tests
+distance,8,0,0,scheduled_four,scheduled_four,1.003617,6,12,unconfirmed,four calls to AnTT-checked body
+distance,8,0,16,fused,fused,2.293177,12,12,win,Z3 lane + differential tests
+distance,8,0,16,rust_fused,rust_fused,2.029885,12,12,win,fused scalar Rust + differential tests
+distance,8,0,16,scheduled_four,scheduled_four,1.013199,9,12,unconfirmed,four calls to AnTT-checked body
+distance,8,4,4,fused,fused,2.297701,12,12,win,Z3 lane + differential tests
+distance,8,4,4,rust_fused,rust_fused,1.961608,12,12,win,fused scalar Rust + differential tests
+distance,8,4,4,scheduled_four,scheduled_four,1.021706,7,12,unconfirmed,four calls to AnTT-checked body
+distance,8,32,48,fused,fused,2.433450,12,12,win,Z3 lane + differential tests
+distance,8,32,48,rust_fused,rust_fused,2.212097,12,12,win,fused scalar Rust + differential tests
+distance,8,32,48,scheduled_four,scheduled_four,1.020899,10,12,unconfirmed,four calls to AnTT-checked body
+distance,15,0,0,fused,fused,2.568486,12,12,win,Z3 lane + differential tests
+distance,15,0,0,rust_fused,rust_fused,2.756447,12,12,win,fused scalar Rust + differential tests
+distance,15,0,0,scheduled_four,scheduled_four,1.480076,12,12,win,four calls to AnTT-checked body
+distance,15,0,16,fused,fused,2.839191,12,12,win,Z3 lane + differential tests
+distance,15,0,16,rust_fused,rust_fused,2.724594,12,12,win,fused scalar Rust + differential tests
+distance,15,0,16,scheduled_four,scheduled_four,1.528090,12,12,win,four calls to AnTT-checked body
+distance,15,4,4,fused,fused,2.548849,12,12,win,Z3 lane + differential tests
+distance,15,4,4,rust_fused,rust_fused,2.773680,12,12,win,fused scalar Rust + differential tests
+distance,15,4,4,scheduled_four,scheduled_four,1.458043,12,12,win,four calls to AnTT-checked body
+distance,15,32,48,fused,fused,2.628561,12,12,win,Z3 lane + differential tests
+distance,15,32,48,rust_fused,rust_fused,2.696528,12,12,win,fused scalar Rust + differential tests
+distance,15,32,48,scheduled_four,scheduled_four,1.447716,11,12,win,four calls to AnTT-checked body
+distance,31,0,0,fused,fused,2.431119,12,12,win,Z3 lane + differential tests
+distance,31,0,0,rust_fused,rust_fused,2.468405,12,12,win,fused scalar Rust + differential tests
+distance,31,0,0,scheduled_four,scheduled_four,1.312372,12,12,win,four calls to AnTT-checked body
+distance,31,0,16,fused,fused,2.465427,12,12,win,Z3 lane + differential tests
+distance,31,0,16,rust_fused,rust_fused,2.530416,12,12,win,fused scalar Rust + differential tests
+distance,31,0,16,scheduled_four,scheduled_four,1.352921,12,12,win,four calls to AnTT-checked body
+distance,31,4,4,fused,fused,2.417096,12,12,win,Z3 lane + differential tests
+distance,31,4,4,rust_fused,rust_fused,2.564093,12,12,win,fused scalar Rust + differential tests
+distance,31,4,4,scheduled_four,scheduled_four,1.332007,12,12,win,four calls to AnTT-checked body
+distance,31,32,48,fused,fused,3.433533,12,12,win,Z3 lane + differential tests
+distance,31,32,48,rust_fused,rust_fused,5.033661,12,12,win,fused scalar Rust + differential tests
+distance,31,32,48,scheduled_four,scheduled_four,1.078398,11,12,unconfirmed,four calls to AnTT-checked body
+distance,64,0,0,fused,fused,1.873116,12,12,win,Z3 lane + differential tests
+distance,64,0,0,rust_fused,rust_fused,1.589894,12,12,win,fused scalar Rust + differential tests
+distance,64,0,0,scheduled_four,scheduled_four,1.204373,12,12,win,four calls to AnTT-checked body
+distance,64,0,16,fused,fused,3.688003,12,12,win,Z3 lane + differential tests
+distance,64,0,16,rust_fused,rust_fused,3.068337,12,12,win,fused scalar Rust + differential tests
+distance,64,0,16,scheduled_four,scheduled_four,2.023100,11,12,win,four calls to AnTT-checked body
+distance,64,4,4,fused,fused,2.972626,12,12,win,Z3 lane + differential tests
+distance,64,4,4,rust_fused,rust_fused,3.065065,12,12,win,fused scalar Rust + differential tests
+distance,64,4,4,scheduled_four,scheduled_four,1.714534,12,12,win,four calls to AnTT-checked body
+distance,64,32,48,fused,fused,3.855732,12,12,win,Z3 lane + differential tests
+distance,64,32,48,rust_fused,rust_fused,3.025519,12,12,win,fused scalar Rust + differential tests
+distance,64,32,48,scheduled_four,scheduled_four,2.093064,12,12,win,four calls to AnTT-checked body
+distance,257,0,0,fused,fused,1.094334,11,12,unconfirmed,Z3 lane + differential tests
+distance,257,0,0,rust_fused,rust_fused,1.147174,12,12,win,fused scalar Rust + differential tests
+distance,257,0,0,scheduled_four,scheduled_four,0.878196,0,12,unconfirmed,four calls to AnTT-checked body
+distance,257,0,16,fused,fused,1.440505,12,12,win,Z3 lane + differential tests
+distance,257,0,16,rust_fused,rust_fused,1.479731,12,12,win,fused scalar Rust + differential tests
+distance,257,0,16,scheduled_four,scheduled_four,1.000419,6,12,unconfirmed,four calls to AnTT-checked body
+distance,257,4,4,fused,fused,1.620053,12,12,win,Z3 lane + differential tests
+distance,257,4,4,rust_fused,rust_fused,1.690156,12,12,win,fused scalar Rust + differential tests
+distance,257,4,4,scheduled_four,scheduled_four,1.031587,12,12,unconfirmed,four calls to AnTT-checked body
+distance,257,32,48,fused,fused,1.427081,12,12,win,Z3 lane + differential tests
+distance,257,32,48,rust_fused,rust_fused,1.494003,12,12,win,fused scalar Rust + differential tests
+distance,257,32,48,scheduled_four,scheduled_four,0.994793,5,12,unconfirmed,four calls to AnTT-checked body
+distance,1024,0,0,fused,fused,1.130570,11,12,win,Z3 lane + differential tests
+distance,1024,0,0,rust_fused,rust_fused,1.210766,10,12,win,fused scalar Rust + differential tests
+distance,1024,0,0,scheduled_four,scheduled_four,1.026357,8,12,unconfirmed,four calls to AnTT-checked body
+distance,1024,0,16,fused,fused,1.488212,12,12,win,Z3 lane + differential tests
+distance,1024,0,16,rust_fused,rust_fused,1.469260,12,12,win,fused scalar Rust + differential tests
+distance,1024,0,16,scheduled_four,scheduled_four,0.974756,3,12,unconfirmed,four calls to AnTT-checked body
+distance,1024,4,4,fused,fused,1.667124,12,12,win,Z3 lane + differential tests
+distance,1024,4,4,rust_fused,rust_fused,1.687454,12,12,win,fused scalar Rust + differential tests
+distance,1024,4,4,scheduled_four,scheduled_four,0.994205,5,12,unconfirmed,four calls to AnTT-checked body
+distance,1024,32,48,fused,fused,1.414978,12,12,win,Z3 lane + differential tests
+distance,1024,32,48,rust_fused,rust_fused,1.399961,12,12,win,fused scalar Rust + differential tests
+distance,1024,32,48,scheduled_four,scheduled_four,0.950428,1,12,unconfirmed,four calls to AnTT-checked body
+distance,8192,0,0,fused,fused,1.702188,12,12,win,Z3 lane + differential tests
+distance,8192,0,0,rust_fused,rust_fused,1.662970,12,12,win,fused scalar Rust + differential tests
+distance,8192,0,0,scheduled_four,scheduled_four,1.000821,7,12,unconfirmed,four calls to AnTT-checked body
+distance,8192,0,16,fused,fused,1.891830,12,12,win,Z3 lane + differential tests
+distance,8192,0,16,rust_fused,rust_fused,1.878272,12,12,win,fused scalar Rust + differential tests
+distance,8192,0,16,scheduled_four,scheduled_four,0.946148,2,12,unconfirmed,four calls to AnTT-checked body
+distance,8192,4,4,fused,fused,1.991149,12,12,win,Z3 lane + differential tests
+distance,8192,4,4,rust_fused,rust_fused,1.994942,12,12,win,fused scalar Rust + differential tests
+distance,8192,4,4,scheduled_four,scheduled_four,0.949775,0,12,unconfirmed,four calls to AnTT-checked body
+distance,8192,32,48,fused,fused,1.887689,12,12,win,Z3 lane + differential tests
+distance,8192,32,48,rust_fused,rust_fused,1.981732,12,12,win,fused scalar Rust + differential tests
+distance,8192,32,48,scheduled_four,scheduled_four,0.995847,4,12,unconfirmed,four calls to AnTT-checked body
+distance,65536,0,0,fused,fused,1.929821,12,12,win,Z3 lane + differential tests
+distance,65536,0,0,rust_fused,rust_fused,1.835803,12,12,win,fused scalar Rust + differential tests
+distance,65536,0,0,scheduled_four,scheduled_four,0.947650,5,12,unconfirmed,four calls to AnTT-checked body
+distance,65536,0,16,fused,fused,1.866341,12,12,win,Z3 lane + differential tests
+distance,65536,0,16,rust_fused,rust_fused,2.196943,12,12,win,fused scalar Rust + differential tests
+distance,65536,0,16,scheduled_four,scheduled_four,1.008496,7,12,unconfirmed,four calls to AnTT-checked body
+distance,65536,4,4,fused,fused,2.025009,12,12,win,Z3 lane + differential tests
+distance,65536,4,4,rust_fused,rust_fused,2.061879,12,12,win,fused scalar Rust + differential tests
+distance,65536,4,4,scheduled_four,scheduled_four,0.943762,3,12,unconfirmed,four calls to AnTT-checked body
+distance,65536,32,48,fused,fused,1.936502,12,12,win,Z3 lane + differential tests
+distance,65536,32,48,rust_fused,rust_fused,1.981117,12,12,win,fused scalar Rust + differential tests
+distance,65536,32,48,scheduled_four,scheduled_four,0.996517,5,12,unconfirmed,four calls to AnTT-checked body
+distance,1048576,0,0,fused,fused,2.355397,11,12,win,Z3 lane + differential tests
+distance,1048576,0,0,rust_fused,rust_fused,2.426184,12,12,win,fused scalar Rust + differential tests
+distance,1048576,0,0,scheduled_four,scheduled_four,1.023425,8,12,unconfirmed,four calls to AnTT-checked body
+distance,1048576,0,16,fused,fused,2.312546,12,12,win,Z3 lane + differential tests
+distance,1048576,0,16,rust_fused,rust_fused,2.506230,12,12,win,fused scalar Rust + differential tests
+distance,1048576,0,16,scheduled_four,scheduled_four,0.932035,3,12,unconfirmed,four calls to AnTT-checked body
+distance,1048576,4,4,fused,fused,2.444244,12,12,win,Z3 lane + differential tests
+distance,1048576,4,4,rust_fused,rust_fused,2.293288,12,12,win,fused scalar Rust + differential tests
+distance,1048576,4,4,scheduled_four,scheduled_four,0.932320,4,12,unconfirmed,four calls to AnTT-checked body
+distance,1048576,32,48,fused,fused,2.319946,12,12,win,Z3 lane + differential tests
+distance,1048576,32,48,rust_fused,rust_fused,2.537998,12,12,win,fused scalar Rust + differential tests
+distance,1048576,32,48,scheduled_four,scheduled_four,0.970195,5,12,unconfirmed,four calls to AnTT-checked body
+blend,1,0,0,fused,fused,3.946313,12,12,win,Z3 parameter identity + inline Rust
+blend,1,0,0,rust_fused,rust_fused,3.333776,12,12,win,fused scalar Rust + differential tests
+blend,1,0,0,scheduled_four,scheduled_four,0.720155,0,12,unconfirmed,four calls to AnTT-checked body
+blend,1,0,16,fused,fused,3.465356,12,12,win,Z3 parameter identity + inline Rust
+blend,1,0,16,rust_fused,rust_fused,3.085470,12,12,win,fused scalar Rust + differential tests
+blend,1,0,16,scheduled_four,scheduled_four,0.755822,0,12,unconfirmed,four calls to AnTT-checked body
+blend,1,4,4,fused,fused,2.582999,12,12,win,Z3 parameter identity + inline Rust
+blend,1,4,4,rust_fused,rust_fused,2.930766,12,12,win,fused scalar Rust + differential tests
+blend,1,4,4,scheduled_four,scheduled_four,0.689321,0,12,unconfirmed,four calls to AnTT-checked body
+blend,1,32,48,fused,fused,3.658012,12,12,win,Z3 parameter identity + inline Rust
+blend,1,32,48,rust_fused,rust_fused,3.225015,12,12,win,fused scalar Rust + differential tests
+blend,1,32,48,scheduled_four,scheduled_four,0.761568,0,12,unconfirmed,four calls to AnTT-checked body
+blend,7,0,0,fused,fused,7.429790,12,12,win,Z3 parameter identity + inline Rust
+blend,7,0,0,rust_fused,rust_fused,2.413290,12,12,win,fused scalar Rust + differential tests
+blend,7,0,0,scheduled_four,scheduled_four,1.551629,12,12,win,four calls to AnTT-checked body
+blend,7,0,16,fused,fused,7.076842,12,12,win,Z3 parameter identity + inline Rust
+blend,7,0,16,rust_fused,rust_fused,2.357382,12,12,win,fused scalar Rust + differential tests
+blend,7,0,16,scheduled_four,scheduled_four,1.493441,12,12,win,four calls to AnTT-checked body
+blend,7,4,4,fused,fused,7.143004,12,12,win,Z3 parameter identity + inline Rust
+blend,7,4,4,rust_fused,rust_fused,2.341494,12,12,win,fused scalar Rust + differential tests
+blend,7,4,4,scheduled_four,scheduled_four,1.483767,12,12,win,four calls to AnTT-checked body
+blend,7,32,48,fused,fused,7.101347,12,12,win,Z3 parameter identity + inline Rust
+blend,7,32,48,rust_fused,rust_fused,2.386904,12,12,win,fused scalar Rust + differential tests
+blend,7,32,48,scheduled_four,scheduled_four,1.506584,12,12,win,four calls to AnTT-checked body
+blend,8,0,0,fused,fused,4.049599,12,12,win,Z3 parameter identity + inline Rust
+blend,8,0,0,rust_fused,rust_fused,2.608300,12,12,win,fused scalar Rust + differential tests
+blend,8,0,0,scheduled_four,scheduled_four,0.999476,5,12,unconfirmed,four calls to AnTT-checked body
+blend,8,0,16,fused,fused,4.028873,12,12,win,Z3 parameter identity + inline Rust
+blend,8,0,16,rust_fused,rust_fused,2.644620,12,12,win,fused scalar Rust + differential tests
+blend,8,0,16,scheduled_four,scheduled_four,1.000355,6,12,unconfirmed,four calls to AnTT-checked body
+blend,8,4,4,fused,fused,3.918535,12,12,win,Z3 parameter identity + inline Rust
+blend,8,4,4,rust_fused,rust_fused,2.641819,12,12,win,fused scalar Rust + differential tests
+blend,8,4,4,scheduled_four,scheduled_four,0.999704,6,12,unconfirmed,four calls to AnTT-checked body
+blend,8,32,48,fused,fused,4.074342,12,12,win,Z3 parameter identity + inline Rust
+blend,8,32,48,rust_fused,rust_fused,2.782012,12,12,win,fused scalar Rust + differential tests
+blend,8,32,48,scheduled_four,scheduled_four,1.036217,11,12,unconfirmed,four calls to AnTT-checked body
+blend,15,0,0,fused,fused,7.869522,12,12,win,Z3 parameter identity + inline Rust
+blend,15,0,0,rust_fused,rust_fused,2.357299,12,12,win,fused scalar Rust + differential tests
+blend,15,0,0,scheduled_four,scheduled_four,1.781715,12,12,win,four calls to AnTT-checked body
+blend,15,0,16,fused,fused,7.689179,12,12,win,Z3 parameter identity + inline Rust
+blend,15,0,16,rust_fused,rust_fused,2.332163,12,12,win,fused scalar Rust + differential tests
+blend,15,0,16,scheduled_four,scheduled_four,1.702822,12,12,win,four calls to AnTT-checked body
+blend,15,4,4,fused,fused,7.660475,12,12,win,Z3 parameter identity + inline Rust
+blend,15,4,4,rust_fused,rust_fused,2.311239,12,12,win,fused scalar Rust + differential tests
+blend,15,4,4,scheduled_four,scheduled_four,1.721951,12,12,win,four calls to AnTT-checked body
+blend,15,32,48,fused,fused,6.799000,12,12,win,Z3 parameter identity + inline Rust
+blend,15,32,48,rust_fused,rust_fused,2.283163,12,12,win,fused scalar Rust + differential tests
+blend,15,32,48,scheduled_four,scheduled_four,1.708218,12,12,win,four calls to AnTT-checked body
+blend,31,0,0,fused,fused,6.599679,12,12,win,Z3 parameter identity + AnTT body
+blend,31,0,0,rust_fused,rust_fused,2.435671,12,12,win,fused scalar Rust + differential tests
+blend,31,0,0,scheduled_four,scheduled_four,1.704120,12,12,win,four calls to AnTT-checked body
+blend,31,0,16,fused,fused,6.609523,12,12,win,Z3 parameter identity + AnTT body
+blend,31,0,16,rust_fused,rust_fused,2.457980,12,12,win,fused scalar Rust + differential tests
+blend,31,0,16,scheduled_four,scheduled_four,1.688647,12,12,win,four calls to AnTT-checked body
+blend,31,4,4,fused,fused,6.605127,12,12,win,Z3 parameter identity + AnTT body
+blend,31,4,4,rust_fused,rust_fused,2.378219,12,12,win,fused scalar Rust + differential tests
+blend,31,4,4,scheduled_four,scheduled_four,1.697883,12,12,win,four calls to AnTT-checked body
+blend,31,32,48,fused,fused,4.438756,12,12,win,Z3 parameter identity + AnTT body
+blend,31,32,48,rust_fused,rust_fused,3.937020,12,12,win,fused scalar Rust + differential tests
+blend,31,32,48,scheduled_four,scheduled_four,1.103425,11,12,win,four calls to AnTT-checked body
+blend,64,0,0,fused,fused,3.492232,12,12,win,Z3 parameter identity + AnTT body
+blend,64,0,0,rust_fused,rust_fused,1.790598,12,12,win,fused scalar Rust + differential tests
+blend,64,0,0,scheduled_four,scheduled_four,1.045258,10,12,unconfirmed,four calls to AnTT-checked body
+blend,64,0,16,fused,fused,6.633443,11,12,win,Z3 parameter identity + AnTT body
+blend,64,0,16,rust_fused,rust_fused,2.807900,12,12,win,fused scalar Rust + differential tests
+blend,64,0,16,scheduled_four,scheduled_four,2.013337,12,12,win,four calls to AnTT-checked body
+blend,64,4,4,fused,fused,6.315479,12,12,win,Z3 parameter identity + AnTT body
+blend,64,4,4,rust_fused,rust_fused,2.785259,12,12,win,fused scalar Rust + differential tests
+blend,64,4,4,scheduled_four,scheduled_four,1.847420,12,12,win,four calls to AnTT-checked body
+blend,64,32,48,fused,fused,6.354258,12,12,win,Z3 parameter identity + AnTT body
+blend,64,32,48,rust_fused,rust_fused,2.741771,12,12,win,fused scalar Rust + differential tests
+blend,64,32,48,scheduled_four,scheduled_four,1.940435,12,12,win,four calls to AnTT-checked body
+blend,257,0,0,fused,fused,3.390411,12,12,win,Z3 parameter identity + AnTT body
+blend,257,0,0,rust_fused,rust_fused,2.069651,12,12,win,fused scalar Rust + differential tests
+blend,257,0,0,scheduled_four,scheduled_four,0.994581,5,12,unconfirmed,four calls to AnTT-checked body
+blend,257,0,16,fused,fused,3.834484,12,12,win,Z3 parameter identity + AnTT body
+blend,257,0,16,rust_fused,rust_fused,2.620932,12,12,win,fused scalar Rust + differential tests
+blend,257,0,16,scheduled_four,scheduled_four,0.947136,2,12,unconfirmed,four calls to AnTT-checked body
+blend,257,4,4,fused,fused,3.886824,12,12,win,Z3 parameter identity + AnTT body
+blend,257,4,4,rust_fused,rust_fused,2.901530,12,12,win,fused scalar Rust + differential tests
+blend,257,4,4,scheduled_four,scheduled_four,0.942345,3,12,unconfirmed,four calls to AnTT-checked body
+blend,257,32,48,fused,fused,3.938250,12,12,win,Z3 parameter identity + AnTT body
+blend,257,32,48,rust_fused,rust_fused,2.691839,12,12,win,fused scalar Rust + differential tests
+blend,257,32,48,scheduled_four,scheduled_four,0.987536,5,12,unconfirmed,four calls to AnTT-checked body
+blend,1024,0,0,fused,fused,3.915776,12,12,win,Z3 parameter identity + AnTT body
+blend,1024,0,0,rust_fused,rust_fused,2.292936,12,12,win,fused scalar Rust + differential tests
+blend,1024,0,0,scheduled_four,scheduled_four,0.951371,3,12,unconfirmed,four calls to AnTT-checked body
+blend,1024,0,16,fused,fused,3.816174,12,12,win,Z3 parameter identity + AnTT body
+blend,1024,0,16,rust_fused,rust_fused,2.805617,12,12,win,fused scalar Rust + differential tests
+blend,1024,0,16,scheduled_four,scheduled_four,0.929187,1,12,unconfirmed,four calls to AnTT-checked body
+blend,1024,4,4,fused,fused,3.865425,12,12,win,Z3 parameter identity + AnTT body
+blend,1024,4,4,rust_fused,rust_fused,3.065494,12,12,win,fused scalar Rust + differential tests
+blend,1024,4,4,scheduled_four,scheduled_four,0.948779,1,12,unconfirmed,four calls to AnTT-checked body
+blend,1024,32,48,fused,fused,3.885356,12,12,win,Z3 parameter identity + AnTT body
+blend,1024,32,48,rust_fused,rust_fused,2.872736,12,12,win,fused scalar Rust + differential tests
+blend,1024,32,48,scheduled_four,scheduled_four,0.974017,2,12,unconfirmed,four calls to AnTT-checked body
+blend,8192,0,0,fused,fused,4.066784,12,12,win,Z3 parameter identity + AnTT body
+blend,8192,0,0,rust_fused,rust_fused,3.746295,12,12,win,fused scalar Rust + differential tests
+blend,8192,0,0,scheduled_four,scheduled_four,1.005776,8,12,unconfirmed,four calls to AnTT-checked body
+blend,8192,0,16,fused,fused,4.376516,12,12,win,Z3 parameter identity + AnTT body
+blend,8192,0,16,rust_fused,rust_fused,3.660125,12,12,win,fused scalar Rust + differential tests
+blend,8192,0,16,scheduled_four,scheduled_four,1.040990,11,12,unconfirmed,four calls to AnTT-checked body
+blend,8192,4,4,fused,fused,4.263446,12,12,win,Z3 parameter identity + AnTT body
+blend,8192,4,4,rust_fused,rust_fused,3.582373,12,12,win,fused scalar Rust + differential tests
+blend,8192,4,4,scheduled_four,scheduled_four,1.068393,10,12,unconfirmed,four calls to AnTT-checked body
+blend,8192,32,48,fused,fused,4.376193,12,12,win,Z3 parameter identity + AnTT body
+blend,8192,32,48,rust_fused,rust_fused,3.709863,12,12,win,fused scalar Rust + differential tests
+blend,8192,32,48,scheduled_four,scheduled_four,1.055460,9,12,unconfirmed,four calls to AnTT-checked body
+blend,65536,0,0,fused,fused,4.033445,12,12,win,Z3 parameter identity + AnTT body
+blend,65536,0,0,rust_fused,rust_fused,3.591064,12,12,win,fused scalar Rust + differential tests
+blend,65536,0,0,scheduled_four,scheduled_four,0.993343,5,12,unconfirmed,four calls to AnTT-checked body
+blend,65536,0,16,fused,fused,4.307489,12,12,win,Z3 parameter identity + AnTT body
+blend,65536,0,16,rust_fused,rust_fused,3.804085,12,12,win,fused scalar Rust + differential tests
+blend,65536,0,16,scheduled_four,scheduled_four,1.051022,12,12,unconfirmed,four calls to AnTT-checked body
+blend,65536,4,4,fused,fused,4.397732,12,12,win,Z3 parameter identity + AnTT body
+blend,65536,4,4,rust_fused,rust_fused,3.726340,12,12,win,fused scalar Rust + differential tests
+blend,65536,4,4,scheduled_four,scheduled_four,1.089176,12,12,unconfirmed,four calls to AnTT-checked body
+blend,65536,32,48,fused,fused,4.334479,12,12,win,Z3 parameter identity + AnTT body
+blend,65536,32,48,rust_fused,rust_fused,3.503789,11,12,win,fused scalar Rust + differential tests
+blend,65536,32,48,scheduled_four,scheduled_four,1.050082,11,12,unconfirmed,four calls to AnTT-checked body
+blend,1048576,0,0,fused,fused,4.044788,12,12,win,Z3 parameter identity + AnTT body
+blend,1048576,0,0,rust_fused,rust_fused,3.995108,12,12,win,fused scalar Rust + differential tests
+blend,1048576,0,0,scheduled_four,scheduled_four,0.997240,6,12,unconfirmed,four calls to AnTT-checked body
+blend,1048576,0,16,fused,fused,3.818537,12,12,win,Z3 parameter identity + AnTT body
+blend,1048576,0,16,rust_fused,rust_fused,3.740985,12,12,win,fused scalar Rust + differential tests
+blend,1048576,0,16,scheduled_four,scheduled_four,0.963786,0,12,unconfirmed,four calls to AnTT-checked body
+blend,1048576,4,4,fused,fused,4.014528,12,12,win,Z3 parameter identity + AnTT body
+blend,1048576,4,4,rust_fused,rust_fused,3.845116,12,12,win,fused scalar Rust + differential tests
+blend,1048576,4,4,scheduled_four,scheduled_four,1.004021,8,12,unconfirmed,four calls to AnTT-checked body
+blend,1048576,32,48,fused,fused,3.847338,12,12,win,Z3 parameter identity + AnTT body
+blend,1048576,32,48,rust_fused,rust_fused,3.770070,12,12,win,fused scalar Rust + differential tests
+blend,1048576,32,48,scheduled_four,scheduled_four,1.012190,8,12,unconfirmed,four calls to AnTT-checked body
+mix,1,0,0,fused,fused,2.702842,12,12,win,Z3 factored recurrence + differential tests
+mix,1,0,0,rust_fused,rust_fused,2.926439,11,12,win,fused scalar Rust + differential tests
+mix,1,0,0,scheduled_four,scheduled_four,0.694364,1,12,unconfirmed,four calls to AnTT-checked body
+mix,1,0,16,fused,fused,3.239396,12,12,win,Z3 factored recurrence + differential tests
+mix,1,0,16,rust_fused,rust_fused,3.557850,12,12,win,fused scalar Rust + differential tests
+mix,1,0,16,scheduled_four,scheduled_four,0.609229,0,12,unconfirmed,four calls to AnTT-checked body
+mix,1,4,4,fused,fused,2.879507,12,12,win,Z3 factored recurrence + differential tests
+mix,1,4,4,rust_fused,rust_fused,2.987850,12,12,win,fused scalar Rust + differential tests
+mix,1,4,4,scheduled_four,scheduled_four,0.665635,0,12,unconfirmed,four calls to AnTT-checked body
+mix,1,32,48,fused,fused,3.117124,12,12,win,Z3 factored recurrence + differential tests
+mix,1,32,48,rust_fused,rust_fused,3.133361,12,12,win,fused scalar Rust + differential tests
+mix,1,32,48,scheduled_four,scheduled_four,0.634833,0,12,unconfirmed,four calls to AnTT-checked body
+mix,7,0,0,fused,fused,4.991847,12,12,win,Z3 factored recurrence + differential tests
+mix,7,0,0,rust_fused,rust_fused,4.106241,12,12,win,fused scalar Rust + differential tests
+mix,7,0,0,scheduled_four,scheduled_four,1.547816,12,12,win,four calls to AnTT-checked body
+mix,7,0,16,fused,fused,4.962627,12,12,win,Z3 factored recurrence + differential tests
+mix,7,0,16,rust_fused,rust_fused,3.672462,12,12,win,fused scalar Rust + differential tests
+mix,7,0,16,scheduled_four,scheduled_four,1.356067,12,12,win,four calls to AnTT-checked body
+mix,7,4,4,fused,fused,4.638564,12,12,win,Z3 factored recurrence + differential tests
+mix,7,4,4,rust_fused,rust_fused,4.033855,12,12,win,fused scalar Rust + differential tests
+mix,7,4,4,scheduled_four,scheduled_four,1.381428,12,12,win,four calls to AnTT-checked body
+mix,7,32,48,fused,fused,4.994251,12,12,win,Z3 factored recurrence + differential tests
+mix,7,32,48,rust_fused,rust_fused,4.067509,12,12,win,fused scalar Rust + differential tests
+mix,7,32,48,scheduled_four,scheduled_four,1.562450,12,12,win,four calls to AnTT-checked body
+mix,8,0,0,fused,fused,3.715795,12,12,win,Z3 factored recurrence + differential tests
+mix,8,0,0,rust_fused,rust_fused,3.545131,12,12,win,fused scalar Rust + differential tests
+mix,8,0,0,scheduled_four,scheduled_four,0.991172,4,12,unconfirmed,four calls to AnTT-checked body
+mix,8,0,16,fused,fused,3.714694,12,12,win,Z3 factored recurrence + differential tests
+mix,8,0,16,rust_fused,rust_fused,3.275130,12,12,win,fused scalar Rust + differential tests
+mix,8,0,16,scheduled_four,scheduled_four,0.983899,5,12,unconfirmed,four calls to AnTT-checked body
+mix,8,4,4,fused,fused,4.090664,12,12,win,Z3 factored recurrence + differential tests
+mix,8,4,4,rust_fused,rust_fused,3.437423,12,12,win,fused scalar Rust + differential tests
+mix,8,4,4,scheduled_four,scheduled_four,0.968838,4,12,unconfirmed,four calls to AnTT-checked body
+mix,8,32,48,fused,fused,4.084719,12,12,win,Z3 factored recurrence + differential tests
+mix,8,32,48,rust_fused,rust_fused,3.457918,12,12,win,fused scalar Rust + differential tests
+mix,8,32,48,scheduled_four,scheduled_four,0.958894,3,12,unconfirmed,four calls to AnTT-checked body
+mix,15,0,0,fused,fused,4.931991,12,12,win,Z3 factored recurrence + differential tests
+mix,15,0,0,rust_fused,rust_fused,3.450891,12,12,win,fused scalar Rust + differential tests
+mix,15,0,0,scheduled_four,scheduled_four,1.690797,12,12,win,four calls to AnTT-checked body
+mix,15,0,16,fused,fused,4.980187,12,12,win,Z3 factored recurrence + differential tests
+mix,15,0,16,rust_fused,rust_fused,3.575070,12,12,win,fused scalar Rust + differential tests
+mix,15,0,16,scheduled_four,scheduled_four,1.617765,12,12,win,four calls to AnTT-checked body
+mix,15,4,4,fused,fused,4.882101,12,12,win,Z3 factored recurrence + differential tests
+mix,15,4,4,rust_fused,rust_fused,3.630215,12,12,win,fused scalar Rust + differential tests
+mix,15,4,4,scheduled_four,scheduled_four,1.667014,12,12,win,four calls to AnTT-checked body
+mix,15,32,48,fused,fused,5.016227,12,12,win,Z3 factored recurrence + differential tests
+mix,15,32,48,rust_fused,rust_fused,3.781228,12,12,win,fused scalar Rust + differential tests
+mix,15,32,48,scheduled_four,scheduled_four,1.708614,12,12,win,four calls to AnTT-checked body
+mix,31,0,0,fused,fused,2.803214,12,12,win,Z3 factored recurrence + differential tests
+mix,31,0,0,rust_fused,rust_fused,3.241571,12,12,win,fused scalar Rust + differential tests
+mix,31,0,0,scheduled_four,scheduled_four,1.512632,12,12,win,four calls to AnTT-checked body
+mix,31,0,16,fused,fused,2.891157,12,12,win,Z3 factored recurrence + differential tests
+mix,31,0,16,rust_fused,rust_fused,3.075734,12,12,win,fused scalar Rust + differential tests
+mix,31,0,16,scheduled_four,scheduled_four,1.523860,12,12,win,four calls to AnTT-checked body
+mix,31,4,4,fused,fused,2.895464,12,12,win,Z3 factored recurrence + differential tests
+mix,31,4,4,rust_fused,rust_fused,3.042498,12,12,win,fused scalar Rust + differential tests
+mix,31,4,4,scheduled_four,scheduled_four,1.503061,12,12,win,four calls to AnTT-checked body
+mix,31,32,48,fused,fused,3.941155,12,12,win,Z3 factored recurrence + differential tests
+mix,31,32,48,rust_fused,rust_fused,3.922181,12,12,win,fused scalar Rust + differential tests
+mix,31,32,48,scheduled_four,scheduled_four,1.101142,12,12,win,four calls to AnTT-checked body
+mix,64,0,0,fused,fused,1.924163,12,12,win,Z3 factored recurrence + differential tests
+mix,64,0,0,rust_fused,rust_fused,1.904795,12,12,win,fused scalar Rust + differential tests
+mix,64,0,0,scheduled_four,scheduled_four,1.039123,11,12,unconfirmed,four calls to AnTT-checked body
+mix,64,0,16,fused,fused,3.293522,12,12,win,Z3 factored recurrence + differential tests
+mix,64,0,16,rust_fused,rust_fused,3.443878,12,12,win,fused scalar Rust + differential tests
+mix,64,0,16,scheduled_four,scheduled_four,2.073402,12,12,win,four calls to AnTT-checked body
+mix,64,4,4,fused,fused,3.398523,12,12,win,Z3 factored recurrence + differential tests
+mix,64,4,4,rust_fused,rust_fused,3.284212,12,12,win,fused scalar Rust + differential tests
+mix,64,4,4,scheduled_four,scheduled_four,1.732546,11,12,win,four calls to AnTT-checked body
+mix,64,32,48,fused,fused,3.182506,12,12,win,Z3 factored recurrence + differential tests
+mix,64,32,48,rust_fused,rust_fused,3.276383,12,12,win,fused scalar Rust + differential tests
+mix,64,32,48,scheduled_four,scheduled_four,1.383830,12,12,win,four calls to AnTT-checked body
+mix,257,0,0,fused,fused,1.982535,12,12,win,Z3 factored recurrence + differential tests
+mix,257,0,0,rust_fused,rust_fused,2.070052,12,12,win,fused scalar Rust + differential tests
+mix,257,0,0,scheduled_four,scheduled_four,0.722892,0,12,unconfirmed,four calls to AnTT-checked body
+mix,257,0,16,fused,fused,1.764725,12,12,win,Z3 factored recurrence + differential tests
+mix,257,0,16,rust_fused,rust_fused,1.800211,12,12,win,fused scalar Rust + differential tests
+mix,257,0,16,scheduled_four,scheduled_four,0.938522,0,12,unconfirmed,four calls to AnTT-checked body
+mix,257,4,4,fused,fused,2.055675,12,12,win,Z3 factored recurrence + differential tests
+mix,257,4,4,rust_fused,rust_fused,1.998195,12,12,win,fused scalar Rust + differential tests
+mix,257,4,4,scheduled_four,scheduled_four,0.914465,1,12,unconfirmed,four calls to AnTT-checked body
+mix,257,32,48,fused,fused,1.799791,12,12,win,Z3 factored recurrence + differential tests
+mix,257,32,48,rust_fused,rust_fused,1.848280,11,12,win,fused scalar Rust + differential tests
+mix,257,32,48,scheduled_four,scheduled_four,0.940959,1,12,unconfirmed,four calls to AnTT-checked body
+mix,1024,0,0,fused,fused,1.457699,12,12,win,Z3 factored recurrence + differential tests
+mix,1024,0,0,rust_fused,rust_fused,1.439970,12,12,win,fused scalar Rust + differential tests
+mix,1024,0,0,scheduled_four,scheduled_four,0.978089,5,12,unconfirmed,four calls to AnTT-checked body
+mix,1024,0,16,fused,fused,1.776075,12,12,win,Z3 factored recurrence + differential tests
+mix,1024,0,16,rust_fused,rust_fused,1.771890,12,12,win,fused scalar Rust + differential tests
+mix,1024,0,16,scheduled_four,scheduled_four,0.849909,0,12,unconfirmed,four calls to AnTT-checked body
+mix,1024,4,4,fused,fused,1.950402,12,12,win,Z3 factored recurrence + differential tests
+mix,1024,4,4,rust_fused,rust_fused,2.007189,12,12,win,fused scalar Rust + differential tests
+mix,1024,4,4,scheduled_four,scheduled_four,0.867777,0,12,unconfirmed,four calls to AnTT-checked body
+mix,1024,32,48,fused,fused,1.767223,12,12,win,Z3 factored recurrence + differential tests
+mix,1024,32,48,rust_fused,rust_fused,1.783932,12,12,win,fused scalar Rust + differential tests
+mix,1024,32,48,scheduled_four,scheduled_four,0.879750,0,12,unconfirmed,four calls to AnTT-checked body
+mix,8192,0,0,fused,fused,2.251994,12,12,win,Z3 factored recurrence + differential tests
+mix,8192,0,0,rust_fused,rust_fused,2.272247,12,12,win,fused scalar Rust + differential tests
+mix,8192,0,0,scheduled_four,scheduled_four,1.004583,7,12,unconfirmed,four calls to AnTT-checked body
+mix,8192,0,16,fused,fused,2.604322,12,12,win,Z3 factored recurrence + differential tests
+mix,8192,0,16,rust_fused,rust_fused,2.548828,12,12,win,fused scalar Rust + differential tests
+mix,8192,0,16,scheduled_four,scheduled_four,1.011108,9,12,unconfirmed,four calls to AnTT-checked body
+mix,8192,4,4,fused,fused,2.711342,12,12,win,Z3 factored recurrence + differential tests
+mix,8192,4,4,rust_fused,rust_fused,2.745958,12,12,win,fused scalar Rust + differential tests
+mix,8192,4,4,scheduled_four,scheduled_four,1.055993,12,12,unconfirmed,four calls to AnTT-checked body
+mix,8192,32,48,fused,fused,2.529652,12,12,win,Z3 factored recurrence + differential tests
+mix,8192,32,48,rust_fused,rust_fused,2.527233,12,12,win,fused scalar Rust + differential tests
+mix,8192,32,48,scheduled_four,scheduled_four,0.992109,2,12,unconfirmed,four calls to AnTT-checked body
+mix,65536,0,0,fused,fused,2.265945,12,12,win,Z3 factored recurrence + differential tests
+mix,65536,0,0,rust_fused,rust_fused,2.329287,12,12,win,fused scalar Rust + differential tests
+mix,65536,0,0,scheduled_four,scheduled_four,0.991562,3,12,unconfirmed,four calls to AnTT-checked body
+mix,65536,0,16,fused,fused,2.619739,12,12,win,Z3 factored recurrence + differential tests
+mix,65536,0,16,rust_fused,rust_fused,2.680670,12,12,win,fused scalar Rust + differential tests
+mix,65536,0,16,scheduled_four,scheduled_four,0.990359,3,12,unconfirmed,four calls to AnTT-checked body
+mix,65536,4,4,fused,fused,2.750837,12,12,win,Z3 factored recurrence + differential tests
+mix,65536,4,4,rust_fused,rust_fused,2.689607,12,12,win,fused scalar Rust + differential tests
+mix,65536,4,4,scheduled_four,scheduled_four,1.038684,12,12,unconfirmed,four calls to AnTT-checked body
+mix,65536,32,48,fused,fused,2.629526,12,12,win,Z3 factored recurrence + differential tests
+mix,65536,32,48,rust_fused,rust_fused,2.646993,12,12,win,fused scalar Rust + differential tests
+mix,65536,32,48,scheduled_four,scheduled_four,0.982925,1,12,unconfirmed,four calls to AnTT-checked body
+mix,1048576,0,0,fused,fused,2.831726,12,12,win,Z3 factored recurrence + differential tests
+mix,1048576,0,0,rust_fused,rust_fused,2.860401,12,12,win,fused scalar Rust + differential tests
+mix,1048576,0,0,scheduled_four,scheduled_four,1.035050,11,12,unconfirmed,four calls to AnTT-checked body
+mix,1048576,0,16,fused,fused,3.020917,12,12,win,Z3 factored recurrence + differential tests
+mix,1048576,0,16,rust_fused,rust_fused,3.059656,12,12,win,fused scalar Rust + differential tests
+mix,1048576,0,16,scheduled_four,scheduled_four,0.930556,1,12,unconfirmed,four calls to AnTT-checked body
+mix,1048576,4,4,fused,fused,3.264919,12,12,win,Z3 factored recurrence + differential tests
+mix,1048576,4,4,rust_fused,rust_fused,3.396219,12,12,win,fused scalar Rust + differential tests
+mix,1048576,4,4,scheduled_four,scheduled_four,1.009439,8,12,unconfirmed,four calls to AnTT-checked body
+mix,1048576,32,48,fused,fused,3.343832,12,12,win,Z3 factored recurrence + differential tests
+mix,1048576,32,48,rust_fused,rust_fused,3.242963,12,12,win,fused scalar Rust + differential tests
+mix,1048576,32,48,scheduled_four,scheduled_four,1.007660,7,12,unconfirmed,four calls to AnTT-checked body
+threshold,1,0,0,fused,fused,3.747240,11,12,win,Z3 parameter identity + inline Rust
+threshold,1,0,0,rust_fused,rust_fused,3.038600,12,12,win,fused scalar Rust + differential tests
+threshold,1,0,0,scheduled_four,scheduled_four,0.724566,0,12,unconfirmed,four calls to AnTT-checked body
+threshold,1,0,16,fused,fused,2.856681,12,12,win,Z3 parameter identity + inline Rust
+threshold,1,0,16,rust_fused,rust_fused,3.133027,12,12,win,fused scalar Rust + differential tests
+threshold,1,0,16,scheduled_four,scheduled_four,0.727457,0,12,unconfirmed,four calls to AnTT-checked body
+threshold,1,4,4,fused,fused,2.937259,12,12,win,Z3 parameter identity + inline Rust
+threshold,1,4,4,rust_fused,rust_fused,3.057753,12,12,win,fused scalar Rust + differential tests
+threshold,1,4,4,scheduled_four,scheduled_four,0.730376,0,12,unconfirmed,four calls to AnTT-checked body
+threshold,1,32,48,fused,fused,2.771937,12,12,win,Z3 parameter identity + inline Rust
+threshold,1,32,48,rust_fused,rust_fused,3.138738,12,12,win,fused scalar Rust + differential tests
+threshold,1,32,48,scheduled_four,scheduled_four,0.733432,0,12,unconfirmed,four calls to AnTT-checked body
+threshold,7,0,0,fused,fused,6.969905,12,12,win,Z3 parameter identity + inline Rust
+threshold,7,0,0,rust_fused,rust_fused,3.787034,12,12,win,fused scalar Rust + differential tests
+threshold,7,0,0,scheduled_four,scheduled_four,1.442768,12,12,win,four calls to AnTT-checked body
+threshold,7,0,16,fused,fused,6.999938,12,12,win,Z3 parameter identity + inline Rust
+threshold,7,0,16,rust_fused,rust_fused,3.819953,12,12,win,fused scalar Rust + differential tests
+threshold,7,0,16,scheduled_four,scheduled_four,1.426378,12,12,win,four calls to AnTT-checked body
+threshold,7,4,4,fused,fused,6.969924,12,12,win,Z3 parameter identity + inline Rust
+threshold,7,4,4,rust_fused,rust_fused,3.791833,12,12,win,fused scalar Rust + differential tests
+threshold,7,4,4,scheduled_four,scheduled_four,1.440667,12,12,win,four calls to AnTT-checked body
+threshold,7,32,48,fused,fused,6.999468,12,12,win,Z3 parameter identity + inline Rust
+threshold,7,32,48,rust_fused,rust_fused,3.741609,11,12,win,fused scalar Rust + differential tests
+threshold,7,32,48,scheduled_four,scheduled_four,1.438451,12,12,win,four calls to AnTT-checked body
+threshold,8,0,0,fused,fused,3.364757,12,12,win,Z3 parameter identity + inline Rust
+threshold,8,0,0,rust_fused,rust_fused,3.832946,12,12,win,fused scalar Rust + differential tests
+threshold,8,0,0,scheduled_four,scheduled_four,1.035487,10,12,unconfirmed,four calls to AnTT-checked body
+threshold,8,0,16,fused,fused,3.961923,12,12,win,Z3 parameter identity + inline Rust
+threshold,8,0,16,rust_fused,rust_fused,3.795629,12,12,win,fused scalar Rust + differential tests
+threshold,8,0,16,scheduled_four,scheduled_four,1.051393,9,12,unconfirmed,four calls to AnTT-checked body
+threshold,8,4,4,fused,fused,5.008541,12,12,win,Z3 parameter identity + inline Rust
+threshold,8,4,4,rust_fused,rust_fused,3.417790,12,12,win,fused scalar Rust + differential tests
+threshold,8,4,4,scheduled_four,scheduled_four,0.925055,0,12,unconfirmed,four calls to AnTT-checked body
+threshold,8,32,48,fused,fused,5.079528,12,12,win,Z3 parameter identity + inline Rust
+threshold,8,32,48,rust_fused,rust_fused,3.507895,12,12,win,fused scalar Rust + differential tests
+threshold,8,32,48,scheduled_four,scheduled_four,0.902753,0,12,unconfirmed,four calls to AnTT-checked body
+threshold,15,0,0,fused,fused,8.424077,12,12,win,Z3 parameter identity + inline Rust
+threshold,15,0,0,rust_fused,rust_fused,3.281765,12,12,win,fused scalar Rust + differential tests
+threshold,15,0,0,scheduled_four,scheduled_four,1.535488,12,12,win,four calls to AnTT-checked body
+threshold,15,0,16,fused,fused,8.347944,12,12,win,Z3 parameter identity + inline Rust
+threshold,15,0,16,rust_fused,rust_fused,3.326354,12,12,win,fused scalar Rust + differential tests
+threshold,15,0,16,scheduled_four,scheduled_four,1.497487,12,12,win,four calls to AnTT-checked body
+threshold,15,4,4,fused,fused,8.376796,12,12,win,Z3 parameter identity + inline Rust
+threshold,15,4,4,rust_fused,rust_fused,3.319606,12,12,win,fused scalar Rust + differential tests
+threshold,15,4,4,scheduled_four,scheduled_four,1.502826,12,12,win,four calls to AnTT-checked body
+threshold,15,32,48,fused,fused,7.627066,12,12,win,Z3 parameter identity + inline Rust
+threshold,15,32,48,rust_fused,rust_fused,3.259293,12,12,win,fused scalar Rust + differential tests
+threshold,15,32,48,scheduled_four,scheduled_four,1.512302,12,12,win,four calls to AnTT-checked body
+threshold,31,0,0,fused,fused,5.170383,12,12,win,Z3 parameter identity + AnTT body
+threshold,31,0,0,rust_fused,rust_fused,2.683402,12,12,win,fused scalar Rust + differential tests
+threshold,31,0,0,scheduled_four,scheduled_four,1.463882,12,12,win,four calls to AnTT-checked body
+threshold,31,0,16,fused,fused,4.958714,12,12,win,Z3 parameter identity + AnTT body
+threshold,31,0,16,rust_fused,rust_fused,2.724537,12,12,win,fused scalar Rust + differential tests
+threshold,31,0,16,scheduled_four,scheduled_four,1.435579,12,12,win,four calls to AnTT-checked body
+threshold,31,4,4,fused,fused,5.369465,12,12,win,Z3 parameter identity + AnTT body
+threshold,31,4,4,rust_fused,rust_fused,2.989798,12,12,win,fused scalar Rust + differential tests
+threshold,31,4,4,scheduled_four,scheduled_four,1.482254,12,12,win,four calls to AnTT-checked body
+threshold,31,32,48,fused,fused,4.449796,12,12,win,Z3 parameter identity + AnTT body
+threshold,31,32,48,rust_fused,rust_fused,3.865996,12,12,win,fused scalar Rust + differential tests
+threshold,31,32,48,scheduled_four,scheduled_four,1.063065,11,12,unconfirmed,four calls to AnTT-checked body
+threshold,64,0,0,fused,fused,3.353475,12,12,win,Z3 parameter identity + AnTT body
+threshold,64,0,0,rust_fused,rust_fused,1.580947,12,12,win,fused scalar Rust + differential tests
+threshold,64,0,0,scheduled_four,scheduled_four,0.990956,2,12,unconfirmed,four calls to AnTT-checked body
+threshold,64,0,16,fused,fused,6.659381,12,12,win,Z3 parameter identity + AnTT body
+threshold,64,0,16,rust_fused,rust_fused,3.429796,12,12,win,fused scalar Rust + differential tests
+threshold,64,0,16,scheduled_four,scheduled_four,2.068247,12,12,win,four calls to AnTT-checked body
+threshold,64,4,4,fused,fused,6.323277,12,12,win,Z3 parameter identity + AnTT body
+threshold,64,4,4,rust_fused,rust_fused,3.488971,12,12,win,fused scalar Rust + differential tests
+threshold,64,4,4,scheduled_four,scheduled_four,1.985719,12,12,win,four calls to AnTT-checked body
+threshold,64,32,48,fused,fused,6.632550,12,12,win,Z3 parameter identity + AnTT body
+threshold,64,32,48,rust_fused,rust_fused,3.383908,12,12,win,fused scalar Rust + differential tests
+threshold,64,32,48,scheduled_four,scheduled_four,2.045456,12,12,win,four calls to AnTT-checked body
+threshold,257,0,0,fused,fused,3.113914,12,12,win,Z3 parameter identity + AnTT body
+threshold,257,0,0,rust_fused,rust_fused,1.186612,12,12,win,fused scalar Rust + differential tests
+threshold,257,0,0,scheduled_four,scheduled_four,0.853967,0,12,unconfirmed,four calls to AnTT-checked body
+threshold,257,0,16,fused,fused,3.797100,12,12,win,Z3 parameter identity + AnTT body
+threshold,257,0,16,rust_fused,rust_fused,1.599176,12,12,win,fused scalar Rust + differential tests
+threshold,257,0,16,scheduled_four,scheduled_four,0.972789,0,12,unconfirmed,four calls to AnTT-checked body
+threshold,257,4,4,fused,fused,3.937394,12,12,win,Z3 parameter identity + AnTT body
+threshold,257,4,4,rust_fused,rust_fused,1.809547,11,12,win,fused scalar Rust + differential tests
+threshold,257,4,4,scheduled_four,scheduled_four,0.970513,2,12,unconfirmed,four calls to AnTT-checked body
+threshold,257,32,48,fused,fused,3.842924,12,12,win,Z3 parameter identity + AnTT body
+threshold,257,32,48,rust_fused,rust_fused,1.577824,12,12,win,fused scalar Rust + differential tests
+threshold,257,32,48,scheduled_four,scheduled_four,0.956697,1,12,unconfirmed,four calls to AnTT-checked body
+threshold,1024,0,0,fused,fused,3.658422,12,12,win,Z3 parameter identity + AnTT body
+threshold,1024,0,0,rust_fused,rust_fused,1.175299,11,12,win,fused scalar Rust + differential tests
+threshold,1024,0,0,scheduled_four,scheduled_four,0.912845,1,12,unconfirmed,four calls to AnTT-checked body
+threshold,1024,0,16,fused,fused,3.336702,12,12,win,Z3 parameter identity + AnTT body
+threshold,1024,0,16,rust_fused,rust_fused,1.550706,12,12,win,fused scalar Rust + differential tests
+threshold,1024,0,16,scheduled_four,scheduled_four,0.865162,0,12,unconfirmed,four calls to AnTT-checked body
+threshold,1024,4,4,fused,fused,3.437509,12,12,win,Z3 parameter identity + AnTT body
+threshold,1024,4,4,rust_fused,rust_fused,1.758012,12,12,win,fused scalar Rust + differential tests
+threshold,1024,4,4,scheduled_four,scheduled_four,0.884023,0,12,unconfirmed,four calls to AnTT-checked body
+threshold,1024,32,48,fused,fused,3.327522,12,12,win,Z3 parameter identity + AnTT body
+threshold,1024,32,48,rust_fused,rust_fused,1.571605,12,12,win,fused scalar Rust + differential tests
+threshold,1024,32,48,scheduled_four,scheduled_four,0.843270,0,12,unconfirmed,four calls to AnTT-checked body
+threshold,8192,0,0,fused,fused,4.046355,12,12,win,Z3 parameter identity + AnTT body
+threshold,8192,0,0,rust_fused,rust_fused,1.986555,12,12,win,fused scalar Rust + differential tests
+threshold,8192,0,0,scheduled_four,scheduled_four,0.997907,3,12,unconfirmed,four calls to AnTT-checked body
+threshold,8192,0,16,fused,fused,4.031197,12,12,win,Z3 parameter identity + AnTT body
+threshold,8192,0,16,rust_fused,rust_fused,2.254170,12,12,win,fused scalar Rust + differential tests
+threshold,8192,0,16,scheduled_four,scheduled_four,0.979350,3,12,unconfirmed,four calls to AnTT-checked body
+threshold,8192,4,4,fused,fused,4.203427,12,12,win,Z3 parameter identity + AnTT body
+threshold,8192,4,4,rust_fused,rust_fused,2.387872,12,12,win,fused scalar Rust + differential tests
+threshold,8192,4,4,scheduled_four,scheduled_four,1.045622,11,12,unconfirmed,four calls to AnTT-checked body
+threshold,8192,32,48,fused,fused,4.027384,12,12,win,Z3 parameter identity + AnTT body
+threshold,8192,32,48,rust_fused,rust_fused,2.274469,12,12,win,fused scalar Rust + differential tests
+threshold,8192,32,48,scheduled_four,scheduled_four,0.988597,5,12,unconfirmed,four calls to AnTT-checked body
+threshold,65536,0,0,fused,fused,3.866349,12,12,win,Z3 parameter identity + AnTT body
+threshold,65536,0,0,rust_fused,rust_fused,2.019210,12,12,win,fused scalar Rust + differential tests
+threshold,65536,0,0,scheduled_four,scheduled_four,0.974995,3,12,unconfirmed,four calls to AnTT-checked body
+threshold,65536,0,16,fused,fused,3.979188,12,12,win,Z3 parameter identity + AnTT body
+threshold,65536,0,16,rust_fused,rust_fused,2.358893,12,12,win,fused scalar Rust + differential tests
+threshold,65536,0,16,scheduled_four,scheduled_four,0.973661,4,12,unconfirmed,four calls to AnTT-checked body
+threshold,65536,4,4,fused,fused,4.252331,12,12,win,Z3 parameter identity + AnTT body
+threshold,65536,4,4,rust_fused,rust_fused,2.419393,12,12,win,fused scalar Rust + differential tests
+threshold,65536,4,4,scheduled_four,scheduled_four,1.000439,6,12,unconfirmed,four calls to AnTT-checked body
+threshold,65536,32,48,fused,fused,4.288728,12,12,win,Z3 parameter identity + AnTT body
+threshold,65536,32,48,rust_fused,rust_fused,2.298729,12,12,win,fused scalar Rust + differential tests
+threshold,65536,32,48,scheduled_four,scheduled_four,1.020332,8,12,unconfirmed,four calls to AnTT-checked body
+threshold,1048576,0,0,fused,fused,4.076292,12,12,win,Z3 parameter identity + AnTT body
+threshold,1048576,0,0,rust_fused,rust_fused,2.657748,12,12,win,fused scalar Rust + differential tests
+threshold,1048576,0,0,scheduled_four,scheduled_four,1.051883,11,12,unconfirmed,four calls to AnTT-checked body
+threshold,1048576,0,16,fused,fused,3.532492,12,12,win,Z3 parameter identity + AnTT body
+threshold,1048576,0,16,rust_fused,rust_fused,2.612070,12,12,win,fused scalar Rust + differential tests
+threshold,1048576,0,16,scheduled_four,scheduled_four,0.911057,3,12,unconfirmed,four calls to AnTT-checked body
+threshold,1048576,4,4,fused,fused,3.636933,12,12,win,Z3 parameter identity + AnTT body
+threshold,1048576,4,4,rust_fused,rust_fused,2.748297,12,12,win,fused scalar Rust + differential tests
+threshold,1048576,4,4,scheduled_four,scheduled_four,0.919657,2,12,unconfirmed,four calls to AnTT-checked body
+threshold,1048576,32,48,fused,fused,3.869670,12,12,win,Z3 parameter identity + AnTT body
+threshold,1048576,32,48,rust_fused,rust_fused,2.685806,12,12,win,fused scalar Rust + differential tests
+threshold,1048576,32,48,scheduled_four,scheduled_four,0.925416,3,12,unconfirmed,four calls to AnTT-checked body

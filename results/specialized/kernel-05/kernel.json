@@ -1,0 +1,389 @@
+{
+  "file": "src/lib.rs",
+  "line": 51,
+  "function": "mix",
+  "source_sha256": "00500a3a13563023c349bfefbe771c489d158877cbcc42ec036e2ad24ca66c96",
+  "ir": {
+    "dst": "dst",
+    "expr": [
+      "add",
+      [
+        "mul",
+        [
+          "xor",
+          "src",
+          "k"
+        ],
+        31
+      ],
+      [
+        "shl",
+        "dst",
+        4
+      ]
+    ],
+    "order": [
+      "dst",
+      "src",
+      "k"
+    ],
+    "scale": "k",
+    "src": "src"
+  },
+  "plan": [
+    "add_epi32",
+    [
+      "mullo_epi32",
+      [
+        "xor_si256",
+        "src",
+        "k"
+      ],
+      31
+    ],
+    [
+      "slli_epi32",
+      "dst",
+      4
+    ]
+  ],
+  "smt": {
+    "solver": "Z3",
+    "version": "4.16.0",
+    "scope": "u32 lane IR equivalence and generic 64-bit slice index partition only",
+    "obligations": [
+      {
+        "file": "lane.smt2",
+        "status": "unsat",
+        "sha256": "3421871d412f57592f91871f055345e9cb571b8448bc461e4ea3d20c05928f3e"
+      },
+      {
+        "file": "bounds-4.smt2",
+        "status": "unsat",
+        "sha256": "4c4a2f08c5bc0a2d891fe6c06abb68b8f68c324d57565ab6f7d12710695ebb6c"
+      },
+      {
+        "file": "bounds-8.smt2",
+        "status": "unsat",
+        "sha256": "33537b9cdb57e51fe5b123c62c706036c32a1c15f23bd407b154b66ec223d32a"
+      },
+      {
+        "file": "bounds-16.smt2",
+        "status": "unsat",
+        "sha256": "da15f8ea9571c2c69da7b8d757fdf2ea8ade0b90298fb528db0e6c93c10c6f4e"
+      },
+      {
+        "file": "bounds-32.smt2",
+        "status": "unsat",
+        "sha256": "62ab8882950a0ab2b4a76eb5550a1b85bc8304362fd5eb5c656b60eeb29c0895"
+      }
+    ]
+  },
+  "rattle": null,
+  "fixed_lengths": [
+    31,
+    64,
+    257
+  ],
+  "rattle_scheduled": {
+    "revision": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+    "checker_sha256": "85954e1a954223e752cb3ce480dbc843271117d3a28d03389b6043a298c27cea",
+    "core_sha256": "a8e54190a39e834d69f1b0c4dffd2b7f88aa2a84fd1fef873da2c77768770990",
+    "symbol": "bridge_synth_add07469532e361c75b14fc1_scheduled",
+    "bytes": 659,
+    "offset": 114976,
+    "sha256": "b4325a38947443bb8dfa3fea2661f020b87d8aa54cae2a12c81093db838f4935",
+    "elf_sha256": "918cb73373356e8220a9ae492d37f5297e7bb3d375c178f25ccdc4172a4f34b1"
+  },
+  "choices": [
+    "avx2",
+    "compact",
+    "unroll4",
+    "aligned",
+    "avx512",
+    "rattle_scheduled",
+    "hybrid",
+    "specialized",
+    "peeled"
+  ],
+  "initial_check": {
+    "operations": 12,
+    "differential": 1935360,
+    "mismatches": 96,
+    "guard_placements": 4656
+  },
+  "train_elf": "ed03b37c8c931c4b54d34a565b443ad32a5dc6beb9630f943b8664ee4b09d1af",
+  "confirm_elf": "1976ce55e513a6f1b2fc19a7da9c3d898197e24255f049b2a4e0e479283348e8",
+  "validate_elf": "78cebae13b7246d0570ff1632a851b704fc386204b5672364f36004de35b9079",
+  "picks": [
+    [
+      7,
+      0,
+      0,
+      "specialized"
+    ],
+    [
+      7,
+      0,
+      16,
+      "specialized"
+    ],
+    [
+      7,
+      4,
+      4,
+      "specialized"
+    ],
+    [
+      7,
+      32,
+      48,
+      "specialized"
+    ],
+    [
+      15,
+      0,
+      0,
+      "hybrid"
+    ],
+    [
+      15,
+      0,
+      16,
+      "hybrid"
+    ],
+    [
+      15,
+      4,
+      4,
+      "hybrid"
+    ],
+    [
+      15,
+      32,
+      48,
+      "hybrid"
+    ],
+    [
+      31,
+      0,
+      0,
+      "specialized"
+    ],
+    [
+      31,
+      0,
+      16,
+      "specialized"
+    ],
+    [
+      31,
+      4,
+      4,
+      "specialized"
+    ],
+    [
+      31,
+      32,
+      48,
+      "specialized"
+    ],
+    [
+      64,
+      0,
+      0,
+      "rattle_scheduled"
+    ],
+    [
+      64,
+      0,
+      16,
+      "rattle_scheduled"
+    ],
+    [
+      64,
+      4,
+      4,
+      "rattle_scheduled"
+    ],
+    [
+      64,
+      32,
+      48,
+      "rattle_scheduled"
+    ],
+    [
+      1024,
+      4,
+      4,
+      "peeled"
+    ],
+    [
+      8192,
+      4,
+      4,
+      "aligned"
+    ],
+    [
+      65536,
+      4,
+      4,
+      "peeled"
+    ],
+    [
+      65536,
+      32,
+      48,
+      "aligned"
+    ],
+    [
+      1048576,
+      4,
+      4,
+      "peeled"
+    ],
+    [
+      1048576,
+      32,
+      48,
+      "specialized"
+    ]
+  ],
+  "cached_picks": [
+    [
+      7,
+      0,
+      0,
+      "specialized"
+    ],
+    [
+      7,
+      0,
+      16,
+      "specialized"
+    ],
+    [
+      7,
+      4,
+      4,
+      "specialized"
+    ],
+    [
+      7,
+      32,
+      48,
+      "specialized"
+    ],
+    [
+      8,
+      32,
+      48,
+      "specialized"
+    ],
+    [
+      15,
+      0,
+      0,
+      "hybrid"
+    ],
+    [
+      15,
+      0,
+      16,
+      "hybrid"
+    ],
+    [
+      15,
+      4,
+      4,
+      "hybrid"
+    ],
+    [
+      31,
+      0,
+      0,
+      "specialized"
+    ],
+    [
+      31,
+      0,
+      16,
+      "specialized"
+    ],
+    [
+      31,
+      4,
+      4,
+      "specialized"
+    ],
+    [
+      31,
+      32,
+      48,
+      "specialized"
+    ],
+    [
+      64,
+      0,
+      16,
+      "rattle_scheduled"
+    ],
+    [
+      64,
+      4,
+      4,
+      "rattle_scheduled"
+    ],
+    [
+      64,
+      32,
+      48,
+      "rattle_scheduled"
+    ],
+    [
+      1024,
+      4,
+      4,
+      "peeled"
+    ],
+    [
+      8192,
+      0,
+      16,
+      "specialized"
+    ],
+    [
+      8192,
+      4,
+      4,
+      "aligned"
+    ],
+    [
+      8192,
+      32,
+      48,
+      "aligned"
+    ],
+    [
+      65536,
+      4,
+      4,
+      "peeled"
+    ],
+    [
+      1048576,
+      4,
+      4,
+      "peeled"
+    ]
+  ],
+  "final_check": {
+    "operations": 12,
+    "differential": 1935360,
+    "mismatches": 96,
+    "guard_placements": 4656
+  },
+  "holdout_elf": "918cb73373356e8220a9ae492d37f5297e7bb3d375c178f25ccdc4172a4f34b1",
+  "trial_sha256": "918cb73373356e8220a9ae492d37f5297e7bb3d375c178f25ccdc4172a4f34b1",
+  "module_sha256": "aa3880224f964fb01498fb621630b9d79b1ece259c336e49869287f101959266"
+}

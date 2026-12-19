@@ -108,7 +108,7 @@ def scalar(e, oracle=False):
     return f"({a}).{name}({b})"
 
 
-def vector(plan, width, masked=False):
+def vector(plan, width, masked=False, *, accumulate=False):
     """Emit one vector in dependency order, computing repeated nodes once."""
     bits = 32 * width
     prefix = "_mm_" if bits == 128 else f"_mm{bits}_"
@@ -127,6 +127,8 @@ def vector(plan, width, masked=False):
             else:
                 rhs = f"{fun}({emit(a)}, {emit(b)})"
         elif e in ("dst", "src"):
+            if accumulate:
+                return "acc" if e == "dst" else "input"
             ptr = f"{e}.as_ptr().add(j).cast()"
             if masked:
                 rhs = f"_mm512_maskz_loadu_epi32(mask, {ptr})"
@@ -141,6 +143,8 @@ def vector(plan, width, masked=False):
         return name
 
     result = emit(plan)
+    if accumulate:
+        return "\n".join([*lines, f"acc = {result};"])
     ptr = "dst.as_mut_ptr().add(j).cast()"
     if masked:
         lines.append(f"_mm512_mask_storeu_epi32({ptr}, mask, {result});")
@@ -310,7 +314,7 @@ unsafe extern "C" {{
     return text
 
 
-def module(ir, plan, code=None, picks=None, cached=None):
+def module(ir, plan, code=None, picks=None, cached=None, sizes=None):
     """Generate one independently usable Rust module. None selects a static policy."""
     validate(ir)
     roles = ir["order"]
@@ -368,6 +372,20 @@ pub fn apply_hybrid({arguments}) {{
     hybrid{CALL}
 }}
 """
+    if sizes is not None:
+        import specialize
+
+        available.update(specialize.candidates(code))
+        text += specialize.emit(plan, guard, source, sizes, "rattle_scheduled" in code)
+        text += f"""
+/// A single-call alternative using the requested lengths and aligned stores.
+#[allow(dead_code,unused_variables)]
+#[inline(always)]
+pub fn apply_specialized({arguments}) {{
+    {extra}
+    specialized{CALL}
+}}
+"""
     default = "reference"
     if picks is None:
         # Prefer the newest available assembly in the untuned static policy.
@@ -387,8 +405,21 @@ pub fn apply_hybrid({arguments}) {{
             arms.append((key, name))
         if not arms:
             return default + suffix
-        cases = "".join(f"{key}=>{name}{suffix},\n" for key, name in arms)
-        return f"match ({keys}) {{{cases}_=>{default}{suffix},}}"
+        by_len = {}
+        if sizes is not None and suffix:
+            for key, name in arms:
+                n = key[0]
+                if n < specialize.MAX_WORDS and by_len.setdefault(n, name) != name:
+                    raise ValueError("conflicting choices for one length")
+            arms = [(key, name) for key, name in arms if key[0] >= specialize.MAX_WORDS]
+        result = default + suffix
+        if arms:
+            cases = "".join(f"{key}=>{name}{suffix},\n" for key, name in arms)
+            result = f"match ({keys}) {{{cases}_=>{result},}}"
+        if by_len:
+            cases = "".join(f"{n}=>{name}{suffix},\n" for n, name in by_len.items())
+            result = f"match dst.len() {{{cases}_=>{result},}}"
+        return result
 
     body = policy(picks, CALL)
     shape = "dst:&[u32]" + (", src:&[u32]" if "src" in roles else "")
@@ -400,7 +431,10 @@ pub fn apply_hybrid({arguments}) {{
     # any tuned choice for that length and the equal-length panic.
     if picks is not None and all(n != 1 for n, _, _ in picks):
         word = "src[0]" if "src" in roles else "0"
-        body = f"""
+        if sizes is not None:
+            body = specialize.singleton(guard, word) + body
+        else:
+            body = f"""
         if dst.len() == 1 {{
             {guard}
             dst[0] = lane(dst[0], {word}, k);

@@ -1,0 +1,499 @@
+function,elements,src_mod64,dst_mod64,mode,operation,speedup,wins,pairs,outcome,evidence
+scaled_add,1,0,0,vs_fused_rust,fused,0.947979,2,12,unconfirmed,Z3 parameter identity + inline Rust
+scaled_add,2,0,0,vs_fused_rust,fused,1.025270,8,12,unconfirmed,Z3 parameter identity + inline Rust
+scaled_add,3,0,0,vs_fused_rust,fused,1.291519,9,12,unconfirmed,Z3 parameter identity + inline Rust
+scaled_add,4,0,0,vs_fused_rust,fused,1.360427,11,12,win,Z3 parameter identity + inline Rust
+scaled_add,5,0,0,vs_fused_rust,fused,1.489320,10,12,win,Z3 parameter identity + inline Rust
+scaled_add,6,0,0,vs_fused_rust,fused,1.633349,11,12,win,Z3 parameter identity + inline Rust
+scaled_add,7,0,0,vs_fused_rust,fused,1.918720,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,8,0,0,vs_fused_rust,fused,0.995288,6,12,unconfirmed,Z3 parameter identity + inline Rust
+scaled_add,9,0,0,vs_fused_rust,fused,1.123008,8,12,unconfirmed,Z3 parameter identity + inline Rust
+scaled_add,10,0,0,vs_fused_rust,fused,1.392623,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,11,0,0,vs_fused_rust,fused,1.411763,9,12,unconfirmed,Z3 parameter identity + inline Rust
+scaled_add,12,0,0,vs_fused_rust,fused,1.615819,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,13,0,0,vs_fused_rust,fused,1.733673,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,14,0,0,vs_fused_rust,fused,1.970706,11,12,win,Z3 parameter identity + inline Rust
+scaled_add,15,0,0,vs_fused_rust,fused,1.934396,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,16,0,0,vs_fused_rust,fused,0.924026,3,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,17,0,0,vs_fused_rust,fused,0.995912,5,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,18,0,0,vs_fused_rust,fused,1.103207,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,19,0,0,vs_fused_rust,fused,1.382959,10,12,win,Z3 parameter identity + AnTT body
+scaled_add,20,0,0,vs_fused_rust,fused,1.681613,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,21,0,0,vs_fused_rust,fused,1.637488,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,22,0,0,vs_fused_rust,fused,1.715550,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,23,0,0,vs_fused_rust,fused,1.899534,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,24,0,0,vs_fused_rust,fused,1.035531,7,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,25,0,0,vs_fused_rust,fused,1.073080,8,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,26,0,0,vs_fused_rust,fused,1.213945,10,12,win,Z3 parameter identity + AnTT body
+scaled_add,27,0,0,vs_fused_rust,fused,1.353181,11,12,win,Z3 parameter identity + AnTT body
+scaled_add,28,0,0,vs_fused_rust,fused,1.627090,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,29,0,0,vs_fused_rust,fused,1.677773,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,30,0,0,vs_fused_rust,fused,1.783966,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,31,0,0,vs_fused_rust,fused,1.832377,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,32,0,0,vs_fused_rust,fused,0.933238,1,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,33,0,0,vs_fused_rust,fused,1.061795,9,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,34,0,0,vs_fused_rust,fused,1.116524,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,35,0,0,vs_fused_rust,fused,1.249964,10,12,win,Z3 parameter identity + AnTT body
+scaled_add,36,0,0,vs_fused_rust,fused,1.565191,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,37,0,0,vs_fused_rust,fused,1.631182,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,38,0,0,vs_fused_rust,fused,1.571692,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,39,0,0,vs_fused_rust,fused,1.765709,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,40,0,0,vs_fused_rust,fused,1.067003,8,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,41,0,0,vs_fused_rust,fused,1.062030,9,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,42,0,0,vs_fused_rust,fused,1.216318,11,12,win,Z3 parameter identity + AnTT body
+scaled_add,43,0,0,vs_fused_rust,fused,1.344039,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,44,0,0,vs_fused_rust,fused,1.516863,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,45,0,0,vs_fused_rust,fused,1.532560,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,46,0,0,vs_fused_rust,fused,1.616392,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,47,0,0,vs_fused_rust,fused,1.645969,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,48,0,0,vs_fused_rust,fused,0.997821,6,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,49,0,0,vs_fused_rust,fused,1.006107,7,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,50,0,0,vs_fused_rust,fused,1.084038,9,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,51,0,0,vs_fused_rust,fused,1.184423,11,12,win,Z3 parameter identity + AnTT body
+scaled_add,52,0,0,vs_fused_rust,fused,1.477716,10,12,win,Z3 parameter identity + AnTT body
+scaled_add,53,0,0,vs_fused_rust,fused,1.536486,10,12,win,Z3 parameter identity + AnTT body
+scaled_add,54,0,0,vs_fused_rust,fused,1.577658,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,55,0,0,vs_fused_rust,fused,1.596049,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,56,0,0,vs_fused_rust,fused,1.008369,7,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,57,0,0,vs_fused_rust,fused,1.019574,7,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,58,0,0,vs_fused_rust,fused,1.154938,11,12,win,Z3 parameter identity + AnTT body
+scaled_add,59,0,0,vs_fused_rust,fused,1.194041,11,12,win,Z3 parameter identity + AnTT body
+scaled_add,60,0,0,vs_fused_rust,fused,1.369342,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,61,0,0,vs_fused_rust,fused,1.432428,11,12,win,Z3 parameter identity + AnTT body
+scaled_add,62,0,0,vs_fused_rust,fused,1.487049,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,63,0,0,vs_fused_rust,fused,1.504442,11,12,win,Z3 parameter identity + AnTT body
+scaled_add,64,0,0,vs_fused_rust,fused,1.000847,6,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,65,0,0,vs_fused_rust,fused,0.987425,6,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,95,0,0,vs_fused_rust,fused,1.265663,11,12,win,Z3 parameter identity + AnTT body
+scaled_add,96,0,0,vs_fused_rust,fused,1.017286,8,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,97,0,0,vs_fused_rust,fused,1.015882,8,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,127,0,0,vs_fused_rust,fused,1.138470,11,12,win,Z3 parameter identity + AnTT body
+scaled_add,128,0,0,vs_fused_rust,fused,1.053099,12,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,129,0,0,vs_fused_rust,fused,1.057312,10,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,191,0,0,vs_fused_rust,fused,0.924746,0,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,192,0,0,vs_fused_rust,fused,0.756241,0,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,193,0,0,vs_fused_rust,fused,0.856847,0,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,255,0,0,vs_fused_rust,fused,0.994950,4,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,256,0,0,vs_fused_rust,fused,0.872313,0,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,257,0,0,vs_fused_rust,fused,0.886185,0,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,511,0,0,vs_fused_rust,fused,0.998157,6,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,512,0,0,vs_fused_rust,fused,1.035729,9,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,513,0,0,vs_fused_rust,fused,1.040190,11,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,1023,0,0,vs_fused_rust,fused,0.936108,2,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,1024,0,0,vs_fused_rust,fused,0.915577,1,12,unconfirmed,Z3 parameter identity + AnTT body
+scaled_add,1025,0,0,vs_fused_rust,fused,0.915134,1,12,unconfirmed,Z3 parameter identity + AnTT body
+saturating,1,0,0,vs_fused_rust,fused,1.182868,9,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,2,0,0,vs_fused_rust,fused,1.131987,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,3,0,0,vs_fused_rust,fused,1.025331,8,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,4,0,0,vs_fused_rust,fused,1.149446,7,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,5,0,0,vs_fused_rust,fused,1.050981,9,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,6,0,0,vs_fused_rust,fused,1.093310,10,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,7,0,0,vs_fused_rust,fused,1.150661,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,8,0,0,vs_fused_rust,fused,0.814606,2,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,9,0,0,vs_fused_rust,fused,0.825085,2,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,10,0,0,vs_fused_rust,fused,1.018574,8,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,11,0,0,vs_fused_rust,fused,1.209577,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,12,0,0,vs_fused_rust,fused,1.291047,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,13,0,0,vs_fused_rust,fused,1.336493,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,14,0,0,vs_fused_rust,fused,1.272857,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,15,0,0,vs_fused_rust,fused,1.256237,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,16,0,0,vs_fused_rust,fused,1.106670,10,12,win,Z3 prefix + lane checks and differential tests
+saturating,17,0,0,vs_fused_rust,fused,0.700919,0,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,18,0,0,vs_fused_rust,fused,0.814927,0,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,19,0,0,vs_fused_rust,fused,0.935889,0,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,20,0,0,vs_fused_rust,fused,1.027156,7,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,21,0,0,vs_fused_rust,fused,1.287744,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,22,0,0,vs_fused_rust,fused,2.766635,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,23,0,0,vs_fused_rust,fused,3.005124,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,24,0,0,vs_fused_rust,fused,0.732874,2,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,25,0,0,vs_fused_rust,fused,0.849100,0,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,26,0,0,vs_fused_rust,fused,0.934891,1,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,27,0,0,vs_fused_rust,fused,1.045023,10,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,28,0,0,vs_fused_rust,fused,1.195650,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,29,0,0,vs_fused_rust,fused,1.337013,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,30,0,0,vs_fused_rust,fused,1.450896,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,31,0,0,vs_fused_rust,fused,1.630574,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,32,0,0,vs_fused_rust,fused,1.220657,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,33,0,0,vs_fused_rust,fused,0.915323,2,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,34,0,0,vs_fused_rust,fused,0.992343,5,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,35,0,0,vs_fused_rust,fused,1.128379,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,36,0,0,vs_fused_rust,fused,1.233583,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,37,0,0,vs_fused_rust,fused,1.367849,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,38,0,0,vs_fused_rust,fused,1.522683,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,39,0,0,vs_fused_rust,fused,1.663270,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,40,0,0,vs_fused_rust,fused,1.007765,6,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,41,0,0,vs_fused_rust,fused,1.040850,10,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,42,0,0,vs_fused_rust,fused,1.135473,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,43,0,0,vs_fused_rust,fused,1.220991,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,44,0,0,vs_fused_rust,fused,1.391511,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,45,0,0,vs_fused_rust,fused,1.457002,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,46,0,0,vs_fused_rust,fused,1.589132,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,47,0,0,vs_fused_rust,fused,1.759903,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,48,0,0,vs_fused_rust,fused,1.480573,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,49,0,0,vs_fused_rust,fused,1.134270,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,50,0,0,vs_fused_rust,fused,1.208457,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,51,0,0,vs_fused_rust,fused,1.377955,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,52,0,0,vs_fused_rust,fused,1.468717,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,53,0,0,vs_fused_rust,fused,1.586694,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,54,0,0,vs_fused_rust,fused,1.700809,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,55,0,0,vs_fused_rust,fused,1.819947,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,56,0,0,vs_fused_rust,fused,1.188935,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,57,0,0,vs_fused_rust,fused,1.255790,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,58,0,0,vs_fused_rust,fused,1.366817,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,59,0,0,vs_fused_rust,fused,1.440149,10,12,win,Z3 prefix + lane checks and differential tests
+saturating,60,0,0,vs_fused_rust,fused,1.589661,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,61,0,0,vs_fused_rust,fused,1.675542,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,62,0,0,vs_fused_rust,fused,1.960828,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,63,0,0,vs_fused_rust,fused,1.978017,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,64,0,0,vs_fused_rust,fused,1.387100,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,65,0,0,vs_fused_rust,fused,1.005176,6,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,95,0,0,vs_fused_rust,fused,1.434768,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,96,0,0,vs_fused_rust,fused,1.353711,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,97,0,0,vs_fused_rust,fused,1.111773,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,127,0,0,vs_fused_rust,fused,1.459782,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,128,0,0,vs_fused_rust,fused,1.219099,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,129,0,0,vs_fused_rust,fused,1.038532,9,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,191,0,0,vs_fused_rust,fused,1.389903,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,192,0,0,vs_fused_rust,fused,1.181748,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,193,0,0,vs_fused_rust,fused,1.087341,11,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,255,0,0,vs_fused_rust,fused,1.308719,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,256,0,0,vs_fused_rust,fused,1.200762,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,257,0,0,vs_fused_rust,fused,1.108158,10,12,win,Z3 prefix + lane checks and differential tests
+saturating,511,0,0,vs_fused_rust,fused,1.261192,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,512,0,0,vs_fused_rust,fused,1.137358,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,513,0,0,vs_fused_rust,fused,1.100878,9,12,unconfirmed,Z3 prefix + lane checks and differential tests
+saturating,1023,0,0,vs_fused_rust,fused,1.195820,10,12,win,Z3 prefix + lane checks and differential tests
+saturating,1024,0,0,vs_fused_rust,fused,1.156980,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,1025,0,0,vs_fused_rust,fused,1.274752,10,12,win,Z3 prefix + lane checks and differential tests
+distance,1,0,0,vs_fused_rust,fused,0.815955,2,12,unconfirmed,Z3 lane + differential tests
+distance,2,0,0,vs_fused_rust,fused,0.894869,3,12,unconfirmed,Z3 lane + differential tests
+distance,3,0,0,vs_fused_rust,fused,0.847997,3,12,unconfirmed,Z3 lane + differential tests
+distance,4,0,0,vs_fused_rust,fused,0.991416,6,12,unconfirmed,Z3 lane + differential tests
+distance,5,0,0,vs_fused_rust,fused,0.994038,6,12,unconfirmed,Z3 lane + differential tests
+distance,6,0,0,vs_fused_rust,fused,0.872709,1,12,unconfirmed,Z3 lane + differential tests
+distance,7,0,0,vs_fused_rust,fused,0.897000,2,12,unconfirmed,Z3 lane + differential tests
+distance,8,0,0,vs_fused_rust,fused,1.142341,11,12,win,Z3 lane + differential tests
+distance,9,0,0,vs_fused_rust,fused,1.198451,11,12,win,Z3 lane + differential tests
+distance,10,0,0,vs_fused_rust,fused,1.171501,11,12,win,Z3 lane + differential tests
+distance,11,0,0,vs_fused_rust,fused,1.080435,10,12,unconfirmed,Z3 lane + differential tests
+distance,12,0,0,vs_fused_rust,fused,1.065082,10,12,unconfirmed,Z3 lane + differential tests
+distance,13,0,0,vs_fused_rust,fused,0.899536,3,12,unconfirmed,Z3 lane + differential tests
+distance,14,0,0,vs_fused_rust,fused,0.929886,3,12,unconfirmed,Z3 lane + differential tests
+distance,15,0,0,vs_fused_rust,fused,0.930775,2,12,unconfirmed,Z3 lane + differential tests
+distance,16,0,0,vs_fused_rust,fused,1.303107,12,12,win,Z3 lane + differential tests
+distance,17,0,0,vs_fused_rust,fused,1.439497,11,12,win,Z3 lane + differential tests
+distance,18,0,0,vs_fused_rust,fused,1.147925,10,12,win,Z3 lane + differential tests
+distance,19,0,0,vs_fused_rust,fused,0.997782,6,12,unconfirmed,Z3 lane + differential tests
+distance,20,0,0,vs_fused_rust,fused,1.256633,12,12,win,Z3 lane + differential tests
+distance,21,0,0,vs_fused_rust,fused,1.062475,8,12,unconfirmed,Z3 lane + differential tests
+distance,22,0,0,vs_fused_rust,fused,0.925112,2,12,unconfirmed,Z3 lane + differential tests
+distance,23,0,0,vs_fused_rust,fused,0.895380,4,12,unconfirmed,Z3 lane + differential tests
+distance,24,0,0,vs_fused_rust,fused,1.580273,12,12,win,Z3 lane + differential tests
+distance,25,0,0,vs_fused_rust,fused,1.297497,12,12,win,Z3 lane + differential tests
+distance,26,0,0,vs_fused_rust,fused,1.125087,10,12,win,Z3 lane + differential tests
+distance,27,0,0,vs_fused_rust,fused,1.041675,9,12,unconfirmed,Z3 lane + differential tests
+distance,28,0,0,vs_fused_rust,fused,1.208165,11,12,win,Z3 lane + differential tests
+distance,29,0,0,vs_fused_rust,fused,1.073344,9,12,unconfirmed,Z3 lane + differential tests
+distance,30,0,0,vs_fused_rust,fused,0.999310,6,12,unconfirmed,Z3 lane + differential tests
+distance,31,0,0,vs_fused_rust,fused,0.935610,5,12,unconfirmed,Z3 lane + differential tests
+distance,32,0,0,vs_fused_rust,fused,1.452924,12,12,win,Z3 lane + differential tests
+distance,33,0,0,vs_fused_rust,fused,1.215889,11,12,win,Z3 lane + differential tests
+distance,34,0,0,vs_fused_rust,fused,0.973756,5,12,unconfirmed,Z3 lane + differential tests
+distance,35,0,0,vs_fused_rust,fused,0.851619,1,12,unconfirmed,Z3 lane + differential tests
+distance,36,0,0,vs_fused_rust,fused,1.324359,12,12,win,Z3 lane + differential tests
+distance,37,0,0,vs_fused_rust,fused,1.166918,12,12,win,Z3 lane + differential tests
+distance,38,0,0,vs_fused_rust,fused,0.956266,0,12,unconfirmed,Z3 lane + differential tests
+distance,39,0,0,vs_fused_rust,fused,0.874131,2,12,unconfirmed,Z3 lane + differential tests
+distance,40,0,0,vs_fused_rust,fused,1.530632,12,12,win,Z3 lane + differential tests
+distance,41,0,0,vs_fused_rust,fused,1.333753,12,12,win,Z3 lane + differential tests
+distance,42,0,0,vs_fused_rust,fused,1.214601,12,12,win,Z3 lane + differential tests
+distance,43,0,0,vs_fused_rust,fused,1.067805,10,12,unconfirmed,Z3 lane + differential tests
+distance,44,0,0,vs_fused_rust,fused,1.202902,12,12,win,Z3 lane + differential tests
+distance,45,0,0,vs_fused_rust,fused,1.132198,11,12,win,Z3 lane + differential tests
+distance,46,0,0,vs_fused_rust,fused,1.001952,6,12,unconfirmed,Z3 lane + differential tests
+distance,47,0,0,vs_fused_rust,fused,1.011728,6,12,unconfirmed,Z3 lane + differential tests
+distance,48,0,0,vs_fused_rust,fused,1.226057,10,12,win,Z3 lane + differential tests
+distance,49,0,0,vs_fused_rust,fused,1.244607,12,12,win,Z3 lane + differential tests
+distance,50,0,0,vs_fused_rust,fused,1.048114,9,12,unconfirmed,Z3 lane + differential tests
+distance,51,0,0,vs_fused_rust,fused,0.858621,0,12,unconfirmed,Z3 lane + differential tests
+distance,52,0,0,vs_fused_rust,fused,1.146526,11,12,win,Z3 lane + differential tests
+distance,53,0,0,vs_fused_rust,fused,1.153477,8,12,unconfirmed,Z3 lane + differential tests
+distance,54,0,0,vs_fused_rust,fused,0.903130,4,12,unconfirmed,Z3 lane + differential tests
+distance,55,0,0,vs_fused_rust,fused,0.765797,3,12,unconfirmed,Z3 lane + differential tests
+distance,56,0,0,vs_fused_rust,fused,1.426819,8,12,unconfirmed,Z3 lane + differential tests
+distance,57,0,0,vs_fused_rust,fused,1.311923,12,12,win,Z3 lane + differential tests
+distance,58,0,0,vs_fused_rust,fused,1.176885,11,12,win,Z3 lane + differential tests
+distance,59,0,0,vs_fused_rust,fused,1.016337,7,12,unconfirmed,Z3 lane + differential tests
+distance,60,0,0,vs_fused_rust,fused,1.166350,10,12,win,Z3 lane + differential tests
+distance,61,0,0,vs_fused_rust,fused,1.199871,10,12,win,Z3 lane + differential tests
+distance,62,0,0,vs_fused_rust,fused,0.951444,4,12,unconfirmed,Z3 lane + differential tests
+distance,63,0,0,vs_fused_rust,fused,0.671984,1,12,unconfirmed,Z3 lane + differential tests
+distance,64,0,0,vs_fused_rust,fused,1.247004,9,12,unconfirmed,Z3 lane + differential tests
+distance,65,0,0,vs_fused_rust,fused,1.244603,10,12,win,Z3 lane + differential tests
+distance,95,0,0,vs_fused_rust,fused,1.113002,7,12,unconfirmed,Z3 lane + differential tests
+distance,96,0,0,vs_fused_rust,fused,1.024881,7,12,unconfirmed,Z3 lane + differential tests
+distance,97,0,0,vs_fused_rust,fused,1.040545,9,12,unconfirmed,Z3 lane + differential tests
+distance,127,0,0,vs_fused_rust,fused,0.929875,3,12,unconfirmed,Z3 lane + differential tests
+distance,128,0,0,vs_fused_rust,fused,1.096491,9,12,unconfirmed,Z3 lane + differential tests
+distance,129,0,0,vs_fused_rust,fused,0.916015,3,12,unconfirmed,Z3 lane + differential tests
+distance,191,0,0,vs_fused_rust,fused,1.018059,7,12,unconfirmed,Z3 lane + differential tests
+distance,192,0,0,vs_fused_rust,fused,1.064826,12,12,unconfirmed,Z3 lane + differential tests
+distance,193,0,0,vs_fused_rust,fused,1.004663,8,12,unconfirmed,Z3 lane + differential tests
+distance,255,0,0,vs_fused_rust,fused,1.002141,6,12,unconfirmed,Z3 lane + differential tests
+distance,256,0,0,vs_fused_rust,fused,1.046426,12,12,unconfirmed,Z3 lane + differential tests
+distance,257,0,0,vs_fused_rust,fused,1.018111,8,12,unconfirmed,Z3 lane + differential tests
+distance,511,0,0,vs_fused_rust,fused,0.996318,6,12,unconfirmed,Z3 lane + differential tests
+distance,512,0,0,vs_fused_rust,fused,1.025309,8,12,unconfirmed,Z3 lane + differential tests
+distance,513,0,0,vs_fused_rust,fused,1.025979,7,12,unconfirmed,Z3 lane + differential tests
+distance,1023,0,0,vs_fused_rust,fused,0.964642,5,12,unconfirmed,Z3 lane + differential tests
+distance,1024,0,0,vs_fused_rust,fused,1.033811,9,12,unconfirmed,Z3 lane + differential tests
+distance,1025,0,0,vs_fused_rust,fused,1.017311,7,12,unconfirmed,Z3 lane + differential tests
+blend,1,0,0,vs_fused_rust,fused,1.146750,7,12,unconfirmed,Z3 parameter identity + inline Rust
+blend,2,0,0,vs_fused_rust,fused,1.363765,11,12,win,Z3 parameter identity + inline Rust
+blend,3,0,0,vs_fused_rust,fused,1.472009,10,12,win,Z3 parameter identity + inline Rust
+blend,4,0,0,vs_fused_rust,fused,2.041927,12,12,win,Z3 parameter identity + inline Rust
+blend,5,0,0,vs_fused_rust,fused,2.180233,12,12,win,Z3 parameter identity + inline Rust
+blend,6,0,0,vs_fused_rust,fused,2.581697,12,12,win,Z3 parameter identity + inline Rust
+blend,7,0,0,vs_fused_rust,fused,2.796836,11,12,win,Z3 parameter identity + inline Rust
+blend,8,0,0,vs_fused_rust,fused,1.580261,12,12,win,Z3 parameter identity + inline Rust
+blend,9,0,0,vs_fused_rust,fused,1.485154,11,12,win,Z3 parameter identity + inline Rust
+blend,10,0,0,vs_fused_rust,fused,1.514698,11,12,win,Z3 parameter identity + inline Rust
+blend,11,0,0,vs_fused_rust,fused,1.761949,12,12,win,Z3 parameter identity + inline Rust
+blend,12,0,0,vs_fused_rust,fused,2.092791,11,12,win,Z3 parameter identity + inline Rust
+blend,13,0,0,vs_fused_rust,fused,2.726367,12,12,win,Z3 parameter identity + inline Rust
+blend,14,0,0,vs_fused_rust,fused,3.114358,12,12,win,Z3 parameter identity + inline Rust
+blend,15,0,0,vs_fused_rust,fused,3.420054,12,12,win,Z3 parameter identity + inline Rust
+blend,16,0,0,vs_fused_rust,fused,1.394404,12,12,win,Z3 parameter identity + AnTT body
+blend,17,0,0,vs_fused_rust,fused,1.270665,8,12,unconfirmed,Z3 parameter identity + AnTT body
+blend,18,0,0,vs_fused_rust,fused,1.445327,8,12,unconfirmed,Z3 parameter identity + AnTT body
+blend,19,0,0,vs_fused_rust,fused,1.350823,12,12,win,Z3 parameter identity + AnTT body
+blend,20,0,0,vs_fused_rust,fused,2.055551,12,12,win,Z3 parameter identity + AnTT body
+blend,21,0,0,vs_fused_rust,fused,2.160465,12,12,win,Z3 parameter identity + AnTT body
+blend,22,0,0,vs_fused_rust,fused,2.373606,12,12,win,Z3 parameter identity + AnTT body
+blend,23,0,0,vs_fused_rust,fused,2.635996,12,12,win,Z3 parameter identity + AnTT body
+blend,24,0,0,vs_fused_rust,fused,1.111637,12,12,win,Z3 parameter identity + AnTT body
+blend,25,0,0,vs_fused_rust,fused,1.333317,12,12,win,Z3 parameter identity + AnTT body
+blend,26,0,0,vs_fused_rust,fused,1.406370,10,12,win,Z3 parameter identity + AnTT body
+blend,27,0,0,vs_fused_rust,fused,1.878370,12,12,win,Z3 parameter identity + AnTT body
+blend,28,0,0,vs_fused_rust,fused,1.943325,10,12,win,Z3 parameter identity + AnTT body
+blend,29,0,0,vs_fused_rust,fused,2.250727,12,12,win,Z3 parameter identity + AnTT body
+blend,30,0,0,vs_fused_rust,fused,2.342511,12,12,win,Z3 parameter identity + AnTT body
+blend,31,0,0,vs_fused_rust,fused,2.733864,12,12,win,Z3 parameter identity + AnTT body
+blend,32,0,0,vs_fused_rust,fused,1.253613,11,12,win,Z3 parameter identity + AnTT body
+blend,33,0,0,vs_fused_rust,fused,1.254968,12,12,win,Z3 parameter identity + AnTT body
+blend,34,0,0,vs_fused_rust,fused,1.344350,10,12,win,Z3 parameter identity + AnTT body
+blend,35,0,0,vs_fused_rust,fused,1.563719,11,12,win,Z3 parameter identity + AnTT body
+blend,36,0,0,vs_fused_rust,fused,2.628857,12,12,win,Z3 parameter identity + AnTT body
+blend,37,0,0,vs_fused_rust,fused,2.374867,12,12,win,Z3 parameter identity + AnTT body
+blend,38,0,0,vs_fused_rust,fused,2.366459,11,12,win,Z3 parameter identity + AnTT body
+blend,39,0,0,vs_fused_rust,fused,2.809107,12,12,win,Z3 parameter identity + AnTT body
+blend,40,0,0,vs_fused_rust,fused,1.262524,11,12,win,Z3 parameter identity + AnTT body
+blend,41,0,0,vs_fused_rust,fused,1.513204,11,12,win,Z3 parameter identity + AnTT body
+blend,42,0,0,vs_fused_rust,fused,1.544782,12,12,win,Z3 parameter identity + AnTT body
+blend,43,0,0,vs_fused_rust,fused,1.757397,11,12,win,Z3 parameter identity + AnTT body
+blend,44,0,0,vs_fused_rust,fused,2.544869,11,12,win,Z3 parameter identity + AnTT body
+blend,45,0,0,vs_fused_rust,fused,2.217503,11,12,win,Z3 parameter identity + AnTT body
+blend,46,0,0,vs_fused_rust,fused,2.442857,12,12,win,Z3 parameter identity + AnTT body
+blend,47,0,0,vs_fused_rust,fused,2.583455,12,12,win,Z3 parameter identity + AnTT body
+blend,48,0,0,vs_fused_rust,fused,1.176617,7,12,unconfirmed,Z3 parameter identity + AnTT body
+blend,49,0,0,vs_fused_rust,fused,1.500763,10,12,win,Z3 parameter identity + AnTT body
+blend,50,0,0,vs_fused_rust,fused,1.576424,11,12,win,Z3 parameter identity + AnTT body
+blend,51,0,0,vs_fused_rust,fused,1.765064,11,12,win,Z3 parameter identity + AnTT body
+blend,52,0,0,vs_fused_rust,fused,2.233999,11,12,win,Z3 parameter identity + AnTT body
+blend,53,0,0,vs_fused_rust,fused,2.423124,12,12,win,Z3 parameter identity + AnTT body
+blend,54,0,0,vs_fused_rust,fused,2.183943,12,12,win,Z3 parameter identity + AnTT body
+blend,55,0,0,vs_fused_rust,fused,2.229307,11,12,win,Z3 parameter identity + AnTT body
+blend,56,0,0,vs_fused_rust,fused,1.226766,8,12,unconfirmed,Z3 parameter identity + AnTT body
+blend,57,0,0,vs_fused_rust,fused,1.424513,12,12,win,Z3 parameter identity + AnTT body
+blend,58,0,0,vs_fused_rust,fused,1.454672,11,12,win,Z3 parameter identity + AnTT body
+blend,59,0,0,vs_fused_rust,fused,1.788185,12,12,win,Z3 parameter identity + AnTT body
+blend,60,0,0,vs_fused_rust,fused,2.227620,12,12,win,Z3 parameter identity + AnTT body
+blend,61,0,0,vs_fused_rust,fused,2.373783,12,12,win,Z3 parameter identity + AnTT body
+blend,62,0,0,vs_fused_rust,fused,2.396703,12,12,win,Z3 parameter identity + AnTT body
+blend,63,0,0,vs_fused_rust,fused,2.219412,12,12,win,Z3 parameter identity + AnTT body
+blend,64,0,0,vs_fused_rust,fused,1.958156,12,12,win,Z3 parameter identity + AnTT body
+blend,65,0,0,vs_fused_rust,fused,1.831668,12,12,win,Z3 parameter identity + AnTT body
+blend,95,0,0,vs_fused_rust,fused,2.483286,12,12,win,Z3 parameter identity + AnTT body
+blend,96,0,0,vs_fused_rust,fused,1.869468,11,12,win,Z3 parameter identity + AnTT body
+blend,97,0,0,vs_fused_rust,fused,1.775038,12,12,win,Z3 parameter identity + AnTT body
+blend,127,0,0,vs_fused_rust,fused,2.284977,12,12,win,Z3 parameter identity + AnTT body
+blend,128,0,0,vs_fused_rust,fused,2.052998,12,12,win,Z3 parameter identity + AnTT body
+blend,129,0,0,vs_fused_rust,fused,1.848055,12,12,win,Z3 parameter identity + AnTT body
+blend,191,0,0,vs_fused_rust,fused,2.413802,12,12,win,Z3 parameter identity + AnTT body
+blend,192,0,0,vs_fused_rust,fused,1.346836,9,12,unconfirmed,Z3 parameter identity + AnTT body
+blend,193,0,0,vs_fused_rust,fused,1.477984,10,12,win,Z3 parameter identity + AnTT body
+blend,255,0,0,vs_fused_rust,fused,1.943496,12,12,win,Z3 parameter identity + AnTT body
+blend,256,0,0,vs_fused_rust,fused,1.660493,12,12,win,Z3 parameter identity + AnTT body
+blend,257,0,0,vs_fused_rust,fused,1.585875,12,12,win,Z3 parameter identity + AnTT body
+blend,511,0,0,vs_fused_rust,fused,1.986374,12,12,win,Z3 parameter identity + AnTT body
+blend,512,0,0,vs_fused_rust,fused,1.717111,12,12,win,Z3 parameter identity + AnTT body
+blend,513,0,0,vs_fused_rust,fused,1.824775,12,12,win,Z3 parameter identity + AnTT body
+blend,1023,0,0,vs_fused_rust,fused,1.989800,12,12,win,Z3 parameter identity + AnTT body
+blend,1024,0,0,vs_fused_rust,fused,1.768097,12,12,win,Z3 parameter identity + AnTT body
+blend,1025,0,0,vs_fused_rust,fused,1.661889,12,12,win,Z3 parameter identity + AnTT body
+mix,1,0,0,vs_fused_rust,fused,0.633598,0,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,2,0,0,vs_fused_rust,fused,0.765134,2,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,3,0,0,vs_fused_rust,fused,0.863523,5,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,4,0,0,vs_fused_rust,fused,1.221369,12,12,win,Z3 factored recurrence + differential tests
+mix,5,0,0,vs_fused_rust,fused,1.226113,10,12,win,Z3 factored recurrence + differential tests
+mix,6,0,0,vs_fused_rust,fused,1.476077,12,12,win,Z3 factored recurrence + differential tests
+mix,7,0,0,vs_fused_rust,fused,1.234742,12,12,win,Z3 factored recurrence + differential tests
+mix,8,0,0,vs_fused_rust,fused,1.230881,11,12,win,Z3 factored recurrence + differential tests
+mix,9,0,0,vs_fused_rust,fused,0.937537,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,10,0,0,vs_fused_rust,fused,1.014510,6,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,11,0,0,vs_fused_rust,fused,1.064815,11,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,12,0,0,vs_fused_rust,fused,1.449024,11,12,win,Z3 factored recurrence + differential tests
+mix,13,0,0,vs_fused_rust,fused,1.294322,11,12,win,Z3 factored recurrence + differential tests
+mix,14,0,0,vs_fused_rust,fused,1.577249,12,12,win,Z3 factored recurrence + differential tests
+mix,15,0,0,vs_fused_rust,fused,1.379536,12,12,win,Z3 factored recurrence + differential tests
+mix,16,0,0,vs_fused_rust,fused,1.196985,12,12,win,Z3 factored recurrence + differential tests
+mix,17,0,0,vs_fused_rust,fused,0.983642,5,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,18,0,0,vs_fused_rust,fused,0.939953,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,19,0,0,vs_fused_rust,fused,0.954663,1,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,20,0,0,vs_fused_rust,fused,0.931805,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,21,0,0,vs_fused_rust,fused,0.929207,0,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,22,0,0,vs_fused_rust,fused,0.873146,1,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,23,0,0,vs_fused_rust,fused,0.882333,0,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,24,0,0,vs_fused_rust,fused,1.165932,9,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,25,0,0,vs_fused_rust,fused,1.019675,8,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,26,0,0,vs_fused_rust,fused,0.947188,5,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,27,0,0,vs_fused_rust,fused,0.960301,3,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,28,0,0,vs_fused_rust,fused,0.929408,2,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,29,0,0,vs_fused_rust,fused,0.953541,3,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,30,0,0,vs_fused_rust,fused,0.925740,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,31,0,0,vs_fused_rust,fused,0.740455,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,32,0,0,vs_fused_rust,fused,1.236662,9,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,33,0,0,vs_fused_rust,fused,0.980559,6,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,34,0,0,vs_fused_rust,fused,1.023739,8,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,35,0,0,vs_fused_rust,fused,1.190679,8,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,36,0,0,vs_fused_rust,fused,0.938291,2,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,37,0,0,vs_fused_rust,fused,0.941396,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,38,0,0,vs_fused_rust,fused,0.918957,2,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,39,0,0,vs_fused_rust,fused,0.914545,2,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,40,0,0,vs_fused_rust,fused,1.419471,9,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,41,0,0,vs_fused_rust,fused,1.003669,6,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,42,0,0,vs_fused_rust,fused,0.995993,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,43,0,0,vs_fused_rust,fused,0.962151,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,44,0,0,vs_fused_rust,fused,0.883938,2,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,45,0,0,vs_fused_rust,fused,0.972450,5,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,46,0,0,vs_fused_rust,fused,0.679136,3,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,47,0,0,vs_fused_rust,fused,1.039343,7,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,48,0,0,vs_fused_rust,fused,1.084851,8,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,49,0,0,vs_fused_rust,fused,1.007964,6,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,50,0,0,vs_fused_rust,fused,0.934016,5,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,51,0,0,vs_fused_rust,fused,0.979817,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,52,0,0,vs_fused_rust,fused,0.795555,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,53,0,0,vs_fused_rust,fused,0.947071,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,54,0,0,vs_fused_rust,fused,0.814171,3,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,55,0,0,vs_fused_rust,fused,0.893031,1,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,56,0,0,vs_fused_rust,fused,1.127488,10,12,win,Z3 factored recurrence + differential tests
+mix,57,0,0,vs_fused_rust,fused,0.989298,3,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,58,0,0,vs_fused_rust,fused,0.996730,6,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,59,0,0,vs_fused_rust,fused,0.933415,5,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,60,0,0,vs_fused_rust,fused,0.945563,2,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,61,0,0,vs_fused_rust,fused,0.995217,6,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,62,0,0,vs_fused_rust,fused,0.932197,2,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,63,0,0,vs_fused_rust,fused,0.988077,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,64,0,0,vs_fused_rust,fused,1.004234,6,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,65,0,0,vs_fused_rust,fused,0.979567,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,95,0,0,vs_fused_rust,fused,0.999282,6,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,96,0,0,vs_fused_rust,fused,0.985814,5,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,97,0,0,vs_fused_rust,fused,0.965947,3,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,127,0,0,vs_fused_rust,fused,0.958010,5,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,128,0,0,vs_fused_rust,fused,1.040712,8,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,129,0,0,vs_fused_rust,fused,0.972604,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,191,0,0,vs_fused_rust,fused,0.945344,3,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,192,0,0,vs_fused_rust,fused,0.964117,3,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,193,0,0,vs_fused_rust,fused,1.016122,7,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,255,0,0,vs_fused_rust,fused,0.979569,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,256,0,0,vs_fused_rust,fused,1.007029,8,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,257,0,0,vs_fused_rust,fused,0.994653,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,511,0,0,vs_fused_rust,fused,1.002369,6,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,512,0,0,vs_fused_rust,fused,0.994020,6,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,513,0,0,vs_fused_rust,fused,0.961274,4,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,1023,0,0,vs_fused_rust,fused,0.987801,6,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,1024,0,0,vs_fused_rust,fused,0.998926,5,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,1025,0,0,vs_fused_rust,fused,0.969479,5,12,unconfirmed,Z3 factored recurrence + differential tests
+threshold,1,0,0,vs_fused_rust,fused,0.918560,4,12,unconfirmed,Z3 parameter identity + inline Rust
+threshold,2,0,0,vs_fused_rust,fused,0.999929,6,12,unconfirmed,Z3 parameter identity + inline Rust
+threshold,3,0,0,vs_fused_rust,fused,1.232446,12,12,win,Z3 parameter identity + inline Rust
+threshold,4,0,0,vs_fused_rust,fused,1.227514,8,12,unconfirmed,Z3 parameter identity + inline Rust
+threshold,5,0,0,vs_fused_rust,fused,1.691988,12,12,win,Z3 parameter identity + inline Rust
+threshold,6,0,0,vs_fused_rust,fused,1.894699,12,12,win,Z3 parameter identity + inline Rust
+threshold,7,0,0,vs_fused_rust,fused,1.832867,10,12,win,Z3 parameter identity + inline Rust
+threshold,8,0,0,vs_fused_rust,fused,1.135369,9,12,unconfirmed,Z3 parameter identity + inline Rust
+threshold,9,0,0,vs_fused_rust,fused,1.250575,9,12,unconfirmed,Z3 parameter identity + inline Rust
+threshold,10,0,0,vs_fused_rust,fused,1.383869,11,12,win,Z3 parameter identity + inline Rust
+threshold,11,0,0,vs_fused_rust,fused,1.507719,12,12,win,Z3 parameter identity + inline Rust
+threshold,12,0,0,vs_fused_rust,fused,2.036129,12,12,win,Z3 parameter identity + inline Rust
+threshold,13,0,0,vs_fused_rust,fused,2.074759,12,12,win,Z3 parameter identity + inline Rust
+threshold,14,0,0,vs_fused_rust,fused,2.537434,12,12,win,Z3 parameter identity + inline Rust
+threshold,15,0,0,vs_fused_rust,fused,3.061168,12,12,win,Z3 parameter identity + inline Rust
+threshold,16,0,0,vs_fused_rust,fused,0.998998,4,12,unconfirmed,Z3 parameter identity + AnTT body
+threshold,17,0,0,vs_fused_rust,fused,1.066234,8,12,unconfirmed,Z3 parameter identity + AnTT body
+threshold,18,0,0,vs_fused_rust,fused,1.117910,10,12,win,Z3 parameter identity + AnTT body
+threshold,19,0,0,vs_fused_rust,fused,1.237583,11,12,win,Z3 parameter identity + AnTT body
+threshold,20,0,0,vs_fused_rust,fused,1.700681,11,12,win,Z3 parameter identity + AnTT body
+threshold,21,0,0,vs_fused_rust,fused,1.772789,12,12,win,Z3 parameter identity + AnTT body
+threshold,22,0,0,vs_fused_rust,fused,1.818180,12,12,win,Z3 parameter identity + AnTT body
+threshold,23,0,0,vs_fused_rust,fused,1.723341,12,12,win,Z3 parameter identity + AnTT body
+threshold,24,0,0,vs_fused_rust,fused,1.170080,10,12,win,Z3 parameter identity + AnTT body
+threshold,25,0,0,vs_fused_rust,fused,1.302615,11,12,win,Z3 parameter identity + AnTT body
+threshold,26,0,0,vs_fused_rust,fused,1.382692,10,12,win,Z3 parameter identity + AnTT body
+threshold,27,0,0,vs_fused_rust,fused,1.340504,11,12,win,Z3 parameter identity + AnTT body
+threshold,28,0,0,vs_fused_rust,fused,1.906543,12,12,win,Z3 parameter identity + AnTT body
+threshold,29,0,0,vs_fused_rust,fused,2.013508,12,12,win,Z3 parameter identity + AnTT body
+threshold,30,0,0,vs_fused_rust,fused,1.875728,11,12,win,Z3 parameter identity + AnTT body
+threshold,31,0,0,vs_fused_rust,fused,1.913147,12,12,win,Z3 parameter identity + AnTT body
+threshold,32,0,0,vs_fused_rust,fused,1.250228,9,12,unconfirmed,Z3 parameter identity + AnTT body
+threshold,33,0,0,vs_fused_rust,fused,1.317288,8,12,unconfirmed,Z3 parameter identity + AnTT body
+threshold,34,0,0,vs_fused_rust,fused,1.391107,11,12,win,Z3 parameter identity + AnTT body
+threshold,35,0,0,vs_fused_rust,fused,1.578586,11,12,win,Z3 parameter identity + AnTT body
+threshold,36,0,0,vs_fused_rust,fused,1.778833,11,12,win,Z3 parameter identity + AnTT body
+threshold,37,0,0,vs_fused_rust,fused,2.106997,12,12,win,Z3 parameter identity + AnTT body
+threshold,38,0,0,vs_fused_rust,fused,1.842305,12,12,win,Z3 parameter identity + AnTT body
+threshold,39,0,0,vs_fused_rust,fused,1.853805,12,12,win,Z3 parameter identity + AnTT body
+threshold,40,0,0,vs_fused_rust,fused,1.533630,12,12,win,Z3 parameter identity + AnTT body
+threshold,41,0,0,vs_fused_rust,fused,1.581696,12,12,win,Z3 parameter identity + AnTT body
+threshold,42,0,0,vs_fused_rust,fused,1.473767,12,12,win,Z3 parameter identity + AnTT body
+threshold,43,0,0,vs_fused_rust,fused,1.549611,12,12,win,Z3 parameter identity + AnTT body
+threshold,44,0,0,vs_fused_rust,fused,1.988788,12,12,win,Z3 parameter identity + AnTT body
+threshold,45,0,0,vs_fused_rust,fused,1.975838,12,12,win,Z3 parameter identity + AnTT body
+threshold,46,0,0,vs_fused_rust,fused,1.950585,12,12,win,Z3 parameter identity + AnTT body
+threshold,47,0,0,vs_fused_rust,fused,1.859540,12,12,win,Z3 parameter identity + AnTT body
+threshold,48,0,0,vs_fused_rust,fused,1.534029,11,12,win,Z3 parameter identity + AnTT body
+threshold,49,0,0,vs_fused_rust,fused,1.477023,12,12,win,Z3 parameter identity + AnTT body
+threshold,50,0,0,vs_fused_rust,fused,1.481336,11,12,win,Z3 parameter identity + AnTT body
+threshold,51,0,0,vs_fused_rust,fused,1.641321,12,12,win,Z3 parameter identity + AnTT body
+threshold,52,0,0,vs_fused_rust,fused,1.882742,12,12,win,Z3 parameter identity + AnTT body
+threshold,53,0,0,vs_fused_rust,fused,2.060321,12,12,win,Z3 parameter identity + AnTT body
+threshold,54,0,0,vs_fused_rust,fused,1.891801,11,12,win,Z3 parameter identity + AnTT body
+threshold,55,0,0,vs_fused_rust,fused,1.881370,12,12,win,Z3 parameter identity + AnTT body
+threshold,56,0,0,vs_fused_rust,fused,1.816011,12,12,win,Z3 parameter identity + AnTT body
+threshold,57,0,0,vs_fused_rust,fused,1.699518,12,12,win,Z3 parameter identity + AnTT body
+threshold,58,0,0,vs_fused_rust,fused,1.687035,11,12,win,Z3 parameter identity + AnTT body
+threshold,59,0,0,vs_fused_rust,fused,1.610695,12,12,win,Z3 parameter identity + AnTT body
+threshold,60,0,0,vs_fused_rust,fused,2.186432,10,12,win,Z3 parameter identity + AnTT body
+threshold,61,0,0,vs_fused_rust,fused,2.155625,11,12,win,Z3 parameter identity + AnTT body
+threshold,62,0,0,vs_fused_rust,fused,1.987637,12,12,win,Z3 parameter identity + AnTT body
+threshold,63,0,0,vs_fused_rust,fused,2.107419,12,12,win,Z3 parameter identity + AnTT body
+threshold,64,0,0,vs_fused_rust,fused,2.090797,12,12,win,Z3 parameter identity + AnTT body
+threshold,65,0,0,vs_fused_rust,fused,2.060674,12,12,win,Z3 parameter identity + AnTT body
+threshold,95,0,0,vs_fused_rust,fused,2.354008,12,12,win,Z3 parameter identity + AnTT body
+threshold,96,0,0,vs_fused_rust,fused,2.413858,12,12,win,Z3 parameter identity + AnTT body
+threshold,97,0,0,vs_fused_rust,fused,2.318697,12,12,win,Z3 parameter identity + AnTT body
+threshold,127,0,0,vs_fused_rust,fused,2.295580,12,12,win,Z3 parameter identity + AnTT body
+threshold,128,0,0,vs_fused_rust,fused,2.260990,12,12,win,Z3 parameter identity + AnTT body
+threshold,129,0,0,vs_fused_rust,fused,2.306117,12,12,win,Z3 parameter identity + AnTT body
+threshold,191,0,0,vs_fused_rust,fused,2.754917,12,12,win,Z3 parameter identity + AnTT body
+threshold,192,0,0,vs_fused_rust,fused,2.823003,12,12,win,Z3 parameter identity + AnTT body
+threshold,193,0,0,vs_fused_rust,fused,2.614552,11,12,win,Z3 parameter identity + AnTT body
+threshold,255,0,0,vs_fused_rust,fused,2.829927,11,12,win,Z3 parameter identity + AnTT body
+threshold,256,0,0,vs_fused_rust,fused,2.871173,12,12,win,Z3 parameter identity + AnTT body
+threshold,257,0,0,vs_fused_rust,fused,2.559623,12,12,win,Z3 parameter identity + AnTT body
+threshold,511,0,0,vs_fused_rust,fused,2.971032,12,12,win,Z3 parameter identity + AnTT body
+threshold,512,0,0,vs_fused_rust,fused,2.989912,12,12,win,Z3 parameter identity + AnTT body
+threshold,513,0,0,vs_fused_rust,fused,2.616416,12,12,win,Z3 parameter identity + AnTT body
+threshold,1023,0,0,vs_fused_rust,fused,3.063364,12,12,win,Z3 parameter identity + AnTT body
+threshold,1024,0,0,vs_fused_rust,fused,3.105030,12,12,win,Z3 parameter identity + AnTT body
+threshold,1025,0,0,vs_fused_rust,fused,3.052971,12,12,win,Z3 parameter identity + AnTT body

@@ -1,0 +1,7 @@
+(set-logic QF_BV)
+(declare-fun dst () (_ BitVec 32))
+(declare-fun k () (_ BitVec 32))
+(declare-fun src () (_ BitVec 32))
+(assert (distinct (bvadd (bvmul (bvxor src k) #x0000001f) (bvshl dst #x00000004))
+          (bvadd (bvmul (bvxor src k) #x0000001f) (bvshl dst #x00000004))))
+(check-sat)

@@ -17,6 +17,7 @@ from collections import Counter
 import kernel
 import proof
 import synth_codegen as gen
+import specialize
 import synth_rattle
 import synth_smt
 import verify
@@ -53,6 +54,11 @@ def arguments(parser):
         help="generate and test new SIMD kernels from discovered u32 expressions",
     )
     group.add_argument(
+        "--specialize",
+        action="store_true",
+        help="specialize short lengths, tune large layouts, and try aligned stores",
+    )
+    group.add_argument(
         "--only",
         action="append",
         metavar="FUNCTION",
@@ -85,6 +91,7 @@ def validate_options(parser, args):
     if not args.synthesize:
         if (
             args.only
+            or args.specialize
             or args.prove
             or args.require_rattle
             or args.rattle_variant
@@ -100,6 +107,8 @@ def validate_options(parser, args):
         parser.error("--rattle-variant needs --rattle PATH")
     if args.require_rattle and not args.rattle:
         parser.error("--require-rattle needs --rattle PATH")
+    if args.specialize and not args.tune:
+        parser.error("--specialize needs --tune")
     if not args.tune and (
         args.quick
         or args.require_all
@@ -201,7 +210,8 @@ def replay(upstream, expr, code, out, variant="rattle"):
 
 
 class Trial:
-    def __init__(self, row, work, source, choices, plan, code):
+    def __init__(self, row, work, source, choices, plan, code, sizes=None):
+        self.sizes = sizes
         self.work = work
         self.ir = row["ir"]
         self.plan = plan
@@ -213,7 +223,7 @@ class Trial:
         self.previous = None
 
     def build(self, picks, cached=None):
-        module = gen.module(self.ir, self.plan, self.code, picks, cached)
+        module = gen.module(self.ir, self.plan, self.code, picks, cached, self.sizes)
         if self.previous == module:
             return
         self.previous = module
@@ -246,6 +256,14 @@ class Trial:
 def evidence(name, checked, elements):
     if name == "reference":
         return "Rust fallback"
+    if name == "peeled":
+        return (
+            "Rust prefix + AnTT suffix"
+            if elements >= specialize.MAX_WORDS
+            else "AnTT model + encoding"
+        )
+    if name == "specialized" and elements < gen.TINY_LIMIT and elements != 8:
+        return "inline Rust + differential tests"
     if name == "hybrid":
         if elements < gen.TINY_LIMIT:
             return "inline Rust + differential tests"
@@ -255,13 +273,17 @@ def evidence(name, checked, elements):
     return "Z3 lane + bounds" if checked else "differential tests"
 
 
-def direct_modes(variants):
+def direct_modes(variants, specialized=False):
     """Measure every assembly form and its controls, even under --require-rattle."""
     direct = list(variants)
     if "rattle_compact" in variants or "rattle_scheduled" in variants:
         direct.append("compact")
     if "rattle_scheduled" in variants:
         direct.append("hybrid")
+    if specialized:
+        direct.extend(specialize.candidates(variants))
+        if "compact" not in direct:
+            direct.append("compact")
     return direct
 
 
@@ -290,20 +312,26 @@ def tune(trial, choices, cases, out, args, label, meta):
     # A call that loses with a per-use lookup may still win when the
     # caller can amortize it. Validate these independently on fresh batches.
     cached = picks
+    if args.specialize:
+        picks = specialize.pooled(cases, ranking, train_pairs, choices)
     for stage in ("confirm", "validate"):
         trial.build(picks, cached)
         jobs = {key: ["dispatch"] for key in picks}
         for key in cached:
             jobs.setdefault(key, []).append("cached")
         scores = measure(jobs, stage)
-        picks = opt.validate(picks, scores, pairs, "dispatch")
+        picks = (
+            specialize.pooled(picks, scores, pairs)
+            if args.specialize
+            else opt.validate(picks, scores, pairs, "dispatch")
+        )
         cached = opt.validate(cached, scores, pairs, "cached")
     trial.build(picks, cached)
     meta["picks"] = [[*key, name] for key, name in sorted(picks.items())]
     meta["cached_picks"] = [[*key, name] for key, name in sorted(cached.items())]
     policies = {"dispatch": picks, "cached": cached}
     meta["final_check"] = trial.check()
-    direct = direct_modes(trial.code)
+    direct = direct_modes(trial.code, args.specialize)
     jobs = {
         k: list(dict.fromkeys([leaders[k], "dispatch", "cached", *direct]))
         for k in cases
@@ -380,6 +408,9 @@ def generate(row, report, args, out, choices, cases, label):
     available = [*choices, *code]
     if "rattle_scheduled" in code:
         available.append("hybrid")
+    if args.specialize:
+        available.extend(specialize.candidates(code))
+        meta["fixed_lengths"] = specialize.lengths(cases)
     if "src" not in ir["order"]:
         cases = sorted({(n, 0, d) for n, _, d in cases})
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as folder:
@@ -390,6 +421,7 @@ def generate(row, report, args, out, choices, cases, label):
             available,
             plan,
             code,
+            meta.get("fixed_lengths"),
         )
         trial.build(None)
         # Every assembly body passes both checkers before the first execution.
@@ -484,7 +516,9 @@ def run(args, report, out):
         "kernels": [],
         "errors": [],
     }
-    if args.rattle_variant in ("scheduled", "compare"):
+    if args.specialize:
+        info["specialize"] = True
+    if args.specialize or args.rattle_variant in ("scheduled", "compare"):
         info["tiny_limit"] = gen.TINY_LIMIT
     counts = Counter(row["function"] for row in found)
     for i, row in enumerate(found):

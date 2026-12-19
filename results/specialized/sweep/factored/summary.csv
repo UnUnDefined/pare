@@ -1,0 +1,997 @@
+function,elements,src_mod64,dst_mod64,mode,operation,speedup,wins,pairs,outcome,evidence
+scaled_add,1,0,0,rust_fused,rust_fused,2.851635,12,12,win,fused scalar Rust + differential tests
+scaled_add,1,0,0,fused,fused,2.556774,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,2,0,0,rust_fused,rust_fused,2.849194,12,12,win,fused scalar Rust + differential tests
+scaled_add,2,0,0,fused,fused,2.938682,11,12,win,Z3 parameter identity + inline Rust
+scaled_add,3,0,0,rust_fused,rust_fused,2.709617,12,12,win,fused scalar Rust + differential tests
+scaled_add,3,0,0,fused,fused,3.592066,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,4,0,0,rust_fused,rust_fused,2.633544,12,12,win,fused scalar Rust + differential tests
+scaled_add,4,0,0,fused,fused,3.615835,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,5,0,0,rust_fused,rust_fused,2.845697,11,12,win,fused scalar Rust + differential tests
+scaled_add,5,0,0,fused,fused,4.385032,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,6,0,0,rust_fused,rust_fused,2.640377,12,12,win,fused scalar Rust + differential tests
+scaled_add,6,0,0,fused,fused,4.216702,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,7,0,0,rust_fused,rust_fused,2.520640,12,12,win,fused scalar Rust + differential tests
+scaled_add,7,0,0,fused,fused,4.863986,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,8,0,0,rust_fused,rust_fused,3.844815,12,12,win,fused scalar Rust + differential tests
+scaled_add,8,0,0,fused,fused,4.378592,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,9,0,0,rust_fused,rust_fused,3.482556,12,12,win,fused scalar Rust + differential tests
+scaled_add,9,0,0,fused,fused,3.851174,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,10,0,0,rust_fused,rust_fused,2.934601,12,12,win,fused scalar Rust + differential tests
+scaled_add,10,0,0,fused,fused,4.019911,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,11,0,0,rust_fused,rust_fused,3.018374,12,12,win,fused scalar Rust + differential tests
+scaled_add,11,0,0,fused,fused,4.008846,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,12,0,0,rust_fused,rust_fused,2.931678,12,12,win,fused scalar Rust + differential tests
+scaled_add,12,0,0,fused,fused,4.662881,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,13,0,0,rust_fused,rust_fused,2.841618,12,12,win,fused scalar Rust + differential tests
+scaled_add,13,0,0,fused,fused,4.850010,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,14,0,0,rust_fused,rust_fused,2.903309,12,12,win,fused scalar Rust + differential tests
+scaled_add,14,0,0,fused,fused,5.038609,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,15,0,0,rust_fused,rust_fused,2.706813,12,12,win,fused scalar Rust + differential tests
+scaled_add,15,0,0,fused,fused,5.312524,12,12,win,Z3 parameter identity + inline Rust
+scaled_add,16,0,0,rust_fused,rust_fused,3.730424,12,12,win,fused scalar Rust + differential tests
+scaled_add,16,0,0,fused,fused,3.709582,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,17,0,0,rust_fused,rust_fused,3.209757,12,12,win,fused scalar Rust + differential tests
+scaled_add,17,0,0,fused,fused,3.266384,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,18,0,0,rust_fused,rust_fused,3.043285,12,12,win,fused scalar Rust + differential tests
+scaled_add,18,0,0,fused,fused,3.446208,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,19,0,0,rust_fused,rust_fused,3.107965,12,12,win,fused scalar Rust + differential tests
+scaled_add,19,0,0,fused,fused,3.868173,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,20,0,0,rust_fused,rust_fused,2.942964,11,12,win,fused scalar Rust + differential tests
+scaled_add,20,0,0,fused,fused,4.527901,11,12,win,Z3 parameter identity + AnTT body
+scaled_add,21,0,0,rust_fused,rust_fused,3.005103,12,12,win,fused scalar Rust + differential tests
+scaled_add,21,0,0,fused,fused,4.904351,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,22,0,0,rust_fused,rust_fused,2.811146,12,12,win,fused scalar Rust + differential tests
+scaled_add,22,0,0,fused,fused,4.597792,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,23,0,0,rust_fused,rust_fused,2.734088,12,12,win,fused scalar Rust + differential tests
+scaled_add,23,0,0,fused,fused,4.943150,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,24,0,0,rust_fused,rust_fused,3.410957,12,12,win,fused scalar Rust + differential tests
+scaled_add,24,0,0,fused,fused,3.594664,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,25,0,0,rust_fused,rust_fused,3.405297,12,12,win,fused scalar Rust + differential tests
+scaled_add,25,0,0,fused,fused,3.590848,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,26,0,0,rust_fused,rust_fused,3.189051,11,12,win,fused scalar Rust + differential tests
+scaled_add,26,0,0,fused,fused,3.766465,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,27,0,0,rust_fused,rust_fused,3.053449,12,12,win,fused scalar Rust + differential tests
+scaled_add,27,0,0,fused,fused,4.133023,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,28,0,0,rust_fused,rust_fused,2.854501,12,12,win,fused scalar Rust + differential tests
+scaled_add,28,0,0,fused,fused,4.686904,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,29,0,0,rust_fused,rust_fused,2.906253,12,12,win,fused scalar Rust + differential tests
+scaled_add,29,0,0,fused,fused,4.901641,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,30,0,0,rust_fused,rust_fused,2.854711,12,12,win,fused scalar Rust + differential tests
+scaled_add,30,0,0,fused,fused,5.187536,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,31,0,0,rust_fused,rust_fused,2.816915,12,12,win,fused scalar Rust + differential tests
+scaled_add,31,0,0,fused,fused,5.145020,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,32,0,0,rust_fused,rust_fused,3.764044,12,12,win,fused scalar Rust + differential tests
+scaled_add,32,0,0,fused,fused,3.221904,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,33,0,0,rust_fused,rust_fused,3.206297,12,12,win,fused scalar Rust + differential tests
+scaled_add,33,0,0,fused,fused,3.582811,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,34,0,0,rust_fused,rust_fused,3.425407,12,12,win,fused scalar Rust + differential tests
+scaled_add,34,0,0,fused,fused,3.997506,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,35,0,0,rust_fused,rust_fused,3.421829,12,12,win,fused scalar Rust + differential tests
+scaled_add,35,0,0,fused,fused,4.263814,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,36,0,0,rust_fused,rust_fused,3.157629,12,12,win,fused scalar Rust + differential tests
+scaled_add,36,0,0,fused,fused,5.336935,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,37,0,0,rust_fused,rust_fused,3.047587,12,12,win,fused scalar Rust + differential tests
+scaled_add,37,0,0,fused,fused,4.939818,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,38,0,0,rust_fused,rust_fused,3.266235,12,12,win,fused scalar Rust + differential tests
+scaled_add,38,0,0,fused,fused,5.041154,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,39,0,0,rust_fused,rust_fused,2.888852,12,12,win,fused scalar Rust + differential tests
+scaled_add,39,0,0,fused,fused,5.076617,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,40,0,0,rust_fused,rust_fused,3.796838,12,12,win,fused scalar Rust + differential tests
+scaled_add,40,0,0,fused,fused,3.781718,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,41,0,0,rust_fused,rust_fused,3.648344,12,12,win,fused scalar Rust + differential tests
+scaled_add,41,0,0,fused,fused,3.881113,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,42,0,0,rust_fused,rust_fused,3.399346,12,12,win,fused scalar Rust + differential tests
+scaled_add,42,0,0,fused,fused,4.100685,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,43,0,0,rust_fused,rust_fused,3.299517,12,12,win,fused scalar Rust + differential tests
+scaled_add,43,0,0,fused,fused,4.368745,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,44,0,0,rust_fused,rust_fused,3.160100,11,12,win,fused scalar Rust + differential tests
+scaled_add,44,0,0,fused,fused,4.928683,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,45,0,0,rust_fused,rust_fused,3.189606,12,12,win,fused scalar Rust + differential tests
+scaled_add,45,0,0,fused,fused,4.805225,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,46,0,0,rust_fused,rust_fused,2.972768,12,12,win,fused scalar Rust + differential tests
+scaled_add,46,0,0,fused,fused,4.991815,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,47,0,0,rust_fused,rust_fused,2.866065,12,12,win,fused scalar Rust + differential tests
+scaled_add,47,0,0,fused,fused,4.858625,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,48,0,0,rust_fused,rust_fused,3.578441,12,12,win,fused scalar Rust + differential tests
+scaled_add,48,0,0,fused,fused,3.656542,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,49,0,0,rust_fused,rust_fused,3.671672,12,12,win,fused scalar Rust + differential tests
+scaled_add,49,0,0,fused,fused,3.607699,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,50,0,0,rust_fused,rust_fused,3.436216,12,12,win,fused scalar Rust + differential tests
+scaled_add,50,0,0,fused,fused,3.853585,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,51,0,0,rust_fused,rust_fused,3.337123,12,12,win,fused scalar Rust + differential tests
+scaled_add,51,0,0,fused,fused,3.900923,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,52,0,0,rust_fused,rust_fused,3.130171,12,12,win,fused scalar Rust + differential tests
+scaled_add,52,0,0,fused,fused,4.585687,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,53,0,0,rust_fused,rust_fused,3.039093,12,12,win,fused scalar Rust + differential tests
+scaled_add,53,0,0,fused,fused,4.654855,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,54,0,0,rust_fused,rust_fused,3.058448,12,12,win,fused scalar Rust + differential tests
+scaled_add,54,0,0,fused,fused,4.902598,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,55,0,0,rust_fused,rust_fused,2.988751,12,12,win,fused scalar Rust + differential tests
+scaled_add,55,0,0,fused,fused,4.607700,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,56,0,0,rust_fused,rust_fused,3.845169,12,12,win,fused scalar Rust + differential tests
+scaled_add,56,0,0,fused,fused,3.798015,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,57,0,0,rust_fused,rust_fused,3.804179,12,12,win,fused scalar Rust + differential tests
+scaled_add,57,0,0,fused,fused,3.827171,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,58,0,0,rust_fused,rust_fused,3.471464,12,12,win,fused scalar Rust + differential tests
+scaled_add,58,0,0,fused,fused,4.039823,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,59,0,0,rust_fused,rust_fused,3.349437,12,12,win,fused scalar Rust + differential tests
+scaled_add,59,0,0,fused,fused,3.986636,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,60,0,0,rust_fused,rust_fused,3.486330,12,12,win,fused scalar Rust + differential tests
+scaled_add,60,0,0,fused,fused,4.661512,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,61,0,0,rust_fused,rust_fused,3.262025,12,12,win,fused scalar Rust + differential tests
+scaled_add,61,0,0,fused,fused,4.731913,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,62,0,0,rust_fused,rust_fused,3.085479,12,12,win,fused scalar Rust + differential tests
+scaled_add,62,0,0,fused,fused,4.579133,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,63,0,0,rust_fused,rust_fused,3.218513,12,12,win,fused scalar Rust + differential tests
+scaled_add,63,0,0,fused,fused,4.735924,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,64,0,0,rust_fused,rust_fused,3.591627,12,12,win,fused scalar Rust + differential tests
+scaled_add,64,0,0,fused,fused,3.351076,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,65,0,0,rust_fused,rust_fused,3.382853,12,12,win,fused scalar Rust + differential tests
+scaled_add,65,0,0,fused,fused,3.505184,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,95,0,0,rust_fused,rust_fused,3.229141,12,12,win,fused scalar Rust + differential tests
+scaled_add,95,0,0,fused,fused,3.901770,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,96,0,0,rust_fused,rust_fused,3.405367,12,12,win,fused scalar Rust + differential tests
+scaled_add,96,0,0,fused,fused,3.435307,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,97,0,0,rust_fused,rust_fused,3.453356,12,12,win,fused scalar Rust + differential tests
+scaled_add,97,0,0,fused,fused,3.439100,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,127,0,0,rust_fused,rust_fused,3.542257,12,12,win,fused scalar Rust + differential tests
+scaled_add,127,0,0,fused,fused,3.964296,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,128,0,0,rust_fused,rust_fused,3.309463,12,12,win,fused scalar Rust + differential tests
+scaled_add,128,0,0,fused,fused,3.494754,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,129,0,0,rust_fused,rust_fused,3.285297,12,12,win,fused scalar Rust + differential tests
+scaled_add,129,0,0,fused,fused,3.517488,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,191,0,0,rust_fused,rust_fused,3.635635,12,12,win,fused scalar Rust + differential tests
+scaled_add,191,0,0,fused,fused,3.381039,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,192,0,0,rust_fused,rust_fused,3.467162,12,12,win,fused scalar Rust + differential tests
+scaled_add,192,0,0,fused,fused,2.641752,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,193,0,0,rust_fused,rust_fused,3.287005,12,12,win,fused scalar Rust + differential tests
+scaled_add,193,0,0,fused,fused,2.784205,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,255,0,0,rust_fused,rust_fused,3.769925,12,12,win,fused scalar Rust + differential tests
+scaled_add,255,0,0,fused,fused,3.729466,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,256,0,0,rust_fused,rust_fused,3.643512,12,12,win,fused scalar Rust + differential tests
+scaled_add,256,0,0,fused,fused,3.184555,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,257,0,0,rust_fused,rust_fused,3.711347,12,12,win,fused scalar Rust + differential tests
+scaled_add,257,0,0,fused,fused,3.270827,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,511,0,0,rust_fused,rust_fused,3.851974,12,12,win,fused scalar Rust + differential tests
+scaled_add,511,0,0,fused,fused,3.820476,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,512,0,0,rust_fused,rust_fused,3.645689,12,12,win,fused scalar Rust + differential tests
+scaled_add,512,0,0,fused,fused,3.813997,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,513,0,0,rust_fused,rust_fused,3.590355,12,12,win,fused scalar Rust + differential tests
+scaled_add,513,0,0,fused,fused,3.775159,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,1023,0,0,rust_fused,rust_fused,3.971826,12,12,win,fused scalar Rust + differential tests
+scaled_add,1023,0,0,fused,fused,3.680869,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,1024,0,0,rust_fused,rust_fused,4.153837,12,12,win,fused scalar Rust + differential tests
+scaled_add,1024,0,0,fused,fused,3.701840,12,12,win,Z3 parameter identity + AnTT body
+scaled_add,1025,0,0,rust_fused,rust_fused,4.045653,12,12,win,fused scalar Rust + differential tests
+scaled_add,1025,0,0,fused,fused,3.708284,12,12,win,Z3 parameter identity + AnTT body
+saturating,1,0,0,rust_fused,rust_fused,2.417036,12,12,win,fused scalar Rust + differential tests
+saturating,1,0,0,fused,fused,2.734915,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,2,0,0,rust_fused,rust_fused,2.231197,12,12,win,fused scalar Rust + differential tests
+saturating,2,0,0,fused,fused,2.538982,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,3,0,0,rust_fused,rust_fused,2.136562,12,12,win,fused scalar Rust + differential tests
+saturating,3,0,0,fused,fused,2.247741,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,4,0,0,rust_fused,rust_fused,1.871584,12,12,win,fused scalar Rust + differential tests
+saturating,4,0,0,fused,fused,2.091992,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,5,0,0,rust_fused,rust_fused,2.007805,12,12,win,fused scalar Rust + differential tests
+saturating,5,0,0,fused,fused,1.936204,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,6,0,0,rust_fused,rust_fused,1.791892,11,12,win,fused scalar Rust + differential tests
+saturating,6,0,0,fused,fused,1.932225,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,7,0,0,rust_fused,rust_fused,1.785862,12,12,win,fused scalar Rust + differential tests
+saturating,7,0,0,fused,fused,2.092426,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,8,0,0,rust_fused,rust_fused,2.606956,12,12,win,fused scalar Rust + differential tests
+saturating,8,0,0,fused,fused,2.269638,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,9,0,0,rust_fused,rust_fused,2.516583,12,12,win,fused scalar Rust + differential tests
+saturating,9,0,0,fused,fused,2.029580,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,10,0,0,rust_fused,rust_fused,2.180925,11,12,win,fused scalar Rust + differential tests
+saturating,10,0,0,fused,fused,2.239812,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,11,0,0,rust_fused,rust_fused,2.040720,12,12,win,fused scalar Rust + differential tests
+saturating,11,0,0,fused,fused,2.503598,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,12,0,0,rust_fused,rust_fused,1.967566,12,12,win,fused scalar Rust + differential tests
+saturating,12,0,0,fused,fused,2.405399,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,13,0,0,rust_fused,rust_fused,1.686804,12,12,win,fused scalar Rust + differential tests
+saturating,13,0,0,fused,fused,2.328296,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,14,0,0,rust_fused,rust_fused,1.909968,12,12,win,fused scalar Rust + differential tests
+saturating,14,0,0,fused,fused,2.307807,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,15,0,0,rust_fused,rust_fused,1.714635,12,12,win,fused scalar Rust + differential tests
+saturating,15,0,0,fused,fused,2.224991,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,16,0,0,rust_fused,rust_fused,2.301790,12,12,win,fused scalar Rust + differential tests
+saturating,16,0,0,fused,fused,2.615710,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,17,0,0,rust_fused,rust_fused,2.023544,12,12,win,fused scalar Rust + differential tests
+saturating,17,0,0,fused,fused,1.506979,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,18,0,0,rust_fused,rust_fused,2.056005,12,12,win,fused scalar Rust + differential tests
+saturating,18,0,0,fused,fused,1.662090,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,19,0,0,rust_fused,rust_fused,1.922019,12,12,win,fused scalar Rust + differential tests
+saturating,19,0,0,fused,fused,1.770995,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,20,0,0,rust_fused,rust_fused,1.910176,12,12,win,fused scalar Rust + differential tests
+saturating,20,0,0,fused,fused,2.009316,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,21,0,0,rust_fused,rust_fused,1.723962,12,12,win,fused scalar Rust + differential tests
+saturating,21,0,0,fused,fused,3.174380,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,22,0,0,rust_fused,rust_fused,1.622186,12,12,win,fused scalar Rust + differential tests
+saturating,22,0,0,fused,fused,4.529887,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,23,0,0,rust_fused,rust_fused,1.562257,12,12,win,fused scalar Rust + differential tests
+saturating,23,0,0,fused,fused,4.683250,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,24,0,0,rust_fused,rust_fused,2.284926,12,12,win,fused scalar Rust + differential tests
+saturating,24,0,0,fused,fused,1.688738,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,25,0,0,rust_fused,rust_fused,1.969140,12,12,win,fused scalar Rust + differential tests
+saturating,25,0,0,fused,fused,1.642221,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,26,0,0,rust_fused,rust_fused,1.915458,12,12,win,fused scalar Rust + differential tests
+saturating,26,0,0,fused,fused,1.797608,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,27,0,0,rust_fused,rust_fused,1.918763,12,12,win,fused scalar Rust + differential tests
+saturating,27,0,0,fused,fused,2.013892,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,28,0,0,rust_fused,rust_fused,1.804744,12,12,win,fused scalar Rust + differential tests
+saturating,28,0,0,fused,fused,2.157211,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,29,0,0,rust_fused,rust_fused,1.778111,12,12,win,fused scalar Rust + differential tests
+saturating,29,0,0,fused,fused,2.378412,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,30,0,0,rust_fused,rust_fused,1.740056,12,12,win,fused scalar Rust + differential tests
+saturating,30,0,0,fused,fused,2.518727,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,31,0,0,rust_fused,rust_fused,1.677694,12,12,win,fused scalar Rust + differential tests
+saturating,31,0,0,fused,fused,2.696047,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,32,0,0,rust_fused,rust_fused,2.215945,12,12,win,fused scalar Rust + differential tests
+saturating,32,0,0,fused,fused,2.703144,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,33,0,0,rust_fused,rust_fused,1.896591,12,12,win,fused scalar Rust + differential tests
+saturating,33,0,0,fused,fused,1.680573,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,34,0,0,rust_fused,rust_fused,1.911859,12,12,win,fused scalar Rust + differential tests
+saturating,34,0,0,fused,fused,1.936249,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,35,0,0,rust_fused,rust_fused,1.812358,12,12,win,fused scalar Rust + differential tests
+saturating,35,0,0,fused,fused,2.075360,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,36,0,0,rust_fused,rust_fused,1.861391,12,12,win,fused scalar Rust + differential tests
+saturating,36,0,0,fused,fused,2.296441,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,37,0,0,rust_fused,rust_fused,1.761551,11,12,win,fused scalar Rust + differential tests
+saturating,37,0,0,fused,fused,2.470756,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,38,0,0,rust_fused,rust_fused,1.729129,12,12,win,fused scalar Rust + differential tests
+saturating,38,0,0,fused,fused,2.628428,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,39,0,0,rust_fused,rust_fused,1.670984,11,12,win,fused scalar Rust + differential tests
+saturating,39,0,0,fused,fused,2.732027,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,40,0,0,rust_fused,rust_fused,2.180397,12,12,win,fused scalar Rust + differential tests
+saturating,40,0,0,fused,fused,2.067237,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,41,0,0,rust_fused,rust_fused,1.783824,12,12,win,fused scalar Rust + differential tests
+saturating,41,0,0,fused,fused,1.904580,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,42,0,0,rust_fused,rust_fused,1.889051,12,12,win,fused scalar Rust + differential tests
+saturating,42,0,0,fused,fused,2.117127,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,43,0,0,rust_fused,rust_fused,1.787795,12,12,win,fused scalar Rust + differential tests
+saturating,43,0,0,fused,fused,2.180149,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,44,0,0,rust_fused,rust_fused,1.751050,12,12,win,fused scalar Rust + differential tests
+saturating,44,0,0,fused,fused,2.444100,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,45,0,0,rust_fused,rust_fused,1.698197,12,12,win,fused scalar Rust + differential tests
+saturating,45,0,0,fused,fused,2.520803,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,46,0,0,rust_fused,rust_fused,1.730592,12,12,win,fused scalar Rust + differential tests
+saturating,46,0,0,fused,fused,2.805852,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,47,0,0,rust_fused,rust_fused,1.661450,12,12,win,fused scalar Rust + differential tests
+saturating,47,0,0,fused,fused,2.925407,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,48,0,0,rust_fused,rust_fused,2.167363,12,12,win,fused scalar Rust + differential tests
+saturating,48,0,0,fused,fused,3.290894,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,49,0,0,rust_fused,rust_fused,1.831300,12,12,win,fused scalar Rust + differential tests
+saturating,49,0,0,fused,fused,2.084467,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,50,0,0,rust_fused,rust_fused,1.886943,12,12,win,fused scalar Rust + differential tests
+saturating,50,0,0,fused,fused,2.310144,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,51,0,0,rust_fused,rust_fused,1.765150,12,12,win,fused scalar Rust + differential tests
+saturating,51,0,0,fused,fused,2.442428,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,52,0,0,rust_fused,rust_fused,1.773139,12,12,win,fused scalar Rust + differential tests
+saturating,52,0,0,fused,fused,2.674816,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,53,0,0,rust_fused,rust_fused,1.719995,12,12,win,fused scalar Rust + differential tests
+saturating,53,0,0,fused,fused,2.713776,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,54,0,0,rust_fused,rust_fused,1.680471,12,12,win,fused scalar Rust + differential tests
+saturating,54,0,0,fused,fused,2.848972,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,55,0,0,rust_fused,rust_fused,1.685735,12,12,win,fused scalar Rust + differential tests
+saturating,55,0,0,fused,fused,3.064620,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,56,0,0,rust_fused,rust_fused,2.084984,12,12,win,fused scalar Rust + differential tests
+saturating,56,0,0,fused,fused,2.483130,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,57,0,0,rust_fused,rust_fused,1.845638,12,12,win,fused scalar Rust + differential tests
+saturating,57,0,0,fused,fused,2.338244,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,58,0,0,rust_fused,rust_fused,1.871559,12,12,win,fused scalar Rust + differential tests
+saturating,58,0,0,fused,fused,2.594101,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,59,0,0,rust_fused,rust_fused,1.848681,12,12,win,fused scalar Rust + differential tests
+saturating,59,0,0,fused,fused,2.648856,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,60,0,0,rust_fused,rust_fused,1.740169,12,12,win,fused scalar Rust + differential tests
+saturating,60,0,0,fused,fused,2.779577,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,61,0,0,rust_fused,rust_fused,1.709834,12,12,win,fused scalar Rust + differential tests
+saturating,61,0,0,fused,fused,2.895582,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,62,0,0,rust_fused,rust_fused,1.553564,12,12,win,fused scalar Rust + differential tests
+saturating,62,0,0,fused,fused,3.091637,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,63,0,0,rust_fused,rust_fused,1.629780,12,12,win,fused scalar Rust + differential tests
+saturating,63,0,0,fused,fused,3.190730,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,64,0,0,rust_fused,rust_fused,1.562359,12,12,win,fused scalar Rust + differential tests
+saturating,64,0,0,fused,fused,2.089633,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,65,0,0,rust_fused,rust_fused,1.591340,12,12,win,fused scalar Rust + differential tests
+saturating,65,0,0,fused,fused,1.556777,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,95,0,0,rust_fused,rust_fused,1.690191,12,12,win,fused scalar Rust + differential tests
+saturating,95,0,0,fused,fused,2.378120,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,96,0,0,rust_fused,rust_fused,1.274369,12,12,win,fused scalar Rust + differential tests
+saturating,96,0,0,fused,fused,1.726774,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,97,0,0,rust_fused,rust_fused,1.304897,12,12,win,fused scalar Rust + differential tests
+saturating,97,0,0,fused,fused,1.487156,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,127,0,0,rust_fused,rust_fused,1.412954,12,12,win,fused scalar Rust + differential tests
+saturating,127,0,0,fused,fused,2.059332,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,128,0,0,rust_fused,rust_fused,1.262130,12,12,win,fused scalar Rust + differential tests
+saturating,128,0,0,fused,fused,1.541050,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,129,0,0,rust_fused,rust_fused,1.259847,11,12,win,fused scalar Rust + differential tests
+saturating,129,0,0,fused,fused,1.411570,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,191,0,0,rust_fused,rust_fused,1.137608,12,12,win,fused scalar Rust + differential tests
+saturating,191,0,0,fused,fused,1.621053,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,192,0,0,rust_fused,rust_fused,1.131505,11,12,win,fused scalar Rust + differential tests
+saturating,192,0,0,fused,fused,1.348989,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,193,0,0,rust_fused,rust_fused,1.163737,12,12,win,fused scalar Rust + differential tests
+saturating,193,0,0,fused,fused,1.254661,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,255,0,0,rust_fused,rust_fused,1.097287,12,12,unconfirmed,fused scalar Rust + differential tests
+saturating,255,0,0,fused,fused,1.417793,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,256,0,0,rust_fused,rust_fused,1.092338,11,12,unconfirmed,fused scalar Rust + differential tests
+saturating,256,0,0,fused,fused,1.293246,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,257,0,0,rust_fused,rust_fused,1.077048,11,12,unconfirmed,fused scalar Rust + differential tests
+saturating,257,0,0,fused,fused,1.271306,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,511,0,0,rust_fused,rust_fused,1.062524,8,12,unconfirmed,fused scalar Rust + differential tests
+saturating,511,0,0,fused,fused,1.269264,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,512,0,0,rust_fused,rust_fused,1.124981,12,12,win,fused scalar Rust + differential tests
+saturating,512,0,0,fused,fused,1.243959,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,513,0,0,rust_fused,rust_fused,1.053215,10,12,unconfirmed,fused scalar Rust + differential tests
+saturating,513,0,0,fused,fused,1.197201,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,1023,0,0,rust_fused,rust_fused,1.058402,9,12,unconfirmed,fused scalar Rust + differential tests
+saturating,1023,0,0,fused,fused,1.279189,11,12,win,Z3 prefix + lane checks and differential tests
+saturating,1024,0,0,rust_fused,rust_fused,1.087808,11,12,unconfirmed,fused scalar Rust + differential tests
+saturating,1024,0,0,fused,fused,1.237370,12,12,win,Z3 prefix + lane checks and differential tests
+saturating,1025,0,0,rust_fused,rust_fused,0.942761,2,12,unconfirmed,fused scalar Rust + differential tests
+saturating,1025,0,0,fused,fused,1.260304,12,12,win,Z3 prefix + lane checks and differential tests
+distance,1,0,0,rust_fused,rust_fused,2.369562,12,12,win,fused scalar Rust + differential tests
+distance,1,0,0,fused,fused,2.188134,12,12,win,Z3 lane + differential tests
+distance,2,0,0,rust_fused,rust_fused,2.654582,12,12,win,fused scalar Rust + differential tests
+distance,2,0,0,fused,fused,2.410301,12,12,win,Z3 lane + differential tests
+distance,3,0,0,rust_fused,rust_fused,2.132281,12,12,win,fused scalar Rust + differential tests
+distance,3,0,0,fused,fused,1.922464,11,12,win,Z3 lane + differential tests
+distance,4,0,0,rust_fused,rust_fused,2.521397,12,12,win,fused scalar Rust + differential tests
+distance,4,0,0,fused,fused,2.421994,12,12,win,Z3 lane + differential tests
+distance,5,0,0,rust_fused,rust_fused,3.008304,12,12,win,fused scalar Rust + differential tests
+distance,5,0,0,fused,fused,3.035071,12,12,win,Z3 lane + differential tests
+distance,6,0,0,rust_fused,rust_fused,3.202181,12,12,win,fused scalar Rust + differential tests
+distance,6,0,0,fused,fused,2.799158,12,12,win,Z3 lane + differential tests
+distance,7,0,0,rust_fused,rust_fused,2.906691,12,12,win,fused scalar Rust + differential tests
+distance,7,0,0,fused,fused,2.740280,12,12,win,Z3 lane + differential tests
+distance,8,0,0,rust_fused,rust_fused,2.037218,11,12,win,fused scalar Rust + differential tests
+distance,8,0,0,fused,fused,2.392481,12,12,win,Z3 lane + differential tests
+distance,9,0,0,rust_fused,rust_fused,2.080728,12,12,win,fused scalar Rust + differential tests
+distance,9,0,0,fused,fused,2.487885,12,12,win,Z3 lane + differential tests
+distance,10,0,0,rust_fused,rust_fused,1.955547,12,12,win,fused scalar Rust + differential tests
+distance,10,0,0,fused,fused,2.303355,12,12,win,Z3 lane + differential tests
+distance,11,0,0,rust_fused,rust_fused,1.944501,12,12,win,fused scalar Rust + differential tests
+distance,11,0,0,fused,fused,2.040234,12,12,win,Z3 lane + differential tests
+distance,12,0,0,rust_fused,rust_fused,2.749348,12,12,win,fused scalar Rust + differential tests
+distance,12,0,0,fused,fused,2.769205,12,12,win,Z3 lane + differential tests
+distance,13,0,0,rust_fused,rust_fused,3.098672,12,12,win,fused scalar Rust + differential tests
+distance,13,0,0,fused,fused,2.979387,12,12,win,Z3 lane + differential tests
+distance,14,0,0,rust_fused,rust_fused,2.975081,12,12,win,fused scalar Rust + differential tests
+distance,14,0,0,fused,fused,2.724080,12,12,win,Z3 lane + differential tests
+distance,15,0,0,rust_fused,rust_fused,3.106989,12,12,win,fused scalar Rust + differential tests
+distance,15,0,0,fused,fused,2.790491,12,12,win,Z3 lane + differential tests
+distance,16,0,0,rust_fused,rust_fused,1.866833,12,12,win,fused scalar Rust + differential tests
+distance,16,0,0,fused,fused,2.394973,12,12,win,Z3 lane + differential tests
+distance,17,0,0,rust_fused,rust_fused,1.550838,12,12,win,fused scalar Rust + differential tests
+distance,17,0,0,fused,fused,2.307885,12,12,win,Z3 lane + differential tests
+distance,18,0,0,rust_fused,rust_fused,1.901705,12,12,win,fused scalar Rust + differential tests
+distance,18,0,0,fused,fused,2.276058,12,12,win,Z3 lane + differential tests
+distance,19,0,0,rust_fused,rust_fused,2.304023,12,12,win,fused scalar Rust + differential tests
+distance,19,0,0,fused,fused,2.085929,12,12,win,Z3 lane + differential tests
+distance,20,0,0,rust_fused,rust_fused,2.260503,12,12,win,fused scalar Rust + differential tests
+distance,20,0,0,fused,fused,2.864291,12,12,win,Z3 lane + differential tests
+distance,21,0,0,rust_fused,rust_fused,2.633878,12,12,win,fused scalar Rust + differential tests
+distance,21,0,0,fused,fused,2.750395,12,12,win,Z3 lane + differential tests
+distance,22,0,0,rust_fused,rust_fused,2.847342,12,12,win,fused scalar Rust + differential tests
+distance,22,0,0,fused,fused,2.586230,12,12,win,Z3 lane + differential tests
+distance,23,0,0,rust_fused,rust_fused,2.794521,12,12,win,fused scalar Rust + differential tests
+distance,23,0,0,fused,fused,2.384924,12,12,win,Z3 lane + differential tests
+distance,24,0,0,rust_fused,rust_fused,1.462821,12,12,win,fused scalar Rust + differential tests
+distance,24,0,0,fused,fused,2.214240,12,12,win,Z3 lane + differential tests
+distance,25,0,0,rust_fused,rust_fused,1.550460,12,12,win,fused scalar Rust + differential tests
+distance,25,0,0,fused,fused,2.123657,12,12,win,Z3 lane + differential tests
+distance,26,0,0,rust_fused,rust_fused,1.964857,12,12,win,fused scalar Rust + differential tests
+distance,26,0,0,fused,fused,2.132444,12,12,win,Z3 lane + differential tests
+distance,27,0,0,rust_fused,rust_fused,1.910368,12,12,win,fused scalar Rust + differential tests
+distance,27,0,0,fused,fused,2.078073,12,12,win,Z3 lane + differential tests
+distance,28,0,0,rust_fused,rust_fused,2.401020,12,12,win,fused scalar Rust + differential tests
+distance,28,0,0,fused,fused,2.786667,12,12,win,Z3 lane + differential tests
+distance,29,0,0,rust_fused,rust_fused,2.511987,12,12,win,fused scalar Rust + differential tests
+distance,29,0,0,fused,fused,2.656562,12,12,win,Z3 lane + differential tests
+distance,30,0,0,rust_fused,rust_fused,2.459547,11,12,win,fused scalar Rust + differential tests
+distance,30,0,0,fused,fused,2.423819,12,12,win,Z3 lane + differential tests
+distance,31,0,0,rust_fused,rust_fused,2.504651,12,12,win,fused scalar Rust + differential tests
+distance,31,0,0,fused,fused,2.518828,12,12,win,Z3 lane + differential tests
+distance,32,0,0,rust_fused,rust_fused,1.554281,12,12,win,fused scalar Rust + differential tests
+distance,32,0,0,fused,fused,2.246032,12,12,win,Z3 lane + differential tests
+distance,33,0,0,rust_fused,rust_fused,1.810483,12,12,win,fused scalar Rust + differential tests
+distance,33,0,0,fused,fused,2.235492,12,12,win,Z3 lane + differential tests
+distance,34,0,0,rust_fused,rust_fused,2.149588,12,12,win,fused scalar Rust + differential tests
+distance,34,0,0,fused,fused,2.373076,12,12,win,Z3 lane + differential tests
+distance,35,0,0,rust_fused,rust_fused,2.636216,12,12,win,fused scalar Rust + differential tests
+distance,35,0,0,fused,fused,2.052142,12,12,win,Z3 lane + differential tests
+distance,36,0,0,rust_fused,rust_fused,2.293331,12,12,win,fused scalar Rust + differential tests
+distance,36,0,0,fused,fused,2.887690,12,12,win,Z3 lane + differential tests
+distance,37,0,0,rust_fused,rust_fused,2.294192,12,12,win,fused scalar Rust + differential tests
+distance,37,0,0,fused,fused,2.809851,12,12,win,Z3 lane + differential tests
+distance,38,0,0,rust_fused,rust_fused,2.644705,12,12,win,fused scalar Rust + differential tests
+distance,38,0,0,fused,fused,2.530326,12,12,win,Z3 lane + differential tests
+distance,39,0,0,rust_fused,rust_fused,2.740788,12,12,win,fused scalar Rust + differential tests
+distance,39,0,0,fused,fused,2.414502,12,12,win,Z3 lane + differential tests
+distance,40,0,0,rust_fused,rust_fused,1.552075,12,12,win,fused scalar Rust + differential tests
+distance,40,0,0,fused,fused,2.284399,12,12,win,Z3 lane + differential tests
+distance,41,0,0,rust_fused,rust_fused,1.819796,12,12,win,fused scalar Rust + differential tests
+distance,41,0,0,fused,fused,2.295078,12,12,win,Z3 lane + differential tests
+distance,42,0,0,rust_fused,rust_fused,1.866869,12,12,win,fused scalar Rust + differential tests
+distance,42,0,0,fused,fused,2.269244,12,12,win,Z3 lane + differential tests
+distance,43,0,0,rust_fused,rust_fused,2.058202,12,12,win,fused scalar Rust + differential tests
+distance,43,0,0,fused,fused,2.123899,12,12,win,Z3 lane + differential tests
+distance,44,0,0,rust_fused,rust_fused,2.194573,12,12,win,fused scalar Rust + differential tests
+distance,44,0,0,fused,fused,2.667448,12,12,win,Z3 lane + differential tests
+distance,45,0,0,rust_fused,rust_fused,2.374640,12,12,win,fused scalar Rust + differential tests
+distance,45,0,0,fused,fused,2.782745,12,12,win,Z3 lane + differential tests
+distance,46,0,0,rust_fused,rust_fused,2.504497,12,12,win,fused scalar Rust + differential tests
+distance,46,0,0,fused,fused,2.660358,12,12,win,Z3 lane + differential tests
+distance,47,0,0,rust_fused,rust_fused,2.587296,12,12,win,fused scalar Rust + differential tests
+distance,47,0,0,fused,fused,2.379445,12,12,win,Z3 lane + differential tests
+distance,48,0,0,rust_fused,rust_fused,1.952264,12,12,win,fused scalar Rust + differential tests
+distance,48,0,0,fused,fused,2.429572,12,12,win,Z3 lane + differential tests
+distance,49,0,0,rust_fused,rust_fused,2.021164,12,12,win,fused scalar Rust + differential tests
+distance,49,0,0,fused,fused,2.347549,12,12,win,Z3 lane + differential tests
+distance,50,0,0,rust_fused,rust_fused,2.096095,12,12,win,fused scalar Rust + differential tests
+distance,50,0,0,fused,fused,2.264697,12,12,win,Z3 lane + differential tests
+distance,51,0,0,rust_fused,rust_fused,2.477359,12,12,win,fused scalar Rust + differential tests
+distance,51,0,0,fused,fused,2.040517,12,12,win,Z3 lane + differential tests
+distance,52,0,0,rust_fused,rust_fused,2.280150,12,12,win,fused scalar Rust + differential tests
+distance,52,0,0,fused,fused,2.668849,12,12,win,Z3 lane + differential tests
+distance,53,0,0,rust_fused,rust_fused,2.407779,12,12,win,fused scalar Rust + differential tests
+distance,53,0,0,fused,fused,2.822165,12,12,win,Z3 lane + differential tests
+distance,54,0,0,rust_fused,rust_fused,2.855852,12,12,win,fused scalar Rust + differential tests
+distance,54,0,0,fused,fused,2.797374,11,12,win,Z3 lane + differential tests
+distance,55,0,0,rust_fused,rust_fused,2.788870,12,12,win,fused scalar Rust + differential tests
+distance,55,0,0,fused,fused,2.307828,11,12,win,Z3 lane + differential tests
+distance,56,0,0,rust_fused,rust_fused,1.909760,12,12,win,fused scalar Rust + differential tests
+distance,56,0,0,fused,fused,2.137239,10,12,win,Z3 lane + differential tests
+distance,57,0,0,rust_fused,rust_fused,1.806679,12,12,win,fused scalar Rust + differential tests
+distance,57,0,0,fused,fused,2.359492,12,12,win,Z3 lane + differential tests
+distance,58,0,0,rust_fused,rust_fused,1.915325,11,12,win,fused scalar Rust + differential tests
+distance,58,0,0,fused,fused,2.142658,12,12,win,Z3 lane + differential tests
+distance,59,0,0,rust_fused,rust_fused,2.153281,12,12,win,fused scalar Rust + differential tests
+distance,59,0,0,fused,fused,2.208893,12,12,win,Z3 lane + differential tests
+distance,60,0,0,rust_fused,rust_fused,2.261326,12,12,win,fused scalar Rust + differential tests
+distance,60,0,0,fused,fused,2.597558,12,12,win,Z3 lane + differential tests
+distance,61,0,0,rust_fused,rust_fused,2.315062,12,12,win,fused scalar Rust + differential tests
+distance,61,0,0,fused,fused,2.578940,12,12,win,Z3 lane + differential tests
+distance,62,0,0,rust_fused,rust_fused,3.772236,12,12,win,fused scalar Rust + differential tests
+distance,62,0,0,fused,fused,1.592330,6,12,unconfirmed,Z3 lane + differential tests
+distance,63,0,0,rust_fused,rust_fused,3.329714,12,12,win,fused scalar Rust + differential tests
+distance,63,0,0,fused,fused,2.254526,11,12,win,Z3 lane + differential tests
+distance,64,0,0,rust_fused,rust_fused,1.813788,11,12,win,fused scalar Rust + differential tests
+distance,64,0,0,fused,fused,1.856940,10,12,win,Z3 lane + differential tests
+distance,65,0,0,rust_fused,rust_fused,1.440614,12,12,win,fused scalar Rust + differential tests
+distance,65,0,0,fused,fused,1.735559,10,12,win,Z3 lane + differential tests
+distance,95,0,0,rust_fused,rust_fused,2.004910,9,12,unconfirmed,fused scalar Rust + differential tests
+distance,95,0,0,fused,fused,1.840088,9,12,unconfirmed,Z3 lane + differential tests
+distance,96,0,0,rust_fused,rust_fused,1.467201,11,12,win,fused scalar Rust + differential tests
+distance,96,0,0,fused,fused,1.486044,8,12,unconfirmed,Z3 lane + differential tests
+distance,97,0,0,rust_fused,rust_fused,1.593309,11,12,win,fused scalar Rust + differential tests
+distance,97,0,0,fused,fused,1.623763,12,12,win,Z3 lane + differential tests
+distance,127,0,0,rust_fused,rust_fused,1.816730,12,12,win,fused scalar Rust + differential tests
+distance,127,0,0,fused,fused,1.627352,12,12,win,Z3 lane + differential tests
+distance,128,0,0,rust_fused,rust_fused,1.221738,10,12,win,fused scalar Rust + differential tests
+distance,128,0,0,fused,fused,1.324215,10,12,win,Z3 lane + differential tests
+distance,129,0,0,rust_fused,rust_fused,1.412875,12,12,win,fused scalar Rust + differential tests
+distance,129,0,0,fused,fused,1.165116,10,12,win,Z3 lane + differential tests
+distance,191,0,0,rust_fused,rust_fused,1.490375,12,12,win,fused scalar Rust + differential tests
+distance,191,0,0,fused,fused,1.557082,12,12,win,Z3 lane + differential tests
+distance,192,0,0,rust_fused,rust_fused,1.134544,12,12,win,fused scalar Rust + differential tests
+distance,192,0,0,fused,fused,1.191834,12,12,win,Z3 lane + differential tests
+distance,193,0,0,rust_fused,rust_fused,1.182981,12,12,win,fused scalar Rust + differential tests
+distance,193,0,0,fused,fused,1.172386,12,12,win,Z3 lane + differential tests
+distance,255,0,0,rust_fused,rust_fused,1.312297,12,12,win,fused scalar Rust + differential tests
+distance,255,0,0,fused,fused,1.325386,12,12,win,Z3 lane + differential tests
+distance,256,0,0,rust_fused,rust_fused,1.133461,12,12,win,fused scalar Rust + differential tests
+distance,256,0,0,fused,fused,1.176534,12,12,win,Z3 lane + differential tests
+distance,257,0,0,rust_fused,rust_fused,1.144035,12,12,win,fused scalar Rust + differential tests
+distance,257,0,0,fused,fused,1.176939,12,12,win,Z3 lane + differential tests
+distance,511,0,0,rust_fused,rust_fused,1.126904,12,12,win,fused scalar Rust + differential tests
+distance,511,0,0,fused,fused,1.121609,10,12,win,Z3 lane + differential tests
+distance,512,0,0,rust_fused,rust_fused,1.138755,10,12,win,fused scalar Rust + differential tests
+distance,512,0,0,fused,fused,1.139475,11,12,win,Z3 lane + differential tests
+distance,513,0,0,rust_fused,rust_fused,1.105675,10,12,win,fused scalar Rust + differential tests
+distance,513,0,0,fused,fused,1.169469,9,12,unconfirmed,Z3 lane + differential tests
+distance,1023,0,0,rust_fused,rust_fused,1.164427,12,12,win,fused scalar Rust + differential tests
+distance,1023,0,0,fused,fused,1.114733,10,12,win,Z3 lane + differential tests
+distance,1024,0,0,rust_fused,rust_fused,1.128724,9,12,unconfirmed,fused scalar Rust + differential tests
+distance,1024,0,0,fused,fused,1.163821,10,12,win,Z3 lane + differential tests
+distance,1025,0,0,rust_fused,rust_fused,1.163623,12,12,win,fused scalar Rust + differential tests
+distance,1025,0,0,fused,fused,1.160322,11,12,win,Z3 lane + differential tests
+blend,1,0,0,rust_fused,rust_fused,3.258062,10,12,win,fused scalar Rust + differential tests
+blend,1,0,0,fused,fused,3.724701,12,12,win,Z3 parameter identity + inline Rust
+blend,2,0,0,rust_fused,rust_fused,2.437079,12,12,win,fused scalar Rust + differential tests
+blend,2,0,0,fused,fused,3.096087,12,12,win,Z3 parameter identity + inline Rust
+blend,3,0,0,rust_fused,rust_fused,2.663056,11,12,win,fused scalar Rust + differential tests
+blend,3,0,0,fused,fused,3.867086,12,12,win,Z3 parameter identity + inline Rust
+blend,4,0,0,rust_fused,rust_fused,2.664145,11,12,win,fused scalar Rust + differential tests
+blend,4,0,0,fused,fused,4.737057,12,12,win,Z3 parameter identity + inline Rust
+blend,5,0,0,rust_fused,rust_fused,2.298017,12,12,win,fused scalar Rust + differential tests
+blend,5,0,0,fused,fused,5.236544,12,12,win,Z3 parameter identity + inline Rust
+blend,6,0,0,rust_fused,rust_fused,2.131803,11,12,win,fused scalar Rust + differential tests
+blend,6,0,0,fused,fused,5.554758,12,12,win,Z3 parameter identity + inline Rust
+blend,7,0,0,rust_fused,rust_fused,2.273788,11,12,win,fused scalar Rust + differential tests
+blend,7,0,0,fused,fused,6.815084,12,12,win,Z3 parameter identity + inline Rust
+blend,8,0,0,rust_fused,rust_fused,2.842857,12,12,win,fused scalar Rust + differential tests
+blend,8,0,0,fused,fused,4.260555,12,12,win,Z3 parameter identity + inline Rust
+blend,9,0,0,rust_fused,rust_fused,2.837311,12,12,win,fused scalar Rust + differential tests
+blend,9,0,0,fused,fused,4.097902,11,12,win,Z3 parameter identity + inline Rust
+blend,10,0,0,rust_fused,rust_fused,2.546436,11,12,win,fused scalar Rust + differential tests
+blend,10,0,0,fused,fused,3.792856,12,12,win,Z3 parameter identity + inline Rust
+blend,11,0,0,rust_fused,rust_fused,2.592559,12,12,win,fused scalar Rust + differential tests
+blend,11,0,0,fused,fused,4.699407,12,12,win,Z3 parameter identity + inline Rust
+blend,12,0,0,rust_fused,rust_fused,2.690669,12,12,win,fused scalar Rust + differential tests
+blend,12,0,0,fused,fused,5.636687,12,12,win,Z3 parameter identity + inline Rust
+blend,13,0,0,rust_fused,rust_fused,2.284038,12,12,win,fused scalar Rust + differential tests
+blend,13,0,0,fused,fused,6.501880,12,12,win,Z3 parameter identity + inline Rust
+blend,14,0,0,rust_fused,rust_fused,2.567849,12,12,win,fused scalar Rust + differential tests
+blend,14,0,0,fused,fused,7.983457,12,12,win,Z3 parameter identity + inline Rust
+blend,15,0,0,rust_fused,rust_fused,2.446000,11,12,win,fused scalar Rust + differential tests
+blend,15,0,0,fused,fused,8.008912,12,12,win,Z3 parameter identity + inline Rust
+blend,16,0,0,rust_fused,rust_fused,2.751408,12,12,win,fused scalar Rust + differential tests
+blend,16,0,0,fused,fused,3.715127,12,12,win,Z3 parameter identity + AnTT body
+blend,17,0,0,rust_fused,rust_fused,2.888135,12,12,win,fused scalar Rust + differential tests
+blend,17,0,0,fused,fused,3.674648,12,12,win,Z3 parameter identity + AnTT body
+blend,18,0,0,rust_fused,rust_fused,2.937080,12,12,win,fused scalar Rust + differential tests
+blend,18,0,0,fused,fused,3.784519,12,12,win,Z3 parameter identity + AnTT body
+blend,19,0,0,rust_fused,rust_fused,2.863008,12,12,win,fused scalar Rust + differential tests
+blend,19,0,0,fused,fused,4.016751,12,12,win,Z3 parameter identity + AnTT body
+blend,20,0,0,rust_fused,rust_fused,2.738008,12,12,win,fused scalar Rust + differential tests
+blend,20,0,0,fused,fused,5.741112,12,12,win,Z3 parameter identity + AnTT body
+blend,21,0,0,rust_fused,rust_fused,2.661165,12,12,win,fused scalar Rust + differential tests
+blend,21,0,0,fused,fused,6.062510,12,12,win,Z3 parameter identity + AnTT body
+blend,22,0,0,rust_fused,rust_fused,2.536049,12,12,win,fused scalar Rust + differential tests
+blend,22,0,0,fused,fused,5.869213,12,12,win,Z3 parameter identity + AnTT body
+blend,23,0,0,rust_fused,rust_fused,2.445747,11,12,win,fused scalar Rust + differential tests
+blend,23,0,0,fused,fused,5.954608,12,12,win,Z3 parameter identity + AnTT body
+blend,24,0,0,rust_fused,rust_fused,3.130459,12,12,win,fused scalar Rust + differential tests
+blend,24,0,0,fused,fused,3.637796,12,12,win,Z3 parameter identity + AnTT body
+blend,25,0,0,rust_fused,rust_fused,2.939484,12,12,win,fused scalar Rust + differential tests
+blend,25,0,0,fused,fused,4.014210,12,12,win,Z3 parameter identity + AnTT body
+blend,26,0,0,rust_fused,rust_fused,2.867164,12,12,win,fused scalar Rust + differential tests
+blend,26,0,0,fused,fused,4.206972,12,12,win,Z3 parameter identity + AnTT body
+blend,27,0,0,rust_fused,rust_fused,2.558234,12,12,win,fused scalar Rust + differential tests
+blend,27,0,0,fused,fused,4.747850,12,12,win,Z3 parameter identity + AnTT body
+blend,28,0,0,rust_fused,rust_fused,2.511320,12,12,win,fused scalar Rust + differential tests
+blend,28,0,0,fused,fused,4.905863,11,12,win,Z3 parameter identity + AnTT body
+blend,29,0,0,rust_fused,rust_fused,2.635501,12,12,win,fused scalar Rust + differential tests
+blend,29,0,0,fused,fused,5.922591,12,12,win,Z3 parameter identity + AnTT body
+blend,30,0,0,rust_fused,rust_fused,2.398827,12,12,win,fused scalar Rust + differential tests
+blend,30,0,0,fused,fused,5.849713,12,12,win,Z3 parameter identity + AnTT body
+blend,31,0,0,rust_fused,rust_fused,2.443985,12,12,win,fused scalar Rust + differential tests
+blend,31,0,0,fused,fused,6.746042,12,12,win,Z3 parameter identity + AnTT body
+blend,32,0,0,rust_fused,rust_fused,2.840975,12,12,win,fused scalar Rust + differential tests
+blend,32,0,0,fused,fused,3.528278,12,12,win,Z3 parameter identity + AnTT body
+blend,33,0,0,rust_fused,rust_fused,3.072048,12,12,win,fused scalar Rust + differential tests
+blend,33,0,0,fused,fused,3.843058,12,12,win,Z3 parameter identity + AnTT body
+blend,34,0,0,rust_fused,rust_fused,2.876974,12,12,win,fused scalar Rust + differential tests
+blend,34,0,0,fused,fused,3.959244,12,12,win,Z3 parameter identity + AnTT body
+blend,35,0,0,rust_fused,rust_fused,2.872793,12,12,win,fused scalar Rust + differential tests
+blend,35,0,0,fused,fused,4.430415,11,12,win,Z3 parameter identity + AnTT body
+blend,36,0,0,rust_fused,rust_fused,2.771380,11,12,win,fused scalar Rust + differential tests
+blend,36,0,0,fused,fused,6.315371,12,12,win,Z3 parameter identity + AnTT body
+blend,37,0,0,rust_fused,rust_fused,2.762371,11,12,win,fused scalar Rust + differential tests
+blend,37,0,0,fused,fused,6.297651,12,12,win,Z3 parameter identity + AnTT body
+blend,38,0,0,rust_fused,rust_fused,2.584022,12,12,win,fused scalar Rust + differential tests
+blend,38,0,0,fused,fused,6.169457,12,12,win,Z3 parameter identity + AnTT body
+blend,39,0,0,rust_fused,rust_fused,2.447455,12,12,win,fused scalar Rust + differential tests
+blend,39,0,0,fused,fused,6.925110,12,12,win,Z3 parameter identity + AnTT body
+blend,40,0,0,rust_fused,rust_fused,3.454518,12,12,win,fused scalar Rust + differential tests
+blend,40,0,0,fused,fused,4.185754,12,12,win,Z3 parameter identity + AnTT body
+blend,41,0,0,rust_fused,rust_fused,2.958729,11,12,win,fused scalar Rust + differential tests
+blend,41,0,0,fused,fused,5.306892,12,12,win,Z3 parameter identity + AnTT body
+blend,42,0,0,rust_fused,rust_fused,3.200820,12,12,win,fused scalar Rust + differential tests
+blend,42,0,0,fused,fused,4.765437,12,12,win,Z3 parameter identity + AnTT body
+blend,43,0,0,rust_fused,rust_fused,2.831319,11,12,win,fused scalar Rust + differential tests
+blend,43,0,0,fused,fused,5.164274,11,12,win,Z3 parameter identity + AnTT body
+blend,44,0,0,rust_fused,rust_fused,2.779375,9,12,unconfirmed,fused scalar Rust + differential tests
+blend,44,0,0,fused,fused,6.678260,12,12,win,Z3 parameter identity + AnTT body
+blend,45,0,0,rust_fused,rust_fused,3.150484,11,12,win,fused scalar Rust + differential tests
+blend,45,0,0,fused,fused,6.854773,12,12,win,Z3 parameter identity + AnTT body
+blend,46,0,0,rust_fused,rust_fused,2.689916,12,12,win,fused scalar Rust + differential tests
+blend,46,0,0,fused,fused,6.787399,12,12,win,Z3 parameter identity + AnTT body
+blend,47,0,0,rust_fused,rust_fused,2.603190,12,12,win,fused scalar Rust + differential tests
+blend,47,0,0,fused,fused,6.858664,12,12,win,Z3 parameter identity + AnTT body
+blend,48,0,0,rust_fused,rust_fused,3.786359,12,12,win,fused scalar Rust + differential tests
+blend,48,0,0,fused,fused,4.509842,12,12,win,Z3 parameter identity + AnTT body
+blend,49,0,0,rust_fused,rust_fused,3.066105,12,12,win,fused scalar Rust + differential tests
+blend,49,0,0,fused,fused,4.505834,11,12,win,Z3 parameter identity + AnTT body
+blend,50,0,0,rust_fused,rust_fused,3.266886,11,12,win,fused scalar Rust + differential tests
+blend,50,0,0,fused,fused,4.768047,11,12,win,Z3 parameter identity + AnTT body
+blend,51,0,0,rust_fused,rust_fused,2.913736,11,12,win,fused scalar Rust + differential tests
+blend,51,0,0,fused,fused,5.392741,12,12,win,Z3 parameter identity + AnTT body
+blend,52,0,0,rust_fused,rust_fused,2.912297,12,12,win,fused scalar Rust + differential tests
+blend,52,0,0,fused,fused,6.493954,12,12,win,Z3 parameter identity + AnTT body
+blend,53,0,0,rust_fused,rust_fused,2.765823,12,12,win,fused scalar Rust + differential tests
+blend,53,0,0,fused,fused,6.280565,12,12,win,Z3 parameter identity + AnTT body
+blend,54,0,0,rust_fused,rust_fused,2.852033,12,12,win,fused scalar Rust + differential tests
+blend,54,0,0,fused,fused,6.405878,12,12,win,Z3 parameter identity + AnTT body
+blend,55,0,0,rust_fused,rust_fused,2.781140,12,12,win,fused scalar Rust + differential tests
+blend,55,0,0,fused,fused,6.655368,11,12,win,Z3 parameter identity + AnTT body
+blend,56,0,0,rust_fused,rust_fused,3.764212,11,12,win,fused scalar Rust + differential tests
+blend,56,0,0,fused,fused,4.789779,10,12,win,Z3 parameter identity + AnTT body
+blend,57,0,0,rust_fused,rust_fused,3.311656,12,12,win,fused scalar Rust + differential tests
+blend,57,0,0,fused,fused,4.396154,12,12,win,Z3 parameter identity + AnTT body
+blend,58,0,0,rust_fused,rust_fused,3.294373,12,12,win,fused scalar Rust + differential tests
+blend,58,0,0,fused,fused,4.542116,12,12,win,Z3 parameter identity + AnTT body
+blend,59,0,0,rust_fused,rust_fused,3.022562,11,12,win,fused scalar Rust + differential tests
+blend,59,0,0,fused,fused,5.451077,12,12,win,Z3 parameter identity + AnTT body
+blend,60,0,0,rust_fused,rust_fused,2.939904,12,12,win,fused scalar Rust + differential tests
+blend,60,0,0,fused,fused,6.693006,12,12,win,Z3 parameter identity + AnTT body
+blend,61,0,0,rust_fused,rust_fused,2.801556,12,12,win,fused scalar Rust + differential tests
+blend,61,0,0,fused,fused,6.560099,12,12,win,Z3 parameter identity + AnTT body
+blend,62,0,0,rust_fused,rust_fused,2.937336,12,12,win,fused scalar Rust + differential tests
+blend,62,0,0,fused,fused,6.760121,12,12,win,Z3 parameter identity + AnTT body
+blend,63,0,0,rust_fused,rust_fused,3.204934,12,12,win,fused scalar Rust + differential tests
+blend,63,0,0,fused,fused,6.613684,12,12,win,Z3 parameter identity + AnTT body
+blend,64,0,0,rust_fused,rust_fused,1.855098,12,12,win,fused scalar Rust + differential tests
+blend,64,0,0,fused,fused,3.599336,12,12,win,Z3 parameter identity + AnTT body
+blend,65,0,0,rust_fused,rust_fused,2.252059,12,12,win,fused scalar Rust + differential tests
+blend,65,0,0,fused,fused,3.782171,12,12,win,Z3 parameter identity + AnTT body
+blend,95,0,0,rust_fused,rust_fused,2.026421,11,12,win,fused scalar Rust + differential tests
+blend,95,0,0,fused,fused,4.963965,12,12,win,Z3 parameter identity + AnTT body
+blend,96,0,0,rust_fused,rust_fused,1.788209,11,12,win,fused scalar Rust + differential tests
+blend,96,0,0,fused,fused,3.438055,11,12,win,Z3 parameter identity + AnTT body
+blend,97,0,0,rust_fused,rust_fused,2.134072,11,12,win,fused scalar Rust + differential tests
+blend,97,0,0,fused,fused,3.520380,12,12,win,Z3 parameter identity + AnTT body
+blend,127,0,0,rust_fused,rust_fused,2.399212,12,12,win,fused scalar Rust + differential tests
+blend,127,0,0,fused,fused,5.350905,12,12,win,Z3 parameter identity + AnTT body
+blend,128,0,0,rust_fused,rust_fused,1.691246,10,12,win,fused scalar Rust + differential tests
+blend,128,0,0,fused,fused,3.599292,12,12,win,Z3 parameter identity + AnTT body
+blend,129,0,0,rust_fused,rust_fused,2.006614,11,12,win,fused scalar Rust + differential tests
+blend,129,0,0,fused,fused,3.597108,12,12,win,Z3 parameter identity + AnTT body
+blend,191,0,0,rust_fused,rust_fused,2.276359,10,12,win,fused scalar Rust + differential tests
+blend,191,0,0,fused,fused,4.859307,12,12,win,Z3 parameter identity + AnTT body
+blend,192,0,0,rust_fused,rust_fused,2.362313,12,12,win,fused scalar Rust + differential tests
+blend,192,0,0,fused,fused,3.173773,12,12,win,Z3 parameter identity + AnTT body
+blend,193,0,0,rust_fused,rust_fused,2.088651,12,12,win,fused scalar Rust + differential tests
+blend,193,0,0,fused,fused,3.146199,12,12,win,Z3 parameter identity + AnTT body
+blend,255,0,0,rust_fused,rust_fused,1.795888,12,12,win,fused scalar Rust + differential tests
+blend,255,0,0,fused,fused,3.531547,12,12,win,Z3 parameter identity + AnTT body
+blend,256,0,0,rust_fused,rust_fused,2.103231,12,12,win,fused scalar Rust + differential tests
+blend,256,0,0,fused,fused,3.487206,12,12,win,Z3 parameter identity + AnTT body
+blend,257,0,0,rust_fused,rust_fused,2.043377,12,12,win,fused scalar Rust + differential tests
+blend,257,0,0,fused,fused,3.368961,12,12,win,Z3 parameter identity + AnTT body
+blend,511,0,0,rust_fused,rust_fused,2.060597,12,12,win,fused scalar Rust + differential tests
+blend,511,0,0,fused,fused,4.161388,12,12,win,Z3 parameter identity + AnTT body
+blend,512,0,0,rust_fused,rust_fused,2.181434,12,12,win,fused scalar Rust + differential tests
+blend,512,0,0,fused,fused,3.946846,12,12,win,Z3 parameter identity + AnTT body
+blend,513,0,0,rust_fused,rust_fused,2.123935,12,12,win,fused scalar Rust + differential tests
+blend,513,0,0,fused,fused,3.916709,12,12,win,Z3 parameter identity + AnTT body
+blend,1023,0,0,rust_fused,rust_fused,2.028653,11,12,win,fused scalar Rust + differential tests
+blend,1023,0,0,fused,fused,4.180697,12,12,win,Z3 parameter identity + AnTT body
+blend,1024,0,0,rust_fused,rust_fused,2.444417,11,12,win,fused scalar Rust + differential tests
+blend,1024,0,0,fused,fused,4.052311,12,12,win,Z3 parameter identity + AnTT body
+blend,1025,0,0,rust_fused,rust_fused,2.529735,12,12,win,fused scalar Rust + differential tests
+blend,1025,0,0,fused,fused,3.976624,12,12,win,Z3 parameter identity + AnTT body
+mix,1,0,0,rust_fused,rust_fused,4.619644,12,12,win,fused scalar Rust + differential tests
+mix,1,0,0,fused,fused,2.851336,11,12,win,Z3 factored recurrence + differential tests
+mix,2,0,0,rust_fused,rust_fused,4.128820,12,12,win,fused scalar Rust + differential tests
+mix,2,0,0,fused,fused,3.358691,12,12,win,Z3 factored recurrence + differential tests
+mix,3,0,0,rust_fused,rust_fused,3.647304,11,12,win,fused scalar Rust + differential tests
+mix,3,0,0,fused,fused,3.534672,12,12,win,Z3 factored recurrence + differential tests
+mix,4,0,0,rust_fused,rust_fused,3.695544,12,12,win,fused scalar Rust + differential tests
+mix,4,0,0,fused,fused,4.603582,12,12,win,Z3 factored recurrence + differential tests
+mix,5,0,0,rust_fused,rust_fused,3.981666,12,12,win,fused scalar Rust + differential tests
+mix,5,0,0,fused,fused,4.647549,12,12,win,Z3 factored recurrence + differential tests
+mix,6,0,0,rust_fused,rust_fused,3.826402,12,12,win,fused scalar Rust + differential tests
+mix,6,0,0,fused,fused,5.635476,12,12,win,Z3 factored recurrence + differential tests
+mix,7,0,0,rust_fused,rust_fused,4.028888,11,12,win,fused scalar Rust + differential tests
+mix,7,0,0,fused,fused,5.069368,12,12,win,Z3 factored recurrence + differential tests
+mix,8,0,0,rust_fused,rust_fused,3.662280,10,12,win,fused scalar Rust + differential tests
+mix,8,0,0,fused,fused,4.028614,11,12,win,Z3 factored recurrence + differential tests
+mix,9,0,0,rust_fused,rust_fused,3.391897,11,12,win,fused scalar Rust + differential tests
+mix,9,0,0,fused,fused,3.613299,12,12,win,Z3 factored recurrence + differential tests
+mix,10,0,0,rust_fused,rust_fused,3.693138,12,12,win,fused scalar Rust + differential tests
+mix,10,0,0,fused,fused,3.924633,12,12,win,Z3 factored recurrence + differential tests
+mix,11,0,0,rust_fused,rust_fused,3.257825,12,12,win,fused scalar Rust + differential tests
+mix,11,0,0,fused,fused,3.429462,12,12,win,Z3 factored recurrence + differential tests
+mix,12,0,0,rust_fused,rust_fused,3.630802,12,12,win,fused scalar Rust + differential tests
+mix,12,0,0,fused,fused,5.084864,12,12,win,Z3 factored recurrence + differential tests
+mix,13,0,0,rust_fused,rust_fused,3.554158,12,12,win,fused scalar Rust + differential tests
+mix,13,0,0,fused,fused,4.770669,12,12,win,Z3 factored recurrence + differential tests
+mix,14,0,0,rust_fused,rust_fused,3.527141,12,12,win,fused scalar Rust + differential tests
+mix,14,0,0,fused,fused,5.704980,12,12,win,Z3 factored recurrence + differential tests
+mix,15,0,0,rust_fused,rust_fused,3.522947,12,12,win,fused scalar Rust + differential tests
+mix,15,0,0,fused,fused,5.124747,12,12,win,Z3 factored recurrence + differential tests
+mix,16,0,0,rust_fused,rust_fused,2.863915,12,12,win,fused scalar Rust + differential tests
+mix,16,0,0,fused,fused,3.435078,12,12,win,Z3 factored recurrence + differential tests
+mix,17,0,0,rust_fused,rust_fused,2.984106,11,12,win,fused scalar Rust + differential tests
+mix,17,0,0,fused,fused,3.050502,12,12,win,Z3 factored recurrence + differential tests
+mix,18,0,0,rust_fused,rust_fused,3.235191,12,12,win,fused scalar Rust + differential tests
+mix,18,0,0,fused,fused,3.041960,12,12,win,Z3 factored recurrence + differential tests
+mix,19,0,0,rust_fused,rust_fused,3.182743,12,12,win,fused scalar Rust + differential tests
+mix,19,0,0,fused,fused,3.039970,12,12,win,Z3 factored recurrence + differential tests
+mix,20,0,0,rust_fused,rust_fused,3.189808,12,12,win,fused scalar Rust + differential tests
+mix,20,0,0,fused,fused,3.192177,12,12,win,Z3 factored recurrence + differential tests
+mix,21,0,0,rust_fused,rust_fused,3.189178,12,12,win,fused scalar Rust + differential tests
+mix,21,0,0,fused,fused,2.962223,12,12,win,Z3 factored recurrence + differential tests
+mix,22,0,0,rust_fused,rust_fused,3.439959,12,12,win,fused scalar Rust + differential tests
+mix,22,0,0,fused,fused,3.028785,12,12,win,Z3 factored recurrence + differential tests
+mix,23,0,0,rust_fused,rust_fused,3.379643,12,12,win,fused scalar Rust + differential tests
+mix,23,0,0,fused,fused,2.986579,12,12,win,Z3 factored recurrence + differential tests
+mix,24,0,0,rust_fused,rust_fused,2.684461,12,12,win,fused scalar Rust + differential tests
+mix,24,0,0,fused,fused,3.332679,12,12,win,Z3 factored recurrence + differential tests
+mix,25,0,0,rust_fused,rust_fused,2.903442,12,12,win,fused scalar Rust + differential tests
+mix,25,0,0,fused,fused,2.928522,12,12,win,Z3 factored recurrence + differential tests
+mix,26,0,0,rust_fused,rust_fused,3.083776,12,12,win,fused scalar Rust + differential tests
+mix,26,0,0,fused,fused,2.813878,11,12,win,Z3 factored recurrence + differential tests
+mix,27,0,0,rust_fused,rust_fused,2.983397,12,12,win,fused scalar Rust + differential tests
+mix,27,0,0,fused,fused,2.827357,12,12,win,Z3 factored recurrence + differential tests
+mix,28,0,0,rust_fused,rust_fused,3.086609,12,12,win,fused scalar Rust + differential tests
+mix,28,0,0,fused,fused,2.989459,12,12,win,Z3 factored recurrence + differential tests
+mix,29,0,0,rust_fused,rust_fused,3.047922,12,12,win,fused scalar Rust + differential tests
+mix,29,0,0,fused,fused,2.839069,12,12,win,Z3 factored recurrence + differential tests
+mix,30,0,0,rust_fused,rust_fused,3.081401,12,12,win,fused scalar Rust + differential tests
+mix,30,0,0,fused,fused,2.845983,12,12,win,Z3 factored recurrence + differential tests
+mix,31,0,0,rust_fused,rust_fused,3.205635,12,12,win,fused scalar Rust + differential tests
+mix,31,0,0,fused,fused,2.371131,11,12,win,Z3 factored recurrence + differential tests
+mix,32,0,0,rust_fused,rust_fused,2.346870,12,12,win,fused scalar Rust + differential tests
+mix,32,0,0,fused,fused,2.792499,12,12,win,Z3 factored recurrence + differential tests
+mix,33,0,0,rust_fused,rust_fused,2.656772,12,12,win,fused scalar Rust + differential tests
+mix,33,0,0,fused,fused,2.906257,11,12,win,Z3 factored recurrence + differential tests
+mix,34,0,0,rust_fused,rust_fused,2.760821,12,12,win,fused scalar Rust + differential tests
+mix,34,0,0,fused,fused,2.912204,12,12,win,Z3 factored recurrence + differential tests
+mix,35,0,0,rust_fused,rust_fused,3.068645,12,12,win,fused scalar Rust + differential tests
+mix,35,0,0,fused,fused,2.908429,12,12,win,Z3 factored recurrence + differential tests
+mix,36,0,0,rust_fused,rust_fused,2.945790,12,12,win,fused scalar Rust + differential tests
+mix,36,0,0,fused,fused,2.661133,11,12,win,Z3 factored recurrence + differential tests
+mix,37,0,0,rust_fused,rust_fused,3.029379,12,12,win,fused scalar Rust + differential tests
+mix,37,0,0,fused,fused,2.851574,12,12,win,Z3 factored recurrence + differential tests
+mix,38,0,0,rust_fused,rust_fused,3.018880,12,12,win,fused scalar Rust + differential tests
+mix,38,0,0,fused,fused,2.796879,12,12,win,Z3 factored recurrence + differential tests
+mix,39,0,0,rust_fused,rust_fused,3.132294,12,12,win,fused scalar Rust + differential tests
+mix,39,0,0,fused,fused,2.759624,12,12,win,Z3 factored recurrence + differential tests
+mix,40,0,0,rust_fused,rust_fused,2.091516,10,12,win,fused scalar Rust + differential tests
+mix,40,0,0,fused,fused,2.848032,11,12,win,Z3 factored recurrence + differential tests
+mix,41,0,0,rust_fused,rust_fused,2.754522,12,12,win,fused scalar Rust + differential tests
+mix,41,0,0,fused,fused,2.579958,12,12,win,Z3 factored recurrence + differential tests
+mix,42,0,0,rust_fused,rust_fused,2.779679,11,12,win,fused scalar Rust + differential tests
+mix,42,0,0,fused,fused,2.730891,12,12,win,Z3 factored recurrence + differential tests
+mix,43,0,0,rust_fused,rust_fused,3.005204,11,12,win,fused scalar Rust + differential tests
+mix,43,0,0,fused,fused,2.648876,11,12,win,Z3 factored recurrence + differential tests
+mix,44,0,0,rust_fused,rust_fused,2.996085,11,12,win,fused scalar Rust + differential tests
+mix,44,0,0,fused,fused,2.746133,10,12,win,Z3 factored recurrence + differential tests
+mix,45,0,0,rust_fused,rust_fused,2.879428,12,12,win,fused scalar Rust + differential tests
+mix,45,0,0,fused,fused,2.878363,11,12,win,Z3 factored recurrence + differential tests
+mix,46,0,0,rust_fused,rust_fused,3.196950,11,12,win,fused scalar Rust + differential tests
+mix,46,0,0,fused,fused,2.291573,11,12,win,Z3 factored recurrence + differential tests
+mix,47,0,0,rust_fused,rust_fused,3.132574,12,12,win,fused scalar Rust + differential tests
+mix,47,0,0,fused,fused,2.993960,12,12,win,Z3 factored recurrence + differential tests
+mix,48,0,0,rust_fused,rust_fused,2.279245,12,12,win,fused scalar Rust + differential tests
+mix,48,0,0,fused,fused,2.589626,10,12,win,Z3 factored recurrence + differential tests
+mix,49,0,0,rust_fused,rust_fused,2.412028,12,12,win,fused scalar Rust + differential tests
+mix,49,0,0,fused,fused,2.411399,12,12,win,Z3 factored recurrence + differential tests
+mix,50,0,0,rust_fused,rust_fused,2.694105,12,12,win,fused scalar Rust + differential tests
+mix,50,0,0,fused,fused,2.502974,12,12,win,Z3 factored recurrence + differential tests
+mix,51,0,0,rust_fused,rust_fused,2.604427,12,12,win,fused scalar Rust + differential tests
+mix,51,0,0,fused,fused,2.569459,12,12,win,Z3 factored recurrence + differential tests
+mix,52,0,0,rust_fused,rust_fused,2.879069,11,12,win,fused scalar Rust + differential tests
+mix,52,0,0,fused,fused,2.411069,11,12,win,Z3 factored recurrence + differential tests
+mix,53,0,0,rust_fused,rust_fused,2.851786,10,12,win,fused scalar Rust + differential tests
+mix,53,0,0,fused,fused,2.649736,12,12,win,Z3 factored recurrence + differential tests
+mix,54,0,0,rust_fused,rust_fused,3.147246,12,12,win,fused scalar Rust + differential tests
+mix,54,0,0,fused,fused,2.617042,11,12,win,Z3 factored recurrence + differential tests
+mix,55,0,0,rust_fused,rust_fused,2.935532,12,12,win,fused scalar Rust + differential tests
+mix,55,0,0,fused,fused,2.828418,11,12,win,Z3 factored recurrence + differential tests
+mix,56,0,0,rust_fused,rust_fused,2.159734,11,12,win,fused scalar Rust + differential tests
+mix,56,0,0,fused,fused,2.541073,10,12,win,Z3 factored recurrence + differential tests
+mix,57,0,0,rust_fused,rust_fused,2.580234,11,12,win,fused scalar Rust + differential tests
+mix,57,0,0,fused,fused,2.386207,12,12,win,Z3 factored recurrence + differential tests
+mix,58,0,0,rust_fused,rust_fused,2.837443,11,12,win,fused scalar Rust + differential tests
+mix,58,0,0,fused,fused,2.491817,11,12,win,Z3 factored recurrence + differential tests
+mix,59,0,0,rust_fused,rust_fused,2.759866,12,12,win,fused scalar Rust + differential tests
+mix,59,0,0,fused,fused,2.566494,12,12,win,Z3 factored recurrence + differential tests
+mix,60,0,0,rust_fused,rust_fused,2.741212,11,12,win,fused scalar Rust + differential tests
+mix,60,0,0,fused,fused,2.454679,11,12,win,Z3 factored recurrence + differential tests
+mix,61,0,0,rust_fused,rust_fused,2.658187,12,12,win,fused scalar Rust + differential tests
+mix,61,0,0,fused,fused,2.597152,10,12,win,Z3 factored recurrence + differential tests
+mix,62,0,0,rust_fused,rust_fused,2.871223,12,12,win,fused scalar Rust + differential tests
+mix,62,0,0,fused,fused,2.581267,12,12,win,Z3 factored recurrence + differential tests
+mix,63,0,0,rust_fused,rust_fused,2.674892,9,12,unconfirmed,fused scalar Rust + differential tests
+mix,63,0,0,fused,fused,2.640808,12,12,win,Z3 factored recurrence + differential tests
+mix,64,0,0,rust_fused,rust_fused,1.947419,12,12,win,fused scalar Rust + differential tests
+mix,64,0,0,fused,fused,1.953398,11,12,win,Z3 factored recurrence + differential tests
+mix,65,0,0,rust_fused,rust_fused,1.909566,12,12,win,fused scalar Rust + differential tests
+mix,65,0,0,fused,fused,1.851678,11,12,win,Z3 factored recurrence + differential tests
+mix,95,0,0,rust_fused,rust_fused,2.254090,12,12,win,fused scalar Rust + differential tests
+mix,95,0,0,fused,fused,2.339107,12,12,win,Z3 factored recurrence + differential tests
+mix,96,0,0,rust_fused,rust_fused,1.722534,12,12,win,fused scalar Rust + differential tests
+mix,96,0,0,fused,fused,1.684402,12,12,win,Z3 factored recurrence + differential tests
+mix,97,0,0,rust_fused,rust_fused,1.728416,11,12,win,fused scalar Rust + differential tests
+mix,97,0,0,fused,fused,1.588529,10,12,win,Z3 factored recurrence + differential tests
+mix,127,0,0,rust_fused,rust_fused,2.053170,12,12,win,fused scalar Rust + differential tests
+mix,127,0,0,fused,fused,1.983922,12,12,win,Z3 factored recurrence + differential tests
+mix,128,0,0,rust_fused,rust_fused,1.610340,12,12,win,fused scalar Rust + differential tests
+mix,128,0,0,fused,fused,1.661889,12,12,win,Z3 factored recurrence + differential tests
+mix,129,0,0,rust_fused,rust_fused,1.616034,10,12,win,fused scalar Rust + differential tests
+mix,129,0,0,fused,fused,1.618324,12,12,win,Z3 factored recurrence + differential tests
+mix,191,0,0,rust_fused,rust_fused,1.717193,9,12,unconfirmed,fused scalar Rust + differential tests
+mix,191,0,0,fused,fused,1.612097,11,12,win,Z3 factored recurrence + differential tests
+mix,192,0,0,rust_fused,rust_fused,1.534202,10,12,win,fused scalar Rust + differential tests
+mix,192,0,0,fused,fused,1.435202,7,12,unconfirmed,Z3 factored recurrence + differential tests
+mix,193,0,0,rust_fused,rust_fused,1.529395,12,12,win,fused scalar Rust + differential tests
+mix,193,0,0,fused,fused,1.499154,12,12,win,Z3 factored recurrence + differential tests
+mix,255,0,0,rust_fused,rust_fused,1.489547,12,12,win,fused scalar Rust + differential tests
+mix,255,0,0,fused,fused,1.486417,12,12,win,Z3 factored recurrence + differential tests
+mix,256,0,0,rust_fused,rust_fused,1.446746,12,12,win,fused scalar Rust + differential tests
+mix,256,0,0,fused,fused,1.410241,12,12,win,Z3 factored recurrence + differential tests
+mix,257,0,0,rust_fused,rust_fused,1.466362,12,12,win,fused scalar Rust + differential tests
+mix,257,0,0,fused,fused,1.438250,12,12,win,Z3 factored recurrence + differential tests
+mix,511,0,0,rust_fused,rust_fused,1.497504,12,12,win,fused scalar Rust + differential tests
+mix,511,0,0,fused,fused,1.503723,11,12,win,Z3 factored recurrence + differential tests
+mix,512,0,0,rust_fused,rust_fused,1.603696,12,12,win,fused scalar Rust + differential tests
+mix,512,0,0,fused,fused,1.581328,12,12,win,Z3 factored recurrence + differential tests
+mix,513,0,0,rust_fused,rust_fused,1.599990,12,12,win,fused scalar Rust + differential tests
+mix,513,0,0,fused,fused,1.585719,11,12,win,Z3 factored recurrence + differential tests
+mix,1023,0,0,rust_fused,rust_fused,1.524120,11,12,win,fused scalar Rust + differential tests
+mix,1023,0,0,fused,fused,1.520431,12,12,win,Z3 factored recurrence + differential tests
+mix,1024,0,0,rust_fused,rust_fused,1.778128,12,12,win,fused scalar Rust + differential tests
+mix,1024,0,0,fused,fused,1.804936,12,12,win,Z3 factored recurrence + differential tests
+mix,1025,0,0,rust_fused,rust_fused,1.836561,12,12,win,fused scalar Rust + differential tests
+mix,1025,0,0,fused,fused,1.889281,12,12,win,Z3 factored recurrence + differential tests
+threshold,1,0,0,rust_fused,rust_fused,3.182099,12,12,win,fused scalar Rust + differential tests
+threshold,1,0,0,fused,fused,3.236770,12,12,win,Z3 parameter identity + inline Rust
+threshold,2,0,0,rust_fused,rust_fused,3.619409,12,12,win,fused scalar Rust + differential tests
+threshold,2,0,0,fused,fused,3.597755,12,12,win,Z3 parameter identity + inline Rust
+threshold,3,0,0,rust_fused,rust_fused,3.560297,12,12,win,fused scalar Rust + differential tests
+threshold,3,0,0,fused,fused,4.379520,12,12,win,Z3 parameter identity + inline Rust
+threshold,4,0,0,rust_fused,rust_fused,3.837702,12,12,win,fused scalar Rust + differential tests
+threshold,4,0,0,fused,fused,5.017584,12,12,win,Z3 parameter identity + inline Rust
+threshold,5,0,0,rust_fused,rust_fused,3.783684,12,12,win,fused scalar Rust + differential tests
+threshold,5,0,0,fused,fused,5.941519,12,12,win,Z3 parameter identity + inline Rust
+threshold,6,0,0,rust_fused,rust_fused,4.079173,11,12,win,fused scalar Rust + differential tests
+threshold,6,0,0,fused,fused,7.232608,12,12,win,Z3 parameter identity + inline Rust
+threshold,7,0,0,rust_fused,rust_fused,4.889866,11,12,win,fused scalar Rust + differential tests
+threshold,7,0,0,fused,fused,7.140476,12,12,win,Z3 parameter identity + inline Rust
+threshold,8,0,0,rust_fused,rust_fused,3.824800,11,12,win,fused scalar Rust + differential tests
+threshold,8,0,0,fused,fused,4.230159,12,12,win,Z3 parameter identity + inline Rust
+threshold,9,0,0,rust_fused,rust_fused,3.445504,12,12,win,fused scalar Rust + differential tests
+threshold,9,0,0,fused,fused,4.015753,12,12,win,Z3 parameter identity + inline Rust
+threshold,10,0,0,rust_fused,rust_fused,3.401784,12,12,win,fused scalar Rust + differential tests
+threshold,10,0,0,fused,fused,4.673157,12,12,win,Z3 parameter identity + inline Rust
+threshold,11,0,0,rust_fused,rust_fused,3.308243,11,12,win,fused scalar Rust + differential tests
+threshold,11,0,0,fused,fused,5.131519,12,12,win,Z3 parameter identity + inline Rust
+threshold,12,0,0,rust_fused,rust_fused,3.259102,12,12,win,fused scalar Rust + differential tests
+threshold,12,0,0,fused,fused,6.206924,12,12,win,Z3 parameter identity + inline Rust
+threshold,13,0,0,rust_fused,rust_fused,3.349786,12,12,win,fused scalar Rust + differential tests
+threshold,13,0,0,fused,fused,7.224763,12,12,win,Z3 parameter identity + inline Rust
+threshold,14,0,0,rust_fused,rust_fused,3.074951,12,12,win,fused scalar Rust + differential tests
+threshold,14,0,0,fused,fused,7.769697,12,12,win,Z3 parameter identity + inline Rust
+threshold,15,0,0,rust_fused,rust_fused,3.185927,12,12,win,fused scalar Rust + differential tests
+threshold,15,0,0,fused,fused,9.008355,12,12,win,Z3 parameter identity + inline Rust
+threshold,16,0,0,rust_fused,rust_fused,3.224606,12,12,win,fused scalar Rust + differential tests
+threshold,16,0,0,fused,fused,3.231694,12,12,win,Z3 parameter identity + AnTT body
+threshold,17,0,0,rust_fused,rust_fused,2.834973,12,12,win,fused scalar Rust + differential tests
+threshold,17,0,0,fused,fused,3.187435,11,12,win,Z3 parameter identity + AnTT body
+threshold,18,0,0,rust_fused,rust_fused,2.879546,12,12,win,fused scalar Rust + differential tests
+threshold,18,0,0,fused,fused,3.353433,11,12,win,Z3 parameter identity + AnTT body
+threshold,19,0,0,rust_fused,rust_fused,3.041085,12,12,win,fused scalar Rust + differential tests
+threshold,19,0,0,fused,fused,3.834614,12,12,win,Z3 parameter identity + AnTT body
+threshold,20,0,0,rust_fused,rust_fused,2.972098,12,12,win,fused scalar Rust + differential tests
+threshold,20,0,0,fused,fused,5.171670,11,12,win,Z3 parameter identity + AnTT body
+threshold,21,0,0,rust_fused,rust_fused,2.999713,12,12,win,fused scalar Rust + differential tests
+threshold,21,0,0,fused,fused,5.338903,12,12,win,Z3 parameter identity + AnTT body
+threshold,22,0,0,rust_fused,rust_fused,3.014708,12,12,win,fused scalar Rust + differential tests
+threshold,22,0,0,fused,fused,5.517560,12,12,win,Z3 parameter identity + AnTT body
+threshold,23,0,0,rust_fused,rust_fused,3.304524,12,12,win,fused scalar Rust + differential tests
+threshold,23,0,0,fused,fused,5.336431,12,12,win,Z3 parameter identity + AnTT body
+threshold,24,0,0,rust_fused,rust_fused,2.824619,12,12,win,fused scalar Rust + differential tests
+threshold,24,0,0,fused,fused,3.181620,12,12,win,Z3 parameter identity + AnTT body
+threshold,25,0,0,rust_fused,rust_fused,3.039103,12,12,win,fused scalar Rust + differential tests
+threshold,25,0,0,fused,fused,3.716970,12,12,win,Z3 parameter identity + AnTT body
+threshold,26,0,0,rust_fused,rust_fused,2.888443,12,12,win,fused scalar Rust + differential tests
+threshold,26,0,0,fused,fused,3.993112,12,12,win,Z3 parameter identity + AnTT body
+threshold,27,0,0,rust_fused,rust_fused,3.109197,11,12,win,fused scalar Rust + differential tests
+threshold,27,0,0,fused,fused,4.671670,12,12,win,Z3 parameter identity + AnTT body
+threshold,28,0,0,rust_fused,rust_fused,3.022659,12,12,win,fused scalar Rust + differential tests
+threshold,28,0,0,fused,fused,5.879600,12,12,win,Z3 parameter identity + AnTT body
+threshold,29,0,0,rust_fused,rust_fused,3.489816,11,12,win,fused scalar Rust + differential tests
+threshold,29,0,0,fused,fused,5.374495,12,12,win,Z3 parameter identity + AnTT body
+threshold,30,0,0,rust_fused,rust_fused,2.870633,12,12,win,fused scalar Rust + differential tests
+threshold,30,0,0,fused,fused,5.771229,11,12,win,Z3 parameter identity + AnTT body
+threshold,31,0,0,rust_fused,rust_fused,2.831899,12,12,win,fused scalar Rust + differential tests
+threshold,31,0,0,fused,fused,5.353855,12,12,win,Z3 parameter identity + AnTT body
+threshold,32,0,0,rust_fused,rust_fused,2.691674,12,12,win,fused scalar Rust + differential tests
+threshold,32,0,0,fused,fused,3.304533,12,12,win,Z3 parameter identity + AnTT body
+threshold,33,0,0,rust_fused,rust_fused,2.678145,12,12,win,fused scalar Rust + differential tests
+threshold,33,0,0,fused,fused,3.433862,12,12,win,Z3 parameter identity + AnTT body
+threshold,34,0,0,rust_fused,rust_fused,2.616930,12,12,win,fused scalar Rust + differential tests
+threshold,34,0,0,fused,fused,3.809177,12,12,win,Z3 parameter identity + AnTT body
+threshold,35,0,0,rust_fused,rust_fused,2.568213,12,12,win,fused scalar Rust + differential tests
+threshold,35,0,0,fused,fused,3.935250,12,12,win,Z3 parameter identity + AnTT body
+threshold,36,0,0,rust_fused,rust_fused,2.752974,12,12,win,fused scalar Rust + differential tests
+threshold,36,0,0,fused,fused,5.585614,12,12,win,Z3 parameter identity + AnTT body
+threshold,37,0,0,rust_fused,rust_fused,2.801993,12,12,win,fused scalar Rust + differential tests
+threshold,37,0,0,fused,fused,5.715575,12,12,win,Z3 parameter identity + AnTT body
+threshold,38,0,0,rust_fused,rust_fused,2.872181,12,12,win,fused scalar Rust + differential tests
+threshold,38,0,0,fused,fused,5.825856,12,12,win,Z3 parameter identity + AnTT body
+threshold,39,0,0,rust_fused,rust_fused,2.807245,11,12,win,fused scalar Rust + differential tests
+threshold,39,0,0,fused,fused,5.300337,12,12,win,Z3 parameter identity + AnTT body
+threshold,40,0,0,rust_fused,rust_fused,2.225598,12,12,win,fused scalar Rust + differential tests
+threshold,40,0,0,fused,fused,3.436770,12,12,win,Z3 parameter identity + AnTT body
+threshold,41,0,0,rust_fused,rust_fused,2.294283,12,12,win,fused scalar Rust + differential tests
+threshold,41,0,0,fused,fused,3.742993,12,12,win,Z3 parameter identity + AnTT body
+threshold,42,0,0,rust_fused,rust_fused,2.497928,12,12,win,fused scalar Rust + differential tests
+threshold,42,0,0,fused,fused,3.660724,12,12,win,Z3 parameter identity + AnTT body
+threshold,43,0,0,rust_fused,rust_fused,2.510022,12,12,win,fused scalar Rust + differential tests
+threshold,43,0,0,fused,fused,3.824715,12,12,win,Z3 parameter identity + AnTT body
+threshold,44,0,0,rust_fused,rust_fused,2.574581,11,12,win,fused scalar Rust + differential tests
+threshold,44,0,0,fused,fused,4.964597,12,12,win,Z3 parameter identity + AnTT body
+threshold,45,0,0,rust_fused,rust_fused,2.670537,12,12,win,fused scalar Rust + differential tests
+threshold,45,0,0,fused,fused,5.151682,12,12,win,Z3 parameter identity + AnTT body
+threshold,46,0,0,rust_fused,rust_fused,2.675575,12,12,win,fused scalar Rust + differential tests
+threshold,46,0,0,fused,fused,5.223863,12,12,win,Z3 parameter identity + AnTT body
+threshold,47,0,0,rust_fused,rust_fused,2.762814,12,12,win,fused scalar Rust + differential tests
+threshold,47,0,0,fused,fused,5.128919,12,12,win,Z3 parameter identity + AnTT body
+threshold,48,0,0,rust_fused,rust_fused,2.023775,12,12,win,fused scalar Rust + differential tests
+threshold,48,0,0,fused,fused,3.105209,12,12,win,Z3 parameter identity + AnTT body
+threshold,49,0,0,rust_fused,rust_fused,2.141007,12,12,win,fused scalar Rust + differential tests
+threshold,49,0,0,fused,fused,3.175942,12,12,win,Z3 parameter identity + AnTT body
+threshold,50,0,0,rust_fused,rust_fused,2.268569,12,12,win,fused scalar Rust + differential tests
+threshold,50,0,0,fused,fused,3.302361,12,12,win,Z3 parameter identity + AnTT body
+threshold,51,0,0,rust_fused,rust_fused,2.304158,12,12,win,fused scalar Rust + differential tests
+threshold,51,0,0,fused,fused,3.817357,12,12,win,Z3 parameter identity + AnTT body
+threshold,52,0,0,rust_fused,rust_fused,2.462289,12,12,win,fused scalar Rust + differential tests
+threshold,52,0,0,fused,fused,4.556316,12,12,win,Z3 parameter identity + AnTT body
+threshold,53,0,0,rust_fused,rust_fused,2.459631,11,12,win,fused scalar Rust + differential tests
+threshold,53,0,0,fused,fused,5.390856,12,12,win,Z3 parameter identity + AnTT body
+threshold,54,0,0,rust_fused,rust_fused,2.572565,12,12,win,fused scalar Rust + differential tests
+threshold,54,0,0,fused,fused,4.755693,12,12,win,Z3 parameter identity + AnTT body
+threshold,55,0,0,rust_fused,rust_fused,2.624436,12,12,win,fused scalar Rust + differential tests
+threshold,55,0,0,fused,fused,4.971983,12,12,win,Z3 parameter identity + AnTT body
+threshold,56,0,0,rust_fused,rust_fused,1.940821,12,12,win,fused scalar Rust + differential tests
+threshold,56,0,0,fused,fused,3.550889,12,12,win,Z3 parameter identity + AnTT body
+threshold,57,0,0,rust_fused,rust_fused,2.067196,12,12,win,fused scalar Rust + differential tests
+threshold,57,0,0,fused,fused,3.397181,12,12,win,Z3 parameter identity + AnTT body
+threshold,58,0,0,rust_fused,rust_fused,2.087907,12,12,win,fused scalar Rust + differential tests
+threshold,58,0,0,fused,fused,3.602607,12,12,win,Z3 parameter identity + AnTT body
+threshold,59,0,0,rust_fused,rust_fused,2.205317,11,12,win,fused scalar Rust + differential tests
+threshold,59,0,0,fused,fused,3.680694,12,12,win,Z3 parameter identity + AnTT body
+threshold,60,0,0,rust_fused,rust_fused,2.310117,11,12,win,fused scalar Rust + differential tests
+threshold,60,0,0,fused,fused,5.009952,11,12,win,Z3 parameter identity + AnTT body
+threshold,61,0,0,rust_fused,rust_fused,2.536206,12,12,win,fused scalar Rust + differential tests
+threshold,61,0,0,fused,fused,4.948845,11,12,win,Z3 parameter identity + AnTT body
+threshold,62,0,0,rust_fused,rust_fused,2.465771,12,12,win,fused scalar Rust + differential tests
+threshold,62,0,0,fused,fused,4.899023,12,12,win,Z3 parameter identity + AnTT body
+threshold,63,0,0,rust_fused,rust_fused,2.435623,12,12,win,fused scalar Rust + differential tests
+threshold,63,0,0,fused,fused,5.145917,12,12,win,Z3 parameter identity + AnTT body
+threshold,64,0,0,rust_fused,rust_fused,1.626043,12,12,win,fused scalar Rust + differential tests
+threshold,64,0,0,fused,fused,3.393031,12,12,win,Z3 parameter identity + AnTT body
+threshold,65,0,0,rust_fused,rust_fused,1.606255,11,12,win,fused scalar Rust + differential tests
+threshold,65,0,0,fused,fused,3.229427,12,12,win,Z3 parameter identity + AnTT body
+threshold,95,0,0,rust_fused,rust_fused,1.904225,12,12,win,fused scalar Rust + differential tests
+threshold,95,0,0,fused,fused,4.442609,12,12,win,Z3 parameter identity + AnTT body
+threshold,96,0,0,rust_fused,rust_fused,1.398162,12,12,win,fused scalar Rust + differential tests
+threshold,96,0,0,fused,fused,3.371088,12,12,win,Z3 parameter identity + AnTT body
+threshold,97,0,0,rust_fused,rust_fused,1.405470,12,12,win,fused scalar Rust + differential tests
+threshold,97,0,0,fused,fused,3.351439,12,12,win,Z3 parameter identity + AnTT body
+threshold,127,0,0,rust_fused,rust_fused,1.760462,12,12,win,fused scalar Rust + differential tests
+threshold,127,0,0,fused,fused,4.010727,12,12,win,Z3 parameter identity + AnTT body
+threshold,128,0,0,rust_fused,rust_fused,1.323003,12,12,win,fused scalar Rust + differential tests
+threshold,128,0,0,fused,fused,2.973483,12,12,win,Z3 parameter identity + AnTT body
+threshold,129,0,0,rust_fused,rust_fused,1.304620,12,12,win,fused scalar Rust + differential tests
+threshold,129,0,0,fused,fused,3.018876,12,12,win,Z3 parameter identity + AnTT body
+threshold,191,0,0,rust_fused,rust_fused,1.421641,11,12,win,fused scalar Rust + differential tests
+threshold,191,0,0,fused,fused,3.763351,12,12,win,Z3 parameter identity + AnTT body
+threshold,192,0,0,rust_fused,rust_fused,1.150671,8,12,unconfirmed,fused scalar Rust + differential tests
+threshold,192,0,0,fused,fused,3.261160,12,12,win,Z3 parameter identity + AnTT body
+threshold,193,0,0,rust_fused,rust_fused,1.236582,11,12,win,fused scalar Rust + differential tests
+threshold,193,0,0,fused,fused,3.160517,12,12,win,Z3 parameter identity + AnTT body
+threshold,255,0,0,rust_fused,rust_fused,1.277888,11,12,win,fused scalar Rust + differential tests
+threshold,255,0,0,fused,fused,3.586711,11,12,win,Z3 parameter identity + AnTT body
+threshold,256,0,0,rust_fused,rust_fused,1.181606,11,12,win,fused scalar Rust + differential tests
+threshold,256,0,0,fused,fused,3.452250,12,12,win,Z3 parameter identity + AnTT body
+threshold,257,0,0,rust_fused,rust_fused,1.213707,11,12,win,fused scalar Rust + differential tests
+threshold,257,0,0,fused,fused,3.076807,12,12,win,Z3 parameter identity + AnTT body
+threshold,511,0,0,rust_fused,rust_fused,1.247055,12,12,win,fused scalar Rust + differential tests
+threshold,511,0,0,fused,fused,3.602814,12,12,win,Z3 parameter identity + AnTT body
+threshold,512,0,0,rust_fused,rust_fused,1.274407,12,12,win,fused scalar Rust + differential tests
+threshold,512,0,0,fused,fused,3.753822,12,12,win,Z3 parameter identity + AnTT body
+threshold,513,0,0,rust_fused,rust_fused,1.338647,12,12,win,fused scalar Rust + differential tests
+threshold,513,0,0,fused,fused,3.564161,12,12,win,Z3 parameter identity + AnTT body
+threshold,1023,0,0,rust_fused,rust_fused,1.222826,11,12,win,fused scalar Rust + differential tests
+threshold,1023,0,0,fused,fused,3.708986,12,12,win,Z3 parameter identity + AnTT body
+threshold,1024,0,0,rust_fused,rust_fused,1.202018,10,12,win,fused scalar Rust + differential tests
+threshold,1024,0,0,fused,fused,3.683646,12,12,win,Z3 parameter identity + AnTT body
+threshold,1025,0,0,rust_fused,rust_fused,1.165437,11,12,win,fused scalar Rust + differential tests
+threshold,1025,0,0,fused,fused,3.631616,12,12,win,Z3 parameter identity + AnTT body
