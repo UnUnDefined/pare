@@ -85,6 +85,10 @@ The [driver](tools/pare_ood_discover.py) builds a copy of a Cargo workspace in a
 
 An actionable finding is a candidate for measurement. A recommended certificate names the operation to check or synthesize. Neither implies certificate availability, safe substitution, FP reassociation, or a speedup. Solver evidence covers the extracted bit-vector step only. Run `python3 tools/test_pare_ir.py` for generated controls and set `PARE_IR_HARVEST` to the LLVM 23 fixture directory to include the cold scans.
 
+### Rewrite guarded loop regions
+
+[LLVM integration](docs/llvm-rewrite.md) describes how to use `PARE_MODE=ir` to replace matched loops inside private and public functions, recompile the affected codegen units with rustc’s LLVM and audit the linked leaves.
+
 ## What the checks establish
 
 - **During synthesis**, the project builds routines against formal specifications, checks the proof with AnTT and its core checker, and compares the assembled bytes with the linked symbol in a test executable. See the [pinned checker setup](#replay-the-proof). To replay the example after setup, install `z3-solver==4.16.0.0` in your Python environment and run `python3 tools/pare_fusion_rattle.py fused_scaled_clamped_sum --rattle "$upstream"`.

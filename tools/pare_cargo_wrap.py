@@ -14,7 +14,7 @@ def build_wrapper():
     env = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / "target"), PARE_ENABLE="0")
     env.pop("RUSTC_WRAPPER", None)
     subprocess.run(
-        ["cargo", "build", "--quiet", "--release", "--locked", "--bin", "pare-rustc", "--bin", "pare-ir"],
+        ["cargo", "build", "--quiet", "--release", "--locked", "--bin", "pare-rustc", "--bin", "pare-ir", "--bin", "pare-llvm"],
         cwd=ROOT,
         env=env,
         check=True,
@@ -23,13 +23,17 @@ def build_wrapper():
 
 
 def environment(binary, target):
-    return dict(
+    env = dict(
         os.environ,
         PARE_ENABLE="1",
         RUSTC_WRAPPER=str(binary),
         CARGO_TARGET_DIR=str(target),
         PARE_CACHE=str(target / "pare"),
     )
+    if env.get("PARE_MODE") == "ir":
+        flags = env.get("RUSTDOCFLAGS", "")
+        env["RUSTDOCFLAGS"] = f"{flags} -Zunstable-options --test-builder-wrapper={binary}".strip()
+    return env
 
 
 if __name__ == "__main__":

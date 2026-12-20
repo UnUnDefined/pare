@@ -29,6 +29,22 @@ fn eligible(args: &[OsString]) -> bool {
     {
         return false;
     }
+    let kind = option(args, "--crate-type").unwrap_or("bin");
+    if env::var_os("PARE_MODE").as_deref() == Some("ir".as_ref()) {
+        // The link may consume a rewritten transitive dependency, even
+        // when the consumer itself is outside PARE_CRATES.
+        if kind == "bin" || args.iter().any(|a| a == "--test") {
+            return true;
+        }
+        if !matches!(kind, "lib" | "rlib") {
+            return false;
+        }
+        return env::var("PARE_CRATES").map_or(true, |crates| {
+            crates
+                .split(',')
+                .any(|c| c.trim().replace('-', "_") == name)
+        });
+    }
     if let Ok(crates) = env::var("PARE_CRATES") {
         if !crates
             .split(',')
@@ -37,7 +53,6 @@ fn eligible(args: &[OsString]) -> bool {
             return false;
         }
     }
-    let kind = option(args, "--crate-type").unwrap_or("bin");
     if kind.split(',').any(|k| k == "proc-macro") {
         return false;
     }
@@ -74,7 +89,16 @@ fn main() {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
         let mut cmd = Command::new("python3");
-        cmd.arg(root.join("tools/pare_wrap_gen.py")).arg(compiler);
+        let driver = if env::var_os("PARE_MODE").as_deref() == Some("ir".as_ref()) {
+            cmd.env(
+                "PARE_BIN_DIR",
+                env::current_exe().unwrap().parent().unwrap(),
+            );
+            "tools/pare_llvm_driver.py"
+        } else {
+            "tools/pare_wrap_gen.py"
+        };
+        cmd.arg(root.join(driver)).arg(compiler);
         cmd
     } else {
         Command::new(compiler)

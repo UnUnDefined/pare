@@ -13,3 +13,7 @@ portable = []
 [[bin]]
 name = "pare-ir"
 path = "src/bin/pare-ir.rs"
+
+[[bin]]
+name = "pare-llvm"
+path = "src/bin/pare-llvm.rs"
