@@ -1,0 +1,1452 @@
+{
+  "calibration": {
+    "probe-1024/is_ascii": {
+      "baseline_ns": {
+        "iqr": 0.6535792201010704,
+        "maximum": 11.388701437856149,
+        "median": 10.91847276983873,
+        "minimum": 10.24310338272356
+      },
+      "bytes": 1024,
+      "output": "44bc103b1f8540ed",
+      "pare_ns": {
+        "iqr": 0.1018729701092882,
+        "maximum": 6.359442968386465,
+        "median": 6.00369298755299,
+        "minimum": 5.785881693585367
+      },
+      "speedup": {
+        "iqr": 0.047356466246412765,
+        "maximum": 1.9039621993786848,
+        "median": 1.7910983878928675,
+        "minimum": 1.7146314883741676
+      },
+      "win_rate": 1.0
+    },
+    "probe-1024/to_str": {
+      "baseline_ns": {
+        "iqr": 0.5856926251145698,
+        "maximum": 11.924504613359728,
+        "median": 11.489076711050608,
+        "minimum": 10.710515441085116
+      },
+      "bytes": 1024,
+      "output": "3fa4021b663fc586",
+      "pare_ns": {
+        "iqr": 0.2715601649500643,
+        "maximum": 6.954383298053534,
+        "median": 6.51391167826856,
+        "minimum": 6.216860224862774
+      },
+      "speedup": {
+        "iqr": 0.10784240484565677,
+        "maximum": 1.8406152928706945,
+        "median": 1.7227154297315874,
+        "minimum": 1.6176326925078928
+      },
+      "win_rate": 1.0
+    },
+    "probe-1024/to_str_lossy": {
+      "baseline_ns": {
+        "iqr": 0.5761285100779929,
+        "maximum": 13.820347268566094,
+        "median": 12.844383920543338,
+        "minimum": 12.23570011961261
+      },
+      "bytes": 1024,
+      "output": "3fa4021b663fc586",
+      "pare_ns": {
+        "iqr": 0.16789392705609174,
+        "maximum": 9.342510579308332,
+        "median": 9.0324456391917,
+        "minimum": 8.805416708265389
+      },
+      "speedup": {
+        "iqr": 0.07486825209354286,
+        "maximum": 1.5118797574989904,
+        "median": 1.4050063571459883,
+        "minimum": 1.3541108838249971
+      },
+      "win_rate": 1.0
+    },
+    "probe-128/is_ascii": {
+      "baseline_ns": {
+        "iqr": 0.13584470994731213,
+        "maximum": 3.6411036367440235,
+        "median": 3.469409088967719,
+        "minimum": 3.374131382130132
+      },
+      "bytes": 128,
+      "output": "44bc103b1f8540ed",
+      "pare_ns": {
+        "iqr": 0.08450992835252569,
+        "maximum": 3.5283027058312832,
+        "median": 3.365259517372605,
+        "minimum": 3.3247499514777954
+      },
+      "speedup": {
+        "iqr": 0.06979788135795051,
+        "maximum": 1.086823641518915,
+        "median": 1.0136465294094537,
+        "minimum": 0.9813390261077949
+      },
+      "win_rate": 0.625
+    },
+    "probe-128/to_str": {
+      "baseline_ns": {
+        "iqr": 0.1257122209814776,
+        "maximum": 4.855945580014211,
+        "median": 4.204906254764376,
+        "minimum": 4.083862639904587
+      },
+      "bytes": 128,
+      "output": "0944f6430e69d477",
+      "pare_ns": {
+        "iqr": 0.2786491222272218,
+        "maximum": 5.576332062170498,
+        "median": 4.626029368661105,
+        "minimum": 4.405648813567709
+      },
+      "speedup": {
+        "iqr": 0.07901826167709414,
+        "maximum": 0.9885476479727333,
+        "median": 0.9349164511015999,
+        "minimum": 0.7453956891459378
+      },
+      "win_rate": 0.0
+    },
+    "probe-128/to_str_lossy": {
+      "baseline_ns": {
+        "iqr": 0.061493745894506624,
+        "maximum": 7.809543936768248,
+        "median": 7.584226356037835,
+        "minimum": 7.470232319525331
+      },
+      "bytes": 128,
+      "output": "0944f6430e69d477",
+      "pare_ns": {
+        "iqr": 0.18555683862527328,
+        "maximum": 8.029689792506987,
+        "median": 7.817566314919205,
+        "minimum": 7.6806724821301895
+      },
+      "speedup": {
+        "iqr": 0.008268168516725738,
+        "maximum": 0.9892030091851656,
+        "median": 0.9698663693764377,
+        "minimum": 0.9411358987937976
+      },
+      "win_rate": 0.0
+    },
+    "probe-192/is_ascii": {
+      "baseline_ns": {
+        "iqr": 0.14250826347366186,
+        "maximum": 4.315363903728428,
+        "median": 4.128833045493279,
+        "minimum": 3.9327914271936066
+      },
+      "bytes": 192,
+      "output": "44bc103b1f8540ed",
+      "pare_ns": {
+        "iqr": 0.06163356177637613,
+        "maximum": 4.241552939956445,
+        "median": 4.06672326423231,
+        "minimum": 4.02899373386005
+      },
+      "speedup": {
+        "iqr": 0.04791964495968226,
+        "maximum": 1.0382497662255017,
+        "median": 1.0145468643417748,
+        "minimum": 0.9647355420870777
+      },
+      "win_rate": 0.625
+    },
+    "probe-192/to_str": {
+      "baseline_ns": {
+        "iqr": 0.16271507785811856,
+        "maximum": 7.354906329492986,
+        "median": 5.048240293051457,
+        "minimum": 4.82276724508947
+      },
+      "bytes": 192,
+      "output": "aa85a6e054c955b4",
+      "pare_ns": {
+        "iqr": 0.137767761017348,
+        "maximum": 5.4973489546970695,
+        "median": 5.250962034925882,
+        "minimum": 5.106951598690956
+      },
+      "speedup": {
+        "iqr": 0.038779492773986846,
+        "maximum": 1.3379005753689284,
+        "median": 0.9595000805625746,
+        "minimum": 0.935165148580799
+      },
+      "win_rate": 0.125
+    },
+    "probe-192/to_str_lossy": {
+      "baseline_ns": {
+        "iqr": 0.10874222060381378,
+        "maximum": 8.422702981670469,
+        "median": 7.957468108736322,
+        "minimum": 7.8339552918047115
+      },
+      "bytes": 192,
+      "output": "aa85a6e054c955b4",
+      "pare_ns": {
+        "iqr": 0.168095578512923,
+        "maximum": 8.353857450305135,
+        "median": 7.978013603460525,
+        "minimum": 7.859753373113568
+      },
+      "speedup": {
+        "iqr": 0.022604266835067,
+        "maximum": 1.0516981530877358,
+        "median": 1.0012910452397294,
+        "minimum": 0.9532826154899068
+      },
+      "win_rate": 0.625
+    },
+    "probe-2048/is_ascii": {
+      "baseline_ns": {
+        "iqr": 1.546998489857522,
+        "maximum": 20.67795315011462,
+        "median": 19.419954017848376,
+        "minimum": 17.83757146603724
+      },
+      "bytes": 2048,
+      "output": "44bc103b1f8540ed",
+      "pare_ns": {
+        "iqr": 0.5152814091275886,
+        "maximum": 14.178216733746343,
+        "median": 13.790349379260944,
+        "minimum": 13.068453006157975
+      },
+      "speedup": {
+        "iqr": 0.10047427493363026,
+        "maximum": 1.5130337433949934,
+        "median": 1.4108414296470975,
+        "minimum": 1.2905346755099742
+      },
+      "win_rate": 1.0
+    },
+    "probe-2048/to_str": {
+      "baseline_ns": {
+        "iqr": 1.0462779662592148,
+        "maximum": 19.638335010238226,
+        "median": 18.653333160297166,
+        "minimum": 17.89205423736783
+      },
+      "bytes": 2048,
+      "output": "7edc89ad41cc7d41",
+      "pare_ns": {
+        "iqr": 0.21573598340043354,
+        "maximum": 22.38916123992164,
+        "median": 15.247278518882865,
+        "minimum": 14.246803918179014
+      },
+      "speedup": {
+        "iqr": 0.06507529727348071,
+        "maximum": 1.2830275852685655,
+        "median": 1.2566356222205302,
+        "minimum": 0.813668700919552
+      },
+      "win_rate": 0.875
+    },
+    "probe-2048/to_str_lossy": {
+      "baseline_ns": {
+        "iqr": 2.032658854839415,
+        "maximum": 28.29812692495139,
+        "median": 22.786440183687134,
+        "minimum": 20.434955102288043
+      },
+      "bytes": 2048,
+      "output": "7edc89ad41cc7d41",
+      "pare_ns": {
+        "iqr": 0.4300243105922661,
+        "maximum": 16.503715579162527,
+        "median": 15.577537061588371,
+        "minimum": 14.465460812982938
+      },
+      "speedup": {
+        "iqr": 0.16048536039845085,
+        "maximum": 1.7396817737240184,
+        "median": 1.4939575489162085,
+        "minimum": 1.3160199762474236
+      },
+      "win_rate": 1.0
+    },
+    "probe-256/is_ascii": {
+      "baseline_ns": {
+        "iqr": 0.17046422107627812,
+        "maximum": 9.082491389773093,
+        "median": 4.59735282409078,
+        "minimum": 4.385162084402298
+      },
+      "bytes": 256,
+      "output": "44bc103b1f8540ed",
+      "pare_ns": {
+        "iqr": 0.15784962203529673,
+        "maximum": 3.5713546195174173,
+        "median": 3.3162772968120304,
+        "minimum": 3.100141257064903
+      },
+      "speedup": {
+        "iqr": 0.07909148221982498,
+        "maximum": 2.7390133070272693,
+        "median": 1.3838442128160842,
+        "minimum": 1.2985855008179639
+      },
+      "win_rate": 1.0
+    },
+    "probe-256/to_str": {
+      "baseline_ns": {
+        "iqr": 0.3889755459578961,
+        "maximum": 6.04085134476784,
+        "median": 5.673059752525543,
+        "minimum": 5.449898065480945
+      },
+      "bytes": 256,
+      "output": "4ab13c66de0c76e4",
+      "pare_ns": {
+        "iqr": 0.20515968450121935,
+        "maximum": 4.015995166243633,
+        "median": 3.74108244863738,
+        "minimum": 3.6145285557050264
+      },
+      "speedup": {
+        "iqr": 0.0391748907412639,
+        "maximum": 1.6239336850902724,
+        "median": 1.5059867455796851,
+        "minimum": 1.4571761993251835
+      },
+      "win_rate": 1.0
+    },
+    "probe-256/to_str_lossy": {
+      "baseline_ns": {
+        "iqr": 0.3039137143009718,
+        "maximum": 9.148300825301357,
+        "median": 8.466904920417873,
+        "minimum": 8.250609789035847
+      },
+      "bytes": 256,
+      "output": "4ab13c66de0c76e4",
+      "pare_ns": {
+        "iqr": 0.287180845636561,
+        "maximum": 8.108252941695143,
+        "median": 7.1148663102461756,
+        "minimum": 6.851827544207358
+      },
+      "speedup": {
+        "iqr": 0.04401865940132521,
+        "maximum": 1.2209933652971283,
+        "median": 1.1952920789183743,
+        "minimum": 1.1282702810438936
+      },
+      "win_rate": 1.0
+    },
+    "probe-319/is_ascii": {
+      "baseline_ns": {
+        "iqr": 0.09557861753565966,
+        "maximum": 10.726306371783346,
+        "median": 9.147521615520144,
+        "minimum": 8.840742437639562
+      },
+      "bytes": 319,
+      "output": "44bc103b1f8540ed",
+      "pare_ns": {
+        "iqr": 0.08132511643597784,
+        "maximum": 5.345625031776352,
+        "median": 5.090084435409713,
+        "minimum": 5.013694498939463
+      },
+      "speedup": {
+        "iqr": 0.03652822453793991,
+        "maximum": 2.096426687530991,
+        "median": 1.7902481884828827,
+        "minimum": 1.7255823918310442
+      },
+      "win_rate": 1.0
+    },
+    "probe-319/to_str": {
+      "baseline_ns": {
+        "iqr": 0.2726046370990076,
+        "maximum": 13.090008780106546,
+        "median": 12.592797381950106,
+        "minimum": 12.175308316849735
+      },
+      "bytes": 319,
+      "output": "0fbaf6beb714ab6c",
+      "pare_ns": {
+        "iqr": 0.30502468500956237,
+        "maximum": 6.48793454656904,
+        "median": 6.221795546793038,
+        "minimum": 5.859171048687014
+      },
+      "speedup": {
+        "iqr": 0.08785049022623936,
+        "maximum": 2.151064102578617,
+        "median": 2.0259400130639174,
+        "minimum": 1.941181917526999
+      },
+      "win_rate": 1.0
+    },
+    "probe-319/to_str_lossy": {
+      "baseline_ns": {
+        "iqr": 0.40029144408643624,
+        "maximum": 13.892034754915535,
+        "median": 13.15632125988525,
+        "minimum": 12.96458566497691
+      },
+      "bytes": 319,
+      "output": "0fbaf6beb714ab6c",
+      "pare_ns": {
+        "iqr": 0.14283322210558147,
+        "maximum": 8.135955190036075,
+        "median": 7.779323604092847,
+        "minimum": 7.68521701507222
+      },
+      "speedup": {
+        "iqr": 0.06586716200966247,
+        "maximum": 1.782968746475796,
+        "median": 1.687005541903821,
+        "minimum": 1.6149526680351443
+      },
+      "win_rate": 1.0
+    },
+    "probe-32/is_ascii": {
+      "baseline_ns": {
+        "iqr": 0.09309927641558757,
+        "maximum": 2.0104183971174745,
+        "median": 1.9050333773629973,
+        "minimum": 1.717448204480466
+      },
+      "bytes": 32,
+      "output": "44bc103b1f8540ed",
+      "pare_ns": {
+        "iqr": 0.08412006050198784,
+        "maximum": 2.1855802733980783,
+        "median": 2.1061838819676884,
+        "minimum": 1.9885611160423229
+      },
+      "speedup": {
+        "iqr": 0.023293331749856705,
+        "maximum": 0.9418651711693559,
+        "median": 0.9219767024612195,
+        "minimum": 0.8012547519204476
+      },
+      "win_rate": 0.0
+    },
+    "probe-32/to_str": {
+      "baseline_ns": {
+        "iqr": 0.10414586804981862,
+        "maximum": 3.443100894691112,
+        "median": 3.2547723915524296,
+        "minimum": 3.1538750147654815
+      },
+      "bytes": 32,
+      "output": "fddc2b397164952f",
+      "pare_ns": {
+        "iqr": 0.13417644360197434,
+        "maximum": 3.644170695704618,
+        "median": 3.3827288085720135,
+        "minimum": 3.2434027257981626
+      },
+      "speedup": {
+        "iqr": 0.016164809687802983,
+        "maximum": 1.0433853079316402,
+        "median": 0.9653218076802512,
+        "minimum": 0.8812377471892954
+      },
+      "win_rate": 0.125
+    },
+    "probe-32/to_str_lossy": {
+      "baseline_ns": {
+        "iqr": 0.37849577452387884,
+        "maximum": 7.63168469600421,
+        "median": 7.029936230088227,
+        "minimum": 6.822869314604819
+      },
+      "bytes": 32,
+      "output": "fddc2b397164952f",
+      "pare_ns": {
+        "iqr": 0.290444901422072,
+        "maximum": 7.58405703793786,
+        "median": 6.923126143823213,
+        "minimum": 6.830403984447042
+      },
+      "speedup": {
+        "iqr": 0.04550683188311655,
+        "maximum": 1.0814125680614985,
+        "median": 1.0017839030058742,
+        "minimum": 0.9052674976606145
+      },
+      "win_rate": 0.625
+    },
+    "probe-384/is_ascii": {
+      "baseline_ns": {
+        "iqr": 0.23145566396018324,
+        "maximum": 5.753983481256209,
+        "median": 5.471728643995948,
+        "minimum": 5.3709250480327455
+      },
+      "bytes": 384,
+      "output": "44bc103b1f8540ed",
+      "pare_ns": {
+        "iqr": 0.12834978776610884,
+        "maximum": 4.1757025893018715,
+        "median": 4.0145857752712235,
+        "minimum": 3.852132425861074
+      },
+      "speedup": {
+        "iqr": 0.03850722742167356,
+        "maximum": 1.4417148402462565,
+        "median": 1.3653338573498583,
+        "minimum": 1.327919648053607
+      },
+      "win_rate": 1.0
+    },
+    "probe-384/to_str": {
+      "baseline_ns": {
+        "iqr": 0.4357021733757014,
+        "maximum": 6.985491085209103,
+        "median": 6.439299220344772,
+        "minimum": 6.176706353156515
+      },
+      "bytes": 384,
+      "output": "4a36078ee06f1188",
+      "pare_ns": {
+        "iqr": 0.10430113032636434,
+        "maximum": 4.432861004507499,
+        "median": 4.311839859360617,
+        "minimum": 4.040640883504159
+      },
+      "speedup": {
+        "iqr": 0.04463745221267956,
+        "maximum": 1.6077295541212264,
+        "median": 1.5339284440884877,
+        "minimum": 1.4743881320864136
+      },
+      "win_rate": 1.0
+    },
+    "probe-384/to_str_lossy": {
+      "baseline_ns": {
+        "iqr": 0.3846535296234812,
+        "maximum": 9.65648261144008,
+        "median": 9.121992751951677,
+        "minimum": 8.894494728521648
+      },
+      "bytes": 384,
+      "output": "4a36078ee06f1188",
+      "pare_ns": {
+        "iqr": 0.334908271849657,
+        "maximum": 8.17057002703435,
+        "median": 7.4861963327713195,
+        "minimum": 7.235109433464289
+      },
+      "speedup": {
+        "iqr": 0.05703277879867552,
+        "maximum": 1.2735270583364962,
+        "median": 1.2371685883044135,
+        "minimum": 1.1073980688789877
+      },
+      "win_rate": 1.0
+    },
+    "probe-4096/is_ascii": {
+      "baseline_ns": {
+        "iqr": 3.4696834085694803,
+        "maximum": 36.609499313381434,
+        "median": 33.86717905289233,
+        "minimum": 31.618205897866947
+      },
+      "bytes": 4096,
+      "output": "44bc103b1f8540ed",
+      "pare_ns": {
+        "iqr": 0.7905056012505227,
+        "maximum": 23.03737106682102,
+        "median": 21.784846042761032,
+        "minimum": 21.031595702836913
+      },
+      "speedup": {
+        "iqr": 0.12401124666069108,
+        "maximum": 1.6741637575455,
+        "median": 1.5297070005618094,
+        "minimum": 1.445117347604047
+      },
+      "win_rate": 1.0
+    },
+    "probe-4096/to_str": {
+      "baseline_ns": {
+        "iqr": 1.7253409250369458,
+        "maximum": 36.617254648615244,
+        "median": 34.45897996703226,
+        "minimum": 32.43395870270125
+      },
+      "bytes": 4096,
+      "output": "f8893295f02b25c1",
+      "pare_ns": {
+        "iqr": 0.8989949189908373,
+        "maximum": 23.710651278936357,
+        "median": 23.220623527722406,
+        "minimum": 21.966417722792194
+      },
+      "speedup": {
+        "iqr": 0.11729352616582611,
+        "maximum": 1.6146819695657764,
+        "median": 1.4886624388382383,
+        "minimum": 1.4001771614155798
+      },
+      "win_rate": 1.0
+    },
+    "probe-4096/to_str_lossy": {
+      "baseline_ns": {
+        "iqr": 2.281371318180426,
+        "maximum": 39.87333496372381,
+        "median": 37.38428094745325,
+        "minimum": 35.10342394632445
+      },
+      "bytes": 4096,
+      "output": "f8893295f02b25c1",
+      "pare_ns": {
+        "iqr": 1.4214875693054339,
+        "maximum": 27.166010662728706,
+        "median": 24.884890725126134,
+        "minimum": 23.420573575466975
+      },
+      "speedup": {
+        "iqr": 0.0791674200094028,
+        "maximum": 1.6322110026752026,
+        "median": 1.5154774619459965,
+        "minimum": 1.3821878839978798
+      },
+      "win_rate": 1.0
+    },
+    "probe-512/is_ascii": {
+      "baseline_ns": {
+        "iqr": 0.32506830036121404,
+        "maximum": 6.765132839748413,
+        "median": 6.357499700944365,
+        "minimum": 6.223796318585816
+      },
+      "bytes": 512,
+      "output": "44bc103b1f8540ed",
+      "pare_ns": {
+        "iqr": 0.08091366081070017,
+        "maximum": 4.560721003046133,
+        "median": 4.377156300989633,
+        "minimum": 4.287663391532871
+      },
+      "speedup": {
+        "iqr": 0.043433696294002955,
+        "maximum": 1.5165559592298417,
+        "median": 1.4579521824188257,
+        "minimum": 1.417334321362091
+      },
+      "win_rate": 1.0
+    },
+    "probe-512/to_str": {
+      "baseline_ns": {
+        "iqr": 0.4791813632963571,
+        "maximum": 7.863116593390823,
+        "median": 7.497004812924093,
+        "minimum": 6.922958481895863
+      },
+      "bytes": 512,
+      "output": "24acc852f615ac8b",
+      "pare_ns": {
+        "iqr": 0.281732048037461,
+        "maximum": 5.069330038992866,
+        "median": 4.957095644324358,
+        "minimum": 4.6199568601203165
+      },
+      "speedup": {
+        "iqr": 0.12104255529307517,
+        "maximum": 1.644317202492963,
+        "median": 1.5396385155009127,
+        "minimum": 1.391584154367518
+      },
+      "win_rate": 1.0
+    },
+    "probe-512/to_str_lossy": {
+      "baseline_ns": {
+        "iqr": 0.2874767697563225,
+        "maximum": 10.891394066975044,
+        "median": 9.863030942771697,
+        "minimum": 9.600175581614097
+      },
+      "bytes": 512,
+      "output": "24acc852f615ac8b",
+      "pare_ns": {
+        "iqr": 0.33824418289645397,
+        "maximum": 8.180484961669352,
+        "median": 7.894824350477447,
+        "minimum": 7.592130300900259
+      },
+      "speedup": {
+        "iqr": 0.02620377021629361,
+        "maximum": 1.334013619137291,
+        "median": 1.2646999991760244,
+        "minimum": 1.1980445497468002
+      },
+      "win_rate": 1.0
+    },
+    "probe-64/is_ascii": {
+      "baseline_ns": {
+        "iqr": 0.08929162796016321,
+        "maximum": 2.924901247239588,
+        "median": 2.8762290954251446,
+        "minimum": 2.7281024344333287
+      },
+      "bytes": 64,
+      "output": "44bc103b1f8540ed",
+      "pare_ns": {
+        "iqr": 0.09847495136506312,
+        "maximum": 3.2067017922237016,
+        "median": 3.0972212232922596,
+        "minimum": 3.030629797001955
+      },
+      "speedup": {
+        "iqr": 0.05584658618576288,
+        "maximum": 0.960939418178241,
+        "median": 0.9166916786777766,
+        "minimum": 0.8777334544275165
+      },
+      "win_rate": 0.0
+    },
+    "probe-64/to_str": {
+      "baseline_ns": {
+        "iqr": 0.2576854701235005,
+        "maximum": 4.8026537765457835,
+        "median": 3.797395405958165,
+        "minimum": 3.711275454028627
+      },
+      "bytes": 64,
+      "output": "2e84d717391439ba",
+      "pare_ns": {
+        "iqr": 0.13249231300143416,
+        "maximum": 4.047469877006824,
+        "median": 3.868247469020269,
+        "minimum": 3.720092459610786
+      },
+      "speedup": {
+        "iqr": 0.037804491887248215,
+        "maximum": 1.2401109028921053,
+        "median": 0.9996652293790429,
+        "minimum": 0.9264632059264655
+      },
+      "win_rate": 0.5
+    },
+    "probe-64/to_str_lossy": {
+      "baseline_ns": {
+        "iqr": 0.1775884293039578,
+        "maximum": 7.650508521720405,
+        "median": 7.250960141658925,
+        "minimum": 7.081471945411296
+      },
+      "bytes": 64,
+      "output": "2e84d717391439ba",
+      "pare_ns": {
+        "iqr": 0.09648191783802851,
+        "maximum": 7.452179583448603,
+        "median": 7.2705399727822275,
+        "minimum": 7.12917056301498
+      },
+      "speedup": {
+        "iqr": 0.026579617022107982,
+        "maximum": 1.0731274352461204,
+        "median": 0.99517393039801,
+        "minimum": 0.9710819164809539
+      },
+      "win_rate": 0.5
+    },
+    "probe-65536/is_ascii": {
+      "baseline_ns": {
+        "iqr": 31.883683871443054,
+        "maximum": 620.9498200442968,
+        "median": 571.8540617708802,
+        "minimum": 553.0601585999453
+      },
+      "bytes": 65536,
+      "output": "44bc103b1f8540ed",
+      "pare_ns": {
+        "iqr": 14.29931954125368,
+        "maximum": 437.67764288783843,
+        "median": 387.28258236677266,
+        "minimum": 374.7738395754984
+      },
+      "speedup": {
+        "iqr": 0.08379031721674113,
+        "maximum": 1.612256560642307,
+        "median": 1.4812653837512002,
+        "minimum": 1.2842267858875533
+      },
+      "win_rate": 1.0
+    },
+    "probe-65536/to_str": {
+      "baseline_ns": {
+        "iqr": 18.150144476988658,
+        "maximum": 594.734036447123,
+        "median": 572.4817857795097,
+        "minimum": 567.0379308000815
+      },
+      "bytes": 65536,
+      "output": "db3b25f194b79794",
+      "pare_ns": {
+        "iqr": 14.101886199774412,
+        "maximum": 409.6218002466091,
+        "median": 387.4122708575553,
+        "minimum": 375.6814626421613
+      },
+      "speedup": {
+        "iqr": 0.08587986791150026,
+        "maximum": 1.5389942523851239,
+        "median": 1.5050478187254903,
+        "minimum": 1.3842962714843339
+      },
+      "win_rate": 1.0
+    },
+    "probe-65536/to_str_lossy": {
+      "baseline_ns": {
+        "iqr": 29.046248012606043,
+        "maximum": 802.0207242891498,
+        "median": 586.9230929014448,
+        "minimum": 573.3416416279705
+      },
+      "bytes": 65536,
+      "output": "db3b25f194b79794",
+      "pare_ns": {
+        "iqr": 9.661589985891283,
+        "maximum": 396.7987418363427,
+        "median": 390.9324699632999,
+        "minimum": 376.1436284581203
+      },
+      "speedup": {
+        "iqr": 0.09490869065987106,
+        "maximum": 2.08634780714966,
+        "median": 1.5303751559946448,
+        "minimum": 1.4497331828278415
+      },
+      "win_rate": 1.0
+    },
+    "probe-767/is_ascii": {
+      "baseline_ns": {
+        "iqr": 0.8014708625747726,
+        "maximum": 13.218272918656458,
+        "median": 11.825780286416908,
+        "minimum": 11.507491030078315
+      },
+      "bytes": 767,
+      "output": "44bc103b1f8540ed",
+      "pare_ns": {
+        "iqr": 0.6687512039171546,
+        "maximum": 8.656266046496464,
+        "median": 6.855897633618241,
+        "minimum": 6.602584457732114
+      },
+      "speedup": {
+        "iqr": 0.1762568589406308,
+        "maximum": 2.0019846778600288,
+        "median": 1.7211824653907395,
+        "minimum": 1.3556625809625469
+      },
+      "win_rate": 1.0
+    },
+    "probe-767/to_str": {
+      "baseline_ns": {
+        "iqr": 0.5130484116836342,
+        "maximum": 15.895682074602313,
+        "median": 15.178187763906855,
+        "minimum": 14.975297457490354
+      },
+      "bytes": 767,
+      "output": "14cad676a2f8c03c",
+      "pare_ns": {
+        "iqr": 0.2649348930976849,
+        "maximum": 8.342370485832827,
+        "median": 7.778633969087421,
+        "minimum": 7.529262238378796
+      },
+      "speedup": {
+        "iqr": 0.08215849671348141,
+        "maximum": 2.01154485190853,
+        "median": 1.9630476530482204,
+        "minimum": 1.8699772961358745
+      },
+      "win_rate": 1.0
+    },
+    "probe-767/to_str_lossy": {
+      "baseline_ns": {
+        "iqr": 0.5909788517577717,
+        "maximum": 16.478782230034604,
+        "median": 15.562972396758987,
+        "minimum": 15.237939536456654
+      },
+      "bytes": 767,
+      "output": "14cad676a2f8c03c",
+      "pare_ns": {
+        "iqr": 0.3397041791165787,
+        "maximum": 9.225235858178976,
+        "median": 8.92573368283427,
+        "minimum": 8.585851731128168
+      },
+      "speedup": {
+        "iqr": 0.056936273790365144,
+        "maximum": 1.8704199162922501,
+        "median": 1.7478754681694761,
+        "minimum": 1.7075362005866932
+      },
+      "win_rate": 1.0
+    }
+  },
+  "commits": {
+    "arrow-rs": "84c8e82d859f9aeaf864a6bbde946d971b3f7c80",
+    "bstr": "cb7e1d40741ce6415233d1cd4e211c0cae179165",
+    "candle": "e3e84bdddd7166561f862054a54a82fa49bde1b8",
+    "image-png": "6f79aaacd121e63c31290917a93052df807c29ac",
+    "lz4_flex": "f0be2c9aad8010e6750cd7da0cd88667b13bc0c3",
+    "rust-bio": "1493d647a97ef454aa54a5d5800b1d6d4ef7586b"
+  },
+  "doctest_binaries": {
+    "ascii": 4,
+    "validate": 16
+  },
+  "fasta": "https://hgdownload.soe.ucsc.edu/goldenPath/dm6/bigZips/dm6.fa.gz",
+  "fasta_sha256": "2fcace3b24c50300d8ced6ad8fb465ac51cb4820cc20ad6ff801aabd7046aa82",
+  "overhead": {
+    "cold_ns": 255631114,
+    "cold_object_ns": 29229534,
+    "cpu": 0,
+    "passthrough_ns": {
+      "build_script": {
+        "iqr": 30449.75,
+        "maximum": 1095064,
+        "median": 288441.0,
+        "minimum": -76380
+      },
+      "dependency": {
+        "iqr": 39333.75,
+        "maximum": 1134778,
+        "median": 289731.5,
+        "minimum": -243860
+      },
+      "macro": {
+        "iqr": 34714.0,
+        "maximum": 743675,
+        "median": 290023.0,
+        "minimum": -689682
+      },
+      "probe": {
+        "iqr": 41005.5,
+        "maximum": 1396005,
+        "median": 289909.0,
+        "minimum": -1157701
+      }
+    },
+    "samples": [
+      {
+        "audit_ns": 9510534,
+        "baseline_ns": 199238893,
+        "delta_ns": 57484198,
+        "object_ns": 8397998,
+        "plan_ns": 3397483,
+        "rustc_ns": 196464992,
+        "wrapped_ns": 256723091
+      },
+      {
+        "audit_ns": 10272049,
+        "baseline_ns": 195740169,
+        "delta_ns": 45205239,
+        "object_ns": 7691518,
+        "plan_ns": 3173510,
+        "rustc_ns": 185480658,
+        "wrapped_ns": 240945408
+      },
+      {
+        "audit_ns": 8246196,
+        "baseline_ns": 186766188,
+        "delta_ns": 49653353,
+        "object_ns": 7728927,
+        "plan_ns": 3126235,
+        "rustc_ns": 185078341,
+        "wrapped_ns": 236419541
+      },
+      {
+        "audit_ns": 9264271,
+        "baseline_ns": 209843524,
+        "delta_ns": 26354198,
+        "object_ns": 7559341,
+        "plan_ns": 3185587,
+        "rustc_ns": 185100567,
+        "wrapped_ns": 236197722
+      },
+      {
+        "audit_ns": 10721958,
+        "baseline_ns": 194947097,
+        "delta_ns": 47583071,
+        "object_ns": 8077424,
+        "plan_ns": 3191820,
+        "rustc_ns": 187158261,
+        "wrapped_ns": 242530168
+      },
+      {
+        "audit_ns": 8682164,
+        "baseline_ns": 175815592,
+        "delta_ns": 56164697,
+        "object_ns": 7914062,
+        "plan_ns": 3307730,
+        "rustc_ns": 178282700,
+        "wrapped_ns": 231980289
+      },
+      {
+        "audit_ns": 8185898,
+        "baseline_ns": 177109994,
+        "delta_ns": 50669901,
+        "object_ns": 7722113,
+        "plan_ns": 3187405,
+        "rustc_ns": 176996014,
+        "wrapped_ns": 227779895
+      },
+      {
+        "audit_ns": 8246444,
+        "baseline_ns": 192081962,
+        "delta_ns": 34331747,
+        "object_ns": 7399152,
+        "plan_ns": 3133890,
+        "rustc_ns": 176613507,
+        "wrapped_ns": 226413709
+      },
+      {
+        "audit_ns": 10343388,
+        "baseline_ns": 199784972,
+        "delta_ns": 44994416,
+        "object_ns": 8027226,
+        "plan_ns": 3358728,
+        "rustc_ns": 190077864,
+        "wrapped_ns": 244779388
+      },
+      {
+        "audit_ns": 8782738,
+        "baseline_ns": 180456419,
+        "delta_ns": 66011894,
+        "object_ns": 8392260,
+        "plan_ns": 3253762,
+        "rustc_ns": 187883252,
+        "wrapped_ns": 246468313
+      },
+      {
+        "audit_ns": 10304110,
+        "baseline_ns": 181257469,
+        "delta_ns": 62165161,
+        "object_ns": 7355653,
+        "plan_ns": 3259871,
+        "rustc_ns": 190309024,
+        "wrapped_ns": 243422630
+      },
+      {
+        "audit_ns": 8543087,
+        "baseline_ns": 197597333,
+        "delta_ns": 41478207,
+        "object_ns": 8070790,
+        "plan_ns": 3271153,
+        "rustc_ns": 183295857,
+        "wrapped_ns": 239075540
+      },
+      {
+        "audit_ns": 8782442,
+        "baseline_ns": 185907107,
+        "delta_ns": 48091001,
+        "object_ns": 7912480,
+        "plan_ns": 3199473,
+        "rustc_ns": 182131021,
+        "wrapped_ns": 233998108
+      },
+      {
+        "audit_ns": 8812144,
+        "baseline_ns": 180308569,
+        "delta_ns": 53449734,
+        "object_ns": 8570709,
+        "plan_ns": 3165082,
+        "rustc_ns": 178510938,
+        "wrapped_ns": 233758303
+      },
+      {
+        "audit_ns": 8154447,
+        "baseline_ns": 178464098,
+        "delta_ns": 48960989,
+        "object_ns": 7799155,
+        "plan_ns": 3174293,
+        "rustc_ns": 176672728,
+        "wrapped_ns": 227425087
+      },
+      {
+        "audit_ns": 9388463,
+        "baseline_ns": 200112076,
+        "delta_ns": 48211141,
+        "object_ns": 7798453,
+        "plan_ns": 3175926,
+        "rustc_ns": 196046692,
+        "wrapped_ns": 248323217
+      }
+    ],
+    "warm": {
+      "audit_ns": {
+        "iqr": 1231986.5,
+        "maximum": 10721958,
+        "median": 8797441.0,
+        "minimum": 8154447
+      },
+      "baseline_ns": {
+        "iqr": 17588266.5,
+        "maximum": 209843524,
+        "median": 189424075.0,
+        "minimum": 175815592
+      },
+      "delta_ns": {
+        "iqr": 8975941.5,
+        "maximum": 66011894,
+        "median": 48586065.0,
+        "minimum": 26354198
+      },
+      "object_ns": {
+        "iqr": 357984.25,
+        "maximum": 8570709,
+        "median": 7855817.5,
+        "minimum": 7355653
+      },
+      "plan_ns": {
+        "iqr": 88594.25,
+        "maximum": 3397483,
+        "median": 3189612.5,
+        "minimum": 3126235
+      },
+      "rustc_ns": {
+        "iqr": 9978026.5,
+        "maximum": 196464992,
+        "median": 185089454.0,
+        "minimum": 176613507
+      },
+      "wrapped_ns": {
+        "iqr": 10448020.0,
+        "maximum": 256723091,
+        "median": 237747540.5,
+        "minimum": 226413709
+      }
+    }
+  },
+  "runs": [
+    {
+      "audit": {
+        "audit_ns": 10110129,
+        "binary_sha256": "f2b631c9dcd76aa4ac56cba304afa262eaef49f97796a4fedd454234e8a90cdf",
+        "cache_hit": true,
+        "entries": [
+          {
+            "adapter": "validate",
+            "certificates": {
+              "bytes:find_first_non_ascii": "5f23873a32826bad4a64ee08f2bfb797919a54668291f24cc11b80f425f20144"
+            },
+            "symbol": "_RNvNtCs1hToCGONXHq_4bstr4utf88validate",
+            "threshold": 256
+          },
+          {
+            "adapter": "ascii",
+            "certificates": {
+              "bytes:find_first_non_ascii": "5f23873a32826bad4a64ee08f2bfb797919a54668291f24cc11b80f425f20144"
+            },
+            "symbol": "_RNvNtCs1hToCGONXHq_4bstr5ascii20first_non_ascii_byte",
+            "threshold": 256
+          }
+        ],
+        "integration": "elf_wrap",
+        "leaves": {
+          "bytes:find_first_non_ascii": {
+            "axioms": [],
+            "offset": 347908,
+            "sha256": "5f23873a32826bad4a64ee08f2bfb797919a54668291f24cc11b80f425f20144"
+          }
+        },
+        "object": "pare_wraps_e4e0a4d2fc692ad33e81f7182d2be9de4d85683874d38572f95b1c2d821e28d3.o",
+        "object_ns": 11485869,
+        "plan_ns": 3281647,
+        "rustc_ns": 179958406,
+        "schema": "pare.audit.v1",
+        "unreached": []
+      },
+      "baseline_sha256": "38007c0030ff3d9fc41a3018a15fa561393823e2210811366cec897d65c9a61d",
+      "cargo_lock": "94a3879cfff80764451d7907e2ec0610e5b7aa794c5072f4da4efa38bcb108ee",
+      "compile": {
+        "baseline_ns": 162144392,
+        "pare_ns": 239492498
+      },
+      "cpu": 0,
+      "discovery_ns": 9567069,
+      "features": "",
+      "flags": "-C opt-level=3 -C target-cpu=native",
+      "model": "Intel(R) Core(TM) i9-14900K",
+      "paired": true,
+      "project": "bstr",
+      "rounds": 20,
+      "rustc": "rustc 1.99.0-nightly (d453bdd8f 2026-08-14)",
+      "signatures": [
+        "define void @_RNvNtCs1hToCGONXHq_4bstr4utf88validate(ptr dead_on_unwind noalias nofree noundef writable writeonly sret([24 x i8]) align 8 captures(none) dereferenceable(24) %_0, ptr noalias nofree noundef nonnull readonly captures(address, read_provenance) %slice.0, i64 noundef range(i64 0, -9223372036854775808) %slice.1) unnamed_addr #1 personality ptr @rust_eh_personality !dbg !10388 !guid !10413 {",
+        "define noundef i64 @_RNvNtCs1hToCGONXHq_4bstr5ascii20first_non_ascii_byte(ptr noalias nofree noundef nonnull readonly captures(address, read_provenance) %slice.0, i64 noundef range(i64 0, -9223372036854775808) %slice.1) unnamed_addr #7 !dbg !10521 !guid !10899 {"
+      ],
+      "tests": {
+        "bench": {
+          "success": 172
+        },
+        "default": {
+          "ignored": 6,
+          "passed": 244
+        }
+      }
+    },
+    {
+      "baseline_sha256": "8c2084622d61c48a6040dbf940c1d8e0e7fa1a64b0b44c91b913d2503e54381d",
+      "cargo_lock": "452b6debb4f1163dc98e2df5ab4ad9b1261c83672d430e3ecd35d38b9a85897f",
+      "compile": {
+        "baseline_ns": 291340918
+      },
+      "cpu": 0,
+      "discovery_ns": 32006782,
+      "features": "",
+      "flags": "-C opt-level=3 -C target-cpu=native",
+      "model": "Intel(R) Core(TM) i9-14900K",
+      "paired": false,
+      "project": "rust-bio",
+      "rounds": 20,
+      "rustc": "rustc 1.99.0-nightly (d453bdd8f 2026-08-14)",
+      "signatures": [
+        "define noundef i64 @_RNvNtNtCsivMkBJhhVr4_3bio9alignment8distance7hamming(ptr noalias nofree noundef nonnull readonly captures(none) %alpha.0, i64 noundef range(i64 0, -9223372036854775808) %alpha.1, ptr noalias nofree noundef nonnull readonly captures(none) %beta.0, i64 noundef range(i64 0, -9223372036854775808) %beta.1) unnamed_addr #2 personality ptr @rust_eh_personality !guid !10300 {",
+        "define noundef range(i64 0, 4294967296) i64 @_RNvNtNtNtCsivMkBJhhVr4_3bio9alignment8distance4simd7hamming(ptr noalias nofree noundef nonnull readonly captures(address, read_provenance) %alpha.0, i64 noundef range(i64 0, -9223372036854775808) %alpha.1, ptr noalias nofree noundef nonnull readonly captures(address, read_provenance) %beta.0, i64 noundef range(i64 0, -9223372036854775808) %beta.1) unnamed_addr #2 !guid !10322 {",
+        "define internal fastcc void @_RINvNtNtCsivMkBJhhVr4_3bio9alphabets3dna7revcompRhRShECsb1OSyTznPS0_7ood_bio(ptr dead_on_unwind noalias nofree noundef nonnull writable writeonly align 8 captures(none) dereferenceable(24) %_0, ptr noalias nofree noundef nonnull readonly captures(address) %text.0, i64 noundef range(i64 0, -9223372036854775808) %text.1) unnamed_addr #1 personality ptr @rust_eh_personality !guid !223 {"
+      ],
+      "tests": {
+        "default": {
+          "ignored": 3,
+          "passed": 691
+        },
+        "generic-simd": {
+          "unavailable": "bytecount Mask::to_int (E0599)"
+        },
+        "runtime-dispatch-simd": {
+          "ignored": 3,
+          "passed": 691
+        }
+      }
+    },
+    {
+      "baseline_sha256": "e560aa6388b31815cac0f0e7bb653bf0e6ed3eb4319d889978095e522e58d1c8",
+      "cargo_lock": "452b6debb4f1163dc98e2df5ab4ad9b1261c83672d430e3ecd35d38b9a85897f",
+      "compile": {
+        "baseline_ns": 280191953
+      },
+      "cpu": 0,
+      "discovery_ns": 25194984,
+      "features": "runtime-dispatch-simd",
+      "flags": "-C opt-level=3 -C target-cpu=native",
+      "model": "Intel(R) Core(TM) i9-14900K",
+      "paired": false,
+      "project": "rust-bio",
+      "rounds": 20,
+      "rustc": "rustc 1.99.0-nightly (d453bdd8f 2026-08-14)",
+      "signatures": [
+        "define noundef i64 @_RNvNtNtCs8bqoiSglXma_3bio9alignment8distance7hamming(ptr noalias nofree noundef nonnull readonly captures(none) %alpha.0, i64 noundef range(i64 0, -9223372036854775808) %alpha.1, ptr noalias nofree noundef nonnull readonly captures(none) %beta.0, i64 noundef range(i64 0, -9223372036854775808) %beta.1) unnamed_addr #0 personality ptr @rust_eh_personality !guid !10300 {",
+        "define noundef range(i64 0, 4294967296) i64 @_RNvNtNtNtCs8bqoiSglXma_3bio9alignment8distance4simd7hamming(ptr noalias nofree noundef nonnull readonly captures(address, read_provenance) %alpha.0, i64 noundef range(i64 0, -9223372036854775808) %alpha.1, ptr noalias nofree noundef nonnull readonly captures(address, read_provenance) %beta.0, i64 noundef range(i64 0, -9223372036854775808) %beta.1) unnamed_addr #0 !guid !10322 {",
+        "define internal fastcc void @_RINvNtNtCs8bqoiSglXma_3bio9alphabets3dna7revcompRhRShECsb1OSyTznPS0_7ood_bio(ptr dead_on_unwind noalias nofree noundef nonnull writable writeonly align 8 captures(none) dereferenceable(24) %_0, ptr noalias nofree noundef nonnull readonly captures(address) %text.0, i64 noundef range(i64 0, -9223372036854775808) %text.1) unnamed_addr #1 personality ptr @rust_eh_personality !guid !223 {"
+      ],
+      "tests": {
+        "default": {
+          "ignored": 3,
+          "passed": 691
+        },
+        "generic-simd": {
+          "unavailable": "bytecount Mask::to_int (E0599)"
+        },
+        "runtime-dispatch-simd": {
+          "ignored": 3,
+          "passed": 691
+        }
+      }
+    },
+    {
+      "baseline_sha256": "48d3f51526e5a1c6e4bcc439765b362ea4090c61bbd319d2a279c7b5d3be1693",
+      "cargo_lock": "e4f6cb600f4cdb427041aeec61aaf9b5919351781a9306ccef6c0932c2827baf",
+      "compile": {
+        "baseline_ns": 377747954
+      },
+      "cpu": 0,
+      "discovery_ns": 7404390,
+      "features": "benchmarks",
+      "flags": "-C opt-level=3 -C target-cpu=native",
+      "model": "Intel(R) Core(TM) i9-14900K",
+      "paired": false,
+      "project": "image-png",
+      "rounds": 20,
+      "rustc": "rustc 1.99.0-nightly (d453bdd8f 2026-08-14)",
+      "signatures": [
+        "define void @_RNvNtCs5o26kDodCUu_3png14benchable_apis8unfilter(i8 noundef range(i8 0, 7) %filter, i8 noundef %tbpp, ptr noalias nofree noundef nonnull readonly captures(none) %previous.0, i64 noundef range(i64 0, -9223372036854775808) %previous.1, ptr noalias nofree noundef nonnull %current.0, i64 noundef range(i64 0, -9223372036854775808) %current.1) unnamed_addr #4 !guid !2446 {",
+        "define internal fastcc void @_RNvNtCs5o26kDodCUu_3png6filter8unfilter(i8 noundef range(i8 0, 5) %0, i8 noundef range(i8 1, 9) %tbpp, ptr noalias nofree noundef nonnull readonly captures(none) %previous.0, i64 noundef range(i64 0, -9223372036854775808) %previous.1, ptr noalias nofree noundef nonnull %current.0, i64 noundef range(i64 0, -9223372036854775808) %current.1) unnamed_addr #12 personality ptr @rust_eh_personality !guid !2676 {"
+      ],
+      "tests": {
+        "benchmarks": {
+          "ignored": 1,
+          "passed": 118
+        },
+        "benchmarks,unstable": {
+          "ignored": 1,
+          "passed": 118
+        },
+        "benchmarks,zlib-rs": {
+          "ignored": 1,
+          "passed": 118
+        },
+        "default": {
+          "ignored": 1,
+          "passed": 118
+        }
+      }
+    },
+    {
+      "baseline_sha256": "3f8ee1db61ee6ab7963c13ee6b304f929e650d22bef98d9b47a17127f55f75d6",
+      "cargo_lock": "e4f6cb600f4cdb427041aeec61aaf9b5919351781a9306ccef6c0932c2827baf",
+      "compile": {
+        "baseline_ns": 396185052
+      },
+      "cpu": 0,
+      "discovery_ns": 8553111,
+      "features": "benchmarks,unstable",
+      "flags": "-C opt-level=3 -C target-cpu=native",
+      "model": "Intel(R) Core(TM) i9-14900K",
+      "paired": false,
+      "project": "image-png",
+      "rounds": 20,
+      "rustc": "rustc 1.99.0-nightly (d453bdd8f 2026-08-14)",
+      "signatures": [
+        "define void @_RNvNtCs12DzCQgjC9Q_3png14benchable_apis8unfilter(i8 noundef range(i8 0, 7) %filter, i8 noundef %tbpp, ptr noalias nofree noundef nonnull readonly captures(none) %previous.0, i64 noundef range(i64 0, -9223372036854775808) %previous.1, ptr noalias nofree noundef nonnull %current.0, i64 noundef range(i64 0, -9223372036854775808) %current.1) unnamed_addr #4 !guid !2446 {",
+        "define internal fastcc void @_RNvNtCs12DzCQgjC9Q_3png6filter8unfilter(i8 noundef range(i8 0, 5) %0, i8 noundef range(i8 1, 9) %tbpp, ptr noalias nofree noundef nonnull readonly captures(none) %previous.0, i64 noundef range(i64 0, -9223372036854775808) %previous.1, ptr noalias nofree noundef nonnull %current.0, i64 noundef range(i64 0, -9223372036854775808) %current.1) unnamed_addr #12 personality ptr @rust_eh_personality !guid !2676 {"
+      ],
+      "tests": {
+        "benchmarks": {
+          "ignored": 1,
+          "passed": 118
+        },
+        "benchmarks,unstable": {
+          "ignored": 1,
+          "passed": 118
+        },
+        "benchmarks,zlib-rs": {
+          "ignored": 1,
+          "passed": 118
+        },
+        "default": {
+          "ignored": 1,
+          "passed": 118
+        }
+      }
+    },
+    {
+      "baseline_sha256": "ffdde52ace1ee8ae2020806181f1c998beaa497a1759654037a9e3da1d3a17dc",
+      "cargo_lock": "e4f6cb600f4cdb427041aeec61aaf9b5919351781a9306ccef6c0932c2827baf",
+      "compile": {
+        "baseline_ns": 357701356
+      },
+      "cpu": 0,
+      "discovery_ns": 8497086,
+      "features": "benchmarks,zlib-rs",
+      "flags": "-C opt-level=3 -C target-cpu=native",
+      "model": "Intel(R) Core(TM) i9-14900K",
+      "paired": false,
+      "project": "image-png",
+      "rounds": 20,
+      "rustc": "rustc 1.99.0-nightly (d453bdd8f 2026-08-14)",
+      "signatures": [
+        "define void @_RNvNtCslI02rw4FGqG_3png14benchable_apis8unfilter(i8 noundef range(i8 0, 7) %filter, i8 noundef %tbpp, ptr noalias nofree noundef nonnull readonly captures(none) %previous.0, i64 noundef range(i64 0, -9223372036854775808) %previous.1, ptr noalias nofree noundef nonnull %current.0, i64 noundef range(i64 0, -9223372036854775808) %current.1) unnamed_addr #4 !guid !2423 {",
+        "define internal fastcc void @_RNvNtCslI02rw4FGqG_3png6filter8unfilter(i8 noundef range(i8 0, 5) %0, i8 noundef range(i8 1, 9) %tbpp, ptr noalias nofree noundef nonnull readonly captures(none) %previous.0, i64 noundef range(i64 0, -9223372036854775808) %previous.1, ptr noalias nofree noundef nonnull %current.0, i64 noundef range(i64 0, -9223372036854775808) %current.1) unnamed_addr #11 personality ptr @rust_eh_personality !guid !2653 {"
+      ],
+      "tests": {
+        "benchmarks": {
+          "ignored": 1,
+          "passed": 118
+        },
+        "benchmarks,unstable": {
+          "ignored": 1,
+          "passed": 118
+        },
+        "benchmarks,zlib-rs": {
+          "ignored": 1,
+          "passed": 118
+        },
+        "default": {
+          "ignored": 1,
+          "passed": 118
+        }
+      }
+    },
+    {
+      "baseline_sha256": "2d058932aecc3189fc181361253bf2fa581452ab52ec75931f518055e682a642",
+      "cargo_lock": "498b72a01e87953ca0670570657b9e156ec3cd83124c75c0a6758d29ad9d819b",
+      "compile": {
+        "baseline_ns": 261239148
+      },
+      "cpu": 0,
+      "discovery_ns": 15652701,
+      "features": "",
+      "flags": "-C opt-level=3 -C target-cpu=native",
+      "model": "Intel(R) Core(TM) i9-14900K",
+      "paired": false,
+      "project": "candle",
+      "rounds": 20,
+      "rustc": "rustc 1.99.0-nightly (d453bdd8f 2026-08-14)",
+      "signatures": [
+        "define void @_RNvNtNtCsenzcvpVe6jn_11candle_core3cpu3avx11vec_dot_f16(ptr nofree noundef readonly captures(none) %a_row, ptr nofree noundef readonly captures(none) %b_row, ptr nofree noundef writeonly captures(none) %c, i64 noundef %k) unnamed_addr #30 !guid !94841 {",
+        "define void @_RNvNtNtCsenzcvpVe6jn_11candle_core3cpu3avx11vec_dot_f32(ptr nofree noundef readonly captures(none) %a_row, ptr nofree noundef readonly captures(none) %b_row, ptr nofree noundef writeonly captures(none) %c, i64 noundef %k) unnamed_addr #30 !guid !94853 {",
+        "define void @_RNvNtNtCsenzcvpVe6jn_11candle_core3cpu3avx12vec_dot_bf16(ptr nofree noundef readonly captures(none) %a_row, ptr nofree noundef readonly captures(none) %b_row, ptr nofree noundef writeonly captures(none) %c, i64 noundef %k) unnamed_addr #31 !guid !94890 {",
+        "define noundef float @_RNvXs2_NtNtCsenzcvpVe6jn_11candle_core9quantized8k_quantsNtB5_9BlockQ8_0NtB5_8GgmlType7vec_dot(i64 noundef %n, ptr noalias nofree noundef nonnull readonly align 2 captures(none) %xs.0, i64 noundef range(i64 0, 271275648142787524) %xs.1, ptr noalias nofree noundef nonnull readonly align 2 captures(none) %ys.0, i64 noundef range(i64 0, 271275648142787524) %ys.1) unnamed_addr #0 personality ptr @rust_eh_personality !guid !107117 {"
+      ],
+      "tests": {
+        "default": {
+          "ignored": 2,
+          "passed": 252
+        }
+      }
+    }
+  ],
+  "upstream_bench": {
+    "audit_ns": 93338191,
+    "binary_sha256": "dc85ea4437c210acab1e069b9acddddfe4d740218e9f60219ada28ded5c5ef71",
+    "cache_hit": false,
+    "entries": [
+      {
+        "adapter": "validate",
+        "certificates": {
+          "bytes:find_first_non_ascii": "5f23873a32826bad4a64ee08f2bfb797919a54668291f24cc11b80f425f20144"
+        },
+        "symbol": "_RNvNtCscStJf4y0u7V_4bstr4utf88validate",
+        "threshold": 256
+      },
+      {
+        "adapter": "ascii",
+        "certificates": {
+          "bytes:find_first_non_ascii": "5f23873a32826bad4a64ee08f2bfb797919a54668291f24cc11b80f425f20144"
+        },
+        "symbol": "_RNvNtCscStJf4y0u7V_4bstr5ascii20first_non_ascii_byte",
+        "threshold": 256
+      }
+    ],
+    "integration": "elf_wrap",
+    "leaves": {
+      "bytes:find_first_non_ascii": {
+        "axioms": [],
+        "offset": 7177048,
+        "sha256": "5f23873a32826bad4a64ee08f2bfb797919a54668291f24cc11b80f425f20144"
+      }
+    },
+    "object": "pare_wraps_667e15fafdcbe9757005bb041355838dfed8b0bcc61eda4cb85e048fc98426b3.o",
+    "object_ns": 28798526,
+    "plan_ns": 3085105,
+    "rustc_ns": 3167725081,
+    "schema": "pare.audit.v1",
+    "unreached": []
+  }
+}
