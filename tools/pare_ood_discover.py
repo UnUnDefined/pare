@@ -70,7 +70,7 @@ def _write(path, value):
     Path(tmp.name).replace(path)
 
 
-def analyze(files, cache_path, timeout_ms):
+def analyze(files, cache_path, timeout_ms, *, census=False):
     if __package__:
         from . import pare_fold_search as search
     else:
@@ -84,13 +84,15 @@ def analyze(files, cache_path, timeout_ms):
     for module in ("pare_fold_search.py", "pare_discover_v2.py", "pare_ir_v2.py"):
         version.append(sha256(Path(__file__).with_name(module).read_bytes()).hexdigest())
     for path in files:
-        report = json.loads(subprocess.check_output([BINARY, path, "--json"]))
+        flags = ["--census"] if census else []
+        report = json.loads(subprocess.check_output([BINARY, path, "--json", *flags]))
         reports.append(report)
         for finding in report["findings"]:
             counts[finding["class"]] += 1
             if "fold_expr" not in finding:
                 continue
-            bits, expr = finding["elem_bits"], finding["fold_expr"]
+            bits = finding["details"].get("state_bits", finding["elem_bits"])
+            expr = finding["fold_expr"]
             key = sha256(json.dumps([version, bits, expr, timeout_ms]).encode()).hexdigest()
             finding["law_id"] = key
             if key in laws:
@@ -99,7 +101,10 @@ def analyze(files, cache_path, timeout_ms):
                 hits += 1
                 laws[key] = cache[key]
                 continue
-            result = search.discover(expr, bits=bits, pre_map=True, timeout_ms=timeout_ms)
+            if expr[0] == "tuple":
+                result = search.discover_tuple(expr[1], bits=bits, timeout_ms=timeout_ms)
+            else:
+                result = search.discover(expr, bits=bits, pre_map=True, timeout_ms=timeout_ms)
             laws[key] = dict(bits=bits, step=expr, **result)
             if not result["evidence"]["timed_out"] and all(
                     q["result"] != "unknown" for q in result["evidence"]["queries"]):
