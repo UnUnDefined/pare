@@ -2,6 +2,7 @@
 """Pare (`cargo pare`) — Proof-Guided Work-Eliminating Compiler for Rust.
 
 Subcommands (mapped 1-to-1 to compiler trust boundaries):
+  discover Infer, test and optionally time optimizations for standalone u32 folds.
   fast     Sub-10ms native Rust proof-carrying compiler fast-path (verified dual-AnTT cert store).
   certs    Build, inspect, or cryptographically verify the dual-AnTT (`axioms: none`) cert store.
   find     Scan Rust source + run Post-LLVM Work-Remaining Oracle (`rustc -O3 --emit=llvm-ir`).
@@ -298,6 +299,11 @@ def cmd_fast(args):
     return res.returncode
 
 
+def cmd_discover(args):
+    import pare_folds
+    return pare_folds.cli(args)
+
+
 def cmd_certs(args):
     import pare_cert_store as pcs
     root = Path(__file__).resolve().parent.parent
@@ -325,6 +331,16 @@ def cmd_certs(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="cargo pare", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_discover = sub.add_parser("discover", help="infer, test and optionally time u32 fold rewrites",
+                                description="Compile and run accepted functions from trusted standalone Rust.")
+    p_discover.add_argument("source", type=Path)
+    p_discover.add_argument("--out", type=Path, required=True, help="fresh output directory")
+    p_discover.add_argument("--timeout-ms", type=int, default=3000, help="Z3 budget per function")
+    p_discover.add_argument("--pin-cpu", type=int, help="logical CPU for tests and timings")
+    p_discover.add_argument("--measure", action="store_true", help="time candidates and select on wins")
+    p_discover.add_argument("--reuse", type=Path, help="trusted measured plan JSON from a previous run")
+    p_discover.set_defaults(func=cmd_discover)
 
     p_fast = sub.add_parser("fast", help="sub-10ms native Rust proof-carrying compiler fast-path")
     p_fast.add_argument("fast_args", nargs=argparse.REMAINDER)
