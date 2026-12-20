@@ -99,7 +99,7 @@ def summary(data, variants):
                 }
             # All implementations use the original loop below 1024 words.
             active = [r for c, r in by_case.items() if not c.startswith("small_")]
-            if len(active) != 10 or len(by_case) != 15:
+            if len(active) != 12 or len(by_case) != 18:
                 raise ValueError("incomplete benchmark matrix")
             mean = stats.geometric_mean(r["ratio"] for r in active)
             worst = min(r["ratio"] for r in active)
@@ -157,8 +157,8 @@ def build_tools():
     return front / "target/release/pare-fold-front", ROOT / "target/release/pare-fast"
 
 
-def check_variants(folder, fn, cases, leaf, measure):
-    (folder / "driver.rs").write_text(gen.harness(fn, cases))
+def check_variants(folder, fn, cases, leaf, measure, steady):
+    (folder / "driver.rs").write_text(gen.harness(fn, cases, steady))
     with tempfile.TemporaryDirectory(prefix="pare-fold-") as td:
         exe = Path(td) / "driver"
         subprocess.run(["rustc", *FLAGS, "driver.rs", "-o", exe], cwd=folder, check=True)
@@ -223,9 +223,10 @@ def process(fn, folder, fast, args, ctx, cached):
     for variant in variants:
         (folder / f"{variant}.rs").write_text(gen.render(fn, laws, variant, leaf))
     if variants:
-        result.update(
-            check_variants(folder, fn, ["native", *variants], leaf, args.measure and not reused)
-        )
+        measure = args.measure and not reused
+        steady = search.steady_input(fn["step"], fn["init"], laws["absorber"]) if measure else None
+        result["steady_input"] = steady
+        result.update(check_variants(folder, fn, ["native", *variants], leaf, measure, steady))
         if reused:
             result.update(
                 selected=entry["selected"], reason="trusted measured plan, rechecked outputs"

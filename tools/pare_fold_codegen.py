@@ -157,9 +157,11 @@ pub fn {fn["name"]}({signature}) -> u32 {{
 """
 
 
-def harness(fn, cases):
+def harness(fn, cases, steady):
+    initial, invariant, item = steady or (0, 0, 0xFFFFFFFF)
     body = [
         "#![allow(unused_variables, dead_code, unused_parens)]",
+        f"const STEADY: (u32,u32,u32) = ({initial},{invariant},{item});",
         (ROOT / "tools/fold_driver.rs").read_text(),
     ]
     choices = []

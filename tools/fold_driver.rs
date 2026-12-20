@@ -1,7 +1,7 @@
 // The caller appends Kernel, CASES, and wrappers using the same three arguments.
 // CASES[0] is the original Rust function. Keep this harness independent of the IR.
 mod fold_check {
-    use super::{CASES, Kernel};
+    use super::{CASES, Kernel, STEADY};
     use std::{fmt::Write as _, hint::black_box, time::Instant};
 
     struct Rng(u64);
@@ -120,18 +120,25 @@ mod fold_check {
 
     fn measure() {
         const SIZES: [&str; 3] = ["small", "medium", "large"];
-        const GROUPS: [&str; 5] = ["high_init", "low_init", "random", "zeros", "steady"];
+        const GROUPS: [&str; 6] = [
+            "high_init",
+            "low_init",
+            "random",
+            "zeros",
+            "steady",
+            "resist",
+        ];
         // Each named case has a fixed length in each phase. No length repeats across phases.
-        const LENS: [[[usize; 5]; 3]; 2] = [
+        const LENS: [[[usize; 6]; 3]; 2] = [
             [
-                [17, 31, 32, 47, 63],
-                [3968, 4095, 4096, 4097, 4221],
-                [64513, 65535, 65536, 65537, 66049],
+                [17, 31, 32, 47, 63, 73],
+                [3968, 4095, 4096, 4097, 4221, 1024],
+                [64513, 65535, 65536, 65537, 66049, 65538],
             ],
             [
-                [23, 41, 64, 77, 97],
-                [3899, 3953, 4160, 4203, 4352],
-                [63691, 64512, 65029, 65981, 67584],
+                [23, 41, 64, 77, 97, 101],
+                [3899, 3953, 4160, 4203, 4352, 1025],
+                [63691, 64512, 65029, 65981, 67584, 66051],
             ],
         ];
         let mut csv = String::from(
@@ -149,6 +156,7 @@ mod fold_check {
                         let low = 1 + (rng.word() & 127);
                         let high = u32::MAX - 1 - (rng.word() & 127);
                         let (init, k) = match *group {
+                            "resist" => (STEADY.0, STEADY.1),
                             "high_init" => (high, low),
                             "low_init" => (low, high),
                             "random" => (rng.word(), rng.word()),
@@ -160,6 +168,7 @@ mod fold_check {
                         for x in xs.iter_mut() {
                             *x = match *group {
                                 "random" => rng.word(),
+                                "resist" => STEADY.2,
                                 "zeros" => 0,
                                 _ => rng.word() & 63,
                             };

@@ -145,3 +145,23 @@ def discover(step, *, timeout_ms=3000) -> dict:
     except _StopSearch:
         pass
     return result
+
+
+def steady_input(step, init, stop):
+    """Find a constant slice that cannot trigger our early exit, for timing only.
+
+    If F(s,x)=s and s differs from the stopping value, every nonempty
+    prefix of [x,x,...] also ends at s. A miss proves nothing about timing.
+    """
+    if stop is None:
+        return None
+    acc, elem, k = z3.BitVecs("acc elem k", 32)
+    solver = z3.SolverFor("QF_BV")
+    solver.set(timeout=200)
+    solver.add(_lower(step, 32) == acc, acc != _lower(stop, 32))
+    if type(init) is int:
+        solver.add(acc == init)
+    if solver.check() != z3.sat:
+        return None
+    model = solver.model()
+    return [model.eval(v, model_completion=True).as_long() for v in (acc, k, elem)]

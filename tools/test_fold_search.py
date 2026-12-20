@@ -107,6 +107,13 @@ class DiscoveryTests(unittest.TestCase):
                 result = self.solve(step)
                 self.assertEqual((result["absorber"], result["merge"]), (absorber, merge))
 
+    def test_nonabsorbing_timing_input(self):
+        state, floor, charge = search.steady_input(BALANCE, "start", "k")
+        self.assertNotEqual(state, floor)
+        self.assertEqual(max(state - charge, floor), state)
+        self.assertIsNone(search.steady_input(("min", "acc", "elem"), 0, 0))
+        self.assertIsNone(search.steady_input(WRAPPING, "seed", None))
+
     def test_invalid_inputs(self):
         for step in (
             True,

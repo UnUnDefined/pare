@@ -32,7 +32,7 @@ class PolicyTests(unittest.TestCase):
         rows = ["phase,case,variant,pair,native_ns,candidate_ns,native_reps,candidate_reps"]
         for phase in ("train", "holdout"):
             for size in ("small", "medium", "large"):
-                for group in range(5):
+                for group in range(6):
                     for pair in range(1, 11):
                         # Same total time with twice as many calls. Tiny cases lose 10 ns.
                         cand = 400 if phase == "holdout" and size == "small" else 100
