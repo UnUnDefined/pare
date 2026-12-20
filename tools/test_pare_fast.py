@@ -2,7 +2,7 @@
 """End-to-end verification, 10-family execution (Rust 2024!), trap & tamper tests for `pare-fast`.
 
 Proves:
-  1. Sub-10ms true OS end-to-end compile wall-clock across all 41 dual-AnTT (`axioms: none`) certs.
+  1. Sub-10ms true OS end-to-end compile wall-clock across all 43 dual-AnTT (`axioms: none`) certs.
   2. 6/6 hits on `pare_work_elim`, 6/6 hits on `synthesis`, and 32/32 hits across ALL 10 families
      on `examples/pare_showcase/src/lib.rs` (zero misses, `< 10 ms` OS wall-clock!).
   3. Built-in LLVM Work-Remaining Gate keeps `sum_sq`/`sum_cube`/`affine_sum` zero-overhead native
@@ -42,7 +42,7 @@ def test_verify_all() -> None:
     t0 = time.perf_counter()
     res = subprocess.run([str(PARE_FAST), "--verify-all"], capture_output=True, text=True, check=True)
     ms = (time.perf_counter() - t0) * 1000.0
-    assert "verified ALL 41 dual-AnTT" in res.stdout, res.stdout
+    assert "verified ALL 43 dual-AnTT" in res.stdout, res.stdout
     assert ms < 50.0, f"--verify-all took {ms:.2f} ms"
     print(f"  [PASS] --verify-all    : {res.stdout.strip()} (OS wall {ms:.3f} ms)")
 
@@ -427,15 +427,89 @@ def test_negative_tamper_controls() -> None:
         print("  [PASS] negative ctrl 3 : truncated machine-code bytes rejected fail-closed")
 
 
+def test_byte_dispatch() -> None:
+    """Check three distinct keys, both width options, fallback and fail-closed emission."""
+    with tempfile.TemporaryDirectory(prefix="pare_bytes_") as td:
+        work = Path(td)
+        src = work / "cases.rs"
+        src.write_text("""
+pub fn first(a:u8, s:&[u8], b:u8, c:u8) -> usize {
+    s.iter().position(|x| c == *x || *x == a || *x == b).unwrap_or(s.len())
+}
+pub fn repeated(s:&[u8], a:u8, b:u8, c:u8) -> usize {
+    s.iter().position(|&x| x == a || x == b || x == a).unwrap_or(s.len())
+}
+pub fn shadow(s:&[u8], a:u8, b:u8, c:u8) -> usize {
+    s.iter().position(|&a| a == a || a == b || a == c).unwrap_or(s.len())
+}
+pub fn offsets(s:&[u8], a:u8, b:u8, out:&mut [u32]) -> usize {
+    assert!(out.len() >= s.len());
+    let mut n = 0usize;
+    for i in 0..s.len() {
+        let x = s[i];
+        if x == a || x == b { out[n] = i as u32; n += 1; }
+    }
+    n
+}
+""")
+        key = "stage1:index_delim2_u32"
+        records = CERTS_TSV.read_text().splitlines()
+        old = work / "old.tsv"
+        old.write_text("\n".join(r for r in records if not r.startswith(key + "_wide\t")) + "\n")
+        for mode in ("auto", "32", "64", "legacy"):
+            args = ["--certs", old] if mode == "legacy" else ["--index-width", mode]
+            subprocess.run([PARE_FAST, src, "--out", work, *args], capture_output=True, check=True)
+            lock = json.loads((work / "pare.lock.json").read_text())
+            got = {k["function"]: k for k in lock["kernels"]}
+            assert set(got) == {"first", "offsets"}, got
+            assert got["first"]["canonical_ir"] == "bytes:find_first_delim3"
+            assert got["offsets"]["canonical_ir"] == key + ("_wide" if mode == "64" else "")
+            assert ("large_input" in got["offsets"]) == (mode == "auto")
+            if mode == "auto":
+                assert got["offsets"]["large_input"]["canonical_ir"] == key + "_wide"
+                assert got["offsets"]["large_input"]["min_len"] == 16384
+            (work / "check.rs").write_text("""
+mod first;
+mod offsets;
+fn main() {
+    for n in (0..=257).chain([16383, 16384, 16385, 32767, 32768, 65537]) {
+        let data: Vec<u8> = (0..n).map(|i| (i * 37) as u8).collect();
+        for (a,b,c) in [(128, 254, 9), (1, 1, 1), (0, 9, 0)] {
+            let gold = data.iter().position(|x| [a,b,c].contains(x)).unwrap_or(n);
+            assert_eq!(first::first(a, &data, b, c), gold);
+            let mut out = vec![u32::MAX; n+1];
+            let count = offsets::offsets(&data, a, b, &mut out);
+            let want: Vec<_> = data.iter().enumerate()
+                .filter_map(|(i,&x)| (x==a || x==b).then_some(i as u32)).collect();
+            assert_eq!(&out[..count], &want);
+            assert!(out[count..].iter().all(|&x| x == u32::MAX));
+        }
+    }
+}
+""")
+            for cpu in (["native", "x86-64"] if mode == "auto" else ["native"]):
+                subprocess.run(["rustc", "--edition=2024", "-O", "-C", f"target-cpu={cpu}",
+                                "check.rs", "-o", "check"], cwd=work, check=True)
+                subprocess.run([work / "check"], check=True)
+        bad = work / "bad.tsv"
+        bad.write_text("\n".join(r + "ff" if r.startswith(key + "_wide\t") else r for r in records))
+        for args in (["--certs", bad], ["--index-width", "128"]):
+            output = work / "rejected"
+            res = subprocess.run([PARE_FAST, src, "--out", output, *args], capture_output=True)
+            assert res.returncode != 0 and not output.exists()
+        print("  [PASS] three-key search, width selection, fallback, tampered wide record")
+
+
 def main() -> None:
-    print("Running hardened 41-cert v1.1 pare-fast verification (Rust 2024, 10 families, 14 traps, 3 tampers)...")
+    print("Running hardened 43-cert v1.1 pare-fast verification (Rust 2024, 10 families, 14 traps, 3 tampers)...")
     ensure_built()
     test_verify_all()
+    test_byte_dispatch()
     test_sub10ms_and_hits()
     test_negative_misclassification_traps()
     test_compile_and_execute_all_families_ed2024()
     test_negative_tamper_controls()
-    print("ALL 41-cert pare-fast tests passed!")
+    print("ALL 43-cert pare-fast tests passed!")
 
 
 if __name__ == "__main__":

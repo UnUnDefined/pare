@@ -6,7 +6,24 @@ I tested the v1.1 indexer with v1.0's 10 million generated rows, 152 distinct st
 
 In `benchmarks/official_v1_1_leap/main.rs`, line 150 groups stations by a six-bit hash without comparing names. Its 36 station names map to 28 buckets. Nairobi, Lisbon and London all map to bucket 28. Line 160 returns a global row count, total, minimum and maximum. Those values can be correct while station-level results are lost. The [challenge description](https://github.com/gunnarmorling/1brc) requires each station's minimum, mean and maximum. A projection from the simplified test cannot establish the time needed for the full task.
 
-## Medians from 12 measured calls per implementation
+## Current twelve-way comparison
+
+The benchmark retains all six original methods. The [24-round results](twelve-way.tsv) include two direct comparisons of the previous 32-byte indexer against automatic width selection. With the original parser, `pare_batch` took 189.07 ms and `auto_batch` took 178.17 ms. With the new parser, `fast_pare32_batch` took 63.31 ms and `fast_pare_batch` took 57.73 ms. Streaming `memchr` with the new parser took 88.36 ms.
+
+Five methods share [the same station table and temperature parser](fast.rs). They consume the original generator's rows without precomputing station identities. The fast table stores the first 16 bytes in a 128-bit key. For names shorter than 16 bytes the key includes the semicolon and zeroes the rest. Longer names and collisions require full slice equality. The table doubles at half occupancy.
+
+The parser decodes the last four bytes before LF together and checks the sign after the semicolon. It assumes valid temperatures with one or two integer digits and one fractional digit. The four fast batched variants process at most 32 KiB at a time and stop each chunk at a complete row. They allocate their scratch space per call and use the same report renderer as the streaming variant.
+
+| Compare | What the comparison measures |
+|---|---|
+| `fast_pare_batch` and `fast_native_batch` | Pare versus native Rust for the same indexing source |
+| `fast_pare_batch` and `fast_memchr_batch` | Indexing via Pare versus collecting positions from memchr2_iter |
+| `fast_pare_batch` and `fast_memchr_stream` | Pare versus the library consuming matches directly |
+| `fast_pare_batch` and `pare_batch` | Manual changes to the parser, table and chunk size with the same Pare kernel |
+
+Each method gets one warmup followed by 24 measured calls. An order-balanced schedule puts each method in every slot twice and balances immediately preceding methods within rounds. Every call must match the generator's independent station records and complete rendered report. The final output must also match [the archived report](stations-output.txt). Additional checks outside timing cover all 1,999 temperatures, negative zero, shared prefixes, UTF-8, names of lengths 1–100, chunk boundaries and table growth to 2,500 distinct keys.
+
+## Archived six-way comparison, 12 measured calls per implementation
 
 | Implementation | Time | Time divided by Pare batch |
 |---|---:|---:|
@@ -23,7 +40,7 @@ This is a single-threaded in-memory test on CPU 14 of a shared i9-14900K WSL hos
 
 ## Reproduction
 
-Use x86-64 Linux with AVX2 and BMI1, Python 3, and the Rust nightly used by the crate comparison. Run from the repository root. Set BENCH_CPU to an allowed logical CPU. The original check used CPU 14.
+Use x86-64 Linux with AVX2 and BMI1, Python 3, and the Rust nightly used by the crate comparison. Run from the repository root. Set BENCH_CPU to an allowed logical CPU. Both measurements used CPU 14.
 
 ```sh
 cargo build --release --locked --bin pare-fast

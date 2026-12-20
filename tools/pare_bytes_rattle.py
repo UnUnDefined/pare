@@ -26,7 +26,8 @@ DELIM, ASCII, COUNT = KINDS = (
     "find_first_non_ascii",
     "count_byte",
 )
-KEYS = {DELIM: ("rdx", "rcx", "r8", "r9"), ASCII: (), COUNT: ("rdx",)}
+THREE = "find_first_delim3"
+KEYS = {THREE: ("rdx", "rcx", "r8"), DELIM: ("rdx", "rcx", "r8", "r9"), ASCII: (), COUNT: ("rdx",)}
 PARTS = ("i", "(i + 32)", "(i + 64)", "(i + 96)")
 
 
@@ -46,6 +47,15 @@ def instructions(kind):
             ops.append(f"vpcmpeq size8 {v} 8 {mem}")
         else:
             ops.append(f"vmov {v} {mem}")
+    if kind == THREE:
+        for v in range(4):
+            ops += [
+                f"vpcmpeq size8 4 {v} (vreg 8)",
+                f"vpcmpeq size8 5 {v} (vreg 9)",
+                f"vpcmpeq size8 {v} {v} (vreg 10)",
+                "vor size8 4 4 (vreg 5)",
+                f"vor size8 {v} 4 (vreg {v})",
+            ]
     if kind == DELIM:
         for v in range(4):
             # Keep four result vectors. Temporaries 4..6 hold the other comparisons.
@@ -120,6 +130,8 @@ def instructions(kind):
 
 
 def parameters(kind):
+    if kind == THREE:
+        return ("d0", "d1", "d2")
     return (
         ("d0", "d1", "d2", "d3") if kind == DELIM else ("k",) if kind == COUNT else ()
     )
@@ -132,7 +144,7 @@ def expand(template, **subs):
 def scanner(kind):
     keys = parameters(kind)
     args = " ".join(("src", *keys))
-    args_t = "(src : List ℕ)" + (" (d0 d1 d2 d3 : ℕ)" if keys else "")
+    args_t = "(src : List ℕ)" + (f" ({' '.join(keys)} : ℕ)" if keys else "")
     if keys:
         condition = (
             "((eqb (at j) d0 || eqb (at j) d1) || (eqb (at j) d2 || eqb (at j) d3))"
@@ -144,19 +156,22 @@ def scanner(kind):
             f"combine _ _ _ _ (combine _ _ _ _ {a} {b})\n"
             f"                       (combine _ _ _ _ {c} {d})"
         )
+        if kind == THREE:
+            condition = "((eqb (at j) d0 || eqb (at j) d1) || eqb (at j) d2)"
+            view = f"combine _ _ _ _ (combine _ _ _ _ {a} {b}) {c}"
         splat = """record Splat (s : Registers) : Type 0 where
 """ + "\n".join(
             f"      k{j} : (l : ℕ) → l < 32 → lane size8 l (s.vector {8 + j}) ≡ d{j}"
-            for j in range(4)
+            for j in range(len(keys))
         )
-        keep = "record { " + "; ".join(f"k{j} = key.k{j}" for j in range(4)) + " }"
+        keep = "record { " + "; ".join(f"k{j} = key.k{j}" for j in range(len(keys))) + " }"
         cut = """let load : (k : ℕ) → k + 32 ≤ length src → (j : ℕ) → j < 32
             → lane size8 j (joined size8 32 λ l. c 0 (k + l)) ≡ at (k + j) =
           λ k n j h. rw (lane-joined size8 j 32 _ h, p.source) (omega (valid (k + j) omega)) in"""
         init = (
             "record { "
             + ";\n                  ".join(
-                f"k{j} = λ l bound. simp (lane-joined) omega" for j in range(4)
+                f"k{j} = λ l bound. simp (lane-joined) omega" for j in range(len(keys))
             )
             + " }"
         )
@@ -726,7 +741,10 @@ def mutations(kind):
         yield "popcnt", "advance", {"popcnt r8 (reg r8)": "tzcnt r8 (reg r8)"}
         yield "tail", "tail", {"setcc equal r11": "setcc not_equal r11"}
     else:
-        if kind == DELIM:
+        if kind == THREE:
+            yield "delimiter", "implements", {"vmovd 10 r8": "vmovd 10 rcx"}
+            yield "tail", "singles", {"cmp_low size8 r10 (reg r8)": "cmp_low size8 r10 (reg rcx)"}
+        elif kind == DELIM:
             yield "delimiter", "implements", {"vmovd 11 r9": "vmovd 11 r8"}
             yield (
                 "tail",

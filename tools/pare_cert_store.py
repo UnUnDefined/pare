@@ -66,6 +66,7 @@ def _extract_bytes_certs(bytes_dir: Path) -> list[dict]:
     meta = json.loads(vpath.read_text(encoding="utf-8"))
     elf = bpath.read_bytes()
     abi_by_sym = {
+        "find_first_delim3": ("bytes:find_first_delim3", "src: *const u8, len: usize, d0: u8, d1: u8, d2: u8 -> usize"),
         "find_first_delim4": ("bytes:find_first_delim4", "src: *const u8, len: usize, d0: u8, d1: u8, d2: u8, d3: u8 -> usize"),
         "find_first_non_ascii": ("bytes:find_first_non_ascii", "src: *const u8, len: usize -> usize"),
         "count_byte": ("bytes:count_byte", "src: *const u8, len: usize, needle: u8 -> usize"),
@@ -181,6 +182,7 @@ def build_cert_store(out_dir: Path | None = None) -> dict:
         # Wave 2 Stage-1 multi-hit bitmask indexers (simdjson / 1BRC / CSV)
         ("stage1:index_delim4_u32", "stage1", "src: *const u8, len: usize, d0: u8, d1: u8, d2: u8, d3: u8, out: *mut u32 -> usize", verify_root / "stage1/index_delim4_u32", "pare_index_delim4_u32"),
         ("stage1:index_delim2_u32", "stage1", "src: *const u8, len: usize, d0: u8, d1: u8, out: *mut u32 -> usize", verify_root / "stage1/index_delim2_u32", "pare_index_delim2_u32"),
+        ("stage1:index_delim2_u32_wide", "stage1", "src: *const u8, len: usize, d0: u8, d1: u8, out: *mut u32 -> usize", verify_root / "stage1/index_delim2_u32_wide", "pare_index_delim2_u32_wide"),
         # Wave 2 AVX2 vpshufb LUT, 4-byte histogram, & ASCII uppercase
         ("lut:count_bytes4", "lut", "src: *const u8, len: usize, c0: u8, c1: u8, c2: u8, c3: u8, out: *mut usize", verify_root / "lut/count_bytes4", "pare_count_dna4"),
         ("lut:ascii_to_upper", "lut", "dst: *mut u8, len: usize", verify_root / "lut/ascii_to_upper", "pare_ascii_to_upper"),
@@ -201,6 +203,9 @@ def build_cert_store(out_dir: Path | None = None) -> dict:
     for entry in _extract_bytes_certs(verify_root / "bytes"):
         certs_by_key[entry["cert_key"]] = entry
 
+    for entry in _extract_bytes_certs(verify_root / "bytes3"):
+        certs_by_key[entry["cert_key"]] = entry
+
     # Harvest map certificates
     for bundle, pref in (
         (ROOT / "target/pare-work-elim-final", "rattle_pare4"),
@@ -209,6 +214,11 @@ def build_cert_store(out_dir: Path | None = None) -> dict:
         for entry in _extract_map_certs(bundle, pref):
             certs_by_key.setdefault(entry["cert_key"], entry)
 
+    return write_store(out_dir, certs_by_key)
+
+
+def write_store(out_dir: Path, certs_by_key: dict[str, dict]) -> dict:
+    out_dir.mkdir(parents=True, exist_ok=True)
     ordered = [certs_by_key[k] for k in sorted(certs_by_key)]
     store = {
         "schema_version": "pare.certs.v1",

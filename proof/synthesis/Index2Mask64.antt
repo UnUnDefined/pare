@@ -1,0 +1,19 @@
+-- Concatenate the low and high 32-lane movemasks without overlap or overflow.
+split32 : (n : ℕ) (f : ℕ → Bool)
+    → with_bits (32 + n) f ≡ with_bits 32 f + 2 ^ 32 * with_bits n (λ j. f (32 + j))
+unfolding with_bits
+split32 zero f = omega
+split32 (suc n) f =
+    let index : 32 + suc n ≡ suc (32 + n) = omega in
+    rw (index, split32 n f, pow-add 2 32 n,
+        mul_assoc (2 ^ 32) (2 ^ n) (cond (f (32 + n)) 1 0)) omega
+
+pub start : (f : ℕ → Bool) (base v w : ℕ)
+    → View v (window f base) → View w (window f (base + 32))
+    → (bits v + (bits w * 2 ^ 32) % 2 ^ 64) % 2 ^ 64 ≡ residual f base 0
+start f base v w low high =
+    let left = with_bits-cong 32 (signs v) (rest f base 0) λ j h. low j h ∙ grind_qf in
+    let right = with_bits-cong 32 (signs w) (λ j. rest f base 0 (32 + j))
+                  λ j h. high j h ∙ grind_qf in
+    let paired = split32 32 (rest f base 0) in
+    omega (left, right, paired, with_bits-lt 32 (signs v), with_bits-lt 32 (signs w))

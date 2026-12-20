@@ -39,11 +39,11 @@ def timed(*args):
 def lift():
     store = json.loads(Path("certs/pare_certs.json").read_text())
     certs = {c["cert_key"]: c for c in store["certificates"]}
-    assert store["axioms"] == [] and len(certs) == store["count"] == 41
+    assert store["axioms"] == [] and len(certs) == store["count"] == 43
     assert all(c["axioms"] == [] for c in certs.values())
     verify = output(PARE, "--verify-all")
     print(verify)
-    assert "ALL 41 " in verify
+    assert "ALL 43 " in verify
     source = B / "kernels.rs"
     elapsed = timed(PARE, source, "--out", GEN)
     lock = json.loads((GEN / "pare.lock.json").read_text())

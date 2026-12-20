@@ -6,19 +6,22 @@ For example, [this two-pass function](benchmarks/official_tsvc/kernels.rs) calle
 
 ## Benchmarks
 
-Pare collected **3,413,614 delimiter positions in 4.92 ms**. The same optimization made a smaller difference when the application also parsed temperatures and computed statistics for each station.
+Pare indexed **3,413,614 delimiters in 3.41 ms**, **3.97×** as fast as `memchr2_iter`. On 10 million weather rows, Pare finished the full station report in **57.73 ms**, **1.53×** as fast as streaming `memchr` using the same optimized parser and table.
 
-| Workload | Comparison | Comparison time | Pare time | Speedup |
-|---|---|---:|---:|---:|
-| Collect semicolon and newline positions, 32 MiB | `memchr2_iter` | 14.59 ms | **4.92 ms** | **2.96×** |
-| Aggregate 10 million weather rows, 152 stations | Same batched Rust source | 265.89 ms | **166.92 ms** | **1.59×** |
-| Aggregate the same rows | Streaming `memchr` | 183.37 ms | **166.92 ms** | **1.10×** |
-| Deserialize 421,235 JSON lines, 32 MiB | Streaming `memchr` + `serde_json` | 30.82 ms | 30.67 ms | 1.00× |
-| Find the first delimiter, 4 MiB | `memchr3` | **68.61 µs** | 73.74 µs | 0.93× |
+| Workload | Rust¹ | Library² | Pare | vs library |
+|---|---:|---:|---:|---:|
+| [All offsets · 32 MiB](benchmarks/byte_search) | 26.16 ms | 13.50 ms | **3.41 ms** | **3.97×** |
+| [Weather · 10M rows](benchmarks/weather_check) | 163.02 ms | 88.36 ms | **57.73 ms** | **1.53×** |
+| [JSON · 421,235 rows](benchmarks/real_crates_shootout/JSON_LINES.md) | 17.50 ms | 9.97 ms | 9.75 ms | 1.02× |
+| [First match · 4 MiB](benchmarks/byte_search) | 743.10 µs | **62.14 µs** | 63.16 µs | 0.98× |
 
-Times are single-threaded medians on an Intel Core i9-14900K under WSL, using generated data in memory. Speedup divides the comparison time by Pare's time before rounding. Values below 1 favor the comparison. The two weather rows use the same Pare run. Batching was a manual choice.
+¹ Rust compiles the same indexing or search loop with native CPU optimizations. ² Library uses `memchr` 2.8.4, streaming matches directly in the two applications. The last two comparisons show no clear Pare advantage.
 
-The [crate benchmark](benchmarks/real_crates_shootout/initial_results.md) checks every offset and uses [15 rounds](benchmarks/real_crates_shootout/initial/results.tsv). The [weather check](benchmarks/weather_check/README.md) compares each station's statistics and the rendered output with independent reference data over [12 rounds](benchmarks/weather_check/samples.tsv). These timings exclude compilation, proof replay and file I/O.
+**What changed in the compiler?** Pare now combines two 32-byte match masks for large buffers. That alone cut indexing from 4.39 to 3.41 ms and weather aggregation from 63.31 to 57.73 ms with the faster application code held fixed. Three-key searches can skip a redundant fourth comparison.
+
+**What changed by hand?** The weather table and temperature parser were redesigned. The JSON reader uses a schema-specific parser with `serde_json` fallback. It took 9.75 ms versus 28.11 ms for the same Pare indexer with `serde_json` on every line. Only one row needed the fallback. These application changes are outside Pare's automatic optimizations and proofs.
+
+Single-threaded medians on an i9-14900K under WSL, CPU 14, generated inputs in memory. Ratios use unrounded times. [Two](benchmarks/byte_search/samples-1.csv) [20-round runs](benchmarks/byte_search/samples-2.csv) are pooled for byte operations. [Weather](benchmarks/weather_check/twelve-way.tsv) and [JSON](benchmarks/real_crates_shootout/json-lines.csv) each use 24 rounds. Timings exclude compilation, proof replay and file I/O. [Earlier library comparisons](benchmarks/real_crates_shootout/initial_results.md) remain available.
 
 ### Automatic loop discovery
 
@@ -34,7 +37,7 @@ Ranges span the medians of five runs with 30 rounds each. The balance example wa
 
 ## Try Pare
 
-Run these commands in the repository root on x86-64 Linux with recent Rust and Cargo. The cached path uses the [bundled store](certs/pare_certs.json) of 41 routines. It needs no solver or separate Rattle installation.
+Run these commands in the repository root on x86-64 Linux with recent Rust and Cargo. The cached path uses the [bundled store](certs/pare_certs.json) of 43 routines. It needs no solver or separate Rattle installation.
 
 ```sh
 cargo build --locked --release --bin pare-fast --bin cargo-pare

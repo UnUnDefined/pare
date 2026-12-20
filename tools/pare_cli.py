@@ -76,8 +76,9 @@ def _detect_extended_patterns(src_text: str) -> list[dict]:
             if ".position(" in body or (">=" in body and "return " in body):
                 found.append({"function": name, "family": "early_exit_search:find_first_ge"})
         elif ret == "usize" and "&[u8]" in clean_p:
-            if clean_p.count(":u8") == 4:
-                found.append({"function": name, "family": "bytes:find_first_delim4"})
+            nkeys = clean_p.count(":u8")
+            if nkeys in (3, 4) and ".position(" in body:
+                found.append({"function": name, "family": f"bytes:find_first_delim{nkeys}"})
             elif "128" in body or "0x80" in body or "is_ascii" in body:
                 found.append({"function": name, "family": "bytes:find_first_non_ascii"})
             elif ".count()" in body or "+= 1" in body:

@@ -100,7 +100,7 @@ def instructions(kind, width=32):
             ops += [
                 f"vpmovmsk size8 {bit} 1",
                 f"shl {bit} 32",
-                f"or {mask} (reg {bit})",
+                f"add {mask} (reg {bit})" if n == 2 else f"or {mask} (reg {bit})",
             ]
         else:
             ops.append(f"test {mask} {mask}")
@@ -151,12 +151,12 @@ def assemble(out, kind, width=32):
     return code
 
 
-def rust(kind, code):
+def rust(kind, code, *, symbol=None):
     n = arity(kind)
     params = ", ".join(f"d{i}: u8" for i in range(n))
     args = ", ".join(f"keys[{i}]" for i in range(n))
     cond = " || ".join(f"b == d{i}" for i in range(n))
-    symbol = "pare_" + kind
+    symbol = symbol or "pare_" + kind
     module = f"""core::arch::global_asm!(r#"
 .text
 .p2align 6
@@ -292,18 +292,18 @@ fn main() {
 """
 
 
-def build(out, kind, width=32):
+def build(out, kind, width=32, *, symbol=None):
     from test_pare_stage1_rattle import differential_rust
 
     code = assemble(out, kind, width)
     tests = differential_rust(kind)
-    module, harness = rust(kind, code)
+    module, harness = rust(kind, code, symbol=symbol)
     (out / "indexer.rs").write_text(module)
     (out / "bench.rs").write_text('include!("indexer.rs");\n' + harness + BENCH + tests)
     subprocess.run(
         ["rustc", *shared.RUST_FLAGS, "bench.rs", "-o", "bench"], cwd=out, check=True
     )
-    symbol = "pare_" + kind
+    symbol = symbol or "pare_" + kind
     found = kernel.extract((out / "bench").read_bytes(), symbol.encode(), len(code))
     if found.code != code:
         raise ValueError(f"post-link mismatch for {symbol}")
@@ -661,7 +661,7 @@ bridge {args} size space valid words{small} = (encoding,
 """
 
 
-def certify(out, kind, found):
+def certify(out, kind, found, *, specialize=None, symbol=None):
     src = out / "src"
     modules = {
         name: (proof.ROOT / f"proof/synthesis/{name}.antt").read_text()
@@ -672,6 +672,8 @@ def certify(out, kind, found):
         Linked=shared.linked_module(found.code),
         Bridge=bridge(kind, found.code),
     )
+    if specialize is not None:
+        specialize(modules)
     for name, source in modules.items():
         (src / f"{name}.antt").write_text(source)
     (src / "Lib.antt").write_text(
@@ -709,7 +711,7 @@ def certify(out, kind, found):
         raise AssertionError(f"dual replay failed for {kind}")
     digest = scanners.digest
     return {
-        "symbol": "pare_" + kind,
+        "symbol": symbol or "pare_" + kind,
         "size": len(found.code),
         "elf_offset": found.offset,
         "symbol_sha256": digest(found.code),
@@ -725,7 +727,7 @@ def certify(out, kind, found):
     }
 
 
-def prove_algebra(out, kind):
+def prove_algebra(out, kind, *, width=32):
     """Replayable QF_BV checks, independent of the constructive AnTT proof."""
     out.mkdir()
     results = {}
@@ -764,7 +766,13 @@ def prove_algebra(out, kind):
         scalar.append(z3.If(hit, bv(1, 1), bv(0, 1)))
     prove("movemask", z3.Concat(*reversed(packed)) == z3.Concat(*reversed(scalar)))
 
-    m = z3.ZeroExt(32, z3.BitVec("mask", 32))
+    if width == 64 and kind == "index_delim2_u32":
+        low, high = z3.BitVecs("low high", 32)
+        combined = z3.ZeroExt(32, low) + (z3.ZeroExt(32, high) << 32)
+        prove("pair_masks", combined == z3.Concat(high, low))
+    elif width != 32:
+        raise ValueError("unsupported mask width")
+    m = z3.ZeroExt(64 - width, z3.BitVec("mask", width))
     t = tzcnt(m)
     bit = bv(1) << t
     rest = m & (m - 1)
@@ -773,7 +781,7 @@ def prove_algebra(out, kind):
         z3.Implies(
             m != 0,
             z3.And(
-                z3.ULT(t, 32),
+                z3.ULT(t, width),
                 (m & bit) == bit,
                 (m & (bit - 1)) == 0,
             ),
@@ -800,7 +808,7 @@ def prove_algebra(out, kind):
                 m != 0,
                 z3.ULE(base, n),
                 z3.ULE(n, 1 << 32),
-                z3.ULE(base + 32, n),
+                z3.ULE(base + width, n),
                 z3.ULE(count, index),
             ),
             z3.And(

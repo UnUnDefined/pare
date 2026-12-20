@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-STORE = Path("../../certs/pare_certs")
+STORE = Path(__file__).resolve().parents[2] / "certs/pare_certs"
 SOURCE = Path("src/kernels.rs")
 OUT = Path("target/emitted")
 EXPECTED = {
@@ -35,7 +35,7 @@ def digest(path):
 def store():
     manifest = json.loads(STORE.with_suffix(".json").read_bytes())
     records = manifest["certificates"]
-    require(manifest["axioms"] == [] and manifest["count"] == len(records) == 41, "store")
+    require(manifest["axioms"] == [] and manifest["count"] == len(records) == 43, "store")
     fields = ("cert_key", "family", "symbol", "abi_sig", "bytes_len", "bytes_sha256",
               "bridge_sha256", "antt_sha256", "antt_core_sha256", "bytes_hex")
     require(sorted(STORE.with_suffix(".tsv").read_text().splitlines()) ==
@@ -47,10 +47,34 @@ def store():
     return {c["cert_key"]: c for c in records}
 
 
+def check_linked(directory, source, name, key, binary, *, paired=False):
+    """Check the source, generated module, and every leaf in a selected wrapper."""
+    import kernel
+    records = store()
+    lock = json.loads((directory / "pare.lock.json").read_text())
+    require(lock["source_sha256"] == digest(source), "source digest")
+    row, = (r for r in lock["kernels"] if r["function"] == name)
+    require(row["gate"] == "promoted_rattle", name)
+    require(row["emitted_sha256"] == digest(directory / f"{name}.rs"), "wrapper digest")
+    require(("large_input" in row) == paired, f"{name} dispatch policy")
+    items = [(row, key)]
+    if paired:
+        require(row["large_input"]["min_len"] == 16384, "dispatch threshold")
+        items.append((row["large_input"], "stage1:index_delim2_u32_wide"))
+    for item, wanted in items:
+        cert = records[wanted]
+        require(item["canonical_ir"] == wanted and item["axioms"] == [], wanted)
+        require(item["bytes"] == cert["bytes_len"], "size")
+        for field in ("symbol", "bytes_sha256", "bridge_sha256"):
+            require(item[field] == cert[field], f"{name} {field}")
+        leaf = kernel.extract(binary, (cert["symbol"]+"__"+name).encode(), cert["bytes_len"])
+        require(leaf.code == bytes.fromhex(cert["bytes_hex"]), f"linked {wanted}")
+
+
 def main():
     require(os.sched_getaffinity(0) == {int(os.environ["BENCH_CPU"])}, "CPU affinity")
     records = store()
-    require(len(records) == 41, "distinct certificates")
+    require(len(records) == 43, "distinct certificates")
     linked = sys.argv[1:] == ["--linked"]
     if linked:
         binary = Path("target/release/real-crates-shootout").read_bytes()
@@ -88,7 +112,9 @@ def main():
         if linked:
             require(binary.count(bytes.fromhex(c["bytes_hex"])) == 1, f"linked {name}")
     if linked:
-        print("All 8 exact certificate byte sequences are present in the release executable.")
+        sys.path.insert(0, "../../tools")
+        check_linked(OUT, SOURCE, "pare_index_delim2", EXPECTED["pare_index_delim2"], binary, paired=True)
+        print("All 9 exact certificate byte sequences are present in the release executable.")
     else:
         print(f"Pare-Fast internal (ms) first {internal[0]/1000:.3f}, "
               f"median {median(internal)/1000:.3f}, linked run {internal[-1]/1000:.3f}. "

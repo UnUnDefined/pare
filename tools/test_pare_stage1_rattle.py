@@ -189,10 +189,10 @@ def differential_rust(kind):
     return DIFFERENTIAL.replace("@N@", str(n)).replace("@KEYS@", keys)
 
 
-def differential(out, kind, *, save=True):
+def differential(out, kind, *, save=True, cpu=0):
     """Exercise the exact linked symbol in a child process, including page faults."""
     raw = subprocess.check_output(
-        ["taskset", "-c", "0", "./bench", "--test"], cwd=out, text=True, timeout=180
+        ["taskset", "-c", str(cpu), "./bench", "--test"], cwd=out, text=True, timeout=180
     )
     if save:
         (out / "differential.log").write_text(raw)
@@ -231,7 +231,7 @@ def mutations(kind):
     yield "tail", "tail", tail, tail.replace("rcx", "rdx")
 
 
-def controls(out, kind, found):
+def controls(out, kind, found, *, width=32, symbol=None):
     """Check original proof terms against each changed program, never executing it.
 
     scanners.reject drops the encoding proof for Code mutations. It requires
@@ -240,12 +240,18 @@ def controls(out, kind, found):
     """
     import pare_stage1_rattle as stage1
 
-    ops = stage1.instructions(kind)
+    ops = stage1.instructions(kind, width)
     if shared.code_module(ops) != (out / "src/Code.antt").read_text():
         raise AssertionError(f"the checked instructions for {kind} changed")
 
     results = []
-    for name, target, before, after in mutations(kind):
+    cases = list(mutations(kind))
+    if width == 64:
+        cases.extend([
+            ("upper-mask", "blocks", "vpmovmsk size8 r9 1", "vpmovmsk size8 r9 0"),
+            ("shift", "blocks", "shl r9 32", "shl r9 31"),
+        ])
+    for name, target, before, after in cases:
         if ops.count(before) != 1 or before == after:
             raise AssertionError(f"bad mutation site for {name}: {before}")
         altered = ops.copy()
@@ -256,7 +262,7 @@ def controls(out, kind, found):
     # Flip a bit *inside the linked symbol*, then reread the symbol via kernel.py.
     elf = bytearray((out / "bench").read_bytes())
     elf[found.offset + len(found.code) - 1] ^= 1
-    symbol = ("pare_" + kind).encode()
+    symbol = (symbol or "pare_" + kind).encode()
     changed = kernel.extract(bytes(elf), symbol, len(found.code)).code
     if changed != found.code[:-1] + bytes([found.code[-1] ^ 1]):
         raise AssertionError(f"unexpected linked mutation for {kind}")

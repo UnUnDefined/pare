@@ -1341,7 +1341,7 @@ fn try_lift_search_ge(f: &RustFn) -> Option<MatchPlan> {
     None
 }
 
-/// 6. Exact `u8` AVX2 Byte Scanner lifters (`find_first_delim4`, `find_first_non_ascii`, `count_byte`)
+/// 6. Exact `u8` AVX2 Byte Scanner lifters (`find_first_delim3`, `find_first_delim4`, `find_first_non_ascii`, `count_byte`)
 fn try_lift_bytes(f: &RustFn) -> Option<MatchPlan> {
     if f.ret_ty != "usize" {
         return None;
@@ -1354,13 +1354,13 @@ fn try_lift_bytes(f: &RustFn) -> Option<MatchPlan> {
     let s = &src_p.name;
     let body_c = strip_ws(&f.body);
 
-    // 6a. `find_first_delim4(src: &[u8], d0: u8, d1: u8, d2: u8, d3: u8) -> usize`
-    if u8_ps.len() == 4 {
+    // 6a. First of three or four delimiters. Every key must appear exactly once.
+    if matches!(u8_ps.len(), 3 | 4) {
         let mut expected: Vec<String> = u8_ps.iter().map(|p| p.name.clone()).collect();
         expected.sort();
         let check_delim_pred = |pred: &str, lhs_var: &str| -> bool {
             let parts: Vec<&str> = pred.split("||").collect();
-            if parts.len() != 4 {
+            if parts.len() != expected.len() || expected.iter().any(|key| key == lhs_var) {
                 return false;
             }
             let mut got = Vec::new();
@@ -1383,10 +1383,10 @@ fn try_lift_bytes(f: &RustFn) -> Option<MatchPlan> {
                 let var = param_part.trim_start_matches('&');
                 if check_delim_pred(pred, var) {
                     return Some(MatchPlan {
-                        cert_key: "bytes:find_first_delim4".into(),
+                        cert_key: format!("bytes:find_first_delim{}", u8_ps.len()),
                         call_args: format!(
-                            "{s}.as_ptr(), {s}.len(), {}, {}, {}, {}",
-                            u8_ps[0].name, u8_ps[1].name, u8_ps[2].name, u8_ps[3].name
+                            "{s}.as_ptr(), {s}.len(), {}",
+                            u8_ps.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
                         ),
                         pre_assert: None,
                         req_avx2: true,
@@ -1858,6 +1858,9 @@ fn try_lift_stage1(f: &RustFn) -> Option<MatchPlan> {
         }
         _ => return None,
     };
+    if u8_ps.iter().any(|p| p.name == b_tok) {
+        return None; // A local byte binding must not shadow a delimiter.
+    }
     let ic = strip_ws(if_stmt);
     let after_if = ic.strip_prefix("if")?;
     let (cond, then_blk) = after_if.split_once('{')?;
@@ -1899,7 +1902,7 @@ fn try_lift_stage1(f: &RustFn) -> Option<MatchPlan> {
         )
     } else {
         (
-            "stage1:index_delim2_u32",
+            INDEX2,
             format!("{s}.as_ptr(), {s}.len(), {}, {}, {o}.as_mut_ptr()", u8_ps[0].name, u8_ps[1].name),
         )
     };
@@ -2253,7 +2256,12 @@ fn classify_fn(f: &RustFn) -> Option<MatchPlan> {
 // =============================================================================
 // Emit Ready-to-Compile Verified Rust Module (32B-aligned naked tail-jmp leaf!)
 // =============================================================================
-fn emit_verified_module(f: &RustFn, plan: &MatchPlan, cert: &Cert, raw_bytes: &[u8]) -> String {
+const INDEX2: &str = "stage1:index_delim2_u32";
+const WIDE_INDEX2: &str = "stage1:index_delim2_u32_wide";
+// Small inputs can pay more for a scalar remainder than they save by pairing masks.
+const WIDE_MIN_LEN: usize = 16 * 1024;
+
+fn emit_leaf(f: &RustFn, cert: &Cert, raw_bytes: &[u8], entry_fn: &str) -> String {
     let mut hex_parts = String::with_capacity(raw_bytes.len() * 6);
     for (idx, b) in raw_bytes.iter().enumerate() {
         use std::fmt::Write;
@@ -2262,51 +2270,14 @@ fn emit_verified_module(f: &RustFn, plan: &MatchPlan, cert: &Cert, raw_bytes: &[
         }
         let _ = write!(&mut hex_parts, "0x{b:02x}");
     }
-    let entry_fn = format!("__pare_entry_{}", f.name);
     let asm_sym = format!("{}__{}", cert.symbol, f.name);
-    let sig_params: String = f
-        .params
-        .iter()
-        .map(|p| format!("{}: {}", p.name, p.ty.replace("&mut[", "&mut [").replace("&[", "&[")))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let ret_clause = if f.ret_ty.is_empty() {
-        String::new()
-    } else {
-        format!(" -> {}", f.ret_ty)
-    };
     let (abi_args, abi_ret) = match cert.abi_sig.split_once("->") {
         Some((a, r)) => (a.trim(), format!(" -> {}", r.trim())),
         None => (cert.abi_sig.as_str(), String::new()),
     };
 
-    let cfg_guard = if cert.family == "fp" {
-        "#[cfg(all(target_arch = \"x86_64\", target_os = \"linux\", target_feature = \"avx2\", target_feature = \"fma\"))]"
-    } else if cert.family == "stage1" {
-        "#[cfg(all(target_arch = \"x86_64\", target_os = \"linux\", target_feature = \"avx2\", target_feature = \"bmi1\"))]"
-    } else if plan.req_avx2 {
-        "#[cfg(all(target_arch = \"x86_64\", target_os = \"linux\", target_feature = \"avx2\"))]"
-    } else {
-        "#[cfg(all(target_arch = \"x86_64\", target_os = \"linux\"))]"
-    };
-    let pre = match &plan.pre_assert {
-        Some(a) => format!("{a}\n    "),
-        None => String::new(),
-    };
-    let call_body = if plan.returns_val {
-        format!("{pre}{cfg_guard}\n    unsafe {{ return {entry_fn}({}); }}", plan.call_args)
-    } else {
-        format!("{pre}{cfg_guard}\n    unsafe {{ {entry_fn}({}); return; }}", plan.call_args)
-    };
-
     format!(
-        "//! Generated by `pare-fast` (Dual-AnTT verified, axioms: none)\n\
-         //! Canonical IR: `{key}`\n\
-         //! Symbol: `{sym}` ({len} bytes, SHA-256: `{bsha}`)\n\
-         //! Bridge theorem: `{bridge}`\n\
-         //! Checkers: antt=`{antt}` | antt-core=`{core}`\n\n\
-         #![allow(dead_code, unused_variables, unreachable_code)]\n\n\
-         #[cfg(all(target_arch = \"x86_64\", target_os = \"linux\"))]\n\
+        "#[cfg(all(target_arch = \"x86_64\", target_os = \"linux\"))]\n\
          core::arch::global_asm!(\n\
              \"    .section .text.{asm_sym},\\\"ax\\\",@progbits\",\n\
              \"    .p2align 5\",\n\
@@ -2324,7 +2295,70 @@ fn emit_verified_module(f: &RustFn, plan: &MatchPlan, cert: &Cert, raw_bytes: &[
                  \".byte {hex_parts}\",\n\
                  \".size {asm_sym}, . - {asm_sym}\",\n\
              );\n\
-         }}\n\n\
+         }}\n\n"
+    )
+}
+
+fn emit_verified_module(
+    f: &RustFn,
+    plan: &MatchPlan,
+    cert: &Cert,
+    raw_bytes: &[u8],
+    wide: Option<(&Cert, &[u8])>,
+) -> String {
+    let entry_fn = format!("__pare_entry_{}", f.name);
+    let sig_params: String = f
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, p.ty.replace("&mut[", "&mut [").replace("&[", "&[")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ret_clause = if f.ret_ty.is_empty() {
+        String::new()
+    } else {
+        format!(" -> {}", f.ret_ty)
+    };
+    let cfg_guard = if cert.family == "fp" {
+        "#[cfg(all(target_arch = \"x86_64\", target_os = \"linux\", target_feature = \"avx2\", target_feature = \"fma\"))]"
+    } else if cert.family == "stage1" || cert.cert_key == "bytes:find_first_delim3" {
+        "#[cfg(all(target_arch = \"x86_64\", target_os = \"linux\", target_feature = \"avx2\", target_feature = \"bmi1\"))]"
+    } else if plan.req_avx2 {
+        "#[cfg(all(target_arch = \"x86_64\", target_os = \"linux\", target_feature = \"avx2\"))]"
+    } else {
+        "#[cfg(all(target_arch = \"x86_64\", target_os = \"linux\"))]"
+    };
+    let pre = match &plan.pre_assert {
+        Some(a) => format!("{a}\n    "),
+        None => String::new(),
+    };
+    let mut leaves = emit_leaf(f, cert, raw_bytes, &entry_fn);
+    let call_body = if let Some((wide_cert, code)) = wide {
+        // Both versions implement exactly the same byte-indexing contract.
+        let src = &f.params.iter().find(|p| p.ty == "&[u8]").unwrap().name;
+        let wide_fn = format!("{entry_fn}_wide");
+        leaves.push_str(&format!(
+            "// Large inputs: {} ({} bytes, SHA-256: {})\n// Bridge theorem: {}\n",
+            wide_cert.cert_key, wide_cert.bytes_len, wide_cert.bytes_sha256, wide_cert.bridge_sha256
+        ));
+        leaves.push_str(&emit_leaf(f, wide_cert, code, &wide_fn));
+        format!(
+            "{pre}{cfg_guard}\n    unsafe {{\n        if {src}.len() >= {WIDE_MIN_LEN} {{ return {wide_fn}({args}); }}\n        return {entry_fn}({args});\n    }}",
+            args = plan.call_args
+        )
+    } else if plan.returns_val {
+        format!("{pre}{cfg_guard}\n    unsafe {{ return {entry_fn}({}); }}", plan.call_args)
+    } else {
+        format!("{pre}{cfg_guard}\n    unsafe {{ {entry_fn}({}); return; }}", plan.call_args)
+    };
+
+    format!(
+        "//! Generated by `pare-fast` (Dual-AnTT verified, axioms: none)\n\
+         //! Canonical IR: `{key}`\n\
+         //! Symbol: `{sym}` ({len} bytes, SHA-256: `{bsha}`)\n\
+         //! Bridge theorem: `{bridge}`\n\
+         //! Checkers: antt=`{antt}` | antt-core=`{core}`\n\n\
+         #![allow(dead_code, unused_variables, unreachable_code)]\n\n\
+         {leaves}\
          #[inline(never)]\n\
          pub fn {name}({sig_params}){ret_clause} {{\n\
              {call_body}\n\
@@ -2333,7 +2367,6 @@ fn emit_verified_module(f: &RustFn, plan: &MatchPlan, cert: &Cert, raw_bytes: &[
          }}\n",
         key = cert.cert_key,
         sym = cert.symbol,
-        asm_sym = asm_sym,
         len = cert.bytes_len,
         bsha = cert.bytes_sha256,
         bridge = cert.bridge_sha256,
@@ -2392,7 +2425,7 @@ fn main() -> ExitCode {
 
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        eprintln!("Usage: pare-fast <source.rs> [--out <dir>] [--certs <pare_certs.tsv>] [--verify-all] [--force-rattle] [--mint] [--json]");
+        eprintln!("Usage: pare-fast <source.rs> [--out <dir>] [--certs <pare_certs.tsv>] [--verify-all] [--force-rattle] [--index-width auto|32|64] [--mint] [--json]");
         return ExitCode::from(2);
     }
 
@@ -2402,6 +2435,7 @@ fn main() -> ExitCode {
     let mut as_json = false;
     let mut verify_all = false;
     let mut force_rattle = false;
+    let mut index_width = "auto";
     let mut mint_misses = false;
 
     let mut idx = 0;
@@ -2417,6 +2451,16 @@ fn main() -> ExitCode {
             }
             "--json" => as_json = true,
             "--verify-all" => verify_all = true,
+            "--index-width" => {
+                idx += 1;
+                match args.get(idx).map(String::as_str) {
+                    Some(value @ ("auto" | "32" | "64")) => index_width = value,
+                    _ => {
+                        eprintln!("pare-fast: --index-width expects auto, 32 or 64");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--force-rattle" => force_rattle = true,
             "--mint" => mint_misses = true,
             other => {
@@ -2491,9 +2535,12 @@ fn main() -> ExitCode {
     // Phase 1: Lift structurally, verify cryptographic integrity of every matched certificate in memory.
     // Fail-closed: if ANY certificate fails SHA-256 verification, zero files are written!
     for f in &fns {
-        let Some(plan) = classify_fn(f) else {
+        let Some(mut plan) = classify_fn(f) else {
             continue;
         };
+        if plan.cert_key == INDEX2 && index_width == "64" {
+            plan.cert_key = WIDE_INDEX2.into();
+        }
         if let Some(cert) = certs.get(&plan.cert_key) {
             let raw = match verify_cert_integrity(cert) {
                 Ok(b) => b,
@@ -2502,16 +2549,35 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
+            let mut extra = String::new();
+            let mut wide = None;
+            // An older store with no wide routine still works in automatic mode.
+            if index_width == "auto" && plan.cert_key == INDEX2 {
+                if let Some(other) = certs.get(WIDE_INDEX2) {
+                    let bytes = match verify_cert_integrity(other) {
+                        Ok(b) if other.abi_sig == cert.abi_sig && other.family == "stage1" => b,
+                        _ => {
+                            eprintln!("pare-fast: certificate audit failure for {WIDE_INDEX2}");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    extra = format!(
+                        r#","large_input":{{"min_len":{WIDE_MIN_LEN},"canonical_ir":"{}","symbol":"{}","bytes":{},"bytes_sha256":"{}","bridge_sha256":"{}","axioms":[]}}"#,
+                        other.cert_key, other.symbol, other.bytes_len, other.bytes_sha256, other.bridge_sha256
+                    );
+                    wide = Some((other, bytes));
+                }
+            }
             let (emitted_code, gate_str) = if !force_rattle && is_llvm_already_folded(&cert.cert_key) {
                 (emit_native_passthrough(f, cert), "kept_native_llvm_o1")
             } else {
-                (emit_verified_module(f, &plan, cert, &raw), "promoted_rattle")
+                (emit_verified_module(f, &plan, cert, &raw, wide.as_ref().map(|(c, b)| (*c, b.as_slice()))), "promoted_rattle")
             };
             let emitted_sha = sha256_hex(emitted_code.as_bytes());
             pending_files.push((format!("{}.rs", f.name), emitted_code));
             hits += 1;
             lock_entries.push(format!(
-                "    {{\"function\":\"{}\",\"canonical_ir\":\"{}\",\"family\":\"{}\",\"symbol\":\"{}\",\"gate\":\"{}\",\"bytes\":{},\"bytes_sha256\":\"{}\",\"bridge_sha256\":\"{}\",\"emitted_sha256\":\"{}\",\"axioms\":[]}}",
+                "    {{\"function\":\"{}\",\"canonical_ir\":\"{}\",\"family\":\"{}\",\"symbol\":\"{}\",\"gate\":\"{}\",\"bytes\":{},\"bytes_sha256\":\"{}\",\"bridge_sha256\":\"{}\",\"emitted_sha256\":\"{}\",\"axioms\":[]{extra}}}",
                 f.name, cert.cert_key, cert.family, cert.symbol, gate_str, cert.bytes_len, cert.bytes_sha256, cert.bridge_sha256, emitted_sha
             ));
         } else {
