@@ -5,7 +5,7 @@
 //!   1. Parse ordinary safe Rust `pub fn` loops (~0.1 ms)
 //!   2. Exact structural AST lifting + alpha-normalization + Z3-proved rewrite rules (~0.15 ms)
 //!      (Zero substring heuristics: every family parses full statements & full expressions and
-//!       rejects any unrecognized or semantically different construct fail-closed!)
+//!      rejects any unrecognized or semantically different construct fail-closed!)
 //!   3. Look up canonical IR key in dual-AnTT (`axioms: none`) pre-verified certificate store (~0.05 ms)
 //!   4. Re-verify SHA-256 of raw x86-64 machine bytes against certificate digest (fail-closed!)
 //!   5. Emit standalone Rust module with 32B-aligned `#[unsafe(naked)]` STV_HIDDEN Rattle leaves
@@ -36,11 +36,11 @@ const SHA256_K: [u32; 64] = [
 
 fn sha256_hex(data: &[u8]) -> String {
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let bit_len = (data.len() as u64) * 8;
-    let mut msg = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
     msg.extend_from_slice(data);
     msg.push(0x80);
     while (msg.len() % 64) != 56 {
@@ -49,20 +49,32 @@ fn sha256_hex(data: &[u8]) -> String {
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut w = [0u32; 64];
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         for i in 0..16 {
-            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -93,7 +105,7 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err("odd hex length".into());
     }
     let bytes = hex.as_bytes();
@@ -161,11 +173,19 @@ fn load_certs(tsv: &str) -> Result<HashMap<String, Cert>, String> {
 fn verify_cert_integrity(cert: &Cert) -> Result<Vec<u8>, String> {
     let raw = decode_hex(&cert.bytes_hex)?;
     if raw.len() != cert.bytes_len {
-        return Err(format!("cert {} length mismatch ({} != {})", cert.cert_key, raw.len(), cert.bytes_len));
+        return Err(format!(
+            "cert {} length mismatch ({} != {})",
+            cert.cert_key,
+            raw.len(),
+            cert.bytes_len
+        ));
     }
     let got = sha256_hex(&raw);
     if got != cert.bytes_sha256 {
-        return Err(format!("TAMPERED cert {}! expected {}, got {}", cert.cert_key, cert.bytes_sha256, got));
+        return Err(format!(
+            "TAMPERED cert {}! expected {}, got {}",
+            cert.cert_key, cert.bytes_sha256, got
+        ));
     }
     Ok(raw)
 }
@@ -254,7 +274,9 @@ fn parse_rust_fns(raw_src: &str) -> Vec<RustFn> {
         let Some(rparen) = rparen else { break };
         let param_str = &rest[lparen + 1..rparen];
         let after_params = &rest[rparen + 1..];
-        let Some(lbrace) = after_params.find('{') else { break };
+        let Some(lbrace) = after_params.find('{') else {
+            break;
+        };
         let ret_part = after_params[..lbrace].trim();
         let ret_ty = if let Some(r) = ret_part.strip_prefix("->") {
             r.trim().to_string()
@@ -412,8 +434,15 @@ fn strip_ws(s: &str) -> String {
 }
 
 fn parse_u32_lit(s: &str) -> Option<u32> {
-    let clean = s.trim().trim_end_matches("u32").trim_end_matches("usize").replace('_', "");
-    if let Some(h) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+    let clean = s
+        .trim()
+        .trim_end_matches("u32")
+        .trim_end_matches("usize")
+        .replace('_', "");
+    if let Some(h) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
         u32::from_str_radix(h, 16).ok()
     } else {
         clean.parse::<u32>().ok()
@@ -422,7 +451,10 @@ fn parse_u32_lit(s: &str) -> Option<u32> {
 
 fn parse_u8_lit(s: &str) -> Option<u8> {
     let clean = s.trim().trim_end_matches("u8").replace('_', "");
-    if let Some(h) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+    if let Some(h) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
         u8::from_str_radix(h, 16).ok()
     } else {
         clean.parse::<u8>().ok()
@@ -479,7 +511,10 @@ impl Expr {
 }
 
 fn is_comm(op: &str) -> bool {
-    matches!(op, "add" | "mul" | "and" | "or" | "xor" | "min" | "max" | "sat_add")
+    matches!(
+        op,
+        "add" | "mul" | "and" | "or" | "xor" | "min" | "max" | "sat_add"
+    )
 }
 
 fn canonicalize(e: Expr) -> Expr {
@@ -500,7 +535,9 @@ fn canonicalize(e: Expr) -> Expr {
 /// Z3-proved rewrite rules matching `pare_superopt.py`, applied to fixed point in < 0.05 ms!
 fn simplify_once(e: Expr) -> Expr {
     let e = match e {
-        Expr::Bin(op, a, b) => Expr::Bin(op, Box::new(simplify_once(*a)), Box::new(simplify_once(*b))),
+        Expr::Bin(op, a, b) => {
+            Expr::Bin(op, Box::new(simplify_once(*a)), Box::new(simplify_once(*b)))
+        }
         other => other,
     };
     let e = canonicalize(e);
@@ -508,25 +545,47 @@ fn simplify_once(e: Expr) -> Expr {
         // 1. Stock reconciliation: min(a, b) + sat_sub(a, b) == a  (and commuted)
         Expr::Bin(op, x, y) if op == "add" => {
             if let (Expr::Bin(op1, a1, b1), Expr::Bin(op2, a2, b2)) = (x.as_ref(), y.as_ref()) {
-                if op1 == "min" && op2 == "sat_sub" && ((a1 == a2 && b1 == b2) || (a1 == b2 && b1 == a2)) {
+                if op1 == "min"
+                    && op2 == "sat_sub"
+                    && ((a1 == a2 && b1 == b2) || (a1 == b2 && b1 == a2))
+                {
                     return (**a2).clone();
                 }
-                if op2 == "min" && op1 == "sat_sub" && ((a1 == a2 && b1 == b2) || (a1 == b2 && b1 == a2)) {
+                if op2 == "min"
+                    && op1 == "sat_sub"
+                    && ((a1 == a2 && b1 == b2) || (a1 == b2 && b1 == a2))
+                {
                     return (**a1).clone();
                 }
                 // Distributive factoring: mul(a, k) + mul(b, k) => mul(k, add(a, b))
                 if op1 == "mul" && op2 == "mul" {
                     if b1 == b2 {
-                        return canonicalize(Expr::bin("mul", (**b1).clone(), Expr::bin("add", (**a1).clone(), (**a2).clone())));
+                        return canonicalize(Expr::bin(
+                            "mul",
+                            (**b1).clone(),
+                            Expr::bin("add", (**a1).clone(), (**a2).clone()),
+                        ));
                     }
                     if a1 == a2 {
-                        return canonicalize(Expr::bin("mul", (**a1).clone(), Expr::bin("add", (**b1).clone(), (**b2).clone())));
+                        return canonicalize(Expr::bin(
+                            "mul",
+                            (**a1).clone(),
+                            Expr::bin("add", (**b1).clone(), (**b2).clone()),
+                        ));
                     }
                     if a1 == b2 {
-                        return canonicalize(Expr::bin("mul", (**a1).clone(), Expr::bin("add", (**b1).clone(), (**a2).clone())));
+                        return canonicalize(Expr::bin(
+                            "mul",
+                            (**a1).clone(),
+                            Expr::bin("add", (**b1).clone(), (**a2).clone()),
+                        ));
                     }
                     if b1 == a2 {
-                        return canonicalize(Expr::bin("mul", (**b1).clone(), Expr::bin("add", (**a1).clone(), (**a2).clone())));
+                        return canonicalize(Expr::bin(
+                            "mul",
+                            (**b1).clone(),
+                            Expr::bin("add", (**a1).clone(), (**a2).clone()),
+                        ));
                     }
                 }
             }
@@ -606,7 +665,11 @@ fn simplify_once(e: Expr) -> Expr {
                         (b2.as_ref(), a2.as_ref(), b1.as_ref(), a1.as_ref()),
                     ] {
                         if is_not(v, z) {
-                            return canonicalize(Expr::bin("xor", u.clone(), Expr::bin("and", z.clone(), Expr::bin("xor", u.clone(), w.clone()))));
+                            return canonicalize(Expr::bin(
+                                "xor",
+                                u.clone(),
+                                Expr::bin("and", z.clone(), Expr::bin("xor", u.clone(), w.clone())),
+                            ));
                         }
                     }
                 }
@@ -636,7 +699,11 @@ struct ExprParser<'a> {
 }
 
 impl<'a> ExprParser<'a> {
-    fn parse_full(text: &'a str, env: &'a HashMap<String, Expr>, expected_idx: Option<&'a str>) -> Option<Expr> {
+    fn parse_full(
+        text: &'a str,
+        env: &'a HashMap<String, Expr>,
+        expected_idx: Option<&'a str>,
+    ) -> Option<Expr> {
         let mut p = ExprParser {
             s: text.as_bytes(),
             i: 0,
@@ -779,13 +846,19 @@ impl<'a> ExprParser<'a> {
     fn parse_ident(&mut self) -> Option<String> {
         self.skip_ws();
         let start = self.i;
-        while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_') {
+        while self.i < self.s.len()
+            && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_')
+        {
             self.i += 1;
         }
         if self.i == start {
             None
         } else {
-            Some(std::str::from_utf8(&self.s[start..self.i]).ok()?.to_string())
+            Some(
+                std::str::from_utf8(&self.s[start..self.i])
+                    .ok()?
+                    .to_string(),
+            )
         }
     }
     fn parse_primary(&mut self) -> Option<Expr> {
@@ -801,7 +874,9 @@ impl<'a> ExprParser<'a> {
             }
             c if c.is_ascii_digit() => {
                 let start = self.i;
-                while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_') {
+                while self.i < self.s.len()
+                    && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_')
+                {
                     self.i += 1;
                 }
                 let raw = std::str::from_utf8(&self.s[start..self.i]).ok()?;
@@ -862,7 +937,10 @@ fn parse_indexed_loop_var(header: &str, allowed_bounds: &[String]) -> Option<Str
 
 /// Parse a single-slice `for` loop (`for &x in src`, `for x in src.iter()`, `for i in 0..src.len()`).
 /// Returns `(elem_var_if_iter, idx_var_if_indexed)`.
-fn parse_slice_read_loop(header: &str, slice_name: &str) -> Option<(Option<String>, Option<String>)> {
+fn parse_slice_read_loop(
+    header: &str,
+    slice_name: &str,
+) -> Option<(Option<String>, Option<String>)> {
     let rest = header.strip_prefix("for ")?;
     let (pat, iter) = rest.split_once(" in ")?;
     let pat = pat.trim();
@@ -931,7 +1009,10 @@ fn try_lift_map(f: &RustFn) -> Option<MatchPlan> {
 
     let mut dst_deref_var: Option<String> = None;
     let mut idx_var: Option<String> = None;
-    let bounds = vec![format!("{}.len()", dst_param.name), format!("{}.len()", src_param.name)];
+    let bounds = vec![
+        format!("{}.len()", dst_param.name),
+        format!("{}.len()", src_param.name),
+    ];
 
     if let Some(iv) = parse_indexed_loop_var(header, &bounds) {
         if header.starts_with("while ") && while_idx_var.as_deref() != Some(iv.as_str()) {
@@ -940,7 +1021,8 @@ fn try_lift_map(f: &RustFn) -> Option<MatchPlan> {
         env.insert(format!("{}[]", dst_param.name), Expr::Var("dst".into()));
         env.insert(format!("{}[]", src_param.name), Expr::Var("src".into()));
         idx_var = Some(iv);
-    } else if let Some(after_for) = header.strip_prefix("for ") {
+    } else {
+        let after_for = header.strip_prefix("for ")?;
         let (pat, iter_expr) = after_for.split_once(" in ")?;
         let pat = pat.trim();
         if !(pat.starts_with('(') && pat.ends_with(')')) {
@@ -948,15 +1030,30 @@ fn try_lift_map(f: &RustFn) -> Option<MatchPlan> {
         }
         let vars: Vec<String> = pat[1..pat.len() - 1]
             .split(',')
-            .map(|v| v.trim().trim_start_matches('&').trim().trim_start_matches("mut ").trim().to_string())
+            .map(|v| {
+                v.trim()
+                    .trim_start_matches('&')
+                    .trim()
+                    .trim_start_matches("mut ")
+                    .trim()
+                    .to_string()
+            })
             .collect();
         if vars.len() != 2 {
             return None;
         }
         let ic = strip_ws(iter_expr);
         let d_first = ic == format!("{}.iter_mut().zip({})", dst_param.name, src_param.name)
-            || ic == format!("{}.iter_mut().zip({}.iter())", dst_param.name, src_param.name);
-        let s_first = ic == format!("{}.iter().zip({}.iter_mut())", src_param.name, dst_param.name);
+            || ic
+                == format!(
+                    "{}.iter_mut().zip({}.iter())",
+                    dst_param.name, src_param.name
+                );
+        let s_first = ic
+            == format!(
+                "{}.iter().zip({}.iter_mut())",
+                src_param.name, dst_param.name
+            );
         if d_first {
             env.insert(vars[0].clone(), Expr::Var("dst".into()));
             env.insert(vars[1].clone(), Expr::Var("src".into()));
@@ -968,8 +1065,6 @@ fn try_lift_map(f: &RustFn) -> Option<MatchPlan> {
         } else {
             return None;
         }
-    } else {
-        return None;
     }
 
     let body_items = split_top_items(loop_body)?;
@@ -1014,7 +1109,10 @@ fn try_lift_map(f: &RustFn) -> Option<MatchPlan> {
             d = dst_param.name,
             s = src_param.name
         ),
-        pre_assert: Some(format!("assert_eq!({}.len(), {}.len());", dst_param.name, src_param.name)),
+        pre_assert: Some(format!(
+            "assert_eq!({}.len(), {}.len());",
+            dst_param.name, src_param.name
+        )),
         req_avx2: true,
         returns_val: false,
     })
@@ -1031,7 +1129,9 @@ fn try_lift_prefix_sum(f: &RustFn) -> Option<MatchPlan> {
     if items.len() != 2 {
         return None;
     }
-    let TopItem::Stmt(init_st) = &items[0] else { return None };
+    let TopItem::Stmt(init_st) = &items[0] else {
+        return None;
+    };
     let rest = init_st.strip_prefix("let mut ")?;
     let (acc_var, init_val) = rest.split_once('=')?;
     let acc_var = acc_var.trim();
@@ -1039,7 +1139,9 @@ fn try_lift_prefix_sum(f: &RustFn) -> Option<MatchPlan> {
         return None;
     }
 
-    let TopItem::Loop { header, body } = &items[1] else { return None };
+    let TopItem::Loop { header, body } = &items[1] else {
+        return None;
+    };
     let after_for = header.strip_prefix("for ")?;
     let (pat, iter) = after_for.split_once(" in ")?;
     let iter_c = strip_ws(iter);
@@ -1101,7 +1203,9 @@ fn try_lift_fib_mod32(f: &RustFn) -> Option<MatchPlan> {
 
     let (a_var, b_var, loop_idx) = if items.len() == 3 {
         // `let (mut a, mut b) = (0u32, 1u32);`
-        let TopItem::Stmt(s0) = &items[0] else { return None };
+        let TopItem::Stmt(s0) = &items[0] else {
+            return None;
+        };
         let rest = s0.strip_prefix("let ")?;
         let (lhs, rhs) = rest.split_once('=')?;
         let lc = lhs.trim();
@@ -1122,7 +1226,9 @@ fn try_lift_fib_mod32(f: &RustFn) -> Option<MatchPlan> {
         (av, bv, 1usize)
     } else {
         // `let mut a = 0u32; let mut b = 1u32;`
-        let (TopItem::Stmt(s0), TopItem::Stmt(s1)) = (&items[0], &items[1]) else { return None };
+        let (TopItem::Stmt(s0), TopItem::Stmt(s1)) = (&items[0], &items[1]) else {
+            return None;
+        };
         let (av, v0) = s0.strip_prefix("let mut ")?.split_once('=')?;
         let (bv, v1) = s1.strip_prefix("let mut ")?.split_once('=')?;
         if parse_u32_lit(v0) != Some(0) || parse_u32_lit(v1) != Some(1) {
@@ -1131,8 +1237,12 @@ fn try_lift_fib_mod32(f: &RustFn) -> Option<MatchPlan> {
         (av.trim().to_string(), bv.trim().to_string(), 2usize)
     };
 
-    let TopItem::Loop { header, body } = &items[loop_idx] else { return None };
-    let TopItem::Stmt(ret_st) = &items[loop_idx + 1] else { return None };
+    let TopItem::Loop { header, body } = &items[loop_idx] else {
+        return None;
+    };
+    let TopItem::Stmt(ret_st) = &items[loop_idx + 1] else {
+        return None;
+    };
     if ret_st.trim() != a_var {
         return None;
     }
@@ -1150,7 +1260,9 @@ fn try_lift_fib_mod32(f: &RustFn) -> Option<MatchPlan> {
 
     let b_items = split_top_items(body)?;
     if b_items.len() == 3 {
-        let (TopItem::Stmt(s1), TopItem::Stmt(s2), TopItem::Stmt(s3)) = (&b_items[0], &b_items[1], &b_items[2]) else {
+        let (TopItem::Stmt(s1), TopItem::Stmt(s2), TopItem::Stmt(s3)) =
+            (&b_items[0], &b_items[1], &b_items[2])
+        else {
             return None;
         };
         let (nv, nrhs) = s1.strip_prefix("let ")?.split_once('=')?;
@@ -1166,7 +1278,9 @@ fn try_lift_fib_mod32(f: &RustFn) -> Option<MatchPlan> {
         }
     } else if b_items.len() == 1 {
         // `(a, b) = (b, a.wrapping_add(b));`
-        let TopItem::Stmt(s1) = &b_items[0] else { return None };
+        let TopItem::Stmt(s1) = &b_items[0] else {
+            return None;
+        };
         let (lhs, rhs) = s1.split_once('=')?;
         let lc = strip_ws(lhs);
         let rc = rhs.trim();
@@ -1209,9 +1323,15 @@ fn try_lift_reduce(f: &RustFn) -> Option<MatchPlan> {
     if items.len() != 3 {
         return None;
     }
-    let TopItem::Stmt(init_st) = &items[0] else { return None };
-    let TopItem::Loop { header, body } = &items[1] else { return None };
-    let TopItem::Stmt(ret_st) = &items[2] else { return None };
+    let TopItem::Stmt(init_st) = &items[0] else {
+        return None;
+    };
+    let TopItem::Loop { header, body } = &items[1] else {
+        return None;
+    };
+    let TopItem::Stmt(ret_st) = &items[2] else {
+        return None;
+    };
 
     let (acc_var, init_rhs) = init_st.strip_prefix("let mut ")?.split_once('=')?;
     let acc_var = acc_var.trim();
@@ -1240,7 +1360,9 @@ fn try_lift_reduce(f: &RustFn) -> Option<MatchPlan> {
     if b_items.len() != 1 {
         return None;
     }
-    let TopItem::Stmt(st) = &b_items[0] else { return None };
+    let TopItem::Stmt(st) = &b_items[0] else {
+        return None;
+    };
     let update_expr = if let Some((lhs, rhs)) = st.split_once("&=") {
         if lhs.trim() != acc_var {
             return None;
@@ -1263,14 +1385,32 @@ fn try_lift_reduce(f: &RustFn) -> Option<MatchPlan> {
     };
 
     let (key, call_args) = match (update_expr.to_canonical().as_str(), cap_param) {
-        ("sat_add(acc,elem)", None) => ("reduce:sat_add", format!("{}.as_ptr(), {}.len(), {init_name}", src_p.name, src_p.name)),
-        ("sat_add(acc,shr(elem,3))", None) => ("reduce:sat_add_shr3", format!("{}.as_ptr(), {}.len(), {init_name}", src_p.name, src_p.name)),
-        ("min(acc,elem)", None) => ("reduce:min", format!("{}.as_ptr(), {}.len(), {init_name}", src_p.name, src_p.name)),
-        ("and(acc,elem)", None) => ("reduce:and", format!("{}.as_ptr(), {}.len(), {init_name}", src_p.name, src_p.name)),
-        ("or(acc,elem)", None) => ("reduce:or", format!("{}.as_ptr(), {}.len(), {init_name}", src_p.name, src_p.name)),
+        ("sat_add(acc,elem)", None) => (
+            "reduce:sat_add",
+            format!("{}.as_ptr(), {}.len(), {init_name}", src_p.name, src_p.name),
+        ),
+        ("sat_add(acc,shr(elem,3))", None) => (
+            "reduce:sat_add_shr3",
+            format!("{}.as_ptr(), {}.len(), {init_name}", src_p.name, src_p.name),
+        ),
+        ("min(acc,elem)", None) => (
+            "reduce:min",
+            format!("{}.as_ptr(), {}.len(), {init_name}", src_p.name, src_p.name),
+        ),
+        ("and(acc,elem)", None) => (
+            "reduce:and",
+            format!("{}.as_ptr(), {}.len(), {init_name}", src_p.name, src_p.name),
+        ),
+        ("or(acc,elem)", None) => (
+            "reduce:or",
+            format!("{}.as_ptr(), {}.len(), {init_name}", src_p.name, src_p.name),
+        ),
         ("min(cap,sat_add(acc,elem))", Some(cp)) => (
             "reduce:clamped_sat_add",
-            format!("{}.as_ptr(), {}.len(), {init_name}, {}", src_p.name, src_p.name, cp.name),
+            format!(
+                "{}.as_ptr(), {}.len(), {init_name}, {}",
+                src_p.name, src_p.name, cp.name
+            ),
         ),
         _ => return None,
     };
@@ -1365,7 +1505,9 @@ fn try_lift_bytes(f: &RustFn) -> Option<MatchPlan> {
             }
             let mut got = Vec::new();
             for clause in parts {
-                let Some((a, b)) = clause.split_once("==") else { return false };
+                let Some((a, b)) = clause.split_once("==") else {
+                    return false;
+                };
                 if a == lhs_var || a == format!("*{lhs_var}") {
                     got.push(b.to_string());
                 } else if b == lhs_var || b == format!("*{lhs_var}") {
@@ -1386,7 +1528,11 @@ fn try_lift_bytes(f: &RustFn) -> Option<MatchPlan> {
                         cert_key: format!("bytes:find_first_delim{}", u8_ps.len()),
                         call_args: format!(
                             "{s}.as_ptr(), {s}.len(), {}",
-                            u8_ps.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
+                            u8_ps
+                                .iter()
+                                .map(|p| p.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         ),
                         pre_assert: None,
                         req_avx2: true,
@@ -1410,7 +1556,10 @@ fn try_lift_bytes(f: &RustFn) -> Option<MatchPlan> {
                 }
             }
             if let Some((a, b)) = pred.split_once('>') {
-                if !b.starts_with('=') && (a == var || a == format!("*{var}")) && parse_u8_lit(b) == Some(127) {
+                if !b.starts_with('=')
+                    && (a == var || a == format!("*{var}"))
+                    && parse_u8_lit(b) == Some(127)
+                {
                     return true;
                 }
             }
@@ -1448,7 +1597,8 @@ fn try_lift_bytes(f: &RustFn) -> Option<MatchPlan> {
                 let var = param_part.trim_start_matches('&');
                 let valid = if let Some((a, b)) = pred.split_once("==") {
                     ((a == var || a == format!("*{var}") || a == format!("**{var}")) && b == nd)
-                        || ((b == var || b == format!("*{var}") || b == format!("**{var}")) && a == nd)
+                        || ((b == var || b == format!("*{var}") || b == format!("**{var}"))
+                            && a == nd)
                 } else {
                     false
                 };
@@ -1466,7 +1616,9 @@ fn try_lift_bytes(f: &RustFn) -> Option<MatchPlan> {
         // Loop form: `let mut c = 0usize; for &b in src { if b == needle { c += 1; } } c`
         let items = split_top_items(&f.body)?;
         if items.len() == 3 {
-            if let (TopItem::Stmt(s0), TopItem::Loop { header, body }, TopItem::Stmt(ret)) = (&items[0], &items[1], &items[2]) {
+            if let (TopItem::Stmt(s0), TopItem::Loop { header, body }, TopItem::Stmt(ret)) =
+                (&items[0], &items[1], &items[2])
+            {
                 let (cv, iv) = s0.strip_prefix("let mut ")?.split_once('=')?;
                 let cv = cv.trim();
                 if parse_u32_lit(iv) == Some(0) && ret.trim() == cv {
@@ -1517,7 +1669,10 @@ fn try_lift_fusion(f: &RustFn) -> Option<MatchPlan> {
         if loops.len() != 3 {
             return None;
         }
-        let bounds = vec![format!("{}.len()", dst_p.name), format!("{}.len()", src_p.name)];
+        let bounds = vec![
+            format!("{}.len()", dst_p.name),
+            format!("{}.len()", src_p.name),
+        ];
         let mut pass_exprs = Vec::with_capacity(3);
         for &(hdr, body) in &loops {
             let iv = parse_indexed_loop_var(hdr, &bounds)?;
@@ -1525,7 +1680,9 @@ fn try_lift_fusion(f: &RustFn) -> Option<MatchPlan> {
             if b_items.len() != 1 {
                 return None;
             }
-            let TopItem::Stmt(st) = &b_items[0] else { return None };
+            let TopItem::Stmt(st) = &b_items[0] else {
+                return None;
+            };
             let (lhs, rhs) = st.split_once('=')?;
             if strip_ws(lhs) != format!("{}[{iv}]", dst_p.name) {
                 return None;
@@ -1551,7 +1708,10 @@ fn try_lift_fusion(f: &RustFn) -> Option<MatchPlan> {
                     s = src_p.name,
                     k = k_p.name
                 ),
-                pre_assert: Some(format!("assert_eq!({}.len(), {}.len());", dst_p.name, src_p.name)),
+                pre_assert: Some(format!(
+                    "assert_eq!({}.len(), {}.len());",
+                    dst_p.name, src_p.name
+                )),
                 req_avx2: true,
                 returns_val: false,
             });
@@ -1577,16 +1737,36 @@ fn try_lift_fusion(f: &RustFn) -> Option<MatchPlan> {
         if items.len() != 5 {
             return None;
         }
-        let TopItem::Stmt(s_tmp) = &items[0] else { return None };
-        let TopItem::Loop { header: h1, body: b1 } = &items[1] else { return None };
-        let TopItem::Stmt(s_acc) = &items[2] else { return None };
-        let TopItem::Loop { header: h2, body: b2 } = &items[3] else { return None };
-        let TopItem::Stmt(s_ret) = &items[4] else { return None };
+        let TopItem::Stmt(s_tmp) = &items[0] else {
+            return None;
+        };
+        let TopItem::Loop {
+            header: h1,
+            body: b1,
+        } = &items[1]
+        else {
+            return None;
+        };
+        let TopItem::Stmt(s_acc) = &items[2] else {
+            return None;
+        };
+        let TopItem::Loop {
+            header: h2,
+            body: b2,
+        } = &items[3]
+        else {
+            return None;
+        };
+        let TopItem::Stmt(s_ret) = &items[4] else {
+            return None;
+        };
 
         let (tmp_var, tmp_rhs) = s_tmp.strip_prefix("let mut ")?.split_once('=')?;
         let tmp_var = tmp_var.trim();
         let trc = strip_ws(tmp_rhs);
-        if trc != format!("vec![0u32;{}.len()]", src_p.name) && trc != format!("vec![0;{}.len()]", src_p.name) {
+        if trc != format!("vec![0u32;{}.len()]", src_p.name)
+            && trc != format!("vec![0;{}.len()]", src_p.name)
+        {
             return None;
         }
 
@@ -1614,7 +1794,9 @@ fn try_lift_fusion(f: &RustFn) -> Option<MatchPlan> {
         if b2_items.len() != 1 {
             return None;
         }
-        let TopItem::Stmt(st2) = &b2_items[0] else { return None };
+        let TopItem::Stmt(st2) = &b2_items[0] else {
+            return None;
+        };
         let (lhs2, rhs2) = st2.split_once('=')?;
         if lhs2.trim() != acc_var {
             return None;
@@ -1625,9 +1807,17 @@ fn try_lift_fusion(f: &RustFn) -> Option<MatchPlan> {
             Expr::Bin(op, x, y) if op == "min" => {
                 let is_sat = |n: &Expr| n.to_canonical() == "sat_add(acc,elem)";
                 if is_sat(x) {
-                    if let Expr::Var(v) = y.as_ref() { v.strip_prefix("p_")?.to_string() } else { return None }
+                    if let Expr::Var(v) = y.as_ref() {
+                        v.strip_prefix("p_")?.to_string()
+                    } else {
+                        return None;
+                    }
                 } else if is_sat(y) {
-                    if let Expr::Var(v) = x.as_ref() { v.strip_prefix("p_")?.to_string() } else { return None }
+                    if let Expr::Var(v) = x.as_ref() {
+                        v.strip_prefix("p_")?.to_string()
+                    } else {
+                        return None;
+                    }
                 } else {
                     return None;
                 }
@@ -1636,7 +1826,11 @@ fn try_lift_fusion(f: &RustFn) -> Option<MatchPlan> {
         };
 
         // Remaining two u32 params must be `a` (multiplier) and `b` (additive offset)
-        let rem: Vec<&Param> = u32_ps.iter().copied().filter(|p| p.name != init_name && p.name != cap_name).collect();
+        let rem: Vec<&Param> = u32_ps
+            .iter()
+            .copied()
+            .filter(|p| p.name != init_name && p.name != cap_name)
+            .collect();
         if rem.len() != 2 {
             return None;
         }
@@ -1648,7 +1842,9 @@ fn try_lift_fusion(f: &RustFn) -> Option<MatchPlan> {
         if b1_items.len() != 1 {
             return None;
         }
-        let TopItem::Stmt(st1) = &b1_items[0] else { return None };
+        let TopItem::Stmt(st1) = &b1_items[0] else {
+            return None;
+        };
         let (lhs1, rhs1) = st1.split_once('=')?;
         if strip_ws(lhs1) != format!("{tmp_var}[{iv1}]") {
             return None;
@@ -1697,9 +1893,15 @@ fn try_lift_series_poly(f: &RustFn) -> Option<MatchPlan> {
     if items.len() != 3 {
         return None;
     }
-    let TopItem::Stmt(s_init) = &items[0] else { return None };
-    let TopItem::Loop { header, body } = &items[1] else { return None };
-    let TopItem::Stmt(s_ret) = &items[2] else { return None };
+    let TopItem::Stmt(s_init) = &items[0] else {
+        return None;
+    };
+    let TopItem::Loop { header, body } = &items[1] else {
+        return None;
+    };
+    let TopItem::Stmt(s_ret) = &items[2] else {
+        return None;
+    };
 
     let (acc_var, init_rhs) = s_init.strip_prefix("let mut ")?.split_once('=')?;
     let acc_var = acc_var.trim();
@@ -1711,7 +1913,10 @@ fn try_lift_series_poly(f: &RustFn) -> Option<MatchPlan> {
     let (idx_pat, iter) = after_for.split_once(" in ")?;
     let idx_pat = idx_pat.trim();
     let iter_c = strip_ws(iter);
-    let n_param = f.params.iter().find(|p| iter_c == format!("0..{}", p.name))?;
+    let n_param = f
+        .params
+        .iter()
+        .find(|p| iter_c == format!("0..{}", p.name))?;
 
     // 8a. 1-param polynomial sums (`sum_sq`, `sum_cube`)
     if f.params.len() == 1 && parse_u32_lit(init_rhs) == Some(0) {
@@ -1722,7 +1927,9 @@ fn try_lift_series_poly(f: &RustFn) -> Option<MatchPlan> {
         if b_items.len() != 1 {
             return None;
         }
-        let TopItem::Stmt(st) = &b_items[0] else { return None };
+        let TopItem::Stmt(st) = &b_items[0] else {
+            return None;
+        };
         let (lhs, rhs) = st.split_once('=')?;
         if lhs.trim() != acc_var {
             return None;
@@ -1745,10 +1952,18 @@ fn try_lift_series_poly(f: &RustFn) -> Option<MatchPlan> {
     // 8b. 4-param affine recurrence / affine sum / split-add series
     if f.params.len() == 4 {
         let init_name = init_rhs.trim();
-        if !f.params.iter().any(|p| p.name == init_name && p.name != n_param.name) {
+        if !f
+            .params
+            .iter()
+            .any(|p| p.name == init_name && p.name != n_param.name)
+        {
             return None;
         }
-        let rem: Vec<&Param> = f.params.iter().filter(|p| p.name != n_param.name && p.name != init_name).collect();
+        let rem: Vec<&Param> = f
+            .params
+            .iter()
+            .filter(|p| p.name != n_param.name && p.name != init_name)
+            .collect();
         if rem.len() != 2 {
             return None;
         }
@@ -1824,13 +2039,19 @@ fn try_lift_stage1(f: &RustFn) -> Option<MatchPlan> {
     if items.len() != 4 {
         return None;
     }
-    let (TopItem::Stmt(s_assert), TopItem::Stmt(s_cnt), TopItem::Loop { header, body }, TopItem::Stmt(s_ret)) =
-        (&items[0], &items[1], &items[2], &items[3])
+    let (
+        TopItem::Stmt(s_assert),
+        TopItem::Stmt(s_cnt),
+        TopItem::Loop { header, body },
+        TopItem::Stmt(s_ret),
+    ) = (&items[0], &items[1], &items[2], &items[3])
     else {
         return None;
     };
     let ac = strip_ws(s_assert);
-    if ac != format!("assert!({o}.len()>={s}.len())") && ac != format!("assert!({s}.len()<={o}.len())") {
+    if ac != format!("assert!({o}.len()>={s}.len())")
+        && ac != format!("assert!({s}.len()<={o}.len())")
+    {
         return None;
     }
     let (cnt_var, cnt_init) = s_cnt.strip_prefix("let mut ")?.split_once('=')?;
@@ -1845,11 +2066,15 @@ fn try_lift_stage1(f: &RustFn) -> Option<MatchPlan> {
     let b_items = split_top_items(body)?;
     let (b_tok, if_stmt) = match b_items.len() {
         1 => {
-            let TopItem::Stmt(st) = &b_items[0] else { return None };
+            let TopItem::Stmt(st) = &b_items[0] else {
+                return None;
+            };
             (format!("{s}[{iv}]"), st.as_str())
         }
         2 => {
-            let (TopItem::Stmt(st0), TopItem::Stmt(st1)) = (&b_items[0], &b_items[1]) else { return None };
+            let (TopItem::Stmt(st0), TopItem::Stmt(st1)) = (&b_items[0], &b_items[1]) else {
+                return None;
+            };
             let (bv, brhs) = st0.strip_prefix("let ")?.split_once('=')?;
             if strip_ws(brhs) != format!("{s}[{iv}]") {
                 return None;
@@ -1903,13 +2128,18 @@ fn try_lift_stage1(f: &RustFn) -> Option<MatchPlan> {
     } else {
         (
             INDEX2,
-            format!("{s}.as_ptr(), {s}.len(), {}, {}, {o}.as_mut_ptr()", u8_ps[0].name, u8_ps[1].name),
+            format!(
+                "{s}.as_ptr(), {s}.len(), {}, {}, {o}.as_mut_ptr()",
+                u8_ps[0].name, u8_ps[1].name
+            ),
         )
     };
     Some(MatchPlan {
         cert_key: key.into(),
         call_args,
-        pre_assert: Some(format!("assert!({o}.len() >= {s}.len() && {s}.len() <= u32::MAX as usize);")),
+        pre_assert: Some(format!(
+            "assert!({o}.len() >= {s}.len() && {s}.len() <= u32::MAX as usize);"
+        )),
         req_avx2: true,
         returns_val: true,
     })
@@ -1924,7 +2154,9 @@ fn try_lift_lut(f: &RustFn) -> Option<MatchPlan> {
     if f.params.len() == 1 && f.params[0].ty == "&mut[u8]" {
         let d = &f.params[0].name;
         let bc = strip_ws(&f.body);
-        if bc == format!("{d}.make_ascii_uppercase()") || bc == format!("{d}.make_ascii_uppercase();") {
+        if bc == format!("{d}.make_ascii_uppercase()")
+            || bc == format!("{d}.make_ascii_uppercase();")
+        {
             return Some(MatchPlan {
                 cert_key: "lut:ascii_to_upper".into(),
                 call_args: format!("{d}.as_mut_ptr(), {d}.len()"),
@@ -1971,7 +2203,10 @@ fn try_lift_lut(f: &RustFn) -> Option<MatchPlan> {
     // 10b. `lut:count_bytes4(src: &[u8], c0: u8, c1: u8, c2: u8, c3: u8, out: &mut [usize; 4])`
     if f.params.len() == 6 {
         let src_p = f.params.iter().find(|p| p.ty == "&[u8]")?;
-        let out_p = f.params.iter().find(|p| p.ty == "&mut[usize;4]" || p.ty == "&mut[usize]")?;
+        let out_p = f
+            .params
+            .iter()
+            .find(|p| p.ty == "&mut[usize;4]" || p.ty == "&mut[usize]")?;
         let u8_ps: Vec<&Param> = f.params.iter().filter(|p| p.ty == "u8").collect();
         if u8_ps.len() != 4 {
             return None;
@@ -1985,8 +2220,12 @@ fn try_lift_lut(f: &RustFn) -> Option<MatchPlan> {
         if items.len() != 6 {
             return None;
         }
-        let TopItem::Stmt(s_init) = &items[0] else { return None };
-        let TopItem::Loop { header, body } = &items[1] else { return None };
+        let TopItem::Stmt(s_init) = &items[0] else {
+            return None;
+        };
+        let TopItem::Loop { header, body } = &items[1] else {
+            return None;
+        };
         let (lhs, rhs) = s_init.strip_prefix("let ")?.split_once('=')?;
         let lc = lhs.trim();
         let rc = rhs.trim();
@@ -2013,7 +2252,9 @@ fn try_lift_lut(f: &RustFn) -> Option<MatchPlan> {
             let cj = &u8_ps[j].name;
             let nj = &nvars[j];
             expected_body.push_str(&format!("if{elem}=={cj}{{{nj}+=1;}}"));
-            let TopItem::Stmt(ost) = &items[2 + j] else { return None };
+            let TopItem::Stmt(ost) = &items[2 + j] else {
+                return None;
+            };
             if strip_ws(ost) != format!("{o}[{j}]={nj}") {
                 return None;
             }
@@ -2051,9 +2292,12 @@ fn try_lift_lut(f: &RustFn) -> Option<MatchPlan> {
         let has_iupac = bc.contains("b\"ACGTUMRWSYKVHDBN\"")
             && bc.contains("b\"TGCAAKYWSRMBDHVN\"")
             && bc.contains("to_ascii_lowercase()");
-        let has_rev_loop = bc.contains(&format!("foriin0..{s}.len(){{{d}[i]=table[{s}[{s}.len()-1-i]asusize];}}"))
-            || bc.contains(&format!("foriin0..{d}.len(){{{d}[i]=table[{s}[{d}.len()-1-i]asusize];}}"))
-            || bc.contains(&format!("foriin0..n{{{d}[i]=table[{s}[n-1-i]asusize];}}"));
+        let has_rev_loop = bc.contains(&format!(
+            "foriin0..{s}.len(){{{d}[i]=table[{s}[{s}.len()-1-i]asusize];}}"
+        )) || bc.contains(&format!(
+            "foriin0..{d}.len(){{{d}[i]=table[{s}[{d}.len()-1-i]asusize];}}"
+        )) || bc
+            .contains(&format!("foriin0..n{{{d}[i]=table[{s}[n-1-i]asusize];}}"));
         if has_len && has_iupac && has_rev_loop {
             return Some(MatchPlan {
                 cert_key: "lut:dna_revcomp".into(),
@@ -2130,22 +2374,38 @@ fn try_lift_ai_dot(f: &RustFn) -> Option<MatchPlan> {
     if b_items.len() != 1 {
         return None;
     }
-    let TopItem::Stmt(st) = &b_items[0] else { return None };
+    let TopItem::Stmt(st) = &b_items[0] else {
+        return None;
+    };
     let sc = strip_ws(st);
-    let ok = sc == format!("{acc_var}={acc_var}.wrapping_add(({a}[{iv}]asi32).wrapping_mul({b}[{iv}]asi32))")
-        || sc == format!("{acc_var}={acc_var}.wrapping_add(({b}[{iv}]asi32).wrapping_mul({a}[{iv}]asi32))")
-        || sc == format!("{acc_var}={acc_var}.wrapping_add(({a}[{iv}]asi32)*({b}[{iv}]asi32))")
-        || sc == format!("{acc_var}={acc_var}.wrapping_add(({b}[{iv}]asi32)*({a}[{iv}]asi32))");
+    let ok =
+        sc == format!(
+            "{acc_var}={acc_var}.wrapping_add(({a}[{iv}]asi32).wrapping_mul({b}[{iv}]asi32))"
+        ) || sc
+            == format!(
+                "{acc_var}={acc_var}.wrapping_add(({b}[{iv}]asi32).wrapping_mul({a}[{iv}]asi32))"
+            )
+            || sc == format!("{acc_var}={acc_var}.wrapping_add(({a}[{iv}]asi32)*({b}[{iv}]asi32))")
+            || sc == format!("{acc_var}={acc_var}.wrapping_add(({b}[{iv}]asi32)*({a}[{iv}]asi32))");
     if !ok {
         return None;
     }
 
     let (key, pre) = if is_i16 {
-        ("ai:dot_i16_i32", format!("assert_eq!({a}.len(), {b}.len());"))
+        (
+            "ai:dot_i16_i32",
+            format!("assert_eq!({a}.len(), {b}.len());"),
+        )
     } else if saw_u7_guard {
-        ("ai:dot_u7_i8_vpmaddubsw", format!("assert_eq!({a}.len(), {b}.len()); assert!({a}.is_ascii());"))
+        (
+            "ai:dot_u7_i8_vpmaddubsw",
+            format!("assert_eq!({a}.len(), {b}.len()); assert!({a}.is_ascii());"),
+        )
     } else {
-        ("ai:dot_u8_i8_i32", format!("assert_eq!({a}.len(), {b}.len());"))
+        (
+            "ai:dot_u8_i8_i32",
+            format!("assert_eq!({a}.len(), {b}.len());"),
+        )
     };
     Some(MatchPlan {
         cert_key: key.into(),
@@ -2187,7 +2447,9 @@ fn try_lift_fp_fma(f: &RustFn) -> Option<MatchPlan> {
     // 12a. `fp:fma_saxpy_f32`: `dst[i] = src[i].mul_add(alpha, dst[i]);`
     if f32_ps.len() == 1 && b_items.len() == 1 {
         let a = &f32_ps[0].name;
-        let TopItem::Stmt(st) = &b_items[0] else { return None };
+        let TopItem::Stmt(st) = &b_items[0] else {
+            return None;
+        };
         let sc = strip_ws(st);
         if sc == format!("{d}[{iv}]={s}[{iv}].mul_add({a},{d}[{iv}])")
             || sc == format!("{d}[{iv}]={a}.mul_add({s}[{iv}],{d}[{iv}])")
@@ -2205,7 +2467,9 @@ fn try_lift_fp_fma(f: &RustFn) -> Option<MatchPlan> {
 
     // 12b. `fp:fma_relu_f32`: `let y = src[i].mul_add(scale, bias); dst[i] = if y > 0.0 { y } else { 0.0 };`
     if f32_ps.len() == 2 && b_items.len() == 2 {
-        let (TopItem::Stmt(s0), TopItem::Stmt(s1)) = (&b_items[0], &b_items[1]) else { return None };
+        let (TopItem::Stmt(s0), TopItem::Stmt(s1)) = (&b_items[0], &b_items[1]) else {
+            return None;
+        };
         let (yv, yrhs) = s0.strip_prefix("let ")?.split_once('=')?;
         let yv = yv.trim();
         let rc = strip_ws(yrhs);
@@ -2310,7 +2574,7 @@ fn emit_verified_module(
     let sig_params: String = f
         .params
         .iter()
-        .map(|p| format!("{}: {}", p.name, p.ty.replace("&mut[", "&mut [").replace("&[", "&[")))
+        .map(|p| format!("{}: {}", p.name, p.ty.replace("&mut[", "&mut [")))
         .collect::<Vec<_>>()
         .join(", ");
     let ret_clause = if f.ret_ty.is_empty() {
@@ -2338,7 +2602,10 @@ fn emit_verified_module(
         let wide_fn = format!("{entry_fn}_wide");
         leaves.push_str(&format!(
             "// Large inputs: {} ({} bytes, SHA-256: {})\n// Bridge theorem: {}\n",
-            wide_cert.cert_key, wide_cert.bytes_len, wide_cert.bytes_sha256, wide_cert.bridge_sha256
+            wide_cert.cert_key,
+            wide_cert.bytes_len,
+            wide_cert.bytes_sha256,
+            wide_cert.bridge_sha256
         ));
         leaves.push_str(&emit_leaf(f, wide_cert, code, &wide_fn));
         format!(
@@ -2346,9 +2613,15 @@ fn emit_verified_module(
             args = plan.call_args
         )
     } else if plan.returns_val {
-        format!("{pre}{cfg_guard}\n    unsafe {{ return {entry_fn}({}); }}", plan.call_args)
+        format!(
+            "{pre}{cfg_guard}\n    unsafe {{ return {entry_fn}({}); }}",
+            plan.call_args
+        )
     } else {
-        format!("{pre}{cfg_guard}\n    unsafe {{ {entry_fn}({}); return; }}", plan.call_args)
+        format!(
+            "{pre}{cfg_guard}\n    unsafe {{ {entry_fn}({}); return; }}",
+            plan.call_args
+        )
     };
 
     format!(
@@ -2380,14 +2653,17 @@ fn emit_verified_module(
 fn is_llvm_already_folded(cert_key: &str) -> bool {
     // LLVM 23.1.0 SCEV already folds these three scalar polynomial sums into ~1 ns inline closed forms;
     // calling an out-of-line naked leaf adds ~0.4 ns call overhead. Keep native inline unless `--force-rattle`.
-    matches!(cert_key, "poly:sum_sq" | "poly:sum_cube" | "series:affine_sum")
+    matches!(
+        cert_key,
+        "poly:sum_sq" | "poly:sum_cube" | "series:affine_sum"
+    )
 }
 
 fn emit_native_passthrough(f: &RustFn, cert: &Cert) -> String {
     let sig_params: String = f
         .params
         .iter()
-        .map(|p| format!("{}: {}", p.name, p.ty.replace("&mut[", "&mut [").replace("&[", "&[")))
+        .map(|p| format!("{}: {}", p.name, p.ty.replace("&mut[", "&mut [")))
         .collect::<Vec<_>>()
         .join(", ");
     let ret_clause = if f.ret_ty.is_empty() {
@@ -2563,16 +2839,30 @@ fn main() -> ExitCode {
                     };
                     extra = format!(
                         r#","large_input":{{"min_len":{WIDE_MIN_LEN},"canonical_ir":"{}","symbol":"{}","bytes":{},"bytes_sha256":"{}","bridge_sha256":"{}","axioms":[]}}"#,
-                        other.cert_key, other.symbol, other.bytes_len, other.bytes_sha256, other.bridge_sha256
+                        other.cert_key,
+                        other.symbol,
+                        other.bytes_len,
+                        other.bytes_sha256,
+                        other.bridge_sha256
                     );
                     wide = Some((other, bytes));
                 }
             }
-            let (emitted_code, gate_str) = if !force_rattle && is_llvm_already_folded(&cert.cert_key) {
-                (emit_native_passthrough(f, cert), "kept_native_llvm_o1")
-            } else {
-                (emit_verified_module(f, &plan, cert, &raw, wide.as_ref().map(|(c, b)| (*c, b.as_slice()))), "promoted_rattle")
-            };
+            let (emitted_code, gate_str) =
+                if !force_rattle && is_llvm_already_folded(&cert.cert_key) {
+                    (emit_native_passthrough(f, cert), "kept_native_llvm_o1")
+                } else {
+                    (
+                        emit_verified_module(
+                            f,
+                            &plan,
+                            cert,
+                            &raw,
+                            wide.as_ref().map(|(c, b)| (*c, b.as_slice())),
+                        ),
+                        "promoted_rattle",
+                    )
+                };
             let emitted_sha = sha256_hex(emitted_code.as_bytes());
             pending_files.push((format!("{}.rs", f.name), emitted_code));
             hits += 1;
