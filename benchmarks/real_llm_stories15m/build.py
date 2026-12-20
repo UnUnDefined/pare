@@ -74,7 +74,10 @@ def check_linked(exe, lock):
         n = int(size, 16)
         assert n == k["bytes"] and sha(data[offset:offset+n]) == k["bytes_sha256"]
         if k["function"] in ("llm_dot_u8_i8", "llm_dot_u7_i8"):
-            asm = output("objdump", "-d", "-Mintel", "--disassemble=" + k["symbol"] + "__" + k["function"], exe)
+            # Rust also emits an alias at this address. Disassemble the exact
+            # audited range so objdump cannot choose the other symbol.
+            asm = output("objdump", "-d", "-Mintel", "--start-address=0x" + addr,
+                         "--stop-address=" + hex(int(addr, 16) + n), exe)
             # The 32-element remainder loop must itself contain a vector dot.
             marker = "lea    r8,[rcx+0x20]"
             assert asm.count(marker) == 1
