@@ -20,6 +20,18 @@ Times are single-threaded medians on an Intel Core i9-14900K under WSL, using ge
 
 The [crate benchmark](benchmarks/real_crates_shootout/initial_results.md) checks every offset and uses [15 rounds](benchmarks/real_crates_shootout/initial/results.tsv). The [weather check](benchmarks/weather_check/README.md) compares each station's statistics and the rendered output with independent reference data over [12 rounds](benchmarks/weather_check/samples.tsv). These timings exclude compilation, proof replay and file I/O.
 
+### Automatic loop discovery
+
+The experimental `cargo pare discover` command found ways to combine inputs in loops that the cached matcher skipped. Three selected examples ran about as fast as hand-optimized Rust. Each test forced a full scan of 65,539 unsigned integers.
+
+| Loop | Original Rust | Hand-optimized Rust | Pare | Speedup over original |
+|---|---:|---:|---:|---:|
+| Deduct charges down to a reserve | 13.71–20.99 µs | 2.90–2.98 µs | 2.92–2.95 µs | 4.65–7.20× |
+| Subtract requests from inventory | 11.49–11.50 µs | 2.89–3.00 µs | 2.91–3.06 µs | 3.75–3.94× |
+| Keep required flags set | 12.93–12.97 µs | 1.97–1.98 µs | 1.90–1.91 µs | 6.80–6.82× |
+
+Ranges span the medians of five runs with 30 rounds each. The balance example was developed with the optimizer. Two of nine separately written test functions consistently passed selection. These are synthetic loops on the same i9-14900K. [Inspect the methods, unsuccessful cases and raw timings](benchmarks/fold_discovery/README.md).
+
 ## Try Pare
 
 Run these commands in the repository root on x86-64 Linux with recent Rust and Cargo. The cached path uses the [bundled store](certs/pare_certs.json) of 41 routines. It needs no solver or separate Rattle installation.
@@ -35,6 +47,23 @@ cat "$out/s_fusion_map_reduce.rs"
 
 On the supplied fixture, expect 10 matches across 12 functions. The other two functions are unclassified. The miss count covers recognized keys missing from the store, so zero misses can coexist with skipped functions. For more examples see the [showcase](examples/pare_showcase/src/lib.rs).
 
+### Discover a new rewrite
+
+Start with [two loops](examples/fold_discovery/balance.rs) that differ only in how they handle subtraction underflow. On the saturating version, Pare can combine charges with saturating addition and stop at the reserve. The wrapping version stays native because underflow can raise the balance again.
+
+Use trusted standalone Rust files. This opt-in command compiles and runs the accepted functions. It needs Python 3.10+ with Z3 and a recent Rust toolchain on Linux.
+
+```sh
+python3 -m venv .deps/folds
+.deps/folds/bin/python -m pip install z3-solver==4.16.0.0
+export PARE_PYTHON="$PWD/.deps/folds/bin/python"
+out=$(mktemp -d)
+cargo pare discover examples/fold_discovery/balance.rs --measure --out "$out/run"
+cat "$out/run/selected/remaining.rs"
+```
+
+Inspect `discovery.json` for the laws, counterexamples, rejected inputs and timing decisions. Without `--measure`, new candidates are tested and the original implementation stays selected. [Learn how selection and plan reuse work](benchmarks/fold_discovery/README.md#how-selection-works).
+
 ## What the checks establish
 
 - **During synthesis**, the project builds routines against formal specifications, checks the proof with AnTT and its core checker, and compares the assembled bytes with the linked symbol in a test executable. See the [pinned checker setup](#replay-the-proof). To replay the example after setup, install `z3-solver==4.16.0.0` in your Python environment and run `python3 tools/pare_fusion_rattle.py fused_scaled_clamped_sum --rattle "$upstream"`.
@@ -45,7 +74,7 @@ On the supplied fixture, expect 10 matches across 12 functions. The other two fu
 
 [Benchmark notes](docs/pare-real-world-verdict.md) cover comparisons with optimized Rust libraries, the stories15M model and limitations of the weather benchmark. The experiments include regressions. Timings for cached module generation exclude the Rust build and link.
 
-The [solver experiments](tools/pare_discover_v2.py) explore properties of typed loop expressions. The [current fast path](src/bin/pare-fast.rs) selects from existing routines. General discovery and verification of new optimizations from arbitrary Rust remain research goals.
+The [fast path](src/bin/pare-fast.rs) selects from the existing store. The [discovery path](tools/pare_folds.py) searches a bounded set of algebraic laws for single-state unsigned reductions. Z3 checks those laws, and differential tests check the generated Rust. Only the reused machine routines have AnTT proofs.
 
 See [LICENSE](LICENSE) and [NOTICE](NOTICE) for the Apache 2.0 license and upstream attribution. Pare is unaffiliated with Anthropic.
 
