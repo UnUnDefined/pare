@@ -1,0 +1,131 @@
+//! Cargo RUSTC_WRAPPER. Keep probes and unrelated compilations on the exec path.
+use std::env;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn option<'a>(args: &'a [OsString], key: &str) -> Option<&'a str> {
+    args.iter().enumerate().find_map(|(i, arg)| {
+        if arg == key {
+            args.get(i + 1)?.to_str()
+        } else {
+            arg.to_str()?.strip_prefix(key)?.strip_prefix('=')
+        }
+    })
+}
+
+fn eligible(args: &[OsString]) -> bool {
+    let doctest = args.last().is_some_and(|a| a == "-")
+        && args.iter().any(|a| a.as_encoded_bytes().starts_with(b"@"));
+    let name = option(args, "--crate-name").unwrap_or(if doctest { "rust_out" } else { "" });
+    if name.starts_with("build_script_")
+        || args.iter().any(|a| {
+            matches!(a.to_str(), Some("-vV" | "-V" | "--version" | "--print"))
+                || a.as_encoded_bytes().starts_with(b"--print=")
+        })
+        || option(args, "--target").is_some_and(|t| t != "x86_64-unknown-linux-gnu")
+        || option(args, "--emit")
+            .is_some_and(|e| !e.split(',').any(|x| x == "link" || x.starts_with("link=")))
+    {
+        return false;
+    }
+    if let Ok(crates) = env::var("PARE_CRATES") {
+        if !crates
+            .split(',')
+            .any(|c| c.trim().replace('-', "_") == name)
+        {
+            return false;
+        }
+    }
+    let kind = option(args, "--crate-type").unwrap_or("bin");
+    if kind.split(',').any(|k| k == "proc-macro") {
+        return false;
+    }
+    let known = matches!(name, "bstr" | "png" | "bio");
+    if kind != "bin" && !args.iter().any(|a| a == "--test") {
+        return known && matches!(kind, "lib" | "rlib");
+    }
+    // Harness-free benches can omit --crate-type entirely.
+    if let Some(path) = env::var_os("PARE_PLAN") {
+        // Negative filter only. The generator parses the actual JSON and
+        // validates all entries. Never skip unreadable plans or JSON escapes.
+        return std::fs::read_to_string(path).map_or(true, |s| {
+            s.contains('\\') || !s.contains("\"crates\"") || s.contains(&format!("\"{name}\""))
+        });
+    }
+    doctest
+        || args.iter().any(|a| {
+            let s = a.to_str().unwrap_or_default();
+            let dep = s.strip_prefix("--extern=").unwrap_or(s);
+            matches!(dep.split_once('='), Some(("bstr" | "png" | "bio", _)))
+        })
+}
+
+fn main() {
+    let mut args = env::args_os().skip(1);
+    let compiler = args.next().expect("usage: pare-rustc RUSTC [ARGS...]");
+    let args = args.collect::<Vec<_>>();
+    let mut cmd = if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && env::var_os("PARE_ENABLE").as_deref() == Some("1".as_ref())
+        && eligible(&args)
+    {
+        let root = env::var_os("PARE_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let mut cmd = Command::new("python3");
+        cmd.arg(root.join("tools/pare_wrap_gen.py")).arg(compiler);
+        cmd
+    } else {
+        Command::new(compiler)
+    };
+    cmd.args(args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        panic!("could not exec compiler: {}", cmd.exec());
+    }
+    #[cfg(not(unix))]
+    std::process::exit(cmd.status().expect("run rustc").code().unwrap_or(1));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn selected(cmd: &str) -> bool {
+        eligible(
+            &cmd.split_whitespace()
+                .map(OsString::from)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn probes_and_non_links() {
+        for cmd in [
+            "-vV",
+            "--crate-name bstr --print=cfg",
+            "--crate-name bstr --emit=dep-info,metadata",
+            "--crate-name build_script_build --extern bstr=lib.rlib",
+            "--crate-name bstr --crate-type=proc-macro",
+            "--crate-name bstr --target wasm32-wasip1",
+            "--crate-name dependency --crate-type lib",
+        ] {
+            assert!(!selected(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn native_links() {
+        if env::var_os("PARE_CRATES").is_none() {
+            for cmd in [
+                "--crate-name=bstr --crate-type=lib --emit=link",
+                "--crate-name consumer --test --extern=bstr=lib.rlib",
+                "--crate-name=consumer --crate-type=bin --extern bstr=lib.rlib",
+                "--crate-name consumer --cfg test --emit=dep-info,link --extern png=lib.rlib",
+            ] {
+                assert!(selected(cmd), "{cmd}");
+            }
+        }
+    }
+}
