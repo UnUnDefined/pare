@@ -14,17 +14,27 @@ use std::{
 fn find_pare_fast() -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join(if cfg!(windows) { "pare-fast.exe" } else { "pare-fast" });
+            let sibling = dir.join(if cfg!(windows) {
+                "pare-fast.exe"
+            } else {
+                "pare-fast"
+            });
             if sibling.is_file() {
                 return Some(sibling);
             }
         }
     }
-    let release = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target/release/pare-fast"));
+    let release = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/target/release/pare-fast"
+    ));
     if release.is_file() {
         return Some(release);
     }
-    let debug = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target/debug/pare-fast"));
+    let debug = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/target/debug/pare-fast"
+    ));
     if debug.is_file() {
         return Some(debug);
     }
