@@ -1,4 +1,39 @@
-# SIMD Bridge
+# Pare
+
+Pare is an experimental optimizer for selected Rust loops on x86-64 Linux. It recognizes a supported computation in ordinary Rust and emits a standalone Rust module that can call a machine routine checked with [Rattle and AnTT](https://github.com/anthropics/rattle). You can inspect the module and decide whether to use it. The original source stays unchanged.
+
+For example, [this two-pass function](benchmarks/official_tsvc/kernels.rs) called `s_fusion_map_reduce` builds a temporary array and then adds up its values subject to a cap. Pare matches it to a routine that processes 32 elements at a time without allocating that array. Once the sum reaches the cap, further unsigned inputs cannot change the answer. [Read the specification](proof/synthesis/Fusion.antt) or [inspect the generator](tools/pare_fusion_rattle.py).
+
+## Try Pare
+
+Run these commands in the repository root on x86-64 Linux with recent Rust and Cargo. The cached path uses the [bundled store](certs/pare_certs.json) of 41 routines. It needs no solver or separate Rattle installation.
+
+```sh
+cargo build --locked --release --bin pare-fast --bin cargo-pare
+./target/release/pare-fast --verify-all
+out=$(mktemp -d)
+./target/release/pare-fast benchmarks/official_tsvc/kernels.rs --out "$out"
+cat "$out/pare.lock.json"
+cat "$out/s_fusion_map_reduce.rs"
+```
+
+On the supplied fixture, expect 10 matches across 12 functions. The other two functions are unclassified. The miss count covers recognized keys missing from the store, so zero misses can coexist with skipped functions. For more examples see the [showcase](examples/pare_showcase/src/lib.rs).
+
+## What the checks establish
+
+- **During synthesis**, the project builds routines against formal specifications, checks the proof with AnTT and its core checker, and compares the assembled bytes with the linked symbol in a test executable. See the [pinned checker setup](#replay-the-proof). To replay the example after setup, install `z3-solver==4.16.0.0` in your Python environment and run `python3 tools/pare_fusion_rattle.py fused_scaled_clamped_sum --rattle "$upstream"`.
+- **During a cached build**, `pare-fast` checks lengths and SHA-256 digests and emits Rust with a target-specific assembly routine and a fallback. `--verify-all` checks stored bytes. It does not replay the proofs or authenticate the store. Only use trusted certificate files.
+- **At integration**, the source matcher and generated wrapper remain trusted. Proofs for individual routines do not cover arbitrary Rust source, the whole compiler or your application. The matcher can accept incorrect substitutions. Known examples include a loop that increments its index twice and a zipped map that permits unequal lengths. Review the generated code and compare results against your original function before use.
+
+## Measurements and scope
+
+[Benchmark notes](docs/pare-real-world-verdict.md) cover comparisons with optimized Rust libraries, the stories15M model and limitations of the weather benchmark. The experiments include regressions. Timings for cached module generation exclude the Rust build and link.
+
+The [solver experiments](tools/pare_discover_v2.py) explore properties of typed loop expressions. The [current fast path](src/bin/pare-fast.rs) selects from existing routines. General discovery and verification of new optimizations from arbitrary Rust remain research goals.
+
+Pare extends SIMD Bridge. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for the Apache 2.0 license and upstream attribution. This independent project is unaffiliated with Anthropic.
+
+## SIMD Bridge tools
 
 Discover Rust loops, generate SIMD implementations for elementwise `u32` transforms and measure them against Rust optimized for the same CPU. The tool emits standalone Rust modules for review. Your source stays unchanged.
 

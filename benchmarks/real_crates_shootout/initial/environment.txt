@@ -1,0 +1,38 @@
+2026-12-20T14:10:47-06:00
+4750cf816fae8ba77989052d857d195691ec6506
+Linux 6.18.58.1-microsoft-standard-WSL2 x86_64 GNU/Linux
+Model name:                              Intel(R) Core(TM) i9-14900K
+Hypervisor vendor:                       Microsoft
+L3 cache:                                36 MiB (1 instance)
+BENCH_CPU=4 RUSTFLAGS=-C target-cpu=native
+rustc 1.99.0-nightly (d453bdd8f 2026-08-14)
+binary: rustc
+commit-hash: d453bdd8f092d099bc336f0bda4163f809ad18e0
+commit-date: 2026-08-14
+host: x86_64-unknown-linux-gnu
+release: 1.99.0-nightly
+LLVM version: 23.1.0
+cargo 1.99.0-nightly (eb98b54bc 2026-08-11)
+ea6de47e6b757f1ea3eb1b7a598db7229948fbd480e12058f628abaa9ca092fe  ../../target/release/pare-fast
+327bf147b94c8651557f2a5abc32e53e5766a22821ac50a3f1ff823b4452d09a  ../../certs/pare_certs.tsv
+a9f4c03605715edd3c9799a575825978db246689fca45c5cf3a06c97956b1d2c  ../../certs/pare_certs.json
+0555435ca3522aae883bdfab29f13229bdb194fa3e97658f85e117699c1b9390  Cargo.toml
+61efda1106f6328c87113e9588f13fd63f39d819e4571872a81a8bfdc3ef7aa3  Cargo.lock
+cd0905c3e8b428560221017fd3b8b279dbffa68735f818872b27927d8ec52b5e  src/checks.rs
+e13160a5b42d7f9825a78eff449e6b42bafdb6c9a373a5e8d622e138f64d5ab6  src/corpus.rs
+f28502280029d0f44e6e14ce878daf2082c7fbc399de458b0d485f512c895280  src/kernels.rs
+67caa85eb17696135e48dca36c89c8527b4d2e85752d9954e691d347b0e685af  src/main.rs
+bde767c51908f0ee3f169b73bcb1e05b5d4c10cf78986e2c7faadee8fd1ef979  src/parsers.rs
+8e8ae1cf2dd53dacd59d155b35afdd059aa232dd234f6667b5a44491eba8ccbd  src/timing.rs
+2967a9c5c244cba9966c1d311b9f85af61bda4e8742c3e5eee38d757d64c0301  run.sh
+952bb4eee4c7d00424ba0c4ba2fe7ab70233671dd06e328b039a110710162b01  audit.py
+b8edf10cff2886c292e0801e316d4b0363bbf199186261a61c1bf49ac6a8e0a7  profile_parsers.py
+01d6dc273da94bcb6817a1f93d7e46d08c3ddd89770d7b41af99e8539005d930  summarize.py
+pare-fast: verified ALL 41 dual-AnTT (axioms: none) certs in 0.171 ms (171 us)
+Pare-Fast internal (ms) first 0.455, median 0.365, linked run 0.383. Median subprocess 0.877 ms. 8/8 verified hits, 0 misses, axioms=[]
+Parser samples in target/profile.tsv
+All 8 exact certificate byte sequences are present in the release executable.
+ecbcf1a554d3be0b36a24284249d4bb8857dda1454687839a2dcad76440ea1d5  target/release/real-crates-shootout
+Load before timing 1.52 2.03 1.17 2/378 1702
+Load after timing 1.63 2.03 1.18 3/373 1793
+2026-12-20T14:11:21-06:00

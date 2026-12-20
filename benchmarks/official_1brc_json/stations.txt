@@ -1,0 +1,152 @@
+26 Abidjan
+27 Abu Dhabi
+26 Accra
+16 Addis Ababa
+18 Adelaide
+18 Algiers
+11 Amsterdam
+3 Anchorage
+10 Andorra la Vella
+12 Ankara
+18 Antananarivo
+19 Athens
+17 Atlanta
+16 Auckland
+23 Baghdad
+28 Bangkok
+18 Barcelona
+13 Beijing
+21 Beirut
+13 Belgrade
+10 Berlin
+15 Bilbao
+10 Birmingham
+14 Bogota
+11 Boston
+21 Brisbane
+11 Brussels
+11 Bucharest
+12 Budapest
+18 Buenos Aires
+19 Bulawayo
+13 Burnie
+15 Busan
+24 Cabo San Lucas
+25 Cairns
+21 Cairo
+4 Calgary
+14 Canberra
+16 Cape Town
+17 Changsha
+16 Charlotte
+26 Chiang Mai
+10 Chicago
+19 Chihuahua
+26 Chittagong
+19 Chongqing
+12 Christchurch
+12 City of San Marino
+27 Colombo
+12 Columbus
+26 Conakry
+9 Copenhagen
+27 Cotonou
+9 Cracow
+18 Da Lat
+26 Da Nang
+24 Dakar
+19 Dallas
+17 Damascus
+26 Dampier
+26 Dar es Salaam
+28 Darwin
+24 Denpasar
+10 Denver
+10 Detroit
+26 Dhaka
+-11 Dikson
+27 Dili
+30 Djibouti
+23 Dodoma
+24 Dolisie
+27 Douala
+27 Dubai
+10 Dublin
+11 Dunedin
+21 Durban
+15 Dushanbe
+9 Edinburgh
+4 Edmonton
+18 El Paso
+21 Entebbe
+19 Erbil
+5 Erzurum
+-2 Fairbanks
+18 Fianarantsoa
+11 Frankfurt
+18 Fresno
+17 Fukuoka
+21 Gaborone
+26 Gagnoa
+15 Gangtok
+29 Garissa
+28 Garoua
+28 George Town
+21 Ghanzi
+-14 Gjoa Haven
+21 Guadalajara
+22 Guangzhou
+15 Guatemala City
+8 Halifax
+10 Hamburg
+14 Hamilton
+21 Hanga Roa
+24 Hanoi
+18 Harare
+5 Harbin
+22 Hargeisa
+27 Hat Yai
+25 Havana
+6 Helsinki
+19 Heraklion
+16 Hiroshima
+27 Ho Chi Minh City
+13 Hobart
+23 Hong Kong
+27 Honiara
+25 Honolulu
+21 Houston
+11 Ifrane
+12 Indianapolis
+-9 Iqaluit
+1 Irkutsk
+14 Istanbul
+20 Jacksonville
+27 Jakarta
+27 Jayapura
+18 Jerusalem
+16 Johannesburg
+23 Jos
+28 Juba
+12 Kabul
+13 Kansas City
+27 Kuala Lumpur
+26 Kuwait City
+24 Lake Havasu City
+21 Las Vegas
+11 London
+19 Los Angeles
+9 Luxembourg City
+15 Melbourne
+18 Mexico City
+8 Minneapolis
+7 Montreal
+25 New Delhi
+21 New Orleans
+13 New York City
+16 Oklahoma City
+25 Palm Springs
+12 Paris
+15 San Francisco
+5 St. John's
+16 Tokyo

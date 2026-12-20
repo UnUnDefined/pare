@@ -1,0 +1,15 @@
+{
+  "s000_control_saxpy": "avx2",
+  "s111_prefix_sum": "scalar",
+  "s3110_find_first_ge": "scalar",
+  "s311_clamped_reduction": "scalar",
+  "s311_control_wrapping_sum": "avx2",
+  "s311_sat_add_reduction": "scalar",
+  "s315_min_reduction": "avx2",
+  "s_fusion_3pass_pipeline": "avx2",
+  "s_fusion_map_reduce": "avx2_map_scalar_reduce",
+  "s_work_elim_blend": "avx2",
+  "s_work_elim_double_xor": "avx2",
+  "s_work_elim_reconcile": "avx2",
+  "saxpy_direct": "avx2"
+}

@@ -1,0 +1,31 @@
+2026-12-20T13:18:16-06:00
+44a49a14ec8679b49cd4df6fa5b6080deeffe126
+Linux 6.18.58.1-microsoft-standard-WSL2 x86_64 GNU/Linux
+Model name:                              Intel(R) Core(TM) i9-14900K
+Hypervisor vendor:                       Microsoft
+L3 cache:                                36 MiB (1 instance)
+BENCH_CPU=0
+rustc 1.99.0-nightly (d453bdd8f 2026-08-14)
+binary: rustc
+commit-hash: d453bdd8f092d099bc336f0bda4163f809ad18e0
+commit-date: 2026-08-14
+host: x86_64-unknown-linux-gnu
+release: 1.99.0-nightly
+LLVM version: 23.1.0
+6777b9b109666bebdde1074ad6ca52533085362e5c49727aa6f318604b1709ac  ./target/release/pare-fast
+10f309e43714698c92c991501af8d56e5fd58f10ca2cb0c654581faa0ae393e1  certs/pare_certs.tsv
+352c045e426add1853519b296ccd70375cdbb9a33d7a51c4bb8235303f8be4eb  benchmarks/official_1brc_json/corpus.rs
+c7374fca00d3d85af3f29e91a49c133bff625581e4c9efcf3e18850c1f469b71  benchmarks/official_1brc_json/kernels.rs
+0b994cee92bb25551a73a74c50c2cf667b3ee854879c193832b35a8bc6126f62  benchmarks/official_1brc_json/main.rs
+72bb3a5aaf17a66ea86b0dff524002333f38690c5b22f4ea9ed20b69cc447c8c  benchmarks/official_1brc_json/pare_lib.rs
+8912a2e465156e989cd22dcdb2e3aee67e47dc3f3442ecb9f284c66c02dda6f1  benchmarks/official_1brc_json/timing.rs
+8af0a128bdb6ef79b6dd70340b6f0005fb56f02781bceac091da6f3f1589cb8d  benchmarks/official_1brc_json/stations.txt
+51e9dfd4a17ccfe46a5377c532cb48cf2d4edccfee852630dfbb328f77456569  benchmarks/official_1brc_json/run.sh
+4f69601bf0b05330292a32ad1c1f6aa0083e09ea3d5060dabd8fae26d04b7108  benchmarks/official_1brc_json/audit.py
+4d564df8619090fb3c4e14e798cd0f3c33279196716db140805cc0f91ef582d2  benchmarks/official_1brc_json/check_corpora.py
+pare-fast: verified ALL 31 dual-AnTT (axioms: none) certs in 0.185 ms (185 us)
+pare-fast: 3/3 verified_hits, 0 cache_misses, axioms=[] on all entries, lock 0.228 ms, subprocess 0.940067 ms
+Linked executable contains all three exact certificate byte sequences.
+Load before benchmark: 0.46 0.45 0.32 1/349 1832
+Load after benchmark: 0.58 0.48 0.33 2/341 1844
+2026-12-20T13:18:30-06:00

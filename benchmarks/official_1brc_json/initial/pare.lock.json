@@ -1,0 +1,13 @@
+{
+  "schema_version": "pare.fast.lock.v1",
+  "source": "benchmarks/official_1brc_json/kernels.rs",
+  "source_sha256": "c7374fca00d3d85af3f29e91a49c133bff625581e4c9efcf3e18850c1f469b71",
+  "elapsed_us": 228,
+  "verified_hits": 3,
+  "cache_misses": 0,
+  "kernels": [
+    {"function":"find_delim4","canonical_ir":"bytes:find_first_delim4","family":"bytes","symbol":"find_first_delim4","bytes":384,"bytes_sha256":"1d06c121c40a861735d0b5e638f577824bbbbc5cb2326d4ceaf1177440551b14","bridge_sha256":"8362ee0f7403db663b717b982123b733ad342fb0ad68b5a6404bd3c087c99ed0","emitted_sha256":"26cb3c19ee9fd3e2da9d3d1a222dd034a8c2178d1d5047cfae21134f2b7bfb68","axioms":[]},
+    {"function":"find_non_ascii","canonical_ir":"bytes:find_first_non_ascii","family":"bytes","symbol":"find_first_non_ascii","bytes":195,"bytes_sha256":"5f23873a32826bad4a64ee08f2bfb797919a54668291f24cc11b80f425f20144","bridge_sha256":"a0598cf1295cc116f435d7dfd86723f55175901632bad16af5e561cc869d30af","emitted_sha256":"9214426bc480b3a4d853bbe8973e87697b5e43c0b88d3848d36ad59e1a1452c5","axioms":[]},
+    {"function":"count_byte","canonical_ir":"bytes:count_byte","family":"bytes","symbol":"count_byte","bytes":163,"bytes_sha256":"0b9ecca0faa8130b4a1ba0d80fa6faac933fc2530526816dd018b487410cfff7","bridge_sha256":"d2d7fcf93565a6ec4386639b7ec38e05f5ce417d5b915f77ab4e980ddc5a6a7c","emitted_sha256":"9d700d91097b491fb486085a41343b917067563e949f3508013e16c710830c44","axioms":[]}
+  ]
+}

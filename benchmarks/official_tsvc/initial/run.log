@@ -1,0 +1,94 @@
+TSVC | BENCH_CPU=4 | 2026-12-20T19:15:42Z
+44a49a14ec8679b49cd4df6fa5b6080deeffe126
+rustc 1.99.0-nightly (d453bdd8f 2026-08-14)
+binary: rustc
+commit-hash: d453bdd8f092d099bc336f0bda4163f809ad18e0
+commit-date: 2026-08-14
+host: x86_64-unknown-linux-gnu
+release: 1.99.0-nightly
+LLVM version: 23.1.0
+GNU objdump (GNU Binutils for Ubuntu) 2.42
+6777b9b109666bebdde1074ad6ca52533085362e5c49727aa6f318604b1709ac  ./target/release/pare-fast
+10f309e43714698c92c991501af8d56e5fd58f10ca2cb0c654581faa0ae393e1  certs/pare_certs.tsv
+ce8cbf585166794256f5b3045049acb6edf80b40da525576bdfc11ce48ddadab  benchmarks/official_tsvc/kernels.rs
+pare-fast: verified ALL 31 dual-AnTT (axioms: none) certs in 0.130 ms (130 us)
+pare-fast: 10 verified dual-AnTT hit(s), 0 miss(es) across 12 fn(s) in 0.483 ms (483 us)
+pare-fast: 1 verified dual-AnTT hit(s), 0 miss(es) across 1 fn(s) in 0.141 ms (141 us)
+.build/pare/pare.lock.json: 483 us (0.483 ms), 10 hits, 0 cache misses, 2 unclassified
+  s111_prefix_sum -> scan:prefix_sum_u32
+  s311_sat_add_reduction -> reduce:sat_add
+  s311_clamped_reduction -> reduce:clamped_sat_add
+  s315_min_reduction -> reduce:min
+  s3110_find_first_ge -> search:find_first_ge
+  s_fusion_map_reduce -> fusion:fused_scaled_clamped_sum
+  s_fusion_3pass_pipeline -> fusion:fused_3pass_pipeline
+  s_work_elim_reconcile -> map:src
+  s_work_elim_double_xor -> map:and(src,k)
+  s_work_elim_blend -> map:xor(dst,and(k,xor(dst,src)))
+  s000_control_saxpy -> native (unclassified)
+  s311_control_wrapping_sum -> native (unclassified)
+.build/probe/pare.lock.json: 141 us (0.141 ms), 1 hits, 0 cache misses, 0 unclassified
+  saxpy_direct -> map:add(dst,mul(src,k))
+rustc build (all crates and link), wall time 0.556 s
+All 11 linked kernels match their certificate bytes and are called by their wrappers.
+  native::s000_control_saxpy  avx2  vpaddd vpmulld
+  native::s111_prefix_sum  scalar
+  native::s3110_find_first_ge  scalar
+  native::s311_clamped_reduction  scalar
+  native::s311_control_wrapping_sum  avx2  vpaddd
+  native::s311_sat_add_reduction  scalar
+  native::s315_min_reduction  avx2  vpminud
+  native::s_fusion_3pass_pipeline  avx2  vpaddd vpminud vpmulld vpxor
+  native::s_fusion_map_reduce  avx2_map_scalar_reduce  vpaddd vpmulld vpsrld
+  native::s_work_elim_blend  avx2  vpand vpor
+  native::s_work_elim_double_xor  avx2  vpand
+  native::s_work_elim_reconcile  avx2  vpaddd vpmaxud vpminud vpsubd
+  probe::saxpy_direct  avx2  vpaddd vpmulld
+Preflight passed for 20 lengths including empty slices and SIMD tails.
+All pairs passed. Medians in ns, effective GB/s, paired speedup quartiles.
+bench                                 size       native         pare     ratio     GB/s N     GB/s P  [Q1, Q3]   LLVM
+s111_prefix_sum                      32000       6125.0       2645.5    2.315x      41.80      96.77  [2.30, 2.33]  scalar
+s111_prefix_sum                    1048576     199467.5      86656.5    2.302x      42.06      96.80  [2.28, 2.32]  scalar
+s311_sat_add_reduction               32000       6102.0        948.0    6.437x      20.98     135.02  [6.40, 6.47]  scalar
+s311_sat_add_reduction             1048576     199462.0      60022.5    3.323x      21.03      69.88  [3.17, 3.79]  scalar
+s311_clamped_reduction_10pct         32000       6957.0        121.0   57.496x      18.40    1057.85  [56.57, 58.02]  scalar
+s311_clamped_reduction_10pct       1048576     228710.5       6223.5   36.749x      18.34     673.95  [35.38, 40.96]  scalar
+s311_clamped_reduction_100pct        32000      11094.0       1041.0   10.657x      11.54     122.96  [10.54, 10.69]  scalar
+s311_clamped_reduction_100pct      1048576     363268.5      65845.0    5.517x      11.55      63.70  [5.08, 6.08]  scalar
+s315_min_reduction_10pct             32000        615.5         86.0    7.157x     207.96    1488.37  [6.48, 7.36]  avx2
+s315_min_reduction_10pct           1048576      44025.0       4173.5   10.549x      95.27    1004.98  [10.18, 10.63]  avx2
+s315_min_reduction_100pct            32000        621.0        625.0    0.994x     206.12     204.80  [0.99, 1.01]  avx2
+s315_min_reduction_100pct          1048576      44390.5      39589.5    1.121x      94.49     105.94  [1.08, 1.13]  avx2
+s3110_find_first_ge_10pct            32000        626.0        102.0    6.137x     204.47    1254.90  [5.91, 6.20]  scalar
+s3110_find_first_ge_10pct          1048576      19957.5       2999.5    6.654x     210.16    1398.33  [6.60, 6.69]  scalar
+s3110_find_first_ge_100pct           32000       6109.5        890.0    6.865x      20.95     143.82  [6.83, 6.90]  scalar
+s3110_find_first_ge_100pct         1048576     199392.0      70534.5    2.827x      21.04      59.46  [2.78, 3.01]  scalar
+s_fusion_map_reduce_1pct             32000       9839.5         43.0  228.826x      13.01    2976.74  [223.99, 233.79]  avx2_map_scalar_reduce
+s_fusion_map_reduce_1pct           1048576     451421.0        976.0  462.522x       9.29    4297.44  [432.41, 481.36]  avx2_map_scalar_reduce
+s_fusion_map_reduce_1pct           8388608   10329694.0      17612.5  586.498x       3.25    1905.15  [562.90, 626.72]  avx2_map_scalar_reduce
+s_fusion_map_reduce_10pct            32000       9862.5        239.5   41.180x      12.98     534.45  [41.01, 41.38]  avx2_map_scalar_reduce
+s_fusion_map_reduce_10pct          1048576     470212.5       8369.5   56.182x       8.92     501.14  [50.22, 58.70]  avx2_map_scalar_reduce
+s_fusion_map_reduce_10pct          8388608   10458461.5     167825.0   62.318x       3.21     199.94  [58.05, 66.13]  avx2_map_scalar_reduce
+s_fusion_map_reduce_50pct            32000      10029.0       1097.0    9.142x      12.76     116.68  [9.10, 9.17]  avx2_map_scalar_reduce
+s_fusion_map_reduce_50pct          1048576     504795.0      41420.5   12.187x       8.31     101.26  [10.73, 12.94]  avx2_map_scalar_reduce
+s_fusion_map_reduce_50pct          8388608   10939331.0     865888.5   12.634x       3.07      38.75  [11.99, 13.45]  avx2_map_scalar_reduce
+s_fusion_map_reduce_100pct           32000      10217.5       2149.0    4.755x      12.53      59.56  [4.73, 4.77]  avx2_map_scalar_reduce
+s_fusion_map_reduce_100pct         1048576     492692.0      95489.0    5.160x       8.51      43.92  [4.80, 6.24]  avx2_map_scalar_reduce
+s_fusion_map_reduce_100pct         8388608   11148334.5    1719308.0    6.484x       3.01      19.52  [6.13, 6.78]  avx2_map_scalar_reduce
+s_fusion_3pass_pipeline              32000       4551.0       1801.0    2.527x      84.38     213.21  [2.51, 2.54]  avx2
+s_fusion_3pass_pipeline            1048576     307622.0     148042.5    2.078x      40.90      85.00  [1.98, 2.19]  avx2
+s_fusion_3pass_pipeline            8388608    5563385.0    2841357.0    1.958x      18.09      35.43  [1.86, 2.06]  avx2
+s_work_elim_reconcile                32000       1886.5       1891.5    0.997x     135.70     135.34  [0.99, 1.01]  avx2
+s_work_elim_reconcile              1048576     161077.0     148621.0    1.084x      52.08      56.44  [1.01, 1.14]  avx2
+s_work_elim_double_xor               32000       1904.0       1906.0    0.999x     134.45     134.31  [0.98, 1.01]  avx2
+s_work_elim_double_xor             1048576     146880.5     146907.0    1.000x      57.11      57.10  [0.95, 1.03]  avx2
+s_work_elim_blend                    32000       1879.0       1862.0    1.009x     204.36     206.23  [0.98, 1.03]  avx2
+s_work_elim_blend                  1048576     154126.5     157627.5    0.978x      81.64      79.83  [0.93, 1.03]  avx2
+s000_control_saxpy                   32000       1800.5       1794.0    1.004x     213.27     214.05  [0.99, 1.01]  avx2
+s000_control_saxpy                 1048576     154232.5     153614.0    1.004x      81.58      81.91  [0.95, 1.04]  avx2
+s311_control_wrapping_sum            32000        646.0        645.5    1.001x     198.14     198.30  [0.99, 1.01]  avx2
+s311_control_wrapping_sum          1048576      66625.0      68770.5    0.969x      62.95      60.99  [0.96, 1.01]  avx2
+saxpy_direct                         32000       1801.0       1793.0    1.004x     213.21     214.17  [1.00, 1.01]  avx2
+saxpy_direct                       1048576     150337.0     152298.5    0.987x      83.70      82.62  [0.92, 1.06]  avx2
+TSVC geometric mean (all, 41 rows, including both controls, excluding saxpy_direct): 5.8018x
+TSVC geometric mean (full scans, 26 rows, including both controls, excluding saxpy_direct): 2.1027x

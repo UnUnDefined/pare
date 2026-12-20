@@ -1,0 +1,307 @@
+-- Four independent YMM accumulators, each adding eight pairs or groups of four.
+-- item is the scalar product in 32-bit two's-complement representation.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleAssembly.Proofs.Lanes use joined-lanes, lane-joined, lane-lane, lane-lt
+from RattleAssembly.Operands use sign_extended
+from RattleAssembly.State use joined, lane, size8, size16, size32, size64
+from RattleAssembly.Vector use picked, on_integers, signed_products, byte_products, nearest
+from native.Nat use mod-mod, add-mod-mod, mul-le-mul_left
+from std.Bool use true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, ◌≡◌
+
+abbrev at32 : ℕ → ℕ → ℕ
+at32 v j = lane size32 j v
+
+abbrev sum8 : (ℕ → ℕ) → ℕ
+sum8 f = f 0 + f 1 + f 2 + f 3 + f 4 + f 5 + f 6 + f 7
+
+abbrev stripes : ℕ → ℕ
+stripes v = sum8 (at32 v)
+
+abbrev pub total : (a b c d : ℕ) → ℕ
+total a b c d = (stripes a + stripes b + stripes c + stripes d) % 2 ^ 32
+
+clear : (v : ℕ) → ((j : ℕ) → j < 8 → at32 v j ≡ 0) → stripes v ≡ 0
+clear v h = rw (h 0 omega, h 1 omega, h 2 omega, h 3 omega,
+                h 4 omega, h 5 omega, h 6 omega, h 7 omega)
+
+pub empty : (a b c d : ℕ)
+    → ((j : ℕ) → j < 8 → at32 a j ≡ 0)
+    → ((j : ℕ) → j < 8 → at32 b j ≡ 0)
+    → ((j : ℕ) → j < 8 → at32 c j ≡ 0)
+    → ((j : ℕ) → j < 8 → at32 d j ≡ 0)
+    → total a b c d ≡ 0
+empty a b c d ha hb hc hd = rw (clear a ha, clear b hb, clear c hc, clear d hd)
+
+-- The accumulator proof is independent of how many products make up a lane.
+abbrev Updated : (ℕ → ℕ) → ℕ → ℕ → Type 0
+Updated terms a x = (j : ℕ) → j < 8 → at32 x j ≡ (at32 a j + terms j) % 2 ^ 32
+
+vector : (terms : ℕ → ℕ) (a x : ℕ) → Updated terms a x
+    → stripes x % 2 ^ 32 ≡ (stripes a + sum8 terms) % 2 ^ 32
+vector terms a x lanes =
+    rw (lanes 0 omega, lanes 1 omega, lanes 2 omega, lanes 3 omega,
+        lanes 4 omega, lanes 5 omega, lanes 6 omega, lanes 7 omega) omega
+
+mod _ (item : ℕ → ℕ) where
+  pub reference : ℕ → ℕ
+  reference zero = 0
+  reference (suc i) = (reference i + item i) % 2 ^ 32
+
+  pub start : reference 0 ≡ 0
+  unfolding reference
+  start = refl
+
+  pub next : (i : ℕ) → reference (i + 1) ≡ (reference i + item i) % 2 ^ 32
+  unfolding reference
+  next i = let e : i + 1 ≡ suc i = omega in rw e
+
+  pub bounded : (i : ℕ) → reference i < 2 ^ 32
+  unfolding reference
+  bounded zero = omega
+  bounded (suc i) = omega
+
+  -- One lane processes either two words or four restricted byte products.
+  mod _ (stride : ℕ) (terms : ℕ → ℕ → ℕ)
+      (step : (i j : ℕ)
+          → reference (i + stride * suc j) ≡ (reference (i + stride * j) + terms i j) % 2 ^ 32)
+      where
+    chunk : (i : ℕ) → reference (i + stride * 8) ≡ (reference i + sum8 (terms i)) % 2 ^ 32
+    chunk i =
+        let first : i + stride * 0 ≡ i = omega in
+        rw (step i 7, step i 6, step i 5, step i 4, step i 3, step i 2, step i 1, step i 0,
+            first) omega
+
+    four : (i a b c d x y z w : ℕ) → total a b c d ≡ reference i
+        → Updated (terms i) a x → Updated (terms (i + stride * 8)) b y
+        → Updated (terms (i + stride * 16)) c z → Updated (terms (i + stride * 24)) d w
+        → total x y z w ≡ reference (i + stride * 32)
+    four i a b c d x y z w inv ha hb hc hd =
+        let p : i + stride * 8 + stride * 8 ≡ i + stride * 16 = omega in
+        let q : i + stride * 16 + stride * 8 ≡ i + stride * 24 = omega in
+        let r : i + stride * 24 + stride * 8 ≡ i + stride * 32 = omega in
+        rw (← ap reference r, chunk (i + stride * 24), ← ap reference q, chunk (i + stride * 16),
+            ← ap reference p, chunk (i + stride * 8), chunk i)
+          (omega only (inv, vector (terms i) a x ha, vector (terms (i + stride * 8)) b y hb,
+              vector (terms (i + stride * 16)) c z hc, vector (terms (i + stride * 24)) d w hd))
+
+  abbrev pair : (i j : ℕ) → ℕ
+  pair i j = (item (i + 2 * j) + item (i + 2 * j + 1)) % 2 ^ 32
+
+  pub batch : (i a b c d x y z w : ℕ) → total a b c d ≡ reference i
+      → Updated (pair i) a x → Updated (pair (i + 16)) b y
+      → Updated (pair (i + 32)) c z → Updated (pair (i + 48)) d w
+      → total x y z w ≡ reference (i + 64)
+  batch = four 2 pair λ i j.
+      let k = i + 2 * j in
+      let two : i + 2 * suc j ≡ k + 1 + 1 = omega in
+      rw (two, next (k + 1), next k) omega
+
+  abbrev group4 : (i j : ℕ) → ℕ
+  group4 i j =
+      let k = i + 4 * j in
+      (item k + item (k + 1) + item (k + 2) + item (k + 3)) % 2 ^ 32
+
+  pub batch128 : (i a b c d x y z w : ℕ) → total a b c d ≡ reference i
+      → Updated (group4 i) a x → Updated (group4 (i + 32)) b y
+      → Updated (group4 (i + 64)) c z → Updated (group4 (i + 96)) d w
+      → total x y z w ≡ reference (i + 128)
+  batch128 = four 4 group4 λ i j.
+      let k = i + 4 * j in
+      let fourth : i + 4 * suc j ≡ k + 3 + 1 = omega in
+      let third : k + 3 ≡ k + 2 + 1 = omega in
+      let second : k + 2 ≡ k + 1 + 1 = omega in
+      rw (fourth, next (k + 3), ap reference third, next (k + 2), ap reference second,
+          next (k + 1), next k) omega
+
+-- Horizontal reduction. Keep the exact order of the machine shuffles here
+-- so a different shuffle or grouping cannot be silently accepted.
+pub high : (v i : ℕ) → i < 4 → at32 (v / 2 ^ 128 % 2 ^ 128) i ≡ at32 v (4 + i)
+high v i bound =
+    rw (← joined-lanes size32 4 4 v, lane-joined size32 i 4 _ bound)
+      (omega (lane-lt size32 (4 + i) v))
+
+abbrev plus : (count a b : ℕ) → ℕ
+plus count a b = joined size32 count (λ j. at32 a j + at32 b j)
+
+abbrev shuffle : (v order : ℕ) → ℕ
+shuffle v order = joined size32 4 (λ j. at32 v (picked order j))
+
+pub horizontal : (a b c d : ℕ)
+    → let v = plus 8 (plus 8 a b) (plus 8 c d) in
+      let x = plus 4 v (v / 2 ^ 128 % 2 ^ 128) in
+      let y = plus 4 x (shuffle x 78) in
+      let z = plus 4 y (shuffle y 177) in
+      at32 z 0 % 2 ^ 32 ≡ total a b c d
+horizontal a b c d =
+    let l0 : 0 < 4 = omega in
+    let l1 : 1 < 4 = omega in
+    let l2 : 2 < 4 = omega in
+    let l3 : 3 < 4 = omega in
+    let b0 : 0 < 8 = omega in
+    let b1 : 1 < 8 = omega in
+    let b2 : 2 < 8 = omega in
+    let b3 : 3 < 8 = omega in
+    let b4 : 4 < 8 = omega in
+    let b5 : 5 < 8 = omega in
+    let b6 : 6 < 8 = omega in
+    let b7 : 7 < 8 = omega in
+    simp (lane-joined, high, mod-mod) omega
+
+abbrev pub prod16 : ℕ → ℕ → ℕ
+prod16 a b = sign_extended size16 size32 (a % 2 ^ 16) * sign_extended size16 size32 (b % 2 ^ 16)
+
+abbrev pub prod8 : ℕ → ℕ → ℕ
+prod8 a b = (a % 2 ^ 8) * sign_extended size8 size32 (b % 2 ^ 8)
+
+abbrev madd : ℕ → ℕ → ℕ
+madd a b = joined size32 8 λ k.
+    on_integers signed_products size32 (lane size32 k a) (lane size32 k b)
+
+abbrev load16 : (ℕ → ℕ) → ℕ → ℕ
+load16 f i = joined size16 16 λ k. f (i + k)
+
+pub pair16 : (f g : ℕ → ℕ) (i j : ℕ) → j < 8
+    → lane size32 j (madd (load16 f i) (load16 g i))
+      ≡ (prod16 (f (i + 2 * j)) (g (i + 2 * j))
+         + prod16 (f (i + 2 * j + 1)) (g (i + 2 * j + 1))) % 2 ^ 32
+pair16 f g i j bound =
+    let even : 2 * j + 0 < 16 = omega in
+    let odd : 2 * j + 1 < 16 = omega in
+    let low : i + (2 * j + 0) ≡ i + 2 * j = omega in
+    let high : i + (2 * j + 1) ≡ i + 2 * j + 1 = omega in
+    simp (lane-joined, lane-lane size16 size32 2 0 j _ refl omega,
+        lane-lane size16 size32 2 1 j _ refl omega, low, high) omega
+
+unsigned8 : (a : ℕ)
+    → sign_extended size16 size32 (a % 2 ^ 8 % 2 ^ 16) ≡ a % 2 ^ 8
+unsigned8 a = grind_qf
+
+signed8 : (b : ℕ)
+    → sign_extended size16 size32 (sign_extended size8 size16 (b % 2 ^ 8) % 2 ^ 16)
+      ≡ sign_extended size8 size32 (b % 2 ^ 8)
+signed8 b = grind_qf
+
+abbrev load8 : (ℕ → ℕ) → ℕ → ℕ
+load8 f i = joined size8 16 λ k. f (i + k)
+
+abbrev zx : ℕ → ℕ
+zx a = joined size16 16 λ k. lane size8 k a
+
+abbrev sx : ℕ → ℕ
+sx b = joined size16 16 λ k. sign_extended size8 size16 (lane size8 k b)
+
+pub pair8 : (f g : ℕ → ℕ) (i j : ℕ) → j < 8
+    → lane size32 j (madd (zx (load8 f i)) (sx (load8 g i)))
+      ≡ (prod8 (f (i + 2 * j)) (g (i + 2 * j))
+         + prod8 (f (i + 2 * j + 1)) (g (i + 2 * j + 1))) % 2 ^ 32
+pair8 f g i j bound =
+    let even : 2 * j + 0 < 16 = omega in
+    let odd : 2 * j + 1 < 16 = omega in
+    let low : i + (2 * j + 0) ≡ i + 2 * j = omega in
+    let high : i + (2 * j + 1) ≡ i + 2 * j + 1 = omega in
+    simp (lane-joined, lane-lane size16 size32 2 0 j _ refl omega,
+        lane-lane size16 size32 2 1 j _ refl omega, low, high, unsigned8, signed8) omega
+
+cast16 : (x : ℕ)
+    → sign_extended size16 size64 (x % 2 ^ 16) % 2 ^ 32 ≡ sign_extended size16 size32 (x % 2 ^ 16)
+cast16 x = grind_qf
+
+cast8 : (x : ℕ)
+    → sign_extended size8 size64 (x % 2 ^ 8) % 2 ^ 32 ≡ sign_extended size8 size32 (x % 2 ^ 8)
+cast8 x = grind_qf
+
+castu8 : (x : ℕ) → x % 2 ^ 8 % 2 ^ 32 ≡ x % 2 ^ 8
+castu8 x = omega
+
+pub tail16 : (x a b : ℕ)
+    → (x % 2 ^ 32 + (sign_extended size16 size64 (a % 2 ^ 16) % 2 ^ 32
+        * (sign_extended size16 size64 (b % 2 ^ 16) % 2 ^ 32)) % 2 ^ 32 % 2 ^ 32)
+        % 2 ^ 32 % 2 ^ 32 ≡ (x % 2 ^ 32 + prod16 a b) % 2 ^ 32
+tail16 x a b = simp (cast16, mod-mod, add-mod-mod)
+
+pub tail8 : (x a b : ℕ)
+    → (x % 2 ^ 32 + (a % 2 ^ 8 % 2 ^ 32
+        * (sign_extended size8 size64 (b % 2 ^ 8) % 2 ^ 32)) % 2 ^ 32 % 2 ^ 32)
+        % 2 ^ 32 % 2 ^ 32 ≡ (x % 2 ^ 32 + prod8 a b) % 2 ^ 32
+tail8 x a b = simp (cast8, castu8, mod-mod, add-mod-mod)
+
+-- Bias the 32-bit word by 127*128 so both signed bounds become one unsigned bound.
+biased : (x y : ℕ) → x < 128 → y < 256
+    → (x * sign_extended size8 size32 y + 16256) % 2 ^ 32 ≤ 32385
+biased x y hx hy =
+    let cases : (y < 128) ⊎ (128 ≤ y) = omega in
+    elim cases [
+      | inl pos ↦
+        let h : sign_extended size8 size32 y ≡ y = grind_qf in
+        let p : x * y ≤ x * 127 = mul-le-mul_left x omega in
+        rw h omega
+      | inr neg ↦
+        let h : sign_extended size8 size32 y ≡ y + 4294967040 = grind_qf in
+        let p : x * 128 ≤ x * y = mul-le-mul_left x neg in
+        let q : x * y ≤ x * 255 = mul-le-mul_left x omega in
+        rw h omega
+    ]
+
+unclamped : (n : ℕ) → (n + 32512) % 2 ^ 32 ≤ 64770
+    → sign_extended size16 size32 (nearest true size16 (n % 2 ^ 32) % 2 ^ 16)
+      ≡ n % 2 ^ 32
+unclamped n h = grind_qf
+
+safe_pair : (a b c d : ℕ)
+    → let p = prod8 (a % 128) b in
+      let q = prod8 (c % 128) d in
+      sign_extended size16 size32 (nearest true size16 ((0 + p + q) % 2 ^ 32) % 2 ^ 16)
+      ≡ (p + q) % 2 ^ 32
+safe_pair a b c d =
+    let p = prod8 (a % 128) b in
+    let q = prod8 (c % 128) d in
+    let low = biased (a % 128 % 2 ^ 8) (b % 2 ^ 8) omega omega in
+    let high = biased (c % 128 % 2 ^ 8) (d % 2 ^ 8) omega omega in
+    let eq : 0 + p + q ≡ p + q = omega in
+    rw eq (unclamped (p + q) omega)
+
+abbrev byte_pairs : (a b : ℕ → ℕ) → ℕ → ℕ
+byte_pairs a b i =
+    let u = joined size8 32 λ k. a (i + k) % 128 in
+    let v = joined size8 32 λ k. b (i + k) % 2 ^ 8 in
+    joined size16 16 λ k. on_integers byte_products size16 (lane size16 k u) (lane size16 k v)
+
+abbrev item7 : (a b : ℕ → ℕ) → ℕ → ℕ
+item7 a b i = prod8 (a i % 128) (b i)
+
+pair7 : (a b : ℕ → ℕ) (i j : ℕ) → j < 16
+    → sign_extended size16 size32 (lane size16 j (byte_pairs a b i))
+      ≡ (item7 a b (i + 2 * j) + item7 a b (i + 2 * j + 1)) % 2 ^ 32
+pair7 a b i j bound =
+    let even : 2 * j + 0 < 32 = omega in
+    let odd : 2 * j + 1 < 32 = omega in
+    let low : i + (2 * j + 0) ≡ i + 2 * j = omega in
+    let high : i + (2 * j + 1) ≡ i + 2 * j + 1 = omega in
+    simp (lane-joined, lane-lane size8 size16 2 0 j _ refl omega,
+        lane-lane size8 size16 2 1 j _ refl omega, low, high, mod-mod)
+      (safe_pair (a (i + 2 * j)) (b (i + 2 * j)) (a (i + 2 * j + 1)) (b (i + 2 * j + 1)))
+
+pub quad7 : (a b : ℕ → ℕ) (ones i j : ℕ) → j < 8
+    → ((k : ℕ) → k < 16 → lane size16 k ones ≡ 1)
+    → lane size32 j (madd (byte_pairs a b i) ones)
+      ≡ (item7 a b (i + 4 * j) + item7 a b (i + 4 * j + 1)
+        + item7 a b (i + 4 * j + 2) + item7 a b (i + 4 * j + 3)) % 2 ^ 32
+quad7 a b ones i j bound all =
+    let even : 2 * j + 0 < 16 = omega in
+    let odd : 2 * j + 1 < 16 = omega in
+    let low : i + 2 * (2 * j + 0) ≡ i + 4 * j = omega in
+    let high : i + 2 * (2 * j + 1) ≡ i + 4 * j + 2 = omega in
+    let last : i + 4 * j + 2 + 1 ≡ i + 4 * j + 3 = omega in
+    simp (lane-joined size32 j 8 _ bound, lane-lane size16 size32 2 0 j _ refl omega,
+        lane-lane size16 size32 2 1 j _ refl omega, all, pair7, low, high, last) omega
+
+pub tail7 : (x a b : ℕ)
+    → (x % 2 ^ 32 + (a % 128 % 2 ^ 32
+        * (sign_extended size8 size64 (b % 2 ^ 8) % 2 ^ 32)) % 2 ^ 32 % 2 ^ 32)
+        % 2 ^ 32 % 2 ^ 32 ≡ (x % 2 ^ 32 + prod8 (a % 128) b) % 2 ^ 32
+tail7 x a b =
+    let cut : a % 128 % 2 ^ 8 ≡ a % 128 = omega in
+    let small : a % 128 % 2 ^ 32 ≡ a % 128 = omega in
+    simp (cast8, mod-mod, add-mod-mod, cut, small)

@@ -1,0 +1,12 @@
+# Source and reports only. Runtime artifacts belong in /var/tmp/pare-real-llm/.
+*
+!.gitignore
+!*.rs
+!*.sh
+!*.py
+!*.md
+*.bin
+*.c
+*.o
+*.rlib
+__pycache__/

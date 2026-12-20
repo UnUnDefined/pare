@@ -1,0 +1,204 @@
+-- Laws used to change the parenthesization of an unsigned left fold.
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Operands use is_negative
+from RattleAssembly.Proofs.Lanes use joined-cong, joined-lanes, lane-joined, lane-lt
+from RattleAssembly.State use joined, lane, size32, size8
+from RattleAssembly.Vector use mask, with_bits
+from native.Bool use eqb
+from std.Bool use not, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Op : Type 0
+Op = ℕ → ℕ → ℕ
+
+pub record Laws (op : Op) (id stop : ℕ) : Type 0 where
+  pub assoc : (x y z : ℕ) → op (op x y) z ≡ op x (op y z)
+  pub comm : (x y : ℕ) → op x y ≡ op y x
+  pub absorbs : (x : ℕ) → op stop x ≡ stop
+  pub unit : (x y : ℕ) → x < 2 ^ 32 → op (op x id) y ≡ op x y
+  pub stable : op id id ≡ id
+  pub fits : (x y : ℕ) → x < 2 ^ 32 → y < 2 ^ 32 → op x y < 2 ^ 32
+
+abbrev pub at32 : ℕ → ℕ → ℕ
+at32 v i = lane size32 i v
+
+pub high : (v i : ℕ) → i < 4 → at32 (v / 2 ^ 128 % 2 ^ 128) i ≡ at32 v (4 + i)
+high v i bound =
+    rw (← joined-lanes size32 4 4 v, lane-joined size32 i 4 _ bound)
+      (omega (lane-lt size32 (4 + i) v))
+
+-- Reduction in the order of vextracti128, then shuffles 0x4e and 0xb1.
+mod _ (op : Op) where
+  abbrev pub tree : (f : ℕ → ℕ) → ℕ
+  tree f = op (op (op (f 0) (f 4)) (op (f 2) (f 6))) (op (op (f 1) (f 5)) (op (f 3) (f 7)))
+
+  abbrev pub horizontal : ℕ → ℕ
+  horizontal v = tree (at32 v)
+
+  pub fold : (f : ℕ → ℕ) (x n : ℕ) → ℕ
+  fold f x zero = x
+  fold f x (suc n) = op (fold f x n) (f n)
+
+  pub next : (f : ℕ → ℕ) (x i : ℕ) → fold f x (i + 1) ≡ op (fold f x i) (f i)
+  unfolding fold
+  next f x i = let e : i + 1 ≡ suc i = omega in rw e
+
+  pub start : (f : ℕ → ℕ) (x : ℕ) → fold f x 0 ≡ x
+  unfolding fold
+  start f x = refl
+
+  pub congruent : (f g : ℕ → ℕ) → ((i : ℕ) → i < 8 → f i ≡ g i) → tree f ≡ tree g
+  congruent f g same = rw (same 0 omega, same 1 omega, same 2 omega, same 3 omega, same 4 omega,
+      same 5 omega, same 6 omega, same 7 omega)
+
+  mod _ (id stop : ℕ) (law : Laws op id stop) where
+    cross : (a b c d : ℕ) → op (op a b) (op c d) ≡ op (op a c) (op b d)
+    cross a b c d =
+        rw (law.assoc a b _, ← law.assoc b c d, law.comm b c, law.assoc c b d, ← law.assoc a c _)
+
+    pub uniform : (v : ℕ) → ((i : ℕ) → i < 8 → at32 v i ≡ id) → horizontal v ≡ id
+    uniform v all = congruent (at32 v) (λ _. id) all ∙ simp law.stable
+
+    merge : (v w : ℕ → ℕ) → tree (λ i. op (v i) (w i)) ≡ op (tree v) (tree w)
+    merge v w = rw (cross (v 0) _ _ _, cross (v 2) _ _ _, cross (v 1) _ _ _, cross (v 3) _ _ _,
+        cross (op (v 0) _) _ _ _, cross (op (v 1) _) _ _ _, cross (op (op (v 0) _) _) _ _ _)
+
+    pub eight : (f : ℕ → ℕ) (x i : ℕ) → op (fold f x i) (tree λ j. f (i + j)) ≡ fold f x (i + 8)
+    eight f x i =
+        let t = λ (j : ℕ). f (i + j) in
+        let first : i + 0 ≡ i = omega in
+        let step : (j : ℕ) → fold f x (i + suc j) ≡ op (fold f x (i + j)) (t j) =
+          λ j. rw (← next f x (i + j)) (ap (fold f x) omega) in
+        rw (cross (t 0) (t 4) (t 2) (t 6), cross (t 1) (t 5) (t 3) (t 7),
+            cross (op (t 0) (t 2)) _ _ _, cross (t 0) (t 2) (t 1) (t 3),
+            cross (t 4) (t 6) (t 5) (t 7), step 7, step 6, step 5, step 4, step 3, step 2, step 1,
+            step 0, first)
+          (simp law.assoc)
+
+    pub remains : (f : ℕ → ℕ) (x i n : ℕ) → i ≤ n → fold f x i ≡ stop → fold f x n ≡ stop
+    unfolding fold
+    remains f x i zero bound hit = let same : i ≡ 0 = omega in sym (ap (fold f x) same) ∙ hit
+    remains f x i (suc n) bound hit =
+        let cases : (i ≡ suc n) ⊎ (i ≤ n) = omega in
+        elim cases [
+          | inl last ↦ sym (ap (fold f x) last) ∙ hit
+          | inr before ↦ rw (remains f x i n before hit, law.absorbs)
+        ]
+
+    split : (a b : ℕ) → (op a b ≡ stop → ⊥) → (a ≡ stop → ⊥) × (b ≡ stop → ⊥)
+    split a b miss = (λ e. miss (rw (e, law.absorbs)), λ e. miss (rw (e, law.comm, law.absorbs)))
+
+    missed : (v : ℕ) → (horizontal v ≡ stop → ⊥) → (i : ℕ) → i < 8 → at32 v i ≡ stop → ⊥
+    missed v miss i bound =
+        let t = at32 v in
+        let h =
+          split (op (op (t 0) (t 4)) (op (t 2) (t 6))) (op (op (t 1) (t 5)) (op (t 3) (t 7)))
+            miss in
+        let a = split (op (t 0) (t 4)) (op (t 2) (t 6)) h.0 in
+        let b = split (op (t 1) (t 5)) (op (t 3) (t 7)) h.1 in
+        let parts : (i ≡ 0) ⊎ (i ≡ 1) ⊎ (i ≡ 2) ⊎ (i ≡ 3) ⊎ (i ≡ 4) ⊎ (i ≡ 5) ⊎ (i ≡ 6) ⊎ (i ≡ 7) =
+          omega in
+        grind_qf only (parts, split (t 0) (t 4) a.0, split (t 2) (t 6) a.1, split (t 1) (t 5) b.0,
+          split (t 3) (t 7) b.1)
+
+    -- If the horizontal result differs, every compare lane is clear.
+    -- Thus even the byte sign mask must be zero, contradicting JNZ.
+    pub triggered : (v w : ℕ)
+        → ((i : ℕ) → i < 8 → at32 w i ≡ stop)
+        → let flags = joined size32 8 λ i. mask size32 (eqb (at32 v i) (at32 w i)) in
+          let m = with_bits 32 λ j. is_negative size8 (lane size8 j flags) in
+          not (eqb (bit_and m m) 0) ≡ true → horizontal v ≡ stop
+    unfolding with_bits joined lane
+    triggered v w broadcast taken =
+        let cases : (horizontal v ≡ stop) ⊎ (horizontal v ≡ stop → ⊥) = omega in
+        elim cases [
+          | inl hit ↦ hit
+          | inr miss ↦
+              let clear =
+                joined-cong size32 8 (λ i. mask size32 (eqb (at32 v i) (at32 w i))) (λ _. 0)
+                  λ i b. grind_qf only (broadcast i b, missed v miss i b) in
+              let bad = rw clear at taken in absurd (grind_qf only bad)
+        ]
+
+    pub bounded :
+        (f : ℕ → ℕ) (x n : ℕ) → x < 2 ^ 32 → ((j : ℕ) → f j < 2 ^ 32) → fold f x n < 2 ^ 32
+    unfolding fold
+    bounded f x zero small all = small
+    bounded f x (suc n) small all = law.fits _ _ (bounded f x n small all) (all n)
+
+    -- A batch is four adjacent, disjoint vectors. The invariant is
+    -- extensional so min(init,k) need not equal init for an empty input.
+    abbrev pub Prefix : (f : ℕ → ℕ) (x i v : ℕ) → Type 0
+    Prefix f x i v = (z : ℕ) → op (op x (horizontal v)) z ≡ op (fold f x i) z
+
+    pub batch : (f : ℕ → ℕ) (x i v u : ℕ)
+        → Prefix f x i v
+        → ((j : ℕ)
+            → j < 8
+            → at32 u j
+              ≡ op
+                  (at32 v j)
+                  (op (op (f (i + j)) (f (i + 8 + j))) (op (f (i + 16 + j)) (f (i + 24 + j)))))
+        → op x (horizontal u) ≡ fold f x (i + 32)
+    batch f x i v u before lanes =
+        let a = λ (j : ℕ). f (i + j) in
+        let b = λ (j : ℕ). f (i + 8 + j) in
+        let c = λ (j : ℕ). f (i + 16 + j) in
+        let d = λ (j : ℕ). f (i + 24 + j) in
+        let ab = λ (j : ℕ). op (a j) (b j) in
+        let cd = λ (j : ℕ). op (c j) (d j) in
+        let totals = λ (j : ℕ). op (ab j) (cd j) in
+        let eq = congruent (at32 u) (λ j. op (at32 v j) (totals j)) lanes in
+        let p : i + 8 + 8 ≡ i + 16 = omega in
+        let q : i + 16 + 8 ≡ i + 24 = omega in
+        let r : i + 24 + 8 ≡ i + 32 = omega in
+        rw (eq, merge (at32 v) totals, merge ab cd, merge a b, merge c d,
+          ← law.assoc x (horizontal v) _, before, ← law.assoc (fold f x i) _ _,
+          ← law.assoc (fold f x i) _ _, eight f x i, eight f x (i + 8), p,
+          ← law.assoc (fold f x (i + 16)) _ _, eight f x (i + 16), q, eight f x (i + 24), r)
+
+    -- Four independent 32-element runs. Each is one load followed by
+    -- three memory-source operations, with no cross-run dependence.
+    abbrev group : (f : ℕ → ℕ) (i j : ℕ) → ℕ
+    group f i j = op (op (op (f (i + j)) (f (i + 8 + j))) (f (i + 16 + j))) (f (i + 24 + j))
+
+    group_step : (f : ℕ → ℕ) (x i : ℕ)
+        → op (fold f x i) (tree (group f i)) ≡ fold f x (i + 32)
+    group_step f x i =
+        let a = λ (j : ℕ). f (i + j) in
+        let b = λ (j : ℕ). f (i + 8 + j) in
+        let c = λ (j : ℕ). f (i + 16 + j) in
+        let d = λ (j : ℕ). f (i + 24 + j) in
+        let ab = λ (j : ℕ). op (a j) (b j) in
+        let abc = λ (j : ℕ). op (ab j) (c j) in
+        let p : i + 8 + 8 ≡ i + 16 = omega in
+        let q : i + 16 + 8 ≡ i + 24 = omega in
+        let r : i + 24 + 8 ≡ i + 32 = omega in
+        rw (merge abc d, merge ab c, merge a b, ← law.assoc (fold f x i) _ _,
+            ← law.assoc (fold f x i) _ _, ← law.assoc (fold f x i) _ _,
+            eight f x i, eight f x (i + 8), p, eight f x (i + 16), q, eight f x (i + 24), r)
+
+    pub batch128 : (f : ℕ → ℕ) (x i v u : ℕ)
+        → Prefix f x i v
+        → ((j : ℕ) → j < 8 → at32 u j ≡ op (at32 v j)
+              (op (op (group f i j) (group f (i + 32) j))
+                  (op (group f (i + 64) j) (group f (i + 96) j))))
+        → op x (horizontal u) ≡ fold f x (i + 128)
+    batch128 f x i v u before lanes =
+        let a = group f i in
+        let b = group f (i + 32) in
+        let c = group f (i + 64) in
+        let d = group f (i + 96) in
+        let ab = λ (j : ℕ). op (a j) (b j) in
+        let cd = λ (j : ℕ). op (c j) (d j) in
+        let totals = λ (j : ℕ). op (ab j) (cd j) in
+        let eq = congruent (at32 u) (λ j. op (at32 v j) (totals j)) lanes in
+        let p : i + 32 + 32 ≡ i + 64 = omega in
+        let q : i + 64 + 32 ≡ i + 96 = omega in
+        let r : i + 96 + 32 ≡ i + 128 = omega in
+        rw (eq, merge (at32 v) totals, merge ab cd, merge a b, merge c d,
+          ← law.assoc x (horizontal v) _, before, ← law.assoc (fold f x i) _ _,
+          ← law.assoc (fold f x i) _ _, group_step f x i, group_step f x (i + 32), p,
+          ← law.assoc (fold f x (i + 64)) _ _, group_step f x (i + 64), q,
+          group_step f x (i + 96), r)

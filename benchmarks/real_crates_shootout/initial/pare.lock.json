@@ -1,0 +1,18 @@
+{
+  "schema_version": "pare.fast.lock.v1",
+  "source": "src/kernels.rs",
+  "source_sha256": "f28502280029d0f44e6e14ce878daf2082c7fbc399de458b0d485f512c895280",
+  "elapsed_us": 383,
+  "verified_hits": 8,
+  "cache_misses": 0,
+  "kernels": [
+    {"function":"pare_find_delim4","canonical_ir":"bytes:find_first_delim4","family":"bytes","symbol":"find_first_delim4","gate":"promoted_rattle","bytes":384,"bytes_sha256":"1d06c121c40a861735d0b5e638f577824bbbbc5cb2326d4ceaf1177440551b14","bridge_sha256":"8362ee0f7403db663b717b982123b733ad342fb0ad68b5a6404bd3c087c99ed0","emitted_sha256":"be703154e6010ec582c20fae7d26e7271034ab3d09e2cec1936e5abbecaa1eaa","axioms":[]},
+    {"function":"pare_find_non_ascii","canonical_ir":"bytes:find_first_non_ascii","family":"bytes","symbol":"find_first_non_ascii","gate":"promoted_rattle","bytes":195,"bytes_sha256":"5f23873a32826bad4a64ee08f2bfb797919a54668291f24cc11b80f425f20144","bridge_sha256":"a0598cf1295cc116f435d7dfd86723f55175901632bad16af5e561cc869d30af","emitted_sha256":"1a65097767ad8d40feb1fbf9b2fb2a925553e16075205b0c76d9232382f6181d","axioms":[]},
+    {"function":"pare_count_byte","canonical_ir":"bytes:count_byte","family":"bytes","symbol":"count_byte","gate":"promoted_rattle","bytes":163,"bytes_sha256":"0b9ecca0faa8130b4a1ba0d80fa6faac933fc2530526816dd018b487410cfff7","bridge_sha256":"d2d7fcf93565a6ec4386639b7ec38e05f5ce417d5b915f77ab4e980ddc5a6a7c","emitted_sha256":"32f75ffdb6de2268f5573d94aa7dfce93637ab89a51fd28f060d40d476e31817","axioms":[]},
+    {"function":"pare_count_bytes4","canonical_ir":"lut:count_bytes4","family":"lut","symbol":"pare_count_dna4","gate":"promoted_rattle","bytes":342,"bytes_sha256":"de7306ae7f4c970daacf9337e1c01b0e43575d4507aabc14504cb7bd077e041c","bridge_sha256":"2de0129482666487dd2b3785aa5b761f2d1898d69934d30a67242aea7465d9cc","emitted_sha256":"ab857079fdde1601ef8d720b72ed3fe827a53701e5d7a7aee5909cef6c91405e","axioms":[]},
+    {"function":"pare_index_delim2","canonical_ir":"stage1:index_delim2_u32","family":"stage1","symbol":"pare_index_delim2_u32","gate":"promoted_rattle","bytes":189,"bytes_sha256":"29fc24c238444a88374de62b15e123fa08c93d3b7eb8aa4f54fa656ddf5f14a7","bridge_sha256":"58e7f851252d4388dcc14383cc1eea263f78cc10c17652fbc40f83f54905e9ab","emitted_sha256":"6c1f4a83c768a0f3f077ba17aba3f2e8670938c691120d53137f2a8e198afdb8","axioms":[]},
+    {"function":"pare_index_delim4","canonical_ir":"stage1:index_delim4_u32","family":"stage1","symbol":"pare_index_delim4_u32","gate":"promoted_rattle","bytes":260,"bytes_sha256":"0fa3551ed6d7b347cb0efd41324e09b26b783476adb7c3f2f17c1625e9cbf0e1","bridge_sha256":"51440cff62c002c204d56d1f2c75fb1447f447296ccea892387f23afa8bf7a77","emitted_sha256":"c8ba4f5bb0a2fb8504fdc58e1d730873e6c5b33092631a9048e8ab6e3207fbd9","axioms":[]},
+    {"function":"pare_ascii_to_upper","canonical_ir":"lut:ascii_to_upper","family":"lut","symbol":"pare_ascii_to_upper","gate":"promoted_rattle","bytes":247,"bytes_sha256":"804864e0db227e0d15f1dbd69c1ae0091350888804799dce76bcb8738a17d579","bridge_sha256":"e63711100b866861eb4ac2ebea0a261cb351fd6f0f621de957161623faebfc4c","emitted_sha256":"73131e3092db67460d2db398e08aca7d1f4a513aa2d7a9005adc7d58fe207fc8","axioms":[]},
+    {"function":"pare_dna_revcomp","canonical_ir":"lut:dna_revcomp","family":"lut","symbol":"pare_dna_revcomp","gate":"promoted_rattle","bytes":355,"bytes_sha256":"9112f34d4185857cbec0a8245c04e5d376e59bdcf9ea24c54ea62425231e5e29","bridge_sha256":"947f27a497c43f925ee392d4f34f388990d1c8e38368e9f325d749f22f51df47","emitted_sha256":"b98aa8fa9d0c382d58b5505ca533d1493f420252085703fbad225f7f39e29c08","axioms":[]}
+  ]
+}
