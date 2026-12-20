@@ -1,0 +1,13 @@
+-- Binary64 bit patterns. Source, multiplier, addend is the NaN priority
+-- order for both FMA231 (SAXPY) and FMA132 (affine and ReLU).
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from RattleAssembly.Floats use fusing, greatest, on_floats
+from RattleAssembly.Operands use width64
+from std.Bool use false
+
+abbrev pub fused64 : ℕ → ℕ → ℕ → ℕ
+fused64 x scale addend = fusing false false width64 (x % 2 ^ 64) scale addend % 2 ^ 64
+
+-- MAXPD returns its second input (+0 here) on a tie or unordered comparison.
+abbrev pub positive : ℕ → ℕ
+positive x = on_floats greatest width64 0 x 0 % 2 ^ 64

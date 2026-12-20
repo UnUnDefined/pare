@@ -1,0 +1,212 @@
+-- The table is the sixteen nibble populations repeated in both 128-bit halves.
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Operands use invert
+from RattleAssembly.Proofs.Bits use total-cong
+from RattleAssembly.Proofs.Lanes use lane-joined, lane-lane, lane-lt
+from RattleAssembly.Scalar use ones
+from RattleAssembly.State use joined, lane, size8, size64
+from RattleAssembly.Vector use byte_distances, in_blocks, look_up, on_integers, picked, total
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eq_of_all_below
+from native.Nat use div-div-eq-div-mul
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub table : ℕ
+table = 1814572695003097259985962941012608957738865920918627710189656646957328826624
+
+abbrev pub mask : ℕ
+mask = joined size8 32 λ _. 15
+
+abbrev byte : ℕ → ℕ → ℕ
+byte v j = lane size8 j v
+
+abbrev pub word : ℕ → ℕ → ℕ
+word v j = lane size64 j v
+
+abbrev low : ℕ → ℕ
+low v = joined size8 32 λ j. bit_and (byte v j) (byte mask j)
+
+abbrev shift : ℕ → ℕ
+shift v = joined size64 4 λ j. word v j / 16
+
+abbrev lookup : ℕ → ℕ
+lookup v = joined size8 32 (in_blocks look_up table (low v))
+
+abbrev plus : ℕ → ℕ → ℕ
+plus a b = joined size8 32 λ j. byte a j + byte b j
+
+abbrev counts : ℕ → ℕ
+counts v = plus (lookup v) (lookup (shift v))
+
+repeated : (j : ℕ) → j < 32 → byte table j ≡ byte table (j % 16)
+unfolding lane
+repeated = eq_of_all_below 32 (byte table) (λ j. byte table (j % 16)) refl
+
+nibble : (v j : ℕ) → j < 32 → byte (low v) j ≡ byte v j % 16
+nibble v j h = rw (lane-joined size8 j 32 _ h, lane-joined size8 j 32 _ h,
+    bit_and-two-pow-sub-one 4 (byte v j)) omega
+
+read : (v j : ℕ) → j < 32 → byte (lookup v) j ≡ byte table (byte v j % 16)
+read v j h =
+    let pos : j / 16 * 16 + j % 16 ≡ j = omega in
+    let idx = j / 16 * 16 + byte v j % 16 % 16 in
+    let same : idx % 16 ≡ byte v j % 16 = omega in
+    rw (lane-joined size8 j 32 _ h, pos, nibble v j h, repeated idx omega, same)
+       (grind_qf (lane-lt size8 (byte v j % 16) table))
+
+high : (x j : ℕ) → byte (x / 16) j % 16 ≡ byte x j / 16
+unfolding lane
+high x j =
+    let k = 2 ^ (8 * j) in
+    let comm : 16 * k ≡ k * 16 = omega in
+    rw (div-div-eq-div-mul x 16 k, comm, ← div-div-eq-div-mul x k 16) omega
+
+exact : (x : ℕ) → x < 256 →
+    (byte table (x % 16) + byte table (x / 16)) % 256 ≡ ones 8 x
+unfolding lane ones
+exact = eq_of_all_below 256 (λ x. (byte table (x % 16) + byte table (x / 16)) % 256)
+    (ones 8) refl
+
+count_byte : (v j k : ℕ) → j < 4 → k < 8
+    → byte (counts v) (8 * j + k) ≡ ones 8 (byte (word v j) k)
+count_byte v j k h g =
+    let at = 8 * j + k in
+    let fits : at < 32 = omega in
+    let cut : word v j / 16 % 2 ^ 64 ≡ word v j / 16 = omega (lane-lt size64 j v) in
+    rw (lane-joined size8 at 32 _ fits, read v at fits, read (shift v) at fits,
+        ← lane-lane size8 size64 8 k j (shift v) refl g,
+        ← lane-lane size8 size64 8 k j v refl g, lane-joined size64 j 4 _ h, cut,
+        high (word v j) k, exact _ (lane-lt size8 k (word v j)))
+
+pub limit : (w x : ℕ) → ones w x ≤ w
+unfolding ones
+limit zero x = omega
+limit (suc w) x = omega (limit w (x / 2))
+
+peel : (w x : ℕ) → ones (8 + w) x ≡ ones 8 (x % 256) + ones w (x / 256)
+unfolding ones
+peel w x =
+    let width : 8 + w ≡ suc (suc (suc (suc (suc (suc (suc (suc w))))))) = omega in
+    let same : x / 2 / 2 / 2 / 2 / 2 / 2 / 2 / 2 ≡ x / 256 = omega in
+    rw width (omega (ap (ones w) same))
+
+-- Splitting a word at each byte boundary connects the LUT to scalar POPCNT.
+parts : (x : ℕ) → ones 64 x ≡ total 8 (λ j. ones 8 (byte x j))
+unfolding lane
+parts x =
+    let step : (w d : ℕ) → ones (8 + w) (x / d) ≡
+          ones 8 (x / d % 256) + ones w (x / (d * 256)) =
+          λ w d. peel w (x / d) ∙ rw (div-div-eq-div-mul x d 256) in
+    let end : ones 0 (x / 18446744073709551616) ≡ 0 = unfold ones in refl in
+    let first : x / 1 ≡ x = omega in
+    omega (ap (ones 64) first, step 56 1, step 48 256, step 40 65536, step 32 16777216,
+           step 24 4294967296, step 16 1099511627776, step 8 281474976710656,
+           step 0 72057594037927936)
+
+abbrev combined : ℕ → ℕ → ℕ → ℕ → ℕ
+combined a b c d = plus (plus (counts a) (counts b)) (plus (counts c) (counts d))
+
+abbrev four : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+four a b c d j k =
+    let weight = λ (v : ℕ). ones 8 (byte (word v j) k) in
+    weight a + weight b + weight c + weight d
+
+pair : (a b j : ℕ) → j < 32 → byte (plus a b) j ≡ (byte a j + byte b j) % 256
+pair a b j h = lane-joined size8 j 32 _ h
+
+-- Even the largest possible four-byte sum is only 32.
+packed : (a b c d j k : ℕ) → j < 4 → k < 8
+    → byte (word (combined a b c d) j) k ≡ four a b c d j k
+packed a b c d j k h g =
+    let at = 8 * j + k in
+    let fits : at < 32 = omega in
+    rw (lane-lane size8 size64 8 k j _ refl g, pair _ _ at fits,
+        pair (counts a) _ at fits, pair (counts c) _ at fits,
+        count_byte a j k h g, count_byte b j k h g, count_byte c j k h g, count_byte d j k h g)
+      (omega (limit 8 (byte (word a j) k), limit 8 (byte (word b j) k),
+              limit 8 (byte (word c j) k), limit 8 (byte (word d j) k)))
+
+abbrev sad : ℕ → ℕ → ℕ
+sad v z = joined size64 4 λ j. on_integers byte_distances size64 (word v j) (word z j)
+
+abbrev pub add : ℕ → ℕ → ℕ
+add v w = joined size64 4 λ j. word v j + word w j
+
+abbrev pub step : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+step acc a b c d z = add acc (sad (combined a b c d) z)
+
+abbrev pub stripes : ℕ → ℕ
+stripes v = total 4 (word v) % 2 ^ 64
+
+column : (acc a b c d z j : ℕ) → j < 4 → word z j ≡ 0
+    → word (step acc a b c d z) j ≡
+      (word acc j + ones 64 (word a j) + ones 64 (word b j)
+       + ones 64 (word c j) + ones 64 (word d j)) % 2 ^ 64
+column acc a b c d z j h zero_lane =
+    let v = combined a b c d in
+    let bytes : on_integers byte_distances size64 (word v j) (word z j) ≡ total 8 (four a b c d j) =
+          total-cong 8 (λ k. (byte (word v j) k - byte (word z j) k) + (byte (word z j) k - byte (word v j) k)) (four a b c d j) λ k g.
+            let clear : byte 0 k ≡ 0 = unfold lane in omega in
+            rw (zero_lane, clear, packed a b c d j k h g) omega in
+    rw (lane-joined size64 j 4 _ h, lane-joined size64 j 4 _ h, bytes,
+        parts (word a j), parts (word b j), parts (word c j), parts (word d j)) omega
+
+abbrev pub Empty : ℕ → Type 0
+Empty z = (j : ℕ) → j < 4 → word z j ≡ 0
+
+pub empty : (z : ℕ) → Empty z → stripes z ≡ 0
+empty z h = rw (h 0 omega, h 1 omega, h 2 omega, h 3 omega)
+
+abbrev perm : ℕ → ℕ → ℕ
+perm v order = joined size64 4 λ j. word v (picked order j)
+
+pub horizontal : (v : ℕ) →
+    let x = add v (perm v 78) in word (add x (perm x 177)) 0 ≡ stripes v
+horizontal v =
+    let l0 : 0 < 4 = omega in
+    let l1 : 1 < 4 = omega in
+    let l2 : 2 < 4 = omega in
+    let l3 : 3 < 4 = omega in
+    simp (lane-joined) omega
+
+mod _ (item : ℕ → ℕ) where
+  abbrev pub reference : ℕ → ℕ
+  reference n = total n item % 2 ^ 64
+
+  pub next : (i : ℕ) → reference (i + 1) ≡ (reference i + item i) % 2 ^ 64
+  next i = let e : i + 1 ≡ suc i = omega in rw e omega
+
+  abbrev pub Chunk : ℕ → ℕ → Type 0
+  Chunk v i = (j : ℕ) → j < 4 → ones 64 (word v j) ≡ item (i + j)
+
+  chunk : (v i : ℕ) → Chunk v i →
+      total (i + 4) item ≡ total i item + total 4 (λ j. ones 64 (word v j))
+  chunk v i h =
+      let e : i + 4 ≡ suc (suc (suc (suc i))) = omega in
+      let a : i + 0 ≡ i = omega in
+      let b : i + 1 ≡ suc i = omega in
+      let c : i + 2 ≡ suc (suc i) = omega in
+      let d : i + 3 ≡ suc (suc (suc i)) = omega in
+      rw (e, h 0 omega, h 1 omega, h 2 omega, h 3 omega, a, b, c, d) omega
+
+  pub batch : (i acc a b c d z : ℕ) → stripes acc ≡ reference i → Empty z
+      → Chunk a i → Chunk b (i + 4) → Chunk c (i + 4 + 4) → Chunk d (i + 4 + 4 + 4)
+      → stripes (step acc a b c d z) ≡ reference (i + 4 + 4 + 4 + 4)
+  batch i acc a b c d z inv clear ha hb hc hd =
+      let by = column acc a b c d z in
+      rw (by 0 omega (clear 0 omega), by 1 omega (clear 1 omega),
+          by 2 omega (clear 2 omega), by 3 omega (clear 3 omega))
+        (omega only (inv, chunk a i ha, chunk b (i + 4) hb, chunk c (i + 4 + 4) hc,
+                     chunk d (i + 4 + 4 + 4) hd))
+
+pub cut_not : (x : ℕ) → invert size64 x % 2 ^ 64 ≡ invert size64 x
+cut_not x = omega
+
+-- A sufficient bound for an exact, unwrapped usize result.
+weight_bound : (f : ℕ → ℕ) (n : ℕ) → ((j : ℕ) → f j ≤ 64) → total n f ≤ 64 * n
+weight_bound f zero h = omega
+weight_bound f (suc n) h = omega (weight_bound f n h, h n)
+
+pub no_wrap : (f : ℕ → ℕ) (n : ℕ) → ((j : ℕ) → f j ≤ 64)
+    → n < 2 ^ 58 → reference f n ≡ total n f
+no_wrap f n h fits = omega (weight_bound f n h)
