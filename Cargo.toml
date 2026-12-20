@@ -9,3 +9,7 @@ publish = false
 
 [features]
 portable = []
+
+[[bin]]
+name = "pare-ir"
+path = "src/bin/pare-ir.rs"

@@ -3,6 +3,7 @@
 
 Subcommands (mapped 1-to-1 to compiler trust boundaries):
   discover Infer, test and optionally time optimizations for standalone u32 folds.
+  scan     Discover natural loops and fold laws in LLVM IR or a trusted Cargo project.
   fast     Sub-10ms native Rust proof-carrying compiler fast-path (verified dual-AnTT cert store).
   certs    Build, inspect, or cryptographically verify the dual-AnTT (`axioms: none`) cert store.
   find     Scan Rust source + run Post-LLVM Work-Remaining Oracle (`rustc -O3 --emit=llvm-ir`).
@@ -342,6 +343,9 @@ def main(argv=None):
     p_discover.add_argument("--measure", action="store_true", help="time candidates and select on wins")
     p_discover.add_argument("--reuse", type=Path, help="trusted measured plan JSON from a previous run")
     p_discover.set_defaults(func=cmd_discover)
+
+    import pare_ood_discover
+    pare_ood_discover.configure(sub.add_parser("scan", help="discover loops and fold laws in a Cargo project or LLVM IR"))
 
     p_fast = sub.add_parser("fast", help="sub-10ms native Rust proof-carrying compiler fast-path")
     p_fast.add_argument("fast_args", nargs=argparse.REMAINDER)

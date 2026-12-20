@@ -67,6 +67,24 @@ cat "$out/run/selected/remaining.rs"
 
 Inspect `discovery.json` for the laws, counterexamples, rejected inputs and timing decisions. Without `--measure`, new candidates are tested and the original implementation stays selected. [Learn how selection and plan reuse work](benchmarks/fold_discovery/README.md#how-selection-works).
 
+### Scan optimized LLVM IR
+
+Use the dependency-free scanner on textual IR, or use the Python and Z3 setup above to search for fold laws.
+
+```sh
+cargo build --locked --release --bin pare-ir
+target/release/pare-ir input.ll --json --out target/loops.json
+target/release/pare-ir input.ll --only-actionable
+cargo pare scan input.ll  # or a directory of .ll files
+cargo pare scan path/to/trusted-project --out target/ood_discovery.json
+```
+
+The [scanner](src/bin/pare-ir.rs) counts natural loops, including nested loops. It recognizes innermost loop patterns from SSA. Each finding names a function and header, so unrolled bodies and cleanup loops can have separate entries. Width is inferred from IR types and intrinsics. The cost gate skips wide loops and likely remainders that resume from a wide loop. An accumulated overflow flag is reported separately from an immediate overflow exit.
+
+The [driver](tools/pare_ood_discover.py) builds a copy of a Cargo workspace in a temporary directory. Use trusted projects because Cargo runs build scripts and macros. Projects that require files outside the workspace may need pre-emitted IR. The default report is `ood_discovery.json`. Each fold's `law_id` references one set of solver queries in `laws`. A `pre_map` expression transforms each item before merging. Completed searches are cached in `target/pare-fold-cache.json`.
+
+An actionable finding is a candidate for measurement. A recommended certificate names the operation to check or synthesize. Neither implies certificate availability, safe substitution, FP reassociation, or a speedup. Solver evidence covers the extracted bit-vector step only. Run `python3 tools/test_pare_ir.py` for generated controls and set `PARE_IR_HARVEST` to the LLVM 23 fixture directory to include the cold scans.
+
 ## What the checks establish
 
 - **During synthesis**, the project builds routines against formal specifications, checks the proof with AnTT and its core checker, and compares the assembled bytes with the linked symbol in a test executable. See the [pinned checker setup](#replay-the-proof). To replay the example after setup, install `z3-solver==4.16.0.0` in your Python environment and run `python3 tools/pare_fusion_rattle.py fused_scaled_clamped_sum --rattle "$upstream"`.
