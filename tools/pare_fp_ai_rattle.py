@@ -22,15 +22,18 @@ import z3
 import proof
 
 ROOT = Path("/var/tmp/pare-wave2/fp_ai")
-I16, U8, SAXPY, RELU, U7 = KINDS = (
+I16, U8, SAXPY, RELU, U7, U7_I32 = KINDS = (
     "dot_i16_i32",
     "dot_u8_i8_i32",
     "fma_saxpy_f32",
     "fma_relu_f32",
     "dot_u7_i8_vpmaddubsw",
+    "dot_u7_i8_i32",
 )
-DOTS = (I16, U8, U7)
+RESTRICTED = (U7, U7_I32)
+DOTS = (I16, U8, *RESTRICTED)
 ABI = {
+    U7_I32: "(a: *const u8, b: *const i8, len: usize) -> i32",
     U7: "(a: *const u8, b: *const i8, len: usize) -> i32",
     I16: "(a: *const i16, b: *const i16, len: usize) -> i32",
     U8: "(a: *const u8, b: *const i8, len: usize) -> i32",
@@ -263,29 +266,38 @@ def fp_proof(kind):
 def dot_ops(kind):
     width = 16 if kind == I16 else 8
     ops = ["mov rcx (imm 0)"] + [f"vxor size32 {j} {j} (vreg {j})" for j in range(4)]
-    count = 128 if kind == U7 else 64
-    if kind == U7:
+    count = 128 if kind in RESTRICTED else 64
+    if kind in RESTRICTED:
         ops += ["mov r11 (imm 1)", "vmovd 5 r11", "vpbroadcast size16 5 (vreg 5)"]
     ops += ["label 0", f"lea r8 (at rcx {count})", "cmp r8 (reg rdx)", "jcc above 1"]
-    for j in range(4):
+
+    def accumulate(j):
         offset = 32 * j if kind != U8 else 16 * j
         a = f"(vaddress (indexed rdi rcx size{width} {offset}))"
         b = f"(vaddress (indexed rsi rcx size{width} {offset}))"
         if kind == I16:
-            ops += [f"vmov 4 {a}", f"vpmaddwd 4 4 {b}"]
-        elif kind == U7:
-            ops += [f"vmov 4 {a}", f"vpmaddubsw 4 4 {b}", "vpmaddwd 4 4 (vreg 5)"]
+            chunk = [f"vmov 4 {a}", f"vpmaddwd 4 4 {b}"]
+        elif kind in RESTRICTED:
+            chunk = [f"vmov 4 {a}", f"vpmaddubsw 4 4 {b}", "vpmaddwd 4 4 (vreg 5)"]
         else:
-            ops += [
+            chunk = [
                 f"vpmovzx size8 4 {a}",
                 f"vpmovsx size8 5 {b}",
                 "vpmaddwd 4 4 (vreg 5)",
             ]
-        ops += [f"vpadd size32 {j} {j} (vreg 4)"]
+        return chunk + [f"vpadd size32 {j} {j} (vreg 4)"]
+
+    for j in range(4):
+        ops += accumulate(j)
+    ops += ["mov rcx (reg r8)", "jmp 0", "label 1"]
+    if kind != I16:
+        # Up to three 32-byte runs after the 128-byte restricted loop.
+        ops += ["lea r8 (at rcx 32)", "cmp r8 (reg rdx)", "jcc above 4"]
+        ops += accumulate(0)
+        if kind == U8:
+            ops += accumulate(1)
+        ops += ["mov rcx (reg r8)", "jmp 1", "label 4"]
     ops += [
-        "mov rcx (reg r8)",
-        "jmp 0",
-        "label 1",
         "vpadd size32 0 0 (vreg 1)",
         "vpadd size32 2 2 (vreg 3)",
         "vpadd size32 0 0 (vreg 2)",
@@ -316,7 +328,7 @@ DOT = (
 from RattleAssembly.State use rcx, size@W@
 from native.Bits use bit_xor_self
 from std.Path use ap, sym
-@UIMPORT@from Rattle.FloatAI use @BATCH@, empty, horizontal, next, @PAIR@, prod@W@, reference, start, @TAIL@, total
+@UIMPORT@from Rattle.FloatAI use @BATCH@@EXTRA@, empty, horizontal, next, @PAIR@, prod@W@, reference, start, @TAIL@, total
 
 mod _ (a b : ℕ → ℕ) (n : ℕ) where
   abbrev pub call : List Passed
@@ -360,20 +372,20 @@ mod _ (a b : ℕ → ℕ) (n : ℕ) where
 
     finish : (i : ℕ) (s : Registers) (c : Contents) → Progress e i s c
         → total (s.vector 0) (s.vector 1) (s.vector 2) (s.vector 3) ≡ reference item i
-        → From this 1 s c
+        → From this @FINISH@ s c
     finish i s c p inv =
         run (singles (suc n) i _ _ omega (record {
           kept = p.kept; regs = p.regs; first = p.first; second = p.second@KEEP@ })
           (horizontal (s.vector 0) (s.vector 1) (s.vector 2) (s.vector 3) ∙ inv))
 
-    blocks : (fuel i : ℕ) (s : Registers) (c : Contents) → n < i + fuel
+@CLEANUP@    blocks : (fuel i : ℕ) (s : Registers) (c : Contents) → n < i + fuel
         → Progress e i s c
         → total (s.vector 0) (s.vector 1) (s.vector 2) (s.vector 3) ≡ reference item i
         → From this 0 s c
     blocks zero i s c fuel p inv = absurd (omega p.regs)
     blocks (suc left) i s c fuel p inv =
         let regs = p.regs in
-        run (λ short. finish i _ _ (record {
+        run (λ short. @REMAINDER@ (record {
               kept = p.kept; regs = regs; first = p.first; second = p.second@KEEP@ }) inv,
           λ more.
             let room : i + @COUNT@ ≤ n = grind_qf in@READS@
@@ -394,9 +406,30 @@ mod _ (a b : ℕ → ℕ) (n : ℕ) where
 )
 
 
+CLEANUP = """
+    cleanup : (fuel i : ℕ) (s : Registers) (c : Contents) → n < i + fuel
+        → Progress e i s c
+        → total (s.vector 0) (s.vector 1) (s.vector 2) (s.vector 3) ≡ reference item i
+        → From this 1 s c
+    cleanup zero i s c fuel p inv = absurd (omega p.regs)
+    cleanup (suc left) i s c fuel p inv =
+        let regs = p.regs in
+        run (λ short. finish i _ _ (record {
+              kept = p.kept; regs = regs; first = p.first; second = p.second@KEEP@ }) inv,
+          λ more.
+            let room : i + 32 ≤ n = grind_qf in@READS@
+            @LOADS@
+              cleanup left (i + 32) _ _ omega (record {
+                kept = p.kept; regs = omega; first = p.first; second = p.second@KEEP@ })
+                (@STEP@ item i (s.vector 0) (s.vector 1) (s.vector 2) (s.vector 3) @OUTPUT@ inv
+                  @LANES@)@END@)
+
+"""
+
+
 def dot_proof(kind):
     width = 16 if kind == I16 else 8
-    u7 = kind == U7
+    u7 = kind in RESTRICTED
     count = 128 if u7 else 64
     starts = ["i"] + [f"(i + {j * count // 4})" for j in (1, 2, 3)]
 
@@ -407,6 +440,34 @@ def dot_proof(kind):
         return f"""(λ j h. rw (lane-joined size32 j 8 _ h, pair{width} (c 0) (c 1) {i} j h)
                     (simp (p.first, p.second, mod-mod)))"""
 
+    reads = (
+        """
+            let left_bits : c 0 ≡ (λ k. a k % 128) = λ t k. p.first k t in
+            let right_bits : c 1 ≡ (λ k. b k % 2 ^ 8) = λ t k. p.second k t in"""
+        if u7
+        else ""
+    )
+
+    def proof_steps(parts):
+        return {
+            "READS": reads,
+            "KEEP": "; ones = p.ones" if u7 else "",
+            "LOADS": "\n            ".join(
+                f"within {area} {i} omega (" for i in parts for area in (0, 1)
+            ),
+            "LANES": "\n                  ".join(map(prove_lane, parts)),
+        }
+
+    cleanup = ""
+    if kind != I16:
+        parts = starts[: 1 if u7 else 2]
+        cleanup = expand(
+            CLEANUP,
+            STEP="cleanup7" if u7 else "cleanup8",
+            OUTPUT="_" if u7 else "_ _",
+            END=")" * (2 * len(parts)),
+            **proof_steps(parts),
+        )
     return expand(
         DOT,
         W=width,
@@ -418,24 +479,19 @@ def dot_proof(kind):
         MODULUS="128" if u7 else f"2 ^ {width}",
         LEFT="a i % 128" if u7 else "a i",
         BATCH="batch128" if u7 else "batch",
+        EXTRA=", cleanup7" if u7 else ", cleanup8" if cleanup else "",
         PAIR="quad7" if u7 else f"pair{width}",
         TAIL="tail7" if u7 else f"tail{width}",
         ONES="\n    ones : (k : ℕ) → k < 16 → lane size16 k (s.vector 5) ≡ 1"
         if u7
         else "",
-        KEEP="; ones = p.ones" if u7 else "",
         INIT=";\n        ones = λ k h. simp (lane-joined, lane-first size16 0 _ omega) omega"
         if u7
         else "",
-        READS="""
-            let left_bits : c 0 ≡ (λ k. a k % 128) = λ t k. p.first k t in
-            let right_bits : c 1 ≡ (λ k. b k % 2 ^ 8) = λ t k. p.second k t in"""
-        if u7
-        else "",
-        LOADS="\n            ".join(
-            f"within {area} {i} omega (" for i in starts for area in (0, 1)
-        ),
-        LANES="\n                  ".join(map(prove_lane, starts)),
+        FINISH=4 if cleanup else 1,
+        CLEANUP=cleanup,
+        REMAINDER="cleanup (suc n) i _ _ omega" if cleanup else "finish i _ _",
+        **proof_steps(starts),
         ZERO="\n          ".join(["(λ j h. simp (lane-joined, bit_xor_self))"] * 4),
     )
 
@@ -446,7 +502,7 @@ from Rattle.Code use body, code
 from Rattle.Linked use linked_bytes
 from Rattle.Proof use call, implements@IMPORT@
 from RattleAssembly.Calls use Computes, Entry, Passes@CALLS@
-from RattleAssembly.State use rdi, rdx, rsi, rsp, size32@STATE@
+from RattleAssembly.State use rdi, rdx, rsi, rsp, size@RESULTBITS@@STATE@
 from RattleAssembly.Encoding use assemble
 from std.Bool use false
 from std.List use [], ◌∷◌
@@ -477,11 +533,12 @@ bridge a b n@PARAMS@ = (encoding,
 )
 
 
-def bridge(kind):
+def bridge(kind, *, result_bits=32):
     fp = kind in (SAXPY, RELU)
     args = ["alpha", "bias"] if kind == RELU else ["alpha"] if fp else []
     return expand(
         BRIDGE,
+        RESULTBITS=result_bits,
         IMPORT="" if fp else ", answer",
         CALLS="" if fp else ", word",
         STATE=", lane" if fp else "",
@@ -494,7 +551,7 @@ def bridge(kind):
         ),
         ARGS="".join(f"(h.{x}_bits, " for x in args),
         CLOSE=")" * len(args),
-        RESULT="none" if fp else "(some (word size32 (answer a b n)))",
+        RESULT="none" if fp else f"(some (word size{result_bits} (answer a b n)))",
     )
 
 
@@ -579,7 +636,7 @@ def prove_int(out=None):
 def mutations(kind):
     """Each edit is a valid instruction. Keep Proof.antt and its spec fixed."""
     if kind in DOTS:
-        if kind == U7:
+        if kind in RESTRICTED:
             yield "instruction", "blocks", "vpmaddubsw 4 4", "vpmaddwd 4 4"
         else:
             yield "instruction", "blocks", "vpmaddwd 4 4", "vpmull size32 4 4"
@@ -595,6 +652,14 @@ def mutations(kind):
             "vpadd size32 1 1 (vreg 4)",
             "vpadd size32 1 0 (vreg 4)",
         )
+        if kind != I16:
+            yield "cleanup-bound", "cleanup", "lea r8 (at rcx 32)", "lea r8 (at rcx 31)"
+            yield (
+                "cleanup-product",
+                "cleanup",
+                "vpadd size32 0 0 (vreg 4)",
+                "vpsub size32 0 0 (vreg 4)",
+            )
         yield "tail", "singles", "add rax (reg r9)", "sub rax (reg r9)"
     elif kind == RELU:
         fma = "on_floats (fused false false roles132) width32 2 1"
@@ -626,7 +691,8 @@ def controls(kind, out, found):
     ops = instructions(kind)
     for name, target, old, new in mutations(kind):
         changed = ops.copy()
-        pos = next(j for j, op in enumerate(ops) if old in op)
+        start = ops.index("label 1") if target == "cleanup" else 0
+        pos = next(j for j in range(start, len(ops)) if old in ops[j])
         changed[pos] = ops[pos].replace(old, new)
         reject(name, target, code_module(changed), "Code", [ops[pos], changed[pos]])
     damaged = bytearray((out / "bench").read_bytes())
@@ -722,7 +788,7 @@ def build_rust(kind, out, code):
     (
         out / "generated.rs"
     ).write_text(f"""// Linux SysV. Caller must provide AVX2{", FMA" if kind in (SAXPY, RELU) else ""}
-// and valid input ranges. A writable output must be disjoint from the input.\n{("// Requires a[i] <= 127 for all i < len." if kind == U7 else "")}
+// and valid input ranges. A writable output must be disjoint from the input.\n{("// Requires a[i] <= 127 for all i < len." if kind in RESTRICTED else "")}
 core::arch::global_asm!(r#"
 .text
 .p2align 6
@@ -793,7 +859,7 @@ def synthesize(kind, upstream=shared.UPSTREAM, out=None):
         src.name: checks.digest(src.read_bytes())
         for src in sorted((out / "src").glob("*.antt"))
     }
-    if kind == U7:
+    if kind in RESTRICTED:
         meta["precondition"] = "a[i] <= 127 for each i < len"
     if kind in (SAXPY, RELU):
         meta["fp_mode"] = "binary32, nearest ties to even, masked exceptions, FTZ=DAZ=0"
@@ -804,7 +870,11 @@ def synthesize(kind, upstream=shared.UPSTREAM, out=None):
     print(
         "\n".join(line for line in run.splitlines() if not line.startswith("sample "))
     )
-    if "cpu=8\n" not in run or "guarded=1204 " not in run or run.count("bytes=") != 3:
+    if (
+        "cpu=8\n" not in run
+        or "guarded=1204 " not in run
+        or run.count("bytes=") != (5 if kind in (U8, *RESTRICTED) else 3)
+    ):
         raise ValueError("incomplete differential or measurement run")
     meta["bench"] = [
         dict(pair.split("=") for pair in line.split())

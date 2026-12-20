@@ -617,7 +617,7 @@ mod _ (dst : List ℕ) where
   }
 """
 
-SCAN_BRIDGE = series.BRIDGE + """from Prim.Native.Nat use ◌*◌
+SCAN_BRIDGE_TEMPLATE = series.BRIDGE + """from Prim.Native.Nat use ◌*◌
 from Rattle.Proof use arguments, implements, wanted
 from RattleAssembly.Body use passed
 from native.List use get_or, length
@@ -628,8 +628,8 @@ pub encoding : assemble false body.code ≡ some linked_bytes
 encoding = refl
 
 pub record Layout (e : Entry) (dst : List ℕ) : Type 0 where
-  dst_end : e.general rdi + 4 * length dst < 2 ^ 64
-  dst_size : 4 * length dst < 2 ^ 63
+  dst_end : e.general rdi + @SIZE@ * length dst < 2 ^ 64
+  dst_size : @SIZE@ * length dst < 2 ^ 63
   count : e.general rsi ≡ length dst
   alignment : e.general rsp % 16 ≡ 8
   frame : 1024 ≤ e.general rsp
@@ -646,6 +646,13 @@ bridge dst = (encoding,
         (h.alignment, h.frame, (omega h.stack_end, omega))))),
     implements dst)
 """
+
+
+def scan_bridge(element_bytes):
+    return SCAN_BRIDGE_TEMPLATE.replace("@SIZE@", str(element_bytes))
+
+
+SCAN_BRIDGE = scan_bridge(4)
 
 
 FIB_RS = """

@@ -43,7 +43,7 @@ TABLES = (
 )
 
 
-def dna_transform():
+def dna_lookup():
     # YMM0 is input and output. Ignore case (bit 5) but reject aliases in
     # other ASCII ranges and high-bit bytes, even for a valid low nibble.
     return [
@@ -55,15 +55,23 @@ def dna_transform():
         "vand size8 2 2 (vreg 4)",
         "vand size8 3 3 (vreg 5)",
         "vor size8 2 2 (vreg 3)",
+    ]
+
+
+def dna_transform():
+    return dna_lookup() + [
         "vpcmpeq size8 1 2 (vreg 14)",
         "vand size8 0 0 (vreg 1)",
         "vor size8 0 2 (vreg 0)",
     ]
 
 
-def dna_ops():
-    ops = ["mov rax (imm 0)", "vmovd 14 rax"]
-    for reg, row in enumerate(TABLES, 8):
+def dna_ops(tables=TABLES, transform=dna_transform, *, src_first=False):
+    src, dst = ("rdi", "rsi") if src_first else ("rsi", "rdi")
+    ops = ["mov rax (imm 0)"]
+    if transform is dna_transform:
+        ops.append("vmovd 14 rax")
+    for reg, row in enumerate(tables, 8):
         for dest, half in ((reg, row[:8]), (7, row[8:])):
             ops += [
                 f"mov rcx (imm {int.from_bytes(half, 'little')})",
@@ -81,11 +89,11 @@ def dna_ops():
         "jcc below 2",
         "label 0",
         "sub rdx (imm 32)",
-        "vmov 0 (vaddress (indexed rsi rdx size8 0))",
+        f"vmov 0 (vaddress (indexed {src} rdx size8 0))",
         "vpermq 0 0 78",
         "vpshufb 0 0 (vreg 10)",
-        *dna_transform(),
-        "vstore (indexed rdi rax size8 0) 0",
+        *transform(),
+        f"vstore (indexed {dst} rax size8 0) 0",
         "add rax (imm 32)",
         "cmp rdx (imm 32)",
         "jcc above_or_equal 0",
@@ -93,11 +101,11 @@ def dna_ops():
         "cmp rdx (imm 0)",
         "jcc equal 3",
         "dec rdx",
-        "movzx size8 rcx (mem (indexed rsi rdx size8 0))",
+        f"movzx size8 rcx (mem (indexed {src} rdx size8 0))",
         "vmovd 0 rcx",
-        *dna_transform(),
+        *transform(),
         "vmovd_out rcx 0",
-        "store size8 (indexed rdi rax size8 0) rcx",
+        f"store size8 (indexed {dst} rax size8 0) rcx",
         "inc rax",
         "jmp 2",
         "label 3",
@@ -106,9 +114,9 @@ def dna_ops():
     ]
 
 
-def dna_mutations():
+def dna_mutations(tables=TABLES):
     for name, row, bit in (("lut", 0, 8), ("shuffle", 2, 0)):
-        n = int.from_bytes(TABLES[row][:8], "little")
+        n = int.from_bytes(tables[row][:8], "little")
         yield (
             name,
             "implements",
@@ -118,8 +126,11 @@ def dna_mutations():
     yield "tail", "singles", {"vmovd_out rcx 0": "vmovd_out rcx 2"}
 
 
-def dna_proof():
-    return """from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+def dna_proof(*, src_first=False, module="Lut"):
+    dst = "unique (array (unsigned size8) (length dst)) dst"
+    src = "shared (array (unsigned size8) (length src)) src"
+    return expand_dna(
+        """from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleAssembly.Body use Argument, Implements, array, by_value, passed, shared, unique, unsigned
 from RattleAssembly.Calls use Entry, Passed, registers_at, saved
 from RattleAssembly.Proofs.Filling use
@@ -128,7 +139,8 @@ from RattleAssembly.Proofs.Lanes use lane-first, lane-joined
 from RattleAssembly.Proofs.Running use Contents, From, Job, begin, job, run, within
 from RattleAssembly.State use Registers, joined, lane, rax, rdi, rdx, rsi, size8, size32, size64
 from Rattle.Code use body, code
-from Rattle.Lut use complement, hi, lo, order, reverse, reversed, small, splat, translate, translated
+from Rattle.Lut use order, reverse, reversed, splat
+from Rattle.@MODULE@ use complement, hi, lo, small, translate, translated
 from native.List use get_or, length
 from native.Nat use mod-eq_of_lt
 from std.List use List, [], ◌∷◌
@@ -142,7 +154,7 @@ record Tables (s : Registers) : Type 0 where
   tag : s.vector 11 ≡ splat 208
   first : s.vector 12 ≡ splat 64
   second : s.vector 13 ≡ splat 80
-  z : s.vector 14 ≡ splat 0
+@ZERO@
 
 -- The tail uses the very same table operations on the low byte only.
 single : (x : ℕ) → x < 256 → (k : ℕ) → k < 1
@@ -165,8 +177,7 @@ mod _ (dst src : List ℕ) where
 
   -- Fixed-count arrays let the SysV boundary share a single length word.
   abbrev pub arguments : List Argument
-  arguments = [ unique (array (unsigned size8) (length dst)) dst,
-      shared (array (unsigned size8) (length src)) src, by_value (unsigned size64) (length src) ]
+  arguments = [ @ARGS@, by_value (unsigned size64) (length src) ]
 
   abbrev call : List Passed
   call = passed arguments (tabulated (length dst) wanted, tt)
@@ -175,8 +186,8 @@ mod _ (dst src : List ℕ) where
     kept : saved s ≡ saved (registers_at e)
     regs : (s.general rdi ≡ e.general rdi) × (s.general rsi ≡ e.general rsi)
         × (s.general rax ≡ i) × (s.general rdx + i ≡ length src)
-    source : (j : ℕ) → c 1 j ≡ input j
-    filled : IsFilled i before wanted (c 0)
+    source : (j : ℕ) → c @SRC@ j ≡ input j
+    filled : IsFilled i before wanted (c @DST@)
     tables : Tables s
 
   mod _ (same : length dst ≡ length src) (short : length src < 2 ^ 63)
@@ -191,8 +202,8 @@ mod _ (dst src : List ℕ) where
         rw (translated _ k h, reversed _ k h, lane-joined size8 (31 - k) 32 _ omega,
             src_at, pos, mod-eq_of_lt (valid (length src - 1 - (i + k)) omega))
 
-    mod _ (e : Entry) (base : e.general rdi + length dst < 2 ^ 64)
-        (end : e.general rsi + length src < 2 ^ 64) where
+    mod _ (e : Entry) (base : e.general @DSTREG@ + length dst < 2 ^ 64)
+        (end : e.general @SRCREG@ + length src < 2 ^ 64) where
       abbrev this : Job
       this = job code call none e
 
@@ -207,14 +218,14 @@ mod _ (dst src : List ℕ) where
             λ more.
               let room : i < length src = grind_qf in
               let j = length src - 1 - i in
-              within 1 j omega (within 0 i omega (
+              within @SRC@ j omega (within @DST@ i omega (
                 singles left (i + 1) _ _ omega (record {
                   kept = p.kept; regs = omega; source = p.source;
                   tables = record { a = t.a; b = t.b; perm = t.perm; tag = t.tag;
-                    first = t.first; second = t.second; z = t.z };
+                    first = t.first; second = t.second@KEEP@ };
                   filled = fills p.filled λ k h.
                       let first : i + k ≡ i = omega in
-                      rw (t.a, t.b, t.tag, t.first, t.second, t.z, first, p.source j)
+                      rw (t.a, t.b, t.tag, t.first, t.second@USE@, first, p.source j)
                           (single _ (valid j omega) k h);
                 }))))
 
@@ -224,19 +235,19 @@ mod _ (dst src : List ℕ) where
       blocks (suc left) i s c fuel room p =
           let regs = p.regs in
           let t = p.tables in
-          let lanes = block i (c 1) room p.source in
-          run (within 1 (length src - i - 32) omega (within 0 i omega (
+          let lanes = block i (c @SRC@) room p.source in
+          run (within @SRC@ (length src - i - 32) omega (within @DST@ i omega (
             (λ more. blocks left (i + 32) _ _ omega grind_qf (record {
                 kept = p.kept; regs = omega; source = p.source;
                 tables = record { a = t.a; b = t.b; perm = t.perm; tag = t.tag;
-                    first = t.first; second = t.second; z = t.z };
-                filled = fills p.filled (rw (t.a, t.b, t.tag, t.first, t.second, t.z, t.perm) lanes);
+                    first = t.first; second = t.second@KEEP@ };
+                filled = fills p.filled (rw (t.a, t.b, t.tag, t.first, t.second@USE@, t.perm) lanes);
               }),
              λ done. singles (suc (length src)) (i + 32) _ _ omega (record {
                 kept = p.kept; regs = omega; source = p.source;
                 tables = record { a = t.a; b = t.b; perm = t.perm; tag = t.tag;
-                    first = t.first; second = t.second; z = t.z };
-                filled = fills p.filled (rw (t.a, t.b, t.tag, t.first, t.second, t.z, t.perm) lanes);
+                    first = t.first; second = t.second@KEEP@ };
+                filled = fills p.filled (rw (t.a, t.b, t.tag, t.first, t.second@USE@, t.perm) lanes);
               })))))
 
     pub implements : Implements body arguments none
@@ -255,17 +266,36 @@ mod _ (dst src : List ℕ) where
           (λ few. singles e omega omega (suc (length src)) 0 _ _ omega
               (record { kept = refl; regs = omega; source = λ _. refl; filled = unfilled;
                 tables = record { a = refl; b = refl; perm = refl; tag = refl;
-                    first = refl; second = refl; z = refl } }),
+                    first = refl; second = refl@INIT@ } }),
            λ enough. blocks e omega omega (suc (length src)) 0 _ _ omega grind_qf
               (record { kept = refl; regs = omega; source = λ _. refl; filled = unfilled;
                 tables = record { a = refl; b = refl; perm = refl; tag = refl;
-                    first = refl; second = refl; z = refl } }));
+                    first = refl; second = refl@INIT@ } }));
     }
-"""
+""",
+        src_first,
+        MODULE=module,
+        ZERO="  z : s.vector 14 ≡ splat 0" if module == "Lut" else "",
+        KEEP="; z = t.z" if module == "Lut" else "",
+        INIT="; z = refl" if module == "Lut" else "",
+        USE=", t.z" if module == "Lut" else "",
+        ARGS=", ".join((src, dst) if src_first else (dst, src)),
+    )
 
 
-def dna_bridge(code):
-    return f"""from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+def expand_dna(text, src_first, **fields):
+    fields.update(
+        SRC=int(not src_first),
+        DST=int(src_first),
+        SRCREG="rdi" if src_first else "rsi",
+        DSTREG="rsi" if src_first else "rdi",
+    )
+    return re.sub(r"@([A-Z]+)@", lambda m: str(fields[m[1]]), text)
+
+
+def dna_bridge(code, *, src_first=False):
+    return expand_dna(
+        f"""from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.Code use body
 from Rattle.Linked use linked_bytes
 from Rattle.Proof use arguments, implements, wanted
@@ -280,8 +310,8 @@ from std.Option use none, some
 from std.Path use refl, ◌≡◌
 {shared.ENCODING}
 pub record Layout (e : Entry) (dst src : List ℕ) : Type 0 where
-  dst_end : e.general rdi + length dst < 2 ^ 64
-  src_end : e.general rsi + length src < 2 ^ 64
+  dst_end : e.general @DSTREG@ + length dst < 2 ^ 64
+  src_end : e.general @SRCREG@ + length src < 2 ^ 64
   count : e.general rdx ≡ length src
   alignment : e.general rsp % 16 ≡ 8
   frame : 1024 ≤ e.general rsp
@@ -296,10 +326,14 @@ pub bridge : (dst src : List ℕ)
     × Implements body (arguments dst src) none
         (λ _ left. (i : ℕ) → i < length dst → get_or left.0 i 0 ≡ wanted dst src i)
 bridge dst src same short valid = (encoding,
-    (λ e after h. ((omega h.dst_end, omega), ((omega h.src_end, omega), (h.count,
+    (λ e after h. ((omega h.@FIRST@_end, omega), ((omega h.@SECOND@_end, omega), (h.count,
         (h.alignment, h.frame, (omega h.stack_end, omega)))))),
     implements dst src same short valid)
-"""
+""",
+        src_first,
+        FIRST="src" if src_first else "dst",
+        SECOND="dst" if src_first else "src",
+    )
 
 
 def count_ops():

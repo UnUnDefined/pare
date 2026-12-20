@@ -172,7 +172,7 @@ pub fn apply({params}) -> u32 {{
 """
 
 
-def check_linked(out, upstream, symbol, expected, bridge):
+def check_linked(out, upstream, symbol, expected, bridge, *, both=False):
     data = (out / "bench").read_bytes()
     found = kernel.extract(data, symbol.encode(), len(expected))
     if found.code != expected:
@@ -186,6 +186,9 @@ def check_linked(out, upstream, symbol, expected, bridge):
     cache = out / "cache"
     cache.mkdir()
     bins = upstream / "antt/target/release"
+    core_args = list(CORE_ARGS)
+    if both and "--kernel" not in core_args:
+        core_args.extend(["--kernel", "both"])
     print(
         f"{symbol} {len(found.code)} bytes at ELF offset {found.offset}, SHA-256 {hashlib.sha256(found.code).hexdigest()}"
     )
@@ -193,7 +196,7 @@ def check_linked(out, upstream, symbol, expected, bridge):
         ("antt", ["check", "src"]),
         (
             "antt-core",
-            ["--show", "Rattle.Bridge.bridge", "--hashes", *CORE_ARGS, cache],
+            ["--show", "Rattle.Bridge.bridge", "--hashes", *core_args, cache],
         ),
     ]:
         run = subprocess.run(
@@ -209,6 +212,10 @@ def check_linked(out, upstream, symbol, expected, bridge):
         if run.returncode:
             raise RuntimeError(run.stdout[-5000:])
         if name == "antt-core":
+            if both and not all(
+                f"kernel: {name}" in run.stdout for name in ("new", "proved")
+            ):
+                raise AssertionError("missing dual kernel replay")
             if "axioms: none" not in run.stdout or "passed" not in run.stdout:
                 raise AssertionError("missing axiom-free verdict")
             print(
@@ -253,7 +260,9 @@ def check_linked(out, upstream, symbol, expected, bridge):
     return found
 
 
-def build(upstream, out, symbol, ops, modules, bridge, abi, rust, avx2=False):
+def build(
+    upstream, out, symbol, ops, modules, bridge, abi, rust, avx2=False, *, both=False
+):
     """Create a proof project in a fresh folder and verify the final executable."""
     upstream = upstream.resolve()
     out = (
@@ -280,7 +289,7 @@ def build(upstream, out, symbol, ops, modules, bridge, abi, rust, avx2=False):
     subprocess.run(
         ["rustc", *RUST_FLAGS, "main.rs", "-o", "bench"], cwd=out, check=True
     )
-    found = check_linked(out, upstream, symbol, code, bridge)
+    found = check_linked(out, upstream, symbol, code, bridge, both=both)
     return out, found
 
 

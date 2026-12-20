@@ -89,31 +89,54 @@ mod _ (item : ℕ → ℕ) where
   abbrev pair : (i j : ℕ) → ℕ
   pair i j = (item (i + 2 * j) + item (i + 2 * j + 1)) % 2 ^ 32
 
+  two : (i j : ℕ)
+      → reference (i + 2 * suc j) ≡ (reference (i + 2 * j) + pair i j) % 2 ^ 32
+  two i j =
+      let k = i + 2 * j in
+      let two : i + 2 * suc j ≡ k + 1 + 1 = omega in
+      rw (two, next (k + 1), next k) omega
+
   pub batch : (i a b c d x y z w : ℕ) → total a b c d ≡ reference i
       → Updated (pair i) a x → Updated (pair (i + 16)) b y
       → Updated (pair (i + 32)) c z → Updated (pair (i + 48)) d w
       → total x y z w ≡ reference (i + 64)
-  batch = four 2 pair λ i j.
-      let k = i + 2 * j in
-      let two : i + 2 * suc j ≡ k + 1 + 1 = omega in
-      rw (two, next (k + 1), next k) omega
+  batch = four 2 pair two
 
   abbrev group4 : (i j : ℕ) → ℕ
   group4 i j =
       let k = i + 4 * j in
       (item k + item (k + 1) + item (k + 2) + item (k + 3)) % 2 ^ 32
 
-  pub batch128 : (i a b c d x y z w : ℕ) → total a b c d ≡ reference i
-      → Updated (group4 i) a x → Updated (group4 (i + 32)) b y
-      → Updated (group4 (i + 64)) c z → Updated (group4 (i + 96)) d w
-      → total x y z w ≡ reference (i + 128)
-  batch128 = four 4 group4 λ i j.
+  four_items : (i j : ℕ)
+      → reference (i + 4 * suc j) ≡ (reference (i + 4 * j) + group4 i j) % 2 ^ 32
+  four_items i j =
       let k = i + 4 * j in
       let fourth : i + 4 * suc j ≡ k + 3 + 1 = omega in
       let third : k + 3 ≡ k + 2 + 1 = omega in
       let second : k + 2 ≡ k + 1 + 1 = omega in
       rw (fourth, next (k + 3), ap reference third, next (k + 2), ap reference second,
           next (k + 1), next k) omega
+
+  pub batch128 : (i a b c d x y z w : ℕ) → total a b c d ≡ reference i
+      → Updated (group4 i) a x → Updated (group4 (i + 32)) b y
+      → Updated (group4 (i + 64)) c z → Updated (group4 (i + 96)) d w
+      → total x y z w ≡ reference (i + 128)
+  batch128 = four 4 group4 four_items
+
+  -- A cleanup uses the same product law as the main loop. Keep the unused
+  -- accumulators live until the common horizontal reduction.
+  pub cleanup8 : (i a b c d x y : ℕ) → total a b c d ≡ reference i
+      → Updated (pair i) a x → Updated (pair (i + 16)) b y
+      → total x y c d ≡ reference (i + 32)
+  cleanup8 i a b c d x y inv ha hb =
+      let end : i + 32 ≡ i + 16 + 16 = omega in
+      rw (ap reference end, chunk 2 pair two (i + 16), chunk 2 pair two i)
+          (omega only (inv, vector (pair i) a x ha, vector (pair (i + 16)) b y hb))
+
+  pub cleanup7 : (i a b c d x : ℕ) → total a b c d ≡ reference i
+      → Updated (group4 i) a x → total x b c d ≡ reference (i + 32)
+  cleanup7 i a b c d x inv ha =
+      rw (chunk 4 group4 four_items i) (omega only (inv, vector (group4 i) a x ha))
 
 -- Horizontal reduction. Keep the exact order of the machine shuffles here
 -- so a different shuffle or grouping cannot be silently accepted.

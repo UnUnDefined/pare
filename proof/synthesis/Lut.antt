@@ -43,19 +43,19 @@ order = 178073186062770004496072256837659217939127916383255106664958378602535681
 abbrev pub splat : ℕ → ℕ
 splat x = joined size8 32 λ _. x
 
-abbrev at : ℕ → ℕ → ℕ
+abbrev pub at : ℕ → ℕ → ℕ
 at v k = lane size8 k v
 
-abbrev shuf : ℕ → ℕ → ℕ
+abbrev pub shuf : ℕ → ℕ → ℕ
 shuf a b = joined size8 32 (in_blocks look_up a b)
 
-abbrev op : OnIntegers → ℕ → ℕ → ℕ
+abbrev pub op : OnIntegers → ℕ → ℕ → ℕ
 op f a b = joined size8 32 λ k. on_integers f size8 (at a k) (at b k)
 
-abbrev scalar : OnIntegers → ℕ → ℕ → ℕ
+abbrev pub scalar : OnIntegers → ℕ → ℕ → ℕ
 scalar f a b = on_integers f size8 a b % 256
 
-abbrev select : ℕ → ℕ → ℕ
+abbrev pub select : ℕ → ℕ → ℕ
 select table x = cond (ltb x 128) (at table (x % 16)) 0 % 256
 
 -- Mask off case and the low nibble. Require the *entire* remaining
@@ -82,7 +82,7 @@ exact = eq_of_all_below 256 byte complement refl
 pub small : (x : ℕ) → x < 256 → complement x < 256
 small x h = rw (← exact x h) omega
 
-abbrev Repeated : ℕ → Type 0
+abbrev pub Repeated : ℕ → Type 0
 Repeated table = (j : ℕ) → j < 32 → at table j ≡ at table (j % 16)
 
 low : Repeated lo
@@ -99,14 +99,14 @@ shuffle a b k h =
     let same : k / 16 * 16 + k % 16 ≡ k = omega in
     rw (lane-joined size8 k 32 _ h, same)
 
-read : (table v k : ℕ) → k < 32 → Repeated table
+pub read : (table v k : ℕ) → k < 32 → Repeated table
     → at (shuf table v) k ≡ select table (at v k)
 read table v k h twice =
     let idx = k / 16 * 16 + at v k % 16 in
     let same : idx % 16 ≡ at v k % 16 = omega in
     rw (shuffle table v k h, twice idx omega, same)
 
-pair_at : (f : OnIntegers) (a b k : ℕ) → k < 32
+pub pair_at : (f : OnIntegers) (a b k : ℕ) → k < 32
     → at (op f a b) k ≡ scalar f (at a k) (at b k)
 pair_at f a b k h = lane-joined size8 k 32 _ h
 

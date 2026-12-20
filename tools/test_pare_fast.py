@@ -2,7 +2,7 @@
 """End-to-end verification, 10-family execution (Rust 2024!), trap & tamper tests for `pare-fast`.
 
 Proves:
-  1. Sub-10ms true OS end-to-end compile wall-clock across all 43 dual-AnTT (`axioms: none`) certs.
+  1. Sub-10ms true OS end-to-end compile wall-clock across all embedded dual-AnTT (`axioms: none`) certs.
   2. 6/6 hits on `pare_work_elim`, 6/6 hits on `synthesis`, and 32/32 hits across ALL 10 families
      on `examples/pare_showcase/src/lib.rs` (zero misses, `< 10 ms` OS wall-clock!).
   3. Built-in LLVM Work-Remaining Gate keeps `sum_sq`/`sum_cube`/`affine_sum` zero-overhead native
@@ -30,7 +30,8 @@ CERTS_TSV = ROOT / "certs/pare_certs.tsv"
 
 
 def ensure_built() -> None:
-    if not PARE_FAST.is_file() or not CARGO_PARE.is_file():
+    if (not PARE_FAST.is_file() or not CARGO_PARE.is_file()
+            or CERTS_TSV.stat().st_mtime_ns > PARE_FAST.stat().st_mtime_ns):
         subprocess.run(
             ["cargo", "build", "--release", "--bin", "pare-fast", "--bin", "cargo-pare"],
             cwd=ROOT,
@@ -42,7 +43,8 @@ def test_verify_all() -> None:
     t0 = time.perf_counter()
     res = subprocess.run([str(PARE_FAST), "--verify-all"], capture_output=True, text=True, check=True)
     ms = (time.perf_counter() - t0) * 1000.0
-    assert "verified ALL 43 dual-AnTT" in res.stdout, res.stdout
+    count = len(CERTS_TSV.read_text().splitlines())
+    assert count >= 43 and f"verified ALL {count} dual-AnTT" in res.stdout, res.stdout
     assert ms < 50.0, f"--verify-all took {ms:.2f} ms"
     print(f"  [PASS] --verify-all    : {res.stdout.strip()} (OS wall {ms:.3f} ms)")
 
@@ -501,7 +503,7 @@ fn main() {
 
 
 def main() -> None:
-    print("Running hardened 43-cert v1.1 pare-fast verification (Rust 2024, 10 families, 14 traps, 3 tampers)...")
+    print("Running hardened pare-fast verification (Rust 2024, 10 families, 14 traps, 3 tampers)...")
     ensure_built()
     test_verify_all()
     test_byte_dispatch()
@@ -509,7 +511,7 @@ def main() -> None:
     test_negative_misclassification_traps()
     test_compile_and_execute_all_families_ed2024()
     test_negative_tamper_controls()
-    print("ALL 43-cert pare-fast tests passed!")
+    print("ALL pare-fast tests passed!")
 
 
 if __name__ == "__main__":
