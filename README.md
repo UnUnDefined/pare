@@ -4,6 +4,22 @@ Pare is an experimental optimizer for selected Rust loops on x86-64 Linux. It re
 
 For example, [this two-pass function](benchmarks/official_tsvc/kernels.rs) called `s_fusion_map_reduce` builds a temporary array and then adds up its values subject to a cap. Pare matches it to a routine that processes 32 elements at a time without allocating that array. Once the sum reaches the cap, further unsigned inputs cannot change the answer. [Read the specification](proof/synthesis/Fusion.antt) or [inspect the generator](tools/pare_fusion_rattle.py).
 
+## Benchmarks
+
+Pare collected **3,413,614 delimiter positions in 4.92 ms**. The same optimization made a smaller difference when the application also parsed temperatures and computed statistics for each station.
+
+| Workload | Comparison | Comparison time | Pare time | Speedup |
+|---|---|---:|---:|---:|
+| Collect semicolon and newline positions, 32 MiB | `memchr2_iter` | 14.59 ms | **4.92 ms** | **2.96×** |
+| Aggregate 10 million weather rows, 152 stations | Same batched Rust source | 265.89 ms | **166.92 ms** | **1.59×** |
+| Aggregate the same rows | Streaming `memchr` | 183.37 ms | **166.92 ms** | **1.10×** |
+| Deserialize 421,235 JSON lines, 32 MiB | Streaming `memchr` + `serde_json` | 30.82 ms | 30.67 ms | 1.00× |
+| Find the first delimiter, 4 MiB | `memchr3` | **68.61 µs** | 73.74 µs | 0.93× |
+
+Times are single-threaded medians on an Intel Core i9-14900K under WSL, using generated data in memory. Speedup divides the comparison time by Pare's time before rounding. Values below 1 favor the comparison. The two weather rows use the same Pare run. Batching was a manual choice.
+
+The [crate benchmark](benchmarks/real_crates_shootout/initial_results.md) checks every offset and uses [15 rounds](benchmarks/real_crates_shootout/initial/results.tsv). The [weather check](benchmarks/weather_check/README.md) compares each station's statistics and the rendered output with independent reference data over [12 rounds](benchmarks/weather_check/samples.tsv). These timings exclude compilation, proof replay and file I/O.
+
 ## Try Pare
 
 Run these commands in the repository root on x86-64 Linux with recent Rust and Cargo. The cached path uses the [bundled store](certs/pare_certs.json) of 41 routines. It needs no solver or separate Rattle installation.
