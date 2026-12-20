@@ -23,7 +23,7 @@
       {"id": "image-png", "repo": "https://github.com/image-rs/image-png.git", "stratum": "media_graphics_audio"},
       {"id": "tiny-skia", "repo": "https://github.com/RazrFalcon/tiny-skia.git", "stratum": "media_graphics_audio"},
       {"id": "hound", "repo": "https://github.com/ruuda/hound.git", "stratum": "media_graphics_audio"},
-      {"id": "qoi", "repo": "https://github.com/aldanor/qoi-rs.git", "stratum": "media_graphics_audio"},
+      {"id": "qoi", "repo": "https://github.com/aldanor/qoi-rust.git", "stratum": "media_graphics_audio"},
 
       {"id": "rust-bio", "repo": "https://github.com/rust-bio/rust-bio.git", "stratum": "bioinformatics"},
       {"id": "needletail", "repo": "https://github.com/onecodex/needletail.git", "stratum": "bioinformatics"},
@@ -56,7 +56,7 @@
       {"id": "glam-rs", "repo": "https://github.com/bitshifter/glam-rs.git", "stratum": "media_graphics_audio"},
 
       {"id": "seq_io", "repo": "https://github.com/markschl/seq_io.git", "stratum": "bioinformatics"},
-      {"id": "bio-seq", "repo": "https://github.com/dweb0/bio-seq.git", "stratum": "bioinformatics"},
+      {"id": "bio-seq", "repo": "https://github.com/jeff-k/bio-seq.git", "stratum": "bioinformatics"},
 
       {"id": "ruzstd", "repo": "https://github.com/KillingSpark/zstd-rs.git", "crate": "ruzstd", "stratum": "compression_wire"},
       {"id": "libbzip2-rs", "repo": "https://github.com/trifectatechfoundation/libbzip2-rs.git", "stratum": "compression_wire"},
