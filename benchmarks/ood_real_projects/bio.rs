@@ -49,6 +49,16 @@ fn main() {
     let b = records.next().unwrap().unwrap();
     assert_eq!((a.seq().len(), b.seq().len()), (25_000_000, 25_000_000));
     bench("fasta-25M", a.seq(), b.seq());
+    let every: Vec<_> = (0u8..=255).collect();
+    assert_eq!(
+        bio::alphabets::dna::revcomp(every.as_slice()),
+        every
+            .iter()
+            .rev()
+            .copied()
+            .map(bio::alphabets::dna::complement)
+            .collect::<Vec<_>>()
+    );
     let alphabet = b"AGCTYRWSKMDVHBNagctyrwskmdvhbnZz!?".repeat(128);
     let comp = b"TCGARYWSMKHBDVNtcgarywsmkhbdvnZz!?".repeat(128);
     assert_eq!(

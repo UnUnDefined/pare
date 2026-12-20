@@ -11,6 +11,7 @@ from time import perf_counter_ns
 
 from gate import FLAGS, HERE, OUT, PROJECTS, TARGETS, build_env
 from pare_wrap_gen import certificates, digest, discover, save
+import pare_auto
 
 FASTA = "https://hgdownload.soe.ucsc.edu/goldenPath/dm6/bigZips/dm6.fa.gz"
 FASTA_SHA = "2fcace3b24c50300d8ced6ad8fb465ac51cb4820cc20ad6ff801aabd7046aa82"
@@ -86,7 +87,7 @@ def library(project, features):
         args.append(f"--extern=half={libs['half']}")
     end = perf_counter_ns()
     entries = (
-        []
+        pare_auto.discover(ir, certificates(), flags=["-Ctarget-cpu=native"])
         if project == "candle"
         else discover(crate, TARGETS / project / "src", ir.read_bytes(), certificates())
     )

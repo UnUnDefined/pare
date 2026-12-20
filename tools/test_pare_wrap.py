@@ -261,6 +261,9 @@ fn check() {
             lock = json.loads(locks[0].read_bytes())
             self.assertEqual({e["adapter"] for e in lock["entries"]}, {"ascii", "validate"})
             self.assertEqual(
+                lock["short_leaves"], wrap.audit_binary(Path(lock["binary"]), self.certs, [wrap.ASCII], "_short")
+            )
+            self.assertEqual(
                 lock["leaves"], wrap.audit_binary(Path(lock["binary"]), self.certs, [wrap.ASCII])
             )
 

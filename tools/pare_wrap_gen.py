@@ -128,6 +128,10 @@ def discover(crate, src, ir, certs, threshold=256):
         if not symbol.startswith(b"_R") or re.search(rb"\b(internal|private|\w+cc)\b", prefix):
             continue
         for adapter, (owner, suffix, ret, args, keys) in ADAPTERS.items():
+            # The existing hand-vectorized API is an independent comparator.
+            # Replacing it regressed short inputs in development measurements.
+            if adapter == "simd_hamming" and os.getenv("PARE_REPLACE_SIMD") != "1":
+                continue
             if crate != owner or not symbol.endswith(suffix.encode()):
                 continue
             # Strip parenthesized parameter attributes (range, captures, sret).
@@ -200,7 +204,7 @@ pub unsafe extern "C" fn {name}({args}) -> {ret} {{
 """
 
 
-def ascii_adapter(kind, sym, threshold, i, short):
+def ascii_adapter(kind, sym, threshold, i, short, inline):
     # Use the actual Rust return type for validate (sret in rdi). A naked
     # entry keeps the original argument registers intact on the short path.
     if kind == "ascii":
@@ -208,28 +212,35 @@ def ascii_adapter(kind, sym, threshold, i, short):
         action = "return scan(p,n);"
         # A zero-length input or an initial high bit determines the result
         # without any scan. Never load through a dangling empty-slice pointer.
-        probe = '"test rsi,rsi", "jz 2f", "test byte ptr [rdi],128", "jnz 2f",'
-        done = '"2:", "xor eax,eax", "ret",'
+        probe = ('"xor eax,eax", "test rsi,rsi", "jnz 3f", "ret", "3:", '
+                 '"test byte ptr [rdi],128", "jz 4f", "ret", "4:",')
+        done = ""
         entry = "(p:*const u8,n:usize) -> usize"
         empty = ""
     else:
         args, actual, ret, length = "s:&[u8]", "s", "Result<(),bstr::Utf8Error>", "rdx"
         action = "if scan(s.as_ptr(),s.len()) == s.len() { return Ok(()); }"
-        probe = '"test rdx,rdx", "jz {ok}",'
+        probe = '"test rdx,rdx", "jz {ok}", "test byte ptr [rsi],128", "jnz {real}",'
         done = "ok = sym valid_empty,"
         entry = "(out:*mut u8,p:*const u8,n:usize) -> *mut u8"
         empty = "pub unsafe fn valid_empty(_: &[u8]) -> Result<(),bstr::Utf8Error> { Ok(()) }"
-    # For native builds, tail-call the certified leaf directly on short
-    # slices. Portable builds keep runtime feature detection in large().
     direct = ""
     operand = ""
-    if kind == "ascii" and short:
-        direct = '"cmp rsi,128", "jb {small}",'
-        operand = f'small = sym {leaf_name(ASCII)},'
-        direct = f'".if {{native}}", {direct} ".endif",'
-        operand += ' native = const cfg!(all(target_feature="avx2",target_feature="bmi1")) as usize,'
-    if short and threshold >= 128:
-        direct += f' "cmp {length},128", "jb {{large}}",'
+    if short:
+        # One unsigned comparison covers 32 <= n < 128. A native build
+        # falls through into a separately named and audited copy of the leaf.
+        direct = f'"lea rcx,[{length}-32]", "cmp rcx,96", '
+        if kind == "ascii" and inline:
+            name = leaf_name(ASCII) + "_short"
+            code = ",".join(map(str, bytes.fromhex(inline["bytes_hex"])))
+            direct += f"""
+                "jae 5f", ".if !{{native}}", "jmp {{large}}", ".endif",
+                ".globl {name}", ".hidden {name}", ".type {name},@function",
+                "{name}:", ".byte {code}", ".size {name},.-{name}", "5:",
+            """
+            operand = 'native = const cfg!(all(target_feature="avx2",target_feature="bmi1")) as usize,'
+        else:
+            direct += '"jb {large}",'
     compare = (
         f'"cmp {length}, {{limit}}"' if threshold < 2**31 else f'"mov r11, {{limit}}","cmp {length}, r11"'
     )
@@ -242,7 +253,7 @@ unsafe extern "Rust" {{
 pub unsafe extern "C" fn wrap{i}{entry} {{
     core::arch::naked_asm!(
         {probe}
-        "cmp {length},32", "jb {{real}}", {direct}
+        {direct}
         {compare}, "jb {{real}}", "jmp {{large}}",
         {done}
         {operand} limit = const {threshold}, large = sym large{i}, real = sym real{i});
@@ -278,7 +289,7 @@ unsafe fn scan(p:*const u8,n:usize) -> usize {{
 """
 
 
-def adapter(e, i):
+def adapter(e, i, inline=None):
     kind, sym, threshold = e["adapter"], e["symbol"], e["threshold"]
     if kind == "auto":
         return pare_auto.adapter(e, leaf_name(pare_auto.validate(e)), i)
@@ -286,7 +297,7 @@ def adapter(e, i):
     # of the original (notably the unequal-length hamming assertion).
     guard = f'n >= {threshold} && std::is_x86_feature_detected!("avx2")'
     if kind in ("ascii", "validate"):
-        return ascii_adapter(kind, sym, threshold, i, e.get("short", threshold < 128))
+        return ascii_adapter(kind, sym, threshold, i, e.get("short", threshold < 128), inline)
     if kind == "png_sub":
         args = "f:u8, b:u8, p:*const u8, m:usize, q:*mut u8, n:usize"
         actual, ret = "f,b,p,m,q,n", "()"
@@ -345,7 +356,7 @@ def compile_object(rustc, args, cache, entries, certs, extra_keys=()):
     source = "".join(leaf(certs[k]) for k in keys)
     if any(e["adapter"] in ("ascii", "validate") for e in entries):
         source += ascii_scan()
-    source += "".join(adapter(e, i) for i, e in enumerate(entries))
+    source += "".join(adapter(e, i, certs.get(ASCII)) for i, e in enumerate(entries))
     flags = [
         "--edition=2021",
         "--crate-name=pare_wraps",
@@ -357,6 +368,8 @@ def compile_object(rustc, args, cache, entries, certs, extra_keys=()):
     for v in options(args, "-C"):
         if v.startswith(("target-cpu=", "target-feature=", "panic=")):
             flags.append("-C" + v)
+    if "-Zmin-function-alignment=64" in args:
+        flags.append("-Zmin-function-alignment=64")
     deps = b""
     if any(e["adapter"] == "validate" for e in entries):
         lib = externs(args)["bstr"]
@@ -378,12 +391,12 @@ def compile_object(rustc, args, cache, entries, certs, extra_keys=()):
     return obj, False
 
 
-def audit_binary(binary, certs, keys):
+def audit_binary(binary, certs, keys, suffix=""):
     data = binary.read_bytes()
     evidence = {}
     for key in sorted(keys):
         cert = certs[key]
-        found = kernel.extract(data, leaf_name(key).encode(), cert["bytes_len"])
+        found = kernel.extract(data, (leaf_name(key) + suffix).encode(), cert["bytes_len"])
         if digest(found.code) != cert["bytes_sha256"]:
             raise ValueError(f"linked bytes differ for {key}")
         evidence[key] = {"offset": found.offset, "sha256": digest(found.code), "axioms": cert["axioms"]}
@@ -463,7 +476,7 @@ def run(rustc, args):
                 ("target-cpu=", "target-feature=", "panic=", "opt-level=", "no-vectorize-"))]
             entries = pare_auto.discover(ir, certificates(), rustc, flags)
         else:
-            entries = discover(name, src, ir.read_bytes(), certificates(), threshold=32)
+            entries = discover(name, src, ir.read_bytes(), certificates(), threshold=32 if name == "bstr" else 256)
         plan = {
             "schema": "pare.wrap.v1",
             "entries": entries,
@@ -558,6 +571,8 @@ def run(rustc, args):
             "rustc_ns": end - link,
             "audit_ns": perf_counter_ns() - end,
         }
+        if any(e["adapter"] == "ascii" and e.get("short", e["threshold"] < 128) for e in live):
+            info["short_leaves"] = audit_binary(out, certs, [ASCII], "_short")
         if overlay:
             info.update(integration="shadow_overlay", shadow_overlay=overlay)
         save(lock, info)
@@ -592,7 +607,7 @@ def plan_cli():
     else:
         if args.crate not in PINS or not args.src or not matches_sources(args.src, PINS[args.crate]):
             parser.error("--strict-pins requires a reviewed --crate and matching --src directory")
-        entries = discover(args.crate, args.src, args.ir.read_bytes(), certs, threshold=32)
+        entries = discover(args.crate, args.src, args.ir.read_bytes(), certs, threshold=32 if args.crate == "bstr" else 256)
     check_entries(entries, certs)
     plan = dict(schema="pare.wrap.v1", entries=entries, crates=args.consumer, auto=args.auto)
     if args.rlib:

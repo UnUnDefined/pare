@@ -6,10 +6,20 @@ use std::{
 
 // Keep setup, hashing, and I/O out of the timed region. Each call is
 // black-boxed independently, including calls returning borrowed values.
-pub fn measure<T, O: Hash + ?Sized>(
+pub fn measure<T, O: Hash + ?Sized>(case: &str, bytes: usize, output: &O, f: impl FnMut() -> T) {
+    let budget = if bytes >= 8 * 1024 * 1024 {
+        32_000_000
+    } else {
+        8_000_000
+    };
+    measure_for(case, bytes, output, budget, f);
+}
+
+pub fn measure_for<T, O: Hash + ?Sized>(
     case: &str,
     bytes: usize,
     output: &O,
+    budget: u64,
     mut f: impl FnMut() -> T,
 ) {
     let mut h = DefaultHasher::new();
@@ -29,7 +39,7 @@ pub fn measure<T, O: Hash + ?Sized>(
         }
         iters *= 2;
     };
-    let n = (iters * 8_000_000 / estimate).max(1);
+    let n = (iters * budget / estimate).max(1);
     let elapsed = batch(n);
     println!("{case}\t{bytes}\t{n}\t{elapsed}\t{:016x}", h.finish());
 }

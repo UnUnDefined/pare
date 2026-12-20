@@ -15,7 +15,7 @@ from pare_cargo_wrap import environment
 
 TARGETS = Path(os.getenv("PARE_TARGETS", ROOT.parent / "targets")).resolve()
 OUT = ROOT / "target/ood"
-FLAGS = "-C opt-level=3 -C target-cpu=native"
+FLAGS = "-C opt-level=3 -C target-cpu=native -Zmin-function-alignment=64"
 PROJECTS = {"bstr": "bstr", "image-png": "png", "rust-bio": "bio", "candle": "candle-core"}
 REPOS = [*PROJECTS, "arrow-rs", "lz4_flex"]
 
@@ -44,7 +44,7 @@ def test_dir(project):
     # Cargo does not fingerprint wrapper code. Never reuse an old wrapped
     # upstream binary after a generator, compiler front end or store change.
     h = hashlib.sha256()
-    for f in ["src/bin/pare-rustc.rs", "tools/pare_wrap_gen.py", "certs/pare_certs.json"]:
+    for f in ["src/bin/pare-rustc.rs", "tools/pare_wrap_gen.py", "tools/pare_auto.py", "certs/pare_certs.json"]:
         h.update((ROOT / f).read_bytes())
     return OUT / project / ("wrapped-" + h.hexdigest()[:16])
 

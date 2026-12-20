@@ -81,6 +81,24 @@ def summarize(trials, paired):
     return rows
 
 
+def simd_comparison(trials):
+    """Compare the wrapped scalar entry against the unchanged upstream SIMD entry."""
+    results = {}
+    for name in trials[0][0][1]:
+        if "/hamming/" not in name:
+            continue
+        other = name.replace("/hamming/", "/simd_hamming/")
+        ratios = []
+        for trial in trials:
+            pair = dict(trial)
+            a, b = pair["baseline"][other], pair["pare"][name]
+            if a[:2] != b[:2]:
+                raise ValueError("Hamming implementations disagree")
+            ratios.append((a[3] / a[2]) / (b[3] / b[2]))
+        results[name] = stats(ratios)
+    return results
+
+
 def gates(project):
     results = {"default": test(project)}
     for features in FEATURES[project]:
@@ -101,16 +119,21 @@ def gates(project):
 
 def calibrate(project, features, cpu, target, plan):
     """Find a sustained crossover on synthetic inputs independent of the corpora."""
+    for entry in plan["entries"]:
+        entry["threshold"] = 32
+    save(target / "pare_plan.json", plan)
     link(project, features, "pare")
     probe = measure(cpu, 8, target, ["calibrate"], True)
     rows = summarize(probe, True)
     for entry in plan["entries"]:
         cases = ("is_ascii",) if entry["adapter"] == "ascii" else ("to_str", "to_str_lossy")
-        probes = sorted({row["bytes"] for row in rows.values() if row["bytes"] >= 256})
+        probes = sorted({row["bytes"] for row in rows.values() if row["bytes"] >= 32})
         speeds = [median(rows[f"probe-{n}/{case}"]["speedup"]["median"] for case in cases) for n in probes]
-        # Require a sustained gain at this size and all larger probes. Disable
-        # the fast path on this CPU if there is no such region.
-        entry["threshold"] = next((n for i, n in enumerate(probes) if min(speeds[i:]) >= 1.03), 2**63 - 1)
+        # The short leaf and aligned bulk path are different algorithms.
+        # Calibrate independently so the overlap at 192 cannot veto 32..127.
+        short = [v for n, v in zip(probes, speeds) if n < 128]
+        entry["threshold"] = next((n for i, n in enumerate(probes) if n >= 128 and min(speeds[i:]) >= 1.03), 2**63 - 1)
+        entry["short"] = median(short) >= 1.0
     save(target / "calibration.json", {"samples": probe, "rows": rows})
     save(target / "pare_plan.json", plan)
 
@@ -162,10 +185,13 @@ def run(project, features, tests, cpu, rounds, rustc, revisions):
         "compile": timings,
         "paired": paired,
         "rounds": rounds,
+        "store": {k: c["bytes_sha256"] for k, c in certificates().items()},
         "rows": summarize(trials, paired),
     }
     if paired:
         report["audit"] = json.loads((target / "pare.pare-lock.json").read_bytes())
+    if project == "rust-bio":
+        report["vs_upstream_simd"] = simd_comparison(trials)
     save(target / "trials.json", trials)
     save(target / "report.json", report)
     print(

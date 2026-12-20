@@ -10,7 +10,7 @@ from pathlib import Path
 from build import work
 from gate import FLAGS, OUT, PROJECTS, TARGETS, clean, summary, test_dir
 from pare_wrap_gen import ASCII, REV, audit_binary, certificates, check_entries, digest
-from run_ood import FEATURES, summarize
+from run_ood import FEATURES, simd_comparison, summarize
 
 
 def require(condition, message):
@@ -33,6 +33,9 @@ def check_lock(lock, binary, certs):
     keys = {k for e in entries for k in e["certificates"]}
     if lock["integration"] == "shadow_overlay":
         keys.add(REV)
+    if any(e["adapter"] == "ascii" and e.get("short", e["threshold"] < 128) for e in entries):
+        require(lock.get("short_leaves") == audit_binary(binary, certs, [ASCII], "_short"),
+                "bad short-path linked evidence")
     require(keys and lock["leaves"] == audit_binary(binary, certs, keys), "bad linked evidence")
 
 
@@ -74,6 +77,8 @@ def audit(project, features, revisions, certs, require_paired=False):
         report["cargo_lock"] == digest((TARGETS / project / "Cargo.lock").read_bytes()),
         "dependency lock changed",
     )
+    require(len(certs) == 51 and report["store"] == {k: c["bytes_sha256"] for k, c in certs.items()},
+            "unexpected certificate inventory")
     test_gates(project, report, certs)
     paired = report["paired"]
     require(len(trials) == report["rounds"] and 15 <= len(trials) <= 20, "invalid round count")
@@ -88,7 +93,7 @@ def audit(project, features, revisions, certs, require_paired=False):
             not require_paired
             and not plan["entries"]
             and not plan.get("shadow_overlay")
-            and project != "bstr",
+            and project == "candle",
             "paired result required",
         )
         print(project, features or "default", "BASELINE ONLY", len(rows))
@@ -96,6 +101,12 @@ def audit(project, features, revisions, certs, require_paired=False):
     lock = json.loads((target / "pare.pare-lock.json").read_bytes())
     require(lock == report["audit"] and lock["entries"] == plan["entries"], "lock disagrees with plan")
     check_lock(lock, target / "pare", certs)
+    if project == "image-png":
+        require(set(lock["leaves"]) == {f"scan:prefix_add_u8_s{i}" for i in range(1, 5)},
+                "missing Sub scan")
+    if project == "rust-bio":
+        require(report["vs_upstream_simd"] == simd_comparison(trials), "wrong SIMD comparison")
+        require(set(lock["leaves"]) == {"bytes:hamming_u8", REV}, "missing Hamming or IUPAC")
     if project == "bstr":
         require({e["adapter"] for e in lock["entries"]} == {"ascii", "validate"}, "missing bstr interception")
     fails = [

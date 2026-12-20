@@ -24,9 +24,15 @@ fn main() {
             let mut expected = current.to_vec();
             unfilter(filter, bpp, prev, &mut expected);
             let mut row = current.to_vec();
-            measure(&format!("{filter:?}/{bpp}"), n, &expected, || {
-                unfilter(black_box(filter), black_box(bpp), prev, black_box(&mut row));
-            });
+            timing::measure_for(
+                &format!("{filter:?}/{bpp}"),
+                n,
+                &expected,
+                24_000_000,
+                || {
+                    unfilter(black_box(filter), black_box(bpp), prev, black_box(&mut row));
+                },
+            );
         }
     }
     let root = env::args().nth(1).unwrap();

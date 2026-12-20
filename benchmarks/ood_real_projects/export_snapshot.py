@@ -20,7 +20,94 @@ SYMBOLS = re.compile(
 )
 
 
+def render(snapshot, facts, suites):
+    from statistics import median
+
+    lines = ["# Pare on unmodified Rust projects", ""]
+    first = facts["runs"][0]
+    paired = [row for _, rows in suites for row in rows.values() if "speedup" in row]
+    failed = sum(row["speedup"]["median"] < 0.97 for row in paired)
+    lines += [
+        f"**{len(paired)-failed}/{len(paired)} paired cases passed the 0.97× gate.** "
+        f"The paired audit {'failed' if failed else 'passed'}. "
+        "Candle has 16 native measurements and no eligible substitution.",
+        "",
+        f"{first['model']}, CPU {first['cpu']}, {first['rustc']}, `{first['flags']}`. "
+        f"Each configuration used {first['rounds']} serial rounds. The baseline ran first on odd rounds. "
+        "Speedup is the median of same-round baseline time divided by Pare time. "
+        "A value below 1 is slower even when it passes the gate. Smaller changes can reflect layout or noise.",
+        "",
+        f"The store contained {len(first['store'])} certificates with empty axiom lists. "
+        "Only the leaves listed for each workload were retained. The post-link audit extracted their bytes "
+        "and compared each SHA-256 against the store. All paired output hashes agreed.",
+        "",
+        "[Full precision and spread](results.csv) · [Iterations and elapsed nanoseconds](samples.jsonl) · "
+        "[Tests, revisions, signatures and ELF evidence](evidence.json) · [Reproduction](../README.md)",
+        "",
+        "## Upstream release gates", "",
+        "| Package | Configuration | Passed | Ignored |", "|---|---|---:|---:|",
+    ]
+    printed = set()
+    for report, rows in suites:
+        project = report["project"]
+        if project in printed:
+            continue
+        printed.add(project)
+        for name, status in report["tests"].items():
+            value = status.get("passed", status.get("success", status.get("unavailable")))
+            lines.append(f"| {project} | {name} | {value} | {status.get('ignored', '—')} |")
+    lines += ["", "The bstr bench count covers Criterion smoke checks. "
+              "The optional generic SIMD configuration of Rust-bio is listed separately from its default tests."]
+    for report, rows in suites:
+        project = report["project"]
+        name = report["features"] or "default"
+        lines += ["", f"## {project} · {name}", ""]
+        if not report["paired"]:
+            lines += ["The optimized upstream FP32, f16, bf16 and scaled Q8_0 dots remain unchanged. "
+                      "No certificate matched their complete semantics. A paired speedup is undefined.", "",
+                      "| Case | Native ns |", "|---|---:|"]
+            for case, row in rows.items():
+                lines.append(f"| {case} | {row['baseline_ns']['median']:.4f} |")
+            continue
+        audit = report["audit"]
+        misses = [k for k, row in rows.items() if row["speedup"]["median"] < 0.97]
+        lines += [f"**{len(rows)-len(misses)}/{len(rows)} passed.** Linked "
+                  + ", ".join(f"`{key}`" for key in audit["leaves"]) + ".", ""]
+        if project == "bstr":
+            for e in audit["entries"]:
+                lines.append(f"- `{e['adapter']}` used the 32–127 B path "
+                             f"{'when eligible' if e['short'] else 'in calibration only'} "
+                             f"and a bulk threshold of {e['threshold']} B.")
+            lines += ["", "Empty and initial high-bit exits can bypass the leaf. "
+                      "Mixed input delegates to the upstream validator. See the [alignment investigation](../README.md).", ""]
+        elif project == "image-png":
+            decoded = [row["speedup"]["median"] for k, row in rows.items() if k.startswith("decode/")]
+            lines += [f"Only public Sub calls for complete rows with bpp 1–4 can use the new kernels. "
+                      f"The {len(decoded)} private decoder paths had a median ratio of {median(decoded):.5f}× "
+                      f"({min(decoded):.5f}× to {max(decoded):.5f}×). Their calls stay inside the library.", ""]
+        elif project == "rust-bio":
+            lines += ["Hamming uses ELF interposition. Reverse complement uses an explicitly opted-in "
+                      "temporary copy of the benchmark caller. The full byte alphabet passed an upstream "
+                      "complement comparison. All allocations within the API remain timed.", ""]
+            lines += ["The SIMD API remains upstream in both arms. Below, the baseline SIMD time is divided "
+                      "by the time for the certified scalar replacement in the same round. "
+                      "This compares two APIs. The regression gate checks each API against itself. "
+                      "See also the [earlier replacement of both APIs](bio_both_adapters.json).", "",
+                      "| Case | Pare relative to upstream SIMD |", "|---|---:|"]
+            for case, ratios in report["vs_upstream_simd"].items():
+                lines.append(f"| {case} | {ratios['median']:.5f}× |")
+            lines.append("")
+        lines += ["| Case | Bytes | Native ns | Pare ns | Paired ratio | Gate |",
+                  "|---|---:|---:|---:|---:|---|"]
+        for case, row in rows.items():
+            lines.append(f"| {case} | {row['bytes']} | {row['baseline_ns']['median']:.4f} | "
+                         f"{row['pare_ns']['median']:.4f} | {row['speedup']['median']:.5f}× | "
+                         f"{'**FAIL**' if case in misses else 'PASS'} |")
+    (snapshot / "RESULTS.md").write_text("\n".join(lines) + "\n")
+
+
 def main():
+    suites = []
     revisions = clean()
     certs = certificates()
     snapshot = HERE / "snapshot"
@@ -65,6 +152,7 @@ def main():
                             if line.startswith("define ") and SYMBOLS.search(line)
                         )
                 facts["runs"].append(report)
+                suites.append((report, rows))
                 for case, row in rows.items():
                     status = ("FAIL" if case in fails else "PASS") if report["paired"] else "baseline"
                     writer.writerow(
@@ -97,6 +185,7 @@ def main():
     facts["upstream_bench"] = json.loads(lock.read_bytes())
     facts["upstream_bench"].pop("binary")
     save(snapshot / "evidence.json", facts)
+    render(snapshot, facts, suites)
 
 
 if __name__ == "__main__":
