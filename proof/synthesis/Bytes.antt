@@ -278,3 +278,12 @@ four_masks f i a b c d x room prefix first second third fourth =
     let e3 = rw ac at (add_mask f (i + 64) c third) in
     let e4 = rw ad at (add_mask f (i + 96) d fourth) in
     omega only (prefix, room, e1, e2, e3, e4, tally_bound f (i + 128))
+
+-- VPCMPEQB can fold the load into its second operand.
+pub matches : (v w d : ℕ) (f : ℕ → ℕ)
+    → ((j : ℕ) → j < 32 → lane size8 j v ≡ f j)
+    → ((j : ℕ) → j < 32 → lane size8 j w ≡ d)
+    → View (joined size8 32 λ j. mask size8 (eqb (lane size8 j w) (lane size8 j v)))
+        (λ j. eqb d (f j))
+matches v w d f load key j h =
+    rw (lane-joined size8 j 32 _ h, sign_mask, load j h, key j h)

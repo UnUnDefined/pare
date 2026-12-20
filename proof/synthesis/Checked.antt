@@ -1,0 +1,102 @@
+-- Mathematical range tests for signed and unsigned 32-bit arithmetic.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from RattleAssembly.Operands use is_negative
+from RattleAssembly.Proofs.Filling use IsFilled
+from RattleAssembly.Proofs.Lanes use lane-joined, lane-lt
+from RattleAssembly.Proofs.Masks use has_bit-with_bits
+from RattleAssembly.State use joined, lane, size32
+from RattleAssembly.Vector use mask, with_bits
+from native.Bits use test_bit, test_bit-bit_and, test_bit-bit_or, test_bit-bit_xor, test_bit-mod-two-pow, test_bit_def
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- Biased signed value = mathematical signed value + 2^31.
+abbrev biased : ℕ → ℕ
+biased x = (x + 2 ^ 31) % 2 ^ 32
+
+abbrev pub add_i32 : ℕ → ℕ → Bool
+add_i32 x y = ltb (biased x + biased y) (2 ^ 31) || leb (2 ^ 32 + 2 ^ 31) (biased x + biased y)
+
+abbrev pub sub_i32 : ℕ → ℕ → Bool
+sub_i32 x y = ltb (biased x + 2 ^ 31) (biased y) || leb (biased y + 2 ^ 32) (biased x + 2 ^ 31)
+
+abbrev pub add_u32 : ℕ → ℕ → Bool
+add_u32 x y = leb (2 ^ 32) (x + y)
+
+abbrev pub sum : ℕ → ℕ → ℕ
+sum x y = (x + y) % 2 ^ 32
+
+abbrev pub diff : ℕ → ℕ → ℕ
+diff x y = (x + 2 ^ 32 - y) % 2 ^ 32
+
+abbrev xor : ℕ → ℕ → ℕ
+xor x y = bit_xor x y % 2 ^ 32
+
+abbrev sign : ℕ → Bool
+sign x = is_negative size32 x
+
+msb : (x : ℕ) → sign (x % 2 ^ 32) ≡ test_bit x 31
+msb x = rw (test_bit_def x 31) grind_qf
+
+pub signed_add : (x y : ℕ) → x < 2 ^ 32 → y < 2 ^ 32 →
+    sign (bit_and (xor x (sum x y)) (xor y (sum x y)) % 2 ^ 32) ≡ add_i32 x y
+signed_add x y hx hy =
+    simp (msb, test_bit-bit_and, test_bit-mod-two-pow, test_bit-bit_xor, test_bit_def) grind_qf
+
+pub signed_sub : (x y : ℕ) → x < 2 ^ 32 → y < 2 ^ 32 →
+    sign (bit_and (xor x y) (xor x (diff x y)) % 2 ^ 32) ≡ sub_i32 x y
+signed_sub x y hx hy =
+    simp (msb, test_bit-bit_and, test_bit-mod-two-pow, test_bit-bit_xor, test_bit_def) grind_qf
+
+mask_sign : (b : Bool) → sign (mask size32 b % 2 ^ 32) ≡ b
+mask_sign true = refl
+mask_sign false = refl
+
+-- VPMINUD(a,sum)==a signals success, reversing the branch polarity.
+pub unsigned_add : (x y : ℕ) → x < 2 ^ 32 → y < 2 ^ 32 →
+    sign (mask size32 (eqb (cond (ltb x (sum x y)) x (sum x y) % 2 ^ 32) x) % 2 ^ 32)
+      ≡ not (add_u32 x y)
+unsigned_add x y hx hy = rw mask_sign grind_qf
+
+abbrev pub signs : ℕ → ℕ → Bool
+signs v j = sign (lane size32 j v)
+
+pub uniform : (v : ℕ) (b : Bool) →
+    with_bits 8 (signs v) ≡ with_bits 8 (λ _. b)
+    → (j : ℕ) → j < 8 → signs v j ≡ b
+uniform v b same j h =
+    sym (has_bit-with_bits 8 (signs v) j h) ∙ rw same (has_bit-with_bits 8 (λ _. b) j h)
+
+abbrev pub after : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ
+after before value stop j = cond (ltb j stop) (value j) (before j)
+
+pub prefix : (before value mem : ℕ → ℕ) (i stop : ℕ)
+    → IsFilled i before value mem → i ≡ stop → (j : ℕ) → mem j ≡ after before value stop j
+prefix before value mem i stop filled eq j = grind_qf (filled.below j, filled.above j)
+
+pub zeros : 0 ≡ with_bits 8 (λ _. false)
+unfolding with_bits
+zeros = refl
+
+pub ones : 255 ≡ with_bits 8 (λ _. true)
+unfolding with_bits
+ones = refl
+
+-- Combine four independent vector predicates before the one mask extraction.
+abbrev pub either : ℕ → ℕ → ℕ
+either a b = joined size32 8 λ j. bit_or (lane size32 j a) (lane size32 j b)
+
+abbrev pub both : ℕ → ℕ → ℕ
+both a b = joined size32 8 λ j. bit_and (lane size32 j a) (lane size32 j b)
+
+lane_bit : (a j : ℕ) → test_bit (lane size32 j a) 31 ≡ signs a j
+lane_bit a j = rw (test_bit_def _ 31) (grind_qf (lane-lt size32 j a))
+
+pub union : (a b j : ℕ) → j < 8 → signs (either a b) j ≡ (signs a j || signs b j)
+union a b j h =
+    rw (lane-joined size32 j 8 _ h, msb, test_bit-bit_or, lane_bit a j, lane_bit b j)
+
+pub intersection : (a b j : ℕ) → j < 8 → signs (both a b) j ≡ (signs a j && signs b j)
+intersection a b j h =
+    rw (lane-joined size32 j 8 _ h, msb, test_bit-bit_and, lane_bit a j, lane_bit b j)

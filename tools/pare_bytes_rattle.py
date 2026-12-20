@@ -27,7 +27,14 @@ DELIM, ASCII, COUNT = KINDS = (
     "count_byte",
 )
 THREE = "find_first_delim3"
-KEYS = {THREE: ("rdx", "rcx", "r8"), DELIM: ("rdx", "rcx", "r8", "r9"), ASCII: (), COUNT: ("rdx",)}
+ONE = "find_first_delim1"
+KEYS = {
+    ONE: ("rdx",),
+    THREE: ("rdx", "rcx", "r8"),
+    DELIM: ("rdx", "rcx", "r8", "r9"),
+    ASCII: (),
+    COUNT: ("rdx",),
+}
 PARTS = ("i", "(i + 32)", "(i + 64)", "(i + 96)")
 
 
@@ -37,13 +44,17 @@ def instructions(kind):
     ops = ["mov rax (imm 0)"]
     if count:
         ops.append("mov rcx (imm 0)")
-    ops += ["cmp rsi (imm 128)", "jcc below 7" if kind == ASCII else "jcc below 2"]
+    gate = ["cmp rsi (imm 128)", "jcc below 7" if kind in (ASCII, ONE) else "jcc below 2"]
+    if kind != ONE:
+        ops += gate
     for v, reg in enumerate(KEYS[kind], 8):
         ops += [f"vmovd {v} {reg}", f"vpbroadcast size8 {v} (vreg {v})"]
+    if kind == ONE:
+        ops += gate  # The cleanup also needs the broadcast.
     ops += ["label 0"]
     for v in range(4):
         mem = f"(vaddress (indexed rdi {index} size8 {v * 32}))"
-        if count:
+        if count or kind == ONE:
             ops.append(f"vpcmpeq size8 {v} 8 {mem}")
         else:
             ops.append(f"vmov {v} {mem}")
@@ -91,12 +102,13 @@ def instructions(kind):
         "cmp rsi (reg r11)",
         "jcc above_or_equal 0",
     ]
-    if kind == ASCII:
+    if kind in (ASCII, ONE):
+        load = "vmov 7" if kind == ASCII else "vpcmpeq size8 7 8"
         # After four-vector blocks, cover a partial final window by revisiting
         # only bytes already proved clear. No load can cross the slice end.
         ops += [
             "label 7", "lea r11 (at rax 32)", "cmp rsi (reg r11)", "jcc below 2",
-            "label 8", "vmov 7 (vaddress (indexed rdi rax size8 0))",
+            "label 8", f"{load} (vaddress (indexed rdi rax size8 0))",
             "vpmovmsk size8 r10 7", "test r10 r10", "jcc not_equal 6",
             "add rax (imm 32)", "cmp rax (reg rsi)", "jcc above_or_equal 5",
             "lea r11 (at rax 32)", "cmp rsi (reg r11)", "jcc above_or_equal 8",
@@ -143,6 +155,8 @@ def instructions(kind):
 
 
 def parameters(kind):
+    if kind == ONE:
+        return ("d0",)
     if kind == THREE:
         return ("d0", "d1", "d2")
     return (
@@ -172,6 +186,9 @@ def scanner(kind):
         if kind == THREE:
             condition = "((eqb (at j) d0 || eqb (at j) d1) || eqb (at j) d2)"
             view = f"combine _ _ _ _ (combine _ _ _ _ {a} {b}) {c}"
+        if kind == ONE:
+            condition = "eqb d0 (at j)"
+            view = a.replace("equality", "matches")
         splat = """record Splat (s : Registers) : Type 0 where
 """ + "\n".join(
             f"      k{j} : (l : ℕ) → l < 32 → lane size8 l (s.vector {8 + j}) ≡ d{j}"
@@ -202,7 +219,11 @@ def scanner(kind):
         tail = f"(λ found{j}. run (p.kept, done grind_qf, tt), λ miss{j}.\n              {tail})"
     return expand(
         SCANNER,
-        EXTRA_IMPORTS=(
+        EXTRA_IMPORTS="""from Prim.Native.Nat use ◌-◌
+from RattleAssembly.Body use by_value
+from RattleAssembly.State use joined, rdx
+from Rattle.Bytes use matches
+from native.Bool use eqb""" if kind == ONE else (
             """from RattleAssembly.Body use by_value
 from RattleAssembly.State use joined, r8, r9, rcx, rdx
 from Rattle.Bytes use combine, equality
@@ -219,8 +240,10 @@ from std.Bool use ◌||◌"""
         GPRS="".join(
             f" × (s.general {reg} % 2 ^ 8 ≡ {x})" for x, reg in zip(keys, KEYS[kind])
         ),
-        WINDOWS=WINDOWS if kind == ASCII else "",
-        REMAINDER="remainder" if kind == ASCII else "singles",
+        WINDOWS=windows(kind) if kind in (ONE, ASCII) else "",
+        REST_KEY=f" ({keep})" if kind == ONE else "",
+        START_KEY=f" ({init})" if kind == ONE else "",
+        REMAINDER="remainder" if kind in (ASCII, ONE) else "singles",
         SPLAT=splat,
         KEEP=keep,
         INIT=init,
@@ -235,15 +258,30 @@ from std.Bool use ◌||◌"""
     )
 
 
+def windows(kind):
+    keyed = kind == ONE
+    return expand(
+        WINDOWS,
+        TYPE=" → Splat s" if keyed else "",
+        KEY=" key" if keyed else "",
+        COPY=" (record { k0 = key.k0 })" if keyed else "",
+        VIEW="""let load : (j : ℕ) → j < 32
+            → lane size8 j (joined size8 32 λ l. c 0 (i + l)) ≡ at (i + j) =
+              λ j h. rw (lane-joined size8 j 32 _ h, p.source, cut _ omega) in
+        let view = matches _ _ _ _ load key.k0 in""" if keyed else
+        """let view : View (joined size8 32 λ j. c 0 (i + j)) (window hit i) =
+              λ j h. rw (lane-joined size8 j 32 _ h, p.source, cut _ omega) in""",
+    )
+
+
 WINDOWS = """
     windows : (fuel i : ℕ) (s : Registers) (c : Contents)
-        → length src < i + fuel → i + 32 ≤ length src → Progress e i s c → From this 8 s c
-    windows zero i s c fuel room p = absurd omega
-    windows (suc left) i s c fuel room p =
+        → length src < i + fuel → i + 32 ≤ length src → Progress e i s c@TYPE@ → From this 8 s c
+    windows zero i s c fuel room p@KEY@ = absurd omega
+    windows (suc left) i s c fuel room p@KEY@ =
         let regs = p.regs in
         let cut : (j : ℕ) → j < length src → at j % 2 ^ 8 ≡ at j = λ j h. omega (valid j h) in
-        let view : View (joined size8 32 λ j. c 0 (i + j)) (window hit i) =
-              λ j h. rw (lane-joined size8 j 32 _ h, p.source, cut _ omega) in
+        @VIEW@
         run (within 0 i omega (
           λ taken. finish i _ _ _ p.kept omega refl p.before room view taken,
           λ miss.
@@ -255,20 +293,20 @@ WINDOWS = """
             λ more.
               let room_after : i + 32 < length src = grind_qf in
               (λ full. windows left (i + 32) _ _ omega grind_qf (record {
-                  kept = p.kept; regs = omega; source = p.source; before = next }),
+                  kept = p.kept; regs = omega; source = p.source; before = next })@COPY@,
                λ overlap.
                   let tail : length src < i + 64 = grind_qf in
                   windows left (length src - 32) _ _ omega omega (record {
-                    kept = p.kept; regs = omega; source = p.source; before = λ j h. next j omega })))))
+                    kept = p.kept; regs = omega; source = p.source; before = λ j h. next j omega })@COPY@))))
 
     remainder : (fuel i : ℕ) (s : Registers) (c : Contents) → length src < i + fuel
-        → Progress e i s c → From this 7 s c
-    remainder fuel i s c bound p =
+        → Progress e i s c@TYPE@ → From this 7 s c
+    remainder fuel i s c bound p@KEY@ =
         let regs = p.regs in
         run (λ short. singles fuel i _ _ bound (record {
                 kept = p.kept; regs = regs; source = p.source; before = p.before }),
              λ enough. windows fuel i _ _ bound grind_qf (record {
-                kept = p.kept; regs = regs; source = p.source; before = p.before }))
+                kept = p.kept; regs = regs; source = p.source; before = p.before })@COPY@)
 """
 
 SCANNER = """from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
@@ -379,7 +417,7 @@ mod _ @PARAMS@ where
                   kept = p.kept; regs = omega; source = p.source; before = next })
                 (@KEEP@) grind_qf,
               λ done. @REMAINDER@ (suc (length src)) (i + 128) _ _ omega
-                (record { kept = p.kept; regs = omega; source = p.source; before = next })))
+                (record { kept = p.kept; regs = omega; source = p.source; before = next })@REST_KEY@))
 
     blocks : (fuel i : ℕ) (s : Registers) (c : Contents)
         → length src < i + fuel → i + 128 ≤ length src → Progress e i s c
@@ -414,7 +452,7 @@ mod _ @PARAMS@ where
             let h = known.passes in
             let base : e.general rdi + length src < 2 ^ 64 = omega in
             (λ short. @REMAINDER@ e base valid size (suc (length src)) 0 _ _ omega
-                (record { kept = refl; regs = omega; source = λ _. refl; before = λ j b. absurd omega }),
+                (record { kept = refl; regs = omega; source = λ _. refl; before = λ j b. absurd omega })@START_KEY@,
               λ long. blocks e base valid size (suc (length src)) 0 _ _ omega grind_qf
                 (record { kept = refl; regs = omega; source = λ _. refl; before = λ j b. absurd omega })
                 (@INIT@));
@@ -793,7 +831,12 @@ def mutations(kind):
         yield "popcnt", "advance", {"popcnt r8 (reg r8)": "tzcnt r8 (reg r8)"}
         yield "tail", "tail", {"setcc equal r11": "setcc not_equal r11"}
     else:
-        if kind == THREE:
+        if kind == ONE:
+            yield "needle", "implements", {"vmovd 8 rdx": "vmovd 8 rcx"}
+            yield "tail", "singles", {"cmp_low size8 r10 (reg rdx)": "cmp_low size8 r10 (reg rcx)"}
+            yield "overlap", "windows", {"sub rax (imm 32)": "sub rax (imm 31)"}
+            yield "cleanup", "windows", {"vpmovmsk size8 r10 7": "vpmovmsk size8 r10 0"}
+        elif kind == THREE:
             yield "delimiter", "implements", {"vmovd 10 r8": "vmovd 10 rcx"}
             yield "tail", "singles", {"cmp_low size8 r10 (reg r8)": "cmp_low size8 r10 (reg rcx)"}
         elif kind == DELIM:
