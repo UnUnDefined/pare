@@ -37,7 +37,7 @@ def instructions(kind):
     ops = ["mov rax (imm 0)"]
     if count:
         ops.append("mov rcx (imm 0)")
-    ops += ["cmp rsi (imm 128)", "jcc below 2"]
+    ops += ["cmp rsi (imm 128)", "jcc below 7" if kind == ASCII else "jcc below 2"]
     for v, reg in enumerate(KEYS[kind], 8):
         ops += [f"vmovd {v} {reg}", f"vpbroadcast size8 {v} (vreg {v})"]
     ops += ["label 0"]
@@ -90,6 +90,19 @@ def instructions(kind):
         f"lea r11 (at {index} 128)",
         "cmp rsi (reg r11)",
         "jcc above_or_equal 0",
+    ]
+    if kind == ASCII:
+        # After four-vector blocks, cover a partial final window by revisiting
+        # only bytes already proved clear. No load can cross the slice end.
+        ops += [
+            "label 7", "lea r11 (at rax 32)", "cmp rsi (reg r11)", "jcc below 2",
+            "label 8", "vmov 7 (vaddress (indexed rdi rax size8 0))",
+            "vpmovmsk size8 r10 7", "test r10 r10", "jcc not_equal 6",
+            "add rax (imm 32)", "cmp rax (reg rsi)", "jcc above_or_equal 5",
+            "lea r11 (at rax 32)", "cmp rsi (reg r11)", "jcc above_or_equal 8",
+            "mov rax (reg rsi)", "sub rax (imm 32)", "jmp 8",
+        ]
+    ops += [
         "label 2",
         f"cmp {index} (reg rsi)",
         "jcc above_or_equal 5",
@@ -196,7 +209,7 @@ from Rattle.Bytes use combine, equality
 from native.Bool use eqb
 from std.Bool use ◌||◌"""
             if keys
-            else "from native.Bool use leb"
+            else "from native.Bool use leb\nfrom Prim.Native.Nat use ◌-◌\nfrom RattleAssembly.State use joined"
         ),
         PARAMS=args_t,
         TYPES="ℕ → " * len(keys),
@@ -206,6 +219,8 @@ from std.Bool use ◌||◌"""
         GPRS="".join(
             f" × (s.general {reg} % 2 ^ 8 ≡ {x})" for x, reg in zip(keys, KEYS[kind])
         ),
+        WINDOWS=WINDOWS if kind == ASCII else "",
+        REMAINDER="remainder" if kind == ASCII else "singles",
         SPLAT=splat,
         KEEP=keep,
         INIT=init,
@@ -219,6 +234,42 @@ from std.Bool use ◌||◌"""
         ),
     )
 
+
+WINDOWS = """
+    windows : (fuel i : ℕ) (s : Registers) (c : Contents)
+        → length src < i + fuel → i + 32 ≤ length src → Progress e i s c → From this 8 s c
+    windows zero i s c fuel room p = absurd omega
+    windows (suc left) i s c fuel room p =
+        let regs = p.regs in
+        let cut : (j : ℕ) → j < length src → at j % 2 ^ 8 ≡ at j = λ j h. omega (valid j h) in
+        let view : View (joined size8 32 λ j. c 0 (i + j)) (window hit i) =
+              λ j h. rw (lane-joined size8 j 32 _ h, p.source, cut _ omega) in
+        run (within 0 i omega (
+          λ taken. finish i _ _ _ p.kept omega refl p.before room view taken,
+          λ miss.
+            let next = skip hit i (i + 32) refl p.before (clear _ _ view miss) in
+            (λ end.
+              let last : i + 32 ≡ length src = grind_qf in
+              let answer = unique hit (length src) (i + 32) (room, next, λ lt. absurd omega) in
+              run (p.kept, omega, tt),
+            λ more.
+              let room_after : i + 32 < length src = grind_qf in
+              (λ full. windows left (i + 32) _ _ omega grind_qf (record {
+                  kept = p.kept; regs = omega; source = p.source; before = next }),
+               λ overlap.
+                  let tail : length src < i + 64 = grind_qf in
+                  windows left (length src - 32) _ _ omega omega (record {
+                    kept = p.kept; regs = omega; source = p.source; before = λ j h. next j omega })))))
+
+    remainder : (fuel i : ℕ) (s : Registers) (c : Contents) → length src < i + fuel
+        → Progress e i s c → From this 7 s c
+    remainder fuel i s c bound p =
+        let regs = p.regs in
+        run (λ short. singles fuel i _ _ bound (record {
+                kept = p.kept; regs = regs; source = p.source; before = p.before }),
+             λ enough. windows fuel i _ _ bound grind_qf (record {
+                kept = p.kept; regs = regs; source = p.source; before = p.before }))
+"""
 
 SCANNER = """from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleAssembly.Body use Argument, Implements, passed, shared_slice, unsigned
@@ -310,6 +361,7 @@ mod _ @PARAMS@ where
               @TAIL@))
 
     @SPLAT@
+@WINDOWS@
 
     check : (i : ℕ) (s : Registers) (c : Contents)
         → Progress e i s c → Four hit i s → Splat s → i + 128 ≤ length src
@@ -326,7 +378,7 @@ mod _ @PARAMS@ where
             (λ more. go _ (record {
                   kept = p.kept; regs = omega; source = p.source; before = next })
                 (@KEEP@) grind_qf,
-              λ done. singles (suc (length src)) (i + 128) _ _ omega
+              λ done. @REMAINDER@ (suc (length src)) (i + 128) _ _ omega
                 (record { kept = p.kept; regs = omega; source = p.source; before = next })))
 
     blocks : (fuel i : ℕ) (s : Registers) (c : Contents)
@@ -361,7 +413,7 @@ mod _ @PARAMS@ where
         computes = begin omega λ e known.
             let h = known.passes in
             let base : e.general rdi + length src < 2 ^ 64 = omega in
-            (λ short. singles e base valid size (suc (length src)) 0 _ _ omega
+            (λ short. @REMAINDER@ e base valid size (suc (length src)) 0 _ _ omega
                 (record { kept = refl; regs = omega; source = λ _. refl; before = λ j b. absurd omega }),
               λ long. blocks e base valid size (suc (length src)) 0 _ _ omega grind_qf
                 (record { kept = refl; regs = omega; source = λ _. refl; before = λ j b. absurd omega })
@@ -752,6 +804,8 @@ def mutations(kind):
                 {"cmp_low size8 r10 (reg r9)": "cmp_low size8 r10 (reg r8)"},
             )
         else:
+            yield "window", "windows", {"vpmovmsk size8 r10 7": "vpmovmsk size8 r10 0"}
+            yield "overlap", "windows", {"sub rax (imm 32)": "sub rax (imm 31)"}
             yield "threshold", "singles", {"cmp r10 (imm 128)": "cmp r10 (imm 127)"}
             yield "tail", "singles", {"inc rax": "dec rax"}
         a, b = "vpmovmsk size8 r10 0", "vpmovmsk size8 r10 1"
@@ -1032,7 +1086,7 @@ def verify(out: Path, benchmark: bool = True) -> str:
     from test_pare_bytes_rattle import build_native, measure_native
 
     out = out.resolve()
-    if out.is_relative_to(proof.ROOT):
+    if out.is_relative_to(proof.ROOT) and not out.is_relative_to(proof.ROOT / "target"):
         raise ValueError("choose an artifact directory outside the repository")
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
@@ -1101,7 +1155,7 @@ def main():
     )
     args = parser.parse_args()
     report = args.report.resolve()
-    if report.is_relative_to(proof.ROOT):
+    if report.is_relative_to(proof.ROOT) and not report.is_relative_to(proof.ROOT / "target"):
         parser.error("choose a report path outside the repository")
     report.parent.mkdir(parents=True, exist_ok=True)
     out = args.out or Path(tempfile.mkdtemp(prefix="bytes-", dir=report.parent))

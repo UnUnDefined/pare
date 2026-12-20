@@ -22,7 +22,7 @@ METHODS = {
 }
 BITS = {"and": "&", "or": "|", "xor": "^"}
 # These are the generic binary reductions in the current store, not input loop patterns.
-LEAVES = {"sat_add", "min", "and", "or"}
+LEAVES = {"sat_add", "min", "max", "and", "or"}
 
 
 def canonical(fn):

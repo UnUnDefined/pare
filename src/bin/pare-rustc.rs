@@ -41,7 +41,8 @@ fn eligible(args: &[OsString]) -> bool {
     if kind.split(',').any(|k| k == "proc-macro") {
         return false;
     }
-    let known = matches!(name, "bstr" | "png" | "bio");
+    let auto = env::var_os("PARE_AUTO").as_deref() == Some("1".as_ref());
+    let known = auto || matches!(name, "bstr" | "png" | "bio");
     if kind != "bin" && !args.iter().any(|a| a == "--test") {
         return known && matches!(kind, "lib" | "rlib");
     }
@@ -53,7 +54,7 @@ fn eligible(args: &[OsString]) -> bool {
             s.contains('\\') || !s.contains("\"crates\"") || s.contains(&format!("\"{name}\""))
         });
     }
-    doctest
+    auto || doctest
         || args.iter().any(|a| {
             let s = a.to_str().unwrap_or_default();
             let dep = s.strip_prefix("--extern=").unwrap_or(s);

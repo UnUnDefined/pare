@@ -452,7 +452,7 @@ class BytesTest(unittest.TestCase):
             self.assertEqual(len(meta["lemmas"]), 7)
             names = {
                 "find_first_delim4": {"delimiter", "order", "pinpoint"},
-                "find_first_non_ascii": {"threshold", "order", "pinpoint"},
+                "find_first_non_ascii": {"threshold", "order", "pinpoint", "window", "overlap"},
                 "count_byte": {"needle", "coverage", "popcnt"},
             }
             self.assertEqual([item["symbol"] for item in meta["kernels"]], list(names))

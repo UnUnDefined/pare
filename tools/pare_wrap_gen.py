@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ from pathlib import Path
 from time import perf_counter_ns
 
 import kernel
+import pare_auto
 
 ROOT = Path(__file__).resolve().parents[1]
 STORE = ROOT / "certs/pare_certs.json"
@@ -88,13 +90,8 @@ def signature(cert):
     key = cert["cert_key"]
     args, _, result = cert["abi_sig"].partition(" -> ")
     types = [arg.split(": ", 1)[1] for arg in args.split(", ")]
-    expected = {
-        ASCII: (["*const u8", "usize"], ["usize"]),
-        HAM: (["*const u8", "*const u8", "usize"], ["usize", "u64"]),
-        REV: (["*mut u8", "*const u8", "usize"], ["", "()"]),
-        SCAN: (["*mut u8", "usize"], ["", "()"]),
-    }
-    inputs, outputs = expected[SCAN if key.startswith(SCAN) else key]
+    inputs = pare_auto.INPUTS[key]
+    outputs = ["usize", "u64"] if key.startswith("bytes:") else ["", "()"]
     if types != inputs or result not in outputs:
         raise ValueError(f"unsupported certificate ABI for {key}")
     return ", ".join(f"a{i}: {t}" for i, t in enumerate(types)), result or "()"
@@ -159,13 +156,21 @@ def check_entries(entries, certs):
     seen = set()
     for e in entries:
         sym = e["symbol"]
+        if e["adapter"] == "auto":
+            key = pare_auto.validate(e)
+            if sym in seen or certs[key]["bytes_sha256"] != e["certificates"][key]:
+                raise ValueError(f"invalid or duplicate wrap entry for {sym}")
+            seen.add(sym)
+            signature(certs[key])
+            continue
         _, suffix, _, _, keys = ADAPTERS[e["adapter"]]
         if (
             not re.fullmatch(r"_R[A-Za-z0-9_]+", sym)
             or not sym.endswith(suffix)
             or sym in seen
+            or type(e.get("short", False)) is not bool
             or type(e["threshold"]) is not int
-            or not 128 <= e["threshold"] < 2**63
+            or not (32 if e["adapter"] in ("ascii", "validate") else 128) <= e["threshold"] < 2**63
             or not e["certificates"]
         ):
             raise ValueError(f"invalid or duplicate wrap entry for {sym}")
@@ -195,7 +200,7 @@ pub unsafe extern "C" fn {name}({args}) -> {ret} {{
 """
 
 
-def ascii_adapter(kind, sym, threshold, i):
+def ascii_adapter(kind, sym, threshold, i, short):
     # Use the actual Rust return type for validate (sret in rdi). A naked
     # entry keeps the original argument registers intact on the short path.
     if kind == "ascii":
@@ -214,6 +219,17 @@ def ascii_adapter(kind, sym, threshold, i):
         done = "ok = sym valid_empty,"
         entry = "(out:*mut u8,p:*const u8,n:usize) -> *mut u8"
         empty = "pub unsafe fn valid_empty(_: &[u8]) -> Result<(),bstr::Utf8Error> { Ok(()) }"
+    # For native builds, tail-call the certified leaf directly on short
+    # slices. Portable builds keep runtime feature detection in large().
+    direct = ""
+    operand = ""
+    if kind == "ascii" and short:
+        direct = '"cmp rsi,128", "jb {small}",'
+        operand = f'small = sym {leaf_name(ASCII)},'
+        direct = f'".if {{native}}", {direct} ".endif",'
+        operand += ' native = const cfg!(all(target_feature="avx2",target_feature="bmi1")) as usize,'
+    if short and threshold >= 128:
+        direct += f' "cmp {length},128", "jb {{large}}",'
     compare = (
         f'"cmp {length}, {{limit}}"' if threshold < 2**31 else f'"mov r11, {{limit}}","cmp {length}, r11"'
     )
@@ -226,14 +242,15 @@ unsafe extern "Rust" {{
 pub unsafe extern "C" fn wrap{i}{entry} {{
     core::arch::naked_asm!(
         {probe}
+        "cmp {length},32", "jb {{real}}", {direct}
         {compare}, "jb {{real}}", "jmp {{large}}",
         {done}
-        limit = const {threshold}, large = sym large{i}, real = sym real{i});
+        {operand} limit = const {threshold}, large = sym large{i}, real = sym real{i});
 }}
 {empty}
 #[unsafe(export_name = "__pare_large_{sym}")]
 pub unsafe fn large{i}({args}) -> {ret} {{
-    if std::is_x86_feature_detected!("avx2") {{ {action} }}
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("bmi1") {{ {action} }}
     real{i}({actual})
 }}
 """
@@ -247,6 +264,7 @@ def ascii_scan():
     return f"""
 #[inline(always)]
 unsafe fn scan(p:*const u8,n:usize) -> usize {{
+    if n < 128 {{ return {name}(p,n); }}
     let skip = if n < 2048 {{ 0 }} else {{ (p as usize).wrapping_neg() & 31 }};
     if skip != 0 {{
         let first = {name}(p,128);
@@ -262,11 +280,13 @@ unsafe fn scan(p:*const u8,n:usize) -> usize {{
 
 def adapter(e, i):
     kind, sym, threshold = e["adapter"], e["symbol"], e["threshold"]
+    if kind == "auto":
+        return pare_auto.adapter(e, leaf_name(pare_auto.validate(e)), i)
     # extern Rust preserves the actual sret layout and the unwinding behavior
     # of the original (notably the unequal-length hamming assertion).
     guard = f'n >= {threshold} && std::is_x86_feature_detected!("avx2")'
     if kind in ("ascii", "validate"):
-        return ascii_adapter(kind, sym, threshold, i)
+        return ascii_adapter(kind, sym, threshold, i, e.get("short", threshold < 128))
     if kind == "png_sub":
         args = "f:u8, b:u8, p:*const u8, m:usize, q:*mut u8, n:usize"
         actual, ret = "f,b,p,m,q,n", "()"
@@ -279,7 +299,7 @@ def adapter(e, i):
     else:
         args = "p:*const u8, n:usize, q:*const u8, m:usize"
         actual, ret = "p,n,q,m", "u64"
-        guard = f"n == m && n <= u32::MAX as usize && {guard}"
+        guard = f'n == m && n <= u32::MAX as usize && std::is_x86_feature_detected!("popcnt") && {guard}'
         fast = f"return {leaf_name(HAM)}(p,q,n) as u64;"
     return f"""
 unsafe extern "Rust" {{
@@ -323,7 +343,7 @@ def output(args):
 def compile_object(rustc, args, cache, entries, certs, extra_keys=()):
     keys = sorted({k for e in entries for k in e["certificates"]} | set(extra_keys))
     source = "".join(leaf(certs[k]) for k in keys)
-    if ASCII in keys:
+    if any(e["adapter"] in ("ascii", "validate") for e in entries):
         source += ascii_scan()
     source += "".join(adapter(e, i) for i, e in enumerate(entries))
     flags = [
@@ -399,11 +419,11 @@ fn __pare_revcomp(bytes: &[u8]) -> Vec<u8> {{
         return bio::alphabets::dna::revcomp(bytes);
     }}
     unsafe extern "C" {{
-        fn {leaf_name(REV)}(dst: *mut u8, src: *const u8, len: usize);
+        fn {leaf_name(REV)}(src: *const u8, dst: *mut u8, len: usize);
     }}
     let mut result = Vec::with_capacity(bytes.len());
     unsafe {{
-        {leaf_name(REV)}(result.as_mut_ptr(),bytes.as_ptr(),bytes.len());
+        {leaf_name(REV)}(bytes.as_ptr(),result.as_mut_ptr(),bytes.len());
         result.set_len(bytes.len());
     }}
     result
@@ -426,9 +446,10 @@ def run(rustc, args):
     name = option(args, "--crate-name", "rust_out")
     out = output(args)
     lib = option(args, "--crate-type") in ("lib", "rlib") and "--test" not in args
+    auto = os.getenv("PARE_AUTO") == "1"
     if lib:
         src = Path(os.environ.get("CARGO_MANIFEST_DIR", ".")) / "src"
-        if not (src / "lib.rs").is_file() or not matches_sources(src, PINS[name]):
+        if not auto and (name not in PINS or not matches_sources(src, PINS[name])):
             os.execvp(rustc, [rustc, *args])
         start = perf_counter_ns()
         subprocess.run([rustc, *args, "--emit=llvm-ir,link"], check=True, close_fds=False)
@@ -437,10 +458,16 @@ def run(rustc, args):
         ir = out.with_suffix(".ll")
         if not ir.exists() or not rl.is_file():
             return
-        entries = discover(name, src, ir.read_bytes(), certificates())
+        if auto:
+            flags = ["-C" + v for v in options(args, "-C") if v.startswith(
+                ("target-cpu=", "target-feature=", "panic=", "opt-level=", "no-vectorize-"))]
+            entries = pare_auto.discover(ir, certificates(), rustc, flags)
+        else:
+            entries = discover(name, src, ir.read_bytes(), certificates(), threshold=32)
         plan = {
             "schema": "pare.wrap.v1",
             "entries": entries,
+            "auto": auto,
             "rlib_sha256": digest(rl.read_bytes()),
             "rustc_ns": end - start,
             "discovery_ns": perf_counter_ns() - end,
@@ -456,8 +483,10 @@ def run(rustc, args):
     else:
         for dep, rl in externs(args).items():
             path = rl.with_suffix(".pare.json")
-            if dep in PINS and path.is_file():
+            if (auto or dep in PINS) and path.is_file():
                 plan = json.loads(path.read_bytes())
+                if plan.get("auto", False) != auto:
+                    continue
                 if plan["rlib_sha256"] != digest(rl.read_bytes()):
                     raise ValueError("stale Pare library plan")
                 plans.append(plan)
@@ -472,7 +501,11 @@ def run(rustc, args):
     certs = certificates()
     check_entries(entries, certs)
     if explicit:
-        owners = {ADAPTERS[e["adapter"]][0] for e in entries}
+        owners = {ADAPTERS[e["adapter"]][0] for e in entries if e["adapter"] != "auto"}
+        if any(e["adapter"] == "auto" for e in entries):
+            if not any(rl.suffix == ".rlib" and digest(rl.read_bytes()) == plan.get("rlib_sha256")
+                       for rl in externs(args).values()):
+                raise ValueError("auto plan does not match linked rlib")
         if overlay:
             owners.add("bio")
         for owner in owners:
@@ -536,9 +569,46 @@ def run(rustc, args):
         raise
 
 
+def plan_cli():
+    parser = argparse.ArgumentParser(description="Discover complete wrappable LLVM definitions")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--auto", action="store_true")
+    mode.add_argument("--strict-pins", action="store_true")
+    parser.add_argument("ir", type=Path)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--crate")
+    parser.add_argument("--src", type=Path)
+    parser.add_argument("--rlib", type=Path)
+    parser.add_argument("--consumer", action="append", default=[])
+    parser.add_argument("-C", dest="flags", action="append", default=[])
+    args = parser.parse_args()
+    certs = certificates()
+    if args.auto:
+        flags = ["-C" + v for v in args.flags]
+        entries = pare_auto.discover(args.ir, certs, flags=flags)
+        if not flags:
+            native = pare_auto.discover(args.ir, certs, flags=["-Ctarget-cpu=native"])
+            entries = list({e["symbol"]: e for e in entries + native}.values())
+    else:
+        if args.crate not in PINS or not args.src or not matches_sources(args.src, PINS[args.crate]):
+            parser.error("--strict-pins requires a reviewed --crate and matching --src directory")
+        entries = discover(args.crate, args.src, args.ir.read_bytes(), certs, threshold=32)
+    check_entries(entries, certs)
+    plan = dict(schema="pare.wrap.v1", entries=entries, crates=args.consumer, auto=args.auto)
+    if args.rlib:
+        plan["rlib_sha256"] = digest(args.rlib.read_bytes())
+    if args.out:
+        save(args.out, plan)
+    else:
+        print(json.dumps(plan, indent=2))
+
+
 if __name__ == "__main__":
     try:
-        run(sys.argv[1], sys.argv[2:])
+        if sys.argv[1].startswith("--"):
+            plan_cli()
+        else:
+            run(sys.argv[1], sys.argv[2:])
     except subprocess.CalledProcessError as error:
         sys.exit(error.returncode)
     except (OSError, KeyError, IndexError, ValueError) as error:

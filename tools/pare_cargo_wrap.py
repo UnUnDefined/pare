@@ -14,7 +14,7 @@ def build_wrapper():
     env = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / "target"), PARE_ENABLE="0")
     env.pop("RUSTC_WRAPPER", None)
     subprocess.run(
-        ["cargo", "build", "--quiet", "--release", "--locked", "--bin", "pare-rustc"],
+        ["cargo", "build", "--quiet", "--release", "--locked", "--bin", "pare-rustc", "--bin", "pare-ir"],
         cwd=ROOT,
         env=env,
         check=True,
@@ -34,4 +34,8 @@ def environment(binary, target):
 
 if __name__ == "__main__":
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target/pare-build")).resolve()
-    os.execvpe("cargo", ["cargo", *sys.argv[1:]], environment(build_wrapper(), target))
+    args = sys.argv[1:]
+    env = environment(build_wrapper(), target)
+    if args[:1] in (["--auto"], ["--strict-pins"]):
+        env["PARE_AUTO"] = "1" if args.pop(0) == "--auto" else "0"
+    os.execvpe("cargo", ["cargo", *args], env)

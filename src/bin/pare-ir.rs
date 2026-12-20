@@ -981,12 +981,54 @@ impl<'a> Loop<'a> {
             return self
                 .checked()
                 .or_else(|| self.prefix())
+                .or_else(|| self.memory_prefix())
                 .or_else(|| self.table(tables))
                 .or_else(|| self.fp_map());
         }
         self.scan()
             .or_else(|| self.reduction())
             .or_else(|| self.fold())
+    }
+
+    // LLVM sometimes keeps the carry in memory instead of a PHI, e.g.
+    // xs[i] += xs[i - stride]. A local finding still needs whole-body checks.
+    fn memory_prefix(&self) -> Option<Hit> {
+        if self.body.len() != 1 || self.exits.len() != 1 {
+            return None;
+        }
+        let mut writes = Vec::new();
+        let mut stride = None;
+        for store in self.ops("store") {
+            if store.ty.name != "i8" || store.ty.lanes != 1 {
+                return None;
+            }
+            let sum = self.op(store.a, "add")?;
+            let (current, prior) = sum.pair().into_iter().find_map(|(a, b)| {
+                let load = self.op(a, "load")?;
+                (load.a == store.b).then_some((load, self.op(b, "load")?))
+            })?;
+            let here = self.access(current)?;
+            let prev = self.access(prior)?;
+            let d = here.addr.delta - prev.addr.delta;
+            if !here.addr.same_stream(prev.addr)
+                || !(1..=4).contains(&d)
+                || stride.replace(d).is_some_and(|s| s != d)
+            {
+                return None;
+            }
+            writes.push(here);
+        }
+        let d = stride?;
+        if self.ops("load").count() != 2 * writes.len() || !contiguous(&mut writes, false) {
+            return None;
+        }
+        let mut hit = Hit::new(
+            format!("scan:prefix_add_u8_s{d}"),
+            8,
+            r#""in_place":true,"memory_carry":true"#,
+        );
+        hit.stride = d;
+        Some(hit)
     }
 
     // Follow every loop-carried lane backwards through all unrolled steps.
