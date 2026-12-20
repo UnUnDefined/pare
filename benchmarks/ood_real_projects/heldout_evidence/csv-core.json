@@ -1,0 +1,54 @@
+{
+  "cache_hits": 0,
+  "cargo_lock": "54c75d789bb6dea47669142766e7802ffa3649598338f31184c9e0958a43799a",
+  "classes": {},
+  "commit": "05612e87e6e92910d40d7214b70952b8434fef9b",
+  "cpu": 0,
+  "freeze": "58f6de4988d14d963120d2339e3ac5d34d43f388",
+  "laws": {},
+  "package": "csv-core",
+  "project": "rust-csv",
+  "reports": [
+    {
+      "auto": [],
+      "avx2_loops": 0,
+      "findings": [],
+      "ll_bytes": 882080,
+      "ll_file": "artifacts/release/build/csv-core/4e0115d8e7bf7831/out/csv_core-4e0115d8e7bf7831.ll",
+      "scalar_loops": 22,
+      "scan_ms": 1.329,
+      "sha256": "394b4e52d2bb45740b478170fa97b3ff2adc4816e3c0dfefb50edb3d1cd84050",
+      "sse2_loops": 0,
+      "total_functions": 26,
+      "total_loops": 22
+    }
+  ],
+  "source": "rust-csv",
+  "tests": {
+    "command": [
+      "cargo",
+      "test",
+      "--release",
+      "--locked",
+      "-p",
+      "csv-core"
+    ],
+    "exit_code": 0,
+    "failed": 0,
+    "ignored": 0,
+    "passed": 102,
+    "summaries": [
+      [
+        "100",
+        "0",
+        "0"
+      ],
+      [
+        "2",
+        "0",
+        "0"
+      ]
+    ]
+  },
+  "wall_ns": 126563732
+}
