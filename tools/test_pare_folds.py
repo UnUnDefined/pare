@@ -137,6 +137,17 @@ class Integration(unittest.TestCase):
         )
         self.assertFalse(self.run_cli(src, "float")["functions"])
 
+    def test_no_timed_promotion_without_nonabsorbing_input(self):
+        # The only possible initial state is the discovered stopping value.
+        source = self.root / "always.rs"
+        source.write_text(
+            "pub fn always(xs:&[u32])->u32 {let mut s=0u32; for &x in xs {s = s.min(x);} s }"
+        )
+        d = self.run_cli(source, "fixed", "--measure")
+        self.assertEqual(d["functions"][0]["selected"], "native")
+        self.assertIn("no full-scan witness", d["functions"][0]["reason"])
+        self.assertNotIn("plan", d)
+
     def test_tamper_in_linked_bytes_rejected(self):
         with patch.object(pf.gen.kernel, "extract") as get:
             get.return_value.code = b"x"

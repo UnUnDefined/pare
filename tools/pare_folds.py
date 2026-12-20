@@ -226,8 +226,17 @@ def process(fn, folder, fast, args, ctx, cached):
         measure = args.measure and not reused
         steady = search.steady_input(fn["step"], fn["init"], laws["absorber"]) if measure else None
         result["steady_input"] = steady
-        result.update(check_variants(folder, fn, ["native", *variants], leaf, measure, steady))
-        if reused:
+        # A timeout or unsatisfiable fixed-point query gives no evidence for
+        # the cost of a full scan. Never promote an early exit on that basis.
+        missing_control = measure and laws["absorber"] is not None and steady is None
+        result.update(
+            check_variants(
+                folder, fn, ["native", *variants], leaf, measure and not missing_control, steady
+            )
+        )
+        if missing_control:
+            result["reason"] = "no full-scan witness, skipping measurement"
+        elif reused:
             result.update(
                 selected=entry["selected"], reason="trusted measured plan, rechecked outputs"
             )
