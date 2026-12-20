@@ -159,6 +159,18 @@ def discover(step, *, timeout_ms=3000, bits=32, pre_map=False) -> dict:
     def prove(law, candidate, bad, variables, partition="all"):
         record = {"law": law, "candidate": candidate, "partition": partition}
         queries.append(record)
+        # Reject spurious absorbers with a concrete witness first. Asking
+        # a SAT solver to find a witness for wide nonlinear steps can use
+        # the entire search budget before the merge proof is attempted.
+        # Only an unrestricted UNSAT result can establish a law.
+        if pre_map and law == "absorber":
+            for item in (0, 1, 2, (1 << bits) - 1):
+                values = (item, 0)
+                bindings = [(v, z3.BitVecVal(n, bits)) for v, n in zip(variables, values, strict=True)]
+                if z3.is_true(z3.simplify(z3.substitute(bad, *bindings))):
+                    record.update(result="sat", counterexample={str(v): n for v, n in zip(variables, values)},
+                                  witness="constant substitution")
+                    return False
         solver = z3.SolverFor("QF_BV")
         solver.add(z3.simplify(bad, som=True) if pre_map else bad)
         remaining = (deadline - time.monotonic_ns()) // 1_000_000
