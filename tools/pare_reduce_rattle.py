@@ -15,7 +15,7 @@ import z3
 import proof
 
 MAX = (1 << 32) - 1
-KINDS = ("sat_add", "min", "and", "or", "clamped_sat_add", "sat_add_shr")
+KINDS = ("sat_add", "min", "max", "and", "or", "clamped_sat_add", "sat_add_shr")
 
 
 def discover(kind, shift=0):
@@ -33,6 +33,8 @@ def discover(kind, shift=0):
     def step(a, b, key):
         if kind == "min":
             return minimum(a, b)
+        if kind == "max":
+            return z3.If(z3.UGT(a, b), a, b)
         if kind == "and":
             return a & b
         if kind == "or":
@@ -84,7 +86,7 @@ def instructions(kind, shift, stop):
     else:
         ops += [f"narrow (mov r11 (imm {stop}))"] + splat(7, "r11")
     ones = 6 if clamp else 7
-    vector = {"min": "vpminu", "or": "vor", "and": "vand"}.get(kind)
+    vector = {"min": "vpminu", "max": "vpmaxu", "or": "vor", "and": "vand"}.get(kind)
 
     # YMM0 accumulates eight stripes. YMM1..4 form two independent
     # pairs. Clamp the sum at k just once per batch, before testing it.
@@ -152,6 +154,8 @@ def instructions(kind, shift, stop):
         ]
         if clamp:
             scalar += ["cmp rcx (reg rax)", "cmov below rax (reg rcx)"]
+    elif kind == "max":
+        scalar = ["cmp rax (reg r11)", "cmov below rax (reg r11)"]
     elif kind == "min":
         scalar = ["cmp r11 (reg rax)", "cmov below rax (reg r11)"]
     else:
@@ -207,6 +211,10 @@ def theorem(kind, shift, stop):
         "ID": MAX if kind in ("min", "and") else 0,
         "STOP": "k % 2 ^ 32" if clamp else stop,
         "ITEM": item,
+        "LIMIT": "" if kind == "max" else ", by_value (unsigned size32) k",
+        "BOUND": "s.general rcx ≡ e.general rcx"
+        if kind == "max"
+        else "s.general rcx % 2 ^ 32 ≡ k",
         "FIRST": "omega" if clamp else "(law.unit _ z omega)",
         "MOD": "from native.Nat use mod-mod",
         "ASSOC": "omega",
@@ -247,16 +255,17 @@ def theorem(kind, shift, stop):
             fields["LIB"] += "\nfrom native.Nat use mod-eq_of_lt"
     else:
         cap = "(k % 2 ^ 32)" if clamp else str(MAX)
+        op = "max" if kind == "max" else "min"
         fields.update(
-            NAT="min, " + ("◌/◌, " if shift else ""),
+            NAT=op + ", " + ("◌/◌, " if shift else ""),
             OP=f"min (a + b) {cap}"
             if sat
-            else "min (a % 2 ^ 32) (b % 2 ^ 32) % 2 ^ 32",
-            LIB="from Rattle.Word use choose_min" + (", add_carry" if sat else ""),
+            else f"{op} (a % 2 ^ 32) (b % 2 ^ 32) % 2 ^ 32",
+            LIB=f"from Rattle.Word use choose_{op}" + (", add_carry" if sat else ""),
         )
-        horizontal = batch = "choose_min"
+        horizontal = batch = f"choose_{op}"
         if not sat:
-            # Express min on words so every intermediate lane matches
+            # Express min/max on words so every intermediate lane matches
             # its Rattle truncation after mod-mod simplification.
             fields["MOD"] = "from native.Nat use mod-mod, mod-eq_of_lt"
             batch += ", mod-mod, mod-eq_of_lt small"
@@ -297,7 +306,7 @@ sat_mod a v = omega
             if clamp
             else "simp (mod-mod, add_carry) omega"
             if sat
-            else "simp (choose_min) omega"
+            else f"simp (choose_{op}) omega"
         )
         fields["HORIZONTAL"] = (
             f"simp (lane-joined, high, {horizontal}) (omega only ({bounds}, w.progress.limit))"
@@ -320,7 +329,7 @@ sat_mod a v = omega
     return re.sub(r"@([A-Z]+)@", lambda m: str(fields[m[1]]), TEMPLATE)
 
 
-REDUCE_BRIDGE = (
+BRIDGE_TEMPLATE = (
     shared.BRIDGE
     + """from Prim.Native.Nat use ◌*◌
 from Rattle.Proof use arguments, call, implements, answer
@@ -329,27 +338,41 @@ from std.List use List, [], ◌∷◌
 """
     + shared.ENCODING
     + """
-pub record Layout (e : Entry) (src : List ℕ) (x k : ℕ) : Type 0 where
+pub record Layout (e : Entry) (src : List ℕ) (x@PARAM@ : ℕ) : Type 0 where
   src_end : e.general rdi + 4 * length src < 2 ^ 64
   src_size : 4 * length src < 2 ^ 63
   count : e.general rsi ≡ length src
   init : e.general rdx % 2 ^ 32 ≡ x
-  limit : e.general rcx % 2 ^ 32 ≡ k
-  alignment : e.general rsp % 16 ≡ 8
+@LIMIT@  alignment : e.general rsp % 16 ≡ 8
   frame : 1024 ≤ e.general rsp
   stack_end : e.general rsp + 8 < 2 ^ 64
 
-pub bridge : (src : List ℕ) (x k : ℕ)
+pub bridge : (src : List ℕ) (x@PARAM@ : ℕ)
     → (assemble false body.code ≡ some [ LINKED_BYTES ])
-    × ((e : Entry) → Layout e src x k → Passes e (call src x k) 0 0)
-    × Implements body (arguments src x k) (some (unsigned size32))
-        (λ y _. y ≡ answer src x k)
-bridge src x k = (encoding,
-    (λ e h. ((h.src_end, h.src_size), (h.count, (h.init, (h.limit,
-        (h.alignment, h.frame, (omega h.stack_end, omega))))))),
-    implements src x k)
+    × ((e : Entry) → Layout e src x@PARAM@ → Passes e (call src x@ARG@) 0 0)
+    × Implements body (arguments src x@ARG@) (some (unsigned size32))
+        (λ y _. y ≡ answer src x@ARG@)
+bridge src x@PARAM@ = (encoding,
+    (λ e h. ((h.src_end, h.src_size), (h.count, (h.init, @PROOF@
+        (h.alignment, h.frame, (omega h.stack_end, omega))))))@END@,
+    implements src x@ARG@)
 """
 )
+
+
+def bridge(kind):
+    # Specialize the generic proof to a three-argument SysV max leaf.
+    if kind == "max":
+        fields = {"LIMIT": "", "PARAM": "", "ARG": " 0", "PROOF": "", "END": ""}
+    else:
+        fields = {
+            "LIMIT": "  limit : e.general rcx % 2 ^ 32 ≡ k\n",
+            "PARAM": " k",
+            "ARG": " k",
+            "PROOF": "(h.limit,",
+            "END": ")",
+        }
+    return re.sub(r"@([A-Z]+)@", lambda m: fields[m[1]], BRIDGE_TEMPLATE)
 
 
 TEMPLATE = """from Prim.Native.Nat use suc, zero, ℕ, @NAT@◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
@@ -370,8 +393,7 @@ from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 @LIB@
 
 abbrev pub arguments : List ℕ → ℕ → ℕ → List Argument
-arguments src x k = [ shared_slice (unsigned size32) src, by_value (unsigned size32) x,
-    by_value (unsigned size32) k ]
+arguments src x k = [ shared_slice (unsigned size32) src, by_value (unsigned size32) x@LIMIT@ ]
 
 abbrev pub call : List ℕ → ℕ → ℕ → List Passed
 call src x k = passed (arguments src x k) tt
@@ -410,7 +432,7 @@ mod _ (src : List ℕ) (x k : ℕ) where
     kept : saved s ≡ saved (registers_at e)
     regs : (s.general rdi ≡ e.general rdi) × (s.general rsi ≡ length src)
         × (s.general r8 ≡ i) × i ≤ length src
-    limit : s.general rcx % 2 ^ 32 ≡ k
+    limit : @BOUND@
     source : (j : ℕ) → c 0 j ≡ get_or src j 0
 
   record Wide (e : Entry) (i : ℕ) (s : Registers) (c : Contents) : Type 0 where
@@ -593,6 +615,7 @@ fn main() {
 def benchmark(kind, shift):
     step = {
         "min": "a.min(x)",
+        "max": "a.max(x)",
         "and": "a & x",
         "or": "a | x",
         "sat_add": "a.saturating_add(x)",
@@ -640,6 +663,12 @@ def synthesize(kind, upstream=shared.UPSTREAM, out=None, shift=None):
         "src: &[u32], init: u32, k: u32",
         "src.as_ptr(), src.len(), init, k",
     )
+    if kind == "max":
+        abi = (
+            "src: *const u32, len: usize, init: u32",
+            "src: &[u32], init: u32, _k: u32",
+            "src.as_ptr(), src.len(), init",
+        )
     symbol = "pare_" + kind + (f"_{shift}" if kind == "sat_add_shr" else "")
     return shared.build(
         upstream,
@@ -647,10 +676,11 @@ def synthesize(kind, upstream=shared.UPSTREAM, out=None, shift=None):
         symbol,
         instructions(kind, shift, stop),
         modules,
-        REDUCE_BRIDGE,
+        bridge(kind),
         abi,
         benchmark(kind, shift),
         avx2=True,
+        both=kind == "max",
     )
 
 

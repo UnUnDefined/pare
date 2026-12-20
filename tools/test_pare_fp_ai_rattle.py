@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-COMMON = r"""
+HARNESS = r"""
 mod generated;
 use std::{hint::black_box, mem::size_of, time::Instant};
 
@@ -85,18 +85,18 @@ fn measure(bytes: usize, n: usize, count: usize, mut run: impl FnMut(usize, usiz
         for offset in 0..count {
             let i = (round + offset) % count;
             let ns = run(i, reps);
-            let name = ["native", "pare", "unfused"][i];
+            let name = ["native", "pare", "@THIRD@"][i];
             println!("sample {bytes} {name} {round} {reps} {ns}");
             times[i][round] = ns as f64 / reps as f64;
         }
     }
-    let [native, pare, unfused] = times.map(|mut v| {
+    let [native, pare, @THIRD@] = times.map(|mut v| {
         v.sort_by(f64::total_cmp);
         (v[5]+v[6])*0.5
     });
     print!("bytes={bytes} n={n} native_ns={native:.3} pare_ns={pare:.3} speedup={:.4}", native/pare);
     if count == 3 {
-        print!(" unfused_ns={unfused:.3} unfused_speedup={:.4}", unfused/pare);
+        print!(" @THIRD@_ns={@THIRD@:.3} @THIRD@_speedup={:.4}", @THIRD@/pare);
     }
     println!();
 }
@@ -108,10 +108,17 @@ fn main() {
     println!("cpu={cpus}");
     differential();
     if std::env::args().any(|arg| arg == "--bench") {
-        for bytes in [4096, 128 << 10, 4 << 20] { benchmark(bytes); }
+        for bytes in [@SIZES@] { benchmark(bytes); }
     }
 }
 """
+
+
+def harness(sizes="4096, 128 << 10, 4 << 20", third="unfused"):
+    return HARNESS.replace("@SIZES@", sizes).replace("@THIRD@", third)
+
+
+COMMON = harness()
 
 
 DOT = r"""
@@ -369,9 +376,14 @@ fn benchmark(bytes: usize) {
 
 
 def rust(kind: str) -> str:
-    if kind in ("dot_i16_i32", "dot_u8_i8_i32", "dot_u7_i8_vpmaddubsw"):
+    if kind in (
+        "dot_i16_i32",
+        "dot_u8_i8_i32",
+        "dot_u7_i8_vpmaddubsw",
+        "dot_u7_i8_i32",
+    ):
         a, b = ("i16", "i16") if kind == "dot_i16_i32" else ("u8", "i8")
-        restricted = kind == "dot_u7_i8_vpmaddubsw"
+        restricted = kind.startswith("dot_u7_")
         body = (
             DOT.replace("@A@", a)
             .replace("@B@", b)
@@ -395,7 +407,10 @@ def rust(kind: str) -> str:
         )
     else:
         raise ValueError(kind)
-    return COMMON + body.replace("@KIND@", kind)
+    common = COMMON
+    if kind.startswith(("dot_u7_", "dot_u8_")):
+        common = harness("64, 576, 4096, 128 << 10, 4 << 20")
+    return common + body.replace("@KIND@", kind)
 
 
 class FloatAITest(unittest.TestCase):
@@ -423,8 +438,10 @@ class FloatAITest(unittest.TestCase):
                 if kind.startswith("dot_"):
                     self.assertGreaterEqual(ops.count("vpmaddwd"), 4)
                     self.assertIn("vpadd size32", ops)
-                    if kind == self.fp.U7:
-                        self.assertEqual(ops.count("vpmaddubsw"), 4)
+                    if kind in (*self.fp.RESTRICTED, self.fp.U8):
+                        self.assertIn("lea r8 (at rcx 32)", ops)
+                    if kind in self.fp.RESTRICTED:
+                        self.assertEqual(ops.count("vpmaddubsw"), 5)
                     else:
                         self.assertNotIn("vpmaddubsw", ops)
                     if kind == "dot_u8_i8_i32":
@@ -473,14 +490,17 @@ class FloatAITest(unittest.TestCase):
                     "antt_core_sha256",
                 ):
                     self.assertRegex(meta[digest], r"^[0-9a-f]{64}$")
-                for name in ("instruction", "width", "accumulator", "tail", "elf"):
+                expected = {name for name, *_ in fp.mutations(kind)} | {"elf"}
+                self.assertEqual(set(meta["negative"]), expected)
+                for name in expected:
                     for checker in ("antt", "antt-core"):
                         self.assertEqual(meta["negative"][name][checker], "rejected")
                 self.assertEqual(meta["bench"][0], {"cpu": "8"})
                 self.assertEqual(meta["bench"][1]["guarded"], "1204")
                 self.assertEqual(
                     [int(row["bytes"]) for row in meta["bench"][2:]],
-                    [4096, 128 << 10, 4 << 20],
+                    ([64, 576] if kind in (fp.U8, *fp.RESTRICTED) else [])
+                    + [4096, 128 << 10, 4 << 20],
                 )
                 if kind in fp.DOTS:
                     self.assertEqual(meta["integer_laws"], fp.prove_int())
@@ -488,7 +508,7 @@ class FloatAITest(unittest.TestCase):
                         (out / "src/FloatAI.antt").read_bytes(),
                         (fp.proof.ROOT / "proof/synthesis/FloatAI.antt").read_bytes(),
                     )
-                if kind == fp.U7:
+                if kind in fp.RESTRICTED:
                     self.assertIn("a[i] <= 127", meta["precondition"])
                 self.assertEqual(
                     (out / "src/Code.antt").read_text(),
@@ -526,4 +546,12 @@ class FloatAITest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if "--rattle" in sys.argv:
+        import pare_fp_ai_rattle as fp
+        import pare_ood_rattle as ood
+
+        upstream, root, kinds = ood.arguments((fp.U8, *fp.RESTRICTED))
+        for kind in kinds:
+            fp.synthesize(kind, upstream, root / kind)
+    else:
+        unittest.main()

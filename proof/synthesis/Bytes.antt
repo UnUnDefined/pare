@@ -255,3 +255,26 @@ pub equality : (v w d : ℕ) (f : ℕ → ℕ)
         (λ j. eqb (f j) d)
 equality v w d f load key j h =
     rw (lane-joined size8 j 32 _ h, sign_mask, load j h, key j h)
+
+-- Subtract the number of equal lanes once, after the scalar cleanup.
+pub partition : (f : ℕ → Bool) (n : ℕ) → tally f n + tally (λ j. not (f j)) n ≡ n
+unfolding tally
+partition f zero = refl
+partition f (suc n) = grind_qf only (partition f n)
+
+pub four_masks : (f : ℕ → Bool) (i a b c d x : ℕ)
+    → i + 128 < 2 ^ 63 → x ≡ tally f i
+    → View a (window f i) → View b (window f (i + 32))
+    → View c (window f (i + 64)) → View d (window f (i + 96))
+    → let weight = λ (v : ℕ). ones 64 (bits v) in
+      (x + ((weight a + weight b) % 2 ^ 64 + (weight c + weight d) % 2 ^ 64) % 2 ^ 64)
+          % 2 ^ 64 ≡ tally f (i + 128)
+four_masks f i a b c d x room prefix first second third fourth =
+    let ab : i + 32 + 32 ≡ i + 64 = omega in
+    let ac : i + 64 + 32 ≡ i + 96 = omega in
+    let ad : i + 96 + 32 ≡ i + 128 = omega in
+    let e1 = add_mask f i a first in
+    let e2 = rw ab at (add_mask f (i + 32) b second) in
+    let e3 = rw ac at (add_mask f (i + 64) c third) in
+    let e4 = rw ad at (add_mask f (i + 96) d fourth) in
+    omega only (prefix, room, e1, e2, e3, e4, tally_bound f (i + 128))
