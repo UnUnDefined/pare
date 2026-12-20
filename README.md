@@ -47,9 +47,9 @@ On the supplied fixture, expect 10 matches across 12 functions. The other two fu
 
 The [solver experiments](tools/pare_discover_v2.py) explore properties of typed loop expressions. The [current fast path](src/bin/pare-fast.rs) selects from existing routines. General discovery and verification of new optimizations from arbitrary Rust remain research goals.
 
-Pare extends SIMD Bridge. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for the Apache 2.0 license and upstream attribution. This independent project is unaffiliated with Anthropic.
+See [LICENSE](LICENSE) and [NOTICE](NOTICE) for the Apache 2.0 license and upstream attribution. Pare is unaffiliated with Anthropic.
 
-## SIMD Bridge tools
+## SIMD tools
 
 Discover Rust loops, generate SIMD implementations for elementwise `u32` transforms and measure them against Rust optimized for the same CPU. The tool emits standalone Rust modules for review. Your source stays unchanged.
 
@@ -144,11 +144,11 @@ Check the actual application on its deployment CPU. A cached choice remains safe
 
 ## Use the built-in scaled addition
 
-The original library API also works without the synthesizer.
+The library also works without the synthesizer. With `add_scaled` imported, you can call it directly.
 
 ```rust
 let mut dst = [1, u32::MAX];
-simd_bridge::add_scaled(&mut dst, &[3, 1], 2);
+add_scaled(&mut dst, &[3, 1], 2);
 assert_eq!(dst, [7, 1]); // dst[i] += 2 * src[i], wrapping at 32 bits
 ```
 
@@ -215,7 +215,7 @@ The four timing CSVs contain whole-batch nanoseconds and repetition counts. `run
 
 ### Use the generated module
 
-Add this checkout as a path dependency named `simd-bridge` in an application, review the results and copy the chosen `policy.rs` into its `src/` directory. Pick one calling pattern.
+From your application, run `cargo add --path /path/to/pare` with the path to this checkout. Keep the default dependency name so the generated imports resolve. Review the results and copy the chosen `policy.rs` into your application's `src/` directory. Pick one calling pattern.
 
 ```rust
 mod policy;
