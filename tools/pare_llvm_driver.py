@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """IR mode of pare-rustc. Intercept both archives and rustc's direct links."""
+import inspect
 import json
 import os
 from functools import cache
@@ -10,6 +11,13 @@ import sys
 import tempfile
 from time import perf_counter_ns
 
+# rustc starts its linker by shebang. Keep the planner in the wrapper's
+# interpreter even when the virtual environment is not first on PATH.
+if __name__ == "__main__" and "PARE_LINK_CONTEXT" in os.environ:
+    python = json.loads(os.environ["PARE_LINK_CONTEXT"]).get("python", sys.executable)
+    if python != sys.executable:
+        os.execv(python, [python, *sys.argv])
+
 import pare_cert_archive as archive
 import pare_llvm_plan as planner
 from pare_wrap_gen import ROOT, digest, option, options, output, save
@@ -18,9 +26,7 @@ BIN = Path(os.environ.get("PARE_BIN_DIR", ROOT / "target/release"))
 
 
 def run(*args):
-    start = perf_counter_ns()
     subprocess.run(args, check=True, close_fds=False)
-    return perf_counter_ns() - start
 
 
 def members(lib):
@@ -32,30 +38,111 @@ def stamp(path):
     return [stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
 
 
-def modules(out, names, previous):
-    """Only inspect objects actually in this build. Ignore stale sibling IR."""
-    units = [n for n in names if n.startswith(out.name + ".") and n.endswith(".rcgu.o")
-             and "-cgu." in n]
-    if not units or len(set(units)) != len(units):
-        raise ValueError(f"missing or ambiguous codegen units for {out}")
-    for name in units:
-        if Path(name).name != name:
-            raise ValueError("invalid archive member")
-        candidates = [(out.parent / name).with_suffix(".ll")]
-        if len(units) == 1:
-            candidates.append(out.with_name(out.name + ".ll"))
-        fresh = [p for p in candidates if p.is_file() and previous.get(p.name) != stamp(p)]
-        if len(fresh) != 1:
-            raise ValueError(f"missing or ambiguous fresh IR for {name}")
-        ir, = fresh
-        # The module ID is embedded in the member name even for a single
-        # CGU, where rustc normally shortens the IR filename.
-        with ir.open("rb") as stream:
-            line = stream.readline().decode().strip()
-        module = name[len(out.name) + 1:-len(".rcgu.o")]
-        if line != f"; ModuleID = '{module}'":
-            raise ValueError(f"mismatched IR {ir} for {name}: {line}")
-        yield name, ir
+def module_ir(out, name, single, previous):
+    """Reject stale siblings and IR whose module ID does not match the object."""
+    if Path(name).name != name:
+        raise ValueError("invalid archive member")
+    candidates = [(out.parent / name).with_suffix(".ll")]
+    if single:
+        candidates.append(out.with_name(out.name + ".ll"))
+    fresh = [p for p in candidates if p.is_file() and previous.get(p.name) != stamp(p)]
+    if len(fresh) != 1:
+        raise ValueError(f"missing or ambiguous fresh IR for {name}")
+    ir, = fresh
+    # The module ID is embedded in the member name even for a single
+    # CGU, where rustc normally shortens the IR filename.
+    with ir.open("rb") as stream:
+        line = stream.readline().decode().strip()
+    module = name[len(out.name) + 1:-len(".rcgu.o")]
+    if line != f"; ModuleID = '{module}'":
+        raise ValueError(f"mismatched IR {ir} for {name}: {line}")
+    return ir
+
+
+def tv_sites(ir, scanner):
+    from pare_loop_tv import discover_tv
+
+    # The validator may run its own scanner or take the pare-ir path.
+    try:
+        inspect.signature(discover_tv).bind(ir)
+    except TypeError:
+        result = discover_tv(ir, scanner)
+    else:
+        result = discover_tv(ir)
+    if isinstance(result, dict):
+        return result["sites"], result.get("tv_diagnostics", result.get("diagnostics", []))
+    if isinstance(result, tuple):
+        return result
+    return result, []
+
+
+def region_blocks(graph, site):
+    exits = {site["exit"], site.get("early_exit")}
+    blocks = set()
+    work = [site["header"]]
+    while work:
+        block = work.pop()
+        if block not in exits and block not in blocks:
+            blocks.add(block)
+            work.extend(planner.EDGE.findall(graph.get(block, "")))
+    return blocks
+
+
+def discover(ir, mode, get_catalog, record):
+    scanner = BIN / "pare-ir"
+    sites = []
+    if mode == "tv" or (mode == "auto" and Path(__file__).with_name("pare_loop_tv.py").is_file()):
+        sites, record["tv_diagnostics"] = tv_sites(ir, scanner)
+    witnesses = [] if mode == "tv" else planner.discover(ir, scanner, get_catalog)
+    # Only parse CFGs where both planners offered candidates. Keep the TV
+    # site if a witness starts on a different edge of the same region.
+    shared = {s["function"] for s in sites} & {s["function"] for s in witnesses}
+    graphs = {}
+    if shared:
+        text = ir.read_text()
+        graphs = {m[2]: planner.blocks(text, m) for m in planner.DEF.finditer(text) if m[2] in shared}
+    unique, covered = {}, {}
+    for site in [*sites, *witnesses]:
+        fn = site["function"]
+        edge = fn, site["preheader"], site["header"]
+        if edge in unique:
+            continue
+        if fn in shared:
+            body = region_blocks(graphs.get(fn, {}), site)
+            used = covered.setdefault(fn, set())
+            if used.intersection(body):
+                continue
+            used.update(body)
+        unique[edge] = site
+    return list(unique.values())
+
+
+def llvm(record, stage, *args):
+    start = perf_counter_ns()
+    try:
+        subprocess.run([BIN / "pare-llvm", stage + "-ll", *args], check=True,
+                       capture_output=True, close_fds=False)
+    finally:
+        record[stage + "_ns"] = perf_counter_ns() - start
+
+
+def failure(record, stage, exc, linker):
+    detail = str(exc)
+    if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+        detail = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr
+    detail = detail.strip() or type(exc).__name__
+    record["fallback_reason"] = f"{stage}: {detail.splitlines()[0][:300]}"
+    if os.getenv("PARE_STRICT") == "1":
+        raise RuntimeError(f"Pare failed for {record['member']} during {stage}: {detail}") from exc
+    # rustc suppresses successful linker output. Its parent reports these
+    # warnings after the link, from the same per-module record.
+    if not linker:
+        warn(record)
+
+
+def warn(record):
+    print(f"warning: Pare kept original {record['member']} ({record['fallback_reason']})",
+          file=sys.stderr)
 
 
 def replacements(ctx, names, td):
@@ -64,40 +151,85 @@ def replacements(ctx, names, td):
     roundtrip = os.getenv("PARE_ROUNDTRIP") == "1"
     if explicit and roundtrip:
         raise ValueError("choose either round trip or explicit plan")
-    requested = json.loads(Path(explicit).read_bytes()) if explicit else None
+    mode = os.getenv("PARE_PLANNER", "auto")
+    if mode not in ("auto", "tv", "witness"):
+        raise ValueError("PARE_PLANNER must be auto, tv or witness")
+    if explicit or roundtrip:
+        mode = "explicit" if explicit else "roundtrip"
     get_catalog = cache(lambda: planner.catalog(ctx["rustc"], ctx["flags"]))
     records = []
     objects = {}
-    for member, ir in modules(out, names, ctx["previous"]):
-        begin = perf_counter_ns()
+    try:
+        members = [n for n in names if n.startswith(out.name + ".") and n.endswith(".rcgu.o")
+                   and "-cgu." in n]
+        units = []
+        ambiguous = not members or len(set(members)) != len(members)
+        for member in members or [out.name]:
+            record = dict(member=member, ir=None, planner=mode, sites=[], sites_count=0,
+                          tv_diagnostics=[], scan_ns=0, rewrite_ns=0, compile_ns=0, fallback_reason=None)
+            records.append(record)
+            try:
+                if ambiguous:
+                    raise ValueError("missing or ambiguous codegen units")
+                ir = module_ir(out, member, len(members) == 1, ctx["previous"])
+                record["ir"] = str(ir)
+                units.append((record, ir))
+            except (ValueError, OSError) as exc:
+                failure(record, "scan", exc, "linker" in ctx)
+        selected = None
+        selection_error = None
         if explicit:
-            if requested["input_sha256"] != digest(ir.read_bytes()):
-                continue
-            sites = requested["sites"]
-            if not sites:
-                raise ValueError("empty explicit plan")
-        elif roundtrip:
-            sites = []
-        else:
-            sites = planner.discover(ir, BIN / "pare-ir", get_catalog)
-        record = dict(member=member, ir=str(ir), sites=sites, scan_ns=perf_counter_ns() - begin)
-        records.append(record)
-        if not sites and not roundtrip:
-            continue
-        source = ir
-        if sites:
-            plan = Path(explicit) if explicit else ir.with_suffix(".plan.json")
-            if not explicit:
-                save(plan, planner.plan(ir, sites))
-            source = ir.with_suffix(".pare.ll")
-            record["rewrite_ns"] = run(BIN / "pare-llvm", "rewrite-ll", ir, "--plan", plan, "-o", source)
-        obj = td / member
-        record["compile_ns"] = run(BIN / "pare-llvm", "compile-ll", source, "--verify", "-o", obj)
-        record["object_sha256"] = digest(obj.read_bytes())
-        objects[member] = obj
-    if explicit and len(records) != 1:
-        raise ValueError("explicit plan must select exactly one module")
-    save(Path(ctx["report"]), dict(schema="pare.llvm.build.v1", modules=records))
+            try:
+                requested = json.loads(Path(explicit).read_bytes())
+                matches = [ir for _, ir in units if requested["input_sha256"] == digest(ir.read_bytes())]
+                if len(matches) != 1:
+                    raise ValueError("explicit plan must select exactly one module")
+                selected, = matches
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                selection_error = exc
+        for record, ir in units:
+            member = record["member"]
+            stage = "scan"
+            begin = perf_counter_ns()
+            try:
+                if selection_error:
+                    raise selection_error
+                if explicit and ir != selected:
+                    continue
+                if explicit:
+                    sites = requested["sites"]
+                    if not isinstance(sites, list) or not sites:
+                        raise ValueError("empty or malformed explicit plan")
+                elif roundtrip:
+                    sites = []
+                else:
+                    sites = discover(ir, mode, get_catalog, record)
+                record.update(sites=sites, sites_count=len(sites), scan_ns=perf_counter_ns() - begin)
+                if not sites and not roundtrip:
+                    continue
+                source = ir
+                if sites:
+                    stage = "rewrite"
+                    plan = Path(explicit) if explicit else ir.with_suffix(".plan.json")
+                    if not explicit:
+                        data = planner.plan(ir, sites)
+                        if mode != "witness":
+                            data["schema"] = "pare.llvm.v2"
+                        save(plan, data)
+                    source = ir.with_suffix(".pare.ll")
+                    llvm(record, stage, ir, "--plan", plan, "-o", source)
+                stage = "compile"
+                obj = td / member
+                llvm(record, stage, source, "--verify", "-o", obj)
+                record["object_sha256"] = digest(obj.read_bytes())
+                objects[member] = obj
+            except Exception as exc:
+                failure(record, stage, exc, "linker" in ctx)
+            finally:
+                if stage == "scan":
+                    record["scan_ns"] = perf_counter_ns() - begin
+    finally:
+        save(Path(ctx["report"]), dict(schema="pare.llvm.build.v1", modules=records))
     return objects
 
 
@@ -135,12 +267,18 @@ def run_rustc(rustc, args):
     doctest = args[-1:] == ["-"] and any(a.startswith("@") for a in args)
     if doctest:
         args = [arg for a in args for arg in (Path(a[1:]).read_text().splitlines() if a.startswith("@") else [a])]
-    name = option(args, "--crate-name", "rust_out")
+    name = option(args, "--crate-name")
+    if not name:
+        source = next((Path(a) for a in args if a.endswith(".rs") and not a.startswith("-")), None)
+        name = source.stem.replace("-", "_") if source else "rust_out"
     lib = option(args, "--crate-type") in ("lib", "rlib") and "--test" not in args
     selected = os.getenv("PARE_CRATES")
     target = not doctest and (selected is None or name in {
         c.strip().replace("-", "_") for c in selected.split(",")})
-    out = output(args).absolute()
+    if lib and not target:
+        run(rustc, *args)
+        return
+    out = output(args if option(args, "--crate-name") else [*args, "--crate-name", name]).absolute()
     flags = list(options(args, "-C"))
     os.environ["RUSTC"] = rustc
     if target:
@@ -163,7 +301,7 @@ def run_rustc(rustc, args):
         extra = next((v[15:] for v in flags if v.startswith("extra-filename=")), "")
         stem = Path(option(args, "--out-dir", ".")).absolute() / (name + extra)
         previous = {p.name: stamp(p) for p in stem.parent.glob(stem.name + ".*ll")}
-        ctx = dict(out=str(stem), previous=previous, rustc=rustc, report=str(out) + ".pare-ir.json",
+        ctx = dict(python=sys.executable, out=str(stem), previous=previous, rustc=rustc, report=str(out) + ".pare-ir.json",
                    flags=["-C" + v for v in flags if v.startswith(
                        ("target-cpu=", "target-feature=", "opt-level=", "no-vectorize-", "panic="))])
         if not option(args, "--emit"):
@@ -187,6 +325,10 @@ def run_rustc(rustc, args):
     if not static.exists():
         archive.emit(certs, static, rustc)
     run(rustc, *args, "-C", f"link-arg={static}")
+    if target and Path(ctx["report"]).is_file():
+        for record in json.loads(Path(ctx["report"]).read_bytes())["modules"]:
+            if record["fallback_reason"]:
+                warn(record)
     lock = Path(str(out) + ".pare-lock.json")
     try:
         leaves = archive.audit(out, certs)

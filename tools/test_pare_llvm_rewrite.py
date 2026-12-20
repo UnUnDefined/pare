@@ -13,10 +13,17 @@ import shutil
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
+import unittest
+from unittest import mock
 import zlib
 
+if __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import pare_cert_archive as archive
+import pare_llvm_driver as driver
 from pare_cargo_wrap import build_wrapper
 from pare_wrap_gen import ASCII, HAM, ROOT, SCAN, digest, save
 
@@ -45,7 +52,8 @@ def environment(out, name, mode, units=1):
     wrapper = BIN / "pare-rustc"
     env = {k: v for k, v in os.environ.items() if not k.startswith("PARE_") and k not in
            ("CARGO_ENCODED_RUSTFLAGS", "CARGO_ENCODED_RUSTDOCFLAGS", "RUSTC_WORKSPACE_WRAPPER")}
-    env.update(PARE_ENABLE="0" if mode == "native" else "1", PARE_MODE="ir",
+    env.update(PARE_PYTHON=sys.executable, PARE_STRICT="1", PARE_PLANNER="witness",
+               PARE_ENABLE="0" if mode == "native" else "1", PARE_MODE="ir",
                PARE_ROUNDTRIP="1" if mode == "round" else "0", PARE_CRATES=name,
                PARE_CACHE=str(out.parent / "cache"), CARGO_TARGET_DIR=str(out), CARGO_PROFILE_RELEASE_DEBUG="0",
                RUSTC_WRAPPER=str(wrapper), RUSTFLAGS=" ".join(FLAGS[:-1] + [f"-Ccodegen-units={units}"]),
@@ -96,7 +104,7 @@ def records(out, name, expected, units=1):
     assert len(modules) == units
     sites = []
     for m in modules:
-        if "compile_ns" not in m:
+        if "object_sha256" not in m:
             assert units > 1 and not m["sites"]
             continue
         member = m["member"]
@@ -311,6 +319,460 @@ def upstream(root, project, name):
     else:
         result["bench"] = paired(exes)
     return result
+
+
+TRIPLE = 'target triple = "x86_64-unknown-linux-gnu"\n'
+DELIM = "bytes:find_first_delim1"
+
+
+def split_site(name, cert, args, early, normal, **kwargs):
+    return dict(function=name, cert=cert, args=args, threshold=64, preheader="entry",
+                header="loop", exit="done", exit_mode="split_ult_len", early_exit="hit",
+                early_incoming=early, normal_incoming=normal, **kwargs)
+
+
+def search(name, literal, pointer):
+    needle = "32" if literal else "%delim"
+    arg = "const:i8:32" if literal else "%delim"
+    ty = "ptr" if pointer else "i64"
+    hit = "%addr" if pointer else "%i"
+    end = "%end" if pointer else "%next"
+    site = split_site(name, DELIM, ["%p", "%n", arg],
+                      {hit: "$result_ptr" if pointer else "$result"},
+                      {"%missing": "$end_ptr" if pointer else "%n", "%tag": "const:u32:0"})
+    if pointer:
+        site["base_ptr"] = "%p"
+    return f"""
+define {ty} @{name}(ptr %p, i64 %n, i8 %delim) {{
+entry:
+  %empty = icmp eq i64 %n, 0
+  br i1 %empty, label %zero, label %loop
+zero:
+  ret {ty} {"%p" if pointer else "0"}
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %step ]
+  %addr = getelementptr inbounds i8, ptr %p, i64 %i
+  %v = load i8, ptr %addr
+  %found = icmp eq i8 %v, {needle}
+  br i1 %found, label %hit, label %step
+step:
+  %next = add i64 %i, 1
+  %end = getelementptr inbounds i8, ptr %p, i64 %next
+  %stop = icmp eq i64 %next, %n
+  br i1 %stop, label %done, label %loop
+hit:
+  br label %return
+return:
+  ret {ty} {hit}
+done:
+  %missing = phi {ty} [ {end}, %step ]
+  %tag = phi i32 [ 0, %step ]
+  ret {ty} %missing
+}}
+""", site
+
+
+def checked(name, op):
+    site = split_site(name, "checked:" + name, ["%a", "%b", "%dst", "%n"],
+                      {"%overflow": "$result"}, {"%next": "$result"},
+                      disjoint_pairs=[dict(a_ptr="%dst", b_ptr=p, len="%n", elem_bytes=4)
+                                      for p in ("%a", "%b")])
+    return f"""
+declare {{i32, i1}} @llvm.{op}.with.overflow.i32(i32, i32)
+define i64 @{name}(ptr %a, ptr %b, ptr %dst, i64 %n) {{
+entry:
+  %empty = icmp eq i64 %n, 0
+  br i1 %empty, label %zero, label %loop
+zero:
+  ret i64 0
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %step ]
+  %ap = getelementptr i32, ptr %a, i64 %i
+  %bp = getelementptr i32, ptr %b, i64 %i
+  %x = load i32, ptr %ap
+  %y = load i32, ptr %bp
+  %op = call {{i32, i1}} @llvm.{op}.with.overflow.i32(i32 %x, i32 %y)
+  %bad = extractvalue {{i32, i1}} %op, 1
+  br i1 %bad, label %hit, label %step
+step:
+  %v = extractvalue {{i32, i1}} %op, 0
+  %dp = getelementptr i32, ptr %dst, i64 %i
+  store i32 %v, ptr %dp
+  %next = add i64 %i, 1
+  %stop = icmp eq i64 %next, %n
+  br i1 %stop, label %done, label %loop
+hit:
+  %overflow = phi i64 [ %i, %loop ]
+  ret i64 %overflow
+done:
+  %used = add i64 %next, 0
+  ret i64 %used
+}}
+""", site
+
+
+class LLVMRewrite(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        build_wrapper()
+        tmp = tempfile.TemporaryDirectory(dir=ROOT / "target")
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(tmp.name)
+        cls.certs = archive.checked()
+        cls.lib = cls.root / "libpare_certs.a"
+        archive.emit(cls.certs, cls.lib)
+
+    def setUp(self):
+        self.work = self.root / self._testMethodName
+        self.work.mkdir()
+
+    def rewrite(self, cases, *, reject=False):
+        ir = self.work / "input.ll"
+        plan = self.work / "plan.json"
+        out = self.work / "output.ll"
+        ir.write_text(TRIPLE + "\n".join(body for body, _ in cases))
+        save(plan, dict(schema="pare.llvm.v2", input_sha256=digest(ir.read_bytes()),
+                        sites=[site for _, site in cases]))
+        args = [BIN / "pare-llvm", "rewrite-ll", ir, "--plan", plan, "-o", out]
+        if reject:
+            out.write_text("original")
+            proc = subprocess.run(args, capture_output=True)
+            self.assertGreater(proc.returncode, 0, proc)
+            self.assertEqual(out.read_text(), "original")
+            return proc.stderr
+        subprocess.run(args, check=True)
+        return out
+
+    def execute(self, cases, harness, wrap=()):
+        out = self.rewrite(cases)
+        obj, exe = self.work / "unit.o", self.work / "test"
+        subprocess.run([BIN / "pare-llvm", "compile-ll", out, "--verify", "-o", obj], check=True)
+        subprocess.run(["cc", "-O2", "-Wall", "-Werror", "-x", "c", "-", "-x", "none",
+                        obj, self.lib, "-Wl,--gc-sections", *(f"-Wl,--wrap={s}" for s in wrap),
+                        *("-Wl,-u," + site["function"] for _, site in cases), "-o", exe],
+                       input="#include <assert.h>\n#include <stdint.h>\n#include <string.h>\n" + harness,
+                       text=True, check=True)
+        evidence = archive.audit(exe, self.certs)
+        self.assertEqual(set(evidence), {site["cert"] for _, site in cases})
+        for key, entry in evidence.items():
+            self.assertEqual(entry["sha256"], self.certs[key]["bytes_sha256"])
+        subprocess.run([exe], check=True, timeout=15)
+        return out.read_text()
+
+    def test_search(self):
+        cases = [search(name, literal, ptr) for name, literal, ptr in (
+            ("lit", True, False), ("dyn", False, False), ("lit_ptr", True, True), ("dyn_ptr", False, True))]
+        cases[0][1]["tv_proof"] = {"checks": [True, None, {"note": "λ\n\"{}", "time": -1.23e-6}]}
+        text = self.execute(cases, r"""
+size_t lit(uint8_t *, size_t, uint8_t), dyn(uint8_t *, size_t, uint8_t);
+uint8_t *lit_ptr(uint8_t *, size_t, uint8_t), *dyn_ptr(uint8_t *, size_t, uint8_t);
+int main(void) {
+    uint8_t buf[257];
+    const size_t sizes[] = {0, 1, 63, 64, 128, 257};
+    for (size_t t = 0; t < sizeof sizes / sizeof *sizes; t++) {
+        size_t n = sizes[t];
+        for (size_t hit = 0; hit <= n; hit++) {
+            memset(buf, 3, sizeof buf);
+            if (hit < n) buf[hit] = 32;
+            assert(lit(buf, n, 7) == hit);
+            assert(lit_ptr(buf, n, 7) == buf + hit);
+            if (hit < n) buf[hit] = 241;
+            assert(dyn(buf, n, 241) == hit);
+            assert(dyn_ptr(buf, n, 241) == buf + hit);
+        }
+    }
+}
+""")
+        self.assertIn("i8 zeroext 32", text)
+        self.assertIn("i8 zeroext %delim", text)
+        self.assertRegex(text, r"declare hidden i64 .*?\(ptr, i64, i8 zeroext\)")
+        self.assertIn("getelementptr inbounds i8, ptr %p, i64 %pare.res.", text)
+        self.assertIn("getelementptr inbounds i8, ptr %p, i64 %n", text)
+        self.assertIn("icmp ult i64 %pare.res.", text)
+
+    def test_checked_and_alias_guards(self):
+        cases = [checked("add_i32", "sadd"), checked("sub_i32", "ssub"), checked("add_u32", "uadd")]
+        # Linker wrapping counts actual leaf calls without changing any audited bytes.
+        text = self.execute(cases, r"""
+typedef size_t operation(uint32_t *, uint32_t *, uint32_t *, size_t);
+extern operation add_i32, sub_i32, add_u32, __real___pare_add_i32;
+static int calls;
+size_t __wrap___pare_add_i32(uint32_t *a, uint32_t *b, uint32_t *d, size_t n) {
+    calls++;
+    return __real___pare_add_i32(a, b, d, n);
+}
+int main(void) {
+    enum { N = 197 };
+    operation *ops[] = {add_i32, sub_i32, add_u32};
+    const size_t ends[] = {N, 0, 17, 64, 131, N-1};
+    uint32_t a[N+1], b[N], d[N+1];
+    for (int k = 0; k < 3; k++) {
+        for (size_t t = 0; t < sizeof ends / sizeof *ends; t++) {
+            size_t end = ends[t];
+            for (size_t i = 0; i < N; i++) {
+                a[i] = i * 7 + 15;
+                b[i] = i + 1;
+            }
+            if (end < N) a[end] = k == 0 ? INT32_MAX : k == 1 ? 0x80000000u : UINT32_MAX;
+            memset(d, 0xa5, sizeof d);
+            calls = 0;
+            assert(ops[k](a, b, d, N) == end);
+            assert(calls == (k == 0));
+            for (size_t i = 0; i < end; i++)
+                assert(d[i] == (k == 1 ? a[i] - b[i] : a[i] + b[i]));
+            for (size_t i = end; i <= N; i++) assert(d[i] == 0xa5a5a5a5u);
+        }
+    }
+    for (int reverse = 0; reverse < 2; reverse++) {
+        for (size_t i = 0; i < N; i++) { a[i] = i + 5; b[i] = i + 1; }
+        calls = 0;
+        assert(add_i32(reverse ? b : a, reverse ? a : b, a + 1, N) == N);
+        assert(calls == 0);
+        for (size_t i = 0; i <= N; i++) assert(a[i] == 5 + i*(i+1)/2);
+    }
+    assert(add_i32(a, b, d, 63) == 63 && calls == 0);
+    assert(add_i32(a, b, d, 64) == 64 && calls == 1);
+}
+""", wrap=["__pare_add_i32"])
+        self.assertEqual(text.count("ptrtoint ptr"), 12)
+        self.assertEqual(text.count("icmp ule i64 %n, 4611686018427387903"), 6)
+        self.assertEqual(text.count("icmp uge i64 %pare.end."), 12)
+
+    def test_seed_and_address_overflow(self):
+        # The extra range operands are never dereferenced. Force size and
+        # address wrap independently while keeping the real slice valid.
+        body = (FIX / "count.ll").read_text().removeprefix(TRIPLE).replace(
+            "private i64 @count(ptr %p, i64 %n, i8 %key)",
+            "i64 @count(ptr %p, i64 %n, i8 %key, i64 %seed, ptr %a, ptr %b, i64 %size)").replace(
+                "%acc = phi i64 [ 0,", "%acc = phi i64 [ %seed,").replace("ret i64 0", "ret i64 %seed")
+        site = dict(function="count", cert="bytes:count_byte", args=["%p", "%n", "%key"],
+                    preheader="pre", header="loop", exit="exit", threshold=64, post_add="%seed",
+                    incoming={"%sum": "$result"},
+                    disjoint_pairs=[dict(a_ptr="%a", b_ptr="%b", len="%size", elem_bytes=4)])
+        text = self.execute([(body, site)], r"""
+size_t count(uint8_t *, size_t, uint8_t, size_t, void *, void *, size_t);
+size_t __real___pare_count_byte(uint8_t *, size_t, uint8_t);
+static int calls;
+size_t __wrap___pare_count_byte(uint8_t *p, size_t n, uint8_t k) {
+    calls++;
+    return __real___pare_count_byte(p, n, k);
+}
+static void check(size_t n, size_t a, size_t b, size_t len, int fast) {
+    uint8_t buf[200];
+    memset(buf, 207, sizeof buf);
+    calls = 0;
+    size_t seed = SIZE_MAX - 50;
+    assert(count(buf, n, 207, seed, (void *)a, (void *)b, len) == seed + n);
+    assert(calls == fast);
+}
+int main(void) {
+    check(17, 1024, 2048, 256, 0);
+    check(200, 1024, 2048, 256, 1);
+    check(200, 2048, 1024, 256, 1);
+    check(200, 1024, 2048, 257, 0);
+    check(200, 1024, 2048, SIZE_MAX/4 + 1, 0);
+    check(200, SIZE_MAX-3, 1024, 1, 0);
+    check(200, 1024, SIZE_MAX-3, 1, 0);
+}
+""", wrap=["__pare_count_byte"])
+        self.assertIn("add i64 %seed, %pare.res.", text)
+
+    def test_all_certificate_abis(self):
+        # Exercise declarations, calls and object emission for the full
+        # table. These type probes do not execute arbitrary memory kernels.
+        def ty(name):
+            if name.startswith("*") or name == "ptr":
+                return "ptr"
+            return {"usize": "i64", "f32": "float", "f64": "double", "()": "void"}.get(
+                name, name.replace("u", "i"))
+
+        cases = []
+        for i, (key, cert) in enumerate(self.certs.items()):
+            params, _, ret = cert["abi_sig"].partition(" -> ")
+            args = [p.split(": ") for p in params.split(", ")]
+            sig = ", ".join(f"{ty(t)} %{k}" for k, t in args)
+            site = dict(function=f"probe{i}", cert=key, args=["%" + k for k, _ in args],
+                        threshold=64, preheader="entry", header="loop", exit="exit")
+            result = ty(ret or "()")
+            end = "ret void"
+            if result != "void":
+                site["result"] = "%v"
+                end = f"%v = phi {result} [ zeroinitializer, %loop ]\n  ret {result} %v"
+            body = f"""
+define {result} @probe{i}({sig}) {{
+entry:
+  br label %loop
+loop:
+  %once = phi i1 [ true, %entry ], [ false, %loop ]
+  br i1 %once, label %loop, label %exit
+exit:
+  {end}
+}}
+"""
+            cases.append((body, site))
+        self.assertGreaterEqual(len(cases), 63)
+        self.execute(cases, "int main(void) { return 0; }")
+
+    def test_invalid_plans(self):
+        body, site = search("probe", True, True)
+        for changes in (dict(exit_mode="bad"), dict(early_exit="done"), dict(early_exit="step"),
+                        dict(extra=42), dict(base_ptr="%n"), dict(post_add="%n"), dict(chunks=0),
+                        dict(tv_proof=[]), dict(early_incoming={"%p": "$result_ptr"}),
+                        dict(normal_incoming={"%missing": "$end_ptr"}), dict(normal_incoming={}),
+                        dict(disjoint_pairs=[dict(a_ptr="%p", b_ptr="%p", len="%n", elem_bytes=0)]),
+                        dict(disjoint_pairs=[dict(a_ptr="%n", b_ptr="%p", len="%n", elem_bytes=4)]),
+                        dict(disjoint_pairs=[dict(a_ptr="%p", b_ptr="%p", len="%n", elem_bytes=4, x=2)]),
+                        *(dict(args=["%p", "%n", arg]) for arg in
+                          ("const:i8:256", "const:u32:1", "const:i8:-1", "const:ptr:0", "%v"))):
+            with self.subTest(changes=changes):
+                self.rewrite([(body, {**site, **changes})], reject=True)
+        for field in ("base_ptr", "early_exit", "early_incoming"):
+            self.rewrite([(body, {k: v for k, v in site.items() if k != field})], reject=True)
+        body, site = checked("add_u32", "uadd")
+        self.assertIn(b"missing exit PHI", self.rewrite([(body, dict(site, early_incoming={}))], reject=True))
+
+    def test_shared_use_requires_a_dominating_merge(self):
+        body, site = search("probe", True, False)
+        # Both paths reach the return. A merge in the hit block alone
+        # cannot repair the shared use, even if it fixes its local one.
+        body = body.split("\nhit:")[0] + """
+hit:
+  %copy = add i64 %i, 0
+  br label %return
+done:
+  br label %return
+return:
+  ret i64 %i
+}
+"""
+        site["normal_incoming"] = {}
+        self.assertIn(b"dominate", self.rewrite([(body, site)], reject=True))
+
+    def test_planners(self):
+        body, tv = search("first", True, False)
+        other, witness = search("second", False, False)
+        ir = self.work / "all.ll"
+        ir.write_text(TRIPLE + body + other)
+        diag = [{"status": "proved"}]
+        stub = mock.Mock()
+        stub.discover_tv.return_value = ([tv], diag)
+        duplicate = dict(tv, threshold=99)
+        overlap = dict(tv, preheader="loop", header="step")
+        with mock.patch.dict(sys.modules, pare_loop_tv=stub), \
+                mock.patch.object(Path, "is_file", return_value=True), \
+                mock.patch.object(driver.planner, "discover", return_value=[duplicate, overlap, witness]) as legacy:
+            record = {}
+            self.assertEqual(driver.discover(ir, "auto", None, record), [tv, witness])
+            self.assertEqual(record["tv_diagnostics"], diag)
+            self.assertEqual(driver.discover(ir, "tv", None, {}), [tv])
+            self.assertEqual(driver.discover(ir, "witness", None, {}), [duplicate, overlap, witness])
+            self.assertEqual(legacy.call_count, 2)
+            self.assertEqual(stub.discover_tv.call_count, 2)
+
+    def test_tv_driver(self):
+        body, site = search("case", False, True)
+        site["tv_proof"] = {"checked": True}
+        ident = "unit.hash-cgu.0"
+        member = f"unit.{ident}.rcgu.o"
+        ir = self.work / "unit.ll"
+        ir.write_text(f"; ModuleID = '{ident}'\n" + TRIPLE + body)
+        report = self.work / "unit.pare-ir.json"
+        ctx = dict(out=str(self.work / "unit"), previous={}, report=str(report))
+        diagnostics = [{"proved": 1}]
+        stub = mock.Mock()
+        stub.discover_tv = lambda path, scanner: ([site], diagnostics)
+        with mock.patch.dict(sys.modules, pare_loop_tv=stub), \
+                mock.patch.dict(os.environ, PARE_STRICT="1", PARE_PLANNER="tv"):
+            os.environ.pop("PARE_PLAN", None)
+            os.environ.pop("PARE_ROUNDTRIP", None)
+            objects = driver.replacements(ctx, [member], self.work)
+        record, = json.loads(report.read_bytes())["modules"]
+        self.assertEqual(record["object_sha256"], digest(objects[member].read_bytes()))
+        self.assertEqual(record["planner"], "tv")
+        self.assertEqual(record["tv_diagnostics"], diagnostics)
+        self.assertEqual(record["sites_count"], 1)
+        self.assertIsNone(record["fallback_reason"])
+        for stage in ("scan", "rewrite", "compile"):
+            self.assertGreater(record[stage + "_ns"], 0)
+        data = json.loads(ir.with_suffix(".plan.json").read_bytes())
+        self.assertEqual(data["schema"], "pare.llvm.v2")
+        self.assertEqual(data["sites"], [site])
+
+    def test_driver_rewrite_fallback(self):
+        # Compile the same binary again with a corrupted plan for the exact
+        # module. Check that we executed the original object via rustc's link.
+        exe = self.work / "app"
+        env = environment(self.work / "direct", "arbitrary", "ir")
+        del env["PARE_CRATES"]
+        args = [BIN / "pare-rustc", "rustc", "--edition=2021", "--crate-name=arbitrary",
+                "--crate-type=bin", *FLAGS, FIX / "generic.rs", "-o", exe]
+        report = Path(str(exe) + ".pare-ir.json")
+        subprocess.run(args, env=env, check=True)
+        subprocess.run([exe], check=True)
+        audited(exe, PREFIX)
+        module, = json.loads(report.read_bytes())["modules"]
+        self.assertEqual(module["planner"], "witness")
+        self.assertIsNone(module["fallback_reason"])
+        self.assertEqual(module["sites_count"], len(PREFIX))
+        self.assertGreater(module["compile_ns"], 0)
+        ir = Path(module["ir"])
+        plan = self.work / "bad.json"
+        save(plan, dict(schema="pare.llvm.v2", input_sha256=digest(ir.read_bytes()),
+                        sites=[dict(module["sites"][0], cert="invalid")]))
+        env["PARE_PLAN"] = str(plan)
+        for strict in ("0", "1"):
+            env["PARE_STRICT"] = strict
+            proc = subprocess.run(args, env=env, capture_output=True, text=True)
+            self.assertIn("unknown cert", proc.stderr)
+            record, = json.loads(report.read_bytes())["modules"]
+            self.assertIn("rewrite", record["fallback_reason"])
+            self.assertGreater(record["rewrite_ns"], 0)
+            self.assertEqual(record["compile_ns"], 0)
+            self.assertNotIn("object_sha256", record)
+            if strict == "0":
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("warning:", proc.stderr)
+                subprocess.run([exe], check=True)
+                audited(exe, set())
+            else:
+                self.assertNotEqual(proc.returncode, 0)
+
+    def test_driver_compile_fallback(self):
+        # Exercise archive replacement with one healthy and one failed CGU.
+        out = self.work / "test"
+        lib = self.work / "libtest.rlib"
+        report = self.work / "test.pare-ir.json"
+        ctx = dict(out=str(out), previous={}, report=str(report))
+        original = []
+        for i in range(2):
+            ident = f"test.hash-cgu.{i}"
+            obj = self.work / f"test.{ident}.rcgu.o"
+            subprocess.run(["cc", "-c", "-x", "c", "-", "-o", obj],
+                           input=f"int original{i};", text=True, check=True)
+            original.append(obj)
+            body = TRIPLE + "define void @new() {ret void}" if i == 0 else "invalid"
+            obj.with_suffix(".ll").write_text(f"; ModuleID = '{ident}'\n{body}")
+        subprocess.run(["ar", "rcs", lib, *original], check=True)
+        with mock.patch.dict(os.environ, {"PARE_ROUNDTRIP": "1"}, clear=False), \
+                mock.patch("sys.stderr") as stderr:
+            os.environ.pop("PARE_PLAN", None)
+            os.environ.pop("PARE_STRICT", None)
+            driver.replace_library(ctx, lib)
+            self.assertIn("warning:", str(stderr.write.call_args_list))
+            first, second = json.loads(report.read_bytes())["modules"]
+            self.assertIsNone(first["fallback_reason"])
+            self.assertIn("compile", second["fallback_reason"])
+            self.assertGreater(second["compile_ns"], 0)
+            for i, obj in enumerate(original):
+                data = subprocess.check_output(["ar", "p", lib, obj.name])
+                self.assertEqual(data == obj.read_bytes(), i == 1)
+                if i == 0:
+                    self.assertEqual(digest(data), first["object_sha256"])
+            before = lib.read_bytes()
+            os.environ["PARE_STRICT"] = "1"
+            with self.assertRaisesRegex(RuntimeError, "compile"):
+                driver.replace_library(ctx, lib)
+            self.assertEqual(lib.read_bytes(), before)
 
 
 def main():

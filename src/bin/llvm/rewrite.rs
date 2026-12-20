@@ -2,7 +2,8 @@
 //! region. LLVM checks the resulting SSA, types, dominance and PHI coverage.
 use super::{
     api::{Api, Handle, Module},
-    plan::Site,
+    builders,
+    plan::{Bindings, Pair, Site},
     Result,
 };
 use std::{
@@ -14,6 +15,7 @@ use std::{
 struct Locals {
     values: HashMap<String, Handle>,
     blocks: HashMap<String, Handle>,
+    params: HashSet<Handle>,
     next: usize,
 }
 
@@ -29,10 +31,13 @@ impl Locals {
         } else {
             std::str::from_utf8(std::slice::from_raw_parts(bytes.cast(), len))?.to_owned()
         };
-        if let Some(bb) = block {
-            self.blocks.insert(name, bb);
+        let previous = if let Some(bb) = block {
+            self.blocks.insert(name, bb)
         } else {
-            self.values.insert(format!("%{name}"), v);
+            self.values.insert(format!("%{name}"), v)
+        };
+        if previous.is_some() {
+            return Err("ambiguous LLVM local name".into());
         }
         Ok(())
     }
@@ -42,6 +47,7 @@ impl Locals {
         let mut arg = (a.LLVMGetFirstParam)(f);
         while !arg.is_null() {
             l.record(a, arg, None)?;
+            l.params.insert(arg);
             arg = (a.LLVMGetNextParam)(arg);
         }
         let mut bb = (a.LLVMGetFirstBasicBlock)(f);
@@ -72,17 +78,102 @@ impl Locals {
     }
 }
 
-unsafe fn abi_type(m: &Module, ty: &str) -> Result<Handle> {
-    let a = m.api;
-    Ok(match ty {
-        "()" => (a.LLVMVoidTypeInContext)(m.ctx),
-        "usize" | "u64" => (a.LLVMIntTypeInContext)(m.ctx, 64),
-        "i32" | "u32" => (a.LLVMIntTypeInContext)(m.ctx, 32),
-        "u8" => (a.LLVMIntTypeInContext)(m.ctx, 8),
-        "f32" => (a.LLVMFloatTypeInContext)(m.ctx),
-        p if p.starts_with('*') => (a.LLVMPointerTypeInContext)(m.ctx, 0),
-        _ => return Err(format!("unsupported cert type {ty}").into()),
-    })
+struct Emitter<'a> {
+    m: &'a Module<'a>,
+    extra: &'a builders::Api,
+    b: Handle,
+    locals: Locals,
+    id: usize,
+}
+
+fn int_width(ty: &str) -> Option<u32> {
+    match ty {
+        "usize" | "u64" | "i64" => Some(64),
+        "u32" | "i32" => Some(32),
+        "u8" | "i8" => Some(8),
+        _ => None,
+    }
+}
+
+impl Emitter<'_> {
+    fn name(&self, prefix: &str) -> CString {
+        CString::new(format!("pare.{prefix}.{}", self.id)).unwrap()
+    }
+
+    unsafe fn abi_type(&self, ty: &str) -> Result<Handle> {
+        let a = self.m.api;
+        let ctx = self.m.ctx;
+        Ok(match ty {
+            "()" => (a.LLVMVoidTypeInContext)(ctx),
+            "f32" => (a.LLVMFloatTypeInContext)(ctx),
+            "f64" => (self.extra.LLVMDoubleTypeInContext)(ctx),
+            "ptr" => (a.LLVMPointerTypeInContext)(ctx, 0),
+            p if p.starts_with("*const ") || p.starts_with("*mut ") => {
+                (a.LLVMPointerTypeInContext)(ctx, 0)
+            }
+            _ => (a.LLVMIntTypeInContext)(
+                ctx,
+                int_width(ty).ok_or_else(|| format!("unsupported cert type {ty}"))?,
+            ),
+        })
+    }
+
+    unsafe fn operand(&self, key: &str, expected: Handle) -> Result<Handle> {
+        let a = self.m.api;
+        let v = if let Some(literal) = key.strip_prefix("const:") {
+            let (ty, digits) = literal.split_once(':').ok_or("invalid constant")?;
+            let width = int_width(ty).ok_or("expected integer constant")?;
+            let n = digits.parse::<u64>()?;
+            if !digits.bytes().all(|c| c.is_ascii_digit()) || n > u64::MAX >> (64 - width) {
+                return Err(format!("invalid {ty} constant").into());
+            }
+            (a.LLVMConstInt)(self.abi_type(ty)?, n, 0)
+        } else {
+            self.locals.value(key)?
+        };
+        if (a.LLVMTypeOf)(v) != expected {
+            return Err(format!("wrong type for {key}").into());
+        }
+        Ok(v)
+    }
+
+    // Use wrapping arithmetic. A range with either a truncated size or
+    // a wrapped end address must never satisfy the fast-path guard.
+    unsafe fn disjoint(&self, pair: &Pair) -> Result<Handle> {
+        let (a, x, b) = (self.m.api, self.extra, self.b);
+        let ptr = self.abi_type("ptr")?;
+        let i64_ty = self.abi_type("i64")?;
+        let len = self.operand(pair.len, i64_ty)?;
+        let constant = |n| (a.LLVMConstInt)(i64_ty, n, 0);
+        let cmp =
+            |pred, lhs, rhs, label| (a.LLVMBuildICmp)(b, pred, lhs, rhs, self.name(label).as_ptr());
+        let and = |lhs, rhs| (x.LLVMBuildAnd)(b, lhs, rhs, self.name("and").as_ptr());
+        let bytes = (x.LLVMBuildMul)(
+            b,
+            len,
+            constant(pair.elem_bytes),
+            self.name("bytes").as_ptr(),
+        );
+        let size_ok = cmp(37, len, constant(u64::MAX / pair.elem_bytes), "size.ok"); // ule
+        let range = |key| -> Result<_> {
+            let p = self.operand(key, ptr)?;
+            let start = (x.LLVMBuildPtrToInt)(b, p, i64_ty, self.name("start").as_ptr());
+            let end = (x.LLVMBuildAdd)(b, start, bytes, self.name("end").as_ptr());
+            Ok((start, end, cmp(35, end, start, "nowrap"))) // uge
+        };
+        let (a0, a1, a_ok) = range(pair.a_ptr)?;
+        let (b0, b1, b_ok) = range(pair.b_ptr)?;
+        let disjoint = (x.LLVMBuildOr)(
+            b,
+            cmp(37, a1, b0, "before"),
+            cmp(37, b1, a0, "before"),
+            self.name("disjoint").as_ptr(),
+        );
+        let ok = and(and(size_ok, and(a_ok, b_ok)), disjoint);
+        // A short input may bypass every use of a pointer in the scalar
+        // loop. Poison in a speculative check must not defeat a false guard.
+        Ok((x.LLVMBuildFreeze)(b, ok, self.name("pair.ok").as_ptr()))
+    }
 }
 
 unsafe fn successors(a: &Api, term: Handle) -> Vec<Handle> {
@@ -91,14 +182,14 @@ unsafe fn successors(a: &Api, term: Handle) -> Vec<Handle> {
         .collect()
 }
 
-// Require a cyclic region with one boundary. Reject e.g. an early return,
+// Require a cyclic region with the declared boundaries. Reject e.g. an early return,
 // an unwind out of the loop, or an edge back into the preheader.
-unsafe fn region(a: &Api, pre: Handle, head: Handle, exit: Handle) -> Result<()> {
+unsafe fn region(a: &Api, pre: Handle, head: Handle, exits: &[Handle]) -> Result<HashSet<Handle>> {
     let mut seen = HashSet::new();
     let mut work = vec![head];
     let mut edges = HashMap::new();
     while let Some(bb) = work.pop() {
-        if bb == exit || !seen.insert(bb) {
+        if exits.contains(&bb) || !seen.insert(bb) {
             continue;
         }
         let term = (a.LLVMGetBasicBlockTerminator)(bb);
@@ -109,7 +200,26 @@ unsafe fn region(a: &Api, pre: Handle, head: Handle, exit: Handle) -> Result<()>
         work.extend(&next);
         edges.insert(bb, next);
     }
-    let mut live = HashSet::from([exit]);
+    if exits
+        .iter()
+        .any(|bb| *bb == pre || *bb == head || !edges.values().any(|next| next.contains(bb)))
+    {
+        return Err("invalid loop exit".into());
+    }
+    // An exit cannot actually be a loop block. Outer loops may return
+    // through the preheader, which starts a new traversal of this site.
+    let mut outside = HashSet::new();
+    work.extend_from_slice(exits);
+    while let Some(bb) = work.pop() {
+        if bb == pre || !outside.insert(bb) {
+            continue;
+        }
+        if seen.contains(&bb) {
+            return Err("exit re-enters loop".into());
+        }
+        work.extend(successors(a, (a.LLVMGetBasicBlockTerminator)(bb)));
+    }
+    let mut live: HashSet<_> = exits.iter().copied().collect();
     loop {
         let before = live.len();
         for (bb, next) in &edges {
@@ -121,9 +231,10 @@ unsafe fn region(a: &Api, pre: Handle, head: Handle, exit: Handle) -> Result<()>
             break;
         }
     }
-    if live.len() != seen.len() + 1 {
+    if live.len() != seen.len() + exits.len() {
         return Err("unreachable exit".into());
     }
+    let blocks = seen.clone();
     // Peel the DAG backwards. Any remaining node reaches a cycle.
     loop {
         let before = seen.len();
@@ -142,7 +253,7 @@ unsafe fn region(a: &Api, pre: Handle, head: Handle, exit: Handle) -> Result<()>
     if seen.is_empty() {
         return Err("no loop on this edge".into());
     }
-    Ok(())
+    Ok(blocks)
 }
 
 // LLVM-C has no setter for an incoming block. Rebuild the leading PHIs
@@ -174,8 +285,145 @@ unsafe fn split_phis(a: &Api, b: Handle, header: Handle, pre: Handle, guard: Han
     }
 }
 
+// Exclude paths from the entry that bypass the exit, including the other
+// arm of a split fast path. A PHI operand is used on its predecessor edge.
+unsafe fn dominated(a: &Api, entry: Handle, exit: Handle) -> HashSet<Handle> {
+    if !(a.LLVMIsAReturnInst)((a.LLVMGetBasicBlockTerminator)(exit)).is_null() {
+        return HashSet::from([exit]);
+    }
+    let reachable = |start, stop| {
+        let mut seen = HashSet::new();
+        let mut work = vec![start];
+        while let Some(bb) = work.pop() {
+            if bb != stop && seen.insert(bb) {
+                work.extend(successors(a, (a.LLVMGetBasicBlockTerminator)(bb)));
+            }
+        }
+        seen
+    };
+    let bypass = reachable(entry, exit);
+    let mut blocks = reachable(exit, std::ptr::null_mut());
+    blocks.retain(|bb| !bypass.contains(bb));
+    blocks
+}
+
+struct FastPath {
+    function: Handle,
+    block: Handle,
+    region: HashSet<Handle>,
+    call: Handle,
+    result: Handle,
+    len: Handle,
+    base: Option<Handle>,
+}
+
+impl Emitter<'_> {
+    unsafe fn merge(&self, path: &FastPath, exit: Handle, mut old: Handle) -> Result<Handle> {
+        let (a, b) = (self.m.api, self.b);
+        let entry = (a.LLVMGetFirstBasicBlock)(path.function);
+        let blocks = dominated(a, entry, exit);
+        let mut uses = vec![];
+        let mut preds = vec![];
+        let mut bb = entry;
+        while !bb.is_null() {
+            if bb != path.block && !path.region.contains(&bb) {
+                let mut inst = (a.LLVMGetFirstInstruction)(bb);
+                while !inst.is_null() {
+                    let phi = !(a.LLVMIsAPHINode)(inst).is_null();
+                    if phi || blocks.contains(&bb) {
+                        for i in 0..(a.LLVMGetNumOperands)(inst) as u32 {
+                            if (a.LLVMGetOperand)(inst, i) == old
+                                && (!phi || blocks.contains(&(a.LLVMGetIncomingBlock)(inst, i)))
+                            {
+                                uses.push((inst, i));
+                            }
+                        }
+                    }
+                    inst = (a.LLVMGetNextInstruction)(inst);
+                }
+            }
+            if bb != path.block {
+                for next in successors(a, (a.LLVMGetBasicBlockTerminator)(bb)) {
+                    if next == exit {
+                        preds.push(bb);
+                    }
+                }
+            }
+            bb = (a.LLVMGetNextBasicBlock)(bb);
+        }
+        if uses.is_empty() {
+            return Err("no dominated exit uses for merge".into());
+        }
+        (a.LLVMPositionBuilderBefore)(b, (a.LLVMGetFirstInstruction)(exit));
+        let merged = (a.LLVMBuildPhi)(b, (a.LLVMTypeOf)(old), self.name("merge").as_ptr());
+        for mut from in preds {
+            (a.LLVMAddIncoming)(merged, &mut old, &mut from, 1);
+        }
+        for (inst, index) in uses {
+            (a.LLVMSetOperand)(inst, index, merged);
+        }
+        Ok(merged)
+    }
+
+    unsafe fn bind_exit(&self, path: &FastPath, exit: Handle, bindings: &Bindings) -> Result<()> {
+        let (a, b) = (self.m.api, self.b);
+        let mut required = HashSet::new();
+        let mut inst = (a.LLVMGetFirstInstruction)(exit);
+        while !(a.LLVMIsAPHINode)(inst).is_null() {
+            required.insert(inst);
+            inst = (a.LLVMGetNextInstruction)(inst);
+        }
+        for (&dest, &src) in bindings {
+            let old = self.locals.value(dest)?;
+            let ty = (a.LLVMTypeOf)(old);
+            let mut value = match src {
+                "$result" => path.result,
+                "$result_ptr" | "$end_ptr" => {
+                    let mut offset = if src == "$end_ptr" {
+                        path.len
+                    } else {
+                        path.call
+                    };
+                    if (a.LLVMTypeOf)(offset) != self.abi_type("i64")? {
+                        return Err("expected i64 byte offset".into());
+                    }
+                    (a.LLVMPositionBuilderBefore)(b, (a.LLVMGetBasicBlockTerminator)(path.block));
+                    (self.extra.LLVMBuildInBoundsGEP2)(
+                        b,
+                        self.abi_type("i8")?,
+                        path.base.ok_or("missing base_ptr")?,
+                        &mut offset,
+                        1,
+                        self.name("ptr").as_ptr(),
+                    )
+                }
+                _ => self.operand(src, ty)?,
+            };
+            if ty != (a.LLVMTypeOf)(value) {
+                return Err(format!("invalid exit binding type {dest}").into());
+            }
+            let phi = if required.remove(&old) {
+                old
+            } else if !self.locals.params.contains(&old)
+                && path.region.contains(&(a.LLVMGetInstructionParent)(old))
+            {
+                self.merge(path, exit, old)?
+            } else {
+                return Err(format!("invalid exit binding {dest}").into());
+            };
+            let mut fast = path.block;
+            (a.LLVMAddIncoming)(phi, &mut value, &mut fast, 1);
+        }
+        if !required.is_empty() {
+            return Err("missing exit PHI binding".into());
+        }
+        Ok(())
+    }
+}
+
 unsafe fn rewrite(
     m: &Module,
+    extra: &builders::Api,
     b: Handle,
     leaves: &mut HashMap<String, Handle>,
     site: Site,
@@ -186,7 +434,15 @@ unsafe fn rewrite(
     if f.is_null() {
         return Err(format!("missing function {}", site.function).into());
     }
-    let locals = Locals::collect(m, f)?;
+    let emit = Emitter {
+        m,
+        extra,
+        b,
+        locals: Locals::collect(m, f)?,
+        id,
+    };
+    let locals = &emit.locals;
+    let abi_type = |ty| emit.abi_type(ty);
     let pre = locals.block(site.preheader)?;
     let header = locals.block(site.header)?;
     let exit = locals.block(site.exit)?;
@@ -203,23 +459,47 @@ unsafe fn rewrite(
     else {
         return Err("expected a unique preheader to header edge".into());
     };
-    region(a, pre, header, exit)?;
+    let early = site
+        .early
+        .as_ref()
+        .map(|(bb, _)| locals.block(bb))
+        .transpose()?;
+    if early == Some(exit) {
+        return Err("identical split exits".into());
+    }
+    let mut exits = vec![exit];
+    exits.extend(early);
+    let region = region(a, pre, header, &exits)?;
+    let base = site
+        .base_ptr
+        .map(|s| emit.operand(s, abi_type("ptr")?))
+        .transpose()?;
     let mut types = site
         .inputs
         .iter()
-        .map(|ty| abi_type(m, ty))
+        .map(|ty| abi_type(ty))
         .collect::<Result<Vec<_>>>()?;
     let mut args = site
         .args
         .iter()
-        .map(|v| locals.value(v))
+        .zip(&types)
+        .map(|(v, &ty)| emit.operand(v, ty))
         .collect::<Result<Vec<_>>>()?;
-    for (val, ty) in args.iter().zip(&types) {
-        if (a.LLVMTypeOf)(*val) != *ty {
-            return Err("SSA argument does not match certificate ABI".into());
-        }
+    let ret = abi_type(site.output)?;
+    let len_ty = types[site.length];
+    if early.is_some() && (ret != abi_type("i64")? || ret != len_ty) {
+        return Err("split exit requires i64 result and length".into());
     }
-    let ret = abi_type(m, site.output)?;
+    if len_ty == abi_type("u32")? && site.threshold.max(site.stride) > u32::MAX as u64 {
+        return Err("threshold or stride overflow".into());
+    }
+    let post_add = site
+        .post_add
+        .map(|s| {
+            int_width(site.output).ok_or("post_add requires integer result")?;
+            emit.operand(s, ret)
+        })
+        .transpose()?;
     let ty = (a.LLVMFunctionType)(ret, types.as_mut_ptr(), types.len() as u32, 0);
     let leaf = if let Some(&leaf) = leaves.get(&site.symbol) {
         leaf
@@ -238,9 +518,9 @@ unsafe fn rewrite(
         leaves.insert(site.symbol, leaf);
         leaf
     };
-    let name = |prefix: &str| CString::new(format!("pare.{prefix}.{id}")).unwrap();
-    let mut fast = (a.LLVMAppendBasicBlockInContext)(m.ctx, f, name("fast").as_ptr());
-    let guard = if next.len() == 1 {
+    let name = |prefix| emit.name(prefix);
+    let fast = (a.LLVMAppendBasicBlockInContext)(m.ctx, f, name("fast").as_ptr());
+    let guard = if next.len() == 1 && site.disjoint_pairs.is_empty() {
         (a.LLVMInstructionEraseFromParent)(branch);
         pre
     } else {
@@ -250,12 +530,11 @@ unsafe fn rewrite(
     };
     (a.LLVMPositionBuilderAtEnd)(b, guard);
     let len = args[site.length];
-    let len_ty = types[site.length];
-    if len_ty == abi_type(m, "u32")? && site.threshold > u32::MAX as u64 {
-        return Err("threshold overflow".into());
-    }
     let constant = |n| (a.LLVMConstInt)(len_ty, n, 0);
-    let ok = (a.LLVMBuildICmp)(b, 35, len, constant(site.threshold), name("ok").as_ptr()); // LLVMIntUGE
+    let mut ok = (a.LLVMBuildICmp)(b, 35, len, constant(site.threshold), name("ok").as_ptr()); // LLVMIntUGE
+    for pair in &site.disjoint_pairs {
+        ok = (extra.LLVMBuildAnd)(b, ok, emit.disjoint(pair)?, name("ok").as_ptr());
+    }
     (a.LLVMBuildCondBr)(b, ok, fast, header);
     (a.LLVMPositionBuilderAtEnd)(b, fast);
     if site.stride > 1 {
@@ -275,58 +554,44 @@ unsafe fn rewrite(
         args.len() as u32,
         result.as_ptr(),
     );
-    // System V passes narrow unsigned C arguments zero-extended.
-    for (i, input) in site.inputs.iter().enumerate() {
-        if *input == "u8" {
-            let kind = (a.LLVMGetEnumAttributeKindForName)(c"zeroext".as_ptr(), 7);
-            let attr = (a.LLVMCreateEnumAttribute)(m.ctx, kind, 0);
-            let index = i as u32 + 1;
-            (a.LLVMAddAttributeAtIndex)(leaf, index, attr);
-            (a.LLVMAddCallSiteAttribute)(call, index, attr);
-        }
-    }
-    (a.LLVMBuildBr)(b, exit);
-    for (dest, src) in site.incoming {
-        let mut phi = locals.value(dest)?;
-        let mut value = if src == "$result" {
-            call
-        } else {
-            locals.value(src)?
+    // LLVM signless integer types do not encode the System V extension.
+    // Attribute index zero is the result, arguments start at one.
+    for (index, input) in std::iter::once(&site.output)
+        .chain(&site.inputs)
+        .enumerate()
+    {
+        let ext = match *input {
+            "u8" => c"zeroext",
+            "i8" => c"signext",
+            _ => continue,
         };
-        if (a.LLVMIsAPHINode)(phi).is_null() || (a.LLVMGetInstructionParent)(phi) != exit {
-            // The old result may dominate a direct return without going
-            // through an LCSSA PHI. Merge it only on the original edges.
-            let term = (a.LLVMGetBasicBlockTerminator)(exit);
-            if src != "$result"
-                || (a.LLVMIsAReturnInst)(term).is_null()
-                || (a.LLVMGetNumOperands)(term) != 1
-                || (a.LLVMGetOperand)(term, 0) != phi
-                || (a.LLVMTypeOf)(phi) != ret
-            {
-                return Err(format!("invalid exit result {dest}").into());
-            }
-            (a.LLVMPositionBuilderBefore)(b, (a.LLVMGetFirstInstruction)(exit));
-            let merged = (a.LLVMBuildPhi)(b, ret, name("merge").as_ptr());
-            let mut from = (a.LLVMGetFirstBasicBlock)(f);
-            while !from.is_null() {
-                if from != fast {
-                    for successor in successors(a, (a.LLVMGetBasicBlockTerminator)(from)) {
-                        if successor == exit {
-                            (a.LLVMAddIncoming)(merged, &mut phi, &mut from, 1);
-                        }
-                    }
-                }
-                from = (a.LLVMGetNextBasicBlock)(from);
-            }
-            (a.LLVMSetOperand)(term, 0, merged);
-            phi = merged;
-        }
-        if (a.LLVMGetInstructionParent)(phi) != exit || (a.LLVMTypeOf)(phi) != (a.LLVMTypeOf)(value)
-        {
-            return Err(format!("invalid exit PHI binding {dest}").into());
-        }
-        (a.LLVMAddIncoming)(phi, &mut value, &mut fast, 1);
+        let kind = (a.LLVMGetEnumAttributeKindForName)(ext.as_ptr(), ext.count_bytes());
+        let attr = (a.LLVMCreateEnumAttribute)(m.ctx, kind, 0);
+        (a.LLVMAddAttributeAtIndex)(leaf, index as u32, attr);
+        (a.LLVMAddCallSiteAttribute)(call, index as u32, attr);
     }
+    let result = if let Some(seed) = post_add {
+        (extra.LLVMBuildAdd)(b, seed, call, name("final").as_ptr())
+    } else {
+        call
+    };
+    let path = FastPath {
+        function: f,
+        block: fast,
+        region,
+        call,
+        result,
+        len,
+        base,
+    };
+    if let (Some(hit), Some((_, bindings))) = (early, &site.early) {
+        let found = (a.LLVMBuildICmp)(b, 36, call, len, name("early").as_ptr()); // ult
+        (a.LLVMBuildCondBr)(b, found, hit, exit);
+        emit.bind_exit(&path, hit, bindings)?;
+    } else {
+        (a.LLVMBuildBr)(b, exit);
+    }
+    emit.bind_exit(&path, exit, &site.incoming)?;
     if guard != pre {
         split_phis(a, b, header, pre, guard)
     }
@@ -342,17 +607,23 @@ pub fn apply(m: &mut Module, sites: Vec<Site>) -> Result<()> {
     }
     let mut targets = HashSet::new();
     for site in &sites {
+        if site.inputs.iter().any(|ty| matches!(*ty, "f32" | "f64"))
+            && !is_x86_feature_detected!("fma")
+        {
+            return Err("floating-point leaves require FMA".into());
+        }
         if !targets.insert((site.function, site.preheader, site.header)) {
             return Err("duplicate rewrite edge".into());
         }
     }
+    let extra = builders::Api::open(m.api)?;
     let mut leaves = HashMap::new();
     unsafe {
         let b = (m.api.LLVMCreateBuilderInContext)(m.ctx);
         let rc = sites
             .into_iter()
             .enumerate()
-            .try_for_each(|(i, s)| rewrite(m, b, &mut leaves, s, i));
+            .try_for_each(|(i, s)| rewrite(m, &extra, b, &mut leaves, s, i));
         (m.api.LLVMDisposeBuilder)(b);
         rc
     }

@@ -1,8 +1,61 @@
 //! Native codegen and verified edge rewrites using rustc's own LLVM C ABI.
 use std::{env, ffi::CString, fs, path::PathBuf, process::ExitCode};
 
+#[macro_use]
 #[path = "llvm/api.rs"]
 mod api;
+
+// Load the additional builders from the very same local DSO as the parser.
+// RTLD_DEFAULT cannot see rustc's RTLD_LOCAL symbols.
+mod builders {
+    use super::{api, api::Handle, Result};
+    use std::ffi::{c_char, c_int};
+    type Str = *const c_char;
+    #[repr(C)]
+    struct DlInfo {
+        filename: Str,
+        base: Handle,
+        symbol: Str,
+        address: Handle,
+    }
+
+    unsafe extern "C" {
+        fn dladdr(address: Handle, info: *mut DlInfo) -> c_int;
+        fn dlopen(path: Str, flags: c_int) -> Handle;
+        fn dlsym(handle: Handle, name: Str) -> Handle;
+        fn dlclose(handle: Handle) -> c_int;
+    }
+
+    api! {
+        LLVMDoubleTypeInContext(Handle) -> Handle;
+        LLVMBuildPtrToInt(Handle,Handle,Handle,Str) -> Handle;
+        LLVMBuildFreeze(Handle,Handle,Str) -> Handle;
+        LLVMBuildInBoundsGEP2(Handle,Handle,Handle,*mut Handle,u32,Str) -> Handle;
+        LLVMBuildAdd(Handle,Handle,Handle,Str) -> Handle;
+        LLVMBuildMul(Handle,Handle,Handle,Str) -> Handle;
+        LLVMBuildAnd(Handle,Handle,Handle,Str) -> Handle;
+        LLVMBuildOr(Handle,Handle,Handle,Str) -> Handle;
+    }
+
+    impl Api {
+        pub fn open(api: &api::Api) -> Result<Self> {
+            unsafe {
+                let mut info = std::mem::MaybeUninit::uninit();
+                if dladdr(api.LLVMTypeOf as Handle, info.as_mut_ptr()) == 0 {
+                    return Err("cannot locate rustc LLVM".into());
+                }
+                let handle = dlopen(info.assume_init().filename, 2 | 4); // RTLD_NOW | RTLD_NOLOAD
+                if handle.is_null() {
+                    return Err("cannot reopen rustc LLVM".into());
+                }
+                let result = Self::load(handle);
+                dlclose(handle); // api::Api holds the original reference
+                result
+            }
+        }
+    }
+}
+
 #[path = "llvm/plan.rs"]
 mod plan;
 #[path = "llvm/rewrite.rs"]
