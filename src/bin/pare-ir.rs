@@ -12,6 +12,9 @@ use std::{
     time::Instant,
 };
 
+#[path = "pare-ir/rewrite.rs"]
+mod rewrite;
+
 fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -35,6 +38,7 @@ struct Report {
     counts: [usize; 3],
     findings: Vec<String>,
     only: bool,
+    census: Option<std::collections::BTreeMap<&'static str, [usize; 2]>>,
     tables: HashMap<String, &'static str>,
 }
 
@@ -44,6 +48,9 @@ struct Hit {
     stride: i64,
     details: String,
     fold: Option<String>,
+    scalars: Vec<(String, String)>,
+    streams: Vec<String>,
+    cert: Option<&'static str>,
 }
 impl Hit {
     fn new(class: impl Into<String>, bits: i64, details: impl Into<String>) -> Self {
@@ -53,13 +60,22 @@ impl Hit {
             stride: 1,
             details: details.into(),
             fold: None,
+            scalars: vec![],
+            streams: vec![],
+            cert: None,
         }
+    }
+    fn scalar(mut self, name: &str, ty: &str) -> Self {
+        if !name.is_empty() {
+            self.scalars.push((name.into(), ty.into()));
+        }
+        self
     }
     fn json(
         &self,
         symbol: &str,
         hint: &str,
-        block: &str,
+        lp: &Loop,
         width: u32,
         tail: bool,
         only: bool,
@@ -74,11 +90,17 @@ impl Hit {
         if only && !actionable {
             return None;
         }
-        let cert = match self.class.as_str() {
+        let block = lp.blocks[lp.body[0]].label;
+        let cert = self.cert.unwrap_or(match self.class.as_str() {
             "scan:prefix_add_u32" => "scan:prefix_sum_u32",
             "ai:dot_i16" => "ai:dot_i16_i32",
             "ai:dot_u8_i8" => "ai:dot_u8_i8_i32",
             _ => &self.class,
+        });
+        let spec = if actionable {
+            lp.rewrite_spec(self, cert, width)
+        } else {
+            "null".into()
         };
         let expr = self
             .fold
@@ -86,7 +108,7 @@ impl Hit {
             .map(|e| format!(",\"fold_expr\":{e}"))
             .unwrap_or_default();
         Some(format!(
-            r#"{{"symbol":{},"demangled_hint":{},"block":{},"class":{},"stride":{},"elem_bits":{},"llvm_vec_width":{width},"llvm_status":"{status}","cost_gate":"{gate}","actionable":{actionable},"recommended_cert":{},"details":{{{}}}{expr}}}"#,
+            r#"{{"symbol":{},"demangled_hint":{},"block":{},"class":{},"stride":{},"elem_bits":{},"llvm_vec_width":{width},"llvm_status":"{status}","cost_gate":"{gate}","actionable":{actionable},"recommended_cert":{},"rewrite_spec":{spec},"details":{{{}}}{expr}}}"#,
             quote(symbol),
             quote(hint),
             quote(block),
@@ -341,14 +363,53 @@ impl Report {
             if !inner || (self.only && width == 256) {
                 continue;
             }
-            let Some(lp) = Loop::parse(&blocks, &body) else {
+            // Broad, overlapping opcode counts provide denominators for
+            // discovery, including loops rejected for effects or bad strides.
+            if let Some(stats) = self.census.as_mut().filter(|_| width < 256) {
+                let mut flags = [false; 8];
+                for &line in body.iter().flat_map(|&b| &blocks[b].lines) {
+                    let rhs = line.split_once(" = ").map_or(line, |x| x.1);
+                    if rhs.starts_with("load ") || rhs.starts_with("store ") {
+                        let ty = typed(&rhs[if rhs.starts_with("load ") { 5 } else { 6 }..])
+                            .0
+                            .name;
+                        flags[0] |= ty == "i8" && rhs.starts_with("load ");
+                        flags[1] |= ty == "i8" && rhs.starts_with("store ");
+                        flags[2] |= ty == "i32" && rhs.starts_with("store ");
+                        flags[3] |= ty == "double" && rhs.starts_with("load ");
+                    }
+                    flags[4] |= rhs.starts_with("icmp ") && rhs.contains(" i8 ");
+                    flags[5] |= rhs.contains(".with.overflow.");
+                    flags[6] |= rhs.contains("@llvm.ctpop.") && rhs.contains("i64");
+                    flags[7] |= rhs.contains("double")
+                        && (rhs.starts_with("fmul ")
+                            || rhs.contains("@llvm.fma.")
+                            || rhs.contains("@llvm.fmuladd."));
+                }
+                for (key, seen) in [
+                    "load_i8",
+                    "store_i8",
+                    "store_i32",
+                    "load_f64",
+                    "compare_i8",
+                    "overflow",
+                    "popcnt_i64",
+                    "product_f64",
+                ]
+                .into_iter()
+                .zip(flags)
+                {
+                    if seen {
+                        stats.entry(key).or_default()[width as usize / 128] += 1
+                    }
+                }
+            }
+            let Some(lp) = Loop::parse(&blocks, &body, decl) else {
                 continue;
             };
             if let Some(hit) = lp.recognize(&self.tables) {
                 let tail = width < 256 && lp.resumes_wide();
-                if let Some(json) =
-                    hit.json(symbol, hint, blocks[body[0]].label, width, tail, self.only)
-                {
+                if let Some(json) = hit.json(symbol, hint, &lp, width, tail, self.only) {
                     self.findings.push(json);
                 }
             }
@@ -388,7 +449,9 @@ impl Report {
                     if rhs.contains("[256 x i8]")
                         || rhs.contains("[248 x i8]") && rhs.contains("<{ ptr,")
                     {
-                        let kind = if rhs.contains("constant ") {
+                        let kind = if rewrite::iupac(rhs) {
+                            "iupac"
+                        } else if rhs.contains("constant ") {
                             "constant"
                         } else {
                             "static"
@@ -413,9 +476,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = None;
     let mut output = None;
     let mut report = Report::default();
-    let usage = "usage: pare-ir <file.ll> [--json] [--out <report.json>] [--only-actionable]";
+    let usage =
+        "usage: pare-ir <file.ll> [--json] [--out <report.json>] [--only-actionable] [--census]";
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--census") => report.census = Some(Default::default()),
             Some("--only-actionable") => report.only = true,
             Some("--json") => {}
             Some("--out") => output = Some(args.next().ok_or(usage)?),
@@ -434,8 +499,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let findings = report.findings.join(",\n");
     let ms = start.elapsed().as_secs_f64() * 1000.;
     let [scalar, narrow, wide] = report.counts;
+    let census = report
+        .census
+        .map(|stats| {
+            let rows = stats
+                .into_iter()
+                .map(|(k, [a, b])| format!(r#""{k}":[{a},{b}]"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(r#","census":{{{rows}}}"#)
+        })
+        .unwrap_or_default();
     let json = format!(
-        r#"{{"ll_file":{},"ll_bytes":{bytes},"scan_ms":{ms:.3},"total_functions":{},"total_loops":{},"avx2_loops":{wide},"sse2_loops":{narrow},"scalar_loops":{scalar},"findings":[{findings}]}}"#,
+        r#"{{"ll_file":{},"ll_bytes":{bytes},"scan_ms":{ms:.3},"total_functions":{},"total_loops":{},"avx2_loops":{wide},"sse2_loops":{narrow},"scalar_loops":{scalar},"findings":[{findings}]{census}}}"#,
         quote(&path.to_string_lossy()),
         report.functions,
         scalar + narrow + wide
@@ -598,6 +674,26 @@ impl<'a> Inst<'a> {
                 i.a = word(rest);
                 i.b = word(typed(args.next().unwrap_or("")).1);
                 i.c = word(typed(args.next().unwrap_or("")).1);
+                if let Some((op, suffix)) = name.split_once(".with.overflow.") {
+                    let valid = if i.ty.lanes == 1 {
+                        suffix == i.ty.name
+                    } else {
+                        suffix == format!("v{}{}", i.ty.lanes, i.ty.name)
+                    };
+                    if !valid || op != i.op || !i.ty.name.starts_with('i') {
+                        i.op = "opaque";
+                    }
+                }
+                if i.op == "ctpop"
+                    && !matches!(
+                        (name, i.ty.name, i.ty.lanes),
+                        ("ctpop.i64", "i64", 1)
+                            | ("ctpop.v2i64", "i64", 2)
+                            | ("ctpop.v4i64", "i64", 4)
+                    )
+                {
+                    i.op = "opaque";
+                }
             }
             "insertelement" | "shufflevector" => {
                 (i.ty, rest) = typed(rest);
@@ -643,8 +739,8 @@ impl<'a> Inst<'a> {
                 }
             }
             "icmp" | "fcmp" | "select" | "add" | "sub" | "mul" | "and" | "or" | "xor" | "shl"
-            | "lshr" | "zext" | "sext" | "bitcast" | "fadd" | "fmul" | "br" | "switch"
-            | "ptrtoint" => {
+            | "lshr" | "trunc" | "urem" | "zext" | "sext" | "bitcast" | "fadd" | "fmul" | "br"
+            | "switch" | "ptrtoint" => {
                 if matches!(op, "icmp" | "fcmp") {
                     rest = rest.strip_prefix("samesign ").unwrap_or(rest);
                     (i.op, rest) = rest.split_once(' ').unwrap_or(("", ""));
@@ -730,9 +826,10 @@ struct Loop<'a> {
     blocks: &'a [Block<'a>],
     body: &'a [usize],
     guarded: Option<&'a str>,
+    decl: &'a str,
 }
 impl<'a> Loop<'a> {
-    fn parse(blocks: &'a [Block<'a>], body: &'a [usize]) -> Option<Self> {
+    fn parse(blocks: &'a [Block<'a>], body: &'a [usize], decl: &'a str) -> Option<Self> {
         let names: Vec<_> = body.iter().map(|&b| blocks[b].label).collect();
         let mut lp = Self {
             ins: vec![],
@@ -741,6 +838,7 @@ impl<'a> Loop<'a> {
             blocks,
             body,
             guarded: None,
+            decl,
         };
         for &b in body {
             let block = &blocks[b];
@@ -1155,7 +1253,7 @@ impl<'a> Loop<'a> {
                 }),
         };
         let direction = if rev { "reverse" } else { "forward" };
-        Some(Hit::new(
+        let mut hit = Hit::new(
             if rev {
                 "lut:byte_table_revmap"
             } else {
@@ -1168,51 +1266,118 @@ impl<'a> Loop<'a> {
                 src[0].addr.step,
                 dst[0].addr.step
             ),
-        ))
+        );
+        if kind == "iupac" && src[0].addr.step < 0 && dst[0].addr.step > 0 {
+            hit.cert = Some("lut:iupac_revcomp_u8");
+        }
+        hit.streams = vec![src[0].addr.base.into(), dst[0].addr.base.into()];
+        Some(hit)
     }
 
+    // Unsigned overflow may be canonicalized to a carry/borrow comparison.
+    // Require the precise operands and polarity on the edge guarding the store.
+    fn store_guard(&self, store: Inst<'a>, flag: Option<&str>) -> Option<(&'a str, bool)> {
+        let mut block = self.body.iter().copied().find(|&b| {
+            self.blocks[b]
+                .lines
+                .iter()
+                .any(|s| s.starts_with("store ") && word(typed(&s[6..]).1) == store.a)
+        })?;
+        // Some unrolled loops check several flags before committing any
+        // result. Walk only the single-predecessor chain, never the back edge.
+        for _ in 0..self.body.len() {
+            if block == self.body[0] {
+                return None;
+            }
+            let [guard] = *self.blocks[block].pred.as_slice() else {
+                return None;
+            };
+            let [yes, no] = *self.blocks[guard].succ.as_slice() else {
+                return None;
+            };
+            let branch = word(self.blocks[guard].lines.last()?.strip_prefix("br i1 ")?);
+            let exits = match (yes == block, no == block) {
+                (false, true) if !self.body.contains(&yes) => true,
+                (true, false) if !self.body.contains(&no) => false,
+                _ => return None,
+            };
+            if flag.is_none_or(|v| v == branch) {
+                return Some((branch, exits));
+            }
+            block = guard;
+        }
+        None
+    }
+    fn unsigned_check(&self, store: Inst<'a>) -> Option<Inst<'a>> {
+        let mut v = self.def(store.a)?;
+        if v.ty.name != "i32" || v.ty.lanes != 1 || !matches!(v.op, "add" | "sub") {
+            return None;
+        }
+        let (guard, exits_on_true) = self.store_guard(store, None)?;
+        let cmp = self.def(guard)?;
+        let fail_true = match cmp.op {
+            "ult" => true,
+            "uge" => false,
+            _ => return None,
+        };
+        if fail_true != exits_on_true {
+            return None;
+        }
+        v.op = match v.op {
+            "add" if cmp.a == v.id && [v.a, v.b].contains(&cmp.b) => "uadd",
+            "sub" if cmp.a == v.a && cmp.b == v.b => "usub",
+            _ => return None,
+        };
+        Some(v)
+    }
     fn checked(&self) -> Option<Hit> {
         let mut stores = vec![];
         let mut inputs: [Vec<Access>; 2] = Default::default();
+        let mut invariant = [Vec::new(), Vec::new()];
         let mut operation = None;
         let mut mode = None;
         let mut bits = 0;
         for s in self.ops("store") {
-            let Some(val) = self.op(s.a, "extractvalue") else {
-                // Error formatting may spill operands to loop-invariant stack slots.
-                if self.invariant(s.b) {
-                    continue;
+            let (call, early) = if let Some(val) = self.op(s.a, "extractvalue") {
+                let call = self.def(val.a)?;
+                if val.b != "0"
+                    || !matches!(call.op, "uadd" | "sadd" | "usub" | "ssub" | "umul" | "smul")
+                {
+                    return None;
                 }
-                return None;
+                let flag = self
+                    .ops("extractvalue")
+                    .find(|x| x.a == call.id && x.b == "1")?;
+                let early = self.store_guard(s, Some(flag.id)) == Some((flag.id, true));
+                if !early
+                    && !self
+                        .ops("phi")
+                        .any(|phi| self.flag_merge(phi.a, phi.id, flag.id, 0) == Some((true, true)))
+                {
+                    return None;
+                }
+                (call, early)
+            } else if self.invariant(s.b) {
+                // Error formatting may spill operands to loop-invariant stack slots.
+                continue;
+            } else {
+                (self.unsigned_check(s)?, true)
             };
-            let call = self.def(val.a)?;
-            if val.b != "0"
-                || !matches!(call.op, "uadd" | "sadd" | "usub" | "ssub" | "umul" | "smul")
-            {
-                return None;
-            }
-            if operation.replace(call.op).is_some_and(|o| o != call.op) {
-                return None;
-            }
-            let flag = self
-                .ops("extractvalue")
-                .find(|x| x.a == call.id && x.b == "1")?;
-            let early = self
-                .exits
-                .iter()
-                .any(|&(cond, yes, _)| cond == flag.id && yes);
-            if !early
-                && !self
-                    .ops("phi")
-                    .any(|phi| self.flag_merge(phi.a, phi.id, flag.id, 0) == Some((true, true)))
+            if s.ty != call.ty
+                || (bits != 0 && bits != call.ty.bits)
+                || operation.replace(call.op).is_some_and(|o| o != call.op)
             {
                 return None;
             }
             if mode.replace(early).is_some_and(|m| m != early) {
                 return None;
             }
-            for (loads, input) in inputs.iter_mut().zip([call.a, call.b]) {
-                if !self.invariant(input) {
+            for (j, (loads, input)) in inputs.iter_mut().zip([call.a, call.b]).enumerate() {
+                if self.invariant(input) {
+                    if !invariant[j].contains(&input) {
+                        invariant[j].push(input);
+                    }
+                } else {
                     loads.push(self.access(self.op(input, "load")?)?)
                 }
             }
@@ -1233,15 +1398,34 @@ impl<'a> Loop<'a> {
                 return None;
             }
         }
-        Some(Hit::new(
-            if early {
-                "checked:overflow_map"
-            } else {
-                "checked:overflow_reduce"
+        let mut hit = Hit::new(
+            match (early, operation?, bits) {
+                (false, _, _) => "checked:overflow_reduce",
+                (true, "sadd", 32) => "checked:add_i32",
+                (true, "ssub", 32) => "checked:sub_i32",
+                (true, "uadd", 32) => "checked:add_u32",
+                (true, "usub", 32) => "checked:sub_u32",
+                (true, "sadd", 64) => "checked:add_i64",
+                (true, "ssub", 64) => "checked:sub_i64",
+                _ => "checked:overflow_map",
             },
             bits,
-            format!(r#""operation":{},"early_exit":{early}"#, quote(operation?)),
-        ))
+            format!(
+                r#""operation":{},"early_exit":{early},"scalar_lhs":{}"#,
+                quote(operation?),
+                !invariant[0].is_empty()
+            ),
+        );
+        hit.streams.push(stores[0].addr.base.into());
+        for stream in &inputs {
+            if let Some(load) = stream.first() {
+                hit.streams.push(load.addr.base.into());
+            }
+        }
+        for scalar in invariant.into_iter().flatten() {
+            hit = hit.scalar(scalar, &format!("i{bits}"));
+        }
+        Some(hit)
     }
     fn flag_merge(&self, v: &str, acc: &str, flag: &str, d: usize) -> Option<(bool, bool)> {
         if d > 20 {
@@ -1272,8 +1456,9 @@ impl<'a> Loop<'a> {
         let mut loads = vec![];
         let mut stores = vec![];
         let mut shape = None;
+        let mut extra = 0;
         for s in self.ops("store") {
-            if s.ty.name != "float" {
+            if !matches!(s.ty.name, "float" | "double") {
                 return None;
             }
             let mut y = self.def(s.a)?;
@@ -1292,27 +1477,37 @@ impl<'a> Loop<'a> {
                 }
             }
             let fused = matches!(y.op, "fma" | "fmuladd");
-            let load = if y.op == "load" && relu {
-                y
+            let (load, scale, bias) = if y.op == "load" && relu && s.ty.name == "float" {
+                (y, "", "")
             } else {
-                let prod = if fused && self.invariant(y.c) {
-                    y
+                let (prod, addend) = if fused {
+                    (y, y.c)
                 } else if y.op == "fadd" {
                     y.pair()
                         .into_iter()
-                        .find_map(|(a, b)| self.op(a, "fmul").filter(|_| self.invariant(b)))?
+                        .find_map(|(a, b)| Some((self.op(a, "fmul")?, b)))?
                 } else {
                     return None;
                 };
-                prod.pair()
-                    .into_iter()
-                    .find_map(|(a, b)| self.op(a, "load").filter(|_| self.invariant(b)))?
+                let (load, scale) = prod.pair().into_iter().find_map(|(a, b)| {
+                    self.op(a, "load")
+                        .filter(|_| self.invariant(b))
+                        .map(|l| (l, b))
+                })?;
+                if self.invariant(addend) {
+                    (load, scale, addend)
+                } else {
+                    // SAXPY must read the old destination, not a third stream.
+                    let dst = self.op(addend, "load")?;
+                    if relu || dst.a != s.b || dst.ty != s.ty || load.a == s.b {
+                        return None;
+                    }
+                    extra += 1;
+                    (load, scale, "")
+                }
             };
-            if shape
-                .replace((clamp, fused, y.op))
-                .is_some_and(|x| x != (clamp, fused, y.op))
-                || load.ty != s.ty
-            {
+            let kind = (clamp, fused, y.op, s.ty.name, scale, bias);
+            if shape.replace(kind).is_some_and(|x| x != kind) || load.ty != s.ty {
                 return None;
             }
             loads.push(self.access(load)?);
@@ -1321,20 +1516,37 @@ impl<'a> Loop<'a> {
         if !paired(&loads, &stores)
             || !contiguous(&mut loads, false)
             || !contiguous(&mut stores, false)
-            || loads.len() != self.ops("load").count()
+            || loads.len() + extra != self.ops("load").count()
         {
             return None;
         }
-        let (clamp, fused, op) = shape?;
+        let (clamp, fused, op, ty, scale, bias) = shape?;
         let relu = clamp != "none";
-        Some(Hit::new(
-            "fp:fma_map",
-            32,
+        let lanes = self.ops("store").next()?.ty.lanes;
+        let operand_ty = if lanes == 1 {
+            ty.to_owned()
+        } else {
+            format!("<{lanes} x {ty}>")
+        };
+        let mut hit = Hit::new(
+            match (ty, relu, extra) {
+                ("double", true, _) => "fp:fma_relu_f64",
+                ("double", _, 0) => "fp:fma_affine_f64",
+                ("double", _, _) => "fp:fma_saxpy_f64",
+                (_, _, 0) => "fp:fma_map",
+                _ => "fp:fma_saxpy_f32",
+            },
+            bits(ty),
             format!(
-                r#""clamp":"{clamp}","relu":{relu},"fused":{fused},"affine":{}"#,
-                op != "load"
+                r#""clamp":"{clamp}","relu":{relu},"fused":{fused},"affine":{},"scale":{},"bias":{}"#,
+                op != "load" && extra == 0,quote(scale),quote(bias)
             ),
-        ))
+        ).scalar(scale,&operand_ty).scalar(bias,&operand_ty);
+        hit.streams = vec![stores[0].addr.base.into(), loads[0].addr.base.into()];
+        if ty == "float" && relu && op != "load" {
+            hit.cert = Some("fp:fma_relu_f32");
+        }
+        Some(hit)
     }
 
     // The match branch must expose a position. A boolean "any", a validation
@@ -1409,14 +1621,22 @@ impl<'a> Loop<'a> {
                 && load.ty.name == "i8"
                 && self.access(load)?.addr.step == 1
             {
-                return Some(Hit::new(
+                let mut hit = Hit::new(
                     format!("bytes:find_first_delim{}", keys.len()),
                     8,
                     format!(
                         r#""early_exit":true,"keys":[{}]"#,
-                        keys.into_iter().map(quote).collect::<Vec<_>>().join(",")
+                        keys.iter()
+                            .copied()
+                            .map(quote)
+                            .collect::<Vec<_>>()
+                            .join(",")
                     ),
-                ));
+                );
+                for k in keys {
+                    hit = hit.scalar(k, "i8");
+                }
+                return Some(hit);
             }
         }
         if self.exits.len() < 2 {
@@ -1442,15 +1662,23 @@ impl<'a> Loop<'a> {
                 }
                 format!("bytes:find_first_delim{}", keys.len())
             };
-            return Some(Hit::new(
+            let mut hit = Hit::new(
                 class,
                 8,
                 format!(
                     r#""early_exit":true,"bytes_per_iteration":{},"keys":[{}]"#,
                     loads[0].addr.step,
-                    keys.into_iter().map(quote).collect::<Vec<_>>().join(",")
+                    keys.iter()
+                        .copied()
+                        .map(quote)
+                        .collect::<Vec<_>>()
+                        .join(",")
                 ),
-            ));
+            );
+            for k in keys {
+                hit = hit.scalar(k, "i8");
+            }
+            return Some(hit);
         }
         None
     }
@@ -1609,9 +1837,52 @@ impl<'a> Loop<'a> {
                 return Some(("bytes:count_byte", a, None, cmp.b));
             }
         }
-        if matches!(i.op, "fmul" | "fma" | "fmuladd") && i.ty.name == "float" {
+        if matches!(i.op, "ctpop" | "trunc") {
+            let pop = if i.op == "trunc" {
+                self.op(i.a, "ctpop")?
+            } else {
+                i
+            };
+            let input = self.def(pop.a)?;
+            if input.ty != pop.ty {
+                return None;
+            }
+            if input.op == "load" {
+                return Some(("bitset:popcnt_u64", input, None, ""));
+            }
+            // Normalize operand order for AND-NOT before matching the streams.
+            if input.op == "and" {
+                for (x, y) in input.pair() {
+                    if let Some(inv) = self.op(y, "xor").filter(|i| i.b == "-1") {
+                        return Some((
+                            "bitset:andnot_popcnt_u64",
+                            self.op(x, "load")?,
+                            Some(self.op(inv.a, "load")?),
+                            "",
+                        ));
+                    }
+                }
+            }
+            let kind = match input.op {
+                "and" => "bitset:and_popcnt_u64",
+                "or" => "bitset:or_popcnt_u64",
+                "xor" => "bitset:xor_popcnt_u64",
+                _ => return None,
+            };
             return Some((
-                "fp:dot_f32",
+                kind,
+                self.op(input.a, "load")?,
+                Some(self.op(input.b, "load")?),
+                "",
+            ));
+        }
+        if matches!(i.op, "fmul" | "fma" | "fmuladd") && matches!(i.ty.name, "float" | "double") {
+            return Some((
+                if i.ty.name == "double" {
+                    "fp:dot_f64"
+                } else {
+                    "fp:dot_f32"
+                },
                 self.op(i.a, "load")?,
                 Some(self.op(i.b, "load")?),
                 "",
@@ -1631,6 +1902,7 @@ impl<'a> Loop<'a> {
             ("i16", "sext", "sext") => "ai:dot_i16",
             _ => return None,
         };
+        let (x, y) = if y.op == "zext" { (y, x) } else { (x, y) };
         Some((
             class,
             self.op(x.a, "load")?,
@@ -1642,9 +1914,10 @@ impl<'a> Loop<'a> {
         if self.exits.len() != 1 || self.body.len() != 1 {
             return None;
         }
-        let mut left = vec![];
+        let mut left: Vec<Access> = vec![];
         let mut right = vec![];
         let mut shape = None;
+        let mut fused = None;
         for p in self.ops("phi") {
             if self.induction(p).is_some() {
                 continue;
@@ -1670,12 +1943,26 @@ impl<'a> Loop<'a> {
                         };
                         (self.contribution(one)?, sum.c)
                     }
-                    "add" | "fadd" => sum
-                        .pair()
-                        .into_iter()
-                        .find_map(|(x, y)| Some((self.contribution(self.def(x)?)?, y)))?,
+                    "add" | "fadd" => sum.pair().into_iter().find_map(|(x, y)| {
+                        let term = self.def(x)?;
+                        if matches!(term.op, "fma" | "fmuladd") {
+                            return None;
+                        }
+                        Some((self.contribution(term)?, y))
+                    })?,
                     _ => return None,
                 };
+                if class.starts_with("bitset:")
+                    && (!matches!(p.ty.name, "i32" | "i64") || sum.op != "add")
+                {
+                    return None;
+                }
+                if class.starts_with("fp:") {
+                    let f = matches!(sum.op, "fma" | "fmuladd");
+                    if fused.replace(f).is_some_and(|old| old != f) {
+                        return None;
+                    }
+                }
                 let kind = (class, a.ty.bits, key);
                 if shape.replace(kind).is_some_and(|x| x != kind) {
                     return None;
@@ -1686,7 +1973,13 @@ impl<'a> Loop<'a> {
                     if x.addr.base == y.addr.base {
                         return None;
                     }
-                    if x.addr.base > y.addr.base {
+                    // Normalize commuted copies to the first pair, preserving
+                    // operand roles for asymmetric reductions.
+                    if !matches!(class, "bitset:andnot_popcnt_u64" | "ai:dot_u8_i8")
+                        && left
+                            .first()
+                            .is_some_and(|first| first.addr.base == y.addr.base)
+                    {
                         std::mem::swap(&mut x, &mut y)
                     }
                     right.push(y);
@@ -1703,7 +1996,7 @@ impl<'a> Loop<'a> {
         {
             return None;
         }
-        Some(Hit::new(
+        let mut hit = Hit::new(
             class,
             bits,
             format!(
@@ -1715,7 +2008,120 @@ impl<'a> Loop<'a> {
                     quote(key)
                 }
             ),
-        ))
+        )
+        .scalar(key, "i8");
+        if let Some(f) = fused {
+            write!(hit.details, r#","fused":{f}"#).unwrap();
+        }
+        hit.streams.push(left[0].addr.base.into());
+        if let Some(r) = right.first() {
+            hit.streams.push(r.addr.base.into());
+        }
+        Some(hit)
+    }
+
+    // Recover a two-state recurrence in reverse unroll order. Every step
+    // must use the very same element in both chains (or the new Adler A).
+    fn tuple_fold(&self, p: Inst<'a>, q: Inst<'a>) -> Option<Hit> {
+        if p.ty != q.ty || !p.ty.integer() || p.ty.lanes != 1 {
+            return None;
+        }
+        let mut inputs = self
+            .ops("load")
+            .map(|i| Some((self.access(i)?, i)))
+            .collect::<Option<Vec<_>>>()?;
+        if inputs.len() > 64
+            || !contiguous(&mut inputs.iter().map(|x| x.0).collect::<Vec<_>>(), false)
+        {
+            return None;
+        }
+        inputs.sort_by_key(|x| x.0.addr.delta);
+        for (a, b) in [(p, q), (q, p)] {
+            let trace = || {
+                let (mut x, mut y) = (a.a, b.a);
+                let mut family = None;
+                for &(_, load) in inputs.iter().rev() {
+                    let u = self.def(x)?;
+                    let v = self.def(y)?;
+                    let step = |i: Inst<'a>, value| {
+                        i.pair()
+                            .into_iter()
+                            .find_map(|(a, b)| (a == value).then_some(b))
+                    };
+                    let kind = match (u.op, v.op) {
+                        ("min", "max") | ("smin", "smax") if load.ty == a.ty => {
+                            x = step(u, load.id)?;
+                            y = step(v, load.id)?;
+                            if u.op == "min" {
+                                "min_max"
+                            } else {
+                                "signed_min_max"
+                            }
+                        }
+                        ("add", "add") if load.ty == a.ty => {
+                            x = step(u, load.id)?;
+                            y = v.pair().into_iter().find_map(|(w, prev)| {
+                                let sq = self.op(w, "mul")?;
+                                (sq.a == load.id && sq.b == load.id).then_some(prev)
+                            })?;
+                            "sum_sq"
+                        }
+                        ("urem", "urem" | "select")
+                            if a.ty.name == "i32"
+                                && a.b == "1"
+                                && b.b == "0"
+                                && load.ty.name == "i8"
+                                && u.b == "65521" =>
+                        {
+                            let add = self.op(u.a, "add")?;
+                            let total = if v.op == "urem" && v.b == "65521" {
+                                v.a
+                            } else if v.op == "select" {
+                                let cmp = self.op(v.a, "ult")?;
+                                let sub = self.op(v.c, "add")?;
+                                if cmp.a != v.b
+                                    || cmp.b != "65521"
+                                    || sub.a != v.b
+                                    || sub.b != "-65521"
+                                {
+                                    return None;
+                                }
+                                v.b
+                            } else {
+                                return None;
+                            };
+                            y = step(self.op(total, "add")?, x)?;
+                            x = add.pair().into_iter().find_map(|(w, prev)| {
+                                (self.op(w, "zext")?.a == load.id).then_some(prev)
+                            })?;
+                            "adler32"
+                        }
+                        _ => return None,
+                    };
+                    if family.replace(kind).is_some_and(|k| k != kind) {
+                        return None;
+                    }
+                }
+                if x != a.id || y != b.id {
+                    return None;
+                }
+                family
+            };
+            if let Some(kind) = trace() {
+                let mut hit = Hit::new(
+                    format!("fold:{kind}"),
+                    inputs.first()?.1.ty.bits,
+                    format!(
+                        r#""unroll":{},"state_bits":{},"arity":2"#,
+                        inputs.len(),
+                        a.ty.bits
+                    ),
+                );
+                hit.fold = Some(format!(r#"["tuple","{kind}"]"#));
+                return Some(hit);
+            }
+        }
+        None
     }
 
     fn fold(&self) -> Option<Hit> {
@@ -1724,7 +2130,13 @@ impl<'a> Loop<'a> {
         }
         let mut phis = self.ops("phi").filter(|p| self.induction(*p).is_none());
         let p = phis.next()?;
-        if phis.next().is_some() || !p.ty.integer() || p.ty.lanes != 1 {
+        if let Some(q) = phis.next() {
+            if phis.next().is_some() {
+                return None;
+            }
+            return self.tuple_fold(p, q);
+        }
+        if !p.ty.integer() || p.ty.lanes != 1 {
             return None;
         }
         let mut inputs = Vec::new();
@@ -1788,6 +2200,9 @@ impl<'a> Loop<'a> {
                 k.map(quote).unwrap_or_else(|| "null".into())
             ),
         );
+        if let Some(param) = k {
+            hit = hit.scalar(param, p.ty.name);
+        }
         hit.fold = canonical;
         Some(hit)
     }

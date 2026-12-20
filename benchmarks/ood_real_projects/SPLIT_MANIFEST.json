@@ -18,7 +18,7 @@
       {"id": "bstr", "repo": "https://github.com/BurntSushi/bstr.git", "stratum": "text_http_lexers"},
       {"id": "httparse", "repo": "https://github.com/seanmonstar/httparse.git", "stratum": "text_http_lexers"},
       {"id": "rust-csv", "repo": "https://github.com/BurntSushi/rust-csv.git", "stratum": "text_http_lexers"},
-      {"id": "pulldown-cmark", "repo": "https://github.com/pulldown-cmark/pulldown-cmark.git", "stratum": "text_http_lexers"},
+      {"id": "pulldown-cmark", "repo": "https://github.com/pulldown-cmark/pulldown-cmark.git", "crate": "pulldown-cmark", "stratum": "text_http_lexers"},
 
       {"id": "image-png", "repo": "https://github.com/image-rs/image-png.git", "stratum": "media_graphics_audio"},
       {"id": "tiny-skia", "repo": "https://github.com/RazrFalcon/tiny-skia.git", "stratum": "media_graphics_audio"},
@@ -34,7 +34,7 @@
       {"id": "rust-snappy", "repo": "https://github.com/BurntSushi/rust-snappy.git", "stratum": "compression_wire"},
 
       {"id": "arrow-rs", "repo": "https://github.com/apache/arrow-rs.git", "crate": "arrow-arith", "stratum": "analytics_db_ser"},
-      {"id": "roaring-rs", "repo": "https://github.com/RoaringBitmap/roaring-rs.git", "stratum": "analytics_db_ser"},
+      {"id": "roaring-rs", "repo": "https://github.com/RoaringBitmap/roaring-rs.git", "crate": "roaring", "stratum": "analytics_db_ser"},
       {"id": "bitpacking", "repo": "https://github.com/quickwit-oss/bitpacking.git", "stratum": "analytics_db_ser"},
       {"id": "prost", "repo": "https://github.com/tokio-rs/prost.git", "crate": "prost", "stratum": "analytics_db_ser"},
 
@@ -45,7 +45,7 @@
       {"id": "crc32fast", "repo": "https://github.com/srijs/rust-crc32fast.git", "stratum": "hashing_crypto"},
       {"id": "BLAKE3", "repo": "https://github.com/BLAKE3-team/BLAKE3.git", "stratum": "hashing_crypto"},
 
-      {"id": "petgraph", "repo": "https://github.com/petgraph/petgraph.git", "stratum": "negative_control"},
+      {"id": "petgraph", "repo": "https://github.com/petgraph/petgraph.git", "crate": "petgraph", "stratum": "negative_control"},
       {"id": "clap", "repo": "https://github.com/clap-rs/clap.git", "crate": "clap_lex", "stratum": "negative_control"}
     ],
     "validation": [
