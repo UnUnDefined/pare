@@ -3,11 +3,11 @@ set -euo pipefail
 export PATH="$HOME/envs/simd-bridge/bin:$HOME/.cargo/bin:$PATH"
 export RUSTUP_TOOLCHAIN=nightly-2026-08-15
 export PYTHONDONTWRITEBYTECODE=1
-export TMPDIR=/var/tmp/pare-real-llm
 BENCH_CPU=${BENCH_CPU:-0}
 export BENCH_CPU
 [[ "$BENCH_CPU" =~ ^[0-9]+$ ]] && taskset -c "$BENCH_CPU" true || exit 2
 cd "$(dirname "$0")/../.."
+export TMPDIR="$PWD/target/pare-real-llm"
 B=benchmarks/real_llm_stories15m
 mkdir -p "$TMPDIR"
 
@@ -29,6 +29,7 @@ fetch run.c 9c4f2d5c6ae01b71726d1cc37530d71e60bff0ec7cc012565f16a43c1ca658bd \
 fetch runq.c ba9cc681afca79f994f815dfeffc4a61c5b3ca8c5d4d4dcb75c8d375856ba548 \
     https://raw.githubusercontent.com/karpathy/llama2.c/master/runq.c
 
+cargo build --quiet --locked --release --bin pare-fast
 python3 -u "$B/build.py"
 taskset -c "$BENCH_CPU" python3 -u "$B/bench.py"
 python3 "$B/report.py"

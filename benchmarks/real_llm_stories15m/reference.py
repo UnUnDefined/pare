@@ -6,7 +6,7 @@ from pathlib import Path
 import struct
 import subprocess
 
-D = Path("/var/tmp/pare-real-llm")
+D = Path(__file__).resolve().parents[2] / "target/pare-real-llm"
 PROMPT = "Once upon a time,"
 MODELS = {"run": "stories15M.bin", "runq": "stories15M_q80.bin"}
 FLAGS = ["gcc", "-O3", "-march=native"]  # no OpenMP

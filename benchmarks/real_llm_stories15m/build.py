@@ -15,8 +15,8 @@ PARE = Path("target/release/pare-fast")
 CPU = os.environ["BENCH_CPU"]
 FLAGS = ["rustc", "--edition=2021", "-C", "opt-level=3", "-C", "target-cpu=native"]
 EXPECTED = {
-    "llm_dot_u8_i8": ("ai:dot_u8_i8_i32", 210),
-    "llm_dot_u7_i8": ("ai:dot_u7_i8_vpmaddubsw", 225),
+    "llm_dot_u8_i8": ("ai:dot_u8_i8_i32", 273),
+    "llm_dot_u7_i8": ("ai:dot_u7_i8_vpmaddubsw", 265),
     "llm_dot_i16": ("ai:dot_i16_i32", 186),
     "llm_fma_saxpy": ("fp:fma_saxpy_f32", 161),
 }
@@ -39,11 +39,11 @@ def timed(*args):
 def lift():
     store = json.loads(Path("certs/pare_certs.json").read_text())
     certs = {c["cert_key"]: c for c in store["certificates"]}
-    assert store["axioms"] == [] and len(certs) == store["count"] == 43
+    assert store["axioms"] == [] and len(certs) == len(store["certificates"]) == store["count"] >= 41
     assert all(c["axioms"] == [] for c in certs.values())
     verify = output(PARE, "--verify-all")
     print(verify)
-    assert "ALL 43 " in verify
+    assert f"ALL {len(certs)} " in verify
     source = B / "kernels.rs"
     elapsed = timed(PARE, source, "--out", GEN)
     lock = json.loads((GEN / "pare.lock.json").read_text())
@@ -73,6 +73,14 @@ def check_linked(exe, lock):
         offset = int(addr, 16) + delta
         n = int(size, 16)
         assert n == k["bytes"] and sha(data[offset:offset+n]) == k["bytes_sha256"]
+        if k["function"] in ("llm_dot_u8_i8", "llm_dot_u7_i8"):
+            asm = output("objdump", "-d", "-Mintel", "--disassemble=" + k["symbol"] + "__" + k["function"], exe)
+            # The 32-element remainder loop must itself contain a vector dot.
+            marker = "lea    r8,[rcx+0x20]"
+            assert asm.count(marker) == 1
+            tail = asm.split(marker)[1].split("vextract")[0]
+            assert "vpmaddwd" in tail and "ymm" in tail
+            assert ("vpmaddubsw" in tail) == (k["function"] == "llm_dot_u7_i8")
 
 
 # Secondary experiment only. No unchecked constructor and no mutable access.

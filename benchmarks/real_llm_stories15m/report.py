@@ -110,10 +110,10 @@ p("## Layout and guard experiments")
 p()
 table(REGIMES[6:])
 p("The ordinary row width is 288 for 48,128 of 49,856 dot products per token. "
-  "The remaining 1,728 rows are 768 wide. Each short row leaves 32 elements in Pare’s scalar tail. "
+  "The remaining 1,728 rows are 768 wide. Each short row ends with a certified 32-element AVX2 step. "
   "Zero weight columns and zero activation bytes fill the short row to 320 for Q8 or 384 for Q7. "
   "Both backends receive the same extra bytes. The 768-wide projections are unchanged. "
-  "Padding trades more weight traffic for fewer scalar operations.")
+  "Padding increases weight traffic and replaces the vector tail with full blocks.")
 p()
 p("| Q7 layout | Backend | Checked tok/s | Hoisted tok/s | Hoisted ms/token | Checked − hoisted µs/token | Equivalent ns/row |")
 p("|---|---|---:|---:|---:|---:|---:|")
@@ -150,21 +150,20 @@ t = r["q8pad/pare"]["profile"]
 p(f"On padded Pare Q8, the output classifier alone consumed {t['classifier']/sum(t.values()):.2%} "
   f"of the token time. Attention scores, softmax and value accumulation together consumed "
   f"{(t['scores']+t['values']+t['softmax'])/sum(t.values()):.2%}. "
-  "A 32-element vector tail in the byte kernels would directly address the slow path for "
-  "288-wide rows and small groups without requiring padding. This change remains untested.")
+  "The 32-element vector tail handles width 288 and group size 32 without padding.")
 p()
 p("### What the CPU executed")
 p()
 p("On this build, `objdump -d -C -M intel` shows the following behavior. Full dumps are in "
-  "`/var/tmp/pare-real-llm/{native,pare,native-hoist,pare-hoist}.asm`.")
+  "`target/pare-real-llm/{native,pare,native-hoist,pare-hoist}.asm`.")
 p()
 p("- LLVM’s native byte dots widen bytes with `vpmovzxbd` and `vpmovsxbd`, then issue four YMM "
   "`vpdpwssd` instructions per 32 inputs. The Q7 guard includes `vpmovmskb` and high-bit tests. "
   "The row matmul calls a dot, subtracts the precomputed correction, converts with `vcvtsi2ss`, "
   "then performs two `vmulss` operations and stores one output.")
 p("- Pare Q8 uses `vpmovzxbw`, `vpmovsxbw`, `vpmaddwd` and `vpaddd` for 64 inputs per loop. "
-  "Q7 uses `vpmaddubsw` followed by `vpmaddwd` for 128. The scalar cleanup uses `imul`. "
-  "At GS 32 the entire Pare dot is scalar, repeated 474,624 times per token. GS 64 needs 261,376 calls "
+  "Q7 uses `vpmaddubsw` followed by `vpmaddwd` for 128. Remainders under 32 use scalar `imul`. "
+  "At GS 32 each of the 474,624 dots uses the vector tail. GS 64 needs 261,376 calls "
   "and includes a short group in every 288-wide row.")
 p("- Native i16 uses XMM `vpmaddwd` in the main loop. Pare uses YMM `vpmaddwd`. "
   "Both SAXPY paths use packed FMA. Native FP32 matrix reductions use scalar `vmulss` and `vaddss`.")
@@ -297,7 +296,7 @@ p()
 p("### Reproduction")
 p()
 p("From the repository root in WSL `ml-workstation`, run the following command. Allow about 1 GiB "
-  "of temporary space. Run one instance at a time. The script uses the supplied release binary, "
+  "of temporary space. Run one instance at a time. The script builds the release binary and uses "
   "nightly-2026-08-15, GNU binutils, GCC, Python 3, taskset and curl.")
 p()
 p("```sh")
@@ -305,7 +304,7 @@ p("BENCH_CPU=0 ROUNDS=5 benchmarks/real_llm_stories15m/run.sh")
 p("```")
 p()
 p("The run writes `results.json`, `build.json`, logit traces, disassembly, the Pare lock, C sources, "
-  "weights, binaries and `llm_report.md` under `/var/tmp/pare-real-llm/`. Use `SAVE_INITIAL=1` "
+  "weights, binaries and `llm_report.md` under `target/pare-real-llm/`. Use `SAVE_INITIAL=1` "
   "only to refresh the repository copy. Source and binary fingerprints follow.")
 p()
 p("```text")
