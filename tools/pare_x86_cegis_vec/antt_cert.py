@@ -326,6 +326,7 @@ def _translate_iced_insn_to_antt(
 def _build_antt_source(
     items: Sequence[_TranslatedInsn],
     has_gfni: bool,
+    *, inline: bool = False,
 ) -> Tuple[str, List[str], List[str], List[str]]:
     """Generate AnTT module source, returning (src, show_syms, neg_proofs, sem_proofs)."""
     lines = [
@@ -334,23 +335,23 @@ def _build_antt_source(
         "",
         "use X86.Arith.Crypto.Galois.{AffineInput-transform}",
         "use X86.Base.Size.{Size, Size16Up}",
-        "use X86.Config.Feature.{Feature, avx, avx2, bmi1, gfni, popcnt}",
+        "use X86.Config.Feature.{Feature, avx, avx2, bmi1, gfni, popcnt, sse2, ssse3}",
         "use X86.Decode.Encodable.{decodeBytes}",
         "use X86.Encode.Encoder.{encode}",
         "use X86.Encode.Portable.{baseline}",
         "use X86.Init.{List, [], none, refl, some, ◌#◌, ◌∷◌, ◌≡◌}",
         "use X86.Proofs.Encode.RoundTrip.{encodeDecodes}",
         "use X86.State.Mode.{Mode}",
-        "use X86.State.Regs.{Gpr}",
+        "use X86.State.Regs.{Gpr, Seg}",
         "use X86.Syntax.General.{BitOps, FlagEffect, ShiftOp, Sign}",
         "use X86.Syntax.Instr.{Instr}",
-        "use X86.Syntax.Operand.{Half, OrMmx, Packed, RegMem, Unmasked, VecForm, VecMem, VexLength}",
+        "use X86.Syntax.Operand.{AddrOrigin, Alignment, Encoding, GprMem, Unary, Half, OrMmx, Packed, RegMem, Unmasked, VecForm, VecMem, VexLength}",
         "use X86.Syntax.Operand.Reg.{low}",
-        "use X86.Syntax.Simd.{AffineInput, Crypto, PackedOp, Shifted, SignBlend, SimdCompare, SimdInt, SimdMove, SimdShuffle}",
+        "use X86.Syntax.Simd.{Lane, ShuffleOp, AffineInput, Crypto, PackedOp, Shifted, SignBlend, SimdCompare, SimdInt, SimdMove, SimdShuffle}",
         "use X86.Syntax.System.{StateInstr}",
         "",
         "abbrev feats_full : List Feature",
-        "feats_full = [ avx, avx2, bmi1, popcnt, gfni ]",
+        "feats_full = [ sse2, ssse3 ]" if inline else "feats_full = [ avx, avx2, bmi1, popcnt, gfni ]",
         "",
         "abbrev feats_no_gfni : List Feature",
         "feats_no_gfni = [ avx, avx2, bmi1, popcnt ]",
@@ -385,12 +386,13 @@ def _build_antt_source(
     seen_gates: set[str] = set()
     for it in items:
         g = it.feature_gate
-        if g in seen_gates:
+        if not inline and g in seen_gates:
             continue
         seen_gates.add(g)
         pname = f"{it.label}_requires_{g}"
+        missing = "[ sse2 ]" if g=="ssse3" else "[]"
         lines.extend([
-            f"pub {pname} : encode (baseline Mode.long64 []) {it.label} ≡ none",
+            f"pub {pname} : encode (baseline Mode.long64 {missing}) {it.label} ≡ none",
             "unfolding X86.Proofs.Unfold.all",
             f"{pname} = refl",
             "",
@@ -469,7 +471,7 @@ def _run_antt_check(
         if r1.returncode != 0:
             raise RuntimeError(f"antt check failed for CegisCert.{module_name}:\n{antt_out[-4000:]}")
 
-        m_adm = re.search(r"(\d+)\s+declaration\(s\)\s+admitted,\s+0\s+rejected,\s+0\s+with\s+holes", antt_out)
+        m_adm = re.search(r"([1-9]\d*)\s+declaration\(s\)\s+admitted,\s+0\s+rejected,\s+0\s+with\s+holes", antt_out)
         admitted = int(m_adm.group(1)) if m_adm else 0
 
         core_cmd = [
@@ -610,3 +612,85 @@ def certify_kernel_antt(
         cert_json_path=cert_json_path,
         details={"num_certified_insns": len(translated), "has_gfni": has_gfni},
     )
+
+
+def inline_statements():
+    """Representative legacy encodings of the 128-bit IR vocabulary.
+
+    LLVM chooses the final registers, addressing modes and (on AVX hosts)
+    VEX forms. These model statements are not certificates of that selection.
+    """
+    packed = "(OrMmx.vec (Packed.legacy (0 # 5) (VecMem.reg (1 # 5))))"
+    addr = "record { seg = Seg.ds; origin = AddrOrigin.regs (some Gpr.rdi) none; disp = 0 # 64; addressSize = Size16Up.b64 }"
+    forms = {
+        "movdqa": (
+            "660f6f07",
+            f"simdMove (SimdMove.mov Alignment.aligned Lane.b64 VecForm.legacy (0 # 5) (VecMem.mem ({addr})))",
+        ),
+        "punpcklbw": ("660f60c1", f"simdShuffle (SimdShuffle.unpck Half.low Lane.b8 {packed})"),
+        "pshuflw": (
+            "f20f70c100",
+            "simdShuffle (SimdShuffle.shuffle ShuffleOp.pshuflw (OrMmx.vec (Unary.legacy (0 # 5) (VecMem.reg (1 # 5)))) (0 # 8))",
+        ),
+        "pshufd": (
+            "660f70c100",
+            "simdShuffle (SimdShuffle.shuffle ShuffleOp.pshufd (OrMmx.vec (Unary.legacy (0 # 5) (VecMem.reg (1 # 5)))) (0 # 8))",
+        ),
+        "pminub": (
+            "660fdac1",
+            f"simdInt (SimdInt.binary (PackedOp.pmin Sign.unsigned) Size.b8 {packed})",
+        ),
+        "pmaxub": (
+            "660fdec1",
+            f"simdInt (SimdInt.binary (PackedOp.pmax Sign.unsigned) Size.b8 {packed})",
+        ),
+        "psubusb": (
+            "660fd8c1",
+            f"simdInt (SimdInt.binary (PackedOp.psubs Sign.unsigned) Size.b8 {packed})",
+        ),
+        "movdqu_load": (
+            "f30f6f07",
+            f"simdMove (SimdMove.mov Alignment.unaligned Lane.b64 VecForm.legacy (0 # 5) (VecMem.mem ({addr})))",
+        ),
+        "movdqu_store": (
+            "f30f7f07",
+            f"simdMove (SimdMove.movStore Alignment.unaligned Lane.b64 VecForm.legacy ({addr}) (0 # 5))",
+        ),
+        "movd": (
+            "660f6ec0",
+            "simdMove (SimdMove.movFromInt Encoding.legacy Size16Up.b32 (0 # 5) (GprMem.reg Gpr.rax))",
+        ),
+        "pmovmskb": ("660fd7c0", "simdMove (SimdMove.pmovmskb VecForm.legacy Gpr.rax (0 # 5))"),
+        "pcmpeqb": ("660f74c1", f"simdCompare (SimdCompare.pcmpeq Size.b8 {packed})"),
+        "pcmpgtb": ("660f64c1", f"simdCompare (SimdCompare.pcmpgt Size.b8 {packed})"),
+        "psrlw": (
+            "660f71d004",
+            "simdInt (SimdInt.shiftImm ShiftOp.shr Size16Up.b16 (Shifted.legacy (0 # 5)) (4 # 8))",
+        ),
+        "pshufb": ("660f3800c1", f"simdShuffle (SimdShuffle.pshufb {packed})"),
+    }
+    for name, opcode in (
+        ("pand", "db"),
+        ("por", "eb"),
+        ("pxor", "ef"),
+        ("pandn", "df"),
+        ("paddb", "fc"),
+        ("psubb", "f8"),
+    ):
+        op, width = (name[:-1], 8) if name.endswith("b") else (name, 64)
+        forms[name] = (
+            "660f" + opcode + "c1",
+            f"simdInt (SimdInt.binary PackedOp.{op} Size.b{width} {packed})",
+        )
+    items = [
+        _TranslatedInsn(
+            "x_" + name,
+            "Instr." + expr,
+            bytes.fromhex(raw),
+            "ssse3" if name == "pshufb" else "sse2",
+            name,
+        )
+        for name, (raw, expr) in forms.items()
+    ]
+    source, names, _, _ = _build_antt_source(items, False, inline=True)
+    return source, names

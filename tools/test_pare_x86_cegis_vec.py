@@ -1220,5 +1220,76 @@ exit:
         self.assertEqual(real_cmd[0], sys.executable)
 
 
+class TestInlineProofs(unittest.TestCase):
+    def test_short_groups(self):
+        from pare_x86_cegis_vec.shortstr import Body, features, Unsupported
+
+        predicates = [
+            BytePredicate.from_bytes([0]),
+            BytePredicate.from_bytes([34, 255]),
+            BytePredicate.from_bytes([34]).complement(),
+            BytePredicate.from_bytes([0, 1]).complement(),
+            BytePredicate.from_bytes(list(range(128))),
+            BytePredicate.from_bytes(list(range(128, 256))),
+        ]
+        for kind in ("scan_until", "count_match"):
+            specs = [LoopSpec(kind, predicate=p) for p in predicates]
+            specs.extend(LoopSpec(kind, param_kind=k) for k in ("eq_byte", "ne_byte"))
+            for spec in specs:
+                body = Body("probe.", {}, spec, "%x" if spec.param_kind else None, features(""))
+                body.swar("%src")
+                self.assertNotIn("<16 x", "".join(body.lines))
+                body.vector("%src")
+                self.assertFalse(body.ssse3)
+                self.assertTrue(all(p["bitwuzla"] == p["z3"] == "unsat" for p in body.proofs))
+        for k in (1, 2, 3, 4):
+            p = BytePredicate.from_callable(lambda b: b // 48 < k and b % 48 < 5)
+            body = Body("probe.", {}, LoopSpec("scan_until", p), None, features(""))
+            body.vector("%src")
+            self.assertFalse(body.ssse3)
+        for end in (128, 256):
+            p = BytePredicate.from_callable(lambda b: b < end and b % 5 == 0)
+            for flags in ("", "+avx2,-ssse3", "+ssse3,-sse2"):
+                body = Body("probe.", {}, LoopSpec("scan_until", p), None, features(flags))
+                with self.assertRaises(Unsupported):
+                    body.vector("%src")
+            body = Body("probe.", {}, LoopSpec("scan_until", p), None, features("+ssse3"))
+            body.vector("%src")
+            self.assertIn("llvm.x86.ssse3.pshuf.b.128", body.decls)
+
+    def test_mutated_inline_operations_are_rejected(self):
+        from pare_x86_cegis_vec import shortstr as short
+        from pare_x86_loopsynth.proof import Reject
+
+        spec = LoopSpec("scan_until", BytePredicate.from_bytes([17]))
+        with patch.object(short, "H", short.H >> 8), self.assertRaises(Reject):
+            short.Body("m.", {}, spec, None, {"sse2"}).swar("%p")
+        with patch.object(cegis_synth, "_circular_runs", return_value=[(18, 1)]), self.assertRaises(
+            Reject
+        ):
+            short.Body("m.", {}, spec, None, {"sse2"}).vector("%p")
+        lut = LoopSpec("scan_until", BytePredicate.from_callable(lambda b: b % 7 == 0))
+        correct = short.Body.lut
+
+        def swapped(self, table, index):
+            return correct(self, list(reversed(table)), index)
+
+        with patch.object(short.Body, "lut", swapped), self.assertRaises(Reject):
+            short.Body("m.", {}, lut, None, {"sse2", "ssse3"}).vector("%p")
+
+    def test_swar_borrow_is_not_a_population_mask(self):
+        import z3 as z
+        from pare_x86_cegis_vec.shortstr import ONES, H, ctpop
+        from pare_x86_loopsynth.proof import dual
+
+        x = z.BitVec("word", 64)
+        bad = (x - ONES) & ~x & H
+        ref = sum(z.If(z.Extract(i + 7, i, x) == 0, z.BitVecVal(1, 64), 0) for i in range(0, 64, 8))
+        s = z.Solver()
+        s.add(ctpop(bad) != ref)
+        result = dual("(set-logic QF_BV)\n" + s.sexpr(), False)
+        self.assertEqual((result["bitwuzla"], result["z3"]), ("sat", "sat"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

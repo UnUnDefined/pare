@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
 
 import bitwuzla as bz
 import z3 as z
@@ -39,6 +40,42 @@ def require(test, why="unsupported shape"):
 
 @lru_cache(512)
 def dual(query, fixed):
+    """A native solver crash must not terminate rustc or authorize a rewrite."""
+    result = worker("query", [query, fixed])
+    require(result["smt2_sha256"] == digest(query.encode()), "worker query mismatch")
+    return result
+
+
+def worker(kind, payload):
+    run = subprocess.run(
+        [sys.executable, "-B", "-c",
+         "import sys,resource; resource.setrlimit(resource.RLIMIT_CORE,(0,0)); "
+         "sys.path.insert(0,sys.argv[1]); from pare_x86_loopsynth.proof import worker_main; worker_main()",
+         str(Path(__file__).resolve().parents[1])],
+        input=json.dumps([kind, payload]), capture_output=True, text=True, timeout=900 if kind=="machine" else 30,
+    )
+    if run.returncode:
+        raise ValueError(f"LoopSynth {kind} worker exited {run.returncode}: {run.stderr[-1500:]}")
+    return json.loads(run.stdout)
+
+
+def worker_main():
+    kind, payload = json.load(sys.stdin)
+    if kind == "query":
+        print(json.dumps(solve(*payload)))
+        return
+    require(kind == "machine")
+    data, expected = payload
+    spec = AsciiPredicate(**data) if isinstance(data, dict) else data
+    k = synth(spec)
+    require(digest(k.code_bytes) == expected)
+    for result in check_machine(k, spec):
+        require(result.verified and result.bitwuzla_status == result.z3_status == "unsat",
+                f"machine verification failed: {result}")
+    print(json.dumps(expected))
+
+
+def solve(query, fixed):
     """Both solvers consume the same closed QF_BV counterexample query."""
     solver = z.SolverFor("QF_BV")
     solver.set(timeout=3000)
@@ -340,13 +377,8 @@ def certify(spec):
                 raise ValueError("invalid LoopSynth proof cache")
         else:
             replay_antt(k, proof, root)
-            for result in check_machine(k, spec):
-                if (
-                    not result.verified
-                    or result.bitwuzla_status != "unsat"
-                    or result.z3_status != "unsat"
-                ):
-                    raise ValueError(f"machine verification failed: {result}")
+            actual = worker("machine", [info["predicate"] or spec, k.code_sha256])
+            require(actual == k.code_sha256, "machine worker digest mismatch")
             with tempfile.NamedTemporaryFile(dir=root, delete=False) as tmp:
                 tmp.write(expected)
             os.replace(tmp.name, path)

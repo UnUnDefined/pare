@@ -173,7 +173,7 @@ def truth(expr, byte, width):
     return vals, prove(expr != ir.table(byte, vals, width), "IR lane vs full 256-entry table")
 
 
-def plan(blocks, path, defs, tables, params, enabled, seq):
+def plan(blocks, path, defs, tables, params, enabled, seq, sig=""):
     h, latch = path[0], path[-1]
     chunks = [split(blocks[l]) for l in path]
     ops = [op for body, _ in chunks for op in body]
@@ -327,148 +327,30 @@ def plan(blocks, path, defs, tables, params, enabled, seq):
             spec = LoopSpec(
                 kind, predicate=BytePredicate.from_bytes([i for i, v in enumerate(vals) if v])
             )
-    require(
+    from .shortstr import Groups
+
+    leaf = (
         "avx2" in enabled
         and (kind != "count_match" or "popcnt" in enabled)
-        and (kind != "scan_until" or "bmi1" in enabled),
-        "CPU features",
+        and (kind != "scan_until" or "bmi1" in enabled)
     )
-    edit.k = kernel(spec, enabled)
+    edit.k = kernel(spec, enabled) if leaf else None
     scan = kind in ("scan_until", "scan_and_copy")
-    edit.proofs.extend([induction(ty == "ptr"), schedule(bool(dst), scan)])
-    if dst:
-        edit.proofs.append(disjoint())
-    edit.meta = dict(
-        kind=kind,
-        threshold=64 if dst else 32,
-        group=32,
-        combined_exit=len(path) == 1 and scan,
-        loop_blocks=path,
+    edit.proofs.append(induction(ty == "ptr"))
+    if leaf:
+        edit.proofs.append(schedule(bool(dst), scan))
+    edit.meta = dict(kind=kind, combined_exit=len(path) == 1 and scan, loop_blocks=path)
+    groups = Groups(edit, spec, enabled, arg, phi, acc)
+    edit.meta["group"] = max(groups.paths)
+    groups.apply(
+        n, start if ty == "i64" else "0", src, dst, local, br[3] if br[2] == h else br[2], sig
     )
-    size = edit.emit(f"freeze i64 {n}")
-    if ty == "i64" and start != "0":
-        init = edit.emit(f"freeze i64 {start}")
-        edit.check(f"icmp ult i64 {init}, {size}")
-        size = edit.emit(f"sub i64 {size}, {init}")
-    edit.check(f"icmp uge i64 {size}, {edit.meta['threshold']}")
-    edit.check(f"icmp sge i64 {size}, 0")
-    emit_groups(edit, src, dst, size, scan, arg, phi, acc, local, br)
     return edit
 
 
-def emit_groups(e, src, dst, n, scan, arg, phi, acc, local, br):
-    def base(address):
-        root, index = address
-        if index != "0":
-            root = e.emit(f"getelementptr i8, ptr {root}, i64 {index}")
-        return e.emit(f"freeze ptr {root}")
-
-    source = base(src)
-    a = e.emit(f"ptrtoint ptr {source} to i64")
-    if dst:
-        dest = base(dst)
-        b = e.emit(f"ptrtoint ptr {dest} to i64")
-        same = e.emit(f"icmp eq i64 {a}, {b}")
-        ab = e.emit(f"sub i64 {a}, {b}")
-        ba = e.emit(f"sub i64 {b}, {a}")
-        left = e.emit(f"icmp uge i64 {ab}, {n}")
-        right = e.emit(f"icmp uge i64 {ba}, {n}")
-        apart = e.emit(f"and i1 {left}, {right}")
-        e.check(f"or i1 {same}, {apart}")
-    if scan:
-        # Do not speculate into an unreadable page beyond an early stop.
-        offset = e.emit(f"and i64 {a}, 4095")
-        e.check(f"icmp ule i64 {offset}, 4064")
-    limit = e.emit(f"sub i64 {n}, 32")
-    at = "%" + e.prefix + "at"
-    nxt = "%" + e.prefix + "next"
-    total = "%" + e.prefix + "total"
-    updated = "%" + e.prefix + "updated"
-    join = e.prefix + "resume"
-    e.after.append(f"  {at} = phi i64 [ 0, %{e.guard} ], [ {nxt}, %{e.fast} ]\n")
-    if acc:
-        e.after.append(
-            f"  {total} = phi i64 [ {phi[acc][1]}, %{e.guard} ], [ {updated}, %{e.fast} ]\n"
-        )
-
-    def fast(op):
-        return e.emit(op, True)
-
-    p = fast(f"getelementptr i8, ptr {source}, i64 {at}")
-    args = [f"ptr {p}", "i64 32"]
-    if dst:
-        d = fast(f"getelementptr i8, ptr {dest}, i64 {at}")
-        args.insert(0, f"ptr {d}")
-    if arg:
-        args.append(f"i8 zeroext {arg}")
-    ret = "void" if dst and not scan else "i64"
-    types = ", ".join(
-        "ptr captures(none)" if x.startswith("ptr") else x.rsplit(" ", 1)[0] for x in args
-    )
-    effects = "readwrite" if dst else "read"
-    e.decl = f"declare hidden {ret} @{e.k.symbol}({types}) nounwind nofree nosync willreturn memory(argmem: {effects})"
-    call = f"call {ret} @{e.k.symbol}(" + ", ".join(args) + ")"
-    if ret == "void":
-        e.after.append(f"  {call}\n")
-    else:
-        answer = fast(call)
-    if acc:
-        e.after.append(f"  {updated} = add i64 {total}, {answer}\n")
-    e.after.append(f"  {nxt} = add i64 {at}, 32\n")
-    again = fast(f"icmp ule i64 {nxt}, {limit}")
-    off = nxt
-    if scan:
-        full = fast(f"icmp eq i64 {answer}, 32")
-        more = fast(f"and i1 {again}, {full}")
-        end = fast(f"add i64 {offset}, {nxt}")
-        page = fast(f"and i64 {end}, 4095")
-        safe = fast(f"icmp ule i64 {page}, 4064")
-        again = fast(f"and i1 {more}, {safe}")
-        hit = fast(f"add i64 {at}, {answer}")
-        finished = fast(f"icmp eq i64 {hit}, {n}")
-        prev = fast(f"sub i64 {n}, 1")
-        off = fast(f"select i1 {finished}, i64 {prev}, i64 {hit}")
-        if dst:
-            # Never replay a completed store. Always reserve a scalar byte.
-            room = fast(f"icmp ult i64 {nxt}, {limit}")
-            again = fast(f"and i1 {again}, {room}")
-    else:
-        finished = fast(f"icmp eq i64 {nxt}, {n}")
-    extra = {}
-    for v, (ty, init, _, _) in phi.items():
-        if v == acc:
-            extra[v] = updated
-        else:
-            extra[v] = fast(
-                f"getelementptr i8, ptr {init}, i64 {off}"
-                if ty == "ptr"
-                else f"add i64 {init}, {off}"
-            )
-    if scan:
-        e.dest = e.h
-        e.header(extra)
-    else:
-        # A full final group has no scalar epilogue. Only the verified
-        # count recurrence may escape. Redirect its uses through one PHI.
-        exit = br[3] if br[2] == e.h else br[2]
-        results = {phi[acc][2]: ("i64", updated)} if acc else {}
-        e.merge(exit, results, local)
-        merge = e.dest
-        e.header(extra)
-        e.changes[e.h] = re.sub(
-            rf"label %{re.escape(exit)}(?![-\w$.])", "label %" + merge, e.changes[e.h]
-        )
-        e.changes[merge] = e.changes[merge].replace(f", %{e.fast} ]", f", %{join} ]")
-    e.changes[e.h] = e.changes[e.h].replace(f", %{e.fast} ]", f", %{join} ]")
-    e.changes[join] = (
-        f"  br label %{e.h}\n" if scan else f"  br i1 {finished}, label %{merge}, label %{e.h}\n"
-    )
-    e.dest = join
-    e.apply()
-    e.blocks[e.fast] = "".join(e.after) + f"  br i1 {again}, label %{e.fast}, label %{join}\n"
-
-
 def rewrite(text):
+    from . import shortstr
+
     sites, kernels, decls, rejected = [], {}, {}, Counter()
     if (
         'target triple = "x86_64-unknown-linux-gnu"' not in text
@@ -493,10 +375,14 @@ def rewrite(text):
         else set()
     )
 
+    helpers = []
+    reserved = set(re.findall(r"@__short_long\.([-a-zA-Z$._0-9]+)\(", text))
+
     def function(match):
         sig, fn, group, body = match.groups()
         if (
-            "load i8," not in body
+            fn in reserved
+            or "load i8," not in body
             or " = phi " not in body
             or "blockaddress(" in body
             or re.search(r"\bcv\.\d+\.|\bls\.\d+\.", body)
@@ -504,14 +390,9 @@ def rewrite(text):
         ):
             return match[0]
         features = re.findall(r'"target-features"="([^"]*)"', attrs.get(group, ""))
-        if len(features) != 1:
+        if len(features) > 1:
             return match[0]
-        flags = features[0].split(",")
-        enabled = {f[1:] for f in flags if f.startswith("+") and "-" + f[1:] not in flags}
-        if "bmi" in enabled:
-            enabled.add("bmi1")
-        if "avx2" not in enabled or "-avx" in flags:
-            return match[0]
+        enabled = shortstr.features(features[0] if features else "")
         params = set(
             re.findall(rf"(?:\(|, )i8 (?:[a-z]+ )*noundef (?:[a-z]+ )*({ir.V})(?=[,)])", sig)
         )
@@ -567,20 +448,28 @@ def rewrite(text):
                         ),
                         "vectorized predecessor",
                     )
-                    e = plan(blocks, path, defs, tables, params, enabled, len(sites))
+                    e = plan(blocks, path, defs, tables, params, enabled, len(sites), sig)
                 except Reject as exc:
                     rejected[str(exc)] += 1
                     continue
                 consumed.update(path)
-                kernels[e.k.symbol] = e.k
-                decls[e.k.symbol] = e.decl
+                if e.k:
+                    kernels[e.k.symbol] = e.k
+                    decls[e.k.symbol] = e.decl
+                decls.update(e.intrinsics)
+                if hasattr(e, "helper"):
+                    helpers.append(e.helper)
                 sites.append(
                     dict(
                         function=fn,
                         header=h,
                         preheader=e.pre,
-                        symbol=e.k.symbol,
-                        features=list(e.k.required_features),
+                        symbol=e.k.symbol if e.k else None,
+                        features=(
+                            list(e.k.required_features)
+                            if e.k
+                            else e.meta.get("inline_features", [])
+                        ),
                         proofs=e.proofs,
                         **e.meta,
                     )
@@ -592,7 +481,8 @@ def rewrite(text):
 
     result = ir.FUNCTION.sub(function, text)
     if sites:
+        result += "\n" + "\n".join(helpers) + "\n"
         # New constant uses invalidate module-level use-list permutations.
         result = re.sub(r"^uselistorder(?:_bb)? .*\n", "", result, flags=re.M)
-        result += "\n" + "\n".join(decls.values()) + "\n"
+        result += "\n" + shortstr.declarations(result, decls) + "\n"
     return result, sites, kernels, rejected

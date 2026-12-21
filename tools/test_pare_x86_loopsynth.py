@@ -520,17 +520,19 @@ class TestAnTTCertificationUiCAAndNativeExecution(unittest.TestCase):
 
 
 class TestIRTranslation(unittest.TestCase):
-    def ir(self, body, constants=""):
+    def ir(self, body, constants="", *, raw=False):
         from pare_x86_loopsynth.ir_tv import rewrite
 
-        return rewrite(
+        text = (
             'target triple = "x86_64-unknown-linux-gnu"\n'
             + constants
             + body
             + '\nattributes #0 = { "target-features"="+adx,+bmi2,+avx2,+bmi" }\n'
         )
 
-    def scan(self, predicate, constants=""):
+        return text if raw else rewrite(text)
+
+    def scan(self, predicate, constants="", *, raw=False):
         return self.ir(
             """define i64 @probe(ptr %p, i64 %n) #0 {
 entry:
@@ -553,7 +555,48 @@ end:
   ret i64 %ret
 }""",
             constants,
+            raw=raw,
         )
+
+    def test_inline_guard_and_switch(self):
+        from pare_x86_loopsynth.ir_tv import rewrite
+
+        text, sites, _, _ = self.scan("  %yes = icmp ne i8 %b, 34")
+        self.assertEqual(sites[0]["inline_widths"], [8, 16])
+        self.assertEqual(sites[0]["threshold"], 8)
+        guard = text.split("ls.0.entry:", 1)[1].split("ls.0.setup:", 1)[0]
+        self.assertIn("icmp ult i64", guard)
+        self.assertNotIn("ptrtoint", guard)
+        self.assertNotIn("call ", guard)
+        self.assertEqual(rewrite(text)[1], [])
+        # No AVX, no BMI and no target-features string are required for
+        # word operations and simple SSE2 byte compares.
+        src = self.scan("  %yes = icmp ne i8 %b, 34", raw=True)
+        src = src.replace('"target-features"="+adx,+bmi2,+avx2,+bmi"', "nounwind")
+        src = src.replace(
+            "  %yes = icmp ne i8 %b, 34\n  br i1 %yes, label %step, label %end",
+            "  switch i8 %b, label %step [\n    i8 34, label %end\n    i8 10, label %end\n  ]",
+        )
+        out, sites, kernels, _ = rewrite(src)
+        self.assertEqual(sites[0]["inline_widths"], [8, 16])
+        self.assertFalse(kernels)
+        self.assertNotIn("@__pare_ls_", out)
+        self.assertIn("llvm.cttz.i64", out)
+        self.assertIn("pmovmskb.128", out)
+        self.assertFalse(rewrite(src.replace("i8 10, label %end", "i8 10, label %other"))[1])
+
+    def test_query_worker_failure_is_not_a_verdict(self):
+        from unittest.mock import patch
+        from pare_x86_loopsynth import proof
+        import subprocess
+
+        query = "(set-logic QF_BV)\n(assert false)\n; isolated failure\n"
+        with patch.object(
+            proof.subprocess, "run", return_value=subprocess.CompletedProcess([], -11, "", "signal")
+        ):
+            with self.assertRaises(ValueError):
+                proof.dual(query, True)
+        self.assertEqual(proof.dual(query, True)["bitwuzla"], "unsat")
 
     def test_constant_tables(self):
         for width, size in ((1, 256), (8, 256), (8, 128)):

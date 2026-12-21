@@ -210,7 +210,7 @@ class Edit:
         self.decl = f"declare hidden {ret} @{self.k.symbol}({params}) nounwind nofree nosync willreturn memory(argmem: {effects})"
         return self.emit(f"call {ret} @{self.k.symbol}(" + ", ".join(args) + ")", True)
 
-    def apply(self):
+    def split_edge(self, entry):
         # Split only a unique ordinary branch edge. The old preheader may
         # still branch elsewhere, e.g. to a zero-length or short epilogue.
         lines = self.blocks[self.pre].splitlines(True)
@@ -219,8 +219,11 @@ class Edit:
         require(
             clean(lines[j]).startswith("br ") and len(re.findall(edge, lines[j])) == 1
         )
-        lines[j] = re.sub(edge, "label %" + self.guard, lines[j])
+        lines[j] = re.sub(edge, "label %" + entry, lines[j])
         self.blocks[self.pre] = "".join(lines)
+
+    def apply(self):
+        self.split_edge(self.guard)
         ok = self.guards[0]
         for cond in self.guards[1:]:
             ok = self.emit(f"and i1 {ok}, {cond}")
@@ -554,8 +557,26 @@ def predicate(expr, byte, mode):
     return spec, proof
 
 
-def scan(blocks, h, latch, defs, seq, tables):
-    ops, br = parse_block(blocks[h])
+def scan(blocks, h, latch, defs, seq, tables, enabled, sig=""):
+    # rustc canonicalizes small unions of byte equalities into a switch.
+    # Only the two-successor form is an ASCII scan. Keep the header intact
+    # for scalar replay and consume *every* case in the SMT predicate.
+    cases = None
+    if "switch i8" in blocks[h]:
+        if __package__.startswith("tools."):
+            from ..pare_x86_cegis_vec.ir_rewrite import split, SWITCH, CASE
+        else:
+            from pare_x86_cegis_vec.ir_rewrite import split, SWITCH, CASE
+        ops, term = split(blocks[h])
+        match = SWITCH.fullmatch(term[0])
+        require(latch != h and match and term[-1] == "]")
+        items = [CASE.fullmatch(row) for row in term[1:-1]]
+        require(items and all(items))
+        require(all(item[2] == items[0][2] for item in items))
+        br = (match[1], items[0][2], match[2])
+        cases = [int(item[1]) for item in items]
+    else:
+        ops, br = parse_block(blocks[h])
     local = {v for v, _ in ops}
     phi, pre = phis(ops, latch)
     header_ops = list(ops)
@@ -650,7 +671,11 @@ def scan(blocks, h, latch, defs, seq, tables):
         else:
             env[name] = lift(rhs, env)
     require(read)
-    more = value(env, br[0], 1)
+    if cases:
+        tested = value(env,br[0],8)
+        more = bit(z.Or(*(tested==v for v in cases)))
+    else:
+        more = value(env, br[0], 1)
     if br[1] != latch:
         more = ~more
     if single:
@@ -664,12 +689,10 @@ def scan(blocks, h, latch, defs, seq, tables):
         require(len(uses) == 1)
         (out,) = uses
         answer = value(env, out, 1)
-        invert = False
         try:
             proof = prove(z.And(more == 0, answer != p), "boolean result")
         except Reject:
             proof = prove(z.And(more == 0, answer == p), "inverted boolean result")
-            invert = True
         e.proofs.append(proof)
         mode = "all_match"
     else:
@@ -677,46 +700,28 @@ def scan(blocks, h, latch, defs, seq, tables):
         mode = "find_first_mismatch"
     spec, proof = predicate(p, byte, mode)
     e.proofs.extend([proof, induction(1, True)])
-    if ty == "i64" and start != "0":
-        e.check(f"icmp ult i64 {start}, {end}")
-        base = e.emit(f"getelementptr i8, ptr {base}, i64 {start}")
-        n = e.emit(f"sub i64 {end}, {start}")
-    # Even for pointer loops without a dereferenceability annotation,
-    # never speculate across a page the scalar loop may not have reached.
-    size = e.emit(f"freeze i64 {n}")
-    a = e.emit(f"ptrtoint ptr {base} to i64")
-    offset = e.emit(f"and i64 {a}, 4095")
-    remaining = e.emit(f"sub i64 4096, {offset}")
-    e.check(f"icmp uge i64 {size}, 32")
-    e.check(f"icmp ule i64 {size}, {remaining}")
-    result = e.call(spec, [f"ptr {base}", f"i64 {size}"])
-    if single:
-        val = e.emit(f"icmp {'eq' if invert else 'ne'} i8 {result}, 0", True)
-        e.merge(exit, {out: ("i1", val)}, local)
-    else:
-        # Replay exactly one scalar iteration. All exit PHIs (pointers,
-        # indices, and the actual stopping byte) then remain untouched.
-        done = e.emit(f"icmp eq i64 {result}, {size}", True)
-        prev = e.emit(f"sub i64 {size}, 1", True)
-        off = e.emit(f"select i1 {done}, i64 {prev}, i64 {result}", True)
-        extra = {}
-        for iv, (kind, init, _, _) in phi.items():
-            op = (
-                f"getelementptr i8, ptr {init}, i64 {off}"
-                if kind == "ptr"
-                else f"add i64 {init}, {off}"
-            )
-            extra[iv] = e.emit(op, True)
-        e.dest = h
-        e.header(extra)
+    short = short_groups()
+    stop = short.BytePredicate.from_callable(lambda x: not spec.eval_byte(x))
+    e.spec = spec
+    e.k = synth(spec) if {"avx2", "bmi1"} <= enabled else None
     e.meta = dict(
-        threshold=32,
-        mode=mode,
-        non_ascii_match=spec.non_ascii_match,
-        lo_lut_hex=e.k.metadata["lo_lut_hex"],
-        hi_lut_hex=e.k.metadata["hi_lut_hex"],
+        mode=mode, non_ascii_match=spec.non_ascii_match, loop_blocks=[h] if single else [h, latch]
     )
+    if e.k:
+        e.meta.update(lo_lut_hex=e.k.metadata["lo_lut_hex"], hi_lut_hex=e.k.metadata["hi_lut_hex"])
+    start = start if ty == "i64" else "0"
+    groups = short.Groups(e, short.LoopSpec("scan_until", predicate=stop), enabled, None, phi, None)
+    groups.apply(n, start, (base, start), None, local, exit, sig)
     return e
+
+
+def short_groups():
+    # Imported lazily because CEGIS also uses the shared LLVM parser here.
+    if __package__.startswith("tools."):
+        from ..pare_x86_cegis_vec import shortstr
+    else:
+        from pare_x86_cegis_vec import shortstr
+    return shortstr
 
 
 def rewrite(text):
@@ -731,17 +736,19 @@ def rewrite(text):
 
     metadata = set(re.findall(r"^!(\d+) = !\{!\d+(?:, !\d+)*\}$", text, re.M))
 
+    helpers = []
+    reserved = set(re.findall(r"@__short_long\.([-a-zA-Z$._0-9]+)\(", text))
+
     def function(match):
         sig, fn, group, body = match.groups()
-        if " = phi " not in body or "ls." in body and re.search(r"\bls\.\d+\.", body):
+        if fn in reserved or " = phi " not in body or re.search(r"\b(?:cv|ls)\.\d+\.", body):
             return match[0]
         features = re.findall(r'"target-features"="([^"]*)"', attrs.get(group, ""))
-        if len(features) != 1 or '"target-features"' in sig:
+        if len(features) > 1 or '"target-features"' in sig:
             return match[0]
-        enabled = {f[1:] for f in features[0].split(",") if f.startswith("+")}
-        enabled -= {f[1:] for f in features[0].split(",") if f.startswith("-")}
+        enabled = short_groups().features(features[0] if features else "")
         allow_adx = {"adx", "bmi2"} <= enabled and "store i64 " in body
-        allow_scan = {"avx2", "bmi"} <= enabled and "load i8," in body
+        allow_scan = "load i8," in body
         if not (allow_adx or allow_scan):
             return match[0]
         body = re.sub(r"^  uselistorder .*\n", "", body, flags=re.M)
@@ -760,14 +767,10 @@ def rewrite(text):
         if not marks or marks[0].start() or "blockaddress(" in body:
             return match[0]
         blocks = {
-            m[1]: body[
-                m.end() : marks[i + 1].start() if i + 1 < len(marks) else len(body)
-            ]
+            m[1]: body[m.end() : marks[i + 1].start() if i + 1 < len(marks) else len(body)]
             for i, m in enumerate(marks)
         }
-        defs = {
-            m[1]: clean(m[2]) for m in re.finditer(rf"^  ({V}) = (.*)$", body, re.M)
-        }
+        defs = {m[1]: clean(m[2]) for m in re.finditer(rf"^  ({V}) = (.*)$", body, re.M)}
         initial = len(sites)
         for h in list(blocks):
             block = blocks[h]
@@ -787,22 +790,31 @@ def rewrite(text):
                 try:
                     if latch is None:
                         e = adx(blocks, h, defs, len(sites), metadata)
+                        e.apply()
                     else:
-                        e = scan(blocks, h, latch, defs, len(sites), tables)
-                    e.apply()
+                        e = scan(blocks, h, latch, defs, len(sites), tables, enabled, sig)
                 except Reject as ex:
                     rejected[str(ex)] += 1
                     continue
-                kernels[e.k.symbol] = e.spec
-                declarations[e.k.symbol] = e.decl
+                if e.k:
+                    kernels[e.k.symbol] = e.spec
+                    declarations[e.k.symbol] = e.decl
+                if latch:
+                    declarations.update(e.intrinsics)
+                if hasattr(e, "helper"):
+                    helpers.append(e.helper)
                 sites.append(
                     dict(
                         function=fn,
                         header=h,
                         preheader=e.pre,
-                        family=e.k.family,
-                        symbol=e.k.symbol,
-                        features=["avx2", "bmi1"] if latch else ["adx", "bmi2"],
+                        family=e.k.family if e.k else "inline_ascii_mask",
+                        symbol=e.k.symbol if e.k else None,
+                        features=(
+                            (["avx2", "bmi1"] if e.k else e.meta.get("inline_features", []))
+                            if latch
+                            else ["adx", "bmi2"]
+                        ),
                         proofs=e.proofs,
                         **e.meta,
                     )
@@ -816,5 +828,8 @@ def rewrite(text):
 
     result = FUNCTION.sub(function, text)
     if sites:
-        result += "\n" + "\n".join(declarations.values()) + "\n"
+        # The added uses of shared constants invalidate module permutations.
+        result = re.sub(r"^uselistorder(?:_bb)? .*\n", "", result, flags=re.M)
+        result += "\n"+"\n".join(helpers)+"\n"
+        result += "\n" + short_groups().declarations(result,declarations) + "\n"
     return result, sites, kernels, rejected
