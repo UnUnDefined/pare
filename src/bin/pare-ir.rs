@@ -1141,6 +1141,14 @@ impl<'a> Loop<'a> {
                     a.offset = idx.offset;
                 }
             }
+            // rustc often hoists the end pointer and spells -1-i as !i.
+            "xor" if i.b == "-1" => {
+                if !a.offset.is_empty() {
+                    return None;
+                }
+                a.step = a.step.checked_neg()?;
+                a.delta = !a.delta;
+            }
             "add" | "sub" => {
                 if let Ok(n) = i.b.parse::<i64>() {
                     a.delta = if i.op == "add" {
@@ -1382,13 +1390,145 @@ impl<'a> Loop<'a> {
                 .checked()
                 .or_else(|| self.prefix())
                 .or_else(|| self.memory_prefix())
+                .or_else(|| self.uppercase(&report.constants))
                 .or_else(|| self.table(tables))
                 .or_else(|| self.fp_map());
         }
         self.scan()
             .or_else(|| self.byte_class(&report.constants))
             .or_else(|| self.reduction())
+            .or_else(|| self.count_class(&report.constants))
             .or_else(|| self.fold())
+    }
+
+    // These are proposals for translation validation. The proof replays
+    // actual loads, stores, recurrences and exit bindings from verified IR.
+    fn uppercase(&self, constants: &HashMap<String, Vec<u8>>) -> Option<Hit> {
+        if self.body.len() != 1 || self.exits.len() != 1 || self.ops("store").count() != 1 {
+            return None;
+        }
+        let store = self.ops("store").next()?;
+        let source = self.ops("load").find(|i| i.a == store.b)?;
+        if store.ty != source.ty
+            || store.ty.name != "i8"
+            || store.ty.lanes != 1
+            || self.access(source)?.addr.step != 1
+            || self.ops("load").any(|i| {
+                i.id != source.id
+                    && !self
+                        .op(i.a, "getelementptr")
+                        .is_some_and(|g| constants.contains_key(g.a))
+            })
+        {
+            return None;
+        }
+        let expr = BytePredicate {
+            lp: self,
+            source,
+            constants,
+        };
+        for b in 0..=255u8 {
+            if expr.value(store.a, b, &mut 128)? as u8 != b.to_ascii_uppercase() {
+                return None;
+            }
+        }
+        Some(Hit::new("lut:ascii_to_upper", 8, r#""in_place":true"#))
+    }
+
+    fn count_class(&self, constants: &HashMap<String, Vec<u8>>) -> Option<Hit> {
+        if self.exits.len() != 1 || self.body.len() > 8 {
+            return None;
+        }
+        let mut carries = self.ops("phi").filter(|p| self.induction(*p).is_none());
+        let acc = carries.next()?;
+        if carries.next().is_some() || acc.ty.name != "i64" || acc.ty.lanes != 1 {
+            return None;
+        }
+        let mut inputs = self.ops("load").filter(|i| {
+            !self
+                .op(i.a, "getelementptr")
+                .is_some_and(|g| constants.contains_key(g.a))
+        });
+        let source = inputs.next()?;
+        if inputs.next().is_some()
+            || source.ty.name != "i8"
+            || source.ty.lanes != 1
+            || self.access(source)?.addr.step != 1
+        {
+            return None;
+        }
+        let expr = BytePredicate {
+            lp: self,
+            source,
+            constants,
+        };
+        let mut set = [false; 256];
+        let update = self.def(acc.a)?;
+        if update.op == "add" {
+            let (term, _) = update.pair().into_iter().find(|(_, x)| *x == acc.id)?;
+            for b in 0..=255u8 {
+                set[b as usize] = match expr.value(term, b, &mut 128)? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+            }
+        } else if update.op == "opaque" {
+            // A switch can branch to a shared increment block. Require a
+            // direct miss edge to the merge and exactly one increment.
+            let switch = self.ops("switch").next()?;
+            let block = &self.blocks[switch.block];
+            let (&miss, cases) = block.succ.split_first()?;
+            let &hit = cases.first()?;
+            // Non-header PHIs are opaque to the recurrence parser.
+            let inc = self
+                .ops("add")
+                .find(|i| i.block == hit && i.a == acc.id && i.b == "1")?;
+            let merge = self.blocks[miss].lines.iter().find_map(|line| {
+                let (id, rhs) = line.split_once(" = phi i64 ")?;
+                (id == update.id).then_some(rhs)
+            })?;
+            let incoming: Vec<_> = merge.split('[').skip(1).map(word).collect();
+            if miss != update.block
+                || hit == miss
+                || incoming.len() != 2
+                || !incoming.contains(&inc.id)
+                || !incoming.contains(&acc.id)
+                || switch.a != source.id
+                || !cases.iter().all(|&b| b == hit)
+                || self.blocks[hit].succ != [miss]
+            {
+                return None;
+            }
+            for k in block.byte_cases() {
+                set[k.parse::<i16>().ok()? as u8 as usize] = true;
+            }
+        } else {
+            return None;
+        }
+        let count = set.iter().filter(|&&v| v).count();
+        if !(1..256).contains(&count) {
+            return None;
+        }
+        if count == 1 {
+            let key = set.iter().position(|&v| v)?.to_string();
+            return Some(
+                Hit::new("bytes:count_byte", 8, format!(r#""key":"{key}""#)).scalar(&key, "i8"),
+            );
+        }
+        let lut = rewrite::class_lut(&set);
+        if lut.len() != 32 {
+            return None;
+        }
+        let mut hex = String::with_capacity(64);
+        for v in lut {
+            write!(hex, "{v:02x}").unwrap();
+        }
+        Some(Hit::new(
+            "bytes:count_nibble_lut",
+            8,
+            format!(r#""early_exit":false,"bytes_per_iteration":1,"lut_hex":"{hex}""#),
+        ))
     }
 
     // LLVM sometimes keeps the carry in memory instead of a PHI, e.g.

@@ -9,10 +9,10 @@ import unittest
 from unittest.mock import patch
 
 from tools import pare_loop_tv as tv
-from tools.pare_tv import byte_class, egraph
+from tools.pare_tv import byte_class, egraph, transforms
 from tools.pare_tv.byte_class import CLASS, NIBBLE
 from tools.pare_tv.llvm import Function, Reject, module
-from tools.pare_tv.prove import ASCII, CHECKED, COUNT, DELIM, HAM, MAX, REV, SCAN, SEEDED, SUM, Validator
+from tools.pare_tv.prove import ASCII, CHECKED, COUNT, COUNT_LUT, DELIM, HAM, MAX, REV, SCAN, SEEDED, SUM, Validator
 
 
 def compile_ir(src, unroll=1):
@@ -791,7 +791,7 @@ def table_search(values, guard=""):
 
 def class_members(site):
     lut = bytes.fromhex(site["args"][-1].removeprefix("const_bytes:"))
-    assert len(lut) == (32 if site["cert"] == NIBBLE else 64)
+    assert len(lut) == (32 if site["cert"] in (NIBBLE, COUNT_LUT) else 64)
     return [b for b in range(256) if any(lut[j+(b & 15)] & lut[j+16+(b >> 4)]
                                          for j in range(0, len(lut), 32))]
 
@@ -1328,7 +1328,7 @@ def canonical_sources():
     for label, expr, key in (
         ("ascii", "b>=128", ASCII),
         ("delimiter", "b==d", DELIM+"1"),
-        ("two", "matches!(b,10|13)", NIBBLE),
+        ("two", "matches!(b,10|13)", DELIM+"2"),
         ("three", "matches!(b,34|60|62)", DELIM+"3"),
         ("four", "matches!(b,9|10|13|32)", DELIM+"4"),
         ("controls", "b<32 || b==127", NIBBLE),
@@ -1349,7 +1349,7 @@ def canonical_sources():
         "if a>=n||b>=n-a{return p}let mut q=p.add(a).add(b);let e=p.add(n);"
         "*l=e.offset_from_unsigned(q);while q!=e{if *q>=128{break}q=q.add(1);}q}")
     yield "cursor_controls", NIBBLE, CURSOR.replace("==32", "<32")
-    yield "cursor_delimiters", NIBBLE, CURSOR.replace("*a.add(i)==32", "matches!(*a.add(i),13|10)")
+    yield "cursor_delimiters", DELIM+"2", CURSOR.replace("*a.add(i)==32", "matches!(*a.add(i),13|10)")
     yield "count", COUNT, rust(
         "(mut p:*const u8,mut n:usize,d:u8)->usize{let mut c=0;while n!=0{"
         "c+=(*p==d) as usize;p=p.add(1);n-=1;}c}")
@@ -1388,6 +1388,291 @@ for label, cert, source in canonical_traps():
     setattr(CanonicalTests, "test_trap_" + label, trap_test(cert, source))
 for label, cert, source in canonical_sources():
     setattr(CanonicalTests, "test_rewrite_" + label, rewrite_test(source, cert))
+
+
+def count_source(expr, seed=False):
+    args = ",mut c:usize" if seed else ""
+    init = "" if seed else "let mut c=0usize;"
+    return rust(f"(s:&[u8]{args})->usize{{{init}for &b in s{{if {expr}{{c+=1}}}}c}}")
+
+
+UPPERCASE = rust("(p:*mut u8,n:usize){for i in 0..n{let b=*p.add(i);"
+                 "*p.add(i)=if (97..=122).contains(&b){b-32}else{b};}}")
+
+
+def dna_source(mutate=False):
+    table = list(range(256))
+    for b, c in zip(b"ACGTUMRWSYKVHDBN", b"TGCAAKYWSRMBDHVN", strict=True):
+        table[b] = table[b+32] = c
+    if mutate:
+        table[255] ^= 1
+    return rust(f"(a:*const u8,d:*mut u8,n:usize){{static T:[u8;256]={table};"
+                "for i in 0..n{*d.add(i)=T[*a.add(n-1-i) as usize]}}")
+
+
+def wave8_sources():
+    yield "constant_pair", DELIM+"2", search("matches!(b,10|13)", 0)
+    yield "dynamic_pair", DELIM+"2", search("b==d0 || b==d1", 2)
+    yield "count_digits", COUNT_LUT, count_source("b.is_ascii_digit()")
+    yield "count_switch", COUNT_LUT, count_source("b==10 || b==13", True)
+    yield "count_dense", COUNT_LUT, count_source("b!=0")
+    yield "count_class", COUNT_LUT, count_source("(b&7)<3")
+    yield "count_single", COUNT, count_source("b==31")
+    yield "upper_range", transforms.UPPER, UPPERCASE
+    yield "upper_slice", transforms.UPPER, rust("(s:&mut[u8]){for b in s{*b=b.to_ascii_uppercase()}}")
+    yield "dna", transforms.DNA, dna_source()
+    yield "iupac", REV, lut()
+
+
+def wave8_traps():
+    count = count_source("b.is_ascii_digit()")
+    yield "count_weight", COUNT_LUT, count.replace("c+=1", "c+=2")
+    yield "count_narrow", COUNT_LUT, count.replace("usize", "u8")
+    yield "count_store", COUNT_LUT, count.replace("s:&[u8]", "s:&[u8],p:*mut u8").replace(
+        "c+=1", "c+=1;*p=b")
+    yield "count_dynamic", COUNT_LUT, count.replace("s:&[u8]", "s:&[u8],v:u8").replace(
+        "b.is_ascii_digit()", "b>v")
+    yield "count_switch_weight", COUNT_LUT, count_source("b==10 || b==13").replace("c+=1", "c+=2")
+    yield "count_early", COUNT_LUT, count.replace("c+=1", "c+=1; if b==50{break}")
+    yield "count_stateful", COUNT_LUT, count.replace("c+=1", "c+=1; if c>19{return c}")
+    yield "upper_last", transforms.UPPER, UPPERCASE.replace("..=122", "..122")
+    yield "upper_lower", transforms.UPPER, UPPERCASE.replace("97..=122", "65..=90").replace("b-32", "b+32")
+    yield "upper_shifted", transforms.UPPER, UPPERCASE.replace("*p.add(i)=", "*p.add(i+1)=")
+    yield "upper_copy", transforms.UPPER, UPPERCASE.replace("n:usize", "d:*mut u8,n:usize").replace(
+        "*p.add(i)=", "*d.add(i)=")
+    yield "dna_table", transforms.DNA, dna_source(True)
+    yield "dna_forward", transforms.DNA, dna_source().replace("n-1-i", "i")
+    yield "dna_case", transforms.DNA, lut()
+    yield "iupac_case", REV, dna_source()
+    yield "iupac_in_place", REV, lut().replace("a:*const u8,d:*mut u8", "a:*mut u8").replace(
+        "*d.add(i)", "*a.add(i)")
+    yield "pair_three", DELIM+"2", search("b==d0 || b==d1 || b==d2", 3)
+    yield "pair_wrong_byte", DELIM+"2", search("b==d0 || b.wrapping_add(1)==d1", 2)
+
+
+def compiled_wave8(label, key, src):
+    def test(self):
+        raw = compile_ir(src)
+        scanner = tv.CATALOG.parents[1] / "target/release/pare-ir"
+        hints = json.loads(subprocess.check_output([scanner, "/dev/stdin", "--json"],
+                                                   input=raw))["findings"]
+        self.assertEqual([h["recommended_cert"] for h in hints], [key])
+        with patch.dict("os.environ", PARE_TV_SOLVER="both"):
+            sites, diag = tv.validate_candidates(raw, hints, emit_plan=True)
+        self.assertEqual(len(sites), 1, diag)
+        site, = sites
+        self.assertEqual(site["cert"], key)
+        self.assertEqual(site["tv_proof"]["status"], "proved_unsat")
+        self.assertEqual(site["tv_proof"]["solver"], "both")
+        if key in transforms.REVERSE:
+            self.assertEqual(site["disjoint_pairs"],
+                             [dict(a_ptr="%d", b_ptr="%a", len="%n", elem_bytes=1)])
+            order = ["%d", "%a"] if key == transforms.DNA else ["%a", "%d"]
+            self.assertEqual(site["args"], order + ["%n"])
+        if key == COUNT_LUT:
+            self.assertRegex(site["args"][2], r"^const_bytes:[\da-f]{64}$")
+            self.assertEqual(class_members(site), {
+                "count_switch": [10, 13], "count_digits": list(range(48, 58)),
+                "count_dense": list(range(1, 256)),
+                "count_class": [i for i in range(256) if i & 7 < 3],
+            }[label])
+            self.assertEqual("post_add" in site, label == "count_switch")
+        if label == "constant_pair":
+            self.assertEqual(set(site["args"][2:]), {"const:i8:10", "const:i8:13"})
+        verify_rewrite(raw, sites)
+    return test
+
+
+def composed_count():
+    def lane(label, key, ptr, acc, root, step):
+        return f"""
+  %b{key} = load i8, ptr %{ptr}
+  switch i8 %b{key}, label %merge{key} [ i8 23, label %hit{key} i8 47, label %hit{key} ]
+hit{key}:
+  %inc{key} = add i64 %{acc}, 1
+  br label %merge{key}
+merge{key}:
+  %acc{key} = phi i64 [ %inc{key}, %hit{key} ], [ %{acc}, %{label} ]
+  %p{key} = getelementptr i8, ptr %{root}, i64 {step}"""
+
+    return f"""
+target triple = "x86_64-unknown-linux-gnu"
+define i64 @probe(ptr %p, i64 %n) {{
+start:
+  %end = getelementptr i8, ptr %p, i64 %n
+  %byte = load i8, ptr %p
+  %x = icmp eq i8 %byte, 23
+  %y = icmp eq i8 %byte, 47
+  %test = or i1 %x, %y
+  %seed = zext i1 %test to i64
+  %startptr = getelementptr i8, ptr %p, i64 1
+  %left = sub i64 %n, 1
+  %rem = and i64 %left, 1
+  %zero = icmp eq i64 %rem, 0
+  br i1 %zero, label %join, label %prefix
+prefix:
+  %q = phi ptr [ %startptr, %start ], [ %p0, %merge0 ]
+  %init = phi i64 [ %seed, %start ], [ %acc0, %merge0 ]
+  %i = phi i64 [ 0, %start ], [ %next, %merge0 ]{lane("prefix", 0, "q", "init", "q", 1)}
+  %next = add i64 %i, 1
+  %stop = icmp eq i64 %next, %rem
+  br i1 %stop, label %join, label %prefix
+join:
+  %cursor = phi ptr [ %startptr, %start ], [ %p0, %merge0 ]
+  %count = phi i64 [ %seed, %start ], [ %acc0, %merge0 ]
+  br label %body
+body:
+  %src = phi ptr [ %cursor, %join ], [ %p2, %merge2 ]
+  %c = phi i64 [ %count, %join ], [ %acc2, %merge2 ]{lane("body", 1, "src", "c", "src", 1)}
+{lane("merge1", 2, "p1", "acc1", "src", 2)}
+  %done = icmp eq ptr %p2, %end
+  br i1 %done, label %exit, label %body
+exit:
+  ret i64 %acc2
+}}
+""".encode()
+
+
+class Wave8TranslationTests(unittest.TestCase):
+    def test_composed_switches(self):
+        raw = composed_count()
+        with module(raw) as m:
+            site = Validator(Function(m, "probe"), "prefix", COUNT_LUT).run()
+        self.assertEqual(class_members(site), [23, 47])
+        self.assertEqual(site["header"], "body")
+        verify_rewrite(raw, [site])
+
+    def test_trap_prefix_composition(self):
+        for old, new in [
+            (b"i8 %byte, 47", b"i8 %byte, 46"),
+            (b"i8 47, label %hit2", b"i8 48, label %hit2"),
+            (b"add i64 %acc1, 1", b"add i64 %acc1, 2"),
+            (b"%src, i64 2", b"%src, i64 3"),
+            (b"and i64 %left, 1", b"and i64 %left, 3"),
+            (b"%zero, label %join", b"%x, label %join"),
+            (b"%seed, %start ], [ %acc0, %merge0 ]\n  br", b"0, %start ], [ %acc0, %merge0 ]\n  br"),
+            (b"%test = or", b"store i8 0, ptr %p\n  %test = or"),
+        ]:
+            raw = composed_count().replace(old, new)
+            self.assertNotEqual(raw, composed_count())
+            with self.subTest(mutation=new), module(raw) as m, self.assertRaises(Reject):
+                Validator(Function(m, "probe"), "prefix", COUNT_LUT).run()
+
+    def test_trap_count_wrong_lut(self):
+        with patch.object(byte_class, "synthesize", return_value=bytes(32)):
+            with self.assertRaisesRegex(Reject, "count_predicate|reduction_step"):
+                model(compile_ir(count_source("b<32")), COUNT_LUT)
+
+    def test_trap_dead_dispatch(self):
+        for condition, edges in [
+            ("ult i64 %n, 32", "label %entry, label %large"),
+            ("ule i64 %n, 63", "label %entry, label %large"),
+            ("uge i64 %n, 64", "label %large, label %entry"),
+            ("ugt i64 64, %n", "label %entry, label %large"),
+        ]:
+            raw = RAW.replace(b"entry:", f"""origin:
+  %small = icmp {condition}
+  br i1 %small, {edges}
+large:
+  ret i64 %n
+entry:""".encode())
+            with self.subTest(condition=condition), self.assertRaisesRegex(Reject, "tiny_trip_count"):
+                model(raw, DELIM+"1")
+
+    def test_trap_cap_before_diamond(self):
+        raw = RAW.replace(b"entry:", b"""origin:
+  %small = icmp ult i64 %n, 32
+  br i1 %small, label %fork, label %large
+large:
+  ret i64 %n
+fork:
+  %choice = icmp eq i8 %d, 0
+  br i1 %choice, label %left, label %right
+left:
+  br label %entry
+right:
+  br label %entry
+entry:""")
+        with self.assertRaisesRegex(Reject, "tiny_trip_count"):
+            model(raw, DELIM+"1")
+        # The cap on a sibling edge alone cannot veto this loop.
+        other = raw.replace(b"large:\n  ret i64 %n", b"large:\n  br label %entry")
+        self.assertEqual(model(other, DELIM+"1")["tv_proof"]["status"], "proved_unsat")
+
+    def test_merged_search_cost(self):
+        # A large enclosing CFG with two incoming slices and no index use.
+        edges = "".join(f"b{i}:\n  br label %b{i+1}\n" for i in range(256))
+        raw = ("""define i1 @probe(ptr %a, ptr %b, i64 %x, i64 %y, i1 %choice) {
+""" + edges + """b256:
+  br i1 %choice, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+join:
+  %p = phi ptr [ %a, %left ], [ %b, %right ]
+  %n = phi i64 [ %x, %left ], [ %y, %right ]
+  %empty = icmp eq i64 %n, 0
+  br i1 %empty, label %miss, label %loop
+loop:
+  %i = phi i64 [ 0, %join ], [ %next, %step ]
+  %ptr = getelementptr i8, ptr %p, i64 %i
+  %v = load i8, ptr %ptr
+  switch i8 %v, label %step [ i8 19, label %hit i8 24, label %hit ]
+step:
+  %next = add i64 %i, 1
+  %done = icmp eq i64 %next, %n
+  br i1 %done, label %miss, label %loop
+hit:
+  ret i1 true
+miss:
+  ret i1 false
+}
+""").encode()
+        hints = [dict(symbol="probe", block="loop", recommended_cert=NIBBLE)]
+        self.assertEqual(tv.validate_candidates(raw, hints)[0][0]["cert"], DELIM+"2")
+        self.assertEqual(tv.validate_candidates(raw, hints, emit_plan=True)[1]["reasons"],
+                         {"merged_control_search": 1})
+        small = raw.replace(edges.encode(), b"")
+        self.assertEqual(tv.validate_candidates(small, hints, emit_plan=True)[0][0]["cert"], DELIM+"2")
+
+    def test_count_columns(self):
+        # Fifteen distinct rows, only four nonempty columns.
+        values = [b for b in range(256) if (b >> 4) & (1 << (b & 15))]
+        data = [int(b in values) for b in range(256)]
+        src = rust(f"(a:*const u8,n:usize)->usize{{static T:[u8;256]={data};let mut c=0;"
+                   "for i in 0..n{c+=(T[*a.add(i) as usize]!=0) as usize}c}")
+        raw = compile_ir(src)
+        site = model(raw, COUNT_LUT)
+        self.assertEqual(class_members(site), values)
+        verify_rewrite(raw, [site])
+
+    def test_trap_count_two_planes(self):
+        src = rust(f"(a:*const u8,n:usize)->usize{{static T:[u8;256]={TWELVE};let mut c=0;"
+                   "for i in 0..n{c+=(T[*a.add(i) as usize]!=0) as usize}c}")
+        with self.assertRaisesRegex(Reject, "count_lut_planes"):
+            model(compile_ir(src), COUNT_LUT)
+
+    def test_model_only(self):
+        for key, src in [
+            (transforms.LOWER, rust("(s:&mut[u8]){for b in s{*b=b.to_ascii_lowercase()}}")),
+            (transforms.REVERSE_BYTES, rust("(a:*const u8,d:*mut u8,n:usize){"
+                                            "for i in 0..n{*d.add(i)=*a.add(n-1-i)}}")),
+        ]:
+            raw = compile_ir(src)
+            site = model(raw, key)
+            self.assertEqual(site["tv_proof"]["status"], "proved_unsat")
+            hint = dict(symbol="probe", block=site["header"], recommended_cert=key)
+            with patch.object(tv, "signatures", return_value={}):
+                sites, diag = tv.validate_candidates(raw, [hint], emit_plan=True)
+                self.assertFalse(sites)
+                self.assertEqual(diag["reasons"], {"missing_certificate": 1})
+
+
+for label, key, src in wave8_sources():
+    setattr(Wave8TranslationTests, "test_rewrite_" + label, compiled_wave8(label, key, src))
+for label, key, src in wave8_traps():
+    setattr(Wave8TranslationTests, "test_trap_" + label, trap_test(key, src))
 
 
 if __name__ == "__main__":

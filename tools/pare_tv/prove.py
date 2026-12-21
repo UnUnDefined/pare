@@ -8,11 +8,12 @@ from collections import defaultdict
 
 import z3 as z
 
-from . import bounds, byte_class, chunks, horizontal
+from . import bounds, byte_class, chunks, horizontal, transforms
 from .byte_class import BYTE_CLASSES
 from .bv import Pointer, Proof, VECTORS, bv, flag, lift, width
 from .llvm import Reject, require
 from .region import Region
+from .transforms import REV
 
 ASCII = "bytes:find_first_non_ascii"
 DELIM = "bytes:find_first_delim"
@@ -21,14 +22,14 @@ COUNT = "bytes:count_byte"
 SUM = "scan:prefix_sum_u32"
 SEEDED = SUM + "_seeded"
 SCAN = "scan:prefix_add_u8_s"
-REV = "lut:iupac_revcomp_u8"
+COUNT_LUT = "bytes:count_nibble_lut"
+COUNTS = (COUNT, COUNT_LUT)
 MAX = "reduce:max"
 REDUCE = {"reduce:sum_u32_wrapping": 32, "reduce:sum_u64_wrapping": 64, MAX: 32}
 CHECKED = {f"checked:{op}_{sign}{w}": w
            for op in ("add", "sub") for sign in "iu" for w in (32, 64)}
-KEYS = {*BYTE_CLASSES, ASCII, HAM, COUNT, SUM, SEEDED, REV, *REDUCE, *CHECKED,
+KEYS = {*BYTE_CLASSES, ASCII, HAM, *COUNTS, SUM, SEEDED, *transforms.ABIS, *REDUCE, *CHECKED,
         *(prefix + str(d) for d in range(1, 5) for prefix in (SCAN, DELIM))}
-IUPAC = bytes.maketrans(b"AGCTYRWSKMDVHBNagctyrwskmdvhbn", b"TCGARYWSMKHBDVNtcgarywsmkhbdvn")
 
 
 def multiple(value, step):
@@ -83,7 +84,9 @@ class Validator:
         self.scan = cert.startswith(SCAN) or cert in (SUM, SEEDED)
         self.checked = cert in CHECKED
         self.search = cert in BYTE_CLASSES or cert == ASCII or cert.startswith(DELIM)
-        self.reduce = cert in REDUCE or cert in (HAM, COUNT)
+        self.count = cert in COUNTS
+        self.transform = cert in transforms.ABIS
+        self.reduce = cert in REDUCE or self.count or cert == HAM
         self.stride = int(cert[-1]) if cert.startswith(SCAN) else 1
         self.bits = CHECKED.get(cert, REDUCE.get(cert, 32 if cert in (SUM, SEEDED) else 8))
         self.size = self.bits // 8
@@ -94,7 +97,7 @@ class Validator:
         self.k = z.BitVec("k", 64)
         self.path = z.BoolVal(True)
         self.paths = False
-        self.reads, self.writes, self.tables = [], [], []
+        self.reads, self.writes = [], []
         self.conditions = []
         self.states = {}
         self.narrow = any(v.ty == "<16 x i8>" for v in r.loads)
@@ -124,7 +127,7 @@ class Validator:
             count, bits = VECTORS[v.ty]
             return tuple(bv(x, bits) for x in v.vector_constant(count))
         if v.ty == "ptr":
-            require(v.local or self.cert == REV or self.search and v.table, "pointer_base")
+            require(v.local or (self.transform or self.search or self.count) and v.table, "pointer_base")
             result = Pointer(v, bv(0))
         else:
             require(v.local, "undef_or_poison")
@@ -142,24 +145,51 @@ class Validator:
         self.proof.check(z.simplify(equality, bv_sort_ac=True), reason)
 
     def tiny_guard(self, n):
-        """Look through single-entry blocks for a dominating unsigned cap."""
-        b, dst = self.r.pre, self.r.head
-        for _ in range(12):
-            term = self.fn.blocks[b][-1]
-            if term.op == "br" and len(self.fn.succ[b]) == 2:
-                cond = term.args[0]
-                if cond.op == "icmp" and cond.args[0] is n and cond.args[1].num is not None:
-                    bound = cond.args[1].num
-                    positive = self.fn.succ[b][0] == dst
-                    if ((positive and cond.pred == "ult" or not positive and cond.pred == "uge")
-                            and bound <= 16):
+        """Reject a fast edge that cannot reach the actual dispatch threshold."""
+        threshold = self.site["threshold"]
+        if limit(n) < threshold:
+            return True
+        def capped(cond, positive):
+            if cond.op != "icmp" or n not in cond.args:
+                return False
+            left, right = cond.args
+            pred = cond.pred
+            if right is n:
+                right = left
+                pred = {"ugt": "ult", "uge": "ule", "ult": "ugt", "ule": "uge"}.get(pred, pred)
+            if right.num is None:
+                return False
+            if not positive:
+                pred = {"uge": "ult", "ugt": "ule", "ne": "eq"}.get(pred)
+            return ((pred == "ult" and right.num <= threshold) or
+                    (pred in ("ule", "eq") and right.num < threshold))
+
+        fn, pre = self.fn, self.r.pre
+        if any(capped(cond, take) for cond, take in bounds.guards(fn, self.r)):
+            return True
+        # A diamond can obscure a dominating guard. Only walk the CFG for
+        # actual caps on this SSA length. Removing the capped edge must
+        # disconnect the selected preheader from the function entry.
+        for cond, _ in fn.users[n]:
+            if cond.op != "icmp":
+                continue
+            for branch, _ in fn.users[cond]:
+                b = branch.bb
+                if b == pre or branch.op != "br" or len(fn.succ[b]) != 2:
+                    continue
+                for i in (0, 1):
+                    if not capped(cond, i == 0):
+                        continue
+                    work, seen = [fn.entry], set()
+                    while work:
+                        block = work.pop()
+                        if block == pre:
+                            break
+                        if block not in seen:
+                            seen.add(block)
+                            work.extend([fn.succ[b][1-i]] if block == b else fn.succ[block])
+                    else:
                         return True
-                    if ((positive and cond.pred in ("ule", "eq") or
-                         not positive and cond.pred in ("ugt", "ne")) and bound < 16):
-                        return True
-            if len(self.fn.pred[b]) != 1:
-                break
-            b, dst = self.fn.pred[b][0], b
         return False
 
     def fused_latch(self, test):
@@ -195,7 +225,7 @@ class Validator:
         r = self.r
         if self.search or self.reduce:
             require(not r.stores, "read_only_store")
-            if self.search:
+            if self.search or self.count:
                 for load in r.loads:
                     addr = load.args[0]
                     while addr.op == "gep":
@@ -208,7 +238,7 @@ class Validator:
             u = len(r.stores)
         require(1 <= u <= 32, "access_count")
         self.paths = self.search and u == 1
-        require(not r.dag or self.paths, "loop_cfg")
+        require(not r.dag or self.paths or self.count and u == 1, "loop_cfg")
         test = self.fn.blocks[r.latch][-1].args[0]
         if self.paths:
             require(len(r.order) <= 8, "early_exit_count")
@@ -233,7 +263,7 @@ class Validator:
         self.suffix = None
         cursors = [x for v, x in r.initial.items() if v.ty == "ptr"]
         positions = [v for v, init in r.initial.items() if v.ty == "i64" and init.num != 0]
-        byte_loop = self.search or self.cert in (COUNT, HAM)
+        byte_loop = self.search or self.count or self.cert == HAM
         if byte_loop and n.num == 0:
             # A latch can test (bound - next) != 0. Keep the subtraction
             # in the raw step so an off-by-one or a wrong operand fails.
@@ -271,7 +301,7 @@ class Validator:
             require(len(counts) == 1, "remaining_count")
             n = r.initial[counts[0]]
         require(n.ty == "i64" and n.bb not in r.blocks, "length_type")
-        require(limit(n) >= 16 and not self.tiny_guard(n), "tiny_trip_count")
+        require(not self.tiny_guard(n), "tiny_trip_count")
         require(self.suffix or n.op != "add" or byte_loop and self.u == 1, "adjusted_length")
         self.length = n
         if self.suffix:
@@ -283,7 +313,7 @@ class Validator:
             self.n = self.env[n] = z.BitVec("length", 64)
         if self.end:
             self.env[self.end] = Pointer(self.end.args[0], self.n * self.size, self.end.ordered)
-        if self.cert == REV:
+        if self.cert in transforms.REVERSE:
             # rustc hoists src + len for backwards indexing.
             for v in r.code:
                 if v.op == "gep":
@@ -377,7 +407,7 @@ class Validator:
         elif self.scan:
             require(self.start == self.stride and self.cert != SEEDED, "scan_start")
         elif self.reduce:
-            bits = 64 if self.cert in (HAM, COUNT) else self.bits
+            bits = 64 if self.count or self.cert == HAM else self.bits
             require(len(self.carry) == 1 and self.carry[0].ty == f"i{bits}", "accumulator")
             self.seed = r.initial[self.carry[0]]
             self.get(self.seed)
@@ -432,7 +462,7 @@ class Validator:
         if self.length.num is not None:
             require(self.length.num <= (2**63-1)//self.size, "constant_length")
             return
-        general = (self.search or self.cert in (COUNT, HAM)) and (self.u == 1 or self.lookup)
+        general = (self.search or self.count or self.cert == HAM) and (self.u == 1 or self.lookup)
         if general:
             cond = next(iter(bounds.guards(fn, r)), (None, None))[0]
             if (self.countdown or self.length.op == "add" or cond is None or
@@ -512,17 +542,10 @@ class Validator:
             if v.op == "load":
                 if addr.root.local is None:
                     table = addr.root.table
-                    if v in self.lookup:
-                        self.check(z.ULT(addr.offset, len(table)), "table_bounds")
-                        self.env[v] = byte_class.select(table, addr.offset)
-                        return
-                    require(self.cert == REV and len(table) == 256, "global_load")
-                    # Finite exhaustive QF_BV obligation; the table value is
-                    # abstract only after all entries and the index are checked.
-                    self.check(bv(int.from_bytes(table), 2048) ==
-                               bv(int.from_bytes(IUPAC), 2048), "lut_mismatch")
-                    data = z.BitVec(f"lut{len(self.tables)}", 8)
-                    self.tables.append((addr, data))
+                    require(v in self.lookup or self.transform and len(table) == 256, "global_load")
+                    self.check(z.ULT(addr.offset, len(table)), "table_bounds")
+                    self.env[v] = byte_class.select(table, addr.offset)
+                    return
                 else:
                     if v.ty in VECTORS:
                         count, bits = VECTORS[v.ty]
@@ -565,7 +588,7 @@ class Validator:
                         value = z.If(incoming[b][src], self.get(x), value)
                     self.env[inst] = value
                 else:
-                    if inst.op == "load" and self.paths and inst not in self.lookup:
+                    if inst.op == "load" and (self.paths or self.count) and inst not in self.lookup:
                         self.proof.check(z.Implies(self.domain, self.path), "conditional_load")
                     self.instruction(inst)
             if b == r.latch:
@@ -643,7 +666,7 @@ class Validator:
         for p, val, _ in self.reads:
             j = len(data[p.root])
             idx = self.k + j
-            self.address(p, p.root, self.n - 1 - idx if self.cert == REV else idx)
+            self.address(p, p.root, self.n - 1 - idx if self.cert in transforms.REVERSE else idx)
             data[p.root].append(val)
         require(all(len(rows) == self.u for rows in data.values()), "stream_length")
         return [data[p] for p in bases]
@@ -699,29 +722,53 @@ class Validator:
                 self.check(self.conditions[j] == hit, "search_predicate")
         self.args = [*self.inputs, self.length, *delim]
 
+    def count_hits(self, xs, carry, update):
+        # For an unrolled body propose P by making every lane equal and
+        # setting the accumulator to zero. Check the original transition
+        # below with independent bytes and an arbitrary 64-bit carry.
+        needles = self.delimiters()
+        if self.cert == COUNT and len(needles) == 1 and needles[0].local:
+            self.args.extend(needles)
+            return [x == self.get(needles[0]) for x in xs]
+        same = [(carry, bv(0)), *((x, xs[0]) for x in xs[1:])]
+        pred = z.simplify(z.substitute(update, *same) == len(xs))
+        values = transforms.count_members(pred, xs[0])
+        if len(values) == 1:
+            self.cert = COUNT
+            self.literal_args = [f"const:i8:{values[0]}"]
+            hits = [x == values[0] for x in xs]
+        else:
+            lut = transforms.count_table(values)
+            self.cert = COUNT_LUT
+            self.literal_args = ["const_bytes:" + lut.hex()]
+            hits = [byte_class.matches(lut, x) for x in xs]
+        self.site["cert"] = self.cert
+        self.proof.check(pred == hits[0], "count_predicate")
+        return hits
+
     def reduce_step(self):
         ham = self.cert == HAM
         rows = self.streams(2 if ham else 1)
         acc = self.carry[0]
         total = self.env[acc]
-        if self.cert == COUNT:
-            needles = self.delimiters()
-            require(len(needles) == 1, "needle_count")
-            needle = self.get(needles[0])
+        self.args = [*self.inputs, self.length]
+        update = self.get(self.r.update[acc])
+        if self.count:
+            hits = self.count_hits(rows[0], total, update)
         for j, x in enumerate(rows[0]):
             if ham:
                 total += z.ZeroExt(63, flag(x != rows[1][j]))
-            elif self.cert == COUNT:
-                total += z.ZeroExt(63, flag(x == needle))
+            elif self.count:
+                total += z.ZeroExt(63, flag(hits[j]))
             elif self.cert == MAX:
                 total = z.If(z.UGT(x, total), x, total)
             else:
                 total += x
-        self.check(self.get(self.r.update[acc]) == total, "reduction_step")
+        if self.count:
+            self.proof.check(update == total, "reduction_step")
+        else:
+            self.check(update == total, "reduction_step")
         self.total = total
-        self.args = [*self.inputs, self.length]
-        if self.cert == COUNT:
-            self.args.extend(needles)
         if self.cert == MAX:
             self.args.append(self.seed)
         elif self.seed.num != 0:
@@ -739,14 +786,6 @@ class Validator:
             want, overflow = checked_spec(self.cert, a, b)
             self.check(self.conditions[j] == overflow, "overflow_predicate")
             self.check(z.Implies(z.Not(overflow), val == want), "checked_value")
-        self.args = [*self.inputs, self.dst, self.length]
-
-    def reverse_step(self):
-        (xs,) = self.streams(1)
-        require(len(self.tables) == self.u and self.dst is not self.inputs[0], "lut_footprint")
-        for j, (p, lut) in enumerate(self.tables):
-            self.check(p.offset == z.ZeroExt(56, xs[j]), "lut_index")
-            self.check(self.writes[j][1] == lut, "lut_result")
         self.args = [*self.inputs, self.dst, self.length]
 
     def peeled_seed(self):
@@ -834,14 +873,14 @@ class Validator:
         elif self.scan:
             self.scan_step()
         else:
-            self.reverse_step()
+            transforms.prove(self)
         require(all(bounds.available(self, v) for v in self.args), "argument_dominance")
         self.site["args"] = [v.token() for v in self.args] + self.literal_args
         if self.writes:
             pairs = []
             for src in self.inputs:
                 if src is self.dst:
-                    require(self.scan, "aliased_output")
+                    require(self.scan or self.cert in transforms.IN_PLACE, "aliased_output")
                 elif not (src.op == self.dst.op == "param" and (src.noalias or self.dst.noalias)):
                     pairs.append(dict(a_ptr=self.dst.token(), b_ptr=src.token(),
                                       len=self.length.token(), elem_bytes=self.size))
@@ -936,7 +975,7 @@ class Validator:
                 external = len(set(vals)) == 1 and vals[0].bb not in r.blocks
                 # A separate miss block can also receive unchanged state
                 # (e.g. a status code) besides the actual search result.
-                passthrough = (self.scan or self.cert == REV or vals[0].null or
+                passthrough = (self.scan or self.transform or vals[0].null or
                                vals[0].ty == "i1" and vals[0].num is not None)
                 if r.split and dst == r.normal:
                     passthrough |= vals[0].ty not in ("ptr", "i64", "i1")
@@ -1040,6 +1079,9 @@ class Validator:
             self.site["incoming"] = bindings[r.normal]
 
     def run(self):
+        if (self.cert == COUNT_LUT and len(self.r.phis) == 3 and self.r.dag
+                and len(self.r.loads) == 1 and len(self.fn.succ[self.r.normal]) == 1):
+            return transforms.switch_count(self)
         if self.cert.startswith(SCAN):
             if (self.stride == 4 and len(self.r.stores) > 1 and
                     any(v.ty == "<4 x i8>" for v in self.r.loads)
