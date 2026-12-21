@@ -3,6 +3,7 @@
 import inspect
 import json
 import os
+from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
 import shutil
@@ -25,7 +26,19 @@ from pare_wrap_gen import ROOT, digest, option, options, output, save
 BIN = Path(os.environ.get("PARE_BIN_DIR", ROOT / "target/release"))
 
 
-def run(*args):
+@contextmanager
+def without_jobserver():
+    # Tools such as the TV planner probe rustc with closed descriptors.
+    # Keep Cargo's pipe credentials only for the compiler it launched.
+    flags = os.environ.pop("CARGO_MAKEFLAGS", None)
+    try:
+        yield
+    finally:
+        if flags is not None:
+            os.environ["CARGO_MAKEFLAGS"] = flags
+
+
+def compile_rustc(*args):
     subprocess.run(args, check=True, close_fds=False)
 
 
@@ -121,7 +134,7 @@ def llvm(record, stage, *args):
     start = perf_counter_ns()
     try:
         subprocess.run([BIN / "pare-llvm", stage + "-ll", *args], check=True,
-                       capture_output=True, close_fds=False)
+                       capture_output=True)
     finally:
         record[stage + "_ns"] = perf_counter_ns() - start
 
@@ -230,20 +243,30 @@ def replacements(ctx, names, td):
                     record["scan_ns"] = perf_counter_ns() - begin
     finally:
         save(Path(ctx["report"]), dict(schema="pare.llvm.build.v1", modules=records))
-    return objects
+    return objects, records
 
 
+@without_jobserver()
 def replace_library(ctx, lib):
     before = members(lib)
     with tempfile.TemporaryDirectory(dir=lib.parent) as tmp:
         td = Path(tmp)
-        objects = replacements(ctx, before, td)
+        objects, records = replacements(ctx, before, td)
         if not objects:
             return
+        # A failed CGU may have planned sites but retains its original object.
+        used = {site["cert"] for rec in records if rec["member"] in objects for site in rec["sites"]}
+        expected = before.copy()
+        if used:
+            embedded = td / "pare_certs_embedded.o"
+            archive.emit_weak_leaf_obj(archive.checked(), used, embedded, ctx["rustc"])
+            objects[embedded.name] = embedded
+            if embedded.name not in expected:
+                expected.append(embedded.name)
         copy = td / lib.name
         shutil.copyfile(lib, copy)
-        run("ar", "rs", copy, *objects.values())
-        if members(copy) != before:
+        subprocess.run(["ar", "rs", copy, *objects.values()], check=True)
+        if members(copy) != expected:
             raise ValueError("archive member list changed")
         for name, obj in objects.items():
             if subprocess.check_output(["ar", "p", copy, name]) != obj.read_bytes():
@@ -251,6 +274,7 @@ def replace_library(ctx, lib):
         os.replace(copy, lib)
 
 
+@without_jobserver()
 def link(ctx, args):
     """--test compiles the library source into the harness itself. Replace
     those objects here, before rustc removes its temporary link inputs."""
@@ -258,9 +282,30 @@ def link(ctx, args):
     with tempfile.TemporaryDirectory(dir=out.parent) as td:
         inputs = {Path(a).name: a for a in args if a.endswith(".rcgu.o")
                   and Path(a).absolute().parent == out.parent}
-        objects = replacements(ctx, inputs, Path(td))
+        objects, _ = replacements(ctx, inputs, Path(td))
         mapping = {inputs[name]: str(obj) for name, obj in objects.items()}
-        run(ctx["linker"], *(mapping.get(a, a) for a in args))
+        subprocess.run([ctx["linker"], *(mapping.get(a, a) for a in args)], check=True)
+
+
+def codegen_flags(args):
+    args = iter(args)
+    for arg in args:
+        if arg in ("-C", "--codegen"):
+            yield next(args, "")
+        elif arg.startswith("-C"):
+            yield arg[2:]
+        elif arg.startswith("--codegen="):
+            yield arg.removeprefix("--codegen=")
+
+
+def lto_enabled(flags):
+    enabled = {}
+    for flag in flags:
+        key, _, value = flag.partition("=")
+        key = key.replace("_", "-")
+        if key in ("lto", "linker-plugin-lto", "embed-bitcode"):
+            enabled[key] = value not in ("no", "off", "false", "n")
+    return any(enabled.values())
 
 
 def run_rustc(rustc, args):
@@ -275,16 +320,17 @@ def run_rustc(rustc, args):
     selected = os.getenv("PARE_CRATES")
     target = not doctest and (selected is None or name in {
         c.strip().replace("-", "_") for c in selected.split(",")})
+    flags = list(codegen_flags(args))
+    if target and lto_enabled(flags):
+        if os.getenv("PARE_STRICT_LTO") == "1":
+            raise SystemExit("pare-rustc: IR replacement requires native non-LTO objects")
+        target = False
     if lib and not target:
-        run(rustc, *args)
+        compile_rustc(rustc, *args)
         return
     out = output(args if option(args, "--crate-name") else [*args, "--crate-name", name]).absolute()
-    flags = list(options(args, "-C"))
     os.environ["RUSTC"] = rustc
     if target:
-        if any((v == "lto" or v.startswith(("linker-plugin-lto", "lto=", "embed-bitcode=yes"))) and
-               v not in ("lto=no", "lto=off", "linker-plugin-lto=no") for v in flags):
-            raise ValueError("IR replacement requires native non-LTO objects")
         # Adding a second emit kind changes rustc's interpretation of -o.
         # Keep the requested link path separate from the CGU filename stem.
         emit = [v for group in options(args, "--emit") for v in group.split(",")]
@@ -313,7 +359,7 @@ def run_rustc(rustc, args):
             os.environ["PARE_LINK_CONTEXT"] = json.dumps(ctx)
             args.append(f"-Clinker={Path(__file__).resolve()}")
     if lib:
-        run(rustc, *args)
+        compile_rustc(rustc, *args)
         rl = out if explicit else out.with_name("lib" + out.name + ".rlib")
         replace_library(ctx, rl)
         return
@@ -324,7 +370,7 @@ def run_rustc(rustc, args):
     static = store / key / "libpare_certs.a"
     if not static.exists():
         archive.emit(certs, static, rustc)
-    run(rustc, *args, "-C", f"link-arg={static}")
+    compile_rustc(rustc, *args, "-C", f"link-arg={static}")
     if target and Path(ctx["report"]).is_file():
         for record in json.loads(Path(ctx["report"]).read_bytes())["modules"]:
             if record["fallback_reason"]:
