@@ -1,0 +1,28 @@
+{
+  "axioms": "none",
+  "certified_instructions": {
+    "i0_pext_rax_rax_r11": "c4c2faf5c3"
+  },
+  "declarations_admitted": 9,
+  "family": "bitpack",
+  "kernel_code_sha256": "4f2219f50ec1c85421a2ebc3218c33edc584642f7a8db22589cbfe740fc1c312",
+  "kernel_symbol": "__pare_bp_pack_k4_lsb_raw_b1g1_fe1074aaec4c",
+  "module_name": "BitPackCert.BP1b333bb0c3e0",
+  "negative_feature_proofs": [
+    "i0_pext_rax_rax_r11_requires_bmi2"
+  ],
+  "passed": true,
+  "required_features": [
+    "bmi2"
+  ],
+  "semantic_proofs": [
+    "sem_bmi2_pext_exact"
+  ],
+  "statement_hashes": {
+    "BitPackCert.BP1b333bb0c3e0.i0_pext_rax_rax_r11_decodes": "b44fe9ac455cf31289c6cfb4366861f5000343a1e7574a0f1fafd81cba02bcfe",
+    "BitPackCert.BP1b333bb0c3e0.i0_pext_rax_rax_r11_encodes": "0c7388aca6a8607efc5dbc79f3a979a32a4b5894a37c49eb9b4cb398fc294071",
+    "BitPackCert.BP1b333bb0c3e0.i0_pext_rax_rax_r11_requires_bmi2": "723f3d011ac399b776ede7e7c0c93955ff79d1e9984f69a8339591b0312dfade",
+    "BitPackCert.BP1b333bb0c3e0.sem_bmi2_pext_exact": "87ac33f292d3dc0616c4af7c01f850f41aca238cd5b5fd9afa9785c5081425d4"
+  },
+  "strategy": "bmi2_direct_pext"
+}

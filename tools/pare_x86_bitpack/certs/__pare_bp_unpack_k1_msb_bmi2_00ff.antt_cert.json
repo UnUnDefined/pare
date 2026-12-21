@@ -1,0 +1,39 @@
+{
+  "axioms": "none",
+  "certified_instructions": {
+    "i0_pdep_rax_rax_r10": "c4c2fbf5c2",
+    "i1_vpshufb_y0_y8_y0": "c4e23d00c0",
+    "i2_vzeroupper": "c5f877"
+  },
+  "declarations_admitted": 17,
+  "family": "bitunpack",
+  "kernel_code_sha256": "9291b5386a1a0554193211cc585521df7087891abe2f4a6e0213f70a909f9623",
+  "kernel_symbol": "__pare_bp_unpack_k1_msb_bmi2_00ff",
+  "module_name": "BitPackCert.BP41642b2c5384",
+  "negative_feature_proofs": [
+    "i0_pdep_rax_rax_r10_requires_bmi2",
+    "i1_vpshufb_y0_y8_y0_requires_avx2",
+    "i2_vzeroupper_requires_avx"
+  ],
+  "passed": true,
+  "required_features": [
+    "avx2",
+    "bmi2"
+  ],
+  "semantic_proofs": [
+    "sem_bmi2_pdep_exact"
+  ],
+  "statement_hashes": {
+    "BitPackCert.BP41642b2c5384.i0_pdep_rax_rax_r10_decodes": "c437c68fb18d1d60638067a7116d36b5e0090040a727b352f08fbbcdaeff2298",
+    "BitPackCert.BP41642b2c5384.i0_pdep_rax_rax_r10_encodes": "e2fdb8da0c9234765bec58a9d94aa275f953d6a0f74452ebfd0636483a8aba1e",
+    "BitPackCert.BP41642b2c5384.i0_pdep_rax_rax_r10_requires_bmi2": "13c23ca3102ede865998d148b19feac2fc41994836373b886393eee206c1d93c",
+    "BitPackCert.BP41642b2c5384.i1_vpshufb_y0_y8_y0_decodes": "b88ad50840e4adbf9b664141a3c2c0dc6ce0a2e10e6c49748f3bd2c70004a7a2",
+    "BitPackCert.BP41642b2c5384.i1_vpshufb_y0_y8_y0_encodes": "275c4eef2730faa02b23d54ff1f6d5ae885ea61475d928491bb16454a3667bab",
+    "BitPackCert.BP41642b2c5384.i1_vpshufb_y0_y8_y0_requires_avx2": "c5f776fec9933c958d9e04fb4875094cc1c250c9ca4ce7439e11c7dc9792e8f9",
+    "BitPackCert.BP41642b2c5384.i2_vzeroupper_decodes": "8d4a9241baf0cb503068dccb892ff72df6006782f178ba23e4368dda0b3f1bfc",
+    "BitPackCert.BP41642b2c5384.i2_vzeroupper_encodes": "01e074618caf77a5917f6911650daf67c5194efd4f3d3b1fce32a7d2d781c909",
+    "BitPackCert.BP41642b2c5384.i2_vzeroupper_requires_avx": "741c8531070d1e652296b143437cf58f9aa794464b9b3fdac63908925d81a2fc",
+    "BitPackCert.BP41642b2c5384.sem_bmi2_pdep_exact": "b695657adba56be8dd6228d668295970945b5b69120ec985aabbd47dc73a8757"
+  },
+  "strategy": "bmi2_pdep_avx2_k1"
+}

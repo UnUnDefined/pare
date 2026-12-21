@@ -1,0 +1,39 @@
+{
+  "axioms": "none",
+  "certified_instructions": {
+    "i0_vpand_y0_y0_y8": "c4c17ddbc0",
+    "i1_vpshufb_y0_y0_y6": "c4e27d00c6",
+    "i2_vpsllw_y0_y0_7": "c5fd71f007",
+    "i3_vpmovmskb_rax_y0": "c5fdd7c0",
+    "i4_vzeroupper": "c5f877"
+  },
+  "declarations_admitted": 21,
+  "family": "bitpack",
+  "kernel_code_sha256": "a5d776d4c46b48a0a2d1e619957b6739fca261129490de05d1425680051e65d7",
+  "kernel_symbol": "__pare_bp_pack_k1_msb_raw_b1g1_014db61ba22e",
+  "module_name": "BitPackCert.BP04d71b5f4fdb",
+  "negative_feature_proofs": [
+    "i0_vpand_y0_y0_y8_requires_avx2",
+    "i4_vzeroupper_requires_avx"
+  ],
+  "passed": true,
+  "required_features": [
+    "avx2"
+  ],
+  "semantic_proofs": [],
+  "statement_hashes": {
+    "BitPackCert.BP04d71b5f4fdb.i0_vpand_y0_y0_y8_decodes": "30ee4291302a006e37ec56e0021da85d3f81c15685572df2a4c1f025e82eb784",
+    "BitPackCert.BP04d71b5f4fdb.i0_vpand_y0_y0_y8_encodes": "f54321ab0973c9d4db914033f325c6507e2e7b6b66ba91e3f37a4e470aab03b9",
+    "BitPackCert.BP04d71b5f4fdb.i0_vpand_y0_y0_y8_requires_avx2": "7d637ea663d4571f6a7ec49d9a58b97c9b8c8ae46ea3648988dba7a896c75b17",
+    "BitPackCert.BP04d71b5f4fdb.i1_vpshufb_y0_y0_y6_decodes": "a940712e6d000ec1fbfaecb20297841ec23fced753e636dad146d0ac82d9882f",
+    "BitPackCert.BP04d71b5f4fdb.i1_vpshufb_y0_y0_y6_encodes": "ecbf06eace140a2ead6c620924e5cc2f1c7117c14c6d75e78e8dad22fe9759d9",
+    "BitPackCert.BP04d71b5f4fdb.i2_vpsllw_y0_y0_7_decodes": "0cacd852466adc9642f814cb88aa4abdff2529e1dd591c124285d0402746fec3",
+    "BitPackCert.BP04d71b5f4fdb.i2_vpsllw_y0_y0_7_encodes": "1e6f735789fd2c7bbdd73443bcaaea63dad249f12ddee3bc9e7cbcf64a62ed62",
+    "BitPackCert.BP04d71b5f4fdb.i3_vpmovmskb_rax_y0_decodes": "65dcae4c67beec0dc2b6a27c503845fa8df75ebd8591e56af0bf2ff14638766f",
+    "BitPackCert.BP04d71b5f4fdb.i3_vpmovmskb_rax_y0_encodes": "5a8b4fe8fcff911e5fa90083cda05fc028b56ab932642f1f665f2532a1111270",
+    "BitPackCert.BP04d71b5f4fdb.i4_vzeroupper_decodes": "a0f13dcc95f76e54e5c4e6ab29919cfed84c1789f3675679d405da9c172b806f",
+    "BitPackCert.BP04d71b5f4fdb.i4_vzeroupper_encodes": "1435703cae817a78f2dd0c33dd2f65f6195bb43769d6ca517c1c2f39154d3b6f",
+    "BitPackCert.BP04d71b5f4fdb.i4_vzeroupper_requires_avx": "4273d6645e1d3fe83774208ba9cb27f2f82b6468a8dcd78e35e907c7d10a1b50"
+  },
+  "strategy": "avx2_shift_mask_k1"
+}
