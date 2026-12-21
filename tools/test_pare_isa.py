@@ -114,7 +114,7 @@ class Routing(unittest.TestCase):
 class Archive(unittest.TestCase):
     def test_live_certificates(self):
         catalog = x86.archive.checked()
-        self.assertEqual(len(catalog), 74)
+        self.assertEqual(len(catalog), 75)
         self.assertEqual(set(X86.supported_certs()), set(catalog))
         for key, c in catalog.items():
             leaf = X86.emit_leaf(key)
