@@ -1,0 +1,27 @@
+{
+  "module": "MathCert.VpmaddCert",
+  "family": "avx2_dot_i8_i8_i32",
+  "symbol": "pare_avx2_dot_i8_i8_i32_u4",
+  "kernel_code_sha256": "ce85296bd68ea675c85774f58800e4bcc71b7a5f643bd55948eeb4f3ccb5e9d6",
+  "passed": true,
+  "axioms": "none",
+  "declarations_admitted": 13,
+  "certified_instructions": {
+    "vpaddd ymm0, ymm0, ymm4": "c5fdfec4",
+    "vpaddd ymm0, ymm0, ymm1": "c5fdfec1",
+    "vpmaddwd ymm4, ymm4, ymm5": "c5ddf5e5"
+  },
+  "statement_hashes": {
+    "MathCert.VpmaddCert.vpmaddwd_ymm4_ymm4_ymm5_encodes": "991b5de7015811ef04f9d0c2340a8aa73e6185c3e45493a1453d82343a0ab23c",
+    "MathCert.VpmaddCert.vpmaddwd_ymm4_ymm4_ymm5_decodes": "efd25d1b67cf0aa42ce9c1f889cf76fc63b3fa88693bdedfcad477f8037fa6c5",
+    "MathCert.VpmaddCert.vpaddd_ymm0_ymm0_ymm4_encodes": "01193ca470a31ab675355df7d95f402762f259ba75bd8afd9c2c1e2c8a4627bb",
+    "MathCert.VpmaddCert.vpaddd_ymm0_ymm0_ymm4_decodes": "55dffbabf52a079a97fcc5ca0dc2c1fe0d529a26d724dd589621f68c81b9c455",
+    "MathCert.VpmaddCert.vpaddd_ymm0_ymm0_ymm1_encodes": "f59e975c2072c1f1daffa7c4b2d0e8cd0818494bf6f3a92397ad1bfa4a7791c5",
+    "MathCert.VpmaddCert.vpmaddwd_requires_avx2": "f1cf4f80ea59ad1337d3220bab34f04b89b4c6f8ab5a8901e3d0a4d13fc69796",
+    "MathCert.VpmaddCert.vpaddd_requires_avx2": "68f1ba042827818a7a0f6a860dc4b0dc3bff7df7e5dcc25594d37fdbbaedf1f3",
+    "MathCert.VpmaddCert.pmaddwd_min_i16_wraparound_exact": "624d7f220fa2f393aa46d41e093cb64c777da6734592074ec1024bce8cbf84f0",
+    "MathCert.VpmaddCert.pmaddubsw_saturates_neg_extreme": "eccc24b8a0c8b6d9df95a624d1fde6397de4a21df10c202094b239f8b494106f"
+  },
+  "antt_summary": "antt-project.json: 1 library checked together: 2 module(s), 13 declaration(s) admitted, 0 not, in 0.40 s",
+  "antt_core_summary": "\"/home/micah/work/pare-ood/wt-iter14-neon-wide-math-pclmul/target/antt_x86_cache\": 457 modules checked; not checked: 0 files with statements alone, 0 second files with the same items; not read: 1 other file, the folder \"/home/micah/work/pare-ood/wt-iter14-neon-wide-math-pclmul/target/antt_x86_cache/records\"\nchecked: 38150 items\n-- content hash of the statement of \"MathCert.VpmaddCert.vpmaddwd_ymm4_ymm4_ymm5_encodes\": 991b5de7015811ef04f9d0c2340a8aa73e6185c3e45493a1453d82343a0ab23c; 0 level parameters\n-- it rests on 8776 other items; items that took an answer from native code: 1408; axioms: none\n-- content hash of the statement of \"MathCert.VpmaddCert.vpmaddwd_ymm4_ymm4_ymm5_decodes\": efd25d1b67cf0aa42ce9c1f889cf76fc63b3fa88693bdedfcad477f8037fa6c5; 0 level parameters\n-- it rests on 14513 other items; items that took an answer from native code: 4713; axioms: none\n-- content hash of the statement of \"MathCert.VpmaddCert.vpaddd_ymm0_ymm0_ymm4_encodes\": 01193ca470a31ab675355df7d95f402762f259ba75bd8afd9c2c1e2c8a4627bb; 0 level parameters\n-- it rests on 8776 other items; items that took an answer from native code: 1408; axioms: none\n-- content hash of the statement of \"MathCert.VpmaddCert.vpaddd_ymm0_ymm0_ymm4_decodes\": 55dffbabf52a079a97fcc5ca0dc2c1fe0d529a26d724dd589621f68c81b9c455; 0 level parameters\n-- it rests on 14513 other items; items that took an answer from native code: 4713; axioms: none\n-- content hash of the statement of \"MathCert.VpmaddCert.vpaddd_ymm0_ymm0_ymm1_encodes\": f59e975c2072c1f1daffa7c4b2d0e8cd0818494bf6f3a92397ad1bfa4a7791c5; 0 level parameters\n-- it rests on 8776 other items; items that took an answer from native code: 1408; axioms: none\n-- content hash of the statement of \"MathCert.VpmaddCert.vpmaddwd_requires_avx2\": f1cf4f80ea59ad1337d3220bab34f04b89b4c6f8ab5a8901e3d0a4d13fc69796; 0 level parameters\n-- it rests on 8775 other items; items that took an answer from native code: 1408; axioms: none\n-- content hash of the statement of \"MathCert.VpmaddCert.vpaddd_requires_avx2\": 68f1ba042827818a7a0f6a860dc4b0dc3bff7df7e5dcc25594d37fdbbaedf1f3; 0 level parameters\n-- it rests on 8775 other items; items that took an answer from native code: 1408; axioms: none\n-- content hash of the statement of \"MathCert.VpmaddCert.pmaddwd_min_i16_wraparound_exact\": 624d7f220fa2f393aa46d41e093cb64c777da6734592074ec1024bce8cbf84f0; 0 level parameters\n-- it rests on 7131 other items; items that took an answer from native code: 133; axioms: none\n-- content hash of the statement of \"MathCert.VpmaddCert.pmaddubsw_saturates_neg_extreme\": eccc24b8a0c8b6d9df95a624d1fde6397de4a21df10c202094b239f8b494106f; 0 level parameters\n-- it rests on 7131 other items; items that took an answer from native code: 133; axioms: none\npassed"
+}
