@@ -8,96 +8,454 @@
     "sealed_test": "STRICTLY SEALED. Must NOT be cloned, read, inspected, or built until Validation is complete and a frozen compiler git tag is recorded. Evaluated ONCE cold; raw outputs published verbatim without cherry-picking."
   },
   "counts": {
-    "train": 25,
+    "train": 50,
     "validation": 16,
     "sealed_test": 17,
-    "total": 58
+    "total": 83
   },
   "splits": {
     "train": [
-      {"id": "bstr", "repo": "https://github.com/BurntSushi/bstr.git", "stratum": "text_http_lexers"},
-      {"id": "httparse", "repo": "https://github.com/seanmonstar/httparse.git", "stratum": "text_http_lexers"},
-      {"id": "rust-csv", "repo": "https://github.com/BurntSushi/rust-csv.git", "stratum": "text_http_lexers"},
-      {"id": "pulldown-cmark", "repo": "https://github.com/pulldown-cmark/pulldown-cmark.git", "crate": "pulldown-cmark", "stratum": "text_http_lexers"},
-
-      {"id": "image-png", "repo": "https://github.com/image-rs/image-png.git", "stratum": "media_graphics_audio"},
-      {"id": "tiny-skia", "repo": "https://github.com/RazrFalcon/tiny-skia.git", "stratum": "media_graphics_audio"},
-      {"id": "hound", "repo": "https://github.com/ruuda/hound.git", "stratum": "media_graphics_audio"},
-      {"id": "qoi", "repo": "https://github.com/aldanor/qoi-rust.git", "stratum": "media_graphics_audio"},
-
-      {"id": "rust-bio", "repo": "https://github.com/rust-bio/rust-bio.git", "stratum": "bioinformatics"},
-      {"id": "needletail", "repo": "https://github.com/onecodex/needletail.git", "stratum": "bioinformatics"},
-
-      {"id": "lz4_flex", "repo": "https://github.com/PSeitz/lz4_flex.git", "stratum": "compression_wire"},
-      {"id": "fdeflate", "repo": "https://github.com/image-rs/fdeflate.git", "stratum": "compression_wire"},
-      {"id": "rust-base64", "repo": "https://github.com/marshallpierce/rust-base64.git", "stratum": "compression_wire"},
-      {"id": "rust-snappy", "repo": "https://github.com/BurntSushi/rust-snappy.git", "stratum": "compression_wire"},
-
-      {"id": "arrow-rs", "repo": "https://github.com/apache/arrow-rs.git", "crate": "arrow-arith", "stratum": "analytics_db_ser"},
-      {"id": "roaring-rs", "repo": "https://github.com/RoaringBitmap/roaring-rs.git", "crate": "roaring", "stratum": "analytics_db_ser"},
-      {"id": "bitpacking", "repo": "https://github.com/quickwit-oss/bitpacking.git", "stratum": "analytics_db_ser"},
-      {"id": "prost", "repo": "https://github.com/tokio-rs/prost.git", "crate": "prost", "stratum": "analytics_db_ser"},
-
-      {"id": "candle", "repo": "https://github.com/huggingface/candle.git", "crate": "candle-core", "stratum": "ml_numerics"},
-      {"id": "ndarray", "repo": "https://github.com/rust-ndarray/ndarray.git", "stratum": "ml_numerics"},
-      {"id": "statrs", "repo": "https://github.com/statrs-dev/statrs.git", "stratum": "ml_numerics"},
-
-      {"id": "crc32fast", "repo": "https://github.com/srijs/rust-crc32fast.git", "stratum": "hashing_crypto"},
-      {"id": "BLAKE3", "repo": "https://github.com/BLAKE3-team/BLAKE3.git", "stratum": "hashing_crypto"},
-
-      {"id": "petgraph", "repo": "https://github.com/petgraph/petgraph.git", "crate": "petgraph", "stratum": "negative_control"},
-      {"id": "clap", "repo": "https://github.com/clap-rs/clap.git", "crate": "clap_lex", "stratum": "negative_control"}
+      {
+        "id": "bstr",
+        "repo": "https://github.com/BurntSushi/bstr.git",
+        "stratum": "text_http_lexers"
+      },
+      {
+        "id": "httparse",
+        "repo": "https://github.com/seanmonstar/httparse.git",
+        "stratum": "text_http_lexers"
+      },
+      {
+        "id": "rust-csv",
+        "repo": "https://github.com/BurntSushi/rust-csv.git",
+        "stratum": "text_http_lexers"
+      },
+      {
+        "id": "pulldown-cmark",
+        "repo": "https://github.com/pulldown-cmark/pulldown-cmark.git",
+        "crate": "pulldown-cmark",
+        "stratum": "text_http_lexers"
+      },
+      {
+        "id": "image-png",
+        "repo": "https://github.com/image-rs/image-png.git",
+        "stratum": "media_graphics_audio"
+      },
+      {
+        "id": "tiny-skia",
+        "repo": "https://github.com/RazrFalcon/tiny-skia.git",
+        "stratum": "media_graphics_audio"
+      },
+      {
+        "id": "hound",
+        "repo": "https://github.com/ruuda/hound.git",
+        "stratum": "media_graphics_audio"
+      },
+      {
+        "id": "qoi",
+        "repo": "https://github.com/aldanor/qoi-rust.git",
+        "stratum": "media_graphics_audio"
+      },
+      {
+        "id": "rust-bio",
+        "repo": "https://github.com/rust-bio/rust-bio.git",
+        "stratum": "bioinformatics"
+      },
+      {
+        "id": "needletail",
+        "repo": "https://github.com/onecodex/needletail.git",
+        "stratum": "bioinformatics"
+      },
+      {
+        "id": "lz4_flex",
+        "repo": "https://github.com/PSeitz/lz4_flex.git",
+        "stratum": "compression_wire"
+      },
+      {
+        "id": "fdeflate",
+        "repo": "https://github.com/image-rs/fdeflate.git",
+        "stratum": "compression_wire"
+      },
+      {
+        "id": "rust-base64",
+        "repo": "https://github.com/marshallpierce/rust-base64.git",
+        "stratum": "compression_wire"
+      },
+      {
+        "id": "rust-snappy",
+        "repo": "https://github.com/BurntSushi/rust-snappy.git",
+        "stratum": "compression_wire"
+      },
+      {
+        "id": "arrow-rs",
+        "repo": "https://github.com/apache/arrow-rs.git",
+        "crate": "arrow-arith",
+        "stratum": "analytics_db_ser"
+      },
+      {
+        "id": "roaring-rs",
+        "repo": "https://github.com/RoaringBitmap/roaring-rs.git",
+        "crate": "roaring",
+        "stratum": "analytics_db_ser"
+      },
+      {
+        "id": "bitpacking",
+        "repo": "https://github.com/quickwit-oss/bitpacking.git",
+        "stratum": "analytics_db_ser"
+      },
+      {
+        "id": "prost",
+        "repo": "https://github.com/tokio-rs/prost.git",
+        "crate": "prost",
+        "stratum": "analytics_db_ser"
+      },
+      {
+        "id": "candle",
+        "repo": "https://github.com/huggingface/candle.git",
+        "crate": "candle-core",
+        "stratum": "ml_numerics"
+      },
+      {
+        "id": "ndarray",
+        "repo": "https://github.com/rust-ndarray/ndarray.git",
+        "stratum": "ml_numerics"
+      },
+      {
+        "id": "statrs",
+        "repo": "https://github.com/statrs-dev/statrs.git",
+        "stratum": "ml_numerics"
+      },
+      {
+        "id": "crc32fast",
+        "repo": "https://github.com/srijs/rust-crc32fast.git",
+        "stratum": "hashing_crypto"
+      },
+      {
+        "id": "BLAKE3",
+        "repo": "https://github.com/BLAKE3-team/BLAKE3.git",
+        "stratum": "hashing_crypto"
+      },
+      {
+        "id": "petgraph",
+        "repo": "https://github.com/petgraph/petgraph.git",
+        "crate": "petgraph",
+        "stratum": "negative_control"
+      },
+      {
+        "id": "clap",
+        "repo": "https://github.com/clap-rs/clap.git",
+        "crate": "clap_lex",
+        "stratum": "negative_control"
+      },
+      {
+        "id": "roxmltree",
+        "repo": "https://github.com/RazrFalcon/roxmltree.git",
+        "stratum": "text_http_lexers"
+      },
+      {
+        "id": "nom",
+        "repo": "https://github.com/rust-bakery/nom.git",
+        "stratum": "text_http_lexers"
+      },
+      {
+        "id": "yaml-rust2",
+        "repo": "https://github.com/Ethiraric/yaml-rust2.git",
+        "stratum": "text_http_lexers"
+      },
+      {
+        "id": "http",
+        "repo": "https://github.com/hyperium/http.git",
+        "stratum": "text_http_lexers"
+      },
+      {
+        "id": "image-webp",
+        "repo": "https://github.com/image-rs/image-webp.git",
+        "stratum": "media_graphics_audio"
+      },
+      {
+        "id": "image-gif",
+        "repo": "https://github.com/image-rs/image-gif.git",
+        "stratum": "media_graphics_audio"
+      },
+      {
+        "id": "claxon",
+        "repo": "https://github.com/ruuda/claxon.git",
+        "stratum": "media_graphics_audio"
+      },
+      {
+        "id": "exrs",
+        "repo": "https://github.com/johannesvollmer/exrs.git",
+        "stratum": "media_graphics_audio"
+      },
+      {
+        "id": "fastq-rs",
+        "repo": "https://github.com/aseyboldt/fastq-rs.git",
+        "stratum": "bioinformatics"
+      },
+      {
+        "id": "rust-lapper",
+        "repo": "https://github.com/sstadick/rust-lapper.git",
+        "stratum": "bioinformatics"
+      },
+      {
+        "id": "fxread",
+        "repo": "https://github.com/noamteyssier/fxread.git",
+        "stratum": "bioinformatics"
+      },
+      {
+        "id": "yazi",
+        "repo": "https://github.com/dfrg/yazi.git",
+        "stratum": "compression_wire"
+      },
+      {
+        "id": "lzma-rs",
+        "repo": "https://github.com/gendx/lzma-rs.git",
+        "stratum": "compression_wire"
+      },
+      {
+        "id": "rmp",
+        "repo": "https://github.com/3Hren/msgpack-rust.git",
+        "crate": "rmp",
+        "stratum": "compression_wire"
+      },
+      {
+        "id": "ciborium",
+        "repo": "https://github.com/enarx/ciborium.git",
+        "crate": "ciborium-ll",
+        "stratum": "analytics_db_ser"
+      },
+      {
+        "id": "postcard",
+        "repo": "https://github.com/jamesmunns/postcard.git",
+        "stratum": "analytics_db_ser"
+      },
+      {
+        "id": "calamine",
+        "repo": "https://github.com/tafia/calamine.git",
+        "stratum": "analytics_db_ser"
+      },
+      {
+        "id": "RustFFT",
+        "repo": "https://github.com/ejmahler/RustFFT.git",
+        "stratum": "ml_numerics"
+      },
+      {
+        "id": "matrixmultiply",
+        "repo": "https://github.com/bluss/matrixmultiply.git",
+        "stratum": "ml_numerics"
+      },
+      {
+        "id": "num-bigint",
+        "repo": "https://github.com/rust-num/num-bigint.git",
+        "stratum": "ml_numerics"
+      },
+      {
+        "id": "adler2",
+        "repo": "https://github.com/oyvindln/adler2.git",
+        "stratum": "hashing_crypto"
+      },
+      {
+        "id": "siphasher",
+        "repo": "https://github.com/jedisct1/rust-siphash.git",
+        "stratum": "hashing_crypto"
+      },
+      {
+        "id": "highway-rs",
+        "repo": "https://github.com/nickbabcock/highway-rs.git",
+        "stratum": "hashing_crypto"
+      },
+      {
+        "id": "semver",
+        "repo": "https://github.com/dtolnay/semver.git",
+        "stratum": "negative_control"
+      },
+      {
+        "id": "uuid",
+        "repo": "https://github.com/uuid-rs/uuid.git",
+        "stratum": "negative_control"
+      }
     ],
     "validation": [
-      {"id": "serde_json", "repo": "https://github.com/serde-rs/json.git", "stratum": "text_http_lexers"},
-      {"id": "rust-url", "repo": "https://github.com/servo/rust-url.git", "crate": "percent-encoding", "stratum": "text_http_lexers"},
-
-      {"id": "jpeg-decoder", "repo": "https://github.com/image-rs/jpeg-decoder.git", "stratum": "media_graphics_audio"},
-      {"id": "glam-rs", "repo": "https://github.com/bitshifter/glam-rs.git", "stratum": "media_graphics_audio"},
-
-      {"id": "seq_io", "repo": "https://github.com/markschl/seq_io.git", "stratum": "bioinformatics"},
-      {"id": "bio-seq", "repo": "https://github.com/jeff-k/bio-seq.git", "stratum": "bioinformatics"},
-
-      {"id": "ruzstd", "repo": "https://github.com/KillingSpark/zstd-rs.git", "crate": "ruzstd", "stratum": "compression_wire"},
-      {"id": "libbzip2-rs", "repo": "https://github.com/trifectatechfoundation/libbzip2-rs.git", "stratum": "compression_wire"},
-
-      {"id": "fst", "repo": "https://github.com/BurntSushi/fst.git", "stratum": "analytics_db_ser"},
-      {"id": "rkyv", "repo": "https://github.com/rkyv/rkyv.git", "crate": "rkyv", "stratum": "analytics_db_ser"},
-
-      {"id": "nalgebra", "repo": "https://github.com/dimforge/nalgebra.git", "stratum": "ml_numerics"},
-      {"id": "faer-rs", "repo": "https://github.com/sarah-ek/faer-rs.git", "stratum": "ml_numerics"},
-
-      {"id": "xxhash-rust", "repo": "https://github.com/DoumanAsh/xxhash-rust.git", "stratum": "hashing_crypto"},
-      {"id": "aHash", "repo": "https://github.com/tkaitchuck/aHash.git", "stratum": "hashing_crypto"},
-
-      {"id": "toml", "repo": "https://github.com/toml-rs/toml.git", "crate": "toml", "stratum": "negative_control"},
-      {"id": "itoa", "repo": "https://github.com/dtolnay/itoa.git", "stratum": "negative_control"}
+      {
+        "id": "serde_json",
+        "repo": "https://github.com/serde-rs/json.git",
+        "stratum": "text_http_lexers"
+      },
+      {
+        "id": "rust-url",
+        "repo": "https://github.com/servo/rust-url.git",
+        "crate": "percent-encoding",
+        "stratum": "text_http_lexers"
+      },
+      {
+        "id": "jpeg-decoder",
+        "repo": "https://github.com/image-rs/jpeg-decoder.git",
+        "stratum": "media_graphics_audio"
+      },
+      {
+        "id": "glam-rs",
+        "repo": "https://github.com/bitshifter/glam-rs.git",
+        "stratum": "media_graphics_audio"
+      },
+      {
+        "id": "seq_io",
+        "repo": "https://github.com/markschl/seq_io.git",
+        "stratum": "bioinformatics"
+      },
+      {
+        "id": "bio-seq",
+        "repo": "https://github.com/jeff-k/bio-seq.git",
+        "stratum": "bioinformatics"
+      },
+      {
+        "id": "ruzstd",
+        "repo": "https://github.com/KillingSpark/zstd-rs.git",
+        "crate": "ruzstd",
+        "stratum": "compression_wire"
+      },
+      {
+        "id": "libbzip2-rs",
+        "repo": "https://github.com/trifectatechfoundation/libbzip2-rs.git",
+        "stratum": "compression_wire"
+      },
+      {
+        "id": "fst",
+        "repo": "https://github.com/BurntSushi/fst.git",
+        "stratum": "analytics_db_ser"
+      },
+      {
+        "id": "rkyv",
+        "repo": "https://github.com/rkyv/rkyv.git",
+        "crate": "rkyv",
+        "stratum": "analytics_db_ser"
+      },
+      {
+        "id": "nalgebra",
+        "repo": "https://github.com/dimforge/nalgebra.git",
+        "stratum": "ml_numerics"
+      },
+      {
+        "id": "faer-rs",
+        "repo": "https://github.com/sarah-ek/faer-rs.git",
+        "stratum": "ml_numerics"
+      },
+      {
+        "id": "xxhash-rust",
+        "repo": "https://github.com/DoumanAsh/xxhash-rust.git",
+        "stratum": "hashing_crypto"
+      },
+      {
+        "id": "aHash",
+        "repo": "https://github.com/tkaitchuck/aHash.git",
+        "stratum": "hashing_crypto"
+      },
+      {
+        "id": "toml",
+        "repo": "https://github.com/toml-rs/toml.git",
+        "crate": "toml",
+        "stratum": "negative_control"
+      },
+      {
+        "id": "itoa",
+        "repo": "https://github.com/dtolnay/itoa.git",
+        "stratum": "negative_control"
+      }
     ],
     "sealed_test": [
-      {"id": "quick-xml", "repo": "https://github.com/tafia/quick-xml.git", "stratum": "text_http_lexers"},
-      {"id": "aho-corasick", "repo": "https://github.com/BurntSushi/aho-corasick.git", "stratum": "text_http_lexers"},
-      {"id": "oxc", "repo": "https://github.com/oxc-project/oxc.git", "crate": "oxc_lexer", "stratum": "text_http_lexers"},
-
-      {"id": "image-tiff", "repo": "https://github.com/image-rs/image-tiff.git", "stratum": "media_graphics_audio"},
-      {"id": "Symphonia", "repo": "https://github.com/pdeljanov/Symphonia.git", "crate": "symphonia-codec-flac", "stratum": "media_graphics_audio"},
-
-      {"id": "noodles", "repo": "https://github.com/zaeleus/noodles.git", "crate": "noodles-fastq", "stratum": "bioinformatics"},
-      {"id": "rust-debruijn", "repo": "https://github.com/10XGenomics/rust-debruijn.git", "stratum": "bioinformatics"},
-
-      {"id": "miniz_oxide", "repo": "https://github.com/Frommi/miniz_oxide.git", "crate": "miniz_oxide", "stratum": "compression_wire"},
-      {"id": "rust-brotli", "repo": "https://github.com/dropbox/rust-brotli.git", "stratum": "compression_wire"},
-
-      {"id": "arroy", "repo": "https://github.com/meilisearch/arroy.git", "stratum": "analytics_db_ser"},
-      {"id": "tantivy", "repo": "https://github.com/quickwit-oss/tantivy.git", "crate": "tantivy-bitpacker", "stratum": "analytics_db_ser"},
-
-      {"id": "burn", "repo": "https://github.com/tracel-ai/burn.git", "crate": "burn-ndarray", "stratum": "ml_numerics"},
-      {"id": "tokenizers", "repo": "https://github.com/huggingface/tokenizers.git", "crate": "tokenizers", "stratum": "ml_numerics"},
-
-      {"id": "hashes", "repo": "https://github.com/RustCrypto/hashes.git", "crate": "sha2", "stratum": "hashing_crypto"},
-      {"id": "AEADs", "repo": "https://github.com/RustCrypto/AEADs.git", "crate": "chacha20poly1305", "stratum": "hashing_crypto"},
-
-      {"id": "syn", "repo": "https://github.com/dtolnay/syn.git", "stratum": "negative_control"},
-      {"id": "unicode-segmentation", "repo": "https://github.com/unicode-rs/unicode-segmentation.git", "stratum": "negative_control"}
+      {
+        "id": "quick-xml",
+        "repo": "https://github.com/tafia/quick-xml.git",
+        "stratum": "text_http_lexers"
+      },
+      {
+        "id": "aho-corasick",
+        "repo": "https://github.com/BurntSushi/aho-corasick.git",
+        "stratum": "text_http_lexers"
+      },
+      {
+        "id": "oxc",
+        "repo": "https://github.com/oxc-project/oxc.git",
+        "crate": "oxc_lexer",
+        "stratum": "text_http_lexers"
+      },
+      {
+        "id": "image-tiff",
+        "repo": "https://github.com/image-rs/image-tiff.git",
+        "stratum": "media_graphics_audio"
+      },
+      {
+        "id": "Symphonia",
+        "repo": "https://github.com/pdeljanov/Symphonia.git",
+        "crate": "symphonia-codec-flac",
+        "stratum": "media_graphics_audio"
+      },
+      {
+        "id": "noodles",
+        "repo": "https://github.com/zaeleus/noodles.git",
+        "crate": "noodles-fastq",
+        "stratum": "bioinformatics"
+      },
+      {
+        "id": "rust-debruijn",
+        "repo": "https://github.com/10XGenomics/rust-debruijn.git",
+        "stratum": "bioinformatics"
+      },
+      {
+        "id": "miniz_oxide",
+        "repo": "https://github.com/Frommi/miniz_oxide.git",
+        "crate": "miniz_oxide",
+        "stratum": "compression_wire"
+      },
+      {
+        "id": "rust-brotli",
+        "repo": "https://github.com/dropbox/rust-brotli.git",
+        "stratum": "compression_wire"
+      },
+      {
+        "id": "arroy",
+        "repo": "https://github.com/meilisearch/arroy.git",
+        "stratum": "analytics_db_ser"
+      },
+      {
+        "id": "tantivy",
+        "repo": "https://github.com/quickwit-oss/tantivy.git",
+        "crate": "tantivy-bitpacker",
+        "stratum": "analytics_db_ser"
+      },
+      {
+        "id": "burn",
+        "repo": "https://github.com/tracel-ai/burn.git",
+        "crate": "burn-ndarray",
+        "stratum": "ml_numerics"
+      },
+      {
+        "id": "tokenizers",
+        "repo": "https://github.com/huggingface/tokenizers.git",
+        "crate": "tokenizers",
+        "stratum": "ml_numerics"
+      },
+      {
+        "id": "hashes",
+        "repo": "https://github.com/RustCrypto/hashes.git",
+        "crate": "sha2",
+        "stratum": "hashing_crypto"
+      },
+      {
+        "id": "AEADs",
+        "repo": "https://github.com/RustCrypto/AEADs.git",
+        "crate": "chacha20poly1305",
+        "stratum": "hashing_crypto"
+      },
+      {
+        "id": "syn",
+        "repo": "https://github.com/dtolnay/syn.git",
+        "stratum": "negative_control"
+      },
+      {
+        "id": "unicode-segmentation",
+        "repo": "https://github.com/unicode-rs/unicode-segmentation.git",
+        "stratum": "negative_control"
+      }
     ]
   }
 }
