@@ -4,8 +4,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
 
-fn option<'a>(args: &'a [OsString], key: &str) -> Option<&'a str> {
-    args.iter().enumerate().find_map(|(i, arg)| {
+fn options<'a>(args: &'a [OsString], key: &'a str) -> impl Iterator<Item = &'a str> {
+    args.iter().enumerate().filter_map(move |(i, arg)| {
         if arg == key {
             args.get(i + 1)?.to_str()
         } else {
@@ -14,18 +14,24 @@ fn option<'a>(args: &'a [OsString], key: &str) -> Option<&'a str> {
     })
 }
 
+fn option<'a>(args: &'a [OsString], key: &'a str) -> Option<&'a str> {
+    options(args, key).next()
+}
+
 fn eligible(args: &[OsString]) -> bool {
     let doctest = args.last().is_some_and(|a| a == "-")
         && args.iter().any(|a| a.as_encoded_bytes().starts_with(b"@"));
     let name = option(args, "--crate-name").unwrap_or(if doctest { "rust_out" } else { "" });
+    let mut emits = options(args, "--emit").peekable();
     if name.starts_with("build_script_")
         || args.iter().any(|a| {
             matches!(a.to_str(), Some("-vV" | "-V" | "--version" | "--print"))
                 || a.as_encoded_bytes().starts_with(b"--print=")
         })
         || option(args, "--target").is_some_and(|t| t != "x86_64-unknown-linux-gnu")
-        || option(args, "--emit")
-            .is_some_and(|e| !e.split(',').any(|x| x == "link" || x.starts_with("link=")))
+        || emits.peek().is_some()
+            && !emits.any(|e| e.split(',').any(|x| x == "link" || x.starts_with("link=")))
+        || options(args, "--crate-type").any(|kinds| kinds.split(',').any(|k| k == "proc-macro"))
     {
         return false;
     }
@@ -52,9 +58,6 @@ fn eligible(args: &[OsString]) -> bool {
         {
             return false;
         }
-    }
-    if kind.split(',').any(|k| k == "proc-macro") {
-        return false;
     }
     let auto = env::var_os("PARE_AUTO").as_deref() == Some("1".as_ref());
     let known = auto || matches!(name, "bstr" | "png" | "bio");
@@ -88,7 +91,13 @@ fn main() {
         let root = env::var_os("PARE_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-        let mut cmd = Command::new("python3");
+        let python = env::var_os("PARE_PYTHON")
+            .or_else(|| {
+                env::var_os("VIRTUAL_ENV")
+                    .map(|v| PathBuf::from(v).join("bin/python3").into_os_string())
+            })
+            .unwrap_or_else(|| "python3".into());
+        let mut cmd = Command::new(python);
         let driver = if env::var_os("PARE_MODE").as_deref() == Some("ir".as_ref()) {
             cmd.env(
                 "PARE_BIN_DIR",
@@ -134,9 +143,21 @@ mod tests {
             "--crate-name build_script_build --extern bstr=lib.rlib",
             "--crate-name bstr --crate-type=proc-macro",
             "--crate-name bstr --target wasm32-wasip1",
-            "--crate-name dependency --crate-type lib",
+            "--crate-name dependency --crate-type=lib,proc-macro --test",
+            "--crate-name dependency --crate-type lib --crate-type proc-macro --test",
         ] {
             assert!(!selected(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn arbitrary_library() {
+        if env::var_os("PARE_CRATES").is_none() {
+            assert_eq!(
+                selected("--crate-name dependency --crate-type lib --emit=metadata --emit link"),
+                env::var("PARE_MODE").as_deref() == Ok("ir")
+                    || env::var("PARE_AUTO").as_deref() == Ok("1")
+            );
         }
     }
 
