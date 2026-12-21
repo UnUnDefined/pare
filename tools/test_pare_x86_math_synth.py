@@ -629,24 +629,24 @@ class TestGroupEAnTTAndUiCA(unittest.TestCase):
     """Group E: Direct Anthropic x86-model/x86/antt (axioms: none) & uiCA RKL verification."""
 
     def test_34_antt_pclmul_and_vpclmul_axioms_none(self) -> None:
-        r1 = certify_pclmul_kernel(synth_pclmul_crc32_reflected(0xEDB88320, use_vpclmul=False))
-        r2 = certify_pclmul_kernel(synth_pclmul_crc32_reflected(0x82F63B78, use_vpclmul=True))
+        r1 = certify_pclmul_kernel(synth_pclmul_crc32_reflected(0xEDB88320, use_vpclmul=False), cert_dir=None)
+        r2 = certify_pclmul_kernel(synth_pclmul_crc32_reflected(0x82F63B78, use_vpclmul=True), cert_dir=None)
         for r in (r1, r2):
             self.assertTrue(r.passed, r)
             self.assertEqual(r.axioms, "none")
             self.assertEqual(len(r.statement_hashes), 14)
 
     def test_35_antt_sbb_borrow_and_adx32_axioms_none(self) -> None:
-        r1 = certify_sbb_borrow_kernel(synth_adx_sub_borrow_u64(8))
-        r2 = certify_sbb_borrow_kernel(synth_adx_mul_acc_u32(8))
+        r1 = certify_sbb_borrow_kernel(synth_adx_sub_borrow_u64(8), cert_dir=None)
+        r2 = certify_sbb_borrow_kernel(synth_adx_mul_acc_u32(8), cert_dir=None)
         for r in (r1, r2):
             self.assertTrue(r.passed, r)
             self.assertEqual(r.axioms, "none")
             self.assertEqual(len(r.statement_hashes), 17)
 
     def test_36_antt_vpmaddwd_and_vpaddd_axioms_none(self) -> None:
-        r1 = certify_vpmadd_kernel(synth_avx2_dot_i16_i32(4))
-        r2 = certify_vpmadd_kernel(synth_avx2_dot_i8_i32(a_signed=True, b_signed=True, unroll=4))
+        r1 = certify_vpmadd_kernel(synth_avx2_dot_i16_i32(4), cert_dir=None)
+        r2 = certify_vpmadd_kernel(synth_avx2_dot_i8_i32(a_signed=True, b_signed=True, unroll=4), cert_dir=None)
         for r in (r1, r2):
             self.assertTrue(r.passed, r)
             self.assertEqual(r.axioms, "none")
