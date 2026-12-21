@@ -9,8 +9,10 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from . import antt_cert, cegis_synth, smt_verify
@@ -72,7 +74,60 @@ def kernel(spec, enabled):
     return build(encode(describe(spec)), tuple(f for f in FEATURES if f in enabled))
 
 
-def machine(k):
+def _serialize_kernel_for_worker(k):
+    s = k.spec
+    return encode(
+        dict(
+            symbol=k.symbol,
+            abi_sig=k.abi_sig,
+            required_features=list(k.required_features),
+            code_bytes=k.code_bytes.hex(),
+            code_end=k.code_end,
+            code_sha256=digest(k.code_bytes),
+            spec=dict(
+                kind=s.kind,
+                predicate=s.predicate.bits256 if s.predicate is not None else None,
+                transform=s.transform.to_bytes().hex() if s.transform is not None else None,
+                reduce_op=s.reduce_op,
+                param_kind=s.param_kind,
+                direction=s.direction,
+            ),
+        )
+    )
+
+
+def _deserialize_kernel_for_worker(payload):
+    d = json.loads(payload)
+    sd = d["spec"]
+    spec = LoopSpec(
+        kind=sd["kind"],
+        predicate=BytePredicate(sd["predicate"]) if sd["predicate"] is not None else None,
+        transform=ByteTransform(tuple(bytes.fromhex(sd["transform"]))) if sd["transform"] else None,
+        reduce_op=sd["reduce_op"],
+        param_kind=sd["param_kind"],
+        direction=sd["direction"],
+    )
+    code_bytes = bytes.fromhex(d["code_bytes"])
+    code_sha = digest(code_bytes)
+    if code_sha != d["code_sha256"]:
+        raise ValueError("CEGIS worker code digest mismatch")
+    return cegis_synth.SynthesizedKernel(
+        spec=spec,
+        symbol=d["symbol"],
+        abi_sig=d["abi_sig"],
+        required_features=tuple(d["required_features"]),
+        predicate_plan=None,
+        transform_plan=None,
+        asm_source="",
+        hot_loop_asm="",
+        code_bytes=code_bytes,
+        code_end=int(d["code_end"]),
+        code_sha256=code_sha,
+        text_offset_map={},
+    )
+
+
+def _machine_in_process(k):
     # The LLVM guard rules out all shifted overlap. Avoid rerunning the
     # standalone verifier's extra arbitrary-length scalar fallback cases.
     result = smt_verify.verify_kernel_dual_smt(k, lengths=(32,), check_aliasing=False)
@@ -80,11 +135,61 @@ def machine(k):
         raise ValueError(f"CEGIS machine proof failed: {result}")
     if k.spec.kind in ("scan_and_copy", "lane_map"):
         for backend in (smt_verify._BitwuzlaBackend, smt_verify._Z3Backend):
-            status, details = smt_verify._sym_exec_kernel(
-                backend(), k, length=32, dst_base=0x100000, src_base=0x100000
-            )
+            try:
+                status, details = smt_verify._sym_exec_kernel(
+                    backend(), k, length=32, dst_base=0x100001, src_base=0x100001
+                )
+            except AssertionError as exc:
+                raise ValueError(f"CEGIS in-place machine proof failed: {exc}") from exc
             if status != "unsat" or not details.get("paths"):
                 raise ValueError("CEGIS in-place machine proof failed")
+    return digest(k.code_bytes)
+
+
+def _machine_worker_main():
+    """Subprocess worker entry point: emit code digest ONLY after the entire proof passes."""
+    try:
+        # Disable core dumps so a native solver signal crash never stalls WSL crash capture.
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ValueError, OSError):
+        pass
+    payload = sys.stdin.buffer.read()
+    k = _deserialize_kernel_for_worker(payload)
+    print(_machine_in_process(k))
+
+
+def _machine_worker_cmd():
+    return [
+        sys.executable,
+        "-B",
+        "-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from pare_x86_cegis_vec.proof import _machine_worker_main; "
+        "_machine_worker_main()",
+        str(Path(__file__).resolve().parents[1]),
+    ]
+
+
+def machine(k):
+    """Fail-closed subprocess-isolated machine-code proof with 1 fresh retry on signal crash."""
+    payload = _serialize_kernel_for_worker(k)
+    expected_sha = digest(k.code_bytes).encode()
+    cmd = _machine_worker_cmd()
+    run = subprocess.run(cmd, input=payload, capture_output=True)
+    retried = run.returncode < 0
+    if retried:
+        print(
+            f"warning: CEGIS machine verifier terminated by signal {-run.returncode}, "
+            "retrying entire proof",
+            file=sys.stderr,
+        )
+        run = subprocess.run(cmd, input=payload, capture_output=True)
+    if run.returncode != 0:
+        detail = run.stderr.decode(errors="replace").strip()
+        raise ValueError(f"CEGIS machine verifier exited {run.returncode}: {detail}")
+    if run.stdout.strip() != expected_sha:
+        raise ValueError("CEGIS machine verifier returned unexpected digest")
+    return retried
 
 
 def replay(k, root):

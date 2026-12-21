@@ -19,10 +19,16 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import replace
+from hashlib import sha256
+import os
 from pathlib import Path
 import random
+import re
+import signal
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -50,6 +56,7 @@ from pare_x86_cegis_vec import (
     verify_lane_program_transform,
 )
 from pare_x86_cegis_vec.census_bench import _assert_train50_path
+from pare_x86_cegis_vec import cegis_synth, proof
 
 
 # ---------------------------------------------------------------------------
@@ -1015,6 +1022,202 @@ exit:
         with ExecutableKernel(kernel) as ek:
             got = ek.fn(arr, len(payload))
         self.assertEqual(got, 43)
+
+    # =======================================================================
+    # Group G: Iter 14 Soundness Hardening Adversarial Traps (C1-C5, 6 tests)
+    # =======================================================================
+
+    @staticmethod
+    def _mutate_kernel_asm(k, old: str, new: str, tag: str, count: int = 1):
+        assert k.asm_source.count(old) >= 1, f"pattern not found for {tag}: {old!r}"
+        asm = k.asm_source.replace(old, new, count)
+        m = re.search(r"__pare_code_end_(\S+):", k.asm_source)
+        assert m is not None
+        sym = m.group(1)
+        code, offsets = cegis_synth._assemble_kernel(sym, asm)
+        return replace(
+            k,
+            asm_source=asm,
+            code_bytes=code,
+            code_end=offsets["__pare_code_end_" + sym],
+            code_sha256=sha256(code).hexdigest(),
+            text_offset_map=offsets,
+            symbol="__pare_cv_test_mutant_" + tag,
+        )
+
+    def test_55_trap_c1_uninitialized_caller_saved_gpr_rejected(self) -> None:
+        quote = BytePredicate.from_bytes([ord('"')])
+        k_cnt = proof.kernel(LoopSpec("count_match", predicate=quote), ("avx2", "bmi1", "popcnt"))
+        # Control passes
+        self.assertTrue(verify_kernel_dual_smt(k_cnt, lengths=(32,), check_aliasing=False).verified)
+        # C1 mutant: drop `xor eax, eax` so accumulator depends on arbitrary entry RAX
+        m1 = self._mutate_kernel_asm(k_cnt, "    xor eax, eax\n", "", "c1_no_xor_eax")
+        res = verify_kernel_dual_smt(m1, lengths=(32,), check_aliasing=False)
+        self.assertFalse(res.verified)
+        self.assertEqual(res.bitwuzla_status, "sat")
+        self.assertEqual(res.z3_status, "sat")
+        with self.assertRaises(ValueError):
+            proof.machine(m1)
+
+    def test_56_trap_c1_uninitialized_ymm_register_rejected(self) -> None:
+        rnd = BytePredicate(int.from_bytes(sha256(b"audit").digest(), "little"))
+        k_scan = proof.kernel(LoopSpec("scan_until", predicate=rnd), ("avx2", "bmi1", "popcnt"))
+        self.assertTrue(verify_kernel_dual_smt(k_scan, lengths=(32,), check_aliasing=False).verified)
+        zero_line = next(
+            ln for ln in k_scan.asm_source.splitlines()
+            if re.fullmatch(r"\s*vpxor (ymm\d+), \1, \1", ln)
+        )
+        m2 = self._mutate_kernel_asm(k_scan, zero_line + "\n", "", "c1_no_vpxor_ymm")
+        res = verify_kernel_dual_smt(m2, lengths=(32,), check_aliasing=False)
+        self.assertFalse(res.verified)
+        self.assertEqual(res.bitwuzla_status, "sat")
+        self.assertEqual(res.z3_status, "sat")
+        with self.assertRaises(ValueError):
+            proof.machine(m2)
+
+    def test_57_trap_c2_scaled_and_displaced_lut_index_rejected(self) -> None:
+        quote = BytePredicate.from_bytes([ord('"')])
+        k_copy = proof.kernel(LoopSpec("scan_and_copy", predicate=quote), ("avx2", "bmi1", "popcnt"))
+        self.assertTrue(verify_kernel_dual_smt(k_copy, lengths=(32,), check_aliasing=False).verified)
+        for tag, replacement in (
+            ("c2_scaled_lut", "    cmp byte ptr [r9 + rcx*2], 0\n"),
+            ("c2_disp_pos256", "    cmp byte ptr [r9 + rcx + 256], 0\n"),
+            ("c2_disp_neg1", "    cmp byte ptr [r9 + rcx - 1], 0\n"),
+        ):
+            mut = self._mutate_kernel_asm(k_copy, "    cmp byte ptr [r9 + rcx], 0\n", replacement, tag)
+            res = verify_kernel_dual_smt(mut, lengths=(32,), check_aliasing=False)
+            self.assertFalse(res.verified, f"{tag} was falsely verified")
+            self.assertEqual(res.bitwuzla_status, "sat", tag)
+            self.assertEqual(res.z3_status, "sat", tag)
+            with self.assertRaises(ValueError):
+                proof.machine(mut)
+
+    def test_58_trap_c3_wide_scalar_memory_access_rejected(self) -> None:
+        quote = BytePredicate.from_bytes([ord('"')])
+        k_copy = proof.kernel(LoopSpec("scan_and_copy", predicate=quote), ("avx2", "bmi1", "popcnt"))
+        # C3a: 2-byte WORD load reads 1 byte past group end at index 31
+        m_load = self._mutate_kernel_asm(
+            k_copy,
+            "    movzx ecx, byte ptr [rsi + rax]\n",
+            "    movzx ecx, word ptr [rsi + rax]\n    movzx ecx, cl\n",
+            "c3_word_load",
+        )
+        res_load = verify_kernel_dual_smt(m_load, lengths=(32,), check_aliasing=False)
+        self.assertFalse(res_load.verified)
+        self.assertEqual(res_load.bitwuzla_status, "sat")
+        self.assertEqual(res_load.z3_status, "sat")
+        with self.assertRaises(ValueError):
+            proof.machine(m_load)
+
+        # C3b: 2-byte WORD store writes 1 byte past group end at index 31
+        m_store = self._mutate_kernel_asm(
+            k_copy,
+            "    mov byte ptr [rdi + rax], cl\n",
+            "    mov word ptr [rdi + rax], cx\n",
+            "c3_word_store",
+        )
+        res_store = verify_kernel_dual_smt(m_store, lengths=(32,), check_aliasing=False)
+        self.assertFalse(res_store.verified)
+        self.assertEqual(res_store.bitwuzla_status, "sat")
+        self.assertEqual(res_store.z3_status, "sat")
+        with self.assertRaises(ValueError):
+            proof.machine(m_store)
+
+    def test_59_trap_c4_vmovdqa_unaligned_load_and_store_rejected(self) -> None:
+        quote = BytePredicate.from_bytes([ord('"')])
+        k_scan = proof.kernel(LoopSpec("scan_until", predicate=quote), ("avx2", "bmi1", "popcnt"))
+        m_load = self._mutate_kernel_asm(
+            k_scan, "vmovdqu ymm0, [rdi + rax]", "vmovdqa ymm0, [rdi + rax]", "c4_vmovdqa_load"
+        )
+        res_load = verify_kernel_dual_smt(m_load, lengths=(32,), check_aliasing=False)
+        self.assertFalse(res_load.verified)
+        self.assertEqual(res_load.bitwuzla_status, "sat")
+        self.assertEqual(res_load.z3_status, "sat")
+        with self.assertRaises(ValueError):
+            proof.machine(m_load)
+
+        tr_flip = ByteTransform.from_callable(lambda b: b ^ 0x5A)
+        k_map = proof.kernel(LoopSpec("lane_map", transform=tr_flip), ("avx2", "bmi1", "popcnt"))
+        store_line = next(ln for ln in k_map.asm_source.splitlines() if "vmovdqu [rdi + rax]," in ln)
+        m_store = self._mutate_kernel_asm(
+            k_map, store_line, store_line.replace("vmovdqu", "vmovdqa", 1), "c4_vmovdqa_store"
+        )
+        res_store = verify_kernel_dual_smt(m_store, lengths=(32,), check_aliasing=False)
+        self.assertFalse(res_store.verified)
+        self.assertEqual(res_store.bitwuzla_status, "sat")
+        self.assertEqual(res_store.z3_status, "sat")
+        with self.assertRaises(ValueError):
+            proof.machine(m_store)
+
+    def test_60_c5_proof_machine_subprocess_signal_retry_and_fail_closed(self) -> None:
+        quote = BytePredicate.from_bytes([ord('"')])
+        k_scan = proof.kernel(LoopSpec("scan_until", predicate=quote), ("avx2", "bmi1", "popcnt"))
+        real_cmd = proof._machine_worker_cmd()
+
+        # (a) Signal crash on attempt 1 + clean pass on attempt 2 -> retries once and succeeds!
+        with tempfile.TemporaryDirectory() as td:
+            counter_file = Path(td) / "count.txt"
+            once_script = "\n".join([
+                "import os, pathlib, resource, signal, sys",
+                "resource.setrlimit(resource.RLIMIT_CORE, (0, 0))",
+                f"p = pathlib.Path({str(counter_file)!r})",
+                "n = int(p.read_text()) if p.exists() else 0",
+                "p.write_text(str(n + 1))",
+                "data = sys.stdin.buffer.read()",
+                "if n == 0:",
+                f"    print({k_scan.code_sha256!r}, flush=True)",
+                "    os.kill(os.getpid(), signal.SIGSEGV)",
+                f"sys.path.insert(0, {str(TOOLS_DIR)!r})",
+                "from pare_x86_cegis_vec.proof import _deserialize_kernel_for_worker, _machine_in_process",
+                "print(_machine_in_process(_deserialize_kernel_for_worker(data)))",
+            ])
+            with patch.object(proof, "_machine_worker_cmd", return_value=[sys.executable, "-B", "-c", once_script]):
+                retried = proof.machine(k_scan)
+            self.assertTrue(retried)
+            self.assertEqual(int(counter_file.read_text()), 2)
+
+        # (b) Signal crash on BOTH attempts -> fails closed even with fake stdout, NEVER caches!
+        with tempfile.TemporaryDirectory() as td:
+            counter_file = Path(td) / "crash_count.txt"
+            double_crash_script = (
+                "import os, pathlib, resource, signal, sys; "
+                "resource.setrlimit(resource.RLIMIT_CORE, (0, 0)); "
+                f"p = pathlib.Path({str(counter_file)!r}); "
+                "n = int(p.read_text()) if p.exists() else 0; "
+                "p.write_text(str(n + 1)); "
+                "sys.stdin.buffer.read(); "
+                f"print({k_scan.code_sha256!r}, flush=True); "
+                "os.kill(os.getpid(), signal.SIGSEGV)"
+            )
+            cache_dir = Path(td) / "cache"
+            with patch.dict(os.environ, {"PARE_CACHE": str(cache_dir)}):
+                with patch.object(
+                    proof, "_machine_worker_cmd", return_value=[sys.executable, "-B", "-c", double_crash_script]
+                ):
+                    with self.assertRaises(ValueError):
+                        proof.certify(k_scan)
+            self.assertEqual(int(counter_file.read_text()), 2)
+            # Zero proof JSON files cached on crash!
+            self.assertEqual(list(cache_dir.rglob("*.json")), [])
+
+        # (c) Non-signal error exit -> fails immediately WITHOUT retry!
+        with tempfile.TemporaryDirectory() as td:
+            counter_file = Path(td) / "err_count.txt"
+            err_script = (
+                "import pathlib, sys; "
+                f"p = pathlib.Path({str(counter_file)!r}); "
+                "n = int(p.read_text()) if p.exists() else 0; "
+                "p.write_text(str(n + 1)); "
+                "sys.stdin.buffer.read(); "
+                "sys.exit(1)"
+            )
+            with patch.object(proof, "_machine_worker_cmd", return_value=[sys.executable, "-B", "-c", err_script]):
+                with self.assertRaises(ValueError):
+                    proof.machine(k_scan)
+            self.assertEqual(int(counter_file.read_text()), 1)
+
+        # Sanity: real command works cleanly without retry
+        self.assertEqual(real_cmd[0], sys.executable)
 
 
 if __name__ == "__main__":
