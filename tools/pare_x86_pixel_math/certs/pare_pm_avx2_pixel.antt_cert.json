@@ -1,0 +1,33 @@
+{
+  "all_certified_encodings": {
+    "vpackssdw ymm0, ymm0, ymm0": "c5fd6bc0",
+    "vpackssdw ymm4, ymm4, ymm4": "c5dd6be4",
+    "vpackssdw ymm4, ymm4, ymm5": "c5dd6be5",
+    "vpackuswb ymm0, ymm0, ymm0": "c5fd67c0",
+    "vpackuswb ymm1, ymm1, ymm2": "c5f567ca",
+    "vpackuswb ymm4, ymm4, ymm4": "c5dd67e4",
+    "vpackuswb ymm4, ymm4, ymm6": "c5dd67e6",
+    "vpaddb ymm3, ymm3, ymm4": "c5e5fcdc",
+    "vpaddd ymm4, ymm4, ymm10": "c4c15dfee2",
+    "vperm2i128 ymm8, ymm0, ymm4, 0x20": "c4637d46c420",
+    "vpmaddwd ymm4, ymm4, ymm5": "c5ddf5e5",
+    "vpmovzxbd ymm0, xmm0": "c4e27d31c0",
+    "vpmulld ymm1, ymm8, ymm1": "c4e23d40c9",
+    "vpmulld ymm10, ymm0, ymm10": "c4427d40d2",
+    "vpmullw ymm4, ymm1, ymm3": "c5f5d5e3",
+    "vpshufb ymm0, ymm0, ymm1": "c4e27d00c1",
+    "vpshufb ymm3, ymm1, ymm13": "c4c27500dd",
+    "vpshufb ymm4, ymm4, ymm14": "c4c25d00e6",
+    "vpsrad ymm4, ymm4, 8": "c5dd72e408",
+    "vpsubb ymm0, ymm0, ymm1": "c5fdf8c1"
+  },
+  "antt_core_summary": "\"/home/micah/work/pare-ood/wt-iter15-t3-pixelmath/target/antt_pixel_math_cache\": 457 modules checked; not checked: 0 files with statements alone, 0 second files with the same items; not read: 1 other file, the folder \"/home/micah/work/pare-ood/wt-iter15-t3-pixelmath/target/antt_pixel_math_cache/records\"\nchecked: 38284 items\n-- content hash of the statement of \"PixelMathCert.Avx2Pixel.all_certs\": 66179d5fb12219974fda4d74d5bd75457f7b61ea17dc7f29512f87593bd6992f; 0 level parameters\n-- it rests on 14731 other items; items that took an answer from native code: 4867; axioms: none\npassed",
+  "antt_summary": "antt-project.json: 1 library checked together: 2 module(s), 69 declaration(s) admitted, 0 not, in 0.52 s",
+  "axioms": "none",
+  "declarations_admitted": 69,
+  "module": "PixelMathCert.Avx2Pixel",
+  "passed": true,
+  "statement_hashes": {
+    "PixelMathCert.Avx2Pixel.all_certs": "66179d5fb12219974fda4d74d5bd75457f7b61ea17dc7f29512f87593bd6992f"
+  }
+}
