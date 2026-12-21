@@ -91,6 +91,16 @@ from .bench import (
     run_guard_page_test_dot,
     run_guard_page_test_wide_math,
 )
+from .proof import (
+    Crc32Spec,
+    DotSpec,
+    WideMathSpec,
+    certify,
+    embed,
+    linked,
+    synth as synth_spec,
+)
+from .ir_rewrite import rewrite
 
 __all__ = [
     "Crc32FoldConstants",
@@ -152,4 +162,12 @@ __all__ = [
     "run_guard_page_test_crc",
     "run_guard_page_test_dot",
     "run_guard_page_test_wide_math",
+    "Crc32Spec",
+    "DotSpec",
+    "WideMathSpec",
+    "certify",
+    "embed",
+    "linked",
+    "synth_spec",
+    "rewrite",
 ]
