@@ -357,7 +357,7 @@ def synthesize(source, ir, record, name, suffix, rewrite, certify):
         record[f"{name}_kernels"] = [certify(spec) for spec in specs.values()]
     except Exception as exc:
         # A damaged certificate cannot be treated as an ordinary pattern miss.
-        if name in ("bitpack", "pixel_math"):
+        if name in ("mathsynth", "codec_opt", "bitpack", "pixel_math"):
             raise CertificationError(f"{name}: {exc}") from exc
         raise
     record[f"{name}_cert_ns"] = perf_counter_ns() - start
@@ -414,6 +414,16 @@ def rewritten_loops(record):
             if "header" in site}
 
 
+def codec_opt(source, ir, record):
+    from pare_x86_codec_opt.ir_rewrite import rewrite
+    from pare_x86_codec_opt.proof import certify
+
+    def scan(text):
+        return rewrite(text, reserved=rewritten_loops(record))
+
+    return synthesize(source, ir, record, "codec_opt", ".pare-co.ll", scan, certify)
+
+
 def bitpack(source, ir, record):
     from pare_x86_bitpack.ir_rewrite import rewrite as bitpack_rewrite
     from pare_x86_bitpack.proof import certify as bitpack_certify
@@ -439,7 +449,10 @@ def pixel_math(source, ir, record):
 SYNTH_PASSES = {
     "cegis_vec": cegis_vec,
     "loopsynth": loopsynth,
+    # MathSynth skips modules already containing its symbols. CodecOpt
+    # can introduce those same CRC calls when splitting a fused loop.
     "mathsynth": mathsynth,
+    "codec_opt": codec_opt,
     "bitpack": bitpack,
     "pixel_math": pixel_math,
 }
@@ -749,7 +762,16 @@ def replacements(ctx, names, td, original=None):
             objects[leaf_obj.name] = leaf_obj
             leaf_digest = digest(leaf_obj.read_bytes())
             for record in records:
-                if record.get(f"{name}_sites") and record["member"] in objects:
+                if record["member"] not in objects:
+                    continue
+                if name in ("mathsynth", "codec_opt"):
+                    used = any(sym in kernels for site in record.get("codec_opt_sites", ())
+                               for sym in site["symbols"])
+                    if name == "mathsynth":
+                        used = used or record.get("mathsynth_sites")
+                else:
+                    used = record.get(f"{name}_sites")
+                if used:
                     record[f"{name}_object_sha256"] = leaf_digest
 
         if leaves["cegis_vec"]:
@@ -758,9 +780,19 @@ def replacements(ctx, names, td, original=None):
         if leaves["loopsynth"]:
             from pare_x86_loopsynth.proof import embed, synth
             add_leaves("loopsynth", {sym: synth(spec) for sym, spec in leaves["loopsynth"].items()}, embed)
+        # CodecOpt delegates CRC proofs to MathSynth even standalone.
+        # Keep one definition per symbol across both passes and all CGUs.
+        for symbol in list(leaves["codec_opt"]):
+            if symbol.startswith("__pare_ms_"):
+                spec = leaves["codec_opt"].pop(symbol)
+                if leaves["mathsynth"].setdefault(symbol, spec) != spec:
+                    raise CertificationError(f"conflicting CRC specs for {symbol}")
         if leaves["mathsynth"]:
             from pare_x86_math_synth.proof import embed as math_embed
             add_leaves("mathsynth", leaves["mathsynth"], math_embed)
+        if leaves["codec_opt"]:
+            from pare_x86_codec_opt.proof import embed as codec_embed
+            add_leaves("codec_opt", leaves["codec_opt"], codec_embed)
         if leaves["bitpack"]:
             from pare_x86_bitpack.proof import embed as bitpack_embed
             add_leaves("bitpack", leaves["bitpack"], bitpack_embed)
@@ -1013,6 +1045,9 @@ def run_compiler(rustc, args, stack):
         if b"__pare_ms_" in data:
             from pare_x86_math_synth.proof import linked as math_linked
             collect("mathsynth", math_linked)
+        if b"__pare_co_" in data:
+            from pare_x86_codec_opt.proof import linked as codec_linked
+            collect("codec_opt", codec_linked)
         if b"__pare_bp_" in data:
             from pare_x86_bitpack.proof import linked as bitpack_linked
             collect("bitpack", bitpack_linked)
