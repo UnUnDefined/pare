@@ -8,8 +8,42 @@ use super::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    ffi::CString,
+    ffi::{c_char, CStr, CString},
 };
+
+// Resolve the extra C builders from precisely the loaded LLVM DSO. A
+// process can have several libLLVM versions, each with its own contexts.
+unsafe fn fp_builder(api: &Api, name: &CStr) -> Result<Handle> {
+    #[repr(C)]
+    struct DlInfo {
+        file: *const c_char,
+        base: Handle,
+        symbol: *const c_char,
+        address: Handle,
+    }
+    unsafe extern "C" {
+        fn dladdr(address: Handle, info: *mut DlInfo) -> i32;
+        fn dlopen(file: *const c_char, flags: i32) -> Handle;
+        fn dlsym(lib: Handle, name: *const c_char) -> Handle;
+        fn dlclose(lib: Handle) -> i32;
+    }
+    let mut info = std::mem::MaybeUninit::uninit();
+    if dladdr(api.LLVMTypeOf as Handle, info.as_mut_ptr()) == 0 {
+        return Err("cannot locate loaded LLVM".into());
+    }
+    const RTLD_NOW_NOLOAD: i32 = 2 | 4; // Linux
+    let lib = dlopen(info.assume_init().file, RTLD_NOW_NOLOAD);
+    if lib.is_null() {
+        return Err("cannot reopen loaded LLVM".into());
+    }
+    let ptr = dlsym(lib, name.as_ptr());
+    // The original Api still owns its reference for the entire rewrite.
+    dlclose(lib);
+    if ptr.is_null() {
+        return Err(format!("missing LLVM symbol {name:?}").into());
+    }
+    Ok(ptr)
+}
 
 #[derive(Default)]
 struct Locals {
@@ -120,6 +154,13 @@ impl Emitter<'_> {
         let v = match operand {
             Operand::Local(key) => self.locals.value(key)?,
             Operand::Null => (self.extra.LLVMConstNull)(self.abi_type("ptr")?),
+            Operand::Float { width, bits } => {
+                let ty = self.abi_type(if width == 32 { "f32" } else { "f64" })?;
+                let int = (a.LLVMConstInt)((a.LLVMIntTypeInContext)(self.m.ctx, width), bits, 0);
+                let cast: unsafe extern "C" fn(Handle, Handle) -> Handle =
+                    std::mem::transmute(fp_builder(a, c"LLVMConstBitCast")?);
+                cast(int, ty)
+            }
             Operand::Int { width, bits } => {
                 (a.LLVMConstInt)((a.LLVMIntTypeInContext)(self.m.ctx, width), bits, 0)
             }
@@ -527,8 +568,10 @@ unsafe fn rewrite(
     let post_add = site
         .post_add
         .map(|s| {
-            int_width(site.output).ok_or("post_add requires integer result")?;
-            emit.operand(Operand::Local(s), ret)
+            if !matches!(site.output, "f32" | "f64") {
+                int_width(site.output).ok_or("post_add requires numeric result")?;
+            }
+            emit.operand(s, ret)
         })
         .transpose()?;
     let ty = (a.LLVMFunctionType)(ret, types.as_mut_ptr(), types.len() as u32, 0);
@@ -607,7 +650,13 @@ unsafe fn rewrite(
     let not_found =
         needs_not_found.then(|| (a.LLVMBuildICmp)(b, 32, call, len, name("not_found").as_ptr())); // eq
     let result = if let Some(seed) = post_add {
-        (extra.LLVMBuildAdd)(b, seed, call, name("final").as_ptr())
+        let add = if matches!(site.output, "f32" | "f64") {
+            type Add = unsafe extern "C" fn(Handle, Handle, Handle, *const c_char) -> Handle;
+            std::mem::transmute::<Handle, Add>(fp_builder(a, c"LLVMBuildFAdd")?)
+        } else {
+            extra.LLVMBuildAdd
+        };
+        add(b, seed, call, name("final").as_ptr())
     } else {
         call
     };
@@ -653,10 +702,8 @@ pub fn apply(m: &mut Module, sites: Vec<Site>) -> Result<()> {
     }
     let mut targets = HashSet::new();
     for site in &sites {
-        if site.inputs.iter().any(|ty| matches!(*ty, "f32" | "f64"))
-            && !is_x86_feature_detected!("fma")
-        {
-            return Err("floating-point leaves require FMA".into());
+        if site.requires_fma && !is_x86_feature_detected!("fma") {
+            return Err("fused floating-point leaves require FMA".into());
         }
         if !targets.insert((site.function, site.preheader, site.header)) {
             return Err("duplicate rewrite edge".into());

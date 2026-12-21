@@ -164,6 +164,7 @@ pub enum Operand<'a> {
     Local(&'a str),
     Null,
     Int { width: u32, bits: u64 },
+    Float { width: u32, bits: u64 },
 }
 
 pub enum Argument<'a> {
@@ -192,6 +193,7 @@ pub struct Pair<'a> {
 
 pub struct Site<'a> {
     pub legacy: bool,
+    pub requires_fma: bool,
     pub function: &'a str,
     pub preheader: &'a str,
     pub header: &'a str,
@@ -200,7 +202,7 @@ pub struct Site<'a> {
     pub incoming: Bindings<'a>,
     pub early: Option<(&'a str, Bindings<'a>)>,
     pub base_ptr: Option<&'a str>,
-    pub post_add: Option<&'a str>,
+    pub post_add: Option<Operand<'a>>,
     pub disjoint_pairs: Vec<Pair<'a>>,
     pub threshold: u64,
     pub stride: u64,
@@ -250,6 +252,16 @@ fn operand(key: &str, legacy: bool) -> Result<Operand<'_>> {
         return Ok(Operand::Null);
     }
     let (ty, digits) = literal.split_once(':').ok_or("invalid constant")?;
+    if !legacy && matches!(ty, "f32" | "f64") {
+        let bits = digits.parse::<u64>()?;
+        if !digits.bytes().all(|c| c.is_ascii_digit()) || (ty == "f32" && bits > u32::MAX as u64) {
+            return Err("invalid floating-point bits".into());
+        }
+        return Ok(Operand::Float {
+            width: if ty == "f32" { 32 } else { 64 },
+            bits,
+        });
+    }
     let width = int_width(ty).ok_or("expected integer constant")?;
     if (legacy && matches!(width, 1 | 16)) || (width == 1 && !matches!(digits, "0" | "1")) {
         return Err(format!("invalid {ty} constant").into());
@@ -375,7 +387,14 @@ fn site(mut obj: Object<'_>, legacy: bool) -> Result<Site<'_>> {
         .transpose()?;
     let post_add = obj
         .remove("post_add")
-        .map(|v| ssa(v.string()?))
+        .map(|v| {
+            let key = v.string()?;
+            if !legacy && matches!(output, "f32" | "f64") {
+                operand(key, false)
+            } else {
+                ssa(key).map(Operand::Local)
+            }
+        })
         .transpose()?;
     let disjoint_pairs = obj
         .remove("disjoint_pairs")
@@ -412,9 +431,21 @@ fn site(mut obj: Object<'_>, legacy: bool) -> Result<Site<'_>> {
         }
         _ => return Err("unknown exit mode".into()),
     };
-    obj.remove("tv_proof").map(Json::object).transpose()?;
+    if let Some(meta) = obj.remove("tv_proof") {
+        let mut proof = meta.object()?;
+        if cert.starts_with("fp:") {
+            let reduction = matches!(output, "f32" | "f64");
+            match take(&mut proof, "fp_policy")?.string()? {
+                "opt_in" if std::env::var("PARE_FP_REASSOC").as_deref() == Ok("1") => (),
+                "ir_reassoc" if reduction => (),
+                "exact" if !reduction => (),
+                _ => return Err("fp_reassoc_disabled or invalid FP policy".into()),
+            }
+        }
+    }
     let s = Site {
         legacy,
+        requires_fma: cert.starts_with("fp:fma_") || cert.starts_with("fp:dot_"),
         function: take(&mut obj, "function")?.string()?,
         preheader: take(&mut obj, "preheader")?.string()?,
         header: take(&mut obj, "header")?.string()?,

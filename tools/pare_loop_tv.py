@@ -19,11 +19,11 @@ import sys
 import z3
 
 if __package__:
-    from .pare_tv import transforms
+    from .pare_tv import fp, transforms
     from .pare_tv.llvm import Function, Reject, module, require
     from .pare_tv.prove import BYTE_CLASSES, CHECKED, COUNT, COUNT_LUT, DELIM, HAM, REDUCE, SCAN, SEEDED, SUM, Validator
 else:
-    from pare_tv import transforms
+    from pare_tv import fp, transforms
     from pare_tv.llvm import Function, Reject, module, require
     from pare_tv.prove import BYTE_CLASSES, CHECKED, COUNT, COUNT_LUT, DELIM, HAM, REDUCE, SCAN, SEEDED, SUM, Validator
 
@@ -50,6 +50,8 @@ def expected_abi(site):
         return [byte, "usize", "u8"], "usize"
     if key == HAM:
         return [byte, byte, "usize"], "usize"
+    if key in fp.ABIS:
+        return fp.ABIS[key]
     if key in transforms.ABIS:
         return transforms.ABIS[key]
     if key == SEEDED:
@@ -150,9 +152,9 @@ def _validate(raw, findings, cert_keys, timeout_ms, emit_plan):
                                          and src.bb == length.bb == r.pre),
                                     "merged_control_search")
                         # Model validation also covers legacy narrow sums.
-                        # Discovery only emits a 64-bit SSA post-add.
+                        # Floating point seeds use the output width.
                         if emit_plan and "post_add" in site:
-                            require(table[key][1] in ("usize", "u64", "i64"), "post_add_width")
+                            require(table[key][1] in ("usize", "u64", "i64", "f32", "f64"), "post_add_width")
                         covered.update(r.blocks)
                         sites.append(site)
                     except Reject as exc:
