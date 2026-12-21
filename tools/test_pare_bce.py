@@ -484,6 +484,97 @@ join:"""))
         self.assertEqual(plan["sites"][-1]["guard"]["op"], "icmp")
 
 
+class Profitability(Checked):
+    def filtered(self, raw, reason):
+        strict = self.plan(raw)
+        self.assertEqual(strict["sites"], [])
+        self.assertIn(reason, [d["reason"] for d in strict["diagnostics"]])
+        full = bce.discover_bce(raw, strict_profitability=False)
+        self.assertEqual(full["stats"]["versioned_loops"], 1)
+
+    def test_call(self):
+        self.filtered(loop(decl="declare void @visit()", body="call void @visit()"), "loop_call")
+
+    def test_intrinsic(self):
+        raw = loop(decl="declare i64 @llvm.ctpop.i64(i64)",
+                   body="%bits = call i64 @llvm.ctpop.i64(i64 %iv)")
+        self.assertEqual(self.plan(raw)["stats"]["versioned_loops"], 1)
+
+    def test_state_machine(self):
+        raw = loop(body="""store i64 %iv, ptr %p
+ switch i64 %iv, label %exit [i64 1, label %again i64 2, label %again]
+again:""")
+        self.filtered(raw, "version_state_machine")
+
+    def test_scalar_cursor(self):
+        raw = loop(body="""%item = load i8, ptr %p
+ %stop = icmp eq i8 %item, 10
+ br i1 %stop, label %exit, label %advance
+advance:
+ store i64 %iv, ptr %p""")
+        self.filtered(raw, "version_state_machine")
+
+    def test_instruction_cap(self):
+        self.filtered(loop(body="store i64 %iv, ptr %p\n" * 45), "version_size")
+
+    def test_block_cap(self):
+        self.filtered(loop(body="".join(f"br label %b{i}\nb{i}:\n" for i in range(4))),
+                      "version_size")
+
+    def test_three_proved_checks(self):
+        third = COPY.replace("%second", "%third").replace("%dst", "%k").replace("write", "third_ok")
+        raw = loop(body=COPY + "\n " + third + "\n" + "store i64 %iv, ptr %p\n" * 45)
+        self.assertEqual(self.plan(raw)["stats"]["versioned_checks"], 3)
+
+    def test_function_budget(self):
+        import re
+        raw = loop().decode()
+        prefix, body = raw.split("entry:")
+        parts = [prefix, "entry: br label %entry0\n"]
+        for i in range(5):
+            region = re.sub(r"\b(entry|head|body|latch|iv|go|safe|bad|more|next|exit)\b",
+                            lambda m: m[0] + str(i), "entry:" + body)
+            parts.append(region if i == 4 else region.split("ret void")[0] + f"br label %entry{i+1}\n")
+        raw = "".join(parts).encode()
+        self.assertEqual(self.plan(raw)["stats"]["versioned_loops"], 4)
+        self.assertEqual(bce.discover_bce(raw, strict_profitability=False)["stats"]["versioned_loops"], 5)
+
+
+class Nounwind(Checked):
+    def check(self, raw, expected):
+        plan = self.plan(raw)
+        self.assertEqual(plan["stats"]["nounwind_functions"], expected)
+        self.assertEqual(plan["stats"]["newly_nounwind_functions"], len(expected))
+
+    def test_clean(self):
+        self.check(global_check(), ["probe"])
+        self.check(loop(length="%n"), ["walk"])
+
+    def test_guarded_fallback(self):
+        self.check(loop(), [])
+
+    def test_call(self):
+        for decl, site, result in [("", "", []), (" nounwind", "", ["probe"]),
+                                   ("", " nounwind", ["probe"])]:
+            self.check(branch("icmp eq i64 %i, %i", decl="declare void @work()" + decl,
+                              code="call void @work()" + site), result)
+
+    def test_already_nounwind(self):
+        self.check(global_check().replace(b") {\nentry:", b") nounwind {\nentry:"), [])
+
+    def test_live_nounwind_panic(self):
+        self.check(branch("icmp eq i64 %i, %i",
+                          decl="declare void @slice_end_index_len_fail() nounwind",
+                          code="call void @slice_end_index_len_fail()"), [])
+
+    def test_shared_panic(self):
+        self.check(branch("icmp eq i64 %i, %i", prefix="""br i1 %flag, label %check, label %bad
+check:"""), [])
+
+    def test_unrelated_invoke(self):
+        self.check(invoke_loop().replace(b"%iv, %len", b"%iv, %n"), [])
+
+
 def invoke_panic():
     return b"""declare i32 @personality(...)
 declare void @panic_bounds_check()
