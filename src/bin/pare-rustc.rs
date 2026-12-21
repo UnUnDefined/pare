@@ -18,6 +18,31 @@ fn option<'a>(args: &'a [OsString], key: &'a str) -> Option<&'a str> {
     options(args, key).next()
 }
 
+// Keep in sync with lto_enabled in the IR driver for direct links.
+fn lto_enabled(args: &[OsString]) -> bool {
+    let (mut lto, mut plugin, mut bitcode) = (false, false, false);
+    let mut args = args.iter().filter_map(|a| a.to_str());
+    while let Some(arg) = args.next() {
+        let flag = match arg {
+            "-C" | "--codegen" => args.next(),
+            _ => arg
+                .strip_prefix("-C")
+                .or_else(|| arg.strip_prefix("--codegen=")),
+        };
+        let Some(flag) = flag else { continue };
+        let (key, value) = flag.split_once('=').unwrap_or((flag, "yes"));
+        let enabled = !matches!(value, "no" | "off" | "false" | "n");
+        // rustc takes the last setting of each independent option.
+        match key {
+            "lto" => lto = enabled,
+            "linker-plugin-lto" | "linker_plugin_lto" => plugin = enabled,
+            "embed-bitcode" | "embed_bitcode" => bitcode = enabled,
+            _ => {}
+        }
+    }
+    lto || plugin || bitcode
+}
+
 fn eligible(args: &[OsString]) -> bool {
     let doctest = args.last().is_some_and(|a| a == "-")
         && args.iter().any(|a| a.as_encoded_bytes().starts_with(b"@"));
@@ -42,7 +67,9 @@ fn eligible(args: &[OsString]) -> bool {
         if kind == "bin" || args.iter().any(|a| a == "--test") {
             return true;
         }
-        if !matches!(kind, "lib" | "rlib") {
+        if !matches!(kind, "lib" | "rlib")
+            || (env::var("PARE_STRICT_LTO").as_deref() != Ok("1") && lto_enabled(args))
+        {
             return false;
         }
         return env::var("PARE_CRATES").map_or(true, |crates| {
@@ -91,12 +118,7 @@ fn main() {
         let root = env::var_os("PARE_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-        let python = env::var_os("PARE_PYTHON")
-            .or_else(|| {
-                env::var_os("VIRTUAL_ENV")
-                    .map(|v| PathBuf::from(v).join("bin/python3").into_os_string())
-            })
-            .unwrap_or_else(|| "python3".into());
+        let python = env::var_os("PARE_PYTHON").unwrap_or_else(|| "python3".into());
         let mut cmd = Command::new(python);
         let driver = if env::var_os("PARE_MODE").as_deref() == Some("ir".as_ref()) {
             cmd.env(

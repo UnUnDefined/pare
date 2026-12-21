@@ -685,7 +685,7 @@ return:
                 mock.patch.dict(os.environ, PARE_STRICT="1", PARE_PLANNER="tv"):
             os.environ.pop("PARE_PLAN", None)
             os.environ.pop("PARE_ROUNDTRIP", None)
-            objects = driver.replacements(ctx, [member], self.work)
+            objects, _ = driver.replacements(ctx, [member], self.work)
         record, = json.loads(report.read_bytes())["modules"]
         self.assertEqual(record["object_sha256"], digest(objects[member].read_bytes()))
         self.assertEqual(record["planner"], "tv")
@@ -697,6 +697,122 @@ return:
         data = json.loads(ir.with_suffix(".plan.json").read_bytes())
         self.assertEqual(data["schema"], "pare.llvm.v2")
         self.assertEqual(data["sites"], [site])
+
+    def build_scan_rlib(self, stride, *, use_path):
+        name = f"{self.root.name}_{stride}"
+        lib = self.work / f"lib{name}.rlib"
+        src = f"""
+#[inline(never)]
+pub fn {name}(s: &[u8], delim: u8) -> usize {{
+    s.iter().position(|&b| b == delim).unwrap_or(s.len())
+}}
+
+#[inline(never)]
+pub fn {name}_scan(s: &mut [u8]) {{
+    let mut z = [0u8; {stride}];
+    for v in s.chunks_exact_mut({stride}) {{
+        for j in 0..{stride} {{
+            z[j] = z[j].wrapping_add(v[j]);
+            v[j] = z[j];
+        }}
+    }}
+}}
+"""
+        env = environment(self.work, name, "ir")
+        env["PARE_PLANNER"] = "tv"
+        env["VIRTUAL_ENV"] = str(self.work / "absent")
+        if use_path:
+            del env["PARE_PYTHON"]
+            env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
+        read, write = os.pipe()
+        try:
+            env["CARGO_MAKEFLAGS"] = f"-j --jobserver-auth={read},{write}"
+            proc = subprocess.run([BIN / "pare-rustc", "rustc", "--edition=2021", "--crate-name", name,
+                                   "--crate-type=rlib", *FLAGS, "-", "-o", lib], input=src,
+                                  env=env, pass_fds=(read, write), text=True, capture_output=True)
+        finally:
+            os.close(read)
+            os.close(write)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("jobserver", proc.stderr)
+        keys = {DELIM, SCAN + str(stride)}
+        member = "pare_certs_embedded.o"
+        self.assertEqual(driver.members(lib).count(member), 1)
+        obj = self.work / member
+        obj.write_bytes(subprocess.check_output(["ar", "p", lib, member]))
+        symbols = subprocess.check_output(["readelf", "-sW", obj], text=True)
+        self.assertEqual({row[-1]: row[3:6] for line in symbols.splitlines()
+                          if (row := line.split()) and row[-1].startswith("__pare_")},
+                         {archive.symbol(self.certs[k]): ["FUNC", "WEAK", "HIDDEN"] for k in keys})
+        return name, lib, keys
+
+    def test_self_contained_rlibs(self):
+        direct = os.environ.copy()
+        direct.pop("RUSTC_WRAPPER", None)
+        externs, checks, expected = [], [], set()
+        # Both libraries need the same search leaf and a distinct scan leaf.
+        # The latter forces both archive members to be extracted at link time.
+        for stride in (2, 3):
+            name, lib, keys = self.build_scan_rlib(stride, use_path=not externs)
+            externs.extend(["--extern", f"{name}={lib}"])
+            checks.append(f"""
+let mut buf = [1u8; 384];
+{name}::{name}_scan(&mut buf);
+assert_eq!(buf[383], {384 // stride});
+assert_eq!({name}::{name}(&buf, 100), 99 * {stride});
+""")
+            expected.update(keys)
+            exe = self.work / "consumer"
+            source = "fn main() {\n" + "".join(checks) + "}\n"
+            for linker in (["-Zunstable-options", "-Clinker-features=+lld"],
+                           ["-Clinker-features=-lld", "-Clink-arg=-fuse-ld=bfd"]):
+                with self.subTest(libraries=len(checks), linker=linker):
+                    subprocess.run(["rustc", "--edition=2021", *linker, *externs, "-", "-o", exe],
+                                   env=direct, input=source, text=True, check=True)
+                    subprocess.run([exe], check=True)
+                    self.assertEqual(set(archive.audit(exe, self.certs)), expected)
+
+        # Include the normal strong archive as well, and check the wrapper's audit.
+        subprocess.run([BIN / "pare-rustc", "rustc", "--edition=2021", *externs, "-", "-o", exe],
+                       input=source, env=environment(self.work, name, "ir"), text=True, check=True)
+        audited(exe, expected)
+        doc = "/// ```\n" + "".join(f"/// {line}\n" for line in source.splitlines()) + "/// ```\npub struct Doc;"
+        subprocess.run(["rustdoc", "--test", "--edition=2021", *externs, "-"],
+                       env=direct, input=doc, text=True, check=True)
+
+    def test_lto_passthrough(self):
+        name = self.root.name
+        env = environment(self.work, name, "ir")
+        args = [BIN / "pare-rustc", "rustc", "--crate-name", name, "--edition=2021"]
+        lib = self.work / f"lib{name}.rlib"
+        exe = self.work / name
+        for out, flags in ((lib, ["-C", "lto=thin"]), (lib, ["-Clinker-plugin-lto"]),
+                           (lib, ["-Cembed-bitcode=yes"]), (lib, ["--codegen=lto=fat"]),
+                           (exe, ["-C", "lto"])):
+            with self.subTest(flags=flags):
+                kind = "--test" if out == exe else "--crate-type=rlib"
+                cmd = [*args, kind, *flags, "-", "-o", out]
+                # Library pass-through should work even with no Python installed.
+                passthrough = env if out == exe else dict(env, PARE_PYTHON=str(self.work / "absent"))
+                proc = subprocess.run(cmd, env=passthrough, input="", capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertTrue(out.is_file())
+                self.assertFalse(Path(str(out) + ".pare-ir.json").exists())
+                if out == exe:
+                    audited(out, set())
+                out.unlink()
+                proc = subprocess.run(cmd, env=dict(env, PARE_STRICT_LTO="1"),
+                                      input="", capture_output=True, text=True)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("native non-LTO objects", proc.stderr)
+                self.assertFalse(out.exists())
+
+        # Disabled codegen options must still reach the planner in strict mode.
+        subprocess.run([*args, "--crate-type=rlib", "-Clto=thin", "--codegen", "lto=false",
+                        "-Clinker-plugin-lto", "-C", "linker-plugin-lto=no", "-Cembed-bitcode=no",
+                        *FLAGS, FIX / "unknown.rs", "-o", lib],
+                       env=dict(env, PARE_STRICT_LTO="1"), check=True)
+        self.assertIn("pare_certs_embedded.o", driver.members(lib))
 
     def test_driver_rewrite_fallback(self):
         # Compile the same binary again with a corrupted plan for the exact

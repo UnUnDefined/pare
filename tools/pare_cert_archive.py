@@ -26,11 +26,26 @@ def checked(path=STORE):
     return certs
 
 
-def source(c):
+def source(c, *, weak=False):
     name = symbol(c)
     section = ".text.pare." + name.removeprefix("__pare_")
-    sig, _, result = c["abi_sig"].partition(" -> ")
     raw = ",".join(map(str, bytes.fromhex(c["bytes_hex"])))
+    if weak:
+        # A no_mangle naked function would also emit .globl, overriding .weak.
+        return f'''
+core::arch::global_asm!(r#"
+    .pushsection {section},"ax",@progbits
+    .p2align 5
+    .weak {name}
+    .hidden {name}
+    .type {name},@function
+{name}:
+    .byte {raw}
+    .size {name}, .-{name}
+    .popsection
+"#);
+'''
+    sig, _, result = c["abi_sig"].partition(" -> ")
     return f'''
 core::arch::global_asm!(".hidden {name}", ".pushsection {section},\\"ax\\",@progbits",
                         ".p2align 5", ".popsection");
@@ -43,25 +58,35 @@ pub unsafe extern "C" fn {name}({sig}) -> {result or "()"} {{
 '''
 
 
+def emit_object(certs, obj, rustc, *, weak):
+    certs = tuple(certs)
+    code = "#![no_std]\n" + "".join(source(c, weak=weak) for c in certs)
+    subprocess.run([rustc, "--edition=2024", "--crate-type=lib",
+                    "-Crelocation-model=pic", "--emit=obj", "-o", obj, "-"],
+                   input=code.encode(), check=True, close_fds=False)
+    data = obj.read_bytes()
+    sections = subprocess.check_output(["readelf", "-SW", obj], text=True)
+    by_name = {fields[0]: fields for line in sections.splitlines()
+               if (fields := line.partition("]")[2].split()) and fields[0].startswith(".text.pare.")}
+    for c in certs:
+        fields = by_name[".text.pare." + symbol(c).removeprefix("__pare_")]
+        start, size = (int(x, 16) for x in fields[3:5])
+        if (int(fields[-1]) < 32 or size != c["bytes_len"]
+                or digest(data[start:start + size]) != c["bytes_sha256"]):
+            raise ValueError(f"bad leaf section {fields[0]}")
+
+
+def emit_weak_leaf_obj(certs, used_cert_keys, out_obj, rustc="rustc"):
+    leaves = [certs[key] for key in sorted(set(used_cert_keys))]
+    emit_object(leaves, out_obj, rustc, weak=True)
+
+
 def emit(certs, out, rustc="rustc"):
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as td:
         obj = Path(td) / "pare_certs.o"
         lib = Path(td) / "libpare_certs.a"
-        code = "#![no_std]\n" + "".join(map(source, certs.values()))
-        subprocess.run([rustc, "--edition=2024", "--crate-type=lib", "--crate-name=pare_certs",
-                        "-Crelocation-model=pic", "--emit=obj", "-o", obj, "-"],
-                       input=code.encode(), check=True, close_fds=False)
-        data = obj.read_bytes()
-        sections = subprocess.check_output(["readelf", "-SW", obj], text=True)
-        by_name = {fields[0]: fields for line in sections.splitlines()
-                   if (fields := line.partition("]")[2].split()) and fields[0].startswith(".text.pare.")}
-        for c in certs.values():
-            fields = by_name[".text.pare." + symbol(c).removeprefix("__pare_")]
-            start, size = (int(x, 16) for x in fields[3:5])
-            if (int(fields[-1]) < 32 or size != c["bytes_len"]
-                    or digest(data[start:start + size]) != c["bytes_sha256"]):
-                raise ValueError(f"bad leaf section {fields[0]}")
+        emit_object(certs.values(), obj, rustc, weak=False)
         subprocess.run(["ar", "rcs", lib, obj], check=True)
         os.replace(obj, out.with_suffix(".o"))
         os.replace(lib, out)
