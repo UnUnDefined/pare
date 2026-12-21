@@ -294,10 +294,28 @@ def cegis_candidates(ir, record, cache_dir):
     return record["cegis_sites"]
 
 
-def replacements(ctx, names, td):
+def pare_llvm(stage, *args):
+    subprocess.run([BIN / "pare-llvm", stage + "-ll", *args], check=True, capture_output=True)
+
+
+def machine_optimizer():
+    """The proof-carrying machine-code pass, when PARE_X86OPT=1 asks for it."""
+    mode = os.getenv("PARE_X86OPT", "0").lower()
+    if mode in ("0", "off", "false", ""):
+        return None
+    if mode not in ("1", "on", "true"):
+        raise ValueError("PARE_X86OPT must be 1/on/true or 0/off/false")
+    from pare_x86opt import driver
+
+    return driver
+
+
+def replacements(ctx, names, td, original=None):
+    """`original(member)` returns the bytes of rustc's own object for a codegen unit."""
     out = Path(ctx["out"])
     explicit = os.getenv("PARE_PLAN")
     roundtrip = os.getenv("PARE_ROUNDTRIP") == "1"
+    x86opt = machine_optimizer()
     if explicit and roundtrip:
         raise ValueError("choose either round trip or explicit plan")
     mode = os.getenv("PARE_PLANNER", "auto")
@@ -384,7 +402,9 @@ def replacements(ctx, names, td):
                     sites = requested["sites"]
                     if not isinstance(sites, list) or not sites:
                         raise ValueError("empty or malformed explicit plan")
-                elif roundtrip:
+                elif roundtrip or os.getenv("PARE_SIMD", "1") == "0":
+                    # PARE_SIMD=0 leaves the IR alone, so that a later pass (BCE, or the
+                    # machine-code optimizer) can be measured by itself.
                     sites = []
                 else:
                     sites = discover(ir, mode, get_catalog, record)
@@ -416,19 +436,37 @@ def replacements(ctx, names, td):
                 source = rewrite_bce(ir, source, discover_bce, record, "linker" in ctx)
             if cegis_cache and ctx.get("simd", True):
                 cegis_candidates(ir, record, cegis_cache)
-            if source == ir and not roundtrip:
+            machine = x86opt is not None and not roundtrip and original is not None
+            if source == ir and not roundtrip and not machine:
                 continue
-            try:
-                obj = td / member
-                # Preserve per-function CPU/features, including mixed post-LTO
-                # modules. Repeating the host flags here would erase them.
-                opt = ctx.get("opt")
-                llvm(record, "compile", source, "--verify", "-o", obj,
-                     *(["--opt", opt] if opt is not None else []))
-                record["object_sha256"] = digest(obj.read_bytes())
-                objects[member] = obj
-            except Exception as exc:
-                failure(record, "compile", exc, "linker" in ctx)
+            obj = td / member
+            opt = ctx.get("opt")
+            if source != ir or roundtrip:
+                try:
+                    # Preserve per-function CPU/features, including mixed post-LTO
+                    # modules. Repeating the host flags here would erase them.
+                    llvm(record, "compile", source, "--verify", "-o", obj,
+                         *(["--opt", opt] if opt is not None else []))
+                    record["object_sha256"] = digest(obj.read_bytes())
+                    objects[member] = obj
+                except Exception as exc:
+                    failure(record, "compile", exc, "linker" in ctx)
+                    continue
+            if machine:
+                # The unit's machine code, as this build would otherwise ship it: the
+                # object just compiled from rewritten IR, or rustc's own. A unit that
+                # the optimizer leaves alone keeps exactly that object.
+                try:
+                    baseline = obj.read_bytes() if member in objects else original(member)
+                    # `ar` names a member after its file, so keep the member's own name.
+                    better = td / "x86opt" / member
+                    better.parent.mkdir(exist_ok=True)
+                    if x86opt.optimize_unit(ir=source, baseline=baseline, out=better, llvm=pare_llvm,
+                                            rustc=ctx["rustc"], opt=opt, record=record):
+                        record["object_sha256"] = digest(better.read_bytes())
+                        objects[member] = better
+                except Exception as exc:
+                    failure(record, "x86opt", exc, "linker" in ctx)
     finally:
         save(Path(ctx["report"]), dict(schema="pare.llvm.build.v1", lto_mode=lto, modules=records))
     return objects, records
@@ -439,7 +477,8 @@ def replace_library(ctx, lib):
     before = members(lib)
     with tempfile.TemporaryDirectory(dir=lib.parent) as tmp:
         td = Path(tmp)
-        objects, records = replacements(ctx, before, td)
+        objects, records = replacements(
+            ctx, before, td, lambda member: subprocess.check_output(["ar", "p", lib, member]))
         if not objects:
             return
         # A failed CGU may have planned sites but retains its original object.
@@ -471,7 +510,8 @@ def link(ctx, args):
         obj_dir = Path(ctx.get("temps", out.parent))
         paths = [a for a in args if a.endswith(".rcgu.o") and Path(a).absolute().parent == obj_dir]
         inputs = {Path(a).name: a for a in paths}
-        objects, _ = replacements(ctx, [Path(a).name for a in paths], Path(td))
+        objects, _ = replacements(ctx, [Path(a).name for a in paths], Path(td),
+                                  lambda member: Path(inputs[member]).read_bytes())
         mapping = {inputs[name]: str(obj) for name, obj in objects.items()}
         subprocess.run([ctx["linker"], *(mapping.get(a, a) for a in args)], check=True)
 

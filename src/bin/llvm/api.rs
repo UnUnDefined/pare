@@ -592,12 +592,16 @@ impl Module<'_> {
         }
     }
 
+    // `asm` prints the assembly that the same flags would have encoded. The machine-code
+    // optimizer edits that text and hands it back as module-level assembly, so both
+    // directions go through this one llc invocation.
     pub fn compile(
         &self,
         path: &CStr,
         opt: i32,
         cpu: Option<&str>,
         features: Option<&str>,
+        asm: bool,
     ) -> Result<()> {
         let a = self.api;
         let (cpu, features) = self.target_settings(cpu, features)?;
@@ -612,7 +616,11 @@ impl Module<'_> {
             let mut child = Command::new(llc)
                 .env("LD_LIBRARY_PATH", lib)
                 .args([
-                    "-filetype=obj",
+                    if asm {
+                        "-filetype=asm"
+                    } else {
+                        "-filetype=obj"
+                    },
                     "-relocation-model=pic",
                     "-function-sections",
                     "-data-sections",
@@ -645,6 +653,11 @@ impl Module<'_> {
                 return Err(format!("llc failed: {status}").into());
             }
             return Ok(write?);
+        }
+        if asm {
+            return Err(
+                "assembly output needs rustc's own llc (llvm-tools, or pare-tools/llc)".into(),
+            );
         }
         self.split_sections()?;
         unsafe {
