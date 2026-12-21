@@ -5,6 +5,8 @@ Wave-2 integration package for Fable (`pare_x86opt`) and Astra (`pare_x86_loopsy
    previously refused Train-50 obligations (165/165 rewrites) with `axioms: none`.
 2. `loop_theorem`: Parametric arbitrary-length (`∀ n : Nat`) inductive machine-code
    loop theorem generator directly over `X86` (`decodeBytes` + `Instr.dispatch`).
+   `full_theorem`: the whole-function theorem for `synth_adx_add_carry(unroll=8)`, all 250
+   bytes from entry to `ret`, at any load address (`docs/tierA_adx_add_carry_theorem.md`).
 3. `isa_miner`: Full Raptor-Lake (i9-14900K) formal ISA catalog (`GFNI`, `VPCLMULQDQ`,
    `AVX-VNNI`, `VAES`, `SHA-NI`, `BMI1`, `BMI2`, `ADX`, `MOVBE`, `FMA/POPCNT/LZCNT/CRC32`)
    with zero-axiom AnTT capability/equivalence theorems, `uiCA -arch RKL`, and native benchmarks.
@@ -29,6 +31,15 @@ from .bitwise_prover import (
     replay_x86opt_refused,
     verify_adversarial_traps,
     verify_bitwise_library,
+)
+from .full_theorem import (
+    FullCertResult,
+    KernelTrap,
+    certify_adx_add_carry_full,
+    check_trap,
+    kernel_layout,
+    kernel_traps,
+    verify_layout_matches_loopsynth,
 )
 from .isa_miner import (
     IsaGemEntry,
@@ -83,6 +94,14 @@ __all__ = [
     "verify_specs_match_loopsynth",
     "certify_inductive_loop",
     "certify_all_loopsynth_kernels",
+    # Whole-function theorem for `synth_adx_add_carry(unroll=8)` (250 / 250 bytes)
+    "FullCertResult",
+    "KernelTrap",
+    "kernel_layout",
+    "verify_layout_matches_loopsynth",
+    "certify_adx_add_carry_full",
+    "kernel_traps",
+    "check_trap",
     # Deliverable 3: Full Raptor-Lake Formal ISA Mining Engine
     "IsaGemEntry",
     "IsaTheoremsResult",

@@ -1,0 +1,580 @@
+-- `adx_add_carry`, all 250 bytes, from its first instruction to the return to the caller
+-- (`axioms: none`). The theorem to read is the last one, `adx_add_carry_full_correct`.
+use PareLoopEngine.CarryLoop.{
+  Body, Counter, Kept, NoClobber, Operands, Tail, Flat64_kept, chain, chain_add, chain_outside, chain_value,
+  add_ofNat64, counterReg, isZero64, jcc_known, kept_trans, lane, lane_code, loop_code, operand_lane, operands_part, otherReg, tail_code,
+}
+use PareLoopEngine.CodeRun.{Reach, code_addr, reach_refl, reach_step, reach_trans, rip_add}
+use PareLoopEngine.GlueSteps.{
+  stepFlat_adcx_zero64, stepFlat_and7_32, stepFlat_mov_reg64, stepFlat_mov_zero32, stepFlat_neg64,
+  stepFlat_nop, stepFlat_ret64, stepFlat_setcc_zero, stepFlat_shr3_64, stepFlat_test64,
+  stepFlat_xor_self32, toNat_ofNat_lt,
+}
+use PareLoopEngine.KernelCode
+use PareLoopEngine.KernelCode.{kernelCode}
+use PareLoopEngine.LoopPrelude.{
+  Flat64, Flat64_upd, FlatOutcome, Readable8, ValidCodeAddr, ValidQwordAddr, World, Writable8, boolToNat,
+  limbsVal, read64, read64_congr, rest,
+}
+use X86.Arith.Scalar.{Cond-holds}
+use X86.Base.Address.{Contents, PAddr}
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, Size16Up}
+use X86.Base.Table
+use X86.Config.Config.{CpuModel}
+use X86.Init.{
+  Bool, Nat, Option, addBits, addNat, divNat, eqBits, eqNat, false, modNat, mulNat, refl, some, suc, true,
+  zero, !◌, if◌then◌else◌, ◌#◌, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌==◌, ◌^◌, ◌≡◌, ◌⊎◌,
+}
+use X86.State.Control.{Flags}
+use X86.State.Regs.{Gpr, Regs, eqGpr}
+use X86.State.Regs.Gpr.{r12, r13, r14, r15, r8, r9, rax, rbp, rbx, rcx, rdi, rdx, rsi, rsp}
+use X86.Std.BitVec
+use X86.Syntax.General.{AluOp, Arithmetic, BitOps, Branch, FlagEffect}
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Operand.{Cond, Ndd, Reg, RegImm, RegMem, RegMemImm, RmwOperands}
+use std.Path.{ap, subst, sym, ◌∙◌}
+from Prim.Native.Nat use ◌<◌, ◌≤◌
+
+-- 1. The three ways out. What the caller gets back: RIP and RSP as after a `ret`, the carry in RAX.
+abbrev pub Returned : (rf r : Regs) (mem : Contents) (sp : Nat) (carry : Bool) → Type 0
+Returned rf r mem sp carry =
+    (rf.rip ≡ read64 mem sp)
+    × (Table.get rf.gpr rax ≡ boolToNat carry # 64)
+    × (Table.get rf.gpr rsp ≡ (sp + 8) # 64)
+    × (rest rf ≡ rest r)
+    × (rf.flags.df ≡ r.flags.df)
+    × (Table.get rf.gpr rbx ≡ Table.get r.gpr rbx)
+    × (Table.get rf.gpr rbp ≡ Table.get r.gpr rbp)
+    × (Table.get rf.gpr r12 ≡ Table.get r.gpr r12)
+    × (Table.get rf.gpr r13 ≡ Table.get r.gpr r13)
+    × (Table.get rf.gpr r14 ≡ Table.get r.gpr r14)
+    × (Table.get rf.gpr r15 ≡ Table.get r.gpr r15)
+
+pub returned_kept : (rf r1 r : Regs) (mem : Contents) (sp : Nat) (carry : Bool)
+    → Returned rf r1 mem sp carry → Kept r1 r → Returned rf r mem sp carry
+returned_kept rf r1 r mem sp carry (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) (b0, b1, b2, b3, b4, b5, b6, b7, _) =
+    (a0, a1, a2, a3 ∙ b0, a4 ∙ b1, a5 ∙ b2, a6 ∙ b3, a7 ∙ b4, a8 ∙ b5, a9 ∙ b6, a10 ∙ b7)
+
+-- The stack slot that holds the return address, and the address itself.
+abbrev pub ReturnSlot : (w : World) (mem : Contents) (sp : Nat) → Type 0
+ReturnSlot w mem sp = ValidQwordAddr sp × Readable8 w sp × ValidCodeAddr (BitVec.toNat (read64 mem sp))
+
+-- (a) At 0xe5: `mov eax, 0; adcx rax, rax; ret`, after the tail loop. RAX is CF.
+pub exit_e5 : (base : Bits 64) (w : World) (c : CpuModel) (t : Nat) (mem : Contents) (r : Regs) (sp : Nat)
+    → Flat64 r → r.rip ≡ base + 229 # 64 → Table.get r.gpr rsp ≡ sp # 64 → ReturnSlot w mem sp
+    → (rf : Regs) × Reach (kernelCode base) w c (FlatOutcome.ok r mem t) (FlatOutcome.ok rf mem t)
+      × Returned rf r mem sp r.flags.cf
+unfolding Table.get Table.set rest
+exit_e5 base w c t mem r sp hflat hrip hsp (hslot, hread, hret) =
+    let code = kernelCode base in
+    let r1 : Regs = record r { rip = r.rip + 5 # 64; gpr = Table.set r.gpr rax (0 # 64) } in
+    let hrip1 : r1.rip ≡ base + 234 # 64 = ap (λ v. v + 5 # 64) hrip ∙ rip_add base 229 5 in
+    let (fl2, h2, hdf2) = stepFlat_adcx_zero64 rax 6 w c t mem r1 refl in
+    let r2 : Regs = record r1 { rip = r1.rip + 6 # 64; gpr = Table.set r1.gpr rax (boolToNat r.flags.cf # 64); flags = fl2 } in
+    let hrip2 : r2.rip ≡ base + 240 # 64 = ap (λ v. v + 6 # 64) hrip1 ∙ rip_add base 234 6 in
+    let h3 = stepFlat_ret64 1 w c t mem r2 sp (Flat64_upd r r2.rip r2.gpr fl2 hflat) hsp hslot hread hret in
+    (record r2 { rip = read64 mem sp; gpr = Table.set r2.gpr rsp ((sp + 8) # 64) },
+     reach_trans code w c _ _ _ (reach_step code w c _ 5 _ r mem t _ hrip (KernelCode.at_e5 base) (stepFlat_mov_zero32 rax 5 w c t mem r))
+       (reach_trans code w c _ _ _ (reach_step code w c _ 6 _ r1 mem t _ hrip1 (KernelCode.at_ea base) h2)
+         (reach_step code w c _ 1 _ r2 mem t _ hrip2 (KernelCode.at_f0 base) h3)),
+     (refl, refl, refl, refl, hdf2, refl, refl, refl, refl, refl, refl))
+
+-- (b) `xor eax, eax; test rcx, rcx; setne al; ret`, which the kernel has twice: at 0x05 for an empty
+--     operand, and at 0xf1 when the 8-limb blocks left no limb over. RAX says whether RCX is nonzero.
+abbrev pub xorEax : Instr
+xorEax = Instr.arithmetic (Arithmetic.alu AluOp.xor Size.b32 (Ndd.inPlace (RmwOperands.reg (Reg.low rax) (RegMemImm.reg (Reg.low rax)))) FlagEffect.set)
+
+abbrev pub testRcx : Instr
+testRcx = Instr.arithmetic (Arithmetic.test Size.b64 (RegMem.reg (Reg.low rcx)) (RegImm.reg (Reg.low rcx)))
+
+abbrev pub setneAl : Instr
+setneAl = Instr.bitOps (BitOps.setcc Cond.notEqual (RegMem.reg (Reg.low rax)))
+
+abbrev pub retInstr : Instr
+retInstr = Instr.branch (Branch.ret Size16Up.b64 (0 # 16))
+
+-- A carry that is held in a register, as the kernel holds it between the loops: any nonzero value.
+unfoldable pub isSet : Bits 64 → Bool
+isSet v = ! (v == 0 # 64)
+
+pub exit_rcx : (base : Bits 64) (o : Nat) (w : World) (c : CpuModel) (t : Nat) (mem : Contents) (r : Regs) (sp : Nat)
+    → kernelCode base (base + o # 64) ≡ some (xorEax, 2)
+    → kernelCode base (base + (o + 2) # 64) ≡ some (testRcx, 3)
+    → kernelCode base (base + (o + 2 + 3) # 64) ≡ some (setneAl, 3)
+    → kernelCode base (base + (o + 2 + 3 + 3) # 64) ≡ some (retInstr, 1)
+    → Flat64 r → r.rip ≡ base + o # 64 → Table.get r.gpr rsp ≡ sp # 64 → ReturnSlot w mem sp
+    → (rf : Regs) × (t' : Nat) × Reach (kernelCode base) w c (FlatOutcome.ok r mem t) (FlatOutcome.ok rf mem t')
+      × Returned rf r mem sp (isSet (Table.get r.gpr rcx))
+unfolding Table.get Table.set rest isSet Cond-holds
+exit_rcx base o w c t mem r sp hc1 hc2 hc3 hc4 hflat hrip hsp (hslot, hread, hret) =
+    let code = kernelCode base in
+    let (fl1, t1, h1, hdf1) = stepFlat_xor_self32 rax 2 w c t mem r in
+    let r1 : Regs = record r { rip = r.rip + 2 # 64; gpr = Table.set r.gpr rax (0 # 64); flags = fl1 } in
+    let hrip1 : r1.rip ≡ base + (o + 2) # 64 = ap (λ v. v + 2 # 64) hrip ∙ rip_add base o 2 in
+    let (fl2, t2, h2, (_, hzf2, hdf2)) = stepFlat_test64 rcx 3 w c t1 mem r1 in
+    let r2 : Regs = record r1 { rip = r1.rip + 3 # 64; flags = fl2 } in
+    let hrip2 : r2.rip ≡ base + (o + 2 + 3) # 64 = ap (λ v. v + 3 # 64) hrip1 ∙ rip_add base (o + 2) 3 in
+    let h3 = stepFlat_setcc_zero Cond.notEqual rax 3 w c t2 mem r2 refl in
+    let r3 : Regs = record r2 { rip = r2.rip + 3 # 64; gpr = Table.set r2.gpr rax (boolToNat (Cond-holds fl2 Cond.notEqual) # 64) } in
+    let hrip3 : r3.rip ≡ base + (o + 2 + 3 + 3) # 64 = ap (λ v. v + 3 # 64) hrip2 ∙ rip_add base (o + 2 + 3) 3 in
+    let h4 = stepFlat_ret64 1 w c t2 mem r3 sp (Flat64_upd r r3.rip r3.gpr fl2 hflat) hsp hslot hread hret in
+    (record r3 { rip = read64 mem sp; gpr = Table.set r3.gpr rsp ((sp + 8) # 64) }, t2,
+     reach_trans code w c _ _ _ (reach_step code w c _ 2 _ r mem t _ hrip hc1 h1)
+       (reach_trans code w c _ _ _ (reach_step code w c _ 3 _ r1 mem t1 _ hrip1 hc2 h2)
+         (reach_trans code w c _ _ _ (reach_step code w c _ 3 _ r2 mem t2 _ hrip2 hc3 h3)
+           (reach_step code w c _ 1 _ r3 mem t2 _ hrip3 hc4 h4))),
+     (refl, ap (λ b. boolToNat (! b) # 64) hzf2, refl, refl, hdf2 ∙ hdf1, refl, refl, refl, refl, refl, refl))
+
+-- 2. The code between the exits. Each block says where RIP goes and what the pointers, the counters
+--    and the carry are there. `Same` lists registers that a block leaves alone.
+abbrev pub Same : (r' r : Regs) (g : Gpr) → Type 0
+Same r' r g = Table.get r'.gpr g ≡ Table.get r.gpr g
+
+-- (a) At 0x00: `test rdx, rdx; jne 0x0e`.
+pub block_00 : (base : Bits 64) (w : World) (c : CpuModel) (t : Nat) (mem : Contents) (r : Regs) (n : Nat)
+    → BitVec.toNat base + 250 < 140737488355328
+    → Flat64 r → r.rip ≡ base + 0 # 64 → Table.get r.gpr rdx ≡ n # 64 → n < 18446744073709551616
+    → (r' : Regs) × (t' : Nat) × Reach (kernelCode base) w c (FlatOutcome.ok r mem t) (FlatOutcome.ok r' mem t')
+      × (r'.rip ≡ (if n == 0 then base + 5 # 64 else base + 14 # 64))
+      × Same r' r rdx × Same r' r rcx × Same r' r rdi × Same r' r rsi × Kept r' r
+unfolding rest
+block_00 base w c t mem r n hbase hflat hrip hn hlt =
+    let code = kernelCode base in
+    let (fl1, t1, h1, (_, hzf, hdf)) = stepFlat_test64 rdx 3 w c t mem r in
+    let r1 : Regs = record r { rip = r.rip + 3 # 64; flags = fl1 } in
+    let hrip1 : r1.rip ≡ base + 3 # 64 = ap (λ v. v + 3 # 64) hrip ∙ rip_add base 0 3 in
+    let hz : fl1.zf ≡ (n == 0) = hzf ∙ ap (λ v. v == 0 # 64) hn ∙ isZero64 n hlt in
+    let hcond : Cond-holds fl1 Cond.notEqual ≡ ! (n == 0) = unfold Cond-holds in ap (λ b. ! b) hz in
+    let h2 = jcc_known Cond.notEqual (9 # 64) 2 w c t1 mem r1 (base + 5 # 64) (base + 14 # 64) (! (n == 0))
+      (Flat64_upd r r1.rip r.gpr fl1 hflat) (ap (λ v. v + 2 # 64) hrip1 ∙ rip_add base 3 2) (rip_add base 5 9)
+      (code_addr base 14 250 hbase omega) hcond in
+    let hsel = elim (n == 0) as (λ b. (if ! b then base + 14 # 64 else base + 5 # 64) ≡ (if b then base + 5 # 64 else base + 14 # 64)) [ true ↦ refl | false ↦ refl ] in
+    (record r1 { rip = if ! (n == 0) then base + 14 # 64 else base + 5 # 64 }, t1,
+     reach_trans code w c _ _ _ (reach_step code w c _ 3 _ r mem t _ hrip (KernelCode.at_00 base) h1)
+       (reach_step code w c _ 2 _ r1 mem t1 _ hrip1 (KernelCode.at_03 base) h2),
+     hsel, refl, refl, refl, refl, (refl, hdf, refl, refl, refl, refl, refl, refl, refl))
+
+-- (b) At 0x0e: split the length into `n / 8` blocks (RDX) and `n % 8` limbs (R9); `je 0xc4` if there
+--     is no block.
+pub block_0e : (base : Bits 64) (w : World) (c : CpuModel) (t : Nat) (mem : Contents) (r : Regs) (n : Nat)
+    → BitVec.toNat base + 250 < 140737488355328
+    → Flat64 r → r.rip ≡ base + 14 # 64 → Table.get r.gpr rdx ≡ n # 64 → n < 18446744073709551616
+    → (r' : Regs) × (t' : Nat) × Reach (kernelCode base) w c (FlatOutcome.ok r mem t) (FlatOutcome.ok r' mem t')
+      × (r'.rip ≡ (if n / 8 == 0 then base + 196 # 64 else base + 34 # 64))
+      × (Table.get r'.gpr rdx ≡ (n / 8) # 64)
+      × (Table.get r'.gpr r9 ≡ (n % 8) # 64)
+      × Same r' r rcx × Same r' r rdi × Same r' r rsi × Kept r' r
+unfolding Table.get Table.set rest
+block_0e base w c t mem r n hbase hflat hrip hn hlt =
+    let code = kernelCode base in
+    let hv : BitVec.toNat (Table.get r.gpr rdx) ≡ n = ap BitVec.toNat hn ∙ toNat_ofNat_lt n hlt in
+    let r1 : Regs = record r { rip = r.rip + 3 # 64; gpr = Table.set r.gpr r9 (Table.get r.gpr rdx) } in
+    let hrip1 : r1.rip ≡ base + 17 # 64 = ap (λ v. v + 3 # 64) hrip ∙ rip_add base 14 3 in
+    let (fl2, t2, h2, hdf2) = stepFlat_and7_32 r9 4 w c t mem r1 in
+    let r2 : Regs = record r1 { rip = r1.rip + 4 # 64; gpr = Table.set r1.gpr r9 ((BitVec.toNat (Table.get r1.gpr r9) % 8) # 64); flags = fl2 } in
+    let hrip2 : r2.rip ≡ base + 21 # 64 = ap (λ v. v + 4 # 64) hrip1 ∙ rip_add base 17 4 in
+    let (fl3, t3, h3, hdf3) = stepFlat_shr3_64 rdx 4 w c t2 mem r2 in
+    let r3 : Regs = record r2 { rip = r2.rip + 4 # 64; gpr = Table.set r2.gpr rdx ((BitVec.toNat (Table.get r2.gpr rdx) / 8) # 64); flags = fl3 } in
+    let hrip3 : r3.rip ≡ base + 25 # 64 = ap (λ v. v + 4 # 64) hrip2 ∙ rip_add base 21 4 in
+    let (fl4, t4, h4, (_, hzf4, hdf4)) = stepFlat_test64 rdx 3 w c t3 mem r3 in
+    let r4 : Regs = record r3 { rip = r3.rip + 3 # 64; flags = fl4 } in
+    let hrip4 : r4.rip ≡ base + 28 # 64 = ap (λ v. v + 3 # 64) hrip3 ∙ rip_add base 25 3 in
+    let hq : Table.get r3.gpr rdx ≡ (n / 8) # 64 = ap (λ v. (v / 8) # 64) hv in
+    let hz : fl4.zf ≡ (n / 8 == 0) = hzf4 ∙ ap (λ v. v == 0 # 64) hq ∙ isZero64 (n / 8) (omega hlt) in
+    let hcond : Cond-holds fl4 Cond.equal ≡ (n / 8 == 0) = unfold Cond-holds in hz in
+    let h5 = jcc_known Cond.equal (162 # 64) 6 w c t4 mem r4 (base + 34 # 64) (base + 196 # 64) (n / 8 == 0)
+      (Flat64_upd r r4.rip r4.gpr fl4 hflat) (ap (λ v. v + 6 # 64) hrip4 ∙ rip_add base 28 6) (rip_add base 34 162)
+      (code_addr base 196 250 hbase omega) hcond in
+    (record r4 { rip = if n / 8 == 0 then base + 196 # 64 else base + 34 # 64 }, t4,
+     reach_trans code w c _ _ _ (reach_step code w c _ 3 _ r mem t _ hrip (KernelCode.at_0e base) (stepFlat_mov_reg64 r9 rdx 3 w c t mem r))
+       (reach_trans code w c _ _ _ (reach_step code w c _ 4 _ r1 mem t _ hrip1 (KernelCode.at_11 base) h2)
+         (reach_trans code w c _ _ _ (reach_step code w c _ 4 _ r2 mem t2 _ hrip2 (KernelCode.at_15 base) h3)
+           (reach_trans code w c _ _ _ (reach_step code w c _ 3 _ r3 mem t3 _ hrip3 (KernelCode.at_19 base) h4)
+             (reach_step code w c _ 6 _ r4 mem t4 _ hrip4 (KernelCode.at_1c base) h5)))),
+     refl, hq, ap (λ v. (v % 8) # 64) hv, refl, refl, refl,
+     (refl, hdf4 ∙ hdf3 ∙ hdf2, refl, refl, refl, refl, refl, refl, refl))
+
+-- (c) At 0x22: `neg rcx` puts the carry-in into CF; the padding does nothing.
+pub block_22 : (base : Bits 64) (w : World) (c : CpuModel) (t : Nat) (mem : Contents) (r : Regs)
+    → r.rip ≡ base + 34 # 64
+    → (r' : Regs) × Reach (kernelCode base) w c (FlatOutcome.ok r mem t) (FlatOutcome.ok r' mem t)
+      × (r'.rip ≡ base + 48 # 64)
+      × (r'.flags.cf ≡ isSet (Table.get r.gpr rcx))
+      × Same r' r rdx × Same r' r r9 × Same r' r rdi × Same r' r rsi × Kept r' r
+unfolding Table.get Table.set rest isSet
+block_22 base w c t mem r hrip =
+    let code = kernelCode base in
+    let (fl1, h1, hcf, hdf) = stepFlat_neg64 rcx 3 w c t mem r in
+    let r1 : Regs = record r { rip = r.rip + 3 # 64; gpr = Table.set r.gpr rcx (BitVec.neg (Table.get r.gpr rcx)); flags = fl1 } in
+    let hrip1 : r1.rip ≡ base + 37 # 64 = ap (λ v. v + 3 # 64) hrip ∙ rip_add base 34 3 in
+    (record r1 { rip = r1.rip + 11 # 64 },
+     reach_trans code w c _ _ _ (reach_step code w c _ 3 _ r mem t _ hrip (KernelCode.at_22 base) h1)
+       (reach_step code w c _ 11 _ r1 mem t _ hrip1 (KernelCode.at_25 base) (stepFlat_nop 11 w c t mem r1)),
+     ap (λ v. v + 11 # 64) hrip1 ∙ rip_add base 37 11, hcf, refl, refl, refl, refl,
+     (refl, hdf, refl, refl, refl, refl, refl, refl, refl))
+
+-- (d) At 0xb6, after the 8-limb loop: `mov eax, 0; adcx rax, rax; mov rcx, rax` saves CF in RCX.
+pub block_b6 : (base : Bits 64) (w : World) (c : CpuModel) (t : Nat) (mem : Contents) (r : Regs)
+    → r.rip ≡ base + 182 # 64
+    → (r' : Regs) × Reach (kernelCode base) w c (FlatOutcome.ok r mem t) (FlatOutcome.ok r' mem t)
+      × (r'.rip ≡ base + 196 # 64)
+      × (isSet (Table.get r'.gpr rcx) ≡ r.flags.cf)
+      × Same r' r r9 × Same r' r rdi × Same r' r rsi × Kept r' r
+unfolding Table.get Table.set rest
+block_b6 base w c t mem r hrip =
+    let code = kernelCode base in
+    let r1 : Regs = record r { rip = r.rip + 5 # 64; gpr = Table.set r.gpr rax (0 # 64) } in
+    let hrip1 : r1.rip ≡ base + 187 # 64 = ap (λ v. v + 5 # 64) hrip ∙ rip_add base 182 5 in
+    let (fl2, h2, hdf2) = stepFlat_adcx_zero64 rax 6 w c t mem r1 refl in
+    let r2 : Regs = record r1 { rip = r1.rip + 6 # 64; gpr = Table.set r1.gpr rax (boolToNat r.flags.cf # 64); flags = fl2 } in
+    let hrip2 : r2.rip ≡ base + 193 # 64 = ap (λ v. v + 6 # 64) hrip1 ∙ rip_add base 187 6 in
+    let hset : (b : Bool) → isSet (boolToNat b # 64) ≡ b = unfold isSet boolToNat BitVec.ofNat BitVec.toNat in elim [ true ↦ refl | false ↦ refl ] in
+    (record r2 { rip = r2.rip + 3 # 64; gpr = Table.set r2.gpr rcx (Table.get r2.gpr rax) },
+     reach_trans code w c _ _ _ (reach_step code w c _ 5 _ r mem t _ hrip (KernelCode.at_b6 base) (stepFlat_mov_zero32 rax 5 w c t mem r))
+       (reach_trans code w c _ _ _ (reach_step code w c _ 6 _ r1 mem t _ hrip1 (KernelCode.at_bb base) h2)
+         (reach_step code w c _ 3 _ r2 mem t _ hrip2 (KernelCode.at_c1 base) (stepFlat_mov_reg64 rcx rax 3 w c t mem r2))),
+     ap (λ v. v + 3 # 64) hrip2 ∙ rip_add base 193 3, hset r.flags.cf, refl, refl, refl,
+     (refl, hdf2, refl, refl, refl, refl, refl, refl, refl))
+
+-- (e) At 0xc4: `test r9, r9; je 0xf1`.
+pub block_c4 : (base : Bits 64) (w : World) (c : CpuModel) (t : Nat) (mem : Contents) (r : Regs) (m : Nat)
+    → BitVec.toNat base + 250 < 140737488355328
+    → Flat64 r → r.rip ≡ base + 196 # 64 → Table.get r.gpr r9 ≡ m # 64 → m < 18446744073709551616
+    → (r' : Regs) × (t' : Nat) × Reach (kernelCode base) w c (FlatOutcome.ok r mem t) (FlatOutcome.ok r' mem t')
+      × (r'.rip ≡ (if m == 0 then base + 241 # 64 else base + 201 # 64))
+      × Same r' r r9 × Same r' r rcx × Same r' r rdi × Same r' r rsi × Kept r' r
+unfolding rest
+block_c4 base w c t mem r m hbase hflat hrip hm hlt =
+    let code = kernelCode base in
+    let (fl1, t1, h1, (_, hzf, hdf)) = stepFlat_test64 r9 3 w c t mem r in
+    let r1 : Regs = record r { rip = r.rip + 3 # 64; flags = fl1 } in
+    let hrip1 : r1.rip ≡ base + 199 # 64 = ap (λ v. v + 3 # 64) hrip ∙ rip_add base 196 3 in
+    let hz : fl1.zf ≡ (m == 0) = hzf ∙ ap (λ v. v == 0 # 64) hm ∙ isZero64 m hlt in
+    let hcond : Cond-holds fl1 Cond.equal ≡ (m == 0) = unfold Cond-holds in hz in
+    let h2 = jcc_known Cond.equal (40 # 64) 2 w c t1 mem r1 (base + 201 # 64) (base + 241 # 64) (m == 0)
+      (Flat64_upd r r1.rip r.gpr fl1 hflat) (ap (λ v. v + 2 # 64) hrip1 ∙ rip_add base 199 2) (rip_add base 201 40)
+      (code_addr base 241 250 hbase omega) hcond in
+    (record r1 { rip = if m == 0 then base + 241 # 64 else base + 201 # 64 }, t1,
+     reach_trans code w c _ _ _ (reach_step code w c _ 3 _ r mem t _ hrip (KernelCode.at_c4 base) h1)
+       (reach_step code w c _ 2 _ r1 mem t1 _ hrip1 (KernelCode.at_c7 base) h2),
+     refl, refl, refl, refl, refl, (refl, hdf, refl, refl, refl, refl, refl, refl, refl))
+
+-- (f) At 0xc9: `neg rcx` puts the saved carry back into CF.
+pub block_c9 : (base : Bits 64) (w : World) (c : CpuModel) (t : Nat) (mem : Contents) (r : Regs)
+    → r.rip ≡ base + 201 # 64
+    → (r' : Regs) × Reach (kernelCode base) w c (FlatOutcome.ok r mem t) (FlatOutcome.ok r' mem t)
+      × (r'.rip ≡ base + 204 # 64)
+      × (r'.flags.cf ≡ isSet (Table.get r.gpr rcx))
+      × Same r' r r9 × Same r' r rdi × Same r' r rsi × Kept r' r
+unfolding Table.get Table.set rest isSet
+block_c9 base w c t mem r hrip =
+    let (fl1, h1, hcf, hdf) = stepFlat_neg64 rcx 3 w c t mem r in
+    (record r { rip = r.rip + 3 # 64; gpr = Table.set r.gpr rcx (BitVec.neg (Table.get r.gpr rcx)); flags = fl1 },
+     reach_step (kernelCode base) w c _ 3 _ r mem t _ hrip (KernelCode.at_c9 base) h1,
+     ap (λ v. v + 3 # 64) hrip ∙ rip_add base 201 3, hcf, refl, refl, refl,
+     (refl, hdf, refl, refl, refl, refl, refl, refl, refl))
+
+-- 3. The two loops, as instances of `loop_code`.
+pub body_30 : (base : Bits 64) (w : World) (c : CpuModel) → Body (kernelCode base) w c base 48 165 8
+unfolding chain
+body_30 base w c r x0 p t d s hflat hd hs hops =
+    let code = kernelCode base in
+    let (vd0, vs0, rs0, rd0, wd0) = operand_lane w d s 8 0 omega hops in
+    let (x_0, h0) = lane_code code w c base 48 3 6 3 0 r x0 (chain p d s 0) t d s
+      (KernelCode.at_30 base) (KernelCode.at_33 base) (KernelCode.at_39 base) hflat hd hs vd0 vs0 rs0 rd0 wd0 in
+    let (vd1, vs1, rs1, rd1, wd1) = operand_lane w d s 8 1 omega hops in
+    let (x_1, h1) = lane_code code w c base 60 4 7 4 8 r x_0 (chain p d s 1) t d s
+      (KernelCode.at_3c base) (KernelCode.at_40 base) (KernelCode.at_47 base) hflat hd hs vd1 vs1 rs1 rd1 wd1 in
+    let (vd2, vs2, rs2, rd2, wd2) = operand_lane w d s 8 2 omega hops in
+    let (x_2, h2) = lane_code code w c base 75 4 7 4 16 r x_1 (chain p d s 2) t d s
+      (KernelCode.at_4b base) (KernelCode.at_4f base) (KernelCode.at_56 base) hflat hd hs vd2 vs2 rs2 rd2 wd2 in
+    let (vd3, vs3, rs3, rd3, wd3) = operand_lane w d s 8 3 omega hops in
+    let (x_3, h3) = lane_code code w c base 90 4 7 4 24 r x_2 (chain p d s 3) t d s
+      (KernelCode.at_5a base) (KernelCode.at_5e base) (KernelCode.at_65 base) hflat hd hs vd3 vs3 rs3 rd3 wd3 in
+    let (vd4, vs4, rs4, rd4, wd4) = operand_lane w d s 8 4 omega hops in
+    let (x_4, h4) = lane_code code w c base 105 4 7 4 32 r x_3 (chain p d s 4) t d s
+      (KernelCode.at_69 base) (KernelCode.at_6d base) (KernelCode.at_74 base) hflat hd hs vd4 vs4 rs4 rd4 wd4 in
+    let (vd5, vs5, rs5, rd5, wd5) = operand_lane w d s 8 5 omega hops in
+    let (x_5, h5) = lane_code code w c base 120 4 7 4 40 r x_4 (chain p d s 5) t d s
+      (KernelCode.at_78 base) (KernelCode.at_7c base) (KernelCode.at_83 base) hflat hd hs vd5 vs5 rs5 rd5 wd5 in
+    let (vd6, vs6, rs6, rd6, wd6) = operand_lane w d s 8 6 omega hops in
+    let (x_6, h6) = lane_code code w c base 135 4 7 4 48 r x_5 (chain p d s 6) t d s
+      (KernelCode.at_87 base) (KernelCode.at_8b base) (KernelCode.at_92 base) hflat hd hs vd6 vs6 rs6 rd6 wd6 in
+    let (vd7, vs7, rs7, rd7, wd7) = operand_lane w d s 8 7 omega hops in
+    let (x_7, h7) = lane_code code w c base 150 4 7 4 56 r x_6 (chain p d s 7) t d s
+      (KernelCode.at_96 base) (KernelCode.at_9a base) (KernelCode.at_a1 base) hflat hd hs vd7 vs7 rs7 rd7 wd7 in
+    (x_7, (reach_trans code w c _ _ _ h0 (reach_trans code w c _ _ _ h1 (reach_trans code w c _ _ _ h2 (reach_trans code w c _ _ _ h3 (reach_trans code w c _ _ _ h4 (reach_trans code w c _ _ _ h5 (reach_trans code w c _ _ _ h6 h7))))))))
+
+pub tail_a5 : (base : Bits 64) (w : World) (c : CpuModel) → BitVec.toNat base + 250 < 140737488355328
+    → Tail (kernelCode base) w c base 48 165 182 8 Counter.blocks
+unfolding PareLoopEngine.CarryLoop.counterReg
+tail_a5 base w c hbase r x cf mem t d s m =
+    tail_code (kernelCode base) w c base 250 165 4 4 3 6 64 18446744073709551482 48 Counter.blocks r x cf mem t d s m
+      (KernelCode.at_a5 base) (KernelCode.at_a9 base) (KernelCode.at_ad base) (KernelCode.at_b0 base) refl hbase omega
+
+pub body_cc : (base : Bits 64) (w : World) (c : CpuModel) → Body (kernelCode base) w c base 204 216 1
+unfolding chain
+body_cc base w c r x0 p t d s hflat hd hs hops =
+    let (vd0, vs0, rs0, rd0, wd0) = operand_lane w d s 1 0 omega hops in
+    lane_code (kernelCode base) w c base 204 3 6 3 0 r x0 p t d s
+      (KernelCode.at_cc base) (KernelCode.at_cf base) (KernelCode.at_d5 base) hflat hd hs vd0 vs0 rs0 rd0 wd0
+
+pub tail_d8 : (base : Bits 64) (w : World) (c : CpuModel) → BitVec.toNat base + 250 < 140737488355328
+    → Tail (kernelCode base) w c base 204 216 229 1 Counter.limbs
+unfolding PareLoopEngine.CarryLoop.counterReg
+tail_d8 base w c hbase r x cf mem t d s m =
+    tail_code (kernelCode base) w c base 250 216 4 4 3 2 8 18446744073709551591 204 Counter.limbs r x cf mem t d s m
+      (KernelCode.at_d8 base) (KernelCode.at_dc base) (KernelCode.at_e0 base) (KernelCode.at_e3 base) refl hbase omega
+
+-- 4. The blocks put together, back to front.
+abbrev pub SlotApart : (d n sp : Nat) → Type 0
+SlotApart d n sp = (sp + 8 ≤ d) ⊎ (d + 8 * n ≤ sp)
+
+-- The chain does not write to the return address.
+pub slot_chain : (mem : Contents) (b : Bool) (d s n sp : Nat) → SlotApart d n sp
+    → read64 (chain (mem, b) d s n).0 sp ≡ read64 mem sp
+slot_chain mem b d s n sp h =
+    read64_congr _ mem sp λ k hk. chain_outside (mem, b) d s n (sp + k)
+      (elim h [ | X86.Init.inl h' ↦ X86.Init.inl (omega (h', hk)) | X86.Init.inr h' ↦ X86.Init.inr (omega h') ])
+
+pub slot_after : (w : World) (mem : Contents) (b : Bool) (d s n sp : Nat) → SlotApart d n sp
+    → ReturnSlot w mem sp → ReturnSlot w (chain (mem, b) d s n).0 sp
+slot_after w mem b d s n sp h (h1, h2, h3) =
+    (h1, h2, subst (λ v. ValidCodeAddr (BitVec.toNat v)) (sym (slot_chain mem b d s n sp h)) h3)
+
+-- What a loop has done: `n` limbs, starting with the carry `b`, and RIP at `end`.
+abbrev pub LoopDone : (base : Bits 64) (w : World) (c : CpuModel) (end : Nat) (k : Counter) (r : Regs) (mem : Contents)
+    (t d s : Nat) (b : Bool) (n : Nat) → Type 0
+LoopDone base w c end k r mem t d s b n =
+    (r' : Regs)
+    × Reach (kernelCode base) w c (FlatOutcome.ok r mem t) (FlatOutcome.ok r' (chain (mem, b) d s n).0 t)
+    × (r'.rip ≡ base + end # 64)
+    × (Table.get r'.gpr rdi ≡ (d + 8 * n) # 64)
+    × (Table.get r'.gpr rsi ≡ (s + 8 * n) # 64)
+    × (Table.get r'.gpr (otherReg k) ≡ Table.get r.gpr (otherReg k))
+    × (r'.flags.cf ≡ (chain (mem, b) d s n).1)
+    × Kept r' r
+
+pub loop_done : (base : Bits 64) (w : World) (c : CpuModel) (top o end n : Nat) (k : Counter)
+    → Body (kernelCode base) w c base top o n → Tail (kernelCode base) w c base top o end n k
+    → (m : Nat) (r : Regs) (mem : Contents) (t d s : Nat) (b : Bool) (total : Nat)
+    → r.flags.cf ≡ b → n * suc m ≡ total
+    → Flat64 r → r.rip ≡ base + top # 64
+    → Table.get r.gpr rdi ≡ d # 64 → Table.get r.gpr rsi ≡ s # 64
+    → Table.get r.gpr (counterReg k) ≡ suc m # 64 → suc m < 18446744073709551616
+    → Operands w d s total
+    → LoopDone base w c end k r mem t d s b total
+loop_done base w c top o end n k body tail m r mem t d s b total hb htotal hflat hrip hd hs hm hlt hops =
+    subst (λ b'. LoopDone base w c end k r mem t d s b' total) hb
+      (subst (λ n'. LoopDone base w c end k r mem t d s r.flags.cf n') htotal
+        (loop_code (kernelCode base) w c base top o end n k body tail m r mem t d s hflat hrip hd hs hm hlt
+          (subst (Operands w d s) (sym htotal) hops)))
+
+-- What the rest of the function does from a state on: it returns to the caller with memory and carry `p`.
+abbrev pub Done : (base : Bits 64) (w : World) (c : CpuModel) (r : Regs) (mem : Contents) (t sp : Nat) (p : Contents × Bool) → Type 0
+Done base w c r mem t sp p =
+    (rf : Regs) × (t' : Nat) × Reach (kernelCode base) w c (FlatOutcome.ok r mem t) (FlatOutcome.ok rf p.0 t')
+    × Returned rf r p.0 sp p.1
+
+pub operands_prefix : (w : World) (d s n k : Nat) → k ≤ n → Operands w d s n → Operands w d s k
+operands_prefix w d s n k h (e1, e2, e3, e4, e5, e6, e7) =
+    (e1, e2, omega (h, e3), omega (h, e4), λ a h1 h2. e5 a h1 (omega (h, h2)), λ a h1 h2. e6 a h1 (omega (h, h2)), λ a h1 h2. e7 a h1 (omega (h, h2)))
+
+pub base_zero : (base : Bits 64) → base + 0 # 64 ≡ base
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+base_zero base = BitVec.ext _ base (let h = BitVec.toNat_lt base in omega h)
+
+-- From 0xc4 to the caller: `m` limbs one at a time, with the carry in RCX.
+pub from_c4 : (base : Bits 64) (w : World) (c : CpuModel) (t : Nat) (mem : Contents) (r : Regs) (d s m sp : Nat)
+    → BitVec.toNat base + 250 < 140737488355328
+    → Flat64 r → r.rip ≡ base + 196 # 64
+    → Table.get r.gpr r9 ≡ m # 64 → m < 18446744073709551616
+    → Table.get r.gpr rdi ≡ d # 64 → Table.get r.gpr rsi ≡ s # 64 → Table.get r.gpr rsp ≡ sp # 64
+    → Operands w d s m → ReturnSlot w mem sp → SlotApart d m sp
+    → Done base w c r mem t sp (chain (mem, isSet (Table.get r.gpr rcx)) d s m)
+unfolding PareLoopEngine.CarryLoop.counterReg
+from_c4 base w c t mem r d s zero sp hbase hflat hrip hm hlt hd hs hsp hops hslot hapart =
+    let code = kernelCode base in
+    let (r1, t1, go1, hrip1, _, hc1, _, _, hk1) = block_c4 base w c t mem r 0 hbase hflat hrip hm hlt in
+    let hsp1 = hk1.8 ∙ hsp in
+    let (rf, t2, go2, hret) = exit_rcx base 241 w c t1 mem r1 sp
+      (KernelCode.at_f1 base) (KernelCode.at_f3 base) (KernelCode.at_f6 base) (KernelCode.at_f9 base)
+      (Flat64_kept r1 r hk1.0 hflat) hrip1 hsp1 hslot in
+    let hret' = rw hc1 at hret in
+    unfold chain in (rf, t2, reach_trans code w c _ _ _ go1 go2, returned_kept rf r1 r mem sp _ hret' hk1)
+from_c4 base w c t mem r d s (suc m) sp hbase hflat hrip hm hlt hd hs hsp hops hslot hapart =
+    let code = kernelCode base in
+    let (r1, t1, go1, hrip1, h91, hc1, hd1, hs1, hk1) = block_c4 base w c t mem r (suc m) hbase hflat hrip hm hlt in
+    let hnz : (suc m == 0) ≡ false = grind_qf in
+    let (r2, go2, hrip2, hcf2, h92, hd2, hs2, hk2) = block_c9 base w c t1 mem r1 (rw hnz at hrip1) in
+    let hk21 = kept_trans r2 r1 r hk2 hk1 in
+    let b = isSet (Table.get r.gpr rcx) in
+    let hcf : r2.flags.cf ≡ b = hcf2 ∙ ap isSet hc1 in
+    let (r3, go3, hrip3, _, _, _, hcf3, hk3) =
+      loop_done base w c 204 216 229 1 Counter.limbs (body_cc base w c) (tail_d8 base w c hbase) m r2 mem t1 d s b (suc m) hcf omega
+        (Flat64_kept r2 r hk21.0 hflat) hrip2 (hd2 ∙ hd1 ∙ hd) (hs2 ∙ hs1 ∙ hs) (h92 ∙ h91 ∙ hm) hlt hops in
+    let hk31 = kept_trans r3 r2 r hk3 hk21 in
+    let q = chain (mem, b) d s (suc m) in
+    let (rf, go4, hret) = exit_e5 base w c t1 q.0 r3 sp (Flat64_kept r3 r hk31.0 hflat) hrip3 (hk31.8 ∙ hsp)
+      (slot_after w mem b d s (suc m) sp hapart hslot) in
+    (rf, t1, reach_trans code w c _ _ _ go1 (reach_trans code w c _ _ _ go2 (reach_trans code w c _ _ _ go3 go4)),
+     returned_kept rf r3 r q.0 sp q.1 (subst (λ z. Returned rf r3 q.0 sp z) hcf3 hret) hk31)
+
+-- From 0x22 or 0xc4 to the caller: `k` blocks of 8 limbs, then `m` limbs.
+pub from_0e : (base : Bits 64) (w : World) (c : CpuModel) (t : Nat) (mem : Contents) (r : Regs) (d s n k m sp : Nat)
+    → n / 8 ≡ k → n % 8 ≡ m → n < 18446744073709551616
+    → BitVec.toNat base + 250 < 140737488355328
+    → Flat64 r → r.rip ≡ base + 14 # 64 → Table.get r.gpr rdx ≡ n # 64
+    → Table.get r.gpr rdi ≡ d # 64 → Table.get r.gpr rsi ≡ s # 64 → Table.get r.gpr rsp ≡ sp # 64
+    → Operands w d s n → ReturnSlot w mem sp → SlotApart d n sp
+    → Done base w c r mem t sp (chain (mem, isSet (Table.get r.gpr rcx)) d s n)
+unfolding PareLoopEngine.CarryLoop.counterReg PareLoopEngine.CarryLoop.otherReg
+from_0e base w c t mem r d s n zero m sp hk hm hlt hbase hflat hrip hn hd hs hsp hops hslot hapart =
+    let code = kernelCode base in
+    let (r1, t1, go1, hrip1, _, h91, hc1, hd1, hs1, hk1) = block_0e base w c t mem r n hbase hflat hrip hn hlt in
+    let hrip1' = rw hk at hrip1 in
+    let hnm : n % 8 ≡ n = omega hk in
+    let (rf, t2, go2, hret) = from_c4 base w c t1 mem r1 d s n sp hbase (Flat64_kept r1 r hk1.0 hflat) hrip1'
+      (h91 ∙ ap (λ v. v # 64) hnm) hlt (hd1 ∙ hd) (hs1 ∙ hs) (hk1.8 ∙ hsp) hops hslot hapart in
+    let go2' = rw hc1 at go2 in
+    let hret' = rw hc1 at hret in
+    (rf, t2, reach_trans code w c _ _ _ go1 go2', returned_kept rf r1 r _ sp _ hret' hk1)
+from_0e base w c t mem r d s n (suc k) m sp hk hm hlt hbase hflat hrip hn hd hs hsp hops hslot hapart =
+    let code = kernelCode base in
+    let hsplit : n ≡ 8 * suc k + m = omega (hk, hm) in
+    let (r1, t1, go1, hrip1, hx1, h91, hc1, hd1, hs1, hk1) = block_0e base w c t mem r n hbase hflat hrip hn hlt in
+    let hnz : (suc k == 0) ≡ false = grind_qf in
+    let hrip1' = rw (hk, hnz) at hrip1 in
+    let (r2, go2, hrip2, hcf2, hx2, h92, hd2, hs2, hk2) = block_22 base w c t1 mem r1 hrip1' in
+    let hk21 = kept_trans r2 r1 r hk2 hk1 in
+    let b = isSet (Table.get r.gpr rcx) in
+    let hcf : r2.flags.cf ≡ b = hcf2 ∙ ap isSet hc1 in
+    let hops' : Operands w d s (8 * suc k + m) = rw hsplit at hops in
+    let hapart' : SlotApart d (8 * suc k + m) sp = rw hsplit at hapart in
+    let hopsA : Operands w d s (8 * suc k) = operands_prefix w d s (8 * suc k + m) (8 * suc k) omega hops' in
+    let hopsB : Operands w (d + 8 * (8 * suc k)) (s + 8 * (8 * suc k)) m = operands_part w d s (8 * suc k + m) (8 * suc k) m omega hops' in
+    let (r3, go3, hrip3, hd3, hs3, h93, hcf3, hk3) =
+      loop_done base w c 48 165 182 8 Counter.blocks (body_30 base w c) (tail_a5 base w c hbase) k r2 mem t1 d s b (8 * suc k) hcf refl
+        (Flat64_kept r2 r hk21.0 hflat) hrip2 (hd2 ∙ hd1 ∙ hd) (hs2 ∙ hs1 ∙ hs) (hx2 ∙ hx1 ∙ ap (λ v. v # 64) hk) (omega (hk, hlt)) hopsA in
+    let q = chain (mem, b) d s (8 * suc k) in
+    let (r4, go4, hrip4, hc4, h94, hd4, hs4, hk4) = block_b6 base w c t1 q.0 r3 hrip3 in
+    let hk41 = kept_trans r4 r3 r hk4 (kept_trans r3 r2 r hk3 hk21) in
+    let hslotA : ReturnSlot w q.0 sp = slot_after w mem b d s (8 * suc k) sp (elim hapart' [ | X86.Init.inl h ↦ X86.Init.inl h | X86.Init.inr h ↦ X86.Init.inr (omega h) ]) hslot in
+    let last : Done base w c r4 q.0 t1 sp (chain (q.0, isSet (Table.get r4.gpr rcx)) (d + 8 * (8 * suc k)) (s + 8 * (8 * suc k)) m) =
+      from_c4 base w c t1 q.0 r4 (d + 8 * (8 * suc k)) (s + 8 * (8 * suc k)) m sp hbase
+        (Flat64_kept r4 r hk41.0 hflat) hrip4 (h94 ∙ h93 ∙ h92 ∙ h91 ∙ ap (λ v. v # 64) hm) (omega (hm, hlt))
+        (hd4 ∙ hd3) (hs4 ∙ hs3) (hk41.8 ∙ hsp) hopsB hslotA (elim hapart' [ | X86.Init.inl h ↦ X86.Init.inl (omega h) | X86.Init.inr h ↦ X86.Init.inr (omega h) ]) in
+    let hq : chain (q.0, isSet (Table.get r4.gpr rcx)) (d + 8 * (8 * suc k)) (s + 8 * (8 * suc k)) m ≡ chain (mem, b) d s n =
+      ap (λ z. chain (q.0, z) (d + 8 * (8 * suc k)) (s + 8 * (8 * suc k)) m) (hc4 ∙ hcf3)
+      ∙ sym (chain_add (mem, b) d s (8 * suc k) m) ∙ ap (chain (mem, b) d s) (sym hsplit) in
+    let (rf, t5, go5, hret) = subst (Done base w c r4 q.0 t1 sp) hq last in
+    (rf, t5,
+     reach_trans code w c _ _ _ go1 (reach_trans code w c _ _ _ go2 (reach_trans code w c _ _ _ go3 (reach_trans code w c _ _ _ go4 go5))),
+     returned_kept rf r4 r _ sp _ hret hk41)
+
+-- From the entry to the caller, for every length: what the function computes, as a chain.
+pub kernel_runs : (base : Bits 64) (w : World) (c : CpuModel) (t : Nat) (mem : Contents) (r : Regs) (d s n sp : Nat)
+    → n < 18446744073709551616
+    → BitVec.toNat base + 250 < 140737488355328
+    → Flat64 r → r.rip ≡ base → Table.get r.gpr rdx ≡ n # 64
+    → Table.get r.gpr rdi ≡ d # 64 → Table.get r.gpr rsi ≡ s # 64 → Table.get r.gpr rsp ≡ sp # 64
+    → Operands w d s n → ReturnSlot w mem sp → SlotApart d n sp
+    → Done base w c r mem t sp (chain (mem, isSet (Table.get r.gpr rcx)) d s n)
+kernel_runs base w c t mem r d s zero sp hlt hbase hflat hrip hn hd hs hsp hops hslot hapart =
+    let code = kernelCode base in
+    let (r1, t1, go1, hrip1, _, hc1, _, _, hk1) = block_00 base w c t mem r 0 hbase hflat (hrip ∙ sym (base_zero base)) hn hlt in
+    let (rf, t2, go2, hret) = exit_rcx base 5 w c t1 mem r1 sp
+      (KernelCode.at_05 base) (KernelCode.at_07 base) (KernelCode.at_0a base) (KernelCode.at_0d base)
+      (Flat64_kept r1 r hk1.0 hflat) hrip1 (hk1.8 ∙ hsp) hslot in
+    let hret' = rw hc1 at hret in
+    unfold chain in (rf, t2, reach_trans code w c _ _ _ go1 go2, returned_kept rf r1 r mem sp _ hret' hk1)
+kernel_runs base w c t mem r d s (suc n) sp hlt hbase hflat hrip hn hd hs hsp hops hslot hapart =
+    let code = kernelCode base in
+    let hnz : (suc n == 0) ≡ false = grind_qf in
+    let (r1, t1, go1, hrip1, hx1, hc1, hd1, hs1, hk1) = block_00 base w c t mem r (suc n) hbase hflat (hrip ∙ sym (base_zero base)) hn hlt in
+    let (rf, t2, go2, hret) = from_0e base w c t1 mem r1 d s (suc n) (suc n / 8) (suc n % 8) sp refl refl hlt hbase
+      (Flat64_kept r1 r hk1.0 hflat) (rw hnz at hrip1) (hx1 ∙ hn) (hd1 ∙ hd) (hs1 ∙ hs) (hk1.8 ∙ hsp) hops hslot hapart in
+    let go2' = rw hc1 at go2 in
+    let hret' = rw hc1 at hret in
+    (rf, t2, reach_trans code w c _ _ _ go1 go2', returned_kept rf r1 r _ sp _ hret' hk1)
+
+pub isSet_carry : (v : Nat) → v < 2 → boolToNat (isSet (v # 64)) ≡ v
+unfolding isSet boolToNat BitVec.ofNat BitVec.toNat
+isSet_carry zero h = refl
+isSet_carry (suc zero) h = refl
+isSet_carry (suc (suc v)) h = absurd (omega h)
+
+pub carry_bit : (b : Bool) → (boolToNat b ≡ 0) ⊎ (boolToNat b ≡ 1)
+unfolding boolToNat
+carry_bit true = X86.Init.inr refl
+carry_bit false = X86.Init.inl refl
+
+pub carry_reg : (b : Bool) → BitVec.toNat (boolToNat b # 64) ≡ boolToNat b
+unfolding boolToNat BitVec.ofNat BitVec.toNat
+carry_reg true = refl
+carry_reg false = refl
+
+-- 5. The theorem.
+--
+-- `adx_add_carry(dst = RDI, src = RSI, len = RDX, carryIn = RCX)`, loaded anywhere, called with the
+-- return address on the stack, adds the `len`-limb number at `src` and the carry-in to the one at
+-- `dst`, returns the carry-out in RAX, and goes back to the caller.
+pub adx_add_carry_full_correct :
+    (base : Bits 64) (w : World) (c : CpuModel) (t : Nat) (mem0 : Contents) (r0 : Regs)
+    (len dst src carryIn sp : Nat) (retAddr : Bits 64)
+    -- the processor state: 64-bit mode, and the kernel at `base`
+    → Flat64 r0
+    → BitVec.toNat base + 250 < 140737488355328
+    → r0.rip ≡ base
+    -- the arguments, by the System V calling convention
+    → Table.get r0.gpr rdi ≡ dst # 64
+    → Table.get r0.gpr rsi ≡ src # 64
+    → Table.get r0.gpr rdx ≡ len # 64
+    → Table.get r0.gpr rcx ≡ carryIn # 64
+    → carryIn < 2
+    -- the operands: aligned, mapped, and `dst` at or below `src`, or wholly above it
+    → Operands w dst src len
+    → NoClobber dst src len
+    -- the return address: aligned, mapped, not inside `dst`, and canonical
+    → Table.get r0.gpr rsp ≡ sp # 64
+    → ValidQwordAddr sp
+    → Readable8 w sp
+    → SlotApart dst len sp
+    → read64 mem0 sp ≡ retAddr
+    → ValidCodeAddr (BitVec.toNat retAddr)
+    → (rf : Regs) × (memf : Contents) × (tf : Nat)
+      × Reach (kernelCode base) w c (FlatOutcome.ok r0 mem0 t) (FlatOutcome.ok rf memf tf)
+      -- the sum
+      × (limbsVal memf dst len + BitVec.toNat (Table.get rf.gpr rax) * (2 ^ (64 * len))
+          ≡ limbsVal mem0 dst len + limbsVal mem0 src len + carryIn)
+      × ((BitVec.toNat (Table.get rf.gpr rax) ≡ 0) ⊎ (BitVec.toNat (Table.get rf.gpr rax) ≡ 1))
+      -- the return
+      × (rf.rip ≡ retAddr)
+      × (Table.get rf.gpr rsp ≡ Table.get r0.gpr rsp + 8 # 64)
+      -- what the caller may rely on
+      × (Table.get rf.gpr rbx ≡ Table.get r0.gpr rbx)
+      × (Table.get rf.gpr rbp ≡ Table.get r0.gpr rbp)
+      × (Table.get rf.gpr r12 ≡ Table.get r0.gpr r12)
+      × (Table.get rf.gpr r13 ≡ Table.get r0.gpr r13)
+      × (Table.get rf.gpr r14 ≡ Table.get r0.gpr r14)
+      × (Table.get rf.gpr r15 ≡ Table.get r0.gpr r15)
+      × (rf.flags.df ≡ r0.flags.df)
+      × (rest rf ≡ rest r0)
+      × ((a : PAddr) → ((a < dst) ⊎ (dst + 8 * len ≤ a)) → Table.get memf a ≡ Table.get mem0 a)
+adx_add_carry_full_correct base w c t mem0 r0 len dst src carryIn sp retAddr
+    hflat hbase hrip hdst hsrc hlen hcarry hbit hops hnc hsp hsa hsr hapart hra hcanon =
+    let b = isSet (Table.get r0.gpr rcx) in
+    let q = chain (mem0, b) dst src len in
+    let hb : boolToNat b ≡ carryIn = ap (λ v. boolToNat (isSet v)) hcarry ∙ isSet_carry carryIn hbit in
+    let hslot : ReturnSlot w mem0 sp = (hsa, hsr, subst (λ v. ValidCodeAddr (BitVec.toNat v)) (sym hra) hcanon) in
+    let (rf, tf, go, (e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10)) =
+      kernel_runs base w c t mem0 r0 dst src len sp (let h = hops.2 in omega h) hbase hflat hrip hlen hdst hsrc hsp hops hslot hapart in
+    let hrax : BitVec.toNat (Table.get rf.gpr rax) ≡ boolToNat q.1 = ap BitVec.toNat e1 ∙ carry_reg q.1 in
+    let hval = chain_value (mem0, b) dst src len hnc in
+    let hsum : limbsVal q.0 dst len + BitVec.toNat (Table.get rf.gpr rax) * (2 ^ (64 * len))
+        ≡ limbsVal mem0 dst len + limbsVal mem0 src len + carryIn = rw (hrax, ← hb) hval in
+    let hra1 : (BitVec.toNat (Table.get rf.gpr rax) ≡ 0) ⊎ (BitVec.toNat (Table.get rf.gpr rax) ≡ 1) = rw hrax (carry_bit q.1) in
+    let hrspf : Table.get rf.gpr rsp ≡ Table.get r0.gpr rsp + 8 # 64 = e2 ∙ sym (ap (λ v. v + 8 # 64) hsp ∙ add_ofNat64 sp 8) in
+    (rf, q.0, tf, go, hsum, hra1, e0 ∙ slot_chain mem0 b dst src len sp hapart ∙ hra, hrspf,
+     e5, e6, e7, e8, e9, e10, e4, e3, λ a h. chain_outside (mem0, b) dst src len a h)
