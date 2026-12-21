@@ -112,8 +112,10 @@ NAME = r"[-a-zA-Z$._0-9]+"
 V = "%" + NAME
 A = rf"(?:{V}|-?\d+|true|false)"
 
+# Do not truncate the signature at captures(none) or initializes((0, n)).
+PARAM_ATTR = r"\((?:[^()\n]|\([^()\n]*\))*\)"
 FUNCTION_RE = re.compile(
-    rf"^(define [^\n@]*@({NAME})\(([^\n]*?)\) [^\n]*?#(\d+)[^\n]*\{{\n)(.*?)^\}}",
+    rf"^(define [^\n@]*@({NAME})\(((?:[^()\n]|{PARAM_ATTR})*)\) [^\n]*?#(\d+)[^\n]*\{{\n)(.*?)^\}}",
     re.M | re.S,
 )
 ATTR_GROUP_RE = re.compile(r"^attributes #(\d+) = \{([^\n]*)\}", re.M)
@@ -1727,35 +1729,43 @@ def _emit_guarded_loop_rewrite(
 
     # 1. Redirect preheader's branch to `loop.label` -> `guard_lbl`
     # 2. Update `loop.label`'s PHIs incoming predecessor from `loop.preheader` -> `guard_lbl`
-    # 3. If `loop.exit_label` has PHIs with incoming from `loop.label`, reject (already checked:
-    #    no loop-defined SSA values escape; check if exit_label has PHIs referencing loop.label!)
+    # 3. A post-LTO exit may already contain an LCSSA PHI. Its
+    # original operand must keep referring to the loop edge. Only the
+    # new edge gets the proven final value of the synchronized index.
     order, blocks = _extract_blocks(fn_text)
     exit_blk = blocks.get(loop.exit_label, "")
-    for eln in exit_blk.splitlines():
-        s = eln.strip()
-        if " = phi " in s and f"%{loop.label}" in s:
-            raise Reject(f"exit block %{loop.exit_label} has PHI referencing %{loop.label}")
-
-    # If an unrolled loop has a single escaping index update (e.g. `%10 = add i64 %i, 4`),
-    # verify `loop.exit_label` is reached ONLY from `loop.label`, insert an LCSSA PHI
-    # `%{pfx}_lcssa = phi i64 [ {esc}, %{loop.label} ], [ {n_ssa}, %{fast_lbl} ]`
-    # at the top of `loop.exit_label`, and rewrite outside-loop uses of `{esc}` -> `%{pfx}_lcssa`!
     lcssa_ssa: Optional[str] = None
-    if loop.escaped_idx_ssa is not None:
-        preds_of_exit = [
-            bname for bname, btxt in blocks.items()
-            if re.search(rf"label %{re.escape(loop.exit_label)}\b", btxt)
-        ]
-        require(preds_of_exit == [loop.label], f"exit %{loop.exit_label} has multiple preds {preds_of_exit}")
-        lcssa_ssa = f"%{pfx}_lcssa"
-        exit_blk = f"  {lcssa_ssa} = phi i64 [ {loop.escaped_idx_ssa}, %{loop.label} ], [ {n_ssa}, %{fast_lbl} ]\n" + exit_blk
+    esc = loop.escaped_idx_ssa
+    if esc is not None:
+        preds = [b for b in order if re.search(
+            rf"label %{re.escape(loop.exit_label)}(?![-a-zA-Z$._0-9])", blocks[b])]
+        require(preds == [loop.label], "escaping index has a shared exit")
 
+    for ln in exit_blk.splitlines():
+        if " = phi " not in ln:
+            continue
+        require(esc is not None and re.fullmatch(
+            rf"  {V} = phi i64 \[ {re.escape(esc)}, %{re.escape(loop.label)} \]", ln),
+            "unsupported loop exit PHI")
+        exit_blk = exit_blk.replace(ln + "\n", f"{ln}, [ {n_ssa}, %{fast_lbl} ]\n")
+        lcssa_ssa = ln.split()[0]
+    if esc is not None:
+        if lcssa_ssa is None:
+            lcssa_ssa = f"%{pfx}_lcssa"
+            exit_blk = f"  {lcssa_ssa} = phi i64 [ {esc}, %{loop.label} ], [ {n_ssa}, %{fast_lbl} ]\n" + exit_blk
+        exit_blk = "".join(
+            line if " = phi " in line else re.sub(
+                rf"{re.escape(esc)}(?![-a-zA-Z$._0-9])", lcssa_ssa, line)
+            for line in exit_blk.splitlines(keepends=True)
+        )
+
+    require(loop.preheader in blocks, "missing loop preheader")
     ph_blk = blocks[loop.preheader]
-    new_ph_blk, n_rep = re.subn(rf"label %{re.escape(loop.label)}\b", f"label %{guard_lbl}", ph_blk)
+    new_ph_blk, n_rep = re.subn(rf"label %{re.escape(loop.label)}(?![-a-zA-Z$._0-9])", f"label %{guard_lbl}", ph_blk)
     require(n_rep >= 1, f"could not redirect preheader %{loop.preheader} -> %{loop.label}")
 
     loop_blk = blocks[loop.label]
-    new_loop_blk = re.sub(rf"%{re.escape(loop.preheader)}\b", f"%{guard_lbl}", loop_blk)
+    new_loop_blk = re.sub(rf"%{re.escape(loop.preheader)}(?![-a-zA-Z$._0-9])", f"%{guard_lbl}", loop_blk)
 
     # Reconstruct function body cleanly
     out_parts: List[str] = []
@@ -1794,19 +1804,27 @@ def _emit_guarded_loop_rewrite(
 # ===========================================================================
 
 
-def rewrite(
+VECTOR_TYPE_RE = re.compile(r"<(?:vscale x )?\d+ x ")
+
+
+def _vectorized_loops(text: str) -> Set[str]:
+    # LLVM also marks scalar remainders of vectorized loops. Block names
+    # disappear in bitcode builds, so resolve the metadata by ID.
+    tags = set(re.findall(r'^(!\d+) = !\{!"llvm\.loop\.isvectorized", i32 1\}', text, re.M))
+    return {
+        key for key, refs in re.findall(r"^(!\d+) = distinct !\{([^}\n]*)\}", text, re.M)
+        if tags.intersection(re.findall(r"!\d+", refs))
+    } if tags else set()
+
+
+def rewrite_specs(
     text: str,
     *,
+    reserved: Optional[Set[Tuple[str, str]]] = None,
     certify_kernels: bool = False,
-) -> Tuple[str, List[Dict[str, object]], Dict[str, PixelKernel], List[Dict[str, object]]]:
-    """Rewrite all verified pixel-math & 8-point linear transform sites in an LLVM-23 IR module.
-
-    Returns `(new_text, sites, kernels, rejected)`:
-      * `new_text`: rewritten LLVM-23 IR (unchanged if zero sites matched)
-      * `sites`: list of verified rewrite metadata dicts
-      * `kernels`: `{symbol: PixelKernel}` map of all referenced AVX2 kernels
-      * `rejected`: list of rejected candidate loops with exact failure reasons
-    """
+) -> Tuple[str, List[Dict[str, object]], Dict[str, PixelSpec], List[Dict[str, object]]]:
+    """Return the exact lifted specs so the driver can certify before publishing IR."""
+    vectorized = _vectorized_loops(text)
     m_trip = TRIPLE_RE.search(text)
     if m_trip and not m_trip.group(1).startswith("x86_64"):
         return text, [], {}, [{"reason": f"non-x86_64 target triple: {m_trip.group(1)}"}]
@@ -1819,7 +1837,7 @@ def rewrite(
             attr_feats[gid] = mf.group(1)
 
     sites: List[Dict[str, object]] = []
-    kernels: Dict[str, PixelKernel] = {}
+    specs: Dict[str, PixelSpec] = {}
     decls: Dict[str, str] = {}
     rejected: List[Dict[str, object]] = []
     site_counter = 0
@@ -1833,18 +1851,28 @@ def rewrite(
         if not has_avx2_features(feat_str):
             continue
 
+        # Attributes such as initializes((0, 32)) contain commas.
+        fn_args = re.sub(PARAM_ATTR, "", fn_args)
         fn_noalias = _parse_fn_noalias_params(fn_args)
-        cur_body = fn_body
+        # Use-list permutations are not SSA users. Added guards invalidate
+        # their counts. Only replace the original body if a site succeeds.
+        cur_body = re.sub(r"^  uselistorder .*\n", "", fn_body, flags=re.M)
+        if not LABEL_RE.match(cur_body):
+            # Disassembled rustc bitcode omits the entry label but PHIs
+            # still reference its slot, immediately before the first ID.
+            first = re.search(r"^  %(\d+) = |^(\d+):", cur_body, re.M)
+            if first and int(first[1] or first[2]) > 0:
+                cur_body = f"{int(first[1] or first[2]) - 1}:\n" + cur_body
         fn_changed = False
 
         # 1. Try Family C straight-line 8-point linear transform function first
-        lin8_res = lift_linear_transform_8_fn(cur_body, fn_args)
+        lin8_res = None if VECTOR_TYPE_RE.search(cur_body) else lift_linear_transform_8_fn(cur_body, fn_args)
         if lin8_res is not None:
             spec, binding, rcpt = lin8_res
             if certify_kernels:
                 certify_spec(spec)
             k = synth(spec)
-            kernels[k.symbol] = k
+            specs[k.symbol] = spec
             decls[k.symbol] = f"declare hidden void @{k.symbol}(ptr, ptr, i64)"
             out_a, in_a = binding["out_arg"], binding["in_arg"]
             # Emit guarded body (safe for in-place out == in as well as disjoint!)
@@ -1862,6 +1890,9 @@ def rewrite(
                 # Rename original entry label
                 order_c, blks_c = _extract_blocks(cur_body)
                 orig_blk = blks_c[order_c[0]]
+                # Keep the unnamed entry slot consumed before any numbered
+                # instructions in the original fallback block.
+                orig_lbl = order_c[0] if order_c[0].isdigit() else f"{pfx}_orig"
                 cur_body = (
                     f"start:\n"
                     f"  %{pfx}_di = ptrtoint ptr {out_a} to i64\n"
@@ -1871,11 +1902,11 @@ def rewrite(
                     f"  %{pfx}_d1 = icmp ule i64 %{pfx}_de, %{pfx}_si\n"
                     f"  %{pfx}_d2 = icmp ule i64 %{pfx}_se, %{pfx}_di\n"
                     f"  %{pfx}_ok = or i1 %{pfx}_d1, %{pfx}_d2\n"
-                    f"  br i1 %{pfx}_ok, label %{pfx}_fast, label %{pfx}_orig\n"
+                    f"  br i1 %{pfx}_ok, label %{pfx}_fast, label %{orig_lbl}\n"
                     f"{pfx}_fast:\n"
                     f"  tail call void @{k.symbol}(ptr {out_a}, ptr {in_a}, i64 1)\n"
                     f"  ret void\n"
-                    f"{pfx}_orig:\n"
+                    f"{orig_lbl}:\n"
                     f"{orig_blk}"
                 )
             fn_changed = True
@@ -1896,6 +1927,15 @@ def rewrite(
                 if f"label %{lbl}" in blocks[lbl] and "store " in blocks[lbl] and "load " in blocks[lbl]
             ]
             for lbl in cand_lbls:
+                if reserved and (fn_name, lbl) in reserved:
+                    rejected.append({"function": fn_name, "block": lbl, "reason": "already rewritten"})
+                    continue
+                # Reject the vector loop and its scalar epilogue, leaving
+                # independent scalar loops in the same function eligible.
+                if (VECTOR_TYPE_RE.search(blocks[lbl])
+                        or vectorized.intersection(re.findall(r"!llvm\.loop (!\d+)", blocks[lbl]))):
+                    rejected.append({"function": fn_name, "block": lbl, "reason": "already vectorized"})
+                    continue
                 _, cur_blocks = _extract_blocks(cur_body)
                 if lbl not in cur_blocks:
                     continue
@@ -1911,7 +1951,7 @@ def rewrite(
                     )
                     cur_body = new_body
                     fn_changed = True
-                    kernels[k.symbol] = k
+                    specs[k.symbol] = spec
                     decls[k.symbol] = decl
                     sites.append({
                         "function": fn_name,
@@ -1932,9 +1972,19 @@ def rewrite(
         return text, [], {}, rejected
 
     out_chunks.append(text[last_pos:])
-    new_text = "".join(out_chunks)
+    new_text = re.sub(r"^uselistorder(?:_bb)? .*\n", "", "".join(out_chunks), flags=re.M)
     # Append declarations not already present in original module
     extra_decls = [d for sym, d in sorted(decls.items()) if f"declare hidden void @{sym}(" not in text]
     if extra_decls:
         new_text = new_text.rstrip() + "\n\n" + "\n".join(extra_decls) + "\n"
-    return new_text, sites, kernels, rejected
+    return new_text, sites, specs, rejected
+
+
+def rewrite(
+    text: str,
+    *,
+    certify_kernels: bool = False,
+) -> Tuple[str, List[Dict[str, object]], Dict[str, PixelKernel], List[Dict[str, object]]]:
+    """Return the compiled kernels for standalone callers."""
+    ir, sites, specs, rejected = rewrite_specs(text, certify_kernels=certify_kernels)
+    return ir, sites, {sym: synth(spec) for sym, spec in specs.items()}, rejected

@@ -262,13 +262,23 @@ def _parse_functions(lines: List[str]) -> List[_Function]:
                             params.append((toks[0], toks[-1]))
                 blocks: Dict[str, _Block] = {}
                 order: List[str] = []
+                # An implicit entry consumes the slot immediately preceding
+                # the first numbered result or block. PHIs refer to that ID.
                 cur_lbl = "entry"
+                for raw in lines[start + 1 : j]:
+                    slot = re.match(r"^(?:  %(\d+) = |(\d+):)", raw)
+                    if slot:
+                        cur_lbl = str(int(slot[1] or slot[2]) - 1)
+                        break
                 cur_lines: List[str] = []
                 cur_start = start + 1
                 for k in range(start + 1, j):
                     raw_k = lines[k]
                     s = raw_k.strip()
-                    if not s or s.startswith(";"):
+                    # LLVM use-list permutations are serialization directives,
+                    # not SSA users. Treating one as a live-out can invent
+                    # a bogus i64 exit PHI for a pointer induction variable.
+                    if not s or s.startswith((";", "uselistorder ")):
                         continue
                     m_lbl = re.match(rf"^({NAME}):(?:\s*;.*)?$", raw_k)
                     if m_lbl:
@@ -1860,7 +1870,13 @@ def _rewrite_function_with_match(
         if match.err_exit_lbl and lbl == match.err_exit_lbl:
             continue
         for ln in fn.blocks[lbl].lines:
-            # Skip incoming edges from header/latch in PHIs that belong to err_exit
+            # An existing exit PHI consumes its incoming value on the
+            # latch edge. Extend it below, never redirect it to a definition
+            # in its own block (invalid dominance under LTO).
+            if lbl == match.exit_lbl and "= phi " in ln:
+                incoming = re.search(rf"\[\s*({A}),\s*%{re.escape(match.latch_lbl)}\s*\]", ln)
+                if incoming and incoming[1] == match.iv_next_var:
+                    ln = ln[:incoming.start()] + ln[incoming.end():]
             for v in loop_defs:
                 if re.search(rf"{re.escape(v)}(?![-a-zA-Z$._0-9])", ln):
                     used_outside.add(v)
@@ -1990,7 +2006,7 @@ def _rewrite_function_with_match(
     if term_rel is None:
         return None
     out_lines[term_rel] = re.sub(
-        rf"label\s+%{re.escape(match.header_lbl)}\b",
+        rf"label\s+%{re.escape(match.header_lbl)}(?![-a-zA-Z$._0-9])",
         f"label %{guard_lbl}",
         out_lines[term_rel],
     )
@@ -2020,6 +2036,13 @@ def _rewrite_function_with_match(
     # If `iv_next_var` is used outside the loop (e.g. unrolled epilogue `%epil.init = phi [ 0, ... ], [ %9, %unr-lcssa ]`),
     # insert LCSSA merge PHI at the top of `exit_lbl` and rewrite all post-loop uses of `iv_next_var`!
     if match.iv_next_var and match.iv_next_var in used_outside:
+        # A new two-input PHI must cover every incoming edge. Pointer
+        # live-outs may carry provenance, so decline rather than substitute.
+        if match.ptr_iv_mode == "inplace_ptr" or any(
+            re.search(rf"label %{re.escape(match.exit_lbl)}(?![-a-zA-Z$._0-9])", ln)
+            for lbl, block in fn.blocks.items() if lbl != match.latch_lbl for ln in block.lines
+        ):
+            return None
         iv_end_var = f"%{pfx}.iv_end"
         # Replace uses of `iv_next_var` in all non-loop blocks!
         for lbl in fn.block_order:
@@ -2027,6 +2050,8 @@ def _rewrite_function_with_match(
                 continue
             b = fn.blocks[lbl]
             for k in range(b.start_line - fn.start_idx, b.end_line - fn.start_idx):
+                if lbl == match.exit_lbl and "= phi " in out_lines[k]:
+                    continue
                 out_lines[k] = re.sub(
                     rf"{re.escape(match.iv_next_var)}(?![-a-zA-Z$._0-9])",
                     iv_end_var,
@@ -2037,7 +2062,9 @@ def _rewrite_function_with_match(
         phi_line = f"  {iv_end_var} = phi i64 [ {match.iv_next_var}, %{match.latch_lbl} ], [ {match.n_var}, %{call_lbl} ]"
         out_lines.insert(exit_insert_pos, phi_line)
 
-    return out_lines[:-1] + [""] + guard_lines + [out_lines[-1]]
+    # Adding consumers invalidates the original use counts in this function.
+    body = [ln for ln in out_lines[:-1] if not ln.lstrip().startswith("uselistorder ")]
+    return body + [""] + guard_lines + [out_lines[-1]]
 
 
 # ===========================================================================
@@ -2045,7 +2072,9 @@ def _rewrite_function_with_match(
 # ===========================================================================
 
 
-def rewrite(text: str) -> Tuple[str, List[Dict[str, object]], Dict[str, BitSpec], Counter]:
+def rewrite(
+    text: str, *, reserved: Optional[Set[Tuple[str, str]]] = None
+) -> Tuple[str, List[Dict[str, object]], Dict[str, BitSpec], Counter]:
     """Scan LLVM-23 IR module, symbolically lift & prove bit-level loops, and emit guarded rewrites."""
     rejected: Counter = Counter()
     sites: List[Dict[str, object]] = []
@@ -2072,6 +2101,9 @@ def rewrite(text: str) -> Tuple[str, List[Dict[str, object]], Dict[str, BitSpec]
 
         matched: Optional[_MatchedLoop] = None
         for blk_lbl in fn.block_order:
+            if reserved and (fn.name, blk_lbl) in reserved:
+                rejected["already_rewritten"] += 1
+                continue
             m = _try_lift_single_block_loop(fn, blk_lbl, const_globals, feats, rejected)
             if m is None:
                 m = _try_lift_validating_pack_loop(fn, blk_lbl, const_globals, feats, rejected)
@@ -2130,4 +2162,6 @@ def rewrite(text: str) -> Tuple[str, List[Dict[str, object]], Dict[str, BitSpec]
         out_lines.append("")
         out_lines.extend(decl_lines)
 
-    return "\n".join(out_lines) + "\n", sites, specs, rejected
+    result = "\n".join(out_lines) + "\n"
+    result = re.sub(r"^uselistorder(?:_bb)? .*\n", "", result, flags=re.M)
+    return result, sites, specs, rejected

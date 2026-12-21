@@ -177,6 +177,17 @@ def prove(bad: z.BoolRef, name: str) -> Dict[str, str]:
 
 
 @lru_cache(None)
+def _offset_bounds() -> Dict[str, str]:
+    # Generalize both buffers to an arbitrary base and byte length. Prove
+    # the bridge from byte offsets to addresses separately so the solver
+    # need not bit-blast two unrelated additions into the alias query.
+    base, size, offset = z.BitVecs("base size offset", 64)
+    end, addr = base + size, base + offset
+    return prove(z.And(z.UGE(end, base), z.ULT(offset, size),
+                       z.Or(z.ULT(addr, base), z.UGE(addr, end))), "offset_bounds")
+
+
+@lru_cache(None)
 def induction_disjoint(in_stride: int, out_stride: int, allow_equal: bool = False) -> Dict[str, str]:
     """Prove 64-bit bounds, non-overflow, and runtime overlap guard soundness."""
     n, dst, src = z.BitVecs("n dst src", 64)
@@ -191,15 +202,17 @@ def induction_disjoint(in_stride: int, out_stride: int, allow_equal: bool = Fals
     disjoint = z.Or(z.ULE(dst + out_bytes, src), z.ULE(src + in_bytes, dst))
     guard = z.And(no_wrap, z.Or(disjoint, dst == src) if allow_equal else disjoint)
 
-    # Prove: under guard (and dst != src when allow_equal), no byte in [dst, dst+out) equals any in [src, src+in)!
-    x, y = z.BitVecs("x y", 64)
-    overlap_terms = [z.ULT(x, out_bytes), z.ULT(y, in_bytes), dst + x == src + y]
-    if allow_equal:
-        overlap_terms.append(dst != src)
-    return prove(
-        z.And(pre, guard, *overlap_terms),
+    bounds = _offset_bounds()
+    # Apply offset_bounds to each non-wrapping span. If two legal offsets
+    # alias then a single address must lie in both half-open intervals.
+    addr = z.BitVec("addr", 64)
+    overlap = z.And(z.ULE(dst, addr), z.ULT(addr, dst + out_bytes),
+                    z.ULE(src, addr), z.ULT(addr, src + in_bytes))
+    result = prove(
+        z.And(pre, guard, dst != src if allow_equal else True, overlap),
         f"disjoint(in={in_stride},out={out_stride},eq={allow_equal})",
     )
+    return dict(result, offset_bounds_sha256=bounds["smt2_sha256"])
 
 
 # ===========================================================================
@@ -297,11 +310,15 @@ def _cache_root() -> Path:
     return root
 
 
-def _verifier_digest() -> str:
+def _verifier_digest(spec: BitSpec) -> str:
+    """Bind the verifier to its semantic input as well as its source."""
     pkg = Path(__file__).resolve().parent
     h = sha256()
     for fname in ("synth.py", "smt_verify.py", "antt_cert.py", "proof.py"):
         h.update((pkg / fname).read_bytes())
+    # Distinct feature profiles can emit identical instructions but require
+    # separate evidence for their symbols. Never reuse or reject a sibling.
+    h.update(json.dumps(spec_to_json_dict(spec), sort_keys=True).encode())
     return h.hexdigest()
 
 
@@ -353,7 +370,7 @@ def certify(
         raise ValueError("kernel code SHA-256 mismatch")
 
     root = _cache_root()
-    verifier = _verifier_digest()
+    verifier = _verifier_digest(s)
     path = root / f"{k.code_sha256}-{verifier}.json"
     lock_path = path.with_suffix(".lock")
     retried = False
@@ -362,10 +379,19 @@ def certify(
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not force_cold and cert_dir is None and path.exists():
             cached = json.loads(path.read_bytes())
+            checksum = cached.pop("proof_sha256", None) if isinstance(cached, dict) else None
             if (
-                cached.get("symbol") == k.symbol
+                checksum == digest(json.dumps(cached, sort_keys=True).encode())
+                and cached.get("symbol") == k.symbol
+                and cached.get("spec") == json.loads(json.dumps(spec_to_json_dict(s)))
+                and cached.get("required_features") == list(k.required_features)
+                and cached.get("abi") == s.abi_sig
+                and cached.get("size") == len(k.code_bytes)
+                and cached.get("strategy") == k.strategy
+                and cached.get("family") == k.family
                 and cached.get("sha256") == k.code_sha256
                 and cached.get("verifier_sha256") == verifier
+                and cached.get("decoded_lengths") == list(machine.default_verify_lengths(s))
                 and cached.get("machine") == {"bitwuzla": "unsat", "z3": "unsat"}
                 and cached.get("antt", {}).get("axioms") == "none"
             ):
@@ -407,7 +433,8 @@ def certify(
             "decoded_lengths": smt_out["lengths"],
             "spec": spec_to_json_dict(s),
         }
-        payload = json.dumps(info, sort_keys=True).encode()
+        checksum = digest(json.dumps(info, sort_keys=True).encode())
+        payload = json.dumps(dict(info, proof_sha256=checksum), sort_keys=True).encode()
         with tempfile.NamedTemporaryFile(dir=root, delete=False) as tmp:
             tmp.write(payload)
         os.replace(tmp.name, path)

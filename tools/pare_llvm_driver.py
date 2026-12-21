@@ -3,6 +3,7 @@
 import inspect
 import json
 import os
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
@@ -26,7 +27,6 @@ import pare_llvm_plan as planner
 from pare_wrap_gen import ROOT, digest, option, options, output, save
 
 BIN = Path(os.environ.get("PARE_BIN_DIR", ROOT / "target/release"))
-EMBEDDED = ("pare_cegis_vec_embedded.o", "pare_loopsynth_embedded.o", "pare_mathsynth_embedded.o")
 
 
 @contextmanager
@@ -353,7 +353,13 @@ def synthesize(source, ir, record, name, suffix, rewrite, certify):
     if not sites:
         return source, {}
     start = perf_counter_ns()
-    record[f"{name}_kernels"] = [certify(spec) for spec in specs.values()]
+    try:
+        record[f"{name}_kernels"] = [certify(spec) for spec in specs.values()]
+    except Exception as exc:
+        # A damaged certificate cannot be treated as an ordinary pattern miss.
+        if name in ("bitpack", "pixel_math"):
+            raise CertificationError(f"{name}: {exc}") from exc
+        raise
     record[f"{name}_cert_ns"] = perf_counter_ns() - start
     output = ir.with_suffix(suffix)
     data = translated.encode()
@@ -395,6 +401,49 @@ def mathsynth(source, ir, record):
     from pare_x86_math_synth.ir_rewrite import rewrite as math_rewrite
     from pare_x86_math_synth.proof import certify as math_certify
     return synthesize(source, ir, record, "mathsynth", ".pare-ms.ll", math_rewrite, math_certify)
+
+
+class CertificationError(ValueError):
+    """Proof failure that must stop the build even outside strict mode."""
+
+
+def rewritten_loops(record):
+    """Reserve original headers, including scalar fallback paths."""
+    return {(site["function"], site["header"])
+            for stage in SYNTH_PASSES for site in record.get(stage + "_sites", ())
+            if "header" in site}
+
+
+def bitpack(source, ir, record):
+    from pare_x86_bitpack.ir_rewrite import rewrite as bitpack_rewrite
+    from pare_x86_bitpack.proof import certify as bitpack_certify
+
+    def scan(text):
+        return bitpack_rewrite(text, reserved=rewritten_loops(record))
+
+    return synthesize(source, ir, record, "bitpack", ".pare-bp.ll", scan, bitpack_certify)
+
+
+def pixel_math(source, ir, record):
+    from pare_x86_pixel_math.ir_rewrite import rewrite_specs as pixel_rewrite
+    from pare_x86_pixel_math.proof import certify as pixel_certify
+
+    def scan(text):
+        translated, sites, specs, rejected = pixel_rewrite(text, reserved=rewritten_loops(record))
+        return translated, sites, specs, Counter(item["reason"] for item in rejected)
+
+    return synthesize(source, ir, record, "pixel_math", ".pare-pm.ll", scan, pixel_certify)
+
+
+# Insertion order also determines the order of archive members.
+SYNTH_PASSES = {
+    "cegis_vec": cegis_vec,
+    "loopsynth": loopsynth,
+    "mathsynth": mathsynth,
+    "bitpack": bitpack,
+    "pixel_math": pixel_math,
+}
+EMBEDDED = tuple(f"pare_{name}_embedded.o" for name in SYNTH_PASSES)
 
 
 def paired_compilation(ctx, rustc, args, stack, lib):
@@ -519,9 +568,7 @@ def replacements(ctx, names, td, original=None):
     crates = selected_crates()
     records = []
     objects = {}
-    leaves = {}
-    vector_leaves = {}
-    math_leaves = {}
+    leaves = {name: {} for name in SYNTH_PASSES}
 
     def active(flag):
         value = os.getenv(flag, "0")
@@ -529,9 +576,7 @@ def replacements(ctx, names, td, original=None):
             raise ValueError(f"{flag} must be 0 or 1")
         return value == "1" and not (explicit or roundtrip)
 
-    cv = active("PARE_CEGIS_VEC")
-    ls = active("PARE_LOOPSYNTH")
-    ms = active("PARE_MATHSYNTH")
+    passes = {name: run for name, run in SYNTH_PASSES.items() if active("PARE_" + name.upper())}
     try:
         members = [n for n in names if n.startswith(out.name + ".") and n.endswith(".rcgu.o")
                    and "-cgu." in n]
@@ -639,29 +684,19 @@ def replacements(ctx, names, td, original=None):
                     source = inline_vec(ctx, record, ir, source, discover_bce)
                 except Exception as exc:
                     failure(record, "inline_vec", exc, "linker" in ctx)
-            # The new third header input makes a versioned loop ineligible
-            # for LoopSynth's two-input PHI matcher. Retain its limb pass.
-            vectors = {}
-            if cv:
-                try:
-                    source, vectors = cegis_vec(source, ir, record)
-                except Exception as exc:
-                    failure(record, "cegis_vec", exc, "linker" in ctx)
-                    continue
-            specs = {}
-            if ls:
-                try:
-                    source, specs = loopsynth(source, ir, record)
-                except Exception as exc:
-                    failure(record, "loopsynth", exc, "linker" in ctx)
-                    continue
-            math_specs = {}
-            if ms:
-                try:
-                    source, math_specs = mathsynth(source, ir, record)
-                except Exception as exc:
-                    failure(record, "mathsynth", exc, "linker" in ctx)
-                    continue
+            # Each pass consumes the previous verified translation. A CGU
+            # contributes no leaves until the entire chain compiles.
+            pending = {}
+            try:
+                for name, run in passes.items():
+                    source, kernels = run(source, ir, record)
+                    if record[f"{name}_sites"]:
+                        pending[name] = kernels
+            except CertificationError:
+                raise
+            except Exception as exc:
+                failure(record, name, exc, "linker" in ctx)
+                continue
             if cegis_cache and ctx.get("simd", True):
                 cegis_candidates(ir, record, cegis_cache)
             machine = x86opt is not None and not roundtrip and original is not None
@@ -676,20 +711,18 @@ def replacements(ctx, names, td, original=None):
                     # Both Rust validators bind to the final buffer, even when
                     # a later pass has added more calls to the same module.
                     checks = []
-                    if vectors or specs or math_specs:
-                        final = record["mathsynth_sha256" if math_specs else
-                                       "loopsynth_sha256" if specs else "cegis_vec_sha256"]
-                        if math_specs and digest(source.read_bytes()) != final:
-                            raise ValueError("MathSynth translated IR digest mismatch")
-                        if specs:
+                    if pending:
+                        final = record[f"{next(reversed(pending))}_sha256"]
+                        if digest(source.read_bytes()) != final:
+                            raise ValueError("translated IR digest mismatch")
+                        if pending.get("loopsynth"):
                             checks.extend(["--loopsynth-sha256", final])
-                        if vectors:
+                        if pending.get("cegis_vec"):
                             checks.extend(["--cegis-vec-sha256", final])
                     llvm(record, "compile", source, "--verify", "-o", obj,
                          *(["--opt", opt] if opt is not None else []), *checks)
-                    vector_leaves.update(vectors)
-                    leaves.update(specs)
-                    math_leaves.update(math_specs)
+                    for name, kernels in pending.items():
+                        leaves[name].update(kernels)
                     record["object_sha256"] = digest(obj.read_bytes())
                     objects[member] = obj
                 except Exception as exc:
@@ -719,15 +752,21 @@ def replacements(ctx, names, td, original=None):
                 if record.get(f"{name}_sites") and record["member"] in objects:
                     record[f"{name}_object_sha256"] = leaf_digest
 
-        if vector_leaves:
+        if leaves["cegis_vec"]:
             from pare_x86_loopsynth.proof import embed
-            add_leaves("cegis_vec", vector_leaves, embed)
-        if leaves:
+            add_leaves("cegis_vec", leaves["cegis_vec"], embed)
+        if leaves["loopsynth"]:
             from pare_x86_loopsynth.proof import embed, synth
-            add_leaves("loopsynth", {sym: synth(spec) for sym, spec in leaves.items()}, embed)
-        if math_leaves:
+            add_leaves("loopsynth", {sym: synth(spec) for sym, spec in leaves["loopsynth"].items()}, embed)
+        if leaves["mathsynth"]:
             from pare_x86_math_synth.proof import embed as math_embed
-            add_leaves("mathsynth", math_leaves, math_embed)
+            add_leaves("mathsynth", leaves["mathsynth"], math_embed)
+        if leaves["bitpack"]:
+            from pare_x86_bitpack.proof import embed as bitpack_embed
+            add_leaves("bitpack", leaves["bitpack"], bitpack_embed)
+        if leaves["pixel_math"]:
+            from pare_x86_pixel_math.proof import embed as pixel_embed
+            add_leaves("pixel_math", leaves["pixel_math"], pixel_embed)
     finally:
         report = dict(schema="pare.llvm.build.v1", lto_mode=lto, modules=records)
         if "inline_vec_emission_ns" in ctx:
@@ -832,9 +871,8 @@ def run_rustc(rustc, args):
 
 def run_compiler(rustc, args, stack):
     if os.getenv("PARE_AUTO") == "1":
-        os.environ.setdefault("PARE_MATHSYNTH", "1")
-        os.environ.setdefault("PARE_LOOPSYNTH", "1")
-        os.environ.setdefault("PARE_CEGIS_VEC", "1")
+        for name in SYNTH_PASSES:
+            os.environ.setdefault("PARE_" + name.upper(), "1")
     if os.getenv("PARE_CEGIS_VEC") == "1" or os.getenv("PARE_AUTO") == "1":
         os.environ.setdefault("PARE_BCE", "0")
     doctest = args[-1:] == ["-"] and any(a.startswith("@") for a in args)
@@ -899,10 +937,14 @@ def run_compiler(rustc, args, stack):
                   and not os.getenv("PARE_PLAN"))
         # Textual IR normally adds names to the embedded .llvmbc section.
         # Likewise -preserve-bc-uselistorder changes that section even in
-        # a CGU with no hits. Keep both native defaults for math libraries.
-        native_bc = (lib and os.getenv("PARE_MATHSYNTH") == "1"
+        # a CGU with no hits. Keep both native defaults when scanning libraries.
+        native_bc = (lib and any(os.getenv("PARE_" + key.upper()) == "1" for key in SYNTH_PASSES)
                      and not any(v.startswith("embed-bitcode=") for v in flags))
-        if ("llvm-ir" not in emit and lto == "off" and default_partition
+        # Even with explicit partitions, textual IR emission changes the
+        # rmeta fingerprint of a plain rlib. Read the saved native bitcode
+        # when possible, respecting the caller's own save-temps setting.
+        saved_native = native_bc and not inline and not any(v.startswith("save-temps") for v in flags)
+        if ("llvm-ir" not in emit and lto == "off" and (default_partition or saved_native)
                 and not any("temps-dir" in a for a in args)
                 and "nightly" in subprocess.check_output([rustc, "--version"], text=True, close_fds=False)):
             ctx["temps"] = stack.enter_context(tempfile.TemporaryDirectory(dir=stem.parent))
@@ -941,48 +983,47 @@ def run_compiler(rustc, args, stack):
         if not static.exists():
             archive.emit(certs, static, rustc)
         args.extend(["-C", f"link-arg={static}"])
-    compile_rustc(rustc, *args)
-    if target and Path(ctx["report"]).is_file():
-        for record in json.loads(Path(ctx["report"]).read_bytes())["modules"]:
-            for key in ("bce_fallback_reason", "fallback_reason"):
-                if record.get(key):
-                    warn(record, key)
     lock = Path(str(out) + ".pare-lock.json")
     try:
-        extra = {}
-        if os.getenv("PARE_LOOPSYNTH") == "1":
-            from pare_x86_loopsynth.proof import linked
+        compile_rustc(rustc, *args)
+        if target and Path(ctx["report"]).is_file():
+            for record in json.loads(Path(ctx["report"]).read_bytes())["modules"]:
+                for key in ("bce_fallback_reason", "fallback_reason"):
+                    if record.get(key):
+                        warn(record, key)
+
+        # A transitive archive can supply a leaf even if discovery is off
+        # in the consumer. Import only the verifiers present in this ELF.
+        data = out.read_bytes()
+        evidence = {}
+
+        def collect(name, linked):
             for cert in linked(out):
                 key = cert["cert_key"]
-                extra[key] = cert.pop("proof")
-                cert["symbol"] = key[2:]
-                certs[key] = cert
-        vectors = {}
-        if os.getenv("PARE_CEGIS_VEC") == "1":
-            from pare_x86_cegis_vec.proof import linked as linked_vectors
-            for cert in linked_vectors(out):
-                key = cert["cert_key"]
-                vectors[key] = cert.pop("proof")
-                certs[key] = cert
-        math = {}
-        # Transitive archives can supply leaves even if this consumer opted
-        # out of discovery. Avoid solver imports for unrelated builds.
-        if os.getenv("PARE_MATHSYNTH") == "1" or b"__pare_ms_" in out.read_bytes():
-            from pare_x86_math_synth.proof import linked as math_linked
-            for cert in math_linked(out):
-                key = cert["cert_key"]
-                math[key] = cert.pop("proof")
+                evidence[key] = (name, cert.pop("proof"))
                 cert["symbol"] = key.removeprefix("__")
                 certs[key] = cert
+
+        if b"__pare_cv_" in data:
+            from pare_x86_cegis_vec.proof import linked as linked_vectors
+            collect("cegis_vec", linked_vectors)
+        if b"__pare_ls_" in data:
+            from pare_x86_loopsynth.proof import linked
+            collect("loopsynth", linked)
+        if b"__pare_ms_" in data:
+            from pare_x86_math_synth.proof import linked as math_linked
+            collect("mathsynth", math_linked)
+        if b"__pare_bp_" in data:
+            from pare_x86_bitpack.proof import linked as bitpack_linked
+            collect("bitpack", bitpack_linked)
+        if b"__pare_pm_" in data:
+            from pare_x86_pixel_math.proof import linked as pixel_linked
+            collect("pixel_math", pixel_linked)
         leaves = archive.audit(out, certs)
-        for key, evidence in math.items():
-            leaves[key]["mathsynth"] = evidence
-        for key, evidence in vectors.items():
-            leaves[key]["cegis_vec"] = evidence
-        for key, evidence in extra.items():
-            leaves[key]["loopsynth"] = evidence
+        for key, (name, info) in evidence.items():
+            leaves[key][name] = info
         proof = dict(schema="pare.audit.v1", integration="llvm_ir", binary=str(out),
-                     binary_sha256=digest(out.read_bytes()), leaves=leaves)
+                     binary_sha256=digest(data), leaves=leaves)
         save(lock, proof)
         if doctest:
             save(store / "doctests" / (proof["binary_sha256"] + ".json"), proof)
