@@ -19,11 +19,13 @@ import sys
 import z3
 
 if __package__:
+    from .pare_tv import transforms
     from .pare_tv.llvm import Function, Reject, module, require
-    from .pare_tv.prove import BYTE_CLASSES, CHECKED, COUNT, DELIM, HAM, REDUCE, REV, SCAN, SEEDED, SUM, Validator
+    from .pare_tv.prove import BYTE_CLASSES, CHECKED, COUNT, COUNT_LUT, DELIM, HAM, REDUCE, SCAN, SEEDED, SUM, Validator
 else:
+    from pare_tv import transforms
     from pare_tv.llvm import Function, Reject, module, require
-    from pare_tv.prove import BYTE_CLASSES, CHECKED, COUNT, DELIM, HAM, REDUCE, REV, SCAN, SEEDED, SUM, Validator
+    from pare_tv.prove import BYTE_CLASSES, CHECKED, COUNT, COUNT_LUT, DELIM, HAM, REDUCE, SCAN, SEEDED, SUM, Validator
 
 
 CATALOG = Path(__file__).resolve().parents[1] / "certs/pare_certs.tsv"
@@ -42,14 +44,14 @@ def signatures():
 def expected_abi(site):
     key = site["cert"]
     byte = "*const u8"
-    if key in BYTE_CLASSES:
+    if key in BYTE_CLASSES or key == COUNT_LUT:
         return [byte, "usize", byte], "usize"
     if key == COUNT:
         return [byte, "usize", "u8"], "usize"
     if key == HAM:
         return [byte, byte, "usize"], "usize"
-    if key == REV:
-        return [byte, "*mut u8", "usize"], ""
+    if key in transforms.ABIS:
+        return transforms.ABIS[key]
     if key == SEEDED:
         return ["*mut u32", "usize", "u32"], "u32"
     if key == SUM:
@@ -135,6 +137,18 @@ def _validate(raw, findings, cert_keys, timeout_ms, emit_plan):
                         require(key in table, "missing_certificate")
                         require(key in allowed, "certificate_filter")
                         require(table[key] == expected_abi(site), "certificate_abi")
+                        # Keep the model proof separate from the cost decision.
+                        # A branch-only search on a merged slice adds a call
+                        # and a dispatch to the join without replacing any
+                        # escaping index computation. This is especially costly
+                        # inside large functions with many live values.
+                        if (emit_plan and validator.search and r.split
+                                and not site["early_incoming"] and not site["normal_incoming"]
+                                and len(fn.blocks) >= 256):
+                            src, length = validator.inputs[0], validator.length
+                            require(not (src.op == length.op == "phi"
+                                         and src.bb == length.bb == r.pre),
+                                    "merged_control_search")
                         # Model validation also covers legacy narrow sums.
                         # Discovery only emits a 64-bit SSA post-add.
                         if emit_plan and "post_add" in site:
@@ -180,10 +194,10 @@ def byte_candidates(raw, findings):
             symbol, header = definition[1].decode(), head.decode()
             parents = re.findall(rb", %([-\w$.]+) \]", code.split(b" = load i8,")[0])
             if (head in parents and b" = phi i64 " in code and b" = zext i1 " in code
-                    and re.search(rb"icmp (?:eq|ne) i8 ", code)):
+                    and re.search(rb"icmp (?:\w+ )*i8 ", code)):
                 count = code.count(b" = load i8,")
                 key = COUNT if count == 1 else HAM
-                if count in (1, 2) and key not in seen[symbol, header]:
+                if count in (1, 2) and not seen[symbol, header].intersection((COUNT, COUNT_LUT, HAM)):
                     yield dict(symbol=symbol, header_bb=header, recommended_cert=key)
                 continue
             if head in parents:
@@ -205,7 +219,7 @@ def _discover(raw, ir_path, pare_ir_bin, cert_keys, timeout_ms):
         return [], dict(proved_unsat=0, rejected=0, reasons={},
                         scanner_error=type(exc).__name__)
     hints = report["findings"]
-    if cert_keys is None or any(key.startswith("bytes:find_first_") or key in (COUNT, HAM)
+    if cert_keys is None or any(key.startswith("bytes:find_first_") or key in (COUNT, COUNT_LUT, HAM)
                                 for key in cert_keys):
         hints = hints + list(byte_candidates(raw, hints))
     return validate_candidates(raw, hints, cert_keys, timeout_ms=timeout_ms, emit_plan=True)
