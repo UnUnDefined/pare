@@ -19,10 +19,10 @@ import z3
 
 if __package__:
     from .pare_tv.llvm import Function, Reject, module, require
-    from .pare_tv.prove import CHECKED, DELIM, HAM, REDUCE, REV, SCAN, SUM, Validator
+    from .pare_tv.prove import CHECKED, DELIM, HAM, REDUCE, REV, SCAN, SEEDED, SUM, Validator
 else:
     from pare_tv.llvm import Function, Reject, module, require
-    from pare_tv.prove import CHECKED, DELIM, HAM, REDUCE, REV, SCAN, SUM, Validator
+    from pare_tv.prove import CHECKED, DELIM, HAM, REDUCE, REV, SCAN, SEEDED, SUM, Validator
 
 
 CATALOG = Path(__file__).resolve().parents[1] / "certs/pare_certs.tsv"
@@ -45,6 +45,8 @@ def expected_abi(site):
         return [byte, byte, "usize"], "usize"
     if key == REV:
         return [byte, "*mut u8", "usize"], ""
+    if key == SEEDED:
+        return ["*mut u32", "usize", "u32"], "u32"
     if key == SUM:
         return (["*mut u32"] + ["*const u32"] * (len(site["args"]) - 2) + ["usize"], "")
     if key.startswith(SCAN):
@@ -107,7 +109,18 @@ def _validate(raw, findings, cert_keys, timeout_ms):
                         validator = Validator(fn, head, cert, timeout_ms)
                         r = validator.r
                         require(not covered.intersection(r.blocks), "overlapping_region")
-                        site = validator.run()
+                        try:
+                            site = validator.run()
+                        except Reject as exc:
+                            # Older discovery only suggests the void variant.
+                            # Start a new proof, including the seed and escapes.
+                            if cert != SUM or str(exc) not in ("carry_seed", "unexpected_escape"):
+                                raise
+                            validator = Validator(fn, head, SEEDED, timeout_ms)
+                            r = validator.r
+                            site = validator.run()
+                        # Composition may have added a prologue or tail.
+                        require(not covered.intersection(r.blocks), "overlapping_region")
                         key = site["cert"]
                         require(key in table, "missing_certificate")
                         require(key in allowed, "certificate_filter")

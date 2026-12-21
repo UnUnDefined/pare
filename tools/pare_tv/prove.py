@@ -9,7 +9,7 @@ from collections import defaultdict
 import z3 as z
 
 from . import chunks
-from .bv import Pointer, Proof, bv, flag, lift, width
+from .bv import Pointer, Proof, VECTORS, bv, compare, flag, lift, width
 from .llvm import Reject, require
 from .region import Region
 
@@ -17,13 +17,14 @@ ASCII = "bytes:find_first_non_ascii"
 DELIM = "bytes:find_first_delim"
 HAM = "bytes:hamming_u8"
 SUM = "scan:prefix_sum_u32"
+SEEDED = SUM + "_seeded"
 SCAN = "scan:prefix_add_u8_s"
 REV = "lut:iupac_revcomp_u8"
 MAX = "reduce:max"
 REDUCE = {"reduce:sum_u32_wrapping": 32, "reduce:sum_u64_wrapping": 64, MAX: 32}
 CHECKED = {f"checked:{op}_{sign}{w}": w
            for op in ("add", "sub") for sign in "iu" for w in (32, 64)}
-KEYS = {ASCII, HAM, SUM, REV, *REDUCE, *CHECKED,
+KEYS = {ASCII, HAM, SUM, SEEDED, REV, *REDUCE, *CHECKED,
         *(prefix + str(d) for d in range(1, 5) for prefix in (SCAN, DELIM))}
 IUPAC = bytes.maketrans(b"AGCTYRWSKMDVHBNagctyrwskmdvhbn", b"TCGARYWSMKHBDVNtcgarywsmkhbdvn")
 
@@ -76,12 +77,12 @@ class Validator:
         require(cert in KEYS, "unsupported_cert")
         self.cert = cert
         self.proof = Proof(timeout_ms)
-        self.scan = cert.startswith(SCAN) or cert == SUM
+        self.scan = cert.startswith(SCAN) or cert in (SUM, SEEDED)
         self.checked = cert in CHECKED
         self.search = cert == ASCII or cert.startswith(DELIM)
         self.reduce = cert in REDUCE or cert == HAM
         self.stride = int(cert[-1]) if cert.startswith(SCAN) else 1
-        self.bits = CHECKED.get(cert, REDUCE.get(cert, 32 if cert == SUM else 8))
+        self.bits = CHECKED.get(cert, REDUCE.get(cert, 32 if cert in (SUM, SEEDED) else 8))
         self.size = self.bits // 8
         self.site = dict(function=fn.symbol, cert=cert, header=head, preheader=r.pre,
                          exit=r.normal, threshold=64, chunks=1,
@@ -92,7 +93,11 @@ class Validator:
         self.reads, self.writes, self.tables = [], [], []
         self.conditions = []
         self.states = {}
-        self.mask_source = None
+        self.narrow = any(v.ty == "<16 x i8>" for v in r.loads)
+        self.hit_paths = []
+        self.hit_offset = None
+        self.no_underflow = []
+        self.extent_terms = set()
         self.inputs = []
         self.carry = []
         self.start = 0
@@ -103,6 +108,9 @@ class Validator:
         require(v.bb not in self.r.blocks, "unsupported_dataflow")
         if v.num is not None:
             return bv(v.num, width(v.ty))
+        if v.ty in VECTORS:
+            count, bits = VECTORS[v.ty]
+            return tuple(bv(x, bits) for x in v.vector_constant(count))
         if v.ty == "ptr":
             require(v.local or self.cert == REV, "pointer_base")
             result = Pointer(v, bv(0))
@@ -144,9 +152,19 @@ class Validator:
         else:
             u = len(r.stores)
         require(1 <= u <= 32, "access_count")
-        require(len(r.early) == (u if self.search or self.checked else 0), "early_exit_count")
-        require(all(v.ty == f"i{self.bits}" for v in r.loads)
-                and all(v.args[0].ty == f"i{self.bits}" for v in r.stores), "element_width")
+        self.paths = self.search and u == 1
+        require(not r.dag or self.paths, "loop_cfg")
+        if self.paths:
+            require(r.early and len(r.order) <= 8 and len(r.loads) == 1, "early_exit_count")
+        else:
+            require(len(r.early) == (u if self.search or self.checked else 0), "early_exit_count")
+        if self.narrow:
+            require(self.cert in (ASCII, HAM) and u == 1 and
+                    all(v.ty == "<16 x i8>" for v in r.loads), "vector_shape")
+            u = 16
+        else:
+            require(all(v.ty == f"i{self.bits}" for v in r.loads)
+                    and all(v.args[0].ty == f"i{self.bits}" for v in r.stores), "element_width")
         self.u = u
         test = self.fn.blocks[r.latch][-1].args[0]
         require(test.op == "icmp" and not test.pred.startswith("s"), "latch_comparison")
@@ -154,10 +172,21 @@ class Validator:
         require(len(external) == 1, "loop_bound")
         n = external[0]
         self.end = None
+        self.suffix = None
         if n.ty == "ptr":
-            require(n.op == "gep" and n.scale == self.size and len(n.args) == 2,
-                    "end_pointer")
+            require(n.op == "gep" and len(n.args) == 2, "end_pointer")
             self.end, n = n, n.args[-1]
+            cursors = [init for v, init in r.initial.items() if v.ty == "ptr"]
+            if (self.search and len(cursors) == 1 and cursors[0] is not self.end.args[0]
+                    and cursors[0].op == "gep"):
+                require(test.pred in ("eq", "ne") and self.end.scale == 1, "pointer_comparison")
+                self.suffix = cursors[0]
+                n = self.suffix_length(n)
+            elif self.end.scale != self.size:
+                require(self.end.scale == 1 and n.op in ("shl", "mul") and
+                        n.args[1].num == (self.size.bit_length() - 1 if n.op == "shl"
+                                          else self.size), "end_pointer")
+                n = n.args[0]
         if self.scan and n.num in (0, self.stride):
             counts = [x for x, init in r.initial.items()
                       if x.ty == "i64" and init.num is None]
@@ -165,15 +194,19 @@ class Validator:
             n = r.initial[counts[0]]
         require(n.ty == "i64" and n.bb not in r.blocks, "length_type")
         require(limit(n) >= 16 and not self.tiny_guard(n), "tiny_trip_count")
-        require(n.op not in ("add", "sub") or
-                (n.op == "sub" and n.args[1].op == "urem"), "adjusted_length")
+        require(self.suffix or n.op != "add", "adjusted_length")
         self.length = n
-        if (u > 1 and n.op == "and" and n.args[1].num == 2**64-u):
-            self.mask_source = n.args[0]
-            self.env[n] = lift(n, self.get, self.check)
-        self.n = self.get(n)
+        if self.suffix:
+            self.n = self.env[n] = z.BitVec("suffix_length", 64)
+            self.env[self.end] = Pointer(self.suffix, self.n, False)
+            return
+        self.entry_n = self.n = self.extent(n)
+        if n.op == "sub" and n.args[1].op != "urem":
+            # Generalize after the entry proof. The transition must hold
+            # for any length, independent of how the difference was formed.
+            self.n = self.env[n] = z.BitVec("length", 64)
         if self.end:
-            self.env[self.end] = Pointer(self.end.args[0], self.n * self.size)
+            self.env[self.end] = Pointer(self.end.args[0], self.n * self.size, self.end.ordered)
         if self.cert == REV:
             # rustc hoists src + len for backwards indexing.
             for v in r.code:
@@ -181,7 +214,128 @@ class Validator:
                     x = v.args[0]
                     if (x.bb not in r.blocks and x.op == "gep" and x.scale == 1
                             and x.args[-1] is n):
-                        self.env[x] = Pointer(x.args[0], self.n)
+                        self.env[x] = Pointer(x.args[0], self.n, x.ordered)
+
+    def suffix_length(self, end):
+        """Bind an existing SSA length for a cursor starting inside a slice.
+
+        LLVM can keep the unsliced end while folding a chain of positive
+        byte GEPs into the starting cursor. Do not synthesize plan operands.
+        """
+        r, fn = self.r, self.fn
+        p, offsets = self.suffix, []
+        while p is not self.end.args[0]:
+            require(p.ordered and p.scale == 1 and len(p.args) == 2 and
+                    p.args[1].ty == "i64" and len(offsets) < 8, "pointer_comparison")
+            offsets.append(p.args[1])
+            p = p.args[0]
+
+        terms = {}
+
+        def integer(x):
+            if x not in terms:
+                require(x.bb not in r.blocks and x.ty == "i64", "end_pointer")
+                if x.op in ("add", "sub"):
+                    terms[x] = lift(x, integer, self.check)
+                elif x.op == "xor" and x.args[1].num == 2**64-1:
+                    terms[x] = -integer(x.args[0]) - 1
+                else:
+                    terms[x] = self.get(x)
+            return terms[x]
+
+        total = integer(end)
+        start = bv(0)
+        safe = []
+        for delta in reversed(offsets):
+            nxt = start + integer(delta)
+            safe.append(z.UGE(nxt, start))
+            start = nxt
+        safe.append(z.ULE(start, total))
+        delta = total - start
+        length = chunks.one([x for x in fn.blocks[r.pre] if x.ty == "i64"
+                             and x.op in ("add", "sub") and
+                             z.is_true(z.simplify(integer(x) == delta))], "end_pointer")
+        self.check(integer(length) == delta, "end_pointer")
+
+        def predicate(v):
+            require(v.op == "icmp" and v.args[0].ty == "i64"
+                    and not v.pred.startswith("s"), "length_guard")
+            return compare(v.pred, *(integer(x) for x in v.args))
+
+        # Establish the guard independently. For the subtraction proof
+        # collect only facts on mandatory edges before the redirected edge.
+        term = fn.blocks[r.pre][-1]
+        require(len(set(fn.succ[r.pre])) == 2, "length_guard")
+        test = term.args[0]
+        require(test.op == "icmp" and test.pred in ("eq", "ne"), "length_guard")
+        a, b = (z.simplify(integer(x), bv_sort_ac=True) for x in test.args)
+        if a.eq(z.simplify(start, bv_sort_ac=True)):
+            a, b = b, a
+        goes = compare(test.pred, a, b) == (fn.succ[r.pre][0] == r.head)
+        # In BV64, total - start is zero exactly when the two operands
+        # agree. Keep the comparison in the original arithmetic form.
+        self.check(goes == (z.simplify(total, bv_sort_ac=True) !=
+                            z.simplify(start, bv_sort_ac=True)), "length_guard")
+        facts = [goes]
+        b = r.pre
+        for _ in range(16):
+            before = fn.reachable(skip=b)
+            parents = [x for x in fn.pred[b] if x in before]
+            if len(parents) != 1 or parents[0] in r.blocks:
+                break
+            b, to = parents[0], b
+            code = fn.blocks[b]
+            inst = code[-1]
+            if inst.op == "br" and len(set(fn.succ[b])) == 2:
+                test = inst.args[0]
+                if (test.op == "icmp" and test.args[0].ty == "i64"
+                        and not test.pred.startswith("s")):
+                    facts.append(predicate(test) == (fn.succ[b][0] == to))
+            # An assume here is executed by *both* versions. In-region
+            # assumes are instead proved at their exact execution point.
+            for inst in code[:-1]:
+                if inst.op == "call" and inst.args and inst.args[0].op == "icmp":
+                    test = inst.args[0]
+                    if (test.args[0].ty == "i64" and not test.pred.startswith("s")
+                            and inst.intrinsic == "llvm.assume"):
+                        facts.append(predicate(test))
+        self.check(z.Implies(z.And(*facts), z.And(*safe)), "adjusted_length")
+        return length
+
+    def extent(self, v):
+        """Expand only checked slice arithmetic. Record every subtraction,
+        including those below a mask, for the independent entry proof."""
+        self.extent_terms.add(v)
+        if v in self.env:
+            return self.env[v]
+        if v.op in ("and", "sub"):
+            x, y = v.args
+            a = self.extent(x)
+            if y.op == "urem":
+                require(y.args[0] is x and y.args[1].num == self.u, "adjusted_length")
+                if self.u & (self.u - 1):
+                    # Avoid a 64-bit divider in the transition proof. For
+                    # x = q*u + r, r < u, substituting the remainder gives
+                    # the exact bound q*u, with no subtraction wrap.
+                    require(v is self.length and v.op == "sub", "adjusted_length")
+                    q, rem = z.BitVecs("quotient remainder", 64)
+                    valid = z.And(z.ULE(q, (2**64 - 1)//self.u), z.ULT(rem, self.u),
+                                  z.UGE(q*self.u + rem, q*self.u))
+                    self.check(z.Implies(valid, z.And(
+                        z.UGE(q*self.u + rem, rem), q*self.u + rem - rem == q*self.u,
+                        (q*self.u != 0) == z.UGE(q*self.u, self.u))), "rounded_length")
+                    return self.get(v)
+                b = self.env[y] = z.URem(a, bv(self.u))
+            else:
+                b = self.extent(y)
+            if v.op == "sub":
+                self.no_underflow.append(z.UGE(a, b))
+                self.env[v] = a - b
+            else:
+                self.env[v] = a & b
+        elif v.op == "ptrtoint":
+            self.env[v] = lift(v, self.get, self.check)
+        return self.get(v)
 
     def induction(self):
         r = self.r
@@ -192,7 +346,11 @@ class Validator:
             update = r.update[v]
             if v.ty == "ptr":
                 p = self.get(init)
-                self.env[v] = Pointer(p.root, p.offset + k * self.size)
+                link = update
+                while link.ordered:
+                    link = link.args[0]
+                ordered = p.ordered and link is v and update is not v
+                self.env[v] = Pointer(p.root, p.offset + k * self.size, ordered)
                 self.states[v] = Pointer(p.root, p.offset + (k + u) * self.size)
             elif v.ty == "i64" and init is self.length and self.scan:
                 self.env[v], self.states[v] = n - k, n - (k + u)
@@ -200,7 +358,7 @@ class Validator:
                   and any(x.num is not None for x in update.args)):
                 require(init.num == 0 or (self.scan and init.num == self.stride),
                         "nonzero_induction")
-                require(self.start in (0, init.num), "mixed_induction")
+                require(not self.states or self.start == init.num, "mixed_induction")
                 self.start = init.num
                 self.env[v], self.states[v] = k, k + u
             else:
@@ -210,19 +368,20 @@ class Validator:
         if self.scan and self.carry:
             require(len(self.carry) == self.stride and
                     all(v.ty == f"i{self.bits}" for v in self.carry), "carry_seed")
-            if self.start:
-                # LoopLoadElimination replaced dst[k-1] by a carry.
-                seed = r.initial[self.carry[0]]
-                require(self.start == 1 and seed.op == "load" and seed.bb == r.pre and
-                        self.fn.blocks[r.pre][-2] is seed, "carry_seed")
-                seed.memory_check()
+            if self.cert == SEEDED:
+                self.seed = r.initial[self.carry[0]]
+                require(not self.start and (self.seed.num is not None or
+                        self.seed.op in ("param", "phi", "load")), "carry_seed")
+                self.get(self.seed)
+            elif self.start:
+                require(self.start == 1, "carry_seed")
             else:
                 require(all(r.initial[v].num == 0 for v in self.carry), "carry_seed")
             require(u % self.stride == 0, "partial_chunk")
             if self.stride > 1:
                 self.site["chunks"] = self.stride
         elif self.scan:
-            require(self.start == self.stride, "scan_start")
+            require(self.start == self.stride and self.cert != SEEDED, "scan_start")
         elif self.reduce:
             bits = 64 if self.cert == HAM else self.bits
             require(len(self.carry) == 1 and self.carry[0].ty == f"i{bits}", "accumulator")
@@ -230,12 +389,26 @@ class Validator:
             self.get(self.seed)
         else:
             require(not self.carry, "unexpected_phi")
-        require((not self.start or u == 1) and multiple(self.length, u), "partial_unroll")
-        require(u // self.site["chunks"] in (1, 2, 4, 8), "unroll_factor")
+        factor = u // self.site["chunks"]
+        require(factor in (1, 2, 4, 8) or self.narrow, "unroll_factor")
+        if self.start and u > 1:
+            require(self.cert == SUM and self.length.num is not None, "partial_unroll")
+        else:
+            require(multiple(self.length, u), "partial_unroll")
         if self.start:
             require(all(v.ty == "i64" and r.initial[v].num == self.start
                         for v in self.states), "mixed_induction")
         self.guard()
+        if u > 1:
+            # Establish the residue class relative to the peeled prefix,
+            # including constant and masked lengths.
+            if u & (u - 1) == 0:
+                self.check((n - self.start) & (u - 1) == 0, "partial_unroll")
+            elif self.length.op == "sub":
+                # The structural witness is n = x - x % u.
+                require(multiple(self.length, u), "partial_unroll")
+            else:
+                self.check(z.URem(n - self.start, bv(u)) == 0, "partial_unroll")
         # Invariant: k starts at start, advances by U, n-k is a nonzero
         # multiple of U. Hence either the next step is final or another
         # complete group remains. No symbolic 64-bit division is needed.
@@ -243,58 +416,83 @@ class Validator:
         self.domain = z.And(z.UGE(k, self.start), z.UGE(n, u), z.ULE(k, n - u),
                             z.Or(nxt == n, z.ULE(nxt, n - u)))
         if u & (u - 1) == 0 and u > 1:
-            self.domain = z.And(self.domain, k & (u - 1) == 0, n & (u - 1) == 0)
+            self.domain = z.And(self.domain, (k - self.start) & (u - 1) == 0,
+                                (n - self.start) & (u - 1) == 0)
         self.path = self.domain
         self.check(z.And(z.UGT(nxt, k), z.ULE(nxt, n)), "induction_wrap")
 
     def guard(self):
-        r, fn, n = self.r, self.fn, self.n
+        if self.suffix:
+            self.empty = self.r.pre if self.r.normal in self.fn.succ[self.r.pre] else None
+            return
+        r, fn, n = self.r, self.fn, self.entry_n
+
+        def entry(v):
+            if v is self.length:
+                return n
+            if v is self.end:
+                return Pointer(v.args[0], n*self.size, v.ordered)
+            return self.get(v)
+
         self.empty = None
         if self.length.num is not None:
             require(self.length.num <= (2**63-1)//self.size, "constant_length")
             return
         b, to = r.pre, r.head
-        guards = []
         for _ in range(12):
             term = fn.blocks[b][-1]
             require(term.op == "br", "missing_zero_guard")
             if len(fn.succ[b]) == 2:
                 cond = term.args[0]
                 require(cond.op == "icmp" and not cond.pred.startswith("s"), "length_guard")
-                if (self.mask_source is not None and self.mask_source in cond.args
-                        and any(a.num is not None for a in cond.args)):
-                    self.env[cond] = lift(cond, self.get, self.check)
-                    guards.append(r.branch(b, to, self.get))
-                    if any(a.num == 0 for a in cond.args):
-                        other = fn.succ[b][int(fn.succ[b][0] == to)]
-                        require(other in (r.normal, r.hit) or fn.blocks[other][-1].op == "ret",
-                                "empty_exit")
-                        self.check(z.And(*guards) == (n != 0), "unroll_guard")
-                        return
-                    require(len(fn.pred[b]) == 1, "missing_zero_guard")
-                    b, to = fn.pred[b][0], b
-                    continue
-                require(self.length in cond.args or (self.end and self.end in cond.args),
+                require(any(v in self.extent_terms or v is self.end for v in cond.args),
                         "unrelated_guard")
-                require(not any(v is not self.length and v.num is not None
-                                and v.num > self.start + self.u for v in cond.args),
-                        "length_guard")
-                self.env[cond] = lift(cond, self.get, self.check)
-                other = fn.succ[b][int(fn.succ[b][0] == to)]
-                require(other == r.normal or
-                        (fn.succ[other] == [r.normal] and len(fn.blocks[other]) == 1)
-                        or fn.blocks[other][-1].op == "ret", "empty_exit")
-                self.empty = b if other == r.normal else other
+                self.env[cond] = lift(cond, entry, self.check)
                 goes = r.branch(b, to, self.get)
-                legal = z.Or(n == 0, z.UGE(n, self.u)) if self.u > 1 else z.BoolVal(True)
-                self.check(z.Implies(legal, goes == z.UGT(n, self.start)), "length_guard")
+                other = fn.succ[b][int(fn.succ[b][0] == to)]
+                # Only the edge into the header is split. A separate empty
+                # handler and all of its PHIs remain on the original path.
+                if other == r.normal:
+                    self.empty = b
+                if (self.length.op == "and" and self.u > 1 and
+                        self.length.args[0] in cond.args and cond.pred in ("eq", "ne")
+                        and any(x.num == 1 for x in cond.args) and len(fn.pred[b]) == 1):
+                    # The zero and single-element dispatches can be separate.
+                    prev, = fn.pred[b]
+                    branch = fn.blocks[prev][-1]
+                    if branch.op == "br" and len(fn.succ[prev]) == 2:
+                        test = branch.args[0]
+                        require(test.op == "icmp", "unroll_guard")
+                        self.env[test] = lift(test, entry, self.check)
+                        goes = z.And(r.branch(prev, b, self.get), goes)
+                safe = z.And(*self.no_underflow)
+                if self.u & (self.u - 1) and self.length.op == "sub":
+                    safe = z.And(safe, z.Or(n == 0, z.UGE(n, self.u)))
+                self.check(z.Implies(safe, goes == z.UGT(n, self.start)), "length_guard")
+                if self.no_underflow:
+                    # A nonzero modular difference alone is insufficient.
+                    # Use only branch facts on a single-predecessor chain.
+                    facts = [goes]
+                    for _ in range(12):
+                        if len(fn.pred[b]) != 1:
+                            break
+                        b, to = fn.pred[b][0], b
+                        inst = fn.blocks[b][-1]
+                        if inst.op == "br" and len(fn.succ[b]) == 2:
+                            test = inst.args[0]
+                            if (test.op == "icmp" and test.args[0].ty == "i64" and
+                                    all(x in self.extent_terms or x.num is not None
+                                        for x in test.args)):
+                                self.env[test] = lift(test, entry, self.check)
+                                facts.append(r.branch(b, to, self.get))
+                    self.check(z.Implies(z.And(*facts), safe), "adjusted_length")
                 return
             require(len(fn.pred[b]) == 1, "missing_zero_guard")
             b, to = fn.pred[b][0], b
         raise Reject("missing_zero_guard")
 
     def instruction(self, v):
-        if v.op in ("phi", "br"):
+        if v.op in ("phi", "br", "switch"):
             return
         if v.op in ("load", "store"):
             addr = self.get(v.args[-1])
@@ -310,29 +508,60 @@ class Validator:
                     data = z.BitVec(f"lut{len(self.tables)}", 8)
                     self.tables.append((addr, data))
                 else:
-                    data = z.BitVec(f"read{len(self.reads)}", self.bits)
-                    self.reads.append((addr, data, len(self.writes)))
+                    if v.ty in VECTORS:
+                        count, bits = VECTORS[v.ty]
+                        data = tuple(z.BitVec(f"read{len(self.reads)}_{j}", bits)
+                                     for j in range(count))
+                        for j, x in enumerate(data):
+                            self.reads.append((Pointer(addr.root, addr.offset + j), x,
+                                               len(self.writes)))
+                    else:
+                        data = z.BitVec(f"read{len(self.reads)}", self.bits)
+                        self.reads.append((addr, data, len(self.writes)))
                 self.env[v] = data
             else:
-                self.writes.append((addr, self.get(v.args[0]), len(self.conditions)))
+                data = self.get(v.args[0])
+                if v.args[0].ty in VECTORS:
+                    for j, x in enumerate(data):
+                        self.writes.append((Pointer(addr.root, addr.offset + j), x,
+                                            len(self.conditions)))
+                else:
+                    self.writes.append((addr, data, len(self.conditions)))
             return
         self.env[v] = lift(v, self.get, self.check)
 
     def execute(self):
         r = self.r
+        incoming = defaultdict(dict)
         for b in r.order:
+            if b != r.head:
+                self.path = z.Or(*incoming[b].values())
             for inst in self.fn.blocks[b]:
-                self.instruction(inst)
-            if b in r.early:
-                dst = r.bridge.get(b, r.early[b])
-                take = r.branch(b, dst, self.get)
-                self.conditions.append(take)
-                path = self.path
-                if b in r.bridge:
-                    self.path = z.And(path, take)
-                    for inst in self.fn.blocks[dst]:
-                        self.instruction(inst)
-                self.path = z.And(path, z.Not(take))
+                if inst.op == "phi" and b != r.head:
+                    width(inst.ty)
+                    value = bv(0, width(inst.ty))
+                    for src, x in inst.incoming.items():
+                        value = z.If(incoming[b][src], self.get(x), value)
+                    self.env[inst] = value
+                else:
+                    if inst.op == "load" and self.paths:
+                        self.proof.check(z.Implies(self.domain, self.path), "conditional_load")
+                    self.instruction(inst)
+            if b == r.latch:
+                break
+            path = self.path
+            for dst, take in r.edges(b, self.get).items():
+                edge = z.And(path, take)
+                if dst in r.order:
+                    incoming[dst][b] = edge
+                else:
+                    self.conditions.append(take)
+                    self.hit_paths.append(edge)
+                    if b in r.bridge:
+                        self.path = edge
+                        for inst in self.fn.blocks[dst]:
+                            self.instruction(inst)
+            self.path = path
         self.check(r.branch(r.latch, r.head, self.get) == z.ULT(self.k + self.u, self.n),
                    "latch_mismatch")
         for phi, want in self.states.items():
@@ -361,6 +590,10 @@ class Validator:
                 for x in v.args:
                     if x.bb not in self.r.blocks and x not in keys:
                         keys.append(x)
+            if v.op == "switch":
+                for x in v.cases:
+                    if x not in keys:
+                        keys.append(x)
         require(len(keys) == count, "delimiter_count")
         return keys
 
@@ -385,10 +618,18 @@ class Validator:
     def search_step(self):
         (xs,) = self.streams(1)
         delim = [] if self.cert == ASCII else self.delimiters()
-        for j, val in enumerate(xs):
-            hit = (z.UGE(val, 128) if self.cert == ASCII else
-                   z.Or(*[val == self.get(x) for x in delim]))
-            self.check(self.conditions[j] == hit, "search_predicate")
+        hits = [z.UGE(x, 128) if self.cert == ASCII else
+                z.Or(*[x == self.get(d) for d in delim]) for x in xs]
+        if self.paths:
+            self.check(z.Or(*self.hit_paths) == z.Or(*hits), "search_predicate")
+            # Independent scalar first-hit specification, including the
+            # offset inside a narrow vector and priority of the low lane.
+            self.hit_offset = bv(self.u)
+            for j in reversed(range(self.u)):
+                self.hit_offset = z.If(hits[j], bv(j), self.hit_offset)
+        else:
+            for j, hit in enumerate(hits):
+                self.check(self.conditions[j] == hit, "search_predicate")
         self.args = [*self.inputs, self.length, *delim]
 
     def reduce_step(self):
@@ -429,14 +670,45 @@ class Validator:
             self.check(self.writes[j][1] == lut, "lut_result")
         self.args = [*self.inputs, self.dst, self.length]
 
+    def peeled_seed(self):
+        """Prove the forwarded value is still dst[0] at the redirected edge."""
+        seed = self.r.initial[self.carry[0]]
+        pre = self.fn.blocks[self.r.pre][:-1]
+        if seed.op == "load":
+            require(seed in pre and seed.args[0] is self.dst, "initial_address")
+            origin = seed
+        else:
+            # A forwarded store can survive initialization of the disjoint
+            # suffix. Check byte intervals at a common inbounds root.
+            require(self.cert == SUM, "carry_seed")
+            origin = next((v for v in reversed(pre) if v.op == "store"), None)
+            require(origin and origin.args == [seed, self.dst], "carry_seed")
+        origin.memory_check()
+        for v in pre[pre.index(origin)+1:]:
+            if v.op in ("gep", "add", "sub", "icmp", "and"):
+                continue
+            require(v.op == "call" and v.intrinsic == "llvm.memcpy.p0.p0.i64"
+                    and v.args[3].num == 0, "seed_clobber")
+            out, _, count = v.args[:3]
+            require(out.ordered and self.dst.ordered and out.args[0] is self.dst.args[0]
+                    and out.args[-1].ty == self.dst.args[-1].ty == "i64", "seed_clobber")
+            a = self.get(self.dst.args[-1]) * self.dst.scale
+            b = self.get(out.args[-1]) * out.scale
+            self.check(z.And(z.UGE(a + self.size, a), z.ULE(a + self.size, b),
+                             z.UGE(b + self.get(count), b)), "seed_clobber")
+        # The zero-seeded full scan's first output and carry are exactly
+        # the original element. The remaining induction starts at one.
+        first = self.get(seed)
+        self.check(first + bv(0, self.bits) == first, "carry_seed")
+
     def scan_step(self):
         d = self.stride
         if self.carry:
             (xs,) = self.streams(1)
             require(self.inputs == [self.dst] or self.cert == SUM, "scan_buffer")
             if self.start:
-                seed = self.r.initial[self.carry[0]]
-                require(self.inputs == [self.dst] and seed.args[0] is self.dst, "initial_address")
+                require(self.inputs == [self.dst], "initial_address")
+                self.peeled_seed()
             # Determine carry lane by its backedge value, independent of
             # LLVM's permutation of simultaneous PHIs.
             lanes = []
@@ -452,17 +724,20 @@ class Validator:
                 prev = self.env[lanes[j]] if j < d else self.writes[j-d][1]
                 self.check(self.writes[j][1] == prev + x, "scan_value")
         else:
-            require(len(self.reads) == 2 and all(t == 0 for _, _, t in self.reads),
-                    "scan_footprint")
-            (a, x, _), (b, y, _) = self.reads
-            require(a.root is b.root is self.dst, "scan_buffer")
-            here = self.k * self.size
-            prev = (self.k - d) * self.size
-            self.check(z.And(z.ULT(self.k - d, self.n),
-                             z.Or(z.And(a.offset == here, b.offset == prev),
-                                  z.And(b.offset == here, a.offset == prev))), "scan_stride")
-            self.check(self.writes[0][1] == x + y, "scan_value")
+            require(len(self.reads) == 2*self.u, "scan_footprint")
+            for j, (_, value, _) in enumerate(self.writes):
+                (a, x, s), (b, y, t) = self.reads[2*j:2*j+2]
+                require(a.root is b.root is self.dst and s == t == j, "scan_buffer")
+                here = (self.k + j) * self.size
+                prev = (self.k + j - d) * self.size
+                self.check(z.And(z.ULT(self.k + j - d, self.n),
+                                 z.Or(z.And(a.offset == here, b.offset == prev),
+                                      z.And(b.offset == here, a.offset == prev))), "scan_stride")
+                self.check(value == x + y, "scan_value")
         self.args = [self.dst, self.length]
+        if self.cert == SEEDED:
+            self.args.append(self.seed)
+            self.total = self.writes[-1][1]
         if self.inputs and self.inputs[0] is not self.dst:
             self.args.insert(1, self.inputs[0])
 
@@ -497,12 +772,16 @@ class Validator:
         """Binding for one original incoming edge. Never substitute a loaded value."""
         self.path = self.domain if lane is not None else z.And(self.domain, self.k + self.u == self.n)
         require(v.op != "load" or v.bb not in self.r.blocks, "loaded_value_escape")
-        if self.reduce:
+        if self.reduce or self.cert == SEEDED:
             require(v.ty == self.carry[0].ty, "reduction_escape")
             self.check(self.get(v) == self.total, "reduction_result")
             return "$result"
         require(self.search or self.checked, "unexpected_escape")
-        idx = self.n if lane is None else self.k + lane
+        if self.search and self.paths and lane is not None:
+            self.path = self.hit_paths[lane]
+            idx = self.k + self.hit_offset
+        else:
+            idx = self.n if lane is None else self.k + lane
         if v.ty == "i64":
             self.check(self.get(v) == idx, "index_result")
             if self.r.split and lane is None:
@@ -528,21 +807,27 @@ class Validator:
                 vals = [phi.incoming[src] for src, _ in edges]
                 # All predecessors from the removed region must agree on a
                 # single expressible fast-edge value for each destination PHI.
-                if (len(set(vals)) == 1 and vals[0].bb not in r.blocks and
-                        (self.scan or self.cert == REV or
-                         (r.split and dst == r.normal and vals[0].ty not in ("ptr", "i64")))):
+                external = len(set(vals)) == 1 and vals[0].bb not in r.blocks
+                # A separate miss block can also receive unchanged state
+                # (e.g. a status code) besides the actual search result.
+                passthrough = self.scan or self.cert == REV
+                if r.split and dst == r.normal:
+                    passthrough |= vals[0].ty not in ("ptr", "i64")
+                    passthrough |= (self.search and fn.blocks[dst][-1].op != "ret" and
+                                    (vals[0].num is not None or vals[0] in self.inputs))
+                if external and passthrough:
                     token = vals[0].token()
                 else:
                     tokens = {self.result(x, lane) for x, (_, lane) in zip(vals, edges)}
                     require(len(tokens) == 1, "inconsistent_exit")
                     token = tokens.pop()
                 bindings[dst][phi.local] = token
-                for j, src in enumerate(phi.incoming):
+                for j, src in enumerate(phi.sources):
                     if src in r.blocks:
                         handled.add((phi, j))
                 if self.empty in phi.incoming and token in ("$result", "$result_ptr"):
                     x = phi.incoming[self.empty]
-                    if self.reduce:
+                    if self.reduce or self.cert == SEEDED:
                         require(x is self.seed, "empty_seed")
                     elif token == "$result_ptr":
                         require(x is self.inputs[0] or x is self.end, "empty_pointer")
@@ -557,7 +842,7 @@ class Validator:
                 for user, j in fn.users[v]:
                     if user.bb in r.blocks or (user, j) in handled:
                         continue
-                    use = list(user.incoming)[j] if user.op == "phi" else user.bb
+                    use = user.sources[j] if user.op == "phi" else user.bb
                     possible = []
                     for dst in r.exits:
                         if not all(p in r.blocks for p in fn.pred[dst]):
@@ -586,6 +871,8 @@ class Validator:
             self.site["incoming"] = bindings[r.normal]
 
     def run(self):
+        if self.scan and self.stride == 4 and any(v.ty == "<4 x i8>" for v in self.r.loads):
+            return chunks.vector_scan(self)
         if chunks.candidate(self):
             return chunks.prove(self)
         self.shape()

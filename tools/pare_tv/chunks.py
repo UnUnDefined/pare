@@ -225,3 +225,122 @@ def prove(tv):
                    tv_proof=tv.proof.prove(digest, unroll))
     main.blocks.update(region)
     return tv.site
+
+
+def vector_scan(tv):
+    """Compose a vector prologue with the unrolled four-channel scan.
+
+    Redirect the edge *before* the dispatch. A main-loop-only substitution
+    would lose the carry produced by the first few pixels.
+    """
+    fn, main = tv.fn, tv.r
+    factor = len(main.stores)
+    require(factor in (2, 4, 8), "chunk_unroll")
+    join, done = main.pre, main.normal
+    pro = one([b for b in fn.pred[join] if b in fn.succ[b]], "chunk_prologue")
+    first = type(tv)(fn, pro, tv.cert)
+    first.proof = tv.proof
+    prefix = first.r
+    dispatch = prefix.pre
+    guard = one(fn.pred[dispatch], "chunk_guard")
+    region = {dispatch, pro, join, main.head}
+    require(len(region | {guard, done}) == 6
+            and prefix.normal == join and set(fn.pred[join]) == {dispatch, pro}
+            and set(fn.succ[dispatch]) == {join, pro}
+            and set(fn.succ[guard]) == {dispatch, done}
+            and set(fn.succ[join]) == {done, main.head}
+            and fn.blocks[done][0].op != "phi", "chunk_edges")
+    for b in region:
+        require(all(user.bb in region for v in fn.blocks[b] for user, _ in fn.users[v]),
+                "chunk_escape")
+    for b in (guard, dispatch, join):
+        require(fn.blocks[b][-1].op == "br", "chunk_branch")
+
+    cursor = one([v for v in prefix.phis if v.ty == "ptr"], "chunk_cursor")
+    carry = one([v for v in prefix.phis if v.ty == "<4 x i8>"], "chunk_carry")
+    counter = one([v for v in prefix.phis if v.ty == "i64" and prefix.initial[v].num == 0],
+                  "chunk_counter")
+    remain = one(set(prefix.phis) - {cursor, carry, counter}, "chunk_count")
+    dst, length = prefix.initial[cursor], prefix.initial[remain]
+    require(dst.local and dst.bb not in region and length.bb not in region
+            and length.ty == "i64" and length.op == "and"
+            and length.args[1].num in (2**63-4, 2**64-4), "chunk_length")
+    raw = tv.get(length.args[0])
+    n = tv.env[length] = raw & length.args[1].num
+    first.env = tv.env.copy()
+    for x in first.get(prefix.initial[carry]):
+        first.check(x == 0, "chunk_seed")
+    cond = fn.blocks[guard][-1].args[0]
+    require(cond.op == "icmp", "chunk_guard")
+    tv.env[cond] = lift(cond, tv.get, tv.check)
+    tv.check(main.branch(guard, dispatch, tv.get) == (n != 0), "chunk_guard")
+
+    # Both sides of the join transfer exactly the same three roles.
+    roles = {}
+    for phi, init in main.initial.items():
+        require(init.op == "phi" and init.bb == join, "chunk_transfer")
+        role = one([v for v in (cursor, remain, carry)
+                    if init.incoming[dispatch] is prefix.initial[v]
+                    and init.incoming[pro] is prefix.update[v]], "chunk_transfer")
+        require(role not in roles, "chunk_transfer")
+        roles[role] = phi
+    require(len(roles) == 3, "chunk_transfer")
+
+    group = factor * 4
+    small = n & (group - 1)
+    tv.path = z.UGE(n, tv.site["threshold"])
+    tv.check(z.And(z.ULT(small, group), small & 3 == 0, z.ULT(small, n),
+                   (n - small) & (group - 1) == 0), "chunk_partition")
+    for b in (dispatch, join):
+        for inst in fn.blocks[b][:-1]:
+            if inst.op == "phi" and b == join:
+                continue
+            require(inst.op in ("add", "sub", "and", "lshr", "icmp"), "chunk_bridge")
+            tv.instruction(inst)
+        if b == dispatch:
+            tv.check(main.branch(b, pro, tv.get) == (small != 0), "chunk_dispatch")
+            first.env = tv.env.copy()
+        else:
+            tv.check(main.branch(b, main.head, tv.get) == z.ULT(small, n), "chunk_join")
+
+    def segment(part, step, start, end, states):
+        r = part.r
+        require(r.head == r.latch and not r.early and
+                len(r.loads) == len(r.stores) == step//4 and
+                all(v.ty == "<4 x i8>" for v in r.loads) and
+                all(v.args[0].ty == "<4 x i8>" for v in r.stores), "chunk_footprint")
+        k = z.BitVec(f"byte_index{step}", 64)
+        part.path = z.And(z.UGE(n, tv.site["threshold"]), z.UGE(k, start),
+                          z.ULT(k, end), (end-k) & (step-1) == 0)
+        part.check(z.And(z.UGT(k+step, k), z.ULE(k+step, end),
+                         z.ULT(k+step-1, n)), "chunk_bounds")
+        part.env[states[cursor]] = Pointer(dst, k)
+        part.env[states[remain]] = n - k
+        lanes = tuple(z.BitVec(f"byte_carry{step}_{j}", 8) for j in range(4))
+        part.env[states[carry]] = lanes
+        if part is first:
+            part.env[counter] = z.LShR(k, 2)
+        for inst in r.code:
+            part.instruction(inst)
+        if part is first:
+            part.check(part.get(r.update[counter]) == z.LShR(k+step, 2), "chunk_counter")
+        ptr = part.get(r.update[states[cursor]])
+        require(ptr.root is dst, "chunk_cursor")
+        part.check(z.And(ptr.offset == k+step,
+                         part.get(r.update[states[remain]]) == n-(k+step)), "chunk_step")
+        part.check(r.branch(r.latch, r.head, part.get) == z.ULT(k+step, end), "chunk_latch")
+        for i, ((addr, x, writes), (out, y, _)) in enumerate(zip(part.reads, part.writes)):
+            require(addr.root is out.root is dst and writes <= i, "chunk_memory")
+            part.check(z.And(addr.offset == k+i, out.offset == k+i), "chunk_address")
+            prev = lanes[i] if i < 4 else part.writes[i-4][1]
+            part.check(y == x + prev, "chunk_value")
+        for j, x in enumerate(part.get(r.update[states[carry]])):
+            part.check(x == part.writes[step-4+j][1], "chunk_carry")
+
+    segment(first, 4, bv(0), small, {v: v for v in (cursor, remain, carry)})
+    segment(tv, group, small, n, roles)
+    digest = hashlib.sha256((prefix.digest(tv.cert) + main.digest(tv.cert)).encode()).hexdigest()
+    main.blocks.update(region)
+    tv.site.update(preheader=guard, header=dispatch, args=[dst.token(), length.token()],
+                   incoming={}, chunks=4, tv_proof=tv.proof.prove(digest, factor))
+    return tv.site
