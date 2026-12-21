@@ -3,34 +3,96 @@
 use super::{quote, typed, word, zero, Hit, Inst, Loop};
 use std::{collections::HashSet, sync::OnceLock};
 
+// Only immutable byte arrays with complete literal initializers are
+// eligible. Keep the decoded data so a guard can be checked for every byte.
+pub(super) fn byte_array(rhs: &str) -> Option<Vec<u8>> {
+    let (_, array) = rhs.split_once("constant [")?;
+    let (len, init) = array.split_once(" x i8] ")?;
+    let n = len.parse::<usize>().ok()?;
+    if !(1..=256).contains(&n) {
+        return None;
+    }
+    if let Some(s) = init.strip_prefix("c\"") {
+        let mut chars = s.bytes().peekable();
+        let mut data = Vec::with_capacity(n);
+        for _ in 0..n {
+            data.push(match chars.next()? {
+                b'\\' if chars.peek() == Some(&b'\\') => chars.next()?,
+                b'\\' => {
+                    let mut hex = || char::from(chars.next()?).to_digit(16);
+                    (hex()? * 16 + hex()?) as u8
+                }
+                b'"' => return None,
+                c => c,
+            });
+        }
+        return (chars.next()? == b'"').then_some(data);
+    }
+    if init.starts_with("zeroinitializer") {
+        return Some(vec![0; n]);
+    }
+    let (values, _) = init.strip_prefix('[')?.split_once(']')?;
+    let data = values
+        .split(',')
+        .map(|s| {
+            let v: i16 = s.trim().strip_prefix("i8 ")?.parse().ok()?;
+            (-128..=255).contains(&v).then_some(v as u8)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (data.len() == n).then_some(data)
+}
+
 // A reverse index alone says nothing about the lookup table. Compare the
 // entire initializer, including case folding and all non-alphabet bytes.
-pub(super) fn iupac(rhs: &str) -> bool {
-    let Some((_, bytes)) = rhs.split_once("constant [256 x i8] c\"") else {
-        return false;
-    };
-    let mut chars = bytes.bytes();
-    for x in 0..=255u8 {
-        let actual = match chars.next() {
-            Some(b'\\') => {
-                let mut hex = || char::from(chars.next()?).to_digit(16);
-                let (Some(hi), Some(lo)) = (hex(), hex()) else {
-                    return false;
-                };
-                (hi * 16 + lo) as u8
-            }
-            Some(b) => b,
-            None => return false,
-        };
-        let expected = b"ACGTUMRWSYKVHDBN"
-            .iter()
-            .position(|&c| c == x.to_ascii_uppercase())
-            .map_or(x, |n| b"TGCAAKYWSRMBDHVN"[n]);
-        if actual != expected {
-            return false;
+pub(super) fn iupac(bytes: &[u8]) -> bool {
+    bytes.len() == 256
+        && (0..=255u8).all(|x| {
+            let expected = b"ACGTUMRWSYKVHDBN"
+                .iter()
+                .position(|&c| c == x.to_ascii_uppercase())
+                .map_or(x, |n| b"TGCAAKYWSRMBDHVN"[n]);
+            bytes[x as usize] == expected
+        })
+}
+
+// Assign one bit per distinct nonempty row. Transposition also covers
+// classes with many rows but at most eight distinct nonempty columns.
+pub(super) fn class_lut(set: &[bool; 256]) -> Vec<u8> {
+    let encode = |transpose: bool| {
+        let mut matrix = [0u16; 16];
+        let (lo, hi) = if transpose { (16, 0) } else { (0, 16) };
+        for (b, &hit) in set.iter().enumerate() {
+            let (l, h) = (b % 16, b / 16);
+            let (row, col) = if transpose { (l, h) } else { (h, l) };
+            matrix[row] |= u16::from(hit) << col;
         }
+        let mut out = vec![0; 32];
+        let mut rows = Vec::new();
+        for (r, &row) in matrix.iter().enumerate().filter(|(_, row)| **row != 0) {
+            let index = rows.iter().position(|&v| v == row).unwrap_or_else(|| {
+                rows.push(row);
+                rows.len() - 1
+            });
+            let plane = index / 8 * 32;
+            let bit = 1 << (index % 8);
+            if plane == 32 {
+                out.resize(64, 0);
+            }
+            out[plane + hi + r] = bit;
+            for c in 0..16 {
+                if row & (1 << c) != 0 {
+                    out[plane + lo + c] |= bit;
+                }
+            }
+        }
+        out
+    };
+    let rows = encode(false);
+    if rows.len() == 32 {
+        rows
+    } else {
+        encode(true)
     }
-    chars.next() == Some(b'"')
 }
 
 fn installed(key: &str) -> bool {
@@ -398,7 +460,12 @@ impl<'a> Loop<'a> {
             .map(|x| x.2)
             .find(|&b| Some(b) != exit && Some(b) != bridge);
         let split = early.is_some();
-        let mut ok = width == 0
+        // Discovery emits LUT bytes, but no SSA pointer to an installed
+        // table. A source/length pair alone cannot call either search ABI.
+        let mut ok = !matches!(
+            cert,
+            "bytes:find_first_nibble_lut" | "bytes:find_first_byte_class"
+        ) && width == 0
             && self.ops("load").all(|i| i.ty.lanes == 1)
             && self.guarded.is_none()
             && bound.is_some()

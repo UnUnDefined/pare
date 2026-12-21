@@ -40,6 +40,7 @@ struct Report {
     only: bool,
     census: Option<std::collections::BTreeMap<&'static str, [usize; 2]>>,
     tables: HashMap<String, &'static str>,
+    constants: HashMap<String, Vec<u8>>,
 }
 
 struct Hit {
@@ -138,6 +139,21 @@ struct Block<'a> {
     succ: Vec<usize>,
     pred: Vec<usize>,
     width: u32,
+}
+
+impl<'a> Block<'a> {
+    fn byte_cases(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.lines
+            .iter()
+            .skip_while(|s| !s.starts_with("switch "))
+            .flat_map(|s| {
+                s.split_once('[')
+                    .map_or(*s, |(_, cases)| cases)
+                    .split("i8 ")
+                    .skip(1)
+            })
+            .map(word)
+    }
 }
 
 fn bits(ty: &str) -> i64 {
@@ -380,9 +396,7 @@ impl Report {
                 continue;
             }
             let lp = Loop::parse(&blocks, &body, decl);
-            let candidate = lp
-                .as_ref()
-                .and_then(|lp| Some((lp, lp.recognize(&self.tables)?)));
+            let candidate = lp.as_ref().and_then(|lp| Some((lp, lp.recognize(self)?)));
             // A widened accumulator can be much larger than the byte
             // comparison. Gate these scans on their actual input vectors.
             let width = match &candidate {
@@ -390,7 +404,10 @@ impl Report {
                     if width == 256
                         && matches!(
                             hit.class.as_str(),
-                            "bytes:hamming_u8" | "bytes:find_first_non_ascii"
+                            "bytes:hamming_u8"
+                                | "bytes:find_first_non_ascii"
+                                | "bytes:find_first_nibble_lut"
+                                | "bytes:find_first_byte_class"
                         )
                         && lp
                             .ops("load")
@@ -481,10 +498,13 @@ impl Report {
                 hint.clear();
             } else if text.starts_with('@') {
                 if let Some((id, rhs)) = text.split_once(" = ") {
+                    if let Some(bytes) = rewrite::byte_array(rhs) {
+                        self.constants.insert(id.to_owned(), bytes);
+                    }
                     if rhs.contains("[256 x i8]")
                         || rhs.contains("[248 x i8]") && rhs.contains("<{ ptr,")
                     {
-                        let kind = if rewrite::iupac(rhs) {
+                        let kind = if self.constants.get(id).is_some_and(|v| rewrite::iupac(v)) {
                             "iupac"
                         } else if rhs.contains("constant ") {
                             "constant"
@@ -783,7 +803,7 @@ impl<'a> Inst<'a> {
             }
             "icmp" | "fcmp" | "select" | "add" | "sub" | "mul" | "and" | "or" | "xor" | "shl"
             | "lshr" | "trunc" | "urem" | "zext" | "sext" | "bitcast" | "fadd" | "fmul" | "br"
-            | "switch" | "ptrtoint" => {
+            | "switch" | "ptrtoint" | "freeze" => {
                 if matches!(op, "icmp" | "fcmp") {
                     rest = rest.strip_prefix("samesign ").unwrap_or(rest);
                     (i.op, rest) = rest.split_once(' ').unwrap_or(("", ""));
@@ -800,6 +820,11 @@ impl<'a> Inst<'a> {
                     } else {
                         i.b = word(args)
                     }
+                }
+                if op == "trunc" {
+                    i.c = rest
+                        .split_once(" to ")
+                        .map_or("", |(_, ty)| typed(ty).0.name);
                 }
                 if op == "or" && rhs.starts_with("or disjoint ") {
                     i.op = "add"
@@ -860,6 +885,76 @@ fn contiguous(xs: &mut [Access], reverse: bool) -> bool {
     }
     let step = first.addr.step;
     (reverse || step > 0) && cursor - first.addr.delta == step.abs()
+}
+
+// Evaluate only the integer operations feeding a scan's control flow.
+// No outside SSA values, mutable buffers or loop-carried state may enter
+// the predicate. The budget bounds work on shared or cyclic SSA graphs.
+struct BytePredicate<'a, 'b> {
+    lp: &'b Loop<'a>,
+    source: Inst<'a>,
+    constants: &'b HashMap<String, Vec<u8>>,
+}
+
+impl BytePredicate<'_, '_> {
+    fn value(&self, id: &str, byte: u8, budget: &mut u32) -> Option<u128> {
+        *budget = budget.checked_sub(1)?;
+        if id == self.source.id {
+            return Some(u128::from(byte));
+        }
+        if !id.starts_with('%') {
+            return match id {
+                "true" => Some(1),
+                "false" | "zeroinitializer" => Some(0),
+                _ => id.parse::<i128>().ok().map(|n| n as u128),
+            };
+        }
+        let i = self.lp.def(id)?;
+        let width = i.ty.bits;
+        if !(1..=128).contains(&width) || i.ty.lanes != self.source.ty.lanes {
+            return None;
+        }
+        let mask = u128::MAX >> (128 - width);
+        let sign = 1u128 << (width - 1);
+        let mut eval = |v| self.value(v, byte, budget);
+        if i.op == "load" {
+            let gep = self.lp.op(i.a, "getelementptr")?;
+            let table = self.constants.get(gep.a)?;
+            let k = usize::try_from(eval(gep.b)?).ok()?;
+            return Some(u128::from(*table.get(k)?));
+        }
+        let a = eval(i.a)? & mask;
+        match i.op {
+            "select" => return eval(if a == 1 { i.b } else { i.c }),
+            "freeze" | "zext" => return Some(a),
+            "sext" => return Some(if a & sign == 0 { a } else { a | !mask }),
+            "trunc" if (1..width).contains(&bits(i.c)) => {
+                return Some(a & (u128::MAX >> (128 - bits(i.c))))
+            }
+            _ => {}
+        }
+        let b = eval(i.b)? & mask;
+        Some(match i.op {
+            "eq" => (a == b) as u128,
+            "ne" => (a != b) as u128,
+            "ult" => (a < b) as u128,
+            "ule" => (a <= b) as u128,
+            "ugt" => (a > b) as u128,
+            "uge" => (a >= b) as u128,
+            "slt" => ((a ^ sign) < (b ^ sign)) as u128,
+            "sle" => ((a ^ sign) <= (b ^ sign)) as u128,
+            "sgt" => ((a ^ sign) > (b ^ sign)) as u128,
+            "sge" => ((a ^ sign) >= (b ^ sign)) as u128,
+            "and" => a & b,
+            "or" => a | b,
+            "xor" => a ^ b,
+            "add" => a.wrapping_add(b) & mask,
+            "sub" => a.wrapping_sub(b) & mask,
+            "shl" if b < width as u128 => (a << b) & mask,
+            "lshr" if b < width as u128 => a >> b,
+            _ => return None,
+        })
+    }
 }
 
 struct TripTest<'a> {
@@ -1270,7 +1365,8 @@ impl<'a> Loop<'a> {
         }
         false
     }
-    fn recognize(&self, tables: &HashMap<String, &'static str>) -> Option<Hit> {
+    fn recognize(&self, report: &Report) -> Option<Hit> {
+        let tables = &report.tables;
         self.ops("load").next()?;
         if self.guarded.is_some() {
             return self.table(tables);
@@ -1284,6 +1380,7 @@ impl<'a> Loop<'a> {
                 .or_else(|| self.fp_map());
         }
         self.scan()
+            .or_else(|| self.byte_class(&report.constants))
             .or_else(|| self.reduction())
             .or_else(|| self.fold())
     }
@@ -1874,18 +1971,7 @@ impl<'a> Loop<'a> {
             }
             if guard.op == "switch" {
                 let before = keys.len();
-                keys.extend(
-                    bb.lines
-                        .iter()
-                        .skip_while(|s| !s.starts_with("switch "))
-                        .flat_map(|s| {
-                            s.split_once('[')
-                                .map_or(*s, |(_, cases)| cases)
-                                .split("i8 ")
-                                .skip(1)
-                        })
-                        .map(word),
-                );
+                keys.extend(bb.byte_cases());
                 if guard.a != load.id
                     || yes
                     || keys.len() - before + 1 != bb.succ.len()
@@ -1930,6 +2016,201 @@ impl<'a> Loop<'a> {
             return Self::byte_search(keys, loads[0].addr.step);
         }
         None
+    }
+
+    // A vector reduction can be treated lane by lane only when a nonzero
+    // mask exits the loop and an empty mask continues it.
+    fn lane_guard(&self, branch: Inst<'a>) -> Option<(&'a str, usize, usize)> {
+        let [yes, no] = *self.blocks[branch.block].succ.as_slice() else {
+            return None;
+        };
+        let cond = self.def(branch.a)?;
+        let (mask, exit, next) = match cond.op {
+            "reduce_or" => (cond, yes, no),
+            "ne" if zero(cond.b) => (self.def(cond.a)?, yes, no),
+            "eq" if zero(cond.b) => (self.def(cond.a)?, no, yes),
+            _ => return None,
+        };
+        if self.body.contains(&exit) || !self.body.contains(&next) || mask.ty.lanes != 16 {
+            return None;
+        }
+        let value = match mask.op {
+            "reduce_or" | "bitcast" if mask.ty.name == "i1" => mask.a,
+            "movemask" if mask.ty.name == "i8" => {
+                let ext = self.op(mask.a, "sext")?;
+                (ext.ty.name == "i1" && ext.ty.lanes == 16).then_some(ext.a)?
+            }
+            _ => return None,
+        };
+        Some((value, exit, next))
+    }
+
+    fn byte_class(&self, constants: &HashMap<String, Vec<u8>>) -> Option<Hit> {
+        if self.body.len() > 32 || self.ins.iter().any(|i| matches!(i.op, "opaque" | "effect")) {
+            return None;
+        }
+        let mut input = None;
+        let mut lookups = Vec::new();
+        for load in self.ops("load") {
+            if load.ty.name != "i8" || !matches!(load.ty.lanes, 1 | 16) {
+                return None;
+            }
+            if let Some(a) = self.access(load) {
+                if a.addr.step != load.ty.lanes || input.replace(load).is_some() {
+                    return None;
+                }
+            } else {
+                let gep = self.op(load.a, "getelementptr")?;
+                let index = self.op(gep.b, "zext")?;
+                if load.ty.lanes != 1
+                    || index.ty != load.ty
+                    || gep.ty != load.ty
+                    || !constants.contains_key(gep.a)
+                {
+                    return None;
+                }
+                lookups.push(load);
+            }
+        }
+        let source = input?;
+        let lanes = source.ty.lanes;
+        if self.ops("phi").any(|p| self.induction(p).is_none()) {
+            return None;
+        }
+        let trips: Vec<_> = self
+            .trip_tests()
+            .filter(|t| t.step.unsigned_abs() == lanes as u64)
+            .map(|t| t.block)
+            .collect();
+        if trips.is_empty() {
+            return None;
+        }
+
+        enum Edge<'a> {
+            Next(usize),
+            Branch(&'a str, usize, usize),
+            Switch(&'a str, Vec<u8>, &'a [usize]),
+        }
+        let mut has_switch = false;
+        let mut edges = HashMap::new();
+        for &b in self.body {
+            let bb = &self.blocks[b];
+            let end = self
+                .ins
+                .iter()
+                .find(|i| i.block == b && matches!(i.op, "br" | "switch"))?;
+            let edge = if trips.contains(&b) || bb.succ.len() == 1 {
+                Edge::Next(*bb.succ.iter().find(|s| self.body.contains(s))?)
+            } else if end.op == "switch" {
+                if end.ty.name != "i8" || lanes != 1 {
+                    return None;
+                }
+                let cases = bb
+                    .byte_cases()
+                    .map(|s| s.parse::<i16>().ok().map(|x| x as u8))
+                    .collect::<Option<Vec<_>>>()?;
+                if cases.len() + 1 != bb.succ.len() {
+                    return None;
+                }
+                has_switch = true;
+                Edge::Switch(end.a, cases, &bb.succ)
+            } else if lanes == 16 {
+                let (cond, hit, miss) = self.lane_guard(*end)?;
+                Edge::Branch(cond, hit, miss)
+            } else {
+                let [yes, no] = *bb.succ.as_slice() else {
+                    return None;
+                };
+                Edge::Branch(end.a, yes, no)
+            };
+            edges.insert(b, edge);
+        }
+
+        // Follow the actual edges for every input. Trip tests are assumed
+        // to permit one more step. Check every executed lookup, even when
+        // a later select ignores it. This distinguishes a guarded small
+        // array from an unconditional out-of-bounds access.
+        let predicate = BytePredicate {
+            lp: self,
+            source,
+            constants,
+        };
+        let mut set = [false; 256];
+        let mut exit = None;
+        let header = self.body[0];
+        for x in 0..=255u8 {
+            let mut block = header;
+            let mut read = false;
+            let mut budget = 128;
+            for _ in 0..self.body.len() {
+                read |= block == source.block;
+                for load in lookups.iter().filter(|l| l.block == block) {
+                    predicate.value(load.id, x, &mut budget)?;
+                }
+                block = match edges.get(&block)? {
+                    Edge::Next(next) => *next,
+                    Edge::Branch(cond, yes, no) => {
+                        if predicate.value(cond, x, &mut budget)? != 0 {
+                            *yes
+                        } else {
+                            *no
+                        }
+                    }
+                    Edge::Switch(id, cases, succ) => {
+                        let v = predicate.value(id, x, &mut budget)? as u8;
+                        succ[cases.iter().position(|&k| k == v).map_or(0, |i| i + 1)]
+                    }
+                };
+                if !edges.contains_key(&block) {
+                    if !has_switch && exit.replace(block).is_some_and(|old| old != block) {
+                        return None;
+                    }
+                    set[x as usize] = true;
+                    break;
+                }
+                if block == header {
+                    break;
+                }
+            }
+            if !read || (block != header && edges.contains_key(&block)) {
+                return None;
+            }
+        }
+        let count = set.iter().filter(|&&v| v).count();
+        if matches!(count, 0 | 256) {
+            return None;
+        }
+        // Leave simple equality and sign-bit tests with the existing
+        // recognizers, including their result-position requirements.
+        let lookup = !lookups.is_empty();
+        if !lookup
+            && !has_switch
+            && ((matches!(count, 1 | 255)
+                && self
+                    .ins
+                    .iter()
+                    .any(|i| matches!(i.op, "eq" | "ne") && i.ty.name == "i8" && i.a == source.id))
+                || set.iter().enumerate().all(|(i, &v)| v == (i >= 128)))
+        {
+            return None;
+        }
+        let lut = rewrite::class_lut(&set);
+        let key = if lut.len() == 32 {
+            "bytes:find_first_nibble_lut"
+        } else {
+            "bytes:find_first_byte_class"
+        };
+        let mut hex = String::with_capacity(2 * lut.len());
+        for v in lut {
+            write!(hex, "{v:02x}").unwrap();
+        }
+        Some(Hit::new(
+            key,
+            8,
+            format!(
+                r#""early_exit":true,"bytes_per_iteration":{lanes},"lut_hex":"{hex}","constant_lookup":{lookup}"#
+            ),
+        ))
     }
 
     fn byte_search(mut keys: Vec<&str>, step: i64) -> Option<Hit> {

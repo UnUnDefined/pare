@@ -11,7 +11,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "target/release/pare-ir"
-HARVEST = Path(os.environ.get("PARE_IR_HARVEST", ROOT.parent / "ir_harvest"))
+TRAIN = ROOT.parent / "train25_harvest"
+HARVEST = Path(os.environ.get("PARE_IR_HARVEST", TRAIN if TRAIN.is_dir() else ROOT.parent / "ir_harvest"))
 STRIDES = (1, 2, 3, 4, 6, 8)
 
 
@@ -485,6 +486,8 @@ miss:
                       + chain("other", 2).replace("label %hit, label %step", "label %miss, label %step")
                       + chain("stride", 2).replace("add i64 %i, 1", "add i64 %i, 2"))
         fs = {f["symbol"]: f for f in scan(ll)["findings"]}
+        self.assert_byte_class(fs.pop("mixed"), lambda b: b < 2 or b == 3)
+        self.assert_byte_class(fs.pop("k5"), lambda b: 1 <= b <= 5)
         self.assertEqual(set(fs), {"k1", "k2", "k3", "k4", "shared"})
         for name, f in fs.items():
             k = 2 if name == "shared" else int(name[-1])
@@ -495,6 +498,168 @@ miss:
                              [str(i+1) for i in range(k)])
             self.assertTrue(spec["can_rewrite_loop"], name)
             self.assertEqual(spec["cert_ready"], spec["cert_available"])
+
+    def assert_byte_class(self, finding, expected, size=32):
+        key = "bytes:find_first_nibble_lut" if size == 32 else "bytes:find_first_byte_class"
+        self.assertEqual(finding["recommended_cert"], key)
+        self.assertTrue(finding["details"]["early_exit"])
+        spec = finding["rewrite_spec"]
+        self.assertTrue(spec["cert_available"])
+        self.assertFalse(spec["cert_ready"])
+        self.assertFalse(spec["can_rewrite_loop"])
+        lut = bytes.fromhex(finding["details"]["lut_hex"])
+        self.assertEqual(len(lut), size)
+        for b in range(256):
+            hit = any(lut[k + (b & 15)] & lut[k + 16 + (b >> 4)]
+                      for k in range(0, size, 32))
+            self.assertEqual(hit, expected(b), (finding["symbol"], b))
+
+    def test_rust_byte_classes(self):
+        src = """
+#![crate_type="lib"]
+static TABLE:[u8;256]={let mut a=[0;256];let mut i=0;
+    while i<256 {a[i]=(i%7==0) as u8;i+=1;}a};
+#[no_mangle] pub fn tab(xs:&[u8])->usize {
+    xs.iter().position(|&b|TABLE[b as usize]!=0).unwrap_or(xs.len())
+}
+static HALF:[u8;128]={let mut a=[0;128];let mut i=0;
+    while i<128 {a[i]=(i%5==3) as u8;i+=1;}a};
+#[no_mangle] pub fn half(xs:&[u8])->usize {
+    xs.iter().position(|&b|b<128 && HALF[b as usize]!=0).unwrap_or(xs.len())
+}
+#[no_mangle] pub fn xml(xs:&[u8])->usize {
+    xs.iter().position(|&b| b<32 || b==b'<' || b==b'&' || b==127).unwrap_or(xs.len())
+}
+#[no_mangle] pub fn http(xs:&[u8])->usize {
+    xs.iter().position(|&b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).unwrap_or(xs.len())
+}
+#[no_mangle] pub fn many(xs:&[u8])->usize {
+    xs.iter().position(|&b|matches!(b,3|17|25|32|34|66|89|201|247)).unwrap_or(xs.len())
+}
+#[no_mangle] pub fn shift(xs:&[u8])->usize {
+    xs.iter().position(|&b| b<64 && (0x3838301a911271u64 >> b)&1 != 0).unwrap_or(xs.len())
+}
+#[no_mangle] pub fn ascii(xs:&[u8])->usize {
+    xs.iter().position(|&b| b.is_ascii_whitespace()).unwrap_or(xs.len())
+}
+#[no_mangle] pub fn signed(xs:&[u8])->usize {
+    xs.iter().position(|&b| (b as i8) < -32).unwrap_or(xs.len())
+}
+"""
+        expected = {
+            "xml": lambda b: b < 32 or b in b"<&" or b == 127,
+            "http": lambda b: not (bytes([b]).isalnum() or b in b"-_"),
+            "many": lambda b: b in (3, 17, 25, 32, 34, 66, 89, 201, 247),
+            "tab": lambda b: b % 7 == 0,
+            "half": lambda b: b < 128 and b % 5 == 3,
+            "shift": lambda b: bool((0x3838301a911271 >> b) & 1),
+            "ascii": lambda b: b in (9, 10, 12, 13, 32),
+            "signed": lambda b: 128 <= b < 224,
+        }
+        ll = self.work / "classes.ll"
+        subprocess.run(["rustc", "-O", "--emit=llvm-ir", "-o", ll, "-"],
+                       input=src, check=True, text=True)
+        text = ll.read_text()
+        self.assertIn("constant [256 x i8]", text)
+        self.assertIn("constant [128 x i8]", text)
+        self.assertIn("switch i8 ", text)
+        fs = scan(ll)["findings"]
+        self.assertCountEqual([f["symbol"] for f in fs], expected)
+        for f in fs:
+            self.assert_byte_class(f, expected[f["symbol"]])
+            self.assertEqual(f["details"]["constant_lookup"], f["symbol"] in ("tab", "half"))
+
+    def test_class_tables_and_guards(self):
+        ll = self.work / "tables.ll"
+        template = """
+define i64 @NAME(ptr %base, i64 %len) {
+entry:
+  br label %head
+head:
+  %i = phi i64 [ 0, %entry ], [ %next, %step ]
+  %p = getelementptr i8, ptr %base, i64 %i
+  %b = load i8, ptr %p
+  %safe = icmp ult i8 %b, 128
+  br i1 %safe, label %read, label %step
+read:
+  %idx = zext i8 %b to i64
+  %q = getelementptr [SIZE x i8], ptr @TABLE, i64 0, i64 %idx
+  %t = load i8, ptr %q
+  %hit = icmp ne i8 %t, 0
+  br i1 %hit, label %found, label %step
+step:
+  %next = add i64 %i, 1
+  %done = icmp eq i64 %next, %len
+  br i1 %done, label %miss, label %head
+found:
+  ret i64 %i
+miss:
+  ret i64 %len
+}
+"""
+        short = template.replace("SIZE", "128").replace("TABLE", "small")
+        unguarded = template.replace("br i1 %safe, label %read, label %step", "br label %read")
+        full = unguarded.replace("SIZE", "256").replace("TABLE", "diag")
+        entries = ", ".join(f"i8 {b % 3}" for b in range(128))
+        diag = "".join(r"\FF" if b // 16 == b % 16 else r"\00" for b in range(256))
+        # Fifteen distinct nonempty rows, but just four nonempty columns.
+        def column(b):
+            return bool((b >> 4) & (1 << (b & 15)))
+
+        cols = "".join(r"\01" if column(b) else r"\00" for b in range(256))
+        ll.write_text(f'@small = constant [128 x i8] [{entries}]\n'
+                      f'@cols = constant [256 x i8] c"{cols}"\n'
+                      f'@diag = constant [256 x i8] c"{diag}"\n'
+                      f'@mutable = global [256 x i8] c"{diag}"\n'
+                      + short.replace("NAME", "guarded")
+                      + full.replace("NAME", "wide")
+                      + full.replace("NAME", "columns").replace("@diag", "@cols")
+                      + full.replace("NAME", "mutable_table").replace("@diag", "@mutable")
+                      + full.replace("NAME", "oob").replace("@diag", "@small").replace("256", "128")
+                      + full.replace("NAME", "volatile_load").replace("load i8", "load volatile i8")
+                      + full.replace("NAME", "stride").replace("add i64 %i, 1", "add i64 %i, 2")
+                      + full.replace("NAME", "state").replace("zext i8 %b to i64", "add i64 %i, 1"))
+        fs = {f["symbol"]: f for f in scan(ll)["findings"]}
+        self.assertEqual(set(fs), {"guarded", "wide", "columns"})
+        self.assert_byte_class(fs["columns"], column)
+        self.assert_byte_class(fs["guarded"], lambda b: b < 128 and b % 3 != 0)
+        self.assert_byte_class(fs["wide"], lambda b: b // 16 == b % 16, 64)
+
+    def test_narrow_byte_class(self):
+        ll = self.work / "lanes.ll"
+        template = """
+define i64 @NAME(ptr %base, i64 %n) {
+entry:
+  br label %head
+head:
+  %i = phi i64 [ 0, %entry ], [ %next, %step ]
+  %p = getelementptr i8, ptr %base, i64 %i
+  %b = load <16 x i8>, ptr %p
+  %lo = icmp ule <16 x i8> %b, splat (i8 31)
+  %hi = icmp sge <16 x i8> %b, splat (i8 97)
+  %stop = xor <16 x i1> %lo, %hi
+  %bits = bitcast <16 x i1> %stop to i16
+  %hit = icmp ne i16 %bits, 0
+  br i1 %hit, label %found, label %step
+step:
+  %next = add i64 %i, 16
+  %done = icmp eq i64 %next, %n
+  br i1 %done, label %miss, label %head
+found:
+  %k = call i16 @llvm.cttz.i16(i16 %bits, i1 true)
+  %z = zext i16 %k to i64
+  %pos = add i64 %i, %z
+  ret i64 %pos
+miss:
+  ret i64 %n
+}
+"""
+        ll.write_text(template.replace("NAME", "ok") +
+                      template.replace("NAME", "reversed").replace("icmp ne i16", "icmp eq i16") +
+                      template.replace("NAME", "gap").replace("add i64 %i, 16", "add i64 %i, 32"))
+        f, = scan(ll)["findings"]
+        self.assertEqual((f["symbol"], f["llvm_vec_width"]), ("ok", 128))
+        self.assert_byte_class(f, lambda b: b <= 31 or 97 <= b < 128)
 
     def test_byte_vector_gate(self):
         ll = self.work / "byte_vectors.ll"
@@ -1071,7 +1236,12 @@ class HarvestTests(unittest.TestCase):
     def test_cold_scans(self):
         limits = {"image-png": 50, "bstr": 50, "rust-bio": 150}
         for crate in (*limits, "lz4_flex", "candle-core", "arrow-arith"):
-            files = sorted((HARVEST / crate).rglob("*.ll"))
+            if (HARVEST / "arrow-rs").is_dir():
+                repo = {"arrow-arith": "arrow-rs", "candle-core": "candle"}.get(crate, crate)
+                package = {"image-png": "png", "rust-bio": "bio"}.get(crate, crate)
+                files = sorted((HARVEST / repo / "target/release/build" / package).glob("*/out/*.ll"))
+            else:
+                files = sorted((HARVEST / crate).rglob("*.ll"))
             self.assertTrue(files, crate)
             for ll in files:
                 with self.subTest(file=ll.name):
@@ -1100,7 +1270,8 @@ class HarvestTests(unittest.TestCase):
                                          [16, 64])
                     elif crate == "rust-bio":
                         self.assertEqual(counts, {"bytes:hamming_u8": 3, "bytes:count_byte": 3,
-                                                  "bytes:find_first_delim1": 2})
+                                                  "bytes:find_first_delim1": 2,
+                                                  "bytes:find_first_nibble_lut": 6})
                         for f in fs:
                             if f["class"] == "bytes:hamming_u8":
                                 self.assertIn("distance::hamming", f["demangled_hint"])
@@ -1165,6 +1336,10 @@ class HarvestTests(unittest.TestCase):
                 header = "".join(body)
                 self.assertIn(" = phi ", header)
                 self.assertIn("load ", header)
+                if f["class"] == "bytes:find_first_nibble_lut":
+                    self.assertRegex(header, r"switch i8 |icmp ult i8 ")
+                    self.assertEqual(len(bytes.fromhex(f["details"]["lut_hex"])), 32)
+                    continue
                 self.assertIn("br i1 ", header)
                 if f["llvm_vec_width"] == 256:
                     self.assertFalse(f["actionable"])
