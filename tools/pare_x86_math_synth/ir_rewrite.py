@@ -34,7 +34,8 @@ from .ir_lifter import (
     _RE_GLOBAL_CSTR,
     _RE_GLOBAL_INT_ARR,
     _RE_GLOBAL_NESTED_INT_ARR,
-    _RE_INT_ELEM,
+    _nested_entries,
+    _typed_entries,
     parse_llvm_cstr,
     verify_crc_table_entries,
 )
@@ -691,7 +692,7 @@ def _extract_verified_crc32_tables(text: str) -> Dict[str, VerifiedCrc32Table]:
             sym, bits_s = m.group(1), m.group(2)
             if sym in tables or bits_s != "32":
                 continue
-            vals = tuple(int(v) & 0xFFFFFFFF for v in _RE_INT_ELEM.findall(m.group(3)))
+            vals = _typed_entries(m[3], 32)
             if len(vals) != 256:
                 continue
             res = verify_crc_table_entries(vals, 32)
@@ -708,25 +709,13 @@ def _extract_verified_crc32_tables(text: str) -> Dict[str, VerifiedCrc32Table]:
             sym, k_s, bits_s = m.group(1), int(m.group(2)), m.group(3)
             if sym in tables or bits_s != "32" or k_s > 16:
                 continue
-            # Scan bounded slice of IR for all K inner `[256 x i32] [...]` arrays
-            rest = text[m.end() : m.end() + k_s * 6000]
-            inner_matches = re.findall(r"\[256\s+x\s+i32\]\s*\[([^\]]+)\]", rest, re.S)
-            if len(inner_matches) < 1:
+            slices = _nested_entries(text, m)
+            if not slices:
                 continue
-            t0 = tuple(int(v) & 0xFFFFFFFF for v in _RE_INT_ELEM.findall(inner_matches[0]))
-            if len(t0) != 256:
-                continue
-            res = verify_crc_table_entries(t0, 32)
+            res = verify_crc_table_entries(slices[0], 32)
             if res is None:
                 continue
             poly, reflected = res
-            slice_list = [t0]
-            for raw_inner in inner_matches[1:k_s]:
-                ts = tuple(int(v) & 0xFFFFFFFF for v in _RE_INT_ELEM.findall(raw_inner))
-                if len(ts) != 256:
-                    break
-                slice_list.append(ts)
-            slices = tuple(slice_list)
             try:
                 pf = _prove_crc32_table_cached(poly, reflected, slices)
             except Reject:
@@ -858,53 +847,45 @@ def _prove_crc32_gf2_subspaces(
 
 
 def _is_gf2_linear_op(rhs: str, env: Dict[str, object], linear_1bit: set) -> Tuple[bool, bool]:
-    """Audit whether a lifted LLVM-IR instruction is strictly GF(2)-linear.
+    """Check one SSA node in definition order, returning linearity and one-bit support.
 
-    Returns `(is_linear, produces_linear_1bit)`.
+    Only already audited inputs enter env. A masked word has at most one
+    possible set bit, but XOR of two such words may have two. Never infer
+    a one-bit projection from the number of operands or their ancestry.
+    The independent zero-input proof removes any constant affine offset.
     """
+    if not names(rhs) <= env.keys():
+        return False, False
     if m := ARITH.fullmatch(rhs):
         op, w_s, x, y = m.groups()
-        x_const = not x.startswith("%")
-        y_const = not y.startswith("%")
+        width = int(w_s)
         if op == "xor":
-            is_1b = (w_s == "1") or (x in linear_1bit and y in linear_1bit)
-            return True, is_1b
+            return True, width == 1
         if op == "and":
-            if x_const or y_const:
-                cval = int(x if x_const else y)
-                # Single-bit mask (power of 2) produces a GF(2)-linear 1-bit value
-                is_1b = cval > 0 and (cval & (cval - 1)) == 0
-                return True, is_1b
-            # `and %mask, %const` where %mask came from `sub 0, %linear_1bit` or `ashr %v, 31`
-            if x in linear_1bit or y in linear_1bit:
-                return (x_const or y_const), False
-            return False, False
-        if op in ("lshr", "shl") and y_const:
-            return True, False
-        if op == "ashr" and y_const and int(y) == int(w_s) - 1:
-            # Arithmetic shift right by W-1 broadcasts the MSB (strictly GF(2)-linear!)
-            return True, False
+            if x.startswith("%") and y.startswith("%"):
+                return False, False
+            mask = bv(y if x.startswith("%") else x, width).as_long()
+            return True, mask.bit_count() == 1
+        if op in ("lshr", "shl", "ashr") and y.isdigit() and int(y) < width:
+            return True, op == "lshr" and int(y) == width - 1
         if op == "sub" and x == "0" and y in linear_1bit:
-            # `0 - b` for b in {0, 1} broadcasts bit b across all W bits (strictly GF(2)-linear!)
+            # Negating 0 or 2^k broadcasts the selected bit to bits k..W-1.
             return True, False
         return False, False
     if m := CAST.fullmatch(rhs):
         op, src_w, x, dst_w = m[1], int(m[2]), m[3], int(m[4])
         if op == "trunc":
-            return True, (dst_w == 1)
+            return True, dst_w == 1
         if op == "zext":
-            return True, (src_w == 1 or x in linear_1bit)
+            return True, src_w == 1 or x in linear_1bit
         if op == "sext" and src_w == 1:
             return True, False
         return False, False
     if (m := CMP.fullmatch(rhs)) and m[2] != "ptr":
-        pred, w_s, x, y = m[1], int(m[2][1:]), m[3], m[4]
-        if pred in ("eq", "ne") and y == "0" and x in linear_1bit:
-            return True, True
-        if pred in ("eq", "ne") and x == "0" and y in linear_1bit:
-            return True, True
-        if pred in ("slt", "sge") and y == "0":
-            # Signed `< 0` / `>= 0` is literally the MSB (or its complement), GF(2)-affine!
+        pred, _, x, y = m.groups()
+        if pred in ("eq", "ne") and x == "0":
+            x, y = y, x
+        if pred in ("eq", "ne", "slt", "sge") and y == "0" and x in linear_1bit:
             return True, True
         return False, False
     if m := SELECT.fullmatch(rhs):
@@ -1170,6 +1151,12 @@ def _crc32_loop(
                 continue
             if base_v not in local and off_s in idx_offs:
                 iv_p, const_o = idx_offs[off_s]
+                if buf_base_phi is not None:
+                    # Both expressions must denote the active pointer on
+                    # every iteration, including the very first byte.
+                    start, _, step = idx_ivs[iv_p]
+                    require(base_v == buf_base_ptr and start == "0" and step == stride_bytes,
+                            "CRC byte address differs from pointer IV")
                 require(idx_buf_base is None or idx_buf_base == base_v, "multiple CRC bases")
                 require(idx_buf_iv is None or idx_buf_iv == iv_p, "multiple CRC idx IVs")
                 idx_buf_base = base_v
@@ -1185,7 +1172,8 @@ def _crc32_loop(
                 if m[1] == "or":
                     iv_step = idx_ivs[iv_p][2]
                     require(
-                        (iv_step & (iv_step - 1)) == 0 and int(m[4]) < iv_step and base_o == 0,
+                        idx_ivs[iv_p][0] == "0" and (iv_step & (iv_step - 1)) == 0
+                        and int(m[4]) < iv_step and base_o == 0,
                         "non-disjoint index or",
                     )
                 idx_offs[name] = (iv_p, base_o + int(m[4]))
@@ -1244,6 +1232,7 @@ def _crc32_loop(
         require(idx_buf_iv is not None and idx_buf_base is not None, "no CRC buffer read")
         stride_bytes = idx_ivs[idx_buf_iv][2]
     assert stride_bytes is not None
+    require(1 <= stride_bytes <= 64 and stride_bytes & (stride_bytes - 1) == 0, "CRC byte stride")
     require(set(byte_bvs.keys()) == set(range(stride_bytes)), "non-contiguous CRC byte reads")
     ordered_bytes = [byte_bvs[k] for k in range(stride_bytes)]
 
@@ -1571,30 +1560,19 @@ def _crc32_loop(
 # ===========================================================================
 
 
-def _disjoint_scope(
-    block: str, pairs: Sequence[Tuple[str, str]], metadata: set
-) -> Optional[str]:
-    sources = {src for _, src in pairs}
-    loads, stores = [], []
-    for line in block.splitlines():
-        s = line.strip()
-        if s.startswith("store "):
-            stores.append(s)
-        elif s.partition(" = ")[0] in sources:
-            loads.append(s)
-
-    def common(lines: Sequence[str], tag: str) -> Optional[str]:
-        ids = [re.search(rf", !{tag} !(\d+)(?:,|$)", ln) for ln in lines]
-        if not ids or not all(ids):
-            return None
-        first = ids[0][1]  # type: ignore[index]
-        return first if all(m[1] == first for m in ids) else None  # type: ignore[index]
-
-    for a, b in ((loads, stores), (stores, loads)):
-        scope = common(a, r"alias\.scope")
-        if scope in metadata and common(b, "noalias") == scope:
-            return scope
-    return None
+def _noalias_parameters(sig: str) -> set:
+    """Only attribute tokens on actual pointer arguments can cover all iterations."""
+    # Accept simple named arguments and ordinary nested attributes such as
+    # captures(none). A quoted string or unfamiliar syntax keeps the guard.
+    args = re.match(r"[^@]*@" + NAME + r"\(((?:[^()\";]|\([^()\";]*\))*)\)", sig)
+    if not args:
+        return set()
+    result = set()
+    for arg in args[1].split(","):
+        m = re.fullmatch(rf"ptr ((?:[a-z_0-9]+(?:\([^()]*\))? )*)({V})", arg.strip())
+        if m and "noalias" in m[1].split():
+            result.add(m[2])
+    return result
 
 
 def _wide_math_lane_proof(
@@ -1694,7 +1672,7 @@ def _wide_math_loop(
     h: str,
     defs: Dict[str, str],
     seq: int,
-    metadata: set,
+    noalias_params: set,
     limb_bits: int,
 ) -> Edit:
     elem_bytes = limb_bits // 8
@@ -1862,8 +1840,10 @@ def _wide_math_loop(
 
     # Non-overlapping aliasing guard (allows dst == src OR disjoint [dst, dst+span) / [src, src+span))
     dst, src = base
-    scope = _disjoint_scope(blocks[h], pairs, metadata)
-    if dst != src and not scope:
+    # An inlined scope can be declared afresh on each iteration, even
+    # when today's store aliases tomorrow's load.
+    disjoint = dst != src and {dst, src} <= noalias_params
+    if not disjoint:
         left = e.emit(f"ptrtoint ptr {dst} to i64")
         right = e.emit(f"ptrtoint ptr {src} to i64")
         shift = 3 if elem_bytes == 8 else 2
@@ -1916,7 +1896,8 @@ def _wide_math_loop(
         limb_bits=limb_bits,
         op=op_kind,
         threshold=threshold,
-        noalias_scope=scope,
+        noalias_scope=None,  # Retain the report field, never use a loop-local scope.
+        noalias_parameters=disjoint,
     )
     return e
 
@@ -1924,6 +1905,11 @@ def _wide_math_loop(
 # ===========================================================================
 # Family 4: Bit-Exact Integer SIMD Dot Product Rewriter (`avx2_dot_*`)
 # ===========================================================================
+
+
+# Allocation widths in bits for the supported x86-64 GEP element types.
+# rustc commonly spells an i16 element as [2 x i8].
+_DOT_ELEMENT_BITS = {"i8": 8, "i16": 16, "[2 x i8]": 16}
 
 
 def _int_dot_loop(
@@ -1974,7 +1960,7 @@ def _int_dot_loop(
             gm = GEP_SCALAR.fullmatch(rhs)
             require(
                 gm is not None
-                and gm[1] in ("i8", "i16", "[2 x i8]")
+                and gm[1] in _DOT_ELEMENT_BITS
                 and gm[2] == iv
                 and gm[3].isdigit(),
                 "dot ptr IV",
@@ -1998,7 +1984,7 @@ def _int_dot_loop(
     ptr_offs: Dict[str, Tuple[str, int]] = {iv: (iv, 0) for iv in ptr_ivs}  # ptr -> (base_key, elem_off)
 
     elem_bits: Optional[int] = None
-    elem_ty_used: Optional[str] = None
+    gep_widths = {_DOT_ELEMENT_BITS[ty] for _, _, ty, _ in ptr_ivs.values()}
     array_bases: List[str] = []  # ordered distinct base keys (len 1 if dot(x, x), len 2 if dot(a, b))
     array_reads: Dict[Tuple[str, int], z.BitVecRef] = {}
     array_base_to_ptr: Dict[str, str] = {}  # base_key -> initial pointer SSA in preheader
@@ -2018,7 +2004,8 @@ def _int_dot_loop(
                 continue
         if m := GEP_SCALAR.fullmatch(rhs):
             gep_ty, base_v, off_s = m[1], m[2], m[3]
-            require(gep_ty in ("i8", "i16", "[2 x i8]"), "dot GEP elem type")
+            require(gep_ty in _DOT_ELEMENT_BITS, "dot GEP elem type")
+            gep_widths.add(_DOT_ELEMENT_BITS[gep_ty])
             if base_v in ptr_offs and off_s.isdigit():
                 bkey, boff = ptr_offs[base_v]
                 ptr_offs[name] = (bkey, boff + int(off_s))
@@ -2039,7 +2026,6 @@ def _int_dot_loop(
             bkey, eoff = ptr_offs[pv]
             if bkey in ptr_ivs:
                 array_base_to_ptr[bkey] = ptr_ivs[bkey][0]
-                elem_ty_used = ptr_ivs[bkey][2]
             if bkey not in array_bases:
                 array_bases.append(bkey)
             require(len(array_bases) <= 2, "dot > 2 input slices")
@@ -2067,6 +2053,15 @@ def _int_dot_loop(
         and offs_b == list(range(stride)),
         "dot non-contiguous loads",
     )
+    # All address offsets above were counted in elements. Every GEP,
+    # including both pointer backedges, must advance in that same unit.
+    require(gep_widths == {elem_bits}, "dot GEP stride differs from load width")
+    # The contiguous lanes cover [0, stride) each iteration. An equivalent
+    # counter is safe only if it starts at zero and advances by exactly that
+    # many elements, including when a different IV controls the exit.
+    require(all(start == "0" and step == stride for start, _, step in idx_ivs.values()),
+            "dot index differs from trip counter")
+    require(all(step == stride for _, _, _, step in ptr_ivs.values()), "dot pointer stride")
     require(acc_next in env and z.is_bv(env[acc_next]) and env[acc_next].size() == 32, "dot acc next")
     lifted_acc: z.BitVecRef = env[acc_next]  # type: ignore[assignment]
 
@@ -2296,7 +2291,7 @@ def _vec_int_dot_loop(
     # Symbolically lift lane 0 of every vector op in `vector.body`!
     # Track pointer GEPs: ptr -> (base_sym, byte_offset_from_index)
     elem_bits: Optional[int] = None
-    ptr_map: Dict[str, Tuple[str, int]] = {}  # ptr -> (base_sym, byte_offset)
+    ptr_map: Dict[str, Tuple[str, int, int]] = {}  # base, byte offset, index stride in bits
     array_bases: List[str] = []
     lane_reads: Dict[Tuple[str, int], z.BitVecRef] = {}  # (base_sym, chunk_k) -> BVw
 
@@ -2310,19 +2305,20 @@ def _vec_int_dot_loop(
         if m := GEP_SCALAR.fullmatch(rhs):
             gty, base_v, off_s = m[1], m[2], m[3]
             if base_v not in local and off_s == iv_name:
-                require(gty in ("i8", "i16", "[2 x i8]"), "vec dot base GEP type")
-                ptr_map[nm] = (base_v, 0)
+                require(gty in _DOT_ELEMENT_BITS, "vec dot base GEP type")
+                ptr_map[nm] = (base_v, 0, _DOT_ELEMENT_BITS[gty])
                 continue
             if base_v in ptr_map and gty == "i8" and off_s.isdigit():
-                bsym, boff = ptr_map[base_v]
-                ptr_map[nm] = (bsym, boff + int(off_s))
+                bsym, boff, index_bits = ptr_map[base_v]
+                ptr_map[nm] = (bsym, boff + int(off_s), index_bits)
                 continue
             raise Reject("vec dot GEP")
         if m := LOAD_VEC_I16.fullmatch(rhs):
             lv, pv = int(m[1]), m[2]
             require(lv == vn and pv in ptr_map and (elem_bits is None or elem_bits == 16), "vec dot load i16")
             elem_bits = 16
-            bsym, boff = ptr_map[pv]
+            bsym, boff, index_bits = ptr_map[pv]
+            require(index_bits == elem_bits, "vec dot GEP stride differs from load width")
             require(boff % (vn * 2) == 0, "vec dot i16 alignment")
             chunk = boff // (vn * 2)
             require(0 <= chunk < k_unroll, "vec dot chunk OOB")
@@ -2339,7 +2335,8 @@ def _vec_int_dot_loop(
             lv, pv = int(m[1]), m[2]
             require(lv == vn and pv in ptr_map and (elem_bits is None or elem_bits == 8), "vec dot load i8")
             elem_bits = 8
-            bsym, boff = ptr_map[pv]
+            bsym, boff, index_bits = ptr_map[pv]
+            require(index_bits == elem_bits, "vec dot GEP stride differs from load width")
             require(boff % vn == 0, "vec dot i8 alignment")
             chunk = boff // vn
             require(0 <= chunk < k_unroll, "vec dot chunk OOB")
@@ -2469,6 +2466,51 @@ def _vec_int_dot_loop(
 # ===========================================================================
 
 
+# Dependencies needed by the emitted x86 instructions. A 256-bit VPCLMUL
+# leaf additionally requires AVX2. Never infer AVX2 from VPCLMUL alone.
+_X86_REQUIRES = {
+    "sse2": {"sse"}, "sse3": {"sse2"}, "ssse3": {"sse3"},
+    "sse4.1": {"ssse3"}, "sse4.2": {"sse4.1"}, "avx": {"sse4.2"},
+    "avx2": {"avx"}, "pclmul": {"sse2"}, "vpclmulqdq": {"avx", "pclmul"},
+}
+
+
+def _target_features(raw: str) -> set:
+    """Resolve prerequisites per function. Explicit exclusions win conflicts."""
+    enabled, disabled = set(), set()
+    for token in raw.split(","):
+        token = token.strip()
+        if token.startswith(("+", "-")):
+            feat = token[1:]
+            (enabled if token[0] == "+" else disabled).add("pclmul" if feat == "pclmulqdq" else feat)
+    # The graph above is ordered from prerequisites to dependents.
+    for feat, deps in _X86_REQUIRES.items():
+        if deps & disabled:
+            disabled.add(feat)
+    if "avx2" in disabled:
+        disabled.add("vpclmulqdq")
+    enabled -= disabled
+    for feat, deps in reversed(_X86_REQUIRES.items()):
+        if feat in enabled:
+            enabled.update(deps)
+    return enabled
+
+
+def _supports_layout(text: str) -> bool:
+    """GEP uses allocation size, including ABI padding, and the pointer index width."""
+    for layout in re.findall(r'^target\s+datalayout\s*=\s*"([^"]*)"', text, re.M):
+        for field in layout.split("-"):
+            if field == "E" or "\\" in field:
+                return False
+            if m := re.fullmatch(r"i(8|16|32|64):(\d+)(?::\d+)?", field):
+                if int(m[2]) > int(m[1]):
+                    return False
+            if m := re.fullmatch(r"p0?:(\d+):\d+(?::\d+)?(?::(\d+))?", field):
+                if m[1] != "64" or m[2] not in (None, "64"):
+                    return False
+    return True
+
+
 def rewrite(
     text: str,
 ) -> Tuple[str, List[Dict[str, object]], Dict[str, MathSpec], Counter]:
@@ -2482,11 +2524,11 @@ def rewrite(
     declarations: Dict[str, str] = {}
     rejected: Counter = Counter()
 
-    if 'target triple = "x86_64-unknown-linux-gnu"' not in text or "__pare_ms_" in text:
+    if ('target triple = "x86_64-unknown-linux-gnu"' not in text
+            or "__pare_ms_" in text or not _supports_layout(text)):
         return text, sites, kernels, rejected
 
     attrs = dict(re.findall(r"^attributes #(\d+) = \{ (.*) \}$", text, re.M))
-    metadata = set(re.findall(r"^!(\d+) = !\{!\d+(?:, !\d+)*\}$", text, re.M))
     crc_tables = (
         _extract_verified_crc32_tables(text)
         if (' x i8] c"' in text or "[256 x i32]" in text)
@@ -2500,22 +2542,11 @@ def rewrite(
         feat_matches = re.findall(r'"target-features"="([^"]*)"', attrs.get(group, ""))
         if len(feat_matches) != 1 or '"target-features"' in sig:
             return match[0]
-        raw_feats = [f.strip() for f in feat_matches[0].split(",") if f.strip()]
-        enabled = {f[1:] for f in raw_feats if f.startswith("+")}
-        disabled = {f[1:] for f in raw_feats if f.startswith("-")}
-        enabled -= disabled
-
-        # Strict per-function ISA feature gates:
-        # Note: LLVM x86 target-features spells 128-bit PCLMULQDQ as `+pclmul`
-        # (accept either `+pclmul` or `+pclmulqdq`, and fail closed if either is disabled).
-        has_pclmul = (
-            ("pclmul" in enabled or "pclmulqdq" in enabled)
-            and "pclmul" not in disabled
-            and "pclmulqdq" not in disabled
-        )
+        noalias_params = _noalias_parameters(sig)
+        enabled = _target_features(feat_matches[0])
         allow_vpclmul = {"vpclmulqdq", "avx2"} <= enabled
-        allow_pclmul = has_pclmul and ("sse4.1" in enabled)
-        allow_pclmul_norm = allow_pclmul and ("ssse3" not in disabled)
+        allow_pclmul = {"pclmul", "sse4.1"} <= enabled
+        allow_pclmul_norm = allow_pclmul and "ssse3" in enabled
         allow_crc = allow_vpclmul or allow_pclmul
         allow_adx = {"adx", "bmi2"} <= enabled
         allow_avx2 = "avx2" in enabled
@@ -2560,14 +2591,14 @@ def rewrite(
             if allow_adx and ("store i64 " in block or "store i32 " in block):
                 if "store i64 " in block and "load i64," in block:
                     try:
-                        cand = _wide_math_loop(blocks, h, defs, len(sites), metadata, 64)
+                        cand = _wide_math_loop(blocks, h, defs, len(sites), noalias_params, 64)
                         e = cand
                         req_feats = ["adx", "bmi2"]
                     except Reject as ex:
                         rejected[f"wide64:{ex}"] += 1
                 if e is None and "store i32 " in block and "load i32," in block:
                     try:
-                        cand = _wide_math_loop(blocks, h, defs, len(sites), metadata, 32)
+                        cand = _wide_math_loop(blocks, h, defs, len(sites), noalias_params, 32)
                         e = cand
                         req_feats = ["adx", "bmi2"]
                     except Reject as ex:

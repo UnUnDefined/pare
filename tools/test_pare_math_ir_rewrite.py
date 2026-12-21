@@ -35,7 +35,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from pare_x86_math_synth import ir_rewrite, proof  # noqa: E402
+from pare_x86_math_synth import build_crc32_table, ir_rewrite, proof  # noqa: E402
 from pare_x86_math_synth.proof import (  # noqa: E402
     Crc32Spec,
     DotSpec,
@@ -686,6 +686,127 @@ def _strip_feature(ll_text: str, feat: str) -> str:
     return re.sub(r'"target-features"="([^"]*)"', repl, ll_text)
 
 
+class MathIrSoundness(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        table = build_crc32_table(0xEDB88320, reflected=True)
+        row = ", ".join(f"i32 {v}" for v in table)
+        cls.crc = f"""target triple = "x86_64-unknown-linux-gnu"
+@t = internal constant [256 x i32] [{row}], align 4
+define i32 @update(i32 %init, ptr %p, i64 %n, ptr %other) #0 {{
+entry:
+  %end = getelementptr i8, ptr %p, i64 %n
+  br label %loop
+loop:
+  %crc = phi i32 [ %init, %entry ], [ %next, %loop ]
+  %ptr = phi ptr [ %p, %entry ], [ %inc, %loop ]
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+  %inext = add i64 %i, 1
+  %inc = getelementptr i8, ptr %ptr, i64 1
+  %bp = getelementptr i8, ptr %p, i64 %i
+  %byte = load i8, ptr %bp, align 1
+  %low = trunc i32 %crc to i8
+  %x = xor i8 %low, %byte
+  %idx = zext i8 %x to i64
+  %tp = getelementptr i32, ptr @t, i64 %idx
+  %word = load i32, ptr %tp, align 4
+  %shr = lshr i32 %crc, 8
+  %next = xor i32 %word, %shr
+  %done = icmp eq ptr %inc, %end
+  br i1 %done, label %exit, label %loop
+exit:
+  %out = phi i32 [ %next, %loop ]
+  ret i32 %out
+}}
+attributes #0 = {{ "target-features"="+avx2,+pclmul,+sse4.1,+vpclmulqdq" }}
+"""
+
+    def assert_rejected(self, text, reason):
+        rw, sites, kernels, rejected = ir_rewrite.rewrite(text)
+        self.assertEqual(rw, text)
+        self.assertFalse(sites or kernels)
+        self.assertIn(reason, str(rejected))
+
+    def test_crc_immutable_table_and_exact_pointer_iv(self):
+        self.assertTrue(ir_rewrite.rewrite(self.crc)[1])
+        for storage in ("internal global", "weak constant", "linkonce_odr constant", "available_externally constant"):
+            self.assert_rejected(self.crc.replace("internal constant", storage), "unknown CRC table")
+        for offset in (4, 1024):
+            self.assert_rejected(self.crc.replace("ptr @t,", f"ptr getelementptr (i8, ptr @t, i64 {offset}),"),
+                                 "CRC table")
+        for old, new in (("ptr %p, i64 %i", "ptr %other, i64 %i"), ("[ 0, %entry ]", "[ 1, %entry ]"),
+                         ("add i64 %i, 1", "add i64 %i, 2")):
+            self.assert_rejected(self.crc.replace(old, new), "differs from pointer IV")
+
+    def test_crc_non_linear_cross_byte_terms(self):
+        # This term is zero on every coordinate but changes a state
+        # containing both bit 0 and bit 8.
+        mutant = self.crc.replace("  %next = xor i32 %word, %shr", """  %step = xor i32 %word, %shr
+  %a = and i32 %crc, 1
+  %b = and i32 %crc, 256
+  %pair = xor i32 %a, %b
+  %any = icmp ne i32 %pair, 0
+  %first = icmp ne i32 %a, 0
+  %second = icmp ne i32 %b, 0
+  %either = xor i1 %first, %second
+  %both = xor i1 %any, %either
+  %delta = select i1 %both, i32 305419896, i32 0
+  %next = xor i32 %step, %delta""")
+        self.assert_rejected(mutant, "non-GF(2)-linear")
+        for op in ("or", "and", "mul", "add"):
+            self.assert_rejected(mutant.replace("xor i32 %a, %b", f"{op} i32 %a, %b"), "non-GF(2)-linear")
+        for pred in ("ne", "slt"):
+            self.assert_rejected(mutant.replace("ne i32 %pair", f"{pred} i32 %crc"), "non-GF(2)-linear")
+
+    def test_dot_addresses_advance_in_lockstep(self):
+        dot = """target triple = "x86_64-unknown-linux-gnu"
+define i32 @dot(ptr %a, ptr %b, i64 %n) #0 {
+entry:
+  br label %loop
+loop:
+  %sum = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+  %j = phi i64 [ 0, %entry ], [ %jnext, %loop ]
+  %inext = add i64 %i, 1
+  %jnext = add i64 %j, 1
+  %pa = getelementptr i16, ptr %a, i64 %j
+  %pb = getelementptr [2 x i8], ptr %b, i64 %j
+  %x = load i16, ptr %pa, align 1
+  %y = load i16, ptr %pb, align 1
+  %xx = sext i16 %x to i32
+  %yy = sext i16 %y to i32
+  %prod = mul i32 %xx, %yy
+  %next = add i32 %sum, %prod
+  %done = icmp eq i64 %inext, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  %out = phi i32 [ %next, %loop ]
+  ret i32 %out
+}
+attributes #0 = { "target-features"="+avx2" }
+"""
+        self.assertTrue(ir_rewrite.rewrite(dot)[1])
+        for layout in ("e-i16:32", "e-p:64:64:64:32"):
+            padded = f'target datalayout = "{layout}"\n' + dot
+            self.assertEqual(ir_rewrite.rewrite(padded)[:3], (padded, [], {}))
+        self.assert_rejected(dot.replace("getelementptr i16", "getelementptr i8"), "GEP stride")
+        self.assert_rejected(dot.replace("add i64 %j, 1", "add i64 %j, 2"), "differs from trip")
+        self.assert_rejected(dot.replace("%j = phi i64 [ 0", "%j = phi i64 [ 1"), "differs from trip")
+        self.assert_rejected(dot.replace("i16", "i8"), "GEP stride")
+
+    def test_feature_disables_are_transitive(self):
+        for disabled in ("sse2", "ssse3", "sse4.1", "sse4.2", "avx", "avx2", "pclmul", "pclmulqdq"):
+            with self.subTest(disabled=disabled):
+                ir = self.crc.replace('+vpclmulqdq"', f'+vpclmulqdq,-{disabled}"')
+                sites = ir_rewrite.rewrite(ir)[1]
+                if disabled in {"sse4.2", "avx", "avx2"}:
+                    self.assertEqual([site["width"] for site in sites], [64])
+                else:
+                    self.assertFalse(sites)
+                if not disabled.startswith("pclmul"):
+                    self.assertNotIn("avx2", ir_rewrite._target_features(f"+avx2,-{disabled}"))
+
+
 class MathIrRewriteE2ETest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -1072,6 +1193,20 @@ pub fn unsigned_dot_u16(a: &[u16], b: &[u16]) -> i32 {
             ll = _compile_rust_to_ll(src, Path(td) / "baddot.ll", ["-C", "target-cpu=native"])
             _, sites, _, _ = ir_rewrite.rewrite(ll)
             self.assertEqual(sites, [])
+
+    def test_vector_dot_index_width_and_parameter_noalias(self):
+        self.assertTrue(self._site_for("krn_dot_i16_i32").get("vectorized_source"))
+        # Change only the indexed GEPs. Constant byte offsets used for
+        # additional chunks retain the original vector width.
+        ir, count = re.subn(r"(getelementptr (?:inbounds )?(?:nuw )?)\[2 x i8\](, ptr %[ab], i64 %index)",
+                            r"\1i8\2", self.native_ll_raw)
+        self.assertGreater(count, 0)
+        self.assertFalse(any(s["function"] == "krn_dot_i16_i32" and s.get("vectorized_source")
+                             for s in ir_rewrite.rewrite(ir)[1]))
+        mac = self._site_for("krn_mul_acc_u32_raw")
+        self.assertFalse(mac["noalias_parameters"])
+        ir = re.sub(r"(ptr )(?=[^,()]*captures\(none\) %(?:dst|src),)", r"\1noalias ", self.native_ll_raw)
+        self.assertTrue(self._site_for("krn_mul_acc_u32_raw", ir_rewrite.rewrite(ir)[1])["noalias_parameters"])
 
     def test_29_adversarial_wrong_borrow_semantics_rejected(self) -> None:
         src = r"""

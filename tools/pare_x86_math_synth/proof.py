@@ -14,7 +14,7 @@ Mirrors `tools/pare_x86_loopsynth/proof.py` for `pare_x86_math_synth`:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import fcntl
 from functools import lru_cache
 from hashlib import sha256
@@ -430,7 +430,10 @@ def replay_antt(k: MathKernel, proof: Mapping[str, object], root: Path) -> None:
 
 def _decoded_lengths(spec: MathSpec) -> Tuple[int, ...]:
     if isinstance(spec, Crc32Spec):
-        return (0, 1, 15, 16, 63, 64, 65, 127, 128, 129) if spec.width == 128 else (0, 1, 15, 16, 63, 64, 65)
+        # The first block initializes the accumulators. Only subsequent
+        # full blocks exercise the main fold constants and back edge.
+        base = (0, 1, 15, 16, 63, 64, 65)
+        return base + ((127, 128, 129, 256, 257) if spec.width == 128 else (128, 129, 192))
     if isinstance(spec, WideMathSpec):
         if spec.family == "adx_mul_acc_u32":
             return (0, 1, 7, 8, 9)
@@ -454,16 +457,10 @@ def check_machine(k: MathKernel, spec: MathSpec) -> Iterator[machine.DualSmtResu
         raise ValueError(f"unsupported spec: {spec!r}")
 
 
-def _verify_decoded(symbol: str) -> str:
-    """Worker entry point. Return the code digest only after the whole proof."""
+def _verify_decoded(symbol: str, code: bytes) -> str:
+    """Check the submitted bytes, even if local synthesis would differ."""
     spec = spec_from_symbol(symbol)
-    if isinstance(spec, Crc32Spec):
-        # The default SMT preprocessing can time out expanding long XOR
-        # chains for a single symbolic byte. Eagerly bit-blast these QF_BV
-        # queries in Z3 without changing the formulas, lengths or timeout.
-        # The strategy is process-global, hence confined to this worker.
-        z.set_param("tactic.default_tactic", "(then bit-blast sat)")
-    kernel = synth(spec)
+    kernel = replace(synth(spec), code_bytes=code, code_sha256=digest(code))
     results = list(check_machine(kernel, spec))
     if not results or any(
         not r.verified or r.bitwuzla_status != "unsat" or r.z3_status != "unsat"
@@ -480,14 +477,14 @@ def _isolated_check(k: MathKernel) -> bool:
         sys.executable, "-B", "-c",
         "import sys; sys.path.insert(0,sys.argv[1]); "
         "from pare_x86_math_synth.proof import _verify_decoded; "
-        "print(_verify_decoded(sys.argv[2]))",
+        "print(_verify_decoded(sys.argv[2], sys.stdin.buffer.read()))",
         str(Path(__file__).resolve().parents[1]), k.symbol,
     ]
-    run = subprocess.run(cmd, capture_output=True)
+    run = subprocess.run(cmd, input=k.code_bytes, capture_output=True)
     retry = run.returncode == -signal.SIGSEGV
     if retry:
         print("warning: MathSynth verifier received SIGSEGV, retrying entire proof", file=sys.stderr)
-        run = subprocess.run(cmd, capture_output=True)
+        run = subprocess.run(cmd, input=k.code_bytes, capture_output=True)
     if run.returncode:
         detail = run.stderr.decode(errors="replace").strip()
         raise ValueError(f"MathSynth verifier exited {run.returncode}: {detail}")
