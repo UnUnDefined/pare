@@ -14,11 +14,13 @@ from .antt_runner import (
     AnTTCheckResult,
     available,
     clean_package_artifacts,
+    parse_antt_verdicts,
     populate_isolated_cache,
     run_antt_project,
 )
 from .bitwise_prover import (
     ADVERSARIAL_FALSE_TRAPS,
+    POSITIVE_CONTROL_JOB,
     BitwiseCertResult,
     RewriteJob,
     certify_batch,
@@ -48,17 +50,20 @@ from .loop_theorem import (
     mutated_sub_clobbers_cf_trap_spec,
     mutated_wrong_stride_trap_spec,
     verify_loop_prelude,
+    verify_specs_match_loopsynth,
 )
 
 __all__ = [
     # AnTT runner
     "AnTTCheckResult",
     "available",
+    "parse_antt_verdicts",
     "populate_isolated_cache",
     "clean_package_artifacts",
     "run_antt_project",
     # Deliverable 1: Bitwise & Memory ProgEq Prover
     "ADVERSARIAL_FALSE_TRAPS",
+    "POSITIVE_CONTROL_JOB",
     "RewriteJob",
     "BitwiseCertResult",
     "verify_bitwise_library",
@@ -75,6 +80,7 @@ __all__ = [
     "mutated_sub_clobbers_cf_trap_spec",
     "mutated_wrong_stride_trap_spec",
     "verify_loop_prelude",
+    "verify_specs_match_loopsynth",
     "certify_inductive_loop",
     "certify_all_loopsynth_kernels",
     # Deliverable 3: Full Raptor-Lake Formal ISA Mining Engine

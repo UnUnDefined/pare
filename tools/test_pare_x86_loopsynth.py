@@ -641,6 +641,121 @@ exit:
             ):
                 self.assertFalse(self.ir(broken)[1])
 
+    def test_s1l_reject_latch_byte_load_constant_false_header(self):
+        """S1L regression (Fable b20): byte load in latch behind header exit MUST be rejected."""
+        lut = "@lut = private constant [128 x i8] [" + ", ".join("i8 0" for _ in range(128)) + "]\n"
+        ir_i64 = """define i64 @probe(ptr %p, i64 %n) #0 {
+entry:
+  br label %head
+head:
+  %i = phi i64 [ 0, %entry ], [ %j, %step ]
+  %z = zext i8 0 to i64
+  %ta = getelementptr inbounds i8, ptr @lut, i64 %z
+  %tv = load i8, ptr %ta, align 1
+  %yes = icmp ne i8 %tv, 0
+  br i1 %yes, label %step, label %end
+step:
+  %ptr = getelementptr inbounds i8, ptr %p, i64 %i
+  %b = load i8, ptr %ptr, align 1
+  %j = add i64 %i, 1
+  %done = icmp eq i64 %j, %n
+  br i1 %done, label %end, label %head
+end:
+  ret i64 0
+}"""
+        out, sites, _, _ = self.ir(ir_i64, lut)
+        self.assertEqual(sites, [], "S1L bug: accepted byte load in loop latch (i64 IV)")
+
+        # Pointer-IV variant where %ptr is a header phi, but the byte load is still in the latch!
+        ir_ptr = """define i64 @probe_ptr(ptr %p, i64 %n) #0 {
+entry:
+  %endp = getelementptr inbounds i8, ptr %p, i64 %n
+  br label %head
+head:
+  %cur = phi ptr [ %p, %entry ], [ %nxt, %step ]
+  %z = zext i8 0 to i64
+  %ta = getelementptr inbounds i8, ptr @lut, i64 %z
+  %tv = load i8, ptr %ta, align 1
+  %yes = icmp ne i8 %tv, 0
+  br i1 %yes, label %step, label %end
+step:
+  %b = load i8, ptr %cur, align 1
+  %nxt = getelementptr inbounds i8, ptr %cur, i64 1
+  %done = icmp eq ptr %nxt, %endp
+  br i1 %done, label %end, label %head
+end:
+  ret i64 0
+}"""
+        _, sites_ptr, _, _ = self.ir(ir_ptr, lut)
+        self.assertEqual(sites_ptr, [], "S1L bug: accepted byte load in loop latch (ptr IV)")
+
+
+class TestWave3SoundnessHardening(unittest.TestCase):
+    """Permanent regression tests for S2L and S3L proof-gate defects."""
+
+    def test_s2l_3_group_tail_drop_caught_by_both_solvers(self) -> None:
+        from pare_x86_loopsynth.proof import ADX_CHECKED_LENGTHS
+
+        self.assertIn(24, ADX_CHECKED_LENGTHS)
+        self.assertIn(25, ADX_CHECKED_LENGTHS)
+        drop_add = "    shr rdx, 3\n    cmp rdx, 3\n    jb .Lfine\n    xor r9d, r9d\n.Lfine:\n"
+        k_add = synth_adx_add_carry(8)
+        bad_add = _reassemble_mutated(
+            k_add, k_add.asm_source.replace("    shr rdx, 3\n", drop_add, 1), "s2l_drop_tail"
+        )
+        for alias in ("same_base", "disjoint"):
+            r = verify_adx_add_carry(bad_add, lengths=ADX_CHECKED_LENGTHS, aliasing=alias)
+            self.assertFalse(r.verified, r)
+            self.assertEqual(r.bitwuzla_status, "sat")
+            self.assertEqual(r.z3_status, "sat")
+            self.assertEqual(r.details.get("failing_len"), 25)
+
+        drop_mac = "    shr rcx, 3\n    cmp rcx, 3\n    jb .Lfine\n    xor ebx, ebx\n.Lfine:\n"
+        k_mac = synth_adx_mul_acc(8)
+        bad_mac = _reassemble_mutated(
+            k_mac, k_mac.asm_source.replace("    shr rcx, 3\n", drop_mac, 1), "s2l_mac_drop_tail"
+        )
+        r_mac = verify_adx_mul_acc(bad_mac, lengths=ADX_CHECKED_LENGTHS, aliasing="disjoint")
+        self.assertFalse(r_mac.verified, r_mac)
+        self.assertEqual(r_mac.bitwuzla_status, "sat")
+        self.assertEqual(r_mac.z3_status, "sat")
+        self.assertEqual(r_mac.details.get("failing_len"), 25)
+
+    def test_s2l_empty_lengths_rejected(self) -> None:
+        k_add = synth_adx_add_carry(8)
+        k_mac = synth_adx_mul_acc(8)
+        pred = AsciiPredicate.from_callable(lambda b: b < 33, mode="find_first_mismatch")
+        k_avx = synth_avx2_ascii_mask(pred)
+        self.assertFalse(verify_adx_add_carry(k_add, lengths=()).verified)
+        self.assertFalse(verify_adx_mul_acc(k_mac, lengths=()).verified)
+        self.assertFalse(verify_avx2_ascii_mask(k_avx, pred, lengths=()).verified)
+
+    def test_s3l_lea_scaled_index_caught_oob_and_sat(self) -> None:
+        k_add = synth_adx_add_carry(8)
+        # Fable b22 exact reproducer: lea rsi, [rsi + r9*8 + 64] reads out-of-bounds at n=9!
+        bad_oob = _reassemble_mutated(
+            k_add,
+            k_add.asm_source.replace("    lea rsi, [rsi + 64]\n", "    lea rsi, [rsi + r9*8 + 64]\n", 1),
+            "s3l_lea_oob",
+        )
+        for alias in ("disjoint", "same_base"):
+            r = verify_adx_add_carry(bad_oob, lengths=(0, 1, 7, 8, 9), aliasing=alias)
+            self.assertFalse(r.verified, r)
+            self.assertEqual(r.details.get("failing_len"), 9)
+            self.assertIn("OUT-OF-BOUNDS READ", r.details.get("bitwuzla_len9_error", ""))
+            self.assertIn("OUT-OF-BOUNDS READ", r.details.get("z3_len9_error", ""))
+
+        # In-bounds wrong scaled index: lea rsi, [rsi + r9*8 + 48] reads src[7] instead of src[8] at n=9!
+        bad_sat = _reassemble_mutated(
+            k_add,
+            k_add.asm_source.replace("    lea rsi, [rsi + 64]\n", "    lea rsi, [rsi + r9*8 + 48]\n", 1),
+            "s3l_lea_sat",
+        )
+        r_sat = verify_adx_add_carry(bad_sat, lengths=(9,), aliasing="disjoint")
+        self.assertFalse(r_sat.verified, r_sat)
+        self.assertEqual(r_sat.bitwuzla_status, "sat")
+        self.assertEqual(r_sat.z3_status, "sat")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

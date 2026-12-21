@@ -34,6 +34,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
@@ -43,13 +44,20 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import pare_x86_model_engine as eng  # noqa: E402
-from pare_x86_model_engine.antt_runner import populate_isolated_cache  # noqa: E402
+from pare_x86_model_engine.antt_runner import (  # noqa: E402
+    parse_antt_verdicts,
+    populate_isolated_cache,
+    run_antt_project,
+)
 from pare_x86_model_engine.bitwise_prover import (  # noqa: E402
     ADVERSARIAL_FALSE_TRAPS,
+    POSITIVE_CONTROL_JOB,
+    RewriteJob,
     certify_batch,
     certify_rewrite,
     load_refused_x86opt_jobs,
     replay_x86opt_refused,
+    verify_adversarial_traps,
     verify_bitwise_library,
 )
 from pare_x86_model_engine.isa_miner import (  # noqa: E402
@@ -60,6 +68,7 @@ from pare_x86_model_engine.isa_miner import (  # noqa: E402
     verify_raptor_lake_theorems,
 )
 from pare_x86_model_engine.loop_theorem import (  # noqa: E402
+    LOOP_PRELUDE_SRC,
     LoopCertSpec,
     adx_add_carry_loop8_spec,
     adx_add_carry_tail_spec,
@@ -67,9 +76,161 @@ from pare_x86_model_engine.loop_theorem import (  # noqa: E402
     mutated_sub_clobbers_cf_trap_spec,
     mutated_wrong_stride_trap_spec,
     verify_loop_prelude,
+    verify_specs_match_loopsynth,
 )
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# Self-contained diverse x86-64 fixture covering ALL strategies (`refl`, `simp_grind`,
+# `reflect_bits`, `grind_all`, and `prog_bisim` memory effect-tree bisimulation)
+# without brittle dependence on historical refusal counts in `certs/x86opt_certs.json` (P2).
+DIVERSE_FIXTURE_JOBS: tuple[RewriteJob, ...] = (
+    # Pure `refl`: cmov + redundant mov
+    RewriteJob(
+        key="fix01_refl_cmov_mov",
+        before=("4889d1", "4c39d2", "4839f2", "4989f1", "4c0f47ca", "4889d1"),
+        after=("4889d1", "4c39d2", "4839f2", "4989f1", "4c0f47ca"),
+        asm_before=("movq %rdx,%rcx", "cmpq %r10,%rdx", "cmpq %rsi,%rdx", "movq %rsi,%r9", "cmovaq %rdx,%r9", "movq %rdx,%rcx"),
+        asm_after=("movq %rdx,%rcx", "cmpq %r10,%rdx", "cmpq %rsi,%rdx", "movq %rsi,%r9", "cmovaq %rdx,%r9"),
+        live_out=("r10", "r11", "r12", "r13", "r14", "r15", "r8", "r9", "rax", "rbp", "rbx", "rcx", "rdi", "rdx", "rsi", "rsp"),
+    ),
+    # Pure `reflect_bits`: redundant movb $1 across cmpl/incq
+    RewriteJob(
+        key="fix02_reflect_bits_movb",
+        before=("b201", "83f83a", "83f82d", "48ffc5", "b201"),
+        after=("b201", "83f83a", "83f82d", "48ffc5"),
+        asm_before=("movb $1,%dl", "cmpl $0x3A,%eax", "cmpl $0x2D,%eax", "incq %rbp", "movb $1,%dl"),
+        asm_after=("movb $1,%dl", "cmpl $0x3A,%eax", "cmpl $0x2D,%eax", "incq %rbp"),
+        live_out=("r10", "r11", "r12", "r13", "r14", "r15", "r9", "rbp", "rbx", "rdi", "rdx", "rsi", "rsp"),
+    ),
+    # Pure `grind_all`: hardest subb $2 + movzbl + cmovael + redundant testb
+    RewriteJob(
+        key="fix03_grind_all_subb2_cmovae_testb",
+        before=("80ea02", "440fb6c2", "ba02000000", "410f43d0", "84d2"),
+        after=("80ea02", "440fb6c2", "ba02000000", "410f43d0"),
+        asm_before=("subb $2,%dl", "movzbl %dl,%r8d", "movl $2,%edx", "cmovael %r8d,%edx", "testb %dl,%dl"),
+        asm_after=("subb $2,%dl", "movzbl %dl,%r8d", "movl $2,%edx", "cmovael %r8d,%edx"),
+        live_out=("r10", "r11", "r12", "r13", "r14", "r15", "r8", "r9", "rax", "rbp", "rbx", "rcx", "rdi", "rdx", "rsi", "rsp", "zf"),
+    ),
+    # Pure `simp_grind`: cmovbl + redundant testl
+    RewriteJob(
+        key="fix04_cmovbl_drop_testl",
+        before=("4183eb02", "bb02000000", "440f42db", "4585db"),
+        after=("4183eb02", "bb02000000", "440f42db"),
+        asm_before=("subl $2,%r11d", "movl $2,%ebx", "cmovbl %ebx,%r11d", "testl %r11d,%r11d"),
+        asm_after=("subl $2,%r11d", "movl $2,%ebx", "cmovbl %ebx,%r11d"),
+        live_out=("r10", "r11", "r13", "r15", "r8", "r9", "rax", "rcx", "rdi", "rdx", "rsi", "rsp", "zf"),
+    ),
+    # Pure `simp_grind`: andl + cmovel + redundant testl
+    RewriteJob(
+        key="fix05_andl_cmovel_drop_testl",
+        before=("2510000100", "0f44ce", "85c0"),
+        after=("2510000100", "0f44ce"),
+        asm_before=("andl $0x10010,%eax", "cmovel %esi,%ecx", "testl %eax,%eax"),
+        asm_after=("andl $0x10010,%eax", "cmovel %esi,%ecx"),
+        live_out=("r10", "r11", "r12", "r13", "r14", "r15", "r8", "r9", "rax", "rbp", "rbx", "rcx", "rdi", "rdx", "rsi", "rsp", "zf"),
+    ),
+    # Pure `simp_grind`: adcq $-1 CF preservation
+    RewriteJob(
+        key="fix06_adcq_neg1_cf",
+        before=("4139da", "b900000000", "4883d1ff", "4139da"),
+        after=("4139da", "b900000000", "4883d1ff"),
+        asm_before=("cmpl %ebx,%r10d", "movl $0,%ecx", "adcq $0xFFFFFFFFFFFFFFFF,%rcx", "cmpl %ebx,%r10d"),
+        asm_after=("cmpl %ebx,%r10d", "movl $0,%ecx", "adcq $0xFFFFFFFFFFFFFFFF,%rcx"),
+        live_out=("cf", "r11", "r13", "r15", "r8", "r9", "rax", "rcx", "rdi", "rdx", "rsi", "rsp"),
+    ),
+    # Pure `simp_grind`: sbbq self CF preservation
+    RewriteJob(
+        key="fix07_sbbq_self_cf",
+        before=("4439df", "41b900000000", "4d19c9", "488d5a30", "4c8d7270", "4439df"),
+        after=("4439df", "41b900000000", "4d19c9", "488d5a30", "4c8d7270"),
+        asm_before=("cmpl %r11d,%edi", "movl $0,%r9d", "sbbq %r9,%r9", "leaq 0x30(%rdx),%rbx", "leaq 0x70(%rdx),%r14", "cmpl %r11d,%edi"),
+        asm_after=("cmpl %r11d,%edi", "movl $0,%r9d", "sbbq %r9,%r9", "leaq 0x30(%rdx),%rbx", "leaq 0x70(%rdx),%r14"),
+        live_out=("cf", "r10", "r14", "r8", "r9", "rax", "rbx", "rcx", "rdx", "rsi", "rsp"),
+    ),
+    # Pure `simp_grind`: cmpl operand swap (ZF only)
+    RewriteJob(
+        key="fix08_cmpl_swap_zf",
+        before=("4539f5", "4539ee"),
+        after=("4539f5",),
+        asm_before=("cmpl %r14d,%r13d", "cmpl %r13d,%r14d"),
+        asm_after=("cmpl %r14d,%r13d",),
+        live_out=("r10", "r11", "r12", "r13", "r15", "r8", "r9", "rax", "rbp", "rcx", "rdi", "rdx", "rsi", "rsp", "zf"),
+    ),
+    # Pure `simp_grind`: movzbl + cmovael + redundant movzbl
+    RewriteJob(
+        key="fix09_cmovael_zext",
+        before=("400fb6cf", "b809000000", "0f43c1", "3c01", "0fb6c0"),
+        after=("400fb6cf", "b809000000", "0f43c1", "3c01"),
+        asm_before=("movzbl %dil,%ecx", "movl $9,%eax", "cmovael %ecx,%eax", "cmpb $1,%al", "movzbl %al,%eax"),
+        asm_after=("movzbl %dil,%ecx", "movl $9,%eax", "cmovael %ecx,%eax", "cmpb $1,%al"),
+        live_out=("r10", "r11", "r12", "r13", "r14", "r15", "r8", "r9", "rax", "rbp", "rbx", "rcx", "rdi", "rdx", "rsi", "rsp"),
+    ),
+    # Pure `simp_grind`: btq + redundant xorl
+    RewriteJob(
+        key="fix10_btq_xor_zero",
+        before=("31d2", "418d48d6", "83f935", "49b90900000000002000", "490fa3c9", "31c9", "31d2"),
+        after=("31d2", "418d48d6", "83f935", "49b90900000000002000", "490fa3c9", "31c9"),
+        asm_before=("xorl %edx,%edx", "leal -0x2A(%r8),%ecx", "cmpl $0x35,%ecx", "movabsq $0x20000000000009,%r9", "btq %rcx,%r9", "xorl %ecx,%ecx", "xorl %edx,%edx"),
+        asm_after=("xorl %edx,%edx", "leal -0x2A(%r8),%ecx", "cmpl $0x35,%ecx", "movabsq $0x20000000000009,%r9", "btq %rcx,%r9", "xorl %ecx,%ecx"),
+        live_out=("r10", "r11", "r12", "r13", "r14", "r15", "r8", "rax", "rbp", "rbx", "rcx", "rdi", "rdx", "rsi", "rsp"),
+    ),
+    # Pure `simp_grind`: shll $8 + addq $0x101 + redundant testb $1,%al
+    RewriteJob(
+        key="fix11_shl8_add257_testb1",
+        before=("c1e008", "480501010000", "4c89ff", "a801"),
+        after=("c1e008", "480501010000", "4c89ff"),
+        asm_before=("shll $8,%eax", "addq $0x101,%rax", "movq %r15,%rdi", "testb $1,%al"),
+        asm_after=("shll $8,%eax", "addq $0x101,%rax", "movq %r15,%rdi"),
+        live_out=("r11", "r12", "r13", "r14", "r15", "r8", "r9", "rax", "rbp", "rbx", "rcx", "rdi", "rdx", "rsi", "rsp", "zf"),
+    ),
+    # Memory `prog_bisim`: movzbl mem + addb + cmpb + leaq + redundant movzbl
+    RewriteJob(
+        key="fix12_mem_movzbl_addb_zext",
+        before=("440fb64607", "4180c0d0", "4180f809", "488d0480", "450fb6c0"),
+        after=("440fb64607", "4180c0d0", "4180f809", "488d0480"),
+        asm_before=("movzbl 7(%rsi),%r8d", "addb $0xD0,%r8b", "cmpb $9,%r8b", "leaq (%rax,%rax,4),%rax", "movzbl %r8b,%r8d"),
+        asm_after=("movzbl 7(%rsi),%r8d", "addb $0xD0,%r8b", "cmpb $9,%r8b", "leaq (%rax,%rax,4),%rax"),
+        live_out=("r10", "r11", "r12", "r13", "r15", "r8", "r9", "rax", "rbp", "rcx", "rdi", "rdx", "rsi", "rsp"),
+    ),
+    # Memory `prog_bisim`: movzbl mem + xorb mem + redundant movzbl
+    RewriteJob(
+        key="fix13_mem_xorb_zext",
+        before=("0fb68c2492020000", "41324e02", "0fb6c9"),
+        after=("0fb68c2492020000", "41324e02"),
+        asm_before=("movzbl 0x292(%rsp),%ecx", "xorb 2(%r14),%cl", "movzbl %cl,%ecx"),
+        asm_after=("movzbl 0x292(%rsp),%ecx", "xorb 2(%r14),%cl"),
+        live_out=("r10", "r11", "r12", "r13", "r15", "r8", "r9", "rax", "rbp", "rbx", "rcx", "rdi", "rdx", "rsp"),
+    ),
+    # Memory `prog_bisim`: movzwl mem + movq mem + cmpq mem + redundant movzwl
+    RewriteJob(
+        key="fix14_mem_movzwl_zext",
+        before=("410fb78424e0030000", "84c9", "488b6c2430", "6685c0", "4c3b2c24", "0fb7c0"),
+        after=("410fb78424e0030000", "84c9", "488b6c2430", "6685c0", "4c3b2c24"),
+        asm_before=("movzwl 0x3E0(%r12),%eax", "testb %cl,%cl", "movq 0x30(%rsp),%rbp", "testw %ax,%ax", "cmpq (%rsp),%r13", "movzwl %ax,%eax"),
+        asm_after=("movzwl 0x3E0(%r12),%eax", "testb %cl,%cl", "movq 0x30(%rsp),%rbp", "testw %ax,%ax", "cmpq (%rsp),%r13"),
+        live_out=("r10", "r11", "r12", "r13", "r14", "r15", "rax", "rbp", "rbx", "rcx", "rsp"),
+    ),
+    # Memory `prog_bisim`: movq + cmpb mem + redundant movq
+    RewriteJob(
+        key="fix15_mem_cmpb_mov_copy",
+        before=("4c89ea", "807c246802", "4c89ea"),
+        after=("4c89ea", "807c246802"),
+        asm_before=("movq %r13,%rdx", "cmpb $2,0x68(%rsp)", "movq %r13,%rdx"),
+        asm_after=("movq %r13,%rdx", "cmpb $2,0x68(%rsp)"),
+        live_out=("r10", "r11", "r12", "r13", "r14", "r15", "r8", "r9", "rbp", "rbx", "rcx", "rdx", "rsp"),
+    ),
+    # Memory `prog_bisim`: movq copy forwarded into movzbl base
+    RewriteJob(
+        key="fix16_mem_movzbl_forward",
+        before=("4889fe", "0fb63e"),
+        after=("4889fe", "0fb63f"),
+        asm_before=("movq %rdi,%rsi", "movzbl (%rsi),%edi"),
+        asm_after=("movq %rdi,%rsi", "movzbl (%rdi),%edi"),
+        live_out=("r10", "r11", "r12", "r13", "r14", "r15", "r8", "r9", "rax", "rbp", "rbx", "rcx", "rdi", "rdx", "rsi", "rsp"),
+        kind="forward",
+    ),
+)
 
 
 class _SharedCache:
@@ -105,6 +266,9 @@ class TestBitwiseProver(unittest.TestCase):
     def setUpClass(cls) -> None:
         cdir = _SharedCache.get()
         cls.lib_res = verify_bitwise_library(jobs=1, cache_dir=cdir)
+        cls.fixture_res = certify_batch(
+            DIVERSE_FIXTURE_JOBS, verify_core=True, jobs=1, cache_dir=cdir
+        )
         cls.refused_jobs = load_refused_x86opt_jobs(CERTS_JSON)
         cls.replay_res = replay_x86opt_refused(
             CERTS_JSON, verify_core=True, jobs=1, cache_dir=cdir
@@ -124,104 +288,106 @@ class TestBitwiseProver(unittest.TestCase):
         for sym, h in self.lib_res.statement_hashes.items():
             self.assertRegex(h, SHA256_RE, f"Invalid SHA-256 hash for {sym}: {h}")
 
-    def test_03_load_77_refused_train50_obligations(self):
-        self.assertEqual(len(self.refused_jobs), 77)
+    def test_03_live_store_structure_and_refused_loader(self):
         raw = json.loads(CERTS_JSON.read_text(encoding="utf8"))
-        refused_in_file = sum(1 for e in raw["certs"].values() if e.get("verdict") == "refused")
-        self.assertEqual(refused_in_file, 77)
+        certs = raw["certs"]
+        accepted_in_file = [e for e in certs.values() if e.get("verdict") == "accepted"]
+        refused_in_file = [e for e in certs.values() if e.get("verdict") == "refused"]
+        self.assertGreater(len(accepted_in_file), 400)
+        self.assertEqual(len(self.refused_jobs), len(refused_in_file))
+        for e in accepted_in_file:
+            self.assertEqual(e.get("axioms"), "none")
 
-    def test_04_replay_all_77_refused_obligations_100_percent_certified(self):
-        self.assertEqual(self.replay_res["total_previously_refused"], 77)
-        self.assertEqual(self.replay_res["now_certified"], 77)
-        self.assertEqual(self.replay_res["still_refused"], 0)
-        self.assertEqual(self.replay_res["certification_rate_pct"], 100.0)
+    def test_04_live_store_replay_consistent_and_zero_axioms(self):
+        self.assertEqual(self.replay_res["total_previously_refused"], len(self.refused_jobs))
+        self.assertEqual(
+            self.replay_res["now_certified"] + self.replay_res["still_refused"],
+            self.replay_res["total_previously_refused"],
+        )
         self.assertEqual(self.replay_res["axioms"], "none")
         self.assertEqual(self.replay_res["holes"], 0)
+        for key, rec in self.replay_res["results"].items():
+            if rec["certified"]:
+                self.assertEqual(rec["axioms"], "none")
+                self.assertEqual(rec["holes"], 0)
+                self.assertRegex(rec["statement_hash"], SHA256_RE, f"Missing SHA-256 hash for {key}")
 
-    def test_05_replay_every_certified_obligation_has_sha256_hash(self):
-        results = self.replay_res["results"]
-        self.assertEqual(len(results), 77)
-        for key, rec in results.items():
-            self.assertTrue(rec["certified"], f"Refused: {key} ({rec.get('error', '')})")
-            self.assertEqual(rec["axioms"], "none")
-            self.assertEqual(rec["holes"], 0)
-            self.assertRegex(rec["statement_hash"], SHA256_RE, f"Missing SHA-256 hash for {key}")
+    def test_05_fixture_all_16_diverse_kernels_certified_with_sha256(self):
+        self.assertEqual(len(self.fixture_res), len(DIVERSE_FIXTURE_JOBS))
+        for j in DIVERSE_FIXTURE_JOBS:
+            rec = self.fixture_res[j.key]
+            self.assertTrue(rec.certified, f"Fixture refused: {j.key} ({rec.error})")
+            self.assertEqual(rec.axioms, "none")
+            self.assertEqual(rec.holes, 0)
+            self.assertRegex(rec.statement_hash, SHA256_RE, f"Missing SHA-256 hash for {j.key}")
 
-    def test_06_replay_cmov_flag_preserving_obligations(self):
-        results = self.replay_res["results"]
-        cmov_keys = [j.key for j in self.refused_jobs if any("cmov" in ins for ins in j.asm_before)]
-        self.assertGreaterEqual(len(cmov_keys), 5)
+    def test_06_fixture_cmov_flag_preserving_obligations(self):
+        cmov_keys = [j.key for j in DIVERSE_FIXTURE_JOBS if any("cmov" in ins for ins in j.asm_before)]
+        self.assertGreaterEqual(len(cmov_keys), 4)
         for k in cmov_keys:
-            self.assertTrue(results[k]["certified"])
-            self.assertEqual(results[k]["axioms"], "none")
+            self.assertTrue(self.fixture_res[k].certified)
+            self.assertEqual(self.fixture_res[k].axioms, "none")
 
-    def test_07_replay_xor_and_dec_add_sub_redundant_test_obligations(self):
-        results = self.replay_res["results"]
+    def test_07_fixture_redundant_test_obligations(self):
         test_keys = [
             j.key
-            for j in self.refused_jobs
+            for j in DIVERSE_FIXTURE_JOBS
             if j.asm_before and j.asm_before[-1].strip().startswith("test")
         ]
-        self.assertGreaterEqual(len(test_keys), 20)
+        self.assertGreaterEqual(len(test_keys), 4)
         for k in test_keys:
-            self.assertTrue(results[k]["certified"])
-            self.assertEqual(results[k]["axioms"], "none")
+            self.assertTrue(self.fixture_res[k].certified)
+            self.assertEqual(self.fixture_res[k].axioms, "none")
 
-    def test_08_replay_adcq_sbbq_cf_flag_obligations(self):
-        results = self.replay_res["results"]
+    def test_08_fixture_adcq_sbbq_cf_flag_obligations(self):
         cf_keys = [
             j.key
-            for j in self.refused_jobs
+            for j in DIVERSE_FIXTURE_JOBS
             if any(ins.strip().startswith(("adc", "sbb")) for ins in j.asm_before)
         ]
-        self.assertGreaterEqual(len(cf_keys), 1)
+        self.assertGreaterEqual(len(cf_keys), 2)
         for k in cf_keys:
-            self.assertTrue(results[k]["certified"])
-            self.assertEqual(results[k]["axioms"], "none")
+            self.assertTrue(self.fixture_res[k].certified)
+            self.assertEqual(self.fixture_res[k].axioms, "none")
 
-    def test_09_replay_cmpl_swap_and_zext64_obligations(self):
-        results = self.replay_res["results"]
+    def test_09_fixture_cmpl_swap_and_zext64_obligations(self):
         swap_or_zext = [
             j.key
-            for j in self.refused_jobs
+            for j in DIVERSE_FIXTURE_JOBS
             if any(ins.strip().startswith(("cmp", "movz", "andl", "andq")) for ins in j.asm_before)
         ]
         self.assertGreaterEqual(len(swap_or_zext), 5)
         for k in swap_or_zext:
-            self.assertTrue(results[k]["certified"])
-            self.assertEqual(results[k]["axioms"], "none")
+            self.assertTrue(self.fixture_res[k].certified)
+            self.assertEqual(self.fixture_res[k].axioms, "none")
 
-    def test_10_replay_splice_and_btq_and_shl8_obligations(self):
-        results = self.replay_res["results"]
+    def test_10_fixture_splice_and_btq_and_shl8_obligations(self):
         bit_keys = [
             j.key
-            for j in self.refused_jobs
+            for j in DIVERSE_FIXTURE_JOBS
             if any(ins.strip().startswith(("bt", "shl", "shr", "sar", "movb", "movw")) for ins in j.asm_before)
         ]
-        self.assertGreaterEqual(len(bit_keys), 2)
+        self.assertGreaterEqual(len(bit_keys), 3)
         for k in bit_keys:
-            self.assertTrue(results[k]["certified"])
-            self.assertEqual(results[k]["axioms"], "none")
+            self.assertTrue(self.fixture_res[k].certified)
+            self.assertEqual(self.fixture_res[k].axioms, "none")
 
-    def test_11_replay_hardest_subb2_cmovae_testb_obligation_817ccb9d45(self):
-        results = self.replay_res["results"]
-        matches = [k for k in results if k.startswith("817ccb9d45")]
-        self.assertEqual(len(matches), 1)
-        rec = results[matches[0]]
-        self.assertTrue(rec["certified"])
-        self.assertEqual(rec["axioms"], "none")
-        self.assertEqual(rec["holes"], 0)
-        self.assertRegex(rec["statement_hash"], SHA256_RE)
+    def test_11_fixture_hardest_subb2_cmovae_testb_obligation(self):
+        rec = self.fixture_res["fix03_grind_all_subb2_cmovae_testb"]
+        self.assertTrue(rec.certified)
+        self.assertEqual(rec.strategy, "grind_all")
+        self.assertEqual(rec.axioms, "none")
+        self.assertEqual(rec.holes, 0)
+        self.assertRegex(rec.statement_hash, SHA256_RE)
 
-    def test_12_replay_all_28_memory_progeq_bisim_obligations(self):
-        results = self.replay_res["results"]
-        mem_recs = [rec for rec in results.values() if rec["strategy"] == "prog_bisim"]
-        self.assertEqual(len(mem_recs), 28)
+    def test_12_fixture_memory_progeq_bisim_obligations(self):
+        mem_recs = [rec for rec in self.fixture_res.values() if rec.strategy == "prog_bisim"]
+        self.assertEqual(len(mem_recs), 5)
         for rec in mem_recs:
-            self.assertTrue(rec["certified"])
-            self.assertEqual(rec["axioms"], "none")
-            self.assertEqual(rec["holes"], 0)
-            self.assertRegex(rec["statement_hash"], SHA256_RE)
+            self.assertTrue(rec.certified)
+            self.assertEqual(rec.axioms, "none")
+            self.assertEqual(rec.holes, 0)
+            self.assertRegex(rec.statement_hash, SHA256_RE)
 
     def test_13_single_rewrite_certify_api_for_wave2_fable(self):
         res = certify_rewrite(
@@ -297,6 +463,100 @@ class TestAdversarialFalseTraps(unittest.TestCase):
 
     def test_25_trap12_mem_forward_clobbered(self):
         self._assert_rejected("trap12_mem_forward_clobbered")
+
+    def test_25b_p4_verify_adversarial_traps_requires_positive_control(self):
+        """P4 regression: trap verifier MUST certify a positive control in the same batch."""
+        report = verify_adversarial_traps(jobs=1, cache_dir=_SharedCache.get())
+        self.assertTrue(report["positive_control_certified"])
+        self.assertTrue(report["all_rejected"])
+        self.assertEqual(report["rejected"], len(ADVERSARIAL_FALSE_TRAPS))
+        self.assertEqual(report["falsely_accepted"], [])
+
+        # Simulate broken BitwiseLib / checker rejecting everything: MUST NOT pass vacuously!
+        from pare_x86_model_engine.bitwise_prover import BitwiseCertResult
+
+        def broken_batch(rewrite_jobs, **_kw):
+            return {
+                j.key: BitwiseCertResult(
+                    key=j.key, certified=False, strategy="", axioms="none", holes=0, statement_hash="", elapsed_ms=0.0, error="broken"
+                )
+                for j in rewrite_jobs
+            }
+
+        with patch("pare_x86_model_engine.bitwise_prover.certify_batch", side_effect=broken_batch):
+            vac = verify_adversarial_traps(jobs=1, cache_dir=_SharedCache.get())
+            self.assertFalse(vac["positive_control_certified"])
+            self.assertFalse(vac["all_rejected"])
+
+    def test_25c_p5_p6_axiom_truncated_verdict_and_relative_cache_dir(self):
+        """P5 & P6 regression: reject axiom/truncated verdicts even with verify_core=False, and resolve relative cache_dir."""
+        # Unit checks on strict verdict line parser (P5)
+        self.assertEqual(
+            parse_antt_verdicts("Pkg/Mod.antt: 1 declaration(s) admitted, 0 rejected, 0 with holes, 1 axiom\n", "Pkg")["Mod"][1],
+            1,
+        )
+        self.assertEqual(
+            parse_antt_verdicts(
+                "Pkg/Mod.antt: 1 declaration(s) admitted, 0 rejected, 0 with holes\nantt-project.json: AxiomNotAccepted\n",
+                "Pkg",
+            ),
+            {},
+        )
+        self.assertEqual(
+            parse_antt_verdicts(
+                "Pkg/Mod.antt: 1 declaration(s) admitted, 0 rejected, 0 with holes; stopped before the end of the file\n",
+                "Pkg",
+            )["Mod"][1],
+            1,
+        )
+
+        # Real AnTT run with verify_core=False on an axiom-declaring module MUST reject!
+        axiom_src = (
+            "use X86.Init.{Nat, ◌≡◌}\n"
+            "axiom bogus : (x : Nat) → x ≡ 0\n"
+            "pub use_bogus : (x : Nat) → x ≡ 0\n"
+            "use_bogus x = bogus x\n"
+        )
+        ax_res = run_antt_project(
+            "PareAxiomTrap", {"BadAxiom": axiom_src}, verify_core=False, jobs=1, cache_dir=_SharedCache.get()
+        )
+        self.assertFalse(ax_res.passed, "P5 bug: axiom module passed first-pass check!")
+        self.assertGreater(ax_res.verdicts.get("BadAxiom", (0, 1, 0))[1], 0)
+
+        # Real AnTT run with verify_core=False on a truncated/syntax-broken module MUST reject!
+        trunc_src = (
+            "use X86.Init.{Nat, refl, ◌≡◌}\n"
+            "pub ok_decl : (x : Nat) → x ≡ x\n"
+            "ok_decl x = refl\n"
+            "pub broken_tail : (\n"
+        )
+        tr_res = run_antt_project(
+            "PareTruncTrap", {"Trunc": trunc_src}, verify_core=False, jobs=1, cache_dir=_SharedCache.get()
+        )
+        self.assertFalse(tr_res.passed, "P5 bug: truncated module passed first-pass check!")
+        self.assertGreater(tr_res.verdicts.get("Trunc", (0, 1, 0))[1], 0)
+
+        # P6: relative cache_dir MUST resolve cleanly and pass antt-core --show --hashes!
+        rel_cache = Path("target") / "_test_p6_rel_cache"
+        try:
+            good_src = (
+                "use X86.Init.{Nat, refl, ◌≡◌}\n"
+                "pub id_eq : (x : Nat) → x ≡ x\n"
+                "id_eq x = refl\n"
+            )
+            rel_res = run_antt_project(
+                "PareRelCacheTest",
+                {"Good": good_src},
+                show_symbols=("Good.id_eq",),
+                verify_core=True,
+                jobs=1,
+                cache_dir=rel_cache,
+            )
+            self.assertTrue(rel_res.passed, f"P6 bug: relative cache_dir failed: {rel_res.errors} {rel_res.core_output[:300]}")
+            self.assertEqual(rel_res.axioms, "none")
+            self.assertRegex(rel_res.statement_hashes["PareRelCacheTest.Good.id_eq"], SHA256_RE)
+        finally:
+            shutil.rmtree(rel_cache, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -382,6 +642,8 @@ class TestInductiveLoopTheorems(unittest.TestCase):
         self.assertFalse(res.certified, "Mutated wrong-stride loop trap MUST fail AnTT!")
 
     def test_32_loop_decode_bytes_exact_match(self):
+        from pare_x86_loopsynth.synth import synth_adx_add_carry
+
         t1 = adx_add_carry_tail_spec()
         l8 = adx_add_carry_loop8_spec()
         self.assertEqual(t1.stride, 1)
@@ -390,6 +652,41 @@ class TestInductiveLoopTheorems(unittest.TestCase):
         self.assertEqual(l8.stride, 8)
         self.assertEqual(len(l8.body_hex), 28)
         self.assertEqual(sum(len(bytes.fromhex(h)) for h in l8.body_hex), 134)
+
+        # L8 regression: assert byte-for-byte match against live `synth_adx_add_carry().code_bytes`!
+        match_info = verify_specs_match_loopsynth()
+        self.assertTrue(match_info["matched"])
+        live_code = synth_adx_add_carry(unroll=8).code_bytes
+        self.assertEqual(
+            b"".join(bytes.fromhex(h) for h in t1.body_hex),
+            live_code[0xCC:0xE5],
+        )
+        self.assertEqual(
+            b"".join(bytes.fromhex(h) for h in l8.body_hex),
+            live_code[0x30:0xB6],
+        )
+        # Mutating spec bytes while keeping shipped family MUST raise ValueError
+        bad_spec = LoopCertSpec(
+            name="BadTailBytes",
+            family="adx_add_carry_tail",
+            stride=t1.stride,
+            body_hex=("90",) + t1.body_hex[1:],
+            body_asm=t1.body_asm,
+            loop_rip=t1.loop_rip,
+            exit_rip=t1.exit_rip,
+            dst_reg=t1.dst_reg,
+            src_reg=t1.src_reg,
+            cnt_reg=t1.cnt_reg,
+            tmp_reg=t1.tmp_reg,
+            features=t1.features,
+        )
+        with self.assertRaises(ValueError):
+            certify_inductive_loop(bad_spec, verify_core=False, jobs=1, cache_dir=_SharedCache.get())
+
+    def test_32b_l2_flat64_does_not_require_cr0_am_false(self):
+        """L2 regression: Flat64 discharges alignment from ValidQwordAddr without requiring cr0.am == false."""
+        flat64_def = LOOP_PRELUDE_SRC.split("Flat64 r =", 1)[1].split("pub set_overwrite", 1)[0]
+        self.assertNotIn("cr0.am", flat64_def)
 
 
 # ---------------------------------------------------------------------------

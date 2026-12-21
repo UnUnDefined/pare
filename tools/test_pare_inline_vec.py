@@ -81,13 +81,13 @@ class Deref(unittest.TestCase):
             self.assertLess(out.index(b"access:"), out.index(b"mul i64 %n, 4"))
 
     def test_manifest_by_name(self):
-        out, plan = vec.apply_inline_vec(SCAN, mir_slices={"scan": [("%p", "%n", 1)]}, passes="")
+        manifest = vec.bind_mir_slice_manifest(SCAN, {"scan": [("%p", "%n", 1)]})
+        out, plan = vec.apply_inline_vec(SCAN, mir_slices=manifest, passes="")
         self.assertEqual(len(plan["sites"]), 1)
         self.assertIn(b'call void @llvm.assume(i1 true) [ "dereferenceable"(ptr %p, i64 %n) ]', out)
 
     def test_bound_json(self):
-        data = dict(schema="pare.mir_slices.v1", input_sha256=hashlib.sha256(SCAN).hexdigest(),
-                    mir_slices=FACTS)
+        data = vec.bind_mir_slice_manifest(SCAN, FACTS)
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "facts.json"
             path.write_text(json.dumps(data))
@@ -95,7 +95,7 @@ class Deref(unittest.TestCase):
             self.assertEqual(plan["sites"][0]["source"], "mir_slice")
 
     def test_inline_avx2(self):
-        out, plan = vec.apply_inline_vec(SCAN, mir_slices=FACTS)
+        out, plan = vec.apply_inline_vec(SCAN, mir_slices=vec.bind_mir_slice_manifest(SCAN, FACTS))
         self.assertEqual(plan["sites"][0]["source"], "mir_slice")
         self.assertRegex(out, rb"load <\d+ x i8>")
 
@@ -108,10 +108,56 @@ class DerefTraps(unittest.TestCase):
         self.assertEqual(plan["diagnostics"][0]["reason"], reason)
 
     def test_stale_manifest(self):
-        data = dict(schema="pare.mir_slices.v1", input_sha256=hashlib.sha256(SCAN).hexdigest(),
-                    mir_slices=FACTS)
+        data = vec.bind_mir_slice_manifest(SCAN, FACTS)
         with self.assertRaisesRegex(vec.Reject, "stale_manifest"):
             vec.apply_inline_vec(SCAN + b"\n", mir_slices=data)
+
+    def test_i1_unbound_plain_dict_manifest_rejected(self):
+        """I1 regression: plain-dict manifests without IR digest binding MUST be rejected."""
+        with self.assertRaisesRegex(vec.Reject, "unbound_manifest"):
+            vec.apply_inline_vec(SCAN, mir_slices=FACTS)
+        with self.assertRaisesRegex(vec.Reject, "unbound_manifest"):
+            vec.prove_deref_inline_vec(SCAN, mir_slices=FACTS)
+        with self.assertRaisesRegex(vec.Reject, "unbound_manifest"):
+            vec.apply_inline_vec(SCAN, mir_slices={})
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "unbound.json"
+            path.write_text(json.dumps(FACTS))
+            with self.assertRaisesRegex(vec.Reject, "unbound_manifest"):
+                vec.prove_deref_inline_vec(SCAN, mir_slices=path)
+
+    def test_i1_cross_build_slice_to_nonnull_rejected(self):
+        """I1 regression (Fable a03): fn f(&[u8]) manifest MUST be rejected on unsafe fn f(NonNull<u8>, usize)."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            v1_rs = root / "v1.rs"
+            v2_rs = root / "v2.rs"
+            v1_rs.write_text(
+                "#[no_mangle]\n"
+                "pub fn f(s: &[u8]) -> usize {\n"
+                "    let mut i = 0;\n"
+                "    while i < s.len() { if s[i] == 0 { break; } i += 1; }\n"
+                "    i\n"
+                "}\n"
+            )
+            v2_rs.write_text(
+                "use std::ptr::NonNull;\n"
+                "#[no_mangle]\n"
+                "pub unsafe fn f(p: NonNull<u8>, max: usize) -> usize {\n"
+                "    let mut i = 0;\n"
+                "    while i < max { if *p.as_ptr().add(i) == 0 { break; } i += 1; }\n"
+                "    i\n"
+                "}\n"
+            )
+            mir1, ir1 = vec.compile_mir(v1_rs)
+            _, ir2 = vec.compile_mir(v2_rs)
+            facts1 = vec.match_mir_slice_facts(mir1, ir1)
+            self.assertEqual(facts1.get("f"), [(0, 1, 1)])
+            with self.assertRaisesRegex(vec.Reject, "unbound_manifest"):
+                vec.apply_inline_vec(ir2, mir_slices=facts1)
+            bound1 = vec.bind_mir_slice_manifest(ir1, facts1)
+            with self.assertRaisesRegex(vec.Reject, "stale_manifest"):
+                vec.apply_inline_vec(ir2, mir_slices=bound1)
 
     def test_unbounded_parameter(self):
         self.reject(FIXED.replace(b"ule i64", b"ne i64"), length="%n", reason="unbounded_length")
@@ -161,11 +207,13 @@ class DerefTraps(unittest.TestCase):
                           (SCAN, [(0, 1, 4)]), (SCAN, [(0, 1, 0)]),
                           (SCAN, [(1, 0, 1)]), (SCAN, [(0, 1, 1)] * 2)]:
             with self.subTest(rows=rows):
-                self.assertEqual(vec.apply_inline_vec(raw, mir_slices={"scan": rows})[0], raw)
+                manifest = vec.bind_mir_slice_manifest(raw, {"scan": rows})
+                self.assertEqual(vec.apply_inline_vec(raw, mir_slices=manifest)[0], raw)
 
     def test_reject_unknown(self):
+        manifest = vec.bind_mir_slice_manifest(SCAN, FACTS)
         with patch.object(vec.bce.solver, "solve", side_effect=vec.Reject("solver_unknown_or_timeout")):
-            self.assertEqual(vec.apply_inline_vec(SCAN, mir_slices=FACTS)[0], SCAN)
+            self.assertEqual(vec.apply_inline_vec(SCAN, mir_slices=manifest)[0], SCAN)
 
 
 PUSH = b"""declare void @RawVec_grow_one(ptr)
@@ -346,7 +394,8 @@ class Mir(unittest.TestCase):
         self.assertLess(len(vec.match_mir_slice_facts(self.mir, data)), len(self.facts))
 
     def test_no_vectorization_no_assume(self):
-        out, plan = vec.apply_inline_vec(SCAN, mir_slices=FACTS, passes="instcombine")
+        manifest = vec.bind_mir_slice_manifest(SCAN, FACTS)
+        out, plan = vec.apply_inline_vec(SCAN, mir_slices=manifest, passes="instcombine")
         self.assertEqual((out, plan["sites"]), (SCAN, []))
 
     def test_entry_reassignment(self):
@@ -388,11 +437,13 @@ impl Holder<'_> {
         self.assertEqual(vec._vectors("vector.body:\nvector.body.interim:\n")[0], 1)
 
     def test_short_width(self):
-        out, _ = vec.apply_inline_vec(self.ir, mir_slices=self.facts, prefer_width=128)
+        manifest = vec.bind_mir_slice_manifest(self.ir, self.facts)
+        out, _ = vec.apply_inline_vec(self.ir, mir_slices=manifest, prefer_width=128)
         self.assertIn(b"load <16 x i8>", out)
 
     def test_real_vectorization(self):
-        out, plan = vec.apply_inline_vec(self.ir, mir_slices=self.facts)
+        manifest = vec.bind_mir_slice_manifest(self.ir, self.facts)
+        out, plan = vec.apply_inline_vec(self.ir, mir_slices=manifest)
         self.assertEqual({s["function"] for s in plan["sites"]}, set(KERNELS))
         for name, (ty, _, _) in KERNELS.items():
             pattern = rb"^define [^\n]+@" + name.encode() + rb"\(.*?^\}"
@@ -502,7 +553,8 @@ def native_benchmark(bench=True, prefer_width=None):
         rs.write_text("\n".join(kernels()))
         mir, raw = vec.compile_mir(rs)
         facts = vec.match_mir_slice_facts(mir, raw)
-        out, plan = vec.apply_inline_vec(raw, mir_slices=facts, prefer_width=prefer_width)
+        manifest = vec.bind_mir_slice_manifest(raw, facts)
+        out, plan = vec.apply_inline_vec(raw, mir_slices=manifest, prefer_width=prefer_width)
         if len(plan["sites"]) != len(KERNELS):
             raise AssertionError(plan)
         harness = HARNESS + "\nfn main() {\n"
