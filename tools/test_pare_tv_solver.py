@@ -1,4 +1,5 @@
 """Differential tests for the final QF_BV proof boundary."""
+import gc
 import os
 import unittest
 from unittest.mock import patch
@@ -200,6 +201,26 @@ class BackendTests(unittest.TestCase):
                 with self.assertRaisesRegex(Reject, "^solver_unknown_or_timeout$"):
                     prove(condition, "bitwuzla", limit=1)
         self.assertFalse(bv._PROOFS)
+
+    def test_500_solver_lifetimes(self):
+        # Reuse immutable expressions. Bypass the proof cache. Include
+        # empty-check BCE proofs, split disjunctions, SAT models and aborts.
+        x, n = fresh(64), fresh(64)
+        bad = z.And(z.ULT(x, n), z.UGE(x + 1, n + 1), n != -1)
+        a, b = fresh(2048), fresh(2048)
+        hard = z.And(z.UGT(b, 0), z.UGE(a, b), z.UGE(a - b, a))
+        cond = x != n
+        with patch.object(solver, "_WSL", True):
+            for i in range(500):
+                if i % 25 == 0:
+                    gc.collect()
+                    with self.assertRaisesRegex(Reject, "^solver_unknown_or_timeout$"):
+                        solver.solve("bitwuzla", hard, [], 1)
+                elif i % 3 == 0:
+                    with self.assertRaisesRegex(Reject, "^equal$"):
+                        solver.solve("bitwuzla", z.Or(bad, z.Not(cond)), [(cond, "equal")], 500)
+                else:
+                    self.assertEqual(solver.solve("auto", bad, [], 500)[0], "bitwuzla+z3")
 
     def test_unknown_and_timeout(self):
         bw = solver.bw

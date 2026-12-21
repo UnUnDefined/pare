@@ -4,6 +4,7 @@ import hashlib
 import os
 import platform
 import time
+from threading import RLock
 
 import z3 as z
 
@@ -160,26 +161,44 @@ def _bitwuzla(expr, checks, limit):
     # avoid mixing unrelated path guards. Share the DAG and one deadline.
     start = time.perf_counter()
     deadline = start + limit / 1000
+    def expired():
+        return time.perf_counter() >= deadline
+
     for part in parts:
         solver = bw.Bitwuzla(tm, options)
-        if _WSL or len(parts) > 1:
-            solver.configure_terminator(lambda: time.perf_counter() >= deadline)
-        solver.assert_formula(terms[part.get_id()])
-        verdict = solver.check_sat()
-        ms = (time.perf_counter() - start) * 1000
-        if ms > limit:
-            return Result(z.unknown, ms)
-        if verdict == bw.Result.SAT:
-            for cond, why in checks:
-                if solver.get_value(terms[cond.get_id()]).is_false():
-                    return Result(z.sat, ms, why)
-            return Result(z.sat, ms)
-        if verdict != bw.Result.UNSAT:
-            return Result(z.unknown, ms)
+        try:
+            if _WSL or len(parts) > 1:
+                solver.configure_terminator(expired)
+            solver.assert_formula(terms[part.get_id()])
+            verdict = solver.check_sat()
+            ms = (time.perf_counter() - start) * 1000
+            if ms > limit:
+                return Result(z.unknown, ms)
+            if verdict == bw.Result.SAT:
+                for cond, why in checks:
+                    if solver.get_value(terms[cond.get_id()]).is_false():
+                        return Result(z.sat, ms, why)
+                return Result(z.sat, ms)
+            if verdict != bw.Result.UNSAT:
+                return Result(z.unknown, ms)
+        finally:
+            # Drop the native solver while its callback, DAG, manager and
+            # options are all rooted, including on timeout and model errors.
+            del solver
     return Result(z.unsat, ms)
 
 
+# Z3 releases the GIL during native calls. Do not concurrently traverse
+# or solve DAGs in the shared default context. Cargo workers are processes.
+_solver_lock = RLock()
+
+
 def solve(name, expr, checks, limit):
+    with _solver_lock:
+        return _solve(name, expr, checks, limit)
+
+
+def _solve(name, expr, checks, limit):
     """Only a definitive UNSAT from every required backend can certify a site."""
     require(name in MODES, "unsupported_solver")
     require(limit > 0, "solver_budget")
