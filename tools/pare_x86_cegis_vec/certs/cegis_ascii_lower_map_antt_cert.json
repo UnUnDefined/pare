@@ -1,0 +1,37 @@
+{
+  "module_name": "CegisCert.K17e01bb10a10",
+  "kernel_symbol": "cegis_ascii_lower_map",
+  "passed": true,
+  "axioms": "none",
+  "declarations_admitted": 19,
+  "required_features": [
+    "avx2"
+  ],
+  "certified_instructions": {
+    "i0_vpaddb_y2_y0_y6": "c5fdfcd6",
+    "i1_vpcmpgtb_y1_y7_y2": "c5c564ca",
+    "i2_vpand_y1_y1_y8": "c4c175dbc8",
+    "i3_vpaddb_y1_y0_y1": "c5fdfcc9",
+    "i4_vzeroupper": "c5f877"
+  },
+  "negative_feature_proofs": [
+    "i0_vpaddb_y2_y0_y6_requires_avx2",
+    "i4_vzeroupper_requires_avx"
+  ],
+  "semantic_proofs": [],
+  "statement_hashes": {
+    "CegisCert.K17e01bb10a10.i0_vpaddb_y2_y0_y6_encodes": "91d7a4c0312a440a3d25302fa195d14046174007d7c1bca10dd8b6335edb2e56",
+    "CegisCert.K17e01bb10a10.i0_vpaddb_y2_y0_y6_decodes": "8595159cbba4edb57f803c979125bfbbec0d27e4d8381189972886fbe3ffc369",
+    "CegisCert.K17e01bb10a10.i1_vpcmpgtb_y1_y7_y2_encodes": "fc7698b1a9a916f4916c220c0848156654646506b3068e5a24142cd3070cbca2",
+    "CegisCert.K17e01bb10a10.i1_vpcmpgtb_y1_y7_y2_decodes": "d28f7deeb2a2a7773c84df3455da753117430c7c6b2fbda8e7f72a08ef69b569",
+    "CegisCert.K17e01bb10a10.i2_vpand_y1_y1_y8_encodes": "3c0a0e58d5fcbf776ac3beff3755aa3721a084967343264416225c6e5a14a41d",
+    "CegisCert.K17e01bb10a10.i2_vpand_y1_y1_y8_decodes": "dd8c16407c81921b360ea27bcf118b934a47a08910f2e66ecacdbfbcf00d3b2c",
+    "CegisCert.K17e01bb10a10.i3_vpaddb_y1_y0_y1_encodes": "5784aea644f0053d766ee3c6c488b2bee4a8f3c551b83c546fdab8815d76d692",
+    "CegisCert.K17e01bb10a10.i3_vpaddb_y1_y0_y1_decodes": "1e73b1594051fe5de091ed8e2ee2cde9af3b8a4a297e8618b5ac182f54bc5031",
+    "CegisCert.K17e01bb10a10.i4_vzeroupper_encodes": "163b8c78f6549ae68974c44cc5b4af9323fafcbfb03c17b3cab8429055ab39f3",
+    "CegisCert.K17e01bb10a10.i4_vzeroupper_decodes": "c982582ce81f7dcabc7681b219e5e08274d9835572484246e17875e7277adaa1",
+    "CegisCert.K17e01bb10a10.i0_vpaddb_y2_y0_y6_requires_avx2": "359d0c34a6a6270a4c67b72926c9f670d866856740a418f33563f5e762ee6050",
+    "CegisCert.K17e01bb10a10.i4_vzeroupper_requires_avx": "856cf114d9d8ffb3fab499e68efb99d88cda4b6e8966fb778804658cc5e6e5ff"
+  },
+  "kernel_code_sha256": "93641d21fd316b14f7621985f397bdb7eb36bad5ec3610c087e041f2ecd84690"
+}
