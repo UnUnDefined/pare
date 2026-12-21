@@ -496,7 +496,8 @@ def _run_antt_check(
         if r2.returncode != 0:
             raise RuntimeError(f"antt-core failed for CegisCert.{module_name}:\n{core_out[-4000:]}")
 
-        axioms_ok = "axioms: none" in core_out
+        axioms = re.findall(r"axioms:\s*([^\n]+)", core_out)
+        axioms_ok = bool(axioms) and all(a.strip() == "none" for a in axioms)
         hashes: Dict[str, str] = {}
         for m in re.finditer(
             r'content hash of the statement of "([^"]+)":\s*([0-9a-f]{64})',
@@ -510,7 +511,7 @@ def _run_antt_check(
             if any(k in ln for k in ("axioms:", "checked:", "passed", "content hash of the statement"))
         )
         return (
-            axioms_ok and len(hashes) == len(show_symbols) and admitted > 0,
+            axioms_ok and set(hashes) == {f"CegisCert.{module_name}.{s}" for s in show_symbols} and admitted > 0,
             "none" if axioms_ok else "UNKNOWN",
             admitted,
             hashes,

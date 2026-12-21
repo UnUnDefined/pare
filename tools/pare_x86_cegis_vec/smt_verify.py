@@ -1430,13 +1430,35 @@ def _sym_exec_kernel(
             while pos < length:
                 ref_ret = bk.add(ref_ret, bk.zext(ref_tr(ref_mem[src_base + pos]), 56))
                 pos += 1
+        elif spec.reduce_op == "xor":
+            # Reassociate only after proving the monoid and widening laws.
+            # A flat parity chain vs a balanced tree otherwise produces an
+            # exponential SAT instance even on a single 32-byte group.
+            x, y, w = (bk.bv_var("xor_" + k, 8) for k in "xyw")
+            xor = bk.bvxor
+            bad = bk.bor(bk.ne(xor(x, y), xor(y, x)),
+                         bk.ne(xor(x, xor(y, w)), xor(xor(x, y), w)))
+            bad = bk.bor(bad, bk.ne(bk.zext(xor(x, y), 56),
+                                   xor(bk.zext(x, 56), bk.zext(y, 56))))
+            if bk.check_unsat(bad) != "unsat":
+                return "unknown", {"error": "xor regrouping lemma failed"}
+            ref_ret = init_acc
+            stop = length - length % 32
+            if stop:
+                lanes = [bk.bv_const(0, 8)] * 32
+                for i in range(stop):
+                    lanes[i % 32] = xor(lanes[i % 32], ref_tr(ref_mem[src_base + i]))
+                while len(lanes) > 1:
+                    half = len(lanes) // 2
+                    lanes = [xor(a, b) for a, b in zip(lanes[:half], lanes[half:])]
+                ref_ret = xor(ref_ret, bk.zext(lanes[0], 56))
+            for i in range(stop, length):
+                ref_ret = xor(ref_ret, bk.zext(ref_tr(ref_mem[src_base + i]), 56))
         else:
             ref_ret = init_acc
             for i in range(length):
                 v = bk.zext(ref_tr(ref_mem[src_base + i]), 56)
-                if spec.reduce_op == "xor":
-                    ref_ret = bk.bvxor(ref_ret, v)
-                elif spec.reduce_op == "or":
+                if spec.reduce_op == "or":
                     ref_ret = bk.bvor(ref_ret, v)
                 elif spec.reduce_op == "and":
                     ref_ret = bk.bvand(ref_ret, v)

@@ -1,9 +1,17 @@
 """Differential tests for the final QF_BV proof boundary."""
+import gc
 import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 import z3 as z
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.pare_tv import bv, solver
 from tools.pare_tv.llvm import Reject
@@ -18,6 +26,22 @@ def prove(condition, mode, *, limit=1000, digest="", unroll=1):
     proof.check(condition, "failed_condition")
     with patch.dict(os.environ, PARE_TV_SOLVER=mode):
         return proof.prove(digest, unroll)
+
+
+class WorkerTests(unittest.TestCase):
+    def test_bce_discards_partial_proof_on_native_crash(self):
+        with patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
+            import pare_llvm_driver as driver
+        crash = subprocess.CompletedProcess([], -signal.SIGSEGV, b'{"sites":[1]}')
+        ok = subprocess.CompletedProcess([], 0, b'{"sites":[]}')
+        with patch.object(subprocess, "run", side_effect=[crash, ok]) as run, patch("sys.stderr"):
+            result = driver.isolated_bce("example.ll", timeout_ms=100, allow_version_loop=False)
+            self.assertEqual(result, {"worker_retry": "SIGSEGV", "sites": []})
+            self.assertEqual(run.call_args_list[0], run.call_args_list[1])
+        with patch.object(subprocess, "run", return_value=crash) as run, patch("sys.stderr"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                driver.isolated_bce("example.ll", timeout_ms=100, allow_version_loop=True)
+            self.assertEqual(run.call_count, 2)
 
 
 class CacheTests(unittest.TestCase):
@@ -200,6 +224,26 @@ class BackendTests(unittest.TestCase):
                 with self.assertRaisesRegex(Reject, "^solver_unknown_or_timeout$"):
                     prove(condition, "bitwuzla", limit=1)
         self.assertFalse(bv._PROOFS)
+
+    def test_500_solver_lifetimes(self):
+        # Reuse immutable expressions. Bypass the proof cache. Include
+        # empty-check BCE proofs, split disjunctions, SAT models and aborts.
+        x, n = fresh(64), fresh(64)
+        bad = z.And(z.ULT(x, n), z.UGE(x + 1, n + 1), n != -1)
+        a, b = fresh(2048), fresh(2048)
+        hard = z.And(z.UGT(b, 0), z.UGE(a, b), z.UGE(a - b, a))
+        cond = x != n
+        with patch.object(solver, "_WSL", True):
+            for i in range(500):
+                if i % 25 == 0:
+                    gc.collect()
+                    with self.assertRaisesRegex(Reject, "^solver_unknown_or_timeout$"):
+                        solver.solve("bitwuzla", hard, [], 1)
+                elif i % 3 == 0:
+                    with self.assertRaisesRegex(Reject, "^equal$"):
+                        solver.solve("bitwuzla", z.Or(bad, z.Not(cond)), [(cond, "equal")], 500)
+                else:
+                    self.assertEqual(solver.solve("auto", bad, [], 500)[0], "bitwuzla+z3")
 
     def test_unknown_and_timeout(self):
         bw = solver.bw

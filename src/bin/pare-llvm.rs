@@ -91,6 +91,7 @@ fn run() -> Result<()> {
     let mut features = None;
     let mut post_opt = None;
     let mut loopsynth = None;
+    let mut cegis_vec = None;
     let codegen = matches!(mode.as_str(), "compile-ll" | "asm-ll");
     while let Some(arg) = argv.next() {
         match arg.as_str() {
@@ -105,6 +106,9 @@ fn run() -> Result<()> {
             }
             "--loopsynth-sha256" if mode == "compile-ll" && loopsynth.is_none() => {
                 loopsynth = Some(argv.next().ok_or("missing LoopSynth digest")?);
+            }
+            "--cegis-vec-sha256" if mode == "compile-ll" && cegis_vec.is_none() => {
+                cegis_vec = Some(argv.next().ok_or("missing CEGIS vector digest")?);
             }
             "--verify" => (), // mandatory even when the flag is omitted
             "--cpu" if codegen && cpu.is_none() => {
@@ -155,7 +159,13 @@ fn run() -> Result<()> {
         if cpu.is_some() || features.is_some() {
             return Err("cannot override LoopSynth target features".into());
         }
-        loopsynth::validate(&module, &ir, &expected)?;
+        loopsynth::validate(&module, &ir, &expected, false)?;
+    }
+    if let Some(expected) = cegis_vec {
+        if cpu.is_some() || features.is_some() {
+            return Err("cannot override CEGIS target features".into());
+        }
+        loopsynth::validate(&module, &ir, &expected, true)?;
     }
     let rewrite = match mode.as_str() {
         "compile-ll" | "asm-ll" => false,

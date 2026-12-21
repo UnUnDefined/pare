@@ -1,5 +1,9 @@
 """General Symbolic LLVM-23 IR Loop Lifter (zero hardcoding).
 
+Discovery only. These candidates do not authorize rewriting. The live
+validator in ir_rewrite.py consumes every instruction and proves the CFG
+and induction constraints independently before constructing a call.
+
 Parses arbitrary LLVM-23 textual IR modules, extracts constant global byte/i1
 lookup tables, discovers natural inner byte loops (1..10 blocks, single-block
 or multi-block header+diamond+latch CFGs), and symbolically evaluates the

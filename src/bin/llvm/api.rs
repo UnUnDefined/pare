@@ -120,6 +120,9 @@ api! {
     LLVMIsAResumeInst(Handle) -> Handle;
     LLVMIsAIndirectBrInst(Handle) -> Handle;
     LLVMIsACallBrInst(Handle) -> Handle;
+    LLVMIsACallInst(Handle) -> Handle;
+    LLVMGetCalledValue(Handle) -> Handle;
+    LLVMGetNumArgOperands(Handle) -> c_uint;
     LLVMGetFirstUse(Handle) -> Handle;
     LLVMGetNextUse(Handle) -> Handle;
     LLVMGetUser(Handle) -> Handle;
