@@ -6,13 +6,12 @@ operators. Unsigned pointer order additionally requires an unbroken chain
 of inbounds nuw GEPs from one common root.
 """
 from dataclasses import dataclass
-import hashlib
 import re
-import time
 
 import z3 as z
 
-from .llvm import Reject, require
+from . import solver
+from .llvm import require
 
 
 def bv(n, bits=64):
@@ -195,28 +194,23 @@ class Proof:
         self.ms = 0.0
 
     def check(self, condition, reason):
+        if isinstance(condition, bool):
+            condition = z.BoolVal(condition)
         self.checks.append((condition, reason))
 
     def prove(self, digest, unroll):
         require(self.limit > 0 and self.checks, "solver_budget")
         counterexample = z.Or(*[z.Not(c) for c, _ in self.checks])
-        key = digest, hashlib.sha256(counterexample.sexpr().encode()).digest()
-        if key not in _PROOFS:
-            solver = z.SolverFor("QF_BV")
-            solver.add(z.simplify(counterexample))
-            solver.set(timeout=self.limit)
-            start = time.perf_counter()
-            verdict = solver.check()
-            self.ms = (time.perf_counter() - start) * 1000
-            if verdict == z.sat:
-                model = solver.model()
-                for cond, why in self.checks:
-                    if z.is_false(model.eval(cond, model_completion=True)):
-                        raise Reject(why)
-                raise Reject("counterexample")
-            require(verdict == z.unsat and self.ms <= self.limit, "solver_unknown_or_timeout")
+        mode = solver.mode()
+        key = mode, digest, solver.formula_sha256(counterexample)
+        cached = _PROOFS.get(key)
+        if cached is None or not counterexample.eq(cached[0]):
+            used, ms = solver.solve(mode, counterexample, self.checks, self.limit)
             if len(_PROOFS) >= 4096:
                 _PROOFS.clear()
-            _PROOFS[key] = self.ms
-        return dict(status="proved_unsat", z3_ms=round(_PROOFS[key], 3),
+            _PROOFS[key] = counterexample, used, ms
+        else:
+            _, used, ms = cached
+        self.ms = ms
+        return dict(status="proved_unsat", z3_ms=round(ms, 3), solver=used,
                     unroll_factor=unroll, loop_sha256=digest)
