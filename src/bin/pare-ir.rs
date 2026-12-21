@@ -51,6 +51,7 @@ struct Hit {
     scalars: Vec<(String, String)>,
     streams: Vec<String>,
     cert: Option<&'static str>,
+    first_word: bool,
 }
 impl Hit {
     fn new(class: impl Into<String>, bits: i64, details: impl Into<String>) -> Self {
@@ -63,6 +64,7 @@ impl Hit {
             scalars: vec![],
             streams: vec![],
             cert: None,
+            first_word: false,
         }
     }
     fn scalar(mut self, name: &str, ty: &str) -> Self {
@@ -328,7 +330,7 @@ impl Report {
                 for part in s.split("label %").skip(1) {
                     edges.push((b, word(part)));
                 }
-                if s.starts_with(']') {
+                if cases && s.contains(']') {
                     cases = false
                 }
             }
@@ -366,11 +368,39 @@ impl Report {
             for &b in &body {
                 nested[b] = true
             }
-            self.counts[width as usize / 128] += 1;
             // Count enclosing loops, but never mix recurrences from nested loops.
-            if !inner || (self.only && width == 256) {
+            if !inner
+                || (self.only
+                    && width == 256
+                    && !body
+                        .iter()
+                        .any(|&b| blocks[b].lines.iter().any(|s| s.contains("load <16 x i8>"))))
+            {
+                self.counts[width as usize / 128] += 1;
                 continue;
             }
+            let lp = Loop::parse(&blocks, &body, decl);
+            let candidate = lp
+                .as_ref()
+                .and_then(|lp| Some((lp, lp.recognize(&self.tables)?)));
+            // A widened accumulator can be much larger than the byte
+            // comparison. Gate these scans on their actual input vectors.
+            let width = match &candidate {
+                Some((lp, hit))
+                    if width == 256
+                        && matches!(
+                            hit.class.as_str(),
+                            "bytes:hamming_u8" | "bytes:find_first_non_ascii"
+                        )
+                        && lp
+                            .ops("load")
+                            .all(|v| v.ty.name == "i8" && v.ty.lanes == 16) =>
+                {
+                    128
+                }
+                _ => width,
+            };
+            self.counts[width as usize / 128] += 1;
             // Broad, overlapping opcode counts provide denominators for
             // discovery, including loops rejected for effects or bad strides.
             if let Some(stats) = self.census.as_mut().filter(|_| width < 256) {
@@ -412,12 +442,9 @@ impl Report {
                     }
                 }
             }
-            let Some(lp) = Loop::parse(&blocks, &body, decl) else {
-                continue;
-            };
-            if let Some(hit) = lp.recognize(&self.tables) {
+            if let Some((lp, hit)) = candidate {
                 let tail = width < 256 && lp.resumes_wide();
-                if let Some(json) = hit.json(symbol, hint, &lp, width, tail, self.only) {
+                if let Some(json) = hit.json(symbol, hint, lp, width, tail, self.only) {
                     self.findings.push(json);
                 }
             }
@@ -699,7 +726,9 @@ impl<'a> Inst<'a> {
                 if i.op == "ctpop"
                     && !matches!(
                         (name, i.ty.name, i.ty.lanes),
-                        ("ctpop.i64", "i64", 1)
+                        ("ctpop.i16", "i16", 1)
+                            | ("ctpop.i32", "i32", 1)
+                            | ("ctpop.i64", "i64", 1)
                             | ("ctpop.v2i64", "i64", 2)
                             | ("ctpop.v4i64", "i64", 4)
                     )
@@ -894,7 +923,7 @@ impl<'a> Loop<'a> {
                 // A switch with a common match destination has one logical
                 // early exit. Keep distinct case destinations unsupported.
                 if i.op == "switch" {
-                    cases = true;
+                    cases = !s.contains(']');
                     if let [next, first, rest @ ..] = block.succ.as_slice() {
                         if body.contains(next)
                             && !body.contains(first)
@@ -1265,13 +1294,17 @@ impl<'a> Loop<'a> {
         if self.body.len() != 1 || self.exits.len() != 1 {
             return None;
         }
+        let ty = self.ops("store").next()?.ty;
+        if !matches!(ty.name, "i8" | "i32") || ty.lanes != 1 {
+            return None;
+        }
         let mut writes = Vec::new();
         let mut stride = None;
         for store in self.ops("store") {
-            if store.ty.name != "i8" || store.ty.lanes != 1 {
+            let sum = self.op(store.a, "add")?;
+            if store.ty != ty || sum.ty != ty || (ty.bits == 32 && sum.nowrap) {
                 return None;
             }
-            let sum = self.op(store.a, "add")?;
             let (current, prior) = sum.pair().into_iter().find_map(|(a, b)| {
                 let load = self.op(a, "load")?;
                 (load.a == store.b).then_some((load, self.op(b, "load")?))
@@ -1279,7 +1312,9 @@ impl<'a> Loop<'a> {
             let here = self.access(current)?;
             let prev = self.access(prior)?;
             let d = here.addr.delta - prev.addr.delta;
-            if !here.addr.same_stream(prev.addr)
+            if current.ty != ty
+                || prior.ty != ty
+                || !here.addr.same_stream(prev.addr)
                 || !(1..=4).contains(&d)
                 || stride.replace(d).is_some_and(|s| s != d)
             {
@@ -1291,12 +1326,20 @@ impl<'a> Loop<'a> {
         if self.ops("load").count() != 2 * writes.len() || !contiguous(&mut writes, false) {
             return None;
         }
-        let mut hit = Hit::new(
-            format!("scan:prefix_add_u8_s{d}"),
-            8,
-            r#""in_place":true,"memory_carry":true"#,
-        );
-        hit.stride = d;
+        let class = match (ty.bits, d) {
+            (8, _) => format!("scan:prefix_add_u8_s{d}"),
+            (32, 4)
+                if writes.len() == 1
+                    && writes[0].addr.delta == 0
+                    && self.op(writes[0].addr.iv, "phi")?.b == "1" =>
+            {
+                "scan:prefix_add_u32".into()
+            }
+            _ => return None,
+        };
+        let mut hit = Hit::new(class, ty.bits, r#""in_place":true,"memory_carry":true"#);
+        hit.first_word = ty.bits == 32;
+        hit.stride = d / ty.bytes();
         Some(hit)
     }
 
@@ -1314,6 +1357,7 @@ impl<'a> Loop<'a> {
         let mut accesses = Vec::new();
         let mut lanes = 0;
         let mut chains = Vec::new();
+        let mut carry = None;
         for phi in self
             .ops("phi")
             .filter(|p| p.ty.integer() && p.ty.bits == bits)
@@ -1328,6 +1372,9 @@ impl<'a> Loop<'a> {
                     return None;
                 }
                 let sum = self.op(v, "add")?;
+                if sum.ty != phi.ty || (bits == 32 && sum.nowrap) {
+                    return None;
+                }
                 let (load, prev) = sum
                     .pair()
                     .into_iter()
@@ -1344,6 +1391,7 @@ impl<'a> Loop<'a> {
                 accesses.push(access);
                 v = prev;
             }
+            carry = Some(phi.b);
             chains.push(offsets);
             lanes += phi.ty.lanes;
         }
@@ -1372,6 +1420,38 @@ impl<'a> Loop<'a> {
             ),
         );
         hit.stride = lanes;
+        if bits == 32 {
+            let seed = carry?;
+            if !self.invariant(seed) {
+                return None;
+            }
+            // A scan starting at index one can carry the original first
+            // word. Folding that word into the slice must not add it twice.
+            let a = accesses[0].addr;
+            let iv = self.op(a.iv, "phi")?;
+            let initial = self.outside(seed).is_some_and(|v| {
+                v.op == "load"
+                    && v.ty.name == "i32"
+                    && v.ty.lanes == 1
+                    && (v.a == a.base
+                        || self
+                            .outside(v.a)
+                            .is_some_and(|p| p.op == "getelementptr" && p.a == a.base && zero(p.b)))
+            });
+            hit.first_word =
+                initial && matches!((iv.b, a.delta), ("1", 0) | ("0", 4)) && a.offset.is_empty();
+            if !zero(seed) && !hit.first_word {
+                hit.cert = Some("scan:prefix_sum_u32_seeded");
+                hit = hit.scalar(seed, "i32");
+            }
+            write!(
+                hit.details,
+                r#","seed":{},"first_word":{}"#,
+                quote(seed),
+                hit.first_word
+            )
+            .unwrap();
+        }
         Some(hit)
     }
     fn table(&self, tables: &HashMap<String, &'static str>) -> Option<Hit> {
@@ -1767,51 +1847,72 @@ impl<'a> Loop<'a> {
         }
         false
     }
+    // A logical delimiter test may span several branches. Account for
+    // every guard on the unique path to the backedge before issuing a hint.
+    fn delimiter_chain(&self) -> Option<Hit> {
+        let mut inputs = self.ops("load");
+        let load = inputs.next()?;
+        if inputs.next().is_some()
+            || load.ty.name != "i8"
+            || load.ty.lanes != 1
+            || self.access(load)?.addr.step != 1
+        {
+            return None;
+        }
+        let mut keys = vec![];
+        let mut exit = None;
+        for b in self.search_path()? {
+            let bb = &self.blocks[b];
+            let guard = self
+                .ins
+                .iter()
+                .find(|i| i.block == b && matches!(i.op, "br" | "switch"))?;
+            let yes = !self.body.contains(&bb.succ[0]);
+            let dest = bb.succ[usize::from(!yes)];
+            if exit.replace(dest).is_some_and(|prev| prev != dest) {
+                return None;
+            }
+            if guard.op == "switch" {
+                let before = keys.len();
+                keys.extend(
+                    bb.lines
+                        .iter()
+                        .skip_while(|s| !s.starts_with("switch "))
+                        .flat_map(|s| {
+                            s.split_once('[')
+                                .map_or(*s, |(_, cases)| cases)
+                                .split("i8 ")
+                                .skip(1)
+                        })
+                        .map(word),
+                );
+                if guard.a != load.id
+                    || yes
+                    || keys.len() - before + 1 != bb.succ.len()
+                    || bb.succ[1..].iter().any(|&e| e != dest)
+                {
+                    return None;
+                }
+            } else {
+                let mut part = vec![];
+                if !self.predicate(guard.a, yes, &mut vec![], &mut part, 0) || part.is_empty() {
+                    return None;
+                }
+                keys.extend(part);
+            }
+        }
+        if !self.position(exit?) {
+            return None;
+        }
+        Self::byte_search(keys, 1)
+    }
+
     fn scan(&self) -> Option<Hit> {
         if self.ops("load").count() > 8 {
             return None;
         }
-        if let Some(switch) = self.ops("switch").next() {
-            let load = self.op(switch.a, "load")?;
-            let b = &self.blocks[*self.body.iter().find(|&&b| {
-                self.blocks[b]
-                    .lines
-                    .iter()
-                    .any(|s| s.starts_with("switch "))
-            })?];
-            let keys: Vec<_> = b
-                .lines
-                .iter()
-                .filter_map(|s| s.strip_prefix("i8 ").map(word))
-                .collect();
-            if (1..=4).contains(&keys.len())
-                && !self.exits.is_empty()
-                && b.succ.len() == keys.len() + 1
-                && self.body.contains(&b.succ[0])
-                && b.succ[1..].iter().all(|&e| e == b.succ[1])
-                && !self.body.contains(&b.succ[1])
-                && self.position(b.succ[1])
-                && self.ops("load").count() == 1
-                && load.ty.name == "i8"
-                && self.access(load)?.addr.step == 1
-            {
-                let mut hit = Hit::new(
-                    format!("bytes:find_first_delim{}", keys.len()),
-                    8,
-                    format!(
-                        r#""early_exit":true,"keys":[{}]"#,
-                        keys.iter()
-                            .copied()
-                            .map(quote)
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    ),
-                );
-                for k in keys {
-                    hit = hit.scalar(k, "i8");
-                }
-                return Some(hit);
-            }
+        if self.exits.len() > 2 || self.ops("switch").next().is_some() {
+            return self.delimiter_chain();
         }
         if self.exits.len() < 2 {
             return None;
@@ -1826,36 +1927,37 @@ impl<'a> Loop<'a> {
             {
                 continue;
             }
-            let class = if keys.is_empty() {
-                "bytes:find_first_non_ascii".to_string()
-            } else {
-                keys.sort_unstable();
-                keys.dedup();
-                if keys.len() > 4 {
-                    continue;
-                }
-                format!("bytes:find_first_delim{}", keys.len())
-            };
-            let mut hit = Hit::new(
-                class,
-                8,
-                format!(
-                    r#""early_exit":true,"bytes_per_iteration":{},"keys":[{}]"#,
-                    loads[0].addr.step,
-                    keys.iter()
-                        .copied()
-                        .map(quote)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ),
-            );
-            for k in keys {
-                hit = hit.scalar(k, "i8");
-            }
-            return Some(hit);
+            return Self::byte_search(keys, loads[0].addr.step);
         }
         None
     }
+
+    fn byte_search(mut keys: Vec<&str>, step: i64) -> Option<Hit> {
+        keys.sort_unstable();
+        keys.dedup();
+        let class = match keys.len() {
+            0 => "bytes:find_first_non_ascii".to_string(),
+            n @ 1..=4 => format!("bytes:find_first_delim{n}"),
+            _ => return None,
+        };
+        let mut hit = Hit::new(
+            class,
+            8,
+            format!(
+                r#""early_exit":true,"bytes_per_iteration":{step},"keys":[{}]"#,
+                keys.iter()
+                    .copied()
+                    .map(quote)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        );
+        for k in keys {
+            hit = hit.scalar(k, "i8");
+        }
+        Some(hit)
+    }
+
     fn packed_keys(&self, mut v: &'a str, lanes: i64, keys: &mut Vec<&'a str>) -> bool {
         // Walk the invariant insert chain in the preheader. Poison or
         // overwritten lanes are not additional delimiters.
@@ -2011,6 +2113,25 @@ impl<'a> Loop<'a> {
                 return Some(("bytes:count_byte", a, None, cmp.b));
             }
         }
+        // Packed comparison masks are also reduced with a scalar popcount.
+        if i.op == "zext" && matches!(i.ty.name, "i16" | "i32") {
+            let pop = self.op(i.a, "ctpop")?;
+            let mask = self.op(pop.a, "bitcast")?;
+            let cmp = self.op(mask.a, "ne")?;
+            let a = self.op(cmp.a, "load")?;
+            let b = self.op(cmp.b, "load")?;
+            if pop.ty == i.ty
+                && mask.ty.name == "i1"
+                && mask.ty.lanes == pop.ty.bits
+                && cmp.ty.name == "i8"
+                && cmp.ty.lanes == mask.ty.lanes
+                && a.ty == cmp.ty
+                && b.ty == cmp.ty
+            {
+                return Some(("bytes:hamming_u8", a, Some(b), ""));
+            }
+            return None;
+        }
         if matches!(i.op, "ctpop" | "trunc") {
             let pop = if i.op == "trunc" {
                 self.op(i.a, "ctpop")?
@@ -2018,7 +2139,7 @@ impl<'a> Loop<'a> {
                 i
             };
             let input = self.def(pop.a)?;
-            if input.ty != pop.ty {
+            if pop.ty.name != "i64" || input.ty != pop.ty {
                 return None;
             }
             if input.op == "load" {

@@ -347,6 +347,223 @@ class IrTests(unittest.TestCase):
                          [(f["symbol"], f["class"], f["block"], f["rewrite_spec"])
                           for f in scan(renamed)["findings"]])
 
+    def test_word_scan_seeds(self):
+        ll = self.work / "word_scan.ll"
+
+        def loop(name, seed, n, start=0, unroll=8, before="", result="void"):
+            prev = "%acc"
+            steps = []
+            for k in range(unroll):
+                steps.append(f"""  %ptr{k} = getelementptr i8, ptr %base, i64 {4*k}
+  %v{k} = load i32, ptr %ptr{k}
+  %r{k} = add i32 %v{k}, {prev}
+  store i32 %r{k}, ptr %ptr{k}""")
+                prev = f"%r{k}"
+            ty = "void" if result == "void" else "i32"
+            body = "\n".join(steps)
+            return f"""
+define {ty} @{name}(ptr %dst, i32 %seed, i64 %len) {{
+entry:
+  {before}
+  br label %head
+head:
+  %i = phi i64 [ {start}, %entry ], [ %j, %head ]
+  %acc = phi i32 [ {seed}, %entry ], [ {prev}, %head ]
+  %base = getelementptr [4 x i8], ptr %dst, i64 %i
+{body}
+  %j = add nuw i64 %i, {unroll}
+  %end = icmp eq i64 %j, {n}
+  br i1 %end, label %exit, label %head
+exit:
+  ret {result}
+}}
+"""
+
+        first = "%first = load i32, ptr %dst"
+        constant = loop("fixed", "1", 128, result="i32 %r7")
+        result_phi = loop("joined", "%seed", 256, result="i32 %r7").replace(
+            "ret i32 %r7", "%last = phi i32 [ %r7, %head ]\n  ret i32 %last")
+        ll.write_text(constant + result_phi + loop("word", "%seed", "%len", unroll=1)
+                      + loop("negative", "-1", 65536)
+                      + loop("incomplete", "1", 257)
+                      + loop("zero", "0", 256)
+                      + loop("prior", "%first", 257, start=1, before=first)
+                      + loop("twice", "%first", 128, before=first)
+                      + loop("stale", "%first", 257, start=1,
+                             before=first + "\n  store i32 2, ptr %dst")
+                      + constant.replace("@fixed", "@escaped").replace("ret i32 %r7", "ret i32 %r6")
+                      + constant.replace("@fixed", "@wrong").replace("%v4, %r3", "%v4, %r2")
+                      + constant.replace("@fixed", "@nowrap").replace("add i32", "add nsw i32"))
+        fs = {f["symbol"]: f for f in scan(ll)["findings"]}
+        seeded = {"fixed": "1", "word": "%seed", "joined": "%seed",
+                  "negative": "-1", "twice": "%first", "escaped": "1", "incomplete": "1"}
+        self.assertEqual(set(fs), seeded.keys() | {"zero", "prior", "stale"})
+        for name, f in fs.items():
+            spec = f["rewrite_spec"]
+            self.assertEqual(spec["cert_ready"], name not in ("stale", "escaped", "incomplete"), name)
+            self.assertEqual(f["details"]["unroll"], 1 if name == "word" else 8)
+            key = "scan:prefix_sum_u32" + ("_seeded" if name in seeded else "")
+            self.assertEqual(f["recommended_cert"], key)
+            self.assertEqual(spec["cert_key"], key)
+            args = spec["ssa_args"]
+            self.assertEqual(args[0], {"name": "%dst", "ty": "ptr"})
+            self.assertEqual(args[1]["ty"], "i64")
+            if name in seeded:
+                self.assertEqual(args[2], {"name": seeded[name], "ty": "i32"})
+            else:
+                self.assertEqual(len(args), 2)
+        self.assertEqual(fs["prior"]["rewrite_spec"]["ssa_args"][1]["name"], "257")
+        self.assertEqual(fs["fixed"]["rewrite_spec"]["live_outs"], [{"name": "%r7", "ty": "i32"}])
+        self.assertEqual(fs["joined"]["rewrite_spec"]["result_phi"]["incoming"], "%r7")
+
+    def test_memory_word_carry(self):
+        ll = self.work / "previous.ll"
+        template = """
+define void @prior(ptr %dst) {
+entry:
+  br label %head
+head:
+  %i = phi i64 [ 1, %entry ], [ %next, %head ]
+  %p = getelementptr i32, ptr %dst, i64 %i
+  %q = getelementptr i32, ptr %p, i64 -1
+  %last = load i32, ptr %q
+  %word = load i32, ptr %p
+  %sum = add i32 %last, %word
+  store i32 %sum, ptr %p
+  %next = add i64 %i, 1
+  %end = icmp eq i64 %next, 257
+  br i1 %end, label %done, label %head
+done:
+  ret void
+}
+"""
+        ll.write_text(template + template.replace("@prior", "@offset").replace("i64 -1", "i64 -2"))
+        hit, = scan(ll)["findings"]
+        self.assertEqual(hit["recommended_cert"], "scan:prefix_sum_u32")
+        self.assertTrue(hit["details"]["memory_carry"])
+        self.assertTrue(hit["rewrite_spec"]["cert_ready"])
+        self.assertEqual([a["name"] for a in hit["rewrite_spec"]["ssa_args"]], ["%dst", "257"])
+
+    def test_chained_delimiters(self):
+        ll = self.work / "branches.ll"
+
+        def chain(name, count):
+            checks = []
+            for k in range(count):
+                nxt = "step" if k + 1 == count else f"test{k+1}"
+                checks.append(f"""test{k}:
+  %c{k} = icmp eq i8 %x, {k+1}
+  br i1 %c{k}, label %hit, label %{nxt}""")
+            body = "\n".join(checks).replace("test0:", """test0:
+  %p = getelementptr i8, ptr %buf, i64 %i
+  %x = load i8, ptr %p""")
+            return f"""
+define i64 @{name}(ptr %buf, i64 %len) {{
+entry:
+  br label %head
+head:
+  %i = phi i64 [ 0, %entry ], [ %j, %step ]
+  %more = icmp ult i64 %i, %len
+  br i1 %more, label %test0, label %miss
+{body}
+step:
+  %j = add i64 %i, 1
+  br label %head
+hit:
+  ret i64 %i
+miss:
+  ret i64 %len
+}}
+"""
+
+        shared = chain("shared", 2).replace("label %hit", "label %miss").replace(
+            "hit:\n  ret i64 %i\nmiss:\n  ret i64 %len",
+            "miss:\n  %r = phi i64 [ %i, %test0 ], [ %i, %test1 ], [ %len, %head ]\n  ret i64 %r")
+        ll.write_text("".join(chain(f"k{n}", n) for n in range(1, 6)) + shared
+                      + chain("mixed", 3).replace("icmp eq i8 %x, 2", "icmp ult i8 %x, 2")
+                      + chain("reverse", 3).replace("icmp eq i8 %x, 1", "icmp ne i8 %x, 1")
+                      + chain("other", 2).replace("label %hit, label %step", "label %miss, label %step")
+                      + chain("stride", 2).replace("add i64 %i, 1", "add i64 %i, 2"))
+        fs = {f["symbol"]: f for f in scan(ll)["findings"]}
+        self.assertEqual(set(fs), {"k1", "k2", "k3", "k4", "shared"})
+        for name, f in fs.items():
+            k = 2 if name == "shared" else int(name[-1])
+            self.assertEqual(f["recommended_cert"], f"bytes:find_first_delim{k}")
+            spec = f["rewrite_spec"]
+            self.assertEqual(len(spec["body_bbs"]), k+2)
+            self.assertEqual([a["name"] for a in spec["ssa_args"][2:]],
+                             [str(i+1) for i in range(k)])
+            self.assertTrue(spec["can_rewrite_loop"], name)
+            self.assertEqual(spec["cert_ready"], spec["cert_available"])
+
+    def test_byte_vector_gate(self):
+        ll = self.work / "byte_vectors.ll"
+        hamming = """
+define void @distN(ptr %a, ptr %b, i64 %len) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %d = phi <N x i32> [ zeroinitializer, %entry ], [ %sum, %loop ]
+  %p = getelementptr i8, ptr %a, i64 %i
+  %q = getelementptr i8, ptr %b, i64 %i
+  %x = load <N x i8>, ptr %p
+  %y = load <N x i8>, ptr %q
+  %mask = icmp ne <N x i8> %x, %y
+  %inc = zext <N x i1> %mask to <N x i32>
+  %sum = add <N x i32> %d, %inc
+  %j = add i64 %i, N
+  %done = icmp eq i64 %j, %len
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+"""
+        packed = (hamming.replace("@dist", "@packed").replace("<N x i32>", "i64")
+                  .replace("zeroinitializer", "0")
+                  .replace("%inc = zext <N x i1> %mask to i64",
+                           "%bits = bitcast <N x i1> %mask to iN\n"
+                           "  %pop = call iN @llvm.ctpop.iN(iN %bits)\n"
+                           "  %inc = zext iN %pop to i64"))
+        ascii_loop = """
+define i64 @highN(ptr %a, i64 %len) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %step ]
+  %p = getelementptr i8, ptr %a, i64 %i
+  %x = load <N x i8>, ptr %p
+  %mask = icmp slt <N x i8> %x, zeroinitializer
+  %bits = bitcast <N x i1> %mask to iN
+  %ok = icmp eq iN %bits, 0
+  br i1 %ok, label %step, label %hit
+step:
+  %j = add i64 %i, N
+  %done = icmp eq i64 %j, %len
+  br i1 %done, label %exit, label %loop
+hit:
+  %k = call iN @llvm.cttz.iN(iN %bits, i1 true)
+  %pos = zext iN %k to i64
+  %index = add i64 %i, %pos
+  ret i64 %index
+exit:
+  ret i64 %len
+}
+"""
+        ll.write_text("".join((hamming + packed + ascii_loop).replace("N", str(n))
+                              for n in (16, 32)))
+        fs = scan(ll)["findings"]
+        self.assertEqual(len(fs), 6)
+        for f in fs:
+            narrow = f["symbol"].endswith("16")
+            self.assertEqual(f["llvm_vec_width"], 128 if narrow else 256)
+            self.assertEqual(f["actionable"], narrow)
+            self.assertEqual(f["recommended_cert"], "bytes:find_first_non_ascii"
+                             if f["symbol"].startswith("high") else "bytes:hamming_u8")
+            if narrow:
+                self.assertFalse(f["rewrite_spec"]["can_rewrite_loop"])
+        self.assertEqual(scan(ll, "--only-actionable")["findings"], [f for f in fs if f["actionable"]])
+
     def test_checked_intrinsic_binding(self):
         ll = self.work / "overflow.ll"
         template = """
@@ -437,13 +654,15 @@ miss:
             cases.append(dual.replace("@dual", f"@switch{k}").replace(
                 "  %hit = icmp slt i8 %byte, 0\n  br i1 %hit, label %found, label %step",
                 f"  switch i8 %byte, label %step [\n{arms}  ]"))
-        ll.write_text(ptr + dual + "".join(cases) + index.replace("NAME", "index")
+        inline = cases[2].replace("@switch4", "@inline4").replace("[\n    i8 ", "[ i8 ").replace(
+            "\n    i8 ", " i8 ").replace("\n  ]", " ]")
+        ll.write_text(ptr + dual + inline + "".join(cases) + index.replace("NAME", "index")
                       + index.replace("NAME", "escape").replace("ret i64 %i",
                         "%v = zext i8 %byte to i64\n  %r = add i64 %v, %i\n  ret i64 %r")
                       + index.replace("NAME", "reverse").replace("icmp ult", "icmp ugt"))
         specs = {f["symbol"]: f["rewrite_spec"] for f in scan(ll)["findings"]}
         self.assertEqual(set(specs), {"raw", "index", "dual", "switch2", "switch3",
-                                     "switch4", "escape", "reverse"})
+                                     "switch4", "inline4", "escape", "reverse"})
         for name, spec in specs.items():
             self.assertEqual(spec["can_rewrite_loop"], name not in ("escape", "reverse"), name)
             if not spec["can_rewrite_loop"]:
@@ -453,7 +672,7 @@ miss:
             self.assertEqual(set(spec["body_bbs"]), {"loop", "step", "read"} if name == "index"
                              else {"loop", "step"})
             self.assertEqual(spec["cert_ready"], spec["cert_available"])
-            if name.startswith("switch"):
+            if name.startswith(("switch", "inline")):
                 self.assertEqual(spec["cert_key"], "bytes:find_first_delim" + name[-1])
                 self.assertEqual(len(spec["ssa_args"]), 2 + int(name[-1]))
         self.assertEqual(specs["raw"]["ssa_args"][1],
