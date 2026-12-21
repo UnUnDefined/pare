@@ -711,7 +711,10 @@ impl Plan {
             obj.take("proof")?;
             match obj.text("kind")?.as_str() {
                 "eliminate" => {
-                    if obj.text("check_reason")? != "dom_guard" {
+                    if !matches!(
+                        obj.text("check_reason")?.as_str(),
+                        "dom_guard" | "const_global" | "bitmask" | "inductive"
+                    ) {
                         return Err("unknown check_reason".into());
                     }
                     let edge = Edge::read(m.api, l, &mut obj)?;
