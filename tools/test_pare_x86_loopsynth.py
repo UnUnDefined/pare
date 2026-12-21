@@ -519,5 +519,128 @@ class TestAnTTCertificationUiCAAndNativeExecution(unittest.TestCase):
             AsciiPredicate.from_callable(lambda b: b == 0x80)
 
 
+class TestIRTranslation(unittest.TestCase):
+    def ir(self, body, constants=""):
+        from pare_x86_loopsynth.ir_tv import rewrite
+
+        return rewrite(
+            'target triple = "x86_64-unknown-linux-gnu"\n'
+            + constants
+            + body
+            + '\nattributes #0 = { "target-features"="+adx,+bmi2,+avx2,+bmi" }\n'
+        )
+
+    def scan(self, predicate, constants=""):
+        return self.ir(
+            """define i64 @probe(ptr %p, i64 %n) #0 {
+entry:
+  %empty = icmp eq i64 %n, 0
+  br i1 %empty, label %end, label %head
+head:
+  %i = phi i64 [ 0, %entry ], [ %j, %step ]
+  %ptr = getelementptr inbounds i8, ptr %p, i64 %i
+  %b = load i8, ptr %ptr, align 1
+"""
+            + predicate
+            + """
+  br i1 %yes, label %step, label %end
+step:
+  %j = add i64 %i, 1
+  %done = icmp eq i64 %j, %n
+  br i1 %done, label %end, label %head
+end:
+  %ret = phi i64 [ 0, %entry ], [ %i, %head ], [ %n, %step ]
+  ret i64 %ret
+}""",
+            constants,
+        )
+
+    def test_constant_tables(self):
+        for width, size in ((1, 256), (8, 256), (8, 128)):
+            entries = ", ".join(
+                f"i{width} {int(i in (9,10,13,32))}" for i in range(size)
+            )
+            decl = f"@lut = private constant [{size} x i{width}] [{entries}]\n"
+            lookup = f"""  %idx = zext i8 %b to i64
+  %addr = getelementptr inbounds i{width}, ptr @lut, i64 %idx
+  %v = load i{width}, ptr %addr, align 1
+  %yes = icmp ne i{width} %v, 0"""
+            _, sites, specs, _ = self.scan(lookup, decl)
+            if size == 128:
+                self.assertFalse(sites)
+                lookup = lookup.replace(
+                    "%idx = zext i8 %b",
+                    "%ascii = icmp ult i8 %b, 128\n  %safe = select i1 %ascii, i8 %b, i8 0\n  %idx = zext i8 %safe",
+                )
+                _, sites, specs, _ = self.scan(lookup, decl)
+            self.assertEqual(len(sites), 1)
+            for b in range(256):
+                self.assertEqual(
+                    next(iter(specs.values())).eval_byte(b), b in (9, 10, 13, 32)
+                )
+
+    def test_masks_and_short_circuit(self):
+        _, sites, specs, _ = self.scan("""  %small = icmp ult i8 %b, 64
+  %shift = zext i8 %b to i64
+  %one = shl i64 1, %shift
+  %mask = and i64 %one, 4294967808
+  %bit = icmp ne i64 %mask, 0
+  %yes = select i1 %small, i1 %bit, i1 false""")
+        self.assertEqual(len(sites), 1)
+        self.assertEqual(next(iter(specs.values())).ascii_bits, 4294967808)
+
+    def test_two_overflow_forms(self):
+        add = """  %r = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %x, i64 %y)
+  %s = extractvalue { i64, i1 } %r, 0
+  %c1 = extractvalue { i64, i1 } %r, 1
+  %u = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %s, i64 %k)
+  %v = extractvalue { i64, i1 } %u, 0
+  %c2 = extractvalue { i64, i1 } %u, 1
+  %bit = or i1 %c1, %c2
+  %out = zext i1 %bit to i64"""
+        mac = """  %a = zext i64 %x to i128
+  %b = zext i64 %y to i128
+  %f = zext i64 %factor to i128
+  %ci = zext i64 %k to i128
+  %r = call { i128, i1 } @llvm.umul.with.overflow.i128(i128 %b, i128 %f)
+  %m = extractvalue { i128, i1 } %r, 0
+  %s = add i128 %m, %a
+  %t = add i128 %s, %ci
+  %v = trunc i128 %t to i64
+  %hi = lshr i128 %t, 64
+  %out = trunc i128 %hi to i64"""
+        for arithmetic in (add, mac):
+            body = (
+                """define i64 @loop(ptr %dst, ptr %src, i64 %n, i64 %factor) #0 {
+entry:
+  br label %head
+head:
+  %i = phi i64 [ 0, %entry ], [ %j, %head ]
+  %k = phi i64 [ 0, %entry ], [ %out, %head ]
+  %d = getelementptr inbounds i64, ptr %dst, i64 %i
+  %p = getelementptr inbounds i64, ptr %src, i64 %i
+  %x = load i64, ptr %d, align 8
+  %y = load i64, ptr %p, align 8
+"""
+                + arithmetic
+                + """
+  store i64 %v, ptr %d, align 8
+  %j = add i64 %i, 1
+  %done = icmp eq i64 %j, %n
+  br i1 %done, label %exit, label %head
+exit:
+  ret i64 %out
+}"""
+            )
+            self.assertEqual(len(self.ir(body)[1]), 1)
+            for broken in (
+                body.replace("add i64 %i, 1", "add i64 %i, 2"),
+                body.replace("load i64", "load volatile i64"),
+                body.replace("store i64 %v", "store i64 %x"),
+                body.replace("  store", "  call void @side_effect()\n  store"),
+            ):
+                self.assertFalse(self.ir(broken)[1])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

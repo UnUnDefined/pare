@@ -359,7 +359,7 @@ impl Module<'_> {
         }
     }
 
-    fn attribute(&self, f: Handle, key: &CStr) -> Option<&[u8]> {
+    pub(super) fn attribute(&self, f: Handle, key: &CStr) -> Option<&[u8]> {
         let a = self.api;
         unsafe {
             let attr = (a.LLVMGetStringAttributeAtIndex)(

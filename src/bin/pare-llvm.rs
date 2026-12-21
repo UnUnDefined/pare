@@ -68,6 +68,8 @@ mod builders {
 
 #[path = "llvm/bce.rs"]
 mod bce;
+#[path = "llvm/loopsynth.rs"]
+mod loopsynth;
 #[path = "llvm/plan.rs"]
 mod plan;
 #[path = "llvm/rewrite.rs"]
@@ -88,6 +90,7 @@ fn run() -> Result<()> {
     let mut cpu = None;
     let mut features = None;
     let mut post_opt = None;
+    let mut loopsynth = None;
     let codegen = matches!(mode.as_str(), "compile-ll" | "asm-ll");
     while let Some(arg) = argv.next() {
         match arg.as_str() {
@@ -99,6 +102,9 @@ fn run() -> Result<()> {
             }
             "--post-opt" | "--no-post-opt" if mode == "bce-ll" && post_opt.is_none() => {
                 post_opt = Some(arg == "--post-opt");
+            }
+            "--loopsynth-sha256" if mode == "compile-ll" && loopsynth.is_none() => {
+                loopsynth = Some(argv.next().ok_or("missing LoopSynth digest")?);
             }
             "--verify" => (), // mandatory even when the flag is omitted
             "--cpu" if codegen && cpu.is_none() => {
@@ -122,7 +128,35 @@ fn run() -> Result<()> {
     }
     let ir = fs::read(input)?;
     let api = api::Api::open()?;
-    let mut module = api.parse(&ir)?;
+    // LLVM 23 prints an opaque ptr for inline-asm use order, then
+    // requires its function type when reading it back. Omit only these
+    // non-semantic directives, never the actual asm or normal use order.
+    let filtered;
+    let input = if mode == "compile-ll" && ir.starts_with(b"; ModuleID") {
+        let lines = ir.split_inclusive(|&c| c == b'\n');
+        if lines
+            .clone()
+            .any(|line| line.starts_with(b"uselistorder ptr asm "))
+        {
+            filtered = lines
+                .filter(|line| !line.starts_with(b"uselistorder ptr asm "))
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>();
+            &filtered
+        } else {
+            &ir
+        }
+    } else {
+        &ir
+    };
+    let mut module = api.parse(input)?;
+    if let Some(expected) = loopsynth {
+        if cpu.is_some() || features.is_some() {
+            return Err("cannot override LoopSynth target features".into());
+        }
+        loopsynth::validate(&module, &ir, &expected)?;
+    }
     let rewrite = match mode.as_str() {
         "compile-ll" | "asm-ll" => false,
         "disassemble-ll" => {

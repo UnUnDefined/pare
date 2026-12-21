@@ -310,6 +310,28 @@ def machine_optimizer():
     return driver
 
 
+def loopsynth(source, ir, record):
+    from pare_x86_loopsynth.ir_tv import rewrite
+    from pare_x86_loopsynth.proof import certify
+
+    start = perf_counter_ns()
+    raw = source.read_bytes()
+    translated, sites, specs, rejected = rewrite(raw.decode())
+    record.update(loopsynth_input_sha256=digest(raw), loopsynth_sites=sites,
+                  loopsynth_rejected=dict(rejected), loopsynth_sites_count=len(sites),
+                  loopsynth_scan_ns=perf_counter_ns() - start)
+    if not sites:
+        return source, {}
+    start = perf_counter_ns()
+    record["loopsynth_kernels"] = [certify(spec) for spec in specs.values()]
+    record["loopsynth_cert_ns"] = perf_counter_ns() - start
+    output = ir.with_suffix(".pare-ls.ll")
+    data = translated.encode()
+    output.write_bytes(data)
+    record["loopsynth_sha256"] = digest(data)
+    return output, specs
+
+
 def replacements(ctx, names, td, original=None):
     """`original(member)` returns the bytes of rustc's own object for a codegen unit."""
     out = Path(ctx["out"])
@@ -334,6 +356,10 @@ def replacements(ctx, names, td, original=None):
     crates = selected_crates()
     records = []
     objects = {}
+    leaves = {}
+    enabled = os.getenv("PARE_LOOPSYNTH", "0")
+    if enabled not in ("0", "1"):
+        raise ValueError("PARE_LOOPSYNTH must be 0 or 1")
     try:
         members = [n for n in names if n.startswith(out.name + ".") and n.endswith(".rcgu.o")
                    and "-cgu." in n]
@@ -434,6 +460,13 @@ def replacements(ctx, names, td, original=None):
 
             if discover_bce:
                 source = rewrite_bce(ir, source, discover_bce, record, "linker" in ctx)
+            specs = {}
+            if enabled == "1" and not (explicit or roundtrip):
+                try:
+                    source, specs = loopsynth(source, ir, record)
+                except Exception as exc:
+                    failure(record, "loopsynth", exc, "linker" in ctx)
+                    continue
             if cegis_cache and ctx.get("simd", True):
                 cegis_candidates(ir, record, cegis_cache)
             machine = x86opt is not None and not roundtrip and original is not None
@@ -446,7 +479,9 @@ def replacements(ctx, names, td, original=None):
                     # Preserve per-function CPU/features, including mixed post-LTO
                     # modules. Repeating the host flags here would erase them.
                     llvm(record, "compile", source, "--verify", "-o", obj,
-                         *(["--opt", opt] if opt is not None else []))
+                         *(["--opt", opt] if opt is not None else []),
+                         *(["--loopsynth-sha256", record["loopsynth_sha256"]] if specs else []))
+                    leaves.update(specs)
                     record["object_sha256"] = digest(obj.read_bytes())
                     objects[member] = obj
                 except Exception as exc:
@@ -467,6 +502,11 @@ def replacements(ctx, names, td, original=None):
                         objects[member] = better
                 except Exception as exc:
                     failure(record, "x86opt", exc, "linker" in ctx)
+        if leaves:
+            from pare_x86_loopsynth.proof import embed, synth
+            leaf_obj = td / "pare_loopsynth_embedded.o"
+            embed({sym: synth(spec) for sym, spec in leaves.items()}, leaf_obj)
+            objects[leaf_obj.name] = leaf_obj
     finally:
         save(Path(ctx["report"]), dict(schema="pare.llvm.build.v1", lto_mode=lto, modules=records))
     return objects, records
@@ -484,6 +524,8 @@ def replace_library(ctx, lib):
         # A failed CGU may have planned sites but retains its original object.
         used = {site["cert"] for rec in records if rec["member"] in objects for site in rec["sites"]}
         expected = before.copy()
+        if "pare_loopsynth_embedded.o" in objects:
+            expected.append("pare_loopsynth_embedded.o")
         if used:
             embedded = td / "pare_certs_embedded.o"
             archive.emit_weak_leaf_obj(archive.checked(), used, embedded, ctx["rustc"])
@@ -512,6 +554,9 @@ def link(ctx, args):
         inputs = {Path(a).name: a for a in paths}
         objects, _ = replacements(ctx, [Path(a).name for a in paths], Path(td),
                                   lambda member: Path(inputs[member]).read_bytes())
+        leaf_obj = objects.pop("pare_loopsynth_embedded.o", None)
+        if leaf_obj:
+            args = [*args, str(leaf_obj)]
         mapping = {inputs[name]: str(obj) for name, obj in objects.items()}
         subprocess.run([ctx["linker"], *(mapping.get(a, a) for a in args)], check=True)
 
@@ -656,7 +701,17 @@ def run_compiler(rustc, args, stack):
                     warn(record, key)
     lock = Path(str(out) + ".pare-lock.json")
     try:
+        extra = {}
+        if os.getenv("PARE_LOOPSYNTH") == "1":
+            from pare_x86_loopsynth.proof import linked
+            for cert in linked(out):
+                key = cert["cert_key"]
+                extra[key] = cert.pop("proof")
+                cert["symbol"] = key[2:]
+                certs[key] = cert
         leaves = archive.audit(out, certs)
+        for key, evidence in extra.items():
+            leaves[key]["loopsynth"] = evidence
         proof = dict(schema="pare.audit.v1", integration="llvm_ir", binary=str(out),
                      binary_sha256=digest(out.read_bytes()), leaves=leaves)
         save(lock, proof)
