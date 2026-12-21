@@ -35,6 +35,7 @@ macro_rules! api {
 }
 
 api! {
+    LLVMParseCommandLineOptions(c_int,*const Str,Str);
     LLVMContextCreate() -> Handle;
     LLVMContextDispose(Handle);
     LLVMDisposeMessage(Message);
@@ -55,6 +56,14 @@ api! {
     LLVMCreateTargetMachine(Handle, Str, Str, Str, c_int, c_int, c_int) -> Handle;
     LLVMDisposeTargetMachine(Handle);
     LLVMTargetMachineEmitToFile(Handle, Handle, Str, c_int, *mut Message) -> c_int;
+    LLVMRunPasses(Handle,Str,Handle,Handle) -> Handle;
+    LLVMCreatePassBuilderOptions() -> Handle;
+    LLVMDisposePassBuilderOptions(Handle);
+    LLVMPassBuilderOptionsSetLoopVectorization(Handle,c_int);
+    LLVMPassBuilderOptionsSetSLPVectorization(Handle,c_int);
+    LLVMPassBuilderOptionsSetLoopUnrolling(Handle,c_int);
+    LLVMGetErrorMessage(Handle) -> Message;
+    LLVMDisposeErrorMessage(Message);
     LLVMGetNamedFunction(Handle, Str) -> Handle;
     LLVMGetFirstParam(Handle) -> Handle;
     LLVMGetNextParam(Handle) -> Handle;
@@ -67,6 +76,17 @@ api! {
     LLVMSetSuccessor(Handle,c_uint,Handle);
     LLVMGetFirstInstruction(Handle) -> Handle;
     LLVMGetNextInstruction(Handle) -> Handle;
+    LLVMIsAInstruction(Handle) -> Handle;
+    LLVMIsAAllocaInst(Handle) -> Handle;
+    LLVMIsAInvokeInst(Handle) -> Handle;
+    LLVMIsALandingPadInst(Handle) -> Handle;
+    LLVMIsAResumeInst(Handle) -> Handle;
+    LLVMIsAIndirectBrInst(Handle) -> Handle;
+    LLVMIsACallBrInst(Handle) -> Handle;
+    LLVMGetFirstUse(Handle) -> Handle;
+    LLVMGetNextUse(Handle) -> Handle;
+    LLVMGetUser(Handle) -> Handle;
+    LLVMGetOperandUse(Handle,c_uint) -> Handle;
     LLVMIsABranchInst(Handle) -> Handle;
     LLVMIsAReturnInst(Handle) -> Handle;
     LLVMGetNumOperands(Handle) -> c_int;
@@ -93,10 +113,22 @@ api! {
     LLVMPositionBuilderAtEnd(Handle,Handle);
     LLVMPositionBuilderBefore(Handle,Handle);
     LLVMAppendBasicBlockInContext(Handle,Handle,Str) -> Handle;
+    LLVMInstructionClone(Handle) -> Handle;
+    LLVMInsertIntoBuilder(Handle,Handle);
+    LLVMGetPoison(Handle) -> Handle;
     LLVMInstructionEraseFromParent(Handle);
     LLVMBuildICmp(Handle,c_int,Handle,Handle,Str) -> Handle;
     LLVMConstInt(Handle,u64,c_int) -> Handle;
     LLVMBuildURem(Handle,Handle,Handle,Str) -> Handle;
+    LLVMBuildNot(Handle,Handle,Str) -> Handle;
+    LLVMBuildXor(Handle,Handle,Handle,Str) -> Handle;
+    LLVMBuildShl(Handle,Handle,Handle,Str) -> Handle;
+    LLVMBuildLShr(Handle,Handle,Handle,Str) -> Handle;
+    LLVMBuildUDiv(Handle,Handle,Handle,Str) -> Handle;
+    LLVMBuildZExt(Handle,Handle,Handle,Str) -> Handle;
+    LLVMBuildSExt(Handle,Handle,Handle,Str) -> Handle;
+    LLVMBuildTrunc(Handle,Handle,Handle,Str) -> Handle;
+    LLVMBuildSelect(Handle,Handle,Handle,Handle,Str) -> Handle;
     LLVMBuildSub(Handle,Handle,Handle,Str) -> Handle;
     LLVMBuildCondBr(Handle,Handle,Handle,Handle) -> Handle;
     LLVMBuildCall2(Handle,Handle,Handle,*mut Handle,c_uint,Str) -> Handle;
@@ -143,7 +175,17 @@ impl Api {
                     .into_owned()
                     .into());
             }
-            Self::load(handle)
+            let api = Self::load(handle)?;
+            // Match pare_tv. Distinct rustc locals can share a 1024-byte prefix.
+            static OPTIONS: std::sync::Once = std::sync::Once::new();
+            OPTIONS.call_once(|| {
+                let args = [
+                    c"pare-llvm".as_ptr(),
+                    c"--non-global-value-max-name-size=-1".as_ptr(),
+                ];
+                (api.LLVMParseCommandLineOptions)(2, args.as_ptr(), ptr::null());
+            });
+            Ok(api)
         }
     }
     unsafe fn check(&self, failed: c_int, message: Message) -> Result<()> {
@@ -220,7 +262,7 @@ impl Module<'_> {
         }
     }
 
-    pub fn compile(&self, path: &CStr, opt: i32) -> Result<()> {
+    fn native_machine(&self, opt: i32) -> Result<Handle> {
         let a = self.api;
         unsafe {
             (a.LLVMInitializeX86TargetInfo)();
@@ -235,18 +277,56 @@ impl Module<'_> {
             a.check(rc, msg)?;
             let cpu = (a.LLVMGetHostCPUName)();
             let features = (a.LLVMGetHostCPUFeatures)();
-            // Already optimized by rustc. Select the machine-code optimization
-            // level only, PIC, default code model, and LLVMObjectFile.
+            // Native CPU and features, PIC, default code model.
             let machine = (a.LLVMCreateTargetMachine)(target, triple, cpu, features, opt, 2, 0);
             (a.LLVMDisposeMessage)(cpu);
             (a.LLVMDisposeMessage)(features);
             if machine.is_null() {
                 return Err("cannot create native target machine".into());
             }
+            Ok(machine)
+        }
+    }
+
+    pub fn run_passes(&self, pipeline: &CStr) -> Result<()> {
+        let a = self.api;
+        unsafe {
+            let machine = self.native_machine(3)?;
+            let options = (a.LLVMCreatePassBuilderOptions)();
+            (a.LLVMPassBuilderOptionsSetLoopVectorization)(options, 1);
+            (a.LLVMPassBuilderOptionsSetSLPVectorization)(options, 1);
+            (a.LLVMPassBuilderOptionsSetLoopUnrolling)(options, 1);
+            let error = (a.LLVMRunPasses)(self.raw, pipeline.as_ptr(), machine, options);
+            (a.LLVMDisposePassBuilderOptions)(options);
+            (a.LLVMDisposeTargetMachine)(machine);
+            if !error.is_null() {
+                // LLVMGetErrorMessage consumes the LLVMErrorRef.
+                let msg = (a.LLVMGetErrorMessage)(error);
+                let text = CStr::from_ptr(msg).to_string_lossy().into_owned();
+                (a.LLVMDisposeErrorMessage)(msg);
+                return Err(format!("LLVMRunPasses: {text}").into());
+            }
+        }
+        self.verify()
+    }
+
+    pub fn compile(&self, path: &CStr, opt: i32) -> Result<()> {
+        let a = self.api;
+        unsafe {
+            let machine = self.native_machine(opt)?;
             let mut msg = ptr::null_mut();
             let rc = (a.LLVMTargetMachineEmitToFile)(machine, self.raw, path.as_ptr(), 1, &mut msg);
             (a.LLVMDisposeTargetMachine)(machine);
             a.check(rc, msg)
         }
     }
+}
+
+#[test]
+fn invalid_pass_returns_llvm_error() -> Result<()> {
+    let api = Api::open()?;
+    let module = api.parse(b"target triple = \"x86_64-unknown-linux-gnu\"\n")?;
+    let err = module.run_passes(c"pare-invalid-pass").unwrap_err();
+    assert!(err.to_string().contains("pare-invalid-pass"), "{err}");
+    module.verify()
 }

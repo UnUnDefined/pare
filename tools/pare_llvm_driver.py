@@ -136,7 +136,8 @@ def llvm(record, stage, *args):
         subprocess.run([BIN / "pare-llvm", stage + "-ll", *args], check=True,
                        capture_output=True)
     finally:
-        record[stage + "_ns"] = perf_counter_ns() - start
+        key = "bce_rewrite_ns" if stage == "bce" else stage + "_ns"
+        record[key] = perf_counter_ns() - start
 
 
 def failure(record, stage, exc, linker):
@@ -144,18 +145,122 @@ def failure(record, stage, exc, linker):
     if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
         detail = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr
     detail = detail.strip() or type(exc).__name__
-    record["fallback_reason"] = f"{stage}: {detail.splitlines()[0][:300]}"
+    key = "bce_fallback_reason" if stage.startswith("bce ") else "fallback_reason"
+    record[key] = f"{stage}: {detail.splitlines()[0][:300]}"
     if os.getenv("PARE_STRICT") == "1":
         raise RuntimeError(f"Pare failed for {record['member']} during {stage}: {detail}") from exc
     # rustc suppresses successful linker output. Its parent reports these
     # warnings after the link, from the same per-module record.
     if not linker:
-        warn(record)
+        warn(record, key)
 
 
-def warn(record):
-    print(f"warning: Pare kept original {record['member']} ({record['fallback_reason']})",
-          file=sys.stderr)
+def warn(record, key):
+    action = "skipped BCE for" if key == "bce_fallback_reason" else "kept original"
+    print(f"warning: Pare {action} {record['member']} ({record[key]})", file=sys.stderr)
+
+
+def bce_planner():
+    mode = os.getenv("PARE_BCE", "auto").lower()
+    if mode in ("0", "off", "false"):
+        return None
+    if mode not in ("auto", "1", "on", "true"):
+        raise ValueError("PARE_BCE must be auto, 1/on/true or 0/off/false")
+    try:
+        from pare_bce import discover_bce
+    except ImportError as exc:
+        if mode == "auto":
+            return None
+        raise RuntimeError(f"PARE_BCE={mode} requires pare_bce.discover_bce: {exc}") from exc
+    return discover_bce
+
+
+def rewrite_bce(ir, source, discover_bce, record, linker):
+    """Bind the proof to the exact CFG left by SIMD, preserving that IR on failure."""
+    record.update(bce_sites=[], bce_sites_count=0, bce_eliminated=0, bce_versioned_loops=0,
+                  bce_versioned_checks=0, bce_rewrite_ns=0, bce_fallback_reason=None)
+    start = perf_counter_ns()
+    try:
+        version = os.getenv("PARE_BCE_VERSION_LOOP", "1") != "0"
+        result = discover_bce(source, timeout_ms=int(os.getenv("PARE_BCE_TIMEOUT_MS", "250")),
+                              allow_version_loop=version)
+        sites = result["sites"]
+        if result["schema"] != "pare.bce.v1" or not isinstance(sites, list):
+            raise ValueError("invalid BCE plan")
+        loops = [s for s in sites if s["kind"] == "version_loop"]
+        eliminated = sum(s["kind"] == "eliminate" for s in sites)
+        if eliminated + len(loops) != len(sites) or (loops and not version):
+            raise ValueError("unexpected BCE site kind")
+        record.update(bce_sites=sites, bce_sites_count=len(sites), bce_eliminated=eliminated,
+                      bce_versioned_loops=len(loops),
+                      bce_versioned_checks=sum(len(s.get("eliminations", [])) for s in loops))
+        if not sites:
+            return source
+        sha = digest(source.read_bytes())
+        if result["input_sha256"] != sha:
+            raise ValueError("BCE input_sha256 mismatch")
+    except Exception as exc:
+        failure(record, "bce scan", exc, linker)
+        return source
+    finally:
+        record["bce_scan_ns"] = perf_counter_ns() - start
+
+    try:
+        plan = ir.with_suffix(".bce.plan.json")
+        save(plan, dict(schema="pare.bce.v1", input_sha256=sha, sites=sites))
+        output = ir.with_suffix(".pare-bce.ll")
+        previous = stamp(output) if output.is_file() else None
+        flags = ["--no-post-opt"] if os.getenv("PARE_BCE_POST_OPT") == "0" else []
+        llvm(record, "bce", source, "--plan", plan, "-o", output, "--verify", *flags)
+        if not output.is_file() or stamp(output) == previous:
+            raise ValueError("bce-ll did not produce fresh IR")
+        return output
+    except Exception as exc:
+        failure(record, "bce rewrite", exc, linker)
+        return source
+
+
+def cegis_candidates(ir, record, cache_dir):
+    """Cache certified whole-function maps. They are not static SIMD plan sites."""
+    start = perf_counter_ns()
+    record["cegis_sites"] = []
+    try:
+        from pare_cegis import synthesize
+
+        cache_dir = Path(cache_dir).expanduser()
+        rewritten = {s["function"] for s in record.get("sites", [])}
+        if not record.get("bce_fallback_reason"):
+            rewritten.update(s["function"] for s in record.get("bce_sites", []))
+        raw = ir.read_bytes()
+        text = raw.decode()
+        attempts = 0
+        for match in planner.DEF.finditer(text):
+            name = match[2]
+            if name in rewritten or not match[1].rstrip().endswith("void"):
+                continue
+            if not match[3].startswith("ptr ") or "i64 " not in match[3]:
+                continue
+            body = text[match.end():text.index("\n}", match.end())]
+            if not all(op in body for op in (" = phi ", " = load ", "store ")):
+                continue
+            # Let the lifter decide purity and the authenticated cache decide
+            # reuse. A cold proof can take seconds, so only try a second map
+            # after a quick rejection or a warm hit.
+            attempts += 1
+            try:
+                entry = synthesize(raw, symbol=name, cache_dir=cache_dir)
+                record["cegis_sites"].append(dict(
+                    function=name, symbol=entry["symbol"], loop_sha256=entry["loop_sha256"],
+                    abi_sig=entry["abi_sig"], bytes_sha256=entry["bytes_sha256"]))
+            except Exception as exc:
+                record.setdefault("cegis_diagnostics", []).append(dict(function=name, reason=str(exc)[:300]))
+            if attempts == 2 or perf_counter_ns() - start >= 250_000_000:
+                break
+    except Exception as exc:
+        record["cegis_diagnostics"] = [dict(reason=str(exc)[:300])]
+    finally:
+        record["cegis_ns"] = perf_counter_ns() - start
+    return record["cegis_sites"]
 
 
 def replacements(ctx, names, td):
@@ -167,8 +272,14 @@ def replacements(ctx, names, td):
     mode = os.getenv("PARE_PLANNER", "auto")
     if mode not in ("auto", "tv", "witness"):
         raise ValueError("PARE_PLANNER must be auto, tv or witness")
+    discover_bce = cegis_cache = None
     if explicit or roundtrip:
         mode = "explicit" if explicit else "roundtrip"
+    else:
+        discover_bce = bce_planner()
+        if os.getenv("PARE_CEGIS") == "1":
+            cache_root = Path(os.getenv("PARE_CACHE", "~/.cache/pare"))
+            cegis_cache = os.getenv("PARE_CEGIS_CACHE") or cache_root / "cegis"
     get_catalog = cache(lambda: planner.catalog(ctx["rustc"], ctx["flags"]))
     records = []
     objects = {}
@@ -218,8 +329,6 @@ def replacements(ctx, names, td):
                 else:
                     sites = discover(ir, mode, get_catalog, record)
                 record.update(sites=sites, sites_count=len(sites), scan_ns=perf_counter_ns() - begin)
-                if not sites and not roundtrip:
-                    continue
                 source = ir
                 if sites:
                     stage = "rewrite"
@@ -231,16 +340,26 @@ def replacements(ctx, names, td):
                         save(plan, data)
                     source = ir.with_suffix(".pare.ll")
                     llvm(record, stage, ir, "--plan", plan, "-o", source)
-                stage = "compile"
-                obj = td / member
-                llvm(record, stage, source, "--verify", "-o", obj)
-                record["object_sha256"] = digest(obj.read_bytes())
-                objects[member] = obj
             except Exception as exc:
                 failure(record, stage, exc, "linker" in ctx)
+                continue
             finally:
                 if stage == "scan":
                     record["scan_ns"] = perf_counter_ns() - begin
+
+            if discover_bce:
+                source = rewrite_bce(ir, source, discover_bce, record, "linker" in ctx)
+            if cegis_cache:
+                cegis_candidates(ir, record, cegis_cache)
+            if source == ir and not roundtrip:
+                continue
+            try:
+                obj = td / member
+                llvm(record, "compile", source, "--verify", "-o", obj)
+                record["object_sha256"] = digest(obj.read_bytes())
+                objects[member] = obj
+            except Exception as exc:
+                failure(record, "compile", exc, "linker" in ctx)
     finally:
         save(Path(ctx["report"]), dict(schema="pare.llvm.build.v1", modules=records))
     return objects, records
@@ -373,8 +492,9 @@ def run_rustc(rustc, args):
     compile_rustc(rustc, *args, "-C", f"link-arg={static}")
     if target and Path(ctx["report"]).is_file():
         for record in json.loads(Path(ctx["report"]).read_bytes())["modules"]:
-            if record["fallback_reason"]:
-                warn(record)
+            for key in ("bce_fallback_reason", "fallback_reason"):
+                if record.get(key):
+                    warn(record, key)
     lock = Path(str(out) + ".pare-lock.json")
     try:
         leaves = archive.audit(out, certs)

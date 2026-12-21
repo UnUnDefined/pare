@@ -66,6 +66,8 @@ mod builders {
     }
 }
 
+#[path = "llvm/bce.rs"]
+mod bce;
 #[path = "llvm/plan.rs"]
 mod plan;
 #[path = "llvm/rewrite.rs"]
@@ -76,18 +78,24 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn run() -> Result<()> {
     let mut argv = env::args().skip(1);
-    let mode = argv.next().ok_or("expected compile-ll or rewrite-ll")?;
+    let mode = argv
+        .next()
+        .ok_or("expected compile-ll, rewrite-ll or bce-ll")?;
     let input = PathBuf::from(argv.next().ok_or("missing input.ll")?);
     let mut output = None;
     let mut plan = None;
     let mut opt = 3;
+    let mut post_opt = None;
     while let Some(arg) = argv.next() {
         match arg.as_str() {
             "-o" if output.is_none() => {
                 output = Some(PathBuf::from(argv.next().ok_or("missing output")?))
             }
-            "--plan" if mode == "rewrite-ll" && plan.is_none() => {
+            "--plan" if matches!(mode.as_str(), "rewrite-ll" | "bce-ll") && plan.is_none() => {
                 plan = Some(argv.next().ok_or("missing plan")?)
+            }
+            "--post-opt" | "--no-post-opt" if mode == "bce-ll" && post_opt.is_none() => {
+                post_opt = Some(arg == "--post-opt");
             }
             "--verify" => (), // mandatory even when the flag is omitted
             "--cpu" if mode == "compile-ll" && argv.next().as_deref() == Some("native") => (),
@@ -109,6 +117,11 @@ fn run() -> Result<()> {
     let mut module = api.parse(&ir)?;
     let rewrite = match mode.as_str() {
         "compile-ll" => false,
+        "bce-ll" => {
+            let data = fs::read_to_string(plan.ok_or("missing --plan")?)?;
+            bce::apply(&mut module, &data, &ir, post_opt.unwrap_or(true))?;
+            true
+        }
         "rewrite-ll" => {
             let data = fs::read_to_string(plan.ok_or("missing --plan")?)?;
             let sites = plan::read(&data, &ir)?;
@@ -116,7 +129,7 @@ fn run() -> Result<()> {
             module.verify()?;
             true
         }
-        _ => return Err("expected compile-ll or rewrite-ll".into()),
+        _ => return Err("expected compile-ll, rewrite-ll or bce-ll".into()),
     };
     let tmp = output.with_file_name(format!(".pare-{}.tmp", std::process::id()));
     let path = CString::new(tmp.as_os_str().as_encoded_bytes())?;
