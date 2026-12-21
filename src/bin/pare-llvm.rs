@@ -35,6 +35,7 @@ mod builders {
         LLVMBuildMul(Handle,Handle,Handle,Str) -> Handle;
         LLVMBuildAnd(Handle,Handle,Handle,Str) -> Handle;
         LLVMBuildOr(Handle,Handle,Handle,Str) -> Handle;
+        LLVMIsASwitchInst(Handle) -> Handle;
     }
 
     impl Api {

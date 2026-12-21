@@ -184,7 +184,13 @@ unsafe fn successors(a: &Api, term: Handle) -> Vec<Handle> {
 
 // Require a cyclic region with the declared boundaries. Reject e.g. an early return,
 // an unwind out of the loop, or an edge back into the preheader.
-unsafe fn region(a: &Api, pre: Handle, head: Handle, exits: &[Handle]) -> Result<HashSet<Handle>> {
+unsafe fn region(
+    a: &Api,
+    x: &builders::Api,
+    pre: Handle,
+    head: Handle,
+    exits: &[Handle],
+) -> Result<HashSet<Handle>> {
     let mut seen = HashSet::new();
     let mut work = vec![head];
     let mut edges = HashMap::new();
@@ -193,7 +199,9 @@ unsafe fn region(a: &Api, pre: Handle, head: Handle, exits: &[Handle]) -> Result
             continue;
         }
         let term = (a.LLVMGetBasicBlockTerminator)(bb);
-        if bb == pre || (a.LLVMIsABranchInst)(term).is_null() {
+        if bb == pre
+            || ((a.LLVMIsABranchInst)(term).is_null() && (x.LLVMIsASwitchInst)(term).is_null())
+        {
             return Err("unexpected loop exit or non-branch in region".into());
         }
         let next = successors(a, term);
@@ -469,7 +477,7 @@ unsafe fn rewrite(
     }
     let mut exits = vec![exit];
     exits.extend(early);
-    let region = region(a, pre, header, &exits)?;
+    let region = region(a, extra, pre, header, &exits)?;
     let base = site
         .base_ptr
         .map(|s| emit.operand(s, abi_type("ptr")?))

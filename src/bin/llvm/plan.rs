@@ -322,9 +322,8 @@ fn site(mut obj: Object<'_>, legacy: bool) -> Result<Site<'_>> {
     if (uses("$result_ptr") || uses("$end_ptr")) && base_ptr.is_none() {
         return Err("pointer result needs base_ptr".into());
     }
-    if (output != "()") != (early.is_some() || uses("$result") || uses("$result_ptr"))
-        || post_add.is_some() && !uses("$result")
-    {
+    let needs_result = early.is_some() || uses("$result") || uses("$result_ptr");
+    if (output == "()" && needs_result) || (post_add.is_some() && !uses("$result")) {
         return Err("wrong result binding".into());
     }
     obj.remove("tv_proof").map(Json::object).transpose()?;
