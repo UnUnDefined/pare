@@ -833,6 +833,7 @@ class _SymMachineState:
         cond: Any,
         ymm_dirty: bool = False,
         flags: Optional[Dict[str, Any]] = None,
+        safety_ok: Any = None,
     ) -> None:
         self.bk = bk
         self.gprs = gprs
@@ -842,6 +843,7 @@ class _SymMachineState:
         self.cond = cond
         self.ymm_dirty = ymm_dirty
         self.flags = flags or {}
+        self.safety_ok = bk.bool_const(True) if safety_ok is None else safety_ok
 
     def clone(self, pc: int, cond: Any) -> "_SymMachineState":
         return _SymMachineState(
@@ -853,7 +855,15 @@ class _SymMachineState:
             cond,
             self.ymm_dirty,
             dict(self.flags),
+            self.safety_ok,
         )
+
+
+def _mem_access_bytes(insn: iced.Instruction) -> int:
+    sz = iced.MemorySizeInfo(insn.memory_size).size
+    if sz <= 0:
+        raise RuntimeError(f"unknown memory access width ({insn.memory_size}) at {insn}")
+    return sz
 
 
 def _sym_exec_kernel(
@@ -861,8 +871,8 @@ def _sym_exec_kernel(
     kernel: SynthesizedKernel,
     *,
     length: int,
-    dst_base: int = 0x200000,
-    src_base: int = 0x100000,
+    dst_base: int = 0x200003,
+    src_base: int = 0x100001,
     code_base: int = 0x400000,
 ) -> Tuple[str, dict]:
     """Symbolically execute ``kernel.code_bytes`` from entry to every ``ret`` and verify all properties."""
@@ -873,20 +883,22 @@ def _sym_exec_kernel(
     spec = kernel.spec
     kind = spec.kind
 
-    # Initial concrete/symbolic registers and memory
+    # Initial concrete/symbolic registers and memory:
+    # ALL non-argument caller-saved GPRs and callee-saved GPRs start as fresh
+    # symbolic 64-bit bitvectors (C1: never assume caller-saved scratch == 0!).
     init_gprs = {
-        "rax": bk.bv_const(0, 64),
-        "rcx": bk.bv_const(0, 64),
-        "rdx": bk.bv_const(0, 64),
+        "rax": bk.bv_var("init_rax", 64),
+        "rcx": bk.bv_var("init_rcx", 64),
+        "rdx": bk.bv_var("init_rdx", 64),
         "rbx": bk.bv_var("init_rbx", 64),
         "rsp": bk.bv_const(0x700000, 64),
         "rbp": bk.bv_var("init_rbp", 64),
-        "rsi": bk.bv_const(0, 64),
-        "rdi": bk.bv_const(0, 64),
-        "r8": bk.bv_const(0, 64),
-        "r9": bk.bv_const(0, 64),
-        "r10": bk.bv_const(0, 64),
-        "r11": bk.bv_const(0, 64),
+        "rsi": bk.bv_var("init_rsi", 64),
+        "rdi": bk.bv_var("init_rdi", 64),
+        "r8": bk.bv_var("init_r8", 64),
+        "r9": bk.bv_var("init_r9", 64),
+        "r10": bk.bv_var("init_r10", 64),
+        "r11": bk.bv_var("init_r11", 64),
         "r12": bk.bv_var("init_r12", 64),
         "r13": bk.bv_var("init_r13", 64),
         "r14": bk.bv_var("init_r14", 64),
@@ -914,7 +926,8 @@ def _sym_exec_kernel(
         init_gprs["rdi"] = bk.bv_const(src_base, 64)
         init_gprs["rsi"] = bk.bv_const(length, 64)
         if param_b is not None:
-            init_gprs["rdx"] = bk.zext(param_b, 56)
+            # SysV ABI: upper 56 bits of an i8 parameter register are unspecified!
+            init_gprs["rdx"] = bk.concat([bk.bv_var("init_rdx_hi", 56), param_b])
         for i in range(length):
             mem[src_base + i] = sym_src[i]
             allowed_reads.add(src_base + i)
@@ -930,7 +943,8 @@ def _sym_exec_kernel(
         init_gprs["rsi"] = bk.bv_const(src_base, 64)
         init_gprs["rdx"] = bk.bv_const(length, 64)
         if param_b is not None:
-            init_gprs["rcx"] = bk.zext(param_b, 56)
+            # SysV ABI: upper 56 bits of an i8 parameter register are unspecified!
+            init_gprs["rcx"] = bk.concat([bk.bv_var("init_rcx_hi", 56), param_b])
         # Initialize union of dst and src ranges properly (handles overlap & in-place!)
         for i in range(length):
             mem[dst_base + i] = sym_dst_init[i]
@@ -950,7 +964,11 @@ def _sym_exec_kernel(
         and abs(dst_base - src_base) < length
     )
     ref_defs: List[Any] = []
-    ymms = {f"ymm{k}": [bk.bv_const(0, 8) for _ in range(32)] for k in range(16)}
+    # C1: ALL 16 YMM registers start as fresh symbolic bitvectors (NOT constant 0!).
+    ymms = {
+        f"ymm{k}": [bk.bv_var(f"init_ymm{k}_{j}", 8) for j in range(32)]
+        for k in range(16)
+    }
 
     start_state = _SymMachineState(bk, dict(init_gprs), ymms, mem, code_base, bk.bool_const(True))
     worklist: List[_SymMachineState] = [start_state]
@@ -975,43 +993,77 @@ def _sym_exec_kernel(
         elif width == 8:
             st.gprs[name] = bk.concat([bk.extract(63, 8, st.gprs[name]), val])
 
-    def calc_ea(st: _SymMachineState, insn: iced.Instruction) -> int:
-        # Must resolve to concrete address (or RIP-relative)
-        addr = 0
+    def calc_ea(st: _SymMachineState, insn: iced.Instruction) -> Optional[int]:
+        # Must resolve to concrete 64-bit address, or None when index is symbolic (for rodata LUT reads).
         if insn.memory_base == iced.Register.RIP:
             # In iced-x86, memory_displacement for RIP-relative operands is already the target IP (when decoded at ip=0)
             return (code_base + insn.memory_displacement) & ((1 << 64) - 1)
+        addr = 0
         if insn.memory_base != iced.Register.NONE:
             bv = read_reg(st, insn.memory_base)
             c = _const_int(bv)
             if c is None:
-                raise RuntimeError(f"symbolic base address at {insn}")
+                raise AssertionError(f"PAGE-SAFETY VIOLATION: symbolic base address at {insn}")
             addr += c
         if insn.memory_index != iced.Register.NONE:
             iv = read_reg(st, insn.memory_index)
             c = _const_int(iv)
             if c is None:
-                # Special case: symbolic LUT lookup into embedded rodata table [r9 + rcx]!
-                return -1
+                return None
             addr += c * insn.memory_index_scale
         disp = insn.memory_displacement
         if disp >= (1 << 63):
             disp -= 1 << 64
         return (addr + disp) & ((1 << 64) - 1)
 
-    def read_mem_byte_symbolic_idx(st: _SymMachineState, insn: iced.Instruction) -> Any:
-        # Handle byte ptr [base_concrete + idx_symbolic] where base points into embedded 256B rodata LUT!
+    def read_mem_bytes_symbolic_idx(
+        st: _SymMachineState, insn: iced.Instruction, nbytes: int
+    ) -> List[Any]:
+        # C2 + C3: Model [base_concrete + index_symbolic * scale + disp] reading nbytes
+        # from an embedded 256B rodata LUT, enforcing 0 <= effective_offset <= 256 - nbytes!
+        if insn.memory_base == iced.Register.NONE:
+            raise AssertionError(f"PAGE-SAFETY VIOLATION: symbolic index without concrete base at {insn}")
         base_c = _const_int(read_reg(st, insn.memory_base))
         if base_c is None:
-            raise RuntimeError(f"non-concrete LUT base at {insn}")
-        idx_bv = read_reg(st, insn.memory_index)
+            raise AssertionError(f"PAGE-SAFETY VIOLATION: non-concrete LUT base at {insn}")
         # Verify base_c..base_c+255 is inside rodata
         if not (ro_lo <= base_c and base_c + 256 <= ro_hi):
             raise AssertionError(f"PAGE-SAFETY VIOLATION: symbolic index outside 256B rodata at {insn}")
-        # Require idx_bv < 256 (guaranteed when zero-extended from byte load!)
-        idx8 = bk.extract(7, 0, idx_bv)
+        if nbytes <= 0 or nbytes > 256:
+            raise AssertionError(f"PAGE-SAFETY VIOLATION: invalid LUT read width {nbytes} at {insn}")
+
+        idx_bv = read_reg(st, insn.memory_index)
+        idx_w = bk.bv_width(idx_bv)
+        if idx_w < 64:
+            idx_bv = bk.zext(idx_bv, 64 - idx_w)
+
+        scale = insn.memory_index_scale
+        if scale == 1:
+            scaled = idx_bv
+        elif scale == 2:
+            scaled = bk.shl(idx_bv, bk.bv_const(1, 64))
+        elif scale == 4:
+            scaled = bk.shl(idx_bv, bk.bv_const(2, 64))
+        elif scale == 8:
+            scaled = bk.shl(idx_bv, bk.bv_const(3, 64))
+        else:
+            raise RuntimeError(f"unexpected index scale {scale} at {insn}")
+
+        disp64 = insn.memory_displacement & ((1 << 64) - 1)
+        eff_off = bk.add(scaled, bk.bv_const(disp64, 64))
+
+        # Strictly require 0 <= eff_off <= 256 - nbytes (and no 64-bit scaling overflow).
+        in_bounds = bk.ule(eff_off, bk.bv_const(256 - nbytes, 64))
+        if scale > 1:
+            in_bounds = bk.band(in_bounds, bk.ult(idx_bv, bk.bv_const((1 << 64) // scale, 64)))
+        st.safety_ok = bk.band(st.safety_ok, in_bounds)
+
         tbl = [kernel.code_bytes[base_c - code_base + i] for i in range(256)]
-        return _bv_lut256(bk, tbl, idx8)
+        out = []
+        for k in range(nbytes):
+            off_k = eff_off if k == 0 else bk.add(eff_off, bk.bv_const(k, 64))
+            out.append(_bv_lut256(bk, tbl, bk.extract(7, 0, off_k)))
+        return out
 
     def read_mem_bytes(st: _SymMachineState, addr: int, nbytes: int, insn: iced.Instruction) -> List[Any]:
         out = []
@@ -1022,6 +1074,20 @@ def _sym_exec_kernel(
             out.append(st.mem[a])
         return out
 
+    def read_mem_scalar(st: _SymMachineState, insn: iced.Instruction) -> Any:
+        # C3: Use actual operand memory access width (1, 2, 4, 8) for both value and bounds!
+        nbytes = _mem_access_bytes(insn)
+        if nbytes not in (1, 2, 4, 8):
+            raise RuntimeError(f"unsupported scalar memory read width {nbytes} at {insn}")
+        ea = calc_ea(st, insn)
+        if ea is None:
+            raw_bytes = read_mem_bytes_symbolic_idx(st, insn, nbytes)
+        else:
+            raw_bytes = read_mem_bytes(st, ea, nbytes, insn)
+        if nbytes == 1:
+            return raw_bytes[0]
+        return bk.concat([raw_bytes[nbytes - 1 - k] for k in range(nbytes)])
+
     def write_mem_bytes(st: _SymMachineState, addr: int, vals: Sequence[Any], insn: iced.Instruction) -> None:
         for k, v in enumerate(vals):
             a = addr + k
@@ -1029,7 +1095,26 @@ def _sym_exec_kernel(
                 raise AssertionError(f"PAGE-SAFETY VIOLATION: out-of-bounds write at {a:#x} in {insn}")
             st.mem[a] = v
 
-    def get_ymm_op(st: _SymMachineState, insn: iced.Instruction, op_idx: int) -> List[Any]:
+    def write_mem_scalar(st: _SymMachineState, insn: iced.Instruction, val: Any) -> None:
+        # C3: Use actual operand memory access width (1, 2, 4, 8) for both value and bounds!
+        nbytes = _mem_access_bytes(insn)
+        if nbytes not in (1, 2, 4, 8):
+            raise RuntimeError(f"unsupported scalar memory store width {nbytes} at {insn}")
+        if bk.bv_width(val) != nbytes * 8:
+            raise RuntimeError(f"store width mismatch ({bk.bv_width(val)} != {nbytes * 8}) at {insn}")
+        ea = calc_ea(st, insn)
+        if ea is None:
+            raise AssertionError(f"PAGE-SAFETY VIOLATION: symbolic store address at {insn}")
+        raw_bytes = [bk.extract(8 * k + 7, 8 * k, val) for k in range(nbytes)]
+        write_mem_bytes(st, ea, raw_bytes, insn)
+
+    def get_ymm_op(
+        st: _SymMachineState,
+        insn: iced.Instruction,
+        op_idx: int,
+        *,
+        require_aligned: bool = False,
+    ) -> List[Any]:
         ok = insn.op_kind(op_idx)
         if ok == iced.OpKind.REGISTER:
             name, width, _ = _REG_MAP[insn.op_register(op_idx)]
@@ -1037,7 +1122,13 @@ def _sym_exec_kernel(
             return list(lanes[:16]) if width == 128 else list(lanes)
         if ok == iced.OpKind.MEMORY:
             ea = calc_ea(st, insn)
-            sz = 32 if insn.memory_size in (iced.MemorySize.PACKED256_UINT8, iced.MemorySize.UINT256, iced.MemorySize.PACKED256_UINT64, iced.MemorySize.PACKED256_UINT32, iced.MemorySize.PACKED256_UINT16) else 32
+            if ea is None:
+                raise AssertionError(f"PAGE-SAFETY VIOLATION: symbolic vector load address at {insn}")
+            sz = _mem_access_bytes(insn)
+            if require_aligned and (ea % sz) != 0:
+                raise AssertionError(
+                    f"ALIGNMENT VIOLATION: unaligned {sz}-byte aligned load at {ea:#x} in {insn}"
+                )
             return read_mem_bytes(st, ea, sz, insn)
         raise RuntimeError(f"unsupported ymm operand kind {ok} in {insn}")
 
@@ -1084,7 +1175,14 @@ def _sym_exec_kernel(
             elif mn == iced.Mnemonic.XOR:
                 a = read_reg(st, insn.op0_register)
                 b = read_reg(st, insn.op1_register)
-                r = bk.bvxor(a, b)
+                if (
+                    insn.op0_kind == iced.OpKind.REGISTER
+                    and insn.op1_kind == iced.OpKind.REGISTER
+                    and insn.op0_register == insn.op1_register
+                ):
+                    r = bk.bv_const(0, bk.bv_width(a))
+                else:
+                    r = bk.bvxor(a, b)
                 write_reg(st, insn.op0_register, r)
                 st.flags["zf"] = bk.eq(r, bk.bv_const(0, bk.bv_width(r)))
                 st.flags["cf"] = bk.bool_const(False)
@@ -1104,9 +1202,18 @@ def _sym_exec_kernel(
                     b = read_reg(st, insn.op1_register)
                 else:
                     b = bk.bv_const(insn.immediate(1), bk.bv_width(a))
-                r = bk.sub(a, b)
+                if (
+                    insn.op0_kind == iced.OpKind.REGISTER
+                    and insn.op1_kind == iced.OpKind.REGISTER
+                    and insn.op0_register == insn.op1_register
+                ):
+                    r = bk.bv_const(0, bk.bv_width(a))
+                    st.flags["zf"] = bk.bool_const(True)
+                    st.flags["cf"] = bk.bool_const(False)
+                else:
+                    r = bk.sub(a, b)
+                    set_cmp_flags(st, a, b)
                 write_reg(st, insn.op0_register, r)
-                set_cmp_flags(st, a, b)
             elif mn == iced.Mnemonic.INC:
                 a = read_reg(st, insn.op0_register)
                 r = bk.add(a, bk.bv_const(1, bk.bv_width(a)))
@@ -1134,37 +1241,45 @@ def _sym_exec_kernel(
                     if insn.op1_kind == iced.OpKind.REGISTER:
                         write_reg(st, insn.op0_register, read_reg(st, insn.op1_register))
                     elif insn.op1_kind == iced.OpKind.MEMORY:
-                        ea = calc_ea(st, insn)
-                        if ea == -1:
-                            bval = read_mem_byte_symbolic_idx(st, insn)
-                        else:
-                            bval = read_mem_bytes(st, ea, 1, insn)[0]
-                        write_reg(st, insn.op0_register, bval)
+                        val = read_mem_scalar(st, insn)
+                        dst_w = _REG_MAP[insn.op0_register][1]
+                        if bk.bv_width(val) != dst_w:
+                            raise RuntimeError(f"MOV width mismatch ({bk.bv_width(val)} != {dst_w}) at {insn}")
+                        write_reg(st, insn.op0_register, val)
                     else:
                         w = _REG_MAP[insn.op0_register][1]
                         write_reg(st, insn.op0_register, bk.bv_const(insn.immediate(1), w))
                 elif insn.op0_kind == iced.OpKind.MEMORY:
-                    ea = calc_ea(st, insn)
-                    val = read_reg(st, insn.op1_register)
-                    write_mem_bytes(st, ea, [val], insn)
+                    if insn.op1_kind == iced.OpKind.REGISTER:
+                        val = read_reg(st, insn.op1_register)
+                    else:
+                        nbytes = _mem_access_bytes(insn)
+                        val = bk.bv_const(insn.immediate(1), nbytes * 8)
+                    write_mem_scalar(st, insn, val)
             elif mn == iced.Mnemonic.MOVZX:
                 dst_w = _REG_MAP[insn.op0_register][1]
                 if insn.op1_kind == iced.OpKind.MEMORY:
-                    ea = calc_ea(st, insn)
-                    bval = read_mem_byte_symbolic_idx(st, insn) if ea == -1 else read_mem_bytes(st, ea, 1, insn)[0]
+                    src_val = read_mem_scalar(st, insn)
                 else:
-                    bval = read_reg(st, insn.op1_register)
-                write_reg(st, insn.op0_register, bk.zext(bval, dst_w - bk.bv_width(bval)))
+                    src_val = read_reg(st, insn.op1_register)
+                src_w = bk.bv_width(src_val)
+                if src_w >= dst_w:
+                    raise RuntimeError(f"MOVZX width mismatch ({src_w} -> {dst_w}) at {insn}")
+                write_reg(st, insn.op0_register, bk.zext(src_val, dst_w - src_w))
             elif mn == iced.Mnemonic.LEA:
                 ea = calc_ea(st, insn)
-                write_reg(st, insn.op0_register, bk.bv_const(ea, 64))
+                if ea is None:
+                    raise AssertionError(f"PAGE-SAFETY VIOLATION: symbolic LEA operand at {insn}")
+                dst_w = _REG_MAP[insn.op0_register][1]
+                write_reg(st, insn.op0_register, bk.bv_const(ea, dst_w))
             elif mn == iced.Mnemonic.CMP:
                 if insn.op0_kind == iced.OpKind.MEMORY:
-                    ea = calc_ea(st, insn)
-                    a = read_mem_byte_symbolic_idx(st, insn) if ea == -1 else read_mem_bytes(st, ea, 1, insn)[0]
+                    a = read_mem_scalar(st, insn)
                 else:
                     a = read_reg(st, insn.op0_register)
-                if insn.op1_kind == iced.OpKind.REGISTER:
+                if insn.op1_kind == iced.OpKind.MEMORY:
+                    b = read_mem_scalar(st, insn)
+                elif insn.op1_kind == iced.OpKind.REGISTER:
                     b = read_reg(st, insn.op1_register)
                 else:
                     b = bk.bv_const(insn.immediate(1), bk.bv_width(a))
@@ -1218,12 +1333,19 @@ def _sym_exec_kernel(
                 continue
             # --- AVX2 / GFNI Vector Instructions ---
             elif mn in (iced.Mnemonic.VMOVDQU, iced.Mnemonic.VMOVDQA):
+                req_align = (mn == iced.Mnemonic.VMOVDQA)
                 if insn.op0_kind == iced.OpKind.REGISTER:
-                    lanes = get_ymm_op(st, insn, 1)
+                    lanes = get_ymm_op(st, insn, 1, require_aligned=req_align)
                     set_ymm(st, insn.op0_register, lanes)
                 else:
                     ea = calc_ea(st, insn)
+                    if ea is None:
+                        raise AssertionError(f"PAGE-SAFETY VIOLATION: symbolic vector store address at {insn}")
                     lanes = get_ymm_op(st, insn, 1)
+                    if req_align and (ea % len(lanes)) != 0:
+                        raise AssertionError(
+                            f"ALIGNMENT VIOLATION: unaligned {len(lanes)}-byte aligned store at {ea:#x} in {insn}"
+                        )
                     write_mem_bytes(st, ea, lanes, insn)
             elif mn == iced.Mnemonic.VMOVD:
                 if _REG_MAP[insn.op0_register][0].startswith("ymm"):
@@ -1245,7 +1367,14 @@ def _sym_exec_kernel(
             elif mn == iced.Mnemonic.VPCMPEQB:
                 a = get_ymm_op(st, insn, 1)
                 b = get_ymm_op(st, insn, 2)
-                res = [bk.ite(bk.eq(x, y), bk.bv_const(0xFF, 8), bk.bv_const(0, 8)) for x, y in zip(a, b)]
+                if (
+                    insn.op1_kind == iced.OpKind.REGISTER
+                    and insn.op2_kind == iced.OpKind.REGISTER
+                    and insn.op1_register == insn.op2_register
+                ):
+                    res = [bk.bv_const(0xFF, 8) for _ in range(len(a))]
+                else:
+                    res = [bk.ite(bk.eq(x, y), bk.bv_const(0xFF, 8), bk.bv_const(0, 8)) for x, y in zip(a, b)]
                 set_ymm(st, insn.op0_register, res)
             elif mn == iced.Mnemonic.VPCMPGTB:
                 a = get_ymm_op(st, insn, 1)
@@ -1257,7 +1386,15 @@ def _sym_exec_kernel(
                 set_ymm(st, insn.op0_register, [bk.add(x, y) for x, y in zip(a, b)])
             elif mn == iced.Mnemonic.VPSUBB:
                 a, b = get_ymm_op(st, insn, 1), get_ymm_op(st, insn, 2)
-                set_ymm(st, insn.op0_register, [bk.sub(x, y) for x, y in zip(a, b)])
+                if (
+                    insn.op1_kind == iced.OpKind.REGISTER
+                    and insn.op2_kind == iced.OpKind.REGISTER
+                    and insn.op1_register == insn.op2_register
+                ):
+                    res = [bk.bv_const(0, 8) for _ in range(len(a))]
+                else:
+                    res = [bk.sub(x, y) for x, y in zip(a, b)]
+                set_ymm(st, insn.op0_register, res)
             elif mn == iced.Mnemonic.VPSUBUSB:
                 a, b = get_ymm_op(st, insn, 1), get_ymm_op(st, insn, 2)
                 set_ymm(st, insn.op0_register, [bk.ite(bk.ult(x, y), bk.bv_const(0, 8), bk.sub(x, y)) for x, y in zip(a, b)])
@@ -1278,7 +1415,15 @@ def _sym_exec_kernel(
                 set_ymm(st, insn.op0_register, [bk.bvor(x, y) for x, y in zip(a, b)])
             elif mn == iced.Mnemonic.VPXOR:
                 a, b = get_ymm_op(st, insn, 1), get_ymm_op(st, insn, 2)
-                set_ymm(st, insn.op0_register, [bk.bvxor(x, y) for x, y in zip(a, b)])
+                if (
+                    insn.op1_kind == iced.OpKind.REGISTER
+                    and insn.op2_kind == iced.OpKind.REGISTER
+                    and insn.op1_register == insn.op2_register
+                ):
+                    res = [bk.bv_const(0, 8) for _ in range(len(a))]
+                else:
+                    res = [bk.bvxor(x, y) for x, y in zip(a, b)]
+                set_ymm(st, insn.op0_register, res)
             elif mn in (iced.Mnemonic.VPSRLW, iced.Mnemonic.VPSLLW):
                 a = get_ymm_op(st, insn, 1)
                 sh = bk.bv_const(insn.immediate(2), 16)
@@ -1501,8 +1646,10 @@ def _sym_exec_kernel(
         defs_conj = bk.band(defs_conj, d)
 
     # Assert on EVERY finished path independently (avoids cross-path SAT blowup while remaining 100% exact!)
+    if not finished:
+        return "unknown", {"paths": 0, "steps": steps, "length": length, "error": "no terminating paths"}
     for st in finished:
-        path_ok = bk.bool_const(True)
+        path_ok = st.safety_ok
         for rname in _CALLEE_SAVED:
             path_ok = bk.band(path_ok, bk.eq(st.gprs[rname], init_gprs[rname]))
         if kind == "all_match":
@@ -1528,14 +1675,15 @@ def verify_kernel_dual_smt(
     """Prove full machine-code equivalence, page-safety, aliasing-safety & ABI on Bitwuzla + Z3."""
     t0 = time.perf_counter()
     cases: List[Tuple[str, int, int, int]] = []
+    # C4: Use unaligned base addresses (0x200003, 0x100001) so aligned-only loads/stores (VMOVDQA) fault!
     for n in lengths:
-        cases.append((f"disjoint_n{n}", n, 0x200000, 0x100000))
+        cases.append((f"disjoint_n{n}", n, 0x200003, 0x100001))
     if check_aliasing and kernel.spec.kind in ("scan_and_copy", "lane_map"):
-        # Explicit adversarial aliasing configurations!
+        # Explicit adversarial aliasing configurations at unaligned bases!
         for n in (32, 33):
-            cases.append((f"inplace_n{n}", n, 0x100000, 0x100000))
-            cases.append((f"fwd_overlap_n{n}", n, 0x100001, 0x100000))
-            cases.append((f"bwd_overlap_n{n}", n, 0x100000, 0x100001))
+            cases.append((f"inplace_n{n}", n, 0x100001, 0x100001))
+            cases.append((f"fwd_overlap_n{n}", n, 0x100002, 0x100001))
+            cases.append((f"bwd_overlap_n{n}", n, 0x100001, 0x100002))
 
     bz_worst = "unsat"
     z3_worst = "unsat"

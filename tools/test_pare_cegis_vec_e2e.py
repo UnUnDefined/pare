@@ -13,6 +13,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pare_cargo_wrap import ROOT, build_wrapper
+from pare_x86_cegis_vec import cegis_synth, proof, smt_verify
 from pare_x86_cegis_vec.ir_rewrite import rewrite
 from unittest.mock import patch
 
@@ -407,6 +408,81 @@ class Live(unittest.TestCase):
             with patch.dict(os.environ, PARE_CACHE=str(self.cache)):
                 _, sites, _, _ = rewrite(head + changed + "\n}" + rest)
             self.assertNotIn("scan", [x["function"] for x in sites])
+
+    def test_hardened_machine_gate_rejects_c1_to_c4_mutants(self):
+        from dataclasses import replace
+
+        def mutate(k, old, new, tag):
+            self.assertIn(old, k.asm_source)
+            asm = k.asm_source.replace(old, new, 1)
+            sym = re.search(r"__pare_code_end_(\S+):", k.asm_source).group(1)
+            code, offsets = cegis_synth._assemble_kernel(sym, asm)
+            return replace(
+                k,
+                asm_source=asm,
+                code_bytes=code,
+                code_end=offsets["__pare_code_end_" + sym],
+                code_sha256=sha256(code).hexdigest(),
+                text_offset_map=offsets,
+                symbol="__pare_cv_e2e_mutant_" + tag,
+            )
+
+        with patch.dict(os.environ, PARE_CACHE=str(self.root / "c1_c4_mut_cache")):
+            k_count = proof.build(
+                proof.encode(self.leaves[self.sites["count"]["symbol"]]["cegis_vec"]["spec"]),
+                tuple(self.leaves[self.sites["count"]["symbol"]]["cegis_vec"]["features"]),
+            )
+            k_copy = proof.build(
+                proof.encode(self.leaves[self.sites["copy"]["symbol"]]["cegis_vec"]["spec"]),
+                tuple(self.leaves[self.sites["copy"]["symbol"]]["cegis_vec"]["features"]),
+            )
+            k_lookup = proof.build(
+                proof.encode(self.leaves[self.sites["lookup"]["symbol"]]["cegis_vec"]["spec"]),
+                tuple(self.leaves[self.sites["lookup"]["symbol"]]["cegis_vec"]["features"]),
+            )
+            zero_line = next(
+                ln for ln in k_lookup.asm_source.splitlines()
+                if re.fullmatch(r"\s*vpxor (ymm\d+), \1, \1", ln)
+            )
+            mutants = [
+                mutate(k_count, "    xor eax, eax\n", "", "c1_gpr"),
+                mutate(k_lookup, zero_line + "\n", "", "c1_ymm"),
+                mutate(k_copy, "    cmp byte ptr [r9 + rcx], 0\n", "    cmp byte ptr [r9 + rcx*2], 0\n", "c2_scale"),
+                mutate(
+                    k_copy,
+                    "    movzx ecx, byte ptr [rsi + rax]\n",
+                    "    movzx ecx, word ptr [rsi + rax]\n    movzx ecx, cl\n",
+                    "c3_width",
+                ),
+                mutate(k_lookup, "vmovdqu ymm0, [rdi + rax]", "vmovdqa ymm0, [rdi + rax]", "c4_align"),
+            ]
+            for mut in mutants:
+                res = smt_verify.verify_kernel_dual_smt(mut, lengths=(32,), check_aliasing=False)
+                self.assertFalse(res.verified, mut.symbol)
+                self.assertEqual(res.bitwuzla_status, "sat", mut.symbol)
+                self.assertEqual(res.z3_status, "sat", mut.symbol)
+                with self.assertRaises(ValueError):
+                    proof.certify(mut)
+            self.assertEqual(list((self.root / "c1_c4_mut_cache").rglob("*.json")), [])
+
+    def test_c5_worker_crash_isolation_fails_closed_without_caching(self):
+        k_scan = proof.build(
+            proof.encode(self.leaves[self.sites["scan"]["symbol"]]["cegis_vec"]["spec"]),
+            tuple(self.leaves[self.sites["scan"]["symbol"]]["cegis_vec"]["features"]),
+        )
+        crash_cache = self.root / "c5_crash_cache"
+        crash_script = (
+            "import os, resource, signal, sys; "
+            "resource.setrlimit(resource.RLIMIT_CORE, (0, 0)); "
+            "sys.stdin.buffer.read(); "
+            f"print({k_scan.code_sha256!r}, flush=True); "
+            "os.kill(os.getpid(), signal.SIGSEGV)"
+        )
+        with patch.dict(os.environ, PARE_CACHE=str(crash_cache)):
+            with patch.object(proof, "_machine_worker_cmd", return_value=[sys.executable, "-B", "-c", crash_script]):
+                with self.assertRaises(ValueError):
+                    proof.certify(k_scan)
+        self.assertEqual(list(crash_cache.rglob("*.json")), [])
 
 
 SMALL = r"""
