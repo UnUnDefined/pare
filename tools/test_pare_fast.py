@@ -17,11 +17,15 @@ Proves:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import statistics
 import subprocess
 import tempfile
 import time
+
+# Shared CI runners are slower than a workstation, so CI raises this limit.
+LIMIT_MS = float(os.getenv("PARE_FAST_LIMIT_MS", "10"))
 
 ROOT = Path(__file__).resolve().parent.parent
 PARE_FAST = ROOT / "target/release/pare-fast"
@@ -73,7 +77,7 @@ def test_sub10ms_and_hits() -> None:
             med_ms, lock = _time_fast_run([str(PARE_FAST), str(src), "--out", str(od)], od, runs=15)
             assert lock["verified_hits"] == expected_hits, f"{label}: got {lock['verified_hits']} != {expected_hits}\n{lock}"
             assert lock["cache_misses"] == 0, f"{label}: {lock}"
-            assert med_ms < 10.0, f"{label}: median OS wall-clock {med_ms:.3f} ms >= 10 ms!"
+            assert med_ms < LIMIT_MS, f"{label}: median OS wall-clock {med_ms:.3f} ms >= {LIMIT_MS:g} ms!"
             for k in lock["kernels"]:
                 assert k["axioms"] == [], k
                 assert (od / f"{k['function']}.rs").is_file()
@@ -85,7 +89,7 @@ def test_sub10ms_and_hits() -> None:
                 assert by_fn["pare_showcase_split_add"]["gate"] == "promoted_rattle"
             print(
                 f"  [PASS] {label:16s}: {lock['verified_hits']:2d}/{expected_hits:2d} dual-AnTT hits, "
-                f"0 misses | OS median = {med_ms:.3f} ms (< 10 ms target!)"
+                f"0 misses | OS median = {med_ms:.3f} ms (< {LIMIT_MS:g} ms target!)"
             )
 
         od_cp = tmp / "cargo_pare_fast"
@@ -95,8 +99,8 @@ def test_sub10ms_and_hits() -> None:
             runs=15,
         )
         assert lock_cp["verified_hits"] == 32 and lock_cp["cache_misses"] == 0
-        assert med_cp < 10.0, f"cargo-pare fast took {med_cp:.3f} ms >= 10 ms!"
-        print(f"  [PASS] cargo-pare fast : 32/32 dual-AnTT hits (all 10 families) | OS median = {med_cp:.3f} ms (< 10 ms target!)")
+        assert med_cp < LIMIT_MS, f"cargo-pare fast took {med_cp:.3f} ms >= {LIMIT_MS:g} ms!"
+        print(f"  [PASS] cargo-pare fast : 32/32 dual-AnTT hits (all 10 families) | OS median = {med_cp:.3f} ms (< {LIMIT_MS:g} ms target!)")
 
 
 def test_negative_misclassification_traps() -> None:

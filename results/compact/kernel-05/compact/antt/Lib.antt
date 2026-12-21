@@ -1,4 +1,0 @@
-pub mod assembly
-pub mod Word
-pub mod Proof
-pub mod Bridge

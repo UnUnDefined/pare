@@ -58,15 +58,9 @@ fn configuration_with(get: impl Fn(&str) -> Option<OsString>) -> (bool, bool) {
     settings(
         get("PARE_ENABLE").as_deref(),
         get("PARE_MODE").as_deref(),
-        [
-            "PARE_AUTO",
-            "PARE_MATHSYNTH",
-            "PARE_CODEC_OPT",
-            "PARE_BITPACK",
-            "PARE_PIXEL_MATH",
-        ]
-        .iter()
-        .any(|key| get(key).as_deref() == Some("1".as_ref())),
+        ["PARE_AUTO", "PARE_MATHSYNTH", "PARE_CODEC_OPT"]
+            .iter()
+            .any(|key| get(key).as_deref() == Some("1".as_ref())),
     )
 }
 

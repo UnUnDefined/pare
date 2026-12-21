@@ -16,7 +16,7 @@ AVX2 lacks saturating arithmetic on 32-bit lanes. For M = 2³² − 1, the vecto
 
 ## Compact AVX2
 
-The [original](../../results/synthesis/kernel-01/antt/assembly/specs/AddScaled.antt) and [compact](../../results/compact/kernel-01/compact/antt/assembly/specs/AddScaled.antt) variants share the same pointwise contract. This project generates Rattle assembly through its AnTT definitions and assembler. It does not change the upstream compiler or translate LLVM machine code back into Rattle.
+The original and compact variants share the same pointwise contract. This project generates Rattle assembly through its AnTT definitions and assembler. It does not change the upstream compiler or translate LLVM machine code back into Rattle.
 
 - The compact instruction selector keeps repeated reads in registers and uses a memory operand when possible. For commutative operations it can exchange the operands. Each exchange adds a specialized arithmetic or bitwise lemma to the lane proof.
 - [The wide loop](../../tools/synth_wide.py) checks the full group bound once. All eight vectors read the old inputs before the first store. Each store extends the proved prefix by eight words. The generator uses four groups when the available registers cannot retain eight independent results. The six benchmarks all fit eight groups.

@@ -1,8 +1,0 @@
-(set-logic QF_BV)
-(declare-fun b () (_ BitVec 32))
-(declare-fun a () (_ BitVec 32))
-(declare-fun src () (_ BitVec 32))
-(declare-fun dst () (_ BitVec 32))
-(assert (distinct (bvadd dst (bvmul src a) (bvmul src b))
-          (bvadd dst (bvmul src (bvadd a b)))))
-(check-sat-using (then (using-params simplify :som true) qfbv))
