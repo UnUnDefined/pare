@@ -37,7 +37,7 @@ class Region:
                 term = fn.blocks[b][-1]
                 require(term.op in ("br", "switch"), "loop_cfg")
                 if term.op == "switch":
-                    require(term.args[0].ty == "i8" and len(fn.succ[b]) <= 9, "switch_type")
+                    require(term.args[0].ty == "i8" and len(fn.succ[b]) <= 257, "switch_type")
                 cont = set(fn.succ[b]) & body
                 exits = set(fn.succ[b]) - body
                 require(cont and len(exits) <= 1, "loop_cfg")
@@ -146,6 +146,8 @@ class Region:
                     extra, args = v.intrinsic, args[:-1]
                 elif v.op == "gep":
                     extra = v.scale, v.ordered
+                elif v.op == "shufflevector":
+                    extra = v.mask
                 elif v.op == "icmp":
                     extra = v.pred
                 elif v.op == "phi":
