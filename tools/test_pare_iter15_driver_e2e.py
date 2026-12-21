@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live Pare wrapper tests for BitPack and PixelMath on x86-64 Linux."""
+"""Live Pare wrapper tests for CodecOpt, BitPack and PixelMath on x86-64 Linux."""
 
 import json
 import math
@@ -15,6 +15,7 @@ from hashlib import sha256
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pare_cargo_wrap import build_wrapper
+from pare_x86_codec_opt.shapes import SHAPES
 from pare_x86_pixel_math import proof as pixel_proof
 from test_pare_mathsynth_driver_e2e import FLAGS, MIXED, read, run
 from test_pare_x86_bitpack import RUST_E2E_SOURCE
@@ -140,7 +141,118 @@ CHECK = r"""
     }
 """
 BOTH = SAMPLE + "fn main() {" + CHECK + "}"
-ALL = SAMPLE + MIXED.replace("fn main() {", "fn main() {" + CHECK)
+# Use the same Rust loops as the kernel suite, linked here by pare-rustc.
+# Keep the checks in a separate crate to avoid rewriting the reference.
+CODEC = SHAPES[SHAPES.index("const fn table_reflected") :].replace(
+    "#[no_mangle]", "#[inline(never)] #[no_mangle]"
+)
+COPY = CODEC[
+    CODEC.index("#[inline(never)]") : CODEC.index("#[inline(never)]", CODEC.index("fn a_ptr"))
+]
+RUNS = CODEC[: CODEC.index("// ---- Family A")] + CODEC[CODEC.index("// ---- Family B2") :]
+COPY_CHECK = r"""
+    let mut buf = std::hint::black_box([0u8; 1027]);
+    buf[..3].copy_from_slice(b"abc");
+    unsafe { a_ptr(buf.as_mut_ptr().add(3), std::hint::black_box(3), std::hint::black_box(1024)); }
+    for (i, &v) in buf.iter().enumerate() { assert_eq!(v, b"abc"[i % 3]); }
+"""
+COPY_MAIN = COPY + "fn main() {" + COPY_CHECK + "}"
+# The same reflected CRC is requested by both the standalone and fused loops.
+FUSED_CHECK = r"""
+    let mut dst = vec![0u8; data.len()];
+    let fused = unsafe { b1_ref(bb(dst.as_mut_ptr()), bb(data.as_ptr()), bb(data.len()), !0) };
+    assert_eq!(dst, data);
+    assert_eq!(!fused, crc);
+    let run = unsafe { b2_norm(bb(dst.as_mut_ptr()), bb(37), bb(data.len()), !0) };
+    assert!(dst.iter().all(|&b| b == 37));
+    let normal = unsafe { krn_crc32_bzip2_p64(0, bb(dst.as_ptr()), bb(dst.len())) };
+    assert_eq!(!run, normal);
+"""
+ALL = (
+    SAMPLE
+    + CODEC
+    + MIXED.replace("fn main() {", "fn main() {" + CHECK + COPY_CHECK).replace(
+        'println!("{crc}");', FUSED_CHECK + 'println!("{crc}");'
+    )
+)
+DISTANCES = (1, 2, 3, 4, 7, 8, 12, 16, 32, 64)
+GUARDS = r"""
+extern "C" {
+    fn getpagesize() -> i32;
+    fn mmap(p: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn mprotect(p: *mut u8, n: usize, prot: i32) -> i32;
+    fn munmap(p: *mut u8, n: usize) -> i32;
+}
+fn check_distance(dist: usize) {
+    unsafe {
+        let page = getpagesize() as usize;
+        let base = mmap(std::ptr::null_mut(), 3*page, 0, 0x22, -1, 0); // private anonymous, PROT_NONE
+        assert_ne!(base as isize, -1);
+        let start = base.add(page);
+        assert_eq!(mprotect(start, page, 3), 0); // only the middle page is writable
+        let seed: Vec<_> = (0..dist).map(|i| (i*73 + 19) as u8).collect();
+        for n in 0..=257 {
+            for pos in [dist, page - n] {
+                let dst = start.add(pos);
+                start.write_bytes(0xa5, page);
+                dst.sub(dist).copy_from_nonoverlapping(seed.as_ptr(), dist);
+                a_ptr(dst, dist, n);
+                let full = std::slice::from_raw_parts(start, page);
+                assert!(full[..pos-dist].iter().all(|&x| x == 0xa5));
+                assert!(full[pos+n..].iter().all(|&x| x == 0xa5));
+                for (i, &x) in full[pos-dist..pos+n].iter().enumerate() {
+                    assert_eq!(x, seed[i % dist], "dist={dist} len={n} index={i}");
+                }
+            }
+        }
+        assert_eq!(munmap(base, 3*page), 0);
+    }
+}
+"""
+CODEC_ORACLE = GUARDS + r"""
+use codecs::*;
+fn main() {
+    let mode = std::env::args().nth(1).unwrap();
+    if let Ok(dist) = mode.parse() { return check_distance(dist); }
+    let reflected = mode.ends_with("_ref");
+    let run = mode.starts_with("b2");
+    for n in (0..=257).chain([4096]) {
+        for (from,to) in [(0,7), (8,0), (3,3), (0,n+1)] {
+            let mut expected: Vec<_> = (0..2*n+16).map(|i| (i*37 + n) as u8).collect();
+            let mut actual = expected.clone();
+            let p = actual.as_mut_ptr();
+            let seed = 0xf1357924 ^ n as u32;
+            let byte = (n*19 + 23) as u8;
+            let got = unsafe {
+                let dst = p.add(to);
+                match mode.as_str() {
+                    "b1_ref" => b1_ref(dst, p.add(from), n, seed),
+                    "b1_norm" => b1_norm(dst, p.add(from), n, seed),
+                    "b2_ref" => b2_ref(dst, byte, n, seed),
+                    "b2_norm" => b2_norm(dst, byte, n, seed),
+                    _ => panic!(),
+                }
+            };
+            // Sequential overlap semantics and an independent bit-at-a-time CRC.
+            let mut crc = seed;
+            for i in 0..n {
+                let b = if run {byte} else {expected[from+i]};
+                expected[to+i] = b;
+                if reflected {
+                    crc ^= b as u32;
+                    for _ in 0..8 { crc = (crc>>1) ^ if crc&1 != 0 {0xedb88320} else {0}; }
+                } else {
+                    crc ^= (b as u32)<<24;
+                    for _ in 0..8 { crc = (crc<<1) ^ if crc>>31 != 0 {0x04c11db7} else {0}; }
+                }
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(got, crc, "{mode} len={n}");
+        }
+    }
+}
+"""
+
 
 # The separately compiled driver returns the entire output (including
 # sentinels and prefix lengths), so each run can be compared to plain rustc.
@@ -217,7 +329,7 @@ CASES = {
     "idct_8x8": "row",
     **{f: f for f in ("ycbcr_rgb", "rgb_gray", "rgba_bgra", "alpha_premul", "png_avg_sub")},
 }
-STAGES = ("cegis_vec", "loopsynth", "mathsynth", "bitpack", "pixel_math")
+STAGES = ("cegis_vec", "loopsynth", "mathsynth", "codec_opt", "bitpack", "pixel_math")
 
 
 class Driver(unittest.TestCase):
@@ -229,6 +341,7 @@ class Driver(unittest.TestCase):
         cls.root = Path(temp.name)
         cls.cache = Path(os.environ.get("PARE_CACHE", cls.root / "cache")).absolute()
         cls.matrix = None
+        cls.codec_matrix = None
 
     def env(self, auto=True, **opts):
         env = {
@@ -239,6 +352,8 @@ class Driver(unittest.TestCase):
         if auto:
             env["PARE_AUTO"] = "1"
         env.update(PARE_CACHE=str(self.cache), PARE_STRICT="1", PARE_PYTHON=sys.executable)
+        if "PARE_CODEC_OPT_KEY" in os.environ:
+            env["PARE_CODEC_OPT_KEY"] = os.environ["PARE_CODEC_OPT_KEY"]
         env.update(opts)
         return env
 
@@ -255,12 +370,15 @@ class Driver(unittest.TestCase):
         for entry in leaves.values():
             self.assertEqual(entry["address"] % 32, 0)
             start = entry["offset"]
-            self.assertEqual(sha256(raw[start : start + entry["size"]]).hexdigest(), entry["sha256"])
-            for name in ("bitpack", "pixel_math"):
+            self.assertEqual(
+                sha256(raw[start : start + entry["size"]]).hexdigest(), entry["sha256"]
+            )
+            for name in ("bitpack", "pixel_math", "codec_opt", "mathsynth"):
                 if name in entry:
                     proof = entry[name]
                     self.assertEqual(proof["sha256"], entry["sha256"])
-                    self.assertEqual(proof["machine"], {"bitwuzla": "unsat", "z3": "unsat"})
+                    for solver in ("bitwuzla", "z3"):
+                        self.assertEqual(proof["machine"][solver], "unsat")
                     self.assertEqual(proof["antt"]["axioms"], "none")
         return leaves
 
@@ -287,7 +405,9 @@ class Driver(unittest.TestCase):
                     member = f"pare_{stage}_embedded.o"
                     obj = folder / member
                     obj.write_bytes(sp.check_output(["ar", "p", lib, member]))
-                    self.assertEqual(sha256(obj.read_bytes()).hexdigest(), mod[stage + "_object_sha256"])
+                    self.assertEqual(
+                        sha256(obj.read_bytes()).hexdigest(), mod[stage + "_object_sha256"]
+                    )
                     symbols = sp.check_output(["readelf", "-Ws", obj], text=True)
                     groups = sp.check_output(["readelf", "--section-groups", obj], text=True)
                     for site in mod[stage + "_sites"]:
@@ -329,7 +449,8 @@ class Driver(unittest.TestCase):
         self.assertIn(sym, leaves)
         self.assertIn("bitpack" if sym.startswith("__pare_bp_") else "pixel_math", leaves[sym])
         expected, actual = [
-            sp.check_output([self.root / mode / "oracle", case]) for mode in ("native", "standalone")
+            sp.check_output([self.root / mode / "oracle", case])
+            for mode in ("native", "standalone")
         ]
         self.assertEqual(actual, expected, case)
 
@@ -340,7 +461,9 @@ class Driver(unittest.TestCase):
         src.write_text(source)
         exe = folder / "case"
         env = self.env(auto, PARE_CRATES="case", **opts)
-        output = run([self.wrapper, "rustc", *FLAGS, *flags, src, "--out-dir", folder], env, fail=fail)
+        output = run(
+            [self.wrapper, "rustc", *FLAGS, *flags, src, "--out-dir", folder], env, fail=fail
+        )
         if fail:
             self.assertFalse(exe.exists())
             self.assertFalse(Path(str(exe) + ".pare-lock.json").exists())
@@ -348,12 +471,220 @@ class Driver(unittest.TestCase):
         sp.run([exe], check=True, capture_output=True)
         return read(exe, ".pare-ir.json"), self.audit(exe)
 
+    def codec_library(self):
+        if self.codec_matrix is not None:
+            return self.codec_matrix
+        folder = self.root / "codec"
+        folder.mkdir(exist_ok=True)
+        src = folder / "codecs.rs"
+        src.write_text(CODEC)
+        env = self.env(False, PARE_CODEC_OPT="1", PARE_SIMD="0", PARE_BCE="0")
+        run([self.wrapper, "rustc", *FLAGS, "--crate-type=rlib", src, "--out-dir", folder], env)
+        (mod,) = read(folder / "codecs", ".pare-ir.json")["modules"]
+        self.assertNotIn("mathsynth_sites", mod)
+        lib = folder / "libcodecs.rlib"
+        for stage, prefix in [("mathsynth", "__pare_ms_"), ("codec_opt", "__pare_co_")]:
+            obj = folder / f"pare_{stage}_embedded.o"
+            obj.write_bytes(sp.check_output(["ar", "p", lib, obj.name]))
+            self.assertEqual(sha256(obj.read_bytes()).hexdigest(), mod[stage + "_object_sha256"])
+            symbols = sp.check_output(["readelf", "-Ws", obj], text=True)
+            groups = sp.check_output(["readelf", "--section-groups", obj], text=True)
+            for info in mod["codec_opt_kernels"]:
+                sym = info["symbol"]
+                if sym.startswith(prefix):
+                    self.assertRegex(symbols, rf"WEAK\s+HIDDEN\s+\d+\s+{sym}\b")
+                    self.assertIn("[" + sym + "]", groups)
+                    if stage == "mathsynth":
+                        self.assertEqual(info["certified_by"], "pare_x86_math_synth.proof.certify")
+        main = folder / "oracle.rs"
+        main.write_text(CODEC_ORACLE)
+        exe = folder / "oracle"
+        # This consumer never scans IR. Audit both families from the ELF alone.
+        run(
+            [self.wrapper, "rustc", *FLAGS, main, "--extern", f"codecs={lib}", "--out-dir", folder],
+            self.env(PARE_CRATES="codecs", PARE_CODEC_OPT="0", PARE_MATHSYNTH="0"),
+        )
+        leaves = self.audit(exe)
+        type(self).codec_matrix = exe, mod["codec_opt_sites"], leaves
+        return self.codec_matrix
+
+    def codec_case(self, mode):
+        exe, sites, leaves = self.codec_library()
+        name = "a_ptr" if isinstance(mode, int) else mode
+        site = next(s for s in sites if s["function"] == name)
+        self.assertTrue(site["obligations"])
+        self.assertTrue(site["transcript_sha256"])
+        self.assertEqual(site["family"].rstrip("'"), name.split("_")[0].upper())
+        prefixes = {"__pare_co_"} if name == "a_ptr" else {"__pare_ms_"}
+        if name.startswith("b1"):
+            prefixes.add("__pare_co_")
+        for prefix in prefixes:
+            self.assertTrue(any(s.startswith(prefix) for s in site["symbols"]))
+        for symbol in site["symbols"]:
+            stage = "codec_opt" if symbol.startswith("__pare_co_") else "mathsynth"
+            self.assertIn(stage, leaves[symbol])
+        sp.run([exe, str(mode)], check=True)
+
+    def test_codec_ssse3(self):
+        source = (
+            COPY + GUARDS + f"fn main() {{ for d in {list(DISTANCES)} {{ check_distance(d); }} }}"
+        )
+        _, leaves = self.compile(
+            source, flags=["-Ctarget-feature=-avx2,+ssse3"], auto=False, PARE_CODEC_OPT="1"
+        )
+        (info,) = [v["codec_opt"] for v in leaves.values() if "codec_opt" in v]
+        self.assertEqual(info["spec"]["variant"], "ssse3")
+
+    def test_codec_without_ssse3(self):
+        report, leaves = self.compile(
+            COPY_MAIN, flags=["-Ctarget-feature=-ssse3"], auto=False, PARE_CODEC_OPT="1"
+        )
+        self.assertFalse(report["modules"][0]["codec_opt_sites"])
+        self.assertFalse(leaves)
+
+    def test_disable_codec_only(self):
+        report, leaves = self.compile(ALL, PARE_CODEC_OPT="0")
+        (mod,) = report["modules"]
+        self.assertNotIn("codec_opt_sites", mod)
+        self.assertFalse(any("codec_opt" in v for v in leaves.values()))
+        for stage in STAGES:
+            if stage != "codec_opt":
+                self.assertTrue(mod[stage + "_sites"], stage)
+                self.assertTrue(any(stage in v for v in leaves.values()), stage)
+
+    def test_codec_dedup_and_untouched_cgu(self):
+        folder = self.root / self._testMethodName
+        folder.mkdir()
+        src = folder / "multi.rs"
+        src.write_text(
+            "pub mod operations {" + CODEC + MIXED.split("fn main()")[0] + "}"
+            "pub mod scalar { #[no_mangle] pub fn rotate(x:u64)->u64 { x.rotate_left(7) } }"
+        )
+        args = ["rustc", *FLAGS, "-Ccodegen-units=4", "--crate-type=rlib", src, "--out-dir", folder]
+        lib = folder / "libmulti.rlib"
+        run(args, self.env(False))
+        native = {
+            name: sp.check_output(["ar", "p", lib, name])
+            for name in sp.check_output(["ar", "t", lib], text=True).splitlines()
+            if name.endswith(".rcgu.o")
+        }
+        run([self.wrapper, *args], self.env())
+        modules = read(folder / "multi", ".pare-ir.json")["modules"]
+        untouched = [m["member"] for m in modules if not m["compile_ns"]]
+        self.assertTrue(untouched)
+        for name in untouched:
+            self.assertEqual(native[name], sp.check_output(["ar", "p", lib, name]))
+        shared = {s["symbol"] for m in modules for s in m["mathsynth_sites"]} & {
+            sym for m in modules for s in m["codec_opt_sites"] for sym in s["symbols"]
+        }
+        self.assertTrue(shared)
+        # Inspect the archive before COMDAT folding could hide a duplicate.
+        definitions = sp.check_output(
+            ["nm", "-A", "--defined-only", lib], text=True, stderr=sp.DEVNULL
+        ).splitlines()
+        for symbol in shared:
+            (row,) = [line for line in definitions if line.endswith(" " + symbol)]
+            self.assertIn("pare_mathsynth_embedded.o", row)
+
+    def test_codec_crc_without_mathsynth(self):
+        src = RUNS + r"""
+fn main() {
+    let mut bytes = [1; 1024];
+    let crc = unsafe { b2_norm(bytes.as_mut_ptr(), std::hint::black_box(0), bytes.len(), 0) };
+    assert_eq!(crc, 0);
+    assert_eq!(bytes, [0; 1024]);
+}
+"""
+        report, leaves = self.compile(src, flags=[], PARE_MATHSYNTH="0")
+        (mod,) = report["modules"]
+        self.assertNotIn("mathsynth_sites", mod)
+        self.assertTrue(mod["codec_opt_sites"])
+        self.assertNotIn("codec_opt_object_sha256", mod)
+        self.assertIn("mathsynth_object_sha256", mod)
+        self.assertTrue(any("mathsynth" in v for v in leaves.values()))
+
+    def test_codec_cold_failure(self):
+        folder = self.root / self._testMethodName
+        err = self.compile(
+            COPY_MAIN,
+            auto=False,
+            fail=True,
+            PARE_CODEC_OPT="1",
+            PARE_STRICT="0",
+            PARE_CACHE=str(folder),
+            PARE_X86_MODEL=str(folder / "missing"),
+        )
+        self.assertIn("AnTT replay mismatch", err)
+        self.assertFalse(list((folder / "codec_opt").glob("*.json")))
+
+    def test_codec_bad_cache(self):
+        _, _, leaves = self.codec_library()
+        folder = self.root / self._testMethodName
+        cache = folder / "codec_opt"
+        cache.mkdir(parents=True)
+        (info,) = [v["codec_opt"] for v in leaves.values() if "codec_opt" in v]
+        self.assertEqual(info["spec"]["variant"], "avx2")
+        key = f'{info["sha256"]}-{info["verifier_sha256"]}.json'
+        bad = json.loads((self.cache / "codec_opt" / key).read_bytes())
+        bad["info"]["machine"]["queries"] = 0
+        (cache / key).write_text(json.dumps(bad))
+        (folder / "case.pare-lock.json").write_text("stale")
+        (folder / "case").write_text("stale")
+        err = self.compile(
+            COPY_MAIN,
+            auto=False,
+            fail=True,
+            PARE_CODEC_OPT="1",
+            PARE_STRICT="0",
+            PARE_CACHE=str(folder),
+        )
+        self.assertIn("invalid codec proof cache entry", err)
+
+    def test_codec_bad_crc_cache(self):
+        _, _, leaves = self.codec_library()
+        folder = self.root / self._testMethodName
+        cache = folder / "math_synth"
+        cache.mkdir(parents=True)
+        for entry in leaves.values():
+            if "mathsynth" in entry:
+                info = entry["mathsynth"]
+                key = f'{info["sha256"]}-{info["verifier_sha256"]}.json'
+                (cache / key).write_text("{}")
+        # Only the fill and CRC loops, so a cold copy proof cannot mask this failure.
+        err = self.compile(
+            RUNS + "fn main() {}",
+            auto=False,
+            fail=True,
+            PARE_CODEC_OPT="1",
+            PARE_STRICT="0",
+            PARE_CACHE=str(folder),
+            PARE_SIMD="0",
+            PARE_BCE="0",
+        )
+        self.assertIn("invalid MathSynth proof cache", err)
+
+    def test_codec_tamper(self):
+        self.tamper(b"__pare_co_", codec=True)
+
+    def test_codec_crc_tamper(self):
+        self.tamper(b"__pare_ms_", codec=True)
+
     def mixed(self, lto):
         import zlib
 
-        report, leaves = self.compile(ALL, flags=[*SCALAR, *([] if lto == "off" else ["-Clto=" + lto])])
+        report, leaves = self.compile(
+            ALL, flags=[*SCALAR, *([] if lto == "off" else ["-Clto=" + lto])]
+        )
         self.assertEqual(report["lto_mode"], lto)
         (mod,) = [m for m in report["modules"] if m.get("bitpack_sites")]
+        shared = {s["symbol"] for s in mod["mathsynth_sites"]} & {
+            sym for s in mod["codec_opt_sites"] for sym in s["symbols"]
+        }
+        self.assertTrue(shared)
+        text = Path(mod["ir"]).with_suffix(".pare-co.ll").read_text()
+        for sym in shared:
+            self.assertIn("mathsynth", leaves[sym])
+            self.assertEqual(text.count("declare hidden i32 @" + sym + "("), 1)
         for before, after in zip(STAGES, STAGES[1:]):
             self.assertEqual(mod[before + "_sha256"], mod[after + "_input_sha256"])
         for stage in STAGES:
@@ -401,7 +732,9 @@ class Driver(unittest.TestCase):
         self.assertTrue(any(k.startswith("__pare_bp_perm_rev_avx2") for k in leaves))
         self.assertTrue(
             all(
-                "gfni" not in v["bitpack"]["required_features"] for v in leaves.values() if "bitpack" in v
+                "gfni" not in v["bitpack"]["required_features"]
+                for v in leaves.values()
+                if "bitpack" in v
             )
         )
 
@@ -476,11 +809,25 @@ fn main(){let mut bytes=std::hint::black_box([1;1024]); invert(&mut bytes); asse
         self.assertRegex(body, r"<\d+ x i\d+>")
 
     def test_cargo_transitive(self):
-        root = self.root / "cargo"
+        self.cargo_transitive(SAMPLE, CHECK, ("bitpack", "pixel_math"))
+
+    def test_cargo_transitive_codec(self):
+        self.cargo_transitive(
+            CODEC,
+            COPY_CHECK + """
+            let mut bytes = [0; 1024];
+            let crc = unsafe { b2_ref(bytes.as_mut_ptr(), 0, bytes.len(), 0) };
+            assert_eq!(crc, 0);
+        """,
+            ("codec_opt", "mathsynth"),
+        )
+
+    def cargo_transitive(self, library, check, stages):
+        root = self.root / self._testMethodName
         for name, dep, src in [
-            ("inner", "", SAMPLE),
+            ("inner", "", library),
             ("middle", 'inner={path="../inner"}', "pub use inner::*;"),
-            ("outer", 'middle={path="../middle"}', "use middle::*; fn main(){" + CHECK + "}"),
+            ("outer", 'middle={path="../middle"}', "use middle::*; fn main(){" + check + "}"),
         ]:
             folder = root / name
             (folder / "src").mkdir(parents=True)
@@ -501,7 +848,7 @@ fn main(){let mut bytes=std::hint::black_box([1;1024]); invert(&mut bytes); asse
         linked = Path(str(lock).removesuffix(".pare-lock.json"))
         self.assertEqual(linked.read_bytes(), exe.read_bytes())
         leaves = self.audit(linked)
-        for stage in ("bitpack", "pixel_math"):
+        for stage in stages:
             self.assertTrue(any(stage in v for v in leaves.values()))
 
     def test_identity(self):
@@ -523,7 +870,12 @@ fn main(){let mut bytes=std::hint::black_box([1;1024]); invert(&mut bytes); asse
             ]
             run(cmd, self.env(False))
             native = out.read_bytes()
-            for settings in (dict(PARE_AUTO="1"), dict(PARE_PIXEL_MATH="1"), dict(PARE_BITPACK="1")):
+            for settings in (
+                dict(PARE_AUTO="1"),
+                dict(PARE_PIXEL_MATH="1"),
+                dict(PARE_BITPACK="1"),
+                dict(PARE_CODEC_OPT="1"),
+            ):
                 run([self.wrapper, *cmd], self.env(False, **settings))
                 self.assertEqual(out.read_bytes(), native)
                 for mod in read(folder / "plain", ".pare-ir.json")["modules"]:
@@ -535,7 +887,10 @@ fn main(){let mut bytes=std::hint::black_box([1;1024]); invert(&mut bytes); asse
         src = folder / "case.rs"
         src.write_text('fn main() {println!("{}", std::hint::black_box(17u64).rotate_left(5));}')
         cmd = ["rustc", *FLAGS, src, "--out-dir", folder]
-        run([self.wrapper, *cmd], self.env(False, PARE_ENABLE="1", PARE_MODE="ir", PARE_ROUNDTRIP="1"))
+        run(
+            [self.wrapper, *cmd],
+            self.env(False, PARE_ENABLE="1", PARE_MODE="ir", PARE_ROUNDTRIP="1"),
+        )
         prior = read(folder / "case", ".pare-ir.json")["modules"][0]["object_sha256"]
         mod = self.compile(src.read_text(), flags=[], PARE_ROUNDTRIP="1")[0]["modules"][0]
         self.assertEqual(mod["object_sha256"], prior)
@@ -549,7 +904,7 @@ fn main(){let mut bytes=std::hint::black_box([1;1024]); invert(&mut bytes); asse
         self.assertFalse(list(self.root.glob("disabled*.pare-*")))
 
     def test_invalid_flags(self):
-        for name in ("PARE_BITPACK", "PARE_PIXEL_MATH"):
+        for name in ("PARE_BITPACK", "PARE_PIXEL_MATH", "PARE_CODEC_OPT"):
             err = self.compile("fn main() {}", fail=True, **{name: "invalid"})
             self.assertIn(name + " must be 0 or 1", err)
 
@@ -584,9 +939,12 @@ fn main(){let mut bytes=std::hint::black_box([1;1024]); invert(&mut bytes); asse
     def test_pm_cache(self):
         self.bad_cache("pixel_math")
 
-    def tamper(self, prefix):
+    def tamper(self, prefix, *, codec=False):
         # Corrupt the finished ELF after the real linker, before the audit.
-        self.libraries()
+        if codec:
+            self.codec_library()
+        else:
+            self.libraries()
         folder = self.root / self._testMethodName
         folder.mkdir()
         linker = folder / "tamper.py"
@@ -606,7 +964,7 @@ with exe.open("r+b") as f:
     f.write(bytes([data[offset]^1]))
 """)
         linker.chmod(0o700)
-        deps = self.root / "standalone"
+        deps = self.root / ("codec" if codec else "standalone")
         cmd = [
             self.wrapper,
             "rustc",
@@ -616,12 +974,20 @@ with exe.open("r+b") as f:
             folder,
             "-Clinker=" + str(linker),
         ]
-        for name in ("bits", "pixels"):
+        for name in (("codecs",) if codec else ("bits", "pixels")):
             cmd += ["--extern", f"{name}={deps}/lib{name}.rlib"]
         lock = folder / "oracle.pare-lock.json"
         lock.write_text("stale")
         err = run(
-            cmd, self.env(PARE_CRATES="bits,pixels", PARE_PIXEL_MATH="0", PARE_BITPACK="0"), fail=True
+            cmd,
+            self.env(
+                PARE_CRATES="codecs" if codec else "bits,pixels",
+                PARE_PIXEL_MATH="0",
+                PARE_BITPACK="0",
+                PARE_CODEC_OPT="0",
+                PARE_MATHSYNTH="0",
+            ),
+            fail=True,
         )
         self.assertIn("unexpected linked", err)
         self.assertFalse((folder / "oracle").exists())
@@ -665,6 +1031,18 @@ def runtime_test(case):
 
 for case in CASES:
     setattr(Driver, "test_runtime_" + case, runtime_test(case))
+
+
+def codec_test(mode):
+    def test(self):
+        self.codec_case(mode)
+
+    return test
+
+
+for mode in (*DISTANCES, "b1_ref", "b1_norm", "b2_ref", "b2_norm"):
+    setattr(Driver, f"test_codec_{mode}", codec_test(mode))
+
 
 if __name__ == "__main__":
     unittest.main()

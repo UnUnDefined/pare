@@ -54,19 +54,24 @@ fn settings(enable: Option<&OsStr>, mode: Option<&OsStr>, automatic: bool) -> (b
     )
 }
 
-fn configuration() -> (bool, bool) {
+fn configuration_with(get: impl Fn(&str) -> Option<OsString>) -> (bool, bool) {
     settings(
-        env::var_os("PARE_ENABLE").as_deref(),
-        env::var_os("PARE_MODE").as_deref(),
+        get("PARE_ENABLE").as_deref(),
+        get("PARE_MODE").as_deref(),
         [
             "PARE_AUTO",
             "PARE_MATHSYNTH",
+            "PARE_CODEC_OPT",
             "PARE_BITPACK",
             "PARE_PIXEL_MATH",
         ]
         .iter()
-        .any(|key| env::var_os(key).as_deref() == Some("1".as_ref())),
+        .any(|key| get(key).as_deref() == Some("1".as_ref())),
     )
+}
+
+fn configuration() -> (bool, bool) {
+    configuration_with(|key| env::var_os(key))
 }
 
 fn eligible(args: &[OsString], ir: bool) -> bool {
@@ -191,6 +196,23 @@ mod tests {
             settings(Some("1".as_ref()), Some("ir".as_ref()), false),
             (true, true)
         );
+    }
+
+    #[test]
+    fn codec_opt_defaults_and_overrides() {
+        let config = |flags: &[(&str, &str)]| {
+            configuration_with(|key| flags.iter().find(|(k, _)| *k == key).map(|(_, v)| v.into()))
+        };
+        assert_eq!(config(&[("PARE_CODEC_OPT", "1")]), (true, true));
+        assert_eq!(config(&[("PARE_CODEC_OPT", "0")]), (false, false));
+        for (key, value, expected) in [
+            ("PARE_AUTO", "1", (true, true)),
+            ("PARE_ENABLE", "0", (false, true)),
+            ("PARE_MODE", "wrap", (true, false)),
+        ] {
+            let codec = if key == "PARE_AUTO" { "0" } else { "1" };
+            assert_eq!(config(&[("PARE_CODEC_OPT", codec), (key, value)]), expected);
+        }
     }
 
     #[test]

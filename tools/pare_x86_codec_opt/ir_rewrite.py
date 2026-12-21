@@ -469,7 +469,16 @@ class Function:
         self.header, self.attrs = header, attrs
         body = re.sub(r"^  uselistorder[^\n]*\n", "", body, flags=re.M)
         marks = list(_LABEL.finditer(body))
-        require(bool(marks) and marks[0].start() == 0, "entry block has no label")
+        require(bool(marks), "function has no labelled blocks")
+        if marks[0].start() != 0:
+            # Saved bitcode omits the entry label. LLVM numbers it just
+            # before the first unnamed instruction result or block.
+            slot = re.search(r"^(?:  %(\d+) = |(\d+):)", body, re.M)
+            require(slot is not None, "unknown implicit entry slot")
+            number = int(slot[1] or slot[2])
+            require(number > 0, "invalid implicit entry slot")
+            body = f"{number - 1}:\n" + body
+            marks = list(_LABEL.finditer(body))
         self.label_lines: Dict[str, str] = {}
         self.blocks: Dict[str, str] = {}
         for i, m in enumerate(marks):
@@ -1030,8 +1039,8 @@ def never_long_enough(loop: Loop, planner: Planner) -> bool:
     return False
 
 
-def rewrite(text: str, *, prove: bool = True) -> Tuple[str, List[Dict[str, object]],
-                                                         Dict[str, object], Counter]:
+def rewrite(text: str, *, prove: bool = True, reserved=frozenset()) -> Tuple[
+        str, List[Dict[str, object]], Dict[str, object], Counter]:
     """Rewrite every proved site.  Returns (text, sites, kernels by symbol, rejections)."""
     sites: List[Dict[str, object]] = []
     kernels: Dict[str, object] = {}
@@ -1058,6 +1067,9 @@ def rewrite(text: str, *, prove: bool = True) -> Tuple[str, List[Dict[str, objec
         features = fn.features()
         name = re.search(rf"@({NAME}|\"[^\"]*\")\(", header)
         for label in candidate_blocks(fn, tables):
+            if name and (name[1], label) in reserved:
+                rejected["already rewritten"] += 1
+                continue
             try:
                 require(features is not None, "function attributes forbid a vector call")
                 loop = Loop(fn, label, tables)
