@@ -126,29 +126,43 @@ def compute_effective_features(attr_text: str) -> Set[str]:
 _INTERPOSABLE_LINKAGES = frozenset({
     "weak", "weak_odr", "linkonce", "linkonce_odr", "common",
     "extern_weak", "available_externally", "appending",
+    "external", "externally_initialized", "thread_local",
+    "dllimport", "dso_preemptable",
 })
 
 _RE_GLOBAL_LINE = re.compile(r"^(@[-a-zA-Z$._0-9]+)\s*=\s*(.+)$", re.MULTILINE)
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
-def _parse_llvm_cstr(escaped: str) -> bytes:
+def _parse_llvm_cstr(escaped: str) -> Optional[bytes]:
+    """Parse LLVM IR `c"..."` literal, properly unescaping `\\\\` and `\\XX` (B4 fix)."""
     out = bytearray()
     i = 0
     n = len(escaped)
     while i < n:
-        if escaped[i] == "\\" and i + 2 < n:
-            hx = escaped[i + 1 : i + 3]
-            if all(c in "0123456789abcdefABCDEF" for c in hx):
-                out.append(int(hx, 16))
+        ch = escaped[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            if escaped[i + 1] == "\\":
+                out.append(0x5C)
+                i += 2
+                continue
+            if i + 2 < n and escaped[i + 1] in _HEX_DIGITS and escaped[i + 2] in _HEX_DIGITS:
+                out.append(int(escaped[i + 1 : i + 3], 16))
                 i += 3
                 continue
-        out.append(ord(escaped[i]))
+            return None
+        code = ord(ch)
+        if code >= 0x80:
+            return None
+        out.append(code)
         i += 1
     return bytes(out)
 
 
 def parse_immutable_byte_globals(ir_text: str) -> Dict[str, bytes]:
-    """Extract ONLY immutable, non-interposable byte-array constant globals (Fable M3 fix!)."""
+    """Extract ONLY immutable, non-interposable byte-array constant globals (M3 / B4 / B7 fix)."""
     globals_map: Dict[str, bytes] = {}
     for m in _RE_GLOBAL_LINE.finditer(ir_text):
         gname = m.group(1)
@@ -166,7 +180,7 @@ def parse_immutable_byte_globals(ir_text: str) -> Dict[str, bytes]:
         if m_c:
             expected_n = int(m_c.group(1))
             data = _parse_llvm_cstr(m_c.group(2))
-            if len(data) == expected_n and expected_n in (2, 4, 16, 64, 128, 256):
+            if data is not None and len(data) == expected_n and expected_n in (2, 4, 16, 64, 128, 256):
                 globals_map[gname] = data
             continue
         m_arr = re.match(r"^\[(\d+)\s+x\s+i8\]\s+\[([^\]]+)\]", after)
@@ -191,7 +205,7 @@ def parse_immutable_byte_globals(ir_text: str) -> Dict[str, bytes]:
         if m_rust:
             expected_n = int(m_rust.group(1))
             data = _parse_llvm_cstr(m_rust.group(2))
-            if len(data) == expected_n and expected_n in (2, 4, 16, 64, 128, 256):
+            if data is not None and len(data) == expected_n and expected_n in (2, 4, 16, 64, 128, 256):
                 globals_map[gname] = data
             continue
     return globals_map
@@ -321,6 +335,64 @@ def _strip_meta(stmt: str) -> str:
     return stmt.strip()
 
 
+# Exact callee-symbol matchers for allowed calls (B5 fix: NEVER substring-match!)
+_RE_IGNORABLE_VOID_CALL = re.compile(
+    r"^(?:(?:tail|musttail|notail)\s+)?call\s+void\s+"
+    r"@llvm\.(?:assume|experimental\.noalias\.scope\.decl|"
+    r"lifetime\.(?:start|end)\.[a-zA-Z0-9_.]+|"
+    r"dbg\.[a-zA-Z0-9_.]+)\("
+)
+
+_RE_PURE_BIT_CALL_RHS_SINGLE = re.compile(
+    r"^(?:tail\s+)?call\s+(?:noundef\s+)?(?:i8|<\d+\s+x\s+i8>)\s+"
+    r"@llvm\.(?:bitreverse\.(?:i8|v\d+i8)|fshl\.i8|fshr\.i8|vector\.reduce\.(?:or|xor)\.v\d+i8)\("
+)
+
+_RE_PURE_BIT_CALL_RHS_SCALAR = re.compile(
+    r"^(?:tail\s+)?call\s+(?:noundef\s+)?i8\s+"
+    r"@llvm\.(?:bitreverse\.i8|fshl\.i8|fshr\.i8)\("
+)
+
+
+def _is_ignorable_void_call(stmt: str) -> bool:
+    return _RE_IGNORABLE_VOID_CALL.match(stmt) is not None
+
+
+def _is_allowed_call(stmt: str, *, mode: str) -> bool:
+    """Verify exact callee symbol for any `call` statement (`invoke` is always rejected)."""
+    if _is_ignorable_void_call(stmt):
+        return True
+    if mode == "none":
+        return False
+    m_as = re.fullmatch(rf"{V}\s*=\s*(.+)", stmt)
+    if not m_as:
+        return False
+    rhs = m_as.group(1)
+    if mode == "single":
+        return _RE_PURE_BIT_CALL_RHS_SINGLE.match(rhs) is not None
+    if mode == "scalar":
+        return _RE_PURE_BIT_CALL_RHS_SCALAR.match(rhs) is not None
+    return False
+
+
+def _z_and(terms: Sequence[z.BoolRef]) -> z.BoolRef:
+    """SMT-LIB2-safe conjunction: avoids unary `(and x)` rejected by Bitwuzla (B8 fix)."""
+    if not terms:
+        return z.BoolVal(True)
+    if len(terms) == 1:
+        return terms[0]
+    return z.And(*terms)
+
+
+def _z_or(terms: Sequence[z.BoolRef]) -> z.BoolRef:
+    """SMT-LIB2-safe disjunction: avoids unary `(or x)` rejected by Bitwuzla (B8 fix)."""
+    if not terms:
+        return z.BoolVal(False)
+    if len(terms) == 1:
+        return terms[0]
+    return z.Or(*terms)
+
+
 # ===========================================================================
 # Symbolic SSA Evaluator for Pure Scalar & SLP `<N x i8>` Loop Bodies
 # ===========================================================================
@@ -360,7 +432,11 @@ def _parse_vec_i8_const(tok: str, n: int) -> Optional[List[z.BitVecRef]]:
 def _eval_lut_read(table: bytes, idx_bv: z.BitVecRef) -> Tuple[z.BitVecRef, z.BoolRef]:
     tlen = len(table)
     w = idx_bv.size()
-    in_bounds = z.ULT(idx_bv, z.BitVecVal(tlen, w)) if (1 << w) > tlen else z.BoolVal(True)
+    if w > 64 or (1 << w) < tlen:
+        raise Reject(f"lut index width i{w} narrower than table size {tlen}")
+    # Follow exact LLVM GEP semantics: indices narrower than pointer width (i64) are sign-extended!
+    idx64 = idx_bv if w == 64 else z.SignExt(64 - w, idx_bv)
+    in_bounds = z.ULT(idx64, z.BitVecVal(tlen, 64))
     by_val: Dict[int, List[int]] = {}
     for i, v in enumerate(table):
         by_val.setdefault(v, []).append(i)
@@ -369,11 +445,7 @@ def _eval_lut_read(table: bytes, idx_bv: z.BitVecRef) -> Tuple[z.BitVecRef, z.Bo
     for val, keys in by_val.items():
         if val == default_v:
             continue
-        cond = (
-            (idx_bv == z.BitVecVal(keys[0], w))
-            if len(keys) == 1
-            else z.Or(*[idx_bv == z.BitVecVal(k, w) for k in keys])
-        )
+        cond = _z_or([idx64 == z.BitVecVal(k, 64) for k in keys])
         res = z.If(cond, z.BitVecVal(val, 8), res)
     return res, in_bounds
 
@@ -536,15 +608,16 @@ def _eval_pure_ssa_inst(
         res = z.Extract(15, 8, cat << sh_mod) if kind == "fshl" else z.Extract(7, 0, z.LShR(cat, sh_mod))
         return (res, None, None)
 
-    # 8. Immutable constant LUT GEP (STRICT offset 0 — M3!)
+    # 8. Immutable constant LUT GEP (STRICT offset 0 & full index width — M3 / B6!)
     m_lut1 = re.fullmatch(
         rf"getelementptr\s+(?:inbounds\s+)?(?:nuw\s+)?(?:nusw\s+)?i8,\s*ptr\s+({G}),\s*i(\d+)\s+({A})",
         rhs,
     )
     if m_lut1:
         gname, iw_s, idx_s = m_lut1.groups()
-        if gname in const_globals:
-            idx_bv = _get(idx_s, int(iw_s))
+        iw = int(iw_s)
+        if gname in const_globals and 1 <= iw <= 64 and (1 << iw) >= len(const_globals[gname]):
+            idx_bv = _get(idx_s, iw)
             if idx_bv is not None:
                 ptr_lut[lhs] = (const_globals[gname], idx_bv)
                 return (z.BitVecVal(0, 1), None, None)
@@ -556,8 +629,14 @@ def _eval_pure_ssa_inst(
     )
     if m_lut2:
         n_arr_s, gname, iw_s, idx_s = m_lut2.groups()
-        if gname in const_globals and len(const_globals[gname]) == int(n_arr_s):
-            idx_bv = _get(idx_s, int(iw_s))
+        iw = int(iw_s)
+        if (
+            gname in const_globals
+            and len(const_globals[gname]) == int(n_arr_s)
+            and 1 <= iw <= 64
+            and (1 << iw) >= len(const_globals[gname])
+        ):
+            idx_bv = _get(idx_s, iw)
             if idx_bv is not None:
                 ptr_lut[lhs] = (const_globals[gname], idx_bv)
                 return (z.BitVecVal(0, 1), None, None)
@@ -600,6 +679,7 @@ class _MatchedLoop:
     ptr_end_var: Optional[str] = None  # `%end` for pointer-IV or nonzero-start idx
     idx_init_var: Optional[str] = None  # `%start` for nonzero-start idx
     min_trip: int = 8
+    step_factor: int = 1
 
 
 def _parse_single_loop_header(
@@ -670,6 +750,7 @@ def _parse_single_loop_header(
     # Find step for every PHI and find the exit comparison variable
     steps: Dict[str, int] = {}
     exit_iv_next: Optional[str] = None
+    exit_pred: Optional[str] = None
     n_var: Optional[str] = None
     phi_next_set = {x[3] for x in norm_phis}
 
@@ -690,16 +771,16 @@ def _parse_single_loop_header(
             pred, lhs_c, rhs_c = m_ec.groups()
             if pred == "eq" and not cont_on_true:
                 if lhs_c in phi_next_set:
-                    exit_iv_next, n_var = lhs_c, rhs_c
+                    exit_iv_next, n_var, exit_pred = lhs_c, rhs_c, pred
                 elif rhs_c in phi_next_set:
-                    exit_iv_next, n_var = rhs_c, lhs_c
+                    exit_iv_next, n_var, exit_pred = rhs_c, lhs_c, pred
             elif pred == "ne" and cont_on_true:
                 if lhs_c in phi_next_set:
-                    exit_iv_next, n_var = lhs_c, rhs_c
+                    exit_iv_next, n_var, exit_pred = lhs_c, rhs_c, pred
                 elif rhs_c in phi_next_set:
-                    exit_iv_next, n_var = rhs_c, lhs_c
+                    exit_iv_next, n_var, exit_pred = rhs_c, lhs_c, pred
             elif pred == "ult" and cont_on_true and lhs_c in phi_next_set:
-                exit_iv_next, n_var = lhs_c, rhs_c
+                exit_iv_next, n_var, exit_pred = lhs_c, rhs_c, pred
 
     if len(steps) != len(norm_phis) or exit_iv_next is None or n_var is None:
         rejected["non_unit_step_or_exit"] += 1
@@ -713,6 +794,10 @@ def _parse_single_loop_header(
     u_factor = next(iter(unique_steps))
     if u_factor not in (1, 2, 4, 8):
         rejected["unsupported_step_factor"] += 1
+        return None
+    # B3 fix: `i_next < n` with step U > 1 executes ceil(n / U) iterations and exits at ceil(n / U) * U!
+    if exit_pred == "ult" and u_factor != 1:
+        rejected["ult_exit_with_unroll"] += 1
         return None
 
     # Pick the primary data-indexing IV (if 2 PHIs, the one that is NOT the exit-only niter, or first)
@@ -754,10 +839,7 @@ def _try_lift_single_block_loop(
             rejected["volatile_or_atomic"] += 1
             return None
         if " call " in f" {s} " or " invoke " in f" {s} ":
-            if not re.search(
-                r"@llvm\.(bitreverse\.(?:i8|v\d+i8)|fshl\.i8|fshr\.i8|vector\.reduce\.(?:or|xor)\.v\d+i8|experimental\.noalias\.scope\.decl|assume)",
-                s,
-            ):
+            if not _is_allowed_call(s, mode="single"):
                 rejected["unsupported_call"] += 1
                 return None
 
@@ -797,11 +879,13 @@ def _try_lift_single_block_loop(
     if niter_next is not None:
         skip_assigns.add(niter_next)
 
+    saw_store = False
+    load_after_store = False
+
     for ln in body_lines:
         s = _strip_meta(ln)
-        if s.startswith(("call ", "tail call ")):
-            if "@llvm.experimental.noalias.scope.decl" in s or "@llvm.assume" in s:
-                continue
+        if _is_ignorable_void_call(s):
+            continue
 
         # Store instruction (i8/i16/i32/i64)
         m_st = re.fullmatch(rf"store\s+i(8|16|32|64)\s+({A}),\s*ptr\s+({V}),\s*align\s+\d+", s)
@@ -814,6 +898,7 @@ def _try_lift_single_block_loop(
             if kind != "fwd":
                 rejected["reversed_store_unsupported"] += 1
                 return None
+            saw_store = True
             dst_stores.append((val_tok, base_p, sc, off, int(w_bits) // 8))
             continue
 
@@ -911,6 +996,8 @@ def _try_lift_single_block_loop(
         # Scalar `load i8` from buffer pointer
         m_ld = re.fullmatch(rf"load\s+i8,\s*ptr\s+({V}),\s*align\s+\d+", rhs)
         if m_ld and m_ld.group(1) in buf_ptrs:
+            if saw_store:
+                load_after_store = True
             bp, knd, sc, off, is_ep = buf_ptrs[m_ld.group(1)]
             src_loads.append((lhs, bp, knd, sc, off, 1, is_ep))
             continue
@@ -918,6 +1005,8 @@ def _try_lift_single_block_loop(
         # SLP vector `load <N x i8>` from buffer pointer (N in {2, 4, 8})
         m_vld = re.fullmatch(rf"load\s+<([248])\s+x\s+i8>,\s*ptr\s+({V}),\s*align\s+\d+", rhs)
         if m_vld and m_vld.group(2) in buf_ptrs:
+            if saw_store:
+                load_after_store = True
             nv = int(m_vld.group(1))
             bp, knd, sc, off, is_ep = buf_ptrs[m_vld.group(2)]
             if knd == "fwd":
@@ -1005,7 +1094,7 @@ def _try_lift_single_block_loop(
 
     if lut_bounds_checks:
         try:
-            prove(z.Not(z.And(*lut_bounds_checks)), "lut_in_bounds")
+            prove(z.Not(_z_and(lut_bounds_checks)), "lut_in_bounds")
         except Reject:
             rejected["lut_index_oob"] += 1
             return None
@@ -1058,7 +1147,7 @@ def _try_lift_single_block_loop(
         mat_bv = z.BitVecVal(mat_q, 64)
         mismatches = [out_syms[u] != _bv_gf2p8affine_byte(in_syms[u], mat_bv, imm8) for u in range(u_factor)]
         try:
-            prove(mismatches[0] if len(mismatches) == 1 else z.Or(*mismatches), "ir_bitperm_equiv")
+            prove(_z_or(mismatches), "ir_bitperm_equiv")
         except Reject:
             rejected["bitperm_smt_failed"] += 1
             return None
@@ -1068,7 +1157,13 @@ def _try_lift_single_block_loop(
             rejected["missing_avx2_for_bitperm"] += 1
             return None
         spec = BitPermSpec(matrix_qword=mat_q, imm8=imm8, reverse_bytes=is_rev, use_gfni=use_gfni)
-        induction_disjoint(1, 1, allow_equal=(not is_rev))
+        # B2 fix: grant `dst == src` equal-pointer exemption ONLY when every source load
+        # strictly precedes every destination store in program order!
+        allow_eq = (not is_rev) and (not load_after_store)
+        if dst_ptr == src_ptr and not allow_eq:
+            rejected["inplace_load_after_store"] += 1
+            return None
+        induction_disjoint(1, 1, allow_equal=allow_eq)
         return _MatchedLoop(
             func=fn,
             header_lbl=header_lbl,
@@ -1082,10 +1177,11 @@ def _try_lift_single_block_loop(
             spec=spec,
             in_stride=1,
             out_stride=1,
-            allow_equal_ptrs=(not is_rev),
+            allow_equal_ptrs=allow_eq,
             iv_next_var=iv_next,
             src_is_end_ptr=src_is_end_ptr,
             min_trip=32,
+            step_factor=u_factor,
         )
 
     # CASE 2: Family A — k-bit-per-byte Bit-Packing (in_stride in {2, 4, 8}, out_stride == 1, forward)
@@ -1123,7 +1219,7 @@ def _try_lift_single_block_loop(
                 mismatches.append(out_syms[u] != ref_acc)
 
             try:
-                prove(mismatches[0] if len(mismatches) == 1 else z.Or(*mismatches), f"ir_bitpack_k{k}_{bit_order}")
+                prove(_z_or(mismatches), f"ir_bitpack_k{k}_{bit_order}")
                 cand_spec = BitPackSpec(
                     k=k,
                     bit_order=bit_order,
@@ -1151,6 +1247,7 @@ def _try_lift_single_block_loop(
                         allow_equal_ptrs=False,
                         iv_next_var=iv_next,
                         min_trip=32 // g,
+                        step_factor=u_factor,
                     )
             except Reject:
                 continue
@@ -1189,7 +1286,7 @@ def _try_lift_single_block_loop(
                     mismatches.append(out_syms[u * g + m] != exp_bv)
 
             try:
-                prove(z.Or(*mismatches), f"ir_bitunpack_k{k}_{bit_order}")
+                prove(_z_or(mismatches), f"ir_bitunpack_k{k}_{bit_order}")
                 if "avx2" not in feats:
                     continue
                 cand_spec = BitUnpackSpec(
@@ -1214,6 +1311,7 @@ def _try_lift_single_block_loop(
                         allow_equal_ptrs=False,
                         iv_next_var=iv_next,
                         min_trip=32 // g,
+                        step_factor=u_factor,
                     )
             except Reject:
                 continue
@@ -1322,7 +1420,7 @@ def _try_lift_validating_pack_loop(
         if "volatile" in s or "atomic" in s:
             return None
         if " call " in f" {s} " or " invoke " in f" {s} ":
-            if not re.search(r"@llvm\.(experimental\.noalias\.scope\.decl|assume)", s):
+            if not _is_allowed_call(s, mode="none"):
                 return None
 
     idx_exprs: Dict[str, Tuple[int, int]] = {iv_var: (1, 0)}
@@ -1330,10 +1428,12 @@ def _try_lift_validating_pack_loop(
     src_loads: List[Tuple[str, str, int, int]] = []
     dst_stores: List[Tuple[str, str, int, int]] = []
     pure_stmts: List[Tuple[str, str]] = []
+    hdr_count = len(hdr_body)
 
-    for ln in combined:
+    for ln_idx, ln in enumerate(combined):
+        in_latch = ln_idx >= hdr_count
         s = _strip_meta(ln)
-        if s.startswith(("call ", "tail call ")) or s.startswith(f"{iv_next} =") or s.startswith(f"{l_cond_var} ="):
+        if _is_ignorable_void_call(s) or s.startswith(f"{iv_next} =") or s.startswith(f"{l_cond_var} ="):
             continue
         m_st = re.fullmatch(rf"store\s+i8\s+({A}),\s*ptr\s+({V}),\s*align\s+\d+", s)
         if m_st:
@@ -1374,6 +1474,9 @@ def _try_lift_validating_pack_loop(
                 continue
         m_ld = re.fullmatch(rf"load\s+i8,\s*ptr\s+({V}),\s*align\s+\d+", rhs)
         if m_ld and m_ld.group(1) in buf_ptrs:
+            if in_latch:
+                rejected["src_load_in_latch"] += 1
+                return None
             bp, sc, off = buf_ptrs[m_ld.group(1)]
             src_loads.append((lhs, bp, sc, off))
             continue
@@ -1472,7 +1575,7 @@ def _try_lift_validating_pack_loop(
             if sh > 0:
                 f_bv = f_bv << z.BitVecVal(sh, 8)
             ref_acc = ref_acc | f_bv
-        ref_valid = z.And(*ref_valid_terms)
+        ref_valid = _z_and(ref_valid_terms)
         mismatch = z.Or(ir_valid != ref_valid, z.And(ref_valid, y_bv != ref_acc))
         try:
             prove(mismatch, f"ir_val_bitpack_k{k}_{bit_order}")
@@ -1591,7 +1694,7 @@ def _try_lift_ptr_iv_loop(
         if "volatile" in s or "atomic" in s:
             return None
         if " call " in f" {s} " or " invoke " in f" {s} ":
-            if not re.search(r"@llvm\.(bitreverse\.i8|fshl\.i8|fshr\.i8|experimental\.noalias\.scope\.decl|assume)", s):
+            if not _is_allowed_call(s, mode="scalar"):
                 return None
 
     # --- Shape P1: Single `phi ptr` in-place byte loop ---
@@ -1607,7 +1710,7 @@ def _try_lift_ptr_iv_loop(
 
         for ln in body_lines:
             s = _strip_meta(ln)
-            if s.startswith(("call ", "tail call ")):
+            if _is_ignorable_void_call(s):
                 continue
             if re.fullmatch(
                 rf"{re.escape(p_next)}\s*=\s*getelementptr\s+(?:inbounds\s+)?(?:nuw\s+)?(?:nusw\s+)?i8,\s*ptr\s+{re.escape(p_var)},\s*i64\s+1",
@@ -1629,6 +1732,8 @@ def _try_lift_ptr_iv_loop(
                 continue
             m_ld = re.fullmatch(rf"({V})\s*=\s*load\s+i8,\s*ptr\s+{re.escape(p_var)},\s*align\s+\d+", s)
             if m_ld:
+                if stores_seen > 0:
+                    return None
                 loads_seen += 1
                 src_val_var = m_ld.group(1)
                 continue
@@ -1719,10 +1824,11 @@ def _try_lift_ptr_iv_loop(
         pure_stmts = []
         loads_seen = 0
         stores_seen = 0
+        load_after_store_p2 = False
 
         for ln in body_lines:
             s = _strip_meta(ln)
-            if s.startswith(("call ", "tail call ")):
+            if _is_ignorable_void_call(s):
                 continue
             if re.fullmatch(
                 rf"{re.escape(idx_next)}\s*=\s*add\s+(?:(?:nuw|nsw)\s+)*i64\s+{re.escape(idx_var)},\s*1",
@@ -1758,6 +1864,8 @@ def _try_lift_ptr_iv_loop(
                 continue
             m_ld = re.fullmatch(rf"({V})\s*=\s*load\s+i8,\s*ptr\s+({V}),\s*align\s+\d+", s)
             if m_ld and m_ld.group(2) == src_ptr_var:
+                if stores_seen > 0:
+                    load_after_store_p2 = True
                 loads_seen += 1
                 src_val_var = m_ld.group(1)
                 continue
@@ -1811,7 +1919,8 @@ def _try_lift_ptr_iv_loop(
         except Reject:
             return None
         spec = BitPermSpec(matrix_qword=mat_q, imm8=imm8, reverse_bytes=False, use_gfni=("gfni" in feats))
-        induction_disjoint(1, 1, allow_equal=True)
+        allow_eq_p2 = not load_after_store_p2
+        induction_disjoint(1, 1, allow_equal=allow_eq_p2)
         return _MatchedLoop(
             func=fn,
             header_lbl=header_lbl,
@@ -1825,7 +1934,7 @@ def _try_lift_ptr_iv_loop(
             spec=spec,
             in_stride=1,
             out_stride=1,
-            allow_equal_ptrs=True,
+            allow_equal_ptrs=allow_eq_p2,
             iv_next_var=idx_next,
             ptr_iv_mode="idx_and_dst_ptr",
             ptr_end_var=idx_end,
@@ -1943,6 +2052,17 @@ def _rewrite_function_with_match(
         actual_src = match.src_ptr
         actual_n = match.n_var
 
+    if match.step_factor > 1:
+        guard_lines.extend([
+            f"  %{pfx}.step_rem = and i64 {actual_n}, {match.step_factor - 1}",
+            f"  %{pfx}.step_ok = icmp eq i64 %{pfx}.step_rem, 0",
+        ])
+        if extra_ok is not None:
+            guard_lines.append(f"  %{pfx}.extra_ok = and i1 {extra_ok}, %{pfx}.step_ok")
+            extra_ok = f"%{pfx}.extra_ok"
+        else:
+            extra_ok = f"%{pfx}.step_ok"
+
     guard_lines.extend([
         f"  %{pfx}.ge_min = icmp uge i64 {actual_n}, {match.min_trip}",
         f"  %{pfx}.le_max = icmp ule i64 {actual_n}, {max_n}",
@@ -1968,32 +2088,67 @@ def _rewrite_function_with_match(
         ])
     else:
         guard_lines.append(f"  %{pfx}.disj = or i1 %{pfx}.disj0, false")
-    guard_lines.extend([
-        f"  %{pfx}.ok1 = and i1 %{pfx}.len_ok, %{pfx}.nw",
-        f"  %{pfx}.ok = and i1 %{pfx}.ok1, %{pfx}.disj",
-        f"  br i1 %{pfx}.ok, label %{call_lbl}, label %{match.header_lbl}",
-        "",
-        f"{call_lbl}:",
-    ])
 
     is_pack = isinstance(match.spec, BitPackSpec)
     is_val = is_pack and match.spec.has_validation
     if is_val:
+        # B1 fix: page-safe 4 KiB chunking loop around validating leaf calls so 32-byte
+        # vector loads NEVER cross into a following PROT_NONE page past an invalid byte!
+        page_lbl = f"{pfx}.page"
+        cont_lbl = f"{pfx}.cont"
+        in_sh = in_s.bit_length() - 1
         guard_lines.extend([
-            f"  %{pfx}.done = call i64 @{sym}(ptr {match.dst_ptr}, ptr {actual_src}, i64 {actual_n})",
-            f"  %{pfx}.all_ok = icmp eq i64 %{pfx}.done, {actual_n}",
-            f"  br i1 %{pfx}.all_ok, label %{match.exit_lbl}, label %{resume_lbl}",
+            f"  %{pfx}.ok1 = and i1 %{pfx}.len_ok, %{pfx}.nw",
+            f"  %{pfx}.ok = and i1 %{pfx}.ok1, %{pfx}.disj",
+            f"  br i1 %{pfx}.ok, label %{page_lbl}, label %{match.header_lbl}",
+            "",
+            f"{page_lbl}:",
+            f"  %{pfx}.cur_i = phi i64 [ 0, %{guard_lbl} ], [ %{pfx}.next_i, %{cont_lbl} ]",
+            f"  %{pfx}.rem = sub i64 {actual_n}, %{pfx}.cur_i",
+            f"  %{pfx}.src_off = mul i64 %{pfx}.cur_i, {in_s}",
+            f"  %{pfx}.cur_src_i = add i64 %{pfx}.src_i, %{pfx}.src_off",
+            f"  %{pfx}.pg_off = and i64 %{pfx}.cur_src_i, 4095",
+            f"  %{pfx}.pg_rem_b = sub i64 4096, %{pfx}.pg_off",
+            f"  %{pfx}.pg_rem_g = lshr i64 %{pfx}.pg_rem_b, {in_sh}",
+            f"  %{pfx}.use_pg = icmp ult i64 %{pfx}.pg_rem_g, %{pfx}.rem",
+            f"  %{pfx}.chunk = select i1 %{pfx}.use_pg, i64 %{pfx}.pg_rem_g, i64 %{pfx}.rem",
+            f"  %{pfx}.chunk_ok = icmp uge i64 %{pfx}.chunk, {match.min_trip}",
+            f"  br i1 %{pfx}.chunk_ok, label %{call_lbl}, label %{resume_lbl}",
+            "",
+            f"{call_lbl}:",
+            f"  %{pfx}.cur_dst = getelementptr i8, ptr {match.dst_ptr}, i64 %{pfx}.cur_i",
+            f"  %{pfx}.cur_src = getelementptr i8, ptr {actual_src}, i64 %{pfx}.src_off",
+            f"  %{pfx}.done = call i64 @{sym}(ptr %{pfx}.cur_dst, ptr %{pfx}.cur_src, i64 %{pfx}.chunk)",
+            f"  %{pfx}.next_i = add i64 %{pfx}.cur_i, %{pfx}.done",
+            f"  %{pfx}.chunk_all_ok = icmp eq i64 %{pfx}.done, %{pfx}.chunk",
+            f"  %{pfx}.all_ok = icmp eq i64 %{pfx}.next_i, {actual_n}",
+            f"  %{pfx}.go_exit = and i1 %{pfx}.chunk_all_ok, %{pfx}.all_ok",
+            f"  br i1 %{pfx}.go_exit, label %{match.exit_lbl}, label %{cont_lbl}",
+            "",
+            f"{cont_lbl}:",
+            f"  br i1 %{pfx}.chunk_all_ok, label %{page_lbl}, label %{resume_lbl}",
             "",
             f"{resume_lbl}:",
+            f"  %{pfx}.resume_i = phi i64 [ %{pfx}.cur_i, %{page_lbl} ], [ %{pfx}.next_i, %{cont_lbl} ]",
             f"  br label %{match.header_lbl}",
         ])
     elif is_pack:
         guard_lines.extend([
+            f"  %{pfx}.ok1 = and i1 %{pfx}.len_ok, %{pfx}.nw",
+            f"  %{pfx}.ok = and i1 %{pfx}.ok1, %{pfx}.disj",
+            f"  br i1 %{pfx}.ok, label %{call_lbl}, label %{match.header_lbl}",
+            "",
+            f"{call_lbl}:",
             f"  %{pfx}.done = call i64 @{sym}(ptr {match.dst_ptr}, ptr {actual_src}, i64 {actual_n})",
             f"  br label %{match.exit_lbl}",
         ])
     else:
         guard_lines.extend([
+            f"  %{pfx}.ok1 = and i1 %{pfx}.len_ok, %{pfx}.nw",
+            f"  %{pfx}.ok = and i1 %{pfx}.ok1, %{pfx}.disj",
+            f"  br i1 %{pfx}.ok, label %{call_lbl}, label %{match.header_lbl}",
+            "",
+            f"{call_lbl}:",
             f"  call void @{sym}(ptr {match.dst_ptr}, ptr {actual_src}, i64 {actual_n})",
             f"  br label %{match.exit_lbl}",
         ])
@@ -2021,7 +2176,7 @@ def _rewrite_function_with_match(
                 ln,
             )
             if is_val and ln.strip().startswith(f"{match.iv_var} ="):
-                new_ln = new_ln.rstrip() + f", [ %{pfx}.done, %{resume_lbl} ]"
+                new_ln = new_ln.rstrip() + f", [ %{pfx}.resume_i, %{resume_lbl} ]"
             out_lines[k] = new_ln
 
     # Update existing exit_lbl PHIs referencing latch_lbl
@@ -2104,11 +2259,22 @@ def rewrite(
             if reserved and (fn.name, blk_lbl) in reserved:
                 rejected["already_rewritten"] += 1
                 continue
-            m = _try_lift_single_block_loop(fn, blk_lbl, const_globals, feats, rejected)
-            if m is None:
-                m = _try_lift_validating_pack_loop(fn, blk_lbl, const_globals, feats, rejected)
-            if m is None:
-                m = _try_lift_ptr_iv_loop(fn, blk_lbl, const_globals, feats, rejected)
+            m: Optional[_MatchedLoop] = None
+            for lifter in (
+                _try_lift_single_block_loop,
+                _try_lift_validating_pack_loop,
+                _try_lift_ptr_iv_loop,
+            ):
+                try:
+                    m = lifter(fn, blk_lbl, const_globals, feats, rejected)
+                except Reject:
+                    rejected["lifter_rejected"] += 1
+                    m = None
+                except Exception:
+                    rejected["lifter_exception"] += 1
+                    m = None
+                if m is not None:
+                    break
             if m is not None:
                 matched = m
                 break

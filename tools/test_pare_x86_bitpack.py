@@ -39,7 +39,12 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from pare_x86_bitpack.antt_cert import DEFAULT_CERT_DIR, certify_kernel_antt
-from pare_x86_bitpack.ir_rewrite import compute_effective_features, rewrite
+from pare_x86_bitpack.ir_rewrite import (
+    _parse_llvm_cstr,
+    compute_effective_features,
+    parse_immutable_byte_globals,
+    rewrite,
+)
 from pare_x86_bitpack.proof import certify, digest, embed, linked, synth
 from pare_x86_bitpack.smt_verify import VerificationError, verify_kernel
 from pare_x86_bitpack.synth import (
@@ -771,6 +776,328 @@ attributes #0 = { "target-features"="+avx2,+bmi2,+gfni" }
 '''
         _, sites, _, _ = rewrite(ir)
         self.assertEqual(sites, [], "Trap 20: volatile load must be rejected!")
+
+    def test_trap_21_b1_validating_packer_page_guard_overstated_bound(self) -> None:
+        # B1: Validating early-exit packer called with overstated n_groups=4096 when src ends
+        # right after the first invalid group before a PROT_NONE guard page MUST NOT fault!
+        hex_dec_bytes = bytearray([0xFF] * 256)
+        for i in range(10):
+            hex_dec_bytes[ord("0") + i] = i
+        for i in range(6):
+            hex_dec_bytes[ord("a") + i] = 10 + i
+            hex_dec_bytes[ord("A") + i] = 10 + i
+        tbl_cstr = "".join(f"\\{b:02X}" for b in hex_dec_bytes)
+        ir = f'''
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+@HEX_DEC = private unnamed_addr constant [256 x i8] c"{tbl_cstr}", align 1
+define i64 @b1_hex_decode(ptr %dst, ptr %src, i64 %n) #0 {{
+entry:
+  %c0 = icmp eq i64 %n, 0
+  br i1 %c0, label %exit, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %in, %latch ]
+  %i2 = shl nuw i64 %i, 1
+  %i21 = or disjoint i64 %i2, 1
+  %p0 = getelementptr inbounds i8, ptr %src, i64 %i2
+  %p1 = getelementptr inbounds i8, ptr %src, i64 %i21
+  %a0 = load i8, ptr %p0, align 1
+  %a1 = load i8, ptr %p1, align 1
+  %z0 = zext i8 %a0 to i64
+  %z1 = zext i8 %a1 to i64
+  %t0 = getelementptr inbounds [256 x i8], ptr @HEX_DEC, i64 0, i64 %z0
+  %t1 = getelementptr inbounds [256 x i8], ptr @HEX_DEC, i64 0, i64 %z1
+  %h = load i8, ptr %t0, align 1
+  %l = load i8, ptr %t1, align 1
+  %hl = or i8 %h, %l
+  %bad = icmp eq i8 %hl, -1
+  br i1 %bad, label %err, label %latch
+latch:
+  %hs = shl i8 %h, 4
+  %y = or i8 %hs, %l
+  %q = getelementptr inbounds i8, ptr %dst, i64 %i
+  store i8 %y, ptr %q, align 1
+  %in = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %in, %n
+  br i1 %done, label %exit, label %loop
+err:
+  ret i64 %i
+exit:
+  ret i64 %n
+}}
+attributes #0 = {{ nounwind "target-features"="+avx2,+bmi2,+gfni" }}
+'''
+        rw_text, sites, specs, _ = rewrite(ir)
+        self.assertEqual(len(sites), 1, "B1 validating hex decoder should be rewritten with page guard")
+        self.assertIn(".page:", rw_text, "B1 rewrite must emit 4 KiB page-chunking guard")
+        env = dict(os.environ)
+        env["PATH"] = "/home/micah/envs/simd-bridge/bin:/home/micah/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+        with tempfile.TemporaryDirectory(prefix="pare_bp_b1_") as td:
+            tdp = Path(td)
+            ll_rw = tdp / "rw.ll"
+            obj_rw = tdp / "rw.o"
+            obj_emb = tdp / "emb.o"
+            so_rw = tdp / "libb1.so"
+            ll_rw.write_text(rw_text)
+            r = subprocess.run(
+                [str(PARE_LLVM), "compile-ll", str(ll_rw), "--verify", "-o", str(obj_rw)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, f"B1 compile-ll failed:\n{r.stderr}")
+            embed(specs, obj_emb)
+            subprocess.run(["cc", "-shared", "-o", str(so_rw), str(obj_rw), str(obj_emb)], check=True)
+            lib = ctypes.CDLL(str(so_rw))
+            fn = lib.b1_hex_decode
+            fn.restype = ctypes.c_size_t
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+            hexd = b"0123456789abcdef"
+            # Test both single-page (0, 1, 15, 16, 17, 40, 100) and multi-page (2048, 2100) buffers
+            # ending immediately before a PROT_NONE guard page, with overstated capacity n_groups=4096!
+            for valid in (0, 1, 15, 16, 17, 40, 100, 2048, 2100):
+                total = 2 * valid + 2
+                src_bytes = bytes(hexd[(k * 7 + 3) % 16] for k in range(2 * valid)) + b"\x00\x00"
+                with _GuardedBuf(total) as sb:
+                    sb.write(src_bytes)
+                    dst_buf = (ctypes.c_ubyte * 4096)(*([0xEE] * 4096))
+                    got = int(fn(ctypes.addressof(dst_buf), sb.ptr, 4096))
+                    self.assertEqual(got, valid, f"B1 overstated bound failed for valid={valid}")
+                    exp_out, exp_ret = bitpack_reference(src_bytes, next(iter(specs.values())))
+                    self.assertEqual(exp_ret, valid)
+                    self.assertEqual(bytes(dst_buf[:valid]), exp_out)
+                    self.assertEqual(bytes(dst_buf[valid:valid + 8]), bytes([0xEE] * 8))
+
+    def test_trap_22_b2_load_after_store_disables_equal_ptrs(self) -> None:
+        # B2: A reload of src[i] AFTER store to dst[i] must NOT get allow_equal_ptrs=True!
+        ir = '''
+target triple = "x86_64-unknown-linux-gnu"
+define void @inv_pairs(ptr %dst, ptr %src, i64 %n) #0 {
+entry:
+  %c0 = icmp eq i64 %n, 0
+  br i1 %c0, label %exit, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %in, %loop ]
+  %p0 = getelementptr inbounds i8, ptr %src, i64 %i
+  %a0 = load i8, ptr %p0, align 1
+  %x0 = xor i8 %a0, -1
+  %q0 = getelementptr inbounds i8, ptr %dst, i64 %i
+  store i8 %x0, ptr %q0, align 1
+  %a0b = load i8, ptr %p0, align 1
+  %i1 = or disjoint i64 %i, 1
+  %p1 = getelementptr inbounds i8, ptr %src, i64 %i1
+  %a1 = load i8, ptr %p1, align 1
+  %t = xor i8 %a1, %a0
+  %t2 = xor i8 %t, %a0b
+  %x1 = xor i8 %t2, -1
+  %q1 = getelementptr inbounds i8, ptr %dst, i64 %i1
+  store i8 %x1, ptr %q1, align 1
+  %in = add nuw nsw i64 %i, 2
+  %done = icmp eq i64 %in, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+attributes #0 = { "target-features"="+avx2,+bmi2,+gfni" }
+'''
+        _, sites, _, _ = rewrite(ir)
+        for s in sites:
+            self.assertFalse(s["allow_equal_ptrs"], "B2: load-after-store must NEVER grant allow_equal_ptrs=True!")
+
+    def test_trap_23_b3_ult_exit_with_step_gt_1_rejected(self) -> None:
+        # B3: step-2 loop with `ult` exit runs ceil(n/2) iterations; MUST be rejected!
+        ir = '''
+target triple = "x86_64-unknown-linux-gnu"
+define i64 @inv_step2(ptr %dst, ptr %src, i64 %n) #0 {
+entry:
+  %c0 = icmp eq i64 %n, 0
+  br i1 %c0, label %exit, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %in, %loop ]
+  %p0 = getelementptr inbounds i8, ptr %src, i64 %i
+  %a0 = load i8, ptr %p0, align 1
+  %x0 = xor i8 %a0, -1
+  %q0 = getelementptr inbounds i8, ptr %dst, i64 %i
+  store i8 %x0, ptr %q0, align 1
+  %i1 = or disjoint i64 %i, 1
+  %p1 = getelementptr inbounds i8, ptr %src, i64 %i1
+  %a1 = load i8, ptr %p1, align 1
+  %x1 = xor i8 %a1, -1
+  %q1 = getelementptr inbounds i8, ptr %dst, i64 %i1
+  store i8 %x1, ptr %q1, align 1
+  %in = add nuw nsw i64 %i, 2
+  %cont = icmp ult i64 %in, %n
+  br i1 %cont, label %loop, label %exit
+exit:
+  %r = phi i64 [ 0, %entry ], [ %in, %loop ]
+  ret i64 %r
+}
+attributes #0 = { "target-features"="+avx2,+bmi2,+gfni" }
+'''
+        _, sites, _, rej = rewrite(ir)
+        self.assertEqual(sites, [], "B3: step > 1 with ult exit must be rejected!")
+        self.assertGreater(rej["ult_exit_with_unroll"], 0)
+
+    def test_trap_24_b4_llvm_cstr_backslash_unescape(self) -> None:
+        # B4: LLVM IR c"..." prints literal backslash (0x5C) as `\\`!
+        self.assertEqual(_parse_llvm_cstr(r"\\ab.\\/|-_+=<>[]*"), b"\\ab.\\/|-_+=<>[]*")
+        self.assertEqual(_parse_llvm_cstr(r"\\41\\zz"), b"\\41\\zz")
+        self.assertEqual(_parse_llvm_cstr(r"\5C\00\FF"), b"\\\x00\xff")
+        self.assertIsNone(_parse_llvm_cstr(r"\zz"))
+        self.assertIsNone(_parse_llvm_cstr("abc\\"))
+
+    def test_trap_25_b5_quoted_side_effect_call_matching_intrinsic_substring(self) -> None:
+        # B5: Side-effecting call `@"tick@llvm.assume"()` must NEVER match call allow-list!
+        ir = '''
+target triple = "x86_64-unknown-linux-gnu"
+@cnt = global i64 0
+define void @"tick@llvm.assume"() {
+  %v = load i64, ptr @cnt
+  %w = add i64 %v, 1
+  store i64 %w, ptr @cnt
+  ret void
+}
+define i64 @f(ptr %dst, ptr %src, i64 %n) #0 {
+entry:
+  %c0 = icmp eq i64 %n, 0
+  br i1 %c0, label %exit, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %in, %loop ]
+  %sp = getelementptr inbounds i8, ptr %src, i64 %i
+  %b = load i8, ptr %sp, align 1
+  %y = xor i8 %b, -1
+  %dp = getelementptr inbounds i8, ptr %dst, i64 %i
+  store i8 %y, ptr %dp, align 1
+  call void @"tick@llvm.assume"()
+  %in = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %in, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  %r = load i64, ptr @cnt
+  ret i64 %r
+}
+attributes #0 = { "target-features"="+avx2,+bmi2,+gfni" }
+'''
+        _, sites, _, rej = rewrite(ir)
+        self.assertEqual(sites, [], "B5: quoted side-effecting callee containing @llvm.assume must be rejected!")
+        self.assertGreater(rej["unsupported_call"], 0)
+
+    def test_trap_26_b6_narrow_table_gep_index_rejected(self) -> None:
+        # B6: i4 GEP index into [256 x i8] table must be rejected!
+        tbl_cstr = "".join(f"\\{(j & 15) if j < 16 else (15 - (j & 15)):02X}" for j in range(256))
+        ir = f'''
+target triple = "x86_64-unknown-linux-gnu"
+@T = private unnamed_addr constant [256 x i8] c"{tbl_cstr}", align 1
+define void @f(ptr %dst, ptr %src, i64 %n) #0 {{
+entry:
+  %c0 = icmp eq i64 %n, 0
+  br i1 %c0, label %exit, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %in, %loop ]
+  %i2 = shl nuw i64 %i, 1
+  %i21 = or disjoint i64 %i2, 1
+  %p0 = getelementptr inbounds i8, ptr %src, i64 %i2
+  %a0 = load i8, ptr %p0, align 1
+  %n0 = trunc i8 %a0 to i4
+  %t0 = getelementptr [256 x i8], ptr @T, i64 0, i4 %n0
+  %c0v = load i8, ptr %t0, align 1
+  %p1 = getelementptr inbounds i8, ptr %src, i64 %i21
+  %a1 = load i8, ptr %p1, align 1
+  %n1 = trunc i8 %a1 to i4
+  %t1 = getelementptr [256 x i8], ptr @T, i64 0, i4 %n1
+  %c1v = load i8, ptr %t1, align 1
+  %h = shl i8 %c0v, 4
+  %l = and i8 %c1v, 15
+  %y = or disjoint i8 %h, %l
+  %q = getelementptr inbounds i8, ptr %dst, i64 %i
+  store i8 %y, ptr %q, align 1
+  %in = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %in, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}}
+attributes #0 = {{ "target-features"="+avx2,+bmi2,+gfni" }}
+'''
+        _, sites, _, _ = rewrite(ir)
+        self.assertEqual(sites, [], "B6: narrow i4 GEP index into [256 x i8] table must be rejected!")
+
+    def test_trap_27_b7_externally_initialized_constant_rejected(self) -> None:
+        # B7: `externally_initialized constant` globals MUST NOT be treated as immutable LUTs!
+        ir = '@T = local_unnamed_addr externally_initialized constant [16 x i8] c"0123456789abcdef", align 1\n'
+        self.assertEqual(parse_immutable_byte_globals(ir), {}, "B7: externally_initialized global must be ignored!")
+
+    def test_trap_28_b8_single_lut_lookup_no_bitwuzla_crash(self) -> None:
+        # B8: Single LUT lookup previously emitted unary `(and x)` to Bitwuzla and crashed
+        # the entire module rewrite! Verify BOTH an affine single-LUT (`x | 0x20` -> rewritten)
+        # AND a non-affine single-LUT (`(x + 1) & 0xFF` -> cleanly rejected) alongside `bit_reverse`.
+        fold_cstr = "".join(f"\\{(i | 0x20):02X}" for i in range(256))
+        inc_cstr = "".join(f"\\{((i + 1) & 0xFF):02X}" for i in range(256))
+        ir = f'''
+target triple = "x86_64-unknown-linux-gnu"
+@FOLD = private unnamed_addr constant [256 x i8] c"{fold_cstr}", align 1
+@INC = private unnamed_addr constant [256 x i8] c"{inc_cstr}", align 1
+declare i8 @llvm.bitreverse.i8(i8)
+define void @fold_map(ptr %dst, ptr %src, i64 %n) #0 {{
+entry:
+  %c0 = icmp eq i64 %n, 0
+  br i1 %c0, label %exit, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %in, %loop ]
+  %sp = getelementptr inbounds i8, ptr %src, i64 %i
+  %b = load i8, ptr %sp, align 1
+  %z = zext i8 %b to i64
+  %tp = getelementptr inbounds [256 x i8], ptr @FOLD, i64 0, i64 %z
+  %v = load i8, ptr %tp, align 1
+  %dp = getelementptr inbounds i8, ptr %dst, i64 %i
+  store i8 %v, ptr %dp, align 1
+  %in = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %in, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}}
+define void @inc_map(ptr %dst, ptr %src, i64 %n) #0 {{
+entry:
+  %c0 = icmp eq i64 %n, 0
+  br i1 %c0, label %exit, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %in, %loop ]
+  %sp = getelementptr inbounds i8, ptr %src, i64 %i
+  %b = load i8, ptr %sp, align 1
+  %z = zext i8 %b to i64
+  %tp = getelementptr inbounds [256 x i8], ptr @INC, i64 0, i64 %z
+  %v = load i8, ptr %tp, align 1
+  %dp = getelementptr inbounds i8, ptr %dst, i64 %i
+  store i8 %v, ptr %dp, align 1
+  %in = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %in, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}}
+define void @bit_reverse(ptr %dst, ptr %src, i64 %n) #0 {{
+entry:
+  %c0 = icmp eq i64 %n, 0
+  br i1 %c0, label %exit, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %in, %loop ]
+  %sp = getelementptr inbounds i8, ptr %src, i64 %i
+  %b = load i8, ptr %sp, align 1
+  %r = call i8 @llvm.bitreverse.i8(i8 %b)
+  %dp = getelementptr inbounds i8, ptr %dst, i64 %i
+  store i8 %r, ptr %dp, align 1
+  %in = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %in, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}}
+attributes #0 = {{ "target-features"="+avx2,+bmi2,+gfni" }}
+'''
+        _, sites, _, rej = rewrite(ir)
+        self.assertEqual([s["function"] for s in sites], ["fold_map", "bit_reverse"], "B8: affine single-LUT and bit_reverse must both rewrite cleanly!")
+        self.assertGreater(rej["not_gf2_affine"], 0)
 
 
 # ===========================================================================
