@@ -506,6 +506,12 @@ impl Report {
                     {
                         let kind = if self.constants.get(id).is_some_and(|v| rewrite::iupac(v)) {
                             "iupac"
+                        } else if self
+                            .constants
+                            .get(id)
+                            .is_some_and(|v| rewrite::dna_revcomp(v))
+                        {
+                            "dna_revcomp"
                         } else if rhs.contains("constant ") {
                             "constant"
                         } else {
@@ -1615,8 +1621,12 @@ impl<'a> Loop<'a> {
                 dst[0].addr.step
             ),
         );
-        if kind == "iupac" && src[0].addr.step < 0 && dst[0].addr.step > 0 {
-            hit.cert = Some("lut:iupac_revcomp_u8");
+        if src[0].addr.step < 0 && dst[0].addr.step > 0 {
+            if kind == "iupac" {
+                hit.cert = Some("lut:iupac_revcomp_u8");
+            } else if kind == "dna_revcomp" {
+                hit.cert = Some("lut:dna_revcomp");
+            }
         }
         hit.streams = vec![src[0].addr.base.into(), dst[0].addr.base.into()];
         Some(hit)

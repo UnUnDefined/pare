@@ -44,13 +44,24 @@ pub(super) fn byte_array(rhs: &str) -> Option<Vec<u8>> {
 
 // A reverse index alone says nothing about the lookup table. Compare the
 // entire initializer, including case folding and all non-alphabet bytes.
-pub(super) fn iupac(bytes: &[u8]) -> bool {
+pub(super) fn dna_revcomp(bytes: &[u8]) -> bool {
     bytes.len() == 256
         && (0..=255u8).all(|x| {
             let expected = b"ACGTUMRWSYKVHDBN"
                 .iter()
                 .position(|&c| c == x.to_ascii_uppercase())
                 .map_or(x, |n| b"TGCAAKYWSRMBDHVN"[n]);
+            bytes[x as usize] == expected
+        })
+}
+
+pub(super) fn iupac(bytes: &[u8]) -> bool {
+    bytes.len() == 256
+        && (0..=255u8).all(|x| {
+            let expected = b"AGCTYRWSKMDVHBNagctyrwskmdvhbn"
+                .iter()
+                .position(|&c| c == x)
+                .map_or(x, |n| b"TCGARYWSMKHBDVNtcgarywsmkhbdvn"[n]);
             bytes[x as usize] == expected
         })
 }

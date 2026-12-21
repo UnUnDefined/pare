@@ -986,10 +986,17 @@ done:
   ret void
 }
 """
-        for cert in ("lut:iupac_revcomp_u8", "lut:byte_table_revmap"):
+        for cert in ("lut:dna_revcomp", "lut:byte_table_revmap"):
             ll.write_text(template.replace("DATA", "".join(f"\\{v:02X}" for v in table)))
             self.assertEqual(scan(ll)["findings"][0]["rewrite_spec"]["cert_key"], cert)
             table[254] ^= 1
+        iupac = bytearray(range(256))
+        for c, y in zip(b"AGCTYRWSKMDVHBNagctyrwskmdvhbn", b"TCGARYWSMKHBDVNtcgarywsmkhbdvn", strict=True):
+            iupac[c] = y
+        for cert in ("lut:iupac_revcomp_u8", "lut:byte_table_revmap"):
+            ll.write_text(template.replace("DATA", "".join(f"\\{v:02X}" for v in iupac)))
+            self.assertEqual(scan(ll)["findings"][0]["rewrite_spec"]["cert_key"], cert)
+            iupac[254] ^= 1
 
     def test_vector_reductions_and_gate(self):
         path = self.work / "packed.ll"

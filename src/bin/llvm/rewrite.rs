@@ -632,11 +632,12 @@ unsafe fn rewrite(
     };
     if let (Some(hit), Some((_, bindings))) = (early, &site.early) {
         (a.LLVMBuildCondBr)(b, found.ok_or("missing search comparison")?, hit, exit);
+        emit.bind_exit(&path, exit, &site.incoming)?;
         emit.bind_exit(&path, hit, bindings)?;
     } else {
         (a.LLVMBuildBr)(b, exit);
+        emit.bind_exit(&path, exit, &site.incoming)?;
     }
-    emit.bind_exit(&path, exit, &site.incoming)?;
     if guard != pre {
         split_phis(a, b, header, pre, guard)
     }
