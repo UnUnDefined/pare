@@ -11,7 +11,7 @@ from pathlib import Path
 
 import iced_x86 as ic
 
-from . import antt, memo, uica, x86mem, x86native, x86sem as sem
+from . import antt, memo, trees, uica, x86mem, x86native, x86sem as sem
 from .isa import Certificate, FormalISA, Info, Unprovable
 
 _tools = str(Path(__file__).resolve().parents[1])
@@ -512,17 +512,20 @@ class X86_64(FormalISA):
                 out[i] = result
         requests = [request[:3] for request in requests]
         # A register certificate says the code asks nothing of the rest of the machine. With a
-        # load in it that is false whatever else holds, so the checker is not asked.
-        # And the model's tree for a conditional move branches on a flag it is not told, which
-        # none of the strategies follows: evaluating it only exhausts the checker.
+        # load in it that is false whatever else holds, so the first four strategies are not
+        # asked. And the model's tree for a conditional move branches on a flag it is not
+        # told, which none of them follows: evaluating it only exhausts the checker. Both go
+        # to the proofs that follow the model's effect tree (`trees`), with whatever the four
+        # leave undecided.
+        later = {}
         for i in list(pending):
             both = requests[i][0] + requests[i][1]
             if any(self.info(x).memory for x in both):
-                out[i] = Unprovable("antt: a memory access in a register certificate")
+                later[i] = Unprovable("antt: a memory access in a register certificate")
                 pending.remove(i)
             elif any(x.ins.condition_code != ic.ConditionCode.NONE
                      and sem.MNEMONIC.get(x.ins.mnemonic, "").startswith("CMOV") for x in both):
-                out[i] = Unprovable("antt: a conditional move, whose tree branches on a flag")
+                later[i] = Unprovable("antt: a conditional move, whose tree branches on a flag")
                 pending.remove(i)
         # Nearly every certificate is found by evaluation or by linear arithmetic. The two
         # strategies that rewrite are asked only for what those leave, and so is a second
@@ -546,6 +549,29 @@ class X86_64(FormalISA):
                     if out[i] is None:
                         out[i] = Unprovable("antt: " + why)
             pending = still
+        for i in pending:
+            later[i] = out[i]
+        for i, refusal in later.items():
+            out[i] = refusal
+        if later and os.getenv("PARE_X86OPT_TREES", "1") != "0":
+            order = sorted(later)
+            asked = []
+            for i in order:
+                before, after, _ = requests[i]
+                asked.append((self.job(*requests[i]),
+                              ([self.info(x).text for x in before], [self.info(x).text for x in after]),
+                              any(self.info(x).memory for x in before + after),
+                              self.copy_of(before[0]) if before else None))
+            try:
+                results = trees.certify(asked, Path(workdir) / "trees")
+            except (Unprovable, OSError) as failure:
+                results = [Unprovable(str(failure))] * len(asked)
+            for i, result in zip(order, results):
+                if isinstance(result, Certificate):
+                    out[i] = result
+                else:
+                    reason = str(result)
+                    out[i] = Unprovable(f"{later[i]}; {reason[6:] if reason.startswith('antt: ') else reason}")
         return out
 
     def shape(self, insn):

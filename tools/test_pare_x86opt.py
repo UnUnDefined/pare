@@ -23,7 +23,7 @@ import iced_x86 as ic
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from pare_x86opt import antt, driver, memo, uica, x86native  # noqa: E402
+from pare_x86opt import antt, driver, memo, trees, uica, x86native  # noqa: E402
 from pare_x86opt import x86sem as sem  # noqa: E402
 from pare_x86opt.asmfile import Assembly, module_asm  # noqa: E402
 from pare_x86opt.elfobj import Obj, differing_sections  # noqa: E402
@@ -370,27 +370,55 @@ class FormalModel(unittest.TestCase):
         self.assertIsInstance(wrong, Unprovable)
 
     def test_what_the_model_cannot_decide_is_refused_not_assumed(self):
-        """True, and proved by both solvers, but beyond every strategy: no certificate, so no
-        rewrite."""
-        cases = [(["cmpl %r14d,%r13d", "cmpl %r13d,%r14d"], ["cmpl %r14d,%r13d"], NO_FLAGS | {"zf"}),
-                 (["andb %r9b,%cl", "testb %cl,%cl"], ["andb %r9b,%cl"], ALL - {"af"})]
+        """True, and proved by both solvers, but beyond every strategy, the ones that follow
+        the effect tree included: no certificate, so no rewrite."""
+        cases = [(["andb %r9b,%cl", "testb %cl,%cl"], ["andb %r9b,%cl"], ALL - {"af"}),
+                 (["bswapq %rax", "bswapq %rax"], [], ALL),
+                 (["imulq $3,%rax,%rcx"], ["leaq (%rax,%rax,2),%rcx"], NO_FLAGS)]
         for before, after, live in cases:
-            self.isa.prove(code(*before), code(*after), frozenset(live))
+            self.isa.prove(code(*before), code(*after) if after else [], frozenset(live))
         for cert in self.batch(cases):
             self.assertIsInstance(cert, Unprovable)
 
-    def test_cmov_decodes_in_the_model_and_still_stops_evaluation(self):
+    def test_cmov_decodes_in_the_model_and_the_first_strategies_leave_it(self):
         """CMOV is not in the model's baseline dialect, so the certificate names the feature.
-        The model then branches on a flag it does not know, which no strategy here follows:
-        a window with a conditional move is refused, as it was, for a deeper reason."""
+        The model then branches on a flag it does not know, which evaluation does not follow:
+        with the later strategies switched off, a window with a conditional move is refused
+        as it was in Iter 13, and not by the decoder."""
         cmov, = code("cmovbl %ebp,%ebx")
         job = self.isa.job([cmov, cmov], [cmov], ALL)
         self.assertEqual(job.features, ("CMOV",))
         self.assertIn("Feature.cmov", antt.theorem(job))
-        cert, = self.batch([(["cmovbl %ebp,%ebx", "cmpq %rsi,%rdi", "addq %rsi,%rdi"],
-                             ["cmovbl %ebp,%ebx", "addq %rsi,%rdi"], ALL)])
+        os.environ["PARE_X86OPT_TREES"] = "0"
+        try:
+            cert, = self.batch([(["cmovbl %ebp,%ebx", "cmpq %rsi,%rdi", "addq %rsi,%rdi"],
+                                 ["cmovbl %ebp,%ebx", "addq %rsi,%rdi"], ALL)])
+        finally:
+            del os.environ["PARE_X86OPT_TREES"]
         self.assertIsInstance(cert, Unprovable)
         self.assertNotIn("in `p0`", str(cert))            # not the decoder any more
+
+    def test_a_verdict_line_that_says_more_than_the_counts_is_no_acceptance(self):
+        """The checker keeps "admitted" for a declaration that rests on an axiom it did not
+        accept, and for a file it stopped reading. Neither may count as a checked theorem."""
+        lines = {
+            "A": "5 declaration(s) admitted, 0 rejected, 0 with holes",
+            "B": "5 declaration(s) admitted, 0 rejected, 0 with holes; 4 from the cache ON TRUST, "
+                 "neither elaborated nor checked again (--no-cache checks everything)",
+            "C": "9 declaration(s) admitted (unchanged since it was last checked: loaded from the cache)",
+            "D": "4 declaration(s) admitted, 1 rejected (unchanged since it was last checked)",
+            "E": "1 declaration(s) admitted, 0 rejected, 0 with holes, 1 axiom",
+            "F": "3 declaration(s) admitted, 0 rejected, 0 with holes; stopped before the end of the file",
+            "G": "3 declaration(s) admitted, 0 rejected, 0 with holes, 2 with undetermined implicits",
+            "H": "3 declaration(s) admitted, 0 rejected, 1 with holes",
+        }
+        output = "".join(f"Lib/{name}.antt: {line}\n" for name, line in lines.items())
+        counted = antt.verdicts(output, "Lib")
+        whole = {name for name, (admitted, rejected, holes) in counted.items()
+                 if admitted and not rejected and not holes}
+        self.assertEqual(whole, {"A", "B", "C"})
+        self.assertEqual(set(counted), set(lines))        # each has a verdict: none is asked again
+        self.assertEqual(antt.verdicts(output + "antt-project.json: AxiomNotAccepted: ...\n", "Lib"), {})
 
     def test_a_load_is_not_a_register_computation(self):
         """The model answers a load by asking the machine: the theorem's `ret` cannot hold."""
@@ -409,6 +437,245 @@ class FormalModel(unittest.TestCase):
         self.assertEqual(text.count("cert true") + text.count("cert false"), 2)   # AF either way
         self.assertNotIn("axiom", text)
         self.assertNotIn("(t.flags.zf", antt.theorem(self.isa.job([test], [], NO_FLAGS)))
+
+
+# --- traps for the proofs that follow the model's effect tree --------------------------------
+
+@unittest.skipUnless(have_llvm() and antt.available() and trees.available(),
+                     "needs pare-llvm, AnTT with antt-core, the x86 model and the proof generator")
+class EffectTreeProofs(unittest.TestCase):
+    """The two shapes of theorem in `trees`, each put to the formal model alone: steps for
+    register windows (conditional moves, shifts, bit tests, bitwise identities), and a
+    bisimulation of effect trees for windows that touch memory. Every proof is checked by
+    `antt check` and then by the independent kernel."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.isa = X86_64()
+        cls.work = Path(tempfile.mkdtemp(prefix="pare-x86opt-trees-"))
+
+    def batch(self, cases):
+        requests = [(code(*before), code(*after) if after else [], frozenset(live))
+                    for before, after, live in cases]
+        return self.isa.certify_many(requests, self.work / self.id().rsplit(".", 1)[-1])
+
+    def certified(self, cases, family, memory=False):
+        for before, after, live in cases:       # true, by both solvers, before the model is asked
+            self.isa.prove(code(*before), code(*after) if after else [], frozenset(live), memory=memory)
+        for case, cert in zip(cases, self.batch(cases)):
+            self.assertNotIsInstance(cert, Unprovable, (case, cert))
+            self.assertEqual((cert.axioms, cert.verdict, cert.universal), ("none", "accepted", True))
+            self.assertTrue(cert.detail["strategy"].startswith(family), (case, cert.detail))
+            if family:
+                self.assertEqual(cert.detail["checked_by"], "antt check, then antt-core")
+            self.assertEqual(len(cert.theorem_sha256), 64)
+
+    def refused(self, cases):
+        for case, cert in zip(cases, self.batch(cases)):
+            self.assertIsInstance(cert, Unprovable, case)
+
+    def test_steps_decide_what_evaluation_and_arithmetic_left(self):
+        """Refused in Iter 13, each for want of a strategy: a compare with its operands
+        swapped, a conditional move in the window, an extension of what a conditional move
+        already extended, an exclusive-or undone."""
+        self.certified([
+            (["cmpl %r14d,%r13d", "cmpl %r13d,%r14d"], ["cmpl %r14d,%r13d"], NO_FLAGS | {"zf"}),
+            (["cmovbl %ebp,%ebx", "cmpq %rsi,%rdi", "addq %rsi,%rdi"], ["cmovbl %ebp,%ebx", "addq %rsi,%rdi"], ALL),
+            (["cmovbl %ebp,%ebx", "movl %ebx,%ebx"], ["cmovbl %ebp,%ebx"], ALL),
+            (["xorq %rcx,%rax", "xorq %rcx,%rax"], [], NO_FLAGS),
+        ], "steps-")
+
+    def test_steps_refuse_what_is_wrong(self):
+        self.refused([
+            # swapping a compare's operands keeps ZF and nothing else
+            (["cmpl %r14d,%r13d", "cmpl %r13d,%r14d"], ["cmpl %r14d,%r13d"], NO_FLAGS | {"zf", "cf"}),
+            (["cmpl %r14d,%r13d", "cmpl %r13d,%r14d"], ["cmpl %r14d,%r13d"], NO_FLAGS | {"zf", "sf"}),
+            # a conditional move is neither a move nor the opposite condition
+            (["cmovbl %ebp,%ebx"], ["movl %ebp,%ebx"], ALL),
+            (["cmovbl %ebp,%ebx"], ["cmovael %ebp,%ebx"], ALL),
+            (["cmovbl %ebp,%ebx"], [], ALL),              # it clears the upper half even when it does not move
+            # ... and a 64-bit one does not clear it
+            (["cmovbq %rbp,%rbx", "movl %ebx,%ebx"], ["cmovbq %rbp,%rbx"], ALL),
+            # a shift's flags are those of its result only if it shifted
+            (["shll %cl,%eax", "testl %eax,%eax"], ["shll %cl,%eax"], NO_FLAGS | {"zf"}),
+            (["shll $1,%eax", "testl %eax,%eax"], ["shll $1,%eax"], NO_FLAGS | {"zf", "cf"}),
+            (["btq $3,%rax", "btq $4,%rax"], ["btq $3,%rax"], NO_FLAGS | {"cf"}),
+            (["xorq %rcx,%rax", "xorq %rdx,%rax"], [], NO_FLAGS),
+            # reversing 32 bits twice is not nothing: it clears the upper half
+            (["bswapl %eax", "bswapl %eax"], [], ALL),
+        ])
+
+    def test_an_undefined_flag_is_not_the_other_sides_undefined_flag(self):
+        """AF is undefined after `and` and after `test`. The two sides resolve it apart (two
+        oracles in the statement), so with AF live nothing may be dropped: the removed `test`
+        would have left its own."""
+        self.refused([(["andl %ecx,%eax", "testl %eax,%eax"], ["andl %ecx,%eax"], NO_FLAGS | {"af"}),
+                      (["testl %eax,%eax", "testl %eax,%eax"], ["testl %eax,%eax"], NO_FLAGS | {"af"})])
+        self.certified([(["testl %eax,%eax", "testl %eax,%eax"], ["testl %eax,%eax"], ALL - {"af"})], "")
+
+    def test_bisimulation_drops_what_context_with_a_load_makes_redundant(self):
+        """A byte loaded with zero extension is still a byte after a byte addition and a
+        compare; a copy is still a copy after a load into a third register."""
+        self.certified([
+            (["movzbl 7(%rsi),%r8d", "addb $0xD0,%r8b", "cmpb $9,%r8b", "movzbl %r8b,%r8d"],
+             ["movzbl 7(%rsi),%r8d", "addb $0xD0,%r8b", "cmpb $9,%r8b"], ALL),
+            (["movq %rax,%rbx", "cmpq (%rsi),%rcx", "movq %rax,%rbx"], ["movq %rax,%rbx", "cmpq (%rsi),%rcx"], ALL),
+            (["movq %rax,%rbx", "movq (%rsi),%rcx", "movq %rax,%rbx"], ["movq %rax,%rbx", "movq (%rsi),%rcx"], ALL),
+        ], "bisim-tail")
+
+    def test_bisimulation_refuses_what_is_wrong(self):
+        self.refused([
+            # a 32-bit addition in between: no longer a byte
+            (["movzbl 7(%rsi),%r8d", "addl $0xD0,%r8d", "cmpb $9,%r8b", "movzbl %r8b,%r8d"],
+             ["movzbl 7(%rsi),%r8d", "addl $0xD0,%r8d", "cmpb $9,%r8b"], ALL),
+            # the load in between overwrites one side of the copy, or the other
+            (["movq %rax,%rbx", "movq (%rsi),%rax", "movq %rax,%rbx"], ["movq %rax,%rbx", "movq (%rsi),%rax"], ALL),
+            (["movq %rax,%rbx", "movq (%rsi),%rbx", "movq %rax,%rbx"], ["movq %rax,%rbx", "movq (%rsi),%rbx"], ALL),
+            # a dropped load is a request the original made and the replacement does not
+            (["movq (%rdi),%rax", "movq (%rdi),%rax"], ["movq (%rdi),%rax"], ALL),
+            (["movq (%rdi),%rax", "xorl %eax,%eax"], ["xorl %eax,%eax"], NO_FLAGS),
+            # a store dropped, or made of another register
+            (["movq %rax,(%rdi)", "movq %rax,(%rdi)"], ["movq %rax,(%rdi)"], ALL),
+            (["movq %rax,%rbx", "movq %rbx,(%rdi)"], ["movq %rax,%rbx", "movq %rcx,(%rdi)"], ALL),
+        ])
+
+    def test_a_copy_is_forwarded_into_any_instruction_that_touches_memory(self):
+        """One proof for every instruction: run both from the state in which the copy's two
+        registers are one term. Loads, stores, arithmetic on memory, indexed addresses."""
+        self.certified([
+            (["movq %rdi,%rax", "movq (%rax),%r12"], ["movq %rdi,%rax", "movq (%rdi),%r12"], ALL),
+            (["movq %rdi,%rax", "movq %rcx,8(%rax)"], ["movq %rdi,%rax", "movq %rcx,8(%rdi)"], ALL),
+            (["movq %rdi,%rax", "addq (%rax),%rdx"], ["movq %rdi,%rax", "addq (%rdi),%rdx"], ALL),
+            (["movq %rdi,%rax", "cmpb $0,(%rax,%rcx)"], ["movq %rdi,%rax", "cmpb $0,(%rdi,%rcx)"], ALL),
+            (["movq %rdi,%rax", "movq (%rax),%rax"], ["movq %rdi,%rax", "movq (%rdi),%rax"], ALL),
+        ], "bisim-forward", memory=True)        # the solvers model a store only with memory
+
+    def test_forwarding_refuses_what_is_wrong(self):
+        self.refused([
+            # a 32-bit copy is not the pointer
+            (["movl %edi,%eax", "movq (%rax),%r12"], ["movl %edi,%eax", "movq (%rdi),%r12"], ALL),
+            # another displacement, another register, another width, another value stored
+            (["movq %rdi,%rax", "movq 8(%rax),%r12"], ["movq %rdi,%rax", "movq 16(%rdi),%r12"], ALL),
+            (["movq %rdi,%rax", "movq (%rax),%r12"], ["movq %rdi,%rax", "movq (%rsi),%r12"], ALL),
+            (["movq %rdi,%rax", "movq (%rax),%r12"], ["movq %rdi,%rax", "movl (%rdi),%r12d"], ALL),
+            (["movq %rdi,%rax", "movq %rcx,8(%rax)"], ["movq %rdi,%rax", "movq %rdx,8(%rdi)"], ALL),
+            (["movq %rdi,%rax", "movb %cl,(%rax)"], ["movq %rdi,%rax", "movb %ch,(%rdi)"], ALL),
+        ])
+
+    def test_statements_quantify_over_everything_and_assume_nothing(self):
+        first, second = code("cmpl %r14d,%r13d", "cmpl %r13d,%r14d")
+        job = self.isa.job([first, second], [first], NO_FLAGS | {"zf"})
+        declarations, definitions = trees.steps_statement(job)
+        cert = "\n".join(declarations["cert"])
+        self.assertIn("(chP chQ : Nat → Nat → Bool) (aP aQ : Nat → Nat → Nat → Nat) (c : CpuModel) (r : Regs)", cert)
+        for claim in ("(t.rip ≡ r.rip + 3 # 64 + 3 # 64)", "(u.rip ≡ r.rip + 3 # 64)", "(t.flags.zf ≡ u.flags.zf)",
+                      "(Table.get t.gpr r31 ≡ Table.get u.gpr r31)", "(rest t ≡ rest u)", "≡ ret t)", "≡ ret u)"):
+            self.assertIn(claim, cert)
+        self.assertNotIn("t.flags.cf", cert)
+        self.assertEqual(declarations["p1"], ["unfoldable pub p1 : (i : Instr) × (decodeBytes (baseline Mode.long64 "
+                                              "[ Feature.cmov ]) [ 0x45 # 8, 0x39 # 8, 0xEE # 8 ] ≡ some i)"])
+        self.assertEqual(definitions, {})
+        load, add, cmp_, zext = code("movzbl 7(%rsi),%r8d", "addb $0xD0,%r8b", "cmpb $9,%r8b", "movzbl %r8b,%r8d")
+        job = self.isa.job([load, add, cmp_, zext], [load, add, cmp_], ALL)
+        declarations, definitions = trees.bisim_statement(job)
+        # every CpuModel and every register state, no premise: not mode, not alignment, not faults
+        self.assertEqual(declarations["cert"][0], "pub cert : (c : CpuModel) (r : Regs) → ProgEq LiveEq")
+        self.assertIn("rawStep p3.0 4 c s3", declarations["cert"][1])
+        self.assertTrue(definitions["LiveEq"].startswith("LiveEq t u = (t.rip ≡ u.rip + 4 # 64) × "))
+        self.assertTrue(definitions["LiveEq"].endswith(" × (rest t ≡ rest u)"))
+        for location in ("t.flags.cf", "t.flags.of", "Table.get t.gpr rsp", "Table.get t.gpr r8 ", "Table.get t.gpr r31"):
+            self.assertIn(location, definitions["LiveEq"])
+
+    def test_a_proof_must_state_what_this_pass_states(self):
+        """The generator's text is taken only where its imports, its decode claims and its
+        `cert` are this pass's own, and nothing is declared over a name the statement uses."""
+        first, second = code("cmpl %r14d,%r13d", "cmpl %r13d,%r14d")
+        asm = (["cmpl %r14d,%r13d", "cmpl %r13d,%r14d"], ["cmpl %r14d,%r13d"])
+        job = self.isa.job([first, second], [first], NO_FLAGS | {"zf"})
+        statement = trees.steps_statement(job)
+        text = trees.steps_module(job, asm, "simp_grind")
+        self.assertEqual(trees.vet(text, trees.STEP_HEADER, statement), text)
+        live = "      × (t.flags.zf ≡ u.flags.zf)\n"
+        self.assertIn(live, text)
+        doctored = [
+            text.replace(live, ""),                                             # a live flag left out
+            text.replace("(rest t ≡ rest u)", "(rest t ≡ rest t)"),             # the rest of the machine
+            text.replace("≡ ret u)", "≡ ret t)"),
+            text.replace("0xEE # 8 ] ≡ some i)", "0xF5 # 8 ] ≡ some i)"),       # other bytes than asked
+            text.replace("use X86.Machine.Prog\n", "use X86.Machine.Prog\nuse X86.Init.{Unit}\n"),
+            text + "unfoldable pub rest : Regs → Regs\nrest r = r\n",           # the vocabulary, redefined
+            text + "pub cert : Unit {0}\ncert = tt\n",                          # a second `cert`
+            text.replace("pub cert :", "axiom pub trust : Unit {0}\n\npub cert :"),
+            text.replace("(c : CpuModel) (r : Regs)\n    → (t u", "(c : CpuModel) (r : Regs) → r.flags.zf ≡ true\n    → (t u"),
+        ]
+        for n, wrong in enumerate(doctored):
+            self.assertNotEqual(wrong, text, n)
+            with self.assertRaises(Unprovable, msg=n):
+                trees.vet(wrong, trees.STEP_HEADER, statement)
+        copy, load = code("movq %rdi,%rax", "movq (%rax),%r12")
+        direct, = code("movq (%rdi),%r12")
+        job = self.isa.job([copy, load], [copy, direct], ALL)
+        statement = trees.bisim_statement(job)
+        text = trees.forward_module(job, ("rax", "rdi"))
+        one = " × (Table.get t.gpr r12 ≡ Table.get u.gpr r12)"
+        self.assertIn(one, text)
+        for wrong in (text.replace(one, "", 1), text.replace("→ ProgEq LiveEq\n", "→ ProgEq (λ t u. Unit {0})\n")):
+            self.assertNotEqual(wrong, text)
+            with self.assertRaises(Unprovable):
+                trees.vet(wrong, trees.FORWARD_HEADER, statement)
+        # and the copy's registers are hints: wrong ones fail in the checker, not here
+        results = trees.certify([(job, (["movq %rdi,%rax", "movq (%rax),%r12"], ["movq %rdi,%rax", "movq (%rdi),%r12"]),
+                                  True, ("rax", "rsi"))], self.work / "wrong-hint")
+        self.assertIsInstance(results[0], Unprovable)
+
+    def test_a_changed_definition_under_the_statements_certifies_nothing(self):
+        """`resolve`, `step`, `rawStep`, `rest` and `ProgEq` are what the statements mean. If
+        the generator's copy of them changes, here to one that answers every processor choice
+        "no", everything is refused until the change has been read and the digest renewed."""
+        prover, _ = trees.engine()
+        original = prover.PRELUDE_SRC
+        case = [(["cmpl %r14d,%r13d", "cmpl %r13d,%r14d"], ["cmpl %r14d,%r13d"], NO_FLAGS | {"zf"})]
+        try:
+            prover.PRELUDE_SRC = original.replace("(f (ch kc))", "(f false)")
+            self.assertNotEqual(prover.PRELUDE_SRC, original)
+            trees._SUPPORT = None
+            cert, = self.batch(case)
+            self.assertIsInstance(cert, Unprovable)
+            self.assertIn("vetted", str(cert))
+        finally:
+            prover.PRELUDE_SRC, trees._SUPPORT = original, None
+        self.assertEqual(trees.vocabulary(prover), trees.PINS)
+
+    def test_an_axiom_is_no_proof_and_the_second_checker_confirms_the_rest(self):
+        """A `cert` that rests on an axiom reads "admitted" in the first checker's count. It
+        is not confirmed. One sound module in the same run still is, by the kernel's own
+        word: "axioms: none" and "passed"."""
+        cheat = ("-- a claim with an axiom under it\nuse X86.Init.{Nat, ◌≡◌}\n\n"
+                 "axiom pub trust : (x : Nat) → x ≡ 0\n\npub cert : (x : Nat) → x ≡ 0\ncert x = trust x\n")
+        sound = ("-- a claim with a proof\nuse X86.Init.{Nat, refl, ◌≡◌}\n\n"
+                 "pub cert : (x : Nat) → x ≡ x\ncert x = refl\n")
+        self.assertEqual(trees._second_round({"Cheat": cheat}, self.work / "axiom"), set())
+        self.assertEqual(trees._second_round({"Cheat": cheat, "Sound": sound}, self.work / "mixed"), {"Sound"})
+        log = (self.work / "mixed" / "alone-1" / "kernel.log").read_text()
+        self.assertIn("axioms: none", log)
+        self.assertTrue(log.rstrip().endswith("passed"))
+
+    def test_end_to_end_with_a_load_in_the_window(self):
+        body = ["movzbl 7(%rsi),%r8d", "addb $0xD0,%r8b", "cmpb $9,%r8b", "movzbl %r8b,%r8d",
+                "movq %r8,%rax", "retq"]
+        optimizer, text = optimize(body, certificates="antt")
+        self.assertFalse(kept(text, "movzbl %r8b,%r8d"))
+        self.assertTrue(kept(text, "movzbl 7(%rsi),%r8d"))
+        self.assertEqual(optimizer.stats["applied_without_certificate"], 0)
+        strategies = [o["strategy"] for r in optimizer.rewrites for o in r["obligations"]]
+        self.assertIn("bisim-tail", strategies)
+        for rewrite in optimizer.rewrites:
+            for obligation in rewrite["obligations"]:
+                self.assertEqual((obligation["certificate"], obligation["axioms"]), ("accepted", "none"))
+        # the same window with the byte fact broken: both solvers refute it, nothing is asked
+        body[1] = "addl $0xD0,%r8d"
+        optimizer, text = optimize(body, certificates="antt")
+        self.assertTrue(text is None or kept(text, "movzbl %r8b,%r8d"))
 
 
 # --- traps for the engine --------------------------------------------------------------------
