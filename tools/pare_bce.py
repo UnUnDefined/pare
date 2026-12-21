@@ -930,6 +930,7 @@ def analyze(fn, layout, timeout, version, budget):
             if str(exc) != "counterexample":
                 del pending[b]
 
+    eliminated = {s["block"] for s in sites}
     claimed = set()
     if pending and len(sites) < budget:
         for loop in cfg.loops():
@@ -957,9 +958,11 @@ def analyze(fn, layout, timeout, version, budget):
                         continue
                     sites.append(dict(kind="eliminate", function=fn.symbol, **check,
                                       check_reason="inductive", proof=proof))
+                    eliminated.add(b)
                     del pending[b], reasons[b]
                 remaining = [pending[b] for b in blocks if b in pending]
                 if (version and remaining and len(sites) < budget
+                        and loop.pre not in eliminated
                         and not claimed.intersection([loop.pre, *loop.blocks])):
                     site = engine.version(remaining)
                     sites.append(site)

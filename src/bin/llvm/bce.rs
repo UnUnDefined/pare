@@ -707,7 +707,10 @@ impl Plan {
     unsafe fn check(m: &Module, x: &builders::Api, sites: Vec<Json>) -> Result<Self> {
         let mut functions = HashMap::new();
         let mut plan = Plan::default();
-        let mut occupied = HashSet::new();
+        let mut edge_blocks = HashSet::new();
+        let mut ver_blocks = HashSet::new();
+        let mut ver_pres = HashSet::new();
+        let mut ver_cuts = HashSet::new();
         for item in sites {
             let mut obj = item.object()?;
             let function = obj.text("function")?;
@@ -728,18 +731,25 @@ impl Plan {
                         return Err("unknown check_reason".into());
                     }
                     let edge = Edge::read(m.api, l, &mut obj)?;
-                    if !occupied.insert(edge.block) {
+                    if !edge_blocks.insert(edge.block)
+                        || ver_pres.contains(&edge.block)
+                        || ver_cuts.contains(&edge.block)
+                    {
                         return Err("overlapping BCE sites".into());
                     }
                     plan.edges.push(edge);
                 }
                 "version_loop" => {
                     let version = Version::read(m, x, l, &mut obj)?;
-                    if !occupied.insert(version.pre)
-                        || version.blocks.iter().any(|(bb, _)| !occupied.insert(*bb))
+                    if edge_blocks.contains(&version.pre)
+                        || version.cuts.keys().any(|bb| edge_blocks.contains(bb))
+                        || !ver_blocks.insert(version.pre)
+                        || version.blocks.iter().any(|(bb, _)| !ver_blocks.insert(*bb))
                     {
                         return Err("overlapping BCE sites".into());
                     }
+                    ver_pres.insert(version.pre);
+                    ver_cuts.extend(version.cuts.keys().copied());
                     plan.versions.push(version);
                 }
                 _ => return Err("unknown BCE site kind".into()),
