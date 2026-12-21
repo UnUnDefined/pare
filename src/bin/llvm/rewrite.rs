@@ -3,7 +3,7 @@
 use super::{
     api::{Api, Handle, Module},
     builders,
-    plan::{Bindings, Pair, Site},
+    plan::{int_width, Argument, Binding, Bindings, Operand, Pair, Site},
     Result,
 };
 use std::{
@@ -86,13 +86,10 @@ struct Emitter<'a> {
     id: usize,
 }
 
-fn int_width(ty: &str) -> Option<u32> {
-    match ty {
-        "usize" | "u64" | "i64" => Some(64),
-        "u32" | "i32" => Some(32),
-        "u8" | "i8" => Some(8),
-        _ => None,
-    }
+#[derive(Default)]
+struct Symbols {
+    leaves: HashMap<String, Handle>,
+    tables: HashMap<Vec<u8>, Handle>,
 }
 
 impl Emitter<'_> {
@@ -118,23 +115,41 @@ impl Emitter<'_> {
         })
     }
 
-    unsafe fn operand(&self, key: &str, expected: Handle) -> Result<Handle> {
+    unsafe fn operand(&self, operand: Operand, expected: Handle) -> Result<Handle> {
         let a = self.m.api;
-        let v = if let Some(literal) = key.strip_prefix("const:") {
-            let (ty, digits) = literal.split_once(':').ok_or("invalid constant")?;
-            let width = int_width(ty).ok_or("expected integer constant")?;
-            let n = digits.parse::<u64>()?;
-            if !digits.bytes().all(|c| c.is_ascii_digit()) || n > u64::MAX >> (64 - width) {
-                return Err(format!("invalid {ty} constant").into());
+        let v = match operand {
+            Operand::Local(key) => self.locals.value(key)?,
+            Operand::Null => (self.extra.LLVMConstNull)(self.abi_type("ptr")?),
+            Operand::Int { width, bits } => {
+                (a.LLVMConstInt)((a.LLVMIntTypeInContext)(self.m.ctx, width), bits, 0)
             }
-            (a.LLVMConstInt)(self.abi_type(ty)?, n, 0)
-        } else {
-            self.locals.value(key)?
         };
         if (a.LLVMTypeOf)(v) != expected {
-            return Err(format!("wrong type for {key}").into());
+            return Err(match operand {
+                Operand::Local(key) => format!("wrong type for {key}").into(),
+                _ => "wrong type for constant".into(),
+            });
         }
         Ok(v)
+    }
+
+    unsafe fn table(&self, symbols: &mut Symbols, bytes: Vec<u8>) -> Result<Handle> {
+        if let Some(&global) = symbols.tables.get(&bytes) {
+            return Ok(global);
+        }
+        let x = self.extra;
+        let name = CString::new(format!(".pare.lut.{}", symbols.tables.len()))?;
+        // Explicit length and DontNullTerminate preserve embedded zeros and the exact array size.
+        let init = (x.LLVMConstStringInContext2)(self.m.ctx, bytes.as_ptr().cast(), bytes.len(), 1);
+        let array = (x.LLVMArrayType2)(self.abi_type("i8")?, bytes.len() as u64);
+        let global = (x.LLVMAddGlobal)(self.m.raw, array, name.as_ptr());
+        (x.LLVMSetInitializer)(global, init);
+        (x.LLVMSetGlobalConstant)(global, 1);
+        (x.LLVMSetLinkage)(global, 9); // LLVMPrivateLinkage
+        (x.LLVMSetUnnamedAddress)(global, 2); // LLVMGlobalUnnamedAddr
+        (x.LLVMSetAlignment)(global, 16);
+        symbols.tables.insert(bytes, global);
+        Ok(global)
     }
 
     // Use wrapping arithmetic. A range with either a truncated size or
@@ -143,7 +158,7 @@ impl Emitter<'_> {
         let (a, x, b) = (self.m.api, self.extra, self.b);
         let ptr = self.abi_type("ptr")?;
         let i64_ty = self.abi_type("i64")?;
-        let len = self.operand(pair.len, i64_ty)?;
+        let len = self.operand(Operand::Local(pair.len), i64_ty)?;
         let constant = |n| (a.LLVMConstInt)(i64_ty, n, 0);
         let cmp =
             |pred, lhs, rhs, label| (a.LLVMBuildICmp)(b, pred, lhs, rhs, self.name(label).as_ptr());
@@ -156,7 +171,7 @@ impl Emitter<'_> {
         );
         let size_ok = cmp(37, len, constant(u64::MAX / pair.elem_bytes), "size.ok"); // ule
         let range = |key| -> Result<_> {
-            let p = self.operand(key, ptr)?;
+            let p = self.operand(Operand::Local(key), ptr)?;
             let start = (x.LLVMBuildPtrToInt)(b, p, i64_ty, self.name("start").as_ptr());
             let end = (x.LLVMBuildAdd)(b, start, bytes, self.name("end").as_ptr());
             Ok((start, end, cmp(35, end, start, "nowrap"))) // uge
@@ -319,9 +334,11 @@ struct FastPath {
     function: Handle,
     block: Handle,
     region: HashSet<Handle>,
-    call: Handle,
+    found: Option<Handle>,
+    not_found: Option<Handle>,
     result: Handle,
-    len: Handle,
+    ptr_offset: Handle,
+    end_offset: Handle,
     base: Option<Handle>,
 }
 
@@ -385,12 +402,15 @@ impl Emitter<'_> {
             let old = self.locals.value(dest)?;
             let ty = (a.LLVMTypeOf)(old);
             let mut value = match src {
-                "$result" => path.result,
-                "$result_ptr" | "$end_ptr" => {
-                    let mut offset = if src == "$end_ptr" {
-                        path.len
+                Binding::Value(v) => self.operand(v, ty)?,
+                Binding::Result => path.result,
+                Binding::Found => path.found.ok_or("missing $found comparison")?,
+                Binding::NotFound => path.not_found.ok_or("missing $not_found comparison")?,
+                Binding::ResultPtr | Binding::EndPtr => {
+                    let mut offset = if src == Binding::EndPtr {
+                        path.end_offset
                     } else {
-                        path.call
+                        path.ptr_offset
                     };
                     if (a.LLVMTypeOf)(offset) != self.abi_type("i64")? {
                         return Err("expected i64 byte offset".into());
@@ -405,7 +425,6 @@ impl Emitter<'_> {
                         self.name("ptr").as_ptr(),
                     )
                 }
-                _ => self.operand(src, ty)?,
             };
             if ty != (a.LLVMTypeOf)(value) {
                 return Err(format!("invalid exit binding type {dest}").into());
@@ -433,7 +452,7 @@ unsafe fn rewrite(
     m: &Module,
     extra: &builders::Api,
     b: Handle,
-    leaves: &mut HashMap<String, Handle>,
+    symbols: &mut Symbols,
     site: Site,
     id: usize,
 ) -> Result<()> {
@@ -480,24 +499,28 @@ unsafe fn rewrite(
     let region = region(a, extra, pre, header, &exits)?;
     let base = site
         .base_ptr
-        .map(|s| emit.operand(s, abi_type("ptr")?))
+        .map(|s| emit.operand(Operand::Local(s), abi_type("ptr")?))
         .transpose()?;
     let mut types = site
         .inputs
         .iter()
         .map(|ty| abi_type(ty))
         .collect::<Result<Vec<_>>>()?;
+    let needs_found = early.is_some() || site.uses(Binding::Found);
+    let needs_not_found = site.uses(Binding::NotFound);
+    let paired_pointers =
+        !site.legacy && site.uses(Binding::ResultPtr) && site.uses(Binding::EndPtr);
     let mut args = site
         .args
-        .iter()
+        .into_iter()
         .zip(&types)
-        .map(|(v, &ty)| emit.operand(v, ty))
+        .map(|(arg, &ty)| match arg {
+            Argument::Value(v) => emit.operand(v, ty),
+            Argument::Bytes(bytes) => emit.table(symbols, bytes),
+        })
         .collect::<Result<Vec<_>>>()?;
     let ret = abi_type(site.output)?;
     let len_ty = types[site.length];
-    if early.is_some() && (ret != abi_type("i64")? || ret != len_ty) {
-        return Err("split exit requires i64 result and length".into());
-    }
     if len_ty == abi_type("u32")? && site.threshold.max(site.stride) > u32::MAX as u64 {
         return Err("threshold or stride overflow".into());
     }
@@ -505,11 +528,11 @@ unsafe fn rewrite(
         .post_add
         .map(|s| {
             int_width(site.output).ok_or("post_add requires integer result")?;
-            emit.operand(s, ret)
+            emit.operand(Operand::Local(s), ret)
         })
         .transpose()?;
     let ty = (a.LLVMFunctionType)(ret, types.as_mut_ptr(), types.len() as u32, 0);
-    let leaf = if let Some(&leaf) = leaves.get(&site.symbol) {
+    let leaf = if let Some(&leaf) = symbols.leaves.get(&site.symbol) {
         leaf
     } else {
         let name = CString::new(site.symbol.as_str())?;
@@ -523,7 +546,7 @@ unsafe fn rewrite(
         (a.LLVMSetVisibility)(leaf, 1); // hidden, direct call
         let kind = (a.LLVMGetEnumAttributeKindForName)(c"nounwind".as_ptr(), 8);
         (a.LLVMAddAttributeAtIndex)(leaf, u32::MAX, (a.LLVMCreateEnumAttribute)(m.ctx, kind, 0));
-        leaves.insert(site.symbol, leaf);
+        symbols.leaves.insert(site.symbol, leaf);
         leaf
     };
     let name = |prefix| emit.name(prefix);
@@ -578,23 +601,37 @@ unsafe fn rewrite(
         (a.LLVMAddAttributeAtIndex)(leaf, index as u32, attr);
         (a.LLVMAddCallSiteAttribute)(call, index as u32, attr);
     }
+    // Search flags and the split branch use the raw, slice-relative index.
+    // The cursor supplied by post_add only affects the escaping offsets.
+    let found = needs_found.then(|| (a.LLVMBuildICmp)(b, 36, call, len, name("found").as_ptr())); // ult
+    let not_found =
+        needs_not_found.then(|| (a.LLVMBuildICmp)(b, 32, call, len, name("not_found").as_ptr())); // eq
     let result = if let Some(seed) = post_add {
         (extra.LLVMBuildAdd)(b, seed, call, name("final").as_ptr())
     } else {
         call
     };
+    // In v2, $result_ptr uses the original buffer with post_add, or the
+    // slice start without it. A paired $end_ptr shares those coordinates.
+    // In v1, post_add only adjusted the integer result.
+    let end_offset = if let Some(cursor) = post_add.filter(|_| paired_pointers) {
+        (extra.LLVMBuildAdd)(b, cursor, len, name("limit").as_ptr())
+    } else {
+        len
+    };
     let path = FastPath {
         function: f,
         block: fast,
         region,
-        call,
+        found,
+        not_found,
         result,
-        len,
+        ptr_offset: if site.legacy { call } else { result },
+        end_offset,
         base,
     };
     if let (Some(hit), Some((_, bindings))) = (early, &site.early) {
-        let found = (a.LLVMBuildICmp)(b, 36, call, len, name("early").as_ptr()); // ult
-        (a.LLVMBuildCondBr)(b, found, hit, exit);
+        (a.LLVMBuildCondBr)(b, found.ok_or("missing search comparison")?, hit, exit);
         emit.bind_exit(&path, hit, bindings)?;
     } else {
         (a.LLVMBuildBr)(b, exit);
@@ -625,13 +662,13 @@ pub fn apply(m: &mut Module, sites: Vec<Site>) -> Result<()> {
         }
     }
     let extra = builders::Api::open(m.api)?;
-    let mut leaves = HashMap::new();
+    let mut symbols = Symbols::default();
     unsafe {
         let b = (m.api.LLVMCreateBuilderInContext)(m.ctx);
         let rc = sites
             .into_iter()
             .enumerate()
-            .try_for_each(|(i, s)| rewrite(m, &extra, b, &mut leaves, s, i));
+            .try_for_each(|(i, s)| rewrite(m, &extra, b, &mut symbols, s, i));
         (m.api.LLVMDisposeBuilder)(b);
         rc
     }

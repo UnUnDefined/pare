@@ -426,12 +426,12 @@ class LLVMRewrite(unittest.TestCase):
         self.work = self.root / self._testMethodName
         self.work.mkdir()
 
-    def rewrite(self, cases, *, reject=False):
+    def rewrite(self, cases, *, reject=False, schema="pare.llvm.v2"):
         ir = self.work / "input.ll"
         plan = self.work / "plan.json"
         out = self.work / "output.ll"
         ir.write_text(TRIPLE + "\n".join(body for body, _ in cases))
-        save(plan, dict(schema="pare.llvm.v2", input_sha256=digest(ir.read_bytes()),
+        save(plan, dict(schema=schema, input_sha256=digest(ir.read_bytes()),
                         sites=[site for _, site in cases]))
         args = [BIN / "pare-llvm", "rewrite-ll", ir, "--plan", plan, "-o", out]
         if reject:
@@ -458,6 +458,212 @@ class LLVMRewrite(unittest.TestCase):
             self.assertEqual(entry["sha256"], self.certs[key]["bytes_sha256"])
         subprocess.run([exe], check=True, timeout=15)
         return out.read_text()
+
+    def test_constant_tables(self):
+        cases, checks = [], []
+        # Include zero and high bytes. Different hex spelling must share the same global.
+        for i, size in enumerate((32, 32, 64, 512, 1)):
+            name = f"{self.root.name}_{i}"
+            table = bytes(j * 59 % 256 for j in range(size)).hex()
+            arg = "const_bytes:" + (table.upper() if i == 1 else table)
+            site = dict(function=name, cert=HAM, threshold=1, preheader="entry", header="loop",
+                        exit="done", result="%sum", args=["%p", arg, f"const:i64:{size}"])
+            body = f"""
+define i64 @{name}(ptr %p) {{
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i64 [ 0, %entry ], [ %sum, %loop ]
+  %at = getelementptr i8, ptr %p, i64 %i
+  %v = load i8, ptr %at
+  %j = trunc i64 %i to i8
+  %expected = mul i8 %j, 59
+  %different = icmp ne i8 %v, %expected
+  %inc = zext i1 %different to i64
+  %sum = add i64 %acc, %inc
+  %next = add i64 %i, 1
+  %stop = icmp eq i64 %next, {size}
+  br i1 %stop, label %done, label %loop
+done:
+  ret i64 %sum
+}}
+"""
+            cases.append((body, site))
+            checks.append(f"""
+    size_t {name}(const uint8_t *);
+    assert({name}(buf) == 0);
+    buf[{size-1}] ^= 255;
+    assert({name}(buf) == 1);
+    buf[{size-1}] ^= 255;
+""")
+        text = self.execute(cases, """
+int main(void) {
+    uint8_t buf[512];
+    for (size_t i = 0; i < sizeof buf; i++) buf[i] = i * 59;
+""" + "".join(checks) + "}\n")
+        tables = re.findall(r"^(@\.pare\.lut\.\d+) = private unnamed_addr constant "
+                            r"\[(\d+) x i8\] .+, align 16$", text, re.M)
+        self.assertCountEqual([n for _, n in tables], ["32", "64", "512", "1"])
+        for symbol, n in tables:
+            self.assertEqual(text.count(f"ptr {symbol},"), 2 if n == "32" else 1)
+
+    def test_cursor_and_search_flags(self):
+        # A hit past the slice-relative length in absolute coordinates must
+        # still take the early edge. Return the index and store both flags.
+        cases = []
+        single, split = (f"{self.root.name}_{i}" for i in range(2))
+        for name in (single, split):
+            args = ["%sub", "%len", "const:i8:-1"]
+            body = f"""
+define i64 @{name}(ptr %buf, i64 %pos, i64 %end, ptr %flags) {{
+entry:
+  %sub = getelementptr inbounds i8, ptr %buf, i64 %pos
+  %len = sub i64 %end, %pos
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %step ]
+  %addr = getelementptr inbounds i8, ptr %sub, i64 %i
+  %v = load i8, ptr %addr
+  %yes = icmp eq i8 %v, -1
+  %no = icmp ne i8 %v, -1
+  %index = add i64 %pos, %i
+  br i1 %yes, label %{"hit" if name == split else "done"}, label %step
+step:
+  %next = add i64 %i, 1
+  %stop = icmp eq i64 %next, %len
+  br i1 %stop, label %done, label %loop
+"""
+            if name == single:
+                # Both i1 values escape directly and need new merge PHIs.
+                site = dict(function=name, cert=DELIM, threshold=64, args=args, post_add="%pos",
+                            preheader="entry", header="loop", exit="done",
+                            incoming={"%idx": "$result", "%yes": "$found", "%no": "$not_found"})
+                body += """
+done:
+  %idx = phi i64 [ %index, %loop ], [ %end, %step ]
+  %hit_bit = zext i1 %yes to i8
+  %miss_bit = select i1 %no, i8 2, i8 0
+  %bits = or i8 %hit_bit, %miss_bit
+  store i8 %bits, ptr %flags
+  ret i64 %idx
+}
+"""
+            else:
+                # Distinct tags make the branch independently observable.
+                site = split_site(name, DELIM, args, {}, {}, post_add="%pos")
+                for block, pred, idx, tag, key in (("hit", "loop", "%index", 4, "early_incoming"),
+                                                  ("done", "step", "%end", 8, "normal_incoming")):
+                    site[key] = {f"%{block}_idx": "$result", f"%{block}_f": "$found",
+                                 f"%{block}_nf": "$not_found"}
+                    body += f"""
+{block}:
+  %{block}_idx = phi i64 [ {idx}, %{pred} ]
+  %{block}_f = phi i1 [ %yes, %{pred} ]
+  %{block}_nf = phi i1 [ %no, %{pred} ]
+  %{block}_a = select i1 %{block}_f, i8 {tag+1}, i8 {tag}
+  %{block}_b = select i1 %{block}_nf, i8 2, i8 0
+  %{block}_bits = or i8 %{block}_a, %{block}_b
+  store i8 %{block}_bits, ptr %flags
+  ret i64 %{block}_idx
+"""
+                body += "}\n"
+            cases.append((body, site))
+        text = self.execute(cases, f"""
+size_t {single}(const uint8_t *, size_t, size_t, uint8_t *);
+size_t {split}(const uint8_t *, size_t, size_t, uint8_t *);
+int main(void) {{
+    uint8_t buf[320], flags;
+    const size_t pos = 173;
+    for (size_t n = 63; n <= 129; n++) {{
+        for (size_t i = 0; i <= n; i++) {{
+            memset(buf, 255, sizeof buf);
+            memset(buf + pos, 0, i);
+            assert({single}(buf, pos, pos+n, &flags) == pos+i);
+            assert(flags == (i < n ? 1 : 2));
+            assert({split}(buf, pos, pos+n, &flags) == pos+i);
+            assert(flags == (i < n ? 5 : 10));
+        }}
+    }}
+}}
+""")
+        for i in range(2):
+            self.assertEqual(text.count(f"icmp ult i64 %pare.res.{i}, %len"), 1)
+            self.assertEqual(text.count(f"icmp eq i64 %pare.res.{i}, %len"), 1)
+            self.assertIn(f"add i64 %pos, %pare.res.{i}", text)
+        self.assertIn("br i1 %pare.found.1, label %hit, label %done", text)
+
+    def test_cursor_pointer_result(self):
+        single, split = (f"{self.root.name}_{i}" for i in range(2))
+        body, site = search(split, True, True)
+        body = body.replace("ptr %p, i64 %n, i8 %delim", "ptr %buf, i64 %n, i64 %pos").replace(
+            "entry:\n", "entry:\n  %p = getelementptr inbounds i8, ptr %buf, i64 %pos\n")
+        site.update(base_ptr="%buf", post_add="%pos")
+        # Join the two scalar edges to exercise a pointer-only single exit too.
+        joined = body.replace(f"@{split}", f"@{single}").replace(
+            "ret ptr %addr", "%ptr = phi ptr [ %addr, %hit ], [ %missing, %done ]\n  ret ptr %ptr"
+        ).replace("ret ptr %missing", "br label %return")
+        one = dict(function=single, cert=DELIM, args=site["args"], threshold=64, preheader="entry",
+                   header="loop", exit="return", incoming={"%ptr": "$result_ptr"},
+                   base_ptr="%buf", post_add="%pos")
+        text = self.execute([(joined, one), (body, site)], f"""
+uint8_t *{single}(uint8_t *, size_t, size_t);
+uint8_t *{split}(uint8_t *, size_t, size_t);
+int main(void) {{
+    uint8_t buf[256];
+    const size_t pos = 119;
+    for (size_t n = 63; n <= 65; n++) {{
+        for (size_t i = 0; i <= n; i++) {{
+            memset(buf, 0, sizeof buf);
+            buf[pos+i] = 32;
+            assert({single}(buf, n, pos) == buf + pos + i);
+            assert({split}(buf, n, pos) == buf + pos + i);
+        }}
+    }}
+}}
+""")
+        self.assertEqual(text.count("getelementptr inbounds i8, ptr %buf, i64 %pare.final."), 2)
+
+    def test_typed_exit_constants(self):
+        name = self.root.name
+        body, site = search(name, True, False)
+        # Compare every escaping PHI to its scalar value, including the high bits.
+        values = [("ptr", "null", "null"), ("i1", "0", "false"), ("i1", "1", "true"),
+                  ("i8", "-1", "255"), ("i16", "-32768", "32768"), ("i16", "65535", "-1"),
+                  ("i32", "-2147483648", "2147483648"), ("i64", "-9223372036854775808", "9223372036854775808"),
+                  ("i64", "18446744073709551615", "-1")]
+        phis, checks = [], []
+        valid = "true"
+        for i, (ty, literal, expected) in enumerate(values):
+            site["normal_incoming"][f"%c{i}"] = f"const:{ty}:{literal}"
+            phis.append(f"  %c{i} = phi {ty} [ {expected}, %step ]")
+            checks.append(f"  %eq{i} = icmp eq {ty} %c{i}, {expected}")
+            checks.append(f"  %ok{i} = and i1 {valid}, %eq{i}")
+            valid = f"%ok{i}"
+        body = body.replace("  ret i64 %missing", "\n".join(phis + checks + [
+            f"  %answer = select i1 {valid}, i64 %missing, i64 -1", "  ret i64 %answer"]))
+        text = self.execute([(body, site)], f"""
+size_t {name}(uint8_t *, size_t, uint8_t);
+int main(void) {{
+    uint8_t buf[129] = {{0}};
+    assert({name}(buf, 63, 0) == 63);
+    assert({name}(buf, sizeof buf, 0) == sizeof buf);
+    buf[127] = 32;
+    assert({name}(buf, sizeof buf, 0) == 127);
+}}
+""")
+        for i, value in enumerate(("null", "false", "true", "-1")):
+            self.assertRegex(text, rf"%c{i} = phi .* \[ {value}, %pare\.fast\.0 \]")
+
+        for index, token in ((0, "const:ptr:0"), (0, "const_bytes:ff"), (0, "const:i64:0"),
+                             (1, "const:i1:2"), (1, "const:i1:00"), (1, "const:i1:-1"),
+                             (1, "const:i1:true"), (3, "const:i8:poison"), (3, "undef"),
+                             (4, "const:i16:-32769"), (4, "const:i16:65536"),
+                             (6, "const:i32:4294967296"), (7, "const:i64:-9223372036854775809"),
+                             (8, "const:i64:18446744073709551616")):
+            with self.subTest(token=token):
+                normal = {**site["normal_incoming"], f"%c{index}": token}
+                self.rewrite([(body, dict(site, normal_incoming=normal))], reject=True)
 
     def test_search(self):
         cases = [search(name, literal, ptr) for name, literal, ptr in (
@@ -613,17 +819,63 @@ exit:
         self.assertGreaterEqual(len(cases), 63)
         self.execute(cases, "int main(void) { return 0; }")
 
+    def test_legacy_pointer_and_literals(self):
+        body, site = search(self.root.name, True, True)
+        schema = "pare.llvm.v1"
+        for changes in (dict(post_add="%n"), dict(args=["%p", "%n", "const:i8:-1"]),
+                        dict(args=["const_bytes:00", "%n", "const:i8:32"])):
+            with self.subTest(changes=changes):
+                self.rewrite([(body, {**site, **changes})], reject=True, schema=schema)
+
+        # v1 could return a seeded index alongside a slice-relative pointer.
+        body = body.replace("i8 %delim)", "i64 %pos, ptr %out)").replace(
+            "  %found =", "  %abs = add i64 %pos, %i\n  %found =").replace(
+            "hit:\n", "hit:\n  %idx = phi i64 [ %abs, %loop ]\n  store i64 %idx, ptr %out\n")
+        site["post_add"] = "%pos"
+        site["early_incoming"]["%idx"] = "$result"
+        text = self.rewrite([(body, site)], schema=schema).read_text()
+        self.assertIn("getelementptr inbounds i8, ptr %p, i64 %pare.res.", text)
+        self.assertIn("getelementptr inbounds i8, ptr %p, i64 %n", text)
+        self.assertIn("[ %pare.final.0, %pare.fast.0 ]", text)
+
+    def test_invalid_tables_and_flags(self):
+        body, site = search(self.root.name, True, False)
+        for value in ("", "a", "123", "+0", "0x", "gg", "00 1", "00" * 513, "é0"):
+            with self.subTest(value=value):
+                args = ["const_bytes:" + value, "%n", "const:i8:32"]
+                self.rewrite([(body, dict(site, args=args))], reject=True)
+        # LLVM represents all of these pointers identically. Reject tables
+        # placed in writable slots or in pointers to wider element types.
+        for ty in ("*mut u8", "*const u32"):
+            key = next(k for k, c in self.certs.items()
+                       if c["abi_sig"].split(", ")[0].split(": ")[1] == ty)
+            args = ["const_bytes:00"] + ["%n"] * self.certs[key]["abi_sig"].count(", ")
+            bad = dict(site, cert=key, args=args)
+            self.assertIn(b"const byte pointer", self.rewrite([(body, bad)], reject=True))
+        for token in ("$found", "$not_found"):
+            with self.subTest(token=token):
+                bad = dict(site, early_incoming={"%i": token})
+                self.assertIn(b"invalid exit binding type", self.rewrite([(body, bad)], reject=True))
+                bad = dict(site, normal_incoming={"%missing": token, "%tag": "const:i32:0"})
+                self.assertIn(b"invalid exit binding type", self.rewrite([(body, bad)], reject=True))
+                bad = dict(function=site["function"], cert=SCAN + "1", args=["%p", "%n"],
+                           preheader="entry", header="loop", exit="done", threshold=64,
+                           incoming={"%found": token})
+                self.assertIn(b"requires i64", self.rewrite([(body, bad)], reject=True))
+
     def test_invalid_plans(self):
         body, site = search("probe", True, True)
         for changes in (dict(exit_mode="bad"), dict(early_exit="done"), dict(early_exit="step"),
-                        dict(extra=42), dict(base_ptr="%n"), dict(post_add="%n"), dict(chunks=0),
+                        dict(extra=42), dict(base_ptr="%n"), dict(post_add="%delim"), dict(chunks=0),
                         dict(tv_proof=[]), dict(early_incoming={"%p": "$result_ptr"}),
                         dict(normal_incoming={"%missing": "$end_ptr"}), dict(normal_incoming={}),
                         dict(disjoint_pairs=[dict(a_ptr="%p", b_ptr="%p", len="%n", elem_bytes=0)]),
                         dict(disjoint_pairs=[dict(a_ptr="%n", b_ptr="%p", len="%n", elem_bytes=4)]),
                         dict(disjoint_pairs=[dict(a_ptr="%p", b_ptr="%p", len="%n", elem_bytes=4, x=2)]),
                         *(dict(args=["%p", "%n", arg]) for arg in
-                          ("const:i8:256", "const:u32:1", "const:i8:-1", "const:ptr:0", "%v"))):
+                          ("const:i8:256", "const:u32:1", "const:i8:-129", "const:ptr:0", "%v",
+                           "const_bytes:00", "const:i8:+1", "const:i8:1.0", "const:ptr:null",
+                           "undef", "poison", "const:i8:undef", "const:i8:poison"))):
             with self.subTest(changes=changes):
                 self.rewrite([(body, {**site, **changes})], reject=True)
         for field in ("base_ptr", "early_exit", "early_incoming"):

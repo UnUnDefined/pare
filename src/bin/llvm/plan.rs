@@ -159,7 +159,29 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub type Bindings<'a> = BTreeMap<&'a str, &'a str>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Operand<'a> {
+    Local(&'a str),
+    Null,
+    Int { width: u32, bits: u64 },
+}
+
+pub enum Argument<'a> {
+    Value(Operand<'a>),
+    Bytes(Vec<u8>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Binding<'a> {
+    Value(Operand<'a>),
+    Result,
+    ResultPtr,
+    EndPtr,
+    Found,
+    NotFound,
+}
+
+pub type Bindings<'a> = BTreeMap<&'a str, Binding<'a>>;
 
 pub struct Pair<'a> {
     pub a_ptr: &'a str,
@@ -169,11 +191,12 @@ pub struct Pair<'a> {
 }
 
 pub struct Site<'a> {
+    pub legacy: bool,
     pub function: &'a str,
     pub preheader: &'a str,
     pub header: &'a str,
     pub exit: &'a str,
-    pub args: Vec<&'a str>,
+    pub args: Vec<Argument<'a>>,
     pub incoming: Bindings<'a>,
     pub early: Option<(&'a str, Bindings<'a>)>,
     pub base_ptr: Option<&'a str>,
@@ -186,6 +209,16 @@ pub struct Site<'a> {
     pub output: &'static str,
     pub length: usize,
 }
+
+impl Site<'_> {
+    pub fn uses(&self, binding: Binding) -> bool {
+        self.incoming
+            .values()
+            .chain(self.early.iter().flat_map(|(_, map)| map.values()))
+            .any(|&src| src == binding)
+    }
+}
+
 fn take<'a>(obj: &mut Object<'a>, k: &str) -> Result<Json<'a>> {
     obj.remove(k).ok_or_else(|| format!("missing {k}").into())
 }
@@ -197,21 +230,82 @@ fn ssa(v: &str) -> Result<&str> {
     Ok(v)
 }
 
-fn bindings<'a>(obj: &mut Object<'a>, key: &str) -> Result<Bindings<'a>> {
+pub fn int_width(ty: &str) -> Option<u32> {
+    match ty {
+        "usize" | "u64" | "i64" => Some(64),
+        "u32" | "i32" => Some(32),
+        "i16" => Some(16),
+        "u8" | "i8" => Some(8),
+        "i1" => Some(1),
+        _ => None,
+    }
+}
+
+fn operand(key: &str, legacy: bool) -> Result<Operand<'_>> {
+    let Some(literal) = key.strip_prefix("const:") else {
+        return Ok(Operand::Local(ssa(key)?));
+    };
+    if !legacy && literal == "ptr:null" {
+        return Ok(Operand::Null);
+    }
+    let (ty, digits) = literal.split_once(':').ok_or("invalid constant")?;
+    let width = int_width(ty).ok_or("expected integer constant")?;
+    if (legacy && matches!(width, 1 | 16)) || (width == 1 && !matches!(digits, "0" | "1")) {
+        return Err(format!("invalid {ty} constant").into());
+    }
+    // Signless iN accepts either a signed literal or the full unsigned bit pattern.
+    let mask = u64::MAX >> (64 - width);
+    let bits = if !legacy && ty.starts_with('i') && digits.starts_with('-') {
+        let n = digits.parse::<i64>()?;
+        if n < i64::MIN >> (64 - width) {
+            return Err(format!("invalid {ty} constant").into());
+        }
+        n as u64 & mask
+    } else {
+        let n = digits.parse::<u64>()?;
+        if !digits.bytes().all(|c| c.is_ascii_digit()) || n > mask {
+            return Err(format!("invalid {ty} constant").into());
+        }
+        n
+    };
+    Ok(Operand::Int { width, bits })
+}
+
+fn argument<'a>(key: &'a str, ty: &str, legacy: bool) -> Result<Argument<'a>> {
+    let Some(hex) = key.strip_prefix("const_bytes:") else {
+        return Ok(Argument::Value(operand(key, legacy)?));
+    };
+    // Check the pointee and mutability before LLVM erases them to opaque ptr.
+    if legacy || !matches!(ty, "*const u8" | "ptr") {
+        return Err("byte table requires a const byte pointer argument in v2".into());
+    }
+    if hex.is_empty()
+        || hex.len() > 2 * 512
+        || !hex.len().is_multiple_of(2)
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("expected 1..=512 hex-encoded bytes".into());
+    }
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(Argument::Bytes(bytes))
+}
+
+fn bindings<'a>(obj: &mut Object<'a>, key: &str, legacy: bool) -> Result<Bindings<'a>> {
     let mut result = Bindings::new();
     if let Some(values) = obj.remove(key) {
         for (dest, src) in values.object()? {
-            let src = src.string()?;
-            match (key, src) {
-                (_, "$result")
-                | ("incoming" | "early_incoming", "$result_ptr")
-                | ("normal_incoming", "$end_ptr") => (),
-                (_, s) if s.starts_with("const:") => (),
-                _ => {
-                    ssa(src)?;
-                }
-            }
-            result.insert(ssa(dest)?, src);
+            let binding = match (key, src.string()?) {
+                (_, "$result") => Binding::Result,
+                ("incoming" | "early_incoming", "$result_ptr") => Binding::ResultPtr,
+                ("normal_incoming", "$end_ptr") => Binding::EndPtr,
+                (_, "$found") if !legacy => Binding::Found,
+                (_, "$not_found") if !legacy => Binding::NotFound,
+                (_, src) => Binding::Value(operand(src, legacy)?),
+            };
+            result.insert(ssa(dest)?, binding);
         }
     }
     Ok(result)
@@ -265,14 +359,15 @@ fn site(mut obj: Object<'_>, legacy: bool) -> Result<Site<'_>> {
     if threshold == 0 || legacy && threshold > i64::MAX as u64 {
         return Err("invalid threshold".into());
     }
-    let args = take(&mut obj, "args")?
-        .array()?
-        .into_iter()
-        .map(Json::string)
-        .collect::<Result<Vec<_>>>()?;
+    let args = take(&mut obj, "args")?.array()?;
     if inputs.len() != args.len() {
         return Err("wrong number of arguments".into());
     }
+    let args = args
+        .into_iter()
+        .zip(&inputs)
+        .map(|(v, ty)| argument(v.string()?, ty, legacy))
+        .collect::<Result<_>>()?;
     let base_ptr = obj
         .remove("base_ptr")
         .map(|v| ssa(v.string()?))
@@ -296,9 +391,12 @@ fn site(mut obj: Object<'_>, legacy: bool) -> Result<Site<'_>> {
         .unwrap_or("single");
     let (incoming, early) = match mode {
         "single" => {
-            let mut incoming = bindings(&mut obj, "incoming")?;
+            let mut incoming = bindings(&mut obj, "incoming", legacy)?;
             if let Some(res) = obj.remove("result") {
-                if incoming.insert(ssa(res.string()?)?, "$result").is_some() {
+                if incoming
+                    .insert(ssa(res.string()?)?, Binding::Result)
+                    .is_some()
+                {
                     return Err("duplicate incoming".into());
                 }
             }
@@ -307,27 +405,15 @@ fn site(mut obj: Object<'_>, legacy: bool) -> Result<Site<'_>> {
         "split_ult_len" => {
             let exit = take(&mut obj, "early_exit")?.string()?;
             (
-                bindings(&mut obj, "normal_incoming")?,
-                Some((exit, bindings(&mut obj, "early_incoming")?)),
+                bindings(&mut obj, "normal_incoming", legacy)?,
+                Some((exit, bindings(&mut obj, "early_incoming", legacy)?)),
             )
         }
         _ => return Err("unknown exit mode".into()),
     };
-    let uses = |key: &str| {
-        incoming
-            .values()
-            .chain(early.iter().flat_map(|(_, map)| map.values()))
-            .any(|&s| s == key)
-    };
-    if (uses("$result_ptr") || uses("$end_ptr")) && base_ptr.is_none() {
-        return Err("pointer result needs base_ptr".into());
-    }
-    let needs_result = early.is_some() || uses("$result") || uses("$result_ptr");
-    if (output == "()" && needs_result) || (post_add.is_some() && !uses("$result")) {
-        return Err("wrong result binding".into());
-    }
     obj.remove("tv_proof").map(Json::object).transpose()?;
     let s = Site {
+        legacy,
         function: take(&mut obj, "function")?.string()?,
         preheader: take(&mut obj, "preheader")?.string()?,
         header: take(&mut obj, "header")?.string()?,
@@ -347,6 +433,22 @@ fn site(mut obj: Object<'_>, legacy: bool) -> Result<Site<'_>> {
     };
     if !obj.is_empty() {
         return Err("unknown site field".into());
+    }
+    let result_ptr = s.uses(Binding::ResultPtr);
+    if (result_ptr || s.uses(Binding::EndPtr)) && base_ptr.is_none() {
+        return Err("pointer result needs base_ptr".into());
+    }
+    if (s.early.is_some() || s.uses(Binding::Found) || s.uses(Binding::NotFound))
+        && (int_width(output) != Some(64) || int_width(s.inputs[length]) != Some(64))
+    {
+        return Err("search comparison requires i64 result and length".into());
+    }
+    let result = s.uses(Binding::Result);
+    if output == "()" && (result || result_ptr) {
+        return Err("wrong result binding".into());
+    }
+    if post_add.is_some() && !(result || (!legacy && result_ptr)) {
+        return Err("post_add needs a result binding".into());
     }
     Ok(s)
 }
