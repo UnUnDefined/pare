@@ -190,16 +190,49 @@ def _count_verified_slices(
     return verified
 
 
+# Match from the definition through the *outermost* initializer. Never
+# search forward for a byte array embedded in an unrelated aggregate.
+_CONSTANT_DEF = (
+    r"^(@[-a-zA-Z$._0-9]+)[ \t]*=[ \t]*"
+    r"(?:(?:private|internal)\s+(?:dso_local\s+)?|dso_local\s+)"
+    r"(?:(?:hidden|protected|default)\s+)?(?:(?:local_)?unnamed_addr\s+)?constant\s+"
+)
 _RE_GLOBAL_CSTR = re.compile(
-    r'^(@[^\s=]+)\s*=[^\n]*?\[(\d+)\s+x\s+i8\]\s+c"([^"]+)"', re.M
+    _CONSTANT_DEF + r'\[(\d+)\s+x\s+i8\]\s+c"([^"]+)"', re.M
 )
 _RE_GLOBAL_INT_ARR = re.compile(
-    r'^(@[^\s=]+)\s*=[^\n]*?\[256\s+x\s+i(16|32|64)\]\s*\[([^\]]+)\]', re.M | re.S
+    _CONSTANT_DEF + r'\[256\s+x\s+i(16|32|64)\]\s*\[([^\]]+)\]', re.M
 )
 _RE_GLOBAL_NESTED_INT_ARR = re.compile(
-    r'^(@[^\s=]+)\s*=[^\n]*?\[(\d+)\s+x\s+\[256\s+x\s+i(32|64)\]\]\s*\[', re.M
+    _CONSTANT_DEF + r'\[(\d+)\s+x\s+\[256\s+x\s+i(32|64)\]\]\s*\[', re.M
 )
-_RE_INT_ELEM = re.compile(r'i(?:16|32|64)\s+(-?\d+)')
+
+
+def _typed_entries(body: str, bits: int) -> Tuple[int, ...]:
+    entries = body.split(",")
+    if len(entries) != 256 or not all(re.fullmatch(rf"\s*i{bits}\s+-?\d+\s*", e) for e in entries):
+        return ()
+    return tuple(int(e.split()[1]) & ((1 << bits) - 1) for e in entries)
+
+
+def _nested_entries(text: str, match: re.Match) -> Tuple[Tuple[int, ...], ...]:
+    """Consume exactly the declared slices, starting at offset zero."""
+    count, bits = int(match[2]), int(match[3])
+    if not 1 <= count <= 16:
+        return ()
+    row = re.compile(rf"\s*\[256\s+x\s+i{bits}\]\s*\[([^\]]+)\]\s*([,\]])")
+    pos = match.end()
+    slices = []
+    for index in range(count):
+        m = row.match(text, pos)
+        if not m or m[2] != ("]" if index == count - 1 else ","):
+            return ()
+        entries = _typed_entries(m[1], bits)
+        if not entries:
+            return ()
+        slices.append(entries)
+        pos = m.end()
+    return tuple(slices)
 
 
 def extract_crc_tables_from_llvm_ir(ir_text: str) -> List[ExtractedCrcTable]:
@@ -284,7 +317,7 @@ def extract_crc_tables_from_llvm_ir(ir_text: str) -> List[ExtractedCrcTable]:
             if sym in seen_syms:
                 continue
             bits = int(m.group(2))
-            vals = [int(v) & ((1 << bits) - 1) for v in _RE_INT_ELEM.findall(m.group(3))]
+            vals = _typed_entries(m[3], bits)
             res = verify_crc_table_entries(vals, bits)
             if res is not None:
                 poly, reflected = res
@@ -305,14 +338,11 @@ def extract_crc_tables_from_llvm_ir(ir_text: str) -> List[ExtractedCrcTable]:
             sym = m.group(1)
             if sym in seen_syms:
                 continue
-            k_slices = int(m.group(2))
-            bits = int(m.group(3))
-            # Extract first inner `[256 x iW] [...]` block
-            rest = ir_text[m.end() : m.end() + 12000]
-            im = re.search(rf'\[256\s+x\s+i{bits}\]\s*\[([^\]]+)\]', rest, re.S)
-            if not im:
+            bits = int(m[3])
+            rows = _nested_entries(ir_text, m)
+            if not rows:
                 continue
-            vals = [int(v) & ((1 << bits) - 1) for v in _RE_INT_ELEM.findall(im.group(1))]
+            vals = rows[0]
             res = verify_crc_table_entries(vals, bits)
             if res is not None:
                 poly, reflected = res
@@ -322,7 +352,10 @@ def extract_crc_tables_from_llvm_ir(ir_text: str) -> List[ExtractedCrcTable]:
                         bits=bits,
                         reflected=reflected,
                         poly=poly,
-                        slice_by=k_slices,
+                        slice_by=_count_verified_slices(
+                            b"".join(struct.pack("<256" + ("I" if bits == 32 else "Q"), *r) for r in rows),
+                            bits, poly, reflected, vals,
+                        ),
                         table_entries=tuple(vals),
                     )
                 )

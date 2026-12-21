@@ -20,7 +20,9 @@ import bitwuzla as bz
 import iced_x86 as iced
 import z3
 
-from .gf2_math import clmul as _clmul_int
+from .gf2_math import (
+    clmul as _clmul_int, crc32_normal_reference, crc32_reflected_reference, crc64_reflected_reference,
+)
 from .synth import MathKernel
 
 
@@ -392,6 +394,7 @@ class _BVBackend:
 
 class _Z3Backend(_BVBackend):
     name = "z3"
+    bit_blast = False
 
     def __init__(self) -> None:
         super().__init__()
@@ -476,7 +479,10 @@ class _Z3Backend(_BVBackend):
         return z3.If(c, t, f)
 
     def _raw_check_unsat(self, formula: Any) -> str:
-        s = z3.Solver(ctx=self.ctx)
+        if self.bit_blast:
+            s = z3.Then("bit-blast", "sat", ctx=self.ctx).solver()
+        else:
+            s = z3.Solver(ctx=self.ctx)
         s.set("timeout", 30000)
         s.add(formula)
         r = s.check()
@@ -586,9 +592,9 @@ class _BitwuzlaBackend(_BVBackend):
         return self.tm.mk_term(bz.Kind.ITE, [c, t, f])
 
     def _raw_check_unsat(self, formula: Any) -> str:
-        opts = bz.Options()
-        opts.set(bz.Option.TIME_LIMIT_PER, 30000)
-        solver = bz.Bitwuzla(self.tm, opts)
+        solver = bz.Bitwuzla(self.tm)
+        deadline = time.monotonic() + 30
+        solver.configure_terminator(lambda: time.monotonic() >= deadline)
         solver.assert_formula(formula)
         r = solver.check_sat()
         if r == bz.Result.UNSAT:
@@ -616,6 +622,7 @@ def _run_dual(
         except Exception as exc:
             results[cls.name] = f"error:{exc}"
         finally:
+            formula = None  # Drop native terms before their manager.
             if bk is not None:
                 bk.close()
     dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -637,7 +644,18 @@ def _run_dual_cases(
     case_builder: Callable[[_BVBackend, Any], Any],
     meta: dict,
 ) -> DualSmtResult:
-    """Run independent per-case Bitwuzla AND Z3 UNSAT checks (exponentially faster for BV mul)."""
+    return _check_dual_cases(prop_name, cases, lambda b, c: b.check_unsat(case_builder(b, c)), meta)
+
+
+def _check_dual_cases(
+    prop_name: str,
+    cases: Sequence[Any],
+    check: Callable[[_BVBackend, Any], str],
+    meta: dict,
+) -> DualSmtResult:
+    """Finish each query and release its native terms before closing the backend."""
+    if not cases:
+        raise ValueError("verification requires at least one length")
     t0 = time.perf_counter()
     bz_all = "unsat"
     z3_all = "unsat"
@@ -647,8 +665,7 @@ def _run_dual_cases(
             bk = None
             try:
                 bk = cls()
-                formula = case_builder(bk, case)
-                st = bk.check_unsat(formula)
+                st = check(bk, case)
             except Exception as exc:
                 st = f"error:{exc}"
             finally:
@@ -859,6 +876,21 @@ class _MemRegion:
         self._word_cache[(addr, nbytes)] = val
 
 
+# Closed set for the CRC coordinate proof. Addressing and branches must
+# be concrete. Operand restrictions for arithmetic, masks, shuffles and
+# polynomial products are enforced by their respective handlers below.
+_CRC_LINEAR_MNEMONICS = frozenset(
+    getattr(iced.Mnemonic, name)
+    for name in """
+        RET NOP MOV MOVZX MOVD MOVQ MOVDQA MOVDQU VMOVD VMOVQ VMOVDQA VMOVDQU
+        VBROADCASTI128 VEXTRACTI128 PEXTRD VPEXTRD VZEROUPPER
+        XOR PXOR VPXOR SHR SHL SAR PSRLDQ PSLLDQ VPSRLDQ VPSLLDQ VPSHUFD
+        AND PAND VPAND NEG PSHUFB VPSHUFB PCLMULQDQ VPCLMULQDQ
+        ADD SUB INC DEC TEST CMP JMP JE JNE JB JAE
+    """.split()
+)
+
+
 class _SymMachine:
     """Symbolic x86-64 machine executing decoded `iced_x86` instructions."""
 
@@ -871,10 +903,7 @@ class _SymMachine:
     ) -> None:
         self.b = b
         self.code = code
-        self.abstract_mulx = False
         self.check_gf2_linear = False
-        self.mulx_vars: List[Tuple[Any, int]] = []
-        self.mulx_bounds: Any = b.bool_const(True)
         self._is_one_bit: Dict[int, Any] = {}
         self.gprs: Dict[str, Any] = {
             r: b.bv_const(0, 64)
@@ -1076,6 +1105,21 @@ class _SymMachine:
             steps += 1
             insn = self._decode_at(ip)
             mn = insn.mnemonic
+            if self.check_gf2_linear:
+                if (mn not in _CRC_LINEAR_MNEMONICS
+                        or insn.encoding not in (iced.EncodingKind.LEGACY, iced.EncodingKind.VEX)
+                        or insn.has_segment_prefix
+                        or (mn == iced.Mnemonic.RET and insn.code != iced.Code.RETNQ)
+                        or (mn == iced.Mnemonic.JMP and insn.op_kind(0) != iced.OpKind.NEAR_BRANCH64)):
+                    raise AssertionError(f"non-GF(2)-linear or unsupported CRC instruction: {insn}")
+                # The scalar tail uses INC/DEC on pointers and counters only.
+                if mn in (iced.Mnemonic.INC, iced.Mnemonic.DEC, iced.Mnemonic.CMP, iced.Mnemonic.TEST):
+                    bits = self._op_bits(insn, 0)
+                    if any(_const_bv_int(self._op_read(insn, i, bits)) is None for i in range(insn.op_count)):
+                        raise AssertionError(f"non-GF(2)-linear CRC control operand: {insn}")
+                if mn in (iced.Mnemonic.SHL, iced.Mnemonic.SHR, iced.Mnemonic.SAR):
+                    if self._op_bits(insn, 0) not in (32, 64) or insn.op_kind(1) != iced.OpKind.IMMEDIATE8:
+                        raise AssertionError(f"non-GF(2)-linear variable shift: {insn}")
             next_ip = insn.next_ip
             is_vex = mn in (
                 iced.Mnemonic.VMOVD, iced.Mnemonic.VMOVQ, iced.Mnemonic.VMOVDQA,
@@ -1206,19 +1250,8 @@ class _SymMachine:
                 bits = self._op_bits(insn, 0)
                 rdx_val = self.gprs["rdx"] if bits == 64 else b.extract(31, 0, self.gprs["rdx"])
                 src = self._op_read(insn, 2, bits)
-                if self.abstract_mulx:
-                    # Sound over-approximation: replace b*c with fresh P <= (2^W - 1)^2
-                    # (strictly stronger than exact mul, verified by separate mul bound lemma!)
-                    idx = len(self.mulx_vars)
-                    prod = b.bv_var(f"mulx_p_{idx}", 2 * bits)
-                    max_p = ((1 << bits) - 1) * ((1 << bits) - 1)
-                    # prod <= max_p  <=>  not (max_p < prod)
-                    self.mulx_bounds = b.band(
-                        self.mulx_bounds, b.bnot(b.ult(b.bv_const(max_p, 2 * bits), prod))
-                    )
-                    self.mulx_vars.append((prod, bits))
-                else:
-                    prod = b.mul(b.zext(rdx_val, bits), b.zext(src, bits))
+                # Unsigned full-width product of the actual explicit and implicit operands.
+                prod = b.mul(b.zext(src, bits), b.zext(rdx_val, bits))
                 lo = b.extract(bits - 1, 0, prod)
                 hi = b.extract(2 * bits - 1, bits, prod)
                 self._op_write(insn, 1, lo, bits)
@@ -1291,33 +1324,18 @@ class _SymMachine:
                 self._op_write(insn, 0, res, bits)
                 self._set_logic_flags(res, bits)
 
-            elif mn == iced.Mnemonic.SHR:
+            elif mn in (iced.Mnemonic.SHR, iced.Mnemonic.SHL, iced.Mnemonic.SAR):
                 bits = self._op_bits(insn, 0)
                 x = self._op_read(insn, 0, bits)
                 sh = _const_bv_int(self._op_read(insn, 1, bits)) & (bits - 1)
-                res = b.lshr(x, b.bv_const(sh, bits))
+                shift = {iced.Mnemonic.SHR: b.lshr, iced.Mnemonic.SHL: b.shl, iced.Mnemonic.SAR: b.ashr}[mn]
+                res = shift(x, b.bv_const(sh, bits))
                 self._op_write(insn, 0, res, bits)
                 if sh > 0:
+                    last = bits - sh if mn == iced.Mnemonic.SHL else sh - 1
+                    self.cf = b.eq(b.extract(last, last, x), b.bv_const(1, 1))
                     self.zf = b.eq(res, b.bv_const(0, bits))
                     self.sf = b.eq(b.extract(bits - 1, bits - 1, res), b.bv_const(1, 1))
-
-            elif mn == iced.Mnemonic.SHL:
-                bits = self._op_bits(insn, 0)
-                x = self._op_read(insn, 0, bits)
-                sh = _const_bv_int(self._op_read(insn, 1, bits)) & (bits - 1)
-                res = b.shl(x, b.bv_const(sh, bits))
-                self._op_write(insn, 0, res, bits)
-                if sh > 0:
-                    self.zf = b.eq(res, b.bv_const(0, bits))
-
-            elif mn == iced.Mnemonic.SAR:
-                bits = self._op_bits(insn, 0)
-                x = self._op_read(insn, 0, bits)
-                sh = _const_bv_int(self._op_read(insn, 1, bits)) & (bits - 1)
-                res = b.ashr(x, b.bv_const(sh, bits))
-                self._op_write(insn, 0, res, bits)
-                if sh > 0:
-                    self.zf = b.eq(res, b.bv_const(0, bits))
 
             elif mn == iced.Mnemonic.TEST:
                 bits = self._op_bits(insn, 0)
@@ -1421,6 +1439,8 @@ class _SymMachine:
                     x, y = self._op_read(insn, 1, bits), self._op_read(insn, 2, bits)
                 else:
                     x, y = self._op_read(insn, 0, bits), self._op_read(insn, 1, bits)
+                if self.check_gf2_linear and _const_bv_int(x) is None and _const_bv_int(y) is None:
+                    raise AssertionError(f"non-GF(2)-linear packed AND: {insn}")
                 self._op_write(insn, 0, b.bvand(x, y), bits, vex=is_vex)
 
             elif mn in (iced.Mnemonic.PSRLDQ, iced.Mnemonic.VPSRLDQ):
@@ -1455,6 +1475,8 @@ class _SymMachine:
                 else:
                     src = self._op_read(insn, 0, bits)
                     ctl = self._op_read(insn, 1, bits)
+                if self.check_gf2_linear and _const_bv_int(ctl) is None:
+                    raise AssertionError(f"non-GF(2)-linear shuffle control: {insn}")
                 out_lanes = []
                 for lane_i in range(bits // 128 - 1, -1, -1):
                     base = lane_i * 128
@@ -1636,23 +1658,20 @@ def _verify_crc_kernel_gf2(
     reflected: bool,
     lengths: Sequence[int],
 ) -> DualSmtResult:
-    """Exact GF(2)-linearity + per-byte coordinate-subspace formal proof on Bitwuzla AND Z3.
+    """Prove equality for each supplied length by GF(2) decomposition.
 
-    Mathematical theorem (0 axioms, 100% sound):
-      1. Symbolically execute the decoded machine code on fully symbolic `(crc_init, buf[0..n])`
-         while verifying EVERY executed instruction operating on symbolic data is strictly
-         GF(2)-linear (only XOR, constant-masked AND, constant shifts/shuffles, constant-K
-         PCLMULQDQ/VPCLMULQDQ, or 1-bit masked NEG+AND) and strictly in-bounds.
-      2. Prove via Bitwuzla+Z3 UNSAT that `M(0, 0) == R(0, 0) == 0` (zero affine offset).
-      3. Prove via Bitwuzla+Z3 UNSAT that `M` equals `R` on every 8-bit byte coordinate
-         subspace of `crc_init` (for all 256 values of each byte) AND every input byte
-         position `j in 0..n-1` (for all 256 values of `buf[j]`), plus callee-saved &
-         `vzeroupper` preservation.
-      By GF(2) linearity, agreement on all coordinate subspaces implies
-      `forall crc_init, buf[0..n]: M(crc_init, buf) == R(crc_init, buf)`!
+    Both solvers audit the decoded trace with unrestricted data, check the
+    affine offset, and prove the initial state and boundary byte subspaces.
+    For interior bytes the shared concrete evaluator checks every unit bit.
+    Together these coordinates span all inputs at the checked length.
     """
     BUF_BASE = 0x20000000
-    t0 = time.perf_counter()
+    if bits == 32:
+        reference = crc32_reflected_reference if reflected else crc32_normal_reference
+    elif bits == 64 and reflected:
+        reference = crc64_reflected_reference
+    else:
+        raise ValueError("unsupported CRC width or direction")
 
     def run_one(b: _BVBackend, n: int, c_val: Any, buf_vals: List[Any], check_lin: bool = False) -> Tuple[Any, Any]:
         reg = _MemRegion(BUF_BASE, buf_vals, writable=False)
@@ -1668,154 +1687,77 @@ def _verify_crc_kernel_gf2(
             regions=[reg],
         )
         m.check_gf2_linear = check_lin
+        if check_lin:
+            # An unspecified input register is not a constant shuffle mask
+            # or a constant multiplier. The zero case also quantifies over
+            # this state, proving that it contributes nothing to the result.
+            for reg_name in ("rax", "rcx", "r8", "r9", "r10", "r11"):
+                m.gprs[reg_name] = b.bv_var(f"entry_{reg_name}", 64)
+            if bits < 64:
+                m.gprs["rdi"] = b.concat([b.bv_var("entry_rdi_high", 64 - bits), c_val])
+            m.ymms = [b.bv_var(f"entry_ymm{i}", 256) for i in range(16)]
+            m.cf, m.zf = b.bool_var("entry_cf"), b.bool_var("entry_zf")
         m.run()
         got = b.extract(bits - 1, 0, m.gprs["rax"]) if bits < 64 else m.gprs["rax"]
         return got, m.callee_saved_violation()
 
-    bz_all = "unsat"
-    z3_all = "unsat"
-    failed_case = None
+    def check_length(b: _BVBackend, n: int) -> str:
+        if n < 0:
+            raise ValueError("negative CRC length")
+        if isinstance(b, _Z3Backend):
+            b.bit_blast = True
+        sym_c = b.bv_var("crc_init", bits)
+        sym_buf = [b.bv_var(f"buf_{i}", 8) for i in range(n)]
+        _, saved = run_one(b, n, sym_c, sym_buf, check_lin=True)
+        zero = b.bv_const(0, bits)
+        buf = [b.bv_const(0, 8)] * n
+        g0, saved0 = run_one(b, n, zero, buf, check_lin=True)
+        status = b.check_unsat(b.bor(b.ne(g0, zero), b.bor(saved, saved0)))
+        if status != "unsat":
+            return status
 
-    for n in lengths:
-        for cls in (_BitwuzlaBackend, _Z3Backend):
-            b = None
-            try:
-                b = cls()
-                # Step 1: Full-symbolic GF(2)-linearity & strict bounds audit on decoded bytes!
-                sym_c = b.bv_var(f"lin_c_{n}", bits)
-                sym_buf = [b.bv_var(f"lin_b_{n}_{i}", 8) for i in range(n)]
-                _, lin_cs = run_one(b, n, sym_c, sym_buf, check_lin=True)
-                st = b.check_unsat(lin_cs)
-                if st != "unsat":
-                    raise AssertionError(f"callee-saved violation at n={n}: {st}")
-
-                # Step 2: Zero-offset check M(0, 0) == R(0, 0)
-                z_crc = b.bv_const(0, bits)
-                z_buf = [b.bv_const(0, 8) for _ in range(n)]
-                g0, cs0 = run_one(b, n, z_crc, z_buf)
-                r0 = bv_crc_reference(b, z_crc, z_buf, poly, bits=bits, reflected=reflected)
-                st = b.check_unsat(b.bor(b.ne(g0, r0), cs0))
-                if st != "unsat":
-                    if cls is _BitwuzlaBackend:
-                        bz_all = st
-                    else:
-                        z3_all = st
-                    failed_case = (n, "zero")
-                    break
-
-                # Step 3: Every byte coordinate of crc_init (symbolic BV8 -> Bitwuzla/Z3 UNSAT!)
-                n_cbytes = bits // 8
-                solver_failed = False
-                for bi in range(n_cbytes):
-                    sv_byte = b.bv_var(f"cb_{n}_{bi}", 8)
-                    parts = [sv_byte if (n_cbytes - 1 - p) == bi else b.bv_const(0, 8) for p in range(n_cbytes)]
-                    c_vec = b.concat(parts)
-                    gc, csc = run_one(b, n, c_vec, z_buf)
-                    # Build exact linear reference for this 8-bit crc_init slice (8 unit basis vectors!)
-                    rc = b.bv_const(0, bits)
-                    for bit_k in range(8):
-                        unit_c = 1 << (8 * bi + bit_k)
-                        if bits == 32:
-                            from .gf2_math import crc32_reflected_reference, crc32_normal_reference
-                            ref_int = crc32_reflected_reference(unit_c, bytes(n), poly) if reflected else crc32_normal_reference(unit_c, bytes(n), poly)
-                        else:
-                            from .gf2_math import crc64_reflected_reference
-                            ref_int = crc64_reflected_reference(unit_c, bytes(n), poly)
-                        bit_on = b.eq(b.extract(bit_k, bit_k, sv_byte), b.bv_const(1, 1))
-                        rc = b.bvxor(rc, b.ite(bit_on, b.bv_const(ref_int, bits), b.bv_const(0, bits)))
-                    st = b.check_unsat(b.bor(b.ne(gc, rc), csc))
-                    if st != "unsat":
-                        if cls is _BitwuzlaBackend:
-                            bz_all = st
-                        else:
-                            z3_all = st
-                        failed_case = (n, f"crc_byte_{bi}")
-                        solver_failed = True
-                        break
-                if solver_failed:
+        # Negative indices enumerate bytes of the initial register.
+        boundary = {0, n - 1, 15, 16, 63, 64, 127, 128, 255, 256}
+        for j in range(-(bits // 8), n):
+            if j < 0:
+                shift = 8 * (-j - 1)
+                columns = [reference(1 << (shift + k), bytes(n), poly) for k in range(8)]
+            else:
+                if j not in boundary and isinstance(b, _Z3Backend):
+                    continue  # concrete runs have no solver terms
+                # A zero prefix leaves a zero CRC unchanged.
+                columns = [reference(0, bytes([1 << k]) + bytes(n - j - 1), poly) for k in range(8)]
+                if j not in boundary:
+                    for k, expected in enumerate(columns):
+                        buf[j] = b.bv_const(1 << k, 8)
+                        actual, _ = run_one(b, n, zero, buf)
+                        if _const_bv_int(actual) != expected:
+                            raise AssertionError(f"CRC basis mismatch at byte {j} bit {k}")
+                    buf[j] = b.bv_const(0, 8)
                     continue
 
-                # Step 4: Every input byte position j in 0..n-1 verified!
-                # Key boundary positions use symbolic BV8 SMT UNSAT; all remaining positions
-                # verify all 8 unit basis bits e_{j,0..7} (exact GF(2) spanning basis!).
-                sym_positions = {0, n - 1, 15, 16, 63, 64, 127, 128} if n > 0 else set()
-                for j in range(n):
-                    if j in sym_positions:
-                        bj = b.bv_var(f"b_{n}_{j}", 8)
-                        buf_j = [bj if i == j else b.bv_const(0, 8) for i in range(n)]
-                        gj, csj = run_one(b, n, z_crc, buf_j)
-                        rj = b.bv_const(0, bits)
-                        for bit_k in range(8):
-                            arr = bytearray(n)
-                            arr[j] = 1 << bit_k
-                            if bits == 32:
-                                from .gf2_math import crc32_reflected_reference, crc32_normal_reference
-                                ref_int = crc32_reflected_reference(0, bytes(arr), poly) if reflected else crc32_normal_reference(0, bytes(arr), poly)
-                            else:
-                                from .gf2_math import crc64_reflected_reference
-                                ref_int = crc64_reflected_reference(0, bytes(arr), poly)
-                            bit_on = b.eq(b.extract(bit_k, bit_k, bj), b.bv_const(1, 1))
-                            rj = b.bvxor(rj, b.ite(bit_on, b.bv_const(ref_int, bits), b.bv_const(0, bits)))
-                        st = b.check_unsat(b.bor(b.ne(gj, rj), csj))
-                        if st != "unsat":
-                            if cls is _BitwuzlaBackend:
-                                bz_all = st
-                            else:
-                                z3_all = st
-                            failed_case = (n, f"buf_byte_{j}")
-                            solver_failed = True
-                            break
-                    elif cls is _BitwuzlaBackend:
-                        # Concrete basis check for all 8 bits of byte j (identical for both solvers)
-                        for bit_k in range(8):
-                            buf_j = [b.bv_const(1 << bit_k, 8) if i == j else b.bv_const(0, 8) for i in range(n)]
-                            gj, _ = run_one(b, n, z_crc, buf_j)
-                            arr = bytearray(n)
-                            arr[j] = 1 << bit_k
-                            if bits == 32:
-                                from .gf2_math import crc32_reflected_reference, crc32_normal_reference
-                                ref_int = crc32_reflected_reference(0, bytes(arr), poly) if reflected else crc32_normal_reference(0, bytes(arr), poly)
-                            else:
-                                from .gf2_math import crc64_reflected_reference
-                                ref_int = crc64_reflected_reference(0, bytes(arr), poly)
-                            if _const_bv_int(gj) != ref_int:
-                                bz_all = "sat"
-                                z3_all = "sat"
-                                failed_case = (n, f"basis_{j}_{bit_k}")
-                                solver_failed = True
-                                break
-                        if solver_failed:
-                            break
-            except Exception as exc:
-                if cls is _BitwuzlaBackend:
-                    bz_all = f"error:{exc}"
-                else:
-                    z3_all = f"error:{exc}"
-                failed_case = (n, str(exc))
-            finally:
-                if b is not None:
-                    b.close()
-        if failed_case is not None:
-            break
+            byte = b.bv_var(f"coord_{j}", 8)
+            if j < 0:
+                crc = b.shl(b.zext(byte, bits - 8), b.bv_const(shift, bits))
+            else:
+                crc = zero
+                buf[j] = byte
+            got, cs = run_one(b, n, crc, buf)
+            if j >= 0:
+                buf[j] = b.bv_const(0, 8)
+            ref = zero
+            for k, column in enumerate(columns):
+                bit_on = b.eq(b.extract(k, k, byte), b.bv_const(1, 1))
+                ref = b.bvxor(ref, b.ite(bit_on, b.bv_const(column, bits), zero))
+            status = b.check_unsat(b.bor(b.ne(got, ref), cs))
+            if status != "unsat":
+                return status
+        return "unsat"
 
-    dt_ms = (time.perf_counter() - t0) * 1000.0
-    details = {
-        "symbol": kernel.symbol,
-        "bits": bits,
-        "poly": hex(poly),
-        "reflected": reflected,
-        "lengths": list(lengths),
-        "proof_method": "gf2_linearity_and_coordinate_subspace_unsat",
-    }
-    if failed_case is not None:
-        details["failed_case"] = failed_case
-    return DualSmtResult(
-        property_name=f"machine_code:{kernel.symbol}",
-        bitwuzla_status=bz_all,
-        z3_status=z3_all,
-        verified=(bz_all == "unsat" and z3_all == "unsat"),
-        elapsed_ms=round(dt_ms, 2),
-        details=details,
+    return _check_dual_cases(
+        f"machine_code:{kernel.symbol}", lengths, check_length,
+        dict(symbol=kernel.symbol, bits=bits, poly=hex(poly), reflected=reflected,
+             lengths=list(lengths), proof_method="gf2_linearity_and_coordinate_subspace_unsat"),
     )
 
 
@@ -1824,7 +1766,7 @@ def verify_pclmul_crc32_kernel(
     poly: int,
     *,
     reflected: bool,
-    lengths: Sequence[int] = (0, 1, 15, 16, 63, 64, 65, 127, 128, 129, 256),
+    lengths: Sequence[int] = (0, 1, 15, 16, 63, 64, 65, 127, 128, 129, 192, 256, 257),
 ) -> DualSmtResult:
     """Dual-solver Bitwuzla+Z3 symbolic machine-code proof for PCLMULQDQ/VPCLMULQDQ CRC32 kernels."""
     return _verify_crc_kernel_gf2(kernel, poly, bits=32, reflected=reflected, lengths=lengths)
@@ -2050,9 +1992,7 @@ def verify_wide_math_kernel(
                 },
                 regions=[dst_reg, src_reg],
             )
-            m.abstract_mulx = True
             m.run()
-            assert len(m.mulx_vars) == n
             got_l = _read_limbs(b, dst_reg, n, 32)
             got_cout = b.extract(31, 0, m.gprs["rax"])
             # Compare against the proved dual-carry recurrence (verified exact by
@@ -2065,7 +2005,7 @@ def verify_wide_math_kernel(
             while pos + unroll <= n:
                 prev_hi = carry
                 for k in range(unroll):
-                    prod = m.mulx_vars[pos + k][0]
+                    prod = b.mul(b.zext(b_l[pos + k], 32), b.zext(c_mul, 32))
                     lo = b.extract(31, 0, prod)
                     hi = b.extract(63, 32, prod)
                     s1 = b.add(b.add(b.zext(lo, 1), b.zext(prev_hi, 1)), b.ite(cf, b.bv_const(1, 33), b.bv_const(0, 33)))
@@ -2077,11 +2017,15 @@ def verify_wide_math_kernel(
                 f1 = b.add(b.zext(prev_hi, 1), b.ite(cf, b.bv_const(1, 33), b.bv_const(0, 33)))
                 cf = b.eq(b.extract(32, 32, f1), b.bv_const(1, 1))
                 f2 = b.add(b.zext(b.extract(31, 0, f1), 1), b.ite(of, b.bv_const(1, 33), b.bv_const(0, 33)))
-                of = b.eq(b.extract(32, 32, f2), b.bv_const(1, 1))
+                # The step lemma proves the flushed carry fits one limb.
+                # No overflow enters the next block (DEC overwrites OF).
+                of = b.bool_const(False)
                 carry = b.extract(31, 0, f2)
                 pos += unroll
+            # Entering the scalar tail starts a new carry chain.
+            cf = b.bool_const(False)
             while pos < n:
-                prod = m.mulx_vars[pos][0]
+                prod = b.mul(b.zext(b_l[pos], 32), b.zext(c_mul, 32))
                 lo = b.extract(31, 0, prod)
                 hi = b.extract(63, 32, prod)
                 s1 = b.add(b.add(b.zext(lo, 1), b.zext(carry, 1)), b.ite(cf, b.bv_const(1, 33), b.bv_const(0, 33)))
@@ -2092,12 +2036,13 @@ def verify_wide_math_kernel(
                 f1 = b.add(b.zext(hi, 1), b.ite(cf, b.bv_const(1, 33), b.bv_const(0, 33)))
                 cf = b.eq(b.extract(32, 32, f1), b.bv_const(1, 1))
                 f2 = b.add(b.zext(b.extract(31, 0, f1), 1), b.ite(of, b.bv_const(1, 33), b.bv_const(0, 33)))
-                of = b.eq(b.extract(32, 32, f2), b.bv_const(1, 1))
+                # The step lemma proves the flushed carry fits one limb.
+                # No overflow enters the next block (DEC overwrites OF).
+                of = b.bool_const(False)
                 carry = b.extract(31, 0, f2)
                 pos += 1
             any_bad = b.bor(any_bad, b.ne(got_cout, carry))
             any_bad = b.bor(any_bad, m.callee_saved_violation())
-            any_bad = b.band(m.mulx_bounds, any_bad)
 
         elif fam == "comba_2x_mul_acc_u64":
             acc_l = [b.bv_var(f"ca_{n}_{i}", 64) for i in range(n)]
@@ -2118,9 +2063,7 @@ def verify_wide_math_kernel(
                 },
                 regions=[dst_reg, src_reg],
             )
-            m.abstract_mulx = True
             m.run()
-            assert len(m.mulx_vars) == 2 * n
             got_l = _read_limbs(b, dst_reg, n, 64)
             got_lo, got_hi = m.gprs["rax"], m.gprs["rdx"]
             # Compare against the proved Comba-2x dual-carry recurrence (verified exact by
@@ -2130,8 +2073,10 @@ def verify_wide_math_kernel(
             cf = b.bool_const(False)
             of = b.bool_const(False)
             for i in range(n):
-                p0 = m.mulx_vars[2 * i][0]
-                p1 = m.mulx_vars[2 * i + 1][0]
+                if i == n - n % kernel.unroll_factor:
+                    cf = b.bool_const(False)  # start of the scalar tail
+                p0 = b.mul(b.zext(c0, 64), b.zext(b_l[i], 64))
+                p1 = b.mul(b.zext(c1, 64), b.zext(b_l[i], 64))
                 r12, r9 = b.extract(63, 0, p0), b.extract(127, 64, p0)
                 rax_v, r13 = b.extract(63, 0, p1), b.extract(127, 64, p1)
                 s0 = b.add(b.add(b.zext(r12, 1), b.zext(acc_l[i], 1)), b.ite(cf, b.bv_const(1, 65), b.bv_const(0, 65)))
@@ -2146,13 +2091,17 @@ def verify_wide_math_kernel(
                 s4 = b.add(b.zext(r13, 1), b.ite(cf, b.bv_const(1, 65), b.bv_const(0, 65)))
                 cf = b.eq(b.extract(64, 64, s4), b.bv_const(1, 1))
                 s5 = b.add(b.zext(b.extract(63, 0, s4), 1), b.ite(of, b.bv_const(1, 65), b.bv_const(0, 65)))
-                of = b.eq(b.extract(64, 64, s5), b.bv_const(1, 1))
+                # The Comba step lemma proves the two-limb carry fits.
+                # At a block or tail boundary DEC resets OF.
+                if (i + 1) % kernel.unroll_factor == 0 or i >= n - n % kernel.unroll_factor:
+                    of = b.bool_const(False)
+                else:
+                    of = b.eq(b.extract(64, 64, s5), b.bv_const(1, 1))
                 clo = b.extract(63, 0, s3)
                 chi = b.extract(63, 0, s5)
             any_bad = b.bor(any_bad, b.ne(got_lo, clo))
             any_bad = b.bor(any_bad, b.ne(got_hi, chi))
             any_bad = b.bor(any_bad, m.callee_saved_violation())
-            any_bad = b.band(m.mulx_bounds, any_bad)
         else:
             raise ValueError(f"unsupported wide-math family: {fam}")
 

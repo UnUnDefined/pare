@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pare_cargo_wrap import ROOT, build_wrapper
-from pare_x86_math_synth import proof
+from pare_x86_math_synth import proof, synth
 from test_pare_math_ir_rewrite import RUST_KERNELS_NATIVE, RUST_KERNELS_PCLMUL64, RUST_DRIVER_MAIN
 
 # Keep the original scalar references in a separate caller outside discovery.
@@ -232,6 +232,68 @@ class Driver(unittest.TestCase):
         self.assertTrue(all(not m.get("mathsynth_sites") for m in report["modules"]))
         self.assertFalse(any("mathsynth" in v for v in leaves.values()))
 
+    def test_interleaved_dot_and_per_iteration_noalias(self):
+        work = self.root / "overlap"
+        work.mkdir()
+        src = work / "overlap.rs"
+        src.write_text(r"""
+#[inline(always)]
+fn limb(x: &mut u32, y: &u32, m: u32, cin: u32) -> u32 {
+    let v = (*x as u64) + (*y as u64) * m as u64 + cin as u64;
+    *x = v as u32;
+    (v >> 32) as u32
+}
+#[no_mangle] #[inline(never)]
+pub unsafe extern "C" fn chain(dst:*mut u32, src:*const u32, m:u32, n:usize, mut c:u32) -> u32 {
+    for i in 0..n {
+        c = limb(&mut *dst.add(i), &*src.add(i), m, c);
+    }
+    c
+}
+#[no_mangle] #[inline(never)]
+pub unsafe extern "C" fn channel(a:*const [u8;2], b:*const [i8;2], n:usize) -> i32 {
+    let mut sum = 0i32;
+    for (x,y) in std::slice::from_raw_parts(a,n).iter().zip(std::slice::from_raw_parts(b,n)) {
+        sum = sum.wrapping_add(x[0] as i32 * y[0] as i32);
+    }
+    sum
+}
+#[no_mangle] #[inline(never)]
+pub unsafe extern "C" fn spaced(a:*const i16, b:*const i16, n:usize) -> i32 {
+    let (mut sum, mut j) = (0i32, 0);
+    for _ in 0..n {
+        sum = sum.wrapping_add(*a.add(j) as i32 * *b.add(j) as i32);
+        j += 2;
+    }
+    sum
+}
+fn main() {
+    use std::hint::black_box as bb;
+    let mut data = [1u32; 17];
+    let p = bb(data.as_mut_ptr());
+    unsafe {
+        assert_eq!(chain(p.add(1), p, bb(2), 16, 0), 0);
+        for (i, &v) in data.iter().enumerate() {
+            assert_eq!(v, (1u32 << (i+1)) - 1);
+        }
+        assert_eq!(channel(bb([[3, 0]; 64].as_ptr()), bb([[5, 0]; 64].as_ptr()), bb(64)), 64*15);
+        let samples = [[7i16, 0]; 64];
+        let a = bb(samples.as_ptr().cast());
+        assert_eq!(spaced(a, a, bb(64)), 64*49);
+    }
+}
+""")
+        args = [self.wrapper, "rustc", *FLAGS, "-Copt-level=s", src, "--out-dir", work]
+        run(args, self.env(False, PARE_CRATES="overlap"))
+        exe = work / "overlap"
+        sp.run([exe], check=True)
+        sites = [s for m in read(exe, ".pare-ir.json")["modules"] for s in m.get("mathsynth_sites", [])]
+        by_name = {s["function"]: s for s in sites}
+        self.assertNotIn("channel", by_name)
+        self.assertNotIn("spaced", by_name)
+        self.assertFalse(by_name["chain"]["noalias_parameters"])
+        self.assertIn(by_name["chain"]["symbol"], self.audit(exe))
+
     def test_no_hit_object_identity(self):
         work = self.root / "nohit"
         work.mkdir()
@@ -341,6 +403,22 @@ fn main(){
         self.assertTrue(
             all(not m["compile_ns"] for m in read(work / "plain", ".pare-ir.json")["modules"])
         )
+
+    def test_cold_certification_checks_submitted_fold_bytes(self):
+        for width in (64, 128):
+            spec = proof.Crc32Spec(0xEDB88320, True, width)
+            good = proof.synth(spec)
+            value = good.metadata["constants"][f"rk{8 * width}_lo"]
+            asm = good.asm_source.replace(f"0x{value:016x}", f"0x{value ^ 1:016x}", 1)
+            bad = synth._mk_kernel(good.family, good.symbol, good.required_features, 4, width,
+                                   asm, good.hot_loop_asm, good.metadata)
+            cache = self.root / f"bad-fold-{width}"
+            with self.subTest(width=width), patch.dict(os.environ, PARE_CACHE=str(cache)), patch.object(
+                proof, "synth", return_value=bad
+            ):
+                with self.assertRaisesRegex(ValueError, "bitwuzla_status='sat', z3_status='sat'"):
+                    proof.certify(spec)
+                self.assertFalse(list((cache / "math_synth").glob("*.json")))
 
     def test_proof_worker_discards_crashed_output(self):
         kernel = proof.synth("adx_sub_borrow_u64")

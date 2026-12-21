@@ -1,13 +1,13 @@
 """Comprehensive test & adversarial trap suite for `pare_x86_math_synth`.
 
-60 tests covering:
+Coverage includes:
   * General GF(2)[x] algebra & zero-hardcoding symbolic CRC polynomial extraction
   * LLVM-23 IR lifters for multi-limb wide-math, CRC tables/bitloops, and integer dot/MAC
   * Native execution + PROT_NONE guard-page safety for all 11 synthesized kernel families
   * Dual-solver (Bitwuzla + Z3, both UNSAT) formal verification over decoded x86-64 machine code
   * Direct Anthropic `x86-model/x86/antt` (`axioms: none`, `0 with holes`) certification
   * `uiCA` RKL throughput bounds
-  * 23 adversarial traps (table corruption, non-GF(2) hash tables, `sub $1` CF clobber,
+  * Adversarial traps (table corruption, non-GF(2) hash tables, `sub $1` CF clobber,
     `vpmaddubsw` silent saturation, `(-32768)*(-32768)` wraparound, corrupted fold constants,
     OOB reads, missing `vzeroupper`, callee-saved clobber, missing CPU features,
     AnTT mutated-encoding rejection, and ML data-split hygiene guardrails!)
@@ -25,6 +25,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from pare_x86_math_synth import proof
 from pare_x86_math_synth import (
     ExecutableKernel,
     bit_reverse,
@@ -664,7 +665,7 @@ class TestGroupEAnTTAndUiCA(unittest.TestCase):
 
 
 class TestGroupFAdversarialTraps(unittest.TestCase):
-    """Group F: 23 Adversarial Traps — EVERY unsound mutation or false match MUST be rejected!"""
+    """Group F: Adversarial Traps — EVERY unsound mutation or false match MUST be rejected!"""
 
     def test_38_trap_corrupted_1bit_in_crc32_table_rejected_by_lifter_and_smt(self) -> None:
         tbl = list(build_crc32_table(0xEDB88320, reflected=True))
@@ -698,7 +699,7 @@ class TestGroupFAdversarialTraps(unittest.TestCase):
         t1 = [((v >> 8) ^ t0[v & 0xFF]) for v in t0]
         t1[42] ^= 0x80000000  # Corrupt slice 1!
         raw = struct.pack("<256I", *t0) + struct.pack("<256I", *t1)
-        ir = f'@bad_s2 = constant [2048 x i8] c"{_encode_llvm_cstr(raw)}"\n'
+        ir = f'@bad_s2 = private constant [2048 x i8] c"{_encode_llvm_cstr(raw)}"\n'
         tabs = extract_crc_tables_from_llvm_ir(ir)
         self.assertEqual(len(tabs), 1)
         self.assertEqual(tabs[0].slice_by, 1)  # Must NOT claim slice_by == 2!
@@ -730,7 +731,7 @@ done:
     def test_43_trap_crc_already_using_pclmulqdq_intrinsic_skipped(self) -> None:
         raw = struct.pack("<256I", *build_crc32_table(0xEDB88320, reflected=True))
         ir = (
-            f'@t = constant [1024 x i8] c"{_encode_llvm_cstr(raw)}"\n'
+            f'@t = private constant [1024 x i8] c"{_encode_llvm_cstr(raw)}"\n'
             'define i32 @already_hw(i32 %c, ptr %p) {\n'
             'entry:\n  br label %lp\nlp:\n'
             '  %v = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> zeroinitializer, <2 x i64> zeroinitializer, i8 0)\n'
@@ -924,7 +925,7 @@ done:
         # Lifter refuses to emit pclmul_crc32_reflected when pclmulqdq is unavailable!
         raw = struct.pack("<256I", *build_crc32_table(0xEDB88320, reflected=True))
         ir = (
-            f'@t = constant [1024 x i8] c"{_encode_llvm_cstr(raw)}"\n'
+            f'@t = private constant [1024 x i8] c"{_encode_llvm_cstr(raw)}"\n'
             'define i32 @c(i32 %x, ptr %p) {\nentry:\n  br label %lp\nlp:\n'
             '  %lv = load i32, ptr @t\n  %s = lshr i32 %x, 8\n  %r = xor i32 %lv, %s\n'
             '  br i1 false, label %lp, label %e\ne:\n  ret i32 %r\n}\n'
@@ -958,6 +959,68 @@ done:
         k_mut = replace(k, code_bytes=mutated)
         with self.assertRaises(AssertionError):
             certify_vpmadd_kernel(k_mut, cert_dir=None)
+
+    def test_crc_table_must_be_immutable_local_and_at_offset_zero(self):
+        table = build_crc32_table(0xEDB88320, reflected=True)
+        raw = _encode_llvm_cstr(struct.pack("<256I", *table))
+        arrays = (f'[1024 x i8] c"{raw}"', "[256 x i32] [" + ", ".join(f"i32 {x}" for x in table) + "]")
+        for array in arrays:
+            for qualifier in ("private", "internal unnamed_addr", "dso_local"):
+                self.assertEqual(len(extract_crc_tables_from_llvm_ir(f"@t = {qualifier} constant {array}")), 1)
+            for qualifier in ("global", "internal global", "constant", "weak constant", "weak_odr constant",
+                              "linkonce constant", "linkonce_odr constant", "common global",
+                              "extern_weak constant", "available_externally constant", "weak dso_local constant"):
+                self.assertFalse(extract_crc_tables_from_llvm_ir(f"@t = {qualifier} {array}"), qualifier)
+        embedded = f"@t = internal constant <{{i32, [1024 x i8]}}> <{{i32 0, {arrays[0]}}}>"
+        self.assertFalse(extract_crc_tables_from_llvm_ir(embedded))
+        # Neither a missing first row nor an unrelated later definition can fill a slice.
+        nested = f"@t = private constant [2 x [256 x i32]] [[256 x i32] zeroinitializer, {arrays[1]}]"
+        self.assertFalse(extract_crc_tables_from_llvm_ir(nested))
+
+    def test_main_fold_constant_must_reach_both_solvers(self):
+        for width in (64, 128):
+            spec = proof.Crc32Spec(0xEDB88320, True, width)
+            good = proof.synth(spec)
+            lens = proof._decoded_lengths(spec)
+            self.assertTrue({2 * width, 2 * width + 1} <= set(lens))
+            value = good.metadata["constants"][f"rk{width * 8}_lo"]
+            asm = good.asm_source.replace(f"0x{value:016x}", f"0x{value ^ 1:016x}", 1)
+            bad = _mk_kernel(good.family, good.symbol, good.required_features, 4, width, asm, "", good.metadata)
+            r = verify_pclmul_crc32_kernel(bad, spec.poly, reflected=True, lengths=(2 * width,))
+            self.assertEqual((r.bitwuzla_status, r.z3_status), ("sat", "sat"), r)
+            self.assertFalse(r.verified)
+
+    def test_crc_linearity_is_closed_under_reviewed_instructions_only(self):
+        good = synth_pclmul_crc32_reflected(0xEDB88320)
+        # The product vanishes on every byte coordinate subspace.
+        mutants = (
+            "mov ecx, edi; and ecx, 1; mov r8d, edi; shr r8d, 8; and r8d, 1; "
+            "imul ecx, r8d; shl ecx, 5; xor eax, ecx",
+            "mulx ecx, r8d, edi", "adc eax, edi", "sbb eax, edi", "adcx eax, edi", "adox eax, edi",
+            "inc eax", "dec eax", "setb al", "vpaddd xmm0, xmm0, xmm1", "vpmaddwd xmm0, xmm0, xmm1",
+            "vpmaddubsw xmm0, xmm0, xmm1", "movd xmm0, edi; pshufb xmm0, xmm0",
+            "vmovd xmm0, edi; vpshufb xmm0, xmm0, xmm0", "movd xmm0, edi; pand xmm0, xmm0", "bswap eax",
+        )
+        for extra in mutants:
+            with self.subTest(extra=extra):
+                asm = good.asm_source.replace(".Lret:\n    ret", f".Lret:\n    {extra}\n    ret")
+                self.assertNotEqual(asm, good.asm_source)
+                bad = _mk_kernel(good.family, good.symbol, good.required_features, 4, 64, asm, "")
+                r = verify_pclmul_crc32_kernel(bad, 0xEDB88320, reflected=True, lengths=(0,))
+                self.assertFalse(r.verified)
+                for status in (r.bitwuzla_status, r.z3_status):
+                    self.assertIn("non-GF(2)-linear", status)
+
+    def test_mulx_reads_the_specified_limb_and_implicit_multiplier(self):
+        good = synth_adx_mul_acc_u32(8)
+        for old, new in (("mulx r10d, r12d, [rsi + 4]", "mulx r10d, r12d, [rsi]"),
+                         ("mov r15d, r8d", "mov r15d, r8d; xor edx, edx")):
+            with self.subTest(new=new):
+                asm = good.asm_source.replace(old, new, 1)
+                bad = _mk_kernel(good.family, good.symbol, good.required_features, 8, 8, asm, "")
+                r = verify_wide_math_kernel(bad, lengths=(8,))
+                self.assertEqual((r.bitwuzla_status, r.z3_status), ("sat", "sat"), r)
+                self.assertFalse(r.verified)
 
     def test_60_trap_ml_data_split_hygiene_forbids_val_and_sealed(self) -> None:
         for bad in (
