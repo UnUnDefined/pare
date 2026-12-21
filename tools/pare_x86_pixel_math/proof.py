@@ -170,7 +170,8 @@ def _lookup_spec(sym: str, binary_path: Optional[Path] = None) -> PixelSpec:
         with tempfile.TemporaryDirectory() as td:
             sec_out = Path(td) / "spec.json"
             r = subprocess.run(
-                ["objcopy", "-O", "binary", "-j", f".pare_pm_spec.{sym}", str(binary_path), str(sec_out)],
+                ["objcopy", "--dump-section", f".pare_pm_spec.{sym}={sec_out}",
+                 str(binary_path), str(Path(td) / "copy")],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -195,10 +196,42 @@ def _lookup_spec(sym: str, binary_path: Optional[Path] = None) -> PixelSpec:
 # ===========================================================================
 
 
+def _run_worker(cmd, data: bytes, timeout: Optional[int] = None):
+    """Discard every byte of a crashed solver's output. Retry once from scratch."""
+    run = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout)
+    retry = run.returncode in (-signal.SIGSEGV, -signal.SIGABRT)
+    fault = signal.Signals(-run.returncode).name if retry else None
+    if retry:
+        print(f"warning: PixelMath verifier received {fault}, retrying entire proof", file=sys.stderr)
+        run = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout)
+    if run.returncode != 0:
+        detail = run.stderr.decode(errors="replace").strip()
+        raise ValueError(f"PixelMath verifier exited {run.returncode}: {detail}")
+    return run.stdout, fault
+
+
 @lru_cache(512)
 def dual(query: str, fixed: bool = False) -> Dict[str, str]:
+    # Native solvers must not bring down the rustc linker process.
+    cmd = [sys.executable, "-B", "-c",
+           "import json,resource,sys; resource.setrlimit(resource.RLIMIT_CORE,(0,0)); "
+           "sys.path.insert(0,sys.argv[1]); from pare_x86_pixel_math.proof import _solve; "
+           "print(json.dumps(_solve(*json.load(sys.stdin))))",
+           str(Path(__file__).resolve().parents[1])]
+    raw, fault = _run_worker(cmd, json.dumps([query, fixed]).encode(), timeout=60)
+    result = json.loads(raw)
+    if result.get("smt2_sha256") != digest(query.encode()):
+        raise ValueError("PixelMath verifier returned a different query")
+    if fault:
+        result["worker_retry"] = fault
+    return result
+
+
+def _solve(query: str, fixed: bool) -> Dict[str, str]:
     """Both Bitwuzla and Z3 consume the exact same closed QF_BV counterexample query."""
-    solver = z.SolverFor("QF_BV")
+    # Normalize reassociated integer products in Z3 before bit blasting.
+    # Bitwuzla independently sees the same original, unsimplified query.
+    solver = z.Then(z.With("simplify", bv_sort_ac=True), "qfbv").solver()
     solver.set(timeout=10000)
     solver.from_string(query)
     opts = bz.Options()
@@ -223,7 +256,13 @@ def prove(bad: z.BoolRef, name: str, *, fixed: bool = False) -> Dict[str, str]:
 @lru_cache(None)
 def overlap_guard_lemma(out_elem_bytes: int, in_elem_bytes: int) -> Dict[str, str]:
     """Prove that `dst + n*out_b <= src || src + n*in_b <= dst` guarantees byte-disjoint buffers."""
-    n, dst, src, x, y = z.BitVecs("n dst src x y", 64)
+    # First establish interval membership for an arbitrary non-wrapping
+    # byte span. This lemma is shared by all strides through dual's cache.
+    base, size, off = z.BitVecs("base size off", 64)
+    end, addr = base + size, base + off
+    bounds = prove(z.And(z.UGE(end, base), z.ULT(off, size),
+                         z.Or(z.ULT(addr, base), z.UGE(addr, end))), "offset_bounds", fixed=True)
+    n, dst, src, byte = z.BitVecs("n dst src byte", 64)
     max_n = ((1 << 62) - 1) // max(out_elem_bytes, in_elem_bytes)
     span_out = n * out_elem_bytes
     span_in = n * in_elem_bytes
@@ -233,12 +272,14 @@ def overlap_guard_lemma(out_elem_bytes: int, in_elem_bytes: int) -> Dict[str, st
         z.UGE(src + span_in, src),
     )
     guard = z.Or(z.ULE(dst + span_out, src), z.ULE(src + span_in, dst))
-    overlap = z.And(z.ULT(x, span_out), z.ULT(y, span_in), dst + x == src + y)
-    return prove(
+    overlap = z.And(z.ULE(dst, byte), z.ULT(byte, dst + span_out),
+                    z.ULE(src, byte), z.ULT(byte, src + span_in))
+    result = prove(
         z.And(no_wrap, guard, overlap),
         f"disjoint_guard(out={out_elem_bytes},in={in_elem_bytes})",
         fixed=True,
     )
+    return dict(result, offset_bounds_sha256=bounds["smt2_sha256"])
 
 
 # ===========================================================================
@@ -368,7 +409,7 @@ def _verify_decoded_worker(spec_json: str, code: bytes) -> str:
     return kernel.code_sha256
 
 
-def _isolated_check(k: PixelKernel, spec: PixelSpec) -> bool:
+def _isolated_check(k: PixelKernel, spec: PixelSpec) -> Optional[str]:
     """Run dual-solver Bitwuzla + Z3 verification in an isolated worker subprocess."""
     spec_json = json.dumps(spec_to_dict(spec), sort_keys=True)
     cmd = [
@@ -383,15 +424,8 @@ def _isolated_check(k: PixelKernel, spec: PixelSpec) -> bool:
         str(Path(__file__).resolve().parents[1]),
         spec_json,
     ]
-    run = subprocess.run(cmd, input=k.code_bytes, capture_output=True)
-    retry = run.returncode == -signal.SIGSEGV
-    if retry:
-        print("warning: PixelMath verifier received SIGSEGV, retrying entire proof", file=sys.stderr)
-        run = subprocess.run(cmd, input=k.code_bytes, capture_output=True)
-    if run.returncode != 0:
-        detail = run.stderr.decode(errors="replace").strip()
-        raise ValueError(f"PixelMath verifier exited {run.returncode}: {detail}")
-    if run.stdout.strip() != k.code_sha256.encode():
+    raw, retry = _run_worker(cmd, k.code_bytes)
+    if raw.strip() != k.code_sha256.encode():
         raise ValueError("PixelMath verifier returned a different kernel digest")
     return retry
 
@@ -426,7 +460,7 @@ def certify(spec: PixelSpec) -> Dict[str, object]:
     )
     path = root / f"{k.code_sha256}-{verifier}.json"
     expected = json.dumps(info, sort_keys=True).encode()
-    retried = False
+    retried = None
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         hit = path.exists()
@@ -440,7 +474,7 @@ def certify(spec: PixelSpec) -> Dict[str, object]:
                 tmp.write(expected)
             os.replace(tmp.name, path)
     if retried:
-        info["worker_retry"] = "SIGSEGV"
+        info["worker_retry"] = retried
     return dict(info, cache_hit=hit)
 
 
@@ -480,7 +514,7 @@ def embed(
         if sp is not None:
             spec_bytes = json.dumps(spec_to_dict(sp), sort_keys=True).encode()
             lines += [
-                f'.section .pare_pm_spec.{sym},"",@progbits',
+                f'.section .pare_pm_spec.{sym},"G",@progbits,{sym},comdat',
                 ".byte " + ",".join(map(str, spec_bytes)),
             ]
 

@@ -58,9 +58,14 @@ fn configuration() -> (bool, bool) {
     settings(
         env::var_os("PARE_ENABLE").as_deref(),
         env::var_os("PARE_MODE").as_deref(),
-        ["PARE_AUTO", "PARE_MATHSYNTH"]
-            .iter()
-            .any(|key| env::var_os(key).as_deref() == Some("1".as_ref())),
+        [
+            "PARE_AUTO",
+            "PARE_MATHSYNTH",
+            "PARE_BITPACK",
+            "PARE_PIXEL_MATH",
+        ]
+        .iter()
+        .any(|key| env::var_os(key).as_deref() == Some("1".as_ref())),
     )
 }
 
