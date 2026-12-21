@@ -328,6 +328,65 @@ class Mir(unittest.TestCase):
                              b'DIBasicType(name: "u32", size: 16')
         self.assertNotIn("word32", vec.match_mir_slice_facts(self.mir, ir))
 
+    def test_layout_and_identity(self):
+        for old, new in [
+            (b'name: "length"', b'name: "capacity"'),
+            (b'!DIBasicType(name: "u32"', b'!DIBasicType(name: "i32"'),
+            (b'ptr noalias ', b'ptr '),
+            (b'!DISubprogram(name: "word32",', b'!DISubprogram(name: "word32", linkageName: "other",'),
+        ]:
+            with self.subTest(old=old):
+                self.assertIn(old, self.ir)
+                self.assertNotIn("word32", vec.match_mir_slice_facts(
+                    self.mir, self.ir.replace(old, new)))
+
+    def test_duplicate_fragment(self):
+        m = re.search(rb"^ +#dbg_value\(i64 %s.1, .*$", self.ir, re.M)
+        data = self.ir.replace(m[0], m[0] + b"\n" + m[0])
+        self.assertLess(len(vec.match_mir_slice_facts(self.mir, data)), len(self.facts))
+
+    def test_no_vectorization_no_assume(self):
+        out, plan = vec.apply_inline_vec(SCAN, mir_slices=FACTS, passes="instcombine")
+        self.assertEqual((out, plan["sites"]), (SCAN, []))
+
+    def test_entry_reassignment(self):
+        fake = re.sub(r"(^fn word32\(.*\n)", r"\1        _1 = copy _2;\n",
+                      self.mir, flags=re.M)
+        self.assertNotIn("word32", vec.match_mir_slice_facts(fake, self.ir))
+
+    def test_independent_control_flow(self):
+        # Leave even a valid transformation behind if the native definition
+        # differs from the private one. Here all native symbols are missing.
+        record = {}
+        self.assertEqual(vec.live_inline_vec(SCAN, self.ir, self.mir, record), SCAN)
+        self.assertGreater(record["assumes_proved_unsat"], 0)
+        self.assertEqual(record["functions_vectorized"], 0)
+
+    def test_local_lineage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "local.rs"
+            path.write_text("""
+pub struct Holder<'a>{pub field: &'a [u8]}
+impl Holder<'_> {
+    #[inline(never)] pub fn find(&self) -> usize {
+        let s = self.field;
+        let mut i=0; while i<s.len() {if s[i]==95 {break} i+=1} i
+    }
+}""")
+            mir, ir = vec.compile_mir(path)
+        record = {}
+        vec.live_inline_vec(SCAN, ir, mir, record)
+        self.assertEqual(record["locals_matched"], 1)
+        pattern = r"copy \(\(\*_1\)\.0: &\[u8\]\)"
+        for rhs in ["copy _4 as &[u8] (Transmute)", "copy (*_2)", "copy _1"]:
+            mutated = re.sub(pattern, rhs, mir)
+            self.assertNotEqual(mir, mutated)
+            vec.live_inline_vec(SCAN, ir, mutated, record)
+            self.assertEqual(record["assumes_proved_unsat"], 0)
+
+    def test_interim_is_not_a_loop(self):
+        self.assertEqual(vec._vectors("vector.body:\nvector.body.interim:\n")[0], 1)
+
     def test_short_width(self):
         out, _ = vec.apply_inline_vec(self.ir, mir_slices=self.facts, prefer_width=128)
         self.assertIn(b"load <16 x i8>", out)

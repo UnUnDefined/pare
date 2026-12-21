@@ -332,6 +332,104 @@ def loopsynth(source, ir, record):
     return output, specs
 
 
+def paired_compilation(ctx, rustc, args, stack, lib):
+    """A private sibling build. Neither debug flags nor MIR output are
+    requested of the invocation producing the user's native objects.
+    """
+    start = perf_counter_ns()
+    directory = Path(stack.enter_context(tempfile.TemporaryDirectory(
+        dir=Path(ctx["out"]).parent)))
+    clean = []
+    it = iter(args)
+    for arg in it:
+        if arg in ("--out-dir", "--emit", "-o", "--json", "--error-format"):
+            next(it)
+        elif arg in ("-C", "--codegen", "-Z"):
+            value = next(it)
+            if not value.startswith(("incremental=", "temps-dir=")):
+                clean.extend((arg, value))
+        elif not arg.startswith(("-Cllvm-args=-preserve-ll-uselistorder", "--out-dir=",
+                                 "--emit=", "-Cincremental=", "-Ztemps-dir=", "--json=",
+                                 "--error-format=", "--codegen=incremental=")):
+            clean.append(arg)
+    mir = directory / "paired.mir"
+    clean += ["--out-dir", str(directory), "-Cdebuginfo=2", "-Zmir-include-spans=yes"]
+    if "temps" in ctx:
+        # Mirror rustc's small-CGU merging. --emit=llvm-ir forces a
+        # different partition on builds without explicit codegen-units.
+        clean += [f"--emit=mir={mir},link", "-Ztemps-dir=" + str(directory)]
+        if not lib:
+            clean.append("-Clinker=/bin/true")
+    else:
+        clean.append(f"--emit=mir={mir},llvm-ir")
+    subprocess.run([rustc, *clean], check=True, close_fds=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if not mir.is_file():
+        raise ValueError("missing paired MIR")
+    ctx["inline_vec"] = str(directory)
+    ctx["inline_vec_emission_ns"] = perf_counter_ns() - start
+
+
+def inline_ir_view(ir):
+    # LLVM 23 can print invalid use counts on folded ptrtoint constants
+    # or untyped inline asm. This affects either save-temps disassembly.
+    # Drop only these printing directives in a private view.
+    data = ir.read_bytes()
+    if b"uselistorder i64 ptrtoint " not in data and b"uselistorder ptr asm " not in data:
+        return ir
+    view = ir.with_suffix(".ordered.ll")
+    view.write_bytes(re.sub(rb"^ *uselistorder (?:i64 ptrtoint|ptr asm) .*\n", b"",
+                            data, flags=re.M))
+    return view
+
+
+def inline_vec(ctx, record, ir, source, discover_bce):
+    from pare_inline_vec import live_inline_vec
+
+    start = perf_counter_ns()
+    try:
+        root = Path(ctx["inline_vec"])
+        member = record["member"]
+        record.update(mir_slices_matched=0, assumes_proved_unsat=0,
+                      functions_vectorized=0, vector_loops_added=0, inline_vec_functions=[])
+        paired = root / ir.name.replace(".ordered.ll", ".ll")
+        if "temps" in ctx:
+            bc = (root / member).with_suffix(".bc")
+            if bc.is_file():
+                llvm(record, "disassemble", bc, "-o", paired)
+
+        def first_line(path):
+            with path.open("rb") as f:
+                return f.readline()
+
+        if not paired.is_file() or first_line(paired) != first_line(ir):
+            record["inline_vec_skipped"] = "no_matching_paired_cgu"
+            return source
+        budget = int(os.getenv("PARE_INLINE_VEC_MAX_MIB", "128"))
+        if budget and paired.stat().st_size > budget * 1024**2:
+            record["inline_vec_skipped"] = "debug_ir_size_budget"
+            return source
+        if "temps" in ctx:
+            paired = inline_ir_view(paired)
+        # Prove BCE again on the private build, never reuse a plan across
+        # inputs. A differing result cannot pass the definition check.
+        if discover_bce and record.get("bce_sites_count") and not record.get("bce_fallback_reason"):
+            audit = dict(member=member)
+            paired = rewrite_bce(paired, paired, discover_bce, audit, "linker" in ctx)
+            record["inline_vec_bce_sites"] = audit.get("bce_sites_count", 0)
+        native = source.read_bytes()
+        width = os.getenv("PARE_INLINE_VEC_WIDTH", "auto")
+        data = live_inline_vec(native, paired.read_bytes(), (root / "paired.mir").read_text(),
+                               record, prefer_width=width if width == "auto" else int(width))
+        if data == native:
+            return source
+        output = ir.with_suffix(".pare-inline-vec.ll")
+        output.write_bytes(data)
+        return output
+    finally:
+        record["inline_vec_ns"] = perf_counter_ns() - start
+
+
 def replacements(ctx, names, td, original=None):
     """`original(member)` returns the bytes of rustc's own object for a codegen unit."""
     out = Path(ctx["out"])
@@ -395,6 +493,8 @@ def replacements(ctx, names, td, original=None):
                     dest = (out.parent / member).with_suffix(".ll")
                     llvm(record, "disassemble", bc, "-o", dest)
                 ir = module_ir(out, member, len(members) == 1, ctx["previous"])
+                if ctx.get("inline_vec"):
+                    ir = inline_ir_view(ir)
                 record["ir"] = str(ir)
                 units.append((record, ir))
             except (ValueError, OSError, subprocess.CalledProcessError) as exc:
@@ -460,6 +560,11 @@ def replacements(ctx, names, td, original=None):
 
             if discover_bce:
                 source = rewrite_bce(ir, source, discover_bce, record, "linker" in ctx)
+            if ctx.get("inline_vec"):
+                try:
+                    source = inline_vec(ctx, record, ir, source, discover_bce)
+                except Exception as exc:
+                    failure(record, "inline_vec", exc, "linker" in ctx)
             specs = {}
             if enabled == "1" and not (explicit or roundtrip):
                 try:
@@ -508,7 +613,10 @@ def replacements(ctx, names, td, original=None):
             embed({sym: synth(spec) for sym, spec in leaves.items()}, leaf_obj)
             objects[leaf_obj.name] = leaf_obj
     finally:
-        save(Path(ctx["report"]), dict(schema="pare.llvm.build.v1", lto_mode=lto, modules=records))
+        report = dict(schema="pare.llvm.build.v1", lto_mode=lto, modules=records)
+        if "inline_vec_emission_ns" in ctx:
+            report["inline_vec_emission_ns"] = ctx["inline_vec_emission_ns"]
+        save(Path(ctx["report"]), report)
     return objects, records
 
 
@@ -654,6 +762,7 @@ def run_compiler(rustc, args, stack):
             explicit = True
         extra = next((v[15:] for v in flags if v.startswith("extra-filename=")), "")
         stem = Path(option(args, "--out-dir", ".")).absolute() / (name + extra)
+        stem.parent.mkdir(exist_ok=True, parents=True)
         previous = {p.name: stamp(p) for p in stem.parent.glob(stem.name + ".*ll")}
         level = next((v[10:] for v in reversed(flags) if v.startswith("opt-level=")), "0")
         ctx = dict(python=sys.executable, out=str(stem), previous=previous, rustc=rustc,
@@ -665,6 +774,8 @@ def run_compiler(rustc, args, stack):
         if not option(args, "--emit"):
             args.append("--emit=link")
         default_partition = not any(v.startswith(("codegen-units=", "save-temps")) for v in flags)
+        inline = (os.getenv("PARE_INLINE_VEC") == "1" and os.getenv("PARE_ROUNDTRIP") != "1"
+                  and not os.getenv("PARE_PLAN"))
         if ("llvm-ir" not in emit and lto == "off" and default_partition
                 and not any("temps-dir" in a for a in args)
                 and "nightly" in subprocess.check_output([rustc, "--version"], text=True, close_fds=False)):
@@ -675,6 +786,16 @@ def run_compiler(rustc, args, stack):
             # Instruction selection can depend on LLVM use-list iteration
             # order, which an ordinary textual IR dump loses.
             args.extend(["--emit=llvm-ir", "-Cllvm-args=-preserve-ll-uselistorder"])
+            # Asking for IR normally makes rustc name anonymous constants.
+            # Retain native naming (including promoted ThinLTO symbols) in
+            # both invocations. The resulting objects keep native .strtab.
+            if inline and not any("fewer-names" in a for a in args):
+                args.append("-Zfewer-names=yes")
+        if inline and not any(f.startswith("no-vectorize-loops") for f in flags):
+            try:
+                paired_compilation(ctx, rustc, args, stack, lib)
+            except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                failure(dict(member=name), "inline_vec emission", exc, False)
         if not lib:
             ctx["linker"] = next((v[7:] for v in reversed(flags) if v.startswith("linker=")), "cc")
             os.environ["PARE_LINK_CONTEXT"] = json.dumps(ctx)

@@ -9,15 +9,16 @@ Capacity discovery describes a guarded fast path, never an unconditional edit.
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import ctypes as ct
-from functools import cache
+from functools import cache, lru_cache
 import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+from time import perf_counter_ns
 
 import z3 as z
 
@@ -49,6 +50,8 @@ def _api():
     bind("GetAllocatedType IsAAllocaInst GetModuleContext PrintModuleToString "
          "CreateBuilderInContext GetErrorMessage", p, p)
     bind("GetEnumAttributeValue", u64, p)
+    bind("StripModuleDebugInfo", u, p)
+    bind("SetValueName2", None, p, s, size)
     bind("CreateStringAttribute", p, p, s, u, s, u)
     bind("AddAttributeAtIndex", None, p, u, p)
     bind("LookupIntrinsicID", u, s, size)
@@ -139,6 +142,17 @@ def _fixed_extent(fn, layout, ptr):
     return kind, layout.size(ty)
 
 
+def _slice_proof(size, timeout):
+    # Rust slice validity supplies the extent and isize bound. The two
+    # solvers check that the wrapping i64 bundle expresses it exactly.
+    length = z.BitVec("len", 64)
+    product = z.ZeroExt(64, length) * size
+    extent = z.BitVec("valid_bytes", 128)
+    bad = z.Or(z.UGT(product, extent), z.UGT(product, ISIZE_MAX),
+               z.ZeroExt(64, length * size) != product)
+    return _prove(z.And(z.ULE(length, ISIZE_MAX // size), z.ULE(product, extent), bad), timeout)
+
+
 def _extent_proof(fn, layout, p, n, size, pairs, timeout):
     """Place at entry, just after an alloca, or on a checked entry edge.
 
@@ -160,10 +174,7 @@ def _extent_proof(fn, layout, p, n, size, pairs, timeout):
     premises = []
     if (p, n, size) in pairs:
         source = "mir_slice"
-        # The extractor provides both Rust validity premises. The solver
-        # checks the conversion to the LLVM operand, including overflow.
-        extent = z.BitVec("valid_bytes", 128)
-        premises.extend([z.ULE(length, ISIZE_MAX // size), z.ULE(product, extent)])
+        proof = _slice_proof(size, timeout)
     else:
         source, extent = _fixed_extent(fn, layout, p)
         require(0 < extent <= ISIZE_MAX, "invalid_extent")
@@ -181,9 +192,9 @@ def _extent_proof(fn, layout, p, n, size, pairs, timeout):
                     before = next(v for v in fn.blocks[dst] if v.op != "phi")
                     break
             require(premises, "unbounded_length")
-    bad = z.Or(z.UGT(product, extent), z.UGT(product, ISIZE_MAX),
-               z.ZeroExt(64, length * size) != product)
-    proof = _prove(z.And(*premises, bad), timeout)
+        bad = z.Or(z.UGT(product, extent), z.UGT(product, ISIZE_MAX),
+                   z.ZeroExt(64, length * size) != product)
+        proof = _prove(z.And(*premises, bad), timeout)
     site = dict(function=fn.symbol, pointer=p.local or "@" + llvm.name(p.ref),
                 length=n if type(n) is int else n.local, elem_size=size,
                 block=before.bb, source=source, proof=proof)
@@ -330,7 +341,7 @@ def _text(ref):
         _api().DisposeMessage(ref)
 
 
-def _host_machine():
+def _host_machine(*, live=False):
     a, target, err = _api(), llvm.P(), llvm.P()
     triple = b"x86_64-unknown-linux-gnu"
     a.InitializeX86TargetInfo()
@@ -340,8 +351,10 @@ def _host_machine():
     a.InitializeX86AsmParser()
     if a.GetTargetFromTriple(triple, ct.byref(target), ct.byref(err)):
         raise Reject(_text(err).decode())
-    machine = a.CreateTargetMachine(target, triple, _text(a.GetHostCPUName()),
-                                    _text(a.GetHostCPUFeatures()), 3, 2, 0)
+    # Live IR carries rustc's per-function features. Never add host features.
+    cpu = b"x86-64" if live else _text(a.GetHostCPUName())
+    features = b"" if live else _text(a.GetHostCPUFeatures())
+    machine = a.CreateTargetMachine(target, triple, cpu, features, 3, 2, 0)
     require(machine, "target_machine")
     return machine
 
@@ -356,12 +369,15 @@ def _small_switches(fn):
         and len(set(fn.succ[v.bb][1:])) == 1 for v in switches)
 
 
-def _optimize(mod, functions, passes, prefer_width=None):
-    a, machine = _api(), _host_machine()
+def _optimize(mod, functions, passes, prefer_width=None, *, live=False, audit=None):
+    a, machine = _api(), _host_machine(live=live)
     options = a.CreatePassBuilderOptions()
     try:
         for symbol in sorted(functions):
+            start = perf_counter_ns()
             fn = a.GetNamedFunction(mod, symbol.encode())
+            if audit is not None:
+                prefer_width = audit[symbol]["prefer_width"]
             if prefer_width is not None:
                 require(prefer_width in (128, 256), "vector_width")
                 key, width = b"prefer-vector-width", str(prefer_width).encode()
@@ -378,6 +394,8 @@ def _optimize(mod, functions, passes, prefer_width=None):
                     raise Reject(ct.string_at(msg).decode())
                 finally:
                     a.DisposeErrorMessage(msg)
+            if audit is not None:
+                audit[symbol]["inline_vec_ns"] += perf_counter_ns() - start
         _verify(mod)
     finally:
         a.DisposePassBuilderOptions(options)
@@ -392,10 +410,29 @@ def apply_inline_vec(ir_path_or_bytes, function=None, ptr=None, length=None, ele
         plan, todo = _discover(mod, raw, function, ptr, length, elem_size, mir_slices, timeout_ms)
         if not todo:
             return raw, plan
-        _inject(mod, todo)
         functions = {site["function"] for site in plan["sites"]}
+
+        def counts(symbol):
+            return _vectors(llvm.printed(_api().GetNamedFunction(mod, symbol.encode())))
+
+        before = {f: counts(f) for f in functions}
+        _inject(mod, todo)
         if passes:
             _optimize(mod, functions, passes, prefer_width)
+            winners = {f for f in functions if all(y > x for x, y in zip(before[f], counts(f)))}
+            if winners != functions:
+                plan["sites"] = [s for s in plan["sites"] if s["function"] in winners]
+                if not winners:
+                    return raw, plan
+                # Replay only successful functions on the pristine input.
+                with llvm.module(raw) as clean:
+                    _, items = _discover(clean, raw, function, ptr, length, elem_size,
+                                         mir_slices, timeout_ms)
+                    items = [item for item in items if item[0]["function"] in winners]
+                    require(len(items) == len(plan["sites"]), "incomplete_replay")
+                    _inject(clean, items)
+                    _optimize(clean, winners, passes, prefer_width)
+                    return _text(_api().PrintModuleToString(clean)), plan
         return _text(_api().PrintModuleToString(mod)), plan
 
 
@@ -415,108 +452,558 @@ def compile_mir(crate_dir_or_rs):
             cmd = ["cargo", "rustc", "--offline", "--locked", "--release", "--lib",
                    "--manifest-path", str(manifest), "--target-dir", tmp, "--"]
         subprocess.run(cmd + ["-Copt-level=3", "-Ccodegen-units=1", "-Ctarget-cpu=native",
-                              "-Cdebuginfo=2", f"--emit=mir={mir},llvm-ir={ir}"],
+                              "-Cdebuginfo=2", "-Zmir-include-spans=yes", f"--emit=mir={mir},llvm-ir={ir}"],
                        check=True, cwd=tmp)
         return mir.read_text(), ir.read_bytes()
 
 
 def _slice_size(ty):
-    m = re.fullmatch(r"&(?:mut )?(?:str|\[[ui](8|16|32|64|size)\])", ty)
+    m = re.fullmatch(r"&(?:mut )?(?:str|\[([ui](?:8|16|32|64|size)|f(?:32|64))\])", ty)
     if m:
-        return 8 if m[1] == "size" else int(m[1] or 8) // 8
+        return 8 if (m[1] or "").endswith("size") else int((m[1] or "u8")[1:]) // 8
 
 
+@lru_cache(maxsize=1)
 def _signatures(mir):
+    """MIR sometimes shortens paths or prints <impl at file:span>. Retain
+    the path, receiver and rustc source locations of the original bindings.
+    """
     result = defaultdict(list)
-    for match in re.finditer(r"^fn (.+?)\((.*)\) -> .* \{$", mir, re.M):
-        name, args = match.groups()
-        # Keep even unsupported overloads when checking for ambiguity.
-        result[name.split("::")[-1]].append(args.split(", "))
+    for m in re.finditer(r"^fn (.+?)\((_[1-9]\d*: .*?)?\) -> .* \{$", mir, re.M):
+        path, args = m.groups()
+        end = mir.find("\n}", m.end())
+        body = mir[m.end():end] if end != -1 else ""
+        args = dict(re.findall(r"(?:^|, )_(\d+): (.*?)(?=, _\d+: |$)", args or ""))
+        names = defaultdict(list)
+        for name, slot, file, line in re.findall(
+                r"^ +debug (\w+) => _(\d+);(?: +// in scope \d+ at (.*?):(\d+):\d+: .*)?$",
+                body, re.M):
+            names[name].append((slot, file, line))
+        result[path.rsplit("::", 1)[-1]].append((path, args, names, body))
     return result
 
 
-def _match_signature(fn, args, body, scope, variables):
-    """Only the full flattened ABI. Never guess offsets past elided arguments."""
-    index = int(bool(fn.params and _attr(fn, fn.params[0], "sret")))
-    rows = []
-    for pos, arg in enumerate(args, 1):
-        require(arg.startswith(f"_{pos}: "), "mir_parameter")
-        ty = arg.split(": ", 1)[1]
-        size = _slice_size(ty)
-        if size:
-            p, n, _ = _pair(fn, index, index + 1, size)
-            # Both fragments must refer to the same formal of this definition,
-            # not an inlined frame, another slice, a local, or a raw pointer.
-            entries = variables[scope, pos]
-            require(len(entries) == 1, "ambiguous_debug_argument")
-            var, dtype = entries[0]
-            require(dtype == ty, "debug_type")
-            for v, offset in [(p, 0), (n, 64)]:
-                marker = (f"#dbg_value({v.ty} {v.local}, !{var}, "
-                          f"!DIExpression(DW_OP_LLVM_fragment, {offset}, 64),")
-                require(marker in body, "debug_fragment")
-            rows.append((index, index + 1, size))
-            index += 2
+def _field(node, key, default=None):
+    m = re.search(r"(?:\(|, )" + key + r': (?:"([^"]*)"|!?([^,)]+))', node)
+    return (m[1] if m[1] is not None else m[2]) if m else default
+
+
+def _debug_info(text):
+    nodes = dict(re.findall(r"^!(\d+) = ((?:distinct )?![^\n]+)", text, re.M))
+
+    def node(idx):
+        return nodes.get(idx, "")
+
+    def root(scope):
+        for _ in range(64):
+            if "DILexicalBlock" not in node(scope):
+                return scope
+            scope = _field(node(scope), "scope")
+
+    types, variables = {}, defaultdict(list)
+    for k, desc in nodes.items():
+        if desc.removeprefix("distinct ").startswith("!DICompositeType(tag: DW_TAG_structure_type, name: \"&"):
+            ty = _field(desc, "name", "")
+            size = _slice_size(ty)
+            if not size or "size: 128, align: 64," not in desc:
+                continue
+            pair = re.fullmatch(r"!\{!(\d+), !(\d+)\}", node(_field(desc, "elements")))
+            if not pair:
+                continue
+            ptr, length = map(node, pair.groups())
+            if not all(d.startswith("!DIDerivedType(tag: DW_TAG_member,")
+                       and _field(d, "scope") == k and _field(d, "size") == "64"
+                       and _field(d, "align") == "64" for d in (ptr, length)):
+                continue
+            base = node(_field(ptr, "baseType"))
+            primitive = node(_field(base, "baseType"))
+            count = node(_field(length, "baseType"))
+            elem = ty.split("[")[-1][:-1] if "[" in ty else "u8"
+            if (_field(ptr, "name") == "data_ptr" and _field(ptr, "offset", "0") == "0"
+                    and _field(length, "name") == "length" and _field(length, "offset") == "64"
+                    and base.startswith("!DIDerivedType(tag: DW_TAG_pointer_type,")
+                    and _field(base, "size") == "64"
+                    and primitive.startswith(f'!DIBasicType(name: "{elem}", size: {8*size},')
+                    and count.startswith('!DIBasicType(name: "usize", size: 64,')):
+                types[k] = ty
+    for k, desc in nodes.items():
+        if desc.startswith("!DILocalVariable("):
+            scope = _field(desc, "scope")
+            variables[root(scope)].append((k, _field(desc, "name"), _field(desc, "arg"),
+                                           types.get(_field(desc, "type"))))
+    return node, variables, root, types
+
+
+def _source_matches(file, line, node, var):
+    loc = node(var)
+    source = node(_field(loc, "file"))
+    name = _field(source, "filename")
+    directory = _field(source, "directory", "")
+    return (file and name and _field(loc, "line") == line
+            and Path(directory, name) == Path(directory, file))
+
+
+def _signature(symbol, scope, signatures, node, variables):
+    sub = node(scope)
+    name = _field(sub, "name", "").partition("<")[0]
+    require(sub.startswith("distinct !DISubprogram(") and "DISPFlagDefinition" in sub
+            and _field(sub, "linkageName", name) == symbol, "linkage")
+    parent = node(_field(sub, "scope"))
+    owner = _field(parent, "name", "").partition("<")[0]
+    namespace = []
+    for _ in range(64):
+        if not parent.startswith("!DINamespace("):
+            break
+        namespace.insert(0, _field(parent, "name"))
+        parent = node(_field(parent, "scope"))
+    candidates = signatures.get(name, [])
+    matches = []
+    for path, args, names, body in candidates:
+        if len(candidates) > 1 and not body:
+            raise Reject("incomplete_mir")
+        if "<impl at " in path:
+            receiver = re.sub(r"^&(?:mut )?", "", args.get("1", "")).partition("<")[0]
+            if "self" in names and owner and "DICompositeType" in parent and (
+                    receiver.rsplit("::", 1)[-1] != owner):
+                continue
+        elif "::" in path and namespace and not "::".join([*namespace, name]).endswith("::" + path):
+            continue
+        # Source coordinates are especially important when short names,
+        # generic instantiations or trait impls share a leaf and receiver.
+        for var, param, pos, _ in variables:
+            if pos and (pos, "", "") not in names.get(param, ()):
+                if param in names and not any(slot == pos and _source_matches(f, line, node, var)
+                                              for slot, f, line in names[param]):
+                    break
         else:
-            scalar = re.fullmatch(r"[iu](8|16|32|64|size)|bool", ty)
-            require(scalar, "unsupported_mir_type")
-            width = "64" if scalar[1] == "size" else scalar[1] or "1"
-            require(fn.params[index].ty == "i" + width, "scalar_abi")
-            index += 1
-    require(index == len(fn.params), "abi_arity")
+            matches.append((args, names, body))
+    require(len(matches) == 1, "ambiguous_path")
+    return matches[0]
+
+
+_FRAGMENT = re.compile(
+    r"^ +#dbg_value\((ptr|i64) (%[-\w.$]+), !(\d+), "
+    r"!DIExpression\(DW_OP_LLVM_fragment, (0|64), 64\), !(\d+)\)$", re.M)
+
+
+def _fragments(fn, body, scope, node, root):
+    """One unambiguous fragment pair at a single program point. Poison,
+    reassignment, inline frames and fragments separated by code fail closed.
+    """
+    values = {v.local: v for v in fn.values.values() if v.local}
+    entries = defaultdict(list)
+    counts = Counter(re.findall(r"^ +#dbg_\w+\(.*?, !(\d+), !DIExpression", body, re.M))
+    for m in _FRAGMENT.finditer(body):
+        ty, token, var, offset, loc = m.groups()
+        v = values.get(token)
+        where = node(loc)
+        if (v and v.ty == ty and counts[var] == 2 and "inlinedAt:" not in where
+                and root(_field(where, "scope")) == scope):
+            entries[var].append((int(offset), v, m))
+    for var, fragments in entries.items():
+        if len(fragments) != 2:
+            continue
+        first, last = fragments
+        if re.search(r"^(?! +#dbg_| *$).", body[first[2].end():last[2].start()], re.M):
+            continue
+        parts = {k: v for k, v, _ in fragments}
+        p, n = parts.get(0), parts.get(64)
+        if p and n and p.ty == "ptr" and n.ty == "i64":
+            yield var, (p, n, last[2].end(), first[2][5], last[2][5])
+
+
+def _field_slice(fn, mir, slot, args, ty, body, p, n, end, receiver):
+    """A direct, immutable borrowed slice field. Check the actual two loads
+    against the receiver's DWARF layout as well as the MIR copy. Restrict
+    this local case to functions without writes or possible invalidators.
+    """
+    require(args.get("1", "").startswith("&") and not ty.startswith("&mut "), "borrow")
+    assignments = list(re.finditer(r"^ +_" + slot + r" = (.*?);", mir, re.M))
+    require(len(assignments) == 1, "local_definition")
+    assign = assignments[0]
+    source_ty = ty
+    # str::as_bytes lowers to a width-preserving shared reborrow.
+    # Follow precisely one &str field copy, never a raw pointer cast.
+    convert = re.fullmatch(r"copy _(\d+) as &\[u8\] \(Transmute\)", assign[1])
+    if convert and ty == "&[u8]":
+        source_ty = "&str"
+        assign, = re.finditer(r"^ +_" + convert[1] + r" = (.*?);", mir, re.M)
+    require(re.fullmatch(r"(?:no_retag )?copy \(\(\*_1\)\.\d+: " + re.escape(source_ty)
+                         + r"\)", assign[1]), "local_origin")
+    require(re.search(r"^ +let _" + slot + ": " + re.escape(ty) + ";", mir, re.M), "mir_type")
+    require(p.op == n.op == "load" and p.bb == n.bb, "local_load")
+    block = fn.blocks[p.bb]
+    last = max(block.index(p), block.index(n))
+    # Both records immediately follow the second load, with no branch or
+    # intervening instruction. Insert before its successor, after records.
+    prefix = body[:end].splitlines()
+    anchor = next(line for line in reversed(prefix) if "#dbg_" not in line and line.strip())
+    require(anchor.strip().startswith(block[last].local + " = load ")
+            and block[last + 1].has_debug_records, "local_point")
+    if re.findall(r"^    (bb\d+): \{", mir[:assign.start()], re.M)[-1:] != ["bb0"]:
+        require(p.bb != fn.entry, "conditional_hoist")
+    for v in (p, n):
+        v.memory_check()
+        require("!noundef " in llvm.printed(v.ref), "undefined_load")
+    require("!nonnull " in llvm.printed(p.ref), "nullable_load")
+    for v in list(fn.values.values()):
+        if v.op == "call":
+            require(bce.intrinsic(v).startswith(("llvm.assume", "llvm.expect.", "llvm.ct")),
+                    "possible_invalidation")
+        else:
+            require(v.op in bce.PURE | {"br", "phi", "load", "switch", "ret", "param"},
+                    "local_effect")
+
+    def offset(v):
+        if v is receiver:
+            return 0
+        require(v.op == "gep" and len(v.args) == 2 and v.scale == 1 and v.args[0] is receiver
+                and v.args[1].num is not None, "field_address")
+        return v.args[1].num
+
+    at = offset(p.args[0])
+    require(receiver.noalias and at + 16 <= receiver.dereferenceable
+            and offset(n.args[0]) == at + 8, "receiver_extent")
+    return at, block[last + 1], source_ty
+
+
+def _match_signature(fn, signature, body, scope, info, locals_ok):
+    args, names, mir = signature
+    node, variables, root, types = info
+    fragments = dict(_fragments(fn, body, scope, node, root))
+    formals = Counter(pos for _, _, pos, _ in variables[scope] if pos)
+    rows, seen = [], set()
+    for var, name, pos, ty in variables[scope]:
+        bindings = [item for item in names.get(name, ()) if not pos or item[0] == pos]
+        if not ty or var not in fragments or len(bindings) != 1:
+            continue
+        slot, file, line = bindings[0]
+        p, n, end, start_loc, end_loc = fragments[var]
+        size = _slice_size(ty)
+        try:
+            if pos:
+                require(pos == slot and formals[pos] == 1 and args.get(pos) == ty
+                        and _field(node(var), "scope") == scope, "debug_argument")
+                # Corroborate the *original* binding. A later assignment
+                # to a mutable argument is never an entry validity premise.
+                sub = node(_field(node(scope), "type"))
+                abi = node(_field(sub, "types"))[2:-1].split(", ")
+                require(abi[int(pos)] == "!" + _field(node(var), "type")
+                        and start_loc == end_loc and _field(node(start_loc), "line") == "0"
+                        and not re.search(r"^ +_" + pos + r" = ", mir, re.M)
+                        and len(re.findall(r"^[-\w.$]+:", body[:end], re.M)) <= 1
+                        and any(v.has_debug_records for v in fn.blocks[fn.entry]),
+                        "argument_origin")
+                i, j = fn.params.index(p), fn.params.index(n)
+                _pair(fn, i, j, size)
+                require(p.noalias, "alias")
+                row = (i, j, size)
+            elif locals_ok:
+                require(_source_matches(file, line, node, var) and start_loc == end_loc
+                        and _field(node(start_loc), "scope") == _field(node(var), "scope"),
+                        "local_span")
+                owner, = [k for k, nm, arg, _ in variables[scope] if nm == "self" and arg == "1"]
+                this, = re.findall(r"^ +#dbg_value\(ptr (%[-\w.$]+), !" + owner +
+                                   r", !DIExpression\(\), !\d+\)$", body, re.M)
+                receiver, = [v for v in fn.params if v.local == this]
+                at, before, source_ty = _field_slice(fn, mir, slot, args, ty, body,
+                                                      p, n, end, receiver)
+                ptr = node(_field(node(owner), "type"))
+                require(ptr.startswith("!DIDerivedType(tag: DW_TAG_pointer_type, name: \"&"),
+                        "receiver_type")
+                struct = node(_field(ptr, "baseType"))
+                require(struct.removeprefix("distinct ").startswith("!DICompositeType(tag: DW_TAG_structure_type,"),
+                        "struct")
+                fields = re.findall(r"!(\d+)", node(_field(struct, "elements")))
+                field, = [node(k) for k in fields if _field(node(k), "offset", "0") == str(at * 8)]
+                require(types.get(_field(field, "baseType")) == source_ty
+                        and _field(field, "size") == "128", "field_type")
+                row = (p.local, n.local, size, before.bb, fn.blocks[before.bb].index(before), var)
+            else:
+                continue
+        except bce.ERRORS:
+            continue
+        require(p not in seen and n not in seen, "ambiguous_slice")
+        seen.update((p, n))
+        rows.append(row)
     return rows
 
 
-def match_mir_slice_facts(mir, raw):
-    """Match paired, compiler-generated artifacts. Ambiguity loses coverage.
-
-    Debug records corroborate parameter identity, they do not confer validity.
-    Text MIR alone has no reliable LLVM linkage or ABI-lowering information.
-    """
+def _matches(mod, mir, text, locals_ok=False):
+    # LLVM upgrades legacy llvm.dbg.value intrinsics into records.
+    if "@llvm.dbg.value(" in text:
+        text = _text(_api().PrintModuleToString(mod)).decode()
     signatures = _signatures(mir)
-    text = raw.decode()
-    # Require an integer primitive of the right size behind data_ptr.
-    # A user-defined type may have the same short name as a Rust primitive.
-    primitives = dict(re.findall(r'^!(\d+) = !DIBasicType\(name: "[ui](?:size|8|16|32|64)", '
-                                 r'size: (\d+),', text, re.M))
-    pointers = dict(re.findall(r'^!(\d+) = !DIDerivedType\(tag: DW_TAG_pointer_type, '
-                               r'baseType: !(\d+), size: 64,', text, re.M))
-    elements = dict(re.findall(r'^!\d+ = !DIDerivedType\(tag: DW_TAG_member, name: "data_ptr", '
-                               r'scope: !(\d+), .*?baseType: !(\d+), size: 64,', text, re.M))
-    types = dict(re.findall(r'^!(\d+) = !DICompositeType\(tag: DW_TAG_structure_type, '
-                            r'name: "([^"]+)", .*?size: 128, align: 64,', text, re.M))
-    variables = defaultdict(list)
-    for var, pos, scope, ty in re.findall(
-            r'^!(\d+) = !DILocalVariable\(name: "[^"]+", arg: (\d+), scope: !(\d+), '
-            r'.*?type: !(\d+)[,)]', text, re.M):
-        dtype = types.get(ty)
-        bits = primitives.get(pointers.get(elements.get(ty)))
-        if not dtype or not bits or _slice_size(dtype) != int(bits) // 8:
-            dtype = None
-        variables[scope, int(pos)].append((var, dtype))
-    names = dict(re.findall(r'^!(\d+) = distinct !DISubprogram\(name: "(\w+)"', text, re.M))
-    result = {}
+    info = _debug_info(text)
+    node, variables, _, _ = info
+    for match in re.finditer(r"^define [^\n]*?@([-\w.$]+)\([^\n]*!dbg !(\d+)[^\n]* \{$",
+                             text, re.M):
+        symbol, scope = match.groups()
+        if not any(v[3] for v in variables[scope]):
+            continue
+        try:
+            signature = _signature(symbol, scope, signatures, node, variables[scope])
+            body = text[match.end():text.index("\n}", match.end())]
+            fn = llvm.Function(mod, symbol)
+            rows = _match_signature(fn, signature, body, scope, info, locals_ok)
+            if rows:
+                yield fn, rows
+        except bce.ERRORS:
+            continue
+
+
+def match_mir_slice_facts(mir, raw):
+    """Export only parameter facts. Local handles never leave their module."""
     with llvm.module(raw) as mod:
-        for match in re.finditer(r"^define [^\n]*?@([-\w.$]+)\([^\n]*!dbg !(\d+)[^\n]* \{$",
-                                 text, re.M):
-            symbol, scope = match.groups()
-            candidates = signatures.get(names.get(scope), [])
-            if len(candidates) != 1 or not any("&" in arg for arg in candidates[0]):
-                continue
-            try:
-                fn = llvm.Function(mod, symbol)
-                end = text.index("\n}", match.end())
-                rows = _match_signature(fn, candidates[0], text[match.end():end], scope, variables)
-                if rows:
-                    result[symbol] = rows
-            except bce.ERRORS:
-                continue
-    return result
+        return {fn.symbol: rows for fn, rows in _matches(mod, mir, raw.decode())}
 
 
 def extract_mir_slice_facts(crate_dir_or_rs):
     """Return a manifest scoped to this build. Do not reuse across compilations."""
     return match_mir_slice_facts(*compile_mir(crate_dir_or_rs))
+
+
+def _vectors(body):
+    loops = len(re.findall(r"^vector\.body\d*:", body, re.M))
+    instructions = len(re.findall(r"^  [^;\n]* <\d+ x (?:i\d+|float|double|ptr)>", body, re.M))
+    return loops, instructions
+
+
+def _loop_uses(fn, pairs, stats):
+    """A load selects a trial, never a premise. Include single-exit loops."""
+    cfg = bce.CFG(fn)
+    candidates = set()
+    for loop in cfg.loops():
+        exits = sum(any(d not in loop.blocks for d in fn.succ[b]) for b in loop.blocks)
+        bases = set()
+        for block in loop.blocks:
+            for v in fn.blocks[block]:
+                if v.op != "load" or v.ty not in (*bce.TYPES, "float", "double"):
+                    continue
+                addr = v.args[0]
+                if addr.op == "gep":
+                    addr = addr.args[0]
+                if addr.op == "phi" and addr.bb == loop.header:
+                    addr = addr.incoming[loop.pre]
+                bases.add(addr)
+        used = {p for p, n, size in pairs if p in bases and cfg.available(p, loop.pre)
+                and cfg.available(n, loop.pre)}
+        if used:
+            candidates.update(used)
+            stats["early_exit_loops" if exits > 1 else "single_exit_loops"] += 1
+    return candidates
+
+
+def _trial(mod, raw, mir, audit, timeout, width=128):
+    plans = []
+    for fn, rows in _matches(mod, mir, raw.decode(), True):
+        start = perf_counter_ns()
+        stats = dict(function=fn.symbol, mir_slices_matched=len(rows),
+                     prefer_width=128 if width == "auto" else width, functions_vectorized=0,
+                     locals_matched=sum(len(row) > 3 for row in rows),
+                     single_exit_loops=0, early_exit_loops=0, assumes_proved_unsat=0,
+                     vector_loops_added=0, sites=[])
+        audit.append(stats)
+        try:
+            pairs, points = [], {}
+            for row in rows:
+                if len(row) == 3:
+                    pairs.append(_pair(fn, *row))
+                else:
+                    ptr, length, size, block, index, var = row
+                    p, n = _resolve(fn, ptr), _resolve(fn, length)
+                    pairs.append((p, n, size))
+                    points[p] = fn.blocks[block][index], var
+            used = _loop_uses(fn, pairs, stats)
+            # Keep the minimum profitable trip count small on early exits.
+            # Single-exit throughput loops can use a wider register. This
+            # is only a hint, the subtarget still determines legal widths.
+            if width == "auto" and stats["single_exit_loops"] and not stats["early_exit_loops"]:
+                stats["prefer_width"] = 256
+            for p, n, size in pairs:
+                if p not in used:
+                    continue
+                if p in points:
+                    before, var = points[p]
+                    site = dict(function=fn.symbol, pointer=p.local, length=n.local,
+                                block=before.bb, instruction=fn.blocks[before.bb].index(before),
+                                variable=var, elem_size=size, source="mir_field",
+                                proof=_slice_proof(size, timeout))
+                    item = (site, before, p, n)
+                else:
+                    item = _extent_proof(fn, None, p, n, size, pairs, timeout)
+                plans.append(item)
+                stats["sites"].append(item[0])
+                stats["assumes_proved_unsat"] += 1
+        except bce.ERRORS as exc:
+            stats["rejected"] = str(exc)
+        finally:
+            stats["inline_vec_ns"] = perf_counter_ns() - start
+    return plans
+
+
+# Import only successful *definitions* from the private paired compilation.
+# This keeps the original object on a miss and native IR for every other
+# function in a mixed CGU. Never apply facts recovered in one compiler
+# invocation to SSA values from a second one.
+_DEFINITION = re.compile(r"^define [^\n]*?@([-\w.$]+)\([^\n]* \{\n.*?^\}", re.M | re.S)
+_REF = re.compile(r'"[^"\n]*"|(?:!\d+|#\d+)\b')
+
+
+class _IR:
+    def __init__(self, text, symbols):
+        self.text = text
+        self.defs = {m[1]: m for m in _DEFINITION.finditer(text) if m[1] in symbols}
+        self.meta = dict(re.findall(r"^(?:attributes )?([#!]\d+) = (.*)$", text, re.M))
+        self.decls = {m[1]: m[0] for m in re.finditer(
+            r"^declare [^\n]*?@(llvm\.[-\w.$]+)\(.*$", text, re.M)}
+
+    def canonical(self, symbol):
+        # Compare definitions including the complete reachable metadata
+        # graph, modulo numbering, before accepting a replacement.
+        ids, graph = {}, []
+
+        def visit(m):
+            key = m[0]
+            if key.startswith('"'):
+                return key
+            if key not in ids:
+                idx = len(graph)
+                ids[key] = key[0] + str(idx)
+                graph.append(None)
+                graph[idx] = _REF.sub(visit, self.meta[key])
+            return ids[key]
+
+        body = _REF.sub(visit, self.defs[symbol][0])
+        # Debug preservation can change predecessor iteration order.
+        # Sort whole (value, predecessor) pairs, never their components.
+        body = re.sub(r"(?m)^(\d+:) +; preds = .*", r"\1", body)
+        body = re.sub(r"(?m)(^  %\d+ = phi (?:i\d+|ptr) )(\[ [^][\n]+ \](?:, \[ [^][\n]+ \])*)",
+                      lambda m: m[1] + ", ".join(sorted(re.findall(r"\[ [^][]+ \]", m[2]))),
+                      body)
+        if "!prof " not in body:
+            body = re.sub(r"(?m)(^    i\d+ -?\d+, label %\d+\n)+",
+                          lambda m: "".join(sorted(m[0].splitlines(True))), body)
+        return body, graph
+
+
+def _normalized(data, symbols):
+    # llvm names temporary values differently with debug info enabled.
+    # Ask LLVM to number slots, including the implicit entry block.
+    a = _api()
+    with llvm.module(data) as mod:
+        for sym in symbols:
+            ref = a.GetNamedFunction(mod, sym.encode())
+            if not ref:
+                continue
+            for arg in llvm.walk(a.GetFirstParam(ref), a.GetNextParam):
+                a.SetValueName2(arg, b"", 0)
+            for bb in llvm.walk(a.GetFirstBasicBlock(ref), a.GetNextBasicBlock):
+                a.SetValueName2(a.BasicBlockAsValue(bb), b"", 0)
+                for inst in llvm.walk(a.GetFirstInstruction(bb), a.GetNextInstruction):
+                    if llvm.name(inst):
+                        a.SetValueName2(inst, b"", 0)
+        return _IR(_text(a.PrintModuleToString(mod)).decode(), symbols)
+
+
+def _import_winners(native, before, after, winners):
+    # LLVM's printer drops stale use-list directives, which must not be
+    # copied across edits that create new uses of existing values.
+    with llvm.module(native) as mod:
+        base = _IR(_text(_api().PrintModuleToString(mod)).decode(), winners)
+    original, changed = _normalized(before.encode(), winners), _IR(after, winners)
+    compare = _normalized(native, winners)
+    mapping, extra, patches = {}, [], []
+    next_id = {c: 1 + max((int(k[1:]) for k in base.meta if k[0] == c), default=-1)
+               for c in ("#", "!")}
+
+    def rename(m):
+        key = m[0]
+        if key.startswith('"'):
+            return key
+        if key not in mapping:
+            c = key[0]
+            mapping[key] = c + str(next_id[c])
+            next_id[c] += 1
+            definition = _REF.sub(rename, changed.meta[key])
+            prefix = "attributes " if c == "#" else ""
+            extra.append(f"{prefix}{mapping[key]} = {definition}")
+        return mapping[key]
+
+    for symbol, stats in winners.items():
+        if symbol not in base.defs or original.canonical(symbol) != compare.canonical(symbol):
+            stats["rejected"] = "native_definition_differs"
+            continue
+        body = _REF.sub(rename, changed.defs[symbol][0])
+        for name in sorted(set(re.findall(r"@(llvm\.[-\w.$]+)\(", body))):
+            if name not in base.decls:
+                decl = _REF.sub(rename, changed.decls[name])
+                base.decls[name] = decl
+                extra.append(decl)
+        m = base.defs[symbol]
+        patches.append((m.start(), m.end(), body))
+        stats["vector_loops_added"] = stats["loops_after"] - stats["loops_before"]
+        stats["functions_vectorized"] = 1
+    if not patches:
+        return native
+    parts, pos = [], 0
+    for start, end, replacement in sorted(patches):
+        parts.extend((base.text[pos:start], replacement))
+        pos = end
+    parts.extend((base.text[pos:], "\n", "\n".join(extra), "\n"))
+    data = "".join(parts).encode()
+    with llvm.module(data) as mod:
+        _verify(mod)
+    return data
+
+
+def live_inline_vec(native, paired, mir, record, *, prefer_width="auto", timeout_ms=500):
+    """Trial on debug + MIR from one rustc. Only import verified vector wins."""
+    require(prefer_width in ("auto", 128, 256), "vector_width")
+    audit = []
+    record.update(inline_vec_functions=audit, prefer_width=prefer_width,
+                  inline_vec_input_sha256=hashlib.sha256(paired).hexdigest(),
+                  inline_vec_mir_sha256=hashlib.sha256(mir.encode()).hexdigest())
+    result = native
+    with llvm.module(paired) as mod:
+        todo = _trial(mod, paired, mir, audit, timeout_ms, prefer_width)
+        if todo:
+            a = _api()
+            functions = {site["function"] for site, *_ in todo}
+            a.StripModuleDebugInfo(mod)
+            before = _text(a.PrintModuleToString(mod)).decode()
+            _inject(mod, todo)
+            _optimize(mod, functions, PASSES, live=True,
+                      audit={s["function"]: s for s in audit})
+            after = _text(a.PrintModuleToString(mod)).decode()
+            baseline = {m[1]: _vectors(m[0]) for m in _DEFINITION.finditer(before)
+                        if m[1] in functions}
+            trials = {m[1]: m[0] for m in _DEFINITION.finditer(after) if m[1] in functions}
+            winners = {}
+            for stats in audit:
+                sym = stats["function"]
+                if sym not in functions:
+                    continue
+                loops, ops = baseline[sym]
+                body = trials[sym]
+                new, count = _vectors(body)
+                stats.update(loops_before=loops, loops_after=new, vector_ops_before=ops,
+                             vector_ops_after=count)
+                if new > loops and count > ops:
+                    stats["loads"] = re.findall(r"load <(\d+ x \w+)>", body)
+                    winners[sym] = stats
+                else:
+                    stats["rejected"] = "no_new_vector_loop"
+            if winners:
+                result = _import_winners(native, before, after, winners)
+    for key in ("mir_slices_matched", "locals_matched", "assumes_proved_unsat",
+                "vector_loops_added", "single_exit_loops", "early_exit_loops"):
+        record[key] = sum(s[key] for s in audit)
+    record["functions_vectorized"] = sum(s["functions_vectorized"] for s in audit)
+    widths = {s["prefer_width"] for s in audit if s["sites"]}
+    if len(widths) == 1:
+        record["prefer_width"] = widths.pop()
+    return result
 
 
 # Only direct symbols are hints. The proof does not trust the callee's name
