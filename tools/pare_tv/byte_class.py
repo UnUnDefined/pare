@@ -44,6 +44,10 @@ def members(predicate, byte):
         if z.is_true(value):
             result.append(i)
     require(0 < len(result) < 256, "trivial_byte_class")
+    # Reject negated tiny-set skip loops (<= 16 continuing bytes, e.g.
+    # skip-spaces/skip-zeros/skip-digits): runs exit near index 0 and
+    # paying out-of-line AVX2 call + vzeroupper + register spills regresses.
+    require(len(result) <= 239, "high_hit_density")
     return result
 
 

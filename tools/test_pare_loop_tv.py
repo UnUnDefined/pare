@@ -879,6 +879,7 @@ def universal_traps():
     yield "table_input", NIBBLE, BOUNDED.replace(b"i8 %byte, 65", b"i8 %byte, %d")
     yield "all_bytes", NIBBLE, RAW.replace(b"eq i8 %v, %d", b"ule i8 %v, 255")
     yield "no_bytes", NIBBLE, RAW.replace(b"eq i8 %v, %d", b"ult i8 %v, 0")
+    yield "high_hit_density_skip_spaces", NIBBLE, RAW.replace(b"eq i8 %v, %d", b"ne i8 %v, 32")
     yield "runtime_shift", NIBBLE, RAW.replace(b"%test = icmp eq i8 %v, %d",
         b"%bit = lshr i8 23, %v\n  %test = icmp ne i8 %bit, 0")
     yield "flag_depends_on_byte", DELIM+"2", FLAG.replace(b"%test, %loop", b"%cr, %loop")
