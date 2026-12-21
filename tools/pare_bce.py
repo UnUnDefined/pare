@@ -1039,7 +1039,7 @@ def analyze(fn, layout, timeout, version, budget, strict_profitability=True):
     return count, sites, [dict(function=fn.symbol, block=b, reason=r) for b, r in reasons.items()]
 
 
-def discover_bce_bytes(raw: bytes, *, timeout_ms=250, allow_version_loop=True,
+def discover_bce_bytes(raw: bytes, *, timeout_ms=500, allow_version_loop=True,
                        strict_profitability=True, max_sites=None):
     """Return a module-bound JSON plan. A timeout or unsupported input proves nothing."""
     start = time.perf_counter()

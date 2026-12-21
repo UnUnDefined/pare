@@ -54,9 +54,8 @@ class CacheTests(unittest.TestCase):
     def test_missing_dependency_and_bad_mode(self):
         p = z.FreshBool()
         with patch.object(solver, "bw", None):
-            self.assertEqual(prove(p == p, "auto")["solver"], "z3")
             self.assertEqual(prove(p == p, "portfolio")["solver"], "z3")
-            for mode in ("bitwuzla", "both"):
+            for mode in ("auto", "bitwuzla", "both"):
                 with self.assertRaisesRegex(Reject, "^unsupported_solver_op$"):
                     prove(p == p, mode)
         with self.assertRaisesRegex(Reject, "^unsupported_solver$"):
@@ -77,7 +76,7 @@ class BackendTests(unittest.TestCase):
             proof.check(p == p, "")
             result = proof.prove("0", 7)
             self.assertEqual(result, dict(status="proved_unsat", z3_ms=round(proof.ms, 3),
-                                          solver="bitwuzla", unroll_factor=7, loop_sha256="0"))
+                                          solver="bitwuzla+z3", unroll_factor=7, loop_sha256="0"))
         for name in ("z3", "bitwuzla", "both"):
             self.assertEqual(prove(p == p, name, digest="0")["solver"], name)
         self.assertEqual(len(bv._PROOFS), 4)
@@ -153,14 +152,15 @@ class BackendTests(unittest.TestCase):
         fn = z.FreshFunction(x.sort(), x.sort())
         for subexpr in (n == n, z.ForAll([x], x == x), fn(x) == x, z.RotateLeft(x, 1) == x):
             condition = z.Or(z.BoolVal(True), subexpr)
-            for mode in ("bitwuzla", "both"):
+            for mode in ("auto", "bitwuzla", "both"):
                 with self.subTest(mode=mode, subexpr=subexpr):
                     with self.assertRaisesRegex(Reject, "^unsupported_solver_op$"):
                         prove(condition, mode)
-            for mode in ("auto", "portfolio"):
-                self.assertEqual(prove(condition, mode)["solver"], "z3")
-        with self.assertRaisesRegex(Reject, "^failed_condition$"):
+            self.assertEqual(prove(condition, "portfolio")["solver"], "z3")
+        with self.assertRaisesRegex(Reject, "^unsupported_solver_op$"):
             prove(z.RotateLeft(x, 1) == x, "auto")
+        with self.assertRaisesRegex(Reject, "^failed_condition$"):
+            prove(z.RotateLeft(x, 1) == x, "portfolio")
 
     def test_later_disjunct_and_strict_backend(self):
         x, y = fresh(16), fresh(16)
@@ -175,12 +175,13 @@ class BackendTests(unittest.TestCase):
     def test_early_unknown_fallback_respects_budget(self):
         p = z.FreshBool()
         with patch.object(solver, "_bitwuzla", return_value=solver.Result(z.unknown, 10)):
-            for mode in ("auto", "portfolio"):
-                self.assertEqual(prove(p == p, mode)["solver"], "z3")
-                with self.assertRaisesRegex(Reject, "^failed_condition$"):
-                    prove(p, mode)
-                with self.assertRaisesRegex(Reject, "^solver_unknown_or_timeout$"):
-                    prove(p, mode, limit=10)
+            with self.assertRaisesRegex(Reject, "^solver_unknown_or_timeout$"):
+                prove(p == p, "auto")
+            self.assertEqual(prove(p == p, "portfolio")["solver"], "z3")
+            with self.assertRaisesRegex(Reject, "^failed_condition$"):
+                prove(p, "portfolio")
+            with self.assertRaisesRegex(Reject, "^solver_unknown_or_timeout$"):
+                prove(p, "portfolio", limit=10)
 
     def test_disagreement_in_either_direction(self):
         for verdict in (z.sat, z.unsat):

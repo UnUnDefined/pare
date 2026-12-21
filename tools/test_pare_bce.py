@@ -160,8 +160,10 @@ class Checked(unittest.TestCase):
             self.assertRegex(proof["formula_sha256"], r"^[0-9a-f]{64}$")
             self.assertGreaterEqual(proof["z3_ms"], 0)
             mode = bce.solver.mode()
-            self.assertIn(proof["solver"], ("bitwuzla", "z3") if mode in ("auto", "portfolio")
-                          else (mode,))
+            expected_solvers = (("bitwuzla+z3",) if mode == "auto"
+                                else ("bitwuzla", "z3") if mode == "portfolio"
+                                else (mode,))
+            self.assertIn(proof["solver"], expected_solvers)
         return plan
 
 

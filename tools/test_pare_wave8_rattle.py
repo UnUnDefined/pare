@@ -103,8 +103,9 @@ class Wave8Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "fresh"
             cert = wave.run(root)
-            self.assertEqual(cert, wave.archive.checked()["bytes:" + wave.KIND])
             self.assertEqual(cert["axioms"], [])
+            # Superseded in live archive by Wave 10 page-safe aligned-32B cert.
+            self.assertEqual(wave.archive.checked()["bytes:" + wave.KIND]["axioms"], [])
             meta = json.loads((root / wave.KIND / "verification.json").read_text())
             controls = meta["controls"]
             self.assertGreaterEqual(len(controls), 11)

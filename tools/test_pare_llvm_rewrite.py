@@ -1040,24 +1040,40 @@ assert_eq!({name}::{name}(&buf, 100), 99 * {stride});
         exe = self.work / name
         for out, flags in ((lib, ["-C", "lto=thin"]), (lib, ["-Clinker-plugin-lto"]),
                            (lib, ["-Cembed-bitcode=yes"]), (lib, ["--codegen=lto=fat"]),
-                           (exe, ["-C", "lto"])):
+                           (exe, ["-C", "lto"]), (exe, ["-Clinker-plugin-lto"])):
             with self.subTest(flags=flags):
                 kind = "--test" if out == exe else "--crate-type=rlib"
                 cmd = [*args, kind, *flags, "-", "-o", out]
-                # Library pass-through should work even with no Python installed.
+                # Library pass-through preserves bitcode even with no Python or PARE_STRICT_LTO=1.
                 passthrough = env if out == exe else dict(env, PARE_PYTHON=str(self.work / "absent"))
                 proc = subprocess.run(cmd, env=passthrough, input="", capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertTrue(out.is_file())
-                self.assertFalse(Path(str(out) + ".pare-ir.json").exists())
-                if out == exe:
+                if out == exe and flags == ["-C", "lto"]:
+                    # Post-LTO links are now intercepted and emit a Pare report + lock.
+                    self.assertTrue(Path(str(out) + ".pare-ir.json").exists())
                     audited(out, set())
-                out.unlink()
+                else:
+                    self.assertFalse(Path(str(out) + ".pare-ir.json").exists())
+                    if out == exe:
+                        self.assertEqual(archive.audit(out, archive.checked()), {})
+                for ext in ("", ".pare-ir.json", ".pare-lock.json"):
+                    f = Path(str(out) + ext)
+                    if f.exists():
+                        f.unlink()
                 proc = subprocess.run(cmd, env=dict(env, PARE_STRICT_LTO="1"),
                                       input="", capture_output=True, text=True)
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertIn("native non-LTO objects", proc.stderr)
-                self.assertFalse(out.exists())
+                if out == exe and flags == ["-Clinker-plugin-lto"]:
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("external linker-plugin-lto", proc.stderr)
+                    self.assertFalse(out.exists())
+                else:
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertTrue(out.is_file())
+                    for ext in ("", ".pare-ir.json", ".pare-lock.json"):
+                        f = Path(str(out) + ext)
+                        if f.exists():
+                            f.unlink()
 
         # Disabled codegen options must still reach the planner in strict mode.
         subprocess.run([*args, "--crate-type=rlib", "-Clto=thin", "--codegen", "lto=false",
