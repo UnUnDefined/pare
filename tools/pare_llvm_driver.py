@@ -3,9 +3,10 @@
 import inspect
 import json
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -51,10 +52,28 @@ def stamp(path):
     return [stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
 
 
+# An upstream ThinLTO ModuleID includes the original archive member, down
+# to its .rcgu.o suffix. A local CGU and the merged fat CGU have no suffix.
+UPSTREAM = re.compile(r"(?P<crate>\w+)-[0-9a-f]+\.(?P=crate)\.[0-9a-z]+-cgu\.\d+\.rcgu\.o")
+RUNTIME = {"std", "std_detect", "panic_unwind", "panic_abort", "unwind", "gimli",
+           "addr2line", "rustc_demangle", "object", "miniz_oxide"}
+
+
+def selected_crates():
+    names = os.getenv("PARE_CRATES")
+    return None if names is None else {c.strip().replace("-", "_") for c in names.split(",")}
+
+
+def module_id(out, name):
+    if (Path(name).name != name or not name.startswith(out.name + ".")
+            or not name.endswith(".rcgu.o")):
+        raise ValueError("invalid codegen member")
+    return name[len(out.name) + 1:-len(".rcgu.o")]
+
+
 def module_ir(out, name, single, previous):
     """Reject stale siblings and IR whose module ID does not match the object."""
-    if Path(name).name != name:
-        raise ValueError("invalid archive member")
+    module = module_id(out, name)
     candidates = [(out.parent / name).with_suffix(".ll")]
     if single:
         candidates.append(out.with_name(out.name + ".ll"))
@@ -66,7 +85,6 @@ def module_ir(out, name, single, previous):
     # CGU, where rustc normally shortens the IR filename.
     with ir.open("rb") as stream:
         line = stream.readline().decode().strip()
-    module = name[len(out.name) + 1:-len(".rcgu.o")]
     if line != f"; ModuleID = '{module}'":
         raise ValueError(f"mismatched IR {ir} for {name}: {line}")
     return ir
@@ -101,12 +119,25 @@ def region_blocks(graph, site):
     return blocks
 
 
+def witness_sites(ir, scanner, get_catalog):
+    # LLVM prints use-list directives after the final terminator. They are
+    # not instructions, but the text witness matcher treats them as such.
+    # Only its CFG view omits them. Plans, TV and codegen use the exact IR.
+    raw = ir.read_bytes()
+    if b"\n  uselistorder " not in raw:
+        return planner.discover(ir, scanner, get_catalog)
+    with tempfile.TemporaryDirectory(dir=ir.parent) as td:
+        view = Path(td) / ir.name
+        view.write_bytes(re.sub(rb"^  uselistorder [^\n]*\n", b"", raw, flags=re.M))
+        return planner.discover(view, scanner, get_catalog)
+
+
 def discover(ir, mode, get_catalog, record):
     scanner = BIN / "pare-ir"
     sites = []
     if mode == "tv" or (mode == "auto" and Path(__file__).with_name("pare_loop_tv.py").is_file()):
         sites, record["tv_diagnostics"] = tv_sites(ir, scanner)
-    witnesses = [] if mode == "tv" else planner.discover(ir, scanner, get_catalog)
+    witnesses = [] if mode == "tv" else witness_sites(ir, scanner, get_catalog)
     # Only parse CFGs where both planners offered candidates. Keep the TV
     # site if a witness starts on a different edge of the same region.
     shared = {s["function"] for s in sites} & {s["function"] for s in witnesses}
@@ -281,6 +312,8 @@ def replacements(ctx, names, td):
             cache_root = Path(os.getenv("PARE_CACHE", "~/.cache/pare"))
             cegis_cache = os.getenv("PARE_CEGIS_CACHE") or cache_root / "cegis"
     get_catalog = cache(lambda: planner.catalog(ctx["rustc"], ctx["flags"]))
+    lto = ctx.get("lto_mode", "off")
+    crates = selected_crates()
     records = []
     objects = {}
     try:
@@ -288,6 +321,8 @@ def replacements(ctx, names, td):
                    and "-cgu." in n]
         units = []
         ambiguous = not members or len(set(members)) != len(members)
+        if lto == "fat" and len(members) != 1:
+            ambiguous = True
         for member in members or [out.name]:
             record = dict(member=member, ir=None, planner=mode, sites=[], sites_count=0,
                           tv_diagnostics=[], scan_ns=0, rewrite_ns=0, compile_ns=0, fallback_reason=None)
@@ -295,10 +330,30 @@ def replacements(ctx, names, td):
             try:
                 if ambiguous:
                     raise ValueError("missing or ambiguous codegen units")
+                if lto == "thin":
+                    ident = module_id(out, member)
+                    dep = UPSTREAM.fullmatch(ident)
+                    if not dep and not re.fullmatch(r"\w+\.[0-9a-z]+-cgu\.\d+", ident):
+                        raise ValueError(f"unexpected ThinLTO module ID: {ident}")
+                    crate = dep["crate"] if dep else ident.partition(".")[0]
+                    record["crate"] = crate
+                    if crates is not None:
+                        if crate not in crates:
+                            record["skipped"] = "PARE_CRATES"
+                            continue
+                    elif dep and crate in RUNTIME and os.getenv("PARE_LTO_STD") != "1":
+                        record["skipped"] = "runtime"
+                        continue
+                if "temps" in ctx:
+                    # A private, initially empty temps-dir binds the final
+                    # bitcode to this invocation. Never read .no-opt.bc.
+                    bc = (Path(ctx["temps"]) / member).with_suffix(".bc")
+                    dest = (out.parent / member).with_suffix(".ll")
+                    llvm(record, "disassemble", bc, "-o", dest)
                 ir = module_ir(out, member, len(members) == 1, ctx["previous"])
                 record["ir"] = str(ir)
                 units.append((record, ir))
-            except (ValueError, OSError) as exc:
+            except (ValueError, OSError, subprocess.CalledProcessError) as exc:
                 failure(record, "scan", exc, "linker" in ctx)
         selected = None
         selection_error = None
@@ -320,7 +375,12 @@ def replacements(ctx, names, td):
                     raise selection_error
                 if explicit and ir != selected:
                     continue
-                if explicit:
+                if not ctx.get("simd", True) and not roundtrip:
+                    record["simd_skipped"] = "target requires avx2, bmi1 and popcnt"
+                    if explicit:
+                        raise ValueError(record["simd_skipped"])
+                    sites = []
+                elif explicit:
                     sites = requested["sites"]
                     if not isinstance(sites, list) or not sites:
                         raise ValueError("empty or malformed explicit plan")
@@ -328,6 +388,11 @@ def replacements(ctx, names, td):
                     sites = []
                 else:
                     sites = discover(ir, mode, get_catalog, record)
+                if not ctx.get("fma", True):
+                    allowed = [s for s in sites if not s["cert"].startswith(("fp:fma_", "fp:dot_"))]
+                    if explicit and len(allowed) != len(sites):
+                        raise ValueError("explicit plan requires target feature fma")
+                    sites = allowed
                 record.update(sites=sites, sites_count=len(sites), scan_ns=perf_counter_ns() - begin)
                 source = ir
                 if sites:
@@ -349,19 +414,23 @@ def replacements(ctx, names, td):
 
             if discover_bce:
                 source = rewrite_bce(ir, source, discover_bce, record, "linker" in ctx)
-            if cegis_cache:
+            if cegis_cache and ctx.get("simd", True):
                 cegis_candidates(ir, record, cegis_cache)
             if source == ir and not roundtrip:
                 continue
             try:
                 obj = td / member
-                llvm(record, "compile", source, "--verify", "-o", obj)
+                # Preserve per-function CPU/features, including mixed post-LTO
+                # modules. Repeating the host flags here would erase them.
+                opt = ctx.get("opt")
+                llvm(record, "compile", source, "--verify", "-o", obj,
+                     *(["--opt", opt] if opt is not None else []))
                 record["object_sha256"] = digest(obj.read_bytes())
                 objects[member] = obj
             except Exception as exc:
                 failure(record, "compile", exc, "linker" in ctx)
     finally:
-        save(Path(ctx["report"]), dict(schema="pare.llvm.build.v1", modules=records))
+        save(Path(ctx["report"]), dict(schema="pare.llvm.build.v1", lto_mode=lto, modules=records))
     return objects, records
 
 
@@ -399,9 +468,10 @@ def link(ctx, args):
     those objects here, before rustc removes its temporary link inputs."""
     out = Path(ctx["out"])
     with tempfile.TemporaryDirectory(dir=out.parent) as td:
-        inputs = {Path(a).name: a for a in args if a.endswith(".rcgu.o")
-                  and Path(a).absolute().parent == out.parent}
-        objects, _ = replacements(ctx, inputs, Path(td))
+        obj_dir = Path(ctx.get("temps", out.parent))
+        paths = [a for a in args if a.endswith(".rcgu.o") and Path(a).absolute().parent == obj_dir]
+        inputs = {Path(a).name: a for a in paths}
+        objects, _ = replacements(ctx, [Path(a).name for a in paths], Path(td))
         mapping = {inputs[name]: str(obj) for name, obj in objects.items()}
         subprocess.run([ctx["linker"], *(mapping.get(a, a) for a in args)], check=True)
 
@@ -409,25 +479,50 @@ def link(ctx, args):
 def codegen_flags(args):
     args = iter(args)
     for arg in args:
+        if arg == "-O":
+            yield "opt-level=2"
+            continue
         if arg in ("-C", "--codegen"):
-            yield next(args, "")
+            flag = next(args, "")
         elif arg.startswith("-C"):
-            yield arg[2:]
+            flag = arg[2:]
         elif arg.startswith("--codegen="):
-            yield arg.removeprefix("--codegen=")
+            flag = arg.removeprefix("--codegen=")
+        else:
+            continue
+        key, sep, value = flag.partition("=")
+        yield key.replace("_", "-") + sep + value
 
 
-def lto_enabled(flags):
-    enabled = {}
+def lto_options(flags):
+    settings = {}
     for flag in flags:
         key, _, value = flag.partition("=")
-        key = key.replace("_", "-")
-        if key in ("lto", "linker-plugin-lto", "embed-bitcode"):
-            enabled[key] = value not in ("no", "off", "false", "n")
-    return any(enabled.values())
+        settings[key.replace("_", "-")] = value or "yes"
+
+    def enabled(key):
+        return settings.get(key, "no") not in ("no", "off", "false", "n")
+
+    mode = "off"
+    if enabled("lto"):
+        mode = "thin" if settings["lto"] == "thin" else "fat"
+    return mode, enabled("linker-plugin-lto"), enabled("embed-bitcode")
+
+
+@without_jobserver()
+def target_features(rustc, flags):
+    # Ask the compiler to resolve CPU aliases, implied features and repeated
+    # +/- feature flags. The IR leaves have no runtime feature dispatch.
+    cfg = subprocess.check_output([rustc, "--print", "cfg", *flags], text=True)
+    return set(re.findall(r'^target_feature="([^"]+)"$', cfg, re.M))
 
 
 def run_rustc(rustc, args):
+    with ExitStack() as stack:
+        run_compiler(rustc, args, stack)
+
+
+def run_compiler(rustc, args, stack):
     doctest = args[-1:] == ["-"] and any(a.startswith("@") for a in args)
     if doctest:
         args = [arg for a in args for arg in (Path(a[1:]).read_text().splitlines() if a.startswith("@") else [a])]
@@ -436,17 +531,26 @@ def run_rustc(rustc, args):
         source = next((Path(a) for a in args if a.endswith(".rs") and not a.startswith("-")), None)
         name = source.stem.replace("-", "_") if source else "rust_out"
     lib = option(args, "--crate-type") in ("lib", "rlib") and "--test" not in args
-    selected = os.getenv("PARE_CRATES")
-    target = not doctest and (selected is None or name in {
-        c.strip().replace("-", "_") for c in selected.split(",")})
+    selected = selected_crates()
     flags = list(codegen_flags(args))
-    if target and lto_enabled(flags):
-        if os.getenv("PARE_STRICT_LTO") == "1":
-            raise SystemExit("pare-rustc: IR replacement requires native non-LTO objects")
-        target = False
-    if lib and not target:
+    lto, plugin, bitcode = lto_options(flags)
+    # ThinLTO selects individual upstream modules at link time. FatLTO
+    # offers just one indivisible module, selected by the final crate name.
+    target = not doctest and (selected is None or name in selected or lto == "thin")
+    if lib and (not target or lto != "off" or plugin or bitcode):
         compile_rustc(rustc, *args)
         return
+    if plugin:
+        if os.getenv("PARE_STRICT_LTO") == "1":
+            raise SystemExit("pare-rustc: external linker-plugin-lto provides no post-LTO native objects")
+        compile_rustc(rustc, *args)
+        return
+    ir_flags = ["-C" + v for v in flags if v.startswith(
+        ("target-cpu=", "target-feature=", "opt-level=", "no-vectorize-", "panic="))]
+    features = set()
+    if target and os.getenv("PARE_ROUNDTRIP") != "1":
+        features = target_features(rustc, ir_flags)
+    simd = {"avx2", "bmi1", "popcnt"} <= features
     out = output(args if option(args, "--crate-name") else [*args, "--crate-name", name]).absolute()
     os.environ["RUSTC"] = rustc
     if target:
@@ -466,13 +570,26 @@ def run_rustc(rustc, args):
         extra = next((v[15:] for v in flags if v.startswith("extra-filename=")), "")
         stem = Path(option(args, "--out-dir", ".")).absolute() / (name + extra)
         previous = {p.name: stamp(p) for p in stem.parent.glob(stem.name + ".*ll")}
-        ctx = dict(python=sys.executable, out=str(stem), previous=previous, rustc=rustc, report=str(out) + ".pare-ir.json",
-                   flags=["-C" + v for v in flags if v.startswith(
-                       ("target-cpu=", "target-feature=", "opt-level=", "no-vectorize-", "panic="))])
+        level = next((v[10:] for v in reversed(flags) if v.startswith("opt-level=")), "0")
+        ctx = dict(python=sys.executable, out=str(stem), previous=previous, rustc=rustc,
+                   report=str(out) + ".pare-ir.json", flags=ir_flags, lto_mode=lto, simd=simd,
+                   fma="fma" in features, opt="2" if level in ("s", "z") else level)
+        # Asking rustc for textual IR implicitly forces a single CGU.
+        # Even -Ccodegen-units=16 disables rustc's small-CGU merging.
+        # Preserve the compiler's partitioner for default non-LTO builds.
         if not option(args, "--emit"):
             args.append("--emit=link")
-        if "llvm-ir" not in emit:
-            args.append("--emit=llvm-ir")
+        default_partition = not any(v.startswith(("codegen-units=", "save-temps")) for v in flags)
+        if ("llvm-ir" not in emit and lto == "off" and default_partition
+                and not any("temps-dir" in a for a in args)
+                and "nightly" in subprocess.check_output([rustc, "--version"], text=True, close_fds=False)):
+            ctx["temps"] = stack.enter_context(tempfile.TemporaryDirectory(dir=stem.parent))
+            args.extend(["-Csave-temps", "-Ztemps-dir=" + ctx["temps"],
+                         "-Cllvm-args=-preserve-bc-uselistorder"])
+        elif "llvm-ir" not in emit:
+            # Instruction selection can depend on LLVM use-list iteration
+            # order, which an ordinary textual IR dump loses.
+            args.extend(["--emit=llvm-ir", "-Cllvm-args=-preserve-ll-uselistorder"])
         if not lib:
             ctx["linker"] = next((v[7:] for v in reversed(flags) if v.startswith("linker=")), "cc")
             os.environ["PARE_LINK_CONTEXT"] = json.dumps(ctx)
@@ -485,11 +602,13 @@ def run_rustc(rustc, args):
 
     certs = archive.checked()
     store = Path(os.getenv("PARE_CACHE", out.parent / "pare")).resolve()
-    key = digest(archive.STORE.read_bytes() + Path(archive.__file__).read_bytes())
-    static = store / key / "libpare_certs.a"
-    if not static.exists():
-        archive.emit(certs, static, rustc)
-    compile_rustc(rustc, *args, "-C", f"link-arg={static}")
+    if simd:
+        key = digest(archive.STORE.read_bytes() + Path(archive.__file__).read_bytes())
+        static = store / key / "libpare_certs.a"
+        if not static.exists():
+            archive.emit(certs, static, rustc)
+        args.extend(["-C", f"link-arg={static}"])
+    compile_rustc(rustc, *args)
     if target and Path(ctx["report"]).is_file():
         for record in json.loads(Path(ctx["report"]).read_bytes())["modules"]:
             for key in ("bce_fallback_reason", "fallback_reason"):

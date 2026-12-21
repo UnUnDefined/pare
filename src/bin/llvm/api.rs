@@ -1,7 +1,15 @@
 //! The C ABI supplied by this rustc. Never mix contexts or link a system LLVM.
 use super::Result;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
-use std::{env, fs, path::Path, process::Command, ptr};
+use std::os::unix::ffi::OsStrExt;
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    ptr,
+    sync::OnceLock,
+};
 
 pub type Handle = *mut c_void;
 type Str = *const c_char;
@@ -45,6 +53,12 @@ api! {
     LLVMVerifyModule(Handle, c_int, *mut Message) -> c_int;
     LLVMPrintModuleToFile(Handle, Str, *mut Message) -> c_int;
     LLVMGetTarget(Handle) -> Str;
+    LLVMWriteBitcodeToMemoryBuffer(Handle) -> Handle;
+    LLVMDisposeMemoryBuffer(Handle);
+    LLVMGetBufferStart(Handle) -> Str;
+    LLVMGetBufferSize(Handle) -> usize;
+    LLVMGetSourceFileName(Handle, *mut usize) -> Str;
+    LLVMSetModuleIdentifier(Handle, Str, usize);
     LLVMInitializeX86TargetInfo();
     LLVMInitializeX86Target();
     LLVMInitializeX86TargetMC();
@@ -64,6 +78,29 @@ api! {
     LLVMPassBuilderOptionsSetLoopUnrolling(Handle,c_int);
     LLVMGetErrorMessage(Handle) -> Message;
     LLVMDisposeErrorMessage(Message);
+    LLVMGetStringAttributeAtIndex(Handle,c_uint,Str,c_uint) -> Handle;
+    LLVMGetStringAttributeValue(Handle,*mut c_uint) -> Str;
+    LLVMRemoveStringAttributeAtIndex(Handle,c_uint,Str,c_uint);
+    LLVMGetFirstGlobal(Handle) -> Handle;
+    LLVMGetNextGlobal(Handle) -> Handle;
+    LLVMGetLinkage(Handle) -> c_int;
+    LLVMIsGlobalConstant(Handle) -> c_int;
+    LLVMIsThreadLocal(Handle) -> c_int;
+    LLVMGetInitializer(Handle) -> Handle;
+    LLVMIsNull(Handle) -> c_int;
+    LLVMIsAConstantDataSequential(Handle) -> Handle;
+    LLVMIsConstantString(Handle) -> c_int;
+    LLVMGetAsString(Handle,*mut usize) -> Str;
+    LLVMIsAGlobalValue(Handle) -> Handle;
+    LLVMGetUnnamedAddress(Handle) -> c_int;
+    LLVMGetModuleDataLayout(Handle) -> Handle;
+    LLVMABISizeOfType(Handle,Handle) -> u64;
+    LLVMGetFirstFunction(Handle) -> Handle;
+    LLVMGetNextFunction(Handle) -> Handle;
+    LLVMGetEnumAttributeAtIndex(Handle,c_uint,c_uint) -> Handle;
+    LLVMIsDeclaration(Handle) -> c_int;
+    LLVMGetSection(Handle) -> Str;
+    LLVMSetSection(Handle,Str);
     LLVMGetNamedFunction(Handle, Str) -> Handle;
     LLVMGetFirstParam(Handle) -> Handle;
     LLVMGetNextParam(Handle) -> Handle;
@@ -112,6 +149,7 @@ api! {
     LLVMCreateBuilderInContext(Handle) -> Handle;
     LLVMDisposeBuilder(Handle);
     LLVMPositionBuilderAtEnd(Handle,Handle);
+    LLVMSetCurrentDebugLocation2(Handle,Handle);
     LLVMPositionBuilderBefore(Handle,Handle);
     LLVMAppendBasicBlockInContext(Handle,Handle,Str) -> Handle;
     LLVMInstructionClone(Handle) -> Handle;
@@ -142,6 +180,8 @@ api! {
     LLVMReplaceAllUsesWith(Handle,Handle);
 }
 
+static LLVM_LIB: OnceLock<PathBuf> = OnceLock::new();
+
 impl Api {
     pub fn open() -> Result<Self> {
         let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
@@ -151,7 +191,7 @@ impl Api {
         }
         let dir = Path::new(std::str::from_utf8(&out.stdout)?.trim()).join("lib");
         let mut paths = Vec::new();
-        for entry in fs::read_dir(dir)? {
+        for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
             if path
                 .file_name()
@@ -167,6 +207,7 @@ impl Api {
         let [path] = paths.as_slice() else {
             return Err(format!("expected one rustc libLLVM.so.*, found {paths:?}").into());
         };
+        LLVM_LIB.get_or_init(|| dir);
         let name = CString::new(path.as_os_str().as_encoded_bytes())?;
         unsafe {
             let handle = dlopen(name.as_ptr(), 2); // RTLD_NOW, local
@@ -176,15 +217,40 @@ impl Api {
                     .into_owned()
                     .into());
             }
-            let api = Self::load(handle)?;
+            let mut api = Self::load(handle)?;
+            // A builder can be reused across functions. AtEnd retains the
+            // previous insertion point's !dbg, which can name an unrelated
+            // DISubprogram in a post-LTO module. Synthetic blocks start clean.
+            type BuilderOp = unsafe extern "C" fn(Handle, Handle);
+            static POSITION: std::sync::OnceLock<(BuilderOp, BuilderOp)> =
+                std::sync::OnceLock::new();
+            unsafe extern "C" fn position(builder: Handle, block: Handle) {
+                let (at_end, location) = POSITION.get().unwrap();
+                at_end(builder, block);
+                location(builder, ptr::null_mut());
+            }
+            POSITION.get_or_init(|| {
+                (
+                    api.LLVMPositionBuilderAtEnd,
+                    api.LLVMSetCurrentDebugLocation2,
+                )
+            });
+            api.LLVMPositionBuilderAtEnd = position;
             // Match pare_tv. Distinct rustc locals can share a 1024-byte prefix.
             static OPTIONS: std::sync::Once = std::sync::Once::new();
             OPTIONS.call_once(|| {
                 let args = [
                     c"pare-llvm".as_ptr(),
                     c"--non-global-value-max-name-size=-1".as_ptr(),
+                    c"-preserve-ll-uselistorder".as_ptr(),
+                    c"-preserve-bc-uselistorder".as_ptr(),
+                    c"-function-sections".as_ptr(),
+                    c"-data-sections".as_ptr(),
+                    c"-x86-relax-relocations=false".as_ptr(),
+                    c"-trap-unreachable".as_ptr(),
+                    c"-no-trap-after-noreturn".as_ptr(),
                 ];
-                (api.LLVMParseCommandLineOptions)(2, args.as_ptr(), ptr::null());
+                (api.LLVMParseCommandLineOptions)(args.len() as c_int, args.as_ptr(), ptr::null());
             });
             Ok(api)
         }
@@ -255,6 +321,20 @@ impl Module<'_> {
         }
     }
 
+    // Bitcode stores source_filename, while LLVM assigns the input buffer
+    // name as the module ID. Restore the rustc CGU identity for module_ir.
+    pub fn restore_module_id(&self) -> Result<()> {
+        unsafe {
+            let mut len = 0;
+            let name = (self.api.LLVMGetSourceFileName)(self.raw, &mut len);
+            if len == 0 {
+                return Err("bitcode has no source filename".into());
+            }
+            (self.api.LLVMSetModuleIdentifier)(self.raw, name, len);
+        }
+        Ok(())
+    }
+
     pub fn print(&self, path: &CStr) -> Result<()> {
         unsafe {
             let mut msg = ptr::null_mut();
@@ -263,7 +343,105 @@ impl Module<'_> {
         }
     }
 
-    fn native_machine(&self, opt: i32) -> Result<Handle> {
+    fn functions(&self) -> impl Iterator<Item = Handle> + '_ {
+        let a = self.api;
+        unsafe {
+            let mut f = (a.LLVMGetFirstFunction)(self.raw);
+            std::iter::from_fn(move || {
+                if f.is_null() {
+                    return None;
+                }
+                let current = f;
+                f = (a.LLVMGetNextFunction)(f);
+                Some(current)
+            })
+            .filter(|&f| (a.LLVMIsDeclaration)(f) == 0)
+        }
+    }
+
+    fn attribute(&self, f: Handle, key: &CStr) -> Option<&[u8]> {
+        let a = self.api;
+        unsafe {
+            let attr = (a.LLVMGetStringAttributeAtIndex)(
+                f,
+                u32::MAX,
+                key.as_ptr(),
+                key.count_bytes() as u32,
+            );
+            if attr.is_null() {
+                return None;
+            }
+            let mut len = 0;
+            let value = (a.LLVMGetStringAttributeValue)(attr, &mut len);
+            if len == 0 {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(value.cast(), len as usize))
+        }
+    }
+
+    // Never promote a single #[target_feature] function to the whole module.
+    // LLVM still honors distinct attributes on each definition in mixed CGUs.
+    fn common_attribute(&self, key: &CStr) -> Option<&[u8]> {
+        let mut funcs = self.functions();
+        let value = self.attribute(funcs.next()?, key)?;
+        funcs
+            .all(|f| self.attribute(f, key) == Some(value))
+            .then_some(value)
+    }
+
+    fn target_settings(
+        &self,
+        cpu: Option<&str>,
+        features: Option<&str>,
+    ) -> Result<(CString, CString)> {
+        let a = self.api;
+        unsafe {
+            let host = |value: Message| {
+                let text = CStr::from_ptr(value).to_owned();
+                (a.LLVMDisposeMessage)(value);
+                text
+            };
+            let cpu_name = match cpu {
+                Some("native") => host((a.LLVMGetHostCPUName)()),
+                Some("") => return Err("empty CPU name".into()),
+                Some(name) => CString::new(name)?,
+                None => CString::new(self.common_attribute(c"target-cpu").unwrap_or(b"x86-64"))?,
+            };
+            let mut settings = match cpu {
+                Some("native") => host((a.LLVMGetHostCPUFeatures)()).into_bytes(),
+                Some(_) => vec![],
+                None => self
+                    .common_attribute(c"target-features")
+                    .unwrap_or_default()
+                    .to_vec(),
+            };
+            if let Some(extra) = features {
+                if !settings.is_empty() && !extra.is_empty() {
+                    settings.push(b',');
+                }
+                settings.extend_from_slice(extra.as_bytes());
+            }
+            let settings = CString::new(settings)?;
+            // Explicit CLI overrides take precedence over IR subtarget strings.
+            for f in self.functions() {
+                if cpu.is_some() {
+                    (a.LLVMRemoveStringAttributeAtIndex)(f, u32::MAX, c"target-cpu".as_ptr(), 10);
+                }
+                if cpu.is_some() || features.is_some() {
+                    (a.LLVMRemoveStringAttributeAtIndex)(
+                        f,
+                        u32::MAX,
+                        c"target-features".as_ptr(),
+                        15,
+                    );
+                }
+            }
+            Ok((cpu_name, settings))
+        }
+    }
+
+    fn target_machine(&self, opt: i32, cpu_name: &CStr, settings: &CStr) -> Result<Handle> {
         let a = self.api;
         unsafe {
             (a.LLVMInitializeX86TargetInfo)();
@@ -276,12 +454,16 @@ impl Module<'_> {
             let mut msg = ptr::null_mut();
             let rc = (a.LLVMGetTargetFromTriple)(triple, &mut target, &mut msg);
             a.check(rc, msg)?;
-            let cpu = (a.LLVMGetHostCPUName)();
-            let features = (a.LLVMGetHostCPUFeatures)();
-            // Native CPU and features, PIC, default code model.
-            let machine = (a.LLVMCreateTargetMachine)(target, triple, cpu, features, opt, 2, 0);
-            (a.LLVMDisposeMessage)(cpu);
-            (a.LLVMDisposeMessage)(features);
+            // LLVMRelocPIC, LLVMCodeModelDefault (small on x86-64).
+            let machine = (a.LLVMCreateTargetMachine)(
+                target,
+                triple,
+                cpu_name.as_ptr(),
+                settings.as_ptr(),
+                opt,
+                2,
+                0,
+            );
             if machine.is_null() {
                 return Err("cannot create native target machine".into());
             }
@@ -295,7 +477,8 @@ impl Module<'_> {
         }
         let a = self.api;
         unsafe {
-            let machine = self.native_machine(3)?;
+            let (cpu, features) = self.target_settings(None, None)?;
+            let machine = self.target_machine(3, &cpu, &features)?;
             let options = (a.LLVMCreatePassBuilderOptions)();
             (a.LLVMPassBuilderOptionsSetLoopVectorization)(options, 1);
             (a.LLVMPassBuilderOptionsSetSLPVectorization)(options, 1);
@@ -320,10 +503,152 @@ impl Module<'_> {
         self.verify()
     }
 
-    pub fn compile(&self, path: &CStr, opt: i32) -> Result<()> {
+    fn set_section(&self, value: Handle, prefix: &[u8]) -> Result<()> {
         let a = self.api;
         unsafe {
-            let machine = self.native_machine(opt)?;
+            let current = (a.LLVMGetSection)(value);
+            if !current.is_null() && *current != 0 {
+                return Ok(()); // Preserve #[link_section] and LLVM metadata.
+            }
+            let mut len = 0;
+            let name = (a.LLVMGetValueName2)(value, &mut len);
+            if len == 0 {
+                return Ok(());
+            }
+            let name = std::slice::from_raw_parts(name.cast::<u8>(), len);
+            let private = (a.LLVMGetLinkage)(value) == 9; // LLVMPrivateLinkage
+            let local = if private { b".L".as_slice() } else { b"" };
+            let section = CString::new([prefix, local, name].concat())?;
+            (a.LLVMSetSection)(value, section.as_ptr());
+        }
+        Ok(())
+    }
+
+    // LLVM 23's C target-machine constructor uses default TargetOptions even
+    // after parsing -function-sections/-data-sections. Set explicit ELF
+    // sections on definitions, leaving LLVM's mergeable constants alone.
+    fn split_sections(&self) -> Result<()> {
+        let a = self.api;
+        unsafe {
+            let cold = (a.LLVMGetEnumAttributeKindForName)(c"cold".as_ptr(), 4);
+            for f in self.functions() {
+                let prefix = if (a.LLVMGetEnumAttributeAtIndex)(f, u32::MAX, cold).is_null() {
+                    b".text.".as_slice()
+                } else {
+                    b".text.unlikely."
+                };
+                self.set_section(f, prefix)?;
+            }
+            let layout = (a.LLVMGetModuleDataLayout)(self.raw);
+            let mut global = (a.LLVMGetFirstGlobal)(self.raw);
+            while !global.is_null() {
+                let g = global;
+                global = (a.LLVMGetNextGlobal)(g);
+                let init = (a.LLVMGetInitializer)(g);
+                if init.is_null() || (a.LLVMIsThreadLocal)(g) != 0 {
+                    continue;
+                }
+                if (a.LLVMIsGlobalConstant)(g) == 0 {
+                    self.set_section(
+                        g,
+                        if (a.LLVMIsNull)(init) != 0 {
+                            b".bss."
+                        } else {
+                            b".data."
+                        },
+                    )?;
+                } else if self.has_relocation(init) {
+                    self.set_section(g, b".data.rel.ro.")?;
+                } else {
+                    if (a.LLVMGetUnnamedAddress)(g) == 2 {
+                        let size = (a.LLVMABISizeOfType)(layout, (a.LLVMTypeOf)(init));
+                        if matches!(size, 4 | 8 | 16 | 32) {
+                            continue;
+                        }
+                        if !(a.LLVMIsAConstantDataSequential)(init).is_null()
+                            && (a.LLVMIsConstantString)(init) != 0
+                        {
+                            let mut len = 0;
+                            let data = (a.LLVMGetAsString)(init, &mut len);
+                            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), len);
+                            if bytes.ends_with(&[0]) && !bytes[..len - 1].contains(&0) {
+                                continue;
+                            }
+                        }
+                    }
+                    self.set_section(g, b".rodata.")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn has_relocation(&self, init: Handle) -> bool {
+        let a = self.api;
+        unsafe {
+            !(a.LLVMIsAGlobalValue)(init).is_null()
+                || (0..(a.LLVMGetNumOperands)(init))
+                    .any(|i| self.has_relocation((a.LLVMGetOperand)(init, i as u32)))
+        }
+    }
+
+    pub fn compile(
+        &self,
+        path: &CStr,
+        opt: i32,
+        cpu: Option<&str>,
+        features: Option<&str>,
+    ) -> Result<()> {
+        let a = self.api;
+        let (cpu, features) = self.target_settings(cpu, features)?;
+        // rustc's llc initializes all TargetOptions from the codegen flags,
+        // including LSDA/jump table sections and non-relaxable GOTPCREL.
+        // Never use a system LLVM. An isolated copy of the matching tool
+        // can be placed in pare-tools/ beside pare-llvm when rustup is read-only.
+        let lib = LLVM_LIB.get().unwrap();
+        let bundled = lib.join("rustlib/x86_64-unknown-linux-gnu/bin/llc");
+        let local = env::current_exe()?.with_file_name("pare-tools").join("llc");
+        if let Some(llc) = [bundled, local].iter().find(|p| p.is_file()) {
+            let mut child = Command::new(llc)
+                .env("LD_LIBRARY_PATH", lib)
+                .args([
+                    "-filetype=obj",
+                    "-relocation-model=pic",
+                    "-function-sections",
+                    "-data-sections",
+                    "-x86-relax-relocations=false",
+                    "-trap-unreachable",
+                    "-no-trap-after-noreturn",
+                    "-non-global-value-max-name-size=-1",
+                ])
+                .arg(format!("-O{opt}"))
+                .arg(format!("-mcpu={}", cpu.to_str()?))
+                .arg(format!("-mattr={}", features.to_str()?))
+                .arg("-o")
+                .arg(std::ffi::OsStr::from_bytes(path.to_bytes()))
+                .arg("-")
+                .stdin(Stdio::piped())
+                .spawn()?;
+            // Feed the already verified module, never reopen the input path.
+            let write = unsafe {
+                let buf = (a.LLVMWriteBitcodeToMemoryBuffer)(self.raw);
+                let data = std::slice::from_raw_parts(
+                    (a.LLVMGetBufferStart)(buf).cast(),
+                    (a.LLVMGetBufferSize)(buf),
+                );
+                let result = child.stdin.take().unwrap().write_all(data);
+                (a.LLVMDisposeMemoryBuffer)(buf);
+                result
+            };
+            let status = child.wait()?;
+            if !status.success() {
+                return Err(format!("llc failed: {status}").into());
+            }
+            return Ok(write?);
+        }
+        self.split_sections()?;
+        unsafe {
+            let machine = self.target_machine(opt, &cpu, &features)?;
             let mut msg = ptr::null_mut();
             let rc = (a.LLVMTargetMachineEmitToFile)(machine, self.raw, path.as_ptr(), 1, &mut msg);
             (a.LLVMDisposeTargetMachine)(machine);

@@ -80,11 +80,13 @@ fn run() -> Result<()> {
     let mut argv = env::args().skip(1);
     let mode = argv
         .next()
-        .ok_or("expected compile-ll, rewrite-ll or bce-ll")?;
+        .ok_or("expected compile-ll, disassemble-ll, rewrite-ll or bce-ll")?;
     let input = PathBuf::from(argv.next().ok_or("missing input.ll")?);
     let mut output = None;
     let mut plan = None;
     let mut opt = 3;
+    let mut cpu = None;
+    let mut features = None;
     let mut post_opt = None;
     while let Some(arg) = argv.next() {
         match arg.as_str() {
@@ -98,7 +100,12 @@ fn run() -> Result<()> {
                 post_opt = Some(arg == "--post-opt");
             }
             "--verify" => (), // mandatory even when the flag is omitted
-            "--cpu" if mode == "compile-ll" && argv.next().as_deref() == Some("native") => (),
+            "--cpu" if mode == "compile-ll" && cpu.is_none() => {
+                cpu = Some(argv.next().ok_or("missing --cpu name")?);
+            }
+            "--features" if mode == "compile-ll" && features.is_none() => {
+                features = Some(argv.next().ok_or("missing --features list")?);
+            }
             "--opt" if mode == "compile-ll" => {
                 opt = argv.next().ok_or("missing --opt level")?.parse()?;
                 if !(0..=3).contains(&opt) {
@@ -117,6 +124,10 @@ fn run() -> Result<()> {
     let mut module = api.parse(&ir)?;
     let rewrite = match mode.as_str() {
         "compile-ll" => false,
+        "disassemble-ll" => {
+            module.restore_module_id()?;
+            true
+        }
         "bce-ll" => {
             let data = fs::read_to_string(plan.ok_or("missing --plan")?)?;
             bce::apply(&mut module, &data, &ir, post_opt.unwrap_or(true))?;
@@ -129,7 +140,7 @@ fn run() -> Result<()> {
             module.verify()?;
             true
         }
-        _ => return Err("expected compile-ll, rewrite-ll or bce-ll".into()),
+        _ => return Err("expected compile-ll, disassemble-ll, rewrite-ll or bce-ll".into()),
     };
     let tmp = output.with_file_name(format!(".pare-{}.tmp", std::process::id()));
     let path = CString::new(tmp.as_os_str().as_encoded_bytes())?;
@@ -137,7 +148,7 @@ fn run() -> Result<()> {
     let write = if rewrite {
         module.print(&path)
     } else {
-        module.compile(&path, opt)
+        module.compile(&path, opt, cpu.as_deref(), features.as_deref())
     };
     write
         .and_then(|()| Ok(fs::rename(&tmp, output)?))

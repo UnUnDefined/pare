@@ -18,8 +18,10 @@ fn option<'a>(args: &'a [OsString], key: &'a str) -> Option<&'a str> {
     options(args, key).next()
 }
 
-// Keep in sync with lto_enabled in the IR driver for direct links.
-fn lto_enabled(args: &[OsString]) -> bool {
+// Cargo passes -Clinker-plugin-lto to *libraries* for rustc-managed LTO.
+// Preserve those archives even in strict mode. Only a final plugin link
+// would delegate code generation to an external linker.
+fn preserve_bitcode(args: &[OsString]) -> bool {
     let (mut lto, mut plugin, mut bitcode) = (false, false, false);
     let mut args = args.iter().filter_map(|a| a.to_str());
     while let Some(arg) = args.next() {
@@ -67,9 +69,7 @@ fn eligible(args: &[OsString]) -> bool {
         if kind == "bin" || args.iter().any(|a| a == "--test") {
             return true;
         }
-        if !matches!(kind, "lib" | "rlib")
-            || (env::var("PARE_STRICT_LTO").as_deref() != Ok("1") && lto_enabled(args))
-        {
+        if !matches!(kind, "lib" | "rlib") || preserve_bitcode(args) {
             return false;
         }
         return env::var("PARE_CRATES").map_or(true, |crates| {
