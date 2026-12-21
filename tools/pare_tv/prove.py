@@ -8,7 +8,7 @@ from collections import defaultdict
 
 import z3 as z
 
-from . import bounds, byte_class, chunks, horizontal, transforms
+from . import bounds, byte_class, chunks, fp, horizontal, transforms
 from .byte_class import BYTE_CLASSES
 from .bv import Pointer, Proof, VECTORS, bv, flag, lift, width
 from .llvm import Reject, require
@@ -28,7 +28,7 @@ MAX = "reduce:max"
 REDUCE = {"reduce:sum_u32_wrapping": 32, "reduce:sum_u64_wrapping": 64, MAX: 32}
 CHECKED = {f"checked:{op}_{sign}{w}": w
            for op in ("add", "sub") for sign in "iu" for w in (32, 64)}
-KEYS = {*BYTE_CLASSES, ASCII, HAM, *COUNTS, SUM, SEEDED, *transforms.ABIS, *REDUCE, *CHECKED,
+KEYS = {*fp.ABIS, *BYTE_CLASSES, ASCII, HAM, *COUNTS, SUM, SEEDED, *transforms.ABIS, *REDUCE, *CHECKED,
         *(prefix + str(d) for d in range(1, 5) for prefix in (SCAN, DELIM))}
 
 
@@ -72,7 +72,9 @@ def checked_spec(key, a, b):
 class Validator:
     def __init__(self, fn, head, cert, timeout_ms=500, *, catalog=None):
         self.catalog = catalog
-        self.r = r = Region(fn, head, multi_entry=cert.startswith("bytes:"))
+        self.fp = cert in fp.ABIS
+        self.r = r = (fp.Region(fn, head) if self.fp else
+                      Region(fn, head, multi_entry=cert.startswith("bytes:")))
         self.fn = fn
         if cert in ("fold:general_u32", "fold:general_scalar") and r.loads:
             w = width(r.loads[0].ty)
@@ -86,9 +88,12 @@ class Validator:
         self.search = cert in BYTE_CLASSES or cert == ASCII or cert.startswith(DELIM)
         self.count = cert in COUNTS
         self.transform = cert in transforms.ABIS
-        self.reduce = cert in REDUCE or self.count or cert == HAM
+        self.reduce = cert in fp.REDUCTIONS or cert in REDUCE or self.count or cert == HAM
         self.stride = int(cert[-1]) if cert.startswith(SCAN) else 1
         self.bits = CHECKED.get(cert, REDUCE.get(cert, 32 if cert in (SUM, SEEDED) else 8))
+        if self.fp:
+            self.bits = int(cert[-2:])
+            self.fp_ty = "float" if self.bits == 32 else "double"
         self.size = self.bits // 8
         self.site = dict(function=fn.symbol, cert=cert, header=head, preheader=r.pre,
                          exit=r.normal, threshold=64, chunks=1,
@@ -236,6 +241,8 @@ class Validator:
             u = (len(r.loads) - len(self.lookup)) // (2 if self.cert == HAM else 1)
         else:
             u = len(r.stores)
+        if self.fp:
+            u = fp.shape(self)
         require(1 <= u <= 32, "access_count")
         self.paths = self.search and u == 1
         require(not r.dag or self.paths or self.count and u == 1, "loop_cfg")
@@ -250,7 +257,7 @@ class Validator:
             require(self.cert in (ASCII, HAM) and u == 1 and
                     all(v.ty == "<16 x i8>" for v in r.loads), "vector_shape")
             u = 16
-        else:
+        elif not self.fp:
             require(all(v.ty == f"i{self.bits}" for v in r.loads)
                     and all(v.args[0].ty == f"i{self.bits}" for v in r.stores), "element_width")
         self.u = u
@@ -387,7 +394,8 @@ class Validator:
                 self.env[v], self.states[v] = k, k + u
             else:
                 self.carry.append(v)
-                self.env[v] = z.BitVec(f"carry{len(self.carry)}", width(v.ty))
+                if not self.fp:
+                    self.env[v] = z.BitVec(f"carry{len(self.carry)}", width(v.ty))
         require(self.states, "missing_induction")
         if self.scan and self.carry:
             require(len(self.carry) == self.stride and
@@ -406,6 +414,9 @@ class Validator:
                 self.site["chunks"] = self.stride
         elif self.scan:
             require(self.start == self.stride and self.cert != SEEDED, "scan_start")
+        elif self.fp and self.reduce:
+            require(len(self.carry) == 1 and self.carry[0].ty == self.fp_ty, "accumulator")
+            self.seed = r.initial[self.carry[0]]
         elif self.reduce:
             bits = 64 if self.count or self.cert == HAM else self.bits
             require(len(self.carry) == 1 and self.carry[0].ty == f"i{bits}", "accumulator")
@@ -414,7 +425,8 @@ class Validator:
         else:
             require(not self.carry, "unexpected_phi")
         factor = u // self.site["chunks"]
-        require(factor in (1, 2, 4, 8) or self.narrow, "unroll_factor")
+        require(factor in (1, 2, 4, 8) or self.narrow or self.fp and factor in (16, 32),
+                "unroll_factor")
         if self.start and u > 1:
             require(self.cert == SUM and self.length.num is not None, "partial_unroll")
         else:
@@ -461,6 +473,9 @@ class Validator:
         self.empty = None
         if self.length.num is not None:
             require(self.length.num <= (2**63-1)//self.size, "constant_length")
+            return
+        if self.fp and self.length.op == "and":
+            fp.mask_guard(self)
             return
         general = (self.search or self.count or self.cert == HAM) and (self.u == 1 or self.lookup)
         if general:
@@ -534,6 +549,8 @@ class Validator:
         raise Reject("missing_zero_guard")
 
     def instruction(self, v):
+        if self.fp and fp.data(v):
+            return  # Checked by SSA identity, including operand order, in fp.prove.
         if v.op in ("phi", "br", "switch"):
             return
         if v.op in ("load", "store"):
@@ -860,6 +877,8 @@ class Validator:
             self.args.insert(1, self.inputs[0])
 
     def specification(self):
+        if self.fp:
+            return fp.prove(self)
         if self.writes:
             self.dst = self.writes[0][0].root
             for j, (addr, _, _) in enumerate(self.writes):
@@ -922,6 +941,12 @@ class Validator:
         if self.fused and lane is None:
             self.path = self.miss_path
         require(v.op != "load" or v.bb not in self.r.blocks, "loaded_value_escape")
+        if self.fp and self.reduce:
+            if v.ty == "i64" and any(v is self.r.update[p] for p in self.states):
+                self.check(self.get(v) == self.n, "fp_exit_index")
+                return self.length.token()
+            require(v is self.r.update[self.carry[0]], "reduction_result")
+            return "$result"
         if self.reduce or self.cert == SEEDED:
             require(v.ty == self.carry[0].ty, "reduction_escape")
             self.check(self.get(v) == self.total, "reduction_result")
@@ -1112,5 +1137,8 @@ class Validator:
             entry_ms = entry.prove(digest, factor)["z3_ms"]
             self.proof.limit = int(self.proof.limit - entry_ms)
         self.site["tv_proof"] = self.proof.prove(digest, factor)
+        if self.fp:
+            require(self.site["tv_proof"]["solver"] in ("bitwuzla", "both"), "fp_requires_bitwuzla")
+            self.site["tv_proof"]["fp_policy"] = self.fp_policy
         self.site["tv_proof"]["z3_ms"] = round(self.site["tv_proof"]["z3_ms"] + entry_ms, 3)
         return self.site

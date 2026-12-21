@@ -19,6 +19,7 @@ def require(ok, reason):
 
 # LLVMOpcode from llvm-c/Core.h. All other operations remain opaque.
 OPS = {
+    9: "fadd", 11: "fsub", 13: "fmul", 16: "fdiv", 43: "fcmp", 51: "insertelement",
     1: "ret", 3: "switch", 39: "ptrtoint", 70: "br", 71: "br", 8: "add", 10: "sub", 12: "mul", 14: "udiv", 17: "urem",
     20: "shl", 21: "lshr", 22: "ashr", 23: "and", 24: "or", 25: "xor",
     27: "load", 28: "store", 29: "gep", 30: "trunc", 31: "zext",
@@ -64,6 +65,11 @@ def library():
     bind("GetInstructionOpcode GetNumOperands GetNumSuccessors GetICmpPredicate "
          "GetNumIndices GetNumOperandBundles GetIntrinsicID IsGlobalConstant "
          "IsConstantString IsExternallyInitialized GetLinkage GetVolatile GetOrdering GEPGetNoWrapFlags", U, P)
+    bind("GetFCmpPredicate GetFastMathFlags", U, P)
+    bind("IsAConstantFP", P, P)
+    bind("GetTypeContext", P, P)
+    bind("IntTypeInContext", P, P, U)
+    bind("ConstBitCast", P, P, P)
     bind("GetNumMaskElements", U, P)
     bind("GetMaskValue", ct.c_int, P, U)
     bind("GetIndices", ct.POINTER(U), P)
@@ -106,6 +112,15 @@ def name(v):
     return ct.string_at(ptr, size.value).decode()
 
 
+def printed(ref):
+    api = library()
+    ptr = api.PrintValueToString(ref)
+    try:
+        return ct.string_at(ptr).decode()
+    finally:
+        api.DisposeMessage(ptr)
+
+
 class Value:
     """Use LLVM value identity throughout, including unnamed local slots."""
     def __init__(self, fn, ref, op="constant", local=None, bb=None):
@@ -138,7 +153,27 @@ class Value:
     def null(self):
         return self.ty == "ptr" and bool(library().IsAConstantPointerNull(self.ref))
 
+    @cached_property
+    def fp_bits(self):
+        # Going through a host double quiets some signaling NaNs.
+        api = library()
+        if self.ty in ("float", "double") and api.IsAConstantFP(self.ref):
+            ctx = api.GetTypeContext(api.TypeOf(self.ref))
+            ty = api.IntTypeInContext(ctx, 32 if self.ty == "float" else 64)
+            val = api.ConstBitCast(self.ref, ty)
+            require(api.IsAConstantInt(val), "fp_constant")
+            return api.ConstIntGetZExtValue(val)
+        return None
+
+    @cached_property
+    def fast_math(self):
+        require(self.op in ("fadd", "fmul", "call"), "fp_flags")
+        return library().GetFastMathFlags(self.ref)
+
     def token(self):
+        if self.fp_bits is not None:
+            ty = "f32" if self.ty == "float" else "f64"
+            return f"const:{ty}:{self.fp_bits}"
         if self.null:
             return "const:ptr:null"
         if self.num is not None:
@@ -193,6 +228,9 @@ class Value:
 
     @cached_property
     def pred(self):
+        if self.op == "fcmp":
+            return ("false oeq ogt oge olt ole one ord uno ueq ugt uge ult ule une true"
+                    .split()[library().GetFCmpPredicate(self.ref)])
         return PRED[library().GetICmpPredicate(self.ref) - 32]
 
     @cached_property
@@ -221,7 +259,7 @@ class Value:
             require(re.fullmatch(r"\[\d+ x i8\]", ty) and self.args[1].num == 0, "array_gep")
             return 1
         require(len(self.args) == 2, "gep_indices")
-        scale = {"i8": 1, "i16": 2, "i32": 4, "i64": 8, "[1 x i8]": 1,
+        scale = {"float": 4, "double": 8, "i8": 1, "i16": 2, "i32": 4, "i64": 8, "[1 x i8]": 1,
                  "[2 x i8]": 2, "[4 x i8]": 4, "[8 x i8]": 8, "<16 x i8>": 16,
                  "<8 x i8>": 8, "<4 x i8>": 4}.get(ty)
         require(scale, "gep_type")
@@ -254,6 +292,7 @@ class Function:
         require(re.fullmatch(r"[-A-Za-z0-9_$._]+", symbol), "symbol")
         f = api.GetNamedFunction(mod, symbol.encode())
         require(f and api.GetFirstBasicBlock(f), "missing_function")
+        self.ref = f
         self.symbol = symbol
         self.types, self.values, self.labels = {}, {}, {}
         self.blocks, self.succ, self.pred = {}, {}, defaultdict(list)

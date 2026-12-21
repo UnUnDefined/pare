@@ -1385,6 +1385,9 @@ impl<'a> Loop<'a> {
         if self.guarded.is_some() {
             return self.table(tables);
         }
+        if let Some(hit) = self.fp_candidate() {
+            return Some(hit);
+        }
         if self.ops("store").next().is_some() {
             return self
                 .checked()
@@ -1950,6 +1953,91 @@ impl<'a> Loop<'a> {
             _ => None,
         }
     }
+    // The TV path reconstructs every scalar operand, bound and alias fact.
+    // In particular, optimized Rust often uses a second trip counter and
+    // OR-disjoint indices which need not fit the legacy linear matcher.
+    fn fp_candidate(&self) -> Option<Hit> {
+        if self.body.len() != 1 || self.exits.len() != 1 {
+            return None;
+        }
+        let load = self.ops("load").next()?;
+        let ty = load.ty;
+        if !matches!(ty.name, "float" | "double")
+            || self.ops("load").any(|x| x.ty != ty)
+            || self.ops("store").any(|x| x.ty != ty)
+        {
+            return None;
+        }
+        let kind = if let Some(store) = self.ops("store").next() {
+            let value = self.def(store.a)?;
+            match value.op {
+                "fmul"
+                    if value.pair().iter().any(|&(x, y)| {
+                        self.op(x, "load").is_some() && !self.defs.contains_key(y)
+                    }) =>
+                {
+                    "scale"
+                }
+                "fadd"
+                    if self.op(value.a, "load").is_some() && self.op(value.b, "load").is_some() =>
+                {
+                    "add_inplace"
+                }
+                "fadd"
+                    if value.pair().iter().any(|&(a, b)| {
+                        self.op(a, "fmul").is_some() && self.op(b, "load").is_some()
+                    }) =>
+                {
+                    // Product-first uses the existing SAXPY proposal. It cannot
+                    // match the ordered, destination-first exact certificate.
+                    if self.op(value.a, "fmul").is_some() {
+                        return self.fp_map();
+                    }
+                    if std::env::var("PARE_FP_REASSOC").as_deref() == Ok("1") {
+                        "fma_saxpy"
+                    } else {
+                        "axpy_exact"
+                    }
+                }
+                _ => return None,
+            }
+        } else {
+            let phi = self.ops("phi").find(|x| x.ty == ty && ty.lanes == 1)?;
+            let update = self.def(phi.a)?;
+            match update.op {
+                "fadd" if self.ops("fmul").next().is_none() => "sum",
+                "fadd" | "fma" | "fmuladd" => {
+                    let product = if update.op == "fadd" {
+                        self.op(update.a, "fmul")
+                            .or_else(|| self.op(update.b, "fmul"))?
+                    } else {
+                        update
+                    };
+                    if product.a == product.b
+                        || self.op(product.a, "load").is_none()
+                        || self.op(product.b, "load").is_none()
+                    {
+                        return None;
+                    }
+                    // Preserve the more detailed legacy report when available.
+                    return self.reduction().or_else(|| {
+                        Some(Hit::new(
+                            format!("fp:dot_f{}", ty.bits),
+                            ty.bits,
+                            r#""candidate":true"#,
+                        ))
+                    });
+                }
+                _ => return None,
+            }
+        };
+        Some(Hit::new(
+            format!("fp:{kind}_f{}", ty.bits),
+            ty.bits,
+            r#""candidate":true"#,
+        ))
+    }
+
     fn fp_map(&self) -> Option<Hit> {
         if self.body.len() != 1 || self.exits.len() != 1 {
             return None;
