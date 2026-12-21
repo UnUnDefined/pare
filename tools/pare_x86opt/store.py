@@ -53,6 +53,17 @@ class Store:
         self.local, self.fresh = merged, {}
 
 
+_SHARED = {}
+
+
+def shared():
+    """The store for this process: every unit of a build reads the same two files."""
+    key = (str(COMMITTED), str(user_cache()), os.getenv("PARE_X86OPT_COMMITTED", "1"))
+    if key not in _SHARED:
+        _SHARED[key] = Store(committed=COMMITTED if key[2] != "0" else None)
+    return _SHARED[key]
+
+
 class Memory:
     """A store for tests: nothing is read from or written to disk."""
 

@@ -1,0 +1,52 @@
+{
+  "module_name": "CegisCert.K72af4f005274",
+  "kernel_symbol": "cegis_utf8_256_scan",
+  "passed": true,
+  "axioms": "none",
+  "declarations_admitted": 32,
+  "required_features": [
+    "avx2",
+    "bmi1"
+  ],
+  "certified_instructions": {
+    "i0_vpcmpeqb_y1_y0_y6": "c5fd74ce",
+    "i1_vpaddb_y3_y0_y7": "c5fdfcdf",
+    "i2_vpcmpgtb_y2_y8_y3": "c5bd64d3",
+    "i3_vpor_y1_y1_y2": "c5f5ebca",
+    "i4_vpaddb_y3_y0_y9": "c4c17dfcd9",
+    "i5_vpcmpgtb_y2_y10_y3": "c5ad64d3",
+    "i6_vpmovmskb_rdx_y1": "c5fdd7d1",
+    "i7_vzeroupper": "c5f877",
+    "i8_tzcnt_rdx_rdx": "f30fbcd2"
+  },
+  "negative_feature_proofs": [
+    "i0_vpcmpeqb_y1_y0_y6_requires_avx2",
+    "i7_vzeroupper_requires_avx",
+    "i8_tzcnt_rdx_rdx_requires_bmi1"
+  ],
+  "semantic_proofs": [],
+  "statement_hashes": {
+    "CegisCert.K72af4f005274.i0_vpcmpeqb_y1_y0_y6_encodes": "543ab4071a88acf5cb6d5ffc94f80a88aa91ec613801eb4bfd427cd440e128ed",
+    "CegisCert.K72af4f005274.i0_vpcmpeqb_y1_y0_y6_decodes": "fde7ab170d9e8e568ce6c47f73f248763f7d3d0282aff2223051821f9df5dbc8",
+    "CegisCert.K72af4f005274.i1_vpaddb_y3_y0_y7_encodes": "8cc0c0f0b078d6e50102c8d5e80c27cb045bb347417877496868461ffb7ebcfa",
+    "CegisCert.K72af4f005274.i1_vpaddb_y3_y0_y7_decodes": "6ceabcfa2c8c25e090c94511c34f82d60abf4f3408d3d5b998a183ac18f5c890",
+    "CegisCert.K72af4f005274.i2_vpcmpgtb_y2_y8_y3_encodes": "928a12c2417df57ea513ccd205e6a246dc13c8db581e0c07d725ec9d8f70f802",
+    "CegisCert.K72af4f005274.i2_vpcmpgtb_y2_y8_y3_decodes": "006773c3218f9e04b1bfe2fceed85d5cbebf3c48fe4f6632300bc32263d392ae",
+    "CegisCert.K72af4f005274.i3_vpor_y1_y1_y2_encodes": "e9c4c77b13eb5fcf27ca713a2dcff239354b05fba152126ed4df3187d01cafe1",
+    "CegisCert.K72af4f005274.i3_vpor_y1_y1_y2_decodes": "e1f8dfa7a9633950fb3890f57cf7b6ffd91009595c6a75c4470c456f8e5f5be9",
+    "CegisCert.K72af4f005274.i4_vpaddb_y3_y0_y9_encodes": "4b8542452e4363b3177f0c36826fc8c4b38fbbbb2baff9c138d192e796276e4e",
+    "CegisCert.K72af4f005274.i4_vpaddb_y3_y0_y9_decodes": "1b650c04bdbd12802b508c575d9fd66d84aaef1cec90cbf0386ec1585f66a73f",
+    "CegisCert.K72af4f005274.i5_vpcmpgtb_y2_y10_y3_encodes": "d923ad250292987ef415e9a36244ceaba325c0cf8337a57b7729c4bd73e9297b",
+    "CegisCert.K72af4f005274.i5_vpcmpgtb_y2_y10_y3_decodes": "d7e2fdff51604e532989afafc4187ab6dfb4abccd68b0b0e006bb6743e96e505",
+    "CegisCert.K72af4f005274.i6_vpmovmskb_rdx_y1_encodes": "2425cb37494ad6a9dee5ce608c7145f7bd788358141e5170bc1f324dd3f57131",
+    "CegisCert.K72af4f005274.i6_vpmovmskb_rdx_y1_decodes": "31a6803e3722af50ebbd34c022d7ab63ad828e8da027aabaa2f6be6d825cec8b",
+    "CegisCert.K72af4f005274.i7_vzeroupper_encodes": "7d1bed5cc56e14fd58a44d07250dd40b076efbc71b7e8328b9d6c7e8e8750e7f",
+    "CegisCert.K72af4f005274.i7_vzeroupper_decodes": "2e0bf39e02242465fea46d10ec4520ce5a855c342aab19d7875b32b72c2ee7c1",
+    "CegisCert.K72af4f005274.i8_tzcnt_rdx_rdx_encodes": "71da8fe7767cf9b554438412a1ca57c3e1fbe92a5bda1e790b46a803bbce6dc4",
+    "CegisCert.K72af4f005274.i8_tzcnt_rdx_rdx_decodes": "6f9bcf4d8ffa1e513a9c0ba867199316be8ad65c1303f0dcb79f64a5a9a34296",
+    "CegisCert.K72af4f005274.i0_vpcmpeqb_y1_y0_y6_requires_avx2": "575337ccc5ea255319c8c9306ac1d39806294f6a5119df12e80f4ce41390532e",
+    "CegisCert.K72af4f005274.i7_vzeroupper_requires_avx": "6fe7f200a2ee248e85035e4e3827612431427d22e492831167c6b304ec1c8420",
+    "CegisCert.K72af4f005274.i8_tzcnt_rdx_rdx_requires_bmi1": "c412033e9fc7eeeef1e55c48309153a92b3e68f00e4ec0deff8b1fec87c2067a"
+  },
+  "kernel_code_sha256": "c7c3b42affa03d4815b2057a9cbaaa6590807765232c5fa67c397d04f447a49b"
+}

@@ -10,8 +10,6 @@ Three layers are exercised separately, because each must hold on its own:
 A trap is a rewrite that looks profitable and is wrong, or a situation in which a sound
 rewrite must still not be made. Every trap asserts a refusal.
 """
-import ctypes
-import mmap
 import os
 from pathlib import Path
 import random
@@ -25,7 +23,7 @@ import iced_x86 as ic
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from pare_x86opt import antt, uica  # noqa: E402
+from pare_x86opt import antt, driver, memo, uica, x86native  # noqa: E402
 from pare_x86opt import x86sem as sem  # noqa: E402
 from pare_x86opt.asmfile import Assembly, module_asm  # noqa: E402
 from pare_x86opt.elfobj import Obj, differing_sections  # noqa: E402
@@ -33,6 +31,7 @@ from pare_x86opt.engine import Optimizer, Skip, analyse, bind  # noqa: E402
 from pare_x86opt.isa import Unprovable, backend_for_triple  # noqa: E402
 from pare_x86opt.store import COMMITTED, Memory, Store  # noqa: E402
 from pare_x86opt.x86 import X86_64, decode_one  # noqa: E402
+from pare_x86opt.x86native import Native  # noqa: E402
 
 PARE_LLVM = Path(os.getenv("PARE_BIN_DIR", ROOT / "target/release")) / "pare-llvm"
 HOST = set(Path("/proc/cpuinfo").read_text().split("flags", 1)[-1].split("\n", 1)[0].split()) \
@@ -40,6 +39,8 @@ HOST = set(Path("/proc/cpuinfo").read_text().split("flags", 1)[-1].split("\n", 1
 EVERY = "+bmi,+bmi2,+lzcnt,+popcnt,+adx,+movbe,+avx2"
 ALL = frozenset(sem.GPRS) | frozenset(sem.FLAGS)
 NO_FLAGS = frozenset(sem.GPRS)
+REGISTER_MOVES = ("dead", "redundant", "forward", "fuse")     # everything but the memory move
+ALIGNED = {"aligned": True, "bytes": 8, "stack": True}
 PROBE = ".text.probe"
 
 
@@ -94,71 +95,6 @@ def kept(text, needle):
 
 
 # --- the processor itself -------------------------------------------------------------------
-
-class Native:
-    """Run one instruction on this machine from a chosen register and flag state."""
-
-    ORDER = sem.GPRS
-
-    def __init__(self):
-        self.memory = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
-        self.base = ctypes.addressof(ctypes.c_char.from_buffer(self.memory))
-
-    def stub(self, body):
-        R = ic.Register
-        regs = [R.RAX, R.RCX, R.RDX, R.RBX, None, R.RBP, R.RSI, R.RDI,
-                R.R8, R.R9, R.R10, R.R11, R.R12, R.R13, R.R14, R.R15]
-        enc = ic.Encoder(64)
-        out = bytearray()
-
-        def emit(ins):
-            enc.encode(ins, 0)
-            out.extend(enc.take_buffer())
-
-        def slot(i):
-            return ic.MemoryOperand(base=R.RDI, displ=8 * i, displ_size=1)
-
-        saved = (R.RBX, R.RBP, R.R12, R.R13, R.R14, R.R15)
-        for r in saved:
-            emit(ic.Instruction.create_reg(ic.Code.PUSH_R64, r))
-        emit(ic.Instruction.create_reg(ic.Code.PUSH_R64, R.RDI))             # the state pointer
-        emit(ic.Instruction.create_mem(ic.Code.PUSH_RM64, slot(16)))
-        emit(ic.Instruction.create(ic.Code.POPFQ))
-        for i, r in enumerate(regs):
-            if r not in (None, R.RDI):
-                emit(ic.Instruction.create_reg_mem(ic.Code.MOV_R64_RM64, r, slot(i)))
-        emit(ic.Instruction.create_reg_mem(ic.Code.MOV_R64_RM64, R.RDI, slot(7)))
-        out.extend(body)
-        # Nothing below touches the flags until they are saved.
-        top = ic.MemoryOperand(base=R.RSP)
-        emit(ic.Instruction.create_mem_reg(ic.Code.XCHG_RM64_R64, top, R.RDI))
-        for i, r in enumerate(regs):
-            if r not in (None, R.RDI):
-                emit(ic.Instruction.create_mem_reg(ic.Code.MOV_RM64_R64, slot(i), r))
-        emit(ic.Instruction.create(ic.Code.PUSHFQ))
-        emit(ic.Instruction.create_reg(ic.Code.POP_R64, R.RAX))
-        emit(ic.Instruction.create_mem_reg(ic.Code.MOV_RM64_R64, slot(17), R.RAX))
-        emit(ic.Instruction.create_reg(ic.Code.POP_R64, R.RAX))              # the body's RDI
-        emit(ic.Instruction.create_mem_reg(ic.Code.MOV_RM64_R64, slot(7), R.RAX))
-        for r in reversed(saved):
-            emit(ic.Instruction.create_reg(ic.Code.POP_R64, r))
-        emit(ic.Instruction.create(ic.Code.RETNQ))
-        return bytes(out)
-
-    BITS = {"cf": 0, "pf": 2, "af": 4, "zf": 6, "sf": 7, "of": 11}
-
-    def run(self, body, registers, flags):
-        stub = self.stub(body)
-        self.memory.seek(0)
-        self.memory.write(stub)
-        state = (ctypes.c_uint64 * 18)()
-        for i, name in enumerate(self.ORDER):
-            state[i] = registers[name]
-        state[16] = 0x202 | sum(1 << self.BITS[f] for f in flags if flags[f])
-        ctypes.CFUNCTYPE(None, ctypes.c_void_p)(self.base)(ctypes.addressof(state))
-        out = {name: state[i] for i, name in enumerate(self.ORDER)}
-        return out, {f: bool(state[17] >> bit & 1) for f, bit in self.BITS.items()}
-
 
 CORPUS = """
 addq %rcx,%rax; addl %ecx,%eax; addw %cx,%ax; addb %cl,%al; addb %ch,%ah; addq $-7,%rax; addl $0x7fffffff,%edx
@@ -394,7 +330,10 @@ class FormalModel(unittest.TestCase):
             self.assertEqual(len(cert.theorem_sha256), 64)
             strategies.append(cert.detail["strategy"])
         self.assertEqual(strategies[:2], ["refl", "refl"])
-        self.assertEqual(set(strategies) - {"refl"}, {"simp", "omega"})
+        # Evaluation and linear arithmetic are asked first. What neither decides goes on to
+        # the strategies that rewrite, so a copy forwarded into an addition may be either's.
+        self.assertIn("omega", strategies)
+        self.assertLessEqual(set(strategies), {"refl", "simp", "omega"})
 
     def test_model_refuses_what_is_wrong(self):
         """The same wrong rewrites as the solvers see, put to the formal model alone."""
@@ -415,14 +354,43 @@ class FormalModel(unittest.TestCase):
         for cert in results:
             self.assertIsInstance(cert, Unprovable)
 
+    def test_bitwise_laws_decide_a_test_after_the_operation(self):
+        """Evaluation alone cannot see that `x & x` is `x`. A zero-axiom law about the bitwise
+        operations on natural numbers can: these were refused in Iter 12."""
+        cases = [(["xorl %eax,%eax", "testl %eax,%eax"], ["xorl %eax,%eax"], ALL - {"af"}),
+                 (["decq %rcx", "testq %rcx,%rcx"], ["decq %rcx"], NO_FLAGS | {"zf", "sf", "pf"}),
+                 (["subq %rbx,%r15", "testq %r15,%r15"], ["subq %rbx,%r15"], NO_FLAGS | {"zf", "sf", "pf"})]
+        for before, after, live in cases:
+            self.isa.prove(code(*before), code(*after), frozenset(live))
+        for cert in self.batch(cases):
+            self.assertNotIsInstance(cert, Unprovable, cert)
+            self.assertEqual((cert.axioms, cert.detail["strategy"]), ("none", "bits"))
+        # The laws do not make a wrong rewrite true: with CF live the test is not redundant.
+        wrong, = self.batch([(["decq %rcx", "testq %rcx,%rcx"], ["decq %rcx"], NO_FLAGS | {"cf"})])
+        self.assertIsInstance(wrong, Unprovable)
+
     def test_what_the_model_cannot_decide_is_refused_not_assumed(self):
-        """True, and proved by both solvers, but bitwise: no certificate, so no rewrite."""
-        cases = [(["andb %r9b,%cl", "testb %cl,%cl"], ["andb %r9b,%cl"], ALL - {"af"}),
-                 (["xorl %eax,%eax", "testl %eax,%eax"], ["xorl %eax,%eax"], ALL - {"af"})]
+        """True, and proved by both solvers, but beyond every strategy: no certificate, so no
+        rewrite."""
+        cases = [(["cmpl %r14d,%r13d", "cmpl %r13d,%r14d"], ["cmpl %r14d,%r13d"], NO_FLAGS | {"zf"}),
+                 (["andb %r9b,%cl", "testb %cl,%cl"], ["andb %r9b,%cl"], ALL - {"af"})]
         for before, after, live in cases:
             self.isa.prove(code(*before), code(*after), frozenset(live))
         for cert in self.batch(cases):
             self.assertIsInstance(cert, Unprovable)
+
+    def test_cmov_decodes_in_the_model_and_still_stops_evaluation(self):
+        """CMOV is not in the model's baseline dialect, so the certificate names the feature.
+        The model then branches on a flag it does not know, which no strategy here follows:
+        a window with a conditional move is refused, as it was, for a deeper reason."""
+        cmov, = code("cmovbl %ebp,%ebx")
+        job = self.isa.job([cmov, cmov], [cmov], ALL)
+        self.assertEqual(job.features, ("CMOV",))
+        self.assertIn("Feature.cmov", antt.theorem(job))
+        cert, = self.batch([(["cmovbl %ebp,%ebx", "cmpq %rsi,%rdi", "addq %rsi,%rdi"],
+                             ["cmovbl %ebp,%ebx", "addq %rsi,%rdi"], ALL)])
+        self.assertIsInstance(cert, Unprovable)
+        self.assertNotIn("in `p0`", str(cert))            # not the decoder any more
 
     def test_a_load_is_not_a_register_computation(self):
         """The model answers a load by asking the machine: the theorem's `ret` cannot hold."""
@@ -489,17 +457,31 @@ class EngineTraps(unittest.TestCase):
         self.assertTrue(text is None or kept(text, "cmpq"))
 
     def test_loads_and_stores_are_never_removed(self):
+        """The register moves never take a load or a store away. The memory move may drop a
+        load that repeats one, and nothing else: no store, no load of something else."""
         body = ["movq (%rdi),%rax", "movq (%rdi),%rax", "cmpl $0,(%rsi)", "movq %rax,(%rdx)",
                 "movq %rax,(%rdx)", "xorl %eax,%eax", "addq $1,%rax", "retq"]
-        optimizer, text = optimize(body, isa=X86_64(flags_dead_at_exit=True))
+        optimizer, text = optimize(body, isa=X86_64(flags_dead_at_exit=True), moves=REGISTER_MOVES)
         self.assertIsNone(text)
         self.assertEqual(optimizer.stats["applied"], 0)
+        optimizer, text = optimize(body, isa=X86_64(flags_dead_at_exit=True))
+        self.assertEqual((optimizer.stats["applied"], optimizer.stats["applied_reload"]), (1, 1))
+        self.assertEqual(sum("movq (%rdi),%rax" in line and "removed" not in line
+                             for line in text.split("\n")), 1)
+        self.assertEqual(sum("movq %rax,(%rdx)" in line and "removed" not in line
+                             for line in text.split("\n")), 2)
+        self.assertTrue(kept(text, "cmpl"))
 
     def test_stack_and_red_zone_code_is_left_alone(self):
         body = ["movq %rdi,-8(%rsp)", "leaq -8(%rsp),%rax", "leaq -8(%rsp),%rax", "subq $24,%rsp",
                 "addq $24,%rsp", "movq -8(%rsp),%rax", "retq"]
-        optimizer, text = optimize(body, isa=X86_64(flags_dead_at_exit=True))
+        optimizer, text = optimize(body, isa=X86_64(flags_dead_at_exit=True), moves=REGISTER_MOVES)
         self.assertIsNone(text)
+        # With memory in the picture the reload may read the register that was stored. The
+        # store, the address computations and the stack adjustments all stay.
+        optimizer, text = optimize(body, isa=X86_64(flags_dead_at_exit=True))
+        for line in ("movq %rdi,-8(%rsp)", "leaq", "subq", "addq"):
+            self.assertTrue(text is None or kept(text, line))
 
     def test_unwind_directives_pin_their_instruction(self):
         free = ["xorl %ecx,%ecx", "movq %rdi,%rax", "xorl %ecx,%ecx", "retq"]
@@ -656,6 +638,545 @@ class EngineTraps(unittest.TestCase):
                 self.assertEqual(obligation["smt"]["solvers"], "bitwuzla+z3")
 
 
+# --- memory: traps for the solvers -----------------------------------------------------------
+
+@unittest.skipUnless(have_llvm(), "needs target/release/pare-llvm")
+class MemorySolverTraps(unittest.TestCase):
+    """With memory modelled: a load reads what was stored, the final memories must agree, and
+    the rewritten code may make no access the original does not make."""
+
+    def setUp(self):
+        self.isa = X86_64()
+
+    def refused(self, before, after, live=ALL, assume=()):
+        with self.assertRaises(Unprovable):
+            self.isa.prove(code(*before), code(*after) if after else [], frozenset(live),
+                           memory=True, assume=assume)
+
+    def proved(self, before, after, live=ALL, assume=()):
+        proof = self.isa.prove(code(*before), code(*after) if after else [], frozenset(live),
+                               memory=True, assume=assume)
+        self.assertEqual((proof["solvers"], proof["verdict"]), ("bitwuzla+z3", "unsat"))
+
+    def test_a_load_reads_what_was_stored(self):
+        store, load = "movq %rax,8(%rsp)", "movq 8(%rsp),%rdx"
+        self.proved([store, load], [store, "movq %rax,%rdx"])
+        self.refused([store, load], [store, "movq %rcx,%rdx"])             # another register
+        self.refused([store, "movq 16(%rsp),%rdx"], [store, "movq %rax,%rdx"])   # another slot
+        self.refused([store, "movq 9(%rsp),%rdx"], [store, "movq %rax,%rdx"])    # one byte off
+        self.proved(["movq 8(%rsp),%rax", load], ["movq 8(%rsp),%rax", "movq %rax,%rdx"])
+        self.proved([store, "movq 8(%rsp),%rax"], [store])                 # the same register
+
+    def test_widths(self):
+        self.refused(["movl %eax,8(%rsp)", "movq 8(%rsp),%rdx"], ["movl %eax,8(%rsp)", "movq %rax,%rdx"])
+        self.refused(["movl %eax,8(%rsp)", "movl 8(%rsp),%eax"], ["movl %eax,8(%rsp)"])   # upper half
+        self.proved(["movl %eax,8(%rsp)", "movl 8(%rsp),%edx"], ["movl %eax,8(%rsp)", "movl %eax,%edx"])
+        self.refused(["movb %al,8(%rsp)", "movl 8(%rsp),%edx"], ["movb %al,8(%rsp)", "movzbl %al,%edx"])
+
+    def test_a_store_in_between_that_overlaps(self):
+        store, load = "movq %rax,8(%rsp)", "movq 8(%rsp),%rdx"
+        for between in ("movb $0,10(%rsp)", "movb $0,15(%rsp)", "movl $0,5(%rsp)", "movq %rcx,8(%rsp)",
+                        "movw $7,7(%rsp)"):
+            with self.subTest(between=between):
+                self.refused([store, between, load], [store, between, "movq %rax,%rdx"])
+        for between in ("movb $0,7(%rsp)", "movb $0,16(%rsp)", "movq %rcx,16(%rsp)", "movl $0,4(%rsp)"):
+            with self.subTest(between=between):
+                self.proved([store, between, load], [store, between, "movq %rax,%rdx"])
+
+    def test_a_store_through_another_pointer_may_alias(self):
+        load, store = "movq (%rdi),%rax", "movq %rcx,(%rsi)"
+        before = [load, store, "movq (%rdi),%rdx"]
+        after = [load, store, "movq %rax,%rdx"]
+        self.refused(before, after)
+        # Only as a premise from outside (a private frame) may the two be taken apart.
+        self.proved(before, after, assume=((1, 0),))
+        self.refused(["movq %rax,8(%rsp)", store, "movq 8(%rsp),%rdx"],
+                     ["movq %rax,8(%rsp)", store, "movq %rax,%rdx"])
+
+    def test_stores_may_not_be_dropped_reordered_or_added(self):
+        a, b = "movq %rax,8(%rsp)", "movq %rcx,16(%rsp)"
+        self.refused([a, b], [a])                                           # a live store dropped
+        self.refused([a, "movq %rcx,8(%rsp)"], ["movq %rcx,8(%rsp)", a])    # another order, one slot
+        self.refused([a], [a, b])                                           # a store added
+        self.refused([a], [])
+        self.refused(["movq %rax,8(%rsp)"], ["movl %eax,8(%rsp)"])          # narrowed
+
+    def test_no_access_may_be_added_or_moved(self):
+        """What the original did not read or write, the rewrite may not touch: it could fault."""
+        self.refused(["movq %rax,%rcx"], ["movq (%rdi),%rcx"])
+        self.refused(["movq (%rdi),%rax"], ["movq 8(%rdi),%rax"])
+        self.refused(["movq (%rdi),%rax", "movq %rax,%rcx"], ["movq (%rdi),%rax", "movq (%rdi),%rcx", "nop"])
+        self.refused(["movq 8(%rsp),%rax"], ["movq 8(%rsp),%rax", "movq %rax,8(%rsp)"])
+        self.refused(["movl 8(%rsp),%eax"], ["movq 8(%rsp),%rax"], NO_FLAGS - {"rax"})   # widened
+
+    def test_a_load_that_nothing_covers_may_not_be_dropped(self):
+        """Its value may be dead. Its fault is not."""
+        self.refused(["movq (%rdi),%rax", "xorl %eax,%eax"], ["xorl %eax,%eax"])
+        self.refused(["movq (%rdi),%rax", "movq 8(%rdi),%rax"], ["movq 8(%rdi),%rax"])
+
+    def test_a_store_of_what_is_there_already_stays(self):
+        """Reading a page does not show that it can be written."""
+        self.refused(["movq 8(%rsp),%rax", "movq %rax,8(%rsp)"], ["movq 8(%rsp),%rax"])
+
+
+# --- memory: traps for the formal model ------------------------------------------------------
+
+@unittest.skipUnless(have_llvm() and antt.memory_available(), "needs pare-llvm, AnTT and the x86 model")
+class MemoryFormalModel(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.isa = X86_64()
+        cls.work = Path(tempfile.mkdtemp(prefix="pare-x86opt-antt-mem-"))
+
+    def batch(self, cases):
+        requests = [(code(*before), code(*after), self.isa.tracked(), dict(ALIGNED, **facts))
+                    for before, after, facts in cases]
+        return self.isa.certify_many(requests, self.work / self.id().rsplit(".", 1)[-1])
+
+    def test_memory_certificates_have_no_axioms(self):
+        store, load = "movq %rbx,0x28(%rsp)", "movq 0x28(%rsp),%rsi"
+        results = self.batch([
+            ([store, load], [store, "movq %rbx,%rsi"], {}),                       # store to load
+            (["movq %rax,8(%rsp)", "movq 8(%rsp),%rax"], ["movq %rax,8(%rsp)"], {}),
+            (["movq 8(%rsp),%rax", "movq 8(%rsp),%rcx"], ["movq 8(%rsp),%rax", "movq %rax,%rcx"], {}),
+            (["movq 8(%rsp),%rax", "movq 8(%rsp),%rax"], ["movq 8(%rsp),%rax"], {}),   # repeated load
+            (["movl %eax,0x24(%rsp)", "movl 0x24(%rsp),%edx"], ["movl %eax,0x24(%rsp)", "movl %eax,%edx"],
+             {"bytes": 4}),
+            (["movq -0x18(%rbp),%r9", "movq -0x18(%rbp),%r14"], ["movq -0x18(%rbp),%r9", "movq %r9,%r14"], {}),
+        ])
+        for cert in results:
+            self.assertNotIsInstance(cert, Unprovable, cert)
+            self.assertEqual((cert.axioms, cert.verdict, cert.universal), ("none", "accepted", True))
+            self.assertEqual(cert.detail["strategy"], "memory")
+            self.assertIn("each slot is aligned to its size", cert.detail["premises"])
+            self.assertEqual(len(cert.theorem_sha256), 64)
+
+    def test_model_refuses_wrong_memory_rewrites(self):
+        """Put to the formal model alone, each of these must fail to check."""
+        store = "movq %rax,8(%rsp)"
+        results = self.batch([
+            ([store, "movq 16(%rsp),%rcx"], [store, "movq %rax,%rcx"], {}),        # wrong offset
+            ([store, "movq 8(%rsp),%rcx"], [store, "movq %rdx,%rcx"], {}),         # wrong register
+            (["movl %eax,8(%rsp)", "movq 8(%rsp),%rcx"], ["movl %eax,8(%rsp)", "movq %rax,%rcx"], {}),
+            ([store, "movb $0,10(%rsp)", "movq 8(%rsp),%rcx"],
+             [store, "movb $0,10(%rsp)", "movq %rax,%rcx"], {}),                   # overlapping store
+            ([store, "movq %rcx,8(%rsp)"], ["movq %rcx,8(%rsp)", store], {}),      # stores swapped
+            ([store, "movq %rcx,16(%rsp)"], [store], {}),                          # live store dropped
+            (["movq 8(%rsp),%rax", "movq 16(%rsp),%rcx"], ["movq 8(%rsp),%rax"], {}),   # load dropped
+            (["movq 8(%rsp),%rsp", "movq 8(%rsp),%rcx"], ["movq 8(%rsp),%rsp", "movq %rsp,%rcx"], {}),
+        ])
+        for cert in results:
+            self.assertIsInstance(cert, Unprovable)
+            self.assertIn("antt:", str(cert))
+
+    def test_no_certificate_without_the_premise_or_the_lemma(self):
+        store, load = "movq %rax,8(%rsp)", "movq 8(%rsp),%rcx"
+        unaligned, unsupported, byte = self.batch([
+            ([store, load], [store, "movq %rax,%rcx"], {"aligned": False}),
+            (["movq 8(%rsp),%rax", "addq 8(%rsp),%rcx"], ["movq 8(%rsp),%rax", "addq %rax,%rcx"], {}),
+            (["movb %al,8(%rsp)", "movzbl 8(%rsp),%ecx"], ["movb %al,8(%rsp)", "movzbl %al,%ecx"], {"bytes": 1}),
+        ])
+        self.assertIn("not known to be aligned", str(unaligned))
+        self.assertIn("no memory lemma", str(unsupported))
+        self.assertIsInstance(byte, Unprovable)
+
+    def test_theorem_states_the_premise_the_faults_and_the_memory(self):
+        store, load, copy = code("movq %rax,8(%rsp)", "movq 8(%rsp),%rcx", "movq %rax,%rcx")
+        job = self.isa.job([store, load], [store, copy], self.isa.tracked())
+        shapes = ([self.isa.shape(store), self.isa.shape(load)], [self.isa.shape(store), self.isa.shape(copy)])
+        text = antt.memory_theorem(job, shapes)
+        self.assertIn("Bits.toNat (ea r.gpr (some rsp) none (8 # 64)) % 8 ≡ 0", text)   # the premise
+        self.assertIn("(la57 : Bool) (w : World)", text)                   # every fault pattern
+        self.assertIn("(m : Contents)", text)                               # every memory
+        self.assertIn("user la57 r", text)
+        self.assertIn("seen (vP r)", text)
+        self.assertNotIn("axiom", text)
+        prelude = antt.memory_sources()["Prelude"]
+        self.assertIn("Contents-write m bytes", prelude)                    # a store changes memory
+        self.assertNotIn("axiom", prelude + antt.memory_sources()["Mem"])
+
+
+# --- memory: traps for the engine ------------------------------------------------------------
+
+FRAME = ["subq $24,%rsp"]
+LEAVE = ["addq $24,%rsp", "retq"]
+
+
+@unittest.skipUnless(have_llvm(), "needs target/release/pare-llvm")
+class MemoryEngineTraps(unittest.TestCase):
+    def reload(self, body, **kwargs):
+        return optimize(body, moves=("reload",), **kwargs)
+
+    def untouched(self, body, **kwargs):
+        optimizer, text = self.reload(body, **kwargs)
+        self.assertIsNone(text, text)
+        self.assertEqual(optimizer.stats["applied"], 0)
+        return optimizer
+
+    def test_forwards_a_stored_register_and_drops_a_repeated_load(self):
+        optimizer, text = self.reload(FRAME + ["movq %rax,8(%rsp)", "addq %rsi,%rcx", "movq 8(%rsp),%rdx"] + LEAVE)
+        self.assertEqual(optimizer.stats["applied_reload"], 1)
+        self.assertTrue(kept(text, "movq %rax,%rdx") and kept(text, "movq %rax,8(%rsp)"))
+        optimizer, text = self.reload(FRAME + ["movq 8(%rsp),%rax", "addq %rax,%rcx", "movq 8(%rsp),%rax"] + LEAVE)
+        self.assertEqual((optimizer.stats["applied_reload"], optimizer.stats["instructions_removed"]), (1, 1))
+        # A store to another slot of the frame is no obstacle: displacements tell them apart.
+        optimizer, text = self.reload(["subq $40,%rsp", "movq %rax,8(%rsp)", "movq %rcx,16(%rsp)",
+                                       "movb $1,7(%rsp)", "movq 8(%rsp),%rdx", "addq $40,%rsp", "retq"])
+        self.assertEqual(optimizer.stats["applied_reload"], 1)
+        # Past a conditional branch that was not taken, into a block with no other entry.
+        optimizer, text = self.reload(FRAME + ["movq %rax,8(%rsp)", "testq %rcx,%rcx", "je .Lout",
+                                               "movq 8(%rsp),%rdx", ".Lout:"] + LEAVE)
+        self.assertEqual(optimizer.stats["applied_reload"], 1)
+
+    def test_address_taken_stack_slot(self):
+        self.untouched(FRAME + ["leaq 8(%rsp),%rdi", "movq %rax,8(%rsp)", "movq %rcx,(%rdi)",
+                                "movq 8(%rsp),%rdx"] + LEAVE)
+        # Taken at all is enough: through another slot's address, or by a copy of rsp.
+        self.untouched(FRAME + ["leaq 16(%rsp),%rdi", "movq %rax,8(%rsp)", "movq %rcx,-8(%rdi)",
+                                "movq 8(%rsp),%rdx"] + LEAVE)
+        self.untouched(FRAME + ["movq %rsp,%rdi", "movq %rax,8(%rsp)", "movq %rcx,8(%rdi)",
+                                "movq 8(%rsp),%rdx"] + LEAVE)
+
+    def test_address_taken_on_another_path(self):
+        """Taken in a loop body that jumps back above the store: taken on some path to it."""
+        body = FRAME + [".Ltop:", "movq %rax,8(%rsp)", "movq %rcx,(%rdi)", "movq 8(%rsp),%rdx",
+                        "leaq 8(%rsp),%rdi", "decq %rsi", "jne .Ltop"] + LEAVE
+        self.untouched(body)
+
+    def test_a_private_frame_is_out_of_reach_of_other_pointers(self):
+        body = FRAME + ["movq %rax,8(%rsp)", "movq %rcx,(%rsi)", "movq 8(%rsp),%rdx"] + LEAVE
+        optimizer, text = self.reload(body)
+        self.assertEqual((optimizer.stats["applied_reload"], optimizer.stats["memory_assumed_apart"]), (1, 1))
+        # Not so for a slot above where the stack pointer stood at entry: that is the caller's,
+        # and a pointer argument may well point there.
+        self.untouched(["movq %rax,8(%rsp)", "movq %rcx,(%rsi)", "movq 8(%rsp),%rdx", "retq"])
+        self.untouched(["movq %rax,(%rsp)", "movq %rcx,(%rsi)", "movq (%rsp),%rdx", "retq"])
+
+    def test_partial_overlap(self):
+        for between in ("movb $0,10(%rsp)", "movl $0,12(%rsp)", "movw $0,7(%rsp)", "movq %rcx,1(%rsp)"):
+            with self.subTest(between=between):
+                self.untouched(FRAME + ["movq %rax,8(%rsp)", between, "movq 8(%rsp),%rdx"] + LEAVE)
+
+    def test_unknown_pointers_may_alias(self):
+        self.untouched(["movq (%rdi),%rax", "movq %rcx,(%rsi)", "movq (%rdi),%rdx", "retq"])
+        self.untouched(["movq (%rdi),%rax", "movq %rcx,8(%rdi,%rsi)", "movq (%rdi),%rdx", "retq"])
+        self.untouched(["movq (%rdi),%rax", "addq $1,(%rsi)", "movq (%rdi),%rdx", "retq"])
+
+    def test_calls_keep_nothing(self):
+        for call in ("callq other@PLT", "callq *%r11"):
+            with self.subTest(call=call):
+                self.untouched(FRAME + ["movq %rbx,8(%rsp)", call, "movq 8(%rsp),%rdx"] + LEAVE)
+                self.untouched(["movq (%rbx),%r12", call, "movq (%rbx),%r13", "retq"])
+
+    def test_a_moved_stack_pointer_names_another_slot(self):
+        store, load = "movq %rax,8(%rsp)", "movq 8(%rsp),%rdx"
+        self.untouched([store, "pushq %rbx", load, "popq %rbx", "retq"])
+        self.untouched([store, "subq $8,%rsp", load, "addq $8,%rsp", "retq"])
+        self.untouched(["pushq %rbx", store, "popq %rbx", load, "retq"])
+        # Moved by what is not a constant: nothing is known afterwards.
+        self.untouched(FRAME + [store, "andq $-16,%rsp", load, "retq"])
+        self.untouched(FRAME + [store, "subq %rcx,%rsp", load, "retq"])
+
+    def test_below_the_red_zone_nothing_lasts(self):
+        self.untouched(["movq %rax,-8(%rsp)", "addq $256,%rsp", "subq $256,%rsp", "movq -8(%rsp),%rdx", "retq"])
+        self.untouched(["movq %rax,-200(%rsp)", "movq -200(%rsp),%rdx", "retq"])
+        optimizer, text = self.reload(["movq %rax,-8(%rsp)", "addq %rsi,%rcx", "movq -8(%rsp),%rdx", "retq"])
+        self.assertEqual(optimizer.stats["applied_reload"], 1)        # inside it, a leaf may rely on it
+
+    def test_the_register_or_the_address_changed(self):
+        self.untouched(FRAME + ["movq %rax,8(%rsp)", "movq %rcx,%rax", "movq 8(%rsp),%rdx"] + LEAVE)
+        self.untouched(FRAME + ["movq %rax,8(%rsp)", "incl %eax", "movq 8(%rsp),%rdx"] + LEAVE)
+        self.untouched(["movq (%rdi),%rax", "addq $8,%rdi", "movq (%rdi),%rdx", "retq"])
+        self.untouched(["movq (%rdi,%rsi,8),%rax", "incq %rsi", "movq (%rdi,%rsi,8),%rdx", "retq"])
+        self.untouched(["movq (%rax),%rax", "movq (%rax),%rdx", "retq"])
+
+    def test_widths_must_match(self):
+        self.untouched(FRAME + ["movl %eax,8(%rsp)", "movq 8(%rsp),%rdx"] + LEAVE)
+        self.untouched(FRAME + ["movq %rax,8(%rsp)", "movl 8(%rsp),%edx"] + LEAVE)
+        self.untouched(FRAME + ["movl %eax,8(%rsp)", "movl 8(%rsp),%eax"] + LEAVE)   # clears the upper half
+        self.untouched(FRAME + ["movb %al,8(%rsp)", "movq 8(%rsp),%rdx"] + LEAVE)
+
+    def test_facts_do_not_cross_a_label(self):
+        self.untouched(FRAME + ["movq %rax,8(%rsp)", "testq %rcx,%rcx", ".Ljoin:", "movq 8(%rsp),%rdx",
+                                "decq %rcx", "jne .Ljoin"] + LEAVE)
+        # In a function with an indirect jump, no label has a known stack depth.
+        self.untouched(FRAME + ["jmpq *%rdi", ".Ltarget:", "movq %rax,8(%rsp)", "movq 8(%rsp),%rdx"] + LEAVE)
+
+    def test_barriers(self):
+        for between in ("xchgq %rcx,(%rsi)", "mfence", "stosb %al,%es:(%rdi)", "vmovdqu %xmm0,(%rsp)",
+                        "syscall", "cpuid"):
+            with self.subTest(between=between):
+                self.untouched(FRAME + ["movq %rbx,8(%rsp)", between, "movq 8(%rsp),%rdx"] + LEAVE)
+        # A locked instruction keeps the whole function out of the optimizer's hands.
+        text = function(FRAME + ["movq %rbx,8(%rsp)", "lock", "addq $1,(%rdi)", "movq 8(%rsp),%rdx"] + LEAVE)
+        optimizer = Optimizer(X86_64(), Memory(), certificates="smt", use_cost=False, rounds=1)
+        self.assertIsNone(optimizer.run(text, assemble(text), assemble, lambda s: frozenset()))
+
+    def test_volatile_atomic_and_inline_assembly_functions_are_left_alone(self):
+        """Machine code does not show which loads are volatile. The IR does."""
+        ir = "\n".join([
+            'define void @plain(ptr %p) #0 {', '  %v = load i64, ptr %p, align 8', '  ret void', '}',
+            'define void @vol(ptr %p) #0 {', '  %v = load volatile i64, ptr %p, align 8', '  ret void', '}',
+            'define void @rmw(ptr %p) #0 {', '  %v = atomicrmw add ptr %p, i64 1 seq_cst', '  ret void', '}',
+            'define void @ordered(ptr %p) #0 {', '  %v = load atomic i64, ptr %p acquire, align 8', '  ret void', '}',
+            'define void @fenced() #0 {', '  fence seq_cst', '  ret void', '}',
+            'define void @raw() #0 {', '  call void asm "nop", ""()', '  ret void', '}',
+            'define void @"atomic_fence_volatile_asm"(ptr %p) #0 {', '  call void @volatile.fence(ptr %p)',
+            '  ret void', '}', ""])
+        ordinary = driver.ordinary_memory(ir)
+        self.assertEqual({k for k, v in ordinary.items() if v}, {"plain", "atomic_fence_volatile_asm"})
+        self.assertEqual({k for k, v in ordinary.items() if not v}, {"vol", "rmw", "ordered", "fenced", "raw"})
+        body = FRAME + ["movq %rax,8(%rsp)", "movq 8(%rsp),%rdx"] + LEAVE
+        text = function(body)
+        for known, expected in ((True, 1), (False, 0)):
+            optimizer = Optimizer(X86_64(), Memory(), certificates="smt", use_cost=False, rounds=1,
+                                  ordinary=lambda name, known=known: known)
+            optimizer.run(text, assemble(text), assemble, lambda s: frozenset())
+            self.assertEqual(optimizer.stats["applied_reload"], expected)
+
+    def test_a_load_is_never_introduced(self):
+        """A backend that suggests reading other memory instead: refused before any solver, or
+        by the rule that the rewrite makes no access the original did not."""
+        class Wrong(X86_64):
+            def reload(self, insn, holder):
+                return code("movq (%rsi),%rdx")[0]
+
+        for between in ([], ["addq %rsi,%rcx"]):
+            body = FRAME + ["movq %rax,8(%rsp)"] + between + ["movq 8(%rsp),%rdx"] + LEAVE
+            optimizer = self.untouched(body, isa=Wrong())
+            self.assertEqual(optimizer.stats["smt_proved"], 0)
+            self.assertGreaterEqual(optimizer.stats["rejected_new_read"] + optimizer.stats["smt_refuted"], 1)
+
+    def test_wrong_register_suggestions_die_in_the_solvers(self):
+        class Wrong(X86_64):
+            def reload(self, insn, holder):
+                return code("movq %rcx,%rdx")[0]
+
+        optimizer = self.untouched(FRAME + ["movq %rax,8(%rsp)", "addq %rcx,%rsi", "movq 8(%rsp),%rdx"] + LEAVE,
+                                   isa=Wrong())
+        self.assertEqual((optimizer.stats["smt_proved"], optimizer.stats["smt_refuted_reload"]), (0, 1))
+
+    def test_an_unaligned_slot_is_proved_and_not_certified(self):
+        body = FRAME + ["movq %rax,3(%rsp)", "movq 3(%rsp),%rdx"] + LEAVE
+        optimizer, text = self.reload(body)                              # the solvers alone: yes
+        self.assertEqual(optimizer.stats["applied_reload"], 1)
+        if antt.memory_available():
+            optimizer = self.untouched(body, certificates="antt")        # the formal model: no premise
+            self.assertEqual((optimizer.stats["smt_proved_reload"], optimizer.stats["refused_reload"]), (1, 1))
+
+    @unittest.skipUnless(antt.memory_available(), "needs AnTT and the x86 model")
+    def test_end_to_end_with_memory_certificates(self):
+        body = FRAME + ["movq %rdi,8(%rsp)", "addq %rsi,%rdx", "movq 8(%rsp),%rax", "movq 8(%rsp),%rcx"] + LEAVE
+        optimizer, text = optimize(body, certificates="antt", moves=("reload",), rounds=2)
+        self.assertEqual(optimizer.stats["applied_without_certificate"], 0)
+        self.assertEqual(optimizer.stats["applied_reload"], 2)
+        self.assertTrue(kept(text, "movq %rdi,%rax") and kept(text, "movq %rdi,8(%rsp)"))
+        for rewrite in optimizer.rewrites:
+            for obligation in rewrite["obligations"]:
+                self.assertEqual((obligation["certificate"], obligation["axioms"], obligation["strategy"]),
+                                 ("accepted", "none", "memory"))
+                self.assertEqual(obligation["smt"]["solvers"], "bitwuzla+z3")
+
+
+# --- layout: alignment filler ----------------------------------------------------------------
+
+@unittest.skipUnless(have_llvm(), "needs target/release/pare-llvm")
+class LayoutTraps(unittest.TestCase):
+    """Shorter code ahead of an aligned label that is fallen into makes the assembler put in
+    filler that runs. A rewrite is not worth that unless the block that runs it lost as much."""
+
+    LOOP = [".p2align 4", ".Lloop:", "subq $1,%rcx", "jne .Lloop"]
+
+    def test_filler_on_a_running_path_declines_the_rewrite(self):
+        # The dead compare sits in a block ahead of the one that falls into the loop. Sixteen
+        # bytes lead up to the label, so the original needs no filler there.
+        body = ["cmpq %rsi,%rdi", "addq %rsi,%rdi", "jne .Lskip", "movq %rdi,%rax", "movl $1,%ecx",
+                *self.LOOP, ".Lskip:", "retq"]
+        text = function(body)
+        view = bind(Assembly(text).functions[0], Obj(assemble(text)), X86_64())
+        self.assertEqual(view.fills, [(0, 5)])
+        optimizer, new = optimize(body, isa=X86_64(flags_dead_at_exit=True))
+        self.assertIsNone(new)
+        self.assertEqual((optimizer.stats["declined_alignment"], optimizer.stats["applied"]), (1, 0))
+        self.assertEqual(optimizer.stats["units_failed_validation"], 0)
+
+    def test_filler_is_paid_for_by_the_block_that_runs_it(self):
+        body = ["addq %rsi,%rdi", "jne .Lskip", "cmpq %rsi,%rdi", "movq %rdi,%rax", "movl $1,%ecx",
+                *self.LOOP, ".Lskip:", "retq"]
+        optimizer, new = optimize(body, isa=X86_64(flags_dead_at_exit=True))
+        self.assertEqual((optimizer.stats["declined_alignment"], optimizer.stats["applied_dead"]), (0, 1))
+        again = bind(Assembly(new).functions[0], Obj(assemble(new)), X86_64())
+        self.assertEqual(again.fills[0][0], 1)          # one filler instruction for one removed
+
+    def test_an_unreachable_gap_absorbs_the_change(self):
+        """After a jump nothing falls through: the layout behind it is put back for nothing."""
+        body = ["cmpq %rsi,%rdi", "addq %rsi,%rdi", "jmp .Lloop", *self.LOOP, "movq %rdi,%rax", "retq"]
+        text = function(body)
+        before = Obj(assemble(text)).function("f")[0].data
+        optimizer, new = optimize(body, isa=X86_64(flags_dead_at_exit=True))
+        self.assertEqual((optimizer.stats["applied_dead"], optimizer.stats["declined_alignment"]), (1, 0))
+        self.assertGreaterEqual(optimizer.stats["layout_pins"], 1)
+        after = Obj(assemble(new)).function("f")[0].data
+        self.assertEqual(len(before), len(after))
+        self.assertEqual(before[16:], after[16:])       # the loop and all behind it: byte for byte
+        self.assertIn(".org\t8, 0xcc", new)
+
+    def test_a_short_jump_that_would_have_to_grow_keeps_the_gap_unpinned(self):
+        # A short jump from the shifted stretch to just within reach behind the gap: restoring
+        # the layout at the gap would push its target out of reach.
+        registers = ("rcx", "rdx", "rbx", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
+        filler = [f"movabsq $0x1122334455667788,%{r}" for r in registers]      # 120 bytes, all live
+        body = ["cmpq %rsi,%rdi", "addq %rsi,%rdi", "je .Lfar", "jmp .Lnext", ".Lnext:", *filler,
+                "nop", "nop", "nop", ".Lfar:", "movq %rdi,%rax", "retq"]
+        optimizer, new = optimize(body, isa=X86_64(flags_dead_at_exit=True))
+        self.assertEqual(optimizer.stats["units_failed_validation"], 0)
+        self.assertEqual((optimizer.stats["applied_dead"], optimizer.stats["layout_pins"]), (1, 0))
+        # One byte more room and the gap can be pinned.
+        optimizer, new = optimize(body[:-5] + body[-4:], isa=X86_64(flags_dead_at_exit=True))
+        self.assertEqual((optimizer.stats["applied_dead"], optimizer.stats["layout_pins"]), (1, 1))
+
+    def test_a_rewrite_that_makes_code_longer_is_not_taken(self):
+        class Longer(X86_64):
+            def fuse(self, a, b):
+                return code("leaq 0x12345678(%rdi,%rsi),%rax")       # eight bytes for six
+
+        optimizer, new = optimize(["movq %rdi,%rax", "addq %rsi,%rax", "xorl %ecx,%ecx", "retq"],
+                                  moves=("fuse",), isa=Longer())
+        self.assertIsNone(new)
+
+
+# --- compile time: what is kept between builds ------------------------------------------------
+
+@unittest.skipUnless(have_llvm(), "needs target/release/pare-llvm")
+class KeptBetweenBuilds(unittest.TestCase):
+    BODY = ["cmpq %rsi,%rdi", "leaq (%rdi,%rdx),%rax", "addq $16,%rax", "movq %rax,%rcx",
+            "addq %rcx,%rsi", "xorl %ecx,%ecx", "movq %rsi,%rax", "retq"]
+
+    def setUp(self):
+        self.old = os.environ.get("PARE_CACHE")
+        os.environ["PARE_CACHE"] = tempfile.mkdtemp(prefix="pare-x86opt-memo-")
+        memo.forget()
+
+    def tearDown(self):
+        memo.save_all()
+        memo.forget()
+        if self.old is None:
+            os.environ.pop("PARE_CACHE", None)
+        else:
+            os.environ["PARE_CACHE"] = self.old
+
+    def build(self, **kwargs):
+        optimizer, text = optimize(self.BODY, **kwargs)
+        memo.save_all()
+        memo.forget()           # the next build is another process
+        return optimizer, text
+
+    def test_verdicts_are_kept_and_give_the_same_result(self):
+        first, text = self.build()
+        self.assertGreater(first.stats["smt_queries"] + first.stats["refuted_by_execution"], 0)
+        again, same = self.build()
+        self.assertEqual((again.stats["smt_queries"], again.stats["refuted_by_execution"]), (0, 0))
+        self.assertGreater(again.stats["smt_kept_proved"], 0)
+        self.assertEqual(text, same)
+        self.assertEqual(first.stats["applied"], again.stats["applied"])
+
+    def test_a_change_of_semantics_starts_from_nothing(self):
+        class Changed(X86_64):
+            def semantics_id(self):
+                return b"another semantics"
+
+        self.build()
+        other, _ = self.build(isa=Changed())
+        self.assertGreater(other.stats["smt_queries"] + other.stats["refuted_by_execution"], 0)
+        self.assertEqual(other.stats["smt_kept_proved"], 0)
+
+    def test_only_refusals_may_be_kept(self):
+        first, _ = self.build()
+        text = function(self.BODY)
+        optimizer = Optimizer(X86_64(), Memory(), certificates="smt", use_cost=False, rounds=1,
+                              verdicts="refuted")
+        optimizer.run(text, assemble(text), assemble, lambda s: frozenset())
+        self.assertEqual(optimizer.stats["smt_kept_proved"], 0)            # proofs are made again
+        self.assertEqual(optimizer.stats["smt_proved"], first.stats["smt_proved"])
+        optimizer = Optimizer(X86_64(), Memory(), certificates="smt", use_cost=False, rounds=1,
+                              verdicts="off")
+        optimizer.run(text, assemble(text), assemble, lambda s: frozenset())
+        self.assertEqual(optimizer.stats["smt_kept_proved"] + optimizer.stats["smt_kept_refuted"], 0)
+
+    def test_a_table_is_its_name_and_its_salt(self):
+        one = memo.table("smt", b"salt one")
+        one.put(b"key", ("proved", {"ms": 1}))
+        memo.save_all()
+        memo.forget()
+        self.assertEqual(memo.table("smt", b"salt one").get(b"key"), ("proved", {"ms": 1}))
+        self.assertIsNone(memo.table("smt", b"salt two").get(b"key"))
+        self.assertIsNone(memo.table("info", b"salt one").get(b"key"))
+        os.environ["PARE_X86OPT_MEMO"] = "0"
+        try:
+            memo.forget()
+            self.assertIsNone(memo.table("smt", b"salt one").get(b"key"))     # nothing read from disk
+        finally:
+            del os.environ["PARE_X86OPT_MEMO"]
+
+    def test_facts_about_an_instruction_survive_the_round_trip(self):
+        from pare_x86opt import x86
+        insns = code("shlq %cl,%rax", "movq 8(%rsp),%rax", "movl %ecx,(%rdi,%rsi,4)", "jmp .+2", "retq")
+        fresh = [x86._facts(i.raw) for i in insns]
+        table = memo.table("info", b"round trip")
+        for i, info in zip(insns, fresh):
+            table.put(i.raw, info)
+        memo.save_all()
+        memo.forget()
+        table = memo.table("info", b"round trip")
+        self.assertEqual([table.get(i.raw) for i in insns], fresh)
+        self.assertFalse(fresh[0].kills & set(sem.FLAGS))                  # still certain kills only
+        self.assertEqual(fresh[1].transfer, ("load", "rax", 8, True))
+        self.assertEqual(fresh[2].transfer, ("store", "rcx", 4, False))
+        self.assertTrue(fresh[3].terminal and fresh[3].reach == (-128, 127) and fresh[4].terminal)
+
+
+@unittest.skipUnless(have_llvm() and x86native.machine() is not None, "needs pare-llvm and an x86-64 host")
+class ExecutionPrefilter(unittest.TestCase):
+    """Running both sides on this processor can refuse a candidate early. It can never admit one."""
+
+    def setUp(self):
+        self.isa = X86_64()
+
+    def differ(self, before, after, live=ALL):
+        return self.isa.differ(code(*before), code(*after) if after else [], frozenset(live))
+
+    def test_a_difference_is_found(self):
+        self.assertTrue(self.differ(["addq $1,%rax"], ["addq $2,%rax"]))
+        self.assertTrue(self.differ(["cmpq %rsi,%rdi"], [], {"zf"}))
+        self.assertTrue(self.differ(["movl %eax,%eax"], []))
+        self.assertFalse(self.differ(["cmpq %rsi,%rdi"], [], NO_FLAGS))
+        self.assertFalse(self.differ(["leaq (%rdi,%rdx),%rax", "addq $16,%rax"], ["leaq 16(%rdi,%rdx),%rax"],
+                                     NO_FLAGS))
+
+    def test_loads_read_private_slots_not_where_registers_point(self):
+        """Every register holds a random value. A load through one would fault at once."""
+        for _ in range(20):
+            self.assertTrue(self.differ(["movq (%rdi),%rax", "addq $1,%rax"], ["movq (%rdi),%rax", "addq $2,%rax"]))
+            self.assertFalse(self.differ(["movq 8(%rsp),%rax", "cmpq (%rsi,%rdx,8),%rax", "movq 8(%rsp),%rcx"],
+                                         ["movq 8(%rsp),%rax", "cmpq (%rsi,%rdx,8),%rax", "movq 8(%rsp),%rcx"]))
+
+    def test_what_cannot_be_run_safely_is_not_run(self):
+        self.assertFalse(self.differ(["addq $8,%rsp"], ["addq $16,%rsp"]))        # the stack pointer
+        self.assertFalse(self.differ(["movq %rax,%rsp"], ["movq %rcx,%rsp"]))
+        infos = [self.isa.info(i) for i in code("movq %rax,(%rdi)", "pushq %rax", "callq *%rax", "divq %rcx")]
+        for info in infos:
+            self.assertFalse(x86native.runnable([info]), info.text)
+
+    def test_it_never_refuses_what_both_solvers_prove(self):
+        store = Store(cache=Path(tempfile.mkdtemp()) / "none.json")
+        for record in store.fixed.values():
+            before = [decode_one(bytes.fromhex(h)) for h in record["before"]]
+            after = [decode_one(bytes.fromhex(h)) for h in record["after"]]
+            if record.get("memory"):
+                continue
+            self.assertFalse(self.isa.differ(before, after, frozenset(record["live_out"])), record["asm_before"])
+
+
 # --- plumbing --------------------------------------------------------------------------------
 
 @unittest.skipUnless(have_llvm(), "needs target/release/pare-llvm")
@@ -691,11 +1212,12 @@ class Plumbing(unittest.TestCase):
             before = [decode_one(bytes.fromhex(h)) for h in record["before"]]
             after = [decode_one(bytes.fromhex(h)) for h in record["after"]]
             live = frozenset(record["live_out"])
-            self.assertEqual(isa.cert_key(before, after, live), key)
-            isa.prove(before, after, live)
+            facts = record.get("memory")
+            self.assertEqual(isa.cert_key(before, after, live, facts), key)
+            isa.prove(before, after, live, memory=bool(facts))
             if record["verdict"] == "accepted":
                 self.assertEqual((record["axioms"], record["universal"]), ("none", True))
-                accepted.append((before, after, live))
+                accepted.append((before, after, live, facts) if facts else (before, after, live))
         if accepted and antt.available() and os.getenv("PARE_X86OPT_SKIP_RECHECK") != "1":
             for cert in isa.certify_many(accepted, Path(tempfile.mkdtemp(prefix="pare-x86opt-recheck-"))):
                 self.assertNotIsInstance(cert, Unprovable, cert)

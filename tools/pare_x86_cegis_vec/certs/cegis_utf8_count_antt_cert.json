@@ -1,0 +1,37 @@
+{
+  "module_name": "CegisCert.K75060d5c507b",
+  "kernel_symbol": "cegis_utf8_count",
+  "passed": true,
+  "axioms": "none",
+  "declarations_admitted": 17,
+  "required_features": [
+    "avx2",
+    "popcnt"
+  ],
+  "certified_instructions": {
+    "i0_vpcmpgtb_y1_y0_y6": "c5fd64ce",
+    "i1_vpmovmskb_rdx_y1": "c5fdd7d1",
+    "i2_popcnt_rdx_rdx": "f30fb8d2",
+    "i3_vzeroupper": "c5f877"
+  },
+  "negative_feature_proofs": [
+    "i0_vpcmpgtb_y1_y0_y6_requires_avx2",
+    "i2_popcnt_rdx_rdx_requires_popcnt",
+    "i3_vzeroupper_requires_avx"
+  ],
+  "semantic_proofs": [],
+  "statement_hashes": {
+    "CegisCert.K75060d5c507b.i0_vpcmpgtb_y1_y0_y6_encodes": "57d5e9b82e9830563739c80c458f676d1521f92e3682938617b07181f24ed44e",
+    "CegisCert.K75060d5c507b.i0_vpcmpgtb_y1_y0_y6_decodes": "c56adf10a3cfb507a63535e08f7caea8ca88892b6b2f75c1ad7b4b7c2bb78711",
+    "CegisCert.K75060d5c507b.i1_vpmovmskb_rdx_y1_encodes": "2958f3fc94188fa3cb319dcc30d5b7c3ed829a2443974bcdd04621ff5469265f",
+    "CegisCert.K75060d5c507b.i1_vpmovmskb_rdx_y1_decodes": "1e5ca33c0081df3f5bf6f9dae342b6078b549284ed0a0d6a649b8b04b2698596",
+    "CegisCert.K75060d5c507b.i2_popcnt_rdx_rdx_encodes": "4dd2c6e060eca1c31d465f22565a6e8dfd4786d85b7f1b9da399979540e8459b",
+    "CegisCert.K75060d5c507b.i2_popcnt_rdx_rdx_decodes": "6bdfdf286c386451f0dfd9e03d984a4676a4aaa2c3e9859fd811077b708a93a8",
+    "CegisCert.K75060d5c507b.i3_vzeroupper_encodes": "7764970259f9d4946ddb83c59be6765f38e31377f753f0c8ceaebddf4e9ce313",
+    "CegisCert.K75060d5c507b.i3_vzeroupper_decodes": "9f1b02bdb2edb87090e1c023c6bbf16a005762338efb5f51e0c95253a1745af2",
+    "CegisCert.K75060d5c507b.i0_vpcmpgtb_y1_y0_y6_requires_avx2": "16e285e0041e967b8ad370ca72abe51721538ee6952db950d1e70437ea4552d4",
+    "CegisCert.K75060d5c507b.i2_popcnt_rdx_rdx_requires_popcnt": "42766715644653b33a74501def6cee5bb722a3aa369a07f5d6f274e3a337655d",
+    "CegisCert.K75060d5c507b.i3_vzeroupper_requires_avx": "e76b3e43ed0dc7617ef545bca0d1944a9c53c02da33e7ae477714c265df8ea9a"
+  },
+  "kernel_code_sha256": "fb3a35f9cf07fbdaa58cb2684b8911c2d86627d3382b100cf4b366eb4a62df87"
+}

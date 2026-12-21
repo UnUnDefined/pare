@@ -83,14 +83,55 @@ def initial():
     return ({g: z.BitVec(g, 64) for g in GPRS}, {f: z.Bool("flag_" + f) for f in FLAGS})
 
 
+class Memory:
+    """What memory held before either program ran, read a byte at a time.
+
+    The solvers are given bit vectors and nothing else, so memory is not a function symbol:
+    every byte read from the start state is a constant of its own, and `consistent` says what
+    makes those constants one memory (bytes at equal addresses are equal)."""
+
+    def __init__(self):
+        self.bytes = []       # (address, constant)
+
+    def byte(self, address):
+        for known, value in self.bytes:
+            if known.eq(address):
+                return value
+        value = z.BitVec(f"memory_{len(self.bytes)}", 8)
+        self.bytes.append((address, value))
+        return value
+
+    def consistent(self):
+        return [z.Implies(a == b, x == y)
+                for i, (a, x) in enumerate(self.bytes) for b, y in self.bytes[i + 1:]]
+
+
 class Machine:
-    def __init__(self, start, tag):
+    def __init__(self, start, tag, memory=None):
         self.r = dict(start[0])
         self.f = dict(start[1])
         self.tag = tag
         self.loads = []       # (width, address)
         self.fresh_count = 0
         self.undefined = []   # constants that stand for undefined results
+        # With a `Memory`, a store is modelled and a load reads what was stored. Without one
+        # a load is an opaque value and a store has no semantics here.
+        self.memory = memory
+        self.stores = []      # (address, bytes, value), oldest first
+        self.accesses = []    # (kind, width in bits, address, index of the instruction)
+        self.at = 0
+
+    def byte(self, address):
+        """The byte at an address now: the newest store that covers it, else the start state."""
+        value = self.memory.byte(z.simplify(address))
+        for base, count, stored in self.stores:
+            for k in range(count):
+                value = z.If(address == base + k, z.Extract(8 * k + 7, 8 * k, stored), value)
+        return value
+
+    def load(self, address, width):
+        parts = [self.byte(address + k) for k in range(width // 8)]
+        return z.Concat(*reversed(parts)) if len(parts) > 1 else parts[0]
 
     # --- state access -------------------------------------------------------
     def fresh(self, what, width=None):
@@ -157,8 +198,12 @@ class Machine:
             value = self.reg(ins.op_register(i))
         elif kind == ic.OpKind.MEMORY:
             address = self.address(ins)
-            value = z.BitVec(f"load_{len(self.loads)}_{width}", width)
-            self.loads.append((width, address))
+            if self.memory is not None:
+                value = self.load(address, width)
+                self.accesses.append(("r", width, address, self.at))
+            else:
+                value = z.BitVec(f"load_{len(self.loads)}_{width}", width)
+                self.loads.append((width, address))
         elif kind in IMMEDIATES:
             return bv(ins.immediate(i), width)
         else:
@@ -168,6 +213,13 @@ class Machine:
         return value
 
     def write(self, ins, i, value):
+        if ins.op_kind(i) == ic.OpKind.MEMORY and self.memory is not None:
+            address = self.address(ins)
+            if value.size() not in (8, 16, 32, 64):
+                raise Unmodelled("memory width")
+            self.stores.append((address, value.size() // 8, value))
+            self.accesses.append(("w", value.size(), address, self.at))
+            return
         if ins.op_kind(i) != ic.OpKind.REGISTER:
             raise Unmodelled("memory destination")
         self.set_reg(ins.op_register(i), value)
@@ -397,7 +449,8 @@ class Machine:
         elif name == "IMUL":
             self.imul(ins)
         elif name == "MOV":
-            if ins.op_kind(0) != ic.OpKind.REGISTER or ins.op_register(0) not in REG:
+            stores = ins.op_kind(0) == ic.OpKind.MEMORY and self.memory is not None
+            if not stores and (ins.op_kind(0) != ic.OpKind.REGISTER or ins.op_register(0) not in REG):
                 raise Unmodelled("move destination")
             w = self.width(ins, 0)
             self.write(ins, 0, self.read(ins, 1, w))
@@ -451,35 +504,115 @@ class Machine:
             raise Unmodelled(name)
 
 
-def run(start, instructions, tag):
-    machine = Machine(start, tag)
-    for ins in instructions:
+def run(start, instructions, tag, memory=None):
+    machine = Machine(start, tag, memory)
+    for at, ins in enumerate(instructions):
+        machine.at = at
         machine.step(ins)
     return machine
 
 
-def modelled(ins):
+_START = None
+
+
+def shared_start():
+    """One start state for questions about a single instruction. A machine copies it."""
+    global _START
+    if _START is None:
+        _START = initial()
+    return _START
+
+
+def modelled(ins, memory=False):
     try:
-        run(initial(), [ins], "probe")
+        run(shared_start(), [ins], "probe", Memory() if memory else None)
         return True
     except Unmodelled:
         return False
 
 
-def overwritten(ins):
+def overwritten(ins, among=None):
     """Registers and flags whose value after the instruction cannot depend on their value
     before it. A decoder's "written" is not that: `shl %cl, %rax` writes the flags unless the
-    count is zero, and then they keep what a compare before it left there."""
-    start = initial()
+    count is zero, and then they keep what a compare before it left there.
+
+    `among` limits the question to those locations. Raises `Unmodelled` like `run`."""
+    start = shared_start()
     machine = run(start, [ins], "kill")
     out = set()
     for before, after in ((start[0], machine.r), (start[1], machine.f)):
         for name, old in before.items():
+            if after[name] is old or (among is not None and name not in among):
+                continue        # untouched, or not asked about
             new = z.simplify(after[name])
             other = z.Const("other_" + name, old.sort())
             if not new.eq(old) and z.substitute(new, (old, other)).eq(new):
                 out.add(name)
     return out
+
+
+def same(a, b):
+    """Two addresses that are equal whatever the registers hold, as far as rewriting shows."""
+    return a.eq(b) or z.is_true(z.simplify(a == b))
+
+
+def kept_accesses(p, q):
+    """The second program's accesses as a subsequence of the first's, or None.
+
+    It may make no access the first does not make: every access of `q` is matched, in order,
+    with one of `p` of the same kind and width at an address equal by construction. And an
+    access it leaves out must be one that cannot be told from an earlier access it keeps: at
+    the same address, no wider, and of the same kind, or a load after a store (a page that
+    can be written can be read). Otherwise the two programs could fault differently."""
+    kept, m = [], 0
+    for kind, width, address, _ in q.accesses:
+        while m < len(p.accesses) and not (
+                p.accesses[m][:2] == (kind, width) and same(p.accesses[m][2], address)):
+            m += 1
+        if m == len(p.accesses):
+            return None
+        kept.append(m)
+        m += 1
+    for m, (kind, width, address, _) in enumerate(p.accesses):
+        if m in kept:
+            continue
+        if not any(k < m and p.accesses[k][1] >= width and same(p.accesses[k][2], address)
+                   and (p.accesses[k][0] == kind or (p.accesses[k][0], kind) == ("w", "r"))
+                   for k in kept):
+            return None
+    return kept
+
+
+def apart(first, second):
+    """The byte ranges of two accesses do not meet, on the ring of 64-bit addresses."""
+    (_, w1, a1, _), (_, w2, a2, _) = first, second
+    return z.And(z.UGE(a2 - a1, bv(w1 // 8, 64)), z.UGE(a1 - a2, bv(w2 // 8, 64)))
+
+
+def memory_difference(before, after, live, assume=()):
+    """As `difference`, with memory modelled: a load reads what the program stored, the
+    programs must leave the same memory behind, and `kept_accesses` must hold.
+
+    `assume` lists pairs of instruction indices of `before` whose accesses are taken not to
+    overlap. Those are premises from outside (a private stack frame), not conclusions."""
+    start, memory = initial(), Memory()
+    p, q = run(start, before, "p", memory), run(start, after, "q", memory)
+    if kept_accesses(p, q) is None:
+        return None
+    probe = z.BitVec("probe_address", 64)
+    parts = [p.byte(probe) != q.byte(probe)]
+    for location in sorted(live):
+        if location in p.r:
+            parts.append(p.r[location] != q.r[location])
+        elif location in p.f:
+            parts.append(z.Xor(p.f[location], q.f[location]))
+    parts = [part for part in parts if not z.is_false(z.simplify(part))]
+    if not parts:
+        return z.BoolVal(False)
+    premises = memory.consistent()
+    for i, j in assume:
+        premises += [apart(x, y) for x in p.accesses if x[3] == i for y in p.accesses if x[3] != y[3] and y[3] == j]
+    return z.And(*premises, z.Or(*parts))
 
 
 def difference(before, after, live):

@@ -34,6 +34,17 @@ class Info:
     modelled: bool = False   # the backend has formal semantics for it
     features: frozenset = frozenset()
     padding: bool = False    # alignment filler emitted by the assembler
+    terminal: bool = False   # control never continues with the next instruction
+    reach: tuple = ()        # (lowest, highest) displacement of a branch the assembler may widen
+    # Memory, for rewrites that reason about it. A cell names `size` bytes by how their address
+    # is written: two cells with the same `frame` are the same bytes, overlap or are disjoint by
+    # `disp` and `size` alone; `stack` says the address is the stack pointer plus a constant.
+    accesses: tuple = ()     # (cell or None, reads, writes) for every access, implicit ones too
+    transfer: tuple = ()     # ("load" | "store", register, bytes, exact) for a plain move
+    sp_delta: object = 0     # how far it moves the stack pointer, None if not by a constant
+    takes_frame: bool = False  # it puts an address derived from the stack pointer somewhere
+    modelled_memory: bool = False  # the backend has semantics for it once memory is modelled
+    indirect: bool = False   # a jump whose targets the text does not show
 
 
 @dataclass
@@ -120,6 +131,16 @@ class FormalISA(ABC):
     @abstractmethod
     def cost(self, before: bytes, after: bytes, loop: bool) -> dict:
         """Predicted cycles and micro-ops for both bodies on the tuned microarchitecture."""
+
+    def semantics_id(self) -> bytes:
+        """A digest of everything `prove`, `info` and `cost` depend on besides their arguments.
+        Verdicts are kept on disk under it. Empty means: keep nothing between builds."""
+        return b""
+
+    def differ(self, before, after, live_out) -> bool:
+        """A cheap test that may show the two sequences to differ on `live_out`. True is a
+        refusal. False says nothing: the candidate goes on to `prove`."""
+        return False
 
     def prover_id(self) -> str:
         """Identifies the certifier's proof strategies. A cached refusal holds only for the
