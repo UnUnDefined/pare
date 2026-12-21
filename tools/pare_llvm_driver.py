@@ -8,6 +8,7 @@ from functools import cache
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -203,7 +204,30 @@ def bce_planner():
         if mode == "auto":
             return None
         raise RuntimeError(f"PARE_BCE={mode} requires pare_bce.discover_bce: {exc}") from exc
-    return discover_bce
+    return isolated_bce
+
+
+def isolated_bce(source, *, timeout_ms, allow_version_loop):
+    """Contain native solver faults outside the linker and rustc wrapper.
+
+    Never consume partial stdout. A fresh process must independently re-prove
+    the entire module. A second crash follows the normal strict error path.
+    """
+    cmd = [sys.executable, "-B", ROOT / "tools/pare_bce.py", source,
+           "--timeout-ms", str(timeout_ms)]
+    if not allow_version_loop:
+        cmd.append("--no-version-loop")
+    run = subprocess.run(cmd, capture_output=True)
+    crashed = run.returncode == -signal.SIGSEGV
+    if crashed:
+        print("warning: Pare BCE worker received SIGSEGV, retrying entire module",
+              file=sys.stderr)
+        run = subprocess.run(cmd, capture_output=True)
+    run.check_returncode()
+    result = json.loads(run.stdout)
+    if crashed:
+        result["worker_retry"] = "SIGSEGV"
+    return result
 
 
 def rewrite_bce(ir, source, discover_bce, record, linker):
@@ -215,6 +239,8 @@ def rewrite_bce(ir, source, discover_bce, record, linker):
         version = os.getenv("PARE_BCE_VERSION_LOOP", "1") != "0"
         result = discover_bce(source, timeout_ms=int(os.getenv("PARE_BCE_TIMEOUT_MS", "250")),
                               allow_version_loop=version)
+        if result.get("worker_retry"):
+            record["bce_worker_retry"] = result["worker_retry"]
         sites = result["sites"]
         if result["schema"] != "pare.bce.v1" or not isinstance(sites, list):
             raise ValueError("invalid BCE plan")
@@ -308,6 +334,28 @@ def machine_optimizer():
     from pare_x86opt import driver
 
     return driver
+
+
+def cegis_vec(source, ir, record):
+    from pare_x86_cegis_vec.ir_rewrite import rewrite
+    from pare_x86_cegis_vec.proof import certify
+
+    start = perf_counter_ns()
+    raw = source.read_bytes()
+    translated, sites, kernels, rejected = rewrite(raw.decode())
+    record.update(cegis_vec_input_sha256=digest(raw), cegis_vec_sites=sites,
+                  cegis_vec_rejected=dict(rejected), cegis_vec_sites_count=len(sites),
+                  cegis_vec_scan_ns=perf_counter_ns() - start)
+    if not sites:
+        return source, {}
+    start = perf_counter_ns()
+    record["cegis_vec_kernels"] = [certify(k) for k in kernels.values()]
+    record["cegis_vec_cert_ns"] = perf_counter_ns() - start
+    output = ir.with_suffix(".pare-cv.ll")
+    data = translated.encode()
+    output.write_bytes(data)
+    record["cegis_vec_sha256"] = digest(data)
+    return output, kernels
 
 
 def loopsynth(source, ir, record):
@@ -455,6 +503,10 @@ def replacements(ctx, names, td, original=None):
     records = []
     objects = {}
     leaves = {}
+    vector_leaves = {}
+    cv = os.getenv("PARE_CEGIS_VEC", "0")
+    if cv not in ("0", "1"):
+        raise ValueError("PARE_CEGIS_VEC must be 0 or 1")
     enabled = os.getenv("PARE_LOOPSYNTH", "0")
     if enabled not in ("0", "1"):
         raise ValueError("PARE_LOOPSYNTH must be 0 or 1")
@@ -565,6 +617,15 @@ def replacements(ctx, names, td, original=None):
                     source = inline_vec(ctx, record, ir, source, discover_bce)
                 except Exception as exc:
                     failure(record, "inline_vec", exc, "linker" in ctx)
+            # The new third header input makes a versioned loop ineligible
+            # for LoopSynth's two-input PHI matcher. Retain its limb pass.
+            vectors = {}
+            if cv == "1" and not (explicit or roundtrip):
+                try:
+                    source, vectors = cegis_vec(source, ir, record)
+                except Exception as exc:
+                    failure(record, "cegis_vec", exc, "linker" in ctx)
+                    continue
             specs = {}
             if enabled == "1" and not (explicit or roundtrip):
                 try:
@@ -585,7 +646,10 @@ def replacements(ctx, names, td, original=None):
                     # modules. Repeating the host flags here would erase them.
                     llvm(record, "compile", source, "--verify", "-o", obj,
                          *(["--opt", opt] if opt is not None else []),
-                         *(["--loopsynth-sha256", record["loopsynth_sha256"]] if specs else []))
+                         *(["--loopsynth-sha256", record["loopsynth_sha256"]] if specs else []),
+                         *(["--cegis-vec-sha256", record["loopsynth_sha256" if specs else
+                                                          "cegis_vec_sha256"]] if vectors else []))
+                    vector_leaves.update(vectors)
                     leaves.update(specs)
                     record["object_sha256"] = digest(obj.read_bytes())
                     objects[member] = obj
@@ -607,6 +671,15 @@ def replacements(ctx, names, td, original=None):
                         objects[member] = better
                 except Exception as exc:
                     failure(record, "x86opt", exc, "linker" in ctx)
+        if vector_leaves:
+            from pare_x86_loopsynth.proof import embed
+            leaf_obj = td / "pare_cegis_vec_embedded.o"
+            embed(vector_leaves, leaf_obj)
+            objects[leaf_obj.name] = leaf_obj
+            leaf_digest = digest(leaf_obj.read_bytes())
+            for record in records:
+                if record.get("cegis_vec_sites") and record["member"] in objects:
+                    record["cegis_vec_object_sha256"] = leaf_digest
         if leaves:
             from pare_x86_loopsynth.proof import embed, synth
             leaf_obj = td / "pare_loopsynth_embedded.o"
@@ -632,6 +705,8 @@ def replace_library(ctx, lib):
         # A failed CGU may have planned sites but retains its original object.
         used = {site["cert"] for rec in records if rec["member"] in objects for site in rec["sites"]}
         expected = before.copy()
+        if "pare_cegis_vec_embedded.o" in objects:
+            expected.append("pare_cegis_vec_embedded.o")
         if "pare_loopsynth_embedded.o" in objects:
             expected.append("pare_loopsynth_embedded.o")
         if used:
@@ -662,9 +737,10 @@ def link(ctx, args):
         inputs = {Path(a).name: a for a in paths}
         objects, _ = replacements(ctx, [Path(a).name for a in paths], Path(td),
                                   lambda member: Path(inputs[member]).read_bytes())
-        leaf_obj = objects.pop("pare_loopsynth_embedded.o", None)
-        if leaf_obj:
-            args = [*args, str(leaf_obj)]
+        for name in ("pare_cegis_vec_embedded.o", "pare_loopsynth_embedded.o"):
+            leaf_obj = objects.pop(name, None)
+            if leaf_obj:
+                args = [*args, str(leaf_obj)]
         mapping = {inputs[name]: str(obj) for name, obj in objects.items()}
         subprocess.run([ctx["linker"], *(mapping.get(a, a) for a in args)], check=True)
 
@@ -716,6 +792,11 @@ def run_rustc(rustc, args):
 
 
 def run_compiler(rustc, args, stack):
+    if os.getenv("PARE_AUTO") == "1":
+        os.environ.setdefault("PARE_LOOPSYNTH", "1")
+        os.environ.setdefault("PARE_CEGIS_VEC", "1")
+    if os.getenv("PARE_CEGIS_VEC") == "1" or os.getenv("PARE_AUTO") == "1":
+        os.environ.setdefault("PARE_BCE", "0")
     doctest = args[-1:] == ["-"] and any(a.startswith("@") for a in args)
     if doctest:
         args = [arg for a in args for arg in (Path(a[1:]).read_text().splitlines() if a.startswith("@") else [a])]
@@ -830,7 +911,16 @@ def run_compiler(rustc, args, stack):
                 extra[key] = cert.pop("proof")
                 cert["symbol"] = key[2:]
                 certs[key] = cert
+        vectors = {}
+        if os.getenv("PARE_CEGIS_VEC") == "1":
+            from pare_x86_cegis_vec.proof import linked as linked_vectors
+            for cert in linked_vectors(out):
+                key = cert["cert_key"]
+                vectors[key] = cert.pop("proof")
+                certs[key] = cert
         leaves = archive.audit(out, certs)
+        for key, evidence in vectors.items():
+            leaves[key]["cegis_vec"] = evidence
         for key, evidence in extra.items():
             leaves[key]["loopsynth"] = evidence
         proof = dict(schema="pare.audit.v1", integration="llvm_ir", binary=str(out),
