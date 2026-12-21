@@ -1,0 +1,254 @@
+"""Read-only LLVM-C view of a verified module. Handles never outlive the context."""
+from collections import defaultdict
+from contextlib import contextmanager
+import ctypes as ct
+from functools import cache, cached_property
+from pathlib import Path
+import re
+import subprocess
+
+
+class Reject(Exception):
+    """A failed obligation. Only successful checks may reach the plan writer."""
+
+
+def require(ok, reason):
+    if not ok:
+        raise Reject(reason)
+
+
+# LLVMOpcode from llvm-c/Core.h. All other operations remain opaque.
+OPS = {
+    1: "ret", 70: "br", 71: "br", 8: "add", 10: "sub", 12: "mul", 14: "udiv", 17: "urem",
+    20: "shl", 21: "lshr", 22: "ashr", 23: "and", 24: "or", 25: "xor",
+    27: "load", 28: "store", 29: "gep", 30: "trunc", 31: "zext",
+    32: "sext", 41: "bitcast", 42: "icmp", 44: "phi", 45: "call",
+    46: "select", 53: "extractvalue", 54: "insertvalue",
+}
+PRED = "eq ne ugt uge ult ule sgt sge slt sle".split()
+P, U, S = ct.c_void_p, ct.c_uint, ct.c_char_p
+
+
+@cache
+def library():
+    root = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
+    lib, = (root / "lib").glob("libLLVM.so.23*")
+    llvm = ct.CDLL(str(lib))
+
+    def bind(names, result=P, *args):
+        for name in names.split():
+            fn = getattr(llvm, "LLVM" + name)
+            fn.argtypes, fn.restype = args, result
+            setattr(llvm, name, fn)
+
+    bind("ContextCreate")
+    bind("DisposeMessage DisposeModule ContextDispose", None, P)
+    bind("CreateMemoryBufferWithMemoryRangeCopy", P, S, ct.c_size_t, S)
+    bind("ParseIRInContext", U, P, P, P, P)
+    bind("VerifyModule", U, P, U, P)
+    bind("GetTarget GetDataLayoutStr", S, P)
+    bind("GetNamedFunction", P, P, S)
+    bind("GetValueName2 GetAsString", P, P, P)
+    bind("GetEnumAttributeKindForName", U, S, ct.c_size_t)
+    bind("GetEnumAttributeAtIndex", P, P, U, U)
+    bind("GetFirstParam GetNextParam GetFirstBasicBlock GetNextBasicBlock "
+         "GetFirstInstruction GetNextInstruction BasicBlockAsValue TypeOf "
+         "PrintTypeToString GetGEPSourceElementType GetCalledValue "
+         "IsAConstantInt IsAGlobalVariable IsAFunction GetInitializer", P, P)
+    bind("GetInstructionOpcode GetNumOperands GetNumSuccessors GetICmpPredicate "
+         "GetNumIndices GetNumOperandBundles GetIntrinsicID IsGlobalConstant "
+         "IsConstantString GetLinkage GetVolatile GetOrdering", U, P)
+    bind("GetIndices", ct.POINTER(U), P)
+    bind("ConstIntGetZExtValue", ct.c_uint64, P)
+    bind("GetOperand GetIncomingBlock GetSuccessor", P, P, U)
+    return llvm
+
+
+@contextmanager
+def module(raw):
+    api = library()
+    ctx, mod, err = api.ContextCreate(), P(), P()
+    try:
+        buf = api.CreateMemoryBufferWithMemoryRangeCopy(raw, len(raw), b"input")
+        require(not api.ParseIRInContext(ctx, buf, ct.byref(mod), ct.byref(err)), "invalid_ir")
+        require(not api.VerifyModule(mod, 2, ct.byref(err)), "invalid_ssa")
+        target = api.GetTarget(mod)
+        layout = api.GetDataLayoutStr(mod)
+        require(not target or target == b"x86_64-unknown-linux-gnu", "target")
+        require(not layout or (layout.startswith(b"e-") and
+                not re.search(rb"(?:^|-)p0?:(?!64:64(?:-|$))", layout)), "data_layout")
+        yield mod
+    finally:
+        if err:
+            api.DisposeMessage(err)
+        if mod:
+            api.DisposeModule(mod)
+        api.ContextDispose(ctx)
+
+
+def walk(first, advance):
+    while first:
+        yield first
+        first = advance(first)
+
+
+def name(v):
+    size = ct.c_size_t()
+    ptr = library().GetValueName2(v, ct.byref(size))
+    return ct.string_at(ptr, size.value).decode()
+
+
+class Value:
+    """Use LLVM value identity throughout, including unnamed local slots."""
+    def __init__(self, fn, ref, op="constant", local=None, bb=None):
+        self.fn, self.ref, self.op, self.local, self.bb = fn, ref, op, local, bb
+        self.noalias = False
+
+    @cached_property
+    def ty(self):
+        return self.fn.type_name(library().TypeOf(self.ref))
+
+    @cached_property
+    def num(self):
+        api = library()
+        if api.IsAConstantInt(self.ref) and int(self.ty[1:]) <= 64:
+            return api.ConstIntGetZExtValue(self.ref)
+        return None
+
+    def token(self):
+        if self.num is not None:
+            return f"const:{self.ty}:{self.num}"
+        require(self.local is not None and self.ty != "void", "unbound_value")
+        return self.local
+
+    @cached_property
+    def args(self):
+        a = library()
+        return [self.fn.value(a.GetOperand(self.ref, i))
+                for i in range(a.GetNumOperands(self.ref))]
+
+    @cached_property
+    def incoming(self):
+        return {self.fn.labels[library().GetIncomingBlock(self.ref, i)]: v
+                for i, v in enumerate(self.args)}
+
+    @cached_property
+    def pred(self):
+        return PRED[library().GetICmpPredicate(self.ref) - 32]
+
+    @cached_property
+    def intrinsic(self):
+        a = library()
+        callee = a.GetCalledValue(self.ref)
+        require(a.IsAFunction(callee) and a.GetIntrinsicID(callee)
+                and not a.GetNumOperandBundles(self.ref), "untrusted_call")
+        return name(callee)
+
+    @cached_property
+    def index(self):
+        a = library()
+        require(a.GetNumIndices(self.ref) == 1, "aggregate_index")
+        return a.GetIndices(self.ref)[0]
+
+    def memory_check(self):
+        api = library()
+        require(not api.GetVolatile(self.ref) and not api.GetOrdering(self.ref),
+                "volatile_or_atomic")
+
+    @cached_property
+    def scale(self):
+        ty = self.fn.type_name(library().GetGEPSourceElementType(self.ref))
+        if len(self.args) == 3:
+            require(ty == "[256 x i8]" and self.args[1].num == 0, "array_gep")
+            return 1
+        require(len(self.args) == 2, "gep_indices")
+        scale = {"i8": 1, "i16": 2, "i32": 4, "i64": 8, "[1 x i8]": 1,
+                 "[2 x i8]": 2, "[4 x i8]": 4, "[8 x i8]": 8}.get(ty)
+        require(scale, "gep_type")
+        return scale
+
+    def table(self):
+        a = library()
+        require(a.IsAGlobalVariable(self.ref) and a.IsGlobalConstant(self.ref)
+                and a.GetLinkage(self.ref) in (8, 9), "nonlocal_or_mutable_table")
+        init = a.GetInitializer(self.ref)
+        require(init and a.IsConstantString(init), "table_initializer")
+        size = ct.c_size_t()
+        data = a.GetAsString(init, ct.byref(size))
+        require(size.value == 256, "table_length")
+        return ct.string_at(data, 256)
+
+
+class Function:
+    def __init__(self, mod, symbol):
+        api = library()
+        require(re.fullmatch(r"[-A-Za-z0-9_$._]+", symbol), "symbol")
+        f = api.GetNamedFunction(mod, symbol.encode())
+        require(f and api.GetFirstBasicBlock(f), "missing_function")
+        self.symbol = symbol
+        self.types, self.values, self.labels = {}, {}, {}
+        self.blocks, self.succ, self.pred = {}, {}, defaultdict(list)
+        self.users = defaultdict(list)
+        self.params = []
+        self.slot = 0
+        noalias = api.GetEnumAttributeKindForName(b"noalias", 7)
+        for i, p in enumerate(walk(api.GetFirstParam(f), api.GetNextParam), 1):
+            v = Value(self, p, "param", "%" + self.identifier(p))
+            v.noalias = bool(api.GetEnumAttributeAtIndex(f, i, noalias))
+            self.params.append(v)
+            self.values[p] = v
+        for b in walk(api.GetFirstBasicBlock(f), api.GetNextBasicBlock):
+            label = self.identifier(api.BasicBlockAsValue(b))
+            self.labels[b] = label
+            body = self.blocks[label] = []
+            for r in walk(api.GetFirstInstruction(b), api.GetNextInstruction):
+                code = api.GetInstructionOpcode(r)
+                v = Value(self, r, OPS.get(code, f"opcode_{code}"), bb=label)
+                if v.ty != "void":
+                    v.local = "%" + self.identifier(r)
+                self.values[r] = v
+                body.append(v)
+        self.entry = next(iter(self.blocks))
+        for b, body in self.blocks.items():
+            term = body[-1].ref
+            edges = [self.labels[api.GetSuccessor(term, j)]
+                     for j in range(api.GetNumSuccessors(term))]
+            self.succ[b] = edges
+            for dst in edges:
+                self.pred[dst].append(b)
+            # Visit every operand, even on instructions outside the candidate.
+            for inst in body:
+                for j in range(api.GetNumOperands(inst.ref)):
+                    arg = self.values.get(api.GetOperand(inst.ref, j))
+                    if arg is not None:
+                        self.users[arg].append((inst, j))
+
+    def identifier(self, ref):
+        s = name(ref)
+        if not s:
+            self.slot += 1
+            return str(self.slot - 1)
+        require(not s.isdigit() and re.fullmatch(r"[-A-Za-z0-9_$._]+", s), "local_name")
+        return s
+
+    def value(self, ref):
+        if ref not in self.values:
+            self.values[ref] = Value(self, ref)
+        return self.values[ref]
+
+    def type_name(self, ty):
+        if ty not in self.types:
+            a = library()
+            ptr = a.PrintTypeToString(ty)
+            self.types[ty] = ct.string_at(ptr).decode()
+            a.DisposeMessage(ptr)
+        return self.types[ty]
+
+    def reachable(self, skip=None):
+        live, stack = set(), [self.entry]
+        while stack:
+            b = stack.pop()
+            if b != skip and b not in live:
+                live.add(b)
+                stack.extend(self.succ[b])
+        return live

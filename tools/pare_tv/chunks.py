@@ -1,0 +1,227 @@
+"""Compose an unrolled carry scan and a scalar remainder.
+
+An isolated call for the main group would strand the last carry values.
+Recognize a two-loop region, verify both transitions and the transfer
+PHIs, and return to the shared exit after all complete chunks.
+"""
+import hashlib
+
+import z3 as z
+
+from .bv import Pointer, bv, lift
+from .llvm import require
+
+
+def one(values, reason):
+    require(len(values) == 1, reason)
+    return next(iter(values))
+
+
+def candidate(tv):
+    r = tv.r
+    return (tv.scan and tv.bits == 8 and len(r.stores) >= 4 * tv.stride
+            and r.head == r.latch and not r.early and len(tv.fn.succ[r.normal]) == 2)
+
+
+def prove(tv):
+    fn, main, d = tv.fn, tv.r, tv.stride
+    unroll, extra = divmod(len(main.stores), d)
+    require(not extra and unroll in (4, 8), "chunk_unroll")
+    join = main.normal
+    tailpre = one([b for b in fn.succ[join] if len(fn.succ[b]) == 1], "tail_entry")
+    tail = type(tv)(fn, fn.succ[tailpre][0], tv.cert)
+    tail.proof = tv.proof
+    remainder = tail.r
+    exit_bb = remainder.normal
+    require(remainder.head == remainder.latch and not remainder.early and
+            remainder.pre == tailpre and exit_bb in fn.succ[join] and
+            fn.blocks[exit_bb][0].op != "phi", "tail_exit")
+    dispatch = one(fn.pred[main.pre], "chunk_dispatch")
+    guard = one(fn.pred[dispatch], "chunk_guard")
+    require(set(fn.succ[dispatch]) == {main.pre, tailpre} and
+            set(fn.succ[guard]) == {dispatch, exit_bb} and
+            fn.succ[main.pre] == [main.head] and fn.pred[join] == [main.latch] and
+            set(fn.pred[tailpre]) == {dispatch, join}, "chunk_edges")
+    for b in (guard, dispatch, main.pre, join, tailpre):
+        require(fn.blocks[b][-1].op == "br", "chunk_branch")
+    region = main.blocks | remainder.blocks | {join, tailpre}
+    require(len(region) == 4 and exit_bb not in region and main.pre not in region,
+            "chunk_overlap")
+    for b in region:
+        for v in fn.blocks[b]:
+            require(all(user.bb in region for user, _ in fn.users[v]), "chunk_escape")
+
+    # The split is in chunk units. The division lives above the redirected
+    # edge and is only recognized with the exact constant divisor.
+    def count(bound):
+        test = fn.blocks[bound.latch][-1].args[0]
+        require(test.op == "icmp" and test.pred == "eq" and
+                fn.succ[bound.latch][1] == bound.head, "chunk_latch")
+        return one([x for x in test.args if x.bb not in region], "chunk_bound")
+
+    bulk, rest = count(main), count(remainder)
+    require(bulk.ty == rest.ty == "i64" and bulk.op == rest.op == "and" and
+            bulk.args[0] is rest.args[0] and rest.args[1].num == unroll-1 and
+            bulk.args[1].num in (2**64-unroll, 2**63-unroll), "chunk_partition")
+    total = bulk.args[0]
+    require(total.op == "add", "chunk_count")
+    if d == 1:
+        require(total.args[1].num == 2**64-1, "chunk_offset")
+        n = total.args[0]
+    else:
+        div, inc = total.args
+        require(inc.num == 1 and
+                ((div.op == "lshr" and d == 2 and div.args[1].num == 1) or
+                 (div.op == "udiv" and div.args[1].num == d)), "chunk_divisor")
+        sub = div.args[0]
+        require(sub.op == "add" and sub.args[1].num == 2**64-d, "chunk_offset")
+        n = sub.args[0]
+    require(n.local and n.ty == "i64", "chunk_length")
+    # For N >= d the quotient of (N-d) by d, plus 1, is the quotient
+    # of N by d. Parameterize by the Euclidean quotient and remainder.
+    q, rem = z.BitVecs("chunks rem", 64)
+    length = q + 1 if d == 1 else q*d + rem
+    domain = z.And(z.UGT(q, 0), z.ULE(q, (2**63-1)//d), z.ULT(rem, d))
+    big, small = q & bulk.args[1].num, q & (unroll-1)
+    tv.proof.check(z.Implies(domain, z.And(
+        big + small == q, z.ULE(big, q), z.ULT(small, unroll),
+        big & (unroll-1) == 0, (big != 0) == z.UGE(q, unroll))), "chunk_partition")
+
+    def guard_pred(b, dest, length_expr):
+        cond = fn.blocks[b][-1].args[0]
+        require(cond.op == "icmp" and not cond.pred.startswith("s"), "chunk_guard")
+        env = {n: length_expr}
+
+        def get(x):
+            if x in env:
+                return env[x]
+            if x.num is not None:
+                return bv(x.num, 64)
+            require(x.op in ("add", "icmp"), "chunk_guard_expression")
+            return lift(x, get, tv.check)
+
+        return main.branch(b, dest, get)
+
+    raw_n = z.BitVec("original_length", 64)
+    entry = guard_pred(guard, dispatch, raw_n)
+    if d == 1:
+        prev = one(fn.pred[guard], "chunk_guard")
+        require(fn.blocks[prev][-1].op == "br" and set(fn.succ[prev]) == {guard, exit_bb},
+                "chunk_guard")
+        entry = z.And(guard_pred(prev, guard, raw_n), entry)
+    tv.proof.check(entry == z.UGE(raw_n, max(2, d)), "chunk_guard")
+    tv.proof.check(z.Implies(domain, guard_pred(dispatch, main.pre, length)
+                            == z.UGE(q, unroll)), "chunk_dispatch")
+
+    # Both control blocks are bypassed. Require a pure remainder test and
+    # prove every assume on the incoming edge used by the original loop.
+    tv.env[rest] = small
+    tv.path = domain
+    for b in (join, tailpre):
+        for v in fn.blocks[b][:-1]:
+            if v.op == "phi" and b == tailpre:
+                continue
+            require(v.op == "icmp" or (v.op == "call" and v.intrinsic == "llvm.assume"),
+                    "chunk_bridge")
+            tv.instruction(v)
+        if b == join:
+            tv.check(main.branch(join, tailpre, tv.get) == (small != 0), "tail_guard")
+            tv.path = z.And(domain, small != 0)
+
+    # A peeled initial element must come from a load in the dispatch block.
+    # Ensure it cannot be invalidated before reaching the transformed edge.
+    if d == 1:
+        first = one([s for s in main.initial.values() if s.ty == "i8"], "chunk_seed")
+        require(first.op == "load" and first.bb == dispatch, "chunk_seed")
+        first.memory_check()
+        after = fn.blocks[dispatch][fn.blocks[dispatch].index(first)+1:] + fn.blocks[main.pre]
+        require(all(x.op in ("add", "and", "icmp", "br") for x in after), "seed_clobber")
+        dst = first.args[0]
+        current = one({x.args[0] for x in main.code if x.op == "gep"
+                       and x.args[0].bb not in region}, "chunk_base")
+        require(current.op == "gep" and current.scale == 1 and current.args[0] is dst
+                and current.args[-1].num == 1, "chunk_base")
+    else:
+        dst = one([s for s in main.initial.values() if s.ty == "ptr"], "chunk_base")
+        current = dst
+    require(dst.local and dst.ty == "ptr", "chunk_pointer")
+
+    def segment(part, factor, bound, prefix, previous):
+        r = part.r
+        require(len(r.loads) == len(r.stores) == factor*d and
+                all(v.ty == "i8" for v in r.loads) and
+                all(v.args[0].ty == "i8" for v in r.stores), "chunk_footprint")
+        # The local counter is reset in the tail. The data cursor and
+        # per-lane accumulators are transferred from the main latch.
+        j = z.BitVec("chunk_index" if previous is None else "tail_index", 64)
+        k = prefix + j
+        part.env[bulk], part.env[rest] = big, small
+        part.path = z.And(z.UGE(bound, factor), z.ULE(j, bound-factor),
+                          j & (factor-1) == 0, bound & (factor-1) == 0)
+        expected, lanes, transferred = {}, {}, {}
+        for phi, init in r.initial.items():
+            if init.num == 0 and phi.ty == "i64":
+                part.env[phi], expected[phi] = j, j + factor
+                if d == 1:
+                    transferred[r.update[phi]] = "cursor"
+                continue
+            if previous is not None:
+                require(init.op == "phi" and init.bb == tailpre, "chunk_transfer")
+                role = previous.get(init.incoming[join])
+            elif phi.ty == "ptr":
+                require(init is current, "chunk_cursor")
+                role = "cursor"
+            else:
+                require(init is first if d == 1 else init.num == 0, "chunk_seed")
+                role = None
+            if role == "cursor":
+                if d == 1:
+                    require(phi.ty == "i64", "chunk_index")
+                    part.env[phi], expected[phi] = k, k + factor
+                else:
+                    require(phi.ty == "ptr", "chunk_cursor")
+                    part.env[phi] = Pointer(current, k*d)
+                    expected[phi] = Pointer(current, (k+factor)*d)
+                transferred[r.update[phi]] = role
+            else:
+                last = [v.args[0] for v in r.stores[-d:]]
+                require(phi.ty == "i8" and r.update[phi] in last, "chunk_carry")
+                lane = last.index(r.update[phi])
+                require(previous is None or role == lane, "chunk_transfer")
+                transferred[r.update[phi]] = lane
+                lanes[lane] = part.env[phi] = z.BitVec(f"carry{factor}_{lane}", 8)
+        require(len(lanes) == d, "chunk_carry")
+        for v in r.code:
+            part.instruction(v)
+        for phi, want in expected.items():
+            actual = part.get(r.update[phi])
+            if isinstance(want, Pointer):
+                require(actual.root is current, "chunk_cursor")
+                actual, want = actual.offset, want.offset
+            part.check(actual == want, "chunk_step")
+        part.check(r.branch(r.latch, r.head, part.get) == z.ULT(j + factor, bound),
+                   "chunk_latch")
+        for i, ((p, x, done), (out, y, _)) in enumerate(zip(part.reads, part.writes)):
+            require(p.root is out.root is current and done <= i, "chunk_memory")
+            offset = k*d+i
+            part.check(z.And(p.offset == offset, out.offset == offset), "chunk_address")
+            carry = lanes[i] if i < d else part.writes[i-d][1]
+            part.check(y == x + carry, "chunk_value")
+        return transferred
+
+    # A complete group fits in q, hence every byte through its last lane
+    # fits in the rounded slice, including the peeled byte for d=1.
+    last = z.BitVec("last_chunk", 64)
+    # Prove strict monotonicity by one-step induction and the endpoint
+    # bound separately. This avoids a large multiplier comparison for d=3.
+    peeled = int(d == 1)
+    tv.proof.check(z.Implies(z.ULT(last, (2**63-1)//d),
+                             z.ULT(last*d + peeled, (last+1)*d + peeled)), "chunk_step_bounds")
+    tv.proof.check(z.Implies(domain, z.ULT(q*d + peeled - 1, length)), "chunk_bounds")
+    state = segment(tv, unroll, big, bv(0), None)
+    segment(tail, 1, small, big, state)
+    digest = hashlib.sha256((main.digest(tv.cert) + remainder.digest(tv.cert)).encode()).hexdigest()
+    tv.site.update(exit=exit_bb, args=[dst.token(), n.token()], incoming={}, chunks=d,
+                   tv_proof=tv.proof.prove(digest, unroll))
+    main.blocks.update(region)
+    return tv.site
