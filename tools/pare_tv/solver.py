@@ -24,9 +24,13 @@ class UnsupportedOp(Exception):
     """The complete obligation cannot be represented by this translator."""
 
 
+VERIFY = ("auto", "verify", "both_on_unsat")
+MODES = (*VERIFY, "portfolio", "z3", "bitwuzla", "both")
+
+
 def mode():
     name = os.getenv("PARE_TV_SOLVER", "auto")
-    require(name in ("auto", "portfolio", "z3", "bitwuzla", "both"), "unsupported_solver")
+    require(name in MODES, "unsupported_solver")
     return name
 
 
@@ -115,8 +119,15 @@ class Result:
 
 
 def _z3(expr, checks, limit):
-    solver = z.SolverFor("QF_BV")
-    solver.add(z.simplify(expr))
+    # Keep unrelated lane and path obligations out of the same SAT
+    # instance. Let Z3 itself split the simplified counterexample, with
+    # one timeout for all subgoals and model conversion on a SAT result.
+    query = z.simplify(expr)
+    if z.is_or(query) and query.num_args() > 1:
+        solver = z.Then("split-clause", "qfbv").solver()
+    else:
+        solver = z.SolverFor("QF_BV")
+    solver.add(query)
     solver.set(timeout=limit)
     start = time.perf_counter()
     verdict = solver.check()
@@ -129,38 +140,17 @@ def _z3(expr, checks, limit):
     return Result(verdict, ms)
 
 
-def _disjuncts(expr, limit):
-    """Keep the original BV structure of nontrivial disjuncts for bit-blasting.
-
-    Large repeated path guards are expensive, but simplifying the entire
-    formula also expands unsigned bounds into extracts. Remove only duplicates
-    and disjuncts that simplify to false. Check the resulting disjunction
-    against the original with rewriting alone, before using it for a proof.
-    """
-    if not z.is_or(expr) or expr.num_args() < 2:
-        return [expr]
-    parts = list(dict.fromkeys(expr.children()))
-    live = []
-    for c in parts:
-        if z.is_false(z.simplify(c)):
-            guard = z.Repeat(z.Tactic("simplify", ctx=expr.ctx)).solver()
-            guard.set(timeout=min(limit, 50))
-            guard.add(c)
-            verdict = guard.check()
-            require(verdict != z.sat, "solver_disagreement")
-            if verdict == z.unsat:
-                continue
-        live.append(c)
-    return live or [expr]
-
-
 def _bitwuzla(expr, checks, limit):
     if bw is None:
         raise UnsupportedOp()
     tm = bw.TermManager()
-    # Translate before pruning, including dead branches and all model queries.
+    # Translate the complete query, including dead branches and all model queries.
     terms = translate(tm, expr)
-    parts = _disjuncts(expr, limit)
+    # Neither pruning by Z3 nor querying a second solver belongs on the
+    # rejection path. Bitwuzla must refute every distinct disjunct itself.
+    parts = list(dict.fromkeys(expr.children())) if z.is_or(expr) else [expr]
+    if not parts:
+        parts = [expr]
     options = bw.Options()
     options.set(bw.Option.PRODUCE_MODELS, True)
     if not _WSL:
@@ -191,35 +181,38 @@ def _bitwuzla(expr, checks, limit):
 
 def solve(name, expr, checks, limit):
     """Only a definitive UNSAT from every required backend can certify a site."""
-    reference = _z3(expr, checks, limit) if name == "both" else None
+    require(name in MODES, "unsupported_solver")
+    require(limit > 0, "solver_budget")
     if name == "z3":
         result, used = _z3(expr, checks, limit), "z3"
     else:
-        # In portfolio/auto mode, cap Bitwuzla's first slice so hard 64-bit
-        # overflow formulas still leave budget for Z3 within the total limit.
-        bw_limit = min(limit // 2, 200) if name in ("auto", "portfolio") and limit >= 100 else limit
+        # Only the explicit legacy portfolio permits a single-solver fallback.
+        budget = min(limit // 2, 200) if name == "portfolio" and limit >= 100 else limit
         try:
-            result, used = _bitwuzla(expr, checks, bw_limit), "bitwuzla"
+            result = _bitwuzla(expr, checks, budget)
         except UnsupportedOp as exc:
-            if name not in ("auto", "portfolio"):
+            if name != "portfolio":
                 raise Reject("unsupported_solver_op") from exc
-            result, used = _z3(expr, checks, limit), "z3"
+            result = Result(z.unknown, 0)
         except bw.BitwuzlaException as exc:
             raise Reject("solver_unknown_or_timeout") from exc
-
-        if used == "bitwuzla" and name in ("auto", "portfolio") and result.verdict == z.unknown:
-            remaining = int(limit - result.ms)
-            require(remaining > 0, "solver_unknown_or_timeout")
-            result, used = _z3(expr, checks, remaining), "z3"
-            limit = remaining
-
-    if reference is not None:
-        require(reference.verdict in (z.sat, z.unsat) and result.verdict in (z.sat, z.unsat),
-                "solver_unknown_or_timeout")
-        require(reference.verdict == result.verdict, "solver_disagreement")
-        require(reference.ms <= limit and result.ms <= limit, "solver_unknown_or_timeout")
-        require(result.verdict == z.unsat, reference.reason)
-        return "both", reference.ms + result.ms
+        used = "bitwuzla"
+        if name == "portfolio" and result.verdict == z.unknown:
+            limit = int(limit - result.ms)
+            require(limit > 0, "solver_unknown_or_timeout")
+            result, used = _z3(expr, checks, limit), "z3"
+        elif name == "both" or name in VERIFY and result.verdict == z.unsat:
+            # "both" diagnoses disagreements on SAT too and retains its
+            # per-backend budget. Default verification shares one budget.
+            remaining = limit if name == "both" else int(limit - result.ms)
+            require(remaining > 0 and result.ms <= limit, "solver_unknown_or_timeout")
+            reference = _z3(expr, checks, remaining)
+            require(reference.verdict in (z.sat, z.unsat) and result.verdict in (z.sat, z.unsat),
+                    "solver_unknown_or_timeout")
+            require(reference.verdict == result.verdict, "solver_disagreement")
+            require(reference.ms <= remaining, "solver_unknown_or_timeout")
+            require(result.verdict == z.unsat, reference.reason)
+            return ("both" if name == "both" else "bitwuzla+z3"), reference.ms + result.ms
 
     if result.verdict == z.sat:
         raise Reject(result.reason)

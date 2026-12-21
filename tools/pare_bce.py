@@ -869,10 +869,29 @@ class Induction:
                     else:
                         yield atoms + [cmp("ule", last, binary("udiv", room, stride))]
 
-    def version(self, checks):
+    def version(self, checks, strict_profitability=True):
         require(not self.m.layout.address_taken, "address_taken")
         cloneable(self.m.fn, self.loop)
         require(not small_trip(self.m, self.loop, self.ivs), "short_loop")
+        if strict_profitability:
+            fn, loop = self.m.fn, self.loop
+            body = [v for b in loop.blocks for v in fn.blocks[b]]
+            require(all(v.op != "call" or intrinsic(v) for v in body), "loop_call")
+            large = len(loop.blocks) > 6 or len(body) > 48
+            # Tiny cursor loops can still be poor clones. A switch or
+            # direct load-and-exit with a repeated write to a fixed address
+            # remains scalar. Leave ordinary indexed stores alone.
+            state = any(v.op == "store" and v.args[1].bb not in loop.blocks for v in body)
+            if state:
+                for b in loop.blocks:
+                    if b in self.checks or not any(d not in loop.blocks for d in fn.succ[b]):
+                        continue
+                    term = fn.blocks[b][-1]
+                    cond = term.args[0]
+                    dispatch = term.op == "switch" or (
+                        cond.op == "icmp" and any(x.op == "load" and x.bb in loop.blocks
+                                                  for x in cond.args))
+                    require(not dispatch, "version_state_machine")
         accepted, atoms, site = [], [], None
         for check in checks:
             if check["panic_kind"] not in PANICS[:4]:
@@ -898,10 +917,48 @@ class Induction:
                                 "unsupported_solver_op"):
                     raise
         require(site, "no_version_guard")
+        if strict_profitability and large:
+            require(len(accepted) >= 3, "version_size")
         return site
 
 
-def analyze(fn, layout, timeout, version, budget):
+def newly_nounwind(fn, sites):
+    """Traverse the CFG after unconditional eliminations only.
+
+    A version's fallback can still unwind. A shared panic block may also
+    have unchecked incoming edges. Neither is evidence of panic freedom.
+    """
+    a = api()
+    attr = a.GetEnumAttributeKindForName(b"nounwind", 8)
+    keep = {s["block"]: s["keep_block"] for s in sites if s["kind"] == "eliminate"}
+    if not keep or not attr or a.GetEnumAttributeAtIndex(fn.ref, -1, attr):
+        return False
+    seen, stack = set(), [fn.entry]
+    while stack:
+        b = stack.pop()
+        if b in seen:
+            continue
+        seen.add(b)
+        # Exclude invoke, resume, callbr and all EH terminators.
+        if fn.blocks[b][-1].op not in ("br", "switch", "ret", UNREACHABLE):
+            return False
+        for v in fn.blocks[b]:
+            if v.op != "call":
+                continue
+            callee = a.GetCalledValue(v.ref)
+            direct = a.IsAFunction(callee)
+            if direct:
+                name = llvm.name(callee)
+                if "panic" in name or any(kind in name for kind in PANICS):
+                    return False
+            if not (a.GetCallSiteEnumAttribute(v.ref, -1, attr)
+                    or direct and a.GetEnumAttributeAtIndex(callee, -1, attr)):
+                return False
+        stack.extend([keep[b]] if b in keep else fn.succ[b])
+    return True
+
+
+def analyze(fn, layout, timeout, version, budget, strict_profitability=True):
     cfg = CFG(fn)
     targets = panic_blocks(fn)
     pending, reasons, sites = {}, {}, []
@@ -932,6 +989,7 @@ def analyze(fn, layout, timeout, version, budget):
 
     eliminated = {s["block"] for s in sites}
     claimed = set()
+    versions = 0
     if pending and len(sites) < budget:
         for loop in cfg.loops():
             blocks = [b for b in loop.blocks if b in pending]
@@ -964,7 +1022,9 @@ def analyze(fn, layout, timeout, version, budget):
                 if (version and remaining and len(sites) < budget
                         and loop.pre not in eliminated
                         and not claimed.intersection([loop.pre, *loop.blocks])):
-                    site = engine.version(remaining)
+                    require(not strict_profitability or versions < 4, "version_budget")
+                    site = engine.version(remaining, strict_profitability)
+                    versions += 1
                     sites.append(site)
                     claimed.update([loop.pre, *loop.blocks])
                     for check in site["eliminations"]:
@@ -979,10 +1039,11 @@ def analyze(fn, layout, timeout, version, budget):
     return count, sites, [dict(function=fn.symbol, block=b, reason=r) for b, r in reasons.items()]
 
 
-def discover_bce_bytes(raw: bytes, *, timeout_ms=250, allow_version_loop=True, max_sites=None):
+def discover_bce_bytes(raw: bytes, *, timeout_ms=250, allow_version_loop=True,
+                       strict_profitability=True, max_sites=None):
     """Return a module-bound JSON plan. A timeout or unsupported input proves nothing."""
     start = time.perf_counter()
-    sites, diagnostics, total = [], [], 0
+    sites, diagnostics, total, nounwind = [], [], 0, []
     limit = sys.maxsize if max_sites is None else max(0, max_sites)
     try:
         require(timeout_ms > 0, "solver_budget")
@@ -993,28 +1054,33 @@ def discover_bce_bytes(raw: bytes, *, timeout_ms=250, allow_version_loop=True, m
                 if len(sites) >= limit:
                     break
                 try:
-                    count, found, rejected = analyze(llvm.Function(mod, symbol), layout,
-                                                     timeout_ms, allow_version_loop, limit - len(sites))
+                    fn = llvm.Function(mod, symbol)
+                    count, found, rejected = analyze(fn, layout, timeout_ms, allow_version_loop,
+                                                     limit - len(sites), strict_profitability)
+                    if newly_nounwind(fn, found):
+                        nounwind.append(symbol)
                     sites.extend(found)
                     diagnostics.extend(rejected)
                     total += count
                 except ERRORS as exc:
                     diagnostics.append(dict(function=symbol, reason=str(exc)))
     except ERRORS as exc:
-        sites, diagnostics, total = [], [dict(reason=str(exc))], 0
+        sites, diagnostics, total, nounwind = [], [dict(reason=str(exc))], 0, []
     direct = sum(s["kind"] == "eliminate" for s in sites)
     versioned = sum(len(s.get("eliminations", [])) for s in sites)
     stats = dict(total_checks=total, eliminated=direct, versioned_loops=len(sites)-direct,
                  versioned_checks=versioned, rejected=total-direct-versioned,
+                 newly_nounwind_functions=len(nounwind), nounwind_functions=nounwind,
                  ms=round(1000 * (time.perf_counter() - start), 3))
     return dict(schema="pare.bce.v1", input_sha256=hashlib.sha256(raw).hexdigest(),
                 sites=sites, diagnostics=diagnostics, stats=stats)
 
 
-def discover_bce(ir_path_or_bytes, *, timeout_ms=250, allow_version_loop=True, max_sites=None):
+def discover_bce(ir_path_or_bytes, *, timeout_ms=250, allow_version_loop=True,
+                 strict_profitability=True, max_sites=None):
     raw = ir_path_or_bytes if isinstance(ir_path_or_bytes, bytes) else Path(ir_path_or_bytes).read_bytes()
     return discover_bce_bytes(raw, timeout_ms=timeout_ms, allow_version_loop=allow_version_loop,
-                              max_sites=max_sites)
+                              strict_profitability=strict_profitability, max_sites=max_sites)
 
 
 def main():
@@ -1022,12 +1088,15 @@ def main():
     parser.add_argument("ir", type=Path)
     parser.add_argument("-o", "--output", type=Path)
     parser.add_argument("--no-version-loop", action="store_true")
+    parser.add_argument("--no-strict-profitability", action="store_true",
+                        help="try every structurally legal loop version (for experiments)")
     parser.add_argument("--stats", action="store_true")
     parser.add_argument("--timeout-ms", type=int, default=250)
     parser.add_argument("--max-sites", type=int)
     args = parser.parse_args()
     plan = discover_bce(args.ir, timeout_ms=args.timeout_ms,
-                        allow_version_loop=not args.no_version_loop, max_sites=args.max_sites)
+                        allow_version_loop=not args.no_version_loop,
+                        strict_profitability=not args.no_strict_profitability, max_sites=args.max_sites)
     data = json.dumps(plan, indent=2) + "\n"
     if args.output:
         args.output.write_text(data)

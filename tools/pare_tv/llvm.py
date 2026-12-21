@@ -57,6 +57,11 @@ def library():
     bind("GetValueName2 GetAsString", P, P, P)
     bind("GetEnumAttributeKindForName", U, S, ct.c_size_t)
     bind("GetEnumAttributeAtIndex", P, P, U, U)
+    bind("GetEnumAttributeValue", ct.c_uint64, P)
+    bind("GetOperandBundleAtIndex GetOperandBundleArgAtIndex", P, P, U)
+    bind("GetOperandBundleTag", P, P, ct.POINTER(ct.c_size_t))
+    bind("GetNumOperandBundleArgs", U, P)
+    bind("DisposeOperandBundle", None, P)
     bind("GetFirstParam GetNextParam GetFirstBasicBlock GetNextBasicBlock "
          "GetFirstInstruction GetNextInstruction GetFirstDbgRecord BasicBlockAsValue TypeOf "
          "PrintTypeToString GetGEPSourceElementType GetCalledValue "
@@ -75,12 +80,16 @@ def library():
     bind("GetIndices", ct.POINTER(U), P)
     bind("ConstIntGetZExtValue", ct.c_uint64, P)
     bind("GetOperand GetIncomingBlock GetSuccessor GetSwitchCaseValue GetAggregateElement", P, P, U)
+    _verify_opcodes(llvm)
     return llvm
 
 
-@contextmanager
 def module(raw):
-    api = library()
+    return _module(library(), raw)
+
+
+@contextmanager
+def _module(api, raw):
     ctx, mod, err = api.ContextCreate(), P(), P()
     try:
         buf = api.CreateMemoryBufferWithMemoryRangeCopy(raw, len(raw), b"input")
@@ -106,6 +115,78 @@ def walk(first, advance):
         first = advance(first)
 
 
+# Independent of both lookup tables. Exercise LLVM 23's two branch
+# instructions separately and compare by position, including their numbers.
+_PROBE_PREDS = "eq ne ugt uge ult ule sgt sge slt sle".split()
+_PROBE = b"""
+define i32 @probe(ptr %p, i32 %x, float %f, <2 x i32> %v) {
+entry:
+  %a = add i32 %x, 1
+  %b = sub i32 %x, 1
+  %c = mul i32 %x, 3
+  %d = udiv i32 %x, 3
+  %e = urem i32 %x, 3
+  %g = shl i32 %x, 2
+  %h = lshr i32 %x, 2
+  %i = ashr i32 %x, 2
+  %j = and i32 %x, 3
+  %k = or i32 %x, 3
+  %l = xor i32 %x, 3
+  %m = load i32, ptr %p
+  store i32 %x, ptr %p
+  %q = getelementptr i32, ptr %p, i32 1
+  %r = trunc i32 %x to i8
+  %s = zext i8 %r to i32
+  %t = sext i8 %r to i32
+  %u = ptrtoint ptr %p to i64
+  %w = bitcast float %f to i32
+  %fa = fadd float %f, %f
+  %fs = fsub float %f, %f
+  %fm = fmul float %f, %f
+  %fd = fdiv float %f, %f
+  %fc = fcmp oeq float %f, %f
+  %vec = insertelement <2 x i32> %v, i32 %x, i32 0
+  %elt = extractelement <2 x i32> %v, i32 0
+  %shuf = shufflevector <2 x i32> %v, <2 x i32> %v, <2 x i32> zeroinitializer
+  %pair = insertvalue { i32, i32 } poison, i32 %x, 0
+  %field = extractvalue { i32, i32 } %pair, 0
+  %val = call i32 @probe(ptr %p, i32 %x, float %f, <2 x i32> %v)
+  %sel = select i1 %fc, i32 %x, i32 %val
+""" + b"".join(f"  %{p} = icmp {p} i32 %x, 0\n".encode() for p in _PROBE_PREDS) + b"""
+  br i1 %eq, label %left, label %right
+left:
+  br label %end
+right:
+  switch i32 %x, label %end [ ]
+end:
+  %out = phi i32 [ %x, %left ], [ %sel, %right ]
+  ret i32 %out
+}
+"""
+
+
+def _verify_opcodes(api=None):
+    """Run once via cached library(), or explicitly to retest the tables."""
+    api = api or library()
+    expected = ("add sub mul udiv urem shl lshr ashr and or xor load store gep trunc zext sext "
+                "ptrtoint bitcast fadd fsub fmul fdiv fcmp insertelement extractelement "
+                "shufflevector insertvalue extractvalue call select").split()
+    expected += ["icmp"] * len(_PROBE_PREDS) + ["br", "br", "switch", "phi", "ret"]
+    with _module(api, _PROBE) as mod:
+        fn = api.GetNamedFunction(mod, b"probe")
+        codes, preds = [], []
+        for bb in walk(api.GetFirstBasicBlock(fn), api.GetNextBasicBlock):
+            for inst in walk(api.GetFirstInstruction(bb), api.GetNextInstruction):
+                codes.append(api.GetInstructionOpcode(inst))
+                if expected[len(codes)-1] == "icmp":
+                    preds.append(api.GetICmpPredicate(inst))
+        if (len(codes) != len(expected) or codes[-5:-3] != [71, 70]
+                or dict(zip(codes, expected)) != OPS or [OPS.get(c) for c in codes] != expected):
+            raise RuntimeError(f"LLVM 23 opcode self-test failed: {list(zip(codes, expected))}")
+        if PRED != _PROBE_PREDS or preds != list(range(32, 42)):
+            raise RuntimeError(f"LLVM 23 predicate self-test failed: {preds}, {PRED}")
+
+
 def name(v):
     size = ct.c_size_t()
     ptr = library().GetValueName2(v, ct.byref(size))
@@ -126,6 +207,7 @@ class Value:
     def __init__(self, fn, ref, op="constant", local=None, bb=None):
         self.fn, self.ref, self.op, self.local, self.bb = fn, ref, op, local, bb
         self.noalias = False
+        self.dereferenceable = 0
 
     @cached_property
     def has_debug_records(self):
@@ -234,6 +316,32 @@ class Value:
         return PRED[library().GetICmpPredicate(self.ref) - 32]
 
     @cached_property
+    def dereferenceable_bundles(self):
+        """Exact pointer and byte-count operands of genuine llvm.assume calls."""
+        api = library()
+        if self.op != "call" or not api.GetNumOperandBundles(self.ref):
+            return ()
+        callee = api.GetCalledValue(self.ref)
+        if not (api.IsAFunction(callee) and api.GetIntrinsicID(callee)
+                and name(callee) == "llvm.assume"):
+            return ()
+        pairs = []
+        for i in range(api.GetNumOperandBundles(self.ref)):
+            bundle = api.GetOperandBundleAtIndex(self.ref, i)
+            try:
+                size = ct.c_size_t()
+                tag = api.GetOperandBundleTag(bundle, ct.byref(size))
+                if (ct.string_at(tag, size.value) == b"dereferenceable"
+                        and api.GetNumOperandBundleArgs(bundle) == 2):
+                    ptr, count = (self.fn.value(api.GetOperandBundleArgAtIndex(bundle, j))
+                                  for j in range(2))
+                    if ptr.ty == "ptr" and count.ty == "i64":
+                        pairs.append((ptr, count))
+            finally:
+                api.DisposeOperandBundle(bundle)
+        return tuple(pairs)
+
+    @cached_property
     def intrinsic(self):
         a = library()
         callee = a.GetCalledValue(self.ref)
@@ -300,9 +408,13 @@ class Function:
         self.params = []
         self.slot = 0
         noalias = api.GetEnumAttributeKindForName(b"noalias", 7)
+        deref = api.GetEnumAttributeKindForName(b"dereferenceable", 15)
         for i, p in enumerate(walk(api.GetFirstParam(f), api.GetNextParam), 1):
             v = Value(self, p, "param", "%" + self.identifier(p))
             v.noalias = bool(api.GetEnumAttributeAtIndex(f, i, noalias))
+            attr = api.GetEnumAttributeAtIndex(f, i, deref)
+            if attr:
+                v.dereferenceable = api.GetEnumAttributeValue(attr)
             self.params.append(v)
             self.values[p] = v
         for b in walk(api.GetFirstBasicBlock(f), api.GetNextBasicBlock):
