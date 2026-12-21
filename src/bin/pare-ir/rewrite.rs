@@ -100,14 +100,14 @@ impl<'a> Loop<'a> {
 
     // Compare either the increment in the latch or the current IV at
     // the top of a guarded loop. Keep the direction of unsigned predicates.
-    fn bound(&self, elem_bytes: i64) -> Option<Bound<'a>> {
+    fn bound(&self, elem_bytes: i64, first_word: bool) -> Option<Bound<'a>> {
         self.trip_tests().find_map(|t| {
             let (iv, limit) = (t.iv, t.limit);
             if t.step <= 0 {
                 return None;
             }
             let count = match iv.ty.name {
-                "i64" if zero(iv.b) => Some(limit),
+                "i64" if zero(iv.b) || (first_word && iv.b == "1") => Some(limit),
                 "ptr" => match self.outside(limit) {
                     Some(gep) if gep.op == "getelementptr" => {
                         if gep.a != iv.b
@@ -132,6 +132,16 @@ impl<'a> Loop<'a> {
                 } else {
                     1
                 };
+            if first_word
+                && (iv.b != "1"
+                    || !t.equal
+                    || step == 0
+                    || !limit
+                        .parse::<i64>()
+                        .is_ok_and(|n| n > 1 && (n - 1) % step == 0))
+            {
+                return None;
+            }
             // An ordered test alone cannot rule out an incomplete
             // unrolled iteration. Require a rounded-down limit.
             if !t.equal
@@ -178,6 +188,14 @@ impl<'a> Loop<'a> {
         Some(b)
     }
 
+    pub(super) fn search_path(&self) -> Option<Vec<usize>> {
+        if !(2..=6).contains(&self.body.len()) {
+            return None;
+        }
+        let guards = self.early_path(self.bound(1, false)?, false)?;
+        (guards.len() + 1 == self.exits.len()).then_some(guards)
+    }
+
     // Follow success edges in execution order. In particular, a checked
     // store for lane k must precede the branch testing lane k + 1.
     fn early_path(&self, bound: Bound, checked: bool) -> Option<Vec<usize>> {
@@ -214,7 +232,8 @@ impl<'a> Loop<'a> {
         }
         if b != self.body[0]
             || path.len() != self.body.len()
-            || guards.len() != if checked { writes } else { 1 }
+            || (checked && guards.len() != writes)
+            || (!checked && !(1..=4).contains(&guards.len()))
             || (checked && (!matches!(writes, 1 | 2 | 4) || self.ops("load").count() != writes * 2))
         {
             return None;
@@ -230,20 +249,24 @@ impl<'a> Loop<'a> {
         early: usize,
         bound: Bound,
         guards: &[usize],
+        checked: bool,
         result: &mut Option<Phi<'a>>,
         live: &mut Vec<String>,
     ) -> bool {
+        // A chain compares several keys at one position. Checked maps
+        // instead guard consecutive elements of an unrolled iteration.
+        let step = if checked { guards.len() } else { 1 };
         let position = |v: &'a str, offset: usize| {
             let a = self.linear(v, 0)?;
             let p = self.op(a.iv, "phi")?;
-            if !a.offset.is_empty() || a.delta != offset as i64 || a.step != guards.len() as i64 {
+            if !a.offset.is_empty() || a.delta != offset as i64 || a.step != step as i64 {
                 return None;
             }
             match p.ty.name {
                 "i64" if zero(p.b) && a.base == p.id && self.def(v)?.ty.name == "i64" => {
                     Some("i64")
                 }
-                "ptr" if guards.len() == 1 && p.id == v && self.ops("load").any(|i| i.a == v) => {
+                "ptr" if step == 1 && p.id == v && self.ops("load").any(|i| i.a == v) => {
                     Some("ptr")
                 }
                 _ => None,
@@ -306,7 +329,7 @@ impl<'a> Loop<'a> {
                             return false;
                         }
                         if self.defs.contains_key(v) {
-                            if position(v, k) != Some(typed(phi).0.name) {
+                            if position(v, if checked { k } else { 0 }) != Some(typed(phi).0.name) {
                                 return false;
                             }
                             count += 1;
@@ -323,7 +346,7 @@ impl<'a> Loop<'a> {
                 if used.peek().is_none() {
                     continue;
                 }
-                if b != early || guards.len() != 1 || bb.pred.iter().any(|&p| p != guards[0]) {
+                if b != early || step != 1 || bb.pred.iter().any(|p| !guards.contains(p)) {
                     return false;
                 }
                 for v in used {
@@ -351,6 +374,7 @@ impl<'a> Loop<'a> {
         let search = cert.starts_with("bytes:find_first");
         let checked = cert.starts_with("checked:add_") || cert.starts_with("checked:sub_");
         let prefix = cert.starts_with("scan:");
+        let seeded = cert == "scan:prefix_sum_u32_seeded";
         let sum = cert.starts_with("reduce:sum_");
         let reduction = sum
             || cert.starts_with("bitset:")
@@ -358,7 +382,7 @@ impl<'a> Loop<'a> {
             || matches!(cert, "bytes:count_byte" | "bytes:hamming_u8");
         let map = cert.starts_with("fp:fma_");
         let elem_bytes = hit.bits / 8;
-        let bound = self.bound(elem_bytes);
+        let bound = self.bound(elem_bytes, hit.first_word);
         let exit = bound.map(|b| b.exit).or_else(|| {
             let e = self.exits.first()?.2;
             self.exits.iter().all(|x| x.2 == e).then_some(e)
@@ -389,6 +413,14 @@ impl<'a> Loop<'a> {
                 !matches!(i.op, "opaque" | "effect" | "assume" | "lifetime")
                     && (i.op != "switch" || search)
             });
+        // An equality latch with an unreachable constant limit cannot
+        // justify scanning that many elements.
+        if prefix && hit.bits == 32 && !hit.first_word {
+            if let Some(n) = bound.and_then(|b| b.count?.parse::<i64>().ok()) {
+                let words = self.ops("store").count() as i64;
+                ok &= n > 0 && words > 0 && n % words == 0;
+            }
+        }
         let mut result = None;
         let mut live = vec![];
         if search || checked {
@@ -402,7 +434,8 @@ impl<'a> Loop<'a> {
                     ok &= self.exits.iter().filter(|x| x.2 == b.exit).count() == 1
                         && self.exits.iter().all(|x| x.2 == b.exit || x.2 == early);
                     if let Some(guards) = guards.filter(|_| ok) {
-                        ok &= self.split_outputs(early, b, &guards, &mut result, &mut live);
+                        ok &=
+                            self.split_outputs(early, b, &guards, checked, &mut result, &mut live);
                     }
                 }
             }
@@ -431,7 +464,11 @@ impl<'a> Loop<'a> {
                 .or_insert(a.delta);
             let iv = self.op(a.iv, "phi");
             ok &= a.offset.is_empty()
-                && iv.is_some_and(|v| v.ty.name == "ptr" || zero(v.b))
+                && iv.is_some_and(|v| {
+                    v.ty.name == "ptr"
+                        || zero(v.b)
+                        || (hit.first_word && bound.is_some_and(|b| b.iv.id == v.id))
+                })
                 && a.step > 0
                 && bound.is_some_and(|b| {
                     let scale = if b.iv.ty.name == "ptr" { 1 } else { elem_bytes };
@@ -443,7 +480,14 @@ impl<'a> Loop<'a> {
             || (complete
                 && (!checked || roots.len() == 3)
                 && (roots.len() == 1 || roots.iter().all(|p| noalias(self.decl, p))));
-        ok &= complete && alias && !roots.is_empty() && starts.values().all(|&d| d == 0);
+        // With index one, an explicit load of the previous word has
+        // delta -4 relative to the IV and reads the start of the slice.
+        ok &= complete
+            && alias
+            && !roots.is_empty()
+            && starts
+                .values()
+                .all(|&d| d == 0 || (hit.first_word && d == -elem_bytes));
         let mut args = vec![];
         let arg = |v: &str, ty: &str| format!(r#"{{"name":{},"ty":{}}}"#, quote(v), quote(ty));
         if hit.streams.is_empty() {
@@ -481,8 +525,18 @@ impl<'a> Loop<'a> {
         let mut acc = None;
         for p in self.ops("phi") {
             if self.induction(p).is_none() {
-                ok &= !search && !checked && zero(p.b) && p.ty.lanes == 1;
-                if !prefix && acc.replace(p.a).is_some() {
+                let initial = if seeded {
+                    hit.scalars.len() == 1 && hit.scalars[0].0 == p.b && p.ty.name == "i32"
+                } else if hit.first_word {
+                    // No intervening writes may change the loaded first word.
+                    pre.and_then(|b| self.blocks[b].lines.iter().rev().nth(1))
+                        .and_then(|line| line.split_once(" = "))
+                        .is_some_and(|(id, _)| id == p.b)
+                } else {
+                    zero(p.b)
+                };
+                ok &= !search && !checked && initial && p.ty.lanes == 1;
+                if (!prefix || seeded) && acc.replace(p.a).is_some() {
                     ok = false
                 }
             } else if p.ty.name == "i64" && zero(p.b) && self.induction(p) == Some(1) {
@@ -506,10 +560,11 @@ impl<'a> Loop<'a> {
                 for (v, pred) in incoming(rhs).filter(|&(_, pred)| on_edge(pred)) {
                     phis += 1;
                     if self.defs.contains_key(v) {
-                        if result.is_some() {
-                            ok = false
+                        if let Some((prior, value, _, _)) = result {
+                            ok &= search && prior == name && value == v;
+                        } else {
+                            result = Some((name, v, pred, typed(rhs).0.name));
                         }
-                        result = Some((name, v, pred, typed(rhs).0.name));
                     } else if search
                         && bound.is_some_and(|x| {
                             (x.count == Some(v) || x.limit == v)
@@ -548,8 +603,13 @@ impl<'a> Loop<'a> {
                     .iter()
                     .all(|&(_, _, e)| e == exit || Some(e) == bridge);
                 if search {
-                    ok &= uses == 1
-                        && phis == 2
+                    let hits = if bridge.is_some() {
+                        1
+                    } else {
+                        self.exits.len() - 1
+                    };
+                    ok &= uses == hits
+                        && phis == hits + 1
                         && result.is_some_and(|(name, v, pred, ty)| {
                             ((Some(v) == index && ty == "i64")
                                 || (ty == "ptr"
@@ -566,8 +626,8 @@ impl<'a> Loop<'a> {
                                     |b| self.blocks[b].label == pred,
                                 )
                         });
-                } else if reduction {
-                    let direct = sum
+                } else if reduction || (seeded && uses > 0) {
+                    let direct = (sum || seeded)
                         && phis == 0
                         && self.blocks[exit].pred.len() == 1
                         && self.blocks[exit].lines.iter().any(|s| {
@@ -587,7 +647,7 @@ impl<'a> Loop<'a> {
                                     Some(v) == acc
                                         && if cert.starts_with("fp:") {
                                             matches!(ty, "float" | "double")
-                                        } else if sum && hit.bits == 32 {
+                                        } else if (sum || seeded) && hit.bits == 32 {
                                             ty == "i32"
                                         } else {
                                             ty == "i64"
