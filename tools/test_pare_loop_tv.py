@@ -390,7 +390,12 @@ entry:""")
     def test_solver_unknown(self):
         hint = dict(symbol="probe", block="loop", recommended_cert=DELIM+"1")
         self.assertFalse(tv.validate_candidates(RAW, [hint], timeout_ms=0)[0])
-        with patch("z3.Solver.check", return_value=tv.z3.unknown):
+        from contextlib import ExitStack
+        from tools.pare_tv import solver as tv_solver
+        with ExitStack() as stack:
+            stack.enter_context(patch("z3.Solver.check", return_value=tv.z3.unknown))
+            stack.enter_context(patch.object(tv_solver, "_bitwuzla",
+                                             return_value=tv_solver.Result(tv.z3.unknown, 1.0)))
             altered = RAW.replace(b"i8 %v, %d", b"i8 %v, 87")
             sites, diag = tv.validate_candidates(altered, [hint])
         self.assertFalse(sites)

@@ -139,20 +139,19 @@ def _disjuncts(expr, limit):
     """
     if not z.is_or(expr) or expr.num_args() < 2:
         return [expr]
-    parts = expr.children()
-    live = [c for c in dict.fromkeys(parts) if not z.is_false(z.simplify(c))]
-    if not live:
-        return [expr]
-    if len(live) == len(parts):
-        return live
-    reduced = z.Or(*live)
-    guard = z.Repeat(z.Tactic("simplify", ctx=expr.ctx)).solver()
-    guard.set(timeout=limit)
-    guard.add(expr != reduced)
-    verdict = guard.check()
-    require(verdict != z.sat, "solver_disagreement")
-    require(verdict == z.unsat, "solver_unknown_or_timeout")
-    return live
+    parts = list(dict.fromkeys(expr.children()))
+    live = []
+    for c in parts:
+        if z.is_false(z.simplify(c)):
+            guard = z.Repeat(z.Tactic("simplify", ctx=expr.ctx)).solver()
+            guard.set(timeout=min(limit, 50))
+            guard.add(c)
+            verdict = guard.check()
+            require(verdict != z.sat, "solver_disagreement")
+            if verdict == z.unsat:
+                continue
+        live.append(c)
+    return live or [expr]
 
 
 def _bitwuzla(expr, checks, limit):
@@ -196,8 +195,11 @@ def solve(name, expr, checks, limit):
     if name == "z3":
         result, used = _z3(expr, checks, limit), "z3"
     else:
+        # In portfolio/auto mode, cap Bitwuzla's first slice so hard 64-bit
+        # overflow formulas still leave budget for Z3 within the total limit.
+        bw_limit = min(limit // 2, 200) if name in ("auto", "portfolio") and limit >= 100 else limit
         try:
-            result, used = _bitwuzla(expr, checks, limit), "bitwuzla"
+            result, used = _bitwuzla(expr, checks, bw_limit), "bitwuzla"
         except UnsupportedOp as exc:
             if name not in ("auto", "portfolio"):
                 raise Reject("unsupported_solver_op") from exc
@@ -206,7 +208,6 @@ def solve(name, expr, checks, limit):
             raise Reject("solver_unknown_or_timeout") from exc
 
         if used == "bitwuzla" and name in ("auto", "portfolio") and result.verdict == z.unknown:
-            # An early UNKNOWN may leave enough budget for a complete Z3 check.
             remaining = int(limit - result.ms)
             require(remaining > 0, "solver_unknown_or_timeout")
             result, used = _z3(expr, checks, remaining), "z3"

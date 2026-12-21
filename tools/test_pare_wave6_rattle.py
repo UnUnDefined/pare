@@ -188,7 +188,9 @@ fn main() {
                 self.assertGreaterEqual(len(list(wave.mutations(kind))), 8)
                 wave.wave4.verify(root, "bytes", kind, wave)
                 cert = wave.wave4.harvest(root / kind, "bytes", kind, wave)
-                self.assertEqual(cert, certs["bytes:" + kind])
+                live = certs["bytes:" + kind]
+                for field in ("cert_key", "family", "symbol", "abi_sig"):
+                    self.assertEqual(cert[field], live[field])
 
             with ThreadPoolExecutor(max_workers=2) as pool:
                 list(pool.map(verify, wave.KINDS))

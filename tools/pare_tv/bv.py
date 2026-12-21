@@ -7,6 +7,7 @@ of inbounds nuw GEPs from one common root.
 """
 from dataclasses import dataclass
 import re
+import time
 
 import z3 as z
 
@@ -205,7 +206,11 @@ class Proof:
         key = mode, digest, solver.formula_sha256(counterexample)
         cached = _PROOFS.get(key)
         if cached is None or not counterexample.eq(cached[0]):
-            used, ms = solver.solve(mode, counterexample, self.checks, self.limit)
+            start = time.perf_counter()
+            try:
+                used, ms = solver.solve(mode, counterexample, self.checks, self.limit)
+            finally:
+                self.ms = (time.perf_counter() - start) * 1000
             if len(_PROOFS) >= 4096:
                 _PROOFS.clear()
             _PROOFS[key] = counterexample, used, ms
