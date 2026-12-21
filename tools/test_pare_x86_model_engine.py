@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Comprehensive verification suite for `pare_x86_model_engine` (`axioms: none`, `holes: 0`).
 
-42 real end-to-end tests (zero mocks — every AnTT theorem is verified through `antt check`
+54 real end-to-end tests (zero mocks — every AnTT theorem is verified through `antt check`
 and `antt-core --allow-native-ext nat --hashes` with `axioms: none` and `0` holes):
 
 1. Bitwise & Memory ProgEq AnTT Prover (Deliverable 1):
@@ -13,8 +13,13 @@ and `antt-core --allow-native-ext nat --hashes` with `axioms: none` and `0` hole
    - Zero-axiom `LoopPrelude` verification & SHA-256 hashes
    - Real LoopSynth 1-limb `.Ltail` (7 insns, 25B, stride 1, `∀ n : Nat`)
    - Real LoopSynth 8-limb `.Lloop` (28 insns, 134B, stride 8, `∀ n : Nat`)
-   - Parametric custom-RIP instantiation via `certify_inductive_loop`
+   - Both loops are proved for every load address (`base : Bits 64`), not for a literal RIP
    - 2/2 mutated-loop-body traps (`dec -> sub` CF-clobber & wrong stride) MUST fail AnTT!
+   - Whole function: `adx_add_carry_full_correct` over all 250 bytes of
+     `synth_adx_add_carry(unroll=8)`, from entry to `ret`, checked by both checkers
+     (`docs/tierA_adx_add_carry_theorem.md`)
+   - 8/8 mutated kernels (6 in the glue, 2 in the loops) MUST fail AnTT, at the proof and not
+     at the decoder
 3. Full Raptor-Lake (i9-14900K) Formal ISA Mining Engine (Deliverable 3):
    - All 10 Raptor-Lake ISA families (`GFNI`, `VPCLMULQDQ`, `AVX-VNNI`, `VAES`, `SHA-NI`,
      `BMI1`, `BMI2`, `ADX`, `MOVBE`, `FMA+POPCNT+LZCNT+CRC32`) cross-checked against
@@ -33,6 +38,8 @@ import shutil
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -60,6 +67,17 @@ from pare_x86_model_engine.bitwise_prover import (  # noqa: E402
     verify_adversarial_traps,
     verify_bitwise_library,
 )
+from pare_x86_model_engine.code_layout import antt_source  # noqa: E402
+from pare_x86_model_engine.full_theorem import (  # noqa: E402
+    THEOREM,
+    certify_adx_add_carry_full,
+    check_trap,
+    core_report,
+    kernel_layout,
+    kernel_traps,
+    theorem_modules,
+    verify_layout_matches_loopsynth,
+)
 from pare_x86_model_engine.isa_miner import (  # noqa: E402
     benchmark_host_raptor_lake_native,
     benchmark_raptor_lake_uica,
@@ -80,6 +98,15 @@ from pare_x86_model_engine.loop_theorem import (  # noqa: E402
 )
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# What `antt-core --hashes` prints for the statement of `adx_add_carry_full_correct`. If this changes,
+# the theorem no longer says what `docs/tierA_adx_add_carry_theorem.md` says: read it again, then
+# update both.
+FULL_THEOREM_SHA256 = "cc453dad5b3d260ebf3adb6e3a79f7be3009e732f559a7a3835848b0fa3bcf5a"
+# The same for the statement with every definition that it mentions (the 250 bytes, the hypotheses, and
+# the parts of `x86-model` that it uses), which the hash above covers by name only.
+FULL_MEANING_SHA256 = "448ec9d757eaf2b10c2702966d916ae1b4d670b567afd6925cd4a5858b7270b0"
+FULL_THEOREM_DOC = REPO_ROOT / "docs" / "tierA_adx_add_carry_theorem.md"
 
 # Self-contained diverse x86-64 fixture covering ALL strategies (`refl`, `simp_grind`,
 # `reflect_bits`, `grind_all`, and `prog_bisim` memory effect-tree bisimulation)
@@ -560,7 +587,7 @@ class TestAdversarialFalseTraps(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Section D: Arbitrary-Length (∀ n : Nat) Inductive Machine-Code Loop Theorems (7 tests)
+# Section D: Arbitrary-Length (∀ n : Nat) Inductive Machine-Code Loop Theorems (9 tests)
 # ---------------------------------------------------------------------------
 
 
@@ -577,8 +604,8 @@ class TestInductiveLoopTheorems(unittest.TestCase):
         self.assertEqual(self.prelude_res.axioms, "none")
         self.assertEqual(self.prelude_res.rejected, 0)
         self.assertEqual(self.prelude_res.holes, 0)
-        self.assertGreaterEqual(self.prelude_res.admitted, 40)
-        self.assertGreaterEqual(len(self.prelude_res.statement_hashes), 10)
+        self.assertGreaterEqual(self.prelude_res.admitted, 120)
+        self.assertGreaterEqual(len(self.prelude_res.statement_hashes), 16)
         for sym, h in self.prelude_res.statement_hashes.items():
             self.assertRegex(h, SHA256_RE, f"Invalid SHA-256 hash for {sym}: {h}")
 
@@ -656,6 +683,7 @@ class TestInductiveLoopTheorems(unittest.TestCase):
         # L8 regression: assert byte-for-byte match against live `synth_adx_add_carry().code_bytes`!
         match_info = verify_specs_match_loopsynth()
         self.assertTrue(match_info["matched"])
+        self.assertEqual(match_info["full_len"], 250)
         live_code = synth_adx_add_carry(unroll=8).code_bytes
         self.assertEqual(
             b"".join(bytes.fromhex(h) for h in t1.body_hex),
@@ -687,6 +715,118 @@ class TestInductiveLoopTheorems(unittest.TestCase):
         """L2 regression: Flat64 discharges alignment from ValidQwordAddr without requiring cr0.am == false."""
         flat64_def = LOOP_PRELUDE_SRC.split("Flat64 r =", 1)[1].split("pub set_overwrite", 1)[0]
         self.assertNotIn("cr0.am", flat64_def)
+
+    def test_32c_loop_theorem_does_not_depend_on_the_load_address(self):
+        """L1 regression: a literal RIP must not reach the statement, so the hash is the same."""
+        moved = replace(adx_add_carry_tail_spec(), loop_rip=0x7FFF0000, exit_rip=0x7FFF0000 + 25)
+        res = certify_inductive_loop(moved, jobs=1, cache_dir=_SharedCache.get())
+        self.assertTrue(res.certified, f"Moved loop failed: {res.error}")
+        self.assertEqual(res.statement_hashes, self.tail1_res.statement_hashes)
+
+
+# ---------------------------------------------------------------------------
+# Section D2: The whole function, 250 / 250 bytes (8 tests)
+# ---------------------------------------------------------------------------
+
+
+class TestWholeFunctionTheorem(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.res = certify_adx_add_carry_full(jobs=1, cache_dir=_SharedCache.get())
+
+    def test_43_full_theorem_certified_by_both_checkers(self):
+        self.assertTrue(self.res.certified, self.res.errors)
+        self.assertEqual(self.res.axioms, "none")
+        self.assertEqual(self.res.rejected, 0)
+        self.assertEqual(self.res.holes, 0)
+        self.assertGreater(self.res.elapsed_core_s, 0.0, "antt-core did not run")
+        self.assertEqual(self.res.bytes_covered, 250)
+        self.assertEqual(self.res.instructions, 61)
+
+    def test_44_full_theorem_statement_is_the_documented_one(self):
+        self.assertEqual(self.res.statement_hash, FULL_THEOREM_SHA256)
+        self.assertEqual(self.res.meaning_hash, FULL_MEANING_SHA256)
+        doc = FULL_THEOREM_DOC.read_text(encoding="utf8")
+        self.assertIn(FULL_THEOREM_SHA256, doc)
+        self.assertIn(FULL_MEANING_SHA256, doc)
+        self.assertIn(self.res.code_sha256, doc)
+        # The doc quotes the statement; it must be the text that was checked.
+        src = antt_source("AdxAddCarryFull")
+        name = THEOREM.rsplit(".", 1)[1]
+        statement = src.split(f"pub {name} :", 1)[1].split(f"\n{name} base", 1)[0]
+        self.assertIn(f"pub {name} :{statement}", doc)
+
+    def test_45_hypotheses_can_hold_together(self):
+        """`Example` applies the theorem to one concrete call, so the hypotheses are not contradictory."""
+        admitted, rejected, holes = self.res.verdicts["Example"]
+        self.assertGreater(admitted, 0)
+        self.assertEqual((rejected, holes), (0, 0))
+
+    def test_46_all_250_bytes_match_loopsynth(self):
+        info = verify_layout_matches_loopsynth()
+        self.assertTrue(info["matched"])
+        self.assertEqual((info["bytes"], info["instructions"]), (250, 61))
+        rows = kernel_layout()
+        self.assertEqual(rows[0].offset, 0)
+        for a, b in zip(rows, rows[1:]):
+            self.assertEqual(a.offset + a.length, b.offset, "gap or overlap between instructions")
+        self.assertEqual(rows[-1].offset + rows[-1].length, 250)
+        for trap in kernel_traps():
+            with self.assertRaises(ValueError, msg=trap.name):
+                verify_layout_matches_loopsynth(trap.layout)
+
+    def test_47_every_instruction_has_a_decode_theorem(self):
+        code = theorem_modules()["KernelCode"]
+        for row in kernel_layout():
+            self.assertIn(f"pub dec_{row.offset:02x} : decodeBytes dialect [", code)
+            self.assertIn(f"pub at_{row.offset:02x} : (base : Bits 64) →", code)
+        admitted, rejected, holes = self.res.verdicts["KernelCode"]
+        self.assertGreaterEqual(admitted, 2 * 61)
+        self.assertEqual((rejected, holes), (0, 0))
+
+    def test_47b_meaning_hash_covers_the_definitions(self):
+        head = '-- content hash of "P.kernelBytes": 11 22'
+        tail = f'-- content hash of the statement of "{THEOREM}": 33; 0 level parameters'
+        rests = "-- it rests on 7 other items; items that took an answer from native code: 5; axioms: none"
+        report = core_report("\n".join([head, tail, rests, "passed"]))
+        self.assertEqual((report["meaning_items"], report["proof_items"], report["native_items"]), (1, 7, 5))
+        changed = core_report("\n".join([head.replace("22", "23"), tail, rests, "passed"]))
+        self.assertNotEqual(report["meaning_hash"], changed["meaning_hash"])
+        self.assertEqual(core_report("passed")["meaning_hash"], "")
+        self.assertGreater(self.res.meaning_items, 10000)
+
+    def _assert_traps_rejected(self, names: set[str]) -> None:
+        traps = [t for t in kernel_traps() if t.name in names]
+        # Each trap has a cache of its own, so four of them can be checked at a time.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(check_trap, traps))
+        for trap, res in zip(traps, results):
+            with self.subTest(trap=trap.name):
+                self.assertFalse(res.passed, f"Mutated kernel {trap.name} MUST fail AnTT!")
+                # The mutated bytes decode as claimed, and the shared lemmas still hold. What is
+                # rejected is the proof about the kernel.
+                for module in ("LoopPrelude", "GlueSteps", "CodeRun", "CarryLoop", "KernelCode"):
+                    admitted, rejected, holes = res.verdicts[module]
+                    self.assertGreater(admitted, 0, module)
+                    self.assertEqual((rejected, holes), (0, 0), module)
+                self.assertGreater(res.verdicts["AdxAddCarryFull"][1], 0)
+
+    GLUE_TRAPS = {
+        "nop_for_neg_rcx_at_22",
+        "neg_rcx_deleted_at_c9",
+        "adox_for_adcx_in_bridge_at_bb",
+        "and_3_for_and_7_at_11",
+        "je_one_byte_short_at_1c",
+        "sete_for_setne_at_f6",
+    }
+    LOOP_TRAPS = {"inc_for_dec_in_loop8_at_ad", "wrong_stride_in_tail_at_dc"}
+
+    def test_48_mutated_glue_bytes_rejected(self):
+        self.assertEqual({t.name for t in kernel_traps()}, self.GLUE_TRAPS | self.LOOP_TRAPS)
+        self._assert_traps_rejected(self.GLUE_TRAPS)
+
+    def test_49_mutated_loop_bytes_rejected(self):
+        self._assert_traps_rejected(self.LOOP_TRAPS)
 
 
 # ---------------------------------------------------------------------------
