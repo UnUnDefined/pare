@@ -28,6 +28,15 @@ mod builders {
 
     api! {
         LLVMDoubleTypeInContext(Handle) -> Handle;
+        LLVMConstNull(Handle) -> Handle;
+        LLVMConstStringInContext2(Handle,Str,usize,c_int) -> Handle;
+        LLVMArrayType2(Handle,u64) -> Handle;
+        LLVMAddGlobal(Handle,Handle,Str) -> Handle;
+        LLVMSetInitializer(Handle,Handle);
+        LLVMSetGlobalConstant(Handle,c_int);
+        LLVMSetLinkage(Handle,c_int);
+        LLVMSetUnnamedAddress(Handle,c_int);
+        LLVMSetAlignment(Handle,u32);
         LLVMBuildPtrToInt(Handle,Handle,Handle,Str) -> Handle;
         LLVMBuildFreeze(Handle,Handle,Str) -> Handle;
         LLVMBuildInBoundsGEP2(Handle,Handle,Handle,*mut Handle,u32,Str) -> Handle;

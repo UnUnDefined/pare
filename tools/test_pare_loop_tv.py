@@ -5,6 +5,8 @@ import unittest
 from unittest.mock import patch
 
 from tools import pare_loop_tv as tv
+from tools.pare_tv import byte_class
+from tools.pare_tv.byte_class import CLASS, NIBBLE
 from tools.pare_tv.llvm import Function, Reject, module
 from tools.pare_tv.prove import ASCII, CHECKED, DELIM, HAM, MAX, REV, SCAN, SEEDED, SUM, Validator
 
@@ -771,6 +773,335 @@ for label, cert, source, factor in more_positives():
     setattr(GeneralTests, "test_positive_" + label, extra_positive(cert, source, factor, label))
 for label, cert, source in extra_traps():
     setattr(GeneralTests, "test_trap_" + label, trap_test(cert, source))
+
+
+def table_search(values, guard=""):
+    return rust(f"(a:*const u8,n:usize)->usize{{static T:[u8;{len(values)}]={values};"
+                f"for i in 0..n{{let b=*a.add(i);if {guard}T[b as usize]!=0{{return i;}}}}n}}")
+
+
+def class_members(site):
+    lut = bytes.fromhex(site["args"][-1].removeprefix("const_bytes:"))
+    assert len(lut) == (32 if site["cert"] == NIBBLE else 64)
+    return [b for b in range(256) if any(lut[j+(b & 15)] & lut[j+16+(b >> 4)]
+                                         for j in range(0, len(lut), 32))]
+
+
+def packed(size, shift=4):
+    """A parallel prefix within a vector, with a previous four-byte pixel."""
+    ty = f"<{size} x i8>"
+
+    def shuffle(value, mask, source):
+        indices = ", ".join(f"i32 {i}" for i in mask)
+        return (f"shufflevector {source} {value}, {source} zeroinitializer, "
+                f"<{size} x i32> <{indices}>")
+
+    lines = [f"  %carry = {shuffle('%prev', [i % 4 for i in range(size)], '<4 x i8>')}"]
+    last = "%data"
+    for offset in range(shift, size, 4):
+        mask = [size] * offset + list(range(size-offset))
+        lines.append(f"  %s{offset} = {shuffle('%data', mask, ty)}")
+        lines.append(f"  %a{offset} = add {ty} {last}, %s{offset}")
+        last = f"%a{offset}"
+    body = "\n".join(lines)
+    return f"""
+define void @probe(ptr %p, i64 %len) {{
+entry:
+  %bulk = and i64 %len, -{size}
+  %n = add i64 %bulk, 4
+  %empty = icmp eq i64 %bulk, 0
+  br i1 %empty, label %exit, label %loop
+loop:
+  %i = phi i64 [4, %entry], [%next, %loop]
+  %out = getelementptr i8, ptr %p, i64 %i
+  %back = getelementptr i8, ptr %out, i64 -4
+  %prev = load <4 x i8>, ptr %back, align 1
+  %data = load {ty}, ptr %out, align 1
+{body}
+  %sum = add {ty} %carry, {last}
+  store {ty} %sum, ptr %out, align 1
+  %next = add i64 %i, {size}
+  %done = icmp eq i64 %next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}}
+""".encode()
+
+
+TABLE = [int(32 <= i < 127 and i not in b"()<>@,;:") for i in range(256)]
+TWELVE = [int(i % 16 == (i // 16) % 12) for i in range(256)]
+CURSOR = rust("(a:*const u8,n:usize,pos:usize,p:*mut *const u8,l:*mut usize)->usize{"
+              "if pos>=n{return n;}*p=a.add(pos);*l=n-pos;"
+              "for i in pos..n{if *a.add(i)==32{return i;}}n}")
+END = POINTER.replace(b"i64 %n)", b"ptr %end)").replace(
+    b"%end = getelementptr i8, ptr %p, i64 %n", b"""%a = ptrtoint ptr %p to i64
+  %b = ptrtoint ptr %end to i64
+  %n = sub i64 %b, %a""").replace(b"eq i64 %n, 0", b"uge ptr %p, %end")
+OFFSET = RAW.replace(b"i64 %n,", b"i64 %pos, i64 %n,", 1).replace(
+    b"%empty = icmp eq i64 %n, 0", b"""%slice = getelementptr i8, ptr %p, i64 %pos
+  %size = sub i64 %n, %pos
+  %empty = icmp uge i64 %pos, %n""").replace(
+    b"[ 0, %entry ]", b"[ %pos, %entry ]")
+FLAG = RAW.replace(b"%test = icmp eq i8 %v, %d", b"""%cr = icmp eq i8 %v, 13
+  %lf = icmp eq i8 %v, 10
+  %test = or i1 %cr, %lf""").replace(
+    b"ret i64 %ret", b"""%ok = phi i1 [ false, %entry ], [ %test, %loop ], [ %test, %step ]
+  %out = select i1 %ok, i64 %ret, i64 %n
+  ret i64 %out""")
+LOOKUP = b'@t = private constant [128 x i8] c"' + bytes(65 + x for x in TABLE[:128]) + b'"\n'
+BOUNDED = LOOKUP + RAW.replace(b"%test = icmp eq i8 %v, %d", b"""%hi = icmp uge i8 %v, 128
+  br i1 %hi, label %exit, label %lookup
+lookup:
+  %idx = zext i8 %v to i64
+  %ptr = getelementptr [128 x i8], ptr @t, i64 0, i64 %idx
+  %byte = load i8, ptr %ptr
+  %test = icmp eq i8 %byte, 65""").replace(
+    b"[ %i, %loop ]", b"[ %i, %loop ], [ %i, %lookup ]")
+
+
+def universal_traps():
+    yield "hidden_input", NIBBLE, search("(b ^ d0) < 33")
+    yield "conditional_write", NIBBLE, BOUNDED.replace(
+        b"lookup:", b"lookup:\n  store i8 1, ptr %at")
+    yield "table_panic", NIBBLE, BOUNDED.replace(b"%hi, label %exit", b"%hi, label %panic").replace(
+        b"[ %i, %loop ], ", b"").replace(b"lookup:", b"panic:\n  unreachable\nlookup:")
+    yield "table_unchecked", NIBBLE, BOUNDED.replace(b"uge i8 %v, 128", b"ugt i8 %v, 128")
+    yield "table_signed_index", NIBBLE, BOUNDED.replace(b"zext i8 %v", b"sext i8 %v").replace(
+        b"uge i8 %v, 128", b"eq i8 %v, 128")
+    yield "table_index_offset", NIBBLE, BOUNDED.replace(
+        b"%ptr =", b"%off = add i64 %idx, 1\n  %ptr =").replace(b"i64 %idx\n", b"i64 %off\n")
+    yield "table_mutable", NIBBLE, BOUNDED.replace(b"private constant", b"private global")
+    yield "table_external_init", NIBBLE, BOUNDED.replace(
+        b"private constant", b"private externally_initialized constant")
+    yield "table_interposed", NIBBLE, BOUNDED.replace(b"private constant", b"weak constant")
+    yield "table_volatile", NIBBLE, BOUNDED.replace(b"%byte = load", b"%byte = load volatile")
+    yield "table_input", NIBBLE, BOUNDED.replace(b"i8 %byte, 65", b"i8 %byte, %d")
+    yield "all_bytes", NIBBLE, RAW.replace(b"eq i8 %v, %d", b"ule i8 %v, 255")
+    yield "no_bytes", NIBBLE, RAW.replace(b"eq i8 %v, %d", b"ult i8 %v, 0")
+    yield "runtime_shift", NIBBLE, RAW.replace(b"%test = icmp eq i8 %v, %d",
+        b"%bit = lshr i8 23, %v\n  %test = icmp ne i8 %bit, 0")
+    yield "flag_depends_on_byte", DELIM+"2", FLAG.replace(b"%test, %loop", b"%cr, %loop")
+    yield "flag_depends_on_input", DELIM+"2", FLAG.replace(
+        b"%cr =", b"%dynamic = icmp eq i8 %v, %d\n  %cr =").replace(b"%test, %step", b"%dynamic, %step")
+    yield "unguarded_cursor", DELIM+"1", OFFSET.replace(b"uge i64 %pos", b"eq i64 %pos")
+    yield "relative_cursor", DELIM+"1", OFFSET.replace(
+        b"%at =", b"%rel = sub i64 %i, %pos\n  %at =").replace(b"%i, %loop", b"%rel, %loop")
+    yield "missing_subptr", DELIM+"1", OFFSET.replace(b"ptr %p, i64 %pos\n", b"ptr %p, i64 1\n")
+    yield "late_subptr", DELIM+"1", OFFSET.replace(
+        b"  %slice = getelementptr i8, ptr %p, i64 %pos\n", b"").replace(
+        b"  %at =", b"  %slice = getelementptr i8, ptr %p, i64 %pos\n  %at =")
+    yield "wrong_sublen", DELIM+"1", OFFSET.replace(b"sub i64 %n, %pos", b"sub i64 %pos, %n")
+    yield "ptr_underflow", ASCII, END.replace(b"uge ptr", b"eq ptr")
+    yield "ptr_reversed", ASCII, END.replace(b"sub i64 %b, %a", b"sub i64 %a, %b")
+    yield "ptr_signed", ASCII, END.replace(b"uge ptr", b"sge ptr")
+    yield "packed_sub", SCAN+"4", packed(8).replace(b"add <8 x i8>", b"sub <8 x i8>")
+    yield "packed_distance", SCAN+"4", packed(16, 3)
+    yield "packed_saturate", SCAN+"4", packed(8).replace(
+        b"%sum = add <8 x i8> %carry, %a4",
+        b"%sum = call <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8> %carry, <8 x i8> %a4)"
+    ) + b"\ndeclare <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8>, <8 x i8>)\n"
+    yield "packed_seed", SCAN+"4", packed(8).replace(b"%out, i64 -4", b"%out, i64 -3")
+    yield "packed_high_lane", SCAN+"4", packed(16).replace(b"i32 11>", b"i32 10>", 1)
+    yield "packed_wide", SCAN+"4", packed(32)
+    yield "packed_bad_latch", SCAN+"4", packed(8).replace(b"%i, 8", b"%i, 4")
+    yield "chunk_shifted", SCAN+"2", chunks(2).replace("z=t;", "z=[t[1],t[0]];")
+    yield "chunk_wrong_carry", SCAN+"4", chunks(4, 9)
+
+
+class UniversalTests(unittest.TestCase):
+    def test_table_single_bit(self):
+        changed = TABLE.copy()
+        changed[200] ^= 1
+        raw = compile_ir(table_search(changed))
+        self.assertEqual(class_members(model(raw, NIBBLE)), [i for i, x in enumerate(changed) if x])
+        wrong = byte_class.synthesize([i for i, x in enumerate(TABLE) if x])
+        with patch.object(byte_class, "synthesize", return_value=wrong):
+            with self.assertRaisesRegex(Reject, "byte_class_mismatch|search_predicate"):
+                model(raw, NIBBLE)
+
+    def test_trap_second_plane(self):
+        wrong = bytearray(byte_class.synthesize([i for i, x in enumerate(TWELVE) if x]))
+        wrong[48+11] = 0
+        with patch.object(byte_class, "synthesize", return_value=bytes(wrong)):
+            with self.assertRaisesRegex(Reject, "byte_class_mismatch|search_predicate"):
+                model(compile_ir(table_search(TWELVE)), CLASS)
+
+    def test_classifier_catalog_and_discovery(self):
+        raw = compile_ir(table_search(TWELVE))
+        hints = list(tv.byte_candidates(raw, []))
+        self.assertEqual(len(hints), 1)
+        with patch.object(tv, "signatures", return_value={}):
+            self.assertEqual(tv.validate_candidates(raw, hints)[1]["reasons"], {"missing_certificate": 1})
+        with patch.object(tv, "signatures", return_value={
+                CLASS: (["*const u8", "usize", "*const u8"], "usize")}):
+            sites, diag = tv.validate_candidates(raw, hints)
+            self.assertEqual(diag["proved_unsat"], 1)
+            self.assertEqual(sites[0]["cert"], CLASS)
+
+    def test_bounded_array_gep(self):
+        self.assertEqual(class_members(model(BOUNDED, NIBBLE)),
+                         [i for i in range(256) if i >= 128 or not TABLE[i]])
+
+    def test_explicit_pointer_end(self):
+        self.assertEqual(model(END, ASCII)["args"], ["%p", "%n"])
+
+    def test_shared_hit_bridge_flag(self):
+        raw = RAW.replace(b"label %exit, label %loop", b"label %empty_path, label %loop", 1)
+        raw = raw.replace(b"label %exit, label %step", b"label %hit, label %step")
+        raw = raw.replace(b"exit:", b"""empty_path:
+  ret i64 0
+hit:
+  %suffix = getelementptr i8, ptr %p, i64 %i
+  br label %exit
+exit:
+  %rest = phi ptr [ %p, %step ], [ %suffix, %hit ]""")
+        raw = raw.replace(b"[ 0, %entry ], [ %i, %loop ]", b"[ %i, %hit ]")
+        raw = raw.replace(b"ret i64 %ret", b"""br label %use
+use:
+  %flag = phi i1 [ %test, %exit ]
+  %out = select i1 %flag, i64 %ret, i64 %n
+  ret i64 %out""")
+        site = model(raw, DELIM+"1")
+        self.assertEqual(site["normal_incoming"]["%test"], "$found")
+        self.assertEqual(site["early_incoming"]["%test"], "$found")
+
+    def test_suffix_pointer_guard(self):
+        raw = SUFFIX[SUFFIX.index(b"define"):]
+        raw = raw[:raw.index(b"origin:")] + raw[raw.index(b"entry:"):]
+        raw = raw.replace(b"getelementptr i8", b"getelementptr inbounds nuw i8")
+        raw = raw.replace(b"eq i64 %n, %s", b"uge ptr %slice, %end")
+        self.assertEqual(model(raw, ASCII)["args"], ["%slice", "%len"])
+
+    def test_trap_folded_tail_store(self):
+        raw = compile_ir(chunks(3), 2)
+        bad, n = re.subn(rb"(\S+\.epil = )add i8", rb"\1sub i8", raw, count=1)
+        self.assertEqual(n, 1)
+        with self.assertRaisesRegex(Reject, "chunk_value"):
+            composed_scan(bad, 3)
+
+    def test_trap_peeled_tail_cursor(self):
+        raw = compile_ir(scan(3), 4)
+        bad, n = re.subn(rb"(\.epil\.init = phi i64 .*?\], \[ )%[^,]+", rb"\g<1>3",
+                         raw, count=1)
+        self.assertEqual(n, 1)
+        with self.assertRaisesRegex(Reject, "chunk_transfer"):
+            composed_scan(bad, 3)
+
+    def test_guarded_cursor(self):
+        site = model(OFFSET, DELIM+"1")
+        self.assertEqual(site["args"], ["%slice", "%size", "%d"])
+        self.assertEqual(site["post_add"], "%pos")
+
+    def test_multi_delimiter_flag(self):
+        self.assertEqual(model(FLAG, DELIM+"2")["incoming"]["%ok"], "$found")
+
+    def test_packed_lanes(self):
+        for size in (8, 16):
+            with self.subTest(size=size):
+                self.assertEqual(model(packed(size), SCAN+"4")["tv_proof"]["unroll_factor"], size//4)
+
+    def test_long_local_names(self):
+        prefix = b"%" + b"a"*1025
+        raw = RAW.replace(b"%next", prefix+b"1").replace(b"%test", prefix+b"2")
+        self.assertEqual(model(raw, DELIM+"1")["incoming"], {"%ret": "$result"})
+
+
+def class_cases():
+    yield "http_table", table_search(TABLE), TABLE
+    yield "twelve_rows", table_search(TWELVE), TWELVE
+    yield "bounded_hit", table_search(TABLE[:128], "b>=128 || "), TABLE[:128]+[1]*128
+    yield "bounded_miss", table_search(TABLE[:128], "b<128 && "), TABLE[:128]+[0]*128
+    yield "short_table", table_search(TABLE[:95], "b<95 && "), TABLE[:95]+[0]*161
+    for label, expr, pred in [
+        ("markup", "b<32 || b==34 || b==92 || b==60 || b==38",
+         lambda b: b < 32 or b in (34, 92, 60, 38)),
+        ("ranges", "(b.wrapping_sub(33) < 18) | (b > 200)", lambda b: 33 <= b < 51 or b > 200),
+        ("mask", "((0xA555AA555AA55A55u64 >> (b & 63)) & 1)!=0",
+         lambda b: 0xA555AA555AA55A55 >> (b & 63) & 1),
+        ("signed", "(b as i8) < -25", lambda b: 128 <= b < 231),
+        ("delim_many", "matches!(b, 1|8|25|41|58|63|89|98|115|181|213|255)",
+         lambda b: b in (1, 8, 25, 41, 58, 63, 89, 98, 115, 181, 213, 255)),
+        ("compound", "((b ^ 3).wrapping_add(9) & 31) < 7", lambda b: ((b ^ 3)+9) & 31 < 7),
+    ]:
+        yield label, search(expr, 0), [pred(i) for i in range(256)]
+
+
+def class_test(src, values):
+    def test(self):
+        site = model(compile_ir(src), NIBBLE)
+        self.assertEqual(site["cert"], CLASS if values == TWELVE else NIBBLE)
+        self.assertEqual(class_members(site), [i for i, x in enumerate(values) if x])
+        self.assertEqual(site["tv_proof"]["status"], "proved_unsat")
+    return test
+
+
+def scan_test(src, d, u):
+    def test(self):
+        raw = compile_ir(src, u)
+        with module(raw) as mod:
+            fn = Function(mod, "probe")
+            head = max(loops(fn), key=lambda b: sum(v.op == "store" for v in fn.blocks[b]))
+            site = Validator(fn, head, SCAN+str(d)).run()
+            self.assertEqual(site["tv_proof"]["unroll_factor"], u)
+            self.assertEqual(site["tv_proof"]["status"], "proved_unsat")
+    return test
+
+
+class CompiledTests(unittest.TestCase):
+    def test_pointer_scans(self):
+        for d in range(1, 5):
+            src = rust(f"(a:*mut u8,n:usize){{if n<={d}{{return;}}let end=a.add(n);"
+                       f"let mut p=a.add({d});while p!=end{{*p=(*p).wrapping_add(*p.sub({d}));"
+                       "p=p.add(1);}}")
+            with self.subTest(distance=d):
+                site = model(compile_ir(src), SCAN+str(d))
+                self.assertEqual(site["args"], ["%a", "%n"])
+
+    def test_compiled_peeled_vector(self):
+        raw = compile_ir(scan(4), None)
+        with module(raw) as m:
+            fn = Function(m, "probe")
+            head, = [b for b in loops(fn) if any(v.ty == "<4 x i8>" for v in fn.blocks[b])]
+            site = Validator(fn, head, SCAN+"4").run()
+            self.assertEqual(site["tv_proof"]["unroll_factor"], 1)
+            self.assertEqual(site["chunks"], 4)
+
+
+    def test_cursor(self):
+        site = model(compile_ir(CURSOR), DELIM+"1")
+        self.assertIn("post_add", site)
+        self.assertNotEqual(site["args"][:2], ["%a", "%n"])
+
+    def test_found(self):
+        for yes, no, token in (("true", "false", "$found"), ("false", "true", "$not_found")):
+            src = rust("(a:*const u8,n:usize)->(usize,bool){for i in 0..n{"
+                       f"if *a.add(i)==32{{return (i,{yes})}}}}(n,{no})}}")
+            self.assertIn(token, model(compile_ir(src), DELIM+"1")["incoming"].values())
+
+    def test_null_constants(self):
+        for yes, no, token in (("true", "false", "const:i1:0"), ("false", "true", "const:i1:1")):
+            src = rust("(a:*const u8,n:usize)->(*const u8,bool){for i in 0..n{"
+                       f"if *a.add(i)==32{{return (a.add(i),{yes})}}}}(core::ptr::null(),{no})}}")
+            site = model(compile_ir(src), DELIM+"1")
+            self.assertEqual(set(site["normal_incoming"].values()), {"const:ptr:null", token})
+
+    def test_specialization(self):
+        for expr, key in (("b>=128", ASCII), ("b==9", DELIM+"1"),
+                          ("(b==5)|(b==9)", DELIM+"2")):
+            self.assertEqual(model(compile_ir(search(expr, 0)), NIBBLE)["cert"], key)
+        self.assertEqual(model(compile_ir(search("b==d0")), NIBBLE)["args"][-1], "%d0")
+
+
+for label, cert, source in universal_traps():
+    setattr(UniversalTests, "test_trap_" + label, trap_test(cert, source))
+for label, source, values in class_cases():
+    setattr(CompiledTests, "test_positive_" + label, class_test(source, values))
+for generate in (scan, chunks):
+    for distance in range(1, 5):
+        for factor in (2, 4, 8):
+            setattr(CompiledTests, f"test_{generate.__name__}_{distance}_{factor}",
+                    scan_test(generate(distance), distance, factor))
 
 
 if __name__ == "__main__":

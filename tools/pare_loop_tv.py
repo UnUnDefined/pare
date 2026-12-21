@@ -11,6 +11,7 @@ import argparse
 from collections import Counter, defaultdict
 import hashlib
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -19,10 +20,10 @@ import z3
 
 if __package__:
     from .pare_tv.llvm import Function, Reject, module, require
-    from .pare_tv.prove import CHECKED, DELIM, HAM, REDUCE, REV, SCAN, SEEDED, SUM, Validator
+    from .pare_tv.prove import BYTE_CLASSES, CHECKED, DELIM, HAM, REDUCE, REV, SCAN, SEEDED, SUM, Validator
 else:
     from pare_tv.llvm import Function, Reject, module, require
-    from pare_tv.prove import CHECKED, DELIM, HAM, REDUCE, REV, SCAN, SEEDED, SUM, Validator
+    from pare_tv.prove import BYTE_CLASSES, CHECKED, DELIM, HAM, REDUCE, REV, SCAN, SEEDED, SUM, Validator
 
 
 CATALOG = Path(__file__).resolve().parents[1] / "certs/pare_certs.tsv"
@@ -41,6 +42,8 @@ def signatures():
 def expected_abi(site):
     key = site["cert"]
     byte = "*const u8"
+    if key in BYTE_CLASSES:
+        return [byte, "usize", byte], "usize"
     if key == HAM:
         return [byte, byte, "usize"], "usize"
     if key == REV:
@@ -112,11 +115,15 @@ def _validate(raw, findings, cert_keys, timeout_ms):
                         try:
                             site = validator.run()
                         except Reject as exc:
-                            # Older discovery only suggests the void variant.
-                            # Start a new proof, including the seed and escapes.
-                            if cert != SUM or str(exc) not in ("carry_seed", "unexpected_escape"):
+                            # A search hint can name a narrower predicate than
+                            # the IR. Start over and derive the kernel from P.
+                            if (cert not in BYTE_CLASSES and cert.startswith("bytes:find_first_")
+                                    and str(exc) in ("delimiter_count", "search_predicate")):
+                                validator = Validator(fn, head, BYTE_CLASSES[0], timeout_ms)
+                            elif cert == SUM and str(exc) in ("carry_seed", "unexpected_escape"):
+                                validator = Validator(fn, head, SEEDED, timeout_ms)
+                            else:
                                 raise
-                            validator = Validator(fn, head, SEEDED, timeout_ms)
                             r = validator.r
                             site = validator.run()
                         # Composition may have added a prologue or tail.
@@ -137,6 +144,36 @@ def _validate(raw, findings, cert_keys, timeout_ms):
     return sites, diagnostics
 
 
+def byte_candidates(raw, findings):
+    """Supplement older scanners that only report equality searches.
+
+    This cheap textual prefilter supplies untrusted hints only. All CFG,
+    dataflow, effects and operands are re-derived from verified LLVM values.
+    """
+    seen = {(h.get("symbol"), h.get("header_bb") or h.get("block"))
+            for h in findings if isinstance(h, dict) and isinstance(h.get("symbol"), str)
+            and isinstance(h.get("header_bb") or h.get("block"), str)}
+    definitions = rb"^define [^\n@]*@([-\w$.]+)\([^\n]*\{\n(.*?)^\}"
+    labels = rb"^([-\w$.]+):[^\n]*\n((?:[ \t]+[^\n]*\n)+)"
+    for definition in re.finditer(definitions, raw, re.M | re.S):
+        body = definition[2]
+        if b" = load i8," not in body or b" = phi " not in body:
+            continue
+        blocks = {m[1]: m[2] for m in re.finditer(labels, body, re.M)}
+        for head, code in blocks.items():
+            if (b" = load i8," not in code or b"  store " in code
+                    or not re.search(rb" = phi (?:i64|ptr) ", code)
+                    or not (b"br i1 " in code or b"switch i8 " in code)):
+                continue
+            parents = re.findall(rb", %([-\w$.]+) \]", code.split(b" = load i8,")[0])
+            if not any(p != head and b"br i1 " in blocks.get(p, b"") and
+                       b"label %" + head in blocks[p] for p in parents):
+                continue
+            symbol, header = definition[1].decode(), head.decode()
+            if (symbol, header) not in seen:
+                yield dict(symbol=symbol, header_bb=header, recommended_cert=BYTE_CLASSES[0])
+
+
 def _discover(raw, ir_path, pare_ir_bin, cert_keys, timeout_ms):
     try:
         report = json.loads(subprocess.check_output([pare_ir_bin, ir_path, "--json"]))
@@ -145,7 +182,10 @@ def _discover(raw, ir_path, pare_ir_bin, cert_keys, timeout_ms):
     except (OSError, subprocess.CalledProcessError, ValueError, RecursionError) as exc:
         return [], dict(proved_unsat=0, rejected=0, reasons={},
                         scanner_error=type(exc).__name__)
-    return validate_candidates(raw, report["findings"], cert_keys, timeout_ms=timeout_ms)
+    hints = report["findings"]
+    if cert_keys is None or any(key.startswith("bytes:find_first_") for key in cert_keys):
+        hints = hints + list(byte_candidates(raw, hints))
+    return validate_candidates(raw, hints, cert_keys, timeout_ms=timeout_ms)
 
 
 def discover_tv(ir_path, pare_ir_bin, cert_keys=None) -> tuple[list[dict], dict]:

@@ -24,7 +24,7 @@ def flag(cond):
 
 
 def width(ty):
-    require(ty in ("i1", "i8", "i16", "i32", "i64"), "scalar_type")
+    require(ty in ("i1", "i8", "i16", "i32", "i64", "i128", "i256"), "scalar_type")
     return int(ty[1:])
 
 
@@ -52,21 +52,37 @@ BINARY = {
     "shl": lambda a, b: a << b, "lshr": z.LShR, "ashr": lambda a, b: a >> b,
 }
 PURE = set(BINARY) | {"icmp", "select", "trunc", "sext", "zext", "extractvalue",
-                      "insertvalue", "bitcast", "gep", "call", "ptrtoint"}
+                      "insertvalue", "shufflevector", "extractelement", "bitcast", "gep", "call", "ptrtoint"}
 INTRINSIC = re.compile(
     r"llvm\.([su](?:add|sub)\.with\.overflow|[su]m(?:ax|in)|ctpop|bitreverse|bswap|fsh[lr])\.i(8|16|32|64)"
 )
 
 
-VECTORS = {"<16 x i1>": (16, 1), "<16 x i8>": (16, 8), "<4 x i8>": (4, 8)}
+VECTORS = {"<16 x i1>": (16, 1), "<16 x i8>": (16, 8), "<4 x i8>": (4, 8),
+           "<8 x i8>": (8, 8)}
 VECTOR_CALL = re.compile(r"llvm\.(?:cttz\.i16|vector\.reduce\.add\.v16i8)")
 
 
 def vector_op(v, get):
     """Only little-endian integer lanes. Lane zero is the low bit of a mask."""
+    if v.op == "shufflevector":
+        count, bits = VECTORS[v.args[0].ty]
+        require(v.ty in VECTORS and VECTORS[v.ty] == (len(v.mask), bits)
+                and all(0 <= i < count*2 for i in v.mask), "shuffle_mask")
+        # An unused poison operand of a single-source shuffle is legal.
+        return tuple(get(v.args[i // count])[i % count] for i in v.mask)
     a = get(v.args[0])
+    if v.op == "extractelement":
+        index = v.args[1].num
+        require(index is not None and index < len(a), "vector_index")
+        return a[index]
     if v.op == "bitcast":
-        require(v.args[0].ty == "<16 x i1>" and v.ty == "i16", "bitcast_type")
+        if v.ty in VECTORS and v.args[0].ty.startswith("i"):
+            count, bits = VECTORS[v.ty]
+            require(a.size() == count * bits, "bitcast_type")
+            return tuple(z.Extract((i+1)*bits-1, i*bits, a) for i in range(count))
+        require(v.ty.startswith("i") and width(v.ty) == sum(x.size() for x in a),
+                "bitcast_type")
         return z.Concat(*reversed(a))
     require(v.ty in VECTORS and v.args[0].ty in VECTORS, "vector_type")
     if v.op == "zext":

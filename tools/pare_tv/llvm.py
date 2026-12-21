@@ -23,7 +23,7 @@ OPS = {
     20: "shl", 21: "lshr", 22: "ashr", 23: "and", 24: "or", 25: "xor",
     27: "load", 28: "store", 29: "gep", 30: "trunc", 31: "zext",
     32: "sext", 41: "bitcast", 42: "icmp", 44: "phi", 45: "call",
-    46: "select", 53: "extractvalue", 54: "insertvalue",
+    46: "select", 50: "extractelement", 52: "shufflevector", 53: "extractvalue", 54: "insertvalue",
 }
 PRED = "eq ne ugt uge ult ule sgt sge slt sle".split()
 P, U, S = ct.c_void_p, ct.c_uint, ct.c_char_p
@@ -41,6 +41,11 @@ def library():
             fn.argtypes, fn.restype = args, result
             setattr(llvm, name, fn)
 
+    # LLVM defaults to truncating local names at 1024 bytes. Optimized
+    # textual IR may have longer names differing only in the final digits.
+    # Preserve them verbatim before creating any contexts or parsing SSA.
+    bind("ParseCommandLineOptions", None, ct.c_int, ct.POINTER(S), S)
+    llvm.ParseCommandLineOptions(2, (S * 2)(b"tv", b"--non-global-value-max-name-size=-1"), None)
     bind("ContextCreate")
     bind("DisposeMessage DisposeModule ContextDispose", None, P)
     bind("CreateMemoryBufferWithMemoryRangeCopy", P, S, ct.c_size_t, S)
@@ -54,10 +59,13 @@ def library():
     bind("GetFirstParam GetNextParam GetFirstBasicBlock GetNextBasicBlock "
          "GetFirstInstruction GetNextInstruction BasicBlockAsValue TypeOf "
          "PrintTypeToString GetGEPSourceElementType GetCalledValue "
-         "IsAConstantInt IsAGlobalVariable IsAFunction GetInitializer", P, P)
+         "IsAConstantInt IsAConstantPointerNull IsAConstantAggregateZero "
+         "PrintValueToString GlobalGetValueType IsAGlobalVariable IsAFunction GetInitializer", P, P)
     bind("GetInstructionOpcode GetNumOperands GetNumSuccessors GetICmpPredicate "
          "GetNumIndices GetNumOperandBundles GetIntrinsicID IsGlobalConstant "
-         "IsConstantString GetLinkage GetVolatile GetOrdering GEPGetNoWrapFlags", U, P)
+         "IsConstantString IsExternallyInitialized GetLinkage GetVolatile GetOrdering GEPGetNoWrapFlags", U, P)
+    bind("GetNumMaskElements", U, P)
+    bind("GetMaskValue", ct.c_int, P, U)
     bind("GetIndices", ct.POINTER(U), P)
     bind("ConstIntGetZExtValue", ct.c_uint64, P)
     bind("GetOperand GetIncomingBlock GetSuccessor GetSwitchCaseValue GetAggregateElement", P, P, U)
@@ -111,11 +119,24 @@ class Value:
     @cached_property
     def num(self):
         api = library()
-        if api.IsAConstantInt(self.ref) and int(self.ty[1:]) <= 64:
-            return api.ConstIntGetZExtValue(self.ref)
+        if api.IsAConstantInt(self.ref):
+            if int(self.ty[1:]) <= 64:
+                return api.ConstIntGetZExtValue(self.ref)
+            if self.ty in ("i128", "i256"):
+                ptr = api.PrintValueToString(self.ref)
+                try:
+                    return int(ct.string_at(ptr).split()[1]) % (1 << int(self.ty[1:]))
+                finally:
+                    api.DisposeMessage(ptr)
         return None
 
+    @cached_property
+    def null(self):
+        return self.ty == "ptr" and bool(library().IsAConstantPointerNull(self.ref))
+
     def token(self):
+        if self.null:
+            return "const:ptr:null"
         if self.num is not None:
             return f"const:{self.ty}:{self.num}"
         require(self.local is not None and self.ty != "void", "unbound_value")
@@ -151,6 +172,11 @@ class Value:
         inbounds, nuw = 1, 4
         mask = inbounds | nuw
         return self.op == "gep" and library().GEPGetNoWrapFlags(self.ref) & mask == mask
+
+    @cached_property
+    def mask(self):
+        a = library()
+        return [a.GetMaskValue(self.ref, i) for i in range(a.GetNumMaskElements(self.ref))]
 
     def vector_constant(self, lanes):
         require(self.op == "constant", "vector_input")
@@ -188,24 +214,34 @@ class Value:
     def scale(self):
         ty = self.fn.type_name(library().GetGEPSourceElementType(self.ref))
         if len(self.args) == 3:
-            require(ty == "[256 x i8]" and self.args[1].num == 0, "array_gep")
+            require(re.fullmatch(r"\[\d+ x i8\]", ty) and self.args[1].num == 0, "array_gep")
             return 1
         require(len(self.args) == 2, "gep_indices")
         scale = {"i8": 1, "i16": 2, "i32": 4, "i64": 8, "[1 x i8]": 1,
-                 "[2 x i8]": 2, "[4 x i8]": 4, "[8 x i8]": 8, "<16 x i8>": 16, "<4 x i8>": 4}.get(ty)
+                 "[2 x i8]": 2, "[4 x i8]": 4, "[8 x i8]": 8, "<16 x i8>": 16,
+                 "<8 x i8>": 8, "<4 x i8>": 4}.get(ty)
         require(scale, "gep_type")
         return scale
 
+    @cached_property
     def table(self):
         a = library()
         require(a.IsAGlobalVariable(self.ref) and a.IsGlobalConstant(self.ref)
+                and not a.IsExternallyInitialized(self.ref)
                 and a.GetLinkage(self.ref) in (8, 9), "nonlocal_or_mutable_table")
         init = a.GetInitializer(self.ref)
-        require(init and a.IsConstantString(init), "table_initializer")
+        ty = self.fn.type_name(a.GlobalGetValueType(self.ref))
+        match = re.fullmatch(r"\[(\d+) x i8\]", ty)
+        require(match and init, "table_initializer")
+        length = int(match[1])
+        require(0 < length <= 65536, "table_length")
+        if a.IsAConstantAggregateZero(init):
+            return bytes(length)
+        require(a.IsConstantString(init), "table_initializer")
         size = ct.c_size_t()
         data = a.GetAsString(init, ct.byref(size))
-        require(size.value == 256, "table_length")
-        return ct.string_at(data, 256)
+        require(size.value == length, "table_length")
+        return ct.string_at(data, length)
 
 
 class Function:
