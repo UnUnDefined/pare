@@ -1,6 +1,6 @@
 //! Cargo RUSTC_WRAPPER. Keep probes and unrelated compilations on the exec path.
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -45,7 +45,26 @@ fn preserve_bitcode(args: &[OsString]) -> bool {
     lto || plugin || bitcode
 }
 
-fn eligible(args: &[OsString]) -> bool {
+// The switches supply defaults. Keep explicit opt-outs and legacy modes,
+// and never mutate process-global state (including in parallel tests).
+fn settings(enable: Option<&OsStr>, mode: Option<&OsStr>, automatic: bool) -> (bool, bool) {
+    (
+        enable.map_or(automatic, |v| v == "1"),
+        mode.map_or(automatic, |v| v == "ir"),
+    )
+}
+
+fn configuration() -> (bool, bool) {
+    settings(
+        env::var_os("PARE_ENABLE").as_deref(),
+        env::var_os("PARE_MODE").as_deref(),
+        ["PARE_AUTO", "PARE_MATHSYNTH"]
+            .iter()
+            .any(|key| env::var_os(key).as_deref() == Some("1".as_ref())),
+    )
+}
+
+fn eligible(args: &[OsString], ir: bool) -> bool {
     let doctest = args.last().is_some_and(|a| a == "-")
         && args.iter().any(|a| a.as_encoded_bytes().starts_with(b"@"));
     let name = option(args, "--crate-name").unwrap_or(if doctest { "rust_out" } else { "" });
@@ -63,7 +82,7 @@ fn eligible(args: &[OsString]) -> bool {
         return false;
     }
     let kind = option(args, "--crate-type").unwrap_or("bin");
-    if env::var_os("PARE_MODE").as_deref() == Some("ir".as_ref()) {
+    if ir {
         // The link may consume a rewritten transitive dependency, even
         // when the consumer itself is outside PARE_CRATES.
         if kind == "bin" || args.iter().any(|a| a == "--test") {
@@ -111,29 +130,29 @@ fn main() {
     let mut args = env::args_os().skip(1);
     let compiler = args.next().expect("usage: pare-rustc RUSTC [ARGS...]");
     let args = args.collect::<Vec<_>>();
-    let mut cmd = if cfg!(all(target_os = "linux", target_arch = "x86_64"))
-        && env::var_os("PARE_ENABLE").as_deref() == Some("1".as_ref())
-        && eligible(&args)
-    {
-        let root = env::var_os("PARE_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-        let python = env::var_os("PARE_PYTHON").unwrap_or_else(|| "python3".into());
-        let mut cmd = Command::new(python);
-        let driver = if env::var_os("PARE_MODE").as_deref() == Some("ir".as_ref()) {
-            cmd.env(
-                "PARE_BIN_DIR",
-                env::current_exe().unwrap().parent().unwrap(),
-            );
-            "tools/pare_llvm_driver.py"
+    let (enabled, ir) = configuration();
+    let mut cmd =
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) && enabled && eligible(&args, ir)
+        {
+            let root = env::var_os("PARE_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+            let python = env::var_os("PARE_PYTHON").unwrap_or_else(|| "python3".into());
+            let mut cmd = Command::new(python);
+            let driver = if ir {
+                cmd.env(
+                    "PARE_BIN_DIR",
+                    env::current_exe().unwrap().parent().unwrap(),
+                );
+                "tools/pare_llvm_driver.py"
+            } else {
+                "tools/pare_wrap_gen.py"
+            };
+            cmd.arg(root.join(driver)).arg(compiler);
+            cmd
         } else {
-            "tools/pare_wrap_gen.py"
+            Command::new(compiler)
         };
-        cmd.arg(root.join(driver)).arg(compiler);
-        cmd
-    } else {
-        Command::new(compiler)
-    };
     cmd.args(args);
     #[cfg(unix)]
     {
@@ -153,7 +172,20 @@ mod tests {
             &cmd.split_whitespace()
                 .map(OsString::from)
                 .collect::<Vec<_>>(),
+            configuration().1,
         )
+    }
+
+    #[test]
+    fn auto_defaults_and_overrides() {
+        assert_eq!(settings(None, None, true), (true, true));
+        assert_eq!(settings(None, None, false), (false, false));
+        assert_eq!(settings(Some("0".as_ref()), None, true), (false, true));
+        assert_eq!(settings(None, Some("wrap".as_ref()), true), (true, false));
+        assert_eq!(
+            settings(Some("1".as_ref()), Some("ir".as_ref()), false),
+            (true, true)
+        );
     }
 
     #[test]
@@ -177,8 +209,7 @@ mod tests {
         if env::var_os("PARE_CRATES").is_none() {
             assert_eq!(
                 selected("--crate-name dependency --crate-type lib --emit=metadata --emit link"),
-                env::var("PARE_MODE").as_deref() == Ok("ir")
-                    || env::var("PARE_AUTO").as_deref() == Ok("1")
+                configuration().1 || env::var("PARE_AUTO").as_deref() == Ok("1")
             );
         }
     }
