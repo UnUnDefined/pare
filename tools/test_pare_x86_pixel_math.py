@@ -888,5 +888,370 @@ exit:
         self.assertEqual(r.z3_status, "sat")
 
 
+class TestIter15SoundnessRegressions(unittest.TestCase):
+    """Permanent regression tests for Iter 15 Fable red-team defects P1-P6 and 64B loop coverage."""
+
+    _HDR = (
+        'target triple = "x86_64-unknown-linux-gnu"\n'
+    )
+    _ATTR = (
+        'attributes #0 = { nounwind "target-features"="+avx2,+avx,+sse4.2,+sse4.1,+ssse3,+sse3,+sse2" }\n'
+    )
+
+    def test_p1_store_before_load_disables_inplace_exemption(self) -> None:
+        # Store to q+0 precedes load from p+0 -> MUST NOT emit `icmp eq` in-place exemption!
+        ir_interleaved = self._HDR + """
+define void @swap_rb_interleaved(ptr %dst, ptr %src, i64 %n) #0 {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %off = shl i64 %i, 2
+  %p0 = getelementptr inbounds i8, ptr %src, i64 %off
+  %p1 = getelementptr inbounds i8, ptr %p0, i64 1
+  %p2 = getelementptr inbounds i8, ptr %p0, i64 2
+  %p3 = getelementptr inbounds i8, ptr %p0, i64 3
+  %q0 = getelementptr inbounds i8, ptr %dst, i64 %off
+  %q1 = getelementptr inbounds i8, ptr %q0, i64 1
+  %q2 = getelementptr inbounds i8, ptr %q0, i64 2
+  %q3 = getelementptr inbounds i8, ptr %q0, i64 3
+  %b = load i8, ptr %p2, align 1
+  store i8 %b, ptr %q0, align 1
+  %g = load i8, ptr %p1, align 1
+  store i8 %g, ptr %q1, align 1
+  %r = load i8, ptr %p0, align 1
+  store i8 %r, ptr %q2, align 1
+  %a = load i8, ptr %p3, align 1
+  store i8 %a, ptr %q3, align 1
+  %i.next = add nuw i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+""" + self._ATTR
+        rew, sites, _, _ = ir_rewrite.rewrite(ir_interleaved)
+        self.assertEqual(len(sites), 1, "disjoint fast path should still be emitted")
+        self.assertNotIn("_same0 = icmp eq i64", rew, "P1: store-before-load MUST NOT grant dst==src exemption!")
+
+        # Control: all 4 loads strictly precede all 4 stores -> in-place exemption IS allowed.
+        ir_clean = self._HDR + """
+define void @swap_rb_clean(ptr %dst, ptr %src, i64 %n) #0 {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %off = shl i64 %i, 2
+  %p0 = getelementptr inbounds i8, ptr %src, i64 %off
+  %p1 = getelementptr inbounds i8, ptr %p0, i64 1
+  %p2 = getelementptr inbounds i8, ptr %p0, i64 2
+  %p3 = getelementptr inbounds i8, ptr %p0, i64 3
+  %q0 = getelementptr inbounds i8, ptr %dst, i64 %off
+  %q1 = getelementptr inbounds i8, ptr %q0, i64 1
+  %q2 = getelementptr inbounds i8, ptr %q0, i64 2
+  %q3 = getelementptr inbounds i8, ptr %q0, i64 3
+  %r = load i8, ptr %p0, align 1
+  %g = load i8, ptr %p1, align 1
+  %b = load i8, ptr %p2, align 1
+  %a = load i8, ptr %p3, align 1
+  store i8 %b, ptr %q0, align 1
+  store i8 %g, ptr %q1, align 1
+  store i8 %r, ptr %q2, align 1
+  store i8 %a, ptr %q3, align 1
+  %i.next = add nuw i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+""" + self._ATTR
+        rew_clean, sites_clean, _, _ = ir_rewrite.rewrite(ir_clean)
+        self.assertEqual(len(sites_clean), 1)
+        self.assertIn("_same0 = icmp eq i64", rew_clean)
+
+        # Same-SSA base pointer with load-after-store -> MUST be rejected outright!
+        ir_same_ssa = ir_interleaved.replace("ptr %dst, ptr %src", "ptr %dst").replace("ptr %src", "ptr %dst")
+        _, sites_same, _, _ = ir_rewrite.rewrite(ir_same_ssa)
+        self.assertEqual(sites_same, [], "P1: same-SSA in-place loop with load after store must be rejected!")
+
+        # Unrolled 2x add_wrap where lane 1 loads occur AFTER lane 0 store -> NO in-place exemption!
+        ir_add_unroll = self._HDR + """
+define void @add_unroll2(ptr %dst, ptr %a, ptr %b, i64 %n) #0 {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %a0p = getelementptr inbounds i8, ptr %a, i64 %i
+  %b0p = getelementptr inbounds i8, ptr %b, i64 %i
+  %d0p = getelementptr inbounds i8, ptr %dst, i64 %i
+  %a0 = load i8, ptr %a0p, align 1
+  %b0 = load i8, ptr %b0p, align 1
+  %s0 = add i8 %a0, %b0
+  store i8 %s0, ptr %d0p, align 1
+  %i1 = or disjoint i64 %i, 1
+  %a1p = getelementptr inbounds i8, ptr %a, i64 %i1
+  %b1p = getelementptr inbounds i8, ptr %b, i64 %i1
+  %d1p = getelementptr inbounds i8, ptr %dst, i64 %i1
+  %a1 = load i8, ptr %a1p, align 1
+  %b1 = load i8, ptr %b1p, align 1
+  %s1 = add i8 %a1, %b1
+  store i8 %s1, ptr %d1p, align 1
+  %i.next = add nuw i64 %i, 2
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+""" + self._ATTR
+        rew_au, sites_au, _, _ = ir_rewrite.rewrite(ir_add_unroll)
+        self.assertEqual(len(sites_au), 1)
+        self.assertNotIn("_same0 = icmp eq i64", rew_au, "P1 (add_wrap): load after store must not grant inplace!")
+
+    def test_p2_nonzero_start_only_shifts_buffers_indexed_by_primary_counter(self) -> None:
+        # %dst is walked by its own pointer PHI (starting at %dst); %src is indexed by %i starting at %start.
+        ir_d2 = self._HDR + """
+define void @gray_from_p2(ptr %dst, ptr %src, i64 %start, i64 %end) #0 {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ %start, %entry ], [ %i.next, %loop ]
+  %q = phi ptr [ %dst, %entry ], [ %q.next, %loop ]
+  %off3 = mul i64 %i, 3
+  %p0 = getelementptr inbounds i8, ptr %src, i64 %off3
+  %p1 = getelementptr inbounds i8, ptr %p0, i64 1
+  %p2 = getelementptr inbounds i8, ptr %p0, i64 2
+  %r8 = load i8, ptr %p0, align 1
+  %g8 = load i8, ptr %p1, align 1
+  %b8 = load i8, ptr %p2, align 1
+  %r = zext i8 %r8 to i32
+  %g = zext i8 %g8 to i32
+  %b = zext i8 %b8 to i32
+  %mr = mul nsw i32 %r, 77
+  %mg = mul nsw i32 %g, 150
+  %mb = mul nsw i32 %b, 29
+  %s1 = add nsw i32 %mr, %mg
+  %s2 = add nsw i32 %s1, %mb
+  %s3 = add nsw i32 %s2, 128
+  %sh = ashr i32 %s3, 8
+  %c1 = tail call i32 @llvm.smax.i32(i32 %sh, i32 0)
+  %c2 = tail call i32 @llvm.umin.i32(i32 %c1, i32 255)
+  %out8 = trunc i32 %c2 to i8
+  store i8 %out8, ptr %q, align 1
+  %q.next = getelementptr inbounds i8, ptr %q, i64 1
+  %i.next = add nuw i64 %i, 1
+  %done = icmp eq i64 %i.next, %end
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+""" + self._ATTR
+        rew, sites, _, _ = ir_rewrite.rewrite(ir_d2)
+        self.assertEqual(len(sites), 1)
+        self.assertIn("getelementptr i8, ptr %src, i64 %__pare_pm_1_ioff0", rew)
+        self.assertNotIn("getelementptr i8, ptr %dst", rew, "P2: pointer-PHI buffer %dst must NOT be shifted by %start!")
+        self.assertIn("icmp ult i64 %start, %end", rew)
+        self.assertIn("(ptr %dst, ptr %__pare_pm_1_in0, i64 %__pare_pm_1_n)", rew)
+
+        # Reverse: %src is walked by pointer PHI, %dst is indexed by %i starting at %start.
+        ir_inv = self._HDR + """
+define void @inv_ptr_p2(ptr %dst, ptr %src, i64 %start, i64 %end) #0 {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ %start, %entry ], [ %i.next, %loop ]
+  %p = phi ptr [ %src, %entry ], [ %p.next, %loop ]
+  %v = load i8, ptr %p, align 1
+  %nv = xor i8 %v, -1
+  %q = getelementptr inbounds i8, ptr %dst, i64 %i
+  store i8 %nv, ptr %q, align 1
+  %p.next = getelementptr inbounds i8, ptr %p, i64 1
+  %i.next = add nuw i64 %i, 1
+  %done = icmp eq i64 %i.next, %end
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+""" + self._ATTR
+        rew2, sites2, _, _ = ir_rewrite.rewrite(ir_inv)
+        self.assertEqual(len(sites2), 1)
+        self.assertIn("getelementptr i8, ptr %dst, i64 %start", rew2)
+        self.assertNotIn("getelementptr i8, ptr %src", rew2, "P2: pointer-PHI buffer %src must NOT be shifted by %start!")
+        self.assertIn("(ptr %__pare_pm_1_dst, ptr %src, i64 %__pare_pm_1_n)", rew2)
+
+    def test_p3_lin8_store_to_input_rejected(self) -> None:
+        # Straight-line 8-point linear transform that also mutates %in[0] -> MUST be rejected!
+        lines = [self._HDR, "define void @row_mut_in(ptr %out, ptr %in) #0 {", "start:"]
+        for j in range(8):
+            if j == 0:
+                lines.append("  %x0 = load i32, ptr %in, align 4")
+            else:
+                lines.append(f"  %p{j} = getelementptr inbounds i32, ptr %in, i64 {j}")
+                lines.append(f"  %x{j} = load i32, ptr %p{j}, align 4")
+        for k in range(8):
+            lines.append(f"  %y{k} = add i32 %x{k}, %x{(k + 1) % 8}")
+            if k == 0:
+                lines.append("  store i32 %y0, ptr %out, align 4")
+            else:
+                lines.append(f"  %o{k} = getelementptr inbounds i32, ptr %out, i64 {k}")
+                lines.append(f"  store i32 %y{k}, ptr %o{k}, align 4")
+        lines.append("  store i32 0, ptr %in, align 4")
+        lines.extend(["  ret void", "}", self._ATTR])
+        _, sites, _, _ = ir_rewrite.rewrite("\n".join(lines))
+        self.assertEqual(sites, [], "P3: 8-point transform writing to input pointer must be rejected!")
+
+    def test_p4_lin8_alloca_narrow_overwrite_modeled_by_byte(self) -> None:
+        # Exact H1 shape: store i32 %x0 to %tmp, overwrite upper 16 bits with store i16 0, load i32 %tmp.
+        ir_h1 = self._HDR + """
+define void @row_narrow_spill(ptr %out, ptr %in) #0 {
+start:
+  %tmp = alloca [8 x i32], align 4
+  %x0 = load i32, ptr %in, align 4
+  %p1 = getelementptr inbounds i32, ptr %in, i64 1
+  %x1 = load i32, ptr %p1, align 4
+  %p2 = getelementptr inbounds i32, ptr %in, i64 2
+  %x2 = load i32, ptr %p2, align 4
+  %p3 = getelementptr inbounds i32, ptr %in, i64 3
+  %x3 = load i32, ptr %p3, align 4
+  %p4 = getelementptr inbounds i32, ptr %in, i64 4
+  %x4 = load i32, ptr %p4, align 4
+  %p5 = getelementptr inbounds i32, ptr %in, i64 5
+  %x5 = load i32, ptr %p5, align 4
+  %p6 = getelementptr inbounds i32, ptr %in, i64 6
+  %x6 = load i32, ptr %p6, align 4
+  %p7 = getelementptr inbounds i32, ptr %in, i64 7
+  %x7 = load i32, ptr %p7, align 4
+  store i32 %x0, ptr %tmp, align 4
+  %th = getelementptr inbounds i8, ptr %tmp, i64 2
+  store i16 0, ptr %th, align 2
+  %t0 = load i32, ptr %tmp, align 4
+  store i32 %t0, ptr %out, align 4
+  %s1 = add i32 %t0, %x1
+  %o1 = getelementptr inbounds i32, ptr %out, i64 1
+  store i32 %s1, ptr %o1, align 4
+  %s2 = add i32 %t0, %x2
+  %o2 = getelementptr inbounds i32, ptr %out, i64 2
+  store i32 %s2, ptr %o2, align 4
+  %s3 = add i32 %t0, %x3
+  %o3 = getelementptr inbounds i32, ptr %out, i64 3
+  store i32 %s3, ptr %o3, align 4
+  %s4 = add i32 %t0, %x4
+  %o4 = getelementptr inbounds i32, ptr %out, i64 4
+  store i32 %s4, ptr %o4, align 4
+  %s5 = add i32 %t0, %x5
+  %o5 = getelementptr inbounds i32, ptr %out, i64 5
+  store i32 %s5, ptr %o5, align 4
+  %s6 = add i32 %t0, %x6
+  %o6 = getelementptr inbounds i32, ptr %out, i64 6
+  store i32 %s6, ptr %o6, align 4
+  %s7 = add i32 %t0, %x7
+  %o7 = getelementptr inbounds i32, ptr %out, i64 7
+  store i32 %s7, ptr %o7, align 4
+  ret void
+}
+""" + self._ATTR
+        _, sites, _, _ = ir_rewrite.rewrite(ir_h1)
+        self.assertEqual(sites, [], "P4: narrow alloca overwrite must not be masked by stale wide slot!")
+
+        # Control: clean full-width alloca spill (without narrow overwrite) is still proved & accepted!
+        ir_clean_spill = ir_h1.replace("  store i16 0, ptr %th, align 2\n", "")
+        _, sites_ok, _, _ = ir_rewrite.rewrite(ir_clean_spill)
+        self.assertEqual(len(sites_ok), 1, "clean full-width alloca spill should remain accepted")
+
+    def test_p5_lin8_shift_31_clean_reject_not_exception(self) -> None:
+        # Shift 31 must return a clean rejection, never raise ValueError, and must not abort other functions!
+        lines = [self._HDR, "define void @sign_rows_s31(ptr %out, ptr %in) #0 {", "start:"]
+        for j in range(8):
+            if j == 0:
+                lines.append("  %x0 = load i32, ptr %in, align 4")
+            else:
+                lines.append(f"  %p{j} = getelementptr inbounds i32, ptr %in, i64 {j}")
+                lines.append(f"  %x{j} = load i32, ptr %p{j}, align 4")
+        for k in range(8):
+            lines.append(f"  %s{k} = add i32 %x{k}, %x{(k + 1) % 8}")
+            lines.append(f"  %y{k} = ashr i32 %s{k}, 31")
+            if k == 0:
+                lines.append("  store i32 %y0, ptr %out, align 4")
+            else:
+                lines.append(f"  %o{k} = getelementptr inbounds i32, ptr %out, i64 {k}")
+                lines.append(f"  store i32 %y{k}, ptr %o{k}, align 4")
+        lines.extend(["  ret void", "}"])
+        lines.append("""
+define void @good_invert(ptr %dst, ptr %src, i64 %n) #0 {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %p = getelementptr inbounds i8, ptr %src, i64 %i
+  %v = load i8, ptr %p, align 1
+  %nv = xor i8 %v, -1
+  %q = getelementptr inbounds i8, ptr %dst, i64 %i
+  store i8 %nv, ptr %q, align 1
+  %i.next = add nuw i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+""")
+        lines.append(self._ATTR)
+        _, sites, _, _ = ir_rewrite.rewrite("\n".join(lines))
+        self.assertEqual([s["function"] for s in sites], ["good_invert"])
+
+    def test_p6_loop_variant_exit_bound_rejected(self) -> None:
+        ir_m2 = self._HDR + """
+define void @invert_until_m2(ptr %dst, ptr %src) #0 {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %p = getelementptr inbounds i8, ptr %src, i64 %i
+  %x = load i8, ptr %p, align 1
+  %nx = xor i8 %x, -1
+  %q = getelementptr inbounds i8, ptr %dst, i64 %i
+  store i8 %nx, ptr %q, align 1
+  %i.next = add nuw i64 %i, 1
+  %bound = zext i8 %x to i64
+  %done = icmp eq i64 %i.next, %bound
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+""" + self._ATTR
+        _, sites, _, rejected = ir_rewrite.rewrite(ir_m2)
+        self.assertEqual(sites, [], "P6: loop-variant exit bound must be rejected!")
+        self.assertTrue(any("not loop-invariant" in str(r.get("reason", "")) for r in rejected), rejected)
+
+    def test_audit_lead_64b_unrolled_scanline_body_and_backedge_coverage(self) -> None:
+        for mode in ("add_wrap", "sub_wrap", "avg_floor_sub", "avg_floor_add"):
+            sp = ScanlineFilterSpec(mode)
+            lens = proof._decoded_lengths(sp)
+            for required_len in (64, 65, 128, 129):
+                self.assertIn(required_len, lens, f"{mode} must cover 64B loop body & backedge")
+            expected_inplace = mode in ("add_wrap", "sub_wrap")
+            self.assertEqual(proof._check_inplace(sp), expected_inplace)
+
+        # Verify default lengths catch bugs BOTH inside .Lvec64 body AND on .Lvec64 backedge!
+        sp_add = ScanlineFilterSpec("add_wrap")
+        k_add = synth_pixel_kernel(sp_add)
+        r_ok = smt_verify.verify_pixel_kernel(k_add, sp_add, check_inplace=True)
+        self.assertTrue(r_ok.verified, r_ok)
+
+        bad_body = k_add.asm_source.replace("vpaddb ymm2, ymm2, ymm3", "vpsubb ymm2, ymm2, ymm3")
+        self.assertNotEqual(bad_body, k_add.asm_source)
+        k_bad_body = _mk_kernel(k_add.family, "bad_64b_body", ("avx2",), 64, bad_body, "")
+        r_body = smt_verify.verify_pixel_kernel(k_bad_body, sp_add)
+        self.assertFalse(r_body.verified)
+        self.assertEqual(r_body.bitwuzla_status, "sat")
+        self.assertEqual(r_body.z3_status, "sat")
+
+        bad_back = k_add.asm_source.replace("add rsi, 64", "add rsi, 32")
+        self.assertNotEqual(bad_back, k_add.asm_source)
+        k_bad_back = _mk_kernel(k_add.family, "bad_64b_backedge", ("avx2",), 64, bad_back, "")
+        r_back = smt_verify.verify_pixel_kernel(k_bad_back, sp_add)
+        self.assertFalse(r_back.verified)
+        self.assertEqual(r_back.bitwuzla_status, "sat")
+        self.assertEqual(r_back.z3_status, "sat")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

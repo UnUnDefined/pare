@@ -366,7 +366,9 @@ def _decoded_lengths(spec: PixelSpec) -> Tuple[int, ...]:
     if isinstance(spec, ScanlineFilterSpec) and spec.mode in (
         "add_wrap", "sub_wrap", "avg_floor_sub", "avg_floor_add",
     ):
-        return (0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33)
+        # Exercise scalar tail, 32-byte remainder, 64-byte unrolled loop body,
+        # combined 64+32+tail (97), and 2x 64-byte backedge (128, 129).
+        return (0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 65, 97, 128, 129)
     return (0, 1, 7, 8, 9, 15, 16, 17)
 
 
@@ -374,6 +376,8 @@ def _check_inplace(spec: PixelSpec) -> bool:
     if isinstance(spec, (Swizzle4Spec, AlphaPremulSpec)):
         return True
     if isinstance(spec, AffinePixelSpec) and spec.c_in == 1 and spec.c_out == 1:
+        return True
+    if isinstance(spec, ScanlineFilterSpec) and spec.mode in ("add_wrap", "sub_wrap"):
         return True
     return False
 
