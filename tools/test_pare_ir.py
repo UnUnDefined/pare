@@ -142,7 +142,7 @@ static LIVE: std::sync::LazyLock<[u8;256]> = std::sync::LazyLock::new(||TABLE);
     {iterator} (({expr}) ^ 7).count_ones() as u64).sum()
 }}
 """
-    for ty in ("i32", "u32", "i64"):
+    for ty in ("i32", "u32", "i64", "u64"):
         for op in ("add", "sub"):
             src += f"""
 #[no_mangle] pub fn safe_{op}_{ty}(x:&mut [{ty}],y:&[{ty}])->Option<()> {{
@@ -265,7 +265,7 @@ class IrTests(unittest.TestCase):
             "i": "ai:dot_i8_i8", "u": "ai:dot_u8_i8", "w": "ai:dot_i16",
             "fail": "checked:overflow_map",
             **{f"safe_{op}_{ty}": f"checked:{op}_{ty}" for op in ("add", "sub")
-               for ty in ("i32", "u32", "i64")},
+               for ty in ("i32", "u32", "i64", "u64")},
             **{f"bits_{op}t": f"bitset:{op}popcnt_u64"
                for op in ("", "and_", "or_", "xor_", "andnot_")},
             "cardinal32": "bitset:popcnt_u64", "dot64": "fp:dot_f64", "dotf64": "fp:dot_f64",
@@ -381,6 +381,198 @@ done:
         for f in findings:
             self.assertEqual(f["rewrite_spec"]["ssa_args"][-1], {"name": "%k", "ty": "i32"})
             self.assertFalse(f["rewrite_spec"]["can_rewrite_loop"])
+
+    def test_split_searches(self):
+        ll = self.work / "search.ll"
+        index = """
+define i64 @NAME(ptr %base, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %step ]
+  %more = icmp ult i64 %i, %n
+  br i1 %more, label %read, label %miss
+read:
+  %p = getelementptr i8, ptr %base, i64 %i
+  %byte = load i8, ptr %p
+  %hit = icmp eq i8 %byte, 7
+  br i1 %hit, label %found, label %step
+step:
+  %next = add i64 %i, 1
+  br label %loop
+found:
+  ret i64 %i
+miss:
+  ret i64 %n
+}
+"""
+        ptr = """
+define ptr @raw(ptr %base, ptr %end) {
+entry:
+  br label %loop
+loop:
+  %p = phi ptr [ %base, %entry ], [ %next, %step ]
+  %byte = load i8, ptr %p
+  %hit = icmp slt i8 %byte, 0
+  br i1 %hit, label %found, label %step
+step:
+  %next = getelementptr i8, ptr %p, i64 1
+  %more = icmp ne ptr %next, %end
+  br i1 %more, label %loop, label %miss
+found:
+  ret ptr %p
+miss:
+  ret ptr %end
+}
+"""
+        dual = (ptr.replace("ptr @raw(ptr %base, ptr %end)", "i64 @dual(ptr %base, i64 %n)")
+                .replace("entry:\n", "entry:\n  %end = getelementptr i8, ptr %base, i64 %n\n")
+                .replace("loop:\n", "loop:\n  %i = phi i64 [ 0, %entry ], [ %j, %step ]\n")
+                .replace("step:\n", "step:\n  %j = add i64 %i, 1\n")
+                .replace("ret ptr %p", "%r = phi i64 [ %i, %loop ]\n  ret i64 %r")
+                .replace("ret ptr %end", "ret i64 %n"))
+        cases = []
+        for k in range(2, 5):
+            arms = "".join(f"    i8 {j}, label %found\n" for j in range(k))
+            cases.append(dual.replace("@dual", f"@switch{k}").replace(
+                "  %hit = icmp slt i8 %byte, 0\n  br i1 %hit, label %found, label %step",
+                f"  switch i8 %byte, label %step [\n{arms}  ]"))
+        ll.write_text(ptr + dual + "".join(cases) + index.replace("NAME", "index")
+                      + index.replace("NAME", "escape").replace("ret i64 %i",
+                        "%v = zext i8 %byte to i64\n  %r = add i64 %v, %i\n  ret i64 %r")
+                      + index.replace("NAME", "reverse").replace("icmp ult", "icmp ugt"))
+        specs = {f["symbol"]: f["rewrite_spec"] for f in scan(ll)["findings"]}
+        self.assertEqual(set(specs), {"raw", "index", "dual", "switch2", "switch3",
+                                     "switch4", "escape", "reverse"})
+        for name, spec in specs.items():
+            self.assertEqual(spec["can_rewrite_loop"], name not in ("escape", "reverse"), name)
+            if not spec["can_rewrite_loop"]:
+                continue
+            self.assertEqual(spec["exit_mode"], "split_ult_len")
+            self.assertEqual((spec["early_exit_bb"], spec["exit_bb"]), ("found", "miss"))
+            self.assertEqual(set(spec["body_bbs"]), {"loop", "step", "read"} if name == "index"
+                             else {"loop", "step"})
+            self.assertEqual(spec["cert_ready"], spec["cert_available"])
+            if name.startswith("switch"):
+                self.assertEqual(spec["cert_key"], "bytes:find_first_delim" + name[-1])
+                self.assertEqual(len(spec["ssa_args"]), 2 + int(name[-1]))
+        self.assertEqual(specs["raw"]["ssa_args"][1],
+                         {"op": "ptrdiff", "base": "%base", "end": "%end", "ty": "i64"})
+        self.assertEqual(specs["dual"]["ssa_args"][1]["name"], "%n")
+        self.assertEqual(specs["dual"]["result_phi"]["incoming"], "%i")
+        self.assertEqual(specs["index"]["live_outs"], [{"name": "%i", "ty": "i64"}])
+
+    def test_checked_two_exits_and_unrolling(self):
+        def kernel(op, ty, u):
+            t = "i" + ty[1:]
+            pair = f"{{ {t}, i1 }}"
+            intrinsic = ("s" if ty.startswith("i") else "u") + op
+            name = f"{op}_{ty}_{u}"
+            text = f"""
+define i64 @{name}(ptr noalias %a, ptr noalias %b, ptr noalias %out, i64 %n) {{
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %write{u-1} ]
+"""
+            errors = []
+            for j in range(u):
+                idx = "%i" if j == 0 else f"%i{j}"
+                pred = "%loop" if j == 0 else f"%write{j-1}"
+                errors.append(f"[ {idx}, {pred} ]")
+                if j:
+                    text += f"  {idx} = or disjoint i64 %i, {j}\n"
+                text += f"""  %ap{j} = getelementptr {t}, ptr %a, i64 {idx}
+  %bp{j} = getelementptr {t}, ptr %b, i64 {idx}
+  %x{j} = load {t}, ptr %ap{j}
+  %y{j} = load {t}, ptr %bp{j}
+  %pair{j} = call {pair} @llvm.{intrinsic}.with.overflow.{t}({t} %x{j}, {t} %y{j})
+  %flag{j} = extractvalue {pair} %pair{j}, 1
+  br i1 %flag{j}, label %error, label %write{j}
+write{j}:
+  %v{j} = extractvalue {pair} %pair{j}, 0
+  %dst{j} = getelementptr {t}, ptr %out, i64 {idx}
+  store {t} %v{j}, ptr %dst{j}
+"""
+            return text + f"""  %next = add i64 %i, {u}
+  %done = icmp eq i64 %next, %n
+  br i1 %done, label %end, label %loop
+error:
+  %k = phi i64 {", ".join(errors)}
+  ret i64 %k
+end:
+  ret i64 %next
+}}
+"""
+        ll = self.work / "checked.ll"
+        all_maps = "".join(kernel(op, ty, u) for op in ("add", "sub")
+                           for ty in ("u32", "i32", "u64", "i64") for u in (1, 2, 4))
+        example = kernel("sub", "i64", 2).replace("@sub_i64_2", "@NAME")
+        ll.write_text(all_maps + example.replace("NAME", "alias").replace(" noalias", "")
+                      + example.replace("NAME", "index").replace("[ %i1, %write0 ]", "[ %i, %write0 ]")
+                      + example.replace("NAME", "partial").replace("icmp eq", "icmp uge"))
+        fs = scan(ll)["findings"]
+        self.assertEqual(len(fs), 27)
+        for f in fs:
+            spec = f["rewrite_spec"]
+            name = f["symbol"]
+            if name in ("alias", "index", "partial"):
+                self.assertFalse(spec["can_rewrite_loop"], name)
+                continue
+            key, unroll = name.rsplit("_", 1)
+            self.assertTrue(spec["cert_ready"], name)
+            self.assertEqual(f["details"]["unroll"], int(unroll))
+            self.assertEqual(spec["cert_key"], "checked:" + key)
+            self.assertEqual(spec["live_outs"], [{"name": "%next", "ty": "i64",
+                                                   "edge": "normal", "value": "%n"}])
+            self.assertEqual(spec["exit_mode"], "split_ult_len")
+            self.assertEqual((spec["overflow_exit_bb"], spec["normal_exit_bb"]), ("error", "end"))
+            self.assertEqual([a["name"] for a in spec["ssa_args"]], ["%a", "%b", "%out", "%n"])
+
+    def test_wrapping_sum_and_trip_bounds(self):
+        template = """
+define TYPE @NAME(ptr %a, i64 %n) {
+entry:
+  %mask = and i64 %n, 7
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %a0 = phi TYPE [ 0, %entry ], [ %sum, %loop ]
+  %p = getelementptr TYPE, ptr %a, i64 %i
+  %v = load TYPE, ptr %p
+  %sum = add TYPE %v, %a0
+  %next = add i64 %i, 1
+  %done = icmp eq i64 %next, LIMIT
+  br i1 %done, label %exit, label %loop
+exit:
+  %r = phi TYPE [ %sum, %loop ]
+  ret TYPE %r
+}
+"""
+        def code(name, limit="%n", ty="i32"):
+            return template.replace("TYPE", ty).replace("NAME", name).replace("LIMIT", limit)
+        ll = self.work / "sums.ll"
+        ll.write_text(code("plain") + code("short", "15") + code("boundary", "16")
+                      + code("masked", "%mask") + code("long", "%mask").replace(", 7", ", 31")
+                      + code("seed").replace("i32 [ 0,", "i32 [ 1,")
+                      + code("direct", ty="i64").replace(
+                          "%r = phi i64 [ %sum, %loop ]\n  ret i64 %r", "ret i64 %sum")
+                      + code("poison").replace("add i32", "add nsw i32"))
+        fs = {f["symbol"]: f for f in scan(ll)["findings"]}
+        self.assertEqual(len(fs), 8)
+        self.assertFalse(fs.pop("poison")["class"].startswith("reduce:"))
+        for name, f in fs.items():
+            self.assertEqual(f["class"], "reduce:sum_u64_wrapping" if name == "direct"
+                             else "reduce:sum_u32_wrapping")
+            if name in ("short", "masked"):
+                self.assertFalse(f["actionable"])
+                self.assertEqual(f["cost_gate"], "remainder_epilogue")
+                self.assertIsNone(f["rewrite_spec"])
+            else:
+                self.assertTrue(f["actionable"])
+                spec = f["rewrite_spec"]
+                self.assertEqual(spec["cert_ready"], name != "seed")
+                self.assertEqual(spec["exit_mode"], "single")
 
     def test_lookup_requires_every_byte(self):
         ll = self.work / "lookup.ll"
@@ -607,7 +799,8 @@ miss:
             return {p: p.read_bytes() if p.is_file() else None for p in project.rglob("*")}
         before = snapshot()
         report = self.work / "project.json"
-        subprocess.run(["cargo", "pare", "scan", project, "--out", report], check=True, cwd=ROOT)
+        subprocess.run(["cargo", "pare", "scan", project, "--out", report], check=True, cwd=ROOT,
+                       env=dict(os.environ, PARE_PYTHON=sys.executable))
         self.assertEqual(before, snapshot())
         data = json.loads(report.read_text())
         self.assertGreaterEqual(len(data["reports"]), 2)
@@ -636,7 +829,10 @@ class TrainControls(unittest.TestCase):
                         continue
                     for f in fs:
                         self.assertEqual(f["class"], "bytes:find_first_delim1")
-                        self.assertFalse(f["rewrite_spec"]["can_rewrite_loop"])
+                        spec = f["rewrite_spec"]
+                        self.assertTrue(spec["cert_ready"])
+                        self.assertEqual(spec["exit_mode"], "split_ult_len")
+                        self.assertNotEqual(spec["early_exit_bb"], spec["exit_bb"])
                         self.assertIn("read_line", f["demangled_hint"])
                         text = next(fn.split("\n}")[0] for fn in path.read_text().split("\ndefine ")
                                     if "@" + f["symbol"] + "(" in fn.partition("\n")[0])
@@ -708,12 +904,22 @@ class HarvestTests(unittest.TestCase):
                                                   "checked:add_i32": 14, "checked:sub_i32": 14,
                                                   "checked:add_i64": 40, "checked:sub_i64": 56,
                                                   "checked:add_u32": 4, "checked:sub_u32": 2,
+                                                  "checked:add_u64": 4, "checked:sub_u64": 2,
                                                   "checked:overflow_reduce": 46})
                         for f in fs:
                             early = f["class"] != "checked:overflow_reduce"
                             self.assertEqual(f["details"]["early_exit"], early)
                             self.assertEqual("collect_overflowing" in f["symbol"], not early)
-                            self.assertEqual(f["actionable"], early)
+                            tail = ".epil" in f["block"]
+                            self.assertEqual(f["actionable"], early and not tail)
+                            if tail and early:
+                                self.assertEqual(f["cost_gate"], "remainder_epilogue")
+                            elif early and f["class"] != "checked:overflow_map":
+                                spec = f["rewrite_spec"]
+                                self.assertTrue(spec["cert_available"])
+                                self.assertNotEqual(spec["normal_exit_bb"], spec["overflow_exit_bb"])
+                                # These loops also spill to error-reporting slots.
+                                self.assertFalse(spec["can_rewrite_loop"])
                     self.check_witnesses(ll, fs)
 
     def check_witnesses(self, path, findings):
@@ -752,8 +958,8 @@ class HarvestTests(unittest.TestCase):
                     self.assertEqual((a, b), ("acc", "elem"))
                     self.assertIn(" = mul " if op == "mul" else "@llvm." +
                                   ({"min": "umin", "max": "umax"}.get(op, op)) + ".", header)
-                elif kind in ("checked:add_u32", "checked:sub_u32"):
-                    self.assertRegex(header, r"icmp (ult|uge) i32")
+                elif kind.startswith(("checked:add_u", "checked:sub_u")):
+                    self.assertRegex(header, rf"icmp (ult|uge|ugt|ule) i{f['elem_bits']}")
                 elif kind.startswith("checked:"):
                     self.assertIn("@llvm." + f["details"]["operation"] + ".with.overflow.", header)
                     self.assertIn("extractvalue ", header)

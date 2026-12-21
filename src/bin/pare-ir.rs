@@ -85,8 +85,16 @@ impl Hit {
             128 => ("sse2_narrow", "narrow"),
             _ => ("scalar", "scalar"),
         };
-        let gate = if tail { "avx2_remainder" } else { gate };
-        let actionable = !tail && width < 256 && self.class != "checked:overflow_reduce";
+        let remainder = !tail && width == 0 && lp.remainder();
+        let gate = if remainder {
+            "remainder_epilogue"
+        } else if tail {
+            "avx2_remainder"
+        } else {
+            gate
+        };
+        let actionable =
+            !remainder && !tail && width < 256 && self.class != "checked:overflow_reduce";
         if only && !actionable {
             return None;
         }
@@ -600,6 +608,8 @@ fn typed(s: &str) -> (Ty<'_>, &str) {
 }
 #[derive(Clone, Copy, Default)]
 struct Inst<'a> {
+    block: usize,
+    nowrap: bool,
     id: &'a str,
     op: &'a str,
     ty: Ty<'a>,
@@ -617,6 +627,8 @@ impl<'a> Inst<'a> {
         let rhs = rhs.strip_prefix("tail ").unwrap_or(rhs);
         let (op, mut rest) = rhs.split_once(' ').unwrap_or((rhs, ""));
         let mut i = Self {
+            block,
+            nowrap: op == "add" && (rest.starts_with("nuw ") || rest.starts_with("nsw ")),
             id,
             op,
             ..Default::default()
@@ -725,7 +737,9 @@ impl<'a> Inst<'a> {
                     }
                     _ => {
                         i.a = ptr;
-                        i.b = word(typed(parts.next().unwrap_or("")).1);
+                        let (index_ty, index) = typed(parts.next().unwrap_or(""));
+                        i.b = word(index);
+                        i.c = index_ty.name;
                         if let Some(next) = parts.next().filter(|s| s.trim_start().starts_with('i'))
                         {
                             if i.b == "0" {
@@ -819,6 +833,16 @@ fn contiguous(xs: &mut [Access], reverse: bool) -> bool {
     (reverse || step > 0) && cursor - first.addr.delta == step.abs()
 }
 
+struct TripTest<'a> {
+    iv: Inst<'a>,
+    limit: &'a str,
+    exit: usize,
+    block: usize,
+    before_load: bool,
+    equal: bool,
+    step: i64,
+}
+
 struct Loop<'a> {
     ins: Vec<Inst<'a>>,
     defs: HashMap<&'a str, usize>,
@@ -842,7 +866,12 @@ impl<'a> Loop<'a> {
         };
         for &b in body {
             let block = &blocks[b];
+            let mut cases = false;
             for &s in &block.lines {
+                if cases {
+                    cases = !s.starts_with(']');
+                    continue;
+                }
                 let i = Inst::parse(s, b, body[0], &names);
                 if i.op == "effect" {
                     // A lazy table can have an acquire and a cold initialization
@@ -861,6 +890,19 @@ impl<'a> Loop<'a> {
                 }
                 if !i.id.is_empty() {
                     lp.defs.insert(i.id, lp.ins.len());
+                }
+                // A switch with a common match destination has one logical
+                // early exit. Keep distinct case destinations unsupported.
+                if i.op == "switch" {
+                    cases = true;
+                    if let [next, first, rest @ ..] = block.succ.as_slice() {
+                        if body.contains(next)
+                            && !body.contains(first)
+                            && rest.iter().all(|x| x == first)
+                        {
+                            lp.exits.push((i.id, true, *first));
+                        }
+                    }
                 }
                 if i.op == "br" && block.succ.len() == 2 {
                     for (k, &dest) in block.succ.iter().enumerate() {
@@ -1016,6 +1058,135 @@ impl<'a> Loop<'a> {
     fn ops<'b>(&'b self, op: &'b str) -> impl Iterator<Item = Inst<'a>> + 'b {
         self.ins.iter().copied().filter(move |i| i.op == op)
     }
+    fn outside(&self, id: &str) -> Option<Inst<'a>> {
+        if !id.starts_with('%') || self.defs.contains_key(id) {
+            return None;
+        }
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.lines)
+            .find(|s| s.split_once(" = ").is_some_and(|(name, _)| name == id))
+            .map(|line| Inst::parse(line, 0, 0, &[]))
+    }
+
+    // Normalize the continuation edge to IV != limit or IV <u limit.
+    // A comparison of the current IV is a trip test only before the load.
+    fn trip_tests(&self) -> impl Iterator<Item = TripTest<'a>> + '_ {
+        self.exits.iter().filter_map(|&(cond, yes, exit)| {
+            let cmp = self.def(cond)?;
+            let block = self.ops("br").find(|i| i.a == cond)?.block;
+            let equal = matches!((cmp.op, yes), ("eq", true) | ("ne", false));
+            cmp.pair().into_iter().find_map(|(v, limit)| {
+                let ordered = if v == cmp.a {
+                    matches!((cmp.op, yes), ("ult", false) | ("uge", true))
+                } else {
+                    matches!((cmp.op, yes), ("ugt", false) | ("ule", true))
+                };
+                if !(equal || ordered) || !self.invariant(limit) {
+                    return None;
+                }
+                let iv = self.ops("phi").find(|p| p.a == v || p.id == v)?;
+                let step = self.induction(iv)?;
+                let before_load = iv.id == v;
+                if before_load
+                    && (block != self.body[0]
+                        || self
+                            .ins
+                            .iter()
+                            .any(|i| i.block == block && matches!(i.op, "load" | "store")))
+                {
+                    return None;
+                }
+                Some(TripTest {
+                    iv,
+                    limit,
+                    exit,
+                    block,
+                    before_load,
+                    equal,
+                    step,
+                })
+            })
+        })
+    }
+
+    // A fully unrolled vector sibling has no natural loop and hence no
+    // recorded width. Trace the seed through an optional preheader PHI.
+    fn resumes_reduction(&self, pre: &Block) -> bool {
+        let reduced = |block: &Block, v: &str| {
+            v.starts_with('%')
+                && block.lines.iter().any(|s| {
+                    s.split_once(" = ")
+                        .is_some_and(|(id, rhs)| id == v && rhs.contains("@llvm.vector.reduce."))
+                })
+        };
+        self.ops("phi").any(|p| {
+            reduced(pre, p.b)
+                || pre.lines.iter().any(|s| {
+                    let Some((id, rhs)) = s.split_once(" = phi ") else {
+                        return false;
+                    };
+                    id == p.b
+                        && rhs.split('[').skip(1).any(|edge| {
+                            pre.pred
+                                .iter()
+                                .any(|&b| reduced(&self.blocks[b], word(edge)))
+                        })
+                })
+        })
+    }
+
+    fn remainder(&self) -> bool {
+        // LLVM can hoist a remainder mask several blocks above the loop.
+        let small = |v: &str| {
+            v.parse::<u64>().is_ok_and(|n| (1..16).contains(&n))
+                || self.outside(v).is_some_and(|i| match i.op {
+                    "and" => matches!(i.b, "1" | "3" | "7" | "15"),
+                    "urem" => matches!(i.b, "2" | "4" | "8" | "16"),
+                    _ => false,
+                })
+        };
+        if self.trip_tests().any(|t| {
+            t.iv.ty.integer()
+                && t.iv.ty.lanes == 1
+                && match t.step {
+                    1 => zero(t.iv.b) && small(t.limit),
+                    -1 => t.equal && zero(t.limit) && small(t.iv.b),
+                    _ => false,
+                }
+        }) {
+            return true;
+        }
+
+        // A prologue exit may feed the main loop. Require a remainder
+        // header or preheader and evidence of a separate or resumed IV.
+        let tagged = |bb: &Block| {
+            !bb.label.contains(".loopexit")
+                && bb
+                    .label
+                    .split('.')
+                    .any(|part| matches!(part, "epil" | "prol"))
+        };
+        let header = &self.blocks[self.body[0]];
+        for &b in header.pred.iter().filter(|b| !self.body.contains(b)) {
+            let pre = &self.blocks[b];
+            if self.resumes_reduction(pre) {
+                return true;
+            }
+            if tagged(header) || tagged(pre) {
+                let mut ivs = self.ops("phi").filter(|p| self.induction(*p).is_some());
+                if ivs
+                    .next()
+                    .is_some_and(|p| self.outside(p.b).is_some_and(|v| v.op == "phi"))
+                    || ivs.next().is_some()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     // LLVM often emits one or two remainder loops. Keep their actual
     // widths, but veto promotion if a preheader PHI resumes a wide loop.
     fn resumes_wide(&self) -> bool {
@@ -1277,12 +1448,7 @@ impl<'a> Loop<'a> {
     // Unsigned overflow may be canonicalized to a carry/borrow comparison.
     // Require the precise operands and polarity on the edge guarding the store.
     fn store_guard(&self, store: Inst<'a>, flag: Option<&str>) -> Option<(&'a str, bool)> {
-        let mut block = self.body.iter().copied().find(|&b| {
-            self.blocks[b]
-                .lines
-                .iter()
-                .any(|s| s.starts_with("store ") && word(typed(&s[6..]).1) == store.a)
-        })?;
+        let mut block = store.block;
         // Some unrolled loops check several flags before committing any
         // result. Walk only the single-predecessor chain, never the back edge.
         for _ in 0..self.body.len() {
@@ -1310,22 +1476,26 @@ impl<'a> Loop<'a> {
     }
     fn unsigned_check(&self, store: Inst<'a>) -> Option<Inst<'a>> {
         let mut v = self.def(store.a)?;
-        if v.ty.name != "i32" || v.ty.lanes != 1 || !matches!(v.op, "add" | "sub") {
+        if !matches!(v.ty.name, "i32" | "i64") || v.ty.lanes != 1 || !matches!(v.op, "add" | "sub")
+        {
             return None;
         }
         let (guard, exits_on_true) = self.store_guard(store, None)?;
         let cmp = self.def(guard)?;
-        let fail_true = match cmp.op {
-            "ult" => true,
-            "uge" => false,
+        if cmp.ty != v.ty {
+            return None;
+        }
+        let (lhs, rhs, fail_true) = match cmp.op {
+            "ult" | "uge" => (cmp.a, cmp.b, cmp.op == "ult"),
+            "ugt" | "ule" => (cmp.b, cmp.a, cmp.op == "ugt"),
             _ => return None,
         };
         if fail_true != exits_on_true {
             return None;
         }
         v.op = match v.op {
-            "add" if cmp.a == v.id && [v.a, v.b].contains(&cmp.b) => "uadd",
-            "sub" if cmp.a == v.a && cmp.b == v.b => "usub",
+            "add" if lhs == v.id && [v.a, v.b].contains(&rhs) => "uadd",
+            "sub" if lhs == v.a && rhs == v.b => "usub",
             _ => return None,
         };
         Some(v)
@@ -1407,21 +1577,25 @@ impl<'a> Loop<'a> {
                 (true, "usub", 32) => "checked:sub_u32",
                 (true, "sadd", 64) => "checked:add_i64",
                 (true, "ssub", 64) => "checked:sub_i64",
+                (true, "uadd", 64) => "checked:add_u64",
+                (true, "usub", 64) => "checked:sub_u64",
                 _ => "checked:overflow_map",
             },
             bits,
             format!(
-                r#""operation":{},"early_exit":{early},"scalar_lhs":{}"#,
+                r#""operation":{},"early_exit":{early},"unroll":{},"scalar_lhs":{}"#,
                 quote(operation?),
+                stores.len(),
                 !invariant[0].is_empty()
             ),
         );
-        hit.streams.push(stores[0].addr.base.into());
         for stream in &inputs {
             if let Some(load) = stream.first() {
                 hit.streams.push(load.addr.base.into());
             }
         }
+        // The checked SysV ABI is lhs, rhs, output, length.
+        hit.streams.push(stores[0].addr.base.into());
         for scalar in invariant.into_iter().flatten() {
             hit = hit.scalar(scalar, &format!("i{bits}"));
         }
@@ -1945,6 +2119,19 @@ impl<'a> Loop<'a> {
                     }
                     "add" | "fadd" => sum.pair().into_iter().find_map(|(x, y)| {
                         let term = self.def(x)?;
+                        if term.op == "load"
+                            && term.ty == p.ty
+                            && term.ty.lanes == 1
+                            && sum.op == "add"
+                            && !sum.nowrap
+                        {
+                            let key = match term.ty.name {
+                                "i32" => "reduce:sum_u32_wrapping",
+                                "i64" => "reduce:sum_u64_wrapping",
+                                _ => return None,
+                            };
+                            return Some(((key, term, None, ""), y));
+                        }
                         if matches!(term.op, "fma" | "fmuladd") {
                             return None;
                         }

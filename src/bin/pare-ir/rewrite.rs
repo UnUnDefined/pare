@@ -79,6 +79,18 @@ fn incoming(rhs: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
+#[derive(Clone, Copy)]
+struct Bound<'a> {
+    iv: Inst<'a>,
+    limit: &'a str,
+    count: Option<&'a str>,
+    exit: usize,
+    test: usize,
+    before_load: bool,
+}
+
+type Phi<'a> = (&'a str, &'a str, &'a str, &'a str);
+
 impl<'a> Loop<'a> {
     fn base(&self, id: &'a str) -> &'a str {
         self.op(id, "phi")
@@ -86,50 +98,74 @@ impl<'a> Loop<'a> {
             .map_or(id, |p| p.b)
     }
 
-    // Return the actual bound operand. A byte distance isn't an element
-    // count unless the GEP's element size agrees with the kernel.
-    fn bound(&self, elem_bytes: i64) -> Option<(&'a str, Inst<'a>, usize)> {
-        self.exits.iter().find_map(|&(cond, yes, dest)| {
-            let cmp = self.def(cond)?;
-            if !matches!((cmp.op, yes), ("eq", true) | ("ne", false)) {
+    // Compare either the increment in the latch or the current IV at
+    // the top of a guarded loop. Keep the direction of unsigned predicates.
+    fn bound(&self, elem_bytes: i64) -> Option<Bound<'a>> {
+        self.trip_tests().find_map(|t| {
+            let (iv, limit) = (t.iv, t.limit);
+            if t.step <= 0 {
                 return None;
             }
-            cmp.pair().into_iter().find_map(|(v, limit)| {
-                let p = self
-                    .ops("phi")
-                    .find(|p| p.a == v && self.induction(*p).is_some())?;
-                if !self.invariant(limit) {
-                    return None;
-                }
-                if p.ty.name == "i64" && zero(p.b) {
-                    return Some((limit, p, dest));
-                }
-                if p.ty.name != "ptr" {
-                    return None;
-                }
-                let rhs = self
-                    .blocks
-                    .iter()
-                    .flat_map(|b| &b.lines)
-                    .find(|s| s.split_once(" = ").is_some_and(|(id, _)| id == limit))?;
-                let gep = Inst::parse(rhs, 0, 0, &[]);
-                (gep.op == "getelementptr"
-                    && gep.a == p.b
-                    && gep.ty.bytes() == elem_bytes
-                    && rhs.contains(", i64 ")
-                    && self.invariant(gep.b))
-                .then_some((gep.b, p, dest))
+            let count = match iv.ty.name {
+                "i64" if zero(iv.b) => Some(limit),
+                "ptr" => match self.outside(limit) {
+                    Some(gep) if gep.op == "getelementptr" => {
+                        if gep.a != iv.b
+                            || gep.ty.bytes() != elem_bytes
+                            || !self.invariant(gep.b)
+                            || gep.c != "i64"
+                        {
+                            return None;
+                        }
+                        Some(gep.b)
+                    }
+                    // With independent byte pointers the call needs an
+                    // explicit end - start calculation on the entry edge.
+                    _ if elem_bytes == 1 && limit.starts_with('%') => None,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let step = t.step
+                / if iv.ty.name == "ptr" {
+                    elem_bytes.max(1)
+                } else {
+                    1
+                };
+            // An ordered test alone cannot rule out an incomplete
+            // unrolled iteration. Require a rounded-down limit.
+            if !t.equal
+                && step > 1
+                && !count.is_some_and(|n| {
+                    n.parse::<i64>().is_ok_and(|k| k % step == 0)
+                        || self.outside(n).is_some_and(|i| {
+                            i.op == "and"
+                                && i.b
+                                    .parse::<i64>()
+                                    .is_ok_and(|k| k % step == 0 && (step as u64).is_power_of_two())
+                        })
+                })
+            {
+                return None;
+            }
+            Some(Bound {
+                iv,
+                limit,
+                count,
+                exit: t.exit,
+                test: t.block,
+                before_load: t.before_load,
             })
         })
     }
 
-    // A match can pass through a dedicated, side-effect-free assume block
-    // before reaching the same result PHI as exhaustion.
+    // A match can pass through a dedicated assume block on the way to
+    // the same PHI as exhaustion. Leave all other hit code in place.
     fn bridge(&self, exit: usize) -> Option<usize> {
         let &(_, _, b) = self.exits.iter().find(|e| e.2 != exit)?;
         let bb = &self.blocks[b];
         if bb.succ != [exit]
-            || bb.pred.len() != 1
+            || bb.pred.iter().any(|&p| p != bb.pred[0])
             || !bb.lines.iter().all(|s| {
                 s.starts_with("br label ")
                     || s.contains(" = icmp ")
@@ -142,6 +178,168 @@ impl<'a> Loop<'a> {
         Some(b)
     }
 
+    // Follow success edges in execution order. In particular, a checked
+    // store for lane k must precede the branch testing lane k + 1.
+    fn early_path(&self, bound: Bound, checked: bool) -> Option<Vec<usize>> {
+        let mut b = self.body[0];
+        let mut path = Vec::new();
+        let mut guards = Vec::new();
+        let mut writes = 0;
+        while !path.contains(&b) {
+            path.push(b);
+            let bb = &self.blocks[b];
+            for store in self.ops("store").filter(|i| i.block == b) {
+                let a = self.access(store)?;
+                if guards.len() != writes + 1 || a.addr.delta != writes as i64 * a.size {
+                    return None;
+                }
+                writes += 1;
+            }
+            let mut inner = bb.succ.iter().copied().filter(|n| self.body.contains(n));
+            let next = inner.next()?;
+            if inner.next().is_some() {
+                return None;
+            }
+            if b == bound.test {
+                if !bound.before_load && next != self.body[0] {
+                    return None;
+                }
+            } else if bb.succ.len() > 1 {
+                if checked && guards.len() != writes {
+                    return None;
+                }
+                guards.push(b);
+            }
+            b = next;
+        }
+        if b != self.body[0]
+            || path.len() != self.body.len()
+            || guards.len() != if checked { writes } else { 1 }
+            || (checked && (!matches!(writes, 1 | 2 | 4) || self.ops("load").count() != writes * 2))
+        {
+            return None;
+        }
+        Some(guards)
+    }
+
+    // Split exits keep both successors, including any PHIs from other
+    // predecessors. Only the corresponding element index or byte pointer
+    // can escape through a hit. Never substitute a loaded value or flag.
+    fn split_outputs(
+        &self,
+        early: usize,
+        bound: Bound,
+        guards: &[usize],
+        result: &mut Option<Phi<'a>>,
+        live: &mut Vec<String>,
+    ) -> bool {
+        let position = |v: &'a str, offset: usize| {
+            let a = self.linear(v, 0)?;
+            let p = self.op(a.iv, "phi")?;
+            if !a.offset.is_empty() || a.delta != offset as i64 || a.step != guards.len() as i64 {
+                return None;
+            }
+            match p.ty.name {
+                "i64" if zero(p.b) && a.base == p.id && self.def(v)?.ty.name == "i64" => {
+                    Some("i64")
+                }
+                "ptr" if guards.len() == 1 && p.id == v && self.ops("load").any(|i| i.a == v) => {
+                    Some("ptr")
+                }
+                _ => None,
+            }
+        };
+        for (b, bb) in self.blocks.iter().enumerate() {
+            if self.body.contains(&b) {
+                continue;
+            }
+            for &line in &bb.lines {
+                let (name, rhs) = line.split_once(" = ").unwrap_or(("", line));
+                let mut used = rhs
+                    .match_indices('%')
+                    .map(|(k, _)| word(&rhs[k..]))
+                    .filter(|v| self.defs.contains_key(v))
+                    .peekable();
+                // On exhaustion the final IV equals the upper bound.
+                // A direct use requires an exit dedicated to this edge.
+                if b == bound.exit {
+                    let end = if bound.before_load {
+                        bound.iv.id
+                    } else {
+                        bound.iv.a
+                    };
+                    for v in used {
+                        if v != end {
+                            return false;
+                        }
+                        let direct = bb.pred == [bound.test];
+                        if !direct
+                            && !rhs.strip_prefix("phi ").is_some_and(|phi| {
+                                incoming(phi).any(|(val, pred)| {
+                                    val == v && pred == self.blocks[bound.test].label
+                                })
+                            })
+                        {
+                            return false;
+                        }
+                        let item = format!(
+                            r#"{{"name":{},"ty":{},"edge":"normal","value":{}}}"#,
+                            quote(v),
+                            quote(bound.iv.ty.name),
+                            quote(bound.limit)
+                        );
+                        if !live.contains(&item) {
+                            live.push(item);
+                        }
+                    }
+                    continue;
+                }
+                if let Some(phi) = rhs.strip_prefix("phi ") {
+                    let mut invariant = None;
+                    let mut count = 0;
+                    for (v, pred) in incoming(phi) {
+                        let Some(k) = guards.iter().position(|&g| self.blocks[g].label == pred)
+                        else {
+                            continue;
+                        };
+                        if b != early {
+                            return false;
+                        }
+                        if self.defs.contains_key(v) {
+                            if position(v, k) != Some(typed(phi).0.name) {
+                                return false;
+                            }
+                            count += 1;
+                            result.get_or_insert((name, v, pred, typed(phi).0.name));
+                        } else if invariant.replace(v).is_some_and(|old| old != v) {
+                            return false;
+                        }
+                    }
+                    if count != used.count() || (count != 0 && count != guards.len()) {
+                        return false;
+                    }
+                    continue;
+                }
+                if used.peek().is_none() {
+                    continue;
+                }
+                if b != early || guards.len() != 1 || bb.pred.iter().any(|&p| p != guards[0]) {
+                    return false;
+                }
+                for v in used {
+                    let Some(ty) = position(v, 0) else {
+                        return false;
+                    };
+                    let item = format!(r#"{{"name":{},"ty":{}}}"#, quote(v), quote(ty));
+                    if !live.contains(&item) {
+                        live.push(item);
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn rewrite_spec(&self, hit: &Hit, cert: &str, width: u32) -> String {
         let header = &self.blocks[self.body[0]];
         let mut parents = header
@@ -151,14 +349,17 @@ impl<'a> Loop<'a> {
             .filter(|b| !self.body.contains(b));
         let pre = parents.next().filter(|_| parents.next().is_none());
         let search = cert.starts_with("bytes:find_first");
+        let checked = cert.starts_with("checked:add_") || cert.starts_with("checked:sub_");
         let prefix = cert.starts_with("scan:");
-        let reduction = cert.starts_with("bitset:")
+        let sum = cert.starts_with("reduce:sum_");
+        let reduction = sum
+            || cert.starts_with("bitset:")
             || cert.starts_with("fp:dot_")
             || matches!(cert, "bytes:count_byte" | "bytes:hamming_u8");
         let map = cert.starts_with("fp:fma_");
         let elem_bytes = hit.bits / 8;
         let bound = self.bound(elem_bytes);
-        let exit = bound.map(|x| x.2).or_else(|| {
+        let exit = bound.map(|b| b.exit).or_else(|| {
             let e = self.exits.first()?.2;
             self.exits.iter().all(|x| x.2 == e).then_some(e)
         });
@@ -167,27 +368,46 @@ impl<'a> Loop<'a> {
         } else {
             None
         };
+        let early = self
+            .exits
+            .iter()
+            .map(|x| x.2)
+            .find(|&b| Some(b) != exit && Some(b) != bridge);
+        let split = early.is_some();
         let mut ok = width == 0
             && self.ops("load").all(|i| i.ty.lanes == 1)
             && self.guarded.is_none()
-            && (search || prefix || reduction || map)
             && bound.is_some()
-            && pre.is_some_and(|b| !self.blocks[b].label.is_empty())
-            && self.exits.len() == if search { 2 } else { 1 }
-            && self.body.len() == if search { 2 } else { 1 }
-            && self
-                .ins
-                .iter()
-                .all(|i| !matches!(i.op, "switch" | "opaque" | "effect" | "assume" | "lifetime"));
-        if let Some(pre) = pre {
-            ok &= self.blocks[pre]
-                .lines
-                .last()
-                .is_some_and(|s| s.starts_with("br "));
-            ok &= self.blocks[pre]
-                .succ
-                .iter()
-                .all(|&b| b == self.body[0] || Some(b) == exit);
+            && pre.is_some_and(|b| {
+                !self.blocks[b].label.is_empty()
+                    && self.blocks[b]
+                        .lines
+                        .last()
+                        .is_some_and(|s| s.starts_with("br "))
+            })
+            && self.ins.iter().all(|i| {
+                !matches!(i.op, "opaque" | "effect" | "assume" | "lifetime")
+                    && (i.op != "switch" || search)
+            });
+        let mut result = None;
+        let mut live = vec![];
+        if search || checked {
+            ok &= !checked || (split && hit.scalars.is_empty() && hit.streams.len() == 3);
+            if let Some(b) = bound {
+                let guards = self.early_path(b, checked);
+                ok &= guards
+                    .as_ref()
+                    .is_some_and(|g| g.len() + 1 == self.exits.len());
+                if let Some(early) = early {
+                    ok &= self.exits.iter().filter(|x| x.2 == b.exit).count() == 1
+                        && self.exits.iter().all(|x| x.2 == b.exit || x.2 == early);
+                    if let Some(guards) = guards.filter(|_| ok) {
+                        ok &= self.split_outputs(early, b, &guards, &mut result, &mut live);
+                    }
+                }
+            }
+        } else {
+            ok &= (prefix || reduction || map) && self.exits.len() == 1 && self.body.len() == 1;
         }
         // Memory operands are in kernel order. Pointer PHIs denote their
         // initial values. Nonzero offsets and resumed seeds need a new slice.
@@ -213,21 +433,22 @@ impl<'a> Loop<'a> {
             ok &= a.offset.is_empty()
                 && iv.is_some_and(|v| v.ty.name == "ptr" || zero(v.b))
                 && a.step > 0
-                && bound.is_some_and(|(_, p, _)| {
-                    let scale = if p.ty.name == "ptr" { 1 } else { elem_bytes };
-                    self.induction(p).and_then(|n| n.checked_mul(scale)) == Some(a.step)
+                && bound.is_some_and(|b| {
+                    let scale = if b.iv.ty.name == "ptr" { 1 } else { elem_bytes };
+                    self.induction(b.iv).and_then(|n| n.checked_mul(scale)) == Some(a.step)
+                        && (b.iv.ty.name != "ptr" || !search || b.iv.b == base)
                 });
         }
         let alias = !mutable
-            || (complete && (roots.len() == 1 || roots.iter().all(|p| noalias(self.decl, p))));
+            || (complete
+                && (!checked || roots.len() == 3)
+                && (roots.len() == 1 || roots.iter().all(|p| noalias(self.decl, p))));
         ok &= complete && alias && !roots.is_empty() && starts.values().all(|&d| d == 0);
         let mut args = vec![];
-        let mut push = |v: &str, ty: &str| {
-            args.push(format!(r#"{{"name":{},"ty":{}}}"#, quote(v), quote(ty)));
-        };
+        let arg = |v: &str, ty: &str| format!(r#"{{"name":{},"ty":{}}}"#, quote(v), quote(ty));
         if hit.streams.is_empty() {
             for p in &roots {
-                push(p, "ptr")
+                args.push(arg(p, "ptr"));
             }
         } else {
             for s in &hit.streams {
@@ -235,28 +456,32 @@ impl<'a> Loop<'a> {
                     .op(s, "phi")
                     .filter(|p| p.ty.name == "ptr")
                     .map_or(s.as_str(), |p| p.b);
-                push(p, "ptr");
+                args.push(arg(p, "ptr"));
                 ok &= roots.contains(&p);
             }
         }
-        if let Some((len, _, _)) = bound {
-            push(len, "i64")
+        if let Some(b) = bound {
+            if let Some(len) = b.count {
+                args.push(arg(len, "i64"));
+            } else {
+                args.push(format!(
+                    r#"{{"op":"ptrdiff","ty":"i64","base":{},"end":{}}}"#,
+                    quote(b.iv.b),
+                    quote(b.limit)
+                ));
+            }
         }
         for (v, t) in &hit.scalars {
-            push(v, t);
+            args.push(arg(v, t));
         }
         if map {
             ok &= hit.scalars.len() == if cert.contains("saxpy") { 1 } else { 2 };
         }
-        let mut result = None;
-        let mut uses = 0;
-        let mut phis = 0;
-        let mut miss_phi = None;
         let mut index = None;
         let mut acc = None;
         for p in self.ops("phi") {
             if self.induction(p).is_none() {
-                ok &= zero(p.b) && p.ty.lanes == 1;
+                ok &= !search && !checked && zero(p.b) && p.ty.lanes == 1;
                 if !prefix && acc.replace(p.a).is_some() {
                     ok = false
                 }
@@ -264,7 +489,9 @@ impl<'a> Loop<'a> {
                 index = Some(p.id)
             }
         }
-        if let Some(exit) = exit {
+        if let Some(exit) = exit.filter(|_| !split) {
+            let mut phis = 0;
+            let mut miss_phi = None;
             let on_edge = |name: &str| {
                 self.body
                     .iter()
@@ -284,15 +511,15 @@ impl<'a> Loop<'a> {
                         }
                         result = Some((name, v, pred, typed(rhs).0.name));
                     } else if search
-                        && bound.is_some_and(|x| x.0 == v)
-                        && self.body[1..].iter().any(|&b| self.blocks[b].label == pred)
+                        && bound.is_some_and(|x| {
+                            (x.count == Some(v) || x.limit == v)
+                                && self.blocks[x.test].label == pred
+                        })
                     {
                         miss_phi = Some(name);
                     }
                 }
             }
-            // Reject direct returns, extra users, multiple exit PHIs and any
-            // escaping temporary from a bypassed bridge.
             if ok {
                 let mut defs: HashSet<_> = self.defs.keys().copied().collect();
                 if let Some(b) = bridge {
@@ -303,6 +530,7 @@ impl<'a> Loop<'a> {
                             .filter_map(|s| s.split_once(" = ").map(|x| x.0)),
                     );
                 }
+                let mut uses = 0;
                 for (b, bb) in self.blocks.iter().enumerate() {
                     if self.body.contains(&b) || Some(b) == bridge {
                         continue;
@@ -323,22 +551,48 @@ impl<'a> Loop<'a> {
                     ok &= uses == 1
                         && phis == 2
                         && result.is_some_and(|(name, v, pred, ty)| {
-                            Some(v) == index
-                                && ty == "i64"
+                            ((Some(v) == index && ty == "i64")
+                                || (ty == "ptr"
+                                    && bound
+                                        .is_some_and(|b| b.iv.id == v && b.iv.ty.name == "ptr")))
                                 && Some(name) == miss_phi
-                                && pred == bridge.map_or(header.label, |b| self.blocks[b].label)
+                                && bridge.map_or_else(
+                                    || {
+                                        self.body.iter().any(|&b| {
+                                            self.blocks[b].label == pred
+                                                && bound.is_some_and(|x| b != x.test)
+                                        })
+                                    },
+                                    |b| self.blocks[b].label == pred,
+                                )
                         });
                 } else if reduction {
-                    ok &= uses == 1
-                        && phis == 1
-                        && result.is_some_and(|(_, v, _, ty)| {
-                            Some(v) == acc
-                                && if cert.starts_with("fp:") {
-                                    matches!(ty, "float" | "double")
-                                } else {
-                                    ty == "i64"
-                                }
+                    let direct = sum
+                        && phis == 0
+                        && self.blocks[exit].pred.len() == 1
+                        && self.blocks[exit].lines.iter().any(|s| {
+                            s.strip_prefix("ret ")
+                                .is_some_and(|rhs| Some(word(typed(rhs).1)) == acc)
                         });
+                    if direct {
+                        live.push(arg(
+                            acc.unwrap(),
+                            if hit.bits == 32 { "i32" } else { "i64" },
+                        ));
+                    }
+                    ok &= uses == 1
+                        && (direct
+                            || phis == 1
+                                && result.is_some_and(|(_, v, _, ty)| {
+                                    Some(v) == acc
+                                        && if cert.starts_with("fp:") {
+                                            matches!(ty, "float" | "double")
+                                        } else if sum && hit.bits == 32 {
+                                            ty == "i32"
+                                        } else {
+                                            ty == "i64"
+                                        }
+                                }));
                 } else {
                     ok &= uses == 0 && phis == 0;
                 }
@@ -360,14 +614,26 @@ impl<'a> Loop<'a> {
             b.map(|i| quote(self.blocks[i].label))
                 .unwrap_or_else(|| "null".into())
         };
+        let body = self
+            .body
+            .iter()
+            .map(|&i| label(Some(i)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mode = if split { "split_ult_len" } else { "single" };
+        let available = installed(cert);
+        let ready = ok && available;
         format!(
-            r#"{{"preheader_bb":{},"header_bb":{},"exit_bb":{},"cert_key":{},"cert_available":{},"ssa_args":[{}],"result_phi":{phi},"noalias_safe":{alias},"can_rewrite_loop":{ok}}}"#,
+            r#"{{"preheader_bb":{},"header_bb":{},"exit_bb":{},"body_bbs":[{body}],"exit_mode":"{mode}","early_exit_bb":{},"overflow_exit_bb":{},"normal_exit_bb":{},"cert_key":{},"cert_available":{available},"ssa_args":[{}],"result_phi":{phi},"live_outs":[{}],"noalias_safe":{alias},"can_rewrite_loop":{ok},"cert_ready":{ready}}}"#,
             label(pre),
             quote(header.label),
             label(exit),
+            label(early),
+            label(early.filter(|_| checked)),
+            label(exit),
             quote(cert),
-            installed(cert),
-            args.join(",")
+            args.join(","),
+            live.join(",")
         )
     }
 }
