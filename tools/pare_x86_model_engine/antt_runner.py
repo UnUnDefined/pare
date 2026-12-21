@@ -35,6 +35,48 @@ if not ANTT_BIN.is_file():
 ANTT_CORE_BIN = ANTT_HOME / "target" / "release" / "antt-core"
 
 BASE_CACHE_PREFIXES = ("X86.", "X86.oantt", "native.", "native.oantt", "std.", "std.oantt")
+CACHE_NOTE = "; {} from the cache ON TRUST, neither elaborated nor checked again (--no-cache checks everything)"
+
+
+def parse_antt_verdicts(antt_out: str, package: str) -> Dict[str, Tuple[int, int, int]]:
+    """Parse strict per-module `(admitted, rejected, holes)` verdicts from `antt check`.
+
+    Soundness rules (P5):
+    - If `AxiomNotAccepted` appears anywhere in the output, NOTHING is accepted (`{}`).
+    - Every closing verdict line is matched to end-of-line (`$`). Any trailing note
+      mentioning `axiom`, `AxiomNotAccepted`, `stopped before the end of the file`,
+      `undetermined`, or `hole` — or any unrecognized trailing text beyond the exact
+      cache note — counts as a rejection even when `verify_core=False`.
+    """
+    if "AxiomNotAccepted" in antt_out:
+        return {}
+    verdicts: Dict[str, Tuple[int, int, int]] = {}
+    line_re = (
+        r"^"
+        + re.escape(package)
+        + r"/(\w+)\.antt: (\d+) declaration\(s\) admitted(.*)$"
+    )
+    for m in re.finditer(line_re, antt_out, re.M):
+        mod_name = m.group(1)
+        admitted = int(m.group(2))
+        tail = m.group(3)
+        counts = re.match(r"(?:, (\d+) rejected)?(?:, (\d+) with holes)?", tail)
+        rejected = int(counts.group(1) or 0) if counts else 0
+        holes = int(counts.group(2) or 0) if counts else 0
+        note = tail[counts.end() :] if counts else tail
+        if re.search(
+            r"axiom|AxiomNotAccepted|stopped before the end of the file|undetermined|hole",
+            note,
+            re.IGNORECASE,
+        ):
+            rejected += 1
+        elif note:
+            cached = re.fullmatch(r"; (\d+) from the cache ON TRUST.*", note)
+            unchanged = note.startswith(" (unchanged ") and note.endswith(")")
+            if not unchanged and not (cached and note == CACHE_NOTE.format(cached.group(1))):
+                rejected += 1
+        verdicts[mod_name] = (admitted, rejected, holes)
+    return verdicts
 
 
 @dataclass(frozen=True)
@@ -103,9 +145,9 @@ def run_antt_project(
     jobs = max(1, min(int(jobs), 2))
     temp_ctx = tempfile.TemporaryDirectory(prefix=f"pare_{package}_") if workdir is None else None
     try:
-        root = Path(temp_ctx.name) if temp_ctx is not None else Path(workdir)
+        root = (Path(temp_ctx.name) if temp_ctx is not None else Path(workdir)).resolve()
         root.mkdir(parents=True, exist_ok=True)
-        cache = Path(cache_dir) if cache_dir is not None else (root / "_cache")
+        cache = (Path(cache_dir) if cache_dir is not None else (root / "_cache")).resolve()
         populate_isolated_cache(cache)
         clean_package_artifacts(cache, package)
 
@@ -142,32 +184,20 @@ def run_antt_project(
         )
 
         t0 = time.perf_counter()
-        r1 = subprocess.run(
-            [str(ANTT_BIN), "check", "-j", str(jobs), package],
-            cwd=root,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=timeout,
-        )
-        dt_check = time.perf_counter() - t0
-        antt_out = r1.stdout
-
-        verdicts: Dict[str, Tuple[int, int, int]] = {}
-        pat = (
-            r"^"
-            + re.escape(package)
-            + r"/(\w+)\.antt: (\d+) declaration\(s\) admitted"
-            + r"(?:, (\d+) rejected, (\d+) with holes(?:, (\d+) with undetermined implicits)?| \(unchanged)"
-        )
-        for m in re.finditer(pat, antt_out, re.M):
-            undetermined = int(m.group(5) or 0)
-            verdicts[m.group(1)] = (
-                int(m.group(2)),
-                int(m.group(3) or 0) + undetermined,
-                int(m.group(4) or 0),
+        check_log = root / "_antt_check.log"
+        with check_log.open("w", encoding="utf8") as f_chk:
+            r1 = subprocess.run(
+                [str(ANTT_BIN), "check", "-j", str(jobs), package],
+                cwd=root,
+                env=env,
+                stdout=f_chk,
+                stderr=subprocess.STDOUT,
+                timeout=timeout,
             )
+        dt_check = time.perf_counter() - t0
+        antt_out = check_log.read_text(encoding="utf8", errors="replace")
+
+        verdicts = parse_antt_verdicts(antt_out, package)
 
         errors: Dict[str, str] = {}
         for mod_name in modules:
@@ -185,7 +215,7 @@ def run_antt_project(
                 errors[mod_name] = (
                     (found.group(1) + ": " + " ".join(found.group(2).split())[:300])
                     if found
-                    else "rejected"
+                    else ("AxiomNotAccepted" if "AxiomNotAccepted" in antt_out else "rejected")
                 )
 
         total_adm = sum(v[0] for k, v in verdicts.items() if k != "Lib")
@@ -193,6 +223,7 @@ def run_antt_project(
         total_holes = sum(v[2] for k, v in verdicts.items() if k != "Lib")
         check_ok = (
             r1.returncode == 0
+            and "AxiomNotAccepted" not in antt_out
             and total_rej == 0
             and total_holes == 0
             and all(m in verdicts for m in modules)
@@ -219,17 +250,21 @@ def run_antt_project(
                 core_cmd.extend(["--show", full_sym])
             core_cmd.append(str(cache))
 
-            r2 = subprocess.run(
-                core_cmd,
-                cwd=root,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=timeout,
-            )
+            # P6 soundness/liveness: write `antt-core --show ... --hashes` output
+            # to a temporary file rather than a pipe to prevent `anon_pipe_write`
+            # deadlocks on multi-MB certificate hash dumps.
+            core_log = root / "_antt_core.log"
+            with core_log.open("w", encoding="utf8") as f_core:
+                r2 = subprocess.run(
+                    core_cmd,
+                    cwd=root,
+                    env=env,
+                    stdout=f_core,
+                    stderr=subprocess.STDOUT,
+                    timeout=timeout,
+                )
             dt_core = time.perf_counter() - t1
-            core_out = r2.stdout
+            core_out = core_log.read_text(encoding="utf8", errors="replace")
 
             for m in re.finditer(
                 r'content hash of the statement of "([^"]+)":\s*([0-9a-f]{64})',

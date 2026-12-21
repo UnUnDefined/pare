@@ -2015,13 +2015,25 @@ def certify_batch(
         res = run_antt_project(PACKAGE, mods, verify_core=False, jobs=jobs, cache_dir=cache_dir)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         per_ms = dt_ms / max(1, len(remaining_pure))
+        base_ok = (
+            "AxiomNotAccepted" not in res.antt_output
+            and all(
+                res.verdicts.get(bm, (0, 1, 0))[0] > 0
+                and res.verdicts.get(bm, (0, 1, 0))[1:] == (0, 0)
+                for bm in base_mods
+            )
+        )
         next_rem = []
         for mname, j in m2job.items():
             adm, rej, holes = res.verdicts.get(mname, (0, 1, 0))
-            if adm > 0 and rej == 0 and holes == 0:
+            if base_ok and adm > 0 and rej == 0 and holes == 0:
                 accepted_mods[mname] = (j, strat, mods[mname], round(per_ms, 2))
             else:
-                last_errors[j.key] = res.errors.get(mname, "rejected")
+                last_errors[j.key] = (
+                    res.errors.get(mname, "rejected")
+                    if base_ok
+                    else "base_library_or_axiom_rejected"
+                )
                 next_rem.append(j)
         remaining_pure = next_rem
 
@@ -2042,12 +2054,24 @@ def certify_batch(
             res = run_antt_project(PACKAGE, mods, verify_core=False, jobs=jobs, cache_dir=cache_dir)
             dt_ms = (time.perf_counter() - t0) * 1000.0
             per_ms = dt_ms / max(1, len(m2job))
+            base_ok = (
+                "AxiomNotAccepted" not in res.antt_output
+                and all(
+                    res.verdicts.get(bm, (0, 1, 0))[0] > 0
+                    and res.verdicts.get(bm, (0, 1, 0))[1:] == (0, 0)
+                    for bm in base_mods
+                )
+            )
             for mname, j in m2job.items():
                 adm, rej, holes = res.verdicts.get(mname, (0, 1, 0))
-                if adm > 0 and rej == 0 and holes == 0:
+                if base_ok and adm > 0 and rej == 0 and holes == 0:
                     accepted_mods[mname] = (j, "prog_bisim", mods[mname], round(per_ms, 2))
                 else:
-                    last_errors[j.key] = res.errors.get(mname, "rejected")
+                    last_errors[j.key] = (
+                        res.errors.get(mname, "rejected")
+                        if base_ok
+                        else "base_library_or_axiom_rejected"
+                    )
 
     # 3. Single unified `antt check` + `antt-core --allow-native-ext nat --hashes` verification
     #    over ALL accepted modules together!
@@ -2303,13 +2327,30 @@ ADVERSARIAL_FALSE_TRAPS: Tuple[RewriteJob, ...] = (
 )
 
 
+POSITIVE_CONTROL_JOB = RewriteJob(
+    key="posctrl_andq_drop_testq",
+    before=("4821d0", "4885c0"),
+    after=("4821d0",),
+    asm_before=("andq %rdx,%rax", "testq %rax,%rax"),
+    asm_after=("andq %rdx,%rax",),
+    live_out=("rax", "rdx", "zf", "sf"),
+)
+
+
 def verify_adversarial_traps(*, jobs: int = 1, cache_dir: Optional[Path] = None) -> dict:
-    """Verify that ALL 12 adversarial false bitwise/flag/memory rewrites are REJECTED by AnTT."""
-    res = certify_batch(ADVERSARIAL_FALSE_TRAPS, verify_core=False, jobs=jobs, cache_dir=cache_dir)
-    falsely_accepted = [k for k, r in res.items() if r.certified]
+    """Verify ALL 12 adversarial false rewrites are REJECTED while a positive control CERTIFIES.
+
+    Running a positive control in the same `certify_batch` prevents vacuous pass
+    if `BitwiseLib`, `Prelude`, or the AnTT checker fails (P4).
+    """
+    batch = (*ADVERSARIAL_FALSE_TRAPS, POSITIVE_CONTROL_JOB)
+    res = certify_batch(batch, verify_core=False, jobs=jobs, cache_dir=cache_dir)
+    positive_ok = bool(res[POSITIVE_CONTROL_JOB.key].certified)
+    falsely_accepted = [j.key for j in ADVERSARIAL_FALSE_TRAPS if res[j.key].certified]
     return {
         "total_traps": len(ADVERSARIAL_FALSE_TRAPS),
         "rejected": len(ADVERSARIAL_FALSE_TRAPS) - len(falsely_accepted),
         "falsely_accepted": falsely_accepted,
-        "all_rejected": len(falsely_accepted) == 0,
+        "positive_control_certified": positive_ok,
+        "all_rejected": positive_ok and len(falsely_accepted) == 0,
     }

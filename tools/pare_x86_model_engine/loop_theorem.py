@@ -105,7 +105,7 @@ use X86.Base.Table
 use X86.Config.Config.{CpuModel}
 use X86.Init.{
   Bool, List, Nat, Option, [], addBits, addNat, divNat, eqBits, eqNat, false, modNat, mulNat, none,
-  refl, some, subBits, subNat, suc, true, zero, !◌, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&&◌, ◌*◌, ◌+◌, ◌-◌,
+  refl, some, subBits, subNat, suc, true, zero, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌&&&◌, ◌*◌, ◌+◌, ◌-◌,
   ◌/◌, ◌<<<◌, ◌==◌, ◌>>>◌, ◌|||◌, ◌^◌, ◌∷◌, ◌≡◌, ◌⊎◌,
 }
 use X86.Insn.Instr.{dispatch}
@@ -181,13 +181,13 @@ runFlat_bind mem (ask (Req.writeApic _) _) _ = refl
 runFlat_bind mem (ask (Req.platform _) _) _ = refl
 runFlat_bind mem (ask (Req.virt _) _) _ = refl
 
--- 2. Flat 64-bit user-mode architectural predicate (standard SysV Linux x86-64 ABI)
+-- 2. Flat 64-bit user-mode architectural predicate (standard SysV Linux x86-64 ABI;
+--    does NOT require `cr0.am == false`, so it holds under Linux `CR0.AM = 1` as well!)
 abbrev pub Flat64 : (r : Regs) → Type 0
 Flat64 r =
     (Regs-mode r ≡ Mode.long64)
     × (r.cr4.la57 ≡ false)
     × (r.cr4.lass ≡ false)
-    × (r.cr0.am ≡ false)
     × (Regs-ignoresTags r ≡ false)
 
 pub set_overwrite : (t : Table.Table Gpr (Bits 64)) (k : Gpr) (v1 v2 : Bits 64)
@@ -453,42 +453,50 @@ unfolding linearAddress checkLass X86.Sem.Access.programAccess
   X86.Sem.Sem.when X86.Sem.Sem.raiseIf X86.Sem.Sem.lift X86.Sem.Sem.regs X86.Sem.Sem.pure
   X86.Sem.Sem.◌>>=◌ Prog.bind
   BitVec.add BitVec.ofNat BitVec.toNat BitVec.setWidth Bits.zext
-linearAddress_ds_flat64 e r a AccessKind.read (hmode, hla57, hlass, _, htags) (_, hbound) =
+linearAddress_ds_flat64 e r a AccessKind.read (hmode, hla57, hlass, htags) (_, hbound) =
     let ha64 : a % 18446744073709551616 ≡ a = omega in
     let h0a : (0 + a) % 18446744073709551616 ≡ a = omega in
     let hc1 : canonicalAt 48 (a # 64) ≡ true = canonical48_of_lt a omega in
     let hc2 : canonicalAt 48 ((a + 7) # 64) ≡ true = canonical48_of_lt (a + 7) omega in
     simp (hmode, htags, hla57, hlass, ha64, h0a, hc1, hc2) refl
-linearAddress_ds_flat64 e r a AccessKind.write (hmode, hla57, hlass, _, htags) (_, hbound) =
+linearAddress_ds_flat64 e r a AccessKind.write (hmode, hla57, hlass, htags) (_, hbound) =
     let ha64 : a % 18446744073709551616 ≡ a = omega in
     let h0a : (0 + a) % 18446744073709551616 ≡ a = omega in
     let hc1 : canonicalAt 48 (a # 64) ≡ true = canonical48_of_lt a omega in
     let hc2 : canonicalAt 48 ((a + 7) # 64) ≡ true = canonical48_of_lt (a + 7) omega in
     simp (hmode, htags, hla57, hlass, ha64, h0a, hc1, hc2) refl
-linearAddress_ds_flat64 e r a AccessKind.execute (hmode, hla57, hlass, _, htags) (_, hbound) =
+linearAddress_ds_flat64 e r a AccessKind.execute (hmode, hla57, hlass, htags) (_, hbound) =
     let ha64 : a % 18446744073709551616 ≡ a = omega in
     let h0a : (0 + a) % 18446744073709551616 ≡ a = omega in
     let hc1 : canonicalAt 48 (a # 64) ≡ true = canonical48_of_lt a omega in
     let hc2 : canonicalAt 48 ((a + 7) # 64) ≡ true = canonical48_of_lt (a + 7) omega in
     simp (hmode, hla57, ha64, h0a, hc1, hc2) refl
-linearAddress_ds_flat64 e r a AccessKind.shadowRead (hmode, hla57, hlass, _, htags) (_, hbound) =
+linearAddress_ds_flat64 e r a AccessKind.shadowRead (hmode, hla57, hlass, htags) (_, hbound) =
     let ha64 : a % 18446744073709551616 ≡ a = omega in
     let h0a : (0 + a) % 18446744073709551616 ≡ a = omega in
     let hc1 : canonicalAt 48 (a # 64) ≡ true = canonical48_of_lt a omega in
     let hc2 : canonicalAt 48 ((a + 7) # 64) ≡ true = canonical48_of_lt (a + 7) omega in
     simp (hmode, htags, hla57, hlass, ha64, h0a, hc1, hc2) refl
-linearAddress_ds_flat64 e r a AccessKind.shadowWrite (hmode, hla57, hlass, _, htags) (_, hbound) =
+linearAddress_ds_flat64 e r a AccessKind.shadowWrite (hmode, hla57, hlass, htags) (_, hbound) =
     let ha64 : a % 18446744073709551616 ≡ a = omega in
     let h0a : (0 + a) % 18446744073709551616 ≡ a = omega in
     let hc1 : canonicalAt 48 (a # 64) ≡ true = canonical48_of_lt a omega in
     let hc2 : canonicalAt 48 ((a + 7) # 64) ≡ true = canonical48_of_lt (a + 7) omega in
     simp (hmode, htags, hla57, hlass, ha64, h0a, hc1, hc2) refl
 
-pub checkAlignment_flat64 : (e : Env) (r : Regs) (la : Bits 64) (sz : Nat)
-    → r.cr0.am ≡ false
-    → checkAlignment la sz e r ≡ ret (tt, r)
-unfolding checkAlignment checksAlignment X86.Sem.Sem.when X86.Sem.Sem.regs X86.Sem.Sem.pure X86.Sem.Sem.◌>>=◌ Prog.bind
-checkAlignment_flat64 e r la sz ham = rw ham refl
+pub and_false : (b : Bool) → (b && false) ≡ false
+and_false true = refl
+and_false false = refl
+
+pub checkAlignment_flat64 : (e : Env) (r : Regs) (a : Nat)
+    → ValidQwordAddr a
+    → checkAlignment (a # 64) 8 e r ≡ ret (tt, r)
+unfolding checkAlignment X86.Sem.Sem.when X86.Sem.Sem.regs X86.Sem.Sem.pure X86.Sem.Sem.◌>>=◌
+  Prog.bind BitVec.ofNat BitVec.toNat
+checkAlignment_flat64 e r a (halign, hbound) =
+    let ha64 : a % 18446744073709551616 ≡ a = omega in
+    let hmod : (a % 18446744073709551616 % 8 != 0) ≡ false = rw ha64 (grind_qf halign) in
+    rw (hmod, and_false (checksAlignment r)) refl
 
 pub runFlat_locatePages64 : (e : Env) (mem : Contents) (r : Regs) (a : Nat) (kind : AccessKind)
     → Flat64 r → ValidQwordAddr a
@@ -499,7 +507,7 @@ unfolding X86.Sem.Access.programAccess Regs-addressWidth Regs-in64BitMode X86.St
   X86.Sem.Sem.lift X86.Sem.Sem.regs X86.Sem.Sem.pure X86.Sem.Sem.◌>>=◌
   X86.Machine.Prog.request Prog.bind runFlat
   BitVec.ofNat BitVec.toNat BitVec.setWidth Bits.zext
-runFlat_locatePages64 e mem r a kind (hmode, _, _, _, _) (halign, hbound) =
+runFlat_locatePages64 e mem r a kind (hmode, _, _, _) (halign, hbound) =
     let ha64 : a % 18446744073709551616 ≡ a = omega in
     let hpage : X86.Init.min 8 (4096 - a % 4096) == 8 ≡ true = grind_qf halign in
     let hline : 8 ≤ᵇ (64 - a % 64) ≡ true = grind_qf halign in
@@ -512,8 +520,7 @@ pub runFlat_locate64_ds : (e : Env) (mem : Contents) (r : Regs) (a : Nat) (kind 
 unfolding locate linearAligned X86.Sem.Sem.attempt X86.Sem.Sem.detach X86.Sem.Sem.lift
   X86.Machine.Prog.attempt X86.Sem.Sem.pure X86.Sem.Sem.◌>>=◌ Prog.bind
 runFlat_locate64_ds e mem r a kind hflat haddr =
-    let (_, _, _, ham, _) = hflat in
-    rw (linearAddress_ds_flat64 e r a kind hflat haddr, checkAlignment_flat64 e r (a # 64) 8 ham)
+    rw (linearAddress_ds_flat64 e r a kind hflat haddr, checkAlignment_flat64 e r a haddr)
       (runFlat_locatePages64 e mem r a kind hflat haddr)
 
 pub runFlat_load64 : (e : Env) (mem : Contents) (r : Regs) (a : Nat)
@@ -698,7 +705,7 @@ unfolding linearAddress X86.Sem.Access.programAccess
   X86.Sem.Sem.when X86.Sem.Sem.raiseIf X86.Sem.Sem.lift X86.Sem.Sem.regs X86.Sem.Sem.pure
   X86.Sem.Sem.◌>>=◌ Prog.bind
   BitVec.add BitVec.ofNat BitVec.toNat BitVec.setWidth Bits.zext
-linearAddress_cs_exec e r a (hmode, hla57, _, _, _) htarget =
+linearAddress_cs_exec e r a (hmode, hla57, _, _) htarget =
     let ha64 : a % 18446744073709551616 ≡ a = omega in
     let h0a : (0 + a) % 18446744073709551616 ≡ a = omega in
     let hadd0 : a + 0 ≡ a = omega in
@@ -729,7 +736,7 @@ stepFlat_jne64 offset n c mem r hflat htarget =
       | false ↦
         let r1f : Regs = record r { rip = r.rip + n # 64; flags = record r.flags { zf = false } } in
         let hflat1f : Flat64 r1f = Flat64_upd r (r.rip + n # 64) r.gpr (record r.flags { zf = false }) hflat in
-        let (hmode1f, _, _, _, _) = hflat1f in
+        let (hmode1f, _, _, _) = hflat1f in
         let hlin = subst (λ x. linearAddress Seg.cs x 1 AccessKind.execute (record { cpu = c; start = record r { flags = record r.flags { zf = false } } }) r1f ≡ ret (x, r1f)) ht_nat
           (linearAddress_cs_exec (record { cpu = c; start = record r { flags = record r.flags { zf = false } } }) r1f (BitVec.toNat tgt) hflat1f htarget) in
         simp (hmode1f, hz1, hlin) refl
@@ -1493,6 +1500,37 @@ def verify_loop_prelude(*, jobs: int = 1, cache_dir: Optional[Path] = None) -> A
     )
 
 
+def verify_specs_match_loopsynth() -> dict:
+    """Assert byte-for-byte equality between loop_theorem specs and `synth_adx_add_carry()` (L8)."""
+    from pare_x86_loopsynth.synth import synth_adx_add_carry
+
+    k = synth_adx_add_carry(unroll=8)
+    tail_spec = adx_add_carry_tail_spec()
+    loop8_spec = adx_add_carry_loop8_spec()
+    tail_expected = b"".join(bytes.fromhex(h) for h in tail_spec.body_hex)
+    loop8_expected = b"".join(bytes.fromhex(h) for h in loop8_spec.body_hex)
+    tail_actual = k.code_bytes[tail_spec.loop_rip : tail_spec.exit_rip]
+    loop8_actual = k.code_bytes[loop8_spec.loop_rip : loop8_spec.exit_rip]
+    if tail_actual != tail_expected:
+        raise ValueError(
+            f"AdxAddCarryTail1 bytes mismatch synth_adx_add_carry()[0x{tail_spec.loop_rip:x}:0x{tail_spec.exit_rip:x}]: "
+            f"spec={tail_expected.hex()} actual={tail_actual.hex()}"
+        )
+    if loop8_actual != loop8_expected:
+        raise ValueError(
+            f"AdxAddCarryLoop8 bytes mismatch synth_adx_add_carry()[0x{loop8_spec.loop_rip:x}:0x{loop8_spec.exit_rip:x}]: "
+            f"spec={loop8_expected.hex()} actual={loop8_actual.hex()}"
+        )
+    return {
+        "code_sha256": k.code_sha256,
+        "tail_slice": [tail_spec.loop_rip, tail_spec.exit_rip],
+        "tail_len": len(tail_actual),
+        "loop8_slice": [loop8_spec.loop_rip, loop8_spec.exit_rip],
+        "loop8_len": len(loop8_actual),
+        "matched": True,
+    }
+
+
 def certify_inductive_loop(
     spec: LoopCertSpec,
     *,
@@ -1506,6 +1544,19 @@ def certify_inductive_loop(
     and universal `∀ n : Nat` closure `loop_correct_all_n` through `antt check` and
     `antt-core --allow-native-ext nat --hashes` with `axioms: none` and `0` holes.
     """
+    if spec.family in ("adx_add_carry_tail", "adx_add_carry_loop8"):
+        verify_specs_match_loopsynth()
+        expected_spec = (
+            adx_add_carry_tail_spec()
+            if spec.family == "adx_add_carry_tail"
+            else adx_add_carry_loop8_spec()
+        )
+        if b"".join(bytes.fromhex(h) for h in spec.body_hex) != b"".join(
+            bytes.fromhex(h) for h in expected_spec.body_hex
+        ):
+            raise ValueError(
+                f"{spec.name} body_hex does not match shipped synth_adx_add_carry() bytes for {spec.family}"
+            )
     mods = {
         "UnfoldDecode": _build_unfold_decode(),
         "LoopPrelude": LOOP_PRELUDE_SRC,

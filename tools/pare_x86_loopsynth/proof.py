@@ -287,11 +287,15 @@ def replay_antt(k, proof, root):
         raise ValueError("AnTT statement replay mismatch")
 
 
+ADX_CHECKED_LENGTHS = (0, 1, 7, 8, 9, 16, 24, 25)
+AVX2_CHECKED_LENGTHS = (0, 1, 31, 32, 33, 64, 65)
+
+
 def check_machine(k, spec):
     if isinstance(spec, AsciiPredicate):
         yield machine.verify_ascii_nibble_lut_universal(spec)
         yield machine.verify_avx2_ascii_mask(
-            k, spec, lengths=(0, 1, 31, 32, 33, 64, 65)
+            k, spec, lengths=AVX2_CHECKED_LENGTHS
         )
     else:
         verify = machine.verify_adx_add_carry
@@ -299,7 +303,7 @@ def check_machine(k, spec):
             verify = machine.verify_adx_mul_acc
             yield machine.verify_no_carry_overflow_lemma()
         for alias in ("same_base", "disjoint"):
-            yield verify(k, lengths=(0, 1, 7, 8, 9, 16), aliasing=alias)
+            yield verify(k, lengths=ADX_CHECKED_LENGTHS, aliasing=alias)
 
 
 def certify(spec):
@@ -319,9 +323,9 @@ def certify(spec):
         verifier_sha256=verifier,
         machine=dict(bitwuzla="unsat", z3="unsat"),
         decoded_lengths=(
-            [0, 1, 31, 32, 33, 64, 65]
+            list(AVX2_CHECKED_LENGTHS)
             if isinstance(spec, AsciiPredicate)
-            else [0, 1, 7, 8, 9, 16]
+            else list(ADX_CHECKED_LENGTHS)
         ),
         counter_proof=schedule(spec),
         predicate=asdict(spec) if isinstance(spec, AsciiPredicate) else None,

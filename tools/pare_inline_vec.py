@@ -246,18 +246,39 @@ def _candidates(fn, pairs):
                         yield base, n.num if n.num is not None else n, bce.bv.width(v.ty) // 8
 
 
+def bind_mir_slice_manifest(ir_path_or_bytes, mir_slices):
+    """Bind a MIR slice-fact dict to the exact SHA-256 digest of its LLVM IR."""
+    raw = _read(ir_path_or_bytes)
+    require(isinstance(mir_slices, dict), "manifest_format")
+    return dict(
+        schema="pare.mir_slices.v1",
+        input_sha256=hashlib.sha256(raw).hexdigest(),
+        mir_slices=mir_slices,
+    )
+
+
 def _discover(mod, raw, function, ptr, length, elem_size, mir_slices, timeout_ms):
     a, layout = _api(), bce.Layout(mod, raw)
     todo, rejected = [], []
-    if isinstance(mir_slices, (Path, str)):
-        mir_slices = json.loads(Path(mir_slices).read_text())
     digest = hashlib.sha256(raw).hexdigest()
-    if isinstance(mir_slices, dict) and mir_slices.get("schema") == "pare.mir_slices.v1":
-        require(mir_slices.get("input_sha256") == digest, "stale_manifest")
-        mir_slices = mir_slices["mir_slices"]
     if mir_slices is None:
         mir_slices = {}
-    require(isinstance(mir_slices, dict), "manifest_format")
+    else:
+        if isinstance(mir_slices, (Path, str)):
+            mir_slices = json.loads(Path(mir_slices).read_text())
+        # I1 soundness: NEVER accept an unbound plain-dict manifest; ALWAYS
+        # require schema + exact IR SHA-256 binding to prevent cross-build reuse.
+        require(
+            isinstance(mir_slices, dict) and mir_slices.get("schema") == "pare.mir_slices.v1",
+            "unbound_manifest",
+        )
+        require(
+            isinstance(mir_slices.get("input_sha256"), str)
+            and mir_slices.get("input_sha256") == digest,
+            "stale_manifest",
+        )
+        mir_slices = mir_slices.get("mir_slices")
+        require(isinstance(mir_slices, dict), "manifest_format")
     if function:
         symbols = [function]
     elif mir_slices:
@@ -1184,8 +1205,7 @@ def main():
         parser.error("choose a separate output path")
     if args.mode == "mir":
         mir, raw = compile_mir(args.source)
-        result = dict(schema="pare.mir_slices.v1", input_sha256=hashlib.sha256(raw).hexdigest(),
-                      mir_slices=match_mir_slice_facts(mir, raw))
+        result = bind_mir_slice_manifest(raw, match_mir_slice_facts(mir, raw))
         if args.output:
             args.output.write_bytes(raw)
     elif args.mode == "push":

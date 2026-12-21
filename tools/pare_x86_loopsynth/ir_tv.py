@@ -558,6 +558,8 @@ def scan(blocks, h, latch, defs, seq, tables):
     ops, br = parse_block(blocks[h])
     local = {v for v, _ in ops}
     phi, pre = phis(ops, latch)
+    header_ops = list(ops)
+    header_len = len(header_ops)
     e = Edit(blocks, h, pre, seq)
     single = latch == h
     if not single:
@@ -606,7 +608,7 @@ def scan(blocks, h, latch, defs, seq, tables):
         require(ty == "i64")
         candidates = [
             (name, m[2])
-            for name, r in ops
+            for name, r in header_ops
             if (m := GEP.fullmatch(r)) and m[1] == "i8" and m[3] == base_iv
         ]
         require(len(candidates) == 1)
@@ -618,23 +620,27 @@ def scan(blocks, h, latch, defs, seq, tables):
     lookups = {}
     read = False
     last = z.BitVec("is_last", 1)
-    for name, rhs in ops:
+    for idx, (name, rhs) in enumerate(ops):
         require(name is not None)
         if name in ivs or (name == addr and ty == "i64"):
             continue
         if single and name == cond:
             env[name] = last if test_is_end else ~last
         elif m := LOAD.fullmatch(rhs):
+            # S1L soundness: every memory load must reside in the loop header and
+            # dominate the header's conditional exit branch so rewriting NEVER
+            # introduces a speculative read the original loop would not perform.
+            require(idx < header_len, "load must dominate header exit")
             if m[2] == addr and m[1] == "8":
                 require(not read)
                 env[name] = byte
                 read = True
             else:
                 require(m[2] in lookups)
-                w, vals, idx = lookups[m[2]]
+                w, vals, lut_idx = lookups[m[2]]
                 require(w == int(m[1]))
-                e.proofs.append(prove(z.UGE(idx, len(vals)), "constant table bounds"))
-                env[name] = table(idx, vals, w)
+                e.proofs.append(prove(z.UGE(lut_idx, len(vals)), "constant table bounds"))
+                env[name] = table(lut_idx, vals, w)
         elif m := re.fullmatch(
             rf"getelementptr inbounds (?:nuw )?i(1|8), ptr @({NAME}), i64 ({V})", rhs
         ):

@@ -14,6 +14,9 @@ independently. Verification succeeds ONLY when:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
+import os
+import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -413,6 +416,73 @@ class _BitwuzlaBackend(_FoldMixin, _BitwuzlaRawBackend):
     pass
 
 
+def _run_isolated_backend(
+    backend_cls: type,
+    fn: Callable[[_BVBackend], Dict[str, Any]],
+    *,
+    max_signal_retries: int = 2,
+) -> Dict[str, Any]:
+    """Run a Bitwuzla/Z3 solve inside a short-lived forked child (fail-closed, S7L).
+
+    Isolates the caller (compiler driver / test runner) from native solver heap
+    state or transient signals (e.g. Bitwuzla SIGSEGV/SIGABRT). Retries only on
+    OS signal termination; never retries on SAT, UNKNOWN, or Python exceptions,
+    and always fails closed with status='error' if signals persist.
+    """
+    if not hasattr(os, "fork"):
+        try:
+            return fn(backend_cls())
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
+
+    last_sig = 0
+    for _ in range(max_signal_retries + 1):
+        sys.stdout.flush()
+        sys.stderr.flush()
+        r_fd, w_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(r_fd)
+            try:
+                payload = fn(backend_cls())
+            except Exception as exc:
+                payload = {"status": "error", "error": str(exc)}
+            try:
+                data = json.dumps(payload).encode("utf8")
+                view = memoryview(data)
+                written = 0
+                while written < len(data):
+                    written += os.write(w_fd, view[written:])
+            finally:
+                os.close(w_fd)
+            os._exit(0)
+        os.close(w_fd)
+        chunks = []
+        try:
+            while True:
+                buf = os.read(r_fd, 65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+        finally:
+            os.close(r_fd)
+        _, wstatus = os.waitpid(pid, 0)
+        if os.WIFSIGNALED(wstatus):
+            last_sig = os.WTERMSIG(wstatus)
+            continue
+        raw = b"".join(chunks)
+        if os.WIFEXITED(wstatus) and os.WEXITSTATUS(wstatus) == 0 and raw:
+            return json.loads(raw.decode("utf8"))
+        return {
+            "status": "error",
+            "error": f"{backend_cls.name} worker exited abnormally (status={wstatus})",
+        }
+    return {
+        "status": "error",
+        "error": f"{backend_cls.name} worker terminated by signal {last_sig}",
+    }
+
+
 def _run_dual(
     property_name: str,
     build_negated_goal: Callable[[_BVBackend], Tuple[Any, dict]],
@@ -421,14 +491,16 @@ def _run_dual(
     details: dict = {}
     statuses: Dict[str, str] = {}
     for cls in (_BitwuzlaBackend, _Z3Backend):
-        be = cls()
-        try:
+        def _task(be: _BVBackend) -> Dict[str, Any]:
             neg_goal, meta = build_negated_goal(be)
-            details.update(meta)
-            statuses[be.name] = be.check_unsat(neg_goal)
-        except Exception as exc:
-            statuses[be.name] = "error"
-            details[f"{be.name}_error"] = str(exc)
+            return {"status": be.check_unsat(neg_goal), "meta": meta}
+
+        res = _run_isolated_backend(cls, _task)
+        if "meta" in res and isinstance(res["meta"], dict):
+            details.update(res["meta"])
+        statuses[cls.name] = res.get("status", "error")
+        if "error" in res:
+            details[f"{cls.name}_error"] = res["error"]
     dt_ms = (time.perf_counter() - t0) * 1000.0
     bz_st = statuses.get("bitwuzla", "error")
     z3_st = statuses.get("z3", "error")
@@ -813,24 +885,30 @@ class _SymbolicX86Executor:
         if kind == iced.OpKind.MEMORY:
             region, off = self._resolve_addr(st, insn)
             if region == "code" and not isinstance(off, int):
-                # Symbolic 1-byte table lookup: base_ptr + idx (where base_ptr is code offset)
+                # Symbolic 1-byte table lookup: base_ptr + index*scale + disp (where base_ptr is code offset)
+                if width_bits != 8:
+                    raise MemoryError(f"symbolic code lookup only supported for 8-bit loads at 0x{insn.ip:x}")
                 bname, _ = _REG_CANON[insn.memory_base]
-                base_off = st.gprs[bname].offset
+                disp = insn.memory_displacement
+                if disp >= (1 << 63):
+                    disp -= 1 << 64
+                base_off = st.gprs[bname].offset + disp
                 iname, _ = _REG_CANON[insn.memory_index]
                 idx_bv = st.gprs[iname]
-                # Must stay within 16-byte LUT starting at base_off!
-                # Check symbolically that idx_bv < 16 is enforced by caller's AND/SHR;
-                # build 16-entry ITE mux (and assert idx_bv < 16 via OOB check if needed).
+                scale = insn.memory_index_scale
+                # Must stay within 16-byte LUT starting at base_off with NO wraparound!
                 if base_off < 0 or base_off + 16 > len(self.code_bytes):
                     raise MemoryError(f"OOB LUT base {base_off}")
-                # Verify idx_bv cannot exceed 15 on this path!
-                oob = self.be.band(st.path_cond, self.be.uge(idx_bv, self.be.bv_const(16, 64)))
+                wide_idx = self.be.zext(idx_bv, 4)
+                eff_wide = wide_idx if scale == 1 else self.be.mul(wide_idx, self.be.bv_const(scale, 68))
+                oob = self.be.band(st.path_cond, self.be.uge(eff_wide, self.be.bv_const(16, 68)))
                 if self.be.check_unsat(oob) != "unsat":
                     raise MemoryError(f"LUT index can exceed 15 at 0x{insn.ip:x}")
+                eff_idx = self.be.extract(63, 0, eff_wide)
                 val = self.be.bv_const(self.code_bytes[base_off + 15], 8)
                 for k in range(14, -1, -1):
                     val = self.be.ite(
-                        self.be.eq(idx_bv, self.be.bv_const(k, 64)),
+                        self.be.eq(eff_idx, self.be.bv_const(k, 64)),
                         self.be.bv_const(self.code_bytes[base_off + k], 8),
                         val,
                     )
@@ -998,19 +1076,67 @@ class _SymbolicX86Executor:
                 continue
 
             if mn == iced.Mnemonic.LEA:
+                dst_w = self._op_width(insn, 0)
                 base = insn.memory_base
+                index = insn.memory_index
+                scale = insn.memory_index_scale
                 disp = insn.memory_displacement
                 if disp >= (1 << 63):
                     disp -= 1 << 64
                 if base == iced.Register.RIP:
-                    res = _PtrVal("code", int(insn.memory_displacement))
+                    if index != iced.Register.NONE or dst_w != 64:
+                        raise RuntimeError(f"unsupported RIP-relative LEA at 0x{insn.ip:x}")
+                    res: Any = _PtrVal("code", int(insn.memory_displacement))
                 else:
-                    bname, _ = _REG_CANON[base]
-                    bval = st.gprs[bname]
-                    if isinstance(bval, _PtrVal):
-                        res = _PtrVal(bval.region, bval.offset + disp)
+                    bval = None
+                    if base != iced.Register.NONE:
+                        bname, bwidth = _REG_CANON[base]
+                        bval = st.gprs[bname]
+                        if bwidth != 64:
+                            if isinstance(bval, _PtrVal):
+                                raise RuntimeError(f"non-64-bit pointer base in LEA at 0x{insn.ip:x}")
+                            bval = be.zext(be.extract(bwidth - 1, 0, bval), 64 - bwidth)
+                    ival = None
+                    if index != iced.Register.NONE:
+                        iname, iwidth = _REG_CANON[index]
+                        ival = st.gprs[iname]
+                        if iwidth != 64:
+                            if isinstance(ival, _PtrVal):
+                                raise RuntimeError(f"non-64-bit pointer index in LEA at 0x{insn.ip:x}")
+                            ival = be.zext(be.extract(iwidth - 1, 0, ival), 64 - iwidth)
+
+                    if isinstance(bval, _PtrVal) or isinstance(ival, _PtrVal):
+                        if dst_w != 64:
+                            raise RuntimeError(f"non-64-bit LEA on pointer at 0x{insn.ip:x}")
+                        if isinstance(bval, _PtrVal) and isinstance(ival, _PtrVal):
+                            raise RuntimeError(f"LEA adding two pointers at 0x{insn.ip:x}")
+                        if isinstance(bval, _PtrVal):
+                            ptr_base = bval
+                            other = ival
+                            other_scale = scale
+                        else:
+                            if scale != 1:
+                                raise RuntimeError(f"LEA scaling pointer index at 0x{insn.ip:x}")
+                            ptr_base = ival
+                            other = bval
+                            other_scale = 1
+                        off = ptr_base.offset + disp
+                        if other is not None:
+                            ci = _const_bv_int(other)
+                            if ci is None:
+                                raise MemoryError(f"non-concrete index in pointer LEA at 0x{insn.ip:x}")
+                            if ci >= (1 << 63):
+                                ci -= 1 << 64
+                            off = off + ci * other_scale
+                        res = _PtrVal(ptr_base.region, off)
                     else:
-                        res = be.add(bval, be.bv_const(disp, 64))
+                        acc = be.bv_const(disp & ((1 << 64) - 1), 64)
+                        if bval is not None:
+                            acc = be.add(acc, bval)
+                        if ival is not None:
+                            scaled = ival if scale == 1 else be.mul(ival, be.bv_const(scale, 64))
+                            acc = be.add(acc, scaled)
+                        res = acc if dst_w == 64 else be.extract(dst_w - 1, 0, acc)
                 self._write_reg(st, insn.op_register(0), res)
                 st.ip = next_ip
                 worklist.append((st, steps + 1))
@@ -1373,7 +1499,7 @@ def _check_callee_saved(be: _BVBackend, st: _ExecState, saved_entry: Dict[str, A
 
 def verify_adx_mul_acc(
     kernel: SynthesizedKernel,
-    lengths: Sequence[int] = (0, 1, 2, 3, 4, 7, 8, 9, 15, 16),
+    lengths: Sequence[int] = (0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 24, 25),
     aliasing: str = "disjoint",  # "disjoint" | "same_base" | "shifted_overlap_1"
 ) -> DualSmtResult:
     """Verify decoded x86-64 bytes of ``adx_mul_acc`` in BOTH Bitwuzla and Z3.
@@ -1388,6 +1514,15 @@ def verify_adx_mul_acc(
         and memory bounds safety against the dual-carry recurrence (which is
         inductively equal to exact multi-limb ``acc + b * c + carry_in``).
     """
+    if not lengths:
+        return DualSmtResult(
+            property_name=f"adx_mul_acc[{kernel.symbol},{aliasing}]",
+            bitwuzla_status="error",
+            z3_status="error",
+            verified=False,
+            elapsed_ms=0.0,
+            details={"lengths": [], "aliasing": aliasing, "error": "lengths must be non-empty"},
+        )
     t0 = time.perf_counter()
     bz_overall = "unsat"
     z3_overall = "unsat"
@@ -1539,17 +1674,14 @@ def verify_adx_mul_acc(
             return any_bad
 
         for cls in (_BitwuzlaBackend, _Z3Backend):
-            be = cls()
-            try:
-                bad_n = build_for_n(be)
-                st = be.check_unsat(bad_n)
-            except Exception as exc:
-                st = "error"
-                err_info[f"{be.name}_len{n}_error"] = str(exc)
-            if be.name == "bitwuzla" and st != "unsat":
+            res = _run_isolated_backend(cls, lambda be: {"status": be.check_unsat(build_for_n(be))})
+            st = res.get("status", "error")
+            if "error" in res:
+                err_info[f"{cls.name}_len{n}_error"] = res["error"]
+            if cls.name == "bitwuzla" and st != "unsat":
                 bz_overall = st
                 failing_len = n
-            if be.name == "z3" and st != "unsat":
+            if cls.name == "z3" and st != "unsat":
                 z3_overall = st
                 failing_len = n
         if bz_overall != "unsat" or z3_overall != "unsat":
@@ -1578,14 +1710,27 @@ def verify_adx_mul_acc(
 
 def verify_adx_add_carry(
     kernel: SynthesizedKernel,
-    lengths: Sequence[int] = (0, 1, 2, 7, 8, 9, 16),
+    lengths: Sequence[int] = (0, 1, 2, 7, 8, 9, 16, 24, 25),
     aliasing: str = "disjoint",
 ) -> DualSmtResult:
     """Verify decoded x86-64 bytes of ``adx_add_carry`` in BOTH Bitwuzla and Z3."""
+    if not lengths:
+        return DualSmtResult(
+            property_name=f"adx_add_carry[{kernel.symbol},{aliasing}]",
+            bitwuzla_status="error",
+            z3_status="error",
+            verified=False,
+            elapsed_ms=0.0,
+            details={"lengths": [], "aliasing": aliasing, "error": "lengths must be non-empty"},
+        )
+    t0 = time.perf_counter()
+    bz_overall = "unsat"
+    z3_overall = "unsat"
+    failing_len: Optional[int] = None
+    err_info: Dict[str, str] = {}
 
-    def goal(be: _BVBackend) -> Tuple[Any, dict]:
-        any_bad = be.bool_const(False)
-        for n in lengths:
+    for n in lengths:
+        def build_for_n(be: _BVBackend) -> Any:
             gprs, saved = _init_gprs(be)
             cin_bit = be.bv_var(f"cin_b_{n}", 1)
             cin64 = be.zext(cin_bit, 63)
@@ -1627,6 +1772,8 @@ def verify_adx_add_carry(
                 be, kernel.code_bytes, kernel.metadata.get("code_end", len(kernel.code_bytes)), bounds
             )
             terminals = exe.run(st0)
+            if not terminals:
+                raise RuntimeError(f"no terminal path reached for len={n}")
 
             ref_limbs = []
             carry = cin_bit
@@ -1640,6 +1787,7 @@ def verify_adx_add_carry(
             ref_carry64 = be.zext(carry, 63)
             out_region = "dst" if aliasing == "disjoint" else "shared"
 
+            any_bad = be.bool_const(False)
             for term in terminals:
                 ok = be.band(
                     _check_callee_saved(be, term, saved),
@@ -1648,10 +1796,37 @@ def verify_adx_add_carry(
                 for i in range(n):
                     ok = be.band(ok, be.eq(term.mem[out_region][i * 8], ref_limbs[i]))
                 any_bad = be.bor(any_bad, be.band(term.path_cond, be.bnot(ok)))
+            return any_bad
 
-        return any_bad, {"lengths": list(lengths), "aliasing": aliasing, "code_sha256": kernel.code_sha256}
+        for cls in (_BitwuzlaBackend, _Z3Backend):
+            res = _run_isolated_backend(cls, lambda be: {"status": be.check_unsat(build_for_n(be))})
+            st = res.get("status", "error")
+            if "error" in res:
+                err_info[f"{cls.name}_len{n}_error"] = res["error"]
+            if cls.name == "bitwuzla" and st != "unsat":
+                bz_overall = st
+                failing_len = n
+            if cls.name == "z3" and st != "unsat":
+                z3_overall = st
+                failing_len = n
+        if bz_overall != "unsat" or z3_overall != "unsat":
+            break
 
-    return _run_dual(f"adx_add_carry[{kernel.symbol},{aliasing}]", goal)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    return DualSmtResult(
+        property_name=f"adx_add_carry[{kernel.symbol},{aliasing}]",
+        bitwuzla_status=bz_overall,
+        z3_status=z3_overall,
+        verified=(bz_overall == "unsat" and z3_overall == "unsat"),
+        elapsed_ms=round(dt_ms, 2),
+        details={
+            "lengths": list(lengths),
+            "aliasing": aliasing,
+            "failing_len": failing_len,
+            "code_sha256": kernel.code_sha256,
+            **err_info,
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1681,6 +1856,15 @@ def verify_avx2_ascii_mask(
     lengths: Sequence[int] = (0, 1, 7, 15, 31, 32, 33, 63, 64, 65),
 ) -> DualSmtResult:
     """Verify decoded AVX2 machine code + strict page-safety in Bitwuzla & Z3."""
+    if not lengths:
+        return DualSmtResult(
+            property_name=f"avx2_ascii_mask[{kernel.symbol},{pred.mode}]",
+            bitwuzla_status="error",
+            z3_status="error",
+            verified=False,
+            elapsed_ms=0.0,
+            details={"lengths": [], "mode": pred.mode, "error": "lengths must be non-empty"},
+        )
     ranges = _spec_ascii_ranges(pred)
 
     def _spec_byte_matches(be: _BVBackend, b: Any) -> Any:
@@ -1731,6 +1915,8 @@ def verify_avx2_ascii_mask(
                 byte_addressed=True,
             )
             terminals = exe.run(st0)
+            if not terminals:
+                raise RuntimeError(f"no terminal path reached for len={n}")
 
             if pred.mode == "all_match":
                 all_ok = be.bool_const(True)
@@ -1756,19 +1942,20 @@ def verify_avx2_ascii_mask(
             return any_bad, len(terminals)
 
         for cls in (_BitwuzlaBackend, _Z3Backend):
-            be = cls()
-            try:
+            def _task_avx(be: _BVBackend) -> Dict[str, Any]:
                 bad_n, n_paths = build_for_n(be)
-                if be.name == "bitwuzla":
-                    total_paths += n_paths
-                st = be.check_unsat(bad_n)
-            except Exception as exc:
-                st = "error"
-                err_info[f"{be.name}_len{n}_error"] = str(exc)
-            if be.name == "bitwuzla" and st != "unsat":
+                return {"status": be.check_unsat(bad_n), "n_paths": n_paths}
+
+            res = _run_isolated_backend(cls, _task_avx)
+            if cls.name == "bitwuzla":
+                total_paths += int(res.get("n_paths", 0))
+            st = res.get("status", "error")
+            if "error" in res:
+                err_info[f"{cls.name}_len{n}_error"] = res["error"]
+            if cls.name == "bitwuzla" and st != "unsat":
                 bz_overall = st
                 failing_len = n
-            if be.name == "z3" and st != "unsat":
+            if cls.name == "z3" and st != "unsat":
                 z3_overall = st
                 failing_len = n
         if bz_overall != "unsat" or z3_overall != "unsat":
