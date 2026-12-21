@@ -56,7 +56,7 @@ api! {
     LLVMCreateTargetMachine(Handle, Str, Str, Str, c_int, c_int, c_int) -> Handle;
     LLVMDisposeTargetMachine(Handle);
     LLVMTargetMachineEmitToFile(Handle, Handle, Str, c_int, *mut Message) -> c_int;
-    LLVMRunPasses(Handle,Str,Handle,Handle) -> Handle;
+    LLVMRunPassesOnFunction(Handle,Str,Handle,Handle) -> Handle;
     LLVMCreatePassBuilderOptions() -> Handle;
     LLVMDisposePassBuilderOptions(Handle);
     LLVMPassBuilderOptionsSetLoopVectorization(Handle,c_int);
@@ -96,6 +96,7 @@ api! {
     LLVMGetValueName2(Handle,*mut usize) -> Str;
     LLVMSetValueName2(Handle,Str,usize);
     LLVMGetInstructionParent(Handle) -> Handle;
+    LLVMGetBasicBlockParent(Handle) -> Handle;
     LLVMTypeOf(Handle) -> Handle;
     LLVMVoidTypeInContext(Handle) -> Handle;
     LLVMIntTypeInContext(Handle,c_uint) -> Handle;
@@ -288,7 +289,10 @@ impl Module<'_> {
         }
     }
 
-    pub fn run_passes(&self, pipeline: &CStr) -> Result<()> {
+    pub fn run_passes_on_functions(&self, funcs: &[Handle], pipeline: &CStr) -> Result<()> {
+        if funcs.is_empty() {
+            return Ok(());
+        }
         let a = self.api;
         unsafe {
             let machine = self.native_machine(3)?;
@@ -296,15 +300,21 @@ impl Module<'_> {
             (a.LLVMPassBuilderOptionsSetLoopVectorization)(options, 1);
             (a.LLVMPassBuilderOptionsSetSLPVectorization)(options, 1);
             (a.LLVMPassBuilderOptionsSetLoopUnrolling)(options, 1);
-            let error = (a.LLVMRunPasses)(self.raw, pipeline.as_ptr(), machine, options);
+            let mut err = None;
+            for &f in funcs {
+                let error = (a.LLVMRunPassesOnFunction)(f, pipeline.as_ptr(), machine, options);
+                if !error.is_null() {
+                    let msg = (a.LLVMGetErrorMessage)(error);
+                    let text = CStr::from_ptr(msg).to_string_lossy().into_owned();
+                    (a.LLVMDisposeErrorMessage)(msg);
+                    err = Some(format!("LLVMRunPassesOnFunction: {text}"));
+                    break;
+                }
+            }
             (a.LLVMDisposePassBuilderOptions)(options);
             (a.LLVMDisposeTargetMachine)(machine);
-            if !error.is_null() {
-                // LLVMGetErrorMessage consumes the LLVMErrorRef.
-                let msg = (a.LLVMGetErrorMessage)(error);
-                let text = CStr::from_ptr(msg).to_string_lossy().into_owned();
-                (a.LLVMDisposeErrorMessage)(msg);
-                return Err(format!("LLVMRunPasses: {text}").into());
+            if let Some(text) = err {
+                return Err(text.into());
             }
         }
         self.verify()
@@ -325,8 +335,12 @@ impl Module<'_> {
 #[test]
 fn invalid_pass_returns_llvm_error() -> Result<()> {
     let api = Api::open()?;
-    let module = api.parse(b"target triple = \"x86_64-unknown-linux-gnu\"\n")?;
-    let err = module.run_passes(c"pare-invalid-pass").unwrap_err();
+    let module = api
+        .parse(b"target triple = \"x86_64-unknown-linux-gnu\"\ndefine void @f() { ret void }\n")?;
+    let f = unsafe { (api.LLVMGetNamedFunction)(module.raw, c"f".as_ptr()) };
+    let err = module
+        .run_passes_on_functions(&[f], c"pare-invalid-pass")
+        .unwrap_err();
     assert!(err.to_string().contains("pare-invalid-pass"), "{err}");
     module.verify()
 }

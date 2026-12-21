@@ -547,7 +547,17 @@ impl Edge {
         let block = l.block(&obj.text("block")?)?;
         let keep = l.block(&obj.text("keep_block")?)?;
         let drop = l.block(&obj.text("drop_block")?)?;
-        if obj.text("panic_kind")? != "panic_bounds_check" {
+        if !matches!(
+            obj.text("panic_kind")?.as_str(),
+            "panic_bounds_check"
+                | "slice_end_index_len_fail"
+                | "slice_start_index_len_fail"
+                | "slice_index_order_fail"
+                | "panic_const_div_by_zero"
+                | "panic_const_rem_by_zero"
+                | "panic_const_div_overflow"
+                | "panic_const_rem_overflow"
+        ) {
             return Err("unsupported panic_kind".into());
         }
         let term = (a.LLVMGetBasicBlockTerminator)(block);
@@ -932,8 +942,21 @@ impl Plan {
 pub fn apply(m: &mut Module, source: &str, ir: &[u8], post_opt: bool) -> Result<()> {
     let sites = read(source, ir)?;
     let x = builders::Api::open(m.api)?;
+    let mut touched = Vec::new();
+    let mut seen_fn = HashSet::new();
     unsafe {
         let plan = Plan::check(m, &x, sites)?;
+        for edge in &plan.edges {
+            let f = (m.api.LLVMGetBasicBlockParent)(edge.block);
+            if seen_fn.insert(f) {
+                touched.push(f);
+            }
+        }
+        for ver in &plan.versions {
+            if seen_fn.insert(ver.function) {
+                touched.push(ver.function);
+            }
+        }
         let b = (m.api.LLVMCreateBuilderInContext)(m.ctx);
         let result = plan.apply(m, &x, b);
         (m.api.LLVMDisposeBuilder)(b);
@@ -941,8 +964,11 @@ pub fn apply(m: &mut Module, source: &str, ir: &[u8], post_opt: bool) -> Result<
     }
     m.verify()?;
     if post_opt {
-        // Bare licm in a function pipeline aborts LLVM 23 without MemorySSA.
-        m.run_passes(c"function(simplifycfg,instcombine,loop-mssa(licm),loop-vectorize,slp-vectorizer,gvn,simplifycfg)")?;
+        // Optimize ONLY functions actually modified by BCE; bare licm aborts LLVM 23 without MemorySSA.
+        m.run_passes_on_functions(
+            &touched,
+            c"simplifycfg,instcombine,loop-mssa(licm),loop-vectorize,slp-vectorizer,gvn,simplifycfg",
+        )?;
     }
     Ok(())
 }
