@@ -54,7 +54,9 @@ def expected_abi(site):
         return ["*const " + ty] * 2 + ["*mut " + ty, "usize"], "usize"
     if key in REDUCE:
         ty = f"u{REDUCE[key]}"
-        return ["*const " + ty, "usize", ty], ty
+        if key == "reduce:max":
+            return ["*const " + ty, "usize", ty], ty
+        return ["*const " + ty, "usize"], ty
     count = int(key[-1]) if key.startswith(DELIM) else 0
     return [byte, "usize"] + ["u8"] * count, "usize"
 

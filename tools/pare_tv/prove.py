@@ -406,11 +406,10 @@ class Validator:
         self.check(self.get(self.r.update[acc]) == total, "reduction_step")
         self.total = total
         self.args = [*self.inputs, self.length]
-        if ham:
-            if self.seed.num != 0:
-                self.site["post_add"] = self.seed.token()
-        else:
+        if self.cert == MAX:
             self.args.append(self.seed)
+        elif self.seed.num != 0:
+            self.site["post_add"] = self.seed.token()
 
     def checked_step(self):
         left, right = self.streams(2)

@@ -2,7 +2,7 @@
   "schema_version": "pare.certs.v1",
   "rattle_commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
   "axioms": [],
-  "count": 63,
+  "count": 70,
   "certificates": [
     {
       "cert_key": "ai:dot_i16_i32",
@@ -911,6 +911,104 @@
       "rattle_commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
       "axioms": [],
       "bytes_hex": "b80000000041ba000000004c8b5c2408c5796ec2c4427d78c0c5796ec9c4427d78c9c441796ed0c4427d78d2c441796ed9c4427d78db4883fe200f8270000000410f188c8300080000420f188c1700100000c4a17c100417c4c17d74e0c4c17d74e9c4c17d74f2c4c17d74c3c5dc56e5c5cc56c0c5dc56c0c5fdd7d04885d20f841a000000f3480fbcca4903ca41890c8348ffc0c4e2e8f3ca0f85e6ffffff4983c220498d4a20483bf10f8390ffffffc5797ec2c5797ec9c5f8774c3bd60f833f000000423a14170f8426000000423a0c170f841c000000463a04170f8412000000463a0c170f840800000049ffc2e9c7ffffff4589148348ffc049ffc2e9b8ffffffc3"
+    },
+    {
+      "cert_key": "checked:add_i64",
+      "family": "checked",
+      "symbol": "pare_add_i64",
+      "abi_sig": "a: *const i64, b: *const i64, out: *mut i64, len: usize -> usize",
+      "bytes_len": 323,
+      "bytes_sha256": "c96ab674be3fc1a9a84f02e55ad88857bdf6b7a2dd79e478a74de52496a360b5",
+      "bridge_sha256": "3edcdc61f760a8b50b754ced059a19f74e331de1ef3e5614152c236675500244",
+      "antt_sha256": "8c618d405cd4e29b3361215f5a753d8efbc207cee8b44ddf6f44396640abc692",
+      "antt_core_sha256": "07241d4bc08dd594f9d24d0646826a98d1ddaaa26446ed61cb20d95763942238",
+      "rattle_commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+      "axioms": [],
+      "bytes_hex": "b8000000004c8d48104c3bc90f87ad000000c5fc1004c7c5fc100cc6c5fdd4e9c57c57cdc5f457e5c53454ccc5fc1044c720c5fc104cc620c5fdd4f1c57c57d6c5f457e6c52c54d4c5fc1044c740c5fc104cc640c5fdd4f9c57c57dfc5f457e7c52454dcc5fc1044c760c5fc104cc660c57dd4c1c4417c57e0c4c17457e0c51c54e4c4413456cac4412456dcc4413456cbc4417d50c14983f8000f851f000000c5fc112cc2c5fc1174c220c5fc117cc240c57c1144c260498bc1e946ffffff4c8d48044c3bc90f8735000000c5fc1004c7c5fc100cc6c5fdd4d1c5fc57dac5f457e2c5e454dcc57d50c34983f8000f850d000000c5fc1114c2498bc1e9beffffff483bc10f8335000000c5fb1004c7c5fb100cc6c5f9d4d1c5f857dac5f057e2c5e054dcc4c1f97ed84d85c00f880d000000c5fb1114c248ffc0e9c2ffffffc5f877c3"
+    },
+    {
+      "cert_key": "checked:add_u64",
+      "family": "checked",
+      "symbol": "pare_add_u64",
+      "abi_sig": "a: *const u64, b: *const u64, out: *mut u64, len: usize -> usize",
+      "bytes_len": 359,
+      "bytes_sha256": "816ddd523171f02f7fa6dde86b6d76ca1092550f64e3faf182a9f70e2fc1b1fb",
+      "bridge_sha256": "26fead4e3b211927f7f2c5536a4db3e7b4102d4ed92552261d885a3041fc318a",
+      "antt_sha256": "8c618d405cd4e29b3361215f5a753d8efbc207cee8b44ddf6f44396640abc692",
+      "antt_core_sha256": "07241d4bc08dd594f9d24d0646826a98d1ddaaa26446ed61cb20d95763942238",
+      "rattle_commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+      "axioms": [],
+      "bytes_hex": "b80000000049b80000000000000080c441f96ee8c4427d59ed4c8d48104c3bc90f87b7000000c5fc1004c7c5fc100cc6c5fdd4e9c4417c57cdc4c15457e5c4623537ccc5fc1044c720c5fc104cc620c5fdd4f1c4417c57d5c4c14c57e5c4622d37d4c5fc1044c740c5fc104cc640c5fdd4f9c4417c57ddc4c14457e5c4622537dcc5fc1044c760c5fc104cc660c57dd4c1c4417c57e5c4c13c57e5c4621d37e4c4413456cac4412456dcc4413456cbc4417d50c14983f8000f851f000000c5fc112cc2c5fc1174c220c5fc117cc240c57c1144c260498bc1e93cffffff4c8d48044c3bc90f8738000000c5fc1004c7c5fc100cc6c5fdd4d1c4c17c57ddc4c16c57e5c4e26537dcc57d50c34983f8000f850d000000c5fc1114c2498bc1e9bbffffff483bc10f8338000000c5fb1004c7c5fb100cc6c5f9d4d1c4c17857ddc4c16857e5c4e26137dcc4c1f97ed84d85c00f880d000000c5fb1114c248ffc0e9bfffffffc5f877c3"
+    },
+    {
+      "cert_key": "checked:sub_i64",
+      "family": "checked",
+      "symbol": "pare_sub_i64",
+      "abi_sig": "a: *const i64, b: *const i64, out: *mut i64, len: usize -> usize",
+      "bytes_len": 322,
+      "bytes_sha256": "4e031be27ef2668dd3332022d70a9592412f21607ecef9701d0d2eccf5948927",
+      "bridge_sha256": "135f6c1cb35d3845f7dbfe51df6acd08701e31abef2962a003eb00ca69eb9b6f",
+      "antt_sha256": "8c618d405cd4e29b3361215f5a753d8efbc207cee8b44ddf6f44396640abc692",
+      "antt_core_sha256": "07241d4bc08dd594f9d24d0646826a98d1ddaaa26446ed61cb20d95763942238",
+      "rattle_commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+      "axioms": [],
+      "bytes_hex": "b8000000004c8d48104c3bc90f87ac000000c5fc1004c7c5fc100cc6c5fdfbe9c57c57c9c5fc57e5c53454ccc5fc1044c720c5fc104cc620c5fdfbf1c57c57d1c5fc57e6c52c54d4c5fc1044c740c5fc104cc640c5fdfbf9c57c57d9c5fc57e7c52454dcc5fc1044c760c5fc104cc660c57dfbc1c57c57e1c4c17c57e0c51c54e4c4413456cac4412456dcc4413456cbc4417d50c14983f8000f851f000000c5fc112cc2c5fc1174c220c5fc117cc240c57c1144c260498bc1e947ffffff4c8d48044c3bc90f8735000000c5fc1004c7c5fc100cc6c5fdfbd1c5fc57d9c5fc57e2c5e454dcc57d50c34983f8000f850d000000c5fc1114c2498bc1e9beffffff483bc10f8335000000c5fb1004c7c5fb100cc6c5f9fbd1c5f857d9c5f857e2c5e054dcc4c1f97ed84d85c00f880d000000c5fb1114c248ffc0e9c2ffffffc5f877c3"
+    },
+    {
+      "cert_key": "checked:sub_u32",
+      "family": "checked",
+      "symbol": "pare_sub_u32",
+      "abi_sig": "a: *const u32, b: *const u32, out: *mut u32, len: usize -> usize",
+      "bytes_len": 349,
+      "bytes_sha256": "a997a222c390296353a59539bc0c8a14735e5956adc1aeef897cc259b2747155",
+      "bridge_sha256": "eb7d0d47622e002f0db49deed84a4c92b1e5e37baa18998dc8babf9662b93079",
+      "antt_sha256": "8c618d405cd4e29b3361215f5a753d8efbc207cee8b44ddf6f44396640abc692",
+      "antt_core_sha256": "07241d4bc08dd594f9d24d0646826a98d1ddaaa26446ed61cb20d95763942238",
+      "rattle_commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+      "axioms": [],
+      "bytes_hex": "b80000000041b800000080c441796ee8c4427d58ed4c8d48204c3bc90f87b3000000c5fc100487c5fc100c86c5fdfae9c4417457cdc4c17c57e5c53566ccc5fc10448720c5fc104c8620c5fdfaf1c4417457d5c4c17c57e5c52d66d4c5fc10448740c5fc104c8640c5fdfaf9c4417457ddc4c17c57e5c52566dcc5fc10448760c5fc104c8660c57dfac1c4417457e5c4c17c57e5c51d66e4c4413456cac4412456dcc4413456cbc4417c50c14983f8000f851f000000c5fc112c82c5fc11748220c5fc117c8240c57c11448260498bc1e940ffffff4c8d48084c3bc90f8737000000c5fc100487c5fc100c86c5fdfad1c4c17457ddc4c17c57e5c5e566dcc57c50c34983f8000f850d000000c5fc111482498bc1e9bcffffff483bc10f8337000000c5fa100487c5fa100c86c5f9fad1c4c17057ddc4c17857e5c5e166dcc4c1797ed84585c00f880d000000c5fa11148248ffc0e9c0ffffffc5f877c3"
+    },
+    {
+      "cert_key": "checked:sub_u64",
+      "family": "checked",
+      "symbol": "pare_sub_u64",
+      "abi_sig": "a: *const u64, b: *const u64, out: *mut u64, len: usize -> usize",
+      "bytes_len": 359,
+      "bytes_sha256": "d08f0348093c9f085467deae8aa7c3d8997fd48abb39a8c735ac9b4e8537da70",
+      "bridge_sha256": "38a137d4a19a82e045da57465b7fa036057f4f23aec395bc62671d954ae14083",
+      "antt_sha256": "8c618d405cd4e29b3361215f5a753d8efbc207cee8b44ddf6f44396640abc692",
+      "antt_core_sha256": "07241d4bc08dd594f9d24d0646826a98d1ddaaa26446ed61cb20d95763942238",
+      "rattle_commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+      "axioms": [],
+      "bytes_hex": "b80000000049b80000000000000080c441f96ee8c4427d59ed4c8d48104c3bc90f87b7000000c5fc1004c7c5fc100cc6c5fdfbe9c4417457cdc4c17c57e5c4623537ccc5fc1044c720c5fc104cc620c5fdfbf1c4417457d5c4c17c57e5c4622d37d4c5fc1044c740c5fc104cc640c5fdfbf9c4417457ddc4c17c57e5c4622537dcc5fc1044c760c5fc104cc660c57dfbc1c4417457e5c4c17c57e5c4621d37e4c4413456cac4412456dcc4413456cbc4417d50c14983f8000f851f000000c5fc112cc2c5fc1174c220c5fc117cc240c57c1144c260498bc1e93cffffff4c8d48044c3bc90f8738000000c5fc1004c7c5fc100cc6c5fdfbd1c4c17457ddc4c17c57e5c4e26537dcc57d50c34983f8000f850d000000c5fc1114c2498bc1e9bbffffff483bc10f8338000000c5fb1004c7c5fb100cc6c5f9fbd1c4c17057ddc4c17857e5c4e26137dcc4c1f97ed84d85c00f880d000000c5fb1114c248ffc0e9bfffffffc5f877c3"
+    },
+    {
+      "cert_key": "reduce:sum_u32_wrapping",
+      "family": "reduce",
+      "symbol": "pare_sum_u32_wrapping",
+      "abi_sig": "ptr: *const u32, len: usize -> u32",
+      "bytes_len": 159,
+      "bytes_sha256": "ad7588713cf1d5f0d590bbacb1df609a3871ef1775d220cdcd633ddbb25438d2",
+      "bridge_sha256": "9beec1a16f82715639de22310555e7d77ec5cc6c2120cf01806f949f47818308",
+      "antt_sha256": "8c618d405cd4e29b3361215f5a753d8efbc207cee8b44ddf6f44396640abc692",
+      "antt_core_sha256": "07241d4bc08dd594f9d24d0646826a98d1ddaaa26446ed61cb20d95763942238",
+      "rattle_commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+      "axioms": [],
+      "bytes_hex": "b900000000c5fc57c0c5f457c9c5ec57d2c5e457db4c8d41204c3bc60f871f000000c5fdfe048fc5f5fe4c8f20c5edfe548f40c5e5fe5c8f60498bc8e9d4ffffffc5fdfec1c5edfed3c5fdfec24c8d41084c3bc60f870d000000c5fdfe048f498bc8e9e6ffffffc4e37d39c101c5f9fec1c5f970c84ec5f9fec1c5f970c8b1c5f9fec1c5f97ec0483bce0f830b00000003048f48ffc1e9ecffffffc5f877c3"
+    },
+    {
+      "cert_key": "reduce:sum_u64_wrapping",
+      "family": "reduce",
+      "symbol": "pare_sum_u64_wrapping",
+      "abi_sig": "ptr: *const u64, len: usize -> u64",
+      "bytes_len": 153,
+      "bytes_sha256": "c73480e288618e311bda2676869613c9f484d0ec5bffc0bed962f14cf9738e31",
+      "bridge_sha256": "70c06e5c51f8edc8b04fa9a5ab7cc3c18983b576df79673f39756a8ca0a44172",
+      "antt_sha256": "8c618d405cd4e29b3361215f5a753d8efbc207cee8b44ddf6f44396640abc692",
+      "antt_core_sha256": "07241d4bc08dd594f9d24d0646826a98d1ddaaa26446ed61cb20d95763942238",
+      "rattle_commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+      "axioms": [],
+      "bytes_hex": "b900000000c5fc57c0c5f457c9c5ec57d2c5e457db4c8d41104c3bc60f871f000000c5fdd404cfc5f5d44ccf20c5edd454cf40c5e5d45ccf60498bc8e9d4ffffffc5fdd4c1c5edd4d3c5fdd4c24c8d41044c3bc60f870d000000c5fdd404cf498bc8e9e6ffffffc4e3fd00c84ec5fdd4c1c4e3fd00c8b1c5fdd4c1c4e1f97ec0483bce0f830c000000480304cf48ffc1e9ebffffffc5f877c3"
     }
   ]
 }
