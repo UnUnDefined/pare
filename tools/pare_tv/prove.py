@@ -1,10 +1,20 @@
-"""One-step induction proof over arbitrary lanes and loop-carried state.
+"""One-step induction over arbitrary lanes and loop-carried state.
 
-As in the leaf contracts, buffers are valid slices of the specified length,
-with non-wrapping byte extents. QF_BV checks the complete relative footprint.
-Distinct writable/readable ranges require static noalias or a plan guard.
+Byte searches prove the scalar reads through the first hit (or all n bytes
+on a miss). Only the pinned aligned leaves may extend those reads to the
+intersecting 32-byte blocks. This relies on stable ordinary x86-64 Linux
+memory with page-granular read permissions. The flat-memory AnTT proofs
+allow arbitrary surrounding byte values. They do not model MMIO, concurrent
+mapping changes, sanitizers or speculative execution. Other search leaves
+need an independent full-extent witness on the redirected edge.
+
+Other leaf contracts retain their valid, non-wrapping slice requirements.
+QF_BV checks relative footprints. Distinct writable/readable ranges require
+static noalias or a plan guard.
 """
 from collections import defaultdict
+from hashlib import sha256
+from pathlib import Path
 
 import z3 as z
 
@@ -30,6 +40,28 @@ CHECKED = {f"checked:{op}_{sign}{w}": w
            for op in ("add", "sub") for sign in "iu" for w in (32, 64)}
 KEYS = {*fp.ABIS, *BYTE_CLASSES, ASCII, HAM, *COUNTS, SUM, SEEDED, *transforms.ABIS, *REDUCE, *CHECKED,
         *(prefix + str(d) for d in range(1, 5) for prefix in (SCAN, DELIM))}
+
+
+# Pin the complete TSV rows (including code, ABI, bridge and both checkers).
+# A name or discovery hint alone cannot grant the aligned-load exemption.
+CERT_TABLE = Path(__file__).resolve().parents[2] / "certs/pare_certs.tsv"
+PAGE_SAFE = {
+    "bytes:find_first_byte_class": "7f469081977a920b6321339c6cbd5fe6ff0b1c9db719a8fa90d84873cd2bf172",
+    "bytes:find_first_delim1": "349d828f13bcc9e2766ec4c8cc5202234d1f49d9fe2abf62832a0cce477a097e",
+    "bytes:find_first_delim2": "8f27fe159559cbff52ad643f4f210421d3b78eb9d0109701815b19148522e824",
+    "bytes:find_first_delim3": "d9db456e39adec937a22327c1567331c9e8427f31c2c89301722d617c8734fc3",
+    "bytes:find_first_delim4": "81a4e8f797c6a102c62b7c53536a24cbeac5b247d6f65796d57f9576165da9a7",
+    "bytes:find_first_nibble_lut": "5485397a20ca8d2d9a5d361e12c28354faf8c09fb9b9d3ae82028905ed4915ce",
+    "bytes:find_first_non_ascii": "51682c83db829ab563a48435e542636c2f9043ae69e84877c315dcc95fd079b6",
+}
+
+
+def page_safe(key):
+    if key not in PAGE_SAFE:
+        return False
+    prefix = key.encode() + b"\t"
+    rows = [row for row in CERT_TABLE.read_bytes().splitlines() if row.startswith(prefix)]
+    return len(rows) == 1 and sha256(rows[0]).hexdigest() == PAGE_SAFE[key]
 
 
 def multiple(value, step):
@@ -1128,6 +1160,10 @@ class Validator:
         self.execute()
         self.specification()
         self.exits()
+        # Predicate synthesis can change the proposed leaf, and cursor
+        # matching can change the base. Check the final ABI operands only.
+        if self.search and not page_safe(self.cert):
+            bounds.require_dereferenceable(self, self.inputs[0], self.length)
         digest = self.r.digest(self.cert)
         factor = self.u // self.site["chunks"]
         entry_ms = 0
@@ -1138,7 +1174,7 @@ class Validator:
             self.proof.limit = int(self.proof.limit - entry_ms)
         self.site["tv_proof"] = self.proof.prove(digest, factor)
         if self.fp:
-            require(self.site["tv_proof"]["solver"] in ("bitwuzla", "both"), "fp_requires_bitwuzla")
+            require(self.site["tv_proof"]["solver"] in ("bitwuzla", "both", "bitwuzla+z3"), "fp_requires_bitwuzla")
             self.site["tv_proof"]["fp_policy"] = self.fp_policy
         self.site["tv_proof"]["z3_ms"] = round(self.site["tv_proof"]["z3_ms"] + entry_ms, 3)
         return self.site

@@ -184,16 +184,30 @@ def difference(tv, first, last):
         root, right = byte_path(last)
         if root is base:
             b = entry.offset(right, safe)
+            facts = entry.facts()
             # Each unsigned index must fit in the remaining range. By
             # induction this proves both prefix no-wrap and start <= end,
             # without bit-blasting an extra reassociation of the full sum.
             a, room = bv(0), b
             for gep in left:
-                offset = entry.get(gep.args[-1])
-                safe.append(z.ULE(offset, room))
+                index = gep.args[-1]
+                offset = entry.get(index)
+                # LLVM can fold nested byte GEPs into one sum. When the
+                # IR computes n-x, prove x <= n and y <= n-x directly.
+                # This stronger witness also rules out a wrapped sum.
+                split = None
+                if index.op == "add" and len(left) == len(right) == 1:
+                    end = right[0].args[-1]
+                    split = next((j for j, x in enumerate(index.args)
+                                  if any(v in entry.env and v.op == "sub" and v.args == [end, x]
+                                         for v, _ in tv.fn.users[x])), None)
+                if split is not None:
+                    x, y = entry.get(index.args[split]), entry.get(index.args[1-split])
+                    safe.extend((z.ULE(x, room), z.ULE(y, room - x)))
+                else:
+                    safe.append(z.ULE(offset, room))
                 a, room = a + offset, room - offset
             tv.ordered_end = all(v.ordered for v in left + right)
-            facts = entry.facts()
         else:
             # A separately supplied absolute end is usable only with a
             # proved unsigned address order. Never rebase a foreign GEP.
@@ -319,3 +333,69 @@ def nonempty(tv):
         safe = [z.UGE(entry.get(v.args[0]), entry.get(v.args[1]))
                 for v in tv.extent_terms if v.op == "sub"]
         tv.proof.check(z.Implies(entry.facts(), z.And(*safe)), "adjusted_length")
+
+
+def _live_extents(tv):
+    """Walk a mandatory edge chain backwards, stopping at lifetime barriers.
+
+    A parameter fact holds at function entry. An assume holds at its call.
+    An intervening call may free or remap the buffer. Do not carry either
+    fact across such a call, a join, or a backedge.
+    """
+    fn, b = tv.fn, tv.r.pre
+    seen = set()
+    while b not in seen and b not in tv.r.blocks:
+        seen.add(b)
+        if fn.blocks[b][-1].op not in ("br", "switch"):
+            return
+        for inst in reversed(fn.blocks[b][:-1]):
+            if inst.op == "call":
+                if inst.dereferenceable_bundles:
+                    yield from inst.dereferenceable_bundles
+                else:
+                    try:
+                        if inst.intrinsic != "llvm.assume":
+                            return
+                    except Reject:
+                        return
+        if b == fn.entry:
+            for param in fn.params:
+                if param.ty == "ptr" and param.dereferenceable:
+                    yield param, param.dereferenceable
+            return
+        if len(fn.pred[b]) != 1:
+            return
+        b, = fn.pred[b]
+
+
+def require_dereferenceable(tv, ptr, length):
+    """Prove the *entire* byte extent for a potentially overreading search.
+
+    Replay original entry operands. In particular don't use the transition's
+    generalized length, a path after the hit, or a wrapped offset + length.
+    """
+    entry = Entry(tv)
+    witnesses = []
+    for base, count in _live_extents(tv):
+        root, chain = byte_path(ptr, base)
+        if root is not base:
+            continue
+        if not isinstance(count, int) and not available(tv, count):
+            continue
+        capacity = bv(count) if isinstance(count, int) else entry.get(count)
+        # Subtract only after proving room for each nonnegative GEP.
+        checks = []
+        for gep in chain:
+            delta = entry.get(gep.args[-1])
+            checks.extend((delta >= 0, z.ULE(delta, capacity)))
+            capacity = capacity - delta
+        witnesses.append(z.And(*checks, z.ULE(entry.get(length), capacity)))
+    require(witnesses, "unproved_dereferenceable")
+    facts = z.BoolVal(True)
+    if length.num is None:
+        try:
+            facts = entry.facts()
+        except Reject as exc:
+            if str(exc) != "length_guard":
+                raise
+    tv.proof.check(z.Implies(facts, z.Or(*witnesses)), "unproved_dereferenceable")
