@@ -284,3 +284,34 @@ def linked(binary):
             bytes_sha256=k.code_sha256,
             proof=certify(k),
         )
+
+
+@lru_cache(8)
+def inline_certificate(root):
+    """Pin all model statements, including both negative CPUID controls."""
+    source, names = antt_cert.inline_statements()
+    seal = "39e330a7bd98a267bd90302408a9c7de19e660ece58f477a2fe3787ea2b4d5a9"
+    key = digest(source.encode() + verifier().encode())
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / ("inline-" + key + ".json")
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.exists():
+            hashes = json.loads(path.read_bytes())
+        else:
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                for prefix in ("X86.", "native.", "std."):
+                    for p in antt_cert.GLOBAL_READONLY_CACHE.glob(prefix + "*.oantt"):
+                        shutil.copyfile(p, Path(tmp) / p.name)
+                passed, axioms, _, hashes, *_ = antt_cert._run_antt_check(
+                    "ShortString", source, names, Path(tmp)
+                )
+            if not passed or axioms != "none":
+                raise ValueError("inline AnTT verification failed")
+        if digest(encode(hashes)) != seal:
+            raise ValueError("inline AnTT statement mismatch")
+        if not path.exists():
+            with tempfile.NamedTemporaryFile(dir=root, delete=False) as tmp:
+                tmp.write(encode(hashes))
+            os.replace(tmp.name, path)
+    return dict(axioms="none", module="CegisCert.ShortString", statements_sha256=seal)

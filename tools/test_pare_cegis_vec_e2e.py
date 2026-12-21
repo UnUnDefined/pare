@@ -52,6 +52,12 @@ pub unsafe fn copy(p:*const u8,d:*mut u8,n:usize)->usize {
     let mut i=0;while i<n {let c=*p.add(i);if c==128||c==34||c<32 {break} *d.add(i)=c;i+=1;}i
 }
 #[inline(never)] #[no_mangle]
+pub unsafe fn copy_eq(p:*const u8,d:*mut u8,n:usize)->usize {
+    let mut i=0;while i<n {let c=*p.add(i);if c==34 {break} *d.add(i)=c;i+=1;}i
+}
+#[inline(never)] #[no_mangle]
+pub fn either(s:&[u8])->usize {s.iter().position(|&b|b==34||b==10).unwrap_or(s.len())}
+#[inline(never)] #[no_mangle]
 pub unsafe fn before(p:*const u8,d:*mut u8,n:usize)->usize {
     let mut i=0;while i<n {let c=*p.add(i);*d.add(i)=c;if c==34 {break} i+=1;}i
 }
@@ -88,6 +94,44 @@ unsafe fn pages(){
         assert_eq!(mprotect(p.add(4096),4096,0),0);p
     };
     let p=region();let d=region();
+    // pad=0 ends exactly on PROT_NONE. Vary the distance to the guard
+    // independently of length to exercise every start address mod 64.
+    for n in 0..=130usize {
+        for pad in 0..64usize {
+            let s=p.add(4096-n-pad); let t=d.add(4096-n-pad);
+            s.write_bytes(65,n); s.add(n).write_bytes(34,pad);
+            t.write_bytes(99,n+pad);
+            let input=bb(std::slice::from_raw_parts(s,n));
+            assert_eq!(eq(input,34),n);
+            assert_eq!(ne(input,65),n);
+            assert_eq!(either(input),n);
+            assert!(all(input));
+            assert_eq!(lookup(s,n),n);
+            assert_eq!(count(s,n),0);
+            assert_eq!(copy_eq(s,t,n),n);
+            assert_eq!(std::slice::from_raw_parts(t,n),input);
+            flip(s,t,n);
+            assert!(std::slice::from_raw_parts(t,n).iter().all(|&b|b==(65^123)));
+            assert!(std::slice::from_raw_parts(t.add(n),pad).iter().all(|&b|b==99));
+            if n>0 {
+                let k=(pad*17+n-1)%n;
+                *s.add(k)=34;
+                if k+1<n {*s.add(k+1)=35;} // subtraction borrow into a neighbour
+                let input=bb(std::slice::from_raw_parts(s,n));
+                assert_eq!(eq(input,34),k);
+                assert_eq!(ne(input,65),k);
+                assert_eq!(either(input),k);
+                assert_eq!(count(s,n),1);
+                t.write_bytes(99,n);
+                assert_eq!(copy_eq(s,t,n),k);
+                assert!(std::slice::from_raw_parts(t.add(k),n+pad-k).iter().all(|&b|b==99));
+                // The scalar prefix is writable, the stopping byte is not.
+                let just=d.add(4096-k);
+                assert_eq!(copy_eq(s,just,n),k);
+                assert_eq!(copy_eq(s,just,1usize<<40),k);
+            }
+        }
+    }
     for offset in 0..4096 {
         let n=4096-offset;
         let s=p.add(offset);let t=d.add(offset);
@@ -220,6 +264,59 @@ class Live(unittest.TestCase):
 
     def test_guard_pages(self):
         sp.run([self.exe, "pages"], check=True)
+
+    def test_inline_dispatch_and_assembly(self):
+        self.assertEqual(self.sites["copy_eq"]["inline_widths"], [8, 16])
+        for fn in ("eq", "ne", "either", "all", "count"):
+            site = self.sites[fn]
+            self.assertEqual(site["inline_widths"], [8, 16])
+            self.assertEqual(site["threshold"], 8)
+            self.assertEqual(site["leaf_threshold"], 64)
+            self.assertEqual(site["inline_antt"]["axioms"], "none")
+        for fn in ("lower", "reverse", "flip", "mask", "copy", "lookup", "chars"):
+            self.assertIn(16, self.sites[fn]["inline_widths"])
+        self.assertIn("ssse3", self.sites["lookup"]["inline_features"])
+        text = Path(self.mods[0]["ir"]).with_suffix(".pare-cv.ll").read_text()
+        self.assertIn("llvm.x86.ssse3.pshuf.b.128", text)
+        for intrinsic in ("ctpop.i32", "cttz.i32", "cttz.i64", "x86.sse2.pmovmskb.128"):
+            self.assertIn("@llvm." + intrinsic, text)
+        self.assertTrue(self.sites["eq"]["direct_index"])
+        self.assertEqual(self.sites["eq"]["scalar_unroll"], 7)
+        # Neither a mutated live-out nor an unreachable vector arm may
+        # reuse the fast return just because the body is the same.
+        original = Path(self.mods[0]["ir"]).read_text()
+        signature, body = re.split(r"^define [^\n]*@eq\(", original, maxsplit=1, flags=re.M)[
+            1
+        ].split("{\n", 1)
+        function = body.split("\n}", 1)[0]
+        renamed = re.sub(
+            r"= phi i64 \[ (%[^, ]+), %([^ ]+) \], \[ 0, %start \],",
+            r"= phi i64 [ 0, %\2 ], [ 0, %start ],",
+            function,
+            count=1,
+        )
+        self.assertNotEqual(renamed, function)
+        small = re.sub(r"range\(i64 0, -?\d+\)", "range(i64 0, 8)", signature)
+        self.assertNotEqual(small, signature)
+        with patch.dict(os.environ, PARE_CACHE=str(self.cache)):
+            changed = rewrite(original.replace(function, renamed, 1))[1]
+            self.assertFalse(any(s.get("direct_index") for s in changed if s["function"] == "eq"))
+            changed = rewrite(original.replace("@eq(" + signature, "@eq(" + small, 1))[1]
+            self.assertNotIn("eq", [s["function"] for s in changed])
+        for fn in ("eq", "either"):
+            asm = sp.check_output(["objdump", "-d", "--disassemble=" + fn, self.exe], text=True)
+            self.assertIn("pmovmskb", asm)
+            self.assertNotRegex(asm, r"\b(?:callq?|pushq?|popq?|vzeroupper)\b")
+        # baseline IR through the actual wrapper, without any machine leaf
+        exe, mods, leaves = self.compile("baseline", extra=["-Ctarget-cpu=x86-64"])
+        self.assertFalse(leaves)
+        sites = {s["function"]: s for m in mods for s in m["cegis_vec_sites"]}
+        self.assertEqual(sites["eq"]["inline_widths"], [8, 16])
+        self.assertNotIn("lookup", sites)
+        asm = sp.check_output(["objdump", "-d", "--disassemble=eq", exe], text=True)
+        self.assertIn("pmovmskb", asm)
+        self.assertNotRegex(asm, r"\b(?:callq?|vzeroupper|v?pshufb)\b")
+        sp.run([exe, "pages"], check=True)
 
     def test_store_before_exit(self):
         self.assertNotIn("before", self.sites)

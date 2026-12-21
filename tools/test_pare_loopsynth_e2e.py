@@ -49,6 +49,8 @@ pub fn all(a:&[u8])->bool{a.iter().all(|b|*b<32)}
 #[no_mangle] #[inline(never)]
 pub fn signed(a:&[u8])->usize{a.iter().position(|b|(*b as i8)>=32).unwrap_or(a.len())}
 #[no_mangle] #[inline(never)]
+pub fn either(a:&[u8])->usize{a.iter().position(|&x|x==34||x==10).unwrap_or(a.len())}
+#[no_mangle] #[inline(never)]
 pub fn high(a:&[u8])->usize{a.iter().position(|b|*b==128).unwrap_or(a.len())}
 #[no_mangle] #[inline(never)]
 pub fn effects(a:&mut[u8])->usize{
@@ -64,6 +66,24 @@ unsafe fn pages(){
     let p=mmap(0,8192,3,0x22,-1,0);
     assert_ne!(p as isize,-1);
     assert_eq!(mprotect(p.add(4096),4096,0),0);
+    for n in 0..=130usize {
+        for pad in 0..64usize {
+            let start=p.add(4096-n-pad);
+            start.write_bytes(0,n); start.add(n).write_bytes(34,pad);
+            let s=std::slice::from_raw_parts_mut(start,n);
+            assert_eq!(scan(bb(s)),n);
+            assert_eq!(either(bb(s)),n);
+            assert!(all(bb(s)));
+            if n>0 {
+                let k=(n-1+pad*17)%n;
+                s[k]=34;
+                assert_eq!(scan(bb(s)),k);
+                assert_eq!(either(bb(s)),k);
+                assert!(!all(bb(s)));
+            }
+        }
+    }
+    p.write_bytes(0,4096);
     for off in 0..=4096 {
         let s=std::slice::from_raw_parts_mut(p.add(off),4096-off);
         assert_eq!(scan(bb(s)),s.len());
@@ -209,6 +229,19 @@ class Live(unittest.TestCase):
         self.assertEqual(byfn["all"]["mode"], "all_match")
         self.assertTrue(byfn["signed"]["non_ascii_match"])
         self.assertEqual(byfn["scan"]["mode"], "find_first_mismatch")
+
+    def test_inline_groups(self):
+        sites = {s["function"]: s for s in self.sites}
+        self.assertEqual(sites["either"]["inline_widths"], [8, 16])
+        for fn in ("scan", "all", "signed"):
+            site = sites[fn]
+            self.assertIn(16, site["inline_widths"])
+            self.assertEqual(site["inline_antt"]["axioms"], "none")
+            self.assertEqual(site["leaf_threshold"], 64)
+        exe, sites, leaves = self.compile("baseline", "-Ctarget-cpu=x86-64")
+        self.assertFalse(leaves)
+        self.assertIn("either", [s["function"] for s in sites])
+        subprocess.run([exe, "pages"], check=True)
 
     def test_negative(self):
         self.assertFalse({"effects", "high"} & {s["function"] for s in self.sites})

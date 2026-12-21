@@ -1,12 +1,10 @@
 """General Symbolic Loop-Body CEGIS / Formal-x86 Vector Synthesizer for Pare.
 
-Lifts arbitrary LLVM-23 inner byte loops into exact QF_BV 256-byte specs,
-synthesizes minimum-cycle (uiCA RKL-ranked) AVX2 + GFNI machine-code kernels,
-verifies every decoded kernel with dual-solver Bitwuzla + Z3 SMT (equivalence,
-strict page-safety, aliasing safety, ABI & vzeroupper discipline), and
-certifies exact x86-64 encodings, negative ISA feature gates, and semantics
-directly against Anthropic's formal x86-64 model (`x86-model/x86/antt`,
-`axioms: none`, 0 holes).
+The live rewriter validates a restricted class of byte recurrences.
+SWAR and 128-bit LLVM groups use symbolic byte, word and schedule proofs.
+The separate AVX2/GFNI leaf gate checks decoded code at the 32-byte ABI.
+AnTT statements cover instruction encodings and feature gates. LLVM
+lowering and the CFG emitter remain part of the trusted implementation.
 """
 
 from .spec import (

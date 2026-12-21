@@ -883,6 +883,8 @@ class _SymbolicX86Executor:
         ):
             return self.be.bv_const(insn.immediate(op_idx), width_bits)
         if kind == iced.OpKind.MEMORY:
+            if width_bits != self._op_width(insn, op_idx):
+                raise MemoryError(f"operand width mismatch at {insn}")
             region, off = self._resolve_addr(st, insn)
             if region == "code" and not isinstance(off, int):
                 # Symbolic 1-byte table lookup: base_ptr + index*scale + disp (where base_ptr is code offset)
@@ -924,20 +926,10 @@ class _SymbolicX86Executor:
                 return 256 if iced.Register.YMM0 <= r <= iced.Register.YMM15 else 128
             return _REG_CANON[r][1]
         if kind == iced.OpKind.MEMORY:
-            ms = insn.memory_size
-            if ms in (iced.MemorySize.UINT8, iced.MemorySize.INT8):
-                return 8
-            if ms in (iced.MemorySize.UINT16, iced.MemorySize.INT16):
-                return 16
-            if ms in (iced.MemorySize.UINT32, iced.MemorySize.INT32):
-                return 32
-            if ms in (iced.MemorySize.UINT64, iced.MemorySize.INT64):
-                return 64
-            if ms in (iced.MemorySize.UINT128, iced.MemorySize.PACKED128_UINT8, iced.MemorySize.PACKED128_UINT64):
-                return 128
-            if ms in (iced.MemorySize.UINT256, iced.MemorySize.PACKED256_UINT8, iced.MemorySize.PACKED256_UINT64):
-                return 256
-            return 64
+            width = iced.MemorySizeInfo(insn.memory_size).size
+            if width not in (1, 2, 4, 8, 16, 32):
+                raise MemoryError(f"unsupported memory width at {insn}")
+            return width * 8
         return 64
 
     def _cond_expr(self, st: _ExecState, mn: int) -> Any:
@@ -1368,6 +1360,10 @@ class _SymbolicX86Executor:
                 worklist.append((st, steps + 1))
                 continue
 
+            # Pointers are region-relative with *no* alignment guarantee.
+            # In particular an aligned load cannot be certified at offset zero.
+            if mn in (iced.Mnemonic.MOVDQA, iced.Mnemonic.VMOVDQA):
+                raise MemoryError("aligned vector access without proven alignment")
             if mn == iced.Mnemonic.VMOVDQU:
                 val = self._read_op(st, insn, 1, 256)
                 self._write_reg(st, insn.op_register(0), val)
@@ -1585,7 +1581,7 @@ def verify_adx_mul_acc(
             st0 = _ExecState(
                 ip=0,
                 gprs=gprs,
-                ymms={},
+                ymms={f"ymm{i}": be.bv_var(f"init_ymm{i}_{n}", 256) for i in range(16)},
                 cf=be.bool_var(f"init_cf_{n}"),
                 of=be.bool_var(f"init_of_{n}"),
                 zf=be.bool_var(f"init_zf_{n}"),
@@ -1759,7 +1755,7 @@ def verify_adx_add_carry(
             st0 = _ExecState(
                 ip=0,
                 gprs=gprs,
-                ymms={},
+                ymms={f"ymm{i}": be.bv_var(f"init_ymm{i}_{n}", 256) for i in range(16)},
                 cf=be.bool_var(f"init_cf_{n}"),
                 of=be.bool_var(f"init_of_{n}"),
                 zf=be.bool_var(f"init_zf_{n}"),
