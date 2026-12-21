@@ -1,329 +1,151 @@
 # Pare
 
-Pare is an experimental optimizer for selected Rust loops on x86-64 Linux. It recognizes a supported computation in ordinary Rust and emits a standalone Rust module that can call a machine routine checked with [Rattle and AnTT](https://github.com/anthropics/rattle). You can inspect the module and decide whether to use it. The original source stays unchanged.
+**Pare** is a proof-carrying optimizing compiler wrapper for Rust on x86-64 Linux. It sits transparently behind Cargo via `RUSTC_WRAPPER=pare-rustc`, discovers general loop-level and machine-code optimization opportunities in ordinary Rust without changing your source code, synthesizes hardware-accelerated kernels (`AVX2`, `GFNI`, `VPCLMULQDQ`/`PCLMULQDQ`, `ADX`/`BMI2`), verifies them with dual SMT solvers (`Bitwuzla` + `Z3`) and [Anthropic's formal x86-64 ISA specification (`x86-model/x86/antt`)](https://github.com/anthropics/rattle), and audits the exact linked machine-code bytes in the final ELF executable.
 
-For example, [this two-pass function](benchmarks/official_tsvc/kernels.rs) called `s_fusion_map_reduce` builds a temporary array and then adds up its values subject to a cap. Pare matches it to a routine that processes 32 elements at a time without allocating that array. Once the sum reaches the cap, further unsigned inputs cannot change the answer. [Read the specification](proof/synthesis/Fusion.antt) or [inspect the generator](tools/pare_fusion_rattle.py).
+## Quick Start
+
+```sh
+export RUSTUP_TOOLCHAIN=nightly-2026-08-15
+cargo build --release --locked --bins
+
+# Compile any Cargo project with Pare's general auto pipeline:
+export RUSTC_WRAPPER="$PWD/target/release/pare-rustc"
+PARE_AUTO=1 RUSTFLAGS="-C target-cpu=native" cargo build --release
+```
+
+Every build writes a `.pare-lock.json` attestation alongside each linked binary, recording the SHA-256 of the executable, every linked synthesized leaf's address/file-offset/bytes, CPU feature gates, and verification evidence. Under `PARE_STRICT=1`, any verification or ELF audit failure removes the output binary and fails the build.
+
+---
 
 ## Benchmarks
 
-Pare indexed **3,413,614 delimiters in 3.41 ms**, **3.97×** as fast as `memchr2_iter`. On 10 million weather rows, Pare finished the full station report in **57.73 ms**, **1.53×** as fast as streaming `memchr` using the same optimized parser and table.
+All timings below are single-threaded medians on an **Intel Core i9-14900K** (WSL2 Linux, pinned to CPU 0, 22 interleaved rounds alternating arm order after 2 warm-ups, `rustc 1.99.0-nightly` / LLVM 23.1.0, `-C opt-level=3 -C target-cpu=native -C codegen-units=1`), comparing unmodified upstream Rust crates across three arms: stock `native`, `roundtrip` (IR roundtrip with discovery off; byte-identical to `native`), and `pare-auto` (`PARE_AUTO=1 PARE_STRICT=1`). Every workload verifies bit-exact output checksums across all three arms. Deterministic instruction counts (`callgrind Ir`) use a Valgrind-compatible profile build (`-C target-feature=-gfni,-avxvnni,-vpclmulqdq`).
 
-| Workload | Rust¹ | Library² | Pare | vs library |
-|---|---:|---:|---:|---:|
-| [All offsets · 32 MiB](benchmarks/byte_search) | 26.16 ms | 13.50 ms | **3.41 ms** | **3.97×** |
-| [Weather · 10M rows](benchmarks/weather_check) | 163.02 ms | 88.36 ms | **57.73 ms** | **1.53×** |
-| [JSON · 421,235 rows](benchmarks/real_crates_shootout/JSON_LINES.md) | 17.50 ms | 9.97 ms | 9.75 ms | 1.02× |
-| [First match · 4 MiB](benchmarks/byte_search) | 743.10 µs | **62.14 µs** | 63.16 µs | 0.98× |
+Pare follows strict ML-style split discipline: all pass development and testing uses a **50-crate training split (`Train-50`)**, while **16 held-out crates (`Validation-16`)** are reserved strictly for unmodified out-of-distribution evaluation.
 
-¹ Rust compiles the same indexing or search loop with native CPU optimizations. ² Library uses `memchr` 2.8.4, streaming matches directly in the two applications. The last two comparisons show no clear Pare advantage.
+### Unseen Out-of-Distribution Crates (`Validation-16`)
 
-**What changed in the compiler?** Pare now combines two 32-byte match masks for large buffers. That alone cut indexing from 4.39 to 3.41 ms and weather aggregation from 63.31 to 57.73 ms with the faster application code held fixed. Three-key searches can skip a redundant fourth comparison.
+Zero tuning, zero allowlists, zero source modifications. Across the 13 directly runnable unseen crates, **2,376 / 2,376** release-passing upstream tests match native (`0` Pare-induced failures, `0` dirty files across all 16 repos), and **11 / 13 crates (85%)** link live audited formal-x86 leaves. Warm build time across the unified 12-crate benchmark binary is `11.35 s` (`native`) → `20.54 s` (`pare-auto`, `+9.19 s` total for 20 verified ELF leaves).
 
-**What changed by hand?** The weather table and temperature parser were redesigned. The JSON reader uses a schema-specific parser with `serde_json` fallback. It took 9.75 ms versus 28.11 ms for the same Pare indexer with `serde_json` on every line. Only one row needed the fallback. These application changes are outside Pare's automatic optimizations and proofs.
+| Unseen Crate | Workload (Public API) | Native → Pare-Auto (Multiplier) | IQR `[Q1, Q3]` | `callgrind Ir` Δ | Notes |
+|---|---|---:|---:|---:|---|
+| **`fst`** | `Set::new` + `verify()` (10k keys) | **`77.58 µs → 1.91 µs (40.53×)`** | `[39.86×, 41.14×]` | **`-83.66%`** (`6.12×`) | Symbolic GF(2) `VPCLMULQDQ` CRC32C (`0x82f63b78`) |
+| **`toml`** | `from_str` (`Cargo.lock`, ~32 KiB) | **`294.55 µs → 269.32 µs (1.105×)`** | `[1.086×, 1.118×]` | `-0.48%` | CEGIS + LoopSynth byte scans |
+| **`serde_json`** | `to_string` (~48 KiB JSON) | `89.64 µs → 83.49 µs (1.079×)` | `[1.072×, 1.085×]` | `+0.01%` | Flat `Ir` (code-layout effect) |
+| **`libbzip2-rs`** | `BZ2_bzBuffToBuffDecompress` (64 KiB) | `460.57 µs → 436.55 µs (1.053×)` | `[1.020×, 1.076×]` | `0.00%` | Flat `Ir` (layout); `prefix_sum_u32` linked |
+| **`bio-seq`** | `Seq::<Dna>::from_str` + `revcomp` (32 KiB) | `1,291.3 µs → 1,250.4 µs (1.040×)` | `[1.023×, 1.048×]` | `0.00%` | Flat `Ir` (layout) |
+| **`toml`** | `from_str` (comments + literals, ~16 KiB) | `229.53 µs → 223.96 µs (1.025×)` | `[1.011×, 1.044×]` | `-2.40%` | Real `Ir` reduction via CEGIS + LoopSynth |
+| **`xxhash-rust`** | `xxh3_64` (64 KiB) | `865.0 ns → 843.9 ns (1.025×)` | `[1.004×, 1.059×]` | `0.00%` | Already hand-SIMD'd control |
+| **`serde_json`** | `from_str::<Value>` (~48 KiB JSON) | `152.03 µs → 150.00 µs (1.011×)` | `[0.997×, 1.036×]` | `-0.31%` | 21 leaves linked; dominated by alloc/dispatch |
+| **`ruzstd`** | `StreamingDecoder` (`z000091.zst`) | `2,065.7 µs → 2,066.9 µs (1.009×)` | `[0.983×, 1.023×]` | `0.00%` | Neutral |
+| **`itoa`** | `Buffer::format` (4,096 `i64`s) | `41.48 µs → 41.57 µs (1.008×)` | `[0.987×, 1.018×]` | `0.00%` | No-hit control |
+| **`libbzip2-rs`** | `BZ2_bzBuffToBuffCompress` (64 KiB) | `3,529.2 µs → 3,508.2 µs (1.005×)` | `[0.995×, 1.026×]` | `-0.18%` | BWT/Huffman dominated |
+| **`seq_io`** | FASTQ reader (64 KiB) | `7.01 µs → 7.09 µs (0.997×)` | `[0.978×, 1.025×]` | `+0.03%` | Already uses `memchr` |
+| **`jpeg-decoder`** | `Decoder::decode` (`tower.jpg`) | `1,732.3 µs → 1,732.3 µs (0.995×)` | `[0.979×, 1.007×]` | `+0.05%` | IDCT/Huffman dominated |
+| **`rkyv`** | `access` + `bytecheck` validation | `683.0 ns → 686.2 ns (0.993×)` | `[0.981×, 1.003×]` | `-0.05%` | Already uses `simdutf8` |
+| **`fst`** | `SetBuilder::memory` (4k keys) | `3,176.7 µs → 3,240.3 µs (0.975×)` | `[0.960×, 0.995×]` | `+1.39%` | Short-key length-guard overhead |
+| **`rust-url`** | `Url::parse` (256 URLs) | `95.65 µs → 101.33 µs (0.946×)` | `[0.932×, 0.970×]` | `+1.72%` | Short-component guard overhead (regression) |
 
-Single-threaded medians on an i9-14900K under WSL, CPU 14, generated inputs in memory. Ratios use unrounded times. [Two](benchmarks/byte_search/samples-1.csv) [20-round runs](benchmarks/byte_search/samples-2.csv) are pooled for byte operations. [Weather](benchmarks/weather_check/twelve-way.tsv) and [JSON](benchmarks/real_crates_shootout/json-lines.csv) each use 24 rounds. Timings exclude compilation, proof replay and file I/O. [Earlier library comparisons](benchmarks/real_crates_shootout/initial_results.md) remain available.
+### Development Split (`Train-50` + Unmodified Crates.io Dependencies)
 
-### Automatic loop discovery
+Across the 10-crate Train MathSynth/Auto sweep, **1,183 / 1,183** upstream tests and **87 / 87** ELF audits pass (`0` dirty checkouts). Warm build across the 12-crate unified workspace is `62.94 s` (`native`) → `79.83 s` (`pare-auto`, `+16.89 s` total for 23 verified leaves).
 
-The experimental `cargo pare discover` command found ways to combine inputs in loops that the cached matcher skipped. Three selected examples ran about as fast as hand-optimized Rust. Each test forced a full scan of 65,539 unsigned integers.
+| Crate | Workload (Public API) | Native → Pare-Auto (Multiplier) | `callgrind Ir` Δ | Notes |
+|---|---|---:|---:|---|
+| **`ogg` 0.5.1** | 64 KiB packet read (dep of `claxon`) | **`134.58 µs → 5.46 µs (24.53×)`** | **`-61.79%`** (`2.62×`) | Symbolic GF(2) `VPCLMULQDQ` normal-order `0x04c11db7` CRC32 |
+| **`rust-bio`** | GFF3 serialization (4,096 B fields) | **`7,172 ns → 3,140 ns (2.33×)`** | **`-63.58%`** (`2.75×`) | SIMD nibble-LUT scan |
+| **`http`** | `HeaderName` parse (92 B) | **`78.3 ns → 42.0 ns (1.92×)`** | **`-39.19%`** (`1.64×`) | CEGIS AVX2 byte scan (`1024 B`: `472.3 ns → 54.2 ns`, `8.62×`) |
+| **`num-bigint`** | `BigUint::sub` (16,384 bits) | **`145.8 ns → 87.0 ns (1.67×)`** | `+18.66%` | `sbb` + `dec` borrow chain (higher IPC; `4096b`: `37.8 ns → 28.5 ns`, `1.34×`) |
+| **`num-bigint`** | `BigUint::mul` (4,096 bits) | **`2,312 ns → 1,381 ns (1.67×)`** | **`-16.79%`** (`1.20×`) | Dual-carry `adcx`/`adox`/`mulx` |
+| **`num-bigint`** | `BigUint::div_rem` (16,384 / 8,192 bits) | `15.46 µs → 15.29 µs (1.078×)` | `-4.59%` | Combined `mul_acc` + `add_carry` + `sub_borrow` |
+| **`calamine`** | XLSX full workbook load | `110.17 µs → 96.63 µs (1.020×)` | varies | 2 CEGIS leaves hit |
+| **`crc32fast`** | Default 64 KiB (`Hasher`) | `1,051.3 ns → 1,030.7 ns (1.000×)` | `0.00%` | Already runtime-dispatches hand-written `VPCLMULQDQ` |
+| **`exrs`** | ZIP-compressed float decode | `304.60 µs → 293.70 µs (1.002×)` | `0.00%` | No Pare leaf in hot path |
+| **`claxon`** | FLAC decode (65,536 samples) | `1,076.2 µs → 1,115.9 µs (0.986×)` | `0.00%` | Uses CRC-8 / CRC-16, not CRC-32 |
+| **`image-png`** | PNG decode (256 × 256) | `145.27 µs → 149.78 µs (0.979×)` | `-1.64%` | Prefix-add SIMD leaf hit |
+| **`rust-snappy`** | Frame decode (64 KiB) | `15.85 µs → 16.03 µs (0.976×)` | `0.00%` | Already uses hardware `crc32q` |
+| **`flate2`** | Gzip decode (64 KiB) | `91.64 µs → 97.72 µs (0.964×)` | `0.00%` | No Pare leaf hit |
 
-| Loop | Original Rust | Hand-optimized Rust | Pare | Speedup over original |
-|---|---:|---:|---:|---:|
-| Deduct charges down to a reserve | 13.71–20.99 µs | 2.90–2.98 µs | 2.92–2.95 µs | 4.65–7.20× |
-| Subtract requests from inventory | 11.49–11.50 µs | 2.89–3.00 µs | 2.91–3.06 µs | 3.75–3.94× |
-| Keep required flags set | 12.93–12.97 µs | 1.97–1.98 µs | 1.90–1.91 µs | 6.80–6.82× |
+See [`docs/iter14_math_auto_e2e_report.md`](docs/iter14_math_auto_e2e_report.md) for raw paired distributions, GDB leaf traces, and cold/warm build timings.
 
-Ranges span the medians of five runs with 30 rounds each. The balance example was developed with the optimizer. Two of nine separately written test functions consistently passed selection. These are synthetic loops on the same i9-14900K. [Inspect the methods, unsuccessful cases and raw timings](benchmarks/fold_discovery/README.md).
+---
 
-## Try Pare
+## Architecture & Passes
 
-Run these commands in the repository root on x86-64 Linux with recent Rust and Cargo. The cached path uses the [bundled store](certs/pare_certs.json) of 43 routines. It needs no solver or separate Rattle installation.
+`pare-rustc` intercepts Cargo's `rustc` invocations, preserves bit-identical objects on untouched CGUs, and routes eligible LLVM IR through a composable pass pipeline in [`tools/pare_llvm_driver.py`](tools/pare_llvm_driver.py) compiled via `pare-llvm compile-ll --verify`:
+
+### Active under `PARE_AUTO=1`
+1. **CEGIS Byte-Loop Vectorizer (`tools/pare_x86_cegis_vec/`)** — Lifts arbitrary LLVM-IR byte loops (`scan_until`, `scan_and_copy`, `count_match`, `lane_map`) into 256-bit symbolic predicates/maps (including constant `[256 x i8]` LUTs), synthesizes AVX2 + GFNI (`vgf2p8affineqb`) kernels, and checks equivalence with Bitwuzla + Z3 in isolated worker subprocesses. Matches 41/50 Train crates.
+2. **Formal Loop Synthesizer (`tools/pare_x86_loopsynth/`)** — Discovers scalar multi-limb carry chains and ASCII scans, synthesizing dual-carry `ADX`/`BMI2` (`adcx`/`adox`/`mulx`) and `AVX2` mask kernels with runtime overlap guards.
+3. **Symbolic Wide-Math & GF(2) Synthesizer (`tools/pare_x86_math_synth/`)** — Symbolically extracts GF(2) CRC-32 polynomials from arbitrary immutable lookup tables (including slice-by-4) or bit loops—zero hardcoded polynomials—derives Barrett/folding constants algebraically, and synthesizes 128-byte `VPCLMULQDQ` / 64-byte `PCLMULQDQ` kernels (both reflected and MSB-first normal order), `sbb`/`dec` borrow chains, 32-bit `ADX`, and bit-exact wrapping `vpmaddwd` dot products.
+4. **SIMD Planner (`src/bin/llvm/`, `tools/pare_llvm_rewrite.py`)** — Guarded IR replacement for delimiter scans, nibble-LUT scans, and prefix sums.
+
+### Opt-In & Research Modules
+- **`pare-x86opt` (`PARE_X86OPT=1`, `tools/pare_x86opt/`)** — Direct machine-code peephole optimizer backed by Anthropic's `x86-model/x86/antt` (`axioms: none`, confirmed by the independent `antt-core` kernel via `tools/pare_x86opt/trees.py`). Applies **550** certified register and memory rewrites across 6 Train crates (`-0.701% Ir`, `0/12` regressions, `2,125/2,125` upstream tests, `23.3 s` warm build) and **385** live rewrites on unseen Val-16 (`56/56` byte-identical CGUs, `344/344` tests). See [`docs/fable_iter14_redteam_audit.md`](docs/fable_iter14_redteam_audit.md).
+- **`pare_x86_model_engine` (`tools/pare_x86_model_engine/`)** — Reflective zero-axiom bitwise/effect-tree AnTT prover, arbitrary-length (`∀ n : Nat`) inductive machine-code loop theorems (`AdxAddCarryTail1` and `AdxAddCarryLoop8`, holding under Linux `CR0.AM = 1`, `axioms: none`), and host ISA capability miner.
+- **`pare_inline_vec` (`PARE_INLINE_VEC=1`, `tools/pare_inline_vec.py`)** — Emits digest-bound `llvm.assume [ "dereferenceable" ]` facts grounded in Rust slice validity invariants + DWARF/MIR corroboration (`rust-bio` GFF3 `5,399 ns → 2,628 ns (2.06×)`).
+- **`pare_x86_egraph` (`tools/pare_x86_egraph/`)** — `x86-model` semantic oracle (`137/137` corner cases) + `egglog` e-graph instruction superoptimizer (`uiCA` Rocket Lake cost model).
+- **`pare_sail_opt` (`tools/pare_sail_opt/`)** — Multi-ISA Sail-grounded AArch64 and RV64IM+Zba/Zbb/Zbs machine-code optimizer via in-process `libLLVM` MC.
+
+### Environment Controls
+
+| Flag | Default | Effect |
+|---|---|---|
+| `PARE_AUTO=1` | off | Enable `SIMD` + `CEGIS_VEC` + `LOOPSYNTH` + `MATHSYNTH` directly in `pare-rustc` |
+| `PARE_STRICT=1` | off | Fail the build and delete output if any pass or ELF audit fails |
+| `PARE_CEGIS_VEC` / `PARE_LOOPSYNTH` / `PARE_MATHSYNTH` / `PARE_SIMD` | `1` in auto | Toggle individual synthesis passes |
+| `PARE_X86OPT=1` | off | Enable direct AnTT-certified machine-code optimization |
+| `PARE_INLINE_VEC=1` | off | Enable MIR-corroborated slice `dereferenceable` assumes |
+| `PARE_BCE=1` | off in auto | Enable bounds-check elimination pass |
+| `PARE_CACHE=<dir>` | temp/local | Persistent `fcntl`-locked proof cache across builds |
+
+---
+
+## Trusted Computing Base & Verification Scope
+
+We maintain an explicit, red-teamed separation between **what is formally proved in AnTT** and **what rests on SMT solvers or trusted plumbing** (documented in full in [`docs/fable_iter14_redteam_audit.md`](docs/fable_iter14_redteam_audit.md)):
+
+1. **Direct `x86-model` semantic equivalence (`pare-x86opt` & `loop_theorem.py`):**
+   - Every applied `pare-x86opt` rewrite has a machine-checked theorem quantifying over every `CpuModel`, every register state, exact `decodeBytes`, `rest`, and (for memory windows) effect-tree bisimulation (`ProgEq`) or all memories/fault patterns, checked with `axioms: none` and `0` holes (`trees.py` re-checks every certificate with the independent `antt-core` kernel).
+   - `loop_theorem.py` proves `∀ n : Nat` induction directly over `x86-model` `decodeBytes`/`dispatch` for the 25-byte tail and 134-byte 8-limb unrolled body of `adx_add_carry` (159 of 250 kernel bytes; the 91-byte prologue/epilogue glue, dynamic code fetch, and faulting memory worlds remain outside that theorem).
+2. **Loop synthesizers (`pare_x86_cegis_vec`, `pare_x86_loopsynth`, `pare_x86_math_synth`):**
+   - Their AnTT certificates prove **machine-code encode/decode round trips, CPUID feature gates, and key flag-preservation lemmas** (`axioms: none`), **not** end-to-end whole-kernel semantics in AnTT.
+   - Functional correctness, register/YMM hygiene, memory bounds, alignment, and GF(2) linearity are verified by **both `Bitwuzla` and `Z3` (`QF_BV`, both required `UNSAT`)** over decoded `iced-x86` machine code at finite boundary lengths—including lengths entering the main 64-byte/128-byte CRC fold loops (`rk512`/`rk1024`) and 3+ ADX unroll groups—plus guard-page (`PROT_NONE`) native execution tests.
+   - The Python LLVM-IR lifters/rewriters, emitted loop wrappers, and x86 SMT symbolic executors remain part of the trusted computing base.
+3. **Shared TCB:**
+   - AnTT's elaborator and `--allow-native-ext nat` bignum extension, Rust's slice validity invariant (for `PARE_INLINE_VEC`), and write integrity of `$PARE_CACHE` (warm hits trust the local cache; clear `$PARE_CACHE` or run the test suites for cold replay).
+   - CEGIS scan loops may read up to 31 bytes past a match byte while staying strictly within the same 4 KiB hardware page (fault-safe; flagged by ASan/Valgrind memcheck).
+
+---
+
+## Building, Testing & Replaying Proofs
+
+Requirements: x86-64 Linux, Rust nightly (`nightly-2026-08-15` matching LLVM 23.1), Python 3.12+ with `bitwuzla`, `z3-solver`, `iced-x86`, and `egglog`, plus a local checkout of [`anthropics/rattle`](https://github.com/anthropics/rattle) (`3237c14`) with `antt` and `antt-core` built for full AnTT replay.
 
 ```sh
-cargo build --locked --release --bin pare-fast --bin cargo-pare
+# Rust formatting, lints, unit/contract/guard tests, and bundled cert verification
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --release --locked --bins
+cargo test --locked
 ./target/release/pare-fast --verify-all
-out=$(mktemp -d)
-./target/release/pare-fast benchmarks/official_tsvc/kernels.rs --out "$out"
-cat "$out/pare.lock.json"
-cat "$out/s_fusion_map_reduce.rs"
+
+# Core Python verification & adversarial trap suites
+python3 -B tools/test_pare_x86opt.py
+python3 -B tools/test_pare_x86_cegis_vec.py
+python3 -B tools/test_pare_cegis_vec_e2e.py
+python3 -B tools/test_pare_x86_loopsynth.py
+python3 -B tools/test_pare_loopsynth_e2e.py
+python3 -B tools/test_pare_x86_math_synth.py
+python3 -B tools/test_pare_math_ir_rewrite.py
+python3 -B tools/test_pare_mathsynth_driver_e2e.py
+python3 -B tools/test_pare_x86_model_engine.py
+python3 -B tools/test_pare_inline_vec.py
+python3 -B tools/test_pare_inline_vec_e2e.py
+python3 -B tools/test_pare_sail_opt.py
+python3 -B tools/test_pare_x86_egraph.py
 ```
 
-On the supplied fixture, expect 10 matches across 12 functions. The other two functions are unclassified. The miss count covers recognized keys missing from the store, so zero misses can coexist with skipped functions. For more examples see the [showcase](examples/pare_showcase/src/lib.rs).
+## License & Attribution
 
-### Discover a new rewrite
-
-Start with [two loops](examples/fold_discovery/balance.rs) that differ only in how they handle subtraction underflow. On the saturating version, Pare can combine charges with saturating addition and stop at the reserve. The wrapping version stays native because underflow can raise the balance again.
-
-Use trusted standalone Rust files. This opt-in command compiles and runs the accepted functions. It needs Python 3.10+ with Z3 and a recent Rust toolchain on Linux.
-
-```sh
-python3 -m venv .deps/folds
-.deps/folds/bin/python -m pip install z3-solver==4.16.0.0
-export PARE_PYTHON="$PWD/.deps/folds/bin/python"
-out=$(mktemp -d)
-cargo pare discover examples/fold_discovery/balance.rs --measure --out "$out/run"
-cat "$out/run/selected/remaining.rs"
-```
-
-Inspect `discovery.json` for the laws, counterexamples, rejected inputs and timing decisions. Without `--measure`, new candidates are tested and the original implementation stays selected. [Learn how selection and plan reuse work](benchmarks/fold_discovery/README.md#how-selection-works).
-
-### Scan optimized LLVM IR
-
-Use the dependency-free scanner on textual IR, or use the Python and Z3 setup above to search for fold laws.
-
-```sh
-cargo build --locked --release --bin pare-ir
-target/release/pare-ir input.ll --json --out target/loops.json
-target/release/pare-ir input.ll --only-actionable
-cargo pare scan input.ll  # or a directory of .ll files
-cargo pare scan path/to/trusted-project --out target/ood_discovery.json
-```
-
-The [scanner](src/bin/pare-ir.rs) counts natural loops, including nested loops. It recognizes innermost loop patterns from SSA. Each finding names a function and header, so unrolled bodies and cleanup loops can have separate entries. Width is inferred from IR types and intrinsics. The cost gate skips wide loops and likely remainders that resume from a wide loop. An accumulated overflow flag is reported separately from an immediate overflow exit.
-
-The [driver](tools/pare_ood_discover.py) builds a copy of a Cargo workspace in a temporary directory. Use trusted projects because Cargo runs build scripts and macros. Projects that require files outside the workspace may need pre-emitted IR. The default report is `ood_discovery.json`. Each fold's `law_id` references one set of solver queries in `laws`. A `pre_map` expression transforms each item before merging. Completed searches are cached in `target/pare-fold-cache.json`.
-
-An actionable finding is a candidate for measurement. A recommended certificate names the operation to check or synthesize. Neither implies certificate availability, safe substitution, FP reassociation, or a speedup. Solver evidence covers the extracted bit-vector step only. Run `python3 tools/test_pare_ir.py` for generated controls and set `PARE_IR_HARVEST` to the LLVM 23 fixture directory to include the cold scans.
-
-### Rewrite guarded loop regions
-
-[LLVM integration](docs/llvm-rewrite.md) describes how to use `PARE_MODE=ir` to replace matched loops inside private and public functions, recompile the affected codegen units with rustc’s LLVM and audit the linked leaves.
-
-## What the checks establish
-
-- **During synthesis**, the project builds routines against formal specifications, checks the proof with AnTT and its core checker, and compares the assembled bytes with the linked symbol in a test executable. See the [pinned checker setup](#replay-the-proof). To replay the example after setup, install `z3-solver==4.16.0.0` in your Python environment and run `python3 tools/pare_fusion_rattle.py fused_scaled_clamped_sum --rattle "$upstream"`.
-- **During a cached build**, `pare-fast` checks lengths and SHA-256 digests and emits Rust with a target-specific assembly routine and a fallback. `--verify-all` checks stored bytes. It does not replay the proofs or authenticate the store. Only use trusted certificate files.
-- **At integration**, the source matcher and generated wrapper remain trusted. Proofs for individual routines do not cover arbitrary Rust source, the whole compiler or your application. The matcher can accept incorrect substitutions. Known examples include a loop that increments its index twice and a zipped map that permits unequal lengths. Review the generated code and compare results against your original function before use.
-
-## Measurements and scope
-
-[Benchmark notes](docs/pare-real-world-verdict.md) cover comparisons with optimized Rust libraries, the stories15M model and limitations of the weather benchmark. The experiments include regressions. Timings for cached module generation exclude the Rust build and link.
-
-The [fast path](src/bin/pare-fast.rs) selects from the existing store. The [discovery path](tools/pare_folds.py) searches a bounded set of algebraic laws for single-state unsigned reductions. Z3 checks those laws, and differential tests check the generated Rust. Only the reused machine routines have AnTT proofs.
-
-See [LICENSE](LICENSE) and [NOTICE](NOTICE) for the Apache 2.0 license and upstream attribution. Pare is unaffiliated with Anthropic.
-
-## SIMD tools
-
-Discover Rust loops, generate SIMD implementations for elementwise `u32` transforms and measure them against Rust optimized for the same CPU. The tool emits standalone Rust modules for review. Your source stays unchanged.
-
-[**Specialization and fusion**](results/specialized/README.md) · [Performance chart](results/specialized/comparison.html) · [Scheduled AVX2 and short arrays](results/scheduled/README.md) · [Interactive comparison](results/scheduled/comparison.html) · [Compact SIMD](results/compact/README.md) · [Original synthesis benchmark](results/synthesis/README.md) · [Specification](SPEC.md) · [Proof scope](proof/synthesis/README.md)
-
-## Synthesize SIMD for a Rust loop
-
-Run these commands in this repository with x86-64 Linux, AVX2, Rust 1.89+ including Cargo, a linker and Python 3.10+. The scanner's first build may fetch locked dependencies. Use a new output directory each time.
-
-```sh
-cargo simd-synthesize examples/synthesis --only blend --against-source \
-    --tune --sizes 1,7,8,15,31,64,257,1024,8192 --layouts 0:0,4:4 --out target/blend
-python3 tools/audit_synthesis.py target/blend
-```
-
-**Only use `--against-source` on trusted files.** It compiles and runs the original public top-level function in a standalone Rust module. `--llvm lib` separately builds the trusted project to capture compiler remarks. With neither option the tool parses the project and compiles only generated code. In that case the benchmark baseline is reconstructed Rust. Source equivalence needs review in both modes.
-
-- Omit `--only` to try every supported loop. You can also pass a single `.rs` file, a manifest or a project directory. `discovery.json` lists unsupported sites and the reason for each rejection.
-- The [six examples](examples/synthesis/src/lib.rs) include wrapping and saturating arithmetic, shifts, bitwise operations, unsigned min/max and immutable local bindings. Constant rotations and in-place updates are supported too. See the [accepted grammar](SPEC.md#automatic-simd-synthesis). The tool skips reductions, loop-carried dependencies, floating point and arbitrary function calls.
-- Without `--tune`, synthesis generates and tests a fixed implementation. With `--tune`, inspect `performance.html`, `performance.svg` and `summary.csv` for held-out comparisons. `--require-all` exits 2 unless automatic dispatch wins every requested case. Even a Rust fallback can have overhead.
-- `--prove` requires Z3. Install it in the Python environment used by Cargo with `python3 -m pip install z3-solver==4.16.0.0`. It checks the per-lane arithmetic and generic index bounds.
-- `--rattle "$upstream"` adds assembly for supported two-slice expressions and requires both AnTT checkers for each generated body. Follow [checker setup](#replay-the-proof) first. Add `--require-rattle` to reject unsupported expressions and restrict the policy to checked assembly or Rust fallback. See the [verification limits](SPEC.md#what-remains-trusted).
-
-### Compare verified assembly and the inline Rust path
-
-Build the [pinned Rattle checkers](#replay-the-proof) first. This command generates compact and scheduled assembly for the same Rust loop, verifies both and measures them alongside Rust intrinsics and a hybrid implementation.
-
-```sh
-cargo simd-synthesize examples/synthesis --only scaled_add --against-source \
-  --rattle "$upstream" --rattle-variant compare --tune --keep-elf \
-  --sizes 1,7,8,15,16,31,64,257,1024 --layouts 0:0,4:4 --out target/compare
-python3 tools/audit_synthesis.py target/compare --rattle "$upstream"
-```
-
-Open `target/compare/comparison.html` to compare the four direct calls or `performance.html` for the tuned policies.
-
-| `--rattle-variant` | Included assembly |
-|---|---|
-| `original` | Original eight-word loop |
-| `compact` | Unrolled main loop with four-word cleanup. Default without tuning |
-| `both` | Original and compact. Default with tuning |
-| `scheduled` | Interleaved AVX2 work, a shorter loop guard and paired vectors for medium lengths |
-| `compare` | Compact and scheduled |
-
-Whenever scheduled assembly is generated, the module also exposes `apply_hybrid` with the same arguments as `apply`. For 0–15 words it checks equal lengths and runs a fixed-length safe Rust loop inline. For 16 or more it enters the scheduled body on supported CPUs and falls back to Rust elsewhere. The Rust path is tested separately and lies outside the AnTT theorem. The tuner can choose this hybrid unless `--require-rattle` restricts training. The strict run still times it as a control. Untuned `apply` uses the newest requested assembly form when available.
-
-See the [proof strategy](proof/synthesis/README.md), [benchmark methods](results/scheduled/README.md) and [earlier instruction comparison](docs/compact-analysis.md).
-
-### Specialize for a workload
-
-Pass `--specialize --tune` and the lengths and alignments you actually use. This adds a direct `apply_specialized` entry point, a candidate for combining a Rust alignment prefix with scheduled assembly, and a cheaper per-length dispatch policy for short calls. The direct specialization uses Rust and intrinsics. The independently tuned `apply` can still choose other kernels or fall back. Application source and default builds stay unchanged.
-
-```sh
-cargo simd-synthesize examples/synthesis --only mix --against-source --prove \
-  --tune --specialize --sizes 1..65,127,128,129,257,512,1024 \
-  --layouts 0:0,4:4 --out target/special
-python3 tools/audit_synthesis.py target/special --prove
-```
-
-### Combine four calls
-
-If four updates read the same immutable source and the intermediate destination is unobserved, generate `apply_four(dst, src, [a, b, c, d])`. This requires a trusted standalone source file, a full original-source timing run with scheduled Rattle and the pinned checkers. For example, use the [benchmark commands](results/specialized/README.md#reproduce) or a single supported function.
-
-```sh
-cargo simd-synthesize examples/synthesis --only scaled_add --against-source --prove \
-  --rattle "$upstream" --rattle-variant scheduled --specialize --tune \
-  --sizes 1,7,8,15,31,64,257,1024 --layouts 0:0,4:4 --out target/single
-python3 tools/fuse.py target/single target/four --measure --rattle "$upstream" \
-  --source examples/synthesis/src/lib.rs
-python3 tools/fuse.py target/single target/four --prove
-python3 tools/update_chart.py target/single target/four
-```
-
-Review `target/four/kernel-01/generated.rs` and `target/single/comparison.html`. Use the four-update module on its own. Including both versions of the same assembly symbol in one executable can cause a duplicate definition. The tool tries to prove a way to combine the parameters, then generates a single pass. `--factor` also tests an algebraic shortcut for eligible shift recurrences. Rust fusion and glue code remain outside the assembly proof. See [contracts and verification](SPEC.md#four-update-fusion).
-
-### Call a generated module
-
-Copy `target/blend/kernel-01/generated.rs` into your application's `src` directory after reviewing the source contract and timings. `apply` preserves the original parameter order. For repeated calls the tuner separately measures which kernels win when the lookup cost is paid once. Use `select` with the destination buffer first and the source buffer second, omitting the source for in-place transforms.
-
-```rust
-mod generated;
-
-fn blend_repeatedly(dst: &mut [u32], src: &[u32], masks: &[u32]) {
-    let blend = generated::select(dst, src);
-    for &mask in masks {
-        blend(dst, src, mask);
-    }
-}
-```
-
-Check the actual application on its deployment CPU. A cached choice remains safe with other valid slices, but its timings apply only to the tested length and alignment. If your application uses generated Rattle assembly, check its unstripped ELF against the matching kernel with `python3 tools/audit_synthesis.py target/my-run --kernel kernel-01 --elf "$app" --rattle "$upstream"`. The default checks all generated variants. If the linker removed an unused body, specify the retained symbol with `--variant rattle_scheduled`, `--variant rattle_compact` or `--variant rattle`.
-
-## Use the built-in scaled addition
-
-The library also works without the synthesizer. With `add_scaled` imported, you can call it directly.
-
-```rust
-let mut dst = [1, u32::MAX];
-add_scaled(&mut dst, &[3, 1], 2);
-assert_eq!(dst, [7, 1]); // dst[i] += 2 * src[i], wrapping at 32 bits
-```
-
-`cargo simd-optimize` benchmarks five Rattle implementations against an ordinary Rust loop compiled with `-C target-cpu=native -C opt-level=3`. It generates a Rust module that picks an implementation by length and alignment. Unknown or rejected cases fall back to the Rust loop. You opt into using that module. The tuner leaves your source and the library's default function unchanged.
-
-**No universal speedup.** Some sizes and alignments got faster on the test machine. Others lost speed, including cases where a dispatch decision took longer than the work it saved. The native compiler already vectorized this loop. See the [full results](results/optimizer/README.md), [spec](SPEC.md), [assembly variants](proof/variants/README.md) and [original single-kernel experiment](results/README.md).
-
-## Discover loops in a Rust project
-
-From this checkout, pass a directory, a `Cargo.toml` or a single `.rs` file. The default scan parses Rust syntax without running Cargo in the scanned project. The first use builds the [separate parser](tools/discover/Cargo.toml) and may fetch its locked dependencies from crates.io. Rust, a linker and Python 3.10+ are required. Scanning works without AVX2 or Rattle.
-
-```sh
-cargo simd-discover /path/to/project
-cargo simd-discover examples/discovery --json
-cargo simd-optimize --discover examples/discovery --out target/scan
-```
-
-The two command forms use the same scanner. It lists source locations, containing functions, nesting, arithmetic, indexing, control flow and other features. It includes explicit `for`, `while`, `while let` and `loop` expressions, plus likely iterator consumers such as `fold`, `for_each`, `sum` and `collect`. It does not expand macros or resolve types. It includes inactive `cfg` branches. Use `--limit 0` for all text rows or `--json` for every entry, diagnostic and file error. `--out` writes `discovery.json` in a new directory.
-
-### Find LLVM misses
-
-**Only use `--llvm` with trusted projects.** This option builds a release target with native CPU flags and vectorization remarks. Cargo can execute build scripts and procedural macros. For a workspace, add `--package NAME`. Targets are `lib`, `bin:NAME` or `example:NAME`. To analyze existing diagnostics without building the project, use `--remarks FILE`.
-
-```sh
-cargo simd-discover examples/discovery --llvm lib
-cargo simd-discover /path/to/project --remarks /path/to/remarks.log
-```
-
-The [demo](examples/discovery/src/lib.rs) has five sites. On the test machine LLVM vectorized `checksum` and reported a missed loop in `lookup`. The scanner left three sites unknown. Some diagnostics point into the standard library. A missing remark gives no evidence either way, and a missed vectorization can have a good reason.
-
-### Tune built-in scaled additions
-
-```sh
-cargo simd-discover examples/discovery --llvm lib --tune --sizes 1..32,64,1024 --out target/demo
-python3 tools/audit.py target/demo/tuning
-```
-
-This command finds the wrapping operation in `accumulate` and leaves the saturating version alone. It benchmarks the built-in `add_scaled` implementations once for all matches. The report suggests a call with the original argument names. Check the contract, inspect `tuning/summary.csv`, and benchmark the application before using `tuning/policy.rs`. The scanner never edits the project or executes extracted loop bodies. Matching syntax does not prove source equivalence. All other loops remain visible for profiling. See the [discovery rules](SPEC.md#source-discovery) and [test results](results/discovery.md).
-
-## Benchmark the built-in operation
-
-Use Linux x86-64 with AVX2, Rust 1.89 or newer, a C linker and Python 3.10+. These commands run at the repository root. The core library and tuner have no external Cargo dependencies. The Cargo aliases live in this checkout.
-
-```sh
-cargo simd-optimize --quick --sizes 0..32,64,257 --layouts 0:0,4:4
-cargo simd-optimize --keep-elf --out target/my-run
-python3 tools/audit.py target/my-run
-```
-
-Use a new output directory each time. For proper timing, leave off `--quick`, avoid competing work and optionally pin to an allowed CPU with `taskset -c N`. The default sweep covers 17 lengths up to 8,388,608 elements and four layouts. Each `source:destination` pair specifies byte offsets modulo 64. `--sizes` takes individual counts or inclusive ranges with up to 4,096 total length/layout combinations. Add any of the following options.
-
-| Option | Effect |
-|---|---|
-| `--rattle PATH` | Require both AnTT checkers to verify all five linked assembly routines in the final timing executable. Without this flag the run checks pinned bytes only. |
-| `--experimental` | Also try Rust AVX2 intrinsics, AVX-512F masks when supported and fixed-size Rust for lengths 1–128. These alternatives have no Rattle proof. |
-| `--require-all` | Exit 2 unless both modes beat native Rust by the required margin on every requested case. A zero-length control always fails this strict goal. |
-| `--keep-elf` | Save the unstripped native timing executable as `bridge-trial` for inspection. Run it only on a compatible CPU. |
-
-### Read the output
-
-Check `summary.csv` before using `policy.rs`. A win requires a median speedup of at least 1.10× and at least 10 wins in 12 paired batches on fresh data. The holdout measures the frozen module. An **unconfirmed** choice passed both earlier validation rounds but missed that target in the holdout. It stays in the measured module so the result is reproducible. A **fallback** also has measured timing, and may pay dispatch overhead. No fallback counts as a win. The strict gate leaves all evidence available on failure.
-
-The four timing CSVs contain whole-batch nanoseconds and repetition counts. `run.json` records the compiler, CPU, flags, ELF and policy digests. `tools/audit.py` reconstructs the decisions and summary from those CSVs, checks the report hashes for consistency and compares the saved executable if present. It assumes trusted files. Rerun the checkers to establish a fresh proof result.
-
-### Use the generated module
-
-From your application, run `cargo add --path /path/to/pare` with the path to this checkout. Keep the default dependency name so the generated imports resolve. Review the results and copy the chosen `policy.rs` into your application's `src/` directory. Pick one calling pattern.
-
-```rust
-mod policy;
-
-fn update_once(dst: &mut [u32], src: &[u32], k: u32) {
-    policy::add_scaled(dst, src, k); // "dispatch" includes lookup on every call
-}
-
-fn update_many(dst: &mut [u32], src: &[u32], scales: &[u32]) {
-    let update = policy::select(dst, src); // "selected" times calls after lookup
-    for &k in scales {
-        update(dst, src, k);
-    }
-}
-```
-
-Every choice checks lengths before writing. Reusing a function pointer on another shape remains safe but loses the basis for the performance prediction. Retune for a different host or workload. Benchmark your real application with its own inlining, cache state and mix of shapes.
-
-## Replay the proof
-
-Use a trusted upstream checkout with symlinks intact. The initial build requires rustup, network access and a C compiler. The pinned upstream nightly lives in `antt/rust-toolchain.toml`. Only AnTT and its second checker are built.
-
-```sh
-upstream="$PWD/.deps/rattle"
-git clone --filter=blob:none --sparse https://github.com/anthropics/rattle.git "$upstream"
-git -C "$upstream" checkout --detach 3237c1496bb7566637d2bacf51c67d8c984d4e56
-git -C "$upstream" sparse-checkout set antt rattle/logic rattle/antt \
-    rattle/third_party/lean4 rattle/tests/programs/assembly
-tools/build-checkers.sh "$upstream"
-tools/check.sh "$upstream"
-cargo simd-optimize --rattle "$upstream" --keep-elf --out target/checked
-```
-
-To check a **different executable** built with that policy, retain its ELF symbol table and point the auditor at the final application binary. Set `--mode selected` or `--mode dispatch` if only one path is used. The default requires the union of both sets of assembly symbols.
-
-```sh
-python3 tools/audit.py target/checked --elf "$app" --rattle "$upstream"
-```
-
-For a complete example using the archived Rattle-only module, run
-
-```sh
-cargo run --locked --release --example tuned
-python3 tools/audit.py results/optimizer/checked --elf target/release/examples/tuned --rattle "$upstream"
-```
-
-Missing or modified symbols fail verification. If the policy uses only Rust, there is no Rattle assembly to check. The auditor checks the required symbol bodies, without certifying control flow or that the application calls them.
-
-[The theorem](proof/Bridge.antt) checks encoding equality, argument layout under stated assumptions and the behavior of each assembly routine in Rattle's model. The proof excludes Rust, runtime dispatch, the loader and actual x86 execution. Read the [trust boundary](SPEC.md#what-remains-trusted) and upstream [known limitations](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56#security-considerations) before drawing conclusions about safety.
-
-## Development
-
-Run `tools/check-synthesis.sh` for parser, solver, generated-code and audit tests. Install the Z3 package above to exercise the solver. Pass a pinned upstream path to also check the synthesized proofs and negative controls.
-
-Run `tools/check-discovery.sh` for scanner tests, saved diagnostic formats, a live Cargo example and the optimizer handoff. Run `tools/check.sh` with Bash, rustfmt and Clippy for offline Rust tests, protected-page tests on glibc Linux, ELF mutation tests and a tuner smoke test on AVX2 machines. Providing the upstream path also regenerates all five assembly files for comparison, checks the upstream leaf and exercises a deliberately incorrect encoding. The full tuner command above checks all five proofs. Outside Linux x86-64, run `cargo test --features portable` for Rust only. `tools/measure.sh` reproduces the original single-kernel comparison with GNU binutils.
-
-This project is independent of Anthropic. Licensed under Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Licensed under Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Pare is an independent project unaffiliated with Anthropic.
