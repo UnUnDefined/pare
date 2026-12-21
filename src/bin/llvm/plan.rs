@@ -232,12 +232,13 @@ fn ssa(v: &str) -> Result<&str> {
 
 pub fn int_width(ty: &str) -> Option<u32> {
     match ty {
-        "usize" | "u64" | "i64" => Some(64),
-        "u32" | "i32" => Some(32),
-        "i16" => Some(16),
-        "u8" | "i8" => Some(8),
-        "i1" => Some(1),
-        _ => None,
+        "usize" | "u64" => Some(64),
+        "u32" => Some(32),
+        "u8" => Some(8),
+        _ => ty
+            .strip_prefix('i')
+            .and_then(|bits| bits.parse::<u32>().ok())
+            .filter(|&bits| (1..=64).contains(&bits)),
     }
 }
 
