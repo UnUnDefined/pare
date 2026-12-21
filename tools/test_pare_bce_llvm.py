@@ -181,7 +181,9 @@ class BCE(unittest.TestCase):
         ir = ir.replace("%len", "%" + prefix + "1")
         site = version(guard=cmp(ssa(prefix + "0"), ssa(prefix + "1")))
         raw = self.rewrite(ir, [site], "--no-post-opt")
-        self.assertIn(f"icmp ule i64 %{prefix}0, %{prefix}1", raw)
+        self.assertIn(f"freeze i64 %{prefix}0", raw)
+        self.assertIn(f"freeze i64 %{prefix}1", raw)
+        self.assertIn("icmp ule i64 %pare.bce.frz, %pare.bce.frz1", raw)
         for path in (self.input, self.output):
             subprocess.run([LLVM, "compile-ll", path, "-o", path.with_suffix(".o")], check=True)
 
@@ -193,7 +195,12 @@ class BCE(unittest.TestCase):
                        guard=cmp(ssa("0"), ssa("1")), eliminations=[edge("4")])
         raw = self.rewrite(ir, [site], "--no-post-opt")
         self.assertIn("pare.bce.fast.4:", raw)
-        self.assertIn("icmp ule i64 %0, %1", raw)
+        self.assertIn("freeze i64 %0", raw)
+        self.assertIn("freeze i64 %1", raw)
+        self.assertIn("icmp ule i64 %pare.bce.frz, %pare.bce.frz1", raw)
+        # Each SSA leaf is frozen exactly once even when reused in the fast clone
+        self.assertEqual(raw.count("freeze i64 %0"), 1)
+        self.assertEqual(raw.count("freeze i64 %1"), 1)
 
     def test_guard_grammar(self):
         value = ssa("n")

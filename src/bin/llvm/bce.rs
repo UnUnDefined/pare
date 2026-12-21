@@ -347,21 +347,39 @@ enum Expr {
 }
 
 impl Expr {
-    unsafe fn emit(&self, a: &Api, b: Handle) -> Handle {
+    unsafe fn emit(&self, a: &Api, x: &builders::Api, b: Handle, frozen: &mut Map) -> Handle {
         let label = c"pare.bce".as_ptr();
-        let emit = |e: &Expr| e.emit(a, b);
         match self {
-            Self::Value(v) => *v,
+            Self::Value(v) => *frozen
+                .entry(*v)
+                .or_insert_with(|| (x.LLVMBuildFreeze)(b, *v, c"pare.bce.frz".as_ptr())),
             Self::Const(ty, n) => (a.LLVMConstInt)(*ty, *n, 0),
-            Self::Binary(op, args) => args[1..]
-                .iter()
-                .fold(emit(&args[0]), |v, e| op(b, v, emit(e), label)),
-            Self::Not(arg) => (a.LLVMBuildNot)(b, emit(arg), label),
-            Self::Compare(pred, lhs, rhs) => {
-                (a.LLVMBuildICmp)(b, *pred, emit(lhs), emit(rhs), label)
+            Self::Binary(op, args) => {
+                let first = args[0].emit(a, x, b, frozen);
+                args[1..].iter().fold(first, |v, e| {
+                    let rhs = e.emit(a, x, b, frozen);
+                    op(b, v, rhs, label)
+                })
             }
-            Self::Cast(op, arg, ty) => op(b, emit(arg), *ty, label),
-            Self::Select(cond, t, f) => (a.LLVMBuildSelect)(b, emit(cond), emit(t), emit(f), label),
+            Self::Not(arg) => {
+                let v = arg.emit(a, x, b, frozen);
+                (a.LLVMBuildNot)(b, v, label)
+            }
+            Self::Compare(pred, lhs, rhs) => {
+                let l = lhs.emit(a, x, b, frozen);
+                let r = rhs.emit(a, x, b, frozen);
+                (a.LLVMBuildICmp)(b, *pred, l, r, label)
+            }
+            Self::Cast(op, arg, ty) => {
+                let v = arg.emit(a, x, b, frozen);
+                op(b, v, *ty, label)
+            }
+            Self::Select(cond, t, f) => {
+                let c = cond.emit(a, x, b, frozen);
+                let tv = t.emit(a, x, b, frozen);
+                let fv = f.emit(a, x, b, frozen);
+                (a.LLVMBuildSelect)(b, c, tv, fv, label)
+            }
         }
     }
 }
@@ -772,7 +790,7 @@ impl Edge {
 type Map = HashMap<Handle, Handle>;
 
 impl Version {
-    unsafe fn prepare(&self, m: &Module, x: &builders::Api, b: Handle) -> (Handle, Map) {
+    unsafe fn prepare(&self, m: &Module, x: &builders::Api, b: Handle) -> (Handle, Map, Map) {
         let a = m.api;
         let append = |label| (a.LLVMAppendBasicBlockInContext)(m.ctx, self.function, label);
         let guard = append(c"pare.bce.guard".as_ptr());
@@ -782,22 +800,30 @@ impl Version {
             .map(|(bb, label)| (*bb, append(label.as_ptr())))
             .collect();
         (a.LLVMPositionBuilderAtEnd)(b, guard);
-        let test = self.guard.emit(a, b);
-        // Avoid introducing UB by branching on a speculative poison value.
+        let mut frozen = Map::new();
+        let test = self.guard.emit(a, x, b, &mut frozen);
+        // Freeze each guard SSA input individually (and the final condition)
+        // so poison in one conjunct can never flip `and(poison, false)` to true.
         let test = (x.LLVMBuildFreeze)(b, test, c"pare.bce.ok".as_ptr());
         let header = self.blocks[0].0;
         (a.LLVMBuildCondBr)(b, test, clones[&header], header);
-        (guard, clones)
+        (guard, clones, frozen)
     }
 
-    unsafe fn apply(&self, a: &Api, b: Handle, guard: Handle, clones: Map) -> Result<()> {
+    unsafe fn apply(
+        &self,
+        a: &Api,
+        b: Handle,
+        guard: Handle,
+        clones: Map,
+        mut values: Map,
+    ) -> Result<()> {
         let header = self.blocks[0].0;
         (a.LLVMSetSuccessor)((a.LLVMGetBasicBlockTerminator)(self.pre), self.slot, guard);
         rewrite_phis(a, b, header, self.pre, Some(guard))?;
 
-        // Allocate every definition before remapping operands. In particular
-        // backedges can refer to instructions in a later block.
-        let mut values = Map::new();
+        // Allocate every definition before remapping operands. Pre-seeded with
+        // guard-frozen SSA inputs so the fast clone observes identical concrete values.
         for &(bb, _) in &self.blocks {
             (a.LLVMPositionBuilderAtEnd)(b, clones[&bb]);
             let term = (a.LLVMGetBasicBlockTerminator)(bb);
@@ -893,8 +919,8 @@ impl Plan {
         for edge in self.edges {
             edge.apply(m.api, b)?;
         }
-        for (v, (guard, clones)) in self.versions.iter().zip(prepared) {
-            v.apply(m.api, b, guard, clones)?;
+        for (v, (guard, clones, frozen)) in self.versions.iter().zip(prepared) {
+            v.apply(m.api, b, guard, clones, frozen)?;
         }
         Ok(())
     }
