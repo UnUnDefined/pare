@@ -2119,7 +2119,7 @@ def verify_pixel_kernel(
         elif isinstance(spec, ScanlineFilterSpec) and spec.mode in (
             "add_wrap", "sub_wrap", "avg_floor_sub", "avg_floor_add",
         ):
-            lengths = (0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33)
+            lengths = (0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 65, 97, 128, 129)
         else:
             lengths = (0, 1, 7, 8, 9, 15, 16, 17)
 
@@ -2220,17 +2220,33 @@ def verify_pixel_kernel(
                 regions.append(_MemRegion(sb, sdata, writable=False, name="src"))
                 init_gprs = {"rdi": b.bv_const(db, 64), "rsi": b.bv_const(sb, 64), "rdx": b.bv_const(n, 64)}
             elif spec.mode in ("add_wrap", "sub_wrap"):
-                for j, rg in enumerate(("rsi", "rdx")):
-                    sb = _UNALIGNED_BASES[1 + j]
-                    sdata = [b.bv_var(f"src{j}_{i}", 8) for i in range(n)]
-                    in_lists.append(sdata)
-                    regions.append(_MemRegion(sb, sdata, writable=False, name=f"src{j}"))
-                init_gprs = {
-                    "rdi": b.bv_const(db, 64),
-                    "rsi": b.bv_const(_UNALIGNED_BASES[1], 64),
-                    "rdx": b.bv_const(_UNALIGNED_BASES[2], 64),
-                    "rcx": b.bv_const(n, 64),
-                }
+                if inplace:
+                    s0 = [b.bv_var(f"src0_{i}", 8) for i in range(n)]
+                    s1 = [b.bv_var(f"src1_{i}", 8) for i in range(n)]
+                    in_lists = [s0, s1]
+                    dst_reg = _MemRegion(_UNALIGNED_BASES[1], list(s0), writable=True, name="inplace")
+                    regions = [
+                        dst_reg,
+                        _MemRegion(_UNALIGNED_BASES[2], s1, writable=False, name="src1"),
+                    ]
+                    init_gprs = {
+                        "rdi": b.bv_const(_UNALIGNED_BASES[1], 64),
+                        "rsi": b.bv_const(_UNALIGNED_BASES[1], 64),
+                        "rdx": b.bv_const(_UNALIGNED_BASES[2], 64),
+                        "rcx": b.bv_const(n, 64),
+                    }
+                else:
+                    for j, rg in enumerate(("rsi", "rdx")):
+                        sb = _UNALIGNED_BASES[1 + j]
+                        sdata = [b.bv_var(f"src{j}_{i}", 8) for i in range(n)]
+                        in_lists.append(sdata)
+                        regions.append(_MemRegion(sb, sdata, writable=False, name=f"src{j}"))
+                    init_gprs = {
+                        "rdi": b.bv_const(db, 64),
+                        "rsi": b.bv_const(_UNALIGNED_BASES[1], 64),
+                        "rdx": b.bv_const(_UNALIGNED_BASES[2], 64),
+                        "rcx": b.bv_const(n, 64),
+                    }
             else:
                 for j in range(3):
                     sb = _UNALIGNED_BASES[1 + j]

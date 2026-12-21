@@ -202,11 +202,12 @@ def _val_bv(env: Dict[str, Any], tok: str, w: int) -> z.BitVecRef:
 
 @dataclass(frozen=True)
 class _PtrExpr:
-    """Exact affine byte address: `base + stride * trip_idx + const_off`."""
+    """Exact affine byte address: `base + stride * (start + trip_idx) + const_off`."""
 
     base: str       # LLVM pointer SSA name (loop-invariant base pointer)
     stride: int     # bytes advanced per unit iteration (0 if invariant!)
     offset: int     # constant byte offset within the current iteration
+    start_ssa: Optional[str] = None  # loop-invariant start index if GEP uses primary nonzero counter
 
 
 @dataclass(frozen=True)
@@ -270,6 +271,7 @@ class _LiftedLoop:
     env: Dict[str, Any]
     pre_clamp_hints: Dict[int, Tuple[z.BitVecRef, int, int, bool]]  # id(expr) -> (inner_i32, lo, hi, wrap)
     pre_shift_hints: Dict[int, Tuple[z.BitVecRef, int]]             # id(expr) -> (inner_i32, shift)
+    all_loads_before_stores: bool = False  # True iff EVERY load strictly precedes EVERY store in block order
 
 
 def _lift_single_block_loop(
@@ -320,6 +322,12 @@ def _lift_single_block_loop(
 
     require(len(preheaders) == 1, "loop must have a single preheader")
     preheader = next(iter(preheaders))
+    other_preds = [
+        bname for bname, btxt in all_blocks.items()
+        if bname not in (lbl, preheader)
+        and re.search(rf"label %{re.escape(lbl)}(?![-a-zA-Z$._0-9])", btxt)
+    ]
+    require(not other_preds, f"loop has extra predecessors: {other_preds}")
     require(len(phis) >= 1, "loop must have at least one induction PHI")
 
     # Classify PHIs into integer counters and pointer induction variables by inspecting their back-edges
@@ -438,6 +446,8 @@ def _lift_single_block_loop(
                 effective_pred = {"eq": "eq", "ne": "ne", "ult": "ugt", "ugt": "ult", "ule": "uge", "uge": "ule"}.get(pred, "")
             else:
                 raise Reject("exit icmp does not compare trip counter")
+            require(bound not in defined_in_loop, f"loop exit bound {bound} is not loop-invariant")
+            require(trip_init not in defined_in_loop, f"loop start {trip_init} is not loop-invariant")
             exits_at_bound = (
                 (not back_on_true and effective_pred == "eq")
                 or (back_on_true and effective_pred in ("ne", "ult"))
@@ -456,6 +466,7 @@ def _lift_single_block_loop(
                 trip_count_ssa = f"({bound} - {trip_init})"
         elif trip_dir == -1:
             if lhs == trip_back and rhs == "0":
+                require(trip_init not in defined_in_loop, f"loop trip count {trip_init} is not loop-invariant")
                 exits_at_zero = (not back_on_true and pred == "eq") or (back_on_true and pred in ("ne", "ugt"))
                 require(exits_at_zero, f"unsupported descending exit predicate {pred}")
                 trip_count_ssa = trip_init
@@ -469,6 +480,8 @@ def _lift_single_block_loop(
                 break
         require(p_phi_match is not None, "ptr exit icmp does not match any ptr induction PHI")
         _ps, p_init, _pb, p_end = p_phi_match
+        require(p_init not in defined_in_loop, f"ptr loop start {p_init} is not loop-invariant")
+        require(p_end not in defined_in_loop, f"ptr loop exit bound {p_end} is not loop-invariant")
         stride = ptr_env[_ps].stride
         exits_at_end = (not back_on_true and pred == "eq") or (back_on_true and pred == "ne")
         require(exits_at_end and stride == 1, "ptr exit only supported for unit-stride eq/ne")
@@ -490,6 +503,8 @@ def _lift_single_block_loop(
     # unless they are constants (ensures complete symbolic spec with zero hidden runtime parameters!)
 
     phi_back_set = {p[3] for p in phis}
+    seen_store = False
+    all_loads_before_stores = True
 
     for ln in body_lines:
         if IGNORABLE_CALL_RE.match(ln):
@@ -498,6 +513,7 @@ def _lift_single_block_loop(
         # Store instruction
         m_st = STORE_RE.fullmatch(ln)
         if m_st:
+            seen_store = True
             vol_at, w_s, val_tok, ptr_tok = m_st.groups()
             require(vol_at is None, "volatile/atomic store rejected")
             w = int(w_s)
@@ -508,7 +524,7 @@ def _lift_single_block_loop(
                 # Decompose `store i24` into 3 contiguous byte stores at offset +0, +1, +2!
                 for k in range(3):
                     stores.append((
-                        _PtrExpr(pexpr.base, pexpr.stride, pexpr.offset + k),
+                        _PtrExpr(pexpr.base, pexpr.stride, pexpr.offset + k, pexpr.start_ssa),
                         8,
                         z.Extract(8 * k + 7, 8 * k, val_bv),
                     ))
@@ -546,12 +562,17 @@ def _lift_single_block_loop(
 
             if re.fullmatch(r"-?\d+", g_idx):
                 c_off = int(g_idx) * elem_sz + extra_off
-                ptr_env[dst] = _PtrExpr(bp.base, bp.stride, bp.offset + c_off)
+                ptr_env[dst] = _PtrExpr(bp.base, bp.stride, bp.offset + c_off, bp.start_ssa)
             elif g_idx in idx_env:
                 ie = idx_env[g_idx]
-                require(bp.stride == 0, "nested strided GEP not supported")
+                require(bp.stride == 0 and bp.start_ssa is None, "nested strided GEP not supported")
                 require(ie.init_ssa is None or ie.init_ssa == trip_start_ssa, "GEP index offset mismatch")
-                ptr_env[dst] = _PtrExpr(bp.base, ie.scale * elem_sz, bp.offset + ie.offset * elem_sz + extra_off)
+                ptr_env[dst] = _PtrExpr(
+                    bp.base,
+                    ie.scale * elem_sz,
+                    bp.offset + ie.offset * elem_sz + extra_off,
+                    ie.init_ssa,
+                )
             else:
                 raise Reject(f"GEP index {g_idx} not tied to trip counter")
             continue
@@ -595,6 +616,8 @@ def _lift_single_block_loop(
         # Load instruction
         m_ld = LOAD_RE.fullmatch(rhs)
         if m_ld:
+            if seen_store:
+                all_loads_before_stores = False
             vol_at, w_s, ptr_tok = m_ld.groups()
             require(vol_at is None, "volatile/atomic load rejected")
             w = int(w_s)
@@ -608,13 +631,13 @@ def _lift_single_block_loop(
             elif w == 16:
                 b0 = z.BitVec(f"ld_{len(loads)}", 8)
                 b1 = z.BitVec(f"ld_{len(loads)+1}", 8)
-                loads.append((f"{dst}_0", _PtrExpr(pexpr.base, pexpr.stride, pexpr.offset), 8, b0))
-                loads.append((f"{dst}_1", _PtrExpr(pexpr.base, pexpr.stride, pexpr.offset + 1), 8, b1))
+                loads.append((f"{dst}_0", _PtrExpr(pexpr.base, pexpr.stride, pexpr.offset, pexpr.start_ssa), 8, b0))
+                loads.append((f"{dst}_1", _PtrExpr(pexpr.base, pexpr.stride, pexpr.offset + 1, pexpr.start_ssa), 8, b1))
                 env[dst] = z.Concat(b1, b0)
             elif w == 32:
                 bs = [z.BitVec(f"ld_{len(loads)+k}", 8) for k in range(4)]
                 for k, bk in enumerate(bs):
-                    loads.append((f"{dst}_{k}", _PtrExpr(pexpr.base, pexpr.stride, pexpr.offset + k), 8, bk))
+                    loads.append((f"{dst}_{k}", _PtrExpr(pexpr.base, pexpr.stride, pexpr.offset + k, pexpr.start_ssa), 8, bk))
                 env[dst] = z.Concat(bs[3], bs[2], bs[1], bs[0])
             else:
                 raise Reject(f"unsupported load width i{w}")
@@ -729,6 +752,10 @@ def _lift_single_block_loop(
         raise Reject(f"unsupported loop instruction: {ln}")
 
     require(len(stores) >= 1 and len(loads) >= 1, "loop must have loads and stores")
+    for _, p, _, _ in loads:
+        require(p.base not in defined_in_loop, f"load base pointer {p.base} is not loop-invariant")
+    for p, _, _ in stores:
+        require(p.base not in defined_in_loop, f"store base pointer {p.base} is not loop-invariant")
 
     return _LiftedLoop(
         label=lbl,
@@ -744,6 +771,7 @@ def _lift_single_block_loop(
         env=env,
         pre_clamp_hints=pre_clamp_hints,
         pre_shift_hints=pre_shift_hints,
+        all_loads_before_stores=all_loads_before_stores,
     )
 
 
@@ -804,7 +832,7 @@ def _match_and_prove_loop(
             lane_stores = []
             for p, w, expr in loop.stores:
                 if u * c_out <= p.offset < (u + 1) * c_out:
-                    lane_stores.append((_PtrExpr(p.base, c_out, p.offset - u * c_out), w, expr))
+                    lane_stores.append((_PtrExpr(p.base, c_out, p.offset - u * c_out, p.start_ssa), w, expr))
             require(len(lane_stores) == c_out, f"unrolled lane {u} incomplete stores")
 
             # Collect only loads referenced by this lane's stores (via exact variable names in Z3!)
@@ -829,7 +857,7 @@ def _match_and_prove_loop(
                 if sym.decl().name() in lane_vars:
                     shifted_off = p.offset - u * c_in_stride
                     require(shifted_off >= 0, f"unrolled lane {u} cross-lane load offset {p.offset}")
-                    lane_loads.append((ssa, _PtrExpr(p.base, c_in_stride, shifted_off), w, sym))
+                    lane_loads.append((ssa, _PtrExpr(p.base, c_in_stride, shifted_off, p.start_ssa), w, sym))
             require(len(lane_loads) >= 1, f"unrolled lane {u} has no loads")
 
             sub_loop = _LiftedLoop(
@@ -846,6 +874,7 @@ def _match_and_prove_loop(
                 env=loop.env,
                 pre_clamp_hints=loop.pre_clamp_hints,
                 pre_shift_hints=loop.pre_shift_hints,
+                all_loads_before_stores=loop.all_loads_before_stores,
             )
             sp_u, bind_u, rcpt_u = _match_and_prove_loop(sub_loop)
             if ref_spec is None:
@@ -866,6 +895,9 @@ def _match_and_prove_loop(
     require(len(dst_strides) == 1, "inconsistent store stride")
     c_out = next(iter(dst_strides))
     require(c_out in (1, 3, 4), f"unsupported output channel stride {c_out}")
+    dst_starts = {p.start_ssa for p, _, _ in loop.stores}
+    require(len(dst_starts) == 1, "inconsistent store start offset")
+    dst_start_ssa = next(iter(dst_starts))
     # Verify exact contiguous offsets 0..c_out-1 with no duplicates (closes M1!)
     by_off: Dict[int, z.BitVecRef] = {}
     for p, _w, expr in loop.stores:
@@ -874,10 +906,15 @@ def _match_and_prove_loop(
     require(len(by_off) == c_out, "incomplete output channel stores")
     out_exprs = [by_off[k] for k in range(c_out)]
 
-    # Deduplicate identical loads at the same (base, stride, offset)
+    # Verify per-base consistent start_ssa and deduplicate identical loads
+    in_start_by_base: Dict[str, Optional[str]] = {}
     unique_loads: Dict[Tuple[str, int, int], z.BitVecRef] = {}
     load_subs: List[Tuple[z.BitVecRef, z.BitVecRef]] = []
     for _ssa, p, _w, sym in loop.loads:
+        if p.base in in_start_by_base:
+            require(in_start_by_base[p.base] == p.start_ssa, f"inconsistent load start offset for {p.base}")
+        else:
+            in_start_by_base[p.base] = p.start_ssa
         key = (p.base, p.stride, p.offset)
         if key in unique_loads:
             load_subs.append((sym, unique_loads[key]))
@@ -887,6 +924,12 @@ def _match_and_prove_loop(
         out_exprs = [z.substitute(e, load_subs) for e in out_exprs]
 
     in_bases = sorted({k[0] for k in unique_loads})
+    # If the IR itself already reads and writes the exact same SSA base pointer with
+    # any load after a store, reject (cannot treat loads as pre-iteration snapshots!).
+    require(
+        not (dst_base in in_bases and not loop.all_loads_before_stores),
+        "in-place loop has load after store",
+    )
     in_strides = {k[1] for k in unique_loads}
     require(len(in_strides) == 1, "mixed input strides not supported")
     in_stride = next(iter(in_strides))
@@ -910,11 +953,15 @@ def _match_and_prove_loop(
                     spec = ScanlineFilterSpec(mode)
                     binding = {
                         "dst": dst_base,
+                        "dst_start_ssa": dst_start_ssa,
                         "in_ptrs": list(order),
+                        "in_start_ssas": [in_start_by_base[b] for b in order],
                         "in_strides": [1, 1],
                         "out_stride": 1,
                         "extra_in_bytes": [0, 0],
-                        "inplace_allowed_idx": 0 if mode in ("add_wrap", "sub_wrap") else None,
+                        "inplace_allowed_idx": (
+                            0 if (mode in ("add_wrap", "sub_wrap") and loop.all_loads_before_stores) else None
+                        ),
                     }
                     return spec, binding, rcpt
                 except Reject:
@@ -935,7 +982,13 @@ def _match_and_prove_loop(
                         spec = ScanlineFilterSpec(mode)
                         binding = {
                             "dst": dst_base,
+                            "dst_start_ssa": dst_start_ssa,
                             "in_ptrs": [b_cur, others[0], others[1]],
+                            "in_start_ssas": [
+                                in_start_by_base[b_cur],
+                                in_start_by_base[others[0]],
+                                in_start_by_base[others[1]],
+                            ],
                             "in_strides": [1, 1, 1],
                             "out_stride": 1,
                             "extra_in_bytes": [0, 0, 0],
@@ -954,7 +1007,9 @@ def _match_and_prove_loop(
             if spec_fir is not None:
                 binding = {
                     "dst": dst_base,
+                    "dst_start_ssa": dst_start_ssa,
                     "in_ptrs": [sb],
+                    "in_start_ssas": [in_start_by_base[sb]],
                     "in_strides": [1],
                     "out_stride": 1,
                     "extra_in_bytes": [step],
@@ -1011,11 +1066,13 @@ def _match_and_prove_loop(
                 rcpt = prove(_z3_or([out_exprs[k] != cands[k] for k in range(4)]), "ir_swizzle4")
                 binding = {
                     "dst": dst_base,
+                    "dst_start_ssa": dst_start_ssa,
                     "in_ptrs": [sb],
+                    "in_start_ssas": [in_start_by_base[sb]],
                     "in_strides": [4],
                     "out_stride": 4,
                     "extra_in_bytes": [0],
-                    "inplace_allowed_idx": 0,
+                    "inplace_allowed_idx": 0 if loop.all_loads_before_stores else None,
                 }
                 return spec_swz, binding, rcpt
 
@@ -1026,11 +1083,13 @@ def _match_and_prove_loop(
                     spec_pm, rcpt = premul_res
                     binding = {
                         "dst": dst_base,
+                        "dst_start_ssa": dst_start_ssa,
                         "in_ptrs": [sb],
+                        "in_start_ssas": [in_start_by_base[sb]],
                         "in_strides": [4],
                         "out_stride": 4,
                         "extra_in_bytes": [0],
-                        "inplace_allowed_idx": 0,
+                        "inplace_allowed_idx": 0 if loop.all_loads_before_stores else None,
                     }
                     return spec_pm, binding, rcpt
 
@@ -1062,10 +1121,12 @@ def _match_and_prove_loop(
         aff_res = _probe_and_prove_affine(out_exprs, in_vars, c_in, c_out, planar_in, loop)
         if aff_res is not None:
             spec_aff, rcpt = aff_res
-            inplace_ok = 0 if (c_in == 1 and c_out == 1) else None
+            inplace_ok = 0 if (c_in == 1 and c_out == 1 and loop.all_loads_before_stores) else None
             binding = {
                 "dst": dst_base,
+                "dst_start_ssa": dst_start_ssa,
                 "in_ptrs": in_ptrs,
+                "in_start_ssas": [in_start_by_base[b] for b in in_ptrs],
                 "in_strides": [1] * c_in if planar_in else [c_in],
                 "out_stride": c_out,
                 "extra_in_bytes": [0] * len(in_ptrs),
@@ -1314,11 +1375,12 @@ def lift_linear_transform_8_fn(
     if not raw_lines or raw_lines[-1] != "ret void":
         return None
 
-    # Symbolically execute the straight-line block with byte-addressed memory for in_arg and local alloca!
+    # Symbolically execute the straight-line block with byte-addressed memory for local allocas!
     ptr_map: Dict[str, Tuple[str, int]] = {out_arg: ("out", 0), in_arg: ("in", 0)}
+    local_allocas: Set[str] = set()
     env: Dict[str, Any] = {}
     in_syms: Dict[Tuple[int, int], z.BitVecRef] = {}  # (byte_off, bits) -> sym
-    mem_temp: Dict[Tuple[str, int, int], z.BitVecRef] = {}
+    mem_temp_bytes: Dict[Tuple[str, int], z.BitVecRef] = {}  # (alloca_base, byte_off) -> 8-bit BV
     out_writes: Dict[int, Tuple[int, z.BitVecRef]] = {}  # byte_off -> (bits, expr)
     pre_clamp: Dict[int, Tuple[z.BitVecRef, int, int, bool]] = {}
     pre_shift: Dict[int, Tuple[z.BitVecRef, int]] = {}
@@ -1333,15 +1395,32 @@ def lift_linear_transform_8_fn(
             if vol_at is not None or ptr_tok not in ptr_map:
                 return None
             w = int(w_s)
+            if w % 8 != 0:
+                return None
             base, off = ptr_map[ptr_tok]
+            if off < 0:
+                return None
             try:
                 v = _val_bv(env, val_tok, w)
             except Reject:
                 return None
+            nbytes = w // 8
             if base == "out":
+                # Reject any partial overlapping write to the output buffer.
+                for prev_off, (prev_w, _) in out_writes.items():
+                    if prev_off == off and prev_w == w:
+                        continue
+                    prev_end = prev_off + (prev_w // 8)
+                    if off < prev_end and prev_off < off + nbytes:
+                        return None
                 out_writes[off] = (w, v)
+            elif base in local_allocas:
+                # Model local stack slots strictly by individual little-endian byte offset (Closes P4!).
+                for k in range(nbytes):
+                    mem_temp_bytes[(base, off + k)] = z.Extract(8 * k + 7, 8 * k, v)
             else:
-                mem_temp[(base, off, w)] = v
+                # Reject ANY store to "in" or any non-output / non-local-alloca pointer (Closes P3!).
+                return None
             continue
 
         m_as = ASSIGN_RE.fullmatch(ln)
@@ -1351,6 +1430,7 @@ def lift_linear_transform_8_fn(
 
         if alloca_re.match(rhs):
             ptr_map[dst] = (dst, 0)
+            local_allocas.add(dst)
             continue
 
         m_gep = GEP_RE.fullmatch(rhs)
@@ -1359,7 +1439,10 @@ def lift_linear_transform_8_fn(
             if g_base not in ptr_map or not re.fullmatch(r"-?\d+", g_idx):
                 return None
             base, off = ptr_map[g_base]
-            delta = _type_size_bytes(g_ty) * int(g_idx)
+            try:
+                delta = _type_size_bytes(g_ty) * int(g_idx)
+            except Reject:
+                return None
             if g_idx2 is not None:
                 if not re.fullmatch(r"-?\d+", g_idx2):
                     return None
@@ -1376,14 +1459,22 @@ def lift_linear_transform_8_fn(
             if vol_at is not None or ptr_tok not in ptr_map:
                 return None
             w = int(w_s)
+            if w % 8 != 0:
+                return None
             base, off = ptr_map[ptr_tok]
+            if off < 0:
+                return None
             if base == "in":
                 key = (off, w)
                 if key not in in_syms:
                     in_syms[key] = z.BitVec(f"x_{off}", w)
                 env[dst] = in_syms[key]
-            elif (base, off, w) in mem_temp:
-                env[dst] = mem_temp[(base, off, w)]
+            elif base in local_allocas:
+                nbytes = w // 8
+                if not all((base, off + k) in mem_temp_bytes for k in range(nbytes)):
+                    return None
+                bs = [mem_temp_bytes[(base, off + k)] for k in range(nbytes)]
+                env[dst] = bs[0] if nbytes == 1 else z.Concat(*reversed(bs))
             else:
                 return None
             continue
@@ -1536,11 +1627,15 @@ def lift_linear_transform_8_fn(
         if len(shifts) != 1 or len(clamp_flags) != 1:
             return None
         row_shift = next(iter(shifts))
+        col_shift = 0
+        if not (0 <= row_shift <= 30) or not (0 <= col_shift <= 30):
+            return None
         clamp_out = next(iter(clamp_flags))
         spec = LinearTransform8Spec(
             matrix=tuple(M_rows),
             row_bias=tuple(biases),
             row_shift=row_shift,
+            col_shift=col_shift,
             separable_2d=False,
             in_bits=in_bits,
             out_bits=out_bits,
@@ -1638,41 +1733,57 @@ def _emit_guarded_loop_rewrite(
 
     g_lines: List[str] = [f"{guard_lbl}:"]
 
-    # Compute exact i64 trip count `%n` and adjusted pointers if `trip_start_ssa` is set
+    # Compute exact i64 trip count `%n` and guard against start >= end wraparound
+    dst_start_ssa: Optional[str] = binding.get("dst_start_ssa")
+    in_start_ssas: List[Optional[str]] = binding.get("in_start_ssas", [None] * len(in_ptrs))
+    start_lt_ssa: Optional[str] = None
+
     if loop.trip_start_ssa is None:
         n_ssa = loop.trip_count_ssa
-        adj_dst = dst
-        adj_ins = list(in_ptrs)
     elif loop.trip_count_ssa.startswith("ptr_diff("):
         g_lines.append(f"  %{pfx}_pi0 = ptrtoint ptr {loop.trip_start_ssa} to i64")
         g_lines.append(f"  %{pfx}_pi1 = ptrtoint ptr {loop.trip_end_ssa} to i64")
+        g_lines.append(f"  %{pfx}_slt = icmp ult i64 %{pfx}_pi0, %{pfx}_pi1")
         g_lines.append(f"  %{pfx}_n = sub i64 %{pfx}_pi1, %{pfx}_pi0")
         n_ssa = f"%{pfx}_n"
-        adj_dst = dst
-        adj_ins = list(in_ptrs)
+        start_lt_ssa = f"%{pfx}_slt"
     else:
+        g_lines.append(f"  %{pfx}_slt = icmp ult i64 {loop.trip_start_ssa}, {loop.trip_end_ssa}")
         g_lines.append(f"  %{pfx}_n = sub i64 {loop.trip_end_ssa}, {loop.trip_start_ssa}")
         n_ssa = f"%{pfx}_n"
-        if out_stride == 1:
-            g_lines.append(f"  %{pfx}_dst = getelementptr i8, ptr {dst}, i64 {loop.trip_start_ssa}")
-        else:
-            g_lines.append(f"  %{pfx}_doff = mul i64 {loop.trip_start_ssa}, {out_stride}")
-            g_lines.append(f"  %{pfx}_dst = getelementptr i8, ptr {dst}, i64 %{pfx}_doff")
+        start_lt_ssa = f"%{pfx}_slt"
+
+    # Offset ONLY buffers whose GEP actually indexed by `start_ssa` (Closes P2!).
+    if dst_start_ssa is None:
+        adj_dst = dst
+    elif out_stride == 1:
+        g_lines.append(f"  %{pfx}_dst = getelementptr i8, ptr {dst}, i64 {dst_start_ssa}")
         adj_dst = f"%{pfx}_dst"
-        adj_ins = []
-        for idx_i, (ip, ist) in enumerate(zip(in_ptrs, in_strides)):
-            if ist == 1:
-                g_lines.append(f"  %{pfx}_in{idx_i} = getelementptr i8, ptr {ip}, i64 {loop.trip_start_ssa}")
-            else:
-                g_lines.append(f"  %{pfx}_ioff{idx_i} = mul i64 {loop.trip_start_ssa}, {ist}")
-                g_lines.append(f"  %{pfx}_in{idx_i} = getelementptr i8, ptr {ip}, i64 %{pfx}_ioff{idx_i}")
+    else:
+        g_lines.append(f"  %{pfx}_doff = mul i64 {dst_start_ssa}, {out_stride}")
+        g_lines.append(f"  %{pfx}_dst = getelementptr i8, ptr {dst}, i64 %{pfx}_doff")
+        adj_dst = f"%{pfx}_dst"
+
+    adj_ins: List[str] = []
+    for idx_i, (ip, ist, s_ssa) in enumerate(zip(in_ptrs, in_strides, in_start_ssas)):
+        if s_ssa is None:
+            adj_ins.append(ip)
+        elif ist == 1:
+            g_lines.append(f"  %{pfx}_in{idx_i} = getelementptr i8, ptr {ip}, i64 {s_ssa}")
+            adj_ins.append(f"%{pfx}_in{idx_i}")
+        else:
+            g_lines.append(f"  %{pfx}_ioff{idx_i} = mul i64 {s_ssa}, {ist}")
+            g_lines.append(f"  %{pfx}_in{idx_i} = getelementptr i8, ptr {ip}, i64 %{pfx}_ioff{idx_i}")
             adj_ins.append(f"%{pfx}_in{idx_i}")
 
-    # Trip count bounds check: min_n <= n <= max_n
+    # Trip count bounds check: min_n <= n <= max_n (and start < end when nonzero start)
     g_lines.append(f"  %{pfx}_ge = icmp uge i64 {n_ssa}, {min_n}")
     g_lines.append(f"  %{pfx}_le = icmp ule i64 {n_ssa}, {max_n}")
     g_lines.append(f"  %{pfx}_ok0 = and i1 %{pfx}_ge, %{pfx}_le")
     cur_ok = f"%{pfx}_ok0"
+    if start_lt_ssa is not None:
+        g_lines.append(f"  %{pfx}_ok_lt = and i1 {cur_ok}, {start_lt_ssa}")
+        cur_ok = f"%{pfx}_ok_lt"
 
     # Strict runtime overlap checks against every input buffer that isn't function-level noalias
     need_dst_int = False
@@ -1866,7 +1977,11 @@ def rewrite_specs(
         fn_changed = False
 
         # 1. Try Family C straight-line 8-point linear transform function first
-        lin8_res = None if VECTOR_TYPE_RE.search(cur_body) else lift_linear_transform_8_fn(cur_body, fn_args)
+        try:
+            lin8_res = None if VECTOR_TYPE_RE.search(cur_body) else lift_linear_transform_8_fn(cur_body, fn_args)
+        except Reject as exc:
+            rejected.append({"function": fn_name, "block": "entry", "reason": str(exc)})
+            lin8_res = None
         if lin8_res is not None:
             spec, binding, rcpt = lin8_res
             if certify_kernels:
@@ -1875,7 +1990,7 @@ def rewrite_specs(
             specs[k.symbol] = spec
             decls[k.symbol] = f"declare hidden void @{k.symbol}(ptr, ptr, i64)"
             out_a, in_a = binding["out_arg"], binding["in_arg"]
-            # Emit guarded body (safe for in-place out == in as well as disjoint!)
+            # Emit guarded body (requires strict non-overlap with no-wrap check)
             in_bytes = 8 * (spec.in_bits // 8)
             out_bytes = 8 * (spec.out_bits // 8)
             if out_a in fn_noalias and in_a in fn_noalias and out_a != in_a:
@@ -1899,9 +2014,13 @@ def rewrite_specs(
                     f"  %{pfx}_si = ptrtoint ptr {in_a} to i64\n"
                     f"  %{pfx}_de = add i64 %{pfx}_di, {out_bytes}\n"
                     f"  %{pfx}_se = add i64 %{pfx}_si, {in_bytes}\n"
+                    f"  %{pfx}_dnw = icmp uge i64 %{pfx}_de, %{pfx}_di\n"
+                    f"  %{pfx}_snw = icmp uge i64 %{pfx}_se, %{pfx}_si\n"
+                    f"  %{pfx}_nw = and i1 %{pfx}_dnw, %{pfx}_snw\n"
                     f"  %{pfx}_d1 = icmp ule i64 %{pfx}_de, %{pfx}_si\n"
                     f"  %{pfx}_d2 = icmp ule i64 %{pfx}_se, %{pfx}_di\n"
-                    f"  %{pfx}_ok = or i1 %{pfx}_d1, %{pfx}_d2\n"
+                    f"  %{pfx}_disj = or i1 %{pfx}_d1, %{pfx}_d2\n"
+                    f"  %{pfx}_ok = and i1 %{pfx}_nw, %{pfx}_disj\n"
                     f"  br i1 %{pfx}_ok, label %{pfx}_fast, label %{orig_lbl}\n"
                     f"{pfx}_fast:\n"
                     f"  tail call void @{k.symbol}(ptr {out_a}, ptr {in_a}, i64 1)\n"
