@@ -1,0 +1,35 @@
+{
+  "module": "LoopCert.Avx2MaskCert",
+  "family": "avx2_ascii_mask",
+  "symbol": "pare_avx2_ascii_find_first_mismatch_655fd0143b",
+  "kernel_code_sha256": "5cb673bc012a136131b5cda145b443f585029e000670cd39b4f0159e50382ac5",
+  "passed": true,
+  "axioms": "none",
+  "declarations_admitted": 30,
+  "certified_instructions": {
+    "vpxor ymm6, ymm6, ymm6": "c5cdeff6",
+    "vpand ymm1, ymm0, ymm3": "c5fddbcb",
+    "vpsrlw ymm2, ymm0, 4": "c5ed71d004",
+    "vpshufb ymm1, ymm4, ymm1": "c4e25d00c9",
+    "vpshufb ymm2, ymm5, ymm2": "c4e25500d2",
+    "vpcmpeqb ymm1, ymm1, ymm6": "c5f574ce",
+    "vpmovmskb edx, ymm1": "c5fdd7d1",
+    "tzcnt edx, edx": "f30fbcd2"
+  },
+  "statement_hashes": {
+    "LoopCert.Avx2MaskCert.vpxor_ymm6_encodes": "26c857e3bfd1bf101f5d6563fd0cc2e65075e716fc885bd08cecabb2798a40de",
+    "LoopCert.Avx2MaskCert.vpand_ymm1_ymm0_ymm3_encodes": "1a4a93356d617f2a6fb59ffdbf5fb52f890d6c8fc392e7bb92018a69024c16aa",
+    "LoopCert.Avx2MaskCert.vpsrlw_ymm2_ymm0_4_encodes": "ab8a41bcfbb854fe55e147d0654e69e2e4554e2e183d6a5dd48ac85353f877cc",
+    "LoopCert.Avx2MaskCert.vpshufb_ymm1_ymm4_ymm1_encodes": "25dc7b48c36ce944f862954fcd73885a7b25179beb92dffcde6a11f3e80973b9",
+    "LoopCert.Avx2MaskCert.vpshufb_ymm1_ymm4_ymm1_decodes": "e0b6102104090082178d65d6397c85fc84ed0c640fb8990a367c2f44ce2e08a1",
+    "LoopCert.Avx2MaskCert.vpshufb_ymm2_ymm5_ymm2_encodes": "38b8b9c3d7ffe1c2af006434b958e6b6410317d15ef99d895b04450a980099fb",
+    "LoopCert.Avx2MaskCert.vpcmpeqb_ymm1_ymm1_ymm6_encodes": "76122136934081dd099be3c2fd5a0ecee385ebccc5cdec7c10e674c36ff43e75",
+    "LoopCert.Avx2MaskCert.vpmovmskb_edx_ymm1_encodes": "ad2fc3caee1420dbcc723722779973a0eb02889ee0c1ca4f335caa08c1b8f233",
+    "LoopCert.Avx2MaskCert.tzcnt_edx_edx_encodes": "27fbb0bd0f04f43e5b21328b62faecb23eafff93042bbaac13092c2cb725026c",
+    "LoopCert.Avx2MaskCert.vpshufb_requires_avx2": "c6342dc09f6963b5d443cf5e1f77d717ab1c66909ac5dac58838bcf6f30a6cf0",
+    "LoopCert.Avx2MaskCert.vpmovmskb_requires_avx2": "4e72098f5025e4cd84f90f56832cf5570f0ffcff8e2b5c61032c35142592c9e0",
+    "LoopCert.Avx2MaskCert.tzcnt_requires_bmi1": "fd86ae5ac1f3da2a0041303de2ff7a3446afb9ff8aa71831b2b56c7ced066272"
+  },
+  "antt_summary": "antt-project.json: 1 library checked together: 2 module(s), 30 declaration(s) admitted, 0 not, in 0.68 s",
+  "antt_core_summary": "\"/home/micah/work/pare-ood/wt-iter12-neon-loop-synth/target/antt_x86_cache\": 457 modules checked; not checked: 0 files with statements alone, 0 second files with the same items; not read: 1 other file, the folder \"/home/micah/work/pare-ood/wt-iter12-neon-loop-synth/target/antt_x86_cache/records\"\nchecked: 38187 items\n-- content hash of the statement of \"LoopCert.Avx2MaskCert.vpxor_ymm6_encodes\": 26c857e3bfd1bf101f5d6563fd0cc2e65075e716fc885bd08cecabb2798a40de; 0 level parameters\n-- it rests on 8776 other items; items that took an answer from native code: 1408; axioms: none\n-- content hash of the statement of \"LoopCert.Avx2MaskCert.vpand_ymm1_ymm0_ymm3_encodes\": 1a4a93356d617f2a6fb59ffdbf5fb52f890d6c8fc392e7bb92018a69024c16aa; 0 level parameters\n-- it rests on 8776 other items; items that took an answer from native code: 1408; axioms: none\n-- content hash of the statement of \"LoopCert.Avx2MaskCert.vpsrlw_ymm2_ymm0_4_encodes\": ab8a41bcfbb854fe55e147d0654e69e2e4554e2e183d6a5dd48ac85353f877cc; 0 level parameters\n-- it rests on 8776 other items; items that took an answer from native code: 1408; axioms: none\n-- content hash of the statement of \"LoopCert.Avx2MaskCert.vpshufb_ymm1_ymm4_ymm1_encodes\": 25dc7b48c36ce944f862954fcd73885a7b25179beb92dffcde6a11f3e80973b9; 0 level parameters\n-- it rests on 8776 other items; items that took an answer from native code: 1408; axioms: none\n-- content hash of the statement of \"LoopCert.Avx2MaskCert.vpshufb_ymm1_ymm4_ymm1_decodes\": e0b6102104090082178d65d6397c85fc84ed0c640fb8990a367c2f44ce2e08a1; 0 level parameters\n-- it rests on 14513 other items; items that took an answer from native code: 4713; axioms: none\n-- content hash of the statement of \"LoopCert.Avx2MaskCert.vpshufb_ymm2_ymm5_ymm2_encodes\": 38b8b9c3d7ffe1c2af006434b958e6b6410317d15ef99d895b04450a980099fb; 0 level parameters\n-- it rests on 8776 other items; items that took an answer from native code: 1408; axioms: none\n-- content hash of the statement of \"LoopCert.Avx2MaskCert.vpcmpeqb_ymm1_ymm1_ymm6_encodes\": 76122136934081dd099be3c2fd5a0ecee385ebccc5cdec7c10e674c36ff43e75; 0 level parameters\n-- it rests on 8776 other items; items that took an answer from native code: 1408; axioms: none\n-- content hash of the statement of \"LoopCert.Avx2MaskCert.vpmovmskb_edx_ymm1_encodes\": ad2fc3caee1420dbcc723722779973a0eb02889ee0c1ca4f335caa08c1b8f233; 0 level parameters\n-- it rests on 8776 other items; items that took an answer from native code: 1408; axioms: none\n-- content hash of the statement of \"LoopCert.Avx2MaskCert.tzcnt_edx_edx_encodes\": 27fbb0bd0f04f43e5b21328b62faecb23eafff93042bbaac13092c2cb725026c; 0 level parameters\n-- it rests on 8776 other items; items that took an answer from native code: 1407; axioms: none\n-- content hash of the statement of \"LoopCert.Avx2MaskCert.vpshufb_requires_avx2\": c6342dc09f6963b5d443cf5e1f77d717ab1c66909ac5dac58838bcf6f30a6cf0; 0 level parameters\n-- it rests on 8775 other items; items that took an answer from native code: 1408; axioms: none\n-- content hash of the statement of \"LoopCert.Avx2MaskCert.vpmovmskb_requires_avx2\": 4e72098f5025e4cd84f90f56832cf5570f0ffcff8e2b5c61032c35142592c9e0; 0 level parameters\n-- it rests on 8775 other items; items that took an answer from native code: 1408; axioms: none\n-- content hash of the statement of \"LoopCert.Avx2MaskCert.tzcnt_requires_bmi1\": fd86ae5ac1f3da2a0041303de2ff7a3446afb9ff8aa71831b2b56c7ced066272; 0 level parameters\n-- it rests on 8775 other items; items that took an answer from native code: 1407; axioms: none\npassed"
+}
