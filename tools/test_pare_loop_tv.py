@@ -1,14 +1,18 @@
 """Run the proof even on loops that pare-ir would normally never suggest."""
+import hashlib
+import json
+from pathlib import Path
 import re
+import tempfile
 import subprocess
 import unittest
 from unittest.mock import patch
 
 from tools import pare_loop_tv as tv
-from tools.pare_tv import byte_class
+from tools.pare_tv import byte_class, egraph
 from tools.pare_tv.byte_class import CLASS, NIBBLE
 from tools.pare_tv.llvm import Function, Reject, module
-from tools.pare_tv.prove import ASCII, CHECKED, DELIM, HAM, MAX, REV, SCAN, SEEDED, SUM, Validator
+from tools.pare_tv.prove import ASCII, CHECKED, COUNT, DELIM, HAM, MAX, REV, SCAN, SEEDED, SUM, Validator
 
 
 def compile_ir(src, unroll=1):
@@ -1103,6 +1107,282 @@ for generate in (scan, chunks):
         for factor in (2, 4, 8):
             setattr(CompiledTests, f"test_{generate.__name__}_{distance}_{factor}",
                     scan_test(generate(distance), distance, factor))
+
+
+COUNTDOWN = POINTER.replace(
+    b"  %v = load", b"  %rem = phi i64 [ %n, %entry ], [ %dec, %step ]\n  %v = load"
+).replace(b"%done = icmp eq ptr %next, %end",
+          b"%dec = sub i64 %rem, 1\n  %done = icmp eq i64 %dec, 0")
+
+NESTED = SUFFIX.replace(b"%slice = getelementptr inbounds nuw i8, ptr %p, i64 %s", b"""
+  %a = lshr i64 %s, 1
+  %b = sub i64 %s, %a
+  %mid = getelementptr inbounds nuw i8, ptr %p, i64 %a
+  %slice = getelementptr inbounds nuw i8, ptr %mid, i64 %b""")
+
+ADDITIVE = SUFFIX.replace(b"i64 %n, i64 %s)", b"i64 %rem, i64 %s)").replace(
+    b"  %valid =", b"  %n = add i64 %s, %rem\n  %valid =").replace(
+    b"  %len = sub i64 %n, %s\n", b"")
+
+
+JOIN = RAW.replace(b"entry:", b"""dispatch:
+  %choose = icmp eq i8 %d, 0
+  br i1 %choose, label %left, label %right
+left:
+  %nonempty = icmp ne i64 %n, 0
+  br i1 %nonempty, label %entry, label %skip
+right:
+  %positive = icmp ult i64 0, %n
+  br i1 %positive, label %entry, label %skip
+skip:
+  ret i64 0
+entry:""").replace(b"%empty = icmp eq i64 %n, 0\n  br i1 %empty, label %exit, label %loop",
+                   b"br label %loop").replace(b"[ 0, %entry ], [ %i", b"[ %i")
+MULTI = JOIN.replace(b"label %entry", b"label %loop").replace(
+    b"entry:\n  br label %loop\n", b"").replace(
+    b"[ 0, %entry ]", b"[ 0, %left ], [ 1, %right ]")
+
+
+FUSED = COUNTDOWN.replace(b"fastcc ptr", b"fastcc i1").replace(
+    b"[ %next, %step ]", b"[ %next, %loop ]").replace(
+    b"[ %dec, %step ]", b"[ %dec, %loop ]").replace(
+    b"  br i1 %test, label %hit, label %step\nstep:\n", b"")
+FUSED = FUSED[:FUSED.index(b"  br i1 %done")] + b"""  %leave = or i1 %test, %done
+  br i1 %leave, label %miss, label %loop
+miss:
+  %flag = phi i1 [ false, %entry ], [ %test, %loop ]
+  ret i1 %flag
+}
+"""
+
+
+def canonical_traps():
+    for label, old, new in (
+        ("fused_flag", b"[ %test, %loop ]", b"[ %done, %loop ]"),
+        ("fused_logic", b"or i1 %test", b"and i1 %test"),
+        ("fused_bad_bound", b"eq i64 %dec, 0", b"eq i64 %dec, 1"),
+        ("fused_last_lane", b"%leave = or i1 %test, %done", b"""%alt = xor i1 %test, %done
+  %leave = or i1 %alt, %done"""),
+        ("fused_select", b"or i1 %test, %done", b"select i1 %test, i1 false, i1 %done"),
+    ):
+        assert FUSED.count(old) == 1
+        yield label, ASCII, FUSED.replace(old, new)
+
+    for label, old, new in (
+        ("double_decrement", b"%rem, 1", b"%rem, 2"),
+        ("early_countdown", b"%dec, 0", b"%dec, 1"),
+        ("late_countdown", b"%dec, 0", b"%rem, 0"),
+        ("increasing_countdown", b"sub i64 %rem", b"add i64 %rem"),
+        ("wrong_initial_rem", b"[ %n, %entry ]", b"[ 9, %entry ]"),
+        ("reversed_countdown", b"eq i64 %dec", b"ne i64 %dec"),
+        ("rem_wrong_pointer_step", b"ptr %cur, i64 1", b"ptr %cur, i64 -1"),
+        ("rem_scaled_step", b"getelementptr i8, ptr %cur", b"getelementptr i32, ptr %cur"),
+        ("rem_stale_hit", b"ret ptr %cur", b"ret ptr %p"),
+        ("rem_zero_only", b"eq i64 %n, 0", b"ne i64 %n, 0"),
+    ):
+        assert COUNTDOWN.count(old) == 1
+        yield label, ASCII, COUNTDOWN.replace(old, new)
+    yield "rem_unchecked_add", ASCII, COUNTDOWN.replace(b"i64 %n)", b"i64 %x)").replace(
+        b"entry:", b"entry:\n  %n = add i64 %x, -1")
+    for label, old, new in (
+        ("nested_scale", b"i8, ptr %mid", b"i32, ptr %mid"),
+        ("inner_scale", b"i8, ptr %p, i64 %a", b"i32, ptr %p, i64 %a"),
+        ("end_scale", b"i8, ptr %p, i64 %n", b"i16, ptr %p, i64 %n"),
+        ("offset_duplicate", b"%mid, i64 %b", b"%mid, i64 %a"),
+        ("nested_sub_reverse", b"sub i64 %n, %s", b"sub i64 %s, %n"),
+        ("nested_lost_bits", b"%len = sub i64 %n, %s", b"""%lo = trunc i64 %s to i32
+  %hi = trunc i64 %n to i32
+  %short = sub i32 %hi, %lo
+  %len = zext i32 %short to i64"""),
+        ("nested_signed_guard", b"ule i64 %s", b"sle i64 %s"),
+        ("nested_bad_origin", b"%b = sub i64 %s, %a", b"%b = add i64 %s, %a"),
+    ):
+        assert NESTED.count(old) == 1
+        yield label, ASCII, NESTED.replace(old, new)
+    for label, flags in (("wrap", b""), ("signed_wrap", b"nsw "), ("unsigned_wrap", b"nuw ")):
+        yield label, ASCII, ADDITIVE.replace(b"add i64", b"add " + flags + b"i64").replace(
+            b"ule i64 %s, %n", b"ne i64 %s, %n").replace(
+            b"getelementptr i8", b"getelementptr inbounds nuw i8")
+    yield "partial_join_guard", NIBBLE, JOIN.replace(b"ult i64 0, %n", b"ule i64 0, %n")
+    yield "sibling_length", ASCII, SUFFIX.replace(
+        b"  %len = sub i64 %n, %s\n", b"").replace(
+        b"skip:", b"skip:\n  %len = sub i64 %n, %s")
+    yield "dense_countdown", NIBBLE, COUNTDOWN.replace(b"slt i8 %v, 0", b"ne i8 %v, 32")
+    yield "foreign_gep_root", ASCII, NESTED.replace(b"i64 %s)", b"i64 %s, ptr %foreign)").replace(
+        b"i8, ptr %p, i64 %n", b"i8, ptr %foreign, i64 %n")
+    yield "wrong_remaining_end", DELIM+"1", RAW.replace(
+        b"%done = icmp eq i64 %next, %n", b"""%rem = sub i64 %n, %i
+  %done = icmp eq i64 %rem, 0""")
+    yield "rem_count_ne", COUNT, rust(
+        "(mut p:*const u8,mut n:usize,d:u8)->usize{let mut c=0;while n!=0{"
+        "c+=(*p!=d) as usize;p=p.add(1);n-=1;}c}")
+    yield "rem_count_weight", COUNT, rust(
+        "(mut p:*const u8,mut n:usize,d:u8)->usize{let mut c=0;while n!=0{"
+        "c+=2*(*p==d) as usize;p=p.add(1);n-=1;}c}")
+
+
+class CanonicalTests(unittest.TestCase):
+    def test_trap_narrow_plan_adjustment(self):
+        key, src = next((k, source) for label, k, source in positives() if label == "sum32")
+        raw = compile_ir(src)
+        with module(raw) as mod:
+            fn = fixture_function(mod, raw)
+            hint = dict(symbol=fn.symbol, block=loops(fn)[0], recommended_cert=key)
+        sites, diag = tv.validate_candidates(raw, [hint], emit_plan=True)
+        self.assertEqual(sites, [])
+        self.assertEqual(diag["reasons"], {"post_add_width": 1})
+
+    def test_trap_forged_length(self):
+        # A real, dominating i64 with the right type but the wrong value.
+        raw = SUFFIX.replace(b"%len =", b"%bad = add i64 %n, 1\n  %len =")
+        with module(raw) as mod:
+            fn = fixture_function(mod, raw)
+            bad = next(v for v in fn.values.values() if v.op == "add")
+            validator = Validator(fn, loops(fn)[0], ASCII)
+            entry_proof = validator.proof
+            with patch.object(egraph, "propose", return_value=bad), self.assertRaisesRegex(
+                    Reject, "end_pointer"):
+                validator.run()
+            self.assertTrue(entry_proof.checks)
+            self.assertGreater(entry_proof.ms, 0)
+
+    def test_trap_forged_origin(self):
+        raw = OFFSET.replace(b"%slice =", b"%bad = getelementptr i8, ptr %p, i64 %n\n  %slice =")
+        propose = egraph.propose
+
+        def corrupt(goal, choices):
+            if goal[0] == "Gep":
+                return next(p for p in choices if p.args[-1] is not goal[2])
+            return propose(goal, choices)
+
+        with module(raw) as mod:
+            fn = fixture_function(mod, raw)
+            validator = Validator(fn, loops(fn)[0], DELIM+"1")
+            with patch.object(egraph, "propose", corrupt), self.assertRaisesRegex(Reject, "cursor_pointer"):
+                validator.run()
+            self.assertGreater(validator.proof.ms, 0)
+
+    def test_trap_forged_guard(self):
+        raw = COUNTDOWN.replace(b"eq i64 %n, 0", b"eq i64 %n, 7")
+        with patch.object(egraph, "propose", side_effect=lambda _, values: next(iter(values), None)):
+            with self.assertRaisesRegex(Reject, "length_guard"):
+                model(raw, ASCII)
+
+    def test_fused_flag(self):
+        self.assertEqual(model(FUSED, ASCII)["incoming"], {"%flag": "$found"})
+
+    def test_guard_join(self):
+        self.assertEqual(model(JOIN, NIBBLE)["args"], ["%p", "%n", "%d"])
+
+    def test_trap_unguarded_selected_edge(self):
+        raw = MULTI.replace(b"ne i64 %n, 0", b"ne i64 %n, 1")
+        with module(raw) as mod:
+            fn = fixture_function(mod, raw)
+            head, = [b for b in fn.blocks if len(fn.pred[b]) == 3 and fn.blocks[b][0].op == "phi"]
+            with self.assertRaisesRegex(Reject, "length_guard"):
+                Validator(fn, head, NIBBLE).run()
+
+    def test_one_of_two_preheaders(self):
+        raw = b'target triple = "x86_64-unknown-linux-gnu"\n' + MULTI
+        with module(raw) as mod:
+            fn = fixture_function(mod, raw)
+            head, = [b for b in fn.blocks if len(fn.pred[b]) == 3 and fn.blocks[b][0].op == "phi"]
+            site = Validator(fn, head, NIBBLE).run()
+            self.assertEqual(site["preheader"], "left")
+        verify_rewrite(raw, [site])
+
+    def test_nested_geps(self):
+        self.assertEqual(model(NESTED, ASCII)["args"], ["%slice", "%len"])
+
+    def test_additive_endpoint(self):
+        self.assertEqual(model(ADDITIVE, ASCII)["args"], ["%slice", "%rem"])
+
+    def test_remaining_difference(self):
+        raw = RAW.replace(b"%done = icmp eq i64 %next, %n", b"""%rem = sub i64 %n, %next
+  %done = icmp eq i64 %rem, 0""")
+        self.assertEqual(model(raw, NIBBLE)["args"][1], "%n")
+
+    def test_reassociation(self):
+        for op in ("Add", "Mul", "And", "Or", "Xor"):
+            target = (op, 3, (op, 5, 7))
+            self.assertEqual(egraph.propose((op, (op, 7, 3), 5), [target]), target)
+        for first, last in [(("Mul", 9, 8), ("Shl", 9, 3)),
+                            (("Ugt", 3, 9), ("Ult", 9, 3)),
+                            (("Uge", 3, 9), ("Ule", 9, 3)),
+                            (("Sub", ("Sub", 9, 3), 2), ("Sub", 9, ("Add", 3, 2)))]:
+            self.assertEqual(egraph.propose(first, [last]), last)
+
+
+def canonical_sources():
+    yield "countdown_flag", ASCII, rust(
+        "(mut p:*const u8,mut n:usize)->bool{while n!=0{if *p>=128{return true}"
+        "p=p.add(1);n-=1;}false}")
+    yield "countdown_table", CLASS, rust(
+        f"(mut p:*const u8,mut n:usize)->*const u8{{static T:[u8;256]={TWELVE};"
+        "while n!=0{if T[*p as usize]!=0{break}p=p.add(1);n-=1;}p}")
+    for label, expr, key in (
+        ("ascii", "b>=128", ASCII),
+        ("delimiter", "b==d", DELIM+"1"),
+        ("two", "matches!(b,10|13)", NIBBLE),
+        ("three", "matches!(b,34|60|62)", DELIM+"3"),
+        ("four", "matches!(b,9|10|13|32)", DELIM+"4"),
+        ("controls", "b<32 || b==127", NIBBLE),
+        ("digits", "b.is_ascii_digit()", NIBBLE),
+    ):
+        arg = ",d:u8" if label == "delimiter" else ""
+        yield "countdown_" + label, key, rust(
+            f"(mut p:*const u8,mut n:usize{arg})->*const u8{{while n!=0{{"
+            f"let b=*p;if {expr}{{break}}p=p.add(1);n-=1;}}p}}")
+    yield "countdown_index", ASCII, rust(
+        "(mut p:*const u8,mut n:usize)->usize{let mut i=0;while n!=0{"
+        "if *p>=128{break}p=p.add(1);n-=1;i+=1;}i}")
+    yield "ptrdiff", ASCII, rust(
+        "(mut p:*const u8,e:*const u8,l:*mut usize)->*const u8{if p>=e{return p}"
+        "*l=e.offset_from_unsigned(p);while p!=e{if *p>=128{break}p=p.add(1);}p}")
+    yield "nested", ASCII, rust(
+        "(p:*const u8,n:usize,a:usize,b:usize,l:*mut usize)->*const u8{"
+        "if a>=n||b>=n-a{return p}let mut q=p.add(a).add(b);let e=p.add(n);"
+        "*l=e.offset_from_unsigned(q);while q!=e{if *q>=128{break}q=q.add(1);}q}")
+    yield "cursor_controls", NIBBLE, CURSOR.replace("==32", "<32")
+    yield "cursor_delimiters", NIBBLE, CURSOR.replace("*a.add(i)==32", "matches!(*a.add(i),13|10)")
+    yield "count", COUNT, rust(
+        "(mut p:*const u8,mut n:usize,d:u8)->usize{let mut c=0;while n!=0{"
+        "c+=(*p==d) as usize;p=p.add(1);n-=1;}c}")
+    yield "distance", HAM, rust(
+        "(mut p:*const u8,mut q:*const u8,mut n:usize,mut c:usize)->usize{"
+        "while n!=0{c+=(*p!=*q) as usize;p=p.add(1);q=q.add(1);n-=1;}c}")
+
+
+def verify_rewrite(raw, sites):
+    plan = dict(schema="pare.llvm.v2", input_sha256=hashlib.sha256(raw).hexdigest(), sites=sites)
+    binary = tv.CATALOG.parents[1] / "target/release/pare-llvm"
+    with tempfile.TemporaryDirectory() as tmp:
+        source, output = Path(tmp) / "input.ll", Path(tmp) / "out.ll"
+        source.write_bytes(raw)
+        subprocess.run([binary, "rewrite-ll", source, "--plan", "/dev/stdin", "--verify",
+                        "-o", output], input=json.dumps(plan).encode(), check=True)
+        with module(output.read_bytes()):
+            pass
+
+
+def rewrite_test(src, key):
+    def test(self):
+        raw = compile_ir(src)
+        with patch.object(egraph, "propose", wraps=egraph.propose) as propose:
+            sites, diag = tv.validate_candidates(raw, list(tv.byte_candidates(raw, [])), emit_plan=True)
+        self.assertEqual(len(sites), 1, diag)
+        self.assertTrue(propose.called)
+        site, = sites
+        self.assertEqual(site["cert"], key)
+        self.assertEqual(site["tv_proof"]["status"], "proved_unsat")
+        verify_rewrite(raw, sites)
+    return test
+
+
+for label, cert, source in canonical_traps():
+    setattr(CanonicalTests, "test_trap_" + label, trap_test(cert, source))
+for label, cert, source in canonical_sources():
+    setattr(CanonicalTests, "test_rewrite_" + label, rewrite_test(source, cert))
 
 
 if __name__ == "__main__":

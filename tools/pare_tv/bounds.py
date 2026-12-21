@@ -1,9 +1,9 @@
 """Witnesses for non-empty subranges at the redirected edge."""
-from functools import cache
 
 import z3 as z
 
-from .bv import Pointer, bv, compare, lift
+from . import egraph
+from .bv import BINARY, Pointer, bv, compare, lift, width
 from .llvm import Reject, require
 
 
@@ -33,105 +33,206 @@ def guards(fn, region):
 
 
 def available(tv, value):
-    return (value.bb not in tv.r.blocks and
-            (value.bb is None or value.bb == tv.r.pre or
-             tv.r.pre not in tv.fn.reachable(skip=value.bb)))
+    if tv.fn.values.get(value.ref) is not value:
+        return False
+    if value.bb is None:
+        return value in tv.fn.params or value.num is not None or value.null
+    if value.bb in tv.r.blocks:
+        return False
+    if value.bb not in tv.dominates:
+        tv.dominates[value.bb] = (value.bb == tv.r.pre or
+                                  tv.r.pre not in tv.fn.reachable(skip=value.bb))
+    return tv.dominates[value.bb]
 
 
-def difference(tv, start_ptr, end_ptr, first, last, *, ordered=False):
-    """Match dominating SSA expressions, then prove the guard independently.
-
-    first/last are offsets at a common root. For two explicit pointers
-    use their actual integer addresses, never an assumed common ordering.
-    """
-    @cache
-    def integer(x):
-        require(x.ty == "i64" and x.bb not in tv.r.blocks, "end_pointer")
-        if x.op in ("add", "sub"):
-            return lift(x, integer, tv.check)
-        if x.op == "xor" and x.args[1].num == 2**64-1:
-            return -integer(x.args[0]) - 1
-        if x.op == "ptrtoint":
-            return lift(x, tv.get, tv.check)
-        return tv.get(x)
-
-    safe = []
-    if last is None:
-        tv.explicit_end = True
-
-        def raw(p):
-            return z.BitVec(f"base{p.ref}", 64)
-        start, end = raw(start_ptr), raw(end_ptr)
-        ordered = True
-    else:
-        start, end = bv(0), integer(last)
-        for x in first:
-            nxt = start + integer(x)
-            safe.append(z.UGE(nxt, start))
-            start = nxt
-    delta = end - start
-    # Filter syntactically first. Dominance and the actual equality are
-    # checked even for expressions normalized by the simplifier.
-    for length in tv.fn.values.copy().values():
-        if (length.op not in ("add", "sub") or length.ty != "i64"
-                or not available(tv, length)):
-            continue
-        try:
-            equal = integer(length) == delta
-        except Reject:
-            continue
-        if z.is_true(z.simplify(equal, bv_sort_ac=True)):
+def byte_path(ptr, stop=None):
+    """Return the raw GEP chain in evaluation order, preserving provenance."""
+    chain = []
+    while ptr is not stop and ptr.op == "gep":
+        require(len(chain) < 24, "expression_depth")
+        if ptr.scale != 1 or ptr.args[-1].ty != "i64":
             break
-    else:
-        raise Reject("end_pointer")
-    tv.check(equal, "end_pointer")
-    facts = []
-    for cond, take in guards(tv.fn, tv.r):
-        if cond.op != "icmp" or cond.pred.startswith("s"):
-            continue
-        a, b = cond.args
-        if a.ty == "i64":
-            test = compare(cond.pred, integer(a), integer(b))
-        elif (a.ty == "ptr" and end_ptr and {a, b} == {start_ptr, end_ptr}
-              and (ordered or cond.pred in ("eq", "ne"))):
-            x, y = (start, end) if a is start_ptr else (end, start)
-            test = compare(cond.pred, x, y)
+        chain.append(ptr)
+        ptr = ptr.args[0]
+    return ptr, chain[::-1]
+
+
+class Entry:
+    """Independent BV replay before introducing ANY transition abstractions."""
+
+    def __init__(self, tv):
+        self.tv, self.env = tv, {}
+
+    def get(self, v, depth=0):
+        if v in self.env:
+            return self.env[v]
+        require(depth <= 32 and len(self.env) < 256, "expression_budget")
+        require(v.bb not in self.tv.r.blocks, "loop_variant_bound")
+        if v.num is not None:
+            return bv(v.num, width(v.ty))
+        require(v.local, "undef_or_poison")
+        if v.op == "xor" and v.ty == "i64" and v.args[1].num == 2**64-1:
+            result = -self.get(v.args[0], depth+1) - 1
+        elif v.op in BINARY or v.op in ("ptrtoint", "trunc", "sext", "zext", "icmp", "select", "gep"):
+            result = lift(v, lambda x: self.get(x, depth+1), self.tv.proof.check)
+        elif v.ty == "ptr":
+            result = Pointer(v, bv(0))
         else:
+            result = z.BitVec(f"entry{len(self.env)}", width(v.ty))
+        self.env[v] = result
+        return result
+
+    def facts(self, ordered_pair=None):
+        facts = []
+        for cond, take in guards(self.tv.fn, self.tv.r):
+            if cond.op in ("and", "or", "xor", "select") and cond.ty == "i1":
+                try:
+                    facts.append(self.get(cond) == int(take))
+                except Reject:
+                    pass
+                continue
+            if cond.op != "icmp" or cond.pred.startswith("s"):
+                continue
+            a, b = cond.args
+            if a.ty not in ("ptr", "i64") or any(not available(self.tv, v) for v in (a, b)):
+                continue
+            try:
+                x, y = self.get(a), self.get(b)
+                if a.ty == "ptr" and ordered_pair and {a, b} == ordered_pair:
+                    x, y = address(x), address(y)
+                test = compare(cond.pred, x, y)
+            except Reject:
+                continue
+            facts.append(test == take)
+        # On a join, an incoming condition is not individually mandatory.
+        # Use their disjunction only when it covers every predecessor.
+        fn, pre = self.tv.fn, self.tv.r.pre
+        parents = fn.pred[pre]
+        if 1 < len(parents) <= 4:
+            incoming = []
+            for parent in parents:
+                term = fn.blocks[parent][-1]
+                if term.op != "br" or len(set(fn.succ[parent])) != 2:
+                    break
+                cond = term.args[0]
+                if (cond.op != "icmp" or cond.pred.startswith("s") or
+                        not all(available(self.tv, v) for v in cond.args)):
+                    break
+                try:
+                    incoming.append(self.get(cond) == int(fn.succ[parent][0] == pre))
+                except Reject:
+                    break
+            else:
+                facts.append(z.Or(*incoming))
+        require(facts, "length_guard")
+        return z.And(*facts)
+
+    def offset(self, chain, safe):
+        total = bv(0)
+        for gep in chain:
+            nxt = total + self.get(gep.args[-1])
+            safe.append(z.UGE(nxt, total))
+            total = nxt
+        return total
+
+
+def address(ptr):
+    return z.BitVec(f"base{ptr.root.ref}", 64) + ptr.offset
+
+
+def candidates(tv, operands):
+    # Do not enumerate every local of a large function in the e-graph.
+    # Prefer direct operands, then nearby definitions using those operands.
+    seen, todo = {}, list(operands)
+    while todo and len(seen) < 24:
+        x = todo.pop(0)
+        if x in seen:
             continue
-        facts.append(test == take)
-    require(facts, "length_guard")
-    # Keep equality apart from the ordering proof. Normalizing the
-    # commutative sums avoids bit-blasting equivalent reassociations.
-    different = z.simplify(start != end, bv_sort_ac=True)
-    tv.check(z.Implies(z.And(*facts), different), "length_guard")
-    tv.check(z.Implies(z.And(*facts), z.And(z.ULE(start, end), *safe)), "adjusted_length")
+        seen[x] = None
+        if x.ty == "i64" and x.local and available(tv, x):
+            yield x
+        if x.op in ("gep", "ptrtoint", "select", "zext", "trunc", "sext", *BINARY):
+            todo.extend(x.args)
+    for v in reversed(tv.fn.blocks[tv.r.pre]):
+        if v not in seen and v.ty == "i64" and v.op in ("select", "zext", "trunc", *BINARY):
+            yield v
+    users = dict.fromkeys(v for x in seen for v, _ in tv.fn.users[x])
+    for v in list(users):
+        if v.op == "ptrtoint":
+            users.update((user, None) for user, _ in tv.fn.users[v])
+    for v in users:
+        if (v.bb != tv.r.pre and v not in seen and v.ty == "i64"
+                and v.op in ("select", "zext", "trunc", *BINARY) and available(tv, v)):
+            yield v
+
+
+def difference(tv, first, last):
+    pointer = first.ty == "ptr"
+    goal = ("Sub", ("Addr", last), ("Addr", first)) if pointer else ("Sub", last, first)
+    choices = []
+    for v in candidates(tv, [first, last]):
+        if v not in (first, last):
+            choices.append(v)
+        if len(choices) >= 16:
+            break
+    length = egraph.propose(goal, choices)
+    # Use original LLVM operands, never the extracted syntax, for all proofs.
+    entry = Entry(tv)
+    safe = []
+    if pointer:
+        base, left = byte_path(first)
+        root, right = byte_path(last)
+        if root is base:
+            b = entry.offset(right, safe)
+            # Each unsigned index must fit in the remaining range. By
+            # induction this proves both prefix no-wrap and start <= end,
+            # without bit-blasting an extra reassociation of the full sum.
+            a, room = bv(0), b
+            for gep in left:
+                offset = entry.get(gep.args[-1])
+                safe.append(z.ULE(offset, room))
+                a, room = a + offset, room - offset
+            tv.ordered_end = all(v.ordered for v in left + right)
+            facts = entry.facts()
+        else:
+            # A separately supplied absolute end is usable only with a
+            # proved unsigned address order. Never rebase a foreign GEP.
+            require(first.op != "gep" and last.op != "gep", "pointer_comparison")
+            require(all(user.op == "icmp" for user, _ in tv.fn.users[last]
+                        if user.bb in tv.r.blocks), "pointer_provenance")
+            tv.explicit_end = tv.ordered_end = True
+            a, b = address(entry.get(first)), address(entry.get(last))
+            safe.append(z.ULE(a, b))
+            facts = entry.facts({first, last})
+    else:
+        a, b = entry.get(first), entry.get(last)
+        safe.append(z.ULE(a, b))
+        facts = entry.facts()
+    delta = b - a
+    if length is None:
+        # LLVM also encodes -x as (~x)+1. Retain the affine matcher for
+        # expressions beyond the saturation budget. Replay either witness.
+        for candidate in choices:
+            try:
+                equality = entry.get(candidate) == delta
+            except Reject:
+                continue
+            if z.is_true(z.simplify(equality, bv_sort_ac=True)):
+                length = candidate
+                break
+    require(length is not None and length not in (first, last), "end_pointer")
+    tv.verify_witness(length, entry, delta, "end_pointer")
+    tv.proof.check(z.Implies(facts, z.simplify(a != b, bv_sort_ac=True)), "length_guard")
+    tv.proof.check(z.Implies(facts, z.And(*safe)), "adjusted_length")
     return length
 
 
 def pointer_range(tv, start, end):
     require(start.local and end.local and start is not end, "end_pointer")
-    ordered = False
-    if end.op == "gep" and end.scale == 1 and len(end.args) == 2:
-        root = start
-        offsets = []
-        ordered = end.ordered
-        while root is not end.args[0] and root.op == "gep":
-            require(root.scale == 1 and len(root.args) == 2 and len(offsets) < 8,
-                    "pointer_comparison")
-            ordered &= root.ordered
-            offsets.append(root.args[1])
-            root = root.args[0]
-        if root is end.args[0]:
-            length = difference(tv, start, end, reversed(offsets), end.args[1], ordered=ordered)
-        else:
-            length = difference(tv, start, end, None, None)
-            ordered = True
-    else:
-        length = difference(tv, start, end, None, None)
-        ordered = True
+    length = difference(tv, start, end)
     tv.suffix, tv.end = start, end
     tv.n = tv.env[length] = z.BitVec("suffix_length", 64)
-    tv.env[end] = Pointer(start, tv.n, ordered)
+    tv.env[end] = Pointer(start, tv.n, tv.ordered_end)
     return length
 
 
@@ -140,9 +241,7 @@ def index_range(tv, cursor, end):
     require(first.local and first is not end and first.ty == "i64", "cursor_start")
     tv.cursor, tv.origin, tv.absolute_end = cursor, first, end
     tv.suffix = True
-    length = difference(tv, None, None, [first], end)
-    # The transition is universal in the relative length. Preserve the
-    # endpoint identity without a BV subtraction inside every k-bound.
+    length = difference(tv, first, end)
     tv.n = z.BitVec("cursor_length", 64)
     if end.num is None:
         tv.env[end] = tv.get(first) + tv.n
@@ -156,11 +255,67 @@ def index_range(tv, cursor, end):
 
 
 def sub_pointer(tv, base):
-    for inst, index in tv.fn.users[base]:
-        if (index == 0 and inst.op == "gep" and len(inst.args) == 2
-                and inst.args[1] is tv.origin and inst.scale == 1 and available(tv, inst)):
-            ptr = lift(inst, tv.get, tv.check)
-            require(ptr.root is base, "cursor_pointer")
-            tv.check(ptr.offset == tv.get(tv.origin), "cursor_pointer")
-            return inst
-    raise Reject("cursor_pointer")
+    choices, todo = [], [base]
+    while todo and len(choices) < 12:
+        for inst, index in tv.fn.users[todo.pop(0)]:
+            if (index == 0 and inst.op == "gep" and available(tv, inst)
+                    and inst.scale == 1 and inst.args[-1].ty == "i64"):
+                choices.append(inst)
+                todo.append(inst)
+                if len(choices) == 12:
+                    break
+    ptr = egraph.propose(("Gep", base, tv.origin), choices)
+    require(ptr is not None and available(tv, ptr), "cursor_pointer")
+    root, chain = byte_path(ptr, base)
+    require(root is base, "cursor_pointer")
+    entry = Entry(tv)
+    safe = []
+    offset = entry.offset(chain, safe)
+    tv.proof.check(offset == entry.get(tv.origin), "cursor_pointer")
+    if len(chain) > 1:
+        tv.proof.check(z.Implies(entry.facts(), z.And(*safe)), "adjusted_length")
+    return ptr
+
+
+def remaining(tv, bound):
+    """Match the latch input. The complete recurrence and latch are replayed."""
+    if bound.num != 0 or tv.u != 1:
+        return None
+    test = tv.bound_test
+    for phi, update in tv.r.update.items():
+        if (phi.ty == "i64" and update in test.args and update.op in ("add", "sub")
+                and phi in update.args and tv.r.initial[phi].local):
+            return phi
+    return None
+
+
+def nonempty(tv):
+    """Prove a mandatory non-empty guard across intervening pure blocks."""
+    entry = Entry(tv)
+    n = entry.get(tv.length)
+    tests = []
+    for cond, take in guards(tv.fn, tv.r):
+        if (cond.op == "icmp" and not cond.pred.startswith("s") and
+                cond.args[0].ty in ("i64", "ptr") and available(tv, cond)):
+            tests.append((cond, take))
+    for positive, op in ((True, "Ne"), (False, "Eq")):
+        choices = [v for v, take in tests if take == positive][:8]
+        candidate = egraph.propose((op, tv.length, 0), choices)
+        if candidate is not None:
+            require((candidate, positive) in tests, "unrelated_guard")
+            tv.proof.check((entry.get(candidate) == int(positive)) == (n != 0), "length_guard")
+            break
+    else:
+        # Stronger unsigned comparisons may only be useful in combination.
+        tv.proof.check(z.Implies(entry.facts(), n != 0), "length_guard")
+    if tv.length.op == "add":
+        a, b = tv.length.args
+        safe = (z.UGE(entry.get(a), -bv(b.num)) if b.num is not None and b.num >= 1 << 63
+                else z.UGE(n, entry.get(a)))
+        tv.proof.check(z.Implies(entry.facts(), safe), "adjusted_length")
+    if tv.no_underflow:
+        # The transition uses independent, generalized lengths. Reconstruct
+        # every subtraction in the same entry environment as the guards.
+        safe = [z.UGE(entry.get(v.args[0]), entry.get(v.args[1]))
+                for v in tv.extent_terms if v.op == "sub"]
+        tv.proof.check(z.Implies(entry.facts(), z.And(*safe)), "adjusted_length")
