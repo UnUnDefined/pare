@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -453,6 +454,48 @@ def check_machine(k: MathKernel, spec: MathSpec) -> Iterator[machine.DualSmtResu
         raise ValueError(f"unsupported spec: {spec!r}")
 
 
+def _verify_decoded(symbol: str) -> str:
+    """Worker entry point. Return the code digest only after the whole proof."""
+    spec = spec_from_symbol(symbol)
+    if isinstance(spec, Crc32Spec):
+        # The default SMT preprocessing can time out expanding long XOR
+        # chains for a single symbolic byte. Eagerly bit-blast these QF_BV
+        # queries in Z3 without changing the formulas, lengths or timeout.
+        # The strategy is process-global, hence confined to this worker.
+        z.set_param("tactic.default_tactic", "(then bit-blast sat)")
+    kernel = synth(spec)
+    results = list(check_machine(kernel, spec))
+    if not results or any(
+        not r.verified or r.bitwuzla_status != "unsat" or r.z3_status != "unsat"
+        for r in results
+    ):
+        raise ValueError(f"machine verification failed: {results}")
+    return kernel.code_sha256
+
+
+def _isolated_check(k: MathKernel) -> bool:
+    # Keep the cache lock and publication in the parent. A native solver
+    # crash cannot publish an entry or leave a partial proof in the linker.
+    cmd = [
+        sys.executable, "-B", "-c",
+        "import sys; sys.path.insert(0,sys.argv[1]); "
+        "from pare_x86_math_synth.proof import _verify_decoded; "
+        "print(_verify_decoded(sys.argv[2]))",
+        str(Path(__file__).resolve().parents[1]), k.symbol,
+    ]
+    run = subprocess.run(cmd, capture_output=True)
+    retry = run.returncode == -signal.SIGSEGV
+    if retry:
+        print("warning: MathSynth verifier received SIGSEGV, retrying entire proof", file=sys.stderr)
+        run = subprocess.run(cmd, capture_output=True)
+    if run.returncode:
+        detail = run.stderr.decode(errors="replace").strip()
+        raise ValueError(f"MathSynth verifier exited {run.returncode}: {detail}")
+    if run.stdout.strip() != k.code_sha256.encode():
+        raise ValueError("MathSynth verifier returned a different kernel")
+    return retry
+
+
 def _cache_root() -> Path:
     root = Path(os.getenv("PARE_CACHE", "~/.cache/pare")).expanduser() / "math_synth"
     root.mkdir(parents=True, exist_ok=True)
@@ -494,6 +537,7 @@ def certify(spec: Union[MathSpec, str]) -> Dict[str, object]:
     )
     path = root / f"{k.code_sha256}-{verifier}.json"
     expected = json.dumps(info, sort_keys=True).encode()
+    retried = False
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         hit = path.exists()
@@ -502,16 +546,12 @@ def certify(spec: Union[MathSpec, str]) -> Dict[str, object]:
                 raise ValueError("invalid MathSynth proof cache")
         else:
             replay_antt(k, proof, root)
-            for result in check_machine(k, s):
-                if (
-                    not result.verified
-                    or result.bitwuzla_status != "unsat"
-                    or result.z3_status != "unsat"
-                ):
-                    raise ValueError(f"machine verification failed: {result}")
+            retried = _isolated_check(k)
             with tempfile.NamedTemporaryFile(dir=root, delete=False) as tmp:
                 tmp.write(expected)
             os.replace(tmp.name, path)
+    if retried:
+        info["worker_retry"] = "SIGSEGV"
     return dict(info, cache_hit=hit)
 
 
