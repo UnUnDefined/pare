@@ -12,7 +12,7 @@ For a rewrite of machine code `P` into `Q`, the generated module states and prov
 - all remaining architectural state (vector, mask, x87, segment, system and
   hidden registers, DF, the system flags, R16 to R31) agrees.
 
-Three proof strategies are tried, in this order:
+Four proof strategies are tried here, in this order:
 
 - `refl`: AnTT evaluates the model's semantics on symbolic state and the two
   results must be definitionally equal. This decides rewrites that only remove
@@ -28,9 +28,16 @@ Three proof strategies are tried, in this order:
   re-associate sums and constants modulo a power of two, such as folding an
   addition into an address computation.
 
-Identities over bitwise operations (`x & x = x`, `x ^ x = 0`, shifts, carries)
-are beyond all three. Such a rewrite is refused, not taken on the solvers' word
-alone.
+- `bits`: `simp` again, with nine laws of the bitwise operations on natural
+  numbers from the library that ships with the checker (`x & x = x` and the
+  like). This decides a `test` of a register against itself after the operation
+  that left it.
+
+What these leave (a conditional move, a shift, a window with a load in it) goes
+to `trees`, which states the same claim with the processor's choices as functions
+and proves it one instruction at a time, or states a bisimulation of the model's
+effect trees where the window touches memory. Rewrites that drop a memory access
+are `memory/`'s. What nothing decides is refused, not taken on the solvers' word.
 """
 
 from dataclasses import dataclass
@@ -167,6 +174,12 @@ def prover_id():
         blob += memory_prover_id()
     except (Unprovable, OSError):
         pass                # no model here: nothing can be certified or refused anyway
+    try:
+        from . import trees
+
+        blob += trees.prover_id()
+    except (Unprovable, OSError):
+        pass                # no generator of those proofs: the first four strategies stand alone
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
@@ -307,6 +320,34 @@ def theorem(job: Job, strategy="refl", title=""):
     return NL.join(lines) + NL
 
 
+CACHE_NOTE = "; {} from the cache ON TRUST, neither elaborated nor checked again (--no-cache checks everything)"
+
+
+def verdicts(output, library):
+    """{module: (admitted, rejected, holes)} from the checker's closing line for each module.
+
+    A module counts as whole only if that line gives the counts and at most a note on the
+    cache. Anything else it may say (an axiom the module declares, an implicit left open, a
+    file not read to its end) is counted as a rejection: a declaration behind it may be
+    missing or unproved. And a run in which anything rests on an axiom that was not accepted
+    has no verdict at all: the checker says so once, at the end, and keeps every count."""
+    if "AxiomNotAccepted" in output:
+        return {}
+    out = {}
+    line = r"^" + re.escape(library) + r"/(\w+)\.antt: (\d+) declaration\(s\) admitted(.*)$"
+    for m in re.finditer(line, output, re.M):
+        counts = re.match(r"(?:, (\d+) rejected)?(?:, (\d+) with holes)?", m[3])
+        rejected, holes = int(counts[1] or 0), int(counts[2] or 0)
+        note = m[3][counts.end():]
+        cached = re.fullmatch(r"; (\d+) from the cache ON TRUST.*", note)
+        unchanged = (note.startswith(" (unchanged ") and note.endswith(")")
+                     and not re.search(r"axiom|stopped|undetermined|hole", note))
+        if note and not unchanged and not (cached and note == CACHE_NOTE.format(cached[1])):
+            rejected += 1
+        out[m[1]] = (int(m[2]), rejected, holes)
+    return out
+
+
 def check_all(jobs, workdir: Path, strategies=STRATEGIES, timeout=900, alone=False):
     """Check a batch in one AnTT run, each job under every strategy.
 
@@ -353,15 +394,12 @@ def check_all(jobs, workdir: Path, strategies=STRATEGIES, timeout=900, alone=Fal
     (workdir / "check.log").write_text(output, encoding="utf8")
     # A module reads "N declaration(s) admitted, M rejected, K with holes", or, when its
     # checked artifact is still valid, "N declaration(s) admitted (unchanged ...".
-    verdicts = {}
-    pattern = (r"^" + LIBRARY + r"/(\w+)\.antt: (\d+) declaration\(s\) admitted"
-               r"(?:, (\d+) rejected, (\d+) with holes| \(unchanged)")
-    for m in re.finditer(pattern, output, re.M):
-        verdicts[m[1]] = (int(m[2]), int(m[3] or 0), int(m[4] or 0))
-    support = all(verdicts.get(m, (0, 1, 0))[1:] == (0, 0) for m in ("Prelude", "Lemmas"))
+    counted = verdicts(output, LIBRARY)
+    support = all(counted.get(m, (0, 1, 0))[1:] == (0, 0) and counted.get(m, (0,))[0] > 0
+                  for m in ("Prelude", "Lemmas"))
     accepted, refused = {}, {}
     for name, (key, strategy) in modules.items():
-        admitted, rejected, holes = verdicts.get(name, (0, 1, 0))
+        admitted, rejected, holes = counted.get(name, (0, 1, 0))
         mine = NL.join(line for line in output.splitlines() if line.startswith(f"{LIBRARY}/{name}.antt"))
         if support and admitted > 0 and rejected == 0 and holes == 0 and "axiom" not in mine:
             accepted.setdefault(key, strategy)      # strategies were written in order of preference
@@ -372,7 +410,7 @@ def check_all(jobs, workdir: Path, strategies=STRATEGIES, timeout=900, alone=Fal
         refused.setdefault(key, why if support else "prelude or lemmas rejected")
     # A theorem that exhausts the checker can take the whole run down, and then the modules
     # behind it have no verdict at all. Those are asked again, each by itself and briefly.
-    silent = {key for name, (key, _) in modules.items() if name not in verdicts}
+    silent = {key for name, (key, _) in modules.items() if name not in counted}
     if silent and not alone and len(jobs) > 1:
         for n, job in enumerate([j for j in jobs if j.key in silent and j.key not in accepted]):
             found, sha, why = check_all([job], workdir / f"alone-{n}", strategies, min(timeout, 120),
@@ -498,16 +536,12 @@ def check_memory(texts, workdir: Path, timeout=900):
     except subprocess.TimeoutExpired:
         output = ""
     (workdir / "check.log").write_text(output, encoding="utf8")
-    verdicts = {}
-    pattern = (r"^" + MEMORY_LIBRARY + r"/(\w+)\.antt: (\d+) declaration\(s\) admitted"
-               r"(?:, (\d+) rejected, (\d+) with holes| \(unchanged)")
-    for m in re.finditer(pattern, output, re.M):
-        verdicts[m[1]] = (int(m[2]), int(m[3] or 0), int(m[4] or 0))
-    sound = all(verdicts.get(m, (0, 1, 0))[1:] == (0, 0) and verdicts.get(m, (0,))[0] > 0
+    counted = verdicts(output, MEMORY_LIBRARY)
+    sound = all(counted.get(m, (0, 1, 0))[1:] == (0, 0) and counted.get(m, (0,))[0] > 0
                 for m in support)
     out = {}
     for name in texts:
-        admitted, rejected, holes = verdicts.get(name, (0, 1, 0))
+        admitted, rejected, holes = counted.get(name, (0, 1, 0))
         mine = NL.join(line for line in output.splitlines()
                        if line.startswith(f"{MEMORY_LIBRARY}/{name}.antt"))
         if sound and admitted > 0 and rejected == 0 and holes == 0 and "axiom" not in mine:
