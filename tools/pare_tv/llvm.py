@@ -57,7 +57,7 @@ def library():
     bind("GetEnumAttributeKindForName", U, S, ct.c_size_t)
     bind("GetEnumAttributeAtIndex", P, P, U, U)
     bind("GetFirstParam GetNextParam GetFirstBasicBlock GetNextBasicBlock "
-         "GetFirstInstruction GetNextInstruction BasicBlockAsValue TypeOf "
+         "GetFirstInstruction GetNextInstruction GetFirstDbgRecord BasicBlockAsValue TypeOf "
          "PrintTypeToString GetGEPSourceElementType GetCalledValue "
          "IsAConstantInt IsAConstantPointerNull IsAConstantAggregateZero "
          "PrintValueToString GlobalGetValueType IsAGlobalVariable IsAFunction GetInitializer", P, P)
@@ -111,6 +111,10 @@ class Value:
     def __init__(self, fn, ref, op="constant", local=None, bb=None):
         self.fn, self.ref, self.op, self.local, self.bb = fn, ref, op, local, bb
         self.noalias = False
+
+    @cached_property
+    def has_debug_records(self):
+        return bool(library().GetFirstDbgRecord(self.ref))
 
     @cached_property
     def ty(self):

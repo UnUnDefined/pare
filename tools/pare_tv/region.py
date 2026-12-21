@@ -10,14 +10,19 @@ from .llvm import require
 
 
 class Region:
-    def __init__(self, fn, head):
+    def __init__(self, fn, head, *, multi_entry=False):
         self.fn, self.head = fn, head
         require(head in fn.blocks and head in fn.reachable(), "missing_header")
         before = fn.reachable(skip=head)
         outside = [b for b in fn.pred[head] if b in before]
         back = [b for b in fn.pred[head] if b not in before]
-        require(len(outside) == len(back) == 1, "loop_entry")
-        self.pre, self.latch = outside[0], back[0]
+        require(len(back) == 1 and 1 <= len(outside) <= (4 if multi_entry else 1), "loop_entry")
+        # A plan redirects exactly one incoming edge. Other entries retain
+        # their original header PHIs, guards and scalar transitions.
+        self.pre = next((b for b in outside if len(fn.succ[b]) == 2
+                         and fn.blocks[b][-1].op == "br"), outside[0])
+        self.latch = back[0]
+        require(fn.succ[self.pre].count(head) == 1, "loop_entry")
         require(fn.blocks[self.pre][-1].op == "br", "preheader_branch")
         body, stack = {head}, back[:]
         while stack:
@@ -62,6 +67,17 @@ class Region:
         self.blocks = body | set(self.bridge.values())
         destinations = set(self.early.values())
         require(len(destinations) <= 1 and self.pre not in destinations, "exit_count")
+        if len(outside) > 1:
+            # Match the native region walk. A subsequent traversal must
+            # return through this same preheader, never a sibling entry.
+            pending = [self.normal, *destinations]
+            seen = {self.pre}
+            while pending:
+                b = pending.pop()
+                if b not in seen:
+                    require(b not in self.blocks, "exit_reentry")
+                    seen.add(b)
+                    pending.extend(fn.succ[b])
         self.hit = next(iter(destinations), None)
         self.split = self.hit is not None and self.hit != self.normal
         self.code = [v for b in self.order for v in fn.blocks[b]]
@@ -95,7 +111,8 @@ class Region:
         # Its whitelist was checked above, including every intervening call.
         if len(self.early) == len(self.bridge) == 1:
             src, dst = next(iter(self.bridge.items()))
-            if any(v.op == "gep" and any(user.bb == self.normal for user, _ in fn.users[v])
+            if any(v.op in ("gep", "add", "sub") and
+                   any(user.bb == self.normal for user, _ in fn.users[v])
                    for v in fn.blocks[dst]):
                 self.bridge.clear()
                 self.blocks.remove(dst)

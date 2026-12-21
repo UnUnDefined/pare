@@ -20,10 +20,10 @@ import z3
 
 if __package__:
     from .pare_tv.llvm import Function, Reject, module, require
-    from .pare_tv.prove import BYTE_CLASSES, CHECKED, DELIM, HAM, REDUCE, REV, SCAN, SEEDED, SUM, Validator
+    from .pare_tv.prove import BYTE_CLASSES, CHECKED, COUNT, DELIM, HAM, REDUCE, REV, SCAN, SEEDED, SUM, Validator
 else:
     from pare_tv.llvm import Function, Reject, module, require
-    from pare_tv.prove import BYTE_CLASSES, CHECKED, DELIM, HAM, REDUCE, REV, SCAN, SEEDED, SUM, Validator
+    from pare_tv.prove import BYTE_CLASSES, CHECKED, COUNT, DELIM, HAM, REDUCE, REV, SCAN, SEEDED, SUM, Validator
 
 
 CATALOG = Path(__file__).resolve().parents[1] / "certs/pare_certs.tsv"
@@ -44,6 +44,8 @@ def expected_abi(site):
     byte = "*const u8"
     if key in BYTE_CLASSES:
         return [byte, "usize", byte], "usize"
+    if key == COUNT:
+        return [byte, "usize", "u8"], "usize"
     if key == HAM:
         return [byte, byte, "usize"], "usize"
     if key == REV:
@@ -66,10 +68,10 @@ def expected_abi(site):
     return [byte, "usize"] + ["u8"] * count, "usize"
 
 
-def validate_candidates(raw, findings, cert_keys=None, *, timeout_ms=500):
+def validate_candidates(raw, findings, cert_keys=None, *, timeout_ms=500, emit_plan=False):
     """Only the symbol, block and suggested model cross the scanner boundary."""
     try:
-        return _validate(raw, findings, cert_keys, timeout_ms)
+        return _validate(raw, findings, cert_keys, timeout_ms, emit_plan)
     except Reject as exc:
         # LLVM parse/verification and catalog errors invalidate every site.
         reason = str(exc)
@@ -77,7 +79,7 @@ def validate_candidates(raw, findings, cert_keys=None, *, timeout_ms=500):
                         reasons={reason: len(findings)}, rejections=[dict(reason=reason)])
 
 
-def _validate(raw, findings, cert_keys, timeout_ms):
+def _validate(raw, findings, cert_keys, timeout_ms, emit_plan):
     table = signatures()
     allowed = set(table if cert_keys is None else cert_keys)
     groups = defaultdict(list)
@@ -109,7 +111,8 @@ def _validate(raw, findings, cert_keys, timeout_ms):
                 covered = set()
                 for head, cert in candidates:
                     try:
-                        validator = Validator(fn, head, cert, timeout_ms)
+                        model = BYTE_CLASSES[0] if cert.startswith(DELIM) and cert not in table else cert
+                        validator = Validator(fn, head, model, timeout_ms, catalog=table)
                         r = validator.r
                         require(not covered.intersection(r.blocks), "overlapping_region")
                         try:
@@ -119,7 +122,7 @@ def _validate(raw, findings, cert_keys, timeout_ms):
                             # the IR. Start over and derive the kernel from P.
                             if (cert not in BYTE_CLASSES and cert.startswith("bytes:find_first_")
                                     and str(exc) in ("delimiter_count", "search_predicate")):
-                                validator = Validator(fn, head, BYTE_CLASSES[0], timeout_ms)
+                                validator = Validator(fn, head, BYTE_CLASSES[0], timeout_ms, catalog=table)
                             elif cert == SUM and str(exc) in ("carry_seed", "unexpected_escape"):
                                 validator = Validator(fn, head, SEEDED, timeout_ms)
                             else:
@@ -132,6 +135,10 @@ def _validate(raw, findings, cert_keys, timeout_ms):
                         require(key in table, "missing_certificate")
                         require(key in allowed, "certificate_filter")
                         require(table[key] == expected_abi(site), "certificate_abi")
+                        # Model validation also covers legacy narrow sums.
+                        # Discovery only emits a 64-bit SSA post-add.
+                        if emit_plan and "post_add" in site:
+                            require(table[key][1] in ("usize", "u64", "i64"), "post_add_width")
                         covered.update(r.blocks)
                         sites.append(site)
                     except Reject as exc:
@@ -150,9 +157,14 @@ def byte_candidates(raw, findings):
     This cheap textual prefilter supplies untrusted hints only. All CFG,
     dataflow, effects and operands are re-derived from verified LLVM values.
     """
-    seen = {(h.get("symbol"), h.get("header_bb") or h.get("block"))
-            for h in findings if isinstance(h, dict) and isinstance(h.get("symbol"), str)
-            and isinstance(h.get("header_bb") or h.get("block"), str)}
+    seen = defaultdict(set)
+    for hint in findings:
+        if not isinstance(hint, dict):
+            continue
+        symbol, head = hint.get("symbol"), hint.get("header_bb") or hint.get("block")
+        key = hint.get("recommended_cert")
+        if all(isinstance(x, str) for x in (symbol, head, key)):
+            seen[symbol, head].add(key)
     definitions = rb"^define [^\n@]*@([-\w$.]+)\([^\n]*\{\n(.*?)^\}"
     labels = rb"^([-\w$.]+):[^\n]*\n((?:[ \t]+[^\n]*\n)+)"
     for definition in re.finditer(definitions, raw, re.M | re.S):
@@ -165,11 +177,21 @@ def byte_candidates(raw, findings):
                     or not re.search(rb" = phi (?:i64|ptr) ", code)
                     or not (b"br i1 " in code or b"switch i8 " in code)):
                 continue
-            parents = re.findall(rb", %([-\w$.]+) \]", code.split(b" = load i8,")[0])
-            if not any(p != head and b"br i1 " in blocks.get(p, b"") and
-                       b"label %" + head in blocks[p] for p in parents):
-                continue
             symbol, header = definition[1].decode(), head.decode()
+            parents = re.findall(rb", %([-\w$.]+) \]", code.split(b" = load i8,")[0])
+            if (head in parents and b" = phi i64 " in code and b" = zext i1 " in code
+                    and re.search(rb"icmp (?:eq|ne) i8 ", code)):
+                count = code.count(b" = load i8,")
+                key = COUNT if count == 1 else HAM
+                if count in (1, 2) and key not in seen[symbol, header]:
+                    yield dict(symbol=symbol, header_bb=header, recommended_cert=key)
+                continue
+            if head in parents:
+                if not re.search(rb" = (?:and|or|select) i1 ", code):
+                    continue
+            elif not any(b"br i1 " in blocks.get(p, b"") and
+                         b"label %" + head in blocks[p] for p in parents):
+                continue
             if (symbol, header) not in seen:
                 yield dict(symbol=symbol, header_bb=header, recommended_cert=BYTE_CLASSES[0])
 
@@ -183,9 +205,10 @@ def _discover(raw, ir_path, pare_ir_bin, cert_keys, timeout_ms):
         return [], dict(proved_unsat=0, rejected=0, reasons={},
                         scanner_error=type(exc).__name__)
     hints = report["findings"]
-    if cert_keys is None or any(key.startswith("bytes:find_first_") for key in cert_keys):
+    if cert_keys is None or any(key.startswith("bytes:find_first_") or key in (COUNT, HAM)
+                                for key in cert_keys):
         hints = hints + list(byte_candidates(raw, hints))
-    return validate_candidates(raw, hints, cert_keys, timeout_ms=timeout_ms)
+    return validate_candidates(raw, hints, cert_keys, timeout_ms=timeout_ms, emit_plan=True)
 
 
 def discover_tv(ir_path, pare_ir_bin, cert_keys=None) -> tuple[list[dict], dict]:
