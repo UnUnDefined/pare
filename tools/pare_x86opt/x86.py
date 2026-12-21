@@ -11,7 +11,7 @@ from pathlib import Path
 
 import iced_x86 as ic
 
-from . import antt, uica, x86sem as sem
+from . import antt, memo, uica, x86mem, x86native, x86sem as sem
 from .isa import Certificate, FormalISA, Info, Unprovable
 
 _tools = str(Path(__file__).resolve().parents[1])
@@ -93,8 +93,42 @@ def location(register):
     return sem.REG_NAME[ic.RegisterExt.full_register(register)].lower()
 
 
-@lru_cache(maxsize=65536)
+def semantics_id():
+    """What every fact and verdict computed here depends on besides its question: this
+    backend's sources, the solver front end, and the libraries under them."""
+    global _SEMANTICS
+    if _SEMANTICS is None:
+        here = Path(__file__).resolve().parent
+        import bitwuzla
+        import z3
+        _SEMANTICS = memo.digest(
+            here / "x86.py", here / "x86sem.py", here / "x86mem.py", here / "x86native.py",
+            here / "isa.py", here.parent / "pare_tv/solver.py", here.parent / "pare_tv/llvm.py",
+            getattr(ic, "__version__", "iced"), z3.get_version_string(),
+            getattr(bitwuzla, "__version__", "bitwuzla"))
+    return _SEMANTICS
+
+
+_SEMANTICS = None
+_INFO = None
+
+
+@lru_cache(maxsize=None)
 def _info(raw: bytes) -> Info:
+    """Facts about one instruction's bytes. They are a function of the bytes and of this
+    backend's sources, so they are kept across builds under that salt."""
+    global _INFO
+    if _INFO is None:
+        _INFO = memo.table("info", semantics_id())
+    table = _INFO
+    found = table.get(raw)
+    if found is None:
+        found = _facts(raw)
+        table.put(raw, found)
+    return found
+
+
+def _facts(raw: bytes) -> Info:
     ins = decode_one(raw).ins
     facts = FACTORY.info(ins)
     uses, defs, kills = set(), set(), set()
@@ -133,11 +167,16 @@ def _info(raw: bytes) -> Info:
     memory = bool(facts.used_memory()) or any(
         ins.op_kind(i) == ic.OpKind.MEMORY for i in range(ins.op_count)
     ) and ins.mnemonic not in (ic.Mnemonic.LEA, ic.Mnemonic.NOP)
-    is_modelled = not barrier and not direct and sem.modelled(ins)
     # A kill must hold on every execution. Where there are semantics, they decide; elsewhere
     # the decoder's word is taken except for the one family known to write conditionally.
+    certain = None
+    if not barrier and not direct:
+        try:
+            certain = sem.overwritten(ins, among=kills)
+        except sem.Unmodelled:
+            pass
+    is_modelled = certain is not None
     if is_modelled:
-        certain = sem.overwritten(ins)
         kills = {k for k in kills if k in certain or k not in sem.GPRS and k not in STATUS}
     elif ins.mnemonic in COUNTED:
         kills -= STATUS
@@ -147,7 +186,21 @@ def _info(raw: bytes) -> Info:
     pure = (is_modelled and not memory and not touches_sp and not ins.is_stack_instruction
             and not ins.is_ip_rel_memory_operand and ins.mnemonic != ic.Mnemonic.NOP)
     features = frozenset(CPUID[f] for f in ins.cpuid_features())
+    accesses = tuple((a.cell, a.read, a.write) for a in x86mem.accesses(raw))
+    # With memory in the picture a store has semantics too: the bytes it leaves there.
+    with_memory = is_modelled
+    if not is_modelled and not barrier and not direct and any(w for _, _, w in accesses):
+        with_memory = sem.modelled(ins, memory=True)
+    move = x86mem.plain_move(ins)
+    transfer = ()
+    if move and move[1] in sem.REG and sem.REG[move[1]][1] == 0 and len(accesses) == 1:
+        full, _, width = sem.REG[move[1]]
+        # Loading the cell into the register it was stored from changes nothing only if the
+        # store took the whole register: a 32-bit load clears the upper half.
+        transfer = (move[0], full, width // 8, move[0] == "load" or width == 64)
     return Info(
+        accesses=accesses, transfer=transfer, sp_delta=x86mem.sp_delta(ins, defs),
+        takes_frame=x86mem.takes_frame_address(ins, uses, defs), modelled_memory=with_memory,
         text=FORMATTER.format(ins), size=ins.len, uses=frozenset(uses), defs=frozenset(defs),
         kills=frozenset(kills), barrier=barrier, branch=direct,
         boundary=flow in (FLOW.CALL, FLOW.INDIRECT_CALL, FLOW.RETURN) and ins.mnemonic not in SYSTEM,
@@ -155,6 +208,10 @@ def _info(raw: bytes) -> Info:
         modelled=is_modelled, features=features,
         padding=ins.mnemonic == ic.Mnemonic.NOP or (ins.mnemonic == ic.Mnemonic.XCHG and ins.len == 2
                                                     and raw == b"\x66\x90"),
+        terminal=flow in (FLOW.UNCONDITIONAL_BRANCH, FLOW.INDIRECT_BRANCH, FLOW.RETURN)
+        or ins.mnemonic == ic.Mnemonic.UD2,
+        reach=(-128, 127) if direct and ins.len == 2 else (),
+        indirect=flow == FLOW.INDIRECT_BRANCH,
     )
 
 
@@ -362,14 +419,58 @@ class X86_64(FormalISA):
         return llvm_features(insn)
 
     # --- the three verdicts ---------------------------------------------------
-    def difference(self, before, after, live_out):
+    def difference(self, before, after, live_out, memory=False, assume=()):
         try:
+            if memory:
+                return sem.memory_difference([i.ins for i in before], [i.ins for i in after],
+                                             live_out, assume)
             return sem.difference([i.ins for i in before], [i.ins for i in after], live_out)
         except sem.Unmodelled as exc:
             raise Unprovable(f"unmodelled: {exc}") from exc
 
-    def prove(self, before, after, live_out, timeout_ms=4000):
-        formula = self.difference(before, after, live_out)
+    def reload(self, insn, holder):
+        """A register copy that leaves what the plain load `insn` leaves, given that the bytes
+        it loads are the low bytes of `holder`. An unverified suggestion."""
+        move = self.info(insn).transfer
+        if not move or move[0] != "load" or move[2] not in (4, 8) or holder == "rsp":
+            return None
+        bits = move[2] * 8
+        code = ic.Code.MOV_R64_RM64 if bits == 64 else ic.Code.MOV_R32_RM32
+        try:
+            return encode(ic.Instruction.create_reg_reg(code, SUBREG[move[1], 0, bits],
+                                                        SUBREG[holder, 0, bits]))
+        except ValueError:
+            return None
+
+    def operand(self, insn, holder):
+        """The instruction reading `holder` where it read its memory operand. An unverified
+        suggestion."""
+        ins = insn.ins
+        places = [i for i in range(ins.op_count) if ins.op_kind(i) == ic.OpKind.MEMORY]
+        bits = ic.MemorySizeExt.size(ins.memory_size) * 8
+        if (len(places) != 1 or ins.mnemonic == ic.Mnemonic.LEA or (holder, 0, bits) not in SUBREG
+                or holder == "rsp"):
+            return None
+        out = ins.copy()
+        setattr(out, f"op{places[0]}_kind", ic.OpKind.REGISTER)
+        setattr(out, f"op{places[0]}_register", SUBREG[holder, 0, bits])
+        try:
+            return encode(out)
+        except (ValueError, TypeError):
+            return None
+
+    def semantics_id(self):
+        return semantics_id()
+
+    def differ(self, before, after, live_out):
+        """Run both on this processor from a few states. Only a difference is an answer."""
+        seed = memo.digest(b"".join(i.raw for i in before), b"".join(i.raw for i in after))
+        return x86native.differ(before, after, [self.info(i) for i in before + after],
+                                frozenset(live_out) & self.tracked(),
+                                seed=int.from_bytes(seed[:4], "little"))
+
+    def prove(self, before, after, live_out, timeout_ms=4000, memory=False, assume=()):
+        formula = self.difference(before, after, live_out, memory, assume)
         if formula is None:
             raise Unprovable("memory_accesses_differ")
         try:
@@ -392,20 +493,48 @@ class X86_64(FormalISA):
                         tuple(self.model_features(before + after)),
                         tuple(self.undefined_results(i) + extra for i in before + after))
 
-    def cert_key(self, before, after, live_out):
+    def cert_key(self, before, after, live_out, facts=None):
+        if facts:
+            return antt.memory_key(self.job(before, after, live_out), facts)
         return self.job(before, after, live_out).key
 
     def certify_many(self, requests, workdir):
         """A whole batch of (before, after, live_out) in one checker run, every strategy
         side by side. Returns a Certificate or an Unprovable for each, in order."""
         out = [None] * len(requests)
-        pending = list(range(len(requests)))
-        for extra in (0, 1):
+        pending = [i for i, request in enumerate(requests) if len(request) < 4 or not request[3]]
+        memory = [i for i in range(len(requests)) if i not in pending]
+        if memory:
+            jobs = [(self.job(*requests[i][:3]), requests[i][3],
+                     ([self.shape(x) for x in requests[i][0]], [self.shape(x) for x in requests[i][1]]))
+                    for i in memory]
+            for i, result in zip(memory, antt.certify_memory(jobs, Path(workdir) / "memory")):
+                out[i] = result
+        requests = [request[:3] for request in requests]
+        # A register certificate says the code asks nothing of the rest of the machine. With a
+        # load in it that is false whatever else holds, so the checker is not asked.
+        # And the model's tree for a conditional move branches on a flag it is not told, which
+        # none of the strategies follows: evaluating it only exhausts the checker.
+        for i in list(pending):
+            both = requests[i][0] + requests[i][1]
+            if any(self.info(x).memory for x in both):
+                out[i] = Unprovable("antt: a memory access in a register certificate")
+                pending.remove(i)
+            elif any(x.ins.condition_code != ic.ConditionCode.NONE
+                     and sem.MNEMONIC.get(x.ins.mnemonic, "").startswith("CMOV") for x in both):
+                out[i] = Unprovable("antt: a conditional move, whose tree branches on a flag")
+                pending.remove(i)
+        # Nearly every certificate is found by evaluation or by linear arithmetic. The two
+        # strategies that rewrite are asked only for what those leave, and so is a second
+        # count of processor-defined choices.
+        for extra, strategies in ((0, ("refl", "omega")), (0, ("simp", "bits")),
+                                  (1, ("refl", "omega")), (1, ("simp", "bits"))):
             if not pending:
                 break
             jobs = {i: self.job(*requests[i], extra=extra) for i in pending}
             start = time.perf_counter()
-            verdicts = antt.check_all(list(jobs.values()), Path(workdir) / f"batch-{extra}")
+            verdicts = antt.check_all(list(jobs.values()),
+                                      Path(workdir) / f"batch-{extra}-{strategies[0]}", strategies)
             seconds = (time.perf_counter() - start) / max(1, len(jobs))
             still = []
             for i, job in jobs.items():
@@ -419,13 +548,40 @@ class X86_64(FormalISA):
             pending = still
         return out
 
+    def shape(self, insn):
+        """How a memory certificate may describe the instruction: a plain `mov` between a slot
+        and a register or an immediate, or an instruction that touches no memory. None for
+        anything else. A wrong description cannot certify: the theorem is about the bytes, as
+        the model decodes them."""
+        ins, info = insn.ins, self.info(insn)
+        if not info.accesses:
+            return {"kind": "reg"} if info.modelled and not info.memory else None
+        cell = info.accesses[0][0]
+        if (len(info.accesses) != 1 or cell is None or cell.base == "rip"
+                or ins.mnemonic != ic.Mnemonic.MOV or ins.segment_prefix != ic.Register.NONE
+                or ins.memory_segment not in (ic.Register.SS, ic.Register.DS)):
+            return None
+        out = {"bits": cell.size * 8, "base": cell.base, "disp": cell.disp,
+               "index": (cell.index, cell.scale) if cell.index else (),
+               "seg": "ss" if ins.memory_segment == ic.Register.SS else "ds"}
+        if info.transfer:
+            kind, register, size, _ = info.transfer
+            if size != cell.size or (kind == "load" and size not in (4, 8)):
+                return None
+            return dict(out, kind=kind, reg=register)
+        if ins.op0_kind == ic.OpKind.MEMORY and ins.op1_kind in sem.IMMEDIATES:
+            return dict(out, kind="storeimm", imm=ins.immediate(1) & ((1 << (cell.size * 8)) - 1))
+        return None
+
     def prover_id(self):
         return antt.prover_id()
 
     def model_features(self, insns):
+        """What the formal model's decoder must be told the processor has. CMOV is part of
+        every x86-64 processor and of none of the model's baseline dialect."""
         names = set()
         for insn in insns:
-            names |= {n for n in self.info(insn).features if n not in BASELINE}
+            names |= {n for n in self.info(insn).features if n not in BASELINE or n == "CMOV"}
         return sorted(names)
 
     def undefined_results(self, insn):

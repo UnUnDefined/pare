@@ -431,6 +431,30 @@ def cmd_wall(args, result):
             print(f"{name:16s} {workload:26s} {row}", flush=True)
 
 
+def cmd_census(args, result):
+    """Dynamic weight of memory-aware rewrite classes in the native arm (needs `ir` first)."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    from pare_x86opt.census import MODELS, census
+
+    for name in args.crates:
+        variant = VG if (arm_dir(name, "native", VG) / "callgrind").is_dir() else ""
+        for workload in SPECS[name]["workloads"]:
+            profile = arm_dir(name, "native", variant) / "callgrind" / f"{workload}.out"
+            row = census(binary(name, "native", variant), profile)
+            result.setdefault(name, {})[workload] = row
+            total = row["total_ir"]
+            print(f"{name}/{workload}: total={total} in_binary={row['binary_ir']} "
+                  + " ".join(f"{k}={100 * v / total:.2f}%" for k, v in sorted(row["context"].items())),
+                  flush=True)
+            for model in MODELS:
+                groups = {}
+                for key, value in row["classes"][model].items():
+                    short = ".".join(key.split(".")[:2])
+                    groups[short] = groups.get(short, 0) + value
+                print(f"   {model}: " + " ".join(f"{k}={100 * v / total:.3f}%"
+                                               for k, v in sorted(groups.items())), flush=True)
+
+
 def cmd_status(args, result):
     dirty = False
     for name in args.crates:
@@ -446,7 +470,7 @@ def cmd_status(args, result):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("build", "ir", "wall", "status"))
+    parser.add_argument("command", choices=("build", "ir", "wall", "status", "census"))
     parser.add_argument("--crates", default=",".join(SPECS))
     parser.add_argument("--arms", default="native")
     parser.add_argument("--out")
@@ -470,7 +494,8 @@ def main():
     WITH_BIN = args.with_bench_crate
     result = {}
     try:
-        dict(build=cmd_build, ir=cmd_ir, wall=cmd_wall, status=cmd_status)[args.command](args, result)
+        dict(build=cmd_build, ir=cmd_ir, wall=cmd_wall, status=cmd_status,
+             census=cmd_census)[args.command](args, result)
     finally:
         if args.out:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)

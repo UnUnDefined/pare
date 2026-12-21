@@ -14,14 +14,19 @@ import re
 import subprocess
 import time
 
+from . import memo
 from .asmfile import module_asm
 from .elfobj import Obj, differing_sections
 from .engine import MOVES, Optimizer
 from .isa import backend_for_triple
-from .store import Store
+from .store import shared
 
 DEFINE = re.compile(r'^define\b[^@\n]*@("(?:[^"\\]|\\.)*"|[-\w.$]+)\(', re.M)
 GROUP = re.compile(r"^attributes #(\d+) = \{(.*)\}$", re.M)
+# Keywords of LLVM IR, as words of their own: `load volatile`, `store atomic`, `atomicrmw`,
+# `cmpxchg`, `fence`, `call ... asm "..."`. A name that merely contains one is not one.
+SPECIAL = re.compile(r'(?<![\w.$@%"-])(?:volatile|atomic|atomicrmw|cmpxchg|fence|asm)(?![\w.$"-])')
+NL = chr(10)
 # rustc's name for a feature -> LLVM's, where they differ
 RUST_TO_LLVM = {"bmi1": "bmi"}
 
@@ -62,6 +67,19 @@ def resolved(rustc, cpu, features):
     return frozenset(RUST_TO_LLVM.get(n, n) for n in names)
 
 
+def ordinary_memory(ir_text):
+    """Function symbol -> whether every access in its IR is a plain read or write of ordinary
+    memory. A volatile or atomic access, a fence or inline assembly makes it False: such a
+    function's loads and stores mean more than their values, and machine code does not say
+    which ones. A symbol that is not listed is not known to be ordinary."""
+    out = {}
+    for found in DEFINE.finditer(ir_text):
+        end = ir_text.find(NL + "}", found.start())
+        body = ir_text[found.start():end if end >= 0 else len(ir_text)]
+        out[found[1].strip('"')] = not SPECIAL.search(body)
+    return out
+
+
 def assembler_target(groups):
     """One cpu and feature list that can assemble every function of the unit."""
     cpus = Counter(cpu for cpu, _ in groups.values() if cpu)
@@ -82,6 +100,13 @@ def optimize_unit(*, ir: Path, baseline: bytes, out: Path, llvm, rustc, opt=None
     stats = record.setdefault("x86opt", {})
     try:
         text = ir.read_text()
+        keep = os.getenv("PARE_X86OPT_KEEP")
+        if keep:
+            # For replaying a unit outside a build (pare_x86opt_cli.py): its IR, by content.
+            kept = Path(keep) / f"{memo.digest(text).hex()}-O{opt if opt is not None else 3}.ll"
+            if not kept.exists():
+                kept.parent.mkdir(parents=True, exist_ok=True)
+                kept.write_text(text)
         triple = re.search(r'^target triple = "([^"]+)"', text, re.M)
         isa = backend_for_triple(triple[1] if triple else "")
         groups = attributes(text)
@@ -93,7 +118,13 @@ def optimize_unit(*, ir: Path, baseline: bytes, out: Path, llvm, rustc, opt=None
             wrapped = out.with_suffix(".x86opt.ll")
             wrapped.write_text(module_asm(source, triple[1]))
             obj = out.with_suffix(".x86opt.o")
-            llvm("compile", wrapped, "-o", obj, "--cpu", cpu, "--features", features, *level)
+            try:
+                llvm("compile", wrapped, "-o", obj, "--cpu", cpu, "--features", features, *level)
+            except subprocess.CalledProcessError as failure:
+                detail = failure.stderr or b""
+                detail = detail.decode(errors="replace") if isinstance(detail, bytes) else str(detail)
+                first = (detail.strip().splitlines() or ["failed"])[0][:200]
+                raise ValueError("assembler: " + first) from failure
             return obj.read_bytes()
 
         # A unit that cannot be printed as assembly and assembled back, untouched, is not a
@@ -103,8 +134,8 @@ def optimize_unit(*, ir: Path, baseline: bytes, out: Path, llvm, rustc, opt=None
             llvm("asm", ir, "-o", asm_path, *level)
             asm_text = asm_path.read_text()
             start = assemble(asm_text)
-        except (subprocess.CalledProcessError, OSError) as failure:
-            detail = getattr(failure, "stderr", b"") or b""
+        except (subprocess.CalledProcessError, OSError, ValueError) as failure:
+            detail = getattr(failure, "stderr", b"") or str(failure).encode()
             detail = detail.decode(errors="replace") if isinstance(detail, bytes) else str(detail)
             stats["declined"] = "assembly_unavailable"
             stats["reason"] = (detail.strip().splitlines() or [type(failure).__name__])[0][:200]
@@ -120,7 +151,8 @@ def optimize_unit(*, ir: Path, baseline: bytes, out: Path, llvm, rustc, opt=None
             pair = groups.get(symbol)
             return resolved(rustc, *pair) if pair else frozenset()
 
-        store = Store()
+        store = shared()
+        ordinary = ordinary_memory(text)
         moves = tuple(m for m in os.getenv("PARE_X86OPT_MOVES", ",".join(MOVES)).split(",") if m)
         optimizer = Optimizer(
             isa, store,
@@ -128,9 +160,12 @@ def optimize_unit(*, ir: Path, baseline: bytes, out: Path, llvm, rustc, opt=None
             use_cost=os.getenv("PARE_X86OPT_COST", "uica") != "off",
             moves=moves, workdir=out.with_suffix(".x86opt.proofs"),
             rounds=int(os.getenv("PARE_X86OPT_ROUNDS", "2")),
+            verdicts=os.getenv("PARE_X86OPT_SMT_CACHE", "all"),
+            ordinary=lambda symbol: ordinary.get(symbol, False),
         )
         result = optimizer.run(asm_text, start, assemble, features_for)
         store.save()
+        memo.save_all()
         stats.update(optimizer.report())
         if result is None:
             return False

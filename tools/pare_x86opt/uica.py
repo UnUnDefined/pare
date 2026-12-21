@@ -8,7 +8,22 @@ import subprocess
 import sys
 import tempfile
 
+from . import memo
+
 ROOT = Path(__file__).resolve().parents[2]
+_SALT = None
+
+
+def salt():
+    """The predictions depend on the tool. Its main file and its size stand for it."""
+    global _SALT
+    if _SALT is None:
+        try:
+            stat = tool().stat()
+            _SALT = memo.digest("uica.v1", str(tool().resolve()), tool(), str(stat.st_size))
+        except OSError:
+            _SALT = b""
+    return _SALT
 
 
 def tool():
@@ -19,11 +34,25 @@ def available():
     return tool().is_file()
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=None)
 def predict(code: bytes, arch: str = "RKL") -> float:
-    """Steady-state cycles for one pass over `code`, treated as a loop body."""
+    """Steady-state cycles for one pass over `code`, treated as a loop body. The model is a
+    pure function of the bytes and the microarchitecture, so its answers are kept."""
     if not code:
         return 0.0
+    kept = memo.table("uica", salt()) if salt() else None
+    key = arch.encode() + b":" + code
+    if kept is not None:
+        found = kept.get(key)
+        if found is not None:
+            return found
+    cycles = _predict(code, arch)
+    if kept is not None:
+        kept.put(key, cycles)
+    return cycles
+
+
+def _predict(code: bytes, arch: str) -> float:
     with tempfile.TemporaryDirectory() as tmp:
         raw = Path(tmp) / "body.bin"
         raw.write_bytes(code)
