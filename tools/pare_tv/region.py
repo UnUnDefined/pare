@@ -3,7 +3,9 @@ import hashlib
 import json
 import re
 
-from .bv import INTRINSIC, PURE
+import z3 as z
+
+from .bv import INTRINSIC, PURE, VECTORS, VECTOR_CALL
 from .llvm import require
 
 
@@ -24,28 +26,36 @@ class Region:
                 require(b not in before and len(body) < 64, "multiple_entry")
                 body.add(b)
                 stack.extend(fn.pred[b])
-        # Each iteration is a spine with optional early exits. Reject inner
-        # cycles and diamonds rather than silently skipping their effects.
-        self.order, self.early = [], {}
-        b = head
-        while True:
-            require(b not in self.order and fn.blocks[b][-1].op == "br", "loop_cfg")
-            self.order.append(b)
-            successors = fn.succ[b]
-            cont = [t for t in successors if t in body]
-            require(len(cont) == 1, "loop_cfg")
-            exits = [t for t in successors if t not in body]
-            if b == self.latch:
-                require(cont == [head] and len(exits) == 1, "latch_branch")
-                self.normal = exits[0]
-                break
-            if exits:
-                self.early[b] = exits[0]
-            b = cont[0]
-        require(body == set(self.order) and self.normal != self.pre, "loop_cfg")
+        # Delete the unique backedge. Every body block must now appear in
+        # topological order, with no second entry or inner cycle.
+        self.order, self.early, self.dag = [], {}, False
+        pending = set(body)
+        while pending:
+            ready = [b for b in pending if b == head or not pending.intersection(fn.pred[b])]
+            require(ready, "loop_cfg")
+            for b in sorted(ready):
+                term = fn.blocks[b][-1]
+                require(term.op in ("br", "switch"), "loop_cfg")
+                if term.op == "switch":
+                    require(term.args[0].ty == "i8" and len(fn.succ[b]) <= 9, "switch_type")
+                cont = set(fn.succ[b]) & body
+                exits = set(fn.succ[b]) - body
+                require(cont and len(exits) <= 1, "loop_cfg")
+                if b == self.latch:
+                    require(term.op == "br" and cont == {head} and len(exits) == 1,
+                            "latch_branch")
+                    self.normal = exits.pop()
+                elif exits:
+                    self.early[b] = exits.pop()
+                if len(cont) > 1 or term.op == "switch":
+                    self.dag = True
+                self.order.append(b)
+                pending.remove(b)
+        require(self.order[0] == head and self.order[-1] == self.latch
+                and self.normal != self.pre, "loop_cfg")
         self.bridge = {}
         for src, dst in list(self.early.items()):
-            if dst != self.normal and fn.succ[dst] == [self.normal] and fn.pred[dst] == [src]:
+            if dst != self.normal and fn.succ[dst] == [self.normal] and set(fn.pred[dst]) == {src}:
                 require(fn.blocks[dst][-1].op == "br", "bridge_branch")
                 self.bridge[src] = dst
                 self.early[src] = self.normal
@@ -55,8 +65,10 @@ class Region:
         self.hit = next(iter(destinations), None)
         self.split = self.hit is not None and self.hit != self.normal
         self.code = [v for b in self.order for v in fn.blocks[b]]
-        self.phis = [v for v in self.code if v.op == "phi"]
-        require(self.phis and all(v.bb == head for v in self.phis), "header_phi")
+        self.phis = [v for v in fn.blocks[head] if v.op == "phi"]
+        require(self.phis, "header_phi")
+        self.dag |= any(v.op == "phi" and v.bb != head for v in self.code)
+        require(not self.dag or len(body) <= 8, "loop_cfg")
         self.initial = {v: v.incoming[self.pre] for v in self.phis}
         self.update = {v: v.incoming[self.latch] for v in self.phis}
         self.loads = [v for v in self.code if v.op == "load"]
@@ -66,8 +78,8 @@ class Region:
                 for size, ty in re.findall(r"<(\d+) x (i\d+|float|double)>", v.ty):
                     bits = int(ty[1:]) if ty.startswith("i") else 32 if ty == "float" else 64
                     require(int(size) * bits < 256, "wide_vector")
-                require("<" not in v.ty, "vector_type")
-                if v.op == "br":
+                require("<" not in v.ty or v.ty in VECTORS, "vector_type")
+                if v.op in ("br", "switch"):
                     continue
                 if b not in body:
                     require(v.op in PURE, "bridge_effect")
@@ -76,13 +88,42 @@ class Region:
                     v.memory_check()
                 if v.op == "call":
                     require(v.intrinsic in ("llvm.assume", "llvm.experimental.noalias.scope.decl")
-                            or INTRINSIC.fullmatch(v.intrinsic), "untrusted_call")
+                            or INTRINSIC.fullmatch(v.intrinsic)
+                            or VECTOR_CALL.fullmatch(v.intrinsic), "untrusted_call")
+        # A pure hit block may build a suffix slice for the caller. Keep
+        # it as the split destination, with the proved index as its input.
+        # Its whitelist was checked above, including every intervening call.
+        if len(self.early) == len(self.bridge) == 1:
+            src, dst = next(iter(self.bridge.items()))
+            if any(v.op == "gep" and any(user.bb == self.normal for user, _ in fn.users[v])
+                   for v in fn.blocks[dst]):
+                self.bridge.clear()
+                self.blocks.remove(dst)
+                self.early[src] = self.hit = dst
+                self.split = True
         self.exits = {self.normal: [(self.latch, None)]}
         for i, (src, dst) in enumerate(self.early.items()):
             self.exits.setdefault(dst, []).append((self.bridge.get(src, src), i))
 
+    def edges(self, b, get):
+        term, dst = self.fn.blocks[b][-1], self.fn.succ[b]
+        if term.op == "switch":
+            val = get(term.args[0])
+            cases = [val == get(x) for x in term.cases]
+            tests = [z.Not(z.Or(*cases)), *cases]
+        elif len(dst) == 1:
+            tests = [z.BoolVal(True)]
+        else:
+            test = get(term.args[0]) == 1
+            tests = [test, z.Not(test)]
+        result = {}
+        for target, test in zip(dst, tests):
+            result[target] = z.Or(result.get(target, False), test)
+        return result
+
     def branch(self, b, dst, get):
-        require(len(self.fn.succ[b]) == 2, "conditional_branch")
+        require(self.fn.blocks[b][-1].op == "br" and len(set(self.fn.succ[b])) == 2
+                and dst in self.fn.succ[b], "conditional_branch")
         return get(self.fn.blocks[b][-1].args[0]) == int(self.fn.succ[b][0] == dst)
 
     def digest(self, cert):
@@ -104,11 +145,13 @@ class Region:
                 if v.op == "call":
                     extra, args = v.intrinsic, args[:-1]
                 elif v.op == "gep":
-                    extra = v.scale
+                    extra = v.scale, v.ordered
                 elif v.op == "icmp":
                     extra = v.pred
                 elif v.op == "phi":
-                    args = [self.initial[v], self.update[v]]
+                    extra = list(map(number, v.sources))
+                elif v.op == "switch":
+                    args = [args[0], *v.cases]
                 elif v.op == "br":
                     args = args[:1] if len(args) == 3 else []
                 elif v.op in ("extractvalue", "insertvalue"):

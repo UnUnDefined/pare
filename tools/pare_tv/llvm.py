@@ -19,7 +19,7 @@ def require(ok, reason):
 
 # LLVMOpcode from llvm-c/Core.h. All other operations remain opaque.
 OPS = {
-    1: "ret", 70: "br", 71: "br", 8: "add", 10: "sub", 12: "mul", 14: "udiv", 17: "urem",
+    1: "ret", 3: "switch", 39: "ptrtoint", 70: "br", 71: "br", 8: "add", 10: "sub", 12: "mul", 14: "udiv", 17: "urem",
     20: "shl", 21: "lshr", 22: "ashr", 23: "and", 24: "or", 25: "xor",
     27: "load", 28: "store", 29: "gep", 30: "trunc", 31: "zext",
     32: "sext", 41: "bitcast", 42: "icmp", 44: "phi", 45: "call",
@@ -57,10 +57,10 @@ def library():
          "IsAConstantInt IsAGlobalVariable IsAFunction GetInitializer", P, P)
     bind("GetInstructionOpcode GetNumOperands GetNumSuccessors GetICmpPredicate "
          "GetNumIndices GetNumOperandBundles GetIntrinsicID IsGlobalConstant "
-         "IsConstantString GetLinkage GetVolatile GetOrdering", U, P)
+         "IsConstantString GetLinkage GetVolatile GetOrdering GEPGetNoWrapFlags", U, P)
     bind("GetIndices", ct.POINTER(U), P)
     bind("ConstIntGetZExtValue", ct.c_uint64, P)
-    bind("GetOperand GetIncomingBlock GetSuccessor", P, P, U)
+    bind("GetOperand GetIncomingBlock GetSuccessor GetSwitchCaseValue GetAggregateElement", P, P, U)
     return llvm
 
 
@@ -129,8 +129,37 @@ class Value:
 
     @cached_property
     def incoming(self):
-        return {self.fn.labels[library().GetIncomingBlock(self.ref, i)]: v
-                for i, v in enumerate(self.args)}
+        return dict(zip(self.sources, self.args))
+
+    @cached_property
+    def sources(self):
+        # Switches can have several edges to the same PHI. Keep operand
+        # indices intact for the escape walk (LLVM verifies equal values).
+        return [self.fn.labels[library().GetIncomingBlock(self.ref, i)]
+                for i in range(len(self.args))]
+
+    @cached_property
+    def cases(self):
+        # LLVM 23 stores case values separately, indexed by successor.
+        api = library()
+        return [self.fn.value(api.GetSwitchCaseValue(self.ref, i))
+                for i in range(1, api.GetNumSuccessors(self.ref))]
+
+    @cached_property
+    def ordered(self):
+        # LLVMGEPFlagInBounds and LLVMGEPFlagNUW, respectively.
+        inbounds, nuw = 1, 4
+        mask = inbounds | nuw
+        return self.op == "gep" and library().GEPGetNoWrapFlags(self.ref) & mask == mask
+
+    def vector_constant(self, lanes):
+        require(self.op == "constant", "vector_input")
+        result = []
+        for j in range(lanes):
+            ref = library().GetAggregateElement(self.ref, j)
+            require(ref and self.fn.value(ref).num is not None, "vector_constant")
+            result.append(self.fn.value(ref).num)
+        return result
 
     @cached_property
     def pred(self):
@@ -163,7 +192,7 @@ class Value:
             return 1
         require(len(self.args) == 2, "gep_indices")
         scale = {"i8": 1, "i16": 2, "i32": 4, "i64": 8, "[1 x i8]": 1,
-                 "[2 x i8]": 2, "[4 x i8]": 4, "[8 x i8]": 8}.get(ty)
+                 "[2 x i8]": 2, "[4 x i8]": 4, "[8 x i8]": 8, "<16 x i8>": 16, "<4 x i8>": 4}.get(ty)
         require(scale, "gep_type")
         return scale
 

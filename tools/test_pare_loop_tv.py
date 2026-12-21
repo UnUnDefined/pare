@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from tools import pare_loop_tv as tv
 from tools.pare_tv.llvm import Function, Reject, module
-from tools.pare_tv.prove import ASCII, CHECKED, DELIM, HAM, MAX, REV, SCAN, SUM, Validator
+from tools.pare_tv.prove import ASCII, CHECKED, DELIM, HAM, MAX, REV, SCAN, SEEDED, SUM, Validator
 
 
 def compile_ir(src, unroll=1):
@@ -446,6 +446,331 @@ for label, cert, source in (*rust_traps(), *ir_traps()):
     setattr(TranslationTests, "test_trap_" + label, trap_test(cert, source))
 for factor in (2, 4, 8):
     setattr(TranslationTests, f"test_unrolled_{factor}", unrolled_test(factor))
+
+
+def seeded(result=True, signed=False):
+    ty = "i32" if signed else "u32"
+    return rust(f"(a:*mut {ty},n:usize,mut z:{ty})" + ("->" + ty if result else "") +
+                "{for i in 0..n{z=z.wrapping_add(*a.add(i));*a.add(i)=z;}" +
+                ("z" if result else "") + "}")
+
+
+def fixed(count, peeled):
+    if peeled:
+        return rust(f"(a:*mut u32){{for i in 1..{count}{{"
+                    "*a.add(i)=(*a.add(i)).wrapping_add(*a.add(i-1));}}")
+    return PREFIX.replace(",n:usize", "").replace("0..n", f"0..{count}")
+
+
+SSE_SEARCH = rust("""
+    (a:*const u8,n:usize)->usize {
+        use core::arch::x86_64::*;
+        let n=n&!15;
+        let mut i=0;
+        while i<n {
+            let x=_mm_loadu_si128(a.add(i).cast());
+            let m=_mm_movemask_epi8(x) as u16;
+            if m!=0 { return i + m.trailing_zeros() as usize; }
+            i+=16;
+        }
+        n
+    }""")
+SSE_HAM = rust("""
+    (a:*const u8,b:*const u8,n:usize)->usize {
+        use core::arch::x86_64::*;
+        let n=n&!15;
+        let mut i=0;
+        let mut z=0;
+        while i<n {
+            let x=_mm_loadu_si128(a.add(i).cast());
+            let y=_mm_loadu_si128(b.add(i).cast());
+            let m=_mm_movemask_epi8(_mm_cmpeq_epi8(x,y)) as u16;
+            z+=(!m).count_ones() as usize;
+            i+=16;
+        }
+        z
+    }""")
+EMPTY = rust("(a:*const u8,n:usize,out:*mut usize)->usize{"
+             "if n==0{*out=42;return 99;}for i in 0..n{if *a.add(i)>=128{return i;}}n}")
+ORDERED = POINTER.replace(b"getelementptr ", b"getelementptr inbounds nuw ").replace(
+    b"eq ptr %next, %end", b"uge ptr %next, %end")
+CHAIN = RAW.replace(b"i8 %d)", b"i8 %d, i8 %a, i8 %b, i8 %c)").replace(
+    b"br i1 %test, label %exit, label %step", b"""br i1 %test, label %exit, label %second
+second:
+  %two = icmp eq i8 %v, %a
+  br i1 %two, label %exit, label %third
+third:
+  %three = icmp eq i8 %v, %b
+  br i1 %three, label %exit, label %fourth
+fourth:
+  %four = icmp eq i8 %v, %c
+  br i1 %four, label %exit, label %step""").replace(
+    b"[ %i, %loop ]", b"[ %i, %loop ], [ %i, %second ], [ %i, %third ], [ %i, %fourth ]")
+DIFFERENCE = RAW.replace(b"i64 %n,", b"i64 %end, i64 %start,", 1).replace(
+    b"%empty =", b"%n = sub i64 %end, %start\n  %empty =")
+
+
+SUFFIX = POINTER.replace(b"i64 %n)", b"i64 %n, i64 %s)").replace(
+    b"entry:", b"""origin:
+  %valid = icmp ule i64 %s, %n
+  br i1 %valid, label %entry, label %skip
+skip:
+  ret ptr %p
+entry:
+  %slice = getelementptr inbounds nuw i8, ptr %p, i64 %s
+  %len = sub i64 %n, %s""").replace(
+    b"icmp eq i64 %n, 0", b"icmp eq i64 %n, %s").replace(b"[ %p, %entry ]", b"[ %slice, %entry ]")
+DIAMOND = RAW.replace(b"%test = icmp eq i8 %v, %d", b"""%lo = icmp ult i8 %v, 42
+  br i1 %lo, label %left, label %right
+left:
+  %x = icmp eq i8 %v, %d
+  br label %join
+right:
+  %y = icmp eq i8 %d, %v
+  br label %join
+join:
+  %test = phi i1 [ %x, %left ], [ %y, %right ]""").replace(b"[ %i, %loop ]", b"[ %i, %join ]")
+ADJACENT = RAW.replace(b"i64 %n, i8 %d", b"i64 %n").replace(
+    b"eq i64 %n, 0", b"ule i64 %n, 1").replace(
+    b"[ 0, %entry ], [ %next", b"[ 1, %entry ], [ %next").replace(
+    b"getelementptr i8", b"getelementptr i32").replace(
+    b"""%v = load i8, ptr %at, align 1
+  %test = icmp eq i8 %v, %d
+  br i1 %test, label %exit, label %step""", b"""%v = load i32, ptr %at
+  %prev = getelementptr i32, ptr %at, i64 -1
+  %x = load i32, ptr %prev
+  %sum = add i32 %v, %x
+  store i32 %sum, ptr %at
+  br label %step""").replace(
+    b"%ret = phi i64 [ 0, %entry ], [ %i, %loop ], [ %n, %step ]\n  ret i64 %ret",
+    b"ret i64 0")
+
+
+def reduction_ir():
+    # The optimizer normally combines a vector sum of zero-extended flags
+    # into a mask popcount. Exercise the equivalent unreduced IR as well.
+    raw = compile_ir(SSE_HAM)
+    raw, count = re.subn(
+        rb"  %\S+ = bitcast <16 x i1> (%\S+) to i16\n.*?  (%\S+) = zext [^\n]+ to i64",
+        rb"  %lanes = zext <16 x i1> \1 to <16 x i8>\n"
+        rb"  %count = call i8 @llvm.vector.reduce.add.v16i8(<16 x i8> %lanes)\n"
+        rb"  \2 = zext i8 %count to i64", raw, flags=re.S)
+    assert count == 1
+    return raw + b"\ndeclare i8 @llvm.vector.reduce.add.v16i8(<16 x i8>)\n"
+
+
+def more_positives():
+    yield "seed_result", SEEDED, seeded(), 1
+    yield "seed_signed", SEEDED, seeded(signed=True), 1
+    yield "seed_unused", SEEDED, seeded(False), 1
+    for n, factor in ((256, 2), (65536, 4), (257, 8), (65537, 8)):
+        yield f"fixed_{n}", SUM, fixed(n, n % 2), factor
+    yield "match_four", DELIM+"4", rust(
+        "(p:*const u8,n:usize)->usize{let mut i=0;while i<n{"
+        "match *p.add(i){3|21|65|213=>return i,_=>{}}i+=1;}n}"), 1
+    yield "empty_handler", ASCII, EMPTY, 1
+    yield "pointer_order", ASCII, rust(
+        "(a:*const u8,n:usize)->usize{let end=a.add(n);let mut p=a;"
+        "while p<end{if *p>127{return p.offset_from_unsigned(a);}p=p.add(1);}n}"), 1
+    yield "difference", ASCII, rust(
+        "(a:*const u8,end:usize,s:usize)->usize{if s>=end{return 0;}let n=end-s;"
+        "for i in 0..n{if *a.add(i)>=128{return i;}}n}"), 1
+    yield "mask", DELIM+"1", search("b==d0").replace("for i", "let n=n&!7;for i"), 1
+    yield "sse_ascii", ASCII, SSE_SEARCH, 1
+    yield "sse_hamming", HAM, SSE_HAM, 1
+    yield "vector_rgba", SCAN+"4", chunks(4), None
+
+
+def fixture_function(mod, raw):
+    symbol, = re.findall(rb"^define [^@\n]*@([^(]+)", raw, re.M)
+    return Function(mod, symbol.decode())
+
+
+def vector_main(raw):
+    with module(raw) as m:
+        fn = fixture_function(m, raw)
+        head, = [b for b in loops(fn) if sum(v.op == "store" for v in fn.blocks[b]) > 1]
+        return Validator(fn, head, SCAN+"4").run()
+
+
+def extra_positive(key, src, factor, label):
+    def test(self):
+        raw = compile_ir(src, factor)
+        site = vector_main(raw) if factor is None else model(raw, key)
+        self.assertEqual(site["tv_proof"]["status"], "proved_unsat")
+        if key == SEEDED:
+            self.assertEqual(tv.expected_abi(site), (["*mut u32", "usize", "u32"], "u32"))
+            self.assertEqual(len(site["args"]), 3)
+            self.assertEqual("$result" in site["incoming"].values(), label != "seed_unused")
+            hint = dict(symbol=site["function"], block=site["header"], recommended_cert=SUM)
+            with patch.object(tv, "signatures", return_value={SEEDED: tv.expected_abi(site)}):
+                self.assertEqual(tv.validate_candidates(raw, [hint])[0], [site])
+            with patch.object(tv, "signatures", return_value={SEEDED: (["usize"], "")}):
+                self.assertEqual(tv.validate_candidates(raw, [hint])[1]["reasons"],
+                                 {"certificate_abi": 1})
+        if label.startswith("fixed_"):
+            self.assertEqual(site["args"][1], "const:i64:" + label.split("_")[1])
+            self.assertEqual(site["tv_proof"]["unroll_factor"], factor)
+        if label.startswith("sse_"):
+            self.assertIn(b"load <16 x i8>", raw)
+            self.assertEqual(site["tv_proof"]["unroll_factor"], 16)
+        if label == "vector_rgba":
+            self.assertIn(b"add <4 x i8>", raw)
+            self.assertEqual(site["chunks"], 4)
+        if label == "pointer_order":
+            self.assertIn(b"icmp ult ptr", raw)
+        if label == "match_four":
+            self.assertIn(b"switch i8", raw)
+        if label == "empty_handler":
+            self.assertIn(b"store i64 42", raw)
+    return test
+
+
+def extra_traps():
+    yield "empty_skips_one", ASCII, EMPTY.replace("n==0", "n<=1")
+    yield "ordered_roots", ASCII, ORDERED.replace(
+        b"ptr %p, i64 %n)", b"ptr %p, i64 %n, ptr %q)").replace(
+        b"ptr %p, i64 %n\n", b"ptr %q, i64 %n\n")
+    yield "ordered_wrap", ASCII, ORDERED.replace(b"inbounds nuw ", b"", 1)
+    yield "ordered_no_nuw", ASCII, ORDERED.replace(b"inbounds nuw ", b"inbounds ")
+    yield "ordered_no_inbounds", ASCII, ORDERED.replace(b"inbounds nuw ", b"nuw ")
+    yield "seed_offset", SEEDED, seeded().replace("for i", "z=z.wrapping_add(1);for i")
+    yield "seed_subtract", SEEDED, seeded().replace("wrapping_add", "wrapping_sub")
+    yield "seed_stale", SEEDED, seeded().replace("*a.add(i)=z;", "*a.add(i)=z.wrapping_sub(1);")
+    yield "chain_byte", DELIM+"4", CHAIN.replace(
+        b"%three = icmp eq i8 %v, %b", b"%other = xor i8 %v, 1\n  %three = icmp eq i8 %other, %b")
+    yield "chain_inverted", DELIM+"4", CHAIN.replace(b"eq i8 %v, %b", b"ne i8 %v, %b")
+    yield "chain_store", DELIM+"4", CHAIN.replace(b"third:", b"third:\n  store i8 %v, ptr %p")
+    yield "chain_escape", DELIM+"4", CHAIN.replace(
+        b"[ %i, %third ]", b"[ %bad, %third ]").replace(b"third:", b"third:\n  %bad = add i64 %i, 1")
+    observer, = re.findall(rb"declare void (@\w+)", CHAIN)
+    yield "chain_call", DELIM+"4", CHAIN.replace(
+        b"third:", b"third:\n  call void " + observer + b"(i8 %v)")
+    yield "diamond_path", DELIM+"1", DIAMOND.replace(b"eq i8 %d, %v", b"ne i8 %d, %v")
+    yield "suffix_wrap", ASCII, SUFFIX.replace(b"ule i64 %s, %n", b"uge i64 %s, %n")
+    yield "suffix_wrong_length", ASCII, SUFFIX.replace(b"%len = sub", b"%len = add")
+    yield "wrong_previous", SUM, ADJACENT.replace(b"ptr %at, i64 -1", b"ptr %at, i64 -2")
+    yield "length_underflow", DELIM+"1", DIFFERENCE
+    yield "masked_underflow", DELIM+"1", DIFFERENCE.replace(
+        b"%n = sub i64 %end, %start", b"%delta = sub i64 %end, %start\n  %n = and i64 %delta, -8")
+    yield "escaping_hit_flag", DELIM+"1", RAW.replace(
+        b"label %exit, label %loop", b"label %empty_path, label %loop", 1).replace(
+        b"exit:", b"empty_path:\n  ret i64 0\nexit:").replace(
+        b"[ 0, %entry ], [ %i", b"[ %i").replace(
+        b"ret i64 %ret", b"br label %later\nlater:\n  %x = select i1 %test, i64 %ret, i64 3\n  ret i64 %x")
+    yield "ascii_lane", ASCII, SSE_SEARCH.replace("if m!=0", "let m=m&!128;if m!=0")
+    yield "ascii_no_offset", ASCII, SSE_SEARCH.replace("i + m.trailing_zeros() as usize", "i")
+    yield "hamming_lane", HAM, SSE_HAM.replace("(!m)", "(!m & !32)")
+    yield "hamming_equal_lanes", HAM, SSE_HAM.replace("(!m)", "m")
+
+
+class GeneralTests(unittest.TestCase):
+    def test_diamond(self):
+        self.assertEqual(model(DIAMOND, DELIM+"1")["args"][-1], "%d")
+
+    def test_suffix(self):
+        self.assertEqual(model(SUFFIX, ASCII)["args"], ["%slice", "%len"])
+
+    def test_previous_element(self):
+        self.assertEqual(model(ADJACENT, SUM)["args"], ["%p", "%n"])
+
+    def test_vector_bitwise(self):
+        raw = compile_ir(SSE_SEARCH)
+        # Force the low bits to one while preserving each sign bit.
+        raw, count = re.subn(
+            rb"(%\S+) = icmp slt <16 x i8> (%\S+), zeroinitializer",
+            rb"%high = and <16 x i8> \2, splat (i8 -128)\n"
+            rb"  %low = xor <16 x i8> \2, splat (i8 127)\n"
+            rb"  %both = or <16 x i8> \2, %low\n"
+            rb"  %combined = or <16 x i8> %high, %both\n"
+            rb"  \1 = icmp slt <16 x i8> %combined, zeroinitializer", raw)
+        self.assertEqual(count, 1)
+        self.assertEqual(model(raw, ASCII)["tv_proof"]["status"], "proved_unsat")
+
+    def test_vector_reduce(self):
+        self.assertEqual(model(reduction_ir(), HAM)["tv_proof"]["status"], "proved_unsat")
+
+    def test_trap_reduce_wrong_predicate(self):
+        raw = reduction_ir().replace(b"icmp ne <16 x i8>", b"icmp eq <16 x i8>")
+        with self.assertRaisesRegex(Reject, "reduction_step|reduction_result"):
+            model(raw, HAM)
+
+    def test_chain(self):
+        self.assertEqual(model(CHAIN, DELIM+"4")["args"][2:], ["%d", "%a", "%b", "%c"])
+
+    def test_order_predicates(self):
+        for condition, swap in [(b"uge ptr %next, %end", False), (b"ule ptr %end, %next", False),
+                                (b"ult ptr %next, %end", True), (b"ugt ptr %end, %next", True)]:
+            raw = ORDERED.replace(b"uge ptr %next, %end", condition)
+            if swap:
+                raw = raw.replace(b"%done, label %miss, label %loop",
+                                  b"%done, label %loop, label %miss")
+            self.assertEqual(model(raw, ASCII)["tv_proof"]["status"], "proved_unsat")
+
+    def test_guarded_pointer_difference(self):
+        raw = DIFFERENCE.replace(b"i64 %end, i64 %start,", b"ptr %q,").replace(
+            b"%n = sub", b"%end = ptrtoint ptr %q to i64\n  %start = ptrtoint ptr %p to i64\n  %n = sub"
+        ).replace(b"eq i64 %n, 0", b"ule i64 %end, %start")
+        self.assertEqual(model(raw, DELIM+"1")["args"][1], "%n")
+
+    def test_trap_inner_cycle(self):
+        raw = CHAIN.replace(b"third:", b"""third:
+  %repeat = icmp eq i8 %v, 23
+  br i1 %repeat, label %third, label %nextcheck
+nextcheck:""").replace(b"[ %i, %third ]", b"[ %i, %nextcheck ]")
+        with module(raw) as m:
+            fn = fixture_function(m, raw)
+            with self.assertRaisesRegex(Reject, "loop_cfg"):
+                Validator(fn, "loop", DELIM+"4").run()
+
+    def test_trap_off_by_one_peeled(self):
+        raw = compile_ir(fixed(257, True), 4)
+        bad, count = re.subn(rb"(icmp eq i64 [^,]+, )257", rb"\g<1>256", raw)
+        self.assertEqual(count, 1)
+        with self.assertRaisesRegex(Reject, "partial_unroll"):
+            model(bad, SUM)
+
+    def test_trap_seed_wrong_result(self):
+        raw = compile_ir(seeded())
+        carry, = re.findall(rb"  (%\S+) = phi i32 .*?%start \]\n", raw)
+        bad, count = re.subn(rb"(phi i32 \[ %\S+, %start \], \[ )%\S+,", rb"\g<1>" + carry + b",", raw)
+        self.assertEqual(count, 1)
+        with self.assertRaisesRegex(Reject, "reduction_result"):
+            model(bad, SEEDED)
+
+    def test_trap_seed_store_order(self):
+        raw = compile_ir(seeded().replace(",n:usize", "").replace("0..n", "0..256"), 4)
+        self.assertEqual(model(raw, SEEDED)["tv_proof"]["unroll_factor"], 4)
+        stores = re.findall(rb"  store i32 [^\n]+", raw)
+        self.assertEqual(len(stores), 4)
+        bad = raw.replace(stores[0], b"").replace(stores[1], stores[1]+b"\n"+stores[0])
+        with self.assertRaises(Reject):
+            model(bad, SEEDED)
+
+    def test_trap_wide_vector(self):
+        raw = RAW.replace(b"%test =", b"%wide = load <32 x i8>, ptr %at\n  %test =")
+        with self.assertRaisesRegex(Reject, "wide_vector"):
+            model(raw, DELIM+"1")
+
+    def test_trap_rgba_prologue(self):
+        raw = compile_ir(chunks(4), None)
+        bad = raw.replace(b"add <4 x i8>", b"xor <4 x i8>", 1)
+        with self.assertRaisesRegex(Reject, "chunk_value"):
+            vector_main(bad)
+
+    def test_trap_rgba_transfer(self):
+        raw = compile_ir(chunks(4), None)
+        bad, count = re.subn(rb"(phi <4 x i8> \[ zeroinitializer, [^]]+\], \[ )%[^,]+",
+                             rb"\g<1>zeroinitializer", raw)
+        self.assertEqual(count, 1)
+        with self.assertRaisesRegex(Reject, "chunk_transfer"):
+            vector_main(bad)
+
+
+for label, cert, source, factor in more_positives():
+    setattr(GeneralTests, "test_positive_" + label, extra_positive(cert, source, factor, label))
+for label, cert, source in extra_traps():
+    setattr(GeneralTests, "test_trap_" + label, trap_test(cert, source))
 
 
 if __name__ == "__main__":

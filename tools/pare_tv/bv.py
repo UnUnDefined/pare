@@ -1,8 +1,9 @@
-"""Scalar QF_BV semantics. Pointer provenance stays separate from byte offsets.
+"""Integer and fixed-lane QF_BV semantics. Pointer provenance stays separate from byte offsets.
 
 On defined LLVM executions, no-wrap, exact, inbounds, range and samesign
-annotations can only restrict the domain. Never use them as solver premises.
-Prove a refinement on the larger domain using ordinary modular arithmetic.
+annotations can only restrict the domain. Use modular arithmetic for scalar
+operators. Unsigned pointer order additionally requires an unbroken chain
+of inbounds nuw GEPs from one common root.
 """
 from dataclasses import dataclass
 import hashlib
@@ -31,11 +32,14 @@ def width(ty):
 class Pointer:
     root: object
     offset: z.BitVecRef
+    ordered: bool = True
 
 
 def compare(pred, a, b):
     if isinstance(a, Pointer):
-        require(a.root is b.root and pred in ("eq", "ne"), "pointer_comparison")
+        require(isinstance(b, Pointer) and a.root is b.root and
+                (pred in ("eq", "ne") or pred in ("ult", "ule", "ugt", "uge")
+                 and a.ordered and b.ordered), "pointer_comparison")
         a, b = a.offset, b.offset
     return {"eq": a == b, "ne": a != b, "ugt": z.UGT(a, b), "uge": z.UGE(a, b),
             "ult": z.ULT(a, b), "ule": z.ULE(a, b), "sgt": a > b, "sge": a >= b,
@@ -48,10 +52,30 @@ BINARY = {
     "shl": lambda a, b: a << b, "lshr": z.LShR, "ashr": lambda a, b: a >> b,
 }
 PURE = set(BINARY) | {"icmp", "select", "trunc", "sext", "zext", "extractvalue",
-                      "insertvalue", "bitcast", "gep", "call"}
+                      "insertvalue", "bitcast", "gep", "call", "ptrtoint"}
 INTRINSIC = re.compile(
     r"llvm\.([su](?:add|sub)\.with\.overflow|[su]m(?:ax|in)|ctpop|bitreverse|bswap|fsh[lr])\.i(8|16|32|64)"
 )
+
+
+VECTORS = {"<16 x i1>": (16, 1), "<16 x i8>": (16, 8), "<4 x i8>": (4, 8)}
+VECTOR_CALL = re.compile(r"llvm\.(?:cttz\.i16|vector\.reduce\.add\.v16i8)")
+
+
+def vector_op(v, get):
+    """Only little-endian integer lanes. Lane zero is the low bit of a mask."""
+    a = get(v.args[0])
+    if v.op == "bitcast":
+        require(v.args[0].ty == "<16 x i1>" and v.ty == "i16", "bitcast_type")
+        return z.Concat(*reversed(a))
+    require(v.ty in VECTORS and v.args[0].ty in VECTORS, "vector_type")
+    if v.op == "zext":
+        return tuple(z.ZeroExt(VECTORS[v.ty][1] - x.size(), x) for x in a)
+    require(v.op in ("icmp", "xor", "or", "and", "add"), "vector_opcode")
+    b = get(v.args[1])
+    if v.op == "icmp":
+        return tuple(flag(compare(v.pred, x, y)) for x, y in zip(a, b))
+    return tuple(BINARY[v.op](x, y) for x, y in zip(a, b))
 
 
 def intrinsic(op, args):
@@ -89,6 +113,15 @@ def lift(v, get, check):
         if key == "llvm.assume":
             check(get(v.args[0]) == 1, "unproved_assume")
             return
+        if key == "llvm.cttz.i16":
+            x, poison = map(get, v.args[:2])
+            check(z.Or(poison == 0, x != 0), "cttz_zero")
+            low = bv(16, 16)
+            for i in reversed(range(16)):
+                low = z.If(z.Extract(i, i, x) == 1, bv(i, 16), low)
+            return low
+        if key == "llvm.vector.reduce.add.v16i8":
+            return sum(get(v.args[0]), bv(0, 8))
         match = INTRINSIC.fullmatch(key)
         require(match, "untrusted_call")
         return intrinsic(match[1], [get(x) for x in v.args[:-1]])
@@ -96,7 +129,14 @@ def lift(v, get, check):
         p = get(v.args[0])
         i = get(v.args[-1])
         require(isinstance(p, Pointer) and v.ty == "ptr", "gep_pointer")
-        return Pointer(p.root, p.offset + z.SignExt(64 - i.size(), i) * v.scale)
+        return Pointer(p.root, p.offset + z.SignExt(64 - i.size(), i) * v.scale,
+                       p.ordered and v.ordered)
+    if op == "ptrtoint":
+        p = get(v.args[0])
+        require(v.ty == "i64" and isinstance(p, Pointer), "pointer_width")
+        return z.BitVec(f"base{p.root.ref}", 64) + p.offset
+    if v.ty in VECTORS or v.args[0].ty in VECTORS:
+        return vector_op(v, get)
     a = get(v.args[0])
     if op in BINARY:
         b = get(v.args[1])
@@ -109,7 +149,7 @@ def lift(v, get, check):
         x, y = map(get, v.args[1:])
         if isinstance(x, Pointer):
             require(x.root is y.root, "select_provenance")
-            return Pointer(x.root, z.If(a == 1, x.offset, y.offset))
+            return Pointer(x.root, z.If(a == 1, x.offset, y.offset), x.ordered and y.ordered)
         return z.If(a == 1, x, y)
     if op == "extractvalue":
         return a[v.index]
