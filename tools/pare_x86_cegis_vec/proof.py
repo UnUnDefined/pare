@@ -91,8 +91,14 @@ def _machine_in_process(k):
 
 
 def _machine_worker_main():
-    # A core dump of a crashed solver would stall WSL's crash capture.
+    # Pipe core_pattern (e.g. |/wsl-capture-crash) ignores RLIMIT_CORE=0;
+    # clear PR_SET_DUMPABLE too so a crashed worker never stalls.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
+    except Exception:
+        pass
     print(_machine_in_process(_deserialize_kernel_for_worker(sys.stdin.buffer.read())))
 
 

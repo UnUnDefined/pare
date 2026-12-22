@@ -566,8 +566,9 @@ class Live(unittest.TestCase):
         )
         crash_cache = self.root / "c5_crash_cache"
         crash_script = (
-            "import os, resource, signal, sys; "
+            "import ctypes, os, resource, signal, sys; "
             "resource.setrlimit(resource.RLIMIT_CORE, (0, 0)); "
+            "ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); "
             "sys.stdin.buffer.read(); "
             f"print({k_scan.code_sha256!r}, flush=True); "
             "os.kill(os.getpid(), signal.SIGSEGV)"

@@ -288,8 +288,9 @@ def python_child(snippet: str, payload: bytes = b"", args: Sequence[str] = (),
     `tools/` is on the child's path, `payload` on its stdin, `args` in `sys.argv[1:]`.
     The stack limit is left alone.
     """
-    prelude = ("import resource, sys\n"
+    prelude = ("import ctypes, resource, sys\n"
                "resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
+               "try:\n    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\nexcept Exception:\n    pass\n"
                f"resource.setrlimit(resource.RLIMIT_AS, ({memory}, {memory}))\n"
                f"sys.path.insert(0, {TOOLS!r})\n")
     return subprocess.run([sys.executable, "-B", "-c", prelude + snippet, *args],
