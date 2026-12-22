@@ -1,3 +1,0 @@
--- content hash of the statement of "Rattle.Bridge.bridge": 8da88f4d819e6f99c5b40f838e5ed5852069437ca9091c868968cf18d0e650fd; 0 level parameters
--- it rests on 2033 other items; items that took an answer from native code: 601; axioms: none
-passed

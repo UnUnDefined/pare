@@ -1,4 +1,4 @@
-"""Tests of dispatch, algebraic reductions and composed SIMD writes."""
+"""Tests of dispatch and specialized SIMD writes."""
 
 import json
 from pathlib import Path
@@ -10,7 +10,6 @@ from audit_synthesis import audit
 from proof import ROOT
 import specialize
 import synth_codegen as gen
-import synth_fuse as fusion
 
 
 class Specialize(unittest.TestCase):
@@ -46,27 +45,7 @@ class Specialize(unittest.TestCase):
                 sizes=[31],
             )
 
-    def test_reductions(self):
-        with tempfile.TemporaryDirectory() as folder:
-            for expr, expected in [
-                (["add", "dst", ["mul", "src", "k"]], "add"),
-                (
-                    ["or", ["and", "dst", ["xor", "k", gen.MASK]], ["and", "src", "k"]],
-                    "or",
-                ),
-                (["max", "dst", ["shr", ["sat_sub", "src", "k"], 3]], "min"),
-                (["sat_add", ["mul", "k", "src"], "dst"], fusion.PREFIX),
-                (["sub", "k", "dst"], None),
-                (["shl", ["add", "dst", "src"], 5], None),
-            ]:
-                with self.subTest(expr=expr):
-                    with tempfile.TemporaryDirectory(dir=folder) as sub:
-                        self.assertEqual(fusion.reduction(expr, Path(sub)), expected)
-                        self.assertEqual(
-                            (Path(sub) / "reduce.smt2").exists(), expected is not None
-                        )
-
-    def test_composed_consumer(self):
+    def test_specialized_consumer(self):
         # Compile with the portable target, exercising runtime ISA checks.
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
@@ -74,7 +53,6 @@ class Specialize(unittest.TestCase):
             ir = {"expr": expr, "order": ["src", "dst", "k"]}
             plan = gen.lower(expr)
             code = gen.module(ir, plan, sizes=[16, 31, 64, 257, 511])
-            code += fusion.emit(plan, fusion.reduction(expr, work))
             (work / "generated.rs").write_text(code)
             (work / "check.rs").write_text("""
 mod generated;
@@ -87,16 +65,13 @@ fn main(){
         for keys in [[0;4],[1,0,0,0],[u32::MAX;4],[0x80000000,0,1,2],[next(),next(),next(),next()]]{
             let mut a:Vec<_>=(0..n+2).map(|_|next()).collect();
             let mut b=a.clone();
-            let mut c=a.clone();
             for k in keys {
                 for i in 0..n {
                     b[i+1]=b[i+1].saturating_add(src[i].wrapping_mul(k));
                 }
-                generated::apply_specialized(&src,&mut c[1..1+n],k);
+                generated::apply_specialized(&src,&mut a[1..1+n],k);
             }
-            generated::apply_four(&mut a[1..1+n],&src,keys);
             assert_eq!(a,b);
-            assert_eq!(c,b);
         }
     }
     std::panic::set_hook(Box::new(|_|{}));
@@ -104,7 +79,6 @@ fn main(){
         let mut dst=vec![17;n];
         let src=vec![3;m];
         assert!(catch_unwind(AssertUnwindSafe(||generated::apply_specialized(&src,&mut dst,4))).is_err());
-        assert!(catch_unwind(AssertUnwindSafe(||generated::apply_four(&mut dst,&src,[4;4]))).is_err());
         assert_eq!(dst,vec![17;n]);
     }
 }
@@ -115,104 +89,6 @@ fn main(){
                 check=True,
             )
             subprocess.run([work / "check"], check=True)
-
-    def test_factored_recurrence(self):
-        expr = ["add", ["mul", ["xor", "src", "k"], 31], ["shl", "dst", 4]]
-        self.assertIsNone(
-            fusion.factor_shift(["add", ["mul", "dst", 7], ["shl", "dst", 4]])
-        )
-        with tempfile.TemporaryDirectory() as folder:
-            work = Path(folder)
-            programs = []
-            for shift in (0, 4, 8, 31):
-                expr[2][-1] = shift
-                reducer = fusion.reduction(expr, work, True)
-                self.assertEqual(reducer, fusion.FACTORED)
-                plan = gen.lower(expr)
-                module = gen.module({"order": ["dst", "src", "k"], "expr": expr}, plan)
-                programs.append(
-                    "mod op"
-                    + str(shift)
-                    + "{"
-                    + module
-                    + fusion.emit(plan, reducer, expr)
-                    + "}"
-                )
-            (work / "check.rs").write_text(
-                "\n".join(programs)
-                + """
-fn main(){
-    let keys=[1u32,0x11223344,u32::MAX,9];
-    let src:Vec<u32>=(1..=513).map(|x:u32|x.wrapping_mul(0x9e3779b9)).collect();
-    for n in (0..=65).chain([127,257,511,513]){
-        for (h,run) in [(0,op0::apply_four as fn(&mut [u32],&[u32],[u32;4])),(4,op4::apply_four),(8,op8::apply_four),(31,op31::apply_four)]{
-            let mut actual=vec![0xabcd9876u32;n];
-            let mut expected=actual.clone();
-            for k in keys {
-                for i in 0..n {
-                    expected[i]=expected[i].wrapping_shl(h).wrapping_add((src[i]^k).wrapping_mul(31));
-                }
-            }
-            run(&mut actual,&src[..n],keys);
-            assert_eq!(actual,expected);
-        }
-    }
-}
-"""
-            )
-            subprocess.run(
-                ["rustc", "--edition=2024", "-O", "-Awarnings", "check.rs"],
-                cwd=work,
-                check=True,
-            )
-            subprocess.run([work / "check"], check=True)
-
-    def test_head_to_head_pairs_and_repetitions(self):
-        # Paired ratios must come from raw choice times even when the native
-        # baselines give both candidates identical normalized speedups.
-        import update_chart as chart
-
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            data = root / "kernel-01"
-            data.mkdir()
-            path = data / "holdout.csv"
-
-            def write(reps):
-                lines = [
-                    "elements,src_mod64,dst_mod64,operation,pair,reps,native_ns,choice_ns"
-                ]
-                for r in range(12):
-                    lines.extend(
-                        [
-                            f"31,0,0,fused,{r},10,200,100",
-                            f"31,0,0,rust_fused,{r},{reps},300,150",
-                        ]
-                    )
-                path.write_text("\n".join(lines) + "\n")
-
-            kernels = [dict(function="op", directory=data.name)]
-            rows = [
-                dict(
-                    function="op",
-                    elements=31,
-                    src_mod64="0",
-                    dst_mod64="0",
-                    wins=12,
-                    pairs=12,
-                    speedup="2.000000",
-                    mode=m,
-                )
-                for m in chart.FOUR
-            ]
-            write(10)
-            (result,) = chart.head_to_head(root, kernels, rows)
-            self.assertEqual(
-                (result["speedup"], result["outcome"]), ("1.500000", "win")
-            )
-            write(9)
-            with self.assertRaisesRegex(ValueError, "Repetition"):
-                chart.head_to_head(root, kernels, rows)
 
     def test_cli_and_audit(self):
         with tempfile.TemporaryDirectory() as folder:

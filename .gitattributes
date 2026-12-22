@@ -1,12 +1,2 @@
-# Keep raw benchmark output available without burying source diffs on GitHub.
-results/optimizer/*/*.csv linguist-generated=true
-results/optimizer/*/*.json linguist-generated=true
-results/optimizer/*/policy.rs linguist-generated=true
-results/synthesis/** linguist-generated=true
-results/synthesis/README.md linguist-generated=false
-results/compact/** linguist-generated=true
-results/compact/README.md linguist-generated=false
-results/scheduled/** linguist-generated=true
-results/scheduled/README.md linguist-generated=false
-results/specialized/** linguist-generated=true
-results/specialized/README.md linguist-generated=false
+# Generated Rust policy compiled into examples/tuned.rs. Keep it out of GitHub language stats and diffs.
+results/optimizer/checked/policy.rs linguist-generated=true

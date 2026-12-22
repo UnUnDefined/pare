@@ -24,11 +24,7 @@ cargo build --locked --release --example bench
 elf=target/release/examples/bench
 python3 tools/test_kernel.py -v
 python3 tools/test_optimize.py -v
-for archive in results/optimizer/*/run.json; do
-    python3 tools/audit.py "$(dirname "$archive")"
-done
 cargo run --locked --release --example tuned
-python3 tools/audit.py results/optimizer/checked --elf target/release/examples/tuned
 if [[ $# -gt 0 ]]; then
     python3 tools/verify.py "$elf" --rattle "$upstream" --core 2>target/antt.log || {
         tail -n 30 target/antt.log >&2

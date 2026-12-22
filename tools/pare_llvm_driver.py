@@ -3,7 +3,6 @@
 import inspect
 import json
 import os
-from collections import Counter
 from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
@@ -357,7 +356,7 @@ def synthesize(source, ir, record, name, suffix, rewrite, certify):
         record[f"{name}_kernels"] = [certify(spec) for spec in specs.values()]
     except Exception as exc:
         # A damaged certificate cannot be treated as an ordinary pattern miss.
-        if name in ("mathsynth", "codec_opt", "bitpack", "pixel_math"):
+        if name in ("mathsynth", "codec_opt"):
             raise CertificationError(f"{name}: {exc}") from exc
         raise
     record[f"{name}_cert_ns"] = perf_counter_ns() - start
@@ -424,27 +423,6 @@ def codec_opt(source, ir, record):
     return synthesize(source, ir, record, "codec_opt", ".pare-co.ll", scan, certify)
 
 
-def bitpack(source, ir, record):
-    from pare_x86_bitpack.ir_rewrite import rewrite as bitpack_rewrite
-    from pare_x86_bitpack.proof import certify as bitpack_certify
-
-    def scan(text):
-        return bitpack_rewrite(text, reserved=rewritten_loops(record))
-
-    return synthesize(source, ir, record, "bitpack", ".pare-bp.ll", scan, bitpack_certify)
-
-
-def pixel_math(source, ir, record):
-    from pare_x86_pixel_math.ir_rewrite import rewrite_specs as pixel_rewrite
-    from pare_x86_pixel_math.proof import certify as pixel_certify
-
-    def scan(text):
-        translated, sites, specs, rejected = pixel_rewrite(text, reserved=rewritten_loops(record))
-        return translated, sites, specs, Counter(item["reason"] for item in rejected)
-
-    return synthesize(source, ir, record, "pixel_math", ".pare-pm.ll", scan, pixel_certify)
-
-
 # Insertion order also determines the order of archive members.
 SYNTH_PASSES = {
     "cegis_vec": cegis_vec,
@@ -453,8 +431,6 @@ SYNTH_PASSES = {
     # can introduce those same CRC calls when splitting a fused loop.
     "mathsynth": mathsynth,
     "codec_opt": codec_opt,
-    "bitpack": bitpack,
-    "pixel_math": pixel_math,
 }
 EMBEDDED = tuple(f"pare_{name}_embedded.o" for name in SYNTH_PASSES)
 
@@ -793,12 +769,6 @@ def replacements(ctx, names, td, original=None):
         if leaves["codec_opt"]:
             from pare_x86_codec_opt.proof import embed as codec_embed
             add_leaves("codec_opt", leaves["codec_opt"], codec_embed)
-        if leaves["bitpack"]:
-            from pare_x86_bitpack.proof import embed as bitpack_embed
-            add_leaves("bitpack", leaves["bitpack"], bitpack_embed)
-        if leaves["pixel_math"]:
-            from pare_x86_pixel_math.proof import embed as pixel_embed
-            add_leaves("pixel_math", leaves["pixel_math"], pixel_embed)
     finally:
         report = dict(schema="pare.llvm.build.v1", lto_mode=lto, modules=records)
         if "inline_vec_emission_ns" in ctx:
@@ -1048,12 +1018,6 @@ def run_compiler(rustc, args, stack):
         if b"__pare_co_" in data:
             from pare_x86_codec_opt.proof import linked as codec_linked
             collect("codec_opt", codec_linked)
-        if b"__pare_bp_" in data:
-            from pare_x86_bitpack.proof import linked as bitpack_linked
-            collect("bitpack", bitpack_linked)
-        if b"__pare_pm_" in data:
-            from pare_x86_pixel_math.proof import linked as pixel_linked
-            collect("pixel_math", pixel_linked)
         leaves = archive.audit(out, certs)
         for key, (name, info) in evidence.items():
             leaves[key][name] = info

@@ -1,0 +1,70 @@
+name: CI
+
+# Everything here runs on a stock runner. The AnTT proof replays and the live
+# synthesis suites need a local anthropics/rattle build and are listed in the README.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: nightly-2026-08-15
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust and certificate table
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --release --locked --bins
+      - run: cargo test --locked
+      - name: Check the 85 stored certificates against their digests
+        run: ./target/release/pare-fast --verify-all
+
+  python:
+    name: Python (no AnTT checkout)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: pip install bitwuzla==0.11.1 z3-solver==4.16.0.0 iced-x86==1.22.0 egglog==14.0.0
+      - run: cargo build --release --locked --bins
+      - name: Compile and import every module
+        run: python -B tools/test_imports.py
+      - name: Solver, IR and contract suites
+        env:
+          PARE_FAST_LIMIT_MS: "100"
+        run: |
+          status=0
+          for suite in \
+            test_merge_ood_certs test_pare_fast test_pare_x86opt \
+            test_pare_tv_solver test_pare_fp_tv test_pare_bce test_pare_bce_llvm \
+            test_pare_inline_vec test_pare_v2 test_pare_lto_roundtrip \
+            test_pare_superopt test_pare_llvm_tv test_pare_folds test_fold_search \
+            test_discovery test_optimize test_synthesis test_synth_smt test_specialize \
+            test_remarks test_compact_chart test_scheduled_chart
+          do
+            echo "::group::$suite"
+            python -B "tools/$suite.py" || { status=1; echo "::error::$suite failed"; }
+            echo "::endgroup::"
+          done
+          exit $status
