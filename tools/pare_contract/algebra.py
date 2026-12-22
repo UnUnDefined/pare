@@ -788,7 +788,7 @@ class LoopAlgebra(RegionHack):
     one = True
 
     def accepts(self, region):
-        return region.is_loop and region.complete and len(region.contract["body"]["nodes"]) <= 6000
+        return region.is_loop and region.usable and len(region.contract["body"]["nodes"]) <= 6000
 
     def propose(self, region):
         return next(self.propose_all(region), None)

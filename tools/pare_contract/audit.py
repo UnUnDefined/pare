@@ -8,6 +8,10 @@ condition on numbers.
 `damaged` makes wrong versions of a claim: another operator, a changed bit in a matrix, table, polynomial
 or mask, a missing state, a condition with the other sign. The gate has to refuse each one that the
 oracle can contradict. `census.py audit` does both for the claims `census.py discover` got proved.
+
+`tampered` damages the contract instead of the claim: what it says about calls and about the fast path.
+Such a version has to be refused, unless `harmless` proves that it still says the same: a panic that can never
+happen can be left out.
 """
 import copy
 import json
@@ -476,6 +480,118 @@ def damaged(contract, claim, rng, count=6):
                 g["bytes"] = data.hex()
             out.append((f"same as: {how}", hacks.SameAs(c)))
     return out
+
+
+def tampered(contract, rng):
+    """Wrong versions of a contract with calls, inlined calls or a fallback exit, as (what was done, contract)."""
+    out, nodes = [], contract["body"]["nodes"]
+
+    def change(what, fn):
+        c = copy.deepcopy(contract)
+        if fn(c) is not False:
+            out.append((what, c))
+
+    def without_exit(i, whole=False):
+        def fn(c):
+            c["exits"].pop(i)
+            if "returns" in c:
+                c["returns"] = [j for j, x in enumerate(c["exits"]) if x["target_kind"] == "return"]
+            if whole:
+                c.update(region_mode="full", has_fallback_exit=False)
+                c.pop("fallback"), c.pop("fallback_guard")
+                for r in c["accounting"]["roles"]:
+                    r[1] = "panic_path" if r[1] == "fallback_path" else r[1]
+        return fn
+
+    def other_condition(i):
+        def fn(c):
+            known = [n for n, x in enumerate(nodes) if x["w"] == 1 and x["op"] != "const" and n != c["exits"][i]["cond"]]
+            if not known:
+                return False
+            was, c["exits"][i]["cond"] = c["exits"][i]["cond"], rng.choice(known)
+            if "fallback_guard" in c:
+                c["fallback_guard"] = [c["exits"][j]["cond"] for j in c["fallback"]["exits"]]
+            return was is not None
+        return fn
+
+    calls = [i for i, e in enumerate(contract["effects"]) if e["kind"] == "fn_call"]
+    for i in calls[:3]:
+        e = contract["effects"][i]
+
+        def silent(c, i=i, key="writes"):
+            if not c["effects"][i][key]:
+                return False
+            c["effects"][i][key] = []
+            if key == "writes":  # as if the plugin had never seen the store
+                deps = [dict(d, stores=[s for s in d["stores"] if s != i]) for d in c["footprint"]["dependences"]]
+                c["footprint"]["dependences"] = [d for d in deps if d["stores"]]
+        change("call: writes left out", silent)
+        change("call: reads left out", lambda c, i=i: silent(c, i, "reads"))
+        change("call: other function", lambda c, i=i: c["effects"][i].update(callee="nowhere#fn"))
+        change("call: results left out", lambda c, i=i: False if not c["effects"][i]["returns"] else c["effects"][i].update(returns=[]))
+        if e["can_panic"]:
+            change("call: said not to panic", lambda c, i=i: c["effects"][i].update(can_panic=False, selectors=[], exits=e["exits"][:1]))
+        change("call: dropped", lambda c, i=i: (c["effects"].pop(i), c["footprint"]["ranges"].pop(i)) and None)
+    for i, x in enumerate(contract["exits"]):
+        if "in_call" in x:
+            change("panic in a call: dropped", without_exit(i))
+            change("panic in a call: an ordinary exit", lambda c, i=i: c["exits"][i].update(target_kind="normal" if c["kind"] == "loop" else "return"))
+    if contract["metadata"].get("inlined_calls"):
+        change("inlined call: not mentioned", lambda c: c["metadata"].update(inlined_calls=[]))
+        first = contract["metadata"]["inlined_calls"][0]["inst"]
+        acted = [i for i, e in enumerate(contract["effects"]) if e["inst"] == first and e["kind"] == "store"]
+        if acted:
+            change("inlined call: called pure", lambda c: c["accounting"]["roles"][first].__setitem__(1, "hint"))
+    if schema.guarded(contract):
+        for i in contract["fallback"]["exits"]:
+            change("fast path: exit dropped", without_exit(i, whole=True))
+            change("fast path: other condition", other_condition(i))
+            change("fast path: an ordinary exit", lambda c, i=i: c["exits"][i].update(target_kind="normal" if c["kind"] == "loop" else "return"))
+        change("fast path: said to be whole", lambda c: c.update(region_mode="full"))
+
+        def silently(c):
+            c["region_mode"] = "full"
+            for k in ("fallback", "fallback_guard", "has_fallback_exit"):
+                del c[k]
+        change("fast path: every sign of it removed", silently)
+        change("fast path: guard not the one of the exit", lambda c: c.update(fallback_guard=[(n + 1) % len(nodes) for n in c["fallback_guard"]]))
+    return out
+
+
+def harmless(contract, bad, seed=1):
+    """Does a contract with one exit gone, or with another condition for one exit, still say the same? That is so if the
+    exit is never taken, or if both conditions are always equal. (proved, what a sample shows against it, samples)"""
+    was, now = contract["exits"], bad["exits"]
+    if {k: v for k, v in bad.items() if k not in ("exits", "returns", "fallback_guard")} != {k: v for k, v in contract.items() if k not in ("exits", "returns", "fallback_guard")}:
+        return False, None, 0
+    i = next((i for i, (x, y) in enumerate(zip(was, now)) if x != y), len(now))
+    if now == was[:i] + was[i + 1:]:
+        old, new = was[i]["cond"], None
+    elif len(was) == len(now) and was[i + 1:] == now[i + 1:] and dict(was[i], cond=None) == dict(now[i], cond=None):
+        old, new = was[i]["cond"], now[i]["cond"]
+    else:
+        return False, None, 0
+    if old is None:
+        return False, None, 0
+    region, step, hyps, _ = laws._any_turn(json.dumps(contract))
+    b = region.b
+    x, y = (region.value(n, step.memo, region.frame) if n is not None else b.const(0, 1) for n in (old, new))
+    proved = verify.prove(b, hyps, b.eq(x, y), verify.Stats())
+    o = Oracle(contract, laws.DeadGuard("exit", i) if new is None else laws.DeadGuard("node", new), seed)
+    for _, at in o.walks():
+        o.compared += 1
+        if at[old] != (at[new] if new is not None else 0):
+            return proved, f"exit {i} is taken in one of them only", o.compared
+    return proved, None, o.compared
+
+
+def accepts(contract, others):
+    """Does a contract get past the schema, its own check, and the comparison with the regions it refers to?"""
+    from .region import RegionContract
+    try:
+        return RegionContract(contract, None, {k: RegionContract(c) for k, c in others.items()}).check().ok
+    except (schema.SchemaError, KeyError, IndexError, TypeError, ValueError, verify.Unsupported):
+        return False
 
 
 def audit(contract, claim, seed=1):

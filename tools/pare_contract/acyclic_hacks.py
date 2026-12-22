@@ -201,7 +201,7 @@ class BranchlessCodec(RegionHack):
 
     def accepts(self, region):
         c = region.contract
-        return not region.is_loop and len(c["body"]["nodes"]) <= self.MAX_NODES and not any(e["kind"] == "loop_call" for e in c["effects"])
+        return not region.is_loop and len(c["body"]["nodes"]) <= self.MAX_NODES and region.complete and not any(e["kind"] in schema.CALLS for e in c["effects"])
 
     def propose(self, region):
         c = region.contract
@@ -255,7 +255,7 @@ class DeadGuardElim(RegionHack):
     LIMIT = {"exit": 40, "effect": 8, "node": 8}  # conditions tried per region
 
     def accepts(self, region):
-        return region.complete and len(region.contract["body"]["nodes"]) <= 4000
+        return region.usable and len(region.contract["body"]["nodes"]) <= 4000
 
     def propose(self, region):
         return next(iter(self.propose_all(region)), None)

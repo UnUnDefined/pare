@@ -1,12 +1,15 @@
-"""One object per region the extractor describes, whether it is a loop or a function without loops.
+"""One object per region the extractor describes, whether it is a loop or a whole function.
 
     from pare_contract import region
     for r in region.load("contracts/"):          # a .jsonl file or a directory of them
         print(r.id, r.kind, r.complete, r.llvm)
 
-`RegionContract` adds no facts. It gives both kinds of contract the same shape, finds the nested loops a
-loop calls, and attaches what LLVM made of the function in the end (`pare.llvm_post_opt.v1`). The JSON
+`RegionContract` adds no facts. It gives all kinds of contract the same shape, finds the nested loops and
+the functions a region calls, and attaches what LLVM made of the function in the end (`pare.llvm_post_opt.v1`). The JSON
 stays available as `contract`. Nothing here is proved until `check()` or a plug-in's gate says so.
+
+`complete` means the whole region, whatever happens. A region that is only described up to a call without
+a contract is `guarded` instead, never both. Code that can work with either has to ask for `usable`.
 """
 import functools
 import hashlib
@@ -27,7 +30,7 @@ class RegionContract:
         self.regions = regions if regions is not None else {}  # id -> RegionContract, one compiler process
 
     def __repr__(self):
-        return f"<{self.kind} {self.id}{'' if self.complete else ' incomplete'}>"
+        return f"<{self.kind} {self.id}{'' if self.complete else ' fast path only' if self.guarded else ' incomplete'}>"
 
     kind = property(lambda self: self.contract["kind"])
     is_loop = property(lambda self: self.kind == "loop")
@@ -35,7 +38,9 @@ class RegionContract:
     id = property(lambda self: self.metadata["region_id"])
     function = property(lambda self: self.metadata["function"])
     name = property(lambda self: self.metadata["demangled"])
-    complete = property(lambda self: self.contract["contract_complete"])
+    complete = property(lambda self: schema.full(self.contract))
+    guarded = property(lambda self: self.contract["contract_complete"] and schema.guarded(self.contract))
+    usable = property(lambda self: self.contract["contract_complete"])
     declined = property(lambda self: sorted({u["reason"] for u in self.contract["unaccounted"]}))
 
     @property
@@ -56,13 +61,20 @@ class RegionContract:
 
     @property
     def bounded(self):
-        """Is there an upper bound on the work? A transition_only loop has none."""
-        return not self.is_loop or self.contract["trip"]["trip_bounded"]
+        """Is there an upper bound on the work? A transition_only loop has none, nor has a function that runs one."""
+        if self.is_loop:
+            return self.contract["trip"]["trip_bounded"]
+        return all(e.get("child_bounded", True) and e.get("callee_bounded", True) for e in self.contract.get("effects", ()))
+
+    @property
+    def fallbacks(self):
+        """Exits of a guarded region where it stops being described."""
+        return [x for x in self.contract["exits"] if x["target_kind"] == "fallback"]
 
     @property
     def children(self):
-        """Loops this one runs as a single step (`loop_call`), as regions. None for one without a contract."""
-        return [self.regions.get(e["child"]) for e in self.contract.get("effects", ()) if e["kind"] == "loop_call"]
+        """Regions this one runs as a single step (`loop_call`, `fn_call`). None for one without a contract."""
+        return [self.regions.get(e["child" if e["kind"] == "loop_call" else "callee"]) for e in self.contract.get("effects", ()) if e["kind"] in schema.CALLS]
 
     @property
     def llvm(self):
@@ -79,17 +91,19 @@ class RegionContract:
         return hashlib.sha256(self.text().encode()).hexdigest()
 
     def check(self):
-        """`verify.check_self` on the contract as it is now, and for nested loops, whether what is said
-        about them agrees with their own contracts. Remembered by content, so an edited contract is
+        """`verify.check_self` on the contract as it is now, and for nested loops and called functions, whether
+        what is said about them agrees with their own contracts. Remembered by content, so an edited contract is
         checked again."""
         r = _checked(json.dumps(self.contract, sort_keys=True))
         wrong = self._child_problems()
         return verify.SelfCheck(False, r.problems + wrong, r.stats, r.lost + [("child",)] * len(wrong)) if wrong else r
 
     def _child_problems(self):
-        """A loop_call sums up another region. The outer contract alone cannot show that it does so rightly."""
-        out, nodes = [], self.contract["body"]["nodes"] if self.complete else ()
+        """A call sums up another region. The outer contract alone cannot show that it does so rightly."""
+        out, nodes = [], self.contract["body"]["nodes"] if self.usable else ()
         for i, e in enumerate(self.contract.get("effects", ())):
+            if e["kind"] == "fn_call":
+                out += [f"effect {i}: {e['callee']}: {what}" for what in self._callee_problems(e, nodes)]
             if e["kind"] != "loop_call":
                 continue
             r = self.regions.get(e["child"])
@@ -104,8 +118,51 @@ class RegionContract:
                 out.append(f"effect {i}: the nested loop has other exits")
             if any(schema.writes(x) for x in c["effects"]) and not e["writes"]:
                 out.append(f"effect {i}: the nested loop writes memory")
-            if any(x["reads"] if x["kind"] == "loop_call" else not schema.writes(x) or x["kind"] in schema.COPIES for x in c["effects"]) and not e["reads"]:
+            if any(x["reads"] if x["kind"] in schema.CALLS else not schema.writes(x) or x["kind"] in schema.COPIES for x in c["effects"]) and not e["reads"]:
                 out.append(f"effect {i}: the nested loop reads memory")
+        return out
+
+    def _callee_problems(self, e, nodes):
+        """What an fn_call leaves out or gets wrong about the function."""
+        r = self.regions.get(e["callee"])
+        if r is None or not r.complete or r.is_loop:
+            return ["no complete contract for the called function"]
+        out, c, inner = [], r.contract, r.contract["body"]["nodes"]
+        if [nodes[n]["w"] for n in e["args"]] != [a["w"] for a in c["args"]]:
+            out.append("arguments do not fit")
+        if [nodes[n]["w"] for n in e["returns"]] != [inner[n]["w"] for n in c["exits"][c["returns"][0]]["values"]]:
+            out.append("returned values do not fit")
+        if r.panics and not e["can_panic"]:
+            out.append("it can panic")
+        if e["callee_bounded"] and not r.bounded:
+            out.append("it may run forever")
+        for what, places in (("reads", self._memory_of(c, e, False)), ("writes", self._memory_of(c, e, True))):
+            if -1 not in e[what] and not places <= set(e[what]):
+                out.append(f"it {what} memory that is not listed")
+        return out
+
+    def _memory_of(self, c, e, write):
+        """Objects of this region that the contract c, called by e, reads or writes. -1: could be anything."""
+        out = set()
+
+        def add(o):
+            x = c["objects"][o] if o >= 0 else {"kind": "unknown"}
+            if x["kind"] == "alloca":  # gone when it returns
+                return
+            if x["kind"] == "argument" and x["arg"] < len(e["arg_objects"]):
+                out.add(e["arg_objects"][x["arg"]])
+                return
+            g = c["globals"][x["global"]] if x["kind"] == "global" else None
+            mine = [(i, self.contract["globals"][y["global"]]) for i, y in enumerate(self.contract["objects"]) if y["kind"] == "global"]
+            out.update([i for i, h in mine if g and (g["name"] == h["name"] if g["name"] else g == h)] or [-1])  # without a name: all that could be it
+        for x, r in zip(c["effects"], c["footprint"]["ranges"]):
+            if x["kind"] in schema.CALLS:
+                for o in x["writes" if write else "reads"]:
+                    add(o)
+            elif r["kind"] != "lut":
+                for s in schema.streams(x, r):
+                    if s.write is write:
+                        add(s.object)
         return out
 
     def settled(self):
@@ -113,7 +170,7 @@ class RegionContract:
         return self if self.check().ok else RegionContract(verify.settle(self.contract)[0], self.post_opt, self.regions)
 
     def run(self, args, data, places=None, limit=100000):
-        """Execute the contract on integers, nested loops included."""
+        """Execute the contract on integers, nested loops and called functions included."""
         return verify.run_concrete(self.contract, args, data, places, limit, {k: r.contract for k, r in self.regions.items() if r.complete})
 
 

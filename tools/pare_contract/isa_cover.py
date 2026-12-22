@@ -358,7 +358,7 @@ class ISACover(RegionHack):
     MAX_NODES = 4000
 
     def accepts(self, region):
-        return region.complete and len(region.contract["body"]["nodes"]) <= self.MAX_NODES
+        return region.usable and len(region.contract["body"]["nodes"]) <= self.MAX_NODES
 
     def propose(self, region):
         return next(iter(self.propose_all(region)), None)

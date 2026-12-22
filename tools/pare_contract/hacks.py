@@ -16,6 +16,10 @@ of recognize.py. `Law`, `Cover` and `DeadGuard` are defined and proved in laws.p
 a loop does, an expression that is one machine instruction, a condition that never changes. A new kind
 of claim needs a new branch in `gate`, reviewed like the rest of the checker. A plug-in cannot add one.
 
+A guarded region is only the fast path of a loop or function. Claims about single turns, expressions and
+conditions hold there too, and every proof says in `requires` that they are about the fast path. Claims
+about the region as a whole, `SameAs` and `Named`, are refused.
+
 `prove` stops at the first proof. `discover` asks every plug-in, algebra.py, isa_cover.py and
 acyclic_hacks.py included, and returns everything that got through the gate.
 """
@@ -27,6 +31,9 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pare_contract import laws, recognize, region as regions, schema, verify  # noqa: E402
+
+
+FAST_PATH = "stays on fast path (no fallback call)"
 
 
 @dataclass(frozen=True)
@@ -67,6 +74,7 @@ def gate(region, candidate):
     c, stats = region.contract, []
 
     def result(proved, reason, requires=(), summary=None):
+        requires = (*requires, *([FAST_PATH] if schema.guarded(c) else ()))
         return ProofResult(proved, reason, region.id, region.digest, candidate, tuple(requires),
                            sum(s.queries for s in stats), sum(s.rewritten for s in stats), summary or {})
 
@@ -88,6 +96,8 @@ def gate(region, candidate):
     if why:
         return result(False, why)
     claim = candidate.claim
+    if schema.guarded(c) and type(claim) in (SameAs, Named):
+        return result(False, "only the fast path is described, so nothing is known about the region as a whole")
     if type(claim) is SameAs:
         why = problem(claim.contract, lambda: verify.check_self(claim.contract), "the candidate")
         if why:
@@ -138,7 +148,7 @@ def prove(region, hacks=None):
     """First proof any plug-in gets through the gate, or None. Calls the gate itself, not the plug-in's
     `verify`, so a plug-in that found a way around the rule above gains nothing."""
     for h in hacks if hacks is not None else HACKS:
-        candidate = h.propose(region) if region.complete and h.accepts(region) else None
+        candidate = h.propose(region) if region.usable and h.accepts(region) else None
         result = gate(region, candidate) if candidate is not None else None
         if result is not None and result.proved:
             return result
@@ -164,7 +174,7 @@ def ask(h, region, proofs, refused):
 def discover(region, hacks=None):
     """Every proof every plug-in gets through the gate, about the region without the claims LLVM made and
     nobody could prove (`settled`). Returns (region the proofs are about, proofs)."""
-    if not region.complete:
+    if not region.usable:
         return region, []
     region, proofs = region.settled(), []
     if region.check().ok:
@@ -241,7 +251,7 @@ class SmallTable(RegionHack):
     BITS = 10
 
     def accepts(self, region):
-        if region.is_loop or any(r["kind"] != "lut" for _, r in region.effects):
+        if region.is_loop or region.guarded or any(r["kind"] != "lut" for _, r in region.effects):
             return False
         return all(a["w"] and not a["ptr"] for a in region.args) and 0 < sum(a["w"] for a in region.args) <= self.BITS
 
@@ -279,7 +289,7 @@ class Families(RegionHack):
     name = "loop_family"
 
     def accepts(self, region):
-        return region.is_loop and recognize.plausible(region.contract)
+        return region.is_loop and region.complete and recognize.plausible(region.contract)
 
     def propose(self, region):
         for _, _, m in recognize.guess(region.contract):
