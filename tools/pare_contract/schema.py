@@ -77,6 +77,21 @@ def writes(e):
     return e["kind"] == "store" or e["kind"] in BULK or (e["kind"] == "loop_call" and bool(e["writes"]))
 
 
+def check_operator(op, w, got, where):
+    """The widths `got` of the operands fit the operator and its result of w bits."""
+    for shape, g in zip(OPS[op], got):
+        need(shape != "W" or g == w, f"{where}: {op} operand width")
+        need(shape != "1" or g == 1, f"{where}: {op} condition width")
+    if OPS[op] == "==":
+        need(w == 1 and got[0] == got[1], f"{where}: {op} widths")
+    if op in ("zext", "sext"):
+        need(got[0] < w, f"{where}: {op} must widen")
+    if op == "trunc":
+        need(got[0] > w, f"{where}: trunc must narrow")
+    if op == "crc32c":
+        need(w == 32 and got[1] in (8, 16, 32, 64), f"{where}: crc32c widths")
+
+
 def check_nodes(c):
     nodes, body = c["body"]["nodes"], c["body"]
     effects = c.get("effects", ())
@@ -93,18 +108,7 @@ def check_nodes(c):
             need(op != "const" or 0 <= int(n["v"]) < 1 << w, f"node {i}: constant range")
             continue
         need(op in OPS and len(args) == len(OPS[op]), f"node {i}: operator {op}")
-        got = [nodes[a]["w"] for a in args]
-        for shape, g in zip(OPS[op], got):
-            need(shape != "W" or g == w, f"node {i}: {op} operand width")
-            need(shape != "1" or g == 1, f"node {i}: {op} condition width")
-        if OPS[op] == "==":
-            need(w == 1 and got[0] == got[1], f"node {i}: {op} widths")
-        if op in ("zext", "sext"):
-            need(got[0] < w, f"node {i}: {op} must widen")
-        if op == "trunc":
-            need(got[0] > w, f"node {i}: trunc must narrow")
-        if op == "crc32c":
-            need(w == 32 and got[1] in (8, 16, 32, 64), f"node {i}: crc32c widths")
+        check_operator(op, w, [nodes[a]["w"] for a in args], f"node {i}")
 
 
 def check_range(c, s, ref):

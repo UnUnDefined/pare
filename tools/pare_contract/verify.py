@@ -1587,13 +1587,6 @@ def _check(contract, memory):
         hyps, k = region.entry_hypotheses() + step.facts, None
         if not satisfiable(b, hyps):
             problem("hypotheses are contradictory", "hypotheses")
-        # Exactly one way out: nothing is left over that the contract does not mention.
-        w = max(8, len(step.exits).bit_length() + 1)
-        total = b.const(w, 0)
-        for x in step.exits:
-            total = b.add(total, b.zext(x, w))
-        if not prove(b, hyps, b.eq(total, b.const(w, 1)), stats):
-            problem("exits overlap or leave a case out", "exits")
         for text in _concrete_problems(contract):
             problem(text, "run")
     else:
@@ -1605,6 +1598,14 @@ def _check(contract, memory):
             if p["affine"] and i not in inv.affine:
                 problem(f"phi {i}: affine claim not inductive", "affine", i)
         _count_problems(region, inv, stats, problem)
+    # Exactly one way out, or on to the next turn: nothing is left over that the contract does not mention.
+    ways = [*step.exits, step.back] if contract["kind"] == "loop" else step.exits
+    w = max(8, len(ways).bit_length() + 1)
+    total = b.const(w, 0)
+    for x in ways:
+        total = b.add(total, b.zext(x, w))
+    if not prove(b, hyps, b.eq(total, b.const(w, 1)), stats):
+        problem("exits overlap or leave a case out", "exits")
     for i, (e, r) in enumerate(zip(contract["effects"], contract["footprint"]["ranges"])):
         guard = region.value(e["guard"], step.memo, region.frame)
         if e["kind"] == "loop_call":
@@ -1924,7 +1925,8 @@ def _equivalent_acyclic(ca, cb, vouched_for=True):
         return no("results differ")
     x = b.sym("x", 64)
     elsewhere = hyps + [b.ule(size, b.sub(x, slot)) for slot, size in slots]
-    if any(s.writes for s in steps) and not prove(b, elsewhere, b.eq(*(s.memory.byte(x) for s in steps)), stats):
+    if any(s.writes for s in steps) and not _same_log(b, hyps, *(s.memory.log for s in steps), stats) and \
+            not prove(b, elsewhere, b.eq(*(s.memory.byte(x) for s in steps)), stats):
         return no("memory differs")
     # Bytes the caller vouches for may be read by one side only.
     vouched = [b.ult(b.sub(x, args[i]), b.const(64, n)) for i in args
@@ -2026,14 +2028,19 @@ def equivalent(ca, cb):
         if not _leaves_untouched(b, x, state, k1, inv.step.memory, hyps + [mine, b.inv(other)], result, stats):
             return no("loops leave in different iterations")
     x = b.sym("x", 64)
-    la, lb = ia.step.memory.log, ib.step.memory.log
-    if not (len(la) == len(lb) and all(len(p) == len(q) == 3 and p[1].w == q[1].w and p[2].w == q[2].w and prove(b, hyps, b.eq(p[0], q[0]), stats) and
-                                       prove(b, hyps + [p[0]], b.and_(b.eq(p[1], q[1]), b.eq(p[2], q[2])), stats) for p, q in zip(la, lb))):
+    if not _same_log(b, hyps, ia.step.memory.log, ib.step.memory.log, stats):
         if not prove(b, hyps, b.eq(ia.step.memory.byte(x), ib.step.memory.byte(x)), stats):
             return no("memory differs after an iteration")
     if not prove(b, hyps, b.eq(_touched(b, ia.step.reads, x), _touched(b, ib.step.reads, x)), stats):
         return no("loops read different bytes")
     return Verdict(True, "proved", stats, rel)
+
+
+def _same_log(b, hyps, la, lb, stats):
+    """The same stores, one by one: guard, address and value. Enough for equal memory, and much easier."""
+    return len(la) == len(lb) and all(
+        len(p) == len(q) == 3 and p[1].w == q[1].w and p[2].w == q[2].w and prove(b, hyps, b.eq(p[0], q[0]), stats) and
+        prove(b, hyps + [p[0]], b.and_(b.eq(p[1], q[1]), b.eq(p[2], q[2])), stats) for p, q in zip(la, lb))
 
 
 def _same_outcome(b, hyps, a, c, stats):

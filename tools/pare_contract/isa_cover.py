@@ -1,0 +1,421 @@
+"""Finds pieces of an expression graph that one x86-64 instruction computes.
+
+A piece is a node (the root) and up to a few inner nodes (the leaves) that cut it off from everything
+else. It is run on chosen integers, the constants of an instruction (mask, matrix, table, factor) are read
+off its answers, and `laws.Cover` goes to the gate, which proves the piece equal to the instruction's
+definition in isa.py for every input. Works the same in loops and in functions without loops.
+
+Only pieces of at least MIN_OPS operations count, or with a load from a constant table: below that LLVM's
+own instruction selection does the work. `isa.NATIVE` marks instructions LLVM also finds in larger patterns.
+"""
+import random
+
+from . import isa, laws
+from .fingerprint import Program, _crc32c, interesting
+from .hacks import Candidate, RegionHack
+from .verify import mask
+
+MIN_OPS = 4
+FREE = ("zext", "sext", "trunc", "freeze")
+CUTS = 8  # alternatives kept per node
+
+
+class Piece:
+    """The function a cone computes, on integers."""
+
+    def __init__(self, contract, root, leaves):
+        self.root, self.leaves, self.nodes = root, tuple(leaves), contract["body"]["nodes"]
+        self.widths, self.w = [self.nodes[i]["w"] for i in leaves], self.nodes[root]["w"]
+        self.program = Program(contract, [root], given=leaves)
+        order = [("node", i) for i in leaves]
+        self.ok = all(kind == "node" for kind, _, _ in self.program.atoms)
+        self.place = [order.index((kind, x)) for kind, x, _ in self.program.atoms] if self.ok else []
+        rng = random.Random(4)
+        self.tried = [tuple(interesting(rng, w, j) for w in self.widths) for j in range(10)]
+        self.tried += [tuple(interesting(rng, w, 10) for w in self.widths) for _ in range(30)]
+        for _ in range(8):  # equal and nearly equal inputs decide between look-alikes
+            v = rng.getrandbits(64) >> rng.choice((0, 32, 56))
+            self.tried.append(tuple(v + rng.choice((0, 0, 1, -1)) & mask(w) for w in self.widths))
+        if len(self.widths) == 1 and self.widths[0] <= 8:
+            self.tried = [(v,) for v in range(1 << self.widths[0])]
+        self.got = self.run(self.tried)
+
+    def run(self, rows):
+        return [out[0] for out in self.program.run([tuple(r[k] for k in self.place) for r in rows])]
+
+    def is_(self, f):
+        return all(f(*x) & mask(self.w) == y for x, y in zip(self.tried, self.got))
+
+
+# -- one input -----------------------------------------------------------------------------------
+
+def _linear(p):
+    """(columns, constant) if the piece is affine over GF(2) in its one input."""
+    n = p.widths[0]
+    zero, *cols = p.run([(0,), *((1 << j,) for j in range(n))])
+    cols = [c ^ zero for c in cols]
+    for (x,), y in zip(p.tried, p.got):
+        for j in range(n):
+            if x >> j & 1:
+                y ^= cols[j]
+        if y != zero:
+            return None
+    return cols, zero
+
+
+def one_input(p):
+    n, w = p.widths[0], p.w
+    if len(set(p.got)) == 1:
+        return
+    if p.is_(lambda x: x.bit_count()):
+        yield "popcnt", {}
+    if n in (8, 16, 32, 64):
+        if p.is_(lambda x: (x & -x).bit_length() - 1 if x else n):
+            yield "tzcnt", {}
+        if p.is_(lambda x: n - x.bit_length()):
+            yield "lzcnt", {}
+        for name, f in (("blsi", lambda x: x & -x), ("blsr", lambda x: x & x - 1), ("blsmsk", lambda x: x ^ (x - 1 & mask(n)))):
+            if p.is_(lambda x, f=f: f(x) & mask(n)):
+                yield name, {}
+        if w == n and p.is_(lambda x: -x if x >> n - 1 else x):
+            yield "abs", {}
+    lin = _linear(p) if n <= 128 else None
+    if lin:
+        yield from _by_matrix(p, *lin)
+    if n <= 8:
+        yield from _by_table(p)
+    elif w == 1:
+        yield from _by_set(p)
+    if n % 8 == 0 and n >= 16:
+        yield from _bytes_of(p)
+
+
+def _by_matrix(p, cols, zero):
+    n, w = p.widths[0], p.w
+    if not zero:
+        if n in (16, 32, 64) and n % 16 == 0 and w == n and p.is_(lambda x: int.from_bytes(x.to_bytes(n // 8, "little"), "big")):
+            yield "bswap", {}
+            return
+        if w == n and n in (8, 16, 32, 64):
+            for k in range(1, n):
+                if cols[0] == 1 << k and all(c == 1 << (j + k) % n for j, c in enumerate(cols)):
+                    yield "rol", {"count": k}
+                    return
+        used = [j for j, c in enumerate(cols) if c]
+        single = all(not cols[j] & cols[j] - 1 for j in used)
+        out = [cols[j] for j in used]
+        if single and used and n <= 64:
+            if out == [1 << k for k in range(len(used))]:
+                if used == list(range(used[0], used[0] + len(used))):
+                    yield "bextr", {"start": used[0], "length": len(used)}
+                else:
+                    yield "pext", {"mask": sum(1 << j for j in used)}
+                return
+            if used == list(range(len(used))) and out == sorted(out) and w <= 64 and len(used) > 1:
+                yield "pdep", {"mask": sum(out)}
+                return
+        if n <= 64 and cols[0].bit_count() > 1 and all(c == cols[0] << j & mask(w) for j, c in enumerate(cols)):
+            yield "pclmulqdq", {"by": cols[0]}
+        # A factor with bits that only show up higher: read it off all columns.
+        if n <= 64 and w > n and all(c == cols[0] << j & mask(w) for j, c in enumerate(cols)) and cols[0].bit_count() > 1:
+            return
+    if n % 8 == 0 and w == n:  # the same 8 by 8 matrix on every byte
+        first = [c & 255 for c in cols[:8]]
+        if all(cols[8 * b + j] == first[j] << 8 * b for b in range(n // 8) for j in range(8)) and zero == int.from_bytes(bytes([zero & 255]) * (n // 8), "little"):
+            rows = [sum((first[j] >> i & 1) << j for j in range(8)) for i in range(8)]
+            if any(r & r - 1 for r in rows) or rows != [1 << i for i in range(8)]:
+                yield "gf2p8affineqb", {"matrix": rows, "constant": zero & 255}
+
+
+def _class_test(table, **how):
+    """Two lookups that share a bit exactly on the bytes with a nonzero entry: at most 8 different rows of 16."""
+    rows = [tuple(map(bool, table[hi << 4:(hi << 4) + 16])) for hi in range(16)]
+    kinds = sorted(set(rows) - {(False,) * 16})
+    if 0 < len(kinds) <= 8:
+        low = [sum(1 << k for k, r in enumerate(kinds) if r[lo]) for lo in range(16)]
+        yield "pshufb_pair", {"low": low, "high": [1 << kinds.index(r) if r in kinds else 0 for r in rows], **how}
+
+
+def _by_table(p):
+    n, w = p.widths[0], p.w
+    table = p.run([(x,) for x in range(1 << n)])
+    if w == 1:
+        ones = [x for x, v in enumerate(table) if v]
+        zeros = [x for x, v in enumerate(table) if not v]
+        for some, inside in ((ones, True), (zeros, False)):
+            if some and some == list(range(some[0], some[0] + len(some))):
+                yield "in_range", {"lo": some[0], "hi": some[-1], "inside": inside}
+                return
+        if n >= 6 and ones and ones[-1] < 64:
+            yield "bt", {"mask": sum(1 << x for x in ones)}
+        if n == 8:
+            yield from _class_test(table, test=True)
+        return
+    if max(table) < 256:
+        if n <= 4:
+            yield "pshufb", {"table": [table[x] if x < len(table) else 0 for x in range(16)]}
+        elif n == 8 and all(v == (0 if x > 127 else table[x & 15]) for x, v in enumerate(table)):
+            yield "pshufb", {"table": table[:16]}
+        elif n == 8 and all(v == table[x & 15] for x, v in enumerate(table)):
+            yield "pshufb", {"table": table[:16], "nibble": "low"}
+        elif n == 8 and all(v == table[x & 240] for x, v in enumerate(table)):
+            yield "pshufb", {"table": table[::16], "nibble": "high"}
+        elif n == 8:
+            low, high = [0] * 16, [0] * 16  # f(x) = low[x & 15] & high[x >> 4], if there is such a pair
+            for x, v in enumerate(table):
+                low[x & 15] |= v
+                high[x >> 4] |= v
+            if all(low[x & 15] & high[x >> 4] == v for x, v in enumerate(table)) and len(set(table)) > 2:
+                yield "pshufb_pair", {"low": low, "high": high}
+            elif len(set(table)) == 2 and 0 in table:
+                yield from _class_test(table, hit=max(table))
+
+
+def _by_set(p):
+    """A test of a wide number: a range, or a few numbers below 64."""
+    n = p.widths[0]
+    small = p.run([(x,) for x in range(64)])
+    if any(small) and p.is_(lambda x: small[x] if x < 64 else 0):
+        ones = [x for x, v in enumerate(small) if v]
+        if ones == list(range(ones[0], ones[0] + len(ones))) and ones[-1] < 63:
+            yield "in_range", {"lo": ones[0], "hi": ones[-1]}
+        else:
+            yield "bt", {"mask": sum(1 << x for x in ones)}
+    bounds, stack, seen = {0, 1 << n}, [p.root], set()
+    while stack:
+        i = stack.pop()
+        if i in seen or i in p.leaves:
+            continue
+        seen.add(i)
+        if p.nodes[i]["op"] == "const" and p.nodes[i]["w"] >= n:
+            v = int(p.nodes[i]["v"])
+            bounds |= {v, v + 1, -v, 1 - v}
+        stack += p.nodes[i].get("a", ())
+    consts = sorted(bounds)[:40]
+    points = sorted({a + b & mask(n) for a in consts for b in consts} | {0})
+    values = p.run([(x,) for x in points])
+    for truth in (1, 0) if len(set(values)) == 2 else ():
+        inside = [x for x, v in zip(points, values) if v == truth]
+        if inside and all(v == truth for x, v in zip(points, values) if inside[0] <= x <= inside[-1]):
+            after = next((x for x in points if x > inside[-1]), 1 << n)
+            yield "in_range", {"lo": inside[0], "hi": after - 1, "inside": bool(truth)}
+
+
+def _bytes_of(p):
+    """Tests and sums over the bytes of one word."""
+    n, w = p.widths[0], p.w
+    size = n // 8
+    split = lambda x: x.to_bytes(size, "little")  # noqa: E731
+    if w == 1:
+        for truth in (1, 0):
+            if p.is_(lambda x: any(v > 127 for v in split(x)) == truth) and truth:
+                yield "any_byte_high", {}
+        fill = p.run([(int.from_bytes(bytes([v]) * size, "little"),) for v in range(256)])
+        if sum(fill) == 1:
+            yield "any_byte_equal", {"byte": fill.index(1)}
+    if p.is_(lambda x: sum((v >> 7) << i for i, v in enumerate(split(x)))):
+        yield "pmovmskb", {}
+    if n in (16, 32, 64) and p.is_(lambda x: sum(split(x))):
+        yield "psadbw_zero", {}
+
+
+# -- two and three inputs ------------------------------------------------------------------------
+
+def _lanes(op, x, y, w, lane):
+    return sum(op(x >> i & mask(lane), y >> i & mask(lane)) << i for i in range(0, w, lane))
+
+
+def two_inputs(p):
+    (n, k), w = p.widths, p.w
+    if w == 1:
+        if k == 8 and n % 8 == 0 and n >= 16 and p.is_(lambda x, y: y in x.to_bytes(n // 8, "little")):
+            yield "any_byte_equal", {}
+        return
+    if n == k == w and w >= 8:
+        high = 1 << w - 1
+        flip = lambda f: lambda x, y: f(x ^ high, y ^ high) ^ high  # noqa: E731
+        for name, f, g in (("min", min, flip(min)), ("max", max, flip(max))):
+            if p.is_(f):
+                yield name, {}
+            if p.is_(g):
+                yield name, {"signed": True}
+        if p.is_(lambda x, y: abs(x - y)):
+            yield "absdiff", {}
+        if p.is_(lambda x, y: min(x + y, mask(w))):
+            yield "add_sat", {}
+        if p.is_(lambda x, y: max(x - y, 0)):
+            yield "sub_sat", {}
+        if w in (8, 16):
+            for down in (False, True):
+                if p.is_(lambda x, y: x + y + (not down) >> 1):
+                    yield "pavg", {"down": down}
+        if w >= 16 and w % 8 == 0:
+            if p.is_(lambda x, y: _lanes(lambda a, b: a + b & 255, x, y, w, 8)):
+                yield "paddb", {}
+            if p.is_(lambda x, y: _lanes(lambda a, b: a - b & 255, x, y, w, 8)):
+                yield "psubb", {}
+            for lane in (8, 16):
+                if w > lane:
+                    for name, f in (("min", min), ("max", max), ("add_sat", lambda a, b, lane=lane: min(a + b, mask(lane))), ("sub_sat", lambda a, b: max(a - b, 0))):
+                        if p.is_(lambda x, y: _lanes(f, x, y, w, lane)):
+                            yield name, {"lane": lane}
+    if n == k:
+        if p.is_(lambda x, y: ~x & y):
+            yield "andn", {}
+        if n in (32, 64) and w > n and p.is_(lambda x, y: x * y):
+            yield "mulx", {}
+    if n == w and w in (8, 16, 32, 64) and p.is_(lambda x, y: x << y % w | x >> (w - y % w) if y % w else x):
+        yield "rol", {}
+    if n == w == 32 and k in (8, 16, 32, 64) and p.is_(lambda x, y: _crc32c(x, y, k)):
+        yield "crc32", {}
+    if n <= 64 and k <= 64 and max(n, k) >= 8:
+        def product(x, y):
+            out = 0
+            while y:
+                out ^= x * (y & -y)
+                y &= y - 1
+            return out
+        if p.is_(product):
+            yield "pclmulqdq", {}
+
+
+def three_inputs(p):
+    a, b, c = p.widths
+    if a == b == c == p.w and p.w >= 8:
+        imm = p.run([(0xF0, 0xCC, 0xAA)])[0] & 255
+        if any(all(imm >> i & 1 == imm >> (i ^ bit) & 1 for i in range(8)) for bit in (1, 2, 4)):
+            return  # one input does not matter
+        pick = lambda x, y, z: sum((imm >> ((x >> i & 1) << 2 | (y >> i & 1) << 1 | z >> i & 1) & 1) << i for i in range(p.w))  # noqa: E731
+        if p.is_(pick):
+            yield "vpternlog", {"imm": imm}
+    if a == b in (8, 16, 32, 64) and c == 1:
+        for name, part, sign in (("adc", 0, 1), ("adc_carry", 1, 1), ("sbb", 0, -1), ("sbb_borrow", 1, -1)):
+            if (p.w == 1 if part else p.w == a) and p.is_(lambda x, y, z: (x + sign * (y + z) >> a & 1) if part else x + sign * (y + z)):
+                yield name, {}
+
+
+# -- many small inputs ---------------------------------------------------------------------------
+
+SUMS = ("add", "sub", "mul", "shl", "zext", "trunc", "gep", "freeze")
+
+
+def dot_leaves(nodes, root):
+    """The leaves of a sum with constant factors, or None."""
+    out, stack, seen = [], [root], set()
+    while stack:
+        i = stack.pop()
+        if i in seen:
+            continue
+        seen.add(i)
+        x = nodes[i]
+        op = x["op"]
+        if op == "const":
+            continue
+        factor = op in ("mul", "shl") and any(nodes[a]["op"] == "const" for a in x["a"][0 if op == "mul" else 1:])
+        if op in ("add", "sub", "zext", "trunc", "gep", "freeze") and x["w"] > 8 or factor and x["w"] > 8:
+            stack += x["a"]
+        else:
+            out.append(i)
+        if len(out) > 32:
+            return None
+    return sorted(out)
+
+
+def many_inputs(p):
+    if all(n == 8 for n in p.widths):
+        zero = p.run([(0,) * len(p.widths)])[0]
+        weights = [p.run([tuple(int(i == j) for j in range(len(p.widths)))])[0] - zero & mask(p.w) for i in range(len(p.widths))]
+        weights = [k - (1 << p.w) if k >> p.w - 1 else k for k in weights]
+        if not zero and all(-64 <= k < 64 and k for k in weights) and p.is_(lambda *x: sum(a * k for a, k in zip(x, weights))):
+            yield "pmaddubsw", {"weights": weights}
+
+
+# -- plug-in -------------------------------------------------------------------------------------
+
+def cuts(contract, limit=3, tables=True):
+    """For every node, a few sets of at most `limit` nodes that cut it off. Constants do not count. A load from
+    a constant table is an operation on its offset, if `tables` are wanted."""
+    out = []
+    for i, x in enumerate(contract["body"]["nodes"]):
+        if x["op"] == "const":
+            out.append([frozenset()])
+            continue
+        mine, under = [frozenset((i,))], laws.below(contract, i) if tables else x.get("a")
+        if under and all(a < i for a in under):
+            merged = [frozenset()]
+            for a in under:
+                merged = {p | q for p in merged for q in out[a] if len(p | q) <= limit}
+                merged = sorted(merged, key=lambda s: (len(s), sum(s)))[:CUTS * 2]
+            wide = [c for c in merged if not any(d < c for d in merged)]
+            mine = wide[:CUTS] + mine
+        out.append(mine)
+    return out
+
+
+class ISACover(RegionHack):
+    """Pieces of a region that are one instruction."""
+    name = "isa_cover"
+    MAX_NODES = 4000
+
+    def accepts(self, region):
+        return region.complete and len(region.contract["body"]["nodes"]) <= self.MAX_NODES
+
+    def propose(self, region):
+        return next(iter(self.propose_all(region)), None)
+
+    def _live(self, c):
+        """Nodes the turn actually uses: what the contract keeps for its own bookkeeping does not count."""
+        nodes, body = c["body"]["nodes"], c["body"]
+        stack = [x["cond"] for x in c["exits"]] + [p["next"] for p in body.get("phis", ()) if not p["affine"]]
+        stack += [n for x in c["exits"] for n in x.get("values", ())] + [n for x in c["exits"] for some in x.get("live_outs", ()) for n in some]
+        for e in c["effects"]:
+            stack += [e[k] for k in ("guard", "addr", "value", "len", "val", "dst", "src", "lhs", "rhs", "ptr") if k in e] + list(e.get("args", ()))
+        seen = set()
+        while stack:
+            i = stack.pop()
+            if i not in seen:
+                seen.add(i)
+                stack += nodes[i].get("a", ())
+        return seen
+
+    def propose_all(self, region):
+        c = region.contract
+        nodes = c["body"]["nodes"]
+        live, done, out = self._live(c), set(), []
+        sets = cuts(c)
+        for root in sorted(live, reverse=True):  # largest pieces first
+            x = nodes[root]
+            if root in done or not laws.below(c, root) or x["op"] in FREE or x["w"] > 128:
+                continue
+            options = sorted((s for s in sets[root] if s and root not in s), key=lambda s: (len(s), sum(s)))
+            found = None
+            wide = dot_leaves(nodes, root) if x["op"] in SUMS and 8 < x["w"] <= 32 else None
+            if wide and len(wide) > 2 and all(nodes[i]["w"] == 8 for i in wide):
+                found = self._try(c, root, wide, (many_inputs,), done)
+            for s in options if found is None else ():
+                found = self._try(c, root, sorted(s), ({1: one_input, 2: two_inputs, 3: three_inputs}[len(s)],), done)
+                if found:
+                    break
+            if found:
+                out.append(found)
+        return out
+
+    def _try(self, c, root, leaves, finders, done):
+        nodes = c["body"]["nodes"]
+        inside = laws.cone(c, root, set(leaves))
+        if not inside or not any(nodes[i]["op"] == "load" for i in inside) and sum(nodes[i]["op"] not in FREE for i in inside) < MIN_OPS or any(nodes[i]["w"] > 128 for i in (*leaves, *inside)):
+            return None
+        orders = [leaves] if len(leaves) != 2 else [leaves, leaves[::-1]]
+        if len(leaves) == 3:
+            orders = [sorted(leaves, key=lambda i: (nodes[i]["w"] == 1, i)), sorted(leaves, key=lambda i: (nodes[i]["w"] == 1, -i))]
+        for order in orders:
+            p = Piece(c, root, order)
+            if not p.ok:
+                return None
+            for find in finders:
+                for op, params in find(p):
+                    claim = laws.Cover(root, tuple(order), op, params)
+                    if laws.check(c, claim, sure=False).ok:
+                        done |= inside
+                        return Candidate(self.name, claim)
+        return None
