@@ -1,6 +1,4 @@
-// =============================================================================
-// Minimal, Zero-Dependency FIPS 180-4 SHA-256 (verified in self-test!)
-// =============================================================================
+//! FIPS 180-4 SHA-256 without dependencies.
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -80,4 +78,24 @@ pub fn sha256_hex(data: &[u8]) -> String {
         let _ = write!(&mut out, "{word:08x}");
     }
     out
+}
+
+#[test]
+fn known_digests() {
+    for (data, digest) in [
+        (
+            vec![],
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ),
+        (
+            b"abc".to_vec(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+        (
+            vec![b'a'; 1_000_000],
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+        ),
+    ] {
+        assert_eq!(sha256_hex(&data), digest);
+    }
 }

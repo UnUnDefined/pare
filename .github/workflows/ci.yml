@@ -1,7 +1,7 @@
 name: CI
 
-# Everything here runs on a stock runner. The AnTT proof replays and the live
-# synthesis suites need a local anthropics/rattle build and are listed in the README.
+# Everything here runs on a stock runner. The suites that prove kernels need a
+# local anthropics/rattle build and are described in the README.
 
 on:
   push:
@@ -21,9 +21,9 @@ env:
 
 jobs:
   rust:
-    name: Rust and certificate table
+    name: Rust
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Install the pinned toolchain
@@ -32,11 +32,9 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --release --locked --bins
       - run: cargo test --locked
-      - name: Check the 85 stored certificates against their digests
-        run: ./target/release/pare-fast --verify-all
 
   python:
-    name: Python (no AnTT checkout)
+    name: Python (no proof checker)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -45,26 +43,18 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install the pinned toolchain
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - run: pip install bitwuzla==0.11.1 z3-solver==4.16.0.0 iced-x86==1.22.0 egglog==14.0.0
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools
+      - run: pip install bitwuzla==0.11.1 z3-solver==4.16.0.0 iced-x86==1.22.0
       - run: cargo build --release --locked --bins
       - name: Compile and import every module
-        run: python -B tools/test_imports.py
-      - name: Solver, IR and contract suites
-        env:
-          PARE_FAST_LIMIT_MS: "100"
-        run: |
-          status=0
-          for suite in \
-            test_merge_ood_certs test_pare_fast test_pare_x86opt \
-            test_pare_tv_solver test_pare_fp_tv test_pare_bce test_pare_bce_llvm \
-            test_pare_inline_vec test_pare_v2 test_pare_lto_roundtrip \
-            test_pare_superopt test_pare_llvm_tv test_pare_folds test_fold_search \
-            test_discovery test_optimize test_synthesis test_synth_smt test_specialize \
-            test_remarks test_compact_chart test_scheduled_chart
-          do
-            echo "::group::$suite"
-            python -B "tools/$suite.py" || { status=1; echo "::error::$suite failed"; }
-            echo "::endgroup::"
-          done
-          exit $status
+        run: python3 -B tools/test_imports.py
+      - name: IR layer
+        run: python3 -B tools/test_pare_tv_flow.py
+      - name: Solver boundary
+        run: python3 -B tools/test_pare_tv_solver.py
+      - name: Slice facts
+        run: python3 -B tools/test_pare_inline_vec.py
+      - name: Driver units and codegen
+        run: python3 -B tools/test_pare_iter15_driver_e2e.py Units Codegen
+      - name: Machine-code optimizer
+        run: python3 -B tools/test_pare_x86opt.py

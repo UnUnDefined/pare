@@ -12,9 +12,10 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pare_cargo_wrap import ROOT, build_wrapper
+import pare_llvm_driver
 from pare_x86_cegis_vec import cegis_synth, proof, smt_verify
 from pare_x86_cegis_vec.ir_rewrite import rewrite
+from test_pare_inline_vec_e2e import ROOT, build_wrapper
 from unittest.mock import patch
 
 WRAPPER = ROOT / "tools/pare_x86_cegis_vec/bin/pare-rustc"
@@ -224,8 +225,6 @@ class Live(unittest.TestCase):
             PARE_PYTHON=sys.executable,
             PARE_CACHE=str(cls.cache),
             PARE_STRICT="1",
-            PARE_SIMD="0",
-            PARE_BCE="0",
             PARE_CEGIS_VEC="1",
             PARE_CRATES="case",
         )
@@ -343,7 +342,7 @@ class Live(unittest.TestCase):
             )
 
     def test_auto(self):
-        exe, mods, leaves = self.compile("auto", PARE_CEGIS_VEC=None, PARE_AUTO="1", PARE_SIMD=None)
+        exe, mods, leaves = self.compile("auto", PARE_CEGIS_VEC=None, PARE_AUTO="1")
         self.assertTrue(leaves)
         for m in mods:
             self.assertIn("loopsynth_sites", m)
@@ -396,8 +395,6 @@ class Live(unittest.TestCase):
             path.write_bytes(original)
 
     def test_mutated_elf(self):
-        import pare_cert_archive
-
         binary = self.root / "tampered"
         data = bytearray(self.exe.read_bytes())
         data[next(iter(self.leaves.values()))["offset"]] ^= 1
@@ -406,7 +403,7 @@ class Live(unittest.TestCase):
 
         with patch.dict(os.environ, PARE_CACHE=str(self.cache), PARE_STRICT="1"):
             with self.assertRaisesRegex(ValueError, "linked bytes"):
-                pare_cert_archive.audit(binary, {c["cert_key"]: c for c in linked(binary)})
+                pare_llvm_driver.audit(binary, {c["cert_key"]: c for c in linked(binary)})
 
     def test_ir_tamper(self):
         path = Path(self.mods[0]["ir"]).with_suffix(".pare-cv.ll")
@@ -627,7 +624,7 @@ def composition(name, extra, settings):
 for mode in ("thin", "fat"):
     setattr(Live, "test_" + mode, composition(mode, ["-Clto=" + mode], {}))
 Live.test_combined = composition(
-    "combined", [], dict(PARE_BCE="1", PARE_INLINE_VEC="1", PARE_LOOPSYNTH="1", PARE_X86OPT="1")
+    "combined", [], dict(PARE_INLINE_VEC="1", PARE_LOOPSYNTH="1", PARE_X86OPT="1")
 )
 
 

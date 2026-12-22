@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Live Pare wrapper tests for CodecOpt and the PARE_AUTO pass chain on x86-64 Linux."""
+"""The driver on x86-64 Linux: IR and LTO binding, codegen, CodecOpt and the PARE_AUTO chain."""
 
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess as sp
 import sys
 import tempfile
 import unittest
 from hashlib import sha256
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import pare_llvm_driver
-from pare_cargo_wrap import build_wrapper
+import pare_llvm_driver as driver
 from pare_x86_codec_opt.shapes import SHAPES
+from test_pare_inline_vec_e2e import build_wrapper
 from test_pare_mathsynth_driver_e2e import FLAGS, MIXED, read, run
 
 SCALAR = ["-Cno-vectorize-loops", "-Cno-vectorize-slp"]
@@ -127,10 +130,159 @@ fn main() {
 STAGES = ("cegis_vec", "loopsynth", "mathsynth", "codec_opt")
 
 
-class Pipeline(unittest.TestCase):
+class Units(unittest.TestCase):
+    """Which IR belongs to which object. Needs neither proofs nor a compiler."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
     def test_auto_pass_list(self):
-        # PARE_AUTO=1 enables exactly these, in this order, after the SIMD planner.
-        self.assertEqual(tuple(pare_llvm_driver.SYNTH_PASSES), STAGES)
+        # PARE_AUTO=1 enables exactly these, in this order.
+        self.assertEqual(tuple(driver.SYNTH_PASSES), STAGES)
+        self.assertEqual({name for name, _ in driver.FAMILIES.values()}, set(STAGES))
+
+    def test_lto_modes_and_external_linker(self):
+        flags = driver.codegen_flags(["-O", "--codegen=target_cpu=x86-64-v3", "-C", "lto", "-Clto=thin"])
+        self.assertEqual(list(flags), ["opt-level=2", "target-cpu=x86-64-v3", "lto", "lto=thin"])
+        self.assertEqual(driver.lto_options(["lto", "linker_plugin_lto=no"]), ("fat", False, False))
+        self.assertEqual(driver.lto_options(["lto=thin", "embed-bitcode=yes"]), ("thin", False, True))
+        self.assertEqual(
+            driver.lto_options(["lto=thin", "lto=off", "embed_bitcode=no", "linker-plugin-lto"]),
+            ("off", True, False),
+        )
+        with (
+            mock.patch.dict(os.environ, PARE_STRICT_LTO="1"),
+            mock.patch.object(driver, "compile_rustc") as compiler,
+        ):
+            args = ["--crate-type=rlib", "-Clinker-plugin-lto", "--crate-name=dep"]
+            driver.run_rustc("rustc", args)
+            compiler.assert_called_once_with("rustc", *args)
+            with self.assertRaisesRegex(SystemExit, "external linker-plugin-lto"):
+                driver.run_rustc("rustc", ["--test", "-Clinker-plugin-lto", "--crate-name=app"])
+
+    def test_thin_default_skips_large_runtime(self):
+        report = self.root / "report.json"
+        ctx = dict(lto_mode="thin", out=str(self.root / "app"), previous={}, report=str(report))
+        members = []
+        for crate in ("core", "std", "gimli", "dep"):
+            ident = f"{crate}-abc.{crate}.def-cgu.0.rcgu.o"
+            members.append(f"app.{ident}.rcgu.o")
+            ir = (self.root / members[-1]).with_suffix(".ll")
+            ir.write_text(f"; ModuleID = '{ident}'\n")
+        with mock.patch.dict(os.environ, {"PARE_STRICT": "1"}, clear=True):
+            for selection, expected in [(None, {"core", "dep"}), ("core,std", {"core", "std"})]:
+                if selection:
+                    os.environ["PARE_CRATES"] = selection
+                self.assertEqual(driver.replacements(ctx, members, self.root, None), {})
+                modules = json.loads(report.read_bytes())["modules"]
+                self.assertEqual({m["crate"] for m in modules if m["ir"]}, expected)
+            with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+                driver.replacements(ctx, [members[0], members[0]], self.root, None)
+
+    def test_exact_fresh_module(self):
+        out = self.root / "app-hash"
+        for ident in ("app.abc-cgu.0", "scan_dep-abc123.scan_dep.def456-cgu.03.rcgu.o"):
+            member = f"{out.name}.{ident}.rcgu.o"
+            ir = (self.root / member).with_suffix(".ll")
+            ir.write_text(f"; ModuleID = '{ident}'\n")
+            self.assertEqual(driver.module_ir(out, member, False, {}), ir)
+            previous = {ir.name: driver.stamp(ir)}
+            with self.assertRaisesRegex(ValueError, "missing"):
+                driver.module_ir(out, member, False, previous)
+            ir.write_text("; ModuleID = 'other'\n")
+            with self.assertRaisesRegex(ValueError, "mismatched"):
+                driver.module_ir(out, member, False, previous)
+            short = self.root / (out.name + ".ll")
+            short.write_text(f"; ModuleID = '{ident}'\n")
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                driver.module_ir(out, member, True, {})
+            self.assertEqual(
+                driver.module_ir(out, member, True, {ir.name: driver.stamp(ir)}), short
+            )
+            with self.assertRaises(ValueError):
+                driver.module_ir(out, "../" + member, False, {})
+
+
+class Codegen(unittest.TestCase):
+    """pare-llvm must emit what rustc would have. Exact bytes need rustc's own llc, from the
+    llvm-tools component or in pare-tools/ beside pare-llvm."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.llvm = build_wrapper().with_name("pare-llvm")
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def assemble(self, text, *options):
+        ir, obj = self.root / "probe.ll", self.root / "probe.o"
+        ir.write_text('target triple = "x86_64-unknown-linux-gnu"\n' + text)
+        sp.run([self.llvm, "compile-ll", ir, *options, "--verify", "-o", obj], check=True)
+        return sp.check_output(["objdump", "-d", obj], text=True)
+
+    def test_function_and_data_sections(self):
+        source = """
+#[no_mangle] pub static mut COUNTER: u64 = 2;
+#[no_mangle] pub static TABLE: [u8; 5] = [1,2,3,4,5];
+#[no_mangle] pub fn add(x:u64)->u64 { x.wrapping_add(3) }
+#[no_mangle] pub fn sub(x:u64)->u64 { x.wrapping_sub(3) }
+#[no_mangle] #[link_section=".text.custom"] pub fn custom() -> i32 {7}
+"""
+        cmd = ["rustc", "--crate-type=lib", "--edition=2021", "--crate-name=probe", "-Copt-level=3",
+               "-Ccodegen-units=1", "-Cllvm-args=-preserve-ll-uselistorder", "--emit=llvm-ir,obj", "-"]
+        sp.run(cmd, cwd=self.root, input=source, text=True, check=True)
+        native, obj = self.root / "probe.o", self.root / "new.o"
+        sp.run([self.llvm, "compile-ll", self.root / "probe.ll", "-o", obj], check=True)
+
+        def sections(path):
+            text = sp.check_output(["readelf", "-SW", path], text=True)
+            return re.findall(r"\]\s+(\.[^ ]+)\s", text)
+
+        self.assertCountEqual(sections(obj), sections(native))
+        self.assertEqual(obj.read_bytes(), native.read_bytes())
+        # Also exercise the C ABI on installations with only a local llc.
+        copy = self.root / "pare-llvm"
+        shutil.copy2(self.llvm, copy)
+        sp.run([copy, "compile-ll", self.root / "probe.ll", "-o", obj], check=True)
+        self.assertCountEqual(sections(obj), sections(native))
+        self.assertLessEqual(
+            {".text.add", ".text.sub", ".text.custom", ".data.COUNTER", ".rodata.TABLE"},
+            set(sections(native)),
+        )
+
+    def test_target_attributes_and_overrides(self):
+        vector = """
+define void @double(ptr %p, ptr %q) ATTR {
+  %x = load <8 x i32>, ptr %p, align 1
+  %y = add <8 x i32> %x, %x
+  store <8 x i32> %y, ptr %q, align 1
+  ret void
+}
+"""
+        baseline = vector.replace("ATTR", '"target-cpu"="x86-64"')
+        fast = vector.replace("ATTR", '"target-cpu"="x86-64" "target-features"="+avx2"')
+        for ir, args in [
+            (baseline, []),
+            (vector.replace("ATTR", ""), []),
+            (fast, ["--cpu", "generic"]),
+            (fast, ["--cpu", "x86-64"]),
+            (baseline, ["--cpu", "native", "--features", "-avx2,-avx"]),
+        ]:
+            with self.subTest(args=args):
+                asm = self.assemble(ir, *args)
+                self.assertIn("paddd", asm)
+                self.assertNotRegex(asm, r"[%][yz]mm|\bvpaddd\b")
+        for ir, args in [
+            (fast, []),
+            (baseline, ["--cpu", "x86-64-v3"]),
+            (baseline, ["--cpu", "haswell"]),
+            (baseline, ["--features", "+avx2"]),
+        ]:
+            with self.subTest(args=args):
+                self.assertRegex(self.assemble(ir, *args), r"\bvpaddd\b.*%ymm")
+        mixed = self.assemble(fast + baseline.replace("@double", "@portable"))
+        self.assertIn("%ymm", mixed.split("<portable>:")[0])
+        self.assertNotIn("%ymm", mixed.split("<portable>:")[1])
 
 
 class Driver(unittest.TestCase):
@@ -206,7 +358,7 @@ class Driver(unittest.TestCase):
         folder.mkdir(exist_ok=True)
         src = folder / "codecs.rs"
         src.write_text(CODEC)
-        env = self.env(False, PARE_CODEC_OPT="1", PARE_SIMD="0", PARE_BCE="0")
+        env = self.env(False, PARE_CODEC_OPT="1")
         run([self.wrapper, "rustc", *FLAGS, "--crate-type=rlib", src, "--out-dir", folder], env)
         (mod,) = read(folder / "codecs", ".pare-ir.json")["modules"]
         self.assertNotIn("mathsynth_sites", mod)
@@ -386,8 +538,6 @@ fn main() {
             PARE_CODEC_OPT="1",
             PARE_STRICT="0",
             PARE_CACHE=str(folder),
-            PARE_SIMD="0",
-            PARE_BCE="0",
         )
         self.assertIn("invalid MathSynth proof cache", err)
 
@@ -512,20 +662,30 @@ fn main(){let mut bytes=std::hint::black_box([1;1024]); invert(&mut bytes); asse
                 for mod in read(folder / "plain", ".pare-ir.json")["modules"]:
                     self.assertFalse(mod["compile_ns"])
 
-    def test_roundtrip(self):
+    def test_thin_test_harness(self):
         folder = self.root / self._testMethodName
         folder.mkdir()
-        src = folder / "case.rs"
-        src.write_text('fn main() {println!("{}", std::hint::black_box(17u64).rotate_left(5));}')
-        cmd = ["rustc", *FLAGS, src, "--out-dir", folder]
-        run(
-            [self.wrapper, *cmd],
-            self.env(False, PARE_ENABLE="1", PARE_MODE="ir", PARE_ROUNDTRIP="1"),
-        )
-        prior = read(folder / "case", ".pare-ir.json")["modules"][0]["object_sha256"]
-        mod = self.compile(src.read_text(), flags=[], PARE_ROUNDTRIP="1")[0]["modules"][0]
-        self.assertEqual(mod["object_sha256"], prior)
-        self.assertFalse(any(k + "_sites" in mod for k in STAGES))
+        src = folder / "harness.rs"
+        src.write_text("""
+#[inline(never)]
+pub fn search(s: &[u8], delim: u8) -> usize {
+    s.iter().position(|&b| b == delim).unwrap_or(s.len())
+}
+#[test]
+fn check() {
+    let bytes = std::hint::black_box([42u8; 384]);
+    // With a known length LLVM unrolls the loop, and no pass would see it.
+    assert_eq!(search(std::hint::black_box(&bytes[..]), std::hint::black_box(7)), 384);
+}
+""")
+        exe = folder / "harness"
+        cmd = ["rustc", "--crate-name=harness", "--test", *FLAGS, "-Clto=thin", src, "-o", exe]
+        run([self.wrapper, *cmd], self.env(PARE_CRATES="harness"))
+        self.assertIn(b"1 passed", sp.check_output([exe]))
+        report = read(exe, ".pare-ir.json")
+        self.assertEqual(report["lto_mode"], "thin")
+        self.assertEqual({m["crate"] for m in report["modules"] if m["ir"]}, {"harness"})
+        self.assertTrue(any("cegis_vec" in v for v in self.audit(exe).values()))
 
     def test_opt_out(self):
         src = self.root / "disabled.rs"

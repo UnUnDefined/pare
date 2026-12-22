@@ -1,17 +1,12 @@
-"""Read one fixed symbol from a locally built, unstripped ELF64 executable.
+"""Read the bytes of one linked kernel from a locally built, unstripped ELF64 executable.
 
-Scope: ordinary Linux x86-64 ET_EXEC/PIE files produced for this experiment.
+Scope: ordinary Linux x86-64 ET_EXEC/PIE files that Pare just linked.
 This reads the file, not process memory. It is not an ELF loader or a validator
 for hostile input. In particular the loader and symbol metadata are trusted.
 """
 
 from dataclasses import dataclass
-from hashlib import sha256
 from struct import Struct
-
-NAME = b"simd_bridge_add_scaled_avx2_v1"
-SIZE = 86
-DIGEST = "ead5ab088b82b378589190a69e52c63cb824b56f80e95d44de092bb27c228fcc"
 
 HEADER = Struct("<16sHHIQQQIHHHHHH")
 PROGRAM = Struct("<IIQQQQQQ")
@@ -26,12 +21,8 @@ class Kernel:
     offset: int
     code: bytes
 
-    def check(self):
-        if sha256(self.code).hexdigest() != DIGEST:
-            raise ValueError("kernel SHA-256 mismatch")
 
-
-def extract(data: bytes, name: bytes = NAME, size: int = SIZE) -> Kernel:
+def extract(data: bytes, name: bytes, size: int) -> Kernel:
     expected_size = size
 
     def region(start, size):

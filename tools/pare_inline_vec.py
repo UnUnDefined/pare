@@ -23,11 +23,11 @@ from time import perf_counter_ns
 import z3 as z
 
 if __package__:
-    from . import pare_bce as bce
+    from .pare_tv import bv, flow, llvm, solver
 else:
-    import pare_bce as bce
+    from pare_tv import bv, flow, llvm, solver
 
-llvm, require, Reject = bce.llvm, bce.require, bce.Reject
+require, Reject = llvm.require, llvm.Reject
 ISIZE_MAX = (1 << 63) - 1
 PASSES = "loop-vectorize,instcombine,simplifycfg"
 
@@ -38,7 +38,7 @@ def _read(source):
 
 @cache
 def _api():
-    a = bce.api()
+    a = flow.api()
     p, u, s, size, u64 = llvm.P, llvm.U, ct.c_char_p, ct.c_size_t, ct.c_uint64
 
     def bind(names, result, *args):
@@ -111,7 +111,7 @@ def _manifest(fn, rows):
 
 def _prove(bad, timeout):
     require(timeout > 0, "solver_budget")
-    used, ms = bce.solver.solve("both", bad, [], timeout)
+    used, ms = solver.solve("both", bad, [], timeout)
     smt = z.SolverFor("QF_BV")
     smt.add(bad)
     return dict(status="proved_unsat", solver=used, ms=round(ms, 3),
@@ -184,11 +184,11 @@ def _extent_proof(fn, layout, p, n, size, pairs, timeout):
             for dst in fn.succ[fn.entry]:
                 if fn.pred[dst] != [fn.entry]:
                     continue
-                pred, x, y = bce.comparison(fn, fn.entry, dst)
+                pred, x, y = flow.comparison(fn, fn.entry, dst)
                 if y is n:
-                    pred, x, y = bce.SWAP[pred], y, x
+                    pred, x, y = flow.SWAP[pred], y, x
                 if x is n and y.num is not None and pred in ("ult", "ule"):
-                    premises.append(bce.bv.compare(pred, length, z.BitVecVal(y.num, 64)))
+                    premises.append(bv.compare(pred, length, z.BitVecVal(y.num, 64)))
                     before = next(v for v in fn.blocks[dst] if v.op != "phi")
                     break
             require(premises, "unbounded_length")
@@ -218,7 +218,7 @@ def _resolve(fn, token):
 
 def _candidates(fn, pairs):
     """Use loop shape only to select work. It never establishes a memory fact."""
-    cfg = bce.CFG(fn)
+    cfg = flow.CFG(fn)
     seen = set()
     for loop in cfg.loops():
         exits = [b for b in loop.blocks if any(d not in loop.blocks for d in fn.succ[b])]
@@ -226,7 +226,7 @@ def _candidates(fn, pairs):
             continue
         body = [v for b in loop.blocks for v in fn.blocks[b]]
         for v in body:
-            if v.op != "load" or v.ty not in bce.TYPES:
+            if v.op != "load" or v.ty not in flow.TYPES:
                 continue
             addr = v.args[0]
             base = addr.args[0] if addr.op == "gep" else addr
@@ -238,12 +238,12 @@ def _candidates(fn, pairs):
                     yield p, n, size
             if base in seen or addr.op != "gep" or len(addr.args) not in (2, 3):
                 continue
-            for iv in bce.inductions(cfg, loop):
+            for iv in flow.inductions(cfg, loop):
                 if iv.phi is not addr.args[-1] or iv.step != 1 or iv.init.num != 0:
                     continue
-                for _, _, pred, n in bce.exits(cfg, loop, iv):
+                for _, _, pred, n in flow.exits(cfg, loop, iv):
                     if pred in ("ne", "ult") and n.ty == "i64":
-                        yield base, n.num if n.num is not None else n, bce.bv.width(v.ty) // 8
+                        yield base, n.num if n.num is not None else n, bv.width(v.ty) // 8
 
 
 def bind_mir_slice_manifest(ir_path_or_bytes, mir_slices):
@@ -258,7 +258,7 @@ def bind_mir_slice_manifest(ir_path_or_bytes, mir_slices):
 
 
 def _discover(mod, raw, function, ptr, length, elem_size, mir_slices, timeout_ms):
-    a, layout = _api(), bce.Layout(mod, raw)
+    a, layout = _api(), flow.Layout(mod)
     todo, rejected = [], []
     digest = hashlib.sha256(raw).hexdigest()
     if mir_slices is None:
@@ -303,9 +303,9 @@ def _discover(mod, raw, function, ptr, length, elem_size, mir_slices, timeout_ms
                 seen.add((p, n, size))
                 try:
                     todo.append(_extent_proof(fn, layout, p, n, size, pairs, timeout_ms))
-                except bce.ERRORS as e:
+                except flow.ERRORS as e:
                     rejected.append(dict(function=symbol, reason=str(e)))
-        except bce.ERRORS as e:
+        except flow.ERRORS as e:
             rejected.append(dict(function=symbol, reason=str(e)))
     return dict(schema="pare.inline_vec.v1", input_sha256=digest,
                 sites=[site for site, *_ in todo], diagnostics=rejected), todo
@@ -669,10 +669,10 @@ def _field_slice(fn, mir, slot, args, ty, body, p, n, end, receiver):
     require("!nonnull " in llvm.printed(p.ref), "nullable_load")
     for v in list(fn.values.values()):
         if v.op == "call":
-            require(bce.intrinsic(v).startswith(("llvm.assume", "llvm.expect.", "llvm.ct")),
+            require(flow.intrinsic(v).startswith(("llvm.assume", "llvm.expect.", "llvm.ct")),
                     "possible_invalidation")
         else:
-            require(v.op in bce.PURE | {"br", "phi", "load", "switch", "ret", "param"},
+            require(v.op in flow.PURE | {"br", "phi", "load", "switch", "ret", "param"},
                     "local_effect")
 
     def offset(v):
@@ -742,7 +742,7 @@ def _match_signature(fn, signature, body, scope, info, locals_ok):
                 row = (p.local, n.local, size, before.bb, fn.blocks[before.bb].index(before), var)
             else:
                 continue
-        except bce.ERRORS:
+        except flow.ERRORS:
             continue
         require(p not in seen and n not in seen, "ambiguous_slice")
         seen.update((p, n))
@@ -769,7 +769,7 @@ def _matches(mod, mir, text, locals_ok=False):
             rows = _match_signature(fn, signature, body, scope, info, locals_ok)
             if rows:
                 yield fn, rows
-        except bce.ERRORS:
+        except flow.ERRORS:
             continue
 
 
@@ -777,11 +777,6 @@ def match_mir_slice_facts(mir, raw):
     """Export only parameter facts. Local handles never leave their module."""
     with llvm.module(raw) as mod:
         return {fn.symbol: rows for fn, rows in _matches(mod, mir, raw.decode())}
-
-
-def extract_mir_slice_facts(crate_dir_or_rs):
-    """Return a manifest scoped to this build. Do not reuse across compilations."""
-    return match_mir_slice_facts(*compile_mir(crate_dir_or_rs))
 
 
 def _vectors(body):
@@ -792,14 +787,14 @@ def _vectors(body):
 
 def _loop_uses(fn, pairs, stats):
     """A load selects a trial, never a premise. Include single-exit loops."""
-    cfg = bce.CFG(fn)
+    cfg = flow.CFG(fn)
     candidates = set()
     for loop in cfg.loops():
         exits = sum(any(d not in loop.blocks for d in fn.succ[b]) for b in loop.blocks)
         bases = set()
         for block in loop.blocks:
             for v in fn.blocks[block]:
-                if v.op != "load" or v.ty not in (*bce.TYPES, "float", "double"):
+                if v.op != "load" or v.ty not in (*flow.TYPES, "float", "double"):
                     continue
                 addr = v.args[0]
                 if addr.op == "gep":
@@ -856,7 +851,7 @@ def _trial(mod, raw, mir, audit, timeout, width=128):
                 plans.append(item)
                 stats["sites"].append(item[0])
                 stats["assumes_proved_unsat"] += 1
-        except bce.ERRORS as exc:
+        except flow.ERRORS as exc:
             stats["rejected"] = str(exc)
         finally:
             stats["inline_vec_ns"] = perf_counter_ns() - start
@@ -1046,7 +1041,7 @@ def _grow_calls(fn):
 def _capacity_test(fn, cold):
     require(len(fn.pred[cold]) == 1, "shared_grow")
     check, = fn.pred[cold]
-    pred, x, y = bce.comparison(fn, check, cold)
+    pred, x, y = flow.comparison(fn, check, cold)
     require(pred == "eq" and x.ty == "i64", "capacity_test")
     return check, x, y
 
@@ -1098,14 +1093,14 @@ def _push_site(cfg, loop, call, timeout):
             if v is grow:
                 continue
             if v.op == "call":
-                require(bce.intrinsic(v).startswith(("llvm.dbg.", "llvm.lifetime.",
+                require(flow.intrinsic(v).startswith(("llvm.dbg.", "llvm.lifetime.",
                                                      "llvm.assume")), "possible_mutator")
             else:
-                require(v.op in bce.PURE | {"phi", "br", "load", "store"}, "loop_effect")
+                require(v.op in flow.PURE | {"phi", "br", "load", "store"}, "loop_effect")
                 if v.op in ("load", "store"):
                     v.memory_check()
 
-    ivs = list(bce.inductions(cfg, loop))
+    ivs = list(flow.inductions(cfg, loop))
     lengths = [iv for iv in ivs if iv.phi in (x, y) and iv.step == 1]
     require(len(lengths) == 1, "length_recurrence")
     length, = lengths
@@ -1115,7 +1110,7 @@ def _push_site(cfg, loop, call, timeout):
     for iv in ivs:
         if iv is length or iv.step != 1 or iv.init.num != 0 or iv.phi.ty != "i64":
             continue
-        for b, value, pred, bound in bce.exits(cfg, loop, iv):
+        for b, value, pred, bound in flow.exits(cfg, loop, iv):
             if b == latch and value is iv.updates[latch] and pred in ("ult", "ne"):
                 trials.append(bound)
     require(len(trials) == 1, "trip_count")
@@ -1123,7 +1118,7 @@ def _push_site(cfg, loop, call, timeout):
     # No inferred Vec layout, speculative reloads or unstated alias facts.
     # Restrict the fast path to stable SSA inputs and a single item write.
     for v in (length.init, cap, count):
-        require(v.num is not None or v.op == bce.FREEZE or
+        require(v.num is not None or v.op == flow.FREEZE or
                 v.op == "param" and _attr(fn, v, "noundef"), "unstable_guard")
     require(len({v for v in (length.init, cap, count) if v.num is None}) ==
             sum(v.num is None for v in (length.init, cap, count)), "correlated_guard")
@@ -1162,7 +1157,7 @@ def discover_vec_push_loops(ir_path_or_bytes, *, timeout_ms=1000):
                 if not calls:
                     continue
                 stats["calls"] += len(calls)
-                cfg = bce.CFG(fn)
+                cfg = flow.CFG(fn)
                 for loop in cfg.loops():
                     found = [c for c in calls if c[0] in loop.blocks]
                     if not found:
@@ -1178,9 +1173,9 @@ def discover_vec_push_loops(ir_path_or_bytes, *, timeout_ms=1000):
                     try:
                         require(len(found) == 1, "multiple_pushes")
                         sites.append(_push_site(cfg, loop, found[0], timeout_ms))
-                    except bce.ERRORS as exc:
+                    except flow.ERRORS as exc:
                         diagnostics.append(dict(function=symbol, header=loop.header, reason=str(exc)))
-            except bce.ERRORS as exc:
+            except flow.ERRORS as exc:
                 stats["skipped_functions"] += 1
                 diagnostics.append(dict(function=symbol, reason=str(exc)))
     stats["proved"] = len(sites)

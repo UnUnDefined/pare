@@ -14,8 +14,8 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pare_cargo_wrap import ROOT, build_wrapper
 from pare_x86_math_synth import proof, synth
+from test_pare_inline_vec_e2e import ROOT, build_wrapper
 from test_pare_math_ir_rewrite import RUST_KERNELS_NATIVE, RUST_KERNELS_PCLMUL64, RUST_DRIVER_MAIN
 
 # Keep the original scalar references in a separate caller outside discovery.
@@ -103,7 +103,7 @@ class Driver(unittest.TestCase):
         if auto:
             e.update(PARE_AUTO="1")
         else:
-            e.update(PARE_MATHSYNTH="1", PARE_BCE="0", PARE_SIMD="0")
+            e.update(PARE_MATHSYNTH="1")
         e.update(PARE_CACHE=str(cls.cache), PARE_STRICT="1", PARE_PYTHON=sys.executable)
         e.update(extra)
         return e
@@ -223,7 +223,7 @@ class Driver(unittest.TestCase):
             self.assertTrue(any(name in v for v in leaves.values()))
 
     def test_disable_other_passes(self):
-        report, leaves = self.mixed(PARE_CEGIS_VEC="0", PARE_LOOPSYNTH="0", PARE_SIMD="0")
+        report, leaves = self.mixed(PARE_CEGIS_VEC="0", PARE_LOOPSYNTH="0")
         self.assertTrue(any(m["mathsynth_sites"] for m in report["modules"]))
         self.assertTrue(leaves and all("mathsynth" in v for v in leaves.values()))
 

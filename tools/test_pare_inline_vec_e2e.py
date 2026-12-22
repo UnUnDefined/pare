@@ -9,7 +9,17 @@ import sys
 import tempfile
 import unittest
 
-from pare_cargo_wrap import build_wrapper, ROOT
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def build_wrapper():
+    """Build pare-rustc and pare-llvm without Pare itself. All live suites start here."""
+    env = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / "target"), PARE_ENABLE="0")
+    env.pop("RUSTC_WRAPPER", None)
+    sp.run(["cargo", "build", "--quiet", "--release", "--locked", "--bins"],
+           cwd=ROOT, env=env, check=True)
+    return ROOT / "target/release/pare-rustc"
+
 
 LENGTHS = (0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 4096)
 TYPES = "u8 i8 u16 i16 u32 i32 u64 i64 usize isize f32 f64".split()
@@ -142,12 +152,9 @@ class Linked(unittest.TestCase):
         work.mkdir()
         env = {k: v for k, v in os.environ.items() if not k.startswith("PARE_")}
         env.update(
-            PARE_MODE="ir",
             PARE_ENABLE="1",
             PARE_STRICT="1",
             PARE_INLINE_VEC="1",
-            PARE_SIMD="0",
-            PARE_BCE="0",
             PARE_CACHE=str(cls.root / "cache"),
             PARE_CRATES="probe",
             PARE_PYTHON=sys.executable,
@@ -257,7 +264,8 @@ pub mod constants {
             self.assertEqual(members(ref), members(actual))
             self.assertTrue(all("object_sha256" not in m for m in report))
 
-    def test_bce(self):
+    def test_unprofitable(self):
+        # The proved fact did not add a vector loop. Nothing of the trial may stay behind.
         (base,) = [s for s in self.sites if s["function"] == "composed"]
         self.assertEqual(base["vector_loops_added"], 0)
         self.assertEqual(base["assumes_proved_unsat"], 1)
@@ -265,21 +273,9 @@ pub mod constants {
         self.assertNotIn(
             "llvm.assume", re.search(r"^define [^\n]*@composed\(.*?^}", text, re.M | re.S)[0]
         )
-        for mode in ("0", "1"):
-            exe, modules = self.compile(
-                "bce" + mode, "--emit=link,llvm-ir", PARE_BCE="1", PARE_INLINE_VEC=mode
-            )
-            self.verify(exe)
-            (mod,) = modules
-            self.assertIn("composed", [s["function"] for s in mod["bce_sites"]])
-            asm = self.function(sp.check_output(["objdump", "-d", exe], text=True), "composed")
-            self.assertEqual("pcmpeqb" in asm, mode == "1")
-            if mode == "1":
-                (site,) = [s for s in mod["inline_vec_functions"] if s["function"] == "composed"]
-                self.assertEqual(site["vector_loops_added"], 1)
 
     def test_composition(self):
-        exe, mods = self.compile("all", PARE_BCE="1", PARE_SIMD="1", PARE_LOOPSYNTH="1")
+        exe, mods = self.compile("all", PARE_LOOPSYNTH="1")
         self.verify(exe)
         self.assertTrue(any("loopsynth_sites_count" in m and "inline_vec_ns" in m for m in mods))
 

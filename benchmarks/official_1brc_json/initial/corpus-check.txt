@@ -1,7 +1,0 @@
-1BRC passed for 10,000,000 rows and 152 exact station outputs
-NDJSON passed for 48,407 records, 40–180 byte posts and one 4 MiB payload
-CSV passed for 337,210 rows with eight fields each
-cfeda8a72ca9b6775029469a1d681cbbf7b92f88941a7624e66739ac894495a1 measurements.txt
-ae227d9ff0f16c9863fc49e56d9961a6dd86b2f251b9be5ddf0a4304007c39e2 aggregate.txt
-7c81293e8c80aa7cd8243bedeab17c6711620986379aca9c1e6adb3c3fd20d7c tweets.ndjson
-80b8a93b70a2221ae23c4c4fe969912a95220550bfb24774e6de3da390c9a5a1 logs.csv
