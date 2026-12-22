@@ -28,7 +28,6 @@ can: a cache is a convenience, and `certify(spec, fresh=True)` ignores it.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-import fcntl
 from functools import lru_cache
 from hashlib import sha256
 import hmac
@@ -37,24 +36,20 @@ import os
 from pathlib import Path
 import re
 import secrets
-import signal
-import subprocess
-import sys
-import tempfile
 from typing import Dict, Iterator, Mapping, Union
 
+import bitwuzla
+import z3
+
+from pare_x86_core import cache, elf
+from pare_x86_core.solver import Reject, digest, in_child
 from pare_x86_math_synth import proof as math_proof
 from pare_x86_math_synth.proof import Crc32Spec
 
-from . import antt_cert
+from . import antt_cert, smt_verify
 from .lz77_synth import CodecKernel, SYMBOL_AVX2, SYMBOL_SSE, synth_lz77_copy_avx2, synth_lz77_copy_sse
-from .x86sem import Reject
 
 PREFIX = "__pare_co_"
-
-
-def digest(data: bytes) -> str:
-    return sha256(data).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -133,8 +128,7 @@ def attestation(k: CodecKernel) -> Dict[str, object]:
 
 
 def replay_antt(k: CodecKernel, proof: Mapping[str, object], root: Path) -> None:
-    with (root / "antt.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with cache.locked(root / "antt"):
         replay = antt_cert.certify_decode(k, workdir=root / ("antt-" + k.family))
     if (not replay.passed or replay.axioms != "none"
             or replay.kernel_code_sha256 != k.code_sha256
@@ -150,32 +144,18 @@ def replay_antt(k: CodecKernel, proof: Mapping[str, object], root: Path) -> None
 
 def _verify_decoded(symbol: str, code: bytes) -> Dict[str, object]:
     """Verify the submitted bytes, whatever local synthesis would have produced."""
-    from . import smt_verify
-
-    reference = synth(symbol)
-    result = smt_verify.verify_lz77_kernel(reference, code=code)
+    result = smt_verify.verify_lz77_kernel(synth(symbol), code=code)
     if not result.verified or (result.bitwuzla_status, result.z3_status) != ("unsat", "unsat"):
-        raise ValueError(f"machine verification failed: {result.detail}")
-    return dict(sha256=digest(code), queries=result.queries, method=result.method,
-                transcript_sha256=result.detail["transcript_sha256"])
+        raise ValueError(f"machine verification failed: {result.details}")
+    return dict(sha256=digest(code), **{key: result.details[key] for key in ("queries", "method", "transcript_sha256")})
 
 
 def _isolated_check(k: CodecKernel) -> Dict[str, object]:
     # A solver crash in the child cannot publish an entry or take the build down.
-    cmd = [sys.executable, "-B", "-c",
-           "import sys, json; sys.path.insert(0, sys.argv[1]); "
-           "from pare_x86_codec_opt.proof import _verify_decoded; "
-           "print(json.dumps(_verify_decoded(sys.argv[2], sys.stdin.buffer.read())))",
-           str(Path(__file__).resolve().parents[1]), k.symbol]
-    for attempt in (0, 1):
-        run = subprocess.run(cmd, input=k.code_bytes, capture_output=True)
-        if run.returncode == 0:
-            break
-        crashed = run.returncode in (-signal.SIGSEGV, -signal.SIGABRT)
-        if not crashed or attempt:
-            raise ValueError(f"codec verifier exited {run.returncode}: "
-                             + run.stderr.decode(errors="replace").strip()[-400:])
-    evidence = json.loads(run.stdout.decode().strip().splitlines()[-1])
+    out, _ = in_child("import json\nfrom pare_x86_codec_opt.proof import _verify_decoded\n"
+                      "print(json.dumps(_verify_decoded(sys.argv[1], sys.stdin.buffer.read())))",
+                      k.code_bytes, "codec verifier", (k.symbol,))
+    evidence = json.loads(out)
     if evidence.get("sha256") != k.code_sha256:
         raise ValueError("codec verifier returned a different kernel")
     return evidence
@@ -184,12 +164,6 @@ def _isolated_check(k: CodecKernel) -> Dict[str, object]:
 # ---------------------------------------------------------------------------
 # Cache
 # ---------------------------------------------------------------------------
-
-
-def _cache_root() -> Path:
-    root = Path(os.getenv("PARE_CACHE", "~/.cache/pare")).expanduser() / "codec_opt"
-    root.mkdir(parents=True, exist_ok=True)
-    return root
 
 
 def _key() -> bytes:
@@ -205,20 +179,6 @@ def _key() -> bytes:
     return data
 
 
-def _verifier_digest() -> str:
-    import bitwuzla
-    import z3
-
-    pkg = Path(__file__).resolve().parent
-    h = sha256()
-    for name in ("smt_verify.py", "x86sem.py", "proof.py", "antt_cert.py", "lz77_synth.py"):
-        h.update((pkg / name).read_bytes())
-    h.update(z3.get_version_string().encode())
-    h.update(str(bitwuzla.version()).encode())
-    h.update(antt_cert._model_rev().encode())
-    return h.hexdigest()
-
-
 def certify(spec: Union[CodecSpec, str], *, fresh: bool = False) -> Dict[str, object]:
     """Evidence for one kernel.  Raises unless every step succeeds."""
     s = normalize_spec(spec)
@@ -228,8 +188,10 @@ def certify(spec: Union[CodecSpec, str], *, fresh: bool = False) -> Dict[str, ob
     if digest(k.code_bytes) != k.code_sha256:
         raise ValueError("kernel code SHA-256 mismatch")
     proof = attestation(k)
-    root = _cache_root()
-    verifier = _verifier_digest()
+    root = cache.cache_root("codec_opt")
+    verifier = cache.verifier_digest(
+        __file__, ("smt_verify.py", "proof.py", "antt_cert.py", "lz77_synth.py"),
+        z3.get_version_string(), str(bitwuzla.version()), antt_cert._model_rev())
     info: Dict[str, object] = dict(
         symbol=k.symbol, abi=s.abi_sig, sha256=k.code_sha256, size=len(k.code_bytes),
         family=k.family, required_features=list(k.required_features), antt=proof,
@@ -238,8 +200,7 @@ def certify(spec: Union[CodecSpec, str], *, fresh: bool = False) -> Dict[str, ob
     )
     path = root / f"{k.code_sha256}-{verifier}.json"
     key = _key()
-    with path.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with cache.locked(path):
         hit = path.exists() and not fresh
         if hit:
             stored = json.loads(path.read_bytes())
@@ -256,9 +217,7 @@ def certify(spec: Union[CodecSpec, str], *, fresh: bool = False) -> Dict[str, ob
             info["machine"] = dict(bitwuzla="unsat", z3="unsat", **evidence)
             body = json.dumps(info, sort_keys=True).encode()
             record = dict(info=info, mac=hmac.new(key, body, sha256).hexdigest())
-            with tempfile.NamedTemporaryFile(dir=root, delete=False) as tmp:
-                tmp.write(json.dumps(record, sort_keys=True).encode())
-            os.replace(tmp.name, path)
+            cache.publish(path, json.dumps(record, sort_keys=True).encode())
     return dict(info, cache_hit=hit)
 
 
@@ -269,55 +228,14 @@ def certify(spec: Union[CodecSpec, str], *, fresh: bool = False) -> Dict[str, ob
 
 def embed(kernels: Mapping[str, object], path: Union[str, Path]) -> Path:
     """Assemble the kernels into a hidden weak COMDAT object and read the bytes back."""
-    out_path = Path(path)
-    resolved = {}
-    for symbol, item in sorted(kernels.items()):
-        k = item if hasattr(item, "code_bytes") else synth(item)
-        if k.symbol != symbol:
-            raise ValueError(f"embed symbol mismatch: {symbol!r} vs {k.symbol!r}")
-        if digest(k.code_bytes) != k.code_sha256:
-            raise ValueError(f"kernel SHA-256 mismatch before embed for {symbol!r}")
-        resolved[symbol] = k
-    lines = ['.section .note.GNU-stack,"",@progbits']
-    for symbol, k in resolved.items():
-        lines += [f'.section .text.{symbol},"axG",@progbits,{symbol},comdat', ".p2align 5",
-                  f".weak {symbol}", f".hidden {symbol}", f".type {symbol},@function",
-                  f"{symbol}:", ".byte " + ",".join(map(str, k.code_bytes)),
-                  f".size {symbol},.-{symbol}"]
-    subprocess.run(["as", "--64", "-o", str(out_path)], input=("\n".join(lines) + "\n").encode(),
-                   check=True)
-    with tempfile.TemporaryDirectory() as td:
-        raw_path = Path(td) / "section.bin"
-        for symbol, k in resolved.items():
-            subprocess.run(["objcopy", "-O", "binary", "-j", ".text." + symbol, str(out_path),
-                            str(raw_path)], check=True)
-            raw = raw_path.read_bytes()
-            if raw != k.code_bytes or digest(raw) != k.code_sha256:
-                raise ValueError(f"embedded bytes mismatch for {symbol!r}")
-    return out_path
+    return elf.embed({symbol: item if hasattr(item, "code_bytes") else synth(item)
+                      for symbol, item in kernels.items()}, path)
 
 
 def linked(binary: Union[str, Path]) -> Iterator[Dict[str, object]]:
     """Every `__pare_co_*` symbol of a linked ELF file must be the certified bytes."""
-    tools = str(Path(__file__).resolve().parents[1])
-    if tools not in sys.path:
-        sys.path.insert(0, tools)
-    import kernel as elf_kernel
-
-    path = Path(binary)
-    names = subprocess.check_output(["nm", "-S", "--defined-only", str(path)], text=True)
-    data = path.read_bytes()
-    for line in names.splitlines():
-        fields = line.split()
-        if len(fields) != 4 or not fields[-1].startswith(PREFIX):
-            continue
-        symbol, size = fields[-1], int(fields[1], 16)
-        k = synth(symbol)
-        code = elf_kernel.extract(data, symbol.encode(), size).code
-        if code != k.code_bytes or digest(code) != k.code_sha256:
-            raise ValueError(f"unexpected linked codec kernel bytes for {symbol!r}")
-        yield dict(symbol=symbol, cert_key=symbol, bytes_len=len(code),
-                   bytes_sha256=k.code_sha256, proof=certify(symbol))
+    return elf.audit(binary, PREFIX, "codec",
+                     lambda symbol, code: (synth(symbol), lambda: certify(symbol)))
 
 
 __all__ = ["CodecSpec", "CopySpec", "Crc32Spec", "Reject", "certify", "embed", "linked",

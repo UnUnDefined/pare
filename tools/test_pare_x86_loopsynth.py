@@ -251,7 +251,7 @@ class TestDualSolverFormalVerification(unittest.TestCase):
     """Tests 9-18: Positive Bitwuzla + Z3 UNSAT proofs across all families & edge cases."""
 
     def test_09_no_carry_overflow_inductive_lemma(self) -> None:
-        r = verify_no_carry_overflow_lemma(exact_64x64=False)
+        r = verify_no_carry_overflow_lemma()
         self.assertTrue(r.verified, r)
         self.assertEqual(r.bitwuzla_status, "unsat")
         self.assertEqual(r.z3_status, "unsat")

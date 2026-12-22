@@ -14,6 +14,8 @@ import subprocess
 import tempfile
 from typing import Dict, List, Optional, Tuple
 
+from pare_x86_core.elf import rust_global_asm
+
 from .gf2_math import (
     build_crc32_table,
     crc32_normal_reference,
@@ -360,7 +362,7 @@ def _build_rust_benchmark_source() -> str:
         return "[" + ", ".join(f"0x{x:08x}u32" for x in arr) + "]"
 
     asms = "\n".join(
-        k.to_rust_global_asm()
+        rust_global_asm(k)
         for k in (
             k_crc_ref_64, k_crc_ref_128, k_crc_norm_64, k_crc_norm_128,
             k_sub64, k_mac32, k_dot16, k_dot_u8i8,

@@ -12,6 +12,9 @@ import re
 import struct
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+from pare_x86_core.features import check_required_features
+from pare_x86_core.llvm_cstr import constant, decode as parse_llvm_cstr
+
 from .gf2_math import (
     build_crc32_table,
     build_crc64_table,
@@ -45,16 +48,6 @@ REQUIRED_FEATURES: Dict[str, Tuple[str, ...]] = {
 }
 
 
-def check_required_features(
-    required: Iterable[str], available: Optional[Iterable[str]]
-) -> bool:
-    """Return True iff every required ISA extension is present in `available`."""
-    if available is None:
-        return True
-    avail = {f.lower().strip() for f in available}
-    return all(r.lower() in avail for r in required)
-
-
 @dataclass(frozen=True)
 class ExtractedCrcTable:
     """A symbolically discovered and algebraically verified GF(2) CRC table global."""
@@ -81,31 +74,6 @@ class DetectedMathLoop:
 # ===========================================================================
 # LLVM IR Constant Parsing Helpers
 # ===========================================================================
-
-def parse_llvm_cstr(escaped: str) -> bytes:
-    """Decode an LLVM IR `c"..."` byte literal (handling `\\\\` and `\\XX` escapes)."""
-    out = bytearray()
-    i = 0
-    n = len(escaped)
-    while i < n:
-        ch = escaped[i]
-        if ch == "\\" and i + 1 < n:
-            nxt = escaped[i + 1]
-            if nxt == "\\":
-                out.append(0x5C)
-                i += 2
-                continue
-            if i + 2 < n:
-                try:
-                    out.append(int(escaped[i + 1 : i + 3], 16))
-                    i += 3
-                    continue
-                except ValueError:
-                    pass
-        out.append(ord(ch))
-        i += 1
-    return bytes(out)
-
 
 def verify_crc_table_entries(
     entries: Sequence[int], bits: int
@@ -247,8 +215,8 @@ def extract_crc_tables_from_llvm_ir(ir_text: str) -> List[ExtractedCrcTable]:
             sz = int(m.group(2))
             if sz < 512 or (sz % 512) != 0 or sz > 65536:
                 continue
-            raw = parse_llvm_cstr(m.group(3))
-            if len(raw) != sz:
+            raw = constant(m.group(3), sz)
+            if raw is None:
                 continue
 
             # Try 32-bit base table (first 1024 bytes)

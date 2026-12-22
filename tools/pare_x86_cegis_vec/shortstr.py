@@ -8,12 +8,16 @@ from functools import cache
 import re
 import z3 as z
 
+from pare_x86_core import llvm_ir as ir
+from pare_x86_core.features import enabled
+from pare_x86_core.solver import require
+
 from . import cegis_synth
-from .proof import inline_certificate, store
+from .proof import inline_certificate, prove, store
 from .spec import BytePredicate, LoopSpec
-from .ir_rewrite import ir, prove, require, disjoint, split, SWITCH, CASE
 
 V = "<16 x i8>"
+STORE = re.compile(rf"store i8 ({ir.V}), ptr ({ir.V}), align 1")
 H = 0x8080808080808080
 ONES = 0x0101010101010101
 LO = H - ONES
@@ -22,36 +26,20 @@ WORD_BYTES = 64 // 8
 LONG = 2 * 32
 
 
-def features(flags):
-    flags = set(flags.split(","))
-    off = {f[1:] for f in flags if f.startswith("-")}
-    on = {f[1:] for f in flags if f.startswith("+")} - off
-    # LLVM target features are not necessarily printed with implied bits.
-    # An explicit negative wins even if the input list is contradictory.
-    chain = ("sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "avx", "avx2")
-    on.add("sse2")
-    if "sse" in off or "soft-float" in on:
-        off.add("sse2")
-    for i, f in enumerate(chain):
-        if f in off:
-            on.difference_update(chain[i:])
-            break
-    for i, f in enumerate(chain):
-        if f in on:
-            on.update(chain[:i])
-    if "bmi" in on and "bmi1" not in off:
-        on.add("bmi1")
-    if "bmi" in off:
-        on.discard("bmi1")
-    return on
+def features(raw):
+    """The features a function may use: SSE2 is part of the x86-64 baseline."""
+    return enabled(raw, baseline=("sse2",))
 
 
-def declarations(text, decls):
-    """LLVM disallows a second declaration even when the types agree."""
-    return "\n".join(
-        d
-        for name, d in decls.items()
-        if not re.search(r"^declare [^\n]*@" + re.escape(name) + r"\(", text, re.M)
+@cache
+def disjoint():
+    # If src+x == dst+y then dst-src == x-y, even with modular
+    # addresses. Both unsigned distances cannot cover the full span.
+    x, y, n = z.BitVecs("x y n", 64)
+    return prove(
+        z.And(z.UGE(x - y, n), z.UGE(y - x, n), z.ULT(x, n), z.ULT(y, n)),
+        "no shifted overlap",
+        fixed=True,
     )
 
 
@@ -629,11 +617,11 @@ class Groups:
                 if s.strip() and not s.lstrip().startswith(";")
             ]
 
-        _, term = split(e.blocks[h])
+        _, term = ir.split(e.blocks[h], STORE)
         if br := ir.BR.fullmatch(term[0]):
             targets = {br[2], br[3]}
-        elif switch := SWITCH.fullmatch(term[0]):
-            targets = {switch[2], *(CASE.fullmatch(row)[2] for row in term[1:-1])}
+        elif switch := ir.SWITCH.fullmatch(term[0]):
+            targets = {switch[2], *(ir.CASE.fullmatch(row)[2] for row in term[1:-1])}
         else:
             return False
         if len(targets) != 2 or latch not in targets:

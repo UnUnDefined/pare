@@ -19,6 +19,8 @@ import tempfile
 import time
 from typing import Dict, List, Optional, Tuple
 
+from pare_x86_core.elf import rust_global_asm
+
 from .detector import AsciiPredicate
 from .synth import (
     SynthesizedKernel,
@@ -269,10 +271,10 @@ def _build_rust_benchmark_binary(
     rs_src = f"""use std::hint::black_box;
 use std::time::Instant;
 
-{k_mac8.to_rust_global_asm()}
-{k_add8.to_rust_global_asm()}
-{k_xml.to_rust_global_asm()}
-{k_ws.to_rust_global_asm()}
+{rust_global_asm(k_mac8)}
+{rust_global_asm(k_add8)}
+{rust_global_asm(k_xml)}
+{rust_global_asm(k_ws)}
 
 unsafe extern "C" {{
     fn {k_mac8.symbol}(acc: *mut u64, b: *const u64, c: u64, len: usize, cin: u64) -> u64;

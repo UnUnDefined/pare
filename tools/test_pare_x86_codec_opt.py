@@ -30,8 +30,9 @@ import iced_x86 as iced  # noqa: E402
 import z3 as z  # noqa: E402
 
 from pare_x86_codec_opt import (antt_cert, census, e2e, ir_rewrite, lz77_synth, native,  # noqa: E402
-                                proof, shapes, smt_verify, x86sem)
-from pare_x86_codec_opt.x86sem import Reject  # noqa: E402
+                                proof, shapes, smt_verify)
+from pare_x86_core import features, x86sem  # noqa: E402
+from pare_x86_core.solver import Reject  # noqa: E402
 
 WORK = Path(os.getenv("PARE_CODEC_TEST_DIR", TOOLS.parent / "target" / "codec_opt_test"))
 AVX2 = lz77_synth.synth_lz77_copy_avx2()
@@ -132,11 +133,12 @@ class Model(unittest.TestCase):
     def test_every_instruction_against_the_processor(self):
         out = child("""
 import json
-from pare_x86_codec_opt import lz77_synth as S, model_check as M
+from pare_x86_codec_opt import lz77_synth as S
+from pare_x86_core import model_check as M
 res = {}
 for mk in (S.synth_lz77_copy_avx2, S.synth_lz77_copy_sse):
     k = mk()
-    r = M.check_kernel(k, trials=120)
+    r = M.check_instructions(M.encodings_of(k.code_bytes[:k.text_end]), trials=120)
     res[k.symbol] = [r["instructions"], r["runs"], r["mismatches"]]
 print(json.dumps(res))
 """)
@@ -149,14 +151,16 @@ print(json.dumps(res))
         out = child("""
 import json
 import z3 as z
-from pare_x86_codec_opt import lz77_synth as S, model_check as M, x86sem as X
+from pare_x86_codec_opt import lz77_synth as S
+from pare_x86_core import model_check as M, x86sem as X
 real = X._add_flags
 def wrong(st, a, b, r):
     real(st, a, b, r)
     st.flags["CF"] = z.BoolVal(False)
 X._add_flags = wrong
 X._EXEC[X._M.ADD] = X._arith("add")
-r = M.check_kernel(S.synth_lz77_copy_sse(), trials=60)
+k = S.synth_lz77_copy_sse()
+r = M.check_instructions(M.encodings_of(k.code_bytes[:k.text_end]), trials=60)
 print(json.dumps(r["mismatches"]))
 """)
         self.assertTrue(any("add" in text for text, _ in out), out)
@@ -178,8 +182,9 @@ print(json.dumps(r["mismatches"]))
     def test_registers_start_symbolic(self):
         """C1: a kernel that reads a scratch register it never wrote is refused."""
         bad = lz77_synth.variant("lz77_copy_avx2", [(".Lpow2:\n    mov     ecx, 32\n", ".Lpow2:\n")])
-        with self.assertRaisesRegex(Reject, "depends on data"):
-            smt_verify.verify_lz77_kernel(bad, inductive=False, dists=(1,), lens=(64, 100))
+        result = smt_verify.verify_lz77_kernel(bad, inductive=False, dists=(1,), lens=(64, 100))
+        self.assertFalse(result.verified)
+        self.assertIn("depends on data", result.details["error"])
 
 
 # ---------------------------------------------------------------------------
@@ -252,9 +257,9 @@ class Proofs(unittest.TestCase):
         for k in (AVX2, SSE):
             r = smt_verify.verify_lz77_kernel(k, inductive=False, dists=tuple(range(0, 34)),
                                               lens=smt_verify.SECOND_LENS)
-            self.assertTrue(r.verified, r.detail)
+            self.assertTrue(r.verified, r.details)
             self.assertEqual((r.bitwuzla_status, r.z3_status), ("unsat", "unsat"))
-            self.assertEqual(r.queries, 34)
+            self.assertEqual(r.details["queries"], 34)
 
     def test_induction_on_a_sample_of_cases(self):
         """The whole induction is run by the certification test; here a fast sample."""
@@ -471,7 +476,7 @@ print(json.dumps([pair.checks, pair.failures[:5]]))
         self.assertEqual(new, ll.read_text())
 
     def test_feature_closure(self):
-        on = ir_rewrite.enabled_features
+        on = features.enabled
         self.assertIn("ssse3", on("+avx2"))
         self.assertNotIn("avx2", on("+avx2,-avx"))
         self.assertNotIn("avx2", on("+avx2,-sse4.1"))
@@ -716,7 +721,7 @@ class Hygiene(unittest.TestCase):
         package = TOOLS / "pare_x86_codec_opt"
         crates = ("yazi", "fdeflate", "snappy", "zune", "miniz", "flate2", "bzip2", "libbz2", "exrs",
                   "lz4", "calamine", "webp", "png", "gif")
-        for name in ("ir_rewrite.py", "lz77_synth.py", "proof.py", "smt_verify.py", "x86sem.py"):
+        for name in ("ir_rewrite.py", "lz77_synth.py", "proof.py", "smt_verify.py"):
             source = (package / name).read_text().lower()
             self.assertFalse([c for c in crates if c in source], name)
             self.assertFalse(re.search(r"edb88320|04c11db7|4c11db7|82f63b78|1edc6f41", source), name)

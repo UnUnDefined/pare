@@ -2,202 +2,27 @@
 
 Only single-entry natural loops with a completely consumed instruction list
 are eligible. Never infer a recurrence from a matching instruction subset.
-Numeric SSA names stay in their original order. The native LLVM verifier
-checks the resulting dominance, PHIs and types before object emission.
 """
 
 from collections import Counter
 import re
 import z3 as z
 
+from pare_x86_cegis_vec import shortstr
+from pare_x86_core import llvm_ir
+from pare_x86_core.llvm_ir import (
+    ADC, ARITH, CASE, CAST, CMP, EXTRACT, FUNCTION, GEP, LOAD, NAME, OV, SELECT, SWITCH, V,
+    basic_blocks, bit, bound, bv, declarations, inc, lift, lut_data, names, phis, resize, split, table, value,
+)
+
 from .proof import Reject, induction, prove, require, synth
 from .detector import AsciiPredicate
 from .synth import compile_ascii_nibble_luts
 
-NAME = r"[-a-zA-Z$._0-9]+"
-V = "%" + NAME
-A = rf"(?:{V}|-?\d+|true|false)"
-ASSIGN = re.compile(rf"({V}) = (.*)")
-PHI = re.compile(rf"phi (i\d+|ptr) \[ ({A}), %({NAME}) \], \[ ({A}), %({NAME}) \]")
-BR = re.compile(rf"br i1 ({V}), label %({NAME}), label %({NAME})")
-GEP = re.compile(
-    rf"getelementptr inbounds (?:nuw )?(i8|i64|\[8 x i8\]), ptr ({V}), i64 ({A})"
-)
-LOAD = re.compile(rf"load i(1|8|64), ptr ({V}), align \d+")
 STORE = re.compile(rf"store i64 ({V}), ptr ({V}), align \d+")
-CMP = re.compile(rf"icmp (?:samesign )?(eq|ne|[us][lg][et]) (ptr|i\d+) ({A}), ({A})")
-ARITH = re.compile(
-    rf"(or|and|xor|add|sub|mul|shl|lshr) (?:(?:nuw|nsw|disjoint|exact) )*i(\d+) ({A}), ({A})"
-)
-CAST = re.compile(rf"(trunc|zext) (?:(?:nuw|nsw|nneg) )*i(\d+) ({A}) to i(\d+)")
-SELECT = re.compile(rf"select i1 ({A}), i(\d+) ({A}), i\2 ({A})")
-OV = re.compile(
-    rf"(?:tail )?call \{{ i(64|128), i1 \}} @llvm.u(add|mul).with.overflow.i\1\(i\1 ({A}), i\1 ({A})\)"
-)
-ADC = re.compile(
-    rf"(?:tail )?call \{{ i8, i64 \}} @llvm.x86.addcarry.64\(i8 ({A}), i64 ({A}), i64 ({A})\)"
-)
-EXTRACT = re.compile(rf"extractvalue \{{ i\d+, i\d+ \}} ({V}), ([01])")
-FUNCTION = re.compile(
-    rf"^(define [^\n@]*@({NAME})\([^\n]*?\) [^\n]*?#(\d+)[^\n]*\{{\n)(.*?)^\}}",
-    re.M | re.S,
-)
-LABEL = re.compile(rf"^({NAME}):[^\n]*\n", re.M)
 
 
-def clean(line):
-    return line.strip().split(", !", 1)[0]
-
-
-def names(s):
-    return set(re.findall(V, s))
-
-
-def bv(n, w):
-    return z.BitVecVal(int({"true": "1", "false": "0"}.get(n, n)), w)
-
-
-def bit(p):
-    return z.If(p, bv(1, 1), bv(0, 1))
-
-
-def resize(x, w):
-    if x.size() == w:
-        return x
-    return z.ZeroExt(w - x.size(), x) if w > x.size() else z.Extract(w - 1, 0, x)
-
-
-def value(env, x, w):
-    if x.startswith("%"):
-        require(x in env and z.is_bv(env[x]) and env[x].size() == w, "unbound operand")
-        return env[x]
-    return bv(x, w)
-
-
-def lift(rhs, env):
-    """Lift only side-effect-free, total bit operations. Dropping a poison
-    flag is a refinement. Masked out-of-range shifts have SMT-LIB semantics
-    on the poison arm and select discards that arm."""
-    if m := ARITH.fullmatch(rhs):
-        op, w, x, y = m.groups()
-        w = int(w)
-        a, b = value(env, x, w), value(env, y, w)
-        return {
-            "add": z.BitVecRef.__add__,
-            "sub": z.BitVecRef.__sub__,
-            "mul": z.BitVecRef.__mul__,
-            "and": z.BitVecRef.__and__,
-            "or": z.BitVecRef.__or__,
-            "xor": z.BitVecRef.__xor__,
-            "lshr": z.LShR,
-            "shl": z.BitVecRef.__lshift__,
-        }[op](a, b)
-    if m := CAST.fullmatch(rhs):
-        return resize(value(env, m[3], int(m[2])), int(m[4]))
-    if (m := CMP.fullmatch(rhs)) and m[2] != "ptr":
-        w = int(m[2][1:])
-        a, b = value(env, m[3], w), value(env, m[4], w)
-        return bit(
-            {
-                "eq": a == b,
-                "ne": a != b,
-                "ult": z.ULT(a, b),
-                "ule": z.ULE(a, b),
-                "ugt": z.UGT(a, b),
-                "uge": z.UGE(a, b),
-                "slt": a < b,
-                "sle": a <= b,
-                "sgt": a > b,
-                "sge": a >= b,
-            }[m[1]]
-        )
-    if m := SELECT.fullmatch(rhs):
-        w = int(m[2])
-        return z.If(value(env, m[1], 1) == 1, value(env, m[3], w), value(env, m[4], w))
-    if m := OV.fullmatch(rhs):
-        w = int(m[1])
-        x, y = value(env, m[3], w), value(env, m[4], w)
-        a, b = resize(x, 2 * w), resize(y, 2 * w)
-        s = a + b if m[2] == "add" else a * b
-        low = x + y if m[2] == "add" else x * y
-        return low, bit(z.LShR(s, w) != 0)
-    if m := ADC.fullmatch(rhs):
-        s = (
-            resize(value(env, m[2], 64), 65)
-            + resize(value(env, m[3], 64), 65)
-            + resize(bit(value(env, m[1], 8) != 0), 65)
-        )
-        return resize(z.LShR(s, 64), 8), resize(s, 64)
-    if m := EXTRACT.fullmatch(rhs):
-        require(isinstance(env.get(m[1]), tuple))
-        return env[m[1]][int(m[2])]
-    raise Reject("unmodelled instruction")
-
-
-def parse_block(body):
-    lines = [
-        clean(s)
-        for s in body.splitlines()
-        if s.strip() and not s.lstrip().startswith(";")
-    ]
-    require(lines and (br := BR.fullmatch(lines.pop())))
-    ops = []
-    for line in lines:
-        if m := ASSIGN.fullmatch(line):
-            ops.append(m.groups())
-        else:
-            require(STORE.fullmatch(line))
-            ops.append((None, line))
-    return ops, br.groups()
-
-
-def phis(ops, latch):
-    result = {}
-    while ops and (m := PHI.fullmatch(ops[0][1])):
-        name, _ = ops.pop(0)
-        ty, x, a, y, b = m.groups()
-        if a == latch:
-            x, a, y, b = y, b, x, a
-        require(a != latch and b == latch)
-        result[name] = (ty, x, y, a)
-    require(len({a for _, _, _, a in result.values()}) == 1)
-    return result, next(iter(result.values()))[3]
-
-
-def bound(ops, br, h):
-    cond, t, f = br
-    require((h == t) != (h == f))
-    require(ops and ops[-1][0] == cond)
-    m = CMP.fullmatch(ops.pop()[1])
-    require(m and m[1] == ("ne" if h == t else "eq"))
-    return m[2], m[3], m[4], f if h == t else t
-
-
-def inc(rhs, iv, step):
-    m = ARITH.fullmatch(rhs)
-    return m and m.groups()[:2] == ("add", "64") and m[3] == iv and m[4] == str(step)
-
-
-class Edit:
-    def __init__(self, blocks, h, pre, seq):
-        self.blocks, self.h, self.pre = blocks, h, pre
-        self.prefix = f"ls.{seq}."
-        self.guard = self.prefix + "guard"
-        self.fast = self.prefix + "fast"
-        self.before = []
-        self.after = []
-        self.changes = {}
-        self.proofs = []
-        self.guards = []
-
-    def emit(self, op, fast=False):
-        name = "%" + self.prefix + str(len(self.before) + len(self.after))
-        (self.after if fast else self.before).append(f"  {name} = {op}\n")
-        return name
-
-    def check(self, op):
-        self.guards.append(self.emit(op))
-
+class Edit(llvm_ir.Edit):
     def call(self, spec, args):
         self.spec = spec
         self.k = synth(spec)
@@ -210,79 +35,11 @@ class Edit:
         self.decl = f"declare hidden {ret} @{self.k.symbol}({params}) nounwind nofree nosync willreturn memory(argmem: {effects})"
         return self.emit(f"call {ret} @{self.k.symbol}(" + ", ".join(args) + ")", True)
 
-    def split_edge(self, entry):
-        # Split only a unique ordinary branch edge. The old preheader may
-        # still branch elsewhere, e.g. to a zero-length or short epilogue.
-        lines = self.blocks[self.pre].splitlines(True)
-        j = max(i for i, l in enumerate(lines) if l.strip() and not l.startswith(";"))
-        edge = rf"label %{re.escape(self.h)}(?![-\w$.])"
-        require(
-            clean(lines[j]).startswith("br ") and len(re.findall(edge, lines[j])) == 1
-        )
-        lines[j] = re.sub(edge, "label %" + entry, lines[j])
-        self.blocks[self.pre] = "".join(lines)
 
-    def apply(self):
-        self.split_edge(self.guard)
-        ok = self.guards[0]
-        for cond in self.guards[1:]:
-            ok = self.emit(f"and i1 {ok}, {cond}")
-        self.blocks[self.guard] = (
-            "".join(self.before)
-            + f"  br i1 {ok}, label %{self.fast}, label %{self.h}\n"
-        )
-        self.blocks[self.fast] = "".join(self.after) + f"  br label %{self.dest}\n"
-        self.blocks.update(self.changes)
-
-    def header(self, extra=None):
-        def incoming(m):
-            name = m[1]
-            s = m[0].replace(f", %{self.pre} ]", f", %{self.guard} ]")
-            if extra:
-                s += f", [ {extra[name]}, %{self.fast} ]"
-            return s
-
-        self.changes[self.h] = re.sub(
-            rf"^  ({V}) = phi [^\n]*?\], \[ [^\]]+\]",
-            incoming,
-            self.blocks[self.h],
-            flags=re.M,
-        )
-
-    def merge(self, exit, results, local):
-        # Live-outs are limited to the proved recurrence and final IV.
-        # Rename only outside the original loop, keeping unnamed SSA numbers.
-        self.dest = self.prefix + "merge"
-        join = ""
-        renames = {}
-        for old, (ty, new) in results.items():
-            name = "%" + self.prefix + "out" + str(len(renames))
-            renames[old] = name
-            join += (
-                f"  {name} = phi {ty} [ {old}, %{self.h} ], [ {new}, %{self.fast} ]\n"
-            )
-        for label, body in self.blocks.items():
-            if label == self.h:
-                continue
-            used = names(body) & local
-            require(used <= results.keys(), "unexpected live-out")
-            if used:
-                # LLVM inline assembly may itself contain %N tokens.
-                body = re.sub(
-                    r'"[^"\n]*"|' + V, lambda m: renames.get(m[0], m[0]), body
-                )
-            if label == exit:
-                body = re.sub(rf", %{re.escape(self.h)} \]", f", %{self.dest} ]", body)
-            if body != self.blocks[label]:
-                self.changes[label] = body
-        require(self.pre not in self.changes)
-        self.header()
-        self.changes[self.h] = re.sub(
-            rf"label %{re.escape(exit)}(?![-\w$.])",
-            "label %" + self.dest,
-            self.changes[self.h],
-        )
-        self.changes[self.dest] = join + f"  br label %{exit}\n"
+def parse_block(body):
+    ops, term = split(body, STORE)
+    require(len(term) == 1 and (br := llvm_ir.BR.fullmatch(term[0])))
+    return ops, br.groups()
 
 
 def lane_proof(ops, loads, stores, carry, cout, width, factor, wide):
@@ -395,7 +152,7 @@ def adx(blocks, h, defs, seq, metadata):
         ty == "i64" and stride in (1, 2, 4, 8) and n not in local and n.startswith("%")
     )
     require(not re.fullmatch(r"and i64 .*?, [0-7]", defs.get(n, "")))
-    e = Edit(blocks, h, pre, seq)
+    e = Edit(blocks, h, pre, f"ls.{seq}.")
     ivs = {
         iv: out
         for iv, (ty, start, out, _) in phi.items()
@@ -509,39 +266,6 @@ def adx(blocks, h, defs, seq, metadata):
     return e
 
 
-def lut_data(text):
-    result = {}
-    for m in re.finditer(
-        rf"^@({NAME}) = (?:private|internal) (?:unnamed_addr )?constant \[(128|256) x i(1|8)\] (.*)$",
-        text,
-        re.M,
-    ):
-        size, w, raw = int(m[2]), int(m[3]), m[4]
-        if raw.startswith('c"') and w == 8:
-            data = raw[2:].split('"')[0]
-            vals = [
-                int(c[1:], 16) if c.startswith("\\") else ord(c)
-                for c in re.findall(r"\\[0-9A-Fa-f]{2}|[^\\]", data)
-            ]
-        elif raw.startswith("["):
-            items = raw[1:].split("]")[0].split(", ")
-            if not all(re.fullmatch(rf"i{w} (?:true|false|-?\d+)", s) for s in items):
-                continue
-            vals = [bv(x.split()[1], w).as_long() for x in items]
-        else:
-            continue
-        if len(vals) == size:
-            result[m[1]] = (w, vals)
-    return result
-
-
-def table(idx, vals, w):
-    # A single constant bitvector avoids arrays and quantified axioms.
-    packed = sum(v << (w * i) for i, v in enumerate(vals))
-    bits = len(vals) * w
-    return resize(z.LShR(bv(packed, bits), resize(idx, bits) * w), w)
-
-
 def predicate(expr, byte, mode):
     require(z.is_bv(expr) and expr.size() == 1)
     bits = sum(
@@ -563,11 +287,7 @@ def scan(blocks, h, latch, defs, seq, tables, enabled, sig=""):
     # for scalar replay and consume *every* case in the SMT predicate.
     cases = None
     if "switch i8" in blocks[h]:
-        if __package__.startswith("tools."):
-            from ..pare_x86_cegis_vec.ir_rewrite import split, SWITCH, CASE
-        else:
-            from pare_x86_cegis_vec.ir_rewrite import split, SWITCH, CASE
-        ops, term = split(blocks[h])
+        ops, term = split(blocks[h], STORE)
         match = SWITCH.fullmatch(term[0])
         require(latch != h and match and term[-1] == "]")
         items = [CASE.fullmatch(row) for row in term[1:-1]]
@@ -581,7 +301,7 @@ def scan(blocks, h, latch, defs, seq, tables, enabled, sig=""):
     phi, pre = phis(ops, latch)
     header_ops = list(ops)
     header_len = len(header_ops)
-    e = Edit(blocks, h, pre, seq)
+    e = Edit(blocks, h, pre, f"ls.{seq}.")
     single = latch == h
     if not single:
         require((br[1] == latch) != (br[2] == latch))
@@ -700,8 +420,7 @@ def scan(blocks, h, latch, defs, seq, tables, enabled, sig=""):
         mode = "find_first_mismatch"
     spec, proof = predicate(p, byte, mode)
     e.proofs.extend([proof, induction(1, True)])
-    short = short_groups()
-    stop = short.BytePredicate.from_callable(lambda x: not spec.eval_byte(x))
+    stop = shortstr.BytePredicate.from_callable(lambda x: not spec.eval_byte(x))
     e.spec = spec
     e.k = synth(spec) if {"avx2", "bmi1"} <= enabled else None
     e.meta = dict(
@@ -710,24 +429,15 @@ def scan(blocks, h, latch, defs, seq, tables, enabled, sig=""):
     if e.k:
         e.meta.update(lo_lut_hex=e.k.metadata["lo_lut_hex"], hi_lut_hex=e.k.metadata["hi_lut_hex"])
     start = start if ty == "i64" else "0"
-    groups = short.Groups(e, short.LoopSpec("scan_until", predicate=stop), enabled, None, phi, None)
+    groups = shortstr.Groups(e, shortstr.LoopSpec("scan_until", predicate=stop), enabled, None, phi, None)
     groups.apply(n, start, (base, start), None, local, exit, sig)
     return e
-
-
-def short_groups():
-    # Imported lazily because CEGIS also uses the shared LLVM parser here.
-    if __package__.startswith("tools."):
-        from ..pare_x86_cegis_vec import shortstr
-    else:
-        from pare_x86_cegis_vec import shortstr
-    return shortstr
 
 
 def rewrite(text):
     sites = []
     kernels = {}
-    declarations = {}
+    decls = {}
     rejected = Counter()
     if 'target triple = "x86_64-unknown-linux-gnu"' not in text or "__pare_ls_" in text:
         return text, sites, kernels, rejected
@@ -743,34 +453,18 @@ def rewrite(text):
         sig, fn, group, body = match.groups()
         if fn in reserved or " = phi " not in body or re.search(r"\b(?:cv|ls)\.\d+\.", body):
             return match[0]
-        features = re.findall(r'"target-features"="([^"]*)"', attrs.get(group, ""))
-        if len(features) > 1 or '"target-features"' in sig:
+        listed = re.findall(r'"target-features"="([^"]*)"', attrs.get(group, ""))
+        if len(listed) > 1 or '"target-features"' in sig:
             return match[0]
-        enabled = short_groups().features(features[0] if features else "")
+        enabled = shortstr.features(listed[0] if listed else "")
         allow_adx = {"adx", "bmi2"} <= enabled and "store i64 " in body
         allow_scan = "load i8," in body
         if not (allow_adx or allow_scan):
             return match[0]
-        body = re.sub(r"^  uselistorder .*\n", "", body, flags=re.M)
-        marks = list(LABEL.finditer(body))
-        if marks and marks[0].start():
-            # Disassembled bitcode often drops local names. LLVM numbers
-            # the implicit entry block immediately before its first result.
-            first = re.search(r"^  %(\d+) = |^(\d+):", body, re.M)
-            if not first:
-                return match[0]
-            entry = int(first[1] or first[2]) - 1
-            if entry < 0:
-                return match[0]
-            body = f"{entry}:\n" + body
-            marks = list(LABEL.finditer(body))
-        if not marks or marks[0].start() or "blockaddress(" in body:
+        parsed = basic_blocks(body)
+        if parsed is None:
             return match[0]
-        blocks = {
-            m[1]: body[m.end() : marks[i + 1].start() if i + 1 < len(marks) else len(body)]
-            for i, m in enumerate(marks)
-        }
-        defs = {m[1]: clean(m[2]) for m in re.finditer(rf"^  ({V}) = (.*)$", body, re.M)}
+        blocks, defs = parsed
         initial = len(sites)
         for h in list(blocks):
             block = blocks[h]
@@ -798,9 +492,9 @@ def rewrite(text):
                     continue
                 if e.k:
                     kernels[e.k.symbol] = e.spec
-                    declarations[e.k.symbol] = e.decl
+                    decls[e.k.symbol] = e.decl
                 if latch:
-                    declarations.update(e.intrinsics)
+                    decls.update(e.intrinsics)
                 if hasattr(e, "helper"):
                     helpers.append(e.helper)
                 sites.append(
@@ -831,5 +525,5 @@ def rewrite(text):
         # The added uses of shared constants invalidate module permutations.
         result = re.sub(r"^uselistorder(?:_bb)? .*\n", "", result, flags=re.M)
         result += "\n"+"\n".join(helpers)+"\n"
-        result += "\n" + short_groups().declarations(result,declarations) + "\n"
+        result += "\n" + declarations(result, decls) + "\n"
     return result, sites, kernels, rejected

@@ -12,12 +12,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
-import os
-import subprocess
-import tempfile
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import iced_x86 as iced
+
+from pare_x86_core.elf import assemble as _assemble_kernel
 
 from .spec import ALL_256_MASK, BytePredicate, ByteTransform, LoopSpec
 from .uica_eval import evaluate_loop_uica, uica_available
@@ -1282,39 +1281,6 @@ class SynthesizedKernel:
         if any(i.is_invalid for i in insns):
             raise ValueError(f"invalid x86-64 instruction decoded in {self.symbol}")
         return insns
-
-
-def _assemble_kernel(symbol: str, asm_source: str) -> Tuple[bytes, Dict[str, int]]:
-    with tempfile.TemporaryDirectory() as td:
-        s_path = os.path.join(td, "kernel.s")
-        o_path = os.path.join(td, "kernel.o")
-        bin_path = os.path.join(td, "kernel.bin")
-        full_src = (
-            ".intel_syntax noprefix\n"
-            ".text\n"
-            f".globl {symbol}\n"
-            f".type {symbol}, @function\n"
-            f"{symbol}:\n"
-            + asm_source
-            + "\n"
-        )
-        with open(s_path, "w") as f:
-            f.write(full_src)
-        subprocess.check_call(["as", "--64", s_path, "-o", o_path])
-        subprocess.check_call(["objcopy", "-O", "binary", "--only-section=.text", o_path, bin_path])
-        code = Path_read_bytes(bin_path)
-        nm_out = subprocess.check_output(["nm", "-n", "--defined-only", o_path], text=True)
-        offsets: Dict[str, int] = {}
-        for ln in nm_out.splitlines():
-            parts = ln.split()
-            if len(parts) >= 3:
-                offsets[parts[2]] = int(parts[0], 16)
-        return code, offsets
-
-
-def Path_read_bytes(p: str) -> bytes:
-    with open(p, "rb") as f:
-        return f.read()
 
 
 def _emit_rodata_bytes(label: str, data: bytes, align: int = 32) -> List[str]:

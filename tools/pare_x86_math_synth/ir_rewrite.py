@@ -26,17 +26,16 @@ from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import z3 as z
 
-from .gf2_math import (
-    crc32_normal_reference,
-    crc32_reflected_reference,
-)
+from pare_x86_core.features import enabled as target_features
+from pare_x86_core.inductive import affine_queries, crc_update
+from pare_x86_core.llvm_cstr import constant
+
 from .ir_lifter import (
     _RE_GLOBAL_CSTR,
     _RE_GLOBAL_INT_ARR,
     _RE_GLOBAL_NESTED_INT_ARR,
     _nested_entries,
     _typed_entries,
-    parse_llvm_cstr,
     verify_crc_table_entries,
 )
 from .proof import (
@@ -47,6 +46,7 @@ from .proof import (
     WideMathSpec,
     induction,
     prove,
+    prove_all,
     require,
     synth,
 )
@@ -654,8 +654,8 @@ def _extract_verified_crc32_tables(text: str) -> Dict[str, VerifiedCrc32Table]:
             sz = int(m.group(2))
             if sz < 1024 or (sz % 1024) != 0 or sz > 65536:
                 continue
-            raw = parse_llvm_cstr(m.group(3))
-            if len(raw) != sz:
+            raw = constant(m.group(3), sz)
+            if raw is None:
                 continue
             t0 = struct.unpack_from("<256I", raw, 0)
             res = verify_crc_table_entries(t0, 32)
@@ -728,122 +728,6 @@ def _extract_verified_crc32_tables(text: str) -> Dict[str, VerifiedCrc32Table]:
 # ===========================================================================
 # Reference Symbolic GF(2) CRC32 Step (Exact 8-bit/byte Bit-Level Spec)
 # ===========================================================================
-
-
-def _bv_crc32_bytes(
-    crc_in: z.BitVecRef, byte_bvs: Sequence[z.BitVecRef], poly: int, reflected: bool
-) -> z.BitVecRef:
-    """Bit-exact symbolic CRC32 over `len(byte_bvs)` symbolic bytes."""
-    c = crc_in
-    p = bv(poly, 32)
-    zero = bv(0, 32)
-    for b in byte_bvs:
-        if reflected:
-            c = c ^ z.ZeroExt(24, b)
-            for _ in range(8):
-                c = z.LShR(c, 1) ^ z.If(z.Extract(0, 0, c) == 1, p, zero)
-        else:
-            c = c ^ (z.ZeroExt(24, b) << 24)
-            for _ in range(8):
-                c = (c << 1) ^ z.If(z.Extract(31, 31, c) == 1, p, zero)
-    return c
-
-
-@lru_cache(128)
-def _prove_crc32_1byte_linear_basis(poly: int, reflected: bool) -> Dict[str, object]:
-    """Prove via Bitwuzla+Z3 UNSAT that 1-byte bit-level CRC32 equals its GF(2) linear basis map.
-
-    Because the 8-step bit-level CRC32 recurrence uses only XOR, constant shifts, and
-    1-bit constant-poly conditional XOR, it is strictly GF(2)-linear in `(c, b)`.
-    We verify agreement at 0, on all 4 byte coordinates of `c`, and on the 8-bit input `b`
-    (each an 8-bit symbolic Bitwuzla+Z3 UNSAT query taking ~2 ms for ANY 32-bit polynomial!).
-    """
-    c_bv = z.BitVec("c", 32)
-    b_bv = z.BitVec("b", 8)
-    bit_spec = _bv_crc32_bytes(c_bv, [b_bv], poly, reflected)
-    ref_fn = crc32_reflected_reference if reflected else crc32_normal_reference
-
-    zero_pf = prove(
-        z.simplify(z.substitute(bit_spec, (c_bv, bv(0, 32)), (b_bv, bv(0, 8)))) != bv(0, 32),
-        f"crc32_1byte_zero(0x{poly:08x})",
-        fixed=True,
-    )
-    sv = z.BitVec("v8", 8)
-    sub_proofs = []
-    # Check all 4 byte coordinates of c (each 8 symbolic bits -> ~2 ms!)
-    for bi in range(4):
-        c_sub = z.ZeroExt(24, sv) << (8 * bi)
-        lhs = z.simplify(z.substitute(bit_spec, (c_bv, c_sub), (b_bv, bv(0, 8))))
-        rhs = bv(0, 32)
-        for j in range(8):
-            m = ref_fn(1 << (8 * bi + j), b"\x00", poly)
-            if m:
-                rhs = rhs ^ z.If(z.Extract(j, j, sv) == 1, bv(m, 32), bv(0, 32))
-        sub_proofs.append(
-            prove(lhs != rhs, f"crc32_1byte_c{bi}(0x{poly:08x},ref={reflected})", fixed=True)
-        )
-    # Check 8-bit input byte b (8 symbolic bits -> ~2 ms!)
-    lhs_b = z.simplify(z.substitute(bit_spec, (c_bv, bv(0, 32)), (b_bv, sv)))
-    rhs_b = bv(0, 32)
-    for j in range(8):
-        m = ref_fn(0, bytes([1 << j]), poly)
-        if m:
-            rhs_b = rhs_b ^ z.If(z.Extract(j, j, sv) == 1, bv(m, 32), bv(0, 32))
-    b_pf = prove(lhs_b != rhs_b, f"crc32_1byte_b(0x{poly:08x},ref={reflected})", fixed=True)
-    return dict(zero=zero_pf, c_bytes=sub_proofs, b_byte=b_pf)
-
-
-def _prove_crc32_gf2_subspaces(
-    lifted_next: z.BitVecRef,
-    crc_in_bv: z.BitVecRef,
-    ordered_bytes: Sequence[z.BitVecRef],
-    poly: int,
-    reflected: bool,
-) -> List[Dict[str, object]]:
-    """Zero-axiom GF(2) coordinate-subspace proof in Bitwuzla+Z3 (all 4 crc bytes + all S input bytes).
-
-    Soundness: Caller has already verified every executed op in `lifted_next` is strictly
-    GF(2)-linear over `(crc_in_bv, ordered_bytes)`. Agreement at 0 and on every 8-bit
-    coordinate subspace implies `forall crc_in, buf[0..S]: lifted_next == crc32_ref`.
-    """
-    stride = len(ordered_bytes)
-    ref_fn = crc32_reflected_reference if reflected else crc32_normal_reference
-    proofs: List[Dict[str, object]] = [_prove_crc32_1byte_linear_basis(poly, reflected)]
-
-    zero_b = [(b, bv(0, 8)) for b in ordered_bytes]
-    # 1. Zero offset: M(0, 0) == 0
-    g0 = z.simplify(z.substitute(lifted_next, (crc_in_bv, bv(0, 32)), *zero_b))
-    proofs.append(prove(g0 != bv(0, 32), f"crc32_zero_offset(S={stride})"))
-
-    # 2. All 4 byte coordinate subspaces of crc_in (symbolic BV8 each -> <3 ms!)
-    sv = z.BitVec("coord_byte", 8)
-    zeros_n = bytes(stride)
-    for bi in range(4):
-        c_sub = z.ZeroExt(24, sv) << (8 * bi)
-        gc = z.simplify(z.substitute(lifted_next, (crc_in_bv, c_sub), *zero_b))
-        rc = bv(0, 32)
-        for bit_k in range(8):
-            m = ref_fn(1 << (8 * bi + bit_k), zeros_n, poly)
-            if m:
-                rc = rc ^ z.If(z.Extract(bit_k, bit_k, sv) == 1, bv(m, 32), bv(0, 32))
-        proofs.append(prove(gc != rc, f"crc32_crc_byte_{bi}(S={stride})"))
-
-    # 3. Every input byte coordinate subspace j in 0..stride-1 (symbolic BV8 each -> <3 ms!)
-    for j in range(stride):
-        subs = [(crc_in_bv, bv(0, 32))] + [
-            (ordered_bytes[k], sv if k == j else bv(0, 8)) for k in range(stride)
-        ]
-        gb = z.simplify(z.substitute(lifted_next, *subs))
-        rb = bv(0, 32)
-        for bit_k in range(8):
-            buf_unit = bytearray(stride)
-            buf_unit[j] = 1 << bit_k
-            m = ref_fn(0, bytes(buf_unit), poly)
-            if m:
-                rb = rb ^ z.If(z.Extract(bit_k, bit_k, sv) == 1, bv(m, 32), bv(0, 32))
-        proofs.append(prove(gb != rb, f"crc32_buf_byte_{j}(S={stride})"))
-
-    return proofs
 
 
 def _is_gf2_linear_op(rhs: str, env: Dict[str, object], linear_1bit: set) -> Tuple[bool, bool]:
@@ -1290,10 +1174,11 @@ def _crc32_loop(
         require(poly_found is not None, "not a bit-by-bit CRC32")
         poly, reflected = poly_found
 
-    # Dual-solver Bitwuzla+Z3 UNSAT zero-axiom GF(2) coordinate-subspace proof of exact S-byte CRC32!
-    proofs.extend(
-        _prove_crc32_gf2_subspaces(lifted_next, crc_in_bv, ordered_bytes, poly, reflected)
-    )
+    # Every executed op was audited to be GF(2)-linear in (crc_in, bytes), and so is the
+    # definition of the CRC, so agreement on single input bits is agreement everywhere.
+    proofs.extend(prove_all(affine_queries(
+        lifted_next ^ crc_update(crc_in_bv, ordered_bytes, poly, reflected),
+        f"crc32_step(0x{poly:08x},ref={reflected},S={stride_bytes})")))
     proofs.append(induction(stride_bytes, 1, read_only=True))
 
     # =========================================================================
@@ -2466,36 +2351,6 @@ def _vec_int_dot_loop(
 # ===========================================================================
 
 
-# Dependencies needed by the emitted x86 instructions. A 256-bit VPCLMUL
-# leaf additionally requires AVX2. Never infer AVX2 from VPCLMUL alone.
-_X86_REQUIRES = {
-    "sse2": {"sse"}, "sse3": {"sse2"}, "ssse3": {"sse3"},
-    "sse4.1": {"ssse3"}, "sse4.2": {"sse4.1"}, "avx": {"sse4.2"},
-    "avx2": {"avx"}, "pclmul": {"sse2"}, "vpclmulqdq": {"avx", "pclmul"},
-}
-
-
-def _target_features(raw: str) -> set:
-    """Resolve prerequisites per function. Explicit exclusions win conflicts."""
-    enabled, disabled = set(), set()
-    for token in raw.split(","):
-        token = token.strip()
-        if token.startswith(("+", "-")):
-            feat = token[1:]
-            (enabled if token[0] == "+" else disabled).add("pclmul" if feat == "pclmulqdq" else feat)
-    # The graph above is ordered from prerequisites to dependents.
-    for feat, deps in _X86_REQUIRES.items():
-        if deps & disabled:
-            disabled.add(feat)
-    if "avx2" in disabled:
-        disabled.add("vpclmulqdq")
-    enabled -= disabled
-    for feat, deps in reversed(_X86_REQUIRES.items()):
-        if feat in enabled:
-            enabled.update(deps)
-    return enabled
-
-
 def _supports_layout(text: str) -> bool:
     """GEP uses allocation size, including ABI padding, and the pointer index width."""
     for layout in re.findall(r'^target\s+datalayout\s*=\s*"([^"]*)"', text, re.M):
@@ -2543,9 +2398,9 @@ def rewrite(
         if len(feat_matches) != 1 or '"target-features"' in sig:
             return match[0]
         noalias_params = _noalias_parameters(sig)
-        enabled = _target_features(feat_matches[0])
+        enabled = target_features(feat_matches[0])
         allow_vpclmul = {"vpclmulqdq", "avx2"} <= enabled
-        allow_pclmul = {"pclmul", "sse4.1"} <= enabled
+        allow_pclmul = {"pclmulqdq", "sse4.1"} <= enabled
         allow_pclmul_norm = allow_pclmul and "ssse3" in enabled
         allow_crc = allow_vpclmul or allow_pclmul
         allow_adx = {"adx", "bmi2"} <= enabled

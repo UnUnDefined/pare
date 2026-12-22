@@ -25,6 +25,8 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from pare_x86_core.llvm_cstr import constant
+
 from .spec import BytePredicate, ByteTransform, LoopSpec
 
 
@@ -32,29 +34,7 @@ from .spec import BytePredicate, ByteTransform, LoopSpec
 # Constant Global Table Parsing
 # ---------------------------------------------------------------------------
 
-_CSTR_RE = re.compile(r'c"((?:[^"\\]|\\.)*)"')
-_HEX_ESC_RE = re.compile(r"\\([0-9A-Fa-f]{2})")
-
-
-def _decode_llvm_cstr(raw: str) -> bytes:
-    out = bytearray()
-    i = 0
-    n = len(raw)
-    while i < n:
-        ch = raw[i]
-        if ch == "\\" and i + 1 < n:
-            if raw[i + 1] == "\\":
-                out.append(0x5C)
-                i += 2
-                continue
-            m = _HEX_ESC_RE.match(raw, i)
-            if m:
-                out.append(int(m.group(1), 16))
-                i += 3
-                continue
-        out.append(ord(ch) & 0xFF)
-        i += 1
-    return bytes(out)
+_CSTR_RE = re.compile(r'c"([^"]*)"')
 
 
 def parse_constant_byte_globals(ir_text: str) -> Dict[str, bytes]:
@@ -94,8 +74,8 @@ def parse_constant_byte_globals(ir_text: str) -> Dict[str, bytes]:
             continue
         m_c = _CSTR_RE.match(tail_s)
         if m_c and elem_bits == 8:
-            data = _decode_llvm_cstr(m_c.group(1))
-            if len(data) == size:
+            data = constant(m_c.group(1), size)
+            if data is not None:
                 tables[name] = data
             continue
         if tail_s.startswith("["):

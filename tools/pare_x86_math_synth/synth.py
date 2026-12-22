@@ -9,11 +9,10 @@ relocations), strictly SysV AMD64 ABI compliant, strictly page-safe (never reads
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import hashlib
-import os
-import subprocess
-import tempfile
 from typing import Dict, Optional, Tuple
+
+from pare_x86_core.elf import assemble as _assemble_text
+from pare_x86_core.solver import digest
 
 from .gf2_math import (
     compute_crc32_fold_constants,
@@ -37,54 +36,6 @@ class MathKernel:
     label_offsets: Dict[str, int] = field(default_factory=dict)
     metadata: Dict[str, object] = field(default_factory=dict)
 
-    def to_rust_global_asm(self) -> str:
-        """Emit a self-contained Rust `core::arch::global_asm!` embedding raw verified bytes."""
-        octets = ", ".join(str(b) for b in self.code_bytes)
-        return (
-            f'core::arch::global_asm!(r#"\n'
-            f".text\n"
-            f".p2align 5\n"
-            f".globl {self.symbol}\n"
-            f".hidden {self.symbol}\n"
-            f".type {self.symbol}, @function\n"
-            f"{self.symbol}:\n"
-            f".byte {octets}\n"
-            f".size {self.symbol}, .-{self.symbol}\n"
-            f'"#);\n'
-        )
-
-
-def _assemble_text(symbol: str, asm_source: str) -> Tuple[bytes, Dict[str, int]]:
-    """Assemble Intel-syntax x86-64 assembly and extract raw .text bytes + label offsets."""
-    with tempfile.TemporaryDirectory() as td:
-        s_path = os.path.join(td, "kernel.s")
-        o_path = os.path.join(td, "kernel.o")
-        bin_path = os.path.join(td, "kernel.bin")
-        full_src = (
-            ".intel_syntax noprefix\n"
-            ".text\n"
-            f".globl {symbol}\n"
-            f".type {symbol}, @function\n"
-            f"{symbol}:\n"
-            + asm_source
-            + "\n"
-        )
-        with open(s_path, "w") as f:
-            f.write(full_src)
-        subprocess.check_call(["as", "--64", s_path, "-o", o_path])
-        subprocess.check_call(
-            ["objcopy", "-O", "binary", "--only-section=.text", o_path, bin_path]
-        )
-        with open(bin_path, "rb") as f:
-            code = f.read()
-        nm_out = subprocess.check_output(["nm", "-n", "--defined-only", o_path], text=True)
-        offsets: Dict[str, int] = {}
-        for ln in nm_out.splitlines():
-            parts = ln.split()
-            if len(parts) >= 3:
-                offsets[parts[2]] = int(parts[0], 16)
-        return code, offsets
-
 
 def _mk_kernel(
     family: str,
@@ -106,7 +57,7 @@ def _mk_kernel(
         asm_source=asm_source,
         hot_loop_asm=hot_loop_asm,
         code_bytes=code,
-        code_sha256=hashlib.sha256(code).hexdigest(),
+        code_sha256=digest(code),
         label_offsets=offsets,
         metadata=dict(metadata or {}),
     )
