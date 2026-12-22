@@ -1,9 +1,3 @@
 /target/
-/.deps/
 __pycache__/
 *.pyc
-
-/tools/discover/target/
-/examples/discovery/target/
-/examples/synthesis/target/
-/tools/fold-front/target/

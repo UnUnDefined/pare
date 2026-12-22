@@ -13,20 +13,16 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-FOLDERS = ("tools", "benchmarks", "proof")
 IMPORT = "import importlib, sys; importlib.import_module(sys.argv[1])"
 
 
-def sources(*folders):
-    for folder in folders:
-        for path in sorted((ROOT / folder).rglob("*.py")):
-            if "target" not in path.relative_to(ROOT).parts:
-                yield path
+def sources():
+    return sorted((ROOT / "tools").rglob("*.py"))
 
 
 class Imports(unittest.TestCase):
     def test_syntax(self):
-        for path in sources(*FOLDERS):
+        for path in sources():
             with self.subTest(path=str(path.relative_to(ROOT))):
                 compile(path.read_text(encoding="utf-8"), str(path), "exec")
 
@@ -41,7 +37,7 @@ class Imports(unittest.TestCase):
                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
             return name, run
 
-        paths = [p for p in sources("tools") if p != Path(__file__).resolve()]
+        paths = [p for p in sources() if p != Path(__file__).resolve()]
         with ThreadPoolExecutor(os.cpu_count()) as pool:
             for name, run in pool.map(load, paths):
                 with self.subTest(module=name):

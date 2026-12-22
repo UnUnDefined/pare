@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "simd-bridge"
+name = "pare"
 version = "0.1.0"

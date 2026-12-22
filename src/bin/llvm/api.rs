@@ -70,14 +70,6 @@ api! {
     LLVMCreateTargetMachine(Handle, Str, Str, Str, c_int, c_int, c_int) -> Handle;
     LLVMDisposeTargetMachine(Handle);
     LLVMTargetMachineEmitToFile(Handle, Handle, Str, c_int, *mut Message) -> c_int;
-    LLVMRunPassesOnFunction(Handle,Str,Handle,Handle) -> Handle;
-    LLVMCreatePassBuilderOptions() -> Handle;
-    LLVMDisposePassBuilderOptions(Handle);
-    LLVMPassBuilderOptionsSetLoopVectorization(Handle,c_int);
-    LLVMPassBuilderOptionsSetSLPVectorization(Handle,c_int);
-    LLVMPassBuilderOptionsSetLoopUnrolling(Handle,c_int);
-    LLVMGetErrorMessage(Handle) -> Message;
-    LLVMDisposeErrorMessage(Message);
     LLVMGetStringAttributeAtIndex(Handle,c_uint,Str,c_uint) -> Handle;
     LLVMGetStringAttributeValue(Handle,*mut c_uint) -> Str;
     LLVMRemoveStringAttributeAtIndex(Handle,c_uint,Str,c_uint);
@@ -101,86 +93,23 @@ api! {
     LLVMIsDeclaration(Handle) -> c_int;
     LLVMGetSection(Handle) -> Str;
     LLVMSetSection(Handle,Str);
-    LLVMGetNamedFunction(Handle, Str) -> Handle;
-    LLVMGetFirstParam(Handle) -> Handle;
-    LLVMGetNextParam(Handle) -> Handle;
-    LLVMGetFirstBasicBlock(Handle) -> Handle;
-    LLVMGetNextBasicBlock(Handle) -> Handle;
-    LLVMBasicBlockAsValue(Handle) -> Handle;
-    LLVMGetBasicBlockTerminator(Handle) -> Handle;
-    LLVMGetNumSuccessors(Handle) -> c_uint;
-    LLVMGetSuccessor(Handle,c_uint) -> Handle;
-    LLVMSetSuccessor(Handle,c_uint,Handle);
-    LLVMGetFirstInstruction(Handle) -> Handle;
-    LLVMGetNextInstruction(Handle) -> Handle;
     LLVMIsAInstruction(Handle) -> Handle;
-    LLVMIsAAllocaInst(Handle) -> Handle;
-    LLVMIsAInvokeInst(Handle) -> Handle;
-    LLVMIsALandingPadInst(Handle) -> Handle;
-    LLVMIsAResumeInst(Handle) -> Handle;
-    LLVMIsAIndirectBrInst(Handle) -> Handle;
-    LLVMIsACallBrInst(Handle) -> Handle;
     LLVMIsACallInst(Handle) -> Handle;
     LLVMGetCalledValue(Handle) -> Handle;
     LLVMGetNumArgOperands(Handle) -> c_uint;
     LLVMGetFirstUse(Handle) -> Handle;
     LLVMGetNextUse(Handle) -> Handle;
     LLVMGetUser(Handle) -> Handle;
-    LLVMGetOperandUse(Handle,c_uint) -> Handle;
-    LLVMIsABranchInst(Handle) -> Handle;
-    LLVMIsAReturnInst(Handle) -> Handle;
     LLVMGetNumOperands(Handle) -> c_int;
     LLVMGetOperand(Handle,c_uint) -> Handle;
-    LLVMSetOperand(Handle,c_uint,Handle);
-    LLVMIsAPHINode(Handle) -> Handle;
     LLVMGetValueName2(Handle,*mut usize) -> Str;
-    LLVMSetValueName2(Handle,Str,usize);
     LLVMGetInstructionParent(Handle) -> Handle;
     LLVMGetBasicBlockParent(Handle) -> Handle;
     LLVMTypeOf(Handle) -> Handle;
-    LLVMVoidTypeInContext(Handle) -> Handle;
     LLVMIntTypeInContext(Handle,c_uint) -> Handle;
-    LLVMFloatTypeInContext(Handle) -> Handle;
     LLVMPointerTypeInContext(Handle,c_uint) -> Handle;
-    LLVMFunctionType(Handle,*mut Handle,c_uint,c_int) -> Handle;
-    LLVMAddFunction(Handle,Str,Handle) -> Handle;
-    LLVMSetVisibility(Handle,c_int);
     LLVMGetEnumAttributeKindForName(Str,usize) -> c_uint;
-    LLVMCreateEnumAttribute(Handle,c_uint,u64) -> Handle;
-    LLVMAddAttributeAtIndex(Handle,c_uint,Handle);
-    LLVMAddCallSiteAttribute(Handle,c_uint,Handle);
-    LLVMCreateBuilderInContext(Handle) -> Handle;
-    LLVMDisposeBuilder(Handle);
-    LLVMPositionBuilderAtEnd(Handle,Handle);
-    LLVMSetCurrentDebugLocation2(Handle,Handle);
-    LLVMPositionBuilderBefore(Handle,Handle);
-    LLVMAppendBasicBlockInContext(Handle,Handle,Str) -> Handle;
-    LLVMInstructionClone(Handle) -> Handle;
-    LLVMInsertIntoBuilder(Handle,Handle);
-    LLVMGetPoison(Handle) -> Handle;
-    LLVMInstructionEraseFromParent(Handle);
-    LLVMBuildICmp(Handle,c_int,Handle,Handle,Str) -> Handle;
     LLVMConstInt(Handle,u64,c_int) -> Handle;
-    LLVMBuildURem(Handle,Handle,Handle,Str) -> Handle;
-    LLVMBuildNot(Handle,Handle,Str) -> Handle;
-    LLVMBuildXor(Handle,Handle,Handle,Str) -> Handle;
-    LLVMBuildShl(Handle,Handle,Handle,Str) -> Handle;
-    LLVMBuildLShr(Handle,Handle,Handle,Str) -> Handle;
-    LLVMBuildUDiv(Handle,Handle,Handle,Str) -> Handle;
-    LLVMBuildZExt(Handle,Handle,Handle,Str) -> Handle;
-    LLVMBuildSExt(Handle,Handle,Handle,Str) -> Handle;
-    LLVMBuildTrunc(Handle,Handle,Handle,Str) -> Handle;
-    LLVMBuildSelect(Handle,Handle,Handle,Handle,Str) -> Handle;
-    LLVMBuildSub(Handle,Handle,Handle,Str) -> Handle;
-    LLVMBuildCondBr(Handle,Handle,Handle,Handle) -> Handle;
-    LLVMBuildCall2(Handle,Handle,Handle,*mut Handle,c_uint,Str) -> Handle;
-    LLVMBuildBr(Handle,Handle) -> Handle;
-    LLVMCountIncoming(Handle) -> c_uint;
-    LLVMGetIncomingBlock(Handle,c_uint) -> Handle;
-    LLVMGetIncomingValue(Handle,c_uint) -> Handle;
-    LLVMAddIncoming(Handle,*mut Handle,*mut Handle,c_uint);
-    LLVMBuildPhi(Handle,Handle,Str) -> Handle;
-    LLVMReplaceAllUsesWith(Handle,Handle);
 }
 
 static LLVM_LIB: OnceLock<PathBuf> = OnceLock::new();
@@ -220,25 +149,7 @@ impl Api {
                     .into_owned()
                     .into());
             }
-            let mut api = Self::load(handle)?;
-            // A builder can be reused across functions. AtEnd retains the
-            // previous insertion point's !dbg, which can name an unrelated
-            // DISubprogram in a post-LTO module. Synthetic blocks start clean.
-            type BuilderOp = unsafe extern "C" fn(Handle, Handle);
-            static POSITION: std::sync::OnceLock<(BuilderOp, BuilderOp)> =
-                std::sync::OnceLock::new();
-            unsafe extern "C" fn position(builder: Handle, block: Handle) {
-                let (at_end, location) = POSITION.get().unwrap();
-                at_end(builder, block);
-                location(builder, ptr::null_mut());
-            }
-            POSITION.get_or_init(|| {
-                (
-                    api.LLVMPositionBuilderAtEnd,
-                    api.LLVMSetCurrentDebugLocation2,
-                )
-            });
-            api.LLVMPositionBuilderAtEnd = position;
+            let api = Self::load(handle)?;
             // Match pare_tv. Distinct rustc locals can share a 1024-byte prefix.
             static OPTIONS: std::sync::Once = std::sync::Once::new();
             OPTIONS.call_once(|| {
@@ -474,38 +385,6 @@ impl Module<'_> {
         }
     }
 
-    pub fn run_passes_on_functions(&self, funcs: &[Handle], pipeline: &CStr) -> Result<()> {
-        if funcs.is_empty() {
-            return Ok(());
-        }
-        let a = self.api;
-        unsafe {
-            let (cpu, features) = self.target_settings(None, None)?;
-            let machine = self.target_machine(3, &cpu, &features)?;
-            let options = (a.LLVMCreatePassBuilderOptions)();
-            (a.LLVMPassBuilderOptionsSetLoopVectorization)(options, 1);
-            (a.LLVMPassBuilderOptionsSetSLPVectorization)(options, 1);
-            (a.LLVMPassBuilderOptionsSetLoopUnrolling)(options, 1);
-            let mut err = None;
-            for &f in funcs {
-                let error = (a.LLVMRunPassesOnFunction)(f, pipeline.as_ptr(), machine, options);
-                if !error.is_null() {
-                    let msg = (a.LLVMGetErrorMessage)(error);
-                    let text = CStr::from_ptr(msg).to_string_lossy().into_owned();
-                    (a.LLVMDisposeErrorMessage)(msg);
-                    err = Some(format!("LLVMRunPassesOnFunction: {text}"));
-                    break;
-                }
-            }
-            (a.LLVMDisposePassBuilderOptions)(options);
-            (a.LLVMDisposeTargetMachine)(machine);
-            if let Some(text) = err {
-                return Err(text.into());
-            }
-        }
-        self.verify()
-    }
-
     fn set_section(&self, value: Handle, prefix: &[u8]) -> Result<()> {
         let a = self.api;
         unsafe {
@@ -674,14 +553,16 @@ impl Module<'_> {
 }
 
 #[test]
-fn invalid_pass_returns_llvm_error() -> Result<()> {
+fn malformed_ir_is_an_error() -> Result<()> {
     let api = Api::open()?;
-    let module = api
-        .parse(b"target triple = \"x86_64-unknown-linux-gnu\"\ndefine void @f() { ret void }\n")?;
-    let f = unsafe { (api.LLVMGetNamedFunction)(module.raw, c"f".as_ptr()) };
-    let err = module
-        .run_passes_on_functions(&[f], c"pare-invalid-pass")
-        .unwrap_err();
-    assert!(err.to_string().contains("pare-invalid-pass"), "{err}");
-    module.verify()
+    let ir = "target triple = \"x86_64-unknown-linux-gnu\"\ndefine i32 @f() { ret i32 0 }\n";
+    api.parse(ir.as_bytes())?.verify()?;
+    for (old, new) in [
+        ("ret i32 0", "ret i64 0"),
+        ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"),
+        ("}", ""),
+    ] {
+        assert!(api.parse(ir.replace(old, new).as_bytes()).is_err(), "{new}");
+    }
+    Ok(())
 }

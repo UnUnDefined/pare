@@ -1,5 +1,0 @@
-[alias]
-simd-optimize = "run --quiet --release --bin cargo-simd-optimize --"
-simd-discover = "run --quiet --release --bin cargo-simd-optimize -- --discover"
-simd-synthesize = "run --quiet --release --bin cargo-simd-optimize -- --synthesize --discover"
-pare = "run --quiet --release --bin cargo-pare --"

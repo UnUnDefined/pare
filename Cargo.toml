@@ -1,18 +1,15 @@
 [package]
-name = "simd-bridge"
+name = "pare"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
-description = "Discover Rust loops, tune a slice operation and verify linked Rattle assembly"
+description = "A Rust compiler wrapper that replaces slow loops with verified x86-64 machine code"
 license = "Apache-2.0"
 publish = false
 
-[features]
-portable = []
-
 [[bin]]
-name = "pare-ir"
-path = "src/bin/pare-ir.rs"
+name = "pare-rustc"
+path = "src/bin/pare-rustc.rs"
 
 [[bin]]
 name = "pare-llvm"

@@ -1,5 +1,4 @@
 """Synthetic proofs, adversarial IR, and optional native CPU-0 measurements."""
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -212,7 +211,7 @@ class DerefTraps(unittest.TestCase):
 
     def test_reject_unknown(self):
         manifest = vec.bind_mir_slice_manifest(SCAN, FACTS)
-        with patch.object(vec.bce.solver, "solve", side_effect=vec.Reject("solver_unknown_or_timeout")):
+        with patch.object(vec.solver, "solve", side_effect=vec.Reject("solver_unknown_or_timeout")):
             self.assertEqual(vec.apply_inline_vec(SCAN, mir_slices=manifest)[0], SCAN)
 
 

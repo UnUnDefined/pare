@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 import kernel
-from pare_cargo_wrap import build_wrapper, ROOT
+from test_pare_inline_vec_e2e import ROOT, build_wrapper
 
 LENGTHS = (0, 1, 2, 3, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 65, 128, 1024)
 RUST = r"""
@@ -172,12 +172,9 @@ class Live(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith("PARE_")}
         env.update(
             PARE_ENABLE="1",
-            PARE_MODE="ir",
             PARE_PYTHON=sys.executable,
             PARE_STRICT="1",
             PARE_LOOPSYNTH="1",
-            PARE_SIMD="0",
-            PARE_BCE="0",
             PARE_X86OPT="0",
             PARE_CACHE=str(cls.cache),
             PARE_CRATES="case",
@@ -268,9 +265,7 @@ class Live(unittest.TestCase):
         subprocess.run([self.exe, "pages"], check=True)
 
     def test_composed(self):
-        exe, sites, leaves = self.compile(
-            "together", PARE_BCE="1", PARE_SIMD="1", PARE_X86OPT="1"
-        )
+        exe, sites, leaves = self.compile("together", PARE_INLINE_VEC="1", PARE_X86OPT="1")
         self.assertTrue(sites and leaves)
         subprocess.run([exe, "1024"], check=True)
 
@@ -347,9 +342,6 @@ class Live(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith("PARE_")}
         env.update(
             PARE_ENABLE="1",
-            PARE_MODE="ir",
-            PARE_SIMD="0",
-            PARE_BCE="0",
             PARE_X86OPT="0",
             PARE_STRICT="1",
             PARE_LOOPSYNTH="1",

@@ -29,18 +29,18 @@ def prove(condition, mode, *, limit=1000, digest="", unroll=1):
 
 
 class WorkerTests(unittest.TestCase):
-    def test_bce_discards_partial_proof_on_native_crash(self):
+    def test_worker_discards_partial_proof_on_native_crash(self):
         with patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
             import pare_llvm_driver as driver
-        crash = subprocess.CompletedProcess([], -signal.SIGSEGV, b'{"sites":[1]}')
-        ok = subprocess.CompletedProcess([], 0, b'{"sites":[]}')
+        crash = subprocess.CompletedProcess([], -signal.SIGSEGV, b'{"proof":[1]}')
+        ok = subprocess.CompletedProcess([], 0, b'{"proof":[]}')
         with patch.object(subprocess, "run", side_effect=[crash, ok]) as run, patch("sys.stderr"):
-            result = driver.isolated_bce("example.ll", timeout_ms=100, allow_version_loop=False)
-            self.assertEqual(result, {"worker_retry": "SIGSEGV", "sites": []})
+            result = driver.checked_worker(["prove"], "test")
+            self.assertEqual(result, {"worker_retry": "SIGSEGV", "proof": []})
             self.assertEqual(run.call_args_list[0], run.call_args_list[1])
         with patch.object(subprocess, "run", return_value=crash) as run, patch("sys.stderr"):
             with self.assertRaises(subprocess.CalledProcessError):
-                driver.isolated_bce("example.ll", timeout_ms=100, allow_version_loop=True)
+                driver.checked_worker(["prove"], "test")
             self.assertEqual(run.call_count, 2)
 
 
