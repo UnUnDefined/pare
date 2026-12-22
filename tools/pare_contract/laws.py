@@ -221,14 +221,14 @@ class Reader(Model):
         self.results = {}  # id of the result of a memory comparison or search -> name
         ranges = contract["footprint"]["ranges"]
         for i, (e, r) in enumerate(zip(contract["effects"], ranges)):
-            if e["kind"] == "loop_call":
-                out, needs = [*e["selectors"], *(o[0] for o in e["outs"])], e["args"]
+            if e["kind"] in schema.CALLS:
+                out, needs = schema.results(e), e["args"]
             elif e["kind"] in ("load", "mem_compare", "mem_find"):
                 out, needs = [e["value"]], [s.addr for s in schema.streams(e, r)] + [e[k] for k in ("len", "val") if k in e]
             else:
                 continue
             needs = [self.value(n) for n in needs]
-            nested = e["kind"] == "loop_call"
+            nested = e["kind"] in schema.CALLS
             for j, n in enumerate(out):
                 name = f"in{i}.{j}" if nested else f"x{i}"
                 if e["kind"].startswith("mem_"):
@@ -767,7 +767,7 @@ class Turn(Reader):
             stayed = [self.b.inv(self.leave[j][0]) for j in self.leave if c["exits"][j]["ord"] < e["ord"]]
             guard = self.given(self.value(e["guard"]), stayed)
             here = [guard, *stayed]
-            if kind == "loop_call":
+            if kind in schema.CALLS:
                 self.nested = True
                 continue
             if r["kind"] == "lut":

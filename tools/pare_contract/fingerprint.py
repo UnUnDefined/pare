@@ -533,8 +533,8 @@ def _function_facts(f, widths):
 def signature(region):
     """Facts read off the contract, and properties of its outputs that no sample contradicts."""
     c = region.contract
-    out = {"region": region.id, "kind": region.kind, "complete": region.complete, "llvm": region.llvm}
-    if not region.complete:
+    out = {"region": region.id, "kind": region.kind, "complete": region.complete, "guarded": region.guarded, "llvm": region.llvm}
+    if not region.usable:
         return dict(out, declined=region.declined)
     nodes, effects = c["body"]["nodes"], c["effects"]
     ranges = c["footprint"]["ranges"]

@@ -1,9 +1,16 @@
 """Read RegionContract JSON and re-check its structure without trusting the plugin.
 
-A region is a loop or a whole function without loops. A contract that claims to be complete is refused
-here unless every instruction has a role, every node reference resolves to an earlier node of the right
-width, and program order is a total order. Whether its claims are true is verify.check_self's question.
+A region is a loop, a whole function without loops, or a whole function whose loops are steps of their
+own. A contract that claims to be complete is refused here unless every instruction has a role, every
+node reference resolves to an earlier node of the right width, and program order is a total order.
+Whether its claims are true is verify.check_self's question.
+
+`region_mode` "guarded_fast_path" marks a region that is described only up to a call without a contract.
+Each way to such a call is an exit of kind "fallback", and its condition is in `fallback_guard`. Such a
+contract is complete for the fast path alone. `full` tells the two apart, and nothing may count or use
+one as the other.
 """
+import hashlib
 import json
 from pathlib import Path
 
@@ -30,8 +37,10 @@ LEAVES = {"const", "livein", "phi", "load", "iter", "global", "undef", "arg", "o
 ACTS = {"load": ({"load"}, True), "store": ({"store"}, True), "split_load": ({"load"}, False), "split_store": ({"store"}, False),
         "bulk": ({"load", "store", "bulk_copy_disjoint", "bulk_copy_overlap", "bulk_fill"}, False),
         "compare": ({"load", "mem_compare", "mem_find"}, False)}
+CALLS = {"loop_call", "fn_call"}  # another region runs as one step: a nested loop, or a function of the module
+KINDS = {"loop", "acyclic_function", "function"}  # the last one has loops
 ROLES = {"phi", "inner_phi", "merge", "term", "address", "assume", "lifetime", "noalias_scope", "debug", "branch", "exit",
-         "hint", "child", "panic_path", "alloca", "return", *ACTS}
+         "hint", "child", "panic_path", "alloca", "return", "call", "inlined_call", "fallback_path", *ACTS}
 
 COPIES = {"bulk_copy_disjoint", "bulk_copy_overlap"}
 BULK = COPIES | {"bulk_fill"}
@@ -59,9 +68,9 @@ class Stream:
 
 
 def streams(e, r):
-    """The addresses one effect uses, each with its own footprint record. A loop_call has none."""
+    """The addresses one effect uses, each with its own footprint record. A call has none."""
     kind = e["kind"]
-    if kind == "loop_call":
+    if kind in CALLS:
         return []
     first = (r, e["object"], e["object_offset"], e["global"])
     if kind in ("load", "store"):
@@ -74,7 +83,33 @@ def streams(e, r):
 
 
 def writes(e):
-    return e["kind"] == "store" or e["kind"] in BULK or (e["kind"] == "loop_call" and bool(e["writes"]))
+    return e["kind"] == "store" or e["kind"] in BULK or (e["kind"] in CALLS and bool(e["writes"]))
+
+
+def global_name(c, x):
+    """What tells global x of the contract from all others. Its name, but the constants of a release build often have
+    none. Such a one is the same as itself in the same region and as nothing else, whatever it contains."""
+    g = c["globals"][x]
+    if g["name"]:
+        return g["name"]
+    m = c.get("metadata", {})
+    said = json.dumps([m.get("module"), m.get("region_id"), x, g], sort_keys=True)
+    return "\0unnamed " + hashlib.sha256(said.encode()).hexdigest()[:32]  # no name in LLVM contains a zero byte
+
+
+def guarded(c):
+    """Is this only the fast path of a region?"""
+    return c.get("region_mode") == "guarded_fast_path"
+
+
+def full(c):
+    """Everything the region does, whatever happens."""
+    return c["contract_complete"] and not guarded(c)
+
+
+def results(e):
+    """The nodes that stand for what a call gives back, in order: which way it left, then values."""
+    return [*e["selectors"], *(e["returns"] if e["kind"] == "fn_call" else (o[0] for o in e["outs"]))]
 
 
 def check_operator(op, w, got, where):
@@ -141,6 +176,65 @@ def check_range(c, s, ref):
     return fields
 
 
+def check_call(c, e, r, ref):
+    """One region as a step of another. Returns the nodes only this call may have made."""
+    nodes, loop = c["body"]["nodes"], e["kind"] == "loop_call"
+    name = e["child"] if loop else e["callee"]
+    need(c["kind"] != "acyclic_function" or not loop, "loop_call without a loop")
+    need(isinstance(name, str) and name and name != c["metadata"]["region_id"], "a call without a target, or to itself")
+    need(len(e["exits"]) == len(e["selectors"]) + 1 and r == {"kind": "child", "extent_proved": False}, "exits of a call")
+    for n in e["args"]:
+        ref(n, None, "argument")
+    for n in e["exits"]:
+        ref(n, 1, "exit")
+    for n in e["selectors"]:
+        ref(n, 1, "selector")
+        need(nodes[n]["op"] == "call_exit", "selector")
+    objects = [*e["reads"], *e["writes"]]
+    if loop:
+        for here, there in e["outs"]:
+            ref(here, None, "call_out")
+            need(nodes[here]["op"] == "call_out" and isinstance(there, int) and there >= 0, "call_out")
+    else:
+        for n in e["returns"]:
+            ref(n, None, "returned value")
+            need(nodes[n]["op"] == "call_out", "a returned value that something else computed")
+        need(isinstance(e["can_panic"], bool) and isinstance(e["callee_bounded"], bool), "a call that does not say how it can end")
+        need(len(e["selectors"]) == int(e["can_panic"]), "exits of a called function")  # it comes back, or it panics
+        if e["can_panic"]:  # and then this region ends there as well
+            need(any(x.get("in_call") == e["inst"] and x["cond"] == e["exits"][1] for x in c["exits"]), "the panic of a called function was dropped")
+        objects += e["arg_objects"]
+    need(all(isinstance(o, int) and -1 <= o < len(c["objects"]) for o in objects), "object of a call")
+    return results(e)
+
+
+def check_mode(c, ref):
+    """A fast path says that it is one, names every way off it, and nothing else has such an exit."""
+    away = [i for i, x in enumerate(c["exits"]) if x["target_kind"] == "fallback"]
+    roles = {r[1] for r in c["accounting"]["roles"]}
+    need(c.get("region_mode", "full") in ("full", "guarded_fast_path"), "region mode")
+    if not guarded(c):
+        need(not away and not c.get("has_fallback_exit") and "fallback" not in c and "fallback_guard" not in c and "fallback_path" not in roles,
+             "a fallback exit in a region that claims to be whole")
+        return
+    f = c["fallback"]
+    need(c["has_fallback_exit"] is True and away and f["exits"] == away and "fallback_path" in roles, "a fast path without a way off it")
+    need(c["fallback_guard"] == [c["exits"][i]["cond"] for i in away], "fallback_guard is not the condition of the fallback exits")
+    for n in c["fallback_guard"]:
+        ref(n, 1, "fallback guard")
+    need(f["instead_of"] and all(u["reason"] for u in f["instead_of"]), "a fast path that does not say what it leaves out")
+    nodes, stays = c["body"]["nodes"], [c["body"]["backedge"]] if c["kind"] == "loop" else [c["exits"][i]["cond"] for i in c["returns"]]
+    need(any(nodes[n]["op"] != "const" or nodes[n]["v"] != "0" for n in stays), "a fast path that goes nowhere")
+
+
+def check_inlined(c):
+    """Calls replaced by the body of the function. Each says so, and the list names the function."""
+    listed = c["metadata"].get("inlined_calls", [])
+    need(all(x["callee"] and x["instructions"] > 0 and x["depth"] > 0 for x in listed), "inlined call")
+    need({x["inst"] for x in listed if x["depth"] == 1} == {i for i, r in enumerate(c["accounting"]["roles"]) if r[1] == "inlined_call"},
+         "the inlined calls are not the ones in the accounting")
+
+
 def check_effects(c, ref):
     nodes, acc, effects = c["body"]["nodes"], c["accounting"], c["effects"]
     need(acc["instructions"] == c["metadata"]["instructions"] == len(acc["roles"]) > 0, "instruction count")
@@ -163,6 +257,11 @@ def check_effects(c, ref):
         if entry[1] == "child":
             need(set(did) <= {"loop_call"} and len(did) <= 1, "a child loop with effects of its own")
             continue
+        if entry[1] == "inlined_call":  # everything the called function does happens at this instruction
+            continue
+        if entry[1] == "call":
+            need(set(did) == {"fn_call"} and (len(did) == 1 or c["metadata"]["inlined_inner_loops"]), f"instruction {i}: a call that is not in the effects")
+            continue
         need(bool(did) == bool(kinds), f"instruction {i}: effect without instruction, or the reverse")
         need(set(did) <= kinds, f"instruction {i}: effect kind")
         need(not one or len(did) == 1 or c["metadata"]["inlined_inner_loops"], "an instruction appears twice in the effects")
@@ -171,24 +270,12 @@ def check_effects(c, ref):
     leaves, used = [], []
     for i, (e, r) in enumerate(zip(effects, c["footprint"]["ranges"])):
         kind = e["kind"]
-        need(kind in ("load", "store", "mem_compare", "mem_find", "loop_call") or kind in BULK, f"unknown effect {kind}")
+        need(kind in ("load", "store", "mem_compare", "mem_find") or kind in CALLS or kind in BULK, f"unknown effect {kind}")
         need(e["volatile"] is False and e["atomic"] is False, "volatile or atomic access in a complete contract")
         ref(e["guard"], 1, "guard")
         used.append(e["guard"])
-        if kind == "loop_call":
-            need(c["kind"] == "loop" and isinstance(e["child"], str) and e["child"], "loop_call without a child")
-            need(e["child"] != c["metadata"]["region_id"], "a loop calls itself")
-            need(len(e["exits"]) == len(e["selectors"]) + 1 and r == {"kind": "child", "extent_proved": False}, "loop_call exits")
-            for n in e["args"]:
-                ref(n, None, "argument")
-            for n in e["exits"]:
-                ref(n, 1, "exit")
-            for n in e["selectors"]:
-                need(nodes[n]["op"] == "call_exit", "selector")
-            for here, there in e["outs"]:
-                need(nodes[here]["op"] == "call_out" and isinstance(there, int) and there >= 0, "call_out")
-            leaves += [*e["selectors"], *(o[0] for o in e["outs"])]
-            need(all(-1 <= o < len(c["objects"]) for o in e["reads"] + e["writes"]), "loop_call object")
+        if kind in CALLS:
+            leaves += check_call(c, e, r, ref)
             used += [*e["args"], *e["exits"]]
             continue
         if kind in ("load", "store"):
@@ -211,7 +298,7 @@ def check_effects(c, ref):
             used.append(s.addr)
             used += [s.range[k] for k in check_range(c, s, ref)]
     made = [i for i, n in enumerate(nodes) if n["op"] in ("call_exit", "call_out")]
-    need(sorted(leaves) == made and len({(nodes[i]["op"], nodes[i]["x"]) for i in made}) == len(made), "results of a loop_call")
+    need(sorted(leaves) == made and len({(nodes[i]["op"], nodes[i]["x"]) for i in made}) == len(made), "results of a call")
     for i, n in enumerate(nodes):
         if n["op"] in ("load", "mem_result"):
             need(effects[n["x"]].get("value") == i, f"node {i}: read from an effect that is none")
@@ -250,7 +337,9 @@ def check_loop(c, ref):
 
 def check_acyclic(c, ref):
     nodes, exits = c["body"]["nodes"], c["exits"]
-    need(not any(n["op"] in ("phi", "livein", "iter", "call_exit", "call_out") for n in nodes), "loop state without a loop")
+    need(not any(n["op"] in ("phi", "livein", "iter") for n in nodes), "loop state without a loop")
+    need(c["kind"] != "function" or c["metadata"]["inlined_inner_loops"] or any(e["kind"] == "loop_call" for e in c["effects"]) or
+         any(r[1] in ("child", "fallback_path", "panic_path") for r in c["accounting"]["roles"]), "a function with loops that has none")
     need(all(n["x"] < len(c["args"]) and c["args"][n["x"]]["w"] == n["w"] for n in nodes if n["op"] == "arg"), "argument width")
     need(c["returns"] == [i for i, x in enumerate(exits) if x["target_kind"] == "return"] and c["returns"], "no return")
     shape = None
@@ -267,7 +356,7 @@ def validate(c):
     need(c.get("schema") == REGION, "unknown schema")
     need(isinstance(c.get("contract_complete"), bool) and isinstance(c.get("unaccounted"), list), "missing verdict")
     need(c["contract_complete"] == (not c["unaccounted"]), "verdict disagrees with the unaccounted list")
-    need(c.get("kind") in ("loop", "acyclic_function") and c["metadata"]["region_id"], "unknown kind of region")
+    need(c.get("kind") in KINDS and c["metadata"]["region_id"], "unknown kind of region")
     if not c["contract_complete"]:
         return c
     nodes, loop = c["body"]["nodes"], c["kind"] == "loop"
@@ -295,9 +384,15 @@ def validate(c):
     for x in c["exits"]:
         ref(x["cond"], 1, "exit condition")
         # A panic is an ordinary exit with a label. The label never removes it.
-        need(x["target_kind"] in (("normal" if loop else "return"), "noreturn_panic"), "exit target")
+        need(x["target_kind"] in (("normal" if loop else "return"), "noreturn_panic", "fallback"), "exit target")
         need((x["target_kind"] == "noreturn_panic") == ("noreturn_callee" in x), "panic exit without its target")
+        need("in_call" not in x or x["target_kind"] == "noreturn_panic" and c["accounting"]["roles"][x["in_call"]][1] in ("call", "inlined_call", "child"),
+             "a panic in a call that is none")
+    check_mode(c, ref)
+    check_inlined(c)
     used = check_effects(c, ref) + (check_loop if loop else check_acyclic)(c, ref) + [x["cond"] for x in c["exits"]]
+    names = [g["name"] for g in c["globals"] if g["name"]]
+    need(len(set(names)) == len(names) and not any("\0" in n for n in names), "names of globals")
     for g in c["globals"]:
         need(g["bytes"] is None or (g["immutable"] and len(g["bytes"]) == 2 * g["size"]), "table bytes")
     # An undefined value may be an unread start value, a live-out or returned, never a decision or an effect.

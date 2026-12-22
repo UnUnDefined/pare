@@ -470,7 +470,7 @@ FINDERS = (find_crc, find_limbs, find_scan, find_count, find_map, find_copy)
 
 def plausible(c):
     """Cheap test on the shape alone, so that loops of no family never reach a solver."""
-    if c["kind"] != "loop" or not c["contract_complete"]:
+    if c["kind"] != "loop" or not schema.full(c):
         return False
     if any(e["kind"] not in ("load", "store") for e in c["effects"]):
         return False

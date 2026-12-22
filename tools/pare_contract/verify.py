@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 import bitwuzla
 import z3
 
-from .schema import BULK, COPIES, streams
+from .schema import BULK, CALLS, COPIES, full, global_name, guarded, results, streams
 
 TIMEOUT_MS = 60000
 FIRST_MS = 400  # before lemmas and case splits are tried
@@ -678,7 +678,7 @@ def smtlib(assertions, exact_tables):
             name[t.id] = _bv(t.val, w)
             continue
         if t.op == "sym":
-            decl.append(f"(declare-const {me} (_ BitVec {w})) ; {t.val}")
+            decl.append(f"(declare-const {me} (_ BitVec {w})) ; {ascii(t.val)}")  # the name comes from the program, a line break must not end the comment
             continue
         if t.op == "lin":
             c, ks = t.val
@@ -1285,7 +1285,7 @@ class Region:
         self.args = args if args is not None else {}
         self.places = {}  # concrete runs only: addresses of globals and stack slots
         self.live = {}  # concrete runs of a nested loop only: values of its live-ins
-        self.child = None  # concrete runs only: runs the loop a loop_call names
+        self.child = None  # concrete runs only: runs the region a call names
         self.outer = {}  # concrete runs only: values loaded outside the loop
         self.base = {}  # values that do not change during the loop
 
@@ -1298,7 +1298,7 @@ class Region:
                 self.args[x] = b.sym(f"arg{x}", w)
             return self.args[x]
         if op == "global":
-            name = self.c["globals"][x]["name"]
+            name = global_name(self.c, x)
             return b.const(w, self.places[name]) if name in self.places else b.sym("global:" + name, w)
         if op == "undef":
             return b.sym(f"undef{w}", w)
@@ -1342,7 +1342,7 @@ class Region:
         return self.b.no_poison(n["op"], n["w"], a, n.get("f", ()))
 
     def step(self, phis, k, memory):
-        """One turn from phi values `phis` at iteration number `k`, or a whole acyclic region."""
+        """One turn from phi values `phis` at iteration number `k`, or a whole function."""
         c, b = self.c, self.b
         memo, loads, calls = {}, {}, {}
         frame = {"phi": lambda x, w: phis[x], "iter": lambda x, w: k, "load": lambda x, w: loads[x], "mem_result": lambda x, w: loads[x],
@@ -1357,7 +1357,7 @@ class Region:
             e = c["effects"][i]
             kind = e["kind"]
             guard = self.value(e["guard"], memo, frame)
-            if kind == "loop_call":
+            if kind in CALLS:
                 memory = self._call(i, e, guard, [self.value(a, memo, frame) for a in e["args"]], calls, k, memory)
                 if e["writes"]:
                     writes.append((guard, None, None, i))
@@ -1409,11 +1409,14 @@ class Region:
         return Step(memo, memory, reads, writes, exits, back, [self.value(p["next"], memo, frame) for p in self.phis], facts)
 
     def _call(self, i, e, guard, args, calls, k, memory):
-        """A nested loop runs. All that is assumed: it leaves by one of its exits. Its results and, if
-        it may write, all of memory are unknown afterwards. A concrete run asks for the real thing."""
+        """A nested loop or a called function runs. All that is assumed: it leaves by one of its exits. Its
+        results and, if it may write, all of memory are unknown afterwards, whatever objects are named. So
+        nothing moves across it. A concrete run asks for the real thing."""
         b = self.b
-        here = [*e["selectors"], *(o[0] for o in e["outs"])]
+        here = results(e)
         if self.child is not None:
+            if guard.val and any(a.op != "const" for a in args):
+                raise Unsupported("the address of a global variable is passed on, but `places` does not say where it is")
             got = self.child(e, [a.val for a in args], memory) if guard.val else [0] * len(here)
             for n, v in zip(here, got):
                 calls[self.nodes[n]["op"], self.nodes[n]["x"]] = b.const(self.nodes[n]["w"], v)
@@ -1608,11 +1611,11 @@ def _check(contract, memory):
         problem("exits overlap or leave a case out", "exits")
     for i, (e, r) in enumerate(zip(contract["effects"], contract["footprint"]["ranges"])):
         guard = region.value(e["guard"], step.memo, region.frame)
-        if e["kind"] == "loop_call":
+        if e["kind"] in CALLS:
             outs = [region.value(x, step.memo, region.frame) for x in e["exits"]]
             once = [b.implies(x, b.inv(b.any(outs[:j]))) for j, x in enumerate(outs)]
             if not prove(b, hyps, b.all([b.eq(b.any(outs), guard), *once]), stats):
-                problem(f"effect {i}: a nested loop that does not leave exactly once", "exits")
+                problem(f"effect {i}: a {'nested loop' if e['kind'] == 'loop_call' else 'called function'} that does not leave exactly once", "exits")
         for j, s in enumerate(streams(e, r)):
             if not all(prove(b, hyps + more, goal, stats) for more, goal in _footprint_goals(region, step, k, guard, e, s)):
                 problem(f"effect {i}: {s.range['kind']} footprint not proved", "footprint", i, j)
@@ -1715,7 +1718,7 @@ def _footprint_goals(region, step, k, guard, e, s):
         return [([guard], b.and_(b.ule(b.const(64, r["offset_lo"]), d), b.ule(d, b.const(64, r["offset_hi"] - s.size))))]
     if kind == "lut":
         off = at(s.offset)
-        name = region.c["globals"][s.glob]["name"]
+        name = global_name(region.c, s.glob)
         return [([guard], b.ule(off, b.const(64, r["offset_hi"] - s.size))), ([guard], b.eq(addr, b.add(b.sym("global:" + name, 64), off)))]
     if kind == "bounded_symbolic":
         index, bound = at(r["index"]), at(r["bound"])
@@ -1743,17 +1746,32 @@ class Dream(dict):
         return self[addr]
 
 
+def _anything(nodes, seed):
+    """Stands in for every region that is called: leaves by some exit, with some results, and if it may write
+    leaves other memory behind."""
+    rng = random.Random(f"calls:{seed}")
+
+    def child(e, values, memory):
+        way = rng.randrange(len(e["selectors"]) + 1)
+        if e["writes"]:
+            memory.data = Dream(f"{seed}:{rng.random()}")
+        given = results(e)[len(e["selectors"]):]
+        return [int(way == i) for i in range(len(e["selectors"]))] + [rng.getrandbits(nodes[n]["w"]) >> rng.choice((0, nodes[n]["w"] // 2)) for n in given]
+    return child
+
+
 def _concrete_problems(contract, runs=4):
-    """Execute an acyclic region on made-up inputs. Its exits and footprints must hold on numbers too:
-    this does not go through the solvers, so it also catches a mistake in how a claim is posed."""
+    """Execute a function on made-up inputs. Its exits and footprints must hold on numbers too: this does
+    not go through the solvers, so it also catches a mistake in how a claim is posed."""
     problems = []
     for j in range(runs):
         b = Builder()
         region = Region(contract, b, "", {i: b.const(a["w"], b.sample(j, [b.sym(f"arg{i}", a["w"])])[0]) for i, a in enumerate(contract["args"]) if a["w"]})
+        region.child = _anything(region.nodes, j)
         for x, name in enumerate(contract["body"]["opaque"]):
             region.places[x] = 0x7FFF00000000 + 0x10000 * x
-        for x, g in enumerate(contract["globals"]):
-            region.places[g["name"]] = 0x555500000000 + 0x1000000 * x
+        for x in range(len(contract["globals"])):
+            region.places[global_name(contract, x)] = 0x555500000000 + 0x1000000 * x
         try:
             step = region.step([], None, ConcreteMemory(b, Dream(j)))
         except (Unsupported, OverflowError):
@@ -1887,6 +1905,8 @@ def replaces(contract, other):
     for c in (contract, other):
         if c["kind"] != "acyclic_function" or not c["contract_complete"]:
             return no("not a complete contract of a function without loops")
+        if guarded(c):
+            return no("only the fast path of a function is described")
     if contract["args"] != other["args"]:
         return no("argument attributes differ")
     if any(n["op"] in ("undef", "opaque") for n in other["body"]["nodes"]):
@@ -1894,11 +1914,24 @@ def replaces(contract, other):
     return _equivalent_acyclic(contract, other, vouched_for=False)
 
 
+def _namesakes(ca, cb):
+    """Does a name stand for one thing in the first contract and for another in the second? Constants private to two
+    modules can be called the same."""
+    mine, other = ({g["name"]: (g["size"], g["bytes"], g["immutable"]) for g in c["globals"] if g["name"]} for c in (ca, cb))
+    return any(mine[n] != other[n] for n in mine.keys() & other.keys())
+
+
 def _equivalent_acyclic(ca, cb, vouched_for=True):
     """The same question for two functions without loops. Panicking is an outcome like returning; which
     message is printed is not compared. If cb is not vouched for, see `replaces`."""
     b, stats = Builder(), Stats()
     no = lambda why: Verdict(False, why, stats)  # noqa: E731
+    if guarded(ca) or guarded(cb):
+        return no("only the fast path of a function is described")
+    if any(e["kind"] in CALLS for c in (ca, cb) for e in c["effects"]):
+        return no("a call that was not inlined")  # what it does is unknown here, on both sides
+    if _namesakes(ca, cb):
+        return no("two different globals with one name")
     sig = [[(a["w"], a["ptr"]) for a in c["args"]] for c in (ca, cb)]
     if sig[0] != sig[1]:
         return no("signatures differ")
@@ -1947,14 +1980,20 @@ def equivalent(ca, cb):
         return _equivalent_acyclic(ca, cb)
     b, stats = Builder(), Stats()
     no = lambda why: Verdict(False, why, stats)  # noqa: E731
-    if any(e["kind"] == "loop_call" for c in (ca, cb) for e in c.get("effects", ())):
-        return no("a nested loop that was not unrolled")
+    for c in (ca, cb):
+        if guarded(c):
+            return no("only the fast path of a region is described")
+        for e in c.get("effects", ()):
+            if e["kind"] in CALLS:
+                return no("a nested loop that was not unrolled" if e["kind"] == "loop_call" else "a call that was not inlined")
     for c in (ca, cb):
         fn = c.get("function", {})
         if not c["contract_complete"] or c["kind"] != "loop" or not fn.get("complete"):
             return no("contract or function summary incomplete")
         if any(e["kind"] != "call" or not e["noreturn"] for e in fn["effects"]):
             return no("effects outside the loop")
+    if _namesakes(ca, cb):
+        return no("two different globals with one name")
     sig = [[(a["w"], a["ptr"]) for a in c["function"]["args"]] for c in (ca, cb)]
     if sig[0] != sig[1]:
         return no("signatures differ")
@@ -2135,46 +2174,89 @@ def _run_loop(contract, prepare, data, limit):
     raise RuntimeError("iteration limit")
 
 
+class LeftFastPath(Unsupported):
+    """A run came to a call without a contract. The contract does not say what happens next."""
+
+
+def _way_out(contract, step):
+    """The number of the exit a run took."""
+    taken = [x.val for x in step.exits]
+    if sum(taken) != 1:
+        raise RuntimeError(f"{contract['metadata']['region_id']} leaves by {sum(taken)} exits")
+    i = taken.index(1)
+    if contract["exits"][i]["target_kind"] == "fallback":
+        raise LeftFastPath(contract["metadata"]["region_id"])
+    return i
+
+
 def run_concrete(contract, args, data, places=None, limit=100000, children=None):
     """Execute the contract itself on integers. `data` maps address -> byte and is updated; a byte
     that is missing raises KeyError, so an over-read cannot go unnoticed. `places` gives addresses
     to globals (by name) and stack slots (by opaque number), `children` maps region ids to the
-    contracts of nested loops. Returns the list of returned integers, or None if the function panics."""
-    acyclic = contract["kind"] == "acyclic_function"
-    fn = contract if acyclic else contract["function"]
-    widths = [a["w"] for a in fn["args"]]
+    contracts of nested loops and called functions. Returns the list of returned integers, or None if the
+    function panics. Raises LeftFastPath where a guarded contract ends."""
+    whole = contract["kind"] != "loop"
+    fn = contract if whole else contract["function"]
+    slots = [0x7FFE00000000]  # stack of called functions, downwards
 
-    def prepare(live):
+    def prepare(owner, values, places, live):
+        """A region of the function with the arguments `owner`, which have these values."""
         def set_up(region):
             b = region.b
-            region.args = {i: b.const(w, args[i]) for i, w in enumerate(widths) if w}
+            region.args = {i: b.const(a["w"], v) for i, (a, v) in enumerate(zip(owner, values)) if a["w"]}
             region.places = places or {}
             region.live = {i: b.const(region.nodes[region.c["live_ins"][i]["node"]]["w"], v) for i, v in (live or {}).items()}
-            region.child = run_child
+            region.child = lambda e, given, memory: call(e, given, memory, owner, values, places)
             return region
         return set_up
 
-    def run_child(e, values, memory):
-        child = (children or {}).get(e["child"])
-        if child is None or not child["contract_complete"]:
-            raise Unsupported(f"no contract for {e['child']}")
-        region, s = _run_loop(child, prepare(dict(enumerate(values))), memory.data, limit)
-        taken = [x.val for x in s.exits]
-        if sum(taken) != 1:
-            raise RuntimeError(f"{e['child']} leaves by {sum(taken)} exits")
-        outs = [region.value(there, s.memo, region.frame) for _, there in e["outs"]]
-        return [int(taken.index(1) == j) for j in range(len(e["selectors"]))] + [t.val if t.op == "const" else 0 for t in outs]
+    def call(e, given, memory, owner, values, places):
+        name = e["child" if e["kind"] == "loop_call" else "callee"]
+        child = (children or {}).get(name)
+        if child is None or not full(child):
+            raise Unsupported(f"no contract for {name}")
+        if e["kind"] == "loop_call":
+            region, s = _run_loop(child, prepare(owner, values, places, dict(enumerate(given))), memory.data, limit)
+            way = _way_out(child, s)
+            outs = [region.value(there, s.memo, region.frame) for _, there in e["outs"]]
+            return [int(way == j) for j in range(len(e["selectors"]))] + [t.val if t.op == "const" else 0 for t in outs]
+        places = {k: x for k, x in (places or {}).items() if isinstance(k, str)}
+        sizes = {o["opaque"]: o.get("size", 0) for o in child["objects"] if "opaque" in o}
+        for x in range(len(child["body"]["opaque"])):
+            slots[0] -= sizes.get(x, 0) + 0x1000 & ~0xFFF
+            places[x] = slots[0]
+            for i in range(sizes.get(x, 0)):
+                data[places[x] + i] = 0xA5  # nobody has written it yet
+        ends, out = _run_function(child, prepare(child["args"], given, places, None), memory.data)
+        if not ends and not e["selectors"]:
+            raise RuntimeError(f"{name} panics, the call says that it cannot")
+        return [int(ends)] * len(e["selectors"]) + ([v.val if v.op == "const" else 0 for v in out] if ends else [0] * len(e["returns"]))
 
     def result(outcome):
         returns, values = outcome
-        return [v.val if v.op == "const" else None for v in values] if returns.val else None
+        returns = returns if isinstance(returns, bool) else bool(returns.val)
+        return [v.val if v.op == "const" else None for v in values] if returns else None
 
-    b = Builder()
-    region = prepare(None)(Region(contract, b))
-    if acyclic:
-        return result(_returns(region, region.step([], None, ConcreteMemory(b, data))))
+    start = prepare(fn["args"], list(args), places, None)
+    if whole:
+        return result(_run_function(contract, start, data))
     if any(e["kind"] != "call" or not e["noreturn"] for e in fn["effects"]):
         raise Unsupported("effects outside the loop")
+    region = start(Region(contract, Builder()))
     if not region.value(fn["enter"], {}).val:
         return result(_outcome(region, None, False))
-    return result(_outcome(*_run_loop(contract, prepare(None), data, limit), True))
+    region, s = _run_loop(contract, start, data, limit)
+    if guarded(contract):
+        _way_out(contract, s)
+    return result(_outcome(region, s, True))
+
+
+def _run_function(contract, prepare, data):
+    """(does it return, values) of a function on integers."""
+    b = Builder()
+    region = prepare(Region(contract, b))
+    s = region.step([], None, ConcreteMemory(b, data))
+    if guarded(contract) or any(e["kind"] in CALLS for e in contract["effects"]):
+        _way_out(contract, s)
+    returns, values = _returns(region, s)
+    return bool(returns.val), values

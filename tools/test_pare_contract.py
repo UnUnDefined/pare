@@ -2648,6 +2648,747 @@ def processor_cases():
     return out
 
 
+# -- calls (PARE_CONTRACT_CALLS=1) -------------------------------------------------------------
+
+CALLS_RS = """
+#[inline(never)] fn digit(b: u8) -> u8 { match b { b'0'..=b'9' => b - b'0', b'a'..=b'f' => b - b'a' + 10, b'A'..=b'F' => b - b'A' + 10, _ => 0xff } }
+#[no_mangle] pub fn pair_call(a: u8, b: u8) -> u16 { (digit(a) as u16) << 8 | digit(b) as u16 }
+#[no_mangle] pub fn pair_twin(a: u8, b: u8) -> u16 {
+    let x = match a { b'0'..=b'9' => a - b'0', b'a'..=b'f' => a - b'a' + 10, b'A'..=b'F' => a - b'A' + 10, _ => 0xff };
+    let y = match b { b'0'..=b'9' => b - b'0', b'a'..=b'f' => b - b'a' + 10, b'A'..=b'F' => b - b'A' + 10, _ => 0xff }; (x as u16) << 8 | y as u16 }
+#[no_mangle] pub fn pair_wrong(a: u8, b: u8) -> u16 {
+    let x = match a { b'0'..=b'9' => a - b'0', b'a'..=b'f' => a - b'a' + 10, b'A'..=b'F' => a - b'A' + 10, _ => 0xff };
+    let y = match b { b'0'..=b'9' => b - b'0', b'a'..=b'f' => b - b'a' + 11, b'A'..=b'F' => b - b'A' + 10, _ => 0xff }; (x as u16) << 8 | y as u16 }
+#[no_mangle] pub fn digits_loop(s: &[u8]) -> u32 { let mut r = 0u32; for b in s { r = r << 4 ^ digit(*b) as u32; } r }
+
+#[inline(never)] unsafe fn put(p: *mut u32, n: u32, i: u32, by: u32) -> u32 { if i >= n { panic!() } let q = p.add(i as usize); let old = *q; *q = old.wrapping_mul(31).wrapping_add(by); old }
+#[no_mangle] pub unsafe fn order_call(p: *mut u32, n: u32, i: u32, j: u32, x: u32) -> u32 { *p = x; let a = put(p, n, i, x); let b = put(p, n, j, a); *p ^ a ^ b }
+#[no_mangle] pub unsafe fn order_twin(p: *mut u32, n: u32, i: u32, j: u32, x: u32) -> u32 { *p = x;
+    if i >= n { panic!() } let q = p.add(i as usize); let a = *q; *q = a.wrapping_mul(31).wrapping_add(x);
+    if j >= n { panic!() } let q = p.add(j as usize); let b = *q; *q = b.wrapping_mul(31).wrapping_add(a); *p ^ a ^ b }
+#[no_mangle] pub unsafe fn order_wrong(p: *mut u32, n: u32, i: u32, j: u32, x: u32) -> u32 {
+    if i >= n { panic!() } let q = p.add(i as usize); let a = *q; *q = a.wrapping_mul(31).wrapping_add(x); *p = x;
+    if j >= n { panic!() } let q = p.add(j as usize); let b = *q; *q = b.wrapping_mul(31).wrapping_add(a); *p ^ a ^ b }
+
+#[inline(never)] unsafe fn mix(p: *mut u8, n: usize, k: u8) -> u8 { let mut k = k; for i in 0..n { let q = p.add(i); k = k.wrapping_mul(7).wrapping_add(*q); if k == 200 { k = 3; } *q = k; } k }
+#[inline(never)] unsafe fn hash(p: *const u8, n: usize) -> u32 { let mut s = 5u32; for i in 0..n { s = s.wrapping_mul(33) ^ *p.add(i) as u32; if s == 77 { s = 1; } } s }
+#[inline(never)] unsafe fn sure(p: *const u8, n: usize) -> u32 { let mut s = 5u32; for i in 0..n { s = s.wrapping_mul(33) ^ *p.add(i) as u32; if s == 77 { panic!() } } s }
+#[no_mangle] pub unsafe fn write_between(p: *mut u8, n: usize, w: *mut u32, k: u8) -> bool { let x = *w; mix(p, n, k); let y = *w; x == y }
+#[no_mangle] pub unsafe fn read_between(p: *mut u8, n: usize, w: *mut u32) -> bool { let x = *w; let h = hash(p, n); *w = x ^ h; let y = *w; *w = x; let z = hash(p, n); let u = *w; y ^ h == u || z == 1 }
+#[no_mangle] pub unsafe fn hash_each(p: *const u8, n: usize, out: *mut u32, m: usize) { for i in 0..m { let h = hash(p, n); *out.add(i) = h.rotate_left(i as u32); } }
+#[no_mangle] pub unsafe fn sure_two(p: *const u8, n: usize, q: *mut u32) -> u32 { let a = sure(p, n); *q = a; let b = sure(p, n); a ^ b.rotate_left(3) }
+#[no_mangle] pub unsafe fn on_stack(x: u32, y: u32) -> u32 { let mut t = [x as u8, (x >> 8) as u8, y as u8, 9]; let k = mix(t.as_mut_ptr(), 4, 1); hash(t.as_ptr(), 4) ^ k as u32 }
+
+#[no_mangle] pub unsafe fn next_after(p: *const u8, end: *const u8, out: *mut *const u8) -> u32 { let mut q = p;
+    loop { if q == end { return 999; } let c = *q; let n = q.add(1); if c == 13 { break; } if c < 9 { return 998; } q = n; } *out = q; *q.add(1) as u32 }
+#[no_mangle] pub unsafe fn text_len(x: u32) -> usize { let s = match x { 0 => b"stream end stop.".as_ptr(), 1 => b"data-error stop.".as_ptr(), _ => b"no stop.".as_ptr() };
+    let mut n = 0; while *s.add(n) & 0x5f != 0 { n += 1; } n }
+
+#[repr(C)] pub struct V { p: *mut u8, len: usize, cap: usize }
+extern "C" { fn grow_elsewhere(v: *mut V); }
+#[no_mangle] pub unsafe extern "C" fn push_one(v: *mut V, x: u8) { let v = &mut *v; if v.len == v.cap { grow_elsewhere(v); } *v.p.add(v.len) = x ^ 0x20; v.len += 1; }
+#[no_mangle] pub unsafe extern "C" fn push_all(v: *mut V, s: *const u8, n: usize) { let v = &mut *v; for i in 0..n { let x = *s.add(i); if v.len == v.cap { grow_elsewhere(v); } *v.p.add(v.len) = x ^ 0x20; v.len += 1; } }
+#[inline(never)] unsafe fn push_far(v: *mut V, x: u8) { let v = &mut *v; if v.len == v.cap { grow_elsewhere(v); } *v.p.add(v.len) = x; v.len += 1; }
+#[no_mangle] pub unsafe fn push_twice(v: *mut V, x: u8) { push_far(v, x); push_far(v, x ^ 1); }
+"""
+
+# callee -> (its definition, how it is called, why nobody can say what the call does)
+CALLEES = {
+    "good": ("define internal i32 @good(i32 %x) { %y = mul i32 %x, 7\n %z = xor i32 %y, 9\n ret i32 %z }", None, None),
+    "good_store": ("define internal i32 @good_store(i32 %x) { store i32 %x, ptr @cell\n ret i32 %x }", None, None),
+    "weak": ("define weak i32 @weak(i32 %x) { ret i32 %x }", None, "external_call"),
+    "weak_odr": ("define weak_odr i32 @weak_odr(i32 %x) { ret i32 %x }", None, "external_call"),
+    "linkonce": ("define linkonce i32 @linkonce(i32 %x) { ret i32 %x }", None, "external_call"),
+    "linkonce_odr": ("define linkonce_odr i32 @linkonce_odr(i32 %x) { ret i32 %x }", None, "external_call"),
+    "copy_of": ("define available_externally i32 @copy_of(i32 %x) { ret i32 %x }", None, "external_call"),
+    "elsewhere": ("declare i32 @elsewhere(i32)", None, "external_call"),
+    "sealed": ("define i32 @sealed(i32 %x) noipa { ret i32 %x }", None, "external_call"),
+    "again": ("define internal i32 @again(i32 %x) { %c = icmp eq i32 %x, 0\n br i1 %c, label %a, label %b\na: ret i32 0\nb: %y = sub i32 %x, 1\n %r = call i32 @again(i32 %y)\n ret i32 %r }", None, "incomplete_callee"),
+    "ping": ("define internal i32 @ping(i32 %x) { %r = call i32 @pong(i32 %x)\n ret i32 %r }\ndefine internal i32 @pong(i32 %x) { %c = icmp eq i32 %x, 0\n br i1 %c, label %a, label %b\na: ret i32 0\n"
+             "b: %y = sub i32 %x, 1\n %r = call i32 @ping(i32 %y)\n ret i32 %r }", None, "incomplete_callee"),
+    "pointer": ("@where = global ptr null", "%f = load ptr, ptr @where\n %r = call i32 %f(i32 %v)", "indirect_call"),
+    "varies": ("define internal i32 @varies(i32 %x, ...) { ret i32 %x }", "%r = call i32 (i32, ...) @varies(i32 %v)", "unsupported_call"),
+    "quick": ("define internal fastcc i32 @quick(i32 %x) { ret i32 %x }", None, "unsupported_call"),
+    "other_type": ("define internal i32 @other_type(i64 %x) { ret i32 0 }", None, "unsupported_call"),
+    "by_value": ("define internal i32 @by_value(ptr byval(i32) %p) { ret i32 0 }", "%r = call i32 @by_value(ptr byval(i32) @cell)", "unsupported_call"),
+    "strlen": ("define internal i64 @strlen(ptr %p) { store i32 1, ptr @cell\n ret i64 0 }", "%q = call i64 @strlen(ptr @cell)\n %r = trunc i64 %q to i32", "unsupported_call"),
+    "hidden_volatile": ("define internal i32 @hidden_volatile(i32 %x) { store volatile i32 %x, ptr @cell\n ret i32 %x }", None, "incomplete_callee"),
+    "hidden_atomic": ("define internal i32 @hidden_atomic(i32 %x) { %y = atomicrmw add ptr @cell, i32 %x seq_cst\n ret i32 %y }", None, "incomplete_callee"),
+    "hidden_asm": ('define internal i32 @hidden_asm(i32 %x) { call void asm sideeffect "nop", ""()\n ret i32 %x }', None, "incomplete_callee"),
+    "hidden_float": ("define internal i32 @hidden_float(i32 %x) { %f = uitofp i32 %x to float\n %g = fmul float %f, 3.0\n %r = fptoui float %g to i32\n ret i32 %r }", None, "incomplete_callee"),
+    "hidden_call": ("declare void @tell(i32)\ndefine internal i32 @hidden_call(i32 %x) { call void @tell(i32 %x)\n ret i32 %x }", None, "incomplete_callee"),
+    "never": ("define internal i32 @never(i32 %x) { call void @llvm.trap()\n unreachable }\ndeclare void @llvm.trap()", None, "incomplete_callee"),
+}
+
+
+def callees_ir():
+    """Each callee called once from straight code and once in a loop. No pass runs before the plugin."""
+    out = ["target triple = \"x86_64-unknown-linux-gnu\"\n@cell = internal global i32 0"]
+    for name, (definition, call_, _) in CALLEES.items():
+        c = call_ or f"%r = call i32 @{name}(i32 %v)"
+        out += [definition, f"define i32 @s_{name}(i32 %v) {{ {c}\n %o = add i32 %r, 1\n ret i32 %o }}",
+                f"define i32 @l_{name}(i32 %n) {{\nentry: br label %loop\nloop: %v = phi i32 [ 0, %entry ], [ %w, %loop ]\n %s = phi i32 [ 0, %entry ], [ %t, %loop ]\n {c}\n"
+                " %t = xor i32 %s, %r\n %w = add nuw i32 %v, 1\n %c = icmp ult i32 %w, %n\n br i1 %c, label %loop, label %done\ndone: ret i32 %t }"]
+    return "\n".join(out)
+
+
+def graph_ir(n):
+    """A chain of n functions, a tree of 40 levels with every part used twice, and a cycle of 1000."""
+    chain = "".join(f"define internal i32 @c{i}(i32 %x) {{ %r = call i32 @c{i + 1}(i32 %x)\n %s = xor i32 %r, {i}\n ret i32 %s }}\n" for i in range(n)) + f"define internal i32 @c{n}(i32 %x) {{ ret i32 %x }}\n"
+    tree = "".join(f"define internal i32 @t{i}(i32 %x) {{ %a = call i32 @t{i + 1}(i32 %x)\n %b = call i32 @t{i + 1}(i32 %a)\n ret i32 %b }}\n" for i in range(40)) + "define internal i32 @t40(i32 %x) { %y = add i32 %x, 1\n ret i32 %y }\n"
+    ring = "".join(f"define internal i32 @r{i}(i32 %x) {{ %r = call i32 @r{(i + 1) % 1000}(i32 %x)\n ret i32 %r }}\n" for i in range(1000))
+    return chain + tree + ring
+
+
+INVOKE_IR = """
+target triple = "x86_64-unknown-linux-gnu"
+declare i32 @rust_eh_personality(...)
+declare void @panicked() noreturn
+@seen = internal global i32 0
+define internal i32 @small(ptr %p, i32 %i) { %q = getelementptr i32, ptr %p, i32 %i
+ %x = load i32, ptr %q
+ %c = icmp eq i32 %x, 0
+ br i1 %c, label %bad, label %ok
+bad: call void @panicked() noreturn
+ unreachable
+ok: store i32 7, ptr %q
+ ret i32 %x }
+define internal i32 @large(ptr %p, i32 %i) {
+entry: br label %loop
+loop: %k = phi i32 [ 0, %entry ], [ %m, %more ]
+ %q = getelementptr i32, ptr %p, i32 %k
+ %x = load i32, ptr %q
+ %c = icmp eq i32 %x, 0
+ br i1 %c, label %bad, label %more
+bad: call void @panicked() noreturn
+ unreachable
+more: store i32 %i, ptr %q
+ %m = add nuw i32 %k, 1
+ %d = icmp ult i32 %m, 9
+ br i1 %d, label %loop, label %ok
+ok: ret i32 %x }
+""" + "".join(f"""
+define i32 @{name}_{callee}(ptr %p, i32 %n) personality ptr @rust_eh_personality {{
+entry: br label %loop
+loop: %i = phi i32 [ 0, %entry ], [ %j, %next ]
+ %s = phi i32 [ 0, %entry ], [ %t, %next ]
+ %r = invoke i32 @{callee}(ptr %p, i32 %i) to label %next unwind label %pad
+next: %t = add i32 %s, %r
+ %j = add nuw i32 %i, 1
+ %c = icmp ult i32 %j, %n
+ br i1 %c, label %loop, label %done
+done: ret i32 %t
+pad: %e = landingpad {{ ptr, i32 }} {pad} }}
+""" for callee in ("small", "large") for name, pad in (
+    ("cleans", "cleanup\n resume { ptr, i32 } %e"),
+    ("acts", "cleanup\n store i32 1, ptr @seen\n resume { ptr, i32 } %e"),
+    ("catches", "catch ptr null\n ret i32 -1")))
+
+
+def run_calls(name, text, passes="pare-contract-module", **more):
+    out = WORK / name
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "in.ll").write_text(text)
+    run([headers() / "bin/opt", f"-load-pass-plugin={plugin()}", f"-passes={passes}", "-disable-output", out / "in.ll"],
+        {"PARE_CONTRACT_OUT": out, "PARE_CONTRACT_CALLS": 1, "PARE_CONTRACT_ACYCLIC": 1000, "LD_LIBRARY_PATH": headers() / "lib", **more})
+    return {r.id: r for r in region.load(out)}
+
+
+def random_calls(seed, count):
+    """Helpers that load, store, branch and loop, and callers that mix them with loads and stores of their own. All
+    pointers go into one block, so everything can overlap. `far_` keeps the calls, `near_` has them inlined by LLVM."""
+    rng, out = random.Random(seed), []
+    word = lambda: rng.choice(("x", "y", "x ^ y", "x.wrapping_add(y)", "x.wrapping_mul(0x9e37)", "y >> 3", "x & 0xff", str(rng.getrandbits(16))))  # noqa: E731
+    for i in range(count):
+        helpers = []
+        for h in range(2):
+            body, loops = [], rng.random() < .3
+            for _ in range(rng.randrange(1, 4)):
+                a, w = rng.choice(("p", "p.add((x & 7) as usize)", "p.add((y & 7) as usize)")), word()
+                body.append(rng.choice((f"y ^= *{a};", f"*{a} = {w};", f"if x > y {{ *{a} = {w}; }}", f"if y & 1 == 0 {{ x = x.wrapping_add({w}); }} else {{ y = *{a}; }}", f"x = x.rotate_left(5) ^ {w};")))
+            text = " ".join(body)
+            helpers.append((loops, f"let (mut x, mut y) = (x, y); " + (f"for i in 0..(y & 3) {{ {text} if x == 77 {{ x = i; }} }}" if loops else text) + " x ^ y"))
+        lines = []
+        for _ in range(rng.randrange(2, 6)):
+            a = rng.choice(("p", "q"))
+            lines.append(rng.choice((f"*{a} = {word()};", f"x ^= *{a};", f"y = HELP{rng.randrange(2)}({a}, {word()}, {word()});", f"x = x.wrapping_add(HELP{rng.randrange(2)}({a}, x, y));",
+                                     f"if x & 4 != 0 {{ y ^= HELP{rng.randrange(2)}({a}, y, x); }}")))
+        lines.append(f"x ^= HELP{rng.randrange(2)}(q, y, x);")
+        for how, keep in (("never", "far"), ("always", "near")):
+            out += [f"#[inline({how})] unsafe fn {keep}{i}_{h}(p: *mut u32, x: u32, y: u32) -> u32 {{ {b} }}" for h, (_, b) in enumerate(helpers)]
+            out.append(f"#[no_mangle] pub unsafe fn {keep}_{i}(p: *mut u32, q: *mut u32, x: u32, y: u32) -> u32 {{ let (mut x, mut y) = (x, y); {' '.join(lines)} *p ^ x ^ y }}"
+                       .replace("HELP", f"{keep}{i}_"))
+    return "\n".join(out)
+
+
+def job_region(contracts, name):
+    """Runs in the pool: (does the region pass its check, problems, laws proved about it, what they require)."""
+    regions = {}
+    for c in contracts:
+        regions[c["metadata"]["region_id"]] = region.RegionContract(c, None, regions)
+    r = regions[name]
+    checked = r.check()
+    return checked.ok, checked.problems
+
+
+def job_discover_in(contracts, name):
+    regions = {}
+    for c in contracts:
+        regions[c["metadata"]["region_id"]] = region.RegionContract(c, None, regions)
+    return [(p.candidate.hack, type(p.candidate.claim).__name__, p.requires) for p in hacks.discover(regions[name])[1]]
+
+
+def job_gate_calls(contract, other):
+    r = hacks.gate(region.RegionContract(contract), hacks.Candidate("test", hacks.SameAs(other)))
+    return r.proved, r.reason
+
+
+def job_solvers_only(a, b):
+    """Without the sampling that comes first and would notice most mistakes by itself."""
+    old, verify.falsified = verify.falsified, lambda *x: False
+    try:
+        return verify.equivalent(a, b).equivalent
+    finally:
+        verify.falsified = old
+
+
+def job_twin(a, b):
+    """'proved', 'late', or what is different. Many stores that may all overlap can take a solver very long."""
+    old = verify.TIMEOUT_MS, census.BUDGET
+    verify.TIMEOUT_MS, census.BUDGET = 3000, 20
+    try:
+        r, late = census.limited(lambda: verify.equivalent(a, b))
+    finally:
+        verify.TIMEOUT_MS, census.BUDGET = old
+    return "late" if late else "proved" if r.equivalent else r.reason
+
+
+def job_accepts(contract, others):
+    return audit.accepts(contract, {c["metadata"]["region_id"]: c for c in others})
+
+
+def job_harmless(contract, bad):
+    return audit.harmless(contract, bad)
+
+
+def job_law(contract, claim):
+    p = laws.check(contract, claim)
+    return p.ok, p.reason
+
+
+def closed(regions, name):
+    """A region and all regions it refers to, as contracts."""
+    out, todo = {}, [name]
+    while todo:
+        k = todo.pop()
+        if k not in out:
+            out[k] = regions[k].contract
+            todo += [e["child" if e["kind"] == "loop_call" else "callee"] for e in out[k].get("effects", ()) if e["kind"] in schema.CALLS]
+    return list(out.values())
+
+
+class Names(unittest.TestCase):
+    """The names of globals come from the program and prove nothing. In release builds many constants have none."""
+
+    SOURCE = """
+pub static T: [u8; 4] = [1, 2, 3, 4];
+#[no_mangle] pub fn text_ab(x: u32) -> *const u8 { if x & 1 == 0 { b"stream end".as_ptr() } else { b"data error".as_ptr() } }
+#[no_mangle] pub fn text_ba(x: u32) -> *const u8 { if x & 1 == 0 { b"data error".as_ptr() } else { b"stream end".as_ptr() } }
+#[no_mangle] pub fn times_3(x: u64) -> usize { ((T.as_ptr() as usize) ^ x as usize).wrapping_mul(3) }
+#[no_mangle] pub fn times_5(x: u64) -> usize { ((T.as_ptr() as usize) ^ x as usize).wrapping_mul(5) }
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.got = {}
+        for kind in ("lib", "cdylib"):  # only the second leaves constants without a name
+            out = WORK / f"names-{kind}"
+            out.mkdir(parents=True)
+            (out / "in.rs").write_text((HEAD + cls.SOURCE).replace('crate_type = "lib"', f'crate_type = "{kind}"'))
+            run(RUST + ["-Copt-level=2", "-Crelro-level=partial", f"-Zllvm-plugins={plugin()}", out / "in.rs", "-o", out / "lib.so"], {"PARE_CONTRACT_OUT": out, "PARE_CONTRACT_ACYCLIC": 1000})
+            cls.got[kind] = {r.function: r.contract for r in region.load(out)}
+
+    def test_constants_without_a_name_are_not_all_the_same(self):
+        for kind, unnamed in (("lib", False), ("cdylib", True)):
+            with self.subTest(crate_type=kind):
+                a, b = self.got[kind]["text_ab"], self.got[kind]["text_ba"]
+                self.assertEqual([not g["name"] for g in a["globals"]], [unnamed] * 2)
+                self.assertFalse(apart(job_equal, a, b)[0])
+                self.assertFalse(apart(job_gate_calls, a, b)[0])
+                self.assertTrue(apart(job_equal, a, copy.deepcopy(a))[0])
+                swapped = copy.deepcopy(a)  # the same text of the contract, but the tables have changed places
+                x, y = swapped["globals"]
+                x["bytes"], y["bytes"] = y["bytes"], x["bytes"]
+                self.assertFalse(apart(job_equal, a, swapped)[0])
+                self.assertFalse(apart(job_gate_calls, a, swapped)[0])
+                same = copy.deepcopy(a)
+                same["globals"][1]["name"] = same["globals"][0]["name"] = "both"
+                self.assertRaises(schema.SchemaError, schema.validate, same)
+
+    def test_a_name_cannot_talk_to_the_solvers(self):
+        a, b = (copy.deepcopy(self.got["lib"][f]) for f in ("times_3", "times_5"))
+        for name in ("T\n(assert (= #b0 #b1)) ;", "T\r(assert (= #b0 #b1)) ;", "T\u2028(assert (= #b0 #b1)) ;"):
+            for c in (a, b):
+                c["globals"][0]["name"] = name
+            self.assertFalse(apart(job_solvers_only, a, b))
+            self.assertTrue(apart(job_solvers_only, a, a))
+
+
+class Calls(unittest.TestCase):
+    """Functions of the same module: written out in place, as one step, or not at all."""
+
+    @classmethod
+    def setUpClass(cls):
+        def build(name, source, level):
+            out = WORK / f"calls-{name}-{level}"
+            out.mkdir(parents=True)
+            (out / "in.rs").write_text(source.replace('crate_type = "lib"', 'crate_type = "cdylib"'))
+            run(RUST + [f"-Copt-level={level}", "-Crelro-level=partial", f"-Zllvm-plugins={plugin()}", out / "in.rs", "-o", out / "lib.so"],
+                {"PARE_CONTRACT_OUT": out, "PARE_CONTRACT_CALLS": 1, "PARE_CONTRACT_ACYCLIC": 1000})
+            return out / "lib.so", {r.id: r for r in region.load(out)}, schema.load(out).summaries
+        with ThreadPoolExecutor(CORES) as t:
+            jobs = {o: t.submit(build, "rust", HEAD + CALLS_RS, o) for o in LEVELS}
+            jobs.update({("random", o): t.submit(build, "random", HEAD + random_calls(5, cls.RANDOM), o) for o in ("2", "s")})
+            jobs["ir"] = t.submit(run_calls, "callees", callees_ir())
+            jobs["invoke"] = t.submit(run_calls, "invoke", INVOKE_IR)
+            cls.got = {k: v.result() for k, v in jobs.items()}
+        # grow_elsewhere is not defined anywhere. Nothing calls it, but the library has to load: lazily.
+        cls.loaded = [ct.CDLL(str(v[0]), mode=os.RTLD_LAZY) for v in cls.got.values() if type(v) is tuple]
+
+    RANDOM = 24
+
+    def region(self, name, level="2"):
+        return self.got[level][1][name]
+
+    def sound(self, regions, name):
+        ok, problems = apart(job_region, closed(regions, name), name)
+        self.assertTrue(ok, (name, problems))
+
+    def refused(self, regions, name, contract):
+        """The changed contract does not get past the schema, or not past its own check."""
+        try:
+            schema.validate(contract)
+        except (schema.SchemaError, KeyError, IndexError, TypeError):
+            return
+        others = [c for c in closed(regions, name) if c["metadata"]["region_id"] != name]
+        self.assertFalse(apart(job_region, [contract, *others], name)[0], "a wrong contract was accepted")
+
+    def test_inlined_helper_is_the_same_as_writing_it_out(self):
+        for o in LEVELS:
+            with self.subTest(level=o):
+                a, twin, wrong = (self.region(f"pair_{x}#fn", o) for x in ("call", "twin", "wrong"))
+                self.assertTrue(a.complete and a.kind == "acyclic_function")
+                self.assertEqual([x["depth"] for x in a.metadata["inlined_calls"]], [1, 1])
+                self.assertEqual([e for e in a.contract["effects"] if e["kind"] in schema.CALLS], [])
+                self.assertEqual(twin.metadata["inlined_calls"], [])
+                self.sound(self.got[o][1], a.id)
+                self.assertTrue(apart(job_equal, a.contract, twin.contract)[0])
+                self.assertEqual(apart(job_gate_calls, a.contract, twin.contract), (True, "proved"))
+                self.assertFalse(apart(job_equal, a.contract, wrong.contract)[0])
+                self.assertFalse(apart(job_gate_calls, a.contract, wrong.contract)[0])
+                for x in range(256):
+                    y = x * 37 + 11 & 255
+                    self.assertEqual(a.run([x, y], {})[0], call(self.got[o][0], "pair_call", [x, y], ct.c_uint16))
+        found = apart(job_discover_in, closed(self.got["2"][1], "digits_loop#L0"), "digits_loop#L0")
+        self.assertIn(("isa_cover", "Cover"), {f[:2] for f in found})  # discovery sees through the call
+        self.assertIn(("algebra", "Law"), {f[:2] for f in found})
+
+    def test_a_helper_that_writes_and_panics_keeps_its_place(self):
+        rng = random.Random(9)
+        for o in LEVELS:
+            with self.subTest(level=o):
+                a, twin, wrong = (self.region(f"order_{x}#fn", o) for x in ("call", "twin", "wrong"))
+                self.assertTrue(a.complete and len(a.metadata["inlined_calls"]) == 2)
+                self.assertEqual(len(a.panics), 2)
+                self.assertTrue(all("in_call" in x for x in a.panics))
+                self.sound(self.got[o][1], a.id)
+                self.assertTrue(apart(job_equal, a.contract, twin.contract)[0])
+                self.assertEqual(apart(job_equal, a.contract, wrong.contract)[0], False)
+                for _ in range(40):  # indices that hit the cell the caller stores to
+                    b = buffer(rng.randbytes(16))
+                    args = [ct.c_void_p(ct.addressof(b)), 4, rng.randrange(3), rng.randrange(3), rng.getrandbits(32)]
+                    compare(self, a.contract, self.got[o][0], args, [(b, 0, 16)], ct.c_uint32)
+                self.assertIsNone(a.run([64, 4, 4, 0, 1], {64 + i: 0 for i in range(16)}))
+        c = self.region("order_call#fn").contract
+        for i in [i for i, x in enumerate(c["exits"]) if x["target_kind"] == "noreturn_panic"]:
+            for how in ("dropped", "never", "called something else"):
+                d = copy.deepcopy(c)
+                if how == "dropped":
+                    d["exits"].pop(i)
+                    d["returns"] = [j for j, x in enumerate(d["exits"]) if x["target_kind"] == "return"]
+                elif how == "never":
+                    d["exits"][i]["cond"] = next(j for j, n in enumerate(d["body"]["nodes"]) if n["w"] == 1 and j != d["exits"][i]["cond"])
+                else:
+                    d["exits"][i]["target_kind"] = "normal"
+                self.refused(self.got["2"][1], "order_call#fn", d)
+        # The same stores in another order do something else.
+        stores = [i for i, e in enumerate(c["effects"]) if e["kind"] == "store"]
+        d = copy.deepcopy(c)
+        for k in ("addr", "value", "guard"):
+            d["effects"][stores[0]][k], d["effects"][stores[1]][k] = c["effects"][stores[1]][k], c["effects"][stores[0]][k]
+        self.assertFalse(apart(job_gate_calls, c, d)[0])
+
+    def test_calls_nobody_can_describe(self):
+        regions = self.got["ir"]
+        for name, (_, _, why) in CALLEES.items():
+            for r in (regions[f"s_{name}#fn"], regions[f"l_{name}#L0"]):
+                with self.subTest(callee=name, kind=r.kind):
+                    if why is None:
+                        self.assertTrue(r.complete, r.declined)
+                        self.assertEqual(len(r.metadata["inlined_calls"]), 1)
+                        self.sound(regions, r.id)
+                        if name == "good_store":
+                            self.assertEqual([e["kind"] for e in r.contract["effects"]], ["store"])
+                        continue
+                    self.assertFalse(r.usable, "described a call that cannot be described")
+                    self.assertEqual(r.declined, [why], r.contract["unaccounted"])
+                    self.assertFalse(r.metadata.get("inlined_calls"))
+        for f in ("again", "pong"):  # without the recursion they are a fast path, and nobody who calls them may use it
+            self.assertTrue(regions[f"{f}#fn"].guarded)
+            self.assertEqual({u["reason"] for u in regions[f"{f}#fn"].contract["fallback"]["instead_of"]}, {"recursive_call"})
+        # Without the switch every one of them is refused as before.
+        for r in region.load(run_opt("callees-off", callees_ir())):
+            if r.function.startswith(("s_", "l_")):
+                self.assertEqual(r.declined, ["unsupported_call"], r.id)
+
+    def test_interposable_definitions(self):
+        """With semantic interposition even a strong definition can be replaced at load time."""
+        text = "define i32 @open(i32 %x) { ret i32 %x }\ndefine dso_local i32 @fixed(i32 %x) { ret i32 %x }\n"
+        text += "".join(f"define i32 @uses_{f}(i32 %x) {{ %r = call i32 @{f}(i32 %x)\n ret i32 %r }}\n" for f in ("open", "fixed"))
+        r = run_calls("interposition", text + '!llvm.module.flags = !{!0}\n!0 = !{i32 1, !"SemanticInterposition", i32 1}')
+        self.assertEqual(r["uses_open#fn"].declined, ["external_call"])
+        self.assertTrue(r["uses_fixed#fn"].complete)
+        self.assertTrue(run_calls("no-interposition", text)["uses_open#fn"].complete)
+
+    def test_misleading_names_do_not_help_or_hurt(self):
+        """The impostors of the red team, with calls on: a function called like an intrinsic is an ordinary function
+        and its store is in the contract. A library name is refused, since LLVM may give it the library's meaning."""
+        r = run_calls("impostors", impostor_ir())
+        for name in ("uses_bcmp", "uses_memcmp"):
+            mine = [x for x in r.values() if x.function == name]
+            self.assertTrue(mine)
+            for x in mine:
+                self.assertFalse(any(e["kind"] == "mem_compare" for e in x.contract.get("effects", ())))
+                self.assertTrue(not x.usable or any(schema.writes(e) or e["kind"] == "fn_call" for e in x.contract["effects"]) or x.metadata["inlined_calls"], x.id)
+        red = run_calls("red-ir-calls", red_ir())
+        x = next(x for x in red.values() if x.function == "b5_fake_assume" and x.is_loop)
+        self.assertEqual(x.contract["body"]["assumes"], [])
+        self.assertTrue(not x.usable or x.metadata["inlined_calls"] and any(schema.writes(e) for e in x.contract["effects"]))
+
+    def test_a_call_as_one_step_and_memory(self):
+        """Nothing is known about memory after a function that writes: a load may not move across it."""
+        for o in LEVELS:
+            regions = self.got[o][1]
+            with self.subTest(level=o):
+                w, r = regions["write_between#fn"], regions["read_between#fn"]
+                self.assertTrue(w.complete and r.complete, (w.declined, r.declined))
+                self.assertEqual([e["kind"] for e in w.contract["effects"]], ["load", "fn_call", "load"])
+                self.assertTrue(schema.writes(w.contract["effects"][1]))
+                self.assertEqual({bool(e["writes"]) for e in r.contract["effects"] if e["kind"] == "fn_call"}, {False})
+                self.sound(regions, w.id)
+                self.sound(regions, r.id)
+                # x == y before and after: not provable, and false when the two overlap.
+                claim = laws.DeadGuard("node", w.contract["exits"][w.contract["returns"][0]]["values"][0], 1)
+                self.assertFalse(apart(job_law, w.contract, claim)[0])
+                silent = copy.deepcopy(w.contract)
+                silent["effects"][1]["writes"] = []
+                silent["footprint"]["dependences"] = []
+                self.refused(regions, w.id, silent)
+                for overlap in (False, True):
+                    b = buffer(bytes(range(1, 33)))
+                    at = ct.addressof(b)
+                    data = {at + i: i + 1 for i in range(32)}
+                    args = [at, 8, at + (4 if overlap else 16), 5]
+                    got = w.run(args, data)
+                    self.assertEqual(got, [int(not overlap)])
+                    self.assertEqual(got[0], call(self.got[o][0], "write_between", [ct.c_void_p(args[0]), 8, ct.c_void_p(args[2]), 5], ct.c_bool))
+                    self.assertEqual(bytes(data[at + i] for i in range(32)), b.raw)
+
+    def test_a_call_as_one_step_runs_like_the_machine_code(self):
+        rng = random.Random(4)
+        for o in LEVELS:
+            library, regions, _ = self.got[o]
+            for trial in range(12):
+                b = buffer(rng.randbytes(64))
+                p, n = ct.addressof(b), rng.randrange(20)
+                for name, args, returns in (("read_between", [ct.c_void_p(p), n, ct.c_void_p(p + rng.randrange(40))], ct.c_bool), ("on_stack", [rng.getrandbits(32), rng.getrandbits(32)], ct.c_uint32),
+                                            ("hash_each", [ct.c_void_p(p), n, ct.c_void_p(p + 4 * rng.randrange(10)), rng.randrange(5)], None),
+                                            ("sure_two", [ct.c_void_p(p), n, ct.c_void_p(p + rng.randrange(40))], ct.c_uint32)):
+                    with self.subTest(function=name, level=o, trial=trial):
+                        r = regions[f"{name}#fn"]
+                        self.assertTrue(r.complete, r.declined)
+                        data = {p + i: b.raw[i] for i in range(64)}
+                        places = {k: 0x1000 * (k + 1) for k in range(len(r.contract["body"]["opaque"]))}
+                        got = r.run([a if isinstance(a, int) else a.value for a in args], data, places)
+                        if got is None:
+                            continue  # it panics, the machine would not come back
+                        want = call(library, name, args, returns)
+                        if returns is not None:
+                            self.assertEqual(got[0], want)
+                        self.assertEqual(bytes(data[p + i] for i in range(64)), b.raw)
+
+    def test_whole_functions_claim_only_what_they_can_show(self):
+        """Two results of a nested loop that belong together, and a nested loop that reads one of several tables."""
+        rng = random.Random(6)
+        for o in LEVELS:
+            library, regions, _ = self.got[o]
+            with self.subTest(level=o):
+                r = regions["next_after#fn"]
+                self.assertTrue(r.complete and r.kind == "function", r.declined)
+                self.sound(regions, r.id)
+                for _ in range(20):
+                    b, out = buffer(bytes(rng.choice((13, 65, 66, 67, 68, 69, 70, 5)) for _ in range(24))), buffer(bytes(8))
+                    at = ct.addressof(b), ct.addressof(out)
+                    data = {**{at[0] + i: b.raw[i] for i in range(24)}, **{at[1] + i: 0 for i in range(8)}}
+                    got = r.run([at[0], at[0] + 20, at[1]], data)
+                    self.assertEqual(got[0], call(library, "next_after", [ct.c_void_p(at[0]), ct.c_void_p(at[0] + 20), ct.c_void_p(at[1])], ct.c_uint32))
+                    self.assertEqual(bytes(data[at[1] + i] for i in range(8)), out.raw)
+                t = regions["text_len#fn"]
+                self.assertTrue(t.complete, t.declined)
+                self.sound(regions, t.id)
+                self.assertRaises(verify.Unsupported, t.run, [0], {})  # nobody knows where the texts are
+                texts = sorted({g["bytes"] for g in t.contract["globals"]})
+                where = {schema.global_name(c, i): 0x5000 + 0x100 * texts.index(g["bytes"]) for c in closed(regions, t.id) for i, g in enumerate(c["globals"])}
+                data = {0x5000 + 0x100 * j + i: x for j, text in enumerate(texts) for i, x in enumerate(bytes.fromhex(text))}
+                self.assertEqual([t.run([x], data, where)[0] for x in range(3)], [call(library, "text_len", [x], ct.c_uint64) for x in range(3)])
+
+    def test_what_a_call_says_is_compared_with_the_function(self):
+        regions = self.got["2"][1]
+        for name in ("sure_two#fn", "write_between#fn", "hash_each#L0"):
+            c = regions[name].contract
+            self.sound(regions, name)
+            k = next(i for i, e in enumerate(c["effects"]) if e["kind"] == "fn_call")
+            e = c["effects"][k]
+            changes = {"no reads": {"reads": []}, "no writes": {"writes": []}, "wrong objects": {"reads": [0], "arg_objects": [-1] * len(e["arg_objects"])}, "another function": {"callee": "nowhere#fn"},
+                       "fewer arguments": {"args": e["args"][1:]}, "arguments in another order": {"args": e["args"][::-1]}, "no results": {"returns": []}, "cannot panic": {"can_panic": False},
+                       "cannot panic at all": {"can_panic": False, "selectors": [], "exits": e["exits"][:1]}, "always comes back": {"exits": [e["guard"], *e["exits"][1:]]}, "itself": {"callee": name}}
+            for what, change in changes.items():
+                if all(e[key] == v for key, v in change.items()) or what == "arguments in another order" and len({c["body"]["nodes"][n]["w"] for n in e["args"]}) == 1:
+                    continue
+                if what == "always comes back" and not e["can_panic"]:
+                    continue
+                with self.subTest(region=name, change=what):
+                    d = copy.deepcopy(c)
+                    d["effects"][k].update(copy.deepcopy(change))
+                    self.refused(regions, name, d)
+            with self.subTest(region=name, change="a function that is not described"):
+                missing = [x for x in closed(regions, name) if x["metadata"]["region_id"] != e["callee"]]
+                self.assertFalse(apart(job_region, missing, name)[0])
+        # Two calls of the same function are two unknown results, and no equivalence is claimed across them.
+        same = regions["hash_each#fn"].contract, regions["hash_each#fn"].contract
+        self.assertFalse(apart(job_equal, *same)[0])
+        self.assertEqual(verify.replaces(*(regions["write_between#fn"].contract,) * 2).reason, "a call that was not inlined")
+
+    def test_panics_and_unwinding_through_a_call(self):
+        regions = self.got["invoke"]
+        for callee in ("small", "large"):
+            for name, acts in (("cleans", False), ("acts", True)):
+                r = regions[f"{name}_{callee}#L0"]
+                with self.subTest(region=r.id):
+                    self.assertTrue(r.complete, r.declined)
+                    self.assertEqual([x["effects_on_the_way"] for x in r.panics], [acts])
+                    self.assertEqual([e["kind"] for e in r.contract["effects"]], ["fn_call"] if callee == "large" else ["load", "store"])
+                    self.assertEqual(any(e.get("can_panic") for e in r.contract["effects"]), callee == "large")
+                    self.sound(regions, r.id)
+                    d = copy.deepcopy(r.contract)
+                    d["exits"] = [x for x in d["exits"] if x["target_kind"] != "noreturn_panic"]
+                    self.refused(regions, r.id, d)
+            r = regions[f"catches_{callee}#L0"]
+            self.assertEqual((r.usable and not r.guarded, r.declined or ["guarded"]), (False, ["unsupported_call"]), r.contract["unaccounted"])
+
+    def test_a_fast_path_is_never_the_whole_thing(self):
+        for o in LEVELS:
+            library, regions, summaries = self.got[o]
+            for name in ("push_one#fn", "push_all#L0"):
+                with self.subTest(region=name, level=o):
+                    r = regions[name]
+                    c = r.contract
+                    self.assertEqual((r.guarded, r.usable, r.complete), (True, True, False))
+                    self.assertEqual((c["region_mode"], c["has_fallback_exit"], len(r.fallbacks)), ("guarded_fast_path", True, 1))
+                    self.assertEqual(c["fallback_guard"], [r.fallbacks[0]["cond"]])
+                    self.assertEqual({u["reason"] for u in c["fallback"]["instead_of"]}, {"external_call"})
+                    self.sound(regions, name)
+                    found = apart(job_discover_in, [c], name)
+                    self.assertTrue(all(hacks.FAST_PATH in requires for _, _, requires in found), found)
+                    self.assertFalse({f[1] for f in found} & {"SameAs", "Named"})
+                    self.assertFalse(verify.equivalent(c, c).equivalent)
+                    self.assertFalse(hacks.gate(r, hacks.Candidate("test", hacks.SameAs(c))).proved)
+            r = regions["push_one#fn"]
+            for length, cap in ((0, 4), (3, 4), (4, 4), (0, 0)):  # leaves exactly when len == cap
+                b, v = buffer(bytes(8)), buffer(bytes(24))
+                v.raw = b"".join(x.to_bytes(8, "little") for x in (ct.addressof(b), length, cap))
+                data = {ct.addressof(x) + i: x.raw[i] for x, n in ((b, 8), (v, 24)) for i in range(n)}
+                if length == cap:
+                    self.assertRaises(verify.LeftFastPath, r.run, [ct.addressof(v), 65], data)
+                    continue
+                r.run([ct.addressof(v), 65], data)
+                call(library, "push_one", [ct.c_void_p(ct.addressof(v)), 65])
+                self.assertEqual(data, {ct.addressof(x) + i: x.raw[i] for x, n in ((b, 8), (v, 24)) for i in range(n)})
+            # A caller does not get to use the fast path of what it calls.
+            far = regions["push_twice#fn"]
+            self.assertFalse(far.usable, far.contract.get("effects"))
+            self.assertEqual(far.declined, ["incomplete_callee"])
+            # Counted apart, in the compiler's own summary and in the census.
+            total = {k: sum(s[k] for s in summaries) for k in ("loops", "complete", "guarded", "acyclic", "acyclic_complete", "acyclic_guarded")}
+            mine = [r for r in regions.values() if not r.metadata.get("on_demand")]
+            for kind, key in (("loop", ""), ("acyclic_function", "acyclic_")):
+                self.assertEqual(total[key + "complete"], sum(r.complete for r in mine if r.kind == kind))
+                self.assertEqual(total[key + "guarded"], sum(r.guarded for r in mine if r.kind == kind))
+            n = census.tally(library.parent, {"in"})["counts"]["own"]
+            self.assertEqual((n["complete"], n["guarded"], n["acyclic_complete"], n["acyclic_guarded"]),
+                             (total["complete"], total["guarded"], total["acyclic_complete"], total["acyclic_guarded"]))
+            self.assertLess(n["complete"] + n["guarded"], n["loops"] + 1)
+
+    def test_the_audit_corrupts_calls_and_fast_paths(self):
+        """What `census.py audit` does to contracts of real crates, here on small ones."""
+        regions, seen = self.got["2"][1], set()
+        for name in ("sure_two#fn", "write_between#fn", "hash_each#L0", "order_call#fn", "push_one#fn", "push_all#L0"):
+            for what, bad in audit.tampered(regions[name].contract, random.Random(name)):
+                with self.subTest(region=name, change=what):
+                    seen.add(what)
+                    self.assertFalse(apart(job_accepts, bad, [c for c in closed(regions, name) if c["metadata"]["region_id"] != name]))
+        self.assertGreaterEqual(len(seen), 9, seen)
+        # A change that does no harm is told from one that does: the same condition written differently, and its opposite.
+        c = copy.deepcopy(regions["push_one#fn"].contract)
+        i, nodes = c["fallback"]["exits"][0], c["body"]["nodes"]
+        was = c["exits"][i]["cond"]
+        nodes += [{"op": "const", "w": 1, "v": "0"}, {"op": "and", "w": 1, "a": [was, was]}, {"op": "eq", "w": 1, "a": [was, len(nodes)]}]
+        for new, same in ((len(nodes) - 2, True), (len(nodes) - 1, False)):
+            bad = copy.deepcopy(c)
+            bad["exits"][i]["cond"], bad["fallback_guard"] = new, [new]
+            proved, shown, samples = apart(job_harmless, c, bad)
+            self.assertEqual((proved, shown is None, samples > 0), (same, same, True), shown)
+        gone = copy.deepcopy(c)
+        del gone["exits"][i]
+        proved, shown, _ = apart(job_harmless, c, gone)
+        self.assertTrue(not proved and shown, "an exit that is taken was left out")
+
+    def test_a_changed_fast_path_is_refused(self):
+        regions = self.got["2"][1]
+        for name in ("push_one#fn", "push_all#L0"):
+            c = regions[name].contract
+            i = c["fallback"]["exits"][0]
+            other = next(j for j, n in enumerate(c["body"]["nodes"]) if n["w"] == 1 and j != c["fallback_guard"][0])
+
+            def change(what):
+                d = copy.deepcopy(c)
+                if what == "said to be whole":
+                    d["region_mode"] = "full"
+                elif what == "said to be whole, everything about it removed":
+                    d["region_mode"] = "full"
+                    del d["fallback"], d["fallback_guard"], d["has_fallback_exit"]
+                elif what == "the exit is an ordinary one":
+                    d["exits"][i]["target_kind"] = "normal" if d["kind"] == "loop" else "return"
+                elif what == "the exit is a panic":
+                    d["exits"][i].update(target_kind="noreturn_panic", noreturn_callee="x", effects_on_the_way=False)
+                elif what == "exit dropped":
+                    d["exits"].pop(i)
+                    d.update(region_mode="full", has_fallback_exit=False)
+                    del d["fallback"], d["fallback_guard"]
+                    for r in d["accounting"]["roles"]:
+                        r[1] = "panic_path" if r[1] == "fallback_path" else r[1]
+                    if "returns" in d:
+                        d["returns"] = [j for j, x in enumerate(d["exits"]) if x["target_kind"] == "return"]
+                elif what == "another guard":
+                    d["fallback_guard"] = [other]
+                elif what == "another guard, on the exit too":
+                    d["fallback_guard"] = [other]
+                    d["exits"][i]["cond"] = other
+                elif what == "no word on the reason":
+                    d["fallback"]["instead_of"] = []
+                elif what == "no exit named":
+                    d["fallback"]["exits"], d["fallback_guard"] = [], []
+                return d
+            for what in ("said to be whole", "said to be whole, everything about it removed", "the exit is an ordinary one", "the exit is a panic", "exit dropped", "another guard",
+                         "another guard, on the exit too", "no word on the reason", "no exit named"):
+                with self.subTest(region=name, change=what):
+                    self.refused(regions, name, change(what))
+
+    def test_random_helpers_against_llvms_inliner(self):
+        """The contract with the calls taken in by the plugin is proved equal to the one of a twin that LLVM's own
+        inliner made, and both do what the machine code does."""
+        rng, twins, checks, steps = random.Random(2), {}, {}, 0
+        for o in ("2", "s"):
+            library, regions, _ = self.got["random", o]
+            for i in range(self.RANDOM):
+                far, near = regions[f"far_{i}#fn"], regions.get(f"near_{i}#fn")
+                with self.subTest(function=i, level=o):
+                    self.assertTrue(far.complete, far.declined)
+                    self.assertTrue(far.metadata["inlined_calls"] or any(e["kind"] == "fn_call" for e in far.contract["effects"]))
+                    for trial in range(12):
+                        b = buffer(rng.randbytes(64))
+                        p, x, y = ct.addressof(b), *(rng.choice((rng.getrandbits(32), rng.randrange(16), 77)) for _ in range(2))
+                        q = p + 4 * rng.randrange(8)
+                        data = {p + j: b.raw[j] for j in range(64)}
+                        got = far.run([p, q, x, y], data)
+                        self.assertEqual(got[0], call(library, f"far_{i}", [ct.c_void_p(p), ct.c_void_p(q), x, y], ct.c_uint32))
+                        self.assertEqual(bytes(data[p + j] for j in range(64)), b.raw)
+                    checks[i, o] = Answer(job_region, (closed(regions, far.id), far.id))
+                    if near is not None and all(r.kind == "acyclic_function" and not any(e["kind"] in schema.CALLS for e in r.contract["effects"]) for r in (far, near)):
+                        twins[i, o] = far, near, Answer(job_twin, (far.contract, near.contract))
+                    else:
+                        steps += any(e["kind"] == "fn_call" for e in far.contract["effects"])
+        for key, answer in checks.items():
+            with self.subTest(self_check=key):
+                self.assertEqual(answer.result(), (True, []))
+        said = {key: answer.result() for key, (_, _, answer) in twins.items()}
+        for key, (far, near, _) in twins.items():
+            with self.subTest(twin=key):  # LLVM may load in another order, so what counts is what is left behind
+                for _ in range(60):
+                    raw, q = rng.randbytes(64), 0x1000 + 4 * rng.randrange(8)
+                    x, y = (rng.choice((rng.getrandbits(32), rng.randrange(16), 77)) for _ in range(2))
+                    one, two = ({0x1000 + j: raw[j] for j in range(64)} for _ in range(2))
+                    self.assertEqual((far.run([0x1000, q, x, y], one), one), (near.run([0x1000, q, x, y], two), two))
+        print(f"\nrandom helpers: {len(twins)} pairs of twins, {sum(v == 'proved' for v in said.values())} proved equal, the others not proved in the time given; {steps} with a call as one step", file=sys.stderr)
+        self.assertGreater(sum(v == "proved" for v in said.values()), len(said) // 2, said)
+        self.assertGreater(steps, 5)
+
+    def test_deep_and_wide_call_graphs(self):
+        """A chain, a tree with shared parts and a big cycle: every function gets an answer, quickly, and no stack runs out."""
+        n = 3000
+        r = run_calls("deep", graph_ir(n))
+        self.assertEqual({r[f"r{i}#fn"].declined[0] for i in range(1000)}, {"recursive_call"})
+        self.assertTrue(all(r[f"c{i}#fn"].usable or r[f"c{i}#fn"].declined for i in range(n)))
+        self.assertTrue(r[f"c{n - 20}#fn"].complete and r["t38#fn"].complete)
+        self.assertEqual(r["t38#fn"].run([5], {}), [9])
+        self.assertEqual(r["t30#fn"].run([5], {}), [5 + 1024 & 0xFFFFFFFF])
+        self.assertEqual(len(r), n + 1 + 41 + 1000)
+
+    def test_full_lto_visits_functions_one_at_a_time(self):
+        """There the hook sees functions that were changed since they were described for a caller."""
+        for text, name in ((callees_ir(), "lto-callees"), (INVOKE_IR, "lto-invoke")):
+            r = run_calls(name, text, "lto<O2>")
+            self.assertTrue(r)
+            raw = [json.loads(x)["metadata"]["region_id"] for f in (WORK / name).glob("*.jsonl") for x in f.read_text().splitlines() if '"pare.region_contract.v2"' in x]
+            self.assertEqual(len(raw), len(set(raw)))
+            for x in r.values():
+                if x.usable:
+                    self.sound(r, x.id)
+
+    def test_object_code_is_the_same(self):
+        """No plugin, plugin idle, plugin describing calls: byte for byte the same object, also with unwinding."""
+        out = WORK / "calls-objects"
+        out.mkdir(parents=True)
+        sources = {"calls": HEAD + CALLS_RS, "corpus": corpus(), "random": HEAD + random_calls(5, self.RANDOM), "straight": HEAD + STRAIGHT_RS}
+        for name, text in sources.items():
+            (out / f"{name}.rs").write_text(text)
+
+        def build(name, level, panic, mode):
+            o = out / f"{name}-{level}-{panic}-{mode}"
+            o.mkdir()
+            env = {"PARE_CONTRACT_OUT": o, "PARE_CONTRACT_CALLS": 1, "PARE_CONTRACT_FUNCTION": 1} if mode == "active" else {}
+            run(["rustc", "--edition=2021", "--cap-lints=allow", f"-Cpanic={panic}", "-Ccodegen-units=1", f"-Copt-level={level}", "--emit=obj", *([f"-Zllvm-plugins={plugin()}"] if mode != "none" else []),
+                 out / f"{name}.rs", "-o", o / "x.o"], env)
+            if mode == "active":
+                self.assertTrue(list(o.glob("*.jsonl")))
+            return (o / "x.o").read_bytes()
+        with ThreadPoolExecutor(CORES) as t:
+            jobs = {(n, o, p, m): t.submit(build, n, o, p, m) for n in sources for o in LEVELS for p in ("abort", "unwind") for m in ("none", "idle", "active") if p == "abort" or n == "calls"}
+        for (n, o, p, m), got in jobs.items():
+            with self.subTest(source=n, level=o, panic=p, mode=m):
+                self.assertEqual(got.result(), jobs[n, o, p, "none"].result())
+
+
 if __name__ == "__main__":
     ONLY = " ".join(a for a in sys.argv[1:] if not a.startswith("-"))
     if ONLY:  # parts of the suite can run side by side, each in its own directory

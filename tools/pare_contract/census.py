@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
 """Coverage and compile-time cost of the plugin on real crates built by Cargo.
 
-    python3 -B tools/pare_contract/census.py coverage [--acyclic N] [crate ...]
+    python3 -B tools/pare_contract/census.py coverage [--acyclic N] [--no-calls] [crate ...]
     python3 -B tools/pare_contract/census.py check [--every N] [--budget S] [crate ...]   (after coverage)
     python3 -B tools/pare_contract/census.py recognize [crate ...]      (after coverage)
     python3 -B tools/pare_contract/census.py discover [--every N] [--budget S] [crate ...]   (after coverage)
-    python3 -B tools/pare_contract/census.py time [--rounds N] [crate ...]
+    python3 -B tools/pare_contract/census.py time [--rounds N] [--no-calls] [crate ...]
     python3 -B tools/pare_contract/census.py audit [--every N] [crate ...]   (after discover)
-    python3 -B tools/pare_contract/census.py runtime [--budget S] [--again]   (needs valgrind; --again keeps the last build and profile)
+    python3 -B tools/pare_contract/census.py runtime [--budget S] [--again] [--no-calls]   (needs valgrind; --again keeps the last build and profile)
 
 Sources are exported with `git archive` into target/, so the checkouts are never written to. Cargo
 runs offline with its target directory outside the source tree. Results go to target/pare-census/.
+
+Calls to functions of the same module are described (PARE_CONTRACT_CALLS=1) unless --no-calls is given.
+Every table keeps three things apart, and no number is a sum of them:
+
+  complete   everything the region does, whatever happens
+  guarded    only the fast path, up to a call that has no contract
+  whole      functions with loops, described as a whole. Without --no-calls only, and never mixed with the loops
+
+A contract that the plugin wrote only because another one refers to it is in none of the coverage numbers.
 """
 import bisect
 import collections
 import ctypes
 import dataclasses
 import hashlib
+import itertools
 import json
 import multiprocessing
 import multiprocessing.connection
@@ -40,6 +50,7 @@ CACHED = {"image-png": "png-0.18.1", "rust-bio": "bio-4.2.2"}  # Train by the ma
 TRIPLE = "x86_64-unknown-linux-gnu"
 CRATES = """http num-bigint crc32fast claxon rust-snappy roxmltree pulldown-cmark yazi fdeflate calamine fxread
 adler2 hound httparse qoi rust-base64 semver lzma-rs image-gif image-webp BLAKE3 matrixmultiply image-png rust-bio""".split()
+KINDS = ("loop", "acyclic_function", "function")
 REASONS = ("unsupported_call", "volatile_mem", "atomic_mem", "float_op", "non_affine_ptr", "unmodeled_store", "nested_loop")
 
 
@@ -90,10 +101,10 @@ def cargo(src, target, mode, contracts=None, everything=False, jobs=8, host=Fals
         env["PARE_CONTRACT_OUT"] = str(contracts)
         env.update({f"PARE_CONTRACT_{k}": str(v) for k, v in (options or {}).items()})
     verb = ["test", "--no-run"] if everything else ["build"]
-    before, start = resource.getrusage(resource.RUSAGE_CHILDREN), time.time()
+    before, start = resource.getrusage(resource.RUSAGE_CHILDREN), time.monotonic()
     r = subprocess.run(["cargo", *verb, "--release", "--offline", f"-j{jobs}", *([] if host else ["--target", TRIPLE])], cwd=src, env=env,
                        capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    wall, after = time.time() - start, resource.getrusage(resource.RUSAGE_CHILDREN)
+    wall, after = time.monotonic() - start, resource.getrusage(resource.RUSAGE_CHILDREN)
     return r, wall, after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
 
 
@@ -101,6 +112,14 @@ def own_modules(src):
     """Names of the crates that the exported repository itself defines (everything else is a dependency)."""
     r = subprocess.run(["cargo", "metadata", "--offline", "--no-deps", "--format-version=1"], cwd=src, capture_output=True, text=True, check=True)
     return {t["name"].replace("-", "_") for p in json.loads(r.stdout)["packages"] for t in p["targets"]}
+
+
+CALLS = {"CALLS": 1}
+
+
+def guarded(c):
+    """As in schema.py, which this module does not need for anything else."""
+    return c.get("region_mode") == "guarded_fast_path"
 
 
 def tally(directory, own):
@@ -131,19 +150,34 @@ def tally(directory, own):
                     n["final_remainder_loops"] += c["remainder_loops"]
                 continue
             m = c["metadata"]
-            if c["kind"] == "acyclic_function":
+            fast, whole = guarded(c), c["contract_complete"] and not guarded(c)
+            if m.get("on_demand"):
+                out["all"]["on_demand"] += 1
+                out["own"]["on_demand"] += m["module"].split(".")[0] in own
+                continue
+            if c["kind"] != "loop":
+                kind = "acyclic" if c["kind"] == "acyclic_function" else "whole"
                 for scope in ("all", "own") if m["module"].split(".")[0] in own else ("all",):
-                    out[scope]["acyclic"] += 1
-                    out[scope]["acyclic_complete"] += c["contract_complete"]
-                    acyclic[scope].update({u["reason"] for u in c["unaccounted"]})
+                    n = out[scope]
+                    n[kind] += 1
+                    n[kind + "_complete"] += whole
+                    n[kind + "_guarded"] += fast
+                    n[kind + "_with_fn_call"] += whole and any(e["kind"] == "fn_call" for e in c["effects"])
+                    n[kind + "_with_inlined"] += whole and bool(m.get("inlined_calls"))
+                    if kind == "acyclic":
+                        acyclic[scope].update({u["reason"] for u in c["unaccounted"]})
                 continue
             for scope in ("all", "own") if m["module"].split(".")[0] in own else ("all",):
                 n = out[scope]
                 n["loops"] += 1
                 n["innermost"] += m["innermost"]
-                n["complete"] += c["contract_complete"]
-                n["innermost_complete"] += m["innermost"] and c["contract_complete"]
-                if c["contract_complete"]:
+                n["complete"] += whole
+                n["innermost_complete"] += m["innermost"] and whole
+                n["guarded"] += fast
+                n["innermost_guarded"] += m["innermost"] and fast
+                if whole:
+                    n["with_fn_call"] += any(e["kind"] == "fn_call" for e in c["effects"])
+                    n["with_inlined"] += bool(m.get("inlined_calls"))
                     n["transition_only"] += c["trip"]["trip_kind"] == "transition_only"
                     n["with_loop_call"] += any(e["kind"] == "loop_call" for e in c["effects"])
                     n["whole_extent"] += all(r["extent_proved"] for r in c["footprint"]["ranges"])
@@ -162,7 +196,7 @@ def tally(directory, own):
             "json_bytes": size, "processes": processes}
 
 
-def coverage(crates, everything, acyclic):
+def coverage(crates, everything, acyclic, calls=True):
     tag = "tests" if everything else "lib"
 
     def one(crate):
@@ -171,7 +205,7 @@ def coverage(crates, everything, acyclic):
         src, work = export(crate), OUT / tag / crate
         if work.exists():
             shutil.rmtree(work)
-        r, wall, _ = cargo(src, work / "target", "extract", work / "contracts", everything, jobs=4, options={"ACYCLIC": acyclic})
+        r, wall, _ = cargo(src, work / "target", "extract", work / "contracts", everything, jobs=4, options={"ACYCLIC": acyclic, **CALLS} if calls else {"ACYCLIC": acyclic})
         crashed = [x for x in r.stderr.splitlines() if any(w in x for w in ("signal:", "SIGSEGV", "SIGABRT", "LLVM ERROR", "panicked at"))]
         result = {"crate": crate, "ok": r.returncode == 0, "crashes": crashed, "wall": round(wall, 1), "dirty": dirty(repo) != before or bool(before)}
         if r.returncode:
@@ -183,7 +217,7 @@ def coverage(crates, everything, acyclic):
         return result
 
     total, reasons, only, straight = (collections.Counter() for _ in range(4))
-    print(f"{'crate':16}{'functions':>10}{'loops':>7}{'inner':>7}{'compl':>7}{'%':>6}{'inner%':>8}{'acyclic':>9}{'compl':>7}   crate+deps: loops, complete")
+    print(f"{'crate':16}{'functions':>10}{'loops':>7}{'inner':>7}{'compl':>7}{'%':>6}{'inner%':>8}{'acyclic':>9}{'compl':>7}   crate+deps: loops, complete   | only the fast path: loops, acyclic | whole functions with loops: all, complete, fast path")
     with ThreadPoolExecutor(5) as pool:
         for r in pool.map(one, crates):
             if not r["ok"]:
@@ -195,12 +229,18 @@ def coverage(crates, everything, acyclic):
             only.update(r["only_reason"]["own"])
             straight.update(r["acyclic_reasons"]["own"])
             print(f"{r['crate']:16}{n['functions']:10}{n['loops']:7}{n['innermost']:7}{n['complete']:7}{100 * n['complete'] / max(1, n['loops']):6.1f}"
-                  f"{100 * n['innermost_complete'] / max(1, n['innermost']):8.1f}{n['acyclic']:9}{n['acyclic_complete']:7}   {a['loops']:6} {a['complete']:6}"
+                  f"{100 * n['innermost_complete'] / max(1, n['innermost']):8.1f}{n['acyclic']:9}{n['acyclic_complete']:7}   {a['loops']:6} {a['complete']:6}   |{n['guarded']:6}{n['acyclic_guarded']:6} |{n['whole']:6}{n['whole_complete']:6}{n['whole_guarded']:6}"
                   + (" DIRTY" if r["dirty"] else "") + (f" {r['crashes']}" if r["crashes"] else ""))
     print("total", dict(total))
     print(f"loops {total['complete']}/{total['loops']} = {100 * total['complete'] / max(1, total['loops']):.1f}%, innermost {total['innermost_complete']}/{total['innermost']}"
           f" = {100 * total['innermost_complete'] / max(1, total['innermost']):.1f}%, functions without loops (up to {acyclic} instructions) "
           f"{total['acyclic_complete']}/{total['acyclic']} = {100 * total['acyclic_complete'] / max(1, total['acyclic']):.1f}%")
+    if calls:
+        rate = lambda what, of: f"{total[what]}/{total[of]} = {100 * total[what] / max(1, total[of]):.1f}%"  # noqa: E731
+        print(f"guarded fast path only, NOT in the numbers above: loops {rate('guarded', 'loops')}, innermost {rate('innermost_guarded', 'innermost')}, functions without loops {rate('acyclic_guarded', 'acyclic')}")
+        print(f"whole functions with loops (up to {acyclic} instructions), a separate count: complete {rate('whole_complete', 'whole')}, guarded fast path only {rate('whole_guarded', 'whole')}")
+        print(f"of the complete ones, an inlined helper / a call as one step: loops {total['with_inlined']} / {total['with_fn_call']}, functions without loops {total['acyclic_with_inlined']} / {total['acyclic_with_fn_call']}, "
+              f"with loops {total['whole_with_inlined']} / {total['whole_with_fn_call']}")
     print(f"{'reason':24}{'loops':>7}{'innermost':>11}{'only reason':>13}")
     for k, v in reasons.most_common():
         if not k.startswith("innermost:"):
@@ -212,14 +252,14 @@ BUDGET = 90  # seconds per region
 WORKERS = max(2, (os.cpu_count() or 4) * 3 // 4)
 
 
-def limited(fn):
+def limited(fn, seconds=None):
     """fn(), or None and True if it does not finish within the budget."""
     def stop(*_):
         raise TimeoutError
 
     try:
         signal.signal(signal.SIGALRM, stop)
-        signal.setitimer(signal.ITIMER_REAL, BUDGET, 1)  # repeats: an exception raised inside a destructor is lost
+        signal.setitimer(signal.ITIMER_REAL, seconds or BUDGET, 1)  # repeats: an exception raised inside a destructor is lost
         try:
             return fn(), False
         finally:
@@ -272,10 +312,11 @@ def in_processes(fn, jobs, n):
             yield result
 
 
-def distinct(crates, kinds, places=None, final=None):
-    """Every distinct complete contract of the coverage run, own code and dependencies, as
+def distinct(crates, kinds, places=None, final=None, needs=None, fast=True):
+    """Every distinct complete or guarded contract of the coverage run, own code and dependencies, as
     (crate, file, offset of the line, digest), the number of copies of each, and the number of regions.
-    `places` and `final` are filled on request: where each region is, and what LLVM made of each function."""
+    `places`, `final` and `needs` are filled on request: where each region is, what LLVM made of each
+    function, and the regions each contract refers to. Without `fast` the guarded ones are left out."""
     jobs, copies, regions = [], collections.Counter(), 0
     for crate in crates:
         for f in sorted((OUT / "lib" / crate / "contracts").glob("*.jsonl")):
@@ -288,12 +329,15 @@ def distinct(crates, kinds, places=None, final=None):
                     places[str(f), c["metadata"]["module"], c["metadata"]["region_id"]] = here
                 if final is not None and "is_vectorized" in c:
                     final[str(f), c["module"], c["function"]] = "vectorized" if c["is_vectorized"] else "scalar"
-                if c.get("kind") not in kinds or not c["contract_complete"]:
+                if c.get("kind") not in kinds or not c["contract_complete"] or guarded(c) and not fast:
                     continue
                 key = hashlib.sha256(json.dumps({k: v for k, v in c.items() if k != "metadata"}, sort_keys=True).encode()).hexdigest()
                 copies[key] += 1
                 if copies[key] == 1:
                     jobs.append((crate, str(f), here, len(line), key))
+                    if needs is not None:
+                        needs[key] = [(str(f), c["metadata"]["module"], e["child" if e["kind"] == "loop_call" else "callee"])
+                                      for e in c["effects"] if e["kind"] in ("loop_call", "fn_call")]
     jobs.sort(key=lambda j: -j[3])  # long ones first, so that the last worker is not the slowest
     return jobs, copies, regions
 
@@ -307,15 +351,32 @@ def read_one(job):
         return schema.validate(json.loads(f.readline()))
 
 
+def nested(key, needs, places):
+    """region id -> offset of its line, for the regions a contract refers to."""
+    return {k[2]: places[k] for k in needs[key] if k in places}
+
+
+def read_nested(file, inner):
+    out = {}
+    with open(file, "rb") as f:
+        for name, there in inner.items():
+            f.seek(there)
+            out[name] = json.loads(f.readline())
+    return out
+
+
 def check_one(job):
-    """Runs in a worker: does the contract survive its own check?"""
+    """Runs in a worker: does the contract survive its own check, and does what it says about the regions it
+    refers to agree with theirs?"""
+    job, inner = job
     c = read_one(job)
-    from pare_contract import verify
+    from pare_contract import region
     start = time.process_time()
-    r, late = limited(lambda: verify.check_self(c))
-    settled = r is not None and r.ok or not late and bool(limited(lambda: verify.settle(c)[1].ok)[0])
+    x = region.RegionContract(c, None, {k: region.RegionContract(v) for k, v in read_nested(job[1], inner).items()})
+    r, late = limited(x.check)
+    settled = r is not None and r.ok or not late and bool(limited(lambda: x.settled().check().ok)[0])
     m = c["metadata"]
-    return {"crate": job[0], "digest": job[4], "kind": c["kind"], "region": m["region_id"], "at": m.get("source", m["header"]), "late": late,
+    return {"crate": job[0], "digest": job[4], "kind": c["kind"], "guarded": guarded(c), "calls": sum(e["kind"] == "fn_call" for e in c["effects"]), "inlined": len(m.get("inlined_calls", ())), "region": m["region_id"], "at": m.get("source", m["header"]), "late": late,
             "trip": c.get("trip", {}).get("trip_kind"), "ok": bool(r and r.ok), "settled": settled, "problems": r.problems if r else [],
             "queries": r.stats.queries if r else 0, "rewritten": r.stats.rewritten if r else 0, "seconds": round(time.process_time() - start, 2)}
 
@@ -323,20 +384,23 @@ def check_one(job):
 def check_all(crates, every):
     """check_self on every distinct complete contract (or each `every`-th one). One that fails is a
     false or unprovable claim."""
-    jobs, copies, regions = distinct(crates, ("loop", "acyclic_function"))
+    places, needs = {}, {}
+    jobs, copies, regions = distinct(crates, KINDS, places, None, needs)
     jobs = jobs[::every]
-    start = time.time()
-    rows = list(in_processes(check_one, jobs, WORKERS))
+    start = time.monotonic()
+    rows = list(in_processes(check_one, [(j, nested(j[4], needs, places)) for j in jobs], WORKERS))
     (OUT / "checked.json").write_text(json.dumps(rows, indent=1))
-    for kind, trip in (("loop", "counted"), ("loop", "transition_only"), ("acyclic_function", None)):
-        mine = [r for r in rows if (r["kind"], r["trip"]) == (kind, trip)]
-        print(f"{kind:17}{trip or '':16}{len(mine):6} distinct complete, {sum(r['ok'] for r in mine):6} proved, "
-              f"{sum(not r['ok'] and not r['late'] for r in mine):4} refused "
-              f"({sum(r['settled'] and not r['ok'] for r in mine)} proved without the false claims), {sum(r['late'] for r in mine):4} over {BUDGET} s")
+    for fast in (False, True):
+        for kind, trip in (("loop", "counted"), ("loop", "transition_only"), ("acyclic_function", None), ("function", None)):
+            mine = [r for r in rows if (r["kind"], r["trip"], r["guarded"]) == (kind, trip, fast)]
+            print(f"{kind:17}{trip or '':16}{len(mine):6} distinct {'fast path' if fast else 'complete '}, {sum(r['ok'] for r in mine):6} proved, "
+                  f"{sum(not r['ok'] and not r['late'] for r in mine):4} refused "
+                  f"({sum(r['settled'] and not r['ok'] for r in mine)} proved without the false claims), {sum(r['late'] for r in mine):4} over {BUDGET} s"
+                  f"   (with an inlined call {sum(r['inlined'] > 0 for r in mine)}, with a call as one step {sum(r['calls'] > 0 for r in mine)})")
     why = collections.Counter(p.split(": ", 1)[-1] for r in rows for p in r["problems"])
     print("refused for:", dict(why.most_common()))
     print(f"goals: {sum(r['queries'] for r in rows)} by both solvers, {sum(r['rewritten'] for r in rows)} by rewriting; "
-          f"{time.time() - start:.0f} s, {sum(r['seconds'] for r in rows):.0f} CPU s in the workers")
+          f"{time.monotonic() - start:.0f} s, {sum(r['seconds'] for r in rows):.0f} CPU s in the workers")
 
 
 def name_one(job):
@@ -353,10 +417,10 @@ def name_one(job):
 
 def recognize_all(crates):
     """Every distinct complete loop contract of the coverage run, own code and dependencies."""
-    before, start = resource.getrusage(resource.RUSAGE_CHILDREN), time.time()
-    jobs, copies, loops = distinct(crates, ("loop",))
+    before, start = resource.getrusage(resource.RUSAGE_CHILDREN), time.monotonic()
+    jobs, copies, loops = distinct(crates, ("loop",), fast=False)
     rows = list(in_processes(name_one, jobs, 12))
-    wall, after = time.time() - start, resource.getrusage(resource.RUSAGE_CHILDREN)
+    wall, after = time.monotonic() - start, resource.getrusage(resource.RUSAGE_CHILDREN)
     rows.sort(key=lambda r: (r["match"] is None, r["match"] and r["match"]["family"], crates.index(r["crate"]), r["function"]))
     (OUT / "recognized.json").write_text(json.dumps(rows, indent=1))
     hits = [r for r in rows if r["match"]]
@@ -395,7 +459,7 @@ def discover_region(c, children):
         over += [h.name] if late else []
         errors += [error] if error else []
     m = c["metadata"]
-    return {"kind": c["kind"], "function": m["demangled"], "region": m["region_id"], "at": m.get("source", m["header"]), "trip": c.get("trip", {}).get("trip_kind"),
+    return {"kind": c["kind"], "guarded": guarded(c), "inlined": len(m.get("inlined_calls", ())), "calls": sum(e["kind"] == "fn_call" for e in c["effects"]), "function": m["demangled"], "region": m["region_id"], "at": m.get("source", m["header"]), "trip": c.get("trip", {}).get("trip_kind"),
             "instructions": m["instructions"], "sound": sound, "as_extracted": settled is r, "over": over, "errors": errors, "refused": len(refused), "seconds": times,
             "proofs": [{"by": p.candidate.hack, "says": type(p.candidate.claim).__name__, "claim": dataclasses.asdict(p.candidate.claim), "queries": p.queries, "rewritten": p.rewritten, "requires": list(p.requires),
                         "what": p.summary or (dict(p.candidate.claim.detail, property=p.candidate.claim.family) if hasattr(p.candidate.claim, "family") else p.candidate.note)} for p in proofs]}
@@ -403,12 +467,7 @@ def discover_region(c, children):
 
 def discover_one(job):
     (crate, file, at, _, digest), children, final = job
-    c, inner = read_one((crate, file, at)), {}
-    for name, there in children.items():
-        with open(file, "rb") as f:
-            f.seek(there)
-            inner[name] = json.loads(f.readline())
-    return {"crate": crate, "digest": digest, "llvm": final, **discover_region(c, inner)}
+    return {"crate": crate, "digest": digest, "llvm": final, **discover_region(read_one((crate, file, at)), read_nested(file, children))}
 
 
 def verdict(row):
@@ -434,18 +493,17 @@ TRIVIAL = {"counting only", "trivial", "free-running", "geometric", "constant"} 
 
 def discover_all(crates, every):
     """Everything all plug-ins can prove about every distinct complete region of the coverage run."""
-    before, start, places, final = resource.getrusage(resource.RUSAGE_CHILDREN), time.time(), {}, {}
-    jobs, copies, _ = distinct(crates, ("loop", "acyclic_function"), places, final)
+    before, start, places, final, needs = resource.getrusage(resource.RUSAGE_CHILDREN), time.monotonic(), {}, {}, {}
+    jobs, copies, _ = distinct(crates, KINDS, places, final, needs)
     work = []
     for j in jobs[::every]:
         with open(j[1], "rb") as f:
             f.seek(j[2])
             c = json.loads(f.readline())
         m = c["metadata"]
-        inner = {e["child"]: places.get((j[1], m["module"], e["child"])) for e in c["effects"] if e["kind"] == "loop_call"}
-        work.append((j, {k: v for k, v in inner.items() if v is not None}, final.get((j[1], m["module"], m["function"]))))
+        work.append((j, nested(j[4], needs, places), final.get((j[1], m["module"], m["function"]))))
     rows = list(in_processes(discover_one, work, WORKERS))
-    wall, after = time.time() - start, resource.getrusage(resource.RUSAGE_CHILDREN)
+    wall, after = time.monotonic() - start, resource.getrusage(resource.RUSAGE_CHILDREN)
     rows.sort(key=lambda r: (r["kind"], crates.index(r["crate"]), r["digest"]))
     (OUT / "discovered.json").write_text(json.dumps(rows, indent=1))
     summarize(rows)
@@ -454,14 +512,14 @@ def discover_all(crates, every):
 
 
 def summarize(rows):
-    for kind in ("loop", "acyclic_function"):
-        mine = [r for r in rows if r["kind"] == kind]
+    for fast, kind in [(fast, kind) for fast in (False, True) for kind in KINDS]:
+        mine = [r for r in rows if r["kind"] == kind and r.get("guarded", False) == fast]
         if not mine:
             continue
         known = [(verdict(r), r) for r in mine]
         count = lambda test: sum(1 for (much, what), r in known if test(much, what, r))  # noqa: E731
         say = lambda n: f"{n} ({100 * n / len(mine):.1f}%)"  # noqa: E731
-        print(f"\n{kind}: {len(mine)} distinct complete, {say(count(lambda m, w, r: r['sound']))} proved sound, {count(lambda m, w, r: not r['as_extracted'] and r['sound'])} of them after dropping claims")
+        print(f"\n{kind}: {len(mine)} distinct {'GUARDED FAST PATH ONLY' if fast else 'complete'}, {say(count(lambda m, w, r: r['sound']))} proved sound, {count(lambda m, w, r: not r['as_extracted'] and r['sound'])} of them after dropping claims")
         print(f"  one of the old names            {say(count(lambda m, w, r: any(p['says'] == 'Named' or p['by'] == 'small_table' for p in r['proofs'])))}")
         print(f"  identified                      {say(count(lambda m, w, r: m == 'identified'))}")
         print(f"    without the trivial ones      {say(count(lambda m, w, r: m == 'identified' and w not in TRIVIAL))}")
@@ -474,9 +532,15 @@ def summarize(rows):
         for what, n in sorted(table.items(), key=lambda x: -sum(v for (m, _), v in x[1].items() if m == "identified")):
             if what != "-":
                 print(f"  {what:28}{n['identified', 'scalar']:20}{n['identified', 'vectorized']:12}{n['identified', None]:9}   {n['shape', 'scalar']:14}{n['shape', 'vectorized']:12}{n['shape', None]:9}")
-    for by in ("isa_cover", "dead_guard", "branchless_codec"):
+        helped = [(m, w, r) for (m, w), r in known if r.get("inlined")]
+        if helped:
+            print(f"  with an inlined helper: {len(helped)}, {sum(m == 'identified' for m, w, r in helped)} identified, {sum(any(p['by'] in ('isa_cover', 'branchless_codec') for p in r['proofs']) for m, w, r in helped)} with a shorter form or an instruction")
+    # A whole function with loops repeats what was found in the code around them, and a fast path is not the region.
+    groups = {"complete loops and functions without loops": lambda r: not r.get("guarded") and r["kind"] != "function",
+              "complete whole functions with loops": lambda r: not r.get("guarded") and r["kind"] == "function", "GUARDED FAST PATH ONLY": lambda r: r.get("guarded")}
+    for by, (group, belongs) in itertools.product(("isa_cover", "dead_guard", "branchless_codec"), groups.items()):
         found, regions = collections.Counter(), collections.defaultdict(set)
-        for r in rows:
+        for r in filter(belongs, rows):
             for p in r["proofs"]:
                 if p["by"] == by:
                     w = p["what"]
@@ -484,7 +548,8 @@ def summarize(rows):
                            ("panic" if w.get("panic") else w["condition"]) + f" always {w['always']}" if by == "dead_guard" else "shorter equivalent")
                     found[key] += 1
                     regions[key].add(r["digest"])
-        print(f"\n{by}: {sum(found.values())} proofs in {len({d for x in regions.values() for d in x})} regions")
+        if found:
+            print(f"\n{by}, {group}: {sum(found.values())} proofs in {len({d for x in regions.values() for d in x})} regions")
         for k, v in sorted(found.items(), key=lambda x: (x[0].split(":")[0], -x[1])):
             print(f"  {k:55}{v:6} in {len(regions[k])} regions")
     print(f"\ngoals of the proofs: {sum(p['queries'] for r in rows for p in r['proofs'])} by both solvers, {sum(p['rewritten'] for r in rows for p in r['proofs'])} by rewriting; "
@@ -494,7 +559,7 @@ def summarize(rows):
             print(f"  error: {r['crate']} {r['region']}: {e[:200]}")
 
 
-def timing(crates, rounds):
+def timing(crates, rounds, calls=True):
     """Fresh target directory each time, modes interleaved, nothing else running."""
     rows = []
     for crate in crates:
@@ -506,7 +571,7 @@ def timing(crates, rounds):
                 if work.exists():
                     shutil.rmtree(work)
                 for attempt in range(3):
-                    r, wall, cpu = cargo(src, work / "target", mode, work / "contracts")
+                    r, wall, cpu = cargo(src, work / "target", mode, work / "contracts", options=CALLS if calls else None)
                     if not r.returncode:
                         break
                     print(f"{crate} {mode}: build failed, attempt {attempt + 1}: {r.stderr[-300:]!r}", flush=True)
@@ -531,12 +596,25 @@ def timing(crates, rounds):
 
 
 def audit_one(job):
-    """Runs in a worker: the claims proved for one region, on concrete inputs and with damage done to them."""
-    row, place = job
+    """Runs in a worker: some of the claims proved for one region, on concrete inputs and with damage done to them, or
+    some of the corrupted versions of its contract."""
+    row, place, inner, what, i, n = job
+    import random
     from pare_contract import audit, verify
     verify.TIMEOUT_MS = 2000
     contract, out = read_one(place), []
-    for p in row["proofs"]:
+    if what == "contract":
+        others = read_nested(place[1], inner)
+        for change, bad in audit.tampered(contract, random.Random(row["digest"]))[i::n]:
+            accepted, late = limited(lambda bad=bad: audit.accepts(bad, others))
+            same = None
+            if accepted:  # then it had better say the same as before. Rare, so it gets the time it needs
+                was, verify.TIMEOUT_MS = verify.TIMEOUT_MS, 60000
+                same, shown, _ = limited(lambda bad=bad: audit.harmless(contract, bad), 600)[0] or (None, None, 0)
+                same, verify.TIMEOUT_MS = "not known" if same is None else "no harm" if same and not shown else "ACCEPTED", was
+            out.append(("contract", late, (change, same)))
+        return row, out
+    for p in row["proofs"][i::n]:
         if p["says"] != "Named":
             r, late = limited(lambda p=p: audit.audit(contract, audit.claim_of(p["says"], p["claim"])))
             out.append((p["by"], late, r))
@@ -544,12 +622,27 @@ def audit_one(job):
 
 
 def audit_all(crates, every):
-    """Every N-th region of the last `discover` run, by means that share nothing with the proofs."""
-    rows = [r for r in json.loads((OUT / "discovered.json").read_text()) if r["proofs"] and r["as_extracted"] and r["crate"] in crates]
-    places = {j[4]: j for j in distinct(crates, ("loop", "acyclic_function"))[0]}
-    start, tally, damage, bad = time.time(), collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter), []
-    for row, out in in_processes(audit_one, [(r, places[r["digest"]]) for r in rows[::every]], WORKERS):
+    """Every N-th region of the last `discover` run, by means that share nothing with the proofs. Contracts with calls,
+    fast paths or a panic in a nested loop are corrupted too, whether or not anything was proved about them. A change can
+    do no harm: an exit that is never taken can be left out. What was accepted counts as wrong unless that is proved."""
+    rows = [r for r in json.loads((OUT / "discovered.json").read_text()) if r["as_extracted"] and r["sound"] and r["crate"] in crates and (r["proofs"] or r["guarded"] or r["calls"] or r["inlined"])]
+    where, needs = {}, {}
+    places = {j[4]: j for j in distinct(crates, KINDS, where, None, needs)[0]}
+    tamper = collections.defaultdict(collections.Counter)
+    start, tally, damage, bad = time.monotonic(), collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter), []
+    jobs = []
+    for r in rows[::every]:  # a region that takes long is shared out, and goes first
+        slow, at = r["seconds"].get("check", 0), (r, places[r["digest"]], nested(r["digest"], needs, where))
+        for what, n in (("claims", len(r["proofs"]) + 7 >> 3), ("contract", min(40, 1 + int(4 * slow)))):
+            jobs += [(slow, *at, what, i, n) for i in range(n)]
+    jobs.sort(key=lambda j: -j[0])
+    for row, out in in_processes(audit_one, [j[1:] for j in jobs], WORKERS):
         for by, late, r in out:
+            if by == "contract":
+                tamper[r[0]]["out of time" if late else r[1] or "refused"] += 1
+                if r[1] in ("ACCEPTED", "not known"):
+                    bad.append(("corrupted contract accepted", row["crate"], row["region"], r[0], r[1]))
+                continue
             if late:
                 tally[by]["out of time"] += 1
                 continue
@@ -562,7 +655,7 @@ def audit_all(crates, every):
                 damage[what]["accepted, a sample disagrees" if accepted and shown else "accepted, samples agree" if accepted else "refused, a sample disagrees" if shown else "refused"] += 1
                 if accepted and shown:
                     bad.append(("wrong claim accepted", row["crate"], row["region"], by, what, shown))
-    print(f"{len(rows[::every])} regions, wall {time.time() - start:.0f} s")
+    print(f"{len(rows[::every])} regions, wall {time.monotonic() - start:.0f} s")
     for by, n in tally.items():
         print(f"  {by:20}{dict(n)}")
     kinds = ("refused, a sample disagrees", "refused", "accepted, samples agree", "accepted, a sample disagrees")
@@ -570,12 +663,16 @@ def audit_all(crates, every):
     for what, n in sorted(damage.items()):
         print(f"  {what:36}" + "".join(f"{n[k]:31}" for k in kinds))
     print(f"  {'all':36}" + "".join(f"{sum(n[k] for n in damage.values()):31}" for k in kinds))
+    kinds = ("refused", "no harm", "ACCEPTED", "not known", "out of time")
+    print("corrupted contracts" + " " * 21 + "".join(f"{k:>14}" for k in kinds))
+    for what, n in sorted(tamper.items()):
+        print(f"  {what:38}" + "".join(f"{n[k]:14}" for k in kinds))
     print(f"false positives: {len(bad)}")
     for b in bad[:40]:
         print("  ", *(str(x)[:200] for x in b))
 
 
-RATES = ("scalar", "complete", "proved", "loops", "acyclic", "named", "identified", "shape", "scalar named", "scalar identified", "scalar shape")
+RATES = ("guarded", "guarded known", "whole", "scalar", "complete", "proved", "loops", "acyclic", "named", "identified", "shape", "scalar named", "scalar identified", "scalar shape")
 RUNTIME = {"adler2": "adler2", "siphasher": "siphasher", "uuid": "uuid", "http": "http", "semver": "semver", "roxmltree": "roxmltree",
            "pulldown-cmark": "pulldown-cmark/pulldown-cmark", "qoi": "qoi", "yazi": "yazi", "gif": "image-gif"}
 WORKLOADS = "adler2 siphasher uuid http semver roxmltree pulldown_cmark qoi_decode qoi_encode yazi_compress yazi_decompress image_gif".split()
@@ -632,7 +729,7 @@ def source_chains(binary, addresses):
     return {a: "<".join(c) for a, c in chains.items()}
 
 
-def build_workloads(work, crates):
+def build_workloads(work, crates, calls=True):
     for c in crates:
         export(c, work / "src")
     (work / "bin/src").mkdir(parents=True)
@@ -640,19 +737,23 @@ def build_workloads(work, crates):
     (work / "bin/Cargo.toml").write_text('[package]\nname = "workloads"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\n'
                                          + "".join(f'{k} = {{ path = "../src/{v}" }}\n' for k, v in RUNTIME.items())
                                          + "[profile.release]\ndebug = 2\ncodegen-units = 1\nlto = false\n[workspace]\n")
-    r, _, _ = cargo(work / "bin", work / "target", "extract", work / "contracts", options={"FUNCTION": 1, "LOCS": 1},
+    r, _, _ = cargo(work / "bin", work / "target", "extract", work / "contracts", options={"FUNCTION": 1, "LOCS": 1, **({"ACYCLIC": 2000, **CALLS} if calls else {})},
                     flags="-C target-cpu=x86-64-v3")
     if r.returncode:
         raise SystemExit(r.stderr[-3000:])
 
 
-def runtime(again):
+def runtime(again, calls=True):
     """How much of what twelve real workloads execute lies in a region with a complete contract?
 
     An executed instruction belongs to the innermost loop of its function that contains its source
     position (with the inlining chain). Where that is ambiguous, every candidate must be complete. A
     function without loops is one region. Code outside the loops of a function with loops, and Rust's
-    precompiled standard library, have no region at all and count as not covered."""
+    precompiled standard library, have no region at all and count as not covered.
+
+    `complete` is that, for regions described whatever happens. Two more columns are not part of it: `guarded`,
+    where the region is only the fast path, and `whole`, code outside the loops of a function that is
+    described as a whole. An instruction is in one of the three at most."""
     sys.path.insert(0, str(ROOT / "tools"))
     from pare_contract import region
     work = OUT / "runtime"
@@ -661,7 +762,7 @@ def runtime(again):
     crates = [p.split("/")[0] for p in RUNTIME.values()]
     before = {c: dirty(checkout(c)) for c in crates}
     if not again:
-        build_workloads(work, crates)
+        build_workloads(work, crates, calls)
     binary = str(work / "target" / TRIPLE / "release/workloads")
     with ThreadPoolExecutor(6) as pool:
         costs = dict(zip(WORKLOADS, pool.map(lambda w: profile(binary, w, work / "src", work / f"{w}.callgrind", again), WORKLOADS)))
@@ -691,6 +792,7 @@ def runtime(again):
         last = (s[0], chain)
         mine = of.get(name, [])
         loops = [r for r in mine if r.is_loop]
+        around = tuple(r for r in mine if r.kind == "function")
         if not mine:
             status, found = "no contract (precompiled std)", ()
         elif not loops:
@@ -700,15 +802,18 @@ def runtime(again):
             depth = max((r.metadata["depth"] for r in found), default=0)
             found = tuple(r for r in found if r.metadata["depth"] == depth)
             status = "" if found else "outside the loops"
+            found = found or around
         place[at] = (status, simd[s[0]] < 3, name, found)
-    hot = {r.id: r for c in costs.values() for (where, at) in c if where == binary for r in place[at][3] if r.complete}
+    hot = {r.id: r for c in costs.values() for (where, at) in c if where == binary for r in place[at][3] if r.usable}
     jobs = sorted(((k, json.dumps(r.contract), json.dumps({x.id: x.contract for x in r.children if x is not None})) for k, r in hot.items()), key=lambda j: -len(j[1]))
     found_out = dict(in_processes(prove_one, jobs, WORKERS))
     proved = {k: (r["sound"] and r["as_extracted"], r["sound"], any(p["says"] == "Named" for p in r["proofs"]), *verdict(r)) for k, r in found_out.items()}
-    print(f"{len(hot)} complete contracts executed: {sum(p[0] for p in proved.values())} pass check_self, {sum(p[1] for p in proved.values())} once unproved claims are dropped, "
-          f"{sum(p[2] for p in proved.values())} have one of the old names, {sum(p[3] == 'identified' for p in proved.values())} identified, {sum(p[3] == 'shape' for p in proved.values())} shape only")
-    print(f"{'workload':17}{'Minstr':>8}{'libc':>7} |{'scalar':>8}{'complete':>10}{'proved':>8}{'loops':>7}{'acyclic':>9} |{'named':>7}{'identified':>12}{'shape':>7} |{'complete':>10}{'named':>7}{'identified':>12}{'shape':>7}   "
-          "of the instructions outside libc, %; right: of the scalar ones")
+    for fast in (False, True):
+        some = [p for k, p in proved.items() if hot[k].guarded == fast]
+        print(f"{len(some)} {'guarded fast paths' if fast else 'complete contracts'} executed: {sum(p[0] for p in some)} pass check_self, {sum(p[1] for p in some)} once unproved claims are dropped, "
+              f"{sum(p[2] for p in some)} have one of the old names, {sum(p[3] == 'identified' for p in some)} identified, {sum(p[3] == 'shape' for p in some)} shape only")
+    print(f"{'workload':17}{'Minstr':>8}{'libc':>7} |{'scalar':>8}{'complete':>10}{'proved':>8}{'loops':>7}{'acyclic':>9} |{'named':>7}{'identified':>12}{'shape':>7} |{'complete':>10}{'named':>7}{'identified':>12}{'shape':>7} |{'GUARDED':>9}{'known':>7} |{'WHOLE':>7}   "
+          "of the instructions outside libc, %; middle: of the scalar ones; GUARDED (fast path only, known: a law is proved) and WHOLE (around the loops of a function) are not in `complete`")
     rows, declines, blockers, hottest = [], collections.Counter(), collections.Counter(), collections.Counter()
     for w in WORKLOADS:
         n = collections.Counter()
@@ -730,10 +835,19 @@ def runtime(again):
                     n["scalar " + key] += k * scalar
                 for r in found:
                     hottest[w, r.id] += k / len(found)
+            elif not status and found and all(r.usable for r in found):
+                n["guarded"] += k
+                n["guarded known"] += k * all(proved[r.id][3] != "none" for r in found)
+                n["why", "fast path only"] += k
+                for r in found:
+                    hottest[w, r.id] += k / len(found)
+            elif status == "outside the loops" and found and all(r.complete for r in found):
+                n["whole"] += k
+                n["why", "in a function that is described as a whole"] += k
             else:
                 n["why", status or "declined: " + "+".join(sorted({x for r in found for x in r.declined}))] += k
-                if found:
-                    blockers[w, min(r.id for r in found if not r.complete)] += k / sum(costs[w].values())
+                if found and not status:
+                    blockers[w, min(r.id for r in found if not r.usable)] += k / sum(costs[w].values())
         share = lambda key, of="rust": 100 * n[key] / max(1, n[of])
         rows.append({"workload": w, "instructions": sum(costs[w].values()), "libc": n["libc"], "rust": n["rust"],
                      **{k: share(k) for k in RATES},
@@ -743,7 +857,7 @@ def runtime(again):
         for k, v in r["why"].items():
             declines[k] += v / len(WORKLOADS)
         line = lambda r, scalar: (f" |{r['scalar']:8.1f}{r['complete']:10.1f}{r['proved']:8.1f}{r['loops']:7.1f}{r['acyclic']:9.1f} |{r['named']:7.1f}{r['identified']:12.1f}{r['shape']:7.1f} |"  # noqa: E731
-                                  f"{100 * r['scalar_complete'] / scalar:10.1f}{100 * r['scalar named'] / scalar:7.1f}{100 * r['scalar identified'] / scalar:12.1f}{100 * r['scalar shape'] / scalar:7.1f}   ")
+                                  f"{100 * r['scalar_complete'] / scalar:10.1f}{100 * r['scalar named'] / scalar:7.1f}{100 * r['scalar identified'] / scalar:12.1f}{100 * r['scalar shape'] / scalar:7.1f} |{r['guarded']:9.1f}{r['guarded known']:7.1f} |{r['whole']:7.1f}   ")
         print(f"{w:17}{r['instructions'] / 1e6:8.1f}{100 * n['libc'] / r['instructions']:6.1f}%" + line(r, max(r["scalar"], 1e-9)) + ", ".join(f"{k} {v:.0f}" for k, v in list(r["why"].items())[:3] if v >= 1))
     mean = {k: statistics.mean(r[k] for r in rows) for k in (*RATES, "scalar_complete")}
     print(f"{'mean, equal weight':32}" + line(mean, mean["scalar"]))
@@ -752,7 +866,8 @@ def runtime(again):
         part = 100 * v / max(1, next(r["rust"] for r in rows if r["workload"] == w))
         if part >= 1:
             r, p = found_out[key], proved[key]
-            print(f"{w:17}{part:5.1f}  {p[3] + (' (old name)' if p[2] else ''):22}{p[4]:24}{r['function'][:70]} {r['kind'][:4]} {key.rsplit('#')[-1]}, {r['instructions']} instructions")
+            print(f"{w:17}{part:5.1f}  {'FAST PATH ONLY ' if r['guarded'] else ''}{p[3] + (' (old name)' if p[2] else ''):22}{p[4]:24}{r['function'][:70]} {r['kind'][:4]} {key.rsplit('#')[-1]}, {r['instructions']} instructions"
+                  + (f", {r['inlined']} inlined calls" if r["inlined"] else "") + (f", {r['calls']} calls as one step" if r["calls"] else ""))
     print("not covered, mean:", ", ".join(f"{k} {v:.1f}" for k, v in declines.most_common(12)))
     print("hottest declined regions, % of the workload:")
     for (w, key), v in blockers.most_common(12):
@@ -772,9 +887,9 @@ def prove_one(job):
 
 def main(argv):
     global BUDGET
-    rounds, acyclic, every, everything, names = 3, 400, 1, "--tests" in argv, []
+    rounds, acyclic, every, everything, calls, names = 3, 400, 1, "--tests" in argv, "--no-calls" not in argv, []
     BUDGET = 20 if argv and argv[0] in ("discover", "runtime") else BUDGET  # there it is per region and plug-in
-    it = iter(a for a in argv[1:] if a not in ("--tests", "--again"))
+    it = iter(a for a in argv[1:] if a not in ("--tests", "--again", "--no-calls"))
     for a in it:
         if a == "--rounds":
             rounds = int(next(it))
@@ -791,7 +906,7 @@ def main(argv):
     OUT.mkdir(parents=True, exist_ok=True)
     plugin()
     if argv[0] == "coverage":
-        coverage(names or CRATES, everything, acyclic)
+        coverage(names or CRATES, everything, acyclic, calls)
     elif argv[0] == "check":
         check_all(names or CRATES, every)
     elif argv[0] == "recognize":
@@ -801,9 +916,9 @@ def main(argv):
     elif argv[0] == "audit":
         audit_all(names or CRATES, every)
     elif argv[0] == "runtime":
-        runtime("--again" in argv)
+        runtime("--again" in argv, calls)
     else:
-        timing(names or CRATES, rounds)
+        timing(names or CRATES, rounds, calls)
 
 
 if __name__ == "__main__":

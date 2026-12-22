@@ -1,13 +1,15 @@
 // pare_contract.cpp - extract a RegionContract from every natural loop, and on request from every
 // function without loops, inside rustc's own LLVM.
 //
-// Loaded with `rustc -Zllvm-plugins=libpare_contract.so`. Runs at VectorizerStart, before the
-// loop vectorizer and the runtime unroller, and never changes the IR. A second read-only pass at the
-// end of the pipeline records which functions LLVM vectorized by itself. Environment:
+// Loaded with `rustc -Zllvm-plugins=libpare_contract.so`. Runs once per module when inlining and
+// simplification are over, before the loop vectorizer and the runtime unroller, and never changes the
+// IR. A second read-only pass at the end of the pipeline records which functions LLVM vectorized by
+// itself. Environment:
 //   PARE_CONTRACT_OUT=<dir>      one JSON line per region; without it, no pass is registered
 //   PARE_CONTRACT_ACYCLIC=<n>    also functions without loops, up to n instructions
 //   PARE_CONTRACT_HOT=<file>     also functions without loops named in the file, one symbol a line
 //   PARE_CONTRACT_FUNCTION=1     also all functions without loops, and what surrounds a single loop
+//   PARE_CONTRACT_CALLS=1        take calls to functions of the same module in, see below
 //   PARE_CONTRACT_LOCS=1         also the source lines of each region, to match against a profile
 //   PARE_CONTRACT_TEXT=1         also printed SCEVs, slow
 //
@@ -17,14 +19,26 @@
 // can check every proposal instead of trusting it. What could not be bounded is said to be unbounded
 // (trip_kind "transition_only", footprints with extent_proved false), never guessed. Documented in
 // docs/layer1_region_contract_report.md.
+//
+// With PARE_CONTRACT_CALLS functions are visited callees first. A call to a function whose body is
+// certain to be the one that runs (not declared, weak, replaceable or recursive) is taken in as if it
+// were written out if the body is small and free of loops, else as one step `fn_call` that refers to the
+// contract of the whole function, as `loop_call` does for nested loops. If neither is possible the
+// region is incomplete and says why. If nothing but such calls stands in the way, and the region can
+// avoid them, a second contract of the mode "guarded_fast_path" describes the region up to the first
+// such call, which is then an exit of its own. It never counts as a description of the whole region.
+// docs/layer1_call_summaries_report.md.
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/AssumptionCache.h"
+#include "llvm/Analysis/BasicAliasAnalysis.h"
 #include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/LoopIterator.h"
@@ -73,6 +87,9 @@ constexpr unsigned MaxInnerTrip = 64;
 constexpr unsigned MaxPairs = 4096;
 constexpr unsigned MaxExpand = 64;  // bytes of a memcpy, memset or bcmp written out as single accesses
 constexpr unsigned MaxBits = 256;   // widest value, the same limit as in schema.py
+constexpr unsigned MaxInline = 160; // instructions of a called function that is written out, with all it calls
+constexpr unsigned MaxInlineTotal = 2048; // and of all of them in one region
+constexpr unsigned MaxCallDepth = 32;     // functions summarized while another one waits for it
 
 // ---------------------------------------------------------------------------------------------
 // Output: one append-only file per process, one JSON value per line, closed by a summary line.
@@ -84,6 +101,7 @@ struct Sink {
   bool WriteFailed = false;
   bool FunctionMode = false;
   bool Locs = false;
+  bool Calls = false;
   unsigned Acyclic = 0;
   StringSet<> Hot;
   // Also print each SCEV. For people only, and slow: every print numbers the whole module again.
@@ -91,6 +109,8 @@ struct Sink {
   std::string Module; // the first one seen, names the crate
   std::atomic<uint64_t> Functions{0}, Skipped{0}, WithLoops{0}, Loops{0}, Innermost{0}, Complete{0};
   std::atomic<uint64_t> AcyclicSeen{0}, AcyclicComplete{0};
+  // Only with PARE_CONTRACT_CALLS. "Guarded" regions are never part of the complete ones.
+  std::atomic<uint64_t> Guarded{0}, AcyclicGuarded{0}, Whole{0}, WholeComplete{0}, WholeGuarded{0}, OnDemand{0};
 
   Sink() {
     if (const char *D = std::getenv("PARE_CONTRACT_OUT"))
@@ -101,6 +121,8 @@ struct Sink {
       Text = StringRef(M) == "1";
     if (const char *M = std::getenv("PARE_CONTRACT_LOCS"))
       Locs = StringRef(M) == "1";
+    if (const char *M = std::getenv("PARE_CONTRACT_CALLS"))
+      Calls = StringRef(M) == "1";
     if (const char *M = std::getenv("PARE_CONTRACT_ACYCLIC"))
       if (StringRef(M).getAsInteger(10, Acyclic))
         Acyclic = 0;
@@ -172,6 +194,14 @@ struct Sink {
       J.attribute("complete", int64_t(Complete));
       J.attribute("acyclic", int64_t(AcyclicSeen));
       J.attribute("acyclic_complete", int64_t(AcyclicComplete));
+      if (Calls) {
+        J.attribute("guarded", int64_t(Guarded));
+        J.attribute("acyclic_guarded", int64_t(AcyclicGuarded));
+        J.attribute("whole", int64_t(Whole)); // functions with loops, as one region
+        J.attribute("whole_complete", int64_t(WholeComplete));
+        J.attribute("whole_guarded", int64_t(WholeGuarded));
+        J.attribute("on_demand", int64_t(OnDemand)); // written only because a caller refers to them
+      }
     });
     line(S);
     std::lock_guard<std::mutex> G(Lock);
@@ -777,6 +807,10 @@ struct ExitEdge {
   const BasicBlock *From, *To; // To is null for a return
   int Cond, Ord;
   Nodes Values; // of a return
+  // The call in this function that does not come back, if that is the way out. To is null then.
+  const CallBase *Thrown = nullptr;
+  std::string Callee = {}; // what the panic path ends in
+  bool Acts = false;       // may do something visible before it gets there
 };
 
 struct Phi {
@@ -800,22 +834,52 @@ struct ChildInfo {
   std::string Id;
   bool Complete = false, Bounded = false;
   std::vector<LiveIn> Ins;
-  std::vector<std::pair<const BasicBlock *, const BasicBlock *>> Exits;
+  std::vector<ExitEdge> Exits;
   std::vector<std::pair<const Instruction *, Nodes>> Outs; // values used after it, with the child's nodes
   struct Access {
-    const Value *Ptr;
+    const Value *Ptr; // null: anywhere
     bool Reads, Writes;
   };
   std::vector<Access> Memory;
 };
 using ChildMap = DenseMap<const Loop *, ChildInfo>;
 
-// One execution of a child loop inside an iteration of its parent.
+// What is known about a function of this module, filled in when a caller first asks.
+struct Callee {
+  const Function *Fn = nullptr;
+  int Scc = -1; // two functions that can call each other have the same number
+  unsigned Version = 0;
+  enum State { Open, No, Yes };
+
+  // Written out in place of the call: no loop, small, every instruction can be modelled.
+  State Small = Open;
+  unsigned Own = 0, Weight = 0; // instructions outside panic paths, alone and with all it calls
+  bool Allocas = false, Panics = false;
+  std::vector<const BasicBlock *> Order; // reverse post-order
+  SmallPtrSet<const BasicBlock *, 8> Reached, Cold;
+
+  // One step: there is a complete contract of the whole function, `Id`.
+  State Step = Open;
+  std::string Id, Line, Why;
+  bool Bounded = false, CanPanic = false, PanicActs = false, Emitted = false;
+  std::string PanicCallee;
+  std::vector<unsigned> Returns;             // widths
+  std::vector<ChildInfo::Access> Memory;     // in terms of its arguments and of globals
+  std::vector<Callee *> Uses;                // functions its contract refers to
+  std::atomic<uint64_t> *Seen = nullptr, *Kept = nullptr; // counters to raise when the line is written
+  bool Asked = false;                        // a region of its own accord, not only for a caller
+  ChildMap Loops;
+};
+
+// One execution of a child loop inside an iteration of its parent, or of a called function.
 struct LoopCall {
-  const ChildInfo *Child;
+  const ChildInfo *Child = nullptr;
+  Callee *Fn = nullptr; // instead of Child
   Nodes Args, Selectors, Conds;
   std::vector<std::pair<int, int>> Outs; // node here, node in the child
+  Nodes Returns;                         // of a function
   std::vector<const Value *> Reads, Writes; // underlying objects, null if unknown
+  std::vector<const Value *> ArgObjects;    // of a function: what each argument points into, null if unknown
 };
 
 struct OuterEffect {
@@ -833,19 +897,276 @@ struct Env {
   explicit Env(bool L) : Loop(L) {}
 };
 
+// Blocks from which the function cannot return: every path ends in a panic, an abort or an unwind.
+void findCold(const Function &F, SmallPtrSetImpl<const BasicBlock *> &Cold) {
+  for (bool Changed = true; Changed;) {
+    Changed = false;
+    for (const BasicBlock *B : post_order(&F)) {
+      const Instruction *T = B->getTerminator();
+      if (!Cold.contains(B) && (isa<UnreachableInst, ResumeInst>(T) ||
+                                (!succ_empty(B) && all_of(successors(B), [&](const BasicBlock *S) { return Cold.contains(S); })))) {
+        Cold.insert(B);
+        Changed = true;
+      }
+    }
+  }
+}
+
+// A call to an ordinary function: not an intrinsic, assembly or a library function with a known meaning.
+bool ordinary(const CallBase &C, const TargetLibraryInfo &TLI) {
+  if (!isa<CallInst, InvokeInst>(C) || C.isInlineAsm())
+    return false;
+  const Function *Callee = C.getCalledFunction();
+  return !Callee || (!Callee->isIntrinsic() && !memoryLibcall(C, TLI));
+}
+
+// The analyses this plugin asks for, directly or through another one. Some passes behave differently when
+// one of them happens to be cached, so what was not there before is taken away again.
+template <typename... As> struct Caches {
+  static unsigned of(Function &F, FunctionAnalysisManager &AM) {
+    unsigned Bits = 0, I = 0;
+    ((Bits |= unsigned(AM.getCachedResult<As>(F) != nullptr) << I++), ...);
+    return Bits;
+  }
+  static void restore(Function &F, FunctionAnalysisManager &AM, unsigned Before) {
+    PreservedAnalyses PA = PreservedAnalyses::all();
+    unsigned I = 0;
+    bool Any = false;
+    auto One = [&](bool Now, auto Abandon) {
+      if (!(Before >> I++ & 1) && Now) {
+        Abandon();
+        Any = true;
+      }
+    };
+    (One(AM.getCachedResult<As>(F) != nullptr, [&] { PA.abandon<As>(); }), ...);
+    if (Any)
+      AM.invalidate(F, PA);
+  }
+};
+using Used = Caches<DominatorTreeAnalysis, LoopAnalysis, ScalarEvolutionAnalysis, MemorySSAAnalysis, AAManager, AssumptionAnalysis, BasicAA>;
+
+// The functions of a module that have a body, callees before callers, and what is known about each.
+class CallGraphInfo {
+public:
+  std::vector<Callee *> Order;
+  std::vector<std::pair<Function *, unsigned>> Touched; // analysed for a caller, and what was cached before
+  bool AtOnce = false;                                  // no function changes while this is in use
+
+  CallGraphInfo(Module &M, FunctionAnalysisManager &FAM, OptimizationLevel Level) : FAM(FAM), Level(Level) {
+    for (Function &F : M)
+      if (!F.isDeclaration()) {
+        All.push_back(std::make_unique<Callee>());
+        All.back()->Fn = &F;
+        All.back()->Id = (F.getName() + "#fn").str();
+        Of[&F] = All.back().get();
+      }
+    components();
+  }
+  Callee *of(const Function *F) const { return Of.lookup(F); }
+
+  // F may have changed since it was last looked at. What was written about it stays true, since passes keep
+  // the behaviour, but nothing that points into its old body may be used again.
+  void refresh(const Function *F) {
+    Callee *Old = of(F);
+    if (!Old || (Old->Small == Callee::Open && Old->Step == Callee::Open && Old->Loops.empty()))
+      return;
+    auto New = std::make_unique<Callee>();
+    New->Fn = F;
+    New->Scc = Old->Scc;
+    New->Version = Old->Version + (Old->Line.empty() && !Old->Emitted ? 0 : 1);
+    New->Id = (F->getName() + "#fn").str() + (New->Version ? "." + std::to_string(New->Version) : "");
+    Of[F] = New.get();
+    All.push_back(std::move(New));
+  }
+
+  // Is the body that this call runs known, and the call nothing but a jump there and back? Sets X if so.
+  Reason judge(const CallBase &C, const TargetLibraryInfo &TLI, Callee *&X) const {
+    X = nullptr;
+    const Function *H = C.getCalledFunction();
+    if (!H) {
+      if (isa<Function>(C.getCalledOperand()->stripPointerCasts()))
+        return {"unsupported_call", "called with another type"};
+      return {"indirect_call", "<indirect>"};
+    }
+    std::string Name = H->getName().str();
+    // Weak definitions may be replaced by any other, and of an ODR definition the linker may keep a copy
+    // that was optimized differently. Neither body says what the call does.
+    if (!H->hasExactDefinition() || H->hasFnAttribute(Attribute::NoIPA))
+      return {"external_call", Name};
+    // LLVM gives a call to `memcmp` the meaning of the C library, whatever the module defines under that
+    // name. Then neither reading of it is safe.
+    if (LibFunc LF; TLI.getLibFunc(C, LF))
+      return {"unsupported_call", Name + ": the name of a library function"};
+    bool Plain = !C.hasOperandBundles() && C.getCallingConv() == H->getCallingConv() && C.getFunctionType() == H->getFunctionType() &&
+                 !H->isVarArg() && !H->hasFnAttribute(Attribute::Naked) && !H->hasFnAttribute(Attribute::ReturnsTwice) &&
+                 !H->hasFnAttribute(Attribute::PresplitCoroutine);
+    for (unsigned I = 0; I < C.arg_size(); ++I)
+      for (auto Kind : {Attribute::ByVal, Attribute::ByRef, Attribute::InAlloca, Attribute::Preallocated, Attribute::Nest, Attribute::SwiftError})
+        Plain &= !C.paramHasAttr(I, Kind) && !(I < H->arg_size() && H->hasParamAttribute(I, Kind));
+    if (!Plain)
+      return {"unsupported_call", Name + ": calling convention"};
+    X = of(H);
+    if (Callee *From = of(C.getFunction()); !X || !From || X->Scc == From->Scc) {
+      X = nullptr;
+      return {"recursive_call", Name};
+    }
+    return {};
+  }
+
+  // Can the body stand in place of the call?
+  bool small(Callee &X) {
+    if (X.Small != Callee::Open)
+      return X.Small == Callee::Yes;
+    X.Small = Callee::No;
+    const Function &H = *X.Fn;
+    if (H.getInstructionCount() > MaxInline)
+      return false;
+    const TargetLibraryInfo &TLI = FAM.getResult<TargetLibraryAnalysis>(const_cast<Function &>(H));
+    ReversePostOrderTraversal<const Function *> Rpo(&H);
+    X.Order.assign(Rpo.begin(), Rpo.end());
+    for (const BasicBlock *B : X.Order) {
+      X.Reached.insert(B);
+      if (any_of(successors(B), [&](const BasicBlock *S) { return X.Reached.contains(S); }))
+        return false; // an edge back: some cycle
+    }
+    findCold(H, X.Cold);
+    if (X.Cold.contains(&H.getEntryBlock()))
+      return false;
+    SmallPtrSet<const Callee *, 4> Stacks;
+    for (const BasicBlock *B : X.Order) {
+      if (X.Cold.contains(B)) {
+        X.Panics = true;
+        continue;
+      }
+      for (const Instruction &I : *B) {
+        ++X.Own;
+        if (auto *A = dyn_cast<AllocaInst>(&I)) {
+          if (!A->isStaticAlloca())
+            return false;
+          X.Allocas = true;
+          continue;
+        }
+        if (auto *C = dyn_cast<CallBase>(&I); C && ordinary(*C, TLI)) {
+          Callee *Y;
+          if (judge(*C, TLI, Y).Code)
+            return false;
+          bool Never;
+          if (small(*Y)) {
+            if (Y->Allocas && !Stacks.insert(Y).second)
+              return false; // one stack slot cannot be two
+            X.Weight += Y->Weight;
+            X.Allocas |= Y->Allocas;
+            Never = Y->Panics;
+          } else if (step(*Y)) {
+            Never = Y->CanPanic;
+          } else {
+            return false;
+          }
+          X.Panics |= Never;
+          if (auto *Inv = dyn_cast<InvokeInst>(C); Inv && Never && !X.Cold.contains(Inv->getUnwindDest()))
+            return false;
+          continue;
+        }
+        if (classify(I, TLI).Code)
+          return false;
+      }
+    }
+    X.Weight += X.Own;
+    if (X.Weight > MaxInline)
+      return false;
+    X.Small = Callee::Yes;
+    return true;
+  }
+
+  // Is there a complete contract of the whole function? Makes it if needed. Defined after Extractor.
+  bool step(Callee &X);
+  // Writes the contract of X, and of the functions that one refers to.
+  void emit(Callee &X);
+
+private:
+  FunctionAnalysisManager &FAM;
+  OptimizationLevel Level;
+  std::vector<std::unique_ptr<Callee>> All;
+  DenseMap<const Function *, Callee *> Of;
+  unsigned Depth = 0;
+
+  // Tarjan's strongly connected components of the direct calls, without recursion. They come out callees
+  // first. Linear in functions and calls.
+  void components() {
+    struct Visit {
+      Callee *X;
+      std::vector<Callee *> To;
+      size_t Next = 0;
+    };
+    auto Targets = [&](Callee *X) {
+      std::vector<Callee *> To;
+      for (const BasicBlock &B : *X->Fn)
+        for (const Instruction &I : B)
+          if (auto *C = dyn_cast<CallBase>(&I))
+            if (const Function *H = C->getCalledFunction())
+              if (Callee *Y = Of.lookup(H))
+                To.push_back(Y);
+      return To;
+    };
+    DenseMap<const Callee *, unsigned> Index, Low;
+    DenseSet<const Callee *> Open;
+    std::vector<Callee *> Stack;
+    std::vector<Visit> Work;
+    unsigned Counter = 0;
+    int Sccs = 0;
+    auto Enter = [&](Callee *X) {
+      Index[X] = Low[X] = Counter++;
+      Stack.push_back(X);
+      Open.insert(X);
+      Work.push_back({X, Targets(X)});
+    };
+    for (auto &Root : All) {
+      if (Index.count(Root.get()))
+        continue;
+      Enter(Root.get());
+      while (!Work.empty()) {
+        Visit &V = Work.back();
+        if (V.Next < V.To.size()) {
+          Callee *Y = V.To[V.Next++];
+          if (!Index.count(Y))
+            Enter(Y); // V is not valid any more
+          else if (Open.contains(Y))
+            Low[V.X] = std::min(Low[V.X], Index[Y]);
+          continue;
+        }
+        Callee *X = V.X;
+        Work.pop_back();
+        if (!Work.empty())
+          Low[Work.back().X] = std::min(Low[Work.back().X], Low[X]);
+        if (Low[X] != Index[X])
+          continue;
+        for (Callee *Y = nullptr; Y != X;) {
+          Y = Stack.back();
+          Stack.pop_back();
+          Open.erase(Y);
+          Y->Scc = Sccs;
+          Order.push_back(Y);
+        }
+        ++Sccs;
+      }
+    }
+  }
+};
+
 class Extractor {
 public:
-  Extractor(Function &F, Loop *L, FunctionAnalysisManager &AM, LoopInfo &LI, const ChildMap &Children)
+  Extractor(Function &F, Loop *L, FunctionAnalysisManager &AM, LoopInfo &LI, const ChildMap &Children, CallGraphInfo *Ctx = nullptr)
       : F(F), L(L), AM(AM), LI(LI), Children(Children), DL(F.getDataLayout()),
-        TLI(AM.getResult<TargetLibraryAnalysis>(F)) {}
+        TLI(AM.getResult<TargetLibraryAnalysis>(F)), Ctx(Ctx) {}
 
   Function &F;
-  Loop *L; // null for a function without loops
+  Loop *L; // null for a whole function
   FunctionAnalysisManager &AM;
   LoopInfo &LI;
   const ChildMap &Children;
   const DataLayout &DL;
   const TargetLibraryInfo &TLI;
+  CallGraphInfo *Ctx; // null: every call is one too many
   ScalarEvolution *SE = nullptr;
 
   Graph G;
@@ -889,7 +1210,80 @@ public:
   bool Bounded = false; // some exit has a count without conditions
   std::string ConstMax, BtcText;
   bool UsesInner = false;
-  SmallPtrSet<const BasicBlock *, 8> Cold; // acyclic regions: blocks that can only end in a panic
+  SmallPtrSet<const BasicBlock *, 8> Cold; // blocks that can only end in a panic
+  SmallPtrSet<const BasicBlock *, 8> Reached; // whole functions: blocks that can be reached at all
+
+  // The mode "guarded_fast_path": an edge into one of these blocks is an exit, what follows is not described.
+  SmallPtrSet<const BasicBlock *, 8> Skip;
+  std::vector<std::pair<int, Reason>> Blockers; // why the whole region has no contract
+  // After a run that failed: the blocks with calls that cannot be taken in, if nothing else is wrong.
+  std::vector<const BasicBlock *> Blocked;
+  bool OnlyCalls = false;
+
+  // The inlined function being evaluated. Calls in it may be inlined in turn.
+  struct Frame {
+    const CallBase *Call; // in the function above
+    Callee *X;
+    Frame *Up;
+    DenseSet<const Instruction *> Done; // instructions with a role
+  };
+  Frame *Cur = nullptr;
+  DenseMap<const Value *, const Value *> Actual; // argument of an inlined function -> value passed for it
+  int After = -1; // the guard behind a call that may not come back
+  unsigned Budget = MaxInlineTotal;
+  SmallPtrSet<const Callee *, 4> Stacks; // inlined functions with stack slots
+  struct InlinedCall {
+    int Inst;
+    const Callee *X;
+    unsigned Depth;
+  };
+  std::vector<InlinedCall> InlinedCalls;
+
+  // The instruction of F that stands for I: I itself, or the call that led to it.
+  const Instruction *site(const Instruction *I) const {
+    for (const Frame *Fr = Cur; Fr; Fr = Fr->Up)
+      I = Fr->Call;
+    return I;
+  }
+  const SmallPtrSetImpl<const BasicBlock *> &cold() const { return Cur ? Cur->X->Cold : Cold; }
+  bool reached(const BasicBlock *B) const { return Cur ? Cur->X->Reached.contains(B) : L || Reached.contains(B); }
+  const TargetLibraryInfo &tli() const {
+    return Cur ? AM.getResult<TargetLibraryAnalysis>(const_cast<Function &>(*Cur->X->Fn)) : TLI;
+  }
+  // Defined in an inlined function?
+  bool foreign(const Value *V) const {
+    if (auto *I = dyn_cast<Instruction>(V))
+      return I->getFunction() != &F;
+    if (auto *A = dyn_cast<Argument>(V))
+      return A->getParent() != &F;
+    return false;
+  }
+  // Through arguments of inlined functions back to what was passed.
+  const Value *outward(const Value *V) const {
+    for (auto It = Actual.find(V); It != Actual.end(); It = Actual.find(V))
+      V = It->second;
+    return V;
+  }
+  const Value *under(const Value *Ptr) const {
+    for (;;) {
+      const Value *Obj = getUnderlyingObject(Ptr, 0);
+      Ptr = outward(Obj);
+      if (Ptr == Obj)
+        return Obj;
+    }
+  }
+  // The object Ptr points into, if that is one value of F for the whole region (or a stack slot of an
+  // inlined function, which runs once then). Null if not.
+  const Value *stable(const Value *Ptr) const {
+    const Value *Obj = under(Ptr);
+    if (foreign(Obj))
+      return isa<AllocaInst>(Obj) ? Obj : nullptr;
+    if (!varies(Obj))
+      return Obj;
+    SmallVector<const Value *, 4> All;
+    getUnderlyingObjects(Obj, All, nullptr, 0);
+    return All.size() == 1 && !varies(All[0]) ? All[0] : nullptr;
+  }
 
   // Does the value change while the region runs?
   bool varies(const Value *V) const {
@@ -901,12 +1295,16 @@ public:
     auto *I = dyn_cast<Instruction>(V);
     return I && (!L || L->contains(I));
   }
-  bool leaves(const BasicBlock *To) const { return L ? !L->contains(To) : Cold.count(To) != 0; }
+  bool leaves(const BasicBlock *To) const {
+    if (Cur)
+      return Cur->X->Cold.contains(To);
+    return (L ? !L->contains(To) : Cold.contains(To)) || Skip.contains(To);
+  }
 
   // -- bookkeeping --------------------------------------------------------------------------
 
   void reject(const char *Code, const Twine &Detail, const Instruction *I = nullptr) {
-    auto It = I ? InstId.find(I) : InstId.end();
+    auto It = I ? InstId.find(site(I)) : InstId.end();
     Unaccounted.push_back({It == InstId.end() ? -1 : It->second, {Code, Detail.str()}});
   }
   bool fail(Env &E, const char *Code, const Twine &Detail, const Instruction *I = nullptr) {
@@ -916,10 +1314,14 @@ public:
   }
   // Nothing happens here. In an inlined loop another copy of the instruction may have acted.
   void unreached(const Instruction *I) {
+    if (Cur)
+      Cur->Done.insert(I);
     if (auto It = InstId.find(I); It != InstId.end() && !Role[size_t(It->second)])
       account(I, "hint");
   }
   void account(const Instruction *I, const char *R, ArrayRef<int> N = {}) {
+    if (Cur)
+      Cur->Done.insert(I);
     auto It = InstId.find(I);
     if (It == InstId.end())
       return;
@@ -1218,8 +1620,8 @@ public:
       return true;
     }
     if (E.Loop) {
-      if (inside(V))
-        return fail(E, "use_before_definition", "", cast<Instruction>(V));
+      if (inside(V) || foreign(V))
+        return fail(E, "use_before_definition", "", dyn_cast<Instruction>(V));
       if (!isa<Argument>(V) && !isa<Instruction>(V))
         return fail(E, "unsupported_op", "operand kind");
       if (L)
@@ -1320,6 +1722,10 @@ public:
   bool offsetFrom(const Value *Ptr, const Value *Obj, Env &E, int &Off) {
     Off = G.cst(64, 0);
     for (unsigned Steps = 0; Ptr != Obj; ++Steps) {
+      if (const Value *Up = outward(Ptr); Up != Ptr) {
+        Ptr = Up;
+        continue;
+      }
       auto *GEP = dyn_cast<GEPOperator>(Ptr);
       int O;
       if (!GEP || Steps > 16 || !GEP->getType()->isPointerTy() || !gepOffset(*GEP, E, O))
@@ -1337,18 +1743,17 @@ public:
     S.PtrOffset = Off;
     S.Bytes = Bytes;
     S.Addr = Off ? G.mk("gep", 64, {Addr, G.cst(64, Off)}) : Addr;
-    const Value *Obj = getUnderlyingObject(Ptr, 0);
-    if (varies(Obj)) {
-      SmallVector<const Value *, 4> All;
-      getUnderlyingObjects(Obj, All, nullptr, 0);
-      if (All.size() == 1 && !varies(All[0]))
-        S.Object = All[0];
-    } else {
-      S.Object = Obj;
+    const Value *Obj = under(Ptr);
+    S.Object = stable(Ptr);
+    if (S.Object == Obj) {
       if (!offsetFrom(Ptr, Obj, Body, S.ObjectOffset))
         S.ObjectOffset = -1;
       else if (Off)
         S.ObjectOffset = G.mk("add", 64, {S.ObjectOffset, G.cst(64, Off)});
+    }
+    if (Cur) { // pointers of another function mean nothing outside it
+      S.Ptr = S.Object;
+      S.PtrOffset = 0;
     }
     if (auto *GV = dyn_cast_or_null<GlobalValue>(S.Object))
       S.Global = global(GV);
@@ -1357,14 +1762,14 @@ public:
     Effect X;
     X.Op = Op;
     X.I = &I;
-    X.Inst = InstId.lookup(&I);
-    X.Block = BlockId.lookup(I.getParent());
+    X.Inst = InstId.lookup(site(&I));
+    X.Block = BlockId.lookup(site(&I)->getParent());
     X.Ord = Ord++;
     X.Guard = Guard;
     AAMDNodes Tags = I.getAAMetadata();
     X.ScopedNoAlias = Tags.Scope || Tags.NoAlias;
     X.Nontemporal = I.hasMetadata(LLVMContext::MD_nontemporal);
-    X.InnerCopy = LI.getLoopFor(I.getParent()) != L;
+    X.InnerCopy = Cur || LI.getLoopFor(I.getParent()) != L; // not an instruction of each turn of L
     return X;
   }
   // One ordinary access of up to 32 bytes at Ptr + Off. Val < 0 for a load; returns the value.
@@ -1608,14 +2013,14 @@ public:
   }
 
   bool evalCall(const CallInst &C, Env &E, int Guard) {
-    Reason R = classifyCall(C, TLI);
+    Reason R = classifyCall(C, tli());
     if (R.Code)
       return fail(E, R.Code, R.Detail, &C);
     Intrinsic::ID ID = C.getIntrinsicID();
     if (auto *M = dyn_cast<MemIntrinsic>(&C))
       return E.Loop && evalBulk(*M, Guard);
     if (ID == Intrinsic::not_intrinsic) {
-      std::optional<LibFunc> LF = memoryLibcall(C, TLI);
+      std::optional<LibFunc> LF = memoryLibcall(C, tli());
       return E.Loop && LF && evalLibcall(C, *LF, Guard);
     }
     SmallVector<Nodes, 3> A;
@@ -1801,7 +2206,9 @@ public:
   bool evalInst(const Instruction &I, Env &E, int Guard) {
     if (G.full())
       return fail(E, "too_large", "term graph", &I);
-    if (Reason R = classify(I, TLI); R.Code)
+    if (auto *C = dyn_cast<CallBase>(&I); C && E.Loop && Ctx && ordinary(*C, tli()))
+      return callOut(*C, Guard);
+    if (Reason R = classify(I, tli()); R.Code)
       return fail(E, R.Code, R.Detail, &I);
     if (isa<LoadInst>(I) || isa<StoreInst>(I))
       return evalMemory(I, E, Guard);
@@ -1967,6 +2374,175 @@ public:
     }
   }
 
+  // -- calls to functions of the same module --------------------------------------------------
+
+  // How a call is taken in: the body in place of it, one step, or for some reason not at all.
+  Reason plan(const CallBase &C, Callee *&X, bool &Inline) {
+    if (Reason R = Ctx->judge(C, tli(), X); R.Code)
+      return R;
+    bool Once = !L && !LI.getLoopFor(site(&C)->getParent());
+    Inline = Ctx->small(*X) && X->Own <= Budget && (!X->Allocas || (Once && !Stacks.contains(X)));
+    if (!Inline && !Ctx->step(*X))
+      return {"incomplete_callee", (X->Fn->getName() + ": " + X->Why).str()};
+    if (auto *Inv = dyn_cast<InvokeInst>(&C); Inv && (Inline ? X->Panics : X->CanPanic) && !cold().contains(Inv->getUnwindDest()))
+      return {"unsupported_call", ("invoke with a handler " + X->Fn->getName()).str()};
+    return {};
+  }
+  bool callOut(const CallBase &C, int Guard) {
+    Callee *X;
+    bool Inline;
+    if (Reason R = plan(C, X, Inline); R.Code) {
+      reject(R.Code, R.Detail, &C);
+      return false;
+    }
+    UsesInner = true; // one instruction, many terms; and a guard that changes within a block
+    return Inline ? inlineCall(C, *X, Guard) : stepCall(C, *X, Guard);
+  }
+  // The guard of what follows the instruction just evaluated.
+  int past(int Guard) {
+    int R = After < 0 ? Guard : After;
+    After = -1;
+    return R;
+  }
+  bool actsOnUnwind(const CallBase &C) {
+    auto *Inv = dyn_cast<InvokeInst>(&C);
+    return Inv && panic(Inv->getUnwindDest()).Effects;
+  }
+  // A panic in a called function. It leaves F as well, through whatever cleans up on the way.
+  void thrown(const CallBase &C, int Cond, std::string Callee, bool Acts) {
+    ExitEdge X{C.getParent(), nullptr, Cond, Ord++, {}};
+    X.Callee = std::move(Callee);
+    X.Acts = Acts || actsOnUnwind(C);
+    for (const Frame *Fr = Cur; Fr; Fr = Fr->Up)
+      X.Acts |= actsOnUnwind(*Fr->Call);
+    const Instruction *At = site(&C);
+    X.Thrown = cast<CallBase>(At);
+    X.From = At->getParent();
+    Exits.push_back(std::move(X));
+  }
+
+  struct Returned {
+    int Guard;
+    Nodes Values;
+  };
+
+  // The body in place of the call. Exactly one return is reached, unless the function panics: every edge
+  // into a panic path is an exit of this region, and what follows the call runs only if none was taken.
+  bool inlineCall(const CallBase &C, Callee &X, int Guard) {
+    const Function &H = *X.Fn;
+    std::vector<Nodes> Args;
+    for (const Argument &P : H.args()) {
+      Args.emplace_back();
+      if (!P.use_empty() && !operand(C.getArgOperand(P.getArgNo()), Body, Args.back()))
+        return false;
+    }
+    for (const Argument &P : H.args()) {
+      Actual[&P] = C.getArgOperand(P.getArgNo());
+      if (P.use_empty())
+        Body.Map.erase(&P);
+      else
+        Body.Map[&P] = Args[P.getArgNo()];
+    }
+    unsigned Depth = 1;
+    for (const Frame *Fr = Cur; Fr; Fr = Fr->Up)
+      ++Depth;
+    InlinedCalls.push_back({InstId.lookup(site(&C)), &X, Depth});
+    Budget -= std::min(Budget, X.Own);
+    if (X.Allocas)
+      Stacks.insert(&X);
+    size_t Before = Exits.size();
+    std::vector<Returned> Ends;
+    Frame Fr{&C, &X, Cur, {}};
+    Cur = &Fr;
+    bool Ok = evalBody(X.Order, Guard, Ends);
+    if (Ok)
+      for (const BasicBlock *B : X.Order)
+        for (const Instruction &I : *B)
+          if (!X.Cold.contains(B) && !Fr.Done.contains(&I)) {
+            reject("unhandled_instruction", I.getOpcodeName(), &I);
+            Ok = false;
+          }
+    Cur = Fr.Up;
+    if (!Ok)
+      return false;
+    Nodes Out;
+    SmallVector<unsigned, 2> W;
+    if (!C.getType()->isVoidTy() && !widths(C.getType(), W))
+      return fail(Body, typeReason(C.getType()), "result of a call", &C);
+    SmallVector<int, 4> Back;
+    for (const Returned &E : reverse(Ends)) {
+      Back.push_back(E.Guard);
+      for (size_t J = 0; J < E.Values.size(); ++J)
+        if (Out.size() <= J)
+          Out.push_back(E.Values[J]);
+        else
+          Out[J] = G.ite(E.Guard, E.Values[J], Out[J]);
+    }
+    for (size_t J = Out.size(); J < W.size(); ++J)
+      Out.push_back(G.cst(W[J], 0)); // it always panics, or is not called at all
+    if (Exits.size() != Before)
+      After = G.lor(Back);
+    define(C, "inlined_call", Out);
+    return true;
+  }
+  void define(const CallBase &C, const char *R, const Nodes &Out) {
+    account(&C, R, Out);
+    if (Out.empty())
+      return;
+    if (C.getType()->isPointerTy())
+      Pointers.insert(Out[0]);
+    Body.Map[&C] = Out;
+  }
+
+  // The call as one step: whatever the contract of the function says happens. Here its results are
+  // unknown, memory it may write is unknown afterwards, and it may panic if the function can.
+  bool stepCall(const CallBase &C, Callee &X, int Guard) {
+    const Function &H = *X.Fn;
+    LoopCall Call;
+    Call.Fn = &X;
+    for (const Argument &P : H.args()) {
+      const Value *V = C.getArgOperand(P.getArgNo());
+      Nodes N;
+      if (!operand(V, Body, N))
+        return false;
+      Call.Args.append(N);
+      Call.ArgObjects.push_back(V->getType()->isPointerTy() ? stable(V) : nullptr);
+    }
+    bool Dead = G.isFalse(Guard);
+    Nodes Out;
+    for (unsigned W : X.Returns)
+      Out.push_back(Dead ? G.cst(W, 0) : G.leaf("call_out", W, CallLeaves++, false));
+    define(C, Dead ? "hint" : "call", Out);
+    if (Dead)
+      return true;
+    Effect E = effect(C, "fn_call", Guard);
+    E.InnerCopy = true;
+    E.Kind = "child";
+    E.Call = int(Calls.size());
+    for (const ChildInfo::Access &A : X.Memory) {
+      const Value *Obj = A.Ptr;
+      if (auto *P = dyn_cast_or_null<Argument>(Obj))
+        Obj = Call.ArgObjects[P->getArgNo()];
+      if (A.Reads && !is_contained(Call.Reads, Obj))
+        Call.Reads.push_back(Obj);
+      if (A.Writes && !is_contained(Call.Writes, Obj))
+        Call.Writes.push_back(Obj);
+    }
+    E.Store = !Call.Writes.empty();
+    Effects.push_back(std::move(E));
+    Call.Returns = Out;
+    Call.Conds = {Guard};
+    if (X.CanPanic) {
+      int Sel = G.leaf("call_exit", 1, CallLeaves++, false); // comes back
+      Call.Selectors = {Sel};
+      Call.Conds = {G.land(Guard, Sel), G.land(Guard, G.lnot(Sel))};
+      thrown(C, Call.Conds[1], X.PanicCallee, X.PanicActs);
+      After = Call.Conds[0];
+    }
+    Calls.push_back(std::move(Call));
+    return true;
+  }
+
   // -- control flow -------------------------------------------------------------------------
 
   int Ord = 0;
@@ -2011,6 +2587,13 @@ public:
         None = G.land(None, G.lnot(Eq));
       }
       Out[S->getDefaultDest()].push_back(None);
+    } else if (auto *Inv = dyn_cast<InvokeInst>(T); Inv && E.Loop && Ctx) {
+      // Where it lands after a panic is a cleanup that ends in another one (see plan), so that way out is
+      // the panic itself.
+      if (!evalInst(*Inv, E, Guard))
+        return false;
+      Out[Inv->getNormalDest()].push_back(past(Guard));
+      Out[Inv->getUnwindDest()].push_back(G.fls());
     } else {
       return fail(E, "unsupported_terminator", T->getOpcodeName(), T);
     }
@@ -2020,11 +2603,21 @@ public:
       Edges[{B, To}] = C;
       if (E.Loop && leaves(To)) {
         Leaves = true;
-        if (!G.isFalse(C))
+        if (G.isFalse(C))
+          continue;
+        if (Cur) {
+          Panic P = panic(To);
+          const Frame *Here = Cur;
+          Cur = Cur->Up; // the call that led here is what does not come back
+          thrown(*Here->Call, C, P.Callee, P.Effects);
+          Cur = const_cast<Frame *>(Here);
+        } else {
           Exits.push_back({B, To, C, Ord++, {}});
+        }
       }
     }
-    account(T, Leaves ? "exit" : "branch");
+    if (!isa<InvokeInst>(T))
+      account(T, Leaves ? "exit" : "branch");
     return true;
   }
 
@@ -2046,10 +2639,67 @@ public:
   }
 
   bool evalBlock(const BasicBlock *B, int Guard) {
-    for (const Instruction &I : *B)
-      if (!isa<PHINode>(I) && !I.isTerminator() && !evalInst(I, Body, Guard))
+    for (const Instruction &I : *B) {
+      if (isa<PHINode>(I) || I.isTerminator())
+        continue;
+      if (!evalInst(I, Body, Guard))
         return false;
+      Guard = past(Guard);
+    }
     return terminator(B, Guard, Body, EdgeCond);
+  }
+
+  // A whole function, F itself or an inlined one, entered under Entry. Panic paths are not followed: each
+  // edge into one is an exit. Loops of F are steps, an inlined function has none. The returns of F are
+  // exits, those of an inlined function go to Ends.
+  bool evalBody(ArrayRef<const BasicBlock *> Order, int Entry, std::vector<Returned> &Ends) {
+    for (const BasicBlock *B : Order) {
+      if (cold().contains(B) || Skip.contains(B))
+        continue;
+      if (Loop *Y = Cur ? nullptr : LI.getLoopFor(B)) {
+        if (Y->getHeader() == B && !Y->getParentLoop() && !innerLoop(Y))
+          return false;
+        continue;
+      }
+      int Guard = Entry;
+      if (!B->isEntryBlock()) {
+        SmallVector<std::pair<const BasicBlock *, int>, 4> In;
+        if (!incoming(B, nullptr, nullptr, In, Guard) || !setPhis(B, In, "merge"))
+          return false;
+      }
+      for (const Instruction &I : *B) {
+        if (isa<PHINode>(I) || I.isTerminator())
+          continue;
+        if (isa<AllocaInst>(I)) {
+          int N = G.leaf("opaque", 64, int(Opaque.size()), true);
+          Opaque.push_back({"alloca", &I});
+          Pointers.insert(N);
+          Body.Map[&I] = {N};
+          account(&I, "alloca", {N});
+          continue;
+        }
+        if (!evalInst(I, Body, Guard))
+          return false;
+        Guard = past(Guard);
+      }
+      auto *R = dyn_cast<ReturnInst>(B->getTerminator());
+      if (!R) {
+        if (!terminator(B, Guard, Body, EdgeCond))
+          return false;
+        continue;
+      }
+      Nodes V;
+      if (R->getReturnValue() && !operand(R->getReturnValue(), Body, V))
+        return false;
+      account(R, "return", V);
+      if (G.isFalse(Guard))
+        continue;
+      if (Cur)
+        Ends.push_back({Guard, V});
+      else
+        Exits.push_back({B, nullptr, Guard, Ord++, V});
+    }
+    return true;
   }
 
   bool incoming(const BasicBlock *B, const Loop *Within, const Loop *NotWithin,
@@ -2057,7 +2707,8 @@ public:
     SmallPtrSet<const BasicBlock *, 4> Seen;
     SmallVector<int, 4> Conds;
     for (const BasicBlock *P : predecessors(B)) {
-      if (!Within->contains(P) || (NotWithin && NotWithin->contains(P)) || !Seen.insert(P).second)
+      if ((Within ? !Within->contains(P) : !reached(P)) || (NotWithin && NotWithin->contains(P)) || Skip.contains(P) ||
+          !Seen.insert(P).second)
         continue;
       auto It = EdgeCond.find({P, B});
       if (It == EdgeCond.end()) {
@@ -2095,6 +2746,8 @@ public:
 
   bool evalIteration(Loop *X, int HeaderGuard) {
     for (BasicBlock *B : rpo(X)) {
+      if (Skip.contains(B))
+        continue;
       Loop *In = LI.getLoopFor(B);
       if (In != X) {
         while (In->getParentLoop() != X)
@@ -2117,7 +2770,8 @@ public:
 
   // Everything evaluating a block can change, so that an attempt can be taken back.
   struct Checkpoint {
-    size_t Graph, Effects, Exits, Assumes, Uses, Calls, Inlined, LiveIns, Unaccounted;
+    size_t Graph, Effects, Exits, Assumes, Uses, Calls, Inlined, LiveIns, Unaccounted, InlinedCalls;
+    unsigned Budget;
     int Ord, CallLeaves;
     DenseMap<const Value *, Nodes> Map;
     DenseMap<Edge, int> EdgeCond;
@@ -2126,7 +2780,7 @@ public:
   };
   Checkpoint save() {
     return {G.N.size(),     Effects.size(), Exits.size(), Assumes.size(), Uses.size(), Calls.size(), Inlined.size(),
-            LiveIns.size(), Unaccounted.size(), Ord, CallLeaves, Body.Map, EdgeCond, Role, RoleNodes};
+            LiveIns.size(), Unaccounted.size(), InlinedCalls.size(), Budget, Ord, CallLeaves, Body.Map, EdgeCond, Role, RoleNodes};
   }
   void restore(Checkpoint &&C) {
     int Mark = int(C.Graph);
@@ -2139,6 +2793,9 @@ public:
     Inlined.resize(C.Inlined);
     LiveIns.erase(LiveIns.begin() + long(C.LiveIns), LiveIns.end());
     Unaccounted.resize(C.Unaccounted);
+    InlinedCalls.resize(C.InlinedCalls);
+    Budget = C.Budget;
+    After = -1;
     Ord = C.Ord;
     CallLeaves = C.CallLeaves;
     Body.Map = std::move(C.Map);
@@ -2218,12 +2875,7 @@ public:
       E.Kind = "child";
       E.Call = int(Calls.size());
       for (const ChildInfo::Access &A : Info.Memory) {
-        const Value *Obj = getUnderlyingObject(A.Ptr, 0);
-        if (varies(Obj)) {
-          SmallVector<const Value *, 4> All;
-          getUnderlyingObjects(Obj, All, nullptr, 0);
-          Obj = All.size() == 1 && !varies(All[0]) ? All[0] : nullptr;
-        }
+        const Value *Obj = A.Ptr ? stable(A.Ptr) : nullptr;
         if (A.Reads && !is_contained(Call.Reads, Obj))
           Call.Reads.push_back(Obj);
         if (A.Writes && !is_contained(Call.Writes, Obj))
@@ -2239,6 +2891,7 @@ public:
       EdgeCond[{Ed.first, Ed.second}] = G.fls();
     int Rest = Guard;
     for (size_t K = 0; K < Info.Exits.size(); ++K) {
+      ExitEdge X = Info.Exits[K];
       int Taken = Rest;
       if (K + 1 < Info.Exits.size() && !Dead) {
         int Sel = G.leaf("call_exit", 1, CallLeaves++, false);
@@ -2247,9 +2900,13 @@ public:
         Rest = G.land(Rest, G.lnot(Sel));
       }
       Call.Conds.push_back(Taken);
-      EdgeCond[Info.Exits[K]] = Taken;
-      if (!L->contains(Info.Exits[K].second) && !Dead)
-        Exits.push_back({Info.Exits[K].first, Info.Exits[K].second, Taken, Ord++, {}});
+      if (!X.Thrown)
+        EdgeCond[{X.From, X.To}] = Taken;
+      if ((X.Thrown || leaves(X.To)) && !Dead) {
+        X.Cond = Taken;
+        X.Ord = Ord++;
+        Exits.push_back(std::move(X));
+      }
     }
     for (auto &[I, Theirs] : Info.Outs) {
       Nodes N;
@@ -2861,6 +3518,25 @@ public:
     return true;
   }
 
+  // Can N be the sum of Base and Offset as far as this contract tells? What a nested loop or a called function
+  // hands back is unknown here, even where LLVM knows how two such values belong together.
+  bool follows(int N, int Base, int Offset) const {
+    auto Given = [&](SmallVector<int, 16> Work) {
+      DenseSet<int> Seen, Leaves;
+      while (!Work.empty()) {
+        int X = Work.pop_back_val();
+        if (!Seen.insert(X).second)
+          continue;
+        if (StringRef(G[X].Op) == "call_out")
+          Leaves.insert(X);
+        Work.append(G[X].A.begin(), G[X].A.end());
+      }
+      return Leaves;
+    };
+    DenseSet<int> Known = Given({Base, Offset});
+    return all_of(Given({N}), [&](int X) { return Known.contains(X); });
+  }
+
   void footprint(Stream &S, bool Load, bool InnerCopy, int Guard) {
     // A load from a table whose contents are fixed: the whole table bounds it.
     if (Load && S.Bytes && S.Global >= 0 && Globals[size_t(S.Global)].Immutable && S.ObjectOffset >= 0) {
@@ -2931,7 +3607,7 @@ public:
     if (linear(S.Addr, X, -1, false, /*Any=*/true) && (bounded(S, X, Guard) || cursor(S, X)))
       return;
     Nodes Obj;
-    if (S.Object && S.ObjectOffset >= 0 && operand(S.Object, Body, Obj) && Obj.size() == 1) {
+    if (S.Object && S.ObjectOffset >= 0 && operand(S.Object, Body, Obj) && Obj.size() == 1 && follows(S.Addr, Obj[0], S.ObjectOffset)) {
       S.Kind = "in_object";
       S.Source = "provenance";
       S.Base = Obj[0];
@@ -3132,8 +3808,11 @@ public:
         Dep D{A, B, "may_alias", EA, EB, Scoped[A] || Scoped[B]};
         if (A && A == B)
           D.Relation = "same_object";
-        else if (A && B &&
-                 AA.alias(MemoryLocation::getBeforeOrAfter(A), MemoryLocation::getBeforeOrAfter(B)) == AliasResult::NoAlias)
+        else if (A && B && (foreign(A) || foreign(B))) { // a stack slot newer than all that came from outside
+          if (isa<Argument, GlobalVariable, AllocaInst>(A) && isa<Argument, GlobalVariable, AllocaInst>(B))
+            D.Relation = "no_alias";
+        } else if (A && B &&
+                   AA.alias(MemoryLocation::getBeforeOrAfter(A), MemoryLocation::getBeforeOrAfter(B)) == AliasResult::NoAlias)
           D.Relation = "no_alias";
         Deps.push_back(std::move(D));
       }
@@ -3288,20 +3967,6 @@ public:
 
   // -- the region ---------------------------------------------------------------------------
 
-  // Blocks from which the function cannot return: every path ends in a panic, an abort or an unwind.
-  void findCold() {
-    for (bool Changed = true; Changed;) {
-      Changed = false;
-      for (const BasicBlock *B : post_order(&F)) {
-        const Instruction *T = B->getTerminator();
-        if (!Cold.contains(B) && (isa<UnreachableInst, ResumeInst>(T) ||
-                                  (!succ_empty(B) && all_of(successors(B), [&](const BasicBlock *S) { return Cold.contains(S); })))) {
-          Cold.insert(B);
-          Changed = true;
-        }
-      }
-    }
-  }
   struct Panic {
     std::string Callee;
     bool Effects = false; // may do something visible before it gets there
@@ -3342,8 +4007,10 @@ public:
     unsigned B = 0;
     for (const BasicBlock &BB : F)
       BlockId[&BB] = int(B++);
-    findCold();
-    auto Own = [&](const BasicBlock *BB) { return !L || LI.getLoopFor(BB) == L; };
+    findCold(F, Cold);
+    if (!Skip.empty())
+      spread();
+    auto Own = [&](const BasicBlock *BB) { return LI.getLoopFor(BB) == L; };
     unsigned Mine = 0;
     auto Collect = [&](const BasicBlock *BB) {
       for (const Instruction &I : *BB) {
@@ -3367,13 +4034,24 @@ public:
     // Instructions of nested loops are judged when that loop is unrolled or called.
     for (const Instruction *I : Insts) {
       const BasicBlock *BB = I->getParent();
-      if (!Own(BB) || (!L && (Cold.contains(BB) || (isa<AllocaInst>(I) && cast<AllocaInst>(I)->isStaticAlloca()))))
+      if (!Own(BB) || Skip.contains(BB) || (!L && (Cold.contains(BB) || (isa<AllocaInst>(I) && cast<AllocaInst>(I)->isStaticAlloca()))))
         continue;
+      if (auto *C = dyn_cast<CallBase>(I); C && Ctx && ordinary(*C, TLI)) {
+        Callee *X;
+        bool Inline;
+        if (Reason R = plan(*C, X, Inline); R.Code) {
+          reject(R.Code, R.Detail, I);
+          Blocked.push_back(BB);
+        }
+        continue;
+      }
       if (Reason R = classify(*I, TLI); R.Code)
         reject(R.Code, R.Detail, I);
     }
-    if (!Unaccounted.empty())
+    if (!Unaccounted.empty()) {
+      OnlyCalls = Blocked.size() == Unaccounted.size() && !is_contained(Blocked, L ? L->getHeader() : &F.getEntryBlock());
       return false;
+    }
     if (!(L ? runLoop() : runAcyclic()))
       return false;
     for (Effect &E : Effects) {
@@ -3411,12 +4089,50 @@ public:
     return Unaccounted.empty();
   }
 
+  // Blocks that only skipped ones lead to are skipped too.
+  void spread() {
+    SmallVector<const BasicBlock *, 32> Order;
+    if (L) {
+      Order.append(rpo(L).begin(), rpo(L).end());
+    } else {
+      ReversePostOrderTraversal<const Function *> Rpo(&F);
+      Order.append(Rpo.begin(), Rpo.end());
+    }
+    SmallPtrSet<const BasicBlock *, 32> Before;
+    for (const BasicBlock *B : Order) {
+      bool Any = false, All = true;
+      for (const BasicBlock *P : predecessors(B))
+        if (Before.contains(P)) { // an edge back says nothing about how B is reached first
+          Any = true;
+          All &= Skip.contains(P);
+        }
+      if (Any && All)
+        Skip.insert(B);
+      Before.insert(B);
+    }
+    UsesInner = true;
+    for (const BasicBlock *B : Order)
+      if (Skip.contains(B))
+        Skipped.push_back(B);
+  }
+  std::vector<const BasicBlock *> Skipped;
+  // The fast path must come to an end of its own, and there must be a way off it.
+  bool fallback() {
+    for (const BasicBlock *B : Skipped)
+      for (const Instruction &I : *B)
+        account(&I, "fallback_path");
+    if (Skip.empty() || any_of(Exits, [&](const ExitEdge &X) { return X.To && Skip.contains(X.To); }))
+      return true;
+    reject("no_fallback", "");
+    return false;
+  }
+
   bool runLoop() {
     if (L->hasNoExitBlocks()) {
       reject("no_exit", "");
       return false;
     }
-    UsesInner = !L->isInnermost();
+    UsesInner |= !L->isInnermost();
     SE = &AM.getResult<ScalarEvolutionAnalysis>(F);
     const BasicBlock *H = L->getHeader();
     const BasicBlock *Entry = L->getLoopPredecessor();
@@ -3453,10 +4169,22 @@ public:
     SmallVector<std::pair<const BasicBlock *, int>, 4> Back;
     SmallVector<int, 4> Conds;
     for (BasicBlock *X : Latches) {
+      if (Skip.contains(X))
+        continue;
       Back.push_back({X, EdgeCond.lookup({X, H})});
       Conds.push_back(Back.back().second);
     }
+    if (!fallback())
+      return false;
+    if (Back.empty()) {
+      reject("no_fast_path", "");
+      return false;
+    }
     Backedge = G.lor(Conds);
+    if (!Skip.empty() && G.isFalse(Backedge)) {
+      reject("no_fast_path", "");
+      return false;
+    }
     for (size_t I = 0; I < Phis.size();) {
       const PHINode *P = Phis[I].P;
       Nodes N;
@@ -3472,65 +4200,28 @@ public:
     return true;
   }
 
-  // The whole of a function without loops, as one step from the arguments to what it returns, writes
-  // and may panic with. Panic paths are not followed: each edge into one is an exit.
+  // A whole function as one step from the arguments to what it returns, writes and may panic with. Loops
+  // in it are steps of their own.
   bool runAcyclic() {
     if (Cold.contains(&F.getEntryBlock())) {
       reject("noreturn_function", "");
       return false;
     }
+    if (!LI.empty())
+      SE = &AM.getResult<ScalarEvolutionAnalysis>(F);
     ReversePostOrderTraversal<const Function *> Order(&F);
-    SmallPtrSet<const BasicBlock *, 16> Reached(Order.begin(), Order.end());
+    Reached.insert(Order.begin(), Order.end());
     for (const BasicBlock &B : F)
       if (Cold.contains(&B) || !Reached.contains(&B))
         for (const Instruction &I : B)
           account(&I, "panic_path");
-    for (const BasicBlock *B : Order) {
-      if (Cold.contains(B))
-        continue;
-      int Guard = G.tru();
-      if (!B->isEntryBlock()) {
-        SmallVector<std::pair<const BasicBlock *, int>, 4> In;
-        SmallVector<int, 4> Conds;
-        SmallPtrSet<const BasicBlock *, 4> Seen;
-        for (const BasicBlock *P : predecessors(B)) {
-          if (!Reached.contains(P) || !Seen.insert(P).second)
-            continue;
-          auto It = EdgeCond.find({P, B});
-          if (It == EdgeCond.end()) { // a cycle that is no natural loop
-            reject("irreducible_cfg", "");
-            return false;
-          }
-          In.push_back({P, It->second});
-          Conds.push_back(It->second);
-        }
-        Guard = G.lor(Conds);
-        if (!setPhis(B, In, "merge"))
-          return false;
-      }
-      for (const Instruction &I : *B) {
-        if (isa<PHINode>(I) || I.isTerminator())
-          continue;
-        if (isa<AllocaInst>(I)) {
-          int N = G.leaf("opaque", 64, int(Opaque.size()), true);
-          Opaque.push_back({"alloca", &I});
-          Pointers.insert(N);
-          Body.Map[&I] = {N};
-          account(&I, "alloca", {N});
-        } else if (!evalInst(I, Body, Guard)) {
-          return false;
-        }
-      }
-      if (auto *R = dyn_cast<ReturnInst>(B->getTerminator())) {
-        Nodes V;
-        if (R->getReturnValue() && !operand(R->getReturnValue(), Body, V))
-          return false;
-        account(R, "return", V);
-        if (!G.isFalse(Guard))
-          Exits.push_back({B, nullptr, Guard, Ord++, V});
-      } else if (!terminator(B, Guard, Body, EdgeCond)) {
-        return false;
-      }
+    std::vector<const BasicBlock *> Blocks(Order.begin(), Order.end());
+    std::vector<Returned> None;
+    if (!evalBody(Blocks, G.tru(), None) || !fallback())
+      return false;
+    if (Ctx && none_of(Exits, [](const ExitEdge &X) { return !X.To && !X.Thrown; })) {
+      reject("noreturn_function", "");
+      return false;
     }
     termFacts(Uses);
     return true;
@@ -3702,7 +4393,7 @@ public:
       int Leave = G.lnot(X);
       const ExitEdge *E = nullptr;
       for (const ExitEdge &Y : Exits)
-        if (is_contained(conjuncts({Y.Cond}), Leave) && LI.getLoopFor(Y.From) == L)
+        if (!Y.Thrown && is_contained(conjuncts({Y.Cond}), Leave) && LI.getLoopFor(Y.From) == L)
           E = &Y;
       if (E)
         Found.push_back({E->From, N, Exact || exactInScev(E->From), "term", Requires});
@@ -3718,8 +4409,8 @@ public:
     SmallVector<BasicBlock *, 4> Exiting;
     L->getExitingBlocks(Exiting);
     for (BasicBlock *B : Exiting) {
-      if (LI.getLoopFor(B) != L || Done.contains(B))
-        continue; // the exit of a loop inside this one
+      if (LI.getLoopFor(B) != L || Done.contains(B) || Skip.contains(B))
+        continue; // the exit of a loop inside this one, or no part of the fast path
       for (auto Kind : {ScalarEvolution::Exact, ScalarEvolution::SymbolicMaximum}) {
         const SCEV *S = SE->getExitCount(L, B, Kind);
         if (isa<SCEVCouldNotCompute>(S) || !SE->isAvailableAtLoopEntry(S, L))
@@ -3765,14 +4456,19 @@ public:
   bool liveOuts() {
     if (!L)
       return true;
-    for (size_t I = 0; I < Exits.size(); ++I)
+    for (size_t I = 0; I < Exits.size(); ++I) {
+      if (Exits[I].Thrown)
+        continue; // nothing of this function is looked at any more
       for (const PHINode &P : Exits[I].To->phis()) {
         Nodes N;
         if (!operand(P.getIncomingValueForBlock(Exits[I].From), Body, N))
           return false;
         ExitValues.push_back({int(I), &P, N});
       }
+    }
     for (const Instruction *I : Insts) {
+      if (Skip.contains(I->getParent()))
+        continue;
       bool Direct = false;
       for (const User *U : I->users()) {
         auto *J = dyn_cast<Instruction>(U);
@@ -3802,21 +4498,86 @@ public:
     if (!Complete)
       return X;
     X.Ins = LiveIns;
-    X.Bounded = Bounded && all_of(Calls, [](const LoopCall &C) { return C.Child->Bounded; });
-    for (const ExitEdge &E : Exits)
-      X.Exits.push_back({E.From, E.To});
+    X.Bounded = Bounded && steady();
+    X.Exits = Exits;
     for (const Instruction *I : Insts)
       if (any_of(I->users(), [&](const User *U) { return !L->contains(cast<Instruction>(U)); }))
         X.Outs.push_back({I, Body.Map.lookup(I)});
     for (const Effect &E : Effects) {
-      if (E.Call >= 0)
-        append_range(X.Memory, Calls[size_t(E.Call)].Child->Memory);
-      if (E.Ptr)
-        X.Memory.push_back({E.Ptr, !E.Store, E.Store});
-      if (E.Source2.Ptr)
+      if (E.Call >= 0) {
+        const LoopCall &C = Calls[size_t(E.Call)];
+        if (C.Child)
+          append_range(X.Memory, C.Child->Memory);
+        else
+          touched(C, X.Memory);
+        continue;
+      }
+      // One of several constant tables that a load picks from has no pointer of its own.
+      X.Memory.push_back({!E.Ptr && StringRef(E.Kind) == "lut" ? E.Object : E.Ptr, !E.Store, E.Store});
+      if (E.Two)
         X.Memory.push_back({E.Source2.Ptr, true, false});
     }
     return X;
+  }
+  static void touched(const LoopCall &C, std::vector<ChildInfo::Access> &Out) {
+    for (const Value *V : C.Reads)
+      Out.push_back({V, true, false});
+    for (const Value *V : C.Writes)
+      Out.push_back({V, false, true});
+  }
+  // Do all loops that run as a step have a bound?
+  bool steady() const {
+    return all_of(Calls, [](const LoopCall &C) { return C.Child ? C.Child->Bounded : C.Fn->Bounded; });
+  }
+
+  // What a caller has to know to run the whole function as one step. Its own stack is gone by then.
+  bool describe(Callee &X) {
+    SmallVector<unsigned, 2> W;
+    for (const Argument &A : F.args())
+      if (!widths(A.getType(), W)) {
+        reject(typeReason(A.getType()), "argument");
+        return false;
+      }
+    W.clear();
+    if (!F.getReturnType()->isVoidTy() && !widths(F.getReturnType(), W)) {
+      reject(typeReason(F.getReturnType()), "return value");
+      return false;
+    }
+    X.Returns.assign(W.begin(), W.end());
+    X.Bounded = steady();
+    for (const ExitEdge &E : Exits) {
+      if (!E.To && !E.Thrown)
+        continue;
+      Panic P = E.Thrown ? Panic{E.Callee, E.Acts} : panic(E.To);
+      if (!X.CanPanic)
+        X.PanicCallee = P.Callee;
+      X.CanPanic = true;
+      X.PanicActs |= P.Effects;
+    }
+    std::vector<ChildInfo::Access> All;
+    for (const Effect &E : Effects) {
+      if (E.Call >= 0) {
+        const LoopCall &C = Calls[size_t(E.Call)];
+        touched(C, All);
+        if (C.Fn && !is_contained(X.Uses, C.Fn))
+          X.Uses.push_back(C.Fn);
+        continue;
+      }
+      if (StringRef(E.Kind) != "lut")
+        All.push_back({E.Object, !E.Store, E.Store});
+      if (E.Two)
+        All.push_back({E.Source2.Object, true, false});
+    }
+    for (const ChildInfo::Access &A : All) {
+      if (isa_and_nonnull<AllocaInst>(A.Ptr))
+        continue;
+      ChildInfo::Access Y = A;
+      if (Y.Ptr && !isa<Argument, GlobalValue>(Y.Ptr))
+        Y.Ptr = nullptr; // a pointer it got from somewhere
+      if (none_of(X.Memory, [&](const ChildInfo::Access &Z) { return Z.Ptr == Y.Ptr && Z.Reads == Y.Reads && Z.Writes == Y.Writes; }))
+        X.Memory.push_back(Y);
+    }
+    return true;
   }
 
   // -- the rest of the function (PARE_CONTRACT_FUNCTION=1, at most one outermost loop) ---------
@@ -3974,28 +4735,44 @@ public:
     static const std::pair<unsigned, const char *> Names[] = {
         {NUW, "nuw"}, {NSW, "nsw"}, {Exact, "exact"}, {Disjoint, "disjoint"},
         {NNeg, "nneg"}, {SameSign, "samesign"}, {InBounds, "inbounds"}};
-    J.attributeArray("nodes", [&] {
-      for (const Node &X : G.N)
-        J.object([&] {
-          J.attribute("op", X.Op);
-          J.attribute("w", int64_t(X.W));
-          if (!X.A.empty())
-            J.attributeArray("a", [&] {
-              for (int A : X.A)
-                J.value(A);
-            });
-          if (StringRef(X.Op) == "const")
-            J.attribute("v", toString(X.V, 10, false));
-          if (X.Aux >= 0)
-            J.attribute("x", X.Aux);
-          if (X.Flags)
-            J.attributeArray("f", [&] {
-              for (auto &[Bit, Name] : Names)
-                if (X.Flags & Bit)
-                  J.value(Name);
-            });
-        });
+    // Plain text: this and the roles are most of the output, and nothing in them needs escaping.
+    rawArray(J, "nodes", G.N, [&](raw_ostream &OS, const Node &X) {
+      OS << "{\"op\":\"" << X.Op << "\",\"w\":" << X.W;
+      if (!X.A.empty()) {
+        const char *Sep = ",\"a\":[";
+        for (int A : X.A)
+          OS << std::exchange(Sep, ",") << A;
+        OS << ']';
+      }
+      if (StringRef(X.Op) == "const") {
+        OS << ",\"v\":\"";
+        X.V.print(OS, false);
+        OS << '"';
+      }
+      if (X.Aux >= 0)
+        OS << ",\"x\":" << X.Aux;
+      if (X.Flags) {
+        const char *Sep = ",\"f\":[\"";
+        for (auto &[Bit, Name] : Names)
+          if (X.Flags & Bit)
+            OS << std::exchange(Sep, "\",\"") << Name;
+        OS << "\"]";
+      }
+      OS << '}';
     });
+  }
+  template <typename Range, typename Fn> static void rawArray(json::OStream &J, StringRef Key, const Range &R, Fn Write) {
+    J.attributeBegin(Key);
+    J.rawValue([&](raw_ostream &OS) {
+      OS << '[';
+      const char *Sep = "";
+      for (const auto &X : R) {
+        OS << std::exchange(Sep, ",");
+        Write(OS, X);
+      }
+      OS << ']';
+    });
+    J.attributeEnd();
   }
 
   void optNode(json::OStream &J, StringRef Key, int N) {
@@ -4208,20 +4985,29 @@ public:
     return S;
   }
 
-  std::string json(StringRef Id, unsigned Index, OptimizationLevel Level, bool Complete) {
+  std::string json(StringRef Id, unsigned Index, OptimizationLevel Level, bool Complete, bool OnDemand = false) {
     std::string S;
     raw_string_ostream OS(S);
+    OS.SetBufferSize(1 << 14); // json::quote writes single characters
     json::OStream J(OS);
     J.object([&] {
       J.attribute("schema", "pare.region_contract.v2");
-      J.attribute("kind", L ? "loop" : "acyclic_function");
+      J.attribute("kind", L ? "loop" : LI.empty() ? "acyclic_function" : "function");
       J.attribute("contract_complete", Complete);
+      if (Ctx) {
+        J.attribute("region_mode", Skip.empty() ? "full" : "guarded_fast_path");
+        J.attribute("has_fallback_exit", !Skip.empty());
+      }
+      if (!Skip.empty())
+        writeFallback(J);
       J.attributeObject("metadata", [&] {
         J.attribute("module", json::fixUTF8(F.getParent()->getModuleIdentifier()));
         J.attribute("function", json::fixUTF8(F.getName()));
         J.attribute("demangled", json::fixUTF8(demangle(F.getName().str())));
         J.attribute("region_id", json::fixUTF8(Id));
-        J.attribute("hook", "vectorizer_start");
+        J.attribute("hook", Ctx && Ctx->AtOnce ? "optimizer_early" : "vectorizer_start");
+        if (OnDemand)
+          J.attribute("on_demand", true); // written because another region refers to it
         J.attribute("opt_level", levelName(Level));
         J.attribute("optsize", F.hasFnAttribute(Attribute::OptimizeForSize) || F.hasFnAttribute(Attribute::MinSize));
         const BasicBlock *H = L ? L->getHeader() : &F.getEntryBlock();
@@ -4252,6 +5038,16 @@ public:
               J.attribute("trip", int64_t(T));
             });
         });
+        if (Ctx)
+          J.attributeArray("inlined_calls", [&] {
+            for (const InlinedCall &X : InlinedCalls)
+              J.object([&] {
+                J.attribute("inst", X.Inst);
+                J.attribute("callee", json::fixUTF8(X.X->Fn->getName()));
+                J.attribute("instructions", int64_t(X.X->Own));
+                J.attribute("depth", int64_t(X.Depth));
+              });
+          });
         if (Complete)
           writeTarget(J);
         if (sink().Locs) {
@@ -4323,12 +5119,29 @@ public:
       writeGlobals(J);
       writeUnaccounted(J);
     });
+    OS.flush();
     return S;
   }
 
-  void writeUnaccounted(json::OStream &J) {
-    J.attributeArray("unaccounted", [&] {
-      for (auto &[I, R] : Unaccounted)
+  // The part of the region that the contract does not describe, and how it is left for it.
+  // The region is only what happens until one of these exits is taken. There a call would come that has no
+  // contract, and nothing is said about what it does.
+  void writeFallback(json::OStream &J) {
+    auto Each = [&](auto Get) {
+      for (size_t I = 0; I < Exits.size(); ++I)
+        if (Exits[I].To && Skip.contains(Exits[I].To))
+          J.value(Get(int64_t(I)));
+    };
+    J.attributeArray("fallback_guard", [&] { Each([&](int64_t I) { return int64_t(Exits[size_t(I)].Cond); }); });
+    J.attributeObject("fallback", [&] {
+      J.attributeArray("exits", [&] { Each([](int64_t I) { return I; }); });
+      reasons(J, "instead_of", Blockers);
+    });
+  }
+  void writeUnaccounted(json::OStream &J) { reasons(J, "unaccounted", Unaccounted); }
+  void reasons(json::OStream &J, StringRef Key, const std::vector<std::pair<int, Reason>> &List) {
+    J.attributeArray(Key, [&] {
+      for (auto &[I, R] : List)
         J.object([&] {
           J.attribute("inst", I);
           J.attribute("reason", R.Code);
@@ -4396,18 +5209,31 @@ public:
           J.value(X);
       });
     };
-    J.attribute("child", json::fixUTF8(C.Child->Id));
-    J.attribute("child_bounded", C.Child->Bounded);
-    List("args", C.Args);           // values of the child's live_ins, in order
+    if (C.Fn) {
+      J.attribute("callee", json::fixUTF8(C.Fn->Id));
+      J.attribute("callee_bounded", C.Fn->Bounded);
+      J.attribute("can_panic", C.Fn->CanPanic);
+      J.attributeArray("arg_objects", [&] { // per argument of the function: what it points into, -1 if unknown
+        for (const Value *V : C.ArgObjects)
+          J.value(object(V));
+      });
+    } else {
+      J.attribute("child", json::fixUTF8(C.Child->Id));
+      J.attribute("child_bounded", C.Child->Bounded);
+    }
+    List("args", C.Args);           // values of the child's live_ins or of the function's args, in order
     List("selectors", C.Selectors); // the child leaves by its first exit whose selector is set, else by the last
     List("exits", C.Conds);         // condition here for each exit of the child, in order
-    J.attributeArray("outs", [&] { // value here, term of the child it stands for (as of the child's last turn)
-      for (auto &[Here, There] : C.Outs)
-        J.array([&] {
-          J.value(Here);
-          J.value(There);
-        });
-    });
+    if (C.Fn) // a function comes back by its first exit, and panics by the second if there is one
+      List("returns", C.Returns);
+    else
+      J.attributeArray("outs", [&] { // value here, term of the child it stands for (as of the child's last turn)
+        for (auto &[Here, There] : C.Outs)
+          J.array([&] {
+            J.value(Here);
+            J.value(There);
+          });
+      });
     auto Memory = [&](StringRef Key, ArrayRef<const Value *> V) { // -1: anything
       J.attributeArray(Key, [&] {
         for (const Value *X : V)
@@ -4568,18 +5394,21 @@ public:
       for (size_t I = 0; I < Exits.size(); ++I)
         J.object([&] {
           const ExitEdge &X = Exits[I];
-          bool Never = X.To && Cold.contains(X.To);
-          J.attribute("from_block", BlockId.lookup(X.From));
+          bool Never = X.Thrown || (X.To && Cold.contains(X.To));
+          // A panic inside a called function gets a block number of its own: it is no edge of this function.
+          J.attribute("from_block", X.Thrown ? int(F.size() + I) : BlockId.lookup(X.From));
           if (X.To)
             J.attribute("to_block", BlockId.lookup(X.To));
           else
             J.attribute("to_block", nullptr);
-          J.attribute("target_kind", Never ? "noreturn_panic" : X.To ? "normal" : "return");
+          J.attribute("target_kind", Never ? "noreturn_panic" : !X.To ? "return" : Skip.contains(X.To) ? "fallback" : "normal");
           if (Never) {
-            Panic P = panic(X.To);
+            Panic P = X.Thrown ? Panic{X.Callee, X.Acts} : panic(X.To);
             J.attribute("noreturn_callee", json::fixUTF8(P.Callee));
             J.attribute("effects_on_the_way", P.Effects);
           }
+          if (X.Thrown)
+            J.attribute("in_call", InstId.lookup(X.Thrown));
           J.attribute("cond", X.Cond);
           J.attribute("ord", X.Ord);
           J.attributeArray("effects_before", [&] {
@@ -4587,7 +5416,7 @@ public:
               if (Effects[K].Ord < X.Ord)
                 J.value(int64_t(K));
           });
-          if (!X.To)
+          if (!X.To && !X.Thrown)
             J.attributeArray("values", [&] {
               for (int N : X.Values)
                 J.value(N);
@@ -4606,71 +5435,215 @@ public:
     if (!L)
       J.attributeArray("returns", [&] {
         for (size_t I = 0; I < Exits.size(); ++I)
-          if (!Exits[I].To)
+          if (!Exits[I].To && !Exits[I].Thrown)
             J.value(int64_t(I));
       });
 
     J.attributeObject("accounting", [&] {
       J.attribute("instructions", int64_t(Insts.size()));
-      J.attributeArray("roles", [&] {
-        for (size_t I = 0; I < Insts.size(); ++I)
-          J.array([&] {
-            J.value(Insts[I]->getOpcodeName());
-            J.value(Role[I]);
-            for (int N : RoleNodes[I])
-              J.value(N);
-          });
+      rawArray(J, "roles", seq<size_t>(0, Insts.size()), [&](raw_ostream &OS, size_t I) {
+        OS << "[\"" << Insts[I]->getOpcodeName() << "\",";
+        if (Role[I])
+          OS << '"' << Role[I] << '"';
+        else
+          OS << "null";
+        for (int N : RoleNodes[I])
+          OS << ',' << N;
+        OS << ']';
       });
     });
   }
 };
 
+// If calls are all that keeps E from describing its region: the same region up to the first of them.
+std::unique_ptr<Extractor> withoutCalls(const Extractor &E) {
+  if (!E.Ctx || !E.OnlyCalls)
+    return nullptr;
+  auto Fast = std::make_unique<Extractor>(E.F, E.L, E.AM, E.LI, E.Children, E.Ctx);
+  Fast->Skip.insert(E.Blocked.begin(), E.Blocked.end());
+  Fast->Blockers = E.Unaccounted;
+  return Fast->run() ? std::move(Fast) : nullptr;
+}
+
+bool CallGraphInfo::step(Callee &X) {
+  if (X.Step != Callee::Open)
+    return X.Step == Callee::Yes;
+  X.Step = Callee::No;
+  Sink &S = sink();
+  Function &F = const_cast<Function &>(*X.Fn);
+  X.Asked = S.wantsAcyclic(F);
+  if (Depth >= MaxCallDepth) {
+    X.Why = "calls nested too deep";
+    return false;
+  }
+  ++Depth;
+  Touched.push_back({&F, Used::of(F, FAM)});
+  LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
+  auto E = std::make_unique<Extractor>(F, nullptr, FAM, LI, X.Loops, this);
+  bool Ok = E->run() && E->describe(X), Straight = LI.empty();
+  if (Ok) {
+    X.Step = Callee::Yes;
+  } else {
+    SmallVector<StringRef, 4> Codes;
+    for (auto &[I, R] : E->Unaccounted)
+      if (!is_contained(Codes, StringRef(R.Code)))
+        Codes.push_back(R.Code);
+    X.Why = join(Codes, ", ");
+  }
+  X.Seen = Straight ? &S.AcyclicSeen : &S.Whole;
+  X.Kept = !Ok ? nullptr : Straight ? &S.AcyclicComplete : &S.WholeComplete;
+  if (Ok || X.Asked) {
+    std::unique_ptr<Extractor> Fast = Ok ? nullptr : withoutCalls(*E);
+    if (Fast) {
+      Callee Unused; // only to find out what it refers to
+      if (Fast->describe(Unused)) {
+        X.Uses = Unused.Uses;
+        X.Kept = Straight ? &S.AcyclicGuarded : &S.WholeGuarded;
+        E = std::move(Fast);
+      }
+    }
+    if (Ok && Straight && S.FunctionMode)
+      E->summarizeFunction();
+    X.Line = E->json(X.Id, 0, Level, X.Kept != nullptr, !X.Asked);
+  }
+  --Depth;
+  return Ok;
+}
+
+void CallGraphInfo::emit(Callee &X) {
+  SmallVector<Callee *, 8> Work{&X};
+  while (!Work.empty()) {
+    Callee &Y = *Work.pop_back_val();
+    if (Y.Emitted || Y.Line.empty())
+      continue;
+    Y.Emitted = true;
+    sink().line(Y.Line);
+    std::string().swap(Y.Line);
+    ++*Y.Seen;
+    if (Y.Kept)
+      ++*Y.Kept;
+    sink().OnDemand += !Y.Asked;
+    Work.append(Y.Uses.begin(), Y.Uses.end());
+  }
+}
+
+// Without calls, one function at a time where the vectorizer starts. With calls the whole module at once,
+// just before that, while no function has been vectorized yet. When a program is linked with full LTO there
+// is no such place, and functions come one at a time there too: of two, the later one has not been
+// optimized to the end, and the earlier one has been vectorized already.
 struct ContractPass : PassInfoMixin<ContractPass> {
   OptimizationLevel Level;
+  std::unique_ptr<CallGraphInfo> Late;
+  const Module *LateFor = nullptr;
+  Function *Last = nullptr;
   explicit ContractPass(OptimizationLevel L) : Level(L) {}
 
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
+    FunctionAnalysisManager &AM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+    CallGraphInfo Ctx(M, AM, Level);
+    Ctx.AtOnce = true;
+    std::vector<std::pair<Function *, unsigned>> Before;
+    for (Callee *X : Ctx.Order) {
+      Function *F = const_cast<Function *>(X->Fn);
+      Before.push_back({F, Used::of(*F, AM)});
+    }
+    for (auto &[F, Bits] : Before)
+      function(*F, AM, &Ctx);
+    for (auto &[F, Bits] : Before)
+      Used::restore(*F, AM, Bits);
+    return PreservedAnalyses::all();
+  }
+
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+    if (!sink().Calls) {
+      function(F, AM, nullptr);
+      return PreservedAnalyses::all();
+    }
+    if (!Late || LateFor != F.getParent()) {
+      Late = std::make_unique<CallGraphInfo>(*F.getParent(), AM, Level);
+      LateFor = F.getParent();
+      Last = nullptr;
+    }
+    // Between two visits only these two functions have been worked on.
+    if (Last)
+      Late->refresh(Last);
+    Late->refresh(&F);
+    Last = &F;
+    function(F, AM, Late.get());
+    // Backwards, since a function can be there twice.
+    for (auto &[H, Bits] : reverse(Late->Touched))
+      if (H != &F)
+        Used::restore(*H, AM, Bits);
+    Late->Touched.clear();
+    return PreservedAnalyses::all();
+  }
+
+  void function(Function &F, FunctionAnalysisManager &AM, CallGraphInfo *Ctx) {
     Sink &S = sink();
     if (F.hasAvailableExternallyLinkage()) { // the defining module reports it
       ++S.Skipped;
-      return PreservedAnalyses::all();
+      return;
     }
     if (!S.Functions++)
       S.Module = F.getParent()->getModuleIdentifier();
     LoopInfo &LI = AM.getResult<LoopAnalysis>(F);
-    ChildMap Children;
+    ChildMap Local;
+    Callee *Self = Ctx ? Ctx->of(&F) : nullptr;
+    ChildMap &Children = Self ? Self->Loops : Local;
     if (LI.empty()) {
-      if (S.wantsAcyclic(F)) {
-        Extractor E(F, nullptr, AM, LI, Children);
-        bool Ok = E.run();
-        ++S.AcyclicSeen;
-        S.AcyclicComplete += Ok;
-        if (Ok && S.FunctionMode)
-          E.summarizeFunction();
-        S.line(E.json((F.getName() + "#fn").str(), 0, Level, Ok));
+      if (!S.wantsAcyclic(F))
+        return;
+      if (Ctx) {
+        Ctx->step(*Self);
+        return Ctx->emit(*Self);
       }
-      return PreservedAnalyses::all();
+      Extractor E(F, nullptr, AM, LI, Children);
+      bool Ok = E.run();
+      ++S.AcyclicSeen;
+      S.AcyclicComplete += Ok;
+      if (Ok && S.FunctionMode)
+        E.summarizeFunction();
+      S.line(E.json((F.getName() + "#fn").str(), 0, Level, Ok));
+      return;
     }
     ++S.WithLoops;
     SmallVector<Loop *, 4> All = LI.getLoopsInPreorder();
     std::vector<std::string> Lines(All.size());
+    std::vector<Callee *> Uses;
     for (size_t I = All.size(); I-- > 0;) { // children before their parents
       Loop *L = All[I];
       ++S.Loops;
       S.Innermost += L->isInnermost();
-      Extractor E(F, L, AM, LI, Children);
-      bool Ok = E.run();
+      auto E = std::make_unique<Extractor>(F, L, AM, LI, Children, Ctx);
+      bool Ok = E->run();
       S.Complete += Ok;
-      if (Ok && S.FunctionMode && LI.getTopLevelLoops().size() == 1 && !L->getParentLoop())
-        E.summarizeFunction();
       std::string Id = (F.getName() + "#L" + Twine(I)).str();
-      Lines[I] = E.json(Id, unsigned(I), Level, Ok);
-      if (L->getParentLoop())
-        Children[L] = E.childInfo(Id, Ok);
+      std::optional<ChildInfo> Info;
+      if (Ctx || L->getParentLoop())
+        Info = E->childInfo(Id, Ok);
+      std::unique_ptr<Extractor> Fast = Ok ? nullptr : withoutCalls(*E);
+      if (Fast) {
+        ++S.Guarded;
+        E = std::move(Fast);
+      }
+      if (Ok && S.FunctionMode && LI.getTopLevelLoops().size() == 1 && !L->getParentLoop())
+        E->summarizeFunction();
+      Lines[I] = E->json(Id, unsigned(I), Level, Ok || !E->Skip.empty());
+      if (Ok || !E->Skip.empty())
+        for (const LoopCall &C : E->Calls)
+          if (C.Fn)
+            Uses.push_back(C.Fn);
+      if (Info) // last, since E holds pointers into the map
+        Children[L] = std::move(*Info);
     }
     for (const std::string &X : Lines)
       S.line(X);
-    return PreservedAnalyses::all();
+    for (Callee *X : Uses)
+      Ctx->emit(*X);
+    if (Ctx && S.wantsAcyclic(F)) {
+      Ctx->step(*Self);
+      Ctx->emit(*Self);
+    }
   }
   static bool isRequired() { return true; }
 };
@@ -4759,8 +5732,16 @@ extern "C" LLVM_ATTRIBUTE_VISIBILITY_DEFAULT PassPluginLibraryInfo llvmGetPassPl
   return {LLVM_PLUGIN_API_VERSION, "pare_contract", LLVM_VERSION_STRING, [](PassBuilder &PB) {
             if (!sink().enabled())
               return;
-            PB.registerVectorizerStartEPCallback([](FunctionPassManager &FPM, OptimizationLevel L) {
-              if (L != OptimizationLevel::O0)
+            // Both are asked while the pipeline is put together, in the order of the pipeline.
+            auto Early = std::make_shared<bool>(false);
+            PB.registerOptimizerEarlyEPCallback([Early](ModulePassManager &MPM, OptimizationLevel L, ThinOrFullLTOPhase Phase) {
+              if (!sink().Calls || L == OptimizationLevel::O0 || Phase == ThinOrFullLTOPhase::ThinLTOPreLink)
+                return;
+              *Early = true;
+              MPM.addPass(ContractPass(L));
+            });
+            PB.registerVectorizerStartEPCallback([Early](FunctionPassManager &FPM, OptimizationLevel L) {
+              if (L != OptimizationLevel::O0 && !std::exchange(*Early, false))
                 FPM.addPass(ContractPass(L));
             });
             PB.registerOptimizerLastEPCallback([](ModulePassManager &MPM, OptimizationLevel L, ThinOrFullLTOPhase Phase) {
@@ -4772,17 +5753,19 @@ extern "C" LLVM_ATTRIBUTE_VISIBILITY_DEFAULT PassPluginLibraryInfo llvmGetPassPl
                 MPM.addPass(PostOptPass(L));
             });
             PB.registerPipelineParsingCallback([](StringRef Name, ModulePassManager &MPM, ArrayRef<PassBuilder::PipelineElement>) {
-              if (Name != "pare-post-opt")
+              if (Name == "pare-post-opt")
+                MPM.addPass(PostOptPass(OptimizationLevel::O3));
+              else if (Name == "pare-contract-module")
+                MPM.addPass(ContractPass(OptimizationLevel::O3));
+              else
                 return false;
-              MPM.addPass(PostOptPass(OptimizationLevel::O3));
               return true;
             });
-            PB.registerPipelineParsingCallback(
-                [](StringRef Name, FunctionPassManager &FPM, ArrayRef<PassBuilder::PipelineElement>) {
-                  if (Name != "pare-contract")
-                    return false;
-                  FPM.addPass(ContractPass(OptimizationLevel::O3));
-                  return true;
-                });
+            PB.registerPipelineParsingCallback([](StringRef Name, FunctionPassManager &FPM, ArrayRef<PassBuilder::PipelineElement>) {
+              if (Name != "pare-contract")
+                return false;
+              FPM.addPass(ContractPass(OptimizationLevel::O3));
+              return true;
+            });
           }};
 }
