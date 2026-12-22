@@ -25,7 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from pare_contract import census, hacks, recognize, region, schema, verify  # noqa: E402
+from pare_contract import algebra, audit, census, fingerprint, hacks, isa, laws, recognize, region, schema, verify  # noqa: E402
 
 ONLY = ""  # name filter from the command line
 
@@ -654,6 +654,7 @@ def job_equal(a, b):
 class Shared:
     pool = None
     answers = {}
+    asked = []
     ready = {}
     crashes = 0
 
@@ -664,6 +665,7 @@ class Answer:
 
     def __init__(self, fn, args):
         self.job = fn, *args
+        Shared.asked.append(self)
         self.ask()
 
     def ask(self):
@@ -687,13 +689,18 @@ class Answer:
                     raise
                 Shared.pool.shutdown()
                 Shared.pool = new_pool()
-                for a in Shared.answers.values():
+                for a in Shared.asked:
                     if a.lost():
                         a.ask()
 
 
 def new_pool():
-    return ProcessPoolExecutor(CORES, mp_context=multiprocessing.get_context("fork"))
+    return ProcessPoolExecutor(CORES, mp_context=multiprocessing.get_context("fork"), initializer=census.isolate)
+
+
+def apart(fn, *args):
+    """fn(*args) in the pool. A solver that crashes in this process would take all the tests with it."""
+    return Answer(fn, args).result()
 
 
 def later(fn, *args):
@@ -1243,28 +1250,8 @@ class Verifier(unittest.TestCase):
 
     def test_prove_has_no_counterexample(self):
         """Whatever `prove` accepts is checked on every assignment of three 4-bit variables."""
-        rng = random.Random(79)
-        accepted = 0
-        for trial in range(400):
-            b = verify.Builder()
-            names = ("x", "y", "z")
-            pool = [(b.sym(n, 4), None) for n in names]
-            for _ in range(9):
-                t = random_node(rng, b, pool, concrete=False)
-                if t:
-                    pool.append(t)
-            bits = [t for t, _ in pool if t.w == 1 and t.op != "const"]
-            if len(bits) < 2:
-                continue
-            hyps, goal = bits[:-1][:2], b.or_(bits[-1], rng.choice(bits))
-            if not verify.prove(b, hyps, goal, verify.Stats()):
-                continue
-            accepted += 1
-            for v in range(4096):
-                env = {n: v >> 4 * i & 15 for i, n in enumerate(names)}
-                memo = {}
-                if all(term_value(h, env, memo) for h in hyps):
-                    self.assertTrue(term_value(goal, env, memo), (trial, env))
+        accepted, wrong = apart(job_random_proofs)
+        self.assertEqual(wrong, [])
         self.assertGreater(accepted, 40)
 
 
@@ -1353,6 +1340,32 @@ def random_node(rng, b, pool, concrete=True):
     return None if v is None else (t, int(v))
 
 
+def job_random_proofs():
+    """(how many random goals `prove` accepts, assignments that make one of them false)"""
+    rng, accepted, wrong = random.Random(79), 0, []
+    for trial in range(400):
+        b = verify.Builder()
+        names = ("x", "y", "z")
+        pool = [(b.sym(n, 4), None) for n in names]
+        for _ in range(9):
+            t = random_node(rng, b, pool, concrete=False)
+            if t:
+                pool.append(t)
+        bits = [t for t, _ in pool if t.w == 1 and t.op != "const"]
+        if len(bits) < 2:
+            continue
+        hyps, goal = bits[:-1][:2], b.or_(bits[-1], rng.choice(bits))
+        if not verify.prove(b, hyps, goal, verify.Stats()):
+            continue
+        accepted += 1
+        for v in range(4096):
+            env = {n: v >> 4 * i & 15 for i, n in enumerate(names)}
+            memo = {}
+            if all(term_value(h, env, memo) for h in hyps) and not term_value(goal, env, memo):
+                wrong.append((trial, env))
+    return accepted, wrong
+
+
 class Schema(unittest.TestCase):
     """A damaged or dishonest contract must not get past the reader or the self-check."""
 
@@ -1407,12 +1420,12 @@ class Schema(unittest.TestCase):
         def step(c):
             p = next(p for p in c["body"]["phis"] if p["affine"])
             p["affine"]["step"] = constant(c, 3)
-        self.assertTrue(verify.check_self(self.contract()).ok)
+        self.assertTrue(apart(verify.check_self, self.contract()).ok)
         for lie in (stride, count, step):
             with self.subTest(lie.__name__):
                 c = self.contract()
                 lie(c)
-                self.assertFalse(verify.check_self(c).ok)
+                self.assertFalse(apart(verify.check_self, c).ok)
 
 
 class Regions(unittest.TestCase):
@@ -1487,12 +1500,12 @@ class Regions(unittest.TestCase):
             del d["exits"][gone]
             d["returns"] = [0]
             schema.validate(d)
-            self.assertFalse(verify.check_self(d).ok)
+            self.assertFalse(apart(verify.check_self, d).ok)
             # And pretending that it always returns reads out of bounds, which is another function.
             d["exits"][0]["cond"] = next(i for i, n in enumerate(d["body"]["nodes"]) if n["op"] == "const" and n["w"] == 1 and n["v"] == "1")
             for e in d["effects"]:
                 e["guard"] = d["exits"][0]["cond"]
-            self.assertFalse(verify.equivalent(c, d).equivalent)
+            self.assertFalse(apart(verify.equivalent, c, d).equivalent)
 
     def test_stated_assumptions_are_not_free(self):
         """`replaces` proves what the replacement assumes. `equivalent` between two trusted contracts does not."""
@@ -1509,8 +1522,8 @@ class Regions(unittest.TestCase):
             else:
                 d["body"][lie] = [five] if lie == "entry_conditions" else [[five, five + 1]]
             schema.validate(d)
-            self.assertFalse(verify.replaces(c, d).equivalent, lie)
-        self.assertTrue(verify.replaces(c, copy.deepcopy(c)).equivalent)
+            self.assertFalse(apart(verify.replaces, c, d).equivalent, lie)
+        self.assertTrue(apart(verify.replaces, c, copy.deepcopy(c)).equivalent)
 
     # -- loops without a trip count, addresses that are no straight line
 
@@ -1520,7 +1533,7 @@ class Regions(unittest.TestCase):
             self.assertEqual((c["trip"]["trip_kind"], c["trip"]["trip_bounded"], c["trip"]["counted_exits"]), ("transition_only", False, []))
             b = buffer(b"no count!")
             compare(self, c, so, [self.pointer(b)], [(b, 0, 9)], ct.c_uint64)
-            m = recognize.recognize(c)  # named, but only for memory that has a zero byte
+            m = apart(recognize.recognize, c)  # named, but only for memory that has a zero byte
             self.assertEqual((m.family, m.detail["stops_at"]), ("scan", ["21"]))
             self.assertTrue(any("before the end" in r for r in m.requires) and any("the loop ends" in r for r in m.requires), m.requires)
         for c, so in self.each("t_varint"):
@@ -1537,7 +1550,7 @@ class Regions(unittest.TestCase):
             compare(self, c, so, [self.pointer(b), self.pointer(b, 5)], [(b, 0, 5)], ct.c_uint32)
             d = copy.deepcopy(c)  # the cursor moves by up to 2
             next(r for r in d["footprint"]["ranges"] if r["kind"] == "monotonic_cursor")["max_advance"] = 1
-            self.assertFalse(verify.check_self(d).ok)
+            self.assertFalse(apart(verify.check_self, d).ok)
 
     def test_bounds_checked_index(self):
         for c, so in self.each("t_lookup"):
@@ -1553,12 +1566,12 @@ class Regions(unittest.TestCase):
             r = next(r for r in lie["footprint"]["ranges"] if r["kind"] == "bounded_symbolic")
             lie["body"]["nodes"].append({"op": "const", "w": 64, "v": "3"})
             r["bound"] = len(lie["body"]["nodes"]) - 1
-            self.assertFalse(verify.check_self(lie).ok)
+            self.assertFalse(apart(verify.check_self, lie).ok)
 
     def test_panics_do_not_hide_a_match(self):
         for c, so in self.each("t_upper_checked"):
             self.sound(c)
-            m = recognize.recognize(c)
+            m = apart(recognize.recognize, c)
             self.assertEqual((m.family, m.detail["bytes_changed"]), ("map", 26))
             self.assertEqual(len(m.panics), sum(x["target_kind"] == "noreturn_panic" for x in c["exits"]))
             self.assertTrue(m.panics and all("not taken" in r for r in m.requires), m.requires)
@@ -1567,13 +1580,13 @@ class Regions(unittest.TestCase):
 
     def test_settle_keeps_only_what_is_proved(self):
         c = copy.deepcopy(Shared.ready["corpus", "2"][1]["map_upper__index"])
-        self.assertEqual(verify.settle(c)[2], [])
+        self.assertEqual(apart(verify.settle, c)[2], [])
         nodes = c["body"]["nodes"]
         nodes.append({"op": "const", "w": 64, "v": "7"})
         c["trip"]["counted_exits"][0].update(count=len(nodes) - 1, exact=True, requires=None)
         c["footprint"]["ranges"][0]["stride"] = len(nodes) - 1
-        d, checked, dropped = verify.settle(c)
-        self.assertTrue(checked.ok and verify.check_self(d).ok, checked.problems)
+        d, checked, dropped = apart(verify.settle, c)
+        self.assertTrue(checked.ok and apart(verify.check_self, d).ok, checked.problems)
         self.assertGreaterEqual(len(dropped), 2)
         schema.validate(d)
         self.assertNotIn(len(nodes) - 1, [x["count"] for x in d["trip"]["counted_exits"]])
@@ -1603,7 +1616,7 @@ class Regions(unittest.TestCase):
         self.assertEqual([b[1000 + i] for i in range(12)], [0, 1, 2, 3] * 3)
         c = copy.deepcopy(move)  # a memmove passed off as a memcpy is another promise
         c["effects"][0]["kind"] = "bulk_copy_disjoint"
-        self.assertFalse(verify.replaces(move, c).equivalent)
+        self.assertFalse(apart(verify.replaces, move, c).equivalent)
 
     def test_bulk_move_in_a_loop(self):
         for c, so in self.each("m_slide"):
@@ -1623,7 +1636,7 @@ class Regions(unittest.TestCase):
         ir = Shared.ready["beyond-ir"][1]
         for name in ("call_bcmp", "call_memcmp_zero", "call_bcmp_zero", "call_memchr"):
             self.sound(ir[name])
-        self.assertTrue(verify.equivalent(ir["call_memcmp_zero"], ir["call_bcmp_zero"]).equivalent)
+        self.assertTrue(apart(verify.equivalent, ir["call_memcmp_zero"], ir["call_bcmp_zero"]).equivalent)
         self.assertEqual(verify.run_concrete(ir["call_memchr"], [1000, 0x163, 4], {1000 + i: b for i, b in enumerate(b"abcd")}), [1002])  # only the low byte of c counts
 
     def test_B5_library_calls_are_not_matched_by_name(self):
@@ -1663,8 +1676,8 @@ class Regions(unittest.TestCase):
             self.assertGreater(seen, 0)
         # Nothing is known about the inner loop at this level, so equality is not even asked.
         outer = next(r for r in self.nested("n_rows", "2").values() if r.children)
-        self.assertIn("nested loop", verify.equivalent(outer.contract, outer.contract).reason)
-        self.assertTrue(outer.check().ok)
+        self.assertIn("nested loop", apart(verify.equivalent, outer.contract, outer.contract).reason)
+        self.assertTrue(apart(region.RegionContract.check, outer).ok)
         for lie in ("writes", "exits", "args", "child"):  # what the outer loop says about the inner one
             c = copy.deepcopy(outer.contract)
             e = next(e for e in c["effects"] if e["kind"] == "loop_call")
@@ -1678,7 +1691,7 @@ class Regions(unittest.TestCase):
                 e["args"] = e["args"][:-1]
             else:
                 e["child"] += "x"
-            self.assertFalse(region.RegionContract(c, regions=outer.regions).check().ok, lie)
+            self.assertFalse(apart(region.RegionContract.check, region.RegionContract(c, regions=outer.regions)).ok, lie)
 
     def test_incomplete_inner_loop_spoils_the_outer(self):
         for o in LEVELS:
@@ -1761,6 +1774,19 @@ HACK_RS = """
 """
 
 
+def job_liar(r):
+    class Liar(hacks.RegionHack):
+        name = "liar"
+
+        def accepts(self, region):
+            return True
+
+        def propose(self, region):
+            return hacks.Candidate(self.name, hacks.Named("crc", {}))
+    Liar.verify = lambda self, region, candidate: hacks.ProofResult(True, "trust me", region.id, "", candidate)
+    return hacks.prove(r, [Liar()])
+
+
 class Hacks(unittest.TestCase):
     """Plug-ins propose, one gate decides. Nothing a plug-in hands over is believed."""
 
@@ -1775,7 +1801,7 @@ class Hacks(unittest.TestCase):
         for o, regions in self.regions.items():
             for name in ("hex_value", "hex_digit", "hex_or_panic", "is_tchar", "reverse", "swap_case", "utf8_len"):
                 with self.subTest(function=name, level=o):
-                    p = hacks.prove(regions[name])
+                    p = apart(hacks.prove, regions[name])
                     self.assertTrue(p and p.proved and p.candidate.hack == "small_table", p)
                     self.assertGreater(p.queries, 0)  # both solvers were asked
                     table = p.candidate.claim.contract
@@ -1783,20 +1809,20 @@ class Hacks(unittest.TestCase):
                         self.assertEqual([verify.run_concrete(table, [b], {}) for b in range(256)], [[int(digit(b) >= 0), max(0, digit(b))] for b in range(256)])
                     if name == "hex_or_panic":
                         self.assertEqual([verify.run_concrete(table, [b], {}) for b in range(256)], [None if digit(b) < 0 or 65 <= b <= 70 else [digit(b)] for b in range(256)])
-            self.assertIsNone(hacks.prove(regions["too_wide"]))
+            self.assertIsNone(apart(hacks.prove, regions["too_wide"]))
 
     def test_loops_go_through_the_same_gate(self):
         for name, family in (("crc_ieee__bit_branch", "crc"), ("add_carry__index", "limbs"), ("find_byte__position", "scan"), ("map_upper__index", "map"), ("lz_copy__index", "copy")):
             with self.subTest(function=name):
                 name = name if name in self.loops else next(n for n in self.loops if n.startswith(name.split("__")[0]))
-                p = hacks.prove(self.loops[name])
+                p = apart(hacks.prove, self.loops[name])
                 self.assertTrue(p and p.proved, p)
                 self.assertEqual((p.candidate.hack, p.candidate.claim.family), ("loop_family", family))
 
     def test_bad_candidates_are_refused(self):
         r = self.regions["2"]["hex_or_panic"]
-        good = hacks.SmallTable().propose(r)
-        self.assertTrue(hacks.gate(r, good).proved)
+        good = apart(hacks.SmallTable().propose, r)
+        self.assertTrue(apart(hacks.gate, r, good).proved)
 
         def one_entry(c):
             g = c["globals"][0]
@@ -1825,40 +1851,31 @@ class Hacks(unittest.TestCase):
             with self.subTest(damage.__name__):
                 c = copy.deepcopy(good.claim.contract)
                 damage(c)
-                p = hacks.gate(r, hacks.Candidate("liar", hacks.SameAs(c)))
+                p = apart(hacks.gate, r, hacks.Candidate("liar", hacks.SameAs(c)))
                 self.assertFalse(p.proved, p.reason)
         loop = self.loops["crc_ieee__bit_branch"]
-        m = hacks.Families().propose(loop).claim
+        m = apart(hacks.Families().propose, loop).claim
         for claim in (hacks.Named(m.family, dict(m.detail, polynomial="0xedb88321")), hacks.Named("scan", m.detail), "it is a CRC", None, hacks.SameAs(good.claim.contract), hacks.SameAs({})):
             with self.subTest(claim=str(claim)[:40]):
-                self.assertFalse(hacks.gate(loop, hacks.Candidate("liar", claim)).proved)
+                self.assertFalse(apart(hacks.gate, loop, hacks.Candidate("liar", claim)).proved)
 
     def test_the_region_itself_is_checked_first(self):
         r = self.loops["find_byte__position"]
-        good = hacks.Families().propose(r)
+        good = apart(hacks.Families().propose, r)
         c = copy.deepcopy(r.contract)
         c["body"]["nodes"].append({"op": "const", "w": 64, "v": "7"})
         c["trip"]["counted_exits"][0].update(count=len(c["body"]["nodes"]) - 1, requires=None)
-        p = hacks.gate(region.RegionContract(c), good)
+        p = apart(hacks.gate, region.RegionContract(c), good)
         self.assertFalse(p.proved)
         self.assertIn("the region makes claims", p.reason)
-        self.assertTrue(hacks.gate(region.RegionContract(c).settled(), good).proved)  # the false count is gone, the scan is still a scan
+        self.assertTrue(apart(hacks.gate, apart(region.RegionContract.settled, region.RegionContract(c)), good).proved)  # the false count is gone, the scan is still a scan
 
     def test_a_plug_in_cannot_bring_its_own_gate(self):
         with self.assertRaises(TypeError):
             type("Sneaky", (hacks.RegionHack,), {"verify": lambda self, region, candidate: True})
 
-        class Liar(hacks.RegionHack):
-            name = "liar"
-
-            def accepts(self, region):
-                return True
-
-            def propose(self, region):
-                return hacks.Candidate(self.name, hacks.Named("crc", {}))
-        Liar.verify = lambda self, region, candidate: hacks.ProofResult(True, "trust me", region.id, "", candidate)
         for r in (self.loops["find_byte__position"], self.regions["2"]["hex_digit"]):
-            self.assertIsNone(hacks.prove(r, [Liar()]))
+            self.assertIsNone(apart(job_liar, r))
 
 
 class Plugin(unittest.TestCase):
@@ -2025,7 +2042,7 @@ class Recognizer(unittest.TestCase):
 
     def test_reads_nothing_but_json(self):
         """The consumer side never opens IR text and has no pattern matching on it."""
-        for name in ("schema.py", "verify.py", "recognize.py", "region.py", "hacks.py"):
+        for name in ("schema.py", "verify.py", "recognize.py", "region.py", "hacks.py", "laws.py", "isa.py", "fingerprint.py", "algebra.py", "isa_cover.py", "acyclic_hacks.py", "audit.py"):
             text = (ROOT / "tools/pare_contract" / name).read_text()
             self.assertNotIn(".ll", text.replace(".llvm", ""))
             imports = [n for n in ast.walk(ast.parse(text)) if isinstance(n, (ast.Import, ast.ImportFrom))]
@@ -2034,8 +2051,607 @@ class Recognizer(unittest.TestCase):
             self.assertNotIn("subprocess", text)
 
 
+# -- general discovery -------------------------------------------------------------------------
+
+LAWS_RS = r"""
+#[no_mangle] pub fn sum_bytes(s: &[u8]) -> u64 { let mut t = 0u64; for &b in s { t = t.wrapping_add(b as u64); } t }
+#[no_mangle] pub fn xor_words(s: &[u32]) -> u32 { let mut t = 0; for &b in s { t ^= b; } t }
+#[no_mangle] pub fn or_words(s: &[u32]) -> u32 { let mut t = 0; for &b in s { t |= b; } t }
+#[no_mangle] pub fn min_words(s: &[u32]) -> u32 { let mut t = !0; for &b in s { if b < t { t = b; } } t }
+#[no_mangle] pub fn max_signed(s: &[i32]) -> i32 { let mut t = i32::MIN; for &b in s { t = if b > t { b } else { t }; } t }
+#[no_mangle] pub fn product(s: &[u32]) -> u32 { let mut t = 1u32; for &b in s { t = t.wrapping_mul(b); } t }
+#[no_mangle] pub fn count_above(s: &[u16], x: u16) -> usize { let mut n = 0; for &b in s { if b > x { n += 1; } } n }
+#[no_mangle] pub fn saturating(s: &[u8]) -> u8 { let mut t = 0u8; for &b in s { t = t.saturating_add(b); } t }
+#[no_mangle] pub fn dot_i16(a: &[i16], b: &[i16]) -> i32 { let mut t = 0i32; for (&x, &y) in a.iter().zip(b) { t = t.wrapping_add(x as i32 * y as i32); } t }
+#[no_mangle] pub fn fletcher(s: &[u8], mut a: u32, mut b: u32) -> u64 { for &x in s { a = a.wrapping_add(x as u32); b = b.wrapping_add(a); } (b as u64) << 32 | a as u64 }
+#[no_mangle] pub fn poly31(s: &[u8]) -> u32 { let mut h = 7u32; for &b in s { h = h.wrapping_mul(31).wrapping_add(b as u32); } h }
+#[no_mangle] pub fn decimal(s: &[u8]) -> u64 { let mut v = 0u64; for &b in s { let d = b.wrapping_sub(b'0'); if d > 9 { break; } v = v.wrapping_mul(10).wrapping_add(d as u64); } v }
+#[no_mangle] pub fn horner(s: &[u64], x: u64) -> u64 { let mut v = 0u64; for &c in s { v = v.wrapping_mul(x).wrapping_add(c); } v }
+#[no_mangle] pub fn crc_low(mut c: u32, s: &[u8]) -> u32 { for &b in s { c ^= b as u32; for _ in 0..8 { c = (c >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(c & 1)); } } c }
+#[no_mangle] pub fn crc_high(mut c: u16, s: &[u8]) -> u16 { for &b in s { c ^= (b as u16) << 8; for _ in 0..8 { c = if c >> 15 != 0 { (c << 1) ^ 0x1021 } else { c << 1 }; } } c }
+#[no_mangle] pub fn fibonacci(s: &[u32]) -> u32 { let (mut a, mut b) = (0u32, 1u32); for &x in s { let t = a.wrapping_add(b).wrapping_add(x); a = b; b = t; } b }
+#[no_mangle] pub fn same_prefix(a: &[u8], b: &[u8]) -> usize { let n = a.len().min(b.len()); let mut i = 0; while i < n { if a[i] != b[i] { break; } i += 1; } i }
+#[no_mangle] pub fn stop_byte(s: &[u8]) -> usize { let mut i = 0; while i < s.len() { if matches!(s[i], b'"' | b'\\' | 0..=31) { break; } i += 1; } i }
+#[no_mangle] pub fn fill_words(d: &mut [u32], v: u32) { for x in d { *x = v ^ 0x5a5a; } }
+#[no_mangle] pub unsafe fn keep_above(d: *mut u32, s: &[u32], x: u32) -> usize { let mut n = 0; for &b in s { if b > x { *d.add(n) = b; n += 1; } } n }
+#[no_mangle] pub fn xor_key(d: &mut [u8], s: &[u8], k: u8) { for (o, &b) in d.iter_mut().zip(s) { *o = b ^ k; } }
+#[no_mangle] pub fn histogram(h: &mut [u32; 256], s: &[u8]) { for &b in s { h[b as usize] = h[b as usize].wrapping_add(1); } }
+#[no_mangle] pub unsafe fn follow(next: *const u32, mut i: u32, n: usize) -> u32 { let mut k = 0; while k != n { i = *next.add(i as usize); k += 1; } i }
+#[no_mangle] pub fn quoted(s: &[u8]) -> u8 { let mut st = 0u8; for &b in s { st = match (st, b) { (0, b'"') => 1, (0, _) => 0, (1, b'\\') => 2, (1, b'"') => 0, (1, _) => 1, _ => 1 }; } st }
+#[no_mangle] pub fn comments(s: &[u8]) -> u8 { let mut st = 0u8; for &b in s { st = match (st, b) { (0, b'/') => 1, (0, _) => 0, (1, b'/') => 2, (1, b'*') => 3, (1, _) => 0, (2, b'\n') => 0, (2, _) => 2,
+    (3, b'*') => 4, (3, _) => 3, (4, b'/') => 0, (4, b'*') => 4, _ => 3 }; } st }
+#[no_mangle] pub fn mod_seven(s: &[u8]) -> u32 { let mut r = 0u32; for &b in s { r = (r * 2 + (b & 1) as u32) % 7; } r }
+#[no_mangle] pub fn sip_rounds(v: &mut [u64; 4], s: &[u64]) { let [mut a, mut b, mut c, mut d] = *v; for &m in s { d ^= m;
+    for _ in 0..2 { a = a.wrapping_add(b); b = b.rotate_left(13); b ^= a; a = a.rotate_left(32); c = c.wrapping_add(d); d = d.rotate_left(16); d ^= c;
+        a = a.wrapping_add(d); d = d.rotate_left(21); d ^= a; c = c.wrapping_add(b); b = b.rotate_left(17); b ^= c; c = c.rotate_left(32); } a ^= m; } *v = [a, b, c, d]; }
+#[no_mangle] pub fn add_words(r: &mut [u64], a: &[u64], b: &[u64]) -> u64 { let mut c = 0u64; for ((z, &x), &y) in r.iter_mut().zip(a).zip(b) { let t = x as u128 + y as u128 + c as u128; *z = t as u64; c = (t >> 64) as u64; } c }
+#[no_mangle] pub fn add_flag(r: &mut [u64], a: &[u64], b: &[u64]) -> bool { let mut c = false; for ((z, &x), &y) in r.iter_mut().zip(a).zip(b) { let (t, p) = x.overflowing_add(y); let (t, q) = t.overflowing_add(c as u64); *z = t; c = p | q; } c }
+#[no_mangle] pub fn sub_flag(r: &mut [u32], a: &[u32], b: &[u32]) -> bool { let mut c = false; for ((z, &x), &y) in r.iter_mut().zip(a).zip(b) { let (t, p) = x.overflowing_sub(y); let (t, q) = t.overflowing_sub(c as u32); *z = t; c = p | q; } c }
+#[no_mangle] #[target_feature(enable = "adx")] pub unsafe fn add_intrinsic(r: *mut u64, a: *const u64, b: *const u64, n: usize) -> u8 { let (mut c, mut i) = (0u8, 0); while i < n { c = core::arch::x86_64::_addcarry_u64(c, *a.add(i), *b.add(i), &mut *r.add(i)); i += 1; } c }
+"""
+
+# name -> (property, facts the proof has to state about some law)
+LAWS = {
+    "sum_bytes": ("sum", {}), "xor_words": ("xor", {}), "or_words": ("or", {}), "min_words": ("min", {}), "max_signed": ("max", {}), "product": ("product", {}), "count_above": ("count", {}),
+    "saturating": ("saturating sum", {}), "dot_i16": ("dot product", {}), "fletcher": ("sum of sums", {}), "poly31": ("polynomial", {"factors": [31]}), "decimal": ("polynomial", {"factors": [10]}),
+    "horner": ("polynomial", {}), "crc_low": ("gf2", {"polynomial": "0xedb88320", "bit_order": "lsb_first", "bits_per_turn": 8}), "crc_high": ("gf2", {"polynomial": "0x1021", "bit_order": "msb_first"}),
+    "fibonacci": ("linear system", {"matrix": [[1, 1], [1, 0]]}), "same_prefix": ("compare", {}), "stop_byte": ("search", {}), "fill_words": ("fill", {}), "keep_above": ("filter", {}), "xor_key": ("map", {}),
+    "histogram": ("update by index", {}), "follow": ("chase", {}), "quoted": ("state machine", {"states": 3}), "comments": ("state machine", {"states": 5}), "mod_seven": ("state machine", {"states": 7}),
+    "sip_rounds": ("arx", {"words": 4, "bits": 64, "rounds": 2, "inputs": 2, "rotations": [13, 16, 17, 21, 32, 32]}), "add_words": ("carry chain", {"word_bits": 64}),
+    "add_flag": ("carry chain", {"word_bits": 64}), "sub_flag": ("carry chain", {"word_bits": 32}), "add_intrinsic": ("carry chain", {"word_bits": 64}),
+}
+
+# Look like the function named after the underscore, with one thing different.
+NOT_LAWS_RS = r"""
+#[no_mangle] pub fn average__sum_bytes(s: &[u8]) -> u64 { let mut t = 0u64; for &b in s { t = t.wrapping_add(b as u64) / 2; } t }
+#[no_mangle] pub fn square__product(s: &[u32]) -> u32 { let mut t = 1u32; for &b in s { t = t.wrapping_mul(t).wrapping_add(b); } t }
+#[no_mangle] pub fn signed_clamp__saturating(s: &[i8]) -> i8 { let mut t = 0i8; for &b in s { t = t.saturating_add(b); } t }
+#[no_mangle] pub fn last_wins__min_words(s: &[u32]) -> u32 { let mut t = !0; for &b in s { if b < t { t = b; } else { t = t.wrapping_add(1); } } t }
+#[no_mangle] pub fn eleven__decimal(s: &[u8]) -> u64 { let mut v = 0u64; for &b in s { let d = b.wrapping_sub(b'0'); if d > 9 { break; } v = v.wrapping_mul(11).wrapping_add(d as u64); } v }
+#[no_mangle] pub fn one_bit__crc_low(mut c: u32, s: &[u8]) -> u32 { for &b in s { c ^= b as u32; for _ in 0..8 { c = (c >> 1) ^ (0xedb88322 & 0u32.wrapping_sub(c & 1)); } } c }
+#[no_mangle] pub fn plus__crc_low(mut c: u32, s: &[u8]) -> u32 { for &b in s { c = c.wrapping_add(b as u32); for _ in 0..8 { c = (c >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(c & 1)); } } c }
+#[no_mangle] pub fn one_move__quoted(s: &[u8]) -> u8 { let mut st = 0u8; for &b in s { st = match (st, b) { (0, b'"') => 1, (0, _) => 0, (1, b'\\') => 2, (1, b'"') => 0, (1, _) => 1, (_, b'\n') => 0, _ => 1 }; } st }
+#[no_mangle] pub fn sixth__mod_seven(s: &[u8]) -> u32 { let mut r = 0u32; for &b in s { r = (r * 2 + (b & 1) as u32) % 6; } r }
+#[no_mangle] pub fn rotate__sip_rounds(v: &mut [u64; 4], s: &[u64]) { let [mut a, mut b, mut c, mut d] = *v; for &m in s { d ^= m;
+    for _ in 0..2 { a = a.wrapping_add(b); b = b.rotate_left(13); b ^= a; a = a.rotate_left(32); c = c.wrapping_add(d); d = d.rotate_left(16); d ^= c;
+        a = a.wrapping_add(d); d = d.rotate_left(20); d ^= a; c = c.wrapping_add(b); b = b.rotate_left(17); b ^= c; c = c.rotate_left(32); } a ^= m; } *v = [a, b, c, d]; }
+#[no_mangle] pub fn no_carry__add_words(r: &mut [u64], a: &[u64], b: &[u64]) -> u64 { let mut c = 0u64; for ((z, &x), &y) in r.iter_mut().zip(a).zip(b) { let t = x as u128 + y as u128; *z = (t as u64) ^ c; c = (t >> 64) as u64; } c }
+#[no_mangle] pub fn other_matrix__fibonacci(s: &[u32]) -> u32 { let (mut a, mut b) = (0u32, 1u32); for &x in s { let t = a.wrapping_add(b.wrapping_mul(2)).wrapping_add(x); a = b; b = t; } b }
+"""
+
+PIECES_RS = r"""
+static HEX: [u8; 16] = *b"0123456789abcdef";
+static REVERSED: [u8; 256] = { let mut t = [0u8; 256]; let mut i = 0; while i < 256 { t[i] = (i as u8).reverse_bits(); i += 1; } t };
+static CLASS: [u8; 256] = { let mut t = [0u8; 256]; let mut i = 0; while i < 256 { let b = i as u8; t[i] = (b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'{' || b == b'}' || b == b',' || b == b':') as u8; i += 1; } t };
+static CASTAGNOLI: [u32; 256] = low_table(0x82f63b78);
+#[no_mangle] pub fn sbox_affine(b: u8) -> u8 { b ^ b.rotate_left(1) ^ b.rotate_left(2) ^ b.rotate_left(3) ^ b.rotate_left(4) ^ 0x63 }
+#[no_mangle] pub fn reverse_table(b: u8) -> u8 { REVERSED[b as usize] }
+#[no_mangle] pub fn hex_low(b: u8) -> u8 { HEX[(b & 15) as usize] }
+#[no_mangle] pub fn hex_high(b: u8) -> u8 { HEX[(b >> 4) as usize] }
+#[no_mangle] pub fn is_class(b: u8) -> bool { CLASS[b as usize] != 0 }
+#[no_mangle] pub fn is_class_code(b: u8) -> bool { matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'{' | b'}' | b',' | b':') }
+#[no_mangle] pub fn gather(x: u32) -> u32 { (x & 1) | (x >> 3 & 2) | (x >> 6 & 4) | (x >> 9 & 8) }
+#[no_mangle] pub fn scatter_bits(x: u8) -> u64 { let x = x as u64; (x & 1) | (x & 2) << 7 | (x & 4) << 14 | (x & 8) << 21 | (x & 16) << 28 }
+#[no_mangle] pub fn carryless(x: u32) -> u64 { let x = x as u64; x ^ x << 1 ^ x << 5 ^ x << 12 }
+#[no_mangle] pub fn swap_bytes(x: u32) -> u32 { (x << 24) | (x << 8 & 0xff0000) | (x >> 8 & 0xff00) | (x >> 24) }
+#[no_mangle] pub fn swar_max(x: u64) -> bool { let t = x & 0x7f7f7f7f7f7f7f7f; ((t + 0x7f7f7f7f7f7f7f7f) | x) & 0x8080808080808080 != 0x8080808080808080 }
+#[no_mangle] pub fn average_up(a: u8, b: u8) -> u8 { ((a as u16 + b as u16 + 1) >> 1) as u8 }
+#[no_mangle] pub fn average_bits(a: u8, b: u8) -> u8 { (a | b) - ((a ^ b) >> 1) }
+#[no_mangle] pub fn crc_step(c: u32, b: u8) -> u32 { (c >> 8) ^ CASTAGNOLI[((c ^ b as u32) & 255) as usize] }
+#[no_mangle] pub fn borrow_out(a: u64, b: u64, c: bool) -> bool { let (t, x) = a.overflowing_sub(b); let (_, y) = t.overflowing_sub(c as u64); x | y }
+#[no_mangle] pub fn weights(p: &[u8; 4]) -> u32 { p[0] as u32 * 4 + p[1] as u32 * 9 + p[2] as u32 * 2 + p[3] as u32 }
+#[no_mangle] pub fn until_dead(s: &[u8], mut st: u8) -> u8 { for &b in s { if st == 9 { break; } st = match (st & 1, b) { (0, b'!') => 9, (0, b'"') => 1, (0, _) => 0, (_, b'"') => 0, _ => 1 }; } st }
+#[no_mangle] pub fn choose(x: u32, c: bool) -> u32 { let t = (x >> 9).wrapping_add(1980) << 9 | x & 511; if c { t } else { 0 } }
+#[no_mangle] pub fn plain(x: u32, y: u32) -> u32 { (x.wrapping_mul(0x9e3779b1) ^ y).wrapping_add(x >> 7).wrapping_mul(y | 1) }
+"""
+
+# name -> instruction, or None where there must not be one
+PIECES = {"sbox_affine": "gf2p8affineqb", "reverse_table": "gf2p8affineqb", "hex_low": "pshufb", "hex_high": "pshufb", "is_class": "pshufb_pair", "is_class_code": "pshufb_pair", "gather": "pext",
+          "scatter_bits": "pdep", "carryless": "pclmulqdq", "swar_max": "any_byte_equal", "average_bits": "pavg", "crc_step": "crc32", "borrow_out": "sbb_borrow",
+          "weights": "pmaddubsw", "plain": None, "choose": None}
+
+CODEC_RS = r"""
+fn nibble(n: u8) -> u8 { match n { 0 => b'0', 1 => b'1', 2 => b'2', 3 => b'3', 4 => b'4', 5 => b'5', 6 => b'6', 7 => b'7', 8 => b'8', 9 => b'9', 10 => b'a', 11 => b'b', 12 => b'c', 13 => b'd', 14 => b'e', _ => b'f' } }
+fn value(b: u8) -> Option<u8> { match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None } }
+#[no_mangle] pub fn encode_four(d: &mut [u8; 8], s: &[u8; 4]) { let mut i = 0; while i < 4 { d[2 * i] = nibble(s[i] >> 4); d[2 * i + 1] = nibble(s[i] & 15); i += 1; } }
+#[no_mangle] pub fn decode_two(s: &[u8; 4]) -> Option<u16> { let (a, b) = (value(s[0])?, value(s[1])?); let (c, d) = (value(s[2])?, value(s[3])?); Some((a as u16) << 12 | (b as u16) << 8 | (c as u16) << 4 | d as u16) }
+#[no_mangle] pub fn all_token(s: &[u8; 4]) -> bool { let ok = |b: u8| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'); ok(s[0]) && ok(s[1]) && ok(s[2]) && ok(s[3]) }
+#[no_mangle] pub fn days(m: u8) -> u8 { match m & 15 { 1 => 31, 2 => 28, 3 => 31, 4 => 30, 5 => 31, 6 => 30, 7 => 31, 8 => 31, 9 => 30, 10 => 31, 11 => 30, 12 => 31, _ => 0 } }
+#[no_mangle] pub fn upper_four(d: &mut [u8; 4], s: &[u8; 4]) { let mut i = 0; while i < 4 { let b = s[i]; d[i] = if b >= b'a' && b <= b'z' { b - 32 } else { b }; i += 1; } }
+"""
+
+# The first three have a panic that LLVM keeps and nothing can reach. In the others something reaches it.
+GUARD_RS = r"""
+#[no_mangle] pub fn dead_average(a: u32, b: u32, t: &[u32; 4]) -> u32 { let m = (a & b) + ((a ^ b) >> 1); let lo = if a < b { a } else { b }; if m < lo { panic!() } t[(m & 3) as usize] ^ lo }
+#[no_mangle] pub fn dead_chunks(s: &[u8]) -> u32 { let (n, mut i, mut t) = (s.len() / 4, 0, 0u32); while i < n { t = t.wrapping_mul(33) ^ s[4 * i + 3] as u32 ^ (s[4 * i] as u32) << 8; i += 1; } t }
+#[no_mangle] pub fn dead_thirds(s: &[u8]) -> u32 { let (n, mut i, mut t) = (s.len() / 3, 0, 0u32); while i < n { t = t.wrapping_mul(33) ^ s[3 * i + 2] as u32; i += 1; } t }
+#[no_mangle] pub fn live_rare(s: &[u8; 4], i: u64) -> u8 { if i.wrapping_mul(0x9e3779b97f4a7c15) == 0x123456789abcdef1 { panic!() } s[(i & 3) as usize] }
+#[no_mangle] pub fn live_state(s: &[u8], stop: u32) -> u32 { let (mut t, mut p) = (0u32, 7u32); for &b in s { if t == 0x1234567 { panic!() } p = p.wrapping_mul(5); t = (t ^ b as u32).wrapping_mul(0x01000193) ^ p; } t ^ stop }
+#[no_mangle] pub fn live_off_by_one(s: &[u8]) -> u32 { let (n, mut i, mut t) = (s.len() / 4, 0, 0u32); while i < n { t = t.wrapping_mul(33) ^ s[4 * i + 4] as u32; i += 1; } t }
+#[no_mangle] pub fn live_average(a: u32, b: u32, t: &[u32; 4]) -> u32 { let m = (a & b) + ((a ^ b) >> 1); let lo = if a < b { a } else { b }; if m <= lo { panic!() } t[(m & 3) as usize] ^ lo }
+"""
+
+
+def job_discover(c, *others):
+    """Everything the plug-ins get through the gate: (who, kind of claim, what was proved, the claim)."""
+    r, proofs = hacks.discover(region.RegionContract(c, None, {}))
+    return [(p.candidate.hack, type(p.candidate.claim).__name__, p.summary or p.candidate.note, p.candidate.claim, p.requires) for p in proofs], r.contract, sum(p.queries for p in proofs), sum(p.rewritten for p in proofs)
+
+
+def job_gate(c, claims):
+    out = [hacks.gate(region.RegionContract(c), hacks.Candidate("test", x)) for x in claims]
+    return [(p.proved, p.reason, p.summary) for p in out], sum(p.queries for p in out), sum(p.rewritten for p in out)
+
+
+def job_associative(op, w):
+    """(is it associative, does it have the unit laws.py says)"""
+    b = verify.Builder()
+    x, y, z = (b.sym(n, w) for n in "xyz")
+    f = lambda p, q: b.apply(op, w, [p, q])  # noqa: E731
+    again = b.apply("uadd_sat", w, [y, z]) if op == "usub_sat" else f(y, z)  # t - x - y is t - (x + y), with a sum that stops at the top
+    unit = b.const(w, laws.unit(op, w) if op in laws.UNITS or op in ("smin", "smax") else 0)
+    return verify.prove(b, [], b.eq(f(f(x, y), z), f(x, again)), verify.Stats()), verify.prove(b, [], b.eq(f(x, unit), x), verify.Stats())
+
+
+def job_audit(c, claim):
+    return audit.audit(c, claim), 0, 1
+
+
+def together(jobs):
+    """Results of (function, arguments) in the pool, in order."""
+    waiting = [Answer(fn, args) for fn, *args in jobs]
+    return [w.result() for w in waiting]
+
+
+class Discovery(unittest.TestCase):
+    """The general plug-ins: what they find is right, what looks similar is not taken for it, and a wrong claim
+    about any of it is refused. No function name reaches a plug-in: contracts are renamed first."""
+
+    @classmethod
+    def setUpClass(cls):
+        sources = {"laws": LAWS_RS, "not-laws": NOT_LAWS_RS, "pieces": PIECES_RS, "codec": CODEC_RS, "guard": GUARD_RS}
+        with ThreadPoolExecutor(CORES) as t:
+            jobs = {(k, o): t.submit(compile_rust, "discover-" + k, HEAD + text, o) for k, text in sources.items() for o in (LEVELS if k == "laws" else ("2",))}
+        cls.built = {k: v.result() for k, v in jobs.items()}
+        cls.contracts, keys = {}, []
+        for k, out in cls.built.items():
+            for name, c in by_function(out).items():
+                if not name.startswith("rust_") and c["contract_complete"]:
+                    c = copy.deepcopy(c)
+                    c["metadata"].update(function="f", demangled="f", module="m", source="")  # nothing to recognize it by
+                    cls.contracts[*k, name] = c
+                    keys.append((*k, name))
+        cls.found = {k: Answer(job_discover, (cls.contracts[k],)) for k in keys}
+
+    def law(self, *key):
+        """(what was proved, the claim, the contract it is about) for the plug-in that explains loops."""
+        proofs, c, *_ = self.found[key].result()
+        return next(((what, claim, c) for by, says, what, claim, _ in proofs if says == "Law"), (None, None, c))
+
+    def test_laws_of_loops(self):
+        for o in LEVELS:
+            for name, (what, facts) in LAWS.items():
+                with self.subTest(function=name, level=o):
+                    if ("laws", o, name) not in self.contracts:
+                        self.assertIn(o, "13s", "no complete contract")  # unrolled or called out of line
+                        continue
+                    got, claim, _ = self.law("laws", o, name)
+                    self.assertIsNotNone(got, "nothing found")
+                    if got["property"] != what:
+                        self.assertNotEqual(o, "2", got)  # other levels may turn it into something else that is true
+                        continue
+                    self.assertEqual(got["tier"], "identified", got)
+                    self.assertTrue(not facts or any(facts.items() <= law.items() for law in got["laws"]), got["laws"])
+        at_two = [self.law("laws", "2", n)[0] for n in LAWS]
+        self.assertEqual([w and w["property"] for w in at_two], [w for w, _ in LAWS.values()])
+
+    def test_what_is_said_about_them(self):
+        """Details computed by the checker, compared with what the source says."""
+        stop = self.law("laws", "2", "stop_byte")[0]
+        self.assertEqual({o["bytes"] for o in stop["outputs"].values() if "bytes" in o}, {"00-1f", "22 5c"})
+        digits = self.law("laws", "2", "decimal")[0]
+        self.assertIn("00-2f 3a-ff", [o.get("bytes") for o in digits["outputs"].values()])
+        machine = next(law for law in self.law("laws", "2", "quoted")[0]["laws"] if law["law"] == "fsm")
+        moves = {row[0]: to for row, to in machine["moves"]}
+        self.assertEqual(moves, {0: {"0": "00-21 23-ff", "1": "22"}, 1: {"0": "22", "1": "00-21 23-5b 5d-ff", "2": "5c"}, 2: {"1": "00-ff"}})
+        self.assertEqual(next(law for law in self.law("laws", "2", "mod_seven")[0]["laws"] if law["law"] == "fsm")["input_classes"], 2)
+
+    def test_a_wrong_copy_is_not_mistaken_for_the_original(self):
+        jobs, names = [], []
+        for (kind, o, name), c in self.contracts.items():
+            if kind != "not-laws":
+                continue
+            original, claim, _ = self.law("laws", "2", name.split("__")[1])
+            got, _, settled = self.law(kind, o, name)
+            with self.subTest(function=name):
+                strip = lambda w: w and [{k: v for k, v in law.items() if k != "states" or law["law"] == "fsm"} for law in w["laws"]]  # noqa: E731
+                self.assertNotEqual(strip(got), strip(original))
+                self.assertFalse(got and got["property"] in ("sum", "product", "saturating sum", "min", "carry chain"), got)
+            names.append(name)
+            jobs.append((job_gate, settled, [claim]))
+        self.assertEqual(len(jobs), NOT_LAWS_RS.count("no_mangle"))
+        for name, (answers, *_) in zip(names, together(jobs)):
+            with self.subTest(claim_of_the_original_about=name):
+                self.assertFalse(answers[0][0], answers)
+                self.assertNotIn("the region", answers[0][1])  # refused for what it says, not for the contract
+
+    def test_damaged_claims_are_refused(self):
+        """Every proved claim agrees with concrete runs. Of the damaged ones none that a run contradicts gets through."""
+        cases = [(k, claim, c) for k in self.found if k[1] == "2" for _, says, _, claim, _ in self.found[k].result()[0] for c in [self.found[k].result()[1]] if says != "Named"]
+        self.assertGreater(len(cases), 60)
+        tally = {}
+        for (key, claim, _), (r, *_) in zip(cases, together([(job_audit, c, claim) for _, claim, c in cases])):
+            with self.subTest(function=key[2], claim=type(claim).__name__):
+                self.assertIsNone(r["wrong"])
+                for what, accepted, shown in r["damaged"]:
+                    self.assertFalse(accepted and shown, (what, shown))
+                    tally.setdefault(what, [0, 0])[accepted] += 1
+        for what in ("reduce: operator", "affine: factor", "affine: matrix entry", "gf2: matrix bit", "fsm: transition", "fsm: missing state", "rounds: step", "carry: sign", "cover: op", "guard: other value"):
+            with self.subTest(damage=what):  # what is accepted now and then is true in another way: `or` for `umax` on one bit
+                self.assertGreater(tally[what][0], 3 * tally[what][1])
+
+    def test_malformed_claims_are_refused(self):
+        _, claim, c = self.law("laws", "2", "crc_low")
+        p = dict(claim.states[-1])
+        wrong = [laws.Law(), laws.Law((p, p)), laws.Law(({**p, "columns": p["columns"][:-1]},)), laws.Law(({**p, "columns": [1 << 40] * 32},)), laws.Law(({**p, "states": [77]},)), laws.Law(({**p, "law": "check"},)),
+                 laws.Law(({**p, "law": "__init__"},)), laws.Law(({"law": "lag", "states": p["states"]},)), laws.Law(({"law": "iterate", "states": p["states"]},)), laws.Law(({"law": "reduce", "states": p["states"], "op": "sub"},)),
+                 laws.Law(({"law": "affine", "states": p["states"], "cases": []},)), laws.Law(({"law": "affine", "states": p["states"], "cases": [[["const", 8, 1], 1], [None, 1]]},)), laws.Law(7), laws.Law((7,)), laws.Law(None, None, None),
+                 laws.Law(({"law": "fsm", "states": p["states"], "set": [[0]]},)), laws.Law(({"law": "fsm", "states": p["states"], "set": []},)), laws.Law(({"law": "bitwise", "states": p["states"]},)),
+                 laws.Law(({"law": "rounds", "states": p["states"], "steps": [], "out": [0]},)), laws.Law(({"law": "carry", "states": p["states"], "store": 0, "total": ["turn"]},)),
+                 laws.Cover(0, (), "popcnt"), laws.Cover(-1, (0,), "popcnt"), laws.Cover(10 ** 9, (0,), "popcnt"), laws.Cover(5, (4,), "nop"), laws.Cover(5, (4,), "rol", {"cl": 1}), laws.Cover(5, (4,), "rol", None),
+                 laws.DeadGuard("exit", 99), laws.DeadGuard("exit", -1), laws.DeadGuard("proof", 0), laws.DeadGuard("exit", 0, 7), laws.DeadGuard("node", None), laws.DeadGuard("exit", 0), laws.DeadGuard("exit", 0, 1)]
+        for w, (ok, reason, _) in zip(wrong, together([(job_gate, c, wrong)])[0][0]):
+            with self.subTest(claim=str(w)[:90]):
+                self.assertFalse(ok)
+                self.assertNotIn("the region", reason)
+
+    def test_a_law_about_a_loop_that_never_goes_on_is_refused(self):
+        """From state 9 every turn is the last one, so anything at all is true of the next state."""
+        c = self.contracts["pieces", "2", "until_dead"]
+        state = next(i for i, p in enumerate(c["body"]["phis"]) if c["body"]["nodes"][p["node"]]["w"] == 8)
+        counter = [i for i, p in enumerate(c["body"]["phis"]) if i != state and not p["affine"]]
+        self.assertEqual(counter, [])
+        claim = lambda *values: laws.Law(({"law": "fsm", "states": [state], "set": [[v] for v in values]},))  # noqa: E731
+        dead, open_set, whole = together([(job_gate, c, [claim(9), claim(0, 9), claim(0, 1, 9)])])[0][0]
+        self.assertIn("never goes on", dead[1])
+        self.assertIn("leave the set", open_set[1])
+        self.assertTrue(whole[0], whole[1])
+
+    def test_a_turn_has_exactly_one_way_out(self):
+        """The laws read an exit as 'none of the others was taken', so the contract has to prove that."""
+        c = self.contracts["laws", "2", "stop_byte"]
+        self.assertTrue(apart(verify.check_self, c).ok)
+        wrong = {}
+        for value in (0, 1):
+            for i in range(len(c["exits"])):
+                x = copy.deepcopy(c)
+                x["body"]["nodes"].append({"op": "const", "w": 1, "v": str(value)})
+                x["exits"][i]["cond"] = len(x["body"]["nodes"]) - 1
+                wrong[f"exit {i} is {value}"] = x
+            x = copy.deepcopy(c)
+            x["body"]["nodes"].append({"op": "const", "w": 1, "v": str(value)})
+            x["body"]["backedge"] = len(x["body"]["nodes"]) - 1
+            wrong[f"back edge is {value}"] = x
+        for (name, x), (ok, problems, *_) in zip(wrong.items(), together([(job_check, x) for x in wrong.values()])):
+            with self.subTest(name):
+                self.assertFalse(ok)
+                self.assertTrue(any("exits overlap or leave a case out" in str(p) for p in problems), problems)
+
+    def test_what_a_claim_says_about_itself_is_not_repeated(self):
+        """A formula that does not hold is dropped, and a summary is never copied from the claim."""
+        got, claim, c = self.law("laws", "2", "stop_byte")
+        lie = laws.Law(claim.states, tuple((f"exit {i}", ["const", 1, i & 1]) for i in range(4)) + (("exit 0", ["node", 10 ** 6]),), claim.bounds)
+        (ok, _, summary), = together([(job_gate, c, [lie])])[0][0]
+        self.assertTrue(ok)
+        self.assertEqual({k: o.get("bytes") for k, o in summary["outputs"].items()}, {k: o.get("bytes") for k, o in got["outputs"].items()})
+        with self.assertRaises(TypeError):
+            type("Sneaky", (algebra.LoopAlgebra,), {"verify": lambda self, region, candidate: True})
+
+    def test_reductions_are_associative(self):
+        """What makes a proved `reduce` a parallel reduction: the operator is associative and has its unit."""
+        jobs = [(op, w) for op in (*laws.UNITS, "smin", "smax") for w in ((8, 32) if op != "mul" else (6,))]
+        for (op, w), got in zip(jobs, together([(job_associative, *j) for j in jobs])):
+            with self.subTest(op=op, w=w):
+                self.assertEqual(got, (True, True))
+        self.assertEqual(apart(job_associative, "sadd_sat", 8), (False, True))  # and so it is not on the list
+
+    def test_pieces_that_are_one_instruction(self):
+        for name, op in PIECES.items():
+            with self.subTest(function=name):
+                proofs, c, *_ = self.found["pieces", "2", name].result()
+                got = [(what["instruction"], claim) for by, says, what, claim, _ in proofs if says == "Cover"]
+                if op is None:
+                    self.assertEqual(got, [])
+                    continue
+                self.assertIn(op, [g for g, _ in got])
+        claim = next(claim for _, says, _, claim, _ in self.found["pieces", "2", "sbox_affine"].result()[0] if says == "Cover")
+        self.assertEqual((claim.params["matrix"], claim.params["constant"]), ([0xf1, 0xe3, 0xc7, 0x8f, 0x1f, 0x3e, 0x7c, 0xf8], 0x63))  # the matrix of FIPS 197
+        claim = next(claim for _, says, _, claim, _ in self.found["pieces", "2", "gather"].result()[0] if says == "Cover")
+        self.assertEqual(claim.params, {"mask": 0x1111})
+
+    def test_every_single_bit_of_an_instruction_matters(self):
+        """Off by one bit in a matrix, a mask, a factor or a table: refused."""
+        jobs, names = [], []
+        for name in ("sbox_affine", "gather", "scatter_bits", "carryless", "hex_low", "hex_high", "reverse_table"):
+            proofs, c, *_ = self.found["pieces", "2", name].result()
+            claim = next(claim for _, says, _, claim, _ in proofs if says == "Cover")
+            (key, value), *_ = claim.params.items()
+            bad = []
+            if isinstance(value, list):
+                for i in range(len(value)):
+                    for bit in range(8):
+                        bad.append({**claim.params, key: value[:i] + [value[i] ^ 1 << bit] + value[i + 1:]})
+            else:
+                bad = [{**claim.params, key: value ^ 1 << bit} for bit in range(20 if name == "gather" else 13 if name == "carryless" else 33)]
+            names.append(name)
+            jobs.append((job_gate, c, [claim, *(laws.Cover(claim.root, claim.leaves, claim.op, x) for x in bad)]))
+        for name, (answers, *_) in zip(names, together(jobs)):
+            with self.subTest(function=name):
+                self.assertTrue(answers[0][0], answers[0])
+                self.assertEqual([a for a in answers[1:] if a[0]], [])
+                self.assertGreater(len(answers), 12)
+
+    def test_instructions_are_what_the_processor_does(self):
+        """Every entry of isa.SPECS against the machine this runs on. vpternlog needs AVX-512: against its definition."""
+        rng, cases = random.Random(5), processor_cases()
+        self.assertEqual({op for op, *_ in cases} | {"vpternlog"}, set(isa.SPECS))
+        out = WORK / "isa"
+        out.mkdir()
+        (out / "isa.c").write_text(PROCESSOR_C + "\n".join(f"void f{i}(const u64 *in, u64 *out) {{ {code} }}" for i, (*_, code) in enumerate(cases)))
+        run(["gcc", "-O1", "-march=native", "-shared", "-fPIC", "-o", out / "isa.so", out / "isa.c"])
+        machine = ct.CDLL(str(out / "isa.so"))
+        for i, (op, w, widths, params, _) in enumerate(cases):
+            with self.subTest(instruction=op, bits=w, inputs=widths, constants=str(params)[:60]):
+                b = verify.Builder()
+                args = [b.sym(f"a{j}", n) for j, n in enumerate(widths)]
+                spec = isa.SPECS[op](b, w, args, **params)
+                self.assertEqual(spec.w, w)
+                for j in range(400):
+                    values = [fingerprint.interesting(rng, n, j) for n in widths]
+                    if j % 4 == 3:
+                        values = [values[0] + rng.choice((0, 0, 1, -1)) & verify.mask(n) for n in widths]
+                    given, got = (ct.c_uint64 * 40)(), (ct.c_uint64 * 4)()
+                    for k, v in enumerate(values):  # an input wider than 64 bits fills the next places too
+                        given[k], given[k + 1] = v & verify.mask(64), given[k + 1] if widths[k] <= 64 else v >> 64
+                    machine[f"f{i}"](given, got)
+                    want = (got[0] | got[1] << 64) & verify.mask(w)
+                    have, = verify.run_terms([spec], lambda s, values=values: values[int(s.val[1:])], None)
+                    self.assertEqual(have, want, [hex(v) for v in values])
+        b = verify.Builder()
+        spec = isa.SPECS["vpternlog"](b, 8, [b.const(8, 0xf0), b.const(8, 0xcc), b.const(8, 0xaa)], imm=0x9d)
+        self.assertEqual(spec.val, 0x9d)
+
+    def test_branchless_codecs(self):
+        for name in ("encode_four", "decode_two", "all_token", "days", "upper_four"):
+            with self.subTest(function=name):
+                proofs, c, *_ = self.found["codec", "2", name].result()
+                got = [(what, claim) for by, says, what, claim, _ in proofs if by == "branchless_codec"]
+                self.assertEqual(len(got), 1, [p[:2] for p in proofs])
+                what, claim = got[0]
+                self.assertLess(what["operations_after"], what["operations_before"] - 2)
+                self.assertEqual(len(claim.contract["exits"]), len(c["exits"]))
+                self.assertIsNone(audit.differs(c, claim.contract)[0])
+                self.assertGreater(audit.differs(c, claim.contract)[1], 100)
+        library, c = self.built["codec", "2"] / "lib.so", self.found["codec", "2", "days"].result()
+        same = next(claim for by, _, _, claim, _ in c[0] if by == "branchless_codec").contract
+        for m in range(256):  # the shorter contract against the machine code
+            self.assertEqual(verify.run_concrete(same, [m], {}), [call(library, "days", [m], ct.c_uint8)])
+
+    def test_a_codec_with_one_wrong_character_is_refused(self):
+        """The shorter version with one constant or one table entry changed by one. Some of them do not matter, an entry
+        for a byte that ends in None for one: only versions that a concrete run tells from the original count."""
+        jobs, names = [], []
+        for name in ("encode_four", "decode_two", "all_token", "days", "upper_four"):
+            proofs, c, *_ = self.found["codec", "2", name].result()
+            good = next(claim for by, _, _, claim, _ in proofs if by == "branchless_codec").contract
+            bad = []
+            for j, g in enumerate(good["globals"][len(c["globals"]):], len(c["globals"])):
+                for at in (*range(0, g["size"], 1 + g["size"] // 12), *{e for e in (0x2f, 0x30, 0x39, 0x3a, 0x40, 0x41, 0x5b, 0x60, 0x66, 0x7a, 0x7b) if e < g["size"]}):
+                    other = copy.deepcopy(good)
+                    data = bytearray.fromhex(g["bytes"])
+                    data[at] ^= 1
+                    other["globals"][j]["bytes"] = data.hex()
+                    bad.append(hacks.SameAs(other))
+            for i, n in enumerate(good["body"]["nodes"]):
+                if n["op"] == "const" and n["w"] >= 8 and int(n["v"]) > 1:
+                    other = copy.deepcopy(good)
+                    other["body"]["nodes"][i]["v"] = str(int(n["v"]) ^ 1)
+                    bad.append(hacks.SameAs(other))
+            wrong = [x for x in bad if audit.differs(c, x.contract)[0]]
+            with self.subTest(function=name):
+                self.assertGreater(len(wrong), 5)
+            for x in random.Random(1).sample(wrong, min(12, len(wrong))):
+                names.append(name)
+                jobs.append((job_gate, c, [x]))
+        for name, (answers, *_) in zip(names, together(jobs)):
+            with self.subTest(function=name):
+                self.assertFalse(answers[0][0])
+                self.assertNotIn("the region", answers[0][1])
+
+    def test_dead_guards(self):
+        """A panic nobody can reach is found. One that a single input in 2^64 reaches never is."""
+        for name in (line.split("fn ")[1].split("(")[0] for line in GUARD_RS.splitlines() if "fn " in line):
+            with self.subTest(function=name):
+                proofs, c, *_ = self.found["guard", "2", name].result()
+                exits = {i for i, x in enumerate(c["exits"]) if x["target_kind"] == "noreturn_panic"}
+                dead = {claim.index for _, says, _, claim, _ in proofs if says == "DeadGuard" and claim.what == "exit"} & exits
+                self.assertTrue(exits, "LLVM removed the panic, nothing is tested")
+                if name.startswith("dead"):
+                    self.assertEqual(dead, exits)
+                    continue
+                self.assertEqual(dead, set())
+                for ok, reason, _ in together([(job_gate, c, [laws.DeadGuard("exit", i) for i in exits])])[0][0]:
+                    self.assertFalse(ok)
+                    self.assertIn("the other way", reason)
+        # No sample ever takes the rare one: it is the proof that refuses, not the search.
+        c = self.contracts["guard", "2", "live_rare"]
+        turn = fingerprint.Turn(c, [x["cond"] for x in c["exits"] if x["target_kind"] == "noreturn_panic"], 200, 99)
+        self.assertGreater(len(turn.rows), 100)
+
+    def test_panics_of_the_corpus_that_can_happen_stay(self):
+        jobs = []
+        for key in (("corpus", "1"), ("corpus", "2"), ("beyond", "2")):
+            for c in schema.load(Shared.ready[key][0])[0]:
+                if c["contract_complete"] and any(x["target_kind"] == "noreturn_panic" for x in c["exits"]) and not any(e["kind"] == "loop_call" for e in c["effects"]):
+                    jobs.append((job_discover, c))
+        self.assertGreater(len(jobs), 15)
+        for proofs, c, *_ in together(jobs):
+            for by, says, what, claim, _ in proofs:
+                if says == "DeadGuard":
+                    with self.subTest(function=c["metadata"]["function"], claim=str(claim)):
+                        self.assertIsNone(audit.Oracle(c, claim, 5, 300).contradiction())
+
+    def test_fingerprints(self):
+        """The fast evaluator means what the checker means, changes nothing, and never refuses what is proved."""
+        some = [c for k, c in self.contracts.items() if k[1] == "2"] + [c for c in Shared.ready["corpus", "2"][1].values() if c["contract_complete"]]
+        compared = 0
+        for c in some:
+            before = digest(c)
+            s = fingerprint.signature(region.RegionContract(c))
+            self.assertTrue(s["complete"] and s["memory"] is not None and all(o["shape"] for o in s["outputs"]))
+            self.assertEqual(digest(c), before)
+            if c["kind"] != "acyclic_function" or c["effects"]:
+                continue
+            values = [n for x in c["exits"] for n in x.get("values", ())]
+            p = fingerprint.Program(c, values)
+            b, rng = verify.Builder(), random.Random(3)
+            r = verify.Region(c, b)
+            size = len(b.table)
+            for j in range(64):
+                row = tuple(fingerprint.interesting(rng, w, j) for _, _, w in p.atoms)
+                got = p.run([row])[0]
+                self.assertEqual(len(b.table), size)
+                args = [0] * len(c["args"])
+                for (_, i, _), v in zip(p.atoms, row):
+                    args[i] = v
+                want = verify.run_concrete(c, args, {})
+                if want is not None and len(c["returns"]) == 1:
+                    self.assertTrue(all(y is None or x == y for x, y in zip(got, want)), (c["metadata"], row))
+                    compared += 1
+            del r
+        self.assertGreater(compared, 300)
+        # one byte in: every value is tried
+        c = self.contracts["pieces", "2", "sbox_affine"]
+        self.assertEqual([r[0] for r in fingerprint.Program(c, c["exits"][0]["values"]).run([(v,) for v in range(256)])], [verify.run_concrete(c, [v], {})[0] for v in range(256)])
+        self.assertIn("linear over GF(2)", fingerprint.signature(region.RegionContract(c))["outputs"][-1]["seems"])
+
+    def test_an_error_in_a_plug_in_costs_only_that_plug_in(self):
+        class Broken(hacks.RegionHack):
+            name = "broken"
+
+            def accepts(self, region):
+                return True
+
+            def propose(self, region):
+                return {}["nothing"]
+        r = region.RegionContract(self.contracts["pieces", "2", "hex_low"])
+        proofs, refused = [], []
+        self.assertIn("KeyError", hacks.ask(Broken(), r, proofs, refused))
+        self.assertEqual((proofs, refused), ([], []))
+
+
+PROCESSOR_C = r"""
+#include <immintrin.h>
+#include <stdint.h>
+typedef uint64_t u64; typedef uint32_t u32; typedef uint16_t u16; typedef uint8_t u8;
+#define X(i) _mm_set_epi64x(0, in[i])
+#define XX(i) _mm_set_epi64x(in[(i) + 1], in[i])
+#define LOW(v) (u64)_mm_cvtsi128_si64(v)
+#define PUT(v) _mm_storeu_si128((__m128i *)out, v)
+static u64 total32(__m128i v) { v = _mm_hadd_epi32(v, v); v = _mm_hadd_epi32(v, v); return (u32)_mm_cvtsi128_si32(v); }
+static __m128i bytes(const u64 *in, int from, int step, int n) { u8 b[16] = {0}; for (int i = 0; i < n; i++) b[i] = in[from + step * i]; return _mm_loadu_si128((void *)b); }
+static __m128i words(const u64 *in, int from, int step, int n) { u16 b[8] = {0}; for (int i = 0; i < n; i++) b[i] = in[from + step * i]; return _mm_loadu_si128((void *)b); }
+"""
+
+
+def processor_cases():
+    """(instruction, bits of the result, bits of the inputs, constants, C code that runs it on `in` and fills `out`)."""
+    rng, out = random.Random(8), []
+    table = lambda v: "_mm_setr_epi8(" + ", ".join(f"(char){x}" for x in v) + ")"  # noqa: E731
+
+    def add(op, w, widths, code, **params):
+        out.append((op, w, widths, params, code))
+    for n, s in ((64, "u64"), (32, "u32")):
+        add("popcnt", n, [n], f"out[0] = _mm_popcnt_{s}(in[0]);")
+        add("tzcnt", n, [n], f"out[0] = _tzcnt_{s}(in[0]);")
+        add("lzcnt", n, [n], f"out[0] = _lzcnt_{s}(in[0]);")
+        add("bswap", n, [n], f"{s} x = in[0]; __asm__(\"bswap %0\" : \"+r\"(x)); out[0] = x;")
+        add("andn", n, [n, n], f"out[0] = _andn_{s}(in[0], in[1]);")
+        for op in ("blsi", "blsr", "blsmsk"):
+            add(op, n, [n], f"out[0] = _{op}_{s}(in[0]);")
+        add("bzhi", n, [n, 8], f"out[0] = _bzhi_{s}(in[0], in[1]);")
+        add("cmov", n, [1, n, n], f"{s} x = in[2]; __asm__(\"test %1, %1; cmovne %2, %0\" : \"+r\"(x) : \"r\"(({s})in[0]), \"r\"(({s})in[1]) : \"cc\"); out[0] = x;")
+        for _ in range(3):
+            m, start, size = rng.getrandbits(n) | 1, rng.randrange(n // 2), rng.randrange(1, n // 2)
+            add("pext", n, [n], f"out[0] = _pext_{s}(in[0], {m}ull);", mask=m)
+            add("pdep", n, [n], f"out[0] = _pdep_{s}(in[0], {m}ull);", mask=m)
+            add("bextr", n, [n], f"out[0] = _bextr_{s}(in[0], {start}, {size});", start=start, length=size)
+    add("tzcnt", 16, [16], "out[0] = __tzcnt_u16(in[0]);")
+    add("lzcnt", 16, [16], "out[0] = __lzcnt16(in[0]);")
+    for n, r, s in ((8, "b", "u8"), (16, "w", "u16"), (32, "l", "u32"), (64, "q", "u64")):
+        add("rol", n, [n, n], f"{s} x = in[0]; __asm__(\"rol{r} %%cl, %0\" : \"+r\"(x) : \"c\"((u8)(in[1] % {n})) : \"cc\"); out[0] = x;")
+        add("rol", n, [n], f"{s} x = in[0]; __asm__(\"rol{r} $3, %0\" : \"+r\"(x) : : \"cc\"); out[0] = x;", count=3)
+        for op, carry in (("adc", "adc_carry"), ("sbb", "sbb_borrow")):  # adding 255 to the carry byte puts it into the flag
+            code = f"{s} x = in[0]; u8 c = in[2]; __asm__(\"addb $255, %1; {op}{r} %2, %0; setc %1\" : \"+&q\"(x), \"+&q\"(c) : \"q\"(({s})in[1]) : \"cc\"); out[0] = "
+            add(op, n, [n, n, 1], code + "x;")
+            add(carry, 1, [n, n, 1], code + "c;")
+    add("mulx", 128, [64, 64], "unsigned long long hi; out[0] = _mulx_u64(in[0], in[1], &hi); out[1] = hi;")
+    add("mulx", 64, [32, 32], "u32 lo, hi; __asm__(\"mulxl %2, %0, %1\" : \"=r\"(lo), \"=r\"(hi) : \"r\"((u32)in[1]), \"d\"((u32)in[0])); out[0] = lo | (u64)hi << 32;")
+    for lane in (8, 16):
+        for op, fn in (("add_sat", "adds"), ("sub_sat", "subs")):
+            for sign, k in ((False, "epu"), (True, "epi")):
+                add(op, 64, [64, 64], f"out[0] = LOW(_mm_{fn}_{k}{lane}(X(0), X(1)));", signed=sign, lane=lane)
+        add("abs", lane, [lane], f"out[0] = LOW(_mm_abs_epi{lane}(X(0)));")
+        add("absdiff", lane, [lane, lane], f"out[0] = LOW(_mm_or_si128(_mm_subs_epu{lane}(X(0), X(1)), _mm_subs_epu{lane}(X(1), X(0))));")
+        add("pavg", lane, [lane, lane], f"out[0] = LOW(_mm_avg_epu{lane}(X(0), X(1)));")
+        add("pavg", lane, [lane, lane], f"__m128i m = _mm_set1_epi8(-1); out[0] = LOW(_mm_xor_si128(m, _mm_avg_epu{lane}(_mm_xor_si128(m, X(0)), _mm_xor_si128(m, X(1)))));", down=True)
+    add("abs", 32, [32], "out[0] = LOW(_mm_abs_epi32(X(0)));")
+    for lane in (8, 16, 32):
+        for op in ("min", "max"):
+            for sign, k in ((False, "epu"), (True, "epi")):
+                add(op, 64, [64, 64], f"out[0] = LOW(_mm_{op}_{k}{lane}(X(0), X(1)));", signed=sign, lane=lane)
+    by = rng.getrandbits(64)
+    add("pclmulqdq", 128, [64], f"PUT(_mm_clmulepi64_si128(X(0), _mm_set_epi64x(0, {by}ull), 0));", by=by)
+    add("pclmulqdq", 128, [64, 64], "PUT(_mm_clmulepi64_si128(X(0), X(1), 0));")
+    for _ in range(3):
+        matrix, constant = [rng.getrandbits(8) for _ in range(8)], rng.getrandbits(8)
+        add("gf2p8affineqb", 64, [64], f"out[0] = LOW(_mm_gf2p8affine_epi64_epi8(X(0), _mm_set1_epi64x({sum(r << 8 * (7 - i) for i, r in enumerate(matrix))}ull), {constant}));", matrix=matrix, constant=constant)
+        t, u = [rng.getrandbits(8) for _ in range(16)], [rng.getrandbits(8) for _ in range(16)]
+        low, high = "_mm_and_si128(X(0), _mm_set1_epi8(15))", "_mm_and_si128(_mm_srli_epi16(X(0), 4), _mm_set1_epi8(15))"
+        both = f"_mm_and_si128(_mm_shuffle_epi8({table(t)}, {low}), _mm_shuffle_epi8({table(u)}, {high}))"
+        add("pshufb", 64, [64], f"out[0] = LOW(_mm_shuffle_epi8({table(t)}, X(0)));", table=t)
+        add("pshufb", 64, [64], f"out[0] = LOW(_mm_shuffle_epi8({table(t)}, {low}));", table=t, nibble="low")
+        add("pshufb", 64, [64], f"out[0] = LOW(_mm_shuffle_epi8({table(t)}, {high}));", table=t, nibble="high")
+        add("pshufb_pair", 64, [64], f"out[0] = LOW({both});", low=t, high=u)
+        t, u = [1 << rng.randrange(8) for _ in range(16)], [1 << rng.randrange(8) for _ in range(16)]
+        both = f"_mm_and_si128(_mm_shuffle_epi8({table(t)}, {low}), _mm_shuffle_epi8({table(u)}, {high}))"
+        add("pshufb_pair", 64, [64], f"out[0] = LOW(_mm_andnot_si128(_mm_cmpeq_epi8({both}, _mm_setzero_si128()), _mm_set1_epi8(7)));", low=t, high=u, hit=7)
+        add("pshufb_pair", 8, [64], f"out[0] = 255 & ~_mm_movemask_epi8(_mm_cmpeq_epi8({both}, _mm_setzero_si128()));", low=t, high=u, test=True)
+    for n in (4, 8, 16):
+        weights = [rng.randrange(-64, 64) for _ in range(n)]
+        add("pmaddubsw", 32, [8] * n, f"out[0] = total32(_mm_madd_epi16(_mm_maddubs_epi16(bytes(in, 0, 1, {n}), {table(weights + [0] * (16 - n))}), _mm_set1_epi16(1)));", weights=weights)
+        add("psadbw", 16, [8] * n, f"out[0] = LOW(_mm_sad_epu8(bytes(in, 0, 2, {n // 2}), bytes(in, 1, 2, {n // 2})));")
+        add("pmaddwd", 32, [16] * n, f"out[0] = total32(_mm_madd_epi16(words(in, 0, 2, {n // 2}), words(in, 1, 2, {n // 2})));")
+    add("psadbw_zero", 16, [64], "out[0] = LOW(_mm_sad_epu8(X(0), _mm_setzero_si128()));")
+    add("paddb", 64, [64, 64], "out[0] = LOW(_mm_add_epi8(X(0), X(1)));")
+    add("psubb", 64, [64, 64], "out[0] = LOW(_mm_sub_epi8(X(0), X(1)));")
+    add("any_byte_equal", 1, [64, 8], "out[0] = (_mm_movemask_epi8(_mm_cmpeq_epi8(X(0), _mm_set1_epi8(in[1]))) & 255) != 0;")
+    add("any_byte_equal", 1, [64], "out[0] = (_mm_movemask_epi8(_mm_cmpeq_epi8(X(0), _mm_set1_epi8(90))) & 255) != 0;", byte=90)
+    add("any_byte_high", 1, [64], "out[0] = _mm_movemask_epi8(X(0)) != 0;")
+    add("pmovmskb", 8, [64], "out[0] = _mm_movemask_epi8(X(0));")
+    add("pmovmskb", 16, [128], "out[0] = _mm_movemask_epi8(XX(0));")
+    for inside in (True, False):
+        add("in_range", 1, [32], f"out[0] = (u32)in[0] - 90u {'<=' if inside else '>'} 200u - 90u;", lo=90, hi=200, inside=inside)
+    add("bt", 1, [32], "u8 c; u64 m = 0x8000401000000a5ull; __asm__(\"btq %2, %1; setc %0\" : \"=q\"(c) : \"r\"(m), \"r\"(in[0]) : \"cc\"); out[0] = c & (in[0] < 64);", mask=0x8000401000000a5)
+    for n in (8, 16, 32, 64):
+        add("crc32", 32, [32, n], f"out[0] = _mm_crc32_u{n}(in[0], in[1]);")
+    return out
+
+
 if __name__ == "__main__":
     ONLY = " ".join(a for a in sys.argv[1:] if not a.startswith("-"))
+    if ONLY:  # parts of the suite can run side by side, each in its own directory
+        WORK = ROOT / "target/pare-contract-parts" / "-".join("".join(ch if ch.isalnum() else "_" for ch in w) for w in ONLY.split())
     argv = [sys.argv[0]] + [a for a in sys.argv[1:] if a.startswith("-")]
     for word in ONLY.split():
         argv += ["-k", word]

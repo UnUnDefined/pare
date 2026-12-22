@@ -10,10 +10,14 @@ answer is judged by `gate`, the same for every plug-in and not theirs to change:
   2. everything the region claims about itself is proved           verify.check_self
   3. the candidate is proved, for every input and every memory     Bitwuzla and Z3 must both agree
 
-There are two things a candidate can claim. `SameAs` hands over a contract, usually a much simpler one,
-and says it can take the region's place (functions without loops). `Named` says a loop belongs to one of
-the families of recognize.py. A new kind of claim needs a new branch in `gate`, reviewed like the rest
-of the checker. A plug-in cannot add one.
+What a candidate can claim. `SameAs` hands over a contract, usually a much simpler one, and says it can
+take the region's place (functions without loops). `Named` says a loop belongs to one of the families
+of recognize.py. `Law`, `Cover` and `DeadGuard` are defined and proved in laws.py: everything one turn of
+a loop does, an expression that is one machine instruction, a condition that never changes. A new kind
+of claim needs a new branch in `gate`, reviewed like the rest of the checker. A plug-in cannot add one.
+
+`prove` stops at the first proof. `discover` asks every plug-in, algebra.py, isa_cover.py and
+acyclic_hacks.py included, and returns everything that got through the gate.
 """
 import abc
 import sys
@@ -22,7 +26,7 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pare_contract import recognize, region as regions, schema, verify  # noqa: E402
+from pare_contract import laws, recognize, region as regions, schema, verify  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -41,7 +45,7 @@ class Named:
 @dataclass(frozen=True)
 class Candidate:
     hack: str
-    claim: object  # SameAs or Named
+    claim: object  # SameAs, Named, or one of laws.py
     note: dict = field(default_factory=dict)  # for people. Not checked by anyone.
 
 
@@ -55,15 +59,16 @@ class ProofResult:
     requires: tuple = ()  # what the claim takes for granted, in words
     queries: int = 0  # goals closed by Bitwuzla and Z3, both unsat
     rewritten: int = 0  # goals closed by the term rewriter in verify.py
+    summary: dict = field(default_factory=dict)  # what was proved, in the checker's own words (laws.py)
 
 
 def gate(region, candidate):
     """The only way to a ProofResult with proved=True."""
     c, stats = region.contract, []
 
-    def result(proved, reason, requires=()):
+    def result(proved, reason, requires=(), summary=None):
         return ProofResult(proved, reason, region.id, region.digest, candidate, tuple(requires),
-                           sum(s.queries for s in stats), sum(s.rewritten for s in stats))
+                           sum(s.queries for s in stats), sum(s.rewritten for s in stats), summary or {})
 
     def problem(contract, checked, what):
         try:
@@ -96,11 +101,16 @@ def gate(region, candidate):
             return result(False, "the loop is not proved to be that" + (f", it is {m.family} {m.detail}" if m else ""))
         stats.append(verify.Stats(queries=m.queries, rewritten=m.rewritten))
         return result(True, "proved", m.requires)
+    if type(claim) in laws.CHECKS:
+        p = laws.check(c, claim)
+        stats.append(p.stats)
+        return result(p.ok, p.reason, p.requires, p.summary)
     return result(False, "unknown kind of claim")
 
 
 class RegionHack(abc.ABC):
     name = ""
+    one = False  # True: the first proof says it all, later candidates are only a second try
 
     def __init_subclass__(cls, **options):
         super().__init_subclass__(**options)
@@ -115,6 +125,11 @@ class RegionHack(abc.ABC):
     def propose(self, region):
         """A Candidate, or None. May be wrong."""
 
+    def propose_all(self, region):
+        """All candidates, for a plug-in that can say more than one thing about a region."""
+        candidate = self.propose(region)
+        return [] if candidate is None else [candidate]
+
     def verify(self, region, candidate):
         return gate(region, candidate)
 
@@ -128,6 +143,36 @@ def prove(region, hacks=None):
         if result is not None and result.proved:
             return result
     return None
+
+
+def ask(h, region, proofs, refused):
+    """Everything one plug-in has to say about a region, through the gate and into the two lists. An error inside
+    the plug-in ends its turn and is returned as text: it costs what it would have found, nothing else."""
+    try:
+        for candidate in h.propose_all(region) if h.accepts(region) else ():
+            result = gate(region, candidate)
+            (proofs if result.proved else refused).append(result)
+            if result.proved and h.one:
+                break
+    except TimeoutError:  # the caller's clock
+        raise
+    except Exception as e:
+        return f"{h.name}: {e!r}"
+    return None
+
+
+def discover(region, hacks=None):
+    """Every proof every plug-in gets through the gate, about the region without the claims LLVM made and
+    nobody could prove (`settled`). Returns (region the proofs are about, proofs)."""
+    if not region.complete:
+        return region, []
+    region, proofs = region.settled(), []
+    if region.check().ok:
+        for h in hacks if hacks is not None else everything():
+            error = ask(h, region, proofs, [])
+            if error:
+                print(f"{region.id}: error in plug-in {error}", file=sys.stderr)
+    return region, proofs
 
 
 # -- writing a contract by hand ------------------------------------------------------------------
@@ -245,12 +290,18 @@ class Families(RegionHack):
 HACKS = (SmallTable(), Families())
 
 
+def everything():
+    """The plug-ins above and the general ones, which import this file."""
+    from pare_contract import acyclic_hacks, algebra, isa_cover
+    return (*HACKS, algebra.LoopAlgebra(), acyclic_hacks.StraightLine(), acyclic_hacks.BranchlessCodec(), isa_cover.ISACover(),
+            acyclic_hacks.DeadGuardElim())
+
+
 def main(paths):
     for path in paths:
         for r in regions.load(path):
-            p = prove(r)
-            if p:
-                what = p.candidate.claim.detail if type(p.candidate.claim) is Named else p.candidate.note
+            for p in discover(r)[1]:
+                what = p.candidate.claim.detail if type(p.candidate.claim) is Named else p.summary or p.candidate.note
                 print(r.name, r.metadata.get("source", r.metadata["header"]), p.candidate.hack, what, *p.requires, f"solver goals {p.queries}, rewritten {p.rewritten}")
 
 
