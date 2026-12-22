@@ -60,14 +60,15 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import z3 as z
 
-from pare_x86_math_synth.ir_lifter import parse_llvm_cstr, verify_crc_table_entries
+from pare_x86_core.features import enabled
+from pare_x86_core.llvm_cstr import constant
+from pare_x86_core.llvm_ir import BR as _BR, NAME, V as LOCAL, basic_blocks, compare
+from pare_x86_core.solver import Reject, bv, conj, require
+from pare_x86_math_synth.ir_lifter import verify_crc_table_entries
 from pare_x86_math_synth.proof import Crc32Spec
 
 from .lz77_synth import SYMBOL_AVX2, SYMBOL_SSE
-from .x86sem import Reject, conj, disj, require
 
-NAME = r"[-a-zA-Z$._0-9]+"
-LOCAL = "%" + NAME
 TOKEN = rf"(?:[%@]{NAME}|-?\d+|true|false)"
 _META = re.compile(r"(?:, ![-a-zA-Z_.0-9]+ ![0-9]+)+\s*$")
 
@@ -83,7 +84,6 @@ _LOAD = re.compile(rf"({LOCAL}) = load (i8|i32), ptr ({TOKEN}), align (\d+)")
 _STORE = re.compile(rf"store i8 ({TOKEN}), ptr ({TOKEN}), align \d+")
 _ICMP = re.compile(rf"({LOCAL}) = icmp (?:samesign )?(eq|ne|ult|ule|ugt|uge|slt|sle|sgt|sge) "
                    rf"(i64|i32|ptr) ({TOKEN}), ({TOKEN})")
-_BR = re.compile(rf"br i1 ({LOCAL}), label %({NAME}), label %({NAME})")
 # Lines with no effect on what the loop computes.  An `assume` that is false makes
 # the original undefined, so not carrying it over can only add behaviours it had.
 _IGNORED = re.compile(r"(?:tail )?call void @llvm\.experimental\.noalias\.scope\.decl\(metadata "
@@ -97,7 +97,6 @@ _SAFE_CALL = re.compile(r"(?:tail )?call (?:[a-z0-9() ]+ )?(?:void|i64|i32|i8|i1
                         r"@llvm\.(?:assume|umin|umax|smin|smax|usub\.sat|uadd\.sat|"
                         r"experimental\.noalias\.scope\.decl)\.?")
 _FUNCTION = re.compile(r"^(define [^\n]*\{\n)(.*?)^\}", re.M | re.S)
-_LABEL = re.compile(rf"^({NAME}):[^\n]*\n", re.M)
 _BITS = {"i1": 1, "i8": 8, "i32": 32, "i64": 64, "ptr": 64}
 
 # Where the fast path starts to pay, measured against LLVM 23's own unrolled byte
@@ -116,38 +115,9 @@ def clean(line: str) -> str:
     return _META.sub("", line.strip())
 
 
-def bv(value: int, bits: int) -> z.BitVecNumRef:
-    return z.BitVecVal(value & ((1 << bits) - 1), bits)
-
-
 # ---------------------------------------------------------------------------
 # Module facts: target, features, CRC tables
 # ---------------------------------------------------------------------------
-
-# prerequisite -> dependants, in an order where a prerequisite comes first
-_REQUIRES = (("sse", ()), ("sse2", ("sse",)), ("sse3", ("sse2",)), ("ssse3", ("sse3",)),
-             ("sse4.1", ("ssse3",)), ("sse4.2", ("sse4.1",)), ("avx", ("sse4.2",)),
-             ("avx2", ("avx",)), ("pclmul", ("sse2",)), ("vpclmulqdq", ("avx", "pclmul")))
-
-
-def enabled_features(raw: str) -> set:
-    """Features switched on, closed under prerequisites.  An explicit `-f` wins,
-    and switches off everything that needs `f`."""
-    on, off = set(), set()
-    for token in raw.split(","):
-        token = token.strip()
-        if token[:1] in "+-" and token[1:]:
-            name = "pclmul" if token[1:] == "pclmulqdq" else token[1:]
-            (on if token[0] == "+" else off).add(name)
-    for name, needs in _REQUIRES:
-        if off.intersection(needs):
-            off.add(name)
-    on -= off
-    for name, needs in reversed(_REQUIRES):
-        if name in on:
-            on.update(needs)
-    return on - off
-
 
 def supported_module(text: str) -> bool:
     if 'target triple = "x86_64-unknown-linux-gnu"' not in text:
@@ -193,8 +163,8 @@ def crc_tables(text: str) -> Dict[str, CrcTable]:
         size = int(m[2])
         if size < 1024 or size % 1024:
             continue
-        raw = parse_llvm_cstr(m[3])
-        if len(raw) != size:
+        raw = constant(m[3], size)
+        if raw is None:
             continue
         entries = struct.unpack_from("<256I", raw, 0)
         kind = verify_crc_table_entries(entries, 32)
@@ -441,12 +411,6 @@ class Loop:
         return [name for name in self.defs if self.fn.used_outside(name, self.header)]
 
 
-def compare(pred: str, a, b) -> z.BoolRef:
-    return {"eq": a == b, "ne": a != b, "ult": z.ULT(a, b), "ule": z.ULE(a, b),
-            "ugt": z.UGT(a, b), "uge": z.UGE(a, b), "slt": a < b, "sle": a <= b,
-            "sgt": a > b, "sge": a >= b}[pred]
-
-
 def at(term, k: int):
     return z.substitute(term, (K, bv(k, 64)))
 
@@ -467,34 +431,15 @@ def holds(claim: z.BoolRef, budget_ms: int = 2000) -> bool:
 class Function:
     def __init__(self, header: str, body: str, attrs: Dict[str, str]):
         self.header, self.attrs = header, attrs
-        body = re.sub(r"^  uselistorder[^\n]*\n", "", body, flags=re.M)
-        marks = list(_LABEL.finditer(body))
-        require(bool(marks), "function has no labelled blocks")
-        if marks[0].start() != 0:
-            # Saved bitcode omits the entry label. LLVM numbers it just
-            # before the first unnamed instruction result or block.
-            slot = re.search(r"^(?:  %(\d+) = |(\d+):)", body, re.M)
-            require(slot is not None, "unknown implicit entry slot")
-            number = int(slot[1] or slot[2])
-            require(number > 0, "invalid implicit entry slot")
-            body = f"{number - 1}:\n" + body
-            marks = list(_LABEL.finditer(body))
-        self.label_lines: Dict[str, str] = {}
-        self.blocks: Dict[str, str] = {}
-        for i, m in enumerate(marks):
-            end = marks[i + 1].start() if i + 1 < len(marks) else len(body)
-            require(m[1] not in self.blocks, "duplicate label")
-            self.label_lines[m[1]] = m[0]
-            self.blocks[m[1]] = body[m.end():end]
-        self.entry = marks[0][1]
+        found = basic_blocks(body)
+        require(found is not None, "function cannot be edited")
+        self.blocks = found[0]
+        self.defs = {name: f"{name} = {rhs}" for name, rhs in found[1].items()}
         self.preds: Dict[str, List[str]] = {label: [] for label in self.blocks}
-        self.defs: Dict[str, str] = {}
         for label, text in self.blocks.items():
             for target in re.findall(rf"label %({NAME})", text):
                 if target in self.preds and label not in self.preds[target]:
                     self.preds[target].append(label)
-            for m in re.finditer(rf"^  ({LOCAL}) = ([^\n]*)$", text, re.M):
-                self.defs[m[1]] = clean(m[0])
         self.new_blocks: List[Tuple[str, str]] = []
         self.renames: Dict[str, str] = {}     # live-out of a replaced loop -> its merge phi
         # `tail` promises that the callee touches none of this function's stack
@@ -526,16 +471,12 @@ class Function:
         strings = re.findall(r'"target-features"="([^"]*)"', attrs)
         if len(strings) != 1:
             return None
-        on = enabled_features(strings[0])
+        on = enabled(strings[0])
         return None if "soft-float" in strings[0].replace("-soft-float", "") else on
 
     def text(self) -> str:
-        out = [self.header]
-        for label, body in self.blocks.items():
-            out.append(self.label_lines[label] + body)
-        for label, body in self.new_blocks:
-            out.append(f"{label}:\n{body}")
-        return "".join(out) + "}"
+        blocks = [*self.blocks.items(), *self.new_blocks]
+        return self.header + "".join(f"{label}:\n{body}" for label, body in blocks) + "}"
 
 
 class Emitter:
@@ -735,7 +676,7 @@ class Planner:
         if {"avx2", "vpclmulqdq"} <= self.features:
             width = 128
         else:
-            need = {"pclmul", "sse4.1"} if table.reflected else {"pclmul", "sse4.1", "ssse3"}
+            need = {"pclmulqdq", "sse4.1"} if table.reflected else {"pclmulqdq", "sse4.1", "ssse3"}
             require(need <= self.features, "function lacks the carry-less multiply features")
             width = 64
         spec = Crc32Spec(table.poly, table.reflected, width)

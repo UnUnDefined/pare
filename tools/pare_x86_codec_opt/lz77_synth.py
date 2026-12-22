@@ -50,11 +50,10 @@ name or a particular input.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import hashlib
-import os
-import subprocess
-import tempfile
 from typing import Dict, List, Tuple
+
+from pare_x86_core.elf import assemble
+from pare_x86_core.solver import digest
 
 SYMBOL_AVX2 = "__pare_co_lz77_copy"
 SYMBOL_SSE = "__pare_co_lz77_copy_sse2"
@@ -387,35 +386,6 @@ _SSE_BODY = """\
 """
 
 
-def _assemble(symbol: str, asm_source: str) -> Tuple[bytes, Dict[str, int]]:
-    """Assemble Intel-syntax text with GNU as; return .text bytes and label offsets."""
-    with tempfile.TemporaryDirectory() as td:
-        s_path = os.path.join(td, "kernel.s")
-        o_path = os.path.join(td, "kernel.o")
-        bin_path = os.path.join(td, "kernel.bin")
-        # Local labels are renamed so `nm` reports them; they never leave this object.
-        source = asm_source.replace(".L", "L_")
-        with open(s_path, "w") as f:
-            f.write(".intel_syntax noprefix\n.text\n"
-                    f".globl {symbol}\n.type {symbol}, @function\n{symbol}:\n{source}\n")
-        subprocess.check_call(["as", "--64", s_path, "-o", o_path])
-        relocs = subprocess.check_output(["objdump", "-r", o_path], text=True)
-        if "R_X86_64" in relocs:
-            raise ValueError("kernel is not position independent: " + relocs)
-        subprocess.check_call(
-            ["objcopy", "-O", "binary", "--only-section=.text", o_path, bin_path])
-        with open(bin_path, "rb") as f:
-            code = f.read()
-        names = subprocess.check_output(["nm", "-n", "--defined-only", o_path], text=True)
-    offsets: Dict[str, int] = {}
-    for line in names.splitlines():
-        parts = line.split()
-        if len(parts) == 3:
-            name = parts[2]
-            offsets[".L" + name[2:] if name.startswith("L_") else name] = int(parts[0], 16)
-    return code, offsets
-
-
 def _kernel(family: str, symbol: str, features: Tuple[str, ...], body: str,
             vex: bool) -> CodecKernel:
     return _finish(family, symbol, features,
@@ -424,7 +394,7 @@ def _kernel(family: str, symbol: str, features: Tuple[str, ...], body: str,
 
 def _finish(family: str, symbol: str, features: Tuple[str, ...], asm: str, vex: bool,
             table_patch=None) -> CodecKernel:
-    code, offsets = _assemble(symbol, asm)
+    code, offsets = assemble(symbol, asm)
     table_off = offsets[".Ltab"]
     if code[table_off:] != table_bytes() or table_off % 32:
         raise ValueError("assembled table does not match the generated table")
@@ -444,7 +414,7 @@ def _finish(family: str, symbol: str, features: Tuple[str, ...], asm: str, vex: 
     )
     return CodecKernel(
         family=family, symbol=symbol, required_features=features, asm_source=asm,
-        code_bytes=code, code_sha256=hashlib.sha256(code).hexdigest(),
+        code_bytes=code, code_sha256=digest(code),
         label_offsets=offsets, metadata=meta,
     )
 

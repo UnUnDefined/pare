@@ -20,6 +20,8 @@ import tempfile
 import time
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+from pare_x86_core.elf import rust_global_asm
+
 from .cegis_synth import SynthesizedKernel, synthesize_kernel, synthesize_predicate_plan, synthesize_transform_plan
 from .ir_lift import lift_loops_from_ll_file
 from .spec import BytePredicate, ByteTransform, LoopSpec
@@ -359,22 +361,6 @@ def run_guard_page_test_all_4096_offsets(
 # Paired LLVM-23 (rustc -O3 -C target-cpu=native) vs Synthesized Benchmarks
 # ---------------------------------------------------------------------------
 
-def _to_rust_global_asm(kernel: SynthesizedKernel) -> str:
-    octets = ", ".join(str(b) for b in kernel.code_bytes)
-    return (
-        f'core::arch::global_asm!(r#"\n'
-        f".text\n"
-        f".p2align 5\n"
-        f".globl {kernel.symbol}\n"
-        f".hidden {kernel.symbol}\n"
-        f".type {kernel.symbol}, @function\n"
-        f"{kernel.symbol}:\n"
-        f".byte {octets}\n"
-        f".size {kernel.symbol}, .-{kernel.symbol}\n"
-        f'"#);\n'
-    )
-
-
 def run_paired_benchmarks(
     *,
     run_callgrind: bool = True,
@@ -460,13 +446,13 @@ def run_paired_benchmarks(
 use std::hint::black_box;
 use std::time::Instant;
 
-{_to_rust_global_asm(k_json_copy)}
-{_to_rust_global_asm(k_xml_scan)}
-{_to_rust_global_asm(k_utf8_256)}
-{_to_rust_global_asm(k_rand_256)}
-{_to_rust_global_asm(k_lower_map)}
-{_to_rust_global_asm(k_utf8_cnt)}
-{_to_rust_global_asm(k_bitrev_gfni)}
+{rust_global_asm(k_json_copy)}
+{rust_global_asm(k_xml_scan)}
+{rust_global_asm(k_utf8_256)}
+{rust_global_asm(k_rand_256)}
+{rust_global_asm(k_lower_map)}
+{rust_global_asm(k_utf8_cnt)}
+{rust_global_asm(k_bitrev_gfni)}
 
 extern "C" {{
     fn cegis_json_scan_copy(dst: *mut u8, src: *const u8, len: usize) -> usize;

@@ -15,22 +15,18 @@ Mirrors `tools/pare_x86_loopsynth/proof.py` for `pare_x86_math_synth`:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
-import fcntl
 from functools import lru_cache
-from hashlib import sha256
 import json
-import os
 from pathlib import Path
 import re
-import signal
-import subprocess
-import sys
-import tempfile
-from typing import Dict, Iterator, Mapping, Optional, Sequence, Tuple, Union
+import subprocess  # noqa: F401  (tests replace `proof.subprocess.run`)
+from typing import Dict, Iterator, Mapping, Tuple, Union
 
-import bitwuzla as bz
 import iced_x86 as iced
 import z3 as z
+
+from pare_x86_core import cache, elf
+from pare_x86_core.solver import Reject, digest, in_child, prove, prove_all, require  # noqa: F401
 
 from . import smt_verify as machine
 from .antt_cert import (
@@ -49,19 +45,6 @@ from .synth import (
     synth_pclmul_crc32_normal,
     synth_pclmul_crc32_reflected,
 )
-
-
-def digest(data: bytes) -> str:
-    return sha256(data).hexdigest()
-
-
-class Reject(ValueError):
-    """An unsupported IR shape or an unproved candidate."""
-
-
-def require(test: bool, why: str = "unsupported shape") -> None:
-    if not test:
-        raise Reject(why)
 
 
 # ===========================================================================
@@ -196,35 +179,6 @@ def normalize_spec(spec: Union[MathSpec, str]) -> MathSpec:
         if m := re.fullmatch(r"avx2_dot_(i8|u8)_(i8|u8)_i32", spec):
             return DotSpec(8, 8, m.group(1) == "i8", m.group(2) == "i8")
     raise ValueError(f"unsupported MathSynth spec: {spec!r}")
-
-
-# ===========================================================================
-# Dual-Solver Bitwuzla + Z3 QF_BV Prover
-# ===========================================================================
-
-
-@lru_cache(512)
-def dual(query: str, fixed: bool) -> Dict[str, str]:
-    """Both solvers consume the exact same closed QF_BV counterexample query."""
-    solver = z.SolverFor("QF_BV")
-    solver.set(timeout=5000)
-    solver.from_string(query)
-    opts = bz.Options()
-    if not fixed:
-        opts.set(bz.Option.TIME_LIMIT_PER, 10000)
-    tm = bz.TermManager()
-    parser = bz.Parser(tm, opts, "smt2")
-    parser.parse(query, parse_only=True, parse_file=False)
-    b, s = str(parser.bitwuzla().check_sat()), str(solver.check())
-    return dict(bitwuzla=b, z3=s, smt2_sha256=digest(query.encode()))
-
-
-def prove(bad: z.BoolRef, name: str, *, fixed: bool = False) -> Dict[str, str]:
-    solver = z.Solver()
-    solver.add(bad)
-    result = dual("(set-logic QF_BV)\n" + solver.sexpr(), fixed)
-    require(result["bitwuzla"] == result["z3"] == "unsat", f"{name}: {result}")
-    return dict(property=name, **result)
 
 
 @lru_cache(None)
@@ -404,9 +358,7 @@ def attestation(k: MathKernel, spec: MathSpec) -> Dict[str, object]:
 
 def replay_antt(k: MathKernel, proof: Mapping[str, object], root: Path) -> None:
     """Replay Anthropic `x86-model/x86/antt` proof with `axioms: none` under an exclusive lock."""
-    lock_path = root / "antt.lock"
-    with lock_path.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with cache.locked(root / "antt"):
         model_cache = root / "model"
         if k.family.startswith(("pclmul_", "vpclmul_")):
             replay = certify_pclmul_kernel(k, cert_dir=None, cache_dir=model_cache)
@@ -429,6 +381,8 @@ def replay_antt(k: MathKernel, proof: Mapping[str, object], root: Path) -> None:
 
 
 def _decoded_lengths(spec: MathSpec) -> Tuple[int, ...]:
+    """The lengths a dot kernel is proved at.  Every other kernel is proved for all
+    lengths, and these are where a concrete counterexample is looked for first."""
     if isinstance(spec, Crc32Spec):
         # The first block initializes the accumulators. Only subsequent
         # full blocks exercise the main fold constants and back edge.
@@ -462,49 +416,23 @@ def _verify_decoded(symbol: str, code: bytes) -> str:
     spec = spec_from_symbol(symbol)
     kernel = replace(synth(spec), code_bytes=code, code_sha256=digest(code))
     results = list(check_machine(kernel, spec))
-    if not results or any(
-        not r.verified or r.bitwuzla_status != "unsat" or r.z3_status != "unsat"
-        for r in results
-    ):
-        raise ValueError(f"machine verification failed: {results}")
+    failed = [r for r in results
+              if not (r.verified and r.bitwuzla_status == r.z3_status == "unsat")]
+    if failed or not results:
+        raise ValueError(f"machine verification failed: {failed}")
     return kernel.code_sha256
 
 
 def _isolated_check(k: MathKernel) -> bool:
-    # Keep the cache lock and publication in the parent. A native solver
-    # crash cannot publish an entry or leave a partial proof in the linker.
-    cmd = [
-        sys.executable, "-B", "-c",
-        "import sys; sys.path.insert(0,sys.argv[1]); "
-        "from pare_x86_math_synth.proof import _verify_decoded; "
-        "print(_verify_decoded(sys.argv[2], sys.stdin.buffer.read()))",
-        str(Path(__file__).resolve().parents[1]), k.symbol,
-    ]
-    run = subprocess.run(cmd, input=k.code_bytes, capture_output=True)
-    retry = run.returncode == -signal.SIGSEGV
-    if retry:
-        print("warning: MathSynth verifier received SIGSEGV, retrying entire proof", file=sys.stderr)
-        run = subprocess.run(cmd, input=k.code_bytes, capture_output=True)
-    if run.returncode:
-        detail = run.stderr.decode(errors="replace").strip()
-        raise ValueError(f"MathSynth verifier exited {run.returncode}: {detail}")
-    if run.stdout.strip() != k.code_sha256.encode():
+    """Prove the kernel in a child, so that a native solver crash cannot leave a partial
+    proof here.  Returns whether a crash made a second run necessary."""
+    out, retried = in_child(
+        "from pare_x86_math_synth.proof import _verify_decoded\n"
+        "print(_verify_decoded(sys.argv[1], sys.stdin.buffer.read()))",
+        k.code_bytes, "MathSynth verifier", (k.symbol,))
+    if out.strip() != k.code_sha256.encode():
         raise ValueError("MathSynth verifier returned a different kernel")
-    return retry
-
-
-def _cache_root() -> Path:
-    root = Path(os.getenv("PARE_CACHE", "~/.cache/pare")).expanduser() / "math_synth"
-    root.mkdir(parents=True, exist_ok=True)
-    return root
-
-
-def _verifier_digest() -> str:
-    pkg = Path(__file__).resolve().parent
-    h = sha256()
-    for fname in ("smt_verify.py", "proof.py", "antt_cert.py", "synth.py"):
-        h.update((pkg / fname).read_bytes())
-    return h.hexdigest()
+    return retried
 
 
 def certify(spec: Union[MathSpec, str]) -> Dict[str, object]:
@@ -517,8 +445,9 @@ def certify(spec: Union[MathSpec, str]) -> Dict[str, object]:
     s = normalize_spec(spec)
     k = synth(s)
     proof = attestation(k, s)
-    root = _cache_root()
-    verifier = _verifier_digest()
+    root = cache.cache_root("math_synth")
+    verifier = cache.verifier_digest(
+        __file__, ("smt_verify.py", "proof.py", "antt_cert.py", "synth.py", "gf2_math.py"))
     info: Dict[str, object] = dict(
         symbol=k.symbol,
         abi=s.abi_sig,
@@ -530,13 +459,13 @@ def certify(spec: Union[MathSpec, str]) -> Dict[str, object]:
         verifier_sha256=verifier,
         machine=dict(bitwuzla="unsat", z3="unsat"),
         decoded_lengths=list(_decoded_lengths(s)),
+        all_lengths=not isinstance(s, DotSpec),
         spec=asdict(s),
     )
     path = root / f"{k.code_sha256}-{verifier}.json"
     expected = json.dumps(info, sort_keys=True).encode()
     retried = False
-    with path.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with cache.locked(path):
         hit = path.exists()
         if hit:
             if path.read_bytes() != expected:
@@ -544,85 +473,21 @@ def certify(spec: Union[MathSpec, str]) -> Dict[str, object]:
         else:
             replay_antt(k, proof, root)
             retried = _isolated_check(k)
-            with tempfile.NamedTemporaryFile(dir=root, delete=False) as tmp:
-                tmp.write(expected)
-            os.replace(tmp.name, path)
+            cache.publish(path, expected)
     if retried:
-        info["worker_retry"] = "SIGSEGV"
+        info["worker_retry"] = "signal"
     return dict(info, cache_hit=hit)
 
 
-def embed(
-    kernels: Mapping[str, Union[MathKernel, MathSpec, str]],
-    path: Union[str, Path],
-) -> Path:
-    """Compile hidden 32-byte-aligned weak COMDAT `.o` object and verify exact bytes & SHA-256."""
-    out_path = Path(path)
-    resolved: Dict[str, MathKernel] = {}
-    for sym, item in sorted(kernels.items()):
-        k = item if isinstance(item, MathKernel) else synth(item)
-        if k.symbol != sym:
-            raise ValueError(f"embed symbol mismatch: key={sym!r} vs kernel={k.symbol!r}")
-        if digest(k.code_bytes) != k.code_sha256:
-            raise ValueError(f"kernel SHA-256 mismatch before embed for {sym!r}")
-        resolved[sym] = k
-
-    lines = ['.section .note.GNU-stack,"",@progbits']
-    for sym, k in sorted(resolved.items()):
-        lines += [
-            f'.section .text.{sym},"axG",@progbits,{sym},comdat',
-            ".p2align 5",
-            f".weak {sym}",
-            f".hidden {sym}",
-            f".type {sym},@function",
-            f"{sym}:",
-            ".byte " + ",".join(map(str, k.code_bytes)),
-            f".size {sym},.-{sym}",
-        ]
-    subprocess.run(
-        ["as", "--64", "-o", str(out_path)],
-        input=("\n".join(lines) + "\n").encode(),
-        check=True,
-    )
-    with tempfile.TemporaryDirectory() as td:
-        bin_path = Path(td) / "sec.bin"
-        for sym, k in resolved.items():
-            subprocess.run(
-                ["objcopy", "-O", "binary", "-j", ".text." + sym, str(out_path), str(bin_path)],
-                check=True,
-            )
-            raw = bin_path.read_bytes()
-            if raw != k.code_bytes or digest(raw) != k.code_sha256:
-                raise ValueError(f"embedded leaf bytes mismatch for {sym!r}")
-    return out_path
+def embed(kernels: Mapping[str, Union[MathKernel, MathSpec, str]], path: Union[str, Path]) -> Path:
+    """Write the kernels to a hidden weak COMDAT object and check its bytes."""
+    return elf.embed({sym: k if isinstance(k, MathKernel) else synth(k) for sym, k in kernels.items()}, path)
 
 
 def linked(binary: Union[str, Path]) -> Iterator[Dict[str, object]]:
-    """Audit every `__pare_ms_*` symbol in a linked ELF binary against certified machine code."""
-    tools_dir = str(Path(__file__).resolve().parents[1])
-    if tools_dir not in sys.path:
-        sys.path.insert(0, tools_dir)
-    import kernel as elf_kernel
+    """Audit every `__pare_ms_*` symbol of a linked binary against its certified bytes."""
+    def resolve(symbol, code):
+        spec = spec_from_symbol(symbol)
+        return synth(spec), lambda: certify(spec)
 
-    bin_path = Path(binary)
-    names = subprocess.check_output(["nm", "-S", "--defined-only", str(bin_path)], text=True)
-    data = bin_path.read_bytes()
-    for line in names.splitlines():
-        fields = line.split()
-        if len(fields) != 4 or not fields[-1].startswith("__pare_ms_"):
-            continue
-        sym = fields[-1]
-        sym_size = int(fields[1], 16)
-        spec = spec_from_symbol(sym)
-        k = synth(spec)
-        code = elf_kernel.extract(data, sym.encode(), sym_size).code
-        if k.symbol != sym or code != k.code_bytes or digest(code) != k.code_sha256:
-            raise ValueError(f"unexpected linked math kernel bytes for {sym!r}")
-        info = certify(spec)
-        yield dict(
-            symbol=sym,
-            cert_key=sym,
-            bytes_len=len(code),
-            bytes_sha256=k.code_sha256,
-            proof=info,
-        )
+    return elf.audit(binary, "__pare_ms_", "math", resolve)

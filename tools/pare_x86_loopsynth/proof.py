@@ -1,18 +1,14 @@
 """Fail-closed proof boundary between IR discovery, assembly and linking."""
 
 from dataclasses import asdict
-import fcntl
 from functools import lru_cache
-from hashlib import sha256
 import json
-import os
-from pathlib import Path
-import subprocess
-import tempfile
-import sys
+import subprocess  # noqa: F401  (tests replace `proof.subprocess.run`)
 
-import bitwuzla as bz
 import z3 as z
+
+from pare_x86_core import cache, elf
+from pare_x86_core.solver import Reject, digest, dual, in_child, prove, require  # noqa: F401
 
 from . import smt_verify as machine
 from .antt_cert import DEFAULT_CERT_DIR
@@ -23,79 +19,6 @@ from .synth import (
     synth_adx_mul_acc,
     synth_avx2_ascii_mask,
 )
-
-
-def digest(data):
-    return sha256(data).hexdigest()
-
-
-class Reject(ValueError):
-    """An unsupported shape or an unproved candidate."""
-
-
-def require(test, why="unsupported shape"):
-    if not test:
-        raise Reject(why)
-
-
-@lru_cache(512)
-def dual(query, fixed):
-    """A native solver crash must not terminate rustc or authorize a rewrite."""
-    result = worker("query", [query, fixed])
-    require(result["smt2_sha256"] == digest(query.encode()), "worker query mismatch")
-    return result
-
-
-def worker(kind, payload):
-    run = subprocess.run(
-        [sys.executable, "-B", "-c",
-         "import sys,resource; resource.setrlimit(resource.RLIMIT_CORE,(0,0)); "
-         "sys.path.insert(0,sys.argv[1]); from pare_x86_loopsynth.proof import worker_main; worker_main()",
-         str(Path(__file__).resolve().parents[1])],
-        input=json.dumps([kind, payload]), capture_output=True, text=True, timeout=900 if kind=="machine" else 30,
-    )
-    if run.returncode:
-        raise ValueError(f"LoopSynth {kind} worker exited {run.returncode}: {run.stderr[-1500:]}")
-    return json.loads(run.stdout)
-
-
-def worker_main():
-    kind, payload = json.load(sys.stdin)
-    if kind == "query":
-        print(json.dumps(solve(*payload)))
-        return
-    require(kind == "machine")
-    data, expected = payload
-    spec = AsciiPredicate(**data) if isinstance(data, dict) else data
-    k = synth(spec)
-    require(digest(k.code_bytes) == expected)
-    for result in check_machine(k, spec):
-        require(result.verified and result.bitwuzla_status == result.z3_status == "unsat",
-                f"machine verification failed: {result}")
-    print(json.dumps(expected))
-
-
-def solve(query, fixed):
-    """Both solvers consume the same closed QF_BV counterexample query."""
-    solver = z.SolverFor("QF_BV")
-    solver.set(timeout=3000)
-    solver.from_string(query)
-    opts = bz.Options()
-    if not fixed:
-        opts.set(bz.Option.TIME_LIMIT_PER, 10000)
-    tm = bz.TermManager()
-    parser = bz.Parser(tm, opts, "smt2")
-    parser.parse(query, parse_only=True, parse_file=False)
-    b, s = str(parser.bitwuzla().check_sat()), str(solver.check())
-    return dict(bitwuzla=b, z3=s, smt2_sha256=digest(query.encode()))
-
-
-def prove(bad, name, *, fixed=False):
-    solver = z.Solver()
-    solver.add(bad)
-    result = dual("(set-logic QF_BV)\n" + solver.sexpr(), fixed)
-    require(result["bitwuzla"] == result["z3"] == "unsat", f"{name}: {result}")
-    return dict(property=name, **result)
 
 
 @lru_cache(None)
@@ -225,82 +148,6 @@ def attestation(k, spec):
     )
 
 
-@lru_cache(None)
-def schedule(spec):
-    """Prove the counter invariant of each pinned machine template.
-
-    The decoded one-group and tail executions supply the data step. Check
-    their composition at arbitrary group indices, including the OF written
-    by DEC between MAC groups. i and n are in elements, not bytes.
-    """
-    k = synth(spec)
-    insns = k.decode_instructions()
-    jumps = [
-        j
-        for j, x in enumerate(insns)
-        if x.is_jcc_short_or_near and x.near_branch_target < x.ip
-    ]
-    if len(jumps) != 2:
-        raise ValueError("unexpected machine loop count")
-    hot, tail = jumps
-    op = machine.iced.Mnemonic
-    i, n = z.BitVecs("group n", 64)
-    vec = isinstance(spec, AsciiPredicate)
-    width = 32 if vec else 8
-    limit = 4096 if vec else (1 << 60) - 1
-    chunks = z.LShR(n, width.bit_length() - 1)
-    rem = n & (width - 1)
-    j = i * width
-    end = j + width
-    failures = [chunks * width + rem != n, z.UGE(rem, width)]
-    if vec:
-        if (
-            insns[hot].mnemonic != op.JBE
-            or insns[tail].mnemonic != op.JB
-            or insns[hot - 2].immediate(1) != width
-            or insns[tail - 2].mnemonic != op.INC
-        ):
-            raise ValueError("unexpected scan latch")
-        failures.extend(
-            [
-                z.UGE(n, width) != (chunks != 0),
-                z.And(z.ULT(i, chunks), z.ULE(end, n - width) != (i + 1 != chunks)),
-                z.And(
-                    z.ULT(i, rem), z.ULT(chunks * width + i + 1, n) != (i + 1 != rem)
-                ),
-            ]
-        )
-    else:
-        for branch, count, step in [(hot, chunks, width), (tail, rem, 1)]:
-            if (
-                insns[branch].mnemonic != op.JNE
-                or insns[branch - 1].mnemonic != op.DEC
-                or any(
-                    x.mnemonic != op.LEA or x.memory_displacement != step * 8
-                    for x in insns[branch - 3 : branch - 1]
-                )
-            ):
-                raise ValueError("unexpected limb latch")
-            left = count - i
-            failures.append(
-                z.And(
-                    z.ULT(i, count),
-                    z.Or(left == 1 << 63, (left - 1 != 0) != (i + 1 != count)),
-                )
-            )
-    failures.extend(
-        [
-            z.And(z.ULT(i, chunks), z.Or(z.ULE(end, j), z.UGT(end, n))),
-            z.And(z.ULT(i, rem), z.UGE(chunks * width + i, n)),
-        ]
-    )
-    return prove(
-        z.And(z.ULE(n, limit), z.Or(*failures)),
-        "decoded group and tail counters",
-        fixed=True,
-    )
-
-
 def replay_antt(k, proof, root):
     """Serialize the model cache, whose LoopCert namespace is shared."""
     from .antt_cert import certify_adx_bmi2_kernel, certify_avx2_mask_kernel
@@ -310,8 +157,7 @@ def replay_antt(k, proof, root):
         if k.family == "avx2_ascii_mask"
         else certify_adx_bmi2_kernel
     )
-    with (root / "model.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with cache.locked(root / "model"):
         replay = run(k, cert_dir=None, cache_dir=root / "model")
     if (
         not replay.passed
@@ -324,6 +170,7 @@ def replay_antt(k, proof, root):
         raise ValueError("AnTT statement replay mismatch")
 
 
+# Every kernel is proved for all lengths; these are where a counterexample is looked for.
 ADX_CHECKED_LENGTHS = (0, 1, 7, 8, 9, 16, 24, 25)
 AVX2_CHECKED_LENGTHS = (0, 1, 31, 32, 33, 64, 65)
 
@@ -331,25 +178,31 @@ AVX2_CHECKED_LENGTHS = (0, 1, 31, 32, 33, 64, 65)
 def check_machine(k, spec):
     if isinstance(spec, AsciiPredicate):
         yield machine.verify_ascii_nibble_lut_universal(spec)
-        yield machine.verify_avx2_ascii_mask(
-            k, spec, lengths=AVX2_CHECKED_LENGTHS
-        )
+        yield machine.verify_avx2_ascii_mask(k, spec, lengths=AVX2_CHECKED_LENGTHS)
     else:
-        verify = machine.verify_adx_add_carry
-        if k.family == "adx_mul_acc":
-            verify = machine.verify_adx_mul_acc
-            yield machine.verify_no_carry_overflow_lemma()
+        verify = machine.verify_adx_mul_acc if k.family == "adx_mul_acc" else machine.verify_adx_add_carry
         for alias in ("same_base", "disjoint"):
             yield verify(k, lengths=ADX_CHECKED_LENGTHS, aliasing=alias)
+
+
+def _worker(data, expected):
+    """Runs in the child: prove the kernel synthesized here, if it is the expected one."""
+    spec = AsciiPredicate(**data) if isinstance(data, dict) else data
+    k = synth(spec)
+    require(digest(k.code_bytes) == expected, "worker synthesized a different kernel")
+    for result in check_machine(k, spec):
+        require(result.verified and result.bitwuzla_status == result.z3_status == "unsat",
+                f"machine verification failed: {result}")
+    return expected
 
 
 def certify(spec):
     """Replay on cold miss. A cache entry cannot authorize different code."""
     k = synth(spec)
     proof = attestation(k, spec)
-    root = Path(os.getenv("PARE_CACHE", "~/.cache/pare")).expanduser() / "loopsynth"
-    root.mkdir(parents=True, exist_ok=True)
-    verifier = digest(Path(machine.__file__).read_bytes() + Path(__file__).read_bytes())
+    root = cache.cache_root("loopsynth")
+    verifier = cache.verifier_digest(__file__, ("smt_verify.py", "proof.py", "antt_cert.py", "synth.py", "detector.py"))
+    scan = isinstance(spec, AsciiPredicate)
     info = dict(
         symbol=k.symbol,
         abi=k.abi_sig,
@@ -359,87 +212,47 @@ def certify(spec):
         antt=proof,
         verifier_sha256=verifier,
         machine=dict(bitwuzla="unsat", z3="unsat"),
-        decoded_lengths=(
-            list(AVX2_CHECKED_LENGTHS)
-            if isinstance(spec, AsciiPredicate)
-            else list(ADX_CHECKED_LENGTHS)
-        ),
-        counter_proof=schedule(spec),
-        predicate=asdict(spec) if isinstance(spec, AsciiPredicate) else None,
+        decoded_lengths=list(AVX2_CHECKED_LENGTHS if scan else ADX_CHECKED_LENGTHS),
+        all_lengths=True,
+        predicate=asdict(spec) if scan else None,
     )
     path = root / (k.code_sha256 + "-" + verifier + ".json")
     expected = json.dumps(info, sort_keys=True).encode()
-    with path.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with cache.locked(path):
         hit = path.exists()
         if hit:
             if path.read_bytes() != expected:
                 raise ValueError("invalid LoopSynth proof cache")
         else:
             replay_antt(k, proof, root)
-            actual = worker("machine", [info["predicate"] or spec, k.code_sha256])
-            require(actual == k.code_sha256, "machine worker digest mismatch")
-            with tempfile.NamedTemporaryFile(dir=root, delete=False) as tmp:
-                tmp.write(expected)
-            os.replace(tmp.name, path)
+            out, _ = in_child(
+                "import json\nfrom pare_x86_loopsynth.proof import _worker\nprint(_worker(*json.load(sys.stdin)))",
+                json.dumps([info["predicate"] or spec, k.code_sha256]).encode(), "LoopSynth verifier")
+            require(out.strip() == k.code_sha256.encode(), "machine worker digest mismatch")
+            cache.publish(path, expected)
     return dict(info, cache_hit=hit)
 
 
 def embed(kernels, path):
-    lines = ['.section .note.GNU-stack,"",@progbits']
-    for sym, k in sorted(kernels.items()):
-        lines += [
-            f'.section .text.{sym},"axG",@progbits,{sym},comdat',
-            ".p2align 5",
-            f".weak {sym}",
-            f".hidden {sym}",
-            f".type {sym},@function",
-            f"{sym}:",
-            ".byte " + ",".join(map(str, k.code_bytes)),
-            f".size {sym},.-{sym}",
-        ]
-    subprocess.run(
-        ["as", "--64", "-o", path], input=("\n".join(lines) + "\n").encode(), check=True
-    )
-    for sym, k in kernels.items():
-        out = path.with_suffix(".bin")
-        subprocess.run(
-            ["objcopy", "-O", "binary", "-j", ".text." + sym, path, out], check=True
-        )
-        raw = out.read_bytes()
-        if raw != k.code_bytes:
-            raise ValueError("embedded leaf bytes mismatch")
+    return elf.embed(kernels, path)
+
+
+def _linked_spec(symbol, code):
+    """The predicate of a scan is read off its two tables, even in a transitive rlib."""
+    if not symbol.startswith("__pare_ls_avx2_"):
+        return symbol.removeprefix("__pare_ls_")
+    bits = sum(((code[-32 + (i & 15)] >> (i >> 4)) & 1) << i for i in range(128))
+    modes = [key for key, h in AVX.items() if h == digest(code[:-32])]
+    if len(modes) != 1:
+        raise ValueError(f"unexpected linked loop kernel bytes for {symbol!r}")
+    ((mode, inverted),) = modes
+    return AsciiPredicate(bits ^ ((1 << 128) - 1 if inverted else 0), inverted, mode)
 
 
 def linked(binary):
-    """Recover the predicate from linked bytes, even for transitive rlibs."""
-    import kernel
+    """Audit every `__pare_ls_*` symbol of a linked binary against its certified bytes."""
+    def resolve(symbol, code):
+        spec = _linked_spec(symbol, code)
+        return synth(spec), lambda: certify(spec)
 
-    names = subprocess.check_output(["nm", "-S", "--defined-only", binary], text=True)
-    data = binary.read_bytes()
-    for line in names.splitlines():
-        fields = line.split()
-        if len(fields) != 4 or not fields[-1].startswith("__pare_ls_"):
-            continue
-        sym = fields[-1]
-        code = kernel.extract(data, sym.encode(), int(fields[1], 16)).code
-        if sym.startswith("__pare_ls_avx2_"):
-            bits = sum(
-                ((code[-32 + (i & 15)] >> (i >> 4)) & 1) << i for i in range(128)
-            )
-            modes = [key for key, h in AVX.items() if h == digest(code[:-32])]
-            ((mode, inv),) = modes
-            spec = AsciiPredicate(bits ^ ((1 << 128) - 1 if inv else 0), inv, mode)
-        else:
-            spec = sym.removeprefix("__pare_ls_")
-        k = synth(spec)
-        if k.symbol != sym or code != k.code_bytes:
-            raise ValueError("unexpected linked loop kernel")
-        info = certify(spec)
-        yield dict(
-            symbol=sym,
-            cert_key=sym,
-            bytes_len=len(code),
-            bytes_sha256=k.code_sha256,
-            proof=info,
-        )
+    return elf.audit(binary, "__pare_ls_", "loop", resolve)

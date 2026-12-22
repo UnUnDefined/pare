@@ -20,6 +20,8 @@ import re
 import subprocess
 from typing import Callable, Iterable, List, Optional, Sequence, Set, Tuple
 
+from pare_x86_core.features import check_required_features
+
 REQUIRED_FEATURES = {
     "adx_mul_acc": ("bmi2", "adx"),
     "adx_add_carry": ("adx",),
@@ -111,16 +113,6 @@ class DetectedLoop:
     ascii_predicate: Optional[AsciiPredicate] = None
     body_lines: Tuple[str, ...] = field(default_factory=tuple)
     metadata: dict = field(default_factory=dict)
-
-
-def check_required_features(
-    required: Iterable[str], available: Optional[Iterable[str]]
-) -> bool:
-    """Return True iff every required ISA extension is present in ``available``."""
-    if available is None:
-        return True
-    avail_set = {f.lower().strip() for f in available}
-    return all(req.lower() in avail_set for req in required)
 
 
 _DISASM_INSN_RE = re.compile(r"^\s*([0-9a-f]+):\s+([a-z0-9]+)\s*(.*)$")

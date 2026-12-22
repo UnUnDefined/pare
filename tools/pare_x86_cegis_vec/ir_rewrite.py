@@ -7,54 +7,22 @@ This preserves arbitrary exit uses, including the loaded byte and pointer.
 """
 
 from collections import Counter, defaultdict
-import fcntl
 from functools import cache
-import os
 import re
-import tempfile
 
 import z3 as z
 
-if __package__.startswith("tools."):
-    from ..pare_x86_loopsynth import ir_tv as ir
-    from ..pare_x86_loopsynth.proof import Reject, dual, require
-else:
-    from pare_x86_loopsynth import ir_tv as ir
-    from pare_x86_loopsynth.proof import Reject, dual, require
-from .proof import digest, encode, kernel, store, verifier
+from pare_x86_core import llvm_ir as ir
+from pare_x86_core.solver import Reject, require
+
+from .proof import kernel, prove
+from .shortstr import STORE, Groups, features
 from .spec import BytePredicate, ByteTransform, LoopSpec
 
-STORE = re.compile(rf"store i8 ({ir.V}), ptr ({ir.V}), align 1")
 LOOKUP = re.compile(
     rf"getelementptr inbounds (?:nuw )?(?:\[256 x i8\], ptr @({ir.NAME}), i64 0,|i8, ptr @({ir.NAME}),) i64 ({ir.V})"
 )
-SWITCH = re.compile(rf"switch i8 ({ir.V}), label %({ir.NAME}) \[")
-CASE = re.compile(rf"i8 (-?\d+), label %({ir.NAME})")
 EDGE = re.compile(rf"label %({ir.NAME})")
-
-
-def prove(bad, name, *, fixed=False):
-    """Only exact successful SMT queries are cached, never shape matches."""
-    solver = z.Solver()
-    solver.add(bad)
-    query = "(set-logic QF_BV)\n" + solver.sexpr()
-    sha = digest(query.encode())
-    result = dict(bitwuzla="unsat", z3="unsat", smt2_sha256=sha)
-    evidence = encode(dict(result, verifier_sha256=verifier()))
-    root = store() / "ir"
-    root.mkdir(parents=True, exist_ok=True)
-    path = root / (digest(evidence) + ".json")
-    with path.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if path.exists():
-            if path.read_bytes() != evidence:
-                raise ValueError("invalid CEGIS IR proof cache")
-        else:
-            require(dual(query, fixed) == result, name)
-            with tempfile.NamedTemporaryFile(dir=root, delete=False) as out:
-                out.write(evidence)
-            os.replace(out.name, path)
-    return dict(property=name, **result)
 
 
 @cache
@@ -77,18 +45,6 @@ def induction(pointer):
             ),
         ),
         "unit induction, addressing and exact terminal comparison",
-        fixed=True,
-    )
-
-
-@cache
-def disjoint():
-    # If src+x == dst+y then dst-src == x-y, even with modular
-    # addresses. Both unsigned distances cannot cover the full span.
-    x, y, n = z.BitVecs("x y n", 64)
-    return prove(
-        z.And(z.UGE(x - y, n), z.UGE(y - x, n), z.ULT(x, n), z.ULT(y, n)),
-        "no shifted overlap",
         fixed=True,
     )
 
@@ -128,35 +84,18 @@ def schedule(write, scan):
     )
 
 
-def lines(body):
-    return [ir.clean(s) for s in body.splitlines() if s.strip() and not s.lstrip().startswith(";")]
-
-
-def split(body):
-    ops = []
-    seq = lines(body)
-    for pos, rhs in enumerate(seq):
-        if m := ir.ASSIGN.fullmatch(rhs):
-            ops.append(m.groups())
-        elif STORE.fullmatch(rhs):
-            ops.append((None, rhs))
-        else:
-            return ops, seq[pos:]
-    raise Reject("missing terminator")
-
-
 def continuing(term, successor, env):
     if len(term) == 1 and (m := ir.BR.fullmatch(term[0])):
         require((m[2] == successor) != (m[3] == successor), "invalid branch")
         return ir.value(env, m[1], 1) == int(m[2] == successor)
     if term == [f"br label %{successor}"]:
         return z.BoolVal(True)
-    m = SWITCH.fullmatch(term[0])
+    m = ir.SWITCH.fullmatch(term[0])
     require(m and term[-1] == "]", "unsupported terminator")
     b = ir.value(env, m[1], 8)
     take = z.BoolVal(m[2] == successor)
     for row in term[1:-1]:
-        case = CASE.fullmatch(row)
+        case = ir.CASE.fullmatch(row)
         require(case, "malformed switch")
         take = z.If(b == int(case[1]), case[2] == successor, take)
     return take
@@ -175,7 +114,7 @@ def truth(expr, byte, width):
 
 def plan(blocks, path, defs, tables, params, enabled, seq, sig=""):
     h, latch = path[0], path[-1]
-    chunks = [split(blocks[l]) for l in path]
+    chunks = [ir.split(blocks[l], STORE) for l in path]
     ops = [op for body, _ in chunks for op in body]
     local = {v for v, _ in ops if v}
     phi, pre = ir.phis(chunks[0][0], latch)
@@ -215,10 +154,7 @@ def plan(blocks, path, defs, tables, params, enabled, seq, sig=""):
     require(nxt in ivs)
     bound = ivs[nxt]
     start = phi[bound][1]
-    edit = ir.Edit(blocks, h, pre, seq)
-    edit.prefix = f"cv.{seq}."
-    edit.guard = edit.prefix + "guard"
-    edit.fast = edit.prefix + "fast"
+    edit = ir.Edit(blocks, h, pre, f"cv.{seq}.")
     if ty == "ptr":
         gep = ir.GEP.fullmatch(defs.get(end, ""))
         require(gep and gep[1] == "i8" and gep[2] == start)
@@ -327,8 +263,6 @@ def plan(blocks, path, defs, tables, params, enabled, seq, sig=""):
             spec = LoopSpec(
                 kind, predicate=BytePredicate.from_bytes([i for i, v in enumerate(vals) if v])
             )
-    from .shortstr import Groups
-
     leaf = (
         "avx2" in enabled
         and (kind != "count_match" or "popcnt" in enabled)
@@ -349,8 +283,6 @@ def plan(blocks, path, defs, tables, params, enabled, seq, sig=""):
 
 
 def rewrite(text):
-    from . import shortstr
-
     sites, kernels, decls, rejected = [], {}, {}, Counter()
     if (
         'target triple = "x86_64-unknown-linux-gnu"' not in text
@@ -389,28 +321,17 @@ def rewrite(text):
             or '"target-features"' in sig
         ):
             return match[0]
-        features = re.findall(r'"target-features"="([^"]*)"', attrs.get(group, ""))
-        if len(features) > 1:
+        listed = re.findall(r'"target-features"="([^"]*)"', attrs.get(group, ""))
+        if len(listed) > 1:
             return match[0]
-        enabled = shortstr.features(features[0] if features else "")
+        enabled = features(listed[0] if listed else "")
         params = set(
             re.findall(rf"(?:\(|, )i8 (?:[a-z]+ )*noundef (?:[a-z]+ )*({ir.V})(?=[,)])", sig)
         )
-        body = re.sub(r"^  uselistorder .*\n", "", body, flags=re.M)
-        marks = list(ir.LABEL.finditer(body))
-        if marks and marks[0].start():
-            first = re.search(r"^  %(\d+) = |^(\d+):", body, re.M)
-            if not first or int(first[1] or first[2]) < 1:
-                return match[0]
-            body = f"{int(first[1] or first[2])-1}:\n" + body
-            marks = list(ir.LABEL.finditer(body))
-        if not marks or marks[0].start():
+        parsed = ir.basic_blocks(body)
+        if parsed is None:
             return match[0]
-        blocks = {
-            m[1]: body[m.end() : marks[i + 1].start() if i + 1 < len(marks) else len(body)]
-            for i, m in enumerate(marks)
-        }
-        defs = {m[1]: ir.clean(m[2]) for m in re.finditer(rf"^  ({ir.V}) = (.*)$", body, re.M)}
+        blocks, defs = parsed
         preds = defaultdict(set)
         for label, block in blocks.items():
             for target in EDGE.findall(block):
@@ -484,5 +405,5 @@ def rewrite(text):
         result += "\n" + "\n".join(helpers) + "\n"
         # New constant uses invalidate module-level use-list permutations.
         result = re.sub(r"^uselistorder(?:_bb)? .*\n", "", result, flags=re.M)
-        result += "\n" + shortstr.declarations(result, decls) + "\n"
+        result += "\n" + ir.declarations(result, decls) + "\n"
     return result, sites, kernels, rejected

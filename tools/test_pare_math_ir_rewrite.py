@@ -35,6 +35,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+from pare_x86_core import features, llvm_cstr  # noqa: E402
 from pare_x86_math_synth import build_crc32_table, ir_rewrite, proof  # noqa: E402
 from pare_x86_math_synth.proof import (  # noqa: E402
     Crc32Spec,
@@ -804,7 +805,7 @@ attributes #0 = { "target-features"="+avx2" }
                 else:
                     self.assertFalse(sites)
                 if not disabled.startswith("pclmul"):
-                    self.assertNotIn("avx2", ir_rewrite._target_features(f"+avx2,-{disabled}"))
+                    self.assertNotIn("avx2", features.enabled(f"+avx2,-{disabled}"))
 
 
 class MathIrRewriteE2ETest(unittest.TestCase):
@@ -1122,7 +1123,7 @@ pub unsafe fn fn_slow(mut crc: u32, data: &[u8]) -> u32 {
             m = re.search(r'(@[^\s=]+ = [^\n]*\[1024 x i8\] c")([^"]+)(")', self.native_ll_raw)
         self.assertIsNotNone(m)
         assert m is not None
-        raw_bytes = bytearray(ir_rewrite.parse_llvm_cstr(m.group(2)))
+        raw_bytes = bytearray(llvm_cstr.decode(m.group(2)))
         raw_bytes[137] ^= 0x01  # flip 1 bit in entry 34!
         corrupted_cstr = "".join(f"\\{b:02X}" for b in raw_bytes)
         bad_ll = self.native_ll_raw[: m.start(2)] + corrupted_cstr + self.native_ll_raw[m.end(2) :]
@@ -1142,7 +1143,7 @@ pub unsafe fn fn_slow(mut crc: u32, data: &[u8]) -> u32 {
         m = re.search(r'(@[^\s=]+ = [^\n]*\[4096 x i8\] c")([^"]+)(")', self.native_ll_raw)
         self.assertIsNotNone(m)
         assert m is not None
-        raw_bytes = bytearray(ir_rewrite.parse_llvm_cstr(m.group(2)))
+        raw_bytes = bytearray(llvm_cstr.decode(m.group(2)))
         raw_bytes[2048 + 55] ^= 0x80
         corrupted_cstr = "".join(f"\\{b:02X}" for b in raw_bytes)
         bad_ll = self.native_ll_raw[: m.start(2)] + corrupted_cstr + self.native_ll_raw[m.end(2) :]

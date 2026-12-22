@@ -1,7 +1,7 @@
 """Bitwuzla + Z3 verification of the decoded match-copy kernels.
 
-Input is the kernel's bytes, decoded with iced-x86.  Two independent arguments
-are built from one executor (`x86sem.py`), and every formula either of them
+Input is the kernel's bytes, decoded with iced-x86.  Two independent arguments are
+built on the shared executor (`pare_x86_core`), and every formula either of them
 relies on is decided by both solvers in a separate, resource-bounded process.
 
 BOUNDED.  For concrete (dist, len) and an odd buffer base the kernel is executed
@@ -11,9 +11,7 @@ feasible path and checks each access byte by byte against the exact sets
     writes  [dst, dst + len)
     reads   [dst - dist, dst - dist + len), a destination byte only once written
 
-Then the stored bytes are compared with the sequential byte loop.  Z3's rewriter
-is used to find the concrete addresses and branch directions, and is not trusted
-for them: each folded value becomes a claim `term == value` in the final query.
+Then the stored bytes are compared with the sequential byte loop.
 
 INDUCTIVE.  dst, len and memory (an array) are symbolic; dist is symbolic on the
 far path and enumerated 1..W-1 on the period paths.  Each loop carries an
@@ -39,108 +37,30 @@ universal goal is split by cases on the path's store log in Python, not by a sol
 
 from __future__ import annotations
 
-import concurrent.futures
-from dataclasses import dataclass, field
-import hashlib
-import json
-import os
-import re
-import signal
-import subprocess
-import sys
-from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
-import concurrent.futures.process
+from dataclasses import dataclass, replace
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import iced_x86 as iced
 import z3 as z
 
-from . import x86sem as X
-from .lz77_synth import CodecKernel, D16_OFF, step_table
-from .x86sem import Reject, bv, byte_of, conj, disj, require
+from pare_x86_core import inductive, x86sem as X
+from pare_x86_core.inductive import Induction, NeedSplit, Obligations, Region, RegionEnv
+from pare_x86_core.solver import (DualSmtResult, as_text, bv, byte_of, conclude, conj, decide,  # noqa: F401
+                                  digest, disj, from_bytes, in_processes, require)
+
+from .lz77_synth import CodecKernel, step_table
 
 RAX, RCX, RDX, RSI, RDI = X.RAX, X.RCX, X.RDX, X.RSI, X.RDI
 R8, R10, R11 = X.R8, X.R10, X.R11
-_FC = iced.FlowControl
 
 
-# ---------------------------------------------------------------------------
-# Decoding and control flow
-# ---------------------------------------------------------------------------
-
-
-class Program:
-    """The instructions of a kernel, as iced-x86 decodes its text bytes."""
+class Program(inductive.Program):
+    """A copy kernel multiplies nothing: a product of symbols is out of both solvers' reach."""
 
     def __init__(self, code: bytes, text_end: int):
-        require(0 < text_end <= len(code), "text bound")
-        self.code = code
-        self.text_end = text_end
-        self.ins: Dict[int, iced.Instruction] = {}
-        end = 0
-        for ins in iced.Decoder(64, code[:text_end], ip=0):
-            require(not ins.is_invalid, f"undecodable bytes at {ins.ip:#x}")
-            self.ins[ins.ip] = ins
-            end = ins.next_ip
-        require(end == text_end, "instructions do not tile the text")
-        self.reachable = set()
-        work = [0]
-        while work:
-            ip = work.pop()
-            if ip in self.reachable:
-                continue
-            require(ip in self.ins, f"control reaches {ip:#x}, which is not an instruction")
-            ins = self.ins[ip]
-            require(X.modelled(ins), f"unmodelled instruction {X.MNEMONIC.get(ins.mnemonic)} "
-                    f"at {ip:#x}")
-            self.reachable.add(ip)
-            work.extend(self.successors(ins))
-        for ip, ins in self.ins.items():
-            require(ip in self.reachable or ins.mnemonic == iced.Mnemonic.NOP,
-                    f"unreachable instruction at {ip:#x} is not padding")
-
-    @staticmethod
-    def successors(ins: iced.Instruction) -> List[int]:
-        flow = ins.flow_control
-        if flow == _FC.RETURN:
-            return []
-        if flow == _FC.NEXT:
-            return [ins.next_ip]
-        if flow == _FC.UNCONDITIONAL_BRANCH:
-            require(ins.op0_kind == iced.OpKind.NEAR_BRANCH64, "indirect jump")
-            return [ins.near_branch_target]
-        if flow == _FC.CONDITIONAL_BRANCH:
-            return [ins.near_branch_target, ins.next_ip]
-        raise Reject(f"control transfer at {ins.ip:#x} is not modelled")
-
-    def after(self, ip: int, count: int) -> int:
-        for _ in range(count):
-            ip = self.ins[ip].next_ip
-        return ip
-
-    def require_cut(self, cuts: Iterable[int]) -> None:
-        """Every cycle of the control-flow graph must pass through a cut-point."""
-        cuts = set(cuts)
-        state: Dict[int, int] = {}
-        for root in self.reachable:
-            stack = [(root, iter(self._open_successors(root, cuts)))]
-            if state.get(root):
-                continue
-            state[root] = 1
-            while stack:
-                node, it = stack[-1]
-                for nxt in it:
-                    require(state.get(nxt) != 1, f"cycle through {nxt:#x} has no cut-point")
-                    if not state.get(nxt):
-                        state[nxt] = 1
-                        stack.append((nxt, iter(self._open_successors(nxt, cuts))))
-                        break
-                else:
-                    state[node] = 2
-                    stack.pop()
-
-    def _open_successors(self, ip: int, cuts: set) -> List[int]:
-        return [t for t in self.successors(self.ins[ip]) if t not in cuts]
+        super().__init__(code, text_end)
+        require(all(self.ins[ip].mnemonic != iced.Mnemonic.IMUL for ip in self.reachable),
+                "multiplication in a copy kernel")
 
 
 # ---------------------------------------------------------------------------
@@ -153,123 +73,39 @@ CODE_BASE = 0x7F00_0040_0001
 SOURCE_BASES = (0x100001, 0x20001F)
 
 
-class BoundedEnv:
-    """Byte-exact memory for one concrete (dst, dist, len)."""
-
-    def __init__(self, prog: Program, table_off: int, dst: int, dist: int, length: int, tag: str):
-        self.prog, self.table_off = prog, table_off
-        self.dst, self.dist, self.length, self.tag = dst, dist, length, tag
-        self.cells = {a: z.BitVec(f"m{tag}_{a - dst}", 8) for a in range(dst - dist, dst + length)}
-        self.initial = dict(self.cells)
-        self.written: set = set()
-        self.claims: List[z.BoolRef] = []
-        self.counter = 0
-
-    def fork(self) -> "BoundedEnv":
-        raise Reject("a bounded run does not fork")
-
-    def fresh_bool(self, name: str) -> z.BoolRef:
-        self.counter += 1
-        return z.Bool(f"{name}_{self.tag}_{self.counter}")
-
-    def code_address(self, offset: int) -> z.BitVecRef:
-        return bv(CODE_BASE + offset)
-
-    def tidy(self, value):
-        """Fold a closed term with Z3's rewriter and make the fold a proof obligation."""
-        folded = z.simplify(value)
-        if z.is_bv_value(folded) or z.is_true(folded) or z.is_false(folded):
-            if not z.eq(folded, value):
-                self.claims.append(value == folded)
-            return folded
-        return value
-
-    def _address(self, addr: z.BitVecRef, n: int, align: int, ip: int) -> int:
-        require(z.is_bv_value(addr), f"address at {ip:#x} depends on data")
-        a = addr.as_long()
-        require(a % align == 0, f"aligned {n}-byte access at {ip:#x} to an unaligned address")
-        return a
-
-    def load(self, st, addr, n: int, align: int, ip: int) -> z.BitVecRef:
-        a = self._address(addr, n, align, ip)
-        out = []
-        for k in range(n):
-            b = a + k
-            off = b - CODE_BASE
-            if self.table_off <= off < len(self.prog.code):
-                out.append(bv(self.prog.code[off], 8))
-                continue
-            rel = b - self.dst
-            require(-self.dist <= rel < self.length - self.dist,
-                    f"read outside the source range at {ip:#x}: dst{rel:+d}")
-            require(rel < 0 or b in self.written,
-                    f"read of destination byte {rel} before it is written, at {ip:#x}")
-            out.append(self.cells[b])
-        return X.from_bytes(out)
-
-    def store(self, st, addr, n: int, value, align: int, ip: int) -> None:
-        a = self._address(addr, n, align, ip)
-        for k in range(n):
-            rel = a + k - self.dst
-            require(0 <= rel < self.length, f"write outside the destination at {ip:#x}: dst{rel:+d}")
-            self.cells[a + k] = byte_of(value, k)
-            self.written.add(a + k)
-
-
 def bounded_claims(prog: Program, table_off: int, dist: int, length: int,
-                   source_base: int, tag: str) -> List[z.BoolRef]:
-    """Run one concrete case.  Returns the claims whose conjunction is the proof."""
-    dst = source_base + dist
-    env = BoundedEnv(prog, table_off, dst, dist, length, tag)
-    gpr = [z.BitVec(f"g{tag}_{i}", 64) for i in range(16)]
-    initial = list(gpr)
-    gpr[RDI], gpr[RSI], gpr[RDX] = bv(dst), bv(dist), bv(length)
-    st = X.State(gpr, [z.BitVec(f"v{tag}_{i}", 256) for i in range(16)],
-                 {f: z.Bool(f"f{tag}_{f}") for f in X.FLAGS}, env)
-    ip, steps = 0, 0
-    while True:
-        require(steps < 4096, "bounded run does not terminate")
-        outs = X.execute(st, prog.ins[ip])
-        steps += 1
-        if len(outs) > 1:
-            require(all(z.is_true(c) or z.is_false(c) for c, _ in outs),
-                    f"branch at {ip:#x} depends on data")
-            outs = [(c, t) for c, t in outs if z.is_true(c)]
-            require(len(outs) == 1, "branch conditions are not complementary")
-        ip = outs[0][1]
-        if ip == "ret":
-            break
+                   source_base: int, tag: str) -> List[Tuple[str, z.BoolRef]]:
+    """Run one concrete case.  Returns the obligations that together are its proof."""
+    run = Obligations(prog, tag)
+    run.max_steps, run.oracle = 4096, False
+    size = len(prog.code)
+    env = RegionEnv(run, [
+        Region("code", bv(CODE_BASE), size, data=prog.code, reads=((table_off, size),)),
+        Region("memory", bv(source_base), dist + length, writable=True, reads=((0, length),),
+               writes=((dist, dist + length),), unset=lambda at: at >= dist)], tag=tag)
+    st = X.State.symbolic(tag, env)
+    before = list(st.gpr)
+    st.gpr[RDI], st.gpr[RSI], st.gpr[RDX] = bv(source_base + dist), bv(dist), bv(length)
+    _, st = next(run.explore(0, st))
+    require(not st.pc, "a branch depends on data")
     require(not st.dirty, "a ymm register is dirty at ret: missing vzeroupper")
-    claims = env.claims
     for reg in X.CALLEE_SAVED:
-        require(z.eq(st.gpr[reg], initial[reg]), f"{X.GPR_NAMES[reg]} is not preserved")
+        require(z.eq(st.gpr[reg], before[reg]), f"{X.GPR_NAMES[reg]} is not preserved")
     # The specification: the sequential byte loop, on terms.
-    cells = dict(env.initial)
     if dist:
+        cells = [env.initial("memory", k, 1) for k in range(dist)]
         for i in range(length):
-            cells[dst + i] = cells[dst + i - dist]
-    for a in range(dst - dist, dst + length):
-        claims.append(env.cells[a] == cells[a])
-    return claims
+            cells.append(cells[i])
+        run.emit("bytes", [], conj(*[st.env.read("memory", k, 1) == cells[k]
+                                     for k in range(dist, dist + length)]))
+    else:
+        require(not st.env.written, "dist == 0 must leave every byte alone")
+    return run.queries()
 
 
 # ---------------------------------------------------------------------------
 # Inductive proof: symbolic addresses, memory as an array
 # ---------------------------------------------------------------------------
-
-
-def _mentions(expr, symbol) -> bool:
-    seen, stack = set(), [expr]
-    while stack:
-        node = stack.pop()
-        ident = node.get_id()
-        if ident in seen:
-            continue
-        seen.add(ident)
-        if z.eq(node, symbol):
-            return True
-        stack.extend(node.children())
-    return False
 
 
 @dataclass
@@ -289,26 +125,7 @@ class Inv:
     pattern: Callable = lambda st: []      # facts about vec0 and memory
 
 
-class NeedSplit(Exception):
-    """A table offset is not a constant on this path: split the path on its value."""
-
-    def __init__(self, term: z.BitVecRef, values: List[int]):
-        super().__init__("table offset is symbolic")
-        self.term, self.values = term, values
-
-
-def byte_at(value: z.BitVecRef, index: z.BitVecRef) -> z.BitVecRef:
-    """Byte `index` of `value`, for index below the (power of two) byte count."""
-    level = [byte_of(value, k) for k in range(value.size() // 8)]
-    bit = 0
-    while len(level) > 1:
-        pick = z.Extract(bit, bit, index) == bv(1, 1)
-        level = [z.If(pick, level[k + 1], level[k]) for k in range(0, len(level), 2)]
-        bit += 1
-    return level[0]
-
-
-class ArrayEnv:
+class ArrayEnv(X.Env):
     """Memory as an SMT array `base` under a log of the stores made on this path.
 
     A byte read is `base[a]` overridden, newest store last, by every store whose
@@ -326,8 +143,14 @@ class ArrayEnv:
     def fork(self) -> "ArrayEnv":
         return ArrayEnv(self.ctx, self.base, self.writes, self.frontier, self.hyps, self.pins)
 
-    def read_byte(self, addr: z.BitVecRef, facts: Sequence[z.BoolRef]) -> z.BitVecRef:
-        return self.read(addr, 1, facts)
+    def pin(self, term: z.BitVecRef, value: int) -> None:
+        self.pins[term.get_id()] = value
+
+    def fresh(self, name: str, bits: Optional[int] = None):
+        return self.ctx.fresh(name, bits)
+
+    def code_address(self, offset: int) -> z.BitVecRef:
+        return self.ctx.code_base + bv(offset)
 
     def read(self, addr: z.BitVecRef, n: int, facts: Sequence[z.BoolRef]) -> z.BitVecRef:
         """`n` bytes at `addr`, given `facts`.
@@ -360,34 +183,28 @@ class ArrayEnv:
         for k in range(n):
             value = z.Select(self.base, addrs[k]) if values[k] is None else values[k]
             for test, data, index in reversed(maybe[k]):
-                value = z.If(test, byte_at(data, index), value)
+                stored = X.mux([byte_of(data, i) for i in range(data.size() // 8)], index)
+                value = z.If(test, stored, value)
             out.append(value)
-        return X.from_bytes(out)
+        return from_bytes(out)
 
-    def fresh_bool(self, name: str) -> z.BoolRef:
-        return self.ctx.fresh(name, None)
-
-    def code_address(self, offset: int) -> z.BitVecRef:
-        return self.ctx.code_base + bv(offset)
-
-    def tidy(self, value):
-        return value                         # no rewriting on the solvers' behalf
-
-    def _rom_offset(self, st, addr, ip: int):
+    def _rom_offset(self, addr):
         """`addr - code_base` when the rewriter can show it is free of code_base."""
         ctx = self.ctx
         rel = z.simplify(addr - ctx.code_base)
-        if _mentions(rel, ctx.code_base):
+        if "code_base" in ctx.symbols(rel):
             return None
-        # The rewriter only proposes; both solvers confirm.
-        ctx.identities.append(addr == ctx.code_base + rel)
+        ctx.identities.append(addr == ctx.code_base + rel)     # both solvers confirm
         return rel
+
+    def _aligned(self, st, addr, align: int, ip: int) -> None:
+        if align > 1:
+            self.ctx.emit(f"align@{ip:#x}", self.hyps + st.pc, addr & bv(align - 1) == bv(0))
 
     def load(self, st, addr, n: int, align: int, ip: int) -> z.BitVecRef:
         ctx = self.ctx
-        if align > 1:
-            ctx.emit(f"align@{ip:#x}", self.hyps + st.pc, addr & bv(align - 1) == bv(0))
-        rel = self._rom_offset(st, addr, ip)
+        self._aligned(st, addr, align, ip)
+        rel = self._rom_offset(addr)
         if rel is not None:
             size = len(ctx.prog.code)
             ctx.emit(f"rom-bounds@{ip:#x}", self.hyps + st.pc,
@@ -408,10 +225,8 @@ class ArrayEnv:
 
     def store(self, st, addr, n: int, value, align: int, ip: int) -> None:
         ctx = self.ctx
-        require(_mentions(z.simplify(addr - ctx.code_base), ctx.code_base),
-                f"store into the kernel image at {ip:#x}")
-        if align > 1:
-            ctx.emit(f"align@{ip:#x}", self.hyps + st.pc, addr & bv(align - 1) == bv(0))
+        require(self._rom_offset(addr) is None, f"store into the kernel image at {ip:#x}")
+        self._aligned(st, addr, align, ip)
         rel = addr - ctx.dst0
         ctx.emit(f"write@{ip:#x}", self.hyps + st.pc,
                  conj(z.ULE(bv(n), ctx.len0), z.ULE(rel, ctx.len0 - bv(n))))
@@ -421,89 +236,61 @@ class ArrayEnv:
                              end, self.frontier)
 
 
-class Context:
+class Context(Induction):
     """One kernel under one assumption about `dist`: symbolic and far, or a constant."""
 
+    splits = True
+
     def __init__(self, kernel: CodecKernel, prog: Program, dist: Optional[int], name: str):
-        self.kernel, self.prog, self.name = kernel, prog, name
+        super().__init__(prog, name)
+        self.kernel, self.concrete = kernel, dist
         self.table_off = kernel.text_end
         self.width = int(kernel.metadata["vector_bytes"])
-        self.concrete = dist
-        self.counter = 0
-        self.dst0 = z.BitVec("dst", 64)
-        self.len0 = z.BitVec("len", 64)
-        self.code_base = z.BitVec("code_base", 64)
+        self.dst0, self.len0, self.code_base = z.BitVecs("dst len code_base", 64)
         self.mem0 = z.Array("M0", z.BitVecSort(64), z.BitVecSort(8))
-        self.init_gpr = [z.BitVec(f"init_{n}", 64) for n in X.GPR_NAMES]
+        self.entry = X.State.symbolic("init_", X.Env()).gpr
         if dist is None:
             self.dist0 = z.BitVec("dist", 64)
-            self.assume = [z.UGE(self.dist0, bv(self.width))]
+            self.assume.append(z.UGE(self.dist0, bv(self.width)))
             self.depth = 1
         else:
             self.dist0 = bv(dist)
-            self.assume = []
             self.depth = 32 // max(dist, 1) + 2
         # The caller's contract: dist + len does not wrap.
-        self.assume += [z.ULE(self.len0, ~self.dist0)]
-        self.vcs: List[Tuple[str, z.BoolRef]] = []
-        self.identities: List[z.BoolRef] = []     # rewriter folds, to be confirmed
-        self._oracles: Dict[tuple, z.Solver] = {}
-        self.lemmas = 0
-        self.path = "entry"
+        self.assume.append(z.ULE(self.len0, ~self.dist0))
+        self._oracle: Tuple[tuple, Optional[z.Solver]] = ((), None)
         self.cuts = self._cut_points()
         prog.require_cut(self.cuts)
 
-    # -- naming ------------------------------------------------------------
-    def fresh(self, name: str, bits: Optional[int]):
-        self.counter += 1
-        label = f"{name}.{self.counter}"     # never "a!N": that is Z3's own let syntax
-        return z.Bool(label) if bits is None else z.BitVec(label, bits)
-
-    def emit(self, what: str, hyps: Sequence[z.BoolRef], goal) -> None:
-        self.vcs.append((f"{self.name}/{self.path}/{what}.{len(self.vcs)}",
-                         conj(*hyps, z.Not(goal))))
+    # -- questions to Z3; whatever is concluded from an answer is an obligation -------
+    def _asking(self, facts: Sequence[z.BoolRef], timeout: int) -> z.Solver:
+        solver = z.Solver()
+        solver.set(timeout=timeout)
+        solver.add(*self.assume, *facts)
+        return solver
 
     def values_of(self, facts: Sequence[z.BoolRef], term: z.BitVecRef) -> List[int]:
         """Candidate values of `term` under `facts`.  The caller proves they are all."""
-        solver = z.Solver()
-        solver.set(timeout=5000)
-        solver.add(*self.assume, *facts)
-        found: List[int] = []
+        solver, found = self._asking(facts, 5000), []
         while solver.check() == z.sat:
-            value = solver.model().eval(term, model_completion=True).as_long()
-            found.append(value)
+            found.append(solver.model().eval(term, model_completion=True).as_long())
             require(len(found) <= 64, "table offset has too many values")
-            solver.add(term != bv(value))
+            solver.add(term != bv(found[-1]))
         return sorted(found)
 
     def refuted(self, facts: Sequence[z.BoolRef], claim: z.BoolRef) -> bool:
         """True when `facts` exclude `claim`; then that is recorded as an obligation."""
         key = tuple(f.get_id() for f in facts)
-        if key not in self._oracles:
-            solver = z.Solver()
-            solver.set(timeout=3000)
-            solver.add(*self.assume, *facts)
-            self._oracles = {key: solver}        # keep one: facts change path by path
-        solver = self._oracles[key]
+        if self._oracle[1] is None or self._oracle[0] != key:
+            self._oracle = key, self._asking(facts, 3000)     # keep one: facts change path by path
+        solver = self._oracle[1]
         solver.push()
         solver.add(claim)
         answer = solver.check()
         solver.pop()
-        if answer != z.unsat:
-            return False
-        self.lemmas += 1
-        self.emit(f"disjoint.{self.lemmas}", list(facts), z.Not(claim))
-        return True
-
-    def normal(self, term: z.BitVecRef) -> z.BitVecRef:
-        """A canonical form for an address, so that equal sums print alike.
-
-        Z3's rewriter proposes it; the equality goes to both solvers.
-        """
-        folded = z.simplify(term, bv_sort_ac=True)
-        if not z.eq(folded, term):
-            self.identities.append(term == folded)
-        return folded
+        if answer == z.unsat:
+            self.emit("disjoint", facts, z.Not(claim))
+        return answer == z.unsat
 
     # -- invariants --------------------------------------------------------
     def _cut_points(self) -> Dict[int, Callable[[z.BitVecRef], Inv]]:
@@ -549,8 +336,8 @@ class Context:
             out = []
             for t in range(w):
                 if t < dist:
-                    out.append(byte_of(vec0, t) == st.env.read_byte(
-                        p + st.gpr[R11] - bv(dist) + bv(t), st.env.hyps + st.pc))
+                    out.append(byte_of(vec0, t) == st.env.read(
+                        p + st.gpr[R11] - bv(dist) + bv(t), 1, st.env.hyps + st.pc))
                 else:
                     out.append(byte_of(vec0, t) == byte_of(vec0, t - dist))
             return out
@@ -566,166 +353,61 @@ class Context:
         return z.Implies(z.ULT(j, bound),
                          read(self.dst0 + j) == read(self.dst0 + j - self.dist0))
 
-    def frame(self, read, a, at_return: bool = False) -> z.BoolRef:
+    def _outside(self, a, at_return: bool) -> z.BoolRef:
         outside = z.Not(z.ULT(a - self.dst0, self.len0))
-        if at_return:
-            outside = disj(outside, self.dist0 == bv(0))
-        return z.Implies(outside, read(a) == z.Select(self.mem0, a))
+        return disj(outside, self.dist0 == bv(0)) if at_return else outside
 
-    # -- paths -------------------------------------------------------------
-    def run(self) -> List[Tuple[str, z.BoolRef]]:
-        pending: List[Optional[int]] = [None]
-        done: set = set()
-        edges: set = set()
-        while pending:
-            start = pending.pop()
-            if start in done:
-                continue
-            done.add(start)
-            for end in self._paths_from(start):
-                if end is not None:
-                    if end != start:
-                        edges.add((start, end))
-                    pending.append(end)
-        # Termination: each loop has a measure, and the cut-points themselves must
-        # not form a cycle, or a path could go round without any measure falling.
-        graph: Dict[object, set] = {}
-        for a, b in edges:
-            graph.setdefault(a, set()).add(b)
-        colour: Dict[object, int] = {}
+    def frame(self, read, a, at_return: bool = False) -> z.BoolRef:
+        return z.Implies(self._outside(a, at_return), read(a) == z.Select(self.mem0, a))
 
-        def visit(node) -> None:
-            colour[node] = 1
-            for nxt in graph.get(node, ()):
-                require(colour.get(nxt) != 1, "cut-points form a cycle without a measure")
-                if nxt not in colour:
-                    visit(nxt)
-            colour[node] = 2
-
-        for node in list(graph):
-            if node not in colour:
-                visit(node)
-        out = [(name, conj(*self.assume, bad)) for name, bad in self.vcs]
-        if self.identities:
-            out.append((f"{self.name}/identities", z.Not(conj(*self.identities))))
-        return out
-
-    def _start_state(self, start: Optional[int]):
-        tag = "entry" if start is None else f"cut{start:x}"
-        jq = aq = lambda term: []          # nothing is known beyond M0 at the entry
-        gpr = [z.BitVec(f"{tag}_{n}", 64) for n in X.GPR_NAMES]
-        vec = [z.BitVec(f"{tag}_ymm{i}", 256) for i in range(16)]
-        flags = {f: z.Bool(f"{tag}_{f}") for f in X.FLAGS}
-        if start is None:
-            gpr = list(self.init_gpr)
-            gpr[RDI], gpr[RSI], gpr[RDX] = self.dst0, self.dist0, self.len0
-            env = ArrayEnv(self, self.mem0, [], bv(0), [])
-            return X.State(gpr, vec, flags, env), None, jq, aq, None
-        cur = z.BitVec(f"{tag}_cur", 64)
-        inv = self.cuts[start](cur)
-        for reg, term in inv.binds.items():
-            gpr[reg] = term
-        for reg in X.CALLEE_SAVED:
-            gpr[reg] = self.init_gpr[reg]
-        mem = z.Array(f"{tag}_M", z.BitVecSort(64), z.BitVecSort(8))
+    # -- the driver's three hooks --------------------------------------------
+    # What is known where a path starts travels with it: the invariant and its two
+    # universal facts, available at any term on request.
+    def begin(self, start):
+        if start is None:                  # nothing is known beyond M0 at the entry
+            st = X.State.symbolic("init_", ArrayEnv(self, self.mem0, [], bv(0), []))
+            st.gpr[RDI], st.gpr[RSI], st.gpr[RDX] = self.dst0, self.dist0, self.len0
+            return st, (None, lambda j: [], lambda a: [])
+        tag = f"cut{start:x}_"
+        inv = self.cuts[start](z.BitVec(tag + "cur", 64))
+        mem = z.Array(tag + "M", z.BitVecSort(64), z.BitVecSort(8))
         hyps = list(inv.facts)
-        env = ArrayEnv(self, mem, [], inv.bound, hyps)
-        st = X.State(gpr, vec, flags, env, inv.dirty)
+        st = X.State.symbolic(tag, ArrayEnv(self, mem, [], inv.bound, hyps))
+        st.dirty = inv.dirty
+        for reg in X.CALLEE_SAVED:
+            st.gpr[reg] = self.entry[reg]
+        for reg, term in inv.binds.items():
+            st.gpr[reg] = term
         hyps.extend(inv.pattern(st))
         read = lambda a: z.Select(mem, self.normal(a))
-        # The invariant's two universal facts, available at any term on request.
-        jq = lambda j: [self.periodic(read, inv.bound, j - bv(m) * self.dist0)
-                        for m in range(self.depth + 1)]
-        aq = lambda a: [self.frame(read, a)]
-        return st, inv, jq, aq, cur
-
-    def _paths_from(self, start: Optional[int]) -> List[Optional[int]]:
-        st, inv0, jq, aq, _ = self._start_state(start)
-        origin = "entry" if start is None else f"{start:#x}"
-        self.path = origin
-        ends: List[Optional[int]] = []
-        work = [(0 if start is None else start, st, 0)]
-        count = 0
-        while work:
-            ip, st, steps = work.pop()
-            while True:
-                if steps and ip in self.cuts:
-                    count += 1
-                    self.path = f"{origin}->{ip:#x}#{count}"
-                    self._arrive(ip, st, start, inv0, jq, aq)
-                    ends.append(ip)
-                    break
-                require(steps < 256, "path does not reach a cut-point")
-                self.path = origin
-                before = st.fork()
-                try:
-                    outs = X.execute(st, self.prog.ins[ip])
-                except NeedSplit as split:
-                    self.emit(f"split@{ip:#x}", before.env.hyps + before.pc,
-                              disj(*[split.term == bv(v) for v in split.values]))
-                    for value in split.values:
-                        branch = before.fork()
-                        branch.pc.append(split.term == bv(value))
-                        branch.env.pins[split.term.get_id()] = value
-                        work.append((ip, branch, steps))
-                    break
-                steps += 1
-                if len(outs) == 1:
-                    ip = outs[0][1]
-                else:
-                    live = []
-                    for cond, target in outs:
-                        branch = st.fork()
-                        branch.pc.append(cond)
-                        if self._infeasible(branch):
-                            self.emit(f"infeasible@{ip:#x}->{target:#x}",
-                                      branch.env.hyps + branch.pc, z.BoolVal(False))
-                        else:
-                            live.append((target, branch))
-                    for target, branch in live[1:]:
-                        work.append((target, branch, steps))
-                    if not live:
-                        break
-                    ip, st = live[0]
-                if ip == "ret":
-                    count += 1
-                    self.path = f"{origin}->ret#{count}"
-                    self._return(st, jq, aq)
-                    ends.append(None)
-                    break
-        self.path = origin
-        return [e for e in ends if e is not None]
-
-    def _infeasible(self, st) -> bool:
-        """An oracle only: the caller turns a `True` into an obligation for both solvers."""
-        solver = z.Solver()
-        solver.set(timeout=5000)
-        solver.add(*self.assume, *st.env.hyps, *st.pc)
-        return solver.check() == z.unsat
+        return st, (inv, lambda j: [self.periodic(read, inv.bound, j - bv(m) * self.dist0)
+                                    for m in range(self.depth + 1)],
+                    lambda a: [self.frame(read, a)])
 
     def _preserved(self, st) -> z.BoolRef:
-        return conj(*[st.gpr[r] == self.init_gpr[r] for r in X.CALLEE_SAVED])
+        return conj(*[st.gpr[r] == self.entry[r] for r in X.CALLEE_SAVED])
 
-    def _arrive(self, cut: int, st, start, inv0, jq, aq) -> None:
+    def arrive(self, cut, st, memo, start) -> None:
+        begun, periodic, framed = memo
         hyps = st.env.hyps + st.pc
-        cur = self.cuts[cut](bv(0)).where(st)
-        inv = self.cuts[cut](cur)
+        inv = self.cuts[cut](self.cuts[cut](bv(0)).where(st))
         require(inv.dirty or not st.dirty, "ymm state dirtier than the invariant allows")
         self.emit("invariant", hyps, conj(
             *[st.gpr[reg] == term for reg, term in inv.binds.items()],
             *inv.facts, *inv.pattern(st), self._preserved(st),
             z.ULE(inv.bound, st.env.frontier)))
-        self._for_all_bytes("periodic", st, hyps, inv.bound, jq)
-        self._for_all_addresses("frame", st, hyps, aq, False)
+        self._for_all_bytes("periodic", st, hyps, inv.bound, periodic)
+        self._for_all_addresses("frame", st, hyps, framed, False)
         if start == cut:
-            self.emit("measure", hyps, z.ULT(inv.measure, inv0.measure))
+            self.emit("measure", hyps, z.ULT(inv.measure, begun.measure))
 
-    def _return(self, st, jq, aq) -> None:
+    def finish(self, st, memo) -> None:
+        _, periodic, framed = memo
         hyps = st.env.hyps + st.pc
         require(not st.dirty, "a ymm register is dirty at ret: missing vzeroupper")
         self.emit("preserved", hyps, self._preserved(st))
-        self._for_all_bytes("result", st, hyps, self.len0, jq)
-        self._for_all_addresses("frame", st, hyps, aq, True)
+        self._for_all_bytes("result", st, hyps, self.len0, periodic)
+        self._for_all_addresses("frame", st, hyps, framed, True)
 
     # A statement about every byte is proved by cases on this path's store log:
     # the byte is byte k of some store, for each concrete k, or it is in no store.
@@ -744,116 +426,24 @@ class Context:
                 facts = hyps + known(at) + [z.Not(z.ULT(addr - s2, bv(n2)))
                                              for s2, n2, _ in writes[w + 1:]]
                 self.emit(f"{what}:store{w}+{k}", facts, self.periodic(
-                    lambda a: env.read_byte(a, facts), bound, at))
+                    lambda a: env.read(a, 1, facts), bound, at))
         addr = self.normal(self.dst0 + j)
         facts = hyps + known(j) + [z.Not(z.ULT(addr - s2, bv(n2))) for s2, n2, _ in writes]
         self.emit(f"{what}:untouched", facts,
-                  self.periodic(lambda a: env.read_byte(a, facts), bound, j))
+                  self.periodic(lambda a: env.read(a, 1, facts), bound, j))
 
     def _for_all_addresses(self, what: str, st, hyps, known, at_return: bool) -> None:
         env = st.env
         a = self.fresh("a", 64)
-        outside = z.Not(z.ULT(a - self.dst0, self.len0))
-        if at_return:
-            outside = disj(outside, self.dist0 == bv(0))
         untouched = []
         for w, (start, n, _) in enumerate(env.writes):
             inside = z.ULT(a - start, bv(n))
             # A stored byte is never outside the destination.
-            self.emit(f"{what}:store{w}", hyps + [inside, outside], z.BoolVal(False))
+            self.emit(f"{what}:store{w}", hyps + [inside, self._outside(a, at_return)], z.BoolVal(False))
             untouched.append(z.Not(inside))
         facts = hyps + known(a) + untouched
         self.emit(f"{what}:untouched", facts,
-                  self.frame(lambda x: env.read_byte(x, facts), a, at_return))
-
-
-def inductive_queries(kernel: CodecKernel, prog: Program) -> List[Tuple[str, z.BoolRef]]:
-    """Every proof obligation of the inductive argument, over all cases of `dist`."""
-    width = int(kernel.metadata["vector_bytes"])
-    dist = z.BitVec("dist", 64)
-    cases = [(None, "far")] + [(d, f"d{d}") for d in range(width)]
-    # The cases are exhaustive.
-    out = [("cases", conj(z.ULT(dist, bv(width)),
-                           *[dist != bv(d) for d in range(width)]))]
-    for value, name in cases:
-        out.extend(Context(kernel, prog, value, name).run())
-    return out
-
-
-# ---------------------------------------------------------------------------
-# Both solvers, in a child process
-# ---------------------------------------------------------------------------
-
-_WORKER = r"""
-import json, resource, sys
-resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-resource.setrlimit(resource.RLIMIT_AS, (@AS@, @AS@))
-import bitwuzla as bz
-import z3 as z
-budget, stop = int(sys.argv[1]), sys.argv[2] == "1"
-out = []
-for name, query in json.load(sys.stdin):
-    solver = z.Solver()
-    solver.set(timeout=budget)
-    solver.from_string(query)
-    third = str(solver.check())
-    options = bz.Options()
-    options.set(bz.Option.TIME_LIMIT_PER, budget)
-    parser = bz.Parser(bz.TermManager(), options, "smt2")
-    parser.parse(query, True, False)
-    first = str(parser.bitwuzla().check_sat())
-    out.append([name, first, third])
-    if stop and (first, third) != ("unsat", "unsat"):
-        break
-json.dump(out, sys.stdout)
-""".replace("@AS@", str(12 << 30))
-
-
-def smt2(bad: z.BoolRef) -> str:
-    solver = z.Solver()
-    solver.add(bad)
-    text = solver.sexpr()
-    arrays = "(Array " in text
-    functions = re.search(r"\(declare-fun \S+ \(\(", text) is not None
-    logic = {(False, False): "QF_BV", (True, False): "QF_ABV",
-             (False, True): "QF_UFBV", (True, True): "QF_AUFBV"}[arrays, functions]
-    return f"(set-logic {logic})\n{text}"
-
-
-def _run_worker(batch: List[Tuple[str, str]], budget_ms: int, stop: bool) -> List[List[str]]:
-    cmd = [sys.executable, "-B", "-c", _WORKER, str(budget_ms), "1" if stop else "0"]
-    payload = json.dumps(batch).encode()
-    for attempt in (0, 1):
-        run = subprocess.run(cmd, input=payload, capture_output=True)
-        if run.returncode == 0:
-            return json.loads(run.stdout)
-        # A crashed solver has no verdict.  One retry; then the proof fails.
-        if run.returncode != -signal.SIGSEGV or attempt:
-            raise Reject(f"solver worker exited {run.returncode}: "
-                         + run.stderr.decode(errors="replace")[-400:])
-    raise Reject("solver worker crashed twice")
-
-
-def decide(queries: Sequence[Tuple[str, z.BoolRef]], *, jobs: Optional[int] = None,
-           budget_ms: int = 120000, stop_early: bool = True) -> Dict[str, object]:
-    """Both solvers must answer `unsat` to every query.  Anything else is a failure."""
-    texts = [(name, bad if isinstance(bad, str) else smt2(bad)) for name, bad in queries]
-    require(len({name for name, _ in texts}) == len(texts), "duplicate query names")
-    jobs = jobs or min(16, max(1, (os.cpu_count() or 2) // 2))
-    size = max(1, min(64, -(-len(texts) // jobs)))
-    batches = [texts[i:i + size] for i in range(0, len(texts), size)]
-    answers: Dict[str, Tuple[str, str]] = {}
-    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
-        for rows in pool.map(lambda b: _run_worker(b, budget_ms, stop_early), batches):
-            for name, first, third in rows:
-                answers[name] = (first, third)
-    failed = {n: a for n, a in answers.items() if a != ("unsat", "unsat")}
-    missing = [n for n, _ in texts if n not in answers]
-    digest = hashlib.sha256()
-    for name, text in texts:
-        digest.update(name.encode() + b"\0" + text.encode() + b"\0")
-    return dict(queries=len(texts), failed=failed, missing=missing,
-                proved=not failed and not missing, transcript_sha256=digest.hexdigest())
+                  self.frame(lambda x: env.read(x, 1, facts), a, at_return))
 
 
 # ---------------------------------------------------------------------------
@@ -868,64 +458,27 @@ SECOND_DISTS = tuple(range(1, 34))
 SECOND_LENS = (0, 1, 7, 15, 16, 17, 31, 32, 33, 64, 65)
 
 
-@dataclass(frozen=True)
-class DualSmtResult:
-    verified: bool
-    bitwuzla_status: str
-    z3_status: str
-    method: str
-    queries: int
-    detail: Dict[str, object] = field(default_factory=dict)
-
-
-def bounded_queries(prog: Program, table_off: int,
-                    dists: Sequence[int] = BOUNDED_DISTS,
-                    lens: Sequence[int] = BOUNDED_LENS) -> List[Tuple[str, z.BoolRef]]:
-    out = []
-    for dist in dists:
-        claims: List[z.BoolRef] = []
-        for length in lens:
-            claims += bounded_claims(prog, table_off, dist, length, SOURCE_BASES[0],
-                                     f"a{dist}_{length}")
-            if dist in SECOND_DISTS and length in SECOND_LENS:
-                claims += bounded_claims(prog, table_off, dist, length, SOURCE_BASES[1],
-                                         f"b{dist}_{length}")
-        out.append((f"bounded/dist{dist}", z.Not(conj(*claims))))
-    return out
-
-
 def _task(task) -> List[Tuple[str, str]]:
     """One unit of proof construction, run in a pool process: its queries as text."""
-    kind, kernel, arg, lens = task
+    kind, kernel, dist, lens = task
     prog = Program(kernel.code_bytes, kernel.text_end)
     if kind == "bounded":
-        queries = bounded_queries(prog, kernel.text_end, (arg,), lens)
-    elif kind == "cases":
+        cases = [(length, 0) for length in lens]
+        cases += [(length, 1) for length in lens if dist in SECOND_DISTS and length in SECOND_LENS]
+        bad = [q for length, base in cases for _, q in bounded_claims(
+            prog, kernel.text_end, dist, length, SOURCE_BASES[base], f"{'ab'[base]}{dist}_{length}_")]
+        queries = [(f"bounded/dist{dist}", disj(*bad))]
+    elif kind == "cases":                              # the cases of `dist` are exhaustive
         width = int(kernel.metadata["vector_bytes"])
-        dist = z.BitVec("dist", 64)
-        queries = [("cases", conj(z.ULT(dist, bv(width)),
-                                  *[dist != bv(d) for d in range(width)]))]
+        d = z.BitVec("dist", 64)
+        queries = [("cases", conj(z.ULT(d, bv(width)), *[d != bv(k) for k in range(width)]))]
     else:
-        queries = Context(kernel, prog, arg, "far" if arg is None else f"d{arg}").run()
-    return [(name, smt2(bad)) for name, bad in queries]
+        queries = Context(kernel, prog, dist, "far" if dist is None else f"d{dist}").run()
+    return as_text(queries)
 
 
-def build_queries(tasks: Sequence[tuple], jobs: int) -> List[Tuple[str, str]]:
-    """All tasks, in processes.  A task that takes its process down is run once more."""
-    done: Dict[int, List[Tuple[str, str]]] = {}
-    for attempt in (0, 1):
-        todo = [i for i in range(len(tasks)) if i not in done]
-        if not todo:
-            break
-        try:
-            with concurrent.futures.ProcessPoolExecutor(jobs) as pool:
-                futures = {pool.submit(_task, tasks[i]): i for i in todo}
-                for future in concurrent.futures.as_completed(futures):
-                    done[futures[future]] = future.result()
-        except concurrent.futures.process.BrokenProcessPool:
-            if attempt:
-                raise Reject("a proof construction process died twice")
-    return [query for i in range(len(tasks)) for query in done[i]]
+def build_queries(tasks: Sequence[tuple], jobs: Optional[int] = None) -> List[Tuple[str, str]]:
+    return [query for part in in_processes(_task, tasks, jobs) for query in part]
 
 
 def verify_lz77_kernel(kernel: CodecKernel, *, code: Optional[bytes] = None,
@@ -935,35 +488,22 @@ def verify_lz77_kernel(kernel: CodecKernel, *, code: Optional[bytes] = None,
                        lens: Sequence[int] = BOUNDED_LENS) -> DualSmtResult:
     """Verify `code` (default: the kernel's own bytes) with the kernel's layout.
 
-    Raises `Reject` when the code is outside the model or violates the access
-    discipline on a concrete run.  Returns `verified=False` when a solver does not
-    answer `unsat`.
+    The status is "error" when the code is outside the model or violates the access
+    discipline on a concrete run; `details["error"]` says how.
     """
     code = kernel.code_bytes if code is None else code
-    # Labels and the table offset come from the reference kernel and only place
-    # the cut-points.  The table that is read is the one in `code`.
-    require(len(code) == len(kernel.code_bytes), "layout differs from the reference kernel")
-    prog = Program(code, kernel.text_end)
-    checked = CodecKernel(**{**kernel.__dict__, "code_bytes": code,
-                             "code_sha256": hashlib.sha256(code).hexdigest()})
-    jobs = jobs or min(16, max(1, (os.cpu_count() or 2) // 2))
-    tasks: List[tuple] = []
-    if bounded:
-        tasks += [("bounded", checked, dist, tuple(lens)) for dist in dists]
-    if inductive:
-        width = int(kernel.metadata["vector_bytes"])
-        tasks += [("cases", checked, None, ())]
-        tasks += [("inductive", checked, d, ()) for d in [None] + list(range(width))]
-    outcome = decide(build_queries(tasks, jobs), jobs=jobs)
-    proved = bool(outcome["proved"])
-    worst = lambda i: "unsat" if proved else next(
-        (a[i] for a in outcome["failed"].values() if a[i] != "unsat"), "unknown")
-    return DualSmtResult(
-        verified=proved, bitwuzla_status=worst(0), z3_status=worst(1),
-        method="+".join(m for m, on in (("bounded", bounded), ("inductive", inductive)) if on),
-        queries=int(outcome["queries"]),
-        detail=dict(failed=dict(list(outcome["failed"].items())[:8]),
-                    missing=outcome["missing"][:8],
-                    transcript_sha256=outcome["transcript_sha256"],
-                    code_sha256=checked.code_sha256,
-                    instructions=len(prog.reachable)))
+
+    def queries():
+        # Labels and the table offset come from the reference kernel and only place
+        # the cut-points.  The table that is read is the one in `code`.
+        require(len(code) == len(kernel.code_bytes), "layout differs from the reference kernel")
+        checked = replace(kernel, code_bytes=code, code_sha256=digest(code))
+        tasks = [("bounded", checked, dist, tuple(lens)) for dist in dists] if bounded else []
+        if inductive:
+            width = int(kernel.metadata["vector_bytes"])
+            tasks += [("cases", checked, None, ())]
+            tasks += [("inductive", checked, d, ()) for d in [None, *range(width)]]
+        return build_queries(tasks, jobs)
+
+    method = "+".join(m for m, on in (("bounded", bounded), ("inductive", inductive)) if on)
+    return conclude("lz77_copy", queries, dict(method=method, code_sha256=digest(code)), jobs=jobs)
