@@ -1,4 +1,4 @@
-"""Name what a loop computes, from its LoopContract JSON alone, and prove the name fits.
+"""Name what a loop computes, from its RegionContract JSON alone, and prove the name fits.
 
     python3 -B tools/pare_contract/recognize.py <file or directory of contracts> ...
 
@@ -9,11 +9,17 @@ Four families:
   copy        dst[i] = src[i] in order, for buffers that may overlap (the LZ77 match copy)
 
 How: every loaded value becomes a fresh symbol, so nothing is assumed about memory or aliasing. The
-parameters (polynomial, byte set, table) are read off by evaluating the loop body on constants. That
-is only a guess. The guess is then a specification, and it is proved for all states and all loaded
-values, on top of `check_self`, which proves the addresses, strides and trip counts by induction.
-A match describes the loop: whatever surrounds it (setup, final inversion) is not part of the claim.
+parameters (polynomial, byte set, table) are read off by evaluating the loop body on integers. That
+is only a guess, and one that fails on a sample input is dropped before any solver runs. What is left
+is a specification, and it is proved for all states and all loaded values, on top of `check_self`,
+which proves the addresses, strides and trip counts by induction.
+
+A match describes the turns the loop makes: whatever surrounds it (setup, final inversion) is not part
+of the claim. What the claim rests on is listed in `requires`: a turn that ends in a panic is never
+described, and a loop whose number of turns is not known is not claimed to end.
 """
+import copy
+import random
 import sys
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -22,14 +28,15 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pare_contract import schema, verify  # noqa: E402
-from pare_contract.verify import Builder, Loop, Memory, Stats, prove  # noqa: E402
+from pare_contract.verify import Builder, Loop, Memory, Stats  # noqa: E402
 
 
 @dataclass
 class Match:
     family: str
     detail: dict
-    requires: list = field(default_factory=list)  # facts about values computed before the loop
+    requires: list = field(default_factory=list)  # what the claim takes for granted, in words
+    panics: list = field(default_factory=list)  # exits assumed not taken: {"exit", "callee", "cond" (node)}
     queries: int = 0  # goals closed by Bitwuzla and Z3, both unsat
     rewritten: int = 0  # goals the term rewriter closed on its own
 
@@ -57,6 +64,8 @@ class View:
 
     def __init__(self, c):
         self.c, self.stats = c, Stats()
+        self.sure = False  # False: a claim passes if no sample input contradicts it. True: it is proved.
+        self.plans = {}
         b = self.b = Builder()
         self.loop = Loop(c, b)
         self.symbols = []
@@ -65,6 +74,8 @@ class View:
         self.phis = [claims.get(i, t) for i, t in enumerate(self.loop.symbols())]
         self.step = self.loop.step(self.phis, k, Symbols(b, self.symbols))
         self.hyps = self.loop.entry_hypotheses() + [b.ule(k, n) for n in self.loop.counts().values()] + self.step.facts
+        self.panics = {i for i, x in enumerate(c["exits"]) if x["target_kind"] == "noreturn_panic"}
+        self.calm = [b.inv(self.step.exits[i]) for i in sorted(self.panics)]
         ranges = c["footprint"]["ranges"]
         self.loads = [Access(self, i, guard, s) for (guard, _, _, i), s in zip(self.step.reads, self.symbols)]
         self.stores = []
@@ -84,32 +95,71 @@ class View:
 
     def uses(self, t):
         """Which loaded values and carried states a term depends on."""
-        return {x.id for x in verify._closure([t])} & self.data
+        return self.b.symbols(t) & self.data
+
+    def with_panics(self):
+        """The same view, except that leaving by a panic is described like any other exit."""
+        v = copy.copy(self)
+        v.panics, v.calm = set(), []
+        return v
 
     def split_exits(self):
-        """(exits decided by counters and invariants, exits decided by data)"""
+        """(exits decided by counters and invariants, exits decided by data), panics left out"""
         out = [], []
         for i, t in self.leave.items():
-            out[bool(self.uses(t))].append(i)
+            if i not in self.panics:
+                out[bool(self.uses(t))].append(i)
         return out
 
     def whole_stores(self):
         """At every exit either all stores of the iteration happened or none did."""
         mine = {a.effect for a in self.stores}
-        return all(mine & set(x["effects_before"]) in (set(), mine) for x in self.c["exits"])
+        return all(mine & set(x["effects_before"]) in (set(), mine) for i, x in enumerate(self.c["exits"]) if i not in self.panics)
 
     def at(self, t, values):
-        """t with symbols replaced by constants, as an integer, or None if something is left over."""
-        r = self.b.rebuild(t, {s.id: self.b.const(s.w, v) for s, v in values}, {})
-        return r.val if r.op == "const" else None
+        """The integer t is when the given symbols have the given values, or None if the other symbols
+        matter. Whether they do is judged by a few random values: this only ever serves to guess."""
+        fixed = {s.id: v for s, v in values}
+        if t.id not in self.plans:  # children come before parents in the order of their ids
+            self.plans[t.id] = sorted(verify._closure([t]), key=lambda x: x.id)
+        seen = {self._run(t, fixed, j) for j in range(1 if self.b.symbols(t) <= fixed.keys() else 4)}
+        return seen.pop() if len(seen) == 1 else None
+
+    def _run(self, t, fixed, j):
+        got = {}
+        for x in self.plans[t.id]:
+            if x.op == "const":
+                got[x.id] = x.val
+            elif x.op == "sym":
+                got[x.id] = fixed[x.id] if x.id in fixed else random.Random(f"{j}:{x.val}").getrandbits(x.w)
+            elif x.op == "select":
+                got[x.id] = random.Random(f"{j}:{got[x.args[0].id]}").getrandbits(8)
+            else:
+                got[x.id] = verify.evaluate(x.op, x.w, x.val, x.args, [got[a.id] for a in x.args])
+        return got[t.id]
+
+    def entails(self, hyps, goal):
+        return verify.prove(self.b, hyps, goal, self.stats) if self.sure else not verify.falsified(self.b, hyps, goal)
 
     def holds(self, goal, extra=()):
-        return prove(self.b, self.hyps + list(extra), goal, self.stats)
+        return self.entails(self.hyps + self.calm + list(extra), goal)
+
+    def assumed(self):
+        """What every match of this loop takes for granted, in words and as nodes."""
+        words, panics = [], []
+        for i in sorted(self.panics):
+            x = self.c["exits"][i]
+            on = tabulate(self, self.step.exits[i], self.loads[0].value) if len(self.loads) == 1 and self.loads[0].bytes == 1 else None
+            words.append(f"exit {i} is not taken, it panics" + (f" (on bytes {show_set(on)})" if on else ""))
+            panics.append({"exit": i, "callee": x["noreturn_callee"], "cond": x["cond"]})
+        if not self.c["trip"]["trip_bounded"]:
+            words.append("the loop ends: the contract has no bound on the number of turns")
+        return words, panics
 
     def live_outs(self):
         """(exit, term) for each value the code after the loop reads."""
         for i, x in enumerate(self.c["exits"]):
-            for nodes in x["live_outs"]:
+            for nodes in x["live_outs"] if i not in self.panics else ():
                 for n in nodes:
                     yield i, self.loop.value(n, self.step.memo, self.loop.frame)
 
@@ -282,7 +332,7 @@ def find_limbs(v):
             if len(stop) != len(early) or not v.leaves_with([carry, next_carry, store.value, high], known):
                 continue
             first = v.loop.value(v.loop.phis[s]["init"], {})
-            start = first.op == "const" and first.val <= 1 or wide or prove(b, v.loop.entry_hypotheses(), b.ule(first, b.const(first.w, 1)), v.stats)
+            start = first.op == "const" and first.val <= 1 or wide or v.entails(v.loop.entry_hypotheses(), b.ule(first, b.const(first.w, 1)))
             return Match("limbs", {"operation": name, "limb_bits": w, "direction": "up" if store.stride > 0 else "down", "stops_when_carry_is_zero": bool(early)},
                          [] if start else ["incoming carry is 0 or 1"])
     return None
@@ -323,7 +373,7 @@ def predicate(v, t, byte):
     values = tabulate(v, t, byte)
     if values is not None:
         return show_set(values), table_term(b, values, 1, byte)
-    fixed = [x for x in verify._closure([t]) if x.op == "sym" and x.id not in v.data and x.w >= 8]
+    fixed = sorted((x for x in verify._closure([t]) if x.op == "sym" and x.id not in v.data and x.w >= 8), key=lambda x: x.id)
     for x in fixed:
         needle = b.eq(byte, b.ext(x, 0, 8))
         for name, spec in (("equal to a loop-invariant byte", needle), ("different from a loop-invariant byte", b.inv(needle))):
@@ -337,8 +387,9 @@ def one_byte(v):
 
 
 def find_scan(v):
+    v = v.with_panics()
     byte, (counted, early) = one_byte(v), v.split_exits()
-    if byte is None or v.stores or v.state or not early or not counted:
+    if byte is None or v.stores or v.state or not early:
         return None
     found = []
     for i in early:
@@ -348,7 +399,9 @@ def find_scan(v):
         found.append(p[0])
     if not v.leaves_with([byte]):
         return None
-    return Match("scan", {"stops_at": found, "direction": "forward" if v.loads[0].stride > 0 else "backward"})
+    panics = [f for f, i in zip(found, early) if v.c["exits"][i]["target_kind"] == "noreturn_panic"]
+    return Match("scan", {"stops_at": found, "direction": "forward" if v.loads[0].stride > 0 else "backward", **({"panics_at": panics} if panics else {})},
+                 [] if counted else ["such a byte comes before the end of the memory: nothing else stops the loop"])
 
 
 def find_count(v):
@@ -384,7 +437,7 @@ def find_map(v):
     if values is None or not v.holds(b.implies(store.guard, b.eq(store.value, table_term(b, values, store.value.w, byte)))) or not v.leaves_with([]):
         return None
     changed = [i for i, x in enumerate(values) if x != i]
-    return Match("map", {"element_bytes": store.bytes, "bytes_changed": len(changed), "table_sha256": __import__("hashlib").sha256(repr(values).encode()).hexdigest()[:16],
+    return Match("map", {"element_bytes": store.bytes, "bytes_changed": len(changed), "table_sha256": sha256(repr(values).encode()).hexdigest()[:16],
                          "f(00) f(41) f(61) f(ff)": [hex(values[i]) for i in (0, 0x41, 0x61, 0xFF)]})
 
 
@@ -419,6 +472,8 @@ def plausible(c):
     """Cheap test on the shape alone, so that loops of no family never reach a solver."""
     if c["kind"] != "loop" or not c["contract_complete"]:
         return False
+    if any(e["kind"] not in ("load", "store") for e in c["effects"]):
+        return False
     ranges = [r for r in c["footprint"]["ranges"] if r["kind"] != "lut"]
     if not all(r["kind"] == "affine" and r.get("stride_bytes") for r in ranges):
         return False
@@ -430,17 +485,31 @@ def plausible(c):
     return (not stores and (state == 1 or loads == [1])) or (stores == 1 and len(loads) <= 2) or (state == 0 and stores == len(loads))
 
 
+def guess(contract):
+    """(view, finder, match) for each family the loop seems to belong to. No solver runs, nothing is
+    proved. Whatever can be proved is among the guesses: a sample input never contradicts a true claim."""
+    if plausible(contract):
+        v = View(contract)
+        for find in FINDERS:
+            v.sure = False
+            m = find(v)
+            if m is not None:
+                yield v, find, m
+
+
 def recognize(contract):
     """Match for a complete loop contract, or None. Nothing is returned that was not proved."""
-    if not plausible(contract):
-        return None
-    v = View(contract)
-    for find in FINDERS:
+    for v, find, _ in guess(contract):
+        v.sure = True
         m = find(v)
         if m is not None:
             checked = verify.check_self(contract)
+            if checked.lost and all(claim[0] in ("early", "trip") for claim in checked.lost):
+                checked = verify.settle(contract)[1]  # a match uses counts as bounds, not that they are exact
             if not checked.ok:
                 return None
+            words, m.panics = v.assumed() if find is not find_scan else v.with_panics().assumed()
+            m.requires += words
             m.queries, m.rewritten = v.stats.queries + checked.stats.queries, v.stats.rewritten + checked.stats.rewritten
             return m
     return None
