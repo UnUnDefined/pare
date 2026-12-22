@@ -1,0 +1,258 @@
+"""Plug-ins that say what a region computes, and the one gate that decides whether they are right.
+
+    python3 -B tools/pare_contract/hacks.py <file or directory of contracts> ...
+
+A plug-in subclasses `RegionHack` and answers two questions: is this region of my kind (`accepts`), and
+what does it compute (`propose`). The answer is a `Candidate`, plain data that nobody believes yet. The
+answer is judged by `gate`, the same for every plug-in and not theirs to change:
+
+  1. the region's JSON is valid and complete                       schema.validate
+  2. everything the region claims about itself is proved           verify.check_self
+  3. the candidate is proved, for every input and every memory     Bitwuzla and Z3 must both agree
+
+There are two things a candidate can claim. `SameAs` hands over a contract, usually a much simpler one,
+and says it can take the region's place (functions without loops). `Named` says a loop belongs to one of
+the families of recognize.py. A new kind of claim needs a new branch in `gate`, reviewed like the rest
+of the checker. A plug-in cannot add one.
+"""
+import abc
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from pare_contract import recognize, region as regions, schema, verify  # noqa: E402
+
+
+@dataclass(frozen=True)
+class SameAs:
+    """This acyclic contract computes the same results, writes, reads and panics as the region."""
+    contract: dict
+
+
+@dataclass(frozen=True)
+class Named:
+    """The loop belongs to this family of recognize.py, with exactly these parameters."""
+    family: str
+    detail: dict
+
+
+@dataclass(frozen=True)
+class Candidate:
+    hack: str
+    claim: object  # SameAs or Named
+    note: dict = field(default_factory=dict)  # for people. Not checked by anyone.
+
+
+@dataclass(frozen=True)
+class ProofResult:
+    proved: bool
+    reason: str
+    region: str  # region id
+    digest: str  # of the contract the proof is about
+    candidate: Candidate
+    requires: tuple = ()  # what the claim takes for granted, in words
+    queries: int = 0  # goals closed by Bitwuzla and Z3, both unsat
+    rewritten: int = 0  # goals closed by the term rewriter in verify.py
+
+
+def gate(region, candidate):
+    """The only way to a ProofResult with proved=True."""
+    c, stats = region.contract, []
+
+    def result(proved, reason, requires=()):
+        return ProofResult(proved, reason, region.id, region.digest, candidate, tuple(requires),
+                           sum(s.queries for s in stats), sum(s.rewritten for s in stats))
+
+    def problem(contract, checked, what):
+        try:
+            schema.validate(contract)
+        except (schema.SchemaError, KeyError, TypeError, IndexError, ValueError) as e:
+            return f"{what} is not valid: {e!r}"
+        if not contract["contract_complete"]:
+            return f"{what} is not complete"
+        try:
+            r = checked()
+        except (KeyError, IndexError, ValueError, verify.Unsupported) as e:
+            return f"{what} cannot be evaluated: {e!r}"
+        stats.append(r.stats)
+        return None if r.ok else f"{what} makes claims that are not proved: {'; '.join(r.problems[:3])}"
+
+    why = problem(c, region.check, "the region")
+    if why:
+        return result(False, why)
+    claim = candidate.claim
+    if type(claim) is SameAs:
+        why = problem(claim.contract, lambda: verify.check_self(claim.contract), "the candidate")
+        if why:
+            return result(False, why)
+        v = verify.replaces(c, claim.contract)
+        stats.append(v.stats)
+        return result(v.equivalent, v.reason)
+    if type(claim) is Named:
+        m = recognize.recognize(c)
+        if m is None or (m.family, m.detail) != (claim.family, claim.detail):
+            return result(False, "the loop is not proved to be that" + (f", it is {m.family} {m.detail}" if m else ""))
+        stats.append(verify.Stats(queries=m.queries, rewritten=m.rewritten))
+        return result(True, "proved", m.requires)
+    return result(False, "unknown kind of claim")
+
+
+class RegionHack(abc.ABC):
+    name = ""
+
+    def __init_subclass__(cls, **options):
+        super().__init_subclass__(**options)
+        if "verify" in cls.__dict__:
+            raise TypeError(f"{cls.__name__}: verify is the shared gate, a plug-in cannot replace it")
+
+    @abc.abstractmethod
+    def accepts(self, region):
+        """Quick look at the shape. True does not promise anything."""
+
+    @abc.abstractmethod
+    def propose(self, region):
+        """A Candidate, or None. May be wrong."""
+
+    def verify(self, region, candidate):
+        return gate(region, candidate)
+
+
+def prove(region, hacks=None):
+    """First proof any plug-in gets through the gate, or None. Calls the gate itself, not the plug-in's
+    `verify`, so a plug-in that found a way around the rule above gains nothing."""
+    for h in hacks if hacks is not None else HACKS:
+        candidate = h.propose(region) if region.complete and h.accepts(region) else None
+        result = gate(region, candidate) if candidate is not None else None
+        if result is not None and result.proved:
+            return result
+    return None
+
+
+# -- writing a contract by hand ------------------------------------------------------------------
+
+class Sketch:
+    """An acyclic contract with the signature of `region`, built from terms: the other side of SameAs.
+    Covers arithmetic, constant tables, results and panics. It has no access to memory."""
+
+    def __init__(self, region):
+        self.args, self.id = region.contract["args"], region.id + ":sketch"
+        self.nodes, self.seen, self.effects, self.ranges, self.globals = [], {}, [], [], []
+
+    def node(self, op, w, *a, **more):
+        key = (op, w, a, tuple(more.items()))
+        if key not in self.seen:
+            self.seen[key] = len(self.nodes)
+            self.nodes.append({"op": op, "w": w, **({"a": list(a)} if a else {}), **more})
+        return self.seen[key]
+
+    def const(self, w, v):
+        return self.node("const", w, v=str(v))
+
+    def arg(self, i):
+        return self.node("arg", self.args[i]["w"], x=i)
+
+    def table(self, name, values, w, index):
+        """values[index] as a term of w bits; `index` is a node narrow enough never to miss."""
+        n, i = (w + 7) // 8, len(self.effects)
+        data, g = b"".join(v.to_bytes(n, "little") for v in values), len(self.globals)
+        self.globals.append({"name": f"{self.id}:{name}", "size": len(data), "align": 1, "bytes": data.hex(), "immutable": True, "definitive_initializer": True,
+                             "global_mutable": False, "interposable": False, "externally_initialized": False, "thread_local": False})
+        offset = self.node("mul", 64, self.node("zext", 64, index), self.const(64, n))
+        address = self.node("add", 64, self.node("global", 64, x=g), offset)
+        value = self.node("load", 8 * n, x=i)
+        self.effects.append({"kind": "load", "ord": i, "block": 0, "inst": i, "guard": self.const(1, 1), "volatile": False, "atomic": False, "addr": address,
+                             "value": value, "bytes": n, "align": 1, "object": -1, "object_offset": offset, "global": g})
+        self.ranges.append({"kind": "lut", "is_affine": False, "extent_proved": True, "offset_lo": 0, "offset_hi": len(data)})
+        return value if w == 8 * n else self.node("trunc", w, value)
+
+    def contract(self, values, panics=None):
+        """Returns `values`, or panics when the node `panics` is 1."""
+        n = len(self.effects)
+        done = list(range(n))
+        always = self.const(1, 1)
+        exits = [{"from_block": 0, "to_block": None, "target_kind": "return", "ord": n, "effects_before": done, "values": list(values),
+                  "cond": always if panics is None else self.node("not", 1, panics)}]
+        if panics is not None:
+            exits.append({"from_block": 0, "to_block": 1, "target_kind": "noreturn_panic", "noreturn_callee": "panic", "effects_on_the_way": False,
+                          "cond": panics, "ord": n + 1, "effects_before": done, "live_outs": []})
+        roles = [["load", "load", e["value"]] for e in self.effects] + [["ret", "return"]]
+        return {"schema": schema.REGION, "kind": "acyclic_function", "contract_complete": True, "unaccounted": [],
+                "metadata": {"region_id": self.id, "function": self.id, "demangled": self.id, "module": "", "header": "#0", "instructions": n + 1, "inlined_inner_loops": []},
+                "args": self.args, "effects": self.effects, "footprint": {"ranges": self.ranges, "dependences": []}, "exits": exits, "returns": [0],
+                "accounting": {"instructions": n + 1, "roles": roles}, "objects": [], "globals": self.globals,
+                "body": {"nodes": self.nodes, "no_poison_facts": [], "assumes": [], "entry_conditions": [], "opaque": []}}
+
+
+# -- plug-ins ------------------------------------------------------------------------------------
+
+class SmallTable(RegionHack):
+    """A function without loops that never touches memory and whose arguments have at most 10 bits in all
+    is a table. Runs it on every input, then has the table proved. Hex digits, character classes, case
+    conversion, small state machines: whatever branches and bit tricks the source uses, this is what
+    they compute."""
+    name = "small_table"
+    BITS = 10
+
+    def accepts(self, region):
+        if region.is_loop or any(r["kind"] != "lut" for _, r in region.effects):
+            return False
+        return all(a["w"] and not a["ptr"] for a in region.args) and 0 < sum(a["w"] for a in region.args) <= self.BITS
+
+    def propose(self, region):
+        widths = [a["w"] for a in region.args]
+        rows = []
+        for i in range(1 << sum(widths)):
+            args = []
+            for w in widths:
+                args.append(i & verify.mask(w))
+                i >>= w
+            try:
+                rows.append(region.run(args, {}))
+            except (verify.Unsupported, KeyError):
+                return None
+        shapes = [region.contract["body"]["nodes"][n]["w"] for n in region.contract["exits"][region.contract["returns"][0]]["values"]]
+        if not shapes or max(shapes) > 128 or all(r is None for r in rows):
+            return None
+        s = Sketch(region)
+        index = s.arg(0)
+        for i in range(1, len(widths)):
+            wide = sum(widths[:i + 1])
+            index = s.node("or", wide, s.node("zext", wide, index), s.node("shl", wide, s.node("zext", wide, s.arg(i)), s.const(wide, sum(widths[:i]))))
+        # An undefined result (the payload of None) shows up as None and may become anything, say 0.
+        columns = [[r[j] or 0 if r is not None else 0 for r in rows] for j in range(len(shapes))]
+        out = [s.const(w, col[0]) if len(set(col)) == 1 else s.table(f"column{j}", col, w, index) for j, (w, col) in enumerate(zip(shapes, columns))]
+        panics = [int(r is None) for r in rows]
+        stop = s.table("panics", panics, 1, index) if any(panics) else None
+        note = {"results": [recognize.show_set(col) if w == 1 else f"{len(set(col))} values" for w, col in zip(shapes, columns)], "panics_on": recognize.show_set(panics)}
+        return Candidate(self.name, SameAs(s.contract(out, stop)), note)
+
+
+class Families(RegionHack):
+    """The loop families of recognize.py: CRC, limb arithmetic, byte scan, count and map, copy."""
+    name = "loop_family"
+
+    def accepts(self, region):
+        return region.is_loop and recognize.plausible(region.contract)
+
+    def propose(self, region):
+        for _, _, m in recognize.guess(region.contract):
+            return Candidate(self.name, Named(m.family, m.detail))
+        return None
+
+
+HACKS = (SmallTable(), Families())
+
+
+def main(paths):
+    for path in paths:
+        for r in regions.load(path):
+            p = prove(r)
+            if p:
+                what = p.candidate.claim.detail if type(p.candidate.claim) is Named else p.candidate.note
+                print(r.name, r.metadata.get("source", r.metadata["header"]), p.candidate.hack, what, *p.requires, f"solver goals {p.queries}, rewritten {p.rewritten}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

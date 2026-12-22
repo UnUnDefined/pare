@@ -1,1 +1,1 @@
-"""LoopContract consumer: schema validation, SMT checking, recognition. JSON in, no LLVM IR text."""
+"""Consumers of the region contracts: schema validation, proofs, recognition, plug-ins. JSON in, no LLVM IR text."""

@@ -5,6 +5,7 @@
 
 Everything runs against `rustc -Zllvm-plugins` or the matching `opt`. Work files go to target/.
 """
+import ast
 import copy
 import ctypes as ct
 import functools
@@ -17,13 +18,14 @@ import shutil
 import subprocess
 import sys
 import unittest
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from pare_contract import census, recognize, schema, verify  # noqa: E402
+from pare_contract import census, hacks, recognize, region, schema, verify  # noqa: E402
 
 ONLY = ""  # name filter from the command line
 
@@ -257,6 +259,8 @@ static ROT: [u8; 256] = { let mut t = [0u8; 256]; let mut i = 0; while i < 256 {
     let a2 = *s.add(i); let b = *s.add(i + 1); *d.add(i + 1) = !(b ^ a ^ a2); } }
 #[no_mangle] pub unsafe fn b2_pairs_twin(d: *mut u8, s: *const u8, n: usize) { for k in 0..n { let i = 2 * k; let a = *s.add(i); *d.add(i) = !a;
     let b = *s.add(i + 1); *d.add(i + 1) = !b; } }
+#[no_mangle] pub unsafe fn b2_reload_twin(d: *mut u8, s: *const u8, n: usize) { let mut i = 0; while i != n { *d.add(i) = !*s.add(i); i += 1; } }
+#[no_mangle] pub unsafe fn b3_step_two_twin(d: *mut u8, s: *const u8, n: usize) { for i in 0..n { *d.add(i) = !*s.add(i); } }
 #[no_mangle] pub unsafe fn b3_counted(d: *mut u8, s: *const u8, n: u32) { let n = n as usize; let mut i = 0; while i < n { *d.add(i) = !*s.add(i); *d.add(i + 1) = !*s.add(i + 1); i += 2; } }
 #[no_mangle] pub unsafe fn b3_counted_twin(d: *mut u8, s: *const u8, n: u32) { for i in 0..n as usize { *d.add(i) = !*s.add(i); } }
 #[no_mangle] pub unsafe fn b3_step_two(d: *mut u8, s: *const u8, n: usize) { let mut i = 0; while i < n { *d.add(i) = !*s.add(i); *d.add(i + 1) = !*s.add(i + 1); i += 2; } }
@@ -282,6 +286,7 @@ static ROT: [u8; 256] = { let mut t = [0u8; 256]; let mut i = 0; while i < 256 {
     d[2] = x[2].wrapping_sub(x[4].wrapping_mul(9)) >> 31; d[3] = x[3].wrapping_add(x[5].wrapping_mul(11)) >> 31; d[4] = x[4].wrapping_mul(13).wrapping_sub(x[6]) >> 31;
     d[5] = x[5].wrapping_add(x[7].wrapping_mul(3)) >> 31; d[6] = x[6].wrapping_mul(15).wrapping_sub(x[0]) >> 31; d[7] = x[7].wrapping_sub(x[5].wrapping_mul(17)) >> 31; }
 #[no_mangle] pub unsafe fn p6_loaded_bound(d: *mut u8, s: *const u8) { let mut i = 0usize; loop { let x = *s.add(i); *d.add(i) = !x; i += 1; if i == x as usize { break; } } }
+#[no_mangle] pub unsafe fn p6_loaded_bound_twin(d: *mut u8, s: *const u8) { let mut n = 0; let mut i = 0usize; loop { let x = *s.add(i); *d.add(i) = !x; if i == 0 { n = x as usize; } i += 1; if i == n { break; } } }
 """
 
 IR_HEAD = """target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
@@ -402,6 +407,181 @@ end:
 """])
 
 
+# -- regions beyond single counted loops ---------------------------------------------------------
+# Functions without loops: name__style. The first style of a name is the reference, `wrong` must fail.
+
+STRAIGHT_RS = """
+#[no_mangle] pub fn hex_digit__branch(n: u8) -> u8 { let n = n & 15; if n < 10 { b'0' + n } else { b'a' + n - 10 } }
+#[no_mangle] pub fn hex_digit__table(n: u8) -> u8 { (const { b"0123456789abcdef" })[(n & 15) as usize] }
+#[no_mangle] pub fn hex_digit__arith(n: u8) -> u8 { let n = n & 15; b'0' + n + (((9i8 - n as i8) >> 7) as u8 & 39) }
+#[no_mangle] pub fn hex_digit__match(n: u8) -> u8 { match n & 15 { d @ 0..=9 => d + 48, d => d + 87 } }
+#[no_mangle] pub fn hex_digit__wrong(n: u8) -> u8 { let n = n & 15; if n < 11 { b'0' + n } else { b'a' + n - 10 } }
+#[no_mangle] pub unsafe fn load_be__bytes(p: *const u8) -> u32 { (*p as u32) << 24 | (*p.add(1) as u32) << 16 | (*p.add(2) as u32) << 8 | *p.add(3) as u32 }
+#[no_mangle] pub unsafe fn load_be__whole(p: *const u8) -> u32 { (p as *const u32).read_unaligned().swap_bytes() }
+#[no_mangle] pub unsafe fn load_be__array(p: *const u8) -> u32 { u32::from_be_bytes(*(p as *const [u8; 4])) }
+#[no_mangle] pub unsafe fn load_be__wrong(p: *const u8) -> u32 { (p as *const u32).read_unaligned() }
+#[no_mangle] pub unsafe fn hex_pair__branch(d: *mut u8, s: *const u8) { let b = *s; let f = |n: u8| if n < 10 { 48 + n } else { 87 + n }; *d = f(b >> 4); *d.add(1) = f(b & 15); }
+#[no_mangle] pub unsafe fn hex_pair__table(d: *mut u8, s: *const u8) { let t = const { b"0123456789abcdef" }; let b = *s as usize; *d = t[b >> 4]; *d.add(1) = t[b & 15]; }
+#[no_mangle] pub unsafe fn hex_pair__word(d: *mut u8, s: *const u8) { let b = *s as u16; let n = (b >> 4) | (b & 15) << 8; let m = (n + 0x7676) >> 7 & 0x0101; (d as *mut u16).write_unaligned(n + 0x3030 + m * 39); }
+#[no_mangle] pub unsafe fn hex_pair__wrong(d: *mut u8, s: *const u8) { let t = const { b"0123456789abcdef" }; *d = t[(*s >> 4) as usize]; *d.add(1) = t[(*s & 15) as usize]; }
+#[no_mangle] pub fn at_index__plain(a: &[u8], i: usize) -> u8 { a[i] }
+#[no_mangle] pub fn at_index__get(a: &[u8], i: usize) -> u8 { match a.get(i) { Some(&b) => b, None => panic!() } }
+#[no_mangle] pub fn at_index__wrong(a: &[u8], i: usize) -> u8 { match a.get(i) { Some(&b) => b, None => 0 } }
+#[no_mangle] pub fn one_bit__count(x: u32) -> bool { x.count_ones() == 1 }
+#[no_mangle] pub fn one_bit__trick(x: u32) -> bool { x != 0 && x & (x - 1) == 0 }
+#[no_mangle] pub fn one_bit__wrong(x: u32) -> bool { x & x.wrapping_sub(1) == 0 }
+#[no_mangle] pub fn limit__branch(x: i32) -> i32 { if x < 0 { 0 } else if x > 255 { 255 } else { x } }
+#[no_mangle] pub fn limit__clamp(x: i32) -> i32 { x.clamp(0, 255) }
+#[no_mangle] pub fn limit__mask(x: i32) -> i32 { if x & !255 == 0 { x } else { !(x >> 31) & 255 } }
+#[no_mangle] pub fn limit__wrong(x: i32) -> i32 { x & 255 }
+#[no_mangle] pub fn abs_diff__branch(a: u32, b: u32) -> u32 { if a > b { a - b } else { b - a } }
+#[no_mangle] pub fn abs_diff__method(a: u32, b: u32) -> u32 { a.abs_diff(b) }
+#[no_mangle] pub fn abs_diff__minmax(a: u32, b: u32) -> u32 { a.max(b) - a.min(b) }
+#[no_mangle] pub fn abs_diff__wrong(a: u32, b: u32) -> u32 { (a.wrapping_sub(b) as i32).unsigned_abs() }
+#[no_mangle] pub unsafe fn move16__copy(d: *mut u8, s: *const u8) { core::ptr::copy(s, d, 16) }
+#[no_mangle] pub unsafe fn move16__words(d: *mut u8, s: *const u8) { let (a, b) = ((s as *const u64).read_unaligned(), (s.add(8) as *const u64).read_unaligned());
+    (d as *mut u64).write_unaligned(a); (d.add(8) as *mut u64).write_unaligned(b); }
+#[no_mangle] pub unsafe fn move16__wrong(d: *mut u8, s: *const u8) { (d as *mut u64).write_unaligned((s as *const u64).read_unaligned()); (d.add(8) as *mut u64).write_unaligned((s.add(8) as *const u64).read_unaligned()); }
+"""
+
+BEYOND_RS = """
+#[no_mangle] pub unsafe fn t_sentinel(p: *const u8) -> usize { let mut i = 0; while *p.add(i) != b'!' { i += 1; } i }
+#[no_mangle] pub fn t_varint(s: &[u8], start: usize) -> u64 { let mut r = 0u64; let mut k = 0u32; let mut p = start; loop { let b = s[p]; p += 1; r |= ((b & 127) as u64) << (k & 63); k = k.wrapping_add(7); if b < 128 { return r; } } }
+#[no_mangle] pub fn t_lookup(d: &mut [u8], s: &[usize], t: &[u8]) { for i in 0..d.len() { d[i] = t[s[i]]; } }
+#[no_mangle] pub unsafe fn t_runs(mut p: *const u8, e: *const u8) -> u32 { let mut n = 0; while p < e { p = p.add(if *p >= 128 { 2 } else { 1 }); n += 1; } n }
+#[no_mangle] pub fn t_upper_checked(d: &mut [u8], s: &[u8]) { for i in 0..s.len() { let b = s[i]; d[i] = if b >= b'a' && b <= b'z' { b - 32 } else { b }; } }
+#[no_mangle] pub unsafe fn m_move(p: *mut u8, to: usize, from: usize, n: usize) { core::ptr::copy(p.add(from), p.add(to), n) }
+#[no_mangle] pub unsafe fn m_copy(p: *mut u8, to: usize, from: usize, n: usize) { core::ptr::copy_nonoverlapping(p.add(from), p.add(to), n) }
+#[no_mangle] pub unsafe fn m_fill(p: *mut u8, v: u8, n: usize) { core::ptr::write_bytes(p, v, n) }
+#[no_mangle] pub unsafe fn m_same(a: *const u8, b: *const u8, n: usize) -> bool { core::slice::from_raw_parts(a, n) == core::slice::from_raw_parts(b, n) }
+#[no_mangle] pub unsafe fn m_order(a: *const u8, b: *const u8, n: usize) -> i8 { core::slice::from_raw_parts(a, n).cmp(core::slice::from_raw_parts(b, n)) as i8 }
+#[no_mangle] pub unsafe fn m_slide(p: *mut u8, rows: usize, w: usize) { for k in 0..rows { core::ptr::copy(p.add(k * w + 1), p.add(k * w), w); } }
+#[no_mangle] pub unsafe fn n_rows(d: *mut u8, s: *const u8, h: usize, w: usize, stride: usize) { for y in 0..h { for x in 0..w { *d.add(y * stride + x) = !*s.add(y * stride + x); } } }
+#[no_mangle] pub unsafe fn n_find(s: *const u8, h: usize, w: usize) -> usize { for y in 0..h { let mut x = 0; while x < w { if *s.add(y * w + x) == 0 { return y; } x += 1; } } h }
+#[no_mangle] pub unsafe fn n_float(d: *mut f32, s: *const f32, h: usize, w: usize) { for y in 0..h { let mut t = 0f32; for x in 0..w { t = t * 0.5 + *s.add(y * w + x); } *d.add(y) = t; } }
+#[no_mangle] pub unsafe fn v_dot(a: *const i16, b: *const i16, n: usize) -> i32 { let mut t = 0i32; for i in 0..n { t = t.wrapping_add((*a.add(i) as i32).wrapping_mul(*b.add(i) as i32)); } t }
+#[no_mangle] pub unsafe fn v_scan(a: *const u8, n: usize) -> usize { for i in 0..n { if *a.add(i) == 7 { return i; } } n }
+"""
+
+
+def beyond_ir():
+    """Shapes rustc writes rarely or never: vectors, library calls that only look right, exact overlap."""
+    lanes = [("add <4 x i32>", 4, "i32", "add"), ("sub <8 x i32>", 8, "i32", "sub"), ("xor <16 x i16>", 16, "i16", "xor"), ("add <32 x i8>", 32, "i8", "add")]
+    out = [IR_HEAD, "declare i32 @bcmp(ptr, ptr, i64)\ndeclare i32 @memcmp(ptr, ptr, i64)\ndeclare ptr @memchr(ptr, i32, i64)\n@hits = global i32 0\n"]
+    for op, n, t, name in lanes:
+        size = n * int(t[1:]) // 8
+        out.append(f"""define void @vec_{name}{n}(ptr %d, ptr %a, ptr %b) {{
+  %x = load <{n} x {t}>, ptr %a, align 1
+  %y = load <{n} x {t}>, ptr %b, align 1
+  %z = {op} %x, %y
+  store <{n} x {t}> %z, ptr %d, align 1
+  ret void
+}}
+define void @lane_{name}{n}(ptr %d, ptr %a, ptr %b) {{
+""")
+        each = size // n
+        for i in range(n):  # all loads first, the destination may overlap
+            out.append(f"  %pa{i} = getelementptr i8, ptr %a, i64 {i * each}\n  %x{i} = load {t}, ptr %pa{i}, align 1\n  %pb{i} = getelementptr i8, ptr %b, i64 {i * each}\n"
+                       f"  %y{i} = load {t}, ptr %pb{i}, align 1\n  %z{i} = {name} {t} %x{i}, %y{i}\n")
+        for i in range(n):
+            out.append(f"  %pd{i} = getelementptr i8, ptr %d, i64 {i * each}\n  store {t} %z{i}, ptr %pd{i}, align 1\n")
+        out.append("  ret void\n}\n")
+    out.append("""define void @vec_shuffle(ptr %d, ptr %a) {
+  %x = load <4 x i32>, ptr %a, align 1
+  %r = shufflevector <4 x i32> %x, <4 x i32> poison, <4 x i32> <i32 3, i32 2, i32 1, i32 0>
+  %e = extractelement <4 x i32> %r, i32 0
+  %i = insertelement <4 x i32> %r, i32 %e, i32 2
+  store <4 x i32> %i, ptr %d, align 1
+  ret void
+}
+define void @lane_shuffle(ptr %d, ptr %a) {
+  %p1 = getelementptr i8, ptr %a, i64 4
+  %p2 = getelementptr i8, ptr %a, i64 8
+  %p3 = getelementptr i8, ptr %a, i64 12
+  %x0 = load i32, ptr %a, align 1
+  %x1 = load i32, ptr %p1, align 1
+  %x2 = load i32, ptr %p2, align 1
+  %x3 = load i32, ptr %p3, align 1
+  %q1 = getelementptr i8, ptr %d, i64 4
+  %q2 = getelementptr i8, ptr %d, i64 8
+  %q3 = getelementptr i8, ptr %d, i64 12
+  store i32 %x3, ptr %d, align 1
+  store i32 %x2, ptr %q1, align 1
+  store i32 %x3, ptr %q2, align 1
+  store i32 %x0, ptr %q3, align 1
+  ret void
+}
+define void @vec_too_wide(ptr %d, ptr %a) {
+  %x = load <16 x i32>, ptr %a, align 1
+  %z = add <16 x i32> %x, %x
+  store <16 x i32> %z, ptr %d, align 1
+  ret void
+}
+define i32 @call_bcmp(ptr %a, ptr %b, i64 %n) {
+  %r = call i32 @bcmp(ptr %a, ptr %b, i64 %n)
+  ret i32 %r
+}
+define i32 @call_bcmp_nobuiltin(ptr %a, ptr %b, i64 %n) {
+  %r = call i32 @bcmp(ptr %a, ptr %b, i64 %n) nobuiltin
+  ret i32 %r
+}
+define i32 @call_through_pointer(ptr %f, ptr %a, ptr %b, i64 %n) {
+  %r = call i32 %f(ptr %a, ptr %b, i64 %n)
+  ret i32 %r
+}
+define i1 @call_memcmp_zero(ptr %a, ptr %b, i64 %n) {
+  %r = call i32 @memcmp(ptr %a, ptr %b, i64 %n)
+  %z = icmp eq i32 %r, 0
+  ret i1 %z
+}
+define i1 @call_bcmp_zero(ptr %a, ptr %b, i64 %n) {
+  %r = call i32 @bcmp(ptr %a, ptr %b, i64 %n)
+  %z = icmp eq i32 %r, 0
+  ret i1 %z
+}
+define ptr @call_memchr(ptr %a, i32 %c, i64 %n) {
+  %r = call ptr @memchr(ptr %a, i32 %c, i64 %n)
+  ret ptr %r
+}
+define i32 @"memcmp.fake"(ptr %a, ptr %b, i64 %n) noinline {
+  %v = load i32, ptr @hits
+  %w = add i32 %v, 1
+  store i32 %w, ptr @hits
+  ret i32 0
+}
+define i32 @call_fake(ptr %a, ptr %b, i64 %n) {
+  %r = call i32 @"memcmp.fake"(ptr %a, ptr %b, i64 %n)
+  ret i32 %r
+}
+""")
+    return "".join(out)
+
+
+def impostor_ir():
+    """A module that defines its own `bcmp`: right name, wrong signature. And one with the right
+    signature that counts its calls. Neither may be read as a comparison (B5)."""
+    return IR_HEAD + """@hits = global i32 0
+define i1 @bcmp(ptr %a, i32 %b) noinline {
+  store i32 1, ptr @hits
+  ret i1 false
+}
+define internal i32 @memcmp(ptr %a, ptr %b, i64 %n) noinline {
+  %v = load i32, ptr @hits
+  %w = add i32 %v, 1
+  store i32 %w, ptr @hits
+  ret i32 0
+}
+define i1 @uses_bcmp(ptr %a, i32 %b) {
+  %r = call i1 @bcmp(ptr %a, i32 %b)
+  ret i1 %r
+}
+define i32 @uses_memcmp(ptr %a, ptr %b, i64 %n) {
+  %r = call i32 @memcmp(ptr %a, ptr %b, i64 %n)
+  ret i32 %r
+}
+"""
+
+
 # -- running the compiler ----------------------------------------------------------------------
 
 WORK = ROOT / "target/pare-contract-tests"
@@ -473,16 +653,55 @@ def job_equal(a, b):
 
 class Shared:
     pool = None
-    futures = {}
+    answers = {}
     ready = {}
+    crashes = 0
+
+
+class Answer:
+    """What a job in the pool returns. When a worker process dies, Python gives up on every job of the
+    pool. Here the open ones go to a new pool instead. A crash is reported and never taken for an answer."""
+
+    def __init__(self, fn, args):
+        self.job = fn, *args
+        self.ask()
+
+    def ask(self):
+        try:
+            self.future = Shared.pool.submit(*self.job)
+        except BrokenProcessPool as e:  # noticed by result()
+            self.future = Future()
+            self.future.set_exception(e)
+
+    def lost(self):
+        return self.future.done() and isinstance(self.future.exception(), BrokenProcessPool)
+
+    def result(self):
+        while True:
+            try:
+                return self.future.result()
+            except BrokenProcessPool:
+                Shared.crashes += 1
+                print(f"\na worker process died ({Shared.crashes})", file=sys.stderr, flush=True)
+                if Shared.crashes > 3:
+                    raise
+                Shared.pool.shutdown()
+                Shared.pool = new_pool()
+                for a in Shared.answers.values():
+                    if a.lost():
+                        a.ask()
+
+
+def new_pool():
+    return ProcessPoolExecutor(CORES, mp_context=multiprocessing.get_context("fork"))
 
 
 def later(fn, *args):
     """Run a proof in the pool. The same question is asked once."""
     key = (fn.__name__, *map(digest, args))
-    if key not in Shared.futures:
-        Shared.futures[key] = Shared.pool.submit(fn, *args)
-    return Shared.futures[key]
+    if key not in Shared.answers:
+        Shared.answers[key] = Answer(fn, args)
+    return Shared.answers[key]
 
 
 def setUpModule():
@@ -495,8 +714,11 @@ def setUpModule():
         jobs.update({("red", o): t.submit(compile_rust, "red", HEAD + RED_RS, o) for o in LEVELS})
         jobs.update({("wrong", o): t.submit(compile_rust, "wrong", HEAD + WRONG_RS, o) for o in ("2",)})
         jobs["ir"] = t.submit(run_opt, "red-ir", red_ir())
+        jobs.update({("beyond", o): t.submit(compile_rust, "beyond", HEAD + STRAIGHT_RS + BEYOND_RS, o) for o in LEVELS})
+        jobs["beyond-ir"] = t.submit(run_opt, "beyond-ir", beyond_ir())
+        jobs["impostor-ir"] = t.submit(run_opt, "impostor-ir", impostor_ir())
         Shared.ready = {k: (v.result(), by_function(v.result())) for k, v in jobs.items()}
-    Shared.pool = ProcessPoolExecutor(CORES, mp_context=multiprocessing.get_context("fork"))
+    Shared.pool = new_pool()
     if not ONLY or "corpus" in ONLY.lower():
         for name in GROUPS:  # queue the long proofs first
             for c, ref in corpus_pairs(name):
@@ -507,7 +729,7 @@ def setUpModule():
 
 def tearDownModule():
     tally = {}
-    for (name, *_), f in Shared.futures.items():
+    for (name, *_), f in ((k, a.future) for k, a in Shared.answers.items()):
         if f.done() and not f.cancelled() and not f.exception() and f.result():
             solved, rewritten = f.result()[-2:]
             t = tally.setdefault(name, [0, 0, 0, 0])
@@ -535,7 +757,7 @@ def corpus_pairs(group):
 
 # -- calling the compiled code -----------------------------------------------------------------
 
-CTYPE = {"u8": ct.c_uint8, "u32": ct.c_uint32, "i32": ct.c_int32, "u64": ct.c_uint64, "usize": ct.c_uint64, "bool": ct.c_uint8}
+CTYPE = {"u8": ct.c_uint8, "u32": ct.c_uint32, "i32": ct.c_int32, "u64": ct.c_uint64, "usize": ct.c_uint64, "bool": ct.c_bool}
 
 
 def call(library, name, args, returns=None):
@@ -552,8 +774,7 @@ def compare(test, contract, library, args, buffers, returns=None):
     got = verify.run_concrete(contract, [a if isinstance(a, int) else a.value for a in args], data)
     want = call(library, contract["metadata"]["function"], args, returns)
     if returns is not None:
-        width = 1 if returns is ct.c_uint8 else 8 * ct.sizeof(returns)
-        test.assertEqual(got[0], want & (1 << width) - 1)
+        test.assertEqual(got[0], want & (1 << 8 * ct.sizeof(returns)) - 1)
     test.assertEqual(data, {ct.addressof(b) + i: b.raw[i] for b, lo, n in buffers for i in range(lo, lo + n)})
     return got, data
 
@@ -749,9 +970,50 @@ class RedTeam(unittest.TestCase):
                 got, _ = compare(self, c, so, [ct.c_void_p(ct.addressof(d)), ct.c_void_p(ct.addressof(s) + start), 4000], [(s, start, text), (d, 0, 12)], ct.c_uint64)
                 self.assertEqual(got, [valid])
 
+    def uncounted(self, c):
+        """A loop without a wrap-free count is described turn by turn. It must say so, claim nothing about
+        the whole run, and not survive if somebody writes a count or a unit stride into it."""
+        self.sound(c)
+        t = c["trip"]
+        self.assertEqual((t["trip_kind"], t["trip_bounded"], t["exact"], t["symbolic_max"], t["constant_max"]), ("transition_only", False, None, None, None))
+        self.assertEqual([x for x in t["counted_exits"] if x["requires"] is None], [])
+        self.assertEqual({r["extent_proved"] for r in c["footprint"]["ranges"]}, {False})
+        self.assertIsNone(later(job_name, c).result())  # and it belongs to no family
+        nodes = c["body"]["nodes"]
+        # Constants near 2^64 are left out: that no loop runs so long can be a true claim.
+        words = [i for i, n in enumerate(nodes) if n["w"] == 64 and (n["op"] in ("arg", "livein") or n["op"] == "const" and int(n["v"]) < 1 << 32)]
+        for claimed in words + [words[-1] + 1]:  # every invariant word as a count, and half the first length
+            d = copy.deepcopy(c)
+            if claimed == words[-1] + 1:
+                length = next(i for i in reversed(words) if nodes[i]["op"] != "const")
+                d["body"]["nodes"] += [{"op": "const", "w": 64, "v": "1"}, {"op": "lshr", "w": 64, "a": [length, len(nodes)]}]
+                claimed = len(nodes) + 1
+            for exact in (True, False):
+                d["trip"].update(trip_kind="counted", trip_bounded=True, counted_exits=[
+                    {"block": d["exits"][-1]["from_block"], "count": claimed, "exact": exact, "source": "term", "requires": None}])
+                for r in d["footprint"]["ranges"]:
+                    r["extent_proved"] = r["kind"] in schema.EXTENT
+                schema.validate(d)
+                self.assertFalse(later(job_check, copy.deepcopy(d)).result()[0], (nodes[claimed] if claimed < len(nodes) else "half", exact))
+                self.assertIsNone(later(job_name, copy.deepcopy(d)).result())
+        for p in [i for i, p in enumerate(c["body"]["phis"]) if p["affine"] and self.step(c, i) != 1]:
+            d = copy.deepcopy(c)
+            d["body"]["nodes"].append({"op": "const", "w": nodes[d["body"]["phis"][p]["node"]]["w"], "v": "1"})
+            d["body"]["phis"][p]["affine"]["step"] = len(nodes)
+            self.assertFalse(later(job_check, d).result()[0], "a stride of 1 was accepted")
+
+    @staticmethod
+    def step(c, p):
+        n = c["body"]["nodes"][c["body"]["phis"][p]["affine"]["step"]]
+        return int(n["v"]) if n["op"] == "const" else None
+
     def test_B2_reload_after_store(self):
-        for c, *_ in self.rust("b2_reload"):
-            self.declined(c, "uncomputable_trip")  # `i != n` with step 2 may never end
+        for c, so, twin in self.rust("b2_reload"):  # `i != n` with step 2 may never end
+            self.uncounted(c)
+            b = buffer(range(16))
+            p = ct.c_void_p(ct.addressof(b))
+            compare(self, c, so, [p, p, 16], [(b, 0, 16)])
+            self.differs(c, twin("b2_reload_twin"), [1000, 1000, 8], {1000 + i: i for i in range(8)})
         for c, so, twin in self.rust("b2_pairs"):
             self.sound(c)
             loads = [e for e in c["effects"] if e["kind"] == "load"]
@@ -762,8 +1024,11 @@ class RedTeam(unittest.TestCase):
             self.differs(c, twin("b2_pairs_twin"), [1000, 1000, 8], {1000 + i: i for i in range(16)})
 
     def test_B3_step_two_with_less_than(self):
-        for c, *_ in self.rust("b3_step_two"):
-            self.declined(c, "uncomputable_trip")  # no wrap-free count exists for n = usize::MAX
+        for c, so, twin in self.rust("b3_step_two"):  # no wrap-free count exists for n = usize::MAX
+            self.uncounted(c)
+            s, d = buffer(range(34)), buffer(bytes(34))
+            compare(self, c, so, [ct.c_void_p(ct.addressof(d)), ct.c_void_p(ct.addressof(s)), 33], [(s, 0, 34), (d, 0, 34)])
+            self.differs(c, twin("b3_step_two_twin"), [1000, 2000, 33], {k + i: i for k in (1000, 2000) for i in range(34)})
         for c, so, twin in self.rust("b3_counted"):
             self.sound(c)
             self.assertEqual({r[3] for r in self.strides(c)}, {2})
@@ -856,8 +1121,11 @@ class RedTeam(unittest.TestCase):
                 compare(self, c, so, [ct.c_void_p(ct.addressof(d)), ct.c_void_p(ct.addressof(x))], [(x, 0, 32), (d, 0, 32)])
 
     def test_P6_bound_loaded_in_the_loop(self):
-        for c, *_ in self.rust("p6_loaded_bound"):
-            self.declined(c, "uncomputable_trip")
+        for c, so, twin in self.rust("p6_loaded_bound"):
+            self.uncounted(c)
+            s, d = buffer(b"\x05\x05\x03\x07\x05"), buffer(bytes(5))
+            compare(self, c, so, [ct.c_void_p(ct.addressof(d)), ct.c_void_p(ct.addressof(s))], [(s, 0, 3), (d, 0, 5)])  # stops at the third byte
+            self.differs(c, twin("p6_loaded_bound_twin"), [1000, 2000], {k + i: b for k in (1000, 2000) for i, b in enumerate(s.raw)})
 
     def test_S1L_load_in_the_latch(self):
         c = self.ir("s1l_latch_load")
@@ -922,6 +1190,31 @@ class Verifier(unittest.TestCase):
             known = verify._literals(b, [f for f in facts if f.op != "const"])[1]
             for t, v in pool:
                 self.assertEqual(term_value(b.rebuild(t, known, {}), env), v, (trial, t))
+
+    def test_crc32c_instruction(self):
+        """Against the published check value, in every operand size."""
+        for w in (8, 16, 32, 64):
+            b, c = verify.Builder(), 0xFFFFFFFF
+            message = b"123456789" if w == 8 else b"12345678"
+            for i in range(0, len(message), w // 8):
+                c = b.apply("crc32c", 32, [b.const(32, c), b.const(w, int.from_bytes(message[i:i + w // 8], "little"))]).val
+            self.assertEqual(c ^ 0xFFFFFFFF, 0xE3069283 if w == 8 else 0x6087809A)
+
+    def test_samples_only_refuse(self):
+        """The quick concrete check never turns a proof around: what it refuses has a counterexample."""
+        rng, refused = random.Random(80), 0
+        for _ in range(400):
+            b = verify.Builder()
+            pool = [(b.sym(n, 4), None) for n in "xyz"]
+            for _ in range(8):
+                t = random_node(rng, b, pool, concrete=False)
+                pool += [t] if t else []
+            bits = [t for t, _ in pool if t.w == 1 and t.op != "const"]
+            if len(bits) > 1 and verify.falsified(b, bits[:-1][:2], bits[-1]):
+                refused += 1
+                self.assertTrue(any(all(term_value(h, env) for h in bits[:-1][:2]) and not term_value(bits[-1], env)
+                                    for env in ({n: v >> 4 * i & 15 for i, n in enumerate("xyz")} for v in range(4096))))
+        self.assertGreater(refused, 40)
 
     def test_printed_formulas_agree_with_integers(self):
         """The SMT-LIB text means what the term means: a wrong value must be refuted, and only that."""
@@ -1014,6 +1307,8 @@ def meaning(op, w, n, v, widths):
         return (q if op == "sdiv" else s[0] - q * s[1]) & m
     if op in ("shl", "lshr", "ashr"):
         return None if y >= w else (x << y if op == "shl" else x >> y if op == "lshr" else s[0] >> y) & m
+    if op in ("ushl_sat", "sshl_sat"):
+        return None if y >= w else min(m, x << y) if op[0] == "u" else min(hi, max(lo, s[0] << y)) & m
     if op in ("fshl", "fshr"):
         k, both = v[2] % w, x << w | y
         return (both << k >> w if op == "fshl" else both >> k) & m
@@ -1030,7 +1325,7 @@ def meaning(op, w, n, v, widths):
 
 
 def random_node(rng, b, pool, concrete=True):
-    op = rng.choice([o for o in schema.OPS if o != "gep"])
+    op = rng.choice([o for o in schema.OPS if o not in ("gep", "crc32c")])
     shape = schema.OPS[op]
     first = rng.choice([p for p in pool if p[0].w == 1] or [None]) if shape[0] == "1" else rng.choice(pool)
     if first is None:
@@ -1120,6 +1415,452 @@ class Schema(unittest.TestCase):
                 self.assertFalse(verify.check_self(c).ok)
 
 
+class Regions(unittest.TestCase):
+    """Loop-free functions, loops without a count, bulk memory, nesting and vectors: each is described
+    exactly or declined, passes its own check, runs like the machine code, and a lie in it is caught."""
+
+    def each(self, name):
+        for o in LEVELS:
+            directory, contracts = Shared.ready["beyond", o]
+            with self.subTest(function=name, level=o):
+                yield contracts[name], directory / "lib.so"
+
+    def sound(self, c):
+        self.assertEqual(c["unaccounted"], [])
+        self.assertTrue(c["contract_complete"])
+        ok, problems, *_ = later(job_check, c).result()
+        self.assertTrue(ok, problems)
+
+    def kinds(self, c):
+        return [e["kind"] for e in c["effects"]]
+
+    def pointer(self, b, at=0):
+        return ct.c_void_p(ct.addressof(b) + at)
+
+    # -- functions without loops
+
+    def test_acyclic_styles(self):
+        names = [line.split("fn ")[1].split("(")[0] for line in STRAIGHT_RS.splitlines() if "pub" in line]
+        jobs = []
+        for o in LEVELS:
+            contracts = Shared.ready["beyond", o][1]
+            for name in names:
+                c, ref = contracts[name], Shared.ready["beyond", "1"][1][next(n for n in names if n.split("__")[0] == name.split("__")[0])]
+                self.assertEqual((c["kind"], c["unaccounted"]), ("acyclic_function", []), (name, o))
+                jobs.append((name, o, later(job_check, c), later(job_equal, ref, c)))
+        for name, o, checked, same in jobs:
+            with self.subTest(function=name, level=o):
+                self.assertTrue(checked.result()[0], checked.result()[1])
+                self.assertEqual(same.result()[0], not name.endswith("__wrong"), same.result()[1])
+
+    def test_acyclic_runs_like_the_machine_code(self):
+        rng = random.Random(41)
+        for o in LEVELS:
+            directory, contracts = Shared.ready["beyond", o]
+            for name, c in contracts.items():
+                if f"fn {name}(" not in STRAIGHT_RS:
+                    continue
+                for trial in range(12):
+                    b = buffer(rng.randbytes(64))
+                    if name.startswith("hex_digit"):
+                        args, ret = [rng.randrange(256)], ct.c_uint8
+                    elif name.startswith(("one_bit", "limit", "abs_diff")):
+                        args = [rng.choice((0, 1, 255, 256, 1 << 31, rng.getrandbits(32))) for _ in c["args"]]
+                        ret = ct.c_bool if name.startswith("one_bit") else ct.c_uint32
+                    elif name.startswith("load_be"):
+                        args, ret = [self.pointer(b, 3)], ct.c_uint32
+                    elif name.startswith("at_index"):
+                        args, ret = [self.pointer(b), 20, rng.randrange(20)], ct.c_uint8
+                    else:  # source and destination overlap in most trials
+                        args, ret = [self.pointer(b, 20 + rng.randrange(-16, 17)), self.pointer(b, 20)], None
+                    with self.subTest(function=name, level=o, trial=trial):
+                        compare(self, c, directory / "lib.so", args, [(b, 0, 64)], ret)
+
+    def test_panic_is_part_of_the_contract(self):
+        for c, _ in self.each("at_index__plain"):
+            self.sound(c)
+            self.assertEqual(sorted(x["target_kind"] for x in c["exits"]), ["noreturn_panic", "return"])
+            self.assertIsNone(verify.run_concrete(c, [1000, 4, 4], {1000 + i: i for i in range(4)}))
+            # Without the panic there is a case the contract does not cover.
+            d = copy.deepcopy(c)
+            gone = next(i for i, x in enumerate(d["exits"]) if x["target_kind"] == "noreturn_panic")
+            del d["exits"][gone]
+            d["returns"] = [0]
+            schema.validate(d)
+            self.assertFalse(verify.check_self(d).ok)
+            # And pretending that it always returns reads out of bounds, which is another function.
+            d["exits"][0]["cond"] = next(i for i, n in enumerate(d["body"]["nodes"]) if n["op"] == "const" and n["w"] == 1 and n["v"] == "1")
+            for e in d["effects"]:
+                e["guard"] = d["exits"][0]["cond"]
+            self.assertFalse(verify.equivalent(c, d).equivalent)
+
+    def test_stated_assumptions_are_not_free(self):
+        """`replaces` proves what the replacement assumes. `equivalent` between two trusted contracts does not."""
+        c = Shared.ready["beyond", "2"][1]["hex_digit__branch"]
+        for lie in ("entry_conditions", "assumes", "args"):
+            d = copy.deepcopy(c)
+            nodes = d["body"]["nodes"]
+            nodes += [{"op": "const", "w": 8, "v": "5"}, {"op": "eq", "w": 1, "a": [next(i for i, n in enumerate(nodes) if n["op"] == "arg"), len(nodes)]}, {"op": "const", "w": 1, "v": "1"}]
+            five = len(nodes) - 2
+            nodes += [{"op": "const", "w": 8, "v": "53"}]
+            d["exits"][0]["values"] = [len(nodes) - 1]  # '5' for everything
+            if lie == "args":
+                d["args"][0]["range"] = ["5", "6"]
+            else:
+                d["body"][lie] = [five] if lie == "entry_conditions" else [[five, five + 1]]
+            schema.validate(d)
+            self.assertFalse(verify.replaces(c, d).equivalent, lie)
+        self.assertTrue(verify.replaces(c, copy.deepcopy(c)).equivalent)
+
+    # -- loops without a trip count, addresses that are no straight line
+
+    def test_transition_only(self):
+        for c, so in self.each("t_sentinel"):
+            self.sound(c)
+            self.assertEqual((c["trip"]["trip_kind"], c["trip"]["trip_bounded"], c["trip"]["counted_exits"]), ("transition_only", False, []))
+            b = buffer(b"no count!")
+            compare(self, c, so, [self.pointer(b)], [(b, 0, 9)], ct.c_uint64)
+            m = recognize.recognize(c)  # named, but only for memory that has a zero byte
+            self.assertEqual((m.family, m.detail["stops_at"]), ("scan", ["21"]))
+            self.assertTrue(any("before the end" in r for r in m.requires) and any("the loop ends" in r for r in m.requires), m.requires)
+        for c, so in self.each("t_varint"):
+            self.sound(c)
+            self.assertEqual({x["target_kind"] for x in c["exits"]}, {"normal", "noreturn_panic"})
+            b = buffer(b"\xff\xe5\x8e\x26\x01")
+            compare(self, c, so, [self.pointer(b), 5, 1], [(b, 1, 3)], ct.c_uint64)
+            self.assertIsNone(verify.run_concrete(c, [1000, 2, 0], {1000: 255, 1001: 255}))  # runs off the slice and panics
+        for c, so in self.each("t_runs"):
+            self.sound(c)
+            self.assertIn("monotonic_cursor", [r["kind"] for r in c["footprint"]["ranges"]])
+            self.assertFalse(any(r["extent_proved"] for r in c["footprint"]["ranges"]))
+            b = buffer(b"a\xc3\xa9bc")
+            compare(self, c, so, [self.pointer(b), self.pointer(b, 5)], [(b, 0, 5)], ct.c_uint32)
+            d = copy.deepcopy(c)  # the cursor moves by up to 2
+            next(r for r in d["footprint"]["ranges"] if r["kind"] == "monotonic_cursor")["max_advance"] = 1
+            self.assertFalse(verify.check_self(d).ok)
+
+    def test_bounds_checked_index(self):
+        for c, so in self.each("t_lookup"):
+            self.sound(c)
+            kinds = [r["kind"] for r in c["footprint"]["ranges"]]
+            self.assertIn("bounded_symbolic", kinds)
+            self.assertGreaterEqual(sum(x["target_kind"] == "noreturn_panic" for x in c["exits"]), 1)
+            d, s, t = buffer(bytes(6)), buffer(b"".join(i.to_bytes(8, "little") for i in (0, 1, 2, 3, 2, 1))), buffer(b"wxyz")
+            compare(self, c, so, [self.pointer(d), 6, self.pointer(s), 6, self.pointer(t), 4], [(d, 0, 6), (s, 0, 48), (t, 0, 4)])
+            words = {2000 + i: b for i, b in enumerate((1).to_bytes(8, "little") + (4).to_bytes(8, "little"))}
+            self.assertIsNone(verify.run_concrete(c, [1000, 2, 2000, 2, 3000, 4], {1000: 0, 1001: 0, 3001: 9, **words}))  # index 4 of 4
+            lie = copy.deepcopy(c)
+            r = next(r for r in lie["footprint"]["ranges"] if r["kind"] == "bounded_symbolic")
+            lie["body"]["nodes"].append({"op": "const", "w": 64, "v": "3"})
+            r["bound"] = len(lie["body"]["nodes"]) - 1
+            self.assertFalse(verify.check_self(lie).ok)
+
+    def test_panics_do_not_hide_a_match(self):
+        for c, so in self.each("t_upper_checked"):
+            self.sound(c)
+            m = recognize.recognize(c)
+            self.assertEqual((m.family, m.detail["bytes_changed"]), ("map", 26))
+            self.assertEqual(len(m.panics), sum(x["target_kind"] == "noreturn_panic" for x in c["exits"]))
+            self.assertTrue(m.panics and all("not taken" in r for r in m.requires), m.requires)
+            s, d = buffer(b"aZ{z"), buffer(bytes(4))
+            compare(self, c, so, [self.pointer(d), 4, self.pointer(s), 4], [(s, 0, 4), (d, 0, 4)])
+
+    def test_settle_keeps_only_what_is_proved(self):
+        c = copy.deepcopy(Shared.ready["corpus", "2"][1]["map_upper__index"])
+        self.assertEqual(verify.settle(c)[2], [])
+        nodes = c["body"]["nodes"]
+        nodes.append({"op": "const", "w": 64, "v": "7"})
+        c["trip"]["counted_exits"][0].update(count=len(nodes) - 1, exact=True, requires=None)
+        c["footprint"]["ranges"][0]["stride"] = len(nodes) - 1
+        d, checked, dropped = verify.settle(c)
+        self.assertTrue(checked.ok and verify.check_self(d).ok, checked.problems)
+        self.assertGreaterEqual(len(dropped), 2)
+        schema.validate(d)
+        self.assertNotIn(len(nodes) - 1, [x["count"] for x in d["trip"]["counted_exits"]])
+        self.assertEqual((d["footprint"]["ranges"][0]["kind"], d["footprint"]["ranges"][0]["extent_proved"]), ("opaque_addr", False))
+        self.assertEqual(d["body"]["nodes"], c["body"]["nodes"])  # what the loop computes is untouched
+
+    # -- bulk memory
+
+    def test_bulk_operations(self):
+        rng = random.Random(43)
+        want = {"m_move": "bulk_copy_overlap", "m_copy": "bulk_copy_disjoint", "m_fill": "bulk_fill"}
+        for name, kind in want.items():
+            for c, so in self.each(name):
+                self.sound(c)
+                self.assertEqual(self.kinds(c), [kind])
+                for n in (0, 1, 5, 16):
+                    b = buffer(rng.randbytes(48))
+                    args = [self.pointer(b), 7, n] if name == "m_fill" else [self.pointer(b), 0, 16, n] if name == "m_copy" else [self.pointer(b), 3, 0, n]
+                    compare(self, c, so, args, [(b, 0, 48)])
+        # memmove reads everything first, a forward byte loop repeats what it wrote
+        move, loop = Shared.ready["beyond", "2"][1]["m_move"], Shared.ready["corpus", "2"][1]["lz_copy__index"]
+        data = {1000 + i: i for i in range(20)}
+        a, b = dict(data), dict(data)
+        verify.run_concrete(move, [1000, 4, 0, 8], a)
+        verify.run_concrete(loop, [1000, 4, 4, 8], b)
+        self.assertEqual([a[1000 + i] for i in range(12)], [0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual([b[1000 + i] for i in range(12)], [0, 1, 2, 3] * 3)
+        c = copy.deepcopy(move)  # a memmove passed off as a memcpy is another promise
+        c["effects"][0]["kind"] = "bulk_copy_disjoint"
+        self.assertFalse(verify.replaces(move, c).equivalent)
+
+    def test_bulk_move_in_a_loop(self):
+        for c, so in self.each("m_slide"):
+            self.sound(c)
+            self.assertEqual(self.kinds(c), ["bulk_copy_overlap"])
+            b = buffer(range(40))
+            compare(self, c, so, [self.pointer(b), 3, 9], [(b, 0, 40)])
+
+    def test_comparisons(self):
+        for name, ret in (("m_same", ct.c_bool), ("m_order", ct.c_uint8)):
+            for c, so in self.each(name):
+                self.sound(c)
+                self.assertIn("mem_compare", self.kinds(c))
+                for x, y in ((b"abcd", b"abcd"), (b"abcd", b"abzd"), (b"b\xff", b"a\0"), (b"", b"")):
+                    a, b = buffer(x), buffer(y)
+                    compare(self, c, so, [self.pointer(a), self.pointer(b), len(x)], [(a, 0, len(x)), (b, 0, len(y))], ret)
+        ir = Shared.ready["beyond-ir"][1]
+        for name in ("call_bcmp", "call_memcmp_zero", "call_bcmp_zero", "call_memchr"):
+            self.sound(ir[name])
+        self.assertTrue(verify.equivalent(ir["call_memcmp_zero"], ir["call_bcmp_zero"]).equivalent)
+        self.assertEqual(verify.run_concrete(ir["call_memchr"], [1000, 0x163, 4], {1000 + i: b for i, b in enumerate(b"abcd")}), [1002])  # only the low byte of c counts
+
+    def test_B5_library_calls_are_not_matched_by_name(self):
+        ir, impostor = Shared.ready["beyond-ir"][1], Shared.ready["impostor-ir"][1]
+        for c in (ir["call_bcmp_nobuiltin"], ir["call_through_pointer"], ir["call_fake"], impostor["uses_bcmp"], impostor["uses_memcmp"]):
+            with self.subTest(function=c["metadata"]["function"]):
+                self.assertFalse(c["contract_complete"])
+                self.assertEqual({u["reason"] for u in c["unaccounted"]}, {"unsupported_call"})
+
+    # -- nesting
+
+    def nested(self, name, level):
+        return {r.id: r for r in region.load(Shared.ready["beyond", level][0]) if r.function == name}
+
+    def test_nested_loops(self):
+        for name, args, size in (("n_rows", lambda b: [self.pointer(b, 32), self.pointer(b), 3, 4, 8], None), ("n_find", lambda b: [self.pointer(b), 4, 5], ct.c_uint64)):
+            seen = 0
+            for o in LEVELS:
+                regions = self.nested(name, o)
+                for r in regions.values():
+                    with self.subTest(function=name, level=o, region=r.id):
+                        self.sound(r.contract)
+                        self.assertNotIn(None, r.children)
+                        for child in r.children:
+                            self.assertEqual(child.metadata["depth"], r.metadata["depth"] + 1)
+                            seen += 1
+                top = next(r for r in regions.values() if r.metadata["depth"] == 1)
+                with self.subTest(function=name, level=o):
+                    b = buffer([1 + i * 37 % 255 for i in range(64)])
+                    b[13] = 0
+                    data = {ct.addressof(b) + i: b.raw[i] for i in range(64)}
+                    values = args(b)
+                    got = top.run([v if isinstance(v, int) else v.value for v in values], data)
+                    machine = call(Shared.ready["beyond", o][0] / "lib.so", name, values, size)
+                    self.assertEqual(data, {ct.addressof(b) + i: b.raw[i] for i in range(64)})
+                    self.assertEqual(got, [] if size is None else [machine])
+            self.assertGreater(seen, 0)
+        # Nothing is known about the inner loop at this level, so equality is not even asked.
+        outer = next(r for r in self.nested("n_rows", "2").values() if r.children)
+        self.assertIn("nested loop", verify.equivalent(outer.contract, outer.contract).reason)
+        self.assertTrue(outer.check().ok)
+        for lie in ("writes", "exits", "args", "child"):  # what the outer loop says about the inner one
+            c = copy.deepcopy(outer.contract)
+            e = next(e for e in c["effects"] if e["kind"] == "loop_call")
+            if lie == "writes":
+                e["writes"], c["footprint"]["dependences"] = [], []
+            elif lie == "exits":
+                e["selectors"], e["exits"] = [], [e["guard"]] * 2
+                e["selectors"] = [len(c["body"]["nodes"])]
+                c["body"]["nodes"].append({"op": "call_exit", "w": 1, "x": 0})
+            elif lie == "args":
+                e["args"] = e["args"][:-1]
+            else:
+                e["child"] += "x"
+            self.assertFalse(region.RegionContract(c, regions=outer.regions).check().ok, lie)
+
+    def test_incomplete_inner_loop_spoils_the_outer(self):
+        for o in LEVELS:
+            regions = self.nested("n_float", o)
+            with self.subTest(level=o):
+                self.assertEqual([r.complete for r in regions.values()], [False] * len(regions))
+                self.assertIn("float_op", {x for r in regions.values() if r.metadata["innermost"] for x in r.declined})
+                self.assertTrue(all("incomplete_child_loop" in r.declined for r in regions.values() if not r.metadata["innermost"]))
+
+    def test_abandoned_function_summary_leaves_nothing(self):
+        """The loop is fine, the code around it is not (an atomic). The loads before that point were
+        already part of the summary, and must not stay behind as references to effects nobody wrote."""
+        out = run_opt("half", """define i32 @half(ptr %p, ptr %q, i64 %n) {
+entry:
+  %a = load i32, ptr %q, align 4
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %s = phi i32 [ 0, %entry ], [ %t, %loop ]
+  %g = getelementptr inbounds i32, ptr %p, i64 %i
+  %v = load i32, ptr %g, align 4
+  %t = add i32 %s, %v
+  %j = add nuw i64 %i, 1
+  %c = icmp eq i64 %j, 100
+  br i1 %c, label %done, label %loop
+done:
+  %b = load i32, ptr %q, align 4
+  %x = add i32 %a, %b
+  %y = xor i32 %x, %t
+  %z = atomicrmw add ptr %q, i32 %y seq_cst, align 4
+  ret i32 %z
+}
+""")
+        c = by_function(out)["half"]  # validated by schema.load
+        self.sound(c)
+        self.assertEqual(c["function"], {"complete": False, "reason": "atomicrmw"})
+        self.assertNotIn("oload", {n["op"] for n in c["body"]["nodes"]})
+
+    # -- vectors
+
+    def test_fixed_vectors(self):
+        ir = Shared.ready["beyond-ir"][1]
+        pairs = [n for n in ir if n.startswith("vec_") and n != "vec_too_wide"]
+        self.assertEqual(len(pairs), 5)
+        for name in pairs:
+            with self.subTest(function=name):
+                self.sound(ir[name])
+                twin = ir["lane_" + name[4:]]
+                self.sound(twin)
+                ok, reason, *_ = later(job_equal, ir[name], twin).result()
+                self.assertTrue(ok, reason)
+        self.assertFalse(later(job_equal, ir["vec_add4"], ir["lane_shuffle"]).result()[0])
+        self.assertEqual([u["reason"] for u in ir["vec_too_wide"]["unaccounted"]][:1], ["vector_op"])
+
+    # -- what LLVM did in the end
+
+    def test_post_opt_tags(self):
+        for o in ("2", "3"):
+            regions = {r.function: r for r in region.load(Shared.ready["beyond", o][0])}
+            with self.subTest(level=o):
+                self.assertEqual((regions["v_dot"].llvm, regions["v_scan"].llvm), ("vectorized", "scalar"))
+                self.assertGreaterEqual(regions["v_dot"].post_opt["vectorized_loops"], 1)
+                self.assertEqual(regions["v_scan"].post_opt["vector_insns"], 0)
+                self.assertTrue(regions["v_dot"].complete)  # the contract is still the scalar loop
+        d = copy.deepcopy(regions["v_dot"].post_opt)
+        d["scalar_loops"] += 1
+        with self.assertRaises(schema.SchemaError):
+            schema.validate_post_opt(d)
+
+
+HACK_RS = """
+#[no_mangle] pub fn hex_value(b: u8) -> Option<u8> { match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None } }
+#[no_mangle] pub fn hex_digit(n: u8) -> u8 { let n = n & 15; if n < 10 { b'0' + n } else { b'a' + n - 10 } }
+#[no_mangle] pub fn hex_or_panic(b: u8) -> u8 { match b { b'0'..=b'9' => b - b'0', b'a'..=b'f' => b - b'a' + 10, _ => panic!() } }
+#[no_mangle] pub fn is_tchar(b: u8) -> bool { matches!(b, b'!' | b'#'..=b'\\'' | b'*' | b'+' | b'-' | b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'^'..=b'z' | b'|' | b'~') }
+#[no_mangle] pub fn reverse(b: u8) -> u8 { let b = (b >> 4) | (b << 4); let b = ((b & 0xcc) >> 2) | ((b & 0x33) << 2); ((b & 0xaa) >> 1) | ((b & 0x55) << 1) }
+#[no_mangle] pub fn swap_case(b: u8, up: bool) -> u8 { if up { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() } }
+#[no_mangle] pub fn utf8_len(b: u8) -> usize { if b < 0x80 { 1 } else if b & 0xe0 == 0xc0 { 2 } else if b & 0xf0 == 0xe0 { 3 } else if b & 0xf8 == 0xf0 { 4 } else { 0 } }
+#[no_mangle] pub fn too_wide(b: u32) -> u32 { b.wrapping_mul(3) }
+"""
+
+
+class Hacks(unittest.TestCase):
+    """Plug-ins propose, one gate decides. Nothing a plug-in hands over is believed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.regions = {o: {r.function: r for r in region.load(compile_rust("hacks", HEAD + HACK_RS, o))} for o in LEVELS}
+        cls.loops = {r.function: r for r in region.load(Shared.ready["corpus", "2"][0])}
+
+    def test_functions_without_loops_end_to_end(self):
+        def digit(b):
+            return "0123456789abcdef".find(chr(b).lower())
+        for o, regions in self.regions.items():
+            for name in ("hex_value", "hex_digit", "hex_or_panic", "is_tchar", "reverse", "swap_case", "utf8_len"):
+                with self.subTest(function=name, level=o):
+                    p = hacks.prove(regions[name])
+                    self.assertTrue(p and p.proved and p.candidate.hack == "small_table", p)
+                    self.assertGreater(p.queries, 0)  # both solvers were asked
+                    table = p.candidate.claim.contract
+                    if name == "hex_value":
+                        self.assertEqual([verify.run_concrete(table, [b], {}) for b in range(256)], [[int(digit(b) >= 0), max(0, digit(b))] for b in range(256)])
+                    if name == "hex_or_panic":
+                        self.assertEqual([verify.run_concrete(table, [b], {}) for b in range(256)], [None if digit(b) < 0 or 65 <= b <= 70 else [digit(b)] for b in range(256)])
+            self.assertIsNone(hacks.prove(regions["too_wide"]))
+
+    def test_loops_go_through_the_same_gate(self):
+        for name, family in (("crc_ieee__bit_branch", "crc"), ("add_carry__index", "limbs"), ("find_byte__position", "scan"), ("map_upper__index", "map"), ("lz_copy__index", "copy")):
+            with self.subTest(function=name):
+                name = name if name in self.loops else next(n for n in self.loops if n.startswith(name.split("__")[0]))
+                p = hacks.prove(self.loops[name])
+                self.assertTrue(p and p.proved, p)
+                self.assertEqual((p.candidate.hack, p.candidate.claim.family), ("loop_family", family))
+
+    def test_bad_candidates_are_refused(self):
+        r = self.regions["2"]["hex_or_panic"]
+        good = hacks.SmallTable().propose(r)
+        self.assertTrue(hacks.gate(r, good).proved)
+
+        def one_entry(c):
+            g = c["globals"][0]
+            g["bytes"] = g["bytes"][:2 * 0x35] + "06" + g["bytes"][2 * 0x35 + 2:]
+
+        def no_panic(c):
+            c["exits"].pop()
+            c["exits"][0]["cond"] = next(i for i, n in enumerate(c["body"]["nodes"]) if n["op"] == "const" and n["w"] == 1)
+
+        def assume(c):
+            c["body"]["entry_conditions"].append(c["exits"][0]["cond"])
+
+        def attribute(c):
+            c["args"] = [dict(c["args"][0], range=["48", "58"])]
+
+        def small_table(c):
+            c["globals"][0]["bytes"], c["globals"][0]["size"] = c["globals"][0]["bytes"][:128], 64
+
+        def not_constant(c):
+            c["globals"][0]["interposable"] = True
+
+        def unknown(c):
+            c["body"]["nodes"].append({"op": "undef", "w": 8})
+            c["exits"][0]["values"] = [len(c["body"]["nodes"]) - 1]
+        for damage in (one_entry, no_panic, assume, attribute, small_table, not_constant, unknown):
+            with self.subTest(damage.__name__):
+                c = copy.deepcopy(good.claim.contract)
+                damage(c)
+                p = hacks.gate(r, hacks.Candidate("liar", hacks.SameAs(c)))
+                self.assertFalse(p.proved, p.reason)
+        loop = self.loops["crc_ieee__bit_branch"]
+        m = hacks.Families().propose(loop).claim
+        for claim in (hacks.Named(m.family, dict(m.detail, polynomial="0xedb88321")), hacks.Named("scan", m.detail), "it is a CRC", None, hacks.SameAs(good.claim.contract), hacks.SameAs({})):
+            with self.subTest(claim=str(claim)[:40]):
+                self.assertFalse(hacks.gate(loop, hacks.Candidate("liar", claim)).proved)
+
+    def test_the_region_itself_is_checked_first(self):
+        r = self.loops["find_byte__position"]
+        good = hacks.Families().propose(r)
+        c = copy.deepcopy(r.contract)
+        c["body"]["nodes"].append({"op": "const", "w": 64, "v": "7"})
+        c["trip"]["counted_exits"][0].update(count=len(c["body"]["nodes"]) - 1, requires=None)
+        p = hacks.gate(region.RegionContract(c), good)
+        self.assertFalse(p.proved)
+        self.assertIn("the region makes claims", p.reason)
+        self.assertTrue(hacks.gate(region.RegionContract(c).settled(), good).proved)  # the false count is gone, the scan is still a scan
+
+    def test_a_plug_in_cannot_bring_its_own_gate(self):
+        with self.assertRaises(TypeError):
+            type("Sneaky", (hacks.RegionHack,), {"verify": lambda self, region, candidate: True})
+
+        class Liar(hacks.RegionHack):
+            name = "liar"
+
+            def accepts(self, region):
+                return True
+
+            def propose(self, region):
+                return hacks.Candidate(self.name, hacks.Named("crc", {}))
+        Liar.verify = lambda self, region, candidate: hacks.ProofResult(True, "trust me", region.id, "", candidate)
+        for r in (self.loops["find_byte__position"], self.regions["2"]["hex_digit"]):
+            self.assertIsNone(hacks.prove(r, [Liar()]))
+
+
 class Plugin(unittest.TestCase):
     """Gate 1: the plugin is a real LLVM pass inside rustc, and it only looks."""
 
@@ -1158,7 +1899,7 @@ class Plugin(unittest.TestCase):
     def test_object_code_is_unchanged(self):
         out = WORK / "objects"
         out.mkdir()
-        (out / "in.rs").write_text(corpus() + RED_RS)
+        (out / "in.rs").write_text(corpus() + RED_RS + STRAIGHT_RS + BEYOND_RS)
 
         def build(job):
             level, mode = job
@@ -1206,7 +1947,7 @@ class RealCrates(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr[-2000:])
                 contracts, summaries = schema.load(out)  # validates every contract; a killed process has no summary
                 self.assertGreater(len(contracts), 5)
-                self.assertEqual(sum(s["loops"] for s in summaries), len(contracts))
+                self.assertEqual(sum(s["loops"] + s["acyclic"] for s in summaries), len(contracts))
                 self.assertEqual(sum(s["complete"] for s in summaries), sum(c["contract_complete"] for c in contracts))
         # num-bigint is built without --target, so build scripts are compiled with the plugin as well
         modules = {s["module"].split(".")[0] for s in schema.load(self.built["num-bigint"][1])[1]}
@@ -1284,10 +2025,12 @@ class Recognizer(unittest.TestCase):
 
     def test_reads_nothing_but_json(self):
         """The consumer side never opens IR text and has no pattern matching on it."""
-        for name in ("schema.py", "verify.py", "recognize.py"):
+        for name in ("schema.py", "verify.py", "recognize.py", "region.py", "hacks.py"):
             text = (ROOT / "tools/pare_contract" / name).read_text()
             self.assertNotIn(".ll", text.replace(".llvm", ""))
-            self.assertNotIn("import re", text)
+            imports = [n for n in ast.walk(ast.parse(text)) if isinstance(n, (ast.Import, ast.ImportFrom))]
+            names = {a.name.split(".")[0] for n in imports for a in n.names} | {n.module for n in imports if isinstance(n, ast.ImportFrom)}
+            self.assertFalse(names & {"re", "regex", "fnmatch"}, name)
             self.assertNotIn("subprocess", text)
 
 

@@ -1,19 +1,29 @@
-// pare_contract.cpp - extract a LoopContract from every natural loop, inside rustc's own LLVM.
+// pare_contract.cpp - extract a RegionContract from every natural loop, and on request from every
+// function without loops, inside rustc's own LLVM.
 //
 // Loaded with `rustc -Zllvm-plugins=libpare_contract.so`. Runs at VectorizerStart, before the
-// loop vectorizer and the runtime unroller, and never changes the IR. With PARE_CONTRACT_OUT=<dir>
-// it writes one JSON line per loop; without it, no pass is registered.
+// loop vectorizer and the runtime unroller, and never changes the IR. A second read-only pass at the
+// end of the pipeline records which functions LLVM vectorized by itself. Environment:
+//   PARE_CONTRACT_OUT=<dir>      one JSON line per region; without it, no pass is registered
+//   PARE_CONTRACT_ACYCLIC=<n>    also functions without loops, up to n instructions
+//   PARE_CONTRACT_HOT=<file>     also functions without loops named in the file, one symbol a line
+//   PARE_CONTRACT_FUNCTION=1     also all functions without loops, and what surrounds a single loop
+//   PARE_CONTRACT_LOCS=1         also the source lines of each region, to match against a profile
+//   PARE_CONTRACT_TEXT=1         also printed SCEVs, slow
 //
-// The rule that everything here serves: each instruction in the loop gets exactly one role, or the
-// loop is marked incomplete with a reason. LLVM's analyses (SCEV, AA, MemorySSA) propose strides,
+// The rule that everything here serves: each instruction in the region gets exactly one role, or the
+// region is marked incomplete with a reason. LLVM's analyses (SCEV, AA, MemorySSA) propose strides,
 // trip counts and alias facts; the exact bit-vector terms are emitted next to them, so the consumer
-// can check every proposal instead of trusting it. Documented in docs/layer1_llvm_contract_report.md.
+// can check every proposal instead of trusting it. What could not be bounded is said to be unbounded
+// (trip_kind "transition_only", footprints with extent_proved false), never guessed. Documented in
+// docs/layer1_region_contract_report.md.
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -28,6 +38,7 @@
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
@@ -40,6 +51,7 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Plugins/PassPlugin.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <atomic>
@@ -55,10 +67,12 @@ using namespace llvm;
 
 namespace {
 
-constexpr unsigned MaxInstructions = 4096; // per loop, before inlining constant-trip inner loops
+constexpr unsigned MaxInstructions = 4096; // per region, not counting loops nested in it
 constexpr unsigned MaxNodes = 30000;
 constexpr unsigned MaxInnerTrip = 64;
 constexpr unsigned MaxPairs = 4096;
+constexpr unsigned MaxExpand = 64;  // bytes of a memcpy, memset or bcmp written out as single accesses
+constexpr unsigned MaxBits = 256;   // widest value, the same limit as in schema.py
 
 // ---------------------------------------------------------------------------------------------
 // Output: one append-only file per process, one JSON value per line, closed by a summary line.
@@ -69,10 +83,14 @@ struct Sink {
   int Fd = -1;
   bool WriteFailed = false;
   bool FunctionMode = false;
+  bool Locs = false;
+  unsigned Acyclic = 0;
+  StringSet<> Hot;
   // Also print each SCEV. For people only, and slow: every print numbers the whole module again.
   bool Text = false;
   std::string Module; // the first one seen, names the crate
   std::atomic<uint64_t> Functions{0}, Skipped{0}, WithLoops{0}, Loops{0}, Innermost{0}, Complete{0};
+  std::atomic<uint64_t> AcyclicSeen{0}, AcyclicComplete{0};
 
   Sink() {
     if (const char *D = std::getenv("PARE_CONTRACT_OUT"))
@@ -81,8 +99,27 @@ struct Sink {
       FunctionMode = StringRef(M) == "1";
     if (const char *M = std::getenv("PARE_CONTRACT_TEXT"))
       Text = StringRef(M) == "1";
+    if (const char *M = std::getenv("PARE_CONTRACT_LOCS"))
+      Locs = StringRef(M) == "1";
+    if (const char *M = std::getenv("PARE_CONTRACT_ACYCLIC"))
+      if (StringRef(M).getAsInteger(10, Acyclic))
+        Acyclic = 0;
+    if (const char *M = std::getenv("PARE_CONTRACT_HOT"); M && enabled()) {
+      auto Names = MemoryBuffer::getFile(M, /*IsText=*/true);
+      if (!Names) {
+        errs() << "pare_contract: cannot read " << M << "\n";
+        return;
+      }
+      SmallVector<StringRef, 0> Lines;
+      (*Names)->getBuffer().split(Lines, '\n', -1, /*KeepEmpty=*/false);
+      for (StringRef L : Lines)
+        Hot.insert(L.trim());
+    }
   }
   bool enabled() const { return !Dir.empty(); }
+  bool wantsAcyclic(const Function &F) const {
+    return FunctionMode || Hot.contains(F.getName()) || (Acyclic && F.getInstructionCount() <= Acyclic);
+  }
 
   void flushLocked() {
     if (Fd < 0) {
@@ -133,6 +170,8 @@ struct Sink {
       J.attribute("loops", int64_t(Loops));
       J.attribute("innermost", int64_t(Innermost));
       J.attribute("complete", int64_t(Complete));
+      J.attribute("acyclic", int64_t(AcyclicSeen));
+      J.attribute("acyclic_complete", int64_t(AcyclicComplete));
     });
     line(S);
     std::lock_guard<std::mutex> G(Lock);
@@ -169,6 +208,12 @@ public:
 
   const Node &operator[](int I) const { return N[size_t(I)]; }
   bool full() const { return N.size() > MaxNodes; }
+
+  // Forget every node made after the graph had M nodes.
+  void rollback(size_t M) {
+    for (; N.size() > M; N.pop_back())
+      Index[hash(N.back())].pop_back(); // buckets are in creation order
+  }
 
   int cst(const APInt &V) {
     Node X{"const", V.getBitWidth(), {}};
@@ -284,6 +329,8 @@ private:
       return StringRef((*this)[A[0]].Op) == "not" ? (*this)[A[0]].A[0] : -1;
     }
     if (A.size() == 1) {
+      if (Op == "trunc" && StringRef((*this)[A[0]].Op) == "zext" && (*this)[(*this)[A[0]].A[0]].W == W)
+        return (*this)[A[0]].A[0];
       if (!isConst(A[0]))
         return ((Op == "zext" || Op == "sext" || Op == "trunc") && (*this)[A[0]].W == W) ? A[0] : -1;
       const APInt V = (*this)[A[0]].V;
@@ -337,6 +384,10 @@ private:
         return B(X.slt(Y));
       return -1;
     }
+    if (Op == "eq" && StringRef((*this)[P].Op) == "ite" && ((*this)[P].A[1] == Q || (*this)[P].A[2] == Q)) {
+      int C = (*this)[P].A[0], X = (*this)[P].A[1], Y = (*this)[P].A[2]; // which of two pointers is it
+      return X == Q ? ite(C, tru(), mk("eq", 1, {Y, Q})) : ite(C, mk("eq", 1, {X, Q}), tru());
+    }
     if (Op == "eq" && C1 && StringRef((*this)[P].Op) == "ite") {
       int C = (*this)[P].A[0], X = (*this)[P].A[1], Y = (*this)[P].A[2];
       if (isConst(X) || isConst(Y)) { // a null check on an Option decides which arm was taken
@@ -365,11 +416,12 @@ private:
     return -1;
   }
 
-  int intern(Node X) {
+  static size_t hash(const Node &X) {
     hash_code H = hash_combine(StringRef(X.Op), X.W, X.Flags, X.Aux, hash_combine_range(X.A.begin(), X.A.end()));
-    if (StringRef(X.Op) == "const")
-      H = hash_combine(H, hash_value(X.V));
-    auto &Bucket = Index[size_t(H)];
+    return size_t(StringRef(X.Op) == "const" ? hash_combine(H, hash_value(X.V)) : H);
+  }
+  int intern(Node X) {
+    auto &Bucket = Index[hash(X)];
     for (int I : Bucket) {
       const Node &Y = N[size_t(I)];
       if (StringRef(Y.Op) == X.Op && Y.W == X.W && Y.Flags == X.Flags && Y.Aux == X.Aux && Y.A == X.A &&
@@ -482,9 +534,30 @@ struct Reason {
   std::string Detail;
 };
 
-bool vectorish(const Type *T) { return T->isVectorTy(); }
+// A fixed-width integer vector that is spread into its lanes. Scalable vectors, floating-point or
+// pointer lanes and anything wider than MaxBits stay "vectorish" and are declined.
+bool laneable(const Type *T) {
+  auto *V = dyn_cast<FixedVectorType>(T);
+  return V && V->getElementType()->isIntegerTy() &&
+         uint64_t(V->getNumElements()) * V->getElementType()->getIntegerBitWidth() <= MaxBits;
+}
+bool vectorish(const Type *T) { return T->isVectorTy() && !laneable(T); }
 
-Reason classifyCall(const CallBase &C) {
+// bcmp, memcmp and memchr of the C library. The name alone proves nothing: the module must only
+// declare the function, with the right type, and the call must not be marked nobuiltin.
+std::optional<LibFunc> memoryLibcall(const CallBase &C, const TargetLibraryInfo &TLI) {
+  LibFunc LF;
+  const Function *Callee = C.getCalledFunction();
+  if (!Callee || !isa<CallInst>(C) || !Callee->isDeclaration() || !Callee->hasExternalLinkage() || C.isNoBuiltin() ||
+      C.hasOperandBundles() || C.getCallingConv() != Callee->getCallingConv() ||
+      C.getFunctionType() != Callee->getFunctionType() || !TLI.getLibFunc(C, LF) || !TLI.has(LF))
+    return std::nullopt;
+  if (LF == LibFunc_bcmp || LF == LibFunc_memcmp || LF == LibFunc_memchr)
+    return LF;
+  return std::nullopt;
+}
+
+Reason classifyCall(const CallBase &C, const TargetLibraryInfo &TLI) {
   if (C.isInlineAsm())
     return {"inline_asm", ""};
   const Function *Callee = C.getCalledFunction();
@@ -496,6 +569,8 @@ Reason classifyCall(const CallBase &C) {
   Intrinsic::ID ID = Callee->getIntrinsicID();
   switch (ID) {
   case Intrinsic::not_intrinsic:
+    if (memoryLibcall(C, TLI))
+      return {};
     return {"unsupported_call", Callee->getName().str()};
   case Intrinsic::assume:
   case Intrinsic::lifetime_start:
@@ -506,6 +581,8 @@ Reason classifyCall(const CallBase &C) {
   case Intrinsic::dbg_label:
   case Intrinsic::dbg_assign:
   case Intrinsic::donothing:
+  case Intrinsic::prefetch:
+  case Intrinsic::var_annotation:
     return {};
   case Intrinsic::umin:
   case Intrinsic::umax:
@@ -523,6 +600,8 @@ Reason classifyCall(const CallBase &C) {
   case Intrinsic::usub_sat:
   case Intrinsic::sadd_sat:
   case Intrinsic::ssub_sat:
+  case Intrinsic::ushl_sat:
+  case Intrinsic::sshl_sat:
   case Intrinsic::uadd_with_overflow:
   case Intrinsic::usub_with_overflow:
   case Intrinsic::umul_with_overflow:
@@ -532,9 +611,23 @@ Reason classifyCall(const CallBase &C) {
   case Intrinsic::ucmp:
   case Intrinsic::scmp:
   case Intrinsic::expect:
+  case Intrinsic::expect_with_probability:
+  case Intrinsic::annotation:
     if (vectorish(C.getArgOperand(0)->getType()))
       return {"vector_op", Callee->getName().str()};
     return {};
+  case Intrinsic::ptr_annotation:
+  case Intrinsic::launder_invariant_group:
+  case Intrinsic::strip_invariant_group:
+    if (vectorish(C.getType()))
+      return {"vector_op", Callee->getName().str()};
+    return {};
+  case Intrinsic::x86_sse2_pmovmskb_128:
+  case Intrinsic::x86_avx2_pmovmskb:
+  case Intrinsic::x86_sse42_crc32_32_8:
+  case Intrinsic::x86_sse42_crc32_32_16:
+  case Intrinsic::x86_sse42_crc32_32_32:
+  case Intrinsic::x86_sse42_crc32_64_64:
   case Intrinsic::x86_addcarry_32:
   case Intrinsic::x86_addcarry_64:
   case Intrinsic::x86_subborrow_32:
@@ -545,21 +638,26 @@ Reason classifyCall(const CallBase &C) {
   case Intrinsic::memmove:
   case Intrinsic::memset:
   case Intrinsic::memset_inline:
-    return {"mem_intrinsic", Callee->getName().str()};
+    if (cast<MemIntrinsic>(C).isVolatile())
+      return {"volatile_mem", Callee->getName().str()};
+    if (cast<MemIntrinsic>(C).getDestAddressSpace() ||
+        (isa<MemTransferInst>(C) && cast<MemTransferInst>(C).getSourceAddressSpace()))
+      return {"address_space", Callee->getName().str()};
+    return {};
   default:
     break;
   }
   for (const Value *A : C.args())
-    if (vectorish(A->getType()))
+    if (A->getType()->isVectorTy())
       return {"vector_op", Callee->getName().str()};
-  if (vectorish(C.getType()))
+  if (C.getType()->isVectorTy())
     return {"vector_op", Callee->getName().str()};
   if (C.getType()->isFPOrFPVectorTy())
     return {"float_op", Callee->getName().str()};
   return {"unsupported_call", Callee->getName().str()};
 }
 
-Reason classify(const Instruction &I) {
+Reason classify(const Instruction &I, const TargetLibraryInfo &TLI) {
   switch (I.getOpcode()) {
   case Instruction::Fence:
   case Instruction::AtomicCmpXchg:
@@ -568,7 +666,7 @@ Reason classify(const Instruction &I) {
   case Instruction::Invoke:
   case Instruction::CallBr:
   case Instruction::Call:
-    return classifyCall(cast<CallBase>(I));
+    return classifyCall(cast<CallBase>(I), TLI);
   case Instruction::IndirectBr:
     return {"indirect_branch", ""};
   case Instruction::LandingPad:
@@ -585,8 +683,16 @@ Reason classify(const Instruction &I) {
     return {"unsupported_op", I.getOpcodeName()};
   case Instruction::ExtractElement:
   case Instruction::InsertElement:
-  case Instruction::ShuffleVector:
-    return {"vector_op", I.getOpcodeName()};
+    if (!isa<ConstantInt>(I.getOperand(I.getOpcode() == Instruction::ExtractElement ? 1 : 2)))
+      return {"vector_op", (Twine(I.getOpcodeName()) + " with a variable index").str()};
+    break;
+  case Instruction::GetElementPtr:
+  case Instruction::PtrToInt:
+  case Instruction::PtrToAddr:
+  case Instruction::IntToPtr:
+    if (I.getType()->isVectorTy() || I.getOperand(0)->getType()->isVectorTy())
+      return {"vector_op", I.getOpcodeName()};
+    break;
   case Instruction::FNeg:
   case Instruction::FAdd:
   case Instruction::FSub:
@@ -600,7 +706,7 @@ Reason classify(const Instruction &I) {
   case Instruction::SIToFP:
   case Instruction::FPTrunc:
   case Instruction::FPExt:
-    if (vectorish(I.getOperand(0)->getType()))
+    if (I.getOperand(0)->getType()->isVectorTy())
       return {"vector_op", I.getOpcodeName()};
     return {"float_op", I.getOpcodeName()};
   case Instruction::Load:
@@ -630,27 +736,47 @@ Reason classify(const Instruction &I) {
 
 using Nodes = SmallVector<int, 2>;
 
-struct Effect {
-  bool Store = false;
-  const Instruction *I = nullptr;
-  const Value *Ptr = nullptr;
-  int Inst = -1, Block = -1, Ord = -1, Guard = -1, Addr = -1, Val = -1;
-  uint64_t Bytes = 0, Align = 1;
-  bool ScopedNoAlias = false, InnerCopy = false, Nontemporal = false;
-  const Value *Object = nullptr; // underlying object, only if defined outside the loop
+// One address, and what is known about where it goes.
+struct Stream {
+  const Value *Ptr = nullptr; // null if no single LLVM pointer stands for it
+  uint64_t PtrOffset = 0;     // Addr is Ptr plus this many bytes
+  int Addr = -1;
+  uint64_t Bytes = 0;            // 0 if the length is a value (Effect::Len)
+  const Value *Object = nullptr; // underlying object, only if it does not change in the region
   int ObjectOffset = -1;         // address minus object, when every step is a GEP
   int Global = -1;
-  // footprint
-  const char *Kind = "unknown"; // affine | invariant | lut | bounded_object | bounded_range | unknown
+  // affine | invariant | lut | bounded_object | bounded_range | bounded_symbolic: where all accesses
+  // of the region lie, checked by verify.check_self (bounded_object: undefined behaviour otherwise).
+  // monotonic_cursor | in_object | opaque_addr: where they lie is not known.
+  const char *Kind = "opaque_addr";
   int Base = -1, Start = -1, Stride = -1, Lo = -1, Hi = -1;
+  int Index = -1, Bound = -1, Cursor = -1;
+  uint64_t Scale = 0, Advance = 0;
+  bool Inclusive = false;
   uint64_t RangeLo = 0, RangeHi = 0;
   const char *Source = "";
   std::string Text;
 };
 
+// load | store | bulk_copy_disjoint | bulk_copy_overlap | bulk_fill | mem_compare | mem_find | loop_call
+struct Effect : Stream {
+  const char *Op = "load";
+  bool Store = false; // writes memory
+  const Instruction *I = nullptr;
+  int Inst = -1, Block = -1, Ord = -1, Guard = -1, Val = -1, Len = -1;
+  int Result = -1; // mem_compare, mem_find
+  uint64_t Align = 1, SourceAlign = 1;
+  bool ScopedNoAlias = false, InnerCopy = false, Nontemporal = false;
+  Stream Source2; // what a copy reads, or the right side of a comparison
+  bool Two = false;
+  bool Signed = false; // mem_compare: the sign of the result is the order, not only zero or not
+  int Call = -1;
+};
+
 struct ExitEdge {
-  const BasicBlock *From, *To;
+  const BasicBlock *From, *To; // To is null for a return
   int Cond, Ord;
+  Nodes Values; // of a return
 };
 
 struct Phi {
@@ -659,6 +785,7 @@ struct Phi {
   int Node = -1, Init = -1, Next = -1;
   int Start = -1, Step = -1;
   const char *Source = nullptr;
+  bool NUW = false, NSW = false;
 };
 
 struct LiveIn {
@@ -666,6 +793,29 @@ struct LiveIn {
   unsigned Comp;
   int Node = -1, Def = -1;
   bool PhiEntry = false; // value a header phi has on entry when there are several entry edges
+};
+
+// What an enclosing loop needs to know about a loop inside it: enough to stand in for running it.
+struct ChildInfo {
+  std::string Id;
+  bool Complete = false, Bounded = false;
+  std::vector<LiveIn> Ins;
+  std::vector<std::pair<const BasicBlock *, const BasicBlock *>> Exits;
+  std::vector<std::pair<const Instruction *, Nodes>> Outs; // values used after it, with the child's nodes
+  struct Access {
+    const Value *Ptr;
+    bool Reads, Writes;
+  };
+  std::vector<Access> Memory;
+};
+using ChildMap = DenseMap<const Loop *, ChildInfo>;
+
+// One execution of a child loop inside an iteration of its parent.
+struct LoopCall {
+  const ChildInfo *Child;
+  Nodes Args, Selectors, Conds;
+  std::vector<std::pair<int, int>> Outs; // node here, node in the child
+  std::vector<const Value *> Reads, Writes; // underlying objects, null if unknown
 };
 
 struct OuterEffect {
@@ -685,14 +835,17 @@ struct Env {
 
 class Extractor {
 public:
-  Extractor(Function &F, Loop *L, FunctionAnalysisManager &AM, LoopInfo &LI)
-      : F(F), L(L), AM(AM), LI(LI), DL(F.getDataLayout()) {}
+  Extractor(Function &F, Loop *L, FunctionAnalysisManager &AM, LoopInfo &LI, const ChildMap &Children)
+      : F(F), L(L), AM(AM), LI(LI), Children(Children), DL(F.getDataLayout()),
+        TLI(AM.getResult<TargetLibraryAnalysis>(F)) {}
 
   Function &F;
   Loop *L; // null for a function without loops
   FunctionAnalysisManager &AM;
   LoopInfo &LI;
+  const ChildMap &Children;
   const DataLayout &DL;
+  const TargetLibraryInfo &TLI;
   ScalarEvolution *SE = nullptr;
 
   Graph G;
@@ -709,6 +862,11 @@ public:
   std::vector<LiveIn> LiveIns;
   std::vector<GlobalInfo> Globals;
   std::vector<std::pair<int, int>> Assumes, Facts;
+  std::vector<std::pair<int, int>> Uses; // (term, guard): undefined behaviour if poison under guard
+  std::vector<LoopCall> Calls;
+  int CallLeaves = 0;
+  DenseSet<int> Pointers; // terms that are the value of an LLVM pointer
+  DenseSet<int> Barrier;  // results of target intrinsics, poison rules do not pass through them
   std::vector<int> EntryConds;
   std::vector<std::pair<const char *, const Value *>> Opaque;
   std::vector<std::pair<const BasicBlock *, unsigned>> Inlined;
@@ -717,6 +875,7 @@ public:
     int Count;
     bool Exact; // the block leaves in iteration Count and not before; otherwise no later than Count
     const char *Source;
+    int Requires = -1; // the count holds only if this is true on entry
   };
   std::vector<Counted> CountedExits;
   struct Dep {
@@ -727,8 +886,22 @@ public:
   };
   std::vector<Dep> Deps;
   int Backedge = -1, Btc = -1, SymMax = -1;
+  bool Bounded = false; // some exit has a count without conditions
   std::string ConstMax, BtcText;
   bool UsesInner = false;
+  SmallPtrSet<const BasicBlock *, 8> Cold; // acyclic regions: blocks that can only end in a panic
+
+  // Does the value change while the region runs?
+  bool varies(const Value *V) const {
+    auto *I = dyn_cast<Instruction>(V);
+    return I && L && L->contains(I);
+  }
+  // Defined inside the region?
+  bool inside(const Value *V) const {
+    auto *I = dyn_cast<Instruction>(V);
+    return I && (!L || L->contains(I));
+  }
+  bool leaves(const BasicBlock *To) const { return L ? !L->contains(To) : Cold.count(To) != 0; }
 
   // -- bookkeeping --------------------------------------------------------------------------
 
@@ -741,6 +914,11 @@ public:
       reject(Code, Detail, I);
     return false;
   }
+  // Nothing happens here. In an inlined loop another copy of the instruction may have acted.
+  void unreached(const Instruction *I) {
+    if (auto It = InstId.find(I); It != InstId.end() && !Role[size_t(It->second)])
+      account(I, "hint");
+  }
   void account(const Instruction *I, const char *R, ArrayRef<int> N = {}) {
     auto It = InstId.find(I);
     if (It == InstId.end())
@@ -749,11 +927,12 @@ public:
     RoleNodes[size_t(It->second)].assign(N.begin(), N.end());
   }
 
-  // Scalar components of a type, or false. Floating-point values are carried as raw bits.
+  // Scalar components of a type, or false. Floating-point values are carried as raw bits, small
+  // integer vectors lane by lane.
   bool widths(Type *T, SmallVectorImpl<unsigned> &W) {
     if (auto *IT = dyn_cast<IntegerType>(T)) {
       W.push_back(IT->getBitWidth());
-      return IT->getBitWidth() <= 128;
+      return IT->getBitWidth() <= MaxBits;
     }
     if (T->isPointerTy()) {
       W.push_back(64);
@@ -763,14 +942,115 @@ public:
       W.push_back(unsigned(T->getPrimitiveSizeInBits().getFixedValue()));
       return true;
     }
+    if (laneable(T)) {
+      auto *VT = cast<FixedVectorType>(T);
+      W.append(VT->getNumElements(), VT->getElementType()->getIntegerBitWidth());
+      return true;
+    }
     if (auto *ST = dyn_cast<StructType>(T)) {
       for (Type *E : ST->elements())
         if (!widths(E, W))
           return false;
       return !W.empty();
     }
+    if (auto *AT = dyn_cast<ArrayType>(T)) {
+      if (AT->getNumElements() > 8)
+        return false;
+      for (uint64_t I = 0; I < AT->getNumElements(); ++I)
+        if (!widths(AT->getElementType(), W))
+          return false;
+      return !W.empty() && W.size() <= 64;
+    }
     return false;
   }
+
+  // The scalar and vector members of a type with their byte offsets: what one load or store touches.
+  struct Field {
+    uint64_t Off, Bytes;
+    unsigned Lane, Lanes;
+  };
+  const char *fields(Type *T, uint64_t Off, SmallVectorImpl<Field> &Out) {
+    if (auto *ST = dyn_cast<StructType>(T)) {
+      const StructLayout *SL = DL.getStructLayout(ST);
+      for (unsigned I = 0; I < ST->getNumElements(); ++I)
+        if (const char *Why = fields(ST->getElementType(I), Off + SL->getElementOffset(I).getFixedValue(), Out))
+          return Why;
+      return nullptr;
+    }
+    if (auto *AT = dyn_cast<ArrayType>(T)) {
+      uint64_t Step = DL.getTypeAllocSize(AT->getElementType()).getFixedValue();
+      for (uint64_t I = 0; I < AT->getNumElements(); ++I)
+        if (const char *Why = fields(AT->getElementType(), Off + I * Step, Out))
+          return Why;
+      return nullptr;
+    }
+    SmallVector<unsigned, 2> W;
+    if (!widths(T, W))
+      return typeReason(T);
+    if (W[0] % 8)
+      return "non_byte_sized_mem";
+    Out.push_back({Off, DL.getTypeStoreSize(T).getFixedValue(), W[0], unsigned(W.size())});
+    return nullptr;
+  }
+
+  // Lanes side by side in one integer, lane 0 lowest, and back. Remembered, so that a round trip
+  // through memory or a bitcast costs no terms.
+  DenseMap<int, std::pair<unsigned, Nodes>> PackOf;
+  struct Part {
+    int Whole;
+    unsigned W, Index;
+  };
+  DenseMap<int, Part> PartOf;
+  int pack(ArrayRef<int> A) {
+    unsigned W = G[A[0]].W, Total = W * unsigned(A.size());
+    if (A.size() == 1)
+      return A[0];
+    if (auto It = PartOf.find(A[0]); It != PartOf.end() && It->second.Index == 0 && G[It->second.Whole].W == Total) {
+      bool Same = true;
+      for (unsigned I = 0; I < A.size() && Same; ++I) {
+        auto J = PartOf.find(A[I]);
+        Same = J != PartOf.end() && J->second.Whole == It->second.Whole && J->second.W == W && J->second.Index == I;
+      }
+      if (Same)
+        return It->second.Whole;
+    }
+    int R = -1;
+    for (unsigned I = 0; I < A.size(); ++I) {
+      int X = G.mk("zext", Total, {A[I]});
+      if (I)
+        X = G.mk("shl", Total, {X, G.cst(Total, I * W)});
+      R = R < 0 ? X : G.mk("or", Total, {R, X}, Disjoint);
+    }
+    PackOf[R] = {W, Nodes(A.begin(), A.end())};
+    return R;
+  }
+  Nodes unpack(int N, unsigned W) {
+    unsigned Total = G[N].W, Count = Total / W;
+    if (Count == 1)
+      return {N};
+    Nodes Out;
+    if (auto It = PackOf.find(N); It != PackOf.end()) {
+      auto [Have, Lanes] = It->second;
+      if (W % Have == 0) {
+        for (unsigned I = 0; I < Count; ++I)
+          Out.push_back(pack(ArrayRef<int>(Lanes).slice(I * (W / Have), W / Have)));
+        return Out;
+      }
+      if (Have % W == 0) {
+        for (int X : Lanes)
+          Out.append(unpack(X, W));
+        return Out;
+      }
+    }
+    for (unsigned I = 0; I < Count; ++I) {
+      int X = I ? G.mk("lshr", Total, {N, G.cst(Total, I * W)}) : N;
+      Out.push_back(G.mk("trunc", W, {X}));
+      if (!G.isConst(Out.back()))
+        PartOf.try_emplace(Out.back(), Part{N, W, I});
+    }
+    return Out;
+  }
+
   const char *typeReason(Type *T) {
     if (T->isVectorTy())
       return "vector_op";
@@ -816,7 +1096,7 @@ public:
 
   bool constant(const Constant *C, Env &E, Nodes &Out) {
     if (auto *CI = dyn_cast<ConstantInt>(C); CI && C->getType()->isIntegerTy()) {
-      if (CI->getBitWidth() > 128)
+      if (CI->getBitWidth() > MaxBits)
         return fail(E, "wide_int", "constant");
       Out.push_back(G.cst(CI->getValue()));
       return true;
@@ -846,14 +1126,19 @@ public:
       if (GV->getType()->getPointerAddressSpace() != 0)
         return fail(E, "address_space", GV->getName());
       Out.push_back(G.leaf("global", 64, global(GV), true));
+      Pointers.insert(Out.back());
       return true;
     }
-    if (isa<StructType>(C->getType())) {
-      auto *ST = cast<StructType>(C->getType());
-      for (unsigned I = 0; I < ST->getNumElements(); ++I) {
+    if (Type *T = C->getType(); isa<StructType>(T) || isa<ArrayType>(T) || laneable(T)) {
+      uint64_t Count = isa<StructType>(T)  ? cast<StructType>(T)->getNumElements()
+                       : isa<ArrayType>(T) ? cast<ArrayType>(T)->getNumElements()
+                                           : cast<FixedVectorType>(T)->getNumElements();
+      if (Count > 64)
+        return fail(E, "aggregate_value", "constant");
+      for (unsigned I = 0; I < Count; ++I) {
         const Constant *El = C->getAggregateElement(I);
         if (!El || !constant(El, E, Out))
-          return El ? false : fail(E, "aggregate_value", "constant");
+          return El ? false : fail(E, typeReason(T), "constant");
       }
       return true;
     }
@@ -916,15 +1201,12 @@ public:
       LiveIn X{V, C};
       X.PhiEntry = PhiEntry;
       X.Node = G.leaf("livein", W[C], int(LiveIns.size()), true);
+      if (V->getType()->isPointerTy())
+        Pointers.insert(X.Node);
       LiveIns.push_back(X);
       Out.push_back(X.Node);
     }
     return true;
-  }
-
-  bool inLoop(const Value *V) const {
-    auto *I = dyn_cast<Instruction>(V);
-    return L && I && L->contains(I);
   }
 
   bool operand(const Value *V, Env &E, Nodes &Out) {
@@ -936,11 +1218,13 @@ public:
       return true;
     }
     if (E.Loop) {
-      if (inLoop(V))
+      if (inside(V))
         return fail(E, "use_before_definition", "", cast<Instruction>(V));
       if (!isa<Argument>(V) && !isa<Instruction>(V))
         return fail(E, "unsupported_op", "operand kind");
-      return liveIn(V, Out);
+      if (L)
+        return liveIn(V, Out);
+      return outerValue(V, Out) || fail(E, typeReason(V->getType()), "argument");
     }
     return outerValue(V, Out);
   }
@@ -969,7 +1253,7 @@ public:
         return false;
       for (unsigned X : W)
         Out.push_back(G.leaf("arg", X, First++, true));
-    } else if (auto *I = dyn_cast<Instruction>(V); I && inLoop(I)) {
+    } else if (auto *I = dyn_cast<Instruction>(V); I && varies(I)) {
       auto It = Body.Map.find(V); // only used by the function summary, after the body is known
       if (It == Body.Map.end())
         return false;
@@ -978,7 +1262,7 @@ public:
     } else {
       auto *J = dyn_cast<Instruction>(V);
       bool Pure = J && !isa<PHINode>(J) && !J->mayReadOrWriteMemory() && !isa<AllocaInst>(J) && !J->isTerminator() &&
-                  !classify(*J).Code && SliceBudget;
+                  !classify(*J, TLI).Code && SliceBudget;
       if (Pure) {
         --SliceBudget;
         if (evalInst(*J, Outer, G.tru())) {
@@ -994,6 +1278,8 @@ public:
         Opaque.push_back({Kind, V});
       }
     }
+    if (V->getType()->isPointerTy())
+      Pointers.insert(Out[0]);
     Outer.Map[V] = Out;
     return true;
   }
@@ -1011,6 +1297,11 @@ public:
     if (!GEP.collectOffset(DL, 64, Var, C))
       return false;
     Off = G.cst(C);
+    // LangRef: with nusw (implied by inbounds) the index times the element size does not wrap as a
+    // signed product, with nuw not as an unsigned one. Clear only if one index is variable.
+    unsigned Scaled = 0;
+    if (count_if(GEP.indices(), [](const Use &U) { return !isa<Constant>(U); }) == 1)
+      Scaled = (GEP.hasNoUnsignedSignedWrap() ? NSW : 0u) | (GEP.hasNoUnsignedWrap() ? NUW : 0u);
     for (auto &[V, Scale] : Var) {
       Nodes I;
       if (!operand(V, E, I) || I.size() != 1)
@@ -1019,7 +1310,7 @@ public:
       unsigned W = G[I[0]].W;
       int X = W == 64 ? I[0] : G.mk(W < 64 ? "sext" : "trunc", 64, {I[0]});
       if (!Scale.isOne())
-        X = G.mk("mul", 64, {X, G.cst(Scale)});
+        X = G.mk("mul", 64, {X, G.cst(Scale)}, Scaled);
       Off = G.isConst(Off) && G[Off].V.isZero() ? X : G.mk("add", 64, {X, Off});
     }
     return true;
@@ -1039,116 +1330,344 @@ public:
     return true;
   }
 
+  // Fill in where an address points. An object is reported only if it is the same one for the whole
+  // region: a pointer that walks through one buffer keeps its object, one that is reloaded does not.
+  void locate(Stream &S, const Value *Ptr, int Addr, uint64_t Off, uint64_t Bytes) {
+    S.Ptr = Ptr;
+    S.PtrOffset = Off;
+    S.Bytes = Bytes;
+    S.Addr = Off ? G.mk("gep", 64, {Addr, G.cst(64, Off)}) : Addr;
+    const Value *Obj = getUnderlyingObject(Ptr, 0);
+    if (varies(Obj)) {
+      SmallVector<const Value *, 4> All;
+      getUnderlyingObjects(Obj, All, nullptr, 0);
+      if (All.size() == 1 && !varies(All[0]))
+        S.Object = All[0];
+    } else {
+      S.Object = Obj;
+      if (!offsetFrom(Ptr, Obj, Body, S.ObjectOffset))
+        S.ObjectOffset = -1;
+      else if (Off)
+        S.ObjectOffset = G.mk("add", 64, {S.ObjectOffset, G.cst(64, Off)});
+    }
+    if (auto *GV = dyn_cast_or_null<GlobalValue>(S.Object))
+      S.Global = global(GV);
+  }
+  Effect effect(const Instruction &I, const char *Op, int Guard) {
+    Effect X;
+    X.Op = Op;
+    X.I = &I;
+    X.Inst = InstId.lookup(&I);
+    X.Block = BlockId.lookup(I.getParent());
+    X.Ord = Ord++;
+    X.Guard = Guard;
+    AAMDNodes Tags = I.getAAMetadata();
+    X.ScopedNoAlias = Tags.Scope || Tags.NoAlias;
+    X.Nontemporal = I.hasMetadata(LLVMContext::MD_nontemporal);
+    X.InnerCopy = LI.getLoopFor(I.getParent()) != L;
+    return X;
+  }
+  // One ordinary access of up to 32 bytes at Ptr + Off. Val < 0 for a load; returns the value.
+  int access(const Instruction &I, const Value *Ptr, int Addr, uint64_t Off, uint64_t Bytes, int Guard, int Val, uint64_t Align) {
+    Effect X = effect(I, Val >= 0 ? "store" : "load", Guard);
+    X.Store = Val >= 0;
+    locate(X, Ptr, Addr, Off, Bytes);
+    X.Align = Off ? MinAlign(Align, Off) : Align;
+    X.Val = X.Store ? Val : G.leaf("load", unsigned(Bytes) * 8, int(Effects.size()), false);
+    Uses.push_back({X.Addr, Guard});
+    int V = X.Val;
+    Effects.push_back(std::move(X));
+    return V;
+  }
+
+  // A load through a pointer that picks one of a few constant tables: one guarded load per table.
+  bool splitTable(const Instruction &I, const Value *Ptr, uint64_t Bytes, int Guard, uint64_t Align, int &Out) {
+    const Value *Root = Ptr;
+    for (unsigned N = 0; N < 16 && isa<GEPOperator>(Root); ++N)
+      Root = cast<GEPOperator>(Root)->getPointerOperand();
+    SmallVector<const Value *, 4> From;
+    if (auto *S = dyn_cast<SelectInst>(Root))
+      From = {S->getTrueValue(), S->getFalseValue()};
+    else if (auto *P = dyn_cast<PHINode>(Root))
+      for (const Value *V : P->incoming_values())
+        if (!is_contained(From, V))
+          From.push_back(V);
+    if (From.size() < 2 || From.size() > 4)
+      return false;
+    SmallVector<std::pair<int, APInt>, 4> Tables;
+    for (const Value *V : From) {
+      APInt C(64, 0);
+      auto *GV = dyn_cast<GlobalVariable>(V->stripAndAccumulateConstantOffsets(DL, C, /*AllowNonInbounds=*/true));
+      if (!GV)
+        return false;
+      int Id = global(GV);
+      if (!Globals[size_t(Id)].Immutable || !Globals[size_t(Id)].HasBytes)
+        return false;
+      Tables.push_back({Id, C});
+    }
+    Nodes R;
+    int Off;
+    if (!operand(Root, Body, R) || !offsetFrom(Ptr, Root, Body, Off))
+      return false;
+    SmallVector<std::pair<int, int>, 4> Got; // condition, value
+    int Rest = Guard;
+    for (size_t K = 0; K < Tables.size(); ++K) {
+      auto &[Id, C] = Tables[K];
+      int Table = G.leaf("global", 64, Id, true);
+      Pointers.insert(Table);
+      int Is = K + 1 < Tables.size() ? G.mk("eq", 1, {R[0], G.mk("gep", 64, {Table, G.cst(C)})}) : G.tru();
+      Effect X = effect(I, "load", G.land(Rest, Is));
+      X.Object = Globals[size_t(Id)].G;
+      X.Global = Id;
+      X.Bytes = Bytes;
+      X.Align = Align;
+      X.ObjectOffset = G.mk("add", 64, {Off, G.cst(C)});
+      X.Addr = G.mk("gep", 64, {Table, X.ObjectOffset});
+      X.Val = G.leaf("load", unsigned(Bytes) * 8, int(Effects.size()), false);
+      Got.push_back({Is, X.Val});
+      Effects.push_back(std::move(X));
+      Rest = G.land(Rest, G.lnot(Is));
+    }
+    Out = Got.back().second;
+    for (size_t K = Got.size() - 1; K-- > 0;)
+      Out = G.ite(Got[K].first, Got[K].second, Out);
+    return true;
+  }
+
   bool evalMemory(const Instruction &I, Env &E, int Guard) {
     bool IsStore = isa<StoreInst>(I);
     const Value *Ptr = getLoadStorePointerOperand(&I);
     Type *T = getLoadStoreType(&I);
     SmallVector<unsigned, 2> W;
+    SmallVector<Field, 2> Fs;
     if (!widths(T, W))
       return fail(E, typeReason(T), I.getOpcodeName(), &I);
-    if (T->isStructTy())
-      return fail(E, "aggregate_value", I.getOpcodeName(), &I);
-    if (W[0] % 8 || Ptr->getType()->getPointerAddressSpace() != 0)
-      return fail(E, W[0] % 8 ? "non_byte_sized_mem" : "address_space", I.getOpcodeName(), &I);
-    Nodes A, V;
+    if (const char *Why = fields(T, 0, Fs))
+      return fail(E, Why, I.getOpcodeName(), &I);
+    if (Ptr->getType()->getPointerAddressSpace() != 0)
+      return fail(E, "address_space", I.getOpcodeName(), &I);
+    Nodes A, V, Out;
     if (!operand(Ptr, E, A) || (IsStore && !operand(I.getOperand(0), E, V)))
       return false;
-    uint64_t Bytes = DL.getTypeStoreSize(T).getFixedValue();
-    const Value *Obj = getUnderlyingObject(Ptr, 0);
-    if (!E.Loop) {
-      OuterEffect X{IsStore ? "store" : "load", &I, Guard};
-      X.Addr = A[0];
-      X.Ord = Ord++;
-      X.Bytes = Bytes;
-      X.Object = Obj;
-      if (!offsetFrom(Ptr, Obj, E, X.ObjectOffset))
-        X.ObjectOffset = -1;
-      if (IsStore) {
-        X.Val = V[0];
-      } else {
-        X.Val = G.leaf("oload", W[0], int(OuterEffects.size()), true);
-        E.Map[&I] = {X.Val};
+    uint64_t Align = getLoadStoreAlignment(&I).value();
+    if (E.Loop && G.isFalse(Guard)) { // unreachable copy inside an inlined inner loop
+      if (!IsStore) {
+        for (unsigned X : W)
+          Out.push_back(G.cst(X, 0));
+        E.Map[&I] = Out;
       }
-      OuterEffects.push_back(X);
+      unreached(&I);
       return true;
     }
-    if (G.isFalse(Guard)) { // unreachable copy inside an inlined inner loop
+    bool Split = Fs.size() != 1;
+    size_t At = 0;
+    for (const Field &Fd : Fs) {
+      int X = -1;
+      if (IsStore)
+        X = pack(ArrayRef<int>(V).slice(At, Fd.Lanes));
+      At += Fd.Lanes;
+      if (!E.Loop) {
+        OuterEffect Y{IsStore ? "store" : "load", &I, Guard};
+        Y.Addr = Fd.Off ? G.mk("gep", 64, {A[0], G.cst(64, Fd.Off)}) : A[0];
+        Y.Ord = Ord++;
+        Y.Bytes = Fd.Bytes;
+        Y.Object = getUnderlyingObject(Ptr, 0);
+        if (!offsetFrom(Ptr, Y.Object, E, Y.ObjectOffset))
+          Y.ObjectOffset = -1;
+        else if (Fd.Off)
+          Y.ObjectOffset = G.mk("add", 64, {Y.ObjectOffset, G.cst(64, Fd.Off)});
+        Y.Val = X = IsStore ? X : G.leaf("oload", unsigned(Fd.Bytes) * 8, int(OuterEffects.size()), true);
+        OuterEffects.push_back(Y);
+      } else if (!IsStore && Fs.size() == 1 && splitTable(I, Ptr, Fd.Bytes, Guard, Align, X)) {
+        Split = true;
+      } else {
+        X = access(I, Ptr, A[0], Fd.Off, Fd.Bytes, Guard, X, Align);
+      }
       if (!IsStore)
-        E.Map[&I] = {G.cst(W[0], 0)};
-      account(&I, IsStore ? "store" : "load");
-      return true;
+        Out.append(unpack(X, Fd.Lane));
+      else
+        Out.push_back(X);
     }
-    Effect X;
-    X.Store = IsStore;
-    X.I = &I;
-    X.Ptr = Ptr;
-    X.Inst = InstId.lookup(&I);
-    X.Block = BlockId.lookup(I.getParent());
-    X.Ord = Ord++;
-    X.Guard = Guard;
-    X.Addr = A[0];
-    X.Bytes = Bytes;
-    X.Align = getLoadStoreAlignment(&I).value();
-    AAMDNodes Tags = I.getAAMetadata();
-    X.ScopedNoAlias = Tags.Scope || Tags.NoAlias;
-    X.Nontemporal = I.hasMetadata(LLVMContext::MD_nontemporal);
-    X.InnerCopy = LI.getLoopFor(I.getParent()) != L;
-    if (!inLoop(Obj)) {
-      X.Object = Obj;
-      if (!offsetFrom(Ptr, Obj, E, X.ObjectOffset))
-        X.ObjectOffset = -1;
-      if (auto *GV = dyn_cast<GlobalValue>(Obj))
-        X.Global = global(GV);
+    if (!IsStore) {
+      if (T->isPointerTy())
+        Pointers.insert(Out[0]);
+      E.Map[&I] = Out;
     }
-    if (IsStore) {
-      X.Val = V[0];
-    } else {
-      X.Val = G.leaf("load", W[0], int(Effects.size()), false);
-      E.Map[&I] = {X.Val};
-    }
-    account(&I, IsStore ? "store" : "load", {X.Val});
-    Effects.push_back(X);
+    if (E.Loop)
+      account(&I, IsStore ? (Split ? "split_store" : "store") : Split ? "split_load" : "load", Out);
     return true;
   }
 
+  static unsigned chunk(uint64_t Left) { return Left >= 8 ? 8 : Left >= 4 ? 4 : Left >= 2 ? 2 : 1; }
+
+  // memcpy, memmove, memset. Short constant lengths become single accesses, all loads before any
+  // store, which is right for overlapping buffers too. Everything else is one bulk effect.
+  bool evalBulk(const MemIntrinsic &C, int Guard) {
+    Nodes D, S, N;
+    auto *Copy = dyn_cast<MemTransferInst>(&C);
+    if (!operand(C.getRawDest(), Body, D) || !operand(Copy ? Copy->getRawSource() : C.getArgOperand(1), Body, S) ||
+        !operand(C.getLength(), Body, N))
+      return false;
+    int Len = resize(N[0], 64);
+    uint64_t DA = C.getDestAlign().valueOrOne().value(), SA = Copy ? Copy->getSourceAlign().valueOrOne().value() : 1;
+    if (G.isFalse(Guard) || (G.isConst(Len) && G[Len].V.isZero())) {
+      unreached(&C);
+      return true;
+    }
+    if (G.isConst(Len) && G[Len].V.ule(MaxExpand)) {
+      uint64_t Size = G[Len].V.getZExtValue();
+      SmallVector<int, 8> Vals;
+      for (uint64_t At = 0; At < Size; At += chunk(Size - At)) {
+        unsigned Bytes = chunk(Size - At);
+        if (Copy)
+          Vals.push_back(access(C, Copy->getRawSource(), S[0], At, Bytes, Guard, -1, SA));
+        else
+          Vals.push_back(Bytes == 1 ? S[0] : G.mk("mul", Bytes * 8, {G.mk("zext", Bytes * 8, {S[0]}),
+                                                                     G.cst(APInt::getSplat(Bytes * 8, APInt(8, 1)))}));
+      }
+      size_t K = 0;
+      for (uint64_t At = 0; At < Size; At += chunk(Size - At))
+        access(C, C.getRawDest(), D[0], At, chunk(Size - At), Guard, Vals[K++], DA);
+      account(&C, "bulk");
+      return true;
+    }
+    Effect X = effect(C, !Copy                 ? "bulk_fill"
+                         : isa<MemMoveInst>(C) ? "bulk_copy_overlap"
+                                               : "bulk_copy_disjoint", Guard);
+    X.Store = true;
+    X.Len = Len;
+    X.Align = DA;
+    X.SourceAlign = SA;
+    locate(X, C.getRawDest(), D[0], 0, 0);
+    if (Copy) {
+      X.Two = true;
+      locate(X.Source2, Copy->getRawSource(), S[0], 0, 0);
+    } else {
+      X.Val = S[0];
+    }
+    Effects.push_back(std::move(X));
+    account(&C, "bulk");
+    return true;
+  }
+
+  // bcmp, memcmp, memchr. The C standard fixes only the sign of the result (for bcmp: zero or not),
+  // so an exact value is given only if nothing but that is looked at.
+  bool evalLibcall(const CallInst &C, LibFunc LF, int Guard) {
+    Nodes P, Q, N;
+    if (!operand(C.getArgOperand(0), Body, P) || !operand(C.getArgOperand(1), Body, Q) || !operand(C.getArgOperand(2), Body, N))
+      return false;
+    unsigned W = C.getType()->isPointerTy() ? 64 : C.getType()->getIntegerBitWidth();
+    int Len = resize(N[0], 64);
+    auto Def = [&](int R) {
+      if (C.getType()->isPointerTy())
+        Pointers.insert(R);
+      Body.Map[&C] = {R};
+      account(&C, "compare", {R});
+      return true;
+    };
+    if (G.isFalse(Guard) || (G.isConst(Len) && G[Len].V.isZero())) {
+      Body.Map[&C] = {G.cst(W, 0)};
+      unreached(&C);
+      return true;
+    }
+    bool Find = LF == LibFunc_memchr, Equality = isOnlyUsedInZeroEqualityComparison(&C);
+    if (!Find && G.isConst(Len) && G[Len].V.ule(MaxExpand) &&
+        (Equality || (LF == LibFunc_memcmp && isOnlyUsedInZeroComparison(&C)))) {
+      uint64_t Size = G[Len].V.getZExtValue();
+      SmallVector<std::pair<int, int>, 8> Pairs;
+      for (uint64_t At = 0; At < Size; At += chunk(Size - At)) {
+        int A = access(C, C.getArgOperand(0), P[0], At, chunk(Size - At), Guard, -1, 1);
+        Pairs.push_back({A, access(C, C.getArgOperand(1), Q[0], At, chunk(Size - At), Guard, -1, 1)});
+      }
+      int R = Equality ? G.tru() : G.cst(W, 0);
+      for (auto &[A, B] : reverse(Pairs)) {
+        int Same = G.mk("eq", 1, {A, B});
+        if (Equality) {
+          R = G.land(Same, R);
+          continue;
+        }
+        unsigned Bits = G[A].W;
+        int X = Bits > 8 ? G.mk("bswap", Bits, {A}) : A, Y = Bits > 8 ? G.mk("bswap", Bits, {B}) : B;
+        R = G.ite(Same, R, G.ite(G.mk("ult", 1, {X, Y}), G.cst(APInt::getAllOnes(W)), G.cst(W, 1)));
+      }
+      return Def(Equality ? G.mk("zext", W, {G.lnot(R)}) : R);
+    }
+    Effect X = effect(C, Find ? "mem_find" : "mem_compare", Guard);
+    X.Signed = LF == LibFunc_memcmp;
+    X.Len = Len;
+    locate(X, C.getArgOperand(0), P[0], 0, 0);
+    if (Find) {
+      X.Val = G.mk("trunc", 8, {Q[0]});
+    } else {
+      X.Two = true;
+      locate(X.Source2, C.getArgOperand(1), Q[0], 0, 0);
+    }
+    int R = X.Result = G.leaf("mem_result", W, int(Effects.size()), false);
+    Effects.push_back(std::move(X));
+    return Def(R);
+  }
+
   bool evalCall(const CallInst &C, Env &E, int Guard) {
-    Reason R = classifyCall(C);
+    Reason R = classifyCall(C, TLI);
     if (R.Code)
       return fail(E, R.Code, R.Detail, &C);
     Intrinsic::ID ID = C.getIntrinsicID();
+    if (auto *M = dyn_cast<MemIntrinsic>(&C))
+      return E.Loop && evalBulk(*M, Guard);
+    if (ID == Intrinsic::not_intrinsic) {
+      std::optional<LibFunc> LF = memoryLibcall(C, TLI);
+      return E.Loop && LF && evalLibcall(C, *LF, Guard);
+    }
     SmallVector<Nodes, 3> A;
-    auto Args = [&](unsigned N) {
+    auto Lanes = [&](unsigned N) { // the first N arguments, each with the same number of lanes
       for (unsigned I = 0; I < N; ++I) {
         A.emplace_back();
-        if (!operand(C.getArgOperand(I), E, A.back()) || A.back().size() != 1)
+        if (!operand(C.getArgOperand(I), E, A.back()) || A.back().size() != A[0].size())
           return false;
       }
       return true;
     };
+    auto Args = [&](unsigned N) { return Lanes(N) && A[0].size() == 1; };
     auto Def = [&](Nodes N) {
       account(&C, "term", N);
       E.Map[&C] = std::move(N);
       return true;
     };
     auto Simple = [&](const char *Op, unsigned N) {
-      if (!Args(N))
+      if (!Lanes(N))
         return false;
-      SmallVector<int, 3> X;
-      for (auto &Y : A)
-        X.push_back(Y[0]);
-      return Def({G.mk(Op, G[X[0]].W, X)});
+      Nodes Out;
+      for (size_t J = 0; J < A[0].size(); ++J) {
+        SmallVector<int, 3> X;
+        for (auto &Y : A)
+          X.push_back(Y[J]);
+        Out.push_back(G.mk(Op, G[X[0]].W, X));
+      }
+      return Def(Out);
     };
     auto Overflow = [&](const char *Op, const char *Ov) {
-      if (!Args(2))
+      if (!Lanes(2))
         return false;
-      return Def({G.mk(Op, G[A[0][0]].W, {A[0][0], A[1][0]}), G.mk(Ov, 1, {A[0][0], A[1][0]})});
+      Nodes Out, Flags;
+      for (size_t J = 0; J < A[0].size(); ++J) {
+        Out.push_back(G.mk(Op, G[A[0][J]].W, {A[0][J], A[1][J]}));
+        Flags.push_back(G.mk(Ov, 1, {A[0][J], A[1][J]}));
+      }
+      Out.append(Flags);
+      return Def(Out);
+    };
+    auto Target = [&](Nodes N) {
+      Barrier.insert(N.begin(), N.end());
+      return Def(N);
     };
     switch (ID) {
     case Intrinsic::assume:
       if (!Args(1))
         return false;
-      if (E.Loop)
+      if (E.Loop) {
         Assumes.push_back({A[0][0], Guard});
+        Uses.push_back({A[0][0], Guard});
+      }
       for (unsigned I = 0; E.Loop && I < C.getNumOperandBundles(); ++I) {
         OperandBundleUse U = C.getOperandBundleAt(I);
         Nodes P;
@@ -1171,6 +1690,10 @@ public:
     case Intrinsic::donothing:
       account(&C, "debug");
       return true;
+    case Intrinsic::prefetch:
+    case Intrinsic::var_annotation:
+      account(&C, "hint");
+      return true;
     case Intrinsic::umin: return Simple("umin", 2);
     case Intrinsic::umax: return Simple("umax", 2);
     case Intrinsic::smin: return Simple("smin", 2);
@@ -1187,7 +1710,31 @@ public:
     case Intrinsic::usub_sat: return Simple("usub_sat", 2);
     case Intrinsic::sadd_sat: return Simple("sadd_sat", 2);
     case Intrinsic::ssub_sat: return Simple("ssub_sat", 2);
+    case Intrinsic::ushl_sat: return Simple("ushl_sat", 2);
+    case Intrinsic::sshl_sat: return Simple("sshl_sat", 2);
     case Intrinsic::expect: return Simple("freeze", 1);
+    case Intrinsic::expect_with_probability:
+    case Intrinsic::annotation:
+    case Intrinsic::ptr_annotation:
+    case Intrinsic::launder_invariant_group:
+    case Intrinsic::strip_invariant_group:
+      return Lanes(1) && Def(A[0]); // the first argument, unchanged
+    case Intrinsic::x86_sse2_pmovmskb_128:
+    case Intrinsic::x86_avx2_pmovmskb: {
+      if (!Lanes(1))
+        return false;
+      Nodes Bits;
+      for (int X : A[0])
+        Bits.push_back(G.mk("trunc", 1, {G.mk("lshr", 8, {X, G.cst(8, 7)})}));
+      return Target({resize(pack(Bits), C.getType()->getIntegerBitWidth())});
+    }
+    case Intrinsic::x86_sse42_crc32_32_8:
+    case Intrinsic::x86_sse42_crc32_32_16:
+    case Intrinsic::x86_sse42_crc32_32_32:
+    case Intrinsic::x86_sse42_crc32_64_64:
+      if (!Args(2)) // the 64-bit form ignores the top half of the state and clears it in the result
+        return false;
+      return Target({resize(G.mk("crc32c", 32, {resize(A[0][0], 32), A[1][0]}), C.getType()->getIntegerBitWidth())});
     case Intrinsic::uadd_with_overflow: return Overflow("add", "uadd_ov");
     case Intrinsic::usub_with_overflow: return Overflow("sub", "usub_ov");
     case Intrinsic::umul_with_overflow: return Overflow("mul", "umul_ov");
@@ -1196,19 +1743,23 @@ public:
     case Intrinsic::smul_with_overflow: return Overflow("mul", "smul_ov");
     case Intrinsic::ucmp:
     case Intrinsic::scmp: {
-      if (!Args(2))
+      if (!Lanes(2))
         return false;
-      unsigned W = C.getType()->getIntegerBitWidth();
+      unsigned W = C.getType()->getScalarSizeInBits();
       bool S = ID == Intrinsic::scmp;
-      int Lt = G.mk(S ? "slt" : "ult", 1, {A[0][0], A[1][0]}), Gt = G.mk(S ? "sgt" : "ugt", 1, {A[0][0], A[1][0]});
-      return Def({G.ite(Lt, G.cst(APInt::getAllOnes(W)), G.ite(Gt, G.cst(W, 1), G.cst(W, 0)))});
+      Nodes Out;
+      for (size_t J = 0; J < A[0].size(); ++J) {
+        int Lt = G.mk(S ? "slt" : "ult", 1, {A[0][J], A[1][J]}), Gt = G.mk(S ? "sgt" : "ugt", 1, {A[0][J], A[1][J]});
+        Out.push_back(G.ite(Lt, G.cst(APInt::getAllOnes(W)), G.ite(Gt, G.cst(W, 1), G.cst(W, 0))));
+      }
+      return Def(Out);
     }
     case Intrinsic::x86_addcarry_32:
     case Intrinsic::x86_addcarry_64:
     case Intrinsic::x86_subborrow_32:
     case Intrinsic::x86_subborrow_64: {
       // {i8 carry-out, iN result} = (i8 carry-in, iN a, iN b); any nonzero carry-in counts as one.
-      if (!Args(3))
+      if (!Lanes(3))
         return false;
       bool Sub = ID == Intrinsic::x86_subborrow_32 || ID == Intrinsic::x86_subborrow_64;
       unsigned W = G[A[1][0]].W;
@@ -1217,7 +1768,7 @@ public:
       int X = G.mk("zext", W + 1, {A[1][0]}), Y = G.mk("zext", W + 1, {A[2][0]});
       int Wide = G.mk(Op, W + 1, {G.mk(Op, W + 1, {X, Y}), G.mk("zext", W + 1, {Cin})});
       int Top = G.mk("trunc", 1, {G.mk("lshr", W + 1, {Wide, G.cst(W + 1, W)})});
-      return Def({G.mk("zext", 8, {Top}), G.mk("trunc", W, {Wide})});
+      return Target({G.mk("zext", 8, {Top}), G.mk("trunc", W, {Wide})});
     }
     default:
       return fail(E, "unsupported_call", C.getCalledFunction()->getName(), &C);
@@ -1229,15 +1780,16 @@ public:
     First = 0;
     for (unsigned I : Idx) {
       auto *ST = dyn_cast<StructType>(T);
-      if (!ST)
+      auto *AT = dyn_cast<ArrayType>(T);
+      if (!ST && !AT)
         return false;
       for (unsigned J = 0; J < I; ++J) {
         SmallVector<unsigned, 2> W;
-        if (!widths(ST->getElementType(J), W))
+        if (!widths(ST ? ST->getElementType(J) : AT->getElementType(), W))
           return false;
         First += W.size();
       }
-      T = ST->getElementType(I);
+      T = ST ? ST->getElementType(I) : AT->getElementType();
     }
     SmallVector<unsigned, 2> W;
     if (!widths(T, W))
@@ -1249,7 +1801,7 @@ public:
   bool evalInst(const Instruction &I, Env &E, int Guard) {
     if (G.full())
       return fail(E, "too_large", "term graph", &I);
-    if (Reason R = classify(I); R.Code)
+    if (Reason R = classify(I, TLI); R.Code)
       return fail(E, R.Code, R.Detail, &I);
     if (isa<LoadInst>(I) || isa<StoreInst>(I))
       return evalMemory(I, E, Guard);
@@ -1261,10 +1813,23 @@ public:
       return fail(E, typeReason(I.getType()), I.getOpcodeName(), &I);
     auto Def = [&](Nodes N, const char *R = "term") {
       account(&I, R, N);
+      if (I.getType()->isPointerTy())
+        Pointers.insert(N[0]);
       E.Map[&I] = std::move(N);
       return true;
     };
     SmallVector<Nodes, 3> A;
+    // Applies one operator to every lane; the operands have as many lanes as the result or W says.
+    auto EachLane = [&](const char *Op, bool Test, unsigned Flags) {
+      Nodes N;
+      for (size_t J = 0; J < W.size(); ++J) {
+        SmallVector<int, 2> X;
+        for (auto &Y : A)
+          X.push_back(Y[J]);
+        N.push_back(G.mk(Op, Test ? 1 : W[J], X, Flags));
+      }
+      return Def(N);
+    };
     if (!isa<GetElementPtrInst>(I))
       for (const Value *O : I.operands()) {
         A.emplace_back();
@@ -1296,7 +1861,10 @@ public:
       case Instruction::Xor: Op = "xor"; break;
       default: return fail(E, "unsupported_op", I.getOpcodeName(), &I);
       }
-      return Def({G.mk(Op, W[0], {A[0][0], A[1][0]}, Fl)});
+      if (E.Loop && B->isIntDivRem())
+        for (int X : A[1])
+          Uses.push_back({X, Guard});
+      return EachLane(Op, false, Fl);
     }
     switch (I.getOpcode()) {
     case Instruction::ICmp: {
@@ -1315,24 +1883,47 @@ public:
       case CmpInst::ICMP_SGE: Op = "sge"; break;
       default: return fail(E, "unsupported_op", "icmp predicate", &I);
       }
-      return Def({G.mk(Op, 1, {A[0][0], A[1][0]}, C.hasSameSign() ? SameSign : 0u)});
+      return EachLane(Op, true, C.hasSameSign() ? SameSign : 0u);
     }
     case Instruction::ZExt:
-      return Def({G.mk("zext", W[0], {A[0][0]}, I.hasNonNeg() ? NNeg : 0u)});
+      return EachLane("zext", false, I.hasNonNeg() ? NNeg : 0u);
     case Instruction::SExt:
-      return Def({G.mk("sext", W[0], {A[0][0]})});
+      return EachLane("sext", false, 0);
     case Instruction::Trunc: {
       auto &T = cast<TruncInst>(I);
-      return Def({G.mk("trunc", W[0], {A[0][0]}, (T.hasNoUnsignedWrap() ? NUW : 0u) | (T.hasNoSignedWrap() ? NSW : 0u))});
+      return EachLane("trunc", false, (T.hasNoUnsignedWrap() ? NUW : 0u) | (T.hasNoSignedWrap() ? NSW : 0u));
     }
     case Instruction::PtrToInt:
     case Instruction::PtrToAddr:
     case Instruction::IntToPtr:
       return Def({resize(A[0][0], W[0])});
-    case Instruction::BitCast:
-      if (A[0].size() != 1 || G[A[0][0]].W != W[0])
+    case Instruction::BitCast: { // lane 0 is the low end, x86 is little-endian
+      int Whole = pack(A[0]);
+      if (G[Whole].W != W[0] * W.size())
         return fail(E, "unsupported_op", "bitcast", &I);
-      return Def({A[0][0]});
+      return Def(unpack(Whole, W[0]));
+    }
+    case Instruction::ExtractElement: {
+      uint64_t K = cast<ConstantInt>(I.getOperand(1))->getLimitedValue();
+      return Def({K < A[0].size() ? A[0][K] : G.leaf("undef", W[0], -1, true)});
+    }
+    case Instruction::InsertElement: {
+      uint64_t K = cast<ConstantInt>(I.getOperand(2))->getLimitedValue();
+      Nodes N = A[0];
+      if (K >= N.size())
+        N.assign(N.size(), G.leaf("undef", W[0], -1, true));
+      else
+        N[K] = A[1][0];
+      return Def(N);
+    }
+    case Instruction::ShuffleVector: {
+      Nodes N;
+      for (int K : cast<ShuffleVectorInst>(I).getShuffleMask())
+        N.push_back(K < 0                       ? G.leaf("undef", W[0], -1, true)
+                    : size_t(K) < A[0].size() ? A[0][size_t(K)]
+                                              : A[1][size_t(K) - A[0].size()]);
+      return Def(N);
+    }
     case Instruction::Freeze: {
       Nodes N;
       for (int X : A[0])
@@ -1342,7 +1933,7 @@ public:
     case Instruction::Select: {
       Nodes N;
       for (unsigned J = 0; J < W.size(); ++J)
-        N.push_back(G.ite(A[0][0], A[1][J], A[2][J]));
+        N.push_back(G.ite(A[0][A[0].size() == 1 ? 0 : J], A[1][J], A[2][J]));
       return Def(N);
     }
     case Instruction::GetElementPtr: {
@@ -1403,12 +1994,16 @@ public:
       Nodes C;
       if (!operand(Br->getCondition(), E, C))
         return false;
+      if (E.Loop)
+        Uses.push_back({C[0], Guard});
       Out[Br->getSuccessor(0)].push_back(G.land(Guard, C[0]));
       Out[Br->getSuccessor(1)].push_back(G.land(Guard, G.lnot(C[0])));
     } else if (auto *S = dyn_cast<SwitchInst>(T)) {
       Nodes C;
       if (!operand(S->getCondition(), E, C))
         return false;
+      if (E.Loop)
+        Uses.push_back({C[0], Guard});
       int None = Guard;
       for (auto &Case : S->cases()) {
         int Eq = G.mk("eq", 1, {C[0], G.cst(Case.getCaseValue()->getValue())});
@@ -1423,10 +2018,10 @@ public:
     for (auto &[To, Conds] : Out) {
       int C = G.lor(Conds);
       Edges[{B, To}] = C;
-      if (E.Loop && !L->contains(To)) {
+      if (E.Loop && leaves(To)) {
         Leaves = true;
         if (!G.isFalse(C))
-          Exits.push_back({B, To, C, Ord++});
+          Exits.push_back({B, To, C, Ord++, {}});
       }
     }
     account(T, Leaves ? "exit" : "branch");
@@ -1491,6 +2086,8 @@ public:
     }
     for (auto &[P, V] : New) {
       account(P, R, V);
+      if (P->getType()->isPointerTy())
+        Pointers.insert(V[0]);
       Body.Map[P] = V;
     }
     return true;
@@ -1502,7 +2099,7 @@ public:
       if (In != X) {
         while (In->getParentLoop() != X)
           In = In->getParentLoop();
-        if (In->getHeader() == B && !inlineInner(In))
+        if (In->getHeader() == B && !innerLoop(In))
           return false;
         continue;
       }
@@ -1515,6 +2112,164 @@ public:
       if (!evalBlock(B, Guard))
         return false;
     }
+    return true;
+  }
+
+  // Everything evaluating a block can change, so that an attempt can be taken back.
+  struct Checkpoint {
+    size_t Graph, Effects, Exits, Assumes, Uses, Calls, Inlined, LiveIns, Unaccounted;
+    int Ord, CallLeaves;
+    DenseMap<const Value *, Nodes> Map;
+    DenseMap<Edge, int> EdgeCond;
+    std::vector<const char *> Role;
+    std::vector<Nodes> RoleNodes;
+  };
+  Checkpoint save() {
+    return {G.N.size(),     Effects.size(), Exits.size(), Assumes.size(), Uses.size(), Calls.size(), Inlined.size(),
+            LiveIns.size(), Unaccounted.size(), Ord, CallLeaves, Body.Map, EdgeCond, Role, RoleNodes};
+  }
+  void restore(Checkpoint &&C) {
+    int Mark = int(C.Graph);
+    G.rollback(C.Graph);
+    Effects.resize(C.Effects);
+    Exits.erase(Exits.begin() + long(C.Exits), Exits.end());
+    Assumes.resize(C.Assumes);
+    Uses.resize(C.Uses);
+    Calls.erase(Calls.begin() + long(C.Calls), Calls.end());
+    Inlined.resize(C.Inlined);
+    LiveIns.erase(LiveIns.begin() + long(C.LiveIns), LiveIns.end());
+    Unaccounted.resize(C.Unaccounted);
+    Ord = C.Ord;
+    CallLeaves = C.CallLeaves;
+    Body.Map = std::move(C.Map);
+    EdgeCond = std::move(C.EdgeCond);
+    Role = std::move(C.Role);
+    RoleNodes = std::move(C.RoleNodes);
+    // Node numbers from Mark on will be given out again.
+    auto Stale = [&](int N) { return N >= Mark; };
+    auto Purge = [&](auto &Set) {
+      SmallVector<int, 32> Drop;
+      for (int N : Set)
+        if (Stale(N))
+          Drop.push_back(N);
+      for (int N : Drop)
+        Set.erase(N);
+    };
+    Purge(Pointers);
+    Purge(Barrier);
+    SmallVector<int, 32> Drop;
+    for (auto &[N, X] : PackOf)
+      if (Stale(N) || any_of(X.second, Stale))
+        Drop.push_back(N);
+    for (int N : Drop)
+      PackOf.erase(N);
+    Drop.clear();
+    for (auto &[N, X] : PartOf)
+      if (Stale(N) || Stale(X.Whole))
+        Drop.push_back(N);
+    for (int N : Drop)
+      PartOf.erase(N);
+  }
+
+  // A loop inside the region: run it if it is short and its trip count is fixed, else refer to its
+  // own contract.
+  bool innerLoop(Loop *Y) {
+    bool Small = true;
+    for (Loop *S : Y->getLoopsInPreorder()) {
+      unsigned T = SE->getSmallConstantTripCount(S);
+      Small &= T && T <= MaxInnerTrip;
+    }
+    if (Small) {
+      Checkpoint C = save();
+      if (inlineInner(Y))
+        return true;
+      restore(std::move(C));
+    }
+    return callChild(Y);
+  }
+
+  // One execution of an inner loop stands for whatever its contract says. Its results are fresh
+  // unknowns, one exit is taken, and memory it may write is unknown afterwards. That is all the
+  // parent claims; the child's own claims are checked on the child.
+  bool callChild(Loop *Y) {
+    const BasicBlock *H = Y->getHeader();
+    auto It = Children.find(Y);
+    if (It == Children.end() || !It->second.Complete) {
+      reject("incomplete_child_loop", It == Children.end() ? "" : Twine(It->second.Id), &H->front());
+      return false;
+    }
+    const ChildInfo &Info = It->second;
+    SmallVector<std::pair<const BasicBlock *, int>, 4> In;
+    int Guard;
+    if (!incoming(H, L, Y, In, Guard))
+      return false;
+    LoopCall Call;
+    Call.Child = &Info;
+    for (const LiveIn &X : Info.Ins) {
+      Nodes N;
+      if (X.PhiEntry ? !mergePhi(*cast<PHINode>(X.V), In, Body, N) : !operand(X.V, Body, N))
+        return false;
+      Call.Args.push_back(N[X.Comp]);
+    }
+    bool Dead = G.isFalse(Guard);
+    if (!Dead) {
+      Effect E = effect(H->front(), "loop_call", Guard);
+      E.InnerCopy = true;
+      E.Kind = "child";
+      E.Call = int(Calls.size());
+      for (const ChildInfo::Access &A : Info.Memory) {
+        const Value *Obj = getUnderlyingObject(A.Ptr, 0);
+        if (varies(Obj)) {
+          SmallVector<const Value *, 4> All;
+          getUnderlyingObjects(Obj, All, nullptr, 0);
+          Obj = All.size() == 1 && !varies(All[0]) ? All[0] : nullptr;
+        }
+        if (A.Reads && !is_contained(Call.Reads, Obj))
+          Call.Reads.push_back(Obj);
+        if (A.Writes && !is_contained(Call.Writes, Obj))
+          Call.Writes.push_back(Obj);
+      }
+      E.Store = !Call.Writes.empty();
+      Effects.push_back(std::move(E));
+    }
+    // Exactly one exit is taken: the first whose selector is set, else the last one.
+    SmallVector<Loop::Edge, 4> Leaving;
+    Y->getExitEdges(Leaving);
+    for (auto &Ed : Leaving)
+      EdgeCond[{Ed.first, Ed.second}] = G.fls();
+    int Rest = Guard;
+    for (size_t K = 0; K < Info.Exits.size(); ++K) {
+      int Taken = Rest;
+      if (K + 1 < Info.Exits.size() && !Dead) {
+        int Sel = G.leaf("call_exit", 1, CallLeaves++, false);
+        Call.Selectors.push_back(Sel);
+        Taken = G.land(Rest, Sel);
+        Rest = G.land(Rest, G.lnot(Sel));
+      }
+      Call.Conds.push_back(Taken);
+      EdgeCond[Info.Exits[K]] = Taken;
+      if (!L->contains(Info.Exits[K].second) && !Dead)
+        Exits.push_back({Info.Exits[K].first, Info.Exits[K].second, Taken, Ord++, {}});
+    }
+    for (auto &[I, Theirs] : Info.Outs) {
+      Nodes N;
+      for (int X : Theirs) {
+        SmallVector<unsigned, 2> W;
+        widths(I->getType(), W);
+        unsigned Bits = W[N.size()];
+        N.push_back(Dead ? G.cst(Bits, 0) : G.leaf("call_out", Bits, CallLeaves++, false));
+        if (!Dead)
+          Call.Outs.push_back({N.back(), X});
+      }
+      if (I->getType()->isPointerTy())
+        Pointers.insert(N[0]);
+      Body.Map[I] = N;
+    }
+    for (const BasicBlock *B : Y->blocks())
+      for (const Instruction &I : *B)
+        account(&I, "child");
+    if (!Dead)
+      Calls.push_back(std::move(Call));
     return true;
   }
 
@@ -1624,7 +2379,7 @@ public:
     case scUnknown: {
       const Value *V = cast<SCEVUnknown>(S)->getValue();
       Nodes N;
-      if (inLoop(V))
+      if (varies(V))
         return -1;
       if (auto *C = dyn_cast<Constant>(V)) {
         Env Quiet{false};
@@ -1640,46 +2395,70 @@ public:
     }
   }
 
-  // sum of coefficient * invariant atom + constant + Step * iteration, 64-bit modular
+  // sum of coefficient * atom + constant + Step * iteration, modulo 2^W
   struct Linear {
+    unsigned W;
     std::map<int, APInt> C;
-    APInt K = APInt(64, 0), Step = APInt(64, 0);
+    APInt K, Step;
+    explicit Linear(unsigned W = 64) : W(W), K(W, 0), Step(W, 0) {}
     void add(const Linear &O, const APInt &M) {
       K += O.K * M;
       Step += O.Step * M;
       for (auto &[A, V] : O.C) {
-        auto It = C.try_emplace(A, APInt(64, 0)).first;
+        auto It = C.try_emplace(A, APInt(W, 0)).first;
         It->second += V * M;
         if (It->second.isZero())
           C.erase(It);
       }
     }
-    bool operator==(const Linear &O) const { return C == O.C && K == O.K && Step == O.Step; }
+    bool operator==(const Linear &O) const { return W == O.W && C == O.C && K == O.K && Step == O.Step; }
     Linear negated() const {
-      Linear R;
-      R.add(*this, APInt::getAllOnes(64));
+      Linear R(W);
+      R.add(*this, APInt::getAllOnes(W));
       return R;
     }
   };
 
+  // Do the flags on N hold whenever `Now` does? Only then may a sum be widened term by term.
+  int Now = -1;
+  bool flagsHold(int N) {
+    SmallVector<int, 8> Have;
+    for (auto &[X, When] : Facts) {
+      if (X != N)
+        continue;
+      if (G.isTrue(When) || When == Now)
+        return true;
+      if (Now < 0)
+        continue;
+      if (Have.empty())
+        Have = conjuncts({Now});
+      if (all_of(conjuncts({When}), [&](int C) { return is_contained(Have, C); }))
+        return true;
+    }
+    return false;
+  }
+
   // Self: a phi that may appear as an atom of its own. Expand: replace live-ins by definitions.
-  bool linear(int N, Linear &Out, int Self, bool Expand, unsigned Depth = 0) {
-    const Node &X = G[N];
-    if (X.W != 64 || Depth > 64)
+  // Any: values that change during the loop may be atoms too.
+  bool linear(int N, Linear &Out, int Self, bool Expand, bool Any = false, unsigned Depth = 0) {
+    const Node X = G[N]; // a copy, terms are added below
+    Out = Linear(X.W);
+    if (X.W > 64 || X.W < 8 || Depth > 64)
       return false;
     StringRef Op = X.Op;
-    APInt One(64, 1);
+    APInt One(X.W, 1);
+    auto Sub = [&](int M, Linear &R) { return linear(M, R, Self, Expand, Any, Depth + 1); };
     if (Op == "const") {
       Out.K = X.V;
       return true;
     }
-    if (Op == "iter") {
+    if (Op == "iter" || (Op == "trunc" && StringRef(G[X.A[0]].Op) == "iter")) {
       Out.Step = One;
       return true;
     }
-    if (Op == "add" || Op == "gep" || Op == "sub") {
+    if (Op == "add" || Op == "gep" || Op == "sub" || (Op == "or" && (X.Flags & Disjoint))) {
       Linear A, B;
-      if (!linear(X.A[0], A, Self, Expand, Depth + 1) || !linear(G[N].A[1], B, Self, Expand, Depth + 1))
+      if (!Sub(X.A[0], A) || !Sub(X.A[1], B))
         return false;
       Out.add(A, One);
       Out.add(B, Op == "sub" ? -One : One);
@@ -1687,37 +2466,147 @@ public:
     }
     if ((Op == "mul" || Op == "shl") && G.isConst(X.A[1])) {
       APInt M = G[X.A[1]].V;
-      if (Op == "shl" && M.uge(64))
+      if (Op == "shl" && M.uge(X.W))
         return false;
       Linear A;
-      if (!linear(X.A[0], A, Self, Expand, Depth + 1))
+      if (!Sub(X.A[0], A))
         return false;
       Out.add(A, Op == "shl" ? One.shl(M) : M);
       return true;
     }
-    if (Op == "phi" && N != Self) {
-      const Phi &P = Phis[size_t(X.Aux)];
-      if (P.Step < 0 || !G.isConst(P.Step) || G[P.Step].W != 64)
-        return false;
+    if (Op == "trunc" && G[X.A[0]].W <= 64) { // truncation distributes over sums
       Linear A;
-      if (!linear(P.Start, A, Self, Expand, Depth + 1))
+      if (Sub(X.A[0], A)) {
+        Out.K = A.K.trunc(X.W);
+        Out.Step = A.Step.trunc(X.W);
+        for (auto &[Atom, C] : A.C) {
+          Linear T(X.W);
+          T.C.insert_or_assign(G.mk("trunc", X.W, {Atom}), One);
+          Out.add(T, C.trunc(X.W));
+        }
+        return true;
+      }
+    }
+    if ((Op == "zext" || Op == "sext") && X.W == 64) { // widening does only where nothing wraps
+      const Node Y = G[X.A[0]];
+      unsigned Need = Op == "zext" ? NUW : NSW;
+      auto Wide = [&](int M) { return G.mk(X.Op, 64, {M}); };
+      auto Ext = [&](const APInt &V) { return Op == "zext" ? V.zext(64) : V.sext(64); };
+      if ((StringRef(Y.Op) == "add" && (Y.Flags & Need) && flagsHold(X.A[0])) ||
+          (StringRef(Y.Op) == "or" && Op == "zext" && (Y.Flags & Disjoint) && flagsHold(X.A[0]))) {
+        Linear A, B;
+        if (!Sub(Wide(Y.A[0]), A) || !Sub(Wide(Y.A[1]), B))
+          return false;
+        Out.add(A, One);
+        Out.add(B, One);
+        return true;
+      }
+      if (StringRef(Y.Op) == "mul" && G.isConst(Y.A[1]) && (Y.Flags & Need) && flagsHold(X.A[0])) {
+        Linear A;
+        if (!Sub(Wide(Y.A[0]), A))
+          return false;
+        Out.add(A, Ext(G[Y.A[1]].V));
+        return true;
+      }
+      if (StringRef(Y.Op) == "phi" && X.A[0] != Self && !CountedExits.empty()) {
+        const Phi P = Phis[size_t(Y.Aux)];
+        Linear A;
+        if (P.Step >= 0 && G.isConst(P.Step) && (Op == "zext" ? P.NUW : P.NSW) && Sub(Wide(P.Start), A)) {
+          Out.add(A, One);
+          Out.Step += Ext(G[P.Step].V);
+          return true;
+        }
+      }
+    }
+    if (Op == "phi" && N != Self) {
+      const Phi P = Phis[size_t(X.Aux)];
+      Linear A;
+      if (P.Step >= 0 && G.isConst(P.Step) && Sub(P.Start, A)) {
+        Out.add(A, One);
+        Out.Step += G[P.Step].V;
+        return true;
+      }
+      if (!Any)
         return false;
-      Out.add(A, One);
-      Out.Step += G[P.Step].V;
-      return true;
     }
     if (Op == "livein" && Expand) {
       int D = definition(X.Aux);
       if (D >= 0) {
         D = assuming(D, EntryConds);
         if (D != N)
-          return linear(D, Out, Self, Expand, Depth + 1);
+          return Sub(D, Out);
       }
     }
-    if (N != Self && !X.Inv)
+    if (N != Self && !X.Inv && !Any)
       return false;
     Out.C.insert_or_assign(N, One);
     return true;
+  }
+
+  // The range the compiler was told a value lies in.
+  static std::optional<ConstantRange> rangeOf(const Value *V) {
+    if (auto *A = dyn_cast<Argument>(V)) {
+      if (Attribute At = A->getAttribute(Attribute::Range); At.isValid())
+        return At.getRange();
+    } else if (auto *I = dyn_cast<LoadInst>(V)) {
+      if (MDNode *M = I->getMetadata(LLVMContext::MD_range))
+        return getConstantRangeFromMetadata(*M);
+    }
+    return std::nullopt;
+  }
+
+  // Largest unsigned value of a term, read off its shape. The checker can derive every step again.
+  APInt top(int N, unsigned Depth = 0) {
+    const Node X = G[N];
+    APInt All = APInt::getMaxValue(X.W);
+    if (Depth > 12)
+      return All;
+    StringRef Op = X.Op;
+    auto T = [&](unsigned I) { return top(X.A[I], Depth + 1); };
+    if (Op == "const")
+      return X.V;
+    if (Op == "zext")
+      return T(0).zext(X.W);
+    if (Op == "freeze")
+      return T(0);
+    if (Op == "trunc")
+      return T(0).getActiveBits() <= X.W ? T(0).trunc(X.W) : All;
+    if (Op == "ite")
+      return APIntOps::umax(T(1), T(2));
+    if (Op == "umin" || (Op == "and" && X.W > 1))
+      return APIntOps::umin(T(0), T(1));
+    if (Op == "umax")
+      return APIntOps::umax(T(0), T(1));
+    if (Op == "or" || Op == "xor")
+      return APInt::getLowBitsSet(X.W, std::max(T(0).getActiveBits(), T(1).getActiveBits()));
+    if (Op == "ctpop" || Op == "ctlz" || Op == "cttz")
+      return X.W > 8 ? APInt(X.W, X.W) : All;
+    if (Op == "add") {
+      bool Over;
+      APInt R = T(0).uadd_ov(T(1), Over);
+      return Over ? All : R;
+    }
+    if (X.A.size() == 2 && G.isConst(X.A[1])) {
+      APInt C = G[X.A[1]].V;
+      bool Over;
+      if (Op == "lshr" && C.ult(X.W))
+        return T(0).lshr(C);
+      if (Op == "urem" && !C.isZero())
+        return APIntOps::umin(T(0), C - 1);
+      if (Op == "udiv" && !C.isZero())
+        return T(0).udiv(C);
+      if ((Op == "mul" || Op == "shl") && (Op == "mul" || C.ult(X.W))) {
+        APInt R = T(0).umul_ov(Op == "mul" ? C : APInt(X.W, 1).shl(C), Over);
+        return Over ? All : R;
+      }
+    }
+    if (Op == "livein") {
+      if (auto R = rangeOf(LiveIns[size_t(X.Aux)].V); R && R->getBitWidth() == X.W)
+        return R->getUnsignedMax();
+      if (int D = definition(X.Aux); D >= 0 && D != N)
+        return top(D, Depth + 1);
+    }
+    return All;
   }
 
   int definition(int LiveInId) {
@@ -1805,9 +2694,13 @@ public:
         continue;
       int A = scevNode(AR->getStart()), B = scevNode(AR->getStepRecurrence(*SE));
       if (A >= 0 && B >= 0) {
-        P.Start = A;
+        // SCEV may know the start under another name, e.g. through a phi outside. What the phi holds on
+        // entry is the start by definition.
+        P.Start = P.Init;
         P.Step = B;
         P.Source = "scev";
+        P.NUW = AR->hasNoUnsignedWrap();
+        P.NSW = AR->hasNoSignedWrap();
       }
     }
     // SCEV cannot see through induction variables that saturate on the last iteration (common at
@@ -1815,7 +2708,7 @@ public:
     for (bool Changed = true; Changed;) {
       Changed = false;
       for (Phi &P : Phis) {
-        if (P.Step >= 0 || G[P.Node].W != 64)
+        if (P.Step >= 0 || G[P.Node].W > 64 || G[P.Node].W < 8)
           continue;
         int Next = P.Next;
         Linear N, I;
@@ -1835,7 +2728,7 @@ public:
           if (linear(Next, NX, -1, true) && linear(P.Init, I, -1, true)) {
             Linear Want = NX;
             Want.K -= NX.Step;
-            Want.Step = APInt(64, 0);
+            Want.Step = APInt(NX.W, 0);
             if (Want == I) {
               P.Start = P.Init;
               P.Step = G.cst(NX.Step);
@@ -1890,9 +2783,9 @@ public:
     int P = G[X].A[0], Q = G[X].A[1];
     if (!linear(P, A, -1, true) || !linear(Q, B, -1, true))
       return false;
-    Out = Linear();
-    Out.add(A, APInt(64, 1));
-    Out.add(B, APInt::getAllOnes(64));
+    Out = Linear(A.W);
+    Out.add(A, APInt(A.W, 1));
+    Out.add(B, APInt::getAllOnes(A.W));
     return true;
   }
 
@@ -1900,14 +2793,20 @@ public:
   // live-outs keep the leaf: the source leaves those open, and the consumer sees that it does.
   void undefinedUses() {
     SmallVector<int, 64> Work{Backedge};
-    for (const Effect &E : Effects)
-      Work.append({E.Guard, E.Addr, E.Val, E.Base, E.Start, E.Stride});
+    auto Address = [&](const Stream &S) { Work.append({S.Addr, S.Base, S.Start, S.Stride, S.Index, S.Bound}); };
+    for (const Effect &E : Effects) {
+      Address(E);
+      Address(E.Source2);
+      Work.append({E.Guard, E.Val, E.Len});
+    }
+    for (const LoopCall &C : Calls)
+      Work.append(C.Args.begin(), C.Args.end());
     for (const ExitEdge &X : Exits)
       Work.push_back(X.Cond);
     for (const Phi &P : Phis)
       Work.append({P.Next, P.Start, P.Step});
     for (const Counted &C : CountedExits)
-      Work.push_back(C.Count);
+      Work.append({C.Count, C.Requires});
     DenseSet<int> Seen;
     while (!Work.empty()) {
       int X = Work.pop_back_val();
@@ -1922,27 +2821,63 @@ public:
   int linearNode(const Linear &X) {
     int R = -1;
     for (auto &[A, C] : X.C) {
-      int T = C.isOne() ? A : G.mk("mul", 64, {A, G.cst(C)});
-      R = R < 0 ? T : G.mk("add", 64, {R, T});
+      int T = C.isOne() ? A : G.mk("mul", X.W, {A, G.cst(C)});
+      R = R < 0 ? T : G.mk("add", X.W, {R, T});
     }
     int K = G.cst(X.K);
-    return R < 0 ? K : X.K.isZero() ? R : G.mk("add", 64, {R, K});
+    return R < 0 ? K : X.K.isZero() ? R : G.mk("add", X.W, {R, K});
   }
 
-  void footprint(Effect &E) {
+  // The atom of a sum that plays the pointer: the object itself if it is there, else any pointer.
+  // The choice is a matter of presentation, the claim is about the whole sum.
+  int pointerOf(const Linear &X, const Value *Object) {
+    int Any = -1;
+    for (auto &[A, C] : X.C) {
+      if (!C.isOne() || !Pointers.contains(A) || (L && !G[A].Inv))
+        continue;
+      if (StringRef(G[A].Op) == "livein" && LiveIns[size_t(G[A].Aux)].V == Object)
+        return A;
+      if (Any < 0)
+        Any = A;
+    }
+    return Any;
+  }
+
+  // Address = Base + Start + Stride * iteration, read off the address term itself.
+  bool linearRange(Stream &S, bool Expand) {
+    Linear X;
+    if (!linear(S.Addr, X, -1, Expand))
+      return false;
+    int Base = pointerOf(X, S.Object);
+    if (Base < 0)
+      return false;
+    S.Base = Base;
+    S.Kind = X.Step.isZero() ? "invariant" : "affine";
+    S.Stride = G.cst(X.Step);
+    X.C.erase(Base);
+    X.Step = APInt(64, 0);
+    S.Start = linearNode(X);
+    S.Source = "term_linear";
+    return true;
+  }
+
+  void footprint(Stream &S, bool Load, bool InnerCopy, int Guard) {
     // A load from a table whose contents are fixed: the whole table bounds it.
-    if (!E.Store && E.Global >= 0 && Globals[size_t(E.Global)].Immutable && E.ObjectOffset >= 0) {
-      E.Kind = "lut";
-      E.Source = "initializer";
-      E.RangeHi = Globals[size_t(E.Global)].Size;
+    if (Load && S.Bytes && S.Global >= 0 && Globals[size_t(S.Global)].Immutable && S.ObjectOffset >= 0) {
+      S.Kind = "lut";
+      S.Source = "initializer";
+      S.RangeHi = Globals[size_t(S.Global)].Size;
       return;
     }
-    if (!E.InnerCopy) {
-      const SCEV *S = SE->getSCEV(const_cast<Value *>(E.Ptr));
-      const SCEV *BaseS = SE->getPointerBase(S);
+    Now = Guard;
+    if (L && linearRange(S, false))
+      return;
+    if (L && !InnerCopy && S.Ptr) {
+      const SCEV *P = SE->getSCEV(const_cast<Value *>(S.Ptr));
+      const SCEV *BaseS = SE->getPointerBase(P);
       auto *U = dyn_cast<SCEVUnknown>(BaseS);
-      if (U && !inLoop(U->getValue())) {
-        const SCEV *Off = SE->removePointerBase(S);
+      if (U && !varies(U->getValue())) {
+        const SCEV *Off = SE->removePointerBase(P);
         auto *AR = dyn_cast<SCEVAddRecExpr>(Off);
         const SCEV *Start = nullptr, *Step = nullptr;
         if (AR && AR->getLoop() == L && AR->isAffine()) {
@@ -1956,67 +2891,193 @@ public:
         if (Start && B >= 0 && SE->isAvailableAtLoopEntry(Start, L)) {
           int A = scevNode(Start), T = scevNode(Step);
           if (A >= 0 && T >= 0) {
-            E.Base = B;
-            E.Start = A;
-            E.Stride = T;
-            E.Kind = Step->isZero() ? "invariant" : "affine";
-            E.Source = "scev";
+            S.Base = B;
+            S.Start = S.PtrOffset ? G.mk("add", 64, {A, G.cst(64, S.PtrOffset)}) : A;
+            S.Stride = T;
+            S.Kind = Step->isZero() ? "invariant" : "affine";
+            S.Source = "scev";
             if (sink().Text)
-              raw_string_ostream(E.Text) << *S;
+              raw_string_ostream(S.Text) << *P;
             return;
           }
         }
-        if (B >= 0 && !Start) {
+        if (B >= 0 && !Start && S.Bytes) {
           ConstantRange R = SE->getUnsignedRange(Off);
           if (!R.isFullSet() && R.getUnsignedMax().ult(uint64_t(1) << 32)) {
-            E.Kind = "bounded_range";
-            E.Source = "scev_range";
-            E.Base = B;
-            E.RangeLo = R.getUnsignedMin().getZExtValue();
-            E.RangeHi = R.getUnsignedMax().getZExtValue() + E.Bytes;
+            S.Kind = "bounded_range";
+            S.Source = "scev_range";
+            S.Base = B;
+            S.RangeLo = R.getUnsignedMin().getZExtValue() + S.PtrOffset;
+            S.RangeHi = R.getUnsignedMax().getZExtValue() + S.PtrOffset + S.Bytes;
             return;
           }
         }
       }
     }
-    Linear X;
-    if (linear(E.Addr, X, -1, false)) {
-      int Base = -1;
-      unsigned Pointers = 0;
-      for (auto &[A, C] : X.C) {
-        StringRef Op = G[A].Op;
-        bool Ptr = Op == "global" || (Op == "livein" && LiveIns[size_t(G[A].Aux)].V->getType()->isPointerTy());
-        if (Ptr && C.isOne()) {
-          Base = A;
-          ++Pointers;
-        }
-      }
-      if (Pointers == 1) {
-        E.Base = Base;
-        E.Kind = X.Step.isZero() ? "invariant" : "affine";
-        E.Stride = G.cst(X.Step);
-        X.C.erase(Base);
-        X.Step = APInt(64, 0);
-        E.Start = linearNode(X);
-        E.Source = "term_linear";
+    if (linearRange(S, L != nullptr))
+      return;
+    // Any access outside a stack slot or global variable is undefined behaviour in the source.
+    if (S.Bytes && S.Object && (isa<AllocaInst>(S.Object) || isa<GlobalVariable>(S.Object))) {
+      uint64_t Size = 0;
+      if (getObjectSize(S.Object, Size, DL, &TLI) && Size) {
+        S.Kind = "bounded_object";
+        S.Source = "object_size";
+        S.RangeHi = Size;
         return;
       }
     }
-    // Any access outside a stack slot or global variable is undefined behaviour in the source.
-    if (E.Object && (isa<AllocaInst>(E.Object) || isa<GlobalVariable>(E.Object))) {
-      uint64_t Size = 0;
-      if (getObjectSize(E.Object, Size, DL, &AM.getResult<TargetLibraryAnalysis>(F)) && Size) {
-        E.Kind = "bounded_object";
-        E.Source = "object_size";
-        E.RangeHi = Size;
-      }
+    // From here on the address follows no formula in the iteration number.
+    Linear X;
+    if (linear(S.Addr, X, -1, false, /*Any=*/true) && (bounded(S, X, Guard) || cursor(S, X)))
+      return;
+    Nodes Obj;
+    if (S.Object && S.ObjectOffset >= 0 && operand(S.Object, Body, Obj) && Obj.size() == 1) {
+      S.Kind = "in_object";
+      S.Source = "provenance";
+      S.Base = Obj[0];
+      S.Start = S.ObjectOffset;
     }
+  }
+
+  // Address = Base + Start + Scale * Index with Index < Bound, from a test the access is guarded by
+  // (a slice bounds check), or from the width of the index. In a loop, all but Index is invariant.
+  bool bounded(Stream &S, const Linear &A, int Guard) {
+    SmallVector<int, 4> Var;
+    for (auto &[N, C] : A.C)
+      if (!G[N].Inv && !(Pointers.contains(N) && C.isOne()))
+        Var.push_back(N);
+    if (Var.empty())
+      return false;
+    auto Try = [&](int Index, int Bound, bool Inclusive, const char *Source) {
+      Linear X;
+      if (G[Index].W != 64 || !linear(Index, X, -1, false, true))
+        return false;
+      int Pivot = -1;
+      for (int V : Var)
+        if (X.C.count(V))
+          Pivot = V;
+      if (Pivot < 0)
+        return false;
+      APInt M, Rem;
+      APInt::udivrem(A.C.at(Pivot), X.C.at(Pivot), M, Rem);
+      if (!Rem.isZero() || M.isZero() || M.ugt(1u << 20))
+        return false;
+      Linear Rest = A;
+      Rest.add(X, -M);
+      if (!Rest.Step.isZero() || (L && any_of(Rest.C, [&](auto &Y) { return !G[Y.first].Inv; })))
+        return false;
+      int Base = pointerOf(Rest, S.Object);
+      if (Base < 0)
+        return false;
+      Rest.C.erase(Base);
+      if (!L && !Rest.C.empty())
+        return false;
+      S.Kind = "bounded_symbolic";
+      S.Source = Source;
+      S.Base = Base;
+      S.Start = linearNode(Rest);
+      S.Index = Index;
+      S.Scale = M.getZExtValue();
+      S.Bound = Bound;
+      S.Inclusive = Inclusive;
+      return true;
+    };
+    SmallVector<int, 8> Known{Guard};
+    Known.append(EntryConds.begin(), EntryConds.end());
+    for (int C : conjuncts(Known)) {
+      bool Neg = StringRef(G[C].Op) == "not";
+      const Node Y = G[Neg ? G[C].A[0] : C];
+      if (StringRef(Y.Op) != "ult")
+        continue;
+      int Index = Y.A[Neg ? 1 : 0], Bound = Y.A[Neg ? 0 : 1]; // x < n, or not n < x
+      if (G[Index].Inv || (L && !G[Bound].Inv))
+        continue;
+      if (G[Index].W < 64) { // the address uses the widened index
+        int Wide = -1;
+        for (int V : Var)
+          if (StringRef(G[V].Op) == "zext" && G[V].A[0] == Index)
+            Wide = V;
+        if (Wide < 0)
+          continue;
+        Index = Wide;
+        Bound = G.mk("zext", 64, {Bound});
+      }
+      if (Try(Index, Bound, Neg, "guard"))
+        return true;
+    }
+    if (Var.size() == 1)
+      if (APInt T = top(Var[0]); T.ult(uint64_t(1) << 32))
+        return Try(Var[0], G.cst(T + 1), false, "width");
+    return false;
+  }
+
+  // Address = Base + Start + Scale * p where the loop only ever moves p up, by at most Advance a
+  // turn. How far it gets in total is not known.
+  bool cursor(Stream &S, const Linear &A) {
+    int P = -1;
+    for (auto &[N, C] : A.C)
+      if (!G[N].Inv) {
+        if (P >= 0 || StringRef(G[N].Op) != "phi" || C.ugt(1u << 20))
+          return false;
+        P = N;
+      }
+    APInt Most(64, 0);
+    if (P < 0 || !A.Step.isZero() || G[P].W != 64 || !advance(Phis[size_t(G[P].Aux)].Next, P, Most) || Most.ugt(1u << 30))
+      return false;
+    Linear Rest = A;
+    S.Scale = A.C.at(P).getZExtValue();
+    Rest.C.erase(P);
+    int Base = pointerOf(Rest, S.Object);
+    if (Base >= 0)
+      Rest.C.erase(Base);
+    S.Kind = "monotonic_cursor";
+    S.Source = "step";
+    S.Base = Base;
+    S.Start = linearNode(Rest);
+    S.Cursor = G[P].Aux;
+    S.Advance = Most.getZExtValue();
+    return true;
+  }
+  // N = P + d with 0 <= d <= Most on every path?
+  bool advance(int N, int P, APInt &Most, unsigned Depth = 0) {
+    if (StringRef(G[N].Op) == "ite" && Depth < 16) {
+      int X = G[N].A[1], Y = G[N].A[2];
+      APInt A(64, 0), B(64, 0);
+      if (!advance(X, P, A, Depth + 1) || !advance(Y, P, B, Depth + 1))
+        return false;
+      Most = APIntOps::umax(A, B);
+      return true;
+    }
+    Linear X;
+    if (!linear(N, X, P, false, true) || !X.Step.isZero())
+      return false;
+    if (X.C.size() == 1 && X.C.begin()->second.isOne() && StringRef(G[X.C.begin()->first].Op) == "ite" && Depth < 16) {
+      if (!advance(X.C.begin()->first, P, Most, Depth + 1))
+        return false;
+      Most += X.K;
+      return X.K.ult(1u << 30);
+    }
+    auto It = X.C.find(P);
+    if (It == X.C.end() || !It->second.isOne())
+      return false;
+    Most = X.K;
+    for (auto &[A, C] : X.C) {
+      if (Most.ugt(1u << 30))
+        return false;
+      if (A == P)
+        continue;
+      APInt T = top(A);
+      if (C.ugt(1u << 20) || T.ugt(1u << 30))
+        return false;
+      Most += C * T;
+    }
+    return Most.ule(1u << 30);
   }
 
   void ranges() {
     int Max = Btc >= 0 ? Btc : SymMax;
     for (Effect &E : Effects) {
-      if (E.Base < 0 || E.Start < 0 || E.Stride < 0)
+      if (!E.Bytes || E.Base < 0 || E.Start < 0 || E.Stride < 0)
         continue;
       int First = G.mk("add", 64, {E.Base, E.Start});
       if (StringRef(E.Kind) == "invariant") {
@@ -2032,20 +3093,35 @@ public:
     }
   }
 
-  // Aliasing is decided between underlying objects that do not change during the loop, with no
+  // Aliasing is decided between underlying objects that do not change during the region, with no
   // metadata attached. Per-iteration !noalias / !alias.scope facts therefore cannot enter.
   bool dependences() {
     AAResults &AA = AM.getResult<AAManager>(F);
     MapVector<const Value *, SmallVector<int, 4>> Stores, All;
     DenseMap<const Value *, bool> Scoped;
+    auto Note = [&](MapVector<const Value *, SmallVector<int, 4>> &To, const Value *Obj, size_t I) {
+      if (auto &V = To[Obj]; V.empty() || V.back() != int(I))
+        V.push_back(int(I));
+      Scoped[Obj] |= Effects[I].ScopedNoAlias;
+    };
     for (size_t I = 0; I < Effects.size(); ++I) {
       const Effect &E = Effects[I];
+      if (E.Call >= 0) {
+        for (const Value *V : Calls[size_t(E.Call)].Reads)
+          Note(All, V, I);
+        for (const Value *V : Calls[size_t(E.Call)].Writes) {
+          Note(All, V, I);
+          Note(Stores, V, I);
+        }
+        continue;
+      }
       if (StringRef(E.Kind) == "lut")
         continue;
-      All[E.Object].push_back(int(I));
-      Scoped[E.Object] |= E.ScopedNoAlias;
+      Note(All, E.Object, I);
       if (E.Store)
-        Stores[E.Object].push_back(int(I));
+        Note(Stores, E.Object, I);
+      if (E.Two)
+        Note(All, E.Source2.Object, I);
     }
     if (Stores.size() * All.size() > MaxPairs) {
       reject("too_large", "dependence pairs");
@@ -2064,11 +3140,55 @@ public:
     return true;
   }
 
-  // Values that must not be poison whenever their guard holds, because the source would be
-  // undefined otherwise. This is what lets a consumer use nuw/nsw/inbounds as facts.
+  DenseSet<std::pair<int, int>> FactSet;
+  void fact(int N, int Guard) {
+    if (G[N].Flags && FactSet.insert({N, Guard}).second)
+      Facts.push_back({N, Guard});
+  }
+
+  // The same as poisonFacts, over terms. Works where one instruction has several terms (inlined inner
+  // loops) and on regions without a loop.
+  void termFacts(ArrayRef<std::pair<int, int>> From) {
+    SmallVector<std::pair<int, int>, 32> Work(From.begin(), From.end());
+    DenseMap<int, SmallVector<int, 2>> Seen;
+    unsigned Budget = 8192;
+    while (!Work.empty() && Budget--) {
+      auto [N, Guard] = Work.pop_back_val();
+      if (N < 0)
+        continue;
+      const Node X = G[N];
+      if (StringRef(X.Op) == "livein")
+        Work.push_back({definition(X.Aux), Guard});
+      else if (StringRef(X.Op) == "phi" && G.isTrue(Guard)) // looked at in every turn, so in the first
+        Work.push_back({Phis[size_t(X.Aux)].Init, Guard});
+      if (X.A.empty() || G.isFalse(Guard) || Barrier.contains(N))
+        continue;
+      auto &Guards = Seen[N];
+      if (is_contained(Guards, Guard) || is_contained(Guards, G.tru()) || Guards.size() >= 4)
+        continue;
+      Guards.push_back(Guard);
+      StringRef Op = X.Op;
+      if (Op == "freeze")
+        continue;
+      fact(N, Guard);
+      if (Op == "ite") {
+        Work.push_back({X.A[0], Guard});
+        Work.push_back({X.A[1], G.land(Guard, X.A[0])});
+        Work.push_back({X.A[2], G.land(Guard, G.lnot(X.A[0]))});
+      } else if (X.W == 1 && (Op == "and" || Op == "or")) {
+        // may stand for a select or a join of paths: the right side counts only if the left decides nothing
+        Work.push_back({X.A[0], Guard});
+        Work.push_back({X.A[1], G.land(Guard, Op == "and" ? X.A[0] : G.lnot(X.A[0]))});
+      } else {
+        for (int A : X.A)
+          Work.push_back({A, Guard});
+      }
+    }
+  }
+
   void poisonFacts() {
-    if (UsesInner)
-      return;
+    if (UsesInner || !L)
+      return termFacts(Uses);
     SmallVector<std::pair<const Value *, int>, 32> Work;
     DenseMap<const Value *, SmallVector<int, 2>> Seen;
     for (BasicBlock *B : rpo(L)) {
@@ -2106,18 +3226,28 @@ public:
         continue;
       Guards.push_back(Guard);
       Nodes N;
-      if (inLoop(I)) {
+      if (inside(I)) {
         N = Body.Map.lookup(V);
       } else if (!outerOperand(V, N)) {
         continue;
       }
-      for (int X : N)
-        if (G[X].Flags)
-          Facts.push_back({X, Guard});
+      for (int X : N) {
+        fact(X, Guard);
+        if (StringRef(G[X].Op) == "gep") { // the scaled index is no IR value of its own
+          int Y = G[X].A[1];
+          fact(Y, Guard);
+          for (int Z : SmallVector<int, 3>(G[Y].A.begin(), G[Y].A.end()))
+            if (StringRef(G[Y].Op) == "add" && StringRef(G[Z].Op) == "mul")
+              fact(Z, Guard);
+        }
+      }
       for (const Use &U : I->operands())
         if (propagatesPoison(U))
           Work.push_back({U.get(), Guard});
-      if (auto *P = dyn_cast<PHINode>(I); P && inLoop(P) && P->getParent() != L->getHeader())
+      if (auto *P = dyn_cast<PHINode>(I); P && P->getParent() == L->getHeader() && G.isTrue(Guard))
+        if (const BasicBlock *Entry = L->getLoopPredecessor()) // looked at in every turn, so in the first
+          Work.push_back({P->getIncomingValueForBlock(Entry), Guard});
+      if (auto *P = dyn_cast<PHINode>(I); P && inside(P) && P->getParent() != L->getHeader())
         for (unsigned K = 0; K < P->getNumIncomingValues(); ++K) {
           auto It = EdgeCond.find({P->getIncomingBlock(K), P->getParent()});
           if (It != EdgeCond.end())
@@ -2125,7 +3255,7 @@ public:
         }
       // select c, x, y passes on the poison of the arm it picks.
       if (auto *S = dyn_cast<SelectInst>(I)) {
-        Nodes C = inLoop(I) ? Body.Map.lookup(S->getCondition()) : Nodes();
+        Nodes C = inside(I) ? Body.Map.lookup(S->getCondition()) : Nodes();
         if (C.size() == 1) {
           Work.push_back({S->getTrueValue(), G.land(Guard, C[0])});
           Work.push_back({S->getFalseValue(), G.land(Guard, G.lnot(C[0]))});
@@ -2145,7 +3275,7 @@ public:
       for (unsigned S = 0; S < 2; ++S)
         if (DT.dominates(BasicBlockEdge(N->getBlock(), Br->getSuccessor(S)), L->getHeader())) {
           Nodes C;
-          if (inLoop(Br->getCondition()))
+          if (varies(Br->getCondition()))
             continue;
           Env Quiet{false};
           bool Ok = isa<Constant>(Br->getCondition()) ? constant(cast<Constant>(Br->getCondition()), Quiet, C)
@@ -2156,46 +3286,138 @@ public:
     }
   }
 
-  // -- the loop -----------------------------------------------------------------------------
+  // -- the region ---------------------------------------------------------------------------
+
+  // Blocks from which the function cannot return: every path ends in a panic, an abort or an unwind.
+  void findCold() {
+    for (bool Changed = true; Changed;) {
+      Changed = false;
+      for (const BasicBlock *B : post_order(&F)) {
+        const Instruction *T = B->getTerminator();
+        if (!Cold.contains(B) && (isa<UnreachableInst, ResumeInst>(T) ||
+                                  (!succ_empty(B) && all_of(successors(B), [&](const BasicBlock *S) { return Cold.contains(S); })))) {
+          Cold.insert(B);
+          Changed = true;
+        }
+      }
+    }
+  }
+  struct Panic {
+    std::string Callee;
+    bool Effects = false; // may do something visible before it gets there
+  };
+  Panic panic(const BasicBlock *From) {
+    Panic R;
+    SmallVector<const BasicBlock *, 8> Work{From};
+    SmallPtrSet<const BasicBlock *, 8> Seen{From};
+    while (!Work.empty()) {
+      const BasicBlock *B = Work.pop_back_val();
+      for (const Instruction &I : *B) {
+        auto *C = dyn_cast<CallBase>(&I);
+        if (C && C->doesNotReturn()) {
+          if (R.Callee.empty())
+            R.Callee = C->getCalledFunction() ? C->getCalledFunction()->getName().str() : "<indirect>";
+          continue;
+        }
+        if (!I.mayWriteToMemory() || isa<LifetimeIntrinsic, AssumeInst, DbgInfoIntrinsic>(I))
+          continue;
+        const Value *Ptr = getLoadStorePointerOperand(&I);
+        if (!Ptr && isa<MemIntrinsic>(I))
+          Ptr = cast<MemIntrinsic>(I).getRawDest();
+        if (!Ptr || !isa<AllocaInst>(getUnderlyingObject(Ptr, 0)))
+          R.Effects = true;
+      }
+      for (const BasicBlock *S : successors(B))
+        if (Seen.insert(S).second)
+          Work.push_back(S);
+      if (Seen.size() > 64) {
+        R.Effects = true;
+        break;
+      }
+    }
+    return R;
+  }
 
   bool run() {
     unsigned B = 0;
     for (const BasicBlock &BB : F)
       BlockId[&BB] = int(B++);
-    if (!L)
-      return true;
-    for (const BasicBlock *BB : L->blocks())
+    findCold();
+    auto Own = [&](const BasicBlock *BB) { return !L || LI.getLoopFor(BB) == L; };
+    unsigned Mine = 0;
+    auto Collect = [&](const BasicBlock *BB) {
       for (const Instruction &I : *BB) {
         InstId[&I] = int(Insts.size());
         Insts.push_back(&I);
+        Mine += Own(BB);
       }
+    };
+    if (L)
+      for (const BasicBlock *BB : L->blocks())
+        Collect(BB);
+    else
+      for (const BasicBlock &BB : F)
+        Collect(&BB);
     Role.assign(Insts.size(), nullptr);
     RoleNodes.resize(Insts.size());
-    if (Insts.size() > MaxInstructions) {
-      reject("too_large", Twine(Insts.size()) + " instructions");
+    if (Mine > MaxInstructions || Insts.size() > 4 * MaxInstructions) {
+      reject("too_large", Twine(Mine) + " instructions");
       return false;
     }
-    for (const Instruction *I : Insts)
-      if (Reason R = classify(*I); R.Code)
+    // Instructions of nested loops are judged when that loop is unrolled or called.
+    for (const Instruction *I : Insts) {
+      const BasicBlock *BB = I->getParent();
+      if (!Own(BB) || (!L && (Cold.contains(BB) || (isa<AllocaInst>(I) && cast<AllocaInst>(I)->isStaticAlloca()))))
+        continue;
+      if (Reason R = classify(*I, TLI); R.Code)
         reject(R.Code, R.Detail, I);
-    UsesInner = !L->isInnermost();
-    if (!Unaccounted.empty()) {
-      if (UsesInner)
-        reject("nested_loop", "");
+    }
+    if (!Unaccounted.empty())
+      return false;
+    if (!(L ? runLoop() : runAcyclic()))
+      return false;
+    for (Effect &E : Effects) {
+      if (E.Call >= 0)
+        continue;
+      auto Place = [&](Stream &S, bool Load) {
+        int A = assuming(S.Addr, {E.Guard}); // the address only matters when the access happens
+        if (A != S.Addr) {
+          S.Addr = A;
+          if (S.Bytes) // still the address of a real access, so not poison
+            termFacts({{A, E.Guard}});
+        }
+        footprint(S, Load, E.InnerCopy, E.Guard);
+      };
+      Place(E, !E.Store);
+      if (E.Two)
+        Place(E.Source2, true);
+    }
+    if (!Unaccounted.empty())
+      return false;
+    undefinedUses();
+    if (!Unaccounted.empty())
+      return false;
+    ranges();
+    if (!dependences() || !liveOuts())
+      return false;
+    for (size_t I = 0; I < LiveIns.size(); ++I)
+      definition(int(I));
+    // The golden rule: nothing in the region may be left without a role.
+    for (size_t I = 0; I < Insts.size(); ++I)
+      if (!Role[I])
+        reject("unhandled_instruction", Insts[I]->getOpcodeName(), Insts[I]);
+    if (G.full())
+      reject("too_large", "term graph");
+    return Unaccounted.empty();
+  }
+
+  bool runLoop() {
+    if (L->hasNoExitBlocks()) {
+      reject("no_exit", "");
       return false;
     }
+    UsesInner = !L->isInnermost();
     SE = &AM.getResult<ScalarEvolutionAnalysis>(F);
-    if (UsesInner) {
-      for (Loop *S : L->getLoopsInPreorder())
-        if (S != L) {
-          unsigned T = SE->getSmallConstantTripCount(S);
-          if (!T || T > MaxInnerTrip) {
-            reject("nested_loop", T ? "inner trip count over limit" : "inner trip count not constant");
-            return false;
-          }
-        }
-    }
-
     const BasicBlock *H = L->getHeader();
     const BasicBlock *Entry = L->getLoopPredecessor();
     for (const PHINode &P : H->phis()) {
@@ -2214,11 +3436,17 @@ public:
         N.push_back(X.Node);
         Phis.push_back(X);
       }
+      if (P.getType()->isPointerTy())
+        Pointers.insert(N[0]);
       account(&P, "phi", N);
       Body.Map[&P] = N;
     }
     if (!evalIteration(L, G.tru()))
       return false;
+    if (Exits.empty()) {
+      reject("no_exit", "");
+      return false;
+    }
 
     SmallVector<BasicBlock *, 2> Latches;
     L->getLoopLatches(Latches);
@@ -2237,84 +3465,293 @@ public:
       for (int X : N)
         Phis[I++].Next = assuming(X, {Backedge});
     }
-
     entryConditions();
+    poisonFacts();
     affinePhis();
     trip();
-    for (Effect &E : Effects) {
-      E.Addr = assuming(E.Addr, {E.Guard}); // the address only matters when the access happens
-      footprint(E);
-      if (StringRef(E.Kind) == "unknown")
-        reject("non_affine_ptr", E.Store ? "store" : "load", E.I);
+    return true;
+  }
+
+  // The whole of a function without loops, as one step from the arguments to what it returns, writes
+  // and may panic with. Panic paths are not followed: each edge into one is an exit.
+  bool runAcyclic() {
+    if (Cold.contains(&F.getEntryBlock())) {
+      reject("noreturn_function", "");
+      return false;
     }
-    if (CountedExits.empty())
-      reject("uncomputable_trip", "no exit has a loop-invariant count");
-    if (!Unaccounted.empty())
-      return false;
-    undefinedUses();
-    if (!Unaccounted.empty())
-      return false;
-    ranges();
-    if (!dependences() || !liveOuts())
-      return false;
-    poisonFacts();
-    for (size_t I = 0; I < LiveIns.size(); ++I)
-      definition(int(I));
-    // The golden rule: nothing in the loop may be left without a role.
-    for (size_t I = 0; I < Insts.size(); ++I)
-      if (!Role[I])
-        reject("unhandled_instruction", Insts[I]->getOpcodeName(), Insts[I]);
-    return Unaccounted.empty();
+    ReversePostOrderTraversal<const Function *> Order(&F);
+    SmallPtrSet<const BasicBlock *, 16> Reached(Order.begin(), Order.end());
+    for (const BasicBlock &B : F)
+      if (Cold.contains(&B) || !Reached.contains(&B))
+        for (const Instruction &I : B)
+          account(&I, "panic_path");
+    for (const BasicBlock *B : Order) {
+      if (Cold.contains(B))
+        continue;
+      int Guard = G.tru();
+      if (!B->isEntryBlock()) {
+        SmallVector<std::pair<const BasicBlock *, int>, 4> In;
+        SmallVector<int, 4> Conds;
+        SmallPtrSet<const BasicBlock *, 4> Seen;
+        for (const BasicBlock *P : predecessors(B)) {
+          if (!Reached.contains(P) || !Seen.insert(P).second)
+            continue;
+          auto It = EdgeCond.find({P, B});
+          if (It == EdgeCond.end()) { // a cycle that is no natural loop
+            reject("irreducible_cfg", "");
+            return false;
+          }
+          In.push_back({P, It->second});
+          Conds.push_back(It->second);
+        }
+        Guard = G.lor(Conds);
+        if (!setPhis(B, In, "merge"))
+          return false;
+      }
+      for (const Instruction &I : *B) {
+        if (isa<PHINode>(I) || I.isTerminator())
+          continue;
+        if (isa<AllocaInst>(I)) {
+          int N = G.leaf("opaque", 64, int(Opaque.size()), true);
+          Opaque.push_back({"alloca", &I});
+          Pointers.insert(N);
+          Body.Map[&I] = {N};
+          account(&I, "alloca", {N});
+        } else if (!evalInst(I, Body, Guard)) {
+          return false;
+        }
+      }
+      if (auto *R = dyn_cast<ReturnInst>(B->getTerminator())) {
+        Nodes V;
+        if (R->getReturnValue() && !operand(R->getReturnValue(), Body, V))
+          return false;
+        account(R, "return", V);
+        if (!G.isFalse(Guard))
+          Exits.push_back({B, nullptr, Guard, Ord++, V});
+      } else if (!terminator(B, Guard, Body, EdgeCond)) {
+        return false;
+      }
+    }
+    termFacts(Uses);
+    return true;
+  }
+
+  // Literals that hold whenever N does; of a disjunction, those that both sides share.
+  SmallVector<int, 8> implied(int N, unsigned Depth = 0) {
+    SmallVector<int, 8> Out;
+    for (int C : conjuncts({N})) {
+      if (StringRef(G[C].Op) != "or" || Depth >= 6) {
+        Out.push_back(C);
+        continue;
+      }
+      SmallVector<int, 8> P = implied(G[C].A[0], Depth + 1), Q = implied(G[C].A[1], Depth + 1);
+      for (int X : P)
+        if (is_contained(Q, X))
+          Out.push_back(X);
+    }
+    return Out;
+  }
+
+  // How many low bits of N are zero for certain.
+  unsigned lowZeros(int N, unsigned Depth = 0) {
+    const Node X = G[N]; // a copy, definition() may add terms
+    if (G.isConst(N))
+      return X.V.countr_zero();
+    StringRef Op = X.Op;
+    if (Op == "livein" && Depth <= 12) {
+      int D = definition(X.Aux);
+      return D < 0 || D == N ? 0 : lowZeros(D, Depth + 1);
+    }
+    if (Depth > 12 || X.A.empty())
+      return 0;
+    auto Of = [&](unsigned I) { return lowZeros(X.A[I], Depth + 1); };
+    if (Op == "and")
+      return std::max(Of(0), Of(1));
+    if (Op == "add" || Op == "sub" || Op == "gep" || Op == "or" || Op == "xor" || Op == "umin" || Op == "umax")
+      return std::min(Of(0), Of(1));
+    if (Op == "ite")
+      return std::min(Of(1), Of(2));
+    if (Op == "mul")
+      return std::min(X.W, Of(0) + Of(1));
+    if (Op == "shl" && G.isConst(X.A[1]))
+      return unsigned(std::min<uint64_t>(X.W, Of(0) + G[X.A[1]].V.getLimitedValue(X.W)));
+    if (Op == "zext" || Op == "sext" || Op == "trunc")
+      return std::min(Of(0), X.W);
+    return 0;
+  }
+
+  // A number K such that X, which every further turn needs, is false in iteration K. All sums are
+  // modulo 2^W, so the cases below say when nothing wraps around on the way: `i < n; i += 2` has no
+  // such K for n near 2^W. -1 if there is no safe formula. check_self proves each one again.
+  int countFrom(int X, bool &Exact, int &Requires) {
+    Exact = true;
+    Requires = -1;
+    bool Neg = StringRef(G[X].Op) == "not";
+    const Node Y = G[Neg ? G[X].A[0] : X];
+    StringRef Op = Y.Op;
+    if (Y.A.size() != 2 || G[Y.A[0]].W > 64 || G[Y.A[0]].W < 8)
+      return -1;
+    unsigned W = G[Y.A[0]].W;
+    APInt One(W, 1);
+    int Zero = G.cst(W, 0);
+    if (Op == "eq" && Neg) { // d + K*s != 0
+      int Distance = -1;
+      bool Up = false;
+      APInt Stride(W, 0);
+      for (bool Expand : {false, true}) {
+        Linear D, B;
+        if (!linear(Y.A[0], D, -1, Expand) || !linear(Y.A[1], B, -1, Expand))
+          return -1;
+        D.add(B, APInt::getAllOnes(W));
+        APInt S = D.Step, M = S.abs();
+        if (M.isZero() || M.isNegative())
+          return -1;
+        D.Step = APInt(W, 0);
+        if (!S.isNegative())
+          D = D.negated();
+        if (!Expand) {
+          Distance = linearNode(D);
+          Stride = M;
+          Up = !S.isNegative();
+        }
+        bool Whole = D.K.srem(M).isZero();
+        D.K = D.K.sdiv(M);
+        for (auto &[A, C] : D.C) {
+          Whole &= C.srem(M).isZero();
+          C = C.sdiv(M);
+        }
+        if (Whole) {
+          Exact = M.isOne(); // else d + K*s may be 0 modulo 2^W before that
+          return linearNode(D);
+        }
+      }
+      // `p != end; p += 8` with nothing known about end - p. If that is no multiple of 8 the pointer
+      // runs past the end until it wraps around, which is undefined. LLVM uses that silently; here it
+      // is a condition that the contract states.
+      if (Distance < 0 || Stride.isOne() || (Up && G.isConst(Y.A[1]) && G[Y.A[1]].V.isZero()))
+        return -1; // the last case is a pointer compared with null
+      bool Shift = Stride.isPowerOf2();
+      if (!Shift || lowZeros(Distance) < Stride.logBase2())
+        Requires = G.mk("eq", 1, {Shift ? G.mk("and", W, {Distance, G.cst(Stride - 1)}) : G.mk("urem", W, {Distance, G.cst(Stride)}), Zero});
+      return Shift ? G.mk("lshr", W, {Distance, G.cst(W, Stride.logBase2())}) : G.mk("udiv", W, {Distance, G.cst(Stride)});
+    }
+    bool Signed = Op == "slt";
+    if (Op != "ult" && !Signed)
+      return -1;
+    const char *Max = Signed ? "smax" : "umax";
+    int P = Y.A[0], Q = Y.A[1];
+    bool Right = G[P].Inv; // which side moves
+    int B = Right ? P : Q;
+    Linear A;
+    if (!G[B].Inv || !linear(Right ? Q : P, A, -1, false) || A.Step.isZero())
+      return -1;
+    APInt S = A.Step, M = S.abs();
+    bool Up = !S.isNegative();
+    A.Step = APInt(W, 0);
+    int Start = linearNode(A);
+    auto Turns = [&](int D) { // ceil(D / M)
+      if (M.isOne())
+        return D;
+      int Less = G.mk("sub", W, {D, G.cst(One)});
+      return G.ite(G.mk("eq", 1, {D, Zero}), Zero, G.mk("add", W, {G.mk("udiv", W, {Less, G.cst(M)}), G.cst(One)}));
+    };
+    auto Past = [&](int From, int To) { // From passes To by one step: 0 if it already has
+      int D = G.mk("sub", W, Up ? ArrayRef<int>({To, From}) : ArrayRef<int>({From, To}));
+      int T = G.mk("add", W, {M.isOne() ? D : G.mk("udiv", W, {D, G.cst(M)}), G.cst(One)});
+      return G.ite(Up ? G.mk("ult", 1, {To, From}) : G.mk("ult", 1, {From, To}), Zero, T);
+    };
+    if (!Right && !Neg && Up) { // x < B
+      if (!M.isOne() && (Signed || top(B).ugt(-M)))
+        return -1;
+      return Turns(G.mk("sub", W, {G.mk(Max, W, {B, Start}), Start}));
+    }
+    if (Right && !Neg && !Up) { // x > B
+      if (!M.isOne() && (Signed || !G.isConst(B) || G[B].V.ult(M - 1)))
+        return -1;
+      return Turns(G.mk("sub", W, {G.mk(Max, W, {Start, B}), B}));
+    }
+    if (Signed)
+      return -1;
+    if (!Right && Neg && !Up) { // x >= B
+      if (!G.isConst(B) || G[B].V.ult(M))
+        return -1;
+      if (G[B].V == M) // the remaining-length test of chunks_exact(B)
+        return G.mk("udiv", W, {Start, B});
+      return Past(Start, B);
+    }
+    if (Right && Neg && Up) // x <= B
+      return top(B).ugt(APInt::getMaxValue(W) - M) ? -1 : Past(Start, B);
+    return -1;
+  }
+
+  bool exactInScev(const BasicBlock *B) {
+    const SCEV *S = SE->getExitCount(L, B, ScalarEvolution::Exact);
+    return !isa<SCEVCouldNotCompute>(S);
   }
 
   void trip() {
+    // From the terms: each test that every further turn has to pass, and the exit it belongs to.
+    SmallPtrSet<const BasicBlock *, 4> Done;
+    SmallVector<Counted, 4> Found;
+    for (int X : implied(Backedge)) {
+      bool Exact;
+      int Requires;
+      int N = countFrom(X, Exact, Requires);
+      if (N < 0)
+        continue;
+      int Leave = G.lnot(X);
+      const ExitEdge *E = nullptr;
+      for (const ExitEdge &Y : Exits)
+        if (is_contained(conjuncts({Y.Cond}), Leave) && LI.getLoopFor(Y.From) == L)
+          E = &Y;
+      if (E)
+        Found.push_back({E->From, N, Exact || exactInScev(E->From), "term", Requires});
+      else
+        Found.push_back({L->getHeader(), N, false, "term", Requires});
+    }
+    // One count per exit, and one that always holds before one that needs a condition.
+    for (bool Always : {true, false})
+      for (const Counted &C : Found)
+        if ((C.Requires < 0) == Always && Done.insert(C.B).second)
+          CountedExits.push_back(C);
+    // The remaining exits as SCEV counts them.
     SmallVector<BasicBlock *, 4> Exiting;
     L->getExitingBlocks(Exiting);
     for (BasicBlock *B : Exiting) {
+      if (LI.getLoopFor(B) != L || Done.contains(B))
+        continue; // the exit of a loop inside this one
       for (auto Kind : {ScalarEvolution::Exact, ScalarEvolution::SymbolicMaximum}) {
         const SCEV *S = SE->getExitCount(L, B, Kind);
         if (isa<SCEVCouldNotCompute>(S) || !SE->isAvailableAtLoopEntry(S, L))
           continue;
+        if (Kind != ScalarEvolution::Exact && isa<SCEVConstant>(S))
+          continue; // found by trying values out, no induction shows it
         if (int N = scevNode(S); N >= 0) {
           CountedExits.push_back({B, N, Kind == ScalarEvolution::Exact, "scev"});
           break;
         }
       }
     }
-    // A top-tested counter that SCEV gives up on: the back edge needs start + K < bound.
-    for (int X : conjuncts({Backedge})) {
-      if (!CountedExits.empty())
-        break;
-      Linear A;
-      if (int Y = G[X].A.empty() ? X : G[X].A[0];
-          StringRef(G[X].Op) == "not" && StringRef(G[Y].Op) == "ult" && G[G[Y].A[0]].W == 64 && G.isConst(G[Y].A[1])) {
-        // C <= start - C*K, the remaining-length test of chunks_exact(C)
-        int C = G[Y].A[1];
-        if (linear(G[Y].A[0], A, -1, false) && !A.Step.isZero() && A.Step == -G[C].V) {
-          A.Step = APInt(64, 0);
-          CountedExits.push_back({L->getHeader(), G.mk("udiv", 64, {linearNode(A), C}), false, "term"});
-        }
-        continue;
+    if (CountedExits.empty())
+      return; // transition_only: what one turn does is known, how many there are is not
+    // The loop as a whole, in terms of the exits above and not of any further claim.
+    unsigned W = 0;
+    for (const Counted &C : CountedExits)
+      if (C.Requires < 0) {
+        W = std::max(W, G[C.Count].W);
+        Bounded = true;
       }
-      if (StringRef(G[X].Op) != "ult" || G[G[X].A[0]].W != 64 || !G[G[X].A[1]].Inv)
-        continue;
-      int Bound = G[X].A[1];
-      if (!linear(G[X].A[0], A, -1, false) || !A.Step.isOne())
-        continue;
-      A.Step = APInt(64, 0);
-      int Start = linearNode(A);
-      CountedExits.push_back({L->getHeader(), G.mk("sub", 64, {G.mk("umax", 64, {Bound, Start}), Start}), false, "term"});
+    if (Bounded && W <= 64) {
+      for (const Counted &C : CountedExits)
+        if (C.Requires < 0)
+          SymMax = SymMax < 0 ? resize(C.Count, W) : G.mk("umin", W, {SymMax, resize(C.Count, W)});
+      if (Exits.size() == 1 && CountedExits[0].Exact)
+        Btc = CountedExits[0].Count;
+      if (APInt T = top(SymMax); !T.isAllOnes())
+        ConstMax = toString(T, 10, false);
     }
-    const SCEV *S = SE->getBackedgeTakenCount(L);
-    if (!isa<SCEVCouldNotCompute>(S) && SE->isAvailableAtLoopEntry(S, L))
-      Btc = scevNode(S);
-    const SCEV *M = SE->getSymbolicMaxBackedgeTakenCount(L);
-    if (!isa<SCEVCouldNotCompute>(M) && SE->isAvailableAtLoopEntry(M, L))
-      SymMax = scevNode(M);
-    if (auto *C = dyn_cast<SCEVConstant>(SE->getConstantMaxBackedgeTakenCount(L)))
-      ConstMax = toString(C->getAPInt(), 10, false);
     if (sink().Text)
-      raw_string_ostream(BtcText) << (Btc >= 0 ? *S : *M);
+      raw_string_ostream(BtcText) << *SE->getSymbolicMaxBackedgeTakenCount(L);
   }
 
   struct ExitValue {
@@ -2326,6 +3763,8 @@ public:
   std::vector<std::pair<const Instruction *, Nodes>> DirectOuts;
 
   bool liveOuts() {
+    if (!L)
+      return true;
     for (size_t I = 0; I < Exits.size(); ++I)
       for (const PHINode &P : Exits[I].To->phis()) {
         Nodes N;
@@ -2356,7 +3795,31 @@ public:
     return true;
   }
 
-  // -- the rest of the function (PARE_CONTRACT_FUNCTION=1, at most one loop) -----------------
+  ChildInfo childInfo(std::string Id, bool Complete) {
+    ChildInfo X;
+    X.Id = std::move(Id);
+    X.Complete = Complete;
+    if (!Complete)
+      return X;
+    X.Ins = LiveIns;
+    X.Bounded = Bounded && all_of(Calls, [](const LoopCall &C) { return C.Child->Bounded; });
+    for (const ExitEdge &E : Exits)
+      X.Exits.push_back({E.From, E.To});
+    for (const Instruction *I : Insts)
+      if (any_of(I->users(), [&](const User *U) { return !L->contains(cast<Instruction>(U)); }))
+        X.Outs.push_back({I, Body.Map.lookup(I)});
+    for (const Effect &E : Effects) {
+      if (E.Call >= 0)
+        append_range(X.Memory, Calls[size_t(E.Call)].Child->Memory);
+      if (E.Ptr)
+        X.Memory.push_back({E.Ptr, !E.Store, E.Store});
+      if (E.Source2.Ptr)
+        X.Memory.push_back({E.Source2.Ptr, true, false});
+    }
+    return X;
+  }
+
+  // -- the rest of the function (PARE_CONTRACT_FUNCTION=1, at most one outermost loop) ---------
 
   std::vector<OuterEffect> OuterEffects;
   struct End {
@@ -2370,7 +3833,15 @@ public:
   std::string FunctionFail;
   bool FunctionOk = false;
 
-  bool summarizeFunction() {
+  // A summary that is given up halfway leaves no nodes behind: they would refer to effects that are
+  // never written out.
+  void summarizeFunction() {
+    size_t Before = G.N.size();
+    if (!summarizeAll())
+      G.rollback(Before);
+  }
+
+  bool summarizeAll() {
     DenseMap<Edge, int> Edges;
     ReversePostOrderTraversal<const Function *> Order(&F);
     Ord = 0;
@@ -2425,7 +3896,8 @@ public:
           Opaque.push_back({"alloca", &I});
           continue;
         }
-        if (auto *C = dyn_cast<CallInst>(&I); C && classifyCall(*C).Code) {
+        if (auto *C = dyn_cast<CallInst>(&I);
+            C && (classifyCall(*C, TLI).Code || isa<MemIntrinsic>(C) || memoryLibcall(*C, TLI))) {
           const Function *Callee = C->getCalledFunction();
           LastCall = Callee ? Callee->getName().str() : "<indirect>";
           OuterEffect X{"call", &I, Guard};
@@ -2619,6 +4091,11 @@ public:
             if (getObjectSize(V, Size, DL, &AM.getResult<TargetLibraryAnalysis>(F)))
               J.attribute("size", int64_t(Size));
             J.attribute("escapes", PointerMayBeCaptured(V, /*ReturnCaptures=*/true));
+            for (size_t K = 0; K < Opaque.size(); ++K)
+              if (Opaque[K].second == V) {
+                J.attribute("opaque", int64_t(K));
+                break;
+              }
           }
           pointerAttributes(J, V);
         });
@@ -2638,6 +4115,28 @@ public:
     });
   }
 
+  // One entry per scalar component, see argumentIndex.
+  void writeArguments(json::OStream &J) {
+    J.attributeArray("args", [&] {
+      for (const Argument &A : F.args()) {
+        SmallVector<unsigned, 2> W;
+        if (!widths(A.getType(), W))
+          W.assign(1, 0);
+        for (unsigned X : W)
+          J.object([&] {
+            J.attribute("w", int64_t(X));
+            J.attribute("ptr", A.getType()->isPointerTy());
+            if (A.getType()->isPointerTy())
+              pointerAttributes(J, &A);
+            else
+              J.attribute("nonnull", false);
+            if (W.size() == 1)
+              writeRange(J, &A);
+          });
+      }
+    });
+  }
+
   void writeFunction(json::OStream &J) {
     J.attributeObject("function", [&] {
       J.attribute("complete", FunctionOk);
@@ -2646,21 +4145,7 @@ public:
         return;
       }
       optNode(J, "enter", Enter);
-      J.attributeArray("args", [&] {
-        for (const Argument &A : F.args()) { // one entry per scalar component, see argumentIndex
-          SmallVector<unsigned, 2> W;
-          if (!widths(A.getType(), W))
-            W.assign(1, 0);
-          for (unsigned X : W)
-            J.object([&] {
-              J.attribute("w", int64_t(X));
-              J.attribute("ptr", A.getType()->isPointerTy());
-              J.attribute("nonnull", A.getType()->isPointerTy() && A.hasNonNullAttr(/*AllowUndefOrPoison=*/false));
-              if (W.size() == 1)
-                writeRange(J, &A);
-            });
-        }
-      });
+      writeArguments(J);
       J.attributeArray("effects", [&] {
         for (const OuterEffect &X : OuterEffects)
           J.object([&] {
@@ -2698,64 +4183,85 @@ public:
   }
 
   void writeRange(json::OStream &J, const Value *V) {
-    std::optional<ConstantRange> R;
-    if (auto *A = dyn_cast<Argument>(V)) {
-      Attribute At = A->getAttribute(Attribute::Range);
-      if (At.isValid())
-        R = At.getRange();
-    } else if (auto *I = dyn_cast<LoadInst>(V)) {
-      if (MDNode *M = I->getMetadata(LLVMContext::MD_range))
-        R = getConstantRangeFromMetadata(*M);
-    }
-    if (R)
+    if (auto R = rangeOf(V))
       J.attributeArray("range", [&] {
         J.value(toString(R->getLower(), 10, false));
         J.value(toString(R->getUpper(), 10, false));
       });
   }
 
-  std::string json(unsigned Index, OptimizationLevel Level, bool Complete) {
+  static const char *levelName(OptimizationLevel Level) {
+    return Level == OptimizationLevel::O1   ? "1"
+           : Level == OptimizationLevel::O2 ? "2"
+           : Level == OptimizationLevel::O3 ? "3"
+                                            : "other";
+  }
+
+  // Inline chain of an instruction, innermost first: file:line:column<file:line:column<...
+  static std::string chain(const DILocation *D) {
+    std::string S;
+    for (; D; D = D->getInlinedAt()) {
+      if (!S.empty())
+        S += "<";
+      S += (sys::path::filename(D->getFilename()) + ":" + Twine(D->getLine()) + ":" + Twine(D->getColumn())).str();
+    }
+    return S;
+  }
+
+  std::string json(StringRef Id, unsigned Index, OptimizationLevel Level, bool Complete) {
     std::string S;
     raw_string_ostream OS(S);
     json::OStream J(OS);
     J.object([&] {
-      J.attribute("schema", "pare.loop_contract.v1");
+      J.attribute("schema", "pare.region_contract.v2");
       J.attribute("kind", L ? "loop" : "acyclic_function");
       J.attribute("contract_complete", Complete);
       J.attributeObject("metadata", [&] {
         J.attribute("module", json::fixUTF8(F.getParent()->getModuleIdentifier()));
         J.attribute("function", json::fixUTF8(F.getName()));
         J.attribute("demangled", json::fixUTF8(demangle(F.getName().str())));
+        J.attribute("region_id", json::fixUTF8(Id));
         J.attribute("hook", "vectorizer_start");
-        J.attribute("opt_level", Level == OptimizationLevel::O1   ? "1"
-                                 : Level == OptimizationLevel::O2 ? "2"
-                                 : Level == OptimizationLevel::O3 ? "3"
-                                                                  : "other");
+        J.attribute("opt_level", levelName(Level));
         J.attribute("optsize", F.hasFnAttribute(Attribute::OptimizeForSize) || F.hasFnAttribute(Attribute::MinSize));
+        const BasicBlock *H = L ? L->getHeader() : &F.getEntryBlock();
+        J.attribute("header", blockName(H, BlockId.lookup(H)));
+        J.attribute("header_block", BlockId.lookup(H));
+        J.attribute("blocks", int64_t(L ? L->getNumBlocks() : F.size()));
+        J.attribute("instructions", int64_t(Insts.size()));
+        std::string Source;
         if (L) {
-          const BasicBlock *H = L->getHeader();
           J.attribute("loop_index", int64_t(Index));
-          J.attribute("header", blockName(H, BlockId.lookup(H)));
-          J.attribute("header_block", BlockId.lookup(H));
           J.attribute("depth", int64_t(L->getLoopDepth()));
           J.attribute("innermost", L->isInnermost());
-          J.attribute("blocks", int64_t(L->getNumBlocks()));
-          J.attribute("instructions", int64_t(Insts.size()));
           J.attribute("loop_simplify_form", L->isLoopSimplifyForm());
           J.attribute("rotated", L->isRotatedForm());
-          DebugLoc D = L->getStartLoc();
-          if (D)
-            J.attribute("source", json::fixUTF8((D->getFilename() + ":" + Twine(D.getLine())).str()));
-          J.attributeArray("inlined_inner_loops", [&] {
-            for (auto &[B, T] : Inlined)
-              J.object([&] {
-                J.attribute("header", blockName(B, BlockId.lookup(B)));
-                J.attribute("trip", int64_t(T));
-              });
-          });
+          if (const Loop *Up = L->getParentLoop())
+            J.attribute("parent_header", BlockId.lookup(Up->getHeader()));
+          if (DebugLoc D = L->getStartLoc())
+            Source = (D->getFilename() + ":" + Twine(D.getLine())).str();
+        } else if (const DISubprogram *D = F.getSubprogram()) {
+          Source = (D->getFilename() + ":" + Twine(D->getLine())).str();
         }
+        if (!Source.empty())
+          J.attribute("source", json::fixUTF8(Source));
+        J.attributeArray("inlined_inner_loops", [&] {
+          for (auto &[B, T] : Inlined)
+            J.object([&] {
+              J.attribute("header", blockName(B, BlockId.lookup(B)));
+              J.attribute("trip", int64_t(T));
+            });
+        });
         if (Complete)
           writeTarget(J);
+        if (sink().Locs) {
+          StringSet<> Seen;
+          J.attributeArray("locs", [&] {
+            for (const Instruction *I : Insts)
+              if (std::string C = chain(I->getDebugLoc().get()); !C.empty() && Seen.insert(C).second)
+                J.value(json::fixUTF8(C));
+          });
+        }
       });
       if (!Complete) {
         writeUnaccounted(J);
@@ -2763,6 +4269,10 @@ public:
       }
       if (L)
         writeLoop(J);
+      else
+        writeArguments(J);
+      writeEffects(J);
+      writeExits(J);
       if (sink().FunctionMode)
         writeFunction(J);
       J.attributeObject("body", [&] {
@@ -2779,28 +4289,30 @@ public:
                     J.attribute("start", P.Start);
                     J.attribute("step", P.Step);
                     J.attribute("source", P.Source);
+                    J.attribute("nuw", P.NUW); // the SCEV flags, a hint
+                    J.attribute("nsw", P.NSW);
                   });
                 else
                   J.attribute("affine", nullptr);
               });
           });
           J.attribute("backedge", Backedge);
-          auto Pairs = [&](StringRef Key, const std::vector<std::pair<int, int>> &V) {
-            J.attributeArray(Key, [&] {
-              for (auto &[A, B] : V)
-                J.array([&] {
-                  J.value(A);
-                  J.value(B);
-                });
-            });
-          };
-          Pairs("no_poison_facts", Facts);
-          Pairs("assumes", Assumes);
-          J.attributeArray("entry_conditions", [&] {
-            for (int C : EntryConds)
-              J.value(C);
-          });
         }
+        auto Pairs = [&](StringRef Key, const std::vector<std::pair<int, int>> &V) {
+          J.attributeArray(Key, [&] {
+            for (auto &[A, B] : V)
+              J.array([&] {
+                J.value(A);
+                J.value(B);
+              });
+          });
+        };
+        Pairs("no_poison_facts", Facts);
+        Pairs("assumes", Assumes);
+        J.attributeArray("entry_conditions", [&] {
+          for (int C : EntryConds)
+            J.value(C);
+        });
         J.attributeArray("opaque", [&] {
           for (auto &[K, V] : Opaque)
             J.value(K);
@@ -2827,12 +4339,6 @@ public:
 
   void writeLoop(json::OStream &J) {
     DominatorTree &DT = AM.getResult<DominatorTreeAnalysis>(F);
-    MemorySSA *MSSA = nullptr;
-    bool AnyStore = any_of(Effects, [](const Effect &E) { return E.Store; });
-    bool AnyLoad = any_of(Effects, [](const Effect &E) { return !E.Store && StringRef(E.Kind) != "lut"; });
-    if (AnyStore && AnyLoad)
-      MSSA = &AM.getResult<MemorySSAAnalysis>(F).getMSSA();
-
     J.attributeArray("live_ins", [&] {
       for (const LiveIn &X : LiveIns)
         J.object([&] {
@@ -2852,6 +4358,9 @@ public:
     });
 
     J.attributeObject("trip", [&] {
+      J.attribute("trip_kind", Bounded ? "counted" : "transition_only"); // counts with a condition stay listed
+      // "counted" bounds the turns; a turn also has to end, which nested loops may not.
+      J.attribute("trip_bounded", Bounded);
       optNode(J, "exact", Btc);
       optNode(J, "symbolic_max", SymMax);
       if (ConstMax.empty())
@@ -2867,34 +4376,110 @@ public:
             J.attribute("count", C.Count);
             J.attribute("exact", C.Exact);
             J.attribute("source", C.Source);
+            optNode(J, "requires", C.Requires);
           });
       });
     });
+    J.attributeArray("direct_live_outs", [&] {
+      for (auto &[I, N] : DirectOuts)
+        J.array([&] {
+          for (int X : N)
+            J.value(X);
+        });
+    });
+  }
+
+  void writeLoopCall(json::OStream &J, const LoopCall &C) {
+    auto List = [&](StringRef Key, ArrayRef<int> V) {
+      J.attributeArray(Key, [&] {
+        for (int X : V)
+          J.value(X);
+      });
+    };
+    J.attribute("child", json::fixUTF8(C.Child->Id));
+    J.attribute("child_bounded", C.Child->Bounded);
+    List("args", C.Args);           // values of the child's live_ins, in order
+    List("selectors", C.Selectors); // the child leaves by its first exit whose selector is set, else by the last
+    List("exits", C.Conds);         // condition here for each exit of the child, in order
+    J.attributeArray("outs", [&] { // value here, term of the child it stands for (as of the child's last turn)
+      for (auto &[Here, There] : C.Outs)
+        J.array([&] {
+          J.value(Here);
+          J.value(There);
+        });
+    });
+    auto Memory = [&](StringRef Key, ArrayRef<const Value *> V) { // -1: anything
+      J.attributeArray(Key, [&] {
+        for (const Value *X : V)
+          J.value(object(X));
+      });
+    };
+    Memory("reads", C.Reads);
+    Memory("writes", C.Writes);
+  }
+
+  void writeEffects(json::OStream &J) {
+    MemorySSA *MSSA = nullptr;
+    int FirstStore = INT_MAX;
+    bool AnyLoad = false;
+    for (const Effect &E : Effects) {
+      if (E.Store)
+        FirstStore = std::min(FirstStore, E.Ord);
+      else
+        AnyLoad |= StringRef(E.Kind) != "lut";
+    }
+    if (L && AnyLoad && FirstStore != INT_MAX)
+      MSSA = &AM.getResult<MemorySSAAnalysis>(F).getMSSA();
 
     J.attributeArray("effects", [&] {
       for (const Effect &E : Effects)
         J.object([&] {
-          J.attribute("kind", E.Store ? "store" : "load");
+          StringRef Op = E.Op;
+          J.attribute("kind", Op);
           J.attribute("ord", E.Ord);
           J.attribute("block", E.Block);
           J.attribute("inst", E.Inst);
           J.attribute("guard", E.Guard);
-          J.attribute("addr", E.Addr);
-          J.attribute("value", E.Val);
-          J.attribute("bytes", int64_t(E.Bytes));
-          J.attribute("align", int64_t(E.Align));
           J.attribute("volatile", false);
           J.attribute("atomic", false);
-          if (E.Nontemporal)
-            J.attribute("nontemporal", true);
+          J.attribute("per_iteration_noalias_metadata", E.ScopedNoAlias);
+          if (E.Call >= 0)
+            return writeLoopCall(J, Calls[size_t(E.Call)]);
+          bool Plain = Op == "load" || Op == "store", Compare = Op == "mem_compare";
+          if (Plain) {
+            J.attribute("addr", E.Addr);
+            J.attribute("value", E.Val);
+            J.attribute("bytes", int64_t(E.Bytes));
+            J.attribute("align", int64_t(E.Align));
+            if (E.Nontemporal)
+              J.attribute("nontemporal", true);
+          } else {
+            J.attribute(E.Store ? "dst" : Compare ? "lhs" : "ptr", E.Addr);
+            if (E.Two)
+              J.attribute(Compare ? "rhs" : "src", E.Source2.Addr);
+            if (Op == "bulk_fill" || Op == "mem_find")
+              J.attribute("val", E.Val);
+            J.attribute("len", E.Len);
+            if (E.Store)
+              J.attribute("align", int64_t(E.Align));
+            if (E.Store && E.Two)
+              J.attribute("src_align", int64_t(E.SourceAlign));
+            if (Compare)
+              J.attribute("ordered", E.Signed);
+            if (!E.Store)
+              J.attribute("value", E.Result);
+          }
           J.attribute("object", object(E.Object));
           optNode(J, "object_offset", E.ObjectOffset);
           J.attribute("global", E.Global);
-          J.attribute("per_iteration_noalias_metadata", E.ScopedNoAlias);
-          bool After = !E.Store && any_of(Effects, [&](const Effect &X) { return X.Store && X.Ord < E.Ord; });
+          if (E.Two) {
+            J.attribute("second_object", object(E.Source2.Object));
+            optNode(J, "second_object_offset", E.Source2.ObjectOffset);
+            J.attribute("second_global", E.Source2.Global);
+          }
           if (!E.Store)
-            J.attribute("load_after_store", After);
-          if (MSSA && !E.Store && !E.InnerCopy)
+            J.attribute("load_after_store", FirstStore < E.Ord);
+          if (MSSA && Op == "load" && !E.InnerCopy)
             if (auto *A = dyn_cast_or_null<MemoryUse>(MSSA->getMemoryAccess(E.I))) {
               // Advisory: MemorySSA may use scoped metadata, so consumers must rely on `ord`.
               const MemoryAccess *D = A->getDefiningAccess();
@@ -2909,24 +4494,14 @@ public:
       J.attributeArray("ranges", [&] {
         for (const Effect &E : Effects)
           J.object([&] {
-            J.attribute("kind", E.Kind);
-            J.attribute("source", E.Source);
-            J.attribute("is_affine", E.Stride >= 0);
-            optNode(J, "base", E.Base);
-            optNode(J, "start", E.Start);
-            optNode(J, "stride", E.Stride);
-            if (E.Start >= 0 && G.isConst(E.Start))
-              J.attribute("start_bytes", G[E.Start].V.getSExtValue());
-            if (E.Stride >= 0 && G.isConst(E.Stride) && G[E.Stride].W == 64)
-              J.attribute("stride_bytes", G[E.Stride].V.getSExtValue());
-            optNode(J, "lo", E.Lo);
-            optNode(J, "hi", E.Hi);
-            if (E.RangeHi) {
-              J.attribute("offset_lo", int64_t(E.RangeLo));
-              J.attribute("offset_hi", int64_t(E.RangeHi));
+            if (E.Call >= 0) {
+              J.attribute("kind", "child");
+              J.attribute("extent_proved", false);
+              return;
             }
-            if (!E.Text.empty())
-              J.attribute("text", E.Text);
+            writeStream(J, E);
+            if (E.Two)
+              J.attributeObject("second", [&] { writeStream(J, E.Source2); });
           });
       });
       J.attributeArray("dependences", [&] {
@@ -2948,13 +4523,63 @@ public:
           });
       });
     });
+  }
 
+  void writeStream(json::OStream &J, const Stream &S) {
+    StringRef Kind = S.Kind;
+    bool Counted = !L || Bounded;
+    J.attribute("kind", Kind);
+    J.attribute("source", S.Source);
+    J.attribute("is_affine", S.Stride >= 0);
+    // Can the bytes touched by the whole region be named before it runs (in an acyclic region: from
+    // base and bound)? Otherwise this record says something about single accesses only.
+    J.attribute("extent_proved", Kind == "affine" ? Counted
+                                                  : Kind != "monotonic_cursor" && Kind != "in_object" && Kind != "opaque_addr");
+    optNode(J, "base", S.Base);
+    optNode(J, "start", S.Start);
+    optNode(J, "stride", S.Stride);
+    if (S.Start >= 0 && G.isConst(S.Start))
+      J.attribute("start_bytes", G[S.Start].V.getSExtValue());
+    if (S.Stride >= 0 && G.isConst(S.Stride) && G[S.Stride].W == 64)
+      J.attribute("stride_bytes", G[S.Stride].V.getSExtValue());
+    optNode(J, "lo", S.Lo);
+    optNode(J, "hi", S.Hi);
+    if (S.RangeHi) {
+      J.attribute("offset_lo", int64_t(S.RangeLo));
+      J.attribute("offset_hi", int64_t(S.RangeHi));
+    }
+    if (Kind == "bounded_symbolic") {
+      J.attribute("index", S.Index);
+      J.attribute("scale", int64_t(S.Scale));
+      J.attribute("bound", S.Bound);
+      J.attribute("inclusive", S.Inclusive);
+    }
+    if (Kind == "monotonic_cursor") {
+      J.attribute("cursor_phi", S.Cursor);
+      J.attribute("scale", int64_t(S.Scale));
+      J.attribute("max_advance", int64_t(S.Advance));
+    }
+    if (!S.Text.empty())
+      J.attribute("text", S.Text);
+  }
+
+  void writeExits(json::OStream &J) {
     J.attributeArray("exits", [&] {
       for (size_t I = 0; I < Exits.size(); ++I)
         J.object([&] {
           const ExitEdge &X = Exits[I];
+          bool Never = X.To && Cold.contains(X.To);
           J.attribute("from_block", BlockId.lookup(X.From));
-          J.attribute("to_block", BlockId.lookup(X.To));
+          if (X.To)
+            J.attribute("to_block", BlockId.lookup(X.To));
+          else
+            J.attribute("to_block", nullptr);
+          J.attribute("target_kind", Never ? "noreturn_panic" : X.To ? "normal" : "return");
+          if (Never) {
+            Panic P = panic(X.To);
+            J.attribute("noreturn_callee", json::fixUTF8(P.Callee));
+            J.attribute("effects_on_the_way", P.Effects);
+          }
           J.attribute("cond", X.Cond);
           J.attribute("ord", X.Ord);
           J.attributeArray("effects_before", [&] {
@@ -2962,23 +4587,28 @@ public:
               if (Effects[K].Ord < X.Ord)
                 J.value(int64_t(K));
           });
-          J.attributeArray("live_outs", [&] {
-            for (const ExitValue &V : ExitValues)
-              if (V.Exit == int(I))
-                J.array([&] {
-                  for (int N : V.N)
-                    J.value(N);
-                });
-          });
+          if (!X.To)
+            J.attributeArray("values", [&] {
+              for (int N : X.Values)
+                J.value(N);
+            });
+          else
+            J.attributeArray("live_outs", [&] {
+              for (const ExitValue &V : ExitValues)
+                if (V.Exit == int(I))
+                  J.array([&] {
+                    for (int N : V.N)
+                      J.value(N);
+                  });
+            });
         });
     });
-    J.attributeArray("direct_live_outs", [&] {
-      for (auto &[I, N] : DirectOuts)
-        J.array([&] {
-          for (int X : N)
-            J.value(X);
-        });
-    });
+    if (!L)
+      J.attributeArray("returns", [&] {
+        for (size_t I = 0; I < Exits.size(); ++I)
+          if (!Exits[I].To)
+            J.value(int64_t(I));
+      });
 
     J.attributeObject("accounting", [&] {
       J.attribute("instructions", int64_t(Insts.size()));
@@ -3008,29 +4638,117 @@ struct ContractPass : PassInfoMixin<ContractPass> {
     if (!S.Functions++)
       S.Module = F.getParent()->getModuleIdentifier();
     LoopInfo &LI = AM.getResult<LoopAnalysis>(F);
+    ChildMap Children;
     if (LI.empty()) {
-      if (S.FunctionMode) {
-        Extractor E(F, nullptr, AM, LI);
-        E.run();
-        E.summarizeFunction();
-        S.line(E.json(0, Level, true));
+      if (S.wantsAcyclic(F)) {
+        Extractor E(F, nullptr, AM, LI, Children);
+        bool Ok = E.run();
+        ++S.AcyclicSeen;
+        S.AcyclicComplete += Ok;
+        if (Ok && S.FunctionMode)
+          E.summarizeFunction();
+        S.line(E.json((F.getName() + "#fn").str(), 0, Level, Ok));
       }
       return PreservedAnalyses::all();
     }
     ++S.WithLoops;
     SmallVector<Loop *, 4> All = LI.getLoopsInPreorder();
-    unsigned Index = 0;
-    for (Loop *L : All) {
+    std::vector<std::string> Lines(All.size());
+    for (size_t I = All.size(); I-- > 0;) { // children before their parents
+      Loop *L = All[I];
       ++S.Loops;
       S.Innermost += L->isInnermost();
-      Extractor E(F, L, AM, LI);
+      Extractor E(F, L, AM, LI, Children);
       bool Ok = E.run();
       S.Complete += Ok;
-      if (Ok && S.FunctionMode && All.size() == 1u + L->getSubLoops().size() && !L->getParentLoop())
+      if (Ok && S.FunctionMode && LI.getTopLevelLoops().size() == 1 && !L->getParentLoop())
         E.summarizeFunction();
-      S.line(E.json(Index++, Level, Ok));
+      std::string Id = (F.getName() + "#L" + Twine(I)).str();
+      Lines[I] = E.json(Id, unsigned(I), Level, Ok);
+      if (L->getParentLoop())
+        Children[L] = E.childInfo(Id, Ok);
     }
+    for (const std::string &X : Lines)
+      S.line(X);
     return PreservedAnalyses::all();
+  }
+  static bool isRequired() { return true; }
+};
+
+// What the optimizer left behind: which loops and functions ended up with vector code. Runs last and
+// reads only. It keeps its own dominator tree and loop info, so no analysis cache is touched.
+struct PostOptPass : PassInfoMixin<PostOptPass> {
+  OptimizationLevel Level;
+  explicit PostOptPass(OptimizationLevel L) : Level(L) {}
+
+  static bool vectorial(const Instruction &I) {
+    return I.getType()->isVectorTy() || any_of(I.operands(), [](const Use &U) { return U->getType()->isVectorTy(); });
+  }
+
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    for (Function &F : M)
+      if (!F.isDeclaration() && !F.hasAvailableExternallyLinkage())
+        report(F);
+    return PreservedAnalyses::all();
+  }
+
+  void report(Function &F) {
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+    struct Count {
+      uint64_t Total = 0, Vector = 0;
+    };
+    Count All;
+    DenseMap<const Loop *, Count> Per;
+    for (const BasicBlock &B : F)
+      for (const Instruction &I : B) {
+        bool V = vectorial(I);
+        ++All.Total;
+        All.Vector += V;
+        if (const Loop *L = LI.getLoopFor(&B)) { // the innermost loop only
+          ++Per[L].Total;
+          Per[L].Vector += V;
+        }
+      }
+    // LLVM marks the vector loop and its scalar remainder alike, so the mark alone means: a remainder,
+    // or a loop that was only interleaved.
+    unsigned Scalar = 0, Vectorized = 0, Marked = 0;
+    SmallVector<std::pair<const Loop *, const char *>, 8> Kinds;
+    for (const Loop *L : LI.getLoopsInPreorder()) {
+      bool V = Per[L].Vector != 0, Mark = getBooleanLoopAttribute(L, "llvm.loop.isvectorized");
+      Vectorized += V || Mark;
+      Marked += !V && Mark;
+      Scalar += !V && !Mark;
+      Kinds.push_back({L, V ? "vector" : Mark ? "remainder" : "scalar"});
+    }
+    std::string S;
+    raw_string_ostream OS(S);
+    json::OStream J(OS);
+    J.object([&] {
+      J.attribute("schema", "pare.llvm_post_opt.v1");
+      J.attribute("module", json::fixUTF8(F.getParent()->getModuleIdentifier()));
+      J.attribute("function", json::fixUTF8(F.getName()));
+      J.attribute("demangled", json::fixUTF8(demangle(F.getName().str())));
+      J.attribute("opt_level", Extractor::levelName(Level));
+      J.attribute("scalar_loops", int64_t(Scalar));
+      J.attribute("vectorized_loops", int64_t(Vectorized));
+      J.attribute("remainder_loops", int64_t(Marked)); // counted in vectorized_loops
+      J.attribute("total_insns", int64_t(All.Total));
+      J.attribute("vector_insns", int64_t(All.Vector));
+      J.attribute("is_vectorized", LI.empty() ? All.Vector != 0 : Vectorized != Marked);
+      J.attributeArray("loops", [&] {
+        for (auto &[L, Kind] : Kinds)
+          J.object([&] {
+            J.attribute("kind", Kind);
+            if (DebugLoc D = L->getStartLoc())
+              J.attribute("source", json::fixUTF8((D->getFilename() + ":" + Twine(D.getLine())).str()));
+            J.attribute("depth", int64_t(L->getLoopDepth()));
+            J.attribute("insns", int64_t(Per[L].Total));
+            J.attribute("vector_insns", int64_t(Per[L].Vector));
+          });
+      });
+    });
+    sink().line(S);
   }
   static bool isRequired() { return true; }
 };
@@ -3044,6 +4762,20 @@ extern "C" LLVM_ATTRIBUTE_VISIBILITY_DEFAULT PassPluginLibraryInfo llvmGetPassPl
             PB.registerVectorizerStartEPCallback([](FunctionPassManager &FPM, OptimizationLevel L) {
               if (L != OptimizationLevel::O0)
                 FPM.addPass(ContractPass(L));
+            });
+            PB.registerOptimizerLastEPCallback([](ModulePassManager &MPM, OptimizationLevel L, ThinOrFullLTOPhase Phase) {
+              if (L != OptimizationLevel::O0 && Phase != ThinOrFullLTOPhase::ThinLTOPreLink && Phase != ThinOrFullLTOPhase::FullLTOPreLink)
+                MPM.addPass(PostOptPass(L));
+            });
+            PB.registerFullLinkTimeOptimizationLastEPCallback([](ModulePassManager &MPM, OptimizationLevel L) {
+              if (L != OptimizationLevel::O0)
+                MPM.addPass(PostOptPass(L));
+            });
+            PB.registerPipelineParsingCallback([](StringRef Name, ModulePassManager &MPM, ArrayRef<PassBuilder::PipelineElement>) {
+              if (Name != "pare-post-opt")
+                return false;
+              MPM.addPass(PostOptPass(OptimizationLevel::O3));
+              return true;
             });
             PB.registerPipelineParsingCallback(
                 [](StringRef Name, FunctionPassManager &FPM, ArrayRef<PassBuilder::PipelineElement>) {
