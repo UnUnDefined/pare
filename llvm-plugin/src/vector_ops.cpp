@@ -16,14 +16,14 @@ bool Extractor::evalVector(const CallInst &C, Intrinsic::ID ID, ArrayRef<Nodes> 
   auto Zx = [&](int V, unsigned Bits) { return G.mk("zext", Bits, {V}); };
   auto Sx = [&](int V, unsigned Bits) { return G.mk("sext", Bits, {V}); };
   auto Low = [&](int V, unsigned Bits) { return G.mk("trunc", Bits, {V}); };
-  auto Two = [&](const char *Op, int P, int Q) { return G.mk(Op, G[P].W, {P, Q}); };
+  auto Two = [&](OpName Op, int P, int Q) { return G.mk(Op, G[P].W, {P, Q}); };
   auto Top = [&](int V) { return G.mk("slt", 1, {V, K(G[V].W, 0)}); };
   auto Each = [&](auto Fn) {
     for (size_t J = 0; J < N; ++J)
       Out.push_back(Fn(J));
     return true;
   };
-  auto Reduce = [&](const char *Op) {
+  auto Reduce = [&](OpName Op) {
     int R = X[0];
     for (int V : ArrayRef<int>(X).drop_front())
       R = Two(Op, R, V);
@@ -39,7 +39,7 @@ bool Extractor::evalVector(const CallInst &C, Intrinsic::ID ID, ArrayRef<Nodes> 
     return Low(Two("lshr", pack(Lanes), Two("shl", At, K(Total, Log2_32(W)))), W);
   };
   // Shifts by the width or more leave zeros, or copies of the sign. In LLVM's own shifts that would be poison.
-  auto Shift = [&](StringRef Op, int V, int Count) {
+  auto Shift = [&](OpName Op, int V, int Count) {
     unsigned CW = G[Count].W;
     if (Op == "ashr") {
       int Most = K(CW, W - 1);
@@ -47,15 +47,15 @@ bool Extractor::evalVector(const CallInst &C, Intrinsic::ID ID, ArrayRef<Nodes> 
       return Two("ashr", V, resize(By, W));
     }
     if (G.isConst(Count))
-      return G[Count].V.ult(W) ? Two(Op.data(), V, resize(Count, W)) : K(W, 0);
-    return G.ite(G.mk("ult", 1, {Count, K(CW, W)}), Two(Op.data(), V, resize(Count, W)), K(W, 0));
+      return G[Count].V.ult(W) ? Two(Op, V, resize(Count, W)) : K(W, 0);
+    return G.ite(G.mk("ult", 1, {Count, K(CW, W)}), Two(Op, V, resize(Count, W)), K(W, 0));
   };
-  auto ByCount = [&](const char *Op) { // one count for all lanes, in the low 64 bits of a register
+  auto ByCount = [&](OpName Op) { // one count for all lanes, in the low 64 bits of a register
     int Count = pack(ArrayRef<int>(Y).take_front(64 / W));
     return Each([&](size_t J) { return Shift(Op, X[J], Count); });
   };
-  auto ByImmediate = [&](const char *Op) { return Each([&](size_t J) { return Shift(Op, X[J], Y[0]); }); };
-  auto ByLane = [&](const char *Op) { return Each([&](size_t J) { return Shift(Op, X[J], Y[J]); }); };
+  auto ByImmediate = [&](OpName Op) { return Each([&](size_t J) { return Shift(Op, X[J], Y[0]); }); };
+  auto ByLane = [&](OpName Op) { return Each([&](size_t J) { return Shift(Op, X[J], Y[J]); }); };
   auto Narrow = [&](bool Signed) { // saturate signed numbers to half the width, first X then Y
     APInt Lo = Signed ? APInt::getSignedMinValue(W / 2).sext(W) : APInt(W, 0);
     APInt Hi = Signed ? APInt::getSignedMaxValue(W / 2).sext(W) : APInt::getMaxValue(W / 2).zext(W);
@@ -65,7 +65,7 @@ bool Extractor::evalVector(const CallInst &C, Intrinsic::ID ID, ArrayRef<Nodes> 
           Out.push_back(Low(Two("smin", Two("smax", (*From)[J], G.cst(Lo)), G.cst(Hi)), W / 2));
     return true;
   };
-  auto MulHigh = [&](const char *Ext) {
+  auto MulHigh = [&](OpName Ext) {
     return Each([&](size_t J) {
       int P = Two("mul", G.mk(Ext, 2 * W, {X[J]}), G.mk(Ext, 2 * W, {Y[J]}));
       return Low(Two("lshr", P, K(2 * W, W)), W);

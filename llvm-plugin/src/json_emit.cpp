@@ -17,56 +17,56 @@ std::string Extractor::blockName(const BasicBlock *B, int Id) {
 }
 
 // Always there on a floating-point operation: an empty list means exactly what IEEE-754 says.
-void Extractor::fastMathList(raw_ostream &OS, unsigned Flags) {
+void Extractor::fastMathList(Json &J, unsigned Flags) {
   static const std::pair<unsigned, const char *> Names[] = {{Reassoc, "reassoc"}, {NNaN, "nnan"}, {NInf, "ninf"}, {NSZ, "nsz"},
                                                             {ARcp, "arcp"}, {Contract, "contract"}, {AFn, "afn"}};
-  OS << '[';
-  const char *Sep = "\"";
-  for (auto &[Bit, Name] : Names)
-    if (Flags & Bit)
-      OS << std::exchange(Sep, ",\"") << Name << '"';
-  OS << ']';
+  J.attributeArray("fmf", [&] {
+    for (auto &[Bit, Name] : Names)
+      if (Flags & Bit)
+        J.value(Name);
+  });
 }
 
-void Extractor::writeNodes(json::OStream &J) {
+void Extractor::writeNodes(Json &J) {
   static const std::pair<unsigned, const char *> Names[] = {
       {NUW, "nuw"}, {NSW, "nsw"}, {Exact, "exact"}, {Disjoint, "disjoint"},
       {NNeg, "nneg"}, {SameSign, "samesign"}, {InBounds, "inbounds"}};
   constexpr unsigned Plain = NUW | NSW | Exact | Disjoint | NNeg | SameSign | InBounds;
-  // Plain text: this and the roles are most of the output, and nothing in them needs escaping.
-  rawArray(J, "nodes", G.N, [&](raw_ostream &OS, const Node &X) {
-    OS << "{\"op\":\"" << X.Op << "\",\"w\":" << X.W;
-    if (!X.A.empty()) {
-      const char *Sep = ",\"a\":[";
-      for (int A : X.A)
-        OS << std::exchange(Sep, ",") << A;
-      OS << ']';
-    }
-    if (StringRef(X.Op) == "const") {
-      OS << ",\"v\":\"";
-      X.V.print(OS, false);
-      OS << '"';
-    }
-    if (X.Op == StringRef("fcmp"))
-      OS << ",\"pred\":\"" << CmpInst::getPredicateName(CmpInst::Predicate(X.Aux)) << '"';
-    else if (X.Aux >= 0)
-      OS << ",\"x\":" << X.Aux;
-    if (X.Flags & ~Plain) {
-      OS << ",\"fmf\":";
-      fastMathList(OS, X.Flags);
-    }
-    if (X.Flags & Plain) {
-      const char *Sep = ",\"f\":[\"";
-      for (auto &[Bit, Name] : Names)
-        if (X.Flags & Bit)
-          OS << std::exchange(Sep, "\",\"") << Name;
-      OS << "\"]";
-    }
-    OS << '}';
+  J.attributeArray("nodes", [&] {
+    for (const Node &X : G.N) // this and the roles are most of the output
+      J.object([&] {
+        OpName Op = X.Op;
+        J.raw("\"op\":\"");
+        J.raw(Op.text());
+        J.raw("\",\"w\":");
+        J.number(X.W);
+        if (!X.A.empty())
+          numbers(J, "a", X.A);
+        if (Op == "const") {
+          J.raw(",\"v\":\"");
+          if (X.V.getActiveBits() < 64)
+            J.number(int64_t(X.V.getZExtValue()));
+          else
+            J.raw(toString(X.V, 10, false));
+          J.raw('"');
+        }
+        if (Op == "fcmp")
+          J.attribute("pred", CmpInst::getPredicateName(CmpInst::Predicate(X.Aux)));
+        else if (X.Aux >= 0)
+          J.attribute("x", X.Aux);
+        if (X.Flags & ~Plain)
+          fastMathList(J, X.Flags);
+        if (X.Flags & Plain)
+          J.attributeArray("f", [&] {
+            for (auto &[Bit, Name] : Names)
+              if (X.Flags & Bit)
+                J.value(Name);
+          });
+      });
   });
 }
 
-void Extractor::optNode(json::OStream &J, StringRef Key, int N) {
+void Extractor::optNode(Json &J, StringRef Key, int N) {
   if (N >= 0)
     J.attribute(Key, N);
   else
@@ -74,7 +74,7 @@ void Extractor::optNode(json::OStream &J, StringRef Key, int N) {
 }
 
 // Where V is made: the number of the block and of the instruction in it. The same in all regions of the function.
-void Extractor::place(json::OStream &J, StringRef Key, const Value *V) {
+void Extractor::place(Json &J, StringRef Key, const Value *V) {
   if (auto *I = dyn_cast<Instruction>(V))
     J.attributeArray(Key, [&] {
       J.value(BlockId.lookup(I->getParent()));
@@ -82,7 +82,7 @@ void Extractor::place(json::OStream &J, StringRef Key, const Value *V) {
     });
 }
 
-void Extractor::pointerAttributes(json::OStream &J, const Value *V, bool Holds) {
+void Extractor::pointerAttributes(Json &J, const Value *V, bool Holds) {
   if (!V->getType()->isPointerTy())
     return;
   bool CanBeNull = true, CanBeFreed = true;
@@ -131,28 +131,14 @@ int Extractor::object(const Value *V) {
   return int(Objects.size()) - 1;
 }
 
-void Extractor::writeGlobals(json::OStream &J) {
+void Extractor::writeGlobals(Json &J) {
   J.attributeArray("globals", [&] {
-    for (const GlobalInfo &X : Globals)
-      J.object([&] {
-        J.attribute("name", json::fixUTF8(X.G->getName()));
-        J.attribute("variable", X.Variable);
-        J.attribute("global_mutable", X.Variable && !X.Constant);
-        J.attribute("interposable", X.Interposable);
-        J.attribute("externally_initialized", X.ExternInit);
-        J.attribute("definitive_initializer", X.Definitive);
-        J.attribute("thread_local", X.ThreadLocal);
-        J.attribute("immutable", X.Immutable);
-        J.attribute("size", int64_t(X.Size));
-        if (X.HasBytes)
-          J.attribute("bytes", toHex(X.Bytes, true));
-        else
-          J.attribute("bytes", nullptr);
-      });
+    for (const GlobalInfo *X : Globals)
+      J.json(X->Json);
   });
 }
 
-void Extractor::writeObjects(json::OStream &J) {
+void Extractor::writeObjects(Json &J) {
   J.attributeArray("objects", [&] {
     for (size_t I = 0; I < Objects.size(); ++I)
       J.object([&] {
@@ -183,21 +169,8 @@ void Extractor::writeObjects(json::OStream &J) {
   });
 }
 
-void Extractor::writeTarget(json::OStream &J) {
-  const TargetInfo &T = targetInfo(F);
-  J.attributeObject("target", [&] {
-    J.attribute("triple", F.getParent()->getTargetTriple().str());
-    J.attribute("cpu", T.Cpu);
-    J.attribute("features_attribute", T.Attr);
-    J.attributeArray("enabled", [&] {
-      for (const std::string &S : T.Enabled)
-        J.value(S);
-    });
-  });
-}
-
 // One entry per scalar component, see argumentIndex.
-void Extractor::writeArguments(json::OStream &J) {
+void Extractor::writeArguments(Json &J) {
   J.attributeArray("args", [&] {
     for (const Argument &A : F.args()) {
       SmallVector<unsigned, 2> W;
@@ -218,7 +191,7 @@ void Extractor::writeArguments(json::OStream &J) {
   });
 }
 
-void Extractor::writeFunction(json::OStream &J) {
+void Extractor::writeFunction(Json &J) {
   J.attributeObject("function", [&] {
     J.attribute("complete", FunctionOk);
     if (!FunctionOk) {
@@ -235,7 +208,7 @@ void Extractor::writeFunction(json::OStream &J) {
           J.attribute("guard", X.Guard);
           if (StringRef(X.Kind) == "call") {
             auto *C = cast<CallInst>(X.I);
-            J.attribute("callee", C->getCalledFunction() ? json::fixUTF8(C->getCalledFunction()->getName()) : "<indirect>");
+            J.attribute("callee", C->getCalledFunction() ? C->getCalledFunction()->getName() : "<indirect>");
             J.attribute("noreturn", C->doesNotReturn());
             return;
           }
@@ -257,13 +230,13 @@ void Extractor::writeFunction(json::OStream &J) {
                 J.value(N);
             });
           else
-            J.attribute("callee", json::fixUTF8(X.Callee));
+            J.attribute("callee", X.Callee);
         });
     });
   });
 }
 
-void Extractor::writeRange(json::OStream &J, const Value *V) {
+void Extractor::writeRange(Json &J, const Value *V) {
   if (auto R = rangeOf(V))
     J.attributeArray("range", [&] {
       J.value(toString(R->getLower(), 10, false));
@@ -290,10 +263,7 @@ std::string Extractor::chain(const DILocation *D) {
 }
 
 std::string Extractor::json(StringRef Id, unsigned Index, OptimizationLevel Level, bool Complete, bool OnDemand) {
-  std::string S;
-  raw_string_ostream OS(S);
-  OS.SetBufferSize(1 << 14); // json::quote writes single characters
-  json::OStream J(OS);
+  Json J(Complete ? 4096 + 64 * G.N.size() + 32 * Insts.size() + 1024 * Effects.size() : 1024); // about what most take
   J.object([&] {
     J.attribute("schema", "pare.region_contract.v2");
     J.attribute("kind", L ? "loop" : Seg ? "straight_block" : LI.empty() ? "acyclic_function" : "function");
@@ -305,10 +275,8 @@ std::string Extractor::json(StringRef Id, unsigned Index, OptimizationLevel Leve
     if (!Skip.empty())
       writeFallback(J);
     J.attributeObject("metadata", [&] {
-      J.attribute("module", json::fixUTF8(F.getParent()->getModuleIdentifier()));
-      J.attribute("function", json::fixUTF8(F.getName()));
-      J.attribute("demangled", json::fixUTF8(demangle(F.getName().str())));
-      J.attribute("region_id", json::fixUTF8(Id));
+      J.raw(Info.Names);
+      J.attribute("region_id", Id);
       J.attribute("hook", Ctx && Ctx->AtOnce ? "optimizer_early" : "vectorizer_start");
       if (OnDemand)
         J.attribute("on_demand", true); // written because another region refers to it
@@ -344,7 +312,7 @@ std::string Extractor::json(StringRef Id, unsigned Index, OptimizationLevel Leve
         Source = (D->getFilename() + ":" + Twine(D->getLine())).str();
       }
       if (!Source.empty())
-        J.attribute("source", json::fixUTF8(Source));
+        J.attribute("source", Source);
       J.attributeArray("inlined_inner_loops", [&] {
         for (auto &[B, T] : Inlined)
           J.object([&] {
@@ -357,13 +325,15 @@ std::string Extractor::json(StringRef Id, unsigned Index, OptimizationLevel Leve
           for (const InlinedCall &X : InlinedCalls)
             J.object([&] {
               J.attribute("inst", X.Inst);
-              J.attribute("callee", json::fixUTF8(X.X->Fn->getName()));
+              J.attribute("callee", X.X->Fn->getName());
               J.attribute("instructions", int64_t(X.X->Own));
               J.attribute("depth", int64_t(X.Depth));
             });
         });
-      if (Complete)
-        writeTarget(J);
+      if (Complete) {
+        J.key("target");
+        J.raw(Info.Target.Json);
+      }
       if (Complete && sink().Undef) {
         J.attribute("has_undef", hasUndef());
         J.attribute("undef_decides", UndefDecides); // not only a start value nobody reads or a result
@@ -375,7 +345,7 @@ std::string Extractor::json(StringRef Id, unsigned Index, OptimizationLevel Leve
         J.attributeArray("locs", [&] {
           for (const Instruction *I : Insts)
             if (std::string C = chain(I->getDebugLoc().get()); !C.empty() && Seen.insert(C).second)
-              J.value(json::fixUTF8(C));
+              J.value(C);
         });
       }
     });
@@ -404,11 +374,8 @@ std::string Extractor::json(StringRef Id, unsigned Index, OptimizationLevel Leve
                 place(J, "made_at", P.P);
               J.attribute("init", P.Init);
               J.attribute("next", P.Next);
-              if (unsigned Fl = sink().Float ? fastMath(*P.P) : 0) {
-                J.attributeBegin("fmf");
-                J.rawValue([&](raw_ostream &OS) { fastMathList(OS, Fl); });
-                J.attributeEnd();
-              }
+              if (unsigned Fl = sink().Float ? fastMath(*P.P) : 0)
+                fastMathList(J, Fl);
               if (P.Step >= 0)
                 J.attributeObject("affine", [&] {
                   J.attribute("start", P.Start);
@@ -448,22 +415,21 @@ std::string Extractor::json(StringRef Id, unsigned Index, OptimizationLevel Leve
     writeGlobals(J);
     writeUnaccounted(J);
   });
-  OS.flush();
-  return S;
+  return J.text().str();
 }
 
-void Extractor::reasons(json::OStream &J, StringRef Key, const std::vector<std::pair<int, Reason>> &List) {
+void Extractor::reasons(Json &J, StringRef Key, const std::vector<std::pair<int, Reason>> &List) {
   J.attributeArray(Key, [&] {
     for (auto &[I, R] : List)
       J.object([&] {
         J.attribute("inst", I);
         J.attribute("reason", R.Code);
-        J.attribute("detail", json::fixUTF8(R.Detail));
+        J.attribute("detail", R.Detail);
       });
   });
 }
 
-void Extractor::writeLoop(json::OStream &J) {
+void Extractor::writeLoop(Json &J) {
   DominatorTree &DT = AM.getResult<DominatorTreeAnalysis>(F);
   J.attributeArray("live_ins", [&] {
     for (const LiveIn &X : LiveIns)
@@ -472,7 +438,7 @@ void Extractor::writeLoop(json::OStream &J) {
         J.attribute("kind", X.PhiEntry ? "phi_entry" : valueKind(X.V));
         J.attribute("ptr", X.V->getType()->isPointerTy());
         if (X.V->hasName())
-          J.attribute("name", json::fixUTF8(X.V->getName()));
+          J.attribute("name", X.V->getName());
         if (auto *A = dyn_cast<Argument>(X.V))
           J.attribute("arg", int64_t(A->getArgNo()));
         if (sink().Blocks)
@@ -525,7 +491,7 @@ void Extractor::writeLoop(json::OStream &J) {
     });
 }
 
-void Extractor::writeLoopCall(json::OStream &J, const LoopCall &C) {
+void Extractor::writeLoopCall(Json &J, const LoopCall &C) {
   auto List = [&](StringRef Key, ArrayRef<int> V) {
     J.attributeArray(Key, [&] {
       for (int X : V)
@@ -533,7 +499,7 @@ void Extractor::writeLoopCall(json::OStream &J, const LoopCall &C) {
     });
   };
   if (C.Fn) {
-    J.attribute("callee", json::fixUTF8(C.Fn->Id));
+    J.attribute("callee", C.Fn->Id);
     J.attribute("callee_bounded", C.Fn->Bounded);
     J.attribute("can_panic", C.Fn->CanPanic);
     J.attributeArray("arg_objects", [&] { // per argument of the function: what it points into, -1 if unknown
@@ -541,7 +507,7 @@ void Extractor::writeLoopCall(json::OStream &J, const LoopCall &C) {
         J.value(object(V));
     });
   } else {
-    J.attribute("child", json::fixUTF8(C.Child->Id));
+    J.attribute("child", C.Child->Id);
     J.attribute("child_bounded", C.Child->Bounded);
   }
   List("args", C.Args);           // values of the child's live_ins or of the function's args, in order
@@ -567,7 +533,7 @@ void Extractor::writeLoopCall(json::OStream &J, const LoopCall &C) {
   Memory("writes", C.Writes);
 }
 
-void Extractor::writeEffects(json::OStream &J) {
+void Extractor::writeEffects(Json &J) {
   MemorySSA *MSSA = nullptr;
   int FirstStore = INT_MAX;
   bool AnyLoad = false;
@@ -674,7 +640,7 @@ void Extractor::writeEffects(json::OStream &J) {
   });
 }
 
-void Extractor::writeStream(json::OStream &J, const Stream &S) {
+void Extractor::writeStream(Json &J, const Stream &S) {
   StringRef Kind = S.Kind;
   bool Counted = !L || Bounded;
   J.attribute("kind", Kind);
@@ -712,7 +678,7 @@ void Extractor::writeStream(json::OStream &J, const Stream &S) {
     J.attribute("text", S.Text);
 }
 
-void Extractor::writeExits(json::OStream &J) {
+void Extractor::writeExits(Json &J) {
   J.attributeArray("exits", [&] {
     for (size_t I = 0; I < Exits.size(); ++I)
       J.object([&] {
@@ -727,7 +693,7 @@ void Extractor::writeExits(json::OStream &J) {
         J.attribute("target_kind", Never ? "noreturn_panic" : comesBack(X) ? "return" : Skip.contains(X.To) ? "fallback" : "normal");
         if (Never) {
           Panic P = X.Thrown ? Panic{X.Callee, X.Acts} : panic(X.To);
-          J.attribute("noreturn_callee", json::fixUTF8(P.Callee));
+          J.attribute("noreturn_callee", P.Callee);
           J.attribute("effects_on_the_way", P.Effects);
         }
         if (X.Thrown)
@@ -771,15 +737,19 @@ void Extractor::writeExits(json::OStream &J) {
 
   J.attributeObject("accounting", [&] {
     J.attribute("instructions", int64_t(Insts.size()));
-    rawArray(J, "roles", seq<size_t>(0, Insts.size()), [&](raw_ostream &OS, size_t I) {
-      OS << "[\"" << Insts[I]->getOpcodeName() << "\",";
-      if (Role[I])
-        OS << '"' << Role[I] << '"';
-      else
-        OS << "null";
-      for (int N : RoleNodes[I])
-        OS << ',' << N;
-      OS << ']';
+    J.attributeArray("roles", [&] {
+      for (size_t I = 0; I < Insts.size(); ++I)
+        J.array([&] {
+          J.raw('"');
+          J.raw(Insts[I]->getOpcodeName());
+          J.raw('"');
+          if (Role[I])
+            J.value(Role[I]);
+          else
+            J.value(nullptr);
+          for (int N : RoleNodes[I])
+            J.value(N);
+        });
     });
   });
 }

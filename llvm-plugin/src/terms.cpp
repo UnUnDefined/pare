@@ -38,7 +38,7 @@ int Graph::merge(int A, int B) {
     return A;
   if (complement(A, B))
     return tru();
-  auto IsAnd = [&](int X) { return StringRef((*this)[X].Op) == "and"; };
+  auto IsAnd = [&](int X) { return (*this)[X].Op == "and"; };
   for (int S = 0; S < 2; ++S, std::swap(A, B)) {
     if (IsAnd(B) && ((*this)[B].A[0] == A || (*this)[B].A[1] == A))
       return A; // absorption
@@ -53,7 +53,7 @@ int Graph::merge(int A, int B) {
   return -1;
 }
 
-int Graph::fold(StringRef Op, unsigned W, ArrayRef<int> A, unsigned Flags) {
+int Graph::fold(OpName Op, unsigned W, ArrayRef<int> A, unsigned Flags) {
   if (Op == "ite") {
     if (isTrue(A[0]))
       return A[1];
@@ -77,10 +77,10 @@ int Graph::fold(StringRef Op, unsigned W, ArrayRef<int> A, unsigned Flags) {
   if (Op == "not") {
     if (isConst(A[0]))
       return cst(~(*this)[A[0]].V);
-    return StringRef((*this)[A[0]].Op) == "not" ? (*this)[A[0]].A[0] : -1;
+    return (*this)[A[0]].Op == "not" ? (*this)[A[0]].A[0] : -1;
   }
   if (A.size() == 1) {
-    if (Op == "trunc" && StringRef((*this)[A[0]].Op) == "zext" && (*this)[(*this)[A[0]].A[0]].W == W)
+    if (Op == "trunc" && (*this)[A[0]].Op == "zext" && (*this)[(*this)[A[0]].A[0]].W == W)
       return (*this)[A[0]].A[0];
     if (!isConst(A[0]))
       return ((Op == "zext" || Op == "sext" || Op == "trunc") && (*this)[A[0]].W == W) ? A[0] : -1;
@@ -100,11 +100,11 @@ int Graph::fold(StringRef Op, unsigned W, ArrayRef<int> A, unsigned Flags) {
   if (Op == "ne")
     return lnot(mk("eq", 1, {P, Q}, Flags));
   if (Op == "ugt" || Op == "sgt")
-    return mk(Op == "ugt" ? "ult" : "slt", 1, {Q, P}, Flags);
+    return mk(Op == "ugt" ? OpName("ult") : OpName("slt"), 1, {Q, P}, Flags);
   if (Op == "uge" || Op == "sge")
-    return lnot(mk(Op == "uge" ? "ult" : "slt", 1, {P, Q}, Flags));
+    return lnot(mk(Op == "uge" ? OpName("ult") : OpName("slt"), 1, {P, Q}, Flags));
   if (Op == "ule" || Op == "sle")
-    return lnot(mk(Op == "ule" ? "ult" : "slt", 1, {Q, P}, Flags));
+    return lnot(mk(Op == "ule" ? OpName("ult") : OpName("slt"), 1, {Q, P}, Flags));
   bool C0 = isConst(A[0]), C1 = isConst(A[1]);
   if (C0 && C1) {
     const APInt X = (*this)[A[0]].V, Y = (*this)[A[1]].V;
@@ -135,11 +135,11 @@ int Graph::fold(StringRef Op, unsigned W, ArrayRef<int> A, unsigned Flags) {
       return B(X.slt(Y));
     return -1;
   }
-  if (Op == "eq" && StringRef((*this)[P].Op) == "ite" && ((*this)[P].A[1] == Q || (*this)[P].A[2] == Q)) {
+  if (Op == "eq" && (*this)[P].Op == "ite" && ((*this)[P].A[1] == Q || (*this)[P].A[2] == Q)) {
     int C = (*this)[P].A[0], X = (*this)[P].A[1], Y = (*this)[P].A[2]; // which of two pointers is it
     return X == Q ? ite(C, tru(), mk("eq", 1, {Y, Q})) : ite(C, mk("eq", 1, {X, Q}), tru());
   }
-  if (Op == "eq" && C1 && StringRef((*this)[P].Op) == "ite") {
+  if (Op == "eq" && C1 && (*this)[P].Op == "ite") {
     int C = (*this)[P].A[0], X = (*this)[P].A[1], Y = (*this)[P].A[2];
     if (isConst(X) || isConst(Y)) { // a null check on an Option decides which arm was taken
       int E = mk("eq", 1, {X, Q}), N = mk("eq", 1, {Y, Q});
@@ -232,30 +232,9 @@ const char *Extractor::typeReason(Type *T) {
 
 int Extractor::global(const GlobalValue *GV) {
   for (size_t I = 0; I < Globals.size(); ++I)
-    if (Globals[I].G == GV)
+    if (Globals[I]->G == GV)
       return int(I);
-  GlobalInfo Info;
-  Info.G = GV;
-  Info.Interposable = GV->isInterposable();
-  Info.ThreadLocal = GV->isThreadLocal();
-  if (auto *V = dyn_cast<GlobalVariable>(GV)) {
-    Info.Variable = true;
-    Info.Constant = V->isConstant();
-    Info.ExternInit = V->isExternallyInitialized();
-    Info.Definitive = V->hasDefinitiveInitializer();
-    if (V->getValueType()->isSized())
-      Info.Size = DL.getTypeAllocSize(V->getValueType()).getFixedValue();
-    Info.Immutable = Info.Constant && Info.Definitive && !Info.ExternInit && !Info.Interposable && !Info.ThreadLocal;
-    if (Info.Immutable && Info.Size && Info.Size <= (1u << 20)) {
-      std::string B(Info.Size, '\0');
-      uint64_t Store = DL.getTypeStoreSize(V->getValueType()).getFixedValue();
-      if (Store == Info.Size && constantBytes(V->getInitializer(), DL, B, 0, Info.Size)) {
-        Info.HasBytes = true;
-        Info.Bytes = std::move(B);
-      }
-    }
-  }
-  Globals.push_back(std::move(Info));
+  Globals.push_back(&Common.of(GV, DL));
   return int(Globals.size()) - 1;
 }
 
@@ -280,7 +259,7 @@ APInt Extractor::top(int N, unsigned Depth) {
   APInt All = APInt::getMaxValue(X.W);
   if (Depth > 12)
     return All;
-  StringRef Op = X.Op;
+  OpName Op = X.Op;
   auto T = [&](unsigned I) { return top(X.A[I], Depth + 1); };
   if (Op == "const")
     return X.V;
@@ -331,15 +310,15 @@ APInt Extractor::top(int N, unsigned Depth) {
 // The literals of a conjunction, looking through and / not-or.
 SmallVector<int, 8> Extractor::conjuncts(ArrayRef<int> True) {
   SmallVector<int, 8> Work(True.begin(), True.end()), Out;
-  DenseSet<int> Seen;
+  SmallDenseSet<int, 16> Seen;
   while (!Work.empty()) {
     int C = Work.pop_back_val();
     if (C < 0 || G.isConst(C) || !Seen.insert(C).second)
       continue;
-    int X = StringRef(G[C].Op) == "not" ? G[C].A[0] : -1;
-    if (StringRef(G[C].Op) == "and") {
+    int X = G[C].Op == "not" ? G[C].A[0] : -1;
+    if (G[C].Op == "and") {
       Work.append(G[C].A.begin(), G[C].A.end());
-    } else if (X >= 0 && StringRef(G[X].Op) == "or") {
+    } else if (X >= 0 && G[X].Op == "or") {
       int P = G[X].A[0], Q = G[X].A[1];
       Work.push_back(G.lnot(P));
       Work.push_back(G.lnot(Q));
@@ -353,34 +332,32 @@ SmallVector<int, 8> Extractor::conjuncts(ArrayRef<int> True) {
 // Rewrite N under the assumption that every condition in True holds.
 // Narrow: only what decides about undefined values matters, numbers without one in them stay as they are.
 int Extractor::assuming(int N, ArrayRef<int> True, bool Narrow) {
-  DenseMap<int, int> Known;
+  ++Round;
   int T = G.tru(), Fa = G.fls();
   for (int C : conjuncts(True)) {
-    Known[C] = T;
-    if (StringRef(G[C].Op) == "not")
-      Known[G[C].A[0]] = Fa;
+    replace(C, T);
+    if (G[C].Op == "not")
+      replace(G[C].A[0], Fa);
   }
   unsigned Budget = 512;
-  return rebuild(N, Known, Budget, Narrow);
+  return rebuild(N, Budget, Narrow);
 }
 
-int Extractor::rebuild(int N, DenseMap<int, int> &Known, unsigned &Budget, bool Narrow) {
-  auto It = Known.find(N);
-  if (It != Known.end())
-    return It->second;
+int Extractor::rebuild(int N, unsigned &Budget, bool Narrow) {
+  if (size_t(N) < Replaced.size() && Replaced[size_t(N)].first == Round)
+    return Replaced[size_t(N)].second;
   if (G[N].A.empty() || !Budget || (Narrow && G[N].W > 1 && !mentionsUndef(N)))
     return N;
   --Budget;
   SmallVector<int, 3> A(G[N].A.begin(), G[N].A.end());
   bool Changed = false;
   for (int &X : A) {
-    int Y = rebuild(X, Known, Budget, Narrow);
+    int Y = rebuild(X, Budget, Narrow);
     Changed |= Y != X;
     X = Y;
   }
-  Node Old = G[N];
-  int R = Changed ? G.mk(Old.Op, Old.W, A, Old.Flags, Old.Aux) : N;
-  Known[N] = R;
+  int R = Changed ? G.mk(G[N].Op, G[N].W, A, G[N].Flags, G[N].Aux) : N;
+  replace(N, R);
   return R;
 }
 
@@ -399,7 +376,7 @@ int Extractor::definedUnder(int N, ArrayRef<int> True, unsigned &Budget) {
     return N;
   --Budget;
   const Node X = G[N];
-  StringRef Op = X.Op;
+  OpName Op = X.Op;
   auto Under = [&](int M, int C) { return definedUnder(M, C, Budget); };
   SmallVector<int, 3> A(X.A.begin(), X.A.end());
   bool Junction = X.W == 1 && (Op == "and" || Op == "or");
@@ -492,7 +469,7 @@ bool Extractor::hasUndef() {
 SmallVector<int, 8> Extractor::implied(int N, unsigned Depth) {
   SmallVector<int, 8> Out;
   for (int C : conjuncts({N})) {
-    if (StringRef(G[C].Op) != "or" || Depth >= 6) {
+    if (G[C].Op != "or" || Depth >= 6) {
       Out.push_back(C);
       continue;
     }
@@ -509,7 +486,7 @@ unsigned Extractor::lowZeros(int N, unsigned Depth) {
   const Node X = G[N]; // a copy, definition() may add terms
   if (G.isConst(N))
     return X.V.countr_zero();
-  StringRef Op = X.Op;
+  OpName Op = X.Op;
   if (Op == "livein" && Depth <= 12) {
     int D = definition(X.Aux);
     return D < 0 || D == N ? 0 : lowZeros(D, Depth + 1);
@@ -539,57 +516,6 @@ unsigned fastMath(const Value &V) {
   FastMathFlags F = Op->getFastMathFlags();
   return (F.noNaNs() ? NNaN : 0u) | (F.noInfs() ? NInf : 0u) | (F.noSignedZeros() ? NSZ : 0u) | (F.allowReciprocal() ? ARcp : 0u) |
          (F.allowContract() ? Contract : 0u) | (F.approxFunc() ? AFn : 0u) | (F.allowReassoc() ? Reassoc : 0u);
-}
-
-// Returns false for undef, poison, padding we do not know, and relocated pointers.
-bool constantBytes(const Constant *C, const DataLayout &DL, std::string &Out, uint64_t At, uint64_t End) {
-  Type *T = C->getType();
-  uint64_t Size = DL.getTypeStoreSize(T).getFixedValue();
-  if (At + Size > End)
-    return false;
-  if (C->isNullValue()) {
-    std::fill_n(Out.begin() + At, Size, '\0');
-    return true;
-  }
-  auto PutInt = [&](const APInt &V) {
-    if (V.getBitWidth() % 8)
-      return false;
-    for (uint64_t I = 0; I < Size; ++I)
-      Out[At + I] = char(V.extractBitsAsZExtValue(8, unsigned(I * 8)));
-    return true;
-  };
-  if (auto *CI = dyn_cast<ConstantInt>(C); CI && T->isIntegerTy())
-    return PutInt(CI->getValue());
-  if (auto *CF = dyn_cast<ConstantFP>(C); CF && T->isFloatingPointTy() && Size * 8 == T->getPrimitiveSizeInBits())
-    return PutInt(CF->getValueAPF().bitcastToAPInt());
-  if (auto *CD = dyn_cast<ConstantDataSequential>(C)) {
-    uint64_t Step = DL.getTypeAllocSize(CD->getElementType()).getFixedValue();
-    for (unsigned I = 0, E = CD->getNumElements(); I != E; ++I)
-      if (!constantBytes(CD->getElementAsConstant(I), DL, Out, At + I * Step, End))
-        return false;
-    return true;
-  }
-  if (auto *CA = dyn_cast<ConstantArray>(C)) {
-    uint64_t Step = DL.getTypeAllocSize(CA->getType()->getElementType()).getFixedValue();
-    for (unsigned I = 0, E = CA->getNumOperands(); I != E; ++I)
-      if (!constantBytes(CA->getOperand(I), DL, Out, At + I * Step, End))
-        return false;
-    return true;
-  }
-  if (auto *CS = dyn_cast<ConstantStruct>(C)) {
-    const StructLayout *SL = DL.getStructLayout(CS->getType());
-    uint64_t Covered = 0;
-    for (unsigned I = 0, E = CS->getNumOperands(); I != E; ++I) {
-      uint64_t Off = SL->getElementOffset(I).getFixedValue();
-      if (Off != Covered) // padding has no defined value
-        return false;
-      if (!constantBytes(CS->getOperand(I), DL, Out, At + Off, End))
-        return false;
-      Covered = Off + DL.getTypeStoreSize(CS->getOperand(I)->getType()).getFixedValue();
-    }
-    return Covered == SL->getSizeInBytes().getFixedValue();
-  }
-  return false;
 }
 
 } // namespace pare

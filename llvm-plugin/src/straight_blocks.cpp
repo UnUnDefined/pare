@@ -22,7 +22,6 @@ Reason Extractor::obstacle(const Instruction &I) {
 // Splits what is in no loop of its own, and in no loop that has a contract, into segments. Refused instructions
 // turned out to have no terms after all.
 std::vector<Segment> Extractor::segments(const SmallPtrSetImpl<const Loop *> &Covered, const SmallPtrSetImpl<const Instruction *> &Refused) {
-  findCold(F, Cold);
   std::vector<Segment> Out;
   DenseMap<const BasicBlock *, int> EndsIn; // the segment that the terminator of the block is part of, or -1
   ReversePostOrderTraversal<const Function *> Order(&F);
@@ -94,7 +93,7 @@ bool Extractor::runSegment() {
 
 bool Extractor::handOver() {
   const DominatorTree &DT = AM.getResult<DominatorTreeAnalysis>(F);
-  std::vector<SmallPtrSet<const BasicBlock *, 16>> Later; // for each way: the blocks that can still run from the start
+  std::vector<const BitVector *> Later; // for each way: the blocks that can still run, null if none
   std::vector<Nodes> Returned(Exits.size());
   for (size_t I = 0; I < Exits.size(); ++I) {
     ExitEdge &X = Exits[I];
@@ -106,20 +105,7 @@ bool Extractor::handOver() {
     if (It != Ways.end())
       continue;
     Ways.push_back({X.To, X.Stop});
-    Later.emplace_back();
-    SmallVector<const BasicBlock *, 16> Work;
-    auto Add = [&](const BasicBlock *B) {
-      if (Later.back().insert(B).second)
-        Work.push_back(B);
-    };
-    if (X.To)
-      Add(X.To);
-    else if (X.Stop)
-      for (const BasicBlock *B : successors(X.Stop->getParent()))
-        Add(B);
-    while (!Work.empty())
-      for (const BasicBlock *B : successors(Work.pop_back_val()))
-        Add(B);
+    Later.push_back(X.To ? &Info.from(X.To) : X.Stop ? &Info.after(X.Stop->getParent()) : nullptr);
   }
   if (Ways.empty()) {
     reject("no_exit", "");
@@ -185,7 +171,7 @@ bool Extractor::handOver() {
       if (X.Goes < 0 || !DT.dominates(V->getParent(), X.From))
         continue;
       if (any_of(Uses, [&](auto &U) {
-            return Later[size_t(X.Goes)].contains(U.first) || (X.Stop && X.Stop->getParent() == U.first && !U.second->comesBefore(X.Stop));
+            return (Later[size_t(X.Goes)] && Later[size_t(X.Goes)]->test(U.first->getNumber())) || (X.Stop && X.Stop->getParent() == U.first && !U.second->comesBefore(X.Stop));
           }))
         Where.push_back(I);
     }
@@ -212,7 +198,7 @@ bool Extractor::handOver() {
 }
 
 // The arguments of a segment, and what it hands over.
-void Extractor::writeInputs(json::OStream &J) {
+void Extractor::writeInputs(Json &J) {
   J.attributeArray("args", [&] {
     for (auto &[V, C] : Inputs)
       J.object([&, V = V, C = C] {

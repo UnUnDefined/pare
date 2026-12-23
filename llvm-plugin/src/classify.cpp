@@ -28,6 +28,17 @@ const TargetInfo &targetInfo(const Function &F) {
         for (const SubtargetFeatureKV *KV : STI->getEnabledProcessorFeatures())
           It->second.Enabled.push_back(KV->key());
     }
+    Json J(2048);
+    J.object([&] {
+      J.attribute("triple", T.str());
+      J.attribute("cpu", Cpu);
+      J.attribute("features_attribute", Attr);
+      J.attributeArray("enabled", [&] {
+        for (const std::string &S : It->second.Enabled)
+          J.value(S);
+      });
+    });
+    It->second.Json = J.text().str();
   }
   return It->second;
 }

@@ -311,9 +311,9 @@ void Extractor::termFacts(ArrayRef<std::pair<int, int>> From) {
     if (N < 0)
       continue;
     const Node X = G[N];
-    if (StringRef(X.Op) == "livein")
+    if (X.Op == "livein")
       Work.push_back({definition(X.Aux), Guard});
-    else if (StringRef(X.Op) == "phi" && G.isTrue(Guard)) // looked at in every turn, so in the first
+    else if (X.Op == "phi" && G.isTrue(Guard)) // looked at in every turn, so in the first
       Work.push_back({Phis[size_t(X.Aux)].Init, Guard});
     if (X.A.empty() || G.isFalse(Guard) || Barrier.contains(N))
       continue;
@@ -321,7 +321,7 @@ void Extractor::termFacts(ArrayRef<std::pair<int, int>> From) {
     if (is_contained(Guards, Guard) || is_contained(Guards, G.tru()) || Guards.size() >= 4)
       continue;
     Guards.push_back(Guard);
-    StringRef Op = X.Op;
+    OpName Op = X.Op;
     if (Op == "freeze")
       continue;
     fact(N, Guard);
@@ -387,11 +387,11 @@ void Extractor::poisonFacts() {
     }
     for (int X : N) {
       fact(X, Guard);
-      if (StringRef(G[X].Op) == "gep") { // the scaled index is no IR value of its own
+      if (G[X].Op == "gep") { // the scaled index is no IR value of its own
         int Y = G[X].A[1];
         fact(Y, Guard);
         for (int Z : SmallVector<int, 3>(G[Y].A.begin(), G[Y].A.end()))
-          if (StringRef(G[Y].Op) == "add" && StringRef(G[Z].Op) == "mul")
+          if (G[Y].Op == "add" && G[Z].Op == "mul")
             fact(Z, Guard);
       }
     }
@@ -451,10 +451,6 @@ Extractor::Panic Extractor::panic(const BasicBlock *From) {
 }
 
 bool Extractor::run() {
-  unsigned B = 0;
-  for (const BasicBlock &BB : F)
-    BlockId[&BB] = int(B++);
-  findCold(F, Cold);
   if (!Skip.empty())
     spread();
   auto Own = [&](const BasicBlock *BB) { return Seg || LI.getLoopFor(BB) == L; };

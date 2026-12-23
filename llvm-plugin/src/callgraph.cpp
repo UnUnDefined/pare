@@ -415,9 +415,11 @@ bool Extractor::describe(Callee &X) {
 
 // Blocks from which the function cannot return: every path ends in a panic, an abort or an unwind.
 void findCold(const Function &F, SmallPtrSetImpl<const BasicBlock *> &Cold) {
+  auto Walk = post_order(&F);
+  const std::vector<const BasicBlock *> Order(Walk.begin(), Walk.end());
   for (bool Changed = true; Changed;) {
     Changed = false;
-    for (const BasicBlock *B : post_order(&F)) {
+    for (const BasicBlock *B : Order) {
       const Instruction *T = B->getTerminator();
       if (!Cold.contains(B) && (isa<UnreachableInst, ResumeInst>(T) ||
                                 (!succ_empty(B) && all_of(successors(B), [&](const BasicBlock *S) { return Cold.contains(S); })))) {
@@ -450,7 +452,7 @@ bool CallGraphInfo::step(Callee &X) {
   ++Depth;
   Touched.push_back({&F, Used::of(F, FAM)});
   LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
-  auto E = std::make_unique<Extractor>(F, nullptr, FAM, LI, X.Loops, this);
+  auto E = std::make_unique<Extractor>(F, nullptr, FAM, LI, X.Loops, Common, this);
   bool Ok = E->run() && E->describe(X), Straight = LI.empty();
   if (Ok) {
     X.Step = Callee::Yes;

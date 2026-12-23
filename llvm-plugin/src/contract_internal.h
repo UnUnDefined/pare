@@ -2,6 +2,9 @@
 // how it is switched on. Everything is hidden inside the shared object (-fvisibility=hidden).
 #pragma once
 
+#include "json_writer.h"
+
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -22,7 +25,6 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Passes/OptimizationLevel.h"
-#include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <atomic>
@@ -31,6 +33,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -97,52 +100,85 @@ enum Flag : unsigned {
 constexpr unsigned Poisons = NUW | NSW | Exact | Disjoint | NNeg | SameSign | InBounds | NNaN | NInf;
 unsigned fastMath(const Value &V);
 
+// The name of an operator, compared and hashed as one number: its first eight characters. All names in OPS, IEEE and LEAVES
+// of schema.py differ in those.
+class OpName {
+  uint64_t Key = 0;
+  const char *Text = "";
+  template <size_t N, size_t... I> static constexpr uint64_t pack(const char (&S)[N], std::index_sequence<I...>) {
+    return ((I + 1 < N ? uint64_t(uint8_t(S[I + 1 < N ? I : 0])) << (8 * I) : 0) | ...);
+  }
+
+public:
+  template <size_t N> constexpr OpName(const char (&S)[N]) : Key(pack(S, std::make_index_sequence<8>())), Text(S) {}
+  template <typename T, std::enable_if_t<std::is_same_v<T, const char *>, int> = 0> OpName(const T &S) : Text(S) {
+    for (unsigned I = 0; I < 8 && S[I]; ++I)
+      Key |= uint64_t(uint8_t(S[I])) << (8 * I);
+  }
+  const char *text() const { return Text; }
+  uint64_t key() const { return Key; }
+  friend bool operator==(const OpName &A, const OpName &B) { return A.Key == B.Key; }
+  friend bool operator!=(const OpName &A, const OpName &B) { return A.Key != B.Key; }
+};
+
+// The operands of a term, at most three.
+class Operands {
+  int X[3] = {0, 0, 0};
+  unsigned Count = 0;
+
+public:
+  Operands() = default;
+  Operands(ArrayRef<int> A) : Count(unsigned(A.size())) {
+    if (A.size() > 3)
+      report_fatal_error("pare_contract: a term with more than three operands");
+    std::copy(A.begin(), A.end(), X);
+  }
+  const int *begin() const { return X; }
+  const int *end() const { return X + Count; }
+  int *begin() { return X; }
+  int *end() { return X + Count; }
+  size_t size() const { return Count; }
+  bool empty() const { return !Count; }
+  int operator[](size_t I) const { return X[I]; }
+  int &operator[](size_t I) { return X[I]; }
+  operator ArrayRef<int>() const { return {X, Count}; }
+  bool operator==(const Operands &O) const { return Count == O.Count && X[0] == O.X[0] && X[1] == O.X[1] && X[2] == O.X[2]; }
+};
+
 struct Node {
-  const char *Op;
+  OpName Op;
   unsigned W;
-  SmallVector<int, 3> A;
+  Operands A;
   unsigned Flags = 0;
   int Aux = -1;
-  APInt V = APInt(1, 0);
   bool Inv = true; // does not depend on the iteration (no phi, load or counter below it)
+  APInt V = APInt(1, 0);
 };
 
 class Graph {
 public:
   std::vector<Node> N;
-  DenseMap<size_t, SmallVector<int, 1>> Index;
 
   const Node &operator[](int I) const { return N[size_t(I)]; }
   bool full() const { return N.size() > MaxNodes; }
 
   // Forget every node made after the graph had M nodes.
   void rollback(size_t M) {
-    for (; N.size() > M; N.pop_back())
-      Index[hash(N.back())].pop_back(); // buckets are in creation order
+    for (; N.size() > M; N.pop_back()) // the last one made is in nobody's way in the table
+      Table[slot(N.back())] = -1;
   }
 
-  int cst(const APInt &V) {
-    Node X{"const", V.getBitWidth(), {}};
-    X.V = V;
-    return intern(std::move(X));
-  }
+  int cst(const APInt &V) { return intern({"const", V.getBitWidth(), {}, 0, -1, true, V}); }
   int cst(unsigned W, uint64_t V) { return cst(APInt(W, V, false, true)); }
-  int leaf(const char *Op, unsigned W, int Aux, bool Inv) {
-    Node X{Op, W, {}};
-    X.Aux = Aux;
-    X.Inv = Inv;
-    return intern(std::move(X));
-  }
-  bool isConst(int I) const { return StringRef((*this)[I].Op) == "const"; }
+  int leaf(OpName Op, unsigned W, int Aux, bool Inv) { return intern({Op, W, {}, 0, Aux, Inv}); }
+  bool isConst(int I) const { return (*this)[I].Op == "const"; }
   bool isTrue(int I) const { return isConst(I) && (*this)[I].W == 1 && (*this)[I].V.isOne(); }
   bool isFalse(int I) const { return isConst(I) && (*this)[I].W == 1 && (*this)[I].V.isZero(); }
 
-  int mk(const char *Op, unsigned W, ArrayRef<int> A, unsigned Flags = 0, int Aux = -1) {
+  int mk(OpName Op, unsigned W, ArrayRef<int> A, unsigned Flags = 0, int Aux = -1) {
     if (int F = fold(Op, W, A, Flags); F >= 0)
       return F;
-    Node X{Op, W, SmallVector<int, 3>(A.begin(), A.end())};
-    X.Flags = Flags;
-    X.Aux = Aux;
+    Node X{Op, W, A, Flags, Aux};
     for (int I : A)
       X.Inv &= (*this)[I].Inv;
     return intern(std::move(X));
@@ -158,28 +194,46 @@ public:
 
 private:
   bool complement(int A, int B) const {
-    auto Neg = [&](int X, int Y) { return StringRef((*this)[X].Op) == "not" && (*this)[X].A[0] == Y; };
+    auto Neg = [&](int X, int Y) { return (*this)[X].Op == "not" && (*this)[X].A[0] == Y; };
     return Neg(A, B) || Neg(B, A);
   }
   int merge(int A, int B);
 
-  int fold(StringRef Op, unsigned W, ArrayRef<int> A, unsigned Flags);
+  int fold(OpName Op, unsigned W, ArrayRef<int> A, unsigned Flags);
 
-  static size_t hash(const Node &X) {
-    hash_code H = hash_combine(StringRef(X.Op), X.W, X.Flags, X.Aux, hash_combine_range(X.A.begin(), X.A.end()));
-    return size_t(StringRef(X.Op) == "const" ? hash_combine(H, hash_value(X.V)) : H);
-  }
-  int intern(Node X) {
-    auto &Bucket = Index[hash(X)];
-    for (int I : Bucket) {
-      const Node &Y = N[size_t(I)];
-      if (StringRef(Y.Op) == X.Op && Y.W == X.W && Y.Flags == X.Flags && Y.Aux == X.Aux && Y.A == X.A &&
-          (StringRef(X.Op) != "const" || Y.V == X.V))
+  // Where each term is: open addressing, a power of two of places, -1 where there is none.
+  std::vector<int> Table = std::vector<int>(256, -1);
+
+  // The place of a term like X, or the free one where it belongs.
+  size_t slot(const Node &X) const {
+    uint64_t H = X.Op.key() ^ (uint64_t(X.W) << 32 | unsigned(X.Aux));
+    for (uint64_t V : {uint64_t(unsigned(X.A[0])) << 32 | unsigned(X.A[1]), uint64_t(unsigned(X.A[2])) << 32 | X.Flags})
+      H = (H ^ H >> 29) * 0x9e3779b97f4a7c15u + V;
+    const bool Const = X.Op == "const";
+    if (Const)
+      for (unsigned I = 0; I < X.V.getNumWords(); ++I)
+        H = (H ^ H >> 29) * 0x9e3779b97f4a7c15u + X.V.getRawData()[I];
+    H = (H ^ H >> 32) * 0xd6e8feb86659fd93u;
+    for (size_t I = (H ^ H >> 32) & (Table.size() - 1);; I = (I + 1) & (Table.size() - 1)) {
+      if (Table[I] < 0)
+        return I;
+      const Node &Y = (*this)[Table[I]];
+      if (Y.Op == X.Op && Y.W == X.W && Y.Flags == X.Flags && Y.Aux == X.Aux && Y.A == X.A && (!Const || Y.V == X.V))
         return I;
     }
+  }
+  int intern(Node &&X) {
+    size_t At = slot(X);
+    if (Table[At] >= 0)
+      return Table[At];
+    if (N.size() * 2 >= Table.size()) { // the terms go in again in the order they were made, which `rollback` relies on
+      Table.assign(Table.size() * 4, -1);
+      for (size_t I = 0; I < N.size(); ++I)
+        Table[slot(N[I])] = int(I);
+      At = slot(X);
+    }
     N.push_back(std::move(X));
-    Bucket.push_back(int(N.size()) - 1);
-    return int(N.size()) - 1;
+    return Table[At] = int(N.size()) - 1;
   }
 };
 
@@ -189,6 +243,7 @@ struct GlobalInfo {
   bool ThreadLocal = false, Immutable = false, HasBytes = false;
   uint64_t Size = 0;
   std::string Bytes;
+  std::string Json; // this as JSON
 };
 
 // Returns false for undef, poison, padding we do not know, and relocated pointers.
@@ -200,6 +255,7 @@ bool constantBytes(const Constant *C, const DataLayout &DL, std::string &Out, ui
 struct TargetInfo {
   std::string Cpu, Attr;
   std::vector<std::string> Enabled;
+  std::string Json; // this as JSON
 };
 const TargetInfo &targetInfo(const Function &F);
 
@@ -404,12 +460,59 @@ template <typename... As> struct Caches {
 };
 using Used = Caches<DominatorTreeAnalysis, LoopAnalysis, ScalarEvolutionAnalysis, MemorySSAAnalysis, AAManager, AssumptionAnalysis, BasicAA>;
 
+// -- what regions have in common (shared.cpp) -------------------------------------------------
+
+// A function can have hundreds of regions. This is worked out for the first of them.
+struct FunctionInfo {
+  DenseMap<const BasicBlock *, int> BlockId;
+  SmallPtrSet<const BasicBlock *, 8> Cold; // blocks that can only end in a panic
+  std::string Names;                       // of the module and the function, as members of a JSON object
+  const TargetInfo &Target;
+
+  explicit FunctionInfo(const Function &F);
+  // The blocks that can run once B does, B included, or once B is over. By BasicBlock::getNumber().
+  const BitVector &from(const BasicBlock *B) { return reach(From, B, B); }
+  const BitVector &after(const BasicBlock *B) { return reach(After, B, nullptr); }
+
+private:
+  using Reach = std::map<const BasicBlock *, BitVector>;
+  Reach From, After;
+  static const BitVector &reach(Reach &Known, const BasicBlock *B, const BasicBlock *First);
+};
+
+// Valid only as long as no other pass runs.
+class Shared {
+public:
+  FunctionInfo &of(const Function &F) {
+    auto &X = Functions[&F];
+    if (!X)
+      X = std::make_unique<FunctionInfo>(F);
+    return *X;
+  }
+  const GlobalInfo &of(const GlobalValue *GV, const DataLayout &DL) {
+    auto &X = Globals[GV];
+    if (!X)
+      X = std::make_unique<GlobalInfo>(describe(GV, DL));
+    return *X;
+  }
+  void clear() {
+    Functions.clear();
+    Globals.clear();
+  }
+
+private:
+  DenseMap<const Function *, std::unique_ptr<FunctionInfo>> Functions;
+  DenseMap<const GlobalValue *, std::unique_ptr<GlobalInfo>> Globals;
+  static GlobalInfo describe(const GlobalValue *GV, const DataLayout &DL);
+};
+
 // The functions of a module that have a body, callees before callers, and what is known about each.
 class CallGraphInfo {
 public:
   std::vector<Callee *> Order;
   std::vector<std::pair<Function *, unsigned>> Touched; // analysed for a caller, and what was cached before
   bool AtOnce = false;                                  // no function changes while this is in use
+  Shared Common;
 
   CallGraphInfo(Module &M, FunctionAnalysisManager &FAM, OptimizationLevel Level) : FAM(FAM), Level(Level) {
     for (Function &F : M)
@@ -448,9 +551,9 @@ private:
 
 class Extractor {
 public:
-  Extractor(Function &F, Loop *L, FunctionAnalysisManager &AM, LoopInfo &LI, const ChildMap &Children, CallGraphInfo *Ctx = nullptr)
-      : F(F), L(L), AM(AM), LI(LI), Children(Children), DL(F.getDataLayout()),
-        TLI(AM.getResult<TargetLibraryAnalysis>(F)), Ctx(Ctx) {}
+  Extractor(Function &F, Loop *L, FunctionAnalysisManager &AM, LoopInfo &LI, const ChildMap &Children, Shared &Common, CallGraphInfo *Ctx = nullptr)
+      : F(F), L(L), AM(AM), LI(LI), Children(Children), DL(F.getDataLayout()), TLI(AM.getResult<TargetLibraryAnalysis>(F)),
+        Common(Common), Info(Common.of(F)), Ctx(Ctx), BlockId(Info.BlockId), Cold(Info.Cold) {}
 
   Function &F;
   Loop *L; // null for a whole function
@@ -460,13 +563,16 @@ public:
   const ChildMap &Children;
   const DataLayout &DL;
   const TargetLibraryInfo &TLI;
+  Shared &Common;
+  FunctionInfo &Info;
   CallGraphInfo *Ctx; // null: every call is one too many
+  const DenseMap<const BasicBlock *, int> &BlockId;
+  const SmallPtrSet<const BasicBlock *, 8> &Cold; // blocks that can only end in a panic
   ScalarEvolution *SE = nullptr;
 
   Graph G;
   Env Body{true}, Outer{false};
   DenseMap<const Instruction *, int> InstId;
-  DenseMap<const BasicBlock *, int> BlockId;
   std::vector<const Instruction *> Insts;
   std::vector<const char *> Role;
   std::vector<Nodes> RoleNodes;
@@ -475,7 +581,7 @@ public:
   std::vector<ExitEdge> Exits;
   std::vector<Phi> Phis;
   std::vector<LiveIn> LiveIns;
-  std::vector<GlobalInfo> Globals;
+  std::vector<const GlobalInfo *> Globals;
   std::vector<std::pair<int, int>> Assumes, Facts;
   std::vector<std::pair<int, int>> Uses; // (term, guard): undefined behaviour if poison under guard
   std::vector<LoopCall> Calls;
@@ -504,7 +610,6 @@ public:
   bool Bounded = false; // some exit has a count without conditions
   std::string ConstMax, BtcText;
   bool UsesInner = false;
-  SmallPtrSet<const BasicBlock *, 8> Cold; // blocks that can only end in a panic
   SmallPtrSet<const BasicBlock *, 8> Reached; // whole functions: blocks that can be reached at all
 
   // The mode "guarded_fast_path": an edge into one of these blocks is an exit, what follows is not described.
@@ -587,7 +692,7 @@ public:
   int Undefs = 0;
   bool Entering = false; // what is evaluated now is evaluated before the loop
   int undefined(unsigned W, bool Turning);
-  bool isUndef(int N) const { return StringRef(G[N].Op) == "undef"; }
+  bool isUndef(int N) const { return G[N].Op == "undef"; }
   // Does an undefined value go into N? Remembered for each term, of which the operands always come first.
   std::vector<bool> UndefBelow;
   bool mentionsUndef(int N);
@@ -754,7 +859,15 @@ public:
   SmallVector<int, 8> conjuncts(ArrayRef<int> True);
 
   int assuming(int N, ArrayRef<int> True, bool Narrow = false);
-  int rebuild(int N, DenseMap<int, int> &Known, unsigned &Budget, bool Narrow);
+  // What terms are replaced by, for one call of `assuming`. An array, since it is asked for every operand.
+  std::vector<std::pair<unsigned, int>> Replaced;
+  unsigned Round = 0;
+  void replace(int N, int By) {
+    if (size_t(N) >= Replaced.size())
+      Replaced.resize(G.N.size());
+    Replaced[size_t(N)] = {Round, By};
+  }
+  int rebuild(int N, unsigned &Budget, bool Narrow);
 
   void affinePhis();
 
@@ -900,46 +1013,37 @@ public:
 
   static std::string blockName(const BasicBlock *B, int Id);
 
-  static void fastMathList(raw_ostream &OS, unsigned Flags);
+  static void fastMathList(Json &J, unsigned Flags);
 
-  void writeNodes(json::OStream &J);
-  template <typename Range, typename Fn> static void rawArray(json::OStream &J, StringRef Key, const Range &R, Fn Write) {
-    J.attributeBegin(Key);
-    J.rawValue([&](raw_ostream &OS) {
-      OS << '[';
-      const char *Sep = "";
-      for (const auto &X : R) {
-        OS << std::exchange(Sep, ",");
-        Write(OS, X);
-      }
-      OS << ']';
+  void writeNodes(Json &J);
+  static void numbers(Json &J, StringRef Key, ArrayRef<int> V) {
+    J.attributeArray(Key, [&] {
+      for (int X : V)
+        J.value(X);
     });
-    J.attributeEnd();
   }
+  void optNode(Json &J, StringRef Key, int N);
 
-  void optNode(json::OStream &J, StringRef Key, int N);
+  void place(Json &J, StringRef Key, const Value *V);
+  void writeInputs(Json &J);
 
-  void place(json::OStream &J, StringRef Key, const Value *V);
-  void writeInputs(json::OStream &J);
-
-  void pointerAttributes(json::OStream &J, const Value *V, bool Holds = true);
+  void pointerAttributes(Json &J, const Value *V, bool Holds = true);
 
   static const char *valueKind(const Value *V);
 
   std::vector<const Value *> Objects;
   int object(const Value *V);
 
-  void writeGlobals(json::OStream &J);
+  void writeGlobals(Json &J);
 
-  void writeObjects(json::OStream &J);
+  void writeObjects(Json &J);
 
-  void writeTarget(json::OStream &J);
 
-  void writeArguments(json::OStream &J);
+  void writeArguments(Json &J);
 
-  void writeFunction(json::OStream &J);
+  void writeFunction(Json &J);
 
-  void writeRange(json::OStream &J, const Value *V);
+  void writeRange(Json &J, const Value *V);
 
   static const char *levelName(OptimizationLevel Level);
 
@@ -947,19 +1051,19 @@ public:
 
   std::string json(StringRef Id, unsigned Index, OptimizationLevel Level, bool Complete, bool OnDemand = false);
 
-  void writeFallback(json::OStream &J);
-  void writeUnaccounted(json::OStream &J) { reasons(J, "unaccounted", Unaccounted); }
-  void reasons(json::OStream &J, StringRef Key, const std::vector<std::pair<int, Reason>> &List);
+  void writeFallback(Json &J);
+  void writeUnaccounted(Json &J) { reasons(J, "unaccounted", Unaccounted); }
+  void reasons(Json &J, StringRef Key, const std::vector<std::pair<int, Reason>> &List);
 
-  void writeLoop(json::OStream &J);
+  void writeLoop(Json &J);
 
-  void writeLoopCall(json::OStream &J, const LoopCall &C);
+  void writeLoopCall(Json &J, const LoopCall &C);
 
-  void writeEffects(json::OStream &J);
+  void writeEffects(Json &J);
 
-  void writeStream(json::OStream &J, const Stream &S);
+  void writeStream(Json &J, const Stream &S);
 
-  void writeExits(json::OStream &J);
+  void writeExits(Json &J);
 };
 
 // If calls are all that keeps E from describing its region: the same region up to the first of them.

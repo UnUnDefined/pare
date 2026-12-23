@@ -14,7 +14,7 @@ int Extractor::pointerOf(const Linear &X, const Value *Object) {
   for (auto &[A, C] : X.C) {
     if (!C.isOne() || !Pointers.contains(A) || (L && !G[A].Inv))
       continue;
-    if (StringRef(G[A].Op) == "livein" && LiveIns[size_t(G[A].Aux)].V == Object)
+    if (G[A].Op == "livein" && LiveIns[size_t(G[A].Aux)].V == Object)
       return A;
     if (Any < 0)
       Any = A;
@@ -49,7 +49,7 @@ bool Extractor::follows(int N, int Base, int Offset) const {
       int X = Work.pop_back_val();
       if (!Seen.insert(X).second)
         continue;
-      if (StringRef(G[X].Op) == "call_out")
+      if (G[X].Op == "call_out")
         Leaves.insert(X);
       Work.append(G[X].A.begin(), G[X].A.end());
     }
@@ -61,10 +61,10 @@ bool Extractor::follows(int N, int Base, int Offset) const {
 
 void Extractor::footprint(Stream &S, bool Load, bool InnerCopy, int Guard) {
   // A load from a table whose contents are fixed: the whole table bounds it.
-  if (Load && S.Bytes && S.Global >= 0 && Globals[size_t(S.Global)].Immutable && S.ObjectOffset >= 0) {
+  if (Load && S.Bytes && S.Global >= 0 && Globals[size_t(S.Global)]->Immutable && S.ObjectOffset >= 0) {
     S.Kind = "lut";
     S.Source = "initializer";
-    S.RangeHi = Globals[size_t(S.Global)].Size;
+    S.RangeHi = Globals[size_t(S.Global)]->Size;
     return;
   }
   Now = Guard;
@@ -183,9 +183,9 @@ bool Extractor::bounded(Stream &S, const Linear &A, int Guard) {
   SmallVector<int, 8> Known{Guard};
   Known.append(EntryConds.begin(), EntryConds.end());
   for (int C : conjuncts(Known)) {
-    bool Neg = StringRef(G[C].Op) == "not";
+    bool Neg = G[C].Op == "not";
     const Node Y = G[Neg ? G[C].A[0] : C];
-    if (StringRef(Y.Op) != "ult")
+    if (Y.Op != "ult")
       continue;
     int Index = Y.A[Neg ? 1 : 0], Bound = Y.A[Neg ? 0 : 1]; // x < n, or not n < x
     if (G[Index].Inv || (L && !G[Bound].Inv))
@@ -193,7 +193,7 @@ bool Extractor::bounded(Stream &S, const Linear &A, int Guard) {
     if (G[Index].W < 64) { // the address uses the widened index
       int Wide = -1;
       for (int V : Var)
-        if (StringRef(G[V].Op) == "zext" && G[V].A[0] == Index)
+        if (G[V].Op == "zext" && G[V].A[0] == Index)
           Wide = V;
       if (Wide < 0)
         continue;
@@ -215,7 +215,7 @@ bool Extractor::cursor(Stream &S, const Linear &A) {
   int P = -1;
   for (auto &[N, C] : A.C)
     if (!G[N].Inv) {
-      if (P >= 0 || StringRef(G[N].Op) != "phi" || C.ugt(1u << 20))
+      if (P >= 0 || G[N].Op != "phi" || C.ugt(1u << 20))
         return false;
       P = N;
     }
@@ -239,7 +239,7 @@ bool Extractor::cursor(Stream &S, const Linear &A) {
 
 // N = P + d with 0 <= d <= Most on every path?
 bool Extractor::advance(int N, int P, APInt &Most, unsigned Depth) {
-  if (StringRef(G[N].Op) == "ite" && Depth < 16) {
+  if (G[N].Op == "ite" && Depth < 16) {
     int X = G[N].A[1], Y = G[N].A[2];
     APInt A(64, 0), B(64, 0);
     if (!advance(X, P, A, Depth + 1) || !advance(Y, P, B, Depth + 1))
@@ -250,7 +250,7 @@ bool Extractor::advance(int N, int P, APInt &Most, unsigned Depth) {
   Linear X;
   if (!linear(N, X, P, false, true) || !X.Step.isZero())
     return false;
-  if (X.C.size() == 1 && X.C.begin()->second.isOne() && StringRef(G[X.C.begin()->first].Op) == "ite" && Depth < 16) {
+  if (X.C.size() == 1 && X.C.begin()->second.isOne() && G[X.C.begin()->first].Op == "ite" && Depth < 16) {
     if (!advance(X.C.begin()->first, P, Most, Depth + 1))
       return false;
     Most += X.K;

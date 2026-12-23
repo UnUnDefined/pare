@@ -499,7 +499,7 @@ bool Extractor::splitTable(const Instruction &I, const Value *Ptr, uint64_t Byte
     if (!GV)
       return false;
     int Id = global(GV);
-    if (!Globals[size_t(Id)].Immutable || !Globals[size_t(Id)].HasBytes)
+    if (!Globals[size_t(Id)]->Immutable || !Globals[size_t(Id)]->HasBytes)
       return false;
     Tables.push_back({Id, C});
   }
@@ -515,7 +515,7 @@ bool Extractor::splitTable(const Instruction &I, const Value *Ptr, uint64_t Byte
     Pointers.insert(Table);
     int Is = K + 1 < Tables.size() ? G.mk("eq", 1, {R[0], G.mk("gep", 64, {Table, G.cst(C)})}) : G.tru();
     Effect X = effect(I, "load", G.land(Rest, Is));
-    X.Object = Globals[size_t(Id)].G;
+    X.Object = Globals[size_t(Id)]->G;
     X.Global = Id;
     X.Bytes = Bytes;
     X.Align = Align;
@@ -762,7 +762,7 @@ bool Extractor::evalCall(const CallInst &C, Env &E, int Guard) {
     E.Map[&C] = std::move(N);
     return true;
   };
-  auto Simple = [&](const char *Op, unsigned N) {
+  auto Simple = [&](OpName Op, unsigned N) {
     if (!Lanes(N))
       return false;
     Nodes Out;
@@ -774,7 +774,7 @@ bool Extractor::evalCall(const CallInst &C, Env &E, int Guard) {
     }
     return Def(Out);
   };
-  auto Overflow = [&](const char *Op, const char *Ov) {
+  auto Overflow = [&](OpName Op, OpName Ov) {
     if (!Lanes(2))
       return false;
     Nodes Out, Flags;
@@ -946,7 +946,7 @@ bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
   };
   SmallVector<Nodes, 3> A;
   // Applies one operator to every lane; the operands have as many lanes as the result or W says.
-  auto EachLane = [&](const char *Op, bool Test, unsigned Flags) {
+  auto EachLane = [&](OpName Op, bool Test, unsigned Flags) {
     Nodes N;
     for (size_t J = 0; J < W.size(); ++J) {
       SmallVector<int, 2> X;

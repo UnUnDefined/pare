@@ -47,7 +47,7 @@ bool Extractor::fallback() {
 // The part of the region that the contract does not describe, and how it is left for it.
 // The region is only what happens until one of these exits is taken. There a call would come that has no
 // contract, and nothing is said about what it does.
-void Extractor::writeFallback(json::OStream &J) {
+void Extractor::writeFallback(Json &J) {
   auto Each = [&](auto Get) {
     for (size_t I = 0; I < Exits.size(); ++I)
       if (Exits[I].To && Skip.contains(Exits[I].To))
@@ -64,7 +64,7 @@ void Extractor::writeFallback(json::OStream &J) {
 std::unique_ptr<Extractor> withoutCalls(const Extractor &E) {
   if (!E.Ctx || !E.OnlyCalls)
     return nullptr;
-  auto Fast = std::make_unique<Extractor>(E.F, E.L, E.AM, E.LI, E.Children, E.Ctx);
+  auto Fast = std::make_unique<Extractor>(E.F, E.L, E.AM, E.LI, E.Children, E.Common, E.Ctx);
   Fast->Skip.insert(E.Blocked.begin(), E.Blocked.end());
   Fast->Blockers = E.Unaccounted;
   return Fast->run() ? std::move(Fast) : nullptr;

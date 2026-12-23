@@ -166,7 +166,7 @@ int Extractor::scevNodeImpl(const SCEV *S) {
   unsigned W = T->isPointerTy() ? 64 : T->getIntegerBitWidth();
   if (W > 128)
     return -1;
-  auto Chain = [&](const char *Op) {
+  auto Chain = [&](OpName Op) {
     int R = -1;
     for (const SCEV *O : S->operands()) {
       int X = scevNode(O);
@@ -251,14 +251,14 @@ bool Extractor::linear(int N, Linear &Out, int Self, bool Expand, bool Any, unsi
   Out = Linear(X.W);
   if (X.W > 64 || X.W < 8 || Depth > 64)
     return false;
-  StringRef Op = X.Op;
+  OpName Op = X.Op;
   APInt One(X.W, 1);
   auto Sub = [&](int M, Linear &R) { return linear(M, R, Self, Expand, Any, Depth + 1); };
   if (Op == "const") {
     Out.K = X.V;
     return true;
   }
-  if (Op == "iter" || (Op == "trunc" && StringRef(G[X.A[0]].Op) == "iter")) {
+  if (Op == "iter" || (Op == "trunc" && G[X.A[0]].Op == "iter")) {
     Out.Step = One;
     return true;
   }
@@ -298,8 +298,8 @@ bool Extractor::linear(int N, Linear &Out, int Self, bool Expand, bool Any, unsi
     unsigned Need = Op == "zext" ? NUW : NSW;
     auto Wide = [&](int M) { return G.mk(X.Op, 64, {M}); };
     auto Ext = [&](const APInt &V) { return Op == "zext" ? V.zext(64) : V.sext(64); };
-    if ((StringRef(Y.Op) == "add" && (Y.Flags & Need) && flagsHold(X.A[0])) ||
-        (StringRef(Y.Op) == "or" && Op == "zext" && (Y.Flags & Disjoint) && flagsHold(X.A[0]))) {
+    if ((Y.Op == "add" && (Y.Flags & Need) && flagsHold(X.A[0])) ||
+        (Y.Op == "or" && Op == "zext" && (Y.Flags & Disjoint) && flagsHold(X.A[0]))) {
       Linear A, B;
       if (!Sub(Wide(Y.A[0]), A) || !Sub(Wide(Y.A[1]), B))
         return false;
@@ -307,14 +307,14 @@ bool Extractor::linear(int N, Linear &Out, int Self, bool Expand, bool Any, unsi
       Out.add(B, One);
       return true;
     }
-    if (StringRef(Y.Op) == "mul" && G.isConst(Y.A[1]) && (Y.Flags & Need) && flagsHold(X.A[0])) {
+    if (Y.Op == "mul" && G.isConst(Y.A[1]) && (Y.Flags & Need) && flagsHold(X.A[0])) {
       Linear A;
       if (!Sub(Wide(Y.A[0]), A))
         return false;
       Out.add(A, Ext(G[Y.A[1]].V));
       return true;
     }
-    if (StringRef(Y.Op) == "phi" && X.A[0] != Self && !CountedExits.empty()) {
+    if (Y.Op == "phi" && X.A[0] != Self && !CountedExits.empty()) {
       const Phi P = Phis[size_t(Y.Aux)];
       Linear A;
       if (P.Step >= 0 && G.isConst(P.Step) && (Op == "zext" ? P.NUW : P.NSW) && Sub(Wide(P.Start), A)) {
@@ -416,7 +416,7 @@ bool Extractor::saturating(Phi &P) {
   SmallVector<int, 8> Work{P.Next};
   for (unsigned Steps = 0; !Work.empty() && Steps < 64 && Cond < 0; ++Steps) {
     int X = Work.pop_back_val();
-    StringRef Op = G[X].Op;
+    OpName Op = G[X].Op;
     if (Op == "ite" || (Op == "zext" && G[G[X].A[0]].W == 1))
       Cond = G[X].A[0];
     else
@@ -443,7 +443,7 @@ bool Extractor::saturating(Phi &P) {
 
 // X says A != B; Out = A - B over live-in definitions.
 bool Extractor::unequal(int X, Linear &Out) {
-  if (StringRef(G[X].Op) != "not" || StringRef(G[G[X].A[0]].Op) != "eq")
+  if (G[X].Op != "not" || G[G[X].A[0]].Op != "eq")
     return false;
   X = G[X].A[0];
   Linear A, B;
@@ -574,9 +574,9 @@ bool Extractor::runLoop() {
 int Extractor::countFrom(int X, bool &Exact, int &Requires) {
   Exact = true;
   Requires = -1;
-  bool Neg = StringRef(G[X].Op) == "not";
+  bool Neg = G[X].Op == "not";
   const Node Y = G[Neg ? G[X].A[0] : X];
-  StringRef Op = Y.Op;
+  OpName Op = Y.Op;
   if (Y.A.size() != 2 || G[Y.A[0]].W > 64 || G[Y.A[0]].W < 8)
     return -1;
   unsigned W = G[Y.A[0]].W;

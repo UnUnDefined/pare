@@ -96,6 +96,7 @@ struct ContractPass : PassInfoMixin<ContractPass> {
       LateFor = F.getParent();
       Last = nullptr;
     }
+    Late->Common.clear();
     // Between two visits only these two functions have been worked on.
     if (Last)
       Late->refresh(Last);
@@ -120,6 +121,8 @@ struct ContractPass : PassInfoMixin<ContractPass> {
       S.Module = F.getParent()->getModuleIdentifier();
     LoopInfo &LI = AM.getResult<LoopAnalysis>(F);
     ChildMap Local;
+    Shared Own;
+    Shared &Common = Ctx ? Ctx->Common : Own;
     Callee *Self = Ctx ? Ctx->of(&F) : nullptr;
     ChildMap &Children = Self ? Self->Loops : Local;
     if (LI.empty()) {
@@ -129,7 +132,7 @@ struct ContractPass : PassInfoMixin<ContractPass> {
         Ctx->step(*Self);
         return Ctx->emit(*Self);
       }
-      Extractor E(F, nullptr, AM, LI, Children);
+      Extractor E(F, nullptr, AM, LI, Children, Common);
       bool Ok = E.run();
       ++S.AcyclicSeen;
       S.AcyclicComplete += Ok;
@@ -147,7 +150,7 @@ struct ContractPass : PassInfoMixin<ContractPass> {
       Loop *L = All[I];
       ++S.Loops;
       S.Innermost += L->isInnermost();
-      auto E = std::make_unique<Extractor>(F, L, AM, LI, Children, Ctx);
+      auto E = std::make_unique<Extractor>(F, L, AM, LI, Children, Common, Ctx);
       bool Ok = E->run();
       S.Complete += Ok;
       if (Ok)
@@ -174,7 +177,7 @@ struct ContractPass : PassInfoMixin<ContractPass> {
     for (const std::string &X : Lines)
       S.line(X);
     if (S.Blocks)
-      for (const std::string &X : between(F, AM, LI, Children, Ctx, Covered, Uses))
+      for (const std::string &X : between(F, AM, LI, Children, Common, Ctx, Covered, Uses))
         S.line(X);
     for (Callee *X : Uses)
       Ctx->emit(*X);
@@ -185,19 +188,19 @@ struct ContractPass : PassInfoMixin<ContractPass> {
   }
   // The code around and between the loops of F. What turns out to have no terms only when it is evaluated is left out,
   // and everything split anew.
-  std::vector<std::string> between(Function &F, FunctionAnalysisManager &AM, LoopInfo &LI, ChildMap &Children, CallGraphInfo *Ctx,
+  std::vector<std::string> between(Function &F, FunctionAnalysisManager &AM, LoopInfo &LI, ChildMap &Children, Shared &Common, CallGraphInfo *Ctx,
                                    const SmallPtrSetImpl<const Loop *> &Covered, std::vector<Callee *> &Uses) {
     Sink &S = sink();
     SmallPtrSet<const Instruction *, 8> Refused;
     for (unsigned Try = 0;; ++Try) {
-      Extractor Scout(F, nullptr, AM, LI, Children, Ctx);
+      Extractor Scout(F, nullptr, AM, LI, Children, Common, Ctx);
       std::vector<Segment> Parts = Scout.segments(Covered, Refused);
       std::vector<std::string> Lines;
       std::vector<Callee *> Called;
       unsigned Good = 0;
       size_t Before = Refused.size();
       for (const Segment &P : Parts) {
-        auto E = std::make_unique<Extractor>(F, nullptr, AM, LI, Children, Ctx);
+        auto E = std::make_unique<Extractor>(F, nullptr, AM, LI, Children, Common, Ctx);
         E->Seg = &P;
         bool Ok = E->run();
         Good += Ok;
