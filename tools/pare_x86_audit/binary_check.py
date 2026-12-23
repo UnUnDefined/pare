@@ -51,7 +51,7 @@ if str(ROOT / "tools") not in sys.path:
 
 import iced_x86 as iced  # noqa: E402
 import z3 as z  # noqa: E402
-from pare_contract import census, schema, verify  # noqa: E402
+from pare_contract import census, schema, solvers, verify  # noqa: E402
 from pare_x86_core import elf as assembler  # noqa: E402
 
 OUT = ROOT / "target/x86-audit"
@@ -310,7 +310,7 @@ def _effective_address(st, ins):
     """As in x86sem.py, which refuses rsp because no kernel uses the stack. Compiled functions do."""
     X.require(ins.segment_prefix == _R.NONE, "segment override")
     X.require(not ins.is_vsib, "vector index")
-    X.require(ins.memory_base != _R.EIP, "an address of 32 bits")  # x86sem.py takes it for the usual kind
+    X.require(ins.memory_base != _R.EIP, "an address of 32 bits")
     if ins.is_ip_rel_memory_operand:
         return st.env.code_address(ins.ip_rel_memory_address)
     base, index = ins.memory_base, ins.memory_index
@@ -2098,6 +2098,8 @@ def prove(contract, elf, name, line, children=None, code=None, careful=False):
         raise Unsupported("a panic path does more than panic")
     if [a["w"] for a in contract["args"]] != [p.width for p in sig.args]:
         raise Unsupported("the signature changed after the contract was taken")
+    if any(schema.has_float(c) for c in (contract, *(children or {}).values())):
+        raise Unsupported("floating point")
     if any(_frozen_undefined(c) for c in (contract, *(children or {}).values())):
         raise Unsupported("an undefined value is frozen")
     places = {}
@@ -2144,7 +2146,7 @@ def prove(contract, elf, name, line, children=None, code=None, careful=False):
             elif not verify.prove(b, given, goal, stats):
                 asserts = [h for h in given if h.op != "const" or not h.val] + [b.inv(goal)]
                 try:
-                    answer = verify._run_bitwuzla(verify.smtlib(asserts, True), 20000) if goal.op != "const" or asserts[:-1] else "sat"
+                    answer = solvers._run_bitwuzla(verify.smtlib(asserts, True), 20000) if goal.op != "const" or asserts[:-1] else "sat"
                 except verify.Unsupported:
                     answer = "unknown"
                 if any(t.op == "sym" and str(t.val).startswith(("global:", "table")) for t in verify._closure([goal])):

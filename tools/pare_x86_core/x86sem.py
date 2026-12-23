@@ -263,6 +263,7 @@ class State:
 def effective_address(st: State, ins: iced.Instruction) -> z.BitVecRef:
     require(ins.segment_prefix == iced.Register.NONE, "segment override")
     require(not ins.is_vsib, "vector index")
+    require(ins.memory_base != iced.Register.EIP, "an address of 32 bits")  # iced counts [eip + disp] as ip-relative too
     if ins.is_ip_rel_memory_operand:
         return st.env.code_address(ins.ip_rel_memory_address)
     base, index = ins.memory_base, ins.memory_index

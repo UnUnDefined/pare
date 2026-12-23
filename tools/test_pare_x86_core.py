@@ -285,6 +285,21 @@ class Semantics(unittest.TestCase):
         S.prove_all([("lea64", st.gpr[X.RAX] != d + (s << 3) - 77),
                      ("lea32", st.gpr[X.RDX] != z.ZeroExt(32, z.Extract(31, 0, s + (d << 2) + 5)))])
 
+    def test_an_address_of_32_bits_is_not_ip_relative(self):
+        """[eip + disp32] is the usual encoding with a 67 in front. The sum is cut to 32 bits, so it can be another address."""
+        table = "    jmp .Lend\n.Ltable:\n    .quad 0x1122334455667788\n.Lend:\n"
+        _, (st,) = run_code("    mov rax, [rip + .Ltable]\n" + table)
+        self.assertEqual(st.gpr[X.RAX].as_long(), 0x1122334455667788)
+        for op in ("mov rax, [{} + .Ltable]", "lea rax, [{} + .Ltable]", "movzx eax, byte ptr [{} + .Ltable]"):
+            good, _ = elf.assemble("f", "    " + op.format("rip") + "\n" + table)
+            bad, _ = elf.assemble("f", "    " + op.format("eip") + "\n" + table)
+            self.assertEqual(bad[0], 0x67)
+            self.assertEqual(bad[1:4], good[:3])
+            self.assertTrue(iced.Decoder(64, bad, ip=0).decode().is_ip_rel_memory_operand)  # this is what misled the executor
+            run_code("    " + op.format("rip") + "\n" + table)
+            with self.assertRaisesRegex(Reject, "32 bits"):
+                run_code("    " + op.format("eip") + "\n" + table)
+
     def test_access_widths_and_bounds_are_exact(self):
         for op, size in (("mov eax, [rdi]", 4), ("movzx eax, byte ptr [rdi]", 1), ("vmovdqu ymm0, [rdi]", 32),
                          ("movdqu xmm0, [rdi]", 16), ("vpmovzxbw ymm0, [rdi]", 16), ("vpbroadcastd ymm0, [rdi]", 4),
