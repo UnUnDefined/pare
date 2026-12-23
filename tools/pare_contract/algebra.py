@@ -12,7 +12,7 @@ import random
 
 from . import fingerprint, laws
 from .hacks import Candidate, RegionHack
-from .verify import Unsupported, _closure, evaluate, mask, signed
+from .verify import Unsupported, _closure, evaluate, mask, signed, trial
 
 OPS = {
     "add": lambda a, b, w: a + b & mask(w), "or": lambda a, b, w: a | b, "and": lambda a, b, w: a & b, "xor": lambda a, b, w: a ^ b,
@@ -40,7 +40,7 @@ class Samples:
             self.program = fingerprint.Program(contract, roots, given=tests)
             self.rows, self.met = [], False
         else:
-            turn = fingerprint.Turn(contract, [*roots, body["backedge"]], rows)
+            turn = fingerprint.Turn(contract, [*roots, body["backedge"]], rows, tried=trial(contract))
             self.program = turn.program
             self.rows = [r for r, out in zip(turn.rows, turn.outputs(turn.rows)) if out[-2]]
             self.met = bool(self.rows)
@@ -281,7 +281,7 @@ class Finder:
         for total, _ in totals:
             nodes(total)
         roots = [e["guard"], e["value"], *sorted(used)]
-        turn = fingerprint.Turn(self.c, roots, 40)
+        turn = fingerprint.Turn(self.c, roots, 40, tried=trial(self.c))
         rows, where = list(turn.rows), turn.program.index.get(("phi", i))
         if where is not None:
             rows += [(*r[:where], v, *r[where + 1:]) for r in rows for v in (0, 1)]
@@ -542,13 +542,12 @@ class Finder:
     def claims(self):
         """Law claims for the whole loop, checked against samples only."""
         graph = {i: self.s.needs(i) for i in self.s.carried}
-        states = []
+        states, tried = [], Partial(self.c, laws.Law())
         for part in components(graph):
             options = self.single(part[0], part[0] in graph[part[0]]) if len(part) == 1 else self.together(part)
             for p in options:
                 bounds = self._bounds(p)
-                law = laws.Law(tuple([*states, p]), (), tuple(sorted({**self.bounds, **bounds}.items())))
-                if Partial(self.c, law).holds_up():
+                if tried.takes(p, bounds):
                     states.append(p)
                     self.bounds.update(bounds)
                     break
@@ -572,26 +571,30 @@ class Partial(laws.Turn):
     def __init__(self, contract, claim):
         super().__init__(contract, claim, sure=False)
 
-    def holds_up(self):
+    def say(self, name, t, extra=()):  # nobody reads it yet
+        return self.visible(self.given(t, extra), extra)
+
+    def takes(self, p, bounds):
+        """One more law, on top of those it took before. If a sample contradicts it, nothing has changed."""
+        before = self.hyps, set(self.done), list(self.laws), dict(self.closed)
+        ids = tuple(p["states"])
         try:
-            for i, most in self.claim.bounds:
-                self.hyps = self.hyps + [self.b.ule(self.states[i], self.b.const(self.states[i].w, most))]
-            for p in self.claim.states:
-                ids = tuple(p["states"])
-                getattr(self, p["law"])(p, *ids)
-                self.done |= set(ids)
-                self.laws.append({"law": p["law"], "kind": "", "states": list(ids)})
+            self.hyps = self.hyps + [self.b.ule(self.states[i], self.b.const(self.states[i].w, most)) for i, most in bounds.items()]
+            getattr(self, p["law"])(p, *ids)
         except (laws.Refused, Unsupported, KeyError, ValueError, TypeError):
+            self.hyps, self.done, self.laws, self.closed = before
             return False
+        self.done |= set(ids)
+        self.laws.append({"law": p["law"], "kind": "", "states": list(ids)})
         return True
 
 
 class Phrasing(laws.Turn):
     """Runs the checker on samples and looks for shorter formulas wherever a description is long."""
 
-    def __init__(self, contract, claim):
-        super().__init__(contract, claim, sure=False)
-        self.found, self.name = {}, None
+    def __init__(self, contract, claim, all_or_nothing=False, brief=False):
+        super().__init__(contract, claim, sure=False, brief=brief)
+        self.found, self.name, self.strict = {}, None, all_or_nothing
         self.node_of = {}
         for n in range(len(self.nodes)):
             if n in self.step.memo or n in self.region.base:
@@ -599,7 +602,9 @@ class Phrasing(laws.Turn):
 
     def say(self, name, t, extra=()):
         self.name = name
-        return super().say(name, t, extra)
+        out = super().say(name, t, extra)
+        laws.need(not self.strict or self.outputs[name]["cost"] <= laws.LIMIT and len(self.shapes) <= laws.TOTAL, "not a short description")
+        return out
 
     def shorter(self, t, form, extra=()):
         u, size = super().shorter(t, form, extra)

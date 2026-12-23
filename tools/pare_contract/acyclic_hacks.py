@@ -18,7 +18,7 @@ one single input reaches is never reported.
 from . import algebra, fingerprint, laws, schema
 from .hacks import Candidate, RegionHack, SameAs
 from .isa_cover import FREE, ISACover, cuts
-from .verify import Unsupported, mask
+from .verify import Unsupported, mask, trial
 
 
 def operations(nodes, live):
@@ -183,11 +183,11 @@ class StraightLine(RegionHack):
         law = laws.Law()
         try:
             with laws.deep():
-                phrasing = algebra.Phrasing(region.contract, law)
+                phrasing = algebra.Phrasing(region.contract, law, all_or_nothing=True)  # with no carried values, "the shape" would say nothing at all
                 summary = phrasing.check()
         except (laws.Refused, Unsupported, KeyError, ValueError):
             return None
-        if summary["tier"] != "identified":  # with no carried values, "the shape" would say nothing at all
+        if summary["tier"] != "identified":
             return None
         return Candidate(self.name, laws.Law((), tuple(sorted(phrasing.found.items()))))
 
@@ -271,7 +271,7 @@ class DeadGuardElim(RegionHack):
         if not wanted:
             return
         try:
-            turn = fingerprint.Turn(c, [n for _, _, n in wanted], 200)
+            turn = fingerprint.Turn(c, [n for _, _, n in wanted], 200, tried=trial(c))
         except (ValueError, KeyError, Unsupported):
             return
         if len(turn.rows) < 8:

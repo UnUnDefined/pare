@@ -11,14 +11,15 @@ guess, and only `hacks.gate` can turn it into a fact.
 `signature` sums up a region in facts and guesses, for people and for plug-ins that want to know where to
 look. It never says "unknown": what is not understood is at least described by what depends on what.
 """
+import functools
 import random
 import sys
 from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pare_contract import region as regions, schema, verify  # noqa: E402
-from pare_contract.verify import mask, signed  # noqa: E402
+from pare_contract import schema  # noqa: E402
+from pare_contract.terms import crc32c_table, mask, signed, table_value  # noqa: E402
 
 VOLATILE = ("load", "mem_result", "call_exit", "call_out")  # atoms that are new in every turn
 BYTES = bytes(range(256))
@@ -54,13 +55,14 @@ def _divide(op, x, y, w):
     return (q if op == "sdiv" else a - q * b) & mask(w)
 
 
-def _overflow(op, x, y, n):
-    """(does it overflow?, saturated result)"""
-    s, kind = op[0] == "s", op[1:4]
-    a, b = (signed(x, n), signed(y, n)) if s else (x, y)
-    r = a + b if kind == "add" else a - b if kind == "sub" else a * b
-    lo, hi = (-(1 << n - 1), (1 << n - 1) - 1) if s else (0, mask(n))
-    return not lo <= r <= hi, min(max(r, lo), hi) & mask(n)
+def _overflow(op, x, y, n, sat=False):
+    """Python source: does it overflow? Or with `sat`, the saturated result."""
+    s, sign = op[0] == "s", {"add": "+", "sub": "-", "mul": "*"}[op[1:4]]
+    high, m = hex(1 << n - 1), hex(mask(n))
+    r = f"(({x} ^ {high}) - {high}) {sign} (({y} ^ {high}) - {high})" if s else f"{x} {sign} {y}"
+    if sat:
+        return f"min(max({r}, -{high}), {high} - 1) & {m}" if s else f"max({r}, 0)" if sign == "-" else f"min({r}, {m})"
+    return f"not -{high} <= {r} < {high}" if s else f"{x} < {y}" if sign == "-" else f"{r} > {m}"
 
 
 def _shift_sat(op, x, y, w):
@@ -71,14 +73,14 @@ def _shift_sat(op, x, y, w):
 
 
 def _crc32c(x, y, n):
-    t = verify.crc32c_table()
+    t = crc32c_table()
     for lo in range(0, n, 8):
         i = 4 * ((x ^ y >> lo) & 255)
         x = int.from_bytes(t[i:i + 4], "little") ^ x >> 8
     return x
 
 
-HELPERS = {"_ctz": _ctz, "_bitreverse": _bitreverse, "_bswap": _bswap, "_funnel": _funnel, "_divide": _divide, "_overflow": _overflow,
+HELPERS = {"_ctz": _ctz, "_bitreverse": _bitreverse, "_bswap": _bswap, "_funnel": _funnel, "_divide": _divide,
            "_shift_sat": _shift_sat, "_crc32c": _crc32c, "min": min, "max": max, "abs": abs}
 
 
@@ -131,7 +133,7 @@ def _expression(op, w, a, widths, flags):
     if op == "crc32c":
         return f"_crc32c({x}, {y}, {widths[1]})"
     if op.endswith("_ov") or op.endswith("_sat"):
-        return f"_overflow({op!r}, {x}, {y}, {n})[{int(op.endswith('_sat'))}]"
+        return _overflow(op, x, y, n, op.endswith("_sat"))
     raise ValueError(f"operator {op}")
 
 
@@ -144,7 +146,7 @@ def _no_poison(op, w, a, widths, flags):
             s = f"({x} + {y} & {m})"
             out.append(f"{x} <= {s}" if f == "nuw" else f"({s} < {x} if {y} & {high} else {x} <= {s})")
         elif op in ("add", "sub", "mul") and f in ("nuw", "nsw"):
-            out.append(f"not _overflow({('u' if f == 'nuw' else 's') + op!r}, {x}, {y}, {w})[0]")
+            out.append(f"not ({_overflow(('u' if f == 'nuw' else 's') + op, x, y, w)})")
         elif op == "shl" and f in ("nuw", "nsw"):
             out.append(f"({y} >= {w} or " + (f"{x} << {y} <= {m})" if f == "nuw" else f"-{high} <= ({x} ^ {high}) - {high} << {y} < {high})"))
         elif op == "or" and f == "disjoint":
@@ -175,9 +177,16 @@ class Program:
         self.affine, self.given = affine, set(given)
         for r in self.roots:
             self._visit(r)
-        self.source = self._source([self.names[r] for r in self.roots])
+        self.source, self.run = None, self._first_run
+
+    def compile(self, ok=False):
+        self.source = self._source([self.names[r] for r in self.roots] + ["ok"] * ok)
         exec(compile(self.source, "<region>", "exec"), self.constants)
         self.run = self.constants["program"]
+
+    def _first_run(self, rows):
+        self.compile()
+        return self.run(rows)
 
     def _source(self, out):
         names = "".join(f"a{i}, " for i in range(len(self.atoms)))
@@ -238,7 +247,7 @@ class Program:
             size, table = self.c["effects"][x]["bytes"], f"T{self.c['effects'][x]['global']}"
             self.constants[table] = bytes.fromhex(self.c["globals"][self.c["effects"][x]["global"]]["bytes"])
             code = f"_table({table}, {size}, {a[0]})"
-            self.constants["_table"] = verify.table_value
+            self.constants["_table"] = table_value
         else:
             code = _expression(op, w, a, [self.nodes[k]["w"] for k in n["a"]], n.get("f", ()))
         self.lines.append(f"n{j} = {code}")
@@ -269,9 +278,6 @@ class Program:
                 self._visit(n)
             tests.append(f"({write(*(self.names[n] for n in some))})")
         self.lines.append("ok = " + (" and ".join(tests) or "True"))
-        self.source = self._source([self.names[r] for r in self.roots] + ["ok"])
-        exec(compile(self.source, "<region>", "exec"), self.constants)
-        self.run = self.constants["program"]
 
 
 def interesting(rng, w, j):
@@ -283,15 +289,23 @@ def interesting(rng, w, j):
     return rng.getrandbits(w) >> rng.choice((0, 0, 0, w // 2, max(0, w - 8), max(0, w - 3)))
 
 
+@functools.lru_cache(None)
+def pool(w):
+    """Values of all sizes for w bits, many to choose from."""
+    rng = random.Random(w)
+    return [interesting(rng, w, j % 40) for j in range(1024)]
+
+
 COMPARE = {"eq": "ne", "ne": "eq", "ult": "uge", "uge": "ult", "ule": "ugt", "ugt": "ule", "slt": "sge", "sge": "slt", "sle": "sgt", "sgt": "sle"}  # and the opposite
 MIRROR = {f"{s}{a}": f"{s}{b}" for s in "us" for a, b in (("lt", "gt"), ("gt", "lt"), ("le", "ge"), ("ge", "le"))}
 
 
 class Turn:
     """One turn of a loop, or a whole function without loops, on made-up atoms. `rows` are inputs that meet
-    every condition the contract states. There can be none: then nothing is known, and nothing is refused."""
+    every condition the contract states. There can be none: then nothing is known, and nothing is refused.
+    With `tried`, a `Trial` of the same contract, its rows are used and none are made."""
 
-    def __init__(self, contract, roots, samples=24, seed=7):
+    def __init__(self, contract, roots, samples=24, seed=7, tried=None, on=None):
         self.c, self.loop = contract, contract["kind"] == "loop"
         self.program = p = Program(contract, roots)
         body = contract["body"]
@@ -300,19 +314,23 @@ class Turn:
         fn = contract.get("function", {})
         if self.loop and fn.get("complete") and fn["enter"] is not None:
             conditions.append(fn["enter"])
+        counted = contract["trip"]["counted_exits"] if self.loop else ()
         p.add_condition(flagged, conditions, self._promises())
         if self.loop:
             p.atom("K", 0, 64)
-            conditions = [(n, True) for n in conditions] + [(("K", x["count"]), True) for x in contract["trip"]["counted_exits"] if x["requires"] is None]
+            conditions = [(n, True) for n in conditions] + [(("K", x["count"]), True) for x in counted if x["requires"] is None]
         else:
             conditions = [(n, True) for n in conditions]
+        if tried is not None:
+            p.compile(ok=True)
+            rows = tried.project(p.atoms)
+            self.rows = [row for row, out in zip(rows, p.run(rows)) if out[-1]][:samples]
+            return
         self.repairs = [r for c in conditions for r in self._repairs(*c)]
-        p.source = p._source([p.names[r] for r in p.roots] + ["ok"])  # with the atoms added since
-        exec(compile(p.source, "<region>", "exec"), p.constants)
-        p.run = p.constants["program"]
+        p.compile(ok=True)  # with the atoms added since
         self.facts, self.hints, self.twins = self._facts(), {}, []
         self._constants()
-        self.rows = self._choose(samples, random.Random(seed))
+        self.rows = self._choose(samples, random.Random(seed), p.roots.index(on) if on is not None else None)
 
     def _promises(self):
         """Everything else the checker takes for granted (`Region.entry_hypotheses`, and what is known about a memory
@@ -440,32 +458,60 @@ class Turn:
                     row[where[atom]] = tried[i]
                     break
 
-    def _choose(self, samples, rng):
-        atoms, good, tries = self.program.atoms, [], 0
+    def _choose(self, samples, rng, on=None):
+        """Random rows until enough of them meet the conditions, and half as many also have output `on` set. Once some do,
+        most new ones are changed copies."""
+        atoms, good, best, seen = self.program.atoms, [], [], set()
         where = {(k, x): i for i, (k, x, _) in enumerate(atoms)}
         words = [i for i, (k, _, w) in enumerate(atoms) if k in VOLATILE and 8 <= w <= 64][:40]
-        while len(good) < samples and tries < 10:
+        plain, special = {}, []
+        for i, (k, x, w) in enumerate(atoms):
+            if k in ("K", "global") or (k, x) in self.hints or (k, x) in self.facts or w == 64 and k in ("arg", "livein", "opaque", "oload"):
+                special.append(i)
+            else:
+                plain.setdefault(w, []).append(i)
+        for tries in range(10):
             rows = []
             for j in range(samples):
-                same = j if j < 10 and tries == 0 else None  # first a few runs with one pattern everywhere
-                row = [self._value(rng, a, 10 + rng.randrange(20) if same is None else same, tries) for a in atoms]
-                for a, b in self.twins if same is None else ():
-                    if rng.random() < 0.3:
-                        row[b] = row[a] & mask(atoms[b][2])
-                if len(words) > 1 and same is None and rng.random() < 0.3:  # carries that run through a whole word
-                    a, b = rng.sample(words, 2)
-                    row[b] = (row[a] ^ rng.choice((0, mask(64)))) & mask(atoms[b][2])
-                for _ in range(2 if self.repairs else 0):
-                    self._repair(row, where, rng)
+                if j < 10 and not tries:  # first a few runs with one pattern everywhere
+                    row = [self._value(rng, a, j, 0) for a in atoms]
+                else:
+                    row = [0] * len(atoms)
+                    for w, places in plain.items():
+                        for i, v in zip(places, rng.choices(pool(w), k=len(places))):
+                            row[i] = v
+                    for i in special:
+                        row[i] = self._value(rng, atoms[i], 10, tries)
+                    if good and rng.random() < 0.7:
+                        old, share = rng.choice(best or good), rng.choice((0.1, 0.3, 0.6))
+                        row = [b if rng.random() < share else a for a, b in zip(old, row)]
+                    for a, b in self.twins:
+                        if rng.random() < 0.3:
+                            row[b] = row[a] & mask(atoms[b][2])
+                    if len(words) > 1 and rng.random() < 0.3:  # carries that run through a whole word
+                        a, b = rng.sample(words, 2)
+                        row[b] = (row[a] ^ rng.choice((0, mask(64)))) & mask(atoms[b][2])
                 rows.append(tuple(row))
-            good += [row for row, out in zip(rows, self.program.run(rows)) if out[-1]]
-            tries += 1
-        return good[:samples]
+            for again in range(3 if self.repairs else 1):  # only what does not meet the conditions is repaired
+                rows = [row for row in dict.fromkeys(rows) if row not in seen]
+                seen.update(rows)
+                bad = []
+                for row, out in zip(rows, self.program.run(rows)):
+                    (bad if not out[-1] else best if on is not None and out[on] else good).append(row)
+                rows = []
+                for row in bad if self.repairs and again < 2 else ():
+                    row = list(row)
+                    self._repair(row, where, rng)
+                    rows.append(tuple(row))
+            if len(good) + len(best) >= samples and (on is None or len(best) >= samples // 2) or not atoms:
+                break
+        most = max(samples // 2, samples - len(good))
+        return best[:most] + good[:samples - min(len(best), most)]
 
     def _value(self, rng, atom, j, tries):
         kind, x, w = atom
         if kind == "K":
-            return j % 7
+            return j % 7 if j < 10 else rng.randrange(7)
         if (kind, x) in self.hints and rng.random() < 0.6:
             return rng.choice(self.hints[kind, x]) + rng.choice((0, 0, 0, 1, -1)) & mask(w)
         if (kind, x) in self.facts:
@@ -475,10 +521,134 @@ class Turn:
             return rng.randrange(1, 1 << 30) << 16  # looks like an address
         if tries % 2 and w == 64 and kind in ("arg", "livein", "opaque", "oload"):
             return rng.randrange(40)  # looks like a length
-        return interesting(rng, w, j)
+        return interesting(rng, w, j) if j < 10 else rng.choice(pool(w))
 
     def outputs(self, rows):
         return self.program.run(rows)
+
+
+class Trial:
+    """What a contract says about itself, tried on inputs that meet its conditions, before anyone tries to prove it.
+    `wrong` holds the claims that fail on one of them, named as in `verify._check`: ("affine", phi), ("count", exit),
+    ("early", exit), ("exits",), ("footprint", effect, stream), ("trip", field). It is used to refuse, never to accept.
+
+    `rows` are the inputs, and every plug-in works on the same ones (`project`)."""
+
+    def __init__(self, contract, samples=64):
+        self.c, self.nodes, self.loop = contract, contract["body"]["nodes"], contract["kind"] == "loop"
+        body, trip = contract["body"], contract.get("trip", {})
+        self.phis = body.get("phis", ())
+        self.streams = [(i, j, e["guard"], s) for i, (e, r) in enumerate(zip(contract["effects"], contract["footprint"]["ranges"])) for j, s in enumerate(schema.streams(e, r))]
+        self.counted = trip.get("counted_exits", ()) if self.loop else ()
+        roots = [body["backedge"]] if self.loop else []
+        roots += [n for p in self.phis if p["affine"] for n in (p["next"], p["affine"]["start"], p["affine"]["step"])]
+        roots += [x[k] for x in self.counted for k in ("count", "requires") if x[k] is not None]
+        roots += [x["cond"] for x in contract["exits"]] + [trip[k] for k in ("symbolic_max", "exact") if trip.get(k) is not None]
+        for _, _, guard, s in self.streams:
+            roots += [guard, s.addr] + ([s.offset] if s.range["kind"] == "lut" else []) + [s.range[k] for k in ("base", "start", "stride", "index", "bound") if s.range.get(k) is not None]
+            if s.range["kind"] == "monotonic_cursor":
+                roots += [self.phis[s.range["cursor_phi"]][k] for k in ("node", "next")]
+        self.roots = list(dict.fromkeys(roots))
+        more = [p["next"] for p in self.phis if not p["affine"]] + [n for x in contract["exits"] for n in [*x.get("values", ()), *(n for some in x.get("live_outs", ()) for n in some)]]
+        for e in contract["effects"]:
+            more += [e[k] for k in ("guard", "value", "len", "val") if k in e and e["kind"] not in ("load", "mem_compare", "mem_find")] + list(e.get("args", ()))
+        self.turn = Turn(contract, list(dict.fromkeys(self.roots + more)), samples, on=body["backedge"] if self.loop else None)
+        self.atoms, self.wrong = self.turn.program.atoms, set()
+        self.index, self.least = self.turn.program.index, {}
+        self.rows = self._try(self.turn.rows)
+        if self.rows and self.counted:  # the last turn a count allows, and the one before
+            at = self.index["K", 0]
+            ends = {(*row[:at], k, *row[at + 1:]) for row in self.rows[:32] if self.least[row] is not None for k in (self.least[row], self.least[row] - 1) if k >= 0}
+            self.rows += self._try(sorted(ends - set(self.rows)))
+
+    def project(self, atoms):
+        """The rows for a program with other atoms. One that never came up here gets the value of another."""
+        places = [(self.index.get((k, x)), w, j) for j, (k, x, w) in enumerate(atoms)]
+        return list(dict.fromkeys(tuple(row[i] if i is not None else pool(w)[(7 * n + 31 * j) % 1024] for i, w, j in places) for n, row in enumerate(self.rows)))
+
+    def _try(self, rows):
+        """The rows that are possible if all counts are right. Whatever fails on one of them is wrong."""
+        out = []
+        k = self.index.get(("K", 0))
+        for row, got in zip(rows, self.turn.outputs(rows)):
+            if not got[-1]:
+                continue
+            at = dict(zip(self.turn.program.roots, got))
+            counts = [at[x["count"]] for x in self.counted]
+            if any(row[k] > n for n, x in zip(counts, self.counted) if x["requires"] is None):
+                continue
+            out.append(row)
+            sure = all(x["requires"] is None or at[x["requires"]] for x in self.counted)
+            self.least[row] = min(counts, default=0) if sure else None
+            if sure and all(row[k] <= n for n in counts):
+                self._claims(at, row[k] if k is not None else 0, counts)
+        return out
+
+    def _claims(self, at, k, counts):
+        c, wrong, wide = self.c, self.wrong, mask(64)
+        back = at[c["body"]["backedge"]] if self.loop else 0
+        leaves = [at[x["cond"]] for x in c["exits"]]
+        if sum(leaves) + back != 1:
+            wrong.add(("exits",))
+        for i, p in enumerate(self.phis) if back else ():
+            if p["affine"] and at[p["next"]] != at[p["affine"]["start"]] + at[p["affine"]["step"]] * (k + 1) & mask(self.nodes[p["node"]]["w"]):
+                wrong.add(("affine", i))
+        for i, (x, n) in enumerate(zip(self.counted, counts)):
+            here = any(v for v, e in zip(leaves, c["exits"]) if e["from_block"] == x["block"])
+            if k == n and back:
+                wrong.add(("count", i))
+            if x["exact"] and k < n and here:
+                wrong.add(("early", i))
+        trip = c.get("trip", {})
+        if trip.get("symbolic_max") is not None and k > at[trip["symbolic_max"]]:
+            wrong.add(("trip", "symbolic_max"))
+        if trip.get("constant_max") is not None and k > int(trip["constant_max"]):
+            wrong.add(("trip", "constant_max"))
+        for i, j, guard, s in self.streams:
+            r, kind = s.range, s.range["kind"]
+            if (i, j) in wrong:
+                continue
+            addr, base = at[s.addr], at[r["base"]] if r.get("base") is not None else 0
+            from_ = addr - base - (at[r["start"]] if r.get("start") is not None else 0) & wide
+            fine = not at[guard] or {
+                "affine": lambda: from_ == at[r["stride"]] * k & wide, "invariant": lambda: not from_, "in_object": lambda: not from_,
+                "bounded_range": lambda: r["offset_lo"] <= (addr - base & wide) <= (r["offset_hi"] - s.size & wide), "lut": lambda: at[s.offset] <= (r["offset_hi"] - s.size & wide),
+                "bounded_symbolic": lambda: from_ == at[r["index"]] * r["scale"] & wide and (at[r["index"]] < at[r["bound"]] + r["inclusive"]),
+                "monotonic_cursor": lambda: from_ == at[self.phis[r["cursor_phi"]]["node"]] * r["scale"] & wide}.get(kind, lambda: True)()
+            if kind == "monotonic_cursor" and back:
+                p = self.phis[r["cursor_phi"]]
+                fine = fine and at[p["next"]] - at[p["node"]] & mask(self.nodes[p["node"]]["w"]) <= r["max_advance"]
+            if not fine:
+                wrong.add(("footprint", i, j))
+
+    def seeds(self, value, most=24):
+        """The rows as values of symbols, for `terms.Builder.seed`. `value(node)` is the term of a node."""
+        where, out = {}, []
+        for i, n in enumerate(self.nodes):
+            kind = "K" if n["op"] == "iter" else n["op"]
+            if "a" not in n and kind != "const":
+                where.setdefault((kind, n.get("x") or 0), i)
+        put = []
+        for j, (kind, x, w) in enumerate(self.atoms):
+            if kind == "K":
+                put.append((j, "K", None))
+            elif (kind, x) in where:
+                try:
+                    t = value(where[kind, x])
+                except KeyError:
+                    continue
+                if t.op == "sym":
+                    put.append((j, t.val, None))
+                elif t.op == "ite" and t.args[0].op == t.args[2].op == "sym":  # what a memory comparison returned
+                    put.append((j, t.args[2].val, t.args[0].val))
+        for row in self.rows[:most // 2] + self.rows[most // 2:][-(most - most // 2):]:
+            seed = {}
+            for j, name, zero in put:
+                if zero is not None:
+                    seed[zero] = int(row[j] == 0)
+                seed[name] = row[j] or zero is not None
+            out.append(seed)
+        return out
 
 
 def support(contract, node, affine=True):
@@ -563,6 +733,7 @@ def signature(region):
 
 
 def main(paths):
+    from pare_contract import region as regions
     for path in paths:
         for r in regions.load(path):
             s = signature(r)

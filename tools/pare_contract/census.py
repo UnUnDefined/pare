@@ -25,6 +25,7 @@ import bisect
 import collections
 import ctypes
 import dataclasses
+import gc
 import hashlib
 import itertools
 import json
@@ -277,39 +278,67 @@ def isolate():
     libc.prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
 
 
+ROUNDS = 200  # jobs for one worker before a new one takes over: what a library leaks or gets wrong does not last
+
+
 def in_processes(fn, jobs, n):
-    """Yield fn(job) for every job, each in a process of its own, `n` at a time. A solver that crashes takes
-    down one process: the job is tried once more, and the run stops if it crashes again."""
+    """Yield fn(job) for every job, from `n` worker processes. A solver that crashes takes down one of them: another
+    tries the job once more, and the run stops if it crashes again."""
     sys.path.insert(0, str(ROOT / "tools"))
-    from pare_contract import recognize  # noqa: F401  (loaded once, inherited by the workers)
+    from pare_contract import acyclic_hacks, recognize  # noqa: F401  (loaded once, inherited by the workers)
 
-    def work(job, to):
+    def work(pipe):
         isolate()
-        to.send(fn(job))
+        gc.freeze()
+        gc.set_threshold(100000, 20, 100)  # a region leaves no cycles behind, and has many terms to look through
+        for _ in range(ROUNDS):
+            job = pipe.recv()
+            if job is None:
+                return
+            pipe.send((fn(job), None))
 
-    waiting, live = [(j, 0) for j in reversed(jobs)], {}
-    while waiting or live:
-        while waiting and len(live) < n:
-            job, tries = waiting.pop()
-            mine, theirs = multiprocessing.Pipe(False)
-            p = multiprocessing.get_context("fork").Process(target=work, args=(job, theirs))
-            p.start()
-            theirs.close()
-            live[mine] = p, job, tries
-        for pipe in multiprocessing.connection.wait(list(live)):
-            p, job, tries = live.pop(pipe)
-            try:
-                result = pipe.recv()
-            except EOFError:  # it died without an answer
-                p.join()
-                print(f"worker died with exit code {p.exitcode} on {str(job)[:160]}", flush=True)
-                if tries:
-                    raise SystemExit("the same job crashed twice")
-                waiting.append((job, 1))
-                continue
-            p.join()
-            pipe.close()
-            yield result
+    waiting, live = [(j, 0) for j in reversed(jobs)], {}  # pipe -> [process, job, tries, jobs done]
+
+    def give(pipe):
+        live[pipe][1:3] = waiting.pop()
+        try:
+            pipe.send(live[pipe][1])
+        except BrokenPipeError:  # it is dead, which shows when the answer is read
+            pass
+    try:
+        while waiting or live:
+            while waiting and len(live) < n:
+                mine, theirs = multiprocessing.Pipe()
+                p = multiprocessing.get_context("fork").Process(target=work, args=(theirs,))
+                p.start()
+                theirs.close()
+                live[mine] = [p, None, 0, 0]
+                give(mine)
+            for pipe in multiprocessing.connection.wait(list(live)):
+                p, job, tries, done = live[pipe]
+                try:
+                    result, _ = pipe.recv()
+                except (EOFError, ConnectionResetError):  # it died without an answer
+                    p.join()
+                    del live[pipe]
+                    print(f"worker died with exit code {p.exitcode} on {str(job)[:160]}", flush=True)
+                    if tries:
+                        raise SystemExit("the same job crashed twice")
+                    waiting.append((job, 1))
+                    continue
+                live[pipe][3] = done + 1
+                if waiting and done + 1 < ROUNDS:
+                    give(pipe)
+                else:
+                    if done + 1 < ROUNDS:
+                        pipe.send(None)
+                    p.join()
+                    pipe.close()
+                    del live[pipe]
+                yield result
+    finally:
+        for p, *_ in live.values():
+            p.kill()
 
 
 def distinct(crates, kinds, places=None, final=None, needs=None, fast=True):
@@ -435,6 +464,12 @@ def recognize_all(crates):
 
 
 def discover_region(c, children):
+    from pare_contract import verify
+    with verify.one_builder():
+        return _discover_region(c, children)
+
+
+def _discover_region(c, children):
     """Runs in a worker: everything the plug-ins of hacks.py get through the gate for one region, each plug-in
     with a budget of its own. A region whose own check does not finish is tried once more without trip
     counts: that contract says less, and what is proved about it is true all the same."""
@@ -444,7 +479,7 @@ def discover_region(c, children):
     r, sound = region.RegionContract(c, None, others), None
 
     def clock(name, fn):
-        start = time.process_time()
+        start, verify.builder().wasted = time.process_time(), 0
         out, late = limited(fn)
         times[name] = round(time.process_time() - start, 3)
         return out, late

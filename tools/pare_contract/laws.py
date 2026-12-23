@@ -37,11 +37,12 @@ import time
 from dataclasses import dataclass, field
 
 from . import isa, schema
-from .verify import Builder, Region, Stats, Unknowns, _closure, _literals, falsified, induct, mask, prove, run_terms, satisfiable, signed
+from .verify import Region, Stats, Unknowns, _closure, _literals, builder, falsified, induct, mask, prove, run_terms, satisfiable, signed
 
 LIMIT = 4
 TOTAL = 16
 STATES = 32  # of a finite state machine
+GUESS_MS = 250  # for one way to say something shorter
 SECONDS = 20  # for one claim. Not proved by then counts as not proved.
 FIXED = ("arg", "livein", "opaque", "oload", "global:", "undef")  # names of values that do not change during the loop
 FRESH = ("unknown", "same:", "less:", "nonzero:", "found:", "at:", "call_exit", "call_out", "table")  # new in every turn
@@ -130,8 +131,16 @@ class Model:
     """A region with every load unknown, and formulas over it."""
 
     def __init__(self, contract, sure=True):
-        self.c, self.sure, self.stats, self.start = contract, sure, Stats(), time.monotonic()
-        b = self.b = Builder()
+        b = self.b = builder()
+        key = type(self)._build, json.dumps(contract, sort_keys=True)
+        if key not in b.models:  # it is the same for every claim about these words
+            self._build(contract)
+            b.models[key] = dict(self.__dict__)
+        self.__dict__.update(b.models[key])
+        self.sure, self.stats, self.start = sure, Stats(), time.monotonic()
+
+    def _build(self, contract):
+        b, self.c = self.b, contract
         self.region = Region(contract, b)
         self.is_loop = contract["kind"] == "loop"
         self.k = b.sym("K", 64)
@@ -146,11 +155,12 @@ class Model:
     def value(self, n):
         return self.region.value(n, self.step.memo, self.region.frame)
 
-    def holds(self, goal, extra=()):
-        """Proved for every input. A model that is not `sure` only looks for a sample that says otherwise."""
+    def holds(self, goal, extra=(), guess=None):
+        """Proved for every input. A model that is not `sure` only looks for a sample that says otherwise. A `guess` that
+        takes more milliseconds than that is given up."""
         need(time.monotonic() - self.start < SECONDS, "takes too long to prove")
         hyps = self.hyps + [h for h in extra if h.op != "const" or not h.val]
-        return prove(self.b, hyps, goal, self.stats) if self.sure else not falsified(self.b, hyps, goal)
+        return prove(self.b, hyps, goal, self.stats, guess=guess) if self.sure else not falsified(self.b, hyps, goal)
 
     def put(self, t, values):
         """t with symbols replaced by numbers."""
@@ -210,6 +220,11 @@ class Reader(Model):
 
     def __init__(self, contract, sure=True):
         super().__init__(contract, sure)
+        self.before = {}  # id of a term computed from fixed values -> name
+        self.closed = {}  # state ids -> the tuples of values they can have, once an fsm law is proved
+
+    def _build(self, contract):
+        super()._build(contract)
         b = self.b
         self.whole = {}  # term id -> (operator, operands) for operators the checker writes out
         for i, n in enumerate(self.nodes):
@@ -242,8 +257,6 @@ class Reader(Model):
                 if n["op"] == "arg":
                     self.kinds[self.value(i).id] = "fresh"
         self.names = {self.k.id: "K", **{t.id: f"s{i}" for i, t in self.states.items()}, **{k: v[1] for k, v in self.loads.items()}}
-        self.before = {}  # id of a term computed from fixed values -> name
-        self.closed = {}  # state ids -> the tuples of values they can have, once an fsm law is proved
 
     def kind(self, t):
         """'state', 'turn', 'fresh' (new in every turn) or 'fixed' (the same in every turn)."""
@@ -412,19 +425,29 @@ class Reader(Model):
             x = parts.pop()
             parts += x.args if x.op == "and" else ()
             flat += [x] if x.op != "and" else []
-        if 1 < len(flat) <= 12:
-            for x in sorted(flat, key=lambda x: -x.id):
-                rest = [y for y in flat if y is not x]
-                if rest and not falsified(b, self.hyps + list(extra) + rest, x) and self.holds(x, [*extra, *rest]):
-                    flat = rest
-            t = b.all(sorted(flat, key=lambda x: x.id))
-            t = b.inv(t) if turned else t
-        return t
+        if not 1 < len(flat) <= 12:
+            return t
+        kept, dropped = list(flat), []
+        for x in sorted(flat, key=lambda x: -x.id):  # first by samples alone, which cost nothing
+            rest = [y for y in kept if y is not x]
+            if rest and not falsified(b, self.hyps + list(extra) + rest, x):
+                kept = rest
+                dropped.append(x)
+        whole = lambda some: b.inv(b.all(sorted(some, key=lambda x: x.id))) if turned else b.all(sorted(some, key=lambda x: x.id))  # noqa: E731
+        while dropped and self.sure:
+            if not self.brief and len(self.size([whole(kept)])) > LIMIT:
+                return t  # still too long, so there is nothing to gain by a proof
+            x = next((x for x in dropped if not self.holds(x, [*extra, *kept], GUESS_MS)), None)
+            if x is None:
+                break
+            kept.append(x)
+            dropped.remove(x)
+        return whole(kept)
 
     def shorter(self, t, form, extra=()):
         """The shortest proved equivalent: the term itself, a table, or the formula the claim gives."""
         size = self.size([t])
-        if len(size) > 2 and extra:
+        if len(size) > (2 if self.brief else LIMIT) and extra:
             u = self.trimmed(t, extra)
             if len(self.size([u])) < len(size):
                 t, size = u, self.size([u])
@@ -432,7 +455,7 @@ class Reader(Model):
             return t, size
         for make in (lambda: self.tabulated(t, extra), lambda: self.formula(form) if form is not None else None):
             u = make()
-            if u is not None and u.w == t.w and len(self.size([u])) < len(size) and self.holds(self.b.eq(t, u), extra):
+            if u is not None and u.w == t.w and len(self.size([u])) < len(size) and self.holds(self.b.eq(t, u), extra, 4 * GUESS_MS):
                 t, size = u, self.size([u])
         return t, size
 
@@ -452,12 +475,14 @@ def show_set(values):
 class Turn(Reader):
     """Checks a Law. Anything that is not proved raises Refused."""
 
-    def __init__(self, contract, claim, sure=True):
+    def __init__(self, contract, claim, sure=True, brief=False):
         super().__init__(contract, sure)
-        b = self.b
-        self.claim, self.forms = claim, dict(claim.forms)
-        self.mine = {t.id: i for i, t in self.states.items()}
+        self.claim, self.forms, self.brief = claim, dict(claim.forms), brief
         self.done, self.requires, self.outputs, self.laws, self.shapes = set(), [], {}, [], set()
+
+    def _build(self, contract):
+        super()._build(contract)
+        b = self.b
         self.leave, stayed = {}, []
         for i in sorted(range(len(contract["exits"])), key=lambda i: contract["exits"][i]["ord"]):
             self.leave[i] = (self.given(self.step.exits[i], stayed), list(stayed))
@@ -804,7 +829,7 @@ class Turn(Reader):
             for op in ("add", "xor", "or", "and", "umin", "umax", "smin", "smax"):
                 rest = self.put(value, {cell: unit(op, cell.w)})
                 goal = b.eq(value, b.apply(op, cell.w, [cell, rest]))
-                if not falsified(b, self.hyps + here, goal) and self.holds(goal, here):
+                if self.holds(goal, here, GUESS_MS):
                     self.say(f"value {i}", rest, here)
                     return "map" if affine else "sum in memory" if r["kind"] == "invariant" else "update by index"
         value = self.say(f"value {i}", value, here)
@@ -953,12 +978,17 @@ def lfsr(columns, w):
 # -- the other claims ----------------------------------------------------------------------------
 
 def check_law(contract, claim, sure=True):
-    t = Turn(contract, claim, sure)
-    try:
-        summary = t.check()
-    except Refused as e:
-        return Proof(False, str(e), stats=t.stats)
-    return Proof(True, "proved", summary, tuple(t.requires), t.stats)
+    stats = Stats()
+    for brief in (False, True):  # shortening every formula takes long, and is only needed if there are too many kinds
+        t = Turn(contract, claim, sure, brief)
+        try:
+            summary = t.check()
+        except Refused as e:
+            return Proof(False, str(e), stats=t.stats)
+        stats.add(t.stats)
+        if summary["operations"] <= TOTAL or summary["largest_formula"] > LIMIT:
+            break
+    return Proof(True, "proved", summary, tuple(t.requires), stats)
 
 
 def constant_table(contract, i):
@@ -995,7 +1025,7 @@ def cone(contract, root, leaves):
 
 
 def check_cover(contract, claim, sure=True):
-    b, stats, nodes = Builder(), Stats(), contract["body"]["nodes"]
+    b, stats, nodes = builder(), Stats(), contract["body"]["nodes"]
     no = lambda why: Proof(False, why, stats=stats)  # noqa: E731
     leaves = tuple(claim.leaves)
     if claim.op not in isa.SPECS or not all(type(i) is int and 0 <= i < len(nodes) for i in (claim.root, *leaves)) or len(set(leaves)) != len(leaves):
@@ -1024,23 +1054,25 @@ def check_cover(contract, claim, sure=True):
                                   "vector_code_already": wide}, (), stats)
 
 
-@functools.lru_cache(2)
-def _any_turn(text):
-    """(region, its turn, what holds in every turn, work done) for a contract given as JSON."""
-    contract, b, stats = json.loads(text), Builder(), Stats()
-    region = Region(contract, b)
-    if contract["kind"] == "loop":
-        inv = induct(region, stats, memory=Unknowns(b))
-        return region, inv.step, inv.hyps, stats
-    step = region.step([], None, Unknowns(b))
-    return region, step, region.entry_hypotheses() + step.facts, stats
+def _any_turn(contract):
+    """(region, its turn, what holds in every turn, work done)."""
+    b, stats, key = builder(), Stats(), ("any turn", json.dumps(contract, sort_keys=True))
+    if key not in b.models:
+        region = Region(contract, b)
+        if contract["kind"] == "loop":
+            inv = induct(region, stats, memory=Unknowns(b))
+            b.models[key] = region, inv.step, inv.hyps, stats
+        else:
+            step = region.step([], None, Unknowns(b))
+            b.models[key] = region, step, region.entry_hypotheses() + step.facts, stats
+    return b.models[key]
 
 
 def check_dead(contract, claim, sure=True):
     """Uses what the contract states about its start and what induction proves about later turns, nothing else."""
     stats = Stats()
     no = lambda why: Proof(False, why, stats=stats)  # noqa: E731
-    region, step, hyps, before = _any_turn(json.dumps(contract))
+    region, step, hyps, before = _any_turn(contract)
     b = region.b
     size = {"exit": len(contract["exits"]), "effect": len(contract["effects"]), "node": len(region.nodes)}.get(claim.what, 0)
     if not (type(claim.index) is int and 0 <= claim.index < size and claim.value in (0, 1)):
@@ -1051,7 +1083,7 @@ def check_dead(contract, claim, sure=True):
     stats.queries, stats.rewritten = before.queries, before.rewritten
     t = region.value(n, step.memo, region.frame)
     goal = t if claim.value else b.inv(t)
-    if not (prove(b, hyps, goal, stats) if sure else not falsified(b, hyps, goal)):
+    if not (prove(b, hyps, goal, stats, guess=2 * GUESS_MS) if sure else not falsified(b, hyps, goal)):
         return no("the condition can go the other way")
     out = {"condition": claim.what, "index": claim.index, "always": bool(claim.value)}
     if claim.what == "exit":

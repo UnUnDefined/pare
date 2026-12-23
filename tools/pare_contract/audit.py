@@ -573,7 +573,7 @@ def harmless(contract, bad, seed=1):
         return False, None, 0
     if old is None:
         return False, None, 0
-    region, step, hyps, _ = laws._any_turn(json.dumps(contract))
+    region, step, hyps, _ = laws._any_turn(contract)
     b = region.b
     x, y = (region.value(n, step.memo, region.frame) if n is not None else b.const(0, 1) for n in (old, new))
     proved = verify.prove(b, hyps, b.eq(x, y), verify.Stats())

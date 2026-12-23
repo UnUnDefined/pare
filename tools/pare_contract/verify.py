@@ -13,814 +13,43 @@ reduces it to a constant. The second kind never reaches a solver, rests on the r
 file, and is counted separately (Stats.rewritten). A claim is refused without asking a solver if it
 fails on one of a few sample inputs; samples never prove anything.
 """
+import collections
+import contextlib
 import functools
 import hashlib
+import itertools
+import json
 import random
+import time
 from dataclasses import dataclass, field
 
-import bitwuzla
-import z3
-
+from . import fingerprint
 from .schema import BULK, CALLS, COPIES, full, global_name, guarded, results, streams
+from .solvers import InBitwuzla, Session, Unsupported, _entries, _linear_table, refute, smtlib  # noqa: F401
+from .terms import SAMPLES, Builder, Term, closure, crc32c_table, evaluate, mask, more_than, run_terms, signed, table_value  # noqa: F401
 
 TIMEOUT_MS = 60000
-FIRST_MS = 400  # before lemmas and case splits are tried
+FIRST_MS = 100  # before lemmas and case splits are tried. Of the questions with a yes, one in twenty takes longer
+SPLITS = 6  # case splits and changes of variables in one proof
+PURSE = 2  # time limits spent on goals that stay open, before the next ones get FIRST_MS only
+SEEDS = 120  # sample inputs per region at most
 LARGE = 80  # terms in a question from which on its general form is asked first
-SAMPLES = 12  # inputs on which a claim is tried before any solver sees it
-
-
-def mask(w):
-    return (1 << w) - 1
-
-
-def signed(v, w):
-    return v - (1 << w) if v >> (w - 1) else v
-
-
-class Term:
-    __slots__ = ("op", "w", "args", "val", "id")
-
-    def __init__(self, op, w, args, val, id_):
-        self.op, self.w, self.args, self.val, self.id = op, w, args, val, id_
-
-    def __repr__(self):
-        return f"{self.op}{self.id}:{self.w}" + (f"[{self.val}]" if self.val is not None else "")
-
-
-def table_value(data, n, offset):
-    return int.from_bytes(data[offset:offset + n], "little") if offset + n <= len(data) else 0
-
-
-def evaluate(op, w, val, args, vals):
-    """Value of a core operator on Python integers. Used for folding and for concrete runs."""
-    if op == "lin":
-        return (val[0] + sum(c * v for c, v in zip(val[1], vals))) & mask(w)
-    if op == "xor":
-        r = val
-        for v in vals:
-            r ^= v
-        return r
-    if op == "ite":
-        return vals[1] if vals[0] else vals[2]
-    if op == "eq0":
-        return int(vals[0] == 0)
-    if op == "zext":
-        return vals[0]
-    if op == "sext":
-        return signed(vals[0], args[0].w) & mask(w)
-    if op == "ext":
-        return vals[0] >> val & mask(w)
-    if op == "concat":
-        r = 0
-        for a, v in zip(args, vals):
-            r = r << a.w | v
-        return r
-    if op == "lut":
-        return table_value(val[1], w // 8, vals[0])
-    a, b = vals
-    if op == "and":
-        return a & b
-    if op == "or":
-        return a | b
-    if op == "mul":
-        return a * b & mask(w)
-    if op == "ult":
-        return int(a < b)
-    if op == "slt":
-        return int(signed(a, args[0].w) < signed(b, args[1].w))
-    if op == "shl":
-        return a << b & mask(w) if b < w else 0
-    if op == "lshr":
-        return a >> b if b < w else 0
-    if op == "ashr":
-        return signed(a, w) >> min(b, w - 1) & mask(w)
-    if op == "udiv":
-        return a // b if b else mask(w)
-    if op == "urem":
-        return a % b if b else a
-    if op in ("sdiv", "srem"):
-        x, y = signed(a, w), signed(b, w)
-        if not y:
-            return (mask(w) if x >= 0 else 1) if op == "sdiv" else a
-        q = abs(x) // abs(y) * (1 if (x < 0) == (y < 0) else -1)
-        return (q if op == "sdiv" else x - q * y) & mask(w)
-    raise ValueError(op)
-
-
-@functools.lru_cache(None)
-def crc32c_table():
-    out = []
-    for c in range(256):
-        for _ in range(8):
-            c = c >> 1 ^ (0x82F63B78 if c & 1 else 0)
-        out.append(c.to_bytes(4, "little"))
-    return b"".join(out)
-
-
-def run_terms(ts, sym, select, memo=None):
-    """Values of terms on plain integers. No terms are built. `sym(term)` gives the value of a symbol,
-    `select(memory name, address)` a byte; `memo` (term id -> value) can be kept between calls."""
-    memo = {} if memo is None else memo
-    stack = [t for t in ts if t.id not in memo]
-    while stack:
-        t = stack[-1]
-        if t.id in memo:
-            stack.pop()
-            continue
-        op = t.op
-        if op == "const":
-            memo[t.id] = t.val
-        elif op == "sym":
-            memo[t.id] = sym(t) & mask(t.w)
-        else:
-            todo = [a for a in t.args if a.id not in memo]
-            if todo:
-                stack.extend(todo)
-                continue
-            vals = [memo[a.id] for a in t.args]
-            memo[t.id] = select(t.val, vals[0]) if op == "select" else evaluate(op, t.w, t.val, t.args, vals)
-        stack.pop()
-    return [memo[t.id] for t in ts]
-
-
-class Builder:
-    """Terms are unique per builder, so equality of terms is identity."""
-
-    def __init__(self):
-        self.table = {}
-        self.count = 0
-        self.samples = [{} for _ in range(SAMPLES)]  # term id -> value, per sample input
-        self.free = {}  # term id -> ids of the symbols and arrays below it
-
-    def symbols(self, t):
-        stack = [t]
-        while stack:
-            x = stack[-1]
-            if x.id not in self.free:
-                todo = [a for a in x.args if a.id not in self.free]
-                if todo:
-                    stack.extend(todo)
-                    continue
-                mine = {x.id} if x.op == "sym" else {x.val} if x.op == "select" else set()
-                self.free[x.id] = frozenset(mine.union(*(self.free[a.id] for a in x.args)))
-            stack.pop()
-        return self.free[t.id]
-
-    def sample(self, j, ts):
-        """Values of terms on sample input j. An input is fixed by j and the names of the symbols: small
-        numbers, things that look like pointers and the occasional extreme, so that hypotheses about
-        lengths and address ranges have a fair chance of being met."""
-        def sym(t):
-            r = random.Random(f"{j}:{t.val}")
-            if t.w == 1:
-                return r.getrandbits(1)
-            kind = r.random()
-            if t.val == "K" or kind < 0.45:
-                return r.choice((0, 1, 2, 3, r.randrange(24)))
-            if kind < 0.9 and t.w == 64:
-                return r.randrange(1, 1 << 30) << 16
-            return r.choice((r.getrandbits(t.w), 1 << (t.w - 1), mask(t.w)))
-
-        def select(memory, addr):
-            r = random.Random(f"{j}:{memory}:{addr}")
-            return r.randrange(4) if j % 3 == 0 else r.getrandbits(8)
-
-        return run_terms(ts, sym, select, self.samples[j])
-
-    def _raw(self, op, w, args=(), val=None):
-        key = (op, w, tuple(a.id for a in args), val)
-        t = self.table.get(key)
-        if t is None:
-            t = self.table[key] = Term(op, w, tuple(args), val, self.count)
-            self.count += 1
-        return t
-
-    def _mk(self, op, w, args, val=None):
-        if all(a.op == "const" for a in args):
-            return self.const(w, evaluate(op, w, val, args, [a.val for a in args]))
-        return self._raw(op, w, args, val)
-
-    def const(self, w, v):
-        return self._raw("const", w, (), v & mask(w))
-
-    def sym(self, name, w):
-        return self._raw("sym", w, (), name)
-
-    # arithmetic: sums are kept as constant + sum of coefficient * atom, modulo 2^w
-    def _parts(self, t):
-        if t.op == "const":
-            return t.val, {}
-        if t.op == "lin":
-            return t.val[0], dict(zip(t.args, t.val[1]))
-        return 0, {t: 1}
-
-    def _lin(self, w, c, atoms):
-        items = sorted(((a, k & mask(w)) for a, k in atoms.items() if k & mask(w)), key=lambda x: x[0].id)
-        c &= mask(w)
-        if not items:
-            return self.const(w, c)
-        if len(items) == 1 and items[0][1] == 1 and not c:
-            return items[0][0]
-        if len(items) > 1 and not c and all(a.op == "zext" and not k & (k - 1) for a, k in items):
-            parts = sorted((k.bit_length() - 1, a.args[0]) for a, k in items) if len({k for _, k in items}) == len(items) else []
-            ends = [lo + x.w for lo, x in parts]
-            if parts and all(e <= lo for e, (lo, _) in zip(ends, parts[1:])) and ends[-1] <= w:  # bytes put side by side
-                out, at = [], 0
-                for lo, x in parts:
-                    out += ([self.const(lo - at, 0)] if lo > at else []) + [x]
-                    at = lo + x.w
-                return self.zext(self.concat(*reversed(out)), w)
-        return self._raw("lin", w, [a for a, _ in items], (c, tuple(k for _, k in items)))
-
-    def combine(self, a, ka, b, kb):
-        c, atoms = self._parts(a)
-        atoms = {t: k * ka for t, k in atoms.items()}
-        d, more = self._parts(b)
-        for t, k in more.items():
-            atoms[t] = atoms.get(t, 0) + k * kb
-        return self._lin(a.w, c * ka + d * kb, atoms)
-
-    def add(self, a, b):
-        return self.combine(a, 1, b, 1)
-
-    def sub(self, a, b):
-        return self.combine(a, 1, b, -1)
-
-    def scale(self, a, k):
-        return self.combine(a, k, self.const(a.w, 0), 0)
-
-    def mul(self, a, b):
-        if b.op == "const":
-            return self.scale(a, b.val)
-        if a.op == "const":
-            return self.scale(b, a.val)
-        return self._mk("mul", a.w, sorted((a, b), key=lambda t: t.id))
-
-    # bitwise
-    def xor(self, *ts):
-        w, c, odd = ts[0].w, 0, {}
-        for t in ts:
-            if t.op == "const":
-                c ^= t.val
-                continue
-            if t.op == "xor":
-                c ^= t.val
-            for x in t.args if t.op == "xor" else (t,):
-                if odd.pop(x, None) is None:
-                    odd[x] = True
-        args = sorted(odd, key=lambda t: t.id)
-        if not args:
-            return self.const(w, c)
-        if len(args) == 1 and not c:
-            return args[0]
-        return self._raw("xor", w, args, c)
-
-    def inv(self, a):
-        return self.xor(a, self.const(a.w, mask(a.w)))
-
-    def and_(self, a, b):
-        if a is b:
-            return a
-        for x, y in ((a, b), (b, a)):
-            if y.op == "const":
-                if not y.val:
-                    return y
-                if y.val == mask(y.w):
-                    return x
-                if not y.val & (y.val + 1):  # low mask
-                    return self.zext(self.ext(x, 0, y.val.bit_length()), y.w)
-        if a.w == 1 and self.inv(a) is b:
-            return self.const(1, 0)
-        return self._mk("and", a.w, sorted((a, b), key=lambda t: t.id))
-
-    def or_(self, a, b):
-        if a is b:
-            return a
-        for x, y in ((a, b), (b, a)):
-            if y.op == "const" and y.val in (0, mask(y.w)):
-                return y if y.val else x
-        if a.w == 1 and self.inv(a) is b:
-            return self.const(1, 1)
-        return self._mk("or", a.w, sorted((a, b), key=lambda t: t.id))
-
-    def all(self, ts):
-        r = self.const(1, 1)
-        for t in ts:
-            r = self.and_(r, t)
-        return r
-
-    def any(self, ts):
-        r = self.const(1, 0)
-        for t in ts:
-            r = self.or_(r, t)
-        return r
-
-    def implies(self, a, b):
-        return self.or_(self.inv(a), b)
-
-    # widths
-    def ext(self, a, lo, w):
-        if lo == 0 and w == a.w:
-            return a
-        if a.op == "ext":
-            return self.ext(a.args[0], a.val + lo, w)
-        if a.op == "zext":
-            x = a.args[0]
-            if lo >= x.w:
-                return self.const(w, 0)
-            if lo + w <= x.w:
-                return self.ext(x, lo, w)
-            return self.zext(self.ext(x, lo, x.w - lo), w)
-        if a.op == "sext" and lo + w <= a.args[0].w:
-            return self.ext(a.args[0], lo, w)
-        if a.op == "concat":
-            out, base = [], 0
-            for x in reversed(a.args):
-                s, e = max(lo, base), min(lo + w, base + x.w)
-                if s < e:
-                    out.append(self.ext(x, s - base, e - s))
-                base += x.w
-            return self.concat(*reversed(out))
-        if a.op == "xor":
-            return self.xor(*(self.ext(x, lo, w) for x in a.args), self.const(w, a.val >> lo))
-        if a.op in ("and", "or"):
-            return (self.and_ if a.op == "and" else self.or_)(*(self.ext(x, lo, w) for x in a.args))
-        if a.op == "ite":
-            return self.ite(a.args[0], self.ext(a.args[1], lo, w), self.ext(a.args[2], lo, w))
-        if a.op == "lin" and lo == 0:
-            atoms = {}
-            for x, k in zip(a.args, a.val[1]):
-                c, more = self._parts(self.scale(self.ext(x, 0, w), k))
-                for y, m in more.items():
-                    atoms[y] = atoms.get(y, 0) + m
-                atoms[None] = atoms.get(None, 0) + c
-            c = atoms.pop(None, 0)
-            return self._lin(w, a.val[0] + c, atoms)
-        return self._mk("ext", w, [a], lo)
-
-    def zext(self, a, w):
-        if a.w == w:
-            return a
-        return self.zext(a.args[0], w) if a.op == "zext" else self._mk("zext", w, [a])
-
-    def sext(self, a, w):
-        if a.w == w:
-            return a
-        if a.op == "zext":
-            return self.zext(a.args[0], w)
-        return self._mk("sext", w, [a])
-
-    def concat(self, *ts):  # most significant first
-        out = []
-        for t in ts:
-            for x in t.args if t.op == "concat" else (t,):
-                p = out[-1] if out else None
-                if p is not None and p.op == x.op == "ext" and p.args[0] is x.args[0] and x.val + x.w == p.val:
-                    out[-1] = self.ext(x.args[0], x.val, x.w + p.w)
-                elif p is not None and p.op == x.op == "const":
-                    out[-1] = self.const(p.w + x.w, p.val << x.w | x.val)
-                else:
-                    out.append(x)
-        if len(out) == 1:
-            return out[0]
-        if len(out) == 2 and out[0].op == "const" and not out[0].val:
-            return self.zext(out[1], out[0].w + out[1].w)
-        return self._mk("concat", sum(t.w for t in out), out)
-
-    # comparisons and choice
-    def eq(self, a, b):
-        if a.w == 1:
-            return self.inv(self.xor(a, b))
-        if "xor" in (a.op, b.op) and "lin" not in (a.op, b.op):  # keep checksum goals linear over GF(2)
-            d = self.xor(a, b)
-            return self._raw("eq0", 1, [d]) if d.op != "const" else self.const(1, not d.val)
-        d = self.sub(a, b)
-        if d.op == "const":
-            return self.const(1, not d.val)
-        if d.op == "zext":
-            return self.eq(d.args[0], self.const(d.args[0].w, 0))
-        if d.op == "and" and d.args[0].op == "const" and not d.args[0].val & (d.args[0].val - 1):  # single-bit test
-            return self.inv(self.ext(d.args[1], d.args[0].val.bit_length() - 1, 1))
-        if d.op == "and" and d.args[1].op == "const" and not d.args[1].val & (d.args[1].val - 1):
-            return self.inv(self.ext(d.args[0], d.args[1].val.bit_length() - 1, 1))
-        # x == c where x is zero-extended compares the narrow value
-        c, atoms = self._parts(d)
-        if len(atoms) == 1:
-            (x, k), = atoms.items()
-            if x.op == "zext" and k in (1, mask(d.w)):
-                v = -c * (1 if k == 1 else -1) & mask(d.w)
-                n = x.args[0]
-                return self.eq(n, self.const(n.w, v)) if v <= mask(n.w) else self.const(1, 0)
-        neg = self.scale(d, -1)
-        pick = d if self._key(d) <= self._key(neg) else neg
-        return self._raw("eq0", 1, [pick])
-
-    @staticmethod
-    def _key(t):
-        return (t.val if t.op == "lin" else (0, (1,)), t.id)
-
-    def ult(self, a, b):
-        if a is b or (b.op == "const" and not b.val):
-            return self.const(1, 0)
-        if a.op == "const" and not a.val:
-            return self.inv(self.eq(b, a))
-        return self._mk("ult", 1, [a, b])
-
-    def ule(self, a, b):
-        return self.inv(self.ult(b, a))
-
-    def slt(self, a, b):
-        return self.const(1, 0) if a is b else self._mk("slt", 1, [a, b])
-
-    def ite(self, c, a, b):
-        if c.op == "const":
-            return a if c.val else b
-        if a is b:
-            return a
-        if c.op == "xor" and c.val:
-            return self.ite(self.inv(c), b, a)
-        if a.w == 1 and a.op == "const" and b.op == "const":
-            return c if a.val else self.inv(c)
-        if c.op in ("ult", "slt") and a.op != "const" and b.op != "const" and a.id > b.id:
-            x, y = c.args  # min(x, y) = min(y, x), and the same for max
-            if (a is x and b is y) or (a is y and b is x):
-                c = self._mk(c.op, 1, [y, x])
-                a, b = b, a
-        return self._mk("ite", a.w, [c, a, b])
-
-    def lut(self, data, n, offset):
-        """n bytes at `offset` of a constant table. Out of range is undefined in the source."""
-        return self._mk("lut", 8 * n, [offset], (hashlib.sha256(data).hexdigest()[:16], data))
-
-    def select(self, memory, addr):
-        return self._raw("select", 8, [addr], memory)
-
-    def rebuild(self, t, known, memo):
-        """t with every sub-term found in `known` (id -> term) replaced, rewritten again."""
-        stack = [t]
-        while stack:
-            x = stack[-1]
-            if x.id in memo:
-                stack.pop()
-                continue
-            if x.id in known or not x.args:
-                memo[x.id] = known.get(x.id, x)
-                continue
-            todo = [y for y in x.args if y.id not in memo]
-            if todo:
-                stack.extend(todo)
-                continue
-            a = [memo[y.id] for y in x.args]
-            memo[x.id] = x if all(p is q for p, q in zip(a, x.args)) else self._again(x, a)
-        return memo[t.id]
-
-    def _again(self, t, a):
-        op, w = t.op, t.w
-        if op == "lin":
-            c, r = t.val[0], self.const(w, t.val[0])
-            for x, k in zip(a, t.val[1]):
-                r = self.combine(r, 1, x, k)
-            return r
-        if op == "xor":
-            return self.xor(*a, self.const(w, t.val))
-        if op == "eq0":
-            return self.eq(a[0], self.const(a[0].w, 0))
-        if op == "ext":
-            return self.ext(a[0], t.val, w)
-        if op in ("zext", "sext"):
-            return getattr(self, op)(a[0], w)
-        if op == "concat":
-            return self.concat(*a)
-        if op in ("select", "lut"):
-            return self._mk(op, w, a, t.val) if op == "lut" else self._raw(op, w, a, t.val)
-        if op in ("ult", "slt", "mul", "ite"):
-            return getattr(self, op)(*a)
-        if op in ("and", "or"):
-            return getattr(self, op + "_")(*a)
-        return self.apply(op, w, a)
-
-    # -- operators of the contract schema, lowered to the core above --------------------------
-    def apply(self, op, w, a, flags=()):
-        x = a[0]
-        y = a[1] if len(a) > 1 else None
-        n = x.w
-        if op in ("add", "gep"):
-            return self.add(x, y)
-        if op == "sub":
-            return self.sub(x, y)
-        if op == "mul":
-            return self.mul(x, y)
-        if op in ("udiv", "urem", "sdiv", "srem"):
-            if y.op == "const" and op in ("udiv", "urem") and y.val and not y.val & (y.val - 1):
-                k = y.val.bit_length() - 1
-                return self.apply("lshr", w, [x, self.const(w, k)]) if op == "udiv" else self.and_(x, self.const(w, y.val - 1))
-            return self._mk(op, w, [x, y])
-        if op in ("shl", "lshr", "ashr"):
-            if y.op == "const":
-                k = y.val
-                if k >= w:  # poison in the source, any value refines it
-                    return self.const(w, 0) if op != "ashr" else self.apply("ashr", w, [x, self.const(w, w - 1)])
-                if op == "shl":
-                    return self.scale(x, 1 << k)
-                if not k:
-                    return x
-                return (self.zext if op == "lshr" else self.sext)(self.ext(x, k, w - k), w)
-            return self._mk(op, w, [x, y])
-        if op == "and":
-            return self.and_(x, y)
-        if op == "or":
-            # `disjoint` makes any overlap poison, so the sum is as good a value as the or
-            return self.add(x, y) if "disjoint" in flags else self.or_(x, y)
-        if op == "xor":
-            return self.xor(x, y)
-        if op == "not":
-            return self.inv(x)
-        if op == "freeze":
-            return x
-        if op == "ite":
-            return self.ite(x, y, a[2])
-        if op == "zext":
-            return self.zext(x, w)
-        if op == "sext":
-            return self.sext(x, w)
-        if op == "trunc":
-            return self.ext(x, 0, w)
-        if op == "eq":
-            return self.eq(x, y)
-        if op == "ne":
-            return self.inv(self.eq(x, y))
-        if op in ("ult", "ugt", "ule", "uge", "slt", "sgt", "sle", "sge"):
-            less = self.ult if op[0] == "u" else self.slt
-            swap = op[1:] in ("gt", "le")
-            r = less(y, x) if swap else less(x, y)
-            return self.inv(r) if op[1:] in ("le", "ge") else r
-        if op in ("umin", "umax", "smin", "smax"):
-            c = (self.ult if op[0] == "u" else self.slt)(x, y)
-            return self.ite(c, x, y) if op[1:] == "min" else self.ite(c, y, x)
-        if op == "abs":
-            return self.ite(self.slt(x, self.const(n, 0)), self.scale(x, -1), x)
-        if op == "ctpop":
-            r = self.const(w, 0)
-            for i in range(n):
-                r = self.add(r, self.zext(self.ext(x, i, 1), w) if w > 1 else self.ext(x, i, 1))
-            return r
-        if op in ("ctlz", "cttz"):
-            r = self.const(w, n)
-            for i in range(n) if op == "ctlz" else reversed(range(n)):
-                r = self.ite(self.ext(x, i, 1), self.const(w, n - 1 - i if op == "ctlz" else i), r)
-            return r
-        if op == "bswap":
-            return self.concat(*(self.ext(x, i, 8) for i in range(0, n, 8)))
-        if op == "bitreverse":
-            return self.concat(*(self.ext(x, i, 1) for i in range(n)))
-        if op in ("fshl", "fshr"):
-            s = a[2]
-            if s.op == "const":
-                k = s.val % w
-                k = k if op == "fshl" else w - k
-                return x if k == 0 else y if k == w else self.concat(self.ext(x, 0, w - k), self.ext(y, w - k, k))
-            wide = self.concat(x, y)
-            k = self.zext(self.apply("urem", w, [s, self.const(w, w)]) if w & (w - 1) else self.and_(s, self.const(w, w - 1)), 2 * w)
-            r = self._mk("shl" if op == "fshl" else "lshr", 2 * w, [wide, k])
-            return self.ext(r, w if op == "fshl" else 0, w)
-        if op in ("ushl_sat", "sshl_sat"):
-            r = self.apply("shl", w, [x, y])
-            fits = self.eq(self.apply("lshr" if op[0] == "u" else "ashr", w, [r, y]), x)
-            top = self.const(w, 1 << (w - 1))
-            full = self.const(w, mask(w)) if op[0] == "u" else self.ite(self.slt(x, self.const(w, 0)), top, self.inv(top))
-            return self.ite(fits, r, full)
-        if op == "crc32c":  # the x86 instruction: reflected, no inversion before or after
-            for lo in range(0, y.w, 8):
-                index = self.xor(self.ext(x, 0, 8), self.ext(y, lo, 8))
-                x = self.xor(self.lut(crc32c_table(), 4, self.scale(self.zext(index, 64), 4)), self.zext(self.ext(x, 8, 24), 32))
-            return x
-        if op.endswith("_ov") or op.endswith("_sat"):
-            sgn, kind = op[0] == "s", op[1:4]
-            big = 2 * n if kind == "mul" else n + 1
-            wide = self.sext if sgn else self.zext
-            p, q = wide(x, big), wide(y, big)
-            r = self.add(p, q) if kind == "add" else self.sub(p, q) if kind == "sub" else self.mul(p, q)
-            low = self.ext(r, 0, n)
-            ov = self.inv(self.eq(r, wide(low, big)))
-            if op.endswith("_ov"):
-                return ov
-            if not sgn:
-                return self.ite(ov, self.const(n, mask(n) if kind == "add" else 0), low)
-            top = self.const(n, 1 << (n - 1))
-            return self.ite(ov, self.ite(self.ext(r, big - 1, 1), top, self.inv(top)), low)
-        raise ValueError(f"operator {op}")
-
-    def no_poison(self, op, w, a, flags):
-        """The condition under which the flags on this node do not produce poison."""
-        x, y = a[0], a[1] if len(a) > 1 else None
-        out = []
-        for f in flags:
-            if op == "gep":
-                s = self.add(x, y)
-                if f == "nuw":
-                    out.append(self.ule(x, s))
-                else:  # inbounds, nusw: unsigned base plus signed offset does not wrap
-                    out.append(self.ite(self.slt(y, self.const(w, 0)), self.ult(s, x), self.ule(x, s)))
-            elif op in ("add", "sub") and f in ("nuw", "nsw"):
-                out.append(self.inv(self.apply(("u" if f == "nuw" else "s") + op + "_ov", 1, a)))
-            elif op == "mul" and f in ("nuw", "nsw") and "const" in (x.op, y.op):
-                out.append(self.inv(self.apply(("u" if f == "nuw" else "s") + "mul_ov", 1, a)))
-            elif op == "shl" and f in ("nuw", "nsw") and y.op == "const" and y.val < w:
-                back = "lshr" if f == "nuw" else "ashr"
-                out.append(self.eq(self.apply(back, w, [self.apply("shl", w, a), y]), x))
-            elif op == "or" and f == "disjoint":
-                out.append(self.eq(self.and_(x, y), self.const(w, 0)))
-            elif op == "zext" and f == "nneg":
-                out.append(self.inv(self.ext(x, x.w - 1, 1)))
-            elif op == "trunc" and f in ("nuw", "nsw"):
-                out.append(self.eq((self.zext if f == "nuw" else self.sext)(self.ext(x, 0, w), x.w), x))
-        return self.all(out)
-
-
-# -- SMT-LIB -------------------------------------------------------------------------------------
-
-def _bv(v, w):
-    return f"(_ bv{v & mask(w)} {w})"
-
-
-def _mux(lines, name, bits, lo, values, w, cache, fresh):
-    """Balanced choice among 2^k table entries on the bits of `name`."""
-    if bits == 0 or len(set(values)) == 1:
-        return _bv(values[0], w)
-    key = (bits, tuple(values))
-    if key not in cache:
-        half = len(values) // 2
-        a = _mux(lines, name, bits - 1, lo, values[:half], w, cache, fresh)
-        b = _mux(lines, name, bits - 1, lo, values[half:], w, cache, fresh)
-        fresh[0] += 1
-        cache[key] = f"m{fresh[0]}"
-        lines.append(f"(define-fun {cache[key]} () (_ BitVec {w}) (ite (= ((_ extract {bits - 1} {bits - 1}) {name}) #b1) {b} {a}))")
-    return cache[key]
-
-
-def smtlib(assertions, exact_tables):
-    """SMT-LIB text asserting every term equals 1. With exact_tables off, a constant table is an
-    uninterpreted function keyed by its contents, which only makes unsat harder to reach."""
-    order, seen, stack = [], set(), [(t, False) for t in reversed(assertions)]
-    while stack:
-        t, done = stack.pop()
-        if done:
-            order.append(t)
-        elif t.id not in seen:
-            seen.add(t.id)
-            stack.append((t, True))
-            stack.extend((a, False) for a in reversed(t.args))
-    decl, lines, name, fresh, memories, tables = [], [], {}, [0], set(), set()
-    for t in order:
-        w, a = t.w, [name[x.id] for x in t.args]
-        me = name[t.id] = f"t{t.id}"
-        if t.op == "const":
-            name[t.id] = _bv(t.val, w)
-            continue
-        if t.op == "sym":
-            decl.append(f"(declare-const {me} (_ BitVec {w})) ; {ascii(t.val)}")  # the name comes from the program, a line break must not end the comment
-            continue
-        if t.op == "lin":
-            c, ks = t.val
-            pos, negs = [], []
-            for x, k in zip(a, ks):
-                neg = k >> (w - 1) and w > 1
-                k = (-k & mask(w)) if neg else k
-                sh = k.bit_length() - 1
-                e = x if k == 1 else f"(bvshl {x} {_bv(sh, w)})" if k == 1 << sh else f"(bvmul {_bv(k, w)} {x})"
-                (negs if neg else pos).append(e)
-            if c or not pos:
-                pos.append(_bv(c, w))
-            body = pos[0]
-            for e in pos[1:]:
-                body = f"(bvadd {body} {e})"
-            for e in negs:
-                body = f"(bvsub {body} {e})"
-        elif t.op == "xor":
-            body = a[0]
-            for x in a[1:]:
-                body = f"(bvxor {body} {x})"
-            if t.val:
-                body = f"(bvnot {body})" if t.val == mask(w) else f"(bvxor {body} {_bv(t.val, w)})"
-        elif t.op == "eq0":
-            body = f"(ite (= {a[0]} {_bv(0, t.args[0].w)}) #b1 #b0)"
-        elif t.op in ("ult", "slt"):
-            body = f"(ite (bv{t.op} {a[0]} {a[1]}) #b1 #b0)"
-        elif t.op == "ite":
-            body = f"(ite (= {a[0]} #b1) {a[1]} {a[2]})"
-        elif t.op in ("zext", "sext"):
-            body = f"((_ {'zero' if t.op == 'zext' else 'sign'}_extend {w - t.args[0].w}) {a[0]})"
-        elif t.op == "ext":
-            body = f"((_ extract {t.val + w - 1} {t.val}) {a[0]})"
-        elif t.op == "concat":
-            body = a[0]
-            for x in a[1:]:
-                body = f"(concat {body} {x})"
-        elif t.op == "select":
-            memories.add(t.val)
-            body = f"(select {t.val} {a[0]})"
-        elif t.op == "lut":
-            body = _table(t, a[0], lines, fresh, tables, exact_tables)
-        else:
-            body = f"(bv{t.op} {a[0]} {a[1]})"
-        lines.append(f"(define-fun {me} () (_ BitVec {w}) {body})")
-    head = ["(set-logic QF_AUFBV)"]
-    head += [f"(declare-const {m} (Array (_ BitVec 64) (_ BitVec 8)))" for m in sorted(memories)]
-    head += [f"(declare-fun {n} ((_ BitVec 64)) (_ BitVec {w}))" for n, w in sorted(tables)]
-    return "\n".join(head + decl + lines + [f"(assert (= {name[t.id]} #b1))" for t in assertions] + ["(check-sat)"]) + "\n"
-
-
-def _entries(t):
-    """(index term y, values for every y) if the table is indexed by a scaled narrow value."""
-    data, n, o = t.val[1], t.w // 8, t.args[0]
-    c, atoms = (o.val[0], list(zip(o.args, o.val[1]))) if o.op == "lin" else (0, [(o, 1)])
-    if len(atoms) != 1 or atoms[0][0].op != "zext" or atoms[0][0].args[0].w > 12:
-        return None
-    (x, k), = atoms
-    y = x.args[0]
-    return y, [table_value(data, n, c + k * i) for i in range(1 << y.w)]
-
-
-def _linear_table(t):
-    """Column constants if the table is affine over GF(2), as every CRC table is. All entries are
-    compared, so this is exact."""
-    found = _entries(t)
-    if found is None:
-        return None
-    y, values = found
-    columns = [values[1 << i] ^ values[0] for i in range(y.w)]
-    return columns if all(v == values[0] ^ _xor_of(columns, i) for i, v in enumerate(values)) else None
-
-
-def _table(t, offset, lines, fresh, tables, exact):
-    if not exact:
-        name = f"tab_{t.val[0]}_{t.w // 8}"
-        tables.add((name, t.w))
-        return f"({name} {offset})"
-    found = _entries(t)
-    if found is None:
-        raise Unsupported("table index is not a narrow zero-extended value")
-    y, values = found
-    columns = _linear_table(t)
-    if columns is None:
-        return _mux(lines, f"t{y.id}", y.w, 0, values, t.w, {}, fresh)
-    body = _bv(values[0], t.w)
-    for i, v in enumerate(columns):
-        body = f"(bvxor {body} (ite (= ((_ extract {i} {i}) t{y.id}) #b1) {_bv(v, t.w)} {_bv(0, t.w)}))"
-    return body
-
-
-def _xor_of(columns, i):
-    r = 0
-    for j, c in enumerate(columns):
-        if i >> j & 1:
-            r ^= c
-    return r
-
-
-class Unsupported(Exception):
-    pass
+TEXTS = None  # put a list here to get the SMT-LIB text of every question both solvers closed
 
 
 @dataclass
 class Stats:
     queries: int = 0  # sent to both solvers
     sampled: int = 0  # refused because a sample input contradicts them
-    rewritten: int = 0  # closed by the term rewriter before any solver call
+    rewritten: int = 0  # closed by the term rewriter, or by an answer both solvers gave before
     failed: int = 0
-    digests: list = field(default_factory=list)
+    until: float = float("inf")  # process time after which nothing more is asked
+    guess: bool = False  # more likely false than true: no smaller question is tried first
+    moved: list = field(default_factory=list)  # symbols replaced on the way, with what stands for them
 
-
-def _run_bitwuzla(text, limit):
-    opts = bitwuzla.Options()
-    opts.set(bitwuzla.Option.TIME_LIMIT_PER, limit)
-    p = bitwuzla.Parser(bitwuzla.TermManager(), opts)
-    p.parse(text.replace("(check-sat)\n", ""), True, False)
-    return {bitwuzla.Result.SAT: "sat", bitwuzla.Result.UNSAT: "unsat"}.get(p.bitwuzla().check_sat(), "unknown")
-
-
-def _run_z3(text, limit):
-    """The plain SMT core settles many array queries at once that the bit-blasting tactic cannot."""
-    for make, limit in ((z3.SimpleSolver, min(limit, 1500)), (None, limit)):
-        ctx = z3.Context()
-        s = make(ctx=ctx) if make else z3.SolverFor("QF_AUFBV", ctx=ctx)
-        s.set("timeout", limit)
-        s.from_string(text)
-        r = str(s.check())
-        if r != "unknown":
-            break
-    return r
-
-
-def refute(text, limit=None):
-    """'unsat' only if both solvers say so. A disagreement is an error, not a result."""
-    a = _run_bitwuzla(text, limit or TIMEOUT_MS)
-    if a != "unsat":
-        return a
-    b = _run_z3(text, limit or TIMEOUT_MS)
-    if b == "sat":
-        raise RuntimeError("Bitwuzla says unsat, Z3 says sat")
-    return b
+    def add(self, other):
+        for what in ("queries", "sampled", "rewritten", "failed"):
+            setattr(self, what, getattr(self, what) + getattr(other, what))
 
 
 def _literals(b, hyps):
@@ -849,14 +78,34 @@ def _literals(b, hyps):
     return out, known
 
 
+_closure = closure
+
+
 def _split_on(ts):
     """The condition of the largest `ite` in the terms: the best candidate for a case split."""
     best = None
-    for t in _closure(ts):
+    for t in closure(ts):
         if t.op == "ite" and t.w > 1 and t.args[0].op in ("ult", "slt", "eq0", "and", "or", "xor"):
             if best is None or t.id > best.id:
                 best = t
     return best.args[0] if best is not None else None
+
+
+def _learn(b, hyps, goal, moved=()):
+    """A solver has just found values that meet the hypotheses and not the goal. As a sample they refute other goals."""
+    asserts = [h for h in hyps if h.op != "const"] + ([b.inv(goal)] if goal.op != "const" else [])
+    if len(b.seeds) < SEEDS and session(b).new:
+        example = session(b).example(asserts, any(t.uses("lut") for t in asserts))
+        for name, t in reversed(moved if example else ()):
+            example.setdefault(name, run_terms([t], lambda s: example.get(s.val, 0), lambda *_: 0)[0])
+        if example:
+            b.seed([example])
+
+
+def session(b):
+    if b.session is None:
+        b.session = Session()
+    return b.session
 
 
 def _ask(b, hyps, goal, stats, limit):
@@ -864,28 +113,35 @@ def _ask(b, hyps, goal, stats, limit):
     asserts = [h for h in hyps if h.op != "const" or not h.val] + ([b.inv(goal)] if goal.op != "const" else [])
     if not asserts:
         return "sat"
-    has_table = any(t.op == "lut" for t in _closure(asserts))
     r = "unknown"
-    for exact in (False, True) if has_table else (False,):
+    for exact in (False, True) if any(t.uses("lut") for t in asserts) else (False,):
+        left = min(limit, TIMEOUT_MS, 1000 * (stats.until - time.process_time()))
+        if left < 1:
+            return "unknown"
         try:
-            text = smtlib(asserts, exact)
+            r = session(b).refute(asserts, exact, int(left))
         except Unsupported:
             return "unknown"
-        r = refute(text, limit)
         if r == "unsat":
             stats.queries += 1
-            stats.digests.append(hashlib.sha256(text.encode()).hexdigest())
+            if TEXTS is not None:
+                TEXTS.append(smtlib(asserts, exact))
             return r
     return r
+
+
+def _checksum(goal):
+    """Is it about mixed bits, where a shift is no division and an address is no distance?"""
+    return goal.uses("lut") or goal.uses("xor") and any(t.op == "xor" and t.w > 1 for t in closure([goal]))
 
 
 def _drop_base(b, hyps, goal, stats):
     """p + x < p + y is x < y when neither sum wraps. Rewrites every comparison for which the
     hypotheses prove that, so that pointer arithmetic turns into arithmetic on lengths."""
     found, clear, facts = {}, {}, []
-    if any(t.op == "lut" or t.op == "xor" and t.w > 1 for t in _closure([goal])):  # a checksum, not a bound
+    if _checksum(goal):
         return None
-    for t in list(_closure(hyps + [goal])):
+    for t in list(closure(hyps + [goal])):
         if t.op != "ult":
             continue
         x, y = (b._parts(a)[1] for a in t.args)
@@ -893,7 +149,8 @@ def _drop_base(b, hyps, goal, stats):
             if p.op == "sym" and p.w == 64 and x[p] == 1 == y.get(p) and p not in t.args:
                 for e in t.args:
                     if (e.id, p.id) not in clear:
-                        clear[e.id, p.id] = _ask(b, hyps, b.inv(b.ult(e, p)), stats, FIRST_MS) == "unsat"
+                        above = b.inv(b.ult(e, p))
+                        clear[e.id, p.id] = above in hyps or not falsified(b, hyps, above) and _ask(b, hyps, above, stats, FIRST_MS) == "unsat"
                 if all(clear[e.id, p.id] for e in t.args):
                     found[t.id] = b.ult(*(b.sub(e, p) for e in t.args))
                     facts += [b.inv(b.ult(e, p)) for e in t.args]
@@ -906,7 +163,7 @@ def _by_slices(b, goal, stats):
     """goal: x = 0, where x is built from xor, shifts, constant masks and linear tables. Such an x is
     affine over GF(2), so it vanishes everywhere if it does for every input that is zero outside
     one byte. Each of those cases goes to the solvers. Other operators are generalised to inputs."""
-    if goal.op != "eq0" or "xor" not in {t.op for t in _closure([goal])}:
+    if goal.op != "eq0" or not goal.uses("xor"):
         return False
     inputs, memo = {}, {}
 
@@ -921,6 +178,8 @@ def _by_slices(b, goal, stats):
         if t.op == "lut" and _linear_table(t) is not None:  # only the narrow index matters
             y = _entries(t)[0]
             memo[t.id] = b._again(t, [b.rebuild(a[0], {y.id: linear(y)}, {})])
+        elif t.op == "slt" and a[1].op == "const" and not a[1].val:  # x < 0 is the top bit of x
+            memo[t.id] = b.ext(linear(a[0]), a[0].w - 1, 1)
         elif not ok:
             memo[t.id] = inputs[t.id] = b.sym(f"input{t.id}", t.w)
         else:
@@ -928,7 +187,7 @@ def _by_slices(b, goal, stats):
         return memo[t.id]
 
     x = linear(goal.args[0])
-    if len(inputs) > 16 or "eq0" in {t.op for t in _closure([x])}:
+    if len(inputs) > 16 or "eq0" in {t.op for t in closure([x])}:
         return False
     for t in inputs.values():
         for lo in range(0, t.w, 8):
@@ -956,6 +215,85 @@ def _shifted(b, hyps, goal, stats):
     return False
 
 
+def _apart(b, hyps, goal, stats):
+    """2^k * d is not 0, where a hypothesis x < y has the distance d or -d, if y needs no more than the bits that are
+    left. So a pointer does not come back to its start before the count of a loop is reached."""
+    if b.inv(goal).op != "eq0":
+        return False
+    d = b.inv(goal).args[0]
+    c, atoms = b._parts(d)
+    size = functools.reduce(lambda p, k: min(p, k & -k), [c or 1 << d.w, *atoms.values()], 1 << d.w)
+    size = min(size, c & -c) if c else size
+    for h in hyps:
+        if h.op == "ult" and h.args[0].w == d.w:
+            gap = b.sub(h.args[1], h.args[0])
+            if d in (b.scale(gap, size), b.scale(gap, -size)):
+                if size == 1:
+                    return True
+                small, about = b.ult(h.args[1], b.const(d.w, (1 << d.w) // size)), b.symbols(h.args[1])
+                near = [x for x in hyps if b.symbols(x) <= about]
+                if _ask(b, near, small, stats, FIRST_MS) == "unsat" or _ask(b, hyps, small, stats, FIRST_MS) == "unsat":
+                    return True
+    return False
+
+
+def _alternatives(b, goal):
+    """The statements one of which is enough."""
+    out, stack = [], [goal]
+    while stack:
+        t = stack.pop()
+        if t.op == "or":
+            stack += t.args
+        elif t.op == "xor" and b.inv(t).op == "and":
+            stack += [b.inv(x) for x in b.inv(t).args]
+        else:
+            out.append(t)
+    return out
+
+
+def by_truth_table(hyps, goal, most=12):
+    """Does the goal hold whatever the conditions in it are? Every combination of them at once: a condition is a number
+    with one bit for each. Hypotheses that say something about the same conditions rule out combinations."""
+    logic = lambda t: t.op in ("and", "or", "xor", "ite") and all(a.w == 1 for a in t.args)  # noqa: E731
+    if not logic(goal):
+        return False
+
+    def atoms(t):
+        out, seen, stack = set(), set(), [t]
+        while stack and len(out) <= most:
+            t = stack.pop()
+            if t.id not in seen:
+                seen.add(t.id)
+                stack += t.args if logic(t) else ()
+                out |= set() if logic(t) or t.op == "const" else {t.id}
+        return out
+    names = atoms(goal)
+    if len(names) > most:
+        return False
+    rows = (1 << (1 << len(names))) - 1
+    known = {n: rows // ((1 << (1 << i)) + 1) << (1 << i) for i, n in enumerate(names)}
+
+    def value(t):
+        if t.id not in known:
+            v = [value(a) for a in t.args]
+            known[t.id] = (rows if t.val else 0) if t.op == "const" else v[0] & v[1] if t.op == "and" else v[0] | v[1] if t.op == "or" else \
+                functools.reduce(int.__xor__, v, rows if t.val else 0) if t.op == "xor" else v[0] & v[1] | (rows ^ v[0]) & v[2]
+        return known[t.id]
+    possible = rows
+    for h in hyps:
+        if logic(h) and atoms(h) <= names:
+            possible &= value(h)
+    return not possible & ~value(goal)
+
+
+def _by_cases(b, hyps, goal, stats, splits, cond):
+    for value in (cond, b.inv(cond)):
+        fix, memo = _literals(b, [value])[1], {}
+        if not _prove(b, [b.rebuild(h, fix, memo) for h in hyps] + [value], b.rebuild(goal, fix, memo), stats, splits - 1):
+            return False
+    return True
+
+
 def _by_length(b, hyps, goal, stats, splits):
     """x < y and p + y does not wrap, so p + x < p + y. Also for the negated comparison."""
     t = goal if goal.op == "ult" else b.inv(goal)
@@ -976,7 +314,7 @@ def _free_products(b, hyps, goal):
     """Forget what a widened product is and keep only its largest value. Enough for carry chains,
     and it takes multiplication out of the query. Proving more general statements is sound."""
     known, facts = {}, []
-    for t in _closure(hyps + [goal]):
+    for t in closure(hyps + [goal]):
         if t.op == "mul" and all(a.op == "zext" for a in t.args):
             top = mask(t.args[0].args[0].w) * mask(t.args[1].args[0].w)
             if top <= mask(t.w):
@@ -992,7 +330,7 @@ def _generalized(b, ts):
     holds for the term. This strips the bit arithmetic that produced a length or distance."""
     hard = ("shl", "lshr", "ashr", "mul", "udiv", "urem", "sdiv", "srem", "and", "or", "xor")
     varies, known = set(), {}
-    for t in sorted(_closure(ts), key=lambda t: t.id):
+    for t in sorted(closure(ts), key=lambda t: t.id):
         if t.op == "sym" and t.val == "K" or any(a.id in varies for a in t.args):
             varies.add(t.id)
         elif t.w > 1 and (t.op in hard or t.op == "lin" and t.w < 64):
@@ -1008,28 +346,26 @@ def _untangle(b, hyps, goal):
     Each step is a bijection on the unknowns, so the query keeps its answer. Pointer bounds such
     as p + i + 1 < p + n become comparisons of single variables."""
     sums = {}
-    for t in _closure(hyps + [goal]):
+    for t in closure(hyps + [goal]):
         for a in t.args if t.op != "lin" else ():
             if a.w == 64 and a.op in ("lin", "sym"):
                 sums[a.id] = {x: k if k < 1 << 63 else k - (1 << 64) for x, k in b._parts(a)[1].items()}
-    sums = list(sums.values())
-    syms = sorted({x for s in sums for x in s if x.op == "sym"}, key=lambda t: t.id)
+    sums = [{x: k for x, k in s.items() if x.op == "sym"} for s in sums.values()]
     steps = []
     for _ in range(6):
-        best = None
-        for x in syms:
-            for y in syms:
-                for sign in (1, -1) if x is not y else ():
-                    gain = 0
-                    for s in sums:
-                        if x in s:
-                            k = s.get(y, 0) - sign * s[x]
-                            gain += (y in s) - (k != 0)
-                    if gain > 0 and (best is None or gain > best[0]):
-                        best = gain, x, y, sign
-        if best is None:
+        alone, both, gone = collections.Counter(), collections.Counter(), collections.Counter()
+        for s in sums:
+            alone.update(s.keys())
+            for x, y in itertools.permutations(s, 2) if len(s) <= 12 else ():
+                both[x, y] += 1
+                for sign in (1, -1):
+                    gone[x, y, sign] += s[y] == sign * s[x]
+        # Where x stands without y, the step adds y. Where y goes away, it helps.
+        gain = lambda p: gone[p] + both[p[:2]] - alone[p[0]]  # noqa: E731
+        best = min((p for p, n in gone.items() if n), key=lambda p: (-gain(p), p[0].id, p[1].id, -p[2]), default=None)
+        if best is None or gain(best) <= 0:
             break
-        _, x, y, sign = best
+        x, y, sign = best
         steps.append({x.id: b.combine(x, 1, y, -sign)})  # the fresh z reuses the name of x
         for s in sums:
             if x in s:
@@ -1046,24 +382,75 @@ def _untangle(b, hyps, goal):
     return out[:-1], out[-1]
 
 
+def _divided(b, ts):
+    """A count is often (end - start) / c, or >> s. With D for that distance, c * Q + R for D and R < c, every quotient,
+    remainder and multiple of a turn number is linear. Returns (what to replace, facts about Q and R, the symbol that is
+    gone with what stands for it) for the first division, or None. Every D has such a Q and R, so what holds for all of
+    them holds for D."""
+    for t in sorted(closure(t for t in ts if t.uses("udiv", "ext")), key=lambda t: t.id):
+        shift = t.op == "ext" and 0 < t.val <= 12 and t.w == t.args[0].w - t.val  # the size of an element, at most a page
+        if not (shift or t.op == "udiv" and t.args[1].op == "const" and t.args[1].val) or t.args[0].w < 32 or t.args[0].op == "const":
+            continue
+        top, w = t.args[0], t.args[0].w
+        c, atoms = 1 << t.val if shift else t.args[1].val, b._parts(top)[1]
+        x = next((x for x, k in atoms.items() if x.op == "sym" and k in (1, mask(w)) and not any(x.id in b.symbols(y) for y in atoms if y is not x)), None)
+        if x is None and shift:
+            continue
+        q, r = b.sym(f"quotient{t.id}", w), b.sym(f"rest{t.id}", w)
+        fix = {t.id: b.ext(q, 0, t.w), b.zext(t, w).id: q, b.apply("urem", w, [top, b.const(w, c)]).id: r}
+        facts, d = [b.ult(r, b.const(w, c)), b.ule(q, b.const(w, mask(w) // c))], b.add(b.scale(q, c), r)
+        if x is None:
+            return fix, facts, b.eq(top, d), None
+        fix[x.id] = b.scale(b.sub(d, b.sub(top, b.scale(x, atoms[x]))), atoms[x])
+        return fix, facts, None, (x.val, fix[x.id])
+    return None
+
+
+def _without_division(b, ts):
+    """The statements with one division less, facts to assume with them, and what `_divided` replaced. Or None."""
+    moved = _divided(b, ts)
+    if moved is None:
+        return None
+    memo, (fix, facts, same, back) = {}, moved
+    return [b.rebuild(t, fix, memo) for t in ts], facts + ([b.rebuild(same, fix, memo)] if same is not None else []), back
+
+
 def falsified(b, hyps, goal):
     """A sample input that meets every hypothesis and not the goal."""
-    return any(not b.sample(j, [goal])[0] and all(b.sample(j, [h])[0] for h in hyps) for j in range(SAMPLES))
+    return any(not b.sample(j, [goal])[0] and all(b.sample(j, [h])[0] for h in hyps) for j in range(len(b.samples)))
 
 
-def prove(b, hyps, goal, stats, splits=6):
-    """hyps |- goal."""
+def prove(b, hyps, goal, stats, splits=SPLITS, guess=None):
+    """hyps |- goal. Remembered per builder: terms never change, so an answer stays right. All the attempts at one goal
+    together get the time limit of a single question, and half of it again if that helped to make it smaller. For a
+    mere `guess` it is that many milliseconds. Goals that stay open share a purse: a false claim comes back in every
+    variant of a contract, and once some have cost that much, each of the others gets a short look."""
+    key = frozenset(h.id for h in hyps), goal.id
+    done, given = b.answers.get(key, (None, 0))
+    most = min(1.5 * TIMEOUT_MS, guess or float("inf"), max(FIRST_MS, PURSE * TIMEOUT_MS - b.wasted))
+    if done is not None and (done.ok or given >= most):
+        stats.add(done.stats)
+        return done.ok
+    mine = Stats()
     if goal.op != "const" and falsified(b, hyps, goal):
-        stats.sampled += 1
-        stats.failed += 1
-        return False
-    return _prove(b, hyps, goal, stats, splits)
+        mine.sampled = mine.failed = 1
+        ok = False
+    else:
+        start = time.process_time()
+        mine.until, mine.guess = start + most / 1000, guess is not None
+        ok = _prove(b, hyps, goal, mine, splits)
+        b.wasted += 0 if ok else 1000 * (time.process_time() - start)
+    b.answers[key] = SelfCheck(ok, [], mine), most
+    stats.add(mine)
+    return ok
 
 
 def _prove(b, hyps, goal, stats, splits):
     """hyps |- goal. Hypotheses are first used as rewriting facts. If the solvers do not answer in a
     short first round: change variables, split on `ite` conditions, cancel pointer bases, and only
     then spend the full time limit. Every step is itself a rewrite or two solver answers."""
+    if time.process_time() > stats.until:
+        return False
     hyps, known = _literals(b, hyps)
     goal = b.rebuild(goal, known, {})
     if goal.op == "const" and goal.val:
@@ -1073,6 +460,11 @@ def _prove(b, hyps, goal, stats, splits):
         return True
     if goal.op == "and" and splits:
         return all(_prove(b, hyps, g, stats, splits) for g in goal.args)
+    if by_truth_table(hyps, goal):
+        stats.rewritten += 1
+        return True
+    if any(_apart(b, hyps, t, stats) for t in _alternatives(b, goal)):
+        return True
     neg = b.inv(goal)
     if splits and goal.w == 1 and (goal.op == "or" or neg.op == "and"):  # assume one side, show the other
         x, y = goal.args if goal.op == "or" else (b.inv(t) for t in neg.args)
@@ -1081,20 +473,36 @@ def _prove(b, hyps, goal, stats, splits):
         return _prove(b, hyps + [b.inv(x)], y, stats, splits)
     if _shifted(b, hyps, goal, stats):
         return True
-    large = goal.op != "const" and len(_closure(hyps + [goal])) > LARGE
-    general = _generalized(b, [*hyps, goal]) if large else None
+    large = goal.op != "const" and more_than(LARGE, hyps + [goal])
+    general = _generalized(b, [*hyps, goal]) if large and not stats.guess else None
     if general and _ask(b, general[:-1], general[-1], stats, FIRST_MS) == "unsat":
         return True
     about = b.symbols(goal)
-    near = [h for h in hyps if b.symbols(h) <= about]  # often enough, and a much smaller question
-    if goal.op != "const" and len(near) < len(hyps) and _ask(b, near, goal, stats, FIRST_MS) == "unsat":
-        return True
-    r = _ask(b, hyps, goal, stats, FIRST_MS)
+    plain = [h for h in hyps if h.op != "or"]  # facts under a condition are rarely needed and slow
+    near = [h for h in plain if b.symbols(h) <= about]  # often enough, and a much smaller question
+    r = "unknown"
+    for some in (near, plain, hyps) if goal.op != "const" and not stats.guess else (hyps,):
+        if some is hyps or len(some) < len(hyps):
+            r = _ask(b, some, goal, stats, FIRST_MS if some is not hyps else 3 * FIRST_MS)  # a no ends it here, and saves all that follows
+            if r == "unsat":
+                return True
+            if r == "sat" and some is hyps:
+                _learn(b, hyps, goal, stats.moved)
+            if r == "unknown" and some is not hyps:
+                break  # more hypotheses would not make it easier
     if r == "unknown" and splits:
-        plain = [h for h in hyps if h.op != "or"]  # facts under a condition are rarely needed and slow
-        if len(plain) < len(hyps) and _ask(b, plain, goal, stats, FIRST_MS) == "unsat":
-            return True
         if _by_slices(b, goal, stats):
+            return True
+        moved = None if _checksum(goal) else _without_division(b, [*hyps, goal])
+        if moved:
+            stats.moved += [moved[2]] if moved[2] else []
+            return _prove(b, moved[0][:-1] + moved[1], moved[0][-1], stats, splits - 1)
+        if splits == SPLITS and not stats.guess and _ask(b, plain, goal, stats, 10 * FIRST_MS) == "unsat":
+            return True  # splitting would repeat most of the work in every case
+        choice = next((t for t in sorted(closure([goal, *plain]), key=lambda t: -t.id) if t.op == "ite" and t.w > 8 and t.args[0].op in ("ult", "slt")), None)
+        if choice is not None and goal.op != "eq0" and _by_cases(b, hyps, goal, stats, splits, choice.args[0]):  # a count is often a minimum
+            return True
+        if _ask(b, hyps, goal, stats, 3 * FIRST_MS) == "unsat":
             return True
         general = general or _generalized(b, [*hyps, goal])
         if general and _prove(b, general[:-1], general[-1], stats, min(splits - 1, 3)):
@@ -1103,15 +511,11 @@ def _prove(b, hyps, goal, stats, splits):
         if free and _prove(b, *free, stats, splits - 1):
             return True
         flat = _untangle(b, hyps, goal)
-        if flat and _ask(b, *flat, stats, FIRST_MS) == "unsat":
+        if flat and _ask(b, *flat, stats, 3 * FIRST_MS) == "unsat":
             return True
         cond = _split_on([goal]) or _split_on(hyps)
         if cond is not None:
-            for value in (cond, b.inv(cond)):
-                fix, memo = _literals(b, [value])[1], {}
-                if not _prove(b, [b.rebuild(h, fix, memo) for h in hyps] + [value], b.rebuild(goal, fix, memo), stats, splits - 1):
-                    return False
-            return True
+            return _by_cases(b, hyps, goal, stats, splits, cond)
         if _by_length(b, hyps, goal, stats, splits - 1):
             return True
         lighter = _drop_base(b, hyps, goal, stats) or (flat and _drop_base(b, *flat, stats))
@@ -1124,19 +528,9 @@ def _prove(b, hyps, goal, stats, splits):
 
 
 def satisfiable(b, hyps):
-    """Guards against a vacuous proof: the hypotheses must have a model."""
+    """Guards against a vacuous proof: the hypotheses must have a model. A sample that meets them is one."""
     hyps = [h for h in hyps if h.op != "const" or not h.val]
-    return not hyps or _run_bitwuzla(smtlib(hyps, False), TIMEOUT_MS) == "sat"
-
-
-def _closure(ts):
-    seen, stack = {}, list(ts)
-    while stack:
-        t = stack.pop()
-        if t.id not in seen:
-            seen[t.id] = t
-            stack.extend(t.args)
-    return seen.values()
+    return not hyps or falsified(b, hyps, b.const(1, 0)) or session(b).ask(InBitwuzla, hyps, False, TIMEOUT_MS) == "sat"
 
 
 # -- memory --------------------------------------------------------------------------------------
@@ -1168,6 +562,10 @@ class Memory:
 
     def forget(self, guard, name):
         return self._then((guard, name))
+
+    def again(self):
+        """The memory another try at the same turn starts from."""
+        return self
 
     def key(self):
         """Equal keys mean equal contents."""
@@ -1241,9 +639,17 @@ class Unknowns(Memory):
 
     def __init__(self, b):
         super().__init__(b, "M")
+        self.count = 0
+
+    def again(self):
+        return Unknowns(self.b)
+
+    def _next(self):
+        self.count += 1  # numbered in program order, so that the same turn gives the same terms every time
+        return f"unknown{self.count - 1}"
 
     def _new(self, w):
-        return self.b.sym(f"unknown{self.b.count}", w)
+        return self.b.sym(self._next(), w)
 
     def _then(self, entry):
         return self
@@ -1258,7 +664,32 @@ class Unknowns(Memory):
         return self._new(8 * n)
 
     def key(self):
-        return f"unknown{self.b.count}"
+        return self._next()
+
+
+# -- one builder for everything about a region ---------------------------------------------------
+
+_shared = None
+
+
+def builder():
+    """The builder in use, or a new one. A term means the same whoever built it: its symbols are free, and what was proved
+    about them holds for all their values. So a goal that two claims have in common is proved once."""
+    return _shared if _shared is not None else Builder()
+
+
+@contextlib.contextmanager
+def one_builder():
+    global _shared
+    old = _shared
+    _shared = old if old is not None else Builder()
+    try:
+        yield _shared
+    finally:
+        if old is None:  # nobody can ask for it any more. Its terms go now and do not wait for a garbage collection
+            _shared.models.clear()
+            _shared.session = None
+        _shared = old
 
 
 # -- contracts -----------------------------------------------------------------------------------
@@ -1403,7 +834,7 @@ class Region:
         facts = [b.implies(self.value(g, memo, frame), self.flags_hold(n, memo, frame)) for n, g in c["body"]["no_poison_facts"]]
         facts += [b.implies(self.value(g, memo, frame), self.value(n, memo, frame)) for n, g in c["body"]["assumes"]] + known
         # Where a constant table sits in memory never matters: its loads are not memory reads here.
-        facts = [f for f in facts if not any(t.op == "sym" and t.val.startswith("global:") for t in _closure([f]))]
+        facts = [f for f in facts if not any(t.op == "sym" and t.val.startswith("global:") for t in closure([f]))]
         self.frame = frame
         back = self.value(c["body"]["backedge"], memo, frame) if c["kind"] == "loop" else b.const(1, 0)
         return Step(memo, memory, reads, writes, exits, back, [self.value(p["next"], memo, frame) for p in self.phis], facts)
@@ -1472,6 +903,12 @@ class Region:
         """What the conditional counts need to be true on entry."""
         return [self.value(x["requires"], {}) for x in self.c["trip"]["counted_exits"] if x["requires"] is not None]
 
+    def seed(self, tried, memory):
+        """Give the builder the inputs that met every condition in a `fingerprint.Trial`."""
+        claims = self.claims(self.b.sym("K", 64)) if self.phis else {}
+        s = self.step([claims.get(i, t) for i, t in enumerate(self.symbols())], self.b.sym("K", 64) if self.c["kind"] == "loop" else None, memory)
+        self.b.seed(tried.seeds(lambda n: self.value(n, s.memo, self.frame)))
+
     def symbols(self, prefix="s"):
         return [self.b.sym(f"{self.tag}{prefix}{i}", self.nodes[p["node"]]["w"]) for i, p in enumerate(self.phis)]
 
@@ -1489,61 +926,54 @@ class Invariant:
     k: Term
 
 
-def _distance(b, value):
-    """A count is often (end - start) >> s. Make that distance a variable of its own: for D = x + rest,
-    replace the unknown x by x - rest, so that D becomes x. A bijection, so no statement changes."""
-    for t in sorted(_closure([value]), key=lambda t: t.id):
-        if t.op == "ext" and t.args[0].op == "lin" and t.args[0].w == 64:
-            c, atoms = b._parts(t.args[0])
-            for x, k in atoms.items():
-                if x.op == "sym" and k in (1, mask(64)) and not any(x.id in b.symbols(y) for y in atoms if y is not x):
-                    rest = b.sub(t.args[0], b.scale(x, k))
-                    return {x.id: b.scale(b.sub(x, rest), k)}
-    return None
-
-
 def _never(b, entry, hyps, k, value, stats):
     """The hypotheses cannot all hold when k has this value (a term that does not contain k)."""
     fix, memo = {k.id: value}, {}
     at = [b.rebuild(h, fix, memo) for h in hyps]
-    if len(_closure(at)) > LARGE and not falsified(b, at, b.const(1, 0)):
+    if more_than(LARGE, at) and not falsified(b, at, b.const(1, 0)):
         general = _generalized(b, [*hyps, b.zext(value, 128)])  # before k is gone, so that what depends on it stays
         if general:
             memo = {}
             if _ask(b, [b.rebuild(h, {k.id: b.ext(general[-1], 0, 64)}, memo) for h in general[:-1]], b.const(1, 0), stats, FIRST_MS) == "unsat":
                 return True
-    fix = _distance(b, value)
-    if fix:
-        memo = {}
-        at, entry = ([b.rebuild(h, fix, memo) for h in hs] for hs in (at, entry))
+    moved = _without_division(b, [value, *at, *entry])
+    if moved:
+        at, entry = moved[0][1:len(at) + 1] + moved[1], moved[0][len(at) + 1:] + moved[1]
     if falsified(b, at, b.const(1, 0)):
         stats.sampled += 1
         return False
     # Usually one test alone is impossible there, given what is known on entry.
+    hard = 0
     for h in _literals(b, at)[0]:
-        if h.op == "const" or h.op != "or" and h not in entry and _ask(b, entry + [h], b.const(1, 0), stats, FIRST_MS) == "unsat":
+        if h.op == "const":
             return True
+        if h.op != "or" and h not in entry and hard < 2:
+            r = _ask(b, entry + [h], b.const(1, 0), stats, FIRST_MS)
+            hard += r == "unknown"
+            if r == "unsat":
+                return True
     return prove(b, at, b.const(1, 0), stats)
 
 
-def induct(loop, stats, k=None, memory=None, conditional=False):
+def induct(loop, stats, k=None, memory=None, conditional=False, wrong=()):
     """Largest set of LLVM's affine and trip-count claims that is inductive (Houdini style).
 
     Claims: phi_i = start_i + K*step_i, and K <= count_e for every counted exit e. With `conditional`,
-    counts that need a condition are claimed too, and the hypotheses contain those conditions."""
+    counts that need a condition are claimed too, and the hypotheses contain those conditions. Claims in `wrong`
+    are not even tried."""
     b = loop.b
     k = k if k is not None else b.sym("K", 64)
     memory = memory or Memory(b, "M")
     zero, one = b.const(64, 0), b.const(64, 1)
     entry = loop.entry_hypotheses() + (loop.conditions() if conditional else [])
     at0 = loop.claims(zero)
-    affine = {i for i in at0 if prove(b, entry, b.eq(at0[i], loop.value(loop.phis[i]["init"], {})), stats)}
+    affine = {i for i in at0 if ("affine", i) not in wrong and prove(b, entry, b.eq(at0[i], loop.value(loop.phis[i]["init"], {})), stats)}
     counts = loop.counts(conditional)
-    counted = set(counts)
+    counted = {i for i in counts if ("count", i) not in wrong}
     while True:
         now, then = loop.claims(k), loop.claims(b.add(k, one))
         phis = [now[i] if i in affine else s for i, s in enumerate(loop.symbols())]
-        step = loop.step(phis, k, memory)
+        step = loop.step(phis, k, memory.again())
         hyps = entry + [b.ule(k, counts[i]) for i in sorted(counted)] + step.facts
         bad_a = {i for i in affine if not prove(b, hyps + [step.back], b.eq(step.next[i], then[i]), stats)}
         # K <= count holds now. If another turn were impossible at K = count, then K < count in every turn
@@ -1563,28 +993,46 @@ class SelfCheck:
     lost: list = field(default_factory=list)  # the claims behind the problems, for `settle`
 
 
+def trial(contract):
+    """What samples say about a contract, or None if it cannot be run."""
+    return _trial(json.dumps(contract, sort_keys=True))
+
+
+@functools.lru_cache(8)
+def _trial(text):
+    try:
+        return fingerprint.Trial(json.loads(text))
+    except (KeyError, ValueError, OverflowError, MemoryError):
+        return None
+
+
 def check_self(contract):
     """Prove what the contract says about itself: strides, trip counts, footprints, exits. First with
     unknown memory contents, and if that is not enough with every load and store in order."""
-    r = _check(contract, Unknowns)
-    if r.ok or not any(e["kind"] != "load" for e in contract["effects"]) and not any(n["op"] == "mem_result" for n in contract["body"]["nodes"]):
-        return r
-    if r.lost and not any(what in ("affine", "count", "early", "footprint", "trip") for what, *_ in r.lost):
-        return r
-    again = _check(contract, lambda b: Memory(b, "M"))
+    with one_builder():
+        r = _check(contract, Unknowns)
+        if r.ok or not any(e["kind"] != "load" for e in contract["effects"]) and not any(n["op"] == "mem_result" for n in contract["body"]["nodes"]):
+            return r
+        if r.lost and not any(what in ("affine", "count", "early", "footprint", "trip") for what, *_ in r.lost):
+            return r
+        again = _check(contract, lambda b: Memory(b, "M"))
     again.stats.queries += r.stats.queries
     again.stats.rewritten += r.stats.rewritten
     return again
 
 
 def _check(contract, memory):
-    b, stats, problems, lost = Builder(), Stats(), [], []
+    b, stats, problems, lost = builder(), Stats(), [], []
+    tried = trial(contract)
+    wrong = tried.wrong if tried else set()
 
     def problem(text, *claim):
         problems.append(text)
         lost.append(claim)
 
     region = Region(contract, b)
+    if tried and tried.rows:
+        region.seed(tried, memory(b))
     if contract["kind"] != "loop":
         step = region.step([], None, memory(b))
         hyps, k = region.entry_hypotheses() + step.facts, None
@@ -1593,21 +1041,17 @@ def _check(contract, memory):
         for text in _concrete_problems(contract):
             problem(text, "run")
     else:
-        inv = induct(region, stats, memory=memory(b), conditional=True)
+        inv = induct(region, stats, memory=memory(b), conditional=True, wrong=wrong)
         step, hyps, k = inv.step, inv.hyps, inv.k
         if not satisfiable(b, hyps):
             problem("hypotheses are contradictory", "hypotheses")
         for i, p in enumerate(region.phis):
             if p["affine"] and i not in inv.affine:
                 problem(f"phi {i}: affine claim not inductive", "affine", i)
-        _count_problems(region, inv, stats, problem)
+        _count_problems(region, inv, stats, problem, wrong)
     # Exactly one way out, or on to the next turn: nothing is left over that the contract does not mention.
     ways = [*step.exits, step.back] if contract["kind"] == "loop" else step.exits
-    w = max(8, len(ways).bit_length() + 1)
-    total = b.const(w, 0)
-    for x in ways:
-        total = b.add(total, b.zext(x, w))
-    if not prove(b, hyps, b.eq(total, b.const(w, 1)), stats):
+    if ("exits",) in wrong or not prove(b, hyps, _exactly_one(b, ways), stats):
         problem("exits overlap or leave a case out", "exits")
     for i, (e, r) in enumerate(zip(contract["effects"], contract["footprint"]["ranges"])):
         guard = region.value(e["guard"], step.memo, region.frame)
@@ -1617,7 +1061,7 @@ def _check(contract, memory):
             if not prove(b, hyps, b.all([b.eq(b.any(outs), guard), *once]), stats):
                 problem(f"effect {i}: a {'nested loop' if e['kind'] == 'loop_call' else 'called function'} that does not leave exactly once", "exits")
         for j, s in enumerate(streams(e, r)):
-            if not all(prove(b, hyps + more, goal, stats) for more, goal in _footprint_goals(region, step, k, guard, e, s)):
+            if ("footprint", i, j) in wrong or not all(prove(b, hyps + more, goal, stats) for more, goal in _footprint_goals(region, step, k, guard, e, s)):
                 problem(f"effect {i}: {s.range['kind']} footprint not proved", "footprint", i, j)
     return SelfCheck(not problems, problems, stats, lost)
 
@@ -1628,12 +1072,13 @@ def settle(contract, rounds=3):
     provable count becomes transition_only, a footprint opaque_addr. What the region computes is never
     touched. If the check still fails, the returned check says so and the contract is of no use."""
     dropped = []
-    for _ in range(rounds):
-        checked = check_self(contract)
-        if checked.ok or any(what in ("hypotheses", "exits", "run") for what, *_ in checked.lost):
-            break
-        contract = _without(contract, checked.lost)
-        dropped += checked.problems
+    with one_builder():
+        for _ in range(rounds):
+            checked = check_self(contract)
+            if checked.ok or any(what in ("hypotheses", "exits", "run") for what, *_ in checked.lost):
+                break
+            contract = _without(contract, checked.lost)
+            dropped += checked.problems
     return contract, checked, dropped
 
 
@@ -1667,7 +1112,14 @@ def _without(contract, lost):
     return c
 
 
-def _count_problems(region, inv, stats, problem):
+def _exactly_one(b, ts):
+    one, none = b.const(1, 0), b.const(1, 1)
+    for t in ts:
+        one, none = b.ite(t, none, one), b.and_(none, b.inv(t))
+    return one
+
+
+def _count_problems(region, inv, stats, problem, wrong=()):
     b, k, contract = region.b, inv.k, region.c
     counts = region.counts(conditional=True)
     for i, x in enumerate(contract["trip"]["counted_exits"]):
@@ -1684,15 +1136,13 @@ def _count_problems(region, inv, stats, problem):
             continue
         if not _never(b, entry, inv.hyps + [b.inv(leaves), b.inv(early)], k, counts[i], stats):
             problem(f"exit block {x['block']}: loop may continue past its count", "count", i)
-        fix, memo = _distance(b, counts[i]) or {}, {}
-        *before, stays = (b.rebuild(t, fix, memo) for t in [*inv.hyps, b.ult(k, counts[i]), b.inv(leaves)])
-        if not prove(b, before, stays, stats):
+        if ("early", i) in wrong or not prove(b, [*inv.hyps, b.ult(k, counts[i])], b.inv(leaves), stats):
             problem(f"exit block {x['block']}: may exit before its count", "early", i)
     # The summary of the whole loop has to follow from the exits.
     trip, wide = contract["trip"], lambda n: b.zext(region.value(n, {}), 64)
-    if trip["symbolic_max"] is not None and not prove(b, inv.hyps, b.ule(k, wide(trip["symbolic_max"])), stats):
+    if trip["symbolic_max"] is not None and (("trip", "symbolic_max") in wrong or not prove(b, inv.hyps, b.ule(k, wide(trip["symbolic_max"])), stats)):
         problem("symbolic_max: more turns are possible", "trip")
-    if trip["constant_max"] is not None and not prove(b, inv.hyps, b.ule(k, b.const(64, int(trip["constant_max"]))), stats):
+    if trip["constant_max"] is not None and (("trip", "constant_max") in wrong or not prove(b, inv.hyps, b.ule(k, b.const(64, int(trip["constant_max"]))), stats)):
         problem("constant_max: more turns are possible", "trip")
     if trip["exact"] is not None and not (len(contract["exits"]) == 1 and [(x["exact"], x["requires"]) for x in trip["counted_exits"]] == [(True, None)] and
                                           prove(b, inv.hyps, b.eq(wide(trip["exact"]), counts[0]), stats)):

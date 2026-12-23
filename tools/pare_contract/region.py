@@ -18,7 +18,7 @@ import json
 from . import schema, verify
 
 
-@functools.lru_cache(4096)
+@functools.lru_cache(256)
 def _checked(text):
     return verify.check_self(json.loads(text))
 
