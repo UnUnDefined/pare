@@ -35,7 +35,8 @@ check or a machine instruction) and `float` (it computes with floating point, an
 
 `explained` is the sum of the seven before `shape`. The last four of them are weaker words than the first three, so `old kinds` is
 kept as well: what is explained without any such claim, not even inside a composed one. That is what `explained` meant before
-there were mixers, varlen and float laws, and `known` alone is what it meant before there were cases and composed laws. What is
+there were mixers, varlen and float laws, and `known` alone is what it meant before there were cases and composed laws. `firm` is
+what is explained without any `one case`, inside a composed claim or not, because those are the weakest words of all. What is
 explained in pieces and on fast paths is `pieces+` and `fast+`, and never added to `explained`. `kinds` in results.json has all of
 this for each of the three.
 """
@@ -405,8 +406,9 @@ def known(row):
 
 ORDER = ("not asked", "not proved", "nothing", "float", "other", "shape", "one case", "varlen", "mixers", "float law", "composed", "cases", "known")
 EXPLAINED = ORDER[6:]
+WITHOUT = {"old kinds": census.leans_on_newer, "firm": census.leans_on_one_case}  # parts of `explained`: what is left without such claims
 PLACES = ("whole", "pieces", "fast", "around", "declined", "none")  # these add up to 100
-SHARES = (*PLACES, *EXPLAINED[::-1], "explained", "old kinds", "shape", "other", "float", "pieces+", "fast+", "scalar", "scalar whole", "scalar known", "scalar explained", "simd")
+SHARES = (*PLACES, *EXPLAINED[::-1], "explained", *WITHOUT, "shape", "other", "float", "pieces+", "fast+", "scalar", "scalar whole", "scalar known", "scalar explained", "simd")
 
 
 def score(profile, rows):
@@ -426,7 +428,8 @@ def score(profile, rows):
             much = min((known(rows.get(x)) for x in keys), key=ORDER.index) if state in ("whole", "pieces", "fast") else None
             if much in EXPLAINED:
                 n["kinds", state, much] += k
-                n["kinds", state, "old kinds"] += k * (not any(census.leans_on_newer(rows[x]) for x in keys))
+                for name, leans in WITHOUT.items():
+                    n["kinds", state, name] += k * (not any(leans(rows[x]) for x in keys))
             n["rust"] += k
             n["simd"] += k * vector
             n[state] += k
@@ -450,9 +453,9 @@ def score(profile, rows):
             elif state != "around" and much not in EXPLAINED:
                 todo[name, keys[0], {"fast": "fast path only, ", "pieces": "piece, "}.get(state, "") + much] += k
         total = n["rust"] or 1
-        n["old kinds"] = n["kinds", "whole", "old kinds"]
+        n.update({name: n["kinds", "whole", name] for name in WITHOUT})
         out[w] = {"ms": round(p["ms"], 3), "instructions": n["rust"] + p["libc"], "outside_libc": n["rust"], **{s: 100 * n[s] / total for s in SHARES},
-                  "kinds": {state: {kind: 100 * n["kinds", state, kind] / total for kind in (*EXPLAINED[::-1], "old kinds")} for state in ("whole", "fast", "pieces")},
+                  "kinds": {state: {kind: 100 * n["kinds", state, kind] / total for kind in (*EXPLAINED[::-1], *WITHOUT)} for state in ("whole", "fast", "pieces")},
                   "why": {k[1]: 100 * v / total for k, v in sorted(((k, v) for k, v in n.items() if isinstance(k, tuple) and k[0] == "why"), key=lambda x: -x[1])}}
         left[w] = [(100 * v / total, *what) for what, v in todo.most_common()]
     return out, left
@@ -461,9 +464,9 @@ def score(profile, rows):
 # -- report ---------------------------------------------------------------------------------------------------
 
 def report(split, profile, rows, scores, left, top=12):
-    head = PLACES, (*EXPLAINED[::-1], "explained", "old kinds"), ("shape", "other", "float", "pieces+", "fast+"), ("scalar", "scalar whole", "scalar known", "scalar explained", "simd")
+    head = PLACES, (*EXPLAINED[::-1], "explained", *WITHOUT), ("shape", "other", "float", "pieces+", "fast+"), ("scalar", "scalar whole", "scalar known", "scalar explained", "simd")
     short = {"known": "one law", "float": "fp no law", "scalar whole": "whole", "scalar known": "one law", "scalar explained": "explained"}
-    print(f"\n{split.upper()}, {len(scores)} workloads. % of the instructions outside libc. The first six add up to 100. Second group: `explained` is the sum of the seven before it, `old kinds` what is left of it without mixers, varlen and float laws. "
+    print(f"\n{split.upper()}, {len(scores)} workloads. % of the instructions outside libc. The first six add up to 100. Second group: `explained` is the sum of the seven before it, `old kinds` what is left of it without mixers, varlen and float laws, `firm` without `one case`. "
           "Last group: share in functions that LLVM left scalar, how much of it is whole, one law and explained, share of vector instructions. ms: native, median of 5, noisy")
     print(f"{'workload':20}{'Minstr':>8}{'ms':>8} |" + " |".join("".join(f"{short.get(c, c):>10}" for c in g) for g in head) + " |  largest part without a contract")
     line = lambda r: " |".join("".join(f"{r[c]:10.1f}" for c in g) for g in head)  # noqa: E731
@@ -472,10 +475,10 @@ def report(split, profile, rows, scores, left, top=12):
     mean = {s: statistics.mean(r[s] for r in scores.values()) for s in SHARES}
     print(f"{'mean, equal weight':36} |{line(mean)} |")
     print("explained, by the kind of claim, mean % of the workloads:")
-    print(f"  {'':12}" + "".join(f"{short.get(k, k):>10}" for k in (*EXPLAINED[::-1], "all", "old kinds")))
+    print(f"  {'':12}" + "".join(f"{short.get(k, k):>10}" for k in (*EXPLAINED[::-1], "all", *WITHOUT)))
     for state in ("whole", "fast", "pieces"):
-        of = {k: statistics.mean(r["kinds"][state][k] for r in scores.values()) for k in (*EXPLAINED[::-1], "old kinds")}
-        print(f"  {state:12}" + "".join(f"{v:10.2f}" for v in (*(of[k] for k in EXPLAINED[::-1]), sum(of[k] for k in EXPLAINED), of["old kinds"])))
+        of = {k: statistics.mean(r["kinds"][state][k] for r in scores.values()) for k in (*EXPLAINED[::-1], *WITHOUT)}
+        print(f"  {state:12}" + "".join(f"{v:10.2f}" for v in (*(of[k] for k in EXPLAINED[::-1]), sum(of[k] for k in EXPLAINED), *(of[k] for k in WITHOUT))))
     print("linked crates of the other split, and the most any workload executes in them:", "; ".join(f"{p} {x[2]}%" + (f" of {x[1]}" if x[2] else "") for p, x in profile["mixed"].items()) or "none")
     bad = [r["contract"]["metadata"]["demangled"] for r in profile["regions"].values() for u in r["contract"]["unaccounted"] if u["reason"] == "invalid_contract"]
     if bad:
@@ -504,17 +507,17 @@ def compare(old, new):
         if was is None:
             continue
         print(f"\n{split}: change since the earlier run, in points")
-        both, some = [w for w in r["workloads"] if w in was["workloads"]], ("whole", "pieces", "fast", *EXPLAINED[::-1], "explained", "old kinds", "pieces+", "fast+", "scalar explained")
+        both, some = [w for w in r["workloads"] if w in was["workloads"]], ("whole", "pieces", "fast", *EXPLAINED[::-1], "explained", *WITHOUT, "pieces+", "fast+", "scalar explained")
 
         def before(x, s):
-            """Earlier runs had only `known`, and later ones no `old kinds`: it was all there was."""
+            """Earlier runs had only `known`, and later ones neither `old kinds` nor `firm`: it was all there was."""
             explained = lambda s: x.get(s, x[s.replace("explained", "known")])  # noqa: E731
-            return x.get(s, explained("explained")) if s == "old kinds" else explained(s) if "explained" in s else x.get(s, 0)
+            return x.get(s, explained("explained")) if s in WITHOUT else explained(s) if "explained" in s else x.get(s, 0)
         moved = {w: {s: r["workloads"][w][s] - before(was["workloads"][w], s) for s in some} for w in both}
         for w, d in {**moved, f"mean of {len(both)}": {s: statistics.mean(d[s] for d in moved.values()) for s in some} if both else {}}.items():
             if any(abs(v) >= 0.05 for v in d.values()) or w.startswith("mean"):
                 print(f"  {w:20}" + "".join(f"   {s} {v:+.1f}" for s, v in d.items() if abs(v) >= 0.05))
-        for s in ("whole", "explained", "old kinds", "fast+", "pieces+", "scalar explained") if both else ():
+        for s in ("whole", "explained", *WITHOUT, "fast+", "pieces+", "scalar explained") if both else ():
             a, b = (statistics.mean(x) for x in ([before(was["workloads"][w], s) for w in both], [r["workloads"][w][s] for w in both]))
             print(f"  mean {s:17}{a:7.2f} -> {b:6.2f} %" + (f" ({b / a:.3f}x)" if a else ""))
         ratio = statistics.geometric_mean(r["workloads"][w]["ms"] / was["workloads"][w]["ms"] for w in both) if both else 1

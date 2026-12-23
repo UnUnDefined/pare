@@ -928,7 +928,7 @@ def coverage(a):
     scores, left = bench.score(profile, rows)
     mean = bench.report(SPLIT, profile, rows, scores, left, 12 if a.show_hotspots else 0)
     results = {**tools(), "proofs": stats, "seconds": steps, "splits": {SPLIT: {"mean": mean, "paradigms": paradigms(scores), "workloads": scores}}}
-    shown = (*bench.PLACES, *bench.EXPLAINED[::-1], "explained", "old kinds", "fast+", "pieces+", "scalar")
+    shown = (*bench.PLACES, *bench.EXPLAINED[::-1], "explained", *bench.WITHOUT, "fast+", "pieces+", "scalar")
     print(f"\n{'mean by paradigm':32}" + "".join(f"{'one law' if c == 'known' else c:>10}" for c in shown))
     for p, r in results["splits"][SPLIT]["paradigms"].items():
         print(f"{PARADIGMS[p]:32}" + "".join(f"{r[c]:10.1f}" for c in shown) + f"   {r['workloads']} workloads")

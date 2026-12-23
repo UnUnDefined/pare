@@ -533,7 +533,7 @@ def verdict(row):
       none        everything else
 
     Everything from `one case` up is called explained. `leans_on_newer` says if that would be so without the four claims that
-    came last, whose words are weaker."""
+    came last, whose words are weaker, and `leans_on_one_case` if it would be so without the weakest of them."""
     says = {}
     for p in row["proofs"]:
         says.setdefault(p["says"], p)
@@ -560,12 +560,29 @@ def verdict(row):
     return "none", ""
 
 
+def _kinds(x):
+    """The kinds of all claims inside a claim in JSON. `one case` stands next to VarlenLaw if there is only one."""
+    if isinstance(x, (list, tuple)):
+        return set().union(*map(_kinds, x))
+    if not isinstance(x, dict):
+        return set()
+    own = {x["claim"]} if "claim" in x else set()
+    return (own | {"one case"} if own == {"VarlenLaw"} and len(x.get("cases", ())) == 1 else own).union(*map(_kinds, x.values()))
+
+
 def leans_on_newer(row):
     """Is a region explained only by a claim of the newer kinds, or by one that has such a claim inside?"""
-    def kinds(x):
-        return ({x["claim"]} if "claim" in x else set()).union(*map(kinds, x.values())) if isinstance(x, dict) else set().union(*map(kinds, x)) if isinstance(x, (list, tuple)) else set()
     much, _ = verdict(row)
-    return much in LEVELS[2:6] or much == "composed" and all(kinds(p.get("claim")) & NEWER for p in row["proofs"] if p["says"] == "CompositionalLaw")
+    return much in LEVELS[2:6] or much == "composed" and all(_kinds(p.get("claim")) & NEWER for p in row["proofs"] if p["says"] == "CompositionalLaw")
+
+
+def leans_on_one_case(row):
+    """Is a region explained only by `one case`, or by a claim that has one inside? These are the weakest words there are: names for a few
+    values, and everything else is short in terms of those. Loops written so that nobody would explain them can pass."""
+    much, _ = verdict(row)
+    kind = {"composed": "CompositionalLaw", "float law": "FloatNest", "varlen": "VarlenLaw"}.get(much)
+    mine = [p for p in row["proofs"] if p["says"] == kind]
+    return much == "one case" or bool(mine) and all("one case" in _kinds(p.get("claim")) for p in mine)
 
 
 TRIVIAL = {"counting only", "trivial", "free-running", "geometric", "constant"}  # true, but nobody needed to be told
@@ -626,6 +643,7 @@ def summarize(rows):
         print(f"  one case, bigger words (Varlen) {say(count(lambda m, w, r: m == 'one case'))}")
         print(f"  explained, all of these         {say(count(lambda m, w, r: m in EXPLAINED))}")
         print(f"    without the four newer claims {say(count(lambda m, w, r: m in EXPLAINED and not leans_on_newer(r)))}")
+        print(f"    without any `one case`        {say(count(lambda m, w, r: m in EXPLAINED and not leans_on_one_case(r)))}")
         print(f"  only the shape                  {say(count(lambda m, w, r: m == 'shape'))}")
         print(f"  nothing                         {say(count(lambda m, w, r: m == 'none'))}")
         table = collections.defaultdict(collections.Counter)

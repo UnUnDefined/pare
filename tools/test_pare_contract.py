@@ -2797,7 +2797,7 @@ class Discovery(unittest.TestCase):
 
     def test_damaged_claims_are_refused(self):
         """Every proved claim agrees with concrete runs. Of the damaged ones none that a run contradicts gets through."""
-        cases = [(k, claim, c) for k in self.found if k[1] == "2" for _, says, _, claim, _ in self.found[k].result()[0] for c in [self.found[k].result()[1]] if says != "Named"]
+        cases = [(k, claim, c) for k in self.found if k[1] == "2" for _, says, _, claim, _ in self.found[k].result()[0] for c in [self.found[k].result()[1]] if says != "Named" and says not in census.NEWER]  # those have judges of their own
         self.assertGreater(len(cases), 60)
         tally = {}
         for (key, claim, _), (r, *_) in zip(cases, together([(job_audit, c, claim) for _, claim, c in cases])):
@@ -4092,6 +4092,9 @@ DEEP_RS = r"""
 #[no_mangle] pub fn two_totals(a: &[u32], b: &[u32]) -> u32 { if a.len() > b.len() { total(a) ^ total(b) } else { total(a) } }
 #[inline(never)] fn stirred(s: &[u32]) -> u32 { let mut t = 7u32; for &b in s { t = (t.wrapping_mul(0x9e3779b1) ^ b).rotate_left(5).wrapping_mul(b | 1).wrapping_add(t >> 7) ^ t.rotate_left(b & 15) & (b + 3) | 1; } t }
 #[no_mangle] pub fn total_or_stirred(a: &[u32], b: &[u32]) -> u32 { if a.len() > b.len() { total(a) ^ stirred(b) } else { total(a) } }
+#[inline(always)] fn round(t: u32, b: u32, k: u32) -> u32 { (t.wrapping_mul(k) ^ b).rotate_left(t & 31).wrapping_mul(b | k).wrapping_add(t >> (b & 15)) ^ t.rotate_left(b >> 27) & (b + k) }
+#[inline(never)] fn churned(s: &[u32]) -> u32 { let (mut t, mut u) = (7u32, 9u32); for &b in s { let mut k = 0x9e3779b1u32; for _ in 0..8 { let v = round(t, b ^ u, k); u = round(u, t, !k); t = v; k = k.wrapping_mul(5) + 1; } } t ^ u }
+#[no_mangle] pub fn total_or_churned(a: &[u32], b: &[u32]) -> u32 { if a.len() > b.len() { total(a) ^ churned(b) } else { total(a) } }
 """
 
 
@@ -4466,7 +4469,15 @@ class Deep(unittest.TestCase):
                     self.assertIn(child, r.children)
                     self.assertTrue(x["property"] and x["tier"] != "shape")
                 self.assertEqual(got["tier"], "composed")
-        self.assertIsNone(self.claim("total_or_stirred#fn", "CompositionalLaw")[0], "nobody explains one of the functions")
+        self.assertIsNone(self.claim("total_or_churned#fn", "CompositionalLaw")[0], "nobody explains one of the functions")
+
+    def test_a_law_across_calls_shows_how_weak_its_parts_are(self):
+        """One of the functions stirs without any system. Only `one case` has words for it, and that can be seen from the outside."""
+        for name, weak in (("total_or_stirred#fn", True), ("two_totals#fn", False), ("checksum#fn", False)):
+            claim, summary = self.claim(name, "CompositionalLaw")
+            row = {"proofs": [{"says": "CompositionalLaw", "by": "composed", "what": summary, "claim": json.loads(json.dumps({k: v for k, v in hacks.in_words(claim).items() if k != "claim"}))}]}
+            with self.subTest(region=name):
+                self.assertEqual((census.verdict(row)[0], census.leans_on_newer(row), census.leans_on_one_case(row)), ("composed", weak, weak))
 
     def found_about(self, name):
         return region.RegionContract(self.found[name].result()[1]).digest
@@ -4523,7 +4534,7 @@ class Deep(unittest.TestCase):
 
     def test_the_audit_finds_no_wrong_claim(self):
         """Against concrete runs, and with one thing in each claim damaged at a time."""
-        jobs = [(job_deep_audit, closed(self.regions, n), n, claim) for n in self.names for says, claim, *_ in self.found[n].result()[0] if says != "Named"]
+        jobs = [(job_deep_audit, closed(self.regions, n), n, claim) for n in self.names for says, claim, *_ in self.found[n].result()[0] if says != "Named" and says not in census.NEWER]
         self.assertGreater(len(jobs), 12)
         refused = 0
         for (_, _, name, claim), r in zip(jobs, together(jobs)):

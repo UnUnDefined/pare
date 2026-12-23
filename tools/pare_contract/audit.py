@@ -18,7 +18,7 @@ import itertools
 import json
 import random
 
-from . import cases, fingerprint, hacks, isa, laws, schema, solvers, verify
+from . import cases, claims, fingerprint, hacks, isa, laws, schema, solvers, verify
 from .verify import Builder, mask
 
 
@@ -858,7 +858,8 @@ def bare(claim):
 
 def audit(contract, claim, seed=1, others=None):
     """{'again': could it be proved once more in the time given, 'compared': samples, 'wrong': what they show about the proved claim or None, 'damaged': [(what was done, did
-    the gate accept it, what samples show)]}. `others`: the contracts of the regions that this one runs."""
+    the gate accept it, what samples show)]}. `others`: the contracts of the regions that this one runs. The claims of claims.py have judges of
+    their own, in their tests. Inside a composed claim they are proved again here, and the samples are about everything around them."""
     from .region import RegionContract
     others = others or {}
     needed = {i for i, e in enumerate(contract["effects"]) if e["kind"] in schema.CALLS}
@@ -866,7 +867,7 @@ def audit(contract, claim, seed=1, others=None):
     def judge(x, c=contract):
         if type(x) is hacks.SameAs:
             return differs(c, x.contract, seed)
-        if type(x) is hacks.Named:
+        if type(x) is hacks.Named or type(x) in claims.ALL:
             return None, 0
         if type(x) is cases.CompositionalLaw:
             parts = dict(x.parts)
@@ -887,7 +888,7 @@ def audit(contract, claim, seed=1, others=None):
 
     def asked(x, at=region):
         """(did the gate accept it, the claim as it was accepted)"""
-        if type(x) in (laws.Law, cases.PiecewiseLaw, cases.CompositionalLaw, hacks.SameAs):
+        if type(x) in (laws.Law, cases.PiecewiseLaw, cases.CompositionalLaw, hacks.SameAs, *claims.ALL):
             r = hacks.gate(at, hacks.Candidate("audit", x))
             return r.proved, used(x, r.summary, lambda i, inner: asked(inner, known[_run(at.contract["effects"][i])].settled())[1]) if r.proved else x
         return laws.check(at.contract, x).ok, x
