@@ -543,7 +543,7 @@ def tampered(contract, rng):
     return out
 
 
-def judged(contract, key, n, lo, f, rng, runs=400):
+def judged(contract, key, n, lo, f, rng, runs=3000):
     """An input for which the lane of node n and the formula differ although the output matters, or None."""
     for _ in range(runs):
         e = Exact(contract, random.Random(rng.random()))
@@ -601,8 +601,8 @@ def mutate_one(job):
         flat = list(described(c, claim))
         for what, bad, *where in broken(c, claim, rng, 3):
             p = F.verify_extra_claim(s, bad)
-            seen = judged(c, *where[:4], rng, 400 if p.proved else 40)
-            rows.append((what, p.proved, seen or "equal on 400 runs" if p.proved else "seen" if type(seen) is dict else seen, p.reason[:60], *where[4:]))
+            seen = judged(c, *where[:4], rng, 3000 if p.proved else 40)
+            rows.append((what, p.proved, seen or "equal on 3000 runs" if p.proved else "seen" if type(seen) is dict else seen, p.reason[:60], *where[4:]))
         nest = HACK.nest(s, candidate)
         if nest is not None and F.verify_extra_claim(s, nest).proved:
             some, children = list(nest.claim.parts), dict(zip((i for i, e in enumerate(c["effects"]) if e["kind"] in schema.CALLS), s.children))
@@ -614,13 +614,13 @@ def mutate_one(job):
                 wrong += [(f"inner {what}", (*some[:k], (i, bad), *some[k + 1:]), where) for what, bad, *where in broken(child, inner, rng, 1)]
             for what, parts, where in wrong:
                 p = F.verify_extra_claim(s, F.FloatNest(nest.claim.outer, parts))
-                rows.append((what, p.proved, None if not p.proved else "a region is not described" if where is None else judged(child, *where[:4], rng) or "equal on 400 runs", p.reason[-60:], *(where[4:] if where else ("", ""))))
+                rows.append((what, p.proved, None if not p.proved else "a region is not described" if where is None else judged(child, *where[:4], rng) or "equal on 3000 runs", p.reason[-60:], *(where[4:] if where else ("", ""))))
         for what, i, bad in tampered(c, rng):
             p = F.verify_extra_claim(region.RegionContract(bad, None, s.regions), claim)
             verdict = None
             if p.proved:  # then nobody may be able to tell: compare the two contracts themselves
-                verdict = "equal on 400 runs"
-                for _ in range(400):
+                verdict = "equal on 3000 runs"
+                for _ in range(3000):
                     a = Exact(c, random.Random(rng.random()))
                     b = Exact(bad, random.Random(0))
                     try:
@@ -677,10 +677,17 @@ def understood_one(i):
 
 def scramble_one(i):
     r = SOME[i]
-    other = region.RegionContract(census.renamed(r.contract)[0])
+    own, below = census.renamed(r.contract), {x.id: census.renamed(x.contract) for x in r.below()}
+    other = with_children({"contract": own[0], "near": {c["metadata"]["region_id"]: c for c, _ in below.values()}})
     a, b = understood(r), understood(other)
-    keep = lambda x: {k: x.get(k) for k in ("law", "property", "claim", "requires", "dead", "why")}  # noqa: E731
-    return r.name, a["late"] or b["late"], json.dumps(keep(a)) == json.dumps(keep(b)), a["law"]
+    names = {k: v for _, n in (own, *below.values()) for k, v in n.items()}
+
+    def said(x):
+        """What was found, with the old names replaced by the new ones: a composed law says which regions it is made of."""
+        new = lambda y: names.get(y, y) if isinstance(y, str) else [new(z) for z in y] if isinstance(y, (list, tuple)) else {k: new(v) for k, v in y.items() if k != "digest"} if isinstance(y, dict) else y  # noqa: E731
+        requires = [": ".join(names.get(z, z) for z in y.split(": ")) for y in x.get("requires", ())]
+        return json.dumps(new({**{k: x.get(k) for k in ("law", "property", "claim", "summary", "dead", "why")}, "requires": requires}), sort_keys=True)
+    return r.name, a["late"] or b["late"], said(a) == said(b), a["law"]
 
 
 # -- tests -----------------------------------------------------------------------------------------------------------------
@@ -918,7 +925,10 @@ def mutation_report(found, refuse):
     print(f"\n{sum(tried.values())} damaged claims about {regions} regions")
     for what in sorted({w for w, _ in tried}):
         print(f"  {what:24}", ", ".join(f"{how} {n}" for (w, how), n in tried.items() if w == what))
-    wrong = [x for x in accepted if x[2] != "equal on 400 runs"]
+    save = ROOT / "target/pare-float-tests/accepted.json"
+    save.parent.mkdir(parents=True, exist_ok=True)
+    save.write_text(json.dumps(accepted, indent=1, default=str))
+    wrong = [x for x in accepted if x[2] != "equal on 3000 runs"]
     print(f"  control: of {control.total()} damaged laws that the solvers refute, the judge sees the difference in {control[True]} within 40 runs")
     print(f"  accepted {len(accepted)}, of which the judge finds {len(wrong)} wrong")
     for x in (*wrong, *[x for x in accepted if x not in wrong][:12]):
@@ -1017,7 +1027,8 @@ def main(argv):
         measure(argv[1:])
     elif argv and argv[0] == "scramble":
         global SOME
-        SOME, n = float_regions(argv[1:]), collections.Counter()
+        SOME, n = float_regions([x for x in argv[1:] if x != "nested"]), collections.Counter()
+        SOME = [r for r in SOME if r.children or "nested" not in argv]
         for name, late, same, law in census.in_processes(scramble_one, list(range(len(SOME))), WORKERS):
             n["late" if late else "same" if same else "different", law] += 1
             if not same and not late:
