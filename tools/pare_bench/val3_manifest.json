@@ -1,0 +1,803 @@
+{
+ "root": "/home/micah/work/pare-ood",
+ "crates": {
+  "naive-cityhash": {
+   "split": "val3",
+   "paradigm": "hash",
+   "domain": "hash (CityHash)",
+   "repo": "https://github.com/psiace/naive-cityhash",
+   "commit": "8d2a9ef7f70a661d19f9ce594386e400826797cf",
+   "version": "0.2.0",
+   "license": "MIT/Apache-2.0",
+   "dir": "val3_targets/naive-cityhash",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "naive-cityhash",
+     "path": "."
+    }
+   ]
+  },
+  "fletcher": {
+   "split": "val3",
+   "paradigm": "hash",
+   "domain": "checksum (Fletcher)",
+   "repo": "https://github.com/jbangelo/fletcher",
+   "commit": "2d941b4c26061fd3b057485723d4df92315a757d",
+   "version": "1.0.0",
+   "license": "MIT",
+   "dir": "val3_targets/fletcher",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "fletcher",
+     "path": "."
+    }
+   ]
+  },
+  "ascon-hash": {
+   "split": "val3",
+   "paradigm": "hash",
+   "domain": "cryptographic hash (Ascon)",
+   "repo": "https://github.com/sebastinas/ascon-aead",
+   "commit": "72d45d89230419bc0265dc31052af9981f6dcd8e",
+   "version": "0.4.0",
+   "license": "Apache-2.0 OR MIT",
+   "dir": "val3_targets/ascon-hash",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "ascon-hash",
+     "path": "ascon-hash"
+    }
+   ]
+  },
+  "freeverb": {
+   "split": "val3",
+   "paradigm": "float",
+   "domain": "signal processing (reverb)",
+   "repo": "https://github.com/irh/freeverb-rs",
+   "commit": "f6148740d5ed09162be75277827ffb3616839cae",
+   "version": "0.2.0",
+   "license": "MIT",
+   "dir": "val3_targets/freeverb",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "freeverb",
+     "path": "crates/freeverb"
+    }
+   ]
+  },
+  "delaunator": {
+   "split": "val3",
+   "paradigm": "float",
+   "domain": "geometry (triangulation)",
+   "repo": "https://github.com/mourner/delaunator-rs",
+   "commit": "4cee88d1eeabaaefb5ca02e026e857e4b46fdacb",
+   "version": "1.1.0",
+   "license": "ISC",
+   "dir": "val3_targets/delaunator",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "delaunator",
+     "path": "."
+    }
+   ]
+  },
+  "fastnoise-lite": {
+   "split": "val3",
+   "paradigm": "float",
+   "domain": "noise (simplex, Perlin, cells)",
+   "repo": "https://github.com/Auburn/FastNoiseLite",
+   "commit": "785f37a9ad76e283586a379675085f2063ae03f7",
+   "version": "1.1.1",
+   "license": "MIT",
+   "dir": "val3_targets/fastnoise-lite",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "fastnoise-lite",
+     "path": "Rust"
+    }
+   ]
+  },
+  "lzss": {
+   "split": "val3",
+   "paradigm": "compression",
+   "domain": "compression (LZSS)",
+   "repo": "https://github.com/alexkazik/lzss",
+   "commit": "512b9163d8a936003c925e24f7f682eeaeda8307",
+   "version": "0.9.1",
+   "license": "MIT",
+   "dir": "val3_targets/lzss",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "lzss",
+     "path": "lzss"
+    }
+   ]
+  },
+  "arcode": {
+   "split": "val3",
+   "paradigm": "compression",
+   "domain": "entropy coding (arithmetic coder)",
+   "repo": "https://github.com/cgbur/arcode-rs",
+   "commit": "e4fb8815051dad653363a1b333396ee267642af0",
+   "version": "0.2.4",
+   "license": "MIT",
+   "dir": "val3_targets/arcode",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "arcode",
+     "path": "."
+    }
+   ]
+  },
+  "density-rs": {
+   "split": "val3",
+   "paradigm": "compression",
+   "domain": "compression (hashed dictionaries)",
+   "repo": "https://github.com/g1mv/density",
+   "commit": "58938943bb0dfd85b186551a3d1d36cc286f9c1d",
+   "version": "0.16.6",
+   "license": "MIT OR Apache-2.0",
+   "dir": "val3_targets/density-rs",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "density-rs",
+     "path": "."
+    }
+   ]
+  },
+  "jotdown": {
+   "split": "val3",
+   "paradigm": "parser",
+   "domain": "parser and HTML writer (Djot markup)",
+   "repo": "https://github.com/hellux/jotdown",
+   "commit": "5c0d252ccb8ac9bf351759e0833d90a06d068991",
+   "version": "0.10.0",
+   "license": "MIT",
+   "dir": "val3_targets/jotdown",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "jotdown",
+     "path": "."
+    }
+   ]
+  },
+  "bendy": {
+   "split": "val3",
+   "paradigm": "parser",
+   "domain": "parser and writer (Bencode)",
+   "repo": "https://github.com/P3KI/bendy",
+   "commit": "94cef149a70c45404ff757a03d4876e8f11aac75",
+   "version": "0.6.1",
+   "license": "BSD-3-Clause",
+   "dir": "val3_targets/bendy",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "bendy",
+     "path": "bendy-lib"
+    }
+   ]
+  },
+  "fasteval": {
+   "split": "val3",
+   "paradigm": "parser",
+   "domain": "parser and evaluator (formulas)",
+   "repo": "https://github.com/likebike/fasteval",
+   "commit": "1e5154b4dca3d24575cf853ecfe36a5699e496fe",
+   "version": "0.2.4",
+   "license": "MIT",
+   "dir": "val3_targets/fasteval",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "fasteval",
+     "path": "."
+    }
+   ]
+  },
+  "tl": {
+   "split": "val3",
+   "paradigm": "parser",
+   "domain": "parser (HTML)",
+   "repo": "https://github.com/y21/tl",
+   "commit": "604f644ada25d8aac78f423b4117932d766d6b79",
+   "version": "0.7.8",
+   "license": "MIT",
+   "dir": "val3_targets/tl",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "tl",
+     "path": "."
+    }
+   ]
+  },
+  "bs58": {
+   "split": "val3",
+   "paradigm": "text",
+   "domain": "text encoding (base 58)",
+   "repo": "https://github.com/Nullus157/bs58-rs",
+   "commit": "e4a65a9ec641f26b61fb20518b51e83efd6352a0",
+   "version": "0.5.1",
+   "license": "MIT/Apache-2.0",
+   "dir": "val3_targets/bs58",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "bs58",
+     "path": "."
+    }
+   ]
+  },
+  "rapidfuzz": {
+   "split": "val3",
+   "paradigm": "text",
+   "domain": "string similarity",
+   "repo": "https://github.com/maxbachmann/rapidfuzz-rs",
+   "commit": "91189212eaa5ff3714bf23452d5d7e035018bb07",
+   "version": "0.5.0",
+   "license": "MIT",
+   "dir": "val3_targets/rapidfuzz",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "rapidfuzz",
+     "path": "."
+    }
+   ]
+  },
+  "rust-stemmers": {
+   "split": "val3",
+   "paradigm": "text",
+   "domain": "stemming (Snowball)",
+   "repo": "https://github.com/CurrySoftware/rust-stemmers",
+   "commit": "af9d47d5a52eaaded088145bc7432403dbf706a5",
+   "version": "1.2.0",
+   "license": "MIT/BSD-3-Clause",
+   "dir": "val3_targets/rust-stemmers",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "rust-stemmers",
+     "path": "."
+    }
+   ]
+  },
+  "qrcodegen": {
+   "split": "val3",
+   "paradigm": "binary",
+   "domain": "image codec (QR codes)",
+   "repo": "https://github.com/nayuki/QR-Code-generator",
+   "commit": "9a217d443937f60cc56c1458c39a211d7f2d3af5",
+   "version": "1.8.0",
+   "license": "MIT",
+   "dir": "val3_targets/qrcodegen",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "qrcodegen",
+     "path": "rust"
+    }
+   ]
+  },
+  "adpcm": {
+   "split": "val3",
+   "paradigm": "binary",
+   "domain": "audio codec (IMA ADPCM)",
+   "repo": "https://github.com/JalonWong/adpcm",
+   "commit": "7c76c19a8cee83cddf2abd898e6280118b69a876",
+   "version": "0.1.2",
+   "license": "MIT OR Apache-2.0",
+   "dir": "val3_targets/adpcm",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "adpcm",
+     "path": "."
+    }
+   ]
+  },
+  "yasna": {
+   "split": "val3",
+   "paradigm": "binary",
+   "domain": "binary format (ASN.1 DER)",
+   "repo": "https://github.com/qnighy/yasna.rs",
+   "commit": "3c7f2ba61cfb59c478137051a7e79ad8af0e2247",
+   "version": "0.6.0",
+   "license": "MIT OR Apache-2.0",
+   "dir": "val3_targets/yasna",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "yasna",
+     "path": "."
+    }
+   ]
+  }
+ },
+ "workloads": {
+  "city_pages": {
+   "split": "val3",
+   "crate": "naive-cityhash",
+   "result": "16635112280377099544"
+  },
+  "city_words": {
+   "split": "val3",
+   "crate": "naive-cityhash",
+   "result": "6976156979541347564"
+  },
+  "fletcher": {
+   "split": "val3",
+   "crate": "fletcher",
+   "result": "15876050081854431208"
+  },
+  "ascon": {
+   "split": "val3",
+   "crate": "ascon-hash",
+   "result": "5884894474825728288"
+  },
+  "reverb_hall": {
+   "split": "val3",
+   "crate": "freeverb",
+   "result": "7654172637702532022"
+  },
+  "reverb_plate": {
+   "split": "val3",
+   "crate": "freeverb",
+   "result": "18192363862224485340"
+  },
+  "delaunay": {
+   "split": "val3",
+   "crate": "delaunator",
+   "result": "16884107952171576317"
+  },
+  "terrain": {
+   "split": "val3",
+   "crate": "fastnoise-lite",
+   "result": "2429097847193974697"
+  },
+  "caves": {
+   "split": "val3",
+   "crate": "fastnoise-lite",
+   "result": "15015521343635841056"
+  },
+  "lzss_compress": {
+   "split": "val3",
+   "crate": "lzss",
+   "result": "620257313076263445"
+  },
+  "lzss_decompress": {
+   "split": "val3",
+   "crate": "lzss",
+   "result": "1021941997760661195"
+  },
+  "arith_encode": {
+   "split": "val3",
+   "crate": "arcode",
+   "result": "3814815809633196193"
+  },
+  "arith_decode": {
+   "split": "val3",
+   "crate": "arcode",
+   "result": "14370115052228837613"
+  },
+  "density_compress": {
+   "split": "val3",
+   "crate": "density-rs",
+   "result": "5365788727296567687"
+  },
+  "density_decompress": {
+   "split": "val3",
+   "crate": "density-rs",
+   "result": "6489498371645007720"
+  },
+  "djot": {
+   "split": "val3",
+   "crate": "jotdown",
+   "result": "1777250543066108271"
+  },
+  "bencode_encode": {
+   "split": "val3",
+   "crate": "bendy",
+   "result": "9256349274881944779"
+  },
+  "bencode_decode": {
+   "split": "val3",
+   "crate": "bendy",
+   "result": "5048344945494756813"
+  },
+  "formula_compile": {
+   "split": "val3",
+   "crate": "fasteval",
+   "result": "7214132862579851353"
+  },
+  "formula_eval": {
+   "split": "val3",
+   "crate": "fasteval",
+   "result": "362089102026557465"
+  },
+  "html": {
+   "split": "val3",
+   "crate": "tl",
+   "result": "3653436884227581612"
+  },
+  "base58": {
+   "split": "val3",
+   "crate": "bs58",
+   "result": "13479651411819707517"
+  },
+  "fuzzy_words": {
+   "split": "val3",
+   "crate": "rapidfuzz",
+   "result": "10714463258642610877"
+  },
+  "levenshtein": {
+   "split": "val3",
+   "crate": "rapidfuzz",
+   "result": "17602760829505910077"
+  },
+  "stem_english": {
+   "split": "val3",
+   "crate": "rust-stemmers",
+   "result": "5444419292439517523"
+  },
+  "stem_russian": {
+   "split": "val3",
+   "crate": "rust-stemmers",
+   "result": "8012658857071887203"
+  },
+  "qr_codes": {
+   "split": "val3",
+   "crate": "qrcodegen",
+   "result": "16858765219628439186"
+  },
+  "adpcm_encode": {
+   "split": "val3",
+   "crate": "adpcm",
+   "result": "10799257575721367184"
+  },
+  "adpcm_decode": {
+   "split": "val3",
+   "crate": "adpcm",
+   "result": "7536444206471117667"
+  },
+  "der_write": {
+   "split": "val3",
+   "crate": "yasna",
+   "result": "57070641880127065"
+  },
+  "der_read": {
+   "split": "val3",
+   "crate": "yasna",
+   "result": "1289772633938799456"
+  }
+ },
+ "lock": [
+  "# This file is automatically @generated by Cargo.",
+  "# It is not intended for manual editing.",
+  "version = 4",
+  "",
+  "[[package]]",
+  "name = \"adpcm\"",
+  "version = \"0.1.2\"",
+  "",
+  "[[package]]",
+  "name = \"arcode\"",
+  "version = \"0.2.4\"",
+  "dependencies = [",
+  " \"bitbit\",",
+  " \"fenwick\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"ascon-core\"",
+  "version = \"0.5.1\"",
+  "",
+  "[[package]]",
+  "name = \"ascon-hash\"",
+  "version = \"0.4.0\"",
+  "dependencies = [",
+  " \"ascon-core\",",
+  " \"digest\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"autocfg\"",
+  "version = \"1.5.2\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c\"",
+  "",
+  "[[package]]",
+  "name = \"bendy\"",
+  "version = \"0.6.1\"",
+  "dependencies = [",
+  " \"rustversion\",",
+  " \"thiserror\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"bitbit\"",
+  "version = \"0.2.0\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"341ee439c53e593fa7de26dead9515601539b6cf9a53e3368c1405471e3ea322\"",
+  "",
+  "[[package]]",
+  "name = \"block-buffer\"",
+  "version = \"0.12.3\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88\"",
+  "dependencies = [",
+  " \"hybrid-array\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"bs58\"",
+  "version = \"0.5.1\"",
+  "dependencies = [",
+  " \"tinyvec\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"crypto-common\"",
+  "version = \"0.2.2\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453\"",
+  "dependencies = [",
+  " \"hybrid-array\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"delaunator\"",
+  "version = \"1.1.0\"",
+  "dependencies = [",
+  " \"robust\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"density-rs\"",
+  "version = \"0.16.6\"",
+  "",
+  "[[package]]",
+  "name = \"digest\"",
+  "version = \"0.11.3\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2\"",
+  "dependencies = [",
+  " \"block-buffer\",",
+  " \"crypto-common\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"fasteval\"",
+  "version = \"0.2.4\"",
+  "",
+  "[[package]]",
+  "name = \"fastnoise-lite\"",
+  "version = \"1.1.1\"",
+  "dependencies = [",
+  " \"num-traits\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"fenwick\"",
+  "version = \"1.0.0\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"5ad8c7269456fd609f700340399dca5fa160c4785c9623f87b6079e5a479f28b\"",
+  "",
+  "[[package]]",
+  "name = \"fletcher\"",
+  "version = \"1.0.0\"",
+  "",
+  "[[package]]",
+  "name = \"freeverb\"",
+  "version = \"0.2.0\"",
+  "",
+  "[[package]]",
+  "name = \"hybrid-array\"",
+  "version = \"0.4.16\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89\"",
+  "dependencies = [",
+  " \"typenum\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"jotdown\"",
+  "version = \"0.10.0\"",
+  "",
+  "[[package]]",
+  "name = \"lzss\"",
+  "version = \"0.9.1\"",
+  "dependencies = [",
+  " \"void\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"naive-cityhash\"",
+  "version = \"0.2.0\"",
+  "",
+  "[[package]]",
+  "name = \"num-traits\"",
+  "version = \"0.2.19\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841\"",
+  "dependencies = [",
+  " \"autocfg\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"proc-macro2\"",
+  "version = \"1.0.107\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9\"",
+  "dependencies = [",
+  " \"unicode-ident\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"qrcodegen\"",
+  "version = \"1.8.0\"",
+  "",
+  "[[package]]",
+  "name = \"quote\"",
+  "version = \"1.0.47\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001\"",
+  "dependencies = [",
+  " \"proc-macro2\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"rapidfuzz\"",
+  "version = \"0.5.0\"",
+  "",
+  "[[package]]",
+  "name = \"robust\"",
+  "version = \"1.2.0\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"4e27ee8bb91ca0adcf0ecb116293afa12d393f9c2b9b9cd54d33e8078fe19839\"",
+  "",
+  "[[package]]",
+  "name = \"rust-stemmers\"",
+  "version = \"1.2.0\"",
+  "dependencies = [",
+  " \"serde\",",
+  " \"serde_derive\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"rustversion\"",
+  "version = \"1.0.23\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f\"",
+  "",
+  "[[package]]",
+  "name = \"serde\"",
+  "version = \"1.0.230\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9\"",
+  "dependencies = [",
+  " \"serde_core\",",
+  " \"serde_derive\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"serde_core\"",
+  "version = \"1.0.230\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28\"",
+  "dependencies = [",
+  " \"serde_derive\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"serde_derive\"",
+  "version = \"1.0.230\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e\"",
+  "dependencies = [",
+  " \"proc-macro2\",",
+  " \"quote\",",
+  " \"syn\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"syn\"",
+  "version = \"3.0.10\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79\"",
+  "dependencies = [",
+  " \"proc-macro2\",",
+  " \"quote\",",
+  " \"unicode-ident\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"thiserror\"",
+  "version = \"2.0.24\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6\"",
+  "dependencies = [",
+  " \"thiserror-impl\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"thiserror-impl\"",
+  "version = \"2.0.24\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1\"",
+  "dependencies = [",
+  " \"proc-macro2\",",
+  " \"quote\",",
+  " \"syn\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"tinyvec\"",
+  "version = \"1.13.3\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee\"",
+  "",
+  "[[package]]",
+  "name = \"tl\"",
+  "version = \"0.7.8\"",
+  "",
+  "[[package]]",
+  "name = \"typenum\"",
+  "version = \"1.20.1\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20\"",
+  "",
+  "[[package]]",
+  "name = \"unicode-ident\"",
+  "version = \"1.0.27\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563\"",
+  "",
+  "[[package]]",
+  "name = \"void\"",
+  "version = \"1.0.2\"",
+  "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+  "checksum = \"6a02e4885ed3bc0f2de90ea6dd45ebcbb66dacffe03547fadbb0eeae2770887d\"",
+  "",
+  "[[package]]",
+  "name = \"workloads\"",
+  "version = \"0.1.0\"",
+  "dependencies = [",
+  " \"adpcm\",",
+  " \"arcode\",",
+  " \"ascon-hash\",",
+  " \"bendy\",",
+  " \"bs58\",",
+  " \"delaunator\",",
+  " \"density-rs\",",
+  " \"fasteval\",",
+  " \"fastnoise-lite\",",
+  " \"fletcher\",",
+  " \"freeverb\",",
+  " \"jotdown\",",
+  " \"lzss\",",
+  " \"naive-cityhash\",",
+  " \"qrcodegen\",",
+  " \"rapidfuzz\",",
+  " \"rust-stemmers\",",
+  " \"serde\",",
+  " \"tl\",",
+  " \"yasna\",",
+  "]",
+  "",
+  "[[package]]",
+  "name = \"yasna\"",
+  "version = \"0.6.0\""
+ ]
+}
