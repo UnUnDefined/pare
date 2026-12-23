@@ -6,10 +6,12 @@
 Everything runs against `rustc -Zllvm-plugins` or the matching `opt`. Work files go to target/.
 """
 import ast
+import collections
 import copy
 import ctypes as ct
 import functools
 import hashlib
+import inspect
 import json
 import multiprocessing
 import os
@@ -18,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+import zlib
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
@@ -25,7 +28,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from pare_contract import algebra, audit, census, fingerprint, hacks, isa, laws, recognize, region, schema, verify  # noqa: E402
+from pare_contract import algebra, audit, branches, cases, census, fingerprint, hacks, isa, laws, recognize, region, schema, solvers, strict, terms, verify  # noqa: E402
+from pare_contract.terms import mask  # noqa: E402
 
 ONLY = ""  # name filter from the command line
 
@@ -1248,6 +1252,26 @@ class Verifier(unittest.TestCase):
             self.assertEqual(verify.refute(verify.smtlib(fixed + [b.inv(same)], True)), "unsat", (trial, t))
             self.assertEqual(verify.refute(verify.smtlib(fixed + [same], True)), "sat", (trial, t))
 
+    def test_many_rows_at_once_are_the_same_as_one_by_one(self):
+        rng = random.Random(81)
+        for _ in range(300):
+            b, pool = verify.Builder(), []
+            pool = [(b.sym(n, rng.choice((1, 4, 8, 64))), None) for n in "xyz"]
+            for _ in range(6):
+                t = random_node(rng, b, pool, concrete=False)
+                pool += [t] if t else []
+            t = pool[-1][0]
+            if t.args and t.op != "lut":
+                rows = [[value(rng, a.w) for a in t.args] for _ in range(20)]
+                self.assertEqual(terms.evaluate_all(t.op, t.w, t.val, t.args, list(zip(*rows))), [terms.evaluate(t.op, t.w, t.val, t.args, row) for row in rows], t)
+
+    def test_only_yes_or_no_can_be_proved(self):
+        b = verify.Builder()
+        x, c = b.sym("x", 8), b.sym("c", 1)
+        for hyps, goal in (([], x), ([x], c), ([c, b.const(8, 1)], c)):
+            with self.assertRaises(ValueError):
+                verify.prove(b, hyps, goal, verify.Stats())
+
     def test_prove_has_no_counterexample(self):
         """Whatever `prove` accepts is checked on every assignment of three 4-bit variables."""
         accepted, wrong = apart(job_random_proofs)
@@ -1364,6 +1388,323 @@ def job_random_proofs():
             if all(term_value(h, env, memo) for h in hyps) and not term_value(goal, env, memo):
                 wrong.append((trial, env))
     return accepted, wrong
+
+
+RULE_WIDTHS = 1, 8, 16, 32, 64
+
+
+def smt_meaning(op, w, n, m):
+    """(what an operator of the schema means on x, y and z, when it is defined), as SMT-LIB text written without
+    looking at the verifier. w: bits of the result, n and m: of
+    the first two operands."""
+    num = lambda v, k=n: f"(_ bv{v % (1 << k)} {k})"  # noqa: E731
+    bit = lambda c: f"(ite {c} #b1 #b0)"  # noqa: E731
+    big, top = 2 * n + ("mul" not in op), 1 << n - 1  # wide enough for the exact result
+    wide = {s: [f"((_ {how}_extend {big - n}) {v})" for v in "xyz"] for s, how in (("u", "zero"), ("s", "sign"))}
+    exact = lambda s, kind: f"(bv{kind} {wide[s][0]} {wide[s][1]})"  # noqa: E731
+    lo = {"u": (0, 2 * top - 1), "s": (-top, top - 1)}
+    low = lambda r: f"((_ extract {n - 1} 0) {r})"  # noqa: E731
+    fits, whole = f"(bvult y {num(w)})" if w < 1 << n else "true", "true"
+    if op in ("add", "gep"):
+        return "(bvadd x y)", whole
+    if op in ("sub", "mul", "and", "or", "xor"):
+        return f"(bv{op} x y)", whole
+    if op in ("udiv", "urem", "sdiv", "srem"):
+        return f"(bv{op} x y)", f"(and (distinct y {num(0)}) {'true' if op[0] == 'u' else f'(not (and (= x {num(top)}) (= y {num(-1)})))'})"
+    if op in ("shl", "lshr", "ashr"):
+        return f"(bv{op} x y)", fits
+    if op in ("ushl_sat", "sshl_sat"):  # the shift done in a width that holds every bit of it
+        s, far = op[0], 2 * n + 1
+        v, k = f"((_ {'zero' if s == 'u' else 'sign'}_extend {n + 1}) x)", f"((_ zero_extend {n + 1}) y)"
+        r = f"(bvshl {v} {k})"
+        return f"(ite (bvslt {r} {num(lo[s][0], far)}) {num(lo[s][0])} (ite (bvsgt {r} {num(lo[s][1], far)}) {num(lo[s][1])} {low(r)}))", fits
+    if op in ("umin", "umax", "smin", "smax"):
+        return f"(ite (bv{op[0]}{'le' if op[1:] == 'min' else 'ge'} x y) x y)", whole
+    if op.endswith("_ov") or op.endswith("_sat"):
+        r = exact(op[0], op[1:4])
+        if op[1:] == "mul_ov":  # job_operators shows that this is the same as being out of range
+            return bit(f"(distinct {r} ((_ {'zero' if op[0] == 'u' else 'sign'}_extend {n}) {low(r)}))"), whole
+        under, over = (f"(bvslt {r} {num(lo[op[0]][0], big)})", f"(bvsgt {r} {num(lo[op[0]][1], big)})")
+        return (bit(f"(or {under} {over})") if op.endswith("_ov") else f"(ite {under} {num(lo[op[0]][0])} (ite {over} {num(lo[op[0]][1])} {low(r)}))"), whole
+    if op in ("eq", "ne"):
+        return bit("(= x y)" if op == "eq" else "(distinct x y)"), whole
+    if op[1:] in ("lt", "le", "gt", "ge"):
+        return bit(f"(bv{op} x y)"), whole
+    if op in ("zext", "sext"):
+        return f"((_ {'zero' if op == 'zext' else 'sign'}_extend {w - n}) x)", whole
+    if op == "trunc":
+        return f"((_ extract {w - 1} 0) x)", whole
+    if op in ("ctpop", "ctlz", "cttz"):
+        bits = [f"(= ((_ extract {i} {i}) x) #b1)" for i in range(n)]
+        if op == "ctpop":
+            ones = [f"((_ zero_extend {n - 1}) ((_ extract {i} {i}) x))" for i in range(n)]
+            return functools.reduce(lambda r, x: f"(bvadd {r} {x})", ones), whole
+        r = num(n)
+        for i, c in enumerate(reversed(bits) if op == "cttz" else bits):  # the test made last comes first
+            r = f"(ite {c} {num(n - 1 - i)} {r})"
+        return r, whole
+    if op in ("bswap", "bitreverse"):
+        k = 8 if op == "bswap" else 1
+        parts = [f"((_ extract {i + k - 1} {i}) x)" for i in range(0, n, k)]
+        return parts[0] if len(parts) == 1 else f"(concat {' '.join(parts)})", whole
+    if op == "crc32c":  # one bit after the other
+        bits = m
+        text = f"c{bits}"
+        for i in reversed(range(bits)):
+            text = f"(let ((c{i + 1} (bvxor (bvlshr c{i} {num(1)}) (ite (= (bvxor ((_ extract 0 0) c{i}) ((_ extract {i} {i}) y)) #b1) {num(0x82f63b78)} {num(0)})))) {text})"
+        return f"(let ((c0 x)) {text})", whole
+    if op in ("fshl", "fshr"):
+        both, k = "(concat x y)", f"((_ zero_extend {n}) (bvurem z {num(n)}))"
+        return (f"((_ extract {2 * n - 1} {n}) (bvshl {both} {k}))" if op == "fshl" else f"((_ extract {n - 1} 0) (bvlshr {both} {k}))"), whole
+    return {"not": "(bvnot x)", "freeze": "x", "abs": f"(ite (bvslt x {num(0)}) (bvneg x) x)", "ite": "(ite (= x #b1) y z)"}[op], whole
+
+
+SMT_FLAGS = {  # (operator, flag) -> when the result is not poison, on x and y of width n
+    ("add", "nuw"): "u", ("add", "nsw"): "s", ("sub", "nuw"): "u", ("sub", "nsw"): "s", ("mul", "nuw"): "u", ("mul", "nsw"): "s",
+    ("shl", "nuw"): "(= (bvlshr (bvshl x y) y) x)", ("shl", "nsw"): "(= (bvashr (bvshl x y) y) x)", ("or", "disjoint"): "(= (bvand x y) {zero})",
+    ("zext", "nneg"): "(bvsge x {zero})", ("trunc", "nuw"): "(= ((_ zero_extend {more}) ((_ extract {last} 0) x)) x)", ("trunc", "nsw"): "(= ((_ sign_extend {more}) ((_ extract {last} 0) x)) x)",
+    ("gep", "nuw"): "(bvule (bvadd ((_ zero_extend 2) x) ((_ zero_extend 2) y)) (_ bv{full} {two}))",
+    ("gep", "inbounds"): "g", ("gep", "nusw"): "g",
+}
+
+
+def flag_meaning(op, flag, w, n):
+    f, big = SMT_FLAGS[op, flag], 2 * n + (op != "mul")
+    if f == "g":  # an unsigned address plus a signed distance
+        r = "(bvadd ((_ zero_extend 2) x) ((_ sign_extend 2) y))"
+        return f"(and (bvsge {r} (_ bv0 {n + 2})) (bvsle {r} (_ bv{mask(n)} {n + 2})))"
+    if f in ("u", "s"):
+        low, high = (0, mask(n)) if f == "u" else (-(1 << n - 1), (1 << n - 1) - 1)
+        x, y = (f"((_ {'zero' if f == 'u' else 'sign'}_extend {big - n}) {v})" for v in "xy")
+        r = f"(bv{op} {x} {y})"
+        if op == "mul" and f == "u":
+            return f"(bvule {r} (_ bv{high} {big}))"
+        return f"(and (bvsge {r} (_ bv{low % (1 << big)} {big})) (bvsle {r} (_ bv{high} {big})))"
+    return f.format(zero=f"(_ bv0 {n})", more=n - w, last=w - 1, full=mask(n), two=n + 2)
+
+
+def ask_text(terms_, named, assertions):
+    """The answer of both solvers to: all of these terms are 1, where x, y, z in the SMT-LIB `assertions` are the terms `named`."""
+    text = solvers.smtlib(terms_, True).replace("(check-sat)\n", "")
+    lets = [f"(define-fun {v} () (_ BitVec {t.w}) {f'(_ bv{t.val} {t.w})' if t.op == 'const' else f't{t.id}'})" for v, t in named.items()]
+    known = {t.id for t in terms.closure(terms_)}
+    lets = [f"(declare-const t{t.id} (_ BitVec {t.w}))" for t in {t.id: t for t in named.values()}.values() if t.op != "const" and t.id not in known] + lets
+    return solvers.refute(text + "\n".join(lets + [f"(assert {a})" for a in assertions] + ["(check-sat)"]) + "\n", 5000)
+
+
+def operator_cases(b, w):
+    """(operator, result width, operands): all of them symbols, and with a constant in each place that a rule may look at."""
+    x, y, z, c = (b.sym(n, k) for n, k in (("x", w), ("y", w), ("z", w), ("c", 1)))
+    consts = [b.const(w, v) for v in sorted({v & mask(w) for v in (0, 1, 3, w - 1, w // 2, 1 << w - 1, mask(w), mask(w) >> 1)})]
+    for op, shape in schema.OPS.items():
+        if op == "bswap" and w % 16 or op == "crc32c" and w != 32:
+            continue
+        if op == "crc32c":  # a byte. More bytes are several such steps, see test_crc32c_of_more_bytes
+            yield op, w, [x, b.sym("data", 8)]
+            continue
+        if shape == "*":
+            yield from ((op, k, [x]) for k in ((w + 1, w + 8, 2 * w) if op != "trunc" else sorted({1, w // 2, w - 1} - {0, w})))
+        elif len(shape) == 1:
+            yield op, w, [x]
+        elif shape == "1WW":
+            yield op, w, [c, y, z]
+        else:
+            r = 1 if shape == "==" else w
+            yield op, r, [x, y, z][:len(shape)]
+            if op.endswith("mul_ov") and w > 16:  # with other factors this is hard, and says nothing that 16 bits do not
+                yield from ((op, r, [x, b.const(w, v)]) for v in (0, 1, 2, 3, 1 << w - 1))
+                continue
+            if len(shape) == 3:
+                yield from ((op, r, [x, y, k]) for k in consts)
+            else:
+                yield from ((op, r, a) for k in consts for a in ([x, k], [k, y]))
+                yield op, r, [x, x]
+
+
+def job_operators(w, part=0, parts=1):
+    """What `Builder.apply` and `Builder.no_poison` make of every operator, against its meaning in SMT-LIB:
+    (questions asked, those that were not answered `unsat` by both)."""
+    asked, wrong = 0, []
+    b = terms.Builder()
+    for how, less, most, least in (("zero", "u", mask(w), 0), ("sign", "s", mask(w) >> 1, -(1 << w - 1))):  # a number of 2 * w bits fits in w bits when it is in range
+        fits = f"(and (bv{less}ge r (_ bv{least % (1 << 2 * w)} {2 * w})) (bv{less}le r (_ bv{most} {2 * w})))"
+        asked += 1
+        if ask_text([], {"r": b.sym("r", 2 * w)}, [f"(distinct {fits} (= r ((_ {how}_extend {w}) ((_ extract {w - 1} 0) r))))"]) != "unsat":
+            wrong.append(f"{less}mul_ov")
+    for op, r, a in list(operator_cases(b, w))[part::parts]:
+        named = dict(zip("xyz", a))
+        value, defined = smt_meaning(op, r, a[0].w, a[1].w if len(a) > 1 else 0)
+        made = b.apply(op, r, a)
+        want = b.sym(f"want{r}", r)
+        asked += 1
+        answer = ask_text([b.inv(b._raw("eq0", 1, [b._raw("lin", r, [made, want], (0, (1, mask(r))))]))], {**named, "want": want}, [f"(= want {value})", defined])
+        if answer != "unsat":
+            wrong.append((op, r, a, answer))
+        for flag in [f for o, f in SMT_FLAGS if o == op]:
+            asked += 1
+            holds = b.no_poison(op, r, a, [flag])
+            answer = ask_text([b._raw("xor", 1, [holds], 1)] if holds.op != "const" else [b.const(1, 1 - holds.val)], named, [flag_meaning(op, flag, r, a[0].w), defined])
+            if answer != "unsat":
+                wrong.append((op, flag, r, a, answer))
+    return asked, [repr(x) for x in wrong]
+
+
+REWRITER = ("_lin", "_leaves", "_both", "_each", "_fixed", "most", "combine", "scale", "mul", "_factors", "xor", "inv", "and_", "or_", "_under", "ext", "_ext", "_above", "_side_by_side",
+            "_carry", "zext", "sext", "concat", "eq", "_key", "ult", "ule", "slt", "ite", "_mk", "apply")  # methods of Builder that decide what a term is written as
+
+
+def lines_reached(run):
+    """run() and the lines of the rewriter that it never came to."""
+    codes = {}
+    for name in REWRITER:
+        code = inspect.unwrap(inspect.getattr_static(terms.Builder, name))
+        code = getattr(code, "__func__", code).__code__
+        codes[code] = {line for *_, line in code.co_lines() if line and line != code.co_firstlineno}
+    m, seen = sys.monitoring, set()
+    m.use_tool_id(m.COVERAGE_ID, "rules")
+    try:
+        m.register_callback(m.COVERAGE_ID, m.events.LINE, lambda code, line: seen.add(line) or m.DISABLE)
+        for code in codes:
+            m.set_local_events(m.COVERAGE_ID, code, m.events.LINE)
+        out = run()
+    finally:
+        m.free_tool_id(m.COVERAGE_ID)
+    return out, sorted({line for lines in codes.values() for line in lines} - seen)
+
+
+def provoke(b, rng, w, turns):
+    """Random terms, made of what the rules look for: equal parts, constants next to each other, choices by one condition, bytes
+    side by side, sums that may carry."""
+    half = max(1, w // 2)
+    syms = [b.sym(n, k) for n, k in (("x", w), ("y", w), ("z", w), ("c", 1), ("d", 1), ("h", half), ("g", half), ("u", 8), ("v", 8))]
+    pool = syms + [b.const(w, k) for k in (0, 1, 3, 1 << w - 1, mask(w), rng.getrandbits(w))]
+    table = bytes(rng.getrandbits(8) for _ in range(64))
+    for _ in range(turns):
+        x, c = rng.choice(pool), rng.choice([t for t in pool if t.w == 1])
+        same = [t for t in pool if t.w == x.w]
+        y, z = rng.choice(same), rng.choice(same)
+        n, some = x.w, b.const(x.w, rng.choice((1, 2, 3, 5, 7, 8, 10, 100, 1 << x.w - 1, mask(x.w), 0xff, rng.getrandbits(x.w))))
+        k = rng.choice((1, -1, 2, 3, -5, 4, 1 << n // 2, -(1 << n // 2)))
+        make = rng.choice((
+            lambda: b.combine(x, rng.choice((1, -1, 3)), y, k),
+            lambda: b.combine(b.zext(x, 2 * n), 1, b.zext(y, 2 * n), rng.choice((1 << n, 1 << n + 2, 1, -1, 1 << n - 1))),
+            lambda: b.ext(b.combine(b.combine(b.zext(x, n + rng.choice((1, 8))), 1, b.zext(y, n + 8), 1) if n > 200 else b.add(b.zext(x, n + 1), b.scale(b.zext(y, n + 1), rng.choice((1, -1)))), 1, b.const(n + 1, rng.choice((0, 0, 1, 3, mask(n), 1 << n))), 1), n, 1),
+            lambda: b.ite(c, x, y), lambda: b.ite(c, x, some), lambda: b.ite(rng.choice([t for t in pool if t.w == 1]), b.ite(c, x, y), rng.choice((x, y, z))),
+            lambda: b.add(b.ite(c, x, y), b.ite(c, y, z)), lambda: b.sub(b.add(b.ite(c, b.add(x, some), x), y), x),
+            lambda: b.ext(x, *(lambda lo: (lo, rng.randrange(1, n - lo + 1)))(rng.randrange(n))), lambda: b.zext(x, n + rng.choice((0, 1, 8))), lambda: b.sext(x, n + rng.choice((0, 1, 8))),
+            lambda: b.concat(x, rng.choice(pool)), lambda: b.concat(b.const(3, rng.choice((0, 5))), b.const(2, 1), x), lambda: (lambda lo: b.concat(b.ext(x, lo, n - lo), b.ext(x, 0, lo)))(rng.randrange(1, n)) if n > 1 else x,
+            lambda: b.eq(x, y), lambda: b.eq(x, some), lambda: b.eq(b.zext(x, n + 4), b.const(n + 4, 0)), lambda: b.eq(b.combine(x, 3, y, 6), b.scale(z, 9)), lambda: b.eq(b.scale(b.zext(x, n + 4), 4), b.const(n + 4, rng.choice((4, 6, 8)))),
+            lambda: b.ult(x, y), lambda: b.ult(x, some), lambda: b.ult(some, x), lambda: b.ult(b.const(n, b.most(x)), x), lambda: b.ult(x, b.const(n, b.most(x))), lambda: b.ule(x, some), lambda: b.slt(x, y),
+            lambda: b.ult(b.ite(c, some, b.const(n, 1)), y), lambda: b.ult(b.ite(c, some, b.const(n, 1)), b.const(n, 2)), lambda: b.ult(b.const(n, 1), b.ite(c, some, b.const(n, 0))),
+            lambda: b.ite(b.ult(x, y), y, x), lambda: b.ite(b.ult(y, x), y, x), lambda: b.and_(x, some), lambda: b.and_(x, y), lambda: b.or_(x, y), lambda: b.or_(b.and_(x, y), rng.choice((x, z))), lambda: b.xor(x, y, some), lambda: b.xor(x, y),
+            lambda: b.and_(c, b.or_(rng.choice((c, b.inv(c), b.eq(x, y))), b.and_(rng.choice([t for t in pool if t.w == 1]), b.inv(c)))),
+            lambda: b.mul(b.add(x, some), y), lambda: b.mul(x, b.mul(y, z)), lambda: b.apply("mul", n, [x, y]), lambda: b.mul(x, some),
+            lambda: b.sub(x, b.mul(b.apply("udiv", n, [x, some]), some)) if some.val else x, lambda: b.apply(rng.choice(("udiv", "urem")), n, [x, some]) if some.val else x,
+            lambda: b.apply(rng.choice(("shl", "lshr", "ashr")), n, [x, b.const(n, rng.randrange(n + 2))]), lambda: b.ext(b.scale(x, 1 << n // 2), rng.randrange(n), 1),
+            lambda: b.ext(b.combine(b.zext(b.concat(x, y), 2 * n + 2), 1 << n // 2, b.zext(z, 2 * n + 2), 1), n // 2, n), lambda: b.ext(b.add(b.scale(b.zext(b.and_(x, b.const(n, rng.getrandbits(n))), n + 9), 4), b.const(n + 9, 3)), 2, n),
+            lambda: b.zext(b.lut(table, 1, b.zext(b.ext(x, 0, min(n, 6)), 64)), max(n, 8)) if n < 64 else x,
+            lambda: random_operator(b, rng, x, y, z)))
+        t = make()
+        if t.w <= 130:
+            pool.append(t)
+    return pool
+
+
+def random_operator(b, rng, x, y, z):
+    op = rng.choice([o for o, shape in schema.OPS.items() if shape in ("WW", "==", "W", "WWW") and o not in ("gep", "sdiv", "srem", "smul_ov", "umul_ov") and (o != "bswap" or not x.w % 16) and (o not in ("ctpop", "ctlz", "cttz") or x.w <= 16)])
+    return b.apply(op, 1 if schema.OPS[op] == "==" else x.w, [x, y, z][:len(schema.OPS[op].replace("==", "WW"))])
+
+
+def job_rules(w, seed, builders, turns=40):
+    """({'steps', 'forms', 'open'}, lines of the rewriter that were not reached). A refuted step raises strict.Disagreement."""
+    rng, total = random.Random(seed), collections.Counter()
+
+    def run():
+        for _ in range(builders):
+            b = strict.Watched()
+            provoke(b, rng, w, turns)
+            made.append(b)
+    made = []
+    _, missed = lines_reached(run)
+    for b in made:
+        total.update(b.audit(1000))
+    return dict(total), missed
+
+
+def job_wrong_rule(name, wrong):
+    """Does the audit notice when one method of the rewriter is wrong?"""
+    old = getattr(terms.Builder, name)
+    strict.Watched.proved = {}
+    broken = lambda self, *a: WRONG_RULES[wrong](self, old, *a)  # noqa: E731
+    watched = getattr(strict.Watched, name) is not old
+    setattr(terms.Builder, name, broken)
+    if watched:
+        kept = getattr(strict.Watched, name)
+        setattr(strict.Watched, name, lambda self, *a: (lambda made: (self.note(*strict.RAW[name](*a), made), made)[1])(broken(self, *a)))
+    try:
+        for seed in range(6):
+            job_rules(8, seed, 12)
+        return False
+    except strict.Disagreement:
+        return True
+    finally:
+        setattr(terms.Builder, name, old)
+        strict.Watched.proved = {}
+        if watched:
+            setattr(strict.Watched, name, kept)
+
+
+WRONG_RULES = {  # one method each, wrong in a way that a person might write
+    "a carry that is never there": lambda b, old, t, n: b.const(1, 0) if old(b, t, n) is not None else None,
+    "a sum that is assumed not to carry": lambda b, old, t, lo, w: functools.reduce(lambda r, x: b.combine(r, 1, b.ext(x[1], 0, w), x[0] >> lo), zip(t.val[1], t.args), b.const(w, t.val[0] >> lo)),
+    "a bound that is one too low": lambda b, old, t, *deep: max(old(b, t, *deep) - (t.op == "ext"), 0),
+    "less or equal": lambda b, old, x, y: b.const(1, 1) if x is y else old(b, x, y),
+    "a choice the wrong way round": lambda b, old, c, x, y: old(b, c, y, x) if c.op == "ult" and x.op == "const" else old(b, c, x, y),
+    "zeros instead of the sign": lambda b, old, a, w: b.zext(a, w),
+    "a condition assumed too early": lambda b, old, t, fact, *deep: b.const(1, 1) if t.op == fact.op and t.op in ("ult", "eq0") else old(b, t, fact, *deep),
+}
+
+
+class Rewriter(unittest.TestCase):
+    """The rewriter closes most goals without a solver. Here both solvers check the rewriter: every operator against its
+    meaning in SMT-LIB, every step taken on terms that provoke all the rules, and that they would notice a wrong rule."""
+
+    def test_operators_mean_what_smtlib_says(self):
+        jobs = [(job_operators, w, i, 1 + w // 16) for w in RULE_WIDTHS for i in range(1 + w // 16)]
+        got = together(jobs)
+        for (_, w, *_), (asked, wrong) in zip(jobs, got):
+            self.assertEqual(wrong, [], w)
+        self.assertGreater(sum(n for n, _ in got), 3500)
+
+    def test_crc32c_of_more_bytes(self):
+        rng = random.Random(3)
+        for k in (8, 16, 32, 64):
+            b = terms.Builder()
+            t = b.apply("crc32c", 32, [b.sym("x", 32), b.sym("y", k)])
+            for x, y in [(0, 0), *((1 << i, 0) for i in range(32)), *((0, 1 << i) for i in range(k)), *((rng.getrandbits(32), rng.getrandbits(k)) for _ in range(40))]:
+                c = x
+                for i in range(k):
+                    c = c >> 1 ^ (0x82f63b78 if (c ^ y >> i) & 1 else 0)
+                self.assertEqual(term_value(t, {"x": x, "y": y}), c)
+
+    def test_every_rule_in_both_solvers(self):
+        jobs = [(job_rules, w, seed, 50) for w in RULE_WIDTHS for seed in (1, 2, 3)]
+        got = together(jobs)
+        source, never = Path(terms.__file__).read_text().split("\n"), set.intersection(*(set(missed) for _, missed in got))
+        for (_, w, seed, _), (log, _) in zip(jobs, got):
+            with self.subTest(width=w, seed=seed):
+                self.assertGreater(log["steps"], 2000)
+                self.assertLessEqual(log.get("open", 0), log["steps"] / 100, log)  # not settled in a second, mostly products
+        plain = ("raise ", "return None", "return self.ite(x, y, a[2])", "return self.zext(x, w)", "return self.sext(x, w)", "return self.ext(x, 0, w)")
+        where = next(i for i, line in enumerate(source) if 'op == "crc32c"' in line)
+        missing = [i for i in never if not source[i - 1].strip().startswith(plain) and not where < i <= where + 5]  # the operator test has these
+        self.assertEqual([source[i - 1].strip() for i in sorted(missing)], [], "rules that no term provoked")
+
+    def test_a_wrong_rule_is_noticed(self):
+        names = ("_carry", "_above", "most", "ult", "ite", "sext", "_under")
+        for what, noticed in zip(WRONG_RULES, together([(job_wrong_rule, n, w) for n, w in zip(names, WRONG_RULES)])):
+            with self.subTest(what):
+                self.assertTrue(noticed)
 
 
 class Schema(unittest.TestCase):
@@ -2193,6 +2534,14 @@ def job_associative(op, w):
     return verify.prove(b, [], b.eq(f(f(x, y), z), f(x, again)), verify.Stats()), verify.prove(b, [], b.eq(f(x, unit), x), verify.Stats())
 
 
+def job_strict_same(a, b):
+    """(do they do the same, what was counted) with both solvers behind every step and goal."""
+    verify.TIMEOUT_MS, verify.STRICT_SMT = 4000, True
+    verify.STRICT_LOG.clear()
+    r = (verify.equivalent if a["kind"] == "loop" else verify.replaces)(a, b)
+    return r.equivalent, dict(verify.STRICT_LOG)
+
+
 def job_audit(c, claim):
     return audit.audit(c, claim), 0, 1
 
@@ -2289,6 +2638,62 @@ class Discovery(unittest.TestCase):
         for what in ("reduce: operator", "affine: factor", "affine: matrix entry", "gf2: matrix bit", "fsm: transition", "fsm: missing state", "rounds: step", "carry: sign", "cover: op", "guard: other value"):
             with self.subTest(damage=what):  # what is accepted now and then is true in another way: `or` for `umax` on one bit
                 self.assertGreater(tally[what][0], 3 * tally[what][1])
+
+    def test_the_audit_reads_the_formula_next_to_a_law(self):
+        """Next to a law, the formula of a carried value is what the law leaves open: what is added, or what is mixed into a CRC."""
+        for name in ("sum_bytes", "crc_low"):
+            _, claim, c = self.law("laws", "2", name)
+            p, b = next(p for p in claim.states if p["law"] in ("reduce", "gf2")), c["body"]
+            i, load = p["states"][0], next(e["value"] for e in c["effects"] if e["kind"] == "load")
+            phi = b["phis"][i]
+            w = b["nodes"][phi["node"]]["w"]
+            right = ["zext", w, ["node", load]] if p["law"] == "reduce" else ["matrix", w, p["columns"][:8], ["node", load]]
+            wrong = {"one more": ["add", w, right, ["const", w, 1]], "the next value itself": ["node", phi["next"]], "nothing": ["const", w, 0]}
+            say = lambda f: audit.Oracle(c, laws.Law(claim.states, ((f"state {i}", f),), claim.bounds)).contradiction()  # noqa: E731
+            with self.subTest(function=name):
+                self.assertIsNone(say(right))
+                for what, f in wrong.items():
+                    self.assertIn(f"state {i} is", say(f) or "", what)
+
+    def test_a_sum_of_nothing_is_no_sum(self):
+        """A guard that never holds can hide that nothing is added. Every operator would be right then."""
+        _, claim, c = self.law("laws", "2", "sum_bytes")
+        b = copy.deepcopy(c["body"])
+        phi = b["phis"][next(p["states"][0] for p in claim.states if p["law"] == "reduce")]
+        k = next(p["node"] for p in b["phis"] if p["affine"])
+        w = b["nodes"][k]["w"]
+        b["nodes"] += [{"op": "xor", "w": w, "a": [k, k]}, {"op": "ne", "w": 1, "a": [len(b["nodes"]), k]}, {"op": "eq", "w": 1, "a": [len(b["nodes"]), k]},
+                       {"op": "and", "w": 1, "a": [len(b["nodes"]) + 1, len(b["nodes"]) + 2]}, {"op": "ite", "w": b["nodes"][phi["node"]]["w"], "a": [len(b["nodes"]) + 3, phi["next"], phi["node"]]}]
+        phi["next"] = len(b["nodes"]) - 1
+        for op in ("add", "xor", "umin"):
+            p = laws.check({**c, "body": b}, laws.Law(tuple({**x, "op": op} if x["law"] == "reduce" else x for x in claim.states)))
+            self.assertEqual((p.ok, p.summary.get("property")), (True, "constant"), p.reason)
+
+    def test_samples_stay_within_the_number_of_turns(self):
+        """A sample of a turn that never comes says nothing about a claim."""
+        some = 0
+        for key, c in self.contracts.items():
+            for x in c["trip"]["counted_exits"] if c["kind"] == "loop" else ():
+                t = fingerprint.Turn(c, [x["count"]])
+                k = t.program.index["K", 0]
+                for row, (n, _) in zip(t.rows, t.program.run(t.rows)):
+                    if x["requires"] is None and n < verify.mask(64):
+                        self.assertLessEqual(row[k], n, key)
+                        self.assertFalse(t.program.run([(*row[:k], n + 1, *row[k + 1:])])[0][-1], key)
+                        some += 1
+        self.assertGreater(some, 500)
+
+    def test_strict_mode_covers_comparisons(self):
+        """`replaces` and `equivalent` work with terms of their own, and their steps count as well."""
+        same = [(c, claim.contract) for k in self.found if k[0] == "codec" for _, says, _, claim, _ in self.found[k].result()[0] for c in [self.found[k].result()[1]] if says == "SameAs"]
+        self.assertGreater(len(same), 3)
+        loop = self.contracts["laws", "2", "sum_bytes"]
+        jobs = [(job_strict_same, a, b) for a, b in (*sorted(same, key=lambda x: len(x[0]["body"]["nodes"]))[:4], (loop, loop))]
+        for (_, a, b), (ok, log) in zip(jobs, together(jobs)):
+            with self.subTest(kind=a["kind"]):
+                self.assertTrue(ok)
+                self.assertGreater(log["steps"], 10)
+                self.assertTrue(log.get("goals") or a is b)  # with itself, everything is the same term
 
     def test_malformed_claims_are_refused(self):
         _, claim, c = self.law("laws", "2", "crc_low")
@@ -2821,21 +3226,22 @@ def random_calls(seed, count):
     return "\n".join(out)
 
 
-def job_region(contracts, name):
-    """Runs in the pool: (does the region pass its check, problems, laws proved about it, what they require)."""
+def among(contracts, name):
+    """One region that can look up the others."""
     regions = {}
     for c in contracts:
         regions[c["metadata"]["region_id"]] = region.RegionContract(c, None, regions)
-    r = regions[name]
-    checked = r.check()
+    return regions[name]
+
+
+def job_region(contracts, name):
+    """Runs in the pool: (does the region pass its check, problems)."""
+    checked = among(contracts, name).check()
     return checked.ok, checked.problems
 
 
 def job_discover_in(contracts, name):
-    regions = {}
-    for c in contracts:
-        regions[c["metadata"]["region_id"]] = region.RegionContract(c, None, regions)
-    return [(p.candidate.hack, type(p.candidate.claim).__name__, p.requires) for p in hacks.discover(regions[name])[1]]
+    return [(p.candidate.hack, type(p.candidate.claim).__name__, p.requires) for p in hacks.discover(among(contracts, name))[1]]
 
 
 def job_gate_calls(contract, other):
@@ -3387,6 +3793,551 @@ class Calls(unittest.TestCase):
         for (n, o, p, m), got in jobs.items():
             with self.subTest(source=n, level=o, panic=p, mode=m):
                 self.assertEqual(got.result(), jobs[n, o, p, "none"].result())
+
+
+# -- laws in cases, bit buffers, laws across calls -----------------------------------------------
+
+DEEP_RS = r"""
+#[no_mangle] pub fn tagged(out: &mut [u8], s: &[u8], seen: &[u8; 64]) -> u32 { let (mut last, mut run) = (0u8, 0u32);
+    for (o, &b) in out.iter_mut().zip(s) { if b < 64 { last = seen[b as usize]; } else if b < 128 { last = last.wrapping_add(b & 63); } else if b < 192 { run += (b & 63) as u32; } else { last = 0; run = 0; } *o = last; } run }
+#[no_mangle] pub fn tagged__other(out: &mut [u8], s: &[u8], seen: &[u8; 64]) -> u32 { let (mut last, mut run) = (0u8, 0u32);
+    for (o, &b) in out.iter_mut().zip(s) { if b < 64 { last = seen[b as usize]; } else if b < 128 { last = last.wrapping_add(b & 31); } else if b < 192 { run += (b & 63) as u32; } else { last = 0; run = 0; } *o = last; } run }
+#[no_mangle] pub fn mixed(s: &[u32]) -> u32 { let mut t = 7u32; for &b in s { t = if b & 1 != 0 { (t.wrapping_mul(0x9e3779b1) ^ b).rotate_left(5).wrapping_mul(b | 1).wrapping_add(t >> 7) } else { t ^ b }; } t }
+#[no_mangle] pub fn pairs(s: &[u8; 8]) -> u64 { let a = digits(s[..4].try_into().unwrap()); if a == !0 { return !0; } let b = digits(s[4..].try_into().unwrap()); if b == !0 { return !0; } (a as u64) << 32 | b as u64 }
+#[inline(always)] fn digits(p: &[u8; 4]) -> u32 { let mut v = 0u32; for &b in p { let d = b.wrapping_sub(b'0'); if d > 9 { return !0; } v = v * 10 + d as u32; } v }
+
+#[no_mangle] pub unsafe fn low_first(mut p: *const u8, out: *mut u8, n: usize) -> u32 { let (mut buf, mut bits) = (0u32, 0u32);
+    for i in 0..n { if bits < 5 { buf |= (*p as u32) << bits; p = p.add(1); bits += 8; } *out.add(i) = (buf & 31) as u8; buf >>= 5; bits -= 5; } buf ^ bits }
+#[no_mangle] pub unsafe fn low_first__bits_off(mut p: *const u8, out: *mut u8, n: usize) -> u32 { let (mut buf, mut bits) = (0u32, 0u32);
+    for i in 0..n { if bits < 5 { buf |= (*p as u32) << bits; p = p.add(1); bits += 8; } *out.add(i) = (buf & 31) as u8; buf >>= 5; bits -= 4; } buf ^ bits }
+#[no_mangle] pub unsafe fn high_first(mut p: *const u8, out: *mut u8, n: usize) -> u64 { let (mut buf, mut bits) = (0u64, 0u32);
+    for i in 0..n { if bits < 11 { buf |= (*(p as *const u16) as u64) << (48 - bits); p = p.add(2); bits += 16; } *out.add(i) = (buf >> 53) as u8; buf <<= 11; bits -= 11; } buf ^ bits as u64 }
+#[no_mangle] pub unsafe fn high_first__bits_off(mut p: *const u8, out: *mut u8, n: usize) -> u64 { let (mut buf, mut bits) = (0u64, 0u32);
+    for i in 0..n { if bits < 11 { buf |= (*(p as *const u16) as u64) << (47 - bits); p = p.add(2); bits += 16; } *out.add(i) = (buf >> 53) as u8; buf <<= 11; bits -= 11; } buf ^ bits as u64 }
+#[no_mangle] pub unsafe fn in_a_case(mut p: *const u8, out: *mut u8, s: *const u8, n: usize) -> u32 { let (mut buf, mut bits, mut last) = (0u32, 0u32, 0u8);
+    for i in 0..n { let b = *s.add(i); if b < 100 { if bits < 7 { buf |= (*p as u32) << bits; p = p.add(1); bits += 8; } last = (buf & 127) as u8; buf >>= 7; bits -= 7; } else if b < 200 { last = b; } else { last = last.wrapping_add(b); } *out.add(i) = last; } buf ^ bits }
+
+#[no_mangle] pub fn checksum(s: &[u8]) -> u32 { let (mut a, mut b) = (1u32, 0u32); for c in s.chunks(5552) { for &x in c { a = a.wrapping_add(x as u32); b = b.wrapping_add(a); } a %= 65521; b %= 65521; } b << 16 | a }
+#[no_mangle] pub fn row_sums(s: &[u32], w: usize, out: &mut [u32]) { for (o, r) in out.iter_mut().zip(s.chunks_exact(w)) { let mut t = 0u32; for &x in r { t = t.wrapping_add(x); } *o = t; } }
+#[inline(never)] fn total(s: &[u32]) -> u32 { let mut t = 0u32; for &x in s { t = t.wrapping_add(x); } t }
+#[no_mangle] pub fn two_totals(a: &[u32], b: &[u32]) -> u32 { if a.len() > b.len() { total(a) ^ total(b) } else { total(a) } }
+#[inline(never)] fn stirred(s: &[u32]) -> u32 { let mut t = 7u32; for &b in s { t = (t.wrapping_mul(0x9e3779b1) ^ b).rotate_left(5).wrapping_mul(b | 1).wrapping_add(t >> 7) ^ t.rotate_left(b & 15) & (b + 3) | 1; } t }
+#[no_mangle] pub fn total_or_stirred(a: &[u32], b: &[u32]) -> u32 { if a.len() > b.len() { total(a) ^ stirred(b) } else { total(a) } }
+"""
+
+
+def job_deep(contracts, name):
+    """What discovery says about everything one region does: [(kind of claim, claim, summary, requires)], and the settled contract."""
+    r, proofs = hacks.discover(among(contracts, name))
+    return [(type(p.candidate.claim).__name__, p.candidate.claim, p.summary, p.requires) for p in proofs if type(p.candidate.claim) in hacks.WHOLE], r.contract
+
+
+def job_judge(contracts, name, claims):
+    """What the gate says about each claim: (proved, reason, summary)."""
+    r = among(contracts, name).settled()
+    return [(p.proved, p.reason, p.summary) for p in (hacks.gate(r, hacks.Candidate("test", x)) for x in claims)]
+
+
+def job_deep_audit(contracts, name, claim):
+    others = {c["metadata"]["region_id"]: c for c in contracts if c["metadata"]["region_id"] != name}
+    says = json.loads(json.dumps(hacks.in_words(claim)))  # the way `census.py audit` gets it
+    return audit.audit(among(contracts, name).settled().contract, audit.claim_of(says.pop("claim"), says), 1, others)
+
+
+def job_strict(contracts, name, claims):
+    """(how many of these claims are proved, what was counted) with both solvers behind every step and goal."""
+    old = verify.TIMEOUT_MS
+    verify.TIMEOUT_MS, verify.STRICT_SMT = 4000, True
+    verify.STRICT_LOG.clear()
+    try:
+        with verify.one_builder():
+            proved = [p for p, *_ in job_judge(contracts, name, claims)]
+        return sum(proved), dict(verify.STRICT_LOG)
+    finally:
+        verify.TIMEOUT_MS, verify.STRICT_SMT = old, False
+
+
+def job_both_ways(contracts, name, most):
+    """The questions that come up in discovering things about a region, put to each solver through its interface and as SMT-LIB text.
+    ({(solver, answer): how often}, [questions with two different answers], how often one way was too slow)"""
+    asked, tally, wrong, slow = {}, collections.Counter(), [], 0
+    refute = solvers.Session.refute
+
+    def listen(self, ts, exact, limit):
+        r = refute(self, ts, exact, limit)
+        asked.setdefault((exact, solvers.smtlib(ts, exact)), (self, list(ts)))
+        return r
+    solvers.Session.refute = listen
+    old = census.BUDGET, verify.TIMEOUT_MS
+    census.BUDGET, verify.TIMEOUT_MS = 8, 1000
+    try:
+        census.limited(lambda: hacks.discover(among(contracts, name)))
+    finally:
+        solvers.Session.refute = refute
+        census.BUDGET, verify.TIMEOUT_MS = old
+    some = random.Random(5).sample(sorted(asked), min(most, len(asked)))
+    for exact, text in some:
+        session, ts = asked[exact, text]
+        for solver, by_text in ((solvers.InBitwuzla, solvers._run_bitwuzla), (solvers.InZ3, solvers._run_z3)):
+            answers = session.ask(solver, ts, exact, 700), by_text(text, 700)
+            if "unknown" in answers:
+                slow += 1
+            elif answers[0] != answers[1]:
+                wrong.append((solver.__name__, answers, text))
+            else:
+                tally[solver.__name__, answers[0]] += 1
+    return dict(tally), wrong, slow
+
+
+def job_trimmed(contract, seed):
+    """(how often a term became shorter, assignments for which it is not the same as before) under facts that hold, for `Reader.trimmed` and `shorter`."""
+    rng, shorter, wrong = random.Random(seed), 0, []
+    reader = laws.Reader(contract)
+    b, names, reader.asks, reader.brief = reader.b, ("tx", "ty", "tz"), True, False
+    for trial in range(150):
+        pool = [(b.sym(n, 4), None) for n in names]
+        for _ in range(12):
+            t = random_node(rng, b, pool, concrete=False)
+            pool += [t] if t else []
+        made = [t for t, _ in pool[3:] if t.op != "const"]
+        bits = [t for t in made if t.w == 1]
+        if len(bits) < 3:
+            continue
+        facts, t = rng.sample(bits, 2), rng.choice([b.and_(*rng.sample(bits, 2)), b.or_(*rng.sample(bits, 2)), b.inv(b.and_(*rng.sample(bits, 2))), made[-1]])
+        for u in (reader.trimmed(t, facts), reader.shorter(t, None, facts)[0]):
+            shorter += u is not t
+            for v in range(4096) if u is not t else ():
+                env, memo = {n: v >> 4 * i & 15 for i, n in enumerate(names)}, {}
+                if all(term_value(h, env, memo) for h in facts) and term_value(t, env, memo) != term_value(u, env, memo):
+                    wrong.append((trial, env, repr(t)[:200], repr(u)[:200]))
+                    break
+    return shorter, wrong
+
+
+def job_texts(contract, seed, count):
+    """(number of terms, how many share their text with another, pairs with the same text and width but different values)"""
+    rng = random.Random(seed)
+    reader = laws.Reader(contract)
+    b, by_text, wrong, shared, widths = reader.b, {}, [], 0, {"tx": 8, "ty": 8, "tz": 16, "tu": 32, "tv": 64, "tc": 1}
+    first = [b.sym(n, w) for n, w in widths.items()]
+    reader.kinds.update({t.id: "fresh" for t in first})
+    envs = [{n: value(rng, w) for n, w in widths.items()} for _ in range(60)]
+    ops = [o for o in schema.OPS if o not in ("gep", "crc32c")]
+
+    def grown(pool):
+        op = rng.choice(ops)
+        shape, x = schema.OPS[op], rng.choice(pool)
+        args = [rng.choice([p for p in pool if p.w == 1])] if shape[0] == "1" else []
+        while len(args) < len(shape):  # often a number, and often the same one
+            args.append(x if len(args) == (shape[0] == "1") else rng.choice([p for p in pool if p.w == x.w] + [b.const(x.w, rng.choice((0, 1, 3, 5, 7, 128, 255, 256, -1, -2, -5)) & mask(x.w)) for _ in range(3)]))
+        w = 1 if shape == "==" else x.w
+        if op in ("zext", "sext", "trunc"):
+            w = rng.choice([v for v in (1, 4, 6, 8, 16, 32, 64, 128) if (v < x.w if op == "trunc" else v > x.w)] or [0])
+        if not w or x.w > 128 or op == "bswap" and x.w % 16 or op in ("udiv", "urem", "sdiv", "srem") and (args[1].op != "const" or not args[1].val) or x.w == 1 and op in ("smul_ov", "sdiv", "srem"):
+            return None
+        t = b.apply(op, w, args)
+        if op in laws.WRITTEN_OUT and t.args and all(a.id < t.id for a in args):
+            reader.whole.setdefault(t.id, (op, tuple(args)))
+        return t
+    seen = {}
+    for _ in range(count):
+        pool = list(first)
+        for _ in range(rng.randrange(1, 5)):
+            t = grown(pool)
+            pool += [t] if t is not None and not b.large(t) else []
+        for t in pool[len(first):]:
+            seen[t.id] = t
+    for t in seen.values():
+        text = reader.text(t)
+        if "..." in text or " more)" in text:
+            continue
+        values = [term_value(t, env) for env in envs]
+        twin = by_text.setdefault((t.w, text), (t, values))
+        shared += twin[0] is not t
+        if twin[1] != values:
+            wrong.append((text, repr(twin[0]), repr(t), t.w))
+    return len(seen), shared, wrong
+
+
+def job_cache(directory, contracts, name, claim, false_claim):
+    """Everything that is done to a proof cache, in one worker: {what: (proved, hits, misses, rejected)}."""
+    from pare_contract import proof_cache
+    os.environ.update(PARE_CONTRACT_CACHE=str(directory / "cache"), PARE_CONTRACT_CACHE_KEY=str(directory / "key/cache.key"))
+    r, out = among(contracts, name).settled(), {}
+
+    def ask(what, region=r, x=claim):
+        proof_cache._open.cache_clear()  # like a new process: everything is read from disk
+        got = hacks.gate(region, hacks.Candidate("test", x))
+        c = proof_cache.current()
+        out[what] = got.proved, c.hits, c.misses, c.rejected
+        return got
+
+    def entries():
+        return [(f, line) for f in sorted((directory / "cache").iterdir()) for line in f.read_bytes().splitlines()]
+
+    def write(lines):
+        for f in (directory / "cache").iterdir():
+            f.unlink()
+        for f, line in lines:
+            with open(f, "ab") as o:
+                o.write(line + b"\n")
+    try:
+        first, second = ask("new"), ask("again")
+        out["same answer"] = (first.proved, first.reason, first.requires, first.summary) == (second.proved, second.reason, second.requires, second.summary)
+        ask("false claim", x=false_claim)
+        ask("false claim again", x=false_claim)
+        kept = entries()
+        said = lambda line: json.loads(zlib.decompress(bytes.fromhex(line.split()[2].decode())))  # noqa: E731
+        (yes, _), (no, place) = (next((line, f) for f, line in kept if type(said(line)["is"]) is list and said(line)["is"][0] is ok and said(line)["is"][1] != "") for ok in (True, False))
+        write([(place, b" ".join((no.split()[0], *yes.split()[1:])))])  # the entry of the true claim under the name of the false one
+        ask("moved to the false claim", x=false_claim)
+        body = said(no)
+        body["is"][0] = True  # "proved"
+        forged = zlib.compress(proof_cache.canonical(body), 1).hex().encode()
+        write([(place, b" ".join((*no.split()[:2], forged)))])
+        ask("changed to say proved", x=false_claim)
+        write([(place, b" ".join((no.split()[0], hashlib.sha256(forged).hexdigest().encode(), forged)))])
+        ask("changed, with a checksum that fits", x=false_claim)
+        write([(place, no[:-7])])
+        ask("cut off", x=false_claim)
+        write(kept)
+        ask("put back")
+        other = copy.deepcopy(r.contract)
+        other["body"]["nodes"].append({"op": "const", "w": 8, "v": "1"})
+        ask("another contract", region=region.RegionContract(other, None, r.regions))
+        checker = proof_cache.checker
+        proof_cache.checker = lambda: "0" * 64
+        ask("another checker")
+        proof_cache.checker = checker
+        verify.TIMEOUT_MS += 1
+        ask("another time limit")
+        verify.TIMEOUT_MS -= 1
+        (directory / "key/cache.key").write_bytes(b"x" * 32)
+        ask("another key")
+        out["key is private"] = oct((directory / "key/cache.key").stat().st_mode & 0o777)
+    finally:
+        del os.environ["PARE_CONTRACT_CACHE"], os.environ["PARE_CONTRACT_CACHE_KEY"]
+        proof_cache._open.cache_clear()
+    ask_without = hacks.gate(r, hacks.Candidate("test", claim)).proved
+    out["off"] = ask_without, proof_cache.current() is None
+    return out
+
+
+class Deep(unittest.TestCase):
+    """Laws in cases, bit buffers and laws across calls: found on small programs, refused about programs and claims that are
+    slightly different. And what stands behind them: both ways to ask a solver, strict mode, the proof cache."""
+
+    @classmethod
+    def setUpClass(cls):
+        out = WORK / "cases-and-parts"
+        out.mkdir(parents=True)
+        (out / "in.rs").write_text((HEAD + DEEP_RS).replace('crate_type = "lib"', 'crate_type = "cdylib"'))
+        run(RUST + ["-Copt-level=2", f"-Zllvm-plugins={plugin()}", out / "in.rs", "-o", out / "lib.so"], {"PARE_CONTRACT_OUT": out, "PARE_CONTRACT_CALLS": 1, "PARE_CONTRACT_ACYCLIC": 1000})
+        cls.regions = {r.id: r for r in region.load(out) if not r.id.startswith("rust_")}
+        cls.names = [n for n, r in cls.regions.items() if r.complete]
+        cls.found = {n: Answer(job_deep, (closed(cls.regions, n), n)) for n in cls.names}
+
+    def claim(self, name, kind):
+        """(claim, summary) of this kind about a region, or (None, None)"""
+        return next(((claim, summary) for says, claim, summary, _ in self.found[name].result()[0] if says == kind), (None, None))
+
+    def judge(self, name, claims, contracts=None):
+        return apart(job_judge, contracts or closed(self.regions, name), name, claims)
+
+    def refused(self, name, claims, contracts=None):
+        """{what: claim or (claim, why)}: none is proved, and for the reason given."""
+        claims = {k: v if type(v) is tuple else (v, "") for k, v in claims.items()}
+        for (what, (_, why)), (proved, reason, _) in zip(claims.items(), self.judge(name, [c for c, _ in claims.values()], contracts)):
+            with self.subTest(region=name, claim=what):
+                self.assertFalse(proved)
+                self.assertIn(why, reason)
+                self.assertNotIn("the region", reason)  # refused for what it says, not for the contract
+
+    def named(self, prefix):
+        return next(n for n in self.names if n.startswith(prefix))
+
+    # -- cases
+    def test_cases_are_found(self):
+        for name, most in (("tagged#L0", 4), ("mixed#L0", 2), ("pairs#fn", 8), ("in_a_case#L0", 3)):
+            claim, got = self.claim(name, "PiecewiseLaw")
+            with self.subTest(region=name):
+                if name == "mixed#L0":  # one of its two cases is long, so the whole is not explained
+                    self.assertIsNone(claim)
+                    continue
+                self.assertIsNotNone(claim, "nothing found")
+                self.assertTrue(2 <= got["branch_count"] <= most and got["tier"] == "piecewise")
+                self.assertTrue(all(b["largest_formula"] <= laws.LIMIT and b["operations"] <= laws.TOTAL for b in got["branches"]))
+                self.assertEqual(got["max_branch_ops"], max(b["operations"] for b in got["branches"]))
+
+    def test_one_attempt_does_not_use_up_the_patience_of_the_next(self):
+        """The first attempt at a hard loop leaves many questions open, more of them on a busy machine. Later ones start afresh."""
+        c = self.regions["tagged#L0"].settled().contract
+        with verify.one_builder(), laws.deep():
+            s = branches.Splitter(c)
+            for _ in range(2):
+                s.t.unknown = branches.PATIENCE
+                self.assertIsNotNone(s.within(branches.STEP, s.split))
+                s.t.answers.clear()
+
+    def test_a_wrong_bit_buffer_does_not_cost_the_cases(self):
+        """If the claim with a bit buffer in one of its cases is refused, the same cases come without it, and need not be found again."""
+        c = self.regions["in_a_case#L0"].settled().contract
+        with verify.one_builder():
+            first, *more = branches.again(c)
+        self.assertTrue(any("laws" in x for x in first.cases))
+        self.assertIn([x["when"] for x in first.cases], [[x["when"] for x in y.cases] for y in more if not any("laws" in x for x in y.cases)])
+        self.assertTrue(all(p for p, *_ in self.judge("in_a_case#L0", [first, *more])))
+
+    def test_cases_have_to_be_a_partition(self):
+        name = "tagged#L0"
+        claim, _ = self.claim(name, "PiecewiseLaw")
+        some, law = list(claim.cases), cases.PiecewiseLaw
+        always, never, byte = {"when": [["const", 1, 1]]}, {"when": [["const", 1, 0]]}, next(i for i, n in enumerate(self.regions[name].contract["body"]["nodes"]) if n["w"] == 8 and n["op"] == "load")
+        self.refused(name, {
+            "a case missing": (law(tuple(some[1:]) + ({"when": [*some[0]["when"], ["eq", 1, ["node", byte], ["const", 8, 3]]]},)), "leave something out"),
+            "one value missing": (law(({**some[0], "when": [*some[0]["when"], ["ne", 1, ["node", byte], ["const", 8, 200 if some[0]["when"][0][0] == "not" else 77]]]}, *some[1:])), "leave something out"),
+            "one value twice": (law(({"when": [["or", 1, some[0]["when"][0], ["eq", 1, ["node", byte], ["const", 8, 200]]]]}, {"when": [["or", 1, some[1]["when"][0], ["eq", 1, ["node", byte], ["const", 8, 200]]]]})), "overlap"),
+            "an extra case for everything": (law((*some, always)), "overlap"),
+            "a case that never happens": (law((*some, never)), "never happens"),
+            "nothing left for the last": (law((*some, always), True), "never happens"),
+            "only one": (law((always,)), "2 to 12"),
+            "too many": (law((*some, *[never] * 11)), "2 to 12"),
+            "not a condition": (law(({"when": [["node", byte]]}, *some[1:])), "one bit"),
+            "a law that says nothing about one turn": law(({**some[0], "laws": [{"law": "lag", "states": [0]}]}, *some[1:])),
+            "a law about no carried value": law(({**some[0], "laws": [{"law": "reduce", "states": [7], "op": "add"}]}, *some[1:])),
+            "the wrong law": law(tuple({**c, "laws": [{"law": "reduce", "states": [0], "op": "xor"}]} for c in some)),
+            "too many names": (law(tuple(some), names=(["node", byte],) * 9), "at most 8"),
+        })
+        first = some[0]["when"][0]
+        ordered = law(({"when": [first], "forms": some[0]["forms"]}, {"when": [["const", 1, 1]], "forms": some[1]["forms"]}), True)
+        proved, reason, got = self.judge(name, [ordered])[0]
+        self.assertTrue(proved, reason)
+        self.assertTrue(got["ordered"])
+
+    def test_a_case_that_is_not_short_spoils_the_claim(self):
+        name = "mixed#L0"
+        c = self.regions[name].contract
+        load = next(i for i, n in enumerate(c["body"]["nodes"]) if n["op"] == "load")
+        odd = ["ne", 1, ["and", 32, ["node", load], ["const", 32, 1]], ["const", 32, 0]]
+        self.refused(name, {"odd and even": (cases.PiecewiseLaw(({"when": [odd]}, {"when": [["not", 1, odd]]})), "is not short")})
+
+    def test_a_changed_case_is_described_as_it_is(self):
+        """What is said about the cases is computed from the contract. A formula in the claim that does not hold is not repeated."""
+        claim, got = self.claim("tagged#L0", "PiecewiseLaw")
+        proved, reason, other = self.judge("tagged__other#L0", [claim])[0]
+        self.assertTrue(proved, reason)
+        text = lambda x: [{k: o["text"] for k, o in b["outputs"].items()} for b in x["branches"]]  # noqa: E731
+        a, b = map(text, (got, other))
+        self.assertEqual(sum(x != y for x, y in zip(a, b)), 1, "exactly one case is different")
+        self.assertIn("(s1 + x0[0:5])", str([y for x, y in zip(a, b) if x != y]))
+        lie = cases.PiecewiseLaw(tuple({**c, "forms": (("state 0", ["const", 8, 5]), ("state 1", ["const", 32, 5]))} for c in claim.cases))
+        self.assertEqual(text(self.judge("tagged#L0", [lie])[0][2]), a)
+
+    # -- bit buffers
+    def buffers(self, name):
+        """[(kind of claim, the claim, the law as claimed, as described by the checker)]"""
+        out = []
+        for says, claim, summary, _ in self.found[name].result()[0]:
+            for said, got in ((claim.states, summary),) if says == "Law" else zip([c.get("laws", ()) for c in claim.cases], summary["branches"]) if says == "PiecewiseLaw" else ():
+                out += [(says, claim, p, law) for p, law in zip((p for p in said if p["law"] == "bit_buffer"), (x for x in got["laws"] if x["law"] == "bit_buffer"))]
+        return out
+
+    def test_bit_buffers_are_found(self):
+        for name, order, width, bits, taken in (("low_first#L0", "lsb", 32, "8", "5"), ("high_first#L0", "msb", 64, "16", "11"), ("in_a_case#L0", "lsb", 32, "8", "7")):
+            with self.subTest(region=name):
+                law = self.buffers(name)[0][3]
+                refill, take = sorted(law["steps"], key=lambda s: "take" in s)
+                self.assertEqual((law["order"], law["register_bits"], refill["bits"], take["take"]), (order, width, bits, taken))
+                self.assertIn("< " + taken, refill["when"])
+        self.assertIn("PiecewiseLaw", [says for says, *_ in self.buffers("in_a_case#L0")])
+        for name in ("low_first__bits_off#L0", "high_first__bits_off#L0"):  # at most the case without a refill, where there is nothing wrong with it
+            self.assertFalse([law for *_, law in self.buffers(name) if any("bits" in s for s in law["steps"])], name)
+
+    def test_a_bit_buffer_that_is_off_by_one_is_refused(self):
+        for name in ("low_first#L0", "high_first#L0", "in_a_case#L0"):
+            says, claim, p, _ = self.buffers(name)[0]
+            refill, take = next(s for s in p["steps"] if "bits" in s), next(s for s in p["steps"] if "take" in s)
+            size = lambda f: f[1] if f[0] != "node" else self.regions[name].contract["body"]["nodes"][f[1]]["w"]  # noqa: E731
+            more = lambda f, op="add": [op, size(f), f, ["const", size(f), 1]]  # noqa: E731
+            wrong = {
+                "takes one more": {"steps": [{"take": more(take["take"])} if s is take else s for s in p["steps"]]},
+                "takes one less": {"steps": [{"take": more(take["take"], "sub")} if s is take else s for s in p["steps"]]},
+                "brings one more": {"steps": [{**refill, "bits": more(refill["bits"])} if s is refill else s for s in p["steps"]]},
+                "brings one less": {"steps": [{**refill, "bits": more(refill["bits"], "sub")} if s is refill else s for s in p["steps"]]},
+                "brings another value": {"steps": [{**refill, "value": more(refill["value"])} if s is refill else s for s in p["steps"]]},
+                "fills when it is full": {"steps": [{**refill, "when": ["not", 1, refill["when"]]} if s is refill else s for s in p["steps"]]},
+                "always fills": {"steps": [{k: v for k, v in refill.items() if k != "when"} if s is refill else s for s in p["steps"]]},
+                "never fills": {"steps": [take]},
+                "never takes": {"steps": [refill]},
+                "the other way round": {"steps": p["steps"][::-1]},
+                "from the other end": {"order": "msb" if p["order"] == "lsb" else "lsb"},
+                "an unknown order": {"order": "middle"},
+                "no steps": {"steps": []},
+            }
+
+            def with_law(q):
+                put = lambda ps: tuple(q if x == p else x for x in ps)  # noqa: E731
+                return laws.Law(put(claim.states), claim.forms, claim.bounds) if says == "Law" else cases.PiecewiseLaw(tuple({**c, "laws": put(c.get("laws", ()))} for c in claim.cases), claim.ordered, claim.bounds, claim.names)
+            self.assertTrue(self.judge(name, [with_law(p)])[0][0])
+            self.refused(name, {what: with_law({**p, **change}) for what, change in wrong.items()})
+        for name in ("low_first", "high_first"):
+            self.refused(name + "__bits_off#L0", {"the claim about the right one": self.buffers(name + "#L0")[0][1]})
+
+    # -- across calls
+    def test_laws_across_calls_are_found(self):
+        for name, steps in (("checksum#L0", ["loop_call"]), ("row_sums#L0", ["loop_call"]), ("checksum#fn", ["loop_call"]), ("two_totals#fn", ["fn_call"] * 2)):
+            claim, got = self.claim(name, "CompositionalLaw")
+            with self.subTest(region=name):
+                self.assertIsNotNone(claim, "nothing found")
+                r = self.regions[name]
+                self.assertEqual([r.contract["effects"][x["effect"]]["kind"] for x in got["composed_of"]], steps)
+                for x in got["composed_of"]:  # each points at the contract that its property is about
+                    child = self.regions[x["region"]]
+                    self.assertEqual(x["digest"], self.found_about(x["region"]))
+                    self.assertIn(child, r.children)
+                    self.assertTrue(x["property"] and x["tier"] != "shape")
+                self.assertEqual(got["tier"], "composed")
+        self.assertIsNone(self.claim("total_or_stirred#fn", "CompositionalLaw")[0], "nobody explains one of the functions")
+
+    def found_about(self, name):
+        return region.RegionContract(self.found[name].result()[1]).digest
+
+    def test_a_region_with_parts_is_never_said_to_be_known_as_a_whole(self):
+        """The parts are known and how they are wired. No other claim says more than that a turn has some shape."""
+        seen = 0
+        for name in self.names:
+            if any(e["kind"] in schema.CALLS for e in self.regions[name].contract["effects"]):
+                seen += 1
+                for says, _, summary, _ in self.found[name].result()[0]:
+                    with self.subTest(region=name, says=says):
+                        self.assertTrue(says == "CompositionalLaw" and summary["tier"] == "composed" and summary["composed_of"] or summary.get("tier") == "shape", summary)
+        self.assertGreaterEqual(seen, 4)
+
+    def test_wrong_wiring_is_refused(self):
+        name, law = "two_totals#fn", cases.CompositionalLaw
+        claim, _ = self.claim(name, "CompositionalLaw")
+        parts, sums = claim.parts, laws.Law(({"law": "reduce", "states": [0], "op": "xor"},))
+        inner = lambda op: law(parts[0][1].outer, ((parts[0][1].parts[0][0], laws.Law(({"law": "reduce", "states": [0], "op": op},))),))  # noqa: E731
+        self.assertTrue(self.judge(name, [law(claim.outer, tuple((i, inner("add")) for i, _ in parts))])[0][0])
+        self.refused(name, {
+            "a part missing": law(claim.outer, parts[1:]),
+            "no parts": law(claim.outer, ()),
+            "a law about a loop for a function": law(claim.outer, ((parts[0][0], sums), *parts[1:])),
+            "a wrong law about the loop in one of the functions": (law(claim.outer, ((parts[0][0], inner("xor")), *parts[1:])), "effect"),
+            "a part that does not exist": (law(claim.outer, (*parts, (99, parts[0][1]))), "effect 99"),
+            "the outer law alone": law(claim.outer, ((parts[0][0], claim.outer), *parts[1:])),
+            "itself as a part": law(claim, parts),
+        })
+        name = "checksum#L0"
+        claim, _ = self.claim(name, "CompositionalLaw")
+        self.refused(name, {
+            "another operator in the inner loop": law(claim.outer, ((claim.parts[0][0], laws.Law(({"law": "reduce", "states": [0], "op": "add"}, {"law": "reduce", "states": [1], "op": "xor"}))),)),
+            "another law outside": law(laws.Law(tuple({"law": "reduce", "states": p["states"], "op": "add"} for p in claim.outer.states)), claim.parts),
+            "no word on the inner loop": law(claim.outer, ()),
+        })
+
+    def test_a_changed_part_is_noticed(self):
+        """The same claim, with one operation in the inner loop changed. The claim about the inner loop has to fail with it."""
+        for name, child in (("checksum#L0", "checksum#L1"), ("row_sums#L0", "row_sums#L1"), ("two_totals#fn", None)):
+            child = child or next(n for n in self.names if "total" in n and n.endswith("#L0"))
+            claim, contracts = self.claim(name, "CompositionalLaw")[0], copy.deepcopy(closed(self.regions, name))
+            c = next(c for c in contracts if c["metadata"]["region_id"] == child)
+            sums = [c["body"]["nodes"][p["next"]] for p in c["body"]["phis"] if not p["affine"]]
+            self.assertTrue(sums and all(n["op"] == "add" for n in sums))
+            for n in sums:
+                n["op"] = "sub"
+                n.pop("f", None)
+            with self.subTest(region=name):
+                (proved, reason, _), = self.judge(name, [claim], contracts)
+                self.assertFalse(proved)
+                self.assertIn("effect", reason)
+
+    def test_the_audit_finds_no_wrong_claim(self):
+        """Against concrete runs, and with one thing in each claim damaged at a time."""
+        jobs = [(job_deep_audit, closed(self.regions, n), n, claim) for n in self.names for says, claim, *_ in self.found[n].result()[0] if says != "Named"]
+        self.assertGreater(len(jobs), 12)
+        refused = 0
+        for (_, _, name, claim), r in zip(jobs, together(jobs)):
+            with self.subTest(region=name, claim=type(claim).__name__):
+                self.assertIsNone(r["wrong"])
+                self.assertEqual([(what, shown) for what, accepted, shown in r["damaged"] if accepted and shown], [])
+                refused += sum(not accepted for _, accepted, _ in r["damaged"])
+        self.assertGreater(refused, 60)
+
+    def test_the_audit_damages_the_formulas_in_a_case(self):
+        """Most claims need none, because the checker finds the short form by itself. This one brings some along."""
+        name = "tagged#L0"
+        claim, _ = self.claim(name, "PiecewiseLaw")
+        b = self.regions[name].contract["body"]
+        says = tuple((f"state {i}", ["add", b["nodes"][p["next"]]["w"], ["node", p["next"]], ["const", b["nodes"][p["next"]]["w"], 0]]) for i, p in enumerate(b["phis"]))
+        claim = cases.PiecewiseLaw(tuple({**c, "forms": says} for c in claim.cases), claim.ordered, claim.bounds, claim.names)
+        r, = together([(job_deep_audit, closed(self.regions, name), name, claim)])
+        self.assertIsNone(r["wrong"])
+        some = [(accepted, shown) for what, accepted, shown in r["damaged"] if what == "cases: formula"]
+        self.assertTrue(some)
+        self.assertEqual([x for x in some if x[0] and x[1]], [])  # accepted: the wrong formula was not needed and is not part of what was proved
+
+    # -- what stands behind it
+    def test_a_condition_without_a_part_means_the_same(self):
+        got = together([(job_trimmed, self.regions["mixed#L0"].contract, seed) for seed in range(6)])
+        self.assertEqual([w for _, wrong in got for w in wrong], [])
+        self.assertGreater(sum(n for n, _ in got), 60)
+
+    def test_the_same_text_means_the_same_value(self):
+        """The formulas in a report leave nothing out: not which bits are used, not where a sum wraps, not how a number is compared."""
+        got = together([(job_texts, self.regions["mixed#L0"].contract, seed, 20000) for seed in range(8)])
+        self.assertEqual([w for *_, wrong in got for w in wrong][:10], [])
+        self.assertGreater(sum(n for n, *_ in got), 40000)
+        self.assertGreater(sum(n for _, n, _ in got), 5)  # terms that are different and mean the same
+        text = lambda name, *key: next(b["outputs"][k]["text"] for b in self.claim(name, "PiecewiseLaw")[1]["branches"] for k in key if k in b["outputs"] and key[1] in b["outputs"][k]["text"])  # noqa: E731
+        self.assertIn("s0 + x0[0:6]", text("tagged#L0", "state 0", "+"))
+
+    def test_both_ways_to_ask_a_solver_agree(self):
+        """Terms handed over directly and the same question as SMT-LIB text: the same answer from the same solver, every time."""
+        jobs = [(job_both_ways, closed(self.regions, n), n, 60) for n in self.names]
+        more = {digest(c): c for key in (("corpus", "2"), ("beyond", "2"), "ir", "beyond-ir") for c in Shared.ready[key][1].values() if c["contract_complete"]}
+        jobs += [(job_both_ways, [more[k]], more[k]["metadata"]["region_id"], 25) for k in sorted(more)[::2]]
+        tally, wrong, slow = collections.Counter(), [], 0
+        for counted, bad, late in together(jobs):
+            tally.update(counted)
+            wrong += bad
+            slow += late
+        self.assertEqual(wrong, [])
+        for solver in ("InBitwuzla", "InZ3"):
+            for answer in ("sat", "unsat"):
+                self.assertGreater(tally[solver, answer], 150, tally)
+        self.assertLess(slow, sum(tally.values()) / 20)
+        print(f"\nboth ways to ask: {sum(tally.values())} questions with the same answer, {slow} not answered in time one way or the other", file=sys.stderr)
+
+    def test_strict_mode_proves_the_same(self):
+        """Every step of the rewriter and every goal as it was stated, by both solvers. A disagreement would be an exception."""
+        jobs = [(job_strict, closed(self.regions, n), n, [claim for _, claim, *_ in self.found[n].result()[0]]) for n in self.names if self.found[n].result()[0]]
+        log = collections.Counter()
+        for (_, _, name, claims), (proved, counted) in zip(jobs, together(jobs)):
+            with self.subTest(region=name):
+                self.assertEqual(proved, len(claims))
+            log.update(counted)
+        self.assertGreater(log["steps"], 3000)
+        self.assertLess(log["open"], log["steps"] / 50, log)
+
+    def test_the_proof_cache(self):
+        name = "low_first#L0"
+        claim = self.claim(name, "Law")[0]
+        lie = laws.Law(tuple({**p, "order": "msb"} if p["law"] == "bit_buffer" else p for p in claim.states), claim.forms, claim.bounds)
+        (WORK / "proof-cache").mkdir()
+        got = apart(job_cache, WORK / "proof-cache", closed(self.regions, name), name, claim, lie)
+        yes, no = (True, 1, 0, 0), (False, 1, 0, 0)
+        for what, expected in {"again": yes, "false claim again": no, "put back": yes}.items():
+            self.assertEqual(got[what], expected, what)
+        for what in ("new", "another contract", "another checker", "another time limit"):
+            self.assertEqual(got[what][0:2] + got[what][3:], (True, 0, 0), what)
+        for what in ("moved to the false claim", "changed to say proved", "changed, with a checksum that fits"):
+            self.assertEqual(got[what][0:2] + got[what][3:], (False, 0, 1), what)
+        self.assertEqual(got["cut off"][:2], (False, 0))
+        self.assertEqual(got["another key"][:2] + got["another key"][3:], (True, 0, 1))
+        self.assertTrue(got["same answer"])
+        self.assertEqual(got["off"], (True, True))
+        self.assertEqual(got["key is private"], "0o600")
 
 
 if __name__ == "__main__":

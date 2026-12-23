@@ -4,13 +4,19 @@
     python3 -B tools/pare_contract/census.py coverage [--acyclic N] [--no-calls] [crate ...]
     python3 -B tools/pare_contract/census.py check [--every N] [--budget S] [crate ...]   (after coverage)
     python3 -B tools/pare_contract/census.py recognize [crate ...]      (after coverage)
-    python3 -B tools/pare_contract/census.py discover [--every N] [--budget S] [crate ...]   (after coverage)
+    python3 -B tools/pare_contract/census.py discover [--every N] [--budget S] [--cache DIR] [--scalar-only] [crate ...]   (after coverage)
     python3 -B tools/pare_contract/census.py time [--rounds N] [--no-calls] [crate ...]
     python3 -B tools/pare_contract/census.py audit [--every N] [crate ...]   (after discover)
-    python3 -B tools/pare_contract/census.py runtime [--budget S] [--again] [--no-calls]   (needs valgrind; --again keeps the last build and profile)
+    python3 -B tools/pare_contract/census.py audit --strict-smt [--every N] [crate ...]   (after discover)
+    python3 -B tools/pare_contract/census.py names [crate ...]   (after discover)
+    python3 -B tools/pare_contract/census.py runtime [--budget S] [--cache DIR] [--again] [--no-calls]   (needs valgrind; --again keeps the last build and profile)
 
 Sources are exported with `git archive` into target/, so the checkouts are never written to. Cargo
 runs offline with its target directory outside the source tree. Results go to target/pare-census/.
+
+Proofs are kept in --cache DIR (or $PARE_CONTRACT_CACHE) and used again by the next run, as long as no byte of the contract
+or of the checker has changed (proof_cache.py). Without it a run starts from nothing, and only shares what it proved itself between
+its own workers.
 
 Calls to functions of the same module are described (PARE_CONTRACT_CALLS=1) unless --no-calls is given.
 Every table keeps three things apart, and no number is a sum of them:
@@ -25,6 +31,7 @@ import bisect
 import collections
 import ctypes
 import dataclasses
+import gc
 import hashlib
 import itertools
 import json
@@ -38,11 +45,13 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
 OUT = ROOT / "target/pare-census"
 TRAIN = [Path("/home/micah/work/pare-ood/train50_extra"), Path("/home/micah/work/pare-ood/train_targets")]
 CACHE = Path.home() / ".cargo/registry/src/index.crates.io-1949cf8c6b5b557f"
@@ -277,83 +286,85 @@ def isolate():
     libc.prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
 
 
+ROUNDS = 200  # jobs for one worker before a new one takes over: what a library leaks or gets wrong does not last
+
+
 def in_processes(fn, jobs, n):
-    """Yield fn(job) for every job, each in a process of its own, `n` at a time. A solver that crashes takes
-    down one process: the job is tried once more, and the run stops if it crashes again."""
-    sys.path.insert(0, str(ROOT / "tools"))
-    from pare_contract import recognize  # noqa: F401  (loaded once, inherited by the workers)
+    """Yield fn(job) for every job, from `n` worker processes. A solver that crashes takes down one of them: another
+    tries the job once more, and the run stops if it crashes again."""
+    from pare_contract import corpus, hacks, proof_cache  # loaded once, inherited by the workers
+    hacks.everything()
+    proof_cache.checker()
 
-    def work(job, to):
+    def work(pipe):
         isolate()
-        to.send(fn(job))
+        gc.freeze()
+        gc.set_threshold(100000, 20, 100)  # a region leaves no cycles behind, and has many terms to look through
+        for _ in range(ROUNDS):
+            job = pipe.recv()
+            if job is None:
+                return
+            pipe.send((fn(job), None))
 
-    waiting, live = [(j, 0) for j in reversed(jobs)], {}
-    while waiting or live:
-        while waiting and len(live) < n:
-            job, tries = waiting.pop()
-            mine, theirs = multiprocessing.Pipe(False)
-            p = multiprocessing.get_context("fork").Process(target=work, args=(job, theirs))
-            p.start()
-            theirs.close()
-            live[mine] = p, job, tries
-        for pipe in multiprocessing.connection.wait(list(live)):
-            p, job, tries = live.pop(pipe)
-            try:
-                result = pipe.recv()
-            except EOFError:  # it died without an answer
-                p.join()
-                print(f"worker died with exit code {p.exitcode} on {str(job)[:160]}", flush=True)
-                if tries:
-                    raise SystemExit("the same job crashed twice")
-                waiting.append((job, 1))
-                continue
-            p.join()
-            pipe.close()
-            yield result
+    waiting, live = [(j, 0) for j in reversed(jobs)], {}  # pipe -> [process, job, tries, jobs done]
 
-
-def distinct(crates, kinds, places=None, final=None, needs=None, fast=True):
-    """Every distinct complete or guarded contract of the coverage run, own code and dependencies, as
-    (crate, file, offset of the line, digest), the number of copies of each, and the number of regions.
-    `places`, `final` and `needs` are filled on request: where each region is, what LLVM made of each
-    function, and the regions each contract refers to. Without `fast` the guarded ones are left out."""
-    jobs, copies, regions = [], collections.Counter(), 0
-    for crate in crates:
-        for f in sorted((OUT / "lib" / crate / "contracts").glob("*.jsonl")):
-            at = 0
-            for line in open(f, "rb"):
-                here, at = at, at + len(line)
-                c = json.loads(line)
-                regions += c.get("kind") in kinds
-                if places is not None and "kind" in c:
-                    places[str(f), c["metadata"]["module"], c["metadata"]["region_id"]] = here
-                if final is not None and "is_vectorized" in c:
-                    final[str(f), c["module"], c["function"]] = "vectorized" if c["is_vectorized"] else "scalar"
-                if c.get("kind") not in kinds or not c["contract_complete"] or guarded(c) and not fast:
+    def give(pipe):
+        live[pipe][1:3] = waiting.pop()
+        try:
+            pipe.send(live[pipe][1])
+        except BrokenPipeError:  # it is dead, which shows when the answer is read
+            pass
+    try:
+        while waiting or live:
+            while waiting and len(live) < n:
+                mine, theirs = multiprocessing.Pipe()
+                p = multiprocessing.get_context("fork").Process(target=work, args=(theirs,))
+                p.start()
+                theirs.close()
+                live[mine] = [p, None, 0, 0]
+                give(mine)
+            for pipe in multiprocessing.connection.wait(list(live)):
+                p, job, tries, done = live[pipe]
+                try:
+                    result, _ = pipe.recv()
+                except (EOFError, ConnectionResetError):  # it died without an answer
+                    p.join()
+                    del live[pipe]
+                    print(f"worker died with exit code {p.exitcode} on {str(job)[:160]}", flush=True)
+                    if tries:
+                        raise SystemExit("the same job crashed twice")
+                    waiting.append((job, 1))
                     continue
-                key = hashlib.sha256(json.dumps({k: v for k, v in c.items() if k != "metadata"}, sort_keys=True).encode()).hexdigest()
-                copies[key] += 1
-                if copies[key] == 1:
-                    jobs.append((crate, str(f), here, len(line), key))
-                    if needs is not None:
-                        needs[key] = [(str(f), c["metadata"]["module"], e["child" if e["kind"] == "loop_call" else "callee"])
-                                      for e in c["effects"] if e["kind"] in ("loop_call", "fn_call")]
-    jobs.sort(key=lambda j: -j[3])  # long ones first, so that the last worker is not the slowest
-    return jobs, copies, regions
+                live[pipe][3] = done + 1
+                if waiting and done + 1 < ROUNDS:
+                    give(pipe)
+                else:
+                    if done + 1 < ROUNDS:
+                        pipe.send(None)
+                    p.join()
+                    pipe.close()
+                    del live[pipe]
+                yield result
+    finally:
+        for p, *_ in live.values():
+            p.kill()
+
+
+def distinct(crates, kinds, fast=True):
+    """Every distinct complete or guarded contract of the coverage run, own code and dependencies."""
+    from pare_contract import corpus
+    files = [(crate, str(f)) for crate in crates for f in sorted((OUT / "lib" / crate / "contracts").glob("*.jsonl"))]
+    order = {x: i for i, x in enumerate(files)}
+    looked = in_processes(corpus.look, sorted(files, key=lambda x: -os.path.getsize(x[1])), WORKERS)
+    return corpus.Corpus(sorted(looked, key=lambda x: order[x[0], x[1]]), kinds, fast)
 
 
 def read_one(job):
-    sys.path.insert(0, str(ROOT / "tools"))
     from pare_contract import schema, verify
     verify.TIMEOUT_MS = 4000
     with open(job[1], "rb") as f:
         f.seek(job[2])
         return schema.validate(json.loads(f.readline()))
-
-
-def nested(key, needs, places):
-    """region id -> offset of its line, for the regions a contract refers to."""
-    return {k[2]: places[k] for k in needs[key] if k in places}
 
 
 def read_nested(file, inner):
@@ -370,9 +381,8 @@ def check_one(job):
     refers to agree with theirs?"""
     job, inner = job
     c = read_one(job)
-    from pare_contract import region
     start = time.process_time()
-    x = region.RegionContract(c, None, {k: region.RegionContract(v) for k, v in read_nested(job[1], inner).items()})
+    x = family(c, read_nested(job[1], inner))
     r, late = limited(x.check)
     settled = r is not None and r.ok or not late and bool(limited(lambda: x.settled().check().ok)[0])
     m = c["metadata"]
@@ -384,11 +394,9 @@ def check_one(job):
 def check_all(crates, every):
     """check_self on every distinct complete contract (or each `every`-th one). One that fails is a
     false or unprovable claim."""
-    places, needs = {}, {}
-    jobs, copies, regions = distinct(crates, KINDS, places, None, needs)
-    jobs = jobs[::every]
+    all_ = distinct(crates, KINDS)
     start = time.monotonic()
-    rows = list(in_processes(check_one, [(j, nested(j[4], needs, places)) for j in jobs], WORKERS))
+    rows = list(in_processes(check_one, [(j, all_.nested(j)) for j in all_.jobs[::every]], WORKERS))
     (OUT / "checked.json").write_text(json.dumps(rows, indent=1))
     for fast in (False, True):
         for kind, trip in (("loop", "counted"), ("loop", "transition_only"), ("acyclic_function", None), ("function", None)):
@@ -418,7 +426,8 @@ def name_one(job):
 def recognize_all(crates):
     """Every distinct complete loop contract of the coverage run, own code and dependencies."""
     before, start = resource.getrusage(resource.RUSAGE_CHILDREN), time.monotonic()
-    jobs, copies, loops = distinct(crates, ("loop",), fast=False)
+    all_ = distinct(crates, ("loop",), fast=False)
+    jobs, copies, loops = all_.jobs, all_.copies, all_.regions
     rows = list(in_processes(name_one, jobs, 12))
     wall, after = time.monotonic() - start, resource.getrusage(resource.RUSAGE_CHILDREN)
     rows.sort(key=lambda r: (r["match"] is None, r["match"] and r["match"]["family"], crates.index(r["crate"]), r["function"]))
@@ -434,45 +443,71 @@ def recognize_all(crates):
     print(f"wall {wall:.1f} s, CPU {after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime:.0f} s with 12 workers")
 
 
+def family(c, children):
+    """A region and all regions below it, as one object."""
+    from pare_contract import region
+    known = {}
+    for name, x in children.items():
+        known[name] = region.RegionContract(x, None, known)
+    return region.RegionContract(c, None, known)
+
+
 def discover_region(c, children):
+    from pare_contract import verify
+    with verify.one_builder():
+        return _discover_region(c, children)
+
+
+def _discover_region(c, children):
     """Runs in a worker: everything the plug-ins of hacks.py get through the gate for one region, each plug-in
     with a budget of its own. A region whose own check does not finish is tried once more without trip
     counts: that contract says less, and what is proved about it is true all the same."""
-    from pare_contract import hacks, region, verify
+    from pare_contract import branches, hacks, region, verify
     verify.TIMEOUT_MS = 2000
-    times, others = {}, {k: region.RegionContract(x) for k, x in children.items()}
-    r, sound = region.RegionContract(c, None, others), None
+    times, r = {}, family(c, children)
 
     def clock(name, fn):
-        start = time.process_time()
+        start, verify.builder().wasted = time.process_time(), 0
         out, late = limited(fn)
         times[name] = round(time.process_time() - start, 3)
         return out, late
     settled, late = clock("check", r.settled)
     if late and c["kind"] == "loop":
         counts = [("count", i) for i in range(len(c["trip"]["counted_exits"]))]
-        settled = clock("check without counts", region.RegionContract(verify._without(c, counts), None, others).settled)[0]
+        settled = clock("check without counts", region.RegionContract(verify._without(c, counts), None, r.regions).settled)[0]
     sound = settled is not None and settled.check().ok
     proofs, refused, over, errors = [], [], [], []
     for h in hacks.everything() if sound else ():
         error, late = clock(h.name, lambda h=h: hacks.ask(h, settled, proofs, refused))
         over += [h.name] if late else []
         errors += [error] if error else []
+    if settled is not None and not over:
+        branches.remember(r, proofs)
     m = c["metadata"]
     return {"kind": c["kind"], "guarded": guarded(c), "inlined": len(m.get("inlined_calls", ())), "calls": sum(e["kind"] == "fn_call" for e in c["effects"]), "function": m["demangled"], "region": m["region_id"], "at": m.get("source", m["header"]), "trip": c.get("trip", {}).get("trip_kind"),
             "instructions": m["instructions"], "sound": sound, "as_extracted": settled is r, "over": over, "errors": errors, "refused": len(refused), "seconds": times,
-            "proofs": [{"by": p.candidate.hack, "says": type(p.candidate.claim).__name__, "claim": dataclasses.asdict(p.candidate.claim), "queries": p.queries, "rewritten": p.rewritten, "requires": list(p.requires),
+            "proofs": [{"by": p.candidate.hack, "says": type(p.candidate.claim).__name__, "claim": {k: v for k, v in hacks.in_words(p.candidate.claim).items() if k != "claim"}, "queries": p.queries, "rewritten": p.rewritten, "requires": list(p.requires),
                         "what": p.summary or (dict(p.candidate.claim.detail, property=p.candidate.claim.family) if hasattr(p.candidate.claim, "family") else p.candidate.note)} for p in proofs]}
 
 
 def discover_one(job):
-    (crate, file, at, _, digest), children, final = job
-    return {"crate": crate, "digest": digest, "llvm": final, **discover_region(read_one((crate, file, at)), read_nested(file, children))}
+    e, children, question = job
+    from pare_contract import proof_cache
+    return e, proof_cache.answer(lambda: discover_region(read_one(e), read_nested(e.file, children)), *question, keep=lambda r: not r["errors"])
+
+
+LEVELS = ("none", "shape", "composed", "cases", "identified")  # from nothing to one law for all of it
+EXPLAINED = LEVELS[2:]
 
 
 def verdict(row):
-    """What is known about a region: (how much, property). 'named' and 'identified' say all of it, 'shape' says how
-    values move from turn to turn, 'none' is everything else."""
+    """What is known about a region: (how much, property).
+
+      identified  one law, or one name, for all it does
+      cases       a PiecewiseLaw: up to 12 cases, and all it does in each of them is short
+      composed    one of these two about the code around other regions, and a proved claim about each of those
+      shape       how values move from turn to turn, but something in it is too long to be called known
+      none        everything else"""
     says = {}
     for p in row["proofs"]:
         says.setdefault(p["says"], p)
@@ -483,6 +518,10 @@ def verdict(row):
         return "identified", named["what"]["property"]
     if any(p["by"] == "small_table" for p in row["proofs"]):
         return "identified", "table"
+    if "PiecewiseLaw" in says:
+        return "cases", "cases"
+    if "CompositionalLaw" in says:
+        return "composed", "cases" if says["CompositionalLaw"]["what"]["outer"] == "piecewise" else says["CompositionalLaw"]["what"]["property"]
     if law:
         return "shape", law["what"]["property"]
     return "none", ""
@@ -491,23 +530,30 @@ def verdict(row):
 TRIVIAL = {"counting only", "trivial", "free-running", "geometric", "constant"}  # true, but nobody needed to be told
 
 
-def discover_all(crates, every):
-    """Everything all plug-ins can prove about every distinct complete region of the coverage run."""
-    before, start, places, final, needs = resource.getrusage(resource.RUSAGE_CHILDREN), time.monotonic(), {}, {}, {}
-    jobs, copies, _ = distinct(crates, KINDS, places, final, needs)
-    work = []
-    for j in jobs[::every]:
-        with open(j[1], "rb") as f:
-            f.seek(j[2])
-            c = json.loads(f.readline())
-        m = c["metadata"]
-        work.append((j, nested(j[4], needs, places), final.get((j[1], m["module"], m["function"]))))
-    rows = list(in_processes(discover_one, work, WORKERS))
+def discover_all(crates, every, scalar_only=False):
+    """Everything all plug-ins can prove about every distinct complete region of the coverage run. A region that others run
+    comes before them, so that they find it explained."""
+    from pare_contract import proof_cache
+    before, start = resource.getrusage(resource.RUSAGE_CHILDREN), time.monotonic()
+    all_ = distinct(crates, KINDS)
+    some = [e for e in all_.jobs[::every] if not scalar_only or all_.llvm(e) != "vectorized"]
+    if scalar_only:
+        print(f"--scalar-only: {len(all_.jobs[::every]) - len(some)} of {len(all_.jobs[::every])} regions are left out, in functions that LLVM vectorized in the end. The numbers below are not about all regions")
+    some.sort(key=all_.level)
+    work, known = [(e, all_.nested(e), ("everything", e.line, all_.deep(e), BUDGET)) for e in some], {}
+    for e, _, question in work:  # an answer from an earlier run needs no worker
+        found = proof_cache.current().get(*question)
+        if found is not None:
+            known[e.key] = found["is"]
+    asked = [w for w in work if w[0].key not in known]
+    known.update((e.key, r) for e, r in in_processes(discover_one, asked, WORKERS))
+    rows = [{"crate": e.crate, "digest": e.key, "llvm": all_.llvm(e), **known[e.key]} for e in some]
     wall, after = time.monotonic() - start, resource.getrusage(resource.RUSAGE_CHILDREN)
     rows.sort(key=lambda r: (r["kind"], crates.index(r["crate"]), r["digest"]))
     (OUT / "discovered.json").write_text(json.dumps(rows, indent=1))
     summarize(rows)
-    print(f"wall {wall:.1f} s, CPU {after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime:.0f} s with {WORKERS} workers; by step:",
+    print(f"{len(work) - len(asked)} of {len(work)} regions were answered from the proof cache")
+    print(f"wall {wall:.1f} s, CPU {after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime:.0f} s with {WORKERS} workers; by step{', when it was worked out' if len(asked) < len(work) else ''}:",
           {k: round(v) for k, v in sum((collections.Counter(r["seconds"]) for r in rows), collections.Counter()).most_common()})
 
 
@@ -523,6 +569,9 @@ def summarize(rows):
         print(f"  one of the old names            {say(count(lambda m, w, r: any(p['says'] == 'Named' or p['by'] == 'small_table' for p in r['proofs'])))}")
         print(f"  identified                      {say(count(lambda m, w, r: m == 'identified'))}")
         print(f"    without the trivial ones      {say(count(lambda m, w, r: m == 'identified' and w not in TRIVIAL))}")
+        print(f"  by cases (PiecewiseLaw)         {say(count(lambda m, w, r: m == 'cases'))}")
+        print(f"  composed (CompositionalLaw)     {say(count(lambda m, w, r: m == 'composed'))}")
+        print(f"  explained, the three together   {say(count(lambda m, w, r: m in EXPLAINED))}")
         print(f"  only the shape                  {say(count(lambda m, w, r: m == 'shape'))}")
         print(f"  nothing                         {say(count(lambda m, w, r: m == 'none'))}")
         table = collections.defaultdict(collections.Counter)
@@ -552,6 +601,19 @@ def summarize(rows):
             print(f"\n{by}, {group}: {sum(found.values())} proofs in {len({d for x in regions.values() for d in x})} regions")
         for k, v in sorted(found.items(), key=lambda x: (x[0].split(":")[0], -x[1])):
             print(f"  {k:55}{v:6} in {len(regions[k])} regions")
+    for group, belongs in groups.items():
+        apart = [p["what"] for r in filter(belongs, rows) for p in r["proofs"] if p["what"].get("tier") == "piecewise" or p["what"].get("outer") == "piecewise"]
+        whole = [p["what"] for r in filter(belongs, rows) for p in r["proofs"] if p["what"].get("tier") == "composed"]
+        buffers = {r["digest"] for r in filter(belongs, rows) for p in r["proofs"] for x in (p["what"], *p["what"].get("branches", ())) for q in x.get("laws") or () if q["law"] == "bit_buffer"}
+        if apart:
+            many = lambda key: dict(sorted(collections.Counter(w[key] for w in apart).items()))  # noqa: E731
+            print(f"\ncases, {group}: {len(apart)} claims\n  number of cases                 {many('branch_count')}\n  kinds of operations, worst case {many('max_branch_ops')}\n  kinds in all names together     {many('named_ops')}")
+            print("  what cases do                  ", dict(collections.Counter(k for w in apart for k in w["kinds"]).most_common(24)))
+        if whole:
+            print(f"composed, {group}: {len(whole)} claims, of {dict(collections.Counter(x['tier'] for w in whole for x in w['composed_of']).most_common())} parts,",
+                  dict(collections.Counter(str(x['property']) for w in whole for x in w['composed_of']).most_common(12)))
+        if buffers:
+            print(f"bit buffers, {group}: in {len(buffers)} regions")
     print(f"\ngoals of the proofs: {sum(p['queries'] for r in rows for p in r['proofs'])} by both solvers, {sum(p['rewritten'] for r in rows for p in r['proofs'])} by rewriting; "
           f"{sum(r['refused'] for r in rows)} candidates refused by the gate; {sum(bool(r['over']) for r in rows)} regions over budget in some plug-in, {sum(bool(r['errors']) for r in rows)} with an error in one")
     for r in rows:
@@ -616,7 +678,7 @@ def audit_one(job):
         return row, out
     for p in row["proofs"][i::n]:
         if p["says"] != "Named":
-            r, late = limited(lambda p=p: audit.audit(contract, audit.claim_of(p["says"], p["claim"])))
+            r, late = limited(lambda p=p: audit.audit(contract, audit.claim_of(p["says"], p["claim"]), others=read_nested(place[1], inner)))
             out.append((p["by"], late, r))
     return row, out
 
@@ -626,13 +688,13 @@ def audit_all(crates, every):
     fast paths or a panic in a nested loop are corrupted too, whether or not anything was proved about them. A change can
     do no harm: an exit that is never taken can be left out. What was accepted counts as wrong unless that is proved."""
     rows = [r for r in json.loads((OUT / "discovered.json").read_text()) if r["as_extracted"] and r["sound"] and r["crate"] in crates and (r["proofs"] or r["guarded"] or r["calls"] or r["inlined"])]
-    where, needs = {}, {}
-    places = {j[4]: j for j in distinct(crates, KINDS, where, None, needs)[0]}
+    all_ = distinct(crates, KINDS)
+    places = {e.key: e for e in all_.jobs}
     tamper = collections.defaultdict(collections.Counter)
     start, tally, damage, bad = time.monotonic(), collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter), []
     jobs = []
     for r in rows[::every]:  # a region that takes long is shared out, and goes first
-        slow, at = r["seconds"].get("check", 0), (r, places[r["digest"]], nested(r["digest"], needs, where))
+        slow, at = r["seconds"].get("check", 0), (r, places[r["digest"]], all_.nested(places[r["digest"]]))
         for what, n in (("claims", len(r["proofs"]) + 7 >> 3), ("contract", min(40, 1 + int(4 * slow)))):
             jobs += [(slow, *at, what, i, n) for i in range(n)]
     jobs.sort(key=lambda j: -j[0])
@@ -648,6 +710,7 @@ def audit_all(crates, every):
                 continue
             tally[by]["claims"] += 1
             tally[by]["samples"] += r["compared"]
+            tally[by]["not proved again in time"] += not r["again"]
             tally[by]["never compared"] += not r["compared"]
             if r["wrong"]:
                 bad.append(("proved, but a sample disagrees", row["crate"], row["region"], by, r["wrong"]))
@@ -672,7 +735,129 @@ def audit_all(crates, every):
         print("  ", *(str(x)[:200] for x in b))
 
 
-RATES = ("guarded", "guarded known", "whole", "scalar", "complete", "proved", "loops", "acyclic", "named", "identified", "shape", "scalar named", "scalar identified", "scalar shape")
+def strict_one(job):
+    """Runs in a worker: one region and everything proved about it once more, with nothing left to the rewriter."""
+    row, place, inner = job
+    from pare_contract import audit, hacks, strict, verify
+    verify.TIMEOUT_MS, verify.STRICT_SMT = 2000, True
+    os.environ.pop("PARE_CONTRACT_CACHE", None)
+    verify.STRICT_LOG.clear()
+    said = collections.Counter()
+
+    def again():
+        with verify.one_builder():
+            r = family(read_one(place), read_nested(place[1], inner)).settled()
+            said["regions"] += r.check().ok
+            for p in row["proofs"]:
+                said["claims"] += 1
+                said["claims proved again"] += hacks.gate(r, hacks.Candidate(p["by"], audit.claim_of(p["says"], p["claim"]))).proved
+    try:
+        late = limited(again, 90)[1]
+    except strict.Disagreement as e:
+        return row, dict(said), dict(verify.STRICT_LOG), str(e)
+    return row, dict(said) | {"out of time": int(late)}, dict(verify.STRICT_LOG), None
+
+
+def strict_all(crates, every):
+    """Regions of the last `discover` run with `verify.STRICT_SMT`: every step of the rewriter and every goal as it was stated, by
+    both solvers. `open`: neither a proof nor a counterexample in the time given."""
+    rows = [r for r in json.loads((OUT / "discovered.json").read_text()) if r["sound"] and r["crate"] in crates and r["proofs"]]
+    all_ = distinct(crates, KINDS)
+    places, start = {e.key: e for e in all_.jobs}, time.monotonic()
+    said, log, bad = collections.Counter(), collections.Counter(), []
+    for row, n, m, wrong in in_processes(strict_one, [(r, places[r["digest"]], all_.nested(places[r["digest"]])) for r in rows[::every]], WORKERS):
+        said.update(n)
+        log.update(m)
+        if wrong:
+            bad.append((row["crate"], row["region"], wrong))
+    print(f"--strict-smt: {len(rows[::every])} of {len(rows)} regions with a proof, wall {time.monotonic() - start:.0f} s")
+    print(f"  {dict(said)}")
+    print(f"  steps of the rewriter: {log['steps']}, of {log['forms']} forms (each proved by both solvers, once per worker); {log['open']} steps not settled in time")
+    print(f"  goals as they were stated: {log['goals']}, {log['goals'] - log['goals open']} proved by both solvers directly; {log['goals open']} not settled that way in time")
+    print(f"disagreements: {len(bad)}")
+    for b in bad[:20]:
+        print("  ", *(str(x)[:300] for x in b))
+
+
+def renamed(contract):
+    """The contract with every name in it replaced, the same name always by the same one. {old: new} says how."""
+    names, c = {}, json.loads(json.dumps(contract))
+
+    def new(holder, *keys):
+        for k in keys:
+            if holder.get(k):
+                names[holder[k]] = holder[k] = "x" + hashlib.sha256(holder[k].encode()).hexdigest()[:20]
+    m = c["metadata"]
+    new(m, "module", "function", "demangled", "region_id", "source")
+    for x in m.get("inlined_calls", ()):
+        new(x, "callee")
+    for e in c["effects"]:
+        new(e, "child", "callee")
+    for x in c["exits"]:
+        new(x, "noreturn_callee")
+    for x in c.get("fallback", {}).get("instead_of", ()):
+        new(x, "detail")
+    for g in c["globals"]:
+        new(g, "name")
+    return c, names
+
+
+TURNS = 4
+
+
+def names_one(job):
+    """Runs in a worker: does discovery say the same about a region when nothing in it has its name any more?"""
+    place, inner = job
+    os.environ.pop("PARE_CONTRACT_CACHE", None)
+    c, below = read_one(place), read_nested(place.file, inner)
+    others = [renamed(x) for x in (c, *below.values())]
+    names = {k: v for _, n in others for k, v in n.items()}
+    shown = lambda n: "&" + n if len(n) < 23 else f"{('&' + n)[:10]}~{n[-9:]}"  # as laws.Reader shows a global  # noqa: E731
+
+    def answer(contract, children):
+        """What discovery says, with the new names, and the kinds of claims."""
+        r = discover_region(contract, children)
+        text = json.dumps([r["sound"], [[p["by"], p["says"], p["claim"], p["what"], p["requires"]] for p in r["proofs"]]])
+        text = re.sub(r'"digest": "[0-9a-f]{64}"', '"digest": ""', text)  # of a contract, names included
+        for old, new in names.items():
+            text = text.replace(shown(old), shown(new))
+        for old, new in sorted(names.items(), key=lambda x: -len(x[0])):
+            text = text.replace(json.dumps(old), json.dumps(new)).replace(json.dumps(old)[1:-1] + ":", new + ":")
+        return text, [p["says"] for p in r["proofs"]]
+    was, now = set(), set()
+    for turn in range(TURNS):  # the search has limits in milliseconds, so now and then it words the same region in two ways
+        text, says = answer(c, below)
+        was.add(text)
+        now.add(answer(others[0][0], {names[k]: x for k, (x, _) in zip(below, others[1:])})[0])
+        if was & now:
+            break
+    return place.key, says, turn if was & now else None
+
+
+def names_all(crates):
+    """Regions of the last `discover` run, of each kind of claim some, with all their names replaced."""
+    rows = [r for r in json.loads((OUT / "discovered.json").read_text()) if r["sound"] and r["proofs"] and r["crate"] in crates and not r["over"] and sum(r["seconds"].values()) < 8]
+    want = {"PiecewiseLaw": 26, "CompositionalLaw": 26, "bit_buffer": 14, "Named": 12, "SameAs": 8, "Cover": 10, "DeadGuard": 10, "Law": 14}
+    some, tally = {}, collections.Counter()
+    for r in sorted(rows, key=lambda r: r["digest"]):
+        kinds = {p["says"] for p in r["proofs"]} | ({"bit_buffer"} if '"bit_buffer"' in json.dumps(r["proofs"]) else set())
+        kind = next((k for k in want if k in kinds and want[k]), None)
+        if kind:
+            want[kind] -= 1
+            some[r["digest"]] = r
+    all_ = distinct(crates, KINDS)
+    places, bad, again = {e.key: e for e in all_.jobs}, [], 0
+    for key, says, turn in in_processes(names_one, [(places[k], all_.nested(places[k])) for k in some], WORKERS):
+        tally.update(says)
+        again += bool(turn)
+        if turn is None:
+            bad.append((some[key]["crate"], some[key]["region"]))
+    print(f"every name replaced: {len(some)} regions of {len({r['crate'] for r in some.values()})} crates, {sum(tally.values())} claims {dict(tally)}")
+    print(f"answers compared more than once, because the search words a region in two ways now and then, whatever its names: {again}")
+    print(f"regions with another answer: {len(bad)}", *bad[:20], sep="\n  ")
+
+
+RATES = ("guarded", "guarded known", "whole", "whole known", "scalar", "complete", "proved", "loops", "acyclic", "named", *LEVELS[1:], *(f"scalar {k}" for k in ("named", *LEVELS[1:])))
 RUNTIME = {"adler2": "adler2", "siphasher": "siphasher", "uuid": "uuid", "http": "http", "semver": "semver", "roxmltree": "roxmltree",
            "pulldown-cmark": "pulldown-cmark/pulldown-cmark", "qoi": "qoi", "yazi": "yazi", "gif": "image-gif"}
 WORKLOADS = "adler2 siphasher uuid http semver roxmltree pulldown_cmark qoi_decode qoi_encode yazi_compress yazi_decompress image_gif".split()
@@ -754,7 +939,6 @@ def runtime(again, calls=True):
     `complete` is that, for regions described whatever happens. Two more columns are not part of it: `guarded`,
     where the region is only the fast path, and `whole`, code outside the loops of a function that is
     described as a whole. An instruction is in one of the three at most."""
-    sys.path.insert(0, str(ROOT / "tools"))
     from pare_contract import region
     work = OUT / "runtime"
     if work.exists() and not again:
@@ -805,15 +989,15 @@ def runtime(again, calls=True):
             found = found or around
         place[at] = (status, simd[s[0]] < 3, name, found)
     hot = {r.id: r for c in costs.values() for (where, at) in c if where == binary for r in place[at][3] if r.usable}
-    jobs = sorted(((k, json.dumps(r.contract), json.dumps({x.id: x.contract for x in r.children if x is not None})) for k, r in hot.items()), key=lambda j: -len(j[1]))
+    jobs = sorted(((k, json.dumps(r.contract), json.dumps({x.id: x.contract for x in r.below()})) for k, r in hot.items()), key=lambda j: -len(j[1]))
     found_out = dict(in_processes(prove_one, jobs, WORKERS))
     proved = {k: (r["sound"] and r["as_extracted"], r["sound"], any(p["says"] == "Named" for p in r["proofs"]), *verdict(r)) for k, r in found_out.items()}
     for fast in (False, True):
         some = [p for k, p in proved.items() if hot[k].guarded == fast]
         print(f"{len(some)} {'guarded fast paths' if fast else 'complete contracts'} executed: {sum(p[0] for p in some)} pass check_self, {sum(p[1] for p in some)} once unproved claims are dropped, "
-              f"{sum(p[2] for p in some)} have one of the old names, {sum(p[3] == 'identified' for p in some)} identified, {sum(p[3] == 'shape' for p in some)} shape only")
-    print(f"{'workload':17}{'Minstr':>8}{'libc':>7} |{'scalar':>8}{'complete':>10}{'proved':>8}{'loops':>7}{'acyclic':>9} |{'named':>7}{'identified':>12}{'shape':>7} |{'complete':>10}{'named':>7}{'identified':>12}{'shape':>7} |{'GUARDED':>9}{'known':>7} |{'WHOLE':>7}   "
-          "of the instructions outside libc, %; middle: of the scalar ones; GUARDED (fast path only, known: a law is proved) and WHOLE (around the loops of a function) are not in `complete`")
+              f"{sum(p[2] for p in some)} have one of the old names, " + ", ".join(f"{sum(p[3] == k for p in some)} {k}" for k in LEVELS[:0:-1]))
+    print(f"{'workload':17}{'Minstr':>8}{'libc':>7} |{'scalar':>8}{'complete':>10}{'proved':>8}{'loops':>7}{'acyclic':>9} |{'named':>7}{'identified':>12}{'cases':>7}{'composed':>10}{'shape':>7} |{'complete':>10}{'identified':>12}{'cases':>7}{'composed':>10}{'shape':>7} |{'GUARDED':>9}{'known':>7} |{'WHOLE':>7}{'known':>7}   "
+          "of the instructions outside libc, %; middle: of the scalar ones; GUARDED (fast path only) and WHOLE (around the loops of a function) are not in `complete`; known: identified, cases or composed")
     rows, declines, blockers, hottest = [], collections.Counter(), collections.Counter(), collections.Counter()
     for w in WORKLOADS:
         n = collections.Counter()
@@ -829,7 +1013,7 @@ def runtime(again, calls=True):
                 n["scalar complete"] += k * scalar
                 n["loops" if found[0].is_loop else "acyclic"] += k
                 n["proved"] += k * all(proved[r.id][1] for r in found)
-                much = ("named" if all(proved[r.id][2] for r in found) else "", min((proved[r.id][3] for r in found), key=("none", "shape", "identified").index))
+                much = ("named" if all(proved[r.id][2] for r in found) else "", min((proved[r.id][3] for r in found), key=LEVELS.index))
                 for key in much:
                     n[key] += k
                     n["scalar " + key] += k * scalar
@@ -837,12 +1021,13 @@ def runtime(again, calls=True):
                     hottest[w, r.id] += k / len(found)
             elif not status and found and all(r.usable for r in found):
                 n["guarded"] += k
-                n["guarded known"] += k * all(proved[r.id][3] != "none" for r in found)
+                n["guarded known"] += k * all(proved[r.id][3] in EXPLAINED for r in found)
                 n["why", "fast path only"] += k
                 for r in found:
                     hottest[w, r.id] += k / len(found)
             elif status == "outside the loops" and found and all(r.complete for r in found):
                 n["whole"] += k
+                n["whole known"] += k * all(proved[r.id][3] in EXPLAINED for r in found)
                 n["why", "in a function that is described as a whole"] += k
             else:
                 n["why", status or "declined: " + "+".join(sorted({x for r in found for x in r.declined}))] += k
@@ -856,8 +1041,8 @@ def runtime(again, calls=True):
         r = rows[-1]
         for k, v in r["why"].items():
             declines[k] += v / len(WORKLOADS)
-        line = lambda r, scalar: (f" |{r['scalar']:8.1f}{r['complete']:10.1f}{r['proved']:8.1f}{r['loops']:7.1f}{r['acyclic']:9.1f} |{r['named']:7.1f}{r['identified']:12.1f}{r['shape']:7.1f} |"  # noqa: E731
-                                  f"{100 * r['scalar_complete'] / scalar:10.1f}{100 * r['scalar named'] / scalar:7.1f}{100 * r['scalar identified'] / scalar:12.1f}{100 * r['scalar shape'] / scalar:7.1f} |{r['guarded']:9.1f}{r['guarded known']:7.1f} |{r['whole']:7.1f}   ")
+        line = lambda r, scalar: (f" |{r['scalar']:8.1f}{r['complete']:10.1f}{r['proved']:8.1f}{r['loops']:7.1f}{r['acyclic']:9.1f} |{r['named']:7.1f}{r['identified']:12.1f}{r['cases']:7.1f}{r['composed']:10.1f}{r['shape']:7.1f} |"  # noqa: E731
+                                  f"{100 * r['scalar_complete'] / scalar:10.1f}{100 * r['scalar identified'] / scalar:12.1f}{100 * r['scalar cases'] / scalar:7.1f}{100 * r['scalar composed'] / scalar:10.1f}{100 * r['scalar shape'] / scalar:7.1f} |{r['guarded']:9.1f}{r['guarded known']:7.1f} |{r['whole']:7.1f}{r['whole known']:7.1f}   ")
         print(f"{w:17}{r['instructions'] / 1e6:8.1f}{100 * n['libc'] / r['instructions']:6.1f}%" + line(r, max(r["scalar"], 1e-9)) + ", ".join(f"{k} {v:.0f}" for k, v in list(r["why"].items())[:3] if v >= 1))
     mean = {k: statistics.mean(r[k] for r in rows) for k in (*RATES, "scalar_complete")}
     print(f"{'mean, equal weight':32}" + line(mean, mean["scalar"]))
@@ -881,15 +1066,15 @@ def runtime(again, calls=True):
 
 def prove_one(job):
     """Runs in a worker: (key, what `discover_region` finds out about it)."""
-    sys.path.insert(0, str(ROOT / "tools"))
-    return job[0], discover_region(json.loads(job[1]), json.loads(job[2]))
+    from pare_contract import proof_cache
+    return job[0], proof_cache.answer(lambda: discover_region(json.loads(job[1]), json.loads(job[2])), "everything about", *job[1:], BUDGET)
 
 
 def main(argv):
     global BUDGET
-    rounds, acyclic, every, everything, calls, names = 3, 400, 1, "--tests" in argv, "--no-calls" not in argv, []
+    rounds, acyclic, every, everything, calls, names, cache = 3, 400, 1, "--tests" in argv, "--no-calls" not in argv, [], os.environ.get("PARE_CONTRACT_CACHE")
     BUDGET = 20 if argv and argv[0] in ("discover", "runtime") else BUDGET  # there it is per region and plug-in
-    it = iter(a for a in argv[1:] if a not in ("--tests", "--again", "--no-calls"))
+    it = iter(a for a in argv[1:] if a not in ("--tests", "--again", "--no-calls", "--scalar-only", "--strict-smt"))
     for a in it:
         if a == "--rounds":
             rounds = int(next(it))
@@ -899,11 +1084,19 @@ def main(argv):
             BUDGET = int(next(it))
         elif a == "--every":  # check one region in so many
             every = int(next(it))
+        elif a == "--cache":  # keep proofs in this directory, and use those that are there
+            cache = next(it)
         else:
             names.append(a)
-    if not argv or argv[0] not in ("coverage", "check", "recognize", "discover", "audit", "time", "runtime"):
+    if not argv or argv[0] not in ("coverage", "check", "recognize", "discover", "audit", "names", "time", "runtime"):
         raise SystemExit(__doc__)
     OUT.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="proofs-", dir=OUT) as fresh:  # without --cache: for this run alone, empty at the start
+        os.environ["PARE_CONTRACT_CACHE"] = cache or fresh
+        run(argv, names, rounds, acyclic, every, everything, calls)
+
+
+def run(argv, names, rounds, acyclic, every, everything, calls):
     plugin()
     if argv[0] == "coverage":
         coverage(names or CRATES, everything, acyclic, calls)
@@ -912,9 +1105,11 @@ def main(argv):
     elif argv[0] == "recognize":
         recognize_all(names or CRATES)
     elif argv[0] == "discover":
-        discover_all(names or CRATES, every)
+        discover_all(names or CRATES, every, "--scalar-only" in argv)
     elif argv[0] == "audit":
-        audit_all(names or CRATES, every)
+        (strict_all if "--strict-smt" in argv else audit_all)(names or CRATES, every)
+    elif argv[0] == "names":
+        names_all(names or CRATES)
     elif argv[0] == "runtime":
         runtime("--again" in argv, calls)
     else:

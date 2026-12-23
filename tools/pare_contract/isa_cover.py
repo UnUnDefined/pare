@@ -8,6 +8,7 @@ definition in isa.py for every input. Works the same in loops and in functions w
 Only pieces of at least MIN_OPS operations count, or with a load from a constant table: below that LLVM's
 own instruction selection does the work. `isa.NATIVE` marks instructions LLVM also finds in larger patterns.
 """
+import functools
 import random
 
 from . import isa, laws
@@ -16,8 +17,22 @@ from .hacks import Candidate, RegionHack
 from .verify import mask
 
 MIN_OPS = 4
+MAX_OPS = 150  # of 3,008 pieces ever proved 4 were larger, and there are thousands of ways to cut a large region
 FREE = ("zext", "sext", "trunc", "freeze")
 CUTS = 8  # alternatives kept per node
+
+
+@functools.lru_cache(None)
+def inputs(widths):
+    """What a piece with leaves of these widths is run on."""
+    if len(widths) == 1 and widths[0] <= 8:
+        return [(v,) for v in range(1 << widths[0])]
+    rng = random.Random(4)
+    out = [tuple(interesting(rng, w, j) for w in widths) for j in range(10)] + [tuple(interesting(rng, w, 10) for w in widths) for _ in range(30)]
+    for _ in range(8):  # equal and nearly equal inputs decide between look-alikes
+        v = rng.getrandbits(64) >> rng.choice((0, 32, 56))
+        out.append(tuple(v + rng.choice((0, 0, 1, -1)) & mask(w) for w in widths))
+    return out
 
 
 class Piece:
@@ -30,14 +45,7 @@ class Piece:
         order = [("node", i) for i in leaves]
         self.ok = all(kind == "node" for kind, _, _ in self.program.atoms)
         self.place = [order.index((kind, x)) for kind, x, _ in self.program.atoms] if self.ok else []
-        rng = random.Random(4)
-        self.tried = [tuple(interesting(rng, w, j) for w in self.widths) for j in range(10)]
-        self.tried += [tuple(interesting(rng, w, 10) for w in self.widths) for _ in range(30)]
-        for _ in range(8):  # equal and nearly equal inputs decide between look-alikes
-            v = rng.getrandbits(64) >> rng.choice((0, 32, 56))
-            self.tried.append(tuple(v + rng.choice((0, 0, 1, -1)) & mask(w) for w in self.widths))
-        if len(self.widths) == 1 and self.widths[0] <= 8:
-            self.tried = [(v,) for v in range(1 << self.widths[0])]
+        self.tried = inputs(tuple(self.widths))
         self.got = self.run(self.tried)
 
     def run(self, rows):
@@ -352,6 +360,43 @@ def cuts(contract, limit=3, tables=True):
     return out
 
 
+_known = {}  # shape of a piece -> what its answers look like
+
+
+def shape(contract, root, leaves):
+    """The piece written down, a line per node, operands as numbers of earlier lines or -1, -2, ... for the leaves. The
+    same text means the same function of the leaves, with the same constants in it."""
+    nodes, number, stack = contract["body"]["nodes"], {n: -1 - j for j, n in enumerate(leaves)}, [root]
+    out = [str([nodes[i]["w"] for i in leaves])]
+    while stack:
+        i = stack[-1]
+        if i in number:
+            stack.pop()
+            continue
+        below = laws.below(contract, i)
+        todo = [a for a in below if a not in number]
+        if todo:
+            stack += todo
+            continue
+        n, e = nodes[i], laws.constant_table(contract, i)
+        number[i] = len(out)
+        out.append(f"{n['op']} {n['w']} {n.get('v')} {n.get('f')} {[number[a] for a in below]}" + (f" {e['bytes']} {contract['globals'][e['global']]['bytes']}" if e else ""))
+        stack.pop()
+    return "\n".join(out)
+
+
+def looks_like(contract, root, leaves, finders):
+    """(instruction, parameters) that fit every sample. Loops are unrolled and helpers inlined many times over, so most
+    pieces have been seen before."""
+    key = shape(contract, root, leaves)
+    if key not in _known:
+        if len(_known) > 100000:
+            _known.clear()
+        p = Piece(contract, root, leaves)
+        _known[key] = [x for find in finders for x in find(p)] if p.ok else None
+    return _known[key]
+
+
 class ISACover(RegionHack):
     """Pieces of a region that are one instruction."""
     name = "isa_cover"
@@ -403,19 +448,15 @@ class ISACover(RegionHack):
     def _try(self, c, root, leaves, finders, done):
         nodes = c["body"]["nodes"]
         inside = laws.cone(c, root, set(leaves))
-        if not inside or not any(nodes[i]["op"] == "load" for i in inside) and sum(nodes[i]["op"] not in FREE for i in inside) < MIN_OPS or any(nodes[i]["w"] > 128 for i in (*leaves, *inside)):
+        if not inside or len(inside) > MAX_OPS or not any(nodes[i]["op"] == "load" for i in inside) and sum(nodes[i]["op"] not in FREE for i in inside) < MIN_OPS or any(nodes[i]["w"] > 128 for i in (*leaves, *inside)):
             return None
         orders = [leaves] if len(leaves) != 2 else [leaves, leaves[::-1]]
         if len(leaves) == 3:
             orders = [sorted(leaves, key=lambda i: (nodes[i]["w"] == 1, i)), sorted(leaves, key=lambda i: (nodes[i]["w"] == 1, -i))]
         for order in orders:
-            p = Piece(c, root, order)
-            if not p.ok:
-                return None
-            for find in finders:
-                for op, params in find(p):
-                    claim = laws.Cover(root, tuple(order), op, params)
-                    if laws.check(c, claim, sure=False).ok:
-                        done |= inside
-                        return Candidate(self.name, claim)
+            for op, params in looks_like(c, root, order, finders) or ():
+                claim = laws.Cover(root, tuple(order), op, params)
+                if laws.check(c, claim, sure=False).ok:
+                    done |= inside
+                    return Candidate(self.name, claim)
         return None

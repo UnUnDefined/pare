@@ -10,10 +10,12 @@ samples; it can be missed because its constants were not found. See `LoopAlgebra
 """
 import random
 
-from . import fingerprint, laws
+from . import bits, fingerprint, laws
 from .hacks import Candidate, RegionHack
-from .verify import Unsupported, _closure, evaluate, mask, signed
+from .terms import evaluate_all, mask, signed
+from .verify import Unsupported, _closure, trial
 
+GUESSES = 4  # laws for one loop that the gate may turn down
 OPS = {
     "add": lambda a, b, w: a + b & mask(w), "or": lambda a, b, w: a | b, "and": lambda a, b, w: a & b, "xor": lambda a, b, w: a ^ b,
     "umin": lambda a, b, w: min(a, b), "umax": lambda a, b, w: max(a, b), "mul": lambda a, b, w: a * b & mask(w),
@@ -40,7 +42,7 @@ class Samples:
             self.program = fingerprint.Program(contract, roots, given=tests)
             self.rows, self.met = [], False
         else:
-            turn = fingerprint.Turn(contract, [*roots, body["backedge"]], rows)
+            turn = fingerprint.Turn(contract, [*roots, body["backedge"]], rows, tried=trial(contract))
             self.program = turn.program
             self.rows = [r for r, out in zip(turn.rows, turn.outputs(turn.rows)) if out[-2]]
             self.met = bool(self.rows)
@@ -281,7 +283,7 @@ class Finder:
         for total, _ in totals:
             nodes(total)
         roots = [e["guard"], e["value"], *sorted(used)]
-        turn = fingerprint.Turn(self.c, roots, 40)
+        turn = fingerprint.Turn(self.c, roots, 40, tried=trial(self.c))
         rows, where = list(turn.rows), turn.program.index.get(("phi", i))
         if where is not None:
             rows += [(*r[:where], v, *r[where + 1:]) for r in rows for v in (0, 1)]
@@ -542,19 +544,28 @@ class Finder:
     def claims(self):
         """Law claims for the whole loop, checked against samples only."""
         graph = {i: self.s.needs(i) for i in self.s.carried}
-        states = []
-        for part in components(graph):
-            options = self.single(part[0], part[0] in graph[part[0]]) if len(part) == 1 else self.together(part)
-            for p in options:
-                bounds = self._bounds(p)
-                law = laws.Law(tuple([*states, p]), (), tuple(sorted({**self.bounds, **bounds}.items())))
-                if Partial(self.c, law).holds_up():
-                    states.append(p)
-                    self.bounds.update(bounds)
-                    break
-            else:
+        states, tried, done = [], Partial(self.c, laws.Law()), set()
+        for p in bits.find(tried, tried.on, sorted(graph)):
+            if not done & set(p["states"]) and tried.takes(p, {}):
+                states.append(p)
+                done |= set(p["states"])
+        left = [part for part in components(graph) if not set(part) <= done]
+        while left:  # what cannot be said yet may need a law for another carried value first
+            later = [part for part in left if not self._law_for(part, graph, tried, states)]
+            if len(later) == len(left):
                 return None
+            left = later
         return laws.Law(tuple(states), (), tuple(sorted(self.bounds.items())))
+
+    def _law_for(self, part, graph, tried, states):
+        """Add a law for these carried values to `states`, if there is one."""
+        for p in self.single(part[0], part[0] in graph[part[0]]) if len(part) == 1 else self.together(part):
+            bounds = self._bounds(p)
+            if tried.takes(p, bounds):
+                states.append(p)
+                self.bounds.update(bounds)
+                return True
+        return False
 
     def _bounds(self, p):
         """A carry that only ever is 0 or 1 in a wider word."""
@@ -572,26 +583,29 @@ class Partial(laws.Turn):
     def __init__(self, contract, claim):
         super().__init__(contract, claim, sure=False)
 
-    def holds_up(self):
+    def say(self, name, t, extra=()):  # nobody reads it yet
+        return self.visible(self.given(t, extra), extra)
+
+    def takes(self, p, bounds):
+        """One more law, on top of those it took before. If a sample contradicts it, nothing has changed."""
+        before = self.hyps, set(self.done), list(self.laws), dict(self.closed)
+        ids = tuple(p["states"])
         try:
-            for i, most in self.claim.bounds:
-                self.hyps = self.hyps + [self.b.ule(self.states[i], self.b.const(self.states[i].w, most))]
-            for p in self.claim.states:
-                ids = tuple(p["states"])
-                getattr(self, p["law"])(p, *ids)
-                self.done |= set(ids)
-                self.laws.append({"law": p["law"], "kind": "", "states": list(ids)})
+            self.hyps = self.hyps + [self.b.ule(self.states[i], self.b.const(self.states[i].w, most)) for i, most in bounds.items()]
+            getattr(self, p["law"])(p, *ids)
         except (laws.Refused, Unsupported, KeyError, ValueError, TypeError):
+            self.hyps, self.done, self.laws, self.closed = before
             return False
+        self.done |= set(ids)
+        self.laws.append({"law": p["law"], "kind": "", "states": list(ids)})
         return True
 
 
-class Phrasing(laws.Turn):
-    """Runs the checker on samples and looks for shorter formulas wherever a description is long."""
+class Phrases:
+    """For a checker that runs on samples: looks for shorter formulas wherever a description is long."""
 
-    def __init__(self, contract, claim):
-        super().__init__(contract, claim, sure=False)
-        self.found, self.name = {}, None
+    def look(self, all_or_nothing=False):
+        self.found, self.name, self.strict = {}, None, all_or_nothing
         self.node_of = {}
         for n in range(len(self.nodes)):
             if n in self.step.memo or n in self.region.base:
@@ -599,7 +613,9 @@ class Phrasing(laws.Turn):
 
     def say(self, name, t, extra=()):
         self.name = name
-        return super().say(name, t, extra)
+        out = super().say(name, t, extra)
+        laws.need(not self.strict or name.startswith("v") and name[1:].isdigit() or self.outputs[name]["cost"] <= laws.LIMIT and len(self.shapes) <= laws.TOTAL, "not a short description")
+        return out
 
     def shorter(self, t, form, extra=()):
         u, size = super().shorter(t, form, extra)
@@ -615,7 +631,56 @@ class Phrasing(laws.Turn):
                 u, size = v, self.size([v])
                 if len(size) <= laws.LIMIT:
                     break
+        if len(size) > laws.LIMIT:
+            u, size = self._in_part(u, size, extra)
+        if len(size) > laws.LIMIT:  # a formula that does not make it short is one more thing to prove, for nothing
+            self.found.pop(self.name, None)
         return u, size
+
+    def _in_part(self, t, size, extra):
+        """t with one number inside it said in another way: the index of a table can be a sum, and the address is not."""
+        if len(size) > 4 * laws.LIMIT:  # one number less will not make that short
+            return t, size
+        for x in sorted(_closure([t]), key=lambda x: -x.id):
+            if x.op != "ext" or x is t or x.args[0].op == "sym" or len(self.size([x])) < 3:
+                continue
+            for formula in self.suggestions(x):
+                v = self.formula(formula)
+                u = self.b.rebuild(t, {x.id: v}, {})
+                if v.w == x.w and len(self.size([u])) < len(size) and self.holds(self.b.eq(x, v), extra):
+                    whole = self.spell(t, {x.id: formula})
+                    if whole is None or self.formula(whole) is not u:
+                        return t, size
+                    self.found[self.name] = whole
+                    return u, self.size([u])
+        return t, size
+
+    def spell(self, t, known):
+        """A formula for a term, or None if some part of it has no place in the contract."""
+        if t.id in known:
+            return known[t.id]
+        a, w = t.args, t.w
+        if t.op == "const":
+            return ["const", w, t.val]
+        if t.op == "sym":
+            return self._name(t)
+        inner = [self.spell(x, known) for x in a]
+        if None in inner:
+            return None
+        if t.op == "lin":
+            out = ["const", w, t.val[0]]
+            for x, k in zip(inner, t.val[1]):
+                out = ["add", w, out, ["mul", w, x, ["const", w, k]]]
+            return out
+        if t.op in ("and", "or", "ult", "slt", "mul"):
+            return [t.op, w, *inner]
+        if t.op == "xor":
+            out = ["const", w, t.val]
+            for x in inner:
+                out = ["xor", w, out, x]
+            return out
+        return ["bits", w, t.val, inner[0]] if t.op == "ext" else ["zext", w, inner[0]] if t.op == "zext" else ["concat", w, *inner] if t.op == "concat" else \
+            ["select", w, *inner] if t.op == "ite" else ["eq", 1, inner[0], ["const", a[0].w, 0]] if t.op == "eq0" else None
 
     def _name(self, piece):
         """A formula for a symbol, or for some bits of it."""
@@ -623,7 +688,9 @@ class Phrasing(laws.Turn):
             whole = self._name(piece.args[0])
             return whole and ["bits", piece.w, piece.val, whole]
         n = self.node_of.get(piece.id)
-        return ["node", n] if n is not None else None
+        if n is None:
+            return next((["next", i] for i, x in self.next.items() if x is piece), None)
+        return ["node", n]
 
     def suggestions(self, t):
         pieces = self._pieces(t)
@@ -633,23 +700,16 @@ class Phrasing(laws.Turn):
         plan = sorted(_closure([t]), key=lambda x: x.id)
         index = {p.id: k for k, p in enumerate(pieces)}
 
-        def run(values):
+        def run(rows):
+            """What t comes to on each row of values for the pieces."""
             got = {}
             for x in plan:
-                if x.id in index:
-                    got[x.id] = values[index[x.id]]
-                elif x.op == "const":
-                    got[x.id] = x.val
-                elif x.op == "sym":
-                    got[x.id] = 0
-                elif x.op == "select":
-                    got[x.id] = 0
-                else:
-                    got[x.id] = evaluate(x.op, x.w, x.val, x.args, [got[a.id] for a in x.args])
+                got[x.id] = [r[index[x.id]] for r in rows] if x.id in index else [x.val if x.op == "const" else 0] * len(rows) if x.op in ("const", "sym", "select") else \
+                    evaluate_all(x.op, x.w, x.val, x.args, [got[a.id] for a in x.args])
             return got[t.id]
         rng, widths = random.Random(1), [p.w for p in pieces]
         some = [[fingerprint.interesting(rng, w, 10) for w in widths] for _ in range(10)]
-        want = [run(v) for v in some]
+        want = run(some)
         if t.w == 1 and len(pieces) == 1 and widths[0] > 10:
             yield from self._ranges(plan, run, names[0], widths[0])
         yield from self._pairs(t.w, names, widths, some, want)
@@ -665,7 +725,8 @@ class Phrasing(laws.Turn):
         if len(base) > 60:
             return
         points = {0, mask(w)} | {c + d & mask(w) for a in base for b in base | {0} for c in (a + b,) for d in (-1, 0, 1)}
-        values = [(p, run([p])) for p in sorted(points)]
+        points = sorted(points)
+        values = list(zip(points, run([[p] for p in points])))
         out = []
         for (p, v), (_, u) in zip(values, [(None, 0), *values]):
             if v and not u:
@@ -719,15 +780,14 @@ class Phrasing(laws.Turn):
 
     def _weighted(self, w, names, widths, run, some, want):
         """A sum of the inputs, or of their bytes, with constant weights."""
-        if w < 8:
+        if w < 2:
             return
         for cut in (0, 8):
             fields = [(k, lo, min(cut or n, n - lo)) for k, n in enumerate(widths) for lo in range(0, n, cut or n)]
             if len(fields) > 64:
                 return
-            zero = [0] * len(widths)
-            rest = run(zero)
-            weights = [run([1 << lo if j == k else 0 for j in range(len(widths))]) - rest & mask(w) for k, lo, _ in fields]
+            rest, *ones = run([[0] * len(widths), *([1 << lo if j == k else 0 for j in range(len(widths))] for k, lo, _ in fields)])
+            weights = [x - rest & mask(w) for x in ones]
             if all(sum(c * (v[k] >> lo & mask(n)) for c, (k, lo, n) in zip(weights, fields)) + rest & mask(w) == r for v, r in zip(some, want)):
                 out = ["const", w, rest]
                 for c, (k, lo, n) in zip(weights, fields):
@@ -747,13 +807,14 @@ class Phrasing(laws.Turn):
             values = [0] * len(widths)
             for (k, lo), v in zip(fields, bytes_):
                 values[k] |= v << lo
-            return run(values)
-        flat = [fill([v] * len(fields)) for v in range(256)]
+            return values
+        flat = run([fill([v] * len(fields)) for v in range(256)])
         for truth in (0, 1):
             quiet = next((v for v in range(256) if flat[v] == truth), None)
             if quiet is None:
                 continue
-            tables = [[fill([v if j == f else quiet for j in range(len(fields))]) ^ truth for v in range(256)] for f in range(len(fields))]
+            each = run([fill([v if j == f else quiet for j in range(len(fields))]) for f in range(len(fields)) for v in range(256)])
+            tables = [[x ^ truth for x in each[256 * f:256 * f + 256]] for f in range(len(fields))]
             out = None
             for (k, lo), table in zip(fields, tables):
                 one = ["table", 1, table, names[k] if widths[k] == 8 else ["bits", 8, lo, names[k]]]
@@ -765,9 +826,8 @@ class Phrasing(laws.Turn):
         total = sum(widths)
         if total > 512 or w < 2:
             return
-        rest, columns = run([0] * len(widths)), []
-        for k, n in enumerate(widths):
-            columns.append([run([1 << b if j == k else 0 for j in range(len(widths))]) ^ rest for b in range(n)])
+        rest, *ones = run([[0] * len(widths), *([1 << b if j == k else 0 for j in range(len(widths))] for k, n in enumerate(widths) for b in range(n))])
+        columns = [[ones.pop(0) ^ rest for _ in range(n)] for n in widths]
         for v, r in zip(some, want):
             for x, cols in zip(v, columns):
                 for b, c in enumerate(cols):
@@ -781,11 +841,47 @@ class Phrasing(laws.Turn):
         yield out
 
 
+class Phrasing(Phrases, laws.Turn):
+    def __init__(self, contract, claim, all_or_nothing=False, brief=False, parts=()):
+        super().__init__(contract, claim, sure=False, brief=brief, parts=parts)
+        self.look(all_or_nothing)
+
+
+def guesses(contract, parts=()):
+    """At most two laws: from inputs that can happen, and from comparisons that may come out either way."""
+    seen = None
+    for free in (False, True):
+        try:
+            with laws.deep():
+                law = Finder(contract, free).claims()
+                if law is None or law == seen:
+                    continue
+                seen = law
+                phrasing = Phrasing(contract, law, parts=parts)
+                summary = phrasing.check()
+        except (laws.Refused, Unsupported, KeyError, ValueError, RecursionError):
+            continue
+        yield laws.Law(law.states, tuple(sorted(phrasing.found.items())), law.bounds), summary["tier"]
+        if not law.states:
+            return
+
+
+def explain(contract, parts=()):
+    """A law that says all about a region whose inner regions are explained, as far as samples can tell."""
+    if contract["kind"] == "loop":
+        return next((law for law, tier in guesses(contract, parts) if tier == "identified"), None)
+    try:
+        with laws.deep():
+            phrasing = Phrasing(contract, laws.Law(), all_or_nothing=True, parts=parts)  # with no carried values, "the shape" would say nothing at all
+            return laws.Law((), tuple(sorted(phrasing.found.items()))) if phrasing.check()["tier"] == "identified" else None
+    except (laws.Refused, Unsupported, KeyError, ValueError):
+        return None
+
+
 class LoopAlgebra(RegionHack):
     """Laws for every carried value, stored value and exit of a loop."""
     name = "algebra"
-
-    one = True
+    one = whole = True
 
     def accepts(self, region):
         return region.is_loop and region.usable and len(region.contract["body"]["nodes"]) <= 6000
@@ -794,19 +890,10 @@ class LoopAlgebra(RegionHack):
         return next(self.propose_all(region), None)
 
     def propose_all(self, region):
-        """At most two guesses: from inputs that can happen, and from comparisons that may come out either way."""
-        c, seen = region.contract, None
-        for free in (False, True):
-            try:
-                with laws.deep():
-                    law = Finder(c, free).claims()
-                    if law is None or law == seen:
-                        continue
-                    seen = law
-                    phrasing = Phrasing(c, law)
-                    phrasing.check()
-            except (laws.Refused, Unsupported, KeyError, ValueError, RecursionError):
-                continue
-            yield Candidate(self.name, laws.Law(law.states, tuple(sorted(phrasing.found.items())), law.bounds))
-            if not law.states:
+        said = []
+        while True:  # the gate leaves inputs that refute a law among the samples, so then there may be a better guess
+            law = next((law for law, _ in guesses(region.contract) if law not in said), None)
+            if law is None or len(said) == GUESSES:
                 return
+            said.append(law)
+            yield Candidate(self.name, law)

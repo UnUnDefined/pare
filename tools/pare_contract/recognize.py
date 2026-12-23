@@ -28,7 +28,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pare_contract import schema, verify  # noqa: E402
-from pare_contract.verify import Builder, Loop, Memory, Stats  # noqa: E402
+from pare_contract.verify import Loop, Memory, Stats  # noqa: E402
 
 
 @dataclass
@@ -66,7 +66,7 @@ class View:
         self.c, self.stats = c, Stats()
         self.sure = False  # False: a claim passes if no sample input contradicts it. True: it is proved.
         self.plans = {}
-        b = self.b = Builder()
+        b = self.b = verify.builder()
         self.loop = Loop(c, b)
         self.symbols = []
         k = b.sym("K", 64)

@@ -24,13 +24,15 @@ about the region as a whole, `SameAs` and `Named`, are refused.
 acyclic_hacks.py included, and returns everything that got through the gate.
 """
 import abc
+import dataclasses
+import json
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pare_contract import laws, recognize, region as regions, schema, verify  # noqa: E402
+from pare_contract import cases, laws, proof_cache, recognize, region as regions, schema, verify  # noqa: E402
 
 
 FAST_PATH = "stays on fast path (no fallback call)"
@@ -47,6 +49,9 @@ class Named:
     """The loop belongs to this family of recognize.py, with exactly these parameters."""
     family: str
     detail: dict
+
+
+WHOLE = (Named, laws.Law, cases.PiecewiseLaw, cases.CompositionalLaw)  # claims about everything a region does
 
 
 @dataclass(frozen=True)
@@ -69,8 +74,38 @@ class ProofResult:
     summary: dict = field(default_factory=dict)  # what was proved, in the checker's own words (laws.py)
 
 
+def in_words(claim):
+    """A claim as plain JSON values that say exactly what it is, claims inside it included."""
+    if dataclasses.is_dataclass(claim):
+        return {"claim": type(claim).__name__, **{f.name: in_words(getattr(claim, f.name)) for f in dataclasses.fields(claim)}}
+    return [in_words(x) for x in claim] if isinstance(claim, (list, tuple)) else claim
+
+
+CLAIMS = {c.__name__: c for c in (SameAs, Named, laws.Law, laws.Cover, laws.DeadGuard, cases.PiecewiseLaw, cases.CompositionalLaw)}
+
+
+def from_words(x):
+    """The claim that `in_words` was given. Only as good as its words: the gate has to judge it like any other."""
+    if isinstance(x, dict) and "claim" in x:
+        return CLAIMS[x["claim"]](**{k: from_words(v) for k, v in x.items() if k != "claim"})
+    return tuple(from_words(y) for y in x) if isinstance(x, list) else x
+
+
 def gate(region, candidate):
-    """The only way to a ProofResult with proved=True."""
+    """The only way to a ProofResult with proved=True. With a proof cache, a claim that went through before, word for word
+    and about the same contracts, is not proved again. The JSON of the region is checked every time."""
+    try:
+        schema.validate(region.contract)
+        words = in_words(candidate.claim)
+        question = ("gate", region.deep(), json.dumps(words, sort_keys=True), verify.TIMEOUT_MS, verify.STRICT_SMT)
+    except (schema.SchemaError, KeyError, TypeError, IndexError, ValueError, AttributeError):
+        return _judge(region, candidate)  # which says what is wrong with it
+    write = lambda p: [p.proved, p.reason, p.requires, p.queries, p.rewritten, p.summary]  # noqa: E731
+    read = lambda x: ProofResult(x[0], x[1], region.id, region.digest, candidate, tuple(x[2]), *x[3:])  # noqa: E731
+    return proof_cache.answer(lambda: _judge(region, candidate), *question, write=write, read=read)
+
+
+def _judge(region, candidate):
     c, stats = region.contract, []
 
     def result(proved, reason, requires=(), summary=None):
@@ -111,16 +146,30 @@ def gate(region, candidate):
             return result(False, "the loop is not proved to be that" + (f", it is {m.family} {m.detail}" if m else ""))
         stats.append(verify.Stats(queries=m.queries, rewritten=m.rewritten))
         return result(True, "proved", m.requires)
+    known, requires = [], []
+    for i, inner in claim.parts if type(claim) is cases.CompositionalLaw else ():
+        child = dict(zip((j for j, e in enumerate(c["effects"]) if e["kind"] in schema.CALLS), region.children)).get(i)
+        if child is None:
+            return result(False, f"effect {i} runs no region with a contract")
+        p = gate(child.settled(), Candidate(candidate.hack, inner))
+        what = p.summary.get("property") or getattr(inner, "family", None)
+        if not p.proved or p.summary.get("tier") == "shape" or type(inner) not in WHOLE:
+            return result(False, f"effect {i}: {'not known in full' if p.proved else p.reason}")
+        stats.append(verify.Stats(queries=p.queries, rewritten=p.rewritten))
+        known.append({"effect": i, "region": child.id, "digest": p.digest, "says": type(inner).__name__, "tier": p.summary.get("tier", "identified"), "property": what})
+        requires += [f"{child.id}: {x}" for x in p.requires]
     if type(claim) in laws.CHECKS:
         p = laws.check(c, claim)
         stats.append(p.stats)
-        return result(p.ok, p.reason, p.requires, p.summary)
+        return result(p.ok, p.reason, (*p.requires, *requires), {**p.summary, "composed_of": known} if known else p.summary)
     return result(False, "unknown kind of claim")
 
 
 class RegionHack(abc.ABC):
     name = ""
     one = False  # True: the first proof says it all, later candidates are only a second try
+    whole = False  # True: what it says is about everything the region does
+    last = False  # True: only asked if nobody before it could say everything
 
     def __init_subclass__(cls, **options):
         super().__init_subclass__(**options)
@@ -158,6 +207,8 @@ def prove(region, hacks=None):
 def ask(h, region, proofs, refused):
     """Everything one plug-in has to say about a region, through the gate and into the two lists. An error inside
     the plug-in ends its turn and is returned as text: it costs what it would have found, nothing else."""
+    if h.last and any(type(p.candidate.claim) in WHOLE and p.summary.get("tier") != "shape" for p in proofs):
+        return None
     try:
         for candidate in h.propose_all(region) if h.accepts(region) else ():
             result = gate(region, candidate)
@@ -287,6 +338,7 @@ class SmallTable(RegionHack):
 class Families(RegionHack):
     """The loop families of recognize.py: CRC, limb arithmetic, byte scan, count and map, copy."""
     name = "loop_family"
+    whole = True
 
     def accepts(self, region):
         return region.is_loop and region.complete and recognize.plausible(region.contract)
@@ -302,8 +354,8 @@ HACKS = (SmallTable(), Families())
 
 def everything():
     """The plug-ins above and the general ones, which import this file."""
-    from pare_contract import acyclic_hacks, algebra, isa_cover
-    return (*HACKS, algebra.LoopAlgebra(), acyclic_hacks.StraightLine(), acyclic_hacks.BranchlessCodec(), isa_cover.ISACover(),
+    from pare_contract import acyclic_hacks, algebra, branches, isa_cover
+    return (*HACKS, algebra.LoopAlgebra(), acyclic_hacks.StraightLine(), branches.Branches(), branches.Composed(), acyclic_hacks.BranchlessCodec(), isa_cover.ISACover(),
             acyclic_hacks.DeadGuardElim())
 
 

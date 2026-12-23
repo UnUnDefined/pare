@@ -18,7 +18,7 @@ one single input reaches is never reported.
 from . import algebra, fingerprint, laws, schema
 from .hacks import Candidate, RegionHack, SameAs
 from .isa_cover import FREE, ISACover, cuts
-from .verify import Unsupported, mask
+from .verify import Unsupported, mask, trial
 
 
 def operations(nodes, live):
@@ -174,22 +174,17 @@ def rewrite(contract, changes):
 class StraightLine(RegionHack):
     """Functions without loops all of whose outputs are short formulas."""
     name = "straight_line"
+    whole = True
 
     def accepts(self, region):
         c = region.contract
         return not region.is_loop and len(c["body"]["nodes"]) <= 3000
 
     def propose(self, region):
-        law = laws.Law()
-        try:
-            with laws.deep():
-                phrasing = algebra.Phrasing(region.contract, law)
-                summary = phrasing.check()
-        except (laws.Refused, Unsupported, KeyError, ValueError):
-            return None
-        if summary["tier"] != "identified":  # with no carried values, "the shape" would say nothing at all
-            return None
-        return Candidate(self.name, laws.Law((), tuple(sorted(phrasing.found.items()))))
+        law = algebra.explain(region.contract)
+        if law and laws.check(region.contract, law).summary.get("tier") != "identified":
+            law = algebra.explain(region.contract) or law  # what spoke against it is among the samples now
+        return law and Candidate(self.name, law)
 
 
 class BranchlessCodec(RegionHack):
@@ -249,6 +244,9 @@ class BranchlessCodec(RegionHack):
 
 # -- guards that never matter --------------------------------------------------------------------
 
+ENOUGH = 32  # inputs
+
+
 class DeadGuardElim(RegionHack):
     """Exits never taken, accesses never made, and conditions that always come out the same."""
     name = "dead_guard"
@@ -271,10 +269,13 @@ class DeadGuardElim(RegionHack):
         if not wanted:
             return
         try:
-            turn = fingerprint.Turn(c, [n for _, _, n in wanted], 200)
+            roots = [n for _, _, n in wanted]
+            turn = fingerprint.Turn(c, roots, 200, tried=trial(c))
+            if len(turn.rows) < ENOUGH:  # the inputs that were tried on the whole contract teach little here
+                turn = fingerprint.Turn(c, roots, 200)
         except (ValueError, KeyError, Unsupported):
             return
-        if len(turn.rows) < 8:
+        if len(turn.rows) < 4:
             return  # nothing was learned about this region
         outs, tried, settled = turn.outputs(turn.rows), dict(self.LIMIT), set()
         for j, (what, i, n) in enumerate(wanted):
@@ -285,8 +286,8 @@ class DeadGuardElim(RegionHack):
             if what != "node" and value:
                 continue  # an access or exit that always happens is how most of them are
             claim = laws.DeadGuard(what, i, value)
-            tried[what] -= 1
             if laws.check(c, claim, sure=False).ok:
+                tried[what] -= 1
                 settled.add(n)
                 yield Candidate(self.name, claim)
 

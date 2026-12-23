@@ -37,11 +37,17 @@ import time
 from dataclasses import dataclass, field
 
 from . import isa, schema
-from .verify import Builder, Region, Stats, Unknowns, _closure, _literals, falsified, induct, mask, prove, run_terms, satisfiable, signed
+from .terms import evaluate_all, more_than
+from .verify import Region, Stats, Unknowns, _closure, _literals, builder, falsified, induct, mask, prove, run_terms, satisfiable, signed
 
 LIMIT = 4
 TOTAL = 16
 STATES = 32  # of a finite state machine
+GUESS_MS = 250  # for one way to say something shorter
+DEAD_MS = 3000  # for a condition that never went the other way on any sample
+FORM_MS = 4000  # for a formula that a claim gives, which no sample contradicts
+MOST_PARTS = 12  # of a condition, for each to be compared with the others
+BUFFER_STEPS = 6  # takes and refills of a bit buffer in one turn
 SECONDS = 20  # for one claim. Not proved by then counts as not proved.
 FIXED = ("arg", "livein", "opaque", "oload", "global:", "undef")  # names of values that do not change during the loop
 FRESH = ("unknown", "same:", "less:", "nonzero:", "found:", "at:", "call_exit", "call_out", "table")  # new in every turn
@@ -130,8 +136,16 @@ class Model:
     """A region with every load unknown, and formulas over it."""
 
     def __init__(self, contract, sure=True):
-        self.c, self.sure, self.stats, self.start = contract, sure, Stats(), time.monotonic()
-        b = self.b = Builder()
+        b = self.b = builder()
+        key = type(self)._build, json.dumps(contract, sort_keys=True)
+        if key not in b.models:  # it is the same for every claim about these words
+            self._build(contract)
+            b.models[key] = dict(self.__dict__)
+        self.__dict__.update(b.models[key])
+        self.sure, self.stats, self.start = sure, Stats(), time.monotonic()
+
+    def _build(self, contract):
+        b, self.c = self.b, contract
         self.region = Region(contract, b)
         self.is_loop = contract["kind"] == "loop"
         self.k = b.sym("K", 64)
@@ -146,15 +160,27 @@ class Model:
     def value(self, n):
         return self.region.value(n, self.step.memo, self.region.frame)
 
-    def holds(self, goal, extra=()):
-        """Proved for every input. A model that is not `sure` only looks for a sample that says otherwise."""
+    def holds(self, goal, extra=(), guess=None):
+        """Proved for every input. A model that is not `sure` only looks for a sample that says otherwise. A `guess` that
+        takes more milliseconds than that is given up."""
         need(time.monotonic() - self.start < SECONDS, "takes too long to prove")
         hyps = self.hyps + [h for h in extra if h.op != "const" or not h.val]
-        return prove(self.b, hyps, goal, self.stats) if self.sure else not falsified(self.b, hyps, goal)
+        return prove(self.b, hyps, goal, self.stats, guess=guess) if self.sure else not falsified(self.b, hyps, goal)
+
+    def always(self, goal):
+        """Proved without looking at what the contract says. Two ways to write a number mostly need nothing else."""
+        return self.sure and prove(self.b, [], goal, self.stats, guess=FORM_MS)
 
     def put(self, t, values):
         """t with symbols replaced by numbers."""
         return self.b.rebuild(t, {s.id: self.b.const(s.w, v) for s, v in values.items()}, {})
+
+    def bit(self, t, here):
+        """A condition, or the number it always is where these facts hold."""
+        for v in (0, 1) if t.op != "const" else ():
+            if self.holds(t if v else self.b.inv(t), here, GUESS_MS):
+                return self.b.const(1, v)
+        return t
 
     def given(self, t, facts):
         """t, simplified by conditions that hold wherever it is used."""
@@ -169,6 +195,9 @@ class Model:
             return self.value(x[1])
         if op == "turn":
             return self.k
+        if op == "next":  # what a carried value becomes, in a turn that is followed by another
+            need(x[1] in self.next, "formula: no such carried value")
+            return self.next[x[1]]
         w = x[1]
         need(type(w) is int and 0 < w <= 256, "formula: width")
         if op == "const":
@@ -201,6 +230,17 @@ class Model:
 
 NAMES = {"eq": "==", "ult": "<", "slt": "<s", "mul": "*", "and": "&", "or": "|", "xor": "^", "shl": "<<", "lshr": ">>", "ashr": ">>s", "udiv": "/", "urem": "%",
          "sdiv": "/s", "srem": "%s", "concat": "::"}
+
+
+def number(v):
+    return str(v) if abs(v) < 4096 else hex(v)
+
+
+def cut(text, most=300):
+    """Not longer than that, and nobody takes what is left for all of it."""
+    return text if len(text) <= most else text[:most - 4] + " ..."
+
+
 WRITTEN_OUT = {"cttz", "ctlz", "ctpop", "umin", "umax", "smin", "smax", "abs", "bswap", "bitreverse", "fshl", "fshr", "crc32c"}
 WRITTEN_OUT |= {op for op in schema.OPS if op.endswith(("_ov", "_sat"))}  # one operator here, many terms in the checker
 
@@ -210,6 +250,14 @@ class Reader(Model):
 
     def __init__(self, contract, sure=True):
         super().__init__(contract, sure)
+        self.before = {}  # id of a term computed from fixed values -> name
+        self.closed = {}  # state ids -> the tuples of values they can have, once an fsm law is proved
+        self.said = {}  # id of a term that was described before -> its name
+        self.cut_names = {}  # long name -> how it is shown
+        self.tables = {}  # term id -> the same as a table lookup, or None
+
+    def _build(self, contract):
+        super()._build(contract)
         b = self.b
         self.whole = {}  # term id -> (operator, operands) for operators the checker writes out
         for i, n in enumerate(self.nodes):
@@ -232,7 +280,10 @@ class Reader(Model):
             for j, n in enumerate(out):
                 name = f"in{i}.{j}" if nested else f"x{i}"
                 if e["kind"].startswith("mem_"):
-                    self.results[self.value(n).id] = f"{e['kind']}{i}"
+                    t, zero = self.value(n), b.const(self.value(n).w, 0)
+                    self.results[t.id] = f"{e['kind']}{i}"
+                    if b.eq(t, zero).op != "const":  # the rewriter looks into the result, a reader need not
+                        self.whole[b.eq(t, zero).id] = "eq", (t, zero)
                 for t in _closure([self.value(n)]):
                     if t.op == "sym" and t.val.startswith(FRESH) and t.id not in self.origin:
                         self.origin[t.id], self.loads[t.id] = needs, (i, name)
@@ -242,8 +293,6 @@ class Reader(Model):
                 if n["op"] == "arg":
                     self.kinds[self.value(i).id] = "fresh"
         self.names = {self.k.id: "K", **{t.id: f"s{i}" for i, t in self.states.items()}, **{k: v[1] for k, v in self.loads.items()}}
-        self.before = {}  # id of a term computed from fixed values -> name
-        self.closed = {}  # state ids -> the tuples of values they can have, once an fsm law is proved
 
     def kind(self, t):
         """'state', 'turn', 'fresh' (new in every turn) or 'fixed' (the same in every turn)."""
@@ -267,7 +316,7 @@ class Reader(Model):
         """(operator, operands) as a reader sees them. No operator: a value only cut, widened or negated. What is
         computed from fixed values alone is a number to the reader, known before the loop starts."""
         op, a = t.op, t.args
-        if t.id in self.results or a and not self.b.symbols(t) & self.kinds.keys():
+        if t.id in self.results or t.id in self.said or a and not self.b.symbols(t) & self.kinds.keys():
             return None, ()
         if t.id in self.whole:
             return self.whole[t.id]
@@ -307,67 +356,143 @@ class Reader(Model):
         op = "cttz" if x is not None and bits == sorted(bits) else "ctlz"
         return (op, (x,)) if x is not None and x.w >= 8 and b.apply(op, t.w, [x]) is t else None
 
-    def size(self, ts):
+    def size(self, ts, seen=None):
         """The kinds of operations in the terms. Operations that differ only in constants, or in which load they
-        use, are of one kind: a sum of sixteen loaded bytes is one, and so is its unrolled twin."""
-        shapes, found = {}, set()
+        use, are of one kind: a sum of sixteen loaded bytes is one, and so is its unrolled twin. `seen` remembers
+        what was found out about terms, for the next call."""
+        seen, none = {} if seen is None else seen, frozenset()
 
-        def shape(t):
-            if t.id not in shapes:
+        def shape(t):  # its own kind, and all there are in it
+            if t.id not in seen:
                 op, a = self.operands(t)
                 if t.id in self.results:
-                    shapes[t.id] = "fresh"
+                    seen[t.id] = "fresh", none
+                elif t.id in self.said:
+                    seen[t.id] = self.said[t.id], none
                 elif t.op == "sym":
                     kind = self.kind(t)
-                    shapes[t.id] = self.names[t.id] if kind == "state" else kind
+                    seen[t.id] = self.names[t.id] if kind == "state" else kind, none
                 elif not a:
-                    shapes[t.id] = "fixed"
+                    seen[t.id] = "fixed", none
                 else:
-                    below = sorted({shape(x) for x in a})
-                    shapes[t.id] = below[0] if op is None else f"{op}({' '.join(below)})"
-                    if op is not None:
-                        found.add(shapes[t.id])
-            return shapes[t.id]
-        for t in ts:
-            if len(_closure([t])) > 3000:
-                return {f"huge{i}" for i in range(99)}
-            shape(t)
-        return found
+                    below = [shape(x) for x in a]
+                    inside = none.union(*(kinds for _, kinds in below))
+                    if op is None:
+                        seen[t.id] = min((name for name, _ in below), key=str), inside
+                    else:  # a number for each kind, given out in order: what it is made of has smaller ones
+                        kind = op, frozenset(name for name, _ in below)
+                        name = self.b.kinds.setdefault(kind, len(self.b.kinds))
+                        seen[t.id] = name, inside | {name}
+            return seen[t.id]
+        if any(self.b.large(t) for t in ts):
+            return set(range(-99, 0))
+        return set().union(*(shape(t)[1] for t in ts))
 
     def text(self, t, depth=0):
+        """The term as a formula. Two terms of the same width with the same text have the same value:
+          x[a:b]     bits a to b - 1 of x, as a number that is not negative
+          a + b      wraps at the width of what it is assigned to, and at 64 bits where only its value counts, unless [0:b] says otherwise
+          bswap32()  an operator whose result depends on the width of its operands"""
         op, a = self.operands(t)
-        if t.id in self.results:
-            return self.results[t.id]
+        if t.id in self.results or t.id in self.said:
+            return self.results.get(t.id) or self.said[t.id]
         if t.args and not a:
             if t.id not in self.before:
                 self.before[t.id] = f"n{len(self.before)}"
             return self.before[t.id]
         if t.op == "sym":
-            name = self.names.get(t.id, t.val.replace("global:", "&"))
-            return name if len(name) < 24 else name[:20] + "~"
+            return self.names.get(t.id) or self.shown(t.val.replace("global:", "&"))
         if t.op == "const":
-            v = signed(t.val, t.w) if t.w > 8 else t.val
-            return str(v) if abs(v) < 4096 else hex(t.val)
+            return number(signed(t.val, t.w) if t.w > 8 else t.val)
         if depth > 7:
             return "..."
-        inner = [self.text(x, depth + 1) for x in a[:5]]
-        if op is None:
-            return "!" + inner[0] if t.op == "xor" else f"{inner[0]}[{t.val}:{t.val + t.w}]" if t.op == "ext" and t.val else ("sext " if t.op == "sext" else "") + inner[0]
+        depth += 1
         more = f" and {len(a) - 5} more" if len(a) > 5 else ""
-        if op == "lin" or op == "eq" and t.args[0].op == "lin":
-            lin = t if op == "lin" else t.args[0]
-            ks = [signed(k, lin.w) if lin.w > 1 else k for k in lin.val[1]]
-            c = signed(lin.val[0], lin.w) if lin.w > 1 else lin.val[0]
-            out = " + ".join(x if k == 1 else f"{k if abs(k) < 1 << 20 else hex(k)}*{x}" for x, k in zip(inner, ks)) + (f" + {c if abs(c) < 1 << 20 else hex(c)}" if c else "") + more
-            return f"({out})" if op == "lin" else f"({out} == 0)"
+        if op is None:
+            if t.op == "xor":
+                return "!" + self.text(a[0], depth)
+            if t.op == "ext":
+                return f"{self.text(a[0], depth)}[{t.val}:{t.val + t.w}]"
+            return self.value_text(a[0], depth, "always") if t.op == "zext" else f"sext({self.value_text(a[0], depth, 'signed')})"
+        if op == "eq" and t.id not in self.whole and t.args[0].op == "lin":
+            x = t.args[0]
+            c, ks = signed(x.val[0], x.w) if x.w > 1 else x.val[0], [signed(k, x.w) if x.w > 1 else k for k in x.val[1]]
+            if len(ks) == 1 and ks[0] in (1, -1):
+                return f"({self.value_text(a[0], depth)} == {number(-c * ks[0] & mask(x.w))})"
+            if sorted(ks) == [-1, 1] and not c:
+                return f"({self.value_text(a[0], depth)} == {self.value_text(a[1], depth)})"
+            return f"({self.value_text(x, depth - 1)} == 0)"
+        if op == "eq" and t.id not in self.whole and t.args[0].op == "xor" and (len(a) != 2 or t.args[0].val):
+            return f"({self.value_text(t.args[0], depth - 1)} == 0)"
         if op == "lut":
-            return f"T{t.val[0][:6]}[{', '.join(inner)}]"
+            return f"T{t.val[0][:6]}{'' if t.w == 8 else f'.{t.w}'}[{self.value_text(t.args[0], depth)}]"
         if op == "ite":
-            return f"({inner[0]} ? {inner[1]} : {inner[2]})"
+            return "({} ? {} : {})".format(*(self.text(x, depth) for x in a))
+        if op in ("lin", "and", "or", "xor", "mul", "shl"):
+            inner = [self.text(x, depth) for x in a[:5]] if op != "shl" else [self.text(a[0], depth), self.value_text(a[1], depth)]
+            if op == "lin":
+                c, ks = signed(t.val[0], t.w) if t.w > 1 else t.val[0], [signed(k, t.w) if t.w > 1 else k for k in t.val[1]]
+                return "(" + " + ".join(x if k == 1 else f"{k if abs(k) < 1 << 20 else hex(k)}*{x}" for x, k in zip(inner, ks)) + (f" + {c if abs(c) < 1 << 20 else hex(c)}" if c else "") + more + ")"
+            return "(" + f" {NAMES[op]} ".join(inner) + (f" ^ {number(signed(t.val, t.w) if t.w > 8 else t.val)}" if op == "xor" and t.val else "") + more + ")"
         if op in NAMES:
-            tail = f" {NAMES[op]} {self.text(self.b.const(t.w, t.val))}" if op == "xor" and t.val else ""
-            return "(" + (f" {NAMES[op]} ".join(inner) if len(inner) > 1 else f"{inner[0]} == 0" if op == "eq" else inner[0]) + tail + more + ")"
-        return f"{op}({', '.join(inner)}{more})"
+            how = "always" if op == "concat" else "signed" if NAMES[op].endswith("s") else ""
+            inner = [self.value_text(x, depth, how) for x in a[:5]]
+            if op == "concat":  # how many bits there are to the right of something is part of what it means
+                inner = [x if y.endswith("]") or t.op in ("sym", "ext") else f"{x}[0:{t.w}]" for x, y, t in zip(inner, inner, a)]
+            return "(" + (f" {NAMES[op]} ".join(inner) if len(inner) > 1 else f"{inner[0]} == 0") + more + ")"
+        if op in ("umin", "umax", "smin", "smax"):
+            return f"{op}({', '.join(self.value_text(x, depth, 'signed' if op[0] == 's' else '') for x in a[:5])}{more})"
+        if op in ("select", "call"):
+            return f"{t.val}({', '.join(self.value_text(x, depth, 'always') for x in a[:5])}{more})"
+        return f"{op}{a[-1].w}({', '.join(self.value_text(x, depth, 'always') for x in a[:5])}{more})"
+
+    def shown(self, name):
+        """A name from the program, cut if it is long, and never the same as another one."""
+        if len(name) < 24:
+            return name
+        if name not in self.cut_names:
+            short = f"{name[:10]}~{name[-9:]}"
+            n = sum(x.startswith(short) for x in self.cut_names.values())
+            self.cut_names[name] = short + (f"~{n + 1}" if n else "")
+        return self.cut_names[name]
+
+    def value_text(self, t, depth, how=""):
+        """The text of an operand of which the exact value counts, and not only the lowest bits. `signed`: read as a number with a
+        sign. `always`: a width of 64 bits is not taken for granted."""
+        if t.id in self.results or t.id in self.said or t.args and not self.operands(t)[1] or t.op in ("sym", "ext"):
+            return self.text(t, depth)
+        if t.op == "const":
+            return number(signed(t.val, t.w) if how == "signed" and t.w > 1 else t.val)
+        text = self.text(t, depth)
+        if how != "signed" and self.exact(t) or t.w == 64 and how != "always" and (how != "signed" or t.op in ("lin", "mul", "shl")):
+            return text
+        return f"{text}[0:{t.w}]"
+
+    def exact(self, t, deep=6):
+        """Is the value of t what its text says when numbers have no limit? Then nobody has to know its width."""
+        op, a = self.operands(t)
+        if t.id in self.results or t.id in self.said or t.args and not a or t.op in ("sym", "ext"):
+            return True
+        if t.op == "const":
+            return t.w <= 8 or not t.val >> t.w - 1
+        if not deep:
+            return False
+        fits = lambda total: total <= mask(t.w)  # noqa: E731
+        if op == "lin":
+            return all(not k >> t.w - 1 for k in t.val[1]) and fits(t.val[0] + sum(k * self.b.most(x) for k, x in zip(t.val[1], a))) and all(self.exact(x, deep - 1) for x in a)
+        if op == "mul":
+            return fits(self.b.most(a[0]) * self.b.most(a[1])) and all(self.exact(x, deep - 1) for x in a)
+        if op == "shl":
+            return a[1].op == "const" and a[1].val < t.w and fits(self.b.most(a[0]) << a[1].val) and self.exact(a[0], deep - 1)
+        if op == "and":
+            return any(self.exact(x, deep - 1) for x in a)
+        if op in ("or", "xor", "ite"):
+            return all(self.exact(x, deep - 1) for x in a) and (op != "xor" or t.w <= 8 or not t.val >> t.w - 1)
+        if op is None:
+            return t.op != "sext"
+        if op in ("cttz", "ctlz"):  # as many as there are bits if all are zero, and that may have been cut
+            return fits(a[0].w)
+        return op not in ("ashr", "sdiv", "srem") and not (op[0] == "s" and op != "select")
 
     # -- shorter equivalents -------------------------------------------------------------------
 
@@ -379,61 +504,135 @@ class Reader(Model):
             if x.id in seen:
                 continue
             seen.add(x.id)
-            if x.op == "sym" or x.op == "ext" and x.args[0].op == "sym":
+            whole = lambda y: y.op == "sym" or y.id in self.said  # noqa: E731
+            if whole(x) or x.op == "ext" and whole(x.args[0]):
                 out.append(x)
-            stack += () if x.op == "ext" and x.args[0].op == "sym" else x.args
+            else:
+                stack += x.args
         return sorted(out, key=lambda x: x.id)
 
-    def tabulated(self, t, extra):
-        """t as a table lookup if it looks at no more than 10 bits, proved like everything else."""
-        pieces = self._pieces(t)
-        bits = sum(p.w for p in pieces)
-        if not pieces or bits > 10 or t.w > 64 or any(p.op == "sym" and any(q.op == "ext" and q.args[0] is p for q in pieces) for p in pieces):
+    def table(self, t):
+        """t as a table lookup if it looks at no more than 10 bits, not proved yet."""
+        if t.id not in self.tables:
+            self.tables[t.id], pieces = None, self._pieces(t)
+            bits = sum(p.w for p in pieces)
+            if pieces and bits <= 10 and t.w <= 64 and not any(p.op == "sym" and any(q.op == "ext" and q.args[0] is p for q in pieces) for p in pieces):
+                b, columns, at = self.b, {}, 0
+                for p in pieces:
+                    columns[p.id] = [v >> at & mask(p.w) for v in range(1 << bits)]
+                    at += p.w
+                stack = [t]
+                while stack:
+                    x = stack[-1]
+                    todo = [a for a in x.args if a.id not in columns] if x.id not in columns else ()
+                    stack += todo
+                    if not todo:
+                        if x.id not in columns:
+                            columns[x.id] = [x.val] * (1 << bits) if x.op == "const" else evaluate_all(x.op, x.w, x.val, x.args, [columns[a.id] for a in x.args])
+                        stack.pop()
+                self.tables[t.id] = lookup(b, columns[t.id], b.concat(*reversed(pieces)), t.w)
+        return self.tables[t.id]
+
+    def tabulated(self, t):
+        table = self.table(t)
+        return table if table is not None and (not self.sure or self.always(self.b.eq(t, table))) else None
+
+    def part_by_part(self, t):
+        """A condition made of many, each of them as short as it gets: all bytes are digits. None if that is not short."""
+        b, (flat, turned) = self.b, self._parts(t)
+        if t.op == "ite" and t.args[1].op == t.args[2].op == "const":  # one number if it is so, another one if not
+            c = self.part_by_part(t.args[0])
+            return c and b.ite(c, *t.args[1:])
+        if len(self.size(flat)) <= 1:
             return None
-        b, values = self.b, []
-        names = {p.id: b.sym(f"piece{i}", p.w) for i, p in enumerate(pieces)}
-        alone = b.rebuild(t, names, {})
-        for v in range(1 << bits):
-            at, fixed = 0, {}
-            for p in pieces:
-                fixed[names[p.id].id] = v >> at & mask(p.w)
-                at += p.w
-            values.append(run_terms([alone], lambda s, fixed=fixed: fixed[s.id], None)[0])
-        table = lookup(b, values, b.concat(*reversed(pieces)), t.w)
-        return table if self.holds(b.eq(t, table), extra) else None
+        groups = {}
+        for x in flat:  # what is said about the same byte belongs together
+            groups.setdefault(tuple(p.id for p in self._pieces(x)), []).append(x)
+        parts = [b.all(some) for some in groups.values()]
+        out = b.all([self.table(x) or x for x in parts])
+        out = b.inv(out) if turned else out
+        return out if len(self.size([out])) <= LIMIT and all(self.table(x) is None or self.tabulated(x) for x in parts) else None
+
+    def _flat(self, t):
+        """The conditions of which t is the conjunction. Neither of two is one of them too: not the first, and not the second."""
+        out, stack = {}, [t]
+        while stack:
+            x = stack.pop()
+            if x.op == "and":
+                stack += x.args
+            elif x.op == "xor" and x.val and len(x.args) == 1 and x.args[0].op == "or":
+                stack += (self.b.inv(y) for y in x.args[0].args)
+            else:
+                out[x.id] = x
+        return sorted(out.values(), key=lambda x: x.id)
+
+    def _parts(self, t):
+        """(the conditions of which t is the conjunction, False), or (those of which its opposite is, True), or ((), False)."""
+        for x, turned in ((t, False), (self.b.inv(t), True)) if t.w == 1 else ():  # of numbers no part can be left out: 3 & y is not y
+            flat = self._flat(x)
+            if len(flat) > 1:
+                return flat, turned
+        return (), False
 
     def trimmed(self, t, extra):
-        """A condition without the parts that follow from the others and from what is known where it is asked:
-        the second exit of a loop need not repeat that the first was not taken."""
-        b, turned = self.b, t.op == "or"
-        parts = list((b.inv(t) if turned else t).args) if t.op in ("and", "or") else []
-        flat = []
-        while parts:
-            x = parts.pop()
-            parts += x.args if x.op == "and" else ()
-            flat += [x] if x.op != "and" else []
-        if 1 < len(flat) <= 12:
-            for x in sorted(flat, key=lambda x: -x.id):
-                rest = [y for y in flat if y is not x]
-                if rest and not falsified(b, self.hyps + list(extra) + rest, x) and self.holds(x, [*extra, *rest]):
-                    flat = rest
-            t = b.all(sorted(flat, key=lambda x: x.id))
-            t = b.inv(t) if turned else t
-        return t
+        """A condition without the parts that follow from the others and from what is known where it is asked: the second exit of a
+        loop need not repeat that the first was not taken. First by samples alone, which cost nothing, and if that makes it short,
+        with proofs."""
+        b, (flat, turned) = self.b, self._parts(t)
+        if not flat or len(flat) > MOST_PARTS:
+            return t
+        seems = lambda x, facts: not falsified(b, [*self.hyps, *facts], x)  # noqa: E731
+        for follows in (seems, lambda x, facts: seems(x, facts) and self.implied(x, facts)):
+            u = b.all(sorted(self._lighter(flat, extra, follows), key=lambda x: x.id))
+            u = b.inv(u) if turned else u
+            if not self.brief and len(self.size([u])) > LIMIT:
+                u = self.part_by_part(u)
+                if u is None:
+                    return t  # still too long, so there is nothing to gain by a proof
+            if not (self.sure or self.asks):
+                break
+        return u
+
+    def _lighter(self, parts, extra, follows):
+        """Conditions that all hold, without what follows from the rest. That can be one of them, or one part of a `not (x and y)`:
+        next to x, this is `not y`. So the first byte that differs becomes any byte that differs."""
+        parts = list(parts)
+        for x in reversed(tuple(parts)):
+            rest = [y for y in parts if y is not x]
+            if rest and follows(x, [*extra, *rest]):
+                parts = rest
+        for i, x in enumerate(parts):
+            some = self._flat(self.b.inv(x))
+            if 1 < len(some) <= MOST_PARTS:
+                rest = [*extra, *parts[:i], *parts[i + 1:]]
+                for y in some[::]:
+                    if len(some) > 1 and follows(y, rest):
+                        some.remove(y)
+                parts[i] = self.b.inv(self.b.all(some))
+        return parts
+
+    asks = False  # True: does not go by samples alone even if it is not `sure`
+
+    def implied(self, x, facts):
+        return self.holds(x, facts, GUESS_MS)
 
     def shorter(self, t, form, extra=()):
-        """The shortest proved equivalent: the term itself, a table, or the formula the claim gives."""
+        """The shortest proved equivalent: the term itself, a table, or the formula the claim gives. That one is a hint: if it is not
+        needed or not proved, it is dropped, and nothing in the summary comes from it."""
         size = self.size([t])
-        if len(size) > 2 and extra:
+        if len(size) > (2 if self.brief and extra else LIMIT):
             u = self.trimmed(t, extra)
             if len(self.size([u])) < len(size):
                 t, size = u, self.size([u])
         if len(size) <= LIMIT:
             return t, size
-        for make in (lambda: self.tabulated(t, extra), lambda: self.formula(form) if form is not None else None):
-            u = make()
-            if u is not None and u.w == t.w and len(self.size([u])) < len(size) and self.holds(self.b.eq(t, u), extra):
+        for proved in (self.tabulated, self.part_by_part):
+            u = proved(t)
+            if u is not None and len(self.size([u])) < len(size):
                 t, size = u, self.size([u])
+        u = self.formula(form) if form is not None else None
+        if u is not None and u.w == t.w and len(self.size([u])) < len(size) and (self.always(self.b.eq(t, u)) or self.holds(self.b.eq(t, u), extra, 4 * GUESS_MS)):
+            t, size = u, self.size([u])
         return t, size
 
 
@@ -452,12 +651,16 @@ def show_set(values):
 class Turn(Reader):
     """Checks a Law. Anything that is not proved raises Refused."""
 
-    def __init__(self, contract, claim, sure=True):
+    def __init__(self, contract, claim, sure=True, brief=False, parts=()):
+        """`parts`: effects that run a region whose own claim is proved elsewhere (`cases.CompositionalLaw`)."""
         super().__init__(contract, sure)
-        b = self.b
-        self.claim, self.forms = claim, dict(claim.forms)
-        self.mine = {t.id: i for i, t in self.states.items()}
+        self.claim, self.forms, self.brief, self.parts = claim, dict(getattr(claim, "forms", ())), brief, set(parts)
         self.done, self.requires, self.outputs, self.laws, self.shapes = set(), [], {}, [], set()
+        self.on, self.nested = [self.back], False  # what holds in a turn that is followed by another
+
+    def _build(self, contract):
+        super()._build(contract)
+        b = self.b
         self.leave, stayed = {}, []
         for i in sorted(range(len(contract["exits"])), key=lambda i: contract["exits"][i]["ord"]):
             self.leave[i] = (self.given(self.step.exits[i], stayed), list(stayed))
@@ -484,7 +687,8 @@ class Turn(Reader):
     def say(self, name, t, extra=()):
         """Record one output of the turn."""
         t = self.visible(self.given(t, extra), extra)
-        u, size = self.shorter(t, self.forms.get(name), extra)
+        form = self.forms.get(name)
+        u, size = self.shorter(t, form, extra)
         text = None
         if len(size) > LIMIT:
             for ids, rows in self.closed.items():  # one formula per state of a finite state machine
@@ -495,7 +699,9 @@ class Turn(Reader):
                         size = max((s for _, s in each), key=len)
                         text = "by state: " + "; ".join(self.text(v) for v, _ in each[:6]) + ("; ..." if len(each) > 6 else "")
         self.shapes |= size
-        out = self.outputs[name] = {"cost": len(size), "text": (text or self.text(u))[:300], "shape": max(size, key=len, default="")[:200]}
+        out = self.outputs[name] = {"cost": len(size), "text": cut(text or self.text(u)), "shape": max(size, default=None)}
+        if form is not None and len(self.size([t])) > LIMIT >= len(size) and u is self.formula(form):
+            out["proved_formula"] = form  # of all the claim gave, this one was needed and holds
         pieces = self._pieces(u)
         if u.w == 1 and u.op != "const" and len(pieces) == 1 and pieces[0].w == 8 and self.about(u) == {"fresh"}:  # a set of bytes
             x = self.b.sym("piece0", 8)
@@ -508,9 +714,9 @@ class Turn(Reader):
         n, s = self.next[i], self.states[i]
         if s.id in self.b.symbols(n):
             without = self.put(n, {s: 0})
-            need(self.holds(self.b.eq(n, without), [self.back]), "the next value depends on the last")
+            need(self.holds(self.b.eq(n, without), self.on), "the next value depends on the last")
             n = without
-        v = self.say(f"state {i}", n, [self.back])
+        v = self.say(f"state {i}", n, self.on)
         about = self.about(v)
         kind = "chase" if s.id in self.reach([v]) else "previous value" if "fresh" in about else "delayed state" if "state" in about else "counter" if "turn" in about else "set once"
         return kind, {}
@@ -522,8 +728,11 @@ class Turn(Reader):
         e = self.put(n, {s: one})
         if op == "usub_sat":  # from the top, what is missing was subtracted
             e = b.sub(b.const(s.w, one), e)
-        need(self.holds(b.eq(n, b.apply(op, s.w, [s, e])), [self.back]), f"not a reduction by {op}")
-        e = self.say(f"state {i}", e, [self.back])
+        need(self.holds(b.eq(n, b.apply(op, s.w, [s, e])), self.on), f"not a reduction by {op}")
+        if n is s or self.holds(b.eq(n, s), self.on, GUESS_MS):  # nothing ever comes in, whatever the formula looks like
+            self.say(f"state {i}", b.const(s.w, one), self.on)
+            return "constant", {"op": op}
+        e = self.say(f"state {i}", e, self.on)
         kind = {"add": "sum", "xor": "xor", "or": "any" if s.w == 1 else "or", "and": "all" if s.w == 1 else "and", "mul": "product", "umin": "min", "smin": "min", "umax": "max",
                 "smax": "max", "uadd_sat": "saturating sum", "usub_sat": "saturating countdown"}[op]
         about, reach = self.about(e), self.reach([e])
@@ -557,13 +766,13 @@ class Turn(Reader):
                 total = c
                 for j, k in zip(ids, row):
                     total = b.combine(total, 1, self.states[j], k)
-                need(self.holds(b.eq(self.next[i], total), [self.back]), "not that matrix")
+                need(self.holds(b.eq(self.next[i], total), self.on), "not that matrix")
             for i, c in zip(ids, rest):
-                self.say(f"state {i}", c, [self.back])
+                self.say(f"state {i}", c, self.on)
             return "linear system", {"matrix": [[signed(k & mask(w), w) if w > 1 else k & 1 for k in r] for r in rows]}
         i, = ids
         s, n = self.states[i], self.next[i]
-        path, factors, moved = [self.back], [], []
+        path, factors, moved = list(self.on), [], []
         need(1 <= len(p["cases"]) <= 6 and p["cases"][-1][0] is None, "cases")
         for j, (when, factor) in enumerate(p["cases"]):
             here = list(path)
@@ -589,7 +798,7 @@ class Turn(Reader):
         fixed = [a.val if a.op == "const" else None for a in factors]
         still = [a == 1 and r.op == "const" and not r.val for a, r in zip(fixed, moved)]
         again = s.id in self.reach(moved + [f for f in factors if f.op != "const"])
-        detail = {"factors": [signed(a.val, s.w) if a.op == "const" and s.w > 1 else self.text(a)[:80] for a in factors]}
+        detail = {"factors": [signed(a.val, s.w) if a.op == "const" and s.w > 1 else cut(self.text(a), 80) for a in factors]}
         if set(fixed) <= {0, 1} and len(fixed) > 1:
             drivers = {law["kind"] for law in self.laws if law["kind"] in ("min", "max") and {self.states[j].id for j in law["states"]} & self.b.symbols(b.concat(*[
                 self.formula(when) for when, _ in p["cases"] if when is not None]))}
@@ -606,9 +815,9 @@ class Turn(Reader):
         b, s, n = self.b, self.states[i], self.next[i]
         c = self.put(n, {s: 0})
         m = b.xor(self.put(n, {s: mask(s.w)}), c)
-        need(self.holds(b.eq(n, b.xor(b.and_(s, m), c)), [self.back]), "bits of the state mix")
-        m = self.say(f"state {i} keep", m, [self.back])
-        self.say(f"state {i} set", c, [self.back])
+        need(self.holds(b.eq(n, b.xor(b.and_(s, m), c)), self.on), "bits of the state mix")
+        m = self.say(f"state {i} keep", m, self.on)
+        self.say(f"state {i} set", c, self.on)
         return "flag" if s.w == 1 else "bit latch", {}
 
     def gf2(self, p, *ids):
@@ -619,9 +828,9 @@ class Turn(Reader):
         for i in ids:
             s, n = self.states[i], self.next[i]
             c = self.put(n, zero)
-            need(self.holds(b.eq(n, b.xor(linear(b, [x >> at & mask(s.w) for x in columns], total, s.w), c)), [self.back]), "not that matrix over GF(2)")
+            need(self.holds(b.eq(n, b.xor(linear(b, [x >> at & mask(s.w) for x in columns], total, s.w), c)), self.on), "not that matrix over GF(2)")
             at += s.w
-            self.say(f"state {i}", c, [self.back])
+            self.say(f"state {i}", c, self.on)
         return "gf2", {"state_bits": total.w, **lfsr(columns, total.w)}
 
     def fsm(self, p, *ids):
@@ -634,7 +843,7 @@ class Turn(Reader):
             """goal(number of the state, next values), proved for each state on its own."""
             for k, r in enumerate(rows):
                 fix = {self.states[i]: v for i, v in zip(ids, r)}
-                hyps, g = [self.put(h, fix) for h in [*self.hyps, self.back]], goal(k, [self.put(self.next[i], fix) for i in ids])
+                hyps, g = [self.put(h, fix) for h in [*self.hyps, *self.on]], goal(k, [self.put(self.next[i], fix) for i in ids])
                 need(prove(b, hyps, g, self.stats) if self.sure else not falsified(b, hyps, g), f"from {r} {why}")
         everywhere(lambda k, ts: among(ts), "it can leave the set")
         x, to = self.formula(p["input"]) if "input" in p else None, p.get("next")
@@ -650,12 +859,12 @@ class Turn(Reader):
         self.closed[ids] = rows
         if x is None or len(rows) == 1:
             for i, v in zip(ids, rows[0]):
-                self.say(f"state {i}", self.next[i] if len(rows) > 1 else b.const(self.states[i].w, v), [self.back])
+                self.say(f"state {i}", self.next[i] if len(rows) > 1 else b.const(self.states[i].w, v), self.on)
             return "few values" if len(rows) > 1 else "constant", {"states": len(rows)}
-        size = self.size([x]) | {"next(state fresh)"}
+        size = self.size([x]) | {self.b.kinds.setdefault(("next", ()), len(self.b.kinds))}
         self.shapes |= size
         for i in ids:
-            self.outputs[f"state {i}"] = {"cost": len(size), "text": f"next[state, {self.text(x)}]", "shape": "next(state fresh)"}
+            self.outputs[f"state {i}"] = {"cost": len(size), "text": f"next[state, {self.value_text(x, 0)}]", "shape": max(size)}
         moves = [{str(rows[v] if len(ids) > 1 else rows[v][0]) if v >= 0 else "leaves": show_set([u == v for u in t]) for v in sorted(set(t))} for t in to]
         return "state machine", {"states": len(rows), "input_bits": x.w, "input_classes": len(set(zip(*to))), "moves": [[list(r), m] for r, m in zip(rows, moves)]}
 
@@ -677,7 +886,7 @@ class Turn(Reader):
             elif op in ("add in", "xor in"):
                 t = self.formula(x)
                 need(t.w == w, "input width")
-                t = self.say(f"input {inputs}", t, [self.back])
+                t = self.say(f"input {inputs}", t, self.on)
                 need(not {self.states[i].id for i in ids} & self.reach([t]), "the input depends on the state")
                 regs[d] = b.apply(op[:3], w, [regs[d], t])
                 inputs += 1
@@ -685,7 +894,7 @@ class Turn(Reader):
                 raise Refused(f"no such step {op}")
         need(sorted(p["out"]) == list(range(len(regs))), "the result is not a rearrangement of the registers")
         for i, r in zip(ids, p["out"]):
-            need(self.holds(b.eq(self.next[i], regs[r]), [self.back]), "the steps give something else")
+            need(self.holds(b.eq(self.next[i], regs[r]), self.on), "the steps give something else")
         need({"rot"} < {op for op, *_ in plain}, "nothing is mixed")
         count = repeats(plain, len(regs))
         return "arx", {"words": len(regs), "bits": w, "steps_per_round": len(plain) // count, "rounds": count, "rotations": sorted(x for op, _, x in plain if op == "rot")[::count],
@@ -705,7 +914,7 @@ class Turn(Reader):
         high = b.ext(total, w, w)
         high = b.ext(b.scale(high, -1) if minus else high, 0, s.w)
         need(self.holds(b.eq(value, b.ext(total, 0, w)), [guard]), "the stored value is not the low word")
-        need(self.holds(b.eq(self.next[i], high), [self.back]), "the next carry is not the high word")
+        need(self.holds(b.eq(self.next[i], high), self.on), "the next carry is not the high word")
         g = self.say(f"state {i}", g)
         need({"fresh"} <= self.about(g), "no data enters")
         return "carry chain", {"word_bits": w, "operation": self.text(g) + (" - carry" if minus else " + carry")}
@@ -723,22 +932,108 @@ class Turn(Reader):
         others = {self.states[j].id for j in self.states if j != i} & self.b.symbols(n)
         need(not others, "other carried values enter")
         self.done.add(i)
-        n = self.say(f"state {i}", n, [self.back])
+        n = self.say(f"state {i}", n, self.on)
         return "free-running", {}
 
-    LAWS = ("lag", "reduce", "affine", "bitwise", "gf2", "fsm", "rounds", "carry", "iterate")
+    def bit_buffer_after(self, p, register, count):
+        """(register, count, [(step, what it takes or brings, when, how many there were before)]) after one turn of the bit buffer p.
+
+          lsb        the next bit is the lowest one. Taking shifts right, new bits go above those that are there
+          msb        the next bit is the highest one. Taking shifts left, new bits go below those that are there
+          msb_right  the last bit is the lowest one. New bits push the others up, and taking only lowers the count
+
+        A step is {take} or {value, bits, when?}. With `wrap`, shift amounts count modulo the width of the register, as in the machine."""
+        b, w, order, wrap, story = self.b, register.w, p["order"], p.get("wrap", 0), []
+        need(order in ("lsb", "msb", "msb_right") and wrap in (0, 1) and 1 <= len(p["steps"]) <= BUFFER_STEPS, "no such bit buffer")
+        need(not wrap or not w & w - 1, "only a power of two wraps")
+        wide = max(w, count.w)
+
+        def fit(x, w):
+            need(x.w <= w, "wider than the register or the count")
+            return b.zext(x, w)
+
+        def shift(op, x, by):
+            by = fit(by, wide)
+            return b.ext(b.apply(op, wide, [fit(x, wide), b.and_(by, b.const(wide, w - 1)) if wrap else by]), 0, w)
+        for step in p["steps"]:
+            if "take" in step:
+                need(set(step) == {"take"}, "a step takes bits or brings some")
+                take = self.formula(step["take"])
+                story.append((step, take, None, None, count))
+                if order != "msb_right":
+                    register = shift("lshr" if order == "lsb" else "shl", register, take)
+                count = b.sub(count, b.ext(take, 0, count.w) if take.w > count.w else b.zext(take, count.w))
+                continue
+            need({"value", "bits"} <= set(step) <= {"value", "bits", "when"}, "a step takes bits or brings some")
+            value, size = self.formula(step["value"]), self.formula(step["bits"])
+            when = self.formula(step["when"]) if "when" in step else b.const(1, 1)
+            need(when.w == 1, "a condition has one bit")
+            story.append((step, value, size, when, count))
+            if order == "msb_right":
+                filled = b.or_(shift("shl", register, size), fit(value, w))
+            else:  # for `msb`, so far from the lowest place
+                place = count if order == "lsb" else b.sub(b.const(wide, w), b.add(fit(count, wide), fit(size, wide)))
+                filled = b.or_(shift("shl", fit(value, w), place), register)
+            register, count = b.ite(when, filled, register), b.ite(when, b.add(count, fit(size, count.w)), count)
+        return register, count, story
+
+    def bit_buffer(self, p, i, j=None):
+        """A register of bits and the number of those that are good. In a turn some are taken, some are added, or both, a few times. Proved:
+        the register and the count do the same thing: as many bits are shifted out as the count goes down by, and new ones land
+        right next to those that are still there. What a decoder relies on beyond that is said in `requires` unless it is proved."""
+        b, n = self.b, p["count"]
+        need(type(n) is int and 0 <= n < len(self.phis) and n != i and n == (n if j is None else j) and (n in self.states) == (j is not None), "the count is another carried value")
+        s, count = self.states[i], self.phis[n]
+        register, after, story = self.bit_buffer_after(p, s, count)
+        need(self.holds(b.eq(self.given(self.step.next[n], self.on), after), self.on, FORM_MS), "the count does something else")
+        need(self.holds(b.eq(self.next[i], register), self.on, FORM_MS), "the register does something else")
+        self.done |= {i} if j is None else {i, j}  # both are explained by the steps, so how much is taken and when may depend on them
+        detail = {"order": p["order"], "register_bits": s.w, "count": n, "steps": []}
+        for k, (step, x, size, when, there) in enumerate(story):
+            name = f"state {i} step {k}"
+            if size is None:
+                wide = max(there.w, x.w)
+                enough = self.holds(b.ule(b.zext(x, wide), b.zext(there, wide)), self.on, GUESS_MS)
+                need(not self.holds(b.eq(x, b.const(x.w, 0)), self.on, GUESS_MS), "a step that takes nothing")
+                detail["steps"].append({"take": cut(self.text(self.say(name, x, self.on)), 80)})
+                if not enough:
+                    self.requires.append(f"there are enough bits in state {i} when some are taken: that is not proved here")
+                continue
+            here, wide, out = [*self.on, when], max(there.w, size.w, 16) + 1, {}
+            need(self.possible(here), "a refill that never happens")
+            need(not self.holds(b.eq(size, b.const(size.w, 0)), here, GUESS_MS), "a refill of no bits")
+            if when.op != "const":
+                out["when"] = cut(self.text(self.say(f"{name} when", when, self.on)), 80)
+            out |= {"bits": cut(self.text(self.say(f"{name} bits", size, here)), 80), "value": cut(self.text(self.say(name, x, here)), 80)}
+            detail["steps"].append(out)
+            if not self.holds(b.ule(b.add(b.zext(there, wide), b.zext(size, wide)), b.const(wide, s.w)), here, GUESS_MS):
+                self.requires.append(f"there is room in state {i} for the bits that come in: that is not proved here")
+            wide = max(x.w, size.w)
+            if not self.holds(b.or_(b.ule(b.const(size.w, x.w), size) if x.w <= mask(size.w) else b.const(1, 0),
+                                    b.eq(b.apply("lshr", wide, [b.zext(x, wide), b.zext(size, wide)]), b.const(wide, 0))), here, GUESS_MS):
+                self.requires.append(f"the value put into state {i} can have more bits than are counted: the next refill has to bring the same ones again")
+        return "bit buffer", detail
+
+    LAWS = ("lag", "reduce", "affine", "bitwise", "gf2", "fsm", "rounds", "carry", "iterate", "bit_buffer")
 
     # -- the whole turn --------------------------------------------------------------------------
-    def check(self):
+    def _bounds(self):
         b = self.b
         for i, most in self.claim.bounds:
             need(i in self.states and 0 <= most <= mask(self.states[i].w), "bound")
             self.hyps = self.hyps + [b.ule(self.states[i], b.const(self.states[i].w, most))]
         for i, most in self.claim.bounds:
             top = b.const(self.states[i].w, most)
-            need(self.holds(b.ule(self.next[i], top), [self.back]), f"carried value {i} can exceed its bound")
+            need(self.holds(b.ule(self.next[i], top), self.on), f"carried value {i} can exceed its bound")
             if not self.at_entry(b.ule(self.init(i), top)):
                 self.requires.append(f"carried value {i} starts at {most} or less")
+
+    def possible(self, facts):
+        """Can they all hold at once? Else everything said about that case is true for no reason."""
+        return falsified(self.b, self.hyps, self.b.inv(self.b.all(facts))) or not self.sure or satisfiable(self.b, [*self.hyps, *facts])
+
+    def check(self):
+        self._bounds()
         covered = set()
         for p in self.claim.states:
             ids = tuple(p["states"])
@@ -752,23 +1047,28 @@ class Turn(Reader):
             self.done |= set(ids)
             self.laws.append({"law": p["law"], "kind": kind, "states": list(ids), **detail})
         need(covered == set(self.states), f"carried values {sorted(set(self.states) - covered)} have no law")
-        if self.is_loop:  # else every law above would hold for no reason
-            need(falsified(b, self.hyps, b.inv(self.back)) or not self.sure or satisfiable(b, [*self.hyps, self.back]), "with these carried values the loop never goes on")
+        need(not self.is_loop or self.possible(self.on), "with these carried values the loop never goes on")
         kinds = [law["kind"] for law in self.laws]
         kinds += self._effects() + self._exits()
         self._after()
         return self._summary(kinds)
 
-    def _effects(self):
+    def _effects(self, facts=()):
         kinds, c = [], self.c
-        self.nested = False
         for i, (e, r) in enumerate(zip(c["effects"], c["footprint"]["ranges"])):
             kind = e["kind"]
-            stayed = [self.b.inv(self.leave[j][0]) for j in self.leave if c["exits"][j]["ord"] < e["ord"]]
-            guard = self.given(self.value(e["guard"]), stayed)
+            stayed = [*facts, *(self.b.inv(self.leave[j][0]) for j in self.leave if c["exits"][j]["ord"] < e["ord"])]
+            guard = self.bit(self.given(self.value(e["guard"]), stayed), stayed) if facts else self.given(self.value(e["guard"]), stayed)
             here = [guard, *stayed]
+            if guard.op == "const" and not guard.val:
+                continue
             if kind in schema.CALLS:
-                self.nested = True
+                self.nested |= i not in self.parts
+                if i in self.parts:  # the wiring: when it runs, and on what
+                    self.say(f"guard {i}", guard, stayed)
+                    for j, n in enumerate(e["args"]):
+                        self.say(f"argument {i}.{j}", self.value(n), here)
+                    kinds.append("call")
                 continue
             if r["kind"] == "lut":
                 continue
@@ -804,7 +1104,7 @@ class Turn(Reader):
             for op in ("add", "xor", "or", "and", "umin", "umax", "smin", "smax"):
                 rest = self.put(value, {cell: unit(op, cell.w)})
                 goal = b.eq(value, b.apply(op, cell.w, [cell, rest]))
-                if not falsified(b, self.hyps + here, goal) and self.holds(goal, here):
+                if self.holds(goal, here, GUESS_MS):
                     self.say(f"value {i}", rest, here)
                     return "map" if affine else "sum in memory" if r["kind"] == "invariant" else "update by index"
         value = self.say(f"value {i}", value, here)
@@ -827,6 +1127,8 @@ class Turn(Reader):
     def _exits(self):
         kinds = []
         for i, (t, stayed) in self.leave.items():
+            if t.op == "const" and not t.val:
+                continue
             panic = self.c["exits"][i]["target_kind"] == "noreturn_panic"
             t = self.say(f"exit {i}", t, stayed)
             about = self.about(t)
@@ -840,6 +1142,8 @@ class Turn(Reader):
         known = {t.id for t in (*self.states.values(), *self.next.values(), *self.step.next)} | {s for s in self.origin}
         known |= {self.value(e["value"]).id for e in self.c["effects"] if e["kind"] in ("store", "load")}
         for i, x in enumerate(self.c["exits"]):
+            if self.leave[i][0].op == "const" and not self.leave[i][0].val:
+                continue
             for j, n in enumerate(x.get("values", ())):
                 self.say(f"result {i}.{j}", self.value(n), [self.leave[i][0], *self.leave[i][1]])
             for j, n in enumerate(n for nodes in x.get("live_outs", ()) for n in nodes):
@@ -872,7 +1176,7 @@ class Turn(Reader):
                         out = "yes"
         return out
 
-    ORDER = ("arx", "gf2", "state machine", "carry chain", "polynomial by cases", "polynomial", "product and sum", "linear system", "sum of sums", "dot product", "argmin", "argmax", "min", "max",
+    ORDER = ("arx", "gf2", "bit buffer", "state machine", "carry chain", "polynomial by cases", "polynomial", "product and sum", "linear system", "sum of sums", "dot product", "argmin", "argmax", "min", "max",
              "chase", "cursor", "filter", "few values", "update by index", "scatter", "sum with reset", "sum by cases", "count", "sum", "product", "xor", "or", "and", "any", "all", "saturating sum",
              "saturating countdown", "latch", "flag", "bit latch", "append", "running value", "sum in memory", "compare", "search", "map", "masked store", "copy", "block copy",
              "block fill", "fill", "index fill", "previous value", "delayed state", "geometric", "constant", "free-running")
@@ -887,19 +1191,25 @@ class Turn(Reader):
         if not self.is_loop:
             alike = [o["shape"] for name, o in self.outputs.items() if name.startswith(("value", "result")) and o["cost"]]
             head = "unrolled map" if len(alike) >= 4 and len(set(alike)) <= 2 else "formula" if max(costs, default=0) > 1 else "trivial"
-            if feedback != "no":
-                self.requires.append("each load is described as it finds memory: it may see an earlier store")
         elif head is None:
             head = "counting only"
-        if self.is_loop and not self.c["trip"]["trip_bounded"]:
-            self.requires.append("the loop ends: the contract has no bound on the number of turns")
-        if self.is_loop and feedback != "no":
-            self.requires.append("each turn is described as it finds memory: it can load what an earlier turn stored" if feedback == "yes" else
-                                 "each turn is described as it finds memory: whether it can load what an earlier turn stored is not decided")
+        self._notes(feedback)
         for o in self.outputs.values():
             del o["shape"]
         return {"tier": "identified" if full else "shape", "property": head, "kinds": sorted(set(kinds)), "laws": self.laws, "outputs": self.outputs, "operations": len(self.shapes),
                 "largest_formula": max(costs, default=0), "nested": self.nested, "loads_own_stores": feedback}
+
+    def _notes(self, feedback):
+        """What a description turn by turn leaves open."""
+        if not self.is_loop:
+            if feedback != "no":
+                self.requires.append("each load is described as it finds memory: it may see an earlier store")
+            return
+        if not self.c["trip"]["trip_bounded"]:
+            self.requires.append("the loop ends: the contract has no bound on the number of turns")
+        if feedback != "no":
+            self.requires.append("each turn is described as it finds memory: it can load what an earlier turn stored" if feedback == "yes" else
+                                 "each turn is described as it finds memory: whether it can load what an earlier turn stored is not decided")
 
 
 def repeats(steps, n):
@@ -952,13 +1262,18 @@ def lfsr(columns, w):
 
 # -- the other claims ----------------------------------------------------------------------------
 
-def check_law(contract, claim, sure=True):
-    t = Turn(contract, claim, sure)
-    try:
-        summary = t.check()
-    except Refused as e:
-        return Proof(False, str(e), stats=t.stats)
-    return Proof(True, "proved", summary, tuple(t.requires), t.stats)
+def check_law(contract, claim, sure=True, parts=()):
+    stats = Stats()
+    for brief in (False, True):  # shortening every formula takes long, and is only needed if there are too many kinds
+        t = Turn(contract, claim, sure, brief, parts)
+        try:
+            summary = t.check()
+        except Refused as e:
+            return Proof(False, str(e), stats=t.stats)
+        stats.add(t.stats)
+        if summary["operations"] <= TOTAL or summary["largest_formula"] > LIMIT:
+            break
+    return Proof(True, "proved", summary, tuple(t.requires), stats)
 
 
 def constant_table(contract, i):
@@ -995,7 +1310,7 @@ def cone(contract, root, leaves):
 
 
 def check_cover(contract, claim, sure=True):
-    b, stats, nodes = Builder(), Stats(), contract["body"]["nodes"]
+    b, stats, nodes = builder(), Stats(), contract["body"]["nodes"]
     no = lambda why: Proof(False, why, stats=stats)  # noqa: E731
     leaves = tuple(claim.leaves)
     if claim.op not in isa.SPECS or not all(type(i) is int and 0 <= i < len(nodes) for i in (claim.root, *leaves)) or len(set(leaves)) != len(leaves):
@@ -1024,23 +1339,25 @@ def check_cover(contract, claim, sure=True):
                                   "vector_code_already": wide}, (), stats)
 
 
-@functools.lru_cache(2)
-def _any_turn(text):
-    """(region, its turn, what holds in every turn, work done) for a contract given as JSON."""
-    contract, b, stats = json.loads(text), Builder(), Stats()
-    region = Region(contract, b)
-    if contract["kind"] == "loop":
-        inv = induct(region, stats, memory=Unknowns(b))
-        return region, inv.step, inv.hyps, stats
-    step = region.step([], None, Unknowns(b))
-    return region, step, region.entry_hypotheses() + step.facts, stats
+def _any_turn(contract):
+    """(region, its turn, what holds in every turn, work done)."""
+    b, stats, key = builder(), Stats(), ("any turn", json.dumps(contract, sort_keys=True))
+    if key not in b.models:
+        region = Region(contract, b)
+        if contract["kind"] == "loop":
+            inv = induct(region, stats, memory=Unknowns(b))
+            b.models[key] = region, inv.step, inv.hyps, stats
+        else:
+            step = region.step([], None, Unknowns(b))
+            b.models[key] = region, step, region.entry_hypotheses() + step.facts, stats
+    return b.models[key]
 
 
 def check_dead(contract, claim, sure=True):
     """Uses what the contract states about its start and what induction proves about later turns, nothing else."""
     stats = Stats()
     no = lambda why: Proof(False, why, stats=stats)  # noqa: E731
-    region, step, hyps, before = _any_turn(json.dumps(contract))
+    region, step, hyps, before = _any_turn(contract)
     b = region.b
     size = {"exit": len(contract["exits"]), "effect": len(contract["effects"]), "node": len(region.nodes)}.get(claim.what, 0)
     if not (type(claim.index) is int and 0 <= claim.index < size and claim.value in (0, 1)):
@@ -1051,7 +1368,7 @@ def check_dead(contract, claim, sure=True):
     stats.queries, stats.rewritten = before.queries, before.rewritten
     t = region.value(n, step.memo, region.frame)
     goal = t if claim.value else b.inv(t)
-    if not (prove(b, hyps, goal, stats) if sure else not falsified(b, hyps, goal)):
+    if not (prove(b, hyps, goal, stats, guess=DEAD_MS) if sure else not falsified(b, hyps, goal)):
         return no("the condition can go the other way")
     out = {"condition": claim.what, "index": claim.index, "always": bool(claim.value)}
     if claim.what == "exit":
