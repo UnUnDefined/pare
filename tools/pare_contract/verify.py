@@ -730,6 +730,18 @@ def one_builder():
         _shared = old
 
 
+def on_its_own(compare):
+    """compare(b, ...) gets a new builder. Under STRICT_SMT its steps are proved as well, whatever it says."""
+    @functools.wraps(compare)
+    def run(*args, **more):
+        b = _new_builder()
+        verdict = compare(b, *args, **more)
+        if STRICT_SMT:
+            STRICT_LOG.update(b.audit())
+        return verdict
+    return run
+
+
 # -- contracts -----------------------------------------------------------------------------------
 
 @dataclass
@@ -1409,10 +1421,11 @@ def _namesakes(ca, cb):
     return any(mine[n] != other[n] for n in mine.keys() & other.keys())
 
 
-def _equivalent_acyclic(ca, cb, vouched_for=True):
+@on_its_own
+def _equivalent_acyclic(b, ca, cb, vouched_for=True):
     """The same question for two functions without loops. Panicking is an outcome like returning; which
     message is printed is not compared. If cb is not vouched for, see `replaces`."""
-    b, stats = Builder(), Stats()
+    stats = Stats()
     no = lambda why: Verdict(False, why, stats)  # noqa: E731
     if guarded(ca) or guarded(cb):
         return no("only the fast path of a function is described")
@@ -1466,7 +1479,12 @@ def equivalent(ca, cb):
     one that tests at the bottom; that extra partial iteration must touch no memory."""
     if ca["contract_complete"] and cb["contract_complete"] and ca["kind"] == cb["kind"] == "acyclic_function":
         return _equivalent_acyclic(ca, cb)
-    b, stats = Builder(), Stats()
+    return _equivalent_loops(ca, cb)
+
+
+@on_its_own
+def _equivalent_loops(b, ca, cb):
+    stats = Stats()
     no = lambda why: Verdict(False, why, stats)  # noqa: E731
     for c in (ca, cb):
         if guarded(c):

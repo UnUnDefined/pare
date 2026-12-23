@@ -802,27 +802,36 @@ def renamed(contract):
     return c, names
 
 
+TURNS = 4
+
+
 def names_one(job):
     """Runs in a worker: does discovery say the same about a region when nothing in it has its name any more?"""
     place, inner = job
     os.environ.pop("PARE_CONTRACT_CACHE", None)
-    said = []
     c, below = read_one(place), read_nested(place.file, inner)
     others = [renamed(x) for x in (c, *below.values())]
     names = {k: v for _, n in others for k, v in n.items()}
-    for contract, children in ((c, below), (others[0][0], {names[k]: x for k, (x, _) in zip(below, others[1:])})):
-        r = discover_region(contract, children)
-        said.append((r["sound"], json.dumps([[p["by"], p["says"], p["claim"], p["what"], p["requires"]] for p in r["proofs"]]), [p["says"] for p in r["proofs"]]))
     shown = lambda n: "&" + n if len(n) < 23 else f"{('&' + n)[:10]}~{n[-9:]}"  # as laws.Reader shows a global  # noqa: E731
-    texts = []
-    for _, text, _ in said:
+
+    def answer(contract, children):
+        """What discovery says, with the new names, and the kinds of claims."""
+        r = discover_region(contract, children)
+        text = json.dumps([r["sound"], [[p["by"], p["says"], p["claim"], p["what"], p["requires"]] for p in r["proofs"]]])
         text = re.sub(r'"digest": "[0-9a-f]{64}"', '"digest": ""', text)  # of a contract, names included
         for old, new in names.items():
             text = text.replace(shown(old), shown(new))
         for old, new in sorted(names.items(), key=lambda x: -len(x[0])):
             text = text.replace(json.dumps(old), json.dumps(new)).replace(json.dumps(old)[1:-1] + ":", new + ":")
-        texts.append(text)
-    return place.key, said[0][2], said[0][0] == said[1][0] and texts[0] == texts[1]
+        return text, [p["says"] for p in r["proofs"]]
+    was, now = set(), set()
+    for turn in range(TURNS):  # the search has limits in milliseconds, so now and then it words the same region in two ways
+        text, says = answer(c, below)
+        was.add(text)
+        now.add(answer(others[0][0], {names[k]: x for k, (x, _) in zip(below, others[1:])})[0])
+        if was & now:
+            break
+    return place.key, says, turn if was & now else None
 
 
 def names_all(crates):
@@ -837,12 +846,14 @@ def names_all(crates):
             want[kind] -= 1
             some[r["digest"]] = r
     all_ = distinct(crates, KINDS)
-    places, bad = {e.key: e for e in all_.jobs}, []
-    for key, says, same in in_processes(names_one, [(places[k], all_.nested(places[k])) for k in some], WORKERS):
+    places, bad, again = {e.key: e for e in all_.jobs}, [], 0
+    for key, says, turn in in_processes(names_one, [(places[k], all_.nested(places[k])) for k in some], WORKERS):
         tally.update(says)
-        if not same:
+        again += bool(turn)
+        if turn is None:
             bad.append((some[key]["crate"], some[key]["region"]))
     print(f"every name replaced: {len(some)} regions of {len({r['crate'] for r in some.values()})} crates, {sum(tally.values())} claims {dict(tally)}")
+    print(f"answers compared more than once, because the search words a region in two ways now and then, whatever its names: {again}")
     print(f"regions with another answer: {len(bad)}", *bad[:20], sep="\n  ")
 
 

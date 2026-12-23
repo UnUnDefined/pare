@@ -2534,6 +2534,14 @@ def job_associative(op, w):
     return verify.prove(b, [], b.eq(f(f(x, y), z), f(x, again)), verify.Stats()), verify.prove(b, [], b.eq(f(x, unit), x), verify.Stats())
 
 
+def job_strict_same(a, b):
+    """(do they do the same, what was counted) with both solvers behind every step and goal."""
+    verify.TIMEOUT_MS, verify.STRICT_SMT = 4000, True
+    verify.STRICT_LOG.clear()
+    r = (verify.equivalent if a["kind"] == "loop" else verify.replaces)(a, b)
+    return r.equivalent, dict(verify.STRICT_LOG)
+
+
 def job_audit(c, claim):
     return audit.audit(c, claim), 0, 1
 
@@ -2674,6 +2682,18 @@ class Discovery(unittest.TestCase):
                         self.assertFalse(t.program.run([(*row[:k], n + 1, *row[k + 1:])])[0][-1], key)
                         some += 1
         self.assertGreater(some, 500)
+
+    def test_strict_mode_covers_comparisons(self):
+        """`replaces` and `equivalent` work with terms of their own, and their steps count as well."""
+        same = [(c, claim.contract) for k in self.found if k[0] == "codec" for _, says, _, claim, _ in self.found[k].result()[0] for c in [self.found[k].result()[1]] if says == "SameAs"]
+        self.assertGreater(len(same), 3)
+        loop = self.contracts["laws", "2", "sum_bytes"]
+        jobs = [(job_strict_same, a, b) for a, b in (*sorted(same, key=lambda x: len(x[0]["body"]["nodes"]))[:4], (loop, loop))]
+        for (_, a, b), (ok, log) in zip(jobs, together(jobs)):
+            with self.subTest(kind=a["kind"]):
+                self.assertTrue(ok)
+                self.assertGreater(log["steps"], 10)
+                self.assertTrue(log.get("goals") or a is b)  # with itself, everything is the same term
 
     def test_malformed_claims_are_refused(self):
         _, claim, c = self.law("laws", "2", "crc_low")
