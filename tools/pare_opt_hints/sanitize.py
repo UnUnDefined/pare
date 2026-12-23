@@ -157,7 +157,7 @@ def main(crates, seed=7):
     for f in inputs:
         base = OUT / "work" / f.stem
         records = planner.read_records(base / "record/record")
-        m = planner.plan(base / "record/contracts", base / "record/record", WORKERS, budget=6)
+        m = planner.plan(base / "record/contracts", base / "record/record", WORKERS, budget=6, with_tables=True)
         total["functions recorded"] += len(records)
         total["hints"] += m["summary"]["hints"]
         path = base / "hints.json"

@@ -928,9 +928,10 @@ def coverage(a):
     scores, left = bench.score(profile, rows)
     mean = bench.report(SPLIT, profile, rows, scores, left, 12 if a.show_hotspots else 0)
     results = {**tools(), "proofs": stats, "seconds": steps, "splits": {SPLIT: {"mean": mean, "paradigms": paradigms(scores), "workloads": scores}}}
-    print(f"\n{'mean by paradigm':32}" + "".join(f"{c:>10}" for c in (*bench.PLACES, "explained", "scalar")))
+    shown = (*bench.PLACES, *bench.EXPLAINED[::-1], "explained", *bench.WITHOUT, "fast+", "pieces+", "scalar")
+    print(f"\n{'mean by paradigm':32}" + "".join(f"{'one law' if c == 'known' else c:>10}" for c in shown))
     for p, r in results["splits"][SPLIT]["paradigms"].items():
-        print(f"{PARADIGMS[p]:32}" + "".join(f"{r[c]:10.1f}" for c in (*bench.PLACES, "explained", "scalar")) + f"   {r['workloads']} workloads")
+        print(f"{PARADIGMS[p]:32}" + "".join(f"{r[c]:10.1f}" for c in shown) + f"   {r['workloads']} workloads")
     print(f"\n{stats['regions']} different regions, {stats['proved_now']} proved now in {stats['wall']} s ({stats['cpu']} CPU s, {a.workers} workers), {stats['over_budget']} over the budget of {a.budget} s in some plug-in")
     (OUT / "results.json").write_text(json.dumps(results, indent=1) + "\n")
     if a.against:

@@ -900,7 +900,7 @@ class Builder:
         if op == "not":
             return self.inv(x)
         if op == "freeze":
-            return x
+            raise ValueError("freeze depends on whether its operand has a value: see `no_value` and `frozen`")
         if op == "ite":
             return self.ite(x, y, a[2])
         if op == "zext":
@@ -981,6 +981,46 @@ class Builder:
             top = self.const(n, 1 << (n - 1))
             return self.ite(ov, self.ite(self.ext(r, big - 1, 1), top, self.inv(top)), low)
         raise ValueError(f"operator {op}")
+
+    def frozen(self, x, gone, name):
+        """`freeze x`: x where the source gives it a value, and any value where it does not. `gone` is what `no_value` says about x. The
+        name belongs to this freeze in this turn: whoever looks at it sees the same value, and nothing else is known about it."""
+        return x if gone is None else self.ite(gone, self.sym(name, x.w), x)
+
+    def no_value(self, op, w, a, below, flags):
+        """When may the source leave the result of a node open, because it is poison? One bit, or None for never. `below` has the same answer
+        for each operand. This is the opposite of `no_poison`: there it does no harm to leave a flag out, here it does. So whatever
+        cannot be said exactly counts as open, and so do the promises that the contract does not write down (abs, ctlz, cttz)."""
+        x, y = a[0], a[1] if len(a) > 1 else None
+        if op == "freeze":
+            return None
+        if op == "ite":  # the side that is not taken does not matter
+            sides = [None if t is None else self.and_(c, t) for c, t in zip((self.const(1, 1), x, self.inv(x)), below)]
+        else:
+            sides = below
+        out = [t for t in sides if t is not None]
+        if op in ("shl", "lshr", "ashr", "ushl_sat", "sshl_sat"):
+            out.append(self.ule(self.const(y.w, w), y) if w <= mask(y.w) else self.const(1, 0))
+        elif op == "abs":
+            out.append(self.eq(x, self.const(w, 1 << w - 1)))
+        elif op in ("ctlz", "cttz"):
+            out.append(self.eq(x, self.const(x.w, 0)))
+        out += [self._broken(op, w, a, f) for f in flags]
+        gone = self.any(out)
+        return None if gone.op == "const" and not gone.val else gone
+
+    def _broken(self, op, w, a, flag):
+        """When does the promise of this flag not hold? Always, as far as anybody knows, if that is not worked out here."""
+        x, y = a[0], a[1] if len(a) > 1 else None
+        fixed = y is not None and y.op == "const"
+        if op in ("add", "sub") and flag in ("nuw", "nsw") or op == "trunc" and flag in ("nuw", "nsw") or (op, flag) in (("or", "disjoint"), ("zext", "nneg"), ("gep", "nuw")) or \
+                flag in ("nuw", "nsw") and (op == "mul" and (fixed or x.op == "const") or op == "shl" and fixed and y.val < w):
+            return self.inv(self.no_poison(op, w, a, [flag]))
+        if flag == "samesign":
+            return self.xor(self.ext(x, x.w - 1, 1), self.ext(y, y.w - 1, 1))
+        if flag == "exact" and op in ("lshr", "ashr") and fixed and y.val < w:
+            return self.inv(self.eq(self.ext(x, 0, y.val), self.const(y.val, 0))) if y.val else self.const(1, 0)
+        return self.const(1, 1)
 
     def _between(self, x, lo, hi):
         """lo <= x <= hi as signed numbers, for bounds that need not fit the width."""

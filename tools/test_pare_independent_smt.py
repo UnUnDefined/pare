@@ -164,7 +164,7 @@ class Words(unittest.TestCase):
                 if op in ("udiv", "urem", "sdiv", "srem") and not v[1]:
                     continue
                 s = second.Script()
-                self.assertEqual(value_of(s, second.operator(s, op, r, [second.num(x, y) for x, y in zip(ws, v)])), b.apply(op, r, [b.const(x, y) for x, y in zip(ws, v)]).val, (op, ws, v))
+                self.assertEqual(value_of(s, second.operator(s, op, r, [second.num(x, y) for x, y in zip(ws, v)])), v[0] if op == "freeze" else b.apply(op, r, [b.const(x, y) for x, y in zip(ws, v)]).val, (op, ws, v))
                 seen[op] += 1
         self.assertEqual(set(seen), set(schema.OPS))
 

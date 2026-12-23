@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Layer 1 tests: the live rustc plugin, the contracts it writes, and what they are good for.
 
-    python3 -B tools/test_pare_contract.py [-v] [name filter]
+    python3 -B tools/test_pare_contract.py [-v] [--workers N] [name filter]        at most and by default 6 processes
 
 Everything runs against `rustc -Zllvm-plugins` or the matching `opt`. Work files go to target/.
 """
@@ -19,6 +19,7 @@ import random
 import shutil
 import subprocess
 import sys
+import types
 import unittest
 import zlib
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
@@ -590,7 +591,7 @@ define i32 @uses_memcmp(ptr %a, ptr %b, i64 %n) {
 # -- running the compiler ----------------------------------------------------------------------
 
 WORK = ROOT / "target/pare-contract-tests"
-CORES = max(2, min(12, (os.cpu_count() or 4) // 2))
+CORES = 6  # --workers N. Never more than that: the workstation does not survive it
 RUST = ["rustc", "--edition=2021", "--cap-lints=allow", "-Cpanic=abort", "-Ccodegen-units=1"]
 
 
@@ -1360,7 +1361,7 @@ def meaning(op, w, n, v, widths):
 
 
 def random_node(rng, b, pool, concrete=True):
-    op = rng.choice([o for o in schema.OPS if o not in ("gep", "crc32c")])
+    op = rng.choice([o for o in schema.OPS if o not in ("gep", "crc32c", "freeze")])
     shape = schema.OPS[op]
     first = rng.choice([p for p in pool if p[0].w == 1] or [None]) if shape[0] == "1" else rng.choice(pool)
     if first is None:
@@ -1521,7 +1522,7 @@ def operator_cases(b, w):
     x, y, z, c = (b.sym(n, k) for n, k in (("x", w), ("y", w), ("z", w), ("c", 1)))
     consts = [b.const(w, v) for v in sorted({v & mask(w) for v in (0, 1, 3, w - 1, w // 2, 1 << w - 1, mask(w), mask(w) >> 1)})]
     for op, shape in schema.OPS.items():
-        if op == "bswap" and w % 16 or op == "crc32c" and w != 32:
+        if op == "bswap" and w % 16 or op == "crc32c" and w != 32 or op == "freeze":  # what that gives is no matter of its operand's bits, see test_no_value
             continue
         if op == "crc32c":  # a byte. More bytes are several such steps, see test_crc32c_of_more_bytes
             yield op, w, [x, b.sym("data", 8)]
@@ -1573,6 +1574,34 @@ def job_operators(w, part=0, parts=1):
     return asked, [repr(x) for x in wrong]
 
 
+NEVER_POISON = {  # (operator, flag) that `no_poison` says nothing about -> when the result has a value
+    ("lshr", "exact"): "(= (bvshl (bvlshr x y) y) x)", ("ashr", "exact"): "(= (bvshl (bvashr x y) y) x)", ("udiv", "exact"): "(= (bvmul (bvudiv x y) y) x)", ("sdiv", "exact"): "(= (bvmul (bvsdiv x y) y) x)",
+    **{(op, "samesign"): "(= (bvslt x {zero}) (bvslt y {zero}))" for op in ("eq", "ne", "ult", "ule", "slt", "sle")},
+    ("abs", None): "(distinct x {least})", ("ctlz", None): "(distinct x {zero})", ("cttz", None): "(distinct x {zero})", **{(op, None): "(bvult y {width})" for op in ("shl", "lshr", "ashr", "ushl_sat", "sshl_sat")}}
+
+
+def job_no_value(w):
+    """Is there an input for which `Builder.no_value` says that a node has a value, and the source gives it none? (asked, [those]). No
+    operand is poison here. Then with one that is: the result is poison too, unless a choice does not take it."""
+    asked, wrong, b = 0, [], terms.Builder()
+    for op, r, a in operator_cases(b, w):
+        for flag in [f for o, f in (*SMT_FLAGS, *NEVER_POISON) if o == op]:
+            asked += 1
+            gone = b.no_value(op, r, a, [None] * len(a), [flag] if flag else [])
+            text = NEVER_POISON.get((op, flag))
+            holds = text.format(zero=f"(_ bv0 {w})", least=f"(_ bv{1 << w - 1} {w})", width=f"(_ bv{w % (1 << w)} {w})" if w > 1 else "#b1") if text else flag_meaning(op, flag, r, a[0].w)
+            answer = ask_text([b.inv(gone)] if gone is not None else [], dict(zip("xyz", a)), [f"(not {holds})"])
+            if answer != "unsat":
+                wrong.append((op, flag, r, a, answer))
+        bad = [b.sym(f"bad{i}", 1) for i in range(len(a))]
+        gone = b.no_value(op, r, a, bad, [])
+        taken = [b.const(1, 1), a[0], b.inv(a[0])] if op == "ite" else [b.const(1, 1)] * len(a)
+        asked += 1
+        if gone is None or not verify.prove(b, [b.any([b.and_(x, t) for x, t in zip(bad, taken)])], gone, verify.Stats()):
+            wrong.append((op, "operand", r, a))
+    return asked, [repr(x) for x in wrong]
+
+
 REWRITER = ("_lin", "_leaves", "_both", "_each", "_fixed", "most", "combine", "scale", "mul", "_factors", "xor", "inv", "and_", "or_", "_under", "ext", "_ext", "_above", "_side_by_side",
             "_carry", "zext", "sext", "concat", "eq", "_key", "ult", "ule", "slt", "ite", "_mk", "apply")  # methods of Builder that decide what a term is written as
 
@@ -1588,6 +1617,7 @@ def lines_reached(run):
     m.use_tool_id(m.COVERAGE_ID, "rules")
     try:
         m.register_callback(m.COVERAGE_ID, m.events.LINE, lambda code, line: seen.add(line) or m.DISABLE)
+        m.restart_events()  # lines that an earlier job of this process has seen are switched on again
         for code in codes:
             m.set_local_events(m.COVERAGE_ID, code, m.events.LINE)
         out = run()
@@ -1635,7 +1665,7 @@ def provoke(b, rng, w, turns):
 
 
 def random_operator(b, rng, x, y, z):
-    op = rng.choice([o for o, shape in schema.OPS.items() if shape in ("WW", "==", "W", "WWW") and o not in ("gep", "sdiv", "srem", "smul_ov", "umul_ov") and (o != "bswap" or not x.w % 16) and (o not in ("ctpop", "ctlz", "cttz") or x.w <= 16)])
+    op = rng.choice([o for o, shape in schema.OPS.items() if shape in ("WW", "==", "W", "WWW") and o not in ("gep", "sdiv", "srem", "smul_ov", "umul_ov", "freeze") and (o != "bswap" or not x.w % 16) and (o not in ("ctpop", "ctlz", "cttz") or x.w <= 16)])
     return b.apply(op, 1 if schema.OPS[op] == "==" else x.w, [x, y, z][:len(schema.OPS[op].replace("==", "WW"))])
 
 
@@ -1711,6 +1741,15 @@ class Rewriter(unittest.TestCase):
                     c = c >> 1 ^ (0x82f63b78 if (c ^ y >> i) & 1 else 0)
                 self.assertEqual(term_value(t, {"x": x, "y": y}), c)
 
+    def test_no_value(self):
+        """`freeze` gives any value where its operand has none, so none of those inputs may be missed."""
+        for w, (asked, wrong) in zip((8, 16), together([(job_no_value, w) for w in (8, 16)])):
+            self.assertEqual(wrong, [], w)
+            self.assertGreater(asked, 400)
+        b = terms.Builder()
+        with self.assertRaises(ValueError):  # nobody gets the operand itself by mistake
+            b.apply("freeze", 8, [b.sym("x", 8)])
+
     def test_every_rule_in_both_solvers(self):
         jobs = [(job_rules, w, seed, 50) for w in RULE_WIDTHS for seed in (1, 2, 3)]
         got = together(jobs)
@@ -1729,6 +1768,106 @@ class Rewriter(unittest.TestCase):
         for what, noticed in zip(WRONG_RULES, together([(job_wrong_rule, n, w) for n, w in zip(names, WRONG_RULES)])):
             with self.subTest(what):
                 self.assertTrue(noticed)
+
+
+FROZEN_IR = """
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+declare void @panic() noreturn
+""" + "".join(f"""
+define i8 @{name}(i8 noundef %x, ptr noundef nonnull %p) {{
+  %s = {what} i8 %x, 1
+{more}  %f = freeze i8 %s
+  %t = add i8 %x, 1
+  %c = icmp ne i8 %f, %t
+  br i1 %c, label %bad, label %ok
+bad:
+  call void @panic()
+  unreachable
+ok:
+  ret i8 %f
+}}
+""" for name, what, more in (("plain", "add", ""), ("signed", "add nsw", ""), ("unsigned", "add nuw", ""),
+                             ("used", "add nsw", "  %w = sext i8 %s to i64\n  %q = getelementptr i8, ptr %p, i64 %w\n  store i8 0, ptr %q\n")))
+
+
+def frozen_sketch(flag=None, op="add", fact=None, limits=None):
+    """fn f(x: u8) { let y = x + 1 (with this flag); if freeze(y) != x + 1 { panic!() } x }. `fact`: when y is known to have a value."""
+    arg = {"w": 8, "ptr": False, "nonnull": False, "noundef": True, "noalias": False, "readonly": False, "dereferenceable": 0}
+    s = hacks.Sketch(types.SimpleNamespace(contract={"args": [{**arg, **({"range": limits} if limits else {})}]}, id="frozen"))
+    x, one = s.arg(0), s.const(8, 1)
+    if op == "add":
+        y = s.node("add", 8, x, one)
+        same = s.node("sub", 8, x, s.const(8, 255))
+    else:  # x < 1, which is the same as x == 0
+        y = s.node(op, 1, x, one)
+        same = s.node("eq", 1, x, s.const(8, 0))
+    if flag:
+        s.nodes[y]["f"] = [flag]
+    root = s.node("freeze", s.nodes[y]["w"], y)
+    c = s.contract([x], s.node("ne", 1, root, same))
+    c["body"]["no_poison_facts"] = [[y, s.const(1, 1) if fact is True else fact(s, x)]] if fact else []
+    return schema.validate(c), root, same
+
+
+def job_frozen(kind, more):
+    """What four translations of a contract think of `freeze(y) == x + 1`: the gate, the two raw ones of mixers.py, both of float_laws.py,
+    and the one of independent_smt.py."""
+    from pare_contract import float_laws, independent_smt, mixers
+    c, root, same = frozen_sketch(**more) if kind == "sketch" else (more, None, None)
+    panic = next(i for i, x in enumerate(c["exits"]) if x["target_kind"] == "noreturn_panic")
+    never = hacks.gate(region.RegionContract(copy.deepcopy(c)), hacks.Candidate("test", laws.DeadGuard("exit", panic, 0))).proved
+    if root is None:
+        return never
+    try:
+        mixers.Second(c, verify.Stats()).equal(lambda raw: raw.value(root), lambda raw: raw.value(same), "")
+        raw = True
+    except laws.Refused:
+        raw = False
+    floats = []
+    for kind in (float_laws.OnBitwuzla, float_laws.OnZ3):
+        e = kind(c)
+        floats.append(e.ask([*e.facts(True), e.no(e.is_bit(e.node(c["exits"][1]["cond"]), 0))], 5000)[0] == "unsat")
+    second = independent_smt.Claims(c).check("DeadGuard", {"what": "exit", "index": 1, "value": 0})[0]
+    return never, raw, *floats, second == "agreed"
+
+
+class Frozen(unittest.TestCase):
+    """`freeze x` is x only where x has a value. Where x is poison it is any value, so a panic behind `freeze(x +nsw 1) != x + 1` can happen."""
+
+    def test_a_panic_that_poison_can_reach_is_not_dead(self):
+        c = by_function(run_opt("frozen", FROZEN_IR))
+        jobs = {n: (job_frozen, "contract", c[n]) for n in ("plain", "signed", "unsigned", "used")}
+        got = dict(zip(jobs, together(list(jobs.values()))))
+        # In `used` the sum is part of an address that is written to: were it poison, the program would be undefined anyway.
+        self.assertEqual(got, {"plain": True, "signed": False, "unsigned": False, "used": True})
+        self.assertTrue(c["used"]["body"]["no_poison_facts"])
+
+    def test_every_translation_agrees(self):
+        yes, no = [{}, {"flag": "nsw", "fact": True}, {"op": "ult"}], [{"flag": "nsw"}, {"flag": "nuw"}, {"op": "ult", "flag": "samesign"}, {"flag": "nsw", "fact": lambda s, x: s.node("ult", 1, x, s.const(8, 9))}]
+        half = [{"flag": "nsw", "limits": ["0", "100"]}, {"flag": "nsw", "fact": lambda s, x: s.node("ult", 1, x, s.const(8, 200))}]  # the numbers rule the poison out, and a look at the flags alone does not see it
+        for some, right in ((yes, True), (no, False)):
+            for more in some:
+                with self.subTest(right=right, **more):
+                    self.assertEqual(job_frozen("sketch", more), (right,) * 5)
+        for more in half:
+            with self.subTest(**more):
+                got = job_frozen("sketch", more)
+                self.assertEqual((got[0], got[4]), (True, True))
+                self.assertFalse(any(got[1:4]), "the raw translations are careful and say no")
+
+    def test_one_value_for_each_freeze_and_turn(self):
+        c, root, _ = frozen_sketch("nsw")
+        b = verify.Builder()
+        r = verify.Region(c, b)
+        frames = [{"turn": b.sym(k, 64).id} for k in ("K", "K1")]
+        first, again, later_ = (r.value(root, {}, f) for f in (frames[0], frames[0], frames[1]))
+        self.assertIs(first, again)
+        self.assertIsNot(first, later_)
+        self.assertEqual(schema.unsure(c), {root})
+
+    def test_a_loop_family_is_not_claimed(self):
+        self.assertFalse(recognize.plausible({"kind": "loop", "contract_complete": True, "metadata": {}, **{k: v for k, v in frozen_sketch("nsw")[0].items() if k in ("body", "effects")}}))
 
 
 class Schema(unittest.TestCase):
@@ -2564,10 +2703,14 @@ def job_associative(op, w):
 
 def job_strict_same(a, b):
     """(do they do the same, what was counted) with both solvers behind every step and goal."""
+    old = verify.TIMEOUT_MS
     verify.TIMEOUT_MS, verify.STRICT_SMT = 4000, True
     verify.STRICT_LOG.clear()
-    r = (verify.equivalent if a["kind"] == "loop" else verify.replaces)(a, b)
-    return r.equivalent, dict(verify.STRICT_LOG)
+    try:
+        r = (verify.equivalent if a["kind"] == "loop" else verify.replaces)(a, b)
+        return r.equivalent, dict(verify.STRICT_LOG)
+    finally:  # the next job of this process has not asked for it
+        verify.TIMEOUT_MS, verify.STRICT_SMT = old, False
 
 
 def job_audit(c, claim):
@@ -2654,7 +2797,7 @@ class Discovery(unittest.TestCase):
 
     def test_damaged_claims_are_refused(self):
         """Every proved claim agrees with concrete runs. Of the damaged ones none that a run contradicts gets through."""
-        cases = [(k, claim, c) for k in self.found if k[1] == "2" for _, says, _, claim, _ in self.found[k].result()[0] for c in [self.found[k].result()[1]] if says != "Named"]
+        cases = [(k, claim, c) for k in self.found if k[1] == "2" for _, says, _, claim, _ in self.found[k].result()[0] for c in [self.found[k].result()[1]] if says != "Named" and says not in census.NEWER]  # those have judges of their own
         self.assertGreater(len(cases), 60)
         tally = {}
         for (key, claim, _), (r, *_) in zip(cases, together([(job_audit, c, claim) for _, claim, c in cases])):
@@ -3949,6 +4092,9 @@ DEEP_RS = r"""
 #[no_mangle] pub fn two_totals(a: &[u32], b: &[u32]) -> u32 { if a.len() > b.len() { total(a) ^ total(b) } else { total(a) } }
 #[inline(never)] fn stirred(s: &[u32]) -> u32 { let mut t = 7u32; for &b in s { t = (t.wrapping_mul(0x9e3779b1) ^ b).rotate_left(5).wrapping_mul(b | 1).wrapping_add(t >> 7) ^ t.rotate_left(b & 15) & (b + 3) | 1; } t }
 #[no_mangle] pub fn total_or_stirred(a: &[u32], b: &[u32]) -> u32 { if a.len() > b.len() { total(a) ^ stirred(b) } else { total(a) } }
+#[inline(always)] fn round(t: u32, b: u32, k: u32) -> u32 { (t.wrapping_mul(k) ^ b).rotate_left(t & 31).wrapping_mul(b | k).wrapping_add(t >> (b & 15)) ^ t.rotate_left(b >> 27) & (b + k) }
+#[inline(never)] fn churned(s: &[u32]) -> u32 { let (mut t, mut u) = (7u32, 9u32); for &b in s { let mut k = 0x9e3779b1u32; for _ in 0..8 { let v = round(t, b ^ u, k); u = round(u, t, !k); t = v; k = k.wrapping_mul(5) + 1; } } t ^ u }
+#[no_mangle] pub fn total_or_churned(a: &[u32], b: &[u32]) -> u32 { if a.len() > b.len() { total(a) ^ churned(b) } else { total(a) } }
 """
 
 
@@ -4048,7 +4194,7 @@ def job_texts(contract, seed, count):
     first = [b.sym(n, w) for n, w in widths.items()]
     reader.kinds.update({t.id: "fresh" for t in first})
     envs = [{n: value(rng, w) for n, w in widths.items()} for _ in range(60)]
-    ops = [o for o in schema.OPS if o not in ("gep", "crc32c")]
+    ops = [o for o in schema.OPS if o not in ("gep", "crc32c", "freeze")]
 
     def grown(pool):
         op = rng.choice(ops)
@@ -4323,7 +4469,15 @@ class Deep(unittest.TestCase):
                     self.assertIn(child, r.children)
                     self.assertTrue(x["property"] and x["tier"] != "shape")
                 self.assertEqual(got["tier"], "composed")
-        self.assertIsNone(self.claim("total_or_stirred#fn", "CompositionalLaw")[0], "nobody explains one of the functions")
+        self.assertIsNone(self.claim("total_or_churned#fn", "CompositionalLaw")[0], "nobody explains one of the functions")
+
+    def test_a_law_across_calls_shows_how_weak_its_parts_are(self):
+        """One of the functions stirs without any system. Only `one case` has words for it, and that can be seen from the outside."""
+        for name, weak in (("total_or_stirred#fn", True), ("two_totals#fn", False), ("checksum#fn", False)):
+            claim, summary = self.claim(name, "CompositionalLaw")
+            row = {"proofs": [{"says": "CompositionalLaw", "by": "composed", "what": summary, "claim": json.loads(json.dumps({k: v for k, v in hacks.in_words(claim).items() if k != "claim"}))}]}
+            with self.subTest(region=name):
+                self.assertEqual((census.verdict(row)[0], census.leans_on_newer(row), census.leans_on_one_case(row)), ("composed", weak, weak))
 
     def found_about(self, name):
         return region.RegionContract(self.found[name].result()[1]).digest
@@ -4380,7 +4534,7 @@ class Deep(unittest.TestCase):
 
     def test_the_audit_finds_no_wrong_claim(self):
         """Against concrete runs, and with one thing in each claim damaged at a time."""
-        jobs = [(job_deep_audit, closed(self.regions, n), n, claim) for n in self.names for says, claim, *_ in self.found[n].result()[0] if says != "Named"]
+        jobs = [(job_deep_audit, closed(self.regions, n), n, claim) for n in self.names for says, claim, *_ in self.found[n].result()[0] if says != "Named" and says not in census.NEWER]
         self.assertGreater(len(jobs), 12)
         refused = 0
         for (_, _, name, claim), r in zip(jobs, together(jobs)):
@@ -4467,6 +4621,10 @@ class Deep(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if "--workers" in sys.argv:
+        at = sys.argv.index("--workers")
+        CORES = max(1, min(CORES, int(sys.argv[at + 1])))
+        del sys.argv[at:at + 2]
     ONLY = " ".join(a for a in sys.argv[1:] if not a.startswith("-"))
     if ONLY:  # parts of the suite can run side by side, each in its own directory
         WORK = ROOT / "target/pare-contract-parts" / "-".join("".join(ch if ch.isalnum() else "_" for ch in w) for w in ONLY.split())

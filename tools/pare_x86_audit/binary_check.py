@@ -1288,7 +1288,7 @@ def _crates(name):
 
 def _stamp(name):
     """What a build depends on. A build with another stamp is out of date."""
-    parts = [(ROOT / "llvm-plugin/pare_contract.cpp").read_bytes(), (ROOT / "tools/pare_contract/workloads.rs").read_bytes(), repr(OPTIONS).encode()]
+    parts = [*(f.name.encode() + f.read_bytes() for f in census.plugin_sources()), (ROOT / "tools/pare_contract/workloads.rs").read_bytes(), repr(OPTIONS).encode()]
     for c in _crates(name):
         repo = census.checkout(c)
         parts.append(subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True).stdout if (repo / ".git").exists() else str(repo).encode())

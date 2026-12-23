@@ -13,8 +13,10 @@ answer is judged by `gate`, the same for every plug-in and not theirs to change:
 What a candidate can claim. `SameAs` hands over a contract, usually a much simpler one, and says it can
 take the region's place (functions without loops). `Named` says a loop belongs to one of the families
 of recognize.py. `Law`, `Cover` and `DeadGuard` are defined and proved in laws.py: everything one turn of
-a loop does, an expression that is one machine instruction, a condition that never changes. A new kind
-of claim needs a new branch in `gate`, reviewed like the rest of the checker. A plug-in cannot add one.
+a loop does, an expression that is one machine instruction, a condition that never changes. `PiecewiseLaw` and
+`CompositionalLaw` are in cases.py. The claims of claims.py (`MixerLaw`, `VarlenLaw`, `FloatLaw` and what goes with it) have
+checkers of their own, and `gate` hands them over: `claims.gate` says to whom. A new kind of claim needs a new branch there or
+in `_judge`, reviewed like the rest of the checker. A plug-in cannot add one.
 
 A guarded region is only the fast path of a loop or function. Claims about single turns, expressions and
 conditions hold there too, and every proof says in `requires` that they are about the fast path. Claims
@@ -36,7 +38,7 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pare_contract import cases, laws, proof_cache, recognize, region as regions, schema, verify  # noqa: E402
+from pare_contract import cases, claims, laws, proof_cache, recognize, region as regions, schema, verify  # noqa: E402
 
 
 FAST_PATH = "stays on fast path (no fallback call)"
@@ -56,7 +58,7 @@ class Named:
     detail: dict
 
 
-WHOLE = (Named, laws.Law, cases.PiecewiseLaw, cases.CompositionalLaw)  # claims about everything a region does
+WHOLE = (Named, laws.Law, cases.PiecewiseLaw, cases.CompositionalLaw, *claims.WHOLE)  # claims about everything a region does
 
 
 @dataclass(frozen=True)
@@ -86,7 +88,7 @@ def in_words(claim):
     return [in_words(x) for x in claim] if isinstance(claim, (list, tuple)) else claim
 
 
-CLAIMS = {c.__name__: c for c in (SameAs, Named, laws.Law, laws.Cover, laws.DeadGuard, cases.PiecewiseLaw, cases.CompositionalLaw)}
+CLAIMS = {c.__name__: c for c in (SameAs, Named, laws.Law, laws.Cover, laws.DeadGuard, cases.PiecewiseLaw, cases.CompositionalLaw, *claims.ALL)}
 
 
 def from_words(x):
@@ -111,6 +113,9 @@ def gate(region, candidate):
 
 
 def _judge(region, candidate):
+    theirs = claims.gate(type(candidate.claim))
+    if theirs is not None:
+        return theirs(region, candidate)
     c, stats = region.contract, []
 
     def result(proved, reason, requires=(), summary=None):
@@ -364,9 +369,9 @@ HACKS = (SmallTable(), Families())
 
 def everything():
     """The plug-ins above and the general ones, which import this file."""
-    from pare_contract import acyclic_hacks, algebra, branches, isa_cover
-    return (*HACKS, algebra.LoopAlgebra(), acyclic_hacks.StraightLine(), branches.Branches(), branches.Composed(), acyclic_hacks.BranchlessCodec(), isa_cover.ISACover(),
-            acyclic_hacks.DeadGuardElim())
+    from pare_contract import acyclic_hacks, algebra, branches, float_laws, isa_cover, mixers, varlen
+    return (*HACKS, algebra.LoopAlgebra(), acyclic_hacks.StraightLine(), branches.Branches(), branches.Composed(), *mixers.PLUGINS, *varlen.PLUGINS, *float_laws.PLUGINS,
+            acyclic_hacks.BranchlessCodec(), isa_cover.ISACover(), acyclic_hacks.DeadGuardElim())
 
 
 def main(argv):

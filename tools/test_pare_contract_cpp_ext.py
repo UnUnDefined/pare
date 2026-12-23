@@ -2110,9 +2110,9 @@ class System(unittest.TestCase):
                     seen += c["metadata"]["function"] in ("block_new", "take")
             self.assertEqual(seen, 2)
 
-    def test_floats_are_complete_but_not_explained(self):
-        """The checker takes a rounded number for any value. So a claim about the whole region is refused, even a true one, and
-        a claim about its integers is not."""
+    def test_only_float_laws_explain_floats(self):
+        """The general checker takes a rounded number for any value. So a claim of the other kinds about the whole region is refused, even
+        a true one, and a claim about its integers is not. Laws over floating point have a checker of their own."""
         c = self.new["rounding"]
         self.assertTrue(c["contract_complete"] and schema.has_float(c))
         self.assertEqual(declined(self.old["rounding"]), ["float_op"])
@@ -2120,7 +2120,9 @@ class System(unittest.TestCase):
         ok, why = gate(c, hacks.SameAs(c))[0]
         self.assertFalse(ok)
         self.assertIn("floating point", why)
-        self.assertTrue(all(kind in ("DeadGuard", "Cover") for _, kind, *_ in t.apart(t.job_discover, c)[0]))
+        found = {(by, kind) for by, kind, *_ in t.apart(t.job_discover, c)[0]}
+        self.assertIn(("float_laws", "FloatLaw"), found)
+        self.assertEqual({(by, kind) for by, kind in found if by != "float_laws"} - {("dead_guard", "DeadGuard"), ("isa_cover", "Cover")}, set())
 
     def test_pieces_between_loops_go_through_the_gate(self):
         """A straight_block is code without loops to every plug-in. A shorter version may take its place, a wrong one may not."""

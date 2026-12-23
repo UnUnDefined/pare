@@ -98,7 +98,7 @@ def compile_(where, source, arm, manifest=None, more=None, name="t"):
 def planned(where, source, name="t"):
     """Compiled with both plugins looking on, and the manifest that follows from it."""
     so, _ = compile_(where, source, "record", name=name)
-    m = planner.plan(where / "record/contracts", where / "record/record", workers=3)
+    m = planner.plan(where / "record/contracts", where / "record/record", workers=3, with_tables=True)
     path = where / "hints.json"
     path.write_text(planner.seal(m))
     return so, m, path
@@ -234,6 +234,16 @@ class Hints(unittest.TestCase):
             for arm in ("facts", "hints", "assume", "bare"):
                 self.assertEqual(call(libs[arm], name, values, k), want, (arm, name, len(values), k))
         self.assertEqual(panics, dict.fromkeys(TWICE, {True, False}))
+
+    def test_no_tables_unless_asked_for(self):
+        """Without the option there are the same hints, and no table."""
+        _, m, _ = everything()
+        plain = planner.plan(WORK / "main/record/contracts", WORK / "main/record/record", workers=3)
+        rest = lambda m: {(f["function"], h["id"], h["kind"]) for f in m["functions"] for h in f["hints"] if h["kind"] != "table"}  # noqa: E731
+        self.assertGreater(m["summary"]["table"], 0)
+        self.assertNotIn("table", plain["summary"])
+        self.assertEqual(rest(plain), rest(m))
+        self.assertEqual(sum(len(f["hints"]) for f in plain["functions"]), len(rest(m)))
 
     def test_table(self):
         """Branches became one load, and the table is right for each of its 256 entries, alone and after another one."""

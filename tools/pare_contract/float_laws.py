@@ -39,7 +39,6 @@ import json
 import struct
 import sys
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -49,6 +48,7 @@ import bitwuzla  # noqa: E402
 import z3  # noqa: E402
 
 from pare_contract import branches, hacks, laws, region as regions, schema, verify  # noqa: E402
+from pare_contract.claims import FLOATS, FloatDeadGuard, FloatEqual, FloatIdentity, FloatLaw, FloatNest  # noqa: E402
 
 LIMIT, TOTAL = laws.LIMIT, laws.TOTAL  # the same measure of "short" as for integers
 QUICK_MS = 5000  # for a question with unknown functions. Those that hold take milliseconds.
@@ -82,42 +82,7 @@ def need(ok, why):
 
 # -- claims ----------------------------------------------------------------------------------------------------
 
-@dataclass(frozen=True)
-class FloatLaw:
-    """`states`: (number of the carried value, lanes). `outputs`: (what, i, j, lanes). Lanes are formulas for the bits of
-    a value from the lowest up, usually one. Every carried value and every output the region has must be there."""
-    states: tuple = ()
-    outputs: tuple = ()
-
-
-@dataclass(frozen=True)
-class FloatNest:
-    outer: FloatLaw
-    parts: tuple = ()  # (number of the effect that runs a region, a claim that says all about that region)
-
-
-@dataclass(frozen=True)
-class FloatIdentity:
-    node: int
-    formula: tuple  # over any nodes of the region
-
-
-@dataclass(frozen=True)
-class FloatDeadGuard:
-    what: str  # "exit", "effect" or "node"
-    index: int
-    value: int = 0  # what the condition always is
-    invariants: tuple = ()  # (carried value, "not negative" or "not nan"): proved by induction and then used
-
-
-@dataclass(frozen=True)
-class FloatEqual:
-    left: tuple
-    right: tuple  # formulas over ("in", width, name)
-    assume: tuple = ()  # formulas of one bit that hold
-
-
-CLAIMS = (FloatLaw, FloatNest, FloatIdentity, FloatDeadGuard, FloatEqual)
+CLAIMS = FLOATS  # claims.py says what is in them
 INVARIANTS = ("not negative", "not nan")
 
 
@@ -232,7 +197,7 @@ class OnBitwuzla:
 
     def __init__(self, contract=None, exact=()):
         """`exact`: the nodes whose rounding operation is the real one, True for all of them and those in formulas."""
-        self.t, self.c, self.exact = bitwuzla.TermManager(), contract, exact
+        self.t, self.c, self.exact, self.unsure = bitwuzla.TermManager(), contract, exact, schema.unsure(contract) if contract else ()
         self.nodes = contract["body"]["nodes"] if contract else []
         self.memo, self.side, self.inputs, self.count, self.functions, self.formulas = {}, [], {}, 0, {}, {}
 
@@ -379,8 +344,10 @@ class OnBitwuzla:
                 continue
             if n["op"] == "const":
                 self.memo[j] = self.of_bits(n["w"], self.num(n["w"], int(n["v"])))
-            elif "a" not in n:
-                key = f"{n['op']}{n.get('x', '')}" if n["op"] not in ("undef", "call_exit", "call_out", "loopout") else f"{n['op']}{j}"
+            elif n["op"] == "freeze" and j not in self.unsure:
+                self.memo[j] = self.memo[n["a"][0]]
+            elif "a" not in n or n["op"] == "freeze":  # any value, if there may be none to freeze
+                key = f"{n['op']}{n.get('x', '')}" if n["op"] not in ("undef", "call_exit", "call_out", "loopout", "freeze") else f"{n['op']}{j}"
                 self.memo[j] = self.of_bits(n["w"], self.inputs[key] if key in self.inputs else self.unknown(n["w"], key))
             else:
                 a = [self.memo[k] for k in n["a"]]
@@ -444,8 +411,8 @@ class OnBitwuzla:
         if op in schema.IEEE:
             return self.ieee(op, w, a, pred, exact)
         x = a[0]
-        if op == "freeze":
-            return x
+        if op == "freeze":  # only `node` can say what it gives
+            raise NotImplementedError
         r = self.packed(op, w, a)
         if r is not None:
             return r
@@ -738,7 +705,7 @@ class OnZ3:
              "srem": z3.SRem, "and": lambda x, y: x & y, "or": lambda x, y: x | y, "xor": lambda x, y: x ^ y, "shl": lambda x, y: x << y, "lshr": z3.LShR, "ashr": lambda x, y: x >> y}
 
     def __init__(self, contract=None, exact=()):
-        self.contract, self.exact = contract, exact
+        self.contract, self.exact, self.unsure = contract, exact, schema.unsure(contract) if contract else ()
         self.known, self.given, self.names, self.fresh, self.seen = {}, [], {}, 0, {}
 
     # patterns
@@ -892,8 +859,10 @@ class OnZ3:
             return z3.BitVecVal(int(n["v"]), w), None, False
         if op == "livein" and a:
             return a[0]
-        if "a" not in n:
-            own = op in ("undef", "call_exit", "call_out", "loopout")  # one of its own for each node
+        if op == "freeze" and j not in self.unsure:
+            return a[0]
+        if "a" not in n or op == "freeze":
+            own = op in ("undef", "call_exit", "call_out", "loopout", "freeze")  # one of its own for each node
             name = f"{op}{j}" if own else f"{op}{n.get('x', '')}"
             return self.names.get(name, None) if name in self.names else self.symbol(w, name), None, False
         try:
@@ -954,8 +923,8 @@ class OnZ3:
         if op in schema.IEEE:
             r = self.rounded(op, w, [v[0] if op in ("sitofp", "uitofp") else self.read(v) for v in a], exact)
             return (r, None, False) if op in TO_INT or op in ("sitofp", "uitofp") else self.result(self.number(r))
-        if op == "freeze":
-            return a[0]
+        if op == "freeze":  # only `meaning` can say what it gives
+            raise NotImplementedError
         tainted = any(v[2] for v in a)
         r = self.moved(op, w, a)
         if r is not None:
@@ -1374,7 +1343,7 @@ def touches(nodes, n):
 
 class Shape:
     """What there is to describe in a region, read off the JSON."""
-    VARY = {"phi", "load", "iter", "mem_result", "call_exit", "call_out", "exit", "loopout"}
+    VARY = {"phi", "load", "iter", "mem_result", "call_exit", "call_out", "exit", "loopout", "undef"}
 
     def __init__(self, contract):
         self.c, self.nodes = contract, contract["body"]["nodes"]
@@ -1382,13 +1351,14 @@ class Shape:
         self.phis = contract["body"].get("phis", [])
         self.state = {p["node"]: i for i, p in enumerate(self.phis)}
         self.vary = []  # does it change from turn to turn? Without a loop: is it computed from anything but constants?
-        for n in self.nodes:
-            own = n["op"] in self.VARY or n["op"] == "phi" or not self.loop and n["op"] == "arg"
+        self.unsure = schema.unsure(contract)
+        for i, n in enumerate(self.nodes):
+            own = n["op"] in self.VARY or n["op"] == "phi" or not self.loop and n["op"] == "arg" or i in self.unsure
             self.vary.append(own or any(self.vary[a] for a in n.get("a", ())))
 
     def leaf(self, i):
         """What a formula of a FloatLaw may name: where data comes in, and what is the same in every turn."""
-        return type(i) is int and ("a" not in self.nodes[i] or not self.vary[i])
+        return type(i) is int and ("a" not in self.nodes[i] or i in self.unsure or not self.vary[i])
 
     def moving(self):
         """Carried values that are not known already: start + turn * step is proved by verify.check_self."""
@@ -1891,7 +1861,7 @@ class Speller:
             known[i] = v
             n = self.nodes[i]
             op, a = n["op"], n.get("a", ())
-            if op == "not" or op == "freeze":
+            if op == "not" or op == "freeze" and i not in self.s.unsure:
                 stack.append((a[0], v ^ (op == "not")))
             elif op in ("and", "or"):
                 if v == (op == "and"):
@@ -2156,7 +2126,7 @@ class FloatLawHack(hacks.RegionHack):
             return None
         parts = []
         for i, child in zip((i for i, e in enumerate(region.contract["effects"]) if e["kind"] in schema.CALLS), region.children):
-            claim = self.in_full(child) if child.has_float else branches.in_full(child)
+            claim = branches.in_full(child)  # which asks `in_full` below if the child computes with floating point
             if claim is None:
                 return None
             parts.append((i, claim))

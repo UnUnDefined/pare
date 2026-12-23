@@ -139,6 +139,39 @@ def check_operator(op, w, got, where):
         need(w == 32 and got[1] in (8, 16, 32, 64), f"{where}: crc32c widths")
 
 
+LOOSE = {"nuw", "nsw", "exact", "disjoint", "nneg", "samesign", "inbounds"}  # flags that make poison where they do not hold
+SHIFTS = {"shl", "lshr", "ashr", "ushl_sat", "sshl_sat"}  # poison if the amount is too large
+
+
+def unsure(c):
+    """The `freeze` nodes that may stand for any value, because what they freeze may be poison or undefined. Read off the contract without a
+    solver, for those who translate it a second time. In doubt the answer is yes: a flag that is not known to hold in every turn, a shift by an
+    unknown amount, and what the contract does not write down (abs, ctlz and cttz can come with a promise). Loads, arguments and results of
+    calls count as values."""
+    nodes, live = c["body"]["nodes"], c.get("live_ins", ())
+    kept = {i for i, g in c["body"]["no_poison_facts"] if nodes[g].get("v") == "1"}
+
+    def open_(top):
+        seen, stack = set(), [(top, True)]
+        while stack:
+            i, inside = stack.pop()
+            if (i, inside) in seen:
+                continue
+            seen.add((i, inside))
+            n = nodes[i]
+            op, a = n["op"], n.get("a", ())
+            if op == "livein" and live[n["x"]]["def"] is not None:
+                stack.append((live[n["x"]]["def"], False))  # before the loop, where the facts about a turn say nothing
+            if op == "freeze" or inside and i in kept:
+                continue
+            by = nodes[a[1]] if op in SHIFTS else None
+            if op == "undef" or op in IEEE or op in ("abs", "ctlz", "cttz") or LOOSE.intersection(n.get("f", ())) or by and not (by["op"] == "const" and int(by["v"]) < n["w"]):
+                return True
+            stack += [(k, inside) for k in a]
+        return False
+    return {i for i, n in enumerate(nodes) if n["op"] == "freeze" and open_(n["a"][0])}
+
+
 def has_float(c):
     """Does it compute with floating point? The checker takes such a result for any value at all, new each time."""
     return any(n["op"] in IEEE for n in c.get("body", {}).get("nodes", ()))

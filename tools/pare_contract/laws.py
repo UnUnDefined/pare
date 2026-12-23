@@ -218,7 +218,7 @@ class Model:
         if op == "concat":
             need(args and sum(a.w for a in args) == w, "formula: concat")
             return b.concat(*args)
-        need(op in schema.OPS and len(args) == len(schema.OPS[op]), f"formula: operator {op}")
+        need(op in schema.OPS and op != "freeze" and len(args) == len(schema.OPS[op]), f"formula: operator {op}")
         try:
             schema.check_operator(op, w, [a.w for a in args], "formula")
         except schema.SchemaError as e:

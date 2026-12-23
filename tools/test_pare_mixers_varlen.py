@@ -2,7 +2,8 @@
 """Tests of `pare_contract/mixers.py` and `pare_contract/varlen.py`.
 
     python3 -B tools/test_pare_mixers_varlen.py [-v] [Class ...]
-    python3 -B tools/test_pare_mixers_varlen.py --coverage      what both add to target/pare-bench-runtime/results.json
+    python3 -B tools/test_pare_mixers_varlen.py --targets [DIR] write target/scratch/targets.json, from the profiles of runtime_bench.py in DIR
+    python3 -B tools/test_pare_mixers_varlen.py --coverage      what both find in target/pare-bench-runtime/results.json with more time
     python3 -B tools/test_pare_mixers_varlen.py --audit         Corruption for every claim that --coverage counts
 
     Synthetic    small Rust loops with made-up constants, compiled here with the live plugin. The claims are run against the machine code.
@@ -11,6 +12,7 @@
     Names        the same with every name replaced by a random one: same claims, same proofs
     Corruption   every number, operator and condition of every proved claim changed, every part left out: nothing false may be accepted
     FastPath     what is known about a fast path never passes for the whole loop, not even if the contract is tampered with
+    Wired        `hacks.gate` and `hacks.discover` give the same proofs, claims survive as JSON, and claims about loops inside are used
 
 `Judge` is a second opinion on claims. It shares no code with the checker: it runs contracts on plain integers and says once more, in
 its own words, what every claim means. At most WORKERS processes run at any time. Work files go to target/pare-mixers-varlen-tests.
@@ -26,6 +28,7 @@ import re
 import shutil
 import signal
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -169,7 +172,7 @@ def explain(contract, near):
         for h in (*mixers.PLUGINS, *varlen.PLUGINS) if r.usable and r.check().ok else ():
             for candidate in h.propose_all(r) if h.accepts(r) else ():
                 words = json.loads(json.dumps(hacks.in_words(candidate.claim)))
-                p = varlen.verify_extra_claim(r, varlen.from_words(words))
+                p = varlen.verify_extra_claim(r, hacks.from_words(words))
                 if p.proved:
                     return {**out, "claim": words, "hack": h.name, "proof": in_plain(p)}
                 out["refused"].append(p.reason)
@@ -180,7 +183,7 @@ def gate(contract, near, words):
     """What the gate says to a claim in JSON."""
     with verify.one_builder(), laws.deep():
         try:
-            claim = varlen.from_words(words)
+            claim = hacks.from_words(words)
         except (KeyError, TypeError) as e:
             return {"proved": False, "reason": f"no claim: {e!r}", "requires": [], "summary": {}}
         return in_plain(varlen.verify_extra_claim(region_of(contract, near), claim))
@@ -449,7 +452,7 @@ class Judge(audit.Oracle):
     def against(self, words):
         """What a sample shows to be wrong with a claim, or None. Nonsense is wrong as well."""
         try:
-            return self._against(varlen.from_words(words))
+            return self._against(hacks.from_words(words))
         except (KeyError, IndexError, ValueError, TypeError, OverflowError, ZeroDivisionError, AttributeError, laws.Refused) as e:
             return f"makes no sense: {e!r}"
 
@@ -585,7 +588,7 @@ def corrupt(contract, near, words, seed, part, parts):
 def gate_at(r, words):
     with verify.one_builder(), laws.deep():
         try:
-            claim = varlen.from_words(words)
+            claim = hacks.from_words(words)
         except (KeyError, TypeError, ValueError, AttributeError) as e:
             return {"proved": False, "reason": f"no claim: {e!r}"}
         p = varlen.verify_extra_claim(r, claim)
@@ -718,7 +721,7 @@ class Impostors(unittest.TestCase):
     def test_incomplete_and_broken_contracts(self):
         for key in ("four_lanes", "seven"):
             c, near = contract_of(key)
-            claim = varlen.from_words(Shared.proved[key]["claim"])
+            claim = hacks.from_words(Shared.proved[key]["claim"])
 
             def broken(change):
                 """The contract is changed after it was read, so that only the gate can notice."""
@@ -760,7 +763,7 @@ class Impostors(unittest.TestCase):
 class RealCrates(unittest.TestCase):
     def setUp(self):
         if not TARGETS.exists():
-            self.skipTest(f"{TARGETS} is not there: tools/pare_bench has to write it first")
+            self.skipTest(f"{TARGETS} is not there. Run tools/pare_bench/runtime_bench.py, then this file with --targets")
 
     def test_every_target(self):
         """Each loop in REAL has a claim of the kind that is written there, found and proved from scratch."""
@@ -912,8 +915,69 @@ def tampered(contract, near, bad, words):
     with verify.one_builder(), laws.deep():
         r = region_of(contract, near)
         r.contract = bad
-        p = in_plain(varlen.verify_extra_claim(r, varlen.from_words(words)))
+        p = in_plain(varlen.verify_extra_claim(r, hacks.from_words(words)))
     return p["proved"], p["proved"] and audit.harmless(contract, bad)[0], p["summary"].get("scope")
+
+
+class Wired(unittest.TestCase):
+    """The two files as a part of discovery."""
+
+    def test_one_gate(self):
+        """`hacks.gate` says what the gate of these claims says, to true claims and to false ones, with a proof cache and without."""
+        with tempfile.TemporaryDirectory() as d:
+            for key in SYNTHETIC:
+                c, near = contract_of(key)
+                words = Shared.proved[key]["claim"]
+                bad = list({kind: b for kind, *_, b in altered(words, key)}.values())  # one of each kind
+                self.assertTrue(bad)
+                for cache in ({}, {"PARE_CONTRACT_CACHE": d}, {"PARE_CONTRACT_CACHE": d}):
+                    with mock.patch.dict("os.environ", cache), laws.deep():
+                        for x in (words, *bad):
+                            p, q = hacks.gate(region_of(c, near), hacks.Candidate("test", hacks.from_words(x))), gate(c, near, x)
+                            self.assertEqual(in_plain(p), q, key)
+                            self.assertEqual(p.proved, q["proved"])
+                self.assertTrue(gate(c, near, words)["proved"])
+
+    def test_discovery(self):
+        """Discovery ends at the same kind of claim wherever nothing stronger is found, and `census.verdict` calls it by its name."""
+        jobs = [(k, "discovered", contract_of(k)) for k in SYNTHETIC]
+        for key, (says, verdict, newer, claims) in together(jobs).items():
+            law, what, _ = SYNTHETIC[key]
+            with self.subTest(key):
+                self.assertTrue(says)
+                self.assertEqual(claims, 1, "one claim about the whole region is enough")
+                if says == law:
+                    self.assertEqual(verdict, "mixers" if law == "MixerLaw" else "one case" if Shared.proved[key]["proof"]["summary"]["branch_count"] == 1 else "varlen")
+                    self.assertTrue(newer)
+                else:
+                    self.assertIn(verdict, ("identified", "cases", "composed"))
+        self.assertIn("MixerLaw", {x[0] for x in together(jobs).values()})
+        self.assertIn("VarlenLaw", {x[0] for x in together(jobs).values()})
+
+    def test_loops_inside(self):
+        """A loop that runs a mixer is composed of it, and that is not passed off as one of the old kinds."""
+        c = self.nested()
+        outer = next(x for x in c.values() if x["metadata"]["depth"] == 1)
+        says, verdict, newer, _ = discovered(outer, {k: x for k, x in c.items() if x is not outer})
+        self.assertEqual((says, verdict, newer), ("CompositionalLaw", "composed", True))
+
+    def nested(self):
+        where = WORK / "nested"
+        where.mkdir()
+        (where / "in.rs").write_text(RUST.split("macro_rules!")[0] + """#[no_mangle] pub unsafe extern "C" fn blocks(p: *const u32, n: usize, m: usize, out: *mut u32) {
+            let mut j = 0;
+            while j < m { let (mut a, mut b) = (1u32, 2u32); let q = p.add(j * 64); let mut i = 0;
+                while i < n { a = a.wrapping_add(*q.add(i)).rotate_left(11); b = b.wrapping_mul(0x2c1b_3c6d) ^ a; i += 1; } *out.add(j) = a ^ b; j += 1; } }
+            """)
+        base.run([*base.RUST, "-Copt-level=3", f"-Zllvm-plugins={base.plugin()}", where / "in.rs", "-o", where / "lib.so"], {"PARE_CONTRACT_OUT": where, "PARE_CONTRACT_FUNCTION": 1, "PARE_CONTRACT_CALLS": 1})
+        return {x["metadata"]["region_id"]: x for x in schema.load(where)[0] if x["metadata"]["function"] == "blocks" and x["kind"] == "loop"}
+
+
+def discovered(contract, near):
+    """(kind of the claim about the whole region, how census.verdict calls it, does it lean on the newer kinds, number of such claims)"""
+    row = census.discover_region(contract, near)
+    whole = [p["says"] for p in row["proofs"] if hacks.CLAIMS[p["says"]] in hacks.WHOLE and p["what"].get("tier") != "shape"]
+    return whole[0] if whole else None, census.verdict(row)[0], census.leans_on_newer(row), len(whole)
 
 
 # -- coverage ------------------------------------------------------------------------------------
@@ -982,6 +1046,25 @@ def coverage():
     COVERED.write_text(json.dumps({"before": before, "after": after, "new": {k: x | {"weight": weight[k]} for k, x in new.items()}}))
 
 
+def write_targets(where):
+    """Every loop of the profiles with 0.1% of a workload or more, the largest first. REAL counts loops of the same name in this order."""
+    out = {}
+    for s in ("train", "val"):
+        p = json.loads((Path(where) / s / "profile.json").read_text())
+        for w, x in p["workloads"].items():
+            total, mine = max(1, sum(c[-1] for c in x["cells"])), collections.Counter()
+            for *_, keys, inside, _, n in x["cells"]:
+                for k in (*keys, *inside):
+                    mine[k] += 100 * n / total
+            for k, v in mine.most_common():
+                e = p["regions"][k]
+                if v >= 0.1 and e["state"] != "declined" and e["contract"]["kind"] == "loop":
+                    out[f"{w} {k}"] = {"workload": w, "weight": v, "contract": e["contract"], "near": e["near"]}
+    TARGETS.parent.mkdir(parents=True, exist_ok=True)
+    TARGETS.write_text(json.dumps(out))
+    print(f"{len(out)} loops")
+
+
 def audit_all():
     import runtime_bench as bench
     regions = {}
@@ -997,6 +1080,8 @@ def audit_all():
 if __name__ == "__main__":
     if "--coverage" in sys.argv:
         coverage()
+    elif "--targets" in sys.argv:
+        write_targets((sys.argv[sys.argv.index("--targets") + 1:] or [ROOT / "target/pare-bench-runtime"])[0])
     elif "--audit" in sys.argv:
         audit_all()
     else:
