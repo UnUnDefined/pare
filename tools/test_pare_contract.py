@@ -3964,7 +3964,7 @@ class Deep(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        out = WORK / "deep"
+        out = WORK / "cases-and-parts"
         out.mkdir(parents=True)
         (out / "in.rs").write_text((HEAD + DEEP_RS).replace('crate_type = "lib"', 'crate_type = "cdylib"'))
         run(RUST + ["-Copt-level=2", f"-Zllvm-plugins={plugin()}", out / "in.rs", "-o", out / "lib.so"], {"PARE_CONTRACT_OUT": out, "PARE_CONTRACT_CALLS": 1, "PARE_CONTRACT_ACYCLIC": 1000})
@@ -4227,8 +4227,8 @@ class Deep(unittest.TestCase):
         name = "low_first#L0"
         claim = self.claim(name, "Law")[0]
         lie = laws.Law(tuple({**p, "order": "msb"} if p["law"] == "bit_buffer" else p for p in claim.states), claim.forms, claim.bounds)
-        (WORK / "deep-cache").mkdir()
-        got = apart(job_cache, WORK / "deep-cache", closed(self.regions, name), name, claim, lie)
+        (WORK / "proof-cache").mkdir()
+        got = apart(job_cache, WORK / "proof-cache", closed(self.regions, name), name, claim, lie)
         yes, no = (True, 1, 0, 0), (False, 1, 0, 0)
         for what, expected in {"again": yes, "false claim again": no, "put back": yes}.items():
             self.assertEqual(got[what], expected, what)
