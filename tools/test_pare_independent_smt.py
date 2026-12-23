@@ -12,7 +12,7 @@ import copy
 import ctypes
 import functools
 import json
-import multiprocessing
+import os
 import random
 import shutil
 import subprocess
@@ -139,7 +139,7 @@ class Words(unittest.TestCase):
                 names.add(n.module)
             elif isinstance(n, ast.Import):
                 names |= {a.name for a in n.names}
-        self.assertLessEqual(names, {"argparse", "bitwuzla", "collections", "ctypes", "hashlib", "json", "multiprocessing", "os", "pathlib", "re", "sys", "time", "typing", "z3"})
+        self.assertLessEqual(names, {"argparse", "bitwuzla", "collections", "ctypes", "hashlib", "json", "multiprocessing.connection", "os", "pathlib", "re", "sys", "time", "typing", "z3"})
         alone = "import runpy, sys; runpy.run_path(sys.argv[1]); print([m for m in sys.modules if 'pare' in m or m in ('terms', 'solvers', 'verify')])"
         self.assertEqual(subprocess.run([sys.executable, "-B", "-c", alone, str(FILE)], capture_output=True, text=True, check=True).stdout.strip(), "[]")
 
@@ -296,8 +296,8 @@ class Compiled(unittest.TestCase):
         first.WORK = WORK
         cls.files = {name: str(first.compile_rust(name, first.HEAD + getattr(first, source), "2")) for name, source in cls.SOURCES.items()}
         jobs = [(f, r.id) for f in cls.files.values() for r in region.load(f) if r.usable and not r.contract["metadata"]["region_id"].startswith("rust_eh")]
-        with multiprocessing.Pool(WORKERS, quiet) as pool:
-            cls.found = list(pool.imap_unordered(look, jobs, chunksize=1))
+        cls.found = [answer for _, answer in second.each(look, jobs, WORKERS)]
+        assert None not in cls.found, "a worker died three times on the same region"
         cls.claims = [(name, *x) for name, some in cls.found for x in some]
 
     def test_true_claims_are_agreed(self):
@@ -321,6 +321,18 @@ class Compiled(unittest.TestCase):
         formed = [x for x in lies if x[4] != "unsupported"]  # an instruction with the parameters of another one says nothing
         self.assertGreater(len(formed), 0.7 * len(lies))
         self.assertGreater(sum(x[4] == "refuted" for x in formed), 0.95 * len(formed))
+
+    def test_a_dead_worker_loses_nothing(self):
+        def work(job):
+            mark = WORK / f"died-{job}"
+            if job == 5 or job % 4 == 0 and not mark.exists():
+                mark.touch()
+                os.kill(os.getpid(), 11)
+            return job * job
+
+        for f in WORK.glob("died-*"):
+            f.unlink()
+        self.assertEqual(sorted(second.each(work, range(20), WORKERS, rounds=3)), [(i, None if i == 5 else i * i) for i in range(20)])
 
     def test_command_line(self):
         file = self.files["guards"]

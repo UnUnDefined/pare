@@ -34,7 +34,7 @@ import collections
 import ctypes
 import hashlib
 import json
-import multiprocessing
+import multiprocessing.connection
 import os
 import re
 import sys
@@ -853,7 +853,7 @@ class Laws:
 
     def __init__(self, region, claim, what, requires):
         self.r, self.s, self.claim, self.what, self.requires = region, region.s, claim, what, requires
-        self.more, self.done, self.skipped = [], set(), []
+        self.more, self.done = [], set()
         self.states = {i for p in claim["states"] for i in p["states"]}
 
     def width(self, i):
@@ -1089,9 +1089,7 @@ class Laws:
             t = self.turn()
             what, _, at = name.partition(" ")
             place = self.place(t, what, at)
-            if place is None:
-                self.skipped.append(name)
-                continue
+            need(place, f"the formula of {name}")
             x, facts, exits = place
             before = [off(t.value(y["cond"])) for y in c["exits"] if exits is not None and y["ord"] < exits]
             self.r.valid(eq(x, t.formula(out["proved_formula"])), [*self.known(t), *before, *facts], f"the formula of {name}")
@@ -1117,7 +1115,7 @@ class Laws:
             return (t.value(e[key]), [on(t.value(e["guard"]))], e["ord"]) if key in e else None
         if what == "state" and at.isdigit():
             law = next(p for p in self.claim["states"] if int(at) in p["states"])
-            return (t.next(int(at)), self.goes_on(t), None) if law["law"] in ("lag", "iterate") else None
+            return (t.next(int(at)), self.goes_on(t), None) if law["law"] in ("lag", "iterate", "gf2") else None
         return None
 
 
@@ -1340,6 +1338,52 @@ def quiet():
     sys.setrecursionlimit(20000)
 
 
+def each(work, jobs, workers, rounds=200):
+    """(job, work(job)) for all jobs, in any order, each worker a process that is replaced after some rounds. A worker that dies
+    has its job done again by another one. If that happens three times, the answer is None. (multiprocessing.Pool would wait for ever.)"""
+    def serve(pipe):
+        quiet()
+        while True:
+            pipe.send(work(pipe.recv()))
+
+    def give(pipe):
+        try:
+            pipe.send(live[pipe][1])
+        except OSError:  # dead already: reading from it will say so
+            pass
+
+    fork = multiprocessing.get_context("fork")
+    waiting, live = [(job, 1) for job in reversed(jobs)], {}
+    while waiting or live:
+        while waiting and len(live) < workers:
+            mine, theirs = fork.Pipe()
+            process = fork.Process(target=serve, args=(theirs,), daemon=True)
+            process.start()
+            theirs.close()
+            live[mine] = [process, *waiting.pop(), 1]
+            give(mine)
+        for pipe in multiprocessing.connection.wait(list(live)):
+            process, job, tries, done = live[pipe]
+            try:
+                answer = pipe.recv()
+            except (EOFError, ConnectionResetError):
+                process.join()
+                del live[pipe]
+                if tries < 3:
+                    waiting.append((job, tries + 1))
+                else:
+                    yield job, None
+                continue
+            if waiting and done < rounds:
+                live[pipe][1:] = *waiting.pop(), done + 1
+                give(pipe)
+            else:
+                process.terminate()
+                process.join()
+                del live[pipe]
+            yield job, answer
+
+
 def look(job):
     row, (path, at), says = job
     with open(path, "rb") as f:
@@ -1357,7 +1401,7 @@ def look(job):
         except Exception as e:  # a mistake in this file, or a contract unlike all others. Never an agreement
             answer, why = "error", repr(e)
         out.append({"crate": row["crate"], "digest": row["digest"], "region": row["region"], "kind": row["kind"], "proof": k, "by": p["by"], "says": p["says"], "answer": answer, "why": why,
-                    "asked": region.asked - before if region else 0, "skipped": [], "seconds": round(time.process_time() - start, 3)})
+                    "asked": region.asked - before if region else 0, "seconds": round(time.process_time() - start, 3)})
     return out
 
 
@@ -1377,8 +1421,11 @@ def main(argv):
     jobs = [(r, places[r["digest"]], says) for r in rows if r["digest"] in places]
     start, answers = time.monotonic(), []
     out = open(args.out or os.devnull, "w", buffering=1)  # written as it goes: a run that is stopped still says how far it came
-    with out, multiprocessing.Pool(args.workers, quiet, maxtasksperchild=200) as pool:
-        for some in pool.imap_unordered(look, jobs):
+    with out:
+        for (row, *_), some in each(look, jobs, args.workers):
+            if some is None:
+                some = [{"crate": row["crate"], "digest": row["digest"], "region": row["region"], "kind": row["kind"], "proof": k, "by": p["by"], "says": p["says"], "answer": "error",
+                         "why": "the worker died three times", "asked": 0, "seconds": 0} for k, p in enumerate(row["proofs"]) if p["says"] in says]
             answers += some
             out.write("".join(json.dumps(a) + "\n" for a in some))
             for a in some:
