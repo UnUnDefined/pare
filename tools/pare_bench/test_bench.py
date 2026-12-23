@@ -103,19 +103,21 @@ class Profiles(unittest.TestCase):
             scores, left = bench.score(p, {})
             for w, r in scores.items():
                 with self.subTest(w):
-                    self.assertAlmostEqual(sum(r[s] for s in ("whole", "fast", "around", "declined", "none")), 100)
-                    self.assertEqual(r["known"] + r["shape"] + r["other"] + r["fast+"], 0, "something is known without a proof")
+                    self.assertAlmostEqual(sum(r[s] for s in bench.PLACES), 100)
+                    self.assertEqual(sum(r[s] for s in ("known", "cases", "composed", "explained", "shape", "other", "pieces+", "fast+")), 0, "something is known without a proof")
                     unnamed = sum(c[-1] for c in p["workloads"][w]["cells"] if c[2] == "?")
                     self.assertLess(unnamed, 0.01 * r["outside_libc"])
-                    self.assertGreater(sum(r[s] for s in ("whole", "fast", "around", "declined")), 1, "nothing was mapped to a region")
+                    self.assertGreater(sum(r[s] for s in bench.PLACES[:-1]), 1, "nothing was mapped to a region")
 
     def test_contracts_are_what_they_are_counted_as(self):
         for split in corpus.SPLITS:
             p = profile(split)
             for w in p["workloads"].values():
-                for kind, _, _, keys, _, _ in w["cells"]:
+                for kind, _, _, keys, inside, _, _ in w["cells"]:
                     self.assertEqual(bool(keys), kind in (bench.REGION, bench.AROUND))
-                    self.assertLessEqual(set(keys), set(p["regions"]))
+                    self.assertLessEqual({*keys, *inside}, set(p["regions"]))
+                    self.assertEqual({p["regions"][k]["contract"]["kind"] == "straight_block" for k in keys} | {False}, {False})
+                    self.assertEqual({p["regions"][k]["contract"]["kind"] == "straight_block" for k in inside} | {True}, {True})
             for r in p["regions"].values():
                 if r["state"] != "declined":
                     bench.schema.validate(r["contract"])
@@ -133,15 +135,36 @@ class Scores(unittest.TestCase):
         return {"sound": sound, "proofs": proofs}
 
     def test_columns(self):
-        cells = [[bench.REGION, False, "f", ["a"], False, 40], [bench.REGION, True, "f", ["b"], True, 20], [bench.REGION, False, "f", ["c"], False, 10],
-                 [bench.AROUND, False, "f", ["d"], False, 10], [bench.AROUND, False, "f", ["b"], False, 5], [bench.BETWEEN, None, "f", [], False, 5], [bench.STD, None, "f", [], False, 10]]
+        cells = [[bench.REGION, False, "f", ["a"], [], False, 40], [bench.REGION, True, "f", ["b"], [], True, 20], [bench.REGION, False, "f", ["c"], [], False, 10],
+                 [bench.AROUND, False, "f", ["d"], [], False, 10], [bench.AROUND, False, "f", ["b"], [], False, 5], [bench.BETWEEN, None, "f", [], [], False, 5], [bench.STD, None, "f", [], [], False, 10]]
         p = self.profile(cells, a="whole", b="fast", c="declined", d="whole")
         r = bench.score(p, {"a": self.row(("Law", "identified")), "b": self.row(("Law", "identified"))})[0]["w"]
-        self.assertEqual([r[s] for s in bench.SHARES], [40, 20, 10, 10, 20, 40, 0, 0, 20, 65, 40, 40, 20])
+        self.assertEqual({s: r[s] for s in bench.SHARES if r[s]}, {"whole": 40, "fast": 20, "around": 10, "declined": 10, "none": 20, "known": 40, "explained": 40, "fast+": 20,
+                                                                  "scalar": 65, "scalar whole": 40, "scalar known": 40, "scalar explained": 40, "simd": 20})
         self.assertEqual(r["instructions"], 150)
 
+    def test_pieces_are_a_share_of_their_own(self):
+        """A piece of a function counts where nothing else describes the code, and only if all pieces at that place are complete."""
+        said = {"p": self.row(("PiecewiseLaw", "piecewise")), "a": self.row(("Law", "identified"))}
+        for kind, keys, inside, column in ((bench.BETWEEN, [], ["p"], "pieces"), (bench.REGION, ["c"], ["p"], "pieces"), (bench.BETWEEN, [], ["p", "q"], "none"), (bench.REGION, ["c"], ["q"], "declined"),
+                                           (bench.REGION, ["a"], ["p"], "whole"), (bench.AROUND, ["a"], ["p"], "around"), (bench.REGION, ["b"], ["p"], "fast"), (bench.STD, [], [], "none")):
+            p = self.profile([[kind, False, "f", keys, inside, False, 7]], a="whole", b="fast", c="declined", p="whole", q="declined")
+            r = bench.score(p, said)[0]["w"]
+            self.assertEqual({s: r[s] for s in bench.PLACES if r[s]}, {column: 100}, (kind, keys, inside))
+            self.assertEqual((r["pieces+"], r["explained"]), (100 * (column == "pieces"), 100 * (column == "whole")))
+
+    def test_the_kinds_of_explanation(self):
+        """known, cases and composed are apart, and add up to explained. Floating point is no explanation."""
+        cell = [[bench.REGION, False, "f", ["a"], [], False, 1]]
+        outer = {"says": "CompositionalLaw", "by": "x", "what": {"tier": "composed", "outer": "identified", "property": "p"}}
+        for row, column in ((self.row(("Law", "identified")), "known"), (self.row(("PiecewiseLaw", "piecewise")), "cases"), ({"sound": True, "proofs": [outer]}, "composed"),
+                            (self.row(("Law", "shape")), "shape"), (self.row(("DeadGuard", "")), "other"), ({**self.row(("DeadGuard", "")), "float": True}, "float"), ({**self.row(), "float": True}, "float")):
+            r = bench.score(self.profile(cell, a="whole"), {"a": row})[0]["w"]
+            self.assertEqual({s: r[s] for s in ("known", "cases", "composed", "shape", "other", "float") if r[s]}, {column: 100})
+            self.assertEqual((r["explained"], r["scalar explained"]), (100 * (column in bench.EXPLAINED),) * 2)
+
     def test_the_weaker_region_counts(self):
-        both = [[bench.REGION, False, "f", ["a", "b"], False, 1]]
+        both = [[bench.REGION, False, "f", ["a", "b"], [], False, 1]]
         known = self.row(("Law", "identified"))
         for a, b, rows, column in (("whole", "declined", {"a": known}, "declined"), ("whole", "fast", {"a": known, "b": known}, "fast"), ("whole", "whole", {"a": known, "b": self.row(("Law", "shape"))}, "shape"),
                                    ("whole", "whole", {"a": known, "b": self.row(("Cover", ""))}, "other"), ("whole", "whole", {"a": known, "b": known}, "known")):
@@ -149,7 +172,7 @@ class Scores(unittest.TestCase):
             self.assertEqual(r[column], 100)
         for rows in ({}, {"a": known}, {"a": known, "b": self.row(("Law", "identified"), sound=False)}):  # not asked, or not proved
             r = bench.score(self.profile(both, a="whole", b="whole"), rows)[0]["w"]
-            self.assertEqual((r["whole"], r["known"], r["shape"], r["other"]), (100, 0, 0, 0))
+            self.assertEqual((r["whole"], r["explained"], r["shape"], r["other"]), (100, 0, 0, 0))
 
     def test_a_region_through_the_provers(self):
         """The interface to tools/pare_contract still works: small regions of both splits, with nothing taken from the disk."""
