@@ -5,6 +5,7 @@
     python3 -B tools/pare_opt_hints/bench_hints.py plan [--split S] [--fresh]     prove, and write hints.json. --fresh: no proof of an earlier run
                                                                           --tables: small tables too, which made every function they touched slower
     python3 -B tools/pare_opt_hints/bench_hints.py arms [--split S] [--arm A ...]     build native, placebo, hints, ...
+    python3 -B tools/pare_opt_hints/bench_hints.py pick [--split S]       after a count of native, all_placebo and all: keep the hints only where they help
     python3 -B tools/pare_opt_hints/bench_hints.py check | count | time | report  [--split S] [--arm A ...] [--rounds N] [--only WORKLOAD ...]
     python3 -B tools/pare_opt_hints/bench_hints.py tests CRATE ...     the crate's own `cargo test`, native and with hints made for that very build
 
@@ -12,6 +13,8 @@
   placebo   the functions that have hints are simplified once more, no hint is applied. What this arm gains is not due to a proof
   facts     the hints without a condition, then the same simplification
   hints     all of them, second copies of loops too. `assume` and `bare` are variants of it, see build.py
+  all       in functions where no loop changes, too. all_placebo is the placebo for the same functions
+  picked    of those the ones that `pick` keeps, chosen by a profile of the very workloads that are reported. It has its picked_placebo
 
 check compares what every workload computes with the result in the manifest of tools/pare_bench. count runs Callgrind: the
 instructions executed inside the workload, which no other program on the machine can change. time runs the arms in turn on CPU 0,
@@ -35,11 +38,12 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tools/pare_bench")]
 import corpus  # noqa: E402
 import runtime_bench as rb  # noqa: E402
-from pare_opt_hints import build, planner  # noqa: E402
+from pare_opt_hints import build, layouts, planner  # noqa: E402
 
 OUT = ROOT / "target/pare-opt-hints/bench"
-WORKERS = 3
+WORKERS = int(os.environ.get("PARE_WORKERS", 2))  # never more: this machine makes mistakes under load
 FLAGS = rb.FLAGS.split()
+OTHER = {x + y: (z, f"hints-{x}.json") for x in ("all", "picked") for y, z in (("", "hints"), ("_placebo", "placebo"))}
 BRANCH = re.compile(r"\tj(?!mp)\w+\s")
 
 
@@ -68,14 +72,15 @@ def export(split):
 def cargo(cwd, arm, work, target, manifest=None, verb=("build", "--release"), jobs=1, options=FLAGS):
     """`work` receives what the plugins write."""
     env = build.environment(arm, work, manifest)
-    env.update(CARGO_TARGET_DIR=str(target), CARGO_INCREMENTAL="0", RUSTFLAGS=" ".join([*build.flags(arm), *options]))
+    env.update(CARGO_TARGET_DIR=str(target), CARGO_INCREMENTAL="0", RUSTFLAGS=" ".join([*build.flags(arm), *options]), **layouts.variable())
     return subprocess.run(["cargo", *verb, "--offline", f"-j{jobs}", "--target", rb.TRIPLE], cwd=cwd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
 
 def build_arm(split, arm, jobs=1):
     start, target = time.monotonic(), where(split) / f"target-{arm}"
     shutil.rmtree(target, ignore_errors=True)
-    r = cargo(where(split) / "bin", arm, where(split) / arm, target, (where(split) / "hints.json").resolve(), ("build", "--release", "--locked"), jobs)
+    kind, manifest = OTHER.get(arm, (arm, "hints.json"))
+    r = cargo(where(split) / "bin", kind, where(split) / arm, target, (where(split) / manifest).resolve(), ("build", "--release", "--locked"), jobs)
     if r.returncode:
         raise SystemExit(f"{split} {arm}: build failed\n{r.stderr[-4000:]}")
     refused = [x for x in r.stderr.splitlines() if "pare_hints:" in x]
@@ -104,7 +109,9 @@ def make_plan(split, fresh, budget=12, with_tables=False):
     else:
         os.environ["PARE_CONTRACT_CACHE"] = str(ROOT / "target/pare-opt-hints/proof-cache")
     start = time.monotonic()
-    m = planner.plan(work / "record/contracts", work / "record/record", WORKERS, budget, log=lambda *x: print(*x, flush=True), with_tables=with_tables)
+    m = planner.plan(work / "record/contracts", work / "record/record", WORKERS, budget, log=lambda *x: print(*x, flush=True), with_tables=with_tables, everywhere=True)
+    (work / "hints-all.json").write_text(planner.seal(m))
+    m = planner.looped(m, planner.read_records(work / "record/record"))
     (work / "hints.json").write_text(planner.seal(m))
     print(f"{split}: planned in {time.monotonic() - start:.0f} s, {json.dumps(m['summary'])}", flush=True)
 
@@ -193,11 +200,25 @@ def count(split, arms, only):
             cost, total = got[w, base][2], got[w, base][1]
             rows[w]["hinted functions"] = {f: round(100 * cost[f] / total, 2) for f in sorted(hinted & cost.keys(), key=lambda f: -cost[f]) if cost[f] / total >= 0.0005}
             rows[w]["percent in hinted functions"] = round(100 * sum(cost[f] for f in hinted & cost.keys()) / total, 2)
+    if not only:
+        costs = {a: collections.Counter() for a in arms}
+        for (_, a), (_, _, cost) in got.items():
+            for f, n in cost.items():
+                costs[a][planner.plain(f)] += n
+        (where(split) / "costs.json").write_text(json.dumps(costs))
     save(split, "count", rows)
     save(split, "code", {a: code(binary(split, a)) for a in arms})
     for w, r in rows.items():
         n = r["instructions"]
         print(f"{split} {w:20}" + "".join(f"{a}: {v} " + (f"({v / n[arms[0]]:.4f}x)  " if a != arms[0] else " ") for a, v in n.items()) + f" in hinted functions {r.get('percent in hinted functions')}%", flush=True)
+
+
+def pick(split):
+    costs = json.loads((where(split) / "costs.json").read_text())
+    m, rows = planner.pick(planner.opened((where(split) / "hints-all.json").read_text()), costs["native"], costs["all_placebo"], costs["all"])
+    (where(split) / "hints-picked.json").write_text(planner.seal(m))
+    save(split, "pick", {"functions": rows})
+    print(f"{split}: {len(rows)} functions with hints ran, {len(m['functions'])} are better for them: {json.dumps({k: v for k, v in m['summary'].items() if k != 'picked_from'})}", flush=True)
 
 
 def interval(ratios, rng):
@@ -255,7 +276,7 @@ def own_tests(crate, budget=6, jobs=WORKERS):
 
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=("record", "plan", "arms", "check", "count", "time", "report", "tests"))
+    p.add_argument("command", choices=("record", "plan", "arms", "pick", "check", "count", "time", "report", "tests"))
     p.add_argument("crates", nargs="*")
     p.add_argument("--split", choices=("train", "val", "both"), default="both")
     p.add_argument("--arm", action="append")
@@ -265,12 +286,13 @@ def main(argv):
     p.add_argument("--tables", action="store_true")
     a = p.parse_args(argv)
     splits, arms = corpus.SPLITS if a.split == "both" else (a.split,), a.arm or ["native", "placebo", "facts", "hints"]
+    build.isolate()
     build.plugins()
     if a.command == "record":
         for s in splits:
             export(s)
         with ThreadPoolExecutor(len(splits)) as pool:
-            list(pool.map(lambda s: build_arm(s, "record", 2 if s == splits[-1] else 1), splits))
+            list(pool.map(lambda s: build_arm(s, "record", max(1, WORKERS // len(splits))), splits))
     elif a.command == "plan":
         for s in splits:
             make_plan(s, a.fresh, with_tables=a.tables)
@@ -279,6 +301,9 @@ def main(argv):
             list(pool.map(lambda x: build_arm(*x), [(s, x) for s in reversed(splits) for x in arms]))
         for s in splits:
             save(s, "stats", {x: {k: v for k, v in stats(where(s) / x).items() if k != "fate"} for x in arms if x not in ("native", "idle", "record")})
+    elif a.command == "pick":
+        for s in splits:
+            pick(s)
     elif a.command == "check":
         return any([check(s, arms, a.only) for s in splits])
     elif a.command == "count":

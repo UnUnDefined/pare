@@ -9,6 +9,11 @@ nothing by itself. It becomes one more fact about the entry of the loop, in a co
 prove that every single exit in question is dead. The test is built from values that exist before the loop and from operations that
 are defined for all inputs, without the promises (nuw, nsw) that LLVM made for the same operations elsewhere: what is proved is about
 the very expression that pare_hints.cpp puts in front of the loop. If the test fails the old loop runs, with everything in it.
+
+The test costs something every time the loop is entered, and a loop that makes three turns never earns that back. So the first thing
+that is tested is the number of turns, if it is known by then: with fewer than `pays` of them the old loop runs, and the rest of the
+test is not even computed. A loop that searches for something may stop at any turn. Then the number is only the most there can be, says
+little, and is not tested.
 """
 import copy
 
@@ -18,6 +23,8 @@ OPS = {"add", "sub", "mul", "udiv", "urem", "and", "or", "xor", "shl", "lshr", "
 FLIP = {"ugt": "ult", "uge": "ule", "sgt": "slt", "sge": "sle"}
 MOST_OPS, MOST_BLOCKS, MOST_INSTRUCTIONS = 24, 24, 160  # of a guard, of a loop
 PER_WAY = 5  # operations of a guard for each way out that it closes
+SAVED = 2  # instructions that a turn no longer needs for each of these ways: a comparison and a branch
+MARGIN, FEWEST = 2, 4  # the turns have to earn the test back so many times over, and there have to be so many
 VARIES = ("phi", "load", "iter", "mem_result", "call_exit", "call_out", "exit", "loopout", "undef")
 
 
@@ -288,6 +295,22 @@ class Guess:
             return [self.put("ult", 1, self.put("add", w, other, far), first)]
         return [self.put("ult", 1, self.last(first, far, 0), other)]
 
+    def enough(self, least):
+        """The test that there are at least so many turns, or None if nobody knows before the loop or it is always true."""
+        trip = self.c["trip"]["counted_exits"]
+        try:
+            count = self.count if self.count is not None else self.plain(trip[0]["count"]) if trip else None
+        except NoGuard:
+            return None
+        if count is None:
+            return None
+        t = self.put("ule", 1, self.const(self.nodes[count]["w"], least), count)
+        if self.nodes[t]["op"] != "const":
+            return t
+        if self.nodes[t]["v"] == "0":
+            raise NoGuard("too few turns")
+        return None
+
     def sizes(self):
         """The tests that everything is small enough, one for each width."""
         for w, (values, bits) in self.small.items():
@@ -304,12 +327,35 @@ def suitable(contract):
             and m["instructions"] <= MOST_INSTRUCTIONS and not any(e["kind"] in schema.CALLS for e in contract["effects"]))
 
 
-def worth(guard, ways, exits_left):
+def worth(guard, first, ways, exits_left):
     """Whether a second copy pays, as far as one can tell without running the program. The test costs something every time the loop is
     entered, and what it saves depends on the number of turns. It pays if it is cheap for what it removes, or if a single way out
     is left, since LLVM can then vectorize the loop or replace it by a call. The number 5 was chosen on Train: loops that copy or
-    compare gain, and loops that scan a few bytes with a single check lose."""
-    return exits_left == 1 or sum(x["op"] not in ("const", "arg", "value") for x in guard) <= PER_WAY * ways
+    compare gain, and loops that scan a few bytes with a single check lose. The number of turns, if it is looked at first, is not part
+    of that price: it is there so that few turns do not pay the rest."""
+    return exits_left == 1 or operations(guard, first) <= PER_WAY * ways
+
+
+def operations(ops, first=None):
+    """How many there are, without those that only the first part needs."""
+    seen, stack = set() if first is None else {first}, [len(ops) - 1]
+    while stack:
+        i = stack.pop()
+        if i not in seen:
+            seen.add(i)
+            stack += ops[i].get("a", [])
+    return sum(ops[i]["op"] not in ("const", "arg", "value") for i in seen) - (0 if first is None else 2)  # nor it, nor the `and` that joins it
+
+
+def pays(cost, ways):
+    """The number of turns from which a test of `cost` operations pays that closes so many ways."""
+    return max(FEWEST, -(-MARGIN * cost // (SAVED * max(1, ways))))
+
+
+def searches(contract):
+    """Whether the loop can end for another reason than a panic or that all turns are done."""
+    counted = {x["block"] for x in contract["trip"]["counted_exits"]}
+    return any(x["target_kind"] != "noreturn_panic" and x["from_block"] not in counted for x in contract["exits"])
 
 
 def panics(contract):
@@ -317,7 +363,7 @@ def panics(contract):
 
 
 def guard(contract, exits, lean=True):
-    """(copy of the contract that takes a test for granted, the test). If the test is true none of these exits can be taken, or so
+    """(copy of the contract that takes a test for granted, the test, which operation of it comes first or None). If the test is true none of these exits can be taken, or so
     we guess. The test is a list of operations, each on earlier ones, the last one is the result: what the manifest will say. The
     copy takes that very list for granted, read back.
     `lean`: and nothing else about the time before the loop. A proof that needs less is as good, and found sooner."""
@@ -338,9 +384,12 @@ def guard(contract, exits, lean=True):
         raise NoGuard("nothing to test")
     if sum(n["op"] not in ("const", "livein") for n in g.nodes[before:]) > MOST_OPS:
         raise NoGuard("a long test")
-    ops = written(g.c, tests)
+    enough = None if searches(contract) else g.enough(pays(operations(written(g.c, tests)), len({(contract["exits"][i]["from_block"], contract["exits"][i]["to_block"]) for i in exits})))
+    ops, first = written(g.c, [enough, *tests] if enough is not None else tests), None
+    if enough is not None:
+        first = len(written(g.c, [enough])) - 1
     g.c["body"]["entry_conditions"] = g.c["body"]["entry_conditions"] + read(g.c, ops)
-    return schema.validate(g.c), ops
+    return schema.validate(g.c), ops, first
 
 
 def written(contract, tests):
@@ -393,16 +442,16 @@ def read(contract, ops):
 
 
 def best(contract, todo, dead):
-    """The test under which most of the exits `todo` go. `dead(copy of the contract, exit)` asks the gate. (that copy, test, exits) or None."""
+    """The test under which most of the exits `todo` go. `dead(copy of the contract, exit)` asks the gate. (that copy, test, its first part, exits) or None."""
     found = _best(contract, todo, dead, True)
-    return found if found and len(found[2]) == len(todo) else _best(contract, todo, dead, False) or found
+    return found if found and len(found[3]) == len(todo) else _best(contract, todo, dead, False) or found
 
 
 def _best(contract, todo, dead, lean):
     try:
-        c, ops = guard(contract, todo, lean)
+        c, ops, first = guard(contract, todo, lean)
         if all(dead(c, i) for i in todo):
-            return c, ops, todo
+            return c, ops, first, todo
     except NoGuard:
         pass
     good = []
@@ -414,9 +463,9 @@ def _best(contract, todo, dead, lean):
             continue
     while good:
         try:
-            c, ops = guard(contract, good, lean)
+            c, ops, first = guard(contract, good, lean)
         except NoGuard:
             good.pop()
             continue
-        return (c, ops, good) if all(dead(c, i) for i in good) else None
+        return (c, ops, first, good) if all(dead(c, i) for i in good) else None
     return None

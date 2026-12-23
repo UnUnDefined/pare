@@ -29,9 +29,9 @@ from pare_opt_hints import build, planner  # noqa: E402
 
 OUT = ROOT / "target/pare-opt-hints/sanitize"
 CRATES = ["yazi", "roxmltree", "qoi"]
-ARMS = ("idle", "placebo", "facts", "hints", "assume", "bare", "fault")
+ARMS = ("idle", "placebo", "facts", "hints", "assume", "bare", "force", "early", "trace", "fault")
 MUTANTS = 90
-WORKERS = 3
+WORKERS = int(os.environ.get("PARE_WORKERS", 2))  # never more: this machine makes mistakes under load
 
 
 def sanitized():
@@ -64,7 +64,7 @@ def mutant(manifest, rng):
     for _ in range(rng.randint(1, 5)):
         f = rng.choice(m["functions"])
         h = rng.choice(f["hints"])
-        what = rng.randrange(11)
+        what = rng.randrange(12)
         if what < 3:
             h[rng.choice(("block", "to", "at"))] = rng.choice((rng.randrange(f["blocks"]), -1, f["blocks"], 2 ** 31, 2 ** 63, 0))
         elif what == 3:
@@ -85,6 +85,8 @@ def mutant(manifest, rng):
             w = rng.choice(h["ways"])
             w[rng.choice(("block", "to"))] = rng.randrange(f["blocks"])
             h["ways"] += copy.deepcopy(h["ways"][:rng.randrange(2)])
+        elif what == 11 and h.get("guard"):  # another part of the test comes first
+            h["first"] = rng.choice((*range(len(h["guard"])), -1, len(h["guard"]), 2 ** 31, 2 ** 63, "0", None, 0.5))
         elif what == 9 and h.get("values"):
             h["values"] = rng.choice((h["values"][::-1], h["values"][:-1], ["1"] * 256, [str(rng.getrandbits(8)) for _ in h["values"]], []))
             h["of"][rng.choice(("block", "at", "w"))] = rng.choice((0, 1, 2, 5, 8, 10 ** 6))
@@ -112,7 +114,10 @@ def reaches(manifest, records, rng):
             ways = [{"block": b, "to": to, "tests": r["blocks"][b]["tests"]} for b in loop["blocks"] if "tests" in r["blocks"][b] for to in set(r["blocks"][b]["to"]) - set(loop["blocks"]) if rng.random() < 0.7]
             if ways and rng.random() < 0.6:
                 guard = [{"op": "arg", "w": 64, "at": 0}, {"op": "const", "w": 64, "v": "99"}, {"op": "ult", "w": 1, "a": [0, 1]}] if rng.random() < 0.5 else [{"op": "const", "w": 1, "v": "1"}]
-                hints.append({"id": f"v{loop['header']}", "kind": "version", "block": loop["header"], "loop": {"header": loop["header"], "depth": loop["depth"]}, "tests": f"loop of {len(loop['blocks'])}",
+                early = {"first": rng.randrange(len(guard))} if rng.random() < 0.5 else {}
+                if early and guard[early["first"]]["w"] != 1:
+                    early = {"first": len(guard) - 1}
+                hints.append({**early, "id": f"v{loop['header']}", "kind": "version", "block": loop["header"], "loop": {"header": loop["header"], "depth": loop["depth"]}, "tests": f"loop of {len(loop['blocks'])}",
                               "ways": ways, "guard": guard, "requires": ["guard"]})
         if hints:
             out["functions"].append({"module": module, "function": function, "fingerprint": r["fingerprint"], "blocks": len(r["blocks"]), "hints": hints})
@@ -120,6 +125,7 @@ def reaches(manifest, records, rng):
 
 
 def main(crates, seed=7):
+    build.isolate()
     so, runtime = sanitized()
     dev = Path(subprocess.run(["bash", ROOT / "llvm-plugin/fetch_headers.sh"], capture_output=True, text=True, check=True).stdout.strip())
     for d in ("in", "work", "src", "cargo"):
@@ -157,7 +163,7 @@ def main(crates, seed=7):
     for f in inputs:
         base = OUT / "work" / f.stem
         records = planner.read_records(base / "record/record")
-        m = planner.plan(base / "record/contracts", base / "record/record", WORKERS, budget=6, with_tables=True)
+        m = planner.plan(base / "record/contracts", base / "record/record", WORKERS, budget=6, with_tables=True, everywhere=True)
         total["functions recorded"] += len(records)
         total["hints"] += m["summary"]["hints"]
         path = base / "hints.json"
@@ -167,7 +173,7 @@ def main(crates, seed=7):
         for i, x in enumerate(odd):
             p = base / f"odd{i}.json"
             p.write_text(planner.seal(x))
-            jobs.append((f, rng.choice(("hints", "assume", "bare")), p, f"odd{i}"))
+            jobs.append((f, rng.choice(("hints", "assume", "bare", "force", "early", "trace")), p, f"odd{i}"))
     through(jobs)
     print(f"{len(bad)} with a sanitizer error or a crash;", dict(total))
     print(*(f"FAIL {b}" for b in bad), sep="\n")
