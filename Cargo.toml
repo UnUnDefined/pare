@@ -14,3 +14,7 @@ path = "src/bin/pare-rustc.rs"
 [[bin]]
 name = "pare-llvm"
 path = "src/bin/pare-llvm.rs"
+
+[[bin]]
+name = "pare-scan"
+path = "src/bin/pare-scan.rs"
