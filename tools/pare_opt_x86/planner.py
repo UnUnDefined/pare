@@ -20,6 +20,15 @@ if str(ROOT / "tools") not in sys.path:
 
 from pare_contract import census, hacks, recognize, region as regions, schema, verify  # noqa: E402
 from pare_opt_x86 import kernels, proofs  # noqa: E402
+from pare_x86_core import solver  # noqa: E402
+
+# Turns that a search makes as before, in copies in front of the loop, before a vector is touched. Chosen on Train alone, by
+# `bench_x86.py --sweep`: of 8 and 16 the one with fewer instructions, and no workload there gets slower. The kernel is asked
+# after that many turns if at least LEFT more are certain.
+# A loop that reads every byte and does nothing else with it but fold it into a value never leaves early, so there is nothing
+# to find out in front of it, and LLVM has vectors of its own for it. The kernel is asked once there, and the rest is LLVM's.
+PEEL, LEFT = 8, 32
+LONG = 64  # instructions of LLVM in a turn that is still copied so often. The longest on Train and Val-1 has 24
 
 
 class No(Exception):
@@ -89,6 +98,9 @@ class Idle:
             raise No("no byte lets a turn pass without doing something")
         if len(self.set) == 256:
             raise No("no byte matters: this loop only counts")
+        self.folds = not self.data and not self.others and len(v.loads) == 1
+        if self.folds and len(self.set) < 128:
+            raise No("LLVM has vectors for this loop, and few bytes are idle")
         # A turn that is not idle and still does not leave: then the kernel is asked again after it.
         self.goes_on = any(x not in self.set and all(v.at(v.step.exits[i], self.given(x)) != 1 for i in self.data) for x in range(256))
 
@@ -126,6 +138,9 @@ class Idle:
 def scan(region, tables):
     """The loop reads one byte per turn, and for some bytes the turn does nothing but go to the next one."""
     Idle(region.contract, tables)  # free, and enough to say no to most loops
+    meta = region.contract["metadata"]
+    if meta["instructions"] > LONG or meta["optsize"]:
+        raise No("a turn is too long to be copied, or the function is meant to be small")
     region = settled(region)
     c = region.contract
     idle = Idle(c, tables)
@@ -142,7 +157,7 @@ def scan(region, tables):
     if kernels.skipped(name, rows) != idle.set:
         raise No("the tables do not describe the set")
     entry = {"kind": "scan", "class": name, "tables": ",".join(r.hex() for r in rows), "loads": ",".join(spot(c, a.effect) for a in (idle.load, idle.entry) if a),
-             "every_turn": int(idle.goes_on), "min": 1, **({"entry": idle.expected} if idle.entry else {})}
+             "every_turn": int(idle.goes_on and not idle.folds), "peel": 0 if idle.folds else PEEL, "min": LEFT, **({"entry": idle.expected} if idle.entry else {})}
     return entry, {"claim": "a turn on one of these bytes only moves the counters", "idle": show(idle.set), "goals": len(goals),
                    "solver_queries": stats.queries, "rewritten": stats.rewritten, **more}
 
@@ -316,6 +331,35 @@ def crc32c(region):
     return {"kind": "crc32c", "loads": spot(v.c, x.effect), "min": 8}, {"claim": hacks.in_words(p.candidate.claim), "solver_queries": p.queries, "rewritten": p.rewritten}
 
 
+def crc_fold(region):
+    """Any CRC of whole bytes, by table, by several tables or bit by bit: `recognize` reads the polynomial off the loop and the
+    gate proves that a turn is that many bytes of this CRC. Then the kernel for this polynomial is proved."""
+    m = next((x for _, _, x in recognize.guess(region.contract) if x.family == "crc"), None)
+    if m is None:
+        raise No("no CRC")
+    width, order, poly = spec = m.detail["width"], {"lsb_first": "lsb", "msb_first": "msb"}[m.detail["bit_order"]], int(m.detail["polynomial"], 16)
+    if poly == (1 << width - 1 if order == "lsb" else 1):
+        raise No("modulo x^n + 1 a CRC is an exclusive or of words, and LLVM has vectors for that")
+    if 64 % m.detail["bytes_per_iteration"]:
+        raise No(f"{m.detail['bytes_per_iteration']} bytes per turn do not add up to 64")
+    region = settled(region)
+    p = hacks.gate(region, hacks.Candidate("crc", hacks.Named(m.family, m.detail)))
+    if not p.proved or p.requires:
+        raise No(f"{p.reason} {p.requires or ''}")
+    v = recognize.View(region.contract)
+    if any(e["kind"] != "load" for e in v.c["effects"]) or len(v.state) != 1:
+        raise No("a turn does more than read")
+    message = recognize.consecutive(v.b, v.loads)
+    if message is None or message[0].stride != m.detail["bytes_per_iteration"]:
+        raise No("the message is not read from front to back")
+    try:
+        kernel = proofs.ensure_fold(spec)
+    except solver.Reject as e:
+        raise No(str(e)) from e
+    return ({"kind": "crc_fold", "loads": ",".join(spot(v.c, a.effect) for a in message), "width": width, "order": order, "poly": f"{poly:x}", "min": 64 // message[0].stride},
+            {"claim": hacks.in_words(p.candidate.claim), "solver_queries": p.queries, "rewritten": p.rewritten, "kernel": {k: kernel[k] for k in ("fold", "queries", "code")}})
+
+
 # What each kernel takes for granted, and who answers for it. The words are those of `pare_x86_audit/precondition_audit.py`:
 # proved, form (read off the proved contract), guard (one test when the program runs, else the scalar loop goes on alone).
 # Nothing may be missing. That audit refuses `avx2_search` for nearly every search in the corpus, because nobody can say that
@@ -335,8 +379,10 @@ NEEDS = {
                    ("input, table and output are apart", "guard", "compared before the kernel"), ("16 entries are readable", "form", "size of the table, checked by the plugin")],
     "adler4": [("each turn adds four bytes to four sums and these to four more", "proved", "both solvers"), ("no data ends the loop", "form", "the loop reads the same bytes")],
     "crc32c": [("each turn is one byte of CRC-32C", "proved", "both solvers"), ("no data ends the loop", "form", "the loop reads the same bytes")],
+    "crc_fold": [("each turn is so many bytes of a CRC with this polynomial", "proved", "both solvers"), ("the constants belong to this polynomial", "proved", "proofs.py, the kernel for it, both solvers"),
+                 ("no data ends the loop", "form", "the loop reads the same bytes")],
 }
-KINDS = {"scan": scan, "limbs": limbs, "hex_decode": hex_decode, "hex_encode": hex_encode, "adler4": adler4, "crc32c": crc32c}
+KINDS = {"scan": scan, "limbs": limbs, "hex_decode": hex_decode, "hex_encode": hex_encode, "adler4": adler4, "crc32c": crc32c, "crc_fold": crc_fold}
 
 
 def shapes(c):
@@ -352,10 +398,12 @@ def shapes(c):
     known = {"hex_decode": [("load", 1, 2), ("load", 1, 2), ("store", 1, 1)], "hex_encode": [("load", 1, 1), ("store", 1, 2), ("store", 1, 2)],
              "adler4": [("load", 1, 4)] * 4, "crc32c": [("load", 1, 1)]}
     out += [k for k, want in known.items() if sorted(steps) == want]
+    if steps and len(steps) == len(data) and all(k == "load" and by == sum(n for _, n, _ in steps) for k, _, by in steps):
+        out.append("crc_fold")
     return out
 
 
-SECONDS = 30  # for one kernel and one loop
+SECONDS = {"crc_fold": 600}  # for one kernel and one loop, else 30. A new polynomial is proved on the way, once
 
 
 def _late(*_):
@@ -371,14 +419,14 @@ def plan_region(job):
         return None, {"": "not a loop with a complete contract"}
     for kind in kinds:
         signal.signal(signal.SIGALRM, _late)
-        signal.setitimer(signal.ITIMER_REAL, SECONDS)
+        signal.setitimer(signal.ITIMER_REAL, SECONDS.get(kind, 30))
         try:
             entry, evidence = KINDS[kind](r, tables) if kind == "scan" else KINDS[kind](r)
         except No as e:
             why[kind] = str(e)
             continue
         except TimeoutError:
-            why[kind] = f"not decided in {SECONDS} s"
+            why[kind] = f"not decided in {SECONDS.get(kind, 30)} s"
             continue
         except (verify.Unsupported, KeyError, ValueError, IndexError) as e:
             why[kind] = f"error {e!r}"
@@ -388,29 +436,32 @@ def plan_region(job):
         evidence["preconditions"] = [{"need": n, "status": s, "by": by} for n, s, by in COMMON + NEEDS[kind]]
         evidence.update(region=r.id, contract=r.digest, function=meta["function"], demangled=meta.get("demangled", ""), source=meta.get("source", ""))
         proof = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
-        return {"function": meta["function"], "ir": print_, "region": r.id, "header": meta["header_block"], **entry, "proof": proof}, evidence
+        return {"function": meta["function"], "hook": meta["hook"], "ir": print_, "region": r.id, "header": meta["header_block"], **entry, "proof": proof}, evidence
     return None, why
 
 
 def surveys(folder):
-    """(function name -> set of fingerprints, table name -> its 256 bytes), over all modules"""
+    """({(place in the pipeline, function name): set of fingerprints}, table name -> its 256 bytes), over all modules.
+
+    When a program is linked with fat LTO, a function of its last crate is seen twice, before the link and in it, and it is not
+    the same code. A contract says where it was made, so a proof only ever meets the fingerprint from that place."""
     out, tables = collections.defaultdict(set), {}
     for f in sorted(Path(folder).glob("*.json")):
         d = json.loads(f.read_text())
         if d["kernels"] != kernels.digest():
             raise SystemExit("the survey was made with another plugin")
         for name, print_ in d["functions"].items():
-            out[name].add(print_)
+            out[d["hook"], name].add(print_)
         tables.update((k, bytes.fromhex(x)) for k, x in d["tables"].items())
     return out, tables
 
 
-def make(contracts, survey, workers=3, only=None):
+def make(contracts, survey, workers=2, only=None):
     """(entries, evidence by proof id, refusals) for all loops in a folder of contracts."""
     proofs.ensure()  # no kernel is planned unless all of them are proved
     (prints, tables), jobs, refused = surveys(survey), [], collections.Counter()
     for c in schema.load(contracts, check=False).contracts:
-        name = c["metadata"].get("function")
+        name = c["metadata"].get("hook"), c["metadata"].get("function")
         if c["kind"] != "loop" or not c["contract_complete"] or (only and not only(c)):
             continue
         if len(prints.get(name, ())) != 1:
@@ -428,14 +479,14 @@ def make(contracts, survey, workers=3, only=None):
         else:
             entries.append(entry)
             evidence[entry["proof"]] = more
-    entries.sort(key=lambda e: (e["function"], e["header"]))
+    entries.sort(key=lambda e: (e["function"], e["hook"], e["header"]))
     return entries, evidence, refused
 
 
 def main(argv):
     a = argparse.ArgumentParser(description=__doc__)
     a.add_argument("contracts"), a.add_argument("survey"), a.add_argument("plan")
-    a.add_argument("--workers", type=int, default=3)
+    a.add_argument("--workers", type=int, default=2)
     a = a.parse_args(argv)
     entries, evidence, refused = make(a.contracts, a.survey, a.workers)
     kernels.write_plan(a.plan, entries)

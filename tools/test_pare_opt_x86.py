@@ -6,11 +6,13 @@
     Kernels    the proofs of all kernels, x86-model, and kernels broken on purpose, which must fail
     Exact      a small Rust library, lowered: the same results as rustc's own code, next to pages without access
     Refusals   what must not be lowered: loops that are nearly right, plans that were changed, other functions, old processors
+    FatLto     loops of the last crate and of a crate below it, in programs that are optimized when they are linked
     Binary     the proved bytes are in the library and in the benchmark programs; without a plan nothing changes at all
     Sanitized  the plugin built with ASan and UBSan over the same library
 
-At most three processes at a time. About two minutes.
+At most two processes at a time.
 """
+import collections
 import concurrent.futures
 import ctypes
 import functools
@@ -35,7 +37,7 @@ from pare_opt_x86 import bench_x86, kernels, planner, proofs  # noqa: E402
 from pare_x86_core import model_check, solver  # noqa: E402
 
 WORK = ROOT / "target/pare-opt-x86-test"
-JOBS = 3
+JOBS = 2
 PAGE = 4096
 LIB = {"LD_LIBRARY_PATH": str(proofs.LLVM.parent / "lib")}
 
@@ -77,6 +79,9 @@ find! {
     let mut o = 0; for i in 0..n { let b = *p.add(i); if b == b'"' || b == b'\\\\' || b < 32 { *out.add(o) = b; *out.add(o + 1) = i as u8; o += 2; } } o }
 #[no_mangle] pub unsafe extern "C" fn escape_foreign(p: P, n: usize, out: M) -> usize {
     let mut o = 0; for i in 0..n { let e = ESCAPE[*p.add(i) as usize]; if e == 0 { continue } *out.add(o) = e; *out.add(o + 1) = i as u8; o += 2; } o }
+// These read everything and only fold it into a value. LLVM has vectors for them. In the last one nearly every byte matters.
+macro_rules! folds { ($($name:ident $a:ident $b:ident $e:expr;)*) => { $(#[no_mangle] pub unsafe extern "C" fn $name(p: P, n: usize) -> usize { let mut $a = 0usize; for i in 0..n { let $b = *p.add(i); $a = $e; } $a })* } }
+folds! { flag_bad a b a | ((b < 32 && b != 9) || b == 127) as usize; count_lines a b a + (b == b'\\n') as usize; or_all a b a | b as usize; }
 #[no_mangle] pub extern "C" fn escape_table() -> P { ESCAPE.as_ptr() }
 #[no_mangle] pub extern "C" fn decode_table() -> P { DECODE.as_ptr() }
 macro_rules! decode { ($($name:ident $t:ident $h:ident $l:ident $v:expr;)*) => { $(#[no_mangle] pub unsafe extern "C" fn $name(p: P, n: usize, out: M) -> usize {
@@ -101,17 +106,65 @@ macro_rules! SUMS { (adler4, $a:ident, $b:ident, $x:ident, $j:ident) => { $a[$j]
 sums! { adler4 s (); (); bad_adler4 s (); (); }
 macro_rules! crc { ($($name:ident $poly:expr;)*) => { $(#[no_mangle] pub unsafe extern "C" fn $name(p: P, n: usize, mut c: u32) -> u32 {
     for i in 0..n { c ^= *p.add(i) as u32; let mut k = 0; while k < 8 { c = if c & 1 != 0 { (c >> 1) ^ $poly } else { c >> 1 }; k += 1; } } c })* } }
-crc! { crc32c 0x82f63b78; bad_crc32 0xedb88320; }
+crc! { crc32c 0x82f63b78; crc32_bits 0xedb88320; }
 // Loops that look for a byte and do more than that.
 #[no_mangle] pub unsafe extern "C" fn bad_find_sum(p: P, n: usize, out: *mut u64) -> usize { let (mut i, mut s) = (0, 0u64); while i < n { let b = *p.add(i); if b == b'"' { break } s = s.rotate_left(5) ^ b as u64; i += 1; } *out = s; i }
 #[no_mangle] pub unsafe extern "C" fn bad_find_copy(p: P, n: usize, out: M) -> usize { let mut i = 0; while i < n { let b = *p.add(i); if b == b'"' { break } *out.add(i) = b ^ 1; i += 1; } i }
 #[no_mangle] pub unsafe extern "C" fn bad_find_back(p: P, n: usize) -> usize { let mut i = n; while i > 0 { if *p.add(i - 1) == b'"' { break } i -= 1; } i }
 #[no_mangle] pub unsafe extern "C" fn bad_find_two(p: P, n: usize) -> usize { let mut i = 0; while i < n { if *p.add(2 * i) == b'"' { break } i += 1; } i }
 """
+# CRCs of every width, both bit orders and polynomials that nobody uses: by a table, by four or eight tables, bit by bit.
+CRC_RS = """
+macro_rules! by_table { ($($name:ident $tab:ident $t:ident $lsb:literal $poly:literal;)*) => { $(
+    static $tab: [$t; 256] = { let mut t = [0 as $t; 256]; let mut i = 0; while i < 256 { let mut c = if $lsb { i as $t } else { (i as $t) << (<$t>::BITS - 8) }; let mut k = 0;
+        while k < 8 { c = if $lsb { if c & 1 != 0 { (c >> 1) ^ $poly } else { c >> 1 } } else if c >> (<$t>::BITS - 1) != 0 { (c << 1) ^ $poly } else { c << 1 }; k += 1; } t[i] = c; i += 1; } t };
+    #[no_mangle] pub unsafe extern "C" fn $name(p: P, n: usize, c: u64) -> u64 { let mut c = c as $t;
+        for i in 0..n { let b = *p.add(i); c = if $lsb { (c >> 8) ^ $tab[(c as u8 ^ b) as usize] } else { (c << 8) ^ $tab[((c >> (<$t>::BITS - 8)) as u8 ^ b) as usize] }; } c as u64 })* } }
+macro_rules! by_bits { ($($name:ident $t:ident $lsb:literal $poly:literal;)*) => { $(#[no_mangle] pub unsafe extern "C" fn $name(p: P, n: usize, c: u64) -> u64 { let mut c = c as $t;
+    for i in 0..n { let b = *p.add(i) as $t; c ^= if $lsb { b } else { b << (<$t>::BITS - 8) }; let mut k = 0;
+        while k < 8 { c = if $lsb { if c & 1 != 0 { (c >> 1) ^ $poly } else { c >> 1 } } else if c >> (<$t>::BITS - 1) != 0 { (c << 1) ^ $poly } else { c << 1 }; k += 1; } } c as u64 })* } }
+macro_rules! by_slices { ($($name:ident $tab:ident $n:literal $poly:literal;)*) => { $(
+    static $tab: [[u32; 256]; $n] = { let mut t = [[0u32; 256]; $n]; let mut i = 0; while i < 256 { let mut c = i as u32; let mut k = 0; while k < 8 { c = if c & 1 != 0 { (c >> 1) ^ $poly } else { c >> 1 }; k += 1; } t[0][i] = c; i += 1; }
+        i = 0; while i < 256 { let mut j = 1; while j < $n { t[j][i] = (t[j - 1][i] >> 8) ^ t[0][(t[j - 1][i] & 255) as usize]; j += 1; } i += 1; } t };
+    #[no_mangle] pub unsafe extern "C" fn $name(p: P, n: usize, c: u64) -> u64 { let mut c = c as u32; let mut i = 0;
+        while i < n { let q = p.add(i * $n); let x = c ^ (q as *const u32).read_unaligned(); let mut r = 0; let mut j = 0; while j < 4 { r ^= $tab[$n - 1 - j][(x >> (8 * j)) as u8 as usize]; j += 1; }
+            while j < $n { r ^= $tab[$n - 1 - j][*q.add(j) as usize]; j += 1; } c = r; i += 1; } c as u64 })* } }
+// Nearly a CRC: one more than the table says for one kind of byte, and a register that also counts.
+#[no_mangle] pub unsafe extern "C" fn bad_crc_add(p: P, n: usize, c: u64) -> u64 { let mut c = c as u32; for i in 0..n { c = (c >> 8).wrapping_add(TAB_LSB32[(c as u8 ^ *p.add(i)) as usize]); } c as u64 }
+#[no_mangle] pub unsafe extern "C" fn bad_crc_stop(p: P, n: usize, c: u64) -> u64 { let mut c = c as u32; for i in 0..n { c = (c >> 8) ^ TAB_LSB32[(c as u8 ^ *p.add(i)) as usize]; if c == 0 { break } } c as u64 }
+"""
+
+
+def odd_polynomials():
+    """(name, width, lsb first?, polynomial): numbers nobody chose, always the same ones"""
+    rng = random.Random(20261223)
+    for width in (16, 32, 64):
+        for lsb in (True, False):
+            for i in range(2):
+                yield f"random{i}_{'lsb' if lsb else 'msb'}{width}", width, lsb, rng.getrandbits(width) | (1 << width - 1 if lsb else 1)
+
+
+def crc_source():
+    known = [("lsb32", 32, True, 0xEDB88320), ("msb32", 32, False, 0x04C11DB7), ("lsb64", 64, True, 0xC96C5795D7870F42), ("msb64", 64, False, 0x42F0E1EBA9EA3693), ("lsb16", 16, True, 0xA001), ("msb16", 16, False, 0x1021)]
+    some = [*known, *odd_polynomials()]
+    row = lambda n, w, l, p: f"u{w} {str(l).lower()} {p:#x};"  # noqa: E731,E741
+    tables = "".join(f"table_{n} TAB_{n.upper()} {row(n, w, l, p)} " for n, w, l, p in some)
+    bits = "".join(f"bits_{n} {row(n, w, l, p)} " for n, w, l, p in some[:6]) + "bits_msb8 u8 false 0x07; bits_lsb8 u8 true 0x8c; "
+    slices = "slices4 TAB_4 4 0xedb88320; slices8 TAB_8 8 0xedb88320; slices8_random TAB_8R 8 0x9b1ab5c7; "
+    spec = lambda w, l, p, unit=1: {"width": w, "order": "lsb" if l else "msb", "poly": f"{p:x}", "min": 64 // unit}  # noqa: E731,E741
+    names = {**{f"table_{n}": spec(w, l, p) for n, w, l, p in some}, **{f"bits_{n}": spec(w, l, p) for n, w, l, p in some[:6]}, "bits_msb8": spec(8, False, 0x07), "bits_lsb8": spec(8, True, 0x8C),
+             "slices4": spec(32, True, 0xEDB88320, 4), "slices8": spec(32, True, 0xEDB88320, 8), "slices8_random": spec(32, True, 0x9B1AB5C7, 8)}
+    return CRC_RS + f"by_table! {{ {tables}}}\nby_bits! {{ {bits}}}\nby_slices! {{ {slices}}}\n", names
+
+
+CRC_TEXT, CRCS = crc_source()  # name -> what a plan says about it
+LIB_RS += CRC_TEXT
+UNDECIDED = [n for n, x in CRCS.items() if (x["width"], x["order"]) == (64, "msb")]  # layer 1 cannot prove the table step of these; the kernel is fine
 FINDS = {"find_eq1": "eq1", "find_eq2": "eq2", "find_eq3": "eq3", "find_range": "range", "find_sign": "sign", "find_low": "low", "find_high": "high", "find_full": "full"}
-GOOD = {**{f: "scan" for f in (*FINDS, "find_newline", "escape", "escape_foreign")}, "hex_decode": "hex_decode", "hex_decode_foreign": "hex_decode", "hex_encode": "hex_encode",
-        "mul_acc": "limbs", "adler4": "adler4", "crc32c": "crc32c"}
-BAD = {"bad_hex_decode": "hex_decode", "bad_hex_encode": "hex_encode", "bad_mul_acc": "limbs", "bad_adler4": "adler4", "bad_crc32": "crc32c",
+FOLDS = {"flag_bad", "count_lines"}
+GOOD = {**{f: "scan" for f in (*FINDS, *FOLDS, "find_newline", "escape", "escape_foreign")}, "hex_decode": "hex_decode", "hex_decode_foreign": "hex_decode", "hex_encode": "hex_encode",
+        "mul_acc": "limbs", "adler4": "adler4", "crc32c": "crc32c", "crc32_bits": "crc_fold", **{n: "crc_fold" for n in CRCS if n not in UNDECIDED}}
+BAD = {"bad_hex_decode": "hex_decode", "bad_hex_encode": "hex_encode", "bad_mul_acc": "limbs", "bad_adler4": "adler4", "bad_crc_add": "crc_fold", "bad_crc_stop": "crc_fold",
        "bad_find_sum": "scan", "bad_find_copy": "scan", "bad_find_back": "scan", "bad_find_two": "scan"}
 
 
@@ -132,23 +185,23 @@ def rustc(out, *flags, env=None, cpu="native", plugins=True):
     return out / "libloops.so"
 
 
-def survey(name, cpu="native"):
+def survey(name, *flags, cpu="native"):
     """(contracts, fingerprints) of a build"""
     d = WORK / name
     for x in ("contracts", "survey"):
         (d / x).mkdir(parents=True)
-    rustc(d, cpu=cpu, env={"PARE_CONTRACT_OUT": d / "contracts", "PARE_X86_SURVEY": d / "survey", **{f"PARE_CONTRACT_{k}": v for k, v in bench_x86.rb.MODES.items()}})
+    rustc(d, *flags, cpu=cpu, env={"PARE_CONTRACT_OUT": d / "contracts", "PARE_X86_SURVEY": d / "survey", **{f"PARE_CONTRACT_{k}": v for k, v in bench_x86.rb.MODES.items()}})
     return d / "contracts", d / "survey"
 
 
-def lowered(name, entries, cpu="native", raw=None):
+def lowered(name, entries, *flags, cpu="native", raw=None):
     """(library, function -> [(action, why)]) with these entries, or with the plan file `raw`"""
     d = WORK / name
     d.mkdir(parents=True)
     plan = raw or d / "plan.json"
     if raw is None:
         kernels.write_plan(plan, entries)
-    so = rustc(d, cpu=cpu, env={"PARE_X86_PLAN": plan, "PARE_X86_LOG": d / "log"})
+    so = rustc(d, *flags, cpu=cpu, env={"PARE_X86_PLAN": plan, "PARE_X86_LOG": d / "log"})
     said = {}
     for x in (d / "log").read_text().splitlines() if (d / "log").exists() else []:
         x = json.loads(x)
@@ -215,11 +268,54 @@ def broken(k):
         proofs.scan_code.cache_clear()
 
 
+def constants(part, bits, fold):
+    """Where the constants of this part lie in its code."""
+    code = proofs.compiled(fold)[f"pare_crc_{part}_{bits}_{proofs.spelled(fold, '_')}"]
+    return [i.ip_rel_memory_address for i in iced.Decoder(64, code, ip=0) if i.is_ip_rel_memory_operand and i.mnemonic != iced.Mnemonic.INVALID]
+
+
+def spoiled(job):
+    """Is a part of a fold still proved when one of its constants is another?
+
+    One bit in each half, because some multiplications read only one half. The lowest bit, because `pshufb` ignores bits 4 to 6."""
+    part, bits, fold, where = job
+    name, real = f"pare_crc_{part}_{bits}_{proofs.spelled(fold, '_')}", proofs.compiled(fold)
+    code = bytearray(real[name])
+    code[where + 2] ^= 1
+    code[where + 10] ^= 1
+    keep = proofs.compiled
+    proofs.compiled = lambda f=None: {**real, name: bytes(code)}
+    try:
+        return solver.conclude(name, lambda: proofs.fold_part(fold, bits, part), {}).verified
+    except solver.Reject:
+        return False
+    finally:
+        proofs.compiled = keep
+
+
 class Kernels(unittest.TestCase):
     def test_every_kernel_is_proved(self):
         rows = proofs.prove()
-        self.assertEqual(len(rows), 17)
+        self.assertEqual(len(rows), 17 + 2 * len(proofs.FOLDS))
         self.assertEqual([r for r in rows if not r["proved"]], [])
+
+    def test_a_fold_with_a_wrong_constant_is_not_proved(self):
+        jobs = [(part, bits, fold, where) for fold in (proofs.FOLDS[0], proofs.FOLDS[3]) for part in ("block", "end") for bits in (128, 256)
+                for where in constants(part, bits, fold)]
+        self.assertGreater(len(jobs), 16)
+        with pool() as p:
+            self.assertEqual(dict(zip(jobs, p.map(spoiled, jobs))), dict.fromkeys(jobs, False))
+
+    def test_every_polynomial_of_the_library_has_its_own_proof(self):
+        """The planner had these proved on the way: numbers nobody chose among them. Both register widths, both solvers."""
+        seen = set()
+        for e in FIX["entries"]:
+            if e["kind"] == "crc_fold":
+                kernel = FIX["evidence"][e["proof"]]["kernel"]
+                self.assertEqual(kernel["fold"], f"{e['width']}:{e['order']}:{e['poly']}")
+                self.assertGreaterEqual(kernel["queries"], 30)
+                seen.add(kernel["fold"])
+        self.assertGreaterEqual(len(seen), 15)
 
     def test_every_instruction_agrees_with_x86_model(self):
         agreed, refused = proofs.model()
@@ -305,12 +401,13 @@ def exact_find(job):
     """Every alignment, every length from 0 to 128, for one function."""
     plain, other, name, stops = job
     rng, both, idle = random.Random(name), Pair(plain, other), [x for x in range(256) if x not in stops]
+    short = name.startswith("find") or name in FOLDS  # no output
     for n in range(129):
         surround(rng, both.src)
         pool_ = list(fillings(rng, stops, idle, n))
         for k, at in enumerate(places(both.src, n)):
             data = pool_[k % len(pool_)]
-            if name.startswith("find"):
+            if short:
                 both.call(name, (at, n), src=(at, data))
             else:
                 out = both.dst.hi - 2 * n
@@ -318,7 +415,7 @@ def exact_find(job):
     for n in (129, 1000, 4096, 5000, 12288):  # and long ones
         for data in fillings(rng, stops, idle, n):
             at = both.src.hi - n
-            both.call(name, (at, n) if name.startswith("find") else (at, n, both.dst.lo), src=(at, data), out=(0, 0) if name.startswith("find") else (both.dst.lo, both.dst.size))
+            both.call(name, (at, n) if short else (at, n, both.dst.lo), src=(at, data), out=(0, 0) if short else (both.dst.lo, both.dst.size))
     if name.startswith("find"):  # a length that is a lie: the byte is found before the memory ends
         for size in range(1, 130):
             at = both.src.hi - size
@@ -400,6 +497,16 @@ def exact_sums(job):
     return both.count
 
 
+def exact_crc(job):
+    """Lengths around every multiple of a block up to three, and long ones, at places all over a page."""
+    plain, other, name, unit = job
+    rng, both = random.Random(name), Pair(plain, other)
+    for n in [*range(200 // unit), 256 // unit, 320 // unit, 1000 // unit, 8192 // unit]:
+        for k, at in enumerate(places(both.src, unit * n, 5)):
+            both.call(name, (at, n, rng.getrandbits(64)), src=(at, b"\xff" * (unit * n) if k % 9 == 0 else rng.randbytes(unit * n)))
+    return both.count
+
+
 def exact_wrong_table(job):
     """The table that another crate defines, changed in memory: the program has to notice and go on turn by turn."""
     plain, other, name, getter = job
@@ -448,6 +555,54 @@ class Exact(unittest.TestCase):
         self.assertGreater(min(counts), 400)
         self.assertGreater(sum(counts), 150000)
 
+    def test_every_checksum_in_registers_of_both_widths(self):
+        """All polynomials, 64 bits with the highest first included: those entries are written by hand."""
+        narrow = "-Ctarget-feature=-vpclmulqdq"
+        folders, like, plain, jobs = survey("narrow_survey", narrow), FIX["entries"], FIX["plain"], []
+        by_hand, said = lowered("by_hand", [forged(f, "crc_fold", FIX["survey"], like) for f in UNDECIDED])
+        self.assertEqual({f: {a for a, _ in s} for f, s in said.items()}, dict.fromkeys(UNDECIDED, {"lowered"}), said)
+        small, said = lowered("narrow", [forged(f, "crc_fold", folders, like) for f in CRCS], narrow)
+        self.assertEqual({f: {a for a, _ in s} for f, s in said.items()}, dict.fromkeys(CRCS, {"lowered"}), said)
+        for name, x in CRCS.items():
+            wide = by_hand if name in UNDECIDED else FIX["lowered"]
+            folds = [" ".join(map(str, listing(symbol(so, name)))) for so in (wide, small, plain)]
+            self.assertEqual([bool(re.search(r"pclmul\w+ ymm", t)) for t in folds], [True, False, False], name)
+            self.assertEqual([bool(re.search(r"pclmul\w+ xmm", t)) for t in folds], [True, True, False], name)
+            jobs += [(plain, so, name, 64 // x["min"]) for so in (wide, small)]
+        with pool() as p:
+            counts = list(p.map(exact_crc, jobs))
+        self.assertGreater(min(counts), 500)
+        self.assertGreater(sum(counts), 150000)
+
+    def test_one_wrong_bit_would_be_noticed(self):
+        """The comparison above, with one bit of one folding constant changed in the finished library: x^(512 + 64) for the CRC-32
+        of zip, computed here by the other implementation in this repository."""
+        from pare_x86_math_synth import gf2_math as gf2
+        k = gf2.bit_reverse(gf2.x_pow_mod(575, 1 << 64 | gf2.bit_reverse(0xEDB88320, 64)), 64).to_bytes(8, "little")
+        code, d = FIX["lowered"].read_bytes(), WORK / "wrong_bit"
+        self.assertGreaterEqual(code.count(k), 1)
+        self.assertNotIn(k, FIX["plain"].read_bytes())
+        d.mkdir()
+        (d / "libloops.so").write_bytes(code.replace(k, bytes([*k[:5], k[5] ^ 4, *k[6:]])))
+        with self.assertRaisesRegex(AssertionError, "table_lsb32"):
+            exact_crc((FIX["plain"], d / "libloops.so", "table_lsb32", 1))
+
+    def test_any_number_of_peeled_turns(self):
+        """None, one, and as many as the plugin allows. The plan has the number that was chosen on Train."""
+        self.assertEqual({(e["peel"], e["min"]) for e in FIX["entries"] if e["kind"] == "scan" and e["function"] not in FOLDS}, {(planner.PEEL, planner.LEFT)})
+        self.assertEqual({(e["function"], e["peel"], e["min"], e["every_turn"]) for e in FIX["entries"] if e["function"] in FOLDS}, {(f, 0, planner.LEFT, 0) for f in FOLDS})
+        self.assertNotIn("or_all", {e["function"] for e in FIX["entries"]})  # nothing wrong with it, but nothing to win
+        some, jobs = {"find_eq1", "find_range", "find_newline", "escape", "escape_foreign"}, []
+        entries = [e for e in FIX["entries"] if e["function"] in some]
+        stops = {"find_eq1": [34], "find_range": [x for x in range(256) if not 32 <= x <= 126], "escape": [*range(32), 34, 92], "escape_foreign": [*range(32), 34, 92]}
+        for k in {0, 1, 4, 8, 16, 64} - {planner.PEEL}:
+            so, said = lowered(f"peel{k}", bench_x86.peeled(entries, k))
+            self.assertEqual({f: {a for a, _ in s} for f, s in said.items()}, dict.fromkeys(some, {"lowered"}), said)
+            jobs += [(exact_find, (FIX["plain"], so, f, s)) for f, s in stops.items()] + [(exact_newline, (FIX["plain"], so))]
+        with pool() as p:
+            counts = [w.result(timeout=300) for w in [p.submit(*j) for j in jobs]]
+        self.assertGreater(min(counts), 400)
+
     def test_the_checksum_step_alone(self):
         """One instruction in place of the table, and nothing in front of the loop."""
         (e,) = [{k: v for k, v in e.items() if k != "digest"} for e in FIX["entries"] if e["kind"] == "crc32c"]
@@ -457,23 +612,25 @@ class Exact(unittest.TestCase):
         self.assertRegex(code, r"crc32 \w+,\s?(byte ptr|\w+l)")
         self.assertNotRegex(code, r"crc32 r|ymm")
         self.assertGreater(exact_sums((FIX["plain"], so, "crc32c")), 400)
-        so, said = lowered("bad_step", [{**forged("bad_crc32", "crc32c", FIX["survey"], FIX["entries"]), "kind": "crc32c_step"}])
-        self.assertEqual({a for a, _ in said["bad_crc32"]}, {"skipped"}, said)
+        so, said = lowered("bad_step", [{**forged("crc32_bits", "crc32c", FIX["survey"], FIX["entries"]), "kind": "crc32c_step"}])
+        self.assertEqual({a for a, _ in said["crc32_bits"]}, {"skipped"}, said)
         self.assertEqual(text_of(so), text_of(FIX["plain"]))
 
 
 # -- refusals ------------------------------------------------------------------------------------------------------------
 
-def contracts(folder):
-    return {c["metadata"]["function"]: c for c in schema.load(folder, check=False).contracts if c["kind"] == "loop"}
+def contracts(folder, hook="optimizer_early"):
+    return {c["metadata"]["function"]: c for c in schema.load(folder, check=False).contracts if c["kind"] == "loop" and c["metadata"]["hook"] == hook}
 
 
-def forged(function, kind, folders, like):
+def forged(function, kind, folders, like, hook="optimizer_early"):
     """An entry for a loop that nobody proved, with everything in it that can be looked up."""
-    c, (prints, _) = contracts(folders[0])[function], planner.surveys(folders[1])
+    c, (prints, _) = contracts(folders[0], hook)[function], planner.surveys(folders[1])
     loads = [i for i, e in enumerate(c["effects"]) if e["kind"] == "load" and c["footprint"]["ranges"][i]["kind"] == "affine"]
-    e = {**next(x for x in like if x["kind"] == kind), "function": function, "ir": next(iter(prints[function])), "header": c["metadata"]["header_block"], "region": c["metadata"]["region_id"]}
+    e = {**next(x for x in like if x["kind"] == kind), "function": function, "hook": hook, "ir": next(iter(prints[hook, function])), "header": c["metadata"]["header_block"], "region": c["metadata"]["region_id"]}
     e.pop("digest", None)
+    if kind == "crc_fold":  # for a loop that is no CRC: the one it looks like
+        e.update(CRCS.get(function, CRCS["table_lsb32"]))
     if "loads" in e:
         e["loads"] = ",".join(planner.spot(c, i) for i in loads)
     return e
@@ -537,11 +694,17 @@ class Refusals(unittest.TestCase):
     def test_entries_that_do_not_fit_the_function_are_skipped(self):
         """These plans are sealed correctly. What they say is wrong."""
         by = {e["function"]: {k: v for k, v in e.items() if k != "digest"} for e in FIX["entries"]}
-        eq1, limbs = by["find_eq1"], by["mul_acc"]
+        eq1, limbs, crc, eight = by["find_eq1"], by["mul_acc"], by["table_lsb32"], by["slices8"]
+        a, *rest = eight["loads"].split(",")
         cases = {"hash": {**eq1, "ir": "0" * 64}, "header": {**eq1, "header": 99}, "header_not_a_loop": {**eq1, "header": 0}, "load": {**eq1, "loads": "77:0"}, "no_load": {**eq1, "loads": ""},
                  "kind": {**eq1, "kind": "limbs"}, "unknown_kind": {**eq1, "kind": "magic"}, "class": {**eq1, "class": "eq9"}, "short_table": {**eq1, "tables": "22" * 15},
                  "uneven_table": {**eq1, "tables": "22" * 15 + "23"}, "missing_table": {**eq1, "tables": ""}, "limbs_as_crc": {**limbs, "kind": "crc32c", "loads": "0:0"},
-                 "limbs_as_scan": {**eq1, "function": "mul_acc", "ir": limbs["ir"], "header": limbs["header"]}, "one_of_two": {**eq1, "loads": eq1["loads"] + "," + eq1["loads"]}}
+                 "limbs_as_scan": {**eq1, "function": "mul_acc", "ir": limbs["ir"], "header": limbs["header"]}, "one_of_two": {**eq1, "loads": eq1["loads"] + "," + eq1["loads"]},
+                 "peel_65": {**eq1, "peel": 65}, "peel_below_0": {**eq1, "peel": -1}, "crc_poly": {**crc, "poly": f"{0xEDB88320 ^ 4:x}"}, "crc_order": {**crc, "order": "msb"}, "crc_no_order": {**crc, "order": ""},
+                 "crc_width": {**crc, "width": 16, "poly": "a001"}, "crc_long_poly": {**crc, "poly": "1edb88320"}, "crc_no_poly": {**crc, "poly": "0"}, "crc_mirrored": {**crc, "poly": "4c11db7"},
+                 "crc_as_crc32c": {**crc, "kind": "crc32c"}, "crc_load_missing": {**eight, "loads": ",".join(rest)}, "crc_wrong_order": {**eight, "loads": ",".join([*rest, a])},
+                 "crc_load_twice": {**crc, "loads": crc["loads"] + "," + crc["loads"]}, "scan_as_crc": {**crc, "function": "find_eq1", "ir": eq1["ir"], "header": eq1["header"], "loads": eq1["loads"]},
+                 "other_hook": {**eq1, "hook": "vectorizer_start"}, "no_hook": {**eq1, "hook": ""}}
         with concurrent.futures.ThreadPoolExecutor(JOBS) as threads:
             jobs = {name: threads.submit(lowered, f"entry_{name}", [e]) for name, e in cases.items()}
             for name, j in jobs.items():
@@ -558,6 +721,19 @@ class Refusals(unittest.TestCase):
         self.assertEqual({a for s in said.values() for a, _ in s}, {"skipped"})
         self.assertTrue(all("not compiled for" in why for s in said.values() for _, why in s), said)
         self.assertNotIn("%ymm", text_of(so))
+
+    def test_a_feature_that_is_switched_off_again_does_not_count(self):
+        """This processor without AVX: the attribute has +avx2 in front and -avx behind. A CRC needs neither."""
+        off, crcs = "-Ctarget-feature=-avx", ["table_lsb32", "table_msb32", "bits_lsb64", "slices8"]
+        folders, some = survey("off_survey", off), [f for f, k in GOOD.items() if k in ("scan", "hex_decode", "hex_encode", "adler4")]
+        so, said = lowered("off", [forged(f, GOOD[f], folders, FIX["entries"]) for f in [*some, *crcs]], off)
+        self.assertEqual({f: {a for a, _ in s} for f, s in said.items()}, {**dict.fromkeys(some, {"skipped"}), **dict.fromkeys(crcs, {"lowered"})}, said)
+        self.assertTrue(all("not compiled for" in why for f in some for _, why in said[f]), said)
+        code = {f: " ".join(map(str, listing(symbol(so, f)))) for f in [*some, *crcs]}
+        self.assertEqual([f for f, t in code.items() if re.search(r"ymm|\bv\w+ xmm", t)], [])
+        self.assertEqual([f for f in crcs if "pclmul" not in code[f]], [])
+        for f in crcs:
+            self.assertGreater(exact_crc((FIX["plain"], so, f, 64 // CRCS[f]["min"])), 500)
 
     def test_nothing_is_planned_without_the_proofs_of_the_kernels(self):
         real, path = proofs.prove, proofs.OUT / "kernel_proofs.json"
@@ -577,6 +753,86 @@ class Refusals(unittest.TestCase):
             needs = FIX["evidence"][e["proof"]]["preconditions"]
             self.assertGreaterEqual(len(needs), 4)
             self.assertLessEqual({n["status"] for n in needs}, {"proved", "form", "guard"}, e["function"])
+
+
+# -- optimized at link time ------------------------------------------------------------------------------------------------
+
+BELOW_RS = """static T: [u32; 256] = { let mut t = [0u32; 256]; let mut i = 0; while i < 256 { let mut c = i as u32; let mut k = 0; while k < 8 { c = if c & 1 != 0 { (c >> 1) ^ 0xedb88320 } else { c >> 1 }; k += 1; } t[i] = c; i += 1; } t };
+#[inline(never)] pub fn below_find(x: &[u8]) -> usize { let mut i = 0; while i < x.len() { if x[i] == b'"' || x[i] == b'\\\\' { break } i += 1; } i }
+#[inline(never)] pub fn below_crc(x: &[u8], mut c: u32) -> u32 { for &b in x { c = (c >> 8) ^ T[(c as u8 ^ b) as usize]; } c }
+"""
+ABOVE_RS = """use std::slice::from_raw_parts;
+#[no_mangle] pub unsafe extern "C" fn find_eq2(p: *const u8, n: usize) -> usize { below::below_find(from_raw_parts(p, n)) }
+#[no_mangle] pub unsafe extern "C" fn table_lsb32(p: *const u8, n: usize, c: u64) -> u64 { below::below_crc(from_raw_parts(p, n), c as u32) as u64 }
+#[no_mangle] pub unsafe extern "C" fn find_eq1(p: *const u8, n: usize) -> usize { let mut i = 0; while i < n { if *p.add(i) == b'"' { break } i += 1; } i }
+#[no_mangle] pub unsafe extern "C" fn bits_msb16(p: *const u8, n: usize, c: u64) -> u64 { let mut c = c as u16; for i in 0..n { c ^= (*p.add(i) as u16) << 8; let mut k = 0; while k < 8 { c = if c >> 15 != 0 { (c << 1) ^ 0x1021 } else { c << 1 }; k += 1; } } c as u64 }
+"""
+LOOPS = {"below_find": "scan", "below_crc": "crc_fold", "find_eq1": "scan", "bits_msb16": "crc_fold"}
+
+
+class FatLto(unittest.TestCase):
+    """With fat LTO the plugin has to act in the last step, or nothing of the crates below is ever lowered."""
+
+    def check(self, plain, so, said, entries):
+        """Every loop has its kernel, in the machine code too, and computes the same."""
+        self.assertEqual({k: e["kind"] for k in LOOPS for e in entries if k in e["function"]}, LOOPS)
+        self.assertEqual({k: {a for f, s in said.items() for a, _ in s if k in f} for k in LOOPS}, dict.fromkeys(LOOPS, {"lowered"}), said)
+        (_, code), (_, before) = text_section(so), text_section(plain)
+        for kind in ("eq1", "eq2"):
+            self.assertIn(proofs.scan_code(kind)[0], code)
+            self.assertNotIn(proofs.scan_code(kind)[0], before)
+        self.assertEqual([len(re.findall(r"pclmul", run([proofs.LLVM / "llvm-objdump", "-d", "--no-show-raw-insn", x], LIB).stdout)) > 10 for x in (so, plain)], [True, False])
+        with pool() as p:
+            work = [p.submit(exact_find, (plain, so, "find_eq1", [34])), p.submit(exact_find, (plain, so, "find_eq2", [34, 92]))] + [p.submit(exact_crc, (plain, so, f, 1)) for f in ("table_lsb32", "bits_msb16")]
+            self.assertGreater(min(w.result(timeout=300) for w in work), 4000)
+
+    def test_cargo_with_lto_true(self):
+        """Two crates and `lto = true`, built by cargo as anybody would."""
+        d = WORK / "lto"
+        for crate, text, more in (("below", BELOW_RS, ""), ("above", ABOVE_RS, '[lib]\ncrate-type = ["cdylib"]\n[dependencies]\nbelow = { path = "../below" }\n[profile.release]\nlto = true\npanic = "abort"\n')):
+            (d / crate / "src").mkdir(parents=True)
+            (d / crate / "src/lib.rs").write_text(text)
+            (d / crate / "Cargo.toml").write_text(f'[package]\nname = "{crate}"\nversion = "0.1.0"\nedition = "2021"\n{more}')
+
+        def cargo(arm, **env):
+            flags = ("" if arm == "plain" else bench_x86.plugins()) + "-C target-cpu=native --cap-lints allow"
+            run(["cargo", "build", "--release", "--offline", f"-j{JOBS}", "--manifest-path", d / "above/Cargo.toml", "--target", bench_x86.rb.TRIPLE], {"CARGO_TARGET_DIR": d / arm, "RUSTFLAGS": flags, "CARGO_INCREMENTAL": 0, **env})
+            return d / arm / bench_x86.rb.TRIPLE / "release/libabove.so"
+        for x in ("contracts", "survey"):
+            (d / x).mkdir()
+        plain = cargo("plain")
+        cargo("surveyed", PARE_CONTRACT_OUT=d / "contracts", PARE_X86_SURVEY=d / "survey", **{f"PARE_CONTRACT_{k}": v for k, v in bench_x86.rb.MODES.items()})
+        entries, _, _ = planner.make(d / "contracts", d / "survey", JOBS, only=lambda c: any(k in c["metadata"]["function"] for k in LOOPS))
+        kernels.write_plan(d / "plan.json", entries)
+        so, said = cargo("lowered", PARE_X86_PLAN=d / "plan.json", PARE_X86_LOG=d / "log"), {}
+        for x in map(json.loads, (d / "log").read_text().splitlines()):
+            said.setdefault(x["function"], []).append((x["action"], x["why"]))
+        self.assertEqual({e["hook"] for e in entries if "below" in e["function"]}, {"vectorizer_start"})
+        self.check(plain, so, said, entries)
+
+    def test_rustc_with_lto_fat(self):
+        """The same two crates with nothing but `rustc -C lto=fat`."""
+        d = WORK / "lto_rustc"
+        d.mkdir()
+        (d / "below.rs").write_text(BELOW_RS), (d / "above.rs").write_text(ABOVE_RS)
+
+        def build(arm, **env):
+            (d / arm).mkdir()
+            base = ["rustc", "--edition=2021", "-Cpanic=abort", "-Copt-level=3", "-Ctarget-cpu=native", "--cap-lints=allow", *(bench_x86.plugins().split() if arm != "plain" else [])]
+            run([*base, "--crate-type=rlib", d / "below.rs", "-o", d / arm / "libbelow.rlib"], env)
+            run([*base, "-Clto=fat", "--crate-type=cdylib", "--extern", f"below={d / arm / 'libbelow.rlib'}", d / "above.rs", "-o", d / arm / "libabove.so"], env)
+            return d / arm / "libabove.so"
+        for x in ("contracts", "survey"):
+            (d / x).mkdir()
+        plain = build("plain")
+        build("surveyed", PARE_CONTRACT_OUT=d / "contracts", PARE_X86_SURVEY=d / "survey", **{f"PARE_CONTRACT_{k}": v for k, v in bench_x86.rb.MODES.items()})
+        entries, _, _ = planner.make(d / "contracts", d / "survey", JOBS, only=lambda c: any(k in c["metadata"]["function"] for k in LOOPS))
+        kernels.write_plan(d / "plan.json", entries)
+        so, said = build("lowered", PARE_X86_PLAN=d / "plan.json", PARE_X86_LOG=d / "log"), {}
+        for x in map(json.loads, (d / "log").read_text().splitlines()):
+            said.setdefault(x["function"], []).append((x["action"], x["why"]))
+        self.assertIn("vectorizer_start", {e["hook"] for e in entries})
+        self.check(plain, so, said, entries)
 
 
 # -- the bytes ------------------------------------------------------------------------------------------------------------
@@ -624,17 +880,24 @@ class Binary(unittest.TestCase):
         checked = 0
         for split in ("train", "val"):
             for flavour in ("count", "wall"):
-                path, log = bench_x86.binary(split, "pare", flavour), bench_x86.folder(split, flavour) / "pare.log.jsonl"
-                plan = bench_x86.folder(split, flavour) / "x86_plan.json"
-                if not (path.exists() and log.exists()):
-                    continue
-                _, code = text_section(path)
-                classes = [e["class"] for e in json.loads(plan.read_text())["entries"] if e["kind"] == "scan"]
-                for c in set(classes):
-                    self.assertGreaterEqual(code.count(proofs.scan_code(c)[0]), 1, (split, flavour, c))
-                self.assertGreaterEqual(sum(code.count(proofs.scan_code(c)[0]) for c in set(classes)), len(set(classes)))
-                self.assertEqual({json.loads(x)["action"] for x in log.read_text().splitlines()}, {"lowered"})
-                checked += 1
+                for arm, name in (("pare", "x86_plan.json"), ("safe", "x86_plan_safe.json")):
+                    w = bench_x86.folder(split, flavour)
+                    path, log, plan = bench_x86.binary(split, arm, flavour), w / f"{arm}.log.jsonl", w / name
+                    if not (path.exists() and log.exists() and plan.exists()):
+                        continue
+                    said, scans = [json.loads(x) for x in log.read_text().splitlines()], collections.defaultdict(set)
+                    for e in json.loads(plan.read_text())["entries"]:
+                        if e["kind"] == "scan":
+                            scans[e["class"]].add(e["function"])
+                    fine = {x["function"] for x in said if x["action"] == "lowered"}
+                    _, code = text_section(path)
+                    for c, functions in scans.items():
+                        if functions & fine:
+                            self.assertGreaterEqual(code.count(proofs.scan_code(c)[0]), 1, (split, flavour, arm, c))
+                    if arm == "pare":  # chosen by what they gain, so none of them was refused
+                        self.assertEqual({x["action"] for x in said}, {"lowered"})
+                    self.assertTrue(all(x["why"] for x in said if x["action"] != "lowered"))
+                    checked += 1
         if not checked:
             self.skipTest("bench_x86.py has not been run")
 
@@ -654,41 +917,58 @@ class Binary(unittest.TestCase):
 # -- sanitizers ------------------------------------------------------------------------------------------------------------
 
 class Sanitized(unittest.TestCase):
-    def test_the_plugin_is_clean(self):
-        """`opt` with the instrumented plugin does the same as rustc with the real one: survey, lowering, refusals."""
-        d = WORK / "asan"
+    """`opt` with the instrumented plugin does the same as with the real one: survey, lowering, refusals."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.d = d = WORK / "asan"
         d.mkdir()
         (d / "cxx").write_text('#!/bin/sh\nexec g++ "$@" -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined\n')
         (d / "cxx").chmod(0o755)
-        so = run(["bash", ROOT / "llvm-plugin/build_x86_lower.sh", ROOT / "target/pare-x86-lower-asan"], {"CXX": d / "cxx"}).stdout.strip()
-        runtime = run(["g++", "-print-file-name=libasan.so"]).stdout.strip()
+        cls.so = run(["bash", ROOT / "llvm-plugin/build_x86_lower.sh", ROOT / "target/pare-x86-lower-asan"], {"CXX": d / "cxx"}).stdout.strip()
+        cls.clean = {**LIB, "LD_PRELOAD": run(["g++", "-print-file-name=libasan.so"]).stdout.strip(), "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1",
+                     "ASAN_OPTIONS": "detect_leaks=0:alloc_dealloc_mismatch=0:detect_container_overflow=0:halt_on_error=1"}
         run(["rustc", "--edition=2021", "-Cpanic=abort", "-Ccodegen-units=1", "-Copt-level=3", "-Ctarget-cpu=native", "-Cno-prepopulate-passes", "--emit=llvm-bc", "--crate-type=lib", "--crate-name=loops", "--extern",
              f"tables={WORK / 'bare/libtables.rlib'}", WORK / "loops.rs", "-o", d / "in.bc"])
+
+    def check(self, name, *steps):
+        """The pipelines `steps` one after the other, over the library."""
+        w = self.d / name
         for x in ("contracts", "survey", "asan_survey"):
-            (d / x).mkdir()
-        shutil.copytree(FIX["survey"][1], d / "tables")
-        clean = {**LIB, "LD_PRELOAD": runtime, "ASAN_OPTIONS": "detect_leaks=0:alloc_dealloc_mismatch=0:detect_container_overflow=0:halt_on_error=1", "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"}
-        opt, both = [proofs.LLVM / "opt", "-passes=default<O3>", d / "in.bc"], []
+            (w / x).mkdir(parents=True)
         modes = {f"PARE_CONTRACT_{k}": v for k, v in bench_x86.rb.MODES.items()}
-        run([*opt, f"-load-pass-plugin={bench_x86.rb.plugin()}", f"-load-pass-plugin={kernels.plugin()}", "-o", d / "s.bc"], {**LIB, "PARE_CONTRACT_OUT": d / "contracts", "PARE_X86_SURVEY": d / "survey", **modes})
-        run([*opt, f"-load-pass-plugin={so}", "-o", d / "s2.bc"], {**clean, "PARE_X86_SURVEY": d / "asan_survey"})
-        functions = [json.loads(next((d / x).glob("*.json")).read_text())["functions"] for x in ("survey", "asan_survey")]
-        self.assertEqual(*functions)
+
+        def opt(out, plugins, env):
+            last, said = self.d / "in.bc", ""
+            for i, step in enumerate(steps):
+                said += run([proofs.LLVM / "opt", f"-passes={step}", last, *[f"-load-pass-plugin={x}" for x in plugins], "-o", w / f"{out}{i}.bc"], env).stderr
+                last = w / f"{out}{i}.bc"
+            self.assertNotRegex(said, "Sanitizer|runtime error")
+            return last.read_bytes()
+        opt("s", [bench_x86.rb.plugin(), kernels.plugin()], {**LIB, "PARE_CONTRACT_OUT": w / "contracts", "PARE_X86_SURVEY": w / "survey", **modes})
+        opt("a", [self.so], {**self.clean, "PARE_X86_SURVEY": w / "asan_survey"})
+        seen = [sorted(((x["hook"], x["functions"], x["tables"]) for x in (json.loads(f.read_text()) for f in (w / folder).glob("*.json"))), key=str) for folder in ("survey", "asan_survey")]
+        self.assertEqual(*seen)
+        self.assertEqual({hook for hook, *_ in seen[0]}, {"optimizer_early", "vectorizer_start"} if len(steps) > 1 else {"optimizer_early"})
         for f in FIX["survey"][1].glob("*.json"):  # the tables of the other crate
             x = json.loads(f.read_text())
             if x["tables"]:
-                (d / "survey" / f.name).write_text(json.dumps({**x, "functions": {}}))
-        entries, _, _ = planner.make(d / "contracts", d / "survey", JOBS)
+                (w / "survey" / f.name).write_text(json.dumps({**x, "functions": {}}))
+        entries, _, _ = planner.make(w / "contracts", w / "survey", JOBS)
         self.assertGreater(len(entries), 12)
-        plans = {"good": entries, "forged": [forged(f, k, (d / "contracts", d / "survey"), entries) for f, k in BAD.items()]}
-        for name, e in plans.items():
-            kernels.write_plan(d / f"{name}.json", e)
-            for arm, plugin, env in (("real", kernels.plugin(), LIB), ("asan", so, clean)):
-                r = run([*opt, f"-load-pass-plugin={plugin}", "-o", d / f"{name}_{arm}.bc"], {**env, "PARE_X86_PLAN": d / f"{name}.json", "PARE_X86_LOG": d / f"{name}_{arm}.log"})
-                self.assertNotRegex(r.stderr, "Sanitizer|runtime error")
-            self.assertEqual((d / f"{name}_real.bc").read_bytes(), (d / f"{name}_asan.bc").read_bytes())
-            both.append({json.loads(x)["action"] for x in (d / f"{name}_asan.log").read_text().splitlines()})
+        hook, both = "optimizer_early" if len(steps) == 1 else "vectorizer_start", []
+        for name, plan in {"good": entries, "forged": [forged(f, k, (w / "contracts", w / "survey"), entries, hook) for f, k in BAD.items()]}.items():
+            kernels.write_plan(w / f"{name}.json", plan)
+            made = [opt(f"{name}_{arm}", [plugin], {**env, "PARE_X86_PLAN": w / f"{name}.json", "PARE_X86_LOG": w / f"{name}_{arm}.log"}) for arm, plugin, env in (("real", kernels.plugin(), LIB), ("asan", self.so, self.clean))]
+            self.assertEqual(*made)
+            both.append({json.loads(x)["action"] for x in (w / f"{name}_asan.log").read_text().splitlines()})
         self.assertEqual(both, [{"lowered"}, {"skipped"}])
+
+    def test_the_plugin_is_clean(self):
+        self.check("usual", "default<O3>")
+
+    def test_the_plugin_is_clean_at_link_time(self):
+        self.check("linked", "lto-pre-link<O3>", "lto<O3>")
 
 
 if __name__ == "__main__":

@@ -11,6 +11,13 @@
 // K turns. Every way out of the loop, every value used after it and every odd turn stay with the original code. So the
 // only claim to get right is: "these K turns happen, none of them leaves the loop, and this is what they do".
 //
+// PEELING. A search that ends after three bytes must not pay for a vector. With `peel` = P in a plan entry, P plain copies of
+// a turn go in front of the test, so a search that ends within P turns runs the instructions of the original loop and no others.
+//
+// WHERE. In a normal build a module is rewritten where LLVM's OptimizerEarly extension point is. The pipeline of a fat LTO link
+// has no such point; there functions are rewritten one at a time where the vectorizer starts, which is also where the contract
+// plugin describes them. A survey says which of the two places a fingerprint is from, so that no proof is used for the other.
+//
 // WHY IT MAY BE BELIEVED. A plan entry is only a hint. Whatever it says is derived again here from the IR:
 //   * `Walker` executes one turn with linear forms for the counters and constants for the bytes that matter. It must
 //     understand every instruction on the way, else the loop is skipped.
@@ -44,8 +51,11 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SHA256.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <random>
 
@@ -507,6 +517,12 @@ private:
     }
     auto Op = [&](unsigned N) { return get(I.getOperand(N)); };
     APInt One(W, 1);
+    if (I.isBitwiseLogicOp()) { // x | 0, x ^ 0 and x & -1 are x
+      const APInt Neutral = I.getOpcode() == Instruction::And ? APInt::getAllOnes(W) : APInt::getZero(W);
+      for (unsigned N : {0u, 1u})
+        if (Val A = Op(N); A.isConst() && A.L.C == Neutral)
+          return Op(1 - N);
+    }
     if (I.getOpcode() == Instruction::Or && W == 1) {
       Val A = Op(0), B = Op(1);
       if (A.isConst())
@@ -932,8 +948,10 @@ struct Place {
   }
 
   // `Test` branches to `Fast` when `Ok`. `End` finishes `Turns` turns; `Now` has the phis that do not move in steps.
-  void close(Value *Ok, BasicBlock *Fast, BasicBlock *End, Value *Turns, const Steps &S,
-             const DenseMap<PHINode *, Value *> &States = DenseMap<PHINode *, Value *>()) {
+  // Returns the new values of the phis, in the order of `Merged`.
+  SmallVector<Value *, 8> close(Value *Ok, BasicBlock *Fast, BasicBlock *End, Value *Turns, const Steps &S,
+                                const DenseMap<PHINode *, Value *> &States = DenseMap<PHINode *, Value *>()) {
+    SmallVector<Value *, 8> Moved;
     Instruction *Old = Test->getTerminator();
     IRBuilder<> B(Old);
     B.CreateCondBr(Ok, Fast, Rest);
@@ -952,10 +970,128 @@ struct Place {
         }
       }
       M->addIncoming(V, End);
+      Moved.push_back(V);
     }
     B.CreateBr(Rest);
+    return Moved;
   }
 };
+
+// Copies of a turn in front of the loop. Each leaves the way a turn does, or goes on to the next one; after the last one comes a
+// block of its own (`Gate`), which is the new preheader. Nothing about the program changes: these are the first turns.
+struct Peeled {
+  BasicBlock *First = nullptr;        // the first copy
+  SmallVector<PHINode *, 8> Phis;     // its phis, in the order of the header
+  BasicBlock *Gate = nullptr;
+};
+
+// Can this loop be copied? Asked before anything is changed.
+bool canCopy(const Loop &L, std::string &Why) {
+  for (const BasicBlock *B : L.blocks()) {
+    if (B->isEHPad() || B->hasAddressTaken() || !isa<UncondBrInst, CondBrInst, SwitchInst>(B->getTerminator())) {
+      Why = "a block that cannot be copied";
+      return false;
+    }
+    for (const Instruction &I : *B) {
+      auto *C = dyn_cast<CallBase>(&I);
+      if (I.getType()->isTokenTy() || isa<AllocaInst>(I) || (C && (C->cannotDuplicate() || C->isConvergent()))) {
+        Why = "an instruction that cannot be copied";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+Peeled peel(Loop &L, unsigned Count, const DominatorTree &DT, const LoopInfo &LI) {
+  formLCSSA(L, DT, &LI, nullptr); // from here on only phis of exit blocks see values of the loop
+  BasicBlock *H = L.getHeader(), *Pre = L.getLoopPreheader();
+  Function *F = H->getParent();
+  if (!Pre)
+    Pre = InsertPreheaderForLoop(&L, nullptr, nullptr, nullptr, /*PreserveLCSSA=*/true);
+  const SmallVector<BasicBlock *, 8> Body(L.blocks());
+  SmallVector<MDNode *, 4> Scopes;
+  identifyNoAliasScopesToClone(Body, Scopes);
+  struct Out { // an edge that leaves the loop, seen from a phi behind it
+    PHINode *P;
+    BasicBlock *From;
+    Value *V;
+  };
+  SmallVector<Out, 8> Outs;
+  SmallPtrSet<BasicBlock *, 4> Exits;
+  for (BasicBlock *B : Body)
+    for (BasicBlock *To : successors(B))
+      if (!L.contains(To) && Exits.insert(To).second)
+        for (PHINode &P : To->phis())
+          for (unsigned I = 0; I < P.getNumIncomingValues(); ++I)
+            if (L.contains(P.getIncomingBlock(I)))
+              Outs.push_back({&P, P.getIncomingBlock(I), P.getIncomingValue(I)});
+
+  Peeled R;
+  R.Gate = BasicBlock::Create(F->getContext(), "pare.gate", F, H);
+  std::unique_ptr<ValueToValueMapTy> Before;
+  auto In = [](ValueToValueMapTy &Map, Value *V) -> Value * {
+    auto It = Map.find(V);
+    return It == Map.end() ? V : static_cast<Value *>(It->second);
+  };
+  // The edges from one turn to the next lead from the copies of the latches in `Map` to `To`.
+  auto Next = [&](ValueToValueMapTy &Map, BasicBlock *To) {
+    for (BasicBlock *B : Body)
+      if (is_contained(successors(B), H))
+        cast<BasicBlock>(In(Map, B))->getTerminator()->replaceSuccessorWith(cast<BasicBlock>(In(Map, H)), To);
+  };
+  auto Arrive = [&](PHINode &P, PHINode *Q, ValueToValueMapTy &Map) {
+    for (unsigned I = 0; I < P.getNumIncomingValues(); ++I)
+      if (L.contains(P.getIncomingBlock(I)))
+        Q->addIncoming(In(Map, P.getIncomingValue(I)), cast<BasicBlock>(In(Map, P.getIncomingBlock(I))));
+  };
+  for (unsigned N = 0; N < Count; ++N) {
+    auto Map = std::make_unique<ValueToValueMapTy>();
+    SmallVector<BasicBlock *, 8> New;
+    for (BasicBlock *B : Body) {
+      BasicBlock *C = CloneBasicBlock(B, *Map, ".peel", F);
+      (*Map)[B] = C;
+      C->moveBefore(R.Gate);
+      C->getTerminator()->setMetadata(LLVMContext::MD_loop, nullptr);
+      New.push_back(C);
+    }
+    remapInstructionsInBlocks(New, *Map);
+    cloneAndAdaptNoAliasScopes(Scopes, New, F->getContext(), "peel");
+    for (PHINode &P : H->phis()) {
+      auto *Q = cast<PHINode>(In(*Map, &P));
+      while (Q->getNumIncomingValues())
+        Q->removeIncomingValue(0u, /*DeletePHIIfEmpty=*/false);
+      if (Before)
+        Arrive(P, Q, *Before);
+      else {
+        Q->addIncoming(P.getIncomingValueForBlock(Pre), Pre);
+        R.Phis.push_back(Q);
+      }
+    }
+    auto *Head = cast<BasicBlock>(In(*Map, H));
+    if (Before)
+      Next(*Before, Head);
+    else {
+      R.First = Head;
+      Pre->getTerminator()->replaceSuccessorWith(H, Head);
+    }
+    for (const Out &X : Outs)
+      X.P->addIncoming(In(*Map, X.V), cast<BasicBlock>(In(*Map, X.From)));
+    Before = std::move(Map);
+  }
+  Next(*Before, R.Gate);
+  IRBuilder<> B(R.Gate);
+  B.SetCurrentDebugLocation(Pre->getTerminator()->getDebugLoc());
+  for (PHINode &P : H->phis()) {
+    PHINode *G = B.CreatePHI(P.getType(), 2);
+    Arrive(P, G, *Before);
+    int I = P.getBasicBlockIndex(Pre);
+    P.setIncomingValue(I, G);
+    P.setIncomingBlock(I, R.Gate);
+  }
+  B.CreateBr(H);
+  return R;
+}
 
 // -- the plan -----------------------------------------------------------------------------------------------------
 
@@ -1145,10 +1281,27 @@ std::string fingerprint(Function &F, ModuleSlotTracker &MST) {
   return sha256(S);
 }
 
+// `target-cpu=native` and `target-feature=-avx2` give "+avx2,...,-avx2": the last word counts, and a feature that is taken away
+// takes along what builds on it.
 bool has(const Function &F, std::initializer_list<const char *> Features) {
-  SmallVector<StringRef, 64> Have;
-  F.getFnAttribute("target-features").getValueAsString().split(Have, ',');
-  return all_of(Features, [&](const char *X) { return is_contained(Have, StringRef(X)); });
+  static const StringRef Tower[] = {"sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "avx", "avx2"};
+  SmallVector<StringRef, 64> Said, Have;
+  F.getFnAttribute("target-features").getValueAsString().split(Said, ',');
+  for (StringRef X : Said) {
+    if (X.consume_front("+")) {
+      Have.push_back(X);
+      continue;
+    }
+    if (!X.consume_front("-"))
+      continue;
+    const auto *Floor = find(Tower, X);
+    const bool NoSse2 = Floor <= &Tower[1], NoAvx = Floor <= &Tower[6];
+    erase_if(Have, [&](StringRef Y) {
+      return Y == X || is_contained(ArrayRef<StringRef>(Floor, std::end(Tower)), Y) || (NoSse2 && Y == "pclmul") ||
+             ((NoAvx || X == "pclmul") && Y == "vpclmulqdq");
+    });
+  }
+  return all_of(Features, [&](const char *X) { return is_contained(Have, StringRef(X).drop_front()); });
 }
 
 // -- scan ---------------------------------------------------------------------------------------------------------
@@ -1158,6 +1311,8 @@ struct Site {
   Loop &L;
   const Entry &E;
   ArrayRef<LoadInst *> Loads; // the ones that the entry names by their places, or null
+  const DominatorTree &DT;
+  const LoopInfo &LI;
   std::string Why;
   bool no(const Twine &T) {
     Why = T.str();
@@ -1307,9 +1462,18 @@ bool scan(Site &S) {
   if (Foreign && !readable(*Table, 256, F))
     return S.no("the table is not known to have 256 bytes");
 
+  const int64_t Count = S.E.num("peel", 0);
+  if (Count < 0 || Count > 64)
+    return S.no("no such number of turns to peel");
+  if (Count && !canCopy(L, S.Why))
+    return false;
+
   LLVMContext &X = F.getContext();
   DebugLoc Where = Load->getDebugLoc();
-  Place P(L, S.E.EveryTurn);
+  Peeled Front;
+  if (Count)
+    Front = peel(L, unsigned(Count), S.DT, S.LI);
+  Place P(L, S.E.EveryTurn && !Count);
   IRBuilder<> B(P.Test->getTerminator());
   B.SetCurrentDebugLocation(Where);
   Emitter M{B, P.At};
@@ -1353,7 +1517,20 @@ bool scan(Site &S) {
     Both->addIncoming(B.getInt64(0), First32), Both->addIncoming(K, Fast);
     Skipped = Both;
   }
-  P.close(Ok, First32, End, Skipped, First);
+  SmallVector<Value *, 8> Moved = P.close(Ok, First32, End, Skipped, First);
+  if (Count && S.E.EveryTurn) {
+    // This loop goes on after a byte that matters, so there may be more to skip behind it. Back to the first copy, but only if
+    // the kernel was worth its cost this time and enough is left for another go. A text full of such bytes stays scalar.
+    Instruction *Old = End->getTerminator();
+    IRBuilder<> A(Old);
+    A.SetCurrentDebugLocation(Where);
+    Value *Paid = A.CreateICmpUGE(Skipped, A.getInt64(S.E.num("paid", 16)));
+    Value *More = A.CreateICmpUGE(A.CreateSub(Turns, Skipped), A.getInt64(S.E.Min + Count));
+    A.CreateCondBr(A.CreateAnd(Paid, More), Front.First, P.Rest);
+    Old->eraseFromParent();
+    for (auto [Q, V] : zip_equal(Front.Phis, Moved))
+      Q->addIncoming(V, End);
+  }
   return true;
 }
 
@@ -1560,6 +1737,134 @@ Value *crc32cStep(IR &B, Value *Crc, Value *Byte) { return x86(B, Intrinsic::x86
 Value *crc32cBlock(IR &B, Value *Crc, Value *Eight) {
   return B.CreateTrunc(x86(B, Intrinsic::x86_sse42_crc32_64_64, {B.CreateZExt(Crc, B.getInt64Ty()), Eight}), B.getInt32Ty());
 }
+
+// -- folding a CRC by carry-less multiplication --
+//
+// For any polynomial of 8 to 64 bits and both bit orders. A register of w bits is kept in one of 64: a CRC of w bits modulo P is
+// one of 64 bits modulo P * x^(64 - w). So there is one kernel, and all of its constants are powers of x modulo that
+// polynomial, computed here.
+//
+// Four lanes of 128 bits hold a message of 64 bytes whose CRC, from 0, is the CRC of everything read so far. A block of 64 more
+// bytes D turns the message A into A * x^512 + D, and each half of a lane may be multiplied by x^k mod P in place of x^k. At the end
+// the lanes are folded into one, and that is reduced after Barrett.
+//
+// `Msb`: the first bit of the message is the highest of a lane, so bytes are reversed when they are read. Otherwise the first bit
+// is the lowest, a product of two reversed numbers comes out divided by x, and the constants make up for it.
+struct CrcSpec {
+  unsigned Width = 0;
+  bool Lsb = false;
+  uint64_t Poly = 0; // as the loop has it, without the leading term
+
+  bool valid() const {
+    return (Width == 8 || Width == 16 || Width == 32 || Width == 64) && Poly && (Width == 64 || Poly >> Width == 0);
+  }
+  uint64_t step(uint64_t State, uint8_t Byte) const { // one byte of the message, by definition
+    const uint64_t Mask = Width == 64 ? ~uint64_t(0) : (uint64_t(1) << Width) - 1;
+    State ^= Lsb ? uint64_t(Byte) : uint64_t(Byte) << (Width - 8);
+    for (int I = 0; I < 8; ++I)
+      State = Lsb ? State >> 1 ^ (State & 1 ? Poly : 0) : (State << 1 ^ (State >> (Width - 1) & 1 ? Poly : 0)) & Mask;
+    return State;
+  }
+  uint64_t low() const { return Lsb ? reverseBits(Poly) : Poly << (64 - Width); } // P * x^(64 - w) without x^64, highest bit first
+  uint64_t power(unsigned E) const { // x^E modulo that
+    uint64_t R = 1;
+    while (E--)
+      R = R << 1 ^ (R >> 63 ? low() : 0);
+    return R;
+  }
+  uint64_t factor(unsigned E) const { return Lsb ? reverseBits(power(E - 1)) : power(E); } // multiplies half a lane by x^E
+  uint64_t quotient() const { // x^128 / P without x^64
+    uint64_t Q = 0, R = low();
+    for (int I = 0; I < 64; ++I) {
+      Q = Q << 1 | R >> 63;
+      R = R << 1 ^ (R >> 63 ? low() : 0);
+    }
+    return Q;
+  }
+};
+
+struct CrcFold {
+  IR &B;
+  CrcSpec C;
+  bool Wide; // two registers of 256 bits instead of four of 128
+  using Lanes = SmallVector<Value *, 4>;
+
+  unsigned registers() const { return Wide ? 2 : 4; }
+  unsigned bytesEach() const { return Wide ? 32 : 16; }
+  Type *lane(bool W) const { return vec(B, W ? 4 : 2, 64); }
+
+  Constant *pair(uint64_t Low, uint64_t High, bool W) const {
+    SmallVector<uint64_t, 4> K{Low, High};
+    if (W)
+      K.append({Low, High});
+    return ConstantDataVector::get(B.getContext(), K);
+  }
+  Value *times(Value *X, Value *Y, unsigned Halves, bool W) const {
+    return x86(B, W ? Intrinsic::x86_pclmulqdq_256 : Intrinsic::x86_pclmulqdq, {X, Y, B.getInt8(uint8_t(Halves))});
+  }
+  // The same lanes, `Bits` further to the front of the message.
+  Value *ahead(Value *X, unsigned Bits, bool W) const {
+    uint64_t First = C.factor(Bits + 64), Second = C.factor(Bits);
+    Constant *K = C.Lsb ? pair(First, Second, W) : pair(Second, First, W);
+    return B.CreateXor(times(X, K, 0x00, W), times(X, K, 0x11, W));
+  }
+  Value *half(Value *V, unsigned I) const { return B.CreateExtractElement(V, I); }
+
+  Lanes read(function_ref<Value *(unsigned Offset, Type *)> Load) const {
+    Lanes R;
+    for (unsigned I = 0; I < registers(); ++I) {
+      Value *V = Load(I * bytesEach(), vec(B, bytesEach(), 8));
+      if (!C.Lsb) {
+        SmallVector<int, 32> Turned;
+        for (unsigned J = 0; J < bytesEach(); ++J)
+          Turned.push_back(int(J ^ 15));
+        V = B.CreateShuffleVector(V, Turned);
+      }
+      R.push_back(B.CreateBitCast(V, lane(Wide)));
+    }
+    return R;
+  }
+  // The first 64 bytes, with the checksum so far in front of them.
+  Lanes start(Value *State, Lanes Data) const {
+    Value *S = B.CreateZExt(State, B.getInt64Ty());
+    if (!C.Lsb && C.Width < 64)
+      S = B.CreateShl(S, 64 - C.Width);
+    Data[0] = B.CreateXor(Data[0], B.CreateInsertElement(Constant::getNullValue(lane(Wide)), S, uint64_t(C.Lsb ? 0 : 1)));
+    return Data;
+  }
+  Lanes block(Lanes Now, const Lanes &Data) const {
+    for (unsigned I = 0; I < registers(); ++I)
+      Now[I] = B.CreateXor(ahead(Now[I], 512, Wide), Data[I]);
+    return Now;
+  }
+  Value *end(Lanes X) const {
+    if (Wide) {
+      Value *Y = B.CreateXor(ahead(X[0], 256, true), X[1]);
+      X = {B.CreateShuffleVector(Y, ArrayRef<int>{0, 1}), B.CreateShuffleVector(Y, ArrayRef<int>{2, 3})};
+    }
+    Value *A = X[0];
+    for (unsigned I = 1; I < X.size(); ++I)
+      A = B.CreateXor(ahead(A, 128, false), X[I]);
+    // 128 bits A stand for A * x^64 modulo P. The first half goes to where 128 bits are enough, then T = high * x^64 + low, and
+    // high * x^64 is a multiple of P plus what this leaves: q = high * (x^128 / P) / x^64, and q * P is subtracted.
+    Constant *Zero = Constant::getNullValue(lane(false));
+    const uint64_t P0 = C.low(), Mu = C.quotient();
+    if (C.Lsb) {
+      Value *T = B.CreateXor(times(A, pair(C.factor(128), 0, false), 0x00, false), B.CreateShuffleVector(A, Zero, ArrayRef<int>{1, 2}));
+      Constant *K = pair(reverseBits(Mu) << 1 | 1, reverseBits(P0) << 1 | 1, false); // the leading terms sit in bit 0
+      Value *Q = times(T, K, 0x00, false), *Multiple = times(Q, K, 0x10, false);
+      Value *R = B.CreateXor(T, Multiple);
+      if (P0 & 1) // the last term of P does not fit into 64 bits
+        R = B.CreateXor(R, B.CreateShuffleVector(Zero, Q, ArrayRef<int>{0, 2}));
+      return B.CreateTrunc(half(R, 1), B.getIntNTy(C.Width));
+    }
+    Value *T = B.CreateXor(times(A, pair(0, C.factor(128), false), 0x11, false), B.CreateShuffleVector(Zero, A, ArrayRef<int>{0, 2}));
+    Constant *K = pair(Mu, P0, false);
+    Value *Q = B.CreateXor(T, times(T, K, 0x01, false));
+    Value *R = half(B.CreateXor(T, times(Q, K, 0x11, false)), 0);
+    return B.CreateTrunc(C.Width < 64 ? B.CreateLShr(R, 64 - C.Width) : R, B.getIntNTy(C.Width));
+  }
+};
 
 // Reads 32 bytes of which some may lie behind the end of what the program may read. IR has no such load.
 Value *looseLoad(IR &B, Value *P) {
@@ -2075,6 +2380,111 @@ bool crc32c(Site &S, bool Blocks8) {
   return Replace();
 }
 
+// state = CRC(state, the next bytes), any polynomial. The plan names the loads of a turn in the order of the message.
+bool crcFold(Site &S) {
+  Function &F = S.F;
+  if (!has(F, {"+pclmul", "+ssse3"}))
+    return S.no("the function is not compiled for carry-less multiplication");
+  CrcSpec C;
+  C.Width = unsigned(S.E.num("width", 0));
+  C.Lsb = S.E.str("order") == "lsb";
+  if (S.E.str("poly").getAsInteger(16, C.Poly) || !C.valid() || (!C.Lsb && S.E.str("order") != "msb"))
+    return S.no("no such CRC");
+  if (S.Loads.empty() || S.Loads.size() > 16)
+    return S.no("no loads, or too many");
+  unsigned Bytes = 0; // of a turn
+  SmallVector<unsigned, 16> Offset;
+  for (LoadInst *I : S.Loads) {
+    if (!I || !S.L.contains(I) || !I->getType()->isIntegerTy() || I->getPointerAddressSpace() || I->getType()->getIntegerBitWidth() % 8 ||
+        I->getType()->getIntegerBitWidth() > 64)
+      return S.no("there is no load of whole bytes where the plan says");
+    Offset.push_back(Bytes);
+    Bytes += I->getType()->getIntegerBitWidth() / 8;
+  }
+  if (Bytes > 64 || 64 % Bytes)
+    return S.no("blocks do not end where turns do");
+
+  // The checksum: the one phi of its width that is not a counter.
+  SmallVector<PHINode *, 2> State;
+  {
+    const Fixed Nothing;
+    Turn T(S.L, Nothing, F.getDataLayout());
+    Steps Mine;
+    if (!T.Why.empty())
+      return S.no("a turn: " + T.Why);
+    steps(T, Mine, &State);
+  }
+  if (State.size() != 1 || !State[0]->getType()->isIntegerTy(C.Width))
+    return S.no("not one checksum");
+  Common K0;
+  if (!trials(S, S.Loads, State, 8192, [&](const Turn &T, ArrayRef<APInt> X, ArrayRef<APInt> Y) {
+        if (!K0.take(S, T, State))
+          return false;
+        if (T.Loads.size() != S.Loads.size() || !T.Stores.empty())
+          return S.no("other accesses than the message");
+        uint64_t Want = Y[0].getZExtValue();
+        for (const APInt &V : X)
+          for (unsigned I = 0; I < V.getBitWidth(); I += 8)
+            Want = C.step(Want, uint8_t(V.extractBitsAsZExtValue(8, I)));
+        const auto *N = find_if(T.Next, [&](auto &Z) { return Z.first == State[0]; });
+        return (N->second.isConst() && N->second.L.C == APInt(C.Width, Want)) || S.no("the loop does not compute this CRC");
+      }))
+    return false;
+  // The accesses of a turn are in the order of the program, the plan has them in the order of the message.
+  Fixed Zero;
+  for (LoadInst *I : S.Loads)
+    Zero.insert({I, APInt(I->getType()->getIntegerBitWidth(), 0)});
+  Turn T(S.L, Zero, F.getDataLayout());
+  std::optional<Lin> From;
+  for (unsigned I = 0; I < S.Loads.size(); ++I) {
+    const auto *A = find_if(T.Loads, [&](auto &X) { return X.I == S.Loads[I]; });
+    if (A == T.Loads.end())
+      return S.no("a load is missing");
+    if (!From)
+      From = A->Address.L;
+    Lin D = A->Address.L.minus(*From);
+    if (!D.isConst() || D.C != Offset[I])
+      return S.no("the bytes of a turn are not next to each other");
+  }
+  auto Step = stepOf(*From, K0.Moves, S.L);
+  if (!Step || *Step != Bytes)
+    return S.no("the loop does not walk through its message");
+
+  const bool Wide = has(F, {"+avx2", "+vpclmulqdq"});
+  Blocks K(S, K0.Count, S.Loads[0]->getDebugLoc());
+  IR &B = K.B;
+  CrcFold X{B, C, Wide};
+  const unsigned PerBlock = 64 / Bytes; // turns
+  Value *Src = K.M.pointer(*From), *Ok = B.CreateICmpUGE(K.Turns, B.getInt64(std::max<int64_t>(S.E.Min, PerBlock)));
+  BasicBlock *Fast = K.block("pare.crc"), *Head = K.block("pare.head"), *Body = K.block("pare.block"), *End = K.block("pare.end");
+  // Nothing but the counter ends this loop, so all of these bytes are read by the loop as well.
+  auto Read = [&](Value *At) {
+    return X.read([&](unsigned Off, Type *Ty) { return B.CreateAlignedLoad(Ty, B.CreateConstGEP1_64(B.getInt8Ty(), At, Off), Align(1)); });
+  };
+  B.SetInsertPoint(Fast);
+  Value *Count = B.CreateUDiv(K.Turns, B.getInt64(PerBlock));
+  CrcFold::Lanes First = X.start(K.P.At[State[0]], Read(Src));
+  B.CreateBr(Head);
+  B.SetInsertPoint(Head);
+  PHINode *I = B.CreatePHI(B.getInt64Ty(), 2);
+  CrcFold::Lanes Now;
+  for (Value *V : First)
+    Now.push_back(B.CreatePHI(V->getType(), 2));
+  B.CreateCondBr(B.CreateICmpULT(I, Count), Body, End);
+  B.SetInsertPoint(Body);
+  CrcFold::Lanes New = X.block(Now, Read(B.CreateGEP(B.getInt8Ty(), Src, B.CreateShl(I, 6))));
+  Value *Next = B.CreateAdd(I, B.getInt64(1));
+  B.CreateBr(Head);
+  I->addIncoming(B.getInt64(1), Fast), I->addIncoming(Next, Body);
+  for (unsigned J = 0; J < Now.size(); ++J)
+    cast<PHINode>(Now[J])->addIncoming(First[J], Fast), cast<PHINode>(Now[J])->addIncoming(New[J], Body);
+  B.SetInsertPoint(End);
+  DenseMap<PHINode *, Value *> States;
+  States[State[0]] = X.end(Now);
+  K.P.close(Ok, Fast, End, B.CreateMul(Count, B.getInt64(PerBlock)), K0.Moves, States);
+  return true;
+}
+
 // Each block kernel as a function on memory: void kernel(ptr in, ptr out).
 struct KernelsPass : PassInfoMixin<KernelsPass> {
   static bool isRequired() { return true; }
@@ -2118,6 +2528,49 @@ struct KernelsPass : PassInfoMixin<KernelsPass> {
       auto [In, Out] = Start("pare_crc32c_byte");
       Store(crc32cStep(B, Load(B.getInt32Ty(), In, 0), Load(B.getInt8Ty(), In, 4)), Out, 0);
       B.CreateRetVoid();
+    }
+    // PARE_X86_KERNELS=width:lsb|msb:polynomial,... asks for the three parts of a fold as well, with both widths of registers.
+    // Lanes are stored as they are; `end` and `start` read and write a checksum of `width` bits.
+    SmallVector<StringRef, 8> Asked;
+    StringRef(getenv("PARE_X86_KERNELS")).split(Asked, ',', -1, false);
+    for (StringRef A : Asked) {
+      SmallVector<StringRef, 3> Part;
+      A.split(Part, ':');
+      CrcSpec C;
+      if (Part.size() != 3)
+        continue;
+      C.Lsb = Part[1] == "lsb";
+      if (Part[0].getAsInteger(10, C.Width) || Part[2].getAsInteger(16, C.Poly) || !C.valid())
+        report_fatal_error("pare_x86_lower: no such CRC: " + A);
+      for (bool Wide : {false, true}) {
+        CrcFold X{B, C, Wide};
+        const std::string Name = ("_" + Twine(Wide ? 256 : 128) + "_" + Part[0] + Part[1] + "_" + Part[2]).str();
+        Type *Word = B.getIntNTy(C.Width);
+        auto Lanes = [&](Value *In) {
+          CrcFold::Lanes R;
+          for (unsigned I = 0; I < X.registers(); ++I)
+            R.push_back(Load(X.lane(Wide), In, I * X.bytesEach()));
+          return R;
+        };
+        auto Keep = [&](const CrcFold::Lanes &L, Value *Out) {
+          for (unsigned I = 0; I < L.size(); ++I)
+            Store(L[I], Out, I * X.bytesEach());
+          B.CreateRetVoid();
+        };
+        {
+          auto [In, Out] = Start(("pare_crc_start" + Name).c_str());
+          Keep(X.start(Load(Word, In, 64), X.read([&, In = In](unsigned Off, Type *T) { return Load(T, In, Off); })), Out);
+        }
+        {
+          auto [In, Out] = Start(("pare_crc_block" + Name).c_str());
+          Keep(X.block(Lanes(In), X.read([&, In = In](unsigned Off, Type *T) { return Load(T, In, 64 + Off); })), Out);
+        }
+        {
+          auto [In, Out] = Start(("pare_crc_end" + Name).c_str());
+          Store(X.end(Lanes(In)), Out, 0);
+          B.CreateRetVoid();
+        }
+      }
     }
     return PreservedAnalyses::none();
   }
@@ -2172,12 +2625,13 @@ struct LowerPass : PassInfoMixin<LowerPass> {
       Why = "the loop is entered in an unusual way";
       return false;
     }
-    Site S{F, *L, E, Where.Loads, {}};
+    Site S{F, *L, E, Where.Loads, DT, LI, {}};
     bool Done = E.Kind == "scan"         ? scan(S)
                 : E.Kind == "limbs"      ? limbs(S)
                 : E.Kind == "hex_decode" ? hexDecode(S)
                 : E.Kind == "hex_encode" ? hexEncode(S)
                 : E.Kind == "adler4"     ? adler4(S)
+                : E.Kind == "crc_fold"   ? crcFold(S)
                 : E.Kind == "crc32c"     ? crc32c(S, true)
                 : E.Kind == "crc32c_step" ? crc32c(S, false)
                                          : S.no("no such kind of rewrite");
@@ -2185,63 +2639,85 @@ struct LowerPass : PassInfoMixin<LowerPass> {
     return Done;
   }
 
-  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+  using Mine = SmallVector<const Entry *, 4>;
+
+  // The entries for this function that were proved for this place in the pipeline. None if they do not fit; the report says so.
+  static Mine mine(Function &F, StringRef Hook, ModuleSlotTracker &MST) {
     const Plan &P = Plan::get();
-    if (P.By.empty())
+    auto It = P.By.find(F.getName());
+    Mine R;
+    if (F.isDeclaration() || It == P.By.end())
+      return R;
+    for (const Entry &E : It->second)
+      if (E.str("hook") == Hook)
+        R.push_back(&E);
+    if (R.empty())
+      return R;
+    std::string Print = fingerprint(F, MST);
+    if (all_of(R, [&](const Entry *E) { return E->Hash == Print; }))
+      return R;
+    for (const Entry *E : R)
+      report(*F.getParent(), *E, "skipped", "the function is not the one that was proved");
+    return {};
+  }
+
+  static bool lower(Function &F, const Mine &Entries) {
+    const Module &M = *F.getParent();
+    if (F.hasOptNone() || F.hasFnAttribute(Attribute::Naked) || F.hasFnAttribute(Attribute::NoImplicitFloat) ||
+        F.hasFnAttribute(Attribute::SanitizeAddress) || F.hasFnAttribute(Attribute::SanitizeMemory) ||
+        F.hasFnAttribute(Attribute::SanitizeThread) || F.hasFnAttribute(Attribute::SanitizeHWAddress)) {
+      for (const Entry *E : Entries)
+        report(M, *E, "skipped", "an attribute of the function forbids it");
+      return false;
+    }
+    SmallVector<Spot> Spots;
+    for (const Entry *E : Entries)
+      Spots.push_back(find(F, *E));
+    bool Touched = false;
+    for (const Spot &X : Spots) {
+      std::string Why;
+      bool Done = apply(F, X, Why);
+      report(M, *X.E, Done ? "lowered" : "skipped", Why);
+      Touched |= Done;
+    }
+    if (Touched && verifyFunction(F, &errs()))
+      report_fatal_error("pare_x86_lower: broken IR in " + F.getName());
+    return Touched;
+  }
+
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    if (Plan::get().By.empty())
       return PreservedAnalyses::all();
-    bool Changed = false;
-    std::optional<ModuleSlotTracker> MST;
     // Fingerprints first: they contain numbers that a rewrite elsewhere in the module may shift.
-    SmallVector<std::pair<Function *, const std::vector<Entry> *>> Todo;
-    for (Function &F : M) {
-      auto It = P.By.find(F.getName());
-      if (F.isDeclaration() || It == P.By.end())
-        continue;
-      if (!MST)
-        MST.emplace(&M);
-      std::string Print = fingerprint(F, *MST);
-      if (all_of(It->second, [&](const Entry &E) { return E.Hash == Print; }))
-        Todo.push_back({&F, &It->second});
-      else
-        for (const Entry &E : It->second)
-          report(M, E, "skipped", "the function is not the one that was proved");
-    }
-    for (auto &[F, Entries] : Todo) {
-      if (F->hasOptNone() || F->hasFnAttribute(Attribute::Naked) || F->hasFnAttribute(Attribute::NoImplicitFloat) ||
-          F->hasFnAttribute(Attribute::SanitizeAddress) || F->hasFnAttribute(Attribute::SanitizeMemory) ||
-          F->hasFnAttribute(Attribute::SanitizeThread) || F->hasFnAttribute(Attribute::SanitizeHWAddress)) {
-        for (const Entry &E : *Entries)
-          report(M, E, "skipped", "an attribute of the function forbids it");
-        continue;
-      }
-      SmallVector<Spot> Spots;
-      for (const Entry &E : *Entries)
-        Spots.push_back(find(*F, E));
-      bool Touched = false;
-      for (const Spot &X : Spots) {
-        std::string Why;
-        bool Done = apply(*F, X, Why);
-        report(M, *X.E, Done ? "lowered" : "skipped", Why);
-        Touched |= Done;
-      }
-      if (Touched && verifyFunction(*F, &errs()))
-        report_fatal_error("pare_x86_lower: broken IR in " + F->getName());
-      Changed |= Touched;
-    }
+    ModuleSlotTracker MST(&M);
+    SmallVector<std::pair<Function *, Mine>> Todo;
+    for (Function &F : M)
+      if (Mine E = mine(F, "optimizer_early", MST); !E.empty())
+        Todo.push_back({&F, std::move(E)});
+    bool Changed = false;
+    for (auto &[F, Entries] : Todo)
+      Changed |= lower(*F, Entries);
     return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  }
+
+  // Under fat LTO. Of the other functions some have been worked on already and some have not, as they had been when this
+  // function was surveyed.
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
+    if (!Plan::get().By.count(F.getName()))
+      return PreservedAnalyses::all();
+    ModuleSlotTracker MST(F.getParent());
+    Mine E = mine(F, "vectorizer_start", MST);
+    return !E.empty() && lower(F, E) ? PreservedAnalyses::none() : PreservedAnalyses::all();
   }
 };
 
-struct SurveyPass : PassInfoMixin<SurveyPass> {
-  static bool isRequired() { return true; }
+// One file per module and place. The place is named as the contract plugin names it.
+struct Survey {
+  json::Object Functions, Tables;
 
-  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
-    json::Object Functions;
-    ModuleSlotTracker MST(&M);
-    for (Function &F : M)
-      if (!F.isDeclaration())
-        Functions[F.getName().str()] = fingerprint(F, MST);
-    json::Object Tables; // what tables hold that other modules only declare: hints for the planner, checked by the program
+  void add(Function &F, ModuleSlotTracker &MST) { Functions[F.getName().str()] = fingerprint(F, MST); }
+
+  void tables(Module &M) { // what tables hold that other modules only declare: hints for the planner, checked by the program
     for (GlobalVariable &G : M.globals()) {
       if (!G.isConstant() || !G.hasDefinitiveInitializer() || G.hasLocalLinkage() || M.getDataLayout().getTypeAllocSize(G.getValueType()) != 256)
         continue;
@@ -2252,16 +2728,57 @@ struct SurveyPass : PassInfoMixin<SurveyPass> {
       if (Row.size() == 256)
         Tables[G.getName().str()] = toHex(Row, /*LowerCase=*/true);
     }
-    json::Object O{{"module", M.getModuleIdentifier()}, {"kernels", kernelDigest()}, {"functions", std::move(Functions)}, {"tables", std::move(Tables)}};
+  }
+
+  void write(const Module &M, StringRef Hook) {
+    json::Object O{{"module", M.getModuleIdentifier()}, {"hook", Hook}, {"kernels", kernelDigest()}, {"functions", std::move(Functions)}, {"tables", std::move(Tables)}};
+    Functions = json::Object(), Tables = json::Object();
     std::string S;
     raw_string_ostream(S) << json::Value(std::move(O)) << "\n";
-    std::string Path = std::string(getenv("PARE_X86_SURVEY")) + "/" + sha256(M.getModuleIdentifier()).substr(0, 24) + ".json";
+    std::string Path = std::string(getenv("PARE_X86_SURVEY")) + "/" + sha256((Hook + ":" + M.getModuleIdentifier()).str()).substr(0, 24) + ".json";
     std::error_code EC;
     raw_fd_ostream OS(Path, EC);
     if (EC)
       errs() << "pare_x86_lower: " << Path << ": " << EC.message() << "\n";
     else
       OS << S;
+  }
+};
+
+struct SurveyPass : PassInfoMixin<SurveyPass> {
+  static bool isRequired() { return true; }
+
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    Survey S;
+    ModuleSlotTracker MST(&M);
+    for (Function &F : M)
+      if (!F.isDeclaration())
+        S.add(F, MST);
+    S.tables(M);
+    S.write(M, "optimizer_early");
+    return PreservedAnalyses::all();
+  }
+};
+
+// The same under fat LTO: functions as they pass by, and the file at the end.
+struct LateSurveyPass : PassInfoMixin<LateSurveyPass> {
+  std::shared_ptr<Survey> S;
+  bool End;
+  LateSurveyPass(std::shared_ptr<Survey> S, bool End) : S(std::move(S)), End(End) {}
+  static bool isRequired() { return true; }
+
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+    if (AM.getResult<LoopAnalysis>(F).empty()) // nothing to plan in it
+      return PreservedAnalyses::all();
+    ModuleSlotTracker MST(F.getParent());
+    S->add(F, MST);
+    return PreservedAnalyses::all();
+  }
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    if (End)
+      S->write(M, "vectorizer_start");
+    else
+      S->tables(M);
     return PreservedAnalyses::all();
   }
 };
@@ -2271,10 +2788,10 @@ bool wants(const char *Name) {
   return V && *V;
 }
 
-void add(ModulePassManager &MPM) {
+void add(ModulePassManager &MPM, bool Rewrite) {
   if (wants("PARE_X86_SURVEY"))
     MPM.addPass(SurveyPass());
-  if (wants("PARE_X86_PLAN"))
+  if (Rewrite && wants("PARE_X86_PLAN"))
     MPM.addPass(LowerPass());
 }
 
@@ -2290,14 +2807,37 @@ extern "C" LLVM_ATTRIBUTE_VISIBILITY_DEFAULT PassPluginLibraryInfo llvmGetPassPl
               });
             if (!wants("PARE_X86_SURVEY") && !wants("PARE_X86_PLAN"))
               return;
-            PB.registerOptimizerEarlyEPCallback([](ModulePassManager &MPM, OptimizationLevel L, ThinOrFullLTOPhase Phase) {
-              if (L != OptimizationLevel::O0 && Phase != ThinOrFullLTOPhase::ThinLTOPreLink)
-                add(MPM);
+            // The callbacks are asked while a pipeline is put together, in its order. A module that will be linked with full LTO
+            // is surveyed before the link as well: the contract plugin describes it there too, and the planner has to
+            // know that this was another place. It is not rewritten there, or the link would see functions nobody has proved.
+            auto Early = std::make_shared<bool>(false);
+            PB.registerOptimizerEarlyEPCallback([Early](ModulePassManager &MPM, OptimizationLevel L, ThinOrFullLTOPhase Phase) {
+              if (L == OptimizationLevel::O0 || Phase == ThinOrFullLTOPhase::ThinLTOPreLink)
+                return;
+              *Early = true;
+              add(MPM, /*Rewrite=*/Phase != ThinOrFullLTOPhase::FullLTOPreLink);
+            });
+            auto Late = std::make_shared<Survey>();
+            PB.registerFullLinkTimeOptimizationEarlyEPCallback([Late](ModulePassManager &MPM, OptimizationLevel L) {
+              if (L != OptimizationLevel::O0 && wants("PARE_X86_SURVEY"))
+                MPM.addPass(LateSurveyPass(Late, false));
+            });
+            PB.registerVectorizerStartEPCallback([Early, Late](FunctionPassManager &FPM, OptimizationLevel L) {
+              if (L == OptimizationLevel::O0 || std::exchange(*Early, false))
+                return;
+              if (wants("PARE_X86_SURVEY"))
+                FPM.addPass(LateSurveyPass(Late, false));
+              if (wants("PARE_X86_PLAN"))
+                FPM.addPass(LowerPass());
+            });
+            PB.registerFullLinkTimeOptimizationLastEPCallback([Late](ModulePassManager &MPM, OptimizationLevel L) {
+              if (L != OptimizationLevel::O0 && wants("PARE_X86_SURVEY"))
+                MPM.addPass(LateSurveyPass(Late, true));
             });
             PB.registerPipelineParsingCallback([](StringRef Name, ModulePassManager &MPM, ArrayRef<PassBuilder::PipelineElement>) {
               if (Name != "pare-x86-lower")
                 return false;
-              add(MPM);
+              add(MPM, true);
               return true;
             });
           }};

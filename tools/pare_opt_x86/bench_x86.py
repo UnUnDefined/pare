@@ -3,6 +3,7 @@
 
     python3 -B tools/pare_opt_x86/bench_x86.py [--split train|val|both] [--steps count,wall,time] [--rounds 9]
     python3 -B tools/pare_opt_x86/bench_x86.py --blind [--split train|val|val2|both] [--steps build,time] [--rounds 9]
+    python3 -B tools/pare_opt_x86/bench_x86.py --sweep 4,8,16      how many turns should a search peel? Train only
 
 Four builds per split and flavour, all with -C target-cpu=native:
 
@@ -17,8 +18,9 @@ optimisation with the profile taken from the test input, and the numbers have to
 
 --blind measures what somebody gets who has no profile. Nothing is chosen by what it did here. Two builds instead of `pare`:
 
-    safe     every proved loop but the scans. Nothing at compile time says how long a scan will be, and short ones lose
-    all      every proved loop
+    safe     every proved loop. A search makes its first turns as before (`planner.PEEL`) and only then touches a vector, so
+             a short one costs what it did. This is what the planner writes, and the default
+    all      the same, but searches ask for a vector at once. That is what `all` was before there was peeling
 
 It is the only mode for Val-2, the split that nobody has looked at.
 
@@ -49,11 +51,13 @@ import runtime_bench as rb  # noqa: E402
 from pare_opt_x86 import kernels, planner  # noqa: E402
 
 OUT = ROOT / "target/pare-opt-x86"
-# Two flavours. `wall` is what gets timed: everything this processor has. Valgrind 3.22 cannot decode GFNI and AVX-VNNI,
-# which LLVM likes to use, so instructions are counted in builds without those two. That holds for both sides alike.
-FLAVOURS = {"wall": "-C target-cpu=native", "count": "-C target-cpu=native -C target-feature=-gfni,-avxvnni"}
+# Two flavours. `wall` is what gets timed: everything this processor has. Valgrind 3.22 cannot decode GFNI, AVX-VNNI and carry-less
+# multiplication in 256 bits, so instructions are counted in builds without those three. That holds for both sides alike. A CRC is
+# folded in registers of 128 bits there and of 256 in what gets timed. And it reads no symbols, so counts nothing, when the relro
+# segment ends just where a page does and the kernel makes one mapping of two. Without relro there is only one.
+FLAVOURS = {"wall": "-C target-cpu=native", "count": "-C target-cpu=native -C target-feature=-gfni,-avxvnni,-vpclmulqdq -C relro-level=off"}
 FLAGS = "-C opt-level=3 -C debuginfo=2 --cap-lints allow "
-JOBS = 3
+JOBS = 2
 
 
 def prepare(split, folder=OUT):
@@ -140,6 +144,8 @@ def callgrind(path, split, name, out=None):
     if r.returncode:
         raise SystemExit(f"callgrind {path} {name}: {r.stderr[-900:]}")
     m = re.search(r"^(?:summary|totals): (\d+)", out.read_text(), re.M)
+    if not int(m.group(1)):
+        raise SystemExit(f"callgrind {path} {name}: nothing was counted. Does Valgrind see the function work_{name}?")
     return int(m.group(1)), r.stdout.split()[1]
 
 
@@ -174,9 +180,9 @@ def plain_name(symbol):
     return re.sub(r"Cs[0-9a-zA-Z]+?_", "Cs_", symbol)
 
 
-def costs(split, arm, flavour="count"):
+def costs(split, arm, flavour="count", names=None):
     """(workload -> (instructions, result), workload -> function -> instructions)"""
-    path, names = binary(split, arm, flavour), rb.workloads(split)
+    path, names = binary(split, arm, flavour), names or rb.workloads(split)
     with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
         rows = dict(zip(names, pool.map(lambda n: callgrind(path, split, n), names)))
     inside = {}
@@ -289,7 +295,36 @@ def timing(split, rounds, names=None, arms=("pare",)):
 # -- without a profile --------------------------------------------------------------------------------------------------
 
 BLIND = ("safe", "all")
-NEEDS_A_PROFILE = {"scan"}
+
+
+def peeled(entries, turns, left=planner.LEFT):
+    """The same plan with another number of turns in front of each search. None at all: the vector comes first, whatever is left."""
+    return [{**e, "peel": turns, "min": left if turns else 1} if e["kind"] == "scan" and (e["peel"] or not turns) else e for e in entries]
+
+
+def sweep(turns, split="train"):
+    """Instructions per workload for several numbers of peeled turns, and for none. The choice is made on Train and nowhere else, so
+    there is no other split to ask for. Only workloads that run a function with a search in it are counted again: in the others
+    every function that runs is the one of the plain build."""
+    build(split, "plain", "count")
+    survey(split, "count")
+    path, entries, _ = plan(split, "count")
+    base, inside = costs(split, "plain")
+    mine = {plain_name(e["function"]) for e in entries if e["kind"] == "scan"}
+    names = [n for n in base if any(inside[n][f] for f in mine)]
+    entries, out = [e for e in entries if e["kind"] == "scan"], {"plain": {n: base[n][0] for n in names}}
+    for k in (0, *turns):
+        arm = f"peel{k}"
+        kernels.write_plan(path.with_name(f"x86_plan_{arm}.json"), peeled(entries, k))
+        lower(split, "count", path.with_name(f"x86_plan_{arm}.json"), arm)
+        got, _ = costs(split, arm, names=names)
+        assert all(got[n][1] == base[n][1] for n in names), "wrong result"
+        out[k] = {n: got[n][0] for n in names}
+        ratio = {n: out[k][n] / base[n][0] for n in names}
+        worst = sorted(ratio, key=ratio.get)
+        print(f"peel {k:2}: mean over these {len(names)} workloads {statistics.geometric_mean(ratio.values()):.4f}x, worst " + ", ".join(f"{n} {ratio[n]:.4f}x" for n in worst[::-1][:4])
+              + "; best " + ", ".join(f"{n} {ratio[n]:.4f}x" for n in worst[:4]), flush=True)
+    return out
 
 
 def blind(split):
@@ -300,7 +335,8 @@ def blind(split):
         survey(split, flavour)
         path, entries, refused = plan(split, flavour)
         safe = path.with_name("x86_plan_safe.json")
-        kernels.write_plan(safe, [e for e in entries if e["kind"] not in NEEDS_A_PROFILE])
+        kernels.write_plan(safe, entries)
+        kernels.write_plan(path, peeled(entries, 0))
         out[flavour] = {"proved": dict(collections.Counter(e["kind"] for e in entries)), "refused": dict(refused.most_common()),
                         "all": tally(lower(split, flavour, path, "all")), "safe": tally(lower(split, flavour, safe, "safe"))}
     got = {arm: costs(split, arm) for arm in ("plain", *BLIND)}
@@ -353,9 +389,14 @@ def main(argv):
     a.add_argument("--split", default="both", choices=("train", "val", "val2", "both"))
     a.add_argument("--steps", default=None, help="count,wall,time, or with --blind build,time")
     a.add_argument("--blind", action="store_true")
+    a.add_argument("--sweep", default="", help="numbers of turns to peel, for example 4,8,16")
     a.add_argument("--rounds", type=int, default=9)
     a = a.parse_args(argv)
     steps, ok, everything = (a.steps or ("build,time" if a.blind else "count,wall,time")).split(","), True, {}
+    if a.sweep:
+        out = OUT / "train/sweep.json"
+        out.write_text(json.dumps(sweep([int(x) for x in a.sweep.split(",")]), indent=1))
+        return 0
     if a.split == "val2":
         if not a.blind:
             raise SystemExit("Val-2 is measured with --blind and no other way: the other mode chooses by what it sees")
