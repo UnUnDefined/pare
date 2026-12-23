@@ -27,9 +27,10 @@ MOST_INPUTS = 600  # samples of a region
 TRIES = 3
 TRIED = 12  # conditions looked at for one split
 LARGE = 4000  # nodes
-SECONDS = 6  # for finding the cases of one region, all tries together
-STEP = 3  # for one attempt
-PATIENCE = 60  # unanswered questions about one region, after that nobody will see through it
+SECONDS = 9  # for finding the cases of one region, all tries together
+STEP = 3  # for the first attempt
+AGAIN = 5  # for one with names. There are few of them, and the end should not depend on how busy the machine is
+PATIENCE = 60  # unanswered questions in one attempt, after that nobody will see through it
 HOPELESS = 2000  # how much there may be to say at the start, as `Splitter.length` counts. No region with more was ever taken apart
 
 
@@ -295,7 +296,7 @@ class Splitter:
 
     def within(self, seconds, find, *args):
         """What `find` returns, or None if that takes longer."""
-        self.t.until = min(time.process_time() + seconds, self.until)
+        self.t.until, self.t.unknown = min(time.process_time() + seconds, self.until), 0
         try:
             return find(*args)
         except Refused:
@@ -309,13 +310,19 @@ class Splitter:
         if not found and not self.lone:
             self.within(STEP, self.name_steps)
             for few in (0, FEW) if self.names else ():
-                found = found or self.within(STEP, self.split, few)
+                found = found or self.within(AGAIN, self.split, few)
             while not found and self.stuck and self.within(STEP, self.give_name):
                 found = self.within(STEP, self.split)
         return self.words(found) if found else None
 
     def words(self, found):
         return PiecewiseLaw(names=tuple(self.names), cases=tuple({"when": [self.node[x.id] for x in facts], **self.telling(facts, forms)} for facts, forms in found))
+
+    def retell(self, claim):
+        """The same cases, and the bit buffers in them that no sample speaks against by now."""
+        self.names = list(claim.names)
+        self.t.introduce(claim.names)
+        return self.words([([self.t.formula(x) for x in c["when"]], c["forms"]) for c in claim.cases])
 
     def telling(self, facts, forms):
         """Short formulas say what becomes of each carried value. If two of them are a bit buffer, that says more."""
@@ -332,11 +339,12 @@ class Splitter:
         return {**plain, "laws": tuple(laws_)} if laws_ else plain
 
 
-def explain(contract, parts=(), until=float("inf")):
-    """A PiecewiseLaw that nothing speaks against so far, or None."""
+def explain(contract, parts=(), until=float("inf"), known=None):
+    """A PiecewiseLaw that nothing speaks against so far, or None. `known`: one with the right cases, to be told once more."""
     try:
         with laws.deep():
-            return Splitter(contract, parts, until).claim()
+            s = Splitter(contract, parts, until)
+            return s.claim() if known is None else s.retell(known)
     except (Refused, Unsupported, KeyError, ValueError, RecursionError):
         return None
 
@@ -369,16 +377,22 @@ def remember(region, proofs):
         cache.put({"is": in_words(next(whole(proofs), None))}, "in full", region.deep(), verify.TIMEOUT_MS)
 
 
-def again(find):
+def again(contract, parts=()):
     """Candidates until one repeats. The gate leaves the inputs that refuted a claim among the samples of the region,
     so the next claim is made with them in mind. Whoever asks stops at the first proof."""
     said, until = [], time.process_time() + SECONDS
     for _ in range(TRIES):
-        claim = find(until)
+        claim = explain(contract, parts, until)
         if claim is None or claim in said:
             return
         said.append(claim)
         yield claim
+        if any("laws" in c for c in claim.cases):  # it can be that only a bit buffer was wrong, and the cases took long to find
+            plain = PiecewiseLaw(tuple({k: v for k, v in c.items() if k != "laws"} for c in claim.cases), claim.ordered, claim.bounds, claim.names)
+            for other in (explain(contract, parts, until, claim), plain):
+                if other is not None and other not in said:
+                    said.append(other)
+                    yield other
 
 
 class Composed(RegionHack):
@@ -402,7 +416,7 @@ class Composed(RegionHack):
                 return
             parts.append((i, claim))
         simple = algebra.explain(c, calls)
-        for outer in itertools.chain([simple] if simple else (), again(lambda until: explain(c, calls, until))):  # the second only if the first is refused
+        for outer in itertools.chain([simple] if simple else (), again(c, calls)):  # the second only if the first is refused
             yield Candidate(self.name, CompositionalLaw(outer, tuple(parts)))
 
 
@@ -418,4 +432,4 @@ class Branches(RegionHack):
         return next(iter(self.propose_all(region)), None)
 
     def propose_all(self, region):
-        return (Candidate(self.name, law) for law in again(lambda until: explain(region.contract, (), until)))
+        return (Candidate(self.name, law) for law in again(region.contract))

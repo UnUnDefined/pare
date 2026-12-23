@@ -28,7 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from pare_contract import algebra, audit, cases, census, fingerprint, hacks, isa, laws, recognize, region, schema, solvers, strict, terms, verify  # noqa: E402
+from pare_contract import algebra, audit, branches, cases, census, fingerprint, hacks, isa, laws, recognize, region, schema, solvers, strict, terms, verify  # noqa: E402
 from pare_contract.terms import mask  # noqa: E402
 
 ONLY = ""  # name filter from the command line
@@ -4048,6 +4048,25 @@ class Deep(unittest.TestCase):
                 self.assertTrue(2 <= got["branch_count"] <= most and got["tier"] == "piecewise")
                 self.assertTrue(all(b["largest_formula"] <= laws.LIMIT and b["operations"] <= laws.TOTAL for b in got["branches"]))
                 self.assertEqual(got["max_branch_ops"], max(b["operations"] for b in got["branches"]))
+
+    def test_one_attempt_does_not_use_up_the_patience_of_the_next(self):
+        """The first attempt at a hard loop leaves many questions open, more of them on a busy machine. Later ones start afresh."""
+        c = self.regions["tagged#L0"].settled().contract
+        with verify.one_builder(), laws.deep():
+            s = branches.Splitter(c)
+            for _ in range(2):
+                s.t.unknown = branches.PATIENCE
+                self.assertIsNotNone(s.within(branches.STEP, s.split))
+                s.t.answers.clear()
+
+    def test_a_wrong_bit_buffer_does_not_cost_the_cases(self):
+        """If the claim with a bit buffer in one of its cases is refused, the same cases come without it, and need not be found again."""
+        c = self.regions["in_a_case#L0"].settled().contract
+        with verify.one_builder():
+            first, *more = branches.again(c)
+        self.assertTrue(any("laws" in x for x in first.cases))
+        self.assertIn([x["when"] for x in first.cases], [[x["when"] for x in y.cases] for y in more if not any("laws" in x for x in y.cases)])
+        self.assertTrue(all(p for p, *_ in self.judge("in_a_case#L0", [first, *more])))
 
     def test_cases_have_to_be_a_partition(self):
         name = "tagged#L0"
