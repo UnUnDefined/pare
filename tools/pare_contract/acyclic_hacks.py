@@ -182,6 +182,8 @@ class StraightLine(RegionHack):
 
     def propose(self, region):
         law = algebra.explain(region.contract)
+        if law and laws.check(region.contract, law).summary.get("tier") != "identified":
+            law = algebra.explain(region.contract) or law  # what spoke against it is among the samples now
         return law and Candidate(self.name, law)
 
 

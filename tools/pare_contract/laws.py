@@ -729,6 +729,9 @@ class Turn(Reader):
         if op == "usub_sat":  # from the top, what is missing was subtracted
             e = b.sub(b.const(s.w, one), e)
         need(self.holds(b.eq(n, b.apply(op, s.w, [s, e])), self.on), f"not a reduction by {op}")
+        if n is s or self.holds(b.eq(n, s), self.on, GUESS_MS):  # nothing ever comes in, whatever the formula looks like
+            self.say(f"state {i}", b.const(s.w, one), self.on)
+            return "constant", {"op": op}
         e = self.say(f"state {i}", e, self.on)
         kind = {"add": "sum", "xor": "xor", "or": "any" if s.w == 1 else "or", "and": "all" if s.w == 1 else "and", "mul": "product", "umin": "min", "smin": "min", "umax": "max",
                 "smax": "max", "uadd_sat": "saturating sum", "usub_sat": "saturating countdown"}[op]

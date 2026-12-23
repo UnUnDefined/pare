@@ -710,6 +710,7 @@ def audit_all(crates, every):
                 continue
             tally[by]["claims"] += 1
             tally[by]["samples"] += r["compared"]
+            tally[by]["not proved again in time"] += not r["again"]
             tally[by]["never compared"] += not r["compared"]
             if r["wrong"]:
                 bad.append(("proved, but a sample disagrees", row["crate"], row["region"], by, r["wrong"]))

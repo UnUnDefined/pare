@@ -2631,6 +2631,50 @@ class Discovery(unittest.TestCase):
             with self.subTest(damage=what):  # what is accepted now and then is true in another way: `or` for `umax` on one bit
                 self.assertGreater(tally[what][0], 3 * tally[what][1])
 
+    def test_the_audit_reads_the_formula_next_to_a_law(self):
+        """Next to a law, the formula of a carried value is what the law leaves open: what is added, or what is mixed into a CRC."""
+        for name in ("sum_bytes", "crc_low"):
+            _, claim, c = self.law("laws", "2", name)
+            p, b = next(p for p in claim.states if p["law"] in ("reduce", "gf2")), c["body"]
+            i, load = p["states"][0], next(e["value"] for e in c["effects"] if e["kind"] == "load")
+            phi = b["phis"][i]
+            w = b["nodes"][phi["node"]]["w"]
+            right = ["zext", w, ["node", load]] if p["law"] == "reduce" else ["matrix", w, p["columns"][:8], ["node", load]]
+            wrong = {"one more": ["add", w, right, ["const", w, 1]], "the next value itself": ["node", phi["next"]], "nothing": ["const", w, 0]}
+            say = lambda f: audit.Oracle(c, laws.Law(claim.states, ((f"state {i}", f),), claim.bounds)).contradiction()  # noqa: E731
+            with self.subTest(function=name):
+                self.assertIsNone(say(right))
+                for what, f in wrong.items():
+                    self.assertIn(f"state {i} is", say(f) or "", what)
+
+    def test_a_sum_of_nothing_is_no_sum(self):
+        """A guard that never holds can hide that nothing is added. Every operator would be right then."""
+        _, claim, c = self.law("laws", "2", "sum_bytes")
+        b = copy.deepcopy(c["body"])
+        phi = b["phis"][next(p["states"][0] for p in claim.states if p["law"] == "reduce")]
+        k = next(p["node"] for p in b["phis"] if p["affine"])
+        w = b["nodes"][k]["w"]
+        b["nodes"] += [{"op": "xor", "w": w, "a": [k, k]}, {"op": "ne", "w": 1, "a": [len(b["nodes"]), k]}, {"op": "eq", "w": 1, "a": [len(b["nodes"]), k]},
+                       {"op": "and", "w": 1, "a": [len(b["nodes"]) + 1, len(b["nodes"]) + 2]}, {"op": "ite", "w": b["nodes"][phi["node"]]["w"], "a": [len(b["nodes"]) + 3, phi["next"], phi["node"]]}]
+        phi["next"] = len(b["nodes"]) - 1
+        for op in ("add", "xor", "umin"):
+            p = laws.check({**c, "body": b}, laws.Law(tuple({**x, "op": op} if x["law"] == "reduce" else x for x in claim.states)))
+            self.assertEqual((p.ok, p.summary.get("property")), (True, "constant"), p.reason)
+
+    def test_samples_stay_within_the_number_of_turns(self):
+        """A sample of a turn that never comes says nothing about a claim."""
+        some = 0
+        for key, c in self.contracts.items():
+            for x in c["trip"]["counted_exits"] if c["kind"] == "loop" else ():
+                t = fingerprint.Turn(c, [x["count"]])
+                k = t.program.index["K", 0]
+                for row, (n, _) in zip(t.rows, t.program.run(t.rows)):
+                    if x["requires"] is None and n < verify.mask(64):
+                        self.assertLessEqual(row[k], n, key)
+                        self.assertFalse(t.program.run([(*row[:k], n + 1, *row[k + 1:])])[0][-1], key)
+                        some += 1
+        self.assertGreater(some, 500)
+
     def test_malformed_claims_are_refused(self):
         _, claim, c = self.law("laws", "2", "crc_low")
         p = dict(claim.states[-1])
@@ -3776,7 +3820,8 @@ def job_judge(contracts, name, claims):
 
 def job_deep_audit(contracts, name, claim):
     others = {c["metadata"]["region_id"]: c for c in contracts if c["metadata"]["region_id"] != name}
-    return audit.audit(among(contracts, name).settled().contract, claim, 1, others)
+    says = json.loads(json.dumps(hacks.in_words(claim)))  # the way `census.py audit` gets it
+    return audit.audit(among(contracts, name).settled().contract, audit.claim_of(says.pop("claim"), says), 1, others)
 
 
 def job_strict(contracts, name, claims):
@@ -4179,6 +4224,19 @@ class Deep(unittest.TestCase):
                 self.assertEqual([(what, shown) for what, accepted, shown in r["damaged"] if accepted and shown], [])
                 refused += sum(not accepted for _, accepted, _ in r["damaged"])
         self.assertGreater(refused, 60)
+
+    def test_the_audit_damages_the_formulas_in_a_case(self):
+        """Most claims need none, because the checker finds the short form by itself. This one brings some along."""
+        name = "tagged#L0"
+        claim, _ = self.claim(name, "PiecewiseLaw")
+        b = self.regions[name].contract["body"]
+        says = tuple((f"state {i}", ["add", b["nodes"][p["next"]]["w"], ["node", p["next"]], ["const", b["nodes"][p["next"]]["w"], 0]]) for i, p in enumerate(b["phis"]))
+        claim = cases.PiecewiseLaw(tuple({**c, "forms": says} for c in claim.cases), claim.ordered, claim.bounds, claim.names)
+        r, = together([(job_deep_audit, closed(self.regions, name), name, claim)])
+        self.assertIsNone(r["wrong"])
+        some = [(accepted, shown) for what, accepted, shown in r["damaged"] if what == "cases: formula"]
+        self.assertTrue(some)
+        self.assertEqual([x for x in some if x[0] and x[1]], [])  # accepted: the wrong formula was not needed and is not part of what was proved
 
     # -- what stands behind it
     def test_a_condition_without_a_part_means_the_same(self):

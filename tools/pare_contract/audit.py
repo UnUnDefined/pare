@@ -14,10 +14,11 @@ Such a version has to be refused, unless `harmless` proves that it still says th
 happen can be left out.
 """
 import copy
+import itertools
 import json
 import random
 
-from . import cases, fingerprint, hacks, isa, laws, schema, verify
+from . import cases, fingerprint, hacks, isa, laws, schema, solvers, verify
 from .verify import Builder, mask
 
 
@@ -69,7 +70,8 @@ class NotKnown(ValueError):
 SIMPLE = {"add": lambda w, a, b: a + b, "sub": lambda w, a, b: a - b, "mul": lambda w, a, b: a * b, "and": lambda w, a, b: a & b, "or": lambda w, a, b: a | b,
           "xor": lambda w, a, b: a ^ b, "zext": lambda w, a: a, "trunc": lambda w, a: a, "not": lambda w, a: ~a, "eq": lambda w, a, b: a == b, "ne": lambda w, a, b: a != b,
           "ult": lambda w, a, b: a < b, "ule": lambda w, a, b: a <= b, "umin": lambda w, a, b: min(a, b), "umax": lambda w, a, b: max(a, b), "ite": lambda w, c, a, b: a if c else b,
-          "lshr": lambda w, a, b: a >> b if b < w else 0, "shl": lambda w, a, b: a << b if b < w else 0}
+          "lshr": lambda w, a, b: a >> b if b < w else 0, "shl": lambda w, a, b: a << b if b < w else 0, "uadd_sat": lambda w, a, b: min(a + b, mask(w)), "usub_sat": lambda w, a, b: max(a - b, 0),
+          "smin": lambda w, a, b: min(a, b, key=lambda x: x ^ 1 << w - 1), "smax": lambda w, a, b: max(a, b, key=lambda x: x ^ 1 << w - 1)}
 
 
 def _run(e):
@@ -89,6 +91,7 @@ class Oracle:
         roots += [x["cond"] for x in contract["exits"]] + [e[k] for e in contract["effects"] for k in ("guard", "value") if k in e]
         said = [getattr(claim, k, ()) for k in ("states", "forms", "names", "cases")]
         roots += [n for n in formula_nodes(said) if type(n) is int and 0 <= n < len(self.nodes)]
+        roots += [self.phis[i]["node"] for i in self.carried] if any(name.startswith("state ") for name, _ in self._formulas()) else []
         roots += [e["addr"] for e in contract["effects"] if "addr" in e]
         for p in self._laws():
             if p["law"] == "bit_buffer" and p["count"] in range(len(self.phis)):
@@ -99,6 +102,9 @@ class Oracle:
         self.turn = fingerprint.Turn(contract, self.roots, samples, seed + 100)
         self.p = self.turn.program
         self.rows = list(self.turn.rows)
+
+    def _formulas(self):
+        return [f for x in (self.claim, *getattr(self.claim, "cases", ())) for f in dict(x.get("forms", ()) if isinstance(x, dict) else getattr(x, "forms", ())).items()]
 
     def _laws(self):
         return [*getattr(self.claim, "states", ()), *(p for c in getattr(self.claim, "cases", ()) for p in c.get("laws", ()))]
@@ -328,13 +334,31 @@ class Oracle:
         return True
 
     # -- whole claims ----------------------------------------------------------------------------
-    def _forms(self, forms, at, inside):
-        """What the formulas of a claim say about one turn: the first one that is wrong. `inside`: the turn is one they are about."""
+    def _becomes(self, i, said, at, states):
+        """The next value of a carried value, if `said` is its formula: next to a law, that is what the law leaves open."""
+        p, size = next((p for p in states if i in p["states"]), {"law": "lag", "states": [i]}), lambda j: self.nodes[self.phis[j]["node"]]["w"]
+        now, k, w = [at[self.phis[j]["node"]] for j in p["states"]], p["states"].index(i), size(i)
+        if p["law"] in ("lag", "iterate", "fsm"):
+            return said
+        if p["law"] == "reduce":
+            return value([p["op"], w, ["const", w, now[0]], ["const", w, said]], at)
+        if "matrix" in p:
+            return said + sum(a * x for a, x in zip(p["matrix"][k], now)) & mask(w)
+        if p["law"] == "gf2":
+            starts, moved = [0, *itertools.accumulate(map(size, p["states"]))], 0
+            for x, start in zip(now, starts):
+                for j in range(x.bit_length()):
+                    moved ^= p["columns"][start + j] if x >> j & 1 else 0
+            return said ^ moved >> starts[k] & mask(w)
+        raise NotKnown(p["law"])
+
+    def _forms(self, forms, at, states=()):
+        """What the formulas of a claim say about one turn: the first one that is wrong. `states`: the laws they stand next to."""
         effects, exits, c = self.c["effects"], self.c["exits"], self.c
         stay = lambda i: not any(at[x["cond"]] for x in exits if x["ord"] < i)  # noqa: E731
         for name, f in dict(forms).items():
             what, _, i = name.partition(" ")
-            if not inside or what not in ("state", "exit", "guard", "value", "address") or not i.isdigit():
+            if what not in ("state", "exit", "guard", "value", "address") or not i.isdigit():
                 continue
             i = int(i)
             if what == "state":
@@ -347,6 +371,7 @@ class Oracle:
             if there and node in at:
                 try:
                     got = value(f, at)
+                    got = got if what != "state" else self._becomes(i, got, at, states)
                 except NotKnown:
                     continue
                 self.compared += 1
@@ -366,7 +391,7 @@ class Oracle:
             if not held or len(held) > 1 and not claim.ordered:
                 return f"a turn is in the cases {held}"
             met.add(held[0])
-            why = self._forms(claim.cases[held[0]].get("forms", ()), at, True)
+            why = self._forms(claim.cases[held[0]].get("forms", ()), at, claim.cases[held[0]].get("laws", ()))
             if why:
                 return f"case {held[0]}: {why}"
         for i, c in enumerate(claim.cases):
@@ -395,7 +420,7 @@ class Oracle:
             if why:
                 return why
         for _, at in self.walks(20, 10) if claim.forms else ():
-            why = self._forms(claim.forms, at, True)
+            why = self._forms(claim.forms, at, claim.states)
             if why:
                 return why
         start = {i: at for i, at in claim.bounds}
@@ -541,7 +566,7 @@ def _bit_buffer(contract, p, rng):
 def _damaged_cases(contract, claim, rng, count):
     nodes, bits = contract["body"]["nodes"], [i for i, n in enumerate(contract["body"]["nodes"]) if n["w"] == 1 and n["op"] != "const"]
     for k in range(count + 4):
-        some = _listed(claim.cases)
+        some = [_listed({**c, "forms": dict(c.get("forms", ()))}) for c in claim.cases]  # pairs, where the claim comes from JSON
         c, ordered, names, how = rng.choice(some), claim.ordered, claim.names, ("dropped", "flipped", "condition gone", "swapped", "other condition", "formula", "formula", "bit buffer", "order", "name")[k % 10]
         if how == "dropped":
             some.remove(c)
@@ -795,7 +820,7 @@ def harmless(contract, bad, seed=1):
     region, step, hyps, _ = laws._any_turn(contract)
     b = region.b
     x, y = (region.value(n, step.memo, region.frame) if n is not None else b.const(0, 1) for n in (old, new))
-    proved = verify.prove(b, hyps, b.eq(x, y), verify.Stats())
+    proved = verify.prove(b, hyps, b.eq(x, y), verify.Stats()) or solvers.refute(solvers.smtlib([*hyps, b.xor(x, y)], True), verify.TIMEOUT_MS) == "unsat"  # it costs little to ask in the other way too
     o = Oracle(contract, laws.DeadGuard("exit", i) if new is None else laws.DeadGuard("node", new), seed)
     for _, at in o.walks():
         o.compared += 1
@@ -813,10 +838,10 @@ def accepts(contract, others):
         return False
 
 
-def used(claim, summary):
+def used(claim, summary, parts=lambda i, x: x):
     """The claim without the formulas that the checker dropped: they are hints, and nobody was told that they are true."""
     if type(claim) is cases.CompositionalLaw:
-        return cases.CompositionalLaw(used(claim.outer, summary), claim.parts)
+        return cases.CompositionalLaw(used(claim.outer, summary), tuple((i, parts(i, x)) for i, x in claim.parts))
     kept = lambda forms, out: tuple((k, f) for k, f in dict(forms).items() if "proved_formula" in out.get(k, ()))  # noqa: E731
     if type(claim) is laws.Law:
         return laws.Law(claim.states, kept(claim.forms, summary.get("outputs", {})), claim.bounds)
@@ -825,8 +850,14 @@ def used(claim, summary):
     return claim
 
 
+def bare(claim):
+    """The claim without any formula that it suggests."""
+    inner = claim.outer if type(claim) is cases.CompositionalLaw else claim
+    return used(claim, {"branches": [{"outputs": {}} for _ in getattr(inner, "cases", ())]}, lambda i, x: bare(x))
+
+
 def audit(contract, claim, seed=1, others=None):
-    """{'compared': samples, 'wrong': what they show about the proved claim or None, 'damaged': [(what was done, did
+    """{'again': could it be proved once more in the time given, 'compared': samples, 'wrong': what they show about the proved claim or None, 'damaged': [(what was done, did
     the gate accept it, what samples show)]}. `others`: the contracts of the regions that this one runs."""
     from .region import RegionContract
     others = others or {}
@@ -854,13 +885,14 @@ def audit(contract, claim, seed=1, others=None):
     known.update({k: RegionContract(x, None, known) for k, x in others.items()})
     region = RegionContract(contract, None, known)
 
-    def asked(x):
+    def asked(x, at=region):
         """(did the gate accept it, the claim as it was accepted)"""
         if type(x) in (laws.Law, cases.PiecewiseLaw, cases.CompositionalLaw, hacks.SameAs):
-            r = hacks.gate(region, hacks.Candidate("audit", x))
-            return r.proved, used(x, r.summary) if r.proved else x
-        return laws.check(contract, x).ok, x
-    wrong, compared = judge(asked(claim)[1])
+            r = hacks.gate(at, hacks.Candidate("audit", x))
+            return r.proved, used(x, r.summary, lambda i, inner: asked(inner, known[_run(at.contract["effects"][i])].settled())[1]) if r.proved else x
+        return laws.check(at.contract, x).ok, x
+    again, claimed = asked(claim)
+    wrong, compared = judge(claimed if again else bare(claim))
     rows = []
     for what, bad in damaged(contract, claim, random.Random(json.dumps([seed, contract["metadata"]["region_id"]])), 6, others):
         accepted, bad = asked(bad)
@@ -869,4 +901,4 @@ def audit(contract, claim, seed=1, others=None):
         except (KeyError, IndexError, ValueError, TypeError, ZeroDivisionError, OverflowError, schema.SchemaError, verify.Unsupported) as e:
             shown = f"makes no sense: {e!r}"
         rows.append((what, accepted, shown))
-    return {"compared": compared, "wrong": wrong, "damaged": rows}
+    return {"again": again, "compared": compared, "wrong": wrong, "damaged": rows}

@@ -315,7 +315,8 @@ class Turn:
         if self.loop and fn.get("complete") and fn["enter"] is not None:
             conditions.append(fn["enter"])
         counted = contract["trip"]["counted_exits"] if self.loop else ()
-        p.add_condition(flagged, conditions, self._promises())
+        bounds = [((x["count"],), lambda n: f"{p.atom('K', 0, 64)} <= {n}") for x in counted if x["requires"] is None and contract["body"]["nodes"][x["count"]]["w"] <= 64]
+        p.add_condition(flagged, conditions, self._promises() + bounds)
         if self.loop:
             p.atom("K", 0, 64)
             conditions = [(n, True) for n in conditions] + [(("K", x["count"]), True) for x in counted if x["requires"] is None]
@@ -575,8 +576,6 @@ class Trial:
                 continue
             at = dict(zip(self.turn.program.roots, got))
             counts = [at[x["count"]] for x in self.counted]
-            if any(row[k] > n for n, x in zip(counts, self.counted) if x["requires"] is None):
-                continue
             out.append(row)
             sure = all(x["requires"] is None or at[x["requires"]] for x in self.counted)
             self.least[row] = min(counts, default=0) if sure else None
