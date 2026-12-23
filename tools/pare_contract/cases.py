@@ -173,7 +173,7 @@ class Cases(laws.Turn):
         need(len(self.shapes) <= TOTAL, f"case {i}: too many different operations")
         for o in self.outputs.values():
             del o["shape"]
-        return {"when": self.text(self.b.all(facts))[:300], "goes_on": goes_on, "kinds": sorted(set(kinds)), "laws": self.laws, "outputs": self.outputs, "operations": len(self.shapes),
+        return {"when": laws.cut(self.text(self.b.all(facts))), "goes_on": goes_on, "kinds": sorted(set(kinds)), "laws": self.laws, "outputs": self.outputs, "operations": len(self.shapes),
                 "largest_formula": max(costs.values(), default=0)}
 
     def move(self, i):

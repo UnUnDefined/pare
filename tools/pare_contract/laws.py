@@ -230,6 +230,17 @@ class Model:
 
 NAMES = {"eq": "==", "ult": "<", "slt": "<s", "mul": "*", "and": "&", "or": "|", "xor": "^", "shl": "<<", "lshr": ">>", "ashr": ">>s", "udiv": "/", "urem": "%",
          "sdiv": "/s", "srem": "%s", "concat": "::"}
+
+
+def number(v):
+    return str(v) if abs(v) < 4096 else hex(v)
+
+
+def cut(text, most=300):
+    """Not longer than that, and nobody takes what is left for all of it."""
+    return text if len(text) <= most else text[:most - 4] + " ..."
+
+
 WRITTEN_OUT = {"cttz", "ctlz", "ctpop", "umin", "umax", "smin", "smax", "abs", "bswap", "bitreverse", "fshl", "fshr", "crc32c"}
 WRITTEN_OUT |= {op for op in schema.OPS if op.endswith(("_ov", "_sat"))}  # one operator here, many terms in the checker
 
@@ -377,6 +388,10 @@ class Reader(Model):
         return set().union(*(shape(t)[1] for t in ts))
 
     def text(self, t, depth=0):
+        """The term as a formula. Two terms of the same width with the same text have the same value:
+          x[a:b]     bits a to b - 1 of x, as a number that is not negative
+          a + b      wraps at the width of what it is assigned to, and at 64 bits where only its value counts, unless [0:b] says otherwise
+          bswap32()  an operator whose result depends on the width of its operands"""
         op, a = self.operands(t)
         if t.id in self.results or t.id in self.said:
             return self.results.get(t.id) or self.said[t.id]
@@ -388,28 +403,86 @@ class Reader(Model):
             name = self.names.get(t.id, t.val.replace("global:", "&"))
             return name if len(name) < 24 else name[:20] + "~"
         if t.op == "const":
-            v = signed(t.val, t.w) if t.w > 8 else t.val
-            return str(v) if abs(v) < 4096 else hex(t.val)
+            return number(signed(t.val, t.w) if t.w > 8 else t.val)
         if depth > 7:
             return "..."
-        inner = [self.text(x, depth + 1) for x in a[:5]]
-        if op is None:
-            return "!" + inner[0] if t.op == "xor" else f"{inner[0]}[{t.val}:{t.val + t.w}]" if t.op == "ext" and t.val else ("sext " if t.op == "sext" else "") + inner[0]
+        depth += 1
         more = f" and {len(a) - 5} more" if len(a) > 5 else ""
-        if op == "lin" or op == "eq" and t.args[0].op == "lin":
-            lin = t if op == "lin" else t.args[0]
-            ks = [signed(k, lin.w) if lin.w > 1 else k for k in lin.val[1]]
-            c = signed(lin.val[0], lin.w) if lin.w > 1 else lin.val[0]
-            out = " + ".join(x if k == 1 else f"{k if abs(k) < 1 << 20 else hex(k)}*{x}" for x, k in zip(inner, ks)) + (f" + {c if abs(c) < 1 << 20 else hex(c)}" if c else "") + more
-            return f"({out})" if op == "lin" else f"({out} == 0)"
+        if op is None:
+            if t.op == "xor":
+                return "!" + self.text(a[0], depth)
+            if t.op == "ext":
+                return f"{self.text(a[0], depth)}[{t.val}:{t.val + t.w}]"
+            return self.value_text(a[0], depth, "always") if t.op == "zext" else f"sext({self.value_text(a[0], depth, 'signed')})"
+        if op == "eq" and t.id not in self.whole and t.args[0].op == "lin":
+            x = t.args[0]
+            c, ks = signed(x.val[0], x.w) if x.w > 1 else x.val[0], [signed(k, x.w) if x.w > 1 else k for k in x.val[1]]
+            if len(ks) == 1 and ks[0] in (1, -1):
+                return f"({self.value_text(a[0], depth)} == {number(-c * ks[0] & mask(x.w))})"
+            if sorted(ks) == [-1, 1] and not c:
+                return f"({self.value_text(a[0], depth)} == {self.value_text(a[1], depth)})"
+            return f"({self.value_text(x, depth - 1)} == 0)"
+        if op == "eq" and t.id not in self.whole and t.args[0].op == "xor" and (len(a) != 2 or t.args[0].val):
+            return f"({self.value_text(t.args[0], depth - 1)} == 0)"
         if op == "lut":
-            return f"T{t.val[0][:6]}[{', '.join(inner)}]"
+            return f"T{t.val[0][:6]}{'' if t.w == 8 else f'.{t.w}'}[{self.value_text(t.args[0], depth)}]"
         if op == "ite":
-            return f"({inner[0]} ? {inner[1]} : {inner[2]})"
+            return "({} ? {} : {})".format(*(self.text(x, depth) for x in a))
+        if op in ("lin", "and", "or", "xor", "mul", "shl"):
+            inner = [self.text(x, depth) for x in a[:5]] if op != "shl" else [self.text(a[0], depth), self.value_text(a[1], depth)]
+            if op == "lin":
+                c, ks = signed(t.val[0], t.w) if t.w > 1 else t.val[0], [signed(k, t.w) if t.w > 1 else k for k in t.val[1]]
+                return "(" + " + ".join(x if k == 1 else f"{k if abs(k) < 1 << 20 else hex(k)}*{x}" for x, k in zip(inner, ks)) + (f" + {c if abs(c) < 1 << 20 else hex(c)}" if c else "") + more + ")"
+            return "(" + f" {NAMES[op]} ".join(inner) + (f" ^ {number(signed(t.val, t.w) if t.w > 8 else t.val)}" if op == "xor" and t.val else "") + more + ")"
         if op in NAMES:
-            tail = f" {NAMES[op]} {self.text(self.b.const(t.w, t.val))}" if op == "xor" and t.val else ""
-            return "(" + (f" {NAMES[op]} ".join(inner) if len(inner) > 1 else f"{inner[0]} == 0" if op == "eq" else inner[0]) + tail + more + ")"
-        return f"{op}({', '.join(inner)}{more})"
+            how = "always" if op == "concat" else "signed" if NAMES[op].endswith("s") else ""
+            inner = [self.value_text(x, depth, how) for x in a[:5]]
+            if op == "concat":  # how many bits there are to the right of something is part of what it means
+                inner = [x if y.endswith("]") or t.op in ("sym", "ext") else f"{x}[0:{t.w}]" for x, y, t in zip(inner, inner, a)]
+            return "(" + (f" {NAMES[op]} ".join(inner) if len(inner) > 1 else f"{inner[0]} == 0") + more + ")"
+        if op in ("umin", "umax", "smin", "smax"):
+            return f"{op}({', '.join(self.value_text(x, depth, 'signed' if op[0] == 's' else '') for x in a[:5])}{more})"
+        if op in ("select", "call"):
+            return f"{t.val}({', '.join(self.value_text(x, depth, 'always') for x in a[:5])}{more})"
+        return f"{op}{a[-1].w}({', '.join(self.value_text(x, depth, 'always') for x in a[:5])}{more})"
+
+    def value_text(self, t, depth, how=""):
+        """The text of an operand of which the exact value counts, and not only the lowest bits. `signed`: read as a number with a
+        sign. `always`: a width of 64 bits is not taken for granted."""
+        if t.id in self.results or t.id in self.said or t.args and not self.operands(t)[1] or t.op in ("sym", "ext"):
+            return self.text(t, depth)
+        if t.op == "const":
+            return number(signed(t.val, t.w) if how == "signed" and t.w > 1 else t.val)
+        text = self.text(t, depth)
+        if how != "signed" and self.exact(t) or t.w == 64 and how != "always" and (how != "signed" or t.op in ("lin", "mul", "shl")):
+            return text
+        return f"{text}[0:{t.w}]"
+
+    def exact(self, t, deep=6):
+        """Is the value of t what its text says when numbers have no limit? Then nobody has to know its width."""
+        op, a = self.operands(t)
+        if t.id in self.results or t.id in self.said or t.args and not a or t.op in ("sym", "ext"):
+            return True
+        if t.op == "const":
+            return t.w <= 8 or not t.val >> t.w - 1
+        if not deep:
+            return False
+        fits = lambda total: total <= mask(t.w)  # noqa: E731
+        if op == "lin":
+            return all(not k >> t.w - 1 for k in t.val[1]) and fits(t.val[0] + sum(k * self.b.most(x) for k, x in zip(t.val[1], a))) and all(self.exact(x, deep - 1) for x in a)
+        if op == "mul":
+            return fits(self.b.most(a[0]) * self.b.most(a[1])) and all(self.exact(x, deep - 1) for x in a)
+        if op == "shl":
+            return a[1].op == "const" and a[1].val < t.w and fits(self.b.most(a[0]) << a[1].val) and self.exact(a[0], deep - 1)
+        if op == "and":
+            return any(self.exact(x, deep - 1) for x in a)
+        if op in ("or", "xor", "ite"):
+            return all(self.exact(x, deep - 1) for x in a) and (op != "xor" or t.w <= 8 or not t.val >> t.w - 1)
+        if op is None:
+            return t.op != "sext"
+        if op in ("cttz", "ctlz"):  # as many as there are bits if all are zero, and that may have been cut
+            return fits(a[0].w)
+        return op not in ("ashr", "sdiv", "srem") and not (op[0] == "s" and op != "select")
 
     # -- shorter equivalents -------------------------------------------------------------------
 
@@ -616,7 +689,7 @@ class Turn(Reader):
                         size = max((s for _, s in each), key=len)
                         text = "by state: " + "; ".join(self.text(v) for v, _ in each[:6]) + ("; ..." if len(each) > 6 else "")
         self.shapes |= size
-        out = self.outputs[name] = {"cost": len(size), "text": (text or self.text(u))[:300], "shape": max(size, default=None)}
+        out = self.outputs[name] = {"cost": len(size), "text": cut(text or self.text(u)), "shape": max(size, default=None)}
         if form is not None and len(self.size([t])) > LIMIT >= len(size) and u is self.formula(form):
             out["proved_formula"] = form  # of all the claim gave, this one was needed and holds
         pieces = self._pieces(u)
@@ -712,7 +785,7 @@ class Turn(Reader):
         fixed = [a.val if a.op == "const" else None for a in factors]
         still = [a == 1 and r.op == "const" and not r.val for a, r in zip(fixed, moved)]
         again = s.id in self.reach(moved + [f for f in factors if f.op != "const"])
-        detail = {"factors": [signed(a.val, s.w) if a.op == "const" and s.w > 1 else self.text(a)[:80] for a in factors]}
+        detail = {"factors": [signed(a.val, s.w) if a.op == "const" and s.w > 1 else cut(self.text(a), 80) for a in factors]}
         if set(fixed) <= {0, 1} and len(fixed) > 1:
             drivers = {law["kind"] for law in self.laws if law["kind"] in ("min", "max") and {self.states[j].id for j in law["states"]} & self.b.symbols(b.concat(*[
                 self.formula(when) for when, _ in p["cases"] if when is not None]))}
@@ -778,7 +851,7 @@ class Turn(Reader):
         size = self.size([x]) | {self.b.kinds.setdefault(("next", ()), len(self.b.kinds))}
         self.shapes |= size
         for i in ids:
-            self.outputs[f"state {i}"] = {"cost": len(size), "text": f"next[state, {self.text(x)}]", "shape": max(size)}
+            self.outputs[f"state {i}"] = {"cost": len(size), "text": f"next[state, {self.value_text(x, 0)}]", "shape": max(size)}
         moves = [{str(rows[v] if len(ids) > 1 else rows[v][0]) if v >= 0 else "leaves": show_set([u == v for u in t]) for v in sorted(set(t))} for t in to]
         return "state machine", {"states": len(rows), "input_bits": x.w, "input_classes": len(set(zip(*to))), "moves": [[list(r), m] for r, m in zip(rows, moves)]}
 
@@ -909,7 +982,7 @@ class Turn(Reader):
                 wide = max(there.w, x.w)
                 enough = self.holds(b.ule(b.zext(x, wide), b.zext(there, wide)), self.on, GUESS_MS)
                 need(not self.holds(b.eq(x, b.const(x.w, 0)), self.on, GUESS_MS), "a step that takes nothing")
-                detail["steps"].append({"take": self.text(self.say(name, x, self.on))[:80]})
+                detail["steps"].append({"take": cut(self.text(self.say(name, x, self.on)), 80)})
                 if not enough:
                     self.requires.append(f"there are enough bits in state {i} when some are taken: that is not proved here")
                 continue
@@ -917,8 +990,8 @@ class Turn(Reader):
             need(self.possible(here), "a refill that never happens")
             need(not self.holds(b.eq(size, b.const(size.w, 0)), here, GUESS_MS), "a refill of no bits")
             if when.op != "const":
-                out["when"] = self.text(self.say(f"{name} when", when, self.on))[:80]
-            out |= {"bits": self.text(self.say(f"{name} bits", size, here))[:80], "value": self.text(self.say(name, x, here))[:80]}
+                out["when"] = cut(self.text(self.say(f"{name} when", when, self.on)), 80)
+            out |= {"bits": cut(self.text(self.say(f"{name} bits", size, here)), 80), "value": cut(self.text(self.say(name, x, here)), 80)}
             detail["steps"].append(out)
             if not self.holds(b.ule(b.add(b.zext(there, wide), b.zext(size, wide)), b.const(wide, s.w)), here, GUESS_MS):
                 self.requires.append(f"there is room in state {i} for the bits that come in: that is not proved here")
