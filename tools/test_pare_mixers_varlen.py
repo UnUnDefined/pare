@@ -928,7 +928,8 @@ class Wired(unittest.TestCase):
             for key in SYNTHETIC:
                 c, near = contract_of(key)
                 words = Shared.proved[key]["claim"]
-                bad = [next(b for kind, _, _, _, b in altered(words, key) if kind == kind_) for kind_ in ("number", "operator")]
+                bad = list({kind: b for kind, *_, b in altered(words, key)}.values())  # one of each kind
+                self.assertTrue(bad)
                 for cache in ({}, {"PARE_CONTRACT_CACHE": d}, {"PARE_CONTRACT_CACHE": d}):
                     with mock.patch.dict("os.environ", cache), laws.deep():
                         for x in (words, *bad):

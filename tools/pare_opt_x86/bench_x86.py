@@ -2,6 +2,7 @@
 """Train and Val-1: native LLVM against native LLVM plus the plan.
 
     python3 -B tools/pare_opt_x86/bench_x86.py [--split train|val|both] [--steps count,wall,time] [--rounds 9]
+    python3 -B tools/pare_opt_x86/bench_x86.py --blind [--split train|val|val2|both] [--steps build,time] [--rounds 9]
 
 Four builds per split and flavour, all with -C target-cpu=native:
 
@@ -14,6 +15,13 @@ A proof says that a rewrite is right, not that it pays: skipping three bytes wit
 So functions are kept by measurement, on the same workloads that are reported afterwards. That is profile-guided
 optimisation with the profile taken from the test input, and the numbers have to be read that way.
 
+--blind measures what somebody gets who has no profile. Nothing is chosen by what it did here. Two builds instead of `pare`:
+
+    safe     every proved loop but the scans. Nothing at compile time says how long a scan will be, and short ones lose
+    all      every proved loop
+
+It is the only mode for Val-2, the split that nobody has looked at.
+
 Sources are exported from the pinned commits, so no checkout is touched.
 """
 import argparse
@@ -21,6 +29,7 @@ import collections
 import concurrent.futures
 import json
 import os
+import random
 import re
 import resource
 import shutil
@@ -250,19 +259,70 @@ def wall(split, keep, short):
     return tally(lower(split, "wall", path))
 
 
-def timing(split, rounds, names=None):
-    """Pairs of runs on processor 0, in alternating order. Ratios are plain / pare, so more than 1 is faster."""
+def interval(ratios, seed=1):
+    """The middle 95% of the medians of 2000 samples drawn from these."""
+    rng = random.Random(seed)
+    some = sorted(statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(2000))
+    return [some[49], some[1949]]
+
+
+def timing(split, rounds, names=None, arms=("pare",)):
+    """Runs on processor 0, one at a time, the builds in turn and every other round backwards. Ratios are plain / arm within a round,
+    so more than 1 is faster. With one arm its numbers stand at the top, with more there is a table for each."""
     out = {}
     for n in names or rb.workloads(split):
-        a, b = [], []
+        runs = {arm: [] for arm in ("plain", *arms)}
         for i in range(rounds):
-            for arm, into in ((("plain", a), ("pare", b)) if i % 2 else (("pare", b), ("plain", a))):
-                into.append(once(binary(split, arm, "wall"), split, n))
-        if len({x for x, _ in a + b}) != 1:
-            raise SystemExit(f"{split} {n}: results differ")
-        a, b = [t for _, t in a], [t for _, t in b]
-        out[n] = {"plain_ns": min(a), "pare_ns": min(b), "min_ratio": min(a) / min(b), "median_ratio": statistics.median(x / y for x, y in zip(a, b)), "rounds": rounds}
+            for arm in list(runs)[::1 if i % 2 else -1]:
+                runs[arm].append(once(binary(split, arm, "wall"), split, n))
+        if {x for some in runs.values() for x, _ in some} != {corpus.WORKLOADS[n]["result"]}:
+            raise SystemExit(f"{split} {n}: a wrong result")
+        plain, rows = [t for _, t in runs["plain"]], {}
+        for arm in arms:
+            mine = [t for _, t in runs[arm]]
+            ratios = [x / y for x, y in zip(plain, mine)]
+            rows[arm] = {f"{arm}_ns": min(mine), "min_ratio": min(plain) / min(mine), "median_ratio": statistics.median(ratios), "interval": interval(ratios), f"{arm}_median_ns": statistics.median(mine)}
+        out[n] = {"plain_ns": min(plain), "plain_median_ns": statistics.median(plain), "rounds": rounds, **(rows[arms[0]] if len(arms) == 1 else rows)}
     return out
+
+
+# -- without a profile --------------------------------------------------------------------------------------------------
+
+BLIND = ("safe", "all")
+NEEDS_A_PROFILE = {"scan"}
+
+
+def blind(split):
+    """Both builds in both flavours, what the plugin did in them, and the instructions of each workload."""
+    out = {}
+    for flavour in FLAVOURS:
+        build(split, "plain", flavour)
+        survey(split, flavour)
+        path, entries, refused = plan(split, flavour)
+        safe = path.with_name("x86_plan_safe.json")
+        kernels.write_plan(safe, [e for e in entries if e["kind"] not in NEEDS_A_PROFILE])
+        out[flavour] = {"proved": dict(collections.Counter(e["kind"] for e in entries)), "refused": dict(refused.most_common()),
+                        "all": tally(lower(split, flavour, path, "all")), "safe": tally(lower(split, flavour, safe, "safe"))}
+    got = {arm: costs(split, arm) for arm in ("plain", *BLIND)}
+    out["changed"] = {arm: {n: sorted(f for f in got[arm][1][n] if f.startswith("pare_x86")) for n in rb.workloads(split)} for arm in BLIND}
+    out["workloads"] = {n: {**{arm: got[arm][0][n][0] for arm in got}, "result": got["plain"][0][n][1], "right": all(got[arm][0][n][1] == corpus.WORKLOADS[n]["result"] for arm in got)}
+                        for n in rb.workloads(split)}
+    return out
+
+
+def blind_table(split, r):
+    rows, clock = r["blind"]["workloads"], r.get("blind_time", {})
+    lines = ["", f"{split}, no profile used. Proved loops: {r['blind']['wall']['proved']}", f"  safe: {r['blind']['wall']['safe']}", f"  all:  {r['blind']['wall']['all']}"]
+    for arm in BLIND:
+        lines += ["", f"{arm}: native -> with the kernels", f"{'workload':24} {'instructions':>27} {'':>9}   {'median milliseconds':>20} {'median ratio':>13}  95% interval"]
+        for n, c in sorted(rows.items(), key=lambda kv: -kv[1]["plain"] / kv[1][arm]):
+            t = clock.get(n)
+            lines.append(f"{n:24} {c['plain']:>12,} -> {c[arm]:>11,} (x{c['plain'] / c[arm]:.3f})" + ("" if c["right"] else " WRONG RESULT")
+                         + (f"  {t['plain_median_ns'] / 1e6:8.3f} -> {t[arm][arm + '_median_ns'] / 1e6:8.3f} (x{t[arm]['median_ratio']:.3f})  {t[arm]['interval'][0]:.3f} to {t[arm]['interval'][1]:.3f}" if t else ""))
+        geo = lambda xs: statistics.geometric_mean(xs)  # noqa: E731
+        lines.append(f"{'geometric mean':24} instructions x{geo(c['plain'] / c[arm] for c in rows.values()):.4f}" + (f", time x{geo(t[arm]['median_ratio'] for t in clock.values()):.4f}" if clock else "")
+                     + f", {sum(c['plain'] != c[arm] for c in rows.values())} of {len(rows)} workloads execute another number of instructions, all results right: {all(c['right'] for c in rows.values())}")
+    return "\n".join(lines)
 
 
 def dirty():
@@ -287,11 +347,30 @@ def table(r):
 
 def main(argv):
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("--split", default="both", choices=("train", "val", "both"))
-    a.add_argument("--steps", default="count,wall,time")
+    a.add_argument("--split", default="both", choices=("train", "val", "val2", "both"))
+    a.add_argument("--steps", default=None, help="count,wall,time, or with --blind build,time")
+    a.add_argument("--blind", action="store_true")
     a.add_argument("--rounds", type=int, default=9)
     a = a.parse_args(argv)
-    steps, ok, everything = a.steps.split(","), True, {}
+    steps, ok, everything = (a.steps or ("build,time" if a.blind else "count,wall,time")).split(","), True, {}
+    if a.split == "val2":
+        if not a.blind:
+            raise SystemExit("Val-2 is measured with --blind and no other way: the other mode chooses by what it sees")
+        import val2_bench  # from here on corpus.py and runtime_bench.py know the split
+        val2_bench.prepare()
+    if a.blind:
+        for split in ("train", "val") if a.split == "both" else (a.split,):
+            out = OUT / split / "results.json"
+            r = json.loads(out.read_text()) if out.exists() else {}
+            if "build" in steps:
+                r["blind"] = blind(split)
+            if "time" in steps:
+                r["blind_load"], r["blind_time"] = os.getloadavg(), timing(split, a.rounds, arms=BLIND)
+            out.write_text(json.dumps(r, indent=1))
+            print(blind_table(split, r), flush=True)
+            ok &= all(c["right"] for c in r["blind"]["workloads"].values())
+        print("checkouts with changes:", ", ".join(dirty()) or "none")
+        return 0 if ok and not dirty() else 1
     for split in ("train", "val") if a.split == "both" else (a.split,):
         out = OUT / split / "results.json"
         r = json.loads(out.read_text()) if out.exists() else {}
