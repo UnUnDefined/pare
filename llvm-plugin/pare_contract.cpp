@@ -41,7 +41,6 @@
 //                   fast-math flags LLVM has for the operation. Which NaN an operation gives is not specified.
 //   straight_block  code without loops from one entry, in a function that has loops. What it reads from the rest of
 //                   the function are its `args`, what the rest reads from it the `values` of its exits.
-
 //
 // This file holds the passes. The rest is in src/, one module per subject, with everything they share in
 // src/contract_internal.h.
