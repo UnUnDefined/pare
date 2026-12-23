@@ -152,7 +152,7 @@ def operators():
     out += [(lambda a, w=w: ("fpext", w, *a), [n], w, f"fpext.{n}.{w}") for n, w in ((16, 32), (16, 64), (32, 64))]
     out += [(lambda a, w=w: ("fptrunc", w, *a), [n], w, f"fptrunc.{n}.{w}") for n, w in ((32, 16), (64, 16), (64, 32))]
     for op, shape in schema.OPS.items():
-        if op in NOT_JUDGED:
+        if op in NOT_JUDGED or op == "freeze":  # a freeze of what may be poison has no value of its own, so formulas cannot use it: see test_gate
             continue
         for w in (8, 32):
             got = {"WW": [w, w], "W": [w], "WWW": [w] * 3, "1WW": [1, w, w], "==": [w, w]}.get(shape)
@@ -883,6 +883,10 @@ class Code(unittest.TestCase):
         self.assertFalse(F.verify_extra_claim(r, F.FloatLaw(claim.states, (*claim.outputs, claim.outputs[0]))).proved)
         self.assertFalse(F.verify_extra_claim(r, F.FloatLaw((*claim.states, (0, (("const", 64, 0),))), claim.outputs)).proved)
         self.assertFalse(F.verify_extra_claim(r, F.FloatLaw()).proved)
+        n = next(i for i, x in enumerate(r.contract["body"]["nodes"]) if x["op"] == "fmul")
+        a, b = (("node", x) for x in r.contract["body"]["nodes"][n]["a"])
+        self.assertTrue(F.verify_extra_claim(r, F.FloatIdentity(n, ("fmul", 64, a, b))).proved)
+        self.assertFalse(F.verify_extra_claim(r, F.FloatIdentity(n, ("freeze", 64, ("fmul", 64, a, b)))).proved)
         with changed(r.contract) as c:  # valid JSON that says something false about its own steps
             p = next(p for p in c["body"]["phis"] if p["affine"])
             p["affine"]["step"], p["affine"]["start"] = p["affine"]["start"], p["affine"]["step"]
