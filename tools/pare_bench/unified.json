@@ -1,0 +1,2776 @@
+{
+ "commit": "9f5e6760619319fa2f0f070eca2a9772571d0c08",
+ "proofs": {
+  "regions": 1167,
+  "proved_now": 1167,
+  "wall": 236.5,
+  "cpu": 922.3,
+  "cpu_all": 922.3,
+  "over_budget": 4,
+  "scanned": 1167,
+  "scan_wall": 1.3,
+  "workers": 4,
+  "budget": 20,
+  "min_share": 0.1,
+  "checker": "ed56aa093ad24f51ca4d9b757b5d94c229454f2ba726bf59eea6fb74ffa14c80"
+ },
+ "seconds": {
+  "build": 34.0,
+  "callgrind": 4.2,
+  "attribute": 5.3,
+  "prove": 237.7
+ },
+ "splits": {
+  "train": {
+   "mean": {
+    "whole": 71.95074509512784,
+    "pieces": 5.225060626108915,
+    "fast": 14.257669727429143,
+    "around": 1.94393885388696,
+    "declined": 3.1187611771542656,
+    "none": 3.503824520292871,
+    "known": 34.50981258579802,
+    "cases": 7.509759584964518,
+    "composed": 8.814849334606244,
+    "explained": 50.83442150536877,
+    "shape": 3.6057423536608355,
+    "other": 8.530424627101194,
+    "float": 0.023783175372553148,
+    "pieces+": 3.8149088488866223,
+    "fast+": 10.51878672786889,
+    "scalar": 62.93496135455844,
+    "scalar whole": 44.37915724275073,
+    "scalar known": 23.04819991237205,
+    "scalar explained": 30.735098706170564,
+    "simd": 4.929531966016397
+   },
+   "workloads": {
+    "adler2": {
+     "ms": 0.181,
+     "instructions": 4675217,
+     "outside_libc": 4675217,
+     "whole": 99.90210080088261,
+     "pieces": 0.0,
+     "fast": 0.0,
+     "around": 0.08983540229255668,
+     "declined": 0.007700177339362002,
+     "none": 0.0003636194854698723,
+     "known": 99.82766575326878,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 99.82766575326878,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.0,
+     "fast+": 0.0,
+     "scalar": 0.015763974164193877,
+     "scalar whole": 0.007700177339362002,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 28.531723768116002,
+     "why": {
+      "incomplete_callee+inline_asm": 0.006844602079432891,
+      "external_call": 0.0008555752599291113,
+      "between loops": 0.0003636194854698723
+     }
+    },
+    "siphasher": {
+     "ms": 0.285,
+     "instructions": 5099626,
+     "outside_libc": 5099626,
+     "whole": 82.24916886061841,
+     "pieces": 0.0,
+     "fast": 0.0,
+     "around": 14.7265701445557,
+     "declined": 3.0238099813594173,
+     "none": 0.0004510134664777378,
+     "known": 82.24916886061841,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 82.24916886061841,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.0,
+     "fast+": 0.0,
+     "scalar": 100.0,
+     "scalar whole": 82.24916886061841,
+     "scalar known": 82.24916886061841,
+     "scalar explained": 82.24916886061841,
+     "simd": 0.0,
+     "why": {
+      "inline_asm": 3.0238099813594173,
+      "between loops": 0.0004510134664777378
+     }
+    },
+    "uuid": {
+     "ms": 0.195,
+     "instructions": 1808036,
+     "outside_libc": 1808036,
+     "whole": 66.81282894809617,
+     "pieces": 0.4435752385461351,
+     "fast": 7.521974119984336,
+     "around": 8.4069122517472,
+     "declined": 16.8138245034944,
+     "none": 0.0008849381317628631,
+     "known": 45.57431378578745,
+     "cases": 0.0,
+     "composed": 21.238515162308715,
+     "explained": 66.81282894809617,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.4435752385461351,
+     "fast+": 7.521974119984336,
+     "scalar": 46.018773962465346,
+     "scalar whole": 21.238515162308715,
+     "scalar known": 0.0,
+     "scalar explained": 21.238515162308715,
+     "simd": 46.90177629206498,
+     "why": {
+      "incomplete_callee+inline_asm": 11.504195712917221,
+      "external_call": 5.309628790577179,
+      "between loops": 0.0008849381317628631
+     }
+    },
+    "http": {
+     "ms": 0.335,
+     "instructions": 8030686,
+     "outside_libc": 6224541,
+     "whole": 53.35967744448948,
+     "pieces": 17.48599615618244,
+     "fast": 6.233568065500734,
+     "around": 0.0,
+     "declined": 14.180820722363304,
+     "none": 8.739937611464041,
+     "known": 51.30861857926552,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 51.30861857926552,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 9.425321481535747,
+     "fast+": 6.233568065500734,
+     "scalar": 71.45699578491008,
+     "scalar whole": 36.79620714202059,
+     "scalar known": 34.745148276796634,
+     "scalar explained": 34.745148276796634,
+     "simd": 3.143460698547893,
+     "why": {
+      "atomic_mem+external_call": 5.1412626248264734,
+      "external_call+incomplete_callee": 5.140941315994223,
+      "between loops": 5.098367895721147,
+      "precompiled std": 3.6415697157428957,
+      "incomplete_callee+inline_asm": 2.1206382928476173,
+      "external_call+indirect_call": 1.220973562548628,
+      "atomic_mem+incomplete_callee": 0.5570049261463617
+     }
+    },
+    "semver": {
+     "ms": 0.209,
+     "instructions": 5838026,
+     "outside_libc": 5184026,
+     "whole": 58.911741569197375,
+     "pieces": 5.247195905267451,
+     "fast": 17.823984679089186,
+     "around": 6.520029027632192,
+     "declined": 6.3271287605424815,
+     "none": 5.1699200582713125,
+     "known": 32.60014513816096,
+     "cases": 25.925795896857,
+     "composed": 0.3858005341794196,
+     "explained": 58.911741569197375,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 5.247195905267451,
+     "fast+": 17.823984679089186,
+     "scalar": 98.99691861113351,
+     "scalar whole": 58.911741569197375,
+     "scalar known": 32.60014513816096,
+     "scalar explained": 58.911741569197375,
+     "simd": 0.6944409615229553,
+     "why": {
+      "external_call": 4.475286196481267,
+      "between loops": 4.166838669404822,
+      "incomplete_callee+inline_asm": 1.6975223503894463,
+      "precompiled std": 1.0030813888664911,
+      "incomplete_callee": 0.15432021367176785
+     }
+    },
+    "roxmltree": {
+     "ms": 11.896,
+     "instructions": 237075343,
+     "outside_libc": 213273834,
+     "whole": 11.15194187393846,
+     "pieces": 9.344582795843582,
+     "fast": 71.78148914413946,
+     "around": 3.4019513148528104,
+     "declined": 0.2258636190691822,
+     "none": 4.094171252156512,
+     "known": 3.646705671357697,
+     "cases": 0.753662073707551,
+     "composed": 0.0,
+     "explained": 4.400367745065248,
+     "shape": 6.242231290313842,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 5.968765957477935,
+     "fast+": 71.75303839663707,
+     "scalar": 85.10166746474863,
+     "scalar whole": 3.5591764154246883,
+     "scalar known": 2.3698800294460876,
+     "scalar explained": 3.1235421031536386,
+     "simd": 1.1176982920464589,
+     "why": {
+      "precompiled std": 2.593960963818937,
+      "between loops": 1.5002102883375745,
+      "atomic_mem+external_call": 0.14649054417055213,
+      "atomic_mem+incomplete_callee+indirect_call": 0.05907897731139395,
+      "external_call+incomplete_callee+recursive_call": 0.0197183119988362,
+      "incomplete_callee": 0.0005401506497041733,
+      "external_call+incomplete_callee+inline_asm": 3.375941560651083e-05,
+      "atomic_mem": 1.8755230892506016e-06
+     }
+    },
+    "pulldown_cmark": {
+     "ms": 1.077,
+     "instructions": 13837225,
+     "outside_libc": 12907282,
+     "whole": 30.951473749469486,
+     "pieces": 35.54428422653197,
+     "fast": 11.790367638980848,
+     "around": 3.3491791687823973,
+     "declined": 7.804214706086069,
+     "none": 10.560480510149231,
+     "known": 23.439605642768168,
+     "cases": 1.3827078388773097,
+     "composed": 0.0,
+     "explained": 24.822313481645477,
+     "shape": 0.0,
+     "other": 1.301218955315302,
+     "float": 0.0,
+     "pieces+": 16.502358900967685,
+     "fast+": 2.3463963985601306,
+     "scalar": 78.9988163270935,
+     "scalar whole": 29.168480242393404,
+     "scalar known": 22.870949902543387,
+     "scalar explained": 23.610671867245173,
+     "simd": 2.5116132118287955,
+     "why": {
+      "between loops": 6.8437258905476765,
+      "external_call+incomplete_callee": 6.746284771650608,
+      "precompiled std": 3.7167546196015553,
+      "atomic_mem+incomplete_callee+indirect_call": 0.5400207417797178,
+      "atomic_mem+external_call+incomplete_callee+indirect_call": 0.27314813451817355,
+      "incomplete_callee": 0.21099717198400098,
+      "indirect_call": 0.024730225929827827,
+      "external_call+incomplete_callee+unsupported_call": 0.0048344802569588235,
+      "external_call+incomplete_callee+inline_asm": 0.003021550160599265,
+      "atomic_mem+indirect_call": 0.0011156492900674208,
+      "atomic_mem": 6.198051611485672e-05
+     }
+    },
+    "qoi_decode": {
+     "ms": 9.508,
+     "instructions": 96076631,
+     "outside_libc": 95944343,
+     "whole": 99.9995966411485,
+     "pieces": 0.00020636964495134434,
+     "fast": 0.0,
+     "around": 0.0,
+     "declined": 0.00011986115742123535,
+     "none": 7.71280491232297e-05,
+     "known": 0.374273238808879,
+     "cases": 0.0,
+     "composed": 99.62532340233963,
+     "explained": 99.9995966411485,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 7.92125909914251e-05,
+     "fast+": 0.0,
+     "scalar": 0.00011986115742123535,
+     "scalar whole": 0.0,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 0.0,
+     "why": {
+      "external_call+incomplete_callee+inline_asm": 0.00011986115742123535,
+      "precompiled std": 4.794446296849414e-05,
+      "between loops": 2.9183586154735563e-05
+     }
+    },
+    "qoi_encode": {
+     "ms": 11.005,
+     "instructions": 127957686,
+     "outside_libc": 127825400,
+     "whole": 99.99981224388893,
+     "pieces": 7.51024444281027e-05,
+     "fast": 0.0,
+     "around": 0.0,
+     "declined": 3.2857319437294935e-05,
+     "none": 7.979634720485912e-05,
+     "known": 0.0,
+     "cases": 99.99981224388893,
+     "composed": 0.0,
+     "explained": 99.99981224388893,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 3.598658795513255e-05,
+     "fast+": 0.0,
+     "scalar": 0.0,
+     "scalar whole": 0.0,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 3.9115856472970164e-06,
+     "why": {
+      "between loops": 4.380975924972658e-05,
+      "precompiled std": 3.598658795513255e-05,
+      "external_call+inline_asm": 3.2857319437294935e-05
+     }
+    },
+    "yazi_compress": {
+     "ms": 0.756,
+     "instructions": 9424891,
+     "outside_libc": 9073717,
+     "whole": 79.73894270672096,
+     "pieces": 0.03808802941506772,
+     "fast": 16.38037642126154,
+     "around": 3.5567342468362195,
+     "declined": 0.01804111809967183,
+     "none": 0.2678174776665395,
+     "known": 77.38413045061908,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 77.38413045061908,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.0005069587248533319,
+     "fast+": 0.0,
+     "scalar": 99.98993797139585,
+     "scalar whole": 79.73819328947553,
+     "scalar known": 77.38413045061908,
+     "scalar explained": 77.38413045061908,
+     "simd": 0.00276623130300405,
+     "why": {
+      "between loops": 0.26164580623354244,
+      "incomplete_child_loop": 0.012552738861042283,
+      "precompiled std": 0.006171671432997084,
+      "incomplete_callee": 0.002082939108636516,
+      "external_call": 0.0018515014298991252,
+      "external_call+incomplete_callee": 0.001289438495822605,
+      "external_call+inline_asm": 0.00026450020427130357
+     }
+    },
+    "yazi_decompress": {
+     "ms": 0.314,
+     "instructions": 6135841,
+     "outside_libc": 4499468,
+     "whole": 99.72610095237926,
+     "pieces": 0.05049485850327194,
+     "fast": 0.04622768736215037,
+     "around": 0.10952405928878703,
+     "declined": 0.04347180600017602,
+     "none": 0.024180636466355578,
+     "known": 37.11336540230978,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 37.11336540230978,
+     "shape": 0.5613108038550335,
+     "other": 60.780163343755305,
+     "float": 0.0,
+     "pieces+": 0.0,
+     "fast+": 0.0,
+     "scalar": 2.275380111604305,
+     "scalar whole": 2.168434134879946,
+     "scalar known": 1.3141109126678976,
+     "scalar explained": 1.3141109126678976,
+     "simd": 3.390445270418636,
+     "why": {
+      "external_call+incomplete_callee": 0.023291642478621918,
+      "incomplete_callee": 0.016535288171846095,
+      "between loops": 0.013690507411098379,
+      "precompiled std": 0.010490129055257199,
+      "external_call+inline_asm": 0.00364487534970801
+     }
+    },
+    "image_gif": {
+     "ms": 106.832,
+     "instructions": 1703798221,
+     "outside_libc": 1630245891,
+     "whole": 97.53784400122743,
+     "pieces": 0.43014731941440604,
+     "fast": 0.6323113621637093,
+     "around": 0.9193829030788828,
+     "declined": 0.2861861530065344,
+     "none": 0.19412826110904763,
+     "known": 25.979635117510014,
+     "cases": 0.0,
+     "composed": 46.751598038531725,
+     "explained": 72.73123315604174,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.19929582512286179,
+     "fast+": 0.17314112034158166,
+     "scalar": 99.69566842478243,
+     "scalar whole": 97.53784400122743,
+     "scalar known": 25.979635117510014,
+     "scalar explained": 72.73123315604174,
+     "simd": 0.010727706842599244,
+     "why": {
+      "between loops": 0.19410777340214133,
+      "external_call+incomplete_callee": 0.13113849952344397,
+      "external_call": 0.11306711522329486,
+      "indirect_call": 0.041973054726135176,
+      "precompiled std": 2.0487706906295157e-05,
+      "external_call+incomplete_callee+indirect_call": 4.907235187136565e-06,
+      "incomplete_callee": 1.7175323154977975e-06,
+      "external_call+incomplete_callee+inline_asm": 8.587661577488988e-07
+     }
+    },
+    "lz4_compress": {
+     "ms": 0.182,
+     "instructions": 1560486,
+     "outside_libc": 1385151,
+     "whole": 99.9671515957466,
+     "pieces": 0.0,
+     "fast": 0.0,
+     "around": 0.006425292260554986,
+     "declined": 0.01646029927423075,
+     "none": 0.009962812718613349,
+     "known": 52.72450440421297,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 52.72450440421297,
+     "shape": 18.36283553201059,
+     "other": 28.87107614982049,
+     "float": 0.0,
+     "pieces+": 0.0,
+     "fast+": 0.0,
+     "scalar": 99.99003718728139,
+     "scalar whole": 99.9671515957466,
+     "scalar known": 52.72450440421297,
+     "scalar explained": 52.72450440421297,
+     "simd": 0.58578451013644,
+     "why": {
+      "external_call": 0.013355944586546882,
+      "precompiled std": 0.009962812718613349,
+      "external_call+incomplete_callee+inline_asm": 0.00310435468768387
+     }
+    },
+    "lz4_decompress": {
+     "ms": 0.088,
+     "instructions": 2731520,
+     "outside_libc": 2208096,
+     "whole": 2.4314160253902006,
+     "pieces": 8.11608734402852,
+     "fast": 88.50738373693898,
+     "around": 0.013405214266046404,
+     "declined": 0.5313174789501905,
+     "none": 0.40039020042606843,
+     "known": 2.3738098343550282,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 2.3738098343550282,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 8.111241540222888,
+     "fast+": 88.50738373693898,
+     "scalar": 99.94891526455372,
+     "scalar whole": 2.3926495949451474,
+     "scalar known": 2.3738098343550282,
+     "scalar explained": 2.3738098343550282,
+     "simd": 8.293117690535194,
+     "why": {
+      "external_call": 0.520267234757909,
+      "between loops": 0.3920572293958234,
+      "external_call+inline_asm": 0.011050244192281495,
+      "precompiled std": 0.008332971030245061
+     }
+    },
+    "csv_core": {
+     "ms": 0.312,
+     "instructions": 6235216,
+     "outside_libc": 6234984,
+     "whole": 76.95039794809418,
+     "pieces": 14.716685720444511,
+     "fast": 0.0,
+     "around": 0.001331198283748603,
+     "declined": 5.5539837792687194,
+     "none": 2.7776013539088473,
+     "known": 72.85171862509992,
+     "cases": 0.9028250914517182,
+     "composed": 0.0,
+     "explained": 73.75454371655164,
+     "shape": 3.195308921402204,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 14.716685720444511,
+     "fast+": 0.0,
+     "scalar": 99.99945468985968,
+     "scalar whole": 76.94985263795384,
+     "scalar known": 72.85171862509992,
+     "scalar explained": 73.75454371655164,
+     "simd": 0.0004971945397133337,
+     "why": {
+      "external_call": 5.5539837792687194,
+      "between loops": 2.7776013539088473
+     }
+    },
+    "xml_rs": {
+     "ms": 6.376,
+     "instructions": 125959239,
+     "outside_libc": 123943536,
+     "whole": 8.674589532446452,
+     "pieces": 15.936194526514074,
+     "fast": 24.714264243679477,
+     "around": 0.15204342725868333,
+     "declined": 17.096108989499864,
+     "none": 33.42679928060145,
+     "known": 0.0,
+     "cases": 8.450281747649994,
+     "composed": 0.0,
+     "explained": 8.450281747649994,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 15.145135120237331,
+     "fast+": 7.938037204295995,
+     "scalar": 31.09449773968043,
+     "scalar whole": 7.579265771471938,
+     "scalar known": 0.0,
+     "scalar explained": 7.524772409268685,
+     "simd": 1.8943981072155307,
+     "why": {
+      "between loops": 33.175007206507324,
+      "external_call": 17.09429041946972,
+      "precompiled std": 0.25179207409412624,
+      "incomplete_callee": 0.0014353310042727844,
+      "external_call+incomplete_callee": 0.0003832390258738463
+     }
+    },
+    "json_rust": {
+     "ms": 0.145,
+     "instructions": 3053347,
+     "outside_libc": 2512773,
+     "whole": 60.44437758603742,
+     "pieces": 15.194727100299152,
+     "fast": 6.851554040098329,
+     "around": 0.0,
+     "declined": 4.404695529600167,
+     "none": 13.104645743964934,
+     "known": 55.493273765676406,
+     "cases": 0.6601471760481349,
+     "composed": 0.0,
+     "explained": 56.15342094172454,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 14.978193414208128,
+     "fast+": 6.6808263221548465,
+     "scalar": 82.3091859073621,
+     "scalar whole": 55.09490909047494,
+     "scalar known": 55.07214539474915,
+     "scalar explained": 55.07214539474915,
+     "simd": 1.3999672871365618,
+     "why": {
+      "precompiled std": 6.5707487305856915,
+      "between loops": 6.533897013379243,
+      "external_call+incomplete_callee": 2.173853348471987,
+      "external_call+incomplete_callee+recursive_call": 1.0471300033866966,
+      "external_call+recursive_call": 0.6032379367336405,
+      "incomplete_callee": 0.2959280444353708,
+      "external_call": 0.28454619657247193
+     }
+    },
+    "hex": {
+     "ms": 0.222,
+     "instructions": 5898564,
+     "outside_libc": 5898564,
+     "whole": 99.99593121308847,
+     "pieces": 0.0014918885342262965,
+     "fast": 0.0,
+     "around": 0.001763140994994714,
+     "declined": 0.0,
+     "none": 0.0008137573823052526,
+     "known": 99.99593121308847,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 99.99593121308847,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.0,
+     "fast+": 0.0,
+     "scalar": 66.66531040436283,
+     "scalar whole": 66.66300475844629,
+     "scalar known": 66.66300475844629,
+     "scalar explained": 66.66300475844629,
+     "simd": 9.443925674113224,
+     "why": {
+      "between loops": 0.0008137573823052526
+     }
+    },
+    "base32": {
+     "ms": 0.616,
+     "instructions": 15966949,
+     "outside_libc": 13030689,
+     "whole": 98.1825903449925,
+     "pieces": 0.0,
+     "fast": 0.0,
+     "around": 0.40670144149706894,
+     "declined": 0.0012048480322107296,
+     "none": 1.4095033654782183,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 37.4207687713213,
+     "explained": 37.4207687713213,
+     "shape": 60.76114624483786,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.0,
+     "fast+": 0.0,
+     "scalar": 37.8265569840551,
+     "scalar whole": 37.4207687713213,
+     "scalar known": 0.0,
+     "scalar explained": 37.4207687713213,
+     "simd": 0.0,
+     "why": {
+      "precompiled std": 1.4095033654782183,
+      "external_call+inline_asm": 0.0012048480322107296
+     }
+    },
+    "sha1": {
+     "ms": 0.205,
+     "instructions": 5319557,
+     "outside_libc": 5318181,
+     "whole": 99.93270255374911,
+     "pieces": 0.0021623934950690846,
+     "fast": 0.0,
+     "around": 0.021924789697830894,
+     "declined": 0.042852998045760385,
+     "none": 0.0003572650122288053,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 0.0,
+     "shape": 0.8627009874240835,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.0,
+     "fast+": 0.0,
+     "scalar": 100.0,
+     "scalar whole": 99.93270255374911,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 0.017938464298225276,
+     "why": {
+      "external_call": 0.042852998045760385,
+      "between loops": 0.0003572650122288053
+     }
+    },
+    "murmur3": {
+     "ms": 0.13,
+     "instructions": 2091002,
+     "outside_libc": 2091002,
+     "whole": 92.71588453765229,
+     "pieces": 0.0,
+     "fast": 0.0,
+     "around": 6.914101469056462,
+     "declined": 0.3688662182054345,
+     "none": 0.0011477750858200997,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 0.0,
+     "shape": 0.0,
+     "other": 92.71588453765229,
+     "float": 0.0,
+     "pieces+": 0.0,
+     "fast+": 0.0,
+     "scalar": 100.0,
+     "scalar whole": 92.71588453765229,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 0.2826874388451087,
+     "why": {
+      "external_call": 0.3688662182054345,
+      "between loops": 0.0011477750858200997
+     }
+    },
+    "num_bigint": {
+     "ms": 3.405,
+     "instructions": 62100540,
+     "outside_libc": 61448481,
+     "whole": 99.15719478891594,
+     "pieces": 0.2823357016750341,
+     "fast": 0.3886589157509036,
+     "around": 0.0,
+     "declined": 0.02992913689762323,
+     "none": 0.14188145676050154,
+     "known": 47.00664610407538,
+     "cases": 47.03736940218262,
+     "composed": 0.8602523470026867,
+     "explained": 94.90426785326069,
+     "shape": 0.15802506167727726,
+     "other": 0.0,
+     "float": 0.5945793843138287,
+     "pieces+": 0.018226650712488728,
+     "fast+": 0.239315923854977,
+     "scalar": 99.76926036625706,
+     "scalar whole": 99.11749812009185,
+     "scalar known": 47.00664610407538,
+     "scalar explained": 94.90426785326069,
+     "simd": 0.02387040291524863,
+     "why": {
+      "between loops": 0.11733894610022988,
+      "precompiled std": 0.02454251066027165,
+      "inline_asm": 0.015468242412696906,
+      "external_call+incomplete_callee+recursive_call": 0.007866752637872367,
+      "incomplete_callee": 0.004180738007177102,
+      "external_call+incomplete_callee": 0.0020797910366571956,
+      "external_call+recursive_call": 0.0002717723811594301,
+      "recursive_call": 6.184042206022961e-05
+     }
+    },
+    "postcard": {
+     "ms": 0.468,
+     "instructions": 5486742,
+     "outside_libc": 4133307,
+     "whole": 42.95325752478584,
+     "pieces": 7.531039915496236,
+     "fast": 41.24639181168977,
+     "around": 0.0,
+     "declined": 1.1177732503295787,
+     "none": 7.151537497698574,
+     "known": 25.59572758568381,
+     "cases": 0.0,
+     "composed": 10.406679203843314,
+     "explained": 36.00240678952713,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 4.425512065762354,
+     "fast+": 41.24639181168977,
+     "scalar": 4.313495223074405,
+     "scalar whole": 4.313495223074405,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 0.29395348567140067,
+     "why": {
+      "precompiled std": 7.15069071811022,
+      "external_call+incomplete_callee": 1.1100070718192478,
+      "external_call+inline_asm": 0.007766178510330832,
+      "between loops": 0.0008467795883538291
+     }
+    },
+    "hound": {
+     "ms": 0.757,
+     "instructions": 13299952,
+     "outside_libc": 11044304,
+     "whole": 49.98664469938531,
+     "pieces": 0.0034678509392715015,
+     "fast": 49.99619713474022,
+     "around": 3.6217764378814634e-05,
+     "declined": 0.008158051426327997,
+     "none": 0.005496045744485121,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 0.0,
+     "shape": 0.0,
+     "other": 29.33657023566175,
+     "float": 0.0,
+     "pieces+": 0.000507048701303405,
+     "fast+": 0.0,
+     "scalar": 0.020037478142579196,
+     "scalar whole": 0.0009507163149438842,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 0.0002535243506517025,
+     "why": {
+      "incomplete_callee": 0.007533294990793444,
+      "precompiled std": 0.005233466952738715,
+      "external_call+incomplete_callee+inline_asm": 0.0006247564355345525,
+      "between loops": 0.0002625787917464061
+     }
+    },
+    "claxon": {
+     "ms": 0.423,
+     "instructions": 7239618,
+     "outside_libc": 7089490,
+     "whole": 87.03525923585477,
+     "pieces": 0.2576772095030813,
+     "fast": 12.526994184348945,
+     "around": 0.0006206370274871677,
+     "declined": 0.06646458348908031,
+     "none": 0.1129841497766412,
+     "known": 27.20607547228362,
+     "cases": 2.631388153449684,
+     "composed": 3.682295905629319,
+     "explained": 33.519759531362624,
+     "shape": 0.0,
+     "other": 0.2557024553247131,
+     "float": 0.0,
+     "pieces+": 0.19008419505493343,
+     "fast+": 12.505610417674614,
+     "scalar": 68.88724012587647,
+     "scalar whole": 55.9553367026401,
+     "scalar known": 0.0,
+     "scalar explained": 2.631388153449684,
+     "simd": 14.697249026375664,
+     "why": {
+      "between loops": 0.11038875857078577,
+      "incomplete_callee": 0.06465909395457219,
+      "precompiled std": 0.002595391205855428,
+      "external_call+incomplete_callee+inline_asm": 0.001805489534508124
+     }
+    }
+   },
+   "left": {
+    "adler2": [],
+    "siphasher": [
+     [
+      2.98,
+      "workloads::work_siphasher loop L0 at range.rs:1100, 19 instructions: inline_asm "
+     ]
+    ],
+    "uuid": [
+     [
+      11.5,
+      "workloads::work_uuid loop L0 at range.rs:1100, 30 instructions: incomplete_callee workloads::call_uuid_parse: external_call; inline_asm "
+     ],
+     [
+      5.31,
+      "workloads::call_uuid_parse acyclic fn at main.rs:52, 17 instructions: external_call <uuid::Uuid>::parse_str"
+     ]
+    ],
+    "http": [
+     [
+      5.33,
+      "<http::uri::Uri>::from_shared straight S0 at bytes.rs:304, 185 instructions: piece, shape"
+     ],
+     [
+      5.14,
+      "<bytes::bytes::Bytes>::copy_from_slice acyclic fn at bytes.rs:347, 26 instructions: external_call __rustc::__rust_alloc; external_call __rustc::__rust_no_alloc_shim_is_unstable_v2; incomplete_callee <bytes::bytes::Bytes as core::convert::From<alloc::vec::Vec<u8>>>::fro"
+     ],
+     [
+      2.91,
+      "bytes::bytes::promotable_even_drop acyclic fn at bytes.rs:1267, 37 instructions: atomic_mem atomicrmw; atomic_mem load; external_call __rustc::__rust_dealloc"
+     ],
+     [
+      2.38,
+      "workloads::call_http_one: between loops"
+     ],
+     [
+      2.12,
+      "workloads::work_http loop L0 at range.rs:1100, 44 instructions: incomplete_callee workloads::call_http_one: external_call, indirect_call, incomplete_cal; inline_asm "
+     ],
+     [
+      1.99,
+      "workloads::call_http_one straight S2 at result.rs:1231, 136 instructions: piece, nothing"
+     ],
+     [
+      1.94,
+      "<http::header::name::StandardHeader>::from_bytes acyclic fn at name.rs:97, 3998 instructions: not proved"
+     ],
+     [
+      1.84,
+      "bytes::bytes::shallow_clone_vec acyclic fn at bytes.rs:1478, 47 instructions: atomic_mem atomicrmw; atomic_mem cmpxchg; external_call __rustc::__rust_alloc; external_call __rustc::__rust_dealloc; external_call __rustc::__rust_no_alloc_shim_is_unstable_v2"
+     ],
+     [
+      1.83,
+      "_RNvCsiwXPDrQxTLA_7___rustc11___rdl_alloc: precompiled std"
+     ],
+     [
+      1.29,
+      "<http::header::name::HeaderName>::from_bytes: between loops"
+     ],
+     [
+      1.22,
+      "core::ptr::drop_glue::<http::uri::Uri> acyclic fn at mod.rs:847, 91 instructions: external_call __rustc::__rust_dealloc; indirect_call <indirect>"
+     ]
+    ],
+    "semver": [
+     [
+      4.48,
+      "workloads::call_semver acyclic fn at main.rs:119, 39 instructions: external_call <semver::Version>::parse; external_call <semver::identifier::Identifier as core::ops::drop::Drop>::drop"
+     ],
+     [
+      2.16,
+      "semver::parse::build_identifier: between loops"
+     ],
+     [
+      2.01,
+      "semver::parse::prerelease_identifier: between loops"
+     ],
+     [
+      1.7,
+      "workloads::work_semver loop L0 at range.rs:1100, 19 instructions: incomplete_callee workloads::call_semver: external_call; inline_asm "
+     ]
+    ],
+    "roxmltree": [
+     [
+      5.44,
+      "<roxmltree::tokenizer::Stream>::skip_name loop L0 at validations.rs:38, 119 instructions: shape"
+     ],
+     [
+      2.0,
+      "<roxmltree::tokenizer::Stream>::consume_reference straight S1 at tokenizer.rs:874, 77 instructions: piece, other"
+     ],
+     [
+      1.33,
+      "_RNvNtNtCshsQAVp5ESaY_4core3str8converts9from_utf8: precompiled std"
+     ]
+    ],
+    "pulldown_cmark": [
+     [
+      8.19,
+      "<pulldown_cmark::firstpass::FirstPass>::parse_line straight S1 at firstpass.rs:2891, 434 instructions: piece, nothing"
+     ],
+     [
+      4.05,
+      "<pulldown_cmark::html::HtmlWriter<pulldown_cmark::parse::Parser, pulldown_cmark_escape::Fm loop L0 at html.rs:102, 3721 instructions: external_call <pulldown_cmark::parse::ParserInner>::next_event_range; external_call <pulldown_cmark::strings::CowStr as core::convert::AsRef<str>>::as_ref; external_call <pulldown_cmark::strings::CowStr as core::ops::deref::Deref>::deref; e"
+     ],
+     [
+      3.79,
+      "<pulldown_cmark::tree::Tree<pulldown_cmark::parse::Item>>::append acyclic fn at tree.rs:87, 52 instructions: fast path only, nothing"
+     ],
+     [
+      3.49,
+      "_RNvNtNtCshsQAVp5ESaY_4core5slice6memchr14memchr_aligned: precompiled std"
+     ],
+     [
+      2.87,
+      "<pulldown_cmark::parse::ParserInner>::make_code_span loop L0 at parse.rs:1474, 209 instructions: fast path only, other"
+     ],
+     [
+      2.56,
+      "<pulldown_cmark::firstpass::FirstPass>::parse_line loop L0 at firstpass.rs:2890, 1021 instructions: external_call <alloc::raw_vec::RawVec<u8>>::grow_one; external_call __rustc::__rust_alloc; external_call __rustc::__rust_dealloc; external_call __rustc::__rust_no_alloc_shim_is_unstable_v2; external_call __rustc::__rust_realloc; incomplete_"
+     ],
+     [
+      2.35,
+      "<pulldown_cmark::parse::ParserInner>::next_event_range straight S14 at parse.rs:2512, 713 instructions: piece, other"
+     ],
+     [
+      2.06,
+      "pulldown_cmark::parse::scan_containers loop L0 at macros.rs:180, 251 instructions: nothing"
+     ],
+     [
+      1.85,
+      "<pulldown_cmark::parse::ParserInner>::next_event_range: between loops"
+     ],
+     [
+      1.36,
+      "pulldown_cmark_escape::escape_html_scalar::<&mut pulldown_cmark_escape::FmtWriter<&mut all: between loops"
+     ],
+     [
+      1.14,
+      "<pulldown_cmark::firstpass::FirstPass>::parse_fenced_code_block loop L5 at scanners.rs:168, 22 instructions: nothing"
+     ]
+    ],
+    "qoi_decode": [],
+    "qoi_encode": [],
+    "yazi_compress": [
+     [
+      12.21,
+      "<yazi::encode::DeflateContext>::deflate::<yazi::encode::VecSink> loop L0 at encode.rs:325, 563 instructions: fast path only, nothing"
+     ],
+     [
+      4.15,
+      "<yazi::encode::DeflateContext>::emit_block::<yazi::encode::VecSink> loop L11 at encode.rs:1114, 270 instructions: fast path only, nothing"
+     ],
+     [
+      1.81,
+      "<yazi::encode::Dictionary>::find_match loop L0 at encode.rs:1264, 134 instructions: nothing"
+     ]
+    ],
+    "yazi_decompress": [
+     [
+      60.78,
+      "yazi::decode::inflate::<yazi::decode::VecSink> loop L10 at decode.rs:339, 233 instructions: other"
+     ]
+    ],
+    "image_gif": [
+     [
+      24.72,
+      "<weezl::decode::DecodeState<weezl::decode::LsbBuffer, weezl::decode::NoYield> as weezl::de loop L1 at decode.rs:941, 543 instructions: nothing"
+     ]
+    ],
+    "lz4_compress": [
+     [
+      15.6,
+      "lz4_flex::block::compress::compress_internal::<lz4_flex::block::hashtable::HashTable4KU16, loop L4 at uint_macros.rs:1092, 94 instructions: other"
+     ],
+     [
+      14.72,
+      "lz4_flex::block::compress::compress_internal::<lz4_flex::block::hashtable::HashTable4KU16, loop L0 at compress.rs:300, 241 instructions: shape"
+     ],
+     [
+      11.78,
+      "lz4_flex::block::compress::compress_internal::<lz4_flex::block::hashtable::HashTable4K, fa loop L4 at uint_macros.rs:1092, 97 instructions: other"
+     ],
+     [
+      3.64,
+      "lz4_flex::block::compress::compress_internal::<lz4_flex::block::hashtable::HashTable4K, fa loop L0 at compress.rs:300, 247 instructions: shape"
+     ],
+     [
+      1.5,
+      "lz4_flex::block::compress::write_literals_and_match_long acyclic fn at compress.rs:148, 66 instructions: other"
+     ]
+    ],
+    "lz4_decompress": [],
+    "csv_core": [
+     [
+      5.55,
+      "workloads::work_csv_core loop L0 at main.rs:247, 32 instructions: external_call <csv_core::reader::Reader>::read_field"
+     ],
+     [
+      2.78,
+      "<csv_core::reader::Reader>::read_field: between loops"
+     ],
+     [
+      2.47,
+      "<csv_core::reader::ReaderBuilder>::build loop L0 at macros.rs:180, 159 instructions: shape"
+     ]
+    ],
+    "xml_rs": [
+     [
+      32.66,
+      "<xml::reader::parser::PullParser>::dispatch_token: between loops"
+     ],
+     [
+      14.82,
+      "<xml::reader::lexer::Lexer>::dispatch_char acyclic fn at lexer.rs:372, 1008 instructions: fast path only, other"
+     ],
+     [
+      12.92,
+      "workloads::work_xml_rs loop L2 at lexer.rs:311, 28 instructions: external_call <xml::reader::lexer::Lexer>::dispatch_char"
+     ],
+     [
+      3.63,
+      "workloads::work_xml_rs loop L1 at parser.rs:422, 283 instructions: external_call <xml::reader::lexer::Lexer>::end_of_stream; external_call <xml::reader::parser::PullParser>::dispatch_token"
+     ],
+     [
+      1.88,
+      "workloads::work_xml_rs loop L4 at util.rs:119, 66 instructions: fast path only, shape"
+     ]
+    ],
+    "json_rust": [
+     [
+      5.13,
+      "_RNvNtNtCshsQAVp5ESaY_4core5slice6memchr14memchr_aligned: precompiled std"
+     ],
+     [
+      4.27,
+      "<json::object::Object>::insert_index loop L0 at macros.rs:180, 9 instructions: nothing"
+     ],
+     [
+      3.51,
+      "<json::codegen::DumpGenerator as json::codegen::Generator>::write_json: between loops"
+     ],
+     [
+      2.25,
+      "<json::object::Object>::insert_index: between loops"
+     ],
+     [
+      1.63,
+      "<json::parser::Parser>::parse loop L1 at parser.rs:631, 1068 instructions: external_call __rustc::__rust_alloc; external_call __rustc::__rust_no_alloc_shim_is_unstable_v2; incomplete_callee <alloc::raw_vec::RawVec<json::parser::StackBlock>>::grow_one: incomple; incomplete_callee <alloc::vec::Vec<json::parser::Stac"
+     ],
+     [
+      1.05,
+      "<json::codegen::DumpGenerator as json::codegen::Generator>::write_json loop L2 at macros.rs:180, 90 instructions: external_call <alloc::raw_vec::RawVec<u8>>::grow_one; incomplete_callee <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<all; incomplete_callee <json::codegen::DumpGenerator as json::codegen::Generator>::write_stri; recurs"
+     ]
+    ],
+    "hex": [],
+    "base32": [
+     [
+      60.76,
+      "<base32::Encoding>::decode_buf loop L1 at iter.rs:1679, 200 instructions: shape"
+     ],
+     [
+      1.41,
+      "_RNvNtNtCshsQAVp5ESaY_4core3str8converts9from_utf8: precompiled std"
+     ]
+    ],
+    "sha1": [
+     [
+      98.99,
+      "<sha1_smol::Sha1State>::process acyclic fn at lib.rs:427, 1263 instructions: nothing"
+     ]
+    ],
+    "murmur3": [
+     [
+      37.64,
+      "murmur3::murmur3_32::murmur3_32_of_slice loop L0 at murmur3_32.rs:79, 17 instructions: other"
+     ],
+     [
+      33.37,
+      "murmur3::murmur3_x86_128::murmur3_x86_128_of_slice loop L0 at murmur3_x86_128.rs:188, 218 instructions: other"
+     ],
+     [
+      21.71,
+      "murmur3::murmur3_x64_128::murmur3_x64_128_of_slice loop L0 at murmur3_x64_128.rs:147, 176 instructions: other"
+     ]
+    ],
+    "num_bigint": [
+     [
+      1.72,
+      "num_bigint::biguint::multiplication::mac3 loop L26 at zip.rs:300, 17 instructions: nothing"
+     ],
+     [
+      1.43,
+      "num_bigint::biguint::division::div_rem_core loop L2 at zip.rs:300, 20 instructions: nothing"
+     ]
+    ],
+    "postcard": [
+     [
+      5.9,
+      "_RNvNtNtCshsQAVp5ESaY_4core3str8converts9from_utf8: precompiled std"
+     ],
+     [
+      4.31,
+      "postcard_core::de::try_take_varint::<u64, postcard_core::de::flavors::Slice> acyclic fn at de.rs:48, 133 instructions: nothing"
+     ],
+     [
+      2.44,
+      "workloads::work_postcard loop L2 at ser.rs:20, 226 instructions: nothing"
+     ],
+     [
+      1.93,
+      "workloads::work_postcard straight S6 at deserializer.rs:215, 98 instructions: piece, nothing"
+     ],
+     [
+      1.16,
+      "workloads::work_postcard straight S8 at deserializer.rs:216, 23 instructions: piece, nothing"
+     ],
+     [
+      1.11,
+      "workloads::work_postcard loop L10 at flavors.rs:36, 320 instructions: external_call __rustc::__rust_alloc; external_call __rustc::__rust_no_alloc_shim_is_unstable_v2; external_call core::str::converts::from_utf8; incomplete_callee <alloc::raw_vec::RawVec<workloads::Reading>>::grow_one: incomplete_cal"
+     ]
+    ],
+    "hound": [
+     [
+      49.98,
+      "workloads::work_hound loop L1 at macros.rs:180, 267 instructions: fast path only, shape"
+     ],
+     [
+      29.34,
+      "workloads::work_hound loop L16 at lib.rs:278, 160 instructions: other"
+     ],
+     [
+      10.87,
+      "workloads::work_hound loop L18 at read.rs:80, 24 instructions: nothing"
+     ],
+     [
+      9.78,
+      "workloads::work_hound loop L17 at read.rs:80, 24 instructions: nothing"
+     ]
+    ],
+    "claxon": [
+     [
+      53.04,
+      "claxon::subframe::decode_rice2_partition::<&mut claxon::crc::Crc16Reader<&mut &mut claxon: loop L0 at macros.rs:180, 874 instructions: nothing"
+     ]
+    ]
+   }
+  },
+  "val": {
+   "mean": {
+    "whole": 42.2350790289339,
+    "pieces": 13.744816411645818,
+    "fast": 22.086464630197945,
+    "around": 7.338092383667734,
+    "declined": 9.036746138211981,
+    "none": 5.558801407342621,
+    "known": 14.001039659875985,
+    "cases": 4.294586979951789,
+    "composed": 1.3856036568073207,
+    "explained": 19.681230296635096,
+    "shape": 6.346973778234788,
+    "other": 0.849147181819569,
+    "float": 4.193309695953085,
+    "pieces+": 11.704824885957839,
+    "fast+": 9.78765924299366,
+    "scalar": 52.894423993743025,
+    "scalar whole": 21.822907109123392,
+    "scalar known": 7.311124849665111,
+    "scalar explained": 11.192243861749358,
+    "simd": 6.370558300373131
+   },
+   "workloads": {
+    "fst_build": {
+     "ms": 3.269,
+     "instructions": 34132844,
+     "outside_libc": 21780070,
+     "whole": 18.097972136912325,
+     "pieces": 27.068425399918365,
+     "fast": 27.64201859773637,
+     "around": 2.6792016738238216,
+     "declined": 10.988091406501448,
+     "none": 13.52429078510767,
+     "known": 10.28272177270321,
+     "cases": 0.959032730381491,
+     "composed": 1.934631064087489,
+     "explained": 13.17638556717219,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 20.92271053306991,
+     "fast+": 27.64201859773637,
+     "scalar": 96.62139286053718,
+     "scalar whole": 18.097972136912325,
+     "scalar known": 10.28272177270321,
+     "scalar explained": 13.17638556717219,
+     "simd": 2.841303999482095,
+     "why": {
+      "between loops": 10.14568364564485,
+      "incomplete_callee": 7.0411527602987505,
+      "external_call+incomplete_callee": 3.9468468191332717,
+      "precompiled std": 3.378607139462821,
+      "external_call": 9.182706942631497e-05
+     }
+    },
+    "fst_query": {
+     "ms": 1.463,
+     "instructions": 26227226,
+     "outside_libc": 26227226,
+     "whole": 20.634900541902525,
+     "pieces": 33.260574335997255,
+     "fast": 0.0,
+     "around": 36.01383920663207,
+     "declined": 8.372749752490027,
+     "none": 1.7179361629781205,
+     "known": 20.618951466693428,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 20.618951466693428,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 26.765842487497533,
+     "fast+": 0.0,
+     "scalar": 0.0,
+     "scalar whole": 0.0,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 0.6175033531948823,
+     "why": {
+      "external_call": 8.372749752490027,
+      "between loops": 1.7179361629781205
+     }
+    },
+    "toml": {
+     "ms": 1.67,
+     "instructions": 21054831,
+     "outside_libc": 14429498,
+     "whole": 41.29539364432498,
+     "pieces": 20.826414058202165,
+     "fast": 12.048665864883173,
+     "around": 0.0,
+     "declined": 13.401741349560464,
+     "none": 12.427785083029223,
+     "known": 38.85731852902991,
+     "cases": 1.2524898648587774,
+     "composed": 0.7639766816558691,
+     "explained": 40.87378507554455,
+     "shape": 0.13263108668090878,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 16.236198930829055,
+     "fast+": 11.864224243975778,
+     "scalar": 61.555516345752295,
+     "scalar whole": 16.805158433093098,
+     "scalar known": 15.1375051301161,
+     "scalar explained": 16.389994994974877,
+     "simd": 2.555418074835313,
+     "why": {
+      "between loops": 11.659095832717119,
+      "indirect_call": 3.527856617049325,
+      "external_call+incomplete_callee": 2.1369142571695843,
+      "external_call+recursive_call": 2.0009566514372157,
+      "incomplete_callee+indirect_call": 1.8864412330907145,
+      "incomplete_callee": 1.8254689109766673,
+      "external_call+indirect_call": 0.8526422748733186,
+      "precompiled std": 0.7686892503121037,
+      "incomplete_callee+indirect_call+recursive_call": 0.7328875890207684,
+      "external_call+incomplete_callee+recursive_call": 0.3402751779722344,
+      "external_call": 0.09743928721567445,
+      "atomic_mem+incomplete_callee": 0.0006098618261009496,
+      "external_call+incomplete_callee+inline_asm": 0.00024948892885947937
+     }
+    },
+    "url_parse": {
+     "ms": 0.528,
+     "instructions": 11387350,
+     "outside_libc": 10851839,
+     "whole": 41.62909162216653,
+     "pieces": 12.303306379683665,
+     "fast": 19.07384545605588,
+     "around": 1.8257734933221919,
+     "declined": 9.901317186884176,
+     "none": 15.266665861887557,
+     "known": 10.473082027848,
+     "cases": 23.221870505082133,
+     "composed": 0.469966426888567,
+     "explained": 34.1649189598187,
+     "shape": 7.353592326609342,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 10.313459313209494,
+     "fast+": 4.69966426888567,
+     "scalar": 84.4858553467297,
+     "scalar whole": 36.54239617819616,
+     "scalar known": 10.251921356371026,
+     "scalar explained": 29.07822351584833,
+     "simd": 0.7464172662347829,
+     "why": {
+      "between loops": 10.810554782465903,
+      "precompiled std": 4.456111079421654,
+      "incomplete_callee+indirect_call": 3.9017810713926,
+      "external_call+incomplete_callee": 3.2903178898986614,
+      "external_call": 1.879865707554268,
+      "incomplete_callee": 0.8293525180386476
+     }
+    },
+    "percent_encoding": {
+     "ms": 0.94,
+     "instructions": 9609314,
+     "outside_libc": 8080233,
+     "whole": 39.815275128823636,
+     "pieces": 17.009546630647904,
+     "fast": 25.24491558597382,
+     "around": 0.0,
+     "declined": 12.274930685785918,
+     "none": 5.6553319687687225,
+     "known": 5.408136126767632,
+     "cases": 34.407139002056006,
+     "composed": 0.0,
+     "explained": 39.815275128823636,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 17.008766950160968,
+     "fast+": 25.24491558597382,
+     "scalar": 96.2566178475299,
+     "scalar whole": 39.815275128823636,
+     "scalar known": 5.408136126767632,
+     "scalar explained": 39.815275128823636,
+     "simd": 2.475176149004614e-05,
+     "why": {
+      "external_call": 6.160837193679935,
+      "external_call+incomplete_callee": 6.10736101298069,
+      "precompiled std": 3.743382152470108,
+      "between loops": 1.9119498162986142,
+      "incomplete_callee": 0.00673247912529255
+     }
+    },
+    "serde_json_parse": {
+     "ms": 1.125,
+     "instructions": 13726232,
+     "outside_libc": 8064067,
+     "whole": 29.65837213406089,
+     "pieces": 29.37425991128298,
+     "fast": 0.0059523314972457445,
+     "around": 0.0,
+     "declined": 7.337228224914302,
+     "none": 33.62418739824458,
+     "known": 24.56539609603938,
+     "cases": 0.0,
+     "composed": 0.4963004399641025,
+     "explained": 25.061696536003485,
+     "shape": 4.5593371186028095,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 28.503136196661064,
+     "fast+": 0.0,
+     "scalar": 82.6791741685678,
+     "scalar whole": 29.65837213406089,
+     "scalar known": 24.56539609603938,
+     "scalar explained": 25.061696536003485,
+     "simd": 1.4044526167751334,
+     "why": {
+      "precompiled std": 17.320825831432206,
+      "between loops": 16.303361566812377,
+      "external_call+incomplete_callee+recursive_call": 3.588015823777258,
+      "incomplete_callee": 3.1364694762580716,
+      "external_call": 0.29992310331746996,
+      "atomic_mem+incomplete_callee+indirect_call": 0.14134307167834792,
+      "atomic_mem+external_call+incomplete_callee+indirect_call+recursive_call": 0.13446068838465752,
+      "external_call+recursive_call": 0.0366812428517769,
+      "incomplete_callee+inline_asm": 0.00033481864672007313
+     }
+    },
+    "serde_json_write": {
+     "ms": 0.628,
+     "instructions": 10322252,
+     "outside_libc": 9447767,
+     "whole": 39.8519142142265,
+     "pieces": 42.60464933142403,
+     "fast": 1.476073658463423,
+     "around": 0.0,
+     "declined": 3.1667482908924405,
+     "none": 12.900614504993614,
+     "known": 39.8519142142265,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 39.8519142142265,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 38.11300596214957,
+     "fast+": 1.476073658463423,
+     "scalar": 33.63672071929801,
+     "scalar whole": 2.6026467418174053,
+     "scalar known": 2.6026467418174053,
+     "scalar explained": 2.6026467418174053,
+     "simd": 0.0,
+     "why": {
+      "between loops": 12.889352584584273,
+      "incomplete_callee+recursive_call": 3.1505010654898666,
+      "incomplete_callee": 0.014902992421383805,
+      "precompiled std": 0.01126192040934117,
+      "external_call+incomplete_callee+inline_asm": 0.0013442329811901585
+     }
+    },
+    "jpeg_decoder": {
+     "ms": 5.567,
+     "instructions": 118285209,
+     "outside_libc": 108399343,
+     "whole": 84.33402497651669,
+     "pieces": 3.2964424885859316,
+     "fast": 9.401458272676063,
+     "around": 0.7671743914536456,
+     "declined": 1.23428331110826,
+     "none": 0.9666165596594067,
+     "known": 14.307097783793763,
+     "cases": 9.502600952110937,
+     "composed": 0.0,
+     "explained": 23.8096987359047,
+     "shape": 58.88787351783119,
+     "other": 1.5293450625434142,
+     "float": 0.0,
+     "pieces+": 1.384303593057755,
+     "fast+": 9.288776777918294,
+     "scalar": 67.2730682509764,
+     "scalar whole": 61.094295562289524,
+     "scalar known": 14.307097783793763,
+     "scalar explained": 14.307097783793763,
+     "simd": 4.648929468142625,
+     "why": {
+      "between loops": 0.6140194041581968,
+      "incomplete_callee": 0.4588514895334744,
+      "indirect_call": 0.41347114068763313,
+      "precompiled std": 0.35259715550121,
+      "external_call": 0.19433789372690202,
+      "external_call+incomplete_callee+indirect_call": 0.1095966052118969,
+      "incomplete_child_loop": 0.05728817009527447,
+      "atomic_mem+external_call+incomplete_callee+indirect_call": 0.00031550006719136665,
+      "atomic_mem+incomplete_callee": 0.00023247373371995436,
+      "atomic_mem+external_call": 7.749124457331812e-05,
+      "external_call+incomplete_callee+inline_asm": 7.011112604252592e-05,
+      "external_call+incomplete_callee": 4.2435681552055166e-05
+     }
+    },
+    "bzip2_compress": {
+     "ms": 4.36,
+     "instructions": 44268119,
+     "outside_libc": 43277343,
+     "whole": 99.87845834250962,
+     "pieces": 0.0026919397524011583,
+     "fast": 0.0009196498038246017,
+     "around": 0.11722300049704992,
+     "declined": 0.00017099016453020233,
+     "none": 0.0005360772725811749,
+     "known": 43.25808079299138,
+     "cases": 5.455131568497632,
+     "composed": 12.209728309799425,
+     "explained": 60.92294067128844,
+     "shape": 22.94226334551084,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 4.621355798113576e-06,
+     "fast+": 0.0,
+     "scalar": 12.66714317466301,
+     "scalar whole": 12.548764835216431,
+     "scalar known": 1.9048489182896464,
+     "scalar explained": 1.9048489182896464,
+     "simd": 1.5768874720428192,
+     "why": {
+      "between loops": 0.00032349490586795033,
+      "precompiled std": 0.00021258236671322452,
+      "external_call+indirect_call": 0.00012939796234718014,
+      "external_call": 4.159220218302219e-05
+     }
+    },
+    "bzip2_decompress": {
+     "ms": 1.789,
+     "instructions": 17579908,
+     "outside_libc": 17488062,
+     "whole": 38.104090664820376,
+     "pieces": 50.96274246969161,
+     "fast": 0.000920628026135772,
+     "around": 10.891509876851991,
+     "declined": 0.03964418698881557,
+     "none": 0.0010921736210679034,
+     "known": 13.454303855967574,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 13.454303855967574,
+     "shape": 5.155276782527418,
+     "other": 15.532475811213386,
+     "float": 0.0,
+     "pieces+": 41.46782530848758,
+     "fast+": 0.0,
+     "scalar": 30.008808294481113,
+     "scalar whole": 19.11541141608487,
+     "scalar known": 3.071129322391469,
+     "scalar explained": 3.071129322391469,
+     "simd": 0.034509255513847106,
+     "why": {
+      "incomplete_child_loop": 0.03938686859641737,
+      "between loops": 0.0008291370421719685,
+      "precompiled std": 0.00026303657889593484,
+      "external_call+indirect_call": 0.00016010922193665598,
+      "external_call": 9.720917046154113e-05
+     }
+    },
+    "ruzstd": {
+     "ms": 0.633,
+     "instructions": 9695499,
+     "outside_libc": 8909611,
+     "whole": 22.66076487514438,
+     "pieces": 6.816302080977497,
+     "fast": 51.703042927463386,
+     "around": 12.778638708244388,
+     "declined": 0.016094978781901925,
+     "none": 6.025156429388444,
+     "known": 0.5576674447402923,
+     "cases": 0.43756119094312873,
+     "composed": 0.5420775385143077,
+     "explained": 1.5373061741977287,
+     "shape": 3.6172623024731383,
+     "other": 1.7806501316387437,
+     "float": 0.0,
+     "pieces+": 6.4722691035557,
+     "fast+": 16.510406571061296,
+     "scalar": 80.58219376805565,
+     "scalar whole": 20.263353809723007,
+     "scalar known": 0.2895861558938993,
+     "scalar explained": 1.1608699863551843,
+     "simd": 2.069259813924536,
+     "why": {
+      "between loops": 6.016356943080904,
+      "precompiled std": 0.008799486307539128,
+      "incomplete_callee": 0.008473995104836788,
+      "external_call": 0.004691562852744076,
+      "incomplete_child_loop": 0.001436650825720674,
+      "external_call+incomplete_callee": 0.0012121741342018186,
+      "external_call+incomplete_callee+inline_asm": 0.0002805958643985691
+     }
+    },
+    "xxh64": {
+     "ms": 0.052,
+     "instructions": 376127,
+     "outside_libc": 376127,
+     "whole": 88.58630196715471,
+     "pieces": 0.0,
+     "fast": 0.0,
+     "around": 9.83497595227144,
+     "declined": 1.5723412570754027,
+     "none": 0.006380823498446004,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 0.0,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.0,
+     "fast+": 0.0,
+     "scalar": 62.80564809226671,
+     "scalar whole": 54.32872407458119,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 26.69178229693694,
+     "why": {
+      "external_call": 1.5723412570754027,
+      "between loops": 0.006380823498446004
+     }
+    },
+    "xxh3_keys": {
+     "ms": 0.052,
+     "instructions": 971398,
+     "outside_libc": 971398,
+     "whole": 16.175141394155638,
+     "pieces": 0.0,
+     "fast": 20.944041474246397,
+     "around": 49.28978647269194,
+     "declined": 13.588662937333616,
+     "none": 0.002367721572414191,
+     "known": 16.175141394155638,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 16.175141394155638,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.0,
+     "fast+": 0.0,
+     "scalar": 34.535072133152426,
+     "scalar whole": 0.0,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 25.473595786690932,
+     "why": {
+      "incomplete_callee+inline_asm": 13.588662937333616,
+      "between loops": 0.002367721572414191
+     }
+    },
+    "ahash": {
+     "ms": 0.04,
+     "instructions": 515424,
+     "outside_libc": 515424,
+     "whole": 1.0511734028683182,
+     "pieces": 0.0001940150245234991,
+     "fast": 95.25322841000808,
+     "around": 3.691717886633141,
+     "declined": 0.0,
+     "none": 0.003686285465946483,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 0.0,
+     "shape": 0.0,
+     "other": 1.0511734028683182,
+     "float": 0.0,
+     "pieces+": 0.0001940150245234991,
+     "fast+": 0.0,
+     "scalar": 0.0,
+     "scalar whole": 0.0,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 1.4772303967219222,
+     "why": {
+      "between loops": 0.003686285465946483
+     }
+    },
+    "bio_seq": {
+     "ms": 1.024,
+     "instructions": 14414336,
+     "outside_libc": 14402526,
+     "whole": 32.63356719508786,
+     "pieces": 46.58900806705713,
+     "fast": 0.10152385768996355,
+     "around": 0.0,
+     "declined": 16.84218448902644,
+     "none": 3.83371639113861,
+     "known": 0.4008255218563744,
+     "cases": 25.37870093065619,
+     "composed": 0.0,
+     "explained": 25.779526452512567,
+     "shape": 6.708191326993612,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 39.74130649026428,
+     "fast+": 0.0024995615352473586,
+     "scalar": 10.933311281646011,
+     "scalar whole": 10.762223237784816,
+     "scalar known": 0.2655784131200319,
+     "scalar explained": 10.673655440719218,
+     "simd": 0.0,
+     "why": {
+      "atomic_mem": 8.972551065000681,
+      "external_call": 3.9981319943459916,
+      "between loops": 3.8322583135763826,
+      "indirect_call": 2.8328364066136733,
+      "incomplete_callee+indirect_call": 0.8700765407401452,
+      "incomplete_callee": 0.16858848232594756,
+      "precompiled std": 0.001458077562227626
+     }
+    },
+    "seq_io": {
+     "ms": 0.149,
+     "instructions": 3710215,
+     "outside_libc": 2257437,
+     "whole": 12.298992175639896,
+     "pieces": 13.622041279557303,
+     "fast": 0.0035881400012492044,
+     "around": 31.83933815207246,
+     "declined": 41.001321410077004,
+     "none": 1.2347188426520872,
+     "known": 12.219521519315933,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 12.219521519315933,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 13.580578328431757,
+     "fast+": 0.0,
+     "scalar": 22.269724470716127,
+     "scalar whole": 0.05107562248691769,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 9.635529142120024,
+     "why": {
+      "atomic_mem+incomplete_callee+indirect_call": 24.048866037014545,
+      "atomic_mem+external_call+indirect_call": 16.61565749121681,
+      "between loops": 1.231972365120267,
+      "incomplete_callee": 0.2694205862666378,
+      "atomic_mem+external_call+incomplete_callee+indirect_call": 0.030609935072385186,
+      "external_call": 0.028173543713512272,
+      "external_call+incomplete_callee": 0.008416624694288256,
+      "precompiled std": 0.0027464775318203787,
+      "atomic_mem": 0.0001771920988271212
+     }
+    },
+    "itoa": {
+     "ms": 0.586,
+     "instructions": 7426520,
+     "outside_libc": 7426520,
+     "whole": 55.35343606426698,
+     "pieces": 2.6931860413760416,
+     "fast": 0.0,
+     "around": 27.00920484964694,
+     "declined": 14.943917204828102,
+     "none": 0.00025583988193662714,
+     "known": 40.95564275057497,
+     "cases": 14.397793313692011,
+     "composed": 0.0,
+     "explained": 55.35343606426698,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 2.6931860413760416,
+     "fast+": 0.0,
+     "scalar": 100.0,
+     "scalar whole": 55.35343606426698,
+     "scalar known": 40.95564275057497,
+     "scalar explained": 55.35343606426698,
+     "simd": 0.0,
+     "why": {
+      "external_call": 14.943917204828102,
+      "between loops": 0.00025583988193662714
+     }
+    },
+    "rkyv": {
+     "ms": 0.173,
+     "instructions": 2487986,
+     "outside_libc": 884048,
+     "whole": 27.174090094655494,
+     "pieces": 0.07556150797241779,
+     "fast": 64.41867409914394,
+     "around": 0.0,
+     "declined": 0.3238511936003475,
+     "none": 8.007823104627803,
+     "known": 24.676035690369755,
+     "cases": 0.0,
+     "composed": 2.49805440428574,
+     "explained": 27.174090094655494,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.0013573923587859482,
+     "fast+": 22.631802798038116,
+     "scalar": 0.20021537292092736,
+     "scalar whole": 0.0,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 9.199500479611967,
+     "why": {
+      "precompiled std": 5.954767161964056,
+      "between loops": 2.0530559426637467,
+      "external_call": 0.17974137150923933,
+      "external_call+incomplete_callee+inline_asm": 0.14410982209110818
+     }
+    },
+    "nalgebra": {
+     "ms": 0.054,
+     "instructions": 734840,
+     "outside_libc": 708840,
+     "whole": 99.9961909598781,
+     "pieces": 0.0009875289204898142,
+     "fast": 0.0,
+     "around": 0.0,
+     "declined": 0.0,
+     "none": 0.0028215112013994697,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 0.0,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 72.9078494441623,
+     "pieces+": 0.0009875289204898142,
+     "fast+": 0.0,
+     "scalar": 0.0,
+     "scalar whole": 0.0,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 9.875430280458213,
+     "why": {
+      "between loops": 0.0028215112013994697
+     }
+    },
+    "glam": {
+     "ms": 0.149,
+     "instructions": 2184033,
+     "outside_libc": 2184033,
+     "whole": 44.50482204252408,
+     "pieces": 0.7332764660607234,
+     "fast": 0.0,
+     "around": 0.0,
+     "declined": 54.76107732804404,
+     "none": 0.0008241633711578534,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 0.0,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 44.50482204252408,
+     "pieces+": 0.7332764660607234,
+     "fast+": 0.0,
+     "scalar": 0.0,
+     "scalar whole": 0.0,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 5.494422474385689,
+     "why": {
+      "external_call": 54.76107732804404,
+      "between loops": 0.0008241633711578534
+     }
+    },
+    "libflate_decompress": {
+     "ms": 0.382,
+     "instructions": 5761995,
+     "outside_libc": 5066515,
+     "whole": 56.28721122902034,
+     "pieces": 38.14302336023874,
+     "fast": 0.9144352676346562,
+     "around": 0.0013618828721517651,
+     "declined": 4.1970269504777935,
+     "none": 0.4569413097563118,
+     "known": 35.99245240564767,
+     "cases": 0.0,
+     "composed": 19.88216752540948,
+     "explained": 55.87461993105715,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 37.85872537631883,
+     "fast+": 0.8365513572939189,
+     "scalar": 99.43314092625799,
+     "scalar whole": 56.01540704014495,
+     "scalar known": 35.99245240564767,
+     "scalar explained": 55.87461993105715,
+     "simd": 0.02678369648565138,
+     "why": {
+      "external_call+incomplete_callee": 3.9612041018333115,
+      "between loops": 0.35592512802192433,
+      "incomplete_callee": 0.12803672741519564,
+      "precompiled std": 0.10101618173438745,
+      "incomplete_callee+indirect_call": 0.099555611697587,
+      "external_call+incomplete_callee+indirect_call": 0.003157989268757716,
+      "incomplete_callee+recursive_call": 0.002664553445514323,
+      "incomplete_child_loop": 0.0014210951709409721,
+      "recursive_call": 0.0009868716464867863
+     }
+    },
+    "tinyjson": {
+     "ms": 1.696,
+     "instructions": 28047564,
+     "outside_libc": 23120709,
+     "whole": 24.06836226345827,
+     "pieces": 18.426100168468018,
+     "fast": 29.88465448875292,
+     "around": 5.323565120775492,
+     "declined": 17.267688460591756,
+     "none": 5.029629497953545,
+     "known": 1.0594917309845473,
+     "cases": 5.2361153803717695,
+     "composed": 0.0,
+     "explained": 6.295607111356317,
+     "shape": 10.77574653960655,
+     "other": 1.1924720820628814,
+     "float": 0.0,
+     "pieces+": 12.03456606802153,
+     "fast+": 29.636608462136692,
+     "scalar": 43.87570900183035,
+     "scalar whole": 16.083849331783036,
+     "scalar known": 0.7615034642752521,
+     "scalar explained": 5.997618844647022,
+     "simd": 1.9104604447899933,
+     "why": {
+      "incomplete_callee": 16.05856896516452,
+      "between loops": 3.3079565163853757,
+      "precompiled std": 1.721672981568169,
+      "incomplete_callee+recursive_call": 0.563036367094106,
+      "external_call+incomplete_callee+recursive_call": 0.532942134257215,
+      "external_call+recursive_call": 0.11263495423085858,
+      "external_call+incomplete_callee": 0.0003200593891822262,
+      "external_call+incomplete_callee+inline_asm": 0.0001470543139485904,
+      "external_call": 3.892614192756805e-05
+     }
+    },
+    "urlencoding": {
+     "ms": 0.22,
+     "instructions": 4350739,
+     "outside_libc": 4044717,
+     "whole": 64.74193373726764,
+     "pieces": 0.0003708541289786158,
+     "fast": 34.51302031761431,
+     "around": 0.0,
+     "declined": 0.0024476372512588643,
+     "none": 0.7422274537378016,
+     "known": 32.90873007926142,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 32.90873007926142,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.0,
+     "fast+": 34.51170996635859,
+     "scalar": 99.25722862687303,
+     "scalar whole": 64.74193373726764,
+     "scalar known": 32.90873007926142,
+     "scalar explained": 32.90873007926142,
+     "simd": 0.0,
+     "why": {
+      "precompiled std": 0.740991273307873,
+      "external_call+inline_asm": 0.001780099819097356,
+      "between loops": 0.0012361804299287193,
+      "incomplete_callee": 0.0006675374321615085
+     }
+    },
+    "seahash": {
+     "ms": 0.039,
+     "instructions": 202843,
+     "outside_libc": 202843,
+     "whole": 86.58962843184138,
+     "pieces": 0.0,
+     "fast": 0.0,
+     "around": 12.005344034548887,
+     "declined": 1.3951676912686166,
+     "none": 0.009859842341120965,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 0.0,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.0,
+     "fast+": 0.0,
+     "scalar": 1.4050275336097375,
+     "scalar whole": 0.0,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 71.90290027262463,
+     "why": {
+      "external_call": 1.3951676912686166,
+      "between loops": 0.009859842341120965
+     }
+    },
+    "unsigned_varint": {
+     "ms": 0.353,
+     "instructions": 5971270,
+     "outside_libc": 5360430,
+     "whole": 48.685459935117144,
+     "pieces": 0.00022386263788539353,
+     "fast": 51.313271509934836,
+     "around": 0.0,
+     "declined": 0.0,
+     "none": 0.0010446923101318365,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 0.0,
+     "shape": 48.685459935117144,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 1.8655219823782793e-05,
+     "fast+": 51.313271509934836,
+     "scalar": 99.99975748214229,
+     "scalar whole": 48.685459935117144,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 0.0,
+     "why": {
+      "between loops": 0.0008021744524226601,
+      "precompiled std": 0.00024251785770917632
+     }
+    },
+    "humantime": {
+     "ms": 0.996,
+     "instructions": 19965193,
+     "outside_libc": 16595585,
+     "whole": 13.226626238243485,
+     "pieces": 8.810505926726897,
+     "fast": 24.435764090268588,
+     "around": 1.3979320403589268,
+     "declined": 17.938524011054746,
+     "none": 34.19064769334736,
+     "known": 1.638990129001177,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 1.638990129001177,
+     "shape": 8.897631508621119,
+     "other": 2.6900046006211893,
+     "float": 0.0,
+     "pieces+": 1.6806638633106334,
+     "fast+": 16.774286655155574,
+     "scalar": 60.56458389384888,
+     "scalar whole": 13.226626238243485,
+     "scalar known": 1.638990129001177,
+     "scalar explained": 1.638990129001177,
+     "simd": 0.19282236811778555,
+     "why": {
+      "precompiled std": 32.766298988556294,
+      "external_call": 9.614026863168728,
+      "external_call+incomplete_callee": 5.311069178941267,
+      "incomplete_callee": 3.0134279689447525,
+      "between loops": 1.4243487047910635
+     }
+    },
+    "bmp": {
+     "ms": 0.299,
+     "instructions": 5956890,
+     "outside_libc": 4775140,
+     "whole": 30.88020455944747,
+     "pieces": 0.039747525726994394,
+     "fast": 68.98696163882106,
+     "around": 0.0,
+     "declined": 0.0810866278266187,
+     "none": 0.01199964817785447,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 0.0,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.029276628538639705,
+     "fast+": 21.621648789354868,
+     "scalar": 99.99891102669241,
+     "scalar whole": 30.88020455944747,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 0.0003978940931574781,
+     "why": {
+      "incomplete_callee": 0.0650033297453059,
+      "incomplete_child_loop": 0.0160832980813128,
+      "between loops": 0.010910674870265584,
+      "precompiled std": 0.0010889733075888875
+     }
+    },
+    "wildmatch": {
+     "ms": 0.757,
+     "instructions": 14124861,
+     "outside_libc": 14123196,
+     "whole": 4.368812838113979,
+     "pieces": 12.195277896022969,
+     "fast": 81.05403337884711,
+     "around": 0.0,
+     "declined": 2.3805943074074736,
+     "none": 0.001281579608468225,
+     "known": 4.367609144559064,
+     "cases": 0.0,
+     "composed": 0.0,
+     "explained": 4.367609144559064,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 12.193436952938981,
+     "fast+": 0.0,
+     "scalar": 99.99905120625671,
+     "scalar whole": 4.368812838113979,
+     "scalar known": 4.367609144559064,
+     "scalar explained": 4.367609144559064,
+     "simd": 7.080550323028867e-05,
+     "why": {
+      "incomplete_child_loop": 2.3797446413687102,
+      "precompiled std": 0.0009487937432858682,
+      "external_call": 0.000849666038763464,
+      "between loops": 0.00033278586518235674
+     }
+    }
+   },
+   "left": {
+    "fst_build": [
+     [
+      5.11,
+      "<fst::raw::build::Builder<alloc::vec::Vec<u8>>>::compile straight S1 at build.rs:282, 103 instructions: piece, other"
+     ],
+     [
+      4.87,
+      "<fst::raw::registry::Registry>::entry loop L0 at macros.rs:180, 17 instructions: nothing"
+     ],
+     [
+      4.68,
+      "<fst::raw::registry::Registry>::entry: between loops"
+     ],
+     [
+      4.36,
+      "<alloc::raw_vec::RawVec<fst::raw::Transition>>::grow_one acyclic fn at mod.rs:186, 26 instructions: incomplete_callee <alloc::raw_vec::RawVecInner>::finish_grow: external_call"
+     ],
+     [
+      4.23,
+      "<fst::raw::build::Builder<alloc::vec::Vec<u8>>>::compile: between loops"
+     ],
+     [
+      2.56,
+      "<fst::raw::build::Builder<alloc::vec::Vec<u8>>>::compile_from loop L0 at build.rs:262, 30 instructions: external_call <fst::raw::build::UnfinishedNodes>::pop_empty; external_call <fst::raw::build::UnfinishedNodes>::pop_freeze; external_call __rustc::__rust_dealloc; incomplete_callee <fst::raw::build::Builder<alloc::vec::Vec<u8>>>::compile: ex"
+     ],
+     [
+      2.42,
+      "<alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> acyclic fn at mod.rs:658, 35 instructions: incomplete_callee <alloc::raw_vec::RawVecInner>::finish_grow: external_call"
+     ],
+     [
+      2.29,
+      "_RNvCsiwXPDrQxTLA_7___rustc11___rdl_alloc: precompiled std"
+     ]
+    ],
+    "fst_query": [
+     [
+      6.49,
+      "workloads::work_fst_query straight S3 at node.rs:604, 37 instructions: piece, nothing"
+     ],
+     [
+      6.29,
+      "workloads::work_fst_query loop L1 at node.rs:183, 291 instructions: external_call <fst::raw::node::Node>::new"
+     ],
+     [
+      1.72,
+      "workloads::work_fst_query: between loops"
+     ],
+     [
+      1.44,
+      "workloads::work_fst_query loop L7 at macros.rs:180, 197 instructions: external_call <fst::raw::node::Node>::new"
+     ]
+    ],
+    "toml": [
+     [
+      3.89,
+      "<toml_parser::lexer::Lexer as core::iter::traits::iterator::Iterator>::next straight S0 at mod.rs:718, 267 instructions: piece, shape"
+     ],
+     [
+      3.69,
+      "<toml_parser::lexer::Lexer as core::iter::traits::iterator::Iterator>::next: between loops"
+     ],
+     [
+      2.13,
+      "<toml::de::deserializer::table::TableMapAccess as serde_core::de::MapAccess>::next_key::<a acyclic fn at mod.rs:1897, 129 instructions: external_call __rustc::__rust_alloc; external_call __rustc::__rust_dealloc; external_call __rustc::__rust_no_alloc_shim_is_unstable_v2; incomplete_callee <alloc::collections::btree::map::IntoIter<serde_spanned::spanned::Span; incomplete_cal"
+     ],
+     [
+      1.88,
+      "toml_parser::parser::document::on_expression_key acyclic fn at document.rs:389, 99 instructions: incomplete_callee toml_parser::parser::document::ignore_to_newline: recursive_call, indi; incomplete_callee toml_parser::parser::document::opt_dot_keys: indirect_call; incomplete_callee toml_parser::parser::document::value: indirect_call, i"
+     ],
+     [
+      1.57,
+      "<toml::de::deserializer::value::ValueDeserializer as serde_core::de::Deserializer>::deseri: between loops"
+     ],
+     [
+      1.5,
+      "<toml_parser::lexer::Lexer>::into_vec loop L0 at mod.rs:4102, 21 instructions: incomplete_callee <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<all; incomplete_callee <toml_parser::lexer::Lexer as core::iter::traits::iterator::Iterator>:"
+     ],
+     [
+      1.07,
+      "<toml::de::deserializer::value::ValueDeserializer as serde_core::de::Deserializer>::deseri loop L3 at value.rs:482, 60 instructions: external_call <alloc::raw_vec::RawVec<toml::value::Value>>::grow_one; recursive_call <toml::de::deserializer::value::ValueDeserializer as serde_core::de::D"
+     ]
+    ],
+    "url_parse": [
+     [
+      14.37,
+      "<url::parser::Parser>::parse_path loop L1 at validations.rs:38, 136 instructions: fast path only, shape"
+     ],
+     [
+      7.35,
+      "<url::parser::Parser>::parse_host loop L0 at macros.rs:180, 75 instructions: shape"
+     ],
+     [
+      3.9,
+      "<url::parser::Parser>::parse_path loop L0 at parser.rs:1212, 600 instructions: incomplete_callee <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<all; incomplete_callee <url::parser::Parser>::parse_path::push_pending: external_call; incomplete_callee <url::parser::Parser>::pop_path: incomplete_child_"
+     ],
+     [
+      2.05,
+      "<url::parser::Parser>::with_query_and_fragment acyclic fn at parser.rs:1457, 214 instructions: external_call __rustc::__rust_dealloc; incomplete_callee <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<all; incomplete_callee <url::parser::Parser>::parse_query_and_fragment: incomplete_callee"
+     ],
+     [
+      1.69,
+      "_RNvNtCshsQAVp5ESaY_4core3fmt5write: precompiled std"
+     ],
+     [
+      1.66,
+      "_RNvNtNtCshsQAVp5ESaY_4core5slice6memchr15memrchr_aligned: precompiled std"
+     ],
+     [
+      1.52,
+      "<url::parser::Parser>::after_double_slash: between loops"
+     ],
+     [
+      1.49,
+      "<url::ParseOptions>::parse: between loops"
+     ],
+     [
+      1.24,
+      "<url::parser::Parser>::parse_host: between loops"
+     ],
+     [
+      1.11,
+      "<url::parser::Parser>::parse_path: between loops"
+     ],
+     [
+      1.05,
+      "workloads::work_url_parse loop L0 at macros.rs:180, 45 instructions: external_call <url::ParseOptions>::parse; external_call <url::Url>::host_str; external_call <url::Url>::path; external_call <url::Url>::query; external_call __rustc::__rust_dealloc"
+     ]
+    ],
+    "percent_encoding": [
+     [
+      6.16,
+      "<percent_encoding::PercentEncode as core::fmt::Display>::fmt loop L0 at lib.rs:186, 59 instructions: external_call <core::fmt::Formatter>::write_str"
+     ],
+     [
+      6.11,
+      "workloads::work_percent_encoding loop L0 at mod.rs:4102, 30 instructions: external_call <percent_encoding::PercentDecode as core::iter::traits::iterator::Iter; incomplete_callee <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<all"
+     ],
+     [
+      3.74,
+      "_RNvMsa_NtCshsQAVp5ESaY_4core3fmtNtB5_9Formatter9write_str: precompiled std"
+     ],
+     [
+      1.91,
+      "<percent_encoding::PercentEncode as core::fmt::Display>::fmt: between loops"
+     ]
+    ],
+    "serde_json_parse": [
+     [
+      14.91,
+      "_RNvNtNtCshsQAVp5ESaY_4core3str8converts9from_utf8: precompiled std"
+     ],
+     [
+      4.56,
+      "<serde_json::read::SliceRead>::skip_to_escape loop L0 at read.rs:490, 20 instructions: shape"
+     ],
+     [
+      4.22,
+      "<serde_json::read::SliceRead as serde_json::read::Read>::parse_str: between loops"
+     ],
+     [
+      3.86,
+      "<serde_json::read::SliceRead>::skip_to_escape: between loops"
+     ],
+     [
+      3.13,
+      "<serde_json::read::SliceRead as serde_json::read::Read>::parse_str loop L0 at read.rs:534, 44 instructions: incomplete_callee <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<all; incomplete_callee <serde_json[75e572d25a101ca]::read::SliceRead>::skip_to_escape: atomic; incomplete_callee serde_json[75e572d25a101ca]::read::parse_e"
+     ],
+     [
+      3.09,
+      "<serde_json::value::Value as serde_core::de::Deserialize>::deserialize::<&mut serde_json::: between loops"
+     ],
+     [
+      2.38,
+      "core::ptr::drop_glue::<alloc::collections::btree::map::IntoIter<alloc::string::String, ser loop L0 at map.rs:1920, 24 instructions: external_call __rustc::__rust_dealloc; incomplete_callee <alloc::collections::btree::map::IntoIter<alloc::string::String, serde; recursive_call core::ptr::drop_glue::<serde_json[75e572d25a101ca]::value::Value>"
+     ],
+     [
+      2.36,
+      "<alloc::collections::btree::map::BTreeMap<alloc::string::String, serde_json::value::Value>: between loops"
+     ],
+     [
+      1.85,
+      "<alloc::collections::btree::map::IntoIter<alloc::string::String, serde_json::value::Value>: between loops"
+     ],
+     [
+      1.66,
+      "_RNvCsiwXPDrQxTLA_7___rustc11___rdl_alloc: precompiled std"
+     ],
+     [
+      1.21,
+      "<serde_json::value::Value as serde_core::de::Deserialize>::deserialize::<&mut serde_json:: loop L1 at de.rs:140, 94 instructions: external_call <serde_json[75e572d25a101ca]::read::SliceRead as serde_json[75e572d25a; external_call __rustc::__rust_alloc; external_call __rustc::__rust_no_alloc_shim_is_unstable_v2; incomplete_callee <alloc::collections::btree::map::BTreeM"
+     ]
+    ],
+    "serde_json_write": [
+     [
+      6.75,
+      "<serde_json::value::Value as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser: between loops"
+     ],
+     [
+      6.14,
+      "<&mut serde_json::ser::Serializer<&mut alloc::vec::Vec<u8>> as serde_core::ser::Serializer: between loops"
+     ],
+     [
+      4.49,
+      "<serde_json::value::Value as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser straight S0 at ser.rs:17, 101 instructions: piece, float"
+     ],
+     [
+      2.49,
+      "<serde_json::value::Value as serde_core::ser::Serialize>::serialize::<&mut serde_json::ser loop L0 at map.rs:1736, 131 instructions: incomplete_callee <&mut serde_json[75e572d25a101ca]::ser::Serializer<&mut alloc::vec::Ve; incomplete_callee <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<all; recursive_call <serde_json[75e572d25a101ca]::value::Value as"
+     ]
+    ],
+    "jpeg_decoder": [
+     [
+      46.7,
+      "jpeg_decoder::decoder::color_convert_line_ycbcr loop L0 at decoder.rs:1425, 86 instructions: shape"
+     ],
+     [
+      12.19,
+      "<jpeg_decoder::worker::immediate::ImmediateWorker>::append_row_immediate loop L2 at index.rs:422, 156 instructions: shape"
+     ],
+     [
+      1.53,
+      "<jpeg_decoder::worker::immediate::ImmediateWorker>::append_row_immediate loop L0 at index.rs:557, 843 instructions: other"
+     ],
+     [
+      1.53,
+      "<jpeg_decoder::decoder::Decoder<&[u8]>>::decode_internal straight S74 at uint_macros.rs:1013, 112 instructions: piece, nothing"
+     ]
+    ],
+    "bzip2_compress": [
+     [
+      10.64,
+      "libbz2_rs_sys::bzlib::handle_compress loop L2 at bzlib.rs:339, 74 instructions: shape"
+     ],
+     [
+      8.88,
+      "libbz2_rs_sys::compress::compress_block loop L24 at blocksort.rs:463, 204 instructions: nothing"
+     ],
+     [
+      6.8,
+      "libbz2_rs_sys::compress::compress_block loop L23 at blocksort.rs:459, 250 instructions: shape"
+     ],
+     [
+      3.17,
+      "libbz2_rs_sys::compress::compress_block loop L15 at range.rs:1100, 649 instructions: nothing"
+     ],
+     [
+      2.63,
+      "libbz2_rs_sys::compress::compress_block loop L28 at blocksort.rs:792, 36 instructions: shape"
+     ],
+     [
+      2.02,
+      "libbz2_rs_sys::compress::compress_block loop L27 at blocksort.rs:776, 36 instructions: shape"
+     ],
+     [
+      1.89,
+      "libbz2_rs_sys::compress::compress_block loop L16 at blocksort.rs:526, 600 instructions: nothing"
+     ],
+     [
+      1.36,
+      "libbz2_rs_sys::compress::compress_block loop L0 at macros.rs:25, 15 instructions: nothing"
+     ]
+    ],
+    "bzip2_decompress": [
+     [
+      12.17,
+      "libbz2_rs_sys::bzlib::BZ2_bzDecompressHelp loop L14 at index.rs:184, 34 instructions: other"
+     ],
+     [
+      9.38,
+      "libbz2_rs_sys::decompress::decompress straight S37 at decompress.rs:614, 124 instructions: piece, other"
+     ],
+     [
+      5.16,
+      "libbz2_rs_sys::decompress::decompress loop L43 at decompress.rs:196, 46 instructions: shape"
+     ],
+     [
+      3.36,
+      "libbz2_rs_sys::bzlib::BZ2_bzDecompressHelp loop L13 at range.rs:1100, 12 instructions: other"
+     ],
+     [
+      3.19,
+      "libbz2_rs_sys::decompress::decompress loop L42 at decompress.rs:184, 126 instructions: nothing"
+     ]
+    ],
+    "ruzstd": [
+     [
+      18.24,
+      "ruzstd::decoding::sequence_section_decoder::decode_sequences loop L1 at sequence_section_decoder.rs:193, 597 instructions: fast path only, nothing"
+     ],
+     [
+      15.48,
+      "ruzstd::decoding::literals_section_decoder::decode_literals loop L4 at index.rs:238, 71 instructions: fast path only, other"
+     ],
+     [
+      14.76,
+      "<ruzstd::fse::fse_decoder::FSEDecoder>::update_state_triple::<true> acyclic fn at fse_decoder.rs:57, 117 instructions: nothing"
+     ],
+     [
+      5.82,
+      "<ruzstd::decoding::decode_buffer::DecodeBuffer>::repeat: between loops"
+     ],
+     [
+      3.62,
+      "<ruzstd::fse::fse_decoder::FSETable>::build_decoding_table loop L5 at range.rs:1100, 52 instructions: shape"
+     ],
+     [
+      1.78,
+      "<twox_hash::xxhash64::Hasher as core::hash::Hasher>::write loop L0 at mod.rs:2163, 33 instructions: other"
+     ],
+     [
+      1.12,
+      "ruzstd::decoding::literals_section_decoder::decode_literals loop L1 at literals_section_decoder.rs:143, 71 instructions: fast path only, other"
+     ]
+    ],
+    "xxh64": [
+     [
+      49.84,
+      "xxhash_rust::xxh64::xxh64 loop L0 at xxh64.rs:69, 33 instructions: nothing"
+     ],
+     [
+      30.85,
+      "xxhash_rust::xxh32::xxh32 loop L0 at xxh32.rs:55, 33 instructions: nothing"
+     ],
+     [
+      3.34,
+      "xxhash_rust::xxh64::xxh64 loop L1 at xxh64.rs:16, 15 instructions: nothing"
+     ],
+     [
+      2.25,
+      "xxhash_rust::xxh32::xxh32 loop L1 at xxh32.rs:11, 12 instructions: nothing"
+     ],
+     [
+      1.57,
+      "workloads::work_xxh64 loop L0 at iter.rs:1504, 16 instructions: external_call xxhash_rust::xxh32::xxh32; external_call xxhash_rust::xxh64::xxh64"
+     ],
+     [
+      1.16,
+      "xxhash_rust::xxh32::xxh32 loop L2 at macros.rs:180, 11 instructions: nothing"
+     ],
+     [
+      1.16,
+      "xxhash_rust::xxh64::xxh64 loop L2 at macros.rs:180, 11 instructions: nothing"
+     ]
+    ],
+    "xxh3_keys": [
+     [
+      20.94,
+      "workloads::call_xxh3 acyclic fn at main.rs:131, 211 instructions: fast path only, other"
+     ],
+     [
+      13.59,
+      "workloads::work_xxh3_keys loop L0 at range.rs:1100, 24 instructions: incomplete_callee workloads::call_xxh3: external_call; inline_asm "
+     ]
+    ],
+    "ahash": [
+     [
+      95.25,
+      "workloads::work_ahash loop L0 at macros.rs:180, 106 instructions: fast path only, other"
+     ],
+     [
+      1.05,
+      "ahash::fallback_hash::write_over_16 loop L0 at fallback_hash.rs:169, 38 instructions: other"
+     ]
+    ],
+    "bio_seq": [
+     [
+      8.97,
+      "workloads::work_bio_seq loop L8 at api.rs:626, 60 instructions: atomic_mem atomicrmw; atomic_mem load"
+     ],
+     [
+      6.71,
+      "workloads::work_bio_seq loop L6 at api.rs:626, 68 instructions: shape"
+     ],
+     [
+      5.5,
+      "workloads::work_bio_seq straight S16 at span.rs:336, 49 instructions: piece, other"
+     ],
+     [
+      4.0,
+      "workloads::work_bio_seq loop L9 at kmer.rs:336, 35 instructions: external_call <usize as bio_seq::kmer::sealed::KmerStorage>::from_bitslice"
+     ],
+     [
+      2.83,
+      "workloads::work_bio_seq loop L3 at iter.rs:1019, 193 instructions: indirect_call <indirect>"
+     ],
+     [
+      2.51,
+      "<bitvec::slice::BitSlice as bitvec::field::BitField>::load_le::<usize>: between loops"
+     ],
+     [
+      1.32,
+      "workloads::work_bio_seq: between loops"
+     ]
+    ],
+    "seq_io": [
+     [
+      24.05,
+      "workloads::work_seq_io loop L0 at main.rs:172, 267 instructions: atomic_mem load; incomplete_callee <seq_io::fastq::Reader<&[u8]>>::get_error_pos: external_call; incomplete_callee <seq_io::fastq::Reader<&[u8]>>::init: incomplete_callee; incomplete_callee <seq_io::fastq::Reader<&[u8]>>::resume_incomplete_"
+     ],
+     [
+      16.62,
+      "<seq_io::fasta::Reader<&[u8]>>::search loop L0 at fasta.rs:437, 44 instructions: atomic_mem load; external_call <alloc::raw_vec::RawVec<usize>>::grow_one; indirect_call <indirect>"
+     ],
+     [
+      1.2,
+      "<seq_io::fasta::Reader<&[u8]>>::search: between loops"
+     ]
+    ],
+    "itoa": [
+     [
+      14.94,
+      "workloads::work_itoa loop L0 at macros.rs:180, 37 instructions: external_call <u128 as itoa::Unsigned>::fmt; external_call <u16 as itoa::Unsigned>::fmt; external_call <u32 as itoa::Unsigned>::fmt; external_call <u64 as itoa::Unsigned>::fmt"
+     ]
+    ],
+    "rkyv": [
+     [
+      16.67,
+      "workloads::work_rkyv loop L13 at macros.rs:180, 108 instructions: fast path only, shape"
+     ],
+     [
+      14.25,
+      "workloads::work_rkyv loop L2 at ser_vec.rs:363, 107 instructions: fast path only, shape"
+     ],
+     [
+      10.87,
+      "workloads::work_rkyv loop L4 at repr.rs:294, 169 instructions: fast path only, shape"
+     ],
+     [
+      4.04,
+      "_RNvCsiwXPDrQxTLA_7___rustc11___rdl_alloc: precompiled std"
+     ],
+     [
+      2.04,
+      "workloads::work_rkyv: between loops"
+     ]
+    ],
+    "nalgebra": [
+     [
+      27.09,
+      "workloads::work_nalgebra loop L0 at mod.rs:2163, 931 instructions: not proved"
+     ],
+     [
+      15.69,
+      "workloads::work_nalgebra loop L18 at range.rs:1100, 11 instructions: float"
+     ],
+     [
+      8.92,
+      "workloads::work_nalgebra loop L11 at range.rs:1100, 12 instructions: float"
+     ],
+     [
+      8.86,
+      "workloads::work_nalgebra loop L10 at range.rs:1100, 152 instructions: float"
+     ],
+     [
+      7.9,
+      "workloads::work_nalgebra loop L17 at range.rs:1100, 23 instructions: float"
+     ],
+     [
+      6.94,
+      "workloads::work_nalgebra loop L9 at range.rs:1100, 11 instructions: float"
+     ],
+     [
+      6.66,
+      "workloads::work_nalgebra loop L1 at range.rs:1100, 154 instructions: float"
+     ],
+     [
+      5.76,
+      "workloads::work_nalgebra loop L16 at range.rs:1100, 8 instructions: float"
+     ],
+     [
+      4.4,
+      "workloads::work_nalgebra loop L2 at range.rs:1100, 12 instructions: float"
+     ],
+     [
+      4.29,
+      "workloads::work_nalgebra loop L7 at range.rs:1100, 8 instructions: float"
+     ],
+     [
+      3.05,
+      "workloads::work_nalgebra loop L8 at range.rs:1100, 23 instructions: float"
+     ]
+    ],
+    "glam": [
+     [
+      54.76,
+      "workloads::work_glam loop L0 at mod.rs:2163, 289 instructions: external_call <glam::f64::dmat4::DMat4>::inverse"
+     ],
+     [
+      44.5,
+      "<glam::f64::dmat4::DMat4>::inverse acyclic fn at dmat4.rs:873, 229 instructions: float"
+     ]
+    ],
+    "libflate_decompress": [
+     [
+      3.96,
+      "<libflate::deflate::decode::Decoder<&[u8]>>::read_compressed_block loop L0 at decode.rs:137, 467 instructions: external_call <alloc::raw_vec::RawVec<u8>>::grow_one; external_call <core::io::error::CustomOwner as core::ops::drop::Drop>::drop; external_call <core::io::error::Error>::new::<&str>; incomplete_callee <alloc::raw_vec::RawVecInner<_>>::rese"
+     ]
+    ],
+    "tinyjson": [
+     [
+      13.72,
+      "<tinyjson::parser::JsonParser<core::str::iter::Chars>>::parse_any loop L5 at parser.rs:256, 97 instructions: incomplete_callee <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<all; incomplete_callee <tinyjson::parser::JsonParser<core::str::iter::Chars>>::consume_no_ski; incomplete_callee <tinyjson::parser::JsonParser<core::str::i"
+     ],
+     [
+      8.06,
+      "<tinyjson::generator::JsonGenerator<&mut alloc::vec::Vec<u8>>>::encode_string loop L1 at macros.rs:180, 72 instructions: shape"
+     ],
+     [
+      5.61,
+      "<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&alloc::string::St acyclic fn at mod.rs:694, 98 instructions: nothing"
+     ],
+     [
+      2.56,
+      "<tinyjson::parser::JsonParser<core::str::iter::Chars>>::parse_any straight S0 at result.rs:2177, 158 instructions: piece, nothing"
+     ],
+     [
+      2.14,
+      "<alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> acyclic fn at mod.rs:658, 33 instructions: incomplete_callee <alloc::raw_vec::RawVecInner>::finish_grow: external_call"
+     ],
+     [
+      2.02,
+      "<tinyjson::parser::JsonParser<core::str::iter::Chars>>::next loop L0 at parser.rs:142, 67 instructions: shape"
+     ],
+     [
+      1.19,
+      "<hashbrown::raw::RawTable<(alloc::string::String, tinyjson::json_value::JsonValue)>>::rese loop L4 at raw.rs:3992, 84 instructions: other"
+     ],
+     [
+      1.06,
+      "<tinyjson::parser::JsonParser<core::str::iter::Chars>>::parse_any straight S12 at mut_ptr.rs:970, 41 instructions: piece, other"
+     ]
+    ],
+    "urlencoding": [
+     [
+      31.83,
+      "urlencoding::dec::decode_binary loop L1 at dec.rs:47, 117 instructions: nothing"
+     ]
+    ],
+    "seahash": [
+     [
+      83.3,
+      "<seahash::buffer::State>::hash loop L0 at buffer.rs:47, 43 instructions: nothing"
+     ],
+     [
+      3.29,
+      "seahash::buffer::hash acyclic fn at buffer.rs:254, 34 instructions: nothing"
+     ],
+     [
+      1.4,
+      "workloads::work_seahash loop L0 at iter.rs:1504, 11 instructions: external_call seahash::buffer::hash"
+     ]
+    ],
+    "unsigned_varint": [
+     [
+      48.69,
+      "workloads::work_unsigned_varint loop L1 at decode.rs:72, 114 instructions: shape"
+     ]
+    ],
+    "humantime": [
+     [
+      9.95,
+      "_RNvNtCshsQAVp5ESaY_4core3fmt5write: precompiled std"
+     ],
+     [
+      7.66,
+      "<humantime::duration::Parser>::parse_unit acyclic fn at duration.rs:234, 329 instructions: fast path only, other"
+     ],
+     [
+      6.67,
+      "<humantime::date::Rfc3339Timestamp as core::fmt::Display>::fmt acyclic fn at date.rs:258, 308 instructions: external_call <core::fmt::Formatter>::write_str; external_call <std::time::SystemTime>::duration_since; external_call core::str::converts::from_utf8"
+     ],
+     [
+      5.7,
+      "_RNvMsa_NtCshsQAVp5ESaY_4core3fmtNtB5_9Formatter12pad_integral: precompiled std"
+     ],
+     [
+      5.31,
+      "<humantime::duration::FormattedDuration as core::fmt::Display>::fmt acyclic fn at duration.rs:428, 250 instructions: external_call <core::fmt::Formatter>::write_str; external_call core::fmt::write; incomplete_callee humantime::duration::item: external_call"
+     ],
+     [
+      3.96,
+      "humantime::duration::parse_duration loop L3 at validations.rs:38, 87 instructions: shape"
+     ],
+     [
+      3.92,
+      "humantime::date::parse_rfc3339_weak straight S0 at date.rs:109, 228 instructions: piece, nothing"
+     ],
+     [
+      3.21,
+      "humantime::duration::parse_duration loop L1 at validations.rs:38, 89 instructions: shape"
+     ],
+     [
+      3.01,
+      "<alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> acyclic fn at mod.rs:658, 35 instructions: incomplete_callee <alloc::raw_vec::RawVecInner>::finish_grow: external_call"
+     ],
+     [
+      2.7,
+      "_RNvXs8_NtNtNtCshsQAVp5ESaY_4core3fmt3num3impmNtB9_7Display3fmt: precompiled std"
+     ],
+     [
+      2.69,
+      "<humantime::duration::Unit as core::str::traits::FromStr>::from_str acyclic fn at duration.rs:321, 160 instructions: other"
+     ],
+     [
+      2.46,
+      "_RNvMsa_NtCshsQAVp5ESaY_4core3fmtNtB5_9Formatter3pad: precompiled std"
+     ],
+     [
+      2.39,
+      "workloads::work_humantime loop L0 at macros.rs:180, 92 instructions: external_call <humantime::date::Rfc3339Timestamp as core::fmt::Display>::fmt; external_call <humantime::duration::FormattedDuration as core::fmt::Display>::fmt; external_call <std::time::SystemTime as core::ops::arith::Add<core::time::Durat"
+     ],
+     [
+      2.37,
+      "humantime::duration::parse_duration straight S3 at result.rs:2177, 15 instructions: piece, nothing"
+     ],
+     [
+      2.35,
+      "_RNvNvMsa_NtCshsQAVp5ESaY_4core3fmtNtB7_9Formatter12pad_integral12write_prefix: precompiled std"
+     ],
+     [
+      2.07,
+      "_RNvNtNtCshsQAVp5ESaY_4core3str8converts9from_utf8: precompiled std"
+     ],
+     [
+      1.74,
+      "_RNvMNtNtNtNtCs7Kr3QAYZTSC_3std3sys3pal4unix4timeNtB2_8Timespec12sub_timespec: precompiled std"
+     ],
+     [
+      1.72,
+      "<humantime::duration::Parser>::parse_first_char loop L0 at validations.rs:38, 78 instructions: shape"
+     ],
+     [
+      1.49,
+      "_RNvXsd_NtNtNtCshsQAVp5ESaY_4core3fmt3num3impyNtB9_7Display3fmt: precompiled std"
+     ],
+     [
+      1.06,
+      "humantime::duration::parse_duration: between loops"
+     ],
+     [
+      1.01,
+      "_RNvCsiwXPDrQxTLA_7___rustc13___rdl_realloc: precompiled std"
+     ]
+    ],
+    "bmp": [
+     [
+      47.37,
+      "bmp::decoder::read_pixels loop L1 at range.rs:1100, 50 instructions: fast path only, shape"
+     ],
+     [
+      30.88,
+      "workloads::work_bmp loop L0 at lib.rs:394, 34 instructions: nothing"
+     ]
+    ],
+    "wildmatch": [
+     [
+      81.05,
+      "workloads::work_wildmatch loop L7 at lib.rs:167, 198 instructions: fast path only, nothing"
+     ],
+     [
+      2.31,
+      "workloads::work_wildmatch loop L6 at lib.rs:156, 276 instructions: incomplete_child_loop workloads::work_wildmatch#L7"
+     ]
+    ]
+   }
+  }
+ }
+}
