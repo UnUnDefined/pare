@@ -8,38 +8,54 @@
 namespace pare {
 
 FunctionInfo::FunctionInfo(const Function &F) : Target(targetInfo(F)) {
+  BlockId.reserve(unsigned(F.size()));
   for (const BasicBlock &B : F)
     BlockId[&B] = int(BlockId.size());
   findCold(F, Cold);
-  Json J;
+  Json J(512);
   J.attribute("module", F.getParent()->getModuleIdentifier());
   J.attribute("function", F.getName());
   J.attribute("demangled", demangle(F.getName().str()));
   Names = J.text().str();
 }
 
-const BitVector &FunctionInfo::reach(Reach &Known, const BasicBlock *B, const BasicBlock *First) {
-  auto [It, New] = Known.try_emplace(B);
-  BitVector &Seen = It->second;
-  if (!New)
-    return Seen;
-  Seen.resize(B->getParent()->getMaxBlockNumber());
-  SmallVector<const BasicBlock *, 32> Work;
-  auto Add = [&](const BasicBlock *X) {
-    if (!Seen.test(X->getNumber())) {
-      Seen.set(X->getNumber());
-      Work.push_back(X);
+const BitVector &FunctionInfo::reach(const BasicBlock &B, bool Itself) {
+  const Function &F = *B.getParent();
+  const unsigned Blocks = F.getMaxBlockNumber();
+  if (Next.empty()) { // the edges in one row: large functions ask for hundreds of sets
+    From.resize(Blocks);
+    After.resize(Blocks);
+    Next.resize(Blocks);
+    for (const BasicBlock &X : F) {
+      Next[X.getNumber()].first = unsigned(Edges.size());
+      for (const BasicBlock *S : successors(&X))
+        Edges.push_back(S->getNumber());
+      Next[X.getNumber()].second = unsigned(Edges.size());
     }
+  }
+  BitVector &Known = (Itself ? From : After)[B.getNumber()];
+  if (!Known.empty())
+    return Known;
+  BitVector Seen(Blocks);
+  SmallVector<unsigned, 64> Work;
+  auto Leave = [&](unsigned X) {
+    for (unsigned I = Next[X].first, E = Next[X].second; I != E; ++I)
+      if (!Seen.test(Edges[I])) {
+        Seen.set(Edges[I]);
+        Work.push_back(Edges[I]);
+      }
   };
-  if (First)
-    Add(First);
-  else
-    for (const BasicBlock *S : successors(B))
-      Add(S);
-  while (!Work.empty())
-    for (const BasicBlock *S : successors(Work.pop_back_val()))
-      Add(S);
-  return Seen;
+  if (Itself)
+    Seen.set(B.getNumber());
+  Leave(B.getNumber());
+  while (!Work.empty()) {
+    const unsigned X = Work.pop_back_val();
+    if (From[X].empty())
+      Leave(X);
+    else
+      Seen |= From[X];
+  }
+  return Known = std::move(Seen);
 }
 
 // Returns false for undef, poison, padding we do not know, and relocated pointers.

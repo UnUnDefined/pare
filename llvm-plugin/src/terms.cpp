@@ -242,12 +242,6 @@ int Extractor::undefined(unsigned W, bool Turning) {
   return G.leaf("undef", W, Undefs++, !(Turning && L && !Entering));
 }
 
-bool Extractor::mentionsUndef(int N) {
-  for (size_t I = UndefBelow.size(); I <= size_t(N); ++I)
-    UndefBelow.push_back(isUndef(int(I)) || any_of(G[int(I)].A, [&](int A) { return UndefBelow[size_t(A)]; }));
-  return UndefBelow[size_t(N)];
-}
-
 int Extractor::resize(int A, unsigned W) {
   unsigned From = G[A].W;
   return From == W ? A : G.mk(From > W ? "trunc" : "zext", W, {A});
@@ -415,7 +409,7 @@ void Extractor::definedEffects() {
 }
 
 void Extractor::undefinedUses() {
-  SmallVector<int, 64> Work{Backedge};
+  SmallVector<int, 256> Work{Backedge};
   auto Address = [&](const Stream &S) { Work.append({S.Addr, S.Base, S.Start, S.Stride, S.Index, S.Bound}); };
   for (const Effect &E : Effects) {
     Address(E);
@@ -432,19 +426,11 @@ void Extractor::undefinedUses() {
     Work.append({P.Next, P.Start, P.Step});
   for (const Counted &C : CountedExits)
     Work.append({C.Count, C.Requires});
-  DenseSet<int> Seen;
-  while (!Work.empty()) {
-    int X = Work.pop_back_val();
-    if (X < 0 || !Seen.insert(X).second)
-      continue;
-    if (isUndef(X)) {
-      UndefDecides = true;
-      if (!sink().Undef)
-        reject("undef_value", "");
-      return;
-    }
-    Work.append(G[X].A.begin(), G[X].A.end());
-  }
+  if (none_of(Work, [&](int X) { return X >= 0 && mentionsUndef(X); }))
+    return;
+  UndefDecides = true;
+  if (!sink().Undef)
+    reject("undef_value", "");
 }
 
 // Is an undefined value part of anything the contract says about the region?

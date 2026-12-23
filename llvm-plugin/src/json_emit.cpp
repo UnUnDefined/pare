@@ -35,13 +35,25 @@ void Extractor::writeNodes(Json &J) {
   J.attributeArray("nodes", [&] {
     for (const Node &X : G.N) // this and the roles are most of the output
       J.object([&] {
-        OpName Op = X.Op;
-        J.raw("\"op\":\"");
-        J.raw(Op.text());
-        J.raw("\",\"w\":");
-        J.number(X.W);
-        if (!X.A.empty())
-          numbers(J, "a", X.A);
+        const OpName Op = X.Op;
+        char *P = J.open(192);
+        auto Text = [&](auto &Literal) {
+          std::memcpy(P, Literal, sizeof(Literal) - 1);
+          P += sizeof(Literal) - 1;
+        };
+        Text("\"op\":\"");
+        P = Op.write(P);
+        Text("\",\"w\":");
+        P = Json::digits(P, X.W);
+        if (!X.A.empty()) {
+          Text(",\"a\":[");
+          for (int A : X.A) {
+            P = Json::digits(P, A);
+            *P++ = ',';
+          }
+          P[-1] = ']';
+        }
+        J.close(P);
         if (Op == "const") {
           J.raw(",\"v\":\"");
           if (X.V.getActiveBits() < 64)
@@ -262,7 +274,7 @@ std::string Extractor::chain(const DILocation *D) {
   return S;
 }
 
-std::string Extractor::json(StringRef Id, unsigned Index, OptimizationLevel Level, bool Complete, bool OnDemand) {
+Json Extractor::json(StringRef Id, unsigned Index, OptimizationLevel Level, bool Complete, bool OnDemand) {
   Json J(Complete ? 4096 + 64 * G.N.size() + 32 * Insts.size() + 1024 * Effects.size() : 1024); // about what most take
   J.object([&] {
     J.attribute("schema", "pare.region_contract.v2");
@@ -415,7 +427,7 @@ std::string Extractor::json(StringRef Id, unsigned Index, OptimizationLevel Leve
     writeGlobals(J);
     writeUnaccounted(J);
   });
-  return J.text().str();
+  return J;
 }
 
 void Extractor::reasons(Json &J, StringRef Key, const std::vector<std::pair<int, Reason>> &List) {

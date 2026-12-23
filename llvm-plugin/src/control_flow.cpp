@@ -269,7 +269,6 @@ void Extractor::restore(Checkpoint &&C) {
   Role = std::move(C.Role);
   RoleNodes = std::move(C.RoleNodes);
   // Node numbers from Mark on will be given out again.
-  UndefBelow.resize(std::min(UndefBelow.size(), C.Graph));
   auto Stale = [&](int N) { return N >= Mark; };
   auto Purge = [&](auto &Set) {
     SmallVector<int, 32> Drop;
@@ -580,7 +579,6 @@ void Extractor::summarizeFunction() {
   Summing = false;
   if (!Ok) {
     G.rollback(Before);
-    UndefBelow.resize(std::min(UndefBelow.size(), Before));
   }
 }
 

@@ -116,6 +116,13 @@ public:
       Key |= uint64_t(uint8_t(S[I])) << (8 * I);
   }
   const char *text() const { return Text; }
+  // The name written at To, where 24 characters are free. Where it ends.
+  char *write(char *To) const {
+    std::memcpy(To, &Key, 8);
+    if (!(Key >> 56))
+      return To + (64 - countl_zero(Key) + 7) / 8;
+    return stpcpy(To + 8, Text + 8);
+  }
   uint64_t key() const { return Key; }
   friend bool operator==(const OpName &A, const OpName &B) { return A.Key == B.Key; }
   friend bool operator!=(const OpName &A, const OpName &B) { return A.Key != B.Key; }
@@ -151,7 +158,8 @@ struct Node {
   Operands A;
   unsigned Flags = 0;
   int Aux = -1;
-  bool Inv = true; // does not depend on the iteration (no phi, load or counter below it)
+  bool Inv = true;    // does not depend on the iteration (no phi, load or counter below it)
+  bool Undef = false; // is an undefined value, or one is below it
   APInt V = APInt(1, 0);
 };
 
@@ -159,18 +167,27 @@ class Graph {
 public:
   std::vector<Node> N;
 
+  Graph() {
+    N.reserve(128);
+    Hash.reserve(128);
+  }
+
   const Node &operator[](int I) const { return N[size_t(I)]; }
   bool full() const { return N.size() > MaxNodes; }
 
   // Forget every node made after the graph had M nodes.
   void rollback(size_t M) {
-    for (; N.size() > M; N.pop_back()) // the last one made is in nobody's way in the table
-      Table[slot(N.back())] = -1;
+    if (True >= int(M))
+      True = -1;
+    if (False >= int(M))
+      False = -1;
+    for (; N.size() > M; N.pop_back(), Hash.pop_back()) // the last one made is in nobody's way in the table
+      Table[slot(N.back(), Hash.back())] = -1;
   }
 
-  int cst(const APInt &V) { return intern({"const", V.getBitWidth(), {}, 0, -1, true, V}); }
+  int cst(const APInt &V) { return intern({"const", V.getBitWidth(), {}, 0, -1, true, false, V}); }
   int cst(unsigned W, uint64_t V) { return cst(APInt(W, V, false, true)); }
-  int leaf(OpName Op, unsigned W, int Aux, bool Inv) { return intern({Op, W, {}, 0, Aux, Inv}); }
+  int leaf(OpName Op, unsigned W, int Aux, bool Inv) { return intern({Op, W, {}, 0, Aux, Inv, Op == "undef"}); }
   bool isConst(int I) const { return (*this)[I].Op == "const"; }
   bool isTrue(int I) const { return isConst(I) && (*this)[I].W == 1 && (*this)[I].V.isOne(); }
   bool isFalse(int I) const { return isConst(I) && (*this)[I].W == 1 && (*this)[I].V.isZero(); }
@@ -179,13 +196,15 @@ public:
     if (int F = fold(Op, W, A, Flags); F >= 0)
       return F;
     Node X{Op, W, A, Flags, Aux};
-    for (int I : A)
+    for (int I : A) {
       X.Inv &= (*this)[I].Inv;
+      X.Undef |= (*this)[I].Undef;
+    }
     return intern(std::move(X));
   }
 
-  int tru() { return cst(1, 1); }
-  int fls() { return cst(1, 0); }
+  int tru() { return True >= 0 ? True : True = cst(1, 1); }
+  int fls() { return False >= 0 ? False : False = cst(1, 0); }
   int lnot(int A) { return mk("not", 1, {A}); }
   int land(int A, int B) { return mk("and", 1, {A, B}); }
   int ite(int C, int A, int B, unsigned Flags = 0) { return mk("ite", (*this)[A].W, {C, A, B}, Flags); }
@@ -204,34 +223,52 @@ private:
   // Where each term is: open addressing, a power of two of places, -1 where there is none.
   std::vector<int> Table = std::vector<int>(256, -1);
 
-  // The place of a term like X, or the free one where it belongs.
-  size_t slot(const Node &X) const {
+  std::vector<uint32_t> Hash; // of each term
+  int True = -1, False = -1;  // once they are there
+
+  static uint32_t hash(const Node &X) {
     uint64_t H = X.Op.key() ^ (uint64_t(X.W) << 32 | unsigned(X.Aux));
     for (uint64_t V : {uint64_t(unsigned(X.A[0])) << 32 | unsigned(X.A[1]), uint64_t(unsigned(X.A[2])) << 32 | X.Flags})
       H = (H ^ H >> 29) * 0x9e3779b97f4a7c15u + V;
-    const bool Const = X.Op == "const";
-    if (Const)
+    if (X.Op == "const")
       for (unsigned I = 0; I < X.V.getNumWords(); ++I)
         H = (H ^ H >> 29) * 0x9e3779b97f4a7c15u + X.V.getRawData()[I];
     H = (H ^ H >> 32) * 0xd6e8feb86659fd93u;
-    for (size_t I = (H ^ H >> 32) & (Table.size() - 1);; I = (I + 1) & (Table.size() - 1)) {
-      if (Table[I] < 0)
+    return uint32_t(H ^ H >> 32);
+  }
+  // The place of a term like X, or the free one where it belongs.
+  size_t slot(const Node &X, uint32_t H) const {
+    const size_t Mask = Table.size() - 1;
+    for (size_t I = H & Mask;; I = (I + 1) & Mask) {
+      const int K = Table[I];
+      if (K < 0)
         return I;
-      const Node &Y = (*this)[Table[I]];
-      if (Y.Op == X.Op && Y.W == X.W && Y.Flags == X.Flags && Y.Aux == X.Aux && Y.A == X.A && (!Const || Y.V == X.V))
+      if (Hash[size_t(K)] != H)
+        continue;
+      const Node &Y = N[size_t(K)];
+      if (Y.Op == X.Op && Y.W == X.W && Y.Flags == X.Flags && Y.Aux == X.Aux && Y.A == X.A && (X.Op != "const" || Y.V == X.V))
         return I;
     }
   }
   int intern(Node &&X) {
-    size_t At = slot(X);
+    const uint32_t H = hash(X);
+    size_t At = slot(X, H);
     if (Table[At] >= 0)
       return Table[At];
     if (N.size() * 2 >= Table.size()) { // the terms go in again in the order they were made, which `rollback` relies on
       Table.assign(Table.size() * 4, -1);
+      const size_t Mask = Table.size() - 1;
+      auto Free = [&](uint32_t H) {
+        size_t I = H & Mask;
+        while (Table[I] >= 0)
+          I = (I + 1) & Mask;
+        return I;
+      };
       for (size_t I = 0; I < N.size(); ++I)
-        Table[slot(N[I])] = int(I);
-      At = slot(X);
+        Table[Free(Hash[I])] = int(I);
+      At = Free(H);
     }
+    Hash.push_back(H);
     N.push_back(std::move(X));
     return Table[At] = int(N.size()) - 1;
   }
@@ -393,7 +430,8 @@ struct Callee {
 
   // One step: there is a complete contract of the whole function, `Id`.
   State Step = Open;
-  std::string Id, Line, Why;
+  std::string Id, Why;
+  Json Line;
   bool Bounded = false, CanPanic = false, PanicActs = false, Emitted = false;
   std::string PanicCallee;
   std::vector<unsigned> Returns;             // widths
@@ -471,13 +509,15 @@ struct FunctionInfo {
 
   explicit FunctionInfo(const Function &F);
   // The blocks that can run once B does, B included, or once B is over. By BasicBlock::getNumber().
-  const BitVector &from(const BasicBlock *B) { return reach(From, B, B); }
-  const BitVector &after(const BasicBlock *B) { return reach(After, B, nullptr); }
+  const BitVector &from(const BasicBlock *B) { return reach(*B, true); }
+  const BitVector &after(const BasicBlock *B) { return reach(*B, false); }
 
 private:
-  using Reach = std::map<const BasicBlock *, BitVector>;
-  Reach From, After;
-  static const BitVector &reach(Reach &Known, const BasicBlock *B, const BasicBlock *First);
+  // By block number. Sets nobody asked for yet are empty; `Next` is where the successors stand in `Edges`.
+  std::vector<BitVector> From, After;
+  std::vector<std::pair<unsigned, unsigned>> Next;
+  std::vector<unsigned> Edges;
+  const BitVector &reach(const BasicBlock &B, bool Itself);
 };
 
 // Valid only as long as no other pass runs.
@@ -694,8 +734,7 @@ public:
   int undefined(unsigned W, bool Turning);
   bool isUndef(int N) const { return G[N].Op == "undef"; }
   // Does an undefined value go into N? Remembered for each term, of which the operands always come first.
-  std::vector<bool> UndefBelow;
-  bool mentionsUndef(int N);
+  bool mentionsUndef(int N) const { return G[N].Undef; }
 
   bool constant(const Constant *C, Env &E, Nodes &Out);
 
@@ -1049,7 +1088,7 @@ public:
 
   static std::string chain(const DILocation *D);
 
-  std::string json(StringRef Id, unsigned Index, OptimizationLevel Level, bool Complete, bool OnDemand = false);
+  Json json(StringRef Id, unsigned Index, OptimizationLevel Level, bool Complete, bool OnDemand = false);
 
   void writeFallback(Json &J);
   void writeUnaccounted(Json &J) { reasons(J, "unaccounted", Unaccounted); }

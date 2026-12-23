@@ -137,13 +137,13 @@ struct ContractPass : PassInfoMixin<ContractPass> {
       S.AcyclicComplete += Ok;
       if (Ok && S.FunctionMode)
         E.summarizeFunction();
-      S.line(E.json((F.getName() + "#fn").str(), 0, Level, Ok));
+      S.line(E.json((F.getName() + "#fn").str(), 0, Level, Ok).text());
       return;
     }
     ++S.WithLoops;
     SmallPtrSet<const Loop *, 8> Covered;
     SmallVector<Loop *, 4> All = LI.getLoopsInPreorder();
-    std::vector<std::string> Lines(All.size());
+    std::vector<Json> Lines(All.size());
     std::vector<Callee *> Uses;
     for (size_t I = All.size(); I-- > 0;) { // children before their parents
       Loop *L = All[I];
@@ -173,11 +173,11 @@ struct ContractPass : PassInfoMixin<ContractPass> {
       if (Info) // last, since E holds pointers into the map
         Children[L] = std::move(*Info);
     }
-    for (const std::string &X : Lines)
-      S.line(X);
+    for (const Json &X : Lines)
+      S.line(X.text());
     if (S.Blocks)
-      for (const std::string &X : between(F, AM, LI, Children, Common, Ctx, Covered, Uses))
-        S.line(X);
+      for (const Json &X : between(F, AM, LI, Children, Common, Ctx, Covered, Uses))
+        S.line(X.text());
     for (Callee *X : Uses)
       Ctx->emit(*X);
     if (Ctx && S.wantsAcyclic(F)) {
@@ -187,14 +187,14 @@ struct ContractPass : PassInfoMixin<ContractPass> {
   }
   // The code around and between the loops of F. What turns out to have no terms only when it is evaluated is left out,
   // and everything split anew.
-  std::vector<std::string> between(Function &F, FunctionAnalysisManager &AM, LoopInfo &LI, ChildMap &Children, Shared &Common, CallGraphInfo *Ctx,
+  std::vector<Json> between(Function &F, FunctionAnalysisManager &AM, LoopInfo &LI, ChildMap &Children, Shared &Common, CallGraphInfo *Ctx,
                                    const SmallPtrSetImpl<const Loop *> &Covered, std::vector<Callee *> &Uses) {
     Sink &S = sink();
     SmallPtrSet<const Instruction *, 8> Refused;
     for (unsigned Try = 0;; ++Try) {
       Extractor Scout(F, nullptr, AM, LI, Children, Common, Ctx);
       std::vector<Segment> Parts = Scout.segments(Covered, Refused);
-      std::vector<std::string> Lines;
+      std::vector<Json> Lines;
       std::vector<Callee *> Called;
       unsigned Good = 0;
       size_t Before = Refused.size();
@@ -241,8 +241,14 @@ struct PostOptPass : PassInfoMixin<PostOptPass> {
   }
 
   void report(Function &F) {
-    DominatorTree DT(F);
-    LoopInfo LI(DT);
+    DominatorTree DT;
+    LoopInfo LI;
+    // Whatever the order of the blocks, a loop has an edge back to its own block or an earlier one.
+    const bool Loops = any_of(F, [](const BasicBlock &B) { return any_of(successors(&B), [&](const BasicBlock *S) { return S->getNumber() <= B.getNumber(); }); });
+    if (Loops) {
+      DT.recalculate(F);
+      LI.analyze(DT);
+    }
     struct Count {
       uint64_t Total = 0, Vector = 0;
     };
@@ -253,7 +259,7 @@ struct PostOptPass : PassInfoMixin<PostOptPass> {
         bool V = vectorial(I);
         ++All.Total;
         All.Vector += V;
-        if (const Loop *L = LI.getLoopFor(&B)) { // the innermost loop only
+        if (const Loop *L = Loops ? LI.getLoopFor(&B) : nullptr) { // the innermost loop only
           ++Per[L].Total;
           Per[L].Vector += V;
         }
@@ -269,14 +275,12 @@ struct PostOptPass : PassInfoMixin<PostOptPass> {
       Scalar += !V && !Mark;
       Kinds.push_back({L, V ? "vector" : Mark ? "remainder" : "scalar"});
     }
-    std::string S;
-    raw_string_ostream OS(S);
-    json::OStream J(OS);
+    Json J(512);
     J.object([&] {
       J.attribute("schema", "pare.llvm_post_opt.v1");
-      J.attribute("module", json::fixUTF8(F.getParent()->getModuleIdentifier()));
-      J.attribute("function", json::fixUTF8(F.getName()));
-      J.attribute("demangled", json::fixUTF8(demangle(F.getName().str())));
+      J.attribute("module", F.getParent()->getModuleIdentifier());
+      J.attribute("function", F.getName());
+      J.attribute("demangled", demangle(F.getName().str()));
       J.attribute("opt_level", Extractor::levelName(Level));
       J.attribute("scalar_loops", int64_t(Scalar));
       J.attribute("vectorized_loops", int64_t(Vectorized));
@@ -289,14 +293,14 @@ struct PostOptPass : PassInfoMixin<PostOptPass> {
           J.object([&] {
             J.attribute("kind", Kind);
             if (DebugLoc D = L->getStartLoc())
-              J.attribute("source", json::fixUTF8((D->getFilename() + ":" + Twine(D.getLine())).str()));
+              J.attribute("source", (D->getFilename() + ":" + Twine(D.getLine())).str());
             J.attribute("depth", int64_t(L->getLoopDepth()));
             J.attribute("insns", int64_t(Per[L].Total));
             J.attribute("vector_insns", int64_t(Per[L].Vector));
           });
       });
     });
-    sink().line(S);
+    sink().line(J.text());
   }
   static bool isRequired() { return true; }
 };

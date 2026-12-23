@@ -75,10 +75,13 @@ void Sink::flushLocked() {
 }
 
 void Sink::line(StringRef S) {
+  constexpr size_t Full = 1u << 20;
   std::lock_guard<std::mutex> G(Lock);
+  if (Buffer.capacity() < Full)
+    Buffer.reserve(Full + Full / 8);
   Buffer.append(S.data(), S.size());
   Buffer.push_back('\n');
-  if (Buffer.size() > (1u << 20))
+  if (Buffer.size() > Full)
     flushLocked();
 }
 

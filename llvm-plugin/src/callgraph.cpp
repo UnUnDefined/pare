@@ -490,8 +490,8 @@ void CallGraphInfo::emit(Callee &X) {
     if (Y.Emitted || Y.Line.empty())
       continue;
     Y.Emitted = true;
-    sink().line(Y.Line);
-    std::string().swap(Y.Line);
+    sink().line(Y.Line.text());
+    Y.Line = Json();
     ++*Y.Seen;
     if (Y.Kept)
       ++*Y.Kept;
