@@ -31,6 +31,8 @@ from .terms import SAMPLES, Builder, Term, closure, crc32c_table, evaluate, mask
 TIMEOUT_MS = 60000
 FIRST_MS = 100  # before lemmas and case splits are tried. Of the questions with a yes, one in twenty takes longer
 SPLITS = 6  # case splits and changes of variables in one proof
+STRICT_SMT = False  # True: both solvers also prove every step of the rewriter, and every goal as it was stated (strict.py)
+STRICT_LOG = collections.Counter()  # what they said
 PURSE = 2  # time limits spent on goals that stay open, before the next ones get FIRST_MS only
 SEEDS = 120  # sample inputs per region at most
 LARGE = 80  # terms in a question from which on its general form is asked first
@@ -53,9 +55,20 @@ class Stats:
 
 
 def _literals(b, hyps):
-    """Hypotheses split at conjunctions, and the map term id -> truth value they fix."""
-    out, known, stack = [], {}, list(reversed(hyps))
-    while stack:
+    """Hypotheses split at conjunctions, and the map term id -> truth value they fix. Of a choice of which one side is known
+    to be false, the other side is left."""
+    out, known, stack, choices = [], {}, list(reversed(hyps)), []
+    while stack or choices:
+        if not stack:
+            for h in choices:
+                side = [x for x in (h.args if h.op == "or" else [b.inv(x) for x in b.inv(h).args]) if known.get(x.id) is None or known[x.id].val]
+                if len(side) < 2:
+                    choices.remove(h)
+                    out.remove(h)
+                    stack = side or [b.const(1, 0)]
+                    break
+            else:
+                break
         h = stack.pop()
         if h.op == "and":
             stack.extend(reversed(h.args))
@@ -65,6 +78,8 @@ def _literals(b, hyps):
             continue
         elif h.id not in known:
             out.append(h)
+            if h.op == "or" or h.op == "xor" and b.inv(h).op == "and":
+                choices.append(h)
             known[h.id] = b.const(1, 1)
             known[b.inv(h).id] = b.const(1, 0)
         elif not known[h.id].val:  # h and not h
@@ -94,7 +109,7 @@ def _split_on(ts):
 def _learn(b, hyps, goal, moved=()):
     """A solver has just found values that meet the hypotheses and not the goal. As a sample they refute other goals."""
     asserts = [h for h in hyps if h.op != "const"] + ([b.inv(goal)] if goal.op != "const" else [])
-    if len(b.seeds) < SEEDS and session(b).new:
+    if b.many < SEEDS + SAMPLES and session(b).new:
         example = session(b).example(asserts, any(t.uses("lut") for t in asserts))
         for name, t in reversed(moved if example else ()):
             example.setdefault(name, run_terms([t], lambda s: example.get(s.val, 0), lambda *_: 0)[0])
@@ -417,7 +432,12 @@ def _without_division(b, ts):
 
 def falsified(b, hyps, goal):
     """A sample input that meets every hypothesis and not the goal."""
-    return any(not b.sample(j, [goal])[0] and all(b.sample(j, [h])[0] for h in hyps) for j in range(len(b.samples)))
+    left = ~b.truth(goal) & (1 << b.many) - 1
+    for h in hyps:
+        if not left:
+            return False
+        left &= b.truth(h)
+    return bool(left)
 
 
 def prove(b, hyps, goal, stats, splits=SPLITS, guess=None):
@@ -425,6 +445,8 @@ def prove(b, hyps, goal, stats, splits=SPLITS, guess=None):
     together get the time limit of a single question, and half of it again if that helped to make it smaller. For a
     mere `guess` it is that many milliseconds. Goals that stay open share a purse: a false claim comes back in every
     variant of a contract, and once some have cost that much, each of the others gets a short look."""
+    if goal.w != 1 or any(h.w != 1 for h in hyps):
+        raise ValueError("only something that is true or false can be proved or assumed")
     key = frozenset(h.id for h in hyps), goal.id
     done, given = b.answers.get(key, (None, 0))
     most = min(1.5 * TIMEOUT_MS, guess or float("inf"), max(FIRST_MS, PURSE * TIMEOUT_MS - b.wasted))
@@ -439,6 +461,8 @@ def prove(b, hyps, goal, stats, splits=SPLITS, guess=None):
         start = time.process_time()
         mine.until, mine.guess = start + most / 1000, guess is not None
         ok = _prove(b, hyps, goal, mine, splits)
+        if ok and STRICT_SMT:
+            b.judge(hyps, goal)
         b.wasted += 0 if ok else 1000 * (time.process_time() - start)
     b.answers[key] = SelfCheck(ok, [], mine), most
     stats.add(mine)
@@ -497,6 +521,11 @@ def _prove(b, hyps, goal, stats, splits):
         if moved:
             stats.moved += [moved[2]] if moved[2] else []
             return _prove(b, moved[0][:-1] + moved[1], moved[0][-1], stats, splits - 1)
+        product = _split_on([goal]) if goal.uses("mul") else None
+        while product is not None and product.op in ("and", "or", "xor"):  # one part of the condition at a time
+            product = product.args[0]
+        if product is not None and _by_cases(b, hyps, goal, stats, splits, product):  # in each case it is often the same product
+            return True
         if splits == SPLITS and not stats.guess and _ask(b, plain, goal, stats, 10 * FIRST_MS) == "unsat":
             return True  # splitting would repeat most of the work in every case
         choice = next((t for t in sorted(closure([goal, *plain]), key=lambda t: -t.id) if t.op == "ite" and t.w > 8 and t.args[0].op in ("ult", "slt")), None)
@@ -675,16 +704,25 @@ _shared = None
 def builder():
     """The builder in use, or a new one. A term means the same whoever built it: its symbols are free, and what was proved
     about them holds for all their values. So a goal that two claims have in common is proved once."""
-    return _shared if _shared is not None else Builder()
+    return _shared if _shared is not None else _new_builder()
+
+
+def _new_builder():
+    if not STRICT_SMT:
+        return Builder()
+    from . import strict
+    return strict.Watched()
 
 
 @contextlib.contextmanager
 def one_builder():
     global _shared
     old = _shared
-    _shared = old if old is not None else Builder()
+    _shared = old if old is not None else _new_builder()
     try:
         yield _shared
+        if STRICT_SMT and old is None:
+            STRICT_LOG.update(_shared.audit())
     finally:
         if old is None:  # nobody can ask for it any more. Its terms go now and do not wait for a garbage collection
             _shared.models.clear()

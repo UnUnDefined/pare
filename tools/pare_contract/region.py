@@ -15,12 +15,29 @@ import functools
 import hashlib
 import json
 
-from . import schema, verify
+from . import proof_cache, schema, verify
+
+
+def without_names(contract):
+    """The contract without its metadata, as canonical JSON: equal text, equal claims."""
+    return json.dumps({k: v for k, v in contract.items() if k != "metadata"}, sort_keys=True)
+
+
+def deep_digest(own, children):
+    """One digest for a region and everything it runs. `children`: region id -> their digests."""
+    return hashlib.sha256(json.dumps([own, sorted(children.items())]).encode()).hexdigest() if children else own
+
+
+def _tuples(x):
+    return tuple(map(_tuples, x)) if isinstance(x, list) else x
 
 
 @functools.lru_cache(256)
-def _checked(text):
-    return verify.check_self(json.loads(text))
+def _checked(text, limit, strict):
+    contract = json.loads(text)
+    write = lambda r: [r.ok, r.problems, [r.stats.queries, r.stats.sampled, r.stats.rewritten, r.stats.failed], r.lost]  # noqa: E731
+    read = lambda x: verify.SelfCheck(x[0], x[1], verify.Stats(*x[2]), list(map(_tuples, x[3])))  # noqa: E731
+    return proof_cache.answer(lambda: verify.check_self(contract), "check_self", without_names(contract), limit, strict, write=write, read=read)
 
 
 class RegionContract:
@@ -76,6 +93,16 @@ class RegionContract:
         """Regions this one runs as a single step (`loop_call`, `fn_call`). None for one without a contract."""
         return [self.regions.get(e["child" if e["kind"] == "loop_call" else "callee"]) for e in self.contract.get("effects", ()) if e["kind"] in schema.CALLS]
 
+    def below(self):
+        """All regions this one runs, and those that they run."""
+        out, stack = {}, [self]
+        while stack:
+            for r in stack.pop().children:
+                if r is not None and r.id not in out:
+                    out[r.id] = r
+                    stack.append(r)
+        return list(out.values())
+
     @property
     def llvm(self):
         """What the finished code of the function looks like: 'vectorized', 'scalar', or None if the
@@ -83,18 +110,23 @@ class RegionContract:
         return None if self.post_opt is None else "vectorized" if self.post_opt["is_vectorized"] else "scalar"
 
     def text(self):
-        """The contract without its metadata, as canonical JSON: equal text, equal claims."""
-        return json.dumps({k: v for k, v in self.contract.items() if k != "metadata"}, sort_keys=True)
+        return without_names(self.contract)
 
     @property
     def digest(self):
         return hashlib.sha256(self.text().encode()).hexdigest()
 
+    def deep(self, above=()):
+        """The digest of this region and of all it runs, however deep."""
+        inside = {e["child" if e["kind"] == "loop_call" else "callee"] for e in self.contract.get("effects", ()) if e["kind"] in schema.CALLS}
+        known = {name: self.regions.get(name) for name in inside}
+        return deep_digest(self.digest, {name: "missing" if r is None else "itself" if name in above else r.deep((*above, self.id)) for name, r in known.items()})
+
     def check(self):
         """`verify.check_self` on the contract as it is now, and for nested loops and called functions, whether
         what is said about them agrees with their own contracts. Remembered by content, so an edited contract is
         checked again."""
-        r = _checked(json.dumps(self.contract, sort_keys=True))
+        r = _checked(json.dumps(self.contract, sort_keys=True), verify.TIMEOUT_MS, verify.STRICT_SMT)
         wrong = self._child_problems()
         return verify.SelfCheck(False, r.problems + wrong, r.stats, r.lost + [("child",)] * len(wrong)) if wrong else r
 

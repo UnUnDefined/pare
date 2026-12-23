@@ -174,22 +174,15 @@ def rewrite(contract, changes):
 class StraightLine(RegionHack):
     """Functions without loops all of whose outputs are short formulas."""
     name = "straight_line"
+    whole = True
 
     def accepts(self, region):
         c = region.contract
         return not region.is_loop and len(c["body"]["nodes"]) <= 3000
 
     def propose(self, region):
-        law = laws.Law()
-        try:
-            with laws.deep():
-                phrasing = algebra.Phrasing(region.contract, law, all_or_nothing=True)  # with no carried values, "the shape" would say nothing at all
-                summary = phrasing.check()
-        except (laws.Refused, Unsupported, KeyError, ValueError):
-            return None
-        if summary["tier"] != "identified":
-            return None
-        return Candidate(self.name, laws.Law((), tuple(sorted(phrasing.found.items()))))
+        law = algebra.explain(region.contract)
+        return law and Candidate(self.name, law)
 
 
 class BranchlessCodec(RegionHack):

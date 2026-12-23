@@ -10,6 +10,7 @@ import hashlib
 import math
 import random
 
+LARGE = 3000  # terms, more than anybody would call a formula
 SAMPLES = 12  # inputs on which a claim is tried before any solver sees it
 
 
@@ -132,6 +133,45 @@ def evaluate(op, w, val, args, vals):
     raise ValueError(op)
 
 
+def evaluate_all(op, w, val, args, columns):
+    """`evaluate` on many inputs: a list of values for each argument, and one for the result."""
+    m = mask(w)
+    if len(columns) == 2:
+        a, b = columns
+        if op == "and":
+            return [x & y for x, y in zip(a, b)]
+        if op == "or":
+            return [x | y for x, y in zip(a, b)]
+        if op == "xor":
+            return [x ^ y ^ val for x, y in zip(a, b)]
+        if op == "ult":
+            return [int(x < y) for x, y in zip(a, b)]
+        if op == "mul":
+            return [x * y & m for x, y in zip(a, b)]
+        if op == "lin":
+            k, (c, d) = val
+            return [k + c * x + d * y & m for x, y in zip(a, b)]
+        if op == "concat":
+            n = args[1].w
+            return [x << n | y for x, y in zip(a, b)]
+    elif len(columns) == 1:
+        a, = columns
+        if op == "eq0":
+            return [int(not x) for x in a]
+        if op == "zext":
+            return list(a)
+        if op == "ext":
+            return [x >> val & m for x in a]
+        if op == "xor":
+            return [x ^ val for x in a]
+        if op == "lin":
+            k, (c,) = val
+            return [k + c * x & m for x in a]
+    elif op == "ite":
+        return [x if c else y for c, x, y in zip(*columns)]
+    return [evaluate(op, w, val, args, vals) for vals in zip(*columns)]
+
+
 @functools.lru_cache(None)
 def crc32c_table():
     out = []
@@ -168,20 +208,98 @@ def run_terms(ts, sym, select, memo=None):
     return [memo[t.id] for t in ts]
 
 
+class Inputs:
+    """Sample inputs, and what terms are worth on each of them. A row says what some symbols are. The others, and memory, follow from
+    its number "*" and their names: small numbers, things that look like pointers and the occasional extreme, so that hypotheses about
+    lengths and address ranges have a fair chance of being met. Rows can be added at the end at any time."""
+
+    def __init__(self, rows):
+        self.rows, self.columns, self.truths = rows, {}, {}  # term id -> its value in each row, and one number with a bit for each row where it is not 0
+
+    @staticmethod
+    def symbol(row, t):
+        if t.val in row:
+            return row[t.val] & mask(t.w)
+        r = random.Random(f"{row['*']}:{t.val}")
+        if t.w == 1:
+            return r.getrandbits(1)
+        kind = r.random()
+        if t.val == "K" or kind < 0.45:
+            return r.choice((0, 1, 2, 3, r.randrange(24))) & mask(t.w)
+        if kind < 0.9 and t.w == 64:
+            return r.randrange(1, 1 << 30) << 16
+        return r.choice((r.getrandbits(t.w), 1 << (t.w - 1), mask(t.w)))
+
+    @staticmethod
+    def byte(row, memory, addr):
+        r = random.Random(f"{row['*']}:{memory}:{addr}")
+        return r.randrange(4) if row["*"] % 3 == 0 else r.getrandbits(8)
+
+    def column(self, t):
+        """The values of a term in all rows. Worked out once, and further when there are more rows."""
+        n, columns, stack = len(self.rows), self.columns, [t]
+        while stack:
+            x = stack[-1]
+            old = columns.get(x.id, ())
+            have = len(old)
+            if have == n:
+                stack.pop()
+                continue
+            if x.op == "const":
+                new = [x.val] * (n - have)
+            elif x.op == "sym":
+                new = [self.symbol(row, x) for row in self.rows[have:]]
+            else:
+                todo = [a for a in x.args if len(columns.get(a.id, ())) < n]
+                if todo:
+                    stack.extend(todo)
+                    continue
+                below = [columns[a.id][have:] if have else columns[a.id] for a in x.args]
+                new = [self.byte(row, x.val, at) for row, at in zip(self.rows[have:], below[0])] if x.op == "select" else evaluate_all(x.op, x.w, x.val, x.args, below)
+            columns[x.id] = [*old, *new] if have else new
+            stack.pop()
+        return columns[t.id]
+
+    def truth(self, t):
+        """The rows in which a term is not 0, as the bits of one number."""
+        have, bits = self.truths.get(t.id, (0, 0))
+        if have != len(self.rows):
+            for j, v in enumerate(self.column(t)[have:], have):
+                if v:
+                    bits |= 1 << j
+            self.truths[t.id] = len(self.rows), bits
+        return bits
+
+    def where(self, ts):
+        """The rows in which all of these hold, as the bits of one number."""
+        bits = (1 << len(self.rows)) - 1
+        for t in ts:
+            bits &= self.truth(t)
+            if not bits:
+                break
+        return bits
+
+
 class Builder:
     """Terms are unique per builder, so equality of terms is identity."""
 
     def __init__(self):
         self.table = {}
         self.count = 0
-        self.samples = [{} for _ in range(SAMPLES)]  # term id -> value, per sample input
-        self.seeds = []  # more sample inputs, as symbol name -> value: ones that are known to meet the hypotheses
+        self.samples = Inputs([{"*": j} for j in range(SAMPLES)])  # and later, with `seed`, some that are known to meet the hypotheses
         self.answers = {}  # (hypotheses, goal) -> what verify.prove found out
         self.models = {}  # what laws.Model knows about a contract, whatever is claimed about it
         self.cut = {}  # (term id, first bit, bits) -> those bits of it
         self.wasted = 0  # ms that verify.prove spent on goals that stayed open
         self.free = {}  # term id -> ids of the symbols and arrays below it
+        self.big = {}  # term id -> is it made of more than LARGE terms?
+        self.kinds = {}  # what laws.Reader.size counts: (operator, kinds of its operands) -> number
         self.session = None  # solvers.Session, from the first question on
+
+    def large(self, t):
+        if t.id not in self.big:
+            self.big[t.id] = any(self.big.get(a.id) for a in t.args) or more_than(LARGE, [t])
+        return self.big[t.id]
 
     def symbols(self, t):
         stack = [t]
@@ -197,35 +315,34 @@ class Builder:
             stack.pop()
         return self.free[t.id]
 
+    many = property(lambda self: len(self.samples.rows))
+
+    def column(self, t):
+        return self.samples.column(t)
+
+    def truth(self, t):
+        return self.samples.truth(t)
+
+    def where(self, ts):
+        return self.samples.where(ts)
+
     def sample(self, j, ts):
-        """Values of terms on sample input j. An input is fixed by j and the names of the symbols: small
-        numbers, things that look like pointers and the occasional extreme, so that hypotheses about
-        lengths and address ranges have a fair chance of being met. The seeds are numbered after those."""
-        seed = self.seeds[j - SAMPLES] if j >= SAMPLES else {}
-
-        def sym(t):
-            if t.val in seed:
-                return seed[t.val]
-            r = random.Random(f"{j}:{t.val}")
-            if t.w == 1:
-                return r.getrandbits(1)
-            kind = r.random()
-            if t.val == "K" or kind < 0.45:
-                return r.choice((0, 1, 2, 3, r.randrange(24)))
-            if kind < 0.9 and t.w == 64:
-                return r.randrange(1, 1 << 30) << 16
-            return r.choice((r.getrandbits(t.w), 1 << (t.w - 1), mask(t.w)))
-
-        def select(memory, addr):
-            r = random.Random(f"{j}:{memory}:{addr}")
-            return r.randrange(4) if j % 3 == 0 else r.getrandbits(8)
-
-        return run_terms(ts, sym, select, self.samples[j])
+        return [self.samples.column(t)[j] for t in ts]
 
     def seed(self, rows):
         """Rows of symbol name -> value to try from now on, on top of the usual samples."""
-        self.seeds += rows
-        self.samples += [{} for _ in rows]
+        self.samples.rows += [{"*": self.many + i, **row} for i, row in enumerate(rows)]
+
+    def breed(self, ts, want, change):
+        """More samples on which all of these hold, up to `want`: those that there are, with a few values changed. `change(row)`
+        makes the change. Costs a fraction of a question to a solver."""
+        some = self.where(ts)
+        bases = [j for j in range(self.many) if some >> j & 1]
+        if not bases or len(bases) >= want:
+            return
+        rows = [change(dict(self.samples.rows[bases[i % len(bases)]])) for i in range(4 * want)]
+        good = Inputs(rows).where(ts)
+        self.samples.rows += [row for i, row in enumerate(rows) if good >> i & 1][:want - len(bases)]
 
     def _raw(self, op, w, args=(), val=None):
         key = (op, w, tuple(a.id for a in args), val)
@@ -413,8 +530,13 @@ class Builder:
                 lo = (y.val & -y.val).bit_length() - 1
                 if not (y.val >> lo) & (y.val >> lo) + 1:  # a run of ones: some bits of x, in their place
                     return self.scale(self.zext(self.ext(x, lo, y.val.bit_length() - lo), y.w), 1 << lo)
-        if a.w == 1 and self.inv(a) is b:
-            return self.const(1, 0)
+        if a.w == 1:
+            if self.inv(a) is b:
+                return self.const(1, 0)
+            for x, y in ((a, b), (b, a)):
+                z = self._under(y, x)
+                if z is not y:
+                    return self.and_(x, z)
         return self._mk("and", a.w, sorted((a, b), key=lambda t: t.id))
 
     def or_(self, a, b):
@@ -423,9 +545,30 @@ class Builder:
         for x, y in ((a, b), (b, a)):
             if y.op == "const" and y.val in (0, mask(y.w)):
                 return y if y.val else x
-        if a.w == 1 and self.inv(a) is b:
-            return self.const(1, 1)
+        if a.w == 1:
+            if self.inv(a) is b:
+                return self.const(1, 1)
+            for x, y in ((a, b), (b, a)):
+                z = self._under(y, self.inv(x))
+                if z is not y:
+                    return self.or_(x, z)
         return self._mk("or", a.w, sorted((a, b), key=lambda t: t.id))
+
+    def _under(self, t, fact, deep=2):
+        """What is left of a condition where another one holds."""
+        if t is fact:
+            return self.const(1, 1)
+        if self.inv(t) is fact:
+            return self.const(1, 0)
+        if not deep:
+            return t
+        if t.op == "xor" and len(t.args) == 1:
+            x = self._under(t.args[0], fact, deep)
+            return t if x is t.args[0] else self.inv(x)
+        if t.op in ("and", "or"):
+            x, y = (self._under(a, fact, deep - 1) for a in t.args)
+            return t if x is t.args[0] and y is t.args[1] else self.and_(x, y) if t.op == "and" else self.or_(x, y)
+        return t
 
     def all(self, ts):
         r = self.const(1, 1)
@@ -492,8 +635,39 @@ class Builder:
             up = a.val[1][0].bit_length() - 1
             low = min(max(up - lo, 0), w)
             return self.concat(*([self.ext(a.args[0], max(lo - up, 0), w - low)] if low < w else []), *([self.const(low, 0)] if low else []))
-        wrapped = self._carry(a, lo) if a.op == "lin" and w == 1 else None
-        return self._mk("ext", w, [a], lo) if wrapped is None else wrapped
+        above = (self._above(a, lo, w) or w == 1 and self._carry(a, lo)) if a.op == "lin" else None
+        return above or self._mk("ext", w, [a], lo)
+
+    def _above(self, t, lo, w):
+        """Bits of a sum, if what is below them adds up to less than one of them: a sum of the higher parts. A factor
+        that is several numbers side by side is taken apart if that helps. None if something may carry over."""
+        c, atoms, low = t.val[0], list(zip(t.val[1], t.args)), mask(lo)
+        for apart in (False, True):
+            if apart:
+                atoms = [(k << at & mask(t.w), y) for k, x in atoms for at, y in self._side_by_side(x)]
+            if (c & low) + sum((k & low) * self.most(x) for k, x in atoms if k & low) <= low:
+                r = self.const(w, c >> lo)
+                for k, x in atoms:
+                    if k >> lo & mask(w):
+                        r = self.combine(r, 1, self.ext(x, 0, w), k >> lo)
+                return r
+        return None
+
+    def _side_by_side(self, x):
+        """Numbers with their places that add up to x and do not overlap."""
+        w, y, out, at = x.w, x.args[0] if x.op == "zext" else x, [], 0
+        if y.op == "concat":
+            for part in reversed(y.args):
+                out.append((at, self.zext(part, w)))
+                at += part.w
+        elif y.op == "and" and "const" in (y.args[0].op, y.args[1].op):
+            m, z = (y.args[0].val, y.args[1]) if y.args[0].op == "const" else (y.args[1].val, y.args[0])
+            while m >> at:
+                at += (m >> at & -(m >> at)).bit_length() - 1
+                n = (~(m >> at) & (m >> at) + 1).bit_length() - 1  # so many ones follow each other
+                out.append((at, self.zext(self.ext(z, at, n), w)))
+                at += n
+        return out or [(0, x)]
 
     def _carry(self, t, n):
         """Bit n of the sum or difference of two n-bit values, which says if it wrapped, or None for another sum."""
@@ -549,6 +723,8 @@ class Builder:
             return self.const(1, not d.val)
         if d.op == "zext":
             return self.eq(d.args[0], self.const(d.args[0].w, 0))
+        if d.op == "or":  # nothing is set in x | y if nothing is set in x and nothing in y
+            return self.and_(*(self.eq(x, self.const(d.w, 0)) for x in d.args))
         # x * 2^s == c where x is zero-extended compares the narrow value
         c, atoms = self._parts(d)
         if len(atoms) == 1:
@@ -610,6 +786,21 @@ class Builder:
             if a.op == "const":
                 return self.or_(c, b) if a.val else self.and_(self.inv(c), b)
             return self.or_(self.inv(c), a) if b.val else self.and_(c, a)
+        for x, y, holds in ((a, b, c), (b, a, self.inv(c))):  # a choice inside a choice
+            if x.op == "ite":
+                d, p, q = x.args
+                e = self._under(d, holds)
+                if e.op == "const":
+                    x = p if e.val else q
+                elif p is y:  # y unless both hold
+                    return self.ite(self.and_(holds, self.inv(e)), q, y)
+                elif q is y:
+                    return self.ite(self.and_(holds, e), p, y)
+                elif e is not d:
+                    x = self.ite(e, p, q)
+                else:
+                    continue
+                return self.ite(c, x, y) if holds is c else self.ite(c, y, x)
         if c.op in ("ult", "slt") and a.op != "const" and b.op != "const" and a.id > b.id:
             x, y = c.args  # min(x, y) = min(y, x), and the same for max
             if (a is x and b is y) or (a is y and b is x):
@@ -786,8 +977,6 @@ class Builder:
             ov = self.inv(self.eq(r, wide(low, big)))
             if op.endswith("_ov"):
                 return ov
-            if not sgn:
-                return self.ite(ov, self.const(n, mask(n) if kind == "add" else 0), low)
             top = self.const(n, 1 << (n - 1))
             return self.ite(ov, self.ite(self.ext(r, big - 1, 1), top, self.inv(top)), low)
         raise ValueError(f"operator {op}")

@@ -141,6 +141,8 @@ def _table(t, offset, lines, fresh, tables, exact):
         name = f"tab_{t.val[0]}_{t.w // 8}"
         tables.add((name, t.w))
         return f"({name} {offset})"
+    if t.args[0].op == "const":
+        return _bv(table_value(t.val[1], t.w // 8, t.args[0].val), t.w)
     found = _entries(t)
     if found is None:
         raise Unsupported("table index is not a narrow zero-extended value")
@@ -421,6 +423,8 @@ def _lower(to, t, a, inner, exact):
         return to.binary(op, *a)
     if not exact:
         return to.call(f"tab_{t.val[0]}_{w // 8}", w, a[0])
+    if t.args[0].op == "const":
+        return to.const(table_value(t.val[1], w // 8, t.args[0].val), w)
     found = _entries(t)
     if found is None:
         raise Unsupported("table index is not a narrow zero-extended value")

@@ -6,10 +6,12 @@
 Everything runs against `rustc -Zllvm-plugins` or the matching `opt`. Work files go to target/.
 """
 import ast
+import collections
 import copy
 import ctypes as ct
 import functools
 import hashlib
+import inspect
 import json
 import multiprocessing
 import os
@@ -25,7 +27,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from pare_contract import algebra, audit, census, fingerprint, hacks, isa, laws, recognize, region, schema, verify  # noqa: E402
+from pare_contract import algebra, audit, census, fingerprint, hacks, isa, laws, recognize, region, schema, solvers, strict, terms, verify  # noqa: E402
+from pare_contract.terms import mask  # noqa: E402
 
 ONLY = ""  # name filter from the command line
 
@@ -1364,6 +1367,323 @@ def job_random_proofs():
             if all(term_value(h, env, memo) for h in hyps) and not term_value(goal, env, memo):
                 wrong.append((trial, env))
     return accepted, wrong
+
+
+RULE_WIDTHS = 1, 8, 16, 32, 64
+
+
+def smt_meaning(op, w, n, m):
+    """(what an operator of the schema means on x, y and z, when it is defined), as SMT-LIB text written without
+    looking at the verifier. w: bits of the result, n and m: of
+    the first two operands."""
+    num = lambda v, k=n: f"(_ bv{v % (1 << k)} {k})"  # noqa: E731
+    bit = lambda c: f"(ite {c} #b1 #b0)"  # noqa: E731
+    big, top = 2 * n + ("mul" not in op), 1 << n - 1  # wide enough for the exact result
+    wide = {s: [f"((_ {how}_extend {big - n}) {v})" for v in "xyz"] for s, how in (("u", "zero"), ("s", "sign"))}
+    exact = lambda s, kind: f"(bv{kind} {wide[s][0]} {wide[s][1]})"  # noqa: E731
+    lo = {"u": (0, 2 * top - 1), "s": (-top, top - 1)}
+    low = lambda r: f"((_ extract {n - 1} 0) {r})"  # noqa: E731
+    fits, whole = f"(bvult y {num(w)})" if w < 1 << n else "true", "true"
+    if op in ("add", "gep"):
+        return "(bvadd x y)", whole
+    if op in ("sub", "mul", "and", "or", "xor"):
+        return f"(bv{op} x y)", whole
+    if op in ("udiv", "urem", "sdiv", "srem"):
+        return f"(bv{op} x y)", f"(and (distinct y {num(0)}) {'true' if op[0] == 'u' else f'(not (and (= x {num(top)}) (= y {num(-1)})))'})"
+    if op in ("shl", "lshr", "ashr"):
+        return f"(bv{op} x y)", fits
+    if op in ("ushl_sat", "sshl_sat"):  # the shift done in a width that holds every bit of it
+        s, far = op[0], 2 * n + 1
+        v, k = f"((_ {'zero' if s == 'u' else 'sign'}_extend {n + 1}) x)", f"((_ zero_extend {n + 1}) y)"
+        r = f"(bvshl {v} {k})"
+        return f"(ite (bvslt {r} {num(lo[s][0], far)}) {num(lo[s][0])} (ite (bvsgt {r} {num(lo[s][1], far)}) {num(lo[s][1])} {low(r)}))", fits
+    if op in ("umin", "umax", "smin", "smax"):
+        return f"(ite (bv{op[0]}{'le' if op[1:] == 'min' else 'ge'} x y) x y)", whole
+    if op.endswith("_ov") or op.endswith("_sat"):
+        r = exact(op[0], op[1:4])
+        if op[1:] == "mul_ov":  # job_operators shows that this is the same as being out of range
+            return bit(f"(distinct {r} ((_ {'zero' if op[0] == 'u' else 'sign'}_extend {n}) {low(r)}))"), whole
+        under, over = (f"(bvslt {r} {num(lo[op[0]][0], big)})", f"(bvsgt {r} {num(lo[op[0]][1], big)})")
+        return (bit(f"(or {under} {over})") if op.endswith("_ov") else f"(ite {under} {num(lo[op[0]][0])} (ite {over} {num(lo[op[0]][1])} {low(r)}))"), whole
+    if op in ("eq", "ne"):
+        return bit("(= x y)" if op == "eq" else "(distinct x y)"), whole
+    if op[1:] in ("lt", "le", "gt", "ge"):
+        return bit(f"(bv{op} x y)"), whole
+    if op in ("zext", "sext"):
+        return f"((_ {'zero' if op == 'zext' else 'sign'}_extend {w - n}) x)", whole
+    if op == "trunc":
+        return f"((_ extract {w - 1} 0) x)", whole
+    if op in ("ctpop", "ctlz", "cttz"):
+        bits = [f"(= ((_ extract {i} {i}) x) #b1)" for i in range(n)]
+        if op == "ctpop":
+            ones = [f"((_ zero_extend {n - 1}) ((_ extract {i} {i}) x))" for i in range(n)]
+            return functools.reduce(lambda r, x: f"(bvadd {r} {x})", ones), whole
+        r = num(n)
+        for i, c in enumerate(reversed(bits) if op == "cttz" else bits):  # the test made last comes first
+            r = f"(ite {c} {num(n - 1 - i)} {r})"
+        return r, whole
+    if op in ("bswap", "bitreverse"):
+        k = 8 if op == "bswap" else 1
+        parts = [f"((_ extract {i + k - 1} {i}) x)" for i in range(0, n, k)]
+        return parts[0] if len(parts) == 1 else f"(concat {' '.join(parts)})", whole
+    if op == "crc32c":  # one bit after the other
+        bits = m
+        text = f"c{bits}"
+        for i in reversed(range(bits)):
+            text = f"(let ((c{i + 1} (bvxor (bvlshr c{i} {num(1)}) (ite (= (bvxor ((_ extract 0 0) c{i}) ((_ extract {i} {i}) y)) #b1) {num(0x82f63b78)} {num(0)})))) {text})"
+        return f"(let ((c0 x)) {text})", whole
+    if op in ("fshl", "fshr"):
+        both, k = "(concat x y)", f"((_ zero_extend {n}) (bvurem z {num(n)}))"
+        return (f"((_ extract {2 * n - 1} {n}) (bvshl {both} {k}))" if op == "fshl" else f"((_ extract {n - 1} 0) (bvlshr {both} {k}))"), whole
+    return {"not": "(bvnot x)", "freeze": "x", "abs": f"(ite (bvslt x {num(0)}) (bvneg x) x)", "ite": "(ite (= x #b1) y z)"}[op], whole
+
+
+SMT_FLAGS = {  # (operator, flag) -> when the result is not poison, on x and y of width n
+    ("add", "nuw"): "u", ("add", "nsw"): "s", ("sub", "nuw"): "u", ("sub", "nsw"): "s", ("mul", "nuw"): "u", ("mul", "nsw"): "s",
+    ("shl", "nuw"): "(= (bvlshr (bvshl x y) y) x)", ("shl", "nsw"): "(= (bvashr (bvshl x y) y) x)", ("or", "disjoint"): "(= (bvand x y) {zero})",
+    ("zext", "nneg"): "(bvsge x {zero})", ("trunc", "nuw"): "(= ((_ zero_extend {more}) ((_ extract {last} 0) x)) x)", ("trunc", "nsw"): "(= ((_ sign_extend {more}) ((_ extract {last} 0) x)) x)",
+    ("gep", "nuw"): "(bvule (bvadd ((_ zero_extend 2) x) ((_ zero_extend 2) y)) (_ bv{full} {two}))",
+    ("gep", "inbounds"): "g", ("gep", "nusw"): "g",
+}
+
+
+def flag_meaning(op, flag, w, n):
+    f, big = SMT_FLAGS[op, flag], 2 * n + (op != "mul")
+    if f == "g":  # an unsigned address plus a signed distance
+        r = "(bvadd ((_ zero_extend 2) x) ((_ sign_extend 2) y))"
+        return f"(and (bvsge {r} (_ bv0 {n + 2})) (bvsle {r} (_ bv{mask(n)} {n + 2})))"
+    if f in ("u", "s"):
+        low, high = (0, mask(n)) if f == "u" else (-(1 << n - 1), (1 << n - 1) - 1)
+        x, y = (f"((_ {'zero' if f == 'u' else 'sign'}_extend {big - n}) {v})" for v in "xy")
+        r = f"(bv{op} {x} {y})"
+        if op == "mul" and f == "u":
+            return f"(bvule {r} (_ bv{high} {big}))"
+        return f"(and (bvsge {r} (_ bv{low % (1 << big)} {big})) (bvsle {r} (_ bv{high} {big})))"
+    return f.format(zero=f"(_ bv0 {n})", more=n - w, last=w - 1, full=mask(n), two=n + 2)
+
+
+def ask_text(terms_, named, assertions):
+    """The answer of both solvers to: all of these terms are 1, where x, y, z in the SMT-LIB `assertions` are the terms `named`."""
+    text = solvers.smtlib(terms_, True).replace("(check-sat)\n", "")
+    lets = [f"(define-fun {v} () (_ BitVec {t.w}) {f'(_ bv{t.val} {t.w})' if t.op == 'const' else f't{t.id}'})" for v, t in named.items()]
+    known = {t.id for t in terms.closure(terms_)}
+    lets = [f"(declare-const t{t.id} (_ BitVec {t.w}))" for t in {t.id: t for t in named.values()}.values() if t.op != "const" and t.id not in known] + lets
+    return solvers.refute(text + "\n".join(lets + [f"(assert {a})" for a in assertions] + ["(check-sat)"]) + "\n", 5000)
+
+
+def operator_cases(b, w):
+    """(operator, result width, operands): all of them symbols, and with a constant in each place that a rule may look at."""
+    x, y, z, c = (b.sym(n, k) for n, k in (("x", w), ("y", w), ("z", w), ("c", 1)))
+    consts = [b.const(w, v) for v in sorted({v & mask(w) for v in (0, 1, 3, w - 1, w // 2, 1 << w - 1, mask(w), mask(w) >> 1)})]
+    for op, shape in schema.OPS.items():
+        if op == "bswap" and w % 16 or op == "crc32c" and w != 32:
+            continue
+        if op == "crc32c":  # a byte. More bytes are several such steps, see test_crc32c_of_more_bytes
+            yield op, w, [x, b.sym("data", 8)]
+            continue
+        if shape == "*":
+            yield from ((op, k, [x]) for k in ((w + 1, w + 8, 2 * w) if op != "trunc" else sorted({1, w // 2, w - 1} - {0, w})))
+        elif len(shape) == 1:
+            yield op, w, [x]
+        elif shape == "1WW":
+            yield op, w, [c, y, z]
+        else:
+            r = 1 if shape == "==" else w
+            yield op, r, [x, y, z][:len(shape)]
+            if op.endswith("mul_ov") and w > 16:  # with other factors this is hard, and says nothing that 16 bits do not
+                yield from ((op, r, [x, b.const(w, v)]) for v in (0, 1, 2, 3, 1 << w - 1))
+                continue
+            if len(shape) == 3:
+                yield from ((op, r, [x, y, k]) for k in consts)
+            else:
+                yield from ((op, r, a) for k in consts for a in ([x, k], [k, y]))
+                yield op, r, [x, x]
+
+
+def job_operators(w, part=0, parts=1):
+    """What `Builder.apply` and `Builder.no_poison` make of every operator, against its meaning in SMT-LIB:
+    (questions asked, those that were not answered `unsat` by both)."""
+    asked, wrong = 0, []
+    b = terms.Builder()
+    for how, less, most, least in (("zero", "u", mask(w), 0), ("sign", "s", mask(w) >> 1, -(1 << w - 1))):  # a number of 2 * w bits fits in w bits when it is in range
+        fits = f"(and (bv{less}ge r (_ bv{least % (1 << 2 * w)} {2 * w})) (bv{less}le r (_ bv{most} {2 * w})))"
+        asked += 1
+        if ask_text([], {"r": b.sym("r", 2 * w)}, [f"(distinct {fits} (= r ((_ {how}_extend {w}) ((_ extract {w - 1} 0) r))))"]) != "unsat":
+            wrong.append(f"{less}mul_ov")
+    for op, r, a in list(operator_cases(b, w))[part::parts]:
+        named = dict(zip("xyz", a))
+        value, defined = smt_meaning(op, r, a[0].w, a[1].w if len(a) > 1 else 0)
+        made = b.apply(op, r, a)
+        want = b.sym(f"want{r}", r)
+        asked += 1
+        answer = ask_text([b.inv(b._raw("eq0", 1, [b._raw("lin", r, [made, want], (0, (1, mask(r))))]))], {**named, "want": want}, [f"(= want {value})", defined])
+        if answer != "unsat":
+            wrong.append((op, r, a, answer))
+        for flag in [f for o, f in SMT_FLAGS if o == op]:
+            asked += 1
+            holds = b.no_poison(op, r, a, [flag])
+            answer = ask_text([b._raw("xor", 1, [holds], 1)] if holds.op != "const" else [b.const(1, 1 - holds.val)], named, [flag_meaning(op, flag, r, a[0].w), defined])
+            if answer != "unsat":
+                wrong.append((op, flag, r, a, answer))
+    return asked, [repr(x) for x in wrong]
+
+
+REWRITER = ("_lin", "_leaves", "_both", "_each", "_fixed", "most", "combine", "scale", "mul", "_factors", "xor", "inv", "and_", "or_", "_under", "ext", "_ext", "_above", "_side_by_side",
+            "_carry", "zext", "sext", "concat", "eq", "_key", "ult", "ule", "slt", "ite", "_mk", "apply")  # methods of Builder that decide what a term is written as
+
+
+def lines_reached(run):
+    """run() and the lines of the rewriter that it never came to."""
+    codes = {}
+    for name in REWRITER:
+        code = inspect.unwrap(inspect.getattr_static(terms.Builder, name))
+        code = getattr(code, "__func__", code).__code__
+        codes[code] = {line for *_, line in code.co_lines() if line and line != code.co_firstlineno}
+    m, seen = sys.monitoring, set()
+    m.use_tool_id(m.COVERAGE_ID, "rules")
+    try:
+        m.register_callback(m.COVERAGE_ID, m.events.LINE, lambda code, line: seen.add(line) or m.DISABLE)
+        for code in codes:
+            m.set_local_events(m.COVERAGE_ID, code, m.events.LINE)
+        out = run()
+    finally:
+        m.free_tool_id(m.COVERAGE_ID)
+    return out, sorted({line for lines in codes.values() for line in lines} - seen)
+
+
+def provoke(b, rng, w, turns):
+    """Random terms, made of what the rules look for: equal parts, constants next to each other, choices by one condition, bytes
+    side by side, sums that may carry."""
+    half = max(1, w // 2)
+    syms = [b.sym(n, k) for n, k in (("x", w), ("y", w), ("z", w), ("c", 1), ("d", 1), ("h", half), ("g", half), ("u", 8), ("v", 8))]
+    pool = syms + [b.const(w, k) for k in (0, 1, 3, 1 << w - 1, mask(w), rng.getrandbits(w))]
+    table = bytes(rng.getrandbits(8) for _ in range(64))
+    for _ in range(turns):
+        x, c = rng.choice(pool), rng.choice([t for t in pool if t.w == 1])
+        same = [t for t in pool if t.w == x.w]
+        y, z = rng.choice(same), rng.choice(same)
+        n, some = x.w, b.const(x.w, rng.choice((1, 2, 3, 5, 7, 8, 10, 100, 1 << x.w - 1, mask(x.w), 0xff, rng.getrandbits(x.w))))
+        k = rng.choice((1, -1, 2, 3, -5, 4, 1 << n // 2, -(1 << n // 2)))
+        make = rng.choice((
+            lambda: b.combine(x, rng.choice((1, -1, 3)), y, k),
+            lambda: b.combine(b.zext(x, 2 * n), 1, b.zext(y, 2 * n), rng.choice((1 << n, 1 << n + 2, 1, -1, 1 << n - 1))),
+            lambda: b.ext(b.combine(b.combine(b.zext(x, n + rng.choice((1, 8))), 1, b.zext(y, n + 8), 1) if n > 200 else b.add(b.zext(x, n + 1), b.scale(b.zext(y, n + 1), rng.choice((1, -1)))), 1, b.const(n + 1, rng.choice((0, 0, 1, 3, mask(n), 1 << n))), 1), n, 1),
+            lambda: b.ite(c, x, y), lambda: b.ite(c, x, some), lambda: b.ite(rng.choice([t for t in pool if t.w == 1]), b.ite(c, x, y), rng.choice((x, y, z))),
+            lambda: b.add(b.ite(c, x, y), b.ite(c, y, z)), lambda: b.sub(b.add(b.ite(c, b.add(x, some), x), y), x),
+            lambda: b.ext(x, *(lambda lo: (lo, rng.randrange(1, n - lo + 1)))(rng.randrange(n))), lambda: b.zext(x, n + rng.choice((0, 1, 8))), lambda: b.sext(x, n + rng.choice((0, 1, 8))),
+            lambda: b.concat(x, rng.choice(pool)), lambda: b.concat(b.const(3, rng.choice((0, 5))), b.const(2, 1), x), lambda: (lambda lo: b.concat(b.ext(x, lo, n - lo), b.ext(x, 0, lo)))(rng.randrange(1, n)) if n > 1 else x,
+            lambda: b.eq(x, y), lambda: b.eq(x, some), lambda: b.eq(b.zext(x, n + 4), b.const(n + 4, 0)), lambda: b.eq(b.combine(x, 3, y, 6), b.scale(z, 9)), lambda: b.eq(b.scale(b.zext(x, n + 4), 4), b.const(n + 4, rng.choice((4, 6, 8)))),
+            lambda: b.ult(x, y), lambda: b.ult(x, some), lambda: b.ult(some, x), lambda: b.ult(b.const(n, b.most(x)), x), lambda: b.ult(x, b.const(n, b.most(x))), lambda: b.ule(x, some), lambda: b.slt(x, y),
+            lambda: b.ult(b.ite(c, some, b.const(n, 1)), y), lambda: b.ult(b.ite(c, some, b.const(n, 1)), b.const(n, 2)), lambda: b.ult(b.const(n, 1), b.ite(c, some, b.const(n, 0))),
+            lambda: b.ite(b.ult(x, y), y, x), lambda: b.ite(b.ult(y, x), y, x), lambda: b.and_(x, some), lambda: b.and_(x, y), lambda: b.or_(x, y), lambda: b.or_(b.and_(x, y), rng.choice((x, z))), lambda: b.xor(x, y, some), lambda: b.xor(x, y),
+            lambda: b.and_(c, b.or_(rng.choice((c, b.inv(c), b.eq(x, y))), b.and_(rng.choice([t for t in pool if t.w == 1]), b.inv(c)))),
+            lambda: b.mul(b.add(x, some), y), lambda: b.mul(x, b.mul(y, z)), lambda: b.apply("mul", n, [x, y]), lambda: b.mul(x, some),
+            lambda: b.sub(x, b.mul(b.apply("udiv", n, [x, some]), some)) if some.val else x, lambda: b.apply(rng.choice(("udiv", "urem")), n, [x, some]) if some.val else x,
+            lambda: b.apply(rng.choice(("shl", "lshr", "ashr")), n, [x, b.const(n, rng.randrange(n + 2))]), lambda: b.ext(b.scale(x, 1 << n // 2), rng.randrange(n), 1),
+            lambda: b.ext(b.combine(b.zext(b.concat(x, y), 2 * n + 2), 1 << n // 2, b.zext(z, 2 * n + 2), 1), n // 2, n), lambda: b.ext(b.add(b.scale(b.zext(b.and_(x, b.const(n, rng.getrandbits(n))), n + 9), 4), b.const(n + 9, 3)), 2, n),
+            lambda: b.zext(b.lut(table, 1, b.zext(b.ext(x, 0, min(n, 6)), 64)), max(n, 8)) if n < 64 else x,
+            lambda: random_operator(b, rng, x, y, z)))
+        t = make()
+        if t.w <= 130:
+            pool.append(t)
+    return pool
+
+
+def random_operator(b, rng, x, y, z):
+    op = rng.choice([o for o, shape in schema.OPS.items() if shape in ("WW", "==", "W", "WWW") and o not in ("gep", "sdiv", "srem", "smul_ov", "umul_ov") and (o != "bswap" or not x.w % 16) and (o not in ("ctpop", "ctlz", "cttz") or x.w <= 16)])
+    return b.apply(op, 1 if schema.OPS[op] == "==" else x.w, [x, y, z][:len(schema.OPS[op].replace("==", "WW"))])
+
+
+def job_rules(w, seed, builders, turns=40):
+    """({'steps', 'forms', 'open'}, lines of the rewriter that were not reached). A refuted step raises strict.Disagreement."""
+    rng, total = random.Random(seed), collections.Counter()
+
+    def run():
+        for _ in range(builders):
+            b = strict.Watched()
+            provoke(b, rng, w, turns)
+            made.append(b)
+    made = []
+    _, missed = lines_reached(run)
+    for b in made:
+        total.update(b.audit(1000))
+    return dict(total), missed
+
+
+def job_wrong_rule(name, wrong):
+    """Does the audit notice when one method of the rewriter is wrong?"""
+    old = getattr(terms.Builder, name)
+    strict.Watched.proved = {}
+    broken = lambda self, *a: WRONG_RULES[wrong](self, old, *a)  # noqa: E731
+    watched = getattr(strict.Watched, name) is not old
+    setattr(terms.Builder, name, broken)
+    if watched:
+        kept = getattr(strict.Watched, name)
+        setattr(strict.Watched, name, lambda self, *a: (lambda made: (self.note(*strict.RAW[name](*a), made), made)[1])(broken(self, *a)))
+    try:
+        for seed in range(6):
+            job_rules(8, seed, 12)
+        return False
+    except strict.Disagreement:
+        return True
+    finally:
+        setattr(terms.Builder, name, old)
+        strict.Watched.proved = {}
+        if watched:
+            setattr(strict.Watched, name, kept)
+
+
+WRONG_RULES = {  # one method each, wrong in a way that a person might write
+    "a carry that is never there": lambda b, old, t, n: b.const(1, 0) if old(b, t, n) is not None else None,
+    "a sum that is assumed not to carry": lambda b, old, t, lo, w: functools.reduce(lambda r, x: b.combine(r, 1, b.ext(x[1], 0, w), x[0] >> lo), zip(t.val[1], t.args), b.const(w, t.val[0] >> lo)),
+    "a bound that is one too low": lambda b, old, t, *deep: max(old(b, t, *deep) - (t.op == "ext"), 0),
+    "less or equal": lambda b, old, x, y: b.const(1, 1) if x is y else old(b, x, y),
+    "a choice the wrong way round": lambda b, old, c, x, y: old(b, c, y, x) if c.op == "ult" and x.op == "const" else old(b, c, x, y),
+    "zeros instead of the sign": lambda b, old, a, w: b.zext(a, w),
+    "a condition assumed too early": lambda b, old, t, fact, *deep: b.const(1, 1) if t.op == fact.op and t.op in ("ult", "eq0") else old(b, t, fact, *deep),
+}
+
+
+class Rewriter(unittest.TestCase):
+    """The rewriter closes most goals without a solver. Here both solvers check the rewriter: every operator against its
+    meaning in SMT-LIB, every step taken on terms that provoke all the rules, and that they would notice a wrong rule."""
+
+    def test_operators_mean_what_smtlib_says(self):
+        jobs = [(job_operators, w, i, 1 + w // 16) for w in RULE_WIDTHS for i in range(1 + w // 16)]
+        got = together(jobs)
+        for (_, w, *_), (asked, wrong) in zip(jobs, got):
+            self.assertEqual(wrong, [], w)
+        self.assertGreater(sum(n for n, _ in got), 3500)
+
+    def test_crc32c_of_more_bytes(self):
+        rng = random.Random(3)
+        for k in (8, 16, 32, 64):
+            b = terms.Builder()
+            t = b.apply("crc32c", 32, [b.sym("x", 32), b.sym("y", k)])
+            for x, y in [(0, 0), *((1 << i, 0) for i in range(32)), *((0, 1 << i) for i in range(k)), *((rng.getrandbits(32), rng.getrandbits(k)) for _ in range(40))]:
+                c = x
+                for i in range(k):
+                    c = c >> 1 ^ (0x82f63b78 if (c ^ y >> i) & 1 else 0)
+                self.assertEqual(term_value(t, {"x": x, "y": y}), c)
+
+    def test_every_rule_in_both_solvers(self):
+        jobs = [(job_rules, w, seed, 50) for w in RULE_WIDTHS for seed in (1, 2, 3)]
+        got = together(jobs)
+        source, never = Path(terms.__file__).read_text().split("\n"), set.intersection(*(set(missed) for _, missed in got))
+        for (_, w, seed, _), (log, _) in zip(jobs, got):
+            with self.subTest(width=w, seed=seed):
+                self.assertGreater(log["steps"], 2000)
+                self.assertLessEqual(log.get("open", 0), log["steps"] / 100, log)  # not settled in a second, mostly products
+        plain = ("raise ", "return None", "return self.ite(x, y, a[2])", "return self.zext(x, w)", "return self.sext(x, w)", "return self.ext(x, 0, w)")
+        where = next(i for i, line in enumerate(source) if 'op == "crc32c"' in line)
+        missing = [i for i in never if not source[i - 1].strip().startswith(plain) and not where < i <= where + 5]  # the operator test has these
+        self.assertEqual([source[i - 1].strip() for i in sorted(missing)], [], "rules that no term provoked")
+
+    def test_a_wrong_rule_is_noticed(self):
+        names = ("_carry", "_above", "most", "ult", "ite", "sext", "_under")
+        for what, noticed in zip(WRONG_RULES, together([(job_wrong_rule, n, w) for n, w in zip(names, WRONG_RULES)])):
+            with self.subTest(what):
+                self.assertTrue(noticed)
 
 
 class Schema(unittest.TestCase):
