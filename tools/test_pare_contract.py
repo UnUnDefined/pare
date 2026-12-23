@@ -1203,6 +1203,29 @@ class Verifier(unittest.TestCase):
             for t, v in pool:
                 self.assertEqual(term_value(b.rebuild(t, known, {}), env), v, (trial, t))
 
+    def test_the_solvers_see_the_table_that_is_there(self):
+        """What a solver is told about a constant table is what reading it gives, for every index. The offset wraps around like
+        any number of 64 bits: T[i - 1] starts at 2^64 - 1. Both solvers get the same table, so neither would notice a wrong one."""
+        rng, inside = random.Random(81), 0
+        for trial in range(300):
+            b, n, w = verify.Builder(), rng.choice((1, 2, 4)), rng.choice((2, 3, 4, 8))
+            data = rng.randbytes(n * rng.choice((7, 8, 16, 32)))
+            y, c, k = b.sym("y", w), n * rng.choice((0, 1, 3, -1, -2, -5)), n * rng.choice((1, 1, 2, -1))
+            t = b.lut(data, n, b.add(b.mul(b.zext(y, 64), b.const(64, k & mask(64))), b.const(64, c & mask(64))))
+            if t.op != "lut":
+                continue
+            index, values = verify._entries(t)
+            self.assertIs(index, y)
+            want = [term_value(t, {"y": v}) for v in range(1 << w)]
+            self.assertEqual(values, want, (trial, n, w, c, k))
+            inside += c < 0 and any(want)
+            if trial % 10 == 0:  # and through both solvers
+                v = max(range(1 << w), key=lambda v: want[v])
+                at = b.eq(y, b.const(w, v))
+                self.assertTrue(verify.prove(b, [at], b.eq(t, b.const(t.w, want[v])), verify.Stats()))
+                self.assertFalse(verify.prove(b, [at], b.eq(t, b.const(t.w, want[v] ^ 1)), verify.Stats()))
+        self.assertGreater(inside, 60)
+
     def test_crc32c_instruction(self):
         """Against the published check value, in every operand size."""
         for w in (8, 16, 32, 64):
@@ -2512,6 +2535,8 @@ GUARD_RS = r"""
 #[no_mangle] pub fn live_rare(s: &[u8; 4], i: u64) -> u8 { if i.wrapping_mul(0x9e3779b97f4a7c15) == 0x123456789abcdef1 { panic!() } s[(i & 3) as usize] }
 #[no_mangle] pub fn live_state(s: &[u8], stop: u32) -> u32 { let (mut t, mut p) = (0u32, 7u32); for &b in s { if t == 0x1234567 { panic!() } p = p.wrapping_mul(5); t = (t ^ b as u32).wrapping_mul(0x01000193) ^ p; } t ^ stop }
 #[no_mangle] pub fn live_off_by_one(s: &[u8]) -> u32 { let (n, mut i, mut t) = (s.len() / 4, 0, 0u32); while i < n { t = t.wrapping_mul(33) ^ s[4 * i + 4] as u32; i += 1; } t }
+static STEPS: [u8; 7] = [8, 8, 4, 4, 2, 2, 1];
+#[no_mangle] pub fn live_table(pass: u8, a: u32) -> u32 { if pass.wrapping_sub(1) < 7 { let step = STEPS[pass as usize - 1] as u32; if step.wrapping_mul(a) == 76 { panic!() } step ^ a } else { a } }
 #[no_mangle] pub fn live_average(a: u32, b: u32, t: &[u32; 4]) -> u32 { let m = (a & b) + ((a ^ b) >> 1); let lo = if a < b { a } else { b }; if m <= lo { panic!() } t[(m & 3) as usize] ^ lo }
 """
 

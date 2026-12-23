@@ -115,14 +115,15 @@ def smtlib(assertions, exact_tables):
 
 
 def _entries(t):
-    """(index term y, values for every y) if the table is indexed by a scaled narrow value."""
+    """(index term y, values for every y) if the table is indexed by a scaled narrow value. Offsets wrap around: that of T[i - 1]
+    starts at 2^64 - 1. Both solvers get these values, so a mistake here is one that neither of them can see."""
     data, n, o = t.val[1], t.w // 8, t.args[0]
     c, atoms = (o.val[0], list(zip(o.args, o.val[1]))) if o.op == "lin" else (0, [(o, 1)])
     if len(atoms) != 1 or atoms[0][0].op != "zext" or atoms[0][0].args[0].w > 12:
         return None
     (x, k), = atoms
     y = x.args[0]
-    return y, [table_value(data, n, c + k * i) for i in range(1 << y.w)]
+    return y, [table_value(data, n, c + k * i & mask(o.w)) for i in range(1 << y.w)]
 
 
 def _linear_table(t):
