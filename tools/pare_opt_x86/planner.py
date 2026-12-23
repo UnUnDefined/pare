@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""Which loops may run faster, and the proof for each: contracts of layer 1 -> x86_plan.json.
+
+A contract comes from the compiler run that also wrote the fingerprint of its function (PARE_X86_SURVEY), so what is
+proved here is about the very instructions that the plugin meets again later. Nothing in a contract is believed: the
+region must pass `check`, claims go through `hacks.gate`, and what is asked beyond that goes to both solvers.
+"""
+import argparse
+import collections
+import hashlib
+import json
+import re
+import signal
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+
+from pare_contract import census, hacks, recognize, region as regions, schema, verify  # noqa: E402
+from pare_opt_x86 import kernels, proofs  # noqa: E402
+
+
+class No(Exception):
+    """This loop is not lowered, and why."""
+
+
+def settled(region):
+    """The region without the claims that LLVM made and nobody could prove. What is left is proved."""
+    region = region.settled()
+    if not region.check().ok:
+        raise No("the contract does not hold: " + "; ".join(region.check().problems[:2]))
+    return region
+
+
+def show(values):
+    return recognize.show_set([x in values for x in range(256)])
+
+
+def spot(contract, effect):
+    """"block:n": the access is the n-th load of this block of the function."""
+    e = contract["effects"][effect]
+    return f'{e["block"]}:' + str(len({x["inst"] for x in contract["effects"] if x["kind"] == "load" and x["block"] == e["block"] and x["inst"] < e["inst"]}))
+
+
+# -- scan: turns that only move on ------------------------------------------------------------------------------------
+
+def crate(symbol):
+    """The crate that a v0 name starts with, as it is written there: Cs<hash>_<length><name>."""
+    m = re.search(r"Cs[0-9a-zA-Z]+_(\d+)", symbol)
+    return symbol[m.start():m.end() + int(m[1])] if m else symbol
+
+
+class Idle:
+    """The bytes for which a turn of this loop seems to do nothing but move on. A guess: no solver has seen it."""
+
+    def __init__(self, c, tables):
+        if schema.has_float(c) or schema.guarded(c):
+            raise No("floating point or only a fast path")
+        self.v = v = recognize.View(c)
+        ranges = c["footprint"]["ranges"]
+        loads = [a for a in v.loads if a.bytes == 1 and ranges[a.effect]["kind"] == "affine" and a.stride == 1]
+        if len(loads) != 1:
+            raise No("not one byte per turn")
+        self.load, self.byte = loads[0], loads[0].value
+        # guards of everything else a turn may do: other reads, writes, calls, loops inside
+        rest = [a for a in v.loads if a is not loads[0] and ranges[a.effect]["kind"] != "lut"]
+        self.entry, self.rows, hints = None, None, []
+        if len(rest) == 1 and rest[0].bytes == 1:
+            # An entry of a table that this module does not know. A survey may, and the program checks what it says. When
+            # the table is an argument, the tables of the crate are candidates.
+            e = c["effects"][rest[0].effect]
+            where = v.loop.value(e["addr"], v.step.memo, v.loop.frame)
+            if not v.uses(v.b.sub(where, v.b.zext(self.byte, 64))):
+                mine = [c["globals"][e["global"]]["name"]] if e["global"] >= 0 else [k for k in sorted(tables) if crate(k) in c["metadata"]["function"]]
+                hints = [tables[k] for k in mine if k in tables]
+                if hints:
+                    self.entry, rest = rest[0], []
+        self.others = [a.guard for a in rest + v.stores]
+        self.others += [v.loop.value(e["guard"], v.step.memo, v.loop.frame) for e in c["effects"] if e["kind"] not in ("load", "store")]
+        self.data = [i for i in range(len(c["exits"])) if v.uses(v.step.exits[i])]
+        # Of several tables the one that skips the fewest bytes: it is likely to fit the others as well.
+        self.set = min((x for x in map(self.idle, hints or [None]) if x), key=len, default=frozenset())
+        if self.entry and self.set:
+            self.rows = next(x for x in hints if self.idle(x) == self.set)
+            self.expected = self.rows[min(self.set)]
+        if not self.set:
+            raise No("no byte lets a turn pass without doing something")
+        if len(self.set) == 256:
+            raise No("no byte matters: this loop only counts")
+        # A turn that is not idle and still does not leave: then the kernel is asked again after it.
+        self.goes_on = any(x not in self.set and all(v.at(v.step.exits[i], self.given(x)) != 1 for i in self.data) for x in range(256))
+
+    def idle(self, rows):
+        """The bytes with an idle turn when the table is `rows`. The kernel expects one entry for all of them."""
+        self.rows = rows
+        out = [x for x in range(256) if self.quiet(x)]
+        if rows is not None and out:
+            most = collections.Counter(rows[x] for x in out).most_common(1)[0][0]
+            out = [x for x in out if rows[x] == most]
+        return frozenset(out)
+
+    def given(self, x):
+        return [(self.byte, x)] + ([(self.entry.value, self.rows[x])] if self.entry else [])
+
+    def quiet(self, x):
+        v, fix = self.v, self.given(x)
+        return (all(v.at(v.step.exits[i], fix) == 0 for i in self.data) and all(v.at(g, fix) == 0 for g in self.others)
+                and all(v.at(v.b.sub(v.step.next[i], v.phis[i]), fix) == 0 for i in v.state))
+
+    def goals(self):
+        """For every byte of the set, whatever the counters and the carried values are: nothing is written, nothing else is
+        read, a value that is not a counter stays what it is, and whether the turn leaves is up to the counters alone."""
+        v, b = self.v, self.v.b
+        known = {t.id: b.const(8, x) for t, x in self.given(min(self.set))}
+        for i in self.data:
+            left = b.rebuild(v.step.exits[i], known, {})  # the exit, for one byte of the set
+            if known.keys() & b.symbols(left):
+                raise No("an exit still depends on the byte")
+            yield b.eq(v.step.exits[i], left)
+        yield from (b.inv(g) for g in self.others)
+        yield from (b.eq(v.step.next[i], v.phis[i]) for i in v.state)
+
+
+def scan(region, tables):
+    """The loop reads one byte per turn, and for some bytes the turn does nothing but go to the next one."""
+    Idle(region.contract, tables)  # free, and enough to say no to most loops
+    region = settled(region)
+    c = region.contract
+    idle = Idle(c, tables)
+    b, stats, goals = idle.v.b, verify.Stats(), list(idle.goals())
+    member = b.eq(recognize.table_term(b, [int(x in idle.set) for x in range(256)], 8, idle.byte), b.const(8, 1))
+    given, more = [member], {}
+    if idle.entry:
+        given.append(b.eq(idle.entry.value, b.const(8, idle.expected)))
+        more = {"the_program_checks": f"the table has {idle.expected} for each of these bytes, before the fast path"}
+    for g in goals:
+        if not verify.prove(b, idle.v.hyps + given, g, stats):
+            raise No("an idle turn is not proved to be idle")
+    name, rows = kernels.tables(idle.set)
+    if kernels.skipped(name, rows) != idle.set:
+        raise No("the tables do not describe the set")
+    entry = {"kind": "scan", "class": name, "tables": ",".join(r.hex() for r in rows), "loads": ",".join(spot(c, a.effect) for a in (idle.load, idle.entry) if a),
+             "every_turn": int(idle.goes_on), "min": 1, **({"entry": idle.expected} if idle.entry else {})}
+    return entry, {"claim": "a turn on one of these bytes only moves the counters", "idle": show(idle.set), "goals": len(goals),
+                   "solver_queries": stats.queries, "rewritten": stats.rewritten, **more}
+
+
+# -- limbs ------------------------------------------------------------------------------------------------------------
+
+def limbs(region):
+    """y += x * m + carry over 64-bit limbs. When `recognize` knows the loop its claim goes through the gate. It only looks
+    for a multiplier that is a plain value; when it is computed in front of the loop, the same equations are proved here."""
+    m = next((x for _, _, x in recognize.guess(region.contract) if x.family == "limbs"), None)
+    if m is not None:
+        if m.detail["operation"] not in ("y + x * m + carry", "x + y * m + carry") or m.detail["limb_bits"] != 64 or m.detail["direction"] != "up":
+            raise No(f"no kernel for {m.detail}")
+        region = settled(region)
+        p = hacks.gate(region, hacks.Candidate("limbs", hacks.Named(m.family, m.detail)))
+        if not p.proved or p.requires:
+            raise No(f"{p.reason} {p.requires or ''}")
+        return {"kind": "limbs", "min": 4}, {"claim": hacks.in_words(p.candidate.claim), "solver_queries": p.queries, "rewritten": p.rewritten}
+
+    def wide(c):
+        v = recognize.View(c)
+        b = v.b
+        if len(v.state) != 1 or len(v.stores) != 1 or len(v.loads) != 2 or v.phis[v.state[0]].w != 64 or v.split_exits()[1]:
+            raise No("no limbs")
+        after, store, carry = v.step.next[v.state[0]], v.stores[0], v.phis[v.state[0]]
+        # The factors of the products that do not come from the loop: 64 bits made wider, or 128 bits whose upper half must
+        # then be 0.
+        many = {a.id: a for t in verify._closure([store.value, after]) if t.op == "mul" and t.w == 128 for a in t.args if not v.uses(a)}
+        if len(many) != 1:
+            raise No("no limbs")
+        factor = next(iter(many.values()))
+        x, y = (a for a in sorted(v.loads, key=lambda a: a.start is store.start))
+        if y.start is not store.start or x.start is store.start:
+            raise No("the loop does not update a number in place")
+        total = b.add(b.add(b.zext(y.value, 128), b.mul(b.zext(x.value, 128), factor)), b.zext(carry, 128))
+        small = b.ult(factor, b.const(128, 1 << 64))
+        goals = [b.implies(store.guard, b.eq(store.value, b.ext(total, 0, 64))), b.eq(after, b.ext(total, 64, 64))]
+        return v, small, goals
+    v, small, goals = wide(region.contract)
+    if not all(v.holds(g, [small]) for g in goals):
+        raise No("no limbs")
+    v, small, goals = wide(settled(region).contract)
+    v.sure = True
+    if not all(v.holds(g, [small]) for g in goals):
+        raise No("the limb equations are not proved")
+    return {"kind": "limbs", "min": 4}, {"claim": "y[i] = low(t), carry = high(t) for t = y[i] + x[i] * m + carry", "solver_queries": v.stats.queries,
+                                         "rewritten": v.stats.rewritten, "plugin_checks": "m has 64 bits or is a zero extension from 64 bits"}
+
+
+# -- kernels for one kind of loop ---------------------------------------------------------------------------------------
+
+def one_turn(region, loads, stores, state=0):
+    """The view of a proved contract whose turns make exactly these accesses, [(bytes, stride)], in the order of the program."""
+    c = settled(region).contract
+    if schema.has_float(c) or schema.guarded(c):
+        raise No("floating point or only a fast path")
+    v, ranges = recognize.View(c), c["footprint"]["ranges"]
+    if any(e["kind"] not in ("load", "store") for e in c["effects"]):
+        raise No("a turn does more than read and write")
+    order = lambda xs: [a for a in sorted(xs, key=lambda a: a.order) if ranges[a.effect]["kind"] == "affine"]  # noqa: E731
+    reads, writes = order(v.loads), order(v.stores)
+    if [(a.bytes, a.stride) for a in reads] != loads or [(a.bytes, a.stride) for a in writes] != stores or len(v.state) != state:
+        raise No("other accesses")
+    v.sure = True
+    return v, reads, writes
+
+
+def follows(v, first, second, distance):
+    d = v.b.sub(second.start, first.start)
+    return d.op == "const" and d.val == distance
+
+
+def table(b, values, byte, w):
+    return recognize.table_term(b, values, w, byte)
+
+
+def digits():
+    return [int(chr(x), 16) if chr(x) in "0123456789abcdefABCDEF" else 0xFF for x in range(256)]
+
+
+def proved(v, goals, extra=()):
+    for g in goals:
+        if not v.holds(g, extra):
+            raise No("a turn does not compute what the kernel computes")
+    return {"solver_queries": v.stats.queries, "rewritten": v.stats.rewritten}
+
+
+def entries(v, first, halves):
+    """The two loads of a table, in the order of the values that select them: address = one base + the value. Raises if the
+    base depends on data or there are other loads."""
+    b = v.b
+    rows = [a for a in v.loads if not any(a is x for x in first)]
+    if len(rows) != 2 or any(a.bytes != 1 for a in rows):
+        raise No("not two table lookups")
+    base = lambda a, t: b.sub(v.loop.value(v.c["effects"][a.effect]["addr"], v.step.memo, v.loop.frame), b.zext(t, 64))  # noqa: E731
+    for one, two in (rows, rows[::-1]):
+        x, y = base(one, halves[0]), base(two, halves[1])
+        if not v.uses(x) and v.holds(b.eq(x, y)):
+            return one, two
+    raise No("the data does not select two entries of one table")
+
+
+def hex_decode(region):
+    v, (x, y), (out,) = one_turn(region, [(1, 2), (1, 2)], [(1, 1)])
+    b = v.b
+    if follows(v, y, x, 1):
+        x, y = y, x
+    if not follows(v, x, y, 1):
+        raise No("the two digits are not neighbours")
+    high, low = table(b, digits(), x.value, 8), table(b, digits(), y.value, 8)
+    given = [b.inv(b.eq(t, b.const(8, 0xFF))) for t in (high, low)]
+    loads, more = [x, y], {}
+    if len(v.loads) > 2:  # the table lives in another module
+        t1, t2 = entries(v, [x, y], [x.value, y.value])
+        given += [b.eq(t1.value, high), b.eq(t2.value, low)]
+        loads, more = [x, y, t1, t2], {"the_program_checks": "the 256 bytes of the table, before the fast path"}
+    counted, data = v.split_exits()
+    # Exits by counters are the plugin's business: it only skips turns that none of them stops.
+    given += [b.inv(v.step.exits[i]) for i in counted]
+    facts = proved(v, [b.inv(v.step.exits[i]) for i in {*data, *v.panics}] + [b.eq(out.value, b.add(b.scale(high, 16), low)), out.guard], given)
+    return ({"kind": "hex_decode", "loads": ",".join(spot(v.c, a.effect) for a in loads), "min": 16},
+            {"claim": "with two hex digits x, y a turn writes digit(x) << 4 | digit(y) and does not leave by them", **facts, **more})
+
+
+def hex_encode(region):
+    v, (x,), (one, two) = one_turn(region, [(1, 1)], [(1, 2), (1, 2)])
+    b = v.b
+    if follows(v, two, one, 1):
+        one, two = two, one
+    if not follows(v, one, two, 1):
+        raise No("the two digits are not neighbours")
+    row1, row2 = entries(v, [x], [b.ext(x.value, 4, 4), b.ext(x.value, 0, 4)])
+    facts = proved(v, [b.eq(one.value, row1.value), b.eq(two.value, row2.value)])
+    return ({"kind": "hex_encode", "loads": spot(v.c, x.effect), "min": 16},
+            {"claim": "a turn on byte x writes table[x >> 4] and table[x & 15]", **facts, "plugin_checks": "16 bytes of the table are readable"})
+
+
+def adler4(region):
+    v, reads, _ = one_turn(region, [(1, 4)] * 4, [], state=8)
+    b, lanes = v.b, recognize.consecutive(v.b, reads)
+    if lanes is None or v.split_exits()[1]:
+        raise No("not four lanes")
+    goals, left = [], set(v.state)
+    for x in lanes:
+        plus = [i for i in left if v.at(b.sub(v.step.next[i], v.phis[i]), [(x.value, 77)]) == 77]
+        if len(plus) != 1:
+            raise No("no sum of a lane")
+        first = v.step.next[plus[0]]
+        goals.append(b.eq(first, b.add(v.phis[plus[0]], b.zext(x.value, 32))))
+        second = [i for i in left - set(plus) if not verify.falsified(b, v.hyps, b.eq(v.step.next[i], b.add(v.phis[i], first)))]
+        if len(second) != 1:
+            raise No("no sum of sums of a lane")
+        goals.append(b.eq(v.step.next[second[0]], b.add(v.phis[second[0]], first)))
+        left -= {plus[0], second[0]}
+    if any(v.phis[i].w != 32 for i in v.state):
+        raise No("sums of another width")
+    return ({"kind": "adler4", "loads": ",".join(spot(v.c, x.effect) for x in lanes), "min": 16},
+            {"claim": "a[j] += x[4 t + j], then b[j] += a[j], for four lanes, modulo 2^32", **proved(v, goals)})
+
+
+def crc32c(region):
+    """One byte per turn of a CRC that the processor has an instruction for. `recognize` finds the polynomial, the gate proves it."""
+    m = next((x for _, _, x in recognize.guess(region.contract) if x.family == "crc"), None)
+    if m is None or m.detail.get("polynomial") not in ("0x82f63b78", 0x82F63B78):
+        raise No(f"no CRC-32C{'' if m is None else ': ' + str(m.detail)}")
+    region = settled(region)
+    p = hacks.gate(region, hacks.Candidate("crc", hacks.Named(m.family, m.detail)))
+    if not p.proved or p.requires:
+        raise No(f"{p.reason} {p.requires or ''}")
+    v, (x,), _ = one_turn(region, [(1, 1)], [], state=1)
+    return {"kind": "crc32c", "loads": spot(v.c, x.effect), "min": 8}, {"claim": hacks.in_words(p.candidate.claim), "solver_queries": p.queries, "rewritten": p.rewritten}
+
+
+# What each kernel takes for granted, and who answers for it. The words are those of `pare_x86_audit/precondition_audit.py`:
+# proved, form (read off the proved contract), guard (one test when the program runs, else the scalar loop goes on alone).
+# Nothing may be missing. That audit refuses `avx2_search` for nearly every search in the corpus, because nobody can say that
+# the bytes behind the one it finds are readable. This scan does not need it: its loads never leave a page that the loop reads.
+COMMON = [("the kernel computes what its text says", "proved", "proofs.py, both solvers, all inputs"),
+          ("no counter stops one of the turns", "guard", "the plugin emits the exact number of turns that are left"),
+          ("the processor has the instructions", "form", "target-features of the function, checked by the plugin")]
+NEEDS = {
+    "scan": [("a skipped turn does nothing but count", "proved", "`Idle.goals` here, and all 256 bytes once more in the plugin"),
+             ("every load is readable", "proved", "it stays in a page that holds a byte which the loop reads"), ("nothing is written", "proved", "the kernel has no store")],
+    "limbs": [("each turn is one step y + x * m + carry", "proved", "both solvers"), ("no data ends the loop", "form", "the loop itself touches every limb that the kernel touches"),
+              ("x and y are the same or apart", "guard", "compared before the kernel")],
+    "hex_decode": [("each turn decodes two digits", "proved", "both solvers"), ("the kernel stops in front of a byte that is no digit", "proved", "the mask of the block"),
+                   ("every load is readable", "guard", "a block that would cross into the next page is only read after the rest of this page was all digits"),
+                   ("the output does not overwrite digits that are still needed", "guard", "dst <= src or apart")],
+    "hex_encode": [("each turn writes two entries of a table", "proved", "both solvers"), ("no data ends the loop", "form", "the loop reads and writes the same bytes"),
+                   ("input, table and output are apart", "guard", "compared before the kernel"), ("16 entries are readable", "form", "size of the table, checked by the plugin")],
+    "adler4": [("each turn adds four bytes to four sums and these to four more", "proved", "both solvers"), ("no data ends the loop", "form", "the loop reads the same bytes")],
+    "crc32c": [("each turn is one byte of CRC-32C", "proved", "both solvers"), ("no data ends the loop", "form", "the loop reads the same bytes")],
+}
+KINDS = {"scan": scan, "limbs": limbs, "hex_decode": hex_decode, "hex_encode": hex_encode, "adler4": adler4, "crc32c": crc32c}
+
+
+def shapes(c):
+    """The kinds worth asking, by a look at the memory accesses alone. Most loops are none of ours."""
+    ranges = c["footprint"]["ranges"]
+    data = [(e, r) for e, r in zip(c["effects"], ranges) if e["kind"] in ("load", "store") and r["kind"] != "lut"]
+    steps = [(e["kind"], e["bytes"], r.get("stride_bytes")) for e, r in data if r["kind"] == "affine" and r.get("stride_bytes") is not None]
+    out = []
+    if steps.count(("load", 1, 1)) == 1:
+        out.append("scan")
+    if len(data) == 3 and sorted(steps) == [("load", 8, 8), ("load", 8, 8), ("store", 8, 8)]:
+        out.append("limbs")
+    known = {"hex_decode": [("load", 1, 2), ("load", 1, 2), ("store", 1, 1)], "hex_encode": [("load", 1, 1), ("store", 1, 2), ("store", 1, 2)],
+             "adler4": [("load", 1, 4)] * 4, "crc32c": [("load", 1, 1)]}
+    out += [k for k, want in known.items() if sorted(steps) == want]
+    return out
+
+
+SECONDS = 30  # for one kernel and one loop
+
+
+def _late(*_):
+    raise TimeoutError
+
+
+def plan_region(job):
+    """(entry, evidence) or (None, {kind: why not}) for one loop. Runs in a process of its own."""
+    contract, tables, print_, kinds = job
+    r = regions.RegionContract(contract)
+    meta, why = contract["metadata"], {}
+    if not r.usable or contract["kind"] != "loop" or meta.get("header_block") is None:
+        return None, {"": "not a loop with a complete contract"}
+    for kind in kinds:
+        signal.signal(signal.SIGALRM, _late)
+        signal.setitimer(signal.ITIMER_REAL, SECONDS)
+        try:
+            entry, evidence = KINDS[kind](r, tables) if kind == "scan" else KINDS[kind](r)
+        except No as e:
+            why[kind] = str(e)
+            continue
+        except TimeoutError:
+            why[kind] = f"not decided in {SECONDS} s"
+            continue
+        except (verify.Unsupported, KeyError, ValueError, IndexError) as e:
+            why[kind] = f"error {e!r}"
+            continue
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        evidence["preconditions"] = [{"need": n, "status": s, "by": by} for n, s, by in COMMON + NEEDS[kind]]
+        evidence.update(region=r.id, contract=r.digest, function=meta["function"], demangled=meta.get("demangled", ""), source=meta.get("source", ""))
+        proof = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+        return {"function": meta["function"], "ir": print_, "region": r.id, "header": meta["header_block"], **entry, "proof": proof}, evidence
+    return None, why
+
+
+def surveys(folder):
+    """(function name -> set of fingerprints, table name -> its 256 bytes), over all modules"""
+    out, tables = collections.defaultdict(set), {}
+    for f in sorted(Path(folder).glob("*.json")):
+        d = json.loads(f.read_text())
+        if d["kernels"] != kernels.digest():
+            raise SystemExit("the survey was made with another plugin")
+        for name, print_ in d["functions"].items():
+            out[name].add(print_)
+        tables.update((k, bytes.fromhex(x)) for k, x in d["tables"].items())
+    return out, tables
+
+
+def make(contracts, survey, workers=3, only=None):
+    """(entries, evidence by proof id, refusals) for all loops in a folder of contracts."""
+    proofs.ensure()  # no kernel is planned unless all of them are proved
+    (prints, tables), jobs, refused = surveys(survey), [], collections.Counter()
+    for c in schema.load(contracts, check=False).contracts:
+        name = c["metadata"].get("function")
+        if c["kind"] != "loop" or not c["contract_complete"] or (only and not only(c)):
+            continue
+        if len(prints.get(name, ())) != 1:
+            refused["the function has no single fingerprint"] += 1
+            continue
+        kinds = shapes(c)
+        if kinds:
+            jobs.append((c, tables, next(iter(prints[name])), kinds))
+        else:
+            refused["no kernel for this shape"] += 1
+    entries, evidence = [], {}
+    for entry, more in census.in_processes(plan_region, jobs, workers):
+        if entry is None:
+            refused.update(f"{k}: {x}"[:110] for k, x in more.items())
+        else:
+            entries.append(entry)
+            evidence[entry["proof"]] = more
+    entries.sort(key=lambda e: (e["function"], e["header"]))
+    return entries, evidence, refused
+
+
+def main(argv):
+    a = argparse.ArgumentParser(description=__doc__)
+    a.add_argument("contracts"), a.add_argument("survey"), a.add_argument("plan")
+    a.add_argument("--workers", type=int, default=3)
+    a = a.parse_args(argv)
+    entries, evidence, refused = make(a.contracts, a.survey, a.workers)
+    kernels.write_plan(a.plan, entries)
+    Path(a.plan).with_suffix(".proofs.json").write_text(json.dumps(evidence, indent=1))
+    print(f"{len(entries)} loops planned: {dict(collections.Counter(e['kind'] for e in entries))}")
+    for k, n in refused.most_common(20):
+        print(f"{n:6} {k}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
