@@ -250,6 +250,7 @@ ENOUGH = 32  # inputs
 class DeadGuardElim(RegionHack):
     """Exits never taken, accesses never made, and conditions that always come out the same."""
     name = "dead_guard"
+    floats = True
     LIMIT = {"exit": 40, "effect": 8, "node": 8}  # conditions tried per region
 
     def accepts(self, region):
@@ -265,7 +266,7 @@ class DeadGuardElim(RegionHack):
         named = {n for _, _, n in wanted}
         choices = {n["a"][0] for n in nodes if n["op"] == "ite"} | self._parts(nodes, named)
         wanted += [("node", n, n) for n in sorted(choices - named) if nodes[n]["w"] == 1 and "a" in nodes[n] and nodes[n]["op"] != "not"]
-        wanted = [w for w in wanted if "a" in nodes[w[2]]]
+        wanted = [w for w in wanted if "a" in nodes[w[2]] and (region.scan is None or region.scan.may_be_dead(*w[:2]))]
         if not wanted:
             return
         try:
@@ -275,11 +276,12 @@ class DeadGuardElim(RegionHack):
                 turn = fingerprint.Turn(c, roots, 200)
         except (ValueError, KeyError, Unsupported):
             return
-        if len(turn.rows) < 4:
-            return  # nothing was learned about this region
+        ran = region.scan is not None and region.scan.never is not None
+        if (len(turn.rows) < 4 and sum(w for *_, w in turn.program.atoms) > 16 or not turn.rows) and not ran:
+            return  # nothing was learned about this region. A bool that is 0 or 1 has only two rows, and that is all of them
         outs, tried, settled = turn.outputs(turn.rows), dict(self.LIMIT), set()
         for j, (what, i, n) in enumerate(wanted):
-            seen = {bool(o[j]) for o in outs}
+            seen = {bool(o[j]) for o in outs} | (region.scan.values(what, i) if ran else set())
             if len(seen) != 1 or n in settled or not tried[what]:
                 continue
             value = int(seen.pop())

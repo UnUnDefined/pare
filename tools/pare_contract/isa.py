@@ -7,6 +7,8 @@ one entry covers all operand sizes. tools/test_pare_contract.py compares every e
 
 NATIVE lists what LLVM selects by itself from one or two IR operators. Finding one of those is no discovery.
 """
+import functools
+
 from .verify import mask
 
 NATIVE = {"popcnt", "tzcnt", "lzcnt", "bswap", "rol", "andn", "blsi", "blsr", "blsmsk", "bzhi", "bextr", "min", "max", "abs", "cmov", "mulx", "adc", "sbb", "add_sat", "sub_sat"}
@@ -317,6 +319,144 @@ def _crc32(b, w, a):
     return b.apply("crc32c", 32, [x, y])
 
 
+# A claim may name the following ones, but isa_cover.py does not look for them: they work on whole vectors, or on masks
+# known only at run time, for which the two solvers together do not finish.
+
+def _pext_any(b, w, a):
+    """pext with a mask that is only known at run time."""
+    x, m = a
+    need(x.w == m.w == w and w in (32, 64), "two words")
+    out, at = b.const(w, 0), b.const(w, 0)  # bit i goes to the place that the number of mask bits below i says
+    for i in range(w):
+        bit = b.and_(b.ext(x, i, 1), b.ext(m, i, 1))
+        out = b.xor(out, b.apply("shl", w, [b.zext(bit, w), at]))
+        at = b.add(at, b.zext(b.ext(m, i, 1), w))
+    return out
+
+
+def _pdep_any(b, w, a):
+    x, m = a
+    need(x.w == m.w == w and w in (32, 64), "two words")
+    out, at = [], b.const(w, 0)
+    for i in range(w):
+        out.append(b.and_(b.ext(m, i, 1), b.ext(b.apply("lshr", w, [x, at]), 0, 1)))
+        at = b.add(at, b.zext(b.ext(m, i, 1), w))
+    return b.concat(*reversed(out))
+
+
+def _crc32_of(n):
+    def spec(b, w, a):
+        x, y = a
+        need(x.w == 32 and y.w == n and w == 32, f"a 32-bit state and {n} bits of data")
+        return b.apply("crc32c", 32, [x, y])
+    return spec
+
+
+def _dpbusd(b, w, a):
+    """vpdpbusd: to each 32-bit lane of the first input add four products of an unsigned and a signed byte, modulo 2^32."""
+    s, x, y = a
+    need(s.w == x.w == y.w == w and w % 32 == 0, "three vectors")
+    out = []
+    for lane in range(0, w, 32):
+        total = b.ext(s, lane, 32)
+        for i in range(lane, lane + 32, 8):
+            total = b.add(total, b.mul(b.zext(b.ext(x, i, 8), 32), b.sext(b.ext(y, i, 8), 32)))
+        out.append(total)
+    return b.concat(*reversed(out))
+
+
+def _phminposuw(b, w, a):
+    """The smallest of eight unsigned 16-bit words, and above it the number of the first word that has this value."""
+    x, = a
+    need(x.w == 128 and w <= 128, "eight words")
+    best, at = b.ext(x, 0, 16), b.const(3, 0)
+    for i in range(1, 8):
+        word = b.ext(x, 16 * i, 16)
+        less = b.ult(word, best)
+        best, at = b.ite(less, word, best), b.ite(less, b.const(3, i), at)
+    return fit(b, b.concat(at, best), w)
+
+
+def _pmulhrsw(b, w, a):
+    """Product of signed 16-bit words as fractions, rounded: ((x * y >> 14) + 1) >> 1."""
+    x, y = a
+    need(x.w == y.w == w and w % 16 == 0, "two vectors")
+    out = []
+    for i in range(0, w, 16):
+        p = b.mul(b.sext(b.ext(x, i, 16), 32), b.sext(b.ext(y, i, 16), 32))
+        out.append(b.ext(b.add(b.ext(p, 14, 18), b.const(18, 1)), 1, 16))
+    return b.concat(*reversed(out))
+
+
+def _pshufb_any(b, w, a):
+    """vpshufb with a table that is an input: sixteen bytes to choose from, per 128-bit lane, or 0 where bit 7 is set."""
+    t, x = a
+    need(t.w == x.w == w and w % 128 == 0, "a table and as many indices")
+    out = []
+    for i in range(0, w, 8):
+        lane, pick = i // 128 * 128, b.ext(x, i, 8)
+        row = [b.ext(t, lane + 8 * k, 8) for k in range(16)]
+        for bit in range(4):
+            row = [b.ite(b.ext(pick, bit, 1), hi, lo) for lo, hi in zip(row[::2], row[1::2])]
+        out.append(b.ite(b.ext(pick, 7, 1), b.const(8, 0), row[0]))
+    return b.concat(*reversed(out))
+
+
+def _clmul_lanes(b, w, a, select=0):
+    """vpclmulqdq: in each 128-bit lane, the product of one half of x and one half of y. Bits 0 and 4 of `select`."""
+    x, y = a
+    need(x.w == y.w == w and w % 128 == 0 and not select & ~0x11, "two vectors")
+    halves = [(b.ext(x, i + 64 * (select & 1), 64), b.ext(y, i + 64 * (select >> 4), 64)) for i in range(0, w, 128)]
+    return b.concat(*(_clmul(b, 128, list(h)) for h in reversed(halves)))
+
+
+@functools.lru_cache(None)
+def aes_sbox():
+    """The inverse in GF(2^8), then the affine map of the standard."""
+    def times(x, y):
+        r = 0
+        while y:
+            r ^= x if y & 1 else 0
+            x, y = x << 1 ^ (0x11B if x & 0x80 else 0), y >> 1
+        return r
+    out = []
+    for x in range(256):
+        inverse = next((y for y in range(256) if times(x, y) == 1), 0)
+        out.append(functools.reduce(lambda r, k: r ^ (inverse << k | inverse >> 8 - k) & 255, range(1, 5), inverse) ^ 0x63)
+    return bytes(out)
+
+
+def _aesenc(b, w, a, last=False):
+    """One round of AES encryption: ShiftRows, SubBytes, MixColumns (not in the last round), then xor with the round key."""
+    x, k = a
+    need(x.w == k.w == w == 128, "a block and a round key")
+    double = lambda t: b.xor(b.concat(b.ext(t, 0, 7), b.const(1, 0)), b.ite(b.ext(t, 7, 1), b.const(8, 0x1B), b.const(8, 0)))  # noqa: E731
+    state = [b.lut(aes_sbox(), 1, b.zext(b.ext(x, 8 * ((i + 4 * (i % 4)) % 16), 8), 64)) for i in range(16)]
+    if not last:
+        mixed = []
+        for i in range(16):
+            c = [state[i // 4 * 4 + (i + j) % 4] for j in range(4)]
+            mixed.append(b.xor(double(c[0]), double(c[1]), c[1], c[2], c[3]))
+        state = mixed
+    return b.xor(b.concat(*reversed(state)), k)
+
+
+def _sha256rnds2(b, w, a):
+    """Two rounds of SHA-256. The inputs are C,D,G,H (`cdgh`, high to low), A,B,E,F (`abef`), and two words of message plus
+    constant in the low half of the third. The result is the new A,B,E,F."""
+    cdgh, abef, wk = a
+    need(cdgh.w == abef.w == w == 128 and wk.w >= 64, "two halves of the state and two words")
+    word = lambda t, i: b.ext(t, 32 * i, 32)  # noqa: E731
+    turn = lambda t, *ns: b.xor(*(b.apply("fshr", 32, [t, t, b.const(32, n)]) for n in ns))  # noqa: E731
+    (h, g, d, c), (f, e, b_, a_) = ([word(t, i) for i in range(4)] for t in (cdgh, abef))
+    for i in range(2):
+        choose = b.xor(b.and_(e, f), b.and_(b.inv(e), g))
+        most = b.xor(b.and_(a_, b_), b.and_(a_, c), b.and_(b_, c))
+        t = b.add(b.add(b.add(h, turn(e, 6, 11, 25)), choose), word(wk, i))
+        a_, b_, c, d, e, f, g, h = b.add(t, b.add(turn(a_, 2, 13, 22), most)), a_, b_, c, b.add(d, t), e, f, g
+    return b.concat(a_, b_, e, f)
+
+
 SPECS = {
     "popcnt": _unary("ctpop"), "tzcnt": _tzcnt, "lzcnt": _unary("ctlz"), "bswap": _unary("bswap"), "rol": _rol, "andn": _andn,
     "blsi": _low_bit("blsi"), "blsr": _low_bit("blsr"), "blsmsk": _low_bit("blsmsk"), "bzhi": _bzhi, "bextr": _bextr, "pext": _pext, "pdep": _pdep,
@@ -326,4 +466,6 @@ SPECS = {
     "pmaddubsw": _maddubs, "pmaddwd": _maddwd, "psadbw": _sad, "psadbw_zero": _sum_bytes, "pavg": _avg, "absdiff": _absdiff,
     "paddb": _lanewise("add", 8), "psubb": _lanewise("sub", 8), "any_byte_equal": _any_byte("equal"), "any_byte_high": _any_byte("high"), "pmovmskb": _movmsk,
     "in_range": _in_range, "bt": _bit_test, "crc32": _crc32,
+    "pext_any": _pext_any, "pdep_any": _pdep_any, "crc32_u8": _crc32_of(8), "crc32_u32": _crc32_of(32), "crc32_u64": _crc32_of(64), "vpdpbusd": _dpbusd,
+    "vphminposuw": _phminposuw, "vpmulhrsw": _pmulhrsw, "vpshufb_lut16": _pshufb_any, "vpclmulqdq": _clmul_lanes, "aesenc": _aesenc, "sha256rnds2": _sha256rnds2,
 }

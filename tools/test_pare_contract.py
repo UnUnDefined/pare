@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 from pare_contract import algebra, audit, branches, cases, census, fingerprint, hacks, isa, laws, recognize, region, schema, solvers, strict, terms, verify  # noqa: E402
+from pare_contract import scan as scanner  # noqa: E402
 from pare_contract.terms import mask  # noqa: E402
 
 ONLY = ""  # name filter from the command line
@@ -1202,6 +1203,29 @@ class Verifier(unittest.TestCase):
             for t, v in pool:
                 self.assertEqual(term_value(b.rebuild(t, known, {}), env), v, (trial, t))
 
+    def test_the_solvers_see_the_table_that_is_there(self):
+        """What a solver is told about a constant table is what reading it gives, for every index. The offset wraps around like
+        any number of 64 bits: T[i - 1] starts at 2^64 - 1. Both solvers get the same table, so neither would notice a wrong one."""
+        rng, inside = random.Random(81), 0
+        for trial in range(300):
+            b, n, w = verify.Builder(), rng.choice((1, 2, 4)), rng.choice((2, 3, 4, 8))
+            data = rng.randbytes(n * rng.choice((7, 8, 16, 32)))
+            y, c, k = b.sym("y", w), n * rng.choice((0, 1, 3, -1, -2, -5)), n * rng.choice((1, 1, 2, -1))
+            t = b.lut(data, n, b.add(b.mul(b.zext(y, 64), b.const(64, k & mask(64))), b.const(64, c & mask(64))))
+            if t.op != "lut":
+                continue
+            index, values = verify._entries(t)
+            self.assertIs(index, y)
+            want = [term_value(t, {"y": v}) for v in range(1 << w)]
+            self.assertEqual(values, want, (trial, n, w, c, k))
+            inside += c < 0 and any(want)
+            if trial % 10 == 0:  # and through both solvers
+                v = max(range(1 << w), key=lambda v: want[v])
+                at = b.eq(y, b.const(w, v))
+                self.assertTrue(verify.prove(b, [at], b.eq(t, b.const(t.w, want[v])), verify.Stats()))
+                self.assertFalse(verify.prove(b, [at], b.eq(t, b.const(t.w, want[v] ^ 1)), verify.Stats()))
+        self.assertGreater(inside, 60)
+
     def test_crc32c_instruction(self):
         """Against the published check value, in every operand size."""
         for w in (8, 16, 32, 64):
@@ -1715,7 +1739,7 @@ class Schema(unittest.TestCase):
 
     def test_damage_is_noticed(self):
         def undef(c):
-            c["body"]["nodes"].append({"op": "undef", "w": 1})
+            c["body"]["nodes"].append({"op": "undef", "w": 1, "x": 0})
             c["exits"][0]["cond"] = len(c["body"]["nodes"]) - 1
         damage = {
             "hidden reason": lambda c: c["unaccounted"].append({"inst": 0, "reason": "volatile_mem", "detail": ""}),
@@ -2186,7 +2210,7 @@ class Hacks(unittest.TestCase):
             c["globals"][0]["interposable"] = True
 
         def unknown(c):
-            c["body"]["nodes"].append({"op": "undef", "w": 8})
+            c["body"]["nodes"].append({"op": "undef", "w": 8, "x": 0})
             c["exits"][0]["values"] = [len(c["body"]["nodes"]) - 1]
         for damage in (one_entry, no_panic, assume, attribute, small_table, not_constant, unknown):
             with self.subTest(damage.__name__):
@@ -2483,6 +2507,8 @@ static CASTAGNOLI: [u32; 256] = low_table(0x82f63b78);
 #[no_mangle] pub fn weights(p: &[u8; 4]) -> u32 { p[0] as u32 * 4 + p[1] as u32 * 9 + p[2] as u32 * 2 + p[3] as u32 }
 #[no_mangle] pub fn until_dead(s: &[u8], mut st: u8) -> u8 { for &b in s { if st == 9 { break; } st = match (st & 1, b) { (0, b'!') => 9, (0, b'"') => 1, (0, _) => 0, (_, b'"') => 0, _ => 1 }; } st }
 #[no_mangle] pub fn choose(x: u32, c: bool) -> u32 { let t = (x >> 9).wrapping_add(1980) << 9 | x & 511; if c { t } else { 0 } }
+#[no_mangle] pub fn rounded_product(a: i16, b: i16) -> i16 { ((((a as i32 * b as i32) >> 14) + 1) >> 1) as i16 }
+#[no_mangle] pub fn cut_product(a: i16, b: i16) -> i16 { ((a as i32 * b as i32) >> 15) as i16 }
 #[no_mangle] pub fn plain(x: u32, y: u32) -> u32 { (x.wrapping_mul(0x9e3779b1) ^ y).wrapping_add(x >> 7).wrapping_mul(y | 1) }
 """
 
@@ -2509,6 +2535,8 @@ GUARD_RS = r"""
 #[no_mangle] pub fn live_rare(s: &[u8; 4], i: u64) -> u8 { if i.wrapping_mul(0x9e3779b97f4a7c15) == 0x123456789abcdef1 { panic!() } s[(i & 3) as usize] }
 #[no_mangle] pub fn live_state(s: &[u8], stop: u32) -> u32 { let (mut t, mut p) = (0u32, 7u32); for &b in s { if t == 0x1234567 { panic!() } p = p.wrapping_mul(5); t = (t ^ b as u32).wrapping_mul(0x01000193) ^ p; } t ^ stop }
 #[no_mangle] pub fn live_off_by_one(s: &[u8]) -> u32 { let (n, mut i, mut t) = (s.len() / 4, 0, 0u32); while i < n { t = t.wrapping_mul(33) ^ s[4 * i + 4] as u32; i += 1; } t }
+static STEPS: [u8; 7] = [8, 8, 4, 4, 2, 2, 1];
+#[no_mangle] pub fn live_table(pass: u8, a: u32) -> u32 { if pass.wrapping_sub(1) < 7 { let step = STEPS[pass as usize - 1] as u32; if step.wrapping_mul(a) == 76 { panic!() } step ^ a } else { a } }
 #[no_mangle] pub fn live_average(a: u32, b: u32, t: &[u32; 4]) -> u32 { let m = (a & b) + ((a ^ b) >> 1); let lo = if a < b { a } else { b }; if m <= lo { panic!() } t[(m & 3) as usize] ^ lo }
 """
 
@@ -2774,6 +2802,19 @@ class Discovery(unittest.TestCase):
         claim = next(claim for _, says, _, claim, _ in self.found["pieces", "2", "gather"].result()[0] if says == "Cover")
         self.assertEqual(claim.params, {"mask": 0x1111})
 
+    def test_an_instruction_nobody_looks_for_can_still_be_claimed(self):
+        """vpmulhrsw rounds to the nearest 16-bit fraction: (x * y >> 14) + 1 >> 1. Without the rounding it is refused."""
+        jobs = []
+        for name in ("rounded_product", "cut_product"):
+            c = self.contracts["pieces", "2", name]
+            nodes, root = c["body"]["nodes"], c["exits"][0]["values"][0]
+            leaves = tuple(i for i, n in enumerate(nodes) if n["op"] == "arg")
+            jobs.append((job_gate, c, [laws.Cover(root, leaves, "vpmulhrsw", {}), laws.Cover(root, leaves, "pavg", {})]))
+        (good, other), (cut, _) = [answers for answers, *_ in together(jobs)]
+        self.assertTrue(good[0], good)
+        self.assertFalse(other[0])
+        self.assertFalse(cut[0])
+
     def test_every_single_bit_of_an_instruction_matters(self):
         """Off by one bit in a matrix, a mask, a factor or a table: refused."""
         jobs, names = [], []
@@ -2816,8 +2857,8 @@ class Discovery(unittest.TestCase):
                     if j % 4 == 3:
                         values = [values[0] + rng.choice((0, 0, 1, -1)) & verify.mask(n) for n in widths]
                     given, got = (ct.c_uint64 * 40)(), (ct.c_uint64 * 4)()
-                    for k, v in enumerate(values):  # an input wider than 64 bits fills the next places too
-                        given[k], given[k + 1] = v & verify.mask(64), given[k + 1] if widths[k] <= 64 else v >> 64
+                    parts = [v >> lo & verify.mask(64) for v, n in zip(values, widths) for lo in range(0, n, 64)]  # a place for every 64 bits
+                    given[:len(parts)] = parts
                     machine[f"f{i}"](given, got)
                     want = (got[0] | got[1] << 64) & verify.mask(w)
                     have, = verify.run_terms([spec], lambda s, values=values: values[int(s.val[1:])], None)
@@ -3050,7 +3091,92 @@ def processor_cases():
     add("bt", 1, [32], "u8 c; u64 m = 0x8000401000000a5ull; __asm__(\"btq %2, %1; setc %0\" : \"=q\"(c) : \"r\"(m), \"r\"(in[0]) : \"cc\"); out[0] = c & (in[0] < 64);", mask=0x8000401000000a5)
     for n in (8, 16, 32, 64):
         add("crc32", 32, [32, n], f"out[0] = _mm_crc32_u{n}(in[0], in[1]);")
+        if n != 16:
+            add(f"crc32_u{n}", 32, [32, n], f"out[0] = _mm_crc32_u{n}(in[0], in[1]);")
+    for n in (32, 64):
+        add("pext_any", n, [n, n], f"out[0] = _pext_u{n}(in[0], in[1]);")
+        add("pdep_any", n, [n, n], f"out[0] = _pdep_u{n}(in[0], in[1]);")
+    add("vpdpbusd", 128, [128] * 3, "PUT(_mm_dpbusd_avx_epi32(XX(0), XX(2), XX(4)));")
+    add("vphminposuw", 128, [128], "PUT(_mm_minpos_epu16(XX(0)));")
+    add("vpmulhrsw", 128, [128] * 2, "PUT(_mm_mulhrs_epi16(XX(0), XX(2)));")
+    add("vpmulhrsw", 16, [16] * 2, "out[0] = LOW(_mm_mulhrs_epi16(X(0), X(1)));")
+    add("vpshufb_lut16", 128, [128] * 2, "PUT(_mm_shuffle_epi8(XX(0), XX(2)));")
+    add("vpclmulqdq", 128, [128] * 2, "PUT(_mm_clmulepi64_si128(XX(0), XX(2), 0x11));", select=0x11)
+    for last in (False, True):
+        add("aesenc", 128, [128] * 2, f"PUT(_mm_aesenc{'last' if last else ''}_si128(XX(0), XX(2)));", last=last)
+    add("sha256rnds2", 128, [128] * 3, "PUT(_mm_sha256rnds2_epu32(XX(0), XX(2), XX(4)));")
     return out
+
+
+# -- the scanner --------------------------------------------------------------------------------
+
+def job_scanned(c, record):
+    """What discovery proves about a region with what a scan said about it, or without one (None)."""
+    r = region.RegionContract(c)
+    r.scan = record and scanner.Seen(record)
+    r, proofs, refused = r.settled(), [], []
+    for h in hacks.everything():
+        if hacks.ask(h, r, proofs, refused):
+            raise AssertionError(f"{h.name} broke down")
+    return sorted(json.dumps([p.candidate.hack, hacks.in_words(p.candidate.claim)], sort_keys=True) for p in proofs), len(refused)
+
+
+# Conditions that hold for one input in thousands or billions: a few runs make them look dead, and a solver has to say no.
+RARE_RS = """
+#[no_mangle] pub fn rare_sum(a: u32, b: u32) -> u32 { assert!(a.wrapping_add(b) != 77); a ^ b }
+#[no_mangle] pub fn rare_product(a: u16, b: u16) -> u16 { assert!(a.wrapping_mul(b) != 12345); a.wrapping_sub(b) }
+#[no_mangle] pub fn rare_low_bits(a: u64, b: u64) -> u64 { assert!((a ^ b >> 3) & 0xfff != 0xabc); a.wrapping_sub(b) }
+"""
+
+
+@unittest.skipUnless(scanner.available(), f"needs target/release/pare-scan ({scanner.BUILD})")
+class Scanner(unittest.TestCase):
+    """pare-scan in front of the provers. It may save questions. It has no say in what is true."""
+
+    @classmethod
+    def setUpClass(cls):
+        out = [compile_rust("scanner", HEAD + PIECES_RS + GUARD_RS + RARE_RS, "2")]
+        cls.contracts = {n: c for d in out for n, c in by_function(d).items() if not n.startswith("rust_") and c["contract_complete"]}
+        file = out[0] / "scan_results.jsonl"
+        cls.seen = scanner.scan(out, file, 2, sure=True)
+        cls.records = {r["digest"]: r for r in map(json.loads, file.read_text().splitlines())}
+        cls.record = {n: cls.records[region.RegionContract(c).digest] for n, c in cls.contracts.items()}
+        cls.alone = dict(zip(cls.contracts, together([(job_scanned, c, None) for c in cls.contracts.values()])))
+
+    def test_no_proof_is_lost_and_fewer_claims_are_refused(self):
+        got = dict(zip(self.contracts, together([(job_scanned, c, self.record[n]) for n, c in self.contracts.items()])))
+        self.assertGreater(len(got), 15)
+        for name, (proofs, _) in got.items():
+            with self.subTest(function=name):
+                self.assertEqual(proofs, self.alone[name][0])
+        self.assertGreater(sum("DeadGuard" in p for proofs, _ in got.values() for p in proofs), 2)
+        self.assertGreater(sum("Cover" in p for proofs, _ in got.values() for p in proofs), 10)
+        self.assertLess(sum(n for _, n in got.values()), sum(n for _, n in self.alone.values()))
+
+    def test_a_scan_that_lies_proves_nothing(self):
+        """One that calls every guard dead and every piece an instruction, and one that rules everything out."""
+        eager, blind = [], []
+        for name, c in self.contracts.items():
+            size = {"exit": len(c["exits"]), "effect": len(c["effects"]), "node": len(c["body"]["nodes"])}
+            every = {k: {"never_true": list(range(n)), "never_false": list(range(n))} for k, n in size.items()}
+            none = {k: {"never_true": [], "never_false": []} for k in size}
+            eager.append((job_scanned, c, {**self.record[name], "guards": every}))
+            blind.append((job_scanned, c, {**self.record[name], "guards": none, "covers": []}))
+        for name, (more, _), (less, _) in zip(self.contracts, together(eager), together(blind)):
+            with self.subTest(function=name):
+                self.assertLessEqual(set(more), set(self.alone[name][0]))
+                self.assertFalse([p for p in less if "DeadGuard" in p or "Cover" in p])
+                self.assertLessEqual(set(less), set(self.alone[name][0]))
+
+    def test_switches(self):
+        self.assertEqual([scanner.wanted(x) for x in (None, True, False)], [True, True, False])
+        real, scanner.BINARY = scanner.BINARY, WORK / "nothing-here"
+        try:
+            self.assertEqual([scanner.wanted(x) for x in (None, False)], [False, False])  # not built: discovery works without
+            self.assertRaises(SystemExit, scanner.wanted, True)
+        finally:
+            scanner.BINARY = real
+        self.assertRaises(ValueError, scanner.Seen, {"schema": "something else"})
 
 
 # -- calls (PARE_CONTRACT_CALLS=1) -------------------------------------------------------------

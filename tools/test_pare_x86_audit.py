@@ -6,7 +6,7 @@
     Instructions   what binary_check.py adds to x86sem.py, against this processor
     Written        small Rust functions, compiled here with the plugin: every single bit of their code turned over
     RealCode       functions of Train crates: contract against machine code, by running and by proof, and damaged copies
-    Isa            isa.py and the candidates against the processor and x86-model, and broken definitions
+    Isa            isa.py against the processor and x86-model, and broken definitions
     Preconditions  kernels against real loops, and loops that a kernel must not replace
 
 The first run compiles six Train crates into target/x86-audit (cargo -j2). At most two workers at any time. About three
@@ -176,21 +176,19 @@ class RealCode(unittest.TestCase):
 class Isa(unittest.TestCase):
     def test_every_definition_has_a_case(self):
         self.assertEqual({c.spec for c in I.CASES}, set(isa.SPECS))
-        self.assertEqual({c.spec for c in I.CANDIDATES}, set(I.CANDIDATE_ISA_SPECS))
-        self.assertEqual(len(isa.SPECS), 43)
-        self.assertFalse(set(isa.SPECS) & set(I.CANDIDATE_ISA_SPECS))
-        self.assertTrue(all((len(c.asm) > 1) == (c.kind == I.IDIOM) for c in I.CASES + I.CANDIDATES))
+        self.assertEqual(len(isa.SPECS), 55)
+        self.assertTrue(all((len(c.asm) > 1) == (c.kind == I.IDIOM) for c in I.CASES))
 
     def test_against_the_processor(self):
-        for cases, specs in ((I.CASES, isa.SPECS), (I.CANDIDATES, I.CANDIDATE_ISA_SPECS)):
-            got = I.against_cpu(cases, specs, 300)
-            self.assertEqual({k: v for k, v in got.items() if v}, {})
-            self.assertEqual(len(got), sum(c.on_cpu for c in cases))
+        got = I.against_cpu(I.CASES, isa.SPECS, 300)
+        self.assertEqual({k: v for k, v in got.items() if v}, {})
+        self.assertEqual(len(got), sum(c.on_cpu for c in I.CASES))
 
     def test_against_x86_model(self):
         """All cases in the model. `antt-core` checks a part of them again, the command line does that for all."""
-        for cases, specs, core in ((I.CASES, isa.SPECS, False), (I.CANDIDATES, I.CANDIDATE_ISA_SPECS, True)):
-            agreed, refused, result = I.against_model(cases, specs, count=1, core=core)
+        again = ("pext_any", "pdep_any", "crc32_u8", "crc32_u32", "crc32_u64", "vpdpbusd", "vphminposuw", "vpmulhrsw", "vpshufb_lut16", "vpclmulqdq", "aesenc", "sha256rnds2")
+        for core in (False, True):
+            agreed, refused, result = I.against_model([c for c in I.CASES if (c.spec in again) == core], isa.SPECS, count=1, core=core)
             self.assertEqual({k: v for k, v in agreed.items() if v}, {})
             self.assertTrue(all(refused.values()), refused)  # the same claims with one wrong bit
             if core:

@@ -2,6 +2,7 @@
 //! point at nodes that exist, operands come first, and widths fit the operators (schema.py, `check_nodes`).
 use super::json::Value;
 use super::wide::U256;
+use std::collections::{BTreeMap, HashSet};
 
 pub const REGION: &str = "pare.region_contract.v2";
 pub const SUMMARY: &str = "pare.process_summary.v1";
@@ -53,7 +54,7 @@ mod ops {
     use super::Shape;
     operators! {
         Leaf { Const "const" Livein "livein" Phi "phi" Load "load" Iter "iter" Global "global" Undef "undef" Arg "arg" Opaque "opaque" Oload "oload"
-               Loopout "loopout" Exit "exit" MemResult "mem_result" CallExit "call_exit" CallOut "call_out" }
+               Loopout "loopout" Exit "exit" MemResult "mem_result" CallExit "call_exit" CallOut "call_out" Float "float" }
         Unary { Abs "abs" Ctpop "ctpop" Ctlz "ctlz" Cttz "cttz" Bswap "bswap" Bitreverse "bitreverse" Freeze "freeze" Not "not" }
         Resize { Zext "zext" Sext "sext" Trunc "trunc" }
         Binary { Add "add" Sub "sub" Mul "mul" Udiv "udiv" Sdiv "sdiv" Urem "urem" Srem "srem" Shl "shl" Lshr "lshr" Ashr "ashr" And "and" Or "or" Xor "xor"
@@ -82,6 +83,14 @@ impl Op {
     pub fn free(self) -> bool {
         matches!(self, Op::Zext | Op::Sext | Op::Trunc | Op::Freeze)
     }
+}
+
+/// The operators on floating-point numbers (schema.IEEE). Here, as for the checker, the result of one can be
+/// any number: a leaf of its own, with the kind `Float` and the number of the node.
+fn ieee(s: &[u8]) -> bool {
+    const ALL: &str = " fadd fsub fmul fdiv frem minnum maxnum minimum maximum minimumnum maximumnum copysign fneg fabs sqrt \
+        ffloor fceil ftrunc fround froundeven sitofp uitofp fptosi fptoui fptosi_sat fptoui_sat fpext fptrunc fma fmuladd fcmp ";
+    ALL.split(' ').any(|x| !x.is_empty() && x.as_bytes() == s)
 }
 
 /// Flags that make a result poison when they do not hold. Others say nothing the scanner uses.
@@ -172,6 +181,8 @@ pub struct Fact {
 pub struct Region {
     pub is_loop: bool,
     pub nodes: Vec<Node>,
+    /// The operands of each floating-point operation, by node.
+    pub floats: BTreeMap<u32, Vec<u32>>,
     pub constants: Vec<U256>,
     pub effects: Vec<Effect>,
     pub exits: Vec<Exit>,
@@ -238,13 +249,20 @@ impl Checker {
     }
 }
 
-fn read_node(v: Value, i: usize, before: &[Node], constants: &mut Vec<U256>) -> Result<Node, Fail> {
+fn read_node(
+    v: Value,
+    i: usize,
+    before: &[Node],
+    constants: &mut Vec<U256>,
+    floats: &mut BTreeMap<u32, Vec<u32>>,
+) -> Result<Node, Fail> {
     let bad = |why: &str| format!("node {i}: {why}");
     let (mut op, mut w, mut x, mut value) = (None, None, None, None);
     let (mut args, mut given, mut flags) = ([0u32; 3], 0, 0u8);
     for (k, v) in v.fields() {
         match k.raw() {
-            b"op" => op = Op::named(v.raw()),
+            b"op" if ieee(v.raw()) => op = Some(Op::Float),
+            b"op" => op = Op::named(v.raw()).filter(|&op| op != Op::Float),
             b"w" => w = v.index().filter(|w| (1..=256).contains(w)),
             b"x" => x = v.index(),
             b"v" => value = v.wide(),
@@ -278,6 +296,10 @@ fn read_node(v: Value, i: usize, before: &[Node], constants: &mut Vec<U256>) -> 
         op.ok_or_else(|| bad("operator"))?,
         w.ok_or_else(|| bad("width"))?,
     );
+    if op == Op::Float {
+        floats.insert(i as u32, args[..given].to_vec());
+        (args, given, x) = ([0; 3], 0, Some(i as u32));
+    }
     if given != op.arity() {
         return Err(bad("number of operands"));
     }
@@ -422,7 +444,7 @@ impl Region {
     pub fn read(c: Value) -> Result<Region, Fail> {
         let is_loop = match field(c, "kind")?.raw() {
             b"loop" => true,
-            b"acyclic_function" | b"function" => false,
+            b"acyclic_function" | b"function" | b"straight_block" => false,
             _ => return Err("unknown kind of region".into()),
         };
         let mut r = Region {
@@ -431,7 +453,7 @@ impl Region {
         };
         let body = field(c, "body")?;
         for (i, v) in field(body, "nodes")?.items().enumerate() {
-            let n = read_node(v, i, &r.nodes, &mut r.constants)?;
+            let n = read_node(v, i, &r.nodes, &mut r.constants, &mut r.floats)?;
             r.nodes.push(n);
         }
         let k = Checker {
@@ -535,7 +557,11 @@ impl Region {
     /// Leaves name things that exist, conditions have one bit, and phis agree on their width.
     fn check(&self) -> Result<(), Fail> {
         let w = |n: u32| self.nodes[n as usize].w;
+        let mut undefined = HashSet::new();
         for (i, n) in self.nodes.iter().enumerate() {
+            if n.op == Op::Undef && !undefined.insert(n.x) {
+                return Err(format!("node {i}: two undefined values in one"));
+            }
             let most = match n.op {
                 Op::Livein => self.live_ins.len(),
                 Op::Phi => self.phis.len(),
@@ -613,6 +639,7 @@ impl Region {
         while let Some(n) = stack.pop() {
             if !std::mem::replace(&mut seen[n as usize], true) {
                 stack.extend(self.nodes[n as usize].args());
+                stack.extend(self.floats.get(&n).into_iter().flatten());
             }
         }
         seen
@@ -672,6 +699,27 @@ pub mod tests {
             assert!(region(&function(bad, "")).is_err(), "{bad}");
         }
         assert!(region("{}").is_err() && region("[]").is_err());
+    }
+
+    #[test]
+    fn undefined_values_floats_and_pieces() {
+        // The operand of the float is used, its result can be anything.
+        let nodes = r#"{"op":"arg","w":32,"x":0},{"op":"add","w":32,"a":[1,1]},{"op":"fadd","w":32,"a":[2,2],"fmf":[]},{"op":"undef","w":32,"x":0},{"op":"undef","w":32,"x":1},{"op":"xor","w":32,"a":[3,4]}"#;
+        let r =
+            region(&function(nodes, "{}").replace("acyclic_function", "straight_block")).unwrap();
+        assert!(!r.is_loop);
+        assert_eq!(
+            (r.nodes[3].op, r.nodes[3].x, r.nodes[3].args()),
+            (Op::Float, 3, &[][..])
+        );
+        assert_eq!(r.live(), [true, true, true, true, true, false, true]);
+        for bad in [
+            r#"{"op":"undef","w":8,"x":3},{"op":"undef","w":8,"x":3}"#,
+            r#"{"op":"float","w":8,"x":3}"#,
+            r#"{"op":"fadd","w":32,"a":[7,1]}"#,
+        ] {
+            assert!(region(&function(bad, "")).is_err(), "{bad}");
+        }
     }
 
     #[test]

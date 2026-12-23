@@ -469,9 +469,9 @@ def differs(a, b, seed=1):
             return [x["cond"] for x in c["exits"]] + [n for x in c["exits"] for n in x.get("values", ())] + [c["effects"][i][k] for i in some for k in keys if k in c["effects"][i]]
         s, t = fingerprint.Turn(a, roots(a, real[0]), 200, seed), fingerprint.Program(b, roots(b, real[1]))
         same = {**dict(zip(real[1], real[0])), None: None}
-        where = [s.program.index.get((k, same.get(i) if k in fingerprint.VOLATILE else i)) for k, i, _ in t.atoms]
+        where = [s.program.index.get((k, same.get(i) if k in fingerprint.FROM_EFFECTS else i)) for k, i, _ in t.atoms]
         n, first = len(a["exits"]), [i for i, x in enumerate(a["exits"]) for _ in x.get("values", ())]
-        blank = [i for i, (k, *_) in enumerate(s.program.atoms) if k == "undef"]  # may be anything: what depends on it is not compared
+        blank = [i for i, (k, *_) in enumerate(s.program.atoms) if k in ("undef", "float")]  # may be anything: what depends on it is not compared
         other = [tuple(~v & mask(s.program.atoms[i][2]) if i in blank else v for i, v in enumerate(row)) for row in s.rows]
         for row, x, z in zip(s.rows, s.outputs(s.rows), s.outputs(other)):
             y, = t.run([tuple(row[j] if j is not None else 0 for j in where)])

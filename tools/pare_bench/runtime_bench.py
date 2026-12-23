@@ -7,7 +7,8 @@
     --workers N      at most N provers, profilers and compiler jobs (4)
     --budget S       seconds per region and plug-in (20)
     --min-share P    regions below P percent of every workload are not handed to the provers (0.1)
-    --fresh          do not reuse proofs of the same contracts by the same checker
+    --fresh          do not reuse any proof of an earlier run
+    --use-scan, --no-scan   let target/release/pare-scan look at the regions first, or not (default: if it is built)
     --against FILE   show the change since an earlier results.json, for example tools/pare_bench/baseline.json
     --lock           resolve the dependencies anew. Writes train.lock, val.lock and the expected results in manifest.json. Needs the network.
 
@@ -17,16 +18,20 @@ instructions executed inside `work_<name>`. An executed instruction belongs to t
 that contains its source position, or to its function if that has no loops. What that region is worth, the
 plug-ins of tools/pare_contract decide, through `census.discover_region` and `census.verdict` as they are at that moment.
 
-Percentages are of the instructions outside other shared objects (libc). Five shares add up to 100:
+Percentages are of the instructions outside other shared objects (libc). Six shares add up to 100:
 
   whole     the region has a complete contract
-  fast      it has one for its fast path only
+  pieces    it has none, but the instruction lies in a complete contract of the straight code before, between or after loops
+  fast      the region has a contract for its fast path only
   around    code around the loops of a function that is described as a whole
-  declined  the region has none
+  declined  the region has none, and no piece has one
   none      there is no region: code around loops, Rust's precompiled library
 
-`known` (all laws proved, short formulas), `shape` (long formulas) and `other` (only a part, such as a dead check or a
-machine instruction) are parts of `whole`. What is known about a fast path is `fast+` and never added to them.
+Parts of `whole`, by what is proved about the region (census.verdict): `known` (one law or name for all it does), `cases` (up to
+12 cases with a law each), `composed` (a law for the code around regions that are explained themselves), `shape` (long formulas),
+`other` (only a part, such as a dead check or a machine instruction) and `float` (it computes with floating point, about which no
+law is tried). `explained` is known + cases + composed. What is explained in pieces and on fast paths is `pieces+` and `fast+`, and
+never added to it. `known` alone is what results from before there were cases and composed laws call known.
 """
 import argparse
 import bisect
@@ -39,6 +44,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
@@ -47,12 +53,13 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT / "tools")]
 import corpus  # noqa: E402
-from pare_contract import census, schema  # noqa: E402
+from pare_contract import census, region as regions_, scan, schema  # noqa: E402
 
 OUT = ROOT / "target/pare-bench-runtime"
 TRIPLE = "x86_64-unknown-linux-gnu"
 FLAGS = "-C opt-level=3 -C target-cpu=x86-64-v3 -C debuginfo=2 --cap-lints allow"  # the last one is what Cargo does for crates that are not local
 SIMD = re.compile(r"v?(?:p(?!ush|op|ause|refetch|ext|dep)|movdq|movup|movap|perm|extract|insert|broadcast|(?:add|sub|mul|div)p)")
+MODES = {"CALLS": "1", "UNDEF": "1", "FLOAT": "1", "BLOCKS": "1", "ACYCLIC": "400", "FUNCTION": "1", "LOCS": "1"}  # FUNCTION asks for every function, so ACYCLIC limits nothing
 REGION, AROUND, BETWEEN, STD, MISSING = "region", "around", "between loops", "precompiled std", "not extracted"
 
 
@@ -99,7 +106,7 @@ def build(split, jobs, lock=False):
     (work / "contracts").mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith("PARE_") and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
     env.update(CARGO_TARGET_DIR=str(work / "target"), CARGO_INCREMENTAL="0", RUSTFLAGS=f"-Zllvm-plugins={plugin()} {FLAGS}", PARE_CONTRACT_OUT=str(work / "contracts"),
-               PARE_CONTRACT_CALLS="1", PARE_CONTRACT_ACYCLIC="400", PARE_CONTRACT_FUNCTION="1", PARE_CONTRACT_LOCS="1")  # FUNCTION asks for every function, so ACYCLIC limits nothing
+               **{f"PARE_CONTRACT_{k}": v for k, v in MODES.items()})
     r = subprocess.run(["cargo", "build", "--release", "--locked", f"-j{jobs}", "--target", TRIPLE], cwd=work / "bin", env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if r.returncode:
         raise SystemExit(f"{split}: build failed\n{r.stderr[-6000:]}")
@@ -114,7 +121,7 @@ def inputs(split):
     h = hashlib.sha256()
     for f in (ROOT / "llvm-plugin/pare_contract.cpp", HERE / f"{split}.rs", HERE / f"{split}.lock"):
         h.update(f.read_bytes())
-    h.update(cargo_toml(split).encode() + "".join(e["commit"] or "" for e in corpus.CRATES.values() if e["split"] == split).encode())
+    h.update(repr(MODES).encode() + cargo_toml(split).encode() + "".join(e["commit"] or "" for e in corpus.CRATES.values() if e["split"] == split).encode())
     return h.hexdigest()
 
 
@@ -204,6 +211,9 @@ def load_contracts(directory, functions):
                     if m["function"] in functions and not m.get("on_demand"):
                         wanted.append((m["module"], m["region_id"]))
 
+    def runs(module, c):
+        return [e["child" if e["kind"] == "loop_call" else "callee"] for e in c.get("effects", ()) if e["kind"] in schema.CALLS] if c["contract_complete"] else []
+
     def valid(c):
         try:
             return bool(schema.validate(c))
@@ -214,8 +224,12 @@ def load_contracts(directory, functions):
     for module, name in wanted:
         c, near = lines[module, name], {}
         if c["contract_complete"]:
-            refers = [e["child" if e["kind"] == "loop_call" else "callee"] for e in c["effects"] if e["kind"] in schema.CALLS]
-            near = {n: lines[module, n] for n in refers if (module, n) in lines}
+            stack = [c]
+            while stack:  # the regions it runs, and those that they run
+                for n in runs(module, stack.pop()):
+                    if n not in near and (module, n) in lines:
+                        near[n] = lines[module, n]
+                        stack.append(near[n])
             if not all(map(valid, (c, *near.values()))):
                 c, near = {**c, "contract_complete": False, "unaccounted": [{"reason": "invalid_contract", "detail": "refused by schema.validate"}]}, {}
         state = "declined" if not c["contract_complete"] else "fast" if schema.guarded(c) else "whole"
@@ -239,14 +253,14 @@ def attribute(split, counted):
     owner = {at: symbol(at) for at in executed}
     vector, chains = simd(path), source_chains(path, executed)
     regions, final = load_contracts(OUT / split / "contracts", {n for s in owner.values() if s for n in s[2]})
-    of = collections.defaultdict(list)
+    of, pieces = collections.defaultdict(list), collections.defaultdict(list)
     for key, r in regions.items():
-        of[r["contract"]["metadata"]["function"]].append((key, r["contract"]))
+        (pieces if r["contract"]["kind"] == "straight_block" else of)[r["contract"]["metadata"]["function"]].append((key, r["contract"]))
     place, last = {}, (None, "")
     for at in executed:
         s, chain = owner[at], chains[at]
         if s is None:
-            place[at] = STD, None, "?", ()
+            place[at] = STD, None, "?", (), ()
             continue
         if chain.split("<")[0].endswith((":0", ":?")) and last[0] == s[0]:
             chain = last[1]  # no position of its own: the one before it
@@ -254,16 +268,17 @@ def attribute(split, counted):
         name = next((n for n in sorted(s[2]) if n in of), None) or next((n for n in sorted(s[2]) if n in final), min(s[2]))
         llvm = final[name]["is_vectorized"] if name in final else None
         loops = [(k, c) for k, c in of.get(name, ()) if c["kind"] == "loop"]
+        inside = tuple(k for k, c in pieces.get(name, ()) if chain in regions[k]["locs"])  # pieces of the function that contain this position
         if not of.get(name):
-            place[at] = MISSING if name in final else STD, llvm, name, ()
+            place[at] = MISSING if name in final else STD, llvm, name, (), inside
         elif not loops:
-            place[at] = REGION, llvm, name, tuple(k for k, _ in of[name])
+            place[at] = REGION, llvm, name, tuple(k for k, _ in of[name]), inside
         else:
             found = [(k, c["metadata"]["depth"]) for k, c in loops if chain in regions[k]["locs"]]
             depth = max((d for _, d in found), default=0)
             found = tuple(k for k, d in found if d == depth)
             around = tuple(k for k, c in of[name] if c["kind"] == "function")
-            place[at] = (REGION, llvm, name, found) if found else (AROUND if around else BETWEEN, llvm, name, around)
+            place[at] = (REGION, llvm, name, found, inside) if found else (AROUND if around else BETWEEN, llvm, name, around, inside)
     out, used, demangled = {}, set(), {}
     for w, (result, cost) in counted.items():
         cells, libc = collections.Counter(), 0
@@ -272,7 +287,7 @@ def attribute(split, counted):
                 libc += n
                 continue
             cells[*place[at], at in vector] += n
-            used.update(place[at][3])
+            used.update(place[at][3] + place[at][4])
         out[w] = {"result": result, "ms": statistics.median(run(split, w)[1] for _ in range(5)) / 1e6, "libc": libc, "cells": [[*c, n] for c, n in sorted(cells.items(), key=lambda x: -x[1])]}
     for n in {c[2] for w in out.values() for c in w["cells"]}:
         demangled[n] = final[n]["demangled"] if n in final else n
@@ -310,10 +325,19 @@ def checker():
     return h.hexdigest()
 
 
+def look(jobs, workers, use):
+    """What pare-scan saw of these regions, by digest of the contract, and how long it took."""
+    if not scan.wanted(use) or not jobs:
+        return {}, 0.0
+    start, given = time.monotonic(), OUT / "scan_input.jsonl"
+    given.write_text("".join(json.dumps(c) + "\n" for _, c, _ in jobs))
+    return scan.scan([given], OUT / "scan_results.jsonl", workers, sure=bool(use)), time.monotonic() - start
+
+
 def prove_one(job):
     """Runs in a process of its own."""
     start = time.process_time()
-    row = census.discover_region(job[1], job[2])
+    row = census.discover_region(*job[1:])
     return job[0], {**row, "cpu": round(time.process_time() - start, 2)}
 
 
@@ -322,20 +346,20 @@ def digest(entry, more):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def prove(profiles, workers, budget, min_share, fresh):
+def prove(profiles, workers, budget, min_share, fresh, use=None):
     """{region key: what the plug-ins found}. Largest share first. Every answer is kept on disk, so an interrupted run goes on where it stopped."""
     weight, entries, code = collections.Counter(), {}, checker()
     for p in profiles.values():
         entries.update(p["regions"])
         for w in p["workloads"].values():
             total, mine = max(1, sum(c[-1] for c in w["cells"])), collections.Counter()
-            for *_, keys, _, n in w["cells"]:
-                for k in keys:
+            for *_, keys, inside, _, n in w["cells"]:
+                for k in (*keys, *inside):
                     mine[k] += 100 * n / total
             for k, v in mine.items():
                 weight[k] = max(weight[k], v)
     keys = [k for k, v in weight.most_common() if v >= min_share and entries[k]["state"] != "declined"]
-    same = {k: digest(entries[k], [code, budget]) for k in keys}
+    same = {k: digest(entries[k], [code, budget, scan.version() if scan.wanted(use) else None]) for k in keys}
     store, rows = OUT / "proofs", {}
     store.mkdir(parents=True, exist_ok=True)
     jobs = {}
@@ -343,17 +367,22 @@ def prove(profiles, workers, budget, min_share, fresh):
         if fresh or not (store / same[k]).exists():
             jobs.setdefault(same[k], (same[k], entries[k]["contract"], entries[k]["near"]))
     census.BUDGET, start = budget, time.monotonic()
-    for i, (d, row) in enumerate(census.in_processes(prove_one, list(jobs.values()), workers), 1):
-        (store / f"{d}.tmp").write_text(json.dumps(row))
-        (store / f"{d}.tmp").rename(store / d)
-        if i % 100 == 0:
-            print(f"  {i} of {len(jobs)} regions, {time.monotonic() - start:.0f} s", flush=True)
+    seen, looked = look(list(jobs.values()), workers, use)
+    ordered = sorted(jobs.values(), key=lambda j: len(j[2]))  # a region that others run comes before them, so that they find it explained
+    with tempfile.TemporaryDirectory(prefix="proofs-", dir=OUT) as empty:
+        os.environ["PARE_CONTRACT_CACHE"] = empty if fresh else str(OUT / "proof-cache")
+        work = [(*j, seen.get(regions_.RegionContract(j[1]).digest)) for j in ordered]
+        for i, (d, row) in enumerate(census.in_processes(prove_one, work, workers), 1):
+            (store / f"{d}.tmp").write_text(json.dumps(row))
+            (store / f"{d}.tmp").rename(store / d)
+            if i % 100 == 0:
+                print(f"  {i} of {len(jobs)} regions, {time.monotonic() - start:.0f} s", flush=True)
     wall = time.monotonic() - start
     for k in keys:
         rows[k] = json.loads((store / same[k]).read_text())
     asked = {same[k]: rows[k] for k in keys}
     stats = {"regions": len(asked), "proved_now": len(jobs), "wall": round(wall, 1), "cpu": round(sum(asked[d]["cpu"] for d in jobs), 1),
-             "cpu_all": round(sum(r["cpu"] for r in asked.values()), 1), "over_budget": sum(bool(r["over"]) for r in asked.values()), "workers": workers, "budget": budget,
+             "cpu_all": round(sum(r["cpu"] for r in asked.values()), 1), "over_budget": sum(bool(r["over"]) for r in asked.values()), "scanned": len(seen), "scan_wall": round(looked, 1), "workers": workers, "budget": budget,
              "min_share": min_share, "checker": code}
     return rows, stats
 
@@ -365,11 +394,13 @@ def known(row):
     if not row["sound"]:
         return "not proved"
     much, _ = census.verdict(row)
-    return {"identified": "known", "none": "other" if row["proofs"] else "nothing"}.get(much, much)
+    return {"identified": "known", "none": "float" if row.get("float") else "other" if row["proofs"] else "nothing"}.get(much, much)
 
 
-ORDER = ("not asked", "not proved", "nothing", "other", "shape", "known")
-SHARES = ("whole", "fast", "around", "declined", "none", "known", "shape", "other", "fast+", "scalar", "scalar whole", "scalar known", "simd")
+ORDER = ("not asked", "not proved", "nothing", "float", "other", "shape", "composed", "cases", "known")
+EXPLAINED = ORDER[-3:]
+PLACES = ("whole", "pieces", "fast", "around", "declined", "none")  # these add up to 100
+SHARES = (*PLACES, "known", "cases", "composed", "explained", "shape", "other", "float", "pieces+", "fast+", "scalar", "scalar whole", "scalar known", "scalar explained", "simd")
 
 
 def score(profile, rows):
@@ -377,14 +408,16 @@ def score(profile, rows):
     out, left = {}, {}
     for w, p in profile["workloads"].items():
         n, todo = collections.Counter(), collections.Counter()
-        for kind, llvm, name, keys, vector, k in p["cells"]:
+        for kind, llvm, name, keys, inside, vector, k in p["cells"]:
             entries = [profile["regions"][x] for x in keys]
             states = {e["state"] for e in entries}
             if kind == REGION:
                 state = "declined" if "declined" in states else "fast" if "fast" in states else "whole"
             else:
                 state = "around" if kind == AROUND and states == {"whole"} else "none"
-            much = min((known(rows.get(x)) for x in keys), key=ORDER.index) if state in ("whole", "fast") else None
+            if state in ("declined", "none") and inside and all(profile["regions"][x]["state"] == "whole" for x in inside):
+                state, keys = "pieces", inside
+            much = min((known(rows.get(x)) for x in keys), key=ORDER.index) if state in ("whole", "pieces", "fast") else None
             n["rust"] += k
             n["simd"] += k * vector
             n[state] += k
@@ -394,8 +427,10 @@ def score(profile, rows):
                 n[much] += k
                 n["scalar whole"] += k * scalar
                 n["scalar known"] += k * (scalar and much == "known")
-            elif state == "fast":
-                n["fast+"] += k * (much in ("known", "shape"))
+                n["explained"] += k * (much in EXPLAINED)
+                n["scalar explained"] += k * (scalar and much in EXPLAINED)
+            elif state in ("pieces", "fast"):
+                n[state + "+"] += k * (much in EXPLAINED)
             if state == "declined":
                 bad = next(x for x in keys if profile["regions"][x]["state"] == "declined")
                 n["why", "+".join(sorted({u["reason"] for u in profile["regions"][bad]["contract"]["unaccounted"]}))] += k
@@ -403,8 +438,8 @@ def score(profile, rows):
             elif state == "none":
                 n["why", BETWEEN if kind == AROUND else kind] += k
                 todo[name, None, BETWEEN if kind == AROUND else kind] += k
-            elif state != "around" and much != "known":
-                todo[name, keys[0], ("fast path only, " if state == "fast" else "") + much] += k
+            elif state != "around" and much not in EXPLAINED:
+                todo[name, keys[0], {"fast": "fast path only, ", "pieces": "piece, "}.get(state, "") + much] += k
         total = n["rust"] or 1
         out[w] = {"ms": round(p["ms"], 3), "instructions": n["rust"] + p["libc"], "outside_libc": n["rust"], **{s: 100 * n[s] / total for s in SHARES},
                   "why": {k[1]: 100 * v / total for k, v in sorted(((k, v) for k, v in n.items() if isinstance(k, tuple)), key=lambda x: -x[1])}}
@@ -415,11 +450,11 @@ def score(profile, rows):
 # -- report ---------------------------------------------------------------------------------------------------
 
 def report(split, profile, rows, scores, left, top=12):
-    head = ("whole", "fast", "around", "declined", "none"), ("known", "shape", "other", "fast+"), ("scalar", "scalar whole", "scalar known", "simd")
-    short = {"scalar whole": "whole", "scalar known": "known"}
-    print(f"\n{split.upper()}, {len(scores)} workloads. % of the instructions outside libc. The first five add up to 100. Last group: share in functions that LLVM left scalar, how much of it is whole and known, share of vector instructions. ms: native, median of 5, noisy")
-    print(f"{'workload':20}{'Minstr':>8}{'ms':>8} |" + " |".join("".join(f"{short.get(c, c):>9}" for c in g) for g in head) + " |  largest part without a contract")
-    line = lambda r: " |".join("".join(f"{r[c]:9.1f}" for c in g) for g in head)  # noqa: E731
+    head = PLACES, ("known", "cases", "composed", "explained"), ("shape", "other", "float", "pieces+", "fast+"), ("scalar", "scalar whole", "scalar known", "scalar explained", "simd")
+    short = {"scalar whole": "whole", "scalar known": "known", "scalar explained": "explained"}
+    print(f"\n{split.upper()}, {len(scores)} workloads. % of the instructions outside libc. The first six add up to 100. Last group: share in functions that LLVM left scalar, how much of it is whole, known and explained, share of vector instructions. ms: native, median of 5, noisy")
+    print(f"{'workload':20}{'Minstr':>8}{'ms':>8} |" + " |".join("".join(f"{short.get(c, c):>10}" for c in g) for g in head) + " |  largest part without a contract")
+    line = lambda r: " |".join("".join(f"{r[c]:10.1f}" for c in g) for g in head)  # noqa: E731
     for w, r in scores.items():
         print(f"{w:20}{r['outside_libc'] / 1e6:8.1f}{r['ms']:8.2f} |{line(r)} |  " + ", ".join(f"{k} {v:.0f}" for k, v in list(r["why"].items())[:2] if v >= 1))
     mean = {s: statistics.mean(r[s] for r in scores.values()) for s in SHARES}
@@ -452,11 +487,12 @@ def compare(old, new):
         if was is None:
             continue
         print(f"\n{split}: change since the earlier run, in points")
-        both = [w for w in r["workloads"] if w in was["workloads"]]
-        moved = {w: {s: r["workloads"][w][s] - was["workloads"][w][s] for s in ("whole", "fast", "known", "shape", "other")} for w in both}
-        for w, d in {**moved, f"mean of {len(both)}": {s: statistics.mean(d[s] for d in moved.values()) for s in ("whole", "fast", "known", "shape", "other")} if both else {}}.items():
+        both, some = [w for w in r["workloads"] if w in was["workloads"]], ("whole", "pieces", "fast", "known", "explained", "scalar explained")
+        before = lambda x, s: x.get(s, x[s.replace("explained", "known")] if "explained" in s else 0)  # noqa: E731  (earlier runs had only `known`)
+        moved = {w: {s: r["workloads"][w][s] - before(was["workloads"][w], s) for s in some} for w in both}
+        for w, d in {**moved, f"mean of {len(both)}": {s: statistics.mean(d[s] for d in moved.values()) for s in some} if both else {}}.items():
             if any(abs(v) >= 0.05 for v in d.values()) or w.startswith("mean"):
-                print(f"  {w:20}" + "".join(f"{s:>8} {v:+6.1f}" for s, v in d.items()))
+                print(f"  {w:20}" + "".join(f"   {s} {v:+6.1f}" for s, v in d.items()))
         ratio = statistics.geometric_mean(r["workloads"][w]["ms"] / was["workloads"][w]["ms"] for w in both) if both else 1
         print(f"  native time {ratio:.3f}x (geometric mean)")
     a, b = old["proofs"], new["proofs"]
@@ -470,7 +506,7 @@ def main(argv):
     p.add_argument("--budget", type=int, default=20)
     p.add_argument("--min-share", type=float, default=0.1)
     p.add_argument("--against", type=Path)
-    for flag in ("--discover-only", "--fresh", "--lock"):
+    for flag in ("--discover-only", "--fresh", "--lock", "--use-scan", "--no-scan"):
         p.add_argument(flag, action="store_true")
     a = p.parse_args(argv)
     splits = corpus.SPLITS if a.split == "both" else (a.split,)
@@ -505,14 +541,14 @@ def main(argv):
     for s in splits:
         if profiles[s]["inputs"] != inputs(s):
             print(f"WARNING: the plugin, the crates or the workloads of {s} changed since they were profiled. Run without --discover-only.")
-    rows, stats = prove(profiles, a.workers, a.budget, a.min_share, a.fresh)
+    rows, stats = prove(profiles, a.workers, a.budget, a.min_share, a.fresh, True if a.use_scan else False if a.no_scan else None)
     done("prove")
     results = {"commit": corpus.git(ROOT, "rev-parse", "HEAD"), "proofs": stats, "seconds": steps, "splits": {}}
     for s in splits:
         scores, left = score(profiles[s], rows)
         results["splits"][s] = {"mean": report(s, profiles[s], rows, scores, left), "workloads": scores,
                                 "left": {w: [[round(x[0], 2), hotspot(profiles[s], *x[1:])] for x in l if x[0] >= 1] for w, l in left.items()}}
-    print(f"\n{stats['regions']} different regions, {stats['proved_now']} proved now in {stats['wall']} s ({stats['cpu']} CPU s, {a.workers} workers), "
+    print(f"\n{stats['regions']} different regions, {stats['proved_now']} proved now in {stats['wall']} s ({stats['cpu']} CPU s, {a.workers} workers; pare-scan {stats['scan_wall']} s of it for {stats['scanned']} regions), "
           f"{stats['over_budget']} over the budget of {a.budget} s in some plug-in")
     (OUT / "results.json").write_text(json.dumps(results, indent=1) + "\n")
     if a.against:

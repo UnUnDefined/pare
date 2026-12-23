@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import fingerprint
-from .schema import BULK, CALLS, COPIES, full, global_name, guarded, results, streams
+from .schema import BULK, CALLS, COPIES, IEEE, full, global_name, guarded, results, straight, streams
 from .solvers import InBitwuzla, Session, Unsupported, _entries, _linear_table, refute, smtlib  # noqa: F401
 from .terms import SAMPLES, Builder, Term, closure, crc32c_table, evaluate, mask, more_than, run_terms, signed, table_value  # noqa: F401
 
@@ -782,7 +782,7 @@ class Region:
             name = global_name(self.c, x)
             return b.const(w, self.places[name]) if name in self.places else b.sym("global:" + name, w)
         if op == "undef":
-            return b.sym(f"undef{w}", w)
+            return self._any("undef", i, w, frame)
         if op == "opaque":
             return b.const(w, self.places[x]) if x in self.places else b.sym(f"{self.tag}opaque{x}", w)
         if op == "oload":
@@ -796,6 +796,12 @@ class Region:
             raise KeyError(f"{op} outside an iteration")
         return frame[op](x, w)
 
+    def _any(self, what, i, w, frame, of=""):
+        """Any value. Two nodes never share one, nor do two turns of a loop or two regions: nothing says that they are equal.
+        The names tell which stay the same during a loop: those that do not start with "new_"."""
+        turn = frame.get("turn") if frame else None
+        return self.b.sym(f"{what}{i}.{w}{of}{self.tag}" if turn is None else f"new_{what}{i}.{w}{of}{self.tag}@{turn}", w)
+
     def value(self, i, memo, frame=None):
         """Value of node i. Children always precede parents in the table, so index order works."""
         todo, stack = set(), [i]
@@ -808,10 +814,13 @@ class Region:
             n = self.nodes[j]
             if "a" in n:
                 a = [memo[k] if k in memo else self.base[k] for k in n["a"]]
-                memo[j] = self.b.apply(n["op"], n["w"], a, n.get("f", ()))
+                if n["op"] in IEEE:  # nothing is known about the number, only what it was computed from
+                    memo[j] = self._any("float", j, n["w"], frame, "".join(f":{x.id}" for x in a))
+                else:
+                    memo[j] = self.b.apply(n["op"], n["w"], a, n.get("f", ()))
             else:
                 v = self._leaf(j, n, frame)
-                if n["op"] in ("phi", "load", "iter", "exit", "loopout", "mem_result", "call_exit", "call_out"):
+                if n["op"] in ("phi", "load", "iter", "exit", "loopout", "mem_result", "call_exit", "call_out", "undef"):
                     memo[j] = v
                 else:
                     self.base[j] = v
@@ -827,7 +836,7 @@ class Region:
         c, b = self.c, self.b
         memo, loads, calls = {}, {}, {}
         frame = {"phi": lambda x, w: phis[x], "iter": lambda x, w: k, "load": lambda x, w: loads[x], "mem_result": lambda x, w: loads[x],
-                 "call_exit": lambda x, w: calls["call_exit", x], "call_out": lambda x, w: calls["call_out", x]}
+                 "call_exit": lambda x, w: calls["call_exit", x], "call_out": lambda x, w: calls["call_out", x], "turn": k.id if k is not None else None}
         reads, writes, exits, known = [], [], [None] * len(c["exits"]), []
         ranges = c["footprint"]["ranges"]
         events = [(e["ord"], 0, i) for i, e in enumerate(c["effects"])] + [(x["ord"], 1, i) for i, x in enumerate(c["exits"])]
@@ -896,6 +905,8 @@ class Region:
         b = self.b
         here = results(e)
         if self.child is not None:
+            if guard.op != "const":
+                raise Unsupported("an undefined value decides whether something is called")
             if guard.val and any(a.op != "const" for a in args):
                 raise Unsupported("the address of a global variable is passed on, but `places` does not say where it is")
             got = self.child(e, [a.val for a in args], memory) if guard.val else [0] * len(here)
@@ -1276,8 +1287,8 @@ def _concrete_problems(contract, runs=4):
             step = region.step([], None, ConcreteMemory(b, Dream(j)))
         except (Unsupported, OverflowError):
             continue  # a length no machine has
-        if any(t.op != "const" for t in region.entry_hypotheses() + step.facts + step.exits):
-            continue  # reads an undefined value
+        if any(t.op != "const" for t in region.entry_hypotheses() + step.facts + step.exits + [region.value(e["guard"], step.memo, region.frame) for e in contract["effects"]]):
+            continue  # depends on an undefined value
         if not all(t.val for t in region.entry_hypotheses() + step.facts):
             continue  # undefined behaviour in the source
         if sum(t.val for t in step.exits) != 1:
@@ -1307,7 +1318,7 @@ def _outcome(loop, step, entered):
     memo = {}
     frame = {"exit": lambda x, w: step.exits[x] if entered else b.const(1, 0),
              "loopout": lambda x, w: loop.value(x, step.memo, loop.frame)} if entered else \
-            {"exit": lambda x, w: b.const(1, 0), "loopout": lambda x, w: b.sym(f"undef{w}", w)}
+            {"exit": lambda x, w: b.const(1, 0), "loopout": lambda x, w: b.sym(f"undef_out{x}.{w}{loop.tag}", w)}
     ends = [(loop.value(e["guard"], memo, frame), e) for e in fn["ends"]]
     rets = [(g, [loop.value(v, memo, frame) for v in e["values"]]) for g, e in ends if e["kind"] == "return"]
     values = list(rets[-1][1]) if rets else []
@@ -1403,13 +1414,13 @@ def replaces(contract, other):
     undefined value, `other` may return anything."""
     no = lambda why: Verdict(False, why, Stats())  # noqa: E731
     for c in (contract, other):
-        if c["kind"] != "acyclic_function" or not c["contract_complete"]:
-            return no("not a complete contract of a function without loops")
+        if not straight(c) or not c["contract_complete"]:
+            return no("not a complete contract of code without loops")
         if guarded(c):
             return no("only the fast path of a function is described")
     if contract["args"] != other["args"]:
         return no("argument attributes differ")
-    if any(n["op"] in ("undef", "opaque") for n in other["body"]["nodes"]):
+    if any(n["op"] in ("undef", "opaque") or n["op"] in IEEE for n in other["body"]["nodes"]):
         return no("the replacement contains an unknown value")
     return _equivalent_acyclic(contract, other, vouched_for=False)
 
@@ -1453,8 +1464,22 @@ def _equivalent_acyclic(b, ca, cb, vouched_for=True):
     if not satisfiable(b, hyps):
         return no("hypotheses are contradictory")
     (does, values), (did, others) = (_returns(x, s) for x, s in zip(regions, steps))
-    if not vouched_for and len(values) == len(others):
-        values = [b.rebuild(v, {b.sym(f"undef{v.w}", v.w).id: o}, {}) if v.w == o.w else v for v, o in zip(values, others)]
+    # Which undefined value the original has is up to whoever replaces it, once for everything that depends on it. Two
+    # functions are the same if their undefined values can be paired up, one with one.
+    chosen = {}
+    if len(values) == len(others):
+        undefined = lambda v: [t for t in closure([v]) if t.op == "sym" and t.val.startswith("undef")]  # noqa: E731
+        taken = set()
+        for v, o in zip(values, others):
+            for t in undefined(v):
+                if vouched_for:
+                    twin = next((x for x in undefined(o) if x.w == t.w and x.id not in taken), None)
+                    if t.id not in chosen and twin is not None:
+                        chosen[t.id] = twin
+                        taken.add(twin.id)
+                elif t.w == v.w == o.w:
+                    chosen.setdefault(t.id, o)
+        values = [b.rebuild(v, chosen, {}) for v in values] if chosen else values
     if not _same_outcome(b, hyps, (does, values), (did, others), stats):
         return no("results differ")
     x = b.sym("x", 64)
@@ -1477,7 +1502,7 @@ def equivalent(ca, cb):
     related. Shown for one iteration: same exit decision, same return values, same final memory,
     same bytes read, relation kept. A loop that tests at the top may leave one iteration later than
     one that tests at the bottom; that extra partial iteration must touch no memory."""
-    if ca["contract_complete"] and cb["contract_complete"] and ca["kind"] == cb["kind"] == "acyclic_function":
+    if ca["contract_complete"] and cb["contract_complete"] and ca["kind"] == cb["kind"] and straight(ca):
         return _equivalent_acyclic(ca, cb)
     return _equivalent_loops(ca, cb)
 
@@ -1619,19 +1644,23 @@ class ConcreteMemory:
             self.data[addr + i & mask(64)] = v
         return self
 
+    def _runs(self, guard):
+        """Is this access made? Only if a number says so, not a value nobody knows."""
+        return self._known(guard)[0]
+
     def read(self, guard, addr, n):
-        if not guard.val:  # a load that is not executed must not touch memory
+        if not self._runs(guard):  # a load that is not executed must not touch memory
             return self.b.const(8 * n, 0)
         return self.b.const(8 * n, int.from_bytes(self._bytes(*self._known(addr), n), "little"))
 
     def write(self, guard, addr, value):
-        if not guard.val:
+        if not self._runs(guard):
             return self
         at, v = self._known(addr, value)
         return self._put(at, v.to_bytes(value.w // 8, "little"))
 
     def fill(self, guard, addr, value, n):
-        if not guard.val:
+        if not self._runs(guard):
             return self
         at, v, n = self._known(addr, value, n)
         if n > self.LIMIT:
@@ -1639,20 +1668,20 @@ class ConcreteMemory:
         return self._put(at, bytes([v]) * n)
 
     def copy(self, guard, dst, src, n):
-        if not guard.val:
+        if not self._runs(guard):
             return self
         to, at, n = self._known(dst, src, n)
         return self._put(to, self._bytes(at, n))
 
     def compare(self, tag, w, guard, p, q, n, ordered):
-        if not guard.val:
+        if not self._runs(guard):
             return self.b.const(w, 0), []
         x, y, n = self._known(p, q, n)
         x, y = self._bytes(x, n), self._bytes(y, n)
         return self.b.const(w, 0 if x == y else -1 if ordered and x < y else 1), []
 
     def find(self, guard, p, c, n):
-        if not guard.val:
+        if not self._runs(guard):
             return self.b.const(64, 0), [], n
         at, v, most = self._known(p, c, n)
         for i in range(min(most, self.LIMIT)):
@@ -1672,6 +1701,8 @@ def _run_loop(contract, prepare, data, limit):
         b = Builder()
         region = prepare(Region(contract, b))
         s = region.step([b.const(region.nodes[p["node"]]["w"], v) for p, v in zip(region.phis, phis)], b.const(64, k), ConcreteMemory(b, data))
+        if s.back.op != "const":
+            raise Unsupported("an undefined value decides whether the loop goes on")
         if not s.back.val:
             return region, s
         if any(t.op != "const" for t in s.next):
@@ -1686,6 +1717,8 @@ class LeftFastPath(Unsupported):
 
 def _way_out(contract, step):
     """The number of the exit a run took."""
+    if any(x.op != "const" for x in step.exits):
+        raise Unsupported("an undefined value decides which way out is taken")
     taken = [x.val for x in step.exits]
     if sum(taken) != 1:
         raise RuntimeError(f"{contract['metadata']['region_id']} leaves by {sum(taken)} exits")

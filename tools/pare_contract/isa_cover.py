@@ -400,6 +400,7 @@ def looks_like(contract, root, leaves, finders):
 class ISACover(RegionHack):
     """Pieces of a region that are one instruction."""
     name = "isa_cover"
+    floats = True
     MAX_NODES = 4000
 
     def accepts(self, region):
@@ -424,18 +425,20 @@ class ISACover(RegionHack):
         return seen
 
     def propose_all(self, region):
-        c = region.contract
+        c, seen = region.contract, region.scan
         nodes = c["body"]["nodes"]
+        if seen is not None and not seen.pieces:
+            return []
         live, done, out = self._live(c), set(), []
-        sets = cuts(c)
-        for root in sorted(live, reverse=True):  # largest pieces first
+        sets = cuts(c) if seen is None else seen.pieces  # a scan has looked at more of them, and kept those that fit something
+        for root in sorted(live if seen is None else live & seen.pieces.keys(), reverse=True):  # largest pieces first
             x = nodes[root]
             if root in done or not laws.below(c, root) or x["op"] in FREE or x["w"] > 128:
                 continue
-            options = sorted((s for s in sets[root] if s and root not in s), key=lambda s: (len(s), sum(s)))
+            options = sorted((s for s in sets[root] if 0 < len(s) <= 3 and root not in s), key=lambda s: (len(s), sum(s)))
             found = None
             wide = dot_leaves(nodes, root) if x["op"] in SUMS and 8 < x["w"] <= 32 else None
-            if wide and len(wide) > 2 and all(nodes[i]["w"] == 8 for i in wide):
+            if wide and len(wide) > 2 and all(nodes[i]["w"] == 8 for i in wide) and (seen is None or frozenset(wide) in sets[root]):
                 found = self._try(c, root, wide, (many_inputs,), done)
             for s in options if found is None else ():
                 found = self._try(c, root, sorted(s), ({1: one_input, 2: two_inputs, 3: three_inputs}[len(s)],), done)

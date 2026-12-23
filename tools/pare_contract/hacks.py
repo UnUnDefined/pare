@@ -1,6 +1,6 @@
 """Plug-ins that say what a region computes, and the one gate that decides whether they are right.
 
-    python3 -B tools/pare_contract/hacks.py <file or directory of contracts> ...
+    python3 -B tools/pare_contract/hacks.py [--use-scan | --no-scan] <file or directory of contracts> ...
 
 A plug-in subclasses `RegionHack` and answers two questions: is this region of my kind (`accepts`), and
 what does it compute (`propose`). The answer is a `Candidate`, plain data that nobody believes yet. The
@@ -20,6 +20,9 @@ A guarded region is only the fast path of a loop or function. Claims about singl
 conditions hold there too, and every proof says in `requires` that they are about the fast path. Claims
 about the region as a whole, `SameAs` and `Named`, are refused.
 
+A region can carry what pare-scan saw (scan.py). Plug-ins then do not ask about guards and pieces that a run refuted. The gate
+does not know about it.
+
 `prove` stops at the first proof. `discover` asks every plug-in, algebra.py, isa_cover.py and
 acyclic_hacks.py included, and returns everything that got through the gate.
 """
@@ -27,6 +30,7 @@ import abc
 import dataclasses
 import json
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -36,6 +40,7 @@ from pare_contract import cases, laws, proof_cache, recognize, region as regions
 
 
 FAST_PATH = "stays on fast path (no fallback call)"
+FLOAT = "computes with floating point, which the checker takes for any value: nothing can be said about the region as a whole"
 
 
 @dataclass(frozen=True)
@@ -131,6 +136,8 @@ def _judge(region, candidate):
     if why:
         return result(False, why)
     claim = candidate.claim
+    if schema.has_float(c) and type(claim) in (SameAs, *WHOLE):
+        return result(False, FLOAT)
     if schema.guarded(c) and type(claim) in (SameAs, Named):
         return result(False, "only the fast path is described, so nothing is known about the region as a whole")
     if type(claim) is SameAs:
@@ -170,6 +177,7 @@ class RegionHack(abc.ABC):
     one = False  # True: the first proof says it all, later candidates are only a second try
     whole = False  # True: what it says is about everything the region does
     last = False  # True: only asked if nobody before it could say everything
+    floats = False  # True: has something to say about the integers of a region that also computes with floating point
 
     def __init_subclass__(cls, **options):
         super().__init_subclass__(**options)
@@ -197,7 +205,7 @@ def prove(region, hacks=None):
     """First proof any plug-in gets through the gate, or None. Calls the gate itself, not the plug-in's
     `verify`, so a plug-in that found a way around the rule above gains nothing."""
     for h in hacks if hacks is not None else HACKS:
-        candidate = h.propose(region) if region.usable and h.accepts(region) else None
+        candidate = h.propose(region) if region.usable and (h.floats or not region.has_float) and h.accepts(region) else None
         result = gate(region, candidate) if candidate is not None else None
         if result is not None and result.proved:
             return result
@@ -207,6 +215,8 @@ def prove(region, hacks=None):
 def ask(h, region, proofs, refused):
     """Everything one plug-in has to say about a region, through the gate and into the two lists. An error inside
     the plug-in ends its turn and is returned as text: it costs what it would have found, nothing else."""
+    if region.has_float and not h.floats:
+        return None
     if h.last and any(type(p.candidate.claim) in WHOLE and p.summary.get("tier") != "shape" for p in proofs):
         return None
     try:
@@ -359,9 +369,14 @@ def everything():
             acyclic_hacks.DeadGuardElim())
 
 
-def main(paths):
-    for path in paths:
+def main(argv):
+    from pare_contract import scan
+    use = scan.wanted(True if "--use-scan" in argv else False if "--no-scan" in argv else None)
+    for path in (a for a in argv if a not in ("--use-scan", "--no-scan")):
+        with tempfile.TemporaryDirectory(prefix="pare-scan-") as d:
+            seen = scan.scan([path], f"{d}/scan_results.jsonl", sure="--use-scan" in argv) if use else {}
         for r in regions.load(path):
+            r.scan = seen.get(r.digest)
             for p in discover(r)[1]:
                 what = p.candidate.claim.detail if type(p.candidate.claim) is Named else p.summary or p.candidate.note
                 print(r.name, r.metadata.get("source", r.metadata["header"]), p.candidate.hack, what, *p.requires, f"solver goals {p.queries}, rewritten {p.rewritten}")

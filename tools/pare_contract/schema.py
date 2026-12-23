@@ -30,6 +30,18 @@ for _op in "abs ctpop ctlz cttz bswap bitreverse freeze not".split():
 for _op in "zext sext trunc".split():
     OPS[_op] = "*"
 OPS.update(fshl="WWW", fshr="WWW", ite="1WW", gep="WW", crc32c="W*")
+# IEEE-754 numbers as their bits. Each such node lists its fast-math flags in `fmf`, [] if there are none. Not in OPS:
+# those are the operators on integers, which formulas and the checker know.
+IEEE = {}
+for _op in "fadd fsub fmul fdiv frem minnum maxnum minimum maximum minimumnum maximumnum copysign".split():
+    IEEE[_op] = "WW"
+for _op in "fneg fabs sqrt ffloor fceil ftrunc fround froundeven".split():
+    IEEE[_op] = "W"
+for _op in "sitofp uitofp fptosi fptoui fptosi_sat fptoui_sat fpext fptrunc".split():
+    IEEE[_op] = "*"
+IEEE.update(fma="WWW", fmuladd="WWW", fcmp="==")
+FAST = {"reassoc", "nnan", "ninf", "nsz", "arcp", "contract", "afn"}
+PREDICATES = {"oeq", "ogt", "oge", "olt", "ole", "one", "ord", "ueq", "ugt", "uge", "ult", "ule", "une", "uno"}
 LEAVES = {"const", "livein", "phi", "load", "iter", "global", "undef", "arg", "opaque", "oload", "loopout", "exit",
           "mem_result", "call_exit", "call_out"}
 
@@ -38,7 +50,7 @@ ACTS = {"load": ({"load"}, True), "store": ({"store"}, True), "split_load": ({"l
         "bulk": ({"load", "store", "bulk_copy_disjoint", "bulk_copy_overlap", "bulk_fill"}, False),
         "compare": ({"load", "mem_compare", "mem_find"}, False)}
 CALLS = {"loop_call", "fn_call"}  # another region runs as one step: a nested loop, or a function of the module
-KINDS = {"loop", "acyclic_function", "function"}  # the last one has loops
+KINDS = {"loop", "acyclic_function", "function", "straight_block"}  # the last one has loops
 ROLES = {"phi", "inner_phi", "merge", "term", "address", "assume", "lifetime", "noalias_scope", "debug", "branch", "exit",
          "hint", "child", "panic_path", "alloca", "return", "call", "inlined_call", "fallback_path", *ACTS}
 
@@ -127,6 +139,41 @@ def check_operator(op, w, got, where):
         need(w == 32 and got[1] in (8, 16, 32, 64), f"{where}: crc32c widths")
 
 
+def has_float(c):
+    """Does it compute with floating point? The checker takes such a result for any value at all, new each time."""
+    return any(n["op"] in IEEE for n in c.get("body", {}).get("nodes", ()))
+
+
+def straight(c):
+    """Is it code without loops: a whole function, or a piece of one between its loops?"""
+    return c["kind"] in ("acyclic_function", "straight_block")
+
+
+def check_ieee(c, i, n, got):
+    """A floating-point term says so, has a format, and lists its fast-math flags."""
+    op, w = n["op"], n["w"]
+    fmf = n.get("fmf")
+    need(fmf is None or (len(set(fmf)) == len(fmf) and set(fmf) <= FAST), f"node {i}: fast-math flags")
+    if op not in IEEE:
+        need("pred" not in n and (fmf is None or op == "ite"), f"node {i}: {op} with floating-point attributes")
+        return
+    need(len(got) == len(IEEE[op]) and all(g == w for shape, g in zip(IEEE[op], got) if shape == "W"), f"node {i}: {op} operands")
+    need(op != "fcmp" or w == 1 and got[0] == got[1], f"node {i}: fcmp widths")
+    need(c["metadata"].get("has_float") is True and fmf is not None, f"node {i}: undeclared floating point")
+    need((n.get("pred") in PREDICATES) == (op == "fcmp"), f"node {i}: predicate")
+    for bits in [got[0]] * (op not in ("sitofp", "uitofp")) + [w] * (op != "fcmp" and not op.startswith("fpto")):
+        need(bits in (16, 32, 64), f"node {i}: no format of {bits} bits")
+    need(op != "fpext" or got[0] < w, f"node {i}: fpext must widen")
+    need(op != "fptrunc" or got[0] > w, f"node {i}: fptrunc must narrow")
+
+
+def check_undef(c, poisoned, used):
+    """Undefined values that decide something are declared."""
+    starts = [p["init"] for p in c["body"].get("phis", ())]
+    need(c["metadata"]["undef_decides"] or not poisoned.intersection(used), "an undefined value decides something, and nobody says so")
+    need(c["metadata"]["has_undef"] or not poisoned.intersection([*used, *starts]), "undeclared undefined values")
+
+
 def check_nodes(c):
     nodes, body = c["body"]["nodes"], c["body"]
     effects = c.get("effects", ())
@@ -141,6 +188,9 @@ def check_nodes(c):
             need(not args, f"node {i}: leaf with arguments")
             need(op not in sizes or 0 <= n.get("x", -1) < sizes[op], f"node {i}: dangling {op}")
             need(op != "const" or 0 <= int(n["v"]) < 1 << w, f"node {i}: constant range")
+            continue
+        check_ieee(c, i, n, [nodes[a]["w"] for a in args])
+        if op in IEEE:
             continue
         need(op in OPS and len(args) == len(OPS[op]), f"node {i}: operator {op}")
         check_operator(op, w, [nodes[a]["w"] for a in args], f"node {i}")
@@ -395,12 +445,18 @@ def validate(c):
     need(len(set(names)) == len(names) and not any("\0" in n for n in names), "names of globals")
     for g in c["globals"]:
         need(g["bytes"] is None or (g["immutable"] and len(g["bytes"]) == 2 * g["size"]), "table bytes")
-    # An undefined value may be an unread start value, a live-out or returned, never a decision or an effect.
+    # Each undefined value is one of its own: two that share a number would be taken for equal.
+    ids = [n.get("x") for n in nodes if n["op"] == "undef"]
+    need(None not in ids and len(set(ids)) == len(ids), "two undefined values in one")
+    # Unless the contract says so, one may be an unread start value, a live-out or returned, never a decision or an effect.
     poisoned = set()
     for i, n in enumerate(nodes):
         if n["op"] == "undef" or any(a in poisoned for a in n.get("a", ())):
             poisoned.add(i)
-    need(not poisoned.intersection(used), "an undefined value decides something")
+    if "undef_decides" in c["metadata"]:  # written with PARE_CONTRACT_UNDEF=1
+        check_undef(c, poisoned, used)
+    else:
+        need(not poisoned.intersection(used), "an undefined value decides something")
     return c
 
 

@@ -106,7 +106,6 @@ pub struct Inputs<'p, 'r> {
     facts: Vec<Option<(U256, U256)>>, // smallest value, number of values
     entry: Vec<Repair>,
     counts: Vec<(u32, Vec<u32>)>, // node, steps
-    narrowest_undef: u32,
     pub seen: Marks,
 }
 
@@ -164,11 +163,6 @@ impl<'p, 'r> Inputs<'p, 'r> {
             columns += limbs(a.w);
         }
         let n = program.atoms.len();
-        let undefs = program
-            .atoms
-            .iter()
-            .filter(|a| a.kind == Op::Undef)
-            .map(|a| a.w as u32);
         let mut me = Inputs {
             region,
             program,
@@ -180,7 +174,6 @@ impl<'p, 'r> Inputs<'p, 'r> {
             facts: vec![None; n],
             entry: vec![],
             counts: vec![],
-            narrowest_undef: undefs.min().unwrap_or(256),
             seen: Marks::default(),
         };
         me.find_facts();
@@ -494,13 +487,8 @@ impl<'p, 'r> Inputs<'p, 'r> {
     /// One block of new inputs. Returns the lanes that count.
     pub fn block(&self, planes: &mut [Plane], round: usize, rng: &mut Rng) -> u64 {
         for lane in 0..LANES {
-            let undef = rng.wide().and(U256::mask(self.narrowest_undef));
             for (a, atom) in self.program.atoms.iter().enumerate() {
-                let v = if atom.kind == Op::Undef {
-                    undef
-                } else {
-                    self.value(a, round, lane, rng)
-                };
+                let v = self.value(a, round, lane, rng);
                 put(planes, atom.slot, atom.w, lane, v);
             }
             if round > 0 || lane >= 16 {
