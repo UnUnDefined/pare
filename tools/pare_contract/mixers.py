@@ -146,7 +146,7 @@ class Raw:
 
     def __init__(self, contract, kind, words=WORDS):
         self.c, self.nodes, self.to, self.words = contract, contract["body"]["nodes"], kind(), words
-        self.syms, self.now, self.frame = {}, {}, None
+        self.syms, self.now, self.frame, self.unsure = {}, {}, None, schema.unsure(contract)
 
     width = staticmethod(lambda x: x[1])
 
@@ -187,6 +187,9 @@ class Raw:
             n = self.nodes[j]
             if "a" in n:
                 need(n["op"] in schema.OPS, "floating point")
+                if n["op"] == "freeze":  # any value, if there may be none to freeze
+                    memo[j] = self.sym(("freeze", j), n["w"]) if j in self.unsure else memo[n["a"][0]]
+                    continue
                 memo[j] = self.op(n["op"], n["w"], *(memo[k] for k in n["a"]))
             else:
                 memo[j] = self._leaf(j, n, phis)
@@ -219,8 +222,6 @@ class Raw:
             return self.test(op, x, y)
         if op == "not":
             return Value((to.binary("xor", x[0], const(-1)[0]), w))
-        if op == "freeze":
-            return x
         if op == "ite":
             return Value((to.choose(x[0], y[0], a[2][0]), w))
         if op in ("zext", "sext"):

@@ -769,6 +769,7 @@ class Region:
         self.child = None  # concrete runs only: runs the region a call names
         self.outer = {}  # concrete runs only: values loaded outside the loop
         self.base = {}  # values that do not change during the loop
+        self.kept = {i for i, g in contract["body"]["no_poison_facts"] if self.nodes[g].get("v") == "1"}  # always have a value, or the source would be undefined
 
     def _leaf(self, i, n, frame):
         b, op, w, x = self.b, n["op"], n["w"], n.get("x")
@@ -799,8 +800,11 @@ class Region:
     def _any(self, what, i, w, frame, of=""):
         """Any value. Two nodes never share one, nor do two turns of a loop or two regions: nothing says that they are equal.
         The names tell which stay the same during a loop: those that do not start with "new_"."""
+        return self.b.sym(self._any_name(what, i, w, frame, of), w)
+
+    def _any_name(self, what, i, w, frame, of=""):
         turn = frame.get("turn") if frame else None
-        return self.b.sym(f"{what}{i}.{w}{of}{self.tag}" if turn is None else f"new_{what}{i}.{w}{of}{self.tag}@{turn}", w)
+        return f"{what}{i}.{w}{of}{self.tag}" if turn is None else f"new_{what}{i}.{w}{of}{self.tag}@{turn}"
 
     def value(self, i, memo, frame=None):
         """Value of node i. Children always precede parents in the table, so index order works."""
@@ -816,6 +820,8 @@ class Region:
                 a = [memo[k] if k in memo else self.base[k] for k in n["a"]]
                 if n["op"] in IEEE:  # nothing is known about the number, only what it was computed from
                     memo[j] = self._any("float", j, n["w"], frame, "".join(f":{x.id}" for x in a))
+                elif n["op"] == "freeze":  # like an undefined value where there is none to freeze
+                    memo[j] = self.b.frozen(a[0], self.no_value(n["a"][0], memo, frame), self._any_name("undef", j, n["w"], frame))
                 else:
                     memo[j] = self.b.apply(n["op"], n["w"], a, n.get("f", ()))
             else:
@@ -825,6 +831,33 @@ class Region:
                 else:
                     self.base[j] = v
         return memo[i] if i in memo else self.base[i]
+
+    def no_value(self, i, memo, frame):
+        """When may the source leave the value of node i open? One bit, or None for never. Loads, arguments and results of calls count as
+        values: a symbol stands for whatever is there."""
+        b, gone, stack = self.b, {}, [i]
+        while stack:
+            j = stack[-1]
+            n = self.nodes[j]
+            if j in gone:
+                stack.pop()
+                continue
+            if n["op"] in IEEE or n["op"] == "undef":  # nnan and ninf are promises as well
+                gone[j] = b.const(1, 1)
+            elif n["op"] == "livein":
+                d = self.c["live_ins"][n["x"]]["def"] if n["x"] not in self.live else None
+                gone[j] = None if d is None else self.no_value(d, {}, None)
+            elif "a" not in n or n["op"] == "freeze":
+                gone[j] = None
+            else:
+                todo = [k for k in n["a"] if k not in gone]
+                if todo:
+                    stack += todo
+                    continue
+                kept = frame is not None and j in self.kept  # facts that hold under a condition are left to the solvers
+                gone[j] = None if kept else b.no_value(n["op"], n["w"], [self.value(k, memo, frame) for k in n["a"]], [gone[k] for k in n["a"]], n.get("f", ()))
+            stack.pop()
+        return gone[i]
 
     def flags_hold(self, i, memo, frame):
         n = self.nodes[i]

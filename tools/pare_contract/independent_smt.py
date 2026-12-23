@@ -357,7 +357,7 @@ class Turn:
         self.r, self.c, self.s = region, region.c, region.s
         self.tag, self.vary, self.data, self.values, self.arrays = tag, set(vary), data, values or {}, arrays
         self.memo, self.nodes = {}, self.c["body"]["nodes"]
-        self.open = {}  # node -> one bit: does the source leave its value open? None: never
+        self.open = {}, {}  # node -> one bit: does the source leave its value open? None: never. In doubt no, and in doubt yes
         self.before = [self.s.memory(f"M{data}")] if arrays else None  # memory before effect i
         self.rough = False  # was something about memory left open?
         self.named = False  # two contracts are compared: a global is known by its name and not by its number
@@ -384,41 +384,55 @@ class Turn:
         if n["op"] in FLOATS:  # nothing is known about the number
             return self.s.free(f"float{j}{self.data}", n["w"])
         if n["op"] == "freeze":  # any value will do if there is none, but the same one for everybody
-            x, left = self.memo[n["a"][0]], self.undefined(n["a"][0])
+            x, left = self.memo[n["a"][0]], self.undefined(n["a"][0], True)
             return x if left is None else pick(on(left), self.s.free(f"frozen{j}{self.data}", n["w"]), x)
         return operator(self.s, n["op"], n["w"], [self.memo[k] for k in n["a"]])
 
-    def undefined(self, i):
+    def undefined(self, i, doubt=False):
         """Does the source leave the value of a node open, because a flag does not hold or a shift goes too far, there or below?
-        One bit, or None if that cannot happen. What enters a turn has a value."""
+        One bit, or None if that cannot happen. What enters a turn has a value. The answer errs on the side of no, which is
+        the careful one for whoever is excused where there is no value. With `doubt` it errs on the side of yes, for a `freeze`."""
         self.value(i)
-        stack = [i]
+        stack, known = [i], self.open[doubt]
         while stack:
             j = stack[-1]
             n = self.nodes[j]
-            below = [] if n["op"] == "freeze" or n["op"] in FLOATS else n.get("a", [])
-            todo = [k for k in below if k not in self.open]
-            if j in self.open or not todo:
-                if j not in self.open:
-                    some = self.breaks(n, [self.memo[k] for k in below], [self.open[k] for k in below]) if below else []
-                    self.open[j] = self.s.call(bit(either(*some)), f"open{j}{self.tag}") if some else None
+            d = self.c["live_ins"][n["x"]]["def"] if doubt and n["op"] == "livein" else None
+            below = [d] if d is not None else [] if n["op"] == "freeze" or n["op"] in FLOATS else n.get("a", [])
+            todo = [k for k in below if k not in known]
+            if j in known or not todo:
+                if j not in known:
+                    if d is not None:
+                        known[j] = known[d]
+                    else:
+                        some = (self.breaks(n, [self.memo[k] for k in below], [known[k] for k in below], doubt) if below else []) or ["true"] * (doubt and (n["op"] == "undef" or n["op"] in FLOATS))
+                        known[j] = self.s.call(bit(either(*some)), f"{'doubt' if doubt else 'open'}{j}{self.tag}") if some else None
                 stack.pop()
-            stack += todo if j not in self.open else []
-        return self.open[i]
+            stack += todo if j not in known else []
+        return known[i]
 
     @staticmethod
-    def breaks(n, a, left):
+    def breaks(n, a, left, doubt):
         """The conditions, one of which is enough. `left`: the same for each input of the node."""
         op, w = n["op"], n["w"]
         if op == "ite":  # only the side that is taken counts
             return [on(x) for x in left[:1] if x is not None] + [both(side(a[0]), on(x)) for side, x in ((on, left[1]), (off, left[2])) if x is not None]
         out = [on(x) for x in left if x is not None]
-        if op in ("and", "or") and w == 1 and out:  # it may stand for a choice: where the other input decides, there is a value
+        if op in ("and", "or") and w == 1 and out and not doubt:  # it may stand for a choice: where the other input decides, there is a value
             decides = off if op == "and" else on
             return [both(on(x), either(f"(not {decides(y)})", *([] if z is None else [on(z)]))) for x, y, z in ((left[0], a[1], left[1]), (left[1], a[0], left[0])) if x is not None]
         if op in ("shl", "lshr", "ashr", "ushl_sat", "sshl_sat"):
             out.append(test("bvuge", a[1], num(w, w))) if not re.fullmatch(r"#b[01]+|\(_ bv\d+ \d+\)", a[1].s) else None
-        return out + [f"(not {f})" for f in (flag_holds(op, flag, w, a) for flag in n.get("f", ())) if f]
+        if not doubt:
+            return out + [f"(not {f})" for f in (flag_holds(op, flag, w, a) for flag in n.get("f", ())) if f]
+        if op in ("ctlz", "cttz", "abs"):  # LLVM has forms of these that promise not to see this input, and the contract does not tell them apart
+            out.append(eq(a[0], num(a[0].w, 1 << w - 1 if op == "abs" else 0)))
+        for flag in n.get("f", ()):
+            f = None if flag == "inbounds" else flag_holds(op, flag, w, a)  # which object it stays in is not in the graph
+            if flag == "samesign":
+                f = eq(cut(a[0], a[0].w - 1, 1), cut(a[1], a[1].w - 1, 1))
+            out.append(f"(not {f})" if f else "true")
+        return out
 
     def leaf(self, j, n):
         op, w, x = n["op"], n["w"], n.get("x")
@@ -701,7 +715,8 @@ class Claims:
         t = Piece(self, self.tag())
         a = [self.s.free(f"leaf{j}{t.tag}", nodes[i]["w"]) for j, i in enumerate(leaves)]
         t.memo.update(zip(leaves, a))
-        t.open.update((i, None) for i in leaves)
+        for known in t.open:
+            known.update((i, None) for i in leaves)
         if claim["root"] in leaves:
             raise Refuted("the expression is one of its own inputs")
         got = t.value(claim["root"])

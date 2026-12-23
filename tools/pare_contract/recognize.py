@@ -302,7 +302,7 @@ def find_limbs(v):
         return None
     loads = [a.value for a in v.loads]
     constants = {t.id: t for t in verify._closure([store.value, after])
-                 if t.op == "sym" and t.id not in v.data and t.w == w and not t.val.startswith(("K", "global:", "undef"))}
+                 if t.op == "sym" and t.id not in v.data and t.w == w and not t.val.startswith(("K", "global:", "undef", "new_"))}
     multipliers = list(constants.values())[:3] + [None]
     counted, early = v.split_exits()
     small = b.ule(carry, b.const(carry.w, 1))
@@ -470,7 +470,7 @@ FINDERS = (find_crc, find_limbs, find_scan, find_count, find_map, find_copy)
 
 def plausible(c):
     """Cheap test on the shape alone, so that loops of no family never reach a solver."""
-    if c["kind"] != "loop" or not schema.full(c) or schema.has_float(c) or c["metadata"].get("undef_decides"):  # neither is data nor fixed
+    if c["kind"] != "loop" or not schema.full(c) or schema.has_float(c) or c["metadata"].get("undef_decides") or schema.unsure(c):  # neither is data nor fixed
         return False
     if any(e["kind"] not in ("load", "store") for e in c["effects"]):
         return False

@@ -85,7 +85,7 @@ def main(crates):
         if mode in ("extensions", "all"):
             e.update(PARE_CONTRACT_UNDEF="1", PARE_CONTRACT_FLOAT="1", PARE_CONTRACT_BLOCKS="1", PARE_CONTRACT_BLOCKS_MIN="1")
         r = subprocess.run([dev / "bin/opt", f"-load-pass-plugin={so}", f"-passes={passes}", "-disable-output", path], env=e, capture_output=True, text=True)
-        leaks = [b for b in r.stderr.split("\n\n") if "leak of" in b and "pare_contract.cpp" in b]
+        leaks = [b for b in r.stderr.split("\n\n") if "leak of" in b and any(where in b for where in ("pare_contract.cpp", "llvm-plugin/src/"))]
         errors = [x for x in r.stderr.splitlines() if "runtime error:" in x or "ERROR: AddressSanitizer" in x]
         real = errors + leaks or r.returncode and "LeakSanitizer" not in r.stderr
         n = collections.Counter()

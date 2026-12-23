@@ -66,6 +66,7 @@ TRIPLE = "x86_64-unknown-linux-gnu"
 CRATES = """http num-bigint crc32fast claxon rust-snappy roxmltree pulldown-cmark yazi fdeflate calamine fxread
 adler2 hound httparse qoi rust-base64 semver lzma-rs image-gif image-webp BLAKE3 matrixmultiply image-png rust-bio""".split()
 KINDS = ("loop", "acyclic_function", "function", "straight_block")
+WORKERS = int(os.environ.get("PARE_WORKERS", 6))  # more brings the workstation down, see docs/wave_b_unified_scorecard.md
 REASONS = ("unsupported_call", "volatile_mem", "atomic_mem", "float_op", "non_affine_ptr", "unmodeled_store", "nested_loop")
 
 
@@ -100,11 +101,17 @@ def export(crate, where=OUT / "src"):
     return dest
 
 
+def plugin_sources():
+    """Every file that the contract plugin is compiled from. What was extracted or measured with it is out of date when one of them changes."""
+    here = ROOT / "llvm-plugin"
+    return [here / "pare_contract.cpp", *sorted(f for f in (here / "src").iterdir() if f.suffix in (".cpp", ".h"))]
+
+
 def plugin():
     return subprocess.run(["bash", ROOT / "llvm-plugin/build.sh"], capture_output=True, text=True, check=True).stdout.strip()
 
 
-def cargo(src, target, mode, contracts=None, everything=False, jobs=8, host=False, options=None, flags=""):
+def cargo(src, target, mode, contracts=None, everything=False, jobs=WORKERS, host=False, options=None, flags=""):
     """mode: native, idle (plugin loaded, not asked to extract) or extract. With `host`, RUSTFLAGS
     also reach build scripts and proc macros, so the plugin runs there too."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("PARE_") and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
@@ -222,7 +229,7 @@ def coverage(crates, everything, acyclic, calls=True):
         src, work = export(crate), OUT / tag / crate
         if work.exists():
             shutil.rmtree(work)
-        r, wall, _ = cargo(src, work / "target", "extract", work / "contracts", everything, jobs=4, options={"ACYCLIC": acyclic, **{k: v for k, v in EXTRACT.items() if calls or k != "CALLS"}})
+        r, wall, _ = cargo(src, work / "target", "extract", work / "contracts", everything, jobs=max(1, WORKERS // 2), options={"ACYCLIC": acyclic, **{k: v for k, v in EXTRACT.items() if calls or k != "CALLS"}})
         crashed = [x for x in r.stderr.splitlines() if any(w in x for w in ("signal:", "SIGSEGV", "SIGABRT", "LLVM ERROR", "panicked at"))]
         result = {"crate": crate, "ok": r.returncode == 0, "crashes": crashed, "wall": round(wall, 1), "dirty": dirty(repo) != before or bool(before)}
         if r.returncode:
@@ -235,7 +242,7 @@ def coverage(crates, everything, acyclic, calls=True):
 
     total, reasons, only, straight = (collections.Counter() for _ in range(4))
     print(f"{'crate':16}{'functions':>10}{'loops':>7}{'inner':>7}{'compl':>7}{'%':>6}{'inner%':>8}{'acyclic':>9}{'compl':>7}   crate+deps: loops, complete   | only the fast path: loops, acyclic | whole functions with loops: all, complete, fast path")
-    with ThreadPoolExecutor(5) as pool:
+    with ThreadPoolExecutor(2) as pool:
         for r in pool.map(one, crates):
             if not r["ok"]:
                 print(f"{r['crate']:16} BUILD FAILED {r['crashes']} {r['error'][-300:]!r}")
@@ -268,7 +275,6 @@ def coverage(crates, everything, acyclic, calls=True):
 
 
 BUDGET = 90  # seconds per region
-WORKERS = max(2, (os.cpu_count() or 4) * 3 // 4)
 
 
 def limited(fn, seconds=None):

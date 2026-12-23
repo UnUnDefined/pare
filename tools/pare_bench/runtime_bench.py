@@ -119,8 +119,8 @@ def plugin():
 def inputs(split):
     """What a profile depends on. If it changes, --discover-only is about something else."""
     h = hashlib.sha256()
-    for f in (ROOT / "llvm-plugin/pare_contract.cpp", HERE / f"{split}.rs", HERE / f"{split}.lock"):
-        h.update(f.read_bytes())
+    for f in (*census.plugin_sources(), HERE / f"{split}.rs", HERE / f"{split}.lock"):
+        h.update(f.name.encode() + f.read_bytes())
     h.update(repr(MODES).encode() + cargo_toml(split).encode() + "".join(e["commit"] or "" for e in corpus.CRATES.values() if e["split"] == split).encode())
     return h.hexdigest()
 

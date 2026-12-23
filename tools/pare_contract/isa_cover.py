@@ -43,7 +43,7 @@ class Piece:
         self.widths, self.w = [self.nodes[i]["w"] for i in leaves], self.nodes[root]["w"]
         self.program = Program(contract, [root], given=leaves)
         order = [("node", i) for i in leaves]
-        self.ok = all(kind == "node" for kind, _, _ in self.program.atoms)
+        self.ok = all((kind, x) in order for kind, x, _ in self.program.atoms)  # a floating-point result is an atom too, and never a leaf
         self.place = [order.index((kind, x)) for kind, x, _ in self.program.atoms] if self.ok else []
         self.tried = inputs(tuple(self.widths))
         self.got = self.run(self.tried)
