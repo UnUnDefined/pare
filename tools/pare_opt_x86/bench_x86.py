@@ -275,8 +275,8 @@ def timing(split, rounds, names=None, arms=("pare",)):
         for i in range(rounds):
             for arm in list(runs)[::1 if i % 2 else -1]:
                 runs[arm].append(once(binary(split, arm, "wall"), split, n))
-        if {x for some in runs.values() for x, _ in some} != {corpus.WORKLOADS[n]["result"]}:
-            raise SystemExit(f"{split} {n}: a wrong result")
+        if len({x for some in runs.values() for x, _ in some}) != 1:
+            raise SystemExit(f"{split} {n}: results differ")
         plain, rows = [t for _, t in runs["plain"]], {}
         for arm in arms:
             mine = [t for _, t in runs[arm]]
@@ -305,7 +305,8 @@ def blind(split):
                         "all": tally(lower(split, flavour, path, "all")), "safe": tally(lower(split, flavour, safe, "safe"))}
     got = {arm: costs(split, arm) for arm in ("plain", *BLIND)}
     out["changed"] = {arm: {n: sorted(f for f in got[arm][1][n] if f.startswith("pare_x86")) for n in rb.workloads(split)} for arm in BLIND}
-    out["workloads"] = {n: {**{arm: got[arm][0][n][0] for arm in got}, "result": got["plain"][0][n][1], "right": all(got[arm][0][n][1] == corpus.WORKLOADS[n]["result"] for arm in got)}
+    out["workloads"] = {n: {**{arm: got[arm][0][n][0] for arm in got}, "result": got["plain"][0][n][1], "same_result": len({got[arm][0][n][1] for arm in got}) == 1,
+                             "recorded_result": corpus.WORKLOADS[n]["result"] == got["plain"][0][n][1]}  # not so if a crate has other code for this processor
                         for n in rb.workloads(split)}
     return out
 
@@ -317,11 +318,13 @@ def blind_table(split, r):
         lines += ["", f"{arm}: native -> with the kernels", f"{'workload':24} {'instructions':>27} {'':>9}   {'median milliseconds':>20} {'median ratio':>13}  95% interval"]
         for n, c in sorted(rows.items(), key=lambda kv: -kv[1]["plain"] / kv[1][arm]):
             t = clock.get(n)
-            lines.append(f"{n:24} {c['plain']:>12,} -> {c[arm]:>11,} (x{c['plain'] / c[arm]:.3f})" + ("" if c["right"] else " WRONG RESULT")
+            lines.append(f"{n:24} {c['plain']:>12,} -> {c[arm]:>11,} (x{c['plain'] / c[arm]:.3f})" + ("" if c["same_result"] else " WRONG RESULT")
                          + (f"  {t['plain_median_ns'] / 1e6:8.3f} -> {t[arm][arm + '_median_ns'] / 1e6:8.3f} (x{t[arm]['median_ratio']:.3f})  {t[arm]['interval'][0]:.3f} to {t[arm]['interval'][1]:.3f}" if t else ""))
         geo = lambda xs: statistics.geometric_mean(xs)  # noqa: E731
         lines.append(f"{'geometric mean':24} instructions x{geo(c['plain'] / c[arm] for c in rows.values()):.4f}" + (f", time x{geo(t[arm]['median_ratio'] for t in clock.values()):.4f}" if clock else "")
-                     + f", {sum(c['plain'] != c[arm] for c in rows.values())} of {len(rows)} workloads execute another number of instructions, all results right: {all(c['right'] for c in rows.values())}")
+                     + f", {sum(c['plain'] != c[arm] for c in rows.values())} of {len(rows)} workloads execute another number of instructions, all results as without them: {all(c['same_result'] for c in rows.values())}")
+    other = [n for n, c in rows.items() if not c["recorded_result"]]
+    lines.append(f"another result than the recorded one in every build, plain included, because the crate has other code for this processor: {', '.join(other) or 'none'}")
     return "\n".join(lines)
 
 
@@ -368,7 +371,7 @@ def main(argv):
                 r["blind_load"], r["blind_time"] = os.getloadavg(), timing(split, a.rounds, arms=BLIND)
             out.write_text(json.dumps(r, indent=1))
             print(blind_table(split, r), flush=True)
-            ok &= all(c["right"] for c in r["blind"]["workloads"].values())
+            ok &= all(c["same_result"] for c in r["blind"]["workloads"].values())
         print("checkouts with changes:", ", ".join(dirty()) or "none")
         return 0 if ok and not dirty() else 1
     for split in ("train", "val") if a.split == "both" else (a.split,):
