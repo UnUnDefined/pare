@@ -268,12 +268,12 @@ class Splitter:
     """The turn of a contract as the checker reads it, without proofs: samples decide."""
 
     def __init__(self, contract, parts=(), until=float("inf")):
-        self.t, self.until = Wording(contract, parts), until
+        self.t, self.until = self.reader(contract, parts), until
         t = self.t
         t.done, t.plain, t.decided = set(t.states), (t.leave, t.next), {}
         self.names, self.stuck, self.lone = [], None, False  # lone: everything is short without any cases
         self.slow = False  # did the last attempt end because every split helped far too little?
-        t.introduce(())
+        self.begin()
         self.b, self.c = t.b, contract
         self.node = {}  # id of a condition -> formula
         for i, n in enumerate(contract["body"]["nodes"]):
@@ -289,6 +289,12 @@ class Splitter:
         t.stock(self.outputs)
         self.shifts = any(self.shifted(p["next"]) for p in contract["body"].get("phis", ()))
         self.long = set()  # (names, facts) of cases that were not short
+
+    def reader(self, contract, parts):
+        return Wording(contract, parts)
+
+    def begin(self):
+        self.t.introduce(())
 
     def shifted(self, n):
         """Is anything shifted where a carried value gets its next one? Without that there is no bit buffer to look for."""
@@ -538,6 +544,9 @@ def in_full(region):
     if key not in _known:
         def find():
             _known[key] = None  # a function that calls itself is not explained by itself
+            if region.has_float:
+                from . import float_laws
+                return float_laws.PLUGINS[0].in_full(region)
             r = region.settled()
             return next(whole(p for h in everything() if h.whole and h.accepts(r) for p in (gate(r, c) for c in h.propose_all(r))), None) if r.check().ok else None
         _known[key] = proof_cache.answer(find, "in full", *key, write=in_words, read=from_words)

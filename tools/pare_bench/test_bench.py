@@ -139,7 +139,7 @@ class Scores(unittest.TestCase):
                  [bench.AROUND, False, "f", ["d"], [], False, 10], [bench.AROUND, False, "f", ["b"], [], False, 5], [bench.BETWEEN, None, "f", [], [], False, 5], [bench.STD, None, "f", [], [], False, 10]]
         p = self.profile(cells, a="whole", b="fast", c="declined", d="whole")
         r = bench.score(p, {"a": self.row(("Law", "identified")), "b": self.row(("Law", "identified"))})[0]["w"]
-        self.assertEqual({s: r[s] for s in bench.SHARES if r[s]}, {"whole": 40, "fast": 20, "around": 10, "declined": 10, "none": 20, "known": 40, "explained": 40, "fast+": 20,
+        self.assertEqual({s: r[s] for s in bench.SHARES if r[s]}, {"whole": 40, "fast": 20, "around": 10, "declined": 10, "none": 20, "known": 40, "explained": 40, "old kinds": 40, "fast+": 20,
                                                                   "scalar": 65, "scalar whole": 40, "scalar known": 40, "scalar explained": 40, "simd": 20})
         self.assertEqual(r["instructions"], 150)
 
@@ -154,14 +154,24 @@ class Scores(unittest.TestCase):
             self.assertEqual((r["pieces+"], r["explained"]), (100 * (column == "pieces"), 100 * (column == "whole")))
 
     def test_the_kinds_of_explanation(self):
-        """known, cases and composed are apart, and add up to explained. Floating point is no explanation."""
+        """Every kind of claim has a column of its own, and they add up to explained. That floating point is computed is no explanation."""
         cell = [[bench.REGION, False, "f", ["a"], [], False, 1]]
         outer = {"says": "CompositionalLaw", "by": "x", "what": {"tier": "composed", "outer": "identified", "property": "p"}}
+        varlen = lambda n: {"sound": True, "proofs": [{"says": "VarlenLaw", "by": "x", "what": {"tier": "varlen", "branch_count": n, "property": "p"}}]}  # noqa: E731
+        inside = lambda kind: {**outer, "claim": {"outer": {"claim": "Law", "states": []}, "parts": [[0, {"claim": "CompositionalLaw", "outer": {"claim": "Law"}, "parts": [[1, {"claim": kind}]]}]]}}  # noqa: E731
         for row, column in ((self.row(("Law", "identified")), "known"), (self.row(("PiecewiseLaw", "piecewise")), "cases"), ({"sound": True, "proofs": [outer]}, "composed"),
+                            ({"sound": True, "proofs": [inside("Law")]}, "composed"), ({"sound": True, "proofs": [inside("MixerLaw")]}, "composed"), (self.row(("MixerLaw", "mixer")), "mixers"),
+                            (varlen(2), "varlen"), (varlen(1), "one case"), (self.row(("FloatLaw", "identified")), "float law"), (self.row(("FloatNest", "composed"), ("FloatLaw", "shape")), "float law"),
+                            ({**self.row(("FloatLaw", "shape")), "float": True}, "shape"), (self.row(("MixerLaw", "mixer"), ("Law", "shape")), "mixers"), (self.row(("MixerLaw", "mixer"), ("Law", "identified")), "known"),
+                            ({**self.row(("FloatDeadGuard", "")), "float": True}, "float"),
                             (self.row(("Law", "shape")), "shape"), (self.row(("DeadGuard", "")), "other"), ({**self.row(("DeadGuard", "")), "float": True}, "float"), ({**self.row(), "float": True}, "float")):
             r = bench.score(self.profile(cell, a="whole"), {"a": row})[0]["w"]
-            self.assertEqual({s: r[s] for s in ("known", "cases", "composed", "shape", "other", "float") if r[s]}, {column: 100})
+            self.assertEqual({s: r[s] for s in (*bench.EXPLAINED, "shape", "other", "float") if r[s]}, {column: 100})
             self.assertEqual((r["explained"], r["scalar explained"]), (100 * (column in bench.EXPLAINED),) * 2)
+            old = column in ("known", "cases") or column == "composed" and "MixerLaw" not in json.dumps(row["proofs"][0])
+            self.assertEqual(r["old kinds"], 100 * old, row)
+            self.assertEqual(r["kinds"]["whole"], {k: 100 * (k == column or k == "old kinds" and old) for k in (*bench.EXPLAINED, "old kinds")})
+            self.assertAlmostEqual(r["explained"], sum(r[k] for k in bench.EXPLAINED))
 
     def test_the_weaker_region_counts(self):
         both = [[bench.REGION, False, "f", ["a", "b"], [], False, 1]]

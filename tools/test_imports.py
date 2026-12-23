@@ -38,7 +38,7 @@ class Imports(unittest.TestCase):
             return name, run
 
         paths = [p for p in sources() if p != Path(__file__).resolve()]
-        with ThreadPoolExecutor(os.cpu_count()) as pool:
+        with ThreadPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
             for name, run in pool.map(load, paths):
                 with self.subTest(module=name):
                     self.assertEqual(run.returncode, 0, run.stderr[-2000:])

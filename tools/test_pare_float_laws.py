@@ -15,11 +15,14 @@ test wants refused comes with an input on which `Exact` sees the difference, so 
 import collections
 import contextlib
 import json
+import os
 import random
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -339,6 +342,11 @@ EXPECTED = {"dot": ("dot product", True, False), "dot_fused": ("dot product", Tr
             "product": ("product", True, False), "poly": ("polynomial", True, False), "horner": ("polynomial", True, False), "axpy": ("axpy", False, True), "scale": ("map", False, True),
             "map": ("map", False, True), "negate": ("map", False, True), "largest": ("max", True, False), "mat2": ("sums of products", False, False),
             "gemm4": ("independent dot products", True, False), "prefix": ("recurrence through memory", True, False)}
+
+AROUND = """#![crate_type = "cdylib"]
+#[no_mangle] pub fn row_sums(x: &[f64], w: usize, out: &mut [f64]) { for (o, r) in out.iter_mut().zip(x.chunks_exact(w)) { let mut s = 0.0; for &v in r { s += v; } *o = s; } }
+#[no_mangle] pub fn half_norms(x: &[f64], w: usize) -> f64 { let mut t = 0.0; for r in x.chunks_exact(w) { let mut s = 0.0; for &v in r { s += v * v; } t += s * 0.5; } t }
+"""
 
 IR = """
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
@@ -892,6 +900,41 @@ class Code(unittest.TestCase):
         found = F.discover(self.of["dot"])
         self.assertTrue(found and all(p.proved for p in found))
 
+    def test_wired(self):
+        """The one gate gives the same proof, discovery asks for it, and census.verdict calls it by its own name."""
+        r = self.of["dot"].settled()
+        claim = HACK.propose(r).claim
+        with tempfile.TemporaryDirectory() as d:
+            for cache in ({}, {"PARE_CONTRACT_CACHE": d}, {"PARE_CONTRACT_CACHE": d}):
+                with mock.patch.dict(os.environ, cache):
+                    for x in (claim, F.FloatLaw(claim.states, claim.outputs[1:]), F.FloatLaw()):
+                        p, q = hacks.gate(r, hacks.Candidate("test", hacks.from_words(json.loads(json.dumps(hacks.in_words(x)))))), F.verify_extra_claim(r, x)
+                        self.assertEqual((p.proved, p.reason, p.requires, json.dumps(p.summary, sort_keys=True)), (q.proved, q.reason, q.requires, json.dumps(q.summary, sort_keys=True)))
+        around = region.load(ext.rust("around", AROUND, 3, FLOAT=1, UNDEF=1, CALLS=1))
+        for outer, says in ((self.of["dot"], "FloatLaw"), (next(x for x in around if x.function == "half_norms" and x.is_loop and x.children), "FloatNest")):
+            row = census.discover_region(outer.contract, {x.id: x.contract for x in outer.below()})
+            self.assertEqual((census.verdict(row)[0], census.leans_on_newer(row)), ("float law", True))
+            self.assertIn(says, {p["says"] for p in row["proofs"]})
+
+    def test_an_integer_loop_around_floats(self):
+        """The outer loop computes nothing with floating point itself. It is composed, of a loop that has a FloatLaw."""
+        found = region.load(ext.rust("around", AROUND, 3, FLOAT=1, UNDEF=1, CALLS=1))
+        outer = next(r for r in found if r.function == "row_sums" and r.is_loop and r.children)
+        self.assertFalse(outer.has_float)
+        self.assertTrue(outer.children[0].has_float)
+        row = census.discover_region(outer.contract, {x.id: x.contract for x in outer.below()})
+        self.assertEqual((census.verdict(row)[0], census.leans_on_newer(row)), ("composed", True))
+        words = next(p["claim"] for p in row["proofs"] if p["says"] == "CompositionalLaw")
+        r, judge = outer.settled(), lambda w: hacks.gate(outer.settled(), hacks.Candidate("test", hacks.from_words({"claim": "CompositionalLaw", **w}))).proved
+        self.assertTrue(judge(words))
+        (i, inner), = words["parts"]
+        self.assertEqual(inner["claim"], "FloatLaw")
+        text = json.dumps(inner)
+        self.assertIn('"fadd"', text)
+        for bad in (json.loads(text.replace('"fadd"', '"fsub"')), {**inner, "states": []}, {**inner, "claim": "FloatNest"}, {"claim": "FloatDeadGuard", "what": "exit", "index": 0}):
+            with contextlib.suppress(TypeError):  # words that are no claim at all
+                self.assertFalse(judge({**words, "parts": [[i, bad]]}), bad)
+
     def test_names_do_not_matter(self):
         global SOME
         SOME = [r for r in (*self.regions, *self.ir_all) if r.usable and r.has_float]
@@ -993,13 +1036,14 @@ def runtime(profile_path):
     found = {keys[i]: x for i, x in census.in_processes(understood_one, list(range(len(SOME))), WORKERS)}
     for k, x in found.items():
         if x["law"] in ("identified", "composed", "shape"):  # in the words of census.verdict
-            says = {"says": "CompositionalLaw" if x["law"] == "composed" else "Law", "by": HACK.name, "what": {"tier": x["law"], "property": x["property"], "outer": x["law"]}}
+            says = {"says": "FloatNest" if x["law"] == "composed" else "FloatLaw", "by": HACK.name, "what": {"tier": x["law"], "property": x["property"]}}
             after[k] = {**before[k], "proofs": [*before[k]["proofs"], says]}
+    before = {k: {**r, "proofs": [p for p in r["proofs"] if not p["says"].startswith("Float")]} for k, r in before.items()}
     (old, _), (new, left) = rb.score(profile, before), rb.score(profile, after)
     print(f"{len(before)} regions, {len(keys)} of them with floating point; the other plug-ins took {stats['cpu_all']} CPU s")
-    print(f"{'':10}{'whole':>8}  explained before and after      identified before and after")
+    print(f"{'':10}{'whole':>8}  explained before and after      by float laws before and after")
     for w in new:
-        print(f"{w:10}{new[w]['whole']:8.1f}{old[w]['explained']:14.1f} -> {new[w]['explained']:5.1f}{old[w]['known']:20.1f} -> {new[w]['known']:5.1f}    shape only {new[w]['shape']:.1f}")
+        print(f"{w:10}{new[w]['whole']:8.1f}{old[w]['explained']:14.1f} -> {new[w]['explained']:5.1f}{old[w]['float law']:20.1f} -> {new[w]['float law']:5.1f}    shape only {new[w]['shape']:.1f}")
         for share, name, key, why in left[w][:8]:
             print(f"    left {share:5.1f}  {why}: {region.RegionContract(profile['regions'][key]['contract']).name if key else name}")
     weight = {w: collections.Counter() for w in profile["workloads"]}

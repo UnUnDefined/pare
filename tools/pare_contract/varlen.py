@@ -36,10 +36,10 @@ import dataclasses
 import functools
 import itertools
 import time
-from dataclasses import dataclass
 
 from . import branches, cases, hacks, laws, mixers, schema, verify
 from .cases import MOST
+from .claims import VarlenLaw
 from .hacks import FAST_PATH, WHOLE, Candidate, RegionHack
 from .laws import LIMIT, Refused, need
 from .mixers import Second, Worded, join, promised, widen
@@ -49,17 +49,6 @@ from .verify import closure, falsified
 
 UNITS = 16  # of one code
 MORE = 20  # seconds for a claim, on top of what a Law has: there are two proofs
-
-
-@dataclass(frozen=True)
-class VarlenLaw:
-    cases: tuple  # one dict each: `when` formulas that all hold, optional `laws` and `forms`
-    names: tuple = ()  # formulas for values that are given a name first
-    forms: tuple = ()  # ("v0", shorter formula for that name)
-    readings: tuple = ()  # (node, shorter formula for it). Each may use the ones before.
-    bounds: tuple = ()
-    codes: tuple = ()  # {"loads", "more": [mask, value] or "starts": [limits], "cursor"?: carried value}
-    parts: tuple = ()  # (number of the effect, claim about the region it runs)
 
 
 # -- words ---------------------------------------------------------------------------------------
@@ -445,26 +434,14 @@ def parts(region, claim, hack):
     for i, inner in inside:
         child = children.get(i)
         need(child is not None, f"effect {i} runs no region with a contract")
-        need(type(inner) in WHOLE or type(inner) in CHECKS, f"effect {i}: not a claim about everything")
-        gate = hacks.gate if type(inner) in WHOLE else verify_extra_claim
-        p = gate(child.settled(), Candidate(hack, inner))
+        need(type(inner) in WHOLE, f"effect {i}: not a claim about everything")
+        p = hacks.gate(child.settled(), Candidate(hack, inner))
         need(p.proved, f"effect {i}: {p.reason}")
         need(p.summary.get("tier") != "shape", f"effect {i}: not known in full")
         known.append({"effect": i, "region": child.id, "digest": p.digest, "says": type(inner).__name__, "tier": p.summary.get("tier", "identified"), "property": p.summary.get("property") or getattr(inner, "family", None)})
         requires += [f"{child.id}: {x}" for x in p.requires] + [FAST_PATH] * any(FAST_PATH in x for x in p.requires)
         stats.append(verify.Stats(queries=p.queries, rewritten=p.rewritten))
     return known, tuple(dict.fromkeys(requires)), stats
-
-
-KINDS = {**hacks.CLAIMS, "MixerLaw": mixers.MixerLaw, "VarlenLaw": VarlenLaw}
-
-
-def from_words(x):
-    """`hacks.from_words`, for these claims as well."""
-    if isinstance(x, dict):
-        inner = {k: from_words(v) for k, v in x.items() if k != "claim"}
-        return KINDS[x["claim"]](**inner) if "claim" in x else inner
-    return tuple(from_words(y) for y in x) if isinstance(x, list) else x
 
 
 # -- finding -------------------------------------------------------------------------------------
@@ -482,6 +459,11 @@ class Scout(Coded, branches.Wording):
         self.reread, self.met, self.spoken, self.sets = {}, set(), {}, set()
         super().__init__(contract, parts)
         self.codes, self.extra, self.fitted, self.readings, self.asked_for = [], (), {}, [], set()
+
+    def size(self, ts, seen=None):
+        """Counted anew each time. `Wording` remembers it for as long as the same values have names, but here a reading or a word
+        makes a value shorter as well."""
+        return laws.Reader.size(self, ts, seen)
 
     def shorter(self, t, form, extra=()):
         self.extra = extra
@@ -1087,26 +1069,17 @@ class Search(branches.Splitter):
     """Finds the cases, as `branches.Splitter` does, with the words that are known here."""
 
     def __init__(self, contract, calls=(), until=float("inf")):
-        self.t, self.until, self.calls = Scout(contract, calls), until, calls
-        t = self.t
-        t.done, t.plain, t.decided = set(t.states), (t.leave, t.next), {}
-        self.names, self.stuck, self.lone, self.name_forms = [], None, False, {}
+        self.calls, self.name_forms = calls, {}
         self.told, self.sets, self.wide = {}, set(), False  # id of a value -> its formula, conditions about sets of bytes, look at more than the nodes
-        t.read()
-        t.introduce(())
-        self.b, self.c, self.node = t.b, contract, {}
-        for i, n in enumerate(contract["body"]["nodes"]):
-            if n["w"] == 1 and n["op"] != "const" and i in t.step.memo:
-                c = t.value(i)
-                self.node.setdefault(c.id, ["node", i])
-                self.node.setdefault(self.b.inv(c).id, ["not", 1, ["node", i]])
-        effects = [(t.value(e["guard"]), e) for e in contract["effects"]]
-        self.outputs = [t.back, *t.next.values(), *(x for x, _ in t.leave.values()), *(g for g, _ in effects)]
-        self.outputs += [t.value(e[k]) for _, e in effects for k in ("value", "addr", "len", "val") if k in e and e["kind"] != "load"]
-        self.outputs += [t.value(n) for _, e in effects if e["kind"] in schema.CALLS for n in e["args"]]
-        self.outputs += [t.value(n) for x in contract["exits"] for n in x.get("values", ())]
-        t.stock(self.outputs)
-        t.find_codes()
+        super().__init__(contract, calls, until)
+        self.t.find_codes()
+
+    def reader(self, contract, parts):
+        return Scout(contract, parts)
+
+    def begin(self):
+        self.t.read()
+        super().begin()
 
     def split(self, few=branches.FEW):
         done = super().split(few)
@@ -1265,23 +1238,6 @@ def explain(contract, calls=(), until=float("inf")):
         return None
 
 
-def in_full(region):
-    """A proved claim about everything that a region does, or None: from the plug-ins there are, or from here."""
-    key = region.deep()
-    if key not in _known:
-        _known[key] = None  # what runs itself is not explained by itself
-        claim = branches.in_full(region)
-        if claim is None and region.is_loop:
-            r = region.settled()
-            found = (verify_extra_claim(r, c) for h in (*mixers.PLUGINS, *PLUGINS) if h.accepts(r) for c in h.propose_all(r)) if r.check().ok else ()
-            claim = next((p.candidate.claim for p in found if p.proved), None)
-        _known[key] = claim
-    return _known[key]
-
-
-_known = {}
-
-
 class VarlenHack(RegionHack):
     """A loop whose turns take a varying amount of data."""
     name = "varlen"
@@ -1296,7 +1252,7 @@ class VarlenHack(RegionHack):
     def propose_all(self, region):
         calls, inside = [i for i, e in enumerate(region.contract["effects"]) if e["kind"] in schema.CALLS], []
         for i, child in zip(calls, region.children):
-            claim = in_full(child)
+            claim = branches.in_full(child)
             if claim is None:
                 return
             inside.append((i, claim))

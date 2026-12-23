@@ -3,6 +3,7 @@
 
     python3 -B tools/pare_opt_hints/bench_hints.py record [--split S]     build with both plugins looking on, S: train, val or both
     python3 -B tools/pare_opt_hints/bench_hints.py plan [--split S] [--fresh]     prove, and write hints.json. --fresh: no proof of an earlier run
+                                                                          --tables: small tables too, which made every function they touched slower
     python3 -B tools/pare_opt_hints/bench_hints.py arms [--split S] [--arm A ...]     build native, placebo, hints, ...
     python3 -B tools/pare_opt_hints/bench_hints.py check | count | time | report  [--split S] [--arm A ...] [--rounds N] [--only WORKLOAD ...]
     python3 -B tools/pare_opt_hints/bench_hints.py tests CRATE ...     the crate's own `cargo test`, native and with hints made for that very build
@@ -96,14 +97,14 @@ def stats(work):
     return {**total, "skipped": dict(skipped), "sizes": {k: dict(v) for k, v in sizes.items()}, "fate": fate}
 
 
-def make_plan(split, fresh, budget=12):
+def make_plan(split, fresh, budget=12, with_tables=False):
     work = where(split)
     if fresh:
         os.environ.pop("PARE_CONTRACT_CACHE", None)
     else:
         os.environ["PARE_CONTRACT_CACHE"] = str(ROOT / "target/pare-opt-hints/proof-cache")
     start = time.monotonic()
-    m = planner.plan(work / "record/contracts", work / "record/record", WORKERS, budget, log=lambda *x: print(*x, flush=True))
+    m = planner.plan(work / "record/contracts", work / "record/record", WORKERS, budget, log=lambda *x: print(*x, flush=True), with_tables=with_tables)
     (work / "hints.json").write_text(planner.seal(m))
     print(f"{split}: planned in {time.monotonic() - start:.0f} s, {json.dumps(m['summary'])}", flush=True)
 
@@ -261,6 +262,7 @@ def main(argv):
     p.add_argument("--only", nargs="*")
     p.add_argument("--rounds", type=int, default=20)
     p.add_argument("--fresh", action="store_true")
+    p.add_argument("--tables", action="store_true")
     a = p.parse_args(argv)
     splits, arms = corpus.SPLITS if a.split == "both" else (a.split,), a.arm or ["native", "placebo", "facts", "hints"]
     build.plugins()
@@ -271,7 +273,7 @@ def main(argv):
             list(pool.map(lambda s: build_arm(s, "record", 2 if s == splits[-1] else 1), splits))
     elif a.command == "plan":
         for s in splits:
-            make_plan(s, a.fresh)
+            make_plan(s, a.fresh, with_tables=a.tables)
     elif a.command == "arms":
         with ThreadPoolExecutor(WORKERS) as pool:
             list(pool.map(lambda x: build_arm(*x), [(s, x) for s in reversed(splits) for x in arms]))

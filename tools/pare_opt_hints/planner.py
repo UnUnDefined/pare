@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """From proofs about compiled code to a manifest that llvm-plugin/pare_hints.cpp can apply.
 
-    python3 -B tools/pare_opt_hints/planner.py CONTRACTS RECORD hints.json [--workers N] [--budget S] [--cache DIR]
+    python3 -B tools/pare_opt_hints/planner.py CONTRACTS RECORD hints.json [--workers N] [--budget S] [--cache DIR] [--tables]
     python3 -B tools/pare_opt_hints/planner.py --recheck hints.json CONTRACTS RECORD
 
 CONTRACTS is what libpare_contract.so wrote, RECORD what libpare_hints.so wrote in the same compiler run (PARE_HINTS_RECORD).
@@ -11,7 +11,8 @@ what comes out of the gate with proved=True and without a condition attached (`r
 
   edge   the way from one block to another is never taken. One proof for every exit of the contract that uses this way
   bit    a condition always has the same value, wherever it is computed
-  table  a value that is chosen by branches is an entry of a small table. See tables.py
+  table  a value that is chosen by branches is an entry of a small table. See tables.py. Only made if asked for (--tables): in every
+         real function that got one, LLVM did better without it
   version   the ways out of a loop that panic are never taken if a test in front of the loop succeeds. This one has a condition, and
          the condition is part of the hint: the compiler makes a second copy of the loop, behind that very test. See versions.py
 
@@ -251,7 +252,7 @@ def name(module, function, h):
 def one_region(job):
     """Runs in a worker: (hints, why there are no others, seconds)."""
     ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
-    contract, children, record, budget, seen, twice = job
+    contract, children, record, budget, seen, twice, with_tables = job
     start, verify.TIMEOUT_MS, out, why = time.process_time(), TIMEOUT_MS, [], collections.Counter()
 
     def work():
@@ -260,7 +261,7 @@ def one_region(job):
         guesses = list(Proposer().propose_all(r))
         copy = twice and versions.suitable(contract) and versions.panics(contract)
         merges = {x[2] for x in contract["accounting"]["roles"] if x[:2] == ["phi", "merge"]} if contract["kind"] in PLACED else set()
-        small = list(tables.candidates(contract, merges))
+        small = list(tables.candidates(contract, merges)) if with_tables else []
         if not guesses and not copy and not small:  # most regions. What nobody claims needs no proof
             return
         why["regions with a guess"] += 1
@@ -338,8 +339,9 @@ def assemble(found, records):
     return out
 
 
-def plan(contracts, record, workers=3, budget=12, only=None, log=lambda *_: None, twice=True):
-    """The manifest as a dict. `only`: a set of functions to look at. `twice`: also hints that make a second copy of a loop."""
+def plan(contracts, record, workers=3, budget=12, only=None, log=lambda *_: None, twice=True, with_tables=False):
+    """The manifest as a dict. `only`: a set of functions to look at. `twice`: also hints that make a second copy of a loop.
+    `with_tables`: also those that turn branches into a small table."""
     records, jobs, seen, why = read_records(record), [], set(), collections.Counter()
     for c, near in read_contracts(contracts):
         key = c["metadata"]["module"], c["metadata"]["function"]
@@ -357,7 +359,7 @@ def plan(contracts, record, workers=3, budget=12, only=None, log=lambda *_: None
     if scan.available() and len(jobs) > 100:  # has no say in what is true, and saves asking about what a run refuted
         with tempfile.TemporaryDirectory(prefix="pare-scan-") as d:
             seen = scan.scan([contracts], f"{d}/seen.jsonl", max(1, workers))
-    jobs = [(*j, seen.get(regions.RegionContract(j[0]).digest), twice) for j in jobs]
+    jobs = [(*j, seen.get(regions.RegionContract(j[0]).digest), twice, with_tables) for j in jobs]
     found, cpu, start = [], 0, time.monotonic()
     for i, (module, function, hs, no, seconds) in enumerate(census.in_processes(one_region, jobs, workers) if workers else map(one_region, jobs), 1):
         found.append((module, function, hs))
@@ -409,6 +411,7 @@ def main(argv):
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--budget", type=float, default=12)
     p.add_argument("--cache", type=Path)
+    p.add_argument("--tables", action="store_true")
     a = p.parse_args(argv)
     if a.cache:
         import os
@@ -418,7 +421,7 @@ def main(argv):
         bad = recheck(opened(a.recheck.read_text()), a.contracts, a.record)
         print("\n".join(f"{i}: {why}" for i, why in bad) or "every hint was proved again")
         return bool(bad)
-    m = plan(a.contracts, a.record, a.workers, a.budget, log=lambda *x: print(*x, flush=True))
+    m = plan(a.contracts, a.record, a.workers, a.budget, log=lambda *x: print(*x, flush=True), with_tables=a.tables)
     a.out.write_text(seal(m))
     print(json.dumps(m["summary"], indent=1))
 

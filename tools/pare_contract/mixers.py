@@ -34,9 +34,9 @@ import itertools
 import json
 import random
 import time
-from dataclasses import dataclass
 
 from . import algebra, cases, laws, schema, verify
+from .claims import MixerLaw
 from .hacks import FAST_PATH, FLOAT, Candidate, ProofResult, RegionHack, in_words
 from .laws import LIMIT, Law, Refused, Stats, need
 from .solvers import CORE_MS, InBitwuzla, InZ3, Unsupported
@@ -47,15 +47,6 @@ STEPS = 10  # of a lane, for each carried value in it
 LANE = 40  # steps of a lane
 EACH = 64  # values of a number that are gone through one by one
 RAW_MS = 5000  # for one question about the nodes themselves, for each solver
-
-
-@dataclass(frozen=True)
-class MixerLaw:
-    states: tuple = ()  # one dict per law: those of laws.py, and {"law": "mix", "states", "words", "steps", "out", "each"?}
-    forms: tuple = ()
-    bounds: tuple = ()
-    cases: tuple = ()  # instead of the three above: dicts with `when`, `laws`, `forms` as in a PiecewiseLaw, and `reads`
-    reads: dict = dataclasses.field(default_factory=dict)  # {"from": effect, "stride": formula, "at": [[effect, offset], ...]}
 
 
 # -- words that formulas may use here ------------------------------------------------------------
@@ -1090,7 +1081,7 @@ def plainer(t, x):
 class MixerHack(RegionHack):
     """Loops whose carried values are stirred together with loaded data."""
     name = "mixers"
-    one = whole = True
+    one = whole = last = True
     MOST = 4000  # nodes
 
     def accepts(self, region):

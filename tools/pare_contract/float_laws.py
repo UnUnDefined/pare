@@ -39,7 +39,6 @@ import json
 import struct
 import sys
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -49,6 +48,7 @@ import bitwuzla  # noqa: E402
 import z3  # noqa: E402
 
 from pare_contract import branches, hacks, laws, region as regions, schema, verify  # noqa: E402
+from pare_contract.claims import FLOATS, FloatDeadGuard, FloatEqual, FloatIdentity, FloatLaw, FloatNest  # noqa: E402
 
 LIMIT, TOTAL = laws.LIMIT, laws.TOTAL  # the same measure of "short" as for integers
 QUICK_MS = 5000  # for a question with unknown functions. Those that hold take milliseconds.
@@ -82,42 +82,7 @@ def need(ok, why):
 
 # -- claims ----------------------------------------------------------------------------------------------------
 
-@dataclass(frozen=True)
-class FloatLaw:
-    """`states`: (number of the carried value, lanes). `outputs`: (what, i, j, lanes). Lanes are formulas for the bits of
-    a value from the lowest up, usually one. Every carried value and every output the region has must be there."""
-    states: tuple = ()
-    outputs: tuple = ()
-
-
-@dataclass(frozen=True)
-class FloatNest:
-    outer: FloatLaw
-    parts: tuple = ()  # (number of the effect that runs a region, a claim that says all about that region)
-
-
-@dataclass(frozen=True)
-class FloatIdentity:
-    node: int
-    formula: tuple  # over any nodes of the region
-
-
-@dataclass(frozen=True)
-class FloatDeadGuard:
-    what: str  # "exit", "effect" or "node"
-    index: int
-    value: int = 0  # what the condition always is
-    invariants: tuple = ()  # (carried value, "not negative" or "not nan"): proved by induction and then used
-
-
-@dataclass(frozen=True)
-class FloatEqual:
-    left: tuple
-    right: tuple  # formulas over ("in", width, name)
-    assume: tuple = ()  # formulas of one bit that hold
-
-
-CLAIMS = (FloatLaw, FloatNest, FloatIdentity, FloatDeadGuard, FloatEqual)
+CLAIMS = FLOATS  # claims.py says what is in them
 INVARIANTS = ("not negative", "not nan")
 
 
@@ -2161,7 +2126,7 @@ class FloatLawHack(hacks.RegionHack):
             return None
         parts = []
         for i, child in zip((i for i, e in enumerate(region.contract["effects"]) if e["kind"] in schema.CALLS), region.children):
-            claim = self.in_full(child) if child.has_float else branches.in_full(child)
+            claim = branches.in_full(child)  # which asks `in_full` below if the child computes with floating point
             if claim is None:
                 return None
             parts.append((i, claim))

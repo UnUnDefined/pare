@@ -499,7 +499,7 @@ def _discover_region(c, children, seen):
         error, late = clock(h.name, lambda h=h: hacks.ask(h, settled, proofs, refused))
         over += [h.name] if late else []
         errors += [error] if error else []
-    if settled is not None and not over:
+    if settled is not None and (not over or next(branches.whole(proofs), None)):  # if time ran out before anything was found, nobody knows yet
         branches.remember(r, proofs)
     m = c["metadata"]
     return {"kind": c["kind"], "guarded": guarded(c), "float": r.has_float, "inlined": len(m.get("inlined_calls", ())), "calls": sum(e["kind"] == "fn_call" for e in c["effects"]), "function": m["demangled"], "region": m["region_id"], "at": m.get("source", m["header"]), "trip": c.get("trip", {}).get("trip_kind"),
@@ -514,8 +514,9 @@ def discover_one(job):
     return e, proof_cache.answer(lambda: discover_region(read_one(e), read_nested(e.file, children), seen), *question, keep=lambda r: not r["errors"])
 
 
-LEVELS = ("none", "shape", "composed", "cases", "identified")  # from nothing to one law for all of it
+LEVELS = ("none", "shape", "one case", "varlen", "mixers", "float law", "composed", "cases", "identified")  # from nothing to one law for all of it
 EXPLAINED = LEVELS[2:]
+NEWER = {"MixerLaw", "VarlenLaw", "FloatLaw", "FloatNest"}  # weaker words than those there were before, see `verdict`
 
 
 def verdict(row):
@@ -524,8 +525,15 @@ def verdict(row):
       identified  one law, or one name, for all it does
       cases       a PiecewiseLaw: up to 12 cases, and all it does in each of them is short
       composed    one of these two about the code around other regions, and a proved claim about each of those
+      float law   a FloatLaw: short formulas over exact IEEE-754 operations, or a FloatNest, which is that around other regions
+      mixers      a MixerLaw: a program of up to 40 steps per lane, which a Law would not be allowed
+      varlen      a VarlenLaw with several cases: as a PiecewiseLaw, but each of its bigger words counts as one operation
+      one case    a VarlenLaw that needs no cases: one short formula for everything, in those bigger words
       shape       how values move from turn to turn, but something in it is too long to be called known
-      none        everything else"""
+      none        everything else
+
+    Everything from `one case` up is called explained. `leans_on_newer` says if that would be so without the four claims that
+    came last, whose words are weaker."""
     says = {}
     for p in row["proofs"]:
         says.setdefault(p["says"], p)
@@ -540,9 +548,24 @@ def verdict(row):
         return "cases", "cases"
     if "CompositionalLaw" in says:
         return "composed", "cases" if says["CompositionalLaw"]["what"]["outer"] == "piecewise" else says["CompositionalLaw"]["what"]["property"]
-    if law:
-        return "shape", law["what"]["property"]
+    floats = says.get("FloatNest") or says.get("FloatLaw")
+    if floats and floats["what"]["tier"] != "shape":
+        return "float law", floats["what"]["property"]
+    if "MixerLaw" in says:
+        return "mixers", says["MixerLaw"]["what"]["property"]
+    if "VarlenLaw" in says:
+        return "varlen" if says["VarlenLaw"]["what"]["branch_count"] > 1 else "one case", says["VarlenLaw"]["what"]["property"]
+    if law or floats:
+        return "shape", (law or floats)["what"]["property"]
     return "none", ""
+
+
+def leans_on_newer(row):
+    """Is a region explained only by a claim of the newer kinds, or by one that has such a claim inside?"""
+    def kinds(x):
+        return ({x["claim"]} if "claim" in x else set()).union(*map(kinds, x.values())) if isinstance(x, dict) else set().union(*map(kinds, x)) if isinstance(x, (list, tuple)) else set()
+    much, _ = verdict(row)
+    return much in LEVELS[2:6] or much == "composed" and all(kinds(p.get("claim")) & NEWER for p in row["proofs"] if p["says"] == "CompositionalLaw")
 
 
 TRIVIAL = {"counting only", "trivial", "free-running", "geometric", "constant"}  # true, but nobody needed to be told
@@ -591,13 +614,18 @@ def summarize(rows):
         say = lambda n: f"{n} ({100 * n / len(mine):.1f}%)"  # noqa: E731
         floats = count(lambda m, w, r: r.get("float"))
         print(f"\n{kind}: {len(mine)} distinct {'GUARDED FAST PATH ONLY' if fast else 'complete'}, {say(count(lambda m, w, r: r['sound']))} proved sound, {count(lambda m, w, r: not r['as_extracted'] and r['sound'])} of them after dropping claims"
-              + (f"; {say(floats)} compute with floating point, about which no law is tried" if floats else ""))
+              + (f"; {say(floats)} compute with floating point" if floats else ""))
         print(f"  one of the old names            {say(count(lambda m, w, r: any(p['says'] == 'Named' or p['by'] == 'small_table' for p in r['proofs'])))}")
         print(f"  identified                      {say(count(lambda m, w, r: m == 'identified'))}")
         print(f"    without the trivial ones      {say(count(lambda m, w, r: m == 'identified' and w not in TRIVIAL))}")
         print(f"  by cases (PiecewiseLaw)         {say(count(lambda m, w, r: m == 'cases'))}")
         print(f"  composed (CompositionalLaw)     {say(count(lambda m, w, r: m == 'composed'))}")
-        print(f"  explained, the three together   {say(count(lambda m, w, r: m in EXPLAINED))}")
+        print(f"  short floating point (FloatLaw) {say(count(lambda m, w, r: m == 'float law'))}")
+        print(f"  stirred in lanes (MixerLaw)     {say(count(lambda m, w, r: m == 'mixers'))}")
+        print(f"  by cases, bigger words (Varlen) {say(count(lambda m, w, r: m == 'varlen'))}")
+        print(f"  one case, bigger words (Varlen) {say(count(lambda m, w, r: m == 'one case'))}")
+        print(f"  explained, all of these         {say(count(lambda m, w, r: m in EXPLAINED))}")
+        print(f"    without the four newer claims {say(count(lambda m, w, r: m in EXPLAINED and not leans_on_newer(r)))}")
         print(f"  only the shape                  {say(count(lambda m, w, r: m == 'shape'))}")
         print(f"  nothing                         {say(count(lambda m, w, r: m == 'none'))}")
         table = collections.defaultdict(collections.Counter)
@@ -704,7 +732,7 @@ def audit_one(job):
             out.append(("contract", late, (change, same)))
         return row, out
     for p in row["proofs"][i::n]:
-        if p["says"] != "Named":
+        if p["says"] != "Named" and p["says"] not in NEWER and not p["says"].startswith("Float"):  # those have auditors of their own, in their tests
             r, late = limited(lambda p=p: audit.audit(contract, audit.claim_of(p["says"], p["claim"]), others=read_nested(place[1], inner)))
             out.append((p["by"], late, r))
     return row, out
@@ -1024,8 +1052,8 @@ def runtime(again, calls=True):
         some = [p for k, p in proved.items() if hot[k].guarded == fast]
         print(f"{len(some)} {'guarded fast paths' if fast else 'complete contracts'} executed: {sum(p[0] for p in some)} pass check_self, {sum(p[1] for p in some)} once unproved claims are dropped, "
               f"{sum(p[2] for p in some)} have one of the old names, " + ", ".join(f"{sum(p[3] == k for p in some)} {k}" for k in LEVELS[:0:-1]))
-    print(f"{'workload':17}{'Minstr':>8}{'libc':>7} |{'scalar':>8}{'complete':>10}{'proved':>8}{'loops':>7}{'acyclic':>9} |{'named':>7}{'identified':>12}{'cases':>7}{'composed':>10}{'shape':>7} |{'complete':>10}{'identified':>12}{'cases':>7}{'composed':>10}{'shape':>7} |{'GUARDED':>9}{'known':>7} |{'WHOLE':>7}{'known':>7}   "
-          "of the instructions outside libc, %; middle: of the scalar ones; GUARDED (fast path only) and WHOLE (around the loops of a function) are not in `complete`; known: identified, cases or composed")
+    print(f"{'workload':17}{'Minstr':>8}{'libc':>7} |{'scalar':>8}{'complete':>10}{'proved':>8}{'loops':>7}{'acyclic':>9} |{'named':>7}{'identified':>12}{'cases':>7}{'composed':>10}{'newer':>7}{'shape':>7} |{'complete':>10}{'identified':>12}{'cases':>7}{'composed':>10}{'newer':>7}{'shape':>7} |{'GUARDED':>9}{'known':>7} |{'WHOLE':>7}{'known':>7}   "
+          "of the instructions outside libc, %; middle: of the scalar ones; GUARDED (fast path only) and WHOLE (around the loops of a function) are not in `complete`; newer: MixerLaw, VarlenLaw or FloatLaw; known: any of these but the shape")
     rows, declines, blockers, hottest = [], collections.Counter(), collections.Counter(), collections.Counter()
     for w in WORKLOADS:
         n = collections.Counter()
@@ -1069,8 +1097,8 @@ def runtime(again, calls=True):
         r = rows[-1]
         for k, v in r["why"].items():
             declines[k] += v / len(WORKLOADS)
-        line = lambda r, scalar: (f" |{r['scalar']:8.1f}{r['complete']:10.1f}{r['proved']:8.1f}{r['loops']:7.1f}{r['acyclic']:9.1f} |{r['named']:7.1f}{r['identified']:12.1f}{r['cases']:7.1f}{r['composed']:10.1f}{r['shape']:7.1f} |"  # noqa: E731
-                                  f"{100 * r['scalar_complete'] / scalar:10.1f}{100 * r['scalar identified'] / scalar:12.1f}{100 * r['scalar cases'] / scalar:7.1f}{100 * r['scalar composed'] / scalar:10.1f}{100 * r['scalar shape'] / scalar:7.1f} |{r['guarded']:9.1f}{r['guarded known']:7.1f} |{r['whole']:7.1f}{r['whole known']:7.1f}   ")
+        line = lambda r, scalar: (f" |{r['scalar']:8.1f}{r['complete']:10.1f}{r['proved']:8.1f}{r['loops']:7.1f}{r['acyclic']:9.1f} |{r['named']:7.1f}{r['identified']:12.1f}{r['cases']:7.1f}{r['composed']:10.1f}{sum(r[k] for k in LEVELS[2:6]):7.1f}{r['shape']:7.1f} |"  # noqa: E731
+                                  f"{100 * r['scalar_complete'] / scalar:10.1f}{100 * r['scalar identified'] / scalar:12.1f}{100 * r['scalar cases'] / scalar:7.1f}{100 * r['scalar composed'] / scalar:10.1f}{100 * sum(r['scalar ' + k] for k in LEVELS[2:6]) / scalar:7.1f}{100 * r['scalar shape'] / scalar:7.1f} |{r['guarded']:9.1f}{r['guarded known']:7.1f} |{r['whole']:7.1f}{r['whole known']:7.1f}   ")
         print(f"{w:17}{r['instructions'] / 1e6:8.1f}{100 * n['libc'] / r['instructions']:6.1f}%" + line(r, max(r["scalar"], 1e-9)) + ", ".join(f"{k} {v:.0f}" for k, v in list(r["why"].items())[:3] if v >= 1))
     mean = {k: statistics.mean(r[k] for r in rows) for k in (*RATES, "scalar_complete")}
     print(f"{'mean, equal weight':32}" + line(mean, mean["scalar"]))
