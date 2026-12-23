@@ -242,6 +242,9 @@ class BranchlessCodec(RegionHack):
 
 # -- guards that never matter --------------------------------------------------------------------
 
+ENOUGH = 32  # inputs
+
+
 class DeadGuardElim(RegionHack):
     """Exits never taken, accesses never made, and conditions that always come out the same."""
     name = "dead_guard"
@@ -264,10 +267,13 @@ class DeadGuardElim(RegionHack):
         if not wanted:
             return
         try:
-            turn = fingerprint.Turn(c, [n for _, _, n in wanted], 200, tried=trial(c))
+            roots = [n for _, _, n in wanted]
+            turn = fingerprint.Turn(c, roots, 200, tried=trial(c))
+            if len(turn.rows) < ENOUGH:  # the inputs that were tried on the whole contract teach little here
+                turn = fingerprint.Turn(c, roots, 200)
         except (ValueError, KeyError, Unsupported):
             return
-        if len(turn.rows) < 8:
+        if len(turn.rows) < 4:
             return  # nothing was learned about this region
         outs, tried, settled = turn.outputs(turn.rows), dict(self.LIMIT), set()
         for j, (what, i, n) in enumerate(wanted):
@@ -278,8 +284,8 @@ class DeadGuardElim(RegionHack):
             if what != "node" and value:
                 continue  # an access or exit that always happens is how most of them are
             claim = laws.DeadGuard(what, i, value)
-            tried[what] -= 1
             if laws.check(c, claim, sure=False).ok:
+                tried[what] -= 1
                 settled.add(n)
                 yield Candidate(self.name, claim)
 
