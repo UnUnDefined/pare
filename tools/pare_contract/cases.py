@@ -46,7 +46,19 @@ class CompositionalLaw:
 
 class Cases(laws.Turn):
     """Checks a PiecewiseLaw. Anything that is not proved raises Refused."""
+
+    def __init__(self, *args, **more):
+        self.fixes = {}
+        super().__init__(*args, **more)
+
     intact = {}  # id -> term of the values that have a name
+
+    def fixed(self, facts):
+        """Term id -> the truth value that these facts give it. The same few sets of facts are asked about again and again."""
+        key = tuple(f.id for f in facts)
+        if key not in self.fixes:
+            self.fixes[key] = _literals(self.b, facts)[1]
+        return self.fixes[key]
 
     def check(self):
         b, claim = self.b, self.claim
@@ -97,7 +109,7 @@ class Cases(laws.Turn):
 
     def settle(self, ts, facts, whole):
         """Which way a choice goes is proved, also when only looking for claims: a byte above 0xc0 is not below 0x40."""
-        known = _literals(self.b, facts)[1]
+        known = self.fixed(facts)
         memo = {i: t for i, t in whole.items() if i not in known}
         ts, facts = [self.b.rebuild(t, known, memo) for t in ts], [f for f in facts if f.op != "const"]
         if not hasattr(self, "plain") or not facts:
