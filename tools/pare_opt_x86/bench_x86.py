@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Train and Val-1: native LLVM against native LLVM plus the plan.
+
+    python3 -B tools/pare_opt_x86/bench_x86.py [--split train|val|both] [--steps count,wall,time] [--rounds 9]
+
+Four builds per split and flavour, all with -C target-cpu=native:
+
+    plain    no plugin at all. This is what everything is compared with
+    survey   both plugins loaded, nothing changed: contracts of layer 1 and one fingerprint per function
+    all      both plugins loaded, every proved loop lowered
+    pare     both plugins loaded, only the loops of functions that `all` made cheaper
+
+A proof says that a rewrite is right, not that it pays: skipping three bytes with a vector costs more than three turns.
+So functions are kept by measurement, on the same workloads that are reported afterwards. That is profile-guided
+optimisation with the profile taken from the test input, and the numbers have to be read that way.
+
+Sources are exported from the pinned commits, so no checkout is touched.
+"""
+import argparse
+import collections
+import concurrent.futures
+import json
+import os
+import re
+import resource
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+for p in (ROOT / "tools", ROOT / "tools/pare_bench"):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+import corpus  # noqa: E402
+import runtime_bench as rb  # noqa: E402
+from pare_opt_x86 import kernels, planner  # noqa: E402
+
+OUT = ROOT / "target/pare-opt-x86"
+# Two flavours. `wall` is what gets timed: everything this processor has. Valgrind 3.22 cannot decode GFNI and AVX-VNNI,
+# which LLVM likes to use, so instructions are counted in builds without those two. That holds for both sides alike.
+FLAVOURS = {"wall": "-C target-cpu=native", "count": "-C target-cpu=native -C target-feature=-gfni,-avxvnni"}
+FLAGS = "-C opt-level=3 -C debuginfo=2 --cap-lints allow "
+JOBS = 3
+
+
+def prepare(split, folder=OUT):
+    """The benchmark program of a split and the sources of its crates."""
+    w = folder / split
+    if not (w / "bin/Cargo.lock").exists():
+        shutil.rmtree(w, ignore_errors=True)
+        for crate in dict.fromkeys(corpus.WORKLOADS[x]["crate"] for x in rb.workloads(split)):
+            rb.export(crate, w / "src" / crate)
+        (w / "bin/src").mkdir(parents=True)
+        shutil.copy(rb.HERE / f"{split}.rs", w / "bin/src/main.rs")
+        (w / "bin/Cargo.toml").write_text(rb.cargo_toml(split))
+        shutil.copy(rb.HERE / f"{split}.lock", w / "bin/Cargo.lock")
+    return w
+
+
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))  # a crash is a result here, not something to write to disk
+
+
+def environment(**more):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PARE_") and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
+    return {**env, "CARGO_INCREMENTAL": "0", "CARGO_BUILD_JOBS": str(JOBS), **more}
+
+
+def plugins():
+    return f"-Zllvm-plugins={rb.plugin()} -Zllvm-plugins={kernels.plugin()} "
+
+
+def flags(arm, flavour):
+    return ("" if arm == "plain" else plugins()) + FLAGS + FLAVOURS[flavour]
+
+
+def folder(split, flavour):
+    return OUT / split / flavour
+
+
+def binary(split, arm, flavour):
+    return folder(split, flavour) / f"target-{arm}" / rb.TRIPLE / "release/workloads"
+
+
+def build(split, arm, flavour, **more):
+    w, target = prepare(split), folder(split, flavour) / f"target-{arm}"
+    shutil.rmtree(target, ignore_errors=True)
+    env = environment(CARGO_TARGET_DIR=str(target), RUSTFLAGS=flags(arm, flavour), **more)
+    r = subprocess.run(["cargo", "build", "--release", "--locked", "--offline", f"-j{JOBS}", "--target", rb.TRIPLE], cwd=w / "bin", env=env,
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode:
+        raise SystemExit(f"{split} {arm}: build failed\n{r.stderr[-6000:]}")
+    return binary(split, arm, flavour)
+
+
+def survey(split, flavour):
+    """Contracts and fingerprints from one build. Returns the two folders."""
+    folders = folder(split, flavour) / "contracts", folder(split, flavour) / "survey"
+    for f in folders:
+        shutil.rmtree(f, ignore_errors=True)
+        f.mkdir(parents=True)
+    build(split, "survey", flavour, PARE_CONTRACT_OUT=str(folders[0]), PARE_X86_SURVEY=str(folders[1]), **{f"PARE_CONTRACT_{k}": v for k, v in rb.MODES.items()})
+    return folders
+
+
+def lower(split, flavour, plan, arm="pare"):
+    """Build with a plan. Returns what the plugin said about each entry."""
+    log = folder(split, flavour) / f"{arm}.log.jsonl"
+    log.unlink(missing_ok=True)
+    build(split, arm, flavour, PARE_X86_PLAN=str(plan), PARE_X86_LOG=str(log))
+    return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+
+
+# -- measuring ----------------------------------------------------------------------------------------------------------
+
+def once(path, split, name, cpu=0):
+    r = subprocess.run(["taskset", "-c", str(cpu), path, name, OUT / split / "src"], capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit(f"{path} {name}: {r.stderr[-600:]}")
+    return r.stdout.split()[1], int(r.stderr.split()[-1])
+
+
+def callgrind(path, split, name, out=None):
+    """(instructions inside the workload, result), counted by Valgrind."""
+    out = out or path.parent / f"{name}.callgrind"
+    r = subprocess.run(["valgrind", "--tool=callgrind", "--demangle=no", f"--callgrind-out-file={out}", f"--toggle-collect=*work_{name}*", path, name, OUT / split / "src"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit(f"callgrind {path} {name}: {r.stderr[-900:]}")
+    m = re.search(r"^(?:summary|totals): (\d+)", out.read_text(), re.M)
+    return int(m.group(1)), r.stdout.split()[1]
+
+
+def by_function(out):
+    """function -> its own instructions, from a callgrind file"""
+    names, cost, fn, skip = {}, collections.Counter(), None, False
+    for line in Path(out).read_text().splitlines():
+        if line.startswith("fn="):
+            m = re.match(r"fn=\((\d+)\)(?: (.*))?", line)
+            if m.group(2):
+                names[m.group(1)] = m.group(2)
+            fn = names[m.group(1)]
+        elif m := re.match(r"cfn=\((\d+)\)(?: (.*))?", line):
+            if m.group(2):
+                names[m.group(1)] = m.group(2)
+        elif line.startswith("calls="):
+            skip = True
+        elif re.match(r"[+\-*\d]", line) and fn:
+            if not skip:
+                cost[fn] += int(line.split()[1]) if len(line.split()) > 1 else 0
+            skip = False
+    return cost
+
+
+# -- choosing ---------------------------------------------------------------------------------------------------------
+
+GAIN = 0.95  # a function stays lowered if it needs at most this share of the instructions it needed before
+
+
+def plain_name(symbol):
+    """A symbol without the hashes of its crates: they depend on the compiler flags."""
+    return re.sub(r"Cs[0-9a-zA-Z]+?_", "Cs_", symbol)
+
+
+def costs(split, arm, flavour="count"):
+    """(workload -> (instructions, result), workload -> function -> instructions)"""
+    path, names = binary(split, arm, flavour), rb.workloads(split)
+    with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
+        rows = dict(zip(names, pool.map(lambda n: callgrind(path, split, n), names)))
+    inside = {}
+    for n in names:
+        inside[n] = collections.Counter()
+        for fn, k in by_function(path.parent / f"{n}.callgrind").items():
+            inside[n][plain_name(fn)] += k
+    return rows, inside
+
+
+def choose(entries, before, after):
+    """(functions worth it, a row for every lowered function that ran). `before` and `after` are what `costs` counted."""
+    kinds = collections.defaultdict(set)
+    for e in entries:
+        kinds[plain_name(e["function"])].add(e["kind"])
+    old, new = (sum(x, collections.Counter()) for x in (before, after))
+    limbs = [f for f, k in kinds.items() if "limbs" in k and new[f]]
+    rows = []
+    for f, k in kinds.items():
+        if not old[f]:
+            continue
+        # The limb kernel is a function of its own. Its cost goes to its callers; with more than one, to each in full.
+        now = new[f] + (new["pare_x86_mul_acc"] if f in limbs else 0)
+        rows.append({"function": f, "kinds": sorted(k), "before": old[f], "after": now, "kept": now <= GAIN * old[f]})
+    rows.sort(key=lambda r: r["after"] - r["before"])
+    return {r["function"] for r in rows if r["kept"]}, rows
+
+
+def plan(split, flavour, keep=None, short=()):
+    """Plan every loop of the survey, or those in the functions `keep`. Checksums in the functions `short` get only the
+    instruction for one byte, no blocks. Returns (path, entries, refusals)."""
+    w = folder(split, flavour)
+    entries, evidence, refused = planner.make(w / "contracts", w / "survey", JOBS)
+    if keep is not None:
+        entries = [e for e in entries if plain_name(e["function"]) in keep]
+    for e in entries:
+        if e["kind"] == "crc32c" and plain_name(e["function"]) in short:
+            e["kind"] = "crc32c_step"
+    path = w / ("x86_plan.json" if keep is not None else "x86_plan_all.json")
+    kernels.write_plan(path, entries)
+    path.with_suffix(".proofs.json").write_text(json.dumps({e["proof"]: evidence[e["proof"]] for e in entries}, indent=1))
+    return path, entries, refused
+
+
+def tally(log):
+    return dict(collections.Counter(f"{r['kind']} {r['action']}{': ' + r['why'] if r['why'] else ''}" for r in log).most_common())
+
+
+# -- the whole thing ----------------------------------------------------------------------------------------------------
+
+def count(split):
+    """Choose by instruction counts, then count again with only the chosen ones."""
+    build(split, "plain", "count")
+    survey(split, "count")
+    path, entries, refused = plan(split, "count")
+    said = tally(lower(split, "count", path, "all"))
+    base, before = costs(split, "plain")
+    everything, after = costs(split, "all")
+    keep, rows = choose(entries, before.values(), after.values())
+    short = {r["function"] for r in rows if r["kinds"] == ["crc32c"] and not r["kept"]}
+    while True:  # a second time only if the instruction alone does not pay either
+        path, kept, _ = plan(split, "count", keep | short, short)
+        final = tally(lower(split, "count", path))
+        now, inside = costs(split, "pare")
+        again = {r["function"]: r for r in choose(kept, before.values(), inside.values())[1] if r["function"] in short}
+        bad = {f for f, r in again.items() if not r["kept"]}
+        rows = [r for r in rows if r["function"] not in again] + list(again.values())
+        if not bad:
+            break
+        short -= bad
+    return {"planned": len(entries), "refused": dict(refused.most_common()), "all": said, "functions": rows, "kept": final, "short": sorted(short),
+            "workloads": {n: {"plain": base[n][0], "all": everything[n][0], "pare": now[n][0], "result": base[n][1],
+                              "same_result": base[n][1] == everything[n][1] == now[n][1], "recorded_result": corpus.WORKLOADS[n]["result"] == base[n][1]} for n in base}}
+
+
+def wall(split, keep, short):
+    build(split, "plain", "wall")
+    survey(split, "wall")
+    path, entries, _ = plan(split, "wall", keep, short)
+    return tally(lower(split, "wall", path))
+
+
+def timing(split, rounds, names=None):
+    """Pairs of runs on processor 0, in alternating order. Ratios are plain / pare, so more than 1 is faster."""
+    out = {}
+    for n in names or rb.workloads(split):
+        a, b = [], []
+        for i in range(rounds):
+            for arm, into in ((("plain", a), ("pare", b)) if i % 2 else (("pare", b), ("plain", a))):
+                into.append(once(binary(split, arm, "wall"), split, n))
+        if len({x for x, _ in a + b}) != 1:
+            raise SystemExit(f"{split} {n}: results differ")
+        a, b = [t for _, t in a], [t for _, t in b]
+        out[n] = {"plain_ns": min(a), "pare_ns": min(b), "min_ratio": min(a) / min(b), "median_ratio": statistics.median(x / y for x, y in zip(a, b)), "rounds": rounds}
+    return out
+
+
+def dirty():
+    """Crates whose checkout has changes. There must be none."""
+    return [c for c in sorted({w["crate"] for w in corpus.WORKLOADS.values()}) if corpus.dirty(c)]
+
+
+def table(r):
+    lines = []
+    for split, x in r.items():
+        lines += ["", f"{split}: {x['count']['planned']} loops proved, kept {x['count']['kept']}",
+                  f"{'workload':24} {'instructions':>27} {'':>8}   {'milliseconds':>19} {'min':>7} {'median':>7}"]
+        for n, c in sorted(x["count"]["workloads"].items(), key=lambda kv: -kv[1]["plain"] / kv[1]["pare"]):
+            t = x.get("time", {}).get(n)
+            lines.append(f"{n:24} {c['plain']:>12,} -> {c['pare']:>11,} (x{c['plain'] / c['pare']:.3f})" + ("" if c["same_result"] else " WRONG RESULT")
+                         + (f"  {t['plain_ns'] / 1e6:8.3f} -> {t['pare_ns'] / 1e6:7.3f} (x{t['min_ratio']:.3f}) (x{t['median_ratio']:.3f})" if t else ""))
+        a, b = (sum(c[k] for c in x["count"]["workloads"].values()) for k in ("plain", "pare"))
+        geo = statistics.geometric_mean(c["plain"] / c["pare"] for c in x["count"]["workloads"].values())
+        lines.append(f"{'sum':24} {a:>12,} -> {b:>11,} (x{a / b:.3f}), geometric mean x{geo:.4f}")
+    return "\n".join(lines)
+
+
+def main(argv):
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("--split", default="both", choices=("train", "val", "both"))
+    a.add_argument("--steps", default="count,wall,time")
+    a.add_argument("--rounds", type=int, default=9)
+    a = a.parse_args(argv)
+    steps, ok, everything = a.steps.split(","), True, {}
+    for split in ("train", "val") if a.split == "both" else (a.split,):
+        out = OUT / split / "results.json"
+        r = json.loads(out.read_text()) if out.exists() else {}
+        if "count" in steps:
+            r["count"] = count(split)
+        if "wall" in steps:
+            r["wall"] = wall(split, {f["function"] for f in r["count"]["functions"] if f["kept"]}, r["count"]["short"])
+        if "time" in steps:
+            r["load"] = os.getloadavg()
+            r["time"] = timing(split, a.rounds)
+        out.write_text(json.dumps(r, indent=1))
+        everything[split] = r
+        ok &= all(c["same_result"] for c in r["count"]["workloads"].values())
+    print(table(everything))
+    print("checkouts with changes:", ", ".join(dirty()) or "none")
+    return 0 if ok and not dirty() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
