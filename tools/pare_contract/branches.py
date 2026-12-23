@@ -17,11 +17,16 @@ from .hacks import WHOLE, Candidate, RegionHack, everything, from_words, gate, i
 from .laws import LIMIT, Refused, need
 from .solvers import InBitwuzla
 from .terms import Inputs, mask
-from .verify import Unsupported, _literals, closure, session
+from .verify import Unsupported, closure, session
 
 LOOK_MS = 25
+BRIEF_MS = 10  # where the solver often gives up. Nine of ten answers are there by then
 FEW = 4
 ALIKE = 3  # samples made from one answer
+MORE_NAMES = 2  # names given one at a time. Every region that was ever explained that way needed one
+PATIENT, SLOW = 5, 3  # so many splits, one below the other, each of which takes away about the same and so many times too little for the cases
+# left: the rest goes on like that. Only with steady steps, others can end suddenly. At its slowest, a split that worked was 1.97 times too slow
+BASES = 8  # inputs that are changed to find one that turns a condition around
 ENOUGH = 32  # samples of a case
 MOST_INPUTS = 600  # samples of a region
 TRIES = 3
@@ -30,6 +35,7 @@ LARGE = 4000  # nodes
 SECONDS = 9  # for finding the cases of one region, all tries together
 STEP = 3  # for the first attempt
 AGAIN = 5  # for one with names. There are few of them, and the end should not depend on how busy the machine is
+HARD = 20  # unanswered questions in one attempt, see `Wording.rough` and BRIEF_MS
 PATIENCE = 60  # unanswered questions in one attempt, after that nobody will see through it
 HOPELESS = 2000  # how much there may be to say at the start, as `Splitter.length` counts. No region with more was ever taken apart
 
@@ -38,12 +44,34 @@ class Wording(Phrases, Cases):
     """The checker with one solver and little patience, and with an eye for shorter formulas. Samples come first, but they
     overlook what is rare, so whatever they do not contradict is put to the solver."""
     asks, until = True, float("inf")
+    rough = False  # where the solver often gives up, let the samples say what follows from what. Good enough to compare conditions
 
     def __init__(self, contract, parts):
+        self.sizes, self.zeros, self.ideas = {}, {}, {}
         super().__init__(contract, PiecewiseLaw(()), False, False, parts)
         self.look(all_or_nothing=True)
         self.answers, self.unknown, self.example, self.rng = {}, 0, None, random.Random(1)
         self.stock(())
+
+    def size(self, ts, seen=None):
+        """As in the checker. What it finds out about a term stays true as long as the same values have names."""
+        return super().size(ts, self.sizes.setdefault(tuple(self.said.items()), {}))
+
+    def _zeros(self, t):
+        if t.id not in self.zeros:
+            self.zeros[t.id] = super()._zeros(t)
+        return self.zeros[t.id]
+
+    def suggestions(self, t):
+        """As in `Phrases`, but a term that comes up in several cases is only looked at once."""
+        key = t.id, str([self._name(p) for p in self._pieces(t)])
+        some, more = self.ideas.setdefault(key, ([], super().suggestions(t)))
+        for k in itertools.count():
+            if k == len(some):
+                some += itertools.islice(more, 1)
+            if k == len(some):
+                return
+            yield some[k]
 
     def hurry(self):
         need(time.process_time() < self.until, "takes too long to find")
@@ -60,6 +88,7 @@ class Wording(Phrases, Cases):
         key = frozenset(t.id for t in ts)
         if key not in self.answers:
             exact = any(t.uses("lut") for t in ts)
+            ms = BRIEF_MS if ms == LOOK_MS and self.unknown >= HARD else ms
             self.answers[key] = session(self.b).ask(InBitwuzla, ts, exact, ms)
             self.unknown += self.answers[key] == "unknown"
             self.example = session(self.b).example(ts, exact) if self.answers[key] == "sat" else None
@@ -99,19 +128,50 @@ class Wording(Phrases, Cases):
             for v in ([t.val] if t.op == "const" else [-t.val[0]] if t.op == "lin" else [t.val] if t.op == "xor" else ()):
                 self.numbers[t.w] |= {x & mask(t.w) for x in (v, v + 1, v - 1)}
         self.syms.sort(key=lambda t: t.id)
+        self.write_out(self.b.samples.rows)
         self.numbers = {w: sorted(some) for w, some in self.numbers.items()}
 
-    def way(self, c, facts):
-        self.populate(facts)
-        return super().way(c, facts)
+    def write_out(self, rows):
+        """Rows that say what every symbol is. Without that, each value is drawn again wherever a copy of a row is looked at."""
+        n = len(rows)
+        for t in self.syms:
+            for row, v in zip(rows, self.b.samples.column(t)[-n:]):
+                row[t.val] = v
+
+    def turned(self, goal, facts):
+        """Is there an input of this case for which the goal does not hold, next to one for which it does? One value is changed, to
+        what the goal itself says. That costs a tenth of a question to a solver, and mostly answers it."""
+        b, c, here = self.b, self.b.inv(goal), [*self.hyps, *facts]
+        some, about = b.where(here), b.symbols(goal)
+        bases = [j for j in range(b.many) if some >> j & 1][-BASES:]
+        rows = []
+        for k, j in enumerate(bases):
+            change = aim(c, 1, lambda t, j=j: b.samples.column(t)[j], k)
+            if change:
+                rows.append({**b.samples.rows[j], **change})
+        if not rows:
+            return False
+        good = Inputs(rows).where([c, *(h for h in here if b.symbols(h) & about)])  # all the others say what they said before
+        self.b.samples.rows += [row for i, row in enumerate(rows) if good >> i & 1][:ALIKE]
+        return bool(good)
 
     def holds(self, goal, extra=(), guess=None):
-        return super().holds(goal, extra, guess) and (goal.op == "const" or self.ask([*self.hyps, *extra, self.b.inv(goal)]) != "sat")
+        return super().holds(goal, extra, guess) and (goal.op == "const" or not self.turned(goal, extra) and self.ask([*self.hyps, *extra, self.b.inv(goal)]) != "sat")
 
     def implied(self, x, facts):
         return self.ask([*self.hyps, *facts, self.b.inv(x)]) == "unsat"
 
+    def way(self, c, facts):
+        self.populate(facts)
+        if not self.rough or self.unknown < HARD:
+            return super().way(c, facts)
+        some = self.b.where([*self.hyps, *facts])
+        yes = some & self.b.where([c])
+        return None if not some or yes not in (0, some) else int(yes == some)
+
     def follows(self, goal, facts):
+        if self.turned(goal, facts):
+            return False
         about, b, n = self.b.symbols(goal), self.b, len(self.answers)  # mostly it is what is said about the same values that decides
         r = self.ask([*(h for h in (*self.hyps, *facts) if b.symbols(h) & about), b.inv(goal)])
         if r == "sat" and len(self.answers) > n and self.example:  # an input of this case with these values shows it for good
@@ -126,6 +186,84 @@ class Wording(Phrases, Cases):
         self.b.samples.rows += [row for i, row in enumerate(rows) if good >> i & 1][:ALIKE]
 
 
+def aim(t, want, at, k):
+    """Values for symbols that make t come to `want` while the other symbols stay as they are, or None if there is no simple way.
+    `at` gives the value of a term now. Where there is a choice, k makes it."""
+    out = {}
+    while True:
+        op, a, w = t.op, t.args, t.w
+        if op == "sym":
+            return {**out, t.val: want}
+        if op == "const" or at(t) == want:
+            return out if at(t) == want else None
+        if op == "zext":
+            if want >> a[0].w:
+                return None
+            t = a[0]
+        elif op == "sext":
+            t, low = a[0], want & mask(a[0].w)
+            if low | (mask(w) ^ mask(t.w) if low >> t.w - 1 else 0) != want:
+                return None
+            want = low
+        elif op == "ext":
+            t, want = a[0], at(a[0]) & ~(mask(w) << t.val) | want << t.val
+        elif op == "lin":
+            some = [(x, c) for x, c in zip(a, t.val[1]) if c & 1]
+            if not some:
+                return None
+            x, c = some[k % len(some)]
+            t, want = x, (want - at(t) + c * at(x)) * pow(c, -1, 1 << w) & mask(w)
+        elif op == "xor":
+            x = a[k % len(a)]
+            t, want = x, want ^ at(t) ^ at(x)
+        elif op == "eq0":
+            t = a[0]
+            want = 0 if want else (1, mask(t.w), 1 << t.w - 1, 2 & mask(t.w) or 1)[k % 4]
+        elif op in ("ult", "slt"):
+            flip = 1 << a[0].w - 1 if op == "slt" else 0  # signed numbers in the order of unsigned ones
+            x, y, top = at(a[0]) ^ flip, at(a[1]) ^ flip, mask(a[0].w)
+            left = a[1].op == "const" or a[0].op != "const" and k & 1
+            near = k // 2 % 3  # right at the border, one further, or at the end
+            if want:
+                if y == 0 if left else x == top:
+                    return None
+                v = (y - 1, max(y - 2, 0), 0)[near] if left else (x + 1, min(x + 2, top), top)[near]
+            else:
+                v = (y, min(y + 1, top), top)[near] if left else (x, max(x - 1, 0), 0)[near]
+            t, want = a[0] if left else a[1], v ^ flip
+        elif op == "ite":
+            t = a[1] if at(a[0]) else a[2]
+        elif op in ("and", "or"):  # one side becomes what is wanted, and the others are changed where they stand in the way
+            if a[k % len(a)].op == "const":
+                k += 1
+            x, *rest = a[k % len(a)], *(y for i, y in enumerate(a) if i != k % len(a))
+            for y in rest:
+                free = at(y) | want if op == "and" else at(y) & want
+                if free != at(y):
+                    more = aim(y, free, at, k)
+                    if more is None:
+                        return None
+                    out |= more
+            t = x
+        elif op == "concat":
+            for x in reversed(a[1:]):
+                part, want = want & mask(x.w), want >> x.w
+                if at(x) != part:
+                    more = aim(x, part, at, k)
+                    if more is None:
+                        return None
+                    out |= more
+            t = a[0]
+        elif op == "lut":
+            data, n = t.val[1], w // 8
+            some = [i for i in range(at(a[0]) % n, min(len(data) - n + 1, 4096), n) if int.from_bytes(data[i:i + n], "little") == want]
+            if not some:
+                return None
+            t, want = a[0], some[k % len(some)]
+        else:
+            return None
+
+
 class Splitter:
     """The turn of a contract as the checker reads it, without proofs: samples decide."""
 
@@ -134,6 +272,7 @@ class Splitter:
         t = self.t
         t.done, t.plain, t.decided = set(t.states), (t.leave, t.next), {}
         self.names, self.stuck, self.lone = [], None, False  # lone: everything is short without any cases
+        self.slow = False  # did the last attempt end because every split helped far too little?
         t.introduce(())
         self.b, self.c = t.b, contract
         self.node = {}  # id of a condition -> formula
@@ -148,6 +287,20 @@ class Splitter:
         self.outputs += [t.value(n) for _, e in effects if e["kind"] in schema.CALLS for n in e["args"]]
         self.outputs += [t.value(n) for x in contract["exits"] for n in x.get("values", ())]
         t.stock(self.outputs)
+        self.shifts = any(self.shifted(p["next"]) for p in contract["body"].get("phis", ()))
+        self.long = set()  # (names, facts) of cases that were not short
+
+    def shifted(self, n):
+        """Is anything shifted where a carried value gets its next one? Without that there is no bit buffer to look for."""
+        nodes, stack, seen = self.c["body"]["nodes"], [n], set()
+        while stack:
+            n = stack.pop()
+            if n not in seen:
+                seen.add(n)
+                if nodes[n]["op"] in ("shl", "lshr"):
+                    return True
+                stack += nodes[n]["a"] if nodes[n]["op"] in ("or", "add", "xor", "ite", "freeze") else ()
+        return False
 
     def ways(self, facts, x, ms=LOOK_MS):
         """Are there inputs in this case for which condition x holds, and some for which it does not? If the samples all go the
@@ -164,20 +317,20 @@ class Splitter:
     def length(self, outputs, known=None):
         """How much there is to say, too long formulas first. With `known`, after these terms are replaced."""
         self.t.hurry()
-        seen, memo = {}, {}
-        sizes = [self.t.size([self.b.rebuild(x, known, memo) if known else x], seen) for x in outputs]
+        memo = {}
+        sizes = [self.t.size([self.b.rebuild(x, known, memo) if known else x]) for x in outputs]
         return sum(max(0, len(s) - LIMIT) for s in sizes) * 4 + len(set().union(*sizes))
 
     def tests(self, outputs):
         """Conditions that choose between values, nearest to the outputs first."""
-        out, layer, seen, sizes = {}, [x for x in outputs if x.args], set(), {}
+        out, layer, seen = {}, [x for x in outputs if x.args], set()
         while layer and len(out) < 2 * TRIED:
             below = []
             for x in layer:
                 if x.id in seen:
                     continue
                 seen.add(x.id)
-                if x.w == 1 and x.id in self.node and self.b.inv(x).id not in out and len(self.t.size([x], sizes)) <= LIMIT:
+                if x.w == 1 and x.id in self.node and self.b.inv(x).id not in out and len(self.t.size([x])) <= LIMIT:
                     out.setdefault(x.id, x)
                 below += [x.args[0]] if x.op == "ite" and x.args[0].op != "const" else []
                 below += x.args
@@ -186,23 +339,32 @@ class Splitter:
 
     def split(self, few=FEW):
         """The conditions of each case as terms, or None."""
-        todo, done = [[]], []
-        while todo:
-            facts = todo.pop()
+        todo, short, done, self.slow = [([], ())], [], [], False
+        while todo or short:
+            if not todo:  # all of them are short. Only now it pays to make sure
+                facts, forms, path = short.pop(0)
+                forms = self.still_short(facts, forms)
+                if forms is None:
+                    todo.append((facts, path))
+                else:
+                    done.append((facts, forms))
+                continue
+            facts, path = todo.pop()
             forms = self.short(facts)
-            if forms is None and len(todo) + len(done) + 2 > MOST:
+            if forms is not None:
+                short.append((facts, forms, path))
+                continue
+            room = MOST - len(todo) - len(short) - len(done)
+            if room < 2:
                 self.stuck = facts, None
                 return None
             left = self.rest(facts)
+            path = *path, self.length(left)
+            steps = [a - b for a, b in zip(path[-1 - PATIENT:], path[-PATIENT:])]
+            if len(path) > PATIENT and 0 < max(steps) <= 2 * min(steps) and path[-1] * PATIENT > SLOW * room * sum(steps):
+                self.stuck, self.slow = (facts, left), True
+                return None
             tests = self.tests(left)[:TRIED]
-            if forms is not None:  # and still, once samples show everything that can happen here?
-                for k, x in enumerate([*left, *tests]):
-                    if x.w == 1 and x.op != "const":
-                        self.ways(facts, x, LOOK_MS if k else 10 * LOOK_MS)  # the first: does the loop go on
-                forms = self.short(facts)
-            if forms is not None:
-                done.append((facts, forms))
-                continue
             unclear = None
             for x in self.best(left, facts, tests, few):
                 yes, no = self.ways(facts, x)
@@ -215,24 +377,41 @@ class Splitter:
                     self.stuck = facts, left
                     return None
                 x = unclear  # nobody knows if both can happen. The checker will tell.
-            todo += [[*facts, self.b.inv(x)], [*facts, x]]
+            todo += [([*facts, self.b.inv(x)], path), ([*facts, x], path)]
         self.lone = len(done) == 1
         return None if self.lone else done
+
+    def still_short(self, facts, forms):
+        """The formulas of a case once samples show everything that can happen in it, or None if they no longer do."""
+        many, left = self.b.many, self.rest(facts)
+        for k, x in enumerate([*left, *self.tests(left)[:TRIED]]):
+            if x.w == 1 and x.op != "const":
+                self.ways(facts, x, LOOK_MS if k else 10 * LOOK_MS)  # the first: does the loop go on
+        return self.short(facts) if self.b.many > many else forms
 
     def best(self, left, facts, tests, few):
         """The conditions, those first that make both halves shortest. What follows from a condition is only looked at for the
         most promising ones."""
         halves = lambda say: lambda x: say(x) + say(self.b.inv(x))  # noqa: E731
-        tests = sorted(tests, key=halves(lambda y: self.length(left, _literals(self.b, [y])[1])))
-        return sorted(tests[:few], key=halves(lambda y: self.length(self.t.given_all(left, [*facts, y])))) + tests[few:]
+        tests = sorted(tests, key=halves(lambda y: self.length(left, self.t.fixed([y]))))
+        self.t.rough = True
+        try:
+            return sorted(tests[:few], key=halves(lambda y: self.length(self.t.given_all(left, [*facts, y])))) + tests[few:]
+        finally:
+            self.t.rough = False
 
     def short(self, facts):
         """The shorter formulas with which the checker would accept this case, or None."""
+        key = tuple(map(str, self.names)), frozenset(x.id for x in facts)
+        if key in self.long:  # it was not short before, and more samples do not make it shorter
+            return None
         self.t.found, self.t.start = {}, time.monotonic()
         try:
             self.t.case(0, facts or [self.b.const(1, 1)], {})
             return tuple(sorted(self.t.found.items()))
         except Refused:
+            if time.process_time() < self.t.until and self.t.unknown < PATIENCE:  # it was not just cut off
+                self.long.add(key)
             return None
 
     def nameable(self, ts):
@@ -308,10 +487,13 @@ class Splitter:
         need(self.length(self.rest([])) <= HOPELESS, "too much to say")
         found = self.within(STEP, self.split)
         if not found and not self.lone:
+            slow = self.slow
             self.within(STEP, self.name_steps)
-            for few in (0, FEW) if self.names else ():
-                found = found or self.within(AGAIN, self.split, few)
-            while not found and self.stuck and self.within(STEP, self.give_name):
+            if self.names:
+                found = self.within(AGAIN, self.split, 0)
+            for _ in range(MORE_NAMES if not (slow and self.slow) else 0):  # twice much too slow, before and after: it stays that way
+                if found or not self.stuck or not self.within(STEP, self.give_name):
+                    break
                 found = self.within(STEP, self.split)
         return self.words(found) if found else None
 
@@ -327,7 +509,7 @@ class Splitter:
     def telling(self, facts, forms):
         """Short formulas say what becomes of each carried value. If two of them are a bit buffer, that says more."""
         plain, laws_ = {"forms": forms}, []
-        if self.short(facts) is None or not self.t.goes_on:
+        if not self.shifts or self.short(facts) is None or not self.t.goes_on:
             return plain
         for p in list(bits.find(self.t, self.t.on, sorted(self.t.next), lambda x: self.t.given(x, self.t.on))):
             if not {i for q in laws_ for i in q["states"]} & set(p["states"]):
