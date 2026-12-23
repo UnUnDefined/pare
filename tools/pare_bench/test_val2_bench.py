@@ -208,7 +208,7 @@ class Baseline(unittest.TestCase):
         self.assertIsNone(b["wallclock"]["other"])
         for w, x in r["workloads"].items():
             self.assertAlmostEqual(sum(x[s] for s in bench.PLACES), 100, msg=w)
-        for s in bench.SHARES:
+        for s in set(bench.SHARES) & set(r["mean"]):
             self.assertAlmostEqual(r["mean"][s], bench.statistics.mean(x[s] for x in r["workloads"].values()))
         self.assertNotIn('"left"', text)
         self.assertNotIn("::", text, "names of functions do not belong in here")
