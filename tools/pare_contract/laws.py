@@ -253,6 +253,7 @@ class Reader(Model):
         self.before = {}  # id of a term computed from fixed values -> name
         self.closed = {}  # state ids -> the tuples of values they can have, once an fsm law is proved
         self.said = {}  # id of a term that was described before -> its name
+        self.cut_names = {}  # long name -> how it is shown
         self.tables = {}  # term id -> the same as a table lookup, or None
 
     def _build(self, contract):
@@ -400,8 +401,7 @@ class Reader(Model):
                 self.before[t.id] = f"n{len(self.before)}"
             return self.before[t.id]
         if t.op == "sym":
-            name = self.names.get(t.id, t.val.replace("global:", "&"))
-            return name if len(name) < 24 else name[:20] + "~"
+            return self.names.get(t.id) or self.shown(t.val.replace("global:", "&"))
         if t.op == "const":
             return number(signed(t.val, t.w) if t.w > 8 else t.val)
         if depth > 7:
@@ -445,6 +445,16 @@ class Reader(Model):
         if op in ("select", "call"):
             return f"{t.val}({', '.join(self.value_text(x, depth, 'always') for x in a[:5])}{more})"
         return f"{op}{a[-1].w}({', '.join(self.value_text(x, depth, 'always') for x in a[:5])}{more})"
+
+    def shown(self, name):
+        """A name from the program, cut if it is long, and never the same as another one."""
+        if len(name) < 24:
+            return name
+        if name not in self.cut_names:
+            short = f"{name[:10]}~{name[-9:]}"
+            n = sum(x.startswith(short) for x in self.cut_names.values())
+            self.cut_names[name] = short + (f"~{n + 1}" if n else "")
+        return self.cut_names[name]
 
     def value_text(self, t, depth, how=""):
         """The text of an operand of which the exact value counts, and not only the lowest bits. `signed`: read as a number with a

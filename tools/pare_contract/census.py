@@ -8,6 +8,7 @@
     python3 -B tools/pare_contract/census.py time [--rounds N] [--no-calls] [crate ...]
     python3 -B tools/pare_contract/census.py audit [--every N] [crate ...]   (after discover)
     python3 -B tools/pare_contract/census.py audit --strict-smt [--every N] [crate ...]   (after discover)
+    python3 -B tools/pare_contract/census.py names [crate ...]   (after discover)
     python3 -B tools/pare_contract/census.py runtime [--budget S] [--cache DIR] [--again] [--no-calls]   (needs valgrind; --again keeps the last build and profile)
 
 Sources are exported with `git archive` into target/, so the checkouts are never written to. Cargo
@@ -777,6 +778,73 @@ def strict_all(crates, every):
         print("  ", *(str(x)[:300] for x in b))
 
 
+def renamed(contract):
+    """The contract with every name in it replaced, the same name always by the same one. {old: new} says how."""
+    names, c = {}, json.loads(json.dumps(contract))
+
+    def new(holder, *keys):
+        for k in keys:
+            if holder.get(k):
+                names[holder[k]] = holder[k] = "x" + hashlib.sha256(holder[k].encode()).hexdigest()[:20]
+    m = c["metadata"]
+    new(m, "module", "function", "demangled", "region_id", "source")
+    for x in m.get("inlined_calls", ()):
+        new(x, "callee")
+    for e in c["effects"]:
+        new(e, "child", "callee")
+    for x in c["exits"]:
+        new(x, "noreturn_callee")
+    for x in c.get("fallback", {}).get("instead_of", ()):
+        new(x, "detail")
+    for g in c["globals"]:
+        new(g, "name")
+    return c, names
+
+
+def names_one(job):
+    """Runs in a worker: does discovery say the same about a region when nothing in it has its name any more?"""
+    place, inner = job
+    os.environ.pop("PARE_CONTRACT_CACHE", None)
+    said = []
+    c, below = read_one(place), read_nested(place.file, inner)
+    others = [renamed(x) for x in (c, *below.values())]
+    names = {k: v for _, n in others for k, v in n.items()}
+    for contract, children in ((c, below), (others[0][0], {names[k]: x for k, (x, _) in zip(below, others[1:])})):
+        r = discover_region(contract, children)
+        said.append((r["sound"], json.dumps([[p["by"], p["says"], p["claim"], p["what"], p["requires"]] for p in r["proofs"]]), [p["says"] for p in r["proofs"]]))
+    shown = lambda n: "&" + n if len(n) < 23 else f"{('&' + n)[:10]}~{n[-9:]}"  # as laws.Reader shows a global  # noqa: E731
+    texts = []
+    for _, text, _ in said:
+        text = re.sub(r'"digest": "[0-9a-f]{64}"', '"digest": ""', text)  # of a contract, names included
+        for old, new in names.items():
+            text = text.replace(shown(old), shown(new))
+        for old, new in sorted(names.items(), key=lambda x: -len(x[0])):
+            text = text.replace(json.dumps(old), json.dumps(new)).replace(json.dumps(old)[1:-1] + ":", new + ":")
+        texts.append(text)
+    return place.key, said[0][2], said[0][0] == said[1][0] and texts[0] == texts[1]
+
+
+def names_all(crates):
+    """Regions of the last `discover` run, of each kind of claim some, with all their names replaced."""
+    rows = [r for r in json.loads((OUT / "discovered.json").read_text()) if r["sound"] and r["proofs"] and r["crate"] in crates and not r["over"] and sum(r["seconds"].values()) < 8]
+    want = {"PiecewiseLaw": 26, "CompositionalLaw": 26, "bit_buffer": 14, "Named": 12, "SameAs": 8, "Cover": 10, "DeadGuard": 10, "Law": 14}
+    some, tally = {}, collections.Counter()
+    for r in sorted(rows, key=lambda r: r["digest"]):
+        kinds = {p["says"] for p in r["proofs"]} | ({"bit_buffer"} if '"bit_buffer"' in json.dumps(r["proofs"]) else set())
+        kind = next((k for k in want if k in kinds and want[k]), None)
+        if kind:
+            want[kind] -= 1
+            some[r["digest"]] = r
+    all_ = distinct(crates, KINDS)
+    places, bad = {e.key: e for e in all_.jobs}, []
+    for key, says, same in in_processes(names_one, [(places[k], all_.nested(places[k])) for k in some], WORKERS):
+        tally.update(says)
+        if not same:
+            bad.append((some[key]["crate"], some[key]["region"]))
+    print(f"every name replaced: {len(some)} regions of {len({r['crate'] for r in some.values()})} crates, {sum(tally.values())} claims {dict(tally)}")
+    print(f"regions with another answer: {len(bad)}", *bad[:20], sep="\n  ")
+
+
 RATES = ("guarded", "guarded known", "whole", "whole known", "scalar", "complete", "proved", "loops", "acyclic", "named", *LEVELS[1:], *(f"scalar {k}" for k in ("named", *LEVELS[1:])))
 RUNTIME = {"adler2": "adler2", "siphasher": "siphasher", "uuid": "uuid", "http": "http", "semver": "semver", "roxmltree": "roxmltree",
            "pulldown-cmark": "pulldown-cmark/pulldown-cmark", "qoi": "qoi", "yazi": "yazi", "gif": "image-gif"}
@@ -1008,7 +1076,7 @@ def main(argv):
             cache = next(it)
         else:
             names.append(a)
-    if not argv or argv[0] not in ("coverage", "check", "recognize", "discover", "audit", "time", "runtime"):
+    if not argv or argv[0] not in ("coverage", "check", "recognize", "discover", "audit", "names", "time", "runtime"):
         raise SystemExit(__doc__)
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="proofs-", dir=OUT) as fresh:  # without --cache: for this run alone, empty at the start
@@ -1028,6 +1096,8 @@ def run(argv, names, rounds, acyclic, every, everything, calls):
         discover_all(names or CRATES, every, "--scalar-only" in argv)
     elif argv[0] == "audit":
         (strict_all if "--strict-smt" in argv else audit_all)(names or CRATES, every)
+    elif argv[0] == "names":
+        names_all(names or CRATES)
     elif argv[0] == "runtime":
         runtime("--again" in argv, calls)
     else:

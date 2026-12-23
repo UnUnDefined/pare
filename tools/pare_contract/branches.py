@@ -75,7 +75,7 @@ class Wording(Phrases, Cases):
             if how < 0.4 and some:
                 v = rng.choice(some)
             elif how < 0.65 and len(peers) > 1:
-                v = Inputs.symbol(row, rng.choice(peers)) + rng.choice((0, 0, 1, -1))
+                v = self.b.samples.symbol(row, rng.choice(peers)) + rng.choice((0, 0, 1, -1))
             else:
                 v = fingerprint.interesting(rng, t.w, rng.randrange(14))
             row[t.val] = v & mask(t.w)

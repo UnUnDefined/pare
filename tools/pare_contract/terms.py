@@ -210,17 +210,18 @@ def run_terms(ts, sym, select, memo=None):
 
 class Inputs:
     """Sample inputs, and what terms are worth on each of them. A row says what some symbols are. The others, and memory, follow from
-    its number "*" and their names: small numbers, things that look like pointers and the occasional extreme, so that hypotheses about
+    its number "*" and their names, or for globals, which the program named, the order in which they come up: small numbers, things that look like pointers and the occasional extreme, so that hypotheses about
     lengths and address ranges have a fair chance of being met. Rows can be added at the end at any time."""
 
     def __init__(self, rows):
+        self.globals = {}  # name -> how many came before
         self.rows, self.columns, self.truths = rows, {}, {}  # term id -> its value in each row, and one number with a bit for each row where it is not 0
 
-    @staticmethod
-    def symbol(row, t):
+    def symbol(self, row, t):
         if t.val in row:
             return row[t.val] & mask(t.w)
-        r = random.Random(f"{row['*']}:{t.val}")
+        name = f"global {self.globals.setdefault(t.val, len(self.globals))}" if t.val.startswith("global:") else t.val
+        r = random.Random(f"{row['*']}:{name}")
         if t.w == 1:
             return r.getrandbits(1)
         kind = r.random()
