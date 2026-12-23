@@ -45,12 +45,14 @@ class RegionContract:
         self.contract = schema.validate(contract)
         self.post_opt = post_opt
         self.regions = regions if regions is not None else {}  # id -> RegionContract, one compiler process
+        self.scan = None  # what pare-scan saw (scan.Seen), if it was asked
 
     def __repr__(self):
         return f"<{self.kind} {self.id}{'' if self.complete else ' fast path only' if self.guarded else ' incomplete'}>"
 
     kind = property(lambda self: self.contract["kind"])
     is_loop = property(lambda self: self.kind == "loop")
+    is_piece = property(lambda self: self.kind == "straight_block")  # of a function, between its loops
     metadata = property(lambda self: self.contract["metadata"])
     id = property(lambda self: self.metadata["region_id"])
     function = property(lambda self: self.metadata["function"])
@@ -59,6 +61,11 @@ class RegionContract:
     guarded = property(lambda self: self.contract["contract_complete"] and schema.guarded(self.contract))
     usable = property(lambda self: self.contract["contract_complete"])
     declined = property(lambda self: sorted({u["reason"] for u in self.contract["unaccounted"]}))
+
+    @functools.cached_property
+    def has_float(self):
+        """Floating point is part of what it computes. Then only claims about its integers can be proved."""
+        return schema.has_float(self.contract)
 
     @property
     def args(self):
@@ -199,7 +206,14 @@ class RegionContract:
 
     def settled(self):
         """The region without the claims that cannot be proved (see `verify.settle`)."""
-        return self if self.check().ok else RegionContract(verify.settle(self.contract)[0], self.post_opt, self.regions)
+        return self if self.check().ok else self.weaker(verify.settle(self.contract)[0])
+
+    def weaker(self, contract):
+        """The same nodes with fewer claims about them. Whatever a run could do before it still can, so what a scan ruled
+        out stays ruled out."""
+        r = RegionContract(contract, self.post_opt, self.regions)
+        r.scan = self.scan
+        return r
 
     def run(self, args, data, places=None, limit=100000):
         """Execute the contract on integers, nested loops and called functions included."""

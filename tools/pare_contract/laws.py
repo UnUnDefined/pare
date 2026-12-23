@@ -49,8 +49,8 @@ FORM_MS = 4000  # for a formula that a claim gives, which no sample contradicts
 MOST_PARTS = 12  # of a condition, for each to be compared with the others
 BUFFER_STEPS = 6  # takes and refills of a bit buffer in one turn
 SECONDS = 20  # for one claim. Not proved by then counts as not proved.
-FIXED = ("arg", "livein", "opaque", "oload", "global:", "undef")  # names of values that do not change during the loop
-FRESH = ("unknown", "same:", "less:", "nonzero:", "found:", "at:", "call_exit", "call_out", "table")  # new in every turn
+FIXED = ("arg", "livein", "opaque", "oload", "global:", "undef", "float")  # names of values that do not change during the loop
+FRESH = ("unknown", "same:", "less:", "nonzero:", "found:", "at:", "call_exit", "call_out", "table", "new_")  # new in every turn
 UNITS = {"add": 0, "xor": 0, "or": 0, "umax": 0, "uadd_sat": 0, "usub_sat": 0, "mul": 1, "and": -1, "umin": -1}  # op -> its unit
 
 

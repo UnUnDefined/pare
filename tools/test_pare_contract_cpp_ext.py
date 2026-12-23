@@ -34,7 +34,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import test_pare_contract as t  # noqa: E402
-from pare_contract import census, schema, verify  # noqa: E402
+from pare_contract import census, hacks, schema, verify  # noqa: E402
 
 WORK = ROOT / "target/pare-contract-ext-tests"
 WORKERS = 4
@@ -1848,6 +1848,299 @@ class Blocks(unittest.TestCase):
 
 
 # -- what must not change ----------------------------------------------------------------------
+
+# -- the extensions and the rest of the system ---------------------------------------------------
+
+SYSTEM_IR = TRIPLE + """
+declare void @abort() noreturn cold
+declare i1 @llvm.is.constant.i32(i32)
+declare i1 @llvm.is.constant.i1(i1)
+define i32 @difference() {
+  %r = sub i32 undef, undef
+  ret i32 %r
+}
+define i32 @same(i32 %x) {
+  %r = sub i32 %x, %x
+  ret i32 %r
+}
+define i32 @once(i1 %c, i32 %x) {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  br label %b
+b:
+  %v = phi i32 [ undef, %entry ], [ %x, %a ]
+  ret i32 %v
+}
+define i32 @each_turn(ptr %p, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+  %last = phi i32 [ 0, %entry ], [ %u, %latch ]
+  %sum = phi i32 [ 0, %entry ], [ %sum2, %latch ]
+  %q = getelementptr inbounds i8, ptr %p, i64 %i
+  %b = load i8, ptr %q, align 1
+  %has = icmp ugt i8 %b, 99
+  br i1 %has, label %some, label %latch
+some:
+  %x = zext i8 %b to i32
+  br label %latch
+latch:
+  %u = phi i32 [ %x, %some ], [ undef, %loop ]
+  %d = sub i32 %u, %last
+  %sum2 = add i32 %sum, %d
+  %next = add nuw i64 %i, 1
+  %more = icmp ult i64 %next, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret i32 %sum2
+}
+define i32 @number(i32 %x) {
+  %c = call i1 @llvm.is.constant.i32(i32 7)
+  %r = select i1 %c, i32 3, i32 %x
+  ret i32 %r
+}
+define i32 @argument(i32 %x) {
+  %c = call i1 @llvm.is.constant.i32(i32 %x)
+  %r = select i1 %c, i32 3, i32 4
+  ret i32 %r
+}
+define i32 @twice(i32 %x) {
+  %a = call i1 @llvm.is.constant.i32(i32 %x)
+  %c = call i1 @llvm.is.constant.i1(i1 %a)
+  %r = select i1 %c, i32 3, i32 4
+  ret i32 %r
+}
+define i32 @loaded(ptr %p) {
+  %b = load i8, ptr %p, align 1, !range !0, !noundef !1
+  CHECK
+}
+define i32 @loaded_poison(ptr %p) {
+  %b = load i8, ptr %p, align 1, !range !0
+  CHECK
+}
+define i32 @passed(i8 noundef range(i8 0, 2) %b) {
+  CHECK
+}
+define i32 @passed_any(i8 noundef %b) {
+  CHECK
+}
+define i32 @wrapped(ptr %p) {
+  %x = load i8, ptr %p, align 1, !range !2, !noundef !1
+  %b = add i8 %x, 3
+  CHECK6
+}
+define float @rounding(float %x, float %y, i32 %k) {
+  %s = fadd float %x, %y
+  %d = fsub float %s, %x
+  %low = and i32 %k, 7
+  %never = icmp ugt i32 %low, 7
+  br i1 %never, label %bad, label %good
+good:
+  ret float %d
+bad:
+  call void @abort()
+  unreachable
+}
+!0 = !{i8 0, i8 2}
+!1 = !{}
+!2 = !{i8 -3, i8 3}
+"""
+for _name, _most in (("CHECK6", 5), ("CHECK", 1)):
+    SYSTEM_IR = SYSTEM_IR.replace(f"  {_name}\n", f"""  %high = icmp ugt i8 %b, {_most}
+  br i1 %high, label %bad, label %good
+good:
+  %z = zext i8 %b to i32
+  ret i32 %z
+bad:
+  call void @abort()
+  unreachable
+""")
+
+DROPS_RS = """
+pub struct Block { first: u64, size: u32, channels: u32, buffer: Vec<i32> }
+#[no_mangle] pub fn block_new(t: u64, n: u32, b: Vec<i32>) -> Block { Block { first: t, size: n, channels: b.len() as u32 / n, buffer: b } }
+#[no_mangle] pub fn take(p: Vec<u8>, n: usize) -> u8 { let x = p[n]; std::mem::forget(p); x }
+"""
+
+
+def gate(c, *claims):
+    return [(ok, why) for ok, why, _ in t.apart(t.job_gate, c, list(claims))[0]]
+
+
+def dead(c):
+    """The exits that DeadGuardElim shows are never taken, as (kind of exit, what the proof says)."""
+    return [c["exits"][claim.index]["target_kind"] for by, _, _, claim, _ in t.apart(t.job_discover, c)[0] if by == "dead_guard" and claim.what == "exit"]
+
+
+def job_undefined_everywhere(c):
+    """In one builder: is the result equal to 0, and do the undefined values of two turns, or of two regions, agree?"""
+    b = verify.Builder()
+    r, s = verify.Region(c, b), verify.Region(c, b, "other")
+    mem = verify.Memory(b, "M")
+    here = [i for i, n in enumerate(c["body"]["nodes"]) if n["op"] == "undef"]
+    if c["kind"] != "loop":
+        x, y = (a.step([], None, mem) for a in (r, s))
+        value = c["exits"][0]["values"][0]
+        return [verify.prove(b, [], b.eq(r.value(value, x.memo, r.frame), z), verify.Stats()) for z in (b.const(32, 0), s.value(value, y.memo, s.frame))]
+    phis = [b.sym(f"p{i}", c["body"]["nodes"][p["node"]]["w"]) for i, p in enumerate(c["body"]["phis"])]
+    k = b.sym("k", 64)
+    turns = [r.step(phis, j, mem).memo for j in (k, b.add(k, b.const(64, 1)))]
+    return [verify.prove(b, [], b.eq(turns[0][i], turns[1][i]), verify.Stats()) for i in here]
+
+
+class System(unittest.TestCase):
+    """What the extractor writes in the new modes, in the hands of the checker, the plug-ins and the reader."""
+
+    @classmethod
+    def setUpClass(cls):
+        with ThreadPoolExecutor(WORKERS) as pool:
+            new, old = pool.submit(opt, "system", SYSTEM_IR, **ALL), pool.submit(opt, "system-off", SYSTEM_IR)
+            cls.new, cls.old = (by_name(NEW.load(x.result()).contracts) for x in (new, old))
+        cls.library = machine(WORK / "system")
+        t.Shared.pool = t.new_pool()
+
+    @classmethod
+    def tearDownClass(cls):
+        t.Shared.pool.shutdown()
+
+    def constant(self, c, value):
+        """The contract that returns this number and does nothing else."""
+        c = json.loads(json.dumps(c))
+        c["body"]["nodes"] = [n if n["op"] != "undef" else {"op": "const", "w": n["w"], "v": str(value)} for n in c["body"]["nodes"]]
+        c["body"]["nodes"].append({"op": "const", "w": 32, "v": str(value)})
+        c["exits"][0]["values"] = [len(c["body"]["nodes"]) - 1]
+        return c
+
+    def test_undef_minus_undef_is_not_zero(self):
+        """Every undefined value is a symbol of its own. If two of them shared one, the difference would be proved to be 0,
+        and code that relies on it would be accepted."""
+        for mode in (self.new, self.old):
+            c = mode["difference"]
+            self.assertTrue(c["contract_complete"], c["unaccounted"])
+            numbers = [n["x"] for n in c["body"]["nodes"] if n["op"] == "undef"]
+            self.assertEqual(sorted(set(numbers)), sorted(numbers))
+            self.assertEqual([c["body"]["nodes"][i]["op"] for i in c["body"]["nodes"][c["exits"][0]["values"][0]]["a"]], ["undef"] * 2)
+            self.assertEqual(t.apart(job_undefined_everywhere, c), [False, False])
+        c = self.new["difference"]
+        self.assertEqual(t.apart(job_undefined_everywhere, self.new["same"]), [True, True])  # x - x of a value that is there
+        law = hacks.laws.DeadGuard("node", c["exits"][0]["values"][0], 0)
+        self.assertFalse(gate(c, law)[0][0])
+        # A reader that is told that both are the same value does not take the contract, whatever mode it comes from.
+        for damage in ("same number", "no number"):
+            bad = json.loads(json.dumps(c))
+            for n in bad["body"]["nodes"]:
+                if n["op"] == "undef":
+                    n.pop("x")
+                    n.update({"x": 0} if damage == "same number" else {})
+            self.assertRaises(schema.SchemaError, schema.validate, bad)
+
+    def test_who_replaces_code_may_choose_once(self):
+        """`once` returns x or an undefined value. x is one of the values it can be, so is 5 if c does not hold."""
+        c = self.new["once"]
+        nodes = c["body"]["nodes"]
+        x = next(i for i, n in enumerate(nodes) if n["op"] == "arg" and n["w"] == 32)
+        always = json.loads(json.dumps(c))
+        always["exits"][0]["values"] = [x]
+        self.assertFalse(gate(c, hacks.SameAs(always))[0][0])  # it still has the undefined node in it
+        always["body"]["nodes"] = [n if n["op"] != "undef" else {"op": "const", "w": n["w"], "v": "5"} for n in always["body"]["nodes"]]
+        five = json.loads(json.dumps(always))
+        five["exits"][0]["values"] = c["exits"][0]["values"]
+        nine = json.loads(json.dumps(always))
+        nine["body"]["nodes"].append({"op": "const", "w": 32, "v": "9"})
+        nine["exits"][0]["values"] = [len(nine["body"]["nodes"]) - 1]
+        self.assertEqual([ok for ok, _ in gate(c, *map(hacks.SameAs, (always, five, nine)))], [True, True, False])
+
+    def test_undef_is_new_in_every_turn(self):
+        c = self.new["each_turn"]
+        self.assertTrue(c["contract_complete"], c["unaccounted"])
+        got = t.apart(job_undefined_everywhere, c)
+        self.assertGreater(len(got), 0)
+        self.assertFalse(any(got))
+
+    def test_is_constant_is_not_guessed(self):
+        """Whether LLVM will know a value is not known yet when the contract is taken. `twice` is 3 in the machine code, though
+        its argument is not constant: the inner question is answered first, and its answer is a constant."""
+        native = {}
+        for name in ("number", "argument", "twice"):
+            f = getattr(self.library, name)
+            f.restype = ct.c_uint32
+            native[name] = f(12)
+        self.assertEqual(native, {"number": 3, "argument": 4, "twice": 3})
+        for mode in (self.new, self.old):
+            self.assertTrue(mode["number"]["contract_complete"])
+            self.assertEqual(verify.run_concrete(mode["number"], [12], {}), [3])
+        for name in ("argument", "twice"):
+            self.assertEqual(declined(self.old[name]), ["unsupported_call"])
+            c = self.new[name]
+            self.assertTrue(c["contract_complete"], c["unaccounted"])
+            self.assertEqual({Play(c, {}, [12], rng=random.Random(k)).call()[0] for k in range(30)}, {3, 4})
+            # neither answer may be put in its place
+            self.assertEqual([ok for ok, _ in gate(c, *(hacks.SameAs(self.constant(c, v)) for v in (3, 4)))], [False, False])
+
+    def test_ranges_are_promises(self):
+        """A bool that is loaded or passed is 0 or 1. LLVM says so where the value is made, and undefined behaviour backs it
+        up only together with `noundef`."""
+        for mode in (self.new, self.old):
+            for name, promised in (("loaded", True), ("passed", True), ("wrapped", True), ("loaded_poison", False), ("passed_any", False)):
+                with self.subTest(function=name):
+                    c = mode[name]
+                    self.assertTrue(c["contract_complete"], c["unaccounted"])
+                    self.assertEqual(bool(c["body"]["assumes"]) or any("range" in a for a in c["args"]), promised)
+                    self.assertEqual(dead(c), ["noreturn_panic"] * promised)
+        # the promise is what does it
+        for name in ("loaded", "passed", "wrapped"):
+            c = json.loads(json.dumps(self.new[name]))
+            c["body"]["assumes"] = []
+            for a in c["args"]:
+                a.pop("range", None)
+            self.assertEqual(dead(c), [])
+
+    def test_roles_name_terms_that_exist(self):
+        """The function around a region is described on trial, and taken back if that fails. The region keeps its own terms."""
+        for more in ({}, ALL):
+            out = rust("drops", STD + DROPS_RS, "3", flags=("-Cpanic=unwind",), CALLS=1, ACYCLIC=400, **more)
+            seen = 0
+            for line in "".join(f.read_text() for f in out.glob("*.jsonl")).splitlines():
+                c = json.loads(line)
+                if c.get("schema") == schema.REGION and c["contract_complete"]:
+                    schema.validate(c)
+                    self.assertLess(max((n for r in c["accounting"]["roles"] for n in r[2:]), default=0), len(c["body"]["nodes"]))
+                    seen += c["metadata"]["function"] in ("block_new", "take")
+            self.assertEqual(seen, 2)
+
+    def test_floats_are_complete_but_not_explained(self):
+        """The checker takes a rounded number for any value. So a claim about the whole region is refused, even a true one, and
+        a claim about its integers is not."""
+        c = self.new["rounding"]
+        self.assertTrue(c["contract_complete"] and schema.has_float(c))
+        self.assertEqual(declined(self.old["rounding"]), ["float_op"])
+        self.assertEqual(dead(c), ["noreturn_panic"])
+        ok, why = gate(c, hacks.SameAs(c))[0]
+        self.assertFalse(ok)
+        self.assertIn("floating point", why)
+        self.assertTrue(all(kind in ("DeadGuard", "Cover") for _, kind, *_ in t.apart(t.job_discover, c)[0]))
+
+    def test_pieces_between_loops_go_through_the_gate(self):
+        """A straight_block is code without loops to every plug-in. A shorter version may take its place, a wrong one may not."""
+        contracts = [c for c in NEW.load(rust("system-blocks", STD + BLOCKS_RS, "2", BLOCKS=1, BLOCKS_MIN=1, UNDEF=1)).contracts
+                     if c["kind"] == "straight_block" and c["contract_complete"] and "undef" not in operators(c)]
+        self.assertGreater(len(contracts), 3)
+        tried = 0
+        for c in contracts:
+            self.assertTrue(gate(c, hacks.SameAs(c))[0][0], c["metadata"]["region_id"])
+            t.apart(t.job_discover, c)
+            for i in c["returns"]:
+                for k, v in enumerate(c["exits"][i]["values"][1:], 1):
+                    bad = json.loads(json.dumps(c))
+                    n = c["body"]["nodes"][v]
+                    bad["body"]["nodes"] += [{"op": "const", "w": n["w"], "v": "1"}, {"op": "xor", "w": n["w"], "a": [v, len(c["body"]["nodes"])]}]
+                    bad["exits"][i]["values"][k] = len(bad["body"]["nodes"]) - 1
+                    self.assertFalse(gate(c, hacks.SameAs(bad))[0][0])
+                    tried += 1
+        self.assertGreater(tried, 3)
+
 
 class Unchanged(unittest.TestCase):
     """Without the switches everything is as before, and the plugin never touches the code."""

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Coverage and compile-time cost of the plugin on real crates built by Cargo.
 
-    python3 -B tools/pare_contract/census.py coverage [--acyclic N] [--no-calls] [crate ...]
+    python3 -B tools/pare_contract/census.py coverage [--acyclic N] [--no-calls] [--plain] [crate ...]
     python3 -B tools/pare_contract/census.py check [--every N] [--budget S] [crate ...]   (after coverage)
     python3 -B tools/pare_contract/census.py recognize [crate ...]      (after coverage)
-    python3 -B tools/pare_contract/census.py discover [--every N] [--budget S] [--cache DIR] [--scalar-only] [crate ...]   (after coverage)
+    python3 -B tools/pare_contract/census.py discover [--every N] [--budget S] [--cache DIR] [--scalar-only] [--use-scan | --no-scan] [crate ...]   (after coverage)
     python3 -B tools/pare_contract/census.py time [--rounds N] [--no-calls] [crate ...]
     python3 -B tools/pare_contract/census.py audit [--every N] [crate ...]   (after discover)
     python3 -B tools/pare_contract/census.py audit --strict-smt [--every N] [crate ...]   (after discover)
@@ -18,12 +18,18 @@ Proofs are kept in --cache DIR (or $PARE_CONTRACT_CACHE) and used again by the n
 or of the checker has changed (proof_cache.py). Without it a run starts from nothing, and only shares what it proved itself between
 its own workers.
 
-Calls to functions of the same module are described (PARE_CONTRACT_CALLS=1) unless --no-calls is given.
-Every table keeps three things apart, and no number is a sum of them:
+Calls to functions of the same module are described (PARE_CONTRACT_CALLS=1) unless --no-calls is given, and undefined
+values, floating point and the code between loops (UNDEF, FLOAT, BLOCKS) unless --plain is. With --plain every command works in
+target/pare-census-plain/ and the numbers compare with those from before these three existed.
+Every table keeps four things apart, and no number is a sum of them:
 
   complete   everything the region does, whatever happens
   guarded    only the fast path, up to a call that has no contract
   whole      functions with loops, described as a whole. Without --no-calls only, and never mixed with the loops
+  pieces     straight code before, between and after the loops of a function (straight_block). Not a whole function either
+
+`discover` first runs target/release/pare-scan over all contracts, if it is built (or --use-scan), and does not ask a solver about
+what a concrete run refuted (scan.py). --no-scan leaves it out. What gets proved is the same.
 
 A contract that the plugin wrote only because another one refers to it is in none of the coverage numbers.
 """
@@ -59,7 +65,7 @@ CACHED = {"image-png": "png-0.18.1", "rust-bio": "bio-4.2.2"}  # Train by the ma
 TRIPLE = "x86_64-unknown-linux-gnu"
 CRATES = """http num-bigint crc32fast claxon rust-snappy roxmltree pulldown-cmark yazi fdeflate calamine fxread
 adler2 hound httparse qoi rust-base64 semver lzma-rs image-gif image-webp BLAKE3 matrixmultiply image-png rust-bio""".split()
-KINDS = ("loop", "acyclic_function", "function")
+KINDS = ("loop", "acyclic_function", "function", "straight_block")
 REASONS = ("unsupported_call", "volatile_mem", "atomic_mem", "float_op", "non_affine_ptr", "unmodeled_store", "nested_loop")
 
 
@@ -124,6 +130,8 @@ def own_modules(src):
 
 
 CALLS = {"CALLS": 1}
+EXTRACT = {**CALLS, "UNDEF": 1, "FLOAT": 1, "BLOCKS": 1}  # what `coverage` asks the plugin for. --plain: CALLS alone
+SCAN = None  # use pare-scan? None: if it is built
 
 
 def guarded(c):
@@ -165,7 +173,7 @@ def tally(directory, own):
                 out["own"]["on_demand"] += m["module"].split(".")[0] in own
                 continue
             if c["kind"] != "loop":
-                kind = "acyclic" if c["kind"] == "acyclic_function" else "whole"
+                kind = {"acyclic_function": "acyclic", "function": "whole", "straight_block": "piece"}[c["kind"]]
                 for scope in ("all", "own") if m["module"].split(".")[0] in own else ("all",):
                     n = out[scope]
                     n[kind] += 1
@@ -214,7 +222,7 @@ def coverage(crates, everything, acyclic, calls=True):
         src, work = export(crate), OUT / tag / crate
         if work.exists():
             shutil.rmtree(work)
-        r, wall, _ = cargo(src, work / "target", "extract", work / "contracts", everything, jobs=4, options={"ACYCLIC": acyclic, **CALLS} if calls else {"ACYCLIC": acyclic})
+        r, wall, _ = cargo(src, work / "target", "extract", work / "contracts", everything, jobs=4, options={"ACYCLIC": acyclic, **{k: v for k, v in EXTRACT.items() if calls or k != "CALLS"}})
         crashed = [x for x in r.stderr.splitlines() if any(w in x for w in ("signal:", "SIGSEGV", "SIGABRT", "LLVM ERROR", "panicked at"))]
         result = {"crate": crate, "ok": r.returncode == 0, "crashes": crashed, "wall": round(wall, 1), "dirty": dirty(repo) != before or bool(before)}
         if r.returncode:
@@ -250,6 +258,8 @@ def coverage(crates, everything, acyclic, calls=True):
         print(f"whole functions with loops (up to {acyclic} instructions), a separate count: complete {rate('whole_complete', 'whole')}, guarded fast path only {rate('whole_guarded', 'whole')}")
         print(f"of the complete ones, an inlined helper / a call as one step: loops {total['with_inlined']} / {total['with_fn_call']}, functions without loops {total['acyclic_with_inlined']} / {total['acyclic_with_fn_call']}, "
               f"with loops {total['whole_with_inlined']} / {total['whole_with_fn_call']}")
+    if total["piece"]:
+        print(f"pieces of functions, before, between and after their loops, a separate count: complete {total['piece_complete']}/{total['piece']} = {100 * total['piece_complete'] / total['piece']:.1f}%")
     print(f"{'reason':24}{'loops':>7}{'innermost':>11}{'only reason':>13}")
     for k, v in reasons.most_common():
         if not k.startswith("innermost:"):
@@ -399,7 +409,7 @@ def check_all(crates, every):
     rows = list(in_processes(check_one, [(j, all_.nested(j)) for j in all_.jobs[::every]], WORKERS))
     (OUT / "checked.json").write_text(json.dumps(rows, indent=1))
     for fast in (False, True):
-        for kind, trip in (("loop", "counted"), ("loop", "transition_only"), ("acyclic_function", None), ("function", None)):
+        for kind, trip in (("loop", "counted"), ("loop", "transition_only"), ("acyclic_function", None), ("function", None), ("straight_block", None)):
             mine = [r for r in rows if (r["kind"], r["trip"], r["guarded"]) == (kind, trip, fast)]
             print(f"{kind:17}{trip or '':16}{len(mine):6} distinct {'fast path' if fast else 'complete '}, {sum(r['ok'] for r in mine):6} proved, "
                   f"{sum(not r['ok'] and not r['late'] for r in mine):4} refused "
@@ -452,19 +462,21 @@ def family(c, children):
     return region.RegionContract(c, None, known)
 
 
-def discover_region(c, children):
+def discover_region(c, children, seen=None):
+    """`seen`: what pare-scan saw of this region (scan.Seen)."""
     from pare_contract import verify
     with verify.one_builder():
-        return _discover_region(c, children)
+        return _discover_region(c, children, seen)
 
 
-def _discover_region(c, children):
+def _discover_region(c, children, seen):
     """Runs in a worker: everything the plug-ins of hacks.py get through the gate for one region, each plug-in
     with a budget of its own. A region whose own check does not finish is tried once more without trip
     counts: that contract says less, and what is proved about it is true all the same."""
-    from pare_contract import branches, hacks, region, verify
+    from pare_contract import branches, hacks, verify
     verify.TIMEOUT_MS = 2000
     times, r = {}, family(c, children)
+    r.scan = seen
 
     def clock(name, fn):
         start, verify.builder().wasted = time.process_time(), 0
@@ -474,7 +486,7 @@ def _discover_region(c, children):
     settled, late = clock("check", r.settled)
     if late and c["kind"] == "loop":
         counts = [("count", i) for i in range(len(c["trip"]["counted_exits"]))]
-        settled = clock("check without counts", region.RegionContract(verify._without(c, counts), None, r.regions).settled)[0]
+        settled = clock("check without counts", r.weaker(verify._without(c, counts)).settled)[0]
     sound = settled is not None and settled.check().ok
     proofs, refused, over, errors = [], [], [], []
     for h in hacks.everything() if sound else ():
@@ -484,16 +496,16 @@ def _discover_region(c, children):
     if settled is not None and not over:
         branches.remember(r, proofs)
     m = c["metadata"]
-    return {"kind": c["kind"], "guarded": guarded(c), "inlined": len(m.get("inlined_calls", ())), "calls": sum(e["kind"] == "fn_call" for e in c["effects"]), "function": m["demangled"], "region": m["region_id"], "at": m.get("source", m["header"]), "trip": c.get("trip", {}).get("trip_kind"),
+    return {"kind": c["kind"], "guarded": guarded(c), "float": r.has_float, "inlined": len(m.get("inlined_calls", ())), "calls": sum(e["kind"] == "fn_call" for e in c["effects"]), "function": m["demangled"], "region": m["region_id"], "at": m.get("source", m["header"]), "trip": c.get("trip", {}).get("trip_kind"),
             "instructions": m["instructions"], "sound": sound, "as_extracted": settled is r, "over": over, "errors": errors, "refused": len(refused), "seconds": times,
             "proofs": [{"by": p.candidate.hack, "says": type(p.candidate.claim).__name__, "claim": {k: v for k, v in hacks.in_words(p.candidate.claim).items() if k != "claim"}, "queries": p.queries, "rewritten": p.rewritten, "requires": list(p.requires),
                         "what": p.summary or (dict(p.candidate.claim.detail, property=p.candidate.claim.family) if hasattr(p.candidate.claim, "family") else p.candidate.note)} for p in proofs]}
 
 
 def discover_one(job):
-    e, children, question = job
+    e, children, question, seen = job
     from pare_contract import proof_cache
-    return e, proof_cache.answer(lambda: discover_region(read_one(e), read_nested(e.file, children)), *question, keep=lambda r: not r["errors"])
+    return e, proof_cache.answer(lambda: discover_region(read_one(e), read_nested(e.file, children), seen), *question, keep=lambda r: not r["errors"])
 
 
 LEVELS = ("none", "shape", "composed", "cases", "identified")  # from nothing to one law for all of it
@@ -533,26 +545,32 @@ TRIVIAL = {"counting only", "trivial", "free-running", "geometric", "constant"} 
 def discover_all(crates, every, scalar_only=False):
     """Everything all plug-ins can prove about every distinct complete region of the coverage run. A region that others run
     comes before them, so that they find it explained."""
-    from pare_contract import proof_cache
+    from pare_contract import proof_cache, scan
     before, start = resource.getrusage(resource.RUSAGE_CHILDREN), time.monotonic()
+    use = scan.wanted(SCAN)
     all_ = distinct(crates, KINDS)
     some = [e for e in all_.jobs[::every] if not scalar_only or all_.llvm(e) != "vectorized"]
     if scalar_only:
         print(f"--scalar-only: {len(all_.jobs[::every]) - len(some)} of {len(all_.jobs[::every])} regions are left out, in functions that LLVM vectorized in the end. The numbers below are not about all regions")
     some.sort(key=all_.level)
-    work, known = [(e, all_.nested(e), ("everything", e.line, all_.deep(e), BUDGET)) for e in some], {}
+    work, known = [(e, all_.nested(e), ("everything", e.line, all_.deep(e), BUDGET, *([scan.version()] if use else []))) for e in some], {}
     for e, _, question in work:  # an answer from an earlier run needs no worker
         found = proof_cache.current().get(*question)
         if found is not None:
             known[e.key] = found["is"]
     asked = [w for w in work if w[0].key not in known]
-    known.update((e.key, r) for e, r in in_processes(discover_one, asked, WORKERS))
+    looked, seen = time.monotonic(), {}
+    if use and asked:
+        seen = scan.scan([OUT / "lib" / c for c in crates], OUT / "scan_results.jsonl", WORKERS, sure=bool(SCAN))
+    looked = time.monotonic() - looked
+    known.update((e.key, r) for e, r in in_processes(discover_one, [(*w, seen.get(w[0].key)) for w in asked], WORKERS))
     rows = [{"crate": e.crate, "digest": e.key, "llvm": all_.llvm(e), **known[e.key]} for e in some]
     wall, after = time.monotonic() - start, resource.getrusage(resource.RUSAGE_CHILDREN)
     rows.sort(key=lambda r: (r["kind"], crates.index(r["crate"]), r["digest"]))
     (OUT / "discovered.json").write_text(json.dumps(rows, indent=1))
     summarize(rows)
     print(f"{len(work) - len(asked)} of {len(work)} regions were answered from the proof cache")
+    print(f"pare-scan: {f'{len(seen)} regions in {looked:.1f} s, which is part of the time below' if seen else 'not needed' if use else 'not used'}")
     print(f"wall {wall:.1f} s, CPU {after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime:.0f} s with {WORKERS} workers; by step{', when it was worked out' if len(asked) < len(work) else ''}:",
           {k: round(v) for k, v in sum((collections.Counter(r["seconds"]) for r in rows), collections.Counter()).most_common()})
 
@@ -565,7 +583,9 @@ def summarize(rows):
         known = [(verdict(r), r) for r in mine]
         count = lambda test: sum(1 for (much, what), r in known if test(much, what, r))  # noqa: E731
         say = lambda n: f"{n} ({100 * n / len(mine):.1f}%)"  # noqa: E731
-        print(f"\n{kind}: {len(mine)} distinct {'GUARDED FAST PATH ONLY' if fast else 'complete'}, {say(count(lambda m, w, r: r['sound']))} proved sound, {count(lambda m, w, r: not r['as_extracted'] and r['sound'])} of them after dropping claims")
+        floats = count(lambda m, w, r: r.get("float"))
+        print(f"\n{kind}: {len(mine)} distinct {'GUARDED FAST PATH ONLY' if fast else 'complete'}, {say(count(lambda m, w, r: r['sound']))} proved sound, {count(lambda m, w, r: not r['as_extracted'] and r['sound'])} of them after dropping claims"
+              + (f"; {say(floats)} compute with floating point, about which no law is tried" if floats else ""))
         print(f"  one of the old names            {say(count(lambda m, w, r: any(p['says'] == 'Named' or p['by'] == 'small_table' for p in r['proofs'])))}")
         print(f"  identified                      {say(count(lambda m, w, r: m == 'identified'))}")
         print(f"    without the trivial ones      {say(count(lambda m, w, r: m == 'identified' and w not in TRIVIAL))}")
@@ -585,7 +605,8 @@ def summarize(rows):
         if helped:
             print(f"  with an inlined helper: {len(helped)}, {sum(m == 'identified' for m, w, r in helped)} identified, {sum(any(p['by'] in ('isa_cover', 'branchless_codec') for p in r['proofs']) for m, w, r in helped)} with a shorter form or an instruction")
     # A whole function with loops repeats what was found in the code around them, and a fast path is not the region.
-    groups = {"complete loops and functions without loops": lambda r: not r.get("guarded") and r["kind"] != "function",
+    groups = {"complete loops and functions without loops": lambda r: not r.get("guarded") and r["kind"] not in ("function", "straight_block"),
+              "complete pieces of functions, between the loops": lambda r: not r.get("guarded") and r["kind"] == "straight_block",
               "complete whole functions with loops": lambda r: not r.get("guarded") and r["kind"] == "function", "GUARDED FAST PATH ONLY": lambda r: r.get("guarded")}
     for by, (group, belongs) in itertools.product(("isa_cover", "dead_guard", "branchless_codec"), groups.items()):
         found, regions = collections.Counter(), collections.defaultdict(set)
@@ -633,7 +654,7 @@ def timing(crates, rounds, calls=True):
                 if work.exists():
                     shutil.rmtree(work)
                 for attempt in range(3):
-                    r, wall, cpu = cargo(src, work / "target", mode, work / "contracts", options=CALLS if calls else None)
+                    r, wall, cpu = cargo(src, work / "target", mode, work / "contracts", options=EXTRACT if calls else None)
                     if not r.returncode:
                         break
                     print(f"{crate} {mode}: build failed, attempt {attempt + 1}: {r.stderr[-300:]!r}", flush=True)
@@ -922,7 +943,7 @@ def build_workloads(work, crates, calls=True):
     (work / "bin/Cargo.toml").write_text('[package]\nname = "workloads"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\n'
                                          + "".join(f'{k} = {{ path = "../src/{v}" }}\n' for k, v in RUNTIME.items())
                                          + "[profile.release]\ndebug = 2\ncodegen-units = 1\nlto = false\n[workspace]\n")
-    r, _, _ = cargo(work / "bin", work / "target", "extract", work / "contracts", options={"FUNCTION": 1, "LOCS": 1, **({"ACYCLIC": 2000, **CALLS} if calls else {})},
+    r, _, _ = cargo(work / "bin", work / "target", "extract", work / "contracts", options={"FUNCTION": 1, "LOCS": 1, **({"ACYCLIC": 2000, **EXTRACT} if calls else {})},
                     flags="-C target-cpu=x86-64-v3")
     if r.returncode:
         raise SystemExit(r.stderr[-3000:])
@@ -952,7 +973,8 @@ def runtime(again, calls=True):
         costs = dict(zip(WORKLOADS, pool.map(lambda w: profile(binary, w, work / "src", work / f"{w}.callgrind", again), WORKLOADS)))
     of = collections.defaultdict(list)  # function -> regions
     for r in region.load(work / "contracts"):
-        of[r.function].append(r)
+        if not r.is_piece:  # code between loops counts as not covered here, runtime_bench.py says how much of it is in pieces
+            of[r.function].append(r)
     symbols, simd = binary_symbols(binary)
     starts = [a for a, _, _ in symbols]
 
@@ -1071,10 +1093,13 @@ def prove_one(job):
 
 
 def main(argv):
-    global BUDGET
+    global BUDGET, EXTRACT, OUT, SCAN
     rounds, acyclic, every, everything, calls, names, cache = 3, 400, 1, "--tests" in argv, "--no-calls" not in argv, [], os.environ.get("PARE_CONTRACT_CACHE")
     BUDGET = 20 if argv and argv[0] in ("discover", "runtime") else BUDGET  # there it is per region and plug-in
-    it = iter(a for a in argv[1:] if a not in ("--tests", "--again", "--no-calls", "--scalar-only", "--strict-smt"))
+    if "--plain" in argv:
+        EXTRACT, OUT = CALLS, ROOT / "target/pare-census-plain"
+    SCAN = True if "--use-scan" in argv else False if "--no-scan" in argv else None
+    it = iter(a for a in argv[1:] if a not in ("--tests", "--again", "--no-calls", "--scalar-only", "--strict-smt", "--plain", "--use-scan", "--no-scan"))
     for a in it:
         if a == "--rounds":
             rounds = int(next(it))

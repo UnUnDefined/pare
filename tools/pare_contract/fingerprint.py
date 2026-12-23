@@ -21,7 +21,9 @@ if __package__ in (None, ""):
 from pare_contract import schema  # noqa: E402
 from pare_contract.terms import crc32c_table, mask, signed, table_value  # noqa: E402
 
-VOLATILE = ("load", "mem_result", "call_exit", "call_out")  # atoms that are new in every turn
+FROM_EFFECTS = ("load", "mem_result", "call_exit", "call_out")
+VOLATILE = (*FROM_EFFECTS, "undef", "float")  # atoms that are new in every turn. The result of a floating-point operation is
+# an atom, named by its node: here it is any number, as for the checker.
 BYTES = bytes(range(256))
 
 
@@ -204,7 +206,7 @@ class Program:
         """What node i is computed from: nodes, or None for an atom."""
         n = self.nodes[i]
         op, x = n["op"], n.get("x")
-        if i in self.given:
+        if i in self.given or op in schema.IEEE:
             return None
         if "a" in n:
             return n["a"]
@@ -237,6 +239,8 @@ class Program:
         if below is None:
             if j in self.given:
                 return self.atom("node", j, w)
+            if op in schema.IEEE:
+                return self.atom("float", j, w)
             return hex(int(n["v"])) if op == "const" else self.atom("K" if op == "iter" else op, x or 0, w)
         a = [self.names[k] for k in below]
         if op == "livein":
@@ -625,7 +629,9 @@ class Trial:
         where, out = {}, []
         for i, n in enumerate(self.nodes):
             kind = "K" if n["op"] == "iter" else n["op"]
-            if "a" not in n and kind != "const":
+            if kind in schema.IEEE:
+                where["float", i] = i
+            elif "a" not in n and kind != "const":
                 where.setdefault((kind, n.get("x") or 0), i)
         put = []
         for j, (kind, x, w) in enumerate(self.atoms):
@@ -661,7 +667,9 @@ def support(contract, node, affine=True):
         seen.add(i)
         n = nodes[i]
         op, x = n["op"], n.get("x")
-        if "a" in n:
+        if op in schema.IEEE:
+            out.add(("float", i))
+        elif "a" in n:
             stack += n["a"]
         elif op == "livein" and contract["live_ins"][x]["def"] is not None:
             stack.append(contract["live_ins"][x]["def"])

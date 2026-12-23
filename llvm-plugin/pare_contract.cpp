@@ -841,6 +841,13 @@ std::optional<LibFunc> memoryLibcall(const CallBase &C, const TargetLibraryInfo 
   return std::nullopt;
 }
 
+// llvm.is.constant of a number that is already there. LLVM decides by the same test (LowerConstantIntrinsics), and a number
+// stays one until then.
+bool manifest(const CallBase &C) {
+  auto *K = dyn_cast<Constant>(C.getArgOperand(0));
+  return K && K->isManifestConstant();
+}
+
 Reason classifyCall(const CallBase &C, const TargetLibraryInfo &TLI) {
   if (C.isInlineAsm())
     return {"inline_asm", ""};
@@ -900,6 +907,10 @@ Reason classifyCall(const CallBase &C, const TargetLibraryInfo &TLI) {
     if (vectorish(C.getArgOperand(0)->getType()))
       return {"vector_op", Callee->getName().str()};
     return {};
+  case Intrinsic::is_constant: // see evalCall: the answer is known, or an open bit
+    if (manifest(C) || sink().Undef)
+      return {};
+    return {"unsupported_call", Callee->getName().str()};
   case Intrinsic::ptr_annotation:
   case Intrinsic::launder_invariant_group:
   case Intrinsic::strip_invariant_group:
@@ -1613,7 +1624,12 @@ public:
     if (auto It = InstId.find(I); It != InstId.end() && !Role[size_t(It->second)])
       account(I, "hint");
   }
+  // The summary of the function runs the same code over the same instructions, but the roles are those of the region. If it
+  // is given up halfway its terms are taken back, and roles that name them would point past the last one.
+  bool Summing = false;
   void account(const Instruction *I, const char *R, ArrayRef<int> N = {}) {
+    if (Summing)
+      return;
     if (Cur)
       Cur->Done.insert(I);
     auto It = InstId.find(I);
@@ -1792,12 +1808,12 @@ public:
 
   // -- operands -----------------------------------------------------------------------------
 
-  // An undefined value. LLVM may see different bits each time it looks at one, so with PARE_CONTRACT_UNDEF every
-  // place that mentions one gets a term of its own, and one inside a loop is new in every turn.
+  // An undefined value. LLVM may see different bits each time it looks at one, so every place that mentions one gets a
+  // term of its own, and one inside a loop is new in every turn.
   int Undefs = 0;
   bool Entering = false; // what is evaluated now is evaluated before the loop
   int undefined(unsigned W, bool Turning) {
-    return sink().Undef ? G.leaf("undef", W, Undefs++, !(Turning && L && !Entering)) : G.leaf("undef", W, -1, true);
+    return G.leaf("undef", W, Undefs++, !(Turning && L && !Entering));
   }
   bool isUndef(int N) const { return StringRef(G[N].Op) == "undef"; }
   // Does an undefined value go into N? Remembered for each term, of which the operands always come first.
@@ -2229,8 +2245,11 @@ public:
         Pointers.insert(Out[0]);
       E.Map[&I] = Out;
     }
-    if (E.Loop)
+    if (E.Loop) {
       account(&I, IsStore ? (Split ? "split_store" : "store") : Split ? "split_load" : "load", Out);
+      if (!IsStore)
+        promised(&I, I.hasMetadata(LLVMContext::MD_noundef), Out, Guard);
+    }
     return true;
   }
 
@@ -2774,6 +2793,10 @@ public:
     case Intrinsic::ushl_sat: return Simple("ushl_sat", 2);
     case Intrinsic::sshl_sat: return Simple("sshl_sat", 2);
     case Intrinsic::expect: return Simple("freeze", 1);
+    // LLVM answers this after us, and what is no number yet can be one by then: is.constant(zext(is.constant(X))) is true,
+    // since the inner answer is a number once it is given. So neither 0 nor 1 would be safe to write down, and the
+    // answer is left open. What is claimed about the region then holds for both.
+    case Intrinsic::is_constant: return Def({manifest(C) ? G.tru() : undefined(1, E.Loop)});
     case Intrinsic::expect_with_probability:
     case Intrinsic::annotation:
     case Intrinsic::ptr_annotation:
@@ -3121,6 +3144,7 @@ public:
         Body.Map.erase(&P);
       else
         Body.Map[&P] = Args[P.getArgNo()];
+      promised(&P, P.hasAttribute(Attribute::NoUndef), Args[P.getArgNo()], Guard);
     }
     unsigned Depth = 1;
     for (const Frame *Fr = Cur; Fr; Fr = Fr->Up)
@@ -3218,6 +3242,7 @@ public:
       thrown(C, Call.Conds[1], X.PanicCallee, X.PanicActs);
       After = Call.Conds[0];
     }
+    promised(&C, C.hasRetAttr(Attribute::NoUndef), Out, After < 0 ? Guard : After);
     Calls.push_back(std::move(Call));
     return true;
   }
@@ -3904,8 +3929,26 @@ public:
     } else if (auto *I = dyn_cast<LoadInst>(V)) {
       if (MDNode *M = I->getMetadata(LLVMContext::MD_range))
         return getConstantRangeFromMetadata(*M);
+    } else if (auto *C = dyn_cast<CallBase>(V)) {
+      if (MDNode *M = C->getMetadata(LLVMContext::MD_range))
+        return getConstantRangeFromMetadata(*M);
+      return C->getRange();
     }
     return std::nullopt;
+  }
+
+  // N, which is V, lies in the range that V has. A value outside it is poison, and that is undefined behaviour at once only
+  // where noundef rules poison out. Rust says both of every bool, char and enum it loads, passes or returns.
+  void promised(const Value *V, bool NoUndef, const Nodes &N, int Guard) {
+    if (!NoUndef || N.size() != 1 || G.isConst(N[0]) || G.isFalse(Guard))
+      return;
+    std::optional<ConstantRange> R = rangeOf(V);
+    if (!R || R->isFullSet() || R->isEmptySet() || R->getBitWidth() != G[N[0]].W)
+      return;
+    int X = R->getLower().isZero() ? N[0] : G.mk("sub", G[N[0]].W, {N[0], G.cst(R->getLower())});
+    int Holds = G.mk("ult", 1, {X, G.cst(R->getUpper() - R->getLower())});
+    if (!G.isConst(Holds))
+      Assumes.push_back({Holds, Guard});
   }
 
   // Largest unsigned value of a term, read off its shape. The checker can derive every step again.
@@ -5620,7 +5663,10 @@ public:
   // never written out.
   void summarizeFunction() {
     size_t Before = G.N.size();
-    if (!summarizeAll()) {
+    Summing = true;
+    bool Ok = summarizeAll();
+    Summing = false;
+    if (!Ok) {
       G.rollback(Before);
       UndefBelow.resize(std::min(UndefBelow.size(), Before));
     }

@@ -434,7 +434,7 @@ pub fn probe(region: &Region, seed: u64, scratch: &mut Scratch) -> Result<(Strin
     };
 
     tally.seconds[1] = lap();
-    let laws = if region.is_loop && region.nodes.len() <= LAW_NODES {
+    let laws = if region.is_loop && region.nodes.len() <= LAW_NODES && region.floats.is_empty() {
         laws::find(region, &run.inputs, run.planes, &run.again, &mut run.rng)
     } else {
         laws::Laws {
@@ -576,7 +576,6 @@ pub fn trace(
         for (k, name) in v.get("atoms").ok_or("atoms")?.items().enumerate() {
             let name: Vec<_> = name.items().collect();
             let kind = Op::named(name[0].raw()).ok_or("kind of atom")?;
-            // Python keeps one undefined value for all widths.
             for a in program
                 .atoms
                 .iter()

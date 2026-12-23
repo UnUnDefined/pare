@@ -94,7 +94,7 @@ impl Atom {
     pub fn volatile(&self) -> bool {
         matches!(
             self.kind,
-            Op::Load | Op::MemResult | Op::CallExit | Op::CallOut
+            Op::Load | Op::MemResult | Op::CallExit | Op::CallOut | Op::Undef | Op::Float
         )
     }
 }
@@ -211,12 +211,7 @@ impl<'r> Program<'r> {
             Op::Or if n.flags & flag::DISJOINT != 0 => Code::Op(Op::Add),
             op if op.arity() > 0 => Code::Op(op),
             op => {
-                // The same undefined value for all nodes of one width, as in the checker.
-                let x = if op == Op::Undef || op == Op::Iter {
-                    0
-                } else {
-                    n.x
-                };
+                let x = if op == Op::Iter { 0 } else { n.x };
                 let known = self
                     .atoms
                     .iter()

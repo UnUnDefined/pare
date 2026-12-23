@@ -9,7 +9,9 @@
    pare-scan made up and on 64 that Python made up.
 2. The whole directory: the same distinct regions, digests, copies, children and final code as census.py.
 3. Every instruction pare-scan reports, evaluated with isa.SPECS.
-4. Nothing that was ever proved (census.py discover) is missing from what pare-scan lets through.
+4. Nothing that was ever proved (census.py discover) is missing from what pare-scan lets through. Dead guards and pieces have to
+   be there without exception, since discovery drops the others unasked (scan.py). Its laws are hints that nobody uses to drop
+   anything. Those of a kind it does not look for are counted: bit buffers, and values that it does not take together.
 
 The default directory is what `census.py coverage` leaves in target/pare-census/lib. It is only read.
 """
@@ -38,7 +40,7 @@ from pare_contract.verify import mask  # noqa: E402
 
 SCAN = ROOT / "target" / "release" / "pare-scan"
 CENSUS = ROOT / "target" / "pare-census"
-KINDS = ("loop", "acyclic_function", "function")
+KINDS = census_.KINDS
 WIDTHS = (1, 2, 5, 7, 8, 9, 16, 24, 31, 32, 33, 48, 63, 64, 65, 96, 100, 127, 128, 129, 192, 200, 255, 256)
 UNARY = ("abs", "ctpop", "ctlz", "cttz", "bitreverse", "freeze", "not")
 BINARY = ("add", "sub", "mul", "udiv", "sdiv", "urem", "srem", "shl", "lshr", "ashr", "and", "or", "xor", "umin", "umax", "smin", "smax",
@@ -128,9 +130,20 @@ def memory_promises():
     return [contract(nodes, [{}] * 4, effects=[dict(e, guard=4 if i == k else 8) for i, e in enumerate(effects)], footprint={"ranges": [{"kind": "bounded"}] * 3}) for k in range(3)]
 
 
+def undefined_and_float(kind):
+    """Undefined values, each of its own, and results of floating-point operations: both can be any number."""
+    nodes = [{"op": "const", "w": 1, "v": "1"}, {"op": "arg", "w": 32, "x": 0}, {"op": "arg", "w": 32, "x": 1}]
+    nodes += [{"op": "undef", "w": w, "x": x} for x, w in enumerate((32, 32, 8, 64, 1))]
+    nodes += [{"op": "sub", "w": 32, "a": [3, 4]}, {"op": "eq", "w": 1, "a": [3, 4]}, {"op": "zext", "w": 32, "a": [5]}, {"op": "ite", "w": 32, "a": [7, 1, 10]}]
+    nodes += [{"op": "add", "w": 32, "a": [1, 2]}, {"op": "fadd", "w": 32, "a": [12, 2], "fmf": ["nnan"]}, {"op": "fadd", "w": 32, "a": [12, 2], "fmf": []},
+              {"op": "fcmp", "w": 1, "a": [13, 14], "pred": "olt", "fmf": []}, {"op": "xor", "w": 32, "a": [13, 14]}, {"op": "ite", "w": 32, "a": [15, 16, 8], "fmf": ["nsz"]}]
+    return contract(nodes, [{}] * 2, kind=kind)
+
+
 def generated():
     out = [every_operator(w) for w in WIDTHS] + [one_flag(op, f, w) for op, f in FLAGS for w in WIDTHS]
     out += [one_table(size, length) for size in (1, 2, 3, 4, 8, 16, 32) for length in (0, 1, 5, 16, 256)] + memory_promises()
+    out += [undefined_and_float(kind) for kind in ("acyclic_function", "straight_block")]
     return [c for c in out if c]
 
 
@@ -185,10 +198,6 @@ def values_job(job):
         with laws.deep():
             turn = Turn(c, range(len(c["body"]["nodes"])), 64)
         turns[d] = c, turn
-        undefined = [n["w"] for n in c["body"]["nodes"] if n["op"] == "undef"]
-        if len(set(undefined)) > 1:  # one value for all of them, whatever their widths: it has to fit the narrowest
-            i = [k for k, _, _ in turn.program.atoms].index("undef")
-            turn.rows = [(*r[:i], r[i] & mask(min(undefined)), *r[i + 1:]) for r in turn.rows]
         if turn.rows:
             rows[d] = {"atoms": [["iter" if k == "K" else k, x] for k, x, _ in turn.program.atoms], "rows": [[str(v) for v in r] for r in turn.rows]}
     for source, traced in (("Rust", trace(contracts)), ("Python", trace([turns[d][0] for d in rows], rows) if rows else {})):
@@ -297,6 +306,12 @@ def cover_job(jobs):
 
 
 # -- nothing proved is lost ----------------------------------------------------------------------
+
+def looked_for(claim, r):
+    """Is this a law that pare-scan could have proposed?"""
+    parts = {tuple(x["states"]) for x in r["laws"]}
+    return all(s["law"] != "bit_buffer" and (len(s["states"]) == 1 or not r["law_runs"] or tuple(sorted(s["states"])) in parts) for s in claim["states"])
+
 
 def survives(claim, says, r):
     """Would this proved claim still be tried after pare-scan? None: not a question pare-scan answers."""
@@ -433,7 +448,8 @@ def benchmark(o, runs=5):
 
 def regions_of(directory, crates):
     census_.OUT = directory.parent
-    return census_.distinct(crates, KINDS, {}, {}, {})
+    found = census_.distinct(crates, KINDS)
+    return [e[:5] for e in found.jobs], found.copies, found.regions
 
 
 def main():
@@ -484,7 +500,7 @@ def main():
             everything |= {op for op, _ in ops}
             runs = ", ".join(f"{n[f'runs from {s}']} runs made by {s} ({n[f'legal runs from {s}']} legal)" for s in ("Rust", "Python"))
             report(f"{n['regions']} {what} regions, {len(ops)} kinds of operator and width: {n['values']} values on {runs}", bad, count)
-        every = set(UNARY + BINARY + COMPARE) | {"bswap", "fshl", "fshr", "ite", "zext", "sext", "trunc", "crc32c", "const", "arg", "load"}
+        every = set(UNARY + BINARY + COMPARE) | {"bswap", "fshl", "fshr", "ite", "zext", "sext", "trunc", "crc32c", "const", "arg", "load", "undef", "fadd", "fcmp"}
         report("every operator was compared", sorted(every - everything))
 
         n, bad = 0, []
@@ -493,7 +509,7 @@ def main():
         report(f"{n} reported instructions agree with isa.SPECS", bad)
 
     if o.found.exists():
-        kept, lost, unknown = collections.Counter(), collections.defaultdict(list), 0
+        kept, lost, unknown, others = collections.Counter(), collections.defaultdict(list), 0, collections.Counter()
         for row in json.loads(o.found.read_text()):
             r = result.get(row["digest"])
             unknown += r is None
@@ -501,11 +517,16 @@ def main():
                 fine = survives(proof["claim"], proof["says"], r)
                 if fine is None or proof["says"] == "Law" and not proof["claim"]["states"]:
                     continue
+                if proof["says"] == "Law" and not looked_for(proof["claim"], r):
+                    others["bit buffers" if any(s["law"] == "bit_buffer" for s in proof["claim"]["states"]) else "values not taken together"] += 1
+                    continue
                 kept[proof["says"]] += fine
                 if not fine:
                     lost[proof["says"]].append(f"{row['digest'][:12]} {json.dumps(proof['claim'])}")
         for says in ("DeadGuard", "Law", "Cover"):
             report(f"{kept[says]} of {kept[says] + len(lost[says])} proved claims of kind {says} get through", lost[says])
+        few = max(10, kept["Law"] // 100)
+        report(f"laws that pare-scan does not look for: {dict(others)}", [f"more than {few} are about values that it does not take together"] * (others["values not taken together"] > few))
         report(f"every region of {o.found.name} is known", [f"{unknown} missing"] * bool(unknown))
     else:
         print(f"note: no {o.found}, so nothing was compared with earlier proofs")
