@@ -79,7 +79,7 @@ def splits(c, m, y):
 def draw(m, theme, uid="speed"):
     rows, micro = M.rows(m)
     s = m["speedups"]
-    c = Canvas(1100, 540, theme, "Shaved down: time of Pare against " + M.baseline(m),
+    c = Canvas(1100, 540, theme, f"Shaved down: time of {m['meta']['product']} against " + M.baseline(m),
                f"{s['arm']}. " + ". ".join(f"{r['name']} {M.times(r['ratio'])} {M.verdict(r)[0]}" for r in rows) + ".", uid)
     M.need(len(micro) <= 3, f"{len(micro)} test loops, but only 3 fit into the speed chart")
     room = 9 if micro else 12

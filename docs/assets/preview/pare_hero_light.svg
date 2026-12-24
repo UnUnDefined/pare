@@ -1,20 +1,26 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 420" width="1100" height="420" role="img" aria-labelledby="hero-title hero-desc" font-family="ui-monospace, 'IBM Plex Mono', 'JetBrains Mono', SFMono-Regular, Menlo, Consolas, monospace">
-<title id="hero-title">Pare: a proof-carrying optimizing compiler</title>
-<desc id="hero-desc">Pare takes unmodified Rust, reads each loop as a contract, asks Bitwuzla + Z3, checks the instructions against x86-model, and puts a proved kernel in front of the loop. 0 miscompilations in 84 workloads. 12 of 53 programs change, 41 stay as they were. unseen code: 1.00× on Val-2.</desc>
+<title id="hero-title">Eviscerate: an LLVM optimizer powered by formal verification</title>
+<desc id="hero-desc">Eviscerate takes unmodified Rust, reads each loop as a contract, asks Bitwuzla + Z3, checks the instructions against x86-model, and puts a proved kernel in front of the loop. 0 miscompilations in 84 workloads. 12 of 53 programs change, 41 stay as they were. unseen code: 1.00× on Val-2.</desc>
 <defs></defs>
 <rect width="1100" height="420" fill="#f8f7f3"/>
 <g transform="translate(40 34) scale(4.6)" fill="#059669"><path d="M0 0H4.6L0 6.4Z"/><path d="M6.2 0H8.4V10H0V8.6Z"/></g>
-<path d="M0 0H5.2L6.6 1.4V5.2L5.2 6.6H2.3V10H0ZM2.3 1.9V4.7H4.3V1.9Z" transform="translate(90.6 34) scale(4.6)" fill="#059669" fill-rule="evenodd"/>
-<path d="M0 10V1.4L1.4 0H5.2L6.6 1.4V10H4.3V7H2.3V10ZM2.3 1.9V5.1H4.3V1.9Z" transform="translate(125.1 34) scale(4.6)" fill="#059669" fill-rule="evenodd"/>
-<path d="M0 0H5.2L6.6 1.4V4.9L5.6 5.9L6.6 6.9V10H4.3V7.2L3.7 6.6H2.3V10H0ZM2.3 1.9V4.7H4.3V1.9Z" transform="translate(159.6 34) scale(4.6)" fill="#059669" fill-rule="evenodd"/>
-<path d="M0 0H6V2H2.3V3.9H5.3V5.9H2.3V8H6V10H0Z" transform="translate(194.1 34) scale(4.6)" fill="#059669" fill-rule="evenodd"/>
-<path d="M87.6 70.8L224.7 55.62" fill="none" stroke="#f8f7f3" stroke-width="2.07"/>
+<path d="M0 0H6V2H2.3V3.9H5.3V5.9H2.3V8H6V10H0Z" transform="translate(90.6 34) scale(4.6)" fill="#059669" fill-rule="evenodd"/>
+<path d="M0 0H2.3L3.4 7.1L4.5 0H6.8L4.7 10H2.1Z" transform="translate(123.49 34) scale(4.6)" fill="#059669" fill-rule="evenodd"/>
+<path d="M0 0H2.5V10H0Z" transform="translate(160.06 34) scale(4.6)" fill="#059669" fill-rule="evenodd"/>
+<path d="M1.4 0H6.4V2H2.3V3.9H5.0L6.4 5.3V8.6L5.0 10H0V8H4.1V5.9H1.4L0 4.5V1.4Z" transform="translate(176.85 34) scale(4.6)" fill="#059669" fill-rule="evenodd"/>
+<path d="M1.4 0H6.2V2H2.3V8H6.2V10H1.4L0 8.6V1.4Z" transform="translate(211.58 34) scale(4.6)" fill="#059669" fill-rule="evenodd"/>
+<path d="M0 0H6V2H2.3V3.9H5.3V5.9H2.3V8H6V10H0Z" transform="translate(245.39 34) scale(4.6)" fill="#059669" fill-rule="evenodd"/>
+<path d="M0 0H5.2L6.6 1.4V4.9L5.6 5.9L6.6 6.9V10H4.3V7.2L3.7 6.6H2.3V10H0ZM2.3 1.9V4.7H4.3V1.9Z" transform="translate(278.28 34) scale(4.6)" fill="#059669" fill-rule="evenodd"/>
+<path d="M0 10V1.4L1.4 0H5.2L6.6 1.4V10H4.3V7H2.3V10ZM2.3 1.9V5.1H4.3V1.9Z" transform="translate(313.93 34) scale(4.6)" fill="#059669" fill-rule="evenodd"/>
+<path d="M0 0H6.4V2H4.35V10H2.05V2H0Z" transform="translate(349.58 34) scale(4.6)" fill="#059669" fill-rule="evenodd"/>
+<path d="M0 0H6V2H2.3V3.9H5.3V5.9H2.3V8H6V10H0Z" transform="translate(384.31 34) scale(4.6)" fill="#059669" fill-rule="evenodd"/>
+<path d="M87.6 69.88L414.91 54.7" fill="none" stroke="#f8f7f3" stroke-width="2.07"/>
 <text x="1060" y="46" font-size="11" fill="#848990" textLength="158.4" text-anchor="end">x86-64 linux / LLVM 23.1</text>
 <text x="1060" y="62" font-size="11" fill="#848990" textLength="66" text-anchor="end">2026-12-23</text>
-<text x="40" y="110" font-size="14.5" fill="#141619" textLength="8.7">a</text>
-<rect x="57.4" y="95.06" width="125.62" height="20.59" fill="#059669" rx="1.5"/>
-<text x="65.4" y="110" font-size="14.5" fill="#f8f7f3" textLength="109.62" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">PROOF-CARRYING</text>
-<text x="191.72" y="110" font-size="14.5" fill="#141619" textLength="348">optimizing compiler for unmodified Rust.</text>
+<text x="40" y="110" font-size="14.5" fill="#141619" textLength="243.6">an LLVM optimizer powered by</text>
+<rect x="292.3" y="95.06" width="164.77" height="20.59" fill="#059669" rx="1.5"/>
+<text x="300.3" y="110" font-size="14.5" fill="#f8f7f3" textLength="148.77" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">FORMAL VERIFICATION</text>
+<text x="465.77" y="110" font-size="14.5" fill="#141619" textLength="174">for unmodified Rust.</text>
 <rect x="40" y="122.62" width="117.79" height="20.59" fill="#059669" rx="1.5"/>
 <text x="48" y="137.55" font-size="14.5" fill="#f8f7f3" textLength="101.79" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">BITWUZLA + Z3</text>
 <text x="166.49" y="137.55" font-size="14.5" fill="#5a5f66" textLength="8.7">+</text>

@@ -10,7 +10,7 @@ from .canvas import Canvas
 from .theme import MONO, THEMES
 
 HERE = Path(__file__).resolve().parent
-FILES = [("pare_hero", "Pare: from a scalar loop to a proved kernel"), ("pare_speedups", "Time of Pare against the plain compiler"),
+FILES = [("pare_hero", "Eviscerate: from a scalar loop to a proved kernel"), ("pare_speedups", "Time of Eviscerate against the plain compiler"),
          ("pare_proof_wire", "A loop, wired to its instructions and its proof"), ("pare_soundness", "What is proved, and how the proofs were attacked"),
          ("pare_layout_ci", "Times over random link orders")]
 
@@ -45,7 +45,7 @@ def art(m, theme):
 def mark(m):
     c = Canvas(200, 52, "dark", m["meta"]["product"], "The name with a cut through it", "mark")
     c.t = {**c.t, "accent": "var(--accent)", "ground": "var(--ground)"}
-    right = hero_arch.wordmark(c, 0, 3, 46)
+    right = hero_arch.wordmark(c, 0, 3, 46, m["meta"]["product"])
     body = "".join(c.body)
     return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {right:.0f} 52" height="52" role="img" aria-label="{escape(m["meta"]["product"])}">{body}</svg>'
 
@@ -162,7 +162,7 @@ def page(m):
 <body>
 <header>
 <div class="top"><h1>{mark(m)}</h1><div class="tabs" id="theme"><button type="button" data-t="dark">dark</button><button type="button" data-t="light">light</button></div></div>
-<p class="claims">a {stamp(h["claim"])} optimizing compiler for unmodified {e(M.languages(m))}.<br>{stamp(M.solver_names(m))} <span class="dim">+</span> {stamp(f"{model['lines'] // 1000}K-line {model['name']}")} <span class="dim">-&gt;</span> {stamp(M.correct(m))}.</p>
+<p class="claims">an LLVM optimizer powered by {stamp(h["claim"])} for unmodified {e(M.languages(m))}.<br>{stamp(M.solver_names(m))} <span class="dim">+</span> {stamp(f"{model['lines'] // 1000}K-line {model['name']}")} <span class="dim">-&gt;</span> {stamp(M.correct(m))}.</p>
 <p class="dim"><span class="accent">{e(meta["status"])}.</span> {e(M.status(m))}</p>
 <div class="art"><div class="on-dark">{art(m, "dark")}</div><div class="on-light">{art(m, "light")}</div></div>
 </header>
