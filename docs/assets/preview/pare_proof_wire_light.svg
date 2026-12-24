@@ -1,0 +1,178 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 480" width="1100" height="480" role="img" aria-labelledby="wire-title wire-desc" font-family="ui-monospace, 'IBM Plex Mono', 'JetBrains Mono', SFMono-Regular, Menlo, Consolas, monospace">
+<title id="wire-title">Proved before emitted: hex 0.4.3, decode_to_slice</title>
+<desc id="wire-desc">The source of hex 0.4.3, decode_to_slice, wired to the instructions that replace it. 32 hex digits are 16 bytes: proved. Bitwuzla unsat. Z3 unsat. queries 50 in 2 s. x86-model 62 / 62 agree. guard pages 0 / 150,000+. 15 instructions per byte before, 27 for 16 bytes now.</desc>
+<defs></defs>
+<rect width="1100" height="480" fill="#f9f7f4"/>
+<text x="40" y="50" font-size="18" fill="#161314" textLength="126.36" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">PROVED BEFORE</text>
+<text x="40" y="71" font-size="18" fill="#161314" textLength="68.04" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">EMITTED</text>
+<rect x="40" y="89.58" width="106.12" height="19.88" fill="#c81d32" rx="1.5"/>
+<text x="47.7" y="104" font-size="14" fill="#f9f7f4" textLength="90.72" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">4.90× FASTER</text>
+<text x="40" y="125" font-size="12" fill="#5e575a" textLength="136.8">on the program hex.</text>
+<text x="40" y="155.6" font-size="12" fill="#5e575a" textLength="172.8">15 instructions per byte</text>
+<text x="40" y="174.2" font-size="12" fill="#5e575a" textLength="165.6">before, 27 for 16 bytes</text>
+<text x="40" y="192.8" font-size="12" fill="#5e575a" textLength="28.8">now.</text>
+<text x="40" y="223.4" font-size="12" fill="#5e575a" textLength="180">the old loop stays behind</text>
+<text x="40" y="242" font-size="12" fill="#5e575a" textLength="165.6">the kernel. it does the</text>
+<text x="40" y="260.6" font-size="12" fill="#5e575a" textLength="172.8">rest, the errors and the</text>
+<text x="40" y="279.2" font-size="12" fill="#5e575a" textLength="43.2">exits.</text>
+<text x="262" y="46" font-size="12" fill="#161314" textLength="58.32" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">HEX 0.4.3</text>
+<rect x="262" y="53" width="58.32" height="2" fill="#c81d32"/>
+<text x="334.32" y="46" font-size="10.5" fill="#898184" textLength="94.5">decode_to_slice</text>
+<text x="262" y="76" font-size="11.5" fill="#5e575a" textLength="62.1">match c {</text>
+<text x="289.6" y="93" font-size="11.5" fill="#161314" textLength="227.7">b'A'..=b'F' =&gt; Ok(c - b'A' + 10),</text>
+<text x="289.6" y="110" font-size="11.5" fill="#5e575a" textLength="227.7">b'a'..=b'f' =&gt; Ok(c - b'a' + 10),</text>
+<text x="289.6" y="127" font-size="11.5" fill="#5e575a" textLength="193.2">b'0'..=b'9' =&gt; Ok(c - b'0'),</text>
+<text x="289.6" y="144" font-size="11.5" fill="#161314" textLength="303.6">_ =&gt; Err(FromHexError::InvalidHexCharacter {</text>
+<text x="317.2" y="161" font-size="11.5" fill="#5e575a" textLength="89.7">c: c as char,</text>
+<text x="317.2" y="178" font-size="11.5" fill="#5e575a" textLength="75.9">index: idx,</text>
+<text x="289.6" y="195" font-size="11.5" fill="#5e575a" textLength="20.7">}),</text>
+<text x="262" y="212" font-size="11.5" fill="#5e575a" textLength="6.9">}</text>
+<text x="262" y="246" font-size="11.5" fill="#161314" textLength="310.5">for (i, byte) in out.iter_mut().enumerate() {</text>
+<text x="289.6" y="263" font-size="11.5" fill="#161314" textLength="255.3">*byte = val(data[2 * i], 2 * i)? &lt;&lt; 4</text>
+<text x="331" y="280" font-size="11.5" fill="#5e575a" textLength="241.5">| val(data[2 * i + 1], 2 * i + 1)?;</text>
+<text x="262" y="297" font-size="11.5" fill="#5e575a" textLength="6.9">}</text>
+<text x="690" y="46" font-size="12" fill="#161314" textLength="100.8" font-weight="600">ymm9, 256 bits</text>
+<text x="1058" y="46" font-size="10.5" fill="#5e575a" textLength="220.5" text-anchor="end">32 hex digits in, one per byte lane</text>
+<text x="695.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">6</text>
+<text x="706.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">5</text>
+<text x="718.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">7</text>
+<text x="729.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">6</text>
+<text x="741.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">6</text>
+<text x="752.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">9</text>
+<text x="764.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">7</text>
+<text x="775.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">3</text>
+<text x="787.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">6</text>
+<text x="798.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">3</text>
+<text x="810.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">6</text>
+<text x="821.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">5</text>
+<text x="833.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">7</text>
+<text x="844.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">2</text>
+<text x="856.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">6</text>
+<text x="867.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">1</text>
+<text x="879.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">7</text>
+<text x="890.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">4</text>
+<text x="902.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">6</text>
+<text x="913.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">5</text>
+<text x="925.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">2</text>
+<text x="936.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">0</text>
+<text x="948.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">6</text>
+<text x="959.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">c</text>
+<text x="971.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">6</text>
+<text x="982.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">f</text>
+<text x="994.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">6</text>
+<text x="1005.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">f</text>
+<text x="1017.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">7</text>
+<text x="1028.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">0</text>
+<text x="1040.06" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">7</text>
+<text x="1051.56" y="68" font-size="10" fill="#161314" textLength="6" text-anchor="middle">3</text>
+<path d="M0 0.5h7M8 0.5h7M16 0.5h7M24 0.5h7M32 0.5h7M40 0.5h7M48 0.5h7M56 0.5h7M64 0.5h7M72 0.5h7M80 0.5h7M88 0.5h7M96 0.5h7M104 0.5h7M112 0.5h7M120 0.5h7M128 0.5h7M136 0.5h7M144 0.5h7M152 0.5h7M160 0.5h7M168 0.5h7M176 0.5h7M184 0.5h7M192 0.5h7M200 0.5h7M208 0.5h7M216 0.5h7M224 0.5h7M232 0.5h7M240 0.5h7M248 0.5h7M3 4.5h1M11 4.5h1M19 4.5h1M27 4.5h1M35 4.5h1M43 4.5h1M51 4.5h1M59 4.5h1M67 4.5h1M75 4.5h1M83 4.5h1M91 4.5h1M99 4.5h1M107 4.5h1M115 4.5h1M123 4.5h1M131 4.5h1M139 4.5h1M147 4.5h1M155 4.5h1M163 4.5h1M171 4.5h1M179 4.5h1M187 4.5h1M195 4.5h1M203 4.5h1M211 4.5h1M219 4.5h1M227 4.5h1M235 4.5h1M243 4.5h1M251 4.5h1M184 8.5h7M200 8.5h7M216 8.5h7M184 9.5h7M200 9.5h7M216 9.5h7M3 10.5h1M11 10.5h1M19 10.5h1M27 10.5h1M35 10.5h1M43 10.5h1M51 10.5h1M59 10.5h1M67 10.5h1M75 10.5h1M83 10.5h1M91 10.5h1M99 10.5h1M107 10.5h1M115 10.5h1M123 10.5h1M131 10.5h1M139 10.5h1M147 10.5h1M155 10.5h1M163 10.5h1M171 10.5h1M179 10.5h1M184 10.5h7M195 10.5h1M200 10.5h7M211 10.5h1M216 10.5h7M227 10.5h1M235 10.5h1M243 10.5h1M251 10.5h1M184 11.5h7M200 11.5h7M216 11.5h7M184 12.5h3M188 12.5h3M200 12.5h3M204 12.5h3M216 12.5h3M220 12.5h3M0 14.5h7M8 14.5h7M16 14.5h7M24 14.5h7M32 14.5h7M40 14.5h7M48 14.5h7M56 14.5h7M64 14.5h7M72 14.5h7M80 14.5h7M88 14.5h7M96 14.5h7M104 14.5h7M112 14.5h7M120 14.5h7M128 14.5h7M136 14.5h7M144 14.5h7M152 14.5h7M160 14.5h7M168 14.5h7M176 14.5h7M184 14.5h7M192 14.5h7M200 14.5h7M208 14.5h7M216 14.5h7M224 14.5h7M232 14.5h7M240 14.5h7M248 14.5h7M0 15.5h7M8 15.5h7M16 15.5h7M24 15.5h7M32 15.5h7M40 15.5h7M48 15.5h7M56 15.5h7M64 15.5h7M72 15.5h7M80 15.5h7M88 15.5h7M96 15.5h7M104 15.5h7M112 15.5h7M120 15.5h7M128 15.5h7M136 15.5h7M144 15.5h7M152 15.5h7M160 15.5h7M168 15.5h7M176 15.5h7M184 15.5h7M192 15.5h7M200 15.5h7M208 15.5h7M216 15.5h7M224 15.5h7M232 15.5h7M240 15.5h7M248 15.5h7M0 16.5h7M8 16.5h7M16 16.5h7M24 16.5h7M32 16.5h7M40 16.5h7M48 16.5h7M56 16.5h7M64 16.5h7M72 16.5h7M80 16.5h7M88 16.5h7M96 16.5h7M104 16.5h7M112 16.5h7M120 16.5h7M128 16.5h7M136 16.5h7M144 16.5h7M152 16.5h7M160 16.5h7M168 16.5h7M176 16.5h7M184 16.5h7M192 16.5h7M200 16.5h7M208 16.5h7M216 16.5h7M224 16.5h7M232 16.5h7M240 16.5h7M248 16.5h7M0 17.5h7M8 17.5h7M16 17.5h7M24 17.5h7M32 17.5h7M40 17.5h7M48 17.5h7M56 17.5h7M64 17.5h7M72 17.5h7M80 17.5h7M88 17.5h7M96 17.5h7M104 17.5h7M112 17.5h7M120 17.5h7M128 17.5h7M136 17.5h7M144 17.5h7M152 17.5h7M160 17.5h7M168 17.5h7M176 17.5h7M184 17.5h7M192 17.5h7M200 17.5h7M208 17.5h7M216 17.5h7M224 17.5h7M232 17.5h7M240 17.5h7M248 17.5h7M0 18.5h1M2 18.5h3M6 18.5h1M8 18.5h1M10 18.5h3M14 18.5h1M16 18.5h1M18 18.5h3M22 18.5h1M24 18.5h1M26 18.5h3M30 18.5h1M32 18.5h1M34 18.5h3M38 18.5h1M40 18.5h1M42 18.5h3M46 18.5h1M48 18.5h1M50 18.5h3M54 18.5h1M56 18.5h1M58 18.5h3M62 18.5h1M64 18.5h1M66 18.5h3M70 18.5h1M72 18.5h1M74 18.5h3M78 18.5h1M80 18.5h1M82 18.5h3M86 18.5h1M88 18.5h1M90 18.5h3M94 18.5h1M96 18.5h1M98 18.5h3M102 18.5h1M104 18.5h1M106 18.5h3M110 18.5h1M112 18.5h1M114 18.5h3M118 18.5h1M120 18.5h1M122 18.5h3M126 18.5h1M128 18.5h1M130 18.5h3M134 18.5h1M136 18.5h1M138 18.5h3M142 18.5h1M144 18.5h1M146 18.5h3M150 18.5h1M152 18.5h1M154 18.5h3M158 18.5h1M160 18.5h1M162 18.5h3M166 18.5h1M168 18.5h1M170 18.5h3M174 18.5h1M176 18.5h1M178 18.5h3M182 18.5h1M184 18.5h1M186 18.5h3M190 18.5h1M192 18.5h1M194 18.5h3M198 18.5h1M200 18.5h1M202 18.5h3M206 18.5h1M208 18.5h1M210 18.5h3M214 18.5h1M216 18.5h1M218 18.5h3M222 18.5h1M224 18.5h1M226 18.5h3M230 18.5h1M232 18.5h1M234 18.5h3M238 18.5h1M240 18.5h1M242 18.5h3M246 18.5h1M248 18.5h1M250 18.5h3M254 18.5h1M0 20.5h7M8 20.5h7M16 20.5h7M24 20.5h7M32 20.5h7M40 20.5h7M48 20.5h7M56 20.5h7M64 20.5h7M72 20.5h7M80 20.5h7M88 20.5h7M96 20.5h7M104 20.5h7M112 20.5h7M120 20.5h7M128 20.5h7M136 20.5h7M144 20.5h7M152 20.5h7M160 20.5h7M168 20.5h7M176 20.5h7M192 20.5h7M208 20.5h7M224 20.5h7M232 20.5h7M240 20.5h7M248 20.5h7M0 21.5h7M8 21.5h7M16 21.5h7M24 21.5h7M32 21.5h7M40 21.5h7M48 21.5h7M56 21.5h7M64 21.5h7M72 21.5h7M80 21.5h7M88 21.5h7M96 21.5h7M104 21.5h7M112 21.5h7M120 21.5h7M128 21.5h7M136 21.5h7M144 21.5h7M152 21.5h7M160 21.5h7M168 21.5h7M176 21.5h7M192 21.5h7M208 21.5h7M224 21.5h7M232 21.5h7M240 21.5h7M248 21.5h7M0 22.5h7M8 22.5h7M16 22.5h7M24 22.5h7M32 22.5h7M40 22.5h7M48 22.5h7M56 22.5h7M64 22.5h7M72 22.5h7M80 22.5h7M88 22.5h7M96 22.5h7M104 22.5h7M112 22.5h7M120 22.5h7M128 22.5h7M136 22.5h7M144 22.5h7M152 22.5h7M160 22.5h7M168 22.5h7M176 22.5h7M187 22.5h1M192 22.5h7M203 22.5h1M208 22.5h7M219 22.5h1M224 22.5h7M232 22.5h7M240 22.5h7M248 22.5h7M0 23.5h7M8 23.5h7M16 23.5h7M24 23.5h7M32 23.5h7M40 23.5h7M48 23.5h7M56 23.5h7M64 23.5h7M72 23.5h7M80 23.5h7M88 23.5h7M96 23.5h7M104 23.5h7M112 23.5h7M120 23.5h7M128 23.5h7M136 23.5h7M144 23.5h7M152 23.5h7M160 23.5h7M168 23.5h7M176 23.5h7M192 23.5h7M208 23.5h7M224 23.5h7M232 23.5h7M240 23.5h7M248 23.5h7M0 24.5h3M4 24.5h3M8 24.5h3M12 24.5h3M16 24.5h3M20 24.5h3M24 24.5h3M28 24.5h3M32 24.5h3M36 24.5h3M40 24.5h3M44 24.5h3M48 24.5h3M52 24.5h3M56 24.5h3M60 24.5h3M64 24.5h3M68 24.5h3M72 24.5h3M76 24.5h3M80 24.5h3M84 24.5h3M88 24.5h3M92 24.5h3M96 24.5h3M100 24.5h3M104 24.5h3M108 24.5h3M112 24.5h3M116 24.5h3M120 24.5h3M124 24.5h3M128 24.5h3M132 24.5h3M136 24.5h3M140 24.5h3M144 24.5h3M148 24.5h3M152 24.5h3M156 24.5h3M160 24.5h3M164 24.5h3M168 24.5h3M172 24.5h3M176 24.5h3M180 24.5h3M192 24.5h3M196 24.5h3M208 24.5h3M212 24.5h3M224 24.5h3M228 24.5h3M232 24.5h3M236 24.5h3M240 24.5h3M244 24.5h3M248 24.5h3M252 24.5h3M40 26.5h7M40 27.5h7M3 28.5h1M11 28.5h1M19 28.5h1M27 28.5h1M35 28.5h1M40 28.5h7M51 28.5h1M59 28.5h1M67 28.5h1M75 28.5h1M83 28.5h1M91 28.5h1M99 28.5h1M107 28.5h1M115 28.5h1M123 28.5h1M131 28.5h1M139 28.5h1M147 28.5h1M155 28.5h1M163 28.5h1M171 28.5h1M179 28.5h1M187 28.5h1M195 28.5h1M203 28.5h1M211 28.5h1M219 28.5h1M227 28.5h1M235 28.5h1M243 28.5h1M251 28.5h1M40 29.5h7M40 30.5h1M42 30.5h3M46 30.5h1M0 32.5h7M8 32.5h7M16 32.5h7M24 32.5h7M32 32.5h7M48 32.5h7M64 32.5h7M80 32.5h7M88 32.5h7M96 32.5h7M112 32.5h7M128 32.5h7M136 32.5h7M144 32.5h7M152 32.5h7M176 32.5h7M192 32.5h7M200 32.5h7M208 32.5h7M216 32.5h7M224 32.5h7M240 32.5h7M0 33.5h7M8 33.5h7M16 33.5h7M24 33.5h7M32 33.5h7M48 33.5h7M64 33.5h7M80 33.5h7M88 33.5h7M96 33.5h7M112 33.5h7M128 33.5h7M136 33.5h7M144 33.5h7M152 33.5h7M176 33.5h7M192 33.5h7M200 33.5h7M208 33.5h7M216 33.5h7M224 33.5h7M240 33.5h7M0 34.5h7M8 34.5h7M16 34.5h7M24 34.5h7M32 34.5h7M43 34.5h1M48 34.5h7M59 34.5h1M64 34.5h7M75 34.5h1M80 34.5h7M88 34.5h7M96 34.5h7M107 34.5h1M112 34.5h7M123 34.5h1M128 34.5h7M136 34.5h7M144 34.5h7M152 34.5h7M163 34.5h1M171 34.5h1M176 34.5h7M187 34.5h1M192 34.5h7M200 34.5h7M208 34.5h7M216 34.5h7M224 34.5h7M235 34.5h1M240 34.5h7M251 34.5h1M0 35.5h7M8 35.5h7M16 35.5h7M24 35.5h7M32 35.5h7M48 35.5h7M64 35.5h7M80 35.5h7M88 35.5h7M96 35.5h7M112 35.5h7M128 35.5h7M136 35.5h7M144 35.5h7M152 35.5h7M176 35.5h7M192 35.5h7M200 35.5h7M208 35.5h7M216 35.5h7M224 35.5h7M240 35.5h7M0 36.5h3M4 36.5h3M8 36.5h3M12 36.5h3M16 36.5h3M20 36.5h3M24 36.5h3M28 36.5h3M32 36.5h3M36 36.5h3M48 36.5h3M52 36.5h3M64 36.5h3M68 36.5h3M80 36.5h3M84 36.5h3M88 36.5h3M92 36.5h3M96 36.5h3M100 36.5h3M112 36.5h3M116 36.5h3M128 36.5h3M132 36.5h3M136 36.5h3M140 36.5h3M144 36.5h3M148 36.5h3M152 36.5h3M156 36.5h3M176 36.5h3M180 36.5h3M192 36.5h3M196 36.5h3M200 36.5h3M204 36.5h3M208 36.5h3M212 36.5h3M216 36.5h3M220 36.5h3M224 36.5h3M228 36.5h3M240 36.5h3M244 36.5h3M0 38.5h7M16 38.5h7M24 38.5h7M32 38.5h7M48 38.5h7M56 38.5h7M64 38.5h7M72 38.5h7M80 38.5h7M96 38.5h7M104 38.5h7M112 38.5h7M128 38.5h7M144 38.5h7M160 38.5h7M176 38.5h7M184 38.5h7M192 38.5h7M200 38.5h7M208 38.5h7M216 38.5h7M224 38.5h7M240 38.5h7M248 38.5h7M0 39.5h7M16 39.5h7M24 39.5h7M32 39.5h7M48 39.5h7M56 39.5h7M64 39.5h7M72 39.5h7M80 39.5h7M96 39.5h7M104 39.5h7M112 39.5h7M128 39.5h7M144 39.5h7M160 39.5h7M176 39.5h7M184 39.5h7M192 39.5h7M200 39.5h7M208 39.5h7M216 39.5h7M224 39.5h7M240 39.5h7M248 39.5h7M0 40.5h7M11 40.5h1M16 40.5h7M24 40.5h7M32 40.5h7M43 40.5h1M48 40.5h7M56 40.5h7M64 40.5h7M72 40.5h7M80 40.5h7M91 40.5h1M96 40.5h7M104 40.5h7M112 40.5h7M123 40.5h1M128 40.5h7M139 40.5h1M144 40.5h7M155 40.5h1M160 40.5h7M171 40.5h1M176 40.5h7M184 40.5h7M192 40.5h7M200 40.5h7M208 40.5h7M216 40.5h7M224 40.5h7M235 40.5h1M240 40.5h7M248 40.5h7M0 41.5h7M16 41.5h7M24 41.5h7M32 41.5h7M48 41.5h7M56 41.5h7M64 41.5h7M72 41.5h7M80 41.5h7M96 41.5h7M104 41.5h7M112 41.5h7M128 41.5h7M144 41.5h7M160 41.5h7M176 41.5h7M184 41.5h7M192 41.5h7M200 41.5h7M208 41.5h7M216 41.5h7M224 41.5h7M240 41.5h7M248 41.5h7M0 42.5h1M2 42.5h3M6 42.5h1M16 42.5h1M18 42.5h3M22 42.5h1M24 42.5h1M26 42.5h3M30 42.5h1M32 42.5h1M34 42.5h3M38 42.5h1M48 42.5h1M50 42.5h3M54 42.5h1M56 42.5h1M58 42.5h3M62 42.5h1M64 42.5h1M66 42.5h3M70 42.5h1M72 42.5h1M74 42.5h3M78 42.5h1M80 42.5h1M82 42.5h3M86 42.5h1M96 42.5h1M98 42.5h3M102 42.5h1M104 42.5h1M106 42.5h3M110 42.5h1M112 42.5h1M114 42.5h3M118 42.5h1M128 42.5h1M130 42.5h3M134 42.5h1M144 42.5h1M146 42.5h3M150 42.5h1M160 42.5h1M162 42.5h3M166 42.5h1M176 42.5h1M178 42.5h3M182 42.5h1M184 42.5h1M186 42.5h3M190 42.5h1M192 42.5h1M194 42.5h3M198 42.5h1M200 42.5h1M202 42.5h3M206 42.5h1M208 42.5h1M210 42.5h3M214 42.5h1M216 42.5h1M218 42.5h3M222 42.5h1M224 42.5h1M226 42.5h3M230 42.5h1M240 42.5h1M242 42.5h3M246 42.5h1M248 42.5h1M250 42.5h3M254 42.5h1M8 44.5h7M16 44.5h7M40 44.5h7M48 44.5h7M56 44.5h7M72 44.5h7M88 44.5h7M96 44.5h7M120 44.5h7M128 44.5h7M152 44.5h7M184 44.5h7M224 44.5h7M240 44.5h7M248 44.5h7M8 45.5h7M16 45.5h7M40 45.5h7M48 45.5h7M56 45.5h7M72 45.5h7M88 45.5h7M96 45.5h7M120 45.5h7M128 45.5h7M152 45.5h7M184 45.5h7M224 45.5h7M240 45.5h7M248 45.5h7M3 46.5h1M8 46.5h7M16 46.5h7M27 46.5h1M35 46.5h1M40 46.5h7M48 46.5h7M56 46.5h7M67 46.5h1M72 46.5h7M83 46.5h1M88 46.5h7M96 46.5h7M107 46.5h1M115 46.5h1M120 46.5h7M128 46.5h7M139 46.5h1M147 46.5h1M152 46.5h7M163 46.5h1M171 46.5h1M179 46.5h1M184 46.5h7M195 46.5h1M203 46.5h1M211 46.5h1M219 46.5h1M224 46.5h7M235 46.5h1M240 46.5h7M248 46.5h7M8 47.5h7M16 47.5h7M40 47.5h7M48 47.5h7M56 47.5h7M72 47.5h7M88 47.5h7M96 47.5h7M120 47.5h7M128 47.5h7M152 47.5h7M184 47.5h7M224 47.5h7M240 47.5h7M248 47.5h7M8 48.5h3M12 48.5h3M16 48.5h3M20 48.5h3M40 48.5h3M44 48.5h3M48 48.5h3M52 48.5h3M56 48.5h3M60 48.5h3M72 48.5h3M76 48.5h3M88 48.5h3M92 48.5h3M96 48.5h3M100 48.5h3M120 48.5h3M124 48.5h3M128 48.5h3M132 48.5h3M152 48.5h3M156 48.5h3M184 48.5h3M188 48.5h3M224 48.5h3M228 48.5h3M240 48.5h3M244 48.5h3M248 48.5h3M252 48.5h3M1 51.5h1M3 51.5h1M5 51.5h1M9 51.5h1M11 51.5h1M13 51.5h1M17 51.5h1M19 51.5h1M21 51.5h1M25 51.5h1M27 51.5h1M29 51.5h1M33 51.5h1M35 51.5h1M37 51.5h1M41 51.5h1M43 51.5h1M45 51.5h1M49 51.5h1M51 51.5h1M53 51.5h1M57 51.5h1M59 51.5h1M61 51.5h1M65 51.5h1M67 51.5h1M69 51.5h1M73 51.5h1M75 51.5h1M77 51.5h1M81 51.5h1M83 51.5h1M85 51.5h1M89 51.5h1M91 51.5h1M93 51.5h1M97 51.5h1M99 51.5h1M101 51.5h1M105 51.5h1M107 51.5h1M109 51.5h1M113 51.5h1M115 51.5h1M117 51.5h1M121 51.5h1M123 51.5h1M125 51.5h1M129 51.5h1M131 51.5h1M133 51.5h1M137 51.5h1M139 51.5h1M141 51.5h1M145 51.5h1M147 51.5h1M149 51.5h1M153 51.5h1M155 51.5h1M157 51.5h1M161 51.5h1M163 51.5h1M165 51.5h1M169 51.5h1M171 51.5h1M173 51.5h1M177 51.5h1M179 51.5h1M181 51.5h1M185 51.5h1M187 51.5h1M189 51.5h1M193 51.5h1M195 51.5h1M197 51.5h1M201 51.5h1M203 51.5h1M205 51.5h1M209 51.5h1M211 51.5h1M213 51.5h1M217 51.5h1M219 51.5h1M221 51.5h1M225 51.5h1M227 51.5h1M229 51.5h1M233 51.5h1M235 51.5h1M237 51.5h1M241 51.5h1M243 51.5h1M245 51.5h1M249 51.5h1M251 51.5h1M253 51.5h1" transform="translate(690 74) scale(1.4375)" stroke="#161314" fill="none"/>
+<path d="M692 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<text x="700.81" y="165.75" font-size="11" fill="#c81d32" textLength="6.6" text-anchor="middle" font-weight="600">e</text>
+<path d="M715 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<text x="723.81" y="165.75" font-size="11" fill="#c81d32" textLength="6.6" text-anchor="middle" font-weight="600">v</text>
+<path d="M738 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<text x="746.81" y="165.75" font-size="11" fill="#c81d32" textLength="6.6" text-anchor="middle" font-weight="600">i</text>
+<path d="M761 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<text x="769.81" y="165.75" font-size="11" fill="#c81d32" textLength="6.6" text-anchor="middle" font-weight="600">s</text>
+<path d="M784 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<text x="792.81" y="165.75" font-size="11" fill="#c81d32" textLength="6.6" text-anchor="middle" font-weight="600">c</text>
+<path d="M807 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<text x="815.81" y="165.75" font-size="11" fill="#c81d32" textLength="6.6" text-anchor="middle" font-weight="600">e</text>
+<path d="M830 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<text x="838.81" y="165.75" font-size="11" fill="#c81d32" textLength="6.6" text-anchor="middle" font-weight="600">r</text>
+<path d="M853 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<text x="861.81" y="165.75" font-size="11" fill="#c81d32" textLength="6.6" text-anchor="middle" font-weight="600">a</text>
+<path d="M876 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<text x="884.81" y="165.75" font-size="11" fill="#c81d32" textLength="6.6" text-anchor="middle" font-weight="600">t</text>
+<path d="M899 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<text x="907.81" y="165.75" font-size="11" fill="#c81d32" textLength="6.6" text-anchor="middle" font-weight="600">e</text>
+<path d="M922 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<path d="M945 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<text x="953.81" y="165.75" font-size="11" fill="#c81d32" textLength="6.6" text-anchor="middle" font-weight="600">l</text>
+<path d="M968 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<text x="976.81" y="165.75" font-size="11" fill="#c81d32" textLength="6.6" text-anchor="middle" font-weight="600">o</text>
+<path d="M991 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<text x="999.81" y="165.75" font-size="11" fill="#c81d32" textLength="6.6" text-anchor="middle" font-weight="600">o</text>
+<path d="M1014 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<text x="1022.81" y="165.75" font-size="11" fill="#c81d32" textLength="6.6" text-anchor="middle" font-weight="600">p</text>
+<path d="M1037 153.75h18" fill="none" stroke="#bdb5aa" stroke-width="1"/>
+<text x="1045.81" y="165.75" font-size="11" fill="#c81d32" textLength="6.6" text-anchor="middle" font-weight="600">s</text>
+<text x="1058" y="180.75" font-size="10.5" fill="#5e575a" textLength="176.4" text-anchor="end">16 bytes out, two lanes each</text>
+<text x="690" y="208" font-size="10.5" fill="#898184" textLength="252">the kernel turn, from the linked program</text>
+<rect x="690" y="217" width="370" height="16" fill="#d977061c"/>
+<text x="697" y="229" font-size="11" fill="#d97706" textLength="6.6" font-weight="600">-</text>
+<text x="711" y="229" font-size="11" fill="#5e575a" textLength="191.4">movzx edi, byte ptr [r12+rcx]</text>
+<text x="1055" y="229" font-size="10" fill="#5e575a" textLength="96" text-anchor="end" font-style="italic">table, one digit</text>
+<rect x="690" y="234" width="370" height="16" fill="#d977061c"/>
+<text x="697" y="246" font-size="11" fill="#d97706" textLength="6.6" font-weight="600">-</text>
+<text x="711" y="246" font-size="11" fill="#5e575a" textLength="85.8">cmp dil, 0xff</text>
+<text x="1055" y="246" font-size="10" fill="#5e575a" textLength="72" text-anchor="end" font-style="italic">digit or not</text>
+<rect x="690" y="251" width="370" height="16" fill="#c81d321c"/>
+<text x="697" y="263" font-size="11" fill="#c81d32" textLength="6.6" font-weight="600">+</text>
+<text x="711" y="263" font-size="11" fill="#161314" textLength="165">vpshufb ymm10, ymm1, ymm9</text>
+<text x="1055" y="263" font-size="10" fill="#5e575a" textLength="102" text-anchor="end" font-style="italic">class by low half</text>
+<rect x="690" y="268" width="370" height="16" fill="#c81d321c"/>
+<text x="697" y="280" font-size="11" fill="#c81d32" textLength="6.6" font-weight="600">+</text>
+<text x="711" y="280" font-size="11" fill="#161314" textLength="165">vpshufb ymm11, ymm2, ymm8</text>
+<text x="1055" y="280" font-size="10" fill="#5e575a" textLength="108" text-anchor="end" font-style="italic">class by high half</text>
+<rect x="690" y="285" width="370" height="16" fill="#c81d321c"/>
+<text x="697" y="297" font-size="11" fill="#c81d32" textLength="6.6" font-weight="600">+</text>
+<text x="711" y="297" font-size="11" fill="#161314" textLength="132">vpmovmskb r9d, ymm10</text>
+<text x="1055" y="297" font-size="10" fill="#5e575a" textLength="114" text-anchor="end" font-style="italic">any bad digit: stop</text>
+<rect x="690" y="302" width="370" height="16" fill="#c81d321c"/>
+<text x="697" y="314" font-size="11" fill="#c81d32" textLength="6.6" font-weight="600">+</text>
+<text x="711" y="314" font-size="11" fill="#161314" textLength="158.4">vpshufb ymm8, ymm5, ymm8</text>
+<text x="1055" y="314" font-size="10" fill="#5e575a" textLength="84" text-anchor="end" font-style="italic">letters: add 9</text>
+<rect x="690" y="319" width="370" height="16" fill="#c81d321c"/>
+<text x="697" y="331" font-size="11" fill="#c81d32" textLength="6.6" font-weight="600">+</text>
+<text x="711" y="331" font-size="11" fill="#161314" textLength="178.2">vpmaddubsw ymm8, ymm8, ymm6</text>
+<text x="1055" y="331" font-size="10" fill="#5e575a" textLength="90" text-anchor="end" font-style="italic">high * 16 + low</text>
+<text x="262" y="366" font-size="10.5" fill="#898184" textLength="170.1">what the solvers were asked</text>
+<rect x="262" y="377" width="5" height="5" fill="#0284c7"/>
+<text x="276" y="384" font-size="10.5" fill="#161314" textLength="321.3">32: mask bit i is set exactly if byte i is no digit</text>
+<rect x="262" y="396.23" width="5" height="5" fill="#0284c7"/>
+<text x="276" y="403.23" font-size="10.5" fill="#161314" textLength="308.7">16: two good digits give the byte high &lt;&lt; 4 | low</text>
+<rect x="262" y="415.45" width="5" height="5" fill="#0284c7"/>
+<text x="276" y="422.45" font-size="10.5" fill="#161314" textLength="308.7">2: in place, no byte is read after it was written</text>
+<rect x="690" y="377.12" width="162.3" height="17.75" fill="#c81d32" rx="1.5"/>
+<text x="696.9" y="390" font-size="12.5" fill="#f9f7f4" textLength="148.5" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">PROVED · BITWUZLA + Z3</text>
+<text x="862.3" y="390" font-size="10.5" fill="#161314" textLength="163.8">32 hex digits are 16 bytes</text>
+<text x="690" y="414" font-size="9.5" fill="#898184" textLength="45.6">BITWUZLA</text>
+<text x="690" y="428" font-size="11" fill="#0284c7" textLength="33" font-weight="600">unsat</text>
+<text x="814" y="414" font-size="9.5" fill="#898184" textLength="11.4">Z3</text>
+<text x="814" y="428" font-size="11" fill="#0284c7" textLength="33" font-weight="600">unsat</text>
+<text x="938" y="414" font-size="9.5" fill="#898184" textLength="39.9">QUERIES</text>
+<text x="938" y="428" font-size="11" fill="#0284c7" textLength="59.4" font-weight="600">50 in 2 s</text>
+<text x="690" y="448" font-size="9.5" fill="#898184" textLength="51.3">X86-MODEL</text>
+<text x="690" y="462" font-size="11" fill="#0284c7" textLength="85.8" font-weight="600">62 / 62 agree</text>
+<text x="814" y="448" font-size="9.5" fill="#898184" textLength="62.7">GUARD PAGES</text>
+<text x="814" y="462" font-size="11" fill="#0284c7" textLength="79.2" font-weight="600">0 / 150,000+</text>
+<path d="M526.3 89H612C656 89 639 259 685 259" fill="none" stroke="#f9f7f4" stroke-width="5.5"/>
+<path d="M526.3 89H612C656 89 639 259 685 259" fill="none" stroke="#c81d32" stroke-width="1.5"/>
+<circle cx="526.3" cy="89" r="3.8" fill="#f9f7f4"/>
+<circle cx="526.3" cy="89" r="2.4" fill="#c81d32"/>
+<circle cx="685" cy="259" r="3.8" fill="#f9f7f4"/>
+<circle cx="685" cy="259" r="2.4" fill="#c81d32"/>
+<path d="M602.2 140H612C656 140 639 293 685 293" fill="none" stroke="#f9f7f4" stroke-width="5.5"/>
+<path d="M602.2 140H612C656 140 639 293 685 293" fill="none" stroke="#0284c7" stroke-width="1.5"/>
+<circle cx="602.2" cy="140" r="3.8" fill="#f9f7f4"/>
+<circle cx="602.2" cy="140" r="2.4" fill="#0284c7"/>
+<circle cx="685" cy="293" r="3.8" fill="#f9f7f4"/>
+<circle cx="685" cy="293" r="2.4" fill="#0284c7"/>
+<path d="M553.9 259H612C656 259 639 327 685 327" fill="none" stroke="#f9f7f4" stroke-width="5.5"/>
+<path d="M553.9 259H612C656 259 639 327 685 327" fill="none" stroke="#c81d32" stroke-width="1.5"/>
+<circle cx="553.9" cy="259" r="3.8" fill="#f9f7f4"/>
+<circle cx="553.9" cy="259" r="2.4" fill="#c81d32"/>
+<circle cx="685" cy="327" r="3.8" fill="#f9f7f4"/>
+<circle cx="685" cy="327" r="2.4" fill="#c81d32"/>
+<path d="M581.5 242H612C656 242 649.06 111.375 695.06 111.375" fill="none" stroke="#f9f7f4" stroke-width="5.5"/>
+<path d="M581.5 242H612C656 242 649.06 111.375 695.06 111.375" fill="none" stroke="#0284c7" stroke-width="1.5"/>
+<circle cx="581.5" cy="242" r="3.8" fill="#f9f7f4"/>
+<circle cx="581.5" cy="242" r="2.4" fill="#0284c7"/>
+<circle cx="695.06" cy="111.38" r="10" fill="none" stroke="#f9f7f4" stroke-width="5"/>
+<path d="M701.56 111.38L709.56 111.38M688.56 111.38L680.56 111.38M695.06 117.88L695.06 125.88M695.06 104.88L695.06 96.88" fill="none" stroke="#f9f7f4" stroke-width="5"/>
+<circle cx="695.06" cy="111.38" r="10" fill="none" stroke="#0284c7" stroke-width="1.5"/>
+<path d="M701.56 111.38L709.56 111.38M688.56 111.38L680.56 111.38M695.06 117.88L695.06 125.88M695.06 104.88L695.06 96.88" fill="none" stroke="#0284c7" stroke-width="1.5"/>
+<circle cx="695.06" cy="111.38" r="3.4" fill="#f9f7f4"/>
+<circle cx="695.06" cy="111.38" r="2.4" fill="#0284c7"/>
+</svg>

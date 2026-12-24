@@ -1,0 +1,198 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 540" width="1100" height="540" role="img" aria-labelledby="speed-title speed-desc" font-family="ui-monospace, 'IBM Plex Mono', 'JetBrains Mono', SFMono-Regular, Menlo, Consolas, monospace">
+<title id="speed-title">Shaved down: time of Eviscerate against rustc -O</title>
+<desc id="speed-desc">proved x86 kernels, chosen by a profile of the same run. hex 4.90× faster. adler2 2.35× faster. serde_json_write 1.19× one build. num_bigint 1.17× faster. json_rust 1.07× faster. http 1.06× faster. toml 1.05× one build. pulldown_cmark 1.03× faster. ruzstd 1.01× one build. roxmltree 1.00× the same. fst_build 1.00× the same. url_parse 0.99× the same.</desc>
+<defs><pattern id="speed-hatch" patternUnits="userSpaceOnUse" width="6" height="6"><rect width="6" height="6" fill="#121011"/><path d="M-1 1L1 -1M0 6L6 0M5 7L7 5" stroke="#2c2628" stroke-width="1" fill="none"/></pattern><pattern id="speed-ink-accent" patternUnits="userSpaceOnUse" width="144" height="12"><path d="M0 0.5h23M24 0.5h55M80 0.5h3M84 0.5h3M88 0.5h8M0 1.5h6M7 1.5h3M11 1.5h3M15 1.5h1M17 1.5h1M19 1.5h1M21 1.5h1M23 1.5h1M25 1.5h1M27 1.5h1M29 1.5h1M31 1.5h15M47 1.5h3M51 1.5h7M59 1.5h3M63 1.5h7M71 1.5h3M75 1.5h1M77 1.5h1M79 1.5h1M81 1.5h1M83 1.5h1M85 1.5h1M87 1.5h1M89 1.5h1M91 1.5h5M0 2.5h13M14 2.5h3M18 2.5h3M22 2.5h3M26 2.5h3M30 2.5h35M66 2.5h3M70 2.5h11M82 2.5h3M86 2.5h10M1 3.5h1M3 3.5h1M5 3.5h1M7 3.5h1M9 3.5h1M11 3.5h1M13 3.5h1M15 3.5h1M17 3.5h3M21 3.5h1M23 3.5h1M25 3.5h1M27 3.5h1M29 3.5h1M31 3.5h1M33 3.5h3M37 3.5h3M41 3.5h3M45 3.5h3M49 3.5h1M51 3.5h1M53 3.5h1M55 3.5h1M57 3.5h1M59 3.5h1M61 3.5h1M63 3.5h1M65 3.5h1M67 3.5h1M69 3.5h1M71 3.5h1M73 3.5h3M77 3.5h1M79 3.5h1M81 3.5h1M83 3.5h1M85 3.5h1M87 3.5h1M89 3.5h1M91 3.5h1M93 3.5h1M95 3.5h1M0 4.5h3M4 4.5h1M6 4.5h1M8 4.5h1M10 4.5h1M12 4.5h47M60 4.5h1M62 4.5h1M64 4.5h1M66 4.5h1M68 4.5h28M1 5.5h1M3 5.5h1M5 5.5h1M7 5.5h1M9 5.5h1M11 5.5h3M15 5.5h3M19 5.5h7M27 5.5h1M29 5.5h1M31 5.5h1M33 5.5h1M35 5.5h1M37 5.5h1M39 5.5h1M41 5.5h1M43 5.5h1M45 5.5h1M47 5.5h1M49 5.5h1M51 5.5h1M53 5.5h1M55 5.5h1M57 5.5h1M59 5.5h1M61 5.5h1M63 5.5h1M65 5.5h1M67 5.5h1M69 5.5h1M71 5.5h1M73 5.5h1M75 5.5h7M83 5.5h3M87 5.5h1M89 5.5h1M91 5.5h1M93 5.5h1M95 5.5h1M0 6.5h1M2 6.5h1M4 6.5h1M6 6.5h3M10 6.5h19M30 6.5h3M34 6.5h3M38 6.5h1M40 6.5h1M42 6.5h1M44 6.5h1M46 6.5h1M48 6.5h1M50 6.5h15M66 6.5h3M70 6.5h11M82 6.5h3M86 6.5h10M1 7.5h1M3 7.5h1M5 7.5h1M7 7.5h1M9 7.5h1M11 7.5h1M13 7.5h1M15 7.5h1M17 7.5h1M19 7.5h1M21 7.5h1M23 7.5h1M25 7.5h1M27 7.5h1M29 7.5h1M31 7.5h1M33 7.5h1M35 7.5h1M37 7.5h1M39 7.5h1M43 7.5h1M45 7.5h1M47 7.5h1M49 7.5h1M51 7.5h1M53 7.5h1M55 7.5h1M57 7.5h3M61 7.5h3M65 7.5h1M67 7.5h1M69 7.5h1M71 7.5h1M73 7.5h1M75 7.5h1M77 7.5h1M79 7.5h1M81 7.5h1M83 7.5h1M85 7.5h1M87 7.5h1M89 7.5h1M91 7.5h1M93 7.5h1M95 7.5h1" transform="scale(1.5)" stroke="#ef233c" fill="none"/></pattern><pattern id="speed-ink-pale" patternUnits="userSpaceOnUse" width="144" height="12"><path d="M0 0.5h1M2 0.5h1M4 0.5h1M6 0.5h1M8 0.5h1M10 0.5h1M12 0.5h1M14 0.5h1M16 0.5h1M18 0.5h1M20 0.5h1M22 0.5h1M24 0.5h1M26 0.5h1M28 0.5h1M30 0.5h1M32 0.5h1M34 0.5h1M36 0.5h1M38 0.5h1M40 0.5h1M42 0.5h1M44 0.5h1M46 0.5h1M48 0.5h1M50 0.5h1M52 0.5h1M54 0.5h1M56 0.5h1M58 0.5h1M60 0.5h1M62 0.5h1M64 0.5h1M66 0.5h1M68 0.5h1M70 0.5h1M72 0.5h1M74 0.5h1M76 0.5h1M78 0.5h1M80 0.5h1M82 0.5h1M84 0.5h1M86 0.5h1M88 0.5h1M90 0.5h1M92 0.5h1M94 0.5h1M1 1.5h1M3 1.5h1M5 1.5h1M9 1.5h1M13 1.5h1M17 1.5h1M25 1.5h1M29 1.5h1M33 1.5h1M35 1.5h1M37 1.5h1M39 1.5h1M41 1.5h1M45 1.5h1M49 1.5h1M53 1.5h1M57 1.5h1M61 1.5h1M65 1.5h1M69 1.5h1M73 1.5h1M77 1.5h1M81 1.5h1M89 1.5h1M93 1.5h1M95 1.5h1M0 2.5h1M2 2.5h1M4 2.5h1M6 2.5h1M8 2.5h1M10 2.5h1M12 2.5h1M14 2.5h1M16 2.5h1M18 2.5h1M20 2.5h1M22 2.5h1M24 2.5h1M26 2.5h1M28 2.5h1M30 2.5h1M32 2.5h1M34 2.5h1M36 2.5h1M38 2.5h1M40 2.5h1M42 2.5h1M44 2.5h1M46 2.5h1M48 2.5h1M50 2.5h1M52 2.5h1M54 2.5h1M56 2.5h1M58 2.5h1M60 2.5h1M62 2.5h1M64 2.5h1M66 2.5h1M68 2.5h1M70 2.5h1M72 2.5h1M74 2.5h1M76 2.5h1M78 2.5h1M80 2.5h1M82 2.5h1M84 2.5h1M86 2.5h1M88 2.5h1M90 2.5h1M92 2.5h1M94 2.5h1M19 3.5h1M35 3.5h1M43 3.5h1M75 3.5h1M91 3.5h1M0 4.5h1M2 4.5h1M4 4.5h1M6 4.5h1M8 4.5h1M10 4.5h1M12 4.5h1M14 4.5h1M16 4.5h1M18 4.5h1M20 4.5h1M22 4.5h1M24 4.5h1M26 4.5h1M28 4.5h1M30 4.5h1M32 4.5h1M34 4.5h1M36 4.5h1M38 4.5h1M40 4.5h1M42 4.5h1M44 4.5h1M46 4.5h1M48 4.5h1M50 4.5h1M52 4.5h1M54 4.5h1M56 4.5h1M58 4.5h1M60 4.5h1M62 4.5h1M64 4.5h1M66 4.5h1M68 4.5h1M70 4.5h1M72 4.5h1M74 4.5h1M76 4.5h1M78 4.5h1M80 4.5h1M82 4.5h1M84 4.5h1M86 4.5h1M88 4.5h1M90 4.5h1M92 4.5h1M94 4.5h1M13 5.5h1M17 5.5h1M21 5.5h1M25 5.5h1M53 5.5h1M77 5.5h1M81 5.5h1M85 5.5h1M93 5.5h1M2 6.5h1M6 6.5h1M10 6.5h1M12 6.5h1M14 6.5h1M16 6.5h1M18 6.5h1M20 6.5h1M22 6.5h1M24 6.5h1M26 6.5h1M28 6.5h1M30 6.5h1M34 6.5h1M36 6.5h1M38 6.5h1M42 6.5h1M46 6.5h1M50 6.5h1M52 6.5h1M54 6.5h1M56 6.5h1M58 6.5h1M60 6.5h1M62 6.5h1M64 6.5h1M66 6.5h1M68 6.5h1M70 6.5h1M72 6.5h1M74 6.5h1M76 6.5h1M78 6.5h1M80 6.5h1M82 6.5h1M84 6.5h1M86 6.5h1M88 6.5h1M90 6.5h1M92 6.5h1M94 6.5h1" transform="scale(1.5)" stroke="#ef233c" fill="none"/></pattern><pattern id="speed-ink-dim" patternUnits="userSpaceOnUse" width="144" height="12"><path d="M0 0.5h7M8 0.5h3M12 0.5h3M16 0.5h3M20 0.5h1M22 0.5h1M24 0.5h1M26 0.5h1M28 0.5h1M30 0.5h1M32 0.5h3M36 0.5h3M40 0.5h3M44 0.5h1M46 0.5h1M48 0.5h1M50 0.5h1M52 0.5h11M64 0.5h11M76 0.5h1M78 0.5h1M80 0.5h1M82 0.5h1M84 0.5h1M86 0.5h1M88 0.5h1M90 0.5h1M92 0.5h4M0 1.5h2M3 1.5h1M5 1.5h1M7 1.5h1M9 1.5h1M11 1.5h1M13 1.5h1M15 1.5h1M17 1.5h1M21 1.5h1M25 1.5h1M27 1.5h1M29 1.5h1M31 1.5h1M33 1.5h1M35 1.5h1M37 1.5h1M39 1.5h1M41 1.5h1M43 1.5h1M45 1.5h1M47 1.5h1M49 1.5h1M51 1.5h1M53 1.5h1M55 1.5h1M57 1.5h1M59 1.5h1M61 1.5h1M63 1.5h1M65 1.5h1M67 1.5h1M69 1.5h1M71 1.5h1M73 1.5h1M75 1.5h1M77 1.5h1M79 1.5h1M81 1.5h1M85 1.5h1M89 1.5h1M91 1.5h1M93 1.5h1M95 1.5h1M0 2.5h1M2 2.5h3M6 2.5h1M8 2.5h1M10 2.5h1M12 2.5h1M14 2.5h1M16 2.5h1M18 2.5h1M20 2.5h1M22 2.5h1M24 2.5h1M26 2.5h1M28 2.5h1M30 2.5h1M32 2.5h1M34 2.5h7M42 2.5h3M46 2.5h3M50 2.5h3M54 2.5h1M56 2.5h1M58 2.5h1M60 2.5h1M62 2.5h1M64 2.5h1M66 2.5h1M68 2.5h1M70 2.5h1M72 2.5h1M74 2.5h3M78 2.5h1M80 2.5h1M82 2.5h1M84 2.5h1M86 2.5h1M88 2.5h1M90 2.5h3M94 2.5h2M1 3.5h1M3 3.5h1M7 3.5h1M11 3.5h1M15 3.5h1M17 3.5h1M19 3.5h1M21 3.5h1M23 3.5h1M27 3.5h1M29 3.5h1M31 3.5h1M33 3.5h1M35 3.5h1M37 3.5h1M39 3.5h1M41 3.5h1M43 3.5h1M45 3.5h1M47 3.5h1M49 3.5h1M51 3.5h1M53 3.5h1M55 3.5h1M57 3.5h1M59 3.5h1M71 3.5h1M73 3.5h1M75 3.5h1M77 3.5h1M79 3.5h1M81 3.5h1M83 3.5h1M85 3.5h1M87 3.5h1M89 3.5h1M91 3.5h1M93 3.5h1M95 3.5h1M0 4.5h1M2 4.5h1M4 4.5h1M6 4.5h1M8 4.5h1M10 4.5h1M12 4.5h7M20 4.5h3M24 4.5h1M26 4.5h1M28 4.5h3M32 4.5h1M34 4.5h1M36 4.5h1M38 4.5h1M40 4.5h1M42 4.5h1M44 4.5h1M46 4.5h1M48 4.5h1M50 4.5h1M52 4.5h1M54 4.5h1M56 4.5h1M58 4.5h1M60 4.5h1M62 4.5h1M64 4.5h1M66 4.5h1M68 4.5h1M70 4.5h1M72 4.5h1M74 4.5h1M76 4.5h3M80 4.5h3M84 4.5h3M88 4.5h1M90 4.5h1M92 4.5h1M94 4.5h1M1 5.5h1M9 5.5h1M11 5.5h1M13 5.5h1M15 5.5h1M17 5.5h1M19 5.5h1M21 5.5h1M23 5.5h1M25 5.5h1M27 5.5h1M29 5.5h1M31 5.5h1M33 5.5h1M37 5.5h1M39 5.5h1M41 5.5h1M45 5.5h1M49 5.5h1M51 5.5h1M53 5.5h1M55 5.5h1M57 5.5h1M61 5.5h1M65 5.5h1M69 5.5h1M71 5.5h1M73 5.5h1M75 5.5h1M77 5.5h1M79 5.5h1M81 5.5h1M83 5.5h1M85 5.5h1M87 5.5h1M89 5.5h1M91 5.5h1M93 5.5h1M95 5.5h1M0 6.5h1M2 6.5h1M4 6.5h1M6 6.5h1M8 6.5h1M10 6.5h1M12 6.5h1M14 6.5h1M16 6.5h1M18 6.5h3M22 6.5h3M26 6.5h1M28 6.5h1M30 6.5h1M32 6.5h1M34 6.5h1M36 6.5h1M38 6.5h1M40 6.5h1M42 6.5h1M46 6.5h1M48 6.5h1M50 6.5h1M52 6.5h1M54 6.5h1M56 6.5h1M58 6.5h1M60 6.5h1M62 6.5h1M64 6.5h1M66 6.5h1M68 6.5h1M70 6.5h1M72 6.5h1M74 6.5h1M76 6.5h1M78 6.5h1M80 6.5h1M82 6.5h1M84 6.5h1M86 6.5h1M88 6.5h1M90 6.5h1M92 6.5h1M94 6.5h1M1 7.5h1M3 7.5h1M5 7.5h1M7 7.5h1M11 7.5h1M15 7.5h1M17 7.5h1M19 7.5h1M21 7.5h1M23 7.5h1M31 7.5h1M35 7.5h1M55 7.5h1M57 7.5h1M59 7.5h1M61 7.5h1M63 7.5h1M67 7.5h1M69 7.5h1M71 7.5h1M73 7.5h1M75 7.5h1M87 7.5h1M91 7.5h1M95 7.5h1" transform="scale(1.5)" stroke="#928c8e" fill="none"/></pattern></defs>
+<rect width="1100" height="540" fill="#0a090a"/>
+<text x="40" y="50" font-size="18" fill="#f5f2ec" textLength="106.92" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">SHAVED DOWN</text>
+<rect x="40" y="64.55" width="56.9" height="21.3" fill="#ef233c" rx="1.5"/>
+<text x="48.2" y="80" font-size="15" fill="#090809" textLength="40.5" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">4.90×</text>
+<text x="105.9" y="80" font-size="12" fill="#928c8e" textLength="43.2">faster</text>
+<text x="40" y="100" font-size="12" fill="#928c8e" textLength="194.4">than rustc -O on unmodified</text>
+<text x="40" y="118.6" font-size="12" fill="#928c8e" textLength="194.4">hex. hex decode and encode.</text>
+<text x="40" y="151.2" font-size="12" fill="#928c8e" textLength="201.6">the empty part of a track is</text>
+<text x="40" y="169.8" font-size="12" fill="#928c8e" textLength="201.6">the time that is gone. 12 of</text>
+<text x="40" y="188.4" font-size="12" fill="#928c8e" textLength="180">53 programs change, 41 do</text>
+<text x="40" y="207" font-size="12" fill="#928c8e" textLength="28.8">not.</text>
+<rect x="40" y="232.15" width="40.7" height="21.3" fill="#38bdf8" rx="1.5"/>
+<text x="48.2" y="247.6" font-size="15" fill="#090809" textLength="24.3" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">77×</text>
+<text x="89.7" y="247.6" font-size="12" fill="#928c8e" textLength="100.8">in a test loop</text>
+<text x="40" y="267.6" font-size="12" fill="#928c8e" textLength="201.6">CRC-32, one table, 64 KB. of</text>
+<text x="40" y="286.2" font-size="12" fill="#928c8e" textLength="144">the 53 programs only</text>
+<text x="40" y="304.8" font-size="12" fill="#928c8e" textLength="201.6">fst_build runs a CRC, mostly</text>
+<text x="40" y="323.4" font-size="12" fill="#928c8e" textLength="158.4">on less than 64 bytes.</text>
+<path d="M40 368L62 368" fill="none" stroke="#f5f2ec" stroke-width="1.5"/>
+<text x="70" y="372" font-size="10.5" fill="#676164" textLength="144.9">95% interval, 41 paired</text>
+<text x="70" y="388.27" font-size="10.5" fill="#676164" textLength="107.1">runs of one build</text>
+<path d="M40 404.55L62 404.55" fill="none" stroke="#38bdf8" stroke-width="1.5"/>
+<text x="70" y="408.55" font-size="10.5" fill="#676164" textLength="144.9">95% interval, 24 random</text>
+<text x="70" y="424.82" font-size="10.5" fill="#676164" textLength="163.8">link orders, busy machine.</text>
+<text x="70" y="441.1" font-size="10.5" fill="#676164" textLength="144.9">past 1.00: the gain was</text>
+<text x="70" y="457.38" font-size="10.5" fill="#676164" textLength="138.6">seen in one build only</text>
+<text x="288" y="46" font-size="12" fill="#f5f2ec" textLength="51.84" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">PROGRAMS</text>
+<rect x="288" y="53" width="51.84" height="2" fill="#ef233c"/>
+<text x="353.84" y="46" font-size="10.5" fill="#676164" textLength="485.1">proved x86 kernels, chosen by a profile of the same run, Intel Core i9-14900K</text>
+<text x="924" y="46" font-size="12" fill="#ef233c" textLength="72" text-anchor="end">Eviscerate</text>
+<text x="994" y="46" font-size="12" fill="#928c8e" textLength="57.6" text-anchor="end">rustc -O</text>
+<text x="288" y="84" font-size="12" fill="#e6e2dc" textLength="21.6">hex</text>
+<rect x="428" y="74" width="250" height="12" fill="url(#speed-hatch)"/>
+<g transform="translate(428 74)"><rect width="50.98" height="12" fill="url(#speed-ink-accent)"/></g>
+<rect x="476.48" y="74" width="2.5" height="12" fill="#ef233c"/>
+<path d="M477.35 78H481.07M477.35 74.5V81.5M481.07 74.5V81.5" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M477.35 78H481.07M477.35 74.5V81.5M481.07 74.5V81.5" fill="none" stroke="#f5f2ec" stroke-width="1.5"/>
+<path d="M478.02 83.5H482.00M478.02 81V86M482.00 81V86" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M478.02 83.5H482.00M478.02 81V86M482.00 81V86" fill="none" stroke="#38bdf8" stroke-width="1.5"/>
+<text x="744" y="84" font-size="12" fill="#ef233c" textLength="86.4" font-weight="600">4.90× faster</text>
+<text x="924" y="84" font-size="12" fill="#f5f2ec" textLength="57.6" text-anchor="end">0.050 ms</text>
+<text x="994" y="84" font-size="12" fill="#928c8e" textLength="57.6" text-anchor="end">0.242 ms</text>
+<text x="1060" y="84" font-size="9.5" fill="#676164" textLength="51.3" text-anchor="end">AVX2+GFNI</text>
+<text x="288" y="110" font-size="12" fill="#e6e2dc" textLength="43.2">adler2</text>
+<rect x="428" y="100" width="250" height="12" fill="url(#speed-hatch)"/>
+<g transform="translate(428 100)"><rect width="106.18" height="12" fill="url(#speed-ink-accent)"/></g>
+<rect x="531.67" y="100" width="2.5" height="12" fill="#ef233c"/>
+<path d="M533.12 104H535.15M533.12 100.5V107.5M535.15 100.5V107.5" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M533.12 104H535.15M533.12 100.5V107.5M535.15 100.5V107.5" fill="none" stroke="#f5f2ec" stroke-width="1.5"/>
+<path d="M484.85 109.5H491.45M484.85 107V112M491.45 107V112" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M484.85 109.5H491.45M484.85 107V112M491.45 107V112" fill="none" stroke="#38bdf8" stroke-width="1.5"/>
+<text x="744" y="110" font-size="12" fill="#ef233c" textLength="86.4" font-weight="600">2.35× faster</text>
+<text x="924" y="110" font-size="12" fill="#f5f2ec" textLength="57.6" text-anchor="end">0.074 ms</text>
+<text x="994" y="110" font-size="12" fill="#928c8e" textLength="57.6" text-anchor="end">0.169 ms</text>
+<text x="1060" y="110" font-size="9.5" fill="#676164" textLength="22.8" text-anchor="end">AVX2</text>
+<text x="288" y="136" font-size="12" fill="#e6e2dc" textLength="115.2">serde_json_write</text>
+<rect x="428" y="126" width="250" height="12" fill="url(#speed-hatch)"/>
+<g transform="translate(428 126)"><rect width="209.33" height="12" fill="url(#speed-ink-pale)"/></g>
+<rect x="634.83" y="126" width="2.5" height="12" fill="#ef233c"/>
+<path d="M634.90 130H641.77M634.90 126.5V133.5M641.77 126.5V133.5" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M634.90 130H641.77M634.90 126.5V133.5M641.77 126.5V133.5" fill="none" stroke="#f5f2ec" stroke-width="1.5"/>
+<path d="M678.42 135.5H723.25M678.42 133V138M723.25 133V138" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M678.42 135.5H723.25M678.42 133V138M723.25 133V138" fill="none" stroke="#38bdf8" stroke-width="1.5"/>
+<text x="744" y="136" font-size="12" fill="#e6e2dc" textLength="108">1.19× one build</text>
+<text x="924" y="136" font-size="12" fill="#f5f2ec" textLength="57.6" text-anchor="end">0.522 ms</text>
+<text x="994" y="136" font-size="12" fill="#928c8e" textLength="57.6" text-anchor="end">0.622 ms</text>
+<text x="1060" y="136" font-size="9.5" fill="#676164" textLength="22.8" text-anchor="end">AVX2</text>
+<text x="288" y="162" font-size="12" fill="#e6e2dc" textLength="72">num_bigint</text>
+<rect x="428" y="152" width="250" height="12" fill="url(#speed-hatch)"/>
+<g transform="translate(428 152)"><rect width="214.32" height="12" fill="url(#speed-ink-accent)"/></g>
+<rect x="639.83" y="152" width="2.5" height="12" fill="#ef233c"/>
+<path d="M641.55 156H643.08M641.55 152.5V159.5M643.08 152.5V159.5" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M641.55 156H643.08M641.55 152.5V159.5M643.08 152.5V159.5" fill="none" stroke="#f5f2ec" stroke-width="1.5"/>
+<path d="M620.38 161.5H634.88M620.38 159V164M634.88 159V164" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M620.38 161.5H634.88M620.38 159V164M634.88 159V164" fill="none" stroke="#38bdf8" stroke-width="1.5"/>
+<text x="744" y="162" font-size="12" fill="#ef233c" textLength="86.4" font-weight="600">1.17× faster</text>
+<text x="924" y="162" font-size="12" fill="#f5f2ec" textLength="57.6" text-anchor="end">2.800 ms</text>
+<text x="994" y="162" font-size="12" fill="#928c8e" textLength="57.6" text-anchor="end">3.260 ms</text>
+<text x="1060" y="162" font-size="9.5" fill="#676164" textLength="45.6" text-anchor="end">ADX+BMI2</text>
+<text x="288" y="188" font-size="12" fill="#e6e2dc" textLength="64.8">json_rust</text>
+<rect x="428" y="178" width="250" height="12" fill="url(#speed-hatch)"/>
+<g transform="translate(428 178)"><rect width="232.80" height="12" fill="url(#speed-ink-accent)"/></g>
+<rect x="658.3" y="178" width="2.5" height="12" fill="#ef233c"/>
+<path d="M657.90 182H662.95M657.90 178.5V185.5M662.95 178.5V185.5" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M657.90 182H662.95M657.90 178.5V185.5M662.95 178.5V185.5" fill="none" stroke="#f5f2ec" stroke-width="1.5"/>
+<path d="M648.27 187.5H658.10M648.27 185V190M658.10 185V190" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M648.27 187.5H658.10M648.27 185V190M658.10 185V190" fill="none" stroke="#38bdf8" stroke-width="1.5"/>
+<text x="744" y="188" font-size="12" fill="#ef233c" textLength="86.4" font-weight="600">1.07× faster</text>
+<text x="924" y="188" font-size="12" fill="#f5f2ec" textLength="57.6" text-anchor="end">0.132 ms</text>
+<text x="994" y="188" font-size="12" fill="#928c8e" textLength="57.6" text-anchor="end">0.140 ms</text>
+<text x="1060" y="188" font-size="9.5" fill="#676164" textLength="22.8" text-anchor="end">AVX2</text>
+<text x="288" y="214" font-size="12" fill="#e6e2dc" textLength="28.8">http</text>
+<rect x="428" y="204" width="250" height="12" fill="url(#speed-hatch)"/>
+<g transform="translate(428 204)"><rect width="235.92" height="12" fill="url(#speed-ink-accent)"/></g>
+<rect x="661.42" y="204" width="2.5" height="12" fill="#ef233c"/>
+<path d="M659.52 208H666.65M659.52 204.5V211.5M666.65 204.5V211.5" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M659.52 208H666.65M659.52 204.5V211.5M666.65 204.5V211.5" fill="none" stroke="#f5f2ec" stroke-width="1.5"/>
+<path d="M646.88 213.5H660.92M646.88 211V216M660.92 211V216" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M646.88 213.5H660.92M646.88 211V216M660.92 211V216" fill="none" stroke="#38bdf8" stroke-width="1.5"/>
+<text x="744" y="214" font-size="12" fill="#ef233c" textLength="86.4" font-weight="600">1.06× faster</text>
+<text x="924" y="214" font-size="12" fill="#f5f2ec" textLength="57.6" text-anchor="end">0.283 ms</text>
+<text x="994" y="214" font-size="12" fill="#928c8e" textLength="57.6" text-anchor="end">0.301 ms</text>
+<text x="1060" y="214" font-size="9.5" fill="#676164" textLength="22.8" text-anchor="end">AVX2</text>
+<text x="288" y="240" font-size="12" fill="#e6e2dc" textLength="28.8">toml</text>
+<rect x="428" y="230" width="250" height="12" fill="url(#speed-hatch)"/>
+<g transform="translate(428 230)"><rect width="237.17" height="12" fill="url(#speed-ink-pale)"/></g>
+<rect x="662.67" y="230" width="2.5" height="12" fill="#ef233c"/>
+<path d="M659.98 234H669.25M659.98 230.5V237.5M669.25 230.5V237.5" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M659.98 234H669.25M659.98 230.5V237.5M669.25 230.5V237.5" fill="none" stroke="#f5f2ec" stroke-width="1.5"/>
+<path d="M664.80 239.5H686.35M664.80 237V242M686.35 237V242" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M664.80 239.5H686.35M664.80 237V242M686.35 237V242" fill="none" stroke="#38bdf8" stroke-width="1.5"/>
+<text x="744" y="240" font-size="12" fill="#e6e2dc" textLength="108">1.05× one build</text>
+<text x="924" y="240" font-size="12" fill="#f5f2ec" textLength="57.6" text-anchor="end">1.530 ms</text>
+<text x="994" y="240" font-size="12" fill="#928c8e" textLength="57.6" text-anchor="end">1.631 ms</text>
+<text x="1060" y="240" font-size="9.5" fill="#676164" textLength="22.8" text-anchor="end">AVX2</text>
+<text x="288" y="266" font-size="12" fill="#e6e2dc" textLength="100.8">pulldown_cmark</text>
+<rect x="428" y="256" width="250" height="12" fill="url(#speed-hatch)"/>
+<g transform="translate(428 256)"><rect width="241.93" height="12" fill="url(#speed-ink-accent)"/></g>
+<rect x="667.42" y="256" width="2.5" height="12" fill="#ef233c"/>
+<path d="M667.35 260H673.62M667.35 256.5V263.5M673.62 256.5V263.5" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M667.35 260H673.62M667.35 256.5V263.5M673.62 256.5V263.5" fill="none" stroke="#f5f2ec" stroke-width="1.5"/>
+<path d="M656.38 265.5H674.08M656.38 263V268M674.08 263V268" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M656.38 265.5H674.08M656.38 263V268M674.08 263V268" fill="none" stroke="#38bdf8" stroke-width="1.5"/>
+<text x="744" y="266" font-size="12" fill="#ef233c" textLength="86.4" font-weight="600">1.03× faster</text>
+<text x="924" y="266" font-size="12" fill="#f5f2ec" textLength="57.6" text-anchor="end">0.907 ms</text>
+<text x="994" y="266" font-size="12" fill="#928c8e" textLength="57.6" text-anchor="end">0.935 ms</text>
+<text x="1060" y="266" font-size="9.5" fill="#676164" textLength="22.8" text-anchor="end">AVX2</text>
+<text x="288" y="292" font-size="12" fill="#e6e2dc" textLength="64.8">url_parse</text>
+<rect x="428" y="282" width="250" height="12" fill="url(#speed-hatch)"/>
+<g transform="translate(428 282)"><rect width="253.57" height="12" fill="url(#speed-ink-dim)"/></g>
+<rect x="679.08" y="282" width="2.5" height="12" fill="#928c8e"/>
+<path d="M673.88 286H685.70M673.88 282.5V289.5M685.70 282.5V289.5" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M673.88 286H685.70M673.88 282.5V289.5M685.70 282.5V289.5" fill="none" stroke="#f5f2ec" stroke-width="1.5"/>
+<path d="M674.62 291.5H698.03M674.62 289V294M698.03 289V294" fill="none" stroke="#0a090a" stroke-width="4"/>
+<path d="M674.62 291.5H698.03M674.62 289V294M698.03 289V294" fill="none" stroke="#38bdf8" stroke-width="1.5"/>
+<text x="744" y="292" font-size="12" fill="#928c8e" textLength="100.8">0.99× the same</text>
+<text x="924" y="292" font-size="12" fill="#f5f2ec" textLength="57.6" text-anchor="end">0.513 ms</text>
+<text x="994" y="292" font-size="12" fill="#928c8e" textLength="57.6" text-anchor="end">0.504 ms</text>
+<text x="1060" y="292" font-size="9.5" fill="#676164" textLength="22.8" text-anchor="end">AVX2</text>
+<text x="288" y="315" font-size="10.5" fill="#676164" textLength="378">also changed: ruzstd 1.01×, roxmltree 1.00×, fst_build 1.00×</text>
+<text x="288" y="350" font-size="12" fill="#f5f2ec" textLength="64.8" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">TEST LOOPS</text>
+<rect x="288" y="357" width="64.8" height="2" fill="#ef233c"/>
+<text x="366.8" y="350" font-size="10.5" fill="#676164" textLength="258.3">microbenchmark, not a program, best of 40</text>
+<text x="1060" y="350" font-size="10.5" fill="#676164" textLength="31.5" text-anchor="end">speed</text>
+<text x="288" y="382" font-size="12" fill="#e6e2dc" textLength="86.4">CRC-32 64 KB</text>
+<rect x="428" y="372" width="250" height="12" fill="url(#speed-hatch)"/>
+<g transform="translate(428 372)"><rect width="3.26" height="12" fill="url(#speed-ink-accent)"/></g>
+<rect x="428.76" y="372" width="2.5" height="12" fill="#ef233c"/>
+<text x="744" y="382" font-size="12" fill="#ef233c" textLength="72" font-weight="600">77× faster</text>
+<text x="924" y="382" font-size="12" fill="#f5f2ec" textLength="50.4" text-anchor="end">1.27 us</text>
+<text x="994" y="382" font-size="12" fill="#928c8e" textLength="57.6" text-anchor="end">97.50 us</text>
+<text x="1060" y="382" font-size="9.5" fill="#676164" textLength="39.9" text-anchor="end">52 GB/s</text>
+<text x="288" y="405" font-size="12" fill="#e6e2dc" textLength="79.2">CRC-32 4 KB</text>
+<rect x="428" y="395" width="250" height="12" fill="url(#speed-hatch)"/>
+<g transform="translate(428 395)"><rect width="6.99" height="12" fill="url(#speed-ink-accent)"/></g>
+<rect x="432.49" y="395" width="2.5" height="12" fill="#ef233c"/>
+<text x="744" y="405" font-size="12" fill="#ef233c" textLength="72" font-weight="600">36× faster</text>
+<text x="924" y="405" font-size="12" fill="#f5f2ec" textLength="43.2" text-anchor="end">169 ns</text>
+<text x="994" y="405" font-size="12" fill="#928c8e" textLength="50.4" text-anchor="end">6.04 us</text>
+<text x="1060" y="405" font-size="9.5" fill="#676164" textLength="39.9" text-anchor="end">24 GB/s</text>
+<text x="288" y="428" font-size="12" fill="#e6e2dc" textLength="79.2">CRC-32 63 B</text>
+<rect x="428" y="418" width="250" height="12" fill="url(#speed-hatch)"/>
+<g transform="translate(428 418)"><rect width="249.72" height="12" fill="url(#speed-ink-dim)"/></g>
+<rect x="675.22" y="418" width="2.5" height="12" fill="#928c8e"/>
+<text x="744" y="428" font-size="12" fill="#928c8e" textLength="100.8">1.00× the same</text>
+<text x="924" y="428" font-size="12" fill="#f5f2ec" textLength="50.4" text-anchor="end">89.6 ns</text>
+<text x="994" y="428" font-size="12" fill="#928c8e" textLength="50.4" text-anchor="end">89.7 ns</text>
+<text x="1060" y="428" font-size="9.5" fill="#676164" textLength="45.6" text-anchor="end">0.7 GB/s</text>
+<path d="M678.5 66V300M678.5 367V436" fill="none" stroke="#3c3538" stroke-width="1" stroke-dasharray="1 3"/>
+<text x="684" y="436" font-size="10" fill="#676164" textLength="24">1.00</text>
+<path d="M288 454.5L1060 454.5" fill="none" stroke="#292426" stroke-width="1"/>
+<text x="288" y="476" font-size="13" fill="#f5f2ec" textLength="35.1" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">TRAIN</text>
+<text x="331.1" y="476" font-size="10.5" fill="#676164" textLength="12.6">25</text>
+<text x="288" y="495" font-size="12" fill="#ef233c" textLength="36" font-weight="600">1.12×</text>
+<text x="332" y="495" font-size="10.5" fill="#928c8e" textLength="44.1">profile</text>
+<text x="288" y="510" font-size="12" fill="#ef233c" textLength="36" font-weight="600">1.12×</text>
+<text x="332" y="510" font-size="10.5" fill="#928c8e" textLength="75.6">safe default</text>
+<text x="288" y="525" font-size="12" fill="#ef233c" textLength="36" font-weight="600">1.13×</text>
+<text x="332" y="525" font-size="10.5" fill="#928c8e" textLength="63">all proved</text>
+<text x="545.33" y="476" font-size="13" fill="#f5f2ec" textLength="35.1" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">VAL-1</text>
+<text x="588.43" y="476" font-size="10.5" fill="#676164" textLength="12.6">28</text>
+<text x="545.33" y="495" font-size="12" fill="#e6e2dc" textLength="36" font-weight="600">1.00×</text>
+<text x="589.33" y="495" font-size="10.5" fill="#928c8e" textLength="44.1">profile</text>
+<text x="545.33" y="510" font-size="12" fill="#e6e2dc" textLength="36" font-weight="600">1.00×</text>
+<text x="589.33" y="510" font-size="10.5" fill="#928c8e" textLength="75.6">safe default</text>
+<text x="545.33" y="525" font-size="12" fill="#f59e0b" textLength="36" font-weight="600">0.99×</text>
+<text x="589.33" y="525" font-size="10.5" fill="#928c8e" textLength="63">all proved</text>
+<text x="802.67" y="476" font-size="13" fill="#f5f2ec" textLength="35.1" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">VAL-2</text>
+<text x="845.77" y="476" font-size="10.5" fill="#38bdf8" textLength="50.4">31 blind</text>
+<text x="802.67" y="495" font-size="12" fill="#e6e2dc" textLength="36" font-weight="600">1.00×</text>
+<text x="846.67" y="495" font-size="10.5" fill="#928c8e" textLength="75.6">safe default</text>
+<text x="802.67" y="510" font-size="12" fill="#f59e0b" textLength="36" font-weight="600">0.99×</text>
+<text x="846.67" y="510" font-size="10.5" fill="#928c8e" textLength="63">all proved</text>
+</svg>
