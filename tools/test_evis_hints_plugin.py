@@ -630,15 +630,17 @@ class AntiSlp(Case):
 
     @everywhere
     def test_64_bits(self, p):
+        """And 32 bits: "auto" looks at both."""
         native = functions(self.native(p))
-        packed = {f for f in LANES if WIDE[64].search(native[f])}
+        packed = {f: 64 for f in LANES if WIDE[64].search(native[f])} | {"lanes_short": 32}
         out, new, said = self.out(p, "auto", EVIS_ANTI_SLP="auto")
-        self.assertEqual({f for f, r in said.items() if r["what"] == "without SLP"}, packed)
-        for f in packed:
-            self.assertNotRegex(new[f], WIDE[64])
-            self.assertGreater(said[f]["multiplications"], 0)
+        self.assertEqual({f for f, r in said.items() if r["what"] == "without SLP"}, set(packed))
+        for f, bits in packed.items():
+            self.assertRegex(native[f], WIDE[bits])
+            self.assertNotRegex(new[f], WIDE[bits])
+            self.assertGreater(said[f][f"packed_{bits}"], 0)
             self.assertRegex(said[f]["ir_sha256"], r"^[0-9a-f]{64}$")
-        self.assertEqual(differ(native, new), packed)  # not one other function
+        self.assertEqual(differ(native, new), set(packed))  # not one other function
         for f in CLEAN:
             self.assertRegex(new[f], r"= f?\w+ (?:\w+ )*<4 x (double|i32)>", f)
             self.assertNotIn(f, said)
@@ -715,11 +717,11 @@ class AntiSlp(Case):
 
     @everywhere
     def test_a_processor_that_can(self, p):
-        """AVX-512DQ multiplies 64 bits in vectors. LLVM's own table is asked, so the name is enough."""
+        """AVX-512DQ multiplies 64 bits in vectors. LLVM's own table is asked, so the name is enough. For 32 bits it changes nothing: `vpmulld` is as slow."""
         ll = WORK / f"{type(self).__name__}-{p[:3]}-v4.ll"
         ll.write_text(re.sub(r'"target-cpu"="x86-64-v3" "target-features"="[^"]*"', '"target-cpu"="x86-64-v4"', before(p).read_text()))
         self.assertIn('"x86-64-v4"', ll.read_text())
-        out, _, said = self.out(p, "v4-out", ll, EVIS_ANTI_SLP="32,64")
+        out, _, said = self.out(p, "v4-out", ll, EVIS_ANTI_SLP="64")
         self.assertEqual((out.read_text(), said), (opt(None, ll, p, f"{ll.stem}-native").read_text(), {}))
 
     def test_alone_it_only_writes_to_the_log(self):
@@ -856,7 +858,7 @@ class LikeTheOldPlugins(Case):
                           ("words", {"PARE_HINTS_ANTISLP_WORDS": 1})):
             (old, a), (new, b) = self.both(before(p), p, name, ("PARE_HINTS_STATS", "PARE_HINTS_ANTISLP_LOG"), PARE_HINTS_FILE=path, **env)
             self.assertEqual(old.read_text().replace("pare_table", "evis_table"), new.read_text(), name)
-            strip = lambda f: [{k: v for k, v in r.items() if k not in ("engine", "entry", "ir_sha256", "crossings", "many_crossings")} for r in lines(f)]  # noqa: E731
+            strip = lambda f: [{k: v for k, v in r.items() if k not in ("engine", "entry", "ir_sha256", "crossings", "many_crossings", "packed_64", "packed_32", "lanes_32", "loop_carried_32", "veto_reason")} for r in lines(f)]  # noqa: E731
             for k in a:
                 self.assertEqual(strip(a[k]), strip(b[k]), (name, k))
 

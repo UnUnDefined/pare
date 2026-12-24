@@ -10,10 +10,8 @@ raises #UD if two of destination, index and mask are the same register; here suc
 Every lane that may be loaded asks the memory for permission (`RegionEnv.load`), also if its mask is a symbol. A lane whose mask is the
 constant 0 asks for nothing.
 
-`install` puts the rules into the executor of this package and lets the comparison with iced-x86 count the lanes. `against_cpu` compares
-the formulas with this processor, `against_model` the processor with Anthropic's x86-model. Those are tests on chosen numbers, no proofs.
-
-To be folded into `machine.py` when the tracks are merged.
+The rules stand in `machine.py`, which also lets the comparison with iced-x86 count the lanes. `against_cpu` compares the formulas with this
+processor, `against_model` the processor with Anthropic's x86-model. Those are tests on chosen numbers, no proofs.
 """
 import argparse
 import os
@@ -32,84 +30,8 @@ from pare_opt_x86_ext import machine  # noqa: E402
 from pare_opt_x86_ext.machine import M, X  # noqa: E402
 from pare_x86_core.solver import Reject, bv, from_bytes, require  # noqa: E402
 
-R, NUMBER = iced.Register, iced.RegisterExt.number
-# {mnemonic: (bits of an index, bits of an element)}
-KINDS = {M.VPGATHERDD: (32, 32), M.VPGATHERDQ: (32, 64), M.VPGATHERQD: (64, 32), M.VPGATHERQQ: (64, 64),
-         M.VGATHERDPS: (32, 32), M.VGATHERDPD: (32, 64), M.VGATHERQPS: (64, 32), M.VGATHERQPD: (64, 64)}
-
-
-def _bits(reg):
-    return 8 * iced.RegisterExt.size(reg)
-
-
-def count(ins):
-    """How many elements the instruction loads at most"""
-    index, element = KINDS[ins.mnemonic]
-    return min(_bits(ins.op0_register) // element, _bits(ins.memory_index) // index)
-
-
-def distinct(ins):
-    """No two of destination, index and mask are the same register."""
-    return len({NUMBER(r) for r in (ins.op0_register, ins.memory_index, ins.op2_register)}) == 3
-
-
-def _rule(signed=True, clear=True, above=True):
-    """The arguments are for `wrong` only."""
-    def run(st, ins):
-        w, element = KINDS[ins.mnemonic]
-        require(ins.encoding == iced.EncodingKind.VEX and ins.is_vsib and ins.op_count == 3, "not a gather of AVX2")
-        require(distinct(ins), "#UD: two of destination, index and mask are the same register")
-        require(ins.segment_prefix == R.NONE, "segment override")
-        require(iced.RegisterExt.is_gpr64(ins.memory_base) and ins.memory_base != R.RSP, "a gather needs a base register of 64 bits that is not rsp")
-        require(iced.MemorySizeExt.size(ins.memory_size) * 8 == element, "element width")
-        base, n = st.reg(ins.memory_base) + bv(ins.memory_displacement), count(ins)
-        old, masks = X.lanes(st.vreg(ins.op0_register), element), X.lanes(st.vreg(ins.op2_register), element)
-        places, out = X.lanes(st.vreg(ins.memory_index), w)[:n], []
-        for i in range(n):
-            wanted = z.simplify(X.msb(masks[i]))
-            if z.is_false(wanted):
-                out.append(old[i])
-                continue
-            index = places[i] if w == 64 else (z.SignExt if signed else z.ZeroExt)(32, places[i])
-            st.trace.mem.append(("r", element // 8))
-            got = st.env.load(st, st.tidy(base + index * bv(ins.memory_index_scale)), element // 8, 1, ins.ip)
-            out.append(got if z.is_true(wanted) else z.If(wanted, got, old[i]))
-        out += [bv(0, element) if above else x for x in old[n:]]
-        st.set_vreg(ins.op0_register, from_bytes(out), True)
-        if clear:
-            st.set_vreg(ins.op2_register, bv(0, _bits(ins.op2_register)), True)
-        else:
-            st.set_vreg(ins.op2_register, from_bytes(masks), True)
-        return X._fall(ins)
-    return run
-
-
-RULES = dict.fromkeys(KINDS, _rule())
-_one_place = X.footprint
-
-
-def footprint(ins, trace):
-    """iced-x86 lists the memory of a gather once, with a vector as its index. The rule loads one element after the other."""
-    if ins.mnemonic in KINDS:
-        one = ("r", iced.MemorySizeExt.size(ins.memory_size))
-        require(len(trace.mem) <= count(ins) and all(m == one for m in trace.mem), "a gather loads more than its lanes")
-        whole, trace = trace, X.Trace()
-        for name in X.Trace.__slots__:
-            setattr(trace, name, getattr(whole, name))
-        trace.mem = [one]
-    return _one_place(ins, trace)
-
-
-def install():
-    """The mnemonics that had no rule before and have one from here now"""
-    new = {m for m in RULES if m not in X._EXEC}
-    for m in new:
-        X._EXEC[m] = RULES[m]
-    X.footprint = footprint
-    return new
-
-
-ADDED = install()
+KINDS, NUMBER, count, distinct, _rule = machine.GATHERS, machine.NUMBER, machine.gather_count, machine.gather_distinct, machine.gather
+R = iced.Register
 
 
 def wrong():

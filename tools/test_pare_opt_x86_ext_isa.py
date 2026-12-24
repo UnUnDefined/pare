@@ -573,6 +573,7 @@ class Solvers(unittest.TestCase):
         self.assertEqual({x for x in by if getattr(M, x.upper()) not in X._EXEC}, set())
         # What is left of ADDED was there before this file, and `Meaning` of the other tests compares it with the processor.
         older = "ADD SUB MUL DIV SQRT MIN MAX CMP CVT FMADD PADDS PADDUS PSUBS PSUBUS PAVG PMULDQ PERM2 PERMD PERMPS PDPWSSD MOVSLDUP MOVSHDUP".split()
+        older += "PHMINPOSUW PGATHER GATHER".split()  # reduce_isa.py and strided_isa.py do, and the tests of those
         rest = {X.MNEMONIC[k] for k in machine.ADDED} - {x.upper() for x in by}
         self.assertEqual({x for x in rest if not any(x[1:].startswith(o) for o in older)}, set())
 

@@ -600,11 +600,17 @@ def _late(*_):
     raise TimeoutError
 
 
+def files():
+    """Every file that has a part in what is proved about a turn: this one, what reads turns, the checker of the contracts, the blackboard and the
+    summaries that it uses, the rules about undef, and the solvers."""
+    tools = ROOT / "tools"
+    return [Path(__file__), Path(turns.__file__), *(f for d in ("evis_contract", "pare_contract", "pare_x86_core") for f in sorted((tools / d).glob("*.py"))), tools / "pare_alive2/noundef_gate.py"]
+
+
 def one_turn(job):
     """(evidence, None) or (None, why not) for one loop. Runs in a process of its own. What was proved is remembered, together with
     the contract, the claim and every file that has a part in it."""
-    files = [Path(__file__), Path(turns.__file__), *sorted(Path(blackboard.__file__).parent.glob("*.py")), *sorted(Path(verify.__file__).parent.glob("*.py")), *sorted((ROOT / "tools/pare_x86_core").glob("*.py"))]
-    name = hashlib.sha256(b"".join(hashlib.sha256(f.read_bytes()).digest() for f in files) + json.dumps(job, sort_keys=True).encode()).hexdigest()
+    name = hashlib.sha256(b"".join(hashlib.sha256(f.read_bytes()).digest() for f in files()) + json.dumps(job, sort_keys=True).encode()).hexdigest()
     path = machine.OUT / "proofs" / f"turn-{name[:32]}"
     if (known := proofs.reread(path)) is not None:
         return known, None
@@ -702,6 +708,7 @@ def gather(contracts, survey, only=None):
         text = m["turns"]
         names = [b["name"] for x in mine for b in text[x["turn"]]["blocks"] if isinstance(b, dict)]
         codes, enter = machine.compiled(m["blocks"], names), proofs.functions(m["blocks"])
+        text = {x["turn"]: machine.usable(text[x["turn"]], codes) for x in mine}
         for x in mine:
             out.append((known.get((x["function"], x["header"]), []), x, text[x["turn"]], codes, enter, m))
     return out

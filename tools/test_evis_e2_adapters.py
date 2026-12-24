@@ -393,6 +393,22 @@ class Vec(Case):
             self.assertEqual([x["header"] for x in (turn(1), turn(5)) if make.calls[0]["only"](x)], [1])
             self.assertEqual(make.calls[0]["workers"], 2)
 
+    def test_gaps_go_to_their_own_planner(self):
+        """Both planners would take some loops. Which one is asked is decided by the turn, and no loop is there twice."""
+        from pare_opt_x86_ext import planner, strided_planner, strided_proofs, turns
+        apart = "7" * 64
+        self.write(reads("f", 1), reads("f", 5))
+        self.put("vec", hook=EARLY, functions={"f": IR}, turns={VEC: dict(text="dense", blocks=[]), apart: dict(text="apart", blocks=[])},
+                 loops=[dict(function="f", header=h, turn=t, steps=9, forks=0, vectorized=False) for h, t in ((1, VEC), (5, apart))])
+        other = {**self.LOOP, "turn": apart, "region": "f#L5", "header": 5, "proof": "5" * 64}
+        dense, strided = (Planner(self.LOOP, evidence=dict(steps=14, cost=1.4, proofs=[])), Planner(other, self.LOOP, evidence=dict(steps=14, cost=1.4, proofs=[])))
+        with mock.patch.object(planner, "make", dense), mock.patch.object(strided_planner, "make", strided), mock.patch.object(turns, "Turn", lambda text: text), \
+                mock.patch.object(strided_proofs, "sparse", lambda t: t == "apart"):
+            got = vec.candidates(self.contracts, self.survey, 2)
+        rows = [dict(function="f", header=1, turn=VEC), dict(function="f", header=5, turn=apart)]
+        self.assertEqual([[x["header"] for x in rows if p.calls[0]["only"](x)] for p in (dense, strided)], [[1], [5]])
+        self.assertEqual(sorted(c.header_block for c in got), [1, 5])
+
     def test_the_hook_of_an_entry_wins(self):
         self.assertEqual([e["hook"] for e in vec.hooked([{**self.LOOP, "hook": LATE}, self.LOOP], {})], [LATE, EARLY])
         self.assertEqual([e["hook"] for e in vec.hooked([self.LOOP], {("f", IR, 1): {LATE, EARLY}})], [EARLY, LATE])  # the same code at both places

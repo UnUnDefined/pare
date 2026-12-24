@@ -262,15 +262,18 @@ def engines():
 
 
 def candidates(contracts, survey, workers=1):
-    """What the engines in tools/evis_opt have to offer for one compilation. One that nobody asked for proves nothing."""
+    """What the engines in tools/evis_opt have to offer for one compilation. One that nobody asked for proves nothing. Somebody waits for this, so
+    regions that cannot end in faster code are not looked into (hacks.mode_of), unless EVIS_DISCOVERY_MODE says otherwise."""
+    from evis_opt import _context
     out = []
-    for name in ENGINES:
-        try:
-            found = importlib.util.find_spec(name)
-        except ModuleNotFoundError:
-            found = None
-        if found and engines() & {"all", *MAKES[name]} and hasattr(engine := importlib.import_module(name), "candidates"):
-            out += engine.candidates(contracts, survey, workers)
+    with _context.environment(EVIS_DISCOVERY_MODE=os.environ.get("EVIS_DISCOVERY_MODE") or "compile"):
+        for name in ENGINES:
+            try:
+                found = importlib.util.find_spec(name)
+            except ModuleNotFoundError:
+                found = None
+            if found and engines() & {"all", *MAKES[name]} and hasattr(engine := importlib.import_module(name), "candidates"):
+                out += engine.candidates(contracts, survey, workers)
     return out
 
 

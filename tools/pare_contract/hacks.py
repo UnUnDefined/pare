@@ -42,14 +42,14 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from evis_contract import blackboard, router  # noqa: E402
+from evis_contract import blackboard, router, summaries  # noqa: E402
 from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import cases, claims, laws, proof_cache, recognize, region as regions, schema, verify  # noqa: E402
 from pare_contract.solvers import CLOCK, COUNTED, Hung  # noqa: E402
 
 # These lie outside of this package and have a say in answers: the lemmas about floating point, the blackboard that decides which of them may be
-# used, and the rules about undef. No cache may take one version of them for another.
-for _f in (*Path(blackboard.__file__).resolve().parent.glob("*.py"), Path(noundef_gate.__file__).resolve()):
+# used, and the rules about undef. No cache may take one version of them for another. In order: a digest is made of them in the order in which they are there.
+for _f in (*sorted(Path(blackboard.__file__).resolve().parent.glob("*.py")), Path(noundef_gate.__file__).resolve()):
     proof_cache.OUTSIDE.setdefault(_f, (proof_cache._stamp(_f), _f.read_bytes()))
 for _f in (proof_cache.outside, proof_cache._everything, proof_cache._code):
     _f.cache_clear()
@@ -120,7 +120,51 @@ def gate(region, candidate):
     and about the same contracts, is not proved again. The JSON of the region is checked every time.
 
     During a `Search`, what is claimed about its region is always proved, since a refuted claim leaves an input behind that the plug-ins
-    learn from. What is claimed about any other region is proved on the side, which leaves nothing behind."""
+    learn from. What is claimed about any other region is proved on the side, which leaves nothing behind.
+
+    If there are summaries of what the region runs, they are used as far as evis_contract.summary_verify can vouch for them, but only for what cannot
+    be proved without. To know more about a call can also be in the way: "this value is what the call returned" is no short formula any more if the
+    formula of the callee stands there. The answer is about the region that was asked about."""
+    if not _summarized(region):
+        return _gate(region, candidate)
+    from evis_contract import summary_verify  # which needs verify.py, and few regions need it
+    with _without_summaries(), summary_verify.forgotten():
+        plain = _gate(region, candidate)
+    if plain.proved and not plain.requires:
+        return plain
+    with summary_verify.wired(), summary_verify.about(region):
+        try:
+            known = summary_verify.strengthened(region).region
+        except (KeyError, IndexError, ValueError, verify.Unsupported):  # a call that cannot be followed. The gate says so itself
+            known = region
+        with _also_here(region, known):
+            p = _gate(known, candidate)
+    if plain.proved and not (p.proved and len(p.requires) < len(plain.requires)):
+        return plain
+    return dataclasses.replace(p, region=region.id, digest=region.digest)
+
+
+def _summarized(region):
+    """Is there a summary of anything that this region runs, or that is run below it, and may it be used?"""
+    said = region.child_summaries
+    return bool(said) and not _alone and any(said.get(name) is not None for r in (region, *region.below()) for name in summaries.runs(r.contract))
+
+
+_alone = False
+
+
+@contextlib.contextmanager
+def _without_summaries():
+    """Until the end of this, `gate` uses none, for parts of a claim neither. So what is remembered under a question without them was proved without them."""
+    global _alone
+    old, _alone = _alone, True
+    try:
+        yield
+    finally:
+        _alone = old
+
+
+def _gate(region, candidate):
     try:
         schema.validate(region.contract)
         words = in_words(candidate.claim)
@@ -274,6 +318,19 @@ def ask(h, region, proofs, refused):
     except Exception as e:
         return f"{h.name}: {e!r}"
     return None
+
+
+@contextlib.contextmanager
+def _also_here(region, same):
+    """If a search is about `region`, it is until the end of this about `same` as well: the same region, with what is known about its calls."""
+    global _here
+    old = _here
+    if region.digest in old:
+        _here = {*old, same.digest}
+    try:
+        yield
+    finally:
+        _here = old
 
 
 LARGE_FLOAT = 1000  # nodes. In a larger region nothing was ever found out about floating point. The largest one that was explained has 640

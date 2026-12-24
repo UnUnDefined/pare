@@ -447,7 +447,7 @@ class Promises(unittest.TestCase):
                     n["promised" if said else "not promised"] += 1
                     self.assertFalse(v["node"] in bb.noundef.noundef_nodes and not said, bb.region_id)
         print("\nlive-ins:", dict(n))
-        self.assertGreater(min(n.values()), 100)
+        self.assertGreater(min(n.values()), 40)  # most live-ins come from an `opaque` value in front of the loop, which nobody promises anything about
 
 
 # -- flags that need no solver ----------------------------------------------------------------------------------------------

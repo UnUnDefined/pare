@@ -106,9 +106,9 @@ def _triggers(bb, config):
         "vec.pixel": [loop, ints, (cfg.has_clamp_or_floor or not cfg.llvm_vectorized, "nothing is rounded or clamped, and " + ours[1]), (1 <= len(pixels) <= 6, f"{len(pixels)} areas of memory"),
                       (all(s.elem_bytes in (1, 2) for s in streams), "accesses of more than two bytes"), (bool(writes), "writes nothing that moves"), fresh],
         "vec.map_synth": [loop, ints, (r == [(1, 1)] and w == [(1, 1)], "not one byte in and one byte out"), fresh],
-        "vec.reduce": [loop, (bool(bb.reductions), "no reduction"), (not writes and not cfg.has_stores, "writes memory"),
+        "vec.reduce": [loop, (bool(bb.reductions), "no reduction"),  # one that also writes is as good
                        (not cfg.has_data_dependent_exit, "the data decides when it ends"), ours],
-        "vec.strided": [loop, (bool(bb.strided_aos), "no records"), (all(abs(g.stride_bytes) <= 64 for g in bb.strided_aos), "records of more than 64 bytes"), fresh, ours],
+        "vec.strided": [loop, (bool(bb.strided_aos), "no records"), (all(abs(g.stride_bytes) <= 4096 for g in bb.strided_aos), "records of more than 4096 bytes"), fresh, ours],
         # Also if the data decides when it ends: where the vector is not a local one, "it is full" is itself a comparison of two loads.
         "vec.vec_prefix": [(config.enable_vec_prefix, "switched off"), loop, (cfg.has_grow_call_pattern, "no call that makes room"), (not cfg.inner_loop_ids, flat[1])],
         "vec.apart_guard": [(config.lang in ("c", "cpp"), "Rust says what is apart"), loop,

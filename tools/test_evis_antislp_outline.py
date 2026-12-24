@@ -186,14 +186,14 @@ class AntiSlp(unittest.TestCase):
 
     @h.everywhere
     def test_who_asks_for_32_bits(self, p):
-        """`auto` is 64 bits (evis_common.h). 32 bits take the variable, or an entry of the plan that names the width."""
+        """`auto` is both widths (evis_common.h). With 64 bits alone, 32 bits take an entry of the plan that names the width."""
         plain = h.functions(native(p))
-        for name, env, narrow, wide in (("auto", {"EVIS_ANTI_SLP": "auto"}, False, True), ("32", {"EVIS_ANTI_SLP": "32"}, True, False), ("off", {"EVIS_ANTI_SLP": "off"}, False, False)):
+        for name, env, narrow, wide in (("auto", {"EVIS_ANTI_SLP": "auto"}, True, True), ("64", {"EVIS_ANTI_SLP": "64"}, False, True), ("32", {"EVIS_ANTI_SLP": "32"}, True, False), ("off", {"EVIS_ANTI_SLP": "off"}, False, False)):
             _, new, _ = self.out(p, name, **env)
             self.assertEqual(h.differ(plain, new), {*(CHAINS if narrow else ()), *(("chain64",) if wide else ())}, name)
         other = {"id": "s", "function": "chain", "hook": "vectorizer_start", "ir_sha256": "ab" * 32, "header": -1, "widths": [32], "mode": "suppress_32", "proof": "trial:t"}
         path = h.plan(f"wf5-ask-{p[:3]}", stage3_anti_slp=[other])
-        _, new, said = self.out(p, "asked", EVIS_PLAN=path, EVIS_ANTI_SLP="auto")  # another function than the plan means, so SLP is tried on a copy
+        _, new, said = self.out(p, "asked", EVIS_PLAN=path, EVIS_ANTI_SLP="64")  # another function than the plan means, so SLP is tried on a copy
         self.assertEqual((h.differ(plain, new), said["chain"]["entry"]), ({"chain", "chain64"}, ""))
 
     @h.everywhere

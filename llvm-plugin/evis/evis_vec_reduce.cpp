@@ -473,6 +473,24 @@ struct Guard {
   bool operator==(const Guard &G) const { return Kind == G.Kind && X == G.X && Is == G.Is; }
 };
 
+// The pointer that an address is based on, or null. AliasAnalysis is asked about it, and what is written in front of the loop takes its place. So it must
+// be the one that the program goes through: a formula only knows addresses. `Walker` therefore refuses every step at which the two could part:
+// inttoptr, and an index that takes one pointer out of an address and puts another one in.
+Value *base(N X) {
+  if (X->K == Op::Sym)
+    return X->V->getType()->isPointerTy() ? X->V : nullptr;
+  if (X->K != Op::Sum)
+    return nullptr;
+  Value *R = nullptr;
+  for (unsigned I = 0; I < X->A.size(); ++I)
+    if (X->A[I]->K == Op::Sym && X->A[I]->V->getType()->isPointerTy()) {
+      if (R || !X->C[I + 1].isOne())
+        return nullptr;
+      R = X->A[I]->V;
+    }
+  return R;
+}
+
 struct Walker {
   struct Store {
     N At, Val;
@@ -600,6 +618,7 @@ private:
     APInt Off(64, 0);
     if (!R || !G.getType()->isPointerTy() || !G.collectOffset(DL, 64, Var, Off))
       return fail("an address of another kind");
+    const Value *From = base(R);
     R = T.add(R, T.num(Off));
     for (auto &[V, K] : Var) {
       N X = value(V);
@@ -607,6 +626,9 @@ private:
         return nullptr;
       R = T.add(R, T.times(wider(X, 64, /*Signed=*/true), K));
     }
+    // p + (q as usize - p as usize) is the address of q, but it is a pointer into what p points into.
+    if (const Value *To = base(R); To && To != From)
+      return fail("an index that leads from one pointer to another");
     return R;
   }
   static bool element(Type *Ty) { return Ty->isIntegerTy(8) || Ty->isIntegerTy(16) || Ty->isIntegerTy(32) || Ty->isIntegerTy(64); }
@@ -717,9 +739,9 @@ private:
     case Instruction::ZExt: return wider(A[0], W, false);
     case Instruction::SExt: return wider(A[0], W, true);
     case Instruction::Trunc: return T.low(A[0], W);
+    case Instruction::IntToPtr: return fail("a pointer made from a number"); // it can point into anything whose address is known, see `base`
     case Instruction::PtrToInt:
     case Instruction::PtrToAddr:
-    case Instruction::IntToPtr:
     case Instruction::BitCast: return A[0]->W == W ? A[0] : fail("a pointer of another size");
     default: return fail(Twine("an instruction: ") + I.getOpcodeName());
     }
@@ -878,22 +900,6 @@ private:
 
 namespace {
 
-// The pointer that an address is based on.
-Value *base(N X) {
-  if (X->K == Op::Sym)
-    return X->V->getType()->isPointerTy() ? X->V : nullptr;
-  if (X->K != Op::Sum)
-    return nullptr;
-  Value *R = nullptr;
-  for (unsigned I = 0; I < X->A.size(); ++I)
-    if (X->A[I]->K == Op::Sym && X->A[I]->V->getType()->isPointerTy()) {
-      if (R || !X->C[I + 1].isOne())
-        return nullptr;
-      R = X->A[I]->V;
-    }
-  return R;
-}
-
 bool countable(Terms &T, const Guard &G) {
   if (G.Kind != Guard::Fact)
     return true;
@@ -923,12 +929,16 @@ std::optional<unsigned> PreparedReduce::stream(LoopSite &S, N At, unsigned Bytes
   auto M = T.moves(At);
   if (!M)
     return No("data decides about an address");
-  const int64_t Stride = M->second.getSExtValue();
-  if (!Stride)
+  if (M->second.isZero())
     return No(Write ? "writes to one place in every turn" : "reads one place in every turn");
+  if (M->second.getSignificantBits() > 16) // before std::abs: the smallest number has none
+    return No("elements with gaps between them");
+  const int64_t Stride = M->second.getSExtValue();
   if (std::abs(Stride) != int64_t(Bytes))
     return No("elements with gaps between them");
   Lin X = T.lin(M->first);
+  if (X.C.getSignificantBits() > 16)
+    return No("an offset that is far from the start");
   Off = X.C.getSExtValue();
   X.C = APInt(64, 0);
   N Root = T.sum(X);
@@ -1557,11 +1567,12 @@ SmallVector<ReductionSlot, 4> detectReductions(LoopSite &S) {
 //   void pare_ext_<hash>_<W>_reduce(ptr numbers, ptr acc_in, ptr acc_out, ptr stream0, ..)   one block of W turns
 //   void pare_fold_<hash>_<W>(ptr acc_in, ptr init_in, ptr scalar_out)                      what stands behind the fast loop
 // Vectors lie 32 bytes apart, numbers 8. `numbers` are values that do not change. Returns what a prover has to know, or why there is no such block.
-json::Value emitReduceSample(Module &K, const Function &Like, PreparedReduce &S, unsigned W) {
+// `For` ends the names, for a turn that is there more than once, see surveyReduce.
+json::Value emitReduceSample(Module &K, const Function &Like, PreparedReduce &S, unsigned W, StringRef For) {
   if (!S.fits(W))
     return "more than one register for a reduction";
   LLVMContext &C = K.getContext();
-  const std::string Id = S.Turn.substr(0, 24) + "_" + std::to_string(W), Name = "pare_ext_" + Id + "_reduce", Fold = "pare_fold_" + Id;
+  const std::string Id = S.Turn.substr(0, 24) + "_" + std::to_string(W) + For.str(), Name = "pare_ext_" + Id + "_reduce", Fold = "pare_fold_" + Id;
   auto Vector = [&](const Reduction &R) { return FixedVectorType::get(IntegerType::get(C, R.Acc->W), W); };
 
   Function *F = sample(K, &Like, Type::getVoidTy(C), 3 + unsigned(S.Streams.size()), Name);
@@ -1610,12 +1621,16 @@ json::Value emitReduceSample(Module &K, const Function &Like, PreparedReduce &S,
 
 // <OutDir>/reduce/<id>.json and .ll, in the form of the other surveys of Engine A. They have a folder of their own because those who read the others would
 // take these blocks for theirs. Changes nothing.
+//
+// "turns" has the samples of a turn under its hash. They are compiled as the function that they come from. If another function of the module has the same
+// turn and is compiled for something else (`target_feature`), its loops need samples of their own: "samples" of such a loop says under which key.
 void surveyReduce(Module &M, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
   AnalysisCacheGuard Clean(M, FAM);
   Module K("evis-vec-reduce", M.getContext());
   K.setDataLayout(M.getDataLayout()), K.setTargetTriple(M.getTargetTriple());
   json::Object Functions, Turns;
   json::Array Loops;
+  StringMap<SmallVector<std::string, 1>> Compiled; // turn -> for which processors there are samples of it
   SmallVector<Function *> All; // copies of functions are made on the way
   for (Function &F : M)
     if (!F.isDeclaration())
@@ -1625,6 +1640,7 @@ void surveyReduce(Module &M, FunctionAnalysisManager &FAM, const FunctionFingerp
     const TargetFeatures &Has = TargetFeatures::of(*F);
     if (!allowed(*F) || !Has.has(Feat_AVX2))
       continue;
+    const std::string Processor = Has.Cpu + " " + join(Has.Enabled, ",");
     auto &LI = FAM.getResult<LoopAnalysis>(*F);
     auto &DT = FAM.getResult<DominatorTreeAnalysis>(*F);
     auto &AA = FAM.getResult<AAManager>(*F);
@@ -1655,12 +1671,19 @@ void surveyReduce(Module &M, FunctionAnalysisManager &FAM, const FunctionFingerp
           Loops.push_back(std::move(O));
         continue;
       }
-      if (!Turns.get(S.Turn)) { // many functions share a turn
+      auto &Known = Compiled[S.Turn];
+      auto *Mine_ = find(Known, Processor);
+      const size_t At = size_t(Mine_ - Known.begin());
+      const std::string For = At ? "_p" + std::to_string(At) : "", Samples = S.Turn + For;
+      if (Mine_ == Known.end()) { // many functions share a turn
+        Known.push_back(Processor);
         json::Array Ks;
         for (unsigned W : {4u, 8u, 16u, 32u})
-          Ks.push_back(emitReduceSample(K, *F, S, W));
-        Turns[S.Turn] = json::Object{{"blocks", std::move(Ks)}, {"text", S.Text}, {"lanes", entrance(K, S, "pare_enter_" + S.Turn.substr(0, 24) + "_reduce")}, {"copy", nullptr}};
+          Ks.push_back(emitReduceSample(K, *F, S, W, For));
+        Turns[Samples] = json::Object{{"blocks", std::move(Ks)}, {"text", S.Text}, {"lanes", entrance(K, S, "pare_enter_" + S.Turn.substr(0, 24) + For + "_reduce")}, {"copy", nullptr}};
       }
+      if (!For.empty())
+        O["samples"] = Samples;
       json::Object About = S.describe(Names, /*Keep=*/false);
       json::Array List;
       for (const json::Value &X : *About.getArray("reductions"))

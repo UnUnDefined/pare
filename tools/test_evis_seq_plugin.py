@@ -580,11 +580,14 @@ class Sources(unittest.TestCase):
                 self.assertNotRegex(text, r"\bgetenv\b|cl::opt")
 
     def test_3_the_frozen_files_are_as_they_were(self):
+        """All that a compiler sees of them. A comment may say what a default is now."""
         frozen = ["llvm-plugin/include/evis_pch.h", *(f"llvm-plugin/evis/{n}" for n in ("evis_common.h", "evis_digests.h", "evis_seq.h", "evis_seq_kernels.inc", "evis_vec.h", "evis_hints.h", "evis_contract.h"))]
-        r = run(["git", "-C", ROOT, "diff", "--stat", "wave-e0-headers-frozen", "--", *frozen], ok=False)
-        if r.returncode:
-            self.skipTest("the tag wave-e0-headers-frozen is not here")
-        self.assertEqual(r.stdout, "")
+        code = lambda text: [x for x in (re.sub(r"\s*//.*", "", line) for line in text.splitlines()) if x]  # noqa: E731
+        for name in frozen:
+            r = run(["git", "-C", ROOT, "show", f"wave-e0-headers-frozen:{name}"], ok=False)
+            if r.returncode:
+                self.skipTest("the tag wave-e0-headers-frozen is not here")
+            self.assertEqual(code((ROOT / name).read_text()), code(r.stdout), name)
 
     def test_4_nothing_is_missing_but_the_core_and_llvm(self):
         """nm on the four objects."""
@@ -1151,10 +1154,10 @@ class Together(unittest.TestCase):
         f = body(text, "together")
         self.assertEqual("llvm.x86.sse42.crc32.64.64" in f, not checksum and 0 not in but_)
         self.assertNotIn("inteldialect", f)  # out of line, there are other loops
-        for kernel in ("scan_eq1", r"run_\w+"):
-            self.assertRegex(f, rf"call preserve_mostcc .*@evis_seq_{kernel}_[0-9a-f]{{16}}\(")
+        self.assertRegex(f, r"call preserve_mostcc .*@evis_seq_scan_eq1_[0-9a-f]{16}\(")
+        self.assertRegex(f, r"call preserve_mostcc .*@together\.evis\.parser_run\(")  # the gate, both ways and their kernels
         if 0 not in but_ and checksum:
-            self.assertRegex(f, r"call i32 @together\.evis\.crc")
+            self.assertRegex(f, r"call (preserve_mostcc )?i32 @together\.evis\.crc")
             self.assertNotIn("pclmulqdq", f)
         self.assertRegex(text, r"(?m)^define internal .*@together\.evis\.fast")
         return d, source, entries, said
@@ -1397,7 +1400,7 @@ class Apart(unittest.TestCase):
                 for f, w in (("table_l32_then", 32), ("records_m64", 64)):
                     self.assertNotIn("pclmulqdq", body(text, f))
                     head, = re.findall(rf"^define [^\n]*@{f}\.evis\.crc[^\n]*$", text, re.M)
-                    self.assertRegex(head, rf"^define internal (fastcc )?(noundef )?i{w} @{f}\.evis\.crc(\.\d+)?\(")
+                    self.assertRegex(head, rf"^define internal (fastcc |preserve_mostcc )?(noundef )?i{w} @{f}\.evis\.crc(\.\d+)?\(")
                     self.assertIn("align 64", head)
                     self.assertEqual(len(re.findall(r"\bptr\b", head)), 1, head)  # the message. The checksum does not go through memory
                     attributes = re.search(rf"^attributes #{re.search(r'#(\d+)', head).group(1)} = .*$", text, re.M).group(0)
@@ -1532,8 +1535,10 @@ class Gate(unittest.TestCase):
         self.assertEqual({v[0] for v in said.values()}, {"lowered"}, said)
         f = body(text, "quoted")
         self.assertNotIn("inteldialect", f)
-        self.assertRegex(f, r"call preserve_mostcc noundef? ?i64 @evis_seq_run_|call preserve_mostcc i64 @evis_seq_run_")
-        self.assertIn("inteldialect", body(text, "copy_until"))
+        self.assertRegex(f, r"call preserve_mostcc .*@quoted\.evis\.parser_run\(")
+        copy = body(text, "copy_until")  # one loop, but a search: it gets to its kernel once at most
+        self.assertNotIn("inteldialect", copy)
+        self.assertRegex(copy, r"call preserve_mostcc .*@copy_until\.evis\.parser_run\(")
         same = Same(plain, so)
         compare_parser(same, "quoted", random.Random(11))
 

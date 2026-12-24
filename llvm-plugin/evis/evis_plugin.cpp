@@ -543,6 +543,15 @@ private:
 
 using Contract = contract::EvisContractPass;
 
+} // namespace
+
+namespace contract { // evis_contract.cpp. evis_contract.h is frozen
+EvisContractPass fullLinkContract(OptimizationLevel L);
+bool wantsFullLink();
+} // namespace contract
+
+namespace {
+
 // What the callbacks of one PassBuilder share.
 struct Wiring {
   PassBuilder &PB;
@@ -657,6 +666,8 @@ struct Wiring {
         MPM.addPass(contract::EvisPostOptPass(L));
     });
     PB.registerFullLinkTimeOptimizationEarlyEPCallback([Me, Quiet](ModulePassManager &MPM, OptimizationLevel L) {
+      if (!Quiet(L) && Me->describes() && contract::wantsFullLink())
+        MPM.addPass(contract::fullLinkContract(L));
       if (!Quiet(L) && Me->surveys(Engine_Seq | Engine_Parsers))
         MPM.addPass(EvisLinkSurveyPass(Me->Survey, /*End=*/false));
     });

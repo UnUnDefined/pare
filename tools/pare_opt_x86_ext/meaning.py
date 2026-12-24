@@ -198,6 +198,8 @@ def formal(mnemonics):
             line = f"{m} ecx, xmm1, 2"
         elif m == "vmovhlps":
             line = f"{m} xmm1, xmm2, xmm3"
+        elif m == "vphminposuw":
+            line = f"{m} xmm1, xmm2"
         elif m == "vptest":
             line = "vptest ymm1, ymm2; setne al"
         elif m in ("vmovd", "vmovq"):
@@ -222,8 +224,10 @@ def formal(mnemonics):
             line = f"cmp rcx, r8; {m} al"
         elif m == "lea":
             line = "lea rcx, [r8 + 32]"
-        elif m == "neg":
-            line = "neg ecx"
+        elif m in ("neg", "not"):
+            line = f"{m} ecx"
+        elif m.startswith("cmov"):
+            line = f"cmp rcx, r8; {m} rcx, r8"
         else:
             line = None
         out[m] = line
@@ -232,7 +236,9 @@ def formal(mnemonics):
 
 # What x86-model is not asked about: control flow, and moves between memory and registers. The processor is.
 MEMORY_OR_CONTROL = {"ret", "nop", "push", "pop", "vzeroupper", "vmovdqa", "vmovdqu", "vmovaps", "vmovups", "vmovapd", "vmovupd", "vmovss", "vmovsd", "vbroadcasti128", "vbroadcastf128",
-                     "vmovlps", "vmovlpd", "vmovhps", "vmovhpd", "vpmaskmovd", "vpmaskmovq", "vmaskmovps", "vmaskmovpd"}
+                     "vmovlps", "vmovlpd", "vmovhps", "vmovhpd", "vpmaskmovd", "vpmaskmovq", "vmaskmovps", "vmaskmovpd",
+                     # `strided_isa.against_model` asks about these, with memory
+                     "vpgatherdd", "vpgatherdq", "vpgatherqd", "vpgatherqq", "vgatherdps", "vgatherdpd", "vgatherqps", "vgatherqpd"}
 
 
 def result(asm):

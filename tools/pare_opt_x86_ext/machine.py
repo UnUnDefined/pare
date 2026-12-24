@@ -318,6 +318,92 @@ def _high_to_low(st, ins):
     return _put(st, ins, [extract(127, 64, st.vreg(ins.op2_register)), extract(127, 64, st.vreg(ins.op1_register))])
 
 
+def _least_word(st, ins):
+    """vphminposuw: the least of eight words without a sign, behind it the number of the first lane that holds it, then zeros. `reduce_isa.agree`
+    has both solvers compare this with a second one and with the definition."""
+    require(X.vex(ins), "only VEX forms")
+    words = lanes(X._vec_source(st, ins, 1, 128), 16)
+    least, at = words[0], bv(0, 3)
+    for i, x in enumerate(words[1:], 1):
+        less = z.ULT(x, least)
+        least, at = z.If(less, x, least), z.If(less, bv(i, 3), at)
+    st.set_vreg(ins.op0_register, z.Concat(bv(0, 109), at, least), True)
+    return X._fall(ins)
+
+
+# The eight instructions of AVX2 that load elements from places of their own. strided_isa.py has the witnesses: this processor and x86-model.
+R, NUMBER = iced.Register, iced.RegisterExt.number
+# {mnemonic: (bits of an index, bits of an element)}
+GATHERS = {M.VPGATHERDD: (32, 32), M.VPGATHERDQ: (32, 64), M.VPGATHERQD: (64, 32), M.VPGATHERQQ: (64, 64),
+           M.VGATHERDPS: (32, 32), M.VGATHERDPD: (32, 64), M.VGATHERQPS: (64, 32), M.VGATHERQPD: (64, 64)}
+
+
+def _register_bits(reg):
+    return 8 * iced.RegisterExt.size(reg)
+
+
+def gather_count(ins):
+    """How many elements the instruction loads at most"""
+    index, element = GATHERS[ins.mnemonic]
+    return min(_register_bits(ins.op0_register) // element, _register_bits(ins.memory_index) // index)
+
+
+def gather_distinct(ins):
+    """No two of destination, index and mask are the same register."""
+    return len({NUMBER(r) for r in (ins.op0_register, ins.memory_index, ins.op2_register)}) == 3
+
+
+def gather(signed=True, clear=True, above=True):
+    """Lane i of the destination takes the element at base + sext64(index[i]) * scale + displacement if the highest bit of lane i of the mask is set, and
+    stays otherwise. The mask is zero afterwards, and so is everything of the destination above the last lane. Every lane that may be loaded asks the
+    memory for permission, also if its mask is a symbol. The arguments are for `strided_isa.wrong` only."""
+    def run(st, ins):
+        w, element = GATHERS[ins.mnemonic]
+        require(ins.encoding == iced.EncodingKind.VEX and ins.is_vsib and ins.op_count == 3, "not a gather of AVX2")
+        require(gather_distinct(ins), "#UD: two of destination, index and mask are the same register")
+        require(ins.segment_prefix == R.NONE, "segment override")
+        require(iced.RegisterExt.is_gpr64(ins.memory_base) and ins.memory_base != R.RSP, "a gather needs a base register of 64 bits that is not rsp")
+        require(iced.MemorySizeExt.size(ins.memory_size) * 8 == element, "element width")
+        base, n = st.reg(ins.memory_base) + bv(ins.memory_displacement), gather_count(ins)
+        old, masks = lanes(st.vreg(ins.op0_register), element), lanes(st.vreg(ins.op2_register), element)
+        places, out = lanes(st.vreg(ins.memory_index), w)[:n], []
+        for i in range(n):
+            wanted = z.simplify(X.msb(masks[i]))
+            if z.is_false(wanted):
+                out.append(old[i])
+                continue
+            index = places[i] if w == 64 else (z.SignExt if signed else z.ZeroExt)(32, places[i])
+            st.trace.mem.append(("r", element // 8))
+            got = st.env.load(st, st.tidy(base + index * bv(ins.memory_index_scale)), element // 8, 1, ins.ip)
+            out.append(got if z.is_true(wanted) else z.If(wanted, got, old[i]))
+        out += [bv(0, element) if above else x for x in old[n:]]
+        st.set_vreg(ins.op0_register, from_bytes(out), True)
+        if clear:
+            st.set_vreg(ins.op2_register, bv(0, _register_bits(ins.op2_register)), True)
+        else:
+            st.set_vreg(ins.op2_register, from_bytes(masks), True)
+        return X._fall(ins)
+    return run
+
+
+_one_place = X.footprint
+
+
+def footprint(ins, trace):
+    """iced-x86 lists the memory of a gather once, with a vector as its index. The rule loads one element after the other."""
+    if ins.mnemonic in GATHERS:
+        one = ("r", iced.MemorySizeExt.size(ins.memory_size))
+        require(len(trace.mem) <= gather_count(ins) and all(m == one for m in trace.mem), "a gather loads more than its lanes")
+        whole, trace = trace, X.Trace()
+        for name in X.Trace.__slots__:
+            setattr(trace, name, getattr(whole, name))
+        trace.mem = [one]
+    return _one_place(ins, trace)
+
+
+footprint._handles_gather = True  # whoever else has one for them must not put it on top of this: the list would be shortened twice
+
+
 def _install():
     shifts = {"SLL": lambda x, k: x << k, "SRL": z.LShR, "SRA": lambda x, k: x >> k}
     replaced = {getattr(M, f"{v}P{op}{n}"): (w, run) for op, run in shifts.items() for n, w in (("W", 16), ("D", 32), ("Q", 64)) for v in ("", "V") if op + n != "SRAQ"}
@@ -327,7 +413,7 @@ def _install():
     more = {M.VGF2P8MULB: _field_product, M.VINSERTPS: _insert_single, M.VEXTRACTPS: X._EXEC[M.VPEXTRD], M.VPERMILPS: _permute_inside(32), M.VPERMILPD: _permute_inside(64),
             M.VPSIGNB: _with_sign(8), M.VPSIGNW: _with_sign(16), M.VPSIGND: _with_sign(32),
             M.VPMASKMOVD: _masked_move(32), M.VPMASKMOVQ: _masked_move(64), M.VMASKMOVPS: _masked_move(32), M.VMASKMOVPD: _masked_move(64),
-            M.VMOVDDUP: _duplicate(64, False), M.VMOVHLPS: _high_to_low,
+            M.VMOVDDUP: _duplicate(64, False), M.VMOVHLPS: _high_to_low, M.VPHMINPOSUW: _least_word, **dict.fromkeys(GATHERS, gather()),
             M.VMOVLPS: _move_half(0), M.VMOVLPD: _move_half(0), M.VMOVHPS: _move_half(1), M.VMOVHPD: _move_half(1),
             M.VPERMD: _permute(32), M.VPERMPS: _permute(32), M.VPERM2I128: _halves, M.VPERM2F128: _halves, M.VPDPWSSD: _dot,
             M.VPMULHW: _high(True), M.VPMULHUW: _high(False), M.VPMULHRSW: _rounded, M.VPAVGB: _mean(8), M.VPAVGW: _mean(16), M.VPMULDQ: _signed_product,
@@ -360,6 +446,8 @@ def _install():
                 more[getattr(M, f"VF{name}{order}P{p}")] = _fused(order, w, *signs)
     for k, run in more.items():
         X._EXEC.setdefault(k, run)
+    if not getattr(X.footprint, "_handles_gather", False):
+        X.footprint = footprint
     return {k for k, run in more.items() if X._EXEC[k] is run} | set(replaced)
 
 
@@ -391,7 +479,7 @@ def compiled(path, names=None):
         run(kernels.LLVM / "llc", "-O3", "-function-sections", "-filetype=obj", d / "k.bc", "-o", d / "k.o")
         for n in names:
             (d / "one.ld").write_text("SECTIONS { .text 0 : SUBALIGN(32) { *(.text.%s) *(.rodata*) } /DISCARD/ : { *(*) } }" % n)
-            run("ld", "-T", d / "one.ld", "-e", n, d / "k.o", "-o", d / "k.elf")
+            run("ld", "--unresolved-symbols=ignore-all", "-T", d / "one.ld", "-e", n, d / "k.o", "-o", d / "k.elf")  # what it calls is not here, see `usable`
             run("objcopy", "-O", "binary", "--only-section=.text", d / "k.elf", d / "k.bin")
             (store / n).write_bytes((d / "k.bin").read_bytes())
     return {n: (store / n).read_bytes() for n in names}
@@ -414,6 +502,18 @@ def decode(code):
             raise ValueError("a block with a branch")
         out.append(ins)
     raise ValueError("a block without an end")
+
+
+def usable(turn, codes):
+    """A turn of a survey without the blocks that LLVM has made a call or a branch of. Many turns that all write one value are a call of `memset`:
+    nothing can be proved about that here, and nothing is gained by it."""
+    def straight(name):
+        try:
+            return decode(codes[name]) is not None
+        except ValueError:
+            return False
+    return {**turn, "blocks": [b if not isinstance(b, dict) or all(straight(b[k]) for k in ("name", "fold") if k in b) else f"{b['lanes']} turns at once are a call or have a branch"
+                               for b in turn["blocks"]]}
 
 
 def cost(code, streams):

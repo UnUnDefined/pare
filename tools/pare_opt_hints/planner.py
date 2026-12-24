@@ -109,6 +109,8 @@ def edge(contract, record, index):
         raise Refused("the way out is no branch")
     if not (0 <= here < len(blocks) and 0 <= to < len(blocks)) or "tests" not in blocks[here] or to not in blocks[here]["to"]:
         raise Refused("the record has no such branch")
+    if blocks[here]["tests"].startswith("switch ") and blocks[to]["ops"] == ["unreachable"]:
+        raise Refused("the branch already leads to unreachable")  # nothing to gain, and evis_hints.cpp would not do it
     if contract["kind"] in PLACED:
         last = [r for (b, i), r in zip(places(contract, record), contract["accounting"]["roles"]) if b == here and i == len(blocks[here]["ops"]) - 1]
         if len(last) != 1 or last[0][1] != "exit":

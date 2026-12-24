@@ -735,6 +735,14 @@ bool saysFullLink() {
   return Yes;
 }
 
+} // namespace
+
+// Whether somebody wants the contracts of a whole link. Declared next to fullLinkContract, for the same reason. By itself a link is described
+// function by function at its end: the plans for fat LTO are about the code there.
+bool wantsFullLink() { return saysFullLink(); }
+
+namespace {
+
 // The regions of one function after the other. What pare_contract.cpp says about the order of things holds here as well.
 class Regions {
   FunctionAnalysisManager &AM;

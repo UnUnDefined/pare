@@ -578,10 +578,12 @@ class Doubts(unittest.TestCase):
         print("\nnoundef_gate overlooks:", ", ".join(still) or "none of them")
 
     def test_what_is_safe(self):
-        for nodes in ([node("xor", 32, 0, 1)], [node("lshr", 32, 0, 1)], [node("sqrt", 32, 0, fmf=[])]):
+        for nodes in ([node("xor", 32, 0, 1)], [node("lshr", 32, 0, 1)]):
             bb = B.build_blackboard(self.carried(nodes, 1, 2))
             self.assertEqual(bb.noundef.safe_phis, {0})
             self.assertEqual(bb.noundef.noundef_nodes, {0, 1, 2})
+        for n in (node("sqrt", 32, 0, fmf=[]), node("fadd", 32, 0, 1, fmf=[])):  # the gate says yes to no operation on floating point
+            self.assertEqual(B.build_blackboard(self.carried([n], 1, 2)).noundef.safe_phis, frozenset())
 
     def test_never_more_than_the_gate(self):
         """On real contracts: the same complaints, no carried value that the gate does not call safe, no node in two lists."""
