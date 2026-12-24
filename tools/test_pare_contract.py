@@ -7,18 +7,23 @@ Everything runs against `rustc -Zllvm-plugins` or the matching `opt`. Work files
 """
 import ast
 import collections
+import contextlib
 import copy
 import ctypes as ct
 import functools
 import hashlib
 import inspect
+import io
 import json
 import multiprocessing
 import os
 import random
+import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import types
 import unittest
 import zlib
@@ -1685,6 +1690,27 @@ def job_rules(w, seed, builders, turns=40):
     return dict(total), missed
 
 
+def job_same_terms(w, seed, builders, turns=60):
+    """What `verify.Paid` makes and what `terms.Builder` makes, step by step: how many terms, and where they differ. Strict mode
+    looks at the rewriter through a builder of its own, so it would not see a mistake in the one that remembers."""
+    n, wrong = 0, []
+    for k in range(builders):
+        made = []
+        for b in (terms.Builder(), verify.Paid()):
+            rng = random.Random(seed * 1000 + k)
+            pool = provoke(b, rng, w, turns)
+            for _ in range(20):  # some terms become others, all in one go, and another time with what is left from that
+                known = {rng.choice(pool).id: None for _ in range(rng.randrange(1, 5))}
+                known, memo = {i: rng.choice([t for t in pool if t.w == next(x.w for x in pool if x.id == i)]) for i in known}, {}
+                pool += [b.rebuild(rng.choice(pool), known, memo) for _ in range(4)]
+            some = [t for t in pool if t.w == 1]
+            made.append([(t.id, t.op, t.w, repr(t.val), [a.id for a in t.args]) for t in terms.closure(pool)] + [t.id for t in pool]
+                        + [b.where([rng.choice(some), rng.choice(some)]) for _ in range(20)] + [b.count, b.many])
+        n += len(made[0])
+        wrong += [(x, y) for x, y in zip(*made) if x != y][:1] if len(made[0]) == len(made[1]) else ["not as many"]
+    return n, wrong
+
+
 def job_wrong_rule(name, wrong):
     """Does the audit notice when one method of the rewriter is wrong?"""
     old = getattr(terms.Builder, name)
@@ -1762,6 +1788,11 @@ class Rewriter(unittest.TestCase):
         where = next(i for i, line in enumerate(source) if 'op == "crc32c"' in line)
         missing = [i for i in never if not source[i - 1].strip().startswith(plain) and not where < i <= where + 5]  # the operator test has these
         self.assertEqual([source[i - 1].strip() for i in sorted(missing)], [], "rules that no term provoked")
+
+    def test_the_builder_that_remembers_makes_the_same(self):
+        got = together([(job_same_terms, w, seed, 25) for w in RULE_WIDTHS for seed in (1, 2)])
+        self.assertEqual([wrong for _, wrong in got if wrong], [])
+        self.assertGreater(sum(n for n, _ in got), 50000)
 
     def test_a_wrong_rule_is_noticed(self):
         names = ("_carry", "_above", "most", "ult", "ite", "sext", "_under")
@@ -3538,6 +3569,15 @@ def job_twin(a, b):
     return "late" if late else "proved" if r.equivalent else r.reason
 
 
+def job_twins_again(pairs):
+    """What `equivalent` says about these pairs and how many steps it takes, one after the other, and once more in the other order."""
+    def ask(a, b):
+        before = solvers.CLOCK.ms
+        r = verify.equivalent(a, b)
+        return r.equivalent, r.reason, round(solvers.CLOCK.ms - before, 3)
+    return [ask(*p) for p in pairs], [ask(*p) for p in pairs[::-1]][::-1]
+
+
 def job_accepts(contract, others):
     return audit.accepts(contract, {c["metadata"]["region_id"]: c for c in others})
 
@@ -4017,6 +4057,9 @@ class Calls(unittest.TestCase):
         print(f"\nrandom helpers: {len(twins)} pairs of twins, {sum(v == 'proved' for v in said.values())} proved equal, the others not proved in the time given; {steps} with a call as one step", file=sys.stderr)
         self.assertGreater(sum(v == "proved" for v in said.values()), len(said) // 2, said)
         self.assertGreater(steps, 5)
+        once, again = apart(job_twins_again, [(far.contract, near.contract) for key, (far, near, _) in twins.items() if said[key] == "proved" and key[1] == "s"])
+        self.assertEqual(once, again)  # whatever was asked before
+        self.assertGreater(sum(ms > 100 for *_, ms in once), 1, once)
 
     def test_deep_and_wide_call_graphs(self):
         """A chain, a tree with shared parts and a big cycle: every function gets an answer, quickly, and no stack runs out."""
@@ -4158,6 +4201,13 @@ def job_both_ways(contracts, name, most):
                 wrong.append((solver.__name__, answers, text))
             else:
                 tally[solver.__name__, answers[0]] += 1
+            if solver is solvers.InBitwuzla:  # the solver that is kept, which has a history by now
+                kept = session.ask(solver, ts, exact, 100)
+                if "unknown" not in (kept, answers[1]):
+                    tally["kept", kept] += 1
+                    few = session.solvers[solver][0].few
+                    if kept != answers[1] or few is not None and by_text(solvers.smtlib([ts[i] for i in few], exact), 700) == "sat":
+                        wrong.append(("kept", kept, answers[1], few, text))
     return dict(tally), wrong, slow
 
 
@@ -4293,6 +4343,73 @@ def job_cache(directory, contracts, name, claim, false_claim):
     ask_without = hacks.gate(r, hacks.Candidate("test", claim)).proved
     out["off"] = ask_without, proof_cache.current() is None
     return out
+
+
+def job_rows(contracts, names, slow):
+    """Everything discovery says about these regions, one after the other in one process: [[name, row without the times]]. With `slow`,
+    Python's clocks run that many times too fast, as they seem to on a machine that has other things to do."""
+    clocks = {k: getattr(time, k) for k in ("monotonic", "process_time", "perf_counter", "time")}
+    regions, out = {c["metadata"]["region_id"]: c for c in contracts}, []
+    for k, tick in clocks.items() if slow else ():
+        setattr(time, k, lambda tick=tick: tick() * slow)
+    try:
+        for n in names:
+            row = census.discover_region(regions[n], {k: c for k, c in regions.items() if k != n})
+            out.append([n, json.loads(json.dumps({k: v for k, v in row.items() if k != "seconds"}))])
+    finally:
+        for k, tick in clocks.items():
+            setattr(time, k, tick)
+    return out
+
+
+def job_checks(contract, wrong):
+    """How often `check_self` really worked, and what it said, for one contract asked about in different ways."""
+    worked, inner, out = [], verify._check_self, {}
+
+    def listen(c):
+        worked.append(c)
+        return inner(c)
+
+    def ask(what, c):
+        before = len(worked)
+        r = verify.check_self(c)
+        out[what] = len(worked) - before, r.ok
+        return r
+    verify._check_self = listen
+    verify._checks.clear()
+    old = verify.TIMEOUT_MS
+    try:
+        first = ask("new", contract)
+        first.ok, first.problems[:] = False, ["what a caller does to its answer"]
+        ask("again", contract)
+        ask("an equal one", json.loads(json.dumps(contract)))
+        ask("changed", wrong)
+        ask("changed, again", wrong)
+        mine = copy.deepcopy(contract)
+        ask("a copy", mine)
+        mine.clear()
+        mine.update(copy.deepcopy(wrong))
+        ask("the copy, changed where it is", mine)
+        ask("another name", {**contract, "metadata": {**contract["metadata"], "function": "another"}})
+        verify.TIMEOUT_MS += 1
+        ask("another limit", contract)
+        verify.TIMEOUT_MS = old
+        out["regions"] = [region.RegionContract(c).check().ok for c in (contract, wrong)]
+    finally:
+        verify._check_self, verify.TIMEOUT_MS = inner, old
+    return out
+
+
+def job_crash(job):
+    """Dies by a signal as often as it is told to, and then says whether a crash of this process would be dumped."""
+    contract, notes, how, times = job
+    with open(notes, "a+") as f:
+        f.seek(0)
+        before = len(f.readlines())
+        f.write(f"{os.getpid()}\n")
+    if before < times:
+        os.kill(os.getpid(), how)
+    return contract["metadata"]["region_id"], ct.CDLL(None).prctl(3, 0, 0, 0, 0)
 
 
 class Deep(unittest.TestCase):
@@ -4583,7 +4700,7 @@ class Deep(unittest.TestCase):
             wrong += bad
             slow += late
         self.assertEqual(wrong, [])
-        for solver in ("InBitwuzla", "InZ3"):
+        for solver in ("InBitwuzla", "InZ3", "kept"):
             for answer in ("sat", "unsat"):
                 self.assertGreater(tally[solver, answer], 150, tally)
         self.assertLess(slow, sum(tally.values()) / 20)
@@ -4618,6 +4735,46 @@ class Deep(unittest.TestCase):
         self.assertTrue(got["same answer"])
         self.assertEqual(got["off"], (True, True))
         self.assertEqual(got["key is private"], "0o600")
+
+    def test_discovery_says_the_same_every_time(self):
+        """The same proofs, refusals and limits reached, word for word: in another order, with what was found out before at hand, and
+        when time seems to go by five times faster. The limits count steps, not seconds."""
+        names = [n for n in self.names if n.split("#")[0].endswith(("tagged", "low_first", "in_a_case", "pairs", "two_totals", "total", "total_or_stirred", "stirred", "row_sums"))]
+        self.assertGreaterEqual(len(names), 9)
+        everything = [self.regions[n].contract for n in self.names]
+        rounds = [(job_rows, everything, names, 0), (job_rows, everything, names[::-1], 5)]
+        first, second = map(dict, together(rounds))
+        self.assertEqual(sorted(first), sorted(names))
+        for n in names:
+            with self.subTest(region=n):
+                self.assertEqual(first[n], second[n])
+                self.assertEqual((first[n]["errors"], first[n]["overdue"]), ([], 0))
+        self.assertGreater(sum(len(row["proofs"]) for row in first.values()), len(names))
+
+    def test_a_check_is_done_once_for_each_contract(self):
+        """`check_self` remembers its answers by the whole contract. One with any other word in it is checked for itself."""
+        contract = next(r.contract for n, r in self.regions.items() if "total#L" in n and r.check().ok)  # the name before it is mangled
+        wrong = copy.deepcopy(contract)
+        wrong["body"]["nodes"].append({"op": "const", "w": 64, "v": "3"})
+        next(p for p in wrong["body"]["phis"] if p["affine"])["affine"]["step"] = len(wrong["body"]["nodes"]) - 1
+        got = apart(job_checks, contract, wrong)
+        self.assertEqual(got, {"new": (1, True), "again": (0, True), "an equal one": (0, True), "changed": (1, False), "changed, again": (0, False), "a copy": (0, True),
+                               "the copy, changed where it is": (0, False), "another name": (1, True), "another limit": (1, True), "regions": [True, False]})
+
+    def test_a_worker_that_crashes_is_given_three_tries(self):
+        contract = self.regions["tagged#L0"].contract
+        name, before, printed = contract["metadata"]["region_id"], len(census.CRASHES), io.StringIO()
+        jobs = [(contract, str(WORK / "crash-twice"), signal.SIGSEGV, 2), (self.regions["mixed#L0"].contract, str(WORK / "no-crash"), signal.SIGSEGV, 0)]
+        with contextlib.redirect_stdout(printed):
+            self.assertEqual(sorted(census.in_processes(job_crash, jobs, 2)), [("mixed#L0", 0), (name, 0)])  # 0: not dumpable
+        self.assertEqual(census.CRASHES[before:], [{"job": name, "how": "signal 11 (SIGSEGV)", "try": k} for k in (1, 2)])
+        for k in (1, 2):
+            self.assertRegex(printed.getvalue(), rf"worker \d+ died with signal 11 \(SIGSEGV\) on {re.escape(name)}, try {k} of 3")
+        self.assertEqual(len(set((WORK / "crash-twice").read_text().split())), 3)  # three processes
+        with contextlib.redirect_stdout(printed), self.assertRaisesRegex(SystemExit, "crashed 3 times"):
+            list(census.in_processes(job_crash, [(contract, str(WORK / "crash-always"), signal.SIGABRT, 99)], 1))
+        self.assertEqual(census.CRASHES[before + 2:], [{"job": name, "how": "signal 6 (SIGABRT)", "try": k} for k in (1, 2, 3)])
+        self.assertEqual(len((WORK / "crash-always").read_text().split()), 3)
 
 
 if __name__ == "__main__":

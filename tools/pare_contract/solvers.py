@@ -1,11 +1,26 @@
 """Bitwuzla and Z3, asked about terms.
 
 `Session` is the way every proof takes. It builds each term of a Builder once in each solver and keeps it, so a
-question that shares most of its terms with the last one costs next to nothing to pose. A question always goes
-to fresh solver objects: no answer depends on what was asked before.
+question that shares most of its terms with the last one costs next to nothing to pose.
+
+Z3, and Bitwuzla for all that may take long, get a new solver object for every question. The many short ones go to a Bitwuzla object
+that is kept as long as its Session (`Kept`). Its facts are assumptions that end with the question, so its answers mean the same. Whether
+it finds one within the limit depends on what it was asked before, and that is the same every time: a Session is about one region and
+never shared with another. No proof rests on it alone, since Z3 has to refute the same facts, or fewer of them.
 
 `smtlib` writes the same question as text, for people, for audits, and for the tests that compare the two ways.
+
+Limits are given in milliseconds and counted in steps. Bitwuzla asks now and then whether it should stop, always at the same places of
+the same search, and it says how many clauses it made. Z3 counts what it does (`rlimit`). So an answer is there or not whatever else the
+machine is doing, and it is the same one tomorrow. What a step and a clause cost was measured on 2400 questions about regions of Train and
+Val-1 (`Price`, `UNITS`). Seconds of the real clock only end what hangs, at PATIENCE times the limit: `CLOCK.overdue` counts how often
+that happened, and 0 means that nothing depended on time. The limit of a question is for both solvers together.
+
+`CLOCK` adds the steps up. Whoever wants to stop after a while reads it instead of `time`, and gets the same answer every time.
 """
+import contextlib
+import time
+
 import bitwuzla
 import z3
 from z3 import z3core as z
@@ -15,10 +30,289 @@ from .terms import closure, mask, table_value
 TIMEOUT_MS = 60000
 CORE_MS = 500  # for the SMT core of Z3, and for Bitwuzla to say which facts were needed
 EASY_MS = 30  # for Z3 on all facts, before it is given fewer
+NORMAL_MS = 250  # a question with less time than this goes without the slowest pass of Bitwuzla, see `_options`
+UNITS = 13000  # of Z3's rlimit in a millisecond, for its SMT core
+CLAUSE_MS, WEIGHT_MS = 3.7e-4, 2e-3  # what a clause costs it, and what is expected for a bit of `weight` before it is asked
+QUESTION_MS = 0.3  # what the easiest question costs
+PATIENCE, AT_LEAST = 30, 10000  # the real clock ends a question after so many times its limit, and not before so many ms
 
 
 class Unsupported(Exception):
     pass
+
+
+class Hung(TimeoutError):
+    """The real clock ran out, and not the counted one. What this ends might have an answer on another day."""
+
+
+class Clock:
+    """Milliseconds as they are counted here, by what was done and not by how long it took. Has the functions of `time` that
+    are used to measure how long something takes, and can stand in for it."""
+
+    def __init__(self):
+        self.ms, self.end, self.overdue = 0.0, float("inf"), 0
+
+    def spend(self, ms):
+        self.ms += ms
+        if self.ms > self.end:
+            raise TimeoutError("all steps are used up")
+
+    def monotonic(self):
+        return self.ms / 1000
+
+    process_time = perf_counter = monotonic
+
+    @contextlib.contextmanager
+    def within(self, seconds):
+        """A TimeoutError comes out of `spend` when so many counted seconds are over."""
+        old, self.end = self.end, min(self.end, self.ms + 1000 * seconds)
+        try:
+            yield
+        finally:
+            self.end = old
+
+    @contextlib.contextmanager
+    def apart(self):
+        """What is done inside costs nobody outside anything, and has no limit but its own."""
+        old, self.ms, self.end = (self.ms, self.end), 0.0, float("inf")
+        try:
+            yield
+        finally:
+            self.ms, self.end = old
+
+
+CLOCK = Clock()
+
+
+class Price:
+    """What a question costs Bitwuzla in ms. Its own counters say how often it rewrote something (`rewrites`) and how large the question
+    was as clauses (`literals`), and the terminator how many steps the search took. Those are cheaper the more there are, until there are
+    very many. Fitted to 2400 questions. Before it is asked, only its `weight` is known, and the clauses are an estimate."""
+    START, REWRITE, READ, CLAUSES, SEARCH, STEP, LATE = 0.35, 6.7e-4, 2.6e-4, 1.7e-4, 4.7e-4, 1.3e-3, 2e-9
+    MUCH, MOST, MANY = 40000, 12, 10000  # reading takes longer the larger a question is, up to `MOST` times `MUCH`; and the steps after which half of the clauses were seen
+
+    def __init__(self, bits, literals=None, rewrites=None):
+        self.literals = 5 * bits if literals is None else literals
+        self.start = self.START + self.READ * bits * min(bits / self.MUCH, self.MOST) + self.REWRITE * (bits / 10 if rewrites is None else rewrites) + self.CLAUSES * self.literals
+
+    def of(self, steps):
+        return self.start + self.SEARCH * self.literals * steps / (steps + self.MANY) + (self.STEP + self.LATE * steps) * steps
+
+    def steps(self, limit):
+        """How many of them are within so many ms."""
+        few, many = 0, 1
+        while self.of(many) <= limit:
+            few, many = many, 2 * many
+        while many - few > 1 + few // 50:
+            half = (few + many) // 2
+            few, many = (half, many) if self.of(half) <= limit else (few, half)
+        return few
+
+
+class Again(Price):
+    """The same for a solver that is kept, see `Kept`. What is new has to be turned into clauses. What is there makes the search slower,
+    but only up to a point, since most of it has nothing to do with the question. Fitted to 5600 questions."""
+    START, REWRITE, CLAUSES, STAY, SEARCH, STEP, LATE, MANY = 0.1, 1.5e-3, 2.5e-4, 7e-7, 2e-4, 4e-3, 0, 1000
+    IN_THE_WAY = 100000  # literals
+
+    def __init__(self, new, literals, rewrites):
+        self.literals = min(literals, self.IN_THE_WAY)
+        self.start = self.START + self.REWRITE * rewrites + self.CLAUSES * new + self.STAY * literals
+
+
+MIDDLE_MS, QUICK_MS = 300, 50  # questions with no more time than the first go to a solver that is kept. In a proof it gets half of the time and
+# no more than the second, and then a new one gets all there is: some need the passes that only a new one makes
+FULL, TIMES = 100000, 2  # a new one takes its place when it has so many literals and so many times what its first question needed: by then most of
+# them have nothing to do with what is asked, and are in the way
+TOO_MANY = 250000  # if the first question alone needs so many, it does not pay to keep a solver
+BITS = 6000  # of a question that nobody weighed
+TOO_LARGE = 2  # a question is not asked at all if to read it costs so many times its limit
+FIRST_LOOK = 6  # step at which it has begun to search, and it is seen how many clauses there are
+AT_ONCE = 60  # steps that cost next to nothing once the clauses are made
+
+
+def _digits(k):
+    """How many powers of two have to be added or subtracted to make k."""
+    return (k ^ 3 * k).bit_count()
+
+
+def weight(ts):
+    """About how many bits these terms compute."""
+    return _bits(closure(ts))
+
+
+def _bits(ts):
+    """The same for these terms alone. What is only wires counts nothing."""
+    n = 0
+    for t in ts:
+        op, w = t.op, t.w
+        if op == "lin":
+            n += w * len(t.args)
+            for k in t.val[1]:
+                if k & k - 1:
+                    n += 0.3 * w * min(_digits(k), _digits(-k & mask(w)))
+        elif op in ("xor", "ite", "and", "or", "shl", "lshr", "ashr"):
+            n += w * len(t.args)
+        elif op in ("eq0", "ult", "slt"):
+            n += t.args[0].w
+        elif op == "mul":
+            n += 0.05 * w * w
+        elif op in ("udiv", "urem", "sdiv", "srem"):
+            n += 0.15 * w * w
+    return n
+
+
+def _asked(s, limit, bits=BITS):
+    """What a Bitwuzla object answers within so many ms, counted in steps. How many that are is seen better once it has made clauses, and
+    more of them can come later."""
+    return _within(s, limit, Price(bits), lambda: _price(s, bits))
+
+
+def _within(s, limit, price, look_up, facts=()):
+    """The answer of `s`, with these facts assumed, if it takes no more than so many ms. `price`: what is expected, `look_up`: says
+    it again from what the solver has counted."""
+    n, look = 0, FIRST_LOOK
+    if price.start > TOO_LARGE * limit:
+        CLOCK.spend(QUESTION_MS)
+        return "unknown"
+    most, late = max(AT_ONCE, price.steps(limit)), time.monotonic() + max(AT_LEAST, PATIENCE * limit) / 1000
+
+    def enough():
+        nonlocal n, most, look
+        n += 1
+        if n == look:
+            most, look = max(AT_ONCE, look_up().steps(limit)), 4 * look
+        if n > most:
+            return True
+        if n & 63 or time.monotonic() < late:
+            return False
+        CLOCK.overdue += 1
+        return True
+    s.configure_terminator(enough)
+    r = _said(s.check_sat(*facts))
+    CLOCK.spend(look_up().of(min(n, most)))
+    return r
+
+
+def _price(s, bits):
+    count = s.statistics()
+    return Price(bits, *(int(count.get(k, 0)) for k in ("solver::bv::bitblast::cnf::num_literals", "rewriter::num_rewrites")))
+
+
+def _options(limit, wanted):
+    """For one question. The pass that puts sums and products in a normal form is left out where there is little time: it can take ten
+    times as long as all the rest."""
+    opts = bitwuzla.Options()
+    opts.set(wanted, True)
+    if limit < NORMAL_MS:
+        opts.set(bitwuzla.Option.PP_NORMALIZE, False)
+    return opts
+
+
+def _checked(s, limit, blast=False, bits=BITS):
+    """The same for a Z3 solver. It has a count of its own, and what it takes to make clauses comes on top of that. In its other way
+    (`blast`), one of its units takes longer for a large question."""
+    if blast:
+        start, units = 1, 7400 * (max(bits, 600) / 600) ** -0.2
+    else:
+        start, units = 0, UNITS
+        if WEIGHT_MS * bits > TOO_LARGE * limit:
+            CLOCK.spend(QUESTION_MS)
+            return "unknown"
+    s.set("rlimit", max(1, int((limit - start) * units)))
+    s.set("timeout", int(max(AT_LEAST, PATIENCE * limit)))
+    r = str(s.check())
+    if r == "unknown" and "timeout" in s.reason_unknown():
+        CLOCK.overdue += 1
+    st = s.statistics()
+    count = {k: st.get_key_value(k) for k in st.keys() if k in ("rlimit count", "mk clause")}
+    now = count.get("rlimit count", 0)  # of all that was asked in this context
+    used, s.ctx.used = now - getattr(s.ctx, "used", 0), now
+    CLOCK.spend(QUESTION_MS + start + max(0, used) / units + (0 if blast else CLAUSE_MS * count.get("mk clause", 0)))
+    return r
+
+
+# -- for code that talks to a solver by itself -----------------------------------------------------
+
+class Counted:
+    """Stands in for the module of a solver in code that sets limits in ms of the real clock (float_laws.py). Everything is as it was,
+    but for these limits, which are counted in steps."""
+
+    def __init__(self, module, **own):
+        self.__dict__.update(own, module=module)
+
+    def __getattr__(self, name):
+        return getattr(self.module, name)
+
+
+class _Options:
+    def __init__(self):
+        self.real, self.limit = bitwuzla.Options(), TIMEOUT_MS
+
+    def set(self, option, value):
+        if option == bitwuzla.Option.TIME_LIMIT_PER:
+            self.limit = value
+        else:
+            self.real.set(option, value)
+
+
+class _Bitwuzla:
+    ANSWERS = {"sat": bitwuzla.Result.SAT, "unsat": bitwuzla.Result.UNSAT, "unknown": bitwuzla.Result.UNKNOWN}
+
+    def __init__(self, tm, options):
+        self.real, self.limit, self.facts = bitwuzla.Bitwuzla(tm, options.real), options.limit, []
+
+    def assert_formula(self, *ts):
+        self.facts += ts
+        self.real.assert_formula(*ts)
+
+    def check_sat(self):
+        return self.ANSWERS[_asked(self.real, self.limit, _weight(self.facts))]
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+def _weight(ts):
+    """`weight` for terms of Bitwuzla. Rounding makes a floating-point operation large."""
+    n, seen, stack = 0, set(), list(ts)
+    while stack:
+        t = stack.pop()
+        if t.id() not in seen:
+            seen.add(t.id())
+            stack += t.children()
+            kind, sort = t.kind().name, t.sort()
+            if kind in FLOATS:
+                n += FLOATS[kind] * (sort.fp_exp_size() + sort.fp_sig_size() if sort.is_fp() else 64)
+            elif kind.startswith("BV_") and sort.is_bv():
+                n += sort.bv_size() * (0.05 * sort.bv_size() if kind == "BV_MUL" else 2)
+    return n
+
+
+FLOATS = {"FP_ADD": 30, "FP_SUB": 30, "FP_MUL": 100, "FP_DIV": 100, "FP_FMA": 200, "FP_SQRT": 100, "FP_REM": 200, "FP_RTI": 20, "FP_TO_FP_FROM_FP": 20,
+          "FP_TO_FP_FROM_SBV": 20, "FP_TO_FP_FROM_UBV": 20, "FP_TO_SBV": 20, "FP_TO_UBV": 20}  # bits for each bit of the result
+
+
+class _Z3:
+    ANSWERS = {"sat": z3.sat, "unsat": z3.unsat, "unknown": z3.unknown}
+
+    def __init__(self, *args, **more):
+        self.real, self.limit = z3.Solver(*args, **more), TIMEOUT_MS
+
+    def set(self, option, value):
+        if option == "timeout":
+            self.limit = value
+        else:
+            self.real.set(option, value)
+
+    def check(self):
+        return self.ANSWERS[_checked(self.real, self.limit, True)]
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+COUNTED = {"bitwuzla": Counted(bitwuzla, Options=_Options, Bitwuzla=_Bitwuzla), "z3": Counted(z3, Solver=_Z3)}
 
 
 # -- SMT-LIB -------------------------------------------------------------------------------------
@@ -166,20 +460,17 @@ def _xor_of(columns, i):
 
 
 def _run_bitwuzla(text, limit):
-    opts = bitwuzla.Options()
-    opts.set(bitwuzla.Option.TIME_LIMIT_PER, limit)
-    p = bitwuzla.Parser(bitwuzla.TermManager(), opts)
+    p = bitwuzla.Parser(bitwuzla.TermManager(), bitwuzla.Options())
     p.parse(text.replace("(check-sat)\n", ""), True, False)
-    return _said(p.bitwuzla().check_sat())
+    return _asked(p.bitwuzla(), limit, len(text) // 8)
 
 
 def _run_z3(text, limit):
     for make, limit in ((z3.SimpleSolver, min(limit, CORE_MS)), (None, limit)):
         ctx = z3.Context()
         s = make(ctx=ctx) if make else z3.SolverFor("QF_AUFBV", ctx=ctx)
-        s.set("timeout", limit)
         s.from_string(text)
-        r = str(s.check())
+        r = _checked(s, limit, not make)
         if r != "unknown":
             break
     return r
@@ -204,6 +495,43 @@ def _said(r):
 
 # -- the same, without text ----------------------------------------------------------------------
 
+class Kept:
+    """A Bitwuzla object that is asked again and again. Nothing is asserted: the facts of a question are assumed, for this question only.
+    So what it learned from one is true for all, and an answer means the same as from a new solver. How long it takes does depend on
+    what was asked before, which is the same every time, since all of it is about one region."""
+
+    def __init__(self, tm):
+        opts = bitwuzla.Options()
+        for option, value in (("PRODUCE_MODELS", True), ("PRODUCE_UNSAT_ASSUMPTIONS", True), ("PREPROCESS", False)):  # that would start from nothing each time
+            opts.set(getattr(bitwuzla.Option, option), value)
+        self.solver, self.literals, self.rewrites, self.known = bitwuzla.Bitwuzla(tm, opts), 0, 0, set()
+        self.first = 0  # literals of the first question
+
+    def ask(self, facts, limit, ts):
+        new, stack = {}, list(ts)
+        while stack:
+            t = stack.pop()
+            if t.id not in self.known and t.id not in new:
+                new[t.id] = t
+                stack += t.args
+        bits = _bits(new.values())
+        price = Again(5 * bits, self.literals + 5 * bits, bits / 10)
+        r = _within(self.solver, limit, price, self.price, facts)
+        if price.start <= TOO_LARGE * limit:  # if not, it was not asked
+            self.known.update(new)
+            self.literals, self.rewrites = self.count()
+            self.first = self.first or self.literals
+        return r
+
+    def count(self):
+        count = self.solver.statistics()
+        return [int(count.get(k, 0)) for k in ("solver::bv::bitblast::cnf::num_literals", "rewriter::num_rewrites")]
+
+    def price(self):
+        literals, rewrites = self.count()
+        return Again(literals - self.literals, literals, rewrites - self.rewrites)
+
+
 class InBitwuzla:
     """The operators of terms.py as Bitwuzla terms."""
     KIND = {"add": "BV_ADD", "sub": "BV_SUB", "mul": "BV_MUL", "shl": "BV_SHL", "lshr": "BV_SHR", "ashr": "BV_ASHR", "and": "BV_AND", "or": "BV_OR",
@@ -215,6 +543,7 @@ class InBitwuzla:
         self.tm = bitwuzla.TermManager()
         self.term, self.known = self.tm.mk_term, {}
         self.sort = self.tm.mk_bv_sort
+        self.kept = self.few = None
 
     def const(self, v, w):
         return self.tm.mk_bv_value(self.sort(w), v & mask(w))
@@ -262,24 +591,36 @@ class InBitwuzla:
     def sext(self, a, more):
         return self.term(bitwuzla.Kind.BV_SIGN_EXTEND, [a], [more])
 
-    def check(self, facts, limit):
-        opts = bitwuzla.Options()
-        opts.set(bitwuzla.Option.TIME_LIMIT_PER, limit)
-        opts.set(bitwuzla.Option.PRODUCE_MODELS, True)
-        self.last = s = bitwuzla.Bitwuzla(self.tm, opts)
+    def check(self, facts, limit, sure=False, ts=None):
+        """`ts`: the same facts as terms of a Builder, to see how much there is to do. `sure`: not only a solver that is kept is asked."""
+        self.few = None
+        if limit <= MIDDLE_MS and ts is not None and not (self.kept and self.kept.first > TOO_MANY):
+            r = self.briefly(facts, min(limit / 2, QUICK_MS) if sure else limit, ts)
+            if r != "unknown" or not sure:
+                return r
+        self.last = s = bitwuzla.Bitwuzla(self.tm, _options(limit, bitwuzla.Option.PRODUCE_MODELS))
         for f in facts:
             s.assert_formula(f)
-        return _said(s.check_sat())
+        return _asked(s, limit, BITS if ts is None else weight(ts))
 
-    def core(self, facts, limit):
+    def briefly(self, facts, limit, ts):
+        """The questions about one region are much alike. Here they all go to one solver, which makes clauses of a term only once and
+        keeps what it learned. An unsat comes with the facts it took (`few`)."""
+        if self.kept is None or self.kept.literals > max(FULL, TIMES * self.kept.first):
+            self.kept = Kept(self.tm)
+        self.last = self.kept.solver
+        r = self.kept.ask(facts, limit, ts)
+        if r == "unsat":
+            some = set(self.last.get_unsat_assumptions())
+            self.few = [i for i, f in enumerate(facts) if f in some]
+        return r
+
+    def core(self, facts, limit, bits=BITS):
         """The numbers of a few facts that cannot hold together, or None if it takes too long this time."""
-        opts = bitwuzla.Options()
-        opts.set(bitwuzla.Option.TIME_LIMIT_PER, limit)
-        opts.set(bitwuzla.Option.PRODUCE_UNSAT_CORES, True)
-        s = bitwuzla.Bitwuzla(self.tm, opts)
+        s = bitwuzla.Bitwuzla(self.tm, _options(limit, bitwuzla.Option.PRODUCE_UNSAT_CORES))
         for f in facts:
             s.assert_formula(f)
-        if s.check_sat() != bitwuzla.Result.UNSAT:
+        if _asked(s, limit, bits) != "unsat":
             return None
         some = set(s.get_unsat_core())
         return [i for i, f in enumerate(facts) if f in some]
@@ -364,14 +705,13 @@ class InZ3:
     def sext(self, a, more):
         return self.keep(z.Z3_mk_sign_ext(self.c, more, a))
 
-    def check(self, facts, limit, blast=False):
+    def check(self, facts, limit, blast=False, ts=None):
         """The plain SMT core is faster on most questions, and settles many about arrays that the bit-blasting tactic
         (`blast`) cannot. That one in turn can take no time where the core never ends."""
         s = z3.Solver(z.Z3_mk_solver_for_logic(self.c, self._name("QF_AUFBV")) if blast else z.Z3_mk_simple_solver(self.c), self.owner)
-        s.set("timeout", limit)
         for f in facts:
             z.Z3_solver_assert(self.c, s.solver, f)
-        return str(s.check())
+        return _checked(s, limit, blast, BITS if ts is None else weight(ts))
 
 
 def _lower(to, t, a, inner, exact):
@@ -458,6 +798,7 @@ class Session:
         self.solvers = {}  # class -> (solver, {(term id, tables spelled out?) -> its term})
         self.asked = {}  # question -> (answer, time limit it was given)
         self.calls = 0  # questions that reached a solver
+        self.learned = 0  # samples that verify.py made from answers
         self.new = False  # was the last answer given just now?
 
     def _terms(self, kind, ts, exact):
@@ -480,7 +821,7 @@ class Session:
     def ask(self, kind, ts, exact, limit, *how):
         to, facts = self._terms(kind, ts, exact)
         self.calls += 1
-        return to.check(facts, limit, *how)
+        return to.check(facts, limit, *how, ts=ts)
 
     def refute(self, ts, exact, limit):
         """Can all of these be 1 at once? 'unsat' only if both solvers say no. Without `exact`, a constant table is an
@@ -492,20 +833,24 @@ class Session:
             if r != "unknown" or limit <= given:
                 return r
         self.new = True
-        r = self.ask(InBitwuzla, ts, exact, limit)
-        if r == "unsat":
-            r = self._second(ts, exact, limit)
+        start = CLOCK.ms
+        r = self.ask(InBitwuzla, ts, exact, limit, True)
+        if r == "unsat":  # Z3 gets what is left. What takes the two of them longer is better asked in another way
+            r = self._second(ts, exact, int(max(min(limit, CORE_MS), limit - CLOCK.ms + start)))
         self.asked[key] = r, limit
         return r
 
     def _second(self, ts, exact, limit):
-        """Z3 on what Bitwuzla refuted, in both of its ways. Most facts have no part in it. If the whole is not easy,
-        Bitwuzla names a few that are enough, and if Z3 refutes those, it refutes all."""
-        r = _agree(self.ask(InZ3, ts, exact, min(limit, EASY_MS)))
+        """Z3 on what Bitwuzla refuted, in both of its ways. Most facts have no part in it. Bitwuzla names a few that are enough, at
+        once or if the whole is not easy, and if Z3 refutes those, it refutes all."""
+        few = self.solvers[InBitwuzla][0].few
+        some = ts if few is None else [ts[i] for i in few]
+        r = _agree(self.ask(InZ3, some, exact, min(limit, EASY_MS)))
         if r == "unknown" and limit > EASY_MS:
-            to, facts = self._terms(InBitwuzla, ts, exact)
-            core = to.core(facts, min(limit, CORE_MS))
-            some = [ts[i] for i in core] if core is not None else ts
+            if few is None:
+                to, facts = self._terms(InBitwuzla, ts, exact)
+                core = to.core(facts, min(limit, CORE_MS), weight(ts))
+                some = [ts[i] for i in core] if core is not None else ts
             for blast, most in ((False, min(limit, CORE_MS)), (True, limit)):
                 r = r if r != "unknown" else _agree(self.ask(InZ3, some, exact, most, blast))
         return r
@@ -515,6 +860,10 @@ class Session:
         about symbols: what memory contains has no name, and an unknown table is not the real one."""
         if any(t.uses("select") or t.uses("lut") and not exact for t in ts) or InBitwuzla not in self.solvers:
             return None
+        return self.values(ts)
+
+    def values(self, ts):
+        """The same for any question. With other memory or another table, they need not be an example."""
         to, done = self.solvers[InBitwuzla]
         out = {}
         for t in closure(ts):

@@ -35,7 +35,6 @@ import contextlib
 import dataclasses
 import functools
 import itertools
-import time
 
 from . import branches, cases, hacks, laws, mixers, schema, verify
 from .cases import MOST
@@ -43,10 +42,11 @@ from .claims import VarlenLaw
 from .hacks import FAST_PATH, WHOLE, Candidate, RegionHack
 from .laws import LIMIT, Refused, need
 from .mixers import Second, Worded, join, promised, widen
-from .solvers import Unsupported
-from .terms import Inputs, mask
-from .verify import closure, falsified
+from .solvers import CLOCK, Unsupported
+from .terms import mask
+from .verify import Inputs, closure, falsified
 
+mixers.time = CLOCK  # its limit is on the counted clock as well, see hacks.py
 UNITS = 16  # of one code
 MORE = 20  # seconds for a claim, on top of what a Law has: there are two proofs
 
@@ -237,8 +237,9 @@ class Coded(Worded):
         if not hasattr(self, "plain") or not self.sets:
             return ts
         facts = [f for f in facts if f.op != "const"]
-        about = set().union(*map(self.b.symbols, facts)) & self.sets
-        while about:
+        about, met = set().union(*map(self.b.symbols, facts)) & self.sets, set()
+        while about and (now := tuple(t.id for t in ts)) not in met:  # two forms can turn into each other for ever
+            met.add(now)
             known = {}
             for c in closure(ts):
                 if c.w == 1 and c.op in ("and", "or", "xor", "ite") and c.id not in whole and 1 <= len(self.b.symbols(c)) <= 2 and self.b.symbols(c) <= about:
@@ -447,23 +448,50 @@ def parts(region, claim, hack):
 # -- finding -------------------------------------------------------------------------------------
 # Nothing below is trusted.
 
-SECONDS = 40  # for the claims about one region, all tries together
+SECONDS = 5  # counted, for the claims about one region, all tries together. The slowest one that was found took 3.3
 PLENTY = 96  # rows that a formula is fitted to
-LARGE = 4000  # nodes
+LARGE = 600  # nodes. The largest loop that was ever explained like this has 392
+
+
+class Noted(dict):
+    """A dict that counts how often it was changed."""
+    version = 0
+
+    def __setitem__(self, k, v):
+        self.version += 1
+        super().__setitem__(k, v)
+
+    def setdefault(self, k, v):
+        if k not in self:
+            self[k] = v
+        return self[k]
+
+    def pop(self, *args):
+        self.version += 1
+        return super().pop(*args)
+
+    def __ior__(self, other):
+        self.version += 1
+        return super().__ior__(other)
 
 
 class Scout(Coded, branches.Wording):
     """The checker as a finder uses it: samples decide, and there is an eye for codes."""
 
     def __init__(self, contract, parts):
-        self.reread, self.met, self.spoken, self.sets = {}, set(), {}, set()
+        self.reread, self.met, self.spoken, self.sets, self.sized = {}, set(), {}, set(), 0
         super().__init__(contract, parts)
+        self.whole = Noted(self.whole)
         self.codes, self.extra, self.fitted, self.readings, self.asked_for = [], (), {}, [], set()
 
-    def size(self, ts, seen=None):
-        """Counted anew each time. `Wording` remembers it for as long as the same values have names, but here a reading or a word
-        makes a value shorter as well."""
-        return laws.Reader.size(self, ts, seen)
+    def heard(self):
+        """As in `Wording`, but here a reading or a word makes a value shorter as well."""
+        now = getattr(self.whole, "version", None)
+        if now is None:  # not even begun
+            return {}
+        if now != self.sized:
+            self.sized, self.sizes = now, {}
+        return super().heard()
 
     def shorter(self, t, form, extra=()):
         self.extra = extra
@@ -863,7 +891,7 @@ class Scout(Coded, branches.Wording):
 
     # -- fitting formulas to samples -------------------------------------------------------------
     def rows_where(self, facts, most=PLENTY):
-        """Samples in which these facts hold, of every length of every code."""
+        """Samples in which these facts hold, of every length of every code. The newest, since what spoke against the last claim is there."""
         b = self.b
         some = b.where([*self.hyps, *facts])
         rows = [j for j in range(b.many) if some >> j & 1]
@@ -873,7 +901,7 @@ class Scout(Coded, branches.Wording):
             for j in rows:
                 kinds[tuple(c[j] for c in columns)].append(j)
             share = max(2, most // len(kinds))
-            rows = sorted(j for part in kinds.values() for j in part[:share])
+            rows = sorted(j for part in kinds.values() for j in part[-share:])
         return [b.samples.rows[j] for j in rows]
 
     def sums(self, t, facts):
@@ -1071,6 +1099,7 @@ class Search(branches.Splitter):
     def __init__(self, contract, calls=(), until=float("inf")):
         self.calls, self.name_forms = calls, {}
         self.told, self.sets, self.wide = {}, set(), False  # id of a value -> its formula, conditions about sets of bytes, look at more than the nodes
+        self.together = False  # look only for what can be said without cases
         super().__init__(contract, calls, until)
         self.t.find_codes()
 
@@ -1111,7 +1140,7 @@ class Search(branches.Splitter):
 
     def said_in(self, facts):
         """All that has to be said in a case, as far as it is short by now."""
-        t, t.strict, t.found, t.spoken, t.start = self.t, False, {}, {}, time.monotonic()
+        t, t.strict, t.found, t.spoken, t.start = self.t, False, {}, {}, CLOCK.monotonic()
         try:
             t.case(0, facts or [self.b.const(1, 1)], {})
         except Refused:
@@ -1183,19 +1212,32 @@ class Search(branches.Splitter):
         return None
 
     def search(self):
-        found = self.within(branches.STEP, self.split) or self.within(branches.AGAIN, self.in_one)
+        if self.together:
+            return self.within(branches.STEP, self.in_one)
+        found = self.within(branches.STEP, self.split) or self.within(branches.STEP, self.in_one)
         for more in ("count", "value"):  # a name for how many units there are, and one for what they say
             if not found:
                 names = [c[more] for c in self.t.codes if more in c and c[more] not in self.names]
                 if names and self.name([*self.names, *names]):
-                    found = self.within(branches.AGAIN, self.split)
+                    found = self.within(branches.STEP, self.split)
         if not found:
             self.within(branches.STEP, self.name_steps)
             for few in (0, branches.FEW) if self.names else ():
-                found = found or self.within(branches.AGAIN, self.split, few)
+                found = found or self.within(branches.STEP, self.split, few)
             while not found and self.stuck and self.within(branches.STEP, self.give_name):
                 found = self.within(branches.STEP, self.split)
         return found
+
+    def retell(self, claim):
+        """The same cases and names, with formulas that no sample speaks against by now."""
+        need(self.name(claim.names), "the names are not short")
+        found = []
+        for c in claim.cases:
+            facts = [self.t.formula(x) for x in c["when"]]
+            self.node.update((t.id, x) for t, x in zip(facts, c["when"]))
+            found.append((facts, c["forms"]))
+        self.t.unknown, self.t.until = 0, self.until
+        return self.words(found)
 
     def words(self, found):
         t, codes = self.t, []
@@ -1229,11 +1271,14 @@ class Search(branches.Splitter):
         return claim
 
 
-def explain(contract, calls=(), until=float("inf")):
-    """A VarlenLaw without parts that nothing speaks against so far, or None."""
+def explain(contract, calls=(), until=float("inf"), known=None, together=False):
+    """A VarlenLaw without parts that nothing speaks against so far, or None. `known`: one with the right cases, to be told once more.
+    `together`: only one that needs no cases."""
     try:
         with laws.deep():
-            return Search(contract, calls, until).claim()
+            s = Search(contract, calls, until)
+            s.together = together
+            return s.claim() if known is None else s.retell(known)
     except (Refused, Unsupported, KeyError, ValueError, RecursionError):
         return None
 
@@ -1250,20 +1295,24 @@ class VarlenHack(RegionHack):
         return next(iter(self.propose_all(region)), None)
 
     def propose_all(self, region):
-        calls, inside = [i for i, e in enumerate(region.contract["effects"]) if e["kind"] in schema.CALLS], []
-        for i, child in zip(calls, region.children):
-            claim = branches.in_full(child)
-            if claim is None:
-                return
-            inside.append((i, claim))
-        said, until = [], time.process_time() + SECONDS
+        return (Candidate(self.name, dataclasses.replace(claim, parts=parts)) for claim, parts in branches.with_parts(region, self.around(region)))
+
+    def around(self, region):
+        """What can be said about the region if nothing is known about those that it runs."""
+        calls = [i for i, e in enumerate(region.contract["effects"]) if e["kind"] in schema.CALLS]
+        said, until = [], CLOCK.process_time() + SECONDS
         for _ in range(branches.TRIES):
-            claim = explain(region.contract, calls, until)
+            claim = explain(region.contract, calls, until, said[-1]) if said else None  # mostly only a formula was wrong
             if claim is None or claim in said:
-                return
+                claim = explain(region.contract, calls, until)
+            if claim is None or claim in said:
+                break
             said.append(claim)
-            for one in (claim, dataclasses.replace(claim, codes=())) if claim.codes else (claim,):
-                yield Candidate(self.name, dataclasses.replace(one, parts=tuple(inside)))
+            yield from (claim, dataclasses.replace(claim, codes=())) if claim.codes else (claim,)
+        if any(len(claim.cases) > 1 for claim in said):  # the checker does not see that it comes to these cases. It may not need them
+            claim = explain(region.contract, calls, until, together=True)
+            if claim is not None and claim not in said:
+                yield claim
 
 
 PLUGINS = (VarlenHack(),)

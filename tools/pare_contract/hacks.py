@@ -26,9 +26,11 @@ A region can carry what pare-scan saw (scan.py). Plug-ins then do not ask about 
 does not know about it.
 
 `prove` stops at the first proof. `discover` asks every plug-in, algebra.py, isa_cover.py and
-acyclic_hacks.py included, and returns everything that got through the gate.
+acyclic_hacks.py included, and returns everything that got through the gate. `Search` does the same with a budget for each plug-in,
+and what it finds depends on nothing but the region: not on time, and not on what was asked before.
 """
 import abc
+import contextlib
 import dataclasses
 import json
 import sys
@@ -39,7 +41,11 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pare_contract import cases, claims, laws, proof_cache, recognize, region as regions, schema, verify  # noqa: E402
+from pare_contract.solvers import CLOCK, COUNTED, Hung  # noqa: E402
 
+laws.time = CLOCK  # its limit is on the counted clock as well. That module takes the time from nowhere else
+laws.DEAD_MS = 1000  # of 85 conditions that were proved never to change, four took longer than 700, and as many again were never proved
+BUDGET = 90  # seconds on that clock for each plug-in of a `Search`
 
 FAST_PATH = "stays on fast path (no fallback call)"
 FLOAT = "computes with floating point, which the checker takes for any value: nothing can be said about the region as a whole"
@@ -100,7 +106,10 @@ def from_words(x):
 
 def gate(region, candidate):
     """The only way to a ProofResult with proved=True. With a proof cache, a claim that went through before, word for word
-    and about the same contracts, is not proved again. The JSON of the region is checked every time."""
+    and about the same contracts, is not proved again. The JSON of the region is checked every time.
+
+    During a `Search`, what is claimed about its region is always proved, since a refuted claim leaves an input behind that the plug-ins
+    learn from. What is claimed about any other region is proved on the side, which leaves nothing behind."""
     try:
         schema.validate(region.contract)
         words = in_words(candidate.claim)
@@ -109,7 +118,20 @@ def gate(region, candidate):
         return _judge(region, candidate)  # which says what is wrong with it
     write = lambda p: [p.proved, p.reason, p.requires, p.queries, p.rewritten, p.summary]  # noqa: E731
     read = lambda x: ProofResult(x[0], x[1], region.id, region.digest, candidate, tuple(x[2]), *x[3:])  # noqa: E731
-    return proof_cache.answer(lambda: _judge(region, candidate), *question, write=write, read=read)
+    if not _here:
+        return proof_cache.answer(lambda: _judge(region, candidate), *question, write=write, read=read)
+    if region.digest in _here:
+        p, cache = _judge(region, candidate), proof_cache.current()
+        if cache is not None:
+            cache.put({"is": write(p)}, *question)
+        return p
+    try:
+        with verify.aside(BUDGET), here(None):
+            return proof_cache.answer(lambda: _judge(region, candidate), *question, write=write, read=read)
+    except Hung:
+        raise
+    except TimeoutError:
+        return ProofResult(False, "takes too long to prove", region.id, region.digest, candidate)
 
 
 def _judge(region, candidate):
@@ -182,6 +204,7 @@ class RegionHack(abc.ABC):
     one = False  # True: the first proof says it all, later candidates are only a second try
     whole = False  # True: what it says is about everything the region does
     last = False  # True: only asked if nobody before it could say everything
+    purse = None  # ms for goals that stay open, see `Search.turn`. None: what a proof gets anyway
     floats = False  # True: has something to say about the integers of a region that also computes with floating point
 
     def __init_subclass__(cls, **options):
@@ -235,6 +258,71 @@ def ask(h, region, proofs, refused):
     except Exception as e:
         return f"{h.name}: {e!r}"
     return None
+
+
+LARGE_FLOAT = 1000  # nodes. In a larger region nothing was ever found out about floating point. The largest one that was explained has 640
+_here = set()  # digests of the region that a `Search` is about, as it is and with fewer claims
+
+
+@contextlib.contextmanager
+def here(region):
+    """Until the end of this, a search is about this region, or about none."""
+    global _here
+    old, _here = _here, set() if region is None else {region.digest}
+    try:
+        yield
+    finally:
+        _here = old
+
+
+class Search:
+    """All that the plug-ins have to say about one region. Each has BUDGET seconds of the counted clock (solvers.CLOCK) to itself.
+    To be used with a fresh builder and inside `here(region)`."""
+
+    def __init__(self, region):
+        self.asked, self.region, self.sound = region, None, False  # `region`: with the claims that are proved, see `settled`
+        self.proofs, self.refused, self.over, self.errors = [], [], [], []
+
+    def turn(self, name, fn, purse=None):
+        """fn(), or None and True if that takes too long. `purse`: ms for goals that stay open, see `verify.prove`."""
+        verify.builder().wasted = 0 if purse is None else max(0, verify.PURSE * verify.TIMEOUT_MS - purse)
+        try:
+            with CLOCK.within(BUDGET):
+                return fn(), False
+        except Hung:
+            raise
+        except TimeoutError:
+            return None, True
+
+    def settle(self, region):
+        """`region.settled()`, worked out with the builder in use: what is proved on the way is needed again and again."""
+        _here.add(region.digest)
+        verify.settle(region.contract, check=verify.check_here)
+        out = region.settled()
+        _here.add(out.digest)
+        return out
+
+    def begin(self):
+        """A loop whose own check does not finish is tried once more without trip counts: that contract says less, and what is proved
+        about it is true all the same."""
+        r = self.asked
+        self.region, late = self.turn("check", lambda: self.settle(r))
+        if late and r.is_loop:
+            counts = [("count", i) for i in range(len(r.contract["trip"]["counted_exits"]))]
+            self.region, _ = self.turn("check without counts", lambda: self.settle(r.weaker(verify._without(r.contract, counts))))
+        self.sound = self.region is not None and self.region.check().ok
+        return self.sound
+
+    def ask(self, hacks, enough=lambda proofs: False):
+        for h in hacks:
+            if h.name == "float_laws" and len(self.region.contract["body"]["nodes"]) > LARGE_FLOAT:
+                continue
+            purse = h.purse if h.whole else laws.DEAD_MS  # if one condition cannot be settled in that time, hardly any after it can
+            error, late = self.turn(h.name, lambda: ask(h, self.region, self.proofs, self.refused), purse)
+            self.over += [h.name] if late else []
+            self.errors += [error] if error else []
+            if enough(self.proofs):
+                return
 
 
 def discover(region, hacks=None):
@@ -367,11 +455,22 @@ class Families(RegionHack):
 HACKS = (SmallTable(), Families())
 
 
+def about_all():
+    """The plug-ins that explain a region as a whole, from those that say most and take least time to those that say least and take most.
+    Those marked `last` are not asked any more once somebody has explained it."""
+    from pare_contract import acyclic_hacks, algebra, branches, float_laws, mixers, varlen
+    vars(float_laws).update(COUNTED)  # it has limits of its own, see solvers.py
+    return (*HACKS, algebra.LoopAlgebra(), acyclic_hacks.StraightLine(), *mixers.PLUGINS, *float_laws.PLUGINS, branches.Branches(), branches.Composed(), *varlen.PLUGINS)
+
+
+def about_parts():
+    """The plug-ins that say something about single expressions and conditions. They are always asked."""
+    from pare_contract import acyclic_hacks, isa_cover
+    return acyclic_hacks.BranchlessCodec(), isa_cover.ISACover(), acyclic_hacks.DeadGuardElim()
+
+
 def everything():
-    """The plug-ins above and the general ones, which import this file."""
-    from pare_contract import acyclic_hacks, algebra, branches, float_laws, isa_cover, mixers, varlen
-    return (*HACKS, algebra.LoopAlgebra(), acyclic_hacks.StraightLine(), branches.Branches(), branches.Composed(), *mixers.PLUGINS, *varlen.PLUGINS, *float_laws.PLUGINS,
-            acyclic_hacks.BranchlessCodec(), isa_cover.ISACover(), acyclic_hacks.DeadGuardElim())
+    return (*about_all(), *about_parts())
 
 
 def main(argv):
