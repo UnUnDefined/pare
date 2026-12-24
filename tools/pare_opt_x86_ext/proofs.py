@@ -1,0 +1,628 @@
+#!/usr/bin/env python3
+"""Proofs behind the loops that llvm-plugin/pare_x86_ext.cpp rewrites. Bitwuzla and Z3 both have to agree to everything.
+`planner.py` asks for them, loop by loop. What the instructions mean is checked in `meaning.py`.
+
+  turn      One turn of the loop, as the contract of layer 1 has it, is what the plugin says it is: what it writes and where, what it
+            carries on, which conditions keep it in the loop. `planner.Check`; it needs the contract.
+  block     The machine code of a block does W of these turns, for all data and all values from outside. It reads and writes nothing
+            else. With data that can end the loop: it says so if one of its turns ends it. `block`
+  entrance  The conditions that the plugin puts in front of the fast loop are enough: for every turn that it allows, every counting
+            condition holds, all other conditions hold, and no two areas share a byte unless both are only read. Read from the
+            LLVM IR that the plugin itself emits. `entrance`
+  order     Turns may be done together: none of them reads what an earlier one wrote, and each writes its own bytes. `order`
+  page      When data can end the loop, a block stays inside a page of which the loop itself reads a byte. For that it may do some turns
+            twice, so nothing that a turn reads may be written by the loop. `page`
+  copy      The copy kernel is dst[i] = dst[i - dist], one byte after the other, for every length and distance. `copy`
+
+Not proved, only tested: that LLVM compiles a block next to other code to the same thing as alone; what `lower` does around these pieces
+(the phis behind the fast loop, the branches); and what is taken from LLVM's own analyses (a fixed address may be read before the loop,
+two areas have nothing in common). `test_pare_opt_x86_ext.py` compares some hundred random loops with rustc's own code for that reason.
+"""
+import concurrent.futures
+import hashlib
+import json
+import random
+import re
+import struct
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+
+import iced_x86 as iced  # noqa: E402
+import z3 as z  # noqa: E402
+from pare_opt_x86_ext import kernels, machine, turns  # noqa: E402
+from pare_opt_x86_ext.machine import I, M, X, Z3  # noqa: E402
+from pare_x86_core import elf, solver  # noqa: E402
+from pare_x86_core.solver import bv, conj, disj, extract, from_bytes, require  # noqa: E402
+
+JOBS = 2
+solver.default_jobs = lambda: 1  # whole proofs run side by side
+MOST = 1 << 56  # turns: `turnsOf` in the plugin
+ONE = bv(1, 1)
+ARGS = (X.RDI, X.RSI, X.RDX, X.RCX, X.R8, X.R9)
+BUDGET_MS = 40000
+
+
+HERE = (Path(__file__), Path(machine.__file__), Path(turns.__file__), ROOT / "tools/pare_x86_audit/binary_check.py")
+
+
+def key(files):
+    """What a proof depends on besides its subject."""
+    h = hashlib.sha256()
+    for f in (*files, *sorted((ROOT / "tools/pare_x86_core").glob("*.py"))):
+        h.update(f.read_bytes())
+    return h.hexdigest()
+
+
+def remembered(name, subject, prove, files=HERE):
+    """The answer of `prove` for this subject, from the disk if these very files gave it before. Only what is proved is kept."""
+    path = machine.OUT / "proofs" / kernels.sha(json.dumps([key(files), name, subject], sort_keys=True))[:32]
+    if path.exists():
+        return json.loads(path.read_text())
+    r = prove()
+    row = {"name": name, "proved": r.verified, "queries": r.details.get("queries", 0), "seconds": round(r.elapsed_ms / 1000, 1), "why": str(r.details.get("error") or r.details.get("failed") or "")}
+    if r.verified:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(row))
+    return row
+
+
+# -- a block does W turns -------------------------------------------------------------------------------------------------
+
+def extent(s, turns_, lo=None, hi=None):
+    """The bytes [from, to) of a stream that this many turns touch, seen from byte 0 of the first one."""
+    lo, hi, far = s["lo"] if lo is None else lo, s["hi"] if hi is None else hi, (turns_ - 1) * s["stride"]
+    return min(lo, lo + far), max(hi, hi + far)
+
+
+def sliced(hi, lo, x):
+    """Bits of a term, taken from the operands of bitwise operations, a whole byte at a time."""
+    kind = x.decl().kind()
+    if kind not in (z.Z3_OP_BXOR, z.Z3_OP_BOR, z.Z3_OP_BAND) or x.num_args() != 2 or x.size() == 8:
+        return extract(hi, lo, x)
+    low, parts = lo // 8 * 8, []
+    for at in range(low, min(hi + 1, x.size()), 8):
+        a, b = (sliced(min(at + 7, x.size() - 1), at, y) for y in x.children())
+        parts.append(a ^ b if kind == z.Z3_OP_BXOR else a | b if kind == z.Z3_OP_BOR else a & b)
+    return extract(hi - low, lo - low, from_bytes(parts))
+
+
+def parts_of(roots):
+    """All parts of some terms, each once, arguments first: `solver.subterms` for many terms that share most of what they are."""
+    out, seen, stack = [], set(), [(r, None) for r in reversed(roots)]
+    while stack:
+        x, args = stack.pop()
+        if args is not None:
+            out.append((x, x.decl().kind(), args))
+        elif x.get_id() not in seen:
+            seen.add(x.get_id())
+            args = x.children()
+            stack.append((x, args))
+            stack += [(a, None) for a in args]
+    return out
+
+
+def narrow(roots):
+    """The same terms, with bits taken from the operands of bitwise operations instead of from their results. Then a byte of a vector
+    does not mention the other bytes."""
+    new = {}
+    for x, kind, args in parts_of(roots):
+        now = [new[a.get_id()] for a in args]
+        if kind == z.Z3_OP_EXTRACT:
+            new[x.get_id()] = sliced(*x.decl().params(), now[0])
+        else:
+            new[x.get_id()] = x if all(a.eq(b) for a, b in zip(args, now)) else x.decl()(*now) if kind != z.Z3_OP_CONCAT else z.Concat(*now)
+    return [new[r.get_id()] for r in roots]
+
+
+def renamed(x, prefix="stream"):
+    """The same question about any bytes: what the streams hold gets names in the order in which it is met. So the same table looked up
+    in a hundred places is one question."""
+    names = [y for y, kind, args in solver.subterms(x) if kind == z.Z3_OP_UNINTERPRETED and not args and str(y).startswith(prefix)]
+    return z.substitute(x, *[(y, z.BitVec(f"any{i}", y.size())) for i, y in enumerate(names)])
+
+
+def seems(question):
+    """Does it hold for a few hundred random inputs?"""
+    run, rng = solver.Evaluator([question]), random.Random(2)
+    widths = {str(x): x.size() for x, kind, args in parts_of([question]) if kind == z.Z3_OP_UNINTERPRETED and not args}
+    return all(run.run({k: rng.getrandbits(w) for k, w in widths.items()})[0] for _ in range(400))
+
+
+def equal_parts(wanted, given, roots):
+    """{number of a wanted byte: [(a part of `roots`, which of its bytes)]}, where they are the same for some random inputs with
+    given[number]. Only a guess: what is used of it is proved."""
+    parts, widths = {}, {}
+    for x, kind, args in parts_of([*wanted, *given, *roots]):
+        if kind == z.Z3_OP_UNINTERPRETED and not args:
+            widths[x.decl().name()] = x.size() if z.is_bv(x) else 1
+    for x, kind, args in parts_of(roots):
+        if args and z.is_bv(x) and (x.size() == 8 or x.size() in (64, 128, 256) and kind != z.Z3_OP_CONCAT):
+            parts[x.get_id()] = x
+    parts = list(parts.values())
+    try:
+        run = solver.Evaluator([*wanted, *given, *parts])
+    except solver.Reject:  # floating point has no value here
+        return {}
+    rng, n = random.Random(1), len(wanted)
+    marks = list(zip(*[run.run({k: rng.getrandbits(w) for k, w in widths.items()}) for _ in range(32)]))
+    places, found = {}, {}
+    for x, m in zip(parts, marks[2 * n:]):
+        for b in range(x.size() // 8):
+            places.setdefault(tuple(v >> 8 * b & 255 for v in m), []).append((x, b))
+    for i in range(n):
+        good = tuple(k for k, ok in enumerate(marks[n + i]) if ok)
+        if len(good) >= 8:
+            if good not in found:
+                found[good] = {}
+                for m, at in places.items():
+                    found[good].setdefault(tuple(m[k] for k in good), []).extend(at)
+            yield i, found[good].get(tuple(marks[i][k] for k in good), [])
+
+
+def block_queries(turn, spec, code):
+    w, streams, tables = spec["lanes"], turn.streams, turn.tables
+    name = spec["name"]
+    pointers = z.BitVecs(" ".join(["numbers", *(f"stream{i}" for i in range(len(streams))), *(f"table{i}" for i in range(len(tables)))]), 64)
+    require(len(pointers) <= 6, "too many arguments")
+    regions = [I.Region("numbers", pointers[0], 8 * len(spec["numbers"]), word=8)]
+    for i, s in enumerate(streams):
+        lo, hi = extent(s, w)
+        reads = (lo, hi) if not turn.d["stop"] or i != turn.d["paged"][0] else (spec["low"], spec["high"])
+        # A stream that is only written must not be read, and the other way round.
+        regions.append(I.Region(f"stream{i}", pointers[1 + i], hi - lo, writable=s["writes"], reads=(reads if s["reads"] else (0, 0),), writes=((lo, hi) if s["writes"] else (0, 0),)))
+    for i, t in enumerate(tables):
+        regions.append(I.Region(f"table{i}", pointers[1 + len(streams) + i], max(t["size"], 16)))
+    proof = I.Bounded(I.Program(code), name, dict(zip(ARGS, pointers)), regions)
+    # The calling convention: rsp + 8 is a multiple of 16 when a function starts.
+    proof.start.env.regions["stack"] = I.Region("stack", proof.entry[X.RSP] - bv(1016), 1016, writable=True, align=16, unset=lambda d: True)
+    (st,) = proof.paths()
+    env, first = st.env, None
+    atoms = {}
+    for k, node in enumerate(spec["numbers"]):
+        v = env.initial("numbers", 8 * k, 8)
+        if node < 0:
+            first = v
+        else:
+            atoms[node] = extract(turn.nodes[node]["w"] - 1, 0, v)
+    memos = [{} for _ in range(w)]
+    cut = {}  # (turn, load) of a lookup -> a symbol of its own
+
+    def value(lane, node):
+        """The formula of a node in one of these turns. Memory is what it was before the block."""
+        def leaf(j, n):
+            if j in atoms:
+                return atoms[j]
+            if n["op"] == "turn":
+                require(first is not None, "the block does not know the turn")
+                return extract(n["w"] - 1, 0, first + bv(lane))
+            if n["op"] == "load":
+                kind, k, at = turn.place(j)
+                if kind == "stream":
+                    return env.initial(f"stream{k}", at + lane * streams[k]["stride"], n["w"] // 8)
+                if (lane, j) in cut:
+                    return cut[lane, j]
+                size = tables[k]["size"]
+                rows = [env.initial(f"table{k}", e, 1) for e in range(size)]
+                index = value(lane, at)
+                return X.mux(rows + [rows[-1]] * ((1 << (size - 1).bit_length()) - size), extract(max((size - 1).bit_length(), 1) - 1, 0, index)) if size > 1 else rows[0]
+            require(n["op"] not in ("sym", "init", "start"), f"the block does not know node {j}")
+            return None
+        return turn.value(Z3, node, leaf, memos[lane])
+
+    stop = lambda lane: [value(lane, g["node"]) == bv(0 if g["is"] else 1, 1) for g in turn.d["stop"]]  # noqa: E731
+    written = {(out["stream"], off + lane * streams[out["stream"]]["stride"]): env.read(f"stream{out['stream']}", off + lane * streams[out["stream"]]["stride"], turn.nodes[node]["w"] // 8)
+               for out in turn.d["outs"] for off, node in out["elements"] for lane in range(w)}
+    *rest, rax = narrow([*written.values(), st.gpr[X.RAX]])
+    written = dict(zip(written, rest))
+    # A table row by row, found by shuffles, and the same table found by an index: that is one question for each lookup. Everywhere
+    # else a byte from a table is a symbol, the same one on both sides. That makes the other questions small, and says more than needed.
+    looked = [j for j, n in enumerate(turn.nodes) if n["op"] == "load" and n["w"] == 8 and turn.place(j)[0] == "table" and tables[turn.place(j)[1]]["size"] > 1]
+    swaps = []
+    if looked:
+        terms = {(lane, j): value(lane, j) for lane in range(w) for j in looked}
+        within = lambda lane, j: z.ULT(value(lane, turn.place(j)[2]), bv(tables[turn.place(j)[1]]["size"]))  # noqa: E731
+        questions, bytes_of = {}, {}  # number of a part -> the part, {byte: symbol}
+        for k, alike in equal_parts(list(terms.values()), [within(*x) for x in terms], [*written.values(), rax]):
+            (lane, j), term = list(terms.items())[k]
+            index, size, here = value(lane, turn.place(j)[2]), tables[turn.place(j)[1]]["size"], z.BitVec("index", 64)
+            for x, b in alike:
+                if x.eq(term):
+                    continue
+                asked = renamed(z.Implies(conj(index == here, z.ULT(index, bv(size))), sliced(8 * b + 7, 8 * b, x) == term))
+                if asked.get_id() not in questions:
+                    questions[asked.get_id()] = asked, seems(renamed(z.Implies(z.ULT(index, bv(size)), sliced(8 * b + 7, 8 * b, x) == term)))
+                    for row in range(0, size, 16) if questions[asked.get_id()][1] else ():
+                        proof.claim(f"lookup {lane} {j} {b} row {row // 16}", st, z.Implies(conj(z.UGE(here, bv(row)), z.ULT(here, bv(row + 16))), asked))
+                if questions[asked.get_id()][1]:
+                    mine, there = cut.setdefault((lane, j), z.BitVec(f"lookup{j}_{lane}", 8)), bytes_of.setdefault(x.get_id(), (x, {}))[1]
+                    if b in there and not there[b].eq(mine):  # two lookups of the loop are one in the block
+                        for names in (cut, *(known for _, known in bytes_of.values())):
+                            names.update({k: there[b] for k, v in names.items() if v.eq(mine)})
+                    there.setdefault(b, mine)
+        swaps = [(x, from_bytes([known.get(b, extract(8 * b + 7, 8 * b, x)) for b in range(x.size() // 8)])) for x, known in bytes_of.values()]
+        memos[:] = [{} for _ in range(w)]
+    swapped = lambda x: z.substitute(x, *swaps) if swaps else x  # noqa: E731
+    # `turn_goals` proves that every index is inside of its table where the loop looks something up.
+    inside = lambda lane: [z.ULT(value(lane, turn.place(j)[2]), bv(tables[turn.place(j)[1]]["size"])) for j in lookups]  # noqa: E731
+    given = []
+    if turn.d["stop"]:
+        gone = extract(31, 0, swapped(rax)) != bv(0, 32)
+        for lane in range(w):
+            for i, leaves in enumerate(stop(lane)):
+                lookups = [j for j in turn.below([turn.d["stop"][i]["node"]]) if j in looked]
+                proof.claim(f"stop {lane} {i}", st, z.Implies(conj(leaves, *inside(lane)), gone))
+        given = [z.Not(gone)]
+    for out in turn.d["outs"]:
+        s = streams[out["stream"]]
+        for off, node in out["elements"]:
+            n, below = turn.nodes[node]["w"] // 8, turn.below([node])
+            lookups = [j for j in below if turn.nodes[j]["op"] == "load" and turn.place(j)[0] == "table"]
+            counts = [j for j in below if turn.nodes[j]["op"] in ("shl", "lshr", "ashr") and turn.nodes[turn.nodes[j]["a"][1]]["op"] != "const"]
+            for lane in range(w):
+                at = off + lane * s["stride"]
+                # A shift by too much has no value in the source.
+                sane = inside(lane) + [z.ULT(value(lane, turn.nodes[j]["a"][1]), bv(turn.nodes[j]["w"], turn.nodes[j]["w"])) for j in counts]
+                proof.claim(f"stream {out['stream']} byte {at}", st, z.Implies(conj(*given, *sane), swapped(written[out["stream"], at]) == value(lane, node)))
+                require(all((f"stream{out['stream']}", at + k) in env.written for k in range(n)), "a byte that a turn writes is left out")
+    return proof.queries()
+
+
+def block(text, spec, code):
+    about = {"code": hashlib.sha256(code).hexdigest(), "lanes": spec["lanes"]}
+    return remembered(f"block {spec['name']}", [text, spec, about["code"]], lambda: solver.conclude(spec["name"], lambda: block_queries(turns.Turn(text), spec, code), about, budget_ms=BUDGET_MS))
+
+
+# -- the conditions in front ----------------------------------------------------------------------------------------------
+
+_LINE = re.compile(r"\s*(%[\w.]+) = (.*?)(?:, !.*)?$")
+_FLAGS = r"(?:(?:nuw|nsw|disjoint|exact|nneg|samesign|inbounds|nusw|tail) )*"
+
+
+def read_ir(body, load):
+    """What a function without branches returns: (its value, {quotient: x, D, product}, {minimum: the two}). Flags only ever promise
+    more, and nothing here is computed with them: a result that would be poison gets a value, which is what `freeze` in the program
+    does to what comes from outside. Quotients and unsigned minima are symbols of their own; `Count` says what is known of them."""
+    env, quotients, minima = {}, {}, {}
+
+    def quotient(x, d):
+        require(z.is_bv_value(d) and d.as_long(), "a division by something that is not a constant")
+        q = z.BitVec(f"quotient{len(quotients)}", x.size())
+        quotients[q] = x, d.as_long(), z.BitVec(f"product{len(quotients)}", x.size())
+        return q
+
+    def umin(a, b):
+        m = z.BitVec(f"minimum{len(minima)}", a.size())
+        minima[m] = a, b
+        return m
+
+    def get(w, x):
+        x = x.strip()
+        return env[x] if x[0] == "%" else bv({"true": 1, "false": 0}.get(x) if x in ("true", "false") else int(x), w)
+    two = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "mul": lambda a, b: a * b, "udiv": quotient, "and": lambda a, b: a & b, "or": lambda a, b: a | b, "xor": lambda a, b: a ^ b,
+           "shl": lambda a, b: a << b, "lshr": z.LShR, "ashr": lambda a, b: a >> b}
+    less = {"eq": lambda a, b: a == b, "ne": lambda a, b: a != b, "ult": z.ULT, "ule": z.ULE, "ugt": z.UGT, "uge": z.UGE, "slt": lambda a, b: a < b, "sle": lambda a, b: a <= b,
+            "sgt": lambda a, b: a > b, "sge": lambda a, b: a >= b}
+    def times(a, b):  # by a small number, not by 2 ** 64 minus it
+        v = turns.signed(b.as_long(), b.size()) if z.is_bv_value(b) else 0
+        return -(a * bv(-v, b.size())) if v < 0 else a * b
+    two["mul"] = times
+    order = {"umax": z.UGT, "smin": lambda a, b: a < b, "smax": lambda a, b: a > b}
+    for line in body.splitlines():
+        if not line.strip() or line.strip().endswith(":"):
+            continue
+        if m := re.match(r"\s*ret i64 (\S+)$", line):
+            return get(64, m[1]), quotients, minima
+        m = _LINE.match(line)
+        require(m is not None, f"a line of IR: {line}")
+        name, rhs = m.groups()
+        if m := re.fullmatch(rf"getelementptr {_FLAGS}i8, ptr %0, i64 (\d+)", rhs):
+            env[name] = int(m[1])
+        elif m := re.fullmatch(r"load i64, ptr (%[\w.]+), align 1", rhs):
+            env[name] = load(0 if m[1] == "%0" else env[m[1]])
+        elif (m := re.fullmatch(rf"(\w+) {_FLAGS}i(\d+) ([^,]+), ([^,]+)", rhs)) and m[1] in two:
+            w = int(m[2])
+            env[name] = two[m[1]](get(w, m[3]), get(w, m[4]))
+        elif m := re.fullmatch(rf"icmp {_FLAGS}(\w+) i(\d+) ([^,]+), ([^,]+)", rhs):
+            w = int(m[2])
+            env[name] = Z3.bit(less[m[1]](get(w, m[3]), get(w, m[4])))
+        elif m := re.fullmatch(rf"(trunc|zext|sext) {_FLAGS}i(\d+) (\S+) to i(\d+)", rhs):
+            x, w = get(int(m[2]), m[3]), int(m[4])
+            env[name] = extract(w - 1, 0, x) if m[1] == "trunc" else getattr(Z3, m[1])(x, w)
+        elif m := re.fullmatch(r"select i1 ([^,]+), i(\d+) ([^,]+), i\d+ ([^,]+)", rhs):
+            env[name] = z.If(get(1, m[1]) == ONE, get(int(m[2]), m[3]), get(int(m[2]), m[4]))
+        elif m := re.fullmatch(rf"{_FLAGS}call {_FLAGS}i(\d+) @llvm\.(umin|umax|smin|smax)\.i\d+\(i\d+ ([^,]+), i\d+ ([^)]+)\)", rhs):
+            a, b = get(int(m[1]), m[3]), get(int(m[1]), m[4])
+            env[name] = umin(a, b) if m[2] == "umin" else z.If(order[m[2]](a, b), a, b)
+        elif m := re.fullmatch(r"freeze i(\d+) (\S+)", rhs):
+            env[name] = get(int(m[1]), m[2])
+        else:
+            raise solver.Reject(f"an instruction of IR: {rhs}")
+    raise solver.Reject("no return")
+
+
+def functions(path):
+    """function name -> body, of a module of blocks"""
+    return dict(re.findall(r"^define [^@\n]*@(pare_enter_\w+)\([^\n]*\{\n(.*?)^\}", Path(path).read_text(), re.M | re.S))
+
+
+class Outside:
+    """The formulas of a turn over one symbol per value from outside, for any turn."""
+
+    def __init__(self, turn, numbers):
+        self.turn, self.atoms = turn, {n: z.BitVec(f"node{n}", turn.nodes[n]["w"]) for n in numbers}
+        self.memos = {}
+
+    def at(self, node, time):
+        """Node at a turn, or as it is before the loop if `time` is None."""
+        def leaf(j, n):
+            if j in self.atoms:
+                return self.atoms[j]
+            require(n["op"] not in ("sym", "init", "load", "start") and (n["op"] != "turn" or time is not None), f"node {j} is not known in front of the loop")
+            return extract(n["w"] - 1, 0, time) if n["op"] == "turn" else None
+        return self.turn.value(Z3, node, leaf, self.memos.setdefault(None if time is None else time.get_id(), {}))
+
+
+def fact(turn, on, get, g, time):
+    """A guard at a turn, as one bit. `get(node, time)`; a count that is widened later must not wrap before."""
+    if g["kind"] == "fact":
+        x = get(g["node"], time)
+        return x if g["is"] else on.inv(x)
+    # X = Base + D * t in fewer than 64 bits is the same number in 64 bits, and then it is in every width between.
+    w, (c, parts) = turn.nodes[g["node"]]["w"], turn.lin(g["node"])
+    moving = [(k, f) for k, f in parts.items() if turn.nodes[k]["op"] == "turn"]
+    require(len(moving) == 1 and not any(turn.moving[k] for k in parts if k != moving[0][0]), "a count of another kind")
+    base = on.const(w, c)
+    for k, f in parts.items():
+        if k != moving[0][0]:
+            base = on.add(base, on.mul(get(k, None), on.const(w, f)))
+    wide = on.sext if g["kind"] == "signed" else on.zext
+    step = turns.signed(moving[0][1], w)
+    far = on.mul(on.zext(time, 128), on.const(128, abs(step)))
+    return on.eq(wide(get(g["node"], time), 128), on.add(wide(base, 128), far) if step > 0 else on.sub(wide(base, 128), far))
+
+
+def variables(x, known={}):
+    """The names of the symbols in a formula."""
+    if x.get_id() not in known:
+        seen, out, todo = set(), set(), [x]
+        while todo:
+            y = todo.pop()
+            if y.get_id() not in seen:
+                seen.add(y.get_id())
+                if z.is_const(y) and y.decl().kind() == z.Z3_OP_UNINTERPRETED:
+                    out.add(str(y))
+                todo += y.children()
+        known[x.get_id()] = x, out  # the formula itself keeps the number from being used again
+    return known[x.get_id()][1]
+
+
+class Count:
+    """How often the fast loop may turn, taken apart: the count is at most each of the numbers that it is the minimum of.
+
+    A question about D * t with t below a count that comes from x / D is asked without any multiplication: P stands for D * t, Q for
+    D * q. What is said about P and Q is true by `lemmas`, which are asked too."""
+
+    def __init__(self, value, quotients, minima, t):
+        self.t, self.quotients, self.lemmas = t, quotients, {}
+        self.count, self.least = z.BitVec("turns", 64), []
+        self.sure = [z.UGE(self.count, bv(1))]
+        while self.gate(value):  # it is not 0, so it is this
+            value = value.arg(1)
+        self.value = value
+        self.sure.append(self.count == value)
+        todo = [value]
+        while todo:  # value >= count >= 1
+            x = todo.pop()
+            if self.gate(x):
+                todo.append(x.arg(1))
+            elif any(x is m or x.eq(m) for m in minima):
+                todo += next(v for m, v in minima.items() if x.eq(m))
+            else:
+                self.least.append(z.ULE(self.count, x))
+        self.given = self.sure + self.least
+        flat = []
+        for c in self.given:
+            flat += self.pieces(c)
+        self.given = flat
+
+    def gate(self, x):
+        """`if c then .. else 0`: c is true then"""
+        if z.is_app_of(x, z.Z3_OP_ITE) and z.is_bv_value(x.arg(2)) and x.arg(2).as_long() == 0:
+            self.sure.append(x.arg(0))
+            return True
+        return False
+
+    @staticmethod
+    def pieces(c):
+        """A condition as a list: `(if a then 1 else 0) & .. == 1`"""
+        if z.is_and(c):
+            return [p for x in c.children() for p in Count.pieces(x)]
+        if z.is_eq(c) and c.arg(1).sort() == z.BitVecSort(1) and z.is_bv_value(c.arg(1)) and c.arg(1).as_long() == 1:
+            x = c.arg(0)
+            if z.is_app_of(x, z.Z3_OP_BAND):
+                return [p for y in x.children() for p in Count.pieces(y == ONE)]
+            if z.is_app_of(x, z.Z3_OP_ITE) and z.is_bv_value(x.arg(1)) and x.arg(1).as_long() == 1 and x.arg(2).as_long() == 0:
+                return Count.pieces(x.arg(0))
+        return [c]
+
+    def about(self, goal, only=None):
+        """The query: is there a turn below the count for which `goal` is false? With `only`, the count is at most this one bound."""
+        t, out, swaps = self.t, [z.ULT(self.t, self.count)], []
+        given = self.given if only is None else [c for c in self.given if c not in self.least or c is only]
+        names = set().union(*(variables(c) for c in given if only is None or c is only), set())
+        for q, (x, d, product) in self.quotients.items():
+            if str(q) not in names:
+                continue
+            w = q.size()
+            low, wide = extract(w - 1, 0, t), z.ZeroExt(64 - w, q) if w < 64 else q
+            step, far = z.BitVec(f"step{d}_{w}", w), z.BitVec(f"far{d}_{w}", 128)
+            swaps += [(low * bv(d, w), step), (z.ZeroExt(64, t) * bv(d, 128), far)]
+            out += [z.ULE(product, x), z.ULT(x - product, bv(d, w)), z.Implies(z.ULE(t, wide), conj(z.ULE(step, product), far == z.ZeroExt(128 - w, step))),
+                    z.Implies(z.ULT(t, wide), conj(z.ULE(step, product - bv(d, w)), z.UGE(product, bv(d, w))))]
+            self.lemmas[d, w] = True
+        return conj(*given, *out, z.Not(z.substitute(goal, *swaps) if swaps else goal))
+
+    def proofs(self):
+        """q = x / D and Q = q * D: Q <= x < Q + D is what a quotient is. The rest is about t <= q."""
+        for d, w in self.lemmas:
+            q, t = z.BitVecs("q t", w)
+            fits = z.ULE(q, bv(((1 << w) - 1) // d, w))
+            yield f"monotone {d} {w}", conj(fits, z.ULE(t, q), z.UGT(t * bv(d, w), q * bv(d, w)))
+            yield f"strict {d} {w}", conj(fits, z.ULT(t, q), z.Not(conj(z.ULE(t * bv(d, w), q * bv(d, w) - bv(d, w)), z.UGE(q * bv(d, w), bv(d, w)))))
+            yield f"exact {d} {w}", conj(z.ULE(t, bv(((1 << w) - 1) // d, w)), z.ZeroExt(128 - w, t) * bv(d, 128) != z.ZeroExt(128 - w, t * bv(d, w)))
+
+
+def entrance_queries(turn, spec, body, lanes):
+    known, t = Outside(turn, spec["numbers"]), z.BitVec("t", 64)
+
+    def number(at):
+        x = known.atoms[spec["numbers"][at // 8]]
+        return z.ZeroExt(64 - x.size(), x) if x.size() < 64 else x
+    bound = Count(*read_ir(body, number), t)
+    count, given = bound.count, bound.given
+    require(len(bound.least) == 1 + len(turn.d["count"]), "one bound for each counting condition, and one for all")
+    yield "at most", conj(*given, z.UGT(count, bv(MOST)))
+    # `turnsUntil` was asked for the conditions one after the other. Taking the wrong one of its answers could only lose a proof.
+    for i, (g, only) in enumerate(zip(turn.d["count"], bound.least[::-1][1:] if len(bound.least) > 1 else [])):
+        yield f"count {i}", bound.about(fact(turn, Z3, known.at, g, t) == ONE, only)
+    yield from bound.proofs()
+    for i, g in enumerate(turn.d["once"]):
+        yield f"once {i}", conj(*given, fact(turn, Z3, known.at, g, None) == bv(0, 1))
+    for i, n in enumerate(turn.d["late"]):
+        yield f"late {i}", conj(*given, known.at(n, None) == bv(0, 1))
+    areas = turn.streams + turn.tables + turn.blocks + turn.d["scratch"]
+
+    far = lambda k: abs(areas[k]["stride"])  # noqa: E731
+
+    def touches(k, off):
+        """(the address of a byte of area k in any of the turns, a condition on the offset). `inside k` says why."""
+        a, root = areas[k], known.at(areas[k]["root"], None)
+        lo, hi = (0, max(a["size"], 16)) if "size" in a else (a["lo"], a["hi"])
+        reach = z.BitVec(f"reach{far(k)}", 64) if k < len(turn.streams) else bv(0)
+        up, down = (reach, bv(0)) if k >= len(turn.streams) or a["stride"] > 0 else (bv(0), reach)
+        return root + off, conj(off >= bv(lo) - down, off < bv(hi) + up)
+    for k, a in enumerate(turn.streams):
+        o, last = z.BitVec("o", 64), (count - bv(1)) * bv(far(k))
+        up, down = (last, bv(0)) if a["stride"] > 0 else (bv(0), last)
+        yield f"inside {k}", conj(z.UGE(count, bv(1)), z.ULE(count, bv(MOST)), z.ULT(t, count), o >= bv(a["lo"]), o < bv(a["hi"]),
+                                  z.Not(conj(o + bv(a["stride"]) * t >= bv(a["lo"]) - down, o + bv(a["stride"]) * t < bv(a["hi"]) + up, z.ULE(last, bv(MOST * far(k))))))
+    o, p = z.BitVecs("o p", 64)
+    reaches = sorted({far(k) for k in range(len(turn.streams))})
+    swaps = [((bound.value - bv(1)) * bv(d), z.BitVec(f"reach{d}", 64)) for d in reaches]
+    limits = [z.ULE(new, bv(MOST * d)) for d, (_, new) in zip(reaches, swaps)]
+    target = turn.d["outs"][0]["stream"]
+    source = None if lanes else turn.place(turn.d["outs"][0]["elements"][0][1])[1]
+    for a, b, ask in turn.d["apart"]:
+        if not ask or {a, b} == {target, source}:
+            continue  # LLVM's alias analysis answers for these; the copy kernel has a condition of its own
+        (x, c), (y, d) = touches(a, o), touches(b, p)
+        # Only the conditions about both areas: with fewer, what is proved is more.
+        names = variables(known.at(areas[a]["root"], None)) | variables(known.at(areas[b]["root"], None))
+        near = [z.substitute(g, *swaps) for g in given if names <= variables(g)]
+        yield f"apart {a} {b}", conj(*near, *limits, c, d, x == y)
+    if not lanes:
+        (to, _), (off, _) = touches(target, bv(turn.streams[target]["lo"])), touches(source, bv(turn.streams[source]["lo"]))
+        step = turn.streams[target]["stride"]
+        yield "distance", conj(*given, z.Not(conj(z.UGE(to - off, bv(step)), z.ULE(count, bv(MOST)), z.ULE(to - off, ~(count * bv(step))))))
+
+
+def entrance(text, spec, body, lanes):
+    return remembered(f"entrance {spec['name']}", [text, spec, body], lambda: solver.conclude(spec["name"], lambda: list(entrance_queries(turns.Turn(text), spec, body, lanes)), {}, budget_ms=BUDGET_MS))
+
+
+# -- turns together, and pages ------------------------------------------------------------------------------------------
+
+def order_queries(turn):
+    """Turn s < t. All numbers are offsets in one stream, below 2^63, so nothing wraps."""
+    s, t, o, p = z.BitVecs("s t o p", 80)
+    wide = lambda x: bv(x, 80)  # noqa: E731
+    given = [z.ULT(s, t), z.ULT(t, wide(MOST))]
+    within = lambda x, lo, hi: conj(x >= wide(lo), x < wide(hi))  # noqa: E731
+    final = turn.below([x["now"] for x in turn.slots + turn.d["kept"]])
+    for out in turn.d["outs"]:
+        k = out["stream"]
+        step, lo = turn.streams[k]["stride"], out["elements"][0][0]
+        hi = max(off + turn.nodes[n]["w"] // 8 for off, n in out["elements"])
+        covered = sorted((off, off + turn.nodes[n]["w"] // 8) for off, n in out["elements"])
+        require(hi - lo == abs(step) and all(a[1] == b[0] for a, b in zip(covered, covered[1:])), "elements with gaps or twice")
+        yield f"own bytes {k}", conj(*given, within(o, lo, hi), within(p, lo, hi), wide(step) * s + o == wide(step) * t + p)
+        for j, n in enumerate(turn.nodes):
+            if n["op"] == "load" and turn.place(j)[:2] == ("stream", k):  # what only the first turn asks for comes before any store
+                require(j not in final, "what the loop carries on was read from what it writes")
+                a = turn.place(j)[2]
+                yield f"load {j}", conj(*given, within(o, lo, hi), within(p, a, a + n["w"] // 8), wide(step) * s + o == wide(step) * t + p)
+
+
+def order(text):
+    return remembered("order", text, lambda: solver.conclude("order", lambda: list(order_queries(turns.Turn(text)))))
+
+
+def page_queries(turn, spec):
+    """The arithmetic of `Page` in the plugin. The first turn of a block is K; the block may start `By` turns earlier. The turns that are
+    then done for a second time must do the same again: nothing that a turn reads may be in a stream that the loop writes."""
+    k, first, w = turn.d["paged"][0], turn.d["paged"][1], spec["lanes"]
+    step, low, high = turn.streams[k]["stride"], spec["low"], spec["high"]
+    start, x = z.BitVecs("start x", 64)  # the address of byte 0 of the stream in turn K; any byte that the block reads
+    page = lambda a: z.LShR(a, bv(12))  # noqa: E731
+    sure, far = start + bv(first), start + bv(high - 1)
+    here = conj(z.UGE(x, start + bv(low)), z.ULT(x, start + bv(high)), z.ULT(start, bv(1 << 62)), z.UGT(start, bv(1 << 16)))
+    # Without going back: from `sure`, which turn K reads, to the last byte it is one page. In front of `sure` the block reads what
+    # turn K reads for certain (`turn_goals` asks for that) or what turns before it have read, and at most a gap between two such
+    # bytes, which is much smaller than a page: one of the two is in the same page as any byte of the gap.
+    require(0 <= turn.streams[k]["lo"] <= low <= first < high <= 4096 and high - low <= 2048 and 0 < step <= 2048, "a block of this size and place")
+    written = {out["stream"] for out in turn.d["outs"]}
+    for j, n in enumerate(turn.nodes):
+        if n["op"] == "load":
+            place = turn.place(j)
+            require(place[0] != "stream" or place[1] not in written, "a block that goes back would read what it wrote")
+    yield "same page", conj(here, z.LShR(sure ^ far, bv(12)) == bv(0), z.UGE(x, sure), page(x) != page(sure))
+    by = z.UDiv(far & bv(4095), bv(step)) + bv(1)
+    moved = start - by * bv(step)
+    back = conj(z.UGE(x, moved + bv(low)), z.ULT(x, moved + bv(high)), z.ULT(start, bv(1 << 62)), z.UGT(start, bv(1 << 16)), z.ULT(by, bv(w)), z.LShR(sure ^ (far - by * bv(step)), bv(12)) == bv(0))
+    yield "one page back", conj(back, z.UGE(x, sure), page(x) != page(sure))
+
+
+def page(text, spec):
+    t = turns.Turn(text)
+    return remembered(f"page {spec['lanes']}", [text, spec], lambda: solver.conclude("page", lambda: list(page_queries(t, spec))))
+
+
+# -- the copy kernel ----------------------------------------------------------------------------------------------------
+
+def copy_part(what):
+    """`kCopy` is the kernel of `pare_x86_codec_opt`, and that one is proved by induction for all lengths: for each distance below 32 by
+    itself, and for all others together ("far"). "cases": there are no other distances."""
+    from pare_x86_codec_opt import lz77_synth, smt_verify
+    kernel = lz77_synth.synth_lz77_copy_avx2()
+    code, _ = elf.assemble("copy", kernels.copy_text())
+    require(code == kernel.code_bytes, "kCopy is not the kernel that synth_lz77_copy_avx2 makes")
+    task = ("cases", kernel, None, ()) if what == "cases" else ("inductive", kernel, None if what == "far" else what, ())
+    return remembered(f"copy {what}", hashlib.sha256(code).hexdigest(), lambda: solver.conclude(f"copy {what}", lambda: smt_verify.build_queries([task], 1), {}, budget_ms=120000),
+                      (Path(smt_verify.__file__), Path(lz77_synth.__file__)))
+
+
+COPY = ("cases", "far", *range(32))
+
+
+def copy():
+    """The copy kernel for every length and every distance. The first time this takes the better part of an hour."""
+    rows = [copy_part(x) for x in COPY]
+    return {"name": "copy", "proved": all(r["proved"] for r in rows), "queries": sum(r["queries"] for r in rows), "seconds": round(sum(r["seconds"] for r in rows), 1),
+            "why": "; ".join(f"{r['name']}: {r['why']}" for r in rows if not r["proved"])}
+
+
+def element_queries():
+    """A loop that copies elements of E bytes and a loop that copies single bytes do the same when the distance is at least E: turn t
+    reads [E t, E t + E) - dist before it writes; none of these bytes is written by the turn itself."""
+    a, b, d, t = z.BitVecs("a b d t", 80)
+    for e in (1, 2, 4, 8):
+        yield f"element {e}", conj(z.UGE(d, bv(e, 80)), z.ULT(a, bv(e, 80)), z.ULT(b, bv(e, 80)), z.ULT(t, bv(1 << 60, 80)), z.ULT(d, bv(1 << 64, 80)), bv(e, 80) * t + a - d == bv(e, 80) * t + b)
+
+
+def elements():
+    return remembered("elements", "", lambda: solver.conclude("elements", lambda: list(element_queries())))
