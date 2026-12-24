@@ -1,7 +1,9 @@
-"""The kernels of llvm-plugin/pare_x86_lower.cpp, read from the plugin's own source, so that there is only one text."""
+"""The assembly of Engine B, read from the source of the plugin, so that there is only one text: llvm-plugin/evis/evis_seq_kernels.inc, which
+libevis.so is built from. pare_x86_lower.cpp has the same texts, and refuses a plan if they are not the same: `digest` goes over all of them."""
 import functools
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -11,7 +13,10 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
-SOURCE = ROOT / "llvm-plugin/pare_x86_lower.cpp"
+EVIS_SOURCE = ROOT / "llvm-plugin/evis/evis_seq_kernels.inc"
+EVIS_BUILD = ROOT / "llvm-plugin/build_evis.sh"
+LEGACY_SOURCE = ROOT / "llvm-plugin/pare_x86_lower.cpp"
+SOURCE = EVIS_SOURCE if EVIS_SOURCE.exists() else LEGACY_SOURCE
 CLASSES = ("low", "high", "full", "eq1", "eq2", "eq3", "range", "sign")
 
 
@@ -22,18 +27,49 @@ def texts():
 
 
 def digest():
-    """The same number as `kernelDigest` in the plugin."""
+    """The same number as `kernelDigest` in pare_x86_lower.cpp and `legacySeqLowerDigest` in libevis.so."""
     t = texts()
     text = t["kScan"] + "".join(f"{c}:{t['kClass_' + c]}" for c in CLASSES) + t["kMulAcc"]
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+@functools.lru_cache(None)
+def seq_ir_tag():
+    """The version of the kernels in LLVM IR. build_evis.sh has it."""
+    m = re.search(r"^SEQ_IR=(\S+)", EVIS_BUILD.read_text(), re.M)
+    return m.group(1) if m else "ir-2"
+
+
+@functools.lru_cache(None)
+def evis_digest():
+    """The same number as `evisSeqKernelDigest` in libevis.so, or None in a checkout without it."""
+    return hashlib.sha256(EVIS_SOURCE.read_bytes() + seq_ir_tag().encode()).hexdigest() if EVIS_SOURCE.exists() else None
+
+
+def accepts_digest(h):
+    """Whether a survey with this digest was made with the kernels that are proved here, by the old plugin or by libevis.so."""
+    return h is not None and h in (digest(), evis_digest())
+
+
+def libevis(use_evis=None):
+    """Path of libevis.so if it is asked for, by the caller or with EVIS_USE_LIBEVIS=1, else None. EVIS_PLUGIN names another file. If it is not
+    there, that is an error: proofs about the kernels of the old plugin would say nothing about those of libevis.so."""
+    if not (os.environ.get("EVIS_USE_LIBEVIS") == "1" if use_evis is None else use_evis):
+        return None
+    p = Path(os.environ.get("EVIS_PLUGIN") or ROOT / "target/evis/libevis.so")
+    if not p.is_file():
+        raise SystemExit(f"{p} is asked for and not there. Build it with: bash {EVIS_BUILD}")
+    return str(p.resolve())
 
 
 def scan_text(name):
     return texts()["kScan"].replace("@CLASS@", texts()["kClass_" + name])
 
 
-def plugin():
-    """Path of the plugin, built if its source changed."""
+def plugin(use_evis=None):
+    """Path of the plugin, built if its source changed. See `libevis` for the other one."""
+    if so := libevis(use_evis):
+        return so
     r = subprocess.run(["bash", ROOT / "llvm-plugin/build_x86_lower.sh"], capture_output=True, text=True)
     if r.returncode:
         raise SystemExit(r.stderr[-4000:])

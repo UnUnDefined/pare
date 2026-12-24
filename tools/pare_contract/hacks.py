@@ -120,7 +120,8 @@ def gate(region, candidate):
     ruling = noundef_gate.judge(region.contract, candidate.claim)
     if not ruling.ok:
         return ProofResult(False, "undef and poison: " + "; ".join(ruling.refused[:3]), region.id, region.digest, candidate)
-    attach = lambda p: dataclasses.replace(p, requires=(*p.requires, *(n.text for n in ruling.requires))) if p.proved and ruling.requires else p  # noqa: E731
+    # Once each: `mixers.decide` has asked the same question, for those who go to it directly.
+    attach = lambda p: dataclasses.replace(p, requires=tuple(dict.fromkeys((*p.requires, *(n.text for n in ruling.requires))))) if p.proved and ruling.requires else p  # noqa: E731
     write = lambda p: [p.proved, p.reason, p.requires, p.queries, p.rewritten, p.summary]  # noqa: E731
     read = lambda x: ProofResult(x[0], x[1], region.id, region.digest, candidate, tuple(x[2]), *x[3:])  # noqa: E731
     if not _here:

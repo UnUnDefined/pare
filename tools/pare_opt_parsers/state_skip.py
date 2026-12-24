@@ -248,7 +248,7 @@ def unknown(e):
 
 def plan_loop(job):
     """(entry, evidence) or (None, why) for one candidate. Runs in a process of its own."""
-    c, cand, print_ = job
+    c, cand, print_, hook = job
 
     def late(*_):
         raise TimeoutError
@@ -279,19 +279,24 @@ def plan_loop(job):
                 "preconditions": [{"need": n, "status": s, "by": by} for n, s, by in COMMON + NEEDS],
                 "region": meta["region_id"], "contract": r.digest, "function": meta["function"], "demangled": meta.get("demangled", ""), "source": meta.get("source", "")}
     proof = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
-    return {"function": meta["function"], "ir": print_, "region": meta["region_id"], "header": meta["header_block"], **entry, "proof": proof}, evidence
+    return {"function": meta["function"], "hook": hook, "ir": print_, "region": meta["region_id"], "header": meta["header_block"], **entry, "proof": proof}, evidence
+
+
+def places(folder):
+    """function -> [(fingerprint, loops, where in the pipeline)] over all modules. The old plugin does not say where: None."""
+    out = collections.defaultdict(list)
+    for f in sorted(Path(folder).glob("*.json")):
+        d = json.loads(f.read_text())
+        if not kernels.accepts_digest(d["kernels"]):
+            raise SystemExit("the survey was made with another plugin")
+        for name, x in d["functions"].items():
+            out[name].append((x["ir"], x["loops"], d.get("hook")))
+    return out
 
 
 def candidates(folder):
     """function -> [(fingerprint, loops)] over all modules"""
-    out = collections.defaultdict(list)
-    for f in sorted(Path(folder).glob("*.json")):
-        d = json.loads(f.read_text())
-        if d["kernels"] != kernels.digest():
-            raise SystemExit("the survey was made with another plugin")
-        for name, x in d["functions"].items():
-            out[name].append((x["ir"], x["loops"]))
-    return out
+    return collections.defaultdict(list, {name: [x[:2] for x in v] for name, v in places(folder).items()})
 
 
 TEXT = frozenset(range(0x20, 0x7f))  # what most inputs are made of
@@ -334,16 +339,18 @@ def make(contracts, survey, workers=1, only=None):
     """(entries, evidence by proof id, refusals) for all loops in a folder of contracts."""
     from pare_opt_parsers import proofs
     proofs.ensure()  # no kernel is planned unless all of them are proved
-    found, jobs, refused, taken = candidates(survey), [], collections.Counter(), vectorised(contracts)
+    found, jobs, refused, taken = places(survey), [], collections.Counter(), vectorised(contracts)
     for c in schema.load(contracts, check=False).contracts:
         meta = c["metadata"]
         name = meta.get("function")
         if c["kind"] != "loop" or name not in found or not c["contract_complete"] and not schema.guarded(c) or (only and not only(c)):
             continue
-        if len({p for p, _ in found[name]}) != 1:
+        # With fat LTO a function is seen before the link and in it, and that is not the same code. A contract says which of the two it is about.
+        seen = [x for x in found[name] if x[2] is None or x[2] == meta.get("hook", x[2])]
+        if len({x[0] for x in seen}) != 1:
             refused["the function has no single fingerprint"] += 1
             continue
-        print_, loops = found[name][0]
+        print_, loops, hook = seen[0]
         by = collections.defaultdict(list)
         for x in loops:
             if x["header"] == meta.get("header_block"):
@@ -359,7 +366,7 @@ def make(contracts, survey, workers=1, only=None):
         chosen = best(some)
         if not chosen and any(x["bytes"] >= FEWEST and words(x) for x in some):
             refused["a search that stops at every space: its runs are words"] += 1
-        jobs += [(c, x, print_) for x in chosen]
+        jobs += [(c, x, print_, hook or "optimizer_early") for x in chosen]
     entries, evidence = [], {}
     for entry, more in census.in_processes(plan_loop, jobs, workers):
         if entry is None:
@@ -367,7 +374,7 @@ def make(contracts, survey, workers=1, only=None):
         else:
             entries.append(entry)
             evidence[entry["proof"]] = more
-    entries.sort(key=lambda e: (e["function"], e["header"], e["ways"]))
+    entries.sort(key=lambda e: (e["function"], e["hook"], e["header"], e["ways"]))
     return entries, evidence, refused
 
 

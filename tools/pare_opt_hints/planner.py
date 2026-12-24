@@ -371,7 +371,7 @@ def assemble(found, records):
     out = []
     for (module, function), hs in sorted(functions.items()):
         r = records[module, function]
-        out.append({"module": module, "function": function, "fingerprint": r["fingerprint"], "blocks": len(r["blocks"]), "hints": [{"id": i, **h} for i, h in sorted(hs.items())]})
+        out.append({"module": module, "function": function, "hook": r.get("hook", "optimizer_early"), "fingerprint": r["fingerprint"], "blocks": len(r["blocks"]), "hints": [{"id": i, **h} for i, h in sorted(hs.items())]})
     return out
 
 

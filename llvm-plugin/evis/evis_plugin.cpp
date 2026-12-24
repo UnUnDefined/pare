@@ -712,7 +712,7 @@ struct Wiring {
     else if (Name == "evis-lower")
       FPM.addPass(EvisLowerPass(Engine_All, polish(O3)));
     else if (Name == "evis-anti-slp")
-      FPM.addPass(hints::EvisAntiSlpPass(Slp, Veto));
+      FPM.addPass(hints::EvisAntiSlpPass(Slp)); // without the veto: by itself it writes to the log what it would do. See evis_hints.h
     else
       return false;
     return true;

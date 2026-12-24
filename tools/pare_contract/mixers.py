@@ -35,6 +35,8 @@ import json
 import random
 import time
 
+from pare_alive2 import noundef_gate
+
 from . import algebra, cases, laws, schema, verify
 from .claims import MixerLaw
 from .hacks import FAST_PATH, FLOAT, Candidate, ProofResult, RegionHack, in_words
@@ -635,6 +637,9 @@ def decide(region, claim, checks, parts=None):
         schema.validate(c)
     except (schema.SchemaError, KeyError, TypeError, IndexError, ValueError) as e:
         return result(False, f"the region is not valid: {e!r}")
+    ruling = noundef_gate.judge(c, claim)
+    if not ruling.ok:
+        return result(False, "undef and poison: " + "; ".join(ruling.refused[:3]))
     if not c["contract_complete"]:
         return result(False, "the region is not complete")
     if schema.has_float(c):
@@ -659,7 +664,7 @@ def decide(region, claim, checks, parts=None):
         p = judge(c, claim, checks=checks)
     stats.append(p.stats)
     more = {"scope": "fast path" if guarded or FAST_PATH in needs else "whole region", **({"composed_of": known} if known else {})}
-    return result(p.ok, p.reason, (*p.requires, *needs), {**p.summary, **more} if p.ok else None)
+    return result(p.ok, p.reason, (*p.requires, *needs, *(n.text for n in ruling.requires if p.ok)), {**p.summary, **more} if p.ok else None)
 
 
 # -- finding -------------------------------------------------------------------------------------
