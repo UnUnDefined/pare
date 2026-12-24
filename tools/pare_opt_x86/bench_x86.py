@@ -5,6 +5,8 @@
     python3 -B tools/pare_opt_x86/bench_x86.py --blind [--split train|val|val2|both] [--steps build,time] [--rounds 9]
     python3 -B tools/pare_opt_x86/bench_x86.py --sweep 4,8,16      how many turns should a search peel? Train only
 
+Functions start at multiples of 64 bytes in all builds, plain included, unless --no-align64 is given.
+
 Four builds per split and flavour, all with -C target-cpu=native:
 
     plain    no plugin at all. This is what everything is compared with
@@ -57,7 +59,13 @@ OUT = ROOT / "target/pare-opt-x86"
 # segment ends just where a page does and the kernel makes one mapping of two. Without relro there is only one.
 FLAVOURS = {"wall": "-C target-cpu=native", "count": "-C target-cpu=native -C target-feature=-gfni,-avxvnni,-vpclmulqdq -C relro-level=off"}
 FLAGS = "-C opt-level=3 -C debuginfo=2 --cap-lints allow "
-JOBS = 2
+JOBS = int(os.environ.get("PARE_BUILD_JOBS", 2))  # pare_slot.py says how many
+# Every function starts at a multiple of 64 bytes. Where the linker puts a function moves the time of the same code by up to 21%; with
+# this the time spreads 31% to 74% less over link orders, for 1.9% more code (docs/wave_d09_thinlto_layout_report.md). It is in the
+# flags of both sides or of neither. The command line has it on, `--no-align64` is how it was before; who imports this file says
+# `align64()` first. Instruction counts do not depend on it.
+ALIGN64 = "-C llvm-args=-align-all-functions=6"
+aligned = False
 
 
 def prepare(split, folder=OUT):
@@ -86,8 +94,14 @@ def plugins():
     return f"-Zllvm-plugins={rb.plugin()} -Zllvm-plugins={kernels.plugin()} "
 
 
+def align64(on=True):
+    """Builds from here on have functions at multiples of 64 bytes, or not."""
+    global aligned
+    aligned = on
+
+
 def flags(arm, flavour):
-    return ("" if arm == "plain" else plugins()) + FLAGS + FLAVOURS[flavour]
+    return ("" if arm == "plain" else plugins()) + FLAGS + FLAVOURS[flavour] + (f" {ALIGN64}" if aligned else "")
 
 
 def folder(split, flavour):
@@ -106,6 +120,7 @@ def build(split, arm, flavour, **more):
                        capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if r.returncode:
         raise SystemExit(f"{split} {arm}: build failed\n{r.stderr[-6000:]}")
+    (target / "aligned").write_text(str(aligned))
     return binary(split, arm, flavour)
 
 
@@ -276,6 +291,10 @@ def timing(split, rounds, names=None, arms=("pare",)):
     """Runs on processor 0, one at a time, the builds in turn and every other round backwards. Ratios are plain / arm within a round,
     so more than 1 is faster. With one arm its numbers stand at the top, with more there is a table for each."""
     out = {}
+    for arm in ("plain", *arms):  # programs may be from an earlier run, and all of them have to be of one kind
+        note = folder(split, "wall") / f"target-{arm}/aligned"
+        if (note.read_text() if note.exists() else "False") != str(aligned):
+            raise SystemExit(f"{split} {arm}: this program was built {'without' if aligned else 'with'} --align64. Build it again, or time it as it was built")
     for n in names or rb.workloads(split):
         runs = {arm: [] for arm in ("plain", *arms)}
         for i in range(rounds):
@@ -391,7 +410,9 @@ def main(argv):
     a.add_argument("--blind", action="store_true")
     a.add_argument("--sweep", default="", help="numbers of turns to peel, for example 4,8,16")
     a.add_argument("--rounds", type=int, default=9)
+    a.add_argument("--align64", action=argparse.BooleanOptionalAction, default=True, help="functions at multiples of 64 bytes in every build, so that link order moves the times less")
     a = a.parse_args(argv)
+    align64(a.align64)
     steps, ok, everything = (a.steps or ("build,time" if a.blind else "count,wall,time")).split(","), True, {}
     if a.sweep:
         out = OUT / "train/sweep.json"
@@ -409,7 +430,7 @@ def main(argv):
             if "build" in steps:
                 r["blind"] = blind(split)
             if "time" in steps:
-                r["blind_load"], r["blind_time"] = os.getloadavg(), timing(split, a.rounds, arms=BLIND)
+                r["blind_load"], r["blind_time"], r["blind_align64"] = os.getloadavg(), timing(split, a.rounds, arms=BLIND), aligned
             out.write_text(json.dumps(r, indent=1))
             print(blind_table(split, r), flush=True)
             ok &= all(c["same_result"] for c in r["blind"]["workloads"].values())
@@ -423,7 +444,7 @@ def main(argv):
         if "wall" in steps:
             r["wall"] = wall(split, {f["function"] for f in r["count"]["functions"] if f["kept"]}, r["count"]["short"])
         if "time" in steps:
-            r["load"] = os.getloadavg()
+            r["load"], r["align64"] = os.getloadavg(), aligned
             r["time"] = timing(split, a.rounds)
         out.write_text(json.dumps(r, indent=1))
         everything[split] = r

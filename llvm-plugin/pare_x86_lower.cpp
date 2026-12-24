@@ -45,6 +45,8 @@
 #include "llvm/IR/ModuleSlotTracker.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/MC/MCSubtargetInfo.h"
+#include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Plugins/PassPlugin.h"
 #include "llvm/Support/FileSystem.h"
@@ -1281,27 +1283,21 @@ std::string fingerprint(Function &F, ModuleSlotTracker &MST) {
   return sha256(S);
 }
 
-// `target-cpu=native` and `target-feature=-avx2` give "+avx2,...,-avx2": the last word counts, and a feature that is taken away
-// takes along what builds on it.
+// What the function may use, by LLVM's own table, read the way its code generator reads it: first what `target-cpu` stands for,
+// then `target-features` word by word. rustc writes only the name for -C target-cpu=x86-64-v3, and "+avx2,...,-avx2" for native
+// with -avx2. The last word counts, and a feature that is taken away takes along what builds on it: without AVX there is no AVX2
+// and no VPCLMULQDQ. If there is no such table, or a list that LLVM would not read, the answer is no.
 bool has(const Function &F, std::initializer_list<const char *> Features) {
-  static const StringRef Tower[] = {"sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "avx", "avx2"};
-  SmallVector<StringRef, 64> Said, Have;
-  F.getFnAttribute("target-features").getValueAsString().split(Said, ',');
-  for (StringRef X : Said) {
-    if (X.consume_front("+")) {
-      Have.push_back(X);
-      continue;
-    }
-    if (!X.consume_front("-"))
-      continue;
-    const auto *Floor = find(Tower, X);
-    const bool NoSse2 = Floor <= &Tower[1], NoAvx = Floor <= &Tower[6];
-    erase_if(Have, [&](StringRef Y) {
-      return Y == X || is_contained(ArrayRef<StringRef>(Floor, std::end(Tower)), Y) || (NoSse2 && Y == "pclmul") ||
-             ((NoAvx || X == "pclmul") && Y == "vpclmulqdq");
-    });
-  }
-  return all_of(Features, [&](const char *X) { return is_contained(Have, StringRef(X).drop_front()); });
+  const Triple &TT = F.getParent()->getTargetTriple();
+  if (TT.getArch() != Triple::x86_64 || TT.isX32()) // the kernels have pointers of 64 bits
+    return false;
+  std::string Error;
+  const Target *T = TargetRegistry::lookupTarget(TT, Error);
+  if (!T)
+    return false;
+  std::unique_ptr<MCSubtargetInfo> Has(
+      T->createMCSubtargetInfo(TT, F.getFnAttribute("target-cpu").getValueAsString(), F.getFnAttribute("target-features").getValueAsString()));
+  return Has && Has->checkFeatures(join(Features.begin(), Features.end(), ","));
 }
 
 // -- scan ---------------------------------------------------------------------------------------------------------
@@ -2457,13 +2453,17 @@ bool crcFold(Site &S) {
   const unsigned PerBlock = 64 / Bytes; // turns
   Value *Src = K.M.pointer(*From), *Ok = B.CreateICmpUGE(K.Turns, B.getInt64(std::max<int64_t>(S.E.Min, PerBlock)));
   BasicBlock *Fast = K.block("pare.crc"), *Head = K.block("pare.head"), *Body = K.block("pare.block"), *End = K.block("pare.end");
-  // Nothing but the counter ends this loop, so all of these bytes are read by the loop as well.
+  // Nothing but the counter ends this loop, so all of these bytes are read by the loop as well. If they were never written, each look at
+  // them may give another number, and both the loop and the kernel look more than once. The freeze takes one number for every byte, which
+  // the loop is free to do as well. Each byte is read by one load only.
   auto Read = [&](Value *At) {
-    return X.read([&](unsigned Off, Type *Ty) { return B.CreateAlignedLoad(Ty, B.CreateConstGEP1_64(B.getInt8Ty(), At, Off), Align(1)); });
+    return X.read([&](unsigned Off, Type *Ty) -> Value * {
+      return B.CreateFreeze(B.CreateAlignedLoad(Ty, B.CreateConstGEP1_64(B.getInt8Ty(), At, Off), Align(1)));
+    });
   };
   B.SetInsertPoint(Fast);
   Value *Count = B.CreateUDiv(K.Turns, B.getInt64(PerBlock));
-  CrcFold::Lanes First = X.start(K.P.At[State[0]], Read(Src));
+  CrcFold::Lanes First = X.start(B.CreateFreeze(K.P.At[State[0]]), Read(Src));
   B.CreateBr(Head);
   B.SetInsertPoint(Head);
   PHINode *I = B.CreatePHI(B.getInt64Ty(), 2);
@@ -2713,7 +2713,7 @@ struct LowerPass : PassInfoMixin<LowerPass> {
 
 // One file per module and place. The place is named as the contract plugin names it.
 struct Survey {
-  json::Object Functions, Tables;
+  json::Object Functions, Tables, Holes;
 
   void add(Function &F, ModuleSlotTracker &MST) { Functions[F.getName().str()] = fingerprint(F, MST); }
 
@@ -2730,9 +2730,39 @@ struct Survey {
     }
   }
 
+  // Constants of which some bytes have no value here: padding, or the address of something. A contract leaves all of such a constant
+  // out, and a table in a struct beside its parameters is one. The planner gets the bytes there are, and has to prove that a loop
+  // reads no others.
+  void holes(Module &M) {
+    const DataLayout &DL = M.getDataLayout();
+    Type *Byte = Type::getInt8Ty(M.getContext());
+    for (GlobalVariable &G : M.globals()) {
+      if (!G.isConstant() || !G.hasDefinitiveInitializer() || !G.hasName() || G.isThreadLocal() || G.isExternallyInitialized() ||
+          isa<ConstantDataSequential, ConstantAggregateZero>(G.getInitializer()))
+        continue;
+      const uint64_t Size = DL.getTypeAllocSize(G.getValueType());
+      if (Size < 256 || Size > 1 << 17)
+        continue;
+      std::string Bytes(Size, '\0');
+      json::Array Without; // [from, to), one after the other
+      uint64_t From = Size;
+      for (uint64_t I = 0; I <= Size; ++I) {
+        auto *C = I < Size ? dyn_cast_or_null<ConstantInt>(ConstantFoldLoadFromConst(G.getInitializer(), Byte, APInt(64, I), DL)) : nullptr;
+        if (C)
+          Bytes[I] = char(C->getZExtValue());
+        if (!C && I < Size)
+          From = std::min(From, I);
+        else if (From < Size)
+          Without.push_back(json::Array{int64_t(From), int64_t(I)}), From = Size;
+      }
+      if (!Without.empty())
+        Holes[G.getName().str()] = json::Object{{"bytes", toHex(Bytes, /*LowerCase=*/true)}, {"without", std::move(Without)}};
+    }
+  }
+
   void write(const Module &M, StringRef Hook) {
-    json::Object O{{"module", M.getModuleIdentifier()}, {"hook", Hook}, {"kernels", kernelDigest()}, {"functions", std::move(Functions)}, {"tables", std::move(Tables)}};
-    Functions = json::Object(), Tables = json::Object();
+    json::Object O{{"module", M.getModuleIdentifier()}, {"hook", Hook}, {"kernels", kernelDigest()}, {"functions", std::move(Functions)}, {"tables", std::move(Tables)}, {"holes", std::move(Holes)}};
+    Functions = json::Object(), Tables = json::Object(), Holes = json::Object();
     std::string S;
     raw_string_ostream(S) << json::Value(std::move(O)) << "\n";
     std::string Path = std::string(getenv("PARE_X86_SURVEY")) + "/" + sha256((Hook + ":" + M.getModuleIdentifier()).str()).substr(0, 24) + ".json";
@@ -2755,6 +2785,7 @@ struct SurveyPass : PassInfoMixin<SurveyPass> {
       if (!F.isDeclaration())
         S.add(F, MST);
     S.tables(M);
+    S.holes(M);
     S.write(M, "optimizer_early");
     return PreservedAnalyses::all();
   }
@@ -2778,7 +2809,7 @@ struct LateSurveyPass : PassInfoMixin<LateSurveyPass> {
     if (End)
       S->write(M, "vectorizer_start");
     else
-      S->tables(M);
+      S->tables(M), S->holes(M);
     return PreservedAnalyses::all();
   }
 };
