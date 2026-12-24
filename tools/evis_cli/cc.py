@@ -1,0 +1,199 @@
+"""evis-cc and evis-c++: clang 23 in the place of CC and CXX.
+
+Whatever is not one C or C++ file compiled to an object with -O2 or -O3 goes to clang with the very same arguments: links, -O0, -Os, -E, -M, -S,
+-flto, several files, and every option that is not in `KNOWN`, because nobody here can say what it means for the second half of the pipeline.
+
+The rest is compiled by clang first, also with the very same arguments, so the object and the dependency file are there in any case. Then
+evis looks for loops: with libevis.so if it is built, else with tools/pare_clang/driver.py if its kernels are proved in this checkout (the first
+proof takes 20 minutes, which nobody wants in the middle of a `make`. EVIS_BACKEND=legacy asks for it). The object is replaced only if a
+kernel or a guard went in. tools/pare_clang always runs the passes of -O3, so such an object has -O3 code, also under -O2.
+
+    EVIS_CLANG   the folder of clang and clang++, else ~/.cache/pare-clang/clang-23.1.0/bin, else the ones in PATH
+"""
+import contextlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from evis_cli import driver
+
+SOURCES = {".c": "c", ".cc": "c++", ".cpp": "c++", ".cxx": "c++", ".C": "c++", ".c++": "c++"}
+WITH_VALUE = {"-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-D", "-U", "--sysroot", "-isysroot"}  # the value may be the next word
+DEPENDENCIES = {"-MD": 0, "-MMD": 0, "-MP": 0, "-MF": 1, "-MT": 1, "-MQ": 1, "-MJ": 1}  # extra files that clang writes while it compiles
+KNOWN = re.compile(
+    r"-I.+|-D.+|-U.+|-isystem.+|-iquote.+|--sysroot=.+|-std=.+|-stdlib=.+|-W(?!l,|a,|p,).*|-w|-pedantic(-errors)?|-pipe|-pthread|-ansi"
+    r"|-f(no-)?(PIC|pic|PIE|pie|strict-aliasing|exceptions|rtti|math-errno|common|function-sections|data-sections|wrapv|unwind-tables|asynchronous-unwind-tables|builtin"
+    r"|threadsafe-statics|omit-frame-pointer|color-diagnostics|diagnostics-color|char8_t|signed-char|unsigned-char|vectorize|slp-vectorize|unroll-loops)|-fvisibility=.+|-fvisibility-inlines-hidden|-fdiagnostics-color=.+|-g0"
+    r"|-m(no-)?(mmx|sse|sse2|sse3|ssse3|sse4|sse4\.1|sse4\.2|avx|avx2|fma|bmi|bmi2|adx|crc32|popcnt|lzcnt|movbe|aes|pclmul|vpclmulqdq|gfni|f16c)|-m64|-m(arch|tune|cpu)=.+|-nostdinc(\+\+)?")
+
+
+def clang(cxx):
+    name, cached = "clang++" if cxx else "clang", Path(os.environ.get("PARE_CLANG_CACHE") or Path.home() / ".cache/pare-clang") / "clang-23.1.0/bin"
+    if folder := os.environ.get("EVIS_CLANG"):
+        return str(Path(folder) / name)
+    return str(cached / name) if (cached / name).exists() else shutil.which(name)
+
+
+def job(args, cxx=False):
+    """((source, object, flags for the pipeline, level), None) or (None, why clang gets this alone)"""
+    out, flags, sources, level, compiles, it = None, [], [], "0", False, iter(args)
+    for a in it:
+        if a == "-c":
+            compiles = True
+        elif a == "-o":
+            out = next(it, None)
+        elif a.startswith("-o"):
+            out = a[2:]
+        elif a in DEPENDENCIES:
+            if DEPENDENCIES[a]:
+                next(it, None)
+        elif re.match(r"-M[FTQJ].", a):
+            pass
+        elif a in ("-O", "-O1", "-O2", "-O3", "-O0", "-Os", "-Oz", "-Og", "-Ofast"):
+            level = a[2:] or "1"
+        elif a in WITH_VALUE:
+            flags += [a, next(it, "")]
+        elif not a.startswith("-") and a != "-":
+            sources.append(a)
+        elif KNOWN.fullmatch(a):
+            flags.append(a)
+        else:
+            return None, f"the option {a}"
+    if not compiles:
+        return None, "no -c: a link"
+    if len(sources) != 1:
+        return None, f"{len(sources)} files"
+    if level not in ("2", "3"):
+        return None, f"-O{level}"
+    source = Path(sources[0])
+    language = SOURCES.get(source.suffix)
+    if language is None:
+        return None, "not known as C or C++ by its name"
+    if cxx and language == "c":
+        return None, "a C file that is compiled as C++"
+    return (source, Path(out) if out else Path(source.stem + ".o"), flags, level), None
+
+
+def legacy_ready():
+    """Are the kernels of tools/pare_opt_x86 proved in this checkout, by the code that is there now?"""
+    if not (driver.ROOT / "target/pare-opt-x86/kernel_proofs.json").exists():
+        return False
+    from pare_opt_x86 import proofs
+    return json.loads((proofs.OUT / "kernel_proofs.json").read_text())["key"] == proofs.key()
+
+
+def with_legacy(source, flags, work):
+    """tools/pare_clang, with the arbiter between its planner and its last step. (object, plan, log of the plugin), or None if nothing changes."""
+    from evis_opt import adapters, arbiter, plan_schema
+    from pare_clang import driver as old
+    from pare_opt_x86 import kernels
+    r = old.compile_file(source.resolve(), work, flags, scans=True)
+    draft = next(iter(sorted((work / "drafts").glob("*.json"))), None)
+    found = adapters.collect(x86=work / "x86_plan.json", guard=work / "guard_plan.json" if r["guards"] else None, draft=draft, contracts=work / "contracts-b")
+    result = arbiter.arbitrate(driver.wanted(found))
+    made = arbiter.write(work / "evis_plan.json", result, *adapters.kernel_digests(x86=work / "x86_plan.json"), plan_schema.read_key())
+    if not plan_schema.entries_of(made):
+        return None
+    guards, log = {}, work / "won.jsonl"
+    if made["stage0_clang_guards"]:
+        guards = {"PARE_GUARD_PLAN": work / "guard_plan.json", "PARE_GUARD_LOG": log}
+    kernels.write_plan(work / "x86_won.json", adapters.survivors(work / "x86_plan.json", result))
+    old.opt(work / "raw.ll", work / "won.ll", "guard", "x86", PARE_X86_PLAN=work / "x86_won.json", PARE_X86_LOG=log, **guards)
+    return old.llc(work / "won.ll", work / "won.o"), made, driver.rows(log)
+
+
+def with_libevis(source, flags, level, work, back):
+    """The same pipeline with one plugin. clang from llvm.org is linked statically and loads no plugins, so `opt` and `llc` of the same LLVM do the second half."""
+    from pare_clang import driver as old
+    env = back.survey_env(work)
+    for p in env.values():
+        if isinstance(p, Path):
+            p.mkdir(parents=True)
+
+    def opt(out, **env):
+        command = [old.llvm() / "opt", f"-load-pass-plugin={back.so}", f"-passes=default<O{level}>", "-S", work / "raw.ll", "-o", out]
+        r = subprocess.run([str(x) for x in command], env=driver.clean(**env), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if r.returncode:
+            raise driver.Failed(f"opt with {back.so.name} failed: {r.stderr[-600:]}")
+    old.raw(source.resolve(), work / "raw.ll", flags)
+    opt(work / "survey.ll", **env)
+    count, made, result = driver.plan(back, work)
+    if not count:
+        return None
+    opt(work / "won.ll", **back.apply_env(work, result))
+    return old.llc(work / "won.ll", work / "won.o"), made, back.log(work)
+
+
+def chosen():
+    """How to optimize: `Libevis`, "legacy", or None with a reason"""
+    want = os.environ.get("EVIS_BACKEND") or "auto"
+    if want == "legacy":
+        return "legacy", None
+    try:
+        back = driver.backend(want)
+        return back, None if back else "EVIS_BACKEND=off"
+    except driver.Unavailable as e:
+        if want != "auto":
+            raise
+        return ("legacy", None) if legacy_ready() else (None, f"{e}. The kernels of tools/pare_clang are not proved in this checkout either")
+
+
+class _Old:
+    """What a lock says about tools/pare_clang"""
+    name = "pare_clang"
+
+    @property
+    def plugins(self):
+        from pare_clang import driver as old
+        return [Path(old.plugin(p)) for p in ("guard", "contract", "x86")]
+
+
+def main(argv, cxx=False):
+    compiler = clang(cxx)
+    if compiler is None:
+        print("evis-cc: no clang. Run tools/pare_clang/fetch_clang.sh or set EVIS_CLANG", file=sys.stderr)
+        return 127
+    command = [compiler, *argv]
+    one, why = job(argv, cxx)
+    if one is None:
+        if os.environ.get("EVIS_VERBOSE") == "1":
+            driver.say(f"clang alone: {why}")
+        return driver.execute(command)
+    source, out, flags, level = one
+    r = subprocess.run(command)
+    if r.returncode:
+        return r.returncode
+    try:
+        back, why = chosen()
+        if back is None:
+            driver.say(f"{source}: clang alone. {why}") if os.environ.get("EVIS_VERBOSE") == "1" or driver.strict() else None
+            return 1 if driver.strict() and why != "EVIS_BACKEND=off" else 0
+        with contextlib.ExitStack() as stack:
+            keep = os.environ.get("EVIS_KEEP")
+            if keep:
+                Path(keep).mkdir(parents=True, exist_ok=True)
+            work = Path(tempfile.mkdtemp(prefix=f"evis-{source.stem}-", dir=keep)).resolve()
+            if not keep:
+                stack.callback(shutil.rmtree, work, ignore_errors=True)
+            got = with_legacy(source, flags, work) if back == "legacy" else with_libevis(source, flags, level, work, back)
+            if got is None or not any(x.get("action") in driver.DONE for x in got[2]):
+                return 0
+            obj, made, log = got
+            if driver.binary_kind(obj) != "object":
+                raise driver.Failed("llc wrote no object")
+            near = out.with_name(f".{out.name}.evis-{os.getpid()}")
+            shutil.copyfile(obj, near)
+            os.replace(near, out)
+            driver.write_lock(out, _Old() if back == "legacy" else back, made, log)
+            if os.environ.get("EVIS_VERBOSE") == "1":
+                for x in log:
+                    driver.say(f"{x.get('function') or x.get('loop')}: {x.get('kind', 'guard')} {x['action']} {x.get('why', '')}".rstrip())
+    except (Exception, SystemExit) as e:  # noqa: BLE001  (the object of clang is there and stays)
+        driver.say(f"{source}: unchanged. {type(e).__name__}: {e}"[:900])
+        return 1 if driver.strict() else 0
+    return 0

@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""evis: see tools/evis_cli/main.py. This file only finds it, whatever folder or link it is called through."""
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+python = os.environ.get("EVIS_PYTHON")
+if python and os.path.realpath(python) != os.path.realpath(sys.executable) and "EVIS_PYTHON_SET" not in os.environ:
+    os.environ["EVIS_PYTHON_SET"] = "1"  # once, or two that disagree about their names would go on for ever
+    os.execv(python, [python, os.path.realpath(__file__), *sys.argv[1:]])
+from evis_cli.main import main  # noqa: E402
+
+sys.exit(main(sys.argv[1:]))
