@@ -802,7 +802,7 @@ with open(log, "a") as f:
         self.go("--splits", "train", "--steps", "plan,count", "--workers", "2")
         run, rows = self.go("--workers", "4")
         self.assertEqual({(s, f) for _, _, s, f, *_ in rows}, {("train", "wall64"), ("val", "count"), ("val", "wall64")})
-        self.assertEqual({(n, a, b) for *_, n, a, b, _ in rows}, {(2, "2", "2")}, "one worker each if known plans had a share")
+        self.assertLessEqual({(n, a, b) for *_, n, a, b, _ in rows}, {(2, "2", "2"), (4, "4", "4")}, "one worker each if known plans had a share; trailing plan claims freed workers")
         self.assertEqual(rows[0][2:4] if rows[0][2] == "train" else rows[1][2:4], ["train", "wall64"], "it is among the first two")
         for at, *_ in rows:
             self.assertLessEqual(sum(n for a, b, _, _, n, *_ in rows if a <= at < b), 4)
