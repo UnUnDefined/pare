@@ -12,11 +12,17 @@
     --timeout S    seconds per suite, then it is stopped and counts as failed. If not given: ten times what the suite took when it last passed (full: three
                    times), and never less than 90 (full: 7200). 720 if nobody knows, or if the suite chooses its own tests
     --by-class     every class of the chosen suites in a process of its own, to see where the time goes
-    --no-shard     with more than one job, suites that took longer than a minute the last time run as one process for each class. This keeps them in one piece,
-                   and it is the only way to find out anew how long such a suite takes as a whole
+    --no-shard     with more than one job, suites that took longer than a minute the last time run as one process for each class, and a class that took longer
+                   than two minutes as two to four processes with some of its tests each. This keeps them in one piece, and it is the only way to find out anew how
+                   long such a suite takes as a whole
     --list         only say what would run
 
 The fast tier leaves out whole suites whose quickest part takes too long. It names them at the end, and --suite NAME runs them anyway.
+
+What a class makes in setUpClass, and a module in setUpModule, is made once in each process. So a class in several parts costs more in all, and is done sooner. If its tests were
+less than half of its time, it is not, and stays in one piece. For the same reason `test_pare_opt_x86` is not in FOLDERS: with four workers it is through with its setUpModule after
+8 minutes in one piece (nothing cached), and in four parts not even after 16. How the parts are cut goes by the time of each test in the last run of that kind, which is kept with the
+times of the suites. The time of the class as a whole stays what it was when it last ran in one piece.
 
 The suite that took longest the last time starts first, and before it those that nobody has timed yet. So the long ones do not run alone at the end.
 
@@ -45,6 +51,7 @@ import fcntl
 import fnmatch
 import functools
 import json
+import math
 import os
 import re
 import resource
@@ -66,6 +73,8 @@ SLOWER, AT_LEAST = 1.5, 2.0  # a suite is called slower if it takes this many ti
 WORKERS = ("EVIS_WORKERS", "PARE_WORKERS", "PARE_JOBS", "CARGO_BUILD_JOBS", "PARE_BUILD_JOBS")
 MOST_JOBS = 4  # what `--jobs auto` starts at once
 SHARD_THRESHOLD_S = 60.0  # what took longer than this the last time runs as one process for each class, if there is more than one job
+SUBSHARD_AFTER = 120.0  # what took longer than this as one class runs in parts, each of about SUBSHARD_S seconds, but no more than SUBSHARD_MOST of them
+SUBSHARD_S, SUBSHARD_LEAST, SUBSHARD_MOST = 90.0, 4, 4  # and only if it has at least SUBSHARD_LEAST tests
 CLOSED = re.compile("|".join(("val" + "[3-9]", "seal" + "ed")), re.I)  # files with this in their path are not opened to see what they use
 
 # What the fast tier runs of suites that do not look at EVIS_TEST_TIER: these classes, or nothing if it says None. The full tier always runs everything.
@@ -110,6 +119,11 @@ FOLDERS = {
     "test_pare_opt_x86_v3_crc": ({}, "import test_pare_opt_x86_v3_crc as t; t.proofs.ensure()"),  # folders with the names of the classes
 }
 ASKED = {"test_pare_contract": ".{}."}  # how to ask for one class, if not by its name. This one takes any part of the name of a test
+# The same for one test of a class: a function of both names. `test_pare_contract.py` starts with the proofs of all tests of `Corpus` if it reads that word in what it is asked for.
+ASKED_TEST = {"test_pare_contract": lambda k, test: f"*.{k[:-1]}[{k[-1]}].{test}"}
+LONGEST_NAME = 250  # that suite makes the name of its folder from all it is asked for, and a file system takes no more than 255 bytes
+# Classes in suites with a folder for all, or one for each class, whose tests have been looked at as well: they do not use it. No other class of such a suite runs in parts.
+NO_FOLDER = {("test_evis_fast_solver", "Pruning")}
 
 
 def suites(names=(), folder=TOOLS):
@@ -139,35 +153,67 @@ def classes(path):
     return out
 
 
-# Prints what unittest finds in a suite: [can it be taken apart by class?, {class: tests}, the scripts for plugins that its modules name]
+# Prints what unittest finds in a suite: [can it be taken apart by class?, {class: [tests]}, the scripts for plugins that its modules name]
 FIND = r"""
 import collections, importlib, json, os, re, sys, unittest
 path = sys.argv.pop(1)
 sys.argv[0] = path
 sys.path.insert(0, os.path.dirname(path))
 suite = importlib.import_module(os.path.basename(path)[:-3])
-found, good, todo = collections.Counter(), not hasattr(suite, "load_tests"), [unittest.defaultTestLoader.loadTestsFromModule(suite)]
+found, good, todo = collections.defaultdict(list), not hasattr(suite, "load_tests"), [unittest.defaultTestLoader.loadTestsFromModule(suite)]
 while todo:
     t = todo.pop()
     if isinstance(t, unittest.TestSuite):
         todo += t
     else:
         good = good and getattr(suite, type(t).__name__, None) is type(t)
-        found[type(t).__name__] += 1
+        found[type(t).__name__].append(t.id().rsplit(".", 1)[-1])
 files = {f for m in list(sys.modules.values()) if (f := getattr(m, "__file__", None)) and f.startswith(os.path.dirname(path)) and f.endswith(".py")}
 scripts = {s for f in files for s in re.findall(r"\bbuild\w*\.sh\b", open(f, encoding="utf-8").read())}
 print("\n" + json.dumps([good, found, sorted(scripts)]))
 """
 
 
-def loaded(path, env=None):
-    """({class: number of tests} as unittest finds them, names of scripts that build plugins). None if the suite does not load, or is not simply the sum of its classes."""
+def looked(path, env=None):
+    """({class: names of its tests} as unittest finds them, names of scripts that build plugins). None if the suite does not load, or is not simply the sum of its classes."""
     try:
         r = subprocess.run([sys.executable, "-B", "-c", FIND, path], cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, preexec_fn=quiet)
         good, found, scripts = json.loads(r.stdout.splitlines()[-1])
     except (subprocess.TimeoutExpired, ValueError, IndexError):
         return None
     return (found, scripts) if good and not r.returncode else None
+
+
+def loaded(path, env=None):
+    """The same with {class: number of tests}"""
+    found = looked(path, env)
+    return found and ({k: len(tests) for k, tests in found[0].items()}, found[1])
+
+
+def parts_of(suite, k, tests, note, before):
+    """The names of the tests of a class in the groups that run side by side, or None if the class stays in one piece. `before`: seconds of the last runs.
+
+    The longest test first, each to the group with the least to do so far. A test that nobody has timed counts as the mean of the others. If
+    all are like that, this deals them out in the order of their names."""
+    whole = before.get(timed((f"{suite}.{k}", None, (), note)), 0)
+    if whole <= SUBSHARD_AFTER or len(tests) < SUBSHARD_LEAST or len(set(tests)) < len(tests) or suite in FOLDERS and not (FOLDERS[suite][0] or suite in ASKED_TEST or (suite, k) in NO_FOLDER):
+        return None
+    known = {t: before[key] for t in tests if (key := timed((f"{suite}.{k}.{t}", None, (), note))) in before}
+    if len(known) == len(tests) and sum(known.values()) < whole / 2:
+        return None  # most of the time is for what each part would make again, or the class is quick by now. In one piece it gets a new time
+    other = sum(known.values()) / len(known) if known else 1.0
+    n = min(SUBSHARD_MOST, max(2, round(whole / SUBSHARD_S)))
+    if known:  # no more groups than it takes until the longest test alone is what everybody waits for
+        n = min(n, max(2, math.ceil((sum(known.values()) + other * (len(tests) - len(known))) / max(max(known.values()), 1e-9))))
+    groups = [[0.0, i, []] for i in range(n)]
+    for t in sorted(tests, key=lambda t: (-known.get(t, other), t)):
+        some = [g for g in groups if suite not in ASKED_TEST or len("-".join(ASKED_TEST[suite](k, x) for x in (*g[2], t))) <= LONGEST_NAME]
+        if not some:
+            return None
+        g = min(some)
+        g[0] += known.get(t, other)
+        g[2].append(t)
+    return [sorted(g[2]) for g in groups]
 
 
 def fixed_folder(path):
@@ -186,12 +232,12 @@ def apart(chosen, before, env, jobs):
     """(what to run, {name of a shard: (its suite, class, tests, variables)}, {suite: why it stays whole}). `chosen` and the first result: rows of (name, file, arguments, note)."""
     slow = [c for c in chosen if not c[2] and before.get(timed(c), 0) > SHARD_THRESHOLD_S]
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
-        found = dict(zip((c[0] for c in slow), pool.map(lambda c: loaded(c[1], env), slow)))
+        found = dict(zip((c[0] for c in slow), pool.map(lambda c: looked(c[1], env), slow)))
     whole, built = {}, set()
-    for name, path, *_ in slow:
+    for name, path, _, note in slow:
         if found[name] is None:
             whole[name] = "unittest does not see it as the sum of its classes"
-        elif len(found[name][0]) < 2:
+        elif len(found[name][0]) < 2 and not any(parts_of(name, k, tests, note, before) for k, tests in found[name][0].items()):
             whole[name] = "it has only one class"
         elif name not in FOLDERS and fixed_folder(path):
             whole[name] = "its classes would share a folder, see FOLDERS"
@@ -206,9 +252,23 @@ def apart(chosen, before, env, jobs):
             out.append(c)
             continue
         for k, tests in found[name][0].items():
-            out.append((f"{name}.{k}", path, (ASKED.get(name, "{}").format(k),), note))
-            shards[f"{name}.{k}"] = name, k, tests, {v: x.format(k) for v, x in FOLDERS.get(name, ({}, ""))[0].items()}
+            parts = parts_of(name, k, tests, note, before)
+            for i, some in enumerate(parts or [tests], 1):
+                me = f"{k}-{i}of{len(parts)}" if parts else k
+                asked = [ASKED_TEST.get(name, "{}.{}".format)(k, t) for t in some] + [TIMES] if parts else [ASKED.get(name, "{}").format(k)]
+                out.append((f"{name}.{me}", path, tuple(asked), note))
+                shards[f"{name}.{me}"] = name, k, len(some), {v: x.format(me) for v, x in FOLDERS.get(name, ({}, ""))[0].items()}
+            if parts and sorted(t for some in parts for t in some) != sorted(tests):
+                raise RuntimeError(f"{name}.{k}: the parts are not the class")
     return out, shards, whole
+
+
+TIMES = "--durations=0"  # unittest then says how long each test took
+
+
+def each_test(text):
+    """{name of a test: seconds} from what unittest says with TIMES"""
+    return {t: float(s) for s, t in re.findall(r"^(\d+\.\d+)s\s+(test\w*) \(", text, re.M)}
 
 
 def prepared(suite, scripts, env):
@@ -231,13 +291,15 @@ def prepared(suite, scripts, env):
 
 
 def count_shard(row, shard):
-    """Did a shard run all of its tests? A class that is skipped as a whole runs none, which is right."""
-    suite, _, tests, _ = shard
-    row["shard_of"] = suite
+    """Did a shard run all of its tests, and each of them once? A class that is skipped as a whole runs none, which is right."""
+    suite, k, tests, _ = shard
+    row["shard_of"], row["class"] = suite, k
     if row["status"] == "NO TESTS" and row["skipped"]:
         row["status"] = "ok"
     elif row["status"] == "ok" and (row["tests"] or 0) < tests:
         row["status"] = f"LOST TESTS ({row['tests']} of {tests})"
+    elif row["status"] == "ok" and row["tests"] > tests:
+        row["status"] = f"TOO MANY TESTS ({row['tests']} for {tests})"
     return row
 
 
@@ -250,7 +312,8 @@ def put_together(rows):
             for r in mine:
                 r["status"] = "NO TESTS" if r["status"] == "ok" else r["status"]
         last = max(mine, key=lambda r: r["seconds"])
-        said.append(f"{suite} in {len(mine)} shards: {sum(r['tests'] or 0 for r in mine)} tests, {sum(r['seconds'] for r in mine):.1f} s in all, the longest {last['seconds']:.1f} s ({last['suite'].split('.')[-1]})")
+        cut = [f"{k} in {n}" for k, n in collections.Counter(r["class"] for r in mine if "class" in r).items() if n > 1]
+        said.append(f"{suite} in {len(mine)} shards{f' ({', '.join(cut)})' if cut else ''}: {sum(r['tests'] or 0 for r in mine)} tests, {sum(r['seconds'] for r in mine):.1f} s in all, the longest {last['seconds']:.1f} s ({last['suite'].split('.')[-1]})")
     return said
 
 
@@ -486,6 +549,7 @@ def compare(rows, tier):
             r["slower"] = bool(r["before"] and r["seconds"] > SLOWER * r["before"] and r["seconds"] > r["before"] + AT_LEAST)
             if r["status"] == "ok":
                 before[key] = r["seconds"]
+                before.update({f"{r['shard_of']}.{r['class']}.{t} {r['note']}".strip(): x for t, x in r.pop("each", {}).items()})
     return rows
 
 
@@ -571,10 +635,14 @@ def main(argv):
 
         def one(item):
             shard = shards.get(item[0])
-            last = before.get(timed(item), before.get(timed((shard[0], *item[1:]))) if shard else None)  # a shard that is new here may take as long as all of them did
+            last = max((before[k] for k in (timed(item), *([timed((f"{shard[0]}.{shard[1]}", *item[1:]))] if shard else ())) if k in before), default=None)  # the parts of a class are cut in another way each time
+            if last is None and shard:
+                last = before.get(timed((shard[0], *item[1:])))  # a shard that is new here may take as long as all of them did
             r = run(*item, {**env, **(shard[3] if shard else {})}, a.timeout or patience(tier, item[3], last), logs)
             if shard:
                 count_shard(r, shard)
+                if TIMES in item[2]:
+                    r["each"] = {**{x.rsplit(".", 1)[-1]: 0.0 for x in item[2] if x != TIMES}, **each_test(Path(r["log"]).read_text(encoding="utf-8", errors="replace"))}  # it leaves out what took no time
             with say:
                 print(f"{r['suite']:34}{r['seconds']:9.1f} s  {r['status']}", flush=True)
             return r
