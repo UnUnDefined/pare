@@ -39,7 +39,10 @@ from pare_opt_x86.planner import COMMON, No, show  # noqa: E402
 
 SECONDS = 60  # for one loop
 FEWEST = 32  # a set with fewer bytes is not worth a kernel
-TUNING = {"peel": 8, "again": 8, "pause": 64, "long": 16, "min": 16}
+# peel: the first turns are copies of the loop's own turn, without a counter. An input that ends in there pays nothing.
+# min: turns that must be left behind them, or the loop goes on as rustc made it. alone: the same, if a turn is too long to be copied.
+# long, again: a run of this length leads back to the gate, through as many copies. After a shorter one the loop goes on to its end.
+TUNING = {"peel": 8, "again": 8, "min": 16, "alone": 48, "long": 16}
 NEEDS = [("the bytes, tables and cells do not overlap with what is written", "checked", "alias analysis across turns, else a test of the addresses in front of the run"),
          ("nothing is read that the loop would not read", "checked", "the dry run follows the loop's own order; the scan stays in pages the loop reads; tables have 256 readable bytes"),
          ("the run ends before a counter matters", "derived", "by the plugin, from the exits that it sees")]
@@ -291,12 +294,25 @@ def candidates(folder):
     return out
 
 
+TEXT = frozenset(range(0x20, 0x7f))  # what most inputs are made of
+
+
+def words(x):
+    """A search that stops at a space finds words, and words are too short for a kernel. A guess about the input, not a fact:
+    if it is wrong, the loop is as fast as rustc made it. Loops that copy or look up a class have more to win and stay."""
+    return not x["copies"] and not x["tables"] and 0x20 not in members(x["set"])
+
+
 def best(loops):
-    """At most three candidates for one byte of one loop: those that skip the most bytes, and for each way the simpler view.
-    A run that the older scan can do as well, no store and no state, is left out if it is not alone."""
-    loops = [x for x in loops if x["bytes"] >= FEWEST and x["bytes"] < 256 or x["tables"]]
+    """At most three candidates for one byte of one loop, one for each way: the set with the most bytes that text is made of, and
+    then the largest. A set of bytes that never come skips nothing, however large it is. If the simpler view, in which constant
+    tables are numbers, understands this loop, then the classes of a constant table are not looked up at run time as well."""
+    if any(x["fold"] for x in loops):  # first of all: also a view that is no use below has seen the table
+        changing = {t for x in loops if x["fold"] for t in x["tables"]}
+        loops = [x for x in loops if x["fold"] or set(x["tables"]) <= changing]
+    loops = [x for x in loops if (x["bytes"] >= FEWEST and x["bytes"] < 256 or x["tables"]) and not words(x)]
     out = {}
-    for x in sorted(loops, key=lambda x: (not x["fold"], -x["bytes"])):
+    for x in sorted(loops, key=lambda x: (not x["fold"], -len(members(x["set"]) & TEXT), -x["bytes"])):
         out.setdefault(x["ways"], x)
     return sorted(out.values(), key=lambda x: (not x["copies"], -x["bytes"]))[:3]
 
@@ -340,7 +356,10 @@ def make(contracts, survey, workers=1, only=None):
             continue
         # one byte per loop: the one that is copied, else the one with the largest set
         some = max(by.values(), key=lambda v: (any(x["copies"] for x in v), max(x["bytes"] for x in v)), default=[])
-        jobs += [(c, x, print_) for x in best(some)]
+        chosen = best(some)
+        if not chosen and any(x["bytes"] >= FEWEST and words(x) for x in some):
+            refused["a search that stops at every space: its runs are words"] += 1
+        jobs += [(c, x, print_) for x in chosen]
     entries, evidence = [], {}
     for entry, more in census.in_processes(plan_loop, jobs, workers):
         if entry is None:

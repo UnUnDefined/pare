@@ -26,7 +26,7 @@ from pare_opt_parsers import bench, kernels, plan  # noqa: E402
 from pare_opt_x86 import bench_x86 as bx, crate_tests as other  # noqa: E402
 
 OUT = ROOT / "target/pare-parsers-crates"
-CRATES = {**{n: other.CRATES[n] for n in ("json", "roxmltree", "pulldown-cmark", "pulldown-cmark-escape", "toml_parser", "toml", "serde_json", "seq_io")},
+CRATES = {**{n: other.CRATES[n] for n in ("json", "roxmltree", "pulldown-cmark", "pulldown-cmark-escape", "toml_parser", "toml", "serde_json", "seq_io", "http", "url", "urlencoding")},
           "csv-core": ("rust-csv", "csv-core", []), "csv": ("rust-csv", ".", ["--lib", "--tests"]), "xml": ("xml-rs", ".", ["--lib", "--tests"])}
 
 DEBUG = {"csv"}  # its tests run the example programs and look for them in a folder with the name "debug": the other profile, with the same flags
