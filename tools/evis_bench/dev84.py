@@ -27,7 +27,8 @@ more than 1 is better. A result that differs from the plain one in a single bit 
     --mode final     the alignment that users get, 24 orders, processor 0, and it waits for a quiet machine. Leaves nothing out, as with --force-all
     --workers N      compilers and Callgrinds at once (EVIS_WORKERS, else 1). Both use 6 at most, the clock always runs alone. Planners share them: only plans
                      that are missing get any, two workers or more for each planner, and the split that takes longest starts first. The two builds of a split are
-                     planned one after the other: what was found out about a loop in the first one is not asked again in the second
+                     planned one after the other: what was found out about a loop in the first one is not asked again in the second. When a split is done, its
+                     workers go to the next planner that starts, so the last one has them all
     --allow-zero-lowered    return 0 although the plugin refused a plan, or carried out nothing of it. Without this the report begins with an error, and
                      the return code is 3. A plan for another build of libevis.so ends the run before anything is compiled, with or without it
     --all-crates     with --only or --profile the plugins only see the packages that the chosen workloads can run. This gives them all packages
@@ -48,13 +49,13 @@ import functools
 import json
 import math
 import os
-import queue
 import shlex
 import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -134,10 +135,50 @@ def choose(splits, only=(), profile=None, tier=()):
     return out
 
 
-def shares(jobs, workers):
-    """Workers for each planner of those that run side by side, if `jobs` plans are missing. Two for each if possible, and never more than `workers` in all."""
+def shares(jobs, workers, weights=None):
+    """Workers for each planner of those that start side by side, if `jobs` plans are missing. Two for each if possible, and never more than `workers` in all.
+    `weights`: how long each of the jobs takes, in their order. Every worker beyond the two goes to the one that has the most work per worker."""
     side = min(jobs, max(1, workers // 2))
-    return [workers // side + (i < workers % side) for i in range(side)]
+    out = [min(2, workers)] * side
+    for _ in range(workers - sum(out)):
+        out[max(range(side), key=lambda i: (weights[i] if weights else 1) / out[i])] += 1
+    return out
+
+
+class Crew:
+    """The workers of a run, for chains of planners that end at different times. Together they never have more than `workers`.
+
+    A planner that runs cannot be given more. So what one gives back goes to the next that starts, in whatever chain: it gets all that is free, except for the
+    `base` of those chains that have not started yet and could do so now. Nobody has to wait between two planners of a chain, since it gives back and takes in one step."""
+
+    def __init__(self, workers, weights):
+        first = shares(len(weights), workers, weights)
+        self.side, self.free = len(first), workers  # chains that may run at once, and workers that nobody has
+        self.base = first + [min(2, workers)] * (len(weights) - len(first))
+        self.queued = list(range(len(weights)))
+        self.turn = threading.Condition()
+
+    def take(self, chain, held=0):
+        """Workers for the next planner of this chain. `held`: those of its last one, which has ended."""
+        with self.turn:
+            self.free += held
+            self.turn.notify_all()
+            self.turn.wait_for(lambda: self.free >= self.base[chain])
+            if chain in self.queued:
+                self.queued.remove(chain)
+            spare = self.free - self.base[chain]
+            for other in self.queued:
+                if spare < self.base[other]:
+                    break
+                spare -= self.base[other]
+            self.free -= self.base[chain] + spare
+            return self.base[chain] + spare
+
+    def give(self, held):
+        """A chain is done, or has failed."""
+        with self.turn:
+            self.free += held
+            self.turn.notify_all()
 
 
 def stop(ratios, least, target):
@@ -281,19 +322,20 @@ class Run:
                 i, _, split, flavour, *_ = g[1][0]
                 chains.setdefault((i, split) if kept and dc.stem(self.plugins[i]) == "libevis" else (i, split, flavour), []).append(g)
             chains = ds.longest_first([sorted(c, key=lambda g: g[1][0][3] == "count") for c in chains.values()], lambda c: PLANNING[c[0][1][0][2]])
-            free, each = queue.SimpleQueue(), shares(len(chains), self.a.workers)
-            for n in each:
-                free.put(n)
+            crew = Crew(self.a.workers, [PLANNING[c[0][1][0][2]] for c in chains])
 
-            def one(chain):
-                n = free.get()
+            def one(i):
+                n, out = 0, {}
                 try:
                     with tempfile.TemporaryDirectory(prefix="chain-", dir=OUT / "plans") as both:  # see _context.py: _unfinished
-                        return {k: x for g in chain for k, x in self.one_plan(*g, n, kept, both if len(chain) > 1 else None).items()}
+                        for g in chains[i]:
+                            n = crew.take(i, n)
+                            out.update(self.one_plan(*g, n, kept, both if len(chains[i]) > 1 else None))
+                    return out
                 finally:
-                    free.put(n)
-            with ThreadPoolExecutor(len(each)) as pool:
-                for rows in pool.map(one, chains):
+                    crew.give(n)
+            with ThreadPoolExecutor(crew.side) as pool:
+                for rows in pool.map(one, range(len(chains))):
                     said.update(rows)
         self.notes += [f"plan {j[2]} {j[3]} {dc.stem(self.plugins[j[0]])}: {said[j[:4]]}" for j in jobs]
 

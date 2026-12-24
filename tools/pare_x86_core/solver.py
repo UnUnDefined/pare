@@ -28,6 +28,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import select
 import subprocess
@@ -35,7 +36,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 import z3 as z
 
@@ -439,6 +440,14 @@ def keep(kind: str, key: str, folder: Path, value) -> None:
 # Z3 has a solver for each logic.  A text that is not of the logic it names goes to Z3's
 # general solver.  Bitwuzla holds Python's lock while it works and Z3 does not: Z3 has to be
 # on its way before Bitwuzla starts.
+#
+# The budget holds for reading the text and once more for the search.  The limits of both
+# solvers count from the search on, so reading needs a guard of its own:
+#   Bitwuzla  asks a callback between two commands.  It then stops without an error, with a part
+#             of the assertions, and that part may have a model that the whole has not.  So a
+#             text that was not read to its end is `unknown`, and nothing is searched.
+#   Z3        looks at neither its timeout nor an interrupt.  Only the end of the process ends it:
+#             the answer is `unknown`, and the child is not used again.
 _WORKER = r"""
 import json, os, re, threading, time, traceback
 import bitwuzla as bz
@@ -456,7 +465,12 @@ def by_z3(query, budget, on_its_way):
     ctx = z.Context()
     solver = z.SolverFor(logic[1], ctx=ctx) if logic and not beyond else z.Solver(ctx=ctx)
     solver.set(timeout=budget)
-    solver.from_string(query)
+    try:
+        solver.from_string(query)
+    except z.Z3Exception as why:
+        if str(why).strip() not in ("canceled", "timeout"):
+            raise
+        return "unknown"
     on_its_way()
     answer = str(solver.check())
     if answer == "unknown" and "memory" in solver.reason_unknown():
@@ -468,7 +482,21 @@ def by_bitwuzla(query, budget):
     options = bz.Options()
     options.set(bz.Option.TIME_LIMIT_PER, budget)
     parser = bz.Parser(bz.TermManager(), options, "smt2")
-    parser.parse(query, True, False)
+    end, late = time.monotonic() + budget / 1000, []
+
+    def over():
+        if time.monotonic() > end:
+            late.append(True)
+        return bool(late)
+    parser.configure_terminator(over)
+    try:
+        parser.parse(query, True, False)
+    except bz.BitwuzlaException:
+        if not late:
+            raise
+    if late:
+        return "unknown"
+    parser.configure_terminator(lambda: False)  # the search has TIME_LIMIT_PER.  None would be called like a function
     return str(parser.bitwuzla().check_sat())
 
 
@@ -481,20 +509,21 @@ def timed(call, *args):
 
 
 def both(query, budget):
-    if serial:
-        third = timed(by_z3, query, budget, lambda: None)
-        return timed(by_bitwuzla, query, budget), third
+    # What `timed` says about Bitwuzla and about Z3, and whether Z3 is still reading.
     started, got = threading.Event(), []
 
     def run():
         got.append(timed(by_z3, query, budget, started.set))
         started.set()
-    thread = threading.Thread(target=run)
+    thread = threading.Thread(target=run, daemon=True)
     thread.start()
-    started.wait()
+    if not started.wait(budget / 1000):
+        return ("unknown", 0, None), ("unknown", budget, None), True
+    if serial:
+        thread.join()
     first = timed(by_bitwuzla, query, budget)
     thread.join()
-    return first, got[0]
+    return first, got[0], False
 
 
 while True:
@@ -502,8 +531,8 @@ while True:
     if not size:
         break
     query, budget = json.loads(questions.read(int(size) + 1))
-    (first, bz_ms, bad), (third, z3_ms, worse) = both(query, budget)
-    reply = {"answers": [first, third], "ms": [bz_ms, z3_ms], "peak": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10}
+    (first, bz_ms, bad), (third, z3_ms, worse), stuck = both(query, budget)
+    reply = {"answers": [first, third], "ms": [bz_ms, z3_ms], "peak": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10, "stuck": stuck}
     why = bad or worse
     if why:
         text = "".join(traceback.format_exception(why))
@@ -511,6 +540,8 @@ while True:
     data = json.dumps(reply).encode()
     replies.write(b"%d\n%s\n" % (len(data), data))
     replies.flush()
+    if stuck:
+        os._exit(0)
 """
 
 
@@ -553,7 +584,7 @@ class _Worker:
         if "error" in reply:                    # memory may have been short because of earlier queries
             raise _Broken(reply["error"].strip(), reply["memory"] and self.asked > 0)
         self.asked += 1
-        self.tired = self.asked >= self.MOST or reply["peak"] > MEMORY_LIMIT // 4
+        self.tired = self.asked >= self.MOST or reply["peak"] > MEMORY_LIMIT // 4 or reply["stuck"]
         return reply
 
     def _read(self, deadline: float) -> Dict[str, object]:
@@ -775,16 +806,54 @@ def as_text(queries: Iterable[Tuple[str, Query]]) -> List[Tuple[str, str]]:
 
 Row = Tuple[str, str, str]                      # name, Bitwuzla's answer, Z3's answer
 DEFINITE = (("unsat", "unsat"), ("sat", "sat"))
+FLUSH_EVERY = 16                                # definite answers, then they go into `evis_cache`
+Answer = Tuple[str, str, Dict[str, object]]     # name, text, reply of the worker
 
 
-def _answers(batch: Sequence[Tuple[str, str]], budget_ms: int, stop: bool) -> List[Tuple[str, Dict[str, object]]]:
-    """(name, reply of the worker), one after the other.  `stop`: not further than the first that is not proved."""
-    out = []
+def _answers(batch: Sequence[Tuple[str, str]], budget_ms: int, stop: bool) -> Iterator[Answer]:
+    """One after the other, each as soon as it is there.  `stop`: not further than the first that is not proved."""
     for name, query in batch:
-        out.append((name, _judge(query, budget_ms)))
-        if stop and out[-1][1]["answers"] != ["unsat", "unsat"]:
+        reply = _judge(query, budget_ms)
+        yield name, query, reply
+        if stop and reply["answers"] != ["unsat", "unsat"]:
             break
-    return out
+
+
+def _side_by_side(batches: Sequence[Sequence[Tuple[str, str]]], jobs: int, budget_ms: int, stop: bool,
+                  heard: Callable[..., None]) -> None:
+    """`heard` gets every answer to all batches, always in this thread: the cache has a connection for each thread.
+
+    When one batch fails, the others end after the query that they are at, and what they found is heard before the
+    error goes on.
+    """
+    came, failed = queue.SimpleQueue(), threading.Event()
+
+    def run(batch):
+        for answer in _answers(batch, budget_ms, stop):
+            came.put(answer)
+            if failed.is_set():
+                break
+
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        futures = [pool.submit(run, b) for b in batches]
+        for future in futures:
+            future.add_done_callback(came.put)
+        left = len(futures)
+        try:
+            while left:
+                got = came.get()
+                if isinstance(got, concurrent.futures.Future):
+                    left -= 1
+                    got.result()                # raises what ended the batch
+                else:
+                    heard(*got)
+        except BaseException:
+            failed.set()
+            pool.shutdown(cancel_futures=True)
+            while not came.empty():
+                if isinstance(got := came.get(), tuple):
+                    heard(*got)
+            raise
 
 
 def _fingerprint(config) -> str:
@@ -793,7 +862,10 @@ def _fingerprint(config) -> str:
 
 def _ask(texts: Sequence[Tuple[str, str]], jobs: int, budget_ms: int, stop: bool) -> List[Row]:
     """Both answers to all of `texts`, from up to `jobs` children, or from `evis_cache` if both solvers once said the
-    same about the same text.  That one holds for every budget; anything else is asked again."""
+    same about the same text.  That one holds for every budget; anything else is asked again.
+
+    What both solvers agree on is kept while the others are still asked, and also if one of them ends all this with an
+    error or somebody interrupts it.  The next run asks only what was not answered."""
     shared, known = shared_cache("smt_cache"), {}
     if shared:
         about = dict(mode="dual_unsat", solver_fp=_fingerprint(shared.config))
@@ -806,15 +878,30 @@ def _ask(texts: Sequence[Tuple[str, str]], jobs: int, budget_ms: int, stop: bool
     size = max(1, min(64, -(-len(todo) // jobs)))
     count = -(-len(todo) // size)
     batches = [todo[i::count] for i in range(count)]        # neighbours are often equally hard
-    if count == 1 or jobs == 1:
-        new = [row for b in batches for row in _answers(b, budget_ms, stop)]
-    else:
-        with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
-            new = [row for part in pool.map(lambda b: _answers(b, budget_ms, stop), batches) for row in part]
-    if shared:
-        text_of = dict(todo)
-        shared.put_many([(text_of[name], *r["answers"], *r["ms"]) for name, r in new if tuple(r["answers"]) in DEFINITE], **about)
-    return rows + [(name, *r["answers"]) for name, r in new]
+    unkept: List[tuple] = []                    # definite, and not in the cache yet
+
+    def flush():
+        if unkept:
+            shared.put_many(list(unkept), **about)
+            unkept.clear()
+
+    def heard(name, text, reply):
+        rows.append((name, *reply["answers"]))
+        if shared and tuple(reply["answers"]) in DEFINITE:
+            unkept.append((text, *reply["answers"], *reply["ms"]))
+            if len(unkept) >= FLUSH_EVERY:
+                flush()
+
+    try:
+        if count == 1 or jobs == 1:
+            for batch in batches:
+                for answer in _answers(batch, budget_ms, stop):
+                    heard(*answer)
+        else:
+            _side_by_side(batches, jobs, budget_ms, stop, heard)
+    finally:
+        flush()
+    return rows
 
 
 def decide(queries: Sequence[Tuple[str, Query]], *, jobs: Optional[int] = None,
