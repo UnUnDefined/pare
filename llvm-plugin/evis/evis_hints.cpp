@@ -23,6 +23,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/LoopIterator.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
@@ -327,6 +328,75 @@ public:
   }
   void keep() { Made.clear(); } // the tables of the last edit stay
 
+  // Takes away versions of loops that LLVM vectorizes as they are, checks and all: if it can say beforehand in which turn each check would fail, it runs
+  // the turns before that in vectors by itself. Then a version saves checks only in the turns that are left over for the end, fewer than one
+  // turn of the vector loop does at once, and pays its test at every entry. For bytes these can be a hundred turns, for four doubles they are three.
+  // Found out by letting LLVM do it, on a copy that has all hints but the versions.
+  void dropIdle(Job &J, FunctionAnalysisManager &FAM) {
+    Job Rest{J.F, J.P, {}};
+    copy_if(J.Use, std::back_inserter(Rest.Use), [](const HintItem *H) { return H->Kind != HintItem::Version; });
+    if (Rest.Use.size() == J.Use.size())
+      return;
+    std::map<std::string, uint64_t> Steps; // turns of the old loop in one of the vector loop
+    {
+      CloneRehearsal Trial(*J.F, &FAM);
+      Function &F = Trial.fn();
+      std::vector<BasicBlock *> At;
+      for (BasicBlock &B : F)
+        At.push_back(&B);
+      std::vector<std::pair<const HintItem *, WeakTrackingVH>> Headers;
+      for (const HintItem *H : J.Use)
+        if (H->Kind == HintItem::Version)
+          Headers.push_back({H, WeakTrackingVH(At[size_t(H->Header)])});
+      edit(F, Rest);
+      for (GlobalVariable *G : Made)
+        Trial.track(G);
+      Made.clear();
+      {
+        DominatorTree DT(F);
+        LoopInfo LI(DT);
+        for (auto &[H, V] : Headers)
+          if (auto *B = dyn_cast_or_null<BasicBlock>(V))
+            if (Loop *L = LI.getLoopFor(B); L && L->getHeader() == B)
+              name(*L, H->Id);
+      }
+      FunctionPassManager Usual;
+      Usual.addPass(createFunctionToLoopPassAdaptor(LoopRotatePass()));
+      Usual.addPass(LoopVectorizePass());
+      FAM.invalidate(F, PreservedAnalyses::none());
+      Usual.run(F, FAM);
+      DominatorTree DT(F);
+      LoopInfo LI(DT);
+      for (const Loop *L : LI.getLoopsInPreorder()) // what is left of a loop for the last turns keeps its name
+        if (MDNode *N = findOptionMDForLoop(L, TraceName); N && N->getNumOperands() == 2 && findOptionMDForLoop(L, "llvm.loop.isvectorized"))
+          if (uint64_t &S = Steps[cast<MDString>(N->getOperand(1))->getString().str()]; true)
+            S = std::max(S, step(*L));
+    }
+    erase_if(J.Use, [&](const HintItem *H) {
+      auto It = H->Kind == HintItem::Version ? Steps.find(H->Id) : Steps.end();
+      if (It == Steps.end() || It->second < 2)
+        return false;
+      const auto Test = count_if(H->Guard, [](const HintOp &X) { return X.What != HintOp::Const && X.What != HintOp::Arg && X.What != HintOp::Outer; });
+      // Half of these turns on average, and a comparison and a branch for each way. The planner wants the test back twice as well (MARGIN in versions.py).
+      const bool Idle = (It->second - 1) / 2.0 * 2 * double(H->Ways.size()) < 2.0 * double(Test);
+      if (Idle)
+        skip(*H, "LLVM vectorizes the loop as it is");
+      return Idle;
+    });
+  }
+  // By how much the counter of a loop grows in one turn, if its last branch asks for that counter. Else 0.
+  static uint64_t step(const Loop &L) {
+    using namespace PatternMatch;
+    const BasicBlock *Latch = L.getLoopLatch();
+    auto *Br = Latch ? dyn_cast<CondBrInst>(Latch->getTerminator()) : nullptr;
+    Value *Count;
+    const APInt *By;
+    if (!Br || !match(Br->getCondition(), m_ICmp(m_Add(m_Value(Count), m_APInt(By)), m_Value())))
+      return 0;
+    auto *P = dyn_cast<PHINode>(Count);
+    return P && P->getParent() == L.getHeader() && !By->isNegative() ? By->getLimitedValue() : 0;
+  }
+
   // The same on a copy that is thrown away, whatever comes out. False if LLVM does not accept it.
   bool rehearse(const Job &J, FunctionAnalysisManager &FAM) {
     CloneRehearsal Trial(*J.F, &FAM);
@@ -590,10 +660,12 @@ private:
   void mark(Loop &Fast, const HintItem &H) const {
     if (Cfg.Hints.Vector != EvisConfig::VectorMode::Off)
       addStringMetadataToLoop(&Fast, "llvm.loop.vectorize.enable", 1);
-    if (!Cfg.Hints.Trace.empty()) {
-      LLVMContext &Ctx = Fast.getHeader()->getContext();
-      Fast.setLoopID(makePostTransformationMetadata(Ctx, Fast.getLoopID(), {}, {MDNode::get(Ctx, {MDString::get(Ctx, TraceName), MDString::get(Ctx, H.Id)})}));
-    }
+    if (!Cfg.Hints.Trace.empty())
+      name(Fast, H.Id);
+  }
+  static void name(Loop &L, StringRef Id) {
+    LLVMContext &Ctx = L.getHeader()->getContext();
+    L.setLoopID(makePostTransformationMetadata(Ctx, L.getLoopID(), {}, {MDNode::get(Ctx, {MDString::get(Ctx, TraceName), MDString::get(Ctx, Id)})}));
   }
 
   // Computes the test at B and ends the block: to Yes if it holds, else to No. If operation `First` is false, it goes to No right there.
@@ -718,6 +790,7 @@ bool apply(Module &M, FunctionAnalysisManager &FAM, FunctionPassManager &Cleanup
     else {
       Job J{F, P, {}};
       A.select(J);
+      A.dropIdle(J, FAM);
       if (!J.Use.empty())
         Jobs.push_back(std::move(J));
     }
@@ -861,7 +934,15 @@ PreservedAnalyses EvisHintsLinkEndPass::run(Module &M, ModuleAnalysisManager &) 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Stage 3: 64-bit multiplications side by side
+// Stage 3: multiplications side by side
+
+// Useful vector instructions for each packed product of 32 bits, from which on SLP is right after all. Fewer than for 64 bits (MostOthers): `vpmulld` is two
+// micro-operations and not seven instructions, so there is less to win back.
+constexpr unsigned kMostOthers32 = 8;
+// Up to so many lanes a chain of `vpmulld` is slower than one of `imul` even if SLP moves nothing between registers. One link takes 10 cycles as a vector. As
+// single products it takes one cycle for each lane, since a core starts one `imul` per cycle, and 3 at least. With 8 lanes the two are close,
+// and then the moves decide (AntiSlpConfig::MinExtractInsert).
+constexpr unsigned kFewLanes32 = 4;
 
 AntiSlpConfig AntiSlpConfig::from(const EvisConfig &C) {
   AntiSlpConfig A;
@@ -873,17 +954,21 @@ AntiSlpConfig AntiSlpConfig::from(const EvisConfig &C) {
 }
 
 // Below AVX-512DQ x86 has no vector instruction for the low 64 bits of a 64-bit product. A vector of them becomes three `vpmuludq`, two shifts
-// and two additions, one after the other, and often a way into vector registers and back. LLVM's SLP pass takes the lanes of a hash
-// for a bargain all the same: it counts instructions, and in a chain of multiplications the time goes by latency. `imul` needs 3 cycles.
+// and two additions, one after the other, and often a way into vector registers and back. For 32 bits there is `vpmulld`, on every processor, and it
+// takes ten cycles. LLVM's SLP pass takes the lanes of a hash for a bargain all the same: it counts instructions, and in a chain of
+// multiplications the time goes by latency. `imul` needs 3 cycles.
 //
-// So the SLP pass is left out for a function if the plan names it, or if all of this holds:
-//   1. it is compiled for x86-64 without AVX-512DQ, which is asked of LLVM's own table of processors with the function's attributes;
-//   2. one of its blocks has two such multiplications that do not wait for each other, each mixed with xor, shift or rotate, and what
-//      they give is multiplied again or carried into the next turn of the loop. Without such a chain latency does not matter. A sum of
-//      products is no mixing: there vectors can pay. No name and no constant is looked for;
-//   3. SLP, let loose on a copy of the function just then, does pack multiplications of this kind. The copy is thrown away;
-//   4. it packs no floating point there, which would be lost as well, and not much else: a vector multiplication costs about ten
-//      cycles more than `imul`, and in ten cycles a core does some 40 instructions. Every other vector of four saves three.
+// So the SLP pass is left out for a function if the plan names it, or if all of this holds for one of the two widths:
+//   1. it is compiled for x86-64, and for 64 bits without AVX-512DQ, which is asked of LLVM's own table of processors with the function's
+//      attributes. AVX-512DQ does not make `vpmulld` any faster;
+//   2. one of its blocks has two such multiplications that do not wait for each other, each mixed with xor, shift or rotate. A sum of products is no
+//      mixing: there vectors can pay. No name and no constant is looked for;
+//   3. they are in a chain, for without one latency does not matter. For 64 bits: what they give is multiplied again or carried into the next turn.
+//      For 32 bits, where a vector is worth much more, the block has to be in a loop and the chain has to close around it (loopCarried);
+//   4. SLP, let loose on a copy of the function just then, does pack multiplications of this kind. The copy is thrown away;
+//   5. it packs no floating point there, which would be lost as well, and not much else: a vector multiplication costs about ten
+//      cycles more than `imul`, and in ten cycles a core does some 40 instructions. Every other vector of four saves three. For 32 bits there
+//      also have to be few lanes, or moves between general and vector registers.
 // Nothing else is touched: the loop vectorizer has run, all other functions get their SLP pass, and no attribute or instruction is
 // added. What the pass would have done is an optimization, so leaving it out cannot change a result.
 //
@@ -896,8 +981,13 @@ class AntiSlpVeto {
   const AntiSlpEntry *Named = nullptr; // the plan about it
   std::string Print;                   // of it, as it came to VectorizerStart
 
-  struct Count {
-    unsigned Packed = 0, Floats = 0, Others = 0, Crossings = 0;
+  struct Count { // vectors of products, of floating point, of anything else, and moves between the two kinds of registers
+    unsigned Packed64 = 0, Packed32 = 0, Floats = 0, Others = 0, Crossings = 0;
+    unsigned Lanes32 = 0; // of the widest vector of 32-bit products
+  };
+  struct Shape { // which of the two rules has something to say, by what stands in the function
+    bool Wide = false, Narrow = false;
+    bool any() const { return Wide || Narrow; }
   };
 
 public:
@@ -911,7 +1001,8 @@ public:
     if (!Named)
       Named = P.antiSlp(F.getName(), HookOptimizerEarly);
     // The log says the fingerprint too, for a plan that is to hold for this version of the function only.
-    const bool Says = !EvisConfig::get().logPath(Engine_AntiSlp).empty() && any_of(F, [&](const BasicBlock &B) { return several(B); });
+    const bool Says = !EvisConfig::get().logPath(Engine_AntiSlp).empty() &&
+                      any_of(F, [&](const BasicBlock &B) { return (wants(64) && several(B, 64)) || (wants(32) && several(B, 32)); });
     Print = (Named && !Named->IrSha256.empty()) || (Says && ours(F)) ? FunctionFingerprint(*F.getParent()).own(F) : "";
   }
 
@@ -919,23 +1010,30 @@ public:
   bool better(const Function &F) const {
     if (Next != &F || !FAM || !ours(F) || F.hasOptNone())
       return false;
-    const bool Tries = Cfg.Speculative && any_of(F, [&](const BasicBlock &B) { return side(B); }) && lacks(F);
-    if (!Named && !Tries)
+    const Shape S = Cfg.Speculative ? shape(F) : Shape();
+    if (!Named && !S.any())
       return false;
     if (F.hasFnAttribute(OutlinedAttr) || lowered(F))
-      return say(F, "a kernel is in it", "", {}, false);
+      return say(F, "a kernel is in it", "", S, {}, "");
     if (Named) {
       if (Named->IrSha256.empty() || Named->IrSha256 == Print)
-        return say(F, "without SLP", Named->Id, {}, true);
-      if (!Tries)
-        return say(F, "the function is not the one of the plan", Named->Id, {}, false);
+        return say(F, "without SLP", Named->Id, S, {}, "the plan names it");
+      if (!S.any())
+        return say(F, "the function is not the one of the plan", Named->Id, S, {}, "");
     }
     const Count N = trial(const_cast<Function &>(F));
-    const char *Why = !N.Packed                             ? "SLP packs none of them"
-                      : N.Floats                            ? "SLP packs floating point too"
-                      : N.Others > Cfg.MostOthers * N.Packed ? "SLP packs much else"
-                                                            : nullptr;
-    return say(F, Why ? Why : "without SLP", "", N, !Why);
+    const bool Wide = S.Wide && N.Packed64, Narrow = S.Narrow && N.Packed32;
+    if (!Wide && !Narrow)
+      return say(F, "SLP packs none of them", "", S, N, "");
+    if (N.Floats)
+      return say(F, "SLP packs floating point too", "", S, N, "");
+    // What one rule does not speak about is something else that SLP does well.
+    if (Wide && N.Others + (Narrow ? 0 : N.Packed32) <= Cfg.MostOthers * N.Packed64)
+      return say(F, "without SLP", "", S, N, "64-bit products without a vector instruction");
+    const bool Slower = N.Lanes32 <= kFewLanes32 || N.Crossings >= Cfg.MinExtractInsert;
+    if (Narrow && Slower && N.Others + (Wide ? 0 : N.Packed64) <= kMostOthers32 * N.Packed32)
+      return say(F, "without SLP", "", S, N, "32-bit products in a chain around a loop");
+    return say(F, Narrow && !Wide && !Slower ? "SLP packs many lanes and moves little" : "SLP packs much else", "", S, N, "");
   }
 
 private:
@@ -946,10 +1044,12 @@ private:
     SLPVectorizerPass().run(Trial.fn(), *FAM);
     const Count After = count(Trial.fn());
     auto More = [](unsigned B, unsigned A) { return A > B ? A - B : 0; };
-    return {More(Before.Packed, After.Packed), More(Before.Floats, After.Floats), More(Before.Others, After.Others), More(Before.Crossings, After.Crossings)};
+    return {More(Before.Packed64, After.Packed64), More(Before.Packed32, After.Packed32), More(Before.Floats, After.Floats), More(Before.Others, After.Others),
+            More(Before.Crossings, After.Crossings), After.Lanes32};
   }
 
-  bool say(const Function &F, const char *What, StringRef Entry, const Count &N, bool Veto) const {
+  // Reason: why the pass is left out, or empty if it stays.
+  bool say(const Function &F, const char *What, StringRef Entry, const Shape &S, const Count &N, StringRef Reason) const {
     const std::string Path = EvisConfig::get().logPath(Engine_AntiSlp);
     if (!Path.empty())
       JsonLog::write(Path, json::Object{{"schema", "pare.antislp.v1"},
@@ -957,20 +1057,38 @@ private:
                                         {"module", json::fixUTF8(F.getParent()->getModuleIdentifier())},
                                         {"function", json::fixUTF8(F.getName())},
                                         {"what", What},
+                                        {"veto_reason", Reason},
                                         {"entry", json::fixUTF8(Entry)}, // of the plan, if that decided
                                         {"ir_sha256", Print},
-                                        {"multiplications", int64_t(N.Packed)}, // vectors of them that SLP makes
+                                        {"multiplications", int64_t(N.Packed64 + N.Packed32)}, // vectors of them that SLP makes
+                                        {"packed_64", int64_t(N.Packed64)},
+                                        {"packed_32", int64_t(N.Packed32)},
+                                        {"lanes_32", int64_t(N.Lanes32)},
+                                        {"loop_carried_32", S.Narrow},
                                         {"floats", int64_t(N.Floats)},
                                         {"others", int64_t(N.Others)},
-                                        {"crossings", int64_t(N.Crossings)}, // looked at and not decided by, see MinExtractInsert
+                                        {"crossings", int64_t(N.Crossings)}, // decides for 32 bits and many lanes only
                                         {"many_crossings", N.Crossings >= Cfg.MinExtractInsert}});
-    return Veto;
+    return !Reason.empty();
   }
 
-  // Compiled for x86-64, and for a processor that lacks the instruction.
-  static bool lacks(const Function &F) {
-    const TargetFeatures &T = TargetFeatures::of(F);
-    return F.hasFnAttribute("target-cpu") && T.Mask && !T.hasByName("avx512dq");
+  // Compiled for x86-64. There a vector of 32-bit products takes 10 cycles and a product alone 3, whatever else the processor can do.
+  static bool lacks32(const Function &F) { return F.hasFnAttribute("target-cpu") && TargetFeatures::of(F).Mask; }
+  // And for a processor that has no instruction for a vector of 64-bit products.
+  static bool lacks64(const Function &F) { return lacks32(F) && !TargetFeatures::of(F).hasByName("avx512dq"); }
+
+  // Whether products of this width are looked at. A plan can ask for the trial with 32 bits for one function.
+  bool wants(unsigned Bits) const { return (Bits == 64 ? Cfg.Target64Bit : Cfg.Target32Bit) || (Named && is_contained(Named->Widths, Bits)); }
+
+  Shape shape(const Function &F) const {
+    Shape S;
+    S.Wide = wants(64) && any_of(F, [&](const BasicBlock &B) { return side64(B); }) && lacks64(F);
+    if (wants(32) && any_of(F, [&](const BasicBlock &B) { return several(B, 32); }) && lacks32(F)) {
+      DominatorTree DT(const_cast<Function &>(F));
+      LoopInfo LI(DT);
+      S.Narrow = any_of(F, [&](const BasicBlock &B) { return side32(B, LI); });
+    }
+    return S;
   }
 
   static bool lowered(const Function &F) {
@@ -981,22 +1099,20 @@ private:
     return any_of(LI.getLoopsInPreorder(), [](const Loop *L) { return LoopGuard::isLowered(*L); });
   }
 
-  bool lane(const Type *T) const { return (Cfg.Target64Bit && T->isIntegerTy(64)) || (Cfg.Target32Bit && T->isIntegerTy(32)); }
-
-  bool several(const BasicBlock &B) const {
-    return count_if(B, [&](const Instruction &I) { return I.getOpcode() == Instruction::Mul && lane(I.getType()); }) >= 2;
+  static bool several(const BasicBlock &B, unsigned Bits) {
+    return count_if(B, [&](const Instruction &I) { return I.getOpcode() == Instruction::Mul && I.getType()->isIntegerTy(Bits); }) >= 2;
   }
 
-  // Whether a vector of this multiplication, or this vector of them, has to be put together. For 32 bits there is `vpmulld`, which takes ten cycles too.
-  bool emulated(const Instruction &I) const {
-    if (I.getOpcode() != Instruction::Mul || !lane(I.getType()->getScalarType()))
+  // Whether this is a product of so many bits, or a vector of them, for which vectors are slow: put together from others, or ten cycles in one instruction.
+  static bool slow(const Instruction &I, unsigned Bits) {
+    if (I.getOpcode() != Instruction::Mul || !I.getType()->getScalarType()->isIntegerTy(Bits))
       return false;
     const DataLayout &DL = I.getDataLayout();
     const Value *A = I.getOperand(0), *B = I.getOperand(1);
     const APInt *C;
     if (PatternMatch::match(B, PatternMatch::m_APInt(C)) && (C->isPowerOf2() || (*C - 1).isPowerOf2() || (*C + 1).isPowerOf2()))
       return false; // a shift, and an addition or subtraction
-    if (I.getType()->getScalarType()->isIntegerTy(32))
+    if (Bits == 32)
       return true;
     if (computeKnownBits(A, DL).countMinLeadingZeros() >= 32 && computeKnownBits(B, DL).countMinLeadingZeros() >= 32)
       return false; // one pmuludq
@@ -1020,27 +1136,28 @@ private:
     return I->getOpcode() == Instruction::Add ? std::min(2u, products(I->getOperand(0), Depth + 1) + products(I->getOperand(1), Depth + 1)) : 0;
   }
 
-  bool mixed(const Instruction &I) const {
+  static bool mixed(const Instruction &I) {
     return any_of(I.operands(), [](const Use &U) { return stirs(U.get()); }) || any_of(I.users(), [&](const User *U) {
-             return stirs(U) || (lane(U->getType()) && products(U) == 1 && !isa<PHINode>(U) && cast<Instruction>(U)->getOpcode() == Instruction::Add && any_of(U->users(), stirs));
+             return stirs(U) || (U->getType() == I.getType() && products(U) == 1 && !isa<PHINode>(U) && cast<Instruction>(U)->getOpcode() == Instruction::Add && any_of(U->users(), stirs));
            });
   }
 
-  // Two of them that do not wait for each other, in a chain. The rank of a value is the number of multiplications on the longest way
-  // to it, and of two with the same rank neither can depend on the other.
-  bool side(const BasicBlock &B) const {
-    if (!several(B))
+  // Two of them in one block that do not wait for each other. The rank of a value is the number of multiplications on the longest way to it, and of two
+  // with the same rank neither can depend on the other. Chain: one of them waits for another, or the next turn of a loop of one block waits for one.
+  static bool besides(const BasicBlock &B, unsigned Bits, bool &Chain) {
+    Chain = false;
+    if (!several(B, Bits))
       return false;
     DenseMap<const Value *, unsigned> Rank;
     SmallSet<unsigned, 8> Seen;
-    bool Two = false, Chain = false;
+    bool Two = false;
     for (const Instruction &I : B) {
       if (isa<PHINode>(I))
         continue;
       unsigned R = 0;
       for (const Use &U : I.operands())
         R = std::max(R, Rank.lookup(U.get()));
-      if (lane(I.getType()) && emulated(I)) {
+      if (slow(I, Bits)) {
         if (mixed(I)) {
           Two |= !Seen.insert(R).second;
           Chain |= R > 0;
@@ -1050,23 +1167,87 @@ private:
       Rank[&I] = R;
     }
     for (const PHINode &P : B.phis())
-      if (int N = P.getBasicBlockIndex(&B); N >= 0 && lane(P.getType()))
+      if (int N = P.getBasicBlockIndex(&B); N >= 0 && P.getType()->isIntegerTy(Bits))
         Chain |= Rank.lookup(P.getIncomingValue(unsigned(N))) > 0;
-    return Two && Chain;
+    return Two;
   }
 
-  Count count(const Function &F) const {
+  static bool side64(const BasicBlock &B) {
+    bool Chain;
+    return besides(B, 64, Chain) && Chain;
+  }
+
+  // In a straight line, or where turns do not wait for each other, `vpmulld` is as good as any instruction: pixels, filters, matrices.
+  static bool side32(const BasicBlock &B, const LoopInfo &LI) {
+    const Loop *L = LI.getLoopFor(&B);
+    bool Chain;
+    return L && besides(B, 32, Chain) && loopCarried(*L, LI);
+  }
+
+  // Whether a mixed 32-bit product lies on a chain that closes around the loop: it depends on a header phi whose value, one or more turns later, depends on
+  // that product. Only then every turn waits for it. It is not enough that a product gets into the next turn: a checksum over products
+  // does that, and it waits for its addition alone.
+  static bool loopCarried(const Loop &L, const LoopInfo &LI) {
+    SmallVector<const PHINode *, 32> Phis;
+    for (const PHINode &P : L.getHeader()->phis())
+      Phis.push_back(&P);
+    if (Phis.empty() || Phis.size() > 64)
+      return false;
+    struct Way { // header phis that a value depends on, one bit each, and those of them with such a product in between
+      uint64_t All = 0, Product = 0;
+      void add(const Way &O) { All |= O.All, Product |= O.Product; }
+    };
+    DenseMap<const Value *, Way> Of;
+    for (size_t I = 0; I < Phis.size(); ++I)
+      Of[Phis[I]].All = uint64_t(1) << I;
+    LoopBlocksRPO Order(const_cast<Loop *>(&L));
+    Order.perform(&LI);
+    for (const BasicBlock *B : Order)
+      for (const Instruction &I : *B) {
+        if (isa<PHINode>(I) && B == L.getHeader())
+          continue;
+        Way W;
+        for (const Use &U : I.operands())
+          W.add(Of.lookup(U.get()));
+        if (slow(I, 32) && mixed(I))
+          W.Product |= W.All;
+        Of[&I] = W;
+      }
+    SmallVector<Way, 32> Next(Phis.size()); // what the value for the next turn depends on
+    for (size_t I = 0; I < Phis.size(); ++I)
+      for (unsigned N = 0; N < Phis[I]->getNumIncomingValues(); ++N)
+        if (L.contains(Phis[I]->getIncomingBlock(N)))
+          Next[I].add(Of.lookup(Phis[I]->getIncomingValue(N)));
+    SmallVector<uint64_t, 32> Later; // the same after any number of turns
+    for (const Way &W : Next)
+      Later.push_back(W.All);
+    for (size_t K = 0; K < Later.size(); ++K)
+      for (uint64_t &X : Later)
+        if (X >> K & 1)
+          X |= Later[K];
+    for (size_t I = 0; I < Next.size(); ++I)
+      for (size_t J = 0; J < Next.size(); ++J)
+        if ((Next[I].Product >> J & 1) && (I == J || (Later[J] >> I & 1)))
+          return true;
+    return false;
+  }
+
+  static Count count(const Function &F) {
     Count N;
     for (const BasicBlock &B : F)
       for (const Instruction &I : B) {
-        N.Crossings += isa<ExtractElementInst>(I) || isa<InsertElementInst>(I);
-        if (!I.getType()->isVectorTy() || !(isa<BinaryOperator>(I) || isa<UnaryOperator>(I) || isa<CallBase>(I) || isa<CastInst>(I)))
+        const bool Vector = I.getType()->isVectorTy();
+        N.Crossings += isa<ExtractElementInst>(I) || isa<InsertElementInst>(I) || (isa<BitCastInst>(I) && Vector != I.getOperand(0)->getType()->isVectorTy());
+        if (!Vector || !(isa<BinaryOperator>(I) || isa<UnaryOperator>(I) || isa<CallBase>(I) || isa<CastInst>(I)))
           continue;
         if (I.getType()->isFPOrFPVectorTy())
           ++N.Floats;
-        else if (emulated(I))
-          ++N.Packed;
-        else
+        else if (slow(I, 64))
+          ++N.Packed64;
+        else if (slow(I, 32)) {
+          ++N.Packed32;
+          N.Lanes32 = std::max(N.Lanes32, cast<VectorType>(I.getType())->getElementCount().getKnownMinValue());
+        } else
           ++N.Others;
       }
     return N;

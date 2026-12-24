@@ -1003,6 +1003,20 @@ bool keepsKernelsFar(const Function &F, const LoopInfo &LI) {
   return Loops > 1 && F.getParent()->getTargetTriple().isOSBinFormatELF();
 }
 
+// Moves blocks behind a gate into a function of their own that is seldom called. Whoever runs through the function around it on a short input should not pay for
+// the vector registers, tables and saved registers of a kernel that it never reaches. `Blocks` are entered at the first one only and left for one
+// block only. If LLVM cannot do it they stay where they are, and are as right there.
+void moveOut(Function &F, ArrayRef<BasicBlock *> Blocks, StringRef Suffix, StringRef By) {
+  DominatorTree Tree(F); // the one of the caller is about the function as it was
+  OutlineOptions O;
+  O.Suffix = Suffix;
+  O.PreserveMost = true; // the Outliner looks whether a vector register is needed behind the call
+  O.ColdStub = true;
+  const OutlineResult R = Outliner::extractRegion(F, Blocks, Tree, O);
+  if (verifyFunction(F, &errs()) || (R.Fn && verifyFunction(*R.Fn, &errs())))
+    report_fatal_error("evis: broken IR in " + F.getName() + " after moving out " + By + (R.Fn ? "" : ", which failed: " + R.Why));
+}
+
 // k: the first k <= Turns bytes at From are idle.
 Value *findStop(IR &B, const ScanClass &C, ArrayRef<Register> Tables, Value *From, Value *Turns, bool Far) {
   if (Far)
@@ -1182,7 +1196,9 @@ struct Variant {
 
   explicit Variant(const LoweringEntry &E) : E(E), Long(E.paramInt("long", 16)) {}
   bool prepare(Site &S, LoadInst *Byte, AAResults &Aliases);
-  void emit(LoopGuard::TurnGate &G, BasicBlock *Fast, BasicBlock *No, BasicBlock *Header, bool Far);
+  // Out: where a run ends that is not to go on to the loop by itself. Then the number of its turns is returned, else null.
+  Value *emit(LoopGuard::TurnGate &G, BasicBlock *Fast, BasicBlock *No, BasicBlock *Header, bool Far, BasicBlock *Out);
+  BasicBlock *End = nullptr; // the last block of emit()
   Value *enough(LoopGuard::TurnGate &G, const Loop &L);
   int64_t Fewest = 1; // turns that must be left
   bool GoesOn = false; // the loop may take another turn behind a run. A search does not: there is no second run to come back for
@@ -1315,11 +1331,12 @@ Value *Variant::enough(LoopGuard::TurnGate &G, const Loop &L) {
   return Ok;
 }
 
-void Variant::emit(LoopGuard::TurnGate &G, BasicBlock *Fast, BasicBlock *No, BasicBlock *Header, bool Far) {
+Value *Variant::emit(LoopGuard::TurnGate &G, BasicBlock *Fast, BasicBlock *No, BasicBlock *Header, bool Far, BasicBlock *Out) {
   IR &B = G.B;
   LLVMContext &X = B.getContext();
   Type *I64 = B.getInt64Ty();
-  BasicBlock *Scan = G.block("evis.scan"), *End = G.block("evis.end");
+  BasicBlock *Scan = G.block("evis.scan");
+  End = G.block("evis.end");
   B.SetInsertPoint(Fast);
   DebugLoc Where = B.getCurrentDebugLocation();
   DenseMap<Value *, Value *> Map;
@@ -1404,7 +1421,12 @@ void Variant::emit(LoopGuard::TurnGate &G, BasicBlock *Fast, BasicBlock *No, Bas
     }
     B.CreateAlignedStore(V, Now.pointer(Y->At.A), Y->I->getAlign());
   }
-  G.leave(End, K, Long, M->Moves);
+  if (!Out) {
+    G.leave(End, K, Long, M->Moves);
+    return nullptr;
+  }
+  B.CreateBr(Out);
+  return K;
 }
 
 // -- BITS ---------------------------------------------------------------------------------------------------------
@@ -1750,6 +1772,7 @@ bool bits(Site &S) {
     return S.fail("more than three counters that depend on the byte");
 
   // From here on the function changes.
+  const bool Cold = S.Entry->paramBool("outline", false) || keepsKernelsFar(F, S.LI);
   LLVMContext &X = F.getContext();
   LoopGuard::markLoweredLoop(L);
   const unsigned Copies = *InFront ? 0 : copies(L, Peel);
@@ -1847,6 +1870,12 @@ bool bits(Site &S) {
   DenseMap<PHINode *, Value *> States;
   for (unsigned J = 0; J < Last.size(); ++J)
     Code = B.CreateOr(Code, B.CreateShl(Last[J], J));
+  BasicBlock *Done = End_;
+  if (Cold) { // what comes next is about the variables of this loop and stays with it
+    Done = G.block("evis.bits_done");
+    B.CreateBr(Done);
+    B.SetInsertPoint(Done);
+  }
   for (unsigned J = 0; J < State.size(); ++J) {
     Value *V = ConstantInt::get(X, Values[0][J]);
     for (unsigned I = 1; I < Values.size(); ++I)
@@ -1865,8 +1894,10 @@ bool bits(Site &S) {
     Value *Was = G.P.At.lookup(P);
     States[P] = Ptr ? B.CreateGEP(B.getInt8Ty(), Was, By) : B.CreateAdd(Was, By);
   }
-  G.leave(End_, K, Long, Moves, States);
+  G.leave(Done, K, Long, Moves, States);
   G.close(Fast, B.getTrue());
+  if (Cold)
+    moveOut(F, {Enter, Body, Next, Stop, Whole, End_}, "evis.parser_bits", "seq_parser_bits");
   return true;
 }
 
@@ -1990,13 +2021,17 @@ bool lowerParserRunGroup(Function &F, Loop &L, DominatorTree &DT, LoopInfo &LI, 
     return false;
 
   // From here on the function changes.
-  const bool Far = keepsKernelsFar(F, LI);
   BasicBlock *Header = L.getHeader();
   int64_t Peel = kMostCopies;
   for (auto &V : Good)
     Peel = std::min(Peel, *inPreheader(V->E) ? 0 : V->E.paramInt("peel", 8));
-  const unsigned Copies = copies(L, Peel);
+  unsigned Copies = copies(L, Peel);
   const bool GoesOn = Copies && any_of(Good, [](auto &V) { return V->GoesOn; });
+  // The whole way behind the gate becomes a function of its own if the plan says so, if the function has other loops, or if the loop is a search: that
+  // one gets here once at most, and many get through it on a few bytes. In there the kernel stands in line, so there is one call and not two.
+  const bool Cold = any_of(Good, [](auto &V) { return V->E.paramBool("outline", false); }) || keepsKernelsFar(F, LI) || (!GoesOn && Copies);
+  if (Cold && !GoesOn) // every copy of a turn takes a place in the branch predictor
+    Copies = copies(L, std::min<int64_t>(Peel, 4));
   const unsigned Again = GoesOn ? copies(L, Good[0]->E.paramInt("again", 8)) : 0;
   LoopGuard::markLoweredLoop(L); // now, while the LoopInfo still knows the loop
   LoopGuard::TurnGate G(L, DT, LI, ByteLoad->getDebugLoc(), Copies, Again);
@@ -2006,13 +2041,56 @@ bool lowerParserRunGroup(Function &F, Loop &L, DominatorTree &DT, LoopInfo &LI, 
     Value *Ok = V->enough(G, L);
     Due = Due ? G.B.CreateOr(Due, Ok) : Ok;
   }
+  // If it is moved out, all ways end in Out, with the number of turns that are done: 0 if there was no run. What follows from it is computed behind the
+  // call, so that one number comes back, and with several ways also which one was taken. Both in one register was tried: the call got shorter,
+  // but LLVM then kept fewer values of the loop in registers, and the program that has such a loop was slower.
+  IR &B = G.B;
+  BasicBlock *Before = G.No->getPrevNode();
   SmallVector<BasicBlock *, 5> Begin;
   for (size_t I = 0; I < Good.size(); ++I)
     Begin.push_back(G.block("evis.gate"));
-  Begin.push_back(G.No);
+  BasicBlock *Out = Cold ? G.block("evis.out") : nullptr, *Miss = Cold ? G.block("evis.miss") : G.No;
+  Begin.push_back(Miss);
+  SmallVector<Value *, 4> Turns;
   for (size_t I = 0; I < Good.size(); ++I)
-    Good[I]->emit(G, Begin[I], Begin[I + 1], Header, Far);
-  G.close(Begin[0], Due);
+    Turns.push_back(Good[I]->emit(G, Begin[I], Begin[I + 1], Header, /*Far=*/false, Out));
+  if (!Cold) {
+    G.close(Begin[0], Due);
+  } else {
+    B.SetInsertPoint(Miss);
+    B.CreateBr(Out);
+    SmallVector<BasicBlock *, 16> Blocks{Begin[0]}; // the way in comes first
+    for (BasicBlock *X = Before->getNextNode(); X != G.No; X = X->getNextNode())
+      if (X != Begin[0])
+        Blocks.push_back(X);
+    B.SetInsertPoint(Out);
+    const unsigned Ways = unsigned(Good.size());
+    PHINode *K = B.CreatePHI(B.getInt64Ty(), Ways + 1), *Way = Ways > 1 ? B.CreatePHI(B.getInt64Ty(), Ways + 1) : nullptr;
+    K->addIncoming(B.getInt64(0), Miss);
+    if (Way)
+      Way->addIncoming(B.getInt64(Ways), Miss);
+    BasicBlock *After = G.block("evis.after");
+    B.CreateBr(After);
+    SmallVector<BasicBlock *, 4> Leave;
+    for (size_t I = 0; I < Good.size(); ++I) {
+      K->addIncoming(Turns[I], Good[I]->End);
+      if (Way)
+        Way->addIncoming(B.getInt64(I), Good[I]->End);
+      Leave.push_back(G.block("evis.leave"));
+    }
+    B.SetInsertPoint(After);
+    if (Way) {
+      SwitchInst *S = B.CreateSwitch(Way, G.No, Ways);
+      for (size_t I = 0; I < Good.size(); ++I)
+        S->addCase(B.getInt64(I), Leave[I]);
+    } else {
+      B.CreateCondBr(B.CreateICmpNE(K, B.getInt64(0)), Leave[0], G.No);
+    }
+    for (size_t I = 0; I < Good.size(); ++I)
+      G.leave(Leave[I], K, Good[I]->Long, Good[I]->M->Moves);
+    G.close(Begin[0], Due);
+    moveOut(F, Blocks, "evis.parser_run", "seq_parser_run");
+  }
   if (verifyFunction(F, &errs()))
     report_fatal_error("evis: broken IR in " + F.getName() + " after seq_parser_run");
   return true;

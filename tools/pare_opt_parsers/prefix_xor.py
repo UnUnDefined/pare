@@ -42,7 +42,7 @@ if str(ROOT / "tools") not in sys.path:
 import z3 as z  # noqa: E402
 from pare_contract import census, recognize, region as regions, schema, verify  # noqa: E402
 from pare_opt_parsers import kernels  # noqa: E402
-from pare_opt_parsers.state_skip import lean, unknown, vectorised  # noqa: E402
+from pare_opt_parsers.state_skip import lean, loops_of, outline, unknown, vectorised  # noqa: E402
 from pare_opt_x86.planner import COMMON, No, show, spot  # noqa: E402
 from pare_x86_core import solver  # noqa: E402
 
@@ -455,7 +455,9 @@ def make(contracts, prints, workers=1, only=None):
     from pare_opt_parsers import proofs
     proofs.ensure()
     jobs, refused, taken = [], collections.Counter(), vectorised(contracts)
-    for c in schema.load(contracts, check=False).contracts:
+    regions_ = schema.load(contracts, check=False).contracts
+    loops_in = loops_of(regions_)
+    for c in regions_:
         name = c["metadata"].get("function")
         if c["kind"] == "loop" and c["contract_complete"] and name in prints and plausible(c) and (not only or only(c)):
             if c["metadata"].get("innermost") and (name, c["metadata"].get("source")) in taken:
@@ -467,7 +469,7 @@ def make(contracts, prints, workers=1, only=None):
         if entry is None:
             refused[more[:110]] += 1
         else:
-            entries.append(entry)
+            entries.append(outline(entry, loops_in[entry["function"]]))
             evidence[entry["proof"]] = more
     entries.sort(key=lambda e: (e["function"], e["header"]))
     return entries, evidence, refused
