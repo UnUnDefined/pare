@@ -337,14 +337,16 @@ Every line goes through `pare_slot.py --`. Results land in `target/pare-thinlto/
 
 ```
 H="python3 -B tools/pare_thinlto/thinlto_harness.py"
-$H build MODE native survey      # MODE: off, thin100, thin300, fat, inline1
+$H build MODE native survey      # MODE: off, thin100, thin300
 $H cover MODE                    # coverage
+$H build fat native survey && $H reach fat   # complete contracts only, the same for inline1
 $H build MODE pare placebo       # proves the plan first
 $H count MODE                    # instructions
 $H clock off,thin100,thin300 hex adler2 ...
 $H tests MODE hex adler2 ...     # the crates' own tests
 $H compile off,thin100,thin300 0 # one round of compile times
 python3 -B tools/pare_thinlto/hooks.py
+python3 -B tools/pare_thinlto/layout_study.py build train A B C
 python3 -B tools/pare_thinlto/layout_study.py measure http
 python3 -B tools/pare_thinlto/report.py
 python3 -B tools/test_pare_thinlto.py
