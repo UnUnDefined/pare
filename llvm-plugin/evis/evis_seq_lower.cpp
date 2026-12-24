@@ -17,6 +17,9 @@
 //   * limbs, codecs and sums: what a turn computes is compared with the kernel on edge cases and random values. The proof for all values is the
 //     planner's; it holds for this very function because the fingerprint must match.
 // Anything unexpected leaves the function alone, and nothing is changed before the last check has passed.
+//
+// SIZE. In a function with more than one loop the search of seq_scan (up to 250 bytes) and the blocks of seq_crc_fold (up to 700) stand in functions of
+// their own, so that the other loops stay close together. A function with one loop has them in line.
 #include "evis_seq.h"
 
 #include "llvm/ADT/MapVector.h"
@@ -434,6 +437,49 @@ bool readable(const Lin &X, uint64_t Size, const Function &F) {
          X.T[0].first->getPointerDereferenceableBytes(F.getDataLayout(), Null, nullptr) >= Size && !Null;
 }
 
+// Whether the kernels of a loop in this function stand somewhere else, as in evis_seq_parsers.cpp. Asked before anything is changed.
+bool keepsKernelsFar(const Site &S) {
+  size_t Loops = 0;
+  for (const Loop *L : S.LI)
+    Loops += L->getLoopsInPreorder().size();
+  return Loops > 1 && S.F.getParent()->getTargetTriple().isOSBinFormatELF();
+}
+
+std::string scanText(const ScanClass &C) {
+  std::string Text = kScan;
+  for (size_t At; (At = Text.find("@CLASS@")) != std::string::npos;)
+    Text.replace(At, 7, C.Text);
+  return Text;
+}
+
+// The proved text as a function of its own: i64 (ptr from, i64 turns), with the rows behind the code. It gives back all general registers but the
+// result, which is what preserve_most asks for and more than the C convention does. Neither of them promises a vector register to the caller, and
+// both expect clean upper halves, so it does not matter what is live there.
+std::string farScanBody(const ScanClass &C, ArrayRef<std::string> Tables) {
+  std::string Before = "\n    push rcx\n    push rdx\n", Behind;
+  for (unsigned I = 0; I < Tables.size(); ++I) {
+    const std::string N = std::to_string(I);
+    Before += "    vbroadcasti128 ymm" + std::to_string(3 + I) + ", xmmword ptr [rip + .Lrow" + N + "]\n";
+    Behind += ".Lrow" + N + ":\n    .byte ";
+    for (unsigned J = 0; J < 16; ++J)
+      Behind += (J ? "," : "") + std::to_string(uint8_t(Tables[I][J]));
+    Behind += "\n";
+  }
+  return Before + scanText(C) + "    pop rdx\n    pop rcx\n    vzeroupper\n    ret\n" + (Behind.empty() ? "" : "    .p2align 4\n" + Behind);
+}
+
+CallInst *farScan(IRBuilder<> &B, const ScanClass &C, ArrayRef<std::string> Tables, Value *From, Value *Turns) {
+  const std::string Body = farScanBody(C, Tables);
+  auto *T = FunctionType::get(B.getInt64Ty(), {B.getPtrTy(), B.getInt64Ty()}, false);
+  // In a COMDAT, on a cache line. The name has the hash of the text in it, so two copies with the same name are the same.
+  Function *K = emitAsmKernelFunction(*B.GetInsertBlock()->getModule(), std::string("evis_seq_scan_") + C.Name + "_" + sha256Hex(Body).substr(0, 16), Body, T);
+  K->setCallingConv(CallingConv::PreserveMost);
+  K->addFnAttr(OutlinedAttr);
+  CallInst *R = B.CreateCall(K, {From, Turns});
+  R->setCallingConv(CallingConv::PreserveMost);
+  return R;
+}
+
 // Do the 256 bytes at `Base` have the values that `Want` gives? Entries without a value may be anything.
 Value *tableHolds(IRBuilder<> &B, Value *Base, function_ref<std::optional<uint8_t>(unsigned)> Want) {
   Value *Differs = nullptr;
@@ -544,6 +590,7 @@ bool scan(Site &S) {
 
   LLVMContext &X = F.getContext();
   DebugLoc Where = Load->getDebugLoc();
+  const bool Far = keepsKernelsFar(S);
   LoopGuard::markLoweredLoop(L); // now, while the LoopInfo still knows the loop
   LoopGuard::Peeled Front;
   if (Count)
@@ -564,23 +611,27 @@ bool scan(Site &S) {
     B.CreateCondBr(Good, Fast, End);
     B.SetInsertPoint(Fast);
   }
-  std::string Text = kScan, Constraints = "={rax},{rdi},{rsi}";
-  for (size_t At; (At = Text.find("@CLASS@")) != std::string::npos;)
-    Text.replace(At, 7, C->Text);
-  SmallVector<Value *, 8> Args{M.pointer(*Address), Turns};
-  SmallVector<Type *, 8> Types{B.getPtrTy(), B.getInt64Ty()};
-  auto *V32 = FixedVectorType::get(B.getInt8Ty(), 32);
-  for (unsigned I = 0; I < Tables.size(); ++I) {
-    SmallVector<Constant *, 32> Bytes;
-    for (unsigned J = 0; J < 32; ++J)
-      Bytes.push_back(B.getInt8(uint8_t(Tables[I][J & 15])));
-    Args.push_back(ConstantVector::get(Bytes));
-    Types.push_back(V32);
-    Constraints += ",{ymm" + std::to_string(3 + I) + "}";
+  Value *From = M.pointer(*Address);
+  CallInst *K;
+  if (Far) {
+    K = farScan(B, *C, Tables, From, Turns);
+  } else {
+    std::string Constraints = "={rax},{rdi},{rsi}";
+    SmallVector<Value *, 8> Args{From, Turns};
+    SmallVector<Type *, 8> Types{B.getPtrTy(), B.getInt64Ty()};
+    auto *V32 = FixedVectorType::get(B.getInt8Ty(), 32);
+    for (unsigned I = 0; I < Tables.size(); ++I) {
+      SmallVector<Constant *, 32> Bytes;
+      for (unsigned J = 0; J < 32; ++J)
+        Bytes.push_back(B.getInt8(uint8_t(Tables[I][J & 15])));
+      Args.push_back(ConstantVector::get(Bytes));
+      Types.push_back(V32);
+      Constraints += ",{ymm" + std::to_string(3 + I) + "}";
+    }
+    Constraints += std::string(",~{rcx},~{rdx},") + C->Clobber + ",~{dirflag},~{fpsr},~{flags}";
+    auto *Type = FunctionType::get(B.getInt64Ty(), Types, false);
+    K = B.CreateCall(Type, InlineAsm::get(Type, scanText(*C), Constraints, /*hasSideEffects=*/false, false, InlineAsm::AD_Intel), Args);
   }
-  Constraints += std::string(",~{rcx},~{rdx},") + C->Clobber + ",~{dirflag},~{fpsr},~{flags}";
-  auto *Type = FunctionType::get(B.getInt64Ty(), Types, false);
-  CallInst *K = B.CreateCall(Type, InlineAsm::get(Type, Text, Constraints, /*hasSideEffects=*/false, false, InlineAsm::AD_Intel), Args);
   K->setOnlyReadsMemory();
   K->setDoesNotThrow();
   K->addFnAttr(Attribute::WillReturn);
@@ -1513,7 +1564,7 @@ bool crcFold(Site &S) {
   if (!Step || *Step != Bytes)
     return S.fail("the loop does not walk through its message");
 
-  const bool Wide = S.Features.has(Feat_AVX2 | Feat_VPCLMULQDQ);
+  const bool Wide = S.Features.has(Feat_AVX2 | Feat_VPCLMULQDQ), Far = keepsKernelsFar(S);
   Blocks K(S, K0.Count, S.Loads[0]->getDebugLoc());
   IR &B = K.B;
   CrcFold X{B, C, Wide};
@@ -1548,7 +1599,20 @@ bool crcFold(Site &S) {
   B.SetInsertPoint(End);
   DenseMap<PHINode *, Value *> States;
   States[State[0]] = X.end(Now);
-  K.P.close(Ok, Fast, End, B.CreateMul(Count, B.getInt64(PerBlock)), K0.Moves, States);
+  BasicBlock *Last = End;
+  if (Far) { // the counters move on out here, so that the checksum is the only thing that the region hands over
+    Last = K.block("evis.after");
+    B.CreateBr(Last);
+    B.SetInsertPoint(Last);
+    Count = B.CreateUDiv(K.Turns, B.getInt64(PerBlock));
+  }
+  K.P.close(Ok, Fast, Last, B.CreateMul(Count, B.getInt64(PerBlock)), K0.Moves, States);
+  if (Far) {
+    DominatorTree Tree(F);
+    OutlineOptions O;
+    O.Suffix = "evis.crc";
+    Outliner::extractRegion(F, {Fast, Head, Body, End}, Tree, O); // if LLVM cannot, the region stays where it is, and is as right there
+  }
   return true;
 }
 

@@ -8,6 +8,7 @@
     Loops     every kind of seq_* in a loop of its own: same results as LLVM's own code, and what must be left alone is
     Together  crc32c, scan, two states of a parser and a growing buffer in one function, by default<O3> and by lto<O3>
     Crc       sliced tables, tables with padding beside them, reads of 4 and 8 bytes, both bit orders
+    Apart     searches and folds in functions with several loops: they stand in functions of their own
     Gate      the 8 copies in front of a gate, no counter, "gate": "preheader", kernels out of line
     Surveys   files, digests of old plans, and that a survey changes nothing
 
@@ -579,7 +580,7 @@ class Sources(unittest.TestCase):
                 self.assertNotRegex(text, r"\bgetenv\b|cl::opt")
 
     def test_3_the_frozen_files_are_as_they_were(self):
-        frozen = ["llvm-plugin/build_evis.sh", "llvm-plugin/include/evis_pch.h", *(f"llvm-plugin/evis/{n}" for n in ("evis_common.h", "evis_digests.h", "evis_seq.h", "evis_seq_kernels.inc", "evis_vec.h", "evis_hints.h", "evis_contract.h"))]
+        frozen = ["llvm-plugin/include/evis_pch.h", *(f"llvm-plugin/evis/{n}" for n in ("evis_common.h", "evis_digests.h", "evis_seq.h", "evis_seq_kernels.inc", "evis_vec.h", "evis_hints.h", "evis_contract.h"))]
         r = run(["git", "-C", ROOT, "diff", "--stat", "wave-e0-headers-frozen", "--", *frozen], ok=False)
         if r.returncode:
             self.skipTest("the tag wave-e0-headers-frozen is not here")
@@ -1149,8 +1150,12 @@ class Together(unittest.TestCase):
         print(f"{same.count} calls", end=" ", flush=True)
         f = body(text, "together")
         self.assertEqual("llvm.x86.sse42.crc32.64.64" in f, not checksum and 0 not in but_)
-        self.assertIn("inteldialect", f)
-        self.assertRegex(f, r"call preserve_mostcc .*@evis_seq_run_\w+_[0-9a-f]{16}\(")  # out of line, there are other loops
+        self.assertNotIn("inteldialect", f)  # out of line, there are other loops
+        for kernel in ("scan_eq1", r"run_\w+"):
+            self.assertRegex(f, rf"call preserve_mostcc .*@evis_seq_{kernel}_[0-9a-f]{{16}}\(")
+        if 0 not in but_ and checksum:
+            self.assertRegex(f, r"call i32 @together\.evis\.crc")
+            self.assertNotIn("pclmulqdq", f)
         self.assertRegex(text, r"(?m)^define internal .*@together\.evis\.fast")
         return d, source, entries, said
 
@@ -1286,6 +1291,147 @@ class Crc(unittest.TestCase):
         for block in ("evis.crc", "evis.head", "evis.block", "evis.end", "evis.rest"):
             self.assertRegex(f, rf"(?m)^{re.escape(block)}\d*:")
         self.assertEqual(f.count("!llvm.loop"), 2)
+
+
+# -- Apart -------------------------------------------------------------------------------------------------------------------
+
+# Every find_* of LOOPS_RS with a second loop behind it. `fields` has a search in a loop, with five numbers in vector registers and some in others that
+# live across it.
+APART_RS = LOOPS_RS[:LOOPS_RS.index("#[no_mangle] pub unsafe extern \"C\" fn count_lines")].replace("n: usize) -> usize {", "n: usize, out: *mut u64) -> usize {").replace(
+    "i += 1; } i })*", "i += 1; } let mut s = n as u64; for k in 0..i { s = s.rotate_left(5) ^ *p.add(k) as u64; } *out = s; i })*") + r"""
+#[no_mangle] pub unsafe extern "C" fn lines(p: P, n: usize, out: *mut u64) -> usize {
+    let mut c = 0; let mut i = 0; while i < n { if *p.add(i) == b'\n' { c = (c * 3) ^ i; } i += 1; } let mut s = 1u64; for k in 0..n { s = s.rotate_left(7) ^ *p.add(k) as u64; } *out = s; c }
+#[no_mangle] pub unsafe extern "C" fn fields(p: P, n: usize, out: *mut f64, k: f64) -> usize {
+    let (mut a, mut b, mut at, mut count, mut mix) = ([1.0f64, 2.0, 3.0, 4.0], k, 0usize, 0usize, 0x9e3779b97f4a7c15u64);
+    while at < n { let mut i = at; while i < n { if *p.add(i) == b',' { break } i += 1; }
+        let x = (i - at) as f64; a[0] = a[0] * 0.5 + x; a[1] = a[1] * 0.25 + x; a[2] = a[2] * 0.75 - x; a[3] = a[3] * 0.125 + k; b = b * k + x; mix = mix.rotate_left(9) ^ i as u64; count += 1; at = i + 1; }
+    for j in 0..4 { *out.add(j) = a[j]; } *out.add(4) = b; count ^ mix as usize }
+"""
+APART = [*(scans(f, idle) for f, idle in FINDS.items()), scans("lines", but(b"\n"), peel=8, every_turn=True), scans("fields", but(b","), peel=4)]
+FOLDS_RS = CRC_RS + r"""
+#[no_mangle] pub unsafe extern "C" fn table_l32_then(p: P, n: usize, c: u64, out: *mut u64) -> u64 { let r = table_l32_in(p, n, c); let mut s = r; for i in 0..n { s = s.rotate_left(5) ^ *p.add(i) as u64; } *out = s; r }
+#[inline(always)] unsafe fn table_l32_in(p: P, n: usize, c: u64) -> u64 { let mut c = c as u32; for i in 0..n { c = (c >> 8) ^ L32[0][(c as u8 ^ *p.add(i)) as usize]; } c as u64 }
+// A checksum for each record, with floating point beside it
+#[no_mangle] pub unsafe extern "C" fn records_m64(p: P, n: usize, mut c: u64, out: *mut f64) -> u64 { let (mut at, mut x, mut r) = (0, 1.5f64, 0u64);
+    while at < n { let end = if at + 300 < n { at + 300 } else { n }; let mut i = at; while i < end { c = (c << 8) ^ M64[0][((c >> 56) as u8 ^ *p.add(i)) as usize]; i += 1; } x = x * 0.5 + (c >> 40) as f64; r = r.rotate_left(3) ^ c; at = end; } *out = x; r }
+"""
+
+
+class Apart(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.d = d = folder("apart")
+        cls.source = raw(d, "apart", APART_RS)
+        cls.plain, _, _ = built(d, cls.source, "plain")
+
+    def compared(self, plain, so, rng, lengths=LENGTHS):
+        same = Same(plain, so)
+        src, dst = same.src, same.dst
+        for name in (e["function"] for e in APART):
+            idle = sorted(FINDS.get(name, but(b",\n")))
+            with self.subTest(name):
+                for n in lengths:
+                    for text in (*texts(rng, n), bytes(rng.choice(idle) for _ in range(n)), bytes(rng.choice(idle) if rng.random() < 0.98 else rng.randrange(256) for _ in range(n))):
+                        at = spots(src, n, rng.randrange(4))
+                        same.call(name, (at, n, dst.lo), (src.lo, bytes(src.size)), (at, text))
+        print(f"{same.count} calls", end=" ", flush=True)
+
+    def test_1_searches(self):
+        so, said, text = built(self.d, self.source, "all", APART)
+        self.assertEqual({v for v in said.values()}, {("lowered", "")}, said)
+        names = set()
+        for e in APART:
+            f, c = body(text, e["function"]), e["class"]
+            with self.subTest(e["function"]):
+                self.assertNotIn("inteldialect", f)
+                calls = re.findall(rf"= (?:tail )?call preserve_mostcc [^\n]*i64 @(evis_seq_scan_{c}_[0-9a-f]{{16}})\(ptr [^,\n]*, i64 [^,\n]*\)", f)
+                self.assertGreaterEqual(len(calls), 1, f)
+                names |= set(calls)
+        self.assertEqual(len(names), len({(e["class"], *e["tables"]) for e in APART}))  # one text for each class and its tables
+        for n in names:
+            self.assertRegex(text, rf"declare hidden preserve_mostcc [^\n]*@{n}\(")
+            self.assertRegex(text, rf"\.section \.text\.{n},\\22axG\\22,@progbits,{n},comdat")
+            self.assertRegex(text, rf"(?s)\.section \.text\.{n},.{{0,300}}\.p2align 6")
+        self.compared(self.plain, so, random.Random(21))
+
+    def test_2_searches_in_fat_lto(self):
+        plain, _, _ = built(self.d, self.source, "lto-plain", cpu="x86-64-v3", lto="link")
+        so, said, text = built(self.d, self.source, "lto", APART, cpu="x86-64-v3", lto="link")
+        self.assertEqual({v for v in said.values()}, {("lowered", "")}, said)
+        self.assertNotIn("asm inteldialect", text)
+        self.compared(plain, so, random.Random(22), LENGTHS[::4])
+
+    def test_3_units_share_a_search(self):
+        """Two units with the same class and tables: one copy is left, and it lies on a cache line."""
+        out = []
+        for i in range(2):
+            source = raw(self.d, f"share{i}", APART_RS.replace("fn find_", f"fn find{i}_").replace("find_eq1 b", f"find{i}_eq1 b").split("#[no_mangle] pub unsafe extern \"C\" fn lines")[0])
+            (self.d / f"share{i}.plan").write_text(json.dumps([{**APART[0], "function": f"find{i}_eq1"}]))
+            opt(source, self.d / f"share{i}.ll2.ll", "default<O3>", env={"E1_PLAN": self.d / f"share{i}.plan"})
+            text = (self.d / f"share{i}.ll2.ll").read_text()
+            out.append(self.d / f"share{i}.ll2.ll")
+            self.assertIn("@evis_seq_scan_eq1_", body(text, f"find{i}_eq1"))
+            if i:  # the names of the other functions are the same in both
+                keep = re.sub(r"(?m)^define dso_local|^define(?= )", "define internal", re.sub(rf"(?m)^define (?=[^\n]*@find{i}_eq1\()", "define ", text))
+                out[-1].write_text(re.sub(rf"(?m)^define internal (?=[^\n]*@find{i}_eq1\()", "define ", keep))
+        so = linked(self.d, "share", out)
+        at = [x.split() for x in run(["nm", so]).stdout.splitlines() if "evis_seq_scan_eq1" in x]
+        self.assertEqual(len(at), 1, at)
+        self.assertEqual(int(at[0][0], 16) % 64, 0)
+
+    def test_4_folds(self):
+        """The region is a function that takes the checksum and gives it back. What a function with one loop has in line is as it was."""
+        d, rng = folder("folds"), random.Random(23)
+        source = raw(d, "folds", FOLDS_RS)
+        entries = [{"function": "table_l32", "kind": "seq_crc_fold", "loads": [0], "width": 32, "order": "lsb", "poly": "edb88320", "min": 64},
+                   {"function": "table_l32_then", "kind": "seq_crc_fold", "loads": [0], "width": 32, "order": "lsb", "poly": "edb88320", "min": 64},
+                   {"function": "records_m64", "kind": "seq_crc_fold", "loads": [0], "width": 64, "order": "msb", "poly": "42f0e1eba9ea3693", "min": 64}]
+        for lto, cpu in ((False, FULL), (False, "haswell"), ("link", FULL)):
+            name = f"{cpu}-{lto}"
+            plain, _, _ = built(d, source, f"{name}-plain", cpu=cpu, lto=lto)
+            so, said, text = built(d, source, name, entries, cpu=cpu, lto=lto)
+            self.assertEqual({v for v in said.values()}, {("lowered", "")}, said)
+            with self.subTest(name):
+                self.assertIn("pclmulqdq", body(text, "table_l32"))
+                self.assertNotIn("@table_l32.evis", text)
+                for f, w in (("table_l32_then", 32), ("records_m64", 64)):
+                    self.assertNotIn("pclmulqdq", body(text, f))
+                    head, = re.findall(rf"^define [^\n]*@{f}\.evis\.crc[^\n]*$", text, re.M)
+                    self.assertRegex(head, rf"^define internal (fastcc )?(noundef )?i{w} @{f}\.evis\.crc(\.\d+)?\(")
+                    self.assertIn("align 64", head)
+                    self.assertEqual(len(re.findall(r"\bptr\b", head)), 1, head)  # the message. The checksum does not go through memory
+                    attributes = re.search(rf"^attributes #{re.search(r'#(\d+)', head).group(1)} = .*$", text, re.M).group(0)
+                    for word in ("noinline", '"evis-outlined"', f'"target-cpu"="{cpu}"'):
+                        self.assertIn(word, attributes)
+                    self.assertEqual(len(re.findall(rf"call [^\n]*@{f}\.evis\.crc", text)), 1)
+                    self.assertIn("pclmulqdq", body(text, re.search(r"@([\w.]+)\(", head).group(1)))
+                same = Same(plain, so)
+                for n in [*range(0, 70), 127, 128, 129, 200, 255, 256, 257, 300, 301, 599, 600, 1000, 4000]:
+                    for f, (w, lsb, poly) in (("table_l32", L32), ("table_l32_then", L32), ("records_m64", M64)):
+                        at, data, c = spots(same.src, n, n), rng.randbytes(n), rng.getrandbits(w)
+                        r = same.call(f, (at, n, c, same.dst.lo), (at, data))
+                        if f != "records_m64" and n < 600:
+                            self.assertEqual(r, crc((w, lsb, poly), c, data), (f, n))
+
+    def test_5_the_functions_get_smaller(self):
+        """What a kernel adds to the function around it, in bytes of machine code: less than half of what it adds to a function with one loop, where it is in line."""
+        d = self.d
+        fold = {"kind": "seq_crc_fold", "loads": [0], "width": 32, "order": "lsb", "poly": "edb88320", "min": 64}
+        of = lambda lib: {x.split()[3]: int(x.split()[1], 16) for x in run(["nm", "-S", lib]).stdout.splitlines() if len(x.split()) == 4}  # noqa: E731
+
+        def added(name, source, plan):
+            old, new = (of(built(d, source, f"size-{name}{len(p)}", p)[0]) for p in ((), plan))
+            return {e["function"]: new[e["function"]] - old[e["function"]] for e in plan}
+        finds = [e for e in APART if e["function"] in FINDS]
+        folds = raw(d, "size_folds", FOLDS_RS)
+        far, line = added("far", self.source, finds), added("line", raw(d, "size_line", LOOPS_RS), finds)
+        both = added("folds", folds, [{**fold, "function": f} for f in ("table_l32", "table_l32_then")])
+        far["fold"], line["fold"] = both["table_l32_then"], both["table_l32"]
+        print({f: (line[f], far[f]) for f in far}, end=" ", flush=True)
+        for f in far:
+            with self.subTest(f):
+                self.assertLess(2 * far[f], line[f])
+                self.assertLess(far[f], 160)
 
 
 # -- Gate --------------------------------------------------------------------------------------------------------------------

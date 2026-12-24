@@ -99,7 +99,9 @@ SPACE = 1 << 57  # no program can have read more bytes in a row than there are a
 
 def clobbers():
     """class -> vector registers that the plugin declares as changed, from its source"""
-    rows = re.findall(r'\{"(\w+)", kClass_\w+, (\d), "([^"]*)"\}', kernels.SOURCE.read_text())
+    listed = re.search(r"kClasses\[\]\s*=\s*\{(.*?)\};", kernels.SOURCE.read_text(), re.S)  # `kNib` has the same form and is for the parsers
+    require(listed is not None, "the plugin has no list of classes")
+    rows = re.findall(r'\{"(\w+)", kClass_\w+, (\d), "([^"]*)"\}', listed.group(1))
     require({n: int(k) for n, k, _ in rows} == ROWS, "the classes in the plugin are not the ones known here")
     return {n: {int(k) for k in re.findall(r"~\{ymm(\d+)\}", x)} for n, _, x in rows}
 

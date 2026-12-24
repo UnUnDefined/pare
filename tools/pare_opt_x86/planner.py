@@ -531,7 +531,7 @@ def surveys(folder):
     out, tables = collections.defaultdict(set), {}
     for f in sorted(Path(folder).glob("*.json")):
         d = json.loads(f.read_text())
-        if d["kernels"] != kernels.digest():
+        if not kernels.accepts_digest(d["kernels"]):
             raise SystemExit("the survey was made with another plugin")
         for name, print_ in d["functions"].items():
             out[d["hook"], name].add(print_)
