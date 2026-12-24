@@ -10,6 +10,10 @@
 //   PARE_HINTS_CLEANUP=0      does not simplify the changed functions again
 //   PARE_HINTS_VERSIONS=0     only the hints without a condition, no second copies of loops
 //   PARE_HINTS_PLACEBO=1      simplifies the functions that have hints again and applies none. A control for measurements
+//   PARE_HINTS_VECTOR=force   asks LLVM's vectorizer to take every loop that lost its panics, whatever it thinks of the cost
+//   PARE_HINTS_VECTOR=early   the same, and runs the vectorizer, LICM and the unroller on those loops at once instead of later
+//   PARE_HINTS_TRACE=<file>   one JSON line for every loop that lost its panics and is still there at the end. The name stays on the
+//                             loop until then, so a build with a trace is for looking and not for measuring
 //   PARE_HINTS_FAULT=1        breaks the IR of the trial run on purpose, to test that nothing gets past it
 //
 // This file proves nothing. It believes the manifest, whose every line went through hacks.gate, and it makes sure that the
@@ -49,11 +53,18 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Scalar/LICM.h"
+#include "llvm/Transforms/Scalar/LoopPassManager.h"
+#include "llvm/Transforms/Scalar/LoopRotation.h"
+#include "llvm/Transforms/Scalar/LoopUnrollPass.h"
+#include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
+#include "llvm/Transforms/Vectorize/LoopVectorize.h"
 
 #include <cstdlib>
 #include <fcntl.h>
@@ -75,6 +86,13 @@ bool flag(const char *Name, bool Default = false) {
   const char *V = std::getenv(Name);
   return V ? StringRef(V) == "1" : Default;
 }
+
+StringRef word(const char *Name) {
+  const char *V = std::getenv(Name);
+  return V ? V : "";
+}
+
+constexpr const char *TraceName = "pare.hint";
 
 std::string hex(const std::array<uint8_t, 32> &D) { return toHex(ArrayRef<uint8_t>(D), /*LowerCase=*/true); }
 
@@ -388,6 +406,7 @@ struct Hint {
   int Header = -1, Depth = 0; // of the loop the proof is about
   std::vector<Way> Ways; // Version: never taken in this loop
   std::vector<Op> Guard; //          if this is true before it starts. The last one is the result
+  int First = -1;        //          this one is tested before the rest is computed. Without it the last one cannot be true
   unsigned Width = 0;           // Table: bits of an entry
   std::vector<uint64_t> Values; //        the entries, one for each value of the number
 };                              //        which is the only thing in Guard
@@ -476,6 +495,12 @@ private:
     for (const json::Value &X : *Ops)
       if (!X.getAsObject() || !op(*X.getAsObject(), Blocks, Y.Guard))
         return false;
+    if (const json::Value *F = H.get("first")) { // whatever it says, a test that fails early leads to the old loop, and that one is always right
+      auto N = F->getAsInteger();
+      if (!N || *N < 0 || *N >= int64_t(Y.Guard.size()) || Y.Guard[size_t(*N)].Width != 1)
+        return false;
+      Y.First = int(*N);
+    }
     return Y.Guard.back().Width == 1;
   }
 
@@ -558,7 +583,7 @@ private:
       // A fact that holds only under a condition is good for one thing, a copy of a loop behind a test of that condition.
       if (*Kind == "version" ? Needs->size() != 1 || (*Needs)[0].getAsString().value_or("") != "guard" : !Needs->empty())
         return false;
-      Hint Y{*Kind == "edge" ? Hint::Edge : *Kind == "bit" ? Hint::Bit : *Kind == "table" ? Hint::Table : Hint::Version, Id->str(), Tests->str(), int(*Block), -1, -1, false, -1, 0, {}, {}, 0, {}};
+      Hint Y{*Kind == "edge" ? Hint::Edge : *Kind == "bit" ? Hint::Bit : *Kind == "table" ? Hint::Table : Hint::Version, Id->str(), Tests->str(), int(*Block), -1, -1, false, -1, 0, {}, {}, -1, 0, {}};
       if (*Kind == "edge") {
         auto To = H->getInteger("to");
         if (!To || *To < 0 || *To >= *B || !Twice.insert({*Block, *To}).second)
@@ -625,7 +650,8 @@ struct Job {
 
 class Applier {
   Module &M;
-  bool Assume = flag("PARE_HINTS_ASSUME"), Fault = flag("PARE_HINTS_FAULT"), Versions = flag("PARE_HINTS_VERSIONS", true);
+  bool Assume = flag("PARE_HINTS_ASSUME"), Fault = flag("PARE_HINTS_FAULT"), Versions = flag("PARE_HINTS_VERSIONS", true), Trace = std::getenv("PARE_HINTS_TRACE");
+  StringRef Vector = word("PARE_HINTS_VECTOR");
   std::vector<std::pair<std::string, std::string>> Log; // hint, what became of it
   std::vector<GlobalVariable *> Made;                   // tables
 
@@ -902,14 +928,28 @@ public:
       }
       Values.push_back(V);
     }
-    B.CreateCondBr(guard(B, C.H->Guard, Values), Fast, cast<BasicBlock>(Map.lookup(Fast)), MDBuilder(F.getContext()).createLikelyBranchWeights());
+    auto *Slow = cast<BasicBlock>(Map.lookup(Fast));
+    guard(B, C.H->Guard, Values, C.H->First, Slow, Fast);
     T->eraseFromParent();
     for (auto &[From, Ways] : C.Cuts)
       close(cast<BasicBlock>(From), Ways, Dead);
+    mark(*L, *C.H); // after that, since the name of a loop hangs on its last branch
     return nullptr;
   }
 
-  static Value *guard(IRBuilder<> &B, ArrayRef<Op> Ops, ArrayRef<Value *> Values) {
+  // What becomes of the two loops is up to LLVM. To keep it from unrolling the old one changed nothing, and to tell it that the old one runs for
+  // few turns made the inflate loop of yazi slower (0.857 instead of 0.841 of the instructions of the workload).
+  void mark(Loop &Fast, const Hint &H) const {
+    if (!Vector.empty())
+      addStringMetadataToLoop(&Fast, "llvm.loop.vectorize.enable", 1);
+    if (Trace) {
+      LLVMContext &Ctx = Fast.getHeader()->getContext();
+      Fast.setLoopID(makePostTransformationMetadata(Ctx, Fast.getLoopID(), {}, {MDNode::get(Ctx, {MDString::get(Ctx, TraceName), MDString::get(Ctx, H.Id)})}));
+    }
+  }
+
+  // Computes the test at B and ends the block: to Yes if it holds, else to No. If operation `First` is false, it goes to No right there.
+  static void guard(IRBuilder<> &B, ArrayRef<Op> Ops, ArrayRef<Value *> Values, int First, BasicBlock *No, BasicBlock *Yes) {
     std::vector<Value *> V;
     size_t Leaf = 0;
     for (const Op &X : Ops) {
@@ -948,8 +988,13 @@ public:
         llvm_unreachable("all kinds are there");
       };
       V.push_back(Make());
+      if (int(V.size()) == First + 1 && V.size() < Ops.size()) {
+        BasicBlock *Rest = BasicBlock::Create(B.getContext(), "", Yes->getParent(), Yes);
+        B.CreateCondBr(V.back(), Rest, No);
+        B.SetInsertPoint(Rest);
+      }
     }
-    return V.back();
+    B.CreateCondBr(V.back(), Yes, No, MDBuilder(B.getContext()).createLikelyBranchWeights());
   }
 
   static SmallVector<unsigned, 2> ways(const BasicBlock *From, const BasicBlock *To) {
@@ -1051,10 +1096,67 @@ public:
   }
 };
 
+// What became of the loops without panics, at the very end. Looks only, and only if asked.
+struct TracePass : PassInfoMixin<TracePass> {
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    std::string S;
+    for (Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      DominatorTree DT(F);
+      LoopInfo LI(DT);
+      for (const Loop *L : LI.getLoopsInPreorder()) {
+        MDNode *Name = findOptionMDForLoop(L, TraceName);
+        if (!Name || Name->getNumOperands() != 2)
+          continue;
+        int64_t Instructions = 0, Wide = 0;
+        for (const BasicBlock *B : L->blocks())
+          for (const Instruction &I : *B) {
+            ++Instructions;
+            Wide += I.getType()->isVectorTy() || any_of(I.operands(), [](const Use &U) { return U->getType()->isVectorTy(); });
+          }
+        raw_string_ostream OS(S);
+        json::OStream J(OS);
+        J.object([&] {
+          J.attribute("id", cast<MDString>(Name->getOperand(1))->getString());
+          J.attribute("function", json::fixUTF8(F.getName()));
+          J.attribute("blocks", int64_t(L->getNumBlocks()));
+          J.attribute("exits", [&] { SmallVector<BasicBlock *, 8> E; L->getExitingBlocks(E); return int64_t(E.size()); }());
+          J.attribute("instructions", Instructions);
+          J.attribute("vector_instructions", Wide);
+          J.attribute("vectorized", findOptionMDForLoop(L, "llvm.loop.isvectorized") != nullptr);
+        });
+        OS << "\n";
+      }
+    }
+    if (!S.empty())
+      append(std::getenv("PARE_HINTS_TRACE"), S);
+    return PreservedAnalyses::all();
+  }
+  static bool isRequired() { return true; }
+};
+
+// The vectorizer and what goes with it, for loops that carry `llvm.loop.vectorize.enable` and no others.
+FunctionPassManager vectorizer() {
+  FunctionPassManager P;
+  P.addPass(createFunctionToLoopPassAdaptor(LoopRotatePass()));
+  P.addPass(LoopVectorizePass(LoopVectorizeOptions(/*InterleaveOnlyWhenForced=*/true, /*VectorizeOnlyWhenForced=*/true)));
+  P.addPass(InstCombinePass());
+  P.addPass(SimplifyCFGPass());
+  P.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), /*UseMemorySSA=*/true));
+  P.addPass(LoopUnrollPass(LoopUnrollOptions(/*OptLevel=*/3, /*OnlyWhenForced=*/true)));
+  P.addPass(InstCombinePass());
+  P.addPass(SimplifyCFGPass());
+  return P;
+}
+
 struct HintPass : PassInfoMixin<HintPass> {
   OptimizationLevel Level;
   FunctionPassManager Cleanup;
-  HintPass(OptimizationLevel L, FunctionPassManager C) : Level(L), Cleanup(std::move(C)) {}
+  HintPass(OptimizationLevel L, FunctionPassManager C) : Level(L), Cleanup(std::move(C)) {
+    if (word("PARE_HINTS_VECTOR") == "early")
+      Cleanup.addPass(vectorizer());
+  }
 
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
     FunctionAnalysisManager &AM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
@@ -1147,6 +1249,8 @@ extern "C" LLVM_ATTRIBUTE_VISIBILITY_DEFAULT PassPluginLibraryInfo llvmGetPassPl
               if (L != OptimizationLevel::O0 && Phase != ThinOrFullLTOPhase::ThinLTOPreLink)
                 MPM.addPass(HintPass(L, PB.buildFunctionSimplificationPipeline(L, ThinOrFullLTOPhase::None)));
             });
+            if (std::getenv("PARE_HINTS_TRACE"))
+              PB.registerOptimizerLastEPCallback([](ModulePassManager &MPM, OptimizationLevel, ThinOrFullLTOPhase) { MPM.addPass(TracePass()); });
             PB.registerPipelineParsingCallback([&PB](StringRef Name, ModulePassManager &MPM, ArrayRef<PassBuilder::PipelineElement>) {
               if (Name != "pare-hints")
                 return false;

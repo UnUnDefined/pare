@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """From proofs about compiled code to a manifest that llvm-plugin/pare_hints.cpp can apply.
 
-    python3 -B tools/pare_opt_hints/planner.py CONTRACTS RECORD hints.json [--workers N] [--budget S] [--cache DIR] [--tables]
+    python3 -B tools/pare_opt_hints/planner.py CONTRACTS RECORD hints.json [--workers N] [--budget S] [--cache DIR] [--tables] [--everywhere]
     python3 -B tools/pare_opt_hints/planner.py --recheck hints.json CONTRACTS RECORD
 
 CONTRACTS is what libpare_contract.so wrote, RECORD what libpare_hints.so wrote in the same compiler run (PARE_HINTS_RECORD).
@@ -29,6 +29,7 @@ import collections
 import ctypes
 import hashlib
 import json
+import re
 import sys
 import tempfile
 import time
@@ -229,23 +230,23 @@ def version(region, record, gone=()):
     found = versions.best(c, todo, dead)
     if not found:
         raise Refused("no test in front of the loop is known to do it")
-    copy, guard, exits = found
+    copy, guard, first, exits = found
     ways = [w for w, same in ways.values() if same <= {*exits, *gone}]
     if not ways:
         raise Refused("no test in front of the loop is known to do it")
     left = {x["from_block"] for i, x in enumerate(c["exits"]) if i not in exits and i not in gone}
-    if not versions.worth(guard, len(ways), len(left)):
+    if not versions.worth(guard, first, len(ways), len(left)):
         raise Refused("proved, but not worth a second copy")
     last = [proofs[id(copy), i] for i in exits]
     m = c["metadata"]
-    return {"kind": "version", "block": m["header_block"], "tests": f"loop of {m['blocks']}", **loop_of(c), "ways": ways, "guard": guard, "requires": ["guard"], "panic": True,
+    return {"kind": "version", "block": m["header_block"], "tests": f"loop of {m['blocks']}", **loop_of(c), "ways": ways, "guard": guard, **({} if first is None else {"first": first}), "requires": ["guard"], "panic": True,
             "all": len(ways) == len({(c["exits"][i]["from_block"], c["exits"][i]["to_block"]) for i in versions.panics(c) if i not in gone}), "region": region.id, "contract": region.digest,
             "claims": [hacks.in_words(p.candidate.claim) for p in last], "solver_goals": sum(p.queries for p in last), "rewritten": sum(p.rewritten for p in last)}
 
 
 def name(module, function, h):
     """The same hint gets the same name in every run."""
-    where = [module, function, h["kind"], h["block"], h.get("to"), h.get("at"), h.get("value")] + ([h["guard"], h["ways"]] if h["kind"] == "version" else [h["values"]] if h["kind"] == "table" else [])
+    where = [module, function, h["kind"], h["block"], h.get("to"), h.get("at"), h.get("value")] + ([h["guard"], h["ways"], h.get("first")] if h["kind"] == "version" else [h["values"]] if h["kind"] == "table" else [])
     return "h" + hashlib.sha256(json.dumps(where).encode()).hexdigest()[:16]
 
 
@@ -313,6 +314,36 @@ def read_contracts(path):
             yield c, near
 
 
+def plain(symbol):
+    """A symbol without the hashes of its crates: they depend on the flags of the compiler."""
+    return re.sub(r"Cs[0-9a-zA-Z]+?_", "Cs_", symbol)
+
+
+def pick(manifest, native, placebo, hints):
+    """(the manifest with only those functions that a run says are better for it, what it says about each of them). The three are what every
+    function cost by itself: {plain name: instructions}. The same simplification without a hint must not do as well, or the proofs have
+    earned nothing. A function that never ran stays as it was. What a call costs that takes the place of a loop is not seen here."""
+    rows = [{"function": f["function"], "native": n[0], "placebo": n[1], "hints": n[2], "kept": n[2] < min(n[:2])}
+            for f in manifest["functions"] for n in [[x.get(plain(f["function"]), 0) for x in (native, placebo, hints)]] if any(n)]
+    keep = {r["function"] for r in rows if r["kept"]}
+    functions = [f for f in manifest["functions"] if f["function"] in keep]
+    return {**manifest, "functions": functions, "summary": {**totals(functions), "picked_from": manifest["summary"]}}, rows
+
+
+def totals(functions):
+    kinds = collections.Counter(("panic edge" if h["panic"] else "other edge") if h["kind"] == "edge" else h["kind"] for f in functions for h in f["hints"])
+    return {"hints": sum(kinds.values()), **kinds, "functions": len(functions)}
+
+
+def looped(manifest, records):
+    """The manifest without the functions in which no loop changes. A panic that is checked for once costs next to nothing, and every function
+    that is compiled anew moves all the code behind it."""
+    functions = [f for f in manifest["functions"] if any(in_a_loop(h, records[f["module"], f["function"]]) for h in f["hints"])]
+    s, t = manifest["summary"], totals(functions)
+    lost = {"hint dropped: no loop of the function changes": s["hints"] - t["hints"]}
+    return {**manifest, "functions": functions, "summary": {**t, "asked": s["asked"], "cpu_seconds": s["cpu_seconds"], "not_used": {**s["not_used"], **lost}}}
+
+
 def seal(manifest):
     """The text of a manifest. Its checksum is that of the same text with 64 zeros in place of the checksum."""
     text = json.dumps({"schema": SCHEMA, "sha256": "0" * 64, **{k: v for k, v in manifest.items() if k not in ("schema", "sha256")}}, indent=1) + "\n"
@@ -324,6 +355,11 @@ def opened(text):
     if m.get("schema") != SCHEMA or seal(m) != text:
         raise Refused("the manifest was changed after it was written")
     return m
+
+
+def in_a_loop(hint, record):
+    """Whether a hint changes what is done again and again."""
+    return hint["kind"] == "version" or record["blocks"][hint["block"]]["loop"] >= 0
 
 
 def assemble(found, records):
@@ -339,9 +375,9 @@ def assemble(found, records):
     return out
 
 
-def plan(contracts, record, workers=3, budget=12, only=None, log=lambda *_: None, twice=True, with_tables=False):
+def plan(contracts, record, workers=2, budget=12, only=None, log=lambda *_: None, twice=True, with_tables=False, everywhere=False):
     """The manifest as a dict. `only`: a set of functions to look at. `twice`: also hints that make a second copy of a loop.
-    `with_tables`: also those that turn branches into a small table."""
+    `with_tables`: also those that turn branches into a small table. `everywhere`: also in functions where no loop changes."""
     records, jobs, seen, why = read_records(record), [], set(), collections.Counter()
     for c, near in read_contracts(contracts):
         key = c["metadata"]["module"], c["metadata"]["function"]
@@ -368,8 +404,8 @@ def plan(contracts, record, workers=3, budget=12, only=None, log=lambda *_: None
         if i % 1000 == 0:
             log(f"  {i} of {len(jobs)} regions, {time.monotonic() - start:.0f} s")
     functions = assemble(found, records)
-    kinds = collections.Counter(("panic edge" if h["panic"] else "other edge") if h["kind"] == "edge" else h["kind"] for f in functions for h in f["hints"])
-    return {"checker": hacks.proof_cache.checker(), "summary": {"hints": sum(kinds.values()), **kinds, "functions": len(functions), "asked": len(jobs), "cpu_seconds": round(cpu, 1), "not_used": dict(why)}, "functions": functions}
+    m = {"checker": hacks.proof_cache.checker(), "summary": {**totals(functions), "asked": len(jobs), "cpu_seconds": round(cpu, 1), "not_used": dict(why)}, "functions": functions}
+    return m if everywhere else looped(m, records)
 
 
 def recheck(manifest, contracts, record):
@@ -408,10 +444,11 @@ def main(argv):
     p.add_argument("contracts", type=Path)
     p.add_argument("record", type=Path)
     p.add_argument("out", type=Path, nargs="?")
-    p.add_argument("--workers", type=int, default=3)
+    p.add_argument("--workers", type=int, default=2)
     p.add_argument("--budget", type=float, default=12)
     p.add_argument("--cache", type=Path)
     p.add_argument("--tables", action="store_true")
+    p.add_argument("--everywhere", action="store_true")
     a = p.parse_args(argv)
     if a.cache:
         import os
@@ -421,7 +458,7 @@ def main(argv):
         bad = recheck(opened(a.recheck.read_text()), a.contracts, a.record)
         print("\n".join(f"{i}: {why}" for i, why in bad) or "every hint was proved again")
         return bool(bad)
-    m = plan(a.contracts, a.record, a.workers, a.budget, log=lambda *x: print(*x, flush=True), with_tables=a.tables)
+    m = plan(a.contracts, a.record, a.workers, a.budget, log=lambda *x: print(*x, flush=True), with_tables=a.tables, everywhere=a.everywhere)
     a.out.write_text(seal(m))
     print(json.dumps(m["summary"], indent=1))
 

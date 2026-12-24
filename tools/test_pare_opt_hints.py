@@ -11,6 +11,7 @@ import ctypes as ct
 import functools
 import hashlib
 import json
+import os
 import random
 import re
 import shutil
@@ -23,10 +24,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from pare_contract import census, fingerprint, hacks, laws, schema, verify  # noqa: E402
-from pare_opt_hints import bench_hints, build, planner  # noqa: E402
+from pare_opt_hints import bench_hints, build, layouts, planner, versions  # noqa: E402
 
 ONLY = ""
 WORK = ROOT / "target/pare-opt-hints/test"
+WORKERS = int(os.environ.get("PARE_WORKERS", 2))  # never more: this machine makes mistakes under load
 
 # Every function takes a slice of u32 and a number, and gives a u64. `run_<name>` is what C calls: a panic comes back as PANIC.
 PANIC = 0xDEAD_BEEF_DEAD_BEEF
@@ -98,7 +100,7 @@ def compile_(where, source, arm, manifest=None, more=None, name="t"):
 def planned(where, source, name="t"):
     """Compiled with both plugins looking on, and the manifest that follows from it."""
     so, _ = compile_(where, source, "record", name=name)
-    m = planner.plan(where / "record/contracts", where / "record/record", workers=3, with_tables=True)
+    m = planner.plan(where / "record/contracts", where / "record/record", workers=WORKERS, with_tables=True, everywhere=True)
     path = where / "hints.json"
     path.write_text(planner.seal(m))
     return so, m, path
@@ -109,7 +111,7 @@ def everything():
     """All arms of SOURCE: {arm: library}, the manifest, its path."""
     shutil.rmtree(WORK / "main", ignore_errors=True)
     so, m, path = planned(WORK / "main", SOURCE)
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(WORKERS) as pool:
         libs = dict(zip(("native", "idle", *ARMS), pool.map(lambda a: compile_(WORK / "main", SOURCE, a, path)[0], ("native", "idle", *ARMS))))
     return {"record": so, **libs}, m, path
 
@@ -235,10 +237,53 @@ class Hints(unittest.TestCase):
                 self.assertEqual(call(libs[arm], name, values, k), want, (arm, name, len(values), k))
         self.assertEqual(panics, dict.fromkeys(TWICE, {True, False}))
 
+    def test_few_turns_take_the_old_loop(self):
+        """The number of turns is tested before the rest of the test is computed, and it is part of what was proved."""
+        _, m, _ = everything()
+        for name in ("fill_at", "sum_down"):
+            h, = of(m, name)
+            first = h["guard"][h["first"]]
+            self.assertEqual((first["op"], first["w"]), ("ule", 1), name)
+            least = int(h["guard"][first["a"][0]]["v"])
+            self.assertGreaterEqual(least, versions.FEWEST)
+            seen, stack = set(), [len(h["guard"]) - 1]  # what has to be true if the whole test is
+            while stack:
+                i = stack.pop()
+                seen.add(i)
+                stack += h["guard"][i].get("a", []) if h["guard"][i]["op"] == "and" and h["guard"][i]["w"] == 1 else []
+            self.assertIn(h["first"], seen, name)
+        for cost, ways in ((1, 1), (6, 1), (12, 3), (24, 1), (24, 0)):
+            self.assertGreaterEqual(versions.pays(cost, ways), versions.FEWEST)
+            self.assertGreaterEqual(versions.pays(cost + 1, ways), versions.pays(cost, ways))
+        n, k, limit = {"op": "arg", "w": 64, "at": 0}, {"op": "const", "w": 64, "v": "4"}, {"op": "const", "w": 64, "v": "99"}
+        rest = [{"op": "add", "w": 64, "a": [0, 0]}, {"op": "ule", "w": 1, "a": [2, 1]}]
+        both = [n, limit, *rest, k, {"op": "ule", "w": 1, "a": [4, 0]}, {"op": "and", "w": 1, "a": [5, 3]}]
+        self.assertEqual((versions.operations([n, limit, *rest]), versions.operations(both), versions.operations(both, 5)), (2, 4, 2))  # what comes first is not part of the price
+
+    def test_nothing_without_a_loop(self):
+        """Only functions in which a loop changes are touched, and a panic that is tested for once is no reason."""
+        _, m, _ = everything()
+        plain = planner.plan(WORK / "main/record/contracts", WORK / "main/record/record", workers=WORKERS, only={"straight", "sum_squares", "fill_at"})
+        self.assertEqual({f["function"] for f in plain["functions"]}, {"sum_squares", "fill_at"})
+        self.assertEqual(plain["summary"]["not_used"]["hint dropped: no loop of the function changes"], len(of(m, "straight")))
+
+    def test_only_where_a_run_says_so(self):
+        """What a profile keeps: not what the same simplification does without a hint, and nothing that never ran."""
+        _, m, _ = everything()
+        names = sorted(f["function"] for f in m["functions"])[:5]
+        better, placebo, worse, same, _ = names  # the fifth never ran
+        cost = {better: (100, 90, 80), placebo: (100, 70, 70), worse: (100, 100, 101), same: (100, 100, 100)}
+        kept, rows = planner.pick(m, *({f: n[i] for f, n in cost.items()} for i in range(3)))
+        self.assertEqual([f["function"] for f in kept["functions"]], [better])
+        self.assertEqual({r["function"]: r["kept"] for r in rows}, {better: True, placebo: False, worse: False, same: False})
+        self.assertEqual(kept["summary"]["hints"], len(of(m, better)))
+        self.assertEqual(planner.opened(planner.seal(kept)), json.loads(planner.seal(kept)))
+        self.assertEqual(planner.plain("_RNvNtCs1t5Jn5jHOy_4yazi6decode"), "_RNvNtCs_4yazi6decode")
+
     def test_no_tables_unless_asked_for(self):
         """Without the option there are the same hints, and no table."""
         _, m, _ = everything()
-        plain = planner.plan(WORK / "main/record/contracts", WORK / "main/record/record", workers=3)
+        plain = planner.plan(WORK / "main/record/contracts", WORK / "main/record/record", workers=WORKERS, everywhere=True)
         rest = lambda m: {(f["function"], h["id"], h["kind"]) for f in m["functions"] for h in f["hints"] if h["kind"] != "table"}  # noqa: E731
         self.assertGreater(m["summary"]["table"], 0)
         self.assertNotIn("table", plain["summary"])
@@ -281,7 +326,7 @@ class Hints(unittest.TestCase):
             f.restype, f.argtypes = ct.c_uint64, (ct.c_void_p, ct.c_uint32)
             return f(ct.cast(getattr(loaded(libs[arm]), f"run_{name}"), ct.c_void_p), int(name == "sum_squares"))
         jobs = [(a, n) for n in (*DEAD, *TABLES) for a in ("native", "hints")]
-        with ThreadPoolExecutor(3) as pool:
+        with ThreadPoolExecutor(WORKERS) as pool:
             got = dict(zip(jobs, pool.map(sweep, jobs)))
         for name in (*DEAD, *TABLES):
             self.assertEqual(got["native", name], got["hints", name], name)
@@ -398,6 +443,10 @@ class Planner(unittest.TestCase):
 
         def for_all(h):
             h["requires"] = []
+
+        def later(h):  # the pass would test something else first
+            h["first"] = len(h["guard"]) - 1
+        self.assertEqual(len(bad("fill_at", later)), 1)
         for name in TWICE:
             self.assertEqual(bad(name, lambda h: None), [])
             for change in (always, further, swapped, for_all):
@@ -458,10 +507,13 @@ class Pass(unittest.TestCase):
             h, = next(f for f in other["functions"] if f["function"] == name)["hints"]
             h.update(change)
             return planner.seal(other)
+        first = {f"first part {x}": with_("fill_at", first=x) for x in (-1, 10 ** 6, 1 << 32, "0", None)}
+        first["first part of another width"] = with_("fill_at", first=next(i for i, o in enumerate(of(m, "fill_at")[0]["guard"]) if o["w"] != 1))
         guard, values, ways = of(m, "fill_at")[0]["guard"], of(m, "class_of")[0]["values"], of(m, "fill_at")[0]["ways"]
         forged = {"loop for all inputs": with_("fill_at", requires=[]), "fact with a test": with_("sum_squares", requires=["guard"]), "no test": with_("fill_at", guard=[]),
                   "test of the wrong width": with_("fill_at", guard=guard[:1]), "forward": with_("fill_at", guard=[{"op": "not", "w": 1, "a": [1]}, *guard]), "no way": with_("fill_at", ways=[]),
                   "short table": with_("class_of", values=values[:-1]), "large entry": with_("class_of", values=["256", *values[1:]]), "way out of the function": with_("fill_at", ways=[{**ways[0], "to": 10 ** 6}])}
+        forged.update(first)
         twice = copy.deepcopy(m)
         hs = next(f for f in twice["functions"] if f["function"] == "sum_squares")["hints"]
         hs.append({**hs[0], "id": "again"})  # this one crashed the compiler once
@@ -528,7 +580,7 @@ class Pass(unittest.TestCase):
         one("fill_at", "the branch tests something else", ways=[{**way, "tests": "icmp ne i64"}])
         one("fill_at", "the branch does not go there", ways=[{**way, "to": 0}])
         inside = {"op": "value", "w": 64, "block": loop["block"], "at": 0}  # known only once the loop runs
-        one("fill_at", "no such value in front of the loop", guard=[inside, {"op": "const", "w": 64, "v": "9"}, {"op": "ult", "w": 1, "a": [0, 1]}])
+        one("fill_at", "no such value in front of the loop", guard=[inside, {"op": "const", "w": 64, "v": "9"}, {"op": "ult", "w": 1, "a": [0, 1]}], first=2)
         one("class_of", "no such value", tests="phi i16")
         one("class_of", "the number is not there yet", of={**table["of"], "at": 10 ** 4})
 
@@ -562,6 +614,33 @@ class Pass(unittest.TestCase):
         self.assertEqual(set(did.values()), {"every way out would be closed"})
         self.same_as_native(so)
 
+    def test_any_first_part_is_harmless(self):
+        """Whatever is tested first, failing it leads to the old loop, so every choice gives the same results."""
+        _, m, _ = everything()
+        f = next(f for f in m["functions"] if f["function"] == "fill_at")
+        h, = f["hints"]
+        for i in (i for i, o in enumerate(h["guard"]) if o["w"] == 1):
+            so, did, _ = self.compiled(f"first-{i}", sealed({**m, "functions": [{**f, "hints": [{**h, "first": i}]}]}, WORK / f"first-{i}.json"))
+            self.assertEqual(did[h["id"]], "applied")
+            for n in (0, 1, 3, 7, 8, 9, 40, 64, 65):
+                for at in (0, 1, 24, 56, 63, 64, 127):
+                    self.assertEqual(call(so, "fill_at", list(range(n)), at), call(everything()[0]["native"], "fill_at", list(range(n)), at), (i, n, at))
+
+    def test_what_became_of_the_loops(self):
+        """The vectorizer runs after the pass anyway. Asking it to take a loop, or running it at once, gives the same results."""
+        _, m, path = everything()
+        for arm in ("trace", "force", "early"):
+            so, did, _ = self.compiled("vector", path, arm=arm)
+            self.assertEqual(set(did.values()), {"applied"})
+            for values, k in ((list(range(60)), 3), (list(range(5)), 9), (list(range(80)), 60), ([], 0)):
+                for name in FUNCTIONS:
+                    self.assertEqual(call(so, name, values, k), call(everything()[0]["native"], name, values, k), (arm, name))
+        seen = [json.loads(x) for x in (WORK / "vector/trace/trace.jsonl").read_text().splitlines()]
+        ids = {h["id"]: n for n in TWICE for h in of(m, n)}
+        self.assertLessEqual({r["id"] for r in seen}, set(ids))
+        self.assertNotIn("fill_at", {r["function"] for r in seen})  # it is a memcpy now
+        self.assertIn("sum_down", {r["function"] for r in seen})
+
     def test_verifier_has_the_last_word(self):
         """With the trial copy broken on purpose nothing is changed, and the pass says so."""
         _, m, path = everything()
@@ -585,11 +664,11 @@ class RealCode(unittest.TestCase):
         base = WORK / "png"
         shutil.rmtree(base, ignore_errors=True)
         src = census.export("image-png", base / "src")
-        r = bench_hints.cargo(src, "record", base / "record", base / "target", jobs=3)
+        r = bench_hints.cargo(src, "record", base / "record", base / "target", jobs=WORKERS)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         only = {f for _, f in planner.read_records(base / "record/record") if "expand_pass_splat" in f}
         self.assertTrue(only)
-        m = planner.plan(base / "record/contracts", base / "record/record", workers=3, only=only)
+        m = planner.plan(base / "record/contracts", base / "record/record", workers=WORKERS, only=only)
         self.assertGreater(m["summary"]["asked"], 0)
         contracts = {(c["metadata"]["module"], c["metadata"]["region_id"]): (c, near) for c, near in planner.read_contracts(base / "record/contracts") if c["metadata"]["function"] in only}
         runs, taken = 0, set()
@@ -604,9 +683,78 @@ class RealCode(unittest.TestCase):
         self.assertTrue(taken)
 
 
+class BothLayers(unittest.TestCase):
+    """Hints and x86 kernels in one build. The kernels are planned for the code that the hints have left."""
+
+    SOURCE = HEAD + "".join(WRAP.format(name=n, body=b) for n, b in {
+        # In one function a loop that gets a second copy without its panic, and a search that has a kernel.
+        "copy_and_search": "let b = unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }; let mut j = 0; while j < b.len() && b[j] != 200 { j += 1; } "
+                           + TWICE["fill_at"].replace("fold(7u64", "fold(j as u64")}.items())
+
+    def test_one_build(self):
+        from pare_opt_x86 import kernels, planner as x86_planner
+        where = WORK / "layers"
+        shutil.rmtree(where, ignore_errors=True)
+        for d in ("contracts", "record", "survey", "contracts2", "survey2"):
+            (where / d).mkdir(parents=True)
+        src = where / "t.rs"
+        src.write_text(self.SOURCE)
+        contract, hints = build.plugins()
+        flags = [f"-Zllvm-plugins={p}" for p in (hints, contract, kernels.plugin())]
+
+        def rustc(name, plugins=flags, **asked):  # native, because layer 2B wants to see AVX2 and BMI2 by name
+            cmd = ["rustc", "--edition=2021", "-Copt-level=3", "-Ctarget-cpu=native", "-Ccodegen-units=1", *plugins, *OPTIONS, str(src), "-o", str(where / f"{name}.so")]
+            r = subprocess.run(cmd, env={**build.clean(), **asked}, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+            return where / f"{name}.so"
+
+        def watch(n):
+            return {"PARE_CONTRACT_OUT": str(where / f"contracts{n}"), "PARE_X86_SURVEY": str(where / f"survey{n}"), **{f"PARE_CONTRACT_{k}": str(v) for k, v in build.CONTRACT.items()}}
+        native = rustc("native", [])
+        rustc("look", PARE_HINTS_RECORD=str(where / "record"), **watch(""))
+        m = planner.plan(where / "contracts", where / "record", workers=WORKERS, only={"copy_and_search"})
+        self.assertIn("version", m["summary"])
+        given = {"PARE_HINTS_FILE": str(sealed(m, where / "hints.json"))}
+        rustc("hints", **given, **watch("2"))
+        mine = lambda c: c["metadata"]["function"] == "copy_and_search"  # noqa: E731
+        old, new = (x86_planner.make(where / f"contracts{n}", where / f"survey{n}", WORKERS, mine)[0] for n in ("", "2"))
+        self.assertTrue(old and new)
+        fate = {}
+        for name, entries in (("stale", old), ("combined", new)):
+            kernels.write_plan(where / f"{name}.json", entries)
+            so = rustc(name, **given, PARE_X86_PLAN=str(where / f"{name}.json"), PARE_X86_LOG=str(where / f"{name}.jsonl"))
+            fate[name] = {json.loads(x)["action"] for x in (where / f"{name}.jsonl").read_text().splitlines()}
+            for n in (0, 1, 3, 9, 20, 63, 64):
+                for at in (0, 1, 40, 64, 100):
+                    for stop in (0, n // 2, n):
+                        values = [0x01010101 * (7 if i != stop else 200) for i in range(n)]
+                        self.assertEqual(call(so, "copy_and_search", values, at), call(native, "copy_and_search", values, at), (name, n, at, stop))
+        self.assertEqual(fate, {"stale": {"skipped"}, "combined": {"lowered"}})  # a proof about the code before the hints is worth nothing after them
+
+
+class Layouts(unittest.TestCase):
+    def test_another_order(self):
+        """The same program with its functions elsewhere."""
+        deps = WORK / "layouts/deps"
+        shutil.rmtree(deps.parent, ignore_errors=True)
+        deps.mkdir(parents=True)
+        src = deps.parent / "workloads.rs"
+        src.write_text("".join(f"#[inline(never)] #[no_mangle] fn part{i}(x: u64) -> u64 {{ std::hint::black_box(x) * {i + 3} + {i} }}\n" for i in range(9))
+                       + "fn main() { println!(\"{}\", " + "".join(f"part{i}(" for i in range(9)) + "std::env::args().count() as u64" + ")" * 9 + "); }\n")
+        r = subprocess.run(["rustc", "-O", src, "-o", deps / "workloads-0", f"-Clinker={layouts.LINKER}"], capture_output=True, text=True, env=build.clean())
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        said, orders = set(), set()
+        for seed in (1, 2, 2, 3):
+            so = layouts.link(deps.parent / "workloads", seed, deps.parent / f"order-{seed}")
+            said.add(subprocess.run([so], capture_output=True, text=True, check=True).stdout)
+            at = [x.split() for x in subprocess.run(["nm", so], capture_output=True, text=True, check=True).stdout.splitlines() if " part" in x]
+            orders.add(tuple(name for *_, name in sorted(at)))
+        self.assertEqual((len(said), len(orders)), (1, 3))
+
+
 def load_tests(loader, tests, pattern):
     out = unittest.TestSuite()
-    for case in (Hints, NothingAsked, Planner, Pass, RealCode):
+    for case in (Hints, NothingAsked, Planner, Pass, BothLayers, Layouts, RealCode):
         for t in loader.loadTestsFromTestCase(case):
             if ONLY in t.id():
                 out.addTest(t)
@@ -617,6 +765,7 @@ if __name__ == "__main__":
     verify.TIMEOUT_MS = 4000
     assert hashlib.sha256(b"").hexdigest().startswith("e3b0")
     args = [a for a in sys.argv[1:] if a.startswith("-")]
+    build.isolate()
     ONLY = next((a for a in sys.argv[1:] if not a.startswith("-")), "")
     WORK /= ONLY.strip(".") or "all"  # so that several of these can run side by side
     unittest.main(argv=[sys.argv[0], *args])
