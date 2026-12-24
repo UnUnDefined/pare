@@ -31,7 +31,8 @@ def lanes(ctx, survey, out, workers):
         for x in m.get("loops", ()):
             at = x["function"], hook, x["header"]
             hooks.setdefault((x["function"], m["functions"].get(x["function"]), x["header"]), set()).add(hook)
-            if "turn" in x and ctx.permits("vec", *at):
+            has_blocks = "turn" in x and any(isinstance(b, dict) for b in (m.get("turns", {}).get(x["turn"]) or {}).get("blocks", ()))
+            if "turn" in x and (has_blocks or ctx.permits("vec", *at)):
                 names.append(at)
     if not names:
         return []
@@ -44,7 +45,7 @@ def lanes(ctx, survey, out, workers):
         return _context.by_loop(hooked(entries, hooks), evidence)
 
     from pare_opt_x86_ext import kernels
-    entries, evidence = _context.together(_context.remembered("evis-opt-vec", lambda: _context.depends(ctx, where), names, work))
+    entries, evidence = _context.together(_context.remembered("evis-opt-vec", lambda: _context.depends(ctx, where), names, work, cache_missing=True))
     kernels.write_plan(out / "vec.json", entries)
     (out / "vec.proofs.json").write_text(json.dumps({"entries": evidence, "loops": []}))
     return adapters.from_x86_ext(out / "vec.json", ctx.loops)

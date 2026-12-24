@@ -42,7 +42,7 @@ def stage1(ctx, survey, records, workers):
         late.append(made["summary"]["not_used"].get("out of time"))
         return {k: f for f in made["functions"] if (k := (f["module"], f["function"])) in left}
 
-    found = _context.remembered("evis-opt-hints", lambda: _context.depends(ctx, survey / "hints"), names, work, whole=lambda: not any(late))
+    found = _context.remembered("evis-opt-hints", lambda: _context.depends(ctx, survey / "hints"), names, work, whole=lambda: not any(late), cache_missing=True)
     functions = []
     for k, f in found.items():
         if hints := complete(f, records[k]):

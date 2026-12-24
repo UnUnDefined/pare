@@ -155,7 +155,8 @@ def code():
     The benchmarks have none, and the blind ones among them are not to be opened."""
     tools, native = ROOT / "tools", ROOT / "llvm-plugin"
     some = [f for d in sorted(tools.glob("pare_*")) if d.name != "pare_bench" for f in (d.rglob("*.py") if d.is_dir() else (d,)) if f.suffix == ".py" and not f.name.startswith("test_")]
-    some += [f for d in ("evis_opt", "evis_contract", "evis_cache") for f in (tools / d).glob("*.py")]
+    post_only = {"arbiter.py", "adapters.py", "plan.py", "types.py"}
+    some += [f for d in ("evis_opt", "evis_contract", "evis_cache") for f in (tools / d).glob("*.py") if not (d == "evis_opt" and f.name in post_only)]
     some += [f for f in native.rglob("*") if f.suffix in (".cpp", ".h", ".inc", ".sh")]
     return _hashed(sorted(some), ROOT)
 
@@ -171,12 +172,12 @@ def depends(ctx, *survey, **more):
     return hashlib.sha256(json.dumps([code(), config.solver_fingerprint(), so and _hashed([so]), data, more], sort_keys=True).encode()).hexdigest()
 
 
-def remembered(kind, about, names, work, whole=lambda: True):
+def remembered(kind, about, names, work, whole=lambda: True, cache_missing=False):
     """{name: what `work` found for it}. `names`: lists of strings and numbers as tuples. `work(missing)` returns such a dict for those that nobody
     has asked about yet. `about()` gives the digest from `depends`, and is not called if there is no cache.
 
-    Only what was found is kept. A planner that finds nothing may have run out of time, so it is asked again. `whole` is asked after `work`: if it says
-    no, some of the answers have less in them than they could, and none is kept."""
+    When cache_missing=False (default), only found entries are kept. When cache_missing=True and whole() is True, clean negative planner verdicts
+    are cached as {"__evis_none__": True} so warm iterations do not re-solve hundreds of non-matching loops."""
     from evis_cache import artifact_cache, config
     names = list(dict.fromkeys(names))
     if not names:
@@ -188,11 +189,20 @@ def remembered(kind, about, names, work, whole=lambda: True):
     missing = [n for n in names if n not in known]
     if missing:
         found = json.loads(json.dumps(list(work(missing).items())))  # as it would come out of the cache
+        found_keys = set()
+        is_whole = kept and whole()
         for n, x in found:
-            known[tuple(n)] = x
-            if kept and whole():
+            tn = tuple(n)
+            found_keys.add(tn)
+            known[tn] = x
+            if is_whole:
                 artifact_cache.put(kind, [what, n], x)
-    return {n: known[n] for n in names if n in known}
+        if cache_missing and is_whole:
+            for n in missing:
+                if n not in found_keys:
+                    known[n] = {"__evis_none__": True}
+                    artifact_cache.put(kind, [what, list(n)], {"__evis_none__": True})
+    return {n: known[n] for n in names if n in known and known[n] != {"__evis_none__": True}}
 
 
 def by_loop(entries, evidence, hook=EARLY):

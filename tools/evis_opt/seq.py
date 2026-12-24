@@ -58,7 +58,7 @@ def kernels(ctx, survey, out, workers):
         return _context.by_loop(entries, evidence)
 
     from pare_opt_x86 import kernels as texts
-    entries, evidence = _context.together(_context.remembered("evis-opt-seq", lambda: _context.depends(ctx, where), names, work))
+    entries, evidence = _context.together(_context.remembered("evis-opt-seq", lambda: _context.depends(ctx, where), names, work, cache_missing=True))
     texts.write_plan(out / "seq.json", entries)
     (out / "seq.proofs.json").write_text(json.dumps(evidence))
     return adapters.from_x86(out / "seq.json", ctx.loops)
@@ -77,7 +77,7 @@ def parsers(ctx, survey, out, workers):
         return _context.by_loop(hooked(entries, hooks), evidence)
 
     from pare_opt_parsers import kernels as texts
-    entries, evidence = _context.together(_context.remembered("evis-opt-parsers", lambda: _context.depends(ctx, where), names, work))
+    entries, evidence = _context.together(_context.remembered("evis-opt-parsers", lambda: _context.depends(ctx, where), names, work, cache_missing=True))
     texts.write_plan(out / "parsers.json", entries)
     (out / "parsers.proofs.json").write_text(json.dumps(evidence))
     return adapters.from_parsers(out / "parsers.json", ctx.loops)
