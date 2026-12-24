@@ -9,6 +9,7 @@
     python3 -B tools/pare_opt_hints/antislp.py check SPLIT            every workload has to compute what is recorded
     python3 -B tools/pare_opt_hints/antislp.py time WORKLOAD ... [--layouts 10] [--rounds 12] [--against native]
     python3 -B tools/pare_opt_hints/antislp.py code [SPLIT ...]       which functions have other machine code than in the build `idle`, and their multiplications
+    python3 -B tools/pare_opt_hints/antislp.py entries LOG ... [--into PLAN] [-o OUT]    what libevis.so decided by its trials, as stage3_anti_slp of a plan
 
 All functions start at a multiple of 64 bytes, and every program is linked in several random orders (layouts.py). Runs are pinned to CPU 0,
 so `time` waits for any other one to end.
@@ -36,6 +37,69 @@ b.FLAGS = [*rb.FLAGS.split(), "-Cllvm-args=-align-all-functions=6", "-Clink-arg=
 def found(split):
     path = b.where(split) / "antislp/antislp.jsonl"
     return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+
+# What a line of either plugin says. The older one knows of 64 bits only and has no name for its reason.
+SEEN = ("packed_64", "packed_32", "loop_carried_32", "floats", "others", "crossings", "veto_reason")
+WIDTHS = {"64-bit products without a vector instruction": 64, "32-bit products in a chain around a loop": 32}  # AntiSlpVeto::better
+
+
+def seen(row):
+    old = {"packed_64": row.get("multiplications", 0), "packed_32": 0, "loop_carried_32": False, "crossings": 0, "veto_reason": ""}
+    return {k: row.get(k, old.get(k, 0)) for k in SEEN}
+
+
+def trials(paths):
+    """The lines about SLP in logs of libevis.so, which also has lines of other engines."""
+    for path in paths:
+        for line in Path(path).read_text().splitlines():
+            if '"pare.antislp.v1"' in line:
+                yield json.loads(line)
+
+
+def entries(rows):
+    """(entries of stage3_anti_slp, {function: why there is none}). One for each function that the plugin, by its own trial, compiled without the SLP pass.
+
+    They hold for the very IR that was tried, by its fingerprint right in front of that pass. A compiler that finds the same IR leaves the pass out
+    without another trial. If it finds other IR the entry says nothing, except that `widths` allows the trial for 32 bits. There is nothing to
+    prove: a pass that may be left out is left out."""
+    out, no = {}, {}
+    for r in rows:
+        width = WIDTHS.get(r.get("veto_reason"))
+        if r.get("entry") or not width:
+            continue
+        if not re.fullmatch("[0-9a-f]{64}", r.get("ir_sha256", "")):
+            no[r["function"]] = "the log has no fingerprint"
+            continue
+        e = {"function": r["function"], "hook": "vectorizer_start", "ir_sha256": r["ir_sha256"], "header": -1, "widths": [width], "mode": f"suppress_{width}",
+             "proof": "trial:anti_slp_v2 " + " ".join(f"{k}={int(v)}" for k, v in seen(r).items() if k != "veto_reason")}
+        if out.setdefault(r["function"], e) != e:  # the plugin takes the first entry for a name, so none may be there twice
+            no[r["function"]] = "compiled more than once, and not from the same IR"
+    kept = [out[f] for f in sorted(out) if f not in no]
+    return [{"id": f"slp_{i:04}", **e} for i, e in enumerate(kept, 1)], no
+
+
+def into(plan, made):
+    """The plan with these entries in place of those that it had for the same functions, sealed anew."""
+    from evis_opt import plan_schema
+    names = {e["function"] for e in made}
+    sections = {s: plan[s] for s in plan_schema.SECTIONS}
+    rest = [e for e in plan["stage3_anti_slp"] if e["function"] not in names]
+    sections["stage3_anti_slp"] = [{**e, "id": f"slp_{i:04}"} for i, e in enumerate([*rest, *made], 1)]
+    return plan_schema.build_plan(sections, plan["digests"]["vec_source"], plan["digests"]["seq_kernels"])
+
+
+def write_entries(logs, plan, out):
+    made, no = entries(trials(logs))
+    if plan:
+        from evis_opt import plan_schema
+        done = into(json.loads(Path(plan).read_text()), made)
+        plan_schema.write_plan(out or plan, done)
+    else:
+        text = json.dumps({"stage3_anti_slp": made}, indent=1) + "\n"
+        Path(out).write_text(text) if out else print(text, end="")
+    for f, why in sorted(no.items()):
+        print(f"no entry for {f}: {why}", file=sys.stderr)
 
 
 def functions(binary):
@@ -88,7 +152,7 @@ def streams(arms, orders, rounds):
     for a in arms[1:]:
         said = work / a / "antislp.jsonl"
         for x in map(json.loads, said.read_text().splitlines() if said.exists() else ()):
-            print(a, x["what"], {k: x[k] for k in ("multiplications", "floats", "others")}, x["function"])
+            print(a, x["what"], seen(x), x["function"])
     expected = {n: layouts.run(programs[arms[0]], n, "")[0] for n in STREAMS}  # measure() stops if another arm says something else
     alone = lock()
     b.save("streams", "layouts", layouts.measure(programs, "", list(STREAMS), orders, rounds, work / "layouts", expected))
@@ -118,15 +182,19 @@ def own_tests(crate):
 
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=("export", "build", "found", "check", "time", "code", "streams", "tests"))
+    p.add_argument("command", choices=("export", "build", "found", "check", "time", "code", "streams", "tests", "entries"))
     p.add_argument("what", nargs="*")
     p.add_argument("--layouts", type=int, default=10)
     p.add_argument("--rounds", type=int, default=12)
     p.add_argument("--against", default="native")
     p.add_argument("--arm", action="append")
+    p.add_argument("--into", metavar="PLAN", help="entries: put them into this evis.plan.v1")
+    p.add_argument("-o", metavar="OUT", help="entries: the file to write")
     a = p.parse_args(argv)
     build.isolate()
-    if a.command == "export":
+    if a.command == "entries":
+        write_entries(a.what, a.into, a.o)
+    elif a.command == "export":
         for s in corpus.SPLITS:
             b.export(s)
     elif a.command == "build":
@@ -134,7 +202,7 @@ def main(argv):
     elif a.command == "found":
         for s in corpus.SPLITS:
             for r in found(s):
-                print(s, r["what"], {k: r[k] for k in ("multiplications", "floats", "others")}, r["function"])
+                print(s, r["what"], seen(r), r["function"])
     elif a.command == "check":
         return bool(b.check(a.what[0], ["native", *(a.arm or ["antislp"])], None))
     elif a.command == "streams":

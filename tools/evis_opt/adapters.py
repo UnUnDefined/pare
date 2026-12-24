@@ -167,6 +167,9 @@ def _outlined(facts):
     return facts.function_loops > 1
 
 
+STUB = 24  # bytes that stay in the function if the way behind a gate is moved out: compare, branch, call, and the branch on what comes back
+
+
 def _hook(path, e):
     """The place in the pipeline that an entry was proved for. Planners that know of only one do not say it."""
     hook = e.get("hook") or "optimizer_early"
@@ -215,8 +218,8 @@ def from_x86_ext(path, loops=NOTHING):
             if "cost" not in x:
                 raise AdapterError(f"{path}: no cost for {e['function']}: the .proofs.json is missing")
             stops = any(p.get("name", "").startswith("page") or p.get("kind") == "page" for p in x.get("proofs", ()))
-            cost = CostVector(x["steps"], x["cost"], LANES_ENTRY, 0, e["lanes"], round(x["cost"] * e["lanes"] * BYTES_PER_INSTRUCTION), False, short_exit_uops=2)
             facts, params = loops.facts(*at, data_exit=stops), {"lanes": e["lanes"], "turn_sha256": e["turn"]}
+            cost = CostVector(x["steps"], x["cost"], LANES_ENTRY, 0, e["lanes"], round(x["cost"] * e["lanes"] * BYTES_PER_INSTRUCTION), _outlined(facts), short_exit_uops=2)
         out.append(_candidate(e, "evis_vec", e["kind"], _HOOK[hook], params, cost, facts, {**x, "contract": (x.get("turn_proof") or {}).get("contract", "")}))
     return out
 
@@ -231,16 +234,18 @@ def from_parsers(path, loops=NOTHING):
             n, size = CLASS[e["class"]]
             idle = bin(int(e["set"], 16)).count("1") if e["set"] else None
             facts = loops.facts(*at, data_exit=True, idle_bytes=idle)
-            cost = CostVector(loops.scalar(*at, 8), (SEARCH_LOOP + n) / 32, GUARD + SEARCH_ENTRY + n, e["peel"], e["min"], size, _outlined(facts),
+            apart = bool(e.get("outline")) or _outlined(facts)
+            cost = CostVector(loops.scalar(*at, 8), (SEARCH_LOOP + n) / 32, GUARD + SEARCH_ENTRY + n, e["peel"], e["min"], STUB if apart else size, apart,
                               short_exit_uops=e["peel"])  # a counter in the header, once a turn
-            params = {"loads": _list(e["loads"]), "ways": e["ways"], "fold": e["fold"], "gate": "turn", "class": e["class"], "tables": e["tables"], "set": e["set"], **tuning}
+            params = {"loads": _list(e["loads"]), "ways": e["ways"], "fold": e["fold"], "gate": "turn", "class": e["class"], "tables": e["tables"], "set": e["set"], **tuning, **({"outline": True} if apart else {})}
             out.append(_candidate(e, "evis_seq", "state_skip", _HOOK[hook], params, cost, facts, x))
         elif e["kind"] == "bits":
             k, states = KERNELS["bits"], e["states"].split(";")
-            idle = _least_idle(x)
-            cost = CostVector(loops.scalar(*at, k.scalar), k.per_turn, k.entry, e["peel"], _enough(e["min"], k.entry), k.size, False, short_exit_uops=e["peel"])
-            params = {"loads": _list(e["loads"]), **{k: e[k] for k in ("phis", "layers", "codes", "states", "fold")}, **tuning}
-            out.append(_candidate(e, "evis_seq", "prefix_xor", _HOOK[hook], params, cost, loops.facts(*at, data_exit=True, idle_bytes=idle, states_replaced=len(states)), x))
+            facts = loops.facts(*at, data_exit=True, idle_bytes=_least_idle(x), states_replaced=len(states))
+            apart = bool(e.get("outline")) or _outlined(facts)
+            cost = CostVector(loops.scalar(*at, k.scalar), k.per_turn, k.entry, e["peel"], _enough(e["min"], k.entry), STUB if apart else k.size, apart, short_exit_uops=e["peel"])
+            params = {"loads": _list(e["loads"]), **{k: e[k] for k in ("phis", "layers", "codes", "states", "fold")}, **tuning, **({"outline": True} if apart else {})}
+            out.append(_candidate(e, "evis_seq", "prefix_xor", _HOOK[hook], params, cost, facts, x))
         else:
             raise AdapterError(f"{path}: unknown kind {e['kind']}")
     return out

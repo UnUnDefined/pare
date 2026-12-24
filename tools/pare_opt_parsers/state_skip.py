@@ -42,6 +42,7 @@ FEWEST = 32  # a set with fewer bytes is not worth a kernel
 # peel: the first turns are copies of the loop's own turn, without a counter. An input that ends in there pays nothing.
 # min: turns that must be left behind them, or the loop goes on as rustc made it. alone: the same, if a turn is too long to be copied.
 # long, again: a run of this length leads back to the gate, through as many copies. After a shorter one the loop goes on to its end.
+# outline (only there if it is 1): the way behind the gate becomes a function of its own, see `outline`.
 TUNING = {"peel": 8, "again": 8, "min": 16, "alone": 48, "long": 16}
 NEEDS = [("the bytes, tables and cells do not overlap with what is written", "checked", "alias analysis across turns, else a test of the addresses in front of the run"),
          ("nothing is read that the loop would not read", "checked", "the dry run follows the loop's own order; the scan stays in pages the loop reads; tables have 256 readable bytes"),
@@ -71,7 +72,7 @@ class Run:
     """One candidate, looked at through the contract."""
 
     def __init__(self, c, cand):
-        self.c, self.set = c, members(cand["set"])
+        self.c, self.cand, self.set = c, cand, members(cand["set"])
         self.v = v = recognize.View(c)
         self.b = v.b
         if len(v.phis) != len(cand["moves"]):
@@ -151,6 +152,24 @@ class Run:
                         self.counted[a.value.id] = by.pop()
                         known[a.value.id] = b.add(a.value, b.const(a.value.w, self.counted[a.value.id]))
         return lambda t: b.rebuild(t, known, {})
+
+    def goes_on(self):
+        """Whether the loop may take another turn behind a run. A search never does: every byte that ends the run ends the loop as well. `Variant::GoesOn` in
+        evis_seq_parsers.cpp is the same question to the IR. If the terms do not say it the answer is yes, and the plugin decides alone."""
+        if self.tables or self.constant:
+            return True
+        b, known = self.b, {}
+        for i, how, x in self.cand["asks"]:
+            if how == "eq":
+                known[self.v.phis[i].id] = b.const(self.v.phis[i].w, int(x))
+        for t in self.v.step.exits:
+            if self.byte.id not in b.symbols(t) and t.op != "const":  # an exit that does not look at the byte is not taken, or there would be nothing to ask
+                known[t.id], known[b.inv(t).id] = b.const(1, 0), b.const(1, 1)
+        for x in sorted(set(range(256)) - self.set):
+            at, memo = {**known, self.byte.id: b.const(8, x)}, {}
+            if not any(t.op == "const" and t.val for t in (b.rebuild(e, at, memo) for e in self.v.step.exits)):
+                return True
+        return False
 
     def plan(self, t):
         if t.id not in self.v.plans:
@@ -238,6 +257,22 @@ def lean(c):
     return verify._without(c, [("trip",), *(("count", i) for i in range(len(c["trip"]["counted_exits"])))]) if c["kind"] == "loop" else c
 
 
+def loops_of(contracts):
+    """(function, place in the pipeline) -> how many loops it has there, by the contracts. And function -> the most that it has anywhere."""
+    seen = {(m["function"], m.get("hook") or "optimizer_early", m.get("header_block")) for m in (c["metadata"] for c in contracts if c["kind"] == "loop") if m.get("function")}
+    out = collections.Counter(k[:2] for k in seen)
+    for (function, _), n in list(out.items()):
+        out[function] = max(out[function], n)
+    return out
+
+
+def outline(entry, loops, goes_on=True):
+    """The entry, with "outline" if what is behind the gate has to leave the function. Its vector registers, tables and saved registers would be paid
+    by everybody who comes through, also by the other loops, and a search on a few bytes never gets to them. The number 1 and not `true`: the digest is
+    over text, and the older plugin does not know how Python writes a truth value. As with "fold"."""
+    return {**entry, "outline": 1} if loops > 1 or not goes_on else entry
+
+
 def unknown(e):
     """A loop that the code here was not written for, and where it gave up."""
     t = e.__traceback__
@@ -261,6 +296,7 @@ def plan_loop(job):
         goals, stats = run.prove()
         if not r.check().ok:
             raise No("the contract does not hold: " + "; ".join(r.check().problems[:2]))
+        goes_on = run.goes_on()
         name, rows = ("rows", []) if cand["tables"] else kernels.tables(run.set)
         if not cand["tables"] and kernels.skipped(name, rows) != run.set:
             raise No("the tables do not describe the set")
@@ -273,7 +309,7 @@ def plan_loop(job):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
     meta = c["metadata"]
-    entry = {"kind": "run", "class": name, "tables": ",".join(x.hex() for x in rows), "set": cand["set"], "loads": cand["loads"], "ways": cand["ways"], "fold": int(cand["fold"]), **TUNING}
+    entry = {**outline({}, 1, goes_on), "kind": "run", "class": name, "tables": ",".join(x.hex() for x in rows), "set": cand["set"], "loads": cand["loads"], "ways": cand["ways"], "fold": int(cand["fold"]), **TUNING}
     evidence = {"claim": "a turn on one of these bytes keeps the state, moves the counters" + (" and copies the byte" if cand["copies"] else " and writes no byte"), "idle": show(run.set), "goals": goals,
                 "solver_queries": stats.queries, "rewritten": stats.rewritten, "the_program_checks": len(run.checks), "tables_at_run_time": len(cand["tables"]), "cells": len(cand["cells"]),
                 "preconditions": [{"need": n, "status": s, "by": by} for n, s, by in COMMON + NEEDS],
@@ -340,7 +376,9 @@ def make(contracts, survey, workers=1, only=None):
     from pare_opt_parsers import proofs
     proofs.ensure()  # no kernel is planned unless all of them are proved
     found, jobs, refused, taken = places(survey), [], collections.Counter(), vectorised(contracts)
-    for c in schema.load(contracts, check=False).contracts:
+    regions_ = schema.load(contracts, check=False).contracts
+    loops_in = loops_of(regions_)
+    for c in regions_:
         meta = c["metadata"]
         name = meta.get("function")
         if c["kind"] != "loop" or name not in found or not c["contract_complete"] and not schema.guarded(c) or (only and not only(c)):
@@ -372,7 +410,7 @@ def make(contracts, survey, workers=1, only=None):
         if entry is None:
             refused[more[:110]] += 1
         else:
-            entries.append(entry)
+            entries.append(outline(entry, loops_in[entry["function"], entry["hook"]]))
             evidence[entry["proof"]] = more
     entries.sort(key=lambda e: (e["function"], e["hook"], e["header"], e["ways"]))
     return entries, evidence, refused
