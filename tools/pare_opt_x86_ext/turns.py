@@ -237,6 +237,31 @@ class Turn:
                 todo += self.nodes[i]["a"]
         return seen
 
+    def always(self, root):
+        """The nodes that a value needs whatever the data is. What only one of two ways needs is left out: both sides of a `select`, and
+        what goes into `and` and `or` of single bits, because that is how a choice between two truth values is written."""
+        seen, todo = set(), [root]
+        while todo:
+            i = todo.pop()
+            if i not in seen:
+                seen.add(i)
+                n = self.nodes[i]
+                todo += n["a"][:1] if n["op"] == "select" else [] if n["op"] in ("and", "or") and n["w"] == 1 else n["a"]
+        return seen
+
+    def counts(self, nodes):
+        """Those of these nodes that shift by a number which is not a constant"""
+        return [j for j in nodes if self.nodes[j]["op"] in ("shl", "lshr", "ashr") and self.nodes[self.nodes[j]["a"][1]]["op"] != "const"]
+
+    def calculates(self):
+        """Does a turn compute anything from what it loads, or look it up? If not it only moves numbers from one place to another, or
+        fills memory with something that was known before."""
+        data, moves = [], ("ext", "concat", "zext", "sext")
+        for n in self.nodes:
+            data.append(n["op"] == "load" or any(data[a] for a in n["a"]))
+        below = self.below([n for out in self.d["outs"] for _, n in out["elements"]])
+        return any(self.nodes[i]["op"] not in moves and any(data[a] for a in self.nodes[i]["a"]) for i in below)
+
     def value(self, on, i, leaf, memo):
         """Node i. `leaf(i, node)` gives what is not computed: symbols, memory, the turn. It may also give any other node, or None.
         Loads get their address for nothing: `leaf` looks it up by itself."""

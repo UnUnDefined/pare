@@ -16,6 +16,11 @@
 // fields, and lane-wise floating point. Iterators that keep their state in stack memory and panics behind a test are no obstacle;
 // these are what stops LLVM's own vectorizer. Plain copies that may overlap (LZ77) get a kernel in assembly.
 //
+// WAYS THAT DATA CHOOSES. Where data decides between two ways that meet again within the turn, both are executed and every value
+// behind them is a `select` (vpblendvb). Nothing may happen that the program would not do: there is no form for a division, a
+// place that only one way writes ends it, and so does a byte that only one way reads, unless every turn reads it anyway. Tables
+// are read whole, so an index on the way not taken does no harm. Flags such as nsw are never taken over.
+//
 // WHY IT MAY BE BELIEVED. A plan entry is a hint: the turn is derived again here and must hash to the turn that was proved. The
 // planner proves with two solvers that this turn is what the contract of layer 1 says about the loop, and that the machine code
 // of a block does W of these turns. Anything unexpected leaves the function alone.
@@ -657,7 +662,7 @@ struct Terms {
     }
     case Op::Load:
     case Op::Init:
-      if (Lo % 8 == 0 && W % 8 == 0)
+      if (Lo % 8 == 0 && W % 8 == 0 && (X->K == Op::Init || isPowerOf2_32(W))) // no element has 3 bytes
         return memory(X->K, plus(X->A[0], Lo / 8), W / 8);
       break;
     case Op::And:
@@ -832,6 +837,19 @@ struct Terms {
       return X;
     if (C->K == Op::Not)
       return select(C->A[0], Y, X);
+    if (X->K == Op::Select && X->A[0] == C)
+      return select(C, X->A[1], Y);
+    if (Y->K == Op::Select && Y->A[0] == C)
+      return select(C, X, Y->A[2]);
+    // Two tests that share an outcome are one test.
+    if (Y->K == Op::Select && Y->A[1] == X)
+      return select(both(Op::Or, C, Y->A[0]), X, Y->A[2]);
+    if (Y->K == Op::Select && Y->A[2] == X)
+      return select(both(Op::Or, C, notOf(Y->A[0])), X, Y->A[1]);
+    if (X->K == Op::Select && X->A[2] == Y)
+      return select(both(Op::And, C, X->A[0]), X->A[1], Y);
+    if (X->K == Op::Select && X->A[1] == Y)
+      return select(both(Op::And, C, notOf(X->A[0])), X->A[2], Y);
     if (X->W == 1) {
       if (X->isConst())
         return X->isConst(1) ? both(Op::Or, C, Y) : both(Op::And, notOf(C), Y);
@@ -953,9 +971,19 @@ struct Write { // to memory that moves with the turn, one byte
   N At, Val;
   N Base; // the address without its constant part
   int64_t Off;
+  N Word; // the number that it is byte `Byte` of
+  unsigned Byte;
 };
 
-struct Walker {
+// What a turn has done to memory so far. Where data chooses between two ways, each of them goes on from a copy.
+struct Doings {
+  SmallVector<Cell, 32> Cells;
+  SmallPtrSet<N, 4> Dead;    // stack slots whose content is undefined now
+  SmallVector<Cell, 8> Gone; // what such slots held within the turn
+  SmallVector<Write, 16> Writes;
+};
+
+struct Walker : Doings {
   Terms &T;
   Function &F;
   Loop &L;
@@ -964,12 +992,15 @@ struct Walker {
 
   SmallVector<Slot, 16> Slots;
   DenseMap<Value *, N> Env;
-  SmallVector<Cell, 32> Cells;
-  SmallPtrSet<N, 4> Dead; // stack slots whose content is undefined now
-  SmallVector<Cell, 8> Gone; // what such slots held within the turn
-  SmallVector<Write, 16> Writes;
   SmallVector<Guard, 16> Guards;
   Facts Known;
+  // On one of two ways that data chose between: when a turn comes here, what is true then, and which loads this way has done.
+  N Path = nullptr;
+  Facts Here;
+  SmallPtrSet<N, 16> *Sure = &Real;
+  unsigned Forks = 0;
+  DenseMap<BasicBlock *, BasicBlock *> After; // see `join`
+  bool Tangled = false;
   SmallPtrSet<const void *, 16> Looked; // carried values that a turn uses
   SmallPtrSet<N, 16> Real, Early;       // loads that every turn does; those that it does before data can end the loop
   DenseMap<N, std::pair<unsigned, unsigned>> Fetched; // fixed address -> how many guards came before the turn first read it, and bytes
@@ -1042,6 +1073,8 @@ struct Walker {
       return X;
     if (auto It = Known.find(X); It != Known.end())
       return T.bit(It->second);
+    if (auto It = Here.find(X); It != Here.end())
+      return T.bit(It->second);
     if (X->K == Op::Not)
       return T.notOf(known(X->A[0]));
     if (X->K == Op::And || X->K == Op::Or || X->K == Op::Xor)
@@ -1070,9 +1103,25 @@ struct Walker {
       if (Rank(A) < 2)
         return require(A, Is);
     }
+    if (Path && X->Data) { // the loop only ends here for a turn that comes this way
+      Here[X] = Is;
+      X = T.both(Op::And, Path, Is ? T.notOf(X) : X), Is = false;
+      if (X->isConst())
+        return X->isConst(0) || no("this way is never taken");
+      if (X->K == Op::Not)
+        X = X->A[0], Is = true;
+    }
+    // Anything else is asked of every turn, whichever way it goes. That is more than needed.
     Known[X] = Is;
     Guards.push_back({Guard::Fact, X, Is});
     return true;
+  }
+  void learn(N X, bool Is) {
+    if (X->K == Op::Not)
+      return learn(X->A[0], !Is);
+    Here[X] = Is;
+    if ((X->K == Op::And && Is) || (X->K == Op::Or && !Is))
+      learn(X->A[0], Is), learn(X->A[1], Is);
   }
   // Which of two ways? 0 comes first.
   unsigned way(const Instruction *I) {
@@ -1217,7 +1266,8 @@ struct Walker {
     if (!At)
       return nullptr;
     if (At->fixed()) {
-      Fetched.try_emplace(At, Guards.size(), Bytes);
+      if (!Path) // else perhaps no turn reads it
+        Fetched.try_emplace(At, Guards.size(), Bytes);
       return readCell(At, Bytes);
     }
     SmallVector<N, 8> Parts(Bytes, nullptr);
@@ -1228,8 +1278,8 @@ struct Walker {
         Mine += !Parts[D], Parts[D] = W.Val;
     if (!Mine) {
       N R = T.memory(Op::Load, At, Bytes);
-      Real.insert(R);
-      if (none_of(Guards, [](const Guard &G) { return G.X->Data; }))
+      Sure->insert(R);
+      if (!Path && none_of(Guards, [](const Guard &G) { return G.X->Data; }))
         Early.insert(R);
       return R;
     }
@@ -1249,9 +1299,9 @@ struct Walker {
       N A = T.plus(At, I), V = T.ext(Val, 8 * I, 8);
       auto *Old = find_if(Writes, [&](Write &W) { return W.At == A; });
       if (Old != Writes.end())
-        Old->Val = V;
+        Old->Val = V, Old->Word = Val, Old->Byte = I;
       else
-        Writes.push_back({A, V, Base, Off + I});
+        Writes.push_back({A, V, Base, Off + I, Val, I});
       if (Writes.size() > 64)
         return no("a turn writes more than 64 bytes");
     }
@@ -1456,6 +1506,13 @@ struct Walker {
     N X = value(I.getOperand(0)), Y = I.getNumOperands() > 1 ? value(I.getOperand(1)) : nullptr;
     if (!X || (I.getNumOperands() > 1 && !Y) || I.getNumOperands() > 2)
       return fail(Twine("an instruction: ") + I.getOpcodeName());
+    if (Path && I.isShift() && T.top(Y).uge(W)) {
+      // A shift by too much has no value. On this way that does not happen, but a block shifts in every turn: there it has to give
+      // some number, or it would spoil the choice behind it.
+      if (Y->isConst() || !isPowerOf2_32(W))
+        return fail("a shift by too much on one of two ways");
+      Y = T.both(Op::And, Y, T.num(W, W - 1));
+    }
     if (auto *C = dyn_cast<ICmpInst>(&I))
       return compare(C->getPredicate(), X, Y);
     if (auto *C = dyn_cast<FCmpInst>(&I))
@@ -1498,46 +1555,190 @@ struct Walker {
     }
   }
 
-  // One turn along the chosen way, from the present forms of the slots.
-  bool run() {
-    Env.clear(), Cells.clear(), Dead.clear(), Gone.clear(), Writes.clear(), Guards.clear(), Known.clear(), Met.clear(), Looked.clear(), Real.clear(), Early.clear(), Fetched.clear();
-    Why.clear(), Undecided = false, Executed = 0;
-    BasicBlock *H = L.getHeader(), *Prev = nullptr, *B = H;
-    for (Slot &S : Slots) {
-      if (!S.P)
-        continue;
-      if (!S.First) {
-        unsigned W = bits(S.P->getType());
-        if (!W)
-          return no("a carried value of a type that is not handled");
-        Value *V = S.P->getIncomingValueForBlock(L.getLoopPredecessor());
-        S.First = isa<UndefValue>(V) ? T.make(Op::Sym, W, {}, {}, V) : outer(V);
-        S.Symbol = T.make(Op::Start, W, {}, APInt(32, &S - Slots.begin()));
-      }
-      Env[S.P] = begin(S);
-    }
-    for (;;) {
-      SmallVector<std::pair<PHINode *, N>, 8> Phis;
-      if (Prev)
-        for (PHINode &P : B->phis()) {
-          Value *V = P.getIncomingValueForBlock(Prev);
-          N X = isa<UndefValue>(V) ? T.make(Op::Sym, std::max(bits(P.getType()), 1u), {}, {}, V) : value(V);
-          if (!X)
-            return false;
-          Phis.push_back({&P, X});
-        }
-      if (B == H && Prev) { // the turn is over
-        for (auto &[P, X] : Phis)
-          find_if(Slots, [&, P = P](Slot &S) { return S.P == P; })->Now = X;
-        for (Slot &S : Slots)
-          if (!S.P) {
-            S.Now = readCell(S.At, S.Bytes);
-            if (!S.Now)
-              return false;
+  // -- ways that data chooses
+
+  using Phis = SmallVector<std::pair<PHINode *, N>, 8>;
+
+  // The first block that every way from B to the end of the turn goes through; the header stands for that end. Ways out of the loop
+  // do not count. Null if there is a loop inside.
+  BasicBlock *join(BasicBlock *B) {
+    if (Tangled || !L.isInnermost())
+      return nullptr;
+    if (After.empty()) {
+      BasicBlock *H = L.getHeader();
+      DenseMap<BasicBlock *, unsigned> Rank; // smaller for what comes later
+      Rank[H] = 0;
+      SmallPtrSet<BasicBlock *, 16> Open;
+      Open.insert(H);
+      SmallVector<std::pair<BasicBlock *, unsigned>, 16> Stack{{H, 0}};
+      while (!Stack.empty()) {
+        BasicBlock *X = Stack.back().first;
+        Instruction *E = X->getTerminator();
+        if (Stack.back().second < E->getNumSuccessors()) {
+          BasicBlock *Y = E->getSuccessor(Stack.back().second++);
+          if (Y == H || !L.contains(Y) || Rank.contains(Y))
+            continue;
+          if (!Open.insert(Y).second) { // a circle that LLVM does not call a loop
+            After.clear(), Tangled = true;
+            return nullptr;
           }
+          Stack.push_back({Y, 0});
+          continue;
+        }
+        BasicBlock *R = nullptr;
+        for (BasicBlock *Y : successors(X)) {
+          if (!L.contains(Y))
+            continue;
+          if (!R)
+            R = Y;
+          while (R != Y) {
+            BasicBlock *&Later = Rank.lookup(R) > Rank.lookup(Y) ? R : Y;
+            Later = After.lookup(Later);
+          }
+        }
+        After[X] = R;
+        if (X != H) {
+          unsigned Next = Rank.size();
+          Rank[X] = Next;
+        }
+        Stack.pop_back();
+      }
+    }
+    return After.lookup(B);
+  }
+
+  // LLVM moves the last thing that both ways do behind the place where they meet. A store there has an address that depends on the
+  // way; then both ways go on by themselves to the end.
+  bool steers(BasicBlock *B) {
+    SmallVector<Instruction *, 16> Open;
+    SmallPtrSet<Instruction *, 16> Seen;
+    for (PHINode &P : B->phis())
+      if (!P.hasConstantOrUndefValue())
+        Open.push_back(&P);
+    while (!Open.empty()) {
+      Instruction *I = Open.pop_back_val();
+      for (User *U : I->users()) {
+        auto *J = cast<Instruction>(U);
+        if (auto *St = dyn_cast<StoreInst>(J); St && St->getPointerOperand() == I && L.contains(St))
+          return true;
+        if ((isa<GetElementPtrInst, CastInst, BinaryOperator>(J)) && L.contains(J) && Seen.insert(J).second)
+          Open.push_back(J);
+      }
+    }
+    return false;
+  }
+
+  // What two ways left behind, chosen by X. A place that only one of them writes would be written by every turn of a block, and
+  // nothing says that it may be: another thread may use it, or it may be constant.
+  bool merge(N X, const Doings &A, const Doings &B) {
+    Doings R;
+    for (const Doings *D : {&A, &B}) {
+      R.Dead.insert(D->Dead.begin(), D->Dead.end());
+      append_range(R.Gone, D->Gone);
+    }
+    auto Near = [](const Doings &D, const Cell &C) {
+      auto *I = find_if(D.Cells, [&](const Cell &Y) { return Y.Root == C.Root && Y.Off < C.Off + C.Bytes && C.Off < Y.Off + Y.Bytes; });
+      return I == D.Cells.end() ? nullptr : I;
+    };
+    for (const Cell &C : A.Cells) {
+      const Cell *D = Near(B, C);
+      if (D && (D->Off != C.Off || D->Bytes != C.Bytes))
+        return no("two ways use some state in different pieces");
+      if (C.Written != (D && D->Written))
+        return no("only one of two ways changes some state");
+      R.Cells.push_back({C.Root, C.Off, C.Bytes, D ? T.select(X, C.Val, D->Val) : C.Val, C.Written});
+    }
+    for (const Cell &C : B.Cells)
+      if (!Near(A, C)) {
+        if (C.Written)
+          return no("only one of two ways changes some state");
+        R.Cells.push_back(C);
+      }
+    if (A.Writes.size() != B.Writes.size())
+      return no("only one of two ways writes");
+    for (const Write &P : A.Writes) {
+      auto *Q = find_if(B.Writes, [&](const Write &Y) { return Y.At == P.At; });
+      if (Q == B.Writes.end())
+        return no("only one of two ways writes");
+      Write Both = P;
+      Both.Val = T.select(X, P.Val, Q->Val);
+      if (P.Byte == Q->Byte && P.Word->W == Q->Word->W)
+        Both.Word = T.select(X, P.Word, Q->Word);
+      else
+        Both.Word = Both.Val, Both.Byte = 0;
+      R.Writes.push_back(Both);
+    }
+    static_cast<Doings &>(*this) = std::move(R);
+    return true;
+  }
+
+  // Both ways, one after the other, and then the choice between them. A turn does one of the two: half of the instructions count.
+  bool fork(N X, function_ref<bool(Phis &)> Yes, function_ref<bool(Phis &)> No, Phis &Last) {
+    if (++Forks > 32)
+      return no("data decides too often");
+    const Doings Before = *this;
+    const Facts Outer = Here;
+    const N Come = Path;
+    SmallPtrSet<N, 16> *Certain = Sure, Loads[2];
+    unsigned Start = Executed, Steps = 0;
+    Doings Left[2];
+    Phis Got[2];
+    for (unsigned I : {0u, 1u}) {
+      N C = I ? T.notOf(X) : X;
+      static_cast<Doings &>(*this) = Before;
+      Here = Outer, Path = Come ? T.both(Op::And, Come, C) : C, Sure = &Loads[I], Executed = Start;
+      learn(X, !I);
+      if (!(I ? No : Yes)(Got[I]))
+        return false;
+      Left[I] = *this, Steps += Executed - Start;
+    }
+    Here = Outer, Path = Come, Sure = Certain, Executed = Start + Steps / 2;
+    for (N Load : Loads[0])
+      if (Loads[1].contains(Load))
+        Sure->insert(Load);
+    Last.clear();
+    for (unsigned I = 0; I < Got[0].size(); ++I)
+      Last.push_back({Got[0][I].first, T.select(X, Got[0][I].second, Got[1][I].second)});
+    return merge(X, Left[0], Left[1]);
+  }
+
+  bool arrive(BasicBlock *B, BasicBlock *Prev, Phis &Now) {
+    Now.clear();
+    for (PHINode &P : B->phis()) {
+      Value *V = P.getIncomingValueForBlock(Prev);
+      N X = isa<UndefValue>(V) ? T.make(Op::Sym, std::max(bits(P.getType()), 1u), {}, {}, V) : value(V);
+      if (!X)
+        return false;
+      Now.push_back({&P, X});
+    }
+    return true;
+  }
+
+  // One of several blocks behind From, each with its condition; the last one is what is left.
+  bool pick(ArrayRef<std::pair<BasicBlock *, N>> Ways, BasicBlock *From, BasicBlock *Join, Phis &Last) {
+    auto Go = [&](Phis &P) { return walk(Ways[0].first, From, Join, P); };
+    auto Other = [&](Phis &P) { return pick(Ways.drop_front(), From, Join, P); };
+    if (Ways.size() == 1)
+      return Go(Last);
+    N X = known(Ways[0].second);
+    if (X->isConst())
+      return X->isConst(1) ? Go(Last) : Other(Last);
+    return fork(X, Go, Other, Last);
+  }
+
+  // From B, where the turn comes from Prev, to the beginning of Join. `Last`: the phis of Join.
+  bool walk(BasicBlock *B, BasicBlock *Prev, BasicBlock *Join, Phis &Last) {
+    Phis Now;
+    if (Prev && !arrive(B, Prev, Now))
+      return false;
+    for (bool Began = Prev;; Began = true) {
+      if (Began && B == Join) {
+        Last = std::move(Now);
         return true;
       }
-      for (auto &[P, X] : Phis)
+      if (Began && B == L.getHeader())
+        return no("a turn that ends on one of two ways");
+      for (auto &[P, X] : Now)
         Env[P] = X;
       for (Instruction &I : *B) {
         if (isa<PHINode>(I) || I.isTerminator())
@@ -1556,6 +1757,7 @@ struct Walker {
       Instruction *E = B->getTerminator();
       BasicBlock *Next = nullptr;
       ++Executed;
+      SmallVector<std::pair<BasicBlock *, N>, 4> Ways; // more than one: data decides
       if (isa<UncondBrInst>(E))
         Next = E->getSuccessor(0);
       else if (auto *C = dyn_cast<CondBrInst>(E)) {
@@ -1574,21 +1776,101 @@ struct Walker {
         } else if (!InYes)
           return no("a turn that always leaves");
         else if (X->Data)
-          return no("data decides between two ways through the loop");
+          Ways = {{Yes, X}, {No, nullptr}};
         else {
           auto D = decide(E, X, true);
           if (!D)
             return false;
           Next = *D ? Yes : No;
         }
+      } else if (auto *C = dyn_cast<SwitchInst>(E)) {
+        N X = value(C->getCondition());
+        if (!X)
+          return false;
+        if (X->isConst())
+          Next = C->findCaseValue(ConstantInt::get(E->getContext(), X->C[0]))->getCaseSuccessor();
+        else if (!X->Data || C->getNumCases() > 16)
+          return no("a switch that data does not decide, or a large one");
+        else {
+          MapVector<BasicBlock *, N> To;
+          for (auto &Case : C->cases()) {
+            N Is = T.eq(X, T.num(Case.getCaseValue()->getValue()));
+            N &Any = To[Case.getCaseSuccessor()];
+            Any = Any ? T.both(Op::Or, Any, Is) : Is;
+          }
+          N Rest = T.bit(true); // none of the cases
+          for (auto &[Block, Is] : To)
+            Rest = T.both(Op::And, Rest, T.notOf(Is));
+          BasicBlock *Default = C->getDefaultDest();
+          bool Leaves = !L.contains(Default), Dead = isa<UnreachableInst>(Default->getFirstNonPHIOrDbg());
+          if (Leaves && !Dead && !require(Rest, false))
+            return false;
+          for (auto &[Block, Is] : To)
+            if (!L.contains(Block)) {
+              if (!require(Is, false))
+                return false;
+            } else if (Block != Default)
+              Ways.push_back({Block, Is});
+          if (!Leaves)
+            Ways.push_back({Default, nullptr});
+          if (Ways.empty())
+            return no("a turn that always leaves");
+          if (Ways.size() == 1)
+            Next = Ways[0].first;
+        }
       } else
         return no(Twine("ends a block: ") + E->getOpcodeName());
+      if (Ways.size() > 1) {
+        BasicBlock *To = join(B);
+        if (!To)
+          return no("data decides between two ways through a loop with a loop inside");
+        if (To != Join && steers(To))
+          return pick(Ways, B, Join, Last);
+        if (!pick(Ways, B, To, Now))
+          return false;
+        B = To;
+        continue;
+      }
       if (!L.contains(Next)) {
         Undecided = true;
         return no("this way leaves the loop");
       }
-      Prev = B, B = Next;
+      if (!arrive(Next, B, Now))
+        return false;
+      B = Next;
     }
+  }
+
+  // One turn along the chosen way, from the present forms of the slots.
+  bool run() {
+    Env.clear(), Cells.clear(), Dead.clear(), Gone.clear(), Writes.clear(), Guards.clear(), Known.clear(), Met.clear(), Looked.clear(), Real.clear(), Early.clear(), Fetched.clear();
+    Path = nullptr, Here.clear(), Sure = &Real, Forks = 0;
+    Why.clear(), Undecided = false, Executed = 0;
+    for (Slot &S : Slots) {
+      if (!S.P)
+        continue;
+      if (!S.First) {
+        unsigned W = bits(S.P->getType());
+        if (!W)
+          return no("a carried value of a type that is not handled");
+        Value *V = S.P->getIncomingValueForBlock(L.getLoopPredecessor());
+        S.First = isa<UndefValue>(V) ? T.make(Op::Sym, W, {}, {}, V) : outer(V);
+        S.Symbol = T.make(Op::Start, W, {}, APInt(32, &S - Slots.begin()));
+      }
+      Env[S.P] = begin(S);
+    }
+    Phis Last;
+    if (!walk(L.getHeader(), nullptr, L.getHeader(), Last))
+      return false;
+    for (auto &[P, X] : Last)
+      find_if(Slots, [&, P = P](Slot &S) { return S.P == P; })->Now = X;
+    for (Slot &S : Slots)
+      if (!S.P) {
+        S.Now = readCell(S.At, S.Bytes);
+        if (!S.Now)
+          return false;
+      }
+    return true;
   }
 
   // The forms of all carried values: each one is tried and then checked by another turn that begins with it.
@@ -1670,7 +1952,7 @@ struct Summary {
   DenseMap<N, std::pair<unsigned, int64_t>> Where;               // load -> stream and offset
   DenseMap<N, std::pair<unsigned, N>> Looks;                     // load -> table and index
   Facts Known;
-  unsigned Executed = 0;
+  unsigned Executed = 0, Forks = 0;
   std::string Why, Text;
   bool Copy = false; // the turn only copies
   struct Pair {
@@ -1684,7 +1966,7 @@ struct Summary {
   DominatorTree &DT;
 
   Summary(Walker &W, AAResults &AA, DominatorTree &DT)
-      : T(W.T), F(W.F), L(W.L), Slots(W.Slots), Known(W.Known), Executed(W.Executed), AA(AA), DT(DT) {
+      : T(W.T), F(W.F), L(W.L), Slots(W.Slots), Known(W.Known), Executed(W.Executed), Forks(W.Forks), AA(AA), DT(DT) {
     if (!build(W) && Why.empty())
       Why = "not handled";
     if (!Why.empty())
@@ -1811,6 +2093,7 @@ struct Summary {
         Once.push_back({Guard::Fact, Same, true});
     }
     // The bytes that are written, in elements that are as large as possible.
+    std::map<std::pair<unsigned, int64_t>, const Write *> From;
     for (const Write &X : W.Writes) {
       auto P = place(W, X.At);
       if (!P)
@@ -1822,6 +2105,7 @@ struct Summary {
       if (O == Outs.end())
         Outs.push_back({S, {}}), O = &Outs.back();
       O->second.push_back({Off, X.Val});
+      From[{S, Off}] = &X;
     }
     for (auto &[S, List] : Outs) {
       llvm::sort(List, [](const Out &A, const Out &B) { return A.Off < B.Off; });
@@ -1834,7 +2118,14 @@ struct Summary {
           SmallVector<N, 8> Parts;
           for (unsigned K = 0; K < Size; ++K)
             Parts.push_back(List[I + K].Val);
-          if (N V = T.concat(Parts); V->K != Op::Concat)
+          // Two ways may have written it, each a number of its own. In single bytes that is hard to see.
+          N Word = From[{S, List[I].Off}]->Word;
+          bool Chosen = Forks && Word->K == Op::Select && Word->W == 8 * Size;
+          for (unsigned K = 0; K < Size && Chosen; ++K) {
+            const Write *X = From[{S, List[I + K].Off}];
+            Chosen = X->Word == Word && X->Byte == K;
+          }
+          if (N V = Chosen ? Word : T.concat(Parts); V->K != Op::Concat)
             Big.push_back({List[I].Off, V});
         }
         if (!Big.empty() && Big.size() * Size == List.size()) {
@@ -2108,7 +2399,7 @@ std::unique_ptr<Summary> understand(Terms &T, Function &F, Loop &L, AAResults &A
     Why = Writes ? "a large loop" : "writes nothing";
     return nullptr;
   }
-  if (!L.getLoopPredecessor() || !L.getLoopLatch()) {
+  if (!L.getLoopPredecessor() || (!L.getLoopLatch() && !L.isInnermost())) {
     Why = L.getLoopLatch() ? "more than one way into the loop" : "more than one way back to the start of the loop";
     return nullptr;
   }
@@ -3505,7 +3796,7 @@ struct SurveyPass : PassInfoMixin<SurveyPass> {
           std::string Name = "pare_enter_" + Turn.substr(0, 24);
           Turns[Turn] = json::Object{{"blocks", std::move(Ks)}, {"text", S->Text}, {"lanes", entrance(K, *S, true, Name + "_lanes")}, {"copy", S->Copy ? entrance(K, *S, false, Name + "_copy") : json::Value(nullptr)}};
         }
-        O["turn"] = Turn, O["steps"] = int64_t(S->Executed), O["about"] = S->describe(Names);
+        O["turn"] = Turn, O["steps"] = int64_t(S->Executed), O["forks"] = int64_t(S->Forks), O["about"] = S->describe(Names);
         Mine.push_back({L->getHeader(), std::move(O)});
       }
       if (Mine.empty())
