@@ -83,7 +83,7 @@ K_BASE=$({ printf '%s\n' "${FLAGS[@]}" "$DEV"; "$CXX_" --version; "$CXX_" -dumpm
 H_SRC=($(cd "$HERE" && echo src/*.h))
 H_COMMON=(evis/evis_common.h evis/evis_digests.h)
 H_CONTRACT=("${H_COMMON[@]}" "${H_SRC[@]}" evis/evis_contract.h)
-H_VEC=("${H_COMMON[@]}" evis/evis_vec.h)
+H_VEC=("${H_COMMON[@]}" evis/evis_vec.h evis/evis_vec_ir.h)
 [ ! -f "$HERE/evis/evis_vec_kernels.inc" ] || H_VEC+=(evis/evis_vec_kernels.inc)
 H_SEQ=("${H_COMMON[@]}" evis/evis_seq.h evis/evis_seq_kernels.inc)
 H_HINTS=("${H_COMMON[@]}" evis/evis_hints.h)
@@ -244,7 +244,7 @@ make_pch
 # The hashes that a plan has to name. evis_digests.h says what goes into each.
 GEN=$OUT/obj/gen/evis_digests.cpp
 VEC_FILES=(evis/evis_vec.h evis/evis_vec.cpp evis/evis_vec_symbolic.cpp evis/evis_vec_pixel.cpp evis/evis_common.h evis/evis_loop_utils.cpp)
-for S in $(cd "$HERE" && printf '%s\n' evis/evis_vec*.cpp evis/evis_vec*.inc | sort); do # what else there is of Engine A. pare_opt_x86_ext/kernels.py does the same
+for S in $(cd "$HERE" && printf '%s\n' evis/evis_vec*.cpp evis/evis_vec*.inc evis/evis_vec_ir.h | sort); do # what else there is of Engine A. pare_opt_x86_ext/kernels.py does the same
   [[ " ${VEC_FILES[*]} " == *" $S "* ]] || VEC_FILES+=("$S")
 done
 VEC_KEY=$(names "${VEC_FILES[@]}" | sed 's|^evis/||' | hash)

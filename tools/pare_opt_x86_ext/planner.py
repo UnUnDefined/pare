@@ -512,8 +512,9 @@ class Check:
         return k, off
 
     def readable(self, memory):
-        """Every byte of a stream that the fast loop looks at is read by the loop itself, by a turn that takes place."""
-        t, stop = self.said.t, self.said.t.d["stop"]
+        """Every byte of a stream that the fast loop looks at is read by the loop itself, by a turn that takes place. The turns up to `lookahead` behind the last
+        one of the fast loop do: `proofs.entrance_queries`."""
+        t, stop, lookahead = self.said.t, self.said.t.d["stop"], self.said.t.d.get("lookahead", 0)
         real, certain, some = set(), set(), {}
         for k, off, n, guard in memory.did:
             if self.decide(guard):
@@ -534,12 +535,10 @@ class Check:
                 continue
             _, k, off = t.place(j)
             for i in range(off, off + n["w"] // 8):
-                ahead = [d for d in (1, 2, 3) if (k, i - d * t.streams[k]["stride"]) in real]  # so many turns later
-                before = [d for d in (1, 2, 3) if (k, i + d * t.streams[k]["stride"]) in real]  # so many turns ago
                 if stop:
                     ok = (k, i) in real and not early and (k != t.d["paged"][0] or i > t.d["paged"][1] or (k, i) in certain)
-                else:  # a block has at least four turns, and all of them take place
-                    ok = (k, i) in real or bool(ahead) and (early or bool(before) and before[0] - 1 + ahead[0] <= 3)
+                else:  # by this turn, or so many turns later. A block has at least four turns, and what only the first one looks at is asked when they are sure to take place
+                    ok = any((k, i - d * t.streams[k]["stride"]) in real for d in range(4 if early else lookahead + 1))
                 if not ok:
                     raise No("the fast loop looks at a byte that the loop may not read")
         if stop and (tuple(t.d["paged"]) not in certain):

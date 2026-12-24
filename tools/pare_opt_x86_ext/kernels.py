@@ -33,7 +33,7 @@ def digest():
 
 def computed_digest():
     """What build_evis.sh makes of the sources as they are now: a line "<name> <hash>" for each, with the word absent for one that is missing."""
-    more = sorted(f.name for f in (*EVIS.glob("evis_vec*.cpp"), *EVIS.glob("evis_vec*.inc")) if f.name not in VEC_SOURCES)
+    more = sorted(f.name for f in (*EVIS.glob("evis_vec*.cpp"), *EVIS.glob("evis_vec*.inc"), *EVIS.glob("evis_vec_ir.h")) if f.name not in VEC_SOURCES)
     line = lambda f: f"{f.name} {hashlib.sha256(f.read_bytes()).hexdigest() if f.exists() else 'absent'}\n"  # noqa: E731
     return sha("".join(line(EVIS / n) for n in (*VEC_SOURCES, *more)))
 
