@@ -7,89 +7,593 @@
   "floor_locked": "at their floor, only watched"
  },
  "workloads": {
-  "adler2": {"split": "train", "tier": "mastered", "domain": "checksums", "graduated_at": "2026-12-24", "note": "won already, kept to see a regression"},
-  "siphasher": {"split": "train", "tier": "floor_locked", "domain": "hashes", "graduated_at": "2026-12-24", "note": "no gain expected from the present engines, kept to see a regression"},
-  "uuid": {"split": "train", "tier": "active_train", "domain": "text encodings", "graduated_at": null, "note": ""},
-  "http": {"split": "train", "tier": "active_train", "domain": "parsers", "graduated_at": null, "note": ""},
-  "semver": {"split": "train", "tier": "active_train", "domain": "parsers", "graduated_at": null, "note": ""},
-  "roxmltree": {"split": "train", "tier": "active_train", "domain": "parsers", "graduated_at": null, "note": ""},
-  "pulldown_cmark": {"split": "train", "tier": "active_train", "domain": "parsers", "graduated_at": null, "note": ""},
-  "qoi_decode": {"split": "train", "tier": "active_train", "domain": "pixels", "graduated_at": null, "note": ""},
-  "qoi_encode": {"split": "train", "tier": "active_train", "domain": "pixels", "graduated_at": null, "note": ""},
-  "yazi_compress": {"split": "train", "tier": "active_train", "domain": "codecs", "graduated_at": null, "note": ""},
-  "yazi_decompress": {"split": "train", "tier": "active_train", "domain": "codecs", "graduated_at": null, "note": ""},
-  "image_gif": {"split": "train", "tier": "active_train", "domain": "pixels", "graduated_at": null, "note": ""},
-  "lz4_compress": {"split": "train", "tier": "active_train", "domain": "codecs", "graduated_at": null, "note": ""},
-  "lz4_decompress": {"split": "train", "tier": "active_train", "domain": "codecs", "graduated_at": null, "note": ""},
-  "csv_core": {"split": "train", "tier": "mastered", "domain": "parsers", "graduated_at": "2026-12-24", "note": "won already, kept to see a regression"},
-  "xml_rs": {"split": "train", "tier": "active_train", "domain": "parsers", "graduated_at": null, "note": ""},
-  "json_rust": {"split": "train", "tier": "active_train", "domain": "parsers", "graduated_at": null, "note": ""},
-  "hex": {"split": "train", "tier": "mastered", "domain": "text encodings", "graduated_at": "2026-12-24", "note": "won already, kept to see a regression"},
-  "base32": {"split": "train", "tier": "active_train", "domain": "text encodings", "graduated_at": null, "note": ""},
-  "sha1": {"split": "train", "tier": "floor_locked", "domain": "hashes", "graduated_at": "2026-12-24", "note": "no gain expected from the present engines, kept to see a regression"},
-  "murmur3": {"split": "train", "tier": "active_train", "domain": "hashes", "graduated_at": null, "note": ""},
-  "num_bigint": {"split": "train", "tier": "active_train", "domain": "big numbers", "graduated_at": null, "note": ""},
-  "postcard": {"split": "train", "tier": "active_train", "domain": "integer encodings", "graduated_at": null, "note": ""},
-  "hound": {"split": "train", "tier": "active_train", "domain": "audio and DSP", "graduated_at": null, "note": ""},
-  "claxon": {"split": "train", "tier": "active_train", "domain": "audio and DSP", "graduated_at": null, "note": ""},
-  "fst_build": {"split": "val", "tier": "holdout_val", "domain": "search", "graduated_at": null, "note": ""},
-  "fst_query": {"split": "val", "tier": "holdout_val", "domain": "search", "graduated_at": null, "note": ""},
-  "toml": {"split": "val", "tier": "holdout_val", "domain": "parsers", "graduated_at": null, "note": ""},
-  "url_parse": {"split": "val", "tier": "holdout_val", "domain": "parsers", "graduated_at": null, "note": ""},
-  "percent_encoding": {"split": "val", "tier": "holdout_val", "domain": "text encodings", "graduated_at": null, "note": ""},
-  "serde_json_parse": {"split": "val", "tier": "holdout_val", "domain": "parsers", "graduated_at": null, "note": ""},
-  "serde_json_write": {"split": "val", "tier": "floor_locked", "domain": "writers", "graduated_at": "2026-12-24", "note": "no gain expected from the present engines, kept to see a regression"},
-  "jpeg_decoder": {"split": "val", "tier": "mastered", "domain": "pixels", "graduated_at": "2026-12-24", "note": "won already, kept to see a regression"},
-  "bzip2_compress": {"split": "val", "tier": "holdout_val", "domain": "codecs", "graduated_at": null, "note": ""},
-  "bzip2_decompress": {"split": "val", "tier": "holdout_val", "domain": "codecs", "graduated_at": null, "note": ""},
-  "ruzstd": {"split": "val", "tier": "holdout_val", "domain": "codecs", "graduated_at": null, "note": ""},
-  "xxh64": {"split": "val", "tier": "holdout_val", "domain": "hashes", "graduated_at": null, "note": ""},
-  "xxh3_keys": {"split": "val", "tier": "mastered", "domain": "hashes", "graduated_at": "2026-12-24", "note": "won already, kept to see a regression"},
-  "ahash": {"split": "val", "tier": "floor_locked", "domain": "hashes", "graduated_at": "2026-12-24", "note": "no gain expected from the present engines, kept to see a regression"},
-  "bio_seq": {"split": "val", "tier": "holdout_val", "domain": "search", "graduated_at": null, "note": ""},
-  "seq_io": {"split": "val", "tier": "floor_locked", "domain": "parsers", "graduated_at": "2026-12-24", "note": "no gain expected from the present engines, kept to see a regression"},
-  "itoa": {"split": "val", "tier": "holdout_val", "domain": "integer encodings", "graduated_at": null, "note": ""},
-  "rkyv": {"split": "val", "tier": "floor_locked", "domain": "protocols", "graduated_at": "2026-12-24", "note": "no gain expected from the present engines, kept to see a regression"},
-  "nalgebra": {"split": "val", "tier": "holdout_val", "domain": "float math", "graduated_at": null, "note": ""},
-  "glam": {"split": "val", "tier": "holdout_val", "domain": "float math", "graduated_at": null, "note": ""},
-  "libflate_decompress": {"split": "val", "tier": "holdout_val", "domain": "codecs", "graduated_at": null, "note": ""},
-  "tinyjson": {"split": "val", "tier": "holdout_val", "domain": "parsers", "graduated_at": null, "note": ""},
-  "urlencoding": {"split": "val", "tier": "holdout_val", "domain": "text encodings", "graduated_at": null, "note": ""},
-  "seahash": {"split": "val", "tier": "mastered", "domain": "hashes", "graduated_at": "2026-12-24", "note": "won already, kept to see a regression"},
-  "unsigned_varint": {"split": "val", "tier": "holdout_val", "domain": "integer encodings", "graduated_at": null, "note": ""},
-  "humantime": {"split": "val", "tier": "holdout_val", "domain": "parsers", "graduated_at": null, "note": ""},
-  "bmp": {"split": "val", "tier": "mastered", "domain": "pixels", "graduated_at": "2026-12-24", "note": "won already, kept to see a regression"},
-  "wildmatch": {"split": "val", "tier": "holdout_val", "domain": "search", "graduated_at": null, "note": ""},
-  "metro_blocks": {"split": "val2", "tier": "floor_locked", "domain": "hashes", "graduated_at": "2026-12-24", "note": "no gain expected from the present engines, kept to see a regression"},
-  "metro_keys": {"split": "val2", "tier": "floor_locked", "domain": "hashes", "graduated_at": "2026-12-24", "note": "no gain expected from the present engines, kept to see a regression"},
-  "crc_sliced": {"split": "val2", "tier": "mastered", "domain": "checksums", "graduated_at": "2026-12-24", "note": "won already, kept to see a regression. Left out of trimmed_val2"},
-  "crc_frames": {"split": "val2", "tier": "mastered", "domain": "checksums", "graduated_at": "2026-12-24", "note": "won already, kept to see a regression. Left out of trimmed_val2"},
-  "sha2": {"split": "val2", "tier": "floor_locked", "domain": "hashes", "graduated_at": "2026-12-24", "note": "no gain expected from the present engines, kept to see a regression"},
-  "fft_spectrum": {"split": "val2", "tier": "holdout_val", "domain": "audio and DSP", "graduated_at": null, "note": ""},
-  "fft_filter": {"split": "val2", "tier": "holdout_val", "domain": "audio and DSP", "graduated_at": null, "note": ""},
-  "cgmath_scene": {"split": "val2", "tier": "holdout_val", "domain": "float math", "graduated_at": null, "note": ""},
-  "bspline": {"split": "val2", "tier": "holdout_val", "domain": "float math", "graduated_at": null, "note": ""},
-  "lzfse_compress": {"split": "val2", "tier": "holdout_val", "domain": "codecs", "graduated_at": null, "note": ""},
-  "lzfse_decompress": {"split": "val2", "tier": "holdout_val", "domain": "codecs", "graduated_at": null, "note": ""},
-  "tsz_encode": {"split": "val2", "tier": "holdout_val", "domain": "integer encodings", "graduated_at": null, "note": ""},
-  "tsz_decode": {"split": "val2", "tier": "holdout_val", "domain": "integer encodings", "graduated_at": null, "note": ""},
-  "vbyte_compress": {"split": "val2", "tier": "holdout_val", "domain": "integer encodings", "graduated_at": null, "note": ""},
-  "vbyte_decompress": {"split": "val2", "tier": "holdout_val", "domain": "integer encodings", "graduated_at": null, "note": ""},
-  "ini": {"split": "val2", "tier": "holdout_val", "domain": "parsers", "graduated_at": null, "note": ""},
-  "dns_build": {"split": "val2", "tier": "holdout_val", "domain": "protocols", "graduated_at": null, "note": ""},
-  "dns_parse": {"split": "val2", "tier": "holdout_val", "domain": "protocols", "graduated_at": null, "note": ""},
-  "resp_encode": {"split": "val2", "tier": "floor_locked", "domain": "protocols", "graduated_at": "2026-12-24", "note": "no gain expected from the present engines, kept to see a regression"},
-  "resp_decode": {"split": "val2", "tier": "floor_locked", "domain": "protocols", "graduated_at": "2026-12-24", "note": "no gain expected from the present engines, kept to see a regression"},
-  "css": {"split": "val2", "tier": "holdout_val", "domain": "parsers", "graduated_at": null, "note": ""},
-  "daachorse_build": {"split": "val2", "tier": "holdout_val", "domain": "search", "graduated_at": null, "note": ""},
-  "daachorse_find": {"split": "val2", "tier": "floor_locked", "domain": "search", "graduated_at": "2026-12-24", "note": "no gain expected from the present engines, kept to see a regression"},
-  "punycode": {"split": "val2", "tier": "holdout_val", "domain": "text encodings", "graduated_at": null, "note": ""},
-  "diff_lines": {"split": "val2", "tier": "holdout_val", "domain": "search", "graduated_at": null, "note": ""},
-  "diff_words": {"split": "val2", "tier": "holdout_val", "domain": "search", "graduated_at": null, "note": ""},
-  "elf": {"split": "val2", "tier": "holdout_val", "domain": "parsers", "graduated_at": null, "note": ""},
-  "pcx_encode": {"split": "val2", "tier": "holdout_val", "domain": "pixels", "graduated_at": null, "note": ""},
-  "pcx_decode": {"split": "val2", "tier": "holdout_val", "domain": "pixels", "graduated_at": null, "note": ""},
-  "bc7": {"split": "val2", "tier": "holdout_val", "domain": "pixels", "graduated_at": null, "note": ""},
-  "etc2": {"split": "val2", "tier": "holdout_val", "domain": "pixels", "graduated_at": null, "note": ""}
+  "adler2": {
+   "split": "train",
+   "tier": "mastered",
+   "domain": "checksums",
+   "graduated_at": "2026-12-24",
+   "note": "won already, kept to see a regression"
+  },
+  "siphasher": {
+   "split": "train",
+   "tier": "floor_locked",
+   "domain": "hashes",
+   "graduated_at": "2026-12-24",
+   "note": "no gain expected from the present engines, kept to see a regression"
+  },
+  "uuid": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "text encodings",
+   "graduated_at": null,
+   "note": ""
+  },
+  "http": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "parsers",
+   "graduated_at": null,
+   "note": ""
+  },
+  "semver": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "parsers",
+   "graduated_at": null,
+   "note": ""
+  },
+  "roxmltree": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "parsers",
+   "graduated_at": null,
+   "note": ""
+  },
+  "pulldown_cmark": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "parsers",
+   "graduated_at": null,
+   "note": ""
+  },
+  "qoi_decode": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "pixels",
+   "graduated_at": null,
+   "note": ""
+  },
+  "qoi_encode": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "pixels",
+   "graduated_at": null,
+   "note": ""
+  },
+  "yazi_compress": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "codecs",
+   "graduated_at": null,
+   "note": ""
+  },
+  "yazi_decompress": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "codecs",
+   "graduated_at": null,
+   "note": ""
+  },
+  "image_gif": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "pixels",
+   "graduated_at": null,
+   "note": ""
+  },
+  "lz4_compress": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "codecs",
+   "graduated_at": null,
+   "note": ""
+  },
+  "lz4_decompress": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "codecs",
+   "graduated_at": null,
+   "note": ""
+  },
+  "csv_core": {
+   "split": "train",
+   "tier": "mastered",
+   "domain": "parsers",
+   "graduated_at": "2026-12-24",
+   "note": "won already, kept to see a regression"
+  },
+  "xml_rs": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "parsers",
+   "graduated_at": null,
+   "note": ""
+  },
+  "json_rust": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "parsers",
+   "graduated_at": null,
+   "note": ""
+  },
+  "hex": {
+   "split": "train",
+   "tier": "mastered",
+   "domain": "text encodings",
+   "graduated_at": "2026-12-24",
+   "note": "won already, kept to see a regression"
+  },
+  "base32": {
+   "split": "train",
+   "tier": "mastered",
+   "domain": "text encodings",
+   "graduated_at": "bab72ab",
+   "note": "Iter 2 verified 8.705x clock / 12.644x insns"
+  },
+  "sha1": {
+   "split": "train",
+   "tier": "floor_locked",
+   "domain": "hashes",
+   "graduated_at": "2026-12-24",
+   "note": "no gain expected from the present engines, kept to see a regression"
+  },
+  "murmur3": {
+   "split": "train",
+   "tier": "floor_locked",
+   "domain": "hashes",
+   "graduated_at": "bab72ab",
+   "note": "serial ARX/mul mix at hardware floor"
+  },
+  "num_bigint": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "big numbers",
+   "graduated_at": null,
+   "note": ""
+  },
+  "postcard": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "integer encodings",
+   "graduated_at": null,
+   "note": ""
+  },
+  "hound": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "audio and DSP",
+   "graduated_at": null,
+   "note": ""
+  },
+  "claxon": {
+   "split": "train",
+   "tier": "active_train",
+   "domain": "audio and DSP",
+   "graduated_at": null,
+   "note": ""
+  },
+  "fst_build": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "search",
+   "graduated_at": null,
+   "note": ""
+  },
+  "fst_query": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "search",
+   "graduated_at": null,
+   "note": ""
+  },
+  "toml": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "parsers",
+   "graduated_at": null,
+   "note": ""
+  },
+  "url_parse": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "parsers",
+   "graduated_at": null,
+   "note": ""
+  },
+  "percent_encoding": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "text encodings",
+   "graduated_at": null,
+   "note": ""
+  },
+  "serde_json_parse": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "parsers",
+   "graduated_at": null,
+   "note": ""
+  },
+  "serde_json_write": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "writers",
+   "graduated_at": null,
+   "note": "8% libc / 92% own loops \u2014 unsolved frontier"
+  },
+  "jpeg_decoder": {
+   "split": "val",
+   "tier": "mastered",
+   "domain": "pixels",
+   "graduated_at": "2026-12-24",
+   "note": "won already, kept to see a regression"
+  },
+  "bzip2_compress": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "codecs",
+   "graduated_at": null,
+   "note": ""
+  },
+  "bzip2_decompress": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "codecs",
+   "graduated_at": null,
+   "note": ""
+  },
+  "ruzstd": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "codecs",
+   "graduated_at": null,
+   "note": ""
+  },
+  "xxh64": {
+   "split": "val",
+   "tier": "mastered",
+   "domain": "hashes",
+   "graduated_at": "bab72ab",
+   "note": "Iter 2 verified 1.364x clock (64-bit Anti-SLP)"
+  },
+  "xxh3_keys": {
+   "split": "val",
+   "tier": "mastered",
+   "domain": "hashes",
+   "graduated_at": "2026-12-24",
+   "note": "won already, kept to see a regression"
+  },
+  "ahash": {
+   "split": "val",
+   "tier": "floor_locked",
+   "domain": "hashes",
+   "graduated_at": "2026-12-24",
+   "note": "no gain expected from the present engines, kept to see a regression"
+  },
+  "bio_seq": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "search",
+   "graduated_at": null,
+   "note": ""
+  },
+  "seq_io": {
+   "split": "val",
+   "tier": "floor_locked",
+   "domain": "parsers",
+   "graduated_at": "2026-12-24",
+   "note": "no gain expected from the present engines, kept to see a regression"
+  },
+  "itoa": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "integer encodings",
+   "graduated_at": null,
+   "note": ""
+  },
+  "rkyv": {
+   "split": "val",
+   "tier": "floor_locked",
+   "domain": "protocols",
+   "graduated_at": "2026-12-24",
+   "note": "no gain expected from the present engines, kept to see a regression"
+  },
+  "nalgebra": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "float math",
+   "graduated_at": null,
+   "note": ""
+  },
+  "glam": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "float math",
+   "graduated_at": null,
+   "note": ""
+  },
+  "libflate_decompress": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "codecs",
+   "graduated_at": null,
+   "note": ""
+  },
+  "tinyjson": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "parsers",
+   "graduated_at": null,
+   "note": ""
+  },
+  "urlencoding": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "text encodings",
+   "graduated_at": null,
+   "note": ""
+  },
+  "seahash": {
+   "split": "val",
+   "tier": "mastered",
+   "domain": "hashes",
+   "graduated_at": "2026-12-24",
+   "note": "won already, kept to see a regression"
+  },
+  "unsigned_varint": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "integer encodings",
+   "graduated_at": null,
+   "note": ""
+  },
+  "humantime": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "parsers",
+   "graduated_at": null,
+   "note": ""
+  },
+  "bmp": {
+   "split": "val",
+   "tier": "mastered",
+   "domain": "pixels",
+   "graduated_at": "2026-12-24",
+   "note": "won already, kept to see a regression"
+  },
+  "wildmatch": {
+   "split": "val",
+   "tier": "holdout_val",
+   "domain": "search",
+   "graduated_at": null,
+   "note": ""
+  },
+  "metro_blocks": {
+   "split": "val2",
+   "tier": "floor_locked",
+   "domain": "hashes",
+   "graduated_at": "2026-12-24",
+   "note": "no gain expected from the present engines, kept to see a regression"
+  },
+  "metro_keys": {
+   "split": "val2",
+   "tier": "floor_locked",
+   "domain": "hashes",
+   "graduated_at": "2026-12-24",
+   "note": "no gain expected from the present engines, kept to see a regression"
+  },
+  "crc_sliced": {
+   "split": "val2",
+   "tier": "mastered",
+   "domain": "checksums",
+   "graduated_at": "2026-12-24",
+   "note": "won already, kept to see a regression. Left out of trimmed_val2"
+  },
+  "crc_frames": {
+   "split": "val2",
+   "tier": "mastered",
+   "domain": "checksums",
+   "graduated_at": "2026-12-24",
+   "note": "won already, kept to see a regression. Left out of trimmed_val2"
+  },
+  "sha2": {
+   "split": "val2",
+   "tier": "floor_locked",
+   "domain": "hashes",
+   "graduated_at": "2026-12-24",
+   "note": "no gain expected from the present engines, kept to see a regression"
+  },
+  "fft_spectrum": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "audio and DSP",
+   "graduated_at": null,
+   "note": ""
+  },
+  "fft_filter": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "audio and DSP",
+   "graduated_at": null,
+   "note": ""
+  },
+  "cgmath_scene": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "float math",
+   "graduated_at": null,
+   "note": ""
+  },
+  "bspline": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "float math",
+   "graduated_at": null,
+   "note": ""
+  },
+  "lzfse_compress": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "codecs",
+   "graduated_at": null,
+   "note": ""
+  },
+  "lzfse_decompress": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "codecs",
+   "graduated_at": null,
+   "note": ""
+  },
+  "tsz_encode": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "integer encodings",
+   "graduated_at": null,
+   "note": ""
+  },
+  "tsz_decode": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "integer encodings",
+   "graduated_at": null,
+   "note": ""
+  },
+  "vbyte_compress": {
+   "split": "val2",
+   "tier": "floor_locked",
+   "domain": "integer encodings",
+   "graduated_at": "bab72ab",
+   "note": "79% alloc/memcpy floor"
+  },
+  "vbyte_decompress": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "integer encodings",
+   "graduated_at": null,
+   "note": ""
+  },
+  "ini": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "parsers",
+   "graduated_at": null,
+   "note": ""
+  },
+  "dns_build": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "protocols",
+   "graduated_at": null,
+   "note": ""
+  },
+  "dns_parse": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "protocols",
+   "graduated_at": null,
+   "note": ""
+  },
+  "resp_encode": {
+   "split": "val2",
+   "tier": "floor_locked",
+   "domain": "protocols",
+   "graduated_at": "2026-12-24",
+   "note": "no gain expected from the present engines, kept to see a regression"
+  },
+  "resp_decode": {
+   "split": "val2",
+   "tier": "floor_locked",
+   "domain": "protocols",
+   "graduated_at": "2026-12-24",
+   "note": "no gain expected from the present engines, kept to see a regression"
+  },
+  "css": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "parsers",
+   "graduated_at": null,
+   "note": ""
+  },
+  "daachorse_build": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "search",
+   "graduated_at": null,
+   "note": ""
+  },
+  "daachorse_find": {
+   "split": "val2",
+   "tier": "floor_locked",
+   "domain": "search",
+   "graduated_at": "2026-12-24",
+   "note": "no gain expected from the present engines, kept to see a regression"
+  },
+  "punycode": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "text encodings",
+   "graduated_at": null,
+   "note": ""
+  },
+  "diff_lines": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "search",
+   "graduated_at": null,
+   "note": ""
+  },
+  "diff_words": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "search",
+   "graduated_at": null,
+   "note": ""
+  },
+  "elf": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "parsers",
+   "graduated_at": null,
+   "note": ""
+  },
+  "pcx_encode": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "pixels",
+   "graduated_at": null,
+   "note": ""
+  },
+  "pcx_decode": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "pixels",
+   "graduated_at": null,
+   "note": ""
+  },
+  "bc7": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "pixels",
+   "graduated_at": null,
+   "note": ""
+  },
+  "etc2": {
+   "split": "val2",
+   "tier": "holdout_val",
+   "domain": "pixels",
+   "graduated_at": null,
+   "note": ""
+  }
  }
 }
