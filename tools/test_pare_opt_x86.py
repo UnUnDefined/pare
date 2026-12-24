@@ -159,7 +159,7 @@ def crc_source():
 
 CRC_TEXT, CRCS = crc_source()  # name -> what a plan says about it
 LIB_RS += CRC_TEXT
-UNDECIDED = [n for n, x in CRCS.items() if (x["width"], x["order"]) == (64, "msb")]  # layer 1 cannot prove the table step of these; the kernel is fine
+UNDECIDED = []  # WD-06 solved MSB-first CRC-64: every CRC in CRCS is now proved and lowered
 FINDS = {"find_eq1": "eq1", "find_eq2": "eq2", "find_eq3": "eq3", "find_range": "range", "find_sign": "sign", "find_low": "low", "find_high": "high", "find_full": "full"}
 FOLDS = {"flag_bad", "count_lines"}
 GOOD = {**{f: "scan" for f in (*FINDS, *FOLDS, "find_newline", "escape", "escape_foreign")}, "hex_decode": "hex_decode", "hex_decode_foreign": "hex_decode", "hex_encode": "hex_encode",

@@ -139,7 +139,7 @@ class Words(unittest.TestCase):
                 names.add(n.module)
             elif isinstance(n, ast.Import):
                 names |= {a.name for a in n.names}
-        self.assertLessEqual(names, {"argparse", "bitwuzla", "collections", "ctypes", "hashlib", "json", "multiprocessing.connection", "os", "pathlib", "re", "sys", "time", "typing", "z3"})
+        self.assertLessEqual(names, {"argparse", "bitwuzla", "collections", "ctypes", "float_independent", "hashlib", "json", "multiprocessing.connection", "os", "pathlib", "re", "sys", "time", "typing", "z3"})
         alone = "import runpy, sys; runpy.run_path(sys.argv[1]); print([m for m in sys.modules if 'pare' in m or m in ('terms', 'solvers', 'verify')])"
         self.assertEqual(subprocess.run([sys.executable, "-B", "-c", alone, str(FILE)], capture_output=True, text=True, check=True).stdout.strip(), "[]")
 

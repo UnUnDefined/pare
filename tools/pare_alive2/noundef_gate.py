@@ -61,8 +61,52 @@ def _entry(c, n):
     return (lists[op][x] if x < len(lists[op]) else {}) if op in lists else None
 
 
-def promised(c, i):
-    """Is node i, which nothing here computes, never undef and never poison? None if the contract has no word on it."""
+_SHIFT_OPS = {"shl", "lshr", "ashr"}
+_BAD_OPS = {"undef", "opaque", "sdiv", "udiv", "srem", "urem", "insertelement", "extractelement", "freeze"}
+
+
+def _safe_phis(c):
+    """Greatest fixed point of loop phis guaranteed never undef and never poison by induction over flag-free pure ops and noundef leaves."""
+    phis = c["body"].get("phis") or ()
+    if not phis:
+        return set()
+    nodes = c["body"]["nodes"]
+    safe = set(range(len(phis)))
+
+    def ok_node(idx, seen):
+        if idx in seen:
+            return False
+        seen.add(idx)
+        n = nodes[idx]
+        op = n["op"]
+        if op in ("const", "iter"):
+            return True
+        if op == "phi":
+            return n["x"] in safe
+        if "a" not in n:
+            return _promised_leaf(c, idx) is True
+        if n.get("f") or op in _BAD_OPS or op.startswith("f"):
+            return False
+        if op in _SHIFT_OPS:
+            amt = nodes[n["a"][1]]
+            if amt["op"] != "const" or not (0 <= int(amt["v"]) < n["w"]):
+                return False
+        return all(ok_node(k, seen) for k in n["a"])
+
+    changed = True
+    while changed:
+        changed = False
+        for i in list(safe):
+            ph = phis[i]
+            if ph.get("noundef"):
+                continue
+            if not (ok_node(ph["init"], set()) and ok_node(ph["next"], set())):
+                safe.remove(i)
+                changed = True
+    return safe
+
+
+def _promised_leaf(c, i):
     n = c["body"]["nodes"][i]
     if n["op"] == "undef":
         return False
@@ -72,8 +116,17 @@ def promised(c, i):
     if e is None:
         return None if n["op"] in ("opaque", "loopout") else True
     if n["op"] == "livein" and not e.get("noundef") and e.get("def") is not None:
-        return all(promised(c, k) is not False for k in cone(c, [e["def"]]) if "a" not in c["body"]["nodes"][k])
+        return all(_promised_leaf(c, k) is not False for k in cone(c, [e["def"]]) if "a" not in c["body"]["nodes"][k])
     return bool(e.get("noundef"))
+
+
+def promised(c, i):
+    """Is node i, which nothing here computes, never undef and never poison? None if the contract has no word on it."""
+    n = c["body"]["nodes"][i]
+    if n["op"] == "phi" and not (_entry(c, n) or {}).get("noundef"):
+        if n["x"] in _safe_phis(c):
+            return True
+    return _promised_leaf(c, i)
 
 
 def cone(c, roots, through_freeze=True):

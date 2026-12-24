@@ -726,6 +726,12 @@ class Claims:
                 return Laws(self, claim, what or {}, requires).check()
             elif kind == "SameAs":
                 self.same_as(claim["contract"])
+            elif kind in ("FloatLaw", "FloatNest", "FloatIdentity", "FloatDeadGuard", "FloatEqual"):
+                here = str(Path(__file__).resolve().parent)
+                if here not in sys.path:
+                    sys.path.insert(0, here)
+                import float_independent
+                return float_independent.Floats(self.c).check(kind, claim, what, requires)
             else:
                 raise Unsupported(f"no translation of {kind}")
         except Refuted as e:

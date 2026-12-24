@@ -2087,7 +2087,7 @@ struct ParsersPass : PassInfoMixin<ParsersPass> {
       return false;
     }
     if (Same[0]->E->Kind == "bits") {
-      Site S{F, *L, *Same[0]->E, Same[0]->Loads, {}};
+      Site S{F, *L, *Same[0]->E, Same[0]->Loads, DT, LI, {}};
       bool Done = bits(S);
       for (size_t I = 0; I < Same.size(); ++I)
         Why[I] = I ? "another entry was there first" : Done ? "" : S.Why;
@@ -2096,7 +2096,7 @@ struct ParsersPass : PassInfoMixin<ParsersPass> {
     std::vector<std::unique_ptr<Variant>> Good;
     LoadInst *Byte = Same[0]->Loads.size() == 1 ? Same[0]->Loads[0] : nullptr;
     for (size_t I = 0; I < Same.size(); ++I) {
-      Site S{F, *L, *Same[I]->E, Same[I]->Loads, {}};
+      Site S{F, *L, *Same[I]->E, Same[I]->Loads, DT, LI, {}};
       auto V = std::make_unique<Variant>(*Same[I]->E);
       if (S.E.Kind != "run")
         S.no("no such kind of rewrite");

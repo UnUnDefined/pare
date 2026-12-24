@@ -40,6 +40,7 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import cases, claims, laws, proof_cache, recognize, region as regions, schema, verify  # noqa: E402
 from pare_contract.solvers import CLOCK, COUNTED, Hung  # noqa: E402
 
@@ -116,18 +117,22 @@ def gate(region, candidate):
         question = ("gate", region.deep(), json.dumps(words, sort_keys=True), verify.TIMEOUT_MS, verify.STRICT_SMT)
     except (schema.SchemaError, KeyError, TypeError, IndexError, ValueError, AttributeError):
         return _judge(region, candidate)  # which says what is wrong with it
+    ruling = noundef_gate.judge(region.contract, candidate.claim)
+    if not ruling.ok:
+        return ProofResult(False, "undef and poison: " + "; ".join(ruling.refused[:3]), region.id, region.digest, candidate)
+    attach = lambda p: dataclasses.replace(p, requires=(*p.requires, *(n.text for n in ruling.requires))) if p.proved and ruling.requires else p  # noqa: E731
     write = lambda p: [p.proved, p.reason, p.requires, p.queries, p.rewritten, p.summary]  # noqa: E731
     read = lambda x: ProofResult(x[0], x[1], region.id, region.digest, candidate, tuple(x[2]), *x[3:])  # noqa: E731
     if not _here:
-        return proof_cache.answer(lambda: _judge(region, candidate), *question, write=write, read=read)
+        return attach(proof_cache.answer(lambda: _judge(region, candidate), *question, write=write, read=read))
     if region.digest in _here:
         p, cache = _judge(region, candidate), proof_cache.current()
         if cache is not None:
             cache.put({"is": write(p)}, *question)
-        return p
+        return attach(p)
     try:
         with verify.aside(BUDGET), here(None):
-            return proof_cache.answer(lambda: _judge(region, candidate), *question, write=write, read=read)
+            return attach(proof_cache.answer(lambda: _judge(region, candidate), *question, write=write, read=read))
     except Hung:
         raise
     except TimeoutError:

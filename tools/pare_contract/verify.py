@@ -24,6 +24,7 @@ from dataclasses import dataclass, field, replace
 
 import z3
 
+from pare_alive2 import noundef_gate
 from . import fingerprint
 from .schema import BULK, CALLS, COPIES, IEEE, full, global_name, guarded, results, straight, streams
 from . import terms
@@ -1044,6 +1045,8 @@ class Region:
                 stack.pop()
                 continue
             if n["op"] in IEEE or n["op"] == "undef":  # nnan and ninf are promises as well
+                gone[j] = b.const(1, 1)
+            elif "a" not in n and noundef_gate.promised(self.c, j) is False:  # an argument, a load, a result or a phi that nobody says is initialized
                 gone[j] = b.const(1, 1)
             elif n["op"] == "livein":
                 d = self.c["live_ins"][n["x"]]["def"] if n["x"] not in self.live else None

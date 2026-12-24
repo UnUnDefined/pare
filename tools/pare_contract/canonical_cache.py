@@ -1264,7 +1264,7 @@ NOTED = ("SameAs", "Cover", "DeadGuard", "FloatIdentity", "FloatDeadGuard", "Flo
 
 class _Told:
     """Stands in for a plug-in: it does not look for anything, it says what was proved about the same region elsewhere. The gate judges it like any other."""
-    floats, one, last = True, False, False
+    floats, one, last, purse = True, False, False, None
 
     def __init__(self, name, candidates):
         self.name, self.candidates = name, candidates
@@ -1301,15 +1301,17 @@ def discover(contract, children, store, search=None, new=True):
     code, found = _code("region"), store.get("region", family.key, _code("region"), census.BUDGET, family.text, seeds=True)
     if found is not None and same_region(contract, family.root) is None:
         try:
-            told, everything, before = _told(family, found[1]["proofs"]), hacks.everything, (found[1]["sound"], len(found[1]["proofs"]), found[1]["over"])
+            told, everything, about_all, about_parts, before = _told(family, found[1]["proofs"]), hacks.everything, hacks.about_all, hacks.about_parts, (found[1]["sound"], len(found[1]["proofs"]), found[1]["over"])
         except BROKEN:
             told = None
         if told is not None:
             hacks.everything = lambda: told
+            hacks.about_all = lambda: told
+            hacks.about_parts = lambda: ()
             try:
                 row = search(contract, children)
             finally:
-                hacks.everything = everything
+                hacks.everything, hacks.about_all, hacks.about_parts = everything, about_all, about_parts
             if (row["sound"], len(row["proofs"])) == before[:2] and not row["errors"]:
                 return {**row, "over": before[2]}, "hit"  # what a longer search could still find is as open as it was
     row = search(contract, children)

@@ -161,6 +161,7 @@ class Keys(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(dir=WORK)) / "pare_contract"
         shutil.copytree(PACKAGE, self.dir, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(PACKAGE.parent / "pare_alive2", self.dir.parent / "pare_alive2", ignore=shutil.ignore_patterns("__pycache__"))
         self.addCleanup(proof_cache.reach.cache_clear)
 
     def test_every_byte_of_what_takes_part_and_no_other(self):
@@ -598,7 +599,7 @@ class Near(unittest.TestCase):
                     i = used.live_ins[0] if where == "live_ins" and used.live_ins else next((n["x"] for j, n in enumerate(c["body"]["nodes"]) if n["op"] == "arg" and j in used.here), None) if where == "args" else 0
                     if i is None or where == "live_ins" and not used.live_ins or where == "globals" and not used.contract["globals"]:
                         continue
-                    self.assertNotEqual(cc.canonical(replaced(c, (where, i), {**c[where][i], "noundef": True}), near).key, want, (name, where))
+                    self.assertNotEqual(cc.canonical(replaced(c, (where, i), {**c[where][i], "noundef": not c[where][i].get("noundef", False)}), near).key, want, (name, where))
                     with self.assertRaises(cc.NotCanonical, msg=(name, where)):
                         cc.canonical(replaced(c, (where, i), {**c[where][i], "another_node": 3}), near)
             for path in ((), ("body",), ("metadata",)):
