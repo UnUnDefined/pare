@@ -1,0 +1,182 @@
+"""What an engine hands to the arbiter, and what the arbiter says about it.
+
+A candidate is proved before it is made: without a proof there is no object. All of these are immutable. The names of engines, kinds and
+hooks are those of the architecture blueprint, section 3.1. `plan_kind` and its neighbours are the names in evis.plan.v1.
+"""
+import math
+from dataclasses import dataclass, field
+
+from evis_opt import plan_schema
+
+# (engine, kind) -> (section of the plan, engine there, kind there)
+_LOW, _HINT = "stage2_lowering", "stage1_hints"
+PLACES = {
+    ("evis_vec", "lanes"): (_LOW, "vec", "vec_lanes"),
+    ("evis_vec", "copy"): (_LOW, "vec", "vec_copy"),
+    ("evis_vec", "pixel"): (_LOW, "vec", "vec_pixel"),  # or pixel_kernels, if nobody knows in which loop
+    ("evis_vec", "vec_prefix"): (_LOW, "seq", "seq_vec_prefix"),
+    ("evis_vec", "apart_guard"): ("stage0_clang_guards", "vec", "apart_guard"),
+    **{("evis_seq", k): (_LOW, "seq", f"seq_{k}") for k in ("scan", "limbs", "hex_decode", "hex_encode", "adler4", "crc32c", "crc32c_step", "crc_fold", "vec_prefix")},
+    ("evis_seq", "state_skip"): (_LOW, "seq", "seq_parser_run"),
+    ("evis_seq", "prefix_xor"): (_LOW, "seq", "seq_parser_bits"),
+    **{("evis_hints", k): (_HINT, "hints", k) for k in ("edge", "bit", "table", "version")},
+    ("evis_hints", "anti_slp"): ("stage3_anti_slp", "hints", "anti_slp"),
+}
+HOOKS = {"OptimizerEarly": "optimizer_early", "VectorizerStart": "vectorizer_start"}
+
+
+@dataclass(frozen=True)
+class CostVector:
+    scalar_uops_per_turn: float      # what a turn of the loop costs as it is
+    kernel_uops_per_turn: float      # what it costs in the kernel, once that runs
+    entry_overhead_uops: float       # guards, alias checks, setup, vzeroupper: paid once each time the kernel is entered
+    peel_turns: int                  # turns made as before, in front of all that
+    min_turns: int                   # the kernel is not entered with fewer turns left than this
+    code_size_bytes: int             # new bytes in the function (or in the helper, if outlined)
+    outlined: bool                   # the kernel is a function of its own, not inlined, 64-byte aligned
+    beats_llvm_vec_measured: bool = False  # timed: at least 1.15x faster than LLVM's own code from min_turns on
+    short_exit_uops: float | None = None   # what a run pays that ends within the peeled turns. None: entry_overhead_uops
+
+    def __post_init__(self):
+        for k in ("scalar_uops_per_turn", "kernel_uops_per_turn", "entry_overhead_uops", "peel_turns", "min_turns", "code_size_bytes", "short_exit_uops"):
+            x = getattr(self, k)
+            if x is None and k == "short_exit_uops":
+                continue
+            if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) or x < 0:
+                raise ValueError(f"{k} = {x!r}")
+
+    @property
+    def steady(self):
+        """S_steady: how many times cheaper a turn is in the kernel"""
+        return self.scalar_uops_per_turn / max(0.1, self.kernel_uops_per_turn)
+
+    @property
+    def breakeven(self):
+        """N*: the number of turns that earn back the entry"""
+        return math.ceil(self.entry_overhead_uops / max(0.1, self.scalar_uops_per_turn - self.kernel_uops_per_turn))
+
+    @property
+    def short_exit(self):
+        """What a run pays that ends after a few turns. Peeling only helps if it covers the runs in question."""
+        return self.short_exit_uops if self.short_exit_uops is not None and self.peel_turns >= 8 else self.entry_overhead_uops
+
+
+@dataclass(frozen=True)
+class LoopFacts:
+    """What the gates have to know about the loop. No defaults for the first four: whoever does not know has to say what is assumed."""
+    data_dependent_exit: bool        # data ends the loop early in normal use (an error exit does not count)
+    depth: int                       # 1: no loop around it
+    function_loops: int              # loops in the function
+    llvm_vectorized: bool            # LLVM makes vector code of it by itself
+    parents: tuple = ()              # headers of the loops around it, outermost first
+    tables: int = 0                  # lookup tables that the loop reads
+    max_turns: int | None = None     # more turns than this are impossible
+    idle_bytes: int | None = None    # state_skip, prefix_xor: size of the set that is skipped
+    states_replaced: int | None = None  # prefix_xor: states with branches that it takes the place of
+
+
+@dataclass(frozen=True)
+class OptCandidate:
+    engine: str                      # evis_vec | evis_seq | evis_hints
+    kind: str                        # see PLACES
+    module: str
+    function: str
+    hook: str                        # OptimizerEarly | VectorizerStart
+    ir_fingerprint: str
+    header_block: int                # -1: not about one loop
+    region_id: str
+    contract_digest: str
+    params: dict                     # goes into the plan as it is
+    cost: CostVector | None          # hints and guards have none
+    proof_id: str
+    evidence: dict = field(default_factory=dict)
+    loop: LoopFacts | None = None
+
+    def __post_init__(self):
+        if (self.engine, self.kind) not in PLACES:
+            raise ValueError(f"evis.plan.v1 has no place for {self.engine}:{self.kind}")
+        if self.hook not in HOOKS:
+            raise ValueError(f"no such hook: {self.hook}")
+        if not isinstance(self.proof_id, str) or not self.proof_id.strip():
+            raise ValueError(f"{self.label}: not proved")
+        if self.replaces and (self.cost is None or self.loop is None):
+            raise ValueError(f"{self.label}: a kernel needs a cost and the facts of its loop")
+        plan_schema.canonical_json(self.params, skip_top_key=None)  # raises if the plugin would read something else
+
+    @property
+    def label(self):
+        return f"{self.engine}:{self.kind} {self.function}#{self.header_block}"
+
+    @property
+    def section(self):
+        return "pixel_kernels" if self.kind == "pixel" and self.header_block < 0 else PLACES[self.engine, self.kind][0]
+
+    @property
+    def plan_engine(self):
+        return PLACES[self.engine, self.kind][1]
+
+    @property
+    def plan_kind(self):
+        return PLACES[self.engine, self.kind][2]
+
+    @property
+    def plan_hook(self):
+        return HOOKS[self.hook]
+
+    @property
+    def replaces(self):
+        """Is this a kernel in place of a loop?"""
+        return self.section in ("stage2_lowering", "pixel_kernels")
+
+    @property
+    def slot(self):
+        """At most one winner for each of these. The same key as in `PlanLoader`, which has no module: a plan is for one crate."""
+        return self.function, self.plan_hook, self.header_block
+
+
+ACCEPTED, REJECTED, LOST, OUTER, INSIDE, REQUIRES, DUPLICATE = "accepted", "margin_rejected", "superseded", "superseded_by_outer", "inside_replaced_loop", "requires_dropped_hint", "duplicate"
+
+
+@dataclass(frozen=True)
+class Gate:
+    name: str
+    passed: bool
+    says: str                        # with the numbers
+
+
+@dataclass(frozen=True)
+class ArbiterDecision:
+    candidate: OptCandidate
+    verdict: str                     # one of the words above
+    reason: str
+    gates: tuple = ()
+    score: float | None = None
+    min_turns: int | None = None     # that the arbiter asks for
+    winner: str | None = None        # label of the candidate that this one lost to
+    entry_id: str | None = None      # its id in the plan
+
+    def as_dict(self):
+        c = self.candidate
+        out = {"engine": c.engine, "kind": c.kind, "plan_kind": c.plan_kind, "module": c.module, "function": c.function, "hook": c.plan_hook, "header": c.header_block, "region": c.region_id,
+               "contract": c.contract_digest, "proof": c.proof_id, "verdict": self.verdict, "reason": self.reason, "entry": self.entry_id, "winner": self.winner}
+        if c.cost:
+            out["cost"] = {**{k: getattr(c.cost, k) for k in c.cost.__dataclass_fields__}, "steady_speedup": round(c.cost.steady, 3), "breakeven_turns": c.cost.breakeven}
+            out.update(score=None if self.score is None else round(self.score, 4), min_turns=self.min_turns, gates=[{"gate": g.name, "passed": g.passed, "says": g.says} for g in self.gates])
+        if c.loop:
+            out["loop"] = {k: list(v) if isinstance(v, tuple) else v for k, v in ((k, getattr(c.loop, k)) for k in c.loop.__dataclass_fields__)}
+        return out
+
+
+@dataclass(frozen=True)
+class ArbiterResult:
+    decisions: tuple                 # one for every candidate that came in, in that order
+
+    @property
+    def accepted(self):
+        return [d for d in self.decisions if d.verdict == ACCEPTED]
+
+    def count(self):
+        out = {}
+        for d in self.decisions:
+            out[d.verdict] = out.get(d.verdict, 0) + 1
+        return out

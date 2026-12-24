@@ -1,0 +1,307 @@
+"""Which of the proved candidates go into the plan. Blueprint, sections 3.2 and 3.3.
+
+Every candidate is right, and that is no question here. The question is whether it pays, and what happens when two of them want one loop:
+
+  1. gates       five of them. A kernel that fails one is out, however good it is otherwise
+  2. slots       one winner for each (function, hook, header). Up to four `seq_parser_run` that read the same byte count as one
+  3. nesting     when a loop is replaced, nothing inside it is touched
+  4. hints       live next to kernels, except in a loop that is replaced. A second version of a loop competes with the kernels for it
+
+`arbitrate` decides, `make_plan` writes the winners down, `write` makes evis_plan.json and evis_plan.proofs.json. Nothing here depends on the
+order in which candidates come in.
+"""
+import json
+
+from evis_opt import plan_schema
+from evis_opt.types import ACCEPTED, DUPLICATE, INSIDE, LOST, OUTER, REJECTED, REQUIRES, ArbiterDecision, ArbiterResult, Gate
+
+STEADY_MIN, STEADY_NESTED = 1.5, 2.0       # how much cheaper a turn has to get, and in a loop within a loop
+FEWEST_TURNS = 16                          # no kernel is entered with fewer turns left
+HEAVY_ENTRY, HEAVY_TURNS = 24, 32          # an entry that costs more than the first needs at least the second
+PEEL = 8                                   # turns as before in front of a kernel whose loop may end early
+SHORT_EXIT, SHORT_EXIT_NESTED = 12, 10     # what a run may pay that ends within these turns
+CODE_MAX, CODE_BIG = 160, 128              # bytes: only outlined above the first, a small malus above the second
+IDLE_MIN, PAUSE_MIN, STATES_MIN = 64, 64, 2  # parsers: bytes skipped, turns without another try, branchy states replaced
+SCORE_CAP, VERSION_BAR = 16.0, 2.0         # a kernel that scores less than the second leaves the loop to `hints:version`
+
+BEATS_LLVM = {"vec_pixel", "seq_hex_decode", "seq_hex_encode", "seq_crc_fold", "seq_crc32c", "seq_crc32c_step", "seq_adler4"}  # even where LLVM vectorizes
+# The first is preferred to the second whatever the scores say: it knows more about the loop.
+SPECIAL = {"seq_hex_decode": {"vec_lanes"}, "seq_hex_encode": {"vec_lanes"}, "vec_pixel": {"vec_lanes"}}
+_RANK = {k: i for i, k in enumerate(plan_schema.TIE_BREAK)}
+
+
+def needed_turns(cost):
+    """The number of turns from which the kernel may run: twice what earns back its entry, and never fewer than 16"""
+    return max(cost.min_turns, 2 * cost.breakeven, FEWEST_TURNS)
+
+
+def score(cost):
+    malus = 0.05 if cost.code_size_bytes > CODE_BIG and not cost.outlined else 0.0
+    return min(cost.steady, SCORE_CAP) / (1 + cost.entry_overhead_uops / 32.0) * (1 - malus)
+
+
+def gates(c):
+    """The five gates, each with its numbers. All are asked, so that the record says everything that is wrong."""
+    cost, loop, kind, out = c.cost, c.loop, c.plan_kind, []
+    nested = loop.depth >= 2
+
+    least = STEADY_NESTED if nested else STEADY_MIN
+    ok = cost.steady >= least or cost.beats_llvm_vec_measured
+    out.append(Gate("steady_state", ok, f"{cost.steady:.2f}x per turn, {least}x needed" + (", measured to beat LLVM" if cost.beats_llvm_vec_measured else "")))
+
+    turns, why = needed_turns(cost), []
+    if loop.max_turns is not None and loop.max_turns < turns:
+        why.append(f"the loop never makes more than {loop.max_turns} turns")
+    if cost.entry_overhead_uops > HEAVY_ENTRY and turns < HEAVY_TURNS:
+        why.append(f"an entry of {cost.entry_overhead_uops:g} uops is too much for {turns} turns")
+    if cost.entry_overhead_uops > HEAVY_ENTRY and nested and cost.peel_turns < PEEL:
+        why.append(f"an entry of {cost.entry_overhead_uops:g} uops for every turn of the outer loop, and nothing peeled")
+    out.append(Gate("breakeven", not why, "; ".join(why) or f"{turns} turns needed, {cost.breakeven} earn back the entry of {cost.entry_overhead_uops:g} uops"))
+
+    why = []
+    if loop.data_dependent_exit:
+        if cost.peel_turns < PEEL:
+            why.append(f"data may end the loop at once, and only {cost.peel_turns} turns are peeled")
+        if cost.short_exit > SHORT_EXIT:
+            why.append(f"a short run pays {cost.short_exit:g} uops")
+    if nested and cost.short_exit > SHORT_EXIT_NESTED:
+        why.append(f"in a loop within a loop a short run pays {cost.short_exit:g} uops")
+    if kind in ("seq_parser_run", "seq_parser_bits"):
+        if loop.idle_bytes is None or loop.idle_bytes < IDLE_MIN:
+            why.append(f"{loop.idle_bytes if loop.idle_bytes is not None else 'an unknown number of'} bytes are skipped, {IDLE_MIN} needed")
+        pause = c.params.get("pause")
+        if type(pause) is not int or pause < PAUSE_MIN:
+            why.append("no pause after a try that fails")
+    if kind == "seq_parser_bits" and (loop.states_replaced or 0) < STATES_MIN:
+        why.append(f"{loop.states_replaced or 0} states with branches are replaced, {STATES_MIN} needed")
+    out.append(Gate("short_runs", not why, "; ".join(why) or "short runs are as fast as before"))
+
+    big = cost.code_size_bytes > CODE_MAX and not cost.outlined and loop.function_loops > 1
+    out.append(Gate("code_size", not big, f"{cost.code_size_bytes} bytes {'outlined' if cost.outlined else 'inline'} in a function with {loop.function_loops} loops"))
+
+    taken = loop.llvm_vectorized and kind not in BEATS_LLVM and not (kind == "vec_lanes" and loop.tables)
+    out.append(Gate("llvm_vectorized", not taken, "LLVM makes vector code of this loop by itself" if taken else "LLVM leaves it scalar" if not loop.llvm_vectorized else "vector code of LLVM is known to be slower here"))
+    return tuple(out)
+
+
+def _text(params):
+    return plan_schema.canonical_json(params, skip_top_key=None)
+
+
+class _Round:
+    def __init__(self, candidates):
+        self.all = list(candidates)
+        self.said = {}  # index -> decision
+        self.gates = {i: gates(c) for i, c in enumerate(self.all) if c.replaces}
+        self.score = {i: score(self.all[i].cost) for i in self.gates}
+
+    def say(self, i, verdict, reason, winner=None):
+        c = self.all[i]
+        turns = needed_turns(c.cost) if i in self.gates else None
+        self.said[i] = ArbiterDecision(c, verdict, reason, self.gates.get(i, ()), self.score.get(i), turns, None if winner is None else self.all[winner].label)
+
+    def order(self, i):
+        """From the best to the worst, and the same whatever order they came in"""
+        c = self.all[i]
+        return -round(self.score.get(i, 0.0), 9), _RANK.get(c.plan_kind, len(_RANK)), c.plan_kind, _text(c.params), c.ir_fingerprint, c.proof_id, c.module, i
+
+    def open(self, want=lambda c: True):
+        return [i for i, c in enumerate(self.all) if i not in self.said and want(c)]
+
+    def duplicates(self):
+        """The same function in two codegen units is one entry. For hints the unit counts: the plan names it."""
+        first = {}
+        for i in sorted(self.open(), key=self.order):
+            c = self.all[i]
+            key = c.section, c.plan_kind, c.slot, c.ir_fingerprint, _text(c.params), None if c.replaces else c.module
+            if key in first:
+                self.say(i, DUPLICATE, "the same entry as another one", first[key])
+            else:
+                first[key] = i
+
+    def margins(self):
+        for i in self.open(lambda c: c.replaces):
+            if bad := [g for g in self.gates[i] if not g.passed]:
+                self.say(i, REJECTED, "; ".join(f"{g.name}: {g.says}" for g in bad))
+
+    def units(self, slot):
+        """What competes for one loop: single kernels, and runs of a parser that read the same byte. The best of a unit comes first."""
+        out = {}
+        for i in sorted(slot, key=self.order):
+            c = self.all[i]
+            key = ("run", c.ir_fingerprint, json.dumps(c.params.get("loads"))) if c.plan_kind == "seq_parser_run" else ("one", i)
+            out.setdefault(key, []).append(i)
+        return list(out.values())
+
+    def variants(self, unit):
+        """At most four runs, and one for each way through the loop."""
+        kept, ways = [], {}
+        for i in unit:
+            way = json.dumps(self.all[i].params.get("ways"))
+            if way in ways:
+                self.say(i, LOST, "another run for the same way through the loop skips it better", ways[way])
+            elif len(kept) == plan_schema.PARSER_VARIANTS:
+                self.say(i, LOST, f"more than {plan_schema.PARSER_VARIANTS} runs for one byte", kept[0])
+            else:
+                kept.append(i)
+                ways[way] = i
+        return kept
+
+    def loop(self, slot):
+        """The kernels that win one loop, or []"""
+        units = self.units(slot)
+        kinds = lambda us: {self.all[u[0]].plan_kind for u in us}  # noqa: E731
+        if "seq_crc_fold" in kinds(units):
+            best = [u for u in units if self.all[u[0]].plan_kind == "seq_crc_fold"]
+        else:
+            beaten = set().union(*(SPECIAL.get(k, ()) for k in kinds(units)))
+            best = [u for u in units if self.all[u[0]].plan_kind not in beaten]
+        won = min(best, key=lambda u: self.order(u[0]))
+        top = won[0]
+        for u in units:
+            if u is not won:
+                for i in u:
+                    higher = self.score[i] > self.score[top] + 1e-9
+                    why = f"{self.all[top].plan_kind} is made for this loop" if higher else f"score {self.score[i]:.2f} against {self.score[top]:.2f}"
+                    self.say(i, LOST, why, top)
+        return self.variants(won)
+
+    def loops(self):
+        """Loops from the outside in."""
+        replaced = {}  # (function, hook, header) -> the winner
+        slots = {}
+        for i in self.open(lambda c: c.section == "stage2_lowering"):
+            slots.setdefault(self.all[i].slot, []).append(i)
+        versions = {}
+        for i in self.open(lambda c: c.plan_kind == "version"):
+            versions.setdefault(self.all[i].slot, []).append(i)
+        for slot in sorted(slots, key=lambda s: (min(len(self.all[i].loop.parents) for i in slots[s]), s)):
+            mine = slots[slot]
+            around = next((replaced[slot[:2] + (p,)] for i in mine for p in self.all[i].loop.parents if slot[:2] + (p,) in replaced), None)
+            if around is not None:
+                for i in mine:
+                    self.say(i, OUTER, "the loop around it is replaced", around)
+                continue
+            won = self.loop(mine)
+            rivals = versions.get(slot, [])
+            if rivals and self.score[won[0]] < VERSION_BAR:
+                for i in won:
+                    self.say(i, LOST, f"score {self.score[i]:.2f}: below {VERSION_BAR} a second version of the loop is preferred", min(rivals, key=self.order))
+                continue
+            for i in won:
+                self.say(i, ACCEPTED, "the best for this loop")
+            replaced[slot] = won[0]
+        return replaced
+
+    def tables(self):
+        """Formulas for loops that nobody can name. One kernel for each."""
+        first = {}
+        for i in sorted(self.open(lambda c: c.section == "pixel_kernels"), key=self.order):
+            formula = self.all[i].params.get("formula")
+            if formula in first:
+                self.say(i, LOST, "another kernel for the same formula", first[formula])
+            else:
+                first[formula] = i
+                self.say(i, ACCEPTED, "the plugin finds the loop by its formula")
+
+    def hints(self, replaced):
+        """What changes the code around the kernels: hints, guards of C loops, and the stop for SLP"""
+        for i in self.open(lambda c: c.section != "stage0_clang_guards"):
+            c = self.all[i]
+            loops = (*(c.loop.parents if c.loop else ()), c.header_block)
+            hit = next((replaced[c.slot[:2] + (h,)] for h in loops if c.slot[:2] + (h,) in replaced), None)
+            if hit is not None:
+                self.say(i, INSIDE, "the loop is replaced", hit)
+        # A second version of a loop needs its test ("guard"), which it brings along. Other hints name each other.
+        while True:
+            left = {(self.all[i].module, self.all[i].function, self.all[i].params.get("id")) for i in self.open(lambda c: c.section == "stage1_hints")}
+            lost = [(i, r) for i in self.open(lambda c: c.section == "stage1_hints") for r in self.all[i].params.get("requires", ())
+                    if r != "guard" and (self.all[i].module, self.all[i].function, r) not in left]
+            if not lost:
+                break
+            for i, r in lost:
+                self.say(i, REQUIRES, f"it relies on {r}, which is not in the plan")
+        for i in self.open():
+            self.say(i, ACCEPTED, "nothing else changes this loop")
+
+
+def arbitrate(candidates):
+    """An `ArbiterResult` with one decision for every candidate"""
+    r = _Round(candidates)
+    r.duplicates()
+    r.margins()
+    replaced = r.loops()
+    r.tables()
+    r.hints(replaced)
+    return ArbiterResult(tuple(r.said[i] for i in range(len(r.all))))
+
+
+# -- the plan -----------------------------------------------------------------------------------------------------------------
+
+def _proof(c):
+    return c.proof_id if c.section == "stage3_anti_slp" or ":" in c.proof_id else f"bitwuzla+z3:{c.proof_id}"
+
+
+def _params(d):
+    """The parameters of a kernel, with the number of turns that the arbiter asks for. vec_lanes and vec_copy have no `min` of their own:
+    the plugin enters them from one block on. They get one only if that is not enough."""
+    c = d.candidate
+    return {**c.params, "min": max(d.min_turns, c.params.get("min", 0))} if "min" in c.params or d.min_turns > c.cost.min_turns else dict(c.params)
+
+
+def make_plan(result, vec_source, seq_kernels):
+    """(the sealed plan, the decisions with the ids of their entries). The order of entries follows from what they say."""
+    sections, ids = {s: [] for s in plan_schema.SECTIONS}, {}
+    won = [(i, d) for i, d in enumerate(result.decisions) if d.verdict == ACCEPTED]
+    of = lambda section: sorted(((i, d) for i, d in won if d.candidate.section == section),  # noqa: E731
+                                key=lambda x: (x[1].candidate.module if section == "stage1_hints" else "", *x[1].candidate.slot, _text(x[1].candidate.params), x[1].candidate.proof_id))
+
+    for i, d in of("stage0_clang_guards"):
+        c, p = d.candidate, d.candidate.params
+        ids[i] = p["id"]
+        sections["stage0_clang_guards"].append({"id": p["id"], "module_sha256": c.ir_fingerprint, "function": c.function, "header": c.header_block, "draft_sha256": p["draft_sha256"],
+                                                "noalias": p["noalias"], "proof": _proof(c)})
+    functions = {}
+    for i, d in of("stage1_hints"):
+        c = d.candidate
+        functions.setdefault((c.module, c.function, c.plan_hook, c.ir_fingerprint, c.params["blocks"]), []).append((i, c))
+    for n, ((module, function, hook, ir, blocks), hs) in enumerate(functions.items(), 1):
+        name = f"hint_{n:04}"
+        ids.update((i, name) for i, _ in hs)
+        proofs = sorted({c.proof_id for _, c in hs})  # one proof for the entry: the only one, or the digest over all
+        proof = proofs[0] if len(proofs) == 1 else plan_schema.sha256_hex("".join(p + "\n" for p in proofs))
+        sections["stage1_hints"].append({"id": name, "module": module, "function": function, "hook": hook, "ir_sha256": ir, "blocks": blocks,
+                                         "hints": sorted(({k: v for k, v in c.params.items() if k != "blocks"} for _, c in hs), key=lambda h: h["id"]), "proof": f"bitwuzla+z3:{proof}"})
+    for i, d in of("pixel_kernels"):
+        p = _params(d)
+        ids[i] = f"pixel_kernels[{len(sections['pixel_kernels'])}]"
+        sections["pixel_kernels"].append({"formula": p["formula"], "asm": p["asm"], "min": p["min"], "proof": _proof(d.candidate)})
+    for i, d in of("stage2_lowering"):
+        c = d.candidate
+        ids[i] = f"low_{len(sections['stage2_lowering']) + 1:04}"
+        sections["stage2_lowering"].append({"id": ids[i], "engine": c.plan_engine, "kind": c.plan_kind, "function": c.function, "region": c.region_id, "hook": c.plan_hook,
+                                            "ir_sha256": c.ir_fingerprint, "header": c.header_block, "priority": round(100 * d.score), "params": _params(d), "proof": _proof(c)})
+    for i, d in of("stage3_anti_slp"):
+        c = d.candidate
+        ids[i] = f"slp_{len(sections['stage3_anti_slp']) + 1:04}"
+        sections["stage3_anti_slp"].append({"id": ids[i], "function": c.function, "hook": c.plan_hook, "ir_sha256": c.ir_fingerprint, "header": c.header_block,
+                                            "widths": c.params["widths"], "mode": c.params["mode"], "proof": _proof(c)})
+    named = [ArbiterDecision(**{**{k: getattr(d, k) for k in d.__dataclass_fields__}, "entry_id": ids.get(i)}) for i, d in enumerate(result.decisions)]
+    return plan_schema.build_plan(sections, vec_source, seq_kernels), named
+
+
+def write(path, result, vec_source, seq_kernels, key=None):
+    """evis_plan.json, and next to it evis_plan.proofs.json with the evidence and every decision. Returns the plan.
+
+    The companion is written first: a plan never lies there without its proofs."""
+    plan, decisions = make_plan(result, vec_source, seq_kernels)
+    side = {"schema": "evis.proofs.v1", "plan_sha256": plan["digests"]["plan_sha256"], "plan_hmac": plan_schema.plan_hmac(plan, key) if key else None,
+            "counts": result.count(), "evidence": {d.candidate.proof_id: d.candidate.evidence for d in decisions}, "arbiter_decisions": [d.as_dict() for d in decisions]}
+    plan_schema.write_text(companion(path), json.dumps(side, indent=1, sort_keys=True) + "\n")
+    plan_schema.write_plan(path, plan)
+    return plan
+
+
+def companion(path):
+    from pathlib import Path
+    return Path(path).with_suffix(".proofs.json")

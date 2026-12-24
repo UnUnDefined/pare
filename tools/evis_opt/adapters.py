@@ -1,0 +1,367 @@
+"""The plans of the six older planners as `OptCandidate`s, and from there as one evis.plan.v1.
+
+    from_x86          pare_opt_x86         scans, limbs, hex, Adler, CRC
+    from_x86_ext      pare_opt_x86_ext     loops as vectors, copies
+    from_pixel        pare_opt_pixel       16-bit pixel formulas
+    from_parsers      pare_opt_parsers     runs over idle bytes, states as bits
+    from_hints        pare_opt_hints       closed edges, known bits, tables, second versions of loops
+    from_clang_guard  pare_clang           guards against overlapping buffers
+
+Each reads a plan file as its planner wrote it and checks the digests in it first. Proofs are taken over by their ids, and the evidence
+goes along. Nothing is proved here and nothing is made up: what a plan does not say about its loop comes from the contracts (`Loops`), and
+where there are none, from the assumption written down in `Loops.facts`.
+
+The older plans have no costs. The numbers in `KERNELS` are counts of the instructions in the kernels that the older plugins emit (Wave D,
+`tools/pare_opt_x86/proofs.py: compiled`, and the assembly texts). What the scalar loop costs is an estimate: half of its LLVM instructions,
+since phis and branches are free or fused, and never less than what such a loop needs at the least. They rank candidates and feed the gates.
+They are no measurement.
+"""
+import argparse
+import collections
+import dataclasses
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+
+from evis_opt import arbiter, plan_schema  # noqa: E402
+from evis_opt.types import CostVector, LoopFacts, OptCandidate  # noqa: E402
+
+EARLY, LATE = "OptimizerEarly", "VectorizerStart"
+_HOOK = {"optimizer_early": EARLY, "vectorizer_start": LATE}
+
+
+class AdapterError(ValueError):
+    """The older plan is damaged, or it says something that has no place in the new one."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Kernel:
+    """Counted in the code of the older plugins: instructions in one round, the turns that a round does, instructions to get in and out,
+    bytes of the whole. `scalar`: what a turn of the original loop needs at the least."""
+    round: float
+    turns: int
+    entry: float
+    size: int
+    scalar: float
+    outlined: bool = False
+
+    @property
+    def per_turn(self):
+        return self.round / self.turns
+
+
+GUARD = 4  # count the turns that are left, compare, branch, vzeroupper
+KERNELS = {
+    "limbs": Kernel(46, 8, GUARD + 24, 327, 10.5, outlined=True),       # 8 limbs a round. A call, five registers saved and restored
+    "hex_decode": Kernel(22, 16, GUARD + 8, 122, 12),
+    "hex_encode": Kernel(10, 16, GUARD + 5, 46, 7),
+    "adler4": Kernel(16, 8, GUARD + 14, 85, 12),
+    "crc32c": Kernel(4, 8, GUARD + 2, 12, 5),
+    "crc_fold": Kernel(20, 64, GUARD + 17 + 24, 295, 5),                # `turns` are bytes here, 64 a round
+    "copy": Kernel(4, 32, GUARD + 18, 1100, 5, outlined=True),
+    "bits": Kernel(45, 32, GUARD + 20, 420, 9),                         # by hand from the source, the kernel is built in IR
+}
+CLASS = {"low": (8, 208), "high": (8, 207), "full": (15, 285), "eq1": (3, 184), "eq2": (5, 192), "eq3": (7, 200), "range": (5, 193), "sign": (2, 180), "nib": (4, 189),
+         "rows": (11, 285)}  # class of bytes -> (instructions for 32 bytes, bytes of kRun with it)
+SCAN_SIZE = {"low": 208, "high": 205, "full": 247, "eq1": 132, "eq2": 156, "eq3": 180, "range": 159, "sign": 120}
+SEARCH_LOOP, SEARCH_ENTRY = 7, 9  # kScan and kRun without their class of bytes
+SEARCH_SCALAR, LANES_ENTRY, BYTES_PER_INSTRUCTION = 4, 9, 6
+
+
+# -- what is known about the loops ------------------------------------------------------------------------------------------
+
+class Loops:
+    """The facts of the gates for every loop in a folder of contracts, as layer 1 wrote them."""
+
+    def __init__(self, folder=None):
+        self.of, vector = {}, set()
+        for f in sorted(Path(folder).glob("*.jsonl")) if folder else ():
+            for line in f.read_text(encoding="utf-8").splitlines():
+                x = json.loads(line)
+                if x.get("kind") == "loop":
+                    m = x["metadata"]
+                    self.of.setdefault((m["function"], m["hook"], m["header_block"]), x)
+                elif x.get("loops") and "vectorized_loops" in x:
+                    vector |= {(x["function"], y["source"]) for y in x["loops"] if y["kind"] == "vector" and y.get("source")}
+        self.vector = vector
+        self.count = collections.Counter(k[:2] for k in self.of)
+
+    def __bool__(self):
+        return bool(self.of)
+
+    def contract(self, function, hook, header):
+        return self.of.get((function, hook, header))
+
+    def parents(self, function, hook, header):
+        out, c = [], self.contract(function, hook, header)
+        while c and (up := c["metadata"].get("parent_header")) is not None and up not in out:
+            out.append(up)
+            c = self.contract(function, hook, up)
+        return tuple(reversed(out))
+
+    def facts(self, function, hook, header, data_exit, **more):
+        """Without a contract: one loop around nothing, but in a function with others, which is the harder case for code size. The older
+        planners have left out what LLVM vectorizes, if that was known."""
+        c = self.contract(function, hook, header)
+        if c is None:
+            return LoopFacts(data_dependent_exit=data_exit, depth=1, function_loops=2, llvm_vectorized=False, **more)
+        m, most = c["metadata"], c.get("trip", {}).get("constant_max")
+        most = int(most) if isinstance(most, int) or isinstance(most, str) and most.isdigit() else None
+        return LoopFacts(data_dependent_exit=data_exit, depth=m.get("depth", 1), function_loops=max(1, self.count[function, hook]),
+                         llvm_vectorized=bool(m.get("innermost")) and (function, m.get("source")) in self.vector, parents=self.parents(function, hook, header),
+                         max_turns=None if most is None or most >= 1 << 40 else most + 1,  # it counts the ways back to the header
+                         **{"tables": sum(r["kind"] == "lut" for r in c.get("footprint", {}).get("ranges", ())), **more})
+
+    def scalar(self, function, hook, header, least):
+        c = self.contract(function, hook, header)
+        return max(least, c["metadata"].get("instructions", 0) / 2) if c else least
+
+
+NOTHING = Loops()
+
+
+# -- reading the older plans --------------------------------------------------------------------------------------------------
+
+def _sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _sealed(path):
+    """x86, x86_ext and parsers share one format: a digest over the lines `key=value` of an entry, and one over all of them."""
+    d = json.loads(Path(path).read_text())
+    if d.get("version") != 1 or not isinstance(d.get("entries"), list):
+        raise AdapterError(f"{path}: not a plan of version 1")
+    for e in d["entries"]:
+        if _sha("".join(sorted(f"{k}={v}\n" for k, v in e.items() if k != "digest"))) != e.get("digest"):
+            raise AdapterError(f"{path}: an entry was changed: {e.get('function')}")
+    if _sha(d["kernels"] + "\n" + "".join(e["digest"] + "\n" for e in d["entries"])) != d.get("digest"):
+        raise AdapterError(f"{path}: the list of entries was changed")
+    return d
+
+
+def _evidence(path, inside=None):
+    f = Path(path).with_suffix(".proofs.json")
+    d = json.loads(f.read_text()) if f.exists() else {}
+    return d.get(inside, {}) if inside else d
+
+
+def _list(text):
+    return [x for x in str(text).split(",") if x]
+
+
+def _enough(turns, entry):
+    """An entry that costs a lot is only worth it from 32 turns on. That is a number that the planner may choose, and more turns are always safe."""
+    return max(turns, arbiter.HEAVY_TURNS) if entry > arbiter.HEAVY_ENTRY else turns
+
+
+def _candidate(e, engine, kind, hook, params, cost, loop, evidence):
+    return OptCandidate(engine, kind, evidence.get("module", ""), e["function"], hook, e["ir"], e["header"], e["region"], str(evidence.get("contract", "")), params, cost, e["proof"], evidence, loop)
+
+
+def from_x86(path, loops=NOTHING):
+    plan, proofs, out = _sealed(path), _evidence(path), []
+    for e in plan["entries"]:
+        at, kind = (e["function"], e["hook"], e["header"]), e["kind"]
+        if kind == "scan":
+            n, rows = CLASS[e["class"]][0], len(_list(e["tables"]))
+            fold = e["peel"] == 0  # such a loop never leaves early, so nothing is peeled (planner.py: `folds`)
+            cost = CostVector(loops.scalar(*at, SEARCH_SCALAR), (SEARCH_LOOP + n) / 32, GUARD + SEARCH_ENTRY + n + rows, e["peel"], e["min"], SCAN_SIZE[e["class"]], False,
+                              short_exit_uops=None if fold else 0)  # the peeled turns are copies of the loop's own, with nothing added
+            facts = loops.facts(*at, data_exit=not fold)
+            params = {"loads": _list(e["loads"]), "class": e["class"], "tables": e["tables"], "every_turn": e["every_turn"], "peel": e["peel"], "min": e["min"], **({"entry": e["entry"]} if "entry" in e else {})}
+        elif kind in KERNELS:
+            k = KERNELS[kind]
+            wide = len(_list(e["loads"])) if kind == "crc_fold" else 1  # bytes in a turn
+            cost = CostVector(loops.scalar(*at, k.scalar * wide), k.per_turn * wide, k.entry, 0, _enough(e["min"], k.entry), k.size, k.outlined)
+            facts = loops.facts(*at, data_exit=False)  # a wrong hex digit is an error, not the usual end
+            params = {**({"loads": _list(e["loads"])} if "loads" in e else {}), **{k: e[k] for k in ("width", "order", "poly") if k in e}, "min": e["min"]}
+        else:
+            raise AdapterError(f"{path}: unknown kind {kind}")
+        out.append(_candidate(e, "evis_seq", kind, _HOOK[e["hook"]], params, cost, facts, proofs.get(e["proof"], {})))
+    return out
+
+
+def from_x86_ext(path, loops=NOTHING):
+    plan, proofs, out = _sealed(path), _evidence(path, "entries"), []
+    for e in plan["entries"]:
+        at, x = (e["function"], "optimizer_early", e["header"]), proofs.get(e["proof"], {})
+        if e["kind"] == "copy":
+            k = KERNELS["copy"]
+            cost = CostVector(loops.scalar(*at, k.scalar), k.per_turn, k.entry, 0, 16, k.size, k.outlined)
+            facts, params = loops.facts(*at, data_exit=False), {"lanes": 0, "turn_sha256": e["turn"]}
+        else:
+            if "cost" not in x:
+                raise AdapterError(f"{path}: no cost for {e['function']}: the .proofs.json is missing")
+            stops = any(p.get("name", "").startswith("page") or p.get("kind") == "page" for p in x.get("proofs", ()))
+            cost = CostVector(x["steps"], x["cost"], LANES_ENTRY, 0, e["lanes"], round(x["cost"] * e["lanes"] * BYTES_PER_INSTRUCTION), False)
+            facts, params = loops.facts(*at, data_exit=stops), {"lanes": e["lanes"], "turn_sha256": e["turn"]}
+        out.append(_candidate(e, "evis_vec", e["kind"], EARLY, params, cost, facts, {**x, "contract": (x.get("turn_proof") or {}).get("contract", "")}))
+    return out
+
+
+def from_parsers(path, loops=NOTHING):
+    plan, proofs, out = _sealed(path), _evidence(path), []
+    for e in plan["entries"]:
+        at, x = (e["function"], "optimizer_early", e["header"]), proofs.get(e["proof"], {})
+        tuning = {k: e[k] for k in ("peel", "again", "pause", "long", "min")}
+        if e["kind"] == "run":
+            n, size = CLASS[e["class"]]
+            idle = bin(int(e["set"], 16)).count("1") if e["set"] else None
+            cost = CostVector(loops.scalar(*at, 8), (SEARCH_LOOP + n) / 32, GUARD + SEARCH_ENTRY + n, e["peel"], e["min"], size, False,
+                              short_exit_uops=e["peel"])  # a counter in the header, once a turn
+            params = {"loads": _list(e["loads"]), "ways": e["ways"], "fold": e["fold"], "gate": "turn", "class": e["class"], "tables": e["tables"], "set": e["set"], **tuning}
+            out.append(_candidate(e, "evis_seq", "state_skip", EARLY, params, cost, loops.facts(*at, data_exit=True, idle_bytes=idle), x))
+        elif e["kind"] == "bits":
+            k, states = KERNELS["bits"], e["states"].split(";")
+            idle = _least_idle(x)
+            cost = CostVector(loops.scalar(*at, k.scalar), k.per_turn, k.entry, e["peel"], _enough(e["min"], k.entry), k.size, False, short_exit_uops=e["peel"])
+            params = {"loads": _list(e["loads"]), **{k: e[k] for k in ("phis", "layers", "codes", "states", "fold")}, **tuning}
+            out.append(_candidate(e, "evis_seq", "prefix_xor", EARLY, params, cost, loops.facts(*at, data_exit=True, idle_bytes=idle, states_replaced=len(states)), x))
+        else:
+            raise AdapterError(f"{path}: unknown kind {e['kind']}")
+    return out
+
+
+def _least_idle(evidence):
+    """Bytes that are marked in no state. The evidence has the marked ones, as `recognize.show_set` writes them: "22 5b-5d"."""
+    marks = evidence.get("marks")
+    if not isinstance(marks, dict):
+        return None
+    seen = set()
+    for word in " ".join(marks.values()).split():
+        if word != "empty":
+            a, _, z = word.partition("-")
+            seen |= set(range(int(a, 16), int(z or a, 16) + 1))
+    return 256 - len(seen)
+
+
+def from_pixel(path, survey=None, loops=NOTHING, measured=False):
+    """`survey`: rows of PARE_PIXEL_SURVEY. If a row says in which loop a formula was found ("header", which the older plugin does not write), the
+    kernel competes for that loop. Otherwise it goes into the table of formulas, and the plugin finds the loop when it lowers.
+    `measured`: the plan was made with a margin of 1.15x over LLVM. pare_opt_pixel/profit.py asks for 1.05x, so the default is no."""
+    d, out = json.loads(Path(path).read_text()), []
+    if d.get("version") != 1 or not isinstance(d.get("kernels"), list):
+        raise AdapterError(f"{path}: not a plan of version 1")
+    rows = collections.defaultdict(list)
+    for r in [json.loads(x) for x in Path(survey).read_text().splitlines()] if survey else ():
+        if r.get("formula") and isinstance(r.get("header"), int):
+            rows[r["formula"]].append(r)
+    for e in d["kernels"]:
+        if _sha(f"{e['formula']}\n{e['asm']}\n{e['proof']}\n{e['min']}") != e.get("digest"):
+            raise AdapterError(f"{path}: a kernel was changed: {e['formula'][:80]}")
+        loop, whole = _asm_loop(e["asm"])
+        terms = len(re.findall(r"\b[a-z]?\d+(?:\.\d+)?\b", e["formula"].partition(";")[2])) or 8
+        cost = CostVector(terms, loop / 16, GUARD + max(0, whole - loop) + 6, 0, e["min"], 6 * whole, True, beats_llvm_vec_measured=measured)
+        params = {"formula": e["formula"], "asm": e["asm"], "min": e["min"]}
+        for r in rows.get(e["formula"]) or [None]:
+            where = (r["function"], r.get("hook", "optimizer_early"), r["header"]) if r else ("", "optimizer_early", -1)
+            facts = loops.facts(*where, data_exit=False) if r else LoopFacts(False, 1, 1, False)
+            out.append(OptCandidate("evis_vec", "pixel", r["module"] if r else "", where[0], _HOOK[where[1]], r["ir"] if r else "", where[2], f"{where[0]}#{where[2]}" if r else "", "", params, cost, e["proof"],
+                                    {"formula": e["formula"]}, facts))
+    return out
+
+
+def _asm_loop(text):
+    """(instructions in the last loop, instructions in all) of an assembly text"""
+    lines, at, back = [x.split("#")[0].strip() for x in text.splitlines()], {}, None
+    lines = [x for x in lines if x and not x.startswith((".p2align", ".byte", ".text"))]
+    for i, x in enumerate(lines):
+        if x.endswith(":"):
+            at[x[:-1]] = i
+        elif (m := re.match(r"j\w+\s+(\S+)$", x)) and m[1] in at:
+            back = at[m[1]], i
+    real = lambda xs: sum(not x.endswith(":") for x in xs)  # noqa: E731
+    return (real(lines[back[0]:back[1] + 1]) if back else real(lines)), real(lines)
+
+
+def from_hints(path, loops=NOTHING):
+    text = Path(path).read_text()
+    d = json.loads(text)
+    if d.get("schema") != "pare.opt_hints.v1" or not isinstance(d.get("sha256"), str) or _sha(text.replace(d["sha256"], "0" * 64, 1)) != d["sha256"]:
+        raise AdapterError(f"{path}: the manifest was changed after it was written")
+    out = []
+    for f in d["functions"]:
+        for h in f["hints"]:
+            home = h["block"] if h["kind"] == "version" else h.get("loop", {}).get("header", -1) if isinstance(h.get("loop"), dict) else -1
+            contract, claims = h.get("contract", ""), {k: h[k] for k in ("claims", "solver_goals", "rewritten") if k in h}
+            params = {**{k: v for k, v in h.items() if k not in ("contract", "claims", "solver_goals", "rewritten", "region")}, "blocks": f["blocks"]}
+            proof = _sha(json.dumps([f["fingerprint"], h["id"], contract, claims.get("claims")], sort_keys=True))
+            facts = loops.facts(f["function"], "optimizer_early", home, data_exit=False)
+            out.append(OptCandidate("evis_hints", h["kind"], f["module"], f["function"], EARLY, f["fingerprint"], home, h.get("region", ""), contract, params, None, proof, claims, facts))
+    return out
+
+
+def from_clang_guard(path, draft):
+    """`draft`: what the plugin wrote with PARE_GUARD_DRAFT. The plan itself does not say where its loops are."""
+    d, where = json.loads(Path(path).read_text()), {x["id"]: x for x in json.loads(Path(draft).read_text())["loops"]}
+    text = d["module"] + "\n" + "".join(" ".join([x["id"], x["digest"], x["proof"], *map(str, x["noalias"])]) + "\n" for x in d["loops"])
+    if d.get("version") != 1 or _sha(text) != d.get("digest"):
+        raise AdapterError(f"{path}: the plan was changed")
+    out = []
+    for x in d["loops"]:
+        w = where.get(x["id"])
+        if w is None or w["digest"] != x["digest"]:
+            raise AdapterError(f"{path}: {x['id']} belongs to another draft")
+        params = {"id": x["id"], "draft_sha256": x["digest"], "noalias": x["noalias"]}
+        out.append(OptCandidate("evis_vec", "apart_guard", "", w["function"], EARLY, d["module"], w["header_block"], x["id"], "", params, None, x["proof"], {}, None))
+    return out
+
+
+# -- all of them ----------------------------------------------------------------------------------------------------------------
+
+def kernel_digests(x86=None, x86_ext=None, parsers=None):
+    """(vec_source, seq_kernels) of older plugins. libevis.so has its own digests and refuses a plan with these: what was proved about the text
+    of one plugin says nothing about another one. To hand over older proofs, somebody has to know that the kernels are the same."""
+    kernels = lambda p: json.loads(Path(p).read_text())["kernels"] if p else None  # noqa: E731
+    a, b = kernels(x86), kernels(parsers)
+    return kernels(x86_ext) or _sha("no kernels of pare_x86_ext"), (_sha(f"{a}\n{b}") if a and b else a or b or _sha("no kernels of pare_x86_lower or pare_x86_parsers"))
+
+
+def collect(x86=None, x86_ext=None, pixel=None, parsers=None, hints=None, guard=None, draft=None, contracts=None, pixel_survey=None):
+    loops = Loops(contracts)
+    out = []
+    for read, path in ((from_x86, x86), (from_x86_ext, x86_ext), (from_parsers, parsers), (from_hints, hints)):
+        out += read(path, loops) if path else []
+    out += from_pixel(pixel, pixel_survey, loops) if pixel else []
+    out += from_clang_guard(guard, draft) if guard else []
+    return out
+
+
+def export(out, digests=None, key=None, **paths):
+    """Older plans in, evis_plan.json and evis_plan.proofs.json out. Returns (plan, result)."""
+    result = arbiter.arbitrate(collect(**paths))
+    vec, seq = digests or kernel_digests(paths.get("x86"), paths.get("x86_ext"), paths.get("parsers"))
+    return arbiter.write(out, result, vec, seq, key), result
+
+
+def survivors(path, result):
+    """The entries of an older x86, x86_ext or parsers plan that won, for the older plugin, with the turns that the arbiter asks for.
+    `write_plan` of that planner seals them again."""
+    won = {(d.candidate.proof_id, d.candidate.function, d.candidate.header_block, d.candidate.plan_hook): d for d in result.accepted}
+    out = []
+    for e in _sealed(path)["entries"]:
+        d = won.get((e["proof"], e["function"], e["header"], e.get("hook", "optimizer_early")))
+        if d:
+            out.append({k: v for k, v in e.items() if k != "digest"} | ({"min": max(e["min"], d.min_turns)} if "min" in e else {}))
+    return out
+
+
+def main(argv):
+    a = argparse.ArgumentParser(description="Older plans to one evis.plan.v1")
+    for k in ("x86", "x86-ext", "pixel", "parsers", "hints", "guard", "draft", "contracts", "pixel-survey"):
+        a.add_argument(f"--{k}", type=Path)
+    a.add_argument("-o", dest="out", type=Path, required=True)
+    a = vars(a.parse_args(argv))
+    plan, result = export(a.pop("out"), key=plan_schema.read_key(), **a)
+    print(f"{len(plan_schema.entries_of(plan))} entries, {result.count()}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
