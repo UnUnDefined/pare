@@ -971,6 +971,7 @@ class Step:
     back: Term
     next: list
     facts: list
+    left_out: list = field(default_factory=list)  # facts about the address of a global. True, but nobody is told
 
 
 class Region:
@@ -991,6 +992,7 @@ class Region:
         self.base = {}  # values that do not change during the loop
         self.kept = {i for i, g in contract["body"]["no_poison_facts"] if self.nodes[g].get("v") == "1"}  # always have a value, or the source would be undefined
         self.apart = frozenset() if STRICT_SMT else frozenset(i for i in discharged_disjoint if self.nodes[i]["op"] == "or")
+        self.chosen = {}  # name of an undefined value -> the term it is taken to be, see `_equivalent_acyclic`
 
     def _leaf(self, i, n, frame):
         b, op, w, x = self.b, n["op"], n["w"], n.get("x")
@@ -1021,7 +1023,8 @@ class Region:
     def _any(self, what, i, w, frame, of=""):
         """Any value. Two nodes never share one, nor do two turns of a loop or two regions: nothing says that they are equal.
         The names tell which stay the same during a loop: those that do not start with "new_"."""
-        return self.b.sym(self._any_name(what, i, w, frame, of), w)
+        name = self._any_name(what, i, w, frame, of)
+        return self.chosen[name] if name in self.chosen else self.b.sym(name, w)
 
     def _any_name(self, what, i, w, frame, of=""):
         turn = frame.get("turn") if frame else None
@@ -1042,7 +1045,8 @@ class Region:
                 if n["op"] in IEEE:  # nothing is known about the number, only what it was computed from
                     memo[j] = self._any("float", j, n["w"], frame, "".join(f":{x.id}" for x in a))
                 elif n["op"] == "freeze":  # like an undefined value where there is none to freeze
-                    memo[j] = self.b.frozen(a[0], self.no_value(n["a"][0], memo, frame), self._any_name("undef", j, n["w"], frame))
+                    gone, name = self.no_value(n["a"][0], memo, frame), self._any_name("undef", j, n["w"], frame)
+                    memo[j] = self.b.ite(gone, self.chosen[name], a[0]) if gone is not None and name in self.chosen else self.b.frozen(a[0], gone, name)
                 else:
                     memo[j] = self.b.apply(n["op"], n["w"], a, n.get("f", ()))
             else:
@@ -1149,10 +1153,11 @@ class Region:
         facts = [b.implies(self.value(g, memo, frame), self.flags_hold(n, memo, frame)) for n, g in c["body"]["no_poison_facts"] if n not in self.apart]
         facts += [b.implies(self.value(g, memo, frame), self.value(n, memo, frame)) for n, g in c["body"]["assumes"]] + known
         # Where a constant table sits in memory never matters: its loads are not memory reads here.
-        facts = [f for f in facts if not any(t.op == "sym" and t.val.startswith("global:") for t in closure([f]))]
+        where = [any(t.op == "sym" and t.val.startswith("global:") for t in closure([f])) for f in facts]
+        facts, left_out = ([f for f, x in zip(facts, where) if x == about] for about in (False, True))
         self.frame = frame
         back = self.value(c["body"]["backedge"], memo, frame) if c["kind"] == "loop" else b.const(1, 0)
-        return Step(memo, memory, reads, writes, exits, back, [self.value(p["next"], memo, frame) for p in self.phis], facts)
+        return Step(memo, memory, reads, writes, exits, back, [self.value(p["next"], memo, frame) for p in self.phis], facts, left_out)
 
     def _call(self, i, e, guard, args, calls, k, memory):
         """A nested loop or a called function runs. All that is assumed: it leaves by one of its exits. Its
@@ -1753,22 +1758,26 @@ def _equivalent_acyclic(b, ca, cb, vouched_for=True):
         return no("a panic path does more than panic")
     args = {i: b.sym(f"arg{i}", w) for i, (w, _) in enumerate(sig[0]) if w}
     regions = [Region(c, b, tag, args) for c, tag in ((ca, "A."), (cb, "B."))]
-    steps = [x.step([], None, Memory(b, "M")) for x in regions]
-    hyps, slots = [], []
-    for x, s in zip(regions, steps):
+
+    def run(x, chosen):
+        """All that a region does, what can be assumed about it, and its stack slots, where these undefined values are what they are taken to be."""
+        x.chosen = chosen
+        s = x.step([], None, Memory(b, "M"))
         facts, mine = _stack(x, s)
-        facts += x.entry_hypotheses() + s.facts
-        slots += mine
-        if vouched_for or x is regions[0]:
-            hyps += facts
-        elif not _together(b, hyps, [f for f in facts if f not in hyps], stats):
-            return no("the replacement assumes more than the original")
+        return s, facts + x.entry_hypotheses() + s.facts, mine
+    (first, known, slots), (second, more, others) = (run(x, {}) for x in regions)
+    steps, slots, hyps = [first, second], slots + others, known + more if vouched_for else known
+    if not vouched_for and not _together(b, hyps, [f for f in more if f not in hyps], stats):
+        return no("the replacement assumes more than the original")
     if not satisfiable(b, hyps):
         return no("hypotheses are contradictory")
     (does, values), (did, others) = (_returns(x, s) for x, s in zip(regions, steps))
+
     # Which undefined value the original has is up to whoever replaces it, once for everything that depends on it. Two
-    # functions are the same if their undefined values can be paired up, one with one.
-    chosen = {}
+    # functions are the same if their undefined values can be paired up, one with one. Such a choice is made for the whole region: what is assumed, when
+    # it returns, and what it reads and writes speak of the same value. And it has to be one that the original has: `assume(u == 0)` leaves no other
+    # than 0. So wherever the facts hold for some undefined values, they have to hold for the chosen ones too.
+    chosen, twins = {}, {}
     if len(values) == len(others):
         undefined = lambda v: [t for t in closure([v]) if t.op == "sym" and t.val.startswith("undef")]  # noqa: E731
         taken = set()
@@ -1776,12 +1785,25 @@ def _equivalent_acyclic(b, ca, cb, vouched_for=True):
             for t in undefined(v):
                 if vouched_for:
                     twin = next((x for x in undefined(o) if x.w == t.w and x.id not in taken), None)
-                    if t.id not in chosen and twin is not None:
-                        chosen[t.id] = twin
+                    if t.val not in chosen and twin is not None:
+                        chosen[t.val], twins[twin.val] = twin, t
                         taken.add(twin.id)
                 elif t.w == v.w == o.w:
-                    chosen.setdefault(t.id, o)
-        values = [b.rebuild(v, chosen, {}) for v in values] if chosen else values
+                    chosen.setdefault(t.val, o)
+    if chosen:
+        true = [*hyps, *first.left_out, *(second.left_out if vouched_for else ())]
+        fixed = {t.val for t in closure(true) if t.op == "sym"}  # by the facts, at least in part
+        free = {n: t for n, t in chosen.items() if n not in fixed and not (vouched_for and t.val in fixed)}
+        for some in (chosen, free) if len(free) < len(chosen) else (chosen,):
+            s, facts, _ = run(regions[0], some)
+            goals = [*facts, *s.left_out]
+            if vouched_for:  # and the other way round
+                back, theirs, _ = run(regions[1], {n: t for n, t in twins.items() if t.val in some})
+                goals += [*theirs, *back.left_out]
+            if some and _together(b, hyps, [f for f in goals if f not in true], stats):
+                steps[0], hyps = s, facts + (more if vouched_for else [])
+                does, values = _returns(regions[0], s)
+                break  # else none is known to be allowed, and the values stay open
     if not _same_outcome(b, hyps, (does, values), (did, others), stats):
         return no("results differ")
     x = b.sym("x", 64)

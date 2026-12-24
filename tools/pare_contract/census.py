@@ -557,6 +557,18 @@ def discover_one(job):
     return e, proof_cache.answer(lambda: discover_region(read_one(e), read_nested(e.file, children), seen, *more), *question, keep=lambda r: not r["errors"] and not r["overdue"])
 
 
+def discover_class(jobs):
+    """Runs in a worker: `discover_one` for regions that are the same apart from names (monomorph_dedup.py). The first is searched. What was found is
+    proved again for each of the others, with the summaries of what that one runs. If one of the claims does not get through, that region is searched too."""
+    from pare_contract import monomorph_dedup, proof_cache
+    same, out = monomorph_dedup.Class(), []
+    for e, children, question, seen, *more in jobs:
+        same.search = lambda c, below, seen=None: discover_region(c, below, seen, *more)  # noqa: B023
+        find = lambda: same.discover(read_one(e), read_nested(e.file, children), seen)[0]  # noqa: B023, E731
+        out.append((e, proof_cache.answer(find, *question, keep=lambda r: not r["errors"] and not r["overdue"])))
+    return out
+
+
 def best_claim(row):
     """(kind, words) of the claim in a row of `discover_region` that is worth most to whoever runs the region, or None. Only one that takes
     nothing for granted and is about the contract as it was extracted."""
@@ -679,9 +691,9 @@ TRIVIAL = {"counting only", "trivial", "free-running", "geometric", "constant"} 
 
 def discover_all(crates, every, scalar_only=False):
     """Everything all plug-ins can prove about every distinct complete region of the coverage run, in waves: a region that others run comes
-    before them, and they are given a summary of it."""
+    before them, and they are given a summary of it. Regions of one wave that are copies of each other are searched once, see `discover_class`."""
     from evis_contract import summaries
-    from pare_contract import hacks, proof_cache, scan
+    from pare_contract import hacks, monomorph_dedup, proof_cache, scan
     mode = hacks.mode_of()  # part of every question: in compile mode most regions are not looked at, and that is no answer for a census
     before, start = resource.getrusage(resource.RUSAGE_CHILDREN), time.monotonic()
     use = scan.wanted(SCAN)
@@ -689,7 +701,7 @@ def discover_all(crates, every, scalar_only=False):
     some = [e for e in all_.jobs[::every] if not scalar_only or all_.llvm(e) != "vectorized"]
     if scalar_only:
         print(f"--scalar-only: {len(all_.jobs[::every]) - len(some)} of {len(all_.jobs[::every])} regions are left out, in functions that LLVM vectorized in the end. The numbers below are not about all regions")
-    waves, known, asked, looked, seen = Waves(all_, some), {}, 0, 0, {}
+    waves, known, asked, copies, looked, seen = Waves(all_, some), {}, 0, 0, 0, {}
     for wave in waves:
         work = []
         for i in wave:
@@ -706,7 +718,9 @@ def discover_all(crates, every, scalar_only=False):
             seen = scan.scan([OUT / "lib" / c for c in crates], OUT / "scan_results.jsonl", WORKERS, sure=bool(SCAN))
             looked = time.monotonic() - looked
         asked += len(work)
-        known.update((e.key, r) for e, r in in_processes(discover_one, [(e, nested, question, seen.get(e.key), below, mode) for e, nested, question, below in work], WORKERS))
+        jobs = monomorph_dedup.grouped(all_, [(e, nested, question, seen.get(e.key), below, mode) for e, nested, question, below in work])
+        copies += len(work) - len(jobs)
+        known.update((e.key, r) for found in in_processes(discover_class, jobs, WORKERS) for e, r in found)
         for i in wave:
             waves.learn(i, known[some[i].key])
     rows = [{"crate": e.crate, "digest": e.key, "llvm": all_.llvm(e), **known[e.key]} for e in some]
@@ -714,7 +728,7 @@ def discover_all(crates, every, scalar_only=False):
     rows.sort(key=lambda r: (r["kind"], crates.index(r["crate"]), r["digest"]))
     (OUT / "discovered.json").write_text(json.dumps(rows, indent=1))
     summarize(rows)
-    print(f"{len(some) - asked} of {len(some)} regions were answered from the proof cache")
+    print(f"{len(some) - asked} of {len(some)} regions were answered from the proof cache, {copies} of the others are copies of one that was searched")
     print(f"{len(waves.waves)} waves, {len(waves.done)} summaries for those that run others, {sum(s.proved_claim_kind is not None for s in waves.done.values())} of them with a claim; "
           f"{len(waves.circular)} regions can come back to themselves and have none")
     print(f"pare-scan: {f'{len(seen)} regions in {looked:.1f} s, which is part of the time below' if seen else 'not needed' if use else 'not used'}")

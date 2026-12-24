@@ -140,6 +140,9 @@ MIDDLE_MS, QUICK_MS = 300, 50  # questions with no more time than the first go t
 # no more than the second, and then a new one gets all there is: some need the passes that only a new one makes
 FULL, TIMES = 100000, 2  # a new one takes its place when it has so many literals and so many times what its first question needed: by then most of
 # them have nothing to do with what is asked, and are in the way
+UNKNOWNS = 32  # and when it had no answer to so many questions. Each of those leaves clauses behind that every later step has to look at: the next one takes 1.3 times
+# what is counted while there were fewer than 16 of them, 5 times after 32 and 8 times after 128. A solver that finds its answers gets no slower with the number of
+# questions, and what it learned is needed: with a limit of 4 unknowns and 64 questions, 7 of 358 claims were lost
 TOO_MANY = 250000  # if the first question alone needs so many, it does not pay to keep a solver
 BITS = 6000  # of a question that nobody weighed
 TOO_LARGE = 2  # a question is not asked at all if to read it costs so many times its limit
@@ -627,6 +630,10 @@ class Kept:
             opts.set(getattr(bitwuzla.Option, option), value)
         self.solver, self.literals, self.rewrites, self.known = bitwuzla.Bitwuzla(tm, opts), 0, 0, set()
         self.first = 0  # literals of the first question
+        self.unknowns = 0  # questions without an answer. They are counted and not timed, so the solver is replaced at the same question every time
+
+    def tired(self):
+        return self.literals > max(FULL, TIMES * self.first) or self.unknowns >= UNKNOWNS
 
     def ask(self, facts, limit, ts):
         new, stack = {}, list(ts)
@@ -642,6 +649,7 @@ class Kept:
             self.known.update(new)
             self.literals, self.rewrites = self.count()
             self.first = self.first or self.literals
+            self.unknowns += r == "unknown"
         return r
 
     def count(self):
@@ -727,7 +735,7 @@ class InBitwuzla:
     def briefly(self, facts, limit, ts):
         """The questions about one region are much alike. Here they all go to one solver, which makes clauses of a term only once and
         keeps what it learned. An unsat comes with the facts it took (`few`)."""
-        if self.kept is None or self.kept.literals > max(FULL, TIMES * self.kept.first):
+        if self.kept is None or self.kept.tired():
             self.kept = Kept(self.tm)
         self.last = self.kept.solver
         r = self.kept.ask(facts, limit, ts)
