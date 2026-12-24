@@ -16,14 +16,16 @@ more than 1 is better. A result that differs from the plain one in a single bit 
     --splits, --only, --profile    which workloads. A part of a name is enough for --only, if it fits only one
     --steps LIST     build,count,time,report if not given. `survey` and `plan` can be put in front: contracts and surveys from the cache, then
                      the planner of the plugin (or --planner CMD with {contracts} {survey} {plan} {workers} {split} {flavour} in it). Plans are
-                     kept as well, but not those of --planner, and none with EVIS_NO_PROOF_CACHE=1 or EVIS_FRESH=1
+                     kept as well, but not those of --planner, and none with EVIS_NO_PROOF_CACHE=1 or EVIS_FRESH=1. With --only or --profile a
+                     planner only sees the packages that count, unless there is a plan for the whole split already, which is as good
     --mode dev       functions at multiples of 64 bytes, 3 to 6 random orders of the functions, 3 or 5 rounds each (dev84_timer.py). Stops when the 95%
                      interval is narrower than +-1.5%, or when it is clear that the ratio is more than 1.5% away from 1, or that it is 1.
                      Only what the change can have touched is compiled and measured, see below
     --force-all      in the dev mode: build the changed program anew and measure every workload, all 6 orders with 5 rounds each. Waits for a quiet machine.
                      Says so if a quick run made another program from the same plugin and plan
     --mode final     the alignment that users get, 24 orders, processor 0, and it waits for a quiet machine. Leaves nothing out, as with --force-all
-    --workers N      compilers and Callgrinds at once (EVIS_WORKERS, else 1). Both use 6 at most, the clock always runs alone
+    --workers N      compilers and Callgrinds at once (EVIS_WORKERS, else 1). Both use 6 at most, the clock always runs alone. Planners share them: only plans
+                     that are missing get any, two workers or more for each planner, and the split that takes longest starts first
     --all-crates     with --only or --profile the plugins only see the packages that the chosen workloads can run. This gives them all packages
     --fresh          use nothing from the cache and leave nothing in it
 
@@ -41,6 +43,7 @@ import contextlib
 import json
 import math
 import os
+import queue
 import shlex
 import shutil
 import statistics
@@ -67,6 +70,7 @@ SMOKE15 = {
 }
 MOST_COMPILERS = 6  # whatever --workers says. The gate for the processors of this machine gives nobody more
 SECONDS = {"val": 58, "train": 25, "val2": 22}  # what one compiler needs for each split. Only says who starts first
+PLANNING = {"train": 400, "val": 390, "val2": 130}  # what a planner needs without a plan in the cache (median of 34 plans on 2026-12-24). Also only for the order
 CLOCK = {  # rounds per order, orders at least and at most, seconds of work per process
     "dev": {"flavour": "wall64", "least": 4, "most": 6, "rounds": 5, "target": 0.015, "seconds": 0.01},
     "final": {"flavour": "wall", "least": 24, "most": 24, "rounds": 7, "target": 0.0, "seconds": 0.02},
@@ -102,6 +106,12 @@ def choose(splits, only=(), profile=None):
     if not out:
         raise SystemExit("no workload is in all of what was asked for")
     return out
+
+
+def shares(jobs, workers):
+    """Workers for each planner of those that run side by side, if `jobs` plans are missing. Two for each if possible, and never more than `workers` in all."""
+    side = min(jobs, max(1, workers // 2))
+    return [workers // side + (i < workers % side) for i in range(side)]
 
 
 def stop(ratios, least, target):
@@ -141,7 +151,7 @@ class Run:
         self.force = a.force_all or a.mode == "final"  # nothing is left out, and nothing that is known is used
         if self.force:
             self.clock = {**self.clock, "least": self.clock["most"], "target": 0.0}
-        self.packages, self.digests = {}, {}
+        self.packages, self.digests, self.parts = {}, {}, {}
         plans, self.plans = list(a.plan), []
         for p in self.plugins:  # one plan for each plugin that takes one
             self.plans.append(plans.pop(0) if plans and dc.stem(p) in dc.PLUGINS else None)
@@ -193,32 +203,67 @@ class Run:
         from evis_cache import config
         (OUT / "plans").mkdir(parents=True, exist_ok=True)
         jobs, kept = [], config.enabled() and "1" not in (os.environ.get("EVIS_FRESH"), os.environ.get("EVIS_FRESH_PROOFS")) and not self.a.planner
+        if not self.a.planner:  # that one gets everything, as its command says
+            self.parts = {s: only for s in self.splits if (only := self.arm(s).only)}
+        # A plan for a part must not lie where one for the whole split is looked for, nor where another part has its own.
+        part = f".only-{dc.digest({s: sorted(x) for s, x in self.parts.items()})[:12]}" if self.parts else ""
         for i, p in enumerate(self.plugins):
             command = self.a.planner or PLANNERS.get(dc.stem(p))
             if dc.stem(p) not in dc.PLUGINS:
                 continue
             if not command:
                 raise SystemExit(f"{p.name}: no planner is known for it, use --planner or --plan")
-            self.plans[i] = str(OUT / "plans" / f"{{split}}-{{flavour}}-{dc.stem(p)}.json")
+            self.plans[i] = str(OUT / "plans" / f"{{split}}-{{flavour}}-{dc.stem(p)}{part}.json")
             jobs += [(i, command, split, flavour, contracts, lowered[p]) for (split, flavour), (contracts, lowered) in self.surveys.items()]
         # Two flavours with the same contracts and the same survey need one plan, and only one of them asks for it.
         keys = self.each(lambda j, _: dc.plan_key(j[1], j[4], j[5], self.plugins[j[0]], self.a.plugin[j[0]]) if kept else None, jobs)
         groups = {}
         for job, key in zip(jobs, keys):
             groups.setdefault(key or job[:4], []).append(job)
+        # What is known costs nothing, so it gets no workers. A plan for the whole split is also right for a part of it.
+        known, missing = [], []
+        for key, some in groups.items():
+            only = self.parts.get(some[0][2])
+            if kept and only and self.cache.has_plan(key):
+                only = None
+            elif kept and only:
+                key = dc.part_key(key, only)
+            (known if kept and self.cache.has_plan(key, only) else missing).append((key, some, only))
         said = {}
-        for rows in self.each(lambda g, n: self.one_plan(*g, n, kept), list(groups.items())):
-            said.update(rows)
+        for g in known:
+            said.update(self.one_plan(*g, 1, kept))
+        if missing:
+            missing, free = ds.longest_first(missing, lambda g: PLANNING[g[1][0][2]]), queue.SimpleQueue()
+            each = shares(len(missing), self.a.workers)
+            for n in each:
+                free.put(n)
+
+            def one(g):
+                n = free.get()
+                try:
+                    return self.one_plan(*g, n, kept)
+                finally:
+                    free.put(n)
+            with ThreadPoolExecutor(len(each)) as pool:
+                for rows in pool.map(one, missing):
+                    said.update(rows)
         self.notes += [f"plan {j[2]} {j[3]} {dc.stem(self.plugins[j[0]])}: {said[j[:4]]}" for j in jobs]
 
-    def one_plan(self, key, jobs, workers, kept):
-        """The plan that all of `jobs` need, put where each of them looks for it. {job: what the planner said, and whether this time}"""
+    def one_plan(self, key, jobs, only, workers, kept):
+        """The plan that all of `jobs` need, put where each of them looks for it. {job: what the planner said, and whether this time}
+        `only`: the packages that it is about, None for the whole split."""
         i, command, split, flavour, contracts, survey = jobs[0]
         name, asked = dc.stem(self.plugins[i]), []
 
         def make(folder):
+            with tempfile.TemporaryDirectory(prefix="part-", dir=OUT / "plans") as d:
+                ask(folder, *(dc.part_of_survey(contracts, survey, self.cache.modules(split, flavour), only, d) if only else (contracts, survey)))
+
+        def ask(folder, contracts, survey):
             values = {"python": sys.executable, "watched": dc.WATCHED, "contracts": contracts, "survey": survey, "plan": folder / "plan.json", "workers": workers, "split": split, "flavour": flavour}
-            env = {**os.environ, "EVIS_PLUGIN": str(Path(self.a.plugin[i]).resolve())} if name == "libevis" else None  # its digests lie next to the original
+            env = {**os.environ, **dict.fromkeys(("EVIS_WORKERS", "PARE_WORKERS", "PARE_JOBS"), str(workers))}  # the gate has put the number for all planners there
+            if name == "libevis":
+                env["EVIS_PLUGIN"] = str(Path(self.a.plugin[i]).resolve())  # its digests lie next to the original
             r = subprocess.run([w.format(**values) for w in shlex.split(command)], cwd=ROOT, capture_output=True, text=True, env=env)
             if r.returncode:
                 raise SystemExit(f"planner for {split} {flavour}: exit code {r.returncode}\n{(r.stdout + r.stderr)[-3000:]}")
@@ -226,17 +271,19 @@ class Run:
             asked.append(jobs[0])
         with contextlib.ExitStack() as stack:
             if kept:
-                entry = self.cache.planned(key, make)
+                entry = self.cache.planned(key, make, only)
             else:
                 entry = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=OUT / "plans")))
                 make(entry)
             first, out = ((entry / "summary.txt").read_text().strip().splitlines() or ["nothing said"])[0], {}
             if (entry / "plan.json.late").exists():
                 first += ". A planner ran out of time, EVIS_FRESH=1 asks it again"
+            if only:
+                first += f", for {len(only)} packages"
             for j in jobs:
                 for f in ("plan.json", "plan.proofs.json"):
                     if (entry / f).exists():
-                        part = OUT / "plans" / f"{j[2]}-{j[3]}-{name}{f[4:]}"
+                        part = Path(self.plans[i].replace("{split}", j[2]).replace("{flavour}", j[3])).with_suffix(f[4:])
                         shutil.copyfile(entry / f, f"{part}.{os.getpid()}")
                         os.replace(f"{part}.{os.getpid()}", part)  # somebody may be reading the old one
                 out[j[:4]] = first + ("" if j in asked else " (known)")

@@ -12,11 +12,17 @@
     --timeout S    seconds per suite, then it is stopped and counts as failed. If not given: ten times what the suite took when it last passed (full: three
                    times), and never less than 90 (full: 7200). 720 if nobody knows, or if the suite chooses its own tests
     --by-class     every class of the chosen suites in a process of its own, to see where the time goes
+    --no-shard     with more than one job, suites that took longer than a minute the last time run as one process for each class. This keeps them in one piece,
+                   and it is the only way to find out anew how long such a suite takes as a whole
     --list         only say what would run
 
 The fast tier leaves out whole suites whose quickest part takes too long. It names them at the end, and --suite NAME runs them anyway.
 
 The suite that took longest the last time starts first, and before it those that nobody has timed yet. So the long ones do not run alone at the end.
+
+Before a long suite is taken apart (`apart`), unittest is asked for all tests in it, since a class can get its tests while the file is loaded. A shard that ran
+fewer tests than unittest found in its class has not passed. A suite stays whole if anything about it is unclear, or if its classes would
+share a folder: see FOLDERS.
 
 --changed follows from every suite what it imports and which files and folders its text names, and takes those that reach a changed file (`Reach`). That is
 for the inner loop. It cannot see a name that is put together while a suite runs, so before a merge run everything. If it is not sure what a file is good for,
@@ -59,6 +65,7 @@ ROOM = {"fast": 10, "full": 3}  # times the last run. That one had its proofs fr
 SLOWER, AT_LEAST = 1.5, 2.0  # a suite is called slower if it takes this many times as long, and this many seconds more
 WORKERS = ("EVIS_WORKERS", "PARE_WORKERS", "PARE_JOBS", "CARGO_BUILD_JOBS", "PARE_BUILD_JOBS")
 MOST_JOBS = 4  # what `--jobs auto` starts at once
+SHARD_THRESHOLD_S = 60.0  # what took longer than this the last time runs as one process for each class, if there is more than one job
 CLOSED = re.compile("|".join(("val" + "[3-9]", "seal" + "ed")), re.I)  # files with this in their path are not opened to see what they use
 
 # What the fast tier runs of suites that do not look at EVIS_TEST_TIER: these classes, or nothing if it says None. The full tier always runs everything.
@@ -102,6 +109,19 @@ FAST = {
 }
 
 
+# Suites with a folder in target/ that has the same name in every process, which two classes at the same time might empty for each other. These here have been looked
+# at, all other suites like that stay whole. ({variable: a folder for each shard}, what has to be made once before the shards start, since it goes into a common folder)
+FOLDERS = {
+    "test_evis_blackboard_wiring": ({}, "import test_evis_blackboard_router as t; t.contracts()"),  # two at once delete each other's contracts, and nobody would notice
+    "test_evis_fast_solver": ({}, ""),  # every class has names of its own in it
+    "test_evis_seq_plugin": ({"EVIS_SEQ_TEST_WORK": "target/e1-seq-test-{}"}, "import test_evis_seq_plugin as t; t.plugin()"),
+    "test_pare_contract": ({}, ""),  # the class it is asked for is in the name of its folder
+    "test_pare_opt_parsers_gate": ({"PARE_PARSERS_WORK": "target/pare-parsers-gate-test-{}"}, ""),
+    "test_pare_opt_x86_v3_crc": ({}, "from pare_opt_x86 import proofs; proofs.ensure()"),  # folders with the names of the classes
+}
+ASKED = {"test_pare_contract": ".{}."}  # how to ask for one class, if not by its name. This one takes any part of the name of a test
+
+
 def suites(names=(), folder=TOOLS):
     """The files, in the order of their names. A name may be a file, a suite, or a part of one that fits only one suite."""
     found = {f.stem: f for p in PATTERNS for f in sorted(folder.glob(p))}
@@ -127,6 +147,121 @@ def classes(path):
             if known[node.name] and node.bases:  # without a base it is a part of others
                 out.append(node.name)
     return out
+
+
+# Prints what unittest finds in a suite: [can it be taken apart by class?, {class: tests}, the scripts for plugins that its modules name]
+FIND = r"""
+import collections, importlib, json, os, re, sys, unittest
+path = sys.argv.pop(1)
+sys.argv[0] = path
+sys.path.insert(0, os.path.dirname(path))
+suite = importlib.import_module(os.path.basename(path)[:-3])
+found, good, todo = collections.Counter(), not hasattr(suite, "load_tests"), [unittest.defaultTestLoader.loadTestsFromModule(suite)]
+while todo:
+    t = todo.pop()
+    if isinstance(t, unittest.TestSuite):
+        todo += t
+    else:
+        good = good and getattr(suite, type(t).__name__, None) is type(t)
+        found[type(t).__name__] += 1
+files = {f for m in list(sys.modules.values()) if (f := getattr(m, "__file__", None)) and f.startswith(os.path.dirname(path)) and f.endswith(".py")}
+scripts = {s for f in files for s in re.findall(r"\bbuild\w*\.sh\b", open(f, encoding="utf-8").read())}
+print("\n" + json.dumps([good, found, sorted(scripts)]))
+"""
+
+
+def loaded(path, env=None):
+    """({class: number of tests} as unittest finds them, names of scripts that build plugins). None if the suite does not load, or is not simply the sum of its classes."""
+    try:
+        r = subprocess.run([sys.executable, "-B", "-c", FIND, path], cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, preexec_fn=quiet)
+        good, found, scripts = json.loads(r.stdout.splitlines()[-1])
+    except (subprocess.TimeoutExpired, ValueError, IndexError):
+        return None
+    return (found, scripts) if good and not r.returncode else None
+
+
+def fixed_folder(path):
+    """Does a suite, or one that it is made from, keep its files in a folder of target/ that has the same name in every process? Not if there is a line
+    that makes one for this process in it."""
+    todo, seen, texts = [path], set(), []
+    while todo:
+        if (f := todo.pop()) not in seen and f.exists():
+            seen.add(f)
+            texts.append(f.read_text(encoding="utf-8"))
+            todo += [path.with_name(f"{n}.py") for n in re.findall(r"^\s*(?:import|from) (test_\w+)", texts[-1], re.M)]
+    return any(not re.search(rf"\b{name}\b.*\b(getpid|mkdtemp|TemporaryDirectory)\(", t) for t in texts for name in re.findall(r"""^(?:\w+\.)?([A-Z_]\w*)\b.*=.*["']target["'/]""", t, re.M))
+
+
+def apart(chosen, before, env, jobs):
+    """(what to run, {name of a shard: (its suite, class, tests, variables)}, {suite: why it stays whole}). `chosen` and the first result: rows of (name, file, arguments, note)."""
+    slow = [c for c in chosen if not c[2] and before.get(timed(c), 0) > SHARD_THRESHOLD_S]
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        found = dict(zip((c[0] for c in slow), pool.map(lambda c: loaded(c[1], env), slow)))
+    whole, built = {}, set()
+    for name, path, *_ in slow:
+        if found[name] is None:
+            whole[name] = "unittest does not see it as the sum of its classes"
+        elif len(found[name][0]) < 2:
+            whole[name] = "it has only one class"
+        elif name not in FOLDERS and fixed_folder(path):
+            whole[name] = "its classes would share a folder, see FOLDERS"
+        elif not prepared(name, set(found[name][1]) - built, env):
+            whole[name] = "what its classes share could not be made"
+        else:
+            built |= set(found[name][1])
+    out, shards = [], {}
+    for c in chosen:
+        name, path, _, note = c
+        if name not in found or name in whole:
+            out.append(c)
+            continue
+        for k, tests in found[name][0].items():
+            out.append((f"{name}.{k}", path, (ASKED.get(name, "{}").format(k),), note))
+            shards[f"{name}.{k}"] = name, k, tests, {v: x.format(k) for v, x in FOLDERS.get(name, ({}, ""))[0].items()}
+    return out, shards, whole
+
+
+def prepared(suite, scripts, env):
+    """Make what all shards of a suite would ask for at the same time: the plugins, since some of the `scripts` that build them have no lock and write to one name,
+    and what FOLDERS says. If it is there already this takes no time. Another evis_test.py in this checkout waits meanwhile."""
+    jobs = [["bash", f] for s in sorted(scripts) if (f := ROOT / "llvm-plugin" / s).is_file() and "flock" not in f.read_text(encoding="utf-8")]
+    if first := FOLDERS.get(suite, ({}, ""))[1]:
+        jobs.append([sys.executable, "-B", "-c", f"import sys; sys.path.insert(0, {str(TOOLS)!r}); {first}"])
+    if not jobs:
+        return True
+    (ROOT / "target/evis-test").mkdir(parents=True, exist_ok=True)
+    with open(ROOT / "target/evis-test/prepare.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for j in jobs:
+            r = subprocess.run(j, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, preexec_fn=quiet)
+            if r.returncode:
+                print(f"{suite}: {' '.join(map(str, j))[:200]}\n{r.stderr.strip()[-600:]}", flush=True)
+                return False
+    return True
+
+
+def count_shard(row, shard):
+    """Did a shard run all of its tests? A class that is skipped as a whole runs none, which is right."""
+    suite, _, tests, _ = shard
+    row["shard_of"] = suite
+    if row["status"] == "NO TESTS" and row["skipped"]:
+        row["status"] = "ok"
+    elif row["status"] == "ok" and (row["tests"] or 0) < tests:
+        row["status"] = f"LOST TESTS ({row['tests']} of {tests})"
+    return row
+
+
+def put_together(rows):
+    """One line for each suite that was taken apart. If all of its classes were skipped, it has not passed: in one piece it would not have either."""
+    said = []
+    for suite in dict.fromkeys(r["shard_of"] for r in rows if "shard_of" in r):
+        mine = [r for r in rows if r.get("shard_of") == suite]
+        if not any(r["tests"] for r in mine):
+            for r in mine:
+                r["status"] = "NO TESTS" if r["status"] == "ok" else r["status"]
+        last = max(mine, key=lambda r: r["seconds"])
+        said.append(f"{suite} in {len(mine)} shards: {sum(r['tests'] or 0 for r in mine)} tests, {sum(r['seconds'] for r in mine):.1f} s in all, the longest {last['seconds']:.1f} s ({last['suite'].split('.')[-1]})")
+    return said
 
 
 def reads_tier(path):
@@ -364,9 +499,14 @@ def compare(rows, tier):
     return rows
 
 
+def timed(c):
+    """The name under which the history has the time of (name, file, arguments, note)"""
+    return f"{c[0]} {c[3]}".strip()
+
+
 def slowest_first(chosen, before):
     """The order in which the suites start. Those that nobody has timed come first: they may be the longest."""
-    return sorted(chosen, key=lambda c: -before.get(f"{c[0]} {c[3]}".strip(), float("inf")))
+    return sorted(chosen, key=lambda c: -before.get(timed(c), float("inf")))
 
 
 def side_by_side(jobs, workers, suites):
@@ -381,8 +521,8 @@ def leaderboard(rows, tier, wall):
         change = f"(x{r['seconds'] / r['before']:.2f})" if r.get("before") else ""
         lines.append(f"{r['suite']:34}{r['seconds']:9.1f}{r['seconds'] / total:7.0%}  {(format(r['before'], '.1f') + ' ->') if r.get('before') else 'new':>10} {change:8} {r['tests'] if r['tests'] is not None else '-':>6}  {r['status']}"
                      + (f", {r['skipped']} skipped" if r["skipped"] else "") + (" SLOWER" if r.get("slower") else "") + (f"  [{r['note']}]" if r["note"] else ""))
-    bad = [r["suite"] for r in rows if r["status"] != "ok"]
-    lines.append(f"{'all':34}{total:9.1f}         {wall:.1f} s on the clock, tier {tier}, {len(rows) - len(bad)} of {len(rows)} suites passed")
+    every, bad = ({r.get("shard_of", r["suite"]) for r in some} for some in (rows, [r for r in rows if r["status"] != "ok"]))
+    lines.append(f"{'all':34}{total:9.1f}         {wall:.1f} s on the clock, tier {tier}, {len(every) - len(bad)} of {len(every)} suites passed")
     return "\n".join(lines)
 
 
@@ -398,6 +538,7 @@ def main(argv):
     p.add_argument("--changed", nargs="?", const="HEAD", metavar="REF")
     p.add_argument("--timeout", type=float)
     p.add_argument("--by-class", action="store_true")
+    p.add_argument("--no-shard", action="store_true")
     p.add_argument("--list", action="store_true")
     a = p.parse_args(argv)
     if a.workers < 1 or a.jobs != "auto" and not 1 <= a.jobs <= a.workers:
@@ -415,9 +556,11 @@ def main(argv):
         chosen = [(f"{s}.{c}" if c else s, f, (c,) if c else (), "") for s, f in chosen.items() for c in classes(f) or [None]]
     else:
         chosen = [(s, f, *selection(s, f, tier)) for s, f in chosen.items()]
+    with history() as known:
+        before = dict(known.get(tier, {}))
     if a.list:
-        for name, _, _, note in chosen:
-            print(f"{name:34} {note or 'whole'}")
+        for c in chosen:
+            print(f"{c[0]:34} {c[3] or 'whole'}")
         return 0
     left_out = [s for s, _, args, _ in chosen if args is None and not a.suite]
     chosen = [(s, f, args or (), note if args is not None else "asked for by name") for s, f, args, note in chosen if s not in left_out]
@@ -426,30 +569,37 @@ def main(argv):
             print(f"Nothing of them is in this tier: {', '.join(left_out)}")
             return 0
         raise SystemExit("no suites")
-    a.jobs = side_by_side(a.jobs, a.workers, len(chosen))
     logs = ROOT / "target/evis-test" / tier
     logs.mkdir(parents=True, exist_ok=True)
-    with history() as known:
-        before = dict(known.get(tier, {}))
-    start, say = time.monotonic(), threading.Lock()
+    start, say, shards, whole = time.monotonic(), threading.Lock(), {}, {}
     with tempfile.TemporaryDirectory(prefix="fresh-", dir=logs.parent) as empty:
-        env = environment(tier, max(1, a.workers // a.jobs), Path(empty) if a.fresh else None)
+        fresh = Path(empty) if a.fresh else None
+        if (most := side_by_side(a.jobs, a.workers, a.workers)) > 1 and not (a.no_shard or a.by_class):
+            chosen, shards, whole = apart(chosen, before, environment(tier, a.workers, fresh), most)
+        a.jobs = side_by_side(a.jobs, a.workers, len(chosen))
+        env = environment(tier, max(1, a.workers // a.jobs), fresh)
 
         def one(item):
-            r = run(*item, env, a.timeout or patience(tier, item[3], before.get(f"{item[0]} {item[3]}".strip())), logs)
+            shard = shards.get(item[0])
+            last = before.get(timed(item), before.get(timed((shard[0], *item[1:]))) if shard else None)  # a shard that is new here may take as long as all of them did
+            r = run(*item, {**env, **(shard[3] if shard else {})}, a.timeout or patience(tier, item[3], last), logs)
+            if shard:
+                count_shard(r, shard)
             with say:
                 print(f"{r['suite']:34}{r['seconds']:9.1f} s  {r['status']}", flush=True)
             return r
 
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
-            rows = compare(list(pool.map(one, slowest_first(chosen, before))), tier)
+            rows = list(pool.map(one, slowest_first(chosen, before)))
+        said = put_together(rows)
+        rows = compare(rows, tier)
     wall = time.monotonic() - start
-    print("\n" + leaderboard(rows, tier, wall))
+    print("\n" + "\n".join([leaderboard(rows, tier, wall), *said, *(f"{s} stays in one piece: {why}" for s, why in whole.items())]))
     if left_out:
         print(f"Not in the fast tier, so not run: {', '.join(left_out)}")
     if untouched:
         print(f"Cannot see the change, so not run: {', '.join(untouched)}")
-    (logs / "results.json").write_text(json.dumps({"tier": tier, "workers": a.workers, "jobs": a.jobs, "fresh": a.fresh, "left_out": left_out, "changed": a.changed, "untouched": untouched, "wall": round(wall, 1), "suites": rows}, indent=1) + "\n")
+    (logs / "results.json").write_text(json.dumps({"tier": tier, "workers": a.workers, "jobs": a.jobs, "fresh": a.fresh, "left_out": left_out, "changed": a.changed, "untouched": untouched, "whole": whole, "wall": round(wall, 1), "suites": rows}, indent=1) + "\n")
     for r in rows:
         if r["status"] != "ok":
             tail = Path(r["log"]).read_text(encoding="utf-8", errors="replace").splitlines()[-12:]
