@@ -1,0 +1,19 @@
+--- a/tools/pare_contract/verify.py
++++ b/tools/pare_contract/verify.py
+@@ -23,6 +23,7 @@
+ import time
+ from dataclasses import dataclass, field
+ 
++from pare_alive2 import noundef_gate
+ from . import fingerprint
+ from .schema import BULK, CALLS, COPIES, IEEE, full, global_name, guarded, results, straight, streams
+ from .solvers import InBitwuzla, Session, Unsupported, _entries, _linear_table, refute, smtlib  # noqa: F401
+@@ -844,6 +845,8 @@
+                 continue
+             if n["op"] in IEEE or n["op"] == "undef":  # nnan and ninf are promises as well
+                 gone[j] = b.const(1, 1)
++            elif "a" not in n and noundef_gate.promised(self.c, j) is False:  # an argument, a load, a result or a phi that nobody says is initialized
++                gone[j] = b.const(1, 1)
+             elif n["op"] == "livein":
+                 d = self.c["live_ins"][n["x"]]["def"] if n["x"] not in self.live else None
+                 gone[j] = None if d is None else self.no_value(d, {}, None)

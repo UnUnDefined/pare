@@ -1,11 +1,12 @@
 // json_emit.cpp - the contract as JSON. docs/layer1_region_contract_report.md describes the format.
 
-#include "contract_internal.h"
+#include "ir_lift.h"
 
 #include "llvm/Support/Path.h"
 #include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/MemorySSA.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Dominators.h"
@@ -30,8 +31,8 @@ void Extractor::fastMathList(Json &J, unsigned Flags) {
 void Extractor::writeNodes(Json &J) {
   static const std::pair<unsigned, const char *> Names[] = {
       {NUW, "nuw"}, {NSW, "nsw"}, {Exact, "exact"}, {Disjoint, "disjoint"},
-      {NNeg, "nneg"}, {SameSign, "samesign"}, {InBounds, "inbounds"}};
-  constexpr unsigned Plain = NUW | NSW | Exact | Disjoint | NNeg | SameSign | InBounds;
+      {NNeg, "nneg"}, {SameSign, "samesign"}, {InBounds, "inbounds"}, {MaybeUndef, "maybe_undef"}};
+  constexpr unsigned Plain = NUW | NSW | Exact | Disjoint | NNeg | SameSign | InBounds | MaybeUndef;
   J.attributeArray("nodes", [&] {
     for (const Node &X : G.N) // this and the roles are most of the output
       J.object([&] {
@@ -94,18 +95,26 @@ void Extractor::place(Json &J, StringRef Key, const Value *V) {
     });
 }
 
+// A pointer that breaks `nonnull` or `align` is poison, no more. Only with noundef is it known to keep them.
 void Extractor::pointerAttributes(Json &J, const Value *V, bool Holds) {
   if (!V->getType()->isPointerTy())
     return;
+  if (!Holds) // whoever says so leaves out writeRange as well
+    J.attribute("noundef", neverPoison(*this, V));
+  Holds &= isGuaranteedNotToBeUndefOrPoison(V);
   bool CanBeNull = true, CanBeFreed = true;
   uint64_t D = V->getPointerDereferenceableBytes(DL, CanBeNull, &CanBeFreed);
+  if (CanBeFreed && (L || Seg)) // the promise is about the start of the function, and the region starts later
+    D = 0;
   J.attribute("dereferenceable", int64_t(CanBeNull ? 0 : D));
   J.attribute("dereferenceable_or_null", int64_t(CanBeNull ? D : 0));
-  J.attribute("align", int64_t(V->getPointerAlignment(DL).value()));
+  J.attribute("can_be_freed", V->canBeFreed()); // LLVM itself takes dereferenceable to hold in the whole function anyway
+  bool Promise = isa<Argument, LoadInst, CallBase>(V);
+  J.attribute("align", Promise && !Holds ? int64_t(1) : int64_t(V->getPointerAlignment(DL).value()));
   bool NoAlias = false, NonNull = false, ReadOnly = false, WriteOnly = false;
   if (auto *A = dyn_cast<Argument>(V)) {
     NoAlias = A->hasNoAliasAttr();
-    NonNull = A->hasNonNullAttr(false);
+    NonNull = A->hasNonNullAttr(/*AllowUndefOrPoison=*/true); // see Holds
     ReadOnly = A->onlyReadsMemory();
     WriteOnly = A->hasAttribute(Attribute::WriteOnly);
   } else if (auto *C = dyn_cast<CallBase>(V)) {
@@ -198,6 +207,8 @@ void Extractor::writeArguments(Json &J) {
             J.attribute("nonnull", false);
           if (W.size() == 1)
             writeRange(J, &A);
+          else
+            J.attribute("noundef", neverPoison(*this, &A));
         });
     }
   });
@@ -226,6 +237,8 @@ void Extractor::writeFunction(Json &J) {
           }
           J.attribute("addr", X.Addr);
           J.attribute("value", X.Val);
+          if (StringRef(X.Kind) == "load")
+            J.attribute("noundef", neverPoison(*this, X.I));
           J.attribute("bytes", int64_t(X.Bytes));
           J.attribute("object", object(X.Object));
           optNode(J, "object_offset", X.ObjectOffset);
@@ -248,8 +261,18 @@ void Extractor::writeFunction(Json &J) {
   });
 }
 
+// Also says whether the value is one at all. No "noundef" means the same as false.
 void Extractor::writeRange(Json &J, const Value *V) {
-  if (auto R = rangeOf(V))
+  J.attribute("noundef", neverPoison(*this, V));
+  std::optional<ConstantRange> R = rangeOf(V);
+  if (!R && L && V->getType()->isPointerTy() && isGuaranteedNotToBeUndefOrPoison(V)) { // not null, for readers that only look here
+    auto *A = dyn_cast<Argument>(V);
+    auto *C = dyn_cast<CallBase>(V);
+    auto *I = dyn_cast<LoadInst>(V);
+    if (A ? A->hasNonNullAttr(/*AllowUndefOrPoison=*/true) : C ? C->isReturnNonNull() : I && I->hasMetadata(LLVMContext::MD_nonnull))
+      R = ConstantRange(APInt(64, 1), APInt(64, 0));
+  }
+  if (R)
     J.attributeArray("range", [&] {
       J.value(toString(R->getLower(), 10, false));
       J.value(toString(R->getUpper(), 10, false));
@@ -382,6 +405,7 @@ Json Extractor::json(StringRef Id, unsigned Index, OptimizationLevel Level, bool
             J.object([&] {
               J.attribute("node", P.Node);
               J.attribute("ptr", P.P->getType()->isPointerTy());
+              J.attribute("noundef", neverPoison(*this, P.P));
               if (sink().Blocks)
                 place(J, "made_at", P.P);
               J.attribute("init", P.Init);
@@ -570,6 +594,11 @@ void Extractor::writeEffects(Json &J) {
         J.attribute("volatile", false);
         J.attribute("atomic", false);
         J.attribute("per_iteration_noalias_metadata", E.ScopedNoAlias);
+        if (!E.Store || E.Call >= 0) { // about what it gives: the value of a load, all results of a call
+          bool Loads = Op == "load" || Op == "lut"; // a call can load too, to copy or to compare, and may meet anything then
+          bool Known = E.I && (Loads ? isa<LoadInst>(E.I) : isa<CallBase>(E.I) && (E.Call < 0 || Calls[size_t(E.Call)].Fn));
+          J.attribute("noundef", Known && neverPoison(*this, E.I));
+        }
         if (E.Call >= 0)
           return writeLoopCall(J, Calls[size_t(E.Call)]);
         bool Plain = Op == "load" || Op == "store", Compare = Op == "mem_compare";

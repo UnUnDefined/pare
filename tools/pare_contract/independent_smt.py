@@ -28,6 +28,13 @@ Values that the source leaves open (a flag that does not hold, a shift by too mu
 exceptions. A `freeze` of such a value is a free symbol. And an instruction may differ from the expression it covers where that
 has no value: such claims are agreed on with a note, because the checker does not say what they rest on. Reading a table outside
 its bounds gives an unknown value.
+
+What comes from outside. An argument, a loaded value or the result of a call may be undef or poison unless the contract says
+`noundef`, and silence is no promise. Then its `range` and `nonnull` are not used, since LLVM only makes the value poison where
+they do not hold. A freeze of anything made from it is a free symbol, one for every freeze and never one for two. A
+freeze of a value that may be missing has to carry a number of its own (`x`) if it is used more than once: without one, two freezes
+of the source may have become one node, and the claim is not looked at. `needs` lists, after `check`, what an agreed claim takes for granted and the
+contract does not promise: that a value used more than once is one value, and that the two sides of an `or disjoint` are disjoint.
 """
 import argparse
 import collections
@@ -335,6 +342,10 @@ def flag_holds(op, flag, w, a):
         return both(test("bvult", y, num(w, w)), eq(app("bvlshr" if flag == "nuw" else "bvashr", app("bvshl", x, y), y), x)) if w > 1 else None
     if op == "or" and flag == "disjoint":
         return eq(app("bvand", x, y), num(w, 0))
+    if flag == "exact" and op in ("lshr", "ashr"):  # no set bit is lost
+        return both(test("bvult", y, num(w, w)), eq(app("bvshl", app("bvlshr", x, y), y), x)) if w > 1 else None
+    if flag == "exact" and op in ("udiv", "sdiv"):
+        return eq(app("bvurem" if op == "udiv" else "bvsrem", x, y), num(w, 0))
     if op == "zext" and flag == "nneg":
         return test("bvsge", x, num(x.w, 0))
     if op == "trunc" and flag in ("nuw", "nsw"):
@@ -385,7 +396,10 @@ class Turn:
             return self.s.free(f"float{j}{self.data}", n["w"])
         if n["op"] == "freeze":  # any value will do if there is none, but the same one for everybody
             x, left = self.memo[n["a"][0]], self.undefined(n["a"][0], True)
-            return x if left is None else pick(on(left), self.s.free(f"frozen{j}{self.data}", n["w"]), x)
+            if left is None:
+                return x
+            need(n.get("x") is not None or self.uses(j) < 2, "a freeze without a number that is used more than once: it may be two of them")
+            return pick(on(left), self.s.free(f"frozen{j}{self.data}", n["w"]), x)
         return operator(self.s, n["op"], n["w"], [self.memo[k] for k in n["a"]])
 
     def undefined(self, i, doubt=False):
@@ -397,7 +411,7 @@ class Turn:
         while stack:
             j = stack[-1]
             n = self.nodes[j]
-            d = self.c["live_ins"][n["x"]]["def"] if doubt and n["op"] == "livein" else None
+            d = self.c["live_ins"][n["x"]]["def"] if doubt and n["op"] == "livein" and not self.c["live_ins"][n["x"]].get("noundef") else None
             below = [d] if d is not None else [] if n["op"] == "freeze" or n["op"] in FLOATS else n.get("a", [])
             todo = [k for k in below if k not in known]
             if j in known or not todo:
@@ -405,11 +419,41 @@ class Turn:
                     if d is not None:
                         known[j] = known[d]
                     else:
-                        some = (self.breaks(n, [self.memo[k] for k in below], [known[k] for k in below], doubt) if below else []) or ["true"] * (doubt and (n["op"] == "undef" or n["op"] in FLOATS))
+                        some = (self.breaks(n, [self.memo[k] for k in below], [known[k] for k in below], doubt) if below else []) or ["true"] * (doubt and (n["op"] in FLOATS or not below and self.missing(n)))
                         known[j] = self.s.call(bit(either(*some)), f"{'doubt' if doubt else 'open'}{j}{self.tag}") if some else None
                 stack.pop()
             stack += todo if j not in known else []
         return known[i]
+
+    def uses(self, i):
+        """In how many places is node i looked at, by other nodes or by what the turn does?"""
+        c = self.c
+        out = [k for n in self.nodes for k in n.get("a", ())] + [p["next"] for p in c["body"].get("phis", ())]
+        for e in c["effects"]:
+            out += [e.get(k) for k in ("guard", "addr", "value", "val", "len", "dst", "src", "ptr", "lhs", "rhs")] + e.get("args", []) + e.get("exits", [])
+        for x in c["exits"]:
+            out += [x["cond"], *x.get("values", ()), *(k for ks in x.get("live_outs", ()) for k in (ks if isinstance(ks, list) else [ks]))]
+        return out.count(i)
+
+    def missing(self, n):
+        """May this value from outside the turn be undef or poison, as far as the contract says?"""
+        op, x, c = n["op"], n.get("x"), self.c
+        if op in ("arg", "livein", "load", "mem_result"):
+            of = {"arg": c.get("args") or (c.get("function") or {}).get("args") or [], "livein": c.get("live_ins", [])}.get(op, c["effects"])[x:x + 1]
+            if op == "load" and c["footprint"]["ranges"][x]["kind"] == "lut" and c["globals"][of[0]["global"]]["bytes"] is not None:
+                return False  # the bytes are there to see, and a read outside them has a symbol of its own already
+            return not (of and of[0].get("noundef"))
+        if op == "oload":
+            return not c["function"]["effects"][x].get("noundef")
+        if op == "phi":
+            return not c["body"]["phis"][x].get("noundef")
+        if op == "call_out":
+            return not any(e.get("noundef") for e in c["effects"] if any(c["body"]["nodes"][k] is n for k in e.get("returns", ())))
+        if op == "freeze":
+            return False  # that is what it is for
+        if op == "opaque":
+            return c["body"]["opaque"][x] != "alloca"
+        return op not in ("const", "global", "iter", "call_exit")
 
     @staticmethod
     def breaks(n, a, left, doubt):
@@ -573,6 +617,7 @@ class Claims:
         self.k = self.s.free("K", 64) if self.loop else None
         self.affine, self.counts, self.tags, self.kept = set(), [], 0, {}
         self.did = []  # effects that are not written out: what they were given, and the memory after them
+        self.needs = []  # what the last claim takes for granted
         self.start = self.first = Turn(self, "_a")  # `start` is only asked for what the turn does not change
         self.entry = self.at_entry()
         if self.loop:
@@ -625,10 +670,11 @@ class Claims:
         for i, a in enumerate(c.get("args") or f.get("args") or ()):
             if a["w"] and any(n["op"] == "arg" and n["x"] == i for n in c["body"]["nodes"]):
                 x = self.s.free(f"arg{i}", a["w"])
-                out += [f"(not {eq(x, num(x.w, 0))})"] if a["nonnull"] else []
-                out += self.within(x, a.get("range"))
+                if a.get("noundef"):  # else it is poison where that does not hold, and nobody has to notice
+                    out += [f"(not {eq(x, num(x.w, 0))})"] if a["nonnull"] else []
+                    out += self.within(x, a.get("range"))
         for live in c.get("live_ins", ()):
-            out += self.within(v(live["node"]), live.get("range"))
+            out += self.within(v(live["node"]), live.get("range")) if live.get("noundef") else []
         return out
 
     def within(self, x, r):
@@ -669,7 +715,7 @@ class Claims:
     # -- claims ----------------------------------------------------------------------------------
     def check(self, kind, claim, what=None, requires=None):
         """(answer, why). `what` and `requires` are what the checker wrote next to its proof, if there is one."""
-        self.note = ""
+        self.note, self.needs = "", []
         try:
             self.possible(self.known(self.first))
             if kind == "DeadGuard":
@@ -734,6 +780,67 @@ class Claims:
                 raise
             self.valid(either(on(left), eq(got, want)), t.inside, claim["op"])
             self.note = OPEN
+            self.overlaps(claim["root"], leaves)
+
+    def overlaps(self, root, leaves=()):
+        """`or disjoint` below a node: is it shown that the two sides have no bit in common? If not, the claim needs it."""
+        nodes, t = self.c["body"]["nodes"], self.first
+        for i in sorted(below(nodes, root, leaves)):
+            if nodes[i]["op"] == "or" and "disjoint" in nodes[i].get("f", ()):
+                a = [t.value(k) for k in nodes[i]["a"]]
+                if not self.follows(flag_holds("or", "disjoint", nodes[i]["w"], a), self.known(t)):
+                    self.needs.append(f"node {i}: nodes {nodes[i]['a'][0]} and {nodes[i]['a'][1]} have no bit in common")
+
+    def looked_at_twice(self, c, roots):
+        """What may be undef, and is used more than once below these nodes of contract c. Each use may see another value."""
+        nodes, uses = c["body"]["nodes"], collections.Counter()
+        cone = set().union(*(below(nodes, i) for i in roots)) if roots else set()
+        for i in roots:
+            uses[i] += 1
+        for i in cone:
+            uses.update(nodes[i].get("a", ()))
+        t = Turn(self, self.tag())
+        t.c, t.nodes = c, nodes
+        return [f"{nodes[i]['op']} {nodes[i].get('x')} is initialized" for i in sorted(cone) if uses[i] > 1 and "a" not in nodes[i] and nodes[i]["op"] != "undef" and t.missing(nodes[i])]
+
+    def lets_through(self, a, b, facts):
+        """What may be poison and spoils a result of the second function where it does not spoil the first: a `select` does not mind what
+        the side that it does not take is, and the same thing written as an `and` does."""
+        out, nodes = [], b.nodes
+        for i in sorted(set().union(*(below(nodes, k) for e in b.c["returns"] for k in b.c["exits"][e]["values"]))):
+            n = nodes[i]
+            said = f"{n['op']} {n.get('x')} is initialized"
+            if "a" in n or said in self.needs or not b.missing(n):
+                continue
+            here = next((j for j, m in enumerate(a.nodes) if (m["op"], m.get("x")) == (n["op"], n.get("x"))), None)
+            old = self.spoiled(a, here, True) if here is not None else ["false"] * len(self.c["exits"][self.c["returns"][0]]["values"])
+            if not all(self.follows(when(y, x), facts) for x, y in zip(old, self.spoiled(b, i, False))):
+                out.append(said)
+        return out
+
+    def spoiled(self, t, leaf, careful):
+        """For each result: is it poison if this leaf is, or does the function branch on poison before? `careful`: an `and` or `or` of
+        conditions may have been a select, so one side is not enough."""
+        bad = {}
+
+        def of(i):
+            for j in sorted(below(t.nodes, i)):
+                n = t.nodes[j]
+                p = [bad[k] for k in n.get("a", ())]
+                if j in bad:
+                    continue
+                if j == leaf:
+                    now = "true"
+                elif n["op"] == "freeze" or all(x == "false" for x in p):
+                    now = "false"
+                elif n["op"] == "ite":
+                    now = either(p[0], f"(ite {on(t.value(n['a'][0]))} {p[1]} {p[2]})")
+                else:
+                    now = both(*p) if careful and n["w"] == 1 and n["op"] in ("and", "or") else either(*p)
+                bad[j] = now if now in ("true", "false") else on(self.s.call(bit(now)))
+            return bad[i]
+        exits = [t.c["exits"][i] for i in t.c["returns"]]
+        return [either(*(both(on(t.value(x["cond"])), either(of(x["cond"]), of(x["values"][k]))) for x in exits)) for k in range(len(exits[0]["values"]))]
 
     def unknown_memory(self, t, j, e, before):
         """Memory after an effect that is not written out, for example a copy whose length is not a constant. If the other function
@@ -756,6 +863,7 @@ class Claims:
         if any(n["op"] in ("undef", "opaque") or n["op"] in FLOATS for n in other["body"]["nodes"]):
             raise Refuted("the replacement contains an unknown value")
         need(not any(n["op"] == "opaque" or n["op"] in FLOATS for n in self.c["body"]["nodes"]), "places on the stack")
+        self.needs = self.looked_at_twice(other, [n for i in other["returns"] for n in other["exits"][i]["values"]])
         b = Turn(self, self.tag(), arrays=True)
         b.c, b.nodes, b.named = other, other["body"]["nodes"], True
         back_b, results_b = self.returned(b)
@@ -781,6 +889,7 @@ class Claims:
         self.valid(f"(= {back_a} {back_b})", facts, "it returns when the other does not")
         for x, y in zip(results_a, results_b):
             self.valid(eq(x, y), [*facts, back_a], "another result", exactly=not (a.rough or b.rough))
+        self.needs += self.lets_through(a, b, [*facts, back_a])
         at = self.s.free("somewhere", 64)
         after = [t.memory(len(t.c["effects"])) for t in (a, b)]
         self.valid(f"(= (select {after[0]} {at.s}) (select {after[1]} {at.s}))", facts, "other memory afterwards", not (a.rough or b.rough))
@@ -797,14 +906,14 @@ class Claims:
         return either(*(on(t.value(x["cond"])) for x in exits)), values
 
 
-def below(nodes, i):
-    """All nodes that node i is computed from, itself included."""
+def below(nodes, i, leaves=()):
+    """All nodes that node i is computed from, itself included. Not what the leaves are made of."""
     out, stack = set(), [i]
     while stack:
         j = stack.pop()
         if j not in out:
             out.add(j)
-            stack += nodes[j].get("a", ())
+            stack += nodes[j].get("a", ()) if j not in leaves else ()
     return out
 
 
