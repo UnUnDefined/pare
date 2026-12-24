@@ -7,7 +7,12 @@
 // is: "these K turns happen, none of them leaves the loop, and this is what they do".
 //
 // PEELING. A search that ends after three bytes must not pay for a vector. With `peel` = P, P plain copies of a turn go in front of the test, so a
-// search that ends within P turns runs the instructions of the original loop and no others.
+// search that ends within P turns runs the instructions of the original loop and no others. The copies are for long texts that stop early. A text that
+// is too short for the kernel gets nothing from them, and LLVM makes worse code of them than of the loop. So if a search begins where its text
+// begins (`Length::Whole`), a first test sends a short text straight to the untouched loop, past the copies. A search from somewhere inside a text is
+// another matter: much is left behind it, it ends at the next delimiter, and the test would only cost. There the copies come first. A loop that can
+// never take `min` turns, as the one for the last n & 7 bytes, is not touched at all: LLVM unrolls it completely, which it may not do with a loop
+// that we have changed.
 //
 // WHY IT MAY BE BELIEVED. A plan entry is only a hint. Whatever it says is derived again here from the IR:
 //   * `Turn` executes one turn with linear forms for the counters and constants for the bytes that matter. It must understand every instruction on
@@ -25,8 +30,12 @@
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/ScalarEvolutionExpressions.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/InlineAsm.h"
@@ -501,6 +510,44 @@ Value *tableHolds(IRBuilder<> &B, Value *Base, function_ref<std::optional<uint8_
   return B.CreateICmpEQ(B.CreateBitCast(Differs, I256), ConstantInt::get(I256, 0));
 }
 
+// What LLVM knows about the number of turns
+struct Length {
+  unsigned Most = 0;  // it is never more than this. 0 if LLVM does not know
+  bool Whole = false; // it depends on one number, and that does not move with a loop around this one: the length of a text, searched from its beginning
+};
+
+Length lengthOf(const Site &S) {
+  TargetLibraryInfoImpl Impl(S.F.getParent()->getTargetTriple());
+  TargetLibraryInfo TLI(Impl, &S.F);
+  AssumptionCache AC(S.F);
+  ScalarEvolution SE(S.F, TLI, AC, S.DT, S.LI);
+  struct Numbers { // in a formula
+    const Loop &L;
+    SmallPtrSet<const Value *, 4> All;
+    bool Move = false;
+    bool follow(const SCEV *X) {
+      if (auto *U = dyn_cast<SCEVUnknown>(X)) {
+        All.insert(U->getValue());
+        auto *P = dyn_cast<PHINode>(U->getValue());
+        for (const Loop *Outer = L.getParentLoop(); P && Outer; Outer = Outer->getParentLoop())
+          Move |= P->getParent() == Outer->getHeader();
+      }
+      Move |= isa<SCEVAddRecExpr>(X);
+      return true;
+    }
+    bool isDone() const { return false; }
+  } N{S.L, {}};
+  unsigned Counted = 0;
+  SmallVector<BasicBlock *, 4> Exits;
+  S.L.getExitingBlocks(Exits);
+  for (BasicBlock *B : Exits)
+    if (const SCEV *X = SE.getExitCount(&S.L, B); !isa<SCEVCouldNotCompute>(X)) {
+      ++Counted;
+      visitAll(X, N);
+    }
+  return {SE.getSmallConstantMaxTripCount(&S.L), Counted == 1 && N.All.size() == 1 && !N.Move};
+}
+
 bool scan(Site &S) {
   Function &F = S.F;
   Loop &L = S.L;
@@ -529,6 +576,9 @@ bool scan(Site &S) {
     return S.fail("there is no table entry of one byte where the plan says");
   if (!Load || !L.contains(Load) || !Load->getType()->isIntegerTy(8) || Load->getPointerAddressSpace())
     return S.fail("there is no load of one byte where the plan says");
+  const Length Known = lengthOf(S);
+  if (Known.Most && Known.Most < S.Entry->min())
+    return S.fail("it never takes enough turns");
 
   Counted N;
   Steps First;
@@ -591,7 +641,13 @@ bool scan(Site &S) {
   LLVMContext &X = F.getContext();
   DebugLoc Where = Load->getDebugLoc();
   const bool Far = keepsKernelsFar(S);
-  LoopGuard::markLoweredLoop(L); // now, while the LoopInfo still knows the loop
+  // Does the length come before the copies? Only if a counter knows it there. A test that is the same in every turn says nothing about it.
+  const bool Sized = Count && Known.Whole && any_of(N.Bounds, [](const Bound &E) { return E.Kind == Bound::Equal || E.Kind == Bound::Down || E.Kind == Bound::Up; });
+  // With `Sized`, `min` is asked for in front of the copies, and behind them stands what is left of it. Asked again it must be: a copy may go on
+  // behind a byte that matters, and such a turn may move the counters by more. The kernel needs one turn at least.
+  const int64_t Least = Sized ? std::max<int64_t>(S.Entry->min() - Count, 1) : S.Entry->min();
+  // Now, while the LoopInfo still knows the loop. With `Sized` every short text falls into it, past what would fill it up to a cache line.
+  LoopGuard::markLoweredLoop(L, /*DisableVectorize=*/true, /*DisableUnroll=*/true, /*AlignBytes=*/Sized ? 0 : 64);
   LoopGuard::Peeled Front;
   if (Count)
     Front = LoopGuard::peelLoop(L, unsigned(Count), S.DT, S.LI);
@@ -599,7 +655,7 @@ bool scan(Site &S) {
   IRBuilder<> B(P.Test->getTerminator());
   B.SetCurrentDebugLocation(Where);
   LinearEmitter M{B, P.At};
-  Value *Turns = N.emit(M), *Ok = B.CreateICmpUGE(Turns, B.getInt64(S.Entry->min()));
+  Value *Turns = N.emit(M), *Ok = B.CreateICmpUGE(Turns, B.getInt64(Least));
   BasicBlock *Fast = BasicBlock::Create(X, "evis.scan", &F, P.Rest), *First32 = Fast, *End = Fast;
   B.SetInsertPoint(Fast);
   if (Foreign) {
@@ -644,6 +700,21 @@ bool scan(Site &S) {
     Skipped = Both;
   }
   SmallVector<Value *, 8> Moved = P.close(Ok, First32, End, Skipped, First);
+  if (Sized) {
+    BasicBlock *Before = Front.Phis[0]->getIncomingBlock(0u); // nobody else comes to the first copy yet
+    Now Start;
+    for (auto [Q, M] : zip_equal(Front.Phis, P.Merged))
+      Start[M.first] = Q->getIncomingValue(0u);
+    Instruction *Old = Before->getTerminator();
+    IRBuilder<> A(Old);
+    A.SetCurrentDebugLocation(Where);
+    // Who has no more turns than there are copies never gets behind them.
+    Value *Long = A.CreateICmpUGE(N.emit(LinearEmitter{A, Start}), A.getInt64(std::max<int64_t>(S.Entry->min(), Count + 1)));
+    A.CreateCondBr(Long, Front.First, P.Rest);
+    Old->eraseFromParent();
+    for (auto &[Phi, M] : P.Merged)
+      M->addIncoming(Start.lookup(Phi), Before);
+  }
   if (Count && EveryTurn) {
     // This loop goes on after a byte that matters, so there may be more to skip behind it. Back to the first copy, but only if
     // the kernel was worth its cost this time and enough is left for another go. A text full of such bytes stays scalar.
@@ -1517,6 +1588,8 @@ bool crcFold(Site &S) {
   }
   if (Bytes > 64 || 64 % Bytes)
     return S.fail("blocks do not end where turns do");
+  if (const unsigned Most = lengthOf(S).Most; Most && Most < S.Entry->min())
+    return S.fail("it never takes enough turns");
 
   // The checksum: the one phi of its width that is not a counter.
   SmallVector<PHINode *, 2> State;
@@ -1611,6 +1684,7 @@ bool crcFold(Site &S) {
     DominatorTree Tree(F);
     OutlineOptions O;
     O.Suffix = "evis.crc";
+    O.PreserveMost = true; // or a short text pays for the registers that a long one needs. Not used where a vector register is live across the call
     Outliner::extractRegion(F, {Fast, Head, Body, End}, Tree, O); // if LLVM cannot, the region stays where it is, and is as right there
   }
   return true;

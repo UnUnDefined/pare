@@ -15,7 +15,8 @@ more than 1 is better. A result that differs from the plain one in a single bit 
     --flags="..."    more flags for rustc (the = is needed), --env K=V more environment for it, may be repeated
     --splits, --only, --profile    which workloads. A part of a name is enough for --only, if it fits only one
     --steps LIST     build,count,time,report if not given. `survey` and `plan` can be put in front: contracts and surveys from the cache, then
-                     the planner of the plugin (or --planner CMD with {contracts} {survey} {plan} {workers} {split} {flavour} in it)
+                     the planner of the plugin (or --planner CMD with {contracts} {survey} {plan} {workers} {split} {flavour} in it). Plans are
+                     kept as well, but not those of --planner, and none with EVIS_NO_PROOF_CACHE=1 or EVIS_FRESH=1
     --mode dev       functions at multiples of 64 bytes, 4 to 6 random orders of the functions, 5 rounds each. Stops when the 95% interval is
                      narrower than +-1.5%, or when it is clear that the ratio is more than 1.5% away from 1
     --mode final     the alignment that users get, 24 orders, processor 0, and it waits for a quiet machine
@@ -28,6 +29,7 @@ instruction sets that Valgrind cannot decode, times are taken with all that this
 gives the median of all but the first (two workloads cannot repeat and give their only run), a process that was interrupted is run again, and an order counts with the time that a fifth of its runs stay below.
 """
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -36,6 +38,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -61,7 +64,7 @@ CLOCK = {  # rounds per order, orders at least and at most, seconds of work per 
 OTHER_CODE = {"ahash"}  # computes something else than the manifest says if the processor has AES: the crate has other code for that
 ONE_RUN = {"bio_seq", "libflate_decompress"}  # these add to what is in their output already, so a second run in the same process has another result
 PLANNERS = {
-    "libevis": "{python} -B tools/evis_opt/plan.py {contracts} {survey} {plan} --workers {workers}",
+    "libevis": "{python} -B -c {watched} {contracts} {survey} {plan} --workers {workers}",  # tools/evis_opt/plan.py
     "libpare_x86_lower": "{python} -B tools/pare_opt_x86/planner.py {contracts} {survey} {plan} --workers {workers}",
     "libpare_x86_ext": "{python} -B tools/pare_opt_x86_ext/planner.py {contracts} {survey} {plan} --workers {workers}",
     "libpare_x86_parsers": "{python} -B tools/pare_opt_parsers/plan.py {contracts} {survey} -o {plan}",
@@ -173,6 +176,9 @@ class Run:
     def plan(self):
         if not hasattr(self, "surveys"):
             self.survey()
+        from evis_cache import config
+        (OUT / "plans").mkdir(parents=True, exist_ok=True)
+        jobs, kept = [], config.enabled() and "1" not in (os.environ.get("EVIS_FRESH"), os.environ.get("EVIS_FRESH_PROOFS")) and not self.a.planner
         for i, p in enumerate(self.plugins):
             command = self.a.planner or PLANNERS.get(dc.stem(p))
             if dc.stem(p) not in dc.PLUGINS:
@@ -180,14 +186,47 @@ class Run:
             if not command:
                 raise SystemExit(f"{p.name}: no planner is known for it, use --planner or --plan")
             self.plans[i] = str(OUT / "plans" / f"{{split}}-{{flavour}}-{dc.stem(p)}.json")
-            (OUT / "plans").mkdir(parents=True, exist_ok=True)
-            for (split, flavour), (contracts, lowered) in self.surveys.items():
-                values = {"python": sys.executable, "contracts": contracts, "survey": lowered[p], "plan": self.plans[i].format(split=split, flavour=flavour), "workers": self.a.workers, "split": split, "flavour": flavour}
-                env = {**os.environ, "EVIS_PLUGIN": str(Path(self.a.plugin[i]).resolve())} if dc.stem(p) == "libevis" else None  # its digests lie next to the original
-                r = subprocess.run([w.format(**values) for w in shlex.split(command)], cwd=ROOT, capture_output=True, text=True, env=env)
-                if r.returncode:
-                    raise SystemExit(f"planner for {split} {flavour}: exit code {r.returncode}\n{(r.stdout + r.stderr)[-3000:]}")
-                self.notes.append(f"plan {split} {flavour} {dc.stem(p)}: {(r.stdout.strip().splitlines() or ['nothing said'])[0]}")
+            jobs += [(i, command, split, flavour, contracts, lowered[p]) for (split, flavour), (contracts, lowered) in self.surveys.items()]
+        # Two flavours with the same contracts and the same survey need one plan, and only one of them asks for it.
+        keys = self.each(lambda j, _: dc.plan_key(j[1], j[4], j[5], self.plugins[j[0]], self.a.plugin[j[0]]) if kept else None, jobs)
+        groups = {}
+        for job, key in zip(jobs, keys):
+            groups.setdefault(key or job[:4], []).append(job)
+        said = {}
+        for rows in self.each(lambda g, n: self.one_plan(*g, n, kept), list(groups.items())):
+            said.update(rows)
+        self.notes += [f"plan {j[2]} {j[3]} {dc.stem(self.plugins[j[0]])}: {said[j[:4]]}" for j in jobs]
+
+    def one_plan(self, key, jobs, workers, kept):
+        """The plan that all of `jobs` need, put where each of them looks for it. {job: what the planner said, and whether this time}"""
+        i, command, split, flavour, contracts, survey = jobs[0]
+        name, asked = dc.stem(self.plugins[i]), []
+
+        def make(folder):
+            values = {"python": sys.executable, "watched": dc.WATCHED, "contracts": contracts, "survey": survey, "plan": folder / "plan.json", "workers": workers, "split": split, "flavour": flavour}
+            env = {**os.environ, "EVIS_PLUGIN": str(Path(self.a.plugin[i]).resolve())} if name == "libevis" else None  # its digests lie next to the original
+            r = subprocess.run([w.format(**values) for w in shlex.split(command)], cwd=ROOT, capture_output=True, text=True, env=env)
+            if r.returncode:
+                raise SystemExit(f"planner for {split} {flavour}: exit code {r.returncode}\n{(r.stdout + r.stderr)[-3000:]}")
+            (folder / "summary.txt").write_text(r.stdout)
+            asked.append(jobs[0])
+        with contextlib.ExitStack() as stack:
+            if kept:
+                entry = self.cache.planned(key, make)
+            else:
+                entry = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=OUT / "plans")))
+                make(entry)
+            first, out = ((entry / "summary.txt").read_text().strip().splitlines() or ["nothing said"])[0], {}
+            if (entry / "plan.json.late").exists():
+                first += ". A planner ran out of time, EVIS_FRESH=1 asks it again"
+            for j in jobs:
+                for f in ("plan.json", "plan.proofs.json"):
+                    if (entry / f).exists():
+                        part = OUT / "plans" / f"{j[2]}-{j[3]}-{name}{f[4:]}"
+                        shutil.copyfile(entry / f, f"{part}.{os.getpid()}")
+                        os.replace(f"{part}.{os.getpid()}", part)  # somebody may be reading the old one
+                out[j[:4]] = first + ("" if j in asked else " (known)")
+        return out
 
     def build(self):
         jobs = [(s, f) for f in self.flavours for s in self.splits]
