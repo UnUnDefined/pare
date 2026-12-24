@@ -490,32 +490,32 @@ def recognize_all(crates):
     print(f"wall {wall:.1f} s, CPU {after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime:.0f} s with 12 workers")
 
 
-def family(c, children):
-    """A region and all regions below it, as one object."""
+def family(c, children, child_summaries=None):
+    """A region and all regions below it, as one object. `child_summaries`: region id -> evis_contract RegionSummary, for any of those below."""
     from pare_contract import region
-    known = {}
+    known, child_summaries = {}, child_summaries or {}
     for name, x in children.items():
-        known[name] = region.RegionContract(x, None, known)
-    return region.RegionContract(c, None, known)
+        known[name] = region.RegionContract(x, None, known, child_summaries)
+    return region.RegionContract(c, None, known, child_summaries)
 
 
-def discover_region(c, children, seen=None):
-    """`seen`: what pare-scan saw of this region (scan.Seen)."""
+def discover_region(c, children, seen=None, child_summaries=None):
+    """`seen`: what pare-scan saw of this region (scan.Seen). `child_summaries`: what is known about the regions below it, see `family`."""
     from pare_contract import verify
     with verify.one_builder():
-        return _discover_region(c, children, seen)
+        return _discover_region(c, children, seen, child_summaries)
 
 
 SAFETY = 15  # times the budget: when the real clock ends what the counted one does not
 
 
-def _discover_region(c, children, seen):
+def _discover_region(c, children, seen, child_summaries=None):
     """Runs in a worker: everything the plug-ins of hacks.py get through the gate for one region, each plug-in with a budget of its own.
     That is counted in steps (solvers.CLOCK), so it comes out the same on a busy machine. `seconds` are real, and `overdue` says how
     often the real clock had to end something, after which nothing is remembered for others."""
     from pare_contract import branches, hacks, solvers, verify
     verify.TIMEOUT_MS, hacks.BUDGET = 2000, BUDGET
-    r, before = family(c, children), solvers.CLOCK.overdue
+    r, before = family(c, children, child_summaries), solvers.CLOCK.overdue
     r.scan = seen
 
     class Timed(hacks.Search):
@@ -547,9 +547,55 @@ def _discover_region(c, children, seen):
 
 
 def discover_one(job):
-    e, children, question, seen = job
+    e, children, question, seen, *more = job
     from pare_contract import proof_cache
-    return e, proof_cache.answer(lambda: discover_region(read_one(e), read_nested(e.file, children), seen), *question, keep=lambda r: not r["errors"] and not r["overdue"])
+    return e, proof_cache.answer(lambda: discover_region(read_one(e), read_nested(e.file, children), seen, *more), *question, keep=lambda r: not r["errors"] and not r["overdue"])
+
+
+def best_claim(row):
+    """(kind, words) of the claim in a row of `discover_region` that is worth most to whoever runs the region, or None. Only one that takes
+    nothing for granted and is about the contract as it was extracted."""
+    from evis_contract import summaries
+    good = [p for p in row["proofs"] if row["as_extracted"] and p["says"] in summaries.CLAIMS and not p["requires"]]
+    p = min(good, key=lambda p: summaries.rank(p["says"], p["what"]), default=None)
+    return p and (p["says"], {"claim": p["says"], **p["claim"]})
+
+
+class Waves:
+    """The regions of a corpus in the order in which they have to be looked at: whatever a region runs is in an earlier wave. After each wave
+    there is a summary of its regions for the next ones, except of those that can come back to themselves."""
+
+    def __init__(self, all_, some):
+        from evis_contract import summaries
+        self.all_, self.some, self.done = all_, some, {}  # `done`: digest of a region with all it runs -> RegionSummary
+        # A region is known by its digest with all that it runs: the same name can mean different functions in two modules.
+        light = [{"metadata": {"module": "", "region_id": all_.deep(e)}, "effects": [{"kind": "fn_call", "callee": all_.deep(x)} for _, x in all_.children(e) if x is not None]} for e in some]
+        g = summaries.region_graph(light)
+        self.waves, self.circular = summaries.waves_of(g), g.recursive
+        self.wanted = {k for ks in g.below for k in ks} - g.recursive
+
+    def __iter__(self):
+        return iter(self.waves)
+
+    def below(self, e):
+        """region id -> RegionSummary, of all regions below this one that have one."""
+        out, seen, stack = {}, set(), [e]
+        while stack:
+            for name, x in self.all_.children(stack.pop()):
+                if x is not None and name not in seen:
+                    seen.add(name)
+                    stack.append(x)
+                    s = self.done.get(self.all_.deep(x))
+                    if s is not None:
+                        out[name] = dataclasses.replace(s, region_id=name)
+        return out
+
+    def learn(self, i, row):
+        """The region with number i has been looked at. Somebody runs it, or nothing is worked out."""
+        from evis_contract import blackboard, summaries
+        if i in self.wanted:
+            e, c = self.some[i], read_one(self.some[i])
+            self.done[self.all_.deep(e)] = summaries.build_region_summary(c, blackboard.build_blackboard(c, self.below(e)), proved_claim=best_claim(row) or (None, None))
 
 
 LEVELS = ("none", "shape", "one case", "varlen", "mixers", "float law", "composed", "cases", "identified")  # from nothing to one law for all of it
@@ -627,8 +673,9 @@ TRIVIAL = {"counting only", "trivial", "free-running", "geometric", "constant"} 
 
 
 def discover_all(crates, every, scalar_only=False):
-    """Everything all plug-ins can prove about every distinct complete region of the coverage run. A region that others run
-    comes before them, so that they find it explained."""
+    """Everything all plug-ins can prove about every distinct complete region of the coverage run, in waves: a region that others run comes
+    before them, and they are given a summary of it."""
+    from evis_contract import summaries
     from pare_contract import proof_cache, scan
     before, start = resource.getrusage(resource.RUSAGE_CHILDREN), time.monotonic()
     use = scan.wanted(SCAN)
@@ -636,26 +683,36 @@ def discover_all(crates, every, scalar_only=False):
     some = [e for e in all_.jobs[::every] if not scalar_only or all_.llvm(e) != "vectorized"]
     if scalar_only:
         print(f"--scalar-only: {len(all_.jobs[::every]) - len(some)} of {len(all_.jobs[::every])} regions are left out, in functions that LLVM vectorized in the end. The numbers below are not about all regions")
-    some.sort(key=all_.level)
-    work, known = [(e, all_.nested(e), ("everything", e.line, all_.deep(e), BUDGET, *([scan.version()] if use else []))) for e in some], {}
-    for e, _, question in work:  # an answer from an earlier run needs no worker
-        found = proof_cache.current().get(*question)
-        if found is not None:
-            known[e.key] = found["is"]
-    asked = [w for w in work if w[0].key not in known]
-    looked, seen = time.monotonic(), {}
-    if use and asked:
-        seen = scan.scan([OUT / "lib" / c for c in crates], OUT / "scan_results.jsonl", WORKERS, sure=bool(SCAN))
-    looked = time.monotonic() - looked
-    known.update((e.key, r) for e, r in in_processes(discover_one, [(*w, seen.get(w[0].key)) for w in asked], WORKERS))
+    waves, known, asked, looked, seen = Waves(all_, some), {}, 0, 0, {}
+    for wave in waves:
+        work = []
+        for i in wave:
+            e = some[i]
+            below = waves.below(e)
+            question = "everything", e.line, all_.deep(e), BUDGET, *([scan.version()] if use else []), *([summaries.fingerprint(below)] if below else [])
+            found = proof_cache.current().get(*question)
+            if found is None:
+                work.append((e, all_.nested(e), question, below))
+            else:  # an answer from an earlier run needs no worker
+                known[e.key] = found["is"]
+        if use and work and not asked:
+            looked = time.monotonic()
+            seen = scan.scan([OUT / "lib" / c for c in crates], OUT / "scan_results.jsonl", WORKERS, sure=bool(SCAN))
+            looked = time.monotonic() - looked
+        asked += len(work)
+        known.update((e.key, r) for e, r in in_processes(discover_one, [(e, nested, question, seen.get(e.key), below) for e, nested, question, below in work], WORKERS))
+        for i in wave:
+            waves.learn(i, known[some[i].key])
     rows = [{"crate": e.crate, "digest": e.key, "llvm": all_.llvm(e), **known[e.key]} for e in some]
     wall, after = time.monotonic() - start, resource.getrusage(resource.RUSAGE_CHILDREN)
     rows.sort(key=lambda r: (r["kind"], crates.index(r["crate"]), r["digest"]))
     (OUT / "discovered.json").write_text(json.dumps(rows, indent=1))
     summarize(rows)
-    print(f"{len(work) - len(asked)} of {len(work)} regions were answered from the proof cache")
+    print(f"{len(some) - asked} of {len(some)} regions were answered from the proof cache")
+    print(f"{len(waves.waves)} waves, {len(waves.done)} summaries for those that run others, {sum(s.proved_claim_kind is not None for s in waves.done.values())} of them with a claim; "
+          f"{len(waves.circular)} regions can come back to themselves and have none")
     print(f"pare-scan: {f'{len(seen)} regions in {looked:.1f} s, which is part of the time below' if seen else 'not needed' if use else 'not used'}")
-    print(f"wall {wall:.1f} s, CPU {after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime:.0f} s with {WORKERS} workers; by step{', when it was worked out' if len(asked) < len(work) else ''}:",
+    print(f"wall {wall:.1f} s, CPU {after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime:.0f} s with {WORKERS} workers; by step{', when it was worked out' if asked < len(some) else ''}:",
           {k: round(v) for k, v in sum((collections.Counter(r["seconds"]) for r in rows), collections.Counter()).most_common()})
 
 

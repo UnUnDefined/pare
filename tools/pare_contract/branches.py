@@ -12,7 +12,7 @@ import random
 
 from . import algebra, bits, fingerprint, hacks, laws, proof_cache, schema, verify
 from .algebra import Phrases
-from .cases import MOST, Cases, CompositionalLaw, PiecewiseLaw
+from .cases import MOST, Cases, CompositionalLaw, PiecewiseLaw, known_parts
 from .hacks import WHOLE, Candidate, RegionHack, from_words, in_words
 from .laws import LIMIT, Refused, need
 from .solvers import CLOCK, InBitwuzla
@@ -604,11 +604,12 @@ def in_full(region):
 
 def inside(region):
     """What is known about the regions that this one runs: [(number of the effect, claim that says all about it)], or None if one of them
-    is not explained. The small ones are asked about first, and the first that is not explained settles it."""
+    is not explained. What was explained before this region and handed to it (`child_summaries`) is not looked for again. Of the others the
+    small ones are asked about first, and the first that is not explained settles it."""
     calls = [i for i, e in enumerate(region.contract["effects"]) if e["kind"] in schema.CALLS]
-    out = []
+    out, ready = [], known_parts(region)
     for i, child in sorted(zip(calls, region.children), key=lambda x: (len(x[1].contract["body"]["nodes"]), x[0])):
-        claim = in_full(child)
+        claim = ready[i] if i in ready else in_full(child)
         if claim is None:
             return None
         out.append((i, claim))

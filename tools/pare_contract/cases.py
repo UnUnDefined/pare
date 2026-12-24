@@ -20,7 +20,7 @@ Part of the checker, like laws.py, and judged by the same gate. Nothing in a cla
 """
 from dataclasses import dataclass
 
-from . import laws
+from . import laws, schema
 from .laws import LIMIT, TOTAL, Law, Proof, Refused, need
 from .verify import Stats, _literals, closure, falsified, prove
 
@@ -42,6 +42,23 @@ class PiecewiseLaw:
 class CompositionalLaw:
     outer: object  # Law or PiecewiseLaw
     parts: tuple = ()  # (number of the effect, claim about the region it runs)
+
+
+def known_parts(region):
+    """{number of the effect: claim that says all about the region it runs}, as far as the summaries in `region.child_summaries` have one. They were
+    made from proofs about these very contracts, but nobody has to believe that: the gate proves them again, here and as parts of a CompositionalLaw.
+    A claim that only describes the shape of a region is no part of one."""
+    from . import hacks
+    whole, out = {c.__name__ for c in hacks.WHOLE}, {}
+    for i, e in enumerate(region.contract["effects"]):
+        name = e.get("child" if e["kind"] == "loop_call" else "callee") if e["kind"] in schema.CALLS else None
+        s, child = region.child_summaries.get(name), region.regions.get(name)
+        if s is not None and child is not None and s.digest == child.digest and s.proved_claim_kind in whole:
+            claim = hacks.from_words(s.proved_claim_json)
+            p = hacks.gate(child, hacks.Candidate("summary", claim))
+            if p.proved and p.summary.get("tier") != "shape":
+                out[i] = claim
+    return out
 
 
 class Cases(laws.Turn):

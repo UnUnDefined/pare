@@ -14,8 +14,15 @@ a contract is `guarded` instead, never both. Code that can work with either has 
 import functools
 import hashlib
 import json
+import sys
+
+from evis_contract import summaries
 
 from . import proof_cache, schema, verify
+
+# What `check` takes from summaries.py: SHA-256 of `origins` and `touches`. A proof is remembered under the code of this package (proof_cache.code), which
+# does not see that file, so whoever changes them has to change this line. test_evis_summaries_lto.py holds them together.
+TAKEN = "7760adad54aa4f9855bb46ef53a93ac8ff49e8408ceed0962e99d00828e0051c"
 
 
 def without_names(contract):
@@ -41,10 +48,13 @@ def _checked(text, limit, strict):
 
 
 class RegionContract:
-    def __init__(self, contract, post_opt=None, regions=None):
+    def __init__(self, contract, post_opt=None, regions=None, child_summaries=None):
         self.contract = schema.validate(contract)
         self.post_opt = post_opt
         self.regions = regions if regions is not None else {}  # id -> RegionContract, one compiler process
+        # id -> evis_contract RegionSummary of regions below this one, worked out before it. None or not there: nothing is known, as for whatever
+        # can come back to itself. Hints: branches.py takes claims from here that the gate proves again, summary_verify.py checks every word.
+        self.child_summaries = child_summaries if child_summaries is not None else {}
         self.scan = None  # what pare-scan saw (scan.Seen), if it was asked
 
     def __repr__(self):
@@ -127,7 +137,9 @@ class RegionContract:
         """The digest of this region and of all it runs, however deep."""
         inside = {e["child" if e["kind"] == "loop_call" else "callee"] for e in self.contract.get("effects", ()) if e["kind"] in schema.CALLS}
         known = {name: self.regions.get(name) for name in inside}
-        return deep_digest(self.digest, {name: "missing" if r is None else "itself" if name in above else r.deep((*above, self.id)) for name, r in known.items()})
+        used = sys.modules.get("evis_contract.summary_verify")  # whoever has not loaded that cannot have put summaries to use
+        said = used.in_force(self) if used is not None else None
+        return deep_digest(self.digest if said is None else f"{self.digest} with {said}", {name: "missing" if r is None else "itself" if name in above else r.deep((*above, self.id)) for name, r in known.items()})
 
     def check(self):
         """`verify.check_self` on the contract as it is now, and for nested loops and called functions, whether
@@ -159,7 +171,32 @@ class RegionContract:
                 out.append(f"effect {i}: the nested loop writes memory")
             if any(x["reads"] if x["kind"] in schema.CALLS else not schema.writes(x) or x["kind"] in schema.COPIES for x in c["effects"]) and not e["reads"]:
                 out.append(f"effect {i}: the nested loop reads memory")
+            for what, write in (("reads", False), ("writes", True)):
+                if -1 not in e[what] and not self._memory_of(c, None, write, named=True) <= set(e[what]):
+                    out.append(f"effect {i}: the nested loop {what} memory that is not listed")
+            out += [f"effect {i}: {what}" for what in self._summary_problems(e, r)]
         return out
+
+    def _summary_problems(self, e, child):
+        """Where a summary that was handed to this region contradicts the call or the contract it is about."""
+        s = self.child_summaries.get(child.id)
+        if s is None:
+            return []
+        if s.region_id != child.id or s.digest != child.digest:
+            return ["the summary is about another contract"]
+        out = []
+        for what, args in (("reads", s.reads_args), ("writes", s.writes_args)):
+            mapped = {self.passed(e, a) for a in args if a >= 0}
+            if -1 not in e[what] and not mapped <= set(e[what]):
+                out.append(f"its summary says that it {what} memory that is not listed")
+        return out
+
+    def passed(self, e, a):
+        """The object of this region that argument a of what the call `e` runs points into, -1 if that is not known. A nested loop belongs to the
+        same function, so its arguments are those of this region."""
+        if e["kind"] == "fn_call":
+            return e["arg_objects"][a] if a < len(e["arg_objects"]) else -1
+        return next((i for i, x in enumerate(self.contract["objects"]) if x["kind"] == "argument" and x.get("arg") == a), -1)
 
     def _callee_problems(self, e, nodes):
         """What an fn_call leaves out or gets wrong about the function."""
@@ -178,30 +215,22 @@ class RegionContract:
         for what, places in (("reads", self._memory_of(c, e, False)), ("writes", self._memory_of(c, e, True))):
             if -1 not in e[what] and not places <= set(e[what]):
                 out.append(f"it {what} memory that is not listed")
-        return out
+        return out + self._summary_problems(e, r)
 
-    def _memory_of(self, c, e, write):
-        """Objects of this region that the contract c, called by e, reads or writes. -1: could be anything."""
+    def _memory_of(self, c, e, write, named=False):
+        """Objects of this region that the contract c, run by e, reads or writes. -1: could be anything. For a nested loop (no `e`) an object can be a
+        value of the function that has no name in both contracts. With `named` those are left out."""
         out = set()
-
-        def add(o):
-            x = c["objects"][o] if o >= 0 else {"kind": "unknown"}
-            if x["kind"] == "alloca":  # gone when it returns
-                return
-            if x["kind"] == "argument" and x["arg"] < len(e["arg_objects"]):
-                out.add(e["arg_objects"][x["arg"]])
-                return
-            g = c["globals"][x["global"]] if x["kind"] == "global" else None
+        inner = lambda name: self.regions[name].contract if self.regions.get(name) is not None else None  # noqa: E731
+        for kind, x in summaries.touches(c, write, inner):
+            if kind == "argument" and (e is None or x < len(e["arg_objects"])):
+                out.add(self.passed(e or {"kind": "loop_call"}, x))
+                continue
+            if named and kind == "unknown":
+                continue
+            g = c["globals"][x] if kind == "global" else None
             mine = [(i, self.contract["globals"][y["global"]]) for i, y in enumerate(self.contract["objects"]) if y["kind"] == "global"]
             out.update([i for i, h in mine if g and (g["name"] == h["name"] if g["name"] else g == h)] or [-1])  # without a name: all that could be it
-        for x, r in zip(c["effects"], c["footprint"]["ranges"]):
-            if x["kind"] in schema.CALLS:
-                for o in x["writes" if write else "reads"]:
-                    add(o)
-            elif r["kind"] != "lut":
-                for s in schema.streams(x, r):
-                    if s.write is write:
-                        add(s.object)
         return out
 
     def settled(self):
@@ -211,8 +240,11 @@ class RegionContract:
     def weaker(self, contract):
         """The same nodes with fewer claims about them. Whatever a run could do before it still can, so what a scan ruled
         out stays ruled out."""
-        r = RegionContract(contract, self.post_opt, self.regions)
+        r = RegionContract(contract, self.post_opt, self.regions, self.child_summaries)
         r.scan = self.scan
+        used = sys.modules.get("evis_contract.summary_verify")
+        if used is not None:
+            used.also(self, r)
         return r
 
     def run(self, args, data, places=None, limit=100000):

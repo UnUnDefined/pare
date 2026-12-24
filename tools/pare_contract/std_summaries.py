@@ -1010,6 +1010,32 @@ def verify_all_summaries_against_rustc(workers=3, only=""):
     return out
 
 
+# -- for whoever runs them ------------------------------------------------------------------------------------------------------------
+
+def exported(workers=3, impure=False, claims=True):
+    """{region id: RegionSummary} of the functions here that passed every test and neither read nor write memory (or all that passed, with `impure`), in
+    the very format in which evis_contract.summaries describes the functions of a program, so that summary_verify treats both alike. To be handed
+    to a region together with `exported_regions`. With `claims` those that have no loop come with a Law, if the gate proves one."""
+    from evis_contract import summaries
+
+    from . import laws
+    passed = {f"{s}#fn" for s, r in verify_all_summaries_against_rustc(workers).items() if r["ok"] and r["kind"] == COMPLETE}
+    known, out = exported_regions(), {}
+    for c, bb, s in summaries.bottom_up([r.contract for r in known.values()]):
+        if s is None or s.region_id not in passed or not (s.pure or impure):
+            continue
+        if claims and s.pure and c["kind"] == "acyclic_function":
+            p = hacks.gate(known[s.region_id], hacks.Candidate("std", laws.Law()))
+            s = summaries.build_region_summary(c, bb, [p])
+        out[s.region_id] = s
+    return out
+
+
+def exported_regions():
+    """{region id: RegionContract} of all functions and loops of the library's bodies."""
+    return dict(library()._regions)
+
+
 # -- describing the callers ----------------------------------------------------------------------------------------------------
 
 def at_hook(bitcode, level="3"):
