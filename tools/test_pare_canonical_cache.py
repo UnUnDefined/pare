@@ -161,7 +161,8 @@ class Keys(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(dir=WORK)) / "pare_contract"
         shutil.copytree(PACKAGE, self.dir, ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copytree(PACKAGE.parent / "pare_alive2", self.dir.parent / "pare_alive2", ignore=shutil.ignore_patterns("__pycache__"))
+        for near in ("pare_alive2", "evis_contract"):  # what the package imports from beside it
+            shutil.copytree(PACKAGE.parent / near, self.dir.parent / near, ignore=shutil.ignore_patterns("__pycache__"))
         self.addCleanup(proof_cache.reach.cache_clear)
 
     def test_every_byte_of_what_takes_part_and_no_other(self):

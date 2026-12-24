@@ -297,9 +297,14 @@ public:
       I->replaceAllUsesWith(entry(*H, I->getParent(), Of));
       Dead.push_back(I);
     }
+    // What is proved is the value of a bit that has one. Whoever only puts the constant in its place may do that for poison and undef as well. But to
+    // assume either is undefined, even where a select would have hidden it. So that is only for bits that always have a value.
+    std::optional<DominatorTree> Now; // since the edges were closed
     for (auto &[I, H] : Bits) {
       SmallPtrSet<const User *, 2> Keep;
-      if (Cfg.Hints.Assume) {
+      if (Cfg.Hints.Assume && !Now)
+        Now.emplace(F);
+      if (Cfg.Hints.Assume && isGuaranteedNotToBeUndefOrPoison(I, /*AC=*/nullptr, I, &*Now)) {
         IRBuilder<> B(I->getParent(), isa<PHINode>(I) ? I->getParent()->getFirstInsertionPt() : std::next(I->getIterator()));
         Value *Fact = I;
         if (!H->Value)

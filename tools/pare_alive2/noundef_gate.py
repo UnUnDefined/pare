@@ -11,10 +11,12 @@ as it branches on such a value. It is not safe in these places, and this file lo
 
   refused    a freeze of a value that may be undef or poison, and the contract does not say so. The checker would take the
              frozen value for the value itself, and two freezes for the same number
-  refused    `range` or `nonnull` on a value without `noundef`. A value that breaks it is poison, and a freeze gives any number
+  refused    `range`, `nonnull` or `dereferenceable` on a value without `noundef`. A value that breaks it is poison, and a freeze gives any number
+  refused    a replacement that computes with an undef or poison of its own. The contract has one word for both, and they are not the same
   requires   something is computed anew from a value that may be undef, and looks at it more than once. "x is initialized"
   requires   a replacement uses a value that may be poison where the original may not have cared: `select c, x, 0` hides a poisoned x
              if c is false, and `c * x` does not. The same words
+  requires   the same for what the replacement computes: `select c, x +nuw 1, 0` hides an overflow, and `c * (x +nuw 1)` does not. "is not poison"
   requires   the proof leans on `or disjoint`, and that the two sides are disjoint does not follow from the rest
   requires   the proof leans on an index of insertelement being inside the vector, and that does not follow from the rest
 
@@ -27,6 +29,7 @@ number.
 """
 import copy
 import dataclasses
+import json
 import sys
 import unittest
 from collections import Counter
@@ -37,8 +40,8 @@ LARGEST_VECTOR = 64  # lanes
 
 
 class Need(NamedTuple):
-    kind: str  # "initialized", "disjoint" or "index"
-    nodes: tuple  # the value; the two sides; the index and the number of lanes
+    kind: str  # "initialized", "defined", "disjoint" or "index"
+    nodes: tuple  # the value; the operation; the two sides; the index and the number of lanes
     text: str
 
 
@@ -70,6 +73,23 @@ _BAD_OPS = {
 }
 
 
+_PROMISES = {"nnan", "ninf"}  # the fast-math flags that make poison of a value, also on a phi. NaN and Inf are as good as any other number for noundef
+_HARMLESS = {"reassoc", "nsz", "arcp", "contract", "afn", "maybe_undef"}  # and flags that make none
+
+
+def _most(c, i):
+    """No value of node i is above this, as far as its last operation says."""
+    nodes, n = c["body"]["nodes"], c["body"]["nodes"][i]
+    all_ones = (1 << n["w"]) - 1
+    if n["op"] == "const":
+        return int(n["v"]) & all_ones
+    if n["op"] == "zext":
+        return (1 << nodes[n["a"][0]]["w"]) - 1
+    if n["op"] == "and":
+        return min([all_ones, *(int(nodes[k]["v"]) & all_ones for k in n["a"] if nodes[k]["op"] == "const")])
+    return all_ones
+
+
 def _makes_poison(c, n):
     """May this operation give poison where none of its operands is any? A flag is a promise that nobody has checked. Operations on floating
     point count whatever their flags say: older contracts do not have those, and a conversion to an integer can be out of range without any."""
@@ -78,8 +98,7 @@ def _makes_poison(c, n):
     if n.get("f") or n.get("fmf") or op in _BAD_OPS or op in schema.IEEE:
         return True
     if op in _SHIFT_OPS:
-        by = c["body"]["nodes"][n["a"][1]]
-        return by["op"] != "const" or not 0 <= int(by["v"]) < n["w"]
+        return _most(c, n["a"][1]) >= n["w"]
     return False
 
 
@@ -119,7 +138,7 @@ def _safe_phis(c):
             ph = phis[i]
             if ph.get("noundef"):
                 continue
-            if not (ok_node(ph["init"], set()) and ok_node(ph["next"], set())):
+            if _PROMISES.intersection(ph.get("fmf") or ()) or not (ok_node(ph["init"], set()) and ok_node(ph["next"], set())):
                 safe.remove(i)
                 changed = True
     return safe
@@ -190,6 +209,12 @@ def unmarked_freezes(c):
     nodes, out, count = c["body"]["nodes"], [], None
     sure = {i for i, when in c["body"].get("no_poison_facts", ()) if nodes[when]["op"] == "const" and int(nodes[when]["v"])}  # else the program is undefined
     speaks = any("noundef" in x for x in (*c.get("args", ()), *c.get("live_ins", ()), *c["effects"], *c["body"].get("phis", ())))
+
+    def open_(k):  # may a freeze of node k find nothing, because of what this node does?
+        n = nodes[k]
+        if n["op"] == "opaque":
+            return c["body"]["opaque"][n["x"]] != "alloca"  # the address of a stack slot is one
+        return n["op"] == "undef" or n["op"] != "freeze" and k not in sure and _makes_poison(c, n)
     for i, n in enumerate(nodes):
         if n["op"] != "freeze" or "maybe_undef" in nodes[n["a"][0]].get("f", ()):
             continue
@@ -200,7 +225,7 @@ def unmarked_freezes(c):
                 break
         else:
             count = count or uses(c, results(c))
-            if "x" not in n and count[i] > 1 and any(nodes[k].get("f") and k not in sure or nodes[k]["op"] == "undef" for k in below):
+            if "x" not in n and count[i] > 1 and any(map(open_, below)):
                 out.append(f"node {i} has no number and is used {count[i]} times: it may be more than one freeze")
     return out
 
@@ -209,13 +234,15 @@ def broken_promises(c):
     out = []
     for what, xs in (("argument", c.get("args") or (c.get("function") or {}).get("args") or ()), ("live-in", c.get("live_ins", ()))):
         for i, x in enumerate(xs):
-            said = [k for k in ("range", "nonnull") if x.get(k)]
+            said = [k for k in ("range", "nonnull", "dereferenceable", "dereferenceable_or_null") if x.get(k)]
             if said and not x.get("noundef"):
                 out.append(f"{what} {i} has {' and '.join(said)} without noundef: a value that breaks it is poison and not undefined behaviour")
     return out
 
 
 def looked_at_twice(c, roots):
+    """An `undef` that the contract has itself is not among them. In what is there already, one number for all its uses is as good as any other. A
+    replacement must not have any, see `_judge`."""
     nodes, count = c["body"]["nodes"], uses(c, roots)
     return [Need("initialized", (i,), f"{name(c, i)} is initialized: it is used {count[i]} times and may be undef")
             for i in sorted(count) if count[i] > 1 and "a" not in nodes[i] and nodes[i]["op"] != "undef" and promised(c, i) is False]
@@ -224,22 +251,55 @@ def looked_at_twice(c, roots):
 MOST_WAYS = 2000
 
 
-def ways(c, root, same, careful):
-    """{leaf: under which conditions of `select`s this value looks at it}, each a set of (condition, side). `same` gives equal terms of
-    both contracts one number. `careful`: an `and` or `or` of conditions may have been a select in LLVM, so nothing is said about its sides."""
-    nodes, number, out = c["body"]["nodes"], {}, {}
-    for i in sorted(cone(c, [root])):
-        n = nodes[i]
-        number[i] = same.setdefault((n["op"], n["w"], n.get("x"), n.get("v"), *(number[k] for k in n.get("a", ()))), len(same))
-    stack, seen = [(root, frozenset())], set()
+def numbers(c, same):
+    """One number for each node. `same` gives equal terms of both contracts the same one, whatever flags they have. A load is told by its address and by
+    what was written before it. Its place among the effects says nothing: that is another one as soon as the replacement looks into a table."""
+    out, effects = [], c["effects"]
+
+    def told(e, keys):
+        found = [(k, e[k]) for k in keys if e.get(k) is not None]
+        return (e["kind"], e.get("bytes"), *((k, out[i]) for k, i in found)) if all(i < len(out) for _, i in found) else None
+
+    def which(n):
+        x = n.get("x")
+        if n["op"] == "global":
+            return json.dumps(c["globals"][x], sort_keys=True)
+        if n["op"] not in ("load", "mem_result"):
+            return x
+        e = effects[x]
+        way = [told(e, ("addr",) if n["op"] == "load" else ("ptr", "lhs", "rhs", "src", "val", "len"))]
+        way += [told(w, ("guard", "addr", "value", "val", "len", "dst", "src", "ptr", "lhs", "rhs")) for w in effects if w["kind"] != "load" and w["ord"] < e["ord"]]
+        return tuple(way) if None not in way else ("nothing else is this", id(c), x)
+    for n in c["body"]["nodes"]:
+        out.append(same.setdefault((n["op"], n["w"], which(n), n.get("v"), *(out[k] for k in n.get("a", ()))), len(same)))
+    return out
+
+
+def own_poison(c, i):
+    """What can make node i poison although nothing that it is computed from is: its flags, and "" for what the operation itself asks for."""
+    n = c["body"]["nodes"][i]
+    if "a" not in n or n["op"] == "freeze":
+        return []
+    bare = {k: v for k, v in n.items() if k not in ("f", "fmf")}
+    return [f for f in (*n.get("f", ()), *(n.get("fmf") or ())) if f not in _HARMLESS] + [""] * _makes_poison(c, bare)
+
+
+def ways(c, root, number, careful, given=frozenset()):
+    """{leaf, or what can make a node poison: under which conditions of `select`s this value looks at it}, each a set of (condition, side) and
+    more than `given`. `number`: see `numbers`. `careful`: an `and` or `or` of conditions may have been a select in LLVM, so nothing is said
+    about its sides."""
+    nodes, out = c["body"]["nodes"], {}
+    stack, seen = [(root, given)], set()
     while stack and len(seen) < MOST_WAYS:
         i, when = stack.pop()
         n = nodes[i]
         if (i, when) in seen or n["op"] == "freeze" or careful and n["w"] == 1 and n["op"] in ("and", "or"):
             continue
         seen.add((i, when))
+        for flag in own_poison(c, i):
+            out.setdefault(("made", number[i], flag), {})[when] = i
         if "a" not in n:
-            out.setdefault((n["op"], n.get("x")), {})[when] = i
+            out.setdefault(("leaf", number[i]), {})[when] = i
         elif n["op"] == "ite":
             stack += [(n["a"][0], when), *((k, when | {(number[n["a"][0]], side)}) for side, k in enumerate(n["a"][1:]))]
         else:
@@ -247,20 +307,64 @@ def ways(c, root, same, careful):
     return out, not stack
 
 
+def places(c, number):
+    """[(which place it is, node, the conditions under which it is looked at)] for everything in `results`. Places of two contracts are the same if they
+    have the same name: a result is told by its position, an access to memory by its kind and address."""
+    nodes, out, count = c["body"]["nodes"], [], Counter()
+
+    def if_(k):
+        return frozenset() if nodes[k]["op"] == "const" and int(nodes[k]["v"]) else frozenset({(number[k], 0)})  # as the first side of a select
+
+    def add(what, x, when):
+        out.extend(((*what, j), i, when) for j, i in enumerate(x if isinstance(x, (list, tuple)) else [x]) if i is not None)
+    for i, p in enumerate(c["body"].get("phis", ())):
+        add(("phi", i, "next"), p["next"], frozenset())
+        add(("phi", i, "init"), p["init"], frozenset())
+    for e in c["effects"]:
+        at = (e["kind"], *(number[e[k]] for k in ("addr", "dst", "src", "ptr", "lhs", "rhs") if k in e))
+        count[at] += 1
+        add(("effect", at, count[at], "guard"), e["guard"], frozenset())
+        for k in ("addr", "value" if e["kind"] == "store" else None, "val", "len", "dst", "src", "ptr", "lhs", "rhs", "args", "exits"):
+            if k in e:
+                add(("effect", at, count[at], k), e[k], if_(e["guard"]))
+    for x in c["exits"]:
+        count[x["target_kind"]] += 1
+        add(("exit", x["target_kind"], count[x["target_kind"]], "cond"), x["cond"], frozenset())
+        add(("exit", x["target_kind"], "values"), x.get("values", ()), if_(x["cond"]))  # whichever of these exits it is
+        add(("exit", x["target_kind"], "live_outs"), [k for ks in x.get("live_outs", ()) for k in (ks if isinstance(ks, list) else [ks])], if_(x["cond"]))
+    return out
+
+
 def lets_through(c, other):
-    """What may be poison, and `other` lets it into a result where c may not look at it. What c branches on first spoils everything."""
-    old, new, same, bad = results(c), results(other), {}, set()
+    """What may be poison, and `other` lets it into a result where c may not look at it: values from outside, and operations that can make poison of good
+    numbers. An operation of `other` is as good as the same one in c with the same flags. What c branches on first spoils everything."""
+    same, bad = {}, set()
+    mine, theirs = numbers(c, same), numbers(other, same)
     first = min(c["exits"], key=lambda x: x["ord"])["cond"] if c["exits"] else None
-    always = ways(c, first, same, True)[0] if first is not None else {}
-    for r, s in zip(old, new) if len(old) == len(new) else ((None, s) for s in new):
-        mine = ways(c, r, same, True)[0] if r is not None else {}
-        theirs, all_of_them = ways(other, s, same, False)
-        for leaf, places in theirs.items() if all_of_them else {("?", None): dict.fromkeys(cone(other, [s]))}.items():
-            looks = [*always.get(leaf, ()), *mine.get(leaf, ())]
-            bad |= {places[w] if all_of_them else w for w in places if not all_of_them or not any(x <= w for x in looks)}
-    nodes = other["body"]["nodes"]
-    return [Need("initialized", (i,), f"{name(other, i)} is initialized: it may be poison, and the original may not look at it")
-            for i in sorted(bad) if "a" not in nodes[i] and nodes[i]["op"] != "undef" and promised(other, i) is False]
+    always, old = ways(c, first, mine, True)[0] if first is not None else {}, {}
+    for i, when in c["body"].get("no_poison_facts", ()):  # were it poison, the program would be undefined
+        if c["body"]["nodes"][when].get("v") == "1":
+            for flag in own_poison(c, i):
+                always.setdefault(("made", mine[i], flag), {})[frozenset()] = i
+    for place, r, given in places(c, mine):
+        for leaf, looks in ways(c, r, mine, True, given)[0].items():
+            old.setdefault((place, leaf), set()).update(looks)
+    for place, s, given in places(other, theirs):
+        found, all_of_them = ways(other, s, theirs, False, given)
+        if not all_of_them:
+            bad |= cone(other, [s], through_freeze=False)
+            continue
+        for leaf, looks in found.items():
+            known = [*always.get(leaf, ()), *old.get((place, leaf), ())]
+            bad |= {i for w, i in looks.items() if not any(x <= w for x in known)}
+    nodes, out = other["body"]["nodes"], []
+    for i in sorted(bad):
+        if "a" not in nodes[i]:
+            if promised(other, i) is False:
+                out.append(Need("initialized", (i,), f"{name(other, i)} is initialized: it may be poison, and the original may not look at it"))
+        elif own := own_poison(other, i):
+            out.append(Need("defined", (i,), f"node {i} is not poison: it is `{' '.join([nodes[i]['op'], *filter(None, own)])}`, and the original may not look at it"))
+    return out
 
 
 def _kind(claim):
@@ -285,7 +389,9 @@ def _judge(c, claim):
     kind = _kind(claim) if claim is not None else None
     if kind == "SameAs":  # the other contract is what will be computed
         other = _get(claim, "contract")
-        refused += [f"the replacement: {x}" for x in unmarked_freezes(other)]
+        refused += [f"the replacement: {x}" for x in unmarked_freezes(other) + broken_promises(other)]
+        refused += [f"the replacement: node {i} is undef or poison, and the contract does not say which"
+                    for i in sorted(cone(other, results(other))) if other["body"]["nodes"][i]["op"] == "undef"]
         needs = looked_at_twice(other, results(other))
         needs += [n for n in lets_through(c, other) if n.nodes not in {x.nodes for x in needs}]
     elif kind == "Cover" or kind == "DeadGuard" and _get(claim, "what") != "node":

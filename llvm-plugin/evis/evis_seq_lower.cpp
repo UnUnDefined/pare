@@ -684,9 +684,11 @@ bool scan(Site &S) {
       Types.push_back(V32);
       Constraints += ",{ymm" + std::to_string(3 + I) + "}";
     }
-    Constraints += std::string(",~{rcx},~{rdx},") + C->Clobber + ",~{dirflag},~{fpsr},~{flags}";
+    // `memory` and the side effect are for the code generator. It does not look at what the call says about memory: without them the scan is an
+    // instruction on registers, and the scheduler puts it in front of a store that it has to see.
+    Constraints += std::string(",~{rcx},~{rdx},") + C->Clobber + ",~{memory},~{dirflag},~{fpsr},~{flags}";
     auto *Type = FunctionType::get(B.getInt64Ty(), Types, false);
-    K = B.CreateCall(Type, InlineAsm::get(Type, scanText(*C), Constraints, /*hasSideEffects=*/false, false, InlineAsm::AD_Intel), Args);
+    K = B.CreateCall(Type, InlineAsm::get(Type, scanText(*C), Constraints, /*hasSideEffects=*/true, false, InlineAsm::AD_Intel), Args);
   }
   K->setOnlyReadsMemory();
   K->setDoesNotThrow();
@@ -832,7 +834,8 @@ bool limbs(Site &S) {
   IRBuilder<> B(P.Test->getTerminator());
   B.SetCurrentDebugLocation(Where);
   LinearEmitter M{B, P.At};
-  Value *Turns = N.emit(M), *Long = B.CreateICmpUGE(Turns, B.getInt64(S.Entry->min()));
+  // The clamp keeps Size from wrapping: 2^61 turns would be 0 bytes, and whatever overlaps would pass for apart. The loop does the turns above it.
+  Value *Turns = B.CreateBinaryIntrinsic(Intrinsic::umin, N.emit(M), B.getInt64(int64_t(1) << 56)), *Long = B.CreateICmpUGE(Turns, B.getInt64(S.Entry->min()));
   Value *A = M.pointer(Acc.Address.L), *X = M.pointer(By.Address.L), *Size = B.CreateShl(Turns, 3);
   Value *Ok = B.CreateAnd(Long, B.CreateOr(B.CreateICmpEQ(A, X), emitApart(B, A, Size, X, Size)));
   BasicBlock *Fast = BasicBlock::Create(F.getContext(), "evis.limbs", &F, P.Rest);
@@ -1046,10 +1049,10 @@ struct CrcFold {
   }
 };
 
-// Reads 32 bytes of which some may lie behind the end of what the program may read. IR has no such load.
+// Reads 32 bytes of which some may lie behind the end of what the program may read. IR has no such load. Why `memory` and a side effect: see `scan`.
 Value *looseLoad(IR &B, Value *P) {
   auto *T = FunctionType::get(vec(B, 32, 8), {B.getPtrTy()}, false);
-  CallInst *C = B.CreateCall(T, InlineAsm::get(T, "vmovdqu $0, ymmword ptr [$1]", "=x,r,~{dirflag},~{fpsr},~{flags}", false, false, InlineAsm::AD_Intel), {P});
+  CallInst *C = B.CreateCall(T, InlineAsm::get(T, "vmovdqu $0, ymmword ptr [$1]", "=x,r,~{memory},~{dirflag},~{fpsr},~{flags}", /*hasSideEffects=*/true, false, InlineAsm::AD_Intel), {P});
   C->setOnlyReadsMemory();
   C->setDoesNotThrow();
   C->addFnAttr(Attribute::WillReturn);

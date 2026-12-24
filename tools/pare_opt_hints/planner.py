@@ -6,8 +6,9 @@
 
 CONTRACTS is what libpare_contract.so wrote, RECORD what libpare_hints.so wrote in the same compiler run (PARE_HINTS_RECORD).
 
-Nothing that is read here is believed. A plug-in proposes conditions that never change, `hacks.gate` judges each of them, and only
-what comes out of the gate with proved=True and without a condition attached (`requires == ()`) can become a hint:
+Nothing that is read here is believed. A plug-in proposes conditions that never change, `noundef_gate.gate` judges each of them, and only
+what comes out of the gate with proved=True and without a condition attached (`requires == ()`) can become a hint. That gate is `hacks.gate`, and
+it also finds out whether a proof takes the word of an `or disjoint` or of an index into a vector:
 
   edge   the way from one block to another is never taken. One proof for every exit of the contract that uses this way
   bit    a condition always has the same value, wherever it is computed
@@ -37,6 +38,7 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import acyclic_hacks, census, hacks, laws, region as regions, scan, schema, verify  # noqa: E402
 from pare_opt_hints import tables, versions  # noqa: E402
 
@@ -142,11 +144,13 @@ def prove(region, claim):
     """Through the gate, always. Returns the proof or says why there is no hint."""
     if type(claim) is not laws.DeadGuard:
         raise Refused("not a claim that a hint can be made of")
-    p = hacks.gate(region, hacks.Candidate("opt_hints", claim))
+    p = noundef_gate.gate(region, hacks.Candidate("opt_hints", claim))
     if not p.proved:
         raise Refused("not proved", p.reason)
-    if p.requires or schema.guarded(region.contract):
+    if schema.guarded(region.contract):
         raise Refused("holds on the fast path only")
+    if p.requires:
+        raise Refused("takes something for granted", "; ".join(p.requires))
     if p.digest != region.digest or p.candidate.claim != claim:
         raise Refused("the proof is about something else")
     return p
