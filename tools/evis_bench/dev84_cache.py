@@ -376,7 +376,10 @@ def plan_key(command, contracts, survey, plugin, origin=None):
     """Of a plan. `command` with its {places} still open. `origin`: where the plugin was built, its digests are there."""
     from evis_cache import config
     from evis_opt import plan_schema
-    text = "".join(f.read_text() for f in sorted(Path(origin or plugin).resolve().parent.rglob("evis_digests.cpp"))) if stem(plugin) == "libevis" else ""
+    base = Path(origin or plugin).resolve().parent
+    primary = base / "obj/gen/evis_digests.cpp"
+    digest_files = ([primary] if primary.is_file() else [f for f in sorted(base.rglob("evis_digests.cpp")) if "asan" not in f.relative_to(base).parts]) if stem(plugin) == "libevis" else []
+    text = "".join(f.read_text() for f in digest_files)
     kernels = re.findall(r'(evisVecSourceKey|evisSeqKernelDigest)\W[^"]*"([0-9a-f]{64})"', text)
     signer = plan_schema.read_key()  # it signs the plans
     steer = sorted((k, v) for k, v in os.environ.items() if k.startswith(("EVIS_", "PARE_")) and not NEUTRAL.fullmatch(k))

@@ -165,7 +165,12 @@ class Libevis:
 
     def digests(self):
         """What evisVecSourceKey() and evisSeqKernelDigest() return, from the file that build_evis.sh generates."""
-        for f in sorted(self.so.parent.rglob("evis_digests.cpp")):
+        primary = self.so.parent / "obj/gen/evis_digests.cpp"
+        order = ([primary] if primary.is_file() else []) + [
+            f for f in sorted(self.so.parent.rglob("evis_digests.cpp"))
+            if f != primary and "asan" not in f.relative_to(self.so.parent).parts
+        ]
+        for f in order:
             text = f.read_text()
             found = [re.search(name + r'\s*\(\s*(?:void)?\s*\)[^"]*"([0-9a-f]{64})"', text) for name in ("evisVecSourceKey", "evisSeqKernelDigest")]
             if all(found):
