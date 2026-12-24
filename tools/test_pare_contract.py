@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Layer 1 tests: the live rustc plugin, the contracts it writes, and what they are good for.
 
-    python3 -B tools/test_pare_contract.py [-v] [--workers N] [name filter]        at most and by default 6 processes
+    python3 -B tools/test_pare_contract.py [-v] [--fast | --full] [--workers N] [name filter]
+
+At most 6 processes, and as many as EVIS_WORKERS or PARE_WORKERS says, which the gate for processors sets.
+--full is what runs if nothing is said, and what a merge needs. --fast, or EVIS_TEST_TIER=fast, is for the time between two edits. It leaves out what is
+marked `full_only`: the rewriter, five real crates, calls, the search for laws, and all of `Deep` but the test that tampers with the proof cache.
 
 Everything runs against `rustc -Zllvm-plugins` or the matching `opt`. Work files go to target/.
 """
@@ -39,6 +43,27 @@ from pare_contract import scan as scanner  # noqa: E402
 from pare_contract.terms import mask  # noqa: E402
 
 ONLY = ""  # name filter from the command line
+if __name__ == "__main__":
+    for tier in ("fast", "full"):
+        if f"--{tier}" in sys.argv:
+            sys.argv.remove(f"--{tier}")
+            os.environ["EVIS_TEST_TIER"] = tier
+TIER = os.environ.get("EVIS_TEST_TIER") or "full"
+if TIER not in ("fast", "full"):  # a typing error must not decide how much is tested
+    raise SystemExit(f"EVIS_TEST_TIER is fast or full, not {TIER!r}")
+full_only = unittest.skipIf(TIER == "fast", "only with --full")
+
+
+def full_only_but(*names):
+    """For a class of which the fast tier runs only these tests."""
+    def mark(cls):
+        tests = [n for n in vars(cls) if n.startswith("test")]
+        assert set(names) <= set(tests), names
+        for n in set(tests) - set(names):
+            setattr(cls, n, full_only(getattr(cls, n)))
+        return cls
+    return mark
+
 
 LEVELS = ("1", "2", "3", "s")
 
@@ -596,7 +621,8 @@ define i32 @uses_memcmp(ptr %a, ptr %b, i64 %n) {
 # -- running the compiler ----------------------------------------------------------------------
 
 WORK = ROOT / "target/pare-contract-tests"
-CORES = 6  # --workers N. Never more than that: the workstation does not survive it
+# --workers N, or what the gate for processors says. Never more than 6: the workstation does not survive it
+CORES = min(6, next((int(v) for v in map(os.environ.get, ("EVIS_WORKERS", "PARE_WORKERS")) if v and v.isdigit() and int(v)), 6))
 RUST = ["rustc", "--edition=2021", "--cap-lints=allow", "-Cpanic=abort", "-Ccodegen-units=1"]
 
 
@@ -1745,6 +1771,7 @@ WRONG_RULES = {  # one method each, wrong in a way that a person might write
 }
 
 
+@full_only
 class Rewriter(unittest.TestCase):
     """The rewriter closes most goals without a solver. Here both solvers check the rewriter: every operator against its
     meaning in SMT-LIB, every step taken on terms that provoke all the rules, and that they would notice a wrong rule."""
@@ -2476,6 +2503,7 @@ class Plugin(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in out.iterdir()), ["in.rs", "x.rlib"])
 
 
+@full_only
 @unittest.skipUnless(census.checkout("num-bigint"), "the Train checkouts are not on this machine")
 class RealCrates(unittest.TestCase):
     """Gates 1b and 4.2: Cargo builds of Train crates with the plugin in every rustc process."""
@@ -2485,12 +2513,13 @@ class RealCrates(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.before = {n: census.dirty(census.checkout(n)) for n in cls.NAMES}
+        jobs = max(1, CORES // 2)  # for each cargo, and so many crates at a time that there are never more than CORES compilers
 
         def build(name):
             src, out = census.export(name, WORK / "src"), WORK / "cargo" / name
-            r, *_ = census.cargo(src, out / "target", "extract", out / "contracts", jobs=3, host=name == "num-bigint")
+            r, *_ = census.cargo(src, out / "target", "extract", out / "contracts", jobs=jobs, host=name == "num-bigint")
             return r, out / "contracts"
-        with ThreadPoolExecutor(5) as t:
+        with ThreadPoolExecutor(max(1, CORES // jobs)) as t:
             cls.built = dict(zip(cls.NAMES, t.map(build, cls.NAMES)))
 
     def test_builds_without_a_crash(self):
@@ -2754,6 +2783,7 @@ def together(jobs):
     return [w.result() for w in waiting]
 
 
+@full_only
 class Discovery(unittest.TestCase):
     """The general plug-ins: what they find is right, what looks similar is not taken for it, and a wrong claim
     about any of it is refused. No function name reaches a plug-in: contracts are renamed first."""
@@ -3649,6 +3679,7 @@ pub static T: [u8; 4] = [1, 2, 3, 4];
             self.assertTrue(apart(job_solvers_only, a, a))
 
 
+@full_only
 class Calls(unittest.TestCase):
     """Functions of the same module: written out in place, as one step, or not at all."""
 
@@ -4412,6 +4443,7 @@ def job_crash(job):
     return contract["metadata"]["region_id"], ct.CDLL(None).prctl(3, 0, 0, 0, 0)
 
 
+@full_only_but("test_the_proof_cache")
 class Deep(unittest.TestCase):
     """Laws in cases, bit buffers and laws across calls: found on small programs, refused about programs and claims that are
     slightly different. And what stands behind them: both ways to ask a solver, strict mode, the proof cache."""

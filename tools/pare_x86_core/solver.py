@@ -4,28 +4,42 @@ Formulas are Z3 terms, used only as a syntax.  Three independent readers exist:
 
   * Bitwuzla and Z3 both parse the same SMT-LIB text (`Printer`) in a child process
     with core dumps off and a bounded address space.  A proof needs `unsat` from
-    both.  A child that dies from a signal is run once more; a second crash, a
-    timeout or any other answer is a failure, never a pass.
+    both.  When a child dies from a signal, the query that it was at is asked once
+    more in a new one; a second crash, a timeout or any other answer is a failure,
+    never a pass.  Children stay alive between queries (`_Worker`).
   * `Evaluator` computes a term on Python integers without any solver.  The
     hardware check in `model_check.py` runs the instruction formulas through it.
+
+Environment: EVIS_WORKERS or PARE_WORKERS is the number of processes that may work at a
+time (the gate for processors sets both).  EVIS_NO_PROOF_CACHE=1 and EVIS_FRESH_PROOFS=1
+ignore what earlier runs proved.  EVIS_SOLVER_SERIAL=1 asks the two solvers one after the
+other instead of side by side.
 """
 
 from __future__ import annotations
 
+import atexit
 import concurrent.futures
 import concurrent.futures.process
 from dataclasses import dataclass, field, replace
+import functools
 from hashlib import sha256
+import importlib
 import json
 import os
 from pathlib import Path
 import re
+import select
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import z3 as z
+
+from . import cache
 
 TOOLS = str(Path(__file__).resolve().parents[1])
 MEMORY_LIMIT = 12 << 30
@@ -280,20 +294,24 @@ def evaluate(term, values: Mapping[str, int]) -> int:
 # ---------------------------------------------------------------------------
 
 
-def python_child(snippet: str, payload: bytes = b"", args: Sequence[str] = (),
-                 timeout: Optional[float] = None,
-                 memory: int = MEMORY_LIMIT) -> subprocess.CompletedProcess:
-    """One run of `snippet` with core dumps off and bounded memory.
+def _command(snippet: str, args: Sequence[str] = (), memory: int = MEMORY_LIMIT) -> List[str]:
+    """How to run `snippet` with core dumps off (4 is PR_SET_DUMPABLE) and bounded memory.
 
-    `tools/` is on the child's path, `payload` on its stdin, `args` in `sys.argv[1:]`.
-    The stack limit is left alone.
+    `tools/` is on the child's path and `args` in `sys.argv[1:]`.  The stack limit is left alone.
     """
     prelude = ("import ctypes, resource, sys\n"
                "resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
                "try:\n    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\nexcept Exception:\n    pass\n"
                f"resource.setrlimit(resource.RLIMIT_AS, ({memory}, {memory}))\n"
                f"sys.path.insert(0, {TOOLS!r})\n")
-    return subprocess.run([sys.executable, "-B", "-c", prelude + snippet, *args],
+    return [sys.executable, "-B", "-c", prelude + snippet, *args]
+
+
+def python_child(snippet: str, payload: bytes = b"", args: Sequence[str] = (),
+                 timeout: Optional[float] = None,
+                 memory: int = MEMORY_LIMIT) -> subprocess.CompletedProcess:
+    """One run of `snippet` as `_command` says, with `payload` on its stdin."""
+    return subprocess.run(_command(snippet, args, memory),
                           input=payload, capture_output=True, timeout=timeout)
 
 
@@ -338,35 +356,289 @@ def in_processes(task: Callable, items: Sequence, jobs: Optional[int] = None) ->
     return [done[i] for i in range(len(items))]
 
 
+def workers(default: int = 1) -> int:
+    """How many processes may work at a time, as the gate for processors says it."""
+    for name in ("EVIS_WORKERS", "PARE_WORKERS"):
+        value = os.environ.get(name, "")
+        if value.isdigit() and int(value):
+            return int(value)
+    return default
+
+
 def default_jobs() -> int:
-    return min(16, max(1, (os.cpu_count() or 2) // 2))
+    return workers(min(16, max(1, (os.cpu_count() or 2) // 2)))
+
+
+# ---------------------------------------------------------------------------
+# What earlier runs proved
+# ---------------------------------------------------------------------------
+
+
+def fresh() -> bool:
+    """Has everything to be proved again?"""
+    return "1" in (os.environ.get("EVIS_NO_PROOF_CACHE"), os.environ.get("EVIS_FRESH_PROOFS"))
+
+
+def shared_cache(part: str):
+    """The module `evis_cache.<part>`, which all worktrees share, or None if there is none or it is off."""
+    if os.environ.get("EVIS_NO_PROOF_CACHE") == "1":
+        return None
+    try:
+        config = importlib.import_module("evis_cache.config")
+        module = importlib.import_module(f"evis_cache.{part}")
+    except ImportError:
+        return None
+    return module if config.enabled() else None
+
+
+@functools.lru_cache(None)
+def solver_versions() -> str:
+    """Both solvers to the exact build: part of the key of everything that is remembered."""
+    import bitwuzla
+    return f"z3 {z.get_full_version()}, bitwuzla {bitwuzla.version()} {bitwuzla.git_id()}"
+
+
+_KEPT: Dict[Tuple[str, str], object] = {}       # proved by this process, or by the one it was forked from
+
+
+def recall(kind: str, key: str, folder: Path):
+    """What `keep` was given under this key, or None.  A key has to name all that the proof depends on."""
+    if (kind, key) in _KEPT:
+        return _KEPT[kind, key]
+    if fresh():
+        return None
+    shared = shared_cache("artifact_cache")
+    found = shared.get(kind, key) if shared else None
+    if found is None:
+        try:
+            found = json.loads((folder / f"{key}.json").read_text())
+        except (OSError, ValueError):            # not there, or not readable: then it is proved again
+            return None
+    _KEPT[kind, key] = found
+    return found
+
+
+def keep(kind: str, key: str, folder: Path, value) -> None:
+    """Remember `value`, in one step: a reader sees all of it or nothing."""
+    _KEPT[kind, key] = value
+    folder.mkdir(parents=True, exist_ok=True)
+    cache.publish(folder / f"{key}.json", json.dumps(value, indent=1).encode())
+    shared = shared_cache("artifact_cache")
+    if shared:
+        shared.put(kind, key, value)
 
 
 # ---------------------------------------------------------------------------
 # Both solvers
 # ---------------------------------------------------------------------------
 
-_WORKER = """
-import json
+# One question at a time, as the length of a JSON text, a new line, the text and a new line on
+# stdin.  The answers come in the same form on what was stdout.  Each query gets a Z3 context
+# and a Bitwuzla term manager of its own, so that no answer depends on what was asked before.
+#
+# Z3 has a solver for each logic.  A text that is not of the logic it names goes to Z3's
+# general solver.  Bitwuzla holds Python's lock while it works and Z3 does not: Z3 has to be
+# on its way before Bitwuzla starts.
+_WORKER = r"""
+import json, os, re, threading, time, traceback
 import bitwuzla as bz
 import z3 as z
-budget, stop = int(sys.argv[1]), sys.argv[2] == "1"
-out = []
-for name, query in json.load(sys.stdin):
-    solver = z.Solver()
+
+serial = sys.argv[1] == "1"
+questions, replies = os.fdopen(os.dup(0), "rb"), os.fdopen(os.dup(1), "wb")
+os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+os.dup2(2, 1)
+
+
+def by_z3(query, budget, on_its_way):
+    logic = re.match(r"\s*\(set-logic (QF_A?BV)\)", query)
+    beyond = re.search(r"\(declare-fun (\|[^|]*\||\S+) \(\s*[^)\s]", query) or logic and logic[1] == "QF_BV" and "(Array " in query
+    ctx = z.Context()
+    solver = z.SolverFor(logic[1], ctx=ctx) if logic and not beyond else z.Solver(ctx=ctx)
     solver.set(timeout=budget)
     solver.from_string(query)
-    third = str(solver.check())
+    on_its_way()
+    answer = str(solver.check())
+    if answer == "unknown" and "memory" in solver.reason_unknown():
+        raise MemoryError(solver.reason_unknown())
+    return answer
+
+
+def by_bitwuzla(query, budget):
     options = bz.Options()
     options.set(bz.Option.TIME_LIMIT_PER, budget)
     parser = bz.Parser(bz.TermManager(), options, "smt2")
     parser.parse(query, True, False)
-    first = str(parser.bitwuzla().check_sat())
-    out.append([name, first, third])
-    if stop and (first, third) != ("unsat", "unsat"):
+    return str(parser.bitwuzla().check_sat())
+
+
+def timed(call, *args):
+    began = time.monotonic()
+    try:
+        return call(*args), round((time.monotonic() - began) * 1000, 3), None
+    except Exception as why:
+        return None, 0, why
+
+
+def both(query, budget):
+    if serial:
+        third = timed(by_z3, query, budget, lambda: None)
+        return timed(by_bitwuzla, query, budget), third
+    started, got = threading.Event(), []
+
+    def run():
+        got.append(timed(by_z3, query, budget, started.set))
+        started.set()
+    thread = threading.Thread(target=run)
+    thread.start()
+    started.wait()
+    first = timed(by_bitwuzla, query, budget)
+    thread.join()
+    return first, got[0]
+
+
+while True:
+    size = questions.readline()
+    if not size:
         break
-json.dump(out, sys.stdout)
+    query, budget = json.loads(questions.read(int(size) + 1))
+    (first, bz_ms, bad), (third, z3_ms, worse) = both(query, budget)
+    reply = {"answers": [first, third], "ms": [bz_ms, z3_ms], "peak": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10}
+    why = bad or worse
+    if why:
+        text = "".join(traceback.format_exception(why))
+        reply = {"error": text[-1500:], "memory": isinstance(why, MemoryError) or bool(re.search("out of memory|bad_alloc", text))}
+    data = json.dumps(reply).encode()
+    replies.write(b"%d\n%s\n" % (len(data), data))
+    replies.flush()
 """
+
+
+class _Broken(Exception):
+    """A worker gave no answer.  `again`: a new one may."""
+
+    def __init__(self, why: str, again: bool):
+        super().__init__(why)
+        self.again = again
+
+
+class _Worker:
+    """A child process that answers one query after the other."""
+
+    MOST = 4096                                 # queries, then a new one takes over
+
+    def __init__(self) -> None:
+        self.log = tempfile.TemporaryFile()     # a file: nobody has to read it for the child to go on
+        self.process = subprocess.Popen(_command(_WORKER, (os.environ.get("EVIS_SOLVER_SERIAL", "0"),)), bufsize=0,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
+        self.asked, self.tired = 0, False
+        _WORKERS.append(self)
+
+    def ask(self, query: str, budget_ms: int) -> Dict[str, object]:
+        """Both answers.  Each solver polices its own budget; the limit here is for one that does not."""
+        data = json.dumps([query, budget_ms]).encode()
+        limit = 60 + 3 * budget_ms / 1000
+        try:
+            rest = memoryview(b"%d\n%s\n" % (len(data), data))
+            while rest:
+                rest = rest[self.process.stdin.write(rest):]
+            reply = self._read(time.monotonic() + limit)
+        except (BrokenPipeError, EOFError):
+            code = self.process.wait()
+            if code < 0:
+                raise _Broken(f"died from signal {-code}", True) from None
+            raise _Broken(f"exited {code}: {self._said()}", self.asked > 0) from None
+        except TimeoutError:
+            raise _Broken(f"no answer within {limit:.0f} s", False) from None
+        if "error" in reply:                    # memory may have been short because of earlier queries
+            raise _Broken(reply["error"].strip(), reply["memory"] and self.asked > 0)
+        self.asked += 1
+        self.tired = self.asked >= self.MOST or reply["peak"] > MEMORY_LIMIT // 4
+        return reply
+
+    def _read(self, deadline: float) -> Dict[str, object]:
+        data, out = b"", self.process.stdout.fileno()
+        poll = select.poll()
+        poll.register(out, select.POLLIN)
+        while True:
+            size, line, rest = data.partition(b"\n")
+            if line and len(rest) > int(size):
+                return json.loads(rest[:int(size)])
+            left = deadline - time.monotonic()
+            if left <= 0 or not poll.poll(left * 1000):
+                raise TimeoutError
+            more = os.read(out, 1 << 16)
+            if not more:
+                raise EOFError
+            data += more
+
+    def _said(self) -> str:
+        self.log.seek(0)
+        return self.log.read().decode(errors="replace").strip()[-1500:]
+
+    def close(self, kill: bool = True) -> None:
+        """`kill` is False in a process that was forked: there only the copies of the pipes are closed."""
+        if self in _WORKERS:
+            _WORKERS.remove(self)
+        for pipe in (self.process.stdin, self.process.stdout, self.log):
+            pipe.close()
+        if kill:
+            self.process.kill()
+            self.process.wait()
+        else:
+            self.process.returncode = 0
+
+
+_WORKERS: List[_Worker] = []                    # all of this process
+_IDLE: List[_Worker] = []                       # those that nobody is asking
+_POOL = threading.Lock()
+
+
+def close_workers() -> None:
+    """End all children of this process that wait for queries.  The next query starts a new one."""
+    with _POOL:
+        idle, _IDLE[:] = list(_IDLE), []
+    for worker in idle:
+        worker.close()
+
+
+def _forked() -> None:
+    """A forked process shares the pipes of its parent's workers.  It must never write into them."""
+    global _POOL
+    _POOL = threading.Lock()
+    _IDLE.clear()
+    for worker in list(_WORKERS):
+        worker.close(kill=False)
+
+
+atexit.register(close_workers)
+os.register_at_fork(before=lambda: _POOL.acquire(), after_in_parent=lambda: _POOL.release(), after_in_child=_forked)
+
+
+def _judge(query: str, budget_ms: int) -> Dict[str, object]:
+    """Both answers to one query, from a worker that is there already or from a new one."""
+    for last in (False, True):
+        with _POOL:
+            worker = _IDLE.pop() if _IDLE and not last else None
+        worker = worker or _Worker()
+        try:
+            reply = worker.ask(query, budget_ms)
+        except _Broken as why:
+            worker.close()
+            if last or not why.again:
+                raise Reject(f"solver worker {why}") from None
+            print(f"warning: solver worker {why}, asking a new one once more", file=sys.stderr)
+            continue
+        except BaseException:                   # its answer to this query may still come
+            worker.close()
+            raise
+        if worker.tired:
+            worker.close()
+        else:
+            with _POOL:
+                _IDLE.append(worker)
+        return reply
+    raise AssertionError("unreachable")
 
 
 Node = Tuple[z.ExprRef, int, List[z.ExprRef]]
@@ -389,15 +661,29 @@ def subterms(term: z.ExprRef) -> List[Node]:
 
 
 class Printer:
-    """SMT-LIB text of bit-vector terms, with one definition per distinct subterm.
+    """SMT-LIB text of terms over bit-vectors and arrays of them, with one definition per distinct subterm.
 
     Queries about one kernel share most of their subterms, and asking Z3 for the parts of
     a term is slow.  A printer does that once per subterm, and numbers the definitions in
     the order it met them: the text of a query depends only on what was printed before.
     """
 
+    ON_ARRAYS = (z.Z3_OP_SELECT, z.Z3_OP_STORE, z.Z3_OP_ITE, z.Z3_OP_EQ, z.Z3_OP_DISTINCT)
+
     def __init__(self) -> None:
         self._entries: Dict[int, Tuple[z.ExprRef, str, str, Tuple[int, ...], int]] = {}
+
+    @staticmethod
+    def _sort(node: z.ExprRef) -> str:
+        if z.is_bv(node):
+            return f"(_ BitVec {node.size()})"
+        if z.is_bool(node):
+            return "Bool"
+        if z.is_array(node):
+            index, element = node.sort().domain(), node.sort().range()
+            if z.is_bv_sort(index) and z.is_bv_sort(element) and z.Z3_get_array_arity(node.ctx_ref(), node.sort().ast) == 1:
+                return f"(Array (_ BitVec {index.size()}) (_ BitVec {element.size()}))"
+        raise NotImplementedError("not a term over bit-vectors and arrays of them")
 
     def _learn(self, term: z.ExprRef) -> None:
         """An entry (node, name, line, argument ids, number) per new subterm, arguments first."""
@@ -413,9 +699,10 @@ class Printer:
                 stack.extend((c, None) for c in children)
                 continue
             decl, kind = node.decl(), node.decl().kind()
-            if not (z.is_bv(node) or z.is_bool(node)) or (children and kind == z.Z3_OP_UNINTERPRETED):
-                raise NotImplementedError("not a term over bit-vectors")
-            sort, line = f"(_ BitVec {node.size()})" if z.is_bv(node) else "Bool", ""
+            sort, line = self._sort(node), ""
+            if children and (kind == z.Z3_OP_UNINTERPRETED or kind not in self.ON_ARRAYS and
+                             any(z.is_array(t) for t in (node, *children))):
+                raise NotImplementedError("a function, or an unusual operator on arrays")
             if children:
                 head, params = "ite" if kind == z.Z3_OP_ITE else decl.name(), decl.params()
                 head = f"(_ {head} {' '.join(map(str, params))})" if params else head
@@ -445,12 +732,14 @@ class Printer:
         return [line for _, _, line, args, _ in used if line and (declare or args)], entries[term.get_id()][1]
 
     def query(self, bad: z.BoolRef) -> str:
-        """`bad` as a closed query.  Terms with arrays or functions are left to Z3's own printer."""
+        """`bad` as a closed query.  Terms with functions are left to Z3's own printer."""
         try:
             lines, name = self.lines(bad)
         except NotImplementedError:
             return _z3_text(bad)
-        return "\n".join(["(set-logic QF_BV)", *lines, f"(assert {name})", "(check-sat)", ""])
+        # An array is a symbol or made from one, and the declaration of that one says so.
+        logic = "QF_ABV" if any("(Array " in line for line in lines) else "QF_BV"
+        return "\n".join([f"(set-logic {logic})", *lines, f"(assert {name})", "(check-sat)", ""])
 
 
 def _z3_text(bad: z.BoolRef) -> str:
@@ -469,23 +758,48 @@ def as_text(queries: Iterable[Tuple[str, Query]]) -> List[Tuple[str, str]]:
     return [(name, bad if isinstance(bad, str) else printer.query(bad)) for name, bad in queries]
 
 
-def _answers(batch: List[Tuple[str, str]], budget_ms: int, stop: bool) -> List[List[str]]:
-    # Each solver polices its own budget; the outer limit is for a solver that does not.
-    out, _ = in_child(_WORKER, json.dumps(batch).encode(), "solver worker",
-                      (str(budget_ms), "1" if stop else "0"),
-                      timeout=60 + 3 * len(batch) * budget_ms / 1000)
-    return json.loads(out)
+Row = Tuple[str, str, str]                      # name, Bitwuzla's answer, Z3's answer
+DEFINITE = (("unsat", "unsat"), ("sat", "sat"))
 
 
-def _ask(texts: Sequence[Tuple[str, str]], jobs: int, budget_ms: int, stop: bool) -> List[List[str]]:
-    """The rows of `_answers` for all of `texts`, spread over up to `jobs` children."""
-    size = max(1, min(64, -(-len(texts) // jobs)))
-    count = -(-len(texts) // size)
-    batches = [texts[i::count] for i in range(count)]       # neighbours are often equally hard
-    if count == 1:
-        return _answers(batches[0], budget_ms, stop)
-    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
-        return [row for rows in pool.map(lambda b: _answers(b, budget_ms, stop), batches) for row in rows]
+def _answers(batch: Sequence[Tuple[str, str]], budget_ms: int, stop: bool) -> List[Tuple[str, Dict[str, object]]]:
+    """(name, reply of the worker), one after the other.  `stop`: not further than the first that is not proved."""
+    out = []
+    for name, query in batch:
+        out.append((name, _judge(query, budget_ms)))
+        if stop and out[-1][1]["answers"] != ["unsat", "unsat"]:
+            break
+    return out
+
+
+def _fingerprint(config) -> str:
+    return config.solver_fingerprint({"z3": "SolverFor(QF_BV or QF_ABV)", "bitwuzla": "defaults"})
+
+
+def _ask(texts: Sequence[Tuple[str, str]], jobs: int, budget_ms: int, stop: bool) -> List[Row]:
+    """Both answers to all of `texts`, from up to `jobs` children, or from `evis_cache` if both solvers once said the
+    same about the same text.  That one holds for every budget; anything else is asked again."""
+    shared, known = shared_cache("smt_cache"), {}
+    if shared:
+        about = dict(mode="dual_unsat", solver_fp=_fingerprint(shared.config))
+        if not fresh():
+            known = {i: tuple(got) for i, got in shared.get_many([text for _, text in texts], **about).items() if tuple(got) in DEFINITE}
+    rows = [(texts[i][0], *got) for i, got in known.items()]
+    todo = [x for i, x in enumerate(texts) if i not in known]
+    if not todo or stop and any(got != ("unsat", "unsat") for got in known.values()):
+        return rows
+    size = max(1, min(64, -(-len(todo) // jobs)))
+    count = -(-len(todo) // size)
+    batches = [todo[i::count] for i in range(count)]        # neighbours are often equally hard
+    if count == 1 or jobs == 1:
+        new = [row for b in batches for row in _answers(b, budget_ms, stop)]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+            new = [row for part in pool.map(lambda b: _answers(b, budget_ms, stop), batches) for row in part]
+    if shared:
+        text_of = dict(todo)
+        shared.put_many([(text_of[name], *r["answers"], *r["ms"]) for name, r in new if tuple(r["answers"]) in DEFINITE], **about)
+    return rows + [(name, *r["answers"]) for name, r in new]
 
 
 def decide(queries: Sequence[Tuple[str, Query]], *, jobs: Optional[int] = None,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of layer 2B: `llvm-plugin/pare_x86_lower.cpp` and `tools/pare_opt_x86`.
 
-    python3 -B tools/test_pare_opt_x86.py [Class ...]
+    python3 -B tools/test_pare_opt_x86.py [--fast | --full] [Class ...]
 
     Kernels    the proofs of all kernels, x86-model, and kernels broken on purpose, which must fail
     Exact      a small Rust library, lowered: the same results as rustc's own code, next to pages without access
@@ -9,6 +9,11 @@
     FatLto     loops of the last crate and of a crate below it, in programs that are optimized when they are linked
     Binary     the proved bytes are in the library and in the benchmark programs; without a plan nothing changes at all
     Sanitized  the plugin built with ASan and UBSan over the same library
+
+--full is what runs if nothing is said, and what a merge needs. --fast, or EVIS_TEST_TIER=fast, is for the time between two edits: loops for the
+four polynomials that everybody uses in place of all 21, and without the tests marked `full_only`. The proofs of the kernels are looked up in both
+(`proofs.ensure`): one that is not there, because a byte of its kernel, the prover or a solver is new, is done. EVIS_FRESH_PROOFS=1 or
+EVIS_NO_PROOF_CACHE=1: all of them are done again.
 
 At most two processes at a time, or as many as pare_slot.py says. Classes may run side by side when each has a folder of its own:
 PARE_X86_TEST_WORK=<name of a folder in target>.
@@ -25,6 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import unittest
 from pathlib import Path
 
@@ -38,7 +44,17 @@ from pare_opt_x86 import bench_x86, kernels, planner, proofs  # noqa: E402
 from pare_x86_core import model_check, solver  # noqa: E402
 
 WORK = ROOT / "target" / os.environ.get("PARE_X86_TEST_WORK", "pare-opt-x86-test")
-JOBS = int(os.environ.get("PARE_BUILD_JOBS", 2))
+JOBS = solver.workers(int(os.environ.get("PARE_BUILD_JOBS", 2)))
+if __name__ == "__main__":
+    for tier in ("fast", "full"):
+        if f"--{tier}" in sys.argv:
+            sys.argv.remove(f"--{tier}")
+            os.environ["EVIS_TEST_TIER"] = tier
+TIER = os.environ.get("EVIS_TEST_TIER") or "full"
+if TIER not in ("fast", "full"):  # a typing error must not decide how much is tested
+    raise SystemExit(f"EVIS_TEST_TIER is fast or full, not {TIER!r}")
+FAST = TIER == "fast"
+full_only = unittest.skipIf(FAST, "only with --full")
 PAGE = 4096
 LIB = {"LD_LIBRARY_PATH": str(proofs.LLVM.parent / "lib")}
 
@@ -145,16 +161,19 @@ def odd_polynomials():
                 yield f"random{i}_{'lsb' if lsb else 'msb'}{width}", width, lsb, rng.getrandbits(width) | (1 << width - 1 if lsb else 1)
 
 
-def crc_source():
+def crc_source(fast=FAST):
+    """(Rust, what a plan says about each function). `fast`: one polynomial for each width of 32 and 64 bits and each order of bits."""
     known = [("lsb32", 32, True, 0xEDB88320), ("msb32", 32, False, 0x04C11DB7), ("lsb64", 64, True, 0xC96C5795D7870F42), ("msb64", 64, False, 0x42F0E1EBA9EA3693), ("lsb16", 16, True, 0xA001), ("msb16", 16, False, 0x1021)]
-    some = [*known, *odd_polynomials()]
+    some = known[:4] if fast else [*known, *odd_polynomials()]
     row = lambda n, w, l, p: f"u{w} {str(l).lower()} {p:#x};"  # noqa: E731,E741
     tables = "".join(f"table_{n} TAB_{n.upper()} {row(n, w, l, p)} " for n, w, l, p in some)
-    bits = "".join(f"bits_{n} {row(n, w, l, p)} " for n, w, l, p in some[:6]) + "bits_msb8 u8 false 0x07; bits_lsb8 u8 true 0x8c; "
-    slices = "slices4 TAB_4 4 0xedb88320; slices8 TAB_8 8 0xedb88320; slices8_random TAB_8R 8 0x9b1ab5c7; "
+    bits = "".join(f"bits_{n} {row(n, w, l, p)} " for n, w, l, p in some[:6]) + ("" if fast else "bits_msb8 u8 false 0x07; bits_lsb8 u8 true 0x8c; ")
+    slices = "slices4 TAB_4 4 0xedb88320; slices8 TAB_8 8 0xedb88320; " + ("" if fast else "slices8_random TAB_8R 8 0x9b1ab5c7; ")
     spec = lambda w, l, p, unit=1: {"width": w, "order": "lsb" if l else "msb", "poly": f"{p:x}", "min": 64 // unit}  # noqa: E731,E741
-    names = {**{f"table_{n}": spec(w, l, p) for n, w, l, p in some}, **{f"bits_{n}": spec(w, l, p) for n, w, l, p in some[:6]}, "bits_msb8": spec(8, False, 0x07), "bits_lsb8": spec(8, True, 0x8C),
-             "slices4": spec(32, True, 0xEDB88320, 4), "slices8": spec(32, True, 0xEDB88320, 8), "slices8_random": spec(32, True, 0x9B1AB5C7, 8)}
+    names = {**{f"table_{n}": spec(w, l, p) for n, w, l, p in some}, **{f"bits_{n}": spec(w, l, p) for n, w, l, p in some[:6]},
+             "slices4": spec(32, True, 0xEDB88320, 4), "slices8": spec(32, True, 0xEDB88320, 8)}
+    if not fast:
+        names |= {"bits_msb8": spec(8, False, 0x07), "bits_lsb8": spec(8, True, 0x8C), "slices8_random": spec(32, True, 0x9B1AB5C7, 8)}
     return CRC_RS + f"by_table! {{ {tables}}}\nby_bits! {{ {bits}}}\nby_slices! {{ {slices}}}\n", names
 
 
@@ -177,12 +196,37 @@ def run(cmd, env=None, ok=True, timeout=300):
     return r
 
 
+def flags_of(cpu, plugins):
+    return ["rustc", "--edition=2021", "-Cpanic=abort", "-Ccodegen-units=1", "-Copt-level=3", f"-Ctarget-cpu={cpu}", "--cap-lints=allow", *(bench_x86.plugins().split() if plugins else [])]
+
+
+@functools.cache
+def built_tables(cpu, plugins):
+    out = WORK / "tables" / f"{cpu}-{'with' if plugins else 'without'}-plugins"
+    out.mkdir(parents=True)
+    run([*flags_of(cpu, plugins), WORK / "tables.rs", "-o", out / "libtables.rlib"])
+    return out / "libtables.rlib"
+
+
+ONE_AT_A_TIME = threading.Lock()
+
+
+def tables(cpu="native", plugins=True):
+    """The crate of tables, compiled once for each processor. There is no loop in it, so no plan has a say in it."""
+    with ONE_AT_A_TIME:
+        return built_tables(cpu, plugins)
+
+
 def rustc(out, *flags, env=None, cpu="native", plugins=True):
-    """The library, and its crate of tables beside it."""
+    """The library. A survey has to see the crate of tables as well, and compiles it for itself."""
     out.mkdir(parents=True, exist_ok=True)
-    base = ["rustc", "--edition=2021", "-Cpanic=abort", "-Ccodegen-units=1", "-Copt-level=3", f"-Ctarget-cpu={cpu}", "--cap-lints=allow", *(bench_x86.plugins().split() if plugins else [])]
-    run([*base, WORK / "tables.rs", "-o", out / "libtables.rlib"], env)
-    run([*base, "--extern", f"tables={out / 'libtables.rlib'}", "--crate-type=cdylib", "--crate-name=loops", WORK / "loops.rs", "-o", out / "libloops.so", *flags], env)
+    base = flags_of(cpu, plugins)
+    if "PARE_X86_SURVEY" in (env or {}):
+        below = out / "libtables.rlib"
+        run([*base, WORK / "tables.rs", "-o", below], env)
+    else:
+        below = tables(cpu, plugins)
+    run([*base, "--extern", f"tables={below}", "--crate-type=cdylib", "--crate-name=loops", WORK / "loops.rs", "-o", out / "libloops.so", *flags], env)
     return out / "libloops.so"
 
 
@@ -296,10 +340,12 @@ def spoiled(job):
 
 class Kernels(unittest.TestCase):
     def test_every_kernel_is_proved(self):
-        rows = proofs.prove()
+        """Now, or by an earlier run about the same machine code with the same programs."""
+        rows = proofs.ensure()["proofs"]
         self.assertEqual(len(rows), 17 + 2 * len(proofs.FOLDS))
         self.assertEqual([r for r in rows if not r["proved"]], [])
 
+    @full_only
     def test_a_fold_with_a_wrong_constant_is_not_proved(self):
         jobs = [(part, bits, fold, where) for fold in (proofs.FOLDS[0], proofs.FOLDS[3]) for part in ("block", "end") for bits in (128, 256)
                 for where in constants(part, bits, fold)]
@@ -316,8 +362,10 @@ class Kernels(unittest.TestCase):
                 self.assertEqual(kernel["fold"], f"{e['width']}:{e['order']}:{e['poly']}")
                 self.assertGreaterEqual(kernel["queries"], 30)
                 seen.add(kernel["fold"])
-        self.assertGreaterEqual(len(seen), 15)
+        self.assertEqual(seen, {f"{x['width']}:{x['order']}:{x['poly']}" for x in CRCS.values()})
+        self.assertEqual(len(seen), 4 if FAST else 21)
 
+    @full_only
     def test_every_instruction_agrees_with_x86_model(self):
         agreed, refused = proofs.model()
         self.assertGreater(len(agreed), 40)
@@ -573,7 +621,7 @@ class Exact(unittest.TestCase):
         with pool() as p:
             counts = list(p.map(exact_crc, jobs))
         self.assertGreater(min(counts), 500)
-        self.assertGreater(sum(counts), 150000)
+        self.assertGreater(sum(counts), 50000 if FAST else 150000)
 
     def test_one_wrong_bit_would_be_noticed(self):
         """The comparison above, with one bit of one folding constant changed in the finished library: x^(512 + 64) for the CRC-32
@@ -667,6 +715,7 @@ class Refusals(unittest.TestCase):
         self.assertEqual({f: s[0][0] for f, s in said.items()}, dict.fromkeys(FINDS, "skipped"), said)
         self.assertEqual(text_of(so), text_of(FIX["plain"]))
 
+    @full_only
     def test_changed_plans_are_refused(self):
         """Every digest, and everything that the plugin looks up. Nothing at all may be lowered then."""
         good, d = FIX["entries"], WORK / "plans"
@@ -692,6 +741,7 @@ class Refusals(unittest.TestCase):
                 self.assertEqual({a for s in said.values() for a, _ in s} - {"skipped"}, set(), name)
                 self.assertEqual(text_of(so), text_of(FIX["plain"]), name)
 
+    @full_only
     def test_entries_that_do_not_fit_the_function_are_skipped(self):
         """These plans are sealed correctly. What they say is wrong."""
         by = {e["function"]: {k: v for k, v in e.items() if k != "digest"} for e in FIX["entries"]}
@@ -713,6 +763,7 @@ class Refusals(unittest.TestCase):
                 self.assertEqual({a for s in said.values() for a, _ in s} - {"skipped"}, set(), (name, said))
                 self.assertEqual(text_of(so), text_of(FIX["plain"]), name)
 
+    @full_only
     def test_an_old_processor_gets_no_kernel(self):
         """The same loops compiled for x86-64 without extensions: planned and proved, but the function may not use AVX2."""
         folders = survey("old_survey", cpu="x86-64")
@@ -737,16 +788,22 @@ class Refusals(unittest.TestCase):
             self.assertGreater(exact_crc((FIX["plain"], so, f, 64 // CRCS[f]["min"])), 500)
 
     def test_nothing_is_planned_without_the_proofs_of_the_kernels(self):
-        real, out = proofs.prove, proofs.OUT
+        real, out, recall, asked = proofs.prove, proofs.OUT, solver.recall, []
+
+        def nothing_is_proved(say=None, tasks=None):
+            asked.extend(tasks)
+            return [{"name": str(t), "proved": False, "why": "made up"} for t in tasks]
         self.assertTrue((out / "kernel_proofs.json").exists())
         try:
             proofs.OUT = WORK / "no_proofs"  # a folder without any, so that nobody else misses theirs
-            proofs.prove = lambda: [{"name": "scan eq1", "proved": False, "why": "made up"}]
-            with self.assertRaises(SystemExit):
+            solver.recall = lambda *_: None  # and nobody remembers one
+            proofs.prove = nothing_is_proved
+            with self.assertRaisesRegex(SystemExit, "kernels without proof.*made up"):
                 planner.make(*FIX["survey"], JOBS)
-            self.assertFalse((proofs.OUT / "kernel_proofs.json").exists())
+            self.assertEqual(asked, proofs.TASKS)
+            self.assertFalse(proofs.OUT.exists())
         finally:
-            proofs.prove, proofs.OUT = real, out
+            proofs.prove, proofs.OUT, solver.recall = real, out, recall
 
     def test_every_entry_says_who_answers_for_its_preconditions(self):
         for e in FIX["entries"]:
@@ -770,6 +827,7 @@ ABOVE_RS = """use std::slice::from_raw_parts;
 LOOPS = {"below_find": "scan", "below_crc": "crc_fold", "find_eq1": "scan", "bits_msb16": "crc_fold"}
 
 
+@full_only
 class FatLto(unittest.TestCase):
     """With fat LTO the plugin has to act in the last step, or nothing of the crates below is ever lowered."""
 
@@ -907,7 +965,7 @@ class Binary(unittest.TestCase):
         d.mkdir()
         run(["rustc", "--edition=2021", "-Cpanic=abort", "-Ccodegen-units=1", "-Copt-level=3", "-Cno-prepopulate-passes", "--emit=llvm-bc", "--crate-type=lib", "--crate-name=tables", WORK / "tables.rs", "-o", d / "t.bc"])
         run(["rustc", "--edition=2021", "-Cpanic=abort", "-Ccodegen-units=1", "-Copt-level=3", "-Ctarget-cpu=native", "-Cno-prepopulate-passes", "--emit=llvm-bc", "--crate-type=lib", "--extern",
-             f"tables={WORK / 'bare/libtables.rlib'}", WORK / "loops.rs", "-o", d / "in.bc"])
+             f"tables={tables(plugins=False)}", WORK / "loops.rs", "-o", d / "in.bc"])
         for name, more in (("without", []), ("with", [f"-load-pass-plugin={kernels.plugin()}"])):
             run([proofs.LLVM / "opt", *more, "-passes=default<O3>", d / "in.bc", "-o", d / f"{name}.bc"], LIB)
         self.assertEqual((d / "without.bc").read_bytes(), (d / "with.bc").read_bytes())
@@ -929,7 +987,7 @@ class Sanitized(unittest.TestCase):
         cls.clean = {**LIB, "LD_PRELOAD": run(["g++", "-print-file-name=libasan.so"]).stdout.strip(), "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1",
                      "ASAN_OPTIONS": "detect_leaks=0:alloc_dealloc_mismatch=0:detect_container_overflow=0:halt_on_error=1"}
         run(["rustc", "--edition=2021", "-Cpanic=abort", "-Ccodegen-units=1", "-Copt-level=3", "-Ctarget-cpu=native", "-Cno-prepopulate-passes", "--emit=llvm-bc", "--crate-type=lib", "--crate-name=loops", "--extern",
-             f"tables={WORK / 'bare/libtables.rlib'}", WORK / "loops.rs", "-o", d / "in.bc"])
+             f"tables={tables(plugins=False)}", WORK / "loops.rs", "-o", d / "in.bc"])
 
     def check(self, name, *steps):
         """The pipelines `steps` one after the other, over the library."""
