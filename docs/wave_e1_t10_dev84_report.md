@@ -9,7 +9,7 @@ Branch `feat/e1-dev84`, based on `wave-d-complete` (`9abe5ac`), 2026-12-24. Only
 - A second link in another order of the functions takes 0.022 s (goal: 1 s).
 - All 84 programs give the recorded result, except `ahash`, which has other code on processors with AES.
 - `libpare_x86_lower.so` went through all steps, from survey to clock: `hex` x9.3 and `adler2` x5.5 in instructions.
-- One runner for all test suites with a fast and a full tier. The fast tier passes 23 suites in 106 s with one worker. That is over the goal of 90 s, two suites side by side should meet it. 17 slow suites are only in the full tier.
+- One runner for all test suites with a fast and a full tier. **The fast tier passes 23 suites in 52 s with two workers** (goal: 90 s). With one worker it takes 106 s and misses the goal. 17 suites are only in the full tier.
 - The code opens the manifests of Train, Val-1 and Val-2 and no others.
 
 ## How to use it
@@ -165,9 +165,10 @@ After an edit in the lowering part the contracts stay, so the planner is now the
 | part A | 9 | 28.0 | passed |
 | part B | 7 | 36.2 | passed |
 | part C | 6 | 35.1 | passed |
-| **all** | **23** | **105.9** | **passed** |
+| **all, 1 worker** | **23** | **105.9** | **passed** |
+| **all in one run, `--jobs 2`, 2 slots** | **23** | **52.1** | **passed** |
 
-The slowest are `test_pare_opt_x86` (class `Refusals`, 25 s) and `test_pare_contract` (three classes, 18 s). They were run in parts because the fast lane of the gate ends after 45 s. **So with one worker the fast tier misses its goal of 90 s by 16 s.** With `--slots 2 -- ... --fast --jobs 2` the two halves run side by side, which should take 55 to 60 s. That run was still waiting at the gate when this was written, so the number is an estimate. Without `test_pare_opt_x86` one worker needs 81 s, but then nothing in the fast tier would lower a loop.
+The slowest are `test_pare_opt_x86` (class `Refusals`, 25 s) and `test_pare_contract` (three classes, 18 s). The parts were run one by one because the fast lane of the gate ends after 45 s. **With two workers the fast tier meets its goal of 90 s, with one it misses it by 16 s.** So use `--slots 2 -- ... --fast --jobs 2`. Without `test_pare_opt_x86` one worker needs 81 s, but then nothing in the fast tier would lower a loop.
 
 `tools/test_evis_dev84.py` itself has 48 tests: the catalog, what each key depends on (extract or lowering part, compiler, plan, flags), one maker among 4 threads and among 4 processes, damaged and abandoned entries, seeding without writing into the source, the statistics, a program with a wrong result, blindness, the runner, and the whole way on `base32` and `adler2` with real programs:
 
