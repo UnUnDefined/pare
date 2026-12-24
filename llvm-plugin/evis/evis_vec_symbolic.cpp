@@ -941,8 +941,10 @@ struct Walker : Doings {
     unsigned W = bits(I.getType());
     if (!W)
       return fail(Twine("an instruction of another type: ") + I.getOpcodeName());
-    if (isa<FreezeInst>(I))
-      return value(I.getOperand(0));
+    if (isa<FreezeInst>(I)) { // every load of the new code is frozen
+      N X = value(I.getOperand(0));
+      return X && X->Shifts ? fail("a freeze of a shift that may have no value") : X;
+    }
     if (auto *X = dyn_cast<SelectInst>(&I)) {
       N C = value(X->getCondition());
       if (!C)
@@ -1536,7 +1538,7 @@ struct Summary {
   SmallVector<Slot, 16> Slots;
   SmallVector<Cell, 16> Kept; // cells that a turn writes, with what they hold afterwards
   SmallVector<Guard, 16> Once, Count, Stop;
-  DenseMap<N, N> Under; // a fixed address that may only be read before the loop if this holds
+  SmallVector<Fence, 4> Fences; // fixed addresses that may only be read before the loop if something holds
   SmallVector<N, 2> Late; // conditions for the first turn that look at memory; asked once it is known that turns follow
   SmallVector<Stream, 8> Streams;
   SmallVector<Table, 2> Tables;
@@ -1553,8 +1555,9 @@ struct Summary {
     bool Ask;      // when the program runs. Else the compiler knows that they are apart
   };
   SmallVector<Pair, 16> Apart;
-  unsigned Paged = 0; // when data can end the loop: the stream that is read, and the last byte that a turn reads in any case
-  int64_t First = 0;
+  unsigned Paged = 0; // when data can end the loop: the stream that is read, and the last and the first byte of it that a turn reads in any case
+  int64_t First = 0, FirstMin = 0;
+  unsigned Lookahead = 0; // a turn looks at bytes that only one so many turns later reads in any case. So that one has to take place as well
   SmallVector<ReductionSlot, 2> Reductions; // none as long as `explain` refuses them
   SmallSet<unsigned, 4> Sizes;              // bits of everything that the loop reads in one piece
   SmallVector<std::string, 1> Callees;      // fingerprints of the functions that a turn goes through, in the order in which it meets them
@@ -1620,13 +1623,20 @@ struct Summary {
       if (W.Real.contains(X))
         return true;
       // Part of what this turn loads, or a value that the turn before has loaded. Those bytes may be read if one of the next turns
-      // reads them anyway.
+      // reads them anyway: the nearest one, `Ahead`.
+      constexpr int64_t None = 4;
+      int64_t Ahead = None;
       for (N Y : W.Real)
         if (auto Q = Y->A[0]->Data ? std::nullopt : place(Y->A[0]); Q && std::get<0>(*Q) == Root && std::get<1>(*Q) == Stride)
-          for (int64_t D = 0; D < 4; ++D)
+          for (int64_t D = 0; D < Ahead; ++D)
             if (int64_t At = Off - D * Stride - std::get<2>(*Q); At >= 0 && At + X->W / 8 <= Y->W / 8)
-              return true;
-      return no("a value from the turn before that the first turns do not read");
+              Ahead = D;
+      if (Ahead == None)
+        return no("a value from the turn before that the first turns do not read");
+      if (Ahead && !Stop.empty())
+        return no("data can end the loop before the turn that reads what this one looks at");
+      Lookahead = std::max(Lookahead, unsigned(Ahead));
+      return true;
     }
     // One entry of a table: a fixed address and a small number.
     Lin A = T.lin(At), Base(A.C);
@@ -1818,10 +1828,10 @@ struct Summary {
       for (unsigned I = 0; I < Streams.size(); ++I)
         if (Streams[I].Reads) {
           ++Read;
-          Paged = I, First = INT64_MIN;
+          Paged = I, First = INT64_MIN, FirstMin = INT64_MAX;
           for (auto &[X, At] : Where)
             if (At.first == I && W.Early.contains(X))
-              First = std::max(First, At.second + X->W / 8 - 1);
+              First = std::max(First, At.second + X->W / 8 - 1), FirstMin = std::min(FirstMin, At.second);
         }
       if (Read != 1 || First == INT64_MIN || Streams[Paged].Stride < 0)
         return no("data can end the loop and it is not clear what may be read");
@@ -1862,13 +1872,12 @@ struct Summary {
     Lin X = T.lin(Root);
     if (X.T.size() != 1 || X.T[0].first->K != Op::Sym || !X.T[0].second.isOne() || !X.T[0].first->V->getType()->isPointerTy())
       return false;
-    if (X.C.getSignificantBits() > 48) // the sums below must not overflow
+    if (X.C.getSignificantBits() > 48 || __builtin_add_overflow(Lo, X.C.getSExtValue(), &Lo) || __builtin_add_overflow(Hi, X.C.getSExtValue(), &Hi))
       return false;
-    Lo += X.C.getSExtValue(), Hi += X.C.getSExtValue();
     return Lo >= 0 && isDereferenceablePointer(X.T[0].first->V, APInt(64, Hi), SimplifyQuery(F.getDataLayout(), &Now.DT, nullptr, Now.L.getLoopPredecessor()->getTerminator()));
   }
   // The first turn reads all of this block that is looked at before the loop, if what it tests on the way there comes out as in the
-  // other turns. `Under` says what that is: the read in front of the loop asks for it first.
+  // other turns. `Fences` says what that is: the read in front of the loop asks for it first.
   bool fetched(Walker &W, const Block &B) {
     for (const Slot &S : Slots) {
       if (S.P)
@@ -1890,7 +1899,7 @@ struct Summary {
       if (All->isConst(0))
         return false;
       if (!All->isConst())
-        Under[S.At] = All;
+        Fences.push_back({Root, Off, Off + int64_t(S.Bytes), All});
     }
     return true;
   }
@@ -1988,6 +1997,8 @@ struct Summary {
     O["copy"] = Copy;
     if (!Callees.empty()) // a turn without calls has the text that it always had
       O["callees"] = json::Array(Callees);
+    if (Lookahead) // the same for one that does not look ahead
+      O["lookahead"] = int64_t(Lookahead);
     if (Names) { // values from outside that the loop uses, for whoever reads the loop on his own
       json::Array Live;
       for (auto &[V, X] : Outer)
@@ -2108,10 +2119,12 @@ struct Lanes {
 
   // Some bytes. When data can end the loop these may lie behind the end of an object, though never in a page without any
   // byte that the loop reads. LLVM IR has no such load, hence the assembly.
+  // An ordinary load is frozen, here and everywhere else: the program may freeze what it reads, and the formulas do not say so. Bytes that were
+  // never written, or that nobody needs, are then some number, and a larger number that they are a part of is one as well.
   Value *bytes(Value *P, unsigned Size) {
     Type *V = vec(B, Size, 8);
     if (!loose())
-      return B.CreateAlignedLoad(V, P, Align(1));
+      return solid(B.CreateAlignedLoad(V, P, Align(1)));
     if (Size > 32 && Size % 32 == 0) {
       SmallVector<Value *, 8> Parts;
       for (unsigned I = 0; I < Size; I += 32)
@@ -2120,15 +2133,17 @@ struct Lanes {
     }
     if (Size != 16 && Size != 32)
       return no("a block of an odd size, and data can end the loop");
+    // That it reads memory is not enough: only what has an effect stays behind every store and test that it stands behind. The scheduler of LLVM 23.1
+    // moved the assembly in front of a store without that.
     auto *Ty = FunctionType::get(V, {B.getPtrTy()}, false);
-    CallInst *C = B.CreateCall(Ty, InlineAsm::get(Ty, Size == 32 ? "vmovdqu $0, ymmword ptr [$1]" : "vmovdqu $0, xmmword ptr [$1]", "=x,r,~{dirflag},~{fpsr},~{flags}", false, false, InlineAsm::AD_Intel), {P});
-    C->setOnlyReadsMemory();
+    CallInst *C = B.CreateCall(Ty, InlineAsm::get(Ty, Size == 32 ? "vmovdqu $0, ymmword ptr $1" : "vmovdqu $0, xmmword ptr $1", "=x,*m,~{memory},~{dirflag},~{fpsr},~{flags}", /*hasSideEffects=*/true, false, InlineAsm::AD_Intel), {P});
+    C->addParamAttr(0, Attribute::get(B.getContext(), Attribute::ElementType, V));
     C->setDoesNotThrow();
     C->addFnAttr(Attribute::WillReturn);
     return C;
   }
-  // Bytes that nobody needs, or that the program never wrote, are poison. In a larger number they would spoil the bytes beside them,
-  // which are separate numbers for the program: `solid` comes before every step from bytes to larger numbers.
+  // Bytes that nobody needs are poison after `mix`. In a larger number they would spoil the bytes beside them, which are separate numbers for the
+  // program: `solid` comes before every step from bytes to larger numbers.
   Value *solid(Value *V) { return B.CreateFreeze(V); }
   // Does the program read this number in one piece? If not, a part of it may be poison.
   bool whole(N X) const {
@@ -2181,7 +2196,7 @@ struct Lanes {
       Value *V = bytes(at(Base, Step > 0 ? Off : Off + (W - 1) * Step), W * Width);
       if (!V)
         return false;
-      V = B.CreateBitCast(whole(X) ? V : solid(V), vec(B, W, X->W));
+      V = B.CreateBitCast(V, vec(B, W, X->W));
       Fetched[X] = Step > 0 ? V : B.CreateVectorReverse(V);
     }
     for (unsigned From = 0; From < Rest.size();) {
@@ -2209,13 +2224,15 @@ struct Lanes {
     if (X->W % 8 || !isPowerOf2_32(Size) || Size > 8)
       return no("an element of an odd size");
     if (Size < 4 || !whole(X)) {
+      // One freeze for all lanes together, see `freezeLanes`. Bytes that the program reads one by one have to be frozen before they are one number.
+      const bool Together = whole(X);
       Value *V = PoisonValue::get(vec(B, W, X->W));
       for (unsigned L = 0; L < W; ++L) {
         Value *P = at(Base, Off + L * Step);
-        Value *One = whole(X) ? B.CreateAlignedLoad(B.getIntNTy(X->W), P, Align(1)) : B.CreateBitCast(solid(B.CreateAlignedLoad(vec(B, Size, 8), P, Align(1))), B.getIntNTy(X->W));
+        Value *One = Together ? B.CreateAlignedLoad(B.getIntNTy(X->W), P, Align(1)) : B.CreateBitCast(solid(B.CreateAlignedLoad(vec(B, Size, 8), P, Align(1))), B.getIntNTy(X->W));
         V = B.CreateInsertElement(V, One, L);
       }
-      Fetched[X] = V;
+      Fetched[X] = Together ? freezeLanes(B, V) : V;
       return true;
     }
     const unsigned Each = std::min(W, 32 / Size);
@@ -2226,7 +2243,7 @@ struct Lanes {
     const Intrinsic::ID Id = Size == 8 ? Intrinsic::x86_avx2_gather_d_q_256 : Each == 8 ? Intrinsic::x86_avx2_gather_d_d_256 : Intrinsic::x86_avx2_gather_d_d;
     SmallVector<Value *, 8> Parts;
     for (unsigned L = 0; L < W; L += Each)
-      Parts.push_back(B.CreateIntrinsic(Id, {}, {Constant::getNullValue(Some), at(Base, Off + L * Step), ConstantVector::get(Far), Constant::getAllOnesValue(Some), B.getInt8(1)}));
+      Parts.push_back(solid(B.CreateIntrinsic(Id, {}, {Constant::getNullValue(Some), at(Base, Off + L * Step), ConstantVector::get(Far), Constant::getAllOnesValue(Some), B.getInt8(1)})));
     Fetched[X] = Parts.size() == 1 ? Parts[0] : concatenateVectors(B, Parts);
     return true;
   }
@@ -2243,7 +2260,7 @@ struct Lanes {
       if ((Off - Lo) % E || X->W / 8 % E)
         E = 1;
     unsigned P = PowerOf2Ceil(Step), Count = P / E, Total = (W - 1) * Step + Span;
-    bool Wide = W * E == 32, Narrow = W * E == 16, Whole = all_of(Need, [&](auto &X) { return whole(X.second); });
+    bool Wide = W * E == 32, Narrow = W * E == 16;
     if (Count == 1)
       return gatherAll(Base, Step, Need, "an element with a gap behind it");
     SmallVector<Value *, 16> Units(Count, nullptr);
@@ -2256,8 +2273,6 @@ struct Lanes {
       auto Lane = [&](unsigned C) -> Value * {
         int64_t A = C * T * Step, Shift = std::max<int64_t>(A + 16 - Total, 0);
         Value *V = bytes(at(Base, Lo + A - Shift), 16);
-        if (V && !Whole)
-          V = solid(V);
         if (!V || (Step == P && !Shift))
           return V;
         return mix(V, nullptr, [&](int K) { return K % P < Span ? int(Shift + K / P * Step + K % P) : -1; }, 16);
@@ -2287,8 +2302,8 @@ struct Lanes {
       if (!V)
         return false;
       if (Step != P || Total != W * P)
-        V = mix(V, nullptr, [&](int K) { return K % P < Span ? int(K / P * Step + K % P) : -1; }, W * P);
-      V = B.CreateBitCast(solid(V), vec(B, W, 8 * P));
+        V = solid(mix(V, nullptr, [&](int K) { return K % P < Span ? int(K / P * Step + K % P) : -1; }, W * P));
+      V = B.CreateBitCast(V, vec(B, W, 8 * P));
       for (unsigned K = 0; K < Count; ++K)
         Units[K] = B.CreateTrunc(K ? B.CreateLShr(V, ConstantInt::get(V->getType(), 8 * E * K)) : V, vec(B, W, 8 * E));
     }
@@ -2326,14 +2341,14 @@ struct Lanes {
       SmallVector<Value *, 16> Raw;
       for (unsigned J = 0; J < Count; ++J) {
         unsigned Read = S.Tables[I].read(), Shift = 16 * J + 16 > Read ? 16 * J + 16 - Read : 0;
-        Value *Row = Setup.CreateAlignedLoad(vec(Setup, 16, 8), Setup.CreateGEP(Setup.getInt8Ty(), P, Setup.getInt64(16 * J - Shift)), Align(1));
+        Value *Row = Setup.CreateFreeze(Setup.CreateAlignedLoad(vec(Setup, 16, 8), Setup.CreateGEP(Setup.getInt8Ty(), P, Setup.getInt64(16 * J - Shift)), Align(1)));
         SmallVector<int, 32> M;
         for (unsigned K = 0; K < Width; ++K)
           M.push_back(K % 16 + Shift < 16 ? int(K % 16 + Shift) : -1);
-        Raw.push_back(Setup.CreateShuffleVector(Shift ? Setup.CreateFreeze(Row) : Row, M));
+        Raw.push_back(Setup.CreateFreeze(Setup.CreateShuffleVector(Row, M))); // once: two rows have to agree about an entry that was never written
       }
       for (unsigned J = 0; J < Count; ++J)
-        R.push_back(J % 8 ? Setup.CreateXor(Setup.CreateFreeze(Raw[J]), Setup.CreateFreeze(Raw[J - 1])) : Setup.CreateFreeze(Raw[J]));
+        R.push_back(J % 8 ? Setup.CreateXor(Raw[J], Raw[J - 1]) : Raw[J]);
     }
     if (W < 16)
       V = solid(mix(V, nullptr, [&](int K) { return K < int(W) ? K : -1; }, 16));
@@ -2558,27 +2573,35 @@ struct Lanes {
 
 bool fits(const TargetFeatures &Has, const Summary &S) {
   bool Fma = false;
+  SmallVector<N, 32> Work(S.Late.begin(), S.Late.end()); // all that becomes code
+  SmallPtrSet<N, 32> Seen;
   for (auto &[I, List] : S.Outs)
-    for (const Out &O : List) {
-      SmallVector<N, 16> Work{O.Val};
-      SmallPtrSet<N, 16> Seen;
-      while (!Work.empty())
-        if (N X = Work.pop_back_val(); Seen.insert(X).second)
-          Fma |= X->K == Op::FMA, append_range(Work, X->A);
-    }
+    for (const Out &O : List)
+      Work.push_back(O.Val);
+  for (auto *List : {&S.Stop, &S.Once, &S.Count})
+    for (const Guard &G : *List)
+      Work.push_back(G.X);
+  for (const Slot &X : S.Slots)
+    Work.push_back(X.Now);
+  for (const Cell &X : S.Kept)
+    Work.push_back(X.Val);
+  while (!Work.empty())
+    if (N X = Work.pop_back_val(); X && Seen.insert(X).second)
+      Fma |= X->K == Op::FMA, append_range(Work, X->A);
   return Has.has(Feat_AVX2) && (!Fma || Has.has(Feat_FMA));
 }
 
 // -- the program --------------------------------------------------------------------------------------------------
 
-// The turns that all counting conditions allow. The clamp keeps sizes from wrapping: all steps together are less than 2^63 bytes.
+// The turns that all counting conditions allow, without the last few if a turn looks ahead: those stay with the loop. The clamp keeps sizes from wrapping: all
+// steps together are less than 2^63 bytes.
 Value *turnsOf(IR &B, const Summary &S, Scalars &At) {
   const bool Long = any_of(S.Streams, [](const Stream &X) { return std::abs(X.Stride) > 64; });
   static_assert(kLongestStep <= 1 << 12);
   Value *Turns = B.getInt64(int64_t(1) << (Long ? 50 : 56));
   for (const Guard &G : S.Count)
     Turns = B.CreateBinaryIntrinsic(Intrinsic::umin, Turns, turnsUntil(B, At, G));
-  return Turns;
+  return S.Lookahead ? B.CreateBinaryIntrinsic(Intrinsic::usub_sat, Turns, B.getInt64(S.Lookahead)) : Turns;
 }
 
 struct Conditions {
@@ -2627,9 +2650,9 @@ Value *late(IR &B, const Summary &S, Scalars &There) {
   return Ok;
 }
 
-// Would a block of W turns be possible? Tried in a function of its own, because nothing may be half done in the real one. Gives the first byte
-// behind what such a block reads of the paged stream.
-std::optional<int64_t> rehearse(const Summary &S, unsigned Width, std::string &Why) {
+// Would a block of W turns be possible? Tried in a function of its own, because nothing may be half done in the real one. Says what such a block reads of
+// the paged stream.
+std::optional<PageBounds> rehearse(const Summary &S, unsigned Width, std::string &Why) {
   LLVMContext &C = S.F.getContext();
   Module Scratch("scratch", C);
   Scratch.setDataLayout(S.F.getParent()->getDataLayout());
@@ -2641,7 +2664,7 @@ std::optional<int64_t> rehearse(const Summary &S, unsigned Width, std::string &W
     Why = Try.Why;
     return std::nullopt;
   }
-  return Try.High;
+  return PageBounds{S.Paged, Try.Low, S.FirstMin, S.First, Try.High};
 }
 
 // Put the fast loop in front of the loop. `Width` = 0: the copy kernel. `Least`: with fewer turns than this the loop stays as it is.
@@ -2663,13 +2686,15 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
   for (PHINode &P : L.getHeader()->phis())
     if (none_of(S.Slots, [&](const Slot &X) { return X.P == &P; }))
       return Site.fail("the loop is another one than when it was understood");
-  int64_t High = 0;
+  PageBounds Reads;
   if (Width) {
     std::string Why;
-    auto Far = rehearse(S, Width, Why);
-    if (!Far)
+    auto Block = rehearse(S, Width, Why);
+    if (!Block)
       return Site.fail(Why);
-    High = *Far;
+    Reads = *Block;
+    if (!S.Stop.empty() && !Reads.safe())
+      return Site.fail(Reads.Low < Reads.FirstMin ? "data can end the loop before it reads the lowest byte of a block" : "data can end the loop, and a block reads too far from what a turn reads for certain");
   }
   Least = std::max<int64_t>(Least, Width ? Width : 16); // a block needs as many, and the copy kernel was measured from there on
 
@@ -2695,7 +2720,7 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
   Skip(Test), Skip(Ask);
 
   Outside Out(Old, nullptr, &Now);
-  Out.Under = &S.Under;
+  Out.Fences = S.Fences;
   Out.B.SetCurrentDebugLocation(Loc);
   // Values from outside go in front of everything that uses them.
   auto *Mark = cast<Instruction>(Out.B.CreateFreeze(PoisonValue::get(Type::getInt1Ty(C))));
@@ -2751,13 +2776,13 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
       // `Page`. Data may end the loop at any of these turns, so only bytes in a page that the loop reads for certain may be
       // looked at: the page of the last byte that turn K reads before any test. A block that would go on into the next page
       // moves back by as many turns as it takes. Turns that are done twice write the same bytes twice, because nothing that they
-      // read was written by the loop.
+      // read was written by the loop. What lies in front of that byte is no question: `PageBounds::safe`.
       BasicBlock *Back = New("evis.back"), *Go = New("evis.go");
       Leave = New("evis.leave");
       Back->moveBefore(End), Go->moveBefore(End), Leave->moveBefore(End);
       const Stream &X = S.Streams[S.Paged];
       Value *Start = V.CreatePtrToInt(V.CreateGEP(V.getInt8Ty(), Base[S.Paged], V.CreateMul(K, V.getInt64(X.Stride))), V.getInt64Ty());
-      Value *Sure = V.CreateAdd(Start, V.getInt64(S.First)), *Far = V.CreateAdd(Start, V.getInt64(High - 1));
+      Value *Sure = V.CreateAdd(Start, V.getInt64(Reads.Sure)), *Far = V.CreateAdd(Start, V.getInt64(Reads.High - 1));
       Value *Same = V.CreateICmpULT(V.CreateXor(Sure, Far), V.getInt64(4096));
       V.CreateCondBr(Same, Go, Back);
       V.SetInsertPoint(Back);
@@ -3172,6 +3197,8 @@ std::shared_ptr<PreparedLanes> prepareLanes(LoopSite &S, const LoweringEntry &E)
     return No("an attribute of the function forbids it");
   if (LoopGuard::isLowered(S.L))
     return No("this loop has been lowered already");
+  if (const Triple &TT = S.F.getParent()->getTargetTriple(); E.Kind == "vec_copy" && (!TT.isOSBinFormatELF() || TT.isOSWindows())) // the kernel is a function of the System V convention in a section of ELF
+    return No("not an ELF target of the System V convention");
   if (!S.AA)
     return No("nobody can say which pointers are apart");
   auto R = std::make_shared<PreparedLanes>();

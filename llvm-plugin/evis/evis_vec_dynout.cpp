@@ -2084,7 +2084,7 @@ std::shared_ptr<PreparedDynOut> prepareDynOut(LoopSite &S, const LoweringEntry &
   if (R->How != Mode::Blocks && !LoopGuard::canPeelLoop(S.L, S.Why)) // `Untouched`
     return nullptr;
   if (R->How == Mode::Copy || R->How == Mode::Blocks) {
-    if (!S.F.getParent()->getTargetTriple().isOSBinFormatELF()) // the kernels are functions of the System V convention in sections of ELF
+    if (const Triple &TT = S.F.getParent()->getTargetTriple(); !TT.isOSBinFormatELF() || TT.isOSWindows()) // the kernels are functions of the System V convention in sections of ELF
       return No("not an ELF target");
     return R;
   }

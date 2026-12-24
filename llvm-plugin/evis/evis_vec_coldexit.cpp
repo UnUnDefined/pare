@@ -641,8 +641,10 @@ struct Walker {
     const unsigned W = bits(I.getType());
     if (!W)
       return fail(Twine("an instruction of another type: ") + I.getOpcodeName());
-    if (isa<FreezeInst>(I))
-      return value(I.getOperand(0));
+    if (isa<FreezeInst>(I)) { // every load of the new code is frozen
+      N X = value(I.getOperand(0));
+      return X && X->Shifts ? fail("a freeze of a shift that may have no value") : X;
+    }
     if (auto *X = dyn_cast<SelectInst>(&I)) {
       N C = value(X->getCondition());
       if (!C)
@@ -1223,7 +1225,9 @@ struct Summary {
     Lin X = T.lin(B.Root);
     if (X.T.size() != 1 || X.T[0].first->K != Op::Sym || !X.T[0].second.isOne() || !X.T[0].first->V->getType()->isPointerTy() || isa<PHINode>(X.T[0].first->V))
       return false;
-    const int64_t Lo = B.Lo + X.C.getSExtValue(), Hi = B.Hi + X.C.getSExtValue();
+    int64_t Lo, Hi;
+    if (X.C.getSignificantBits() > 48 || __builtin_add_overflow(B.Lo, X.C.getSExtValue(), &Lo) || __builtin_add_overflow(B.Hi, X.C.getSExtValue(), &Hi))
+      return false;
     return Lo >= 0 && isDereferenceablePointer(X.T[0].first->V, APInt(64, Hi), SimplifyQuery(F.getDataLayout(), &DT, nullptr, L.getLoopPredecessor()->getTerminator()));
   }
   bool countable(const Guard &G) {

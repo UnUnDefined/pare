@@ -461,9 +461,9 @@ def read_ir(body, load):
             env[name] = extract(w - 1, 0, x) if m[1] == "trunc" else getattr(Z3, m[1])(x, w)
         elif m := re.fullmatch(r"select i1 ([^,]+), i(\d+) ([^,]+), i\d+ ([^,]+)", rhs):
             env[name] = z.If(get(1, m[1]) == ONE, get(int(m[2]), m[3]), get(int(m[2]), m[4]))
-        elif m := re.fullmatch(rf"{_FLAGS}call {_FLAGS}i(\d+) @llvm\.(umin|umax|smin|smax)\.i\d+\(i\d+ ([^,]+), i\d+ ([^)]+)\)", rhs):
+        elif m := re.fullmatch(rf"{_FLAGS}call {_FLAGS}i(\d+) @llvm\.(umin|umax|smin|smax|usub\.sat)\.i\d+\(i\d+ ([^,]+), i\d+ ([^)]+)\)", rhs):
             a, b = get(int(m[1]), m[3]), get(int(m[1]), m[4])
-            env[name] = umin(a, b) if m[2] == "umin" else z.If(order[m[2]](a, b), a, b)
+            env[name] = umin(a, b) if m[2] == "umin" else z.If(z.UGE(a, b), a - b, bv(0, a.size())) if m[2] == "usub.sat" else z.If(order[m[2]](a, b), a, b)
         elif m := re.fullmatch(r"freeze i(\d+) (\S+)", rhs):
             env[name] = get(int(m[1]), m[2])
         else:
@@ -528,28 +528,37 @@ def variables(x, known={}):
 
 
 class Count:
-    """How often the fast loop may turn, taken apart: the count is at most each of the numbers that it is the minimum of.
+    """How often the fast loop may turn, taken apart: the count is at most each of the numbers that it is the minimum of. With `ahead` it is so many less
+    than that minimum, and what is asked about the turns is asked about those that are left alone as well.
 
     A question about D * t with t below a count that comes from x / D is asked without any multiplication: P stands for D * t, Q for
     D * q. What is said about P and Q is true by `lemmas`, which are asked too."""
 
-    def __init__(self, value, quotients, minima, t):
+    def __init__(self, value, quotients, minima, t, ahead=0):
         self.t, self.quotients, self.lemmas = t, quotients, {}
         self.count, self.least = z.BitVec("turns", 64), []
+        self.all = self.count + bv(ahead) if ahead else self.count
         self.sure = [z.UGE(self.count, bv(1))]
-        while self.gate(value):  # it is not 0, so it is this
+
+        def shorter(x):
+            """`if all >= ahead then all - ahead else 0`"""
+            return ahead and z.is_app_of(x, z.Z3_OP_ITE) and z.is_app_of(x.arg(1), z.Z3_OP_BSUB) and x.arg(1).arg(1).eq(bv(ahead))
+        while not shorter(value) and self.gate(value):  # it is not 0, so it is this
             value = value.arg(1)
         self.value = value
         self.sure.append(self.count == value)
+        if ahead:
+            require(shorter(value) and self.gate(value), "the last turns are not left alone")
+            value = value.arg(1).arg(0)
         todo = [value]
-        while todo:  # value >= count >= 1
+        while todo:  # value >= self.all >= 1
             x = todo.pop()
             if self.gate(x):
                 todo.append(x.arg(1))
             elif any(x is m or x.eq(m) for m in minima):
                 todo += next(v for m, v in minima.items() if x.eq(m))
             else:
-                self.least.append(z.ULE(self.count, x))
+                self.least.append(z.ULE(self.all, x))
         self.given = self.sure + self.least
         flat = []
         for c in self.given:
@@ -577,8 +586,8 @@ class Count:
         return [c]
 
     def about(self, goal, only=None):
-        """The query: is there a turn below the count for which `goal` is false? With `only`, the count is at most this one bound."""
-        t, out, swaps = self.t, [z.ULT(self.t, self.count)], []
+        """The query: is there a turn below the count, or one of those `ahead` of it, for which `goal` is false? With `only`, the count is at most this one bound."""
+        t, out, swaps = self.t, [z.ULT(self.t, self.all)], []
         given = self.given if only is None else [c for c in self.given if c not in self.least or c is only]
         names = set().union(*(variables(c) for c in given if only is None or c is only), set())
         for q, (x, d, product) in self.quotients.items():
@@ -609,7 +618,10 @@ def entrance_queries(turn, spec, body, lanes):
     def number(at):
         x = known.atoms[spec["numbers"][at // 8]]
         return z.ZeroExt(64 - x.size(), x) if x.size() < 64 else x
-    bound = Count(*read_ir(body, number), t)
+    # A turn may look at bytes that only a turn up to `ahead` later reads for certain: `planner.readable`. So all conditions are asked for those turns too.
+    ahead = turn.d.get("lookahead", 0)
+    require(0 <= ahead < 4 and not (ahead and turn.d["stop"]), "turns that look ahead too far, or where data can end the loop")
+    bound = Count(*read_ir(body, number), t, ahead)
     count, given = bound.count, bound.given
     require(len(bound.least) == 1 + len(turn.d["count"]), "one bound for each counting condition, and one for all")
     yield "at most", conj(*given, z.UGT(count, bv(MOST)))
@@ -697,20 +709,23 @@ def page_queries(turn, spec):
     page = lambda a: z.LShR(a, bv(12))  # noqa: E731
     sure, far = start + bv(first), start + bv(high - 1)
     here = conj(z.UGE(x, start + bv(low)), z.ULT(x, start + bv(high)), z.ULT(start, bv(1 << 62)), z.UGT(start, bv(1 << 16)))
-    # Without going back: from `sure`, which turn K reads, to the last byte it is one page. In front of `sure` the block reads what
-    # turn K reads for certain (`turn_goals` asks for that) or what turns before it have read, and at most a gap between two such
-    # bytes, which is much smaller than a page: one of the two is in the same page as any byte of the gap.
+    # Without going back: from `sure`, which turn K reads, to the last byte it is one page. In front of `sure` the block begins with `low`. That one is
+    # a byte of a load, and as it is not behind `sure`, turn K reads it for certain too: `planner.readable`. A block that goes back begins with the byte
+    # `low` of an earlier turn. Whatever lies in between must be in a page with one of the two.
     require(0 <= turn.streams[k]["lo"] <= low <= first < high <= 4096 and high - low <= 2048 and 0 < step <= 2048, "a block of this size and place")
+    require(low in {turn.place(j)[2] for j, n in enumerate(turn.nodes) if n["op"] == "load" and turn.place(j)[:2] == ("stream", k)}, "a block that begins where no turn reads")
     written = {out["stream"] for out in turn.d["outs"]}
     for j, n in enumerate(turn.nodes):
         if n["op"] == "load":
             place = turn.place(j)
             require(place[0] != "stream" or place[1] not in written, "a block that goes back would read what it wrote")
     yield "same page", conj(here, z.LShR(sure ^ far, bv(12)) == bv(0), z.UGE(x, sure), page(x) != page(sure))
+    yield "in front", conj(here, z.ULT(x, sure), page(x) != page(start + bv(low)), page(x) != page(sure))
     by = z.UDiv(far & bv(4095), bv(step)) + bv(1)
     moved = start - by * bv(step)
     back = conj(z.UGE(x, moved + bv(low)), z.ULT(x, moved + bv(high)), z.ULT(start, bv(1 << 62)), z.UGT(start, bv(1 << 16)), z.ULT(by, bv(w)), z.LShR(sure ^ (far - by * bv(step)), bv(12)) == bv(0))
     yield "one page back", conj(back, z.UGE(x, sure), page(x) != page(sure))
+    yield "in front, one page back", conj(back, z.ULT(x, sure), page(x) != page(moved + bv(low)), page(x) != page(sure))
 
 
 def page(text, spec):

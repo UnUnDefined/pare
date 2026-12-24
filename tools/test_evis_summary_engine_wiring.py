@@ -439,8 +439,14 @@ class Callees(unittest.TestCase):
 
     def test_from_the_survey_to_the_plan(self):
         """Every loop that Engine A gets is proved by the planners, with the functions named, and what the arbiter lets through does the same as before"""
-        want = {"int_level", "int_rounds", "fp_blend", "fp_curve", "fp_dot", "fp_bits", "out_turned", "own_turned", "out_spread", "mat_inv4", "own_inv4"}
+        want = {"int_level", "int_rounds", "fp_blend", "fp_curve", "fp_dot", "out_turned", "own_turned", "out_spread", "mat_inv4", "own_inv4"}
         self.assertEqual(set(found()), want)  # 2x2 and 4x4 f32 do not pay
+        # Not `fp_bits` either, since every load has a `freeze` (Wave H1, P0-9): LLVM then adds y + x where the loop has x + y. Of two NaNs the processor keeps the first one, and this
+        # loop looks at its bits. The block at its best width is refused for that and for nothing else.
+        contracts, survey = surveyed()[1:]
+        (row,) = planner.make(contracts, survey / "vec", 2, lambda x: x["function"] == "fp_bits")[2]
+        self.assertRegex(row["why"], "^not proved: block .*stream 0 byte 0")
+        self.assertEqual({p["name"].split()[0]: p["proved"] for p in row["proofs"]}, {"block": False, "entrance": True, "order": True})
         for f, c in found().items():
             self.assertTrue(c.evidence["callees"], f)
             self.assertTrue(c.evidence["turn_proof"]["contract"] and c.evidence["proofs"] and all(p["proved"] for p in c.evidence["proofs"]), f)

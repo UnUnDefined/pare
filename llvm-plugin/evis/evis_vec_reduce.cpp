@@ -294,7 +294,7 @@ private:
       return R ? R : fail("a shift by too much");
     }
     switch (I.getOpcode()) {
-    case Instruction::Freeze: return A[0];
+    case Instruction::Freeze: return A[0]->Shifts ? fail("a freeze of a shift that may have no value") : A[0]; // else every load of the new code is frozen
     case Instruction::Select: return T.select(A[0], A[1], A[2]);
     case Instruction::Add: return T.add(A[0], A[1]);
     case Instruction::Sub: return T.sub(A[0], A[1]);
@@ -774,7 +774,7 @@ struct Lanes {
       V = B.CreateAdd(B.CreateVectorSplat(W, First), ConstantVector::get(Far));
     } else if (X->K == Op::Load) {
       auto [I, Off] = S.Where.lookup(X);
-      V = turned(I, B.CreateAlignedLoad(type(X->W), place(I, Off), Align(1)));
+      V = turned(I, B.CreateFreeze(B.CreateAlignedLoad(type(X->W), place(I, Off), Align(1))));
     } else
       V = Maker{B, W, Dialect::Reduce}(X, [&](N Y) { return (*this)(Y); });
     return Memo[X] = V;

@@ -8,6 +8,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/raw_ostream.h"
+#include <numeric>
 
 namespace evis::vec::ir {
 
@@ -83,6 +84,12 @@ const char *PointerGuard::refuseIndex(N Index) {
 
 // -- what both families do ----------------------------------------------------------------------------------------------------
 
+// Is this number of bits surely less than W? Constants that are not have been dealt with before.
+static bool below(N By, unsigned W) {
+  if (By->K == Op::ZExt)
+    return (By->A[0]->W < 7 && 1u << By->A[0]->W <= W) || below(By->A[0], W);
+  return By->isConst() || (By->K == Op::And && any_of(By->A, [&](N X) { return X->isConst() && X->C[0].ult(W); }));
+}
 N Formulas::make(Op K, unsigned W, ArrayRef<N> A, ArrayRef<APInt> C, Value *V) {
   std::string Key;
   raw_string_ostream OS(Key);
@@ -97,7 +104,7 @@ N Formulas::make(Op K, unsigned W, ArrayRef<N> A, ArrayRef<APInt> C, Value *V) {
     Slot->K = K, Slot->W = W, Slot->Id = unsigned(All.size()), Slot->V = V;
     Slot->A.assign(A.begin(), A.end()), Slot->C.assign(C.begin(), C.end());
     Slot->Turns = K == Op::Turn, Slot->Data = K == Op::Load, Slot->Open = K == Op::Start, Slot->Keeps = K == Op::Kept;
-    Slot->Shifts = (K == Op::Shl || K == Op::LShr || K == Op::AShr) && !A[1]->isConst();
+    Slot->Shifts = (K == Op::Shl || K == Op::LShr || K == Op::AShr) && !below(A[1], W);
     if (K == Op::Carried)
       Slot->Uses = 1u << C[0].getZExtValue();
     for (N X : A) {
@@ -229,10 +236,12 @@ APInt Terms::top(N X, const Facts *Given) {
     }
     break;
   case Op::Sum: {
-    APInt S = X->C[0].zext(2 * W + 8), One(2 * W + 8, 1);
-    for (unsigned I = 0; I < X->A.size(); ++I)
-      S += Of(I).zext(2 * W + 8) * X->C[I + 1].zext(2 * W + 8);
-    if (S.getActiveBits() <= W)
+    const unsigned Wide = 2 * W + 8;
+    APInt S = X->C[0].zext(Wide);
+    bool Over = false; // with more than 256 parts
+    for (unsigned I = 0; I < X->A.size() && !Over; ++I)
+      S = S.uadd_ov(Of(I).zext(Wide) * X->C[I + 1].zext(Wide), Over);
+    if (!Over && S.getActiveBits() <= W)
       R = S.trunc(W);
     break;
   }
@@ -558,13 +567,11 @@ N Terms::select(N C, N X, N Y) {
     return select(C, X->A[1], Y);
   if (Y->K == Op::Select && Y->A[0] == C)
     return select(C, X, Y->A[2]);
-  if (D == Dialect::ColdExit) {
-    if (X->W == 1 && X->isConst() && Y->isConst())
-      return X->isConst(1) ? C : notOf(C);
-    // What data decides stays a choice. `select c, x, false` does not look at x if c is false, and `c & x` does: a poisoned x would get through.
-    if (C->Data || X->Data || Y->Data)
-      return make(Op::Select, X->W, {C, X, Y});
-  }
+  if (X->W == 1 && X->isConst() && Y->isConst())
+    return X->isConst(1) ? C : notOf(C);
+  // What data decides stays a choice. `select c, x, false` does not look at x if c is false, and `c & x` does: a poisoned x would get through.
+  if (C->Data || X->Data || Y->Data)
+    return make(Op::Select, X->W, {C, X, Y});
   // Two tests that share an outcome are one test.
   if (Y->K == Op::Select && Y->A[1] == X)
     return select(both(Op::Or, C, Y->A[0]), X, Y->A[2]);
@@ -1048,6 +1055,16 @@ Value *Maker::operator()(N X, function_ref<Value *(N)> Get) const {
   return nullptr; // `Lanes` says no
 }
 
+Value *freezeLanes(IR &B, Value *Lanes) {
+  const unsigned Floats = Lanes->getType()->getPrimitiveSizeInBits().getFixedValue() / 32;
+  Type *T = FixedVectorType::get(B.getFloatTy(), Floats);
+  SmallVector<int, 32> Wide(2 * Floats, PoisonMaskElem);
+  std::iota(Wide.begin(), Wide.begin() + Floats, 0);
+  Value *Fenced = B.CreateIntrinsic(Intrinsic::arithmetic_fence, {T}, {B.CreateBitCast(Lanes, T)});
+  Value *Frozen = B.CreateFreeze(B.CreateShuffleVector(Fenced, Wide));
+  return B.CreateBitCast(B.CreateShuffleVector(Frozen, ArrayRef(Wide).take_front(Floats)), Lanes->getType());
+}
+
 Value *Outside::get(Value *V) {
   Value *Is = At ? At->lookup(V) : nullptr;
   if (Is)
@@ -1080,26 +1097,29 @@ Value *Scalars::operator()(N X) {
     else if (V->getType()->isFloatingPointTy())
       V = B.CreateBitCast(V, B.getIntNTy(X->W));
   } else if (X->K == Op::Init) {
-    Value *&L = Out.Loaded[X];
-    if (!L) {
-      Scalars Fixed{Out.B, T, Out};
-      Value *Pointer = Fixed.ptr(X->A[0]), *Got;
-      if (N If = Out.Under ? Out.Under->lookup(X->A[0]) : nullptr) {
+    V = Out.Loaded.lookup(X);
+    if (!V) {
+      Scalars Fixed{Out.B, T, Out}; // it may load something as well
+      Value *Pointer = Fixed.ptr(X->A[0]), *If = nullptr;
+      // This may be a part of what a turn reads in one piece, or several such pieces together: all that there is to say about any of these bytes has to hold.
+      for (const Fence &G : Out.Fences)
+        if (auto At = T.distance(G.Root, X->A[0]); At && *At < G.Hi && G.Lo < *At + int64_t(X->W / 8)) {
+          Value *Is = Fixed(G.If);
+          If = If && If != Is ? Out.B.CreateAnd(If, Is) : Is;
+        }
+      if (If) {
         Type *One = vec(B, 1, X->W);
-        Got = Out.B.CreateMaskedLoad(One, Pointer, Align(1), Out.B.CreateBitCast(Fixed(If), vec(B, 1, 1)), Constant::getNullValue(One));
-        Got = Out.B.CreateBitCast(Got, B.getIntNTy(X->W));
+        V = Out.B.CreateMaskedLoad(One, Pointer, Align(1), Out.B.CreateBitCast(If, vec(B, 1, 1)), Constant::getNullValue(One));
+        V = Out.B.CreateBitCast(V, B.getIntNTy(X->W));
       } else
-        Got = Out.B.CreateAlignedLoad(B.getIntNTy(X->W), Pointer, Align(1));
-      L = Out.B.CreateFreeze(Got);
+        V = Out.B.CreateAlignedLoad(B.getIntNTy(X->W), Pointer, Align(1));
+      Out.Loaded[X] = V = Out.B.CreateFreeze(V);
     }
-    V = L;
   } else if (X->K == Op::Turn)
     V = B.CreateTrunc(Time, B.getIntNTy(X->W));
-  else if (X->K == Op::Load) {
-    V = B.CreateAlignedLoad(B.getIntNTy(X->W), ptr(X->A[0]), Align(1));
-    if (T.D != Dialect::Lanes)
-      V = B.CreateFreeze(V);
-  } else
+  else if (X->K == Op::Load)
+    V = B.CreateFreeze(B.CreateAlignedLoad(B.getIntNTy(X->W), ptr(X->A[0]), Align(1)));
+  else
     V = Maker{B, 0, T.D}(X, [&](N Y) { return (*this)(Y); });
   return Memo[X] = V;
 }

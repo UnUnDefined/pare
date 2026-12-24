@@ -68,8 +68,8 @@ struct Node {
   SmallVector<const Node *, 3> A;
   SmallVector<APInt, 2> C;
   Value *V = nullptr;
-  // What it depends on: the turn number; what a turn loads; a `Start`; how far the cursors are; a shift by a number that is not known, which may be too
-  // much, and then it has no value; which of the `Carried`, a bit for each.
+  // What it depends on: the turn number; what a turn loads; a `Start`; how far the cursors are; a shift by a number that may be too large, and then it has
+  // no value: a freeze of it would give one that no formula knows; which of the `Carried`, a bit for each.
   bool Turns = false, Data = false, Open = false, Keeps = false, Shifts = false;
   uint32_t Uses = 0;
   bool isConst() const { return K == Op::Const; }
@@ -92,6 +92,20 @@ struct Guard {
   N X;
   bool Is;
   bool operator==(const Guard &G) const { return Kind == G.Kind && X == G.X && Is == G.Is; }
+};
+
+struct Fence { // the bytes [Root + Lo, Root + Hi), which a turn only reads if `If` holds
+  N Root;
+  int64_t Lo, Hi;
+  N If;
+};
+
+// Data can end the loop, and a block looks at the bytes [Low, High) of one stream before it knows. What a turn reads before any test, FirstMin and Sure
+// are the lowest and the highest of these bytes, is there for certain. Whatever lies in a page with one of them may be looked at.
+struct PageBounds {
+  unsigned Stream = 0;
+  int64_t Low = 0, FirstMin = 0, Sure = 0, High = 0;
+  bool safe() const { return FirstMin <= Low && Low <= Sure && Sure < High && High - Low <= 2048; }
 };
 
 // The pointer that an address is based on, or null. AliasAnalysis is asked about it, and what is written in front of the loop takes its place. So it must
@@ -223,13 +237,18 @@ struct Maker {
   Value *operator()(N X, function_ref<Value *(N)> Get) const;
 };
 
+// A `freeze` of lanes that were loaded one by one, at least 32 bits together. LLVM would move an ordinary one in front of each load, and what is frozen is read
+// into a register first, which takes twice the work of putting it in its lane from memory. Two things keep it here, and neither is an instruction: InstCombine
+// does not go over a shuffle that leaves lanes open, and the code generator does not go over an arithmetic fence.
+Value *freezeLanes(IR &B, Value *Lanes);
+
 // What comes from outside is frozen: the new code looks at values that the loop might have left alone, and a branch on poison is undefined. Where the loop
 // does look, frozen or not is the same.
 struct Outside {
   IR B;                                  // in front of everything else
   std::optional<IR> Here;                // where what `At` says is frozen. Without it that is done in front as well
   const Now *At = nullptr;               // a value as it was when the loop was understood, or a phi of the header -> what stands for it now
-  const DenseMap<N, N> *Under = nullptr; // fixed address -> what has to be true for a turn to read it. See `Summary` in evis_vec_symbolic.cpp
+  ArrayRef<Fence> Fences;                // memory in front of the loop that may not be read just like that. See `Summary` in evis_vec_symbolic.cpp
   DenseMap<Value *, Value *> Frozen;
   DenseMap<N, Value *> Loaded;
 
