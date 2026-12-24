@@ -4,7 +4,7 @@ Layers:
   Builder          hash-consed bit-vector terms with light rewriting, and an SMT-LIB printer
   Region           one symbolic turn of a loop, or a whole function without loops: ordered memory,
                    exits, next state
-  check_self       proves what LLVM's analyses proposed (strides, trip count, ranges)
+  check_self       proves what LLVM's analyses proposed (strides, trip count, ranges), once for each contract
   equivalent       proves two contracts from the same signature compute the same function
   replaces         the same for a contract nobody vouches for: what it assumes has to be proved
 
@@ -20,23 +20,33 @@ import hashlib
 import itertools
 import json
 import random
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+
+import z3
 
 from . import fingerprint
 from .schema import BULK, CALLS, COPIES, IEEE, full, global_name, guarded, results, straight, streams
-from .solvers import InBitwuzla, Session, Unsupported, _entries, _linear_table, refute, smtlib  # noqa: F401
-from .terms import SAMPLES, Builder, Term, closure, crc32c_table, evaluate, mask, more_than, run_terms, signed, table_value  # noqa: F401
+from . import terms
+from .solvers import CLOCK, EASY_MS, InBitwuzla, InZ3, Session, Unsupported, _entries, _linear_table, refute, smtlib  # noqa: F401
+from .terms import SAMPLES, Builder, Term, crc32c_table, evaluate, evaluate_all, mask, more_than, run_terms, signed, table_value  # noqa: F401
 
 TIMEOUT_MS = 60000
+TOGETHER_MS = 1500  # for all that two versions of a function return, in one question
+CHECK_SHARE = 0.6  # of that, for what a contract says about itself. What it does not get proved is dropped, and hardly ever missed
+EARLY_SHARE = 0.7  # of that, to prove that a loop never leaves before its count. No other proof ever needed one that took longer
 FIRST_MS = 100  # before lemmas and case splits are tried. Of the questions with a yes, one in twenty takes longer
 SPLITS = 6  # case splits and changes of variables in one proof
 STRICT_SMT = False  # True: both solvers also prove every step of the rewriter, and every goal as it was stated (strict.py)
 STRICT_LOG = collections.Counter()  # what they said
-PURSE = 2  # time limits spent on goals that stay open, before the next ones get FIRST_MS only
-SEEDS = 120  # sample inputs per region at most
+PURSE, LAST_MS = 2, 50  # time limits spent on goals that stay open, and what each of the next ones gets. Of those none that was proved took longer
+DEBT_MS, EASIEST_MS = 1500, 5  # when they have cost that much more, only what is next to free is still tried: nothing was ever proved after that
+SEEDS = 120  # sample inputs per region that solvers come up with, at most
+GRAFTS = 8  # samples that the values of an example are put into
 LARGE = 80  # terms in a question from which on its general form is asked first
 TEXTS = None  # put a list here to get the SMT-LIB text of every question both solvers closed
+LOOK_MS, VISIT_MS, TERM_MS, VALUE_MS = 0.0003, 0.0006, 0.004, 0.00006  # what it costs to list a term, to rebuild it, to make one, and to work out its value for one
+# sample, see solvers.CLOCK
+FEW_VALUES = 20  # samples that cost as much as it does to begin with a term
 
 
 @dataclass
@@ -45,13 +55,20 @@ class Stats:
     sampled: int = 0  # refused because a sample input contradicts them
     rewritten: int = 0  # closed by the term rewriter, or by an answer both solvers gave before
     failed: int = 0
-    until: float = float("inf")  # process time after which nothing more is asked
+    until: float = float("inf")  # when nothing more is asked, on solvers.CLOCK
     guess: bool = False  # more likely false than true: no smaller question is tried first
     moved: list = field(default_factory=list)  # symbols replaced on the way, with what stands for them
 
     def add(self, other):
         for what in ("queries", "sampled", "rewritten", "failed"):
             setattr(self, what, getattr(self, what) + getattr(other, what))
+
+
+def closure(ts):
+    """`terms.closure`, paid for."""
+    out = terms.closure(ts)
+    CLOCK.spend(LOOK_MS * len(out))
+    return out
 
 
 def _literals(b, hyps):
@@ -109,12 +126,27 @@ def _split_on(ts):
 def _learn(b, hyps, goal, moved=()):
     """A solver has just found values that meet the hypotheses and not the goal. As a sample they refute other goals."""
     asserts = [h for h in hyps if h.op != "const"] + ([b.inv(goal)] if goal.op != "const" else [])
-    if b.many < SEEDS + SAMPLES and session(b).new:
+    before = b.many
+    if session(b).learned < SEEDS and session(b).new:  # whoever looks for claims can have made many more
         example = session(b).example(asserts, any(t.uses("lut") for t in asserts))
         for name, t in reversed(moved if example else ()):
             example.setdefault(name, run_terms([t], lambda s: example.get(s.val, 0), lambda *_: 0)[0])
         if example:
             b.seed([example])
+        elif example is None:
+            _graft(b, hyps, goal, session(b).values(asserts))
+        session(b).learned += b.many - before
+
+
+def _graft(b, hyps, goal, values):
+    """What memory contains in the solver's example is not what it contains in a sample. But with the values of the example in it, some
+    sample may show the same, and that is seen by working it out."""
+    some = b.where(hyps)
+    near = {t.val: values[t.val] for t in closure([goal]) if t.op == "sym" and t.val in values}
+    bases = [row for j, row in enumerate(b.samples.rows) if some >> j & 1][-GRAFTS:]
+    rows = [{**row, **new} for new in (near, values) for row in bases]
+    good = Inputs(rows).where([*hyps, b.inv(goal)]) if rows else 0
+    b.seed([row for j, row in enumerate(rows) if good >> j & 1][:2])
 
 
 def session(b):
@@ -130,7 +162,7 @@ def _ask(b, hyps, goal, stats, limit):
         return "sat"
     r = "unknown"
     for exact in (False, True) if any(t.uses("lut") for t in asserts) else (False,):
-        left = min(limit, TIMEOUT_MS, 1000 * (stats.until - time.process_time()))
+        left = min(limit, TIMEOUT_MS, 1000 * stats.until - CLOCK.ms)
         if left < 1:
             return "unknown"
         try:
@@ -294,19 +326,37 @@ def by_truth_table(hyps, goal, most=12):
             known[t.id] = (rows if t.val else 0) if t.op == "const" else v[0] & v[1] if t.op == "and" else v[0] | v[1] if t.op == "or" else \
                 functools.reduce(int.__xor__, v, rows if t.val else 0) if t.op == "xor" else v[0] & v[1] | (rows ^ v[0]) & v[2]
         return known[t.id]
+
+    def about(t):  # nothing but these conditions
+        seen, stack = set(), [t]
+        while stack:
+            t = stack.pop()
+            if t.id not in seen:
+                seen.add(t.id)
+                if logic(t):
+                    stack += t.args
+                elif t.op != "const" and t.id not in names:
+                    return False
+        return True
     possible = rows
     for h in hyps:
-        if logic(h) and atoms(h) <= names:
+        if logic(h) and about(h):
             possible &= value(h)
     return not possible & ~value(goal)
 
 
-def _by_cases(b, hyps, goal, stats, splits, cond):
-    for value in (cond, b.inv(cond)):
-        fix, memo = _literals(b, [value])[1], {}
-        if not _prove(b, [b.rebuild(h, fix, memo) for h in hyps] + [value], b.rebuild(goal, fix, memo), stats, splits - 1):
-            return False
-    return True
+def _by_cases(b, hyps, goal, stats, splits, cond, briefly=False):
+    """`briefly`: only if it is easy. Where it is, a case takes a few milliseconds and the goal as a whole more than anybody would wait."""
+    until = stats.until
+    try:
+        for value in (cond, b.inv(cond)):
+            fix, memo = _literals(b, [value])[1], {}
+            stats.until = min(until, (CLOCK.ms + 3 * FIRST_MS) / 1000) if briefly else until
+            if not _prove(b, [b.rebuild(h, fix, memo) for h in hyps] + [value], b.rebuild(goal, fix, memo), stats, splits - 1):
+                return False
+        return True
+    finally:
+        stats.until = until
 
 
 def _by_length(b, hyps, goal, stats, splits):
@@ -440,7 +490,7 @@ def falsified(b, hyps, goal):
     return bool(left)
 
 
-def prove(b, hyps, goal, stats, splits=SPLITS, guess=None):
+def prove(b, hyps, goal, stats, splits=SPLITS, guess=None, limit=None):
     """hyps |- goal. Remembered per builder: terms never change, so an answer stays right. All the attempts at one goal
     together get the time limit of a single question, and half of it again if that helped to make it smaller. For a
     mere `guess` it is that many milliseconds. Goals that stay open share a purse: a false claim comes back in every
@@ -449,7 +499,8 @@ def prove(b, hyps, goal, stats, splits=SPLITS, guess=None):
         raise ValueError("only something that is true or false can be proved or assumed")
     key = frozenset(h.id for h in hyps), goal.id
     done, given = b.answers.get(key, (None, 0))
-    most = min(1.5 * TIMEOUT_MS, guess or float("inf"), max(FIRST_MS, PURSE * TIMEOUT_MS - b.wasted))
+    left = PURSE * TIMEOUT_MS - b.wasted
+    most = min(1.5 * TIMEOUT_MS, guess or float("inf"), limit or float("inf"), max(LAST_MS if left > -DEBT_MS else EASIEST_MS, left))
     if done is not None and (done.ok or given >= most):
         stats.add(done.stats)
         return done.ok
@@ -458,12 +509,12 @@ def prove(b, hyps, goal, stats, splits=SPLITS, guess=None):
         mine.sampled = mine.failed = 1
         ok = False
     else:
-        start = time.process_time()
-        mine.until, mine.guess = start + most / 1000, guess is not None
+        start = CLOCK.ms
+        mine.until, mine.guess = (start + most) / 1000, guess is not None
         ok = _prove(b, hyps, goal, mine, splits)
         if ok and STRICT_SMT:
             b.judge(hyps, goal)
-        b.wasted += 0 if ok else 1000 * (time.process_time() - start)
+        b.wasted += 0 if ok else CLOCK.ms - start
     b.answers[key] = SelfCheck(ok, [], mine), most
     stats.add(mine)
     return ok
@@ -473,7 +524,7 @@ def _prove(b, hyps, goal, stats, splits):
     """hyps |- goal. Hypotheses are first used as rewriting facts. If the solvers do not answer in a
     short first round: change variables, split on `ite` conditions, cancel pointer bases, and only
     then spend the full time limit. Every step is itself a rewrite or two solver answers."""
-    if time.process_time() > stats.until:
+    if CLOCK.ms > 1000 * stats.until:
         return False
     hyps, known = _literals(b, hyps)
     goal = b.rebuild(goal, known, {})
@@ -497,16 +548,18 @@ def _prove(b, hyps, goal, stats, splits):
         return _prove(b, hyps + [b.inv(x)], y, stats, splits)
     if _shifted(b, hyps, goal, stats):
         return True
-    large = goal.op != "const" and more_than(LARGE, hyps + [goal])
-    general = _generalized(b, [*hyps, goal]) if large and not stats.guess else None
-    if general and _ask(b, general[:-1], general[-1], stats, FIRST_MS) == "unsat":
-        return True
     about = b.symbols(goal)
     plain = [h for h in hyps if h.op != "or"]  # facts under a condition are rarely needed and slow
     near = [h for h in plain if b.symbols(h) <= about]  # often enough, and a much smaller question
-    r = "unknown"
+    general, r = None, "unknown"
+    large = goal.op != "const" and not stats.guess and more_than(LARGE, [*hyps, goal])
     for some in (near, plain, hyps) if goal.op != "const" and not stats.guess else (hyps,):
         if some is hyps or len(some) < len(hyps):
+            if large:
+                form = _generalized(b, [*some, goal])
+                if form and _ask(b, form[:-1], form[-1], stats, EASY_MS if some is near else FIRST_MS) == "unsat":
+                    return True
+                general = form if some is hyps else None
             r = _ask(b, some, goal, stats, FIRST_MS if some is not hyps else 3 * FIRST_MS)  # a no ends it here, and saves all that follows
             if r == "unsat":
                 return True
@@ -526,21 +579,25 @@ def _prove(b, hyps, goal, stats, splits):
             product = product.args[0]
         if product is not None and _by_cases(b, hyps, goal, stats, splits, product):  # in each case it is often the same product
             return True
-        if splits == SPLITS and not stats.guess and _ask(b, plain, goal, stats, 10 * FIRST_MS) == "unsat":
-            return True  # splitting would repeat most of the work in every case
         choice = next((t for t in sorted(closure([goal, *plain]), key=lambda t: -t.id) if t.op == "ite" and t.w > 8 and t.args[0].op in ("ult", "slt")), None)
-        if choice is not None and goal.op != "eq0" and _by_cases(b, hyps, goal, stats, splits, choice.args[0]):  # a count is often a minimum
+        choice = choice.args[0] if choice is not None and goal.op != "eq0" else None  # a count is often a minimum
+        if splits == SPLITS and not stats.guess:
+            if choice is not None and _by_cases(b, hyps, goal, stats, splits, choice, briefly=True):
+                return True
+            if _ask(b, plain, goal, stats, 10 * FIRST_MS) == "unsat":  # splitting would repeat most of the work in every case
+                return True
+        if choice is not None and _by_cases(b, hyps, goal, stats, splits, choice):
             return True
         if _ask(b, hyps, goal, stats, 3 * FIRST_MS) == "unsat":
+            return True
+        flat = _untangle(b, hyps, goal)
+        if flat and _ask(b, *flat, stats, FIRST_MS) == "unsat":
             return True
         general = general or _generalized(b, [*hyps, goal])
         if general and _prove(b, general[:-1], general[-1], stats, min(splits - 1, 3)):
             return True
         free = _free_products(b, hyps, goal)
         if free and _prove(b, *free, stats, splits - 1):
-            return True
-        flat = _untangle(b, hyps, goal)
-        if flat and _ask(b, *flat, stats, 3 * FIRST_MS) == "unsat":
             return True
         cond = _split_on([goal]) or _split_on(hyps)
         if cond is not None:
@@ -707,26 +764,169 @@ def builder():
     return _shared if _shared is not None else _new_builder()
 
 
+def _once(name):
+    """A constructor of Builder that remembers what it made. Terms are unique and never change, so it would make the same again."""
+    make = getattr(Builder, name)
+
+    def run(self, x, y):
+        key = x.id, y.id
+        made = self.made[name]
+        t = made.get(key)
+        if t is None:
+            t = made[key] = make(self, x, y)
+        return t
+    return run
+
+
+class Inputs(terms.Inputs):
+    """Samples that put their work on solvers.CLOCK."""
+
+    def column(self, t):
+        n, columns = len(self.rows), self.columns
+        done = columns.get(t.id)
+        if done is not None and len(done) == n:
+            return done
+        stack, paid = [t], 0
+        while stack:
+            x = stack[-1]
+            old = columns.get(x.id, ())
+            have = len(old)
+            if have == n:
+                stack.pop()
+                continue
+            if x.op == "const":
+                new = [x.val] * (n - have)
+            elif x.op == "sym":
+                new = [self.symbol(row, x) for row in self.rows[have:]]
+                paid += 8 * (n - have)
+            else:
+                todo = [a for a in x.args if len(columns.get(a.id, ())) < n]
+                if todo:
+                    stack.extend(todo)
+                    continue
+                below = [columns[a.id][have:] if have else columns[a.id] for a in x.args]
+                new = [self.byte(row, x.val, at) for row, at in zip(self.rows[have:], below[0])] if x.op == "select" else evaluate_all(x.op, x.w, x.val, x.args, below)
+                paid += n - have + FEW_VALUES
+            columns[x.id] = [*old, *new] if have else new
+            stack.pop()
+        CLOCK.spend(VALUE_MS * paid)
+        return columns[t.id]
+
+
+class Paid(Builder):
+    """A Builder that puts its work on solvers.CLOCK, and does no rewriting twice. Under STRICT_SMT it is not used: there, strict.Watched
+    looks at every step."""
+    ONCE = "and_", "or_", "eq", "ult"
+
+    def __init__(self):
+        super().__init__()
+        self.samples = Inputs(self.samples.rows)
+        self.paid = 0  # terms
+        self.made, self.opposite, self.redone = {name: {} for name in self.ONCE}, {}, {}
+
+    and_, or_, eq, ult = map(_once, ONCE)
+
+    def inv(self, a):
+        t = self.opposite.get(a.id)
+        if t is None:
+            t = self.opposite[a.id] = Builder.inv(self, a)
+        return t
+
+    def _again(self, t, a):
+        key = t.id, *[x.id for x in a]
+        u = self.redone.get(key)
+        if u is None:
+            u = self.redone[key] = Builder._again(self, t, a)
+        return u
+
+    def rebuild(self, t, known, memo):
+        """As in Builder, in the same order. What is older than all that is replaced is not looked into."""
+        out = memo.get(t.id)
+        if out is not None:
+            return out
+        first = min(known, default=self.count)
+        if t.id < first:
+            memo[t.id] = t
+            return t
+        stack, n = [t], len(memo)
+        while stack:
+            x = stack[-1]
+            i = x.id
+            if i in memo:
+                stack.pop()
+                continue
+            if i in known or not x.args:
+                memo[i] = known.get(i, x)
+                stack.pop()
+                continue
+            a, todo, same = [], [], True
+            for y in x.args:
+                z = memo.get(y.id)
+                if z is None:
+                    if y.id < first:
+                        z = memo[y.id] = y
+                    else:
+                        todo.append(y)
+                        continue
+                a.append(z)
+                same = same and z is y
+            if todo:
+                stack += todo
+                continue
+            memo[i] = x if same else self._again(x, a)
+            stack.pop()
+        CLOCK.spend(VISIT_MS * (len(memo) - n) + TERM_MS * (self.count - self.paid))
+        self.paid = self.count
+        return memo[t.id]
+
+
 def _new_builder():
     if not STRICT_SMT:
-        return Builder()
+        return Paid()
     from . import strict
     return strict.Watched()
 
 
 @contextlib.contextmanager
+def _own_z3():
+    """What Z3 says can depend on what else was made in the same context, and that must not be what somebody else needed."""
+    shared, main = InZ3.shared, z3.z3._main_ctx
+    InZ3.shared, z3.z3._main_ctx = [None, 0], None  # the second is for float_laws.py
+    try:
+        yield
+    finally:
+        InZ3.shared, z3.z3._main_ctx = shared, main
+
+
+@contextlib.contextmanager
 def one_builder():
     global _shared
-    old = _shared
-    _shared = old if old is not None else _new_builder()
-    try:
+    if _shared is not None:
         yield _shared
-        if STRICT_SMT and old is None:
-            STRICT_LOG.update(_shared.audit())
-    finally:
-        if old is None:  # nobody can ask for it any more. Its terms go now and do not wait for a garbage collection
+        return
+    with _own_z3():
+        _shared = _new_builder()
+        try:
+            yield _shared
+            if STRICT_SMT:
+                STRICT_LOG.update(_shared.audit())
+        finally:  # nobody can ask for it any more. Its terms go now and do not wait for a garbage collection
             _shared.models.clear()
             _shared.session = None
+            _shared = None
+
+
+@contextlib.contextmanager
+def aside(seconds=float("inf")):
+    """For work about something else than what the builder in use is about: with a builder, solvers and a clock of its own. What comes
+    out is the same whoever asks and whatever was done before, so it can be remembered. And whoever asked goes on in the same way
+    whether it was worked out just now or looked up."""
+    global _shared
+    old, _shared = _shared, None
+    try:
+        with CLOCK.apart(), CLOCK.within(seconds), one_builder():
+            yield
+    finally:
         _shared = old
 
 
@@ -734,8 +934,9 @@ def on_its_own(compare):
     """compare(b, ...) gets a new builder. Under STRICT_SMT its steps are proved as well, whatever it says."""
     @functools.wraps(compare)
     def run(*args, **more):
-        b = _new_builder()
-        verdict = compare(b, *args, **more)
+        with _own_z3() if _shared is None else contextlib.nullcontext():
+            b = _new_builder()
+            verdict = compare(b, *args, **more)
         if STRICT_SMT:
             STRICT_LOG.update(b.audit())
         return verdict
@@ -1100,10 +1301,53 @@ def _trial(text):
         return None
 
 
+_checks = {}  # what `check_self` found out
+
+
+def _check_key(contract):
+    """Everything that the answer depends on: all of the contract, byte for byte, and the limits."""
+    return hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest(), TIMEOUT_MS, STRICT_SMT
+
+
 def check_self(contract):
-    """Prove what the contract says about itself: strides, trip counts, footprints, exits. First with
-    unknown memory contents, and if that is not enough with every load and store in order."""
-    with one_builder():
+    """Prove what the contract says about itself: strides, trip counts, footprints, exits. It is done once for each contract: the
+    answer is kept under the digest of the whole contract, so one with any other word in it is checked again."""
+    key = _check_key(contract)
+    if key not in _checks:
+        with aside():
+            _keep(key, _check_self(contract))
+    r = _checks[key]
+    return SelfCheck(r.ok, list(r.problems), replace(r.stats), list(r.lost))
+
+
+def check_here(contract):
+    """`check_self` with the builder in use, whether the answer is known or not. For the region that all the work to come is about:
+    most of what is proved here is needed again."""
+    r = _check_self(contract)
+    _keep(_check_key(contract), r)
+    return r
+
+
+def _keep(key, r):
+    while len(_checks) >= 1000:
+        del _checks[next(iter(_checks))]
+    _checks[key] = r
+
+
+@contextlib.contextmanager
+def _sooner(share):
+    """Until the end of this, proofs have only this share of the time limit."""
+    global TIMEOUT_MS
+    old, TIMEOUT_MS = TIMEOUT_MS, share * TIMEOUT_MS
+    try:
+        yield
+    finally:
+        TIMEOUT_MS = old
+
+
+def _check_self(contract):
+    """First with unknown memory contents, and if that is not enough with every load and store in order."""
+    with one_builder(), _sooner(CHECK_SHARE):
         r = _check(contract, Unknowns)
         if r.ok or not any(e["kind"] != "load" for e in contract["effects"]) and not any(n["op"] == "mem_result" for n in contract["body"]["nodes"]):
             return r
@@ -1160,7 +1404,7 @@ def _check(contract, memory):
     return SelfCheck(not problems, problems, stats, lost)
 
 
-def settle(contract, rounds=3):
+def settle(contract, rounds=3, check=None):
     """(contract, its self check, claims dropped): the contract without the claims that cannot be proved.
     A dropped claim is gone from the result, not marked: a stride becomes unknown, a loop without a
     provable count becomes transition_only, a footprint opaque_addr. What the region computes is never
@@ -1168,7 +1412,7 @@ def settle(contract, rounds=3):
     dropped = []
     with one_builder():
         for _ in range(rounds):
-            checked = check_self(contract)
+            checked = (check or check_self)(contract)
             if checked.ok or any(what in ("hypotheses", "exits", "run") for what, *_ in checked.lost):
                 break
             contract = _without(contract, checked.lost)
@@ -1230,7 +1474,7 @@ def _count_problems(region, inv, stats, problem, wrong=()):
             continue
         if not _never(b, entry, inv.hyps + [b.inv(leaves), b.inv(early)], k, counts[i], stats):
             problem(f"exit block {x['block']}: loop may continue past its count", "count", i)
-        if ("early", i) in wrong or not prove(b, [*inv.hyps, b.ult(k, counts[i])], b.inv(leaves), stats):
+        if ("early", i) in wrong or not prove(b, [*inv.hyps, b.ult(k, counts[i])], b.inv(leaves), stats, limit=EARLY_SHARE * TIMEOUT_MS):
             problem(f"exit block {x['block']}: may exit before its count", "early", i)
     # The summary of the whole loop has to follow from the exits.
     trip, wide = contract["trip"], lambda n: b.zext(region.value(n, {}), 64)
@@ -1492,7 +1736,7 @@ def _equivalent_acyclic(b, ca, cb, vouched_for=True):
         slots += mine
         if vouched_for or x is regions[0]:
             hyps += facts
-        elif not all(prove(b, hyps, f, stats) for f in facts):
+        elif not _together(b, hyps, [f for f in facts if f not in hyps], stats):
             return no("the replacement assumes more than the original")
     if not satisfiable(b, hyps):
         return no("hypotheses are contradictory")
@@ -1650,7 +1894,19 @@ def _same_outcome(b, hyps, a, c, stats):
     (ra, va), (rc, vc) = a, c
     if len(va) != len(vc) or any(x.w != y.w for x, y in zip(va, vc)):
         return False
-    return prove(b, hyps, b.eq(ra, rc), stats) and all(prove(b, hyps + [ra], b.eq(x, y), stats) for x, y in zip(va, vc))
+    return prove(b, hyps, b.eq(ra, rc), stats) and _together(b, hyps + [ra], [b.eq(x, y) for x, y in zip(va, vc) if x is not y], stats)
+
+
+def _together(b, hyps, goals, stats):
+    """hyps |- all of these goals. They are made of much the same terms, so once one is not easy, all that are left in one question cost
+    little more than that one. If it is too much, they are proved one by one, as long as it does not take too long in all."""
+    if len(goals) < 2 or STRICT_SMT:
+        return all(prove(b, hyps, g, stats) for g in goals)
+    hard = next((i for i, g in enumerate(goals) if not prove(b, hyps, g, stats, guess=FIRST_MS)), None)
+    if hard is None:
+        return True
+    r, start = _ask(b, hyps, b.all(goals[hard:]), stats, TOGETHER_MS), CLOCK.ms
+    return r == "unsat" or r == "unknown" and all(CLOCK.ms - start < TIMEOUT_MS and prove(b, hyps, g, stats, guess=TIMEOUT_MS / 2) for g in goals[hard:])
 
 
 # -- concrete execution --------------------------------------------------------------------------

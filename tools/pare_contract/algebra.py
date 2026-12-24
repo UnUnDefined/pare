@@ -16,6 +16,7 @@ from .terms import evaluate_all, mask, signed
 from .verify import Unsupported, _closure, trial
 
 GUESSES = 4  # laws for one loop that the gate may turn down
+LARGE = 2000  # nodes. The largest loop that was ever found to follow a law has 987
 OPS = {
     "add": lambda a, b, w: a + b & mask(w), "or": lambda a, b, w: a | b, "and": lambda a, b, w: a & b, "xor": lambda a, b, w: a ^ b,
     "umin": lambda a, b, w: min(a, b), "umax": lambda a, b, w: max(a, b), "mul": lambda a, b, w: a * b & mask(w),
@@ -843,8 +844,13 @@ class Phrases:
 
 class Phrasing(Phrases, laws.Turn):
     def __init__(self, contract, claim, all_or_nothing=False, brief=False, parts=()):
+        self.sizes = {}
         super().__init__(contract, claim, sure=False, brief=brief, parts=parts)
         self.look(all_or_nothing)
+
+    def size(self, ts, seen=None):
+        """As in the checker. No value gets a name here, so what it finds out about a term stays true."""
+        return super().size(ts, self.sizes if seen is None else seen)
 
 
 def guesses(contract, parts=()):
@@ -881,10 +887,11 @@ def explain(contract, parts=()):
 class LoopAlgebra(RegionHack):
     """Laws for every carried value, stored value and exit of a loop."""
     name = "algebra"
+    purse = 2000  # no law that was proved needed a goal that took more than 1500
     one = whole = True
 
     def accepts(self, region):
-        return region.is_loop and region.usable and len(region.contract["body"]["nodes"]) <= 6000
+        return region.is_loop and region.usable and len(region.contract["body"]["nodes"]) <= LARGE
 
     def propose(self, region):
         return next(self.propose_all(region), None)

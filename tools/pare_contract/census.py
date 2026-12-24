@@ -31,6 +31,10 @@ Every table keeps four things apart, and no number is a sum of them:
 `discover` first runs target/release/pare-scan over all contracts, if it is built (or --use-scan), and does not ask a solver about
 what a concrete run refuted (scan.py). --no-scan leaves it out. What gets proved is the same.
 
+Budgets and limits are counted in steps and not in seconds (solvers.CLOCK), so a busy machine finds the same proofs. `overdue` in a row of
+`discover` says how often the real clock had to end something all the same. A worker that dies is replaced and its region is tried again,
+up to CRASHES_MOST times, and $PARE_WORKERS is the most workers that any command starts.
+
 A contract that the plugin wrote only because another one refers to it is in none of the coverage numbers.
 """
 import bisect
@@ -274,13 +278,15 @@ def coverage(crates, everything, acyclic, calls=True):
     print("functions without loops, declined for:", dict(straight.most_common()))
 
 
-BUDGET = 90  # seconds per region
+BUDGET = 90  # seconds per region, and in `discover` for each plug-in, counted in steps
 
 
 def limited(fn, seconds=None):
-    """fn(), or None and True if it does not finish within the budget."""
+    """fn(), or None and True if it does not finish within the budget, which is in seconds of the real clock."""
+    from pare_contract.solvers import Hung
+
     def stop(*_):
-        raise TimeoutError
+        raise Hung
 
     try:
         signal.signal(signal.SIGALRM, stop)
@@ -303,14 +309,36 @@ def isolate():
 
 
 ROUNDS = 200  # jobs for one worker before a new one takes over: what a library leaks or gets wrong does not last
+CRASHES_MOST = 3  # tries for one job. This machine has a bad core, and a job that is fine crashes now and then
+CRASHES = []  # every worker that died since the program started, as {"job", "how", "try"}
+
+
+def job_name(job):
+    """Which region a job is about, for the log."""
+    if isinstance(job, dict):
+        return job.get("metadata", {}).get("region_id")
+    if isinstance(job, (tuple, list)):
+        return next((name for x in job if isinstance(x, (dict, tuple, list)) for name in [job_name(x)] if name), None)
+    return None
+
+
+def how_it_ended(code):
+    """An exit code in words. A negative one is the number of a signal."""
+    if code is None or code >= 0:
+        return f"exit code {code}"
+    try:
+        return f"signal {-code} ({signal.Signals(-code).name})"
+    except ValueError:
+        return f"signal {-code}"
 
 
 def in_processes(fn, jobs, n):
-    """Yield fn(job) for every job, from `n` worker processes. A solver that crashes takes down one of them: another
-    tries the job once more, and the run stops if it crashes again."""
+    """Yield fn(job) for every job, from `n` worker processes. A solver that crashes takes down one of them. It is logged, and another
+    one tries the job again. The run stops if a job crashes CRASHES_MOST times: that is no accident any more."""
     from pare_contract import corpus, hacks, proof_cache  # loaded once, inherited by the workers
     hacks.everything()
     proof_cache.checker()
+    n = min(n, int(os.environ.get("PARE_WORKERS", n)))
 
     def work(pipe):
         isolate()
@@ -345,11 +373,14 @@ def in_processes(fn, jobs, n):
                     result, _ = pipe.recv()
                 except (EOFError, ConnectionResetError):  # it died without an answer
                     p.join()
+                    pipe.close()
                     del live[pipe]
-                    print(f"worker died with exit code {p.exitcode} on {str(job)[:160]}", flush=True)
-                    if tries:
-                        raise SystemExit("the same job crashed twice")
-                    waiting.append((job, 1))
+                    tries, name = tries + 1, job_name(job) or str(job)[:160]
+                    CRASHES.append({"job": name, "how": how_it_ended(p.exitcode), "try": tries})
+                    print(f"worker {p.pid} died with {how_it_ended(p.exitcode)} on {name}, try {tries} of {CRASHES_MOST}", flush=True)
+                    if tries == CRASHES_MOST:
+                        raise SystemExit(f"{name} crashed {tries} times")
+                    waiting.append((job, tries))
                     continue
                 live[pipe][3] = done + 1
                 if waiting and done + 1 < ROUNDS:
@@ -475,35 +506,42 @@ def discover_region(c, children, seen=None):
         return _discover_region(c, children, seen)
 
 
+SAFETY = 15  # times the budget: when the real clock ends what the counted one does not
+
+
 def _discover_region(c, children, seen):
-    """Runs in a worker: everything the plug-ins of hacks.py get through the gate for one region, each plug-in
-    with a budget of its own. A region whose own check does not finish is tried once more without trip
-    counts: that contract says less, and what is proved about it is true all the same."""
-    from pare_contract import branches, hacks, verify
-    verify.TIMEOUT_MS = 2000
-    times, r = {}, family(c, children)
+    """Runs in a worker: everything the plug-ins of hacks.py get through the gate for one region, each plug-in with a budget of its own.
+    That is counted in steps (solvers.CLOCK), so it comes out the same on a busy machine. `seconds` are real, and `overdue` says how
+    often the real clock had to end something, after which nothing is remembered for others."""
+    from pare_contract import branches, hacks, solvers, verify
+    verify.TIMEOUT_MS, hacks.BUDGET = 2000, BUDGET
+    r, before = family(c, children), solvers.CLOCK.overdue
     r.scan = seen
 
-    def clock(name, fn):
-        start, verify.builder().wasted = time.process_time(), 0
-        out, late = limited(fn)
-        times[name] = round(time.process_time() - start, 3)
-        return out, late
-    settled, late = clock("check", r.settled)
-    if late and c["kind"] == "loop":
-        counts = [("count", i) for i in range(len(c["trip"]["counted_exits"]))]
-        settled = clock("check without counts", r.weaker(verify._without(c, counts)).settled)[0]
-    sound = settled is not None and settled.check().ok
-    proofs, refused, over, errors = [], [], [], []
-    for h in hacks.everything() if sound else ():
-        error, late = clock(h.name, lambda h=h: hacks.ask(h, settled, proofs, refused))
-        over += [h.name] if late else []
-        errors += [error] if error else []
-    if settled is not None and (not over or next(branches.whole(proofs), None)):  # if time ran out before anything was found, nobody knows yet
-        branches.remember(r, proofs)
+    class Timed(hacks.Search):
+        times = {}
+
+        def turn(self, name, fn, purse=None):
+            start = time.process_time()
+            out, hung = limited(lambda: super(Timed, self).turn(name, fn, purse), SAFETY * BUDGET)
+            self.times[name] = round(time.process_time() - start, 3)
+            solvers.CLOCK.overdue += hung
+            return (None, True) if hung else out
+    s = Timed(r)
+    s.times = times = {}
+    with hacks.here(r):
+        with branches.searching(r):
+            sound = s.begin()
+            if sound:
+                s.ask(hacks.about_all())
+        if solvers.CLOCK.overdue == before:
+            branches.remember(r, s.proofs)
+        if sound:
+            s.ask(hacks.about_parts())
+    settled, proofs, refused, over, errors = s.region, s.proofs, s.refused, s.over, s.errors
     m = c["metadata"]
     return {"kind": c["kind"], "guarded": guarded(c), "float": r.has_float, "inlined": len(m.get("inlined_calls", ())), "calls": sum(e["kind"] == "fn_call" for e in c["effects"]), "function": m["demangled"], "region": m["region_id"], "at": m.get("source", m["header"]), "trip": c.get("trip", {}).get("trip_kind"),
-            "instructions": m["instructions"], "sound": sound, "as_extracted": settled is r, "over": over, "errors": errors, "refused": len(refused), "seconds": times,
+            "instructions": m["instructions"], "sound": sound, "as_extracted": settled is r, "over": over, "errors": errors, "refused": len(refused), "seconds": times, "overdue": solvers.CLOCK.overdue - before,
             "proofs": [{"by": p.candidate.hack, "says": type(p.candidate.claim).__name__, "claim": {k: v for k, v in hacks.in_words(p.candidate.claim).items() if k != "claim"}, "queries": p.queries, "rewritten": p.rewritten, "requires": list(p.requires),
                         "what": p.summary or (dict(p.candidate.claim.detail, property=p.candidate.claim.family) if hasattr(p.candidate.claim, "family") else p.candidate.note)} for p in proofs]}
 
@@ -511,7 +549,7 @@ def _discover_region(c, children, seen):
 def discover_one(job):
     e, children, question, seen = job
     from pare_contract import proof_cache
-    return e, proof_cache.answer(lambda: discover_region(read_one(e), read_nested(e.file, children), seen), *question, keep=lambda r: not r["errors"])
+    return e, proof_cache.answer(lambda: discover_region(read_one(e), read_nested(e.file, children), seen), *question, keep=lambda r: not r["errors"] and not r["overdue"])
 
 
 LEVELS = ("none", "shape", "one case", "varlen", "mixers", "float law", "composed", "cases", "identified")  # from nothing to one law for all of it
