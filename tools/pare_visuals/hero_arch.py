@@ -99,13 +99,12 @@ def draw(m, theme, uid="hero"):
     n = m["meta"]
     c = Canvas(1100, 420, theme, f"{n['product']}: an LLVM optimizer powered by {m['hero']['claim']}",
                f"{n['product']} takes unmodified {M.languages(m)}, reads each loop as a contract, asks {M.solver_names(m)}, checks the instructions "
-               f"against {m['hero']['model']['name']}, and puts a proved kernel in front of the loop. {M.correct(m)}. {M.status(m)}", uid)
+               f"against {m['hero']['model']['name']}, and puts a proved kernel in front of the loop. {M.correct(m)}.", uid)
     wordmark(c, 40, 34, 46, n["product"])
     c.text(1060, 46, f"{n['target']} / LLVM {n['llvm']}", 11, "faint", "end")
     c.text(1060, 62, n["date"], 11, "faint", "end")
     claims(c, m, 40, 110)
-    right = c.text(40, 164, n["status"] + ".", 12, "accent")
-    c.text(right + 8, 164, M.status(m), 12, "dim")
+    c.text(40, 164, n["status"] + ".", 12, "accent")
     c.rule(180)
     schematic(c, m, 188)
     c.rule(374)

@@ -462,7 +462,7 @@ class Merged(unittest.TestCase):
             self.assertIn(w, sound)
         red = 'fill="#f59e0b" rx="1.5"'  # the open holes and the example, then the example alone
         self.assertEqual((FRESH["pare_soundness_dark.svg"].count(red), got["pare_soundness_dark.svg"].count(red)), (2, 1))
-        for w in ("Rust & C", "333K-LINE", "2 MISCOMPILATIONS IN 713 WORKLOADS", "1.37× compile"):
+        for w in ("Rust & C", "333K-LINE", "2 MISCOMPILATIONS", "1.37× compile"):
             self.assertIn(w, hero)
         self.assertIn("TAB_LSB32", wire)
         self.assertIn("77× FASTER", wire)

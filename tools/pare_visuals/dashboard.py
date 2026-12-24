@@ -163,7 +163,7 @@ def page(m):
 <header>
 <div class="top"><h1>{mark(m)}</h1><div class="tabs" id="theme"><button type="button" data-t="dark">dark</button><button type="button" data-t="light">light</button></div></div>
 <p class="claims">an LLVM optimizer powered by {stamp(h["claim"])} for unmodified {e(M.languages(m))}.<br>{stamp(M.solver_names(m))} <span class="dim">+</span> {stamp(f"{model['lines'] // 1000}K-line {model['name']}")} <span class="dim">-&gt;</span> {stamp(M.correct(m))}.</p>
-<p class="dim"><span class="accent">{e(meta["status"])}.</span> {e(M.status(m))}</p>
+<p class="dim"><span class="accent">{e(meta["status"])}.</span></p>
 <div class="art"><div class="on-dark">{art(m, "dark")}</div><div class="on-light">{art(m, "light")}</div></div>
 </header>
 

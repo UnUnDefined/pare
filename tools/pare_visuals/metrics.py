@@ -136,7 +136,7 @@ def correct(m):
     """The claim about wrong results, in the words that the numbers allow"""
     c = m["hero"]["correct"]
     wrong = c["total"] - c["passed"]
-    return f"{wrong} miscompilations in {c['total']} {c['what']}"
+    return f"{wrong} miscompilations"
 
 
 def changed(m):
