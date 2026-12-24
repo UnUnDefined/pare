@@ -43,7 +43,7 @@ from .hacks import FAST_PATH, WHOLE, Candidate, RegionHack
 from .laws import LIMIT, Refused, need
 from .mixers import Second, Worded, join, promised, widen
 from .solvers import CLOCK, Unsupported
-from .terms import mask
+from .terms import mask, read_once, spelled_once
 from .verify import Inputs, closure, falsified
 
 mixers.time = CLOCK  # its limit is on the counted clock as well, see hacks.py
@@ -254,6 +254,7 @@ class Coded(Worded):
                 break
         return ts
 
+    @read_once
     def formula(self, x):
         t = super().formula(x)
         if x[0] == "among":
@@ -512,6 +513,7 @@ class Scout(Coded, branches.Wording):
             facts = [x for x in self.extra if x.op != "const"]
             yield from self.each_byte(self.given(t, facts))
 
+    @spelled_once
     def spell(self, t, known):
         """As in `algebra.Phrases`, but with a node wherever there is one."""
         if t.id not in known and t.args and t.id in self.node_of:
