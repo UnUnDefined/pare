@@ -1,0 +1,103 @@
+"""Candidates of the vector engine: loops as vectors and the copy kernel, formulas of pixels, guards of C loops.
+
+    vec.candidates(contracts, survey, workers) -> [OptCandidate]
+
+    <survey>/vec/*.json, *.ll       tools/pare_opt_x86_ext/planner.py    vec_lanes, vec_copy
+    <survey>/pixel.jsonl            tools/pare_opt_pixel/planner.py      vec_pixel
+    <survey>/clang_guard/*.json     tools/pare_clang/apart_guard.py      apart_guard
+
+The planners prove, `adapters` puts what they say into the words of the arbiter, and nothing is proved here. What is missing in the survey is
+left out. If a survey belongs to another plugin, its planner raises SystemExit, and that goes on to whoever called.
+"""
+import dataclasses
+import json
+import tempfile
+from pathlib import Path
+
+from evis_opt import _context, adapters
+
+
+def candidates(contracts, survey, workers=1):
+    ctx, survey, workers = _context.load(contracts), Path(survey), max(1, workers)
+    with tempfile.TemporaryDirectory(prefix="evis-vec-") as d:
+        return [*lanes(ctx, survey, Path(d), workers), *pixels(ctx, survey, Path(d), workers), *guards(ctx, survey, Path(d), workers)]
+
+
+def lanes(ctx, survey, out, workers):
+    where, names, hooks = survey / "vec", [], {}
+    for f in _context.files(where):
+        m = json.loads(f.read_text(encoding="utf-8"))
+        hook = m.get("hook") or _context.EARLY
+        for x in m.get("loops", ()):
+            at = x["function"], hook, x["header"]
+            hooks.setdefault((x["function"], m["functions"].get(x["function"]), x["header"]), set()).add(hook)
+            if "turn" in x and ctx.permits("vec", *at):
+                names.append(at)
+    if not names:
+        return []
+
+    def work(missing):
+        from pare_opt_x86_ext import planner, proofs
+        proofs.JOBS = workers
+        left = {(function, header) for function, _, header in missing}
+        entries, evidence, _ = planner.make(ctx.contracts, where, workers=workers, only=lambda x: (x["function"], x["header"]) in left)
+        return _context.by_loop(hooked(entries, hooks), evidence)
+
+    from pare_opt_x86_ext import kernels
+    entries, evidence = _context.together(_context.remembered("evis-opt-vec", lambda: _context.depends(ctx, where), names, work))
+    kernels.write_plan(out / "vec.json", entries)
+    (out / "vec.proofs.json").write_text(json.dumps({"entries": evidence, "loops": []}))
+    return adapters.from_x86_ext(out / "vec.json", ctx.loops)
+
+
+def hooked(entries, hooks):
+    """The entries, each with the place in the pipeline where its loop was seen. `hooks`: (function, fingerprint, header) -> those places. A planner
+    that does not say it has looked at the fingerprint, and the same one at two places is the same code twice."""
+    return [{**e, "hook": h} for e in entries for h in ([e["hook"]] if e.get("hook") else sorted(hooks.get((e["function"], e["ir"], e["header"]), {_context.EARLY})))]
+
+
+def pixels(ctx, survey, out, workers):
+    rows = [r for r in _context.rows(survey / "pixel.jsonl") if r.get("formula")]
+    if not rows:
+        return []
+    prints, kept = _context.fp_index(survey), []
+    for r in rows:
+        if isinstance(r.get("header"), int):
+            hook = r.get("hook") or _context.EARLY
+            if not ctx.permits("pixel", r["function"], hook, r["header"]):
+                continue
+            r = {**r, "hook": hook, "ir": r.get("ir") or prints.get((r["function"], hook))}
+            if not r["ir"] or "module" not in r:  # then the kernel is found by its formula, wherever that is
+                r.pop("header")
+        kept.append(r)
+    if not kept:
+        return []
+    from pare_opt_pixel import planner
+    with _context.environment(EVIS_WORKERS=workers):  # it asks for them there. It also keeps its own proofs
+        planner.make([r["formula"] for r in kept], out / "pixel.json")
+    (out / "pixel.jsonl").write_text("".join(json.dumps(r) + "\n" for r in kept))
+    return adapters.from_pixel(out / "pixel.json", survey=out / "pixel.jsonl", loops=ctx.loops, measured=False)
+
+
+def guards(ctx, survey, out, workers):
+    """Only C has these, and the router is not asked: it takes every region for one of Rust, which needs no guard."""
+    found = []
+    for draft in _context.files(survey / "clang_guard"):
+        d = json.loads(draft.read_text(encoding="utf-8"))
+        if not d.get("loops"):
+            continue
+
+        def work(missing, d=d):
+            from pare_clang import apart_guard
+            some = out / "some.draft.json"
+            some.write_text(json.dumps({**d, "loops": [x for x in d["loops"] if (x["id"],) in missing]}))
+            good, _ = apart_guard.make(some, ctx.contracts, out / "some.json")
+            return {(x["id"],): [x, good[x["id"]]] for x in json.loads((out / "some.json").read_text())["loops"]}
+
+        known = _context.remembered("evis-opt-guard", lambda draft=draft: _context.depends(ctx, draft), [(x["id"],) for x in d["loops"]], work)
+        if known:
+            from pare_clang import apart_guard
+            plan = out / f"guard{len(found)}.json"
+            apart_guard.write_plan(plan, d["module"], [x for x, _ in known.values()])
+            found += [dataclasses.replace(c, evidence=known[(c.params["id"],)][1]) for c in adapters.from_clang_guard(plan, draft)]
+    return found

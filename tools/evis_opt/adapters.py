@@ -63,6 +63,7 @@ KERNELS = {
     "hex_encode": Kernel(10, 16, GUARD + 5, 46, 7),
     "adler4": Kernel(16, 8, GUARD + 14, 85, 12),
     "crc32c": Kernel(4, 8, GUARD + 2, 12, 5),
+    "crc32c_step": Kernel(1, 1, GUARD + 2, 12, 5),                      # one `crc32` instruction for each turn, whatever its width
     "crc_fold": Kernel(20, 64, GUARD + 17 + 24, 295, 5),                # `turns` are bytes here, 64 a round
     "copy": Kernel(4, 32, GUARD + 18, 1100, 5, outlined=True),
     "bits": Kernel(45, 32, GUARD + 20, 420, 9),                         # by hand from the source, the kernel is built in IR
@@ -160,6 +161,20 @@ def _enough(turns, entry):
     return max(turns, arbiter.HEAVY_TURNS) if entry > arbiter.HEAVY_ENTRY else turns
 
 
+def _outlined(facts):
+    """Scans, runs of parsers and folds of a CRC become functions of their own where a function has more than one loop. In front of the only loop
+    of its function the code stays in line."""
+    return facts.function_loops > 1
+
+
+def _hook(path, e):
+    """The place in the pipeline that an entry was proved for. Planners that know of only one do not say it."""
+    hook = e.get("hook") or "optimizer_early"
+    if hook not in _HOOK:
+        raise AdapterError(f"{path}: no such hook: {hook}")
+    return hook
+
+
 def _candidate(e, engine, kind, hook, params, cost, loop, evidence):
     return OptCandidate(engine, kind, evidence.get("module", ""), e["function"], hook, e["ir"], e["header"], e["region"], str(evidence.get("contract", "")), params, cost, e["proof"], evidence, loop)
 
@@ -171,15 +186,15 @@ def from_x86(path, loops=NOTHING):
         if kind == "scan":
             n, rows = CLASS[e["class"]][0], len(_list(e["tables"]))
             fold = e["peel"] == 0  # such a loop never leaves early, so nothing is peeled (planner.py: `folds`)
-            cost = CostVector(loops.scalar(*at, SEARCH_SCALAR), (SEARCH_LOOP + n) / 32, GUARD + SEARCH_ENTRY + n + rows, e["peel"], e["min"], SCAN_SIZE[e["class"]], False,
-                              short_exit_uops=None if fold else 0)  # the peeled turns are copies of the loop's own, with nothing added
             facts = loops.facts(*at, data_exit=not fold)
+            cost = CostVector(loops.scalar(*at, SEARCH_SCALAR), (SEARCH_LOOP + n) / 32, GUARD + SEARCH_ENTRY + n + rows, e["peel"], e["min"], SCAN_SIZE[e["class"]], _outlined(facts),
+                              short_exit_uops=None if fold else 0)  # the peeled turns are copies of the loop's own, with nothing added
             params = {"loads": _list(e["loads"]), "class": e["class"], "tables": e["tables"], "every_turn": e["every_turn"], "peel": e["peel"], "min": e["min"], **({"entry": e["entry"]} if "entry" in e else {})}
         elif kind in KERNELS:
             k = KERNELS[kind]
             wide = len(_list(e["loads"])) if kind == "crc_fold" else 1  # bytes in a turn
-            cost = CostVector(loops.scalar(*at, k.scalar * wide), k.per_turn * wide, k.entry, 0, _enough(e["min"], k.entry), k.size, k.outlined)
             facts = loops.facts(*at, data_exit=False)  # a wrong hex digit is an error, not the usual end
+            cost = CostVector(loops.scalar(*at, k.scalar * wide), k.per_turn * wide, k.entry, 0, _enough(e["min"], k.entry), k.size, k.outlined or (kind == "crc_fold" and _outlined(facts)))
             params = {**({"loads": _list(e["loads"])} if "loads" in e else {}), **{k: e[k] for k in ("width", "order", "poly") if k in e}, "min": e["min"]}
         else:
             raise AdapterError(f"{path}: unknown kind {kind}")
@@ -190,7 +205,8 @@ def from_x86(path, loops=NOTHING):
 def from_x86_ext(path, loops=NOTHING):
     plan, proofs, out = _sealed(path), _evidence(path, "entries"), []
     for e in plan["entries"]:
-        at, x = (e["function"], "optimizer_early", e["header"]), proofs.get(e["proof"], {})
+        hook = _hook(path, e)
+        at, x = (e["function"], hook, e["header"]), proofs.get(e["proof"], {})
         if e["kind"] == "copy":
             k = KERNELS["copy"]
             cost = CostVector(loops.scalar(*at, k.scalar), k.per_turn, k.entry, 0, 16, k.size, k.outlined)
@@ -201,28 +217,30 @@ def from_x86_ext(path, loops=NOTHING):
             stops = any(p.get("name", "").startswith("page") or p.get("kind") == "page" for p in x.get("proofs", ()))
             cost = CostVector(x["steps"], x["cost"], LANES_ENTRY, 0, e["lanes"], round(x["cost"] * e["lanes"] * BYTES_PER_INSTRUCTION), False)
             facts, params = loops.facts(*at, data_exit=stops), {"lanes": e["lanes"], "turn_sha256": e["turn"]}
-        out.append(_candidate(e, "evis_vec", e["kind"], EARLY, params, cost, facts, {**x, "contract": (x.get("turn_proof") or {}).get("contract", "")}))
+        out.append(_candidate(e, "evis_vec", e["kind"], _HOOK[hook], params, cost, facts, {**x, "contract": (x.get("turn_proof") or {}).get("contract", "")}))
     return out
 
 
 def from_parsers(path, loops=NOTHING):
     plan, proofs, out = _sealed(path), _evidence(path), []
     for e in plan["entries"]:
-        at, x = (e["function"], "optimizer_early", e["header"]), proofs.get(e["proof"], {})
+        hook = _hook(path, e)
+        at, x = (e["function"], hook, e["header"]), proofs.get(e["proof"], {})
         tuning = {k: e[k] for k in ("peel", "again", "pause", "long", "min")}
         if e["kind"] == "run":
             n, size = CLASS[e["class"]]
             idle = bin(int(e["set"], 16)).count("1") if e["set"] else None
-            cost = CostVector(loops.scalar(*at, 8), (SEARCH_LOOP + n) / 32, GUARD + SEARCH_ENTRY + n, e["peel"], e["min"], size, False,
+            facts = loops.facts(*at, data_exit=True, idle_bytes=idle)
+            cost = CostVector(loops.scalar(*at, 8), (SEARCH_LOOP + n) / 32, GUARD + SEARCH_ENTRY + n, e["peel"], e["min"], size, _outlined(facts),
                               short_exit_uops=e["peel"])  # a counter in the header, once a turn
             params = {"loads": _list(e["loads"]), "ways": e["ways"], "fold": e["fold"], "gate": "turn", "class": e["class"], "tables": e["tables"], "set": e["set"], **tuning}
-            out.append(_candidate(e, "evis_seq", "state_skip", EARLY, params, cost, loops.facts(*at, data_exit=True, idle_bytes=idle), x))
+            out.append(_candidate(e, "evis_seq", "state_skip", _HOOK[hook], params, cost, facts, x))
         elif e["kind"] == "bits":
             k, states = KERNELS["bits"], e["states"].split(";")
             idle = _least_idle(x)
             cost = CostVector(loops.scalar(*at, k.scalar), k.per_turn, k.entry, e["peel"], _enough(e["min"], k.entry), k.size, False, short_exit_uops=e["peel"])
             params = {"loads": _list(e["loads"]), **{k: e[k] for k in ("phis", "layers", "codes", "states", "fold")}, **tuning}
-            out.append(_candidate(e, "evis_seq", "prefix_xor", EARLY, params, cost, loops.facts(*at, data_exit=True, idle_bytes=idle, states_replaced=len(states)), x))
+            out.append(_candidate(e, "evis_seq", "prefix_xor", _HOOK[hook], params, cost, loops.facts(*at, data_exit=True, idle_bytes=idle, states_replaced=len(states)), x))
         else:
             raise AdapterError(f"{path}: unknown kind {e['kind']}")
     return out
@@ -287,13 +305,14 @@ def from_hints(path, loops=NOTHING):
         raise AdapterError(f"{path}: the manifest was changed after it was written")
     out = []
     for f in d["functions"]:
+        hook = _hook(path, f)
         for h in f["hints"]:
             home = h["block"] if h["kind"] == "version" else h.get("loop", {}).get("header", -1) if isinstance(h.get("loop"), dict) else -1
             contract, claims = h.get("contract", ""), {k: h[k] for k in ("claims", "solver_goals", "rewritten") if k in h}
             params = {**{k: v for k, v in h.items() if k not in ("contract", "claims", "solver_goals", "rewritten", "region")}, "blocks": f["blocks"]}
             proof = _sha(json.dumps([f["fingerprint"], h["id"], contract, claims.get("claims")], sort_keys=True))
-            facts = loops.facts(f["function"], "optimizer_early", home, data_exit=False)
-            out.append(OptCandidate("evis_hints", h["kind"], f["module"], f["function"], EARLY, f["fingerprint"], home, h.get("region", ""), contract, params, None, proof, claims, facts))
+            facts = loops.facts(f["function"], hook, home, data_exit=False)
+            out.append(OptCandidate("evis_hints", h["kind"], f["module"], f["function"], _HOOK[hook], f["fingerprint"], home, h.get("region", ""), contract, params, None, proof, claims, facts))
     return out
 
 

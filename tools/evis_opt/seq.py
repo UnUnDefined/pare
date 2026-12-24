@@ -1,0 +1,153 @@
+"""Candidates of the sequential engine: scans, big numbers, hex, Adler, CRC, runs of parsers, and pushes without the call that makes room.
+
+    seq.candidates(contracts, survey, workers) -> [OptCandidate]
+
+    <survey>/seq/*.json             tools/pare_opt_x86/planner.py        seq_scan, seq_limbs, seq_hex_*, seq_adler4, seq_crc*
+    <survey>/parsers/*.json         tools/pare_opt_parsers/plan.py       seq_parser_run
+    <survey>/vec_prefix.jsonl       tools/pare_opt_vec/proofs.py         seq_vec_prefix
+
+Some kernels are not assembly but IR that the plugin puts together, and their proofs are about the machine code that comes out of it. So where
+libevis.so is built, the planners are told to take that one (EVIS_USE_LIBEVIS=1) and not the older plugins, which may emit something else.
+"""
+import concurrent.futures
+import hashlib
+import json
+import tempfile
+from pathlib import Path
+
+from evis_opt import _context, adapters
+from evis_opt.types import CostVector, OptCandidate
+from evis_opt.vec import hooked
+
+TURNS = 16  # fewer pushes than this do not go through the vector copy
+
+
+def candidates(contracts, survey, workers=1):
+    ctx, survey, workers = _context.load(contracts), Path(survey), max(1, workers)
+    with tempfile.TemporaryDirectory(prefix="evis-seq-") as d, _context.environment(EVIS_USE_LIBEVIS="1" if _context.plugin() else None):
+        return [*kernels(ctx, survey, Path(d), workers), *parsers(ctx, survey, Path(d), workers), *prefixes(ctx, survey, workers)]
+
+
+def loops_of(ctx, family, where):
+    """(loops that are worth a question, (function, fingerprint, header) -> hooks) for a folder of surveys"""
+    seen, listed, hooks = set(), None, {}
+    for f in _context.files(where):
+        m = json.loads(f.read_text(encoding="utf-8"))
+        hook = m.get("hook") or _context.EARLY
+        for name, x in m["functions"].items():
+            seen.add((name, hook))
+            if isinstance(x, dict):  # this survey says which loops it could take
+                listed = listed or set()
+                listed |= {(name, hook, y["header"]) for y in x["loops"]}
+                for y in x["loops"]:
+                    hooks.setdefault((name, x["ir"], y["header"]), set()).add(hook)
+    slots = {_context.slot_of(c) for c in ctx.regions if c["kind"] == "loop"}
+    return [s for s in sorted(slots) if s[:2] in seen and (listed is None or s in listed) and ctx.permits(family, *s)], hooks
+
+
+def kernels(ctx, survey, out, workers):
+    where = survey / "seq"
+    names, _ = loops_of(ctx, "seq", where)
+    if not names:
+        return []
+
+    def work(missing):
+        from pare_opt_x86 import planner, proofs
+        proofs.JOBS, left = workers, set(missing)
+        entries, evidence, _ = planner.make(ctx.contracts, where, workers=workers, only=lambda c: _context.slot_of(c) in left)
+        return _context.by_loop(entries, evidence)
+
+    from pare_opt_x86 import kernels as texts
+    entries, evidence = _context.together(_context.remembered("evis-opt-seq", lambda: _context.depends(ctx, where), names, work))
+    texts.write_plan(out / "seq.json", entries)
+    (out / "seq.proofs.json").write_text(json.dumps(evidence))
+    return adapters.from_x86(out / "seq.json", ctx.loops)
+
+
+def parsers(ctx, survey, out, workers):
+    where = survey / "parsers"
+    names, hooks = loops_of(ctx, "parsers", where)
+    if not names:
+        return []
+
+    def work(missing):
+        from pare_opt_parsers import plan, proofs
+        proofs.JOBS, left = workers, set(missing)
+        entries, evidence, _ = plan.make(ctx.contracts, where, workers=workers, only=lambda c: _context.slot_of(c) in left)
+        return _context.by_loop(hooked(entries, hooks), evidence)
+
+    from pare_opt_parsers import kernels as texts
+    entries, evidence = _context.together(_context.remembered("evis-opt-parsers", lambda: _context.depends(ctx, where), names, work))
+    texts.write_plan(out / "parsers.json", entries)
+    (out / "parsers.proofs.json").write_text(json.dumps(evidence))
+    return adapters.from_parsers(out / "parsers.json", ctx.loops)
+
+
+# -- pushes ---------------------------------------------------------------------------------------------------------------------
+
+def _wrong(part):
+    """What is wrong with every n-th claim of tools/pare_opt_vec/proofs.py. Runs in a process of its own."""
+    from pare_opt_vec import proofs
+    i, n = part
+    return [why for q in (proofs.claims() + proofs.spoiled())[i::n] if (why := proofs.check(q))]
+
+
+def lemmas(workers):
+    """The claims behind seq_vec_prefix, for all numbers. They take a minute, and once they are proved nobody asks again. Raises if one fails."""
+    def about():
+        from evis_cache import config
+        from pare_opt_vec import proofs
+        return hashlib.sha256(Path(proofs.__file__).read_bytes() + config.solver_fingerprint().encode()).hexdigest()
+
+    def work(_):
+        parts = [(i, workers) for i in range(workers)]
+        if workers == 1:
+            bad = _wrong(parts[0])
+        else:
+            with concurrent.futures.ProcessPoolExecutor(workers) as pool:
+                bad = [x for xs in pool.map(_wrong, parts) for x in xs]
+        if bad:
+            raise SystemExit("seq_vec_prefix is not proved: " + "; ".join(bad)[:2000])
+        return {("all",): about()}
+    return _context.remembered("evis-opt-prefix-lemmas", about, [("all",)], work)[("all",)]
+
+
+def prefixes(ctx, survey, workers):
+    rows = [r for r in _context.rows(survey / "vec_prefix.jsonl") if r.get("vector") and not r.get("why")]
+    rows = [r for r in rows if (ctx.permits("vec_prefix", r["function"], r["hook"], r["header"]) if r.get("hook") else ctx.anywhere("vec_prefix", r["function"], r["header"]))]
+    if not rows:
+        return []
+    prints, out, lost, proved = _context.fp_index(survey), [], 0, None
+    from pare_opt_vec import proofs
+    for r in rows:
+        hooks = [r["hook"]] if r.get("hook") else [h for f, h in prints if f == r["function"]]
+        ir = r.get("ir") or (prints.get((r["function"], hooks[0])) if len(hooks) == 1 else None)
+        if not ir or not hooks:  # seen at both places of the pipeline, and the row does not say which one it means
+            lost += 1
+            continue
+        if any(not proofs.covers(f) for f in r["forms"]) or any(not _range(proofs, x) for x in r["ranges"]):
+            _context.note(f"seq_vec_prefix: a test in {r['function']} is not among the claims that are proved")
+            continue
+        proved = proved or lemmas(workers)  # once, and only if a loop needs them
+        out.append(_prefix(ctx, r, hooks[0], ir, proved))
+    if lost:
+        _context.note(f"seq_vec_prefix: {lost} loops are left out, no survey has the fingerprint of their functions")
+    return out
+
+
+def _range(proofs, x):
+    return x["way"] in ("up", "down") and 0 <= x["stride"] <= proofs.MAX_STRIDE and 0 < x["span"] <= 1 << 22  # as in `from_log` there
+
+
+def _prefix(ctx, r, hook, ir, proved):
+    """`bits`: the widest vector in the copy that LLVM made. `size`: instructions of a turn. How many turns fit into one vector follows from the
+    longest step through memory. These numbers rank, they were not measured."""
+    at = r["function"], hook, r["header"]
+    lanes = max(1, r["bits"] // 8 // max([1, *(x["stride"] for x in r["ranges"])]))
+    entry = adapters.GUARD + 10 + 3 * r["checks"] + 2 * r["slots"]  # a division for the room, the overlap tests, the header of the buffer
+    cost = CostVector(ctx.loops.scalar(*at, max(3, r["size"] / 2)), r["size"] / lanes, entry, 0, adapters._enough(TURNS, entry), adapters.BYTES_PER_INSTRUCTION * (r["size"] + entry), False)
+    contract = ctx.loops.contract(*at)
+    evidence = {k: r[k] for k in ("growth", "bits", "size", "slots", "checks", "outputs", "convention", "forms", "ranges", "calls") if k in r} | {"lemmas": proved, "module": r["module"]}
+    proof = hashlib.sha256(json.dumps([*at, ir, evidence], sort_keys=True).encode()).hexdigest()
+    region = contract["metadata"]["region_id"] if contract else f"{r['function']}#L{r['header']}"
+    return OptCandidate("evis_seq", "vec_prefix", r["module"], r["function"], adapters._HOOK[hook], ir, r["header"], region, "", {"min": cost.min_turns}, cost, proof, evidence, ctx.loops.facts(*at, data_exit=False))

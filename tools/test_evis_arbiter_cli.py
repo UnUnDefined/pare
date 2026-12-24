@@ -50,7 +50,7 @@ def cand(kind, function="f", header=7, engine=None, cost=None, loop=None, params
     hint = engine == "evis_hints"
     params = {**PARAMS.get(kind, {} if hint else dict(loads=["7:0"], min=16)), **(params or {})}
     if hint and kind != "anti_slp":
-        params = {"id": f"h{kind}{header}", "kind": kind, "block": max(header, 0), "requires": ["guard"] if kind == "version" else [], "blocks": 30, **params}
+        params = {"id": f"h{kind}{header}", "kind": kind, "block": max(header, 0), "tests": "", "requires": ["guard"] if kind == "version" else [], "blocks": 30, **({"to": 1} if kind == "edge" else {}), **params}
     more = dict(idle_bytes=250) if kind == "state_skip" else dict(idle_bytes=250, states_replaced=2) if kind == "prefix_xor" else {}
     return OptCandidate(engine, kind, module, function, hook, ir, header, f"{function}#L{header}", "", params, None if hint else CostVector(**{**GOOD, **(cost or {})}),
                         proof or sha(json.dumps([kind, function, header, params], sort_keys=True)), {}, LoopFacts(**{**FACTS, **more, **(loop or {})}))
@@ -369,7 +369,7 @@ class Conflicts(unittest.TestCase):
     def test_score_then_tie(self):
         self.assertEqual(winners(cand("scan"), cand("state_skip", cost=dict(entry_overhead_uops=9))), ["scan"])
         self.assertEqual(winners(cand("scan", cost=dict(entry_overhead_uops=9)), cand("state_skip")), ["state_skip"])
-        order = ["crc_fold", "crc32c", "limbs", "adler4", "hex_decode", "hex_encode", "pixel", "lanes", "copy", "prefix_xor", "state_skip", "scan", "vec_prefix"]
+        order = ["crc_fold", "crc32c", "crc32c_step", "limbs", "adler4", "hex_decode", "hex_encode", "pixel", "lanes", "copy", "prefix_xor", "state_skip", "scan", "vec_prefix"]
         for a, b in itertools.combinations(order, 2):
             self.assertEqual(winners(cand(b), cand(a)), [a])
 
@@ -405,23 +405,31 @@ class Conflicts(unittest.TestCase):
     def test_hints(self):
         edge = lambda header, name, parents=(), **p: cand("edge", header=header, loop=dict(parents=parents), params=dict(id=name, **p))  # noqa: E731
         r = arbiter.arbitrate([cand("lanes", header=7), edge(7, "a"), edge(9, "b", (7,)), edge(3, "c"), edge(-1, "d"), cand("bit", header=7, params=dict(id="e")), edge(3, "x", requires=["a"]), edge(3, "y", requires=["x"]),
-                               edge(3, "z", requires=["c"]), cand("edge", "g", header=7)])
-        self.assertEqual([d.verdict for d in r.decisions], ["accepted", "inside_replaced_loop", "inside_replaced_loop", "accepted", "accepted", "inside_replaced_loop",
-                                                            "requires_dropped_hint", "requires_dropped_hint", "accepted", "accepted"])
+                               edge(3, "z", requires=["c"]), cand("edge", "g", header=7), cand("edge", header=7, hook="VectorizerStart")])
+        # The kernel in f has the fingerprint of f without hints, so there is no hint in f, wherever it would be. At another hook there is no such kernel.
+        self.assertEqual([d.verdict for d in r.decisions], ["accepted", *["inside_replaced_loop"] * 8, "accepted", "accepted"])
+        self.assertEqual({d.winner for d in r.decisions if d.verdict == "inside_replaced_loop"}, {"evis_vec:lanes f#7"})
+        r = arbiter.arbitrate([edge(3, "c"), edge(-1, "d"), edge(3, "x", requires=["a"]), edge(3, "y", requires=["x"]), edge(3, "z", requires=["c"]), cand("edge", "g", header=7), cand("lanes", "h")])
+        self.assertEqual([d.verdict for d in r.decisions], ["accepted", "accepted", "requires_dropped_hint", "requires_dropped_hint", "accepted", "accepted", "accepted"])
         plan, named = arbiter.make_plan(r, VEC, SEQ)
         self.assertEqual([[h["id"] for h in e["hints"]] for e in plan["stage1_hints"]], [["c", "d", "z"], ["hedge7"]])
         self.assertEqual([e["function"] for e in plan["stage1_hints"]], ["f", "g"])
         self.assertNotIn("blocks", plan["stage1_hints"][0]["hints"][0])
-        self.assertEqual(named[3].entry_id, "hint_0001")
+        self.assertEqual(named[0].entry_id, "hint_0001")
 
     def test_version(self):
         low = dict(scalar_uops_per_turn=2.4, kernel_uops_per_turn=1.2)  # score 1.6
         self.assertEqual(winners(cand("lanes"), cand("version")), ["lanes"])
         self.assertEqual(winners(cand("lanes", cost=low), cand("version")), ["version"])
         self.assertEqual(winners(cand("lanes", cost=low)), ["lanes"])
-        self.assertEqual(winners(cand("lanes", cost=low), cand("version", header=8)), ["lanes", "version"])
-        # A loop that gets a second version instead of a kernel does not count as replaced.
-        self.assertEqual(winners(cand("lanes", cost=low), cand("version"), cand("edge"), cand("scan", header=9, loop=dict(parents=(7,)))), ["version", "edge", "scan"])
+        self.assertEqual(winners(cand("lanes", cost=low), cand("version", header=8)), ["lanes"])
+        self.assertEqual(winners(cand("lanes", cost=low), cand("version", "g", header=8)), ["lanes", "version"])
+        self.assertEqual(winners(cand("lanes", cost=low), cand("version"), cand("edge")), ["version", "edge"])
+        # A loop that gets a second version instead of a kernel does not count as replaced. The kernel inside it wins, and then there are no hints.
+        self.assertEqual(winners(cand("lanes", cost=low), cand("version"), cand("edge"), cand("scan", header=9, loop=dict(parents=(7,)))), ["scan"])
+        # With a kernel elsewhere in the function the second version is out of the question, and the weak kernel is better than nothing.
+        self.assertEqual(winners(cand("lanes", cost=low), cand("version"), cand("scan", header=12)), ["lanes", "scan"])
+        self.assertEqual(winners(cand("lanes", cost=low), cand("version"), cand("scan", header=12, hook="VectorizerStart")), ["version", "scan"])
         # An outer kernel takes both.
         self.assertEqual(winners(cand("lanes", header=1), cand("version", loop=dict(parents=(1,))), cand("scan", loop=dict(parents=(1,)))), ["lanes"])
 
@@ -451,7 +459,7 @@ class Conflicts(unittest.TestCase):
 
     def test_both_files(self):
         with tempfile.TemporaryDirectory() as d:
-            r = arbiter.arbitrate([cand("lanes"), cand("scan"), cand("copy", header=3, cost=dict(scalar_uops_per_turn=1)), cand("edge", header=2)])
+            r = arbiter.arbitrate([cand("lanes"), cand("scan"), cand("copy", header=3, cost=dict(scalar_uops_per_turn=1)), cand("edge", "g", header=2)])
             plan = arbiter.write(f"{d}/evis_plan.json", r, VEC, SEQ, b"k" * 32)
             self.assertEqual(ps.read_plan(f"{d}/evis_plan.json"), plan)
             side = json.loads(Path(d, "evis_plan.proofs.json").read_text())
@@ -533,7 +541,8 @@ class Adapters(unittest.TestCase):
         a, b, bits = adapters.from_parsers(self.parsers())
         self.assertEqual((a.plan_kind, a.loop.idle_bytes, a.params["pause"], a.params["loads"], a.params["ways"], b.params["ways"]), ("seq_parser_run", 240, 64, ["7:0"], "0", "1"))
         self.assertEqual((bits.plan_kind, bits.loop.idle_bytes, bits.loop.states_replaced), ("seq_parser_bits", 252, 2))
-        self.assertEqual(winners(a, b), ["state_skip"] * 2 if a.cost.code_size_bytes <= 160 or a.loop.function_loops == 1 else [])
+        # 189 bytes and nothing known about the function, so it counts as one with several loops. There the plugin makes a function of the kernel.
+        self.assertEqual((a.cost.outlined, a.loop.function_loops > 1, winners(a, b)), (True, True, ["state_skip"] * 2))
 
     def test_pixel(self):
         asm = "vmovdqa ymm1, [rip + .Lk0]\n.p2align 6\n.Lround:\nvmovdqu ymm0, [rsi]\nadd rsi, 32\nsub rdx, 16\njne .Lround\nvzeroupper\nret\n.Lk0:\n.byte 1\n"
@@ -662,13 +671,15 @@ class Command(unittest.TestCase):
 
     def test_cache(self):
         proofs, dev, outside = self.d / "proofs", self.d / "dev", self.d / "outside"
-        for f, age in ((proofs / "smt2/v1/ab/1.json", 9e5), (proofs / "smt2/v1/ab/2.json", 5), (proofs / "mine.txt", 9e5), (dev / "plain/train/k1/bin", 9e5), (dev / "plain/train/k1/more/x", 9e5),
-                       (dev / "plain/val/k2/bin", 5), (outside / "x", 9e5)):
+        for f, age in ((proofs / "blobs/ab/1.z", 9e5), (proofs / "artifacts/x/ab/2.json", 5), (proofs / "mine.txt", 9e5), (dev / "plain/train/k1/bin", 9e5), (dev / "plain/train/k1/more/x", 9e5),
+                       (dev / "plugins/k2/bin", 5), (dev / "callgrind/seconds.json", 9e5), (dev / "locks/plain", 9e5), (outside / "x", 9e5), (outside / "k/x", 9e5)):
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_bytes(b"x" * 1000)
             os.utime(f, (os.path.getmtime(f) - age,) * 2)
-        (proofs / "smt2/v1/link").symlink_to(outside)
-        (proofs / "bundles").symlink_to(outside)
+        (proofs / "blobs/link").symlink_to(outside)
+        (proofs / "contracts").symlink_to(outside)
+        (dev / "arms").symlink_to(outside)
+        (dev / "plugins/link").symlink_to(outside)
         env = {"EVIS_PROOF_CACHE": str(proofs), "EVIS_DEV_CACHE": str(dev), "EVIS_CACHE_KEY": str(self.d / "no-key")}
         code, out, _ = self.call("cache", "status", env=env)
         self.assertEqual(code, 0)
@@ -677,11 +688,32 @@ class Command(unittest.TestCase):
         self.assertIn("none yet", out)
         self.assertEqual(self.call("cache", "clear", env=env)[0], 2)
         self.assertEqual(self.call("cache", "prune", "--max-gb", "0.000003", env=env)[0], 0)
-        self.assertEqual([(proofs / "smt2/v1/ab/1.json").exists(), (proofs / "smt2/v1/ab/2.json").exists(), (dev / "plain/train/k1").exists(), (dev / "plain/val/k2").exists()], [False, True, False, True])
+        self.assertEqual([(proofs / "blobs/ab/1.z").exists(), (proofs / "artifacts/x/ab/2.json").exists(), (dev / "plain/train/k1").exists(), (dev / "plugins/k2").exists()], [False, True, False, True])
         self.call("cache", "prune", "--max-gb", "0", env=env)
-        self.assertTrue((dev / "plain/val/k2/bin").exists())  # may be in use
+        self.assertTrue((dev / "plugins/k2/bin").exists())  # may be in use
         self.call("cache", "clear", "--proofs", "--dev", env=env)
-        self.assertEqual(sorted(p.name for p in self.d.rglob("*") if p.is_file()), ["mine.txt", "x"])
+        self.assertEqual(sorted(str(p.relative_to(self.d)) for p in self.d.rglob("*") if p.is_file() and not p.is_symlink()), ["dev/callgrind/seconds.json", "dev/locks/plain", "outside/k/x", "outside/x", "proofs/mine.txt"])
+
+    def test_cache_places(self):
+        """The folders are those that the two caches really use, and the database goes with its log or not at all."""
+        from evis_cache import config, smt_cache
+        proofs = self.d / "proofs"
+        env = {"EVIS_PROOF_CACHE": str(proofs), "EVIS_NO_PROOF_CACHE": "", "EVIS_DEV_CACHE": str(self.d / "dev"), "EVIS_CACHE_KEY": str(self.d / "key")}
+        self.assertEqual(cache_cmd.DATABASE, smt_cache.FILE)
+        with mock.patch.dict(os.environ, env):
+            c = smt_cache.SmtCache()
+            c.put_many([("(set-logic QF_BV)\n(assert false)\n(check-sat)\n", "unsat", "unsat", 1, 1)], "dual", "x")
+            there = sorted(f.name for f in proofs.iterdir() if f.is_file())
+            self.assertEqual([p.name for p, _, _ in cache_cmd.items("proofs")], [smt_cache.FILE])
+            self.assertEqual(sum(n for _, n, _ in cache_cmd.items("proofs")), sum((proofs / f).stat().st_size for f in there))
+            self.assertIn(f"{smt_cache.FILE}-wal", there)
+            self.assertEqual(self.call("cache", "clear", "--proofs")[0], 0)
+            self.assertEqual([f.name for f in proofs.iterdir() if f.is_file()], [])
+            c.close()
+        with mock.patch.dict(os.environ, {**env, "EVIS_PROOF_CACHE": "off"}):
+            self.assertEqual(cache_cmd.root("proofs"), config.cache_root())
+        for name, (_, default, _) in cache_cmd.PLACES.items():
+            self.assertIn(default, {"proofs": (ROOT / "tools/evis_cache/config.py").read_text(), "dev": (ROOT / "tools/evis_bench/dev84_cache.py").read_text()}[name])
 
     def test_which_compilations(self):
         lib = "--crate-name a --edition=2021 a.rs --crate-type lib --emit=dep-info,metadata,link -C opt-level=3 -C embed-bitcode=no --out-dir d"
@@ -787,7 +819,7 @@ class Command(unittest.TestCase):
             self.assertEqual(set(back.survey_env(self.d)), {"EVIS_SURVEY", "EVIS_SURVEY_ENGINES", "EVIS_CONTRACT_OUT", "EVIS_CONTRACT_MODE", "EVIS_CONTRACT_FLAGS", "EVIS_LEGACY_ENV", "EVIS_ENGINES"})
             for kind, more in (("scan", set()), ("apart_guard", {"EVIS_CLANG_GUARD"})):
                 env = back.apply_env(self.d, arbiter.arbitrate([cand(kind)]))
-                self.assertEqual((set(env), env["EVIS_ENGINES"]), ({"EVIS_PLAN", "EVIS_LOG", "EVIS_LEGACY_ENV", "EVIS_ENGINES"} | more, "all"))
+                self.assertEqual((set(env), env["EVIS_ENGINES"]), ({"EVIS_PLAN", "EVIS_LOG", "EVIS_LEGACY_ENV", "EVIS_ENGINES", "EVIS_ANTI_SLP"} | more, "all"))
         with mock.patch.dict(os.environ, {"EVIS_ENGINES": "seq,anti_slp"}):
             self.assertEqual([c.kind for c in driver.wanted([cand("lanes"), cand("scan"), cand("edge"), cand("anti_slp", header=-1)])], ["scan", "anti_slp"])
         with mock.patch.dict(os.environ, {"EVIS_ENGINES": "sqe"}):

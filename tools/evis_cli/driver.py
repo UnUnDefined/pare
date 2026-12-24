@@ -18,6 +18,7 @@ into another folder because Cargo starts those crates as soon as pass 1 has writ
                    off             plain rustc
     EVIS_PLUGIN    another libevis.so than target/evis/libevis.so
     EVIS_ENGINES   all, or some of vec,seq,hints,anti_slp,clang_guard
+    EVIS_WORKERS   processes that prove at the same time, for each rustc. 1 if nothing is said
     EVIS_CRATES    only these libraries (programs and tests always)
     EVIS_KEEP      a folder that receives the plan, the logs and the contracts of every crate
 """
@@ -42,6 +43,7 @@ if str(ROOT / "tools") not in sys.path:
 
 TARGET = "x86_64-unknown-linux-gnu"
 ENGINES = ("evis_opt.vec", "evis_opt.seq", "evis_opt.hints")  # each has candidates(contracts, survey, workers) -> [OptCandidate]
+MAKES = {"evis_opt.vec": ("vec", "clang_guard"), "evis_opt.seq": ("seq",), "evis_opt.hints": ("hints", "anti_slp")}  # words of EVIS_ENGINES for each
 CONTRACT = {"CALLS": "1", "UNDEF": "1", "FLOAT": "1", "BLOCKS": "1", "ACYCLIC": "400", "FUNCTION": "1", "LOCS": "1"}  # as tools/pare_bench asks for them
 DONE = ("lowered", "applied", "guarded")  # what the plugins call an entry that they carried out
 OWN = ("PARE_", "EVIS_")  # nobody outside steers the plugins
@@ -171,23 +173,26 @@ class Libevis:
         raise Failed(f"no evis_digests.cpp with both kernel digests below {self.so.parent}")
 
     def candidates(self, work):
-        out = []
-        for name in ENGINES:
-            try:
-                found = importlib.util.find_spec(name)
-            except ModuleNotFoundError:
-                found = None
-            if found and hasattr(engine := importlib.import_module(name), "candidates"):
-                out += engine.candidates(work / "contracts", work / "survey", 1)
-        return out
+        return candidates(work / "contracts", work / "survey", int(os.environ.get("EVIS_WORKERS") or 1))
 
     def apply_env(self, work, result):
         # EVIS_ENGINES has already done its work in `wanted`. In the plugin, "vec" would switch the contracts off.
-        env = {"EVIS_PLAN": work / "evis_plan.json", "EVIS_LOG": work / "apply.jsonl", "EVIS_LEGACY_ENV": "0", "EVIS_ENGINES": "all"}
+        # anti_slp=auto: the plugin tries SLP on a copy of a function and leaves it out only where it would slow the function down.
+        env = {"EVIS_PLAN": work / "evis_plan.json", "EVIS_LOG": work / "apply.jsonl", "EVIS_LEGACY_ENV": "0", "EVIS_ENGINES": "all",
+               "EVIS_ANTI_SLP": "auto" if engines() & {"all", "anti_slp"} else "off"}
         return {**env, **({"EVIS_CLANG_GUARD": "plan"} if any(d.candidate.section == "stage0_clang_guards" for d in result.accepted) else {})}
 
     def log(self, work):
-        return rows(work / "apply.jsonl")
+        """What the plugin did, one row for each entry. Hints come as one row for a module, and the row about SLP has other words."""
+        out = []
+        for x in rows(work / "apply.jsonl"):
+            if x.get("engine") == "hints" and isinstance(x.get("hints"), list):
+                out += [{"module": x.get("module"), "kind": "hint", "region": name, **({"action": "applied"} if what == "applied" else {"action": "skipped", "why": what})} for name, what in x["hints"]]
+            elif x.get("engine") == "anti_slp" and "action" not in x:
+                out.append({**x, "kind": "anti_slp", **({"action": "applied"} if x.get("what") == "without SLP" else {"action": "skipped", "why": x.get("what")})})
+            else:
+                out.append(x)
+        return out
 
 
 class Legacy:
@@ -248,11 +253,30 @@ def backend(want=None):
     return None if want == "off" else Legacy() if want == "legacy" else Libevis()
 
 
-def wanted(candidates):
-    """Those of the engines in EVIS_ENGINES"""
+def engines():
+    """The names in EVIS_ENGINES"""
     names = {x.strip() for x in (os.environ.get("EVIS_ENGINES") or "all").split(",") if x.strip()}
     if unknown := names - {"all", "vec", "seq", "hints", "anti_slp", "clang_guard", "contract"}:
         raise Failed(f"EVIS_ENGINES: no engine {', '.join(sorted(unknown))}")
+    return names
+
+
+def candidates(contracts, survey, workers=1):
+    """What the engines in tools/evis_opt have to offer for one compilation. One that nobody asked for proves nothing."""
+    out = []
+    for name in ENGINES:
+        try:
+            found = importlib.util.find_spec(name)
+        except ModuleNotFoundError:
+            found = None
+        if found and engines() & {"all", *MAKES[name]} and hasattr(engine := importlib.import_module(name), "candidates"):
+            out += engine.candidates(contracts, survey, workers)
+    return out
+
+
+def wanted(candidates):
+    """Those of the engines in EVIS_ENGINES"""
+    names = engines()
     of = lambda c: {"stage0_clang_guards": "clang_guard", "stage3_anti_slp": "anti_slp"}.get(c.section, c.plan_engine)  # noqa: E731
     return [c for c in candidates if "all" in names or of(c) in names]
 

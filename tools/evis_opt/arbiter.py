@@ -5,7 +5,8 @@ Every candidate is right, and that is no question here. The question is whether 
   1. gates       five of them. A kernel that fails one is out, however good it is otherwise
   2. slots       one winner for each (function, hook, header). Up to four `seq_parser_run` that read the same byte count as one
   3. nesting     when a loop is replaced, nothing inside it is touched
-  4. hints       live next to kernels, except in a loop that is replaced. A second version of a loop competes with the kernels for it
+  4. hints       a function gets kernels or hints, not both: a hint changes the code, and the plugin puts a kernel only into the very code that
+                 it was proved for. A second version of a loop competes with the kernels for it
 
 `arbitrate` decides, `make_plan` writes the winners down, `write` makes evis_plan.json and evis_plan.proofs.json. Nothing here depends on the
 order in which candidates come in.
@@ -27,7 +28,9 @@ SCORE_CAP, VERSION_BAR = 16.0, 2.0         # a kernel that scores less than the 
 BEATS_LLVM = {"vec_pixel", "seq_hex_decode", "seq_hex_encode", "seq_crc_fold", "seq_crc32c", "seq_crc32c_step", "seq_adler4"}  # even where LLVM vectorizes
 # The first is preferred to the second whatever the scores say: it knows more about the loop.
 SPECIAL = {"seq_hex_decode": {"vec_lanes"}, "seq_hex_encode": {"vec_lanes"}, "vec_pixel": {"vec_lanes"}}
-_RANK = {k: i for i, k in enumerate(plan_schema.TIE_BREAK)}
+# TIE_BREAK is a part of the file format, and the plugin compares it word for word. A kind that came later gets its place here.
+_ORDER = (*plan_schema.TIE_BREAK[:2], "seq_crc32c_step", *plan_schema.TIE_BREAK[2:])
+_RANK = {k: i for i, k in enumerate(_ORDER)}
 
 
 def needed_turns(cost):
@@ -169,7 +172,7 @@ class _Round:
     def loops(self):
         """Loops from the outside in."""
         replaced = {}  # (function, hook, header) -> the winner
-        slots = {}
+        slots, weak = {}, []
         for i in self.open(lambda c: c.section == "stage2_lowering"):
             slots.setdefault(self.all[i].slot, []).append(i)
         versions = {}
@@ -185,12 +188,23 @@ class _Round:
             won = self.loop(mine)
             rivals = versions.get(slot, [])
             if rivals and self.score[won[0]] < VERSION_BAR:
-                for i in won:
-                    self.say(i, LOST, f"score {self.score[i]:.2f}: below {VERSION_BAR} a second version of the loop is preferred", min(rivals, key=self.order))
+                weak.append((slot, won, min(rivals, key=self.order)))
                 continue
             for i in won:
                 self.say(i, ACCEPTED, "the best for this loop")
             replaced[slot] = won[0]
+        # Next to another kernel there is no second version of a loop, see `hints`. Then a weak kernel is better than nothing, but not if it
+        # would take the place of a loop that has a kernel, or of one inside it.
+        for slot, won, rival in weak:
+            near = [(s[2], i) for s, i in replaced.items() if s[:2] == slot[:2]]
+            free = all(slot[2] not in self.all[i].loop.parents for _, i in near) and not {h for h, _ in near} & set(self.all[won[0]].loop.parents)
+            for i in won:
+                if near and free:
+                    self.say(i, ACCEPTED, "the best for this loop, a second version of it would not go with the other kernels of the function")
+                else:
+                    self.say(i, LOST, f"score {self.score[i]:.2f}: below {VERSION_BAR} a second version of the loop is preferred", rival)
+            if near and free:
+                replaced[slot] = won[0]
         return replaced
 
     def tables(self):
@@ -205,9 +219,16 @@ class _Round:
                 self.say(i, ACCEPTED, "the plugin finds the loop by its formula")
 
     def hints(self, replaced):
-        """What changes the code around the kernels: hints, guards of C loops, and the stop for SLP"""
+        """What changes the code around the kernels: hints, guards of C loops, and the stop for SLP. Hints run in front of the kernels, and after one
+        the function has another fingerprint, so the plugin would refuse every kernel in it. SLP comes behind them and changes nothing there."""
+        functions = {}
+        for (function, hook, _), i in replaced.items():
+            functions.setdefault((function, hook), i)
         for i in self.open(lambda c: c.section != "stage0_clang_guards"):
             c = self.all[i]
+            if c.section == "stage1_hints" and c.slot[:2] in functions:
+                self.say(i, INSIDE, "a kernel replaces a loop in this function", functions[c.slot[:2]])
+                continue
             loops = (*(c.loop.parents if c.loop else ()), c.header_block)
             hit = next((replaced[c.slot[:2] + (h,)] for h in loops if c.slot[:2] + (h,) in replaced), None)
             if hit is not None:

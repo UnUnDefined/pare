@@ -1,0 +1,153 @@
+"""Candidates that need no kernel: closed edges, known bits, second versions of loops, and functions that are better off without SLP.
+
+    hints.candidates(contracts, survey, workers) -> [OptCandidate]
+
+    <survey>/hints/record-*.jsonl   tools/pare_opt_hints/planner.py      stage1_hints
+    the contracts                   `side_by_side`                       stage3_anti_slp
+
+A plan with one damaged hint is refused as a whole by evis_plan.cpp, so every hint is looked at here first (`complete`).
+"""
+import json
+import tempfile
+from pathlib import Path
+
+from evis_opt import _context, adapters
+from evis_opt.types import OptCandidate
+
+KINDS = ("edge", "bit", "table", "version")
+STIRS = ("xor", "shl", "lshr", "fshl", "fshr")
+
+
+def candidates(contracts, survey, workers=1):
+    ctx, survey, workers = _context.load(contracts), Path(survey), max(1, workers)
+    records = {}
+    if _context.files(survey / "hints", "record-*.jsonl"):
+        from pare_opt_hints import planner
+        records = planner.read_records(survey / "hints")
+    return [*stage1(ctx, survey, records, workers), *anti_slp(ctx, {**{(f, r.get("hook") or _context.EARLY): r["fingerprint"] for (_, f), r in records.items()}, **_context.fp_index(survey)})]
+
+
+# -- stage 1 --------------------------------------------------------------------------------------------------------------------
+
+def stage1(ctx, survey, records, workers):
+    wanted, late = ctx.functions("hints"), []
+    names = sorted(k for k in records if k[1] in wanted)
+    if not names:
+        return []
+    from pare_opt_hints import planner
+
+    def work(missing):
+        left = set(missing)
+        made = planner.plan(ctx.contracts, survey / "hints", workers, only={f for _, f in left})
+        late.append(made["summary"]["not_used"].get("out of time"))
+        return {k: f for f in made["functions"] if (k := (f["module"], f["function"])) in left}
+
+    found = _context.remembered("evis-opt-hints", lambda: _context.depends(ctx, survey / "hints"), names, work, whole=lambda: not any(late))
+    functions = []
+    for k, f in found.items():
+        if hints := complete(f, records[k]):
+            functions.append({**f, "hook": f.get("hook") or records[k].get("hook") or _context.EARLY, "hints": hints})
+    if not functions:
+        return []
+    with tempfile.TemporaryDirectory(prefix="evis-hints-") as d:
+        plan = Path(d, "hints.json")
+        plan.write_text(planner.seal({"functions": functions}))
+        return adapters.from_hints(plan, ctx.loops)
+
+
+def complete(f, record):
+    """The hints of a function with all that evis_plan.cpp asks for (`hintItems`). One that has no place in the function is left out, with a word."""
+    out, ways, blocks = [], set(), f["blocks"]
+    inside = lambda x, end=1 << 31: type(x) is int and 0 <= x < end  # noqa: E731
+    for h in f["hints"]:
+        kind, block = h.get("kind"), h.get("block")
+        if ok := kind in KINDS and inside(block, blocks) and isinstance(h.get("id"), str) and bool(h["id"].strip()):
+            h = {"requires": ["guard"] if kind == "version" else [], **h}
+            if not isinstance(h.get("tests"), str):
+                h["tests"] = record["blocks"][block].get("tests") or ""
+            ok = h["requires"] == (["guard"] if kind == "version" else [])
+        if ok and kind == "edge":
+            ok = inside(h.get("to"), blocks) and (block, h["to"]) not in ways
+            ways.add((block, h.get("to")))
+        elif ok and kind == "bit":
+            ok = inside(h.get("at")) and type(h.get("value")) is bool
+        elif ok and kind == "table":
+            ok = inside(h.get("at")) and inside(h.get("w"), 65) and h["w"] > 0 and isinstance(h.get("of"), dict) and isinstance(h.get("values"), list)
+        elif ok:
+            ok = isinstance(h.get("loop"), dict) and bool(h.get("ways")) and 1 <= len(h.get("guard") or ()) <= 200
+        if ok and "loop" in h:
+            ok = isinstance(h["loop"], dict) and inside(h["loop"].get("header"), blocks) and inside(h["loop"].get("depth")) and h["loop"]["depth"] > 0
+        if ok:
+            out.append(h)
+        else:
+            _context.note(f"a hint for {f['function']} is left out, the plugin would not read it: {json.dumps(h, sort_keys=True)[:200]}")
+    return out
+
+
+# -- stage 3 --------------------------------------------------------------------------------------------------------------------
+
+def anti_slp(ctx, prints):
+    """Functions that look as if LLVM's SLP pass made them slower. The rule is the one of `AntiSlpVeto` in evis_hints.cpp, read off the contract.
+
+    It cannot see what SLP would really do. An entry without a fingerprint, or with the one that the function has right before SLP, switches
+    the pass off at once. These have the one from the survey, which came earlier, so the plugin finds other code, and with EVIS_ANTI_SLP=auto (driver.py
+    sets it) it tries SLP on a copy and decides by that. The entry is what makes pass 2 happen. No proof is needed: a pass that may be left out is left out."""
+    out = {}
+    for c in ctx.regions:
+        function, hook, header = _context.slot_of(c)
+        n = side_by_side(c) if c["contract_complete"] and c["kind"] in ("loop", "acyclic_function") and (function, hook) not in out else 0
+        if n and (function, hook) in prints:
+            m, header = c["metadata"], header if c["kind"] == "loop" else -1
+            out[function, hook] = OptCandidate("evis_hints", "anti_slp", m.get("module", ""), function, adapters._HOOK[hook], prints[function, hook], header, m["region_id"], "", {"widths": [64], "mode": "suppress_64"},
+                                               None, "static:anti_slp_v1", {"multiplications": n}, ctx.loops.facts(function, hook, header, data_exit=False))
+    return list(out.values())
+
+
+def side_by_side(contract):
+    """How many 64-bit multiplications of a region are mixed with xor, shifts or rotations, if two of them do not wait for each other and what they
+    give is multiplied again or carried into the next turn. Else 0. Below AVX-512DQ a vector of such products takes seven instructions."""
+    from pare_contract import schema
+    nodes, phis = contract["body"]["nodes"], contract["body"].get("phis", ())
+    if any(n["op"] in schema.IEEE for n in nodes):
+        return 0  # what SLP packs there may be worth more
+    number = lambda i: int(nodes[i]["v"]) if nodes[i]["op"] == "const" else None  # noqa: E731
+    users = [[] for _ in nodes]
+    for i, n in enumerate(nodes):
+        for a in n.get("a", ()):
+            users[a].append(i)
+
+    def small(i):
+        """Is this less than 2^32 by the way it is made? Then one `pmuludq` does it."""
+        n = nodes[i]
+        args = n.get("a", ())
+        if n["op"] == "zext":
+            return nodes[args[0]]["w"] <= 32
+        if n["op"] == "and":
+            return any((v := number(a)) is not None and v < 1 << 32 for a in args)
+        return n["op"] == "lshr" and (number(args[1]) or 0) >= 32 or n["op"] == "const" and number(i) < 1 << 32
+
+    def slow(i):
+        n = nodes[i]
+        if n["op"] != "mul" or n["w"] != 64:
+            return False
+        easy = lambda v: v is not None and any((v + d & (1 << 64) - 1).bit_count() == 1 for d in (-1, 0, 1))  # noqa: E731  (a shift, and one addition)
+        return not any(easy(number(a)) for a in n["a"]) and not all(map(small, n["a"]))
+
+    def products(i, deep=0):
+        n = nodes[i]
+        return 1 if n["op"] == "mul" else min(2, sum(products(a, deep + 1) for a in n["a"])) if n["op"] == "add" and deep < 8 else 0
+
+    def mixed(i):
+        stirs = lambda k: nodes[k]["op"] in STIRS  # noqa: E731
+        return any(map(stirs, nodes[i]["a"])) or any(stirs(u) or nodes[u]["op"] == "add" and products(u) == 1 and any(map(stirs, users[u])) for u in users[i])
+
+    rank, seen, two, chain, count = [0] * len(nodes), set(), False, False, 0
+    for i, n in enumerate(nodes):  # operands come first in the table
+        rank[i] = max((rank[a] for a in n.get("a", ())), default=0)
+        if slow(i):
+            if mixed(i):
+                two, chain, count = two or rank[i] in seen, chain or rank[i] > 0, count + 1
+                seen.add(rank[i])
+            rank[i] += 1
+    chain = chain or any(nodes[p["next"]]["w"] == 64 and rank[p["next"]] > 0 for p in phis)
+    return count if two and chain else 0
