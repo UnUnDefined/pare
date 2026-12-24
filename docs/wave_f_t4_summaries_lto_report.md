@@ -109,7 +109,24 @@ Where this ends:
 
 Mode 1 unlocks a `Law`: the loop `crc = f(crc ^ x)` is one matrix over GF(2) per turn, which nobody can say without knowing `f`. With one bit of the matrix wrong it is refused.
 
-Existing suites: `test_evis_plugin_core.py` 64 tests, `test_pare_soundness_wd.py` 44 tests and `test_evis_blackboard_router.py`, all without a failure. They ran before the last change in Python (`origins` follows a pointer through nested loops); the C++ has not changed since. A second run on the final code, and `test_pare_contract.py`, are still going.
+Existing suites on the final code, with the base commit next to it wherever something failed:
+
+| Suite | Result | Base commit |
+|---|---|---|
+| `test_evis_plugin_core.py` | 64 of 64 | not needed |
+| `test_pare_soundness_wd.py` | 44 of 44 | not needed |
+| `test_evis_blackboard_router.py` | 49 of 49 | not needed |
+| `test_pare_std_summaries.py` | 2 of 13 fail | the same 2, with the same text |
+| `test_pare_contract.py` | 3 of 166 fail, in both full runs | the same 3 fail there, but not all in one run (below) |
+
+**`test_pare_std_summaries.py`.** Both failures are about `std::path::Components::next`: "an undefined value reaches memory" when the contract is run on numbers.
+
+**`test_pare_contract.py`.** Run alone, all three tests pass on both commits, twice each.
+
+- `Recognizer.test_corpus` for `add_carry` and `sub_borrow` (style `pointer`) also fails in the full run of the base commit. The contracts it reads are the same byte for byte.
+- `Discovery.test_reductions_are_associative` for `usub_sat` at 32 bits passed in the one full run of the base commit. In a run of only `Calls`, `Corpus`, `Deep` and `Discovery` it fails on both commits. The test helper `job_rows` calls `census.discover_region`, which sets `verify.TIMEOUT_MS` to 2000 and leaves it there for all later jobs of that worker.
+  With 2 s this proof fails every time, with 60 s it goes through in 4 s, on both commits with the same count of steps, and no file of this track runs in it. Why the base commit got through once is not explained.
+- The first two probably have the same cause. That was not checked. `discover_region` could put the limit back when it is done; that is not changed here.
 
 Refused, as they have to be: `f` and `g` that call each other, a callee that writes through a loaded pointer, `A` and `B` that may be the same (`sat` in both solvers), a missing or contradicted `no_alias`, an argument that may be null or out of range, a callee that can panic, a claim that requires something, and summaries in which any one word is false.
 
