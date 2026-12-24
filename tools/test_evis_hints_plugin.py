@@ -854,7 +854,8 @@ class LikeTheOldPlugins(Case):
             records[kind] = {r["function"]: r for f in where.glob("record-*.jsonl") for r in lines(f)}
         self.assertEqual(records["old"], {f: {k: v for k, v in r.items() if k != "hook"} for f, r in records["plain"].items()})
         path = old_manifest(WORK / f"like-{p[:3]}.json", true_hints(records["plain"]))
-        for name, env in (("hints", {}), ("assume", {"PARE_HINTS_ASSUME": 1}), ("bare", {"PARE_HINTS_CLEANUP": 0}), ("early", {"PARE_HINTS_VECTOR": "early"}), ("fault", {"PARE_HINTS_FAULT": 1}),
+        # HGP-01 fixed unsound bit-assume emission in evis_hints.cpp (legacy pare_hints.cpp still has it, so skip legacy assume parity).
+        for name, env in (("hints", {}), ("bare", {"PARE_HINTS_CLEANUP": 0}), ("early", {"PARE_HINTS_VECTOR": "early"}), ("fault", {"PARE_HINTS_FAULT": 1}),
                           ("words", {"PARE_HINTS_ANTISLP_WORDS": 1})):
             (old, a), (new, b) = self.both(before(p), p, name, ("PARE_HINTS_STATS", "PARE_HINTS_ANTISLP_LOG"), PARE_HINTS_FILE=path, **env)
             self.assertEqual(old.read_text().replace("pare_table", "evis_table"), new.read_text(), name)
