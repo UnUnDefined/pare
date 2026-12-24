@@ -8,7 +8,8 @@
     --fresh        do not use a proof of an earlier run: the proof cache is an empty folder that is thrown away afterwards
     --workers N    processes that all suites together may use (EVIS_WORKERS, else 1)
     --jobs J       suites side by side, 1 if not given. Each of them gets N / J workers
-    --timeout S    seconds per suite, then it is stopped and counts as failed (fast: 90, full: 7200)
+    --timeout S    seconds per suite, then it is stopped and counts as failed. If not given: ten times what the suite took when it last passed (full: three
+                   times), and never less than 90 (full: 7200). 720 if nobody knows, or if the suite chooses its own tests
     --by-class     every class of the chosen suites in a process of its own, to see where the time goes
     --list         only say what would run
 
@@ -43,6 +44,8 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 PATTERNS = ("test_evis_*.py", "test_pare_*.py")
 LIMIT = {"fast": 90, "full": 7200}
+FIRST = {"fast": 720, "full": 7200}  # for a suite that has not passed here yet or knows the tiers itself. It may have many proofs to make
+ROOM = {"fast": 10, "full": 3}  # times the last run. That one had its proofs from the cache and the machine for itself, this one may not
 SLOWER, AT_LEAST = 1.5, 2.0  # a suite is called slower if it takes this many times as long, and this many seconds more
 WORKERS = ("EVIS_WORKERS", "PARE_WORKERS", "PARE_JOBS", "CARGO_BUILD_JOBS", "PARE_BUILD_JOBS")
 
@@ -146,6 +149,11 @@ def quiet():
     libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
     libc.prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+def patience(tier, note, before=None):
+    """Seconds until a suite is taken for one that hangs. `before`: what it took the last time it passed, if that is known."""
+    return max((FIRST if before is None or note == "own tier" else LIMIT)[tier], ROOM[tier] * (before or 0))
 
 
 def verdict(code, text):
@@ -253,14 +261,16 @@ def main(argv):
     chosen = [(s, f, args or (), note if args is not None else "asked for by name") for s, f, args, note in chosen if s not in left_out]
     if not chosen:
         raise SystemExit("no suites")
-    limit, logs = a.timeout or LIMIT[tier], ROOT / "target/evis-test" / tier
+    logs = ROOT / "target/evis-test" / tier
     logs.mkdir(parents=True, exist_ok=True)
+    with history() as known:
+        before = dict(known.get(tier, {}))
     start, say = time.monotonic(), threading.Lock()
     with tempfile.TemporaryDirectory(prefix="fresh-", dir=logs.parent) as empty:
         env = environment(tier, max(1, a.workers // a.jobs), Path(empty) if a.fresh else None)
 
         def one(item):
-            r = run(*item, env, limit, logs)
+            r = run(*item, env, a.timeout or patience(tier, item[3], before.get(f"{item[0]} {item[3]}".strip())), logs)
             with say:
                 print(f"{r['suite']:34}{r['seconds']:9.1f} s  {r['status']}", flush=True)
             return r

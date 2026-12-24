@@ -8,7 +8,12 @@ evis looks for loops: with libevis.so if it is built, else with tools/pare_clang
 proof takes 20 minutes, which nobody wants in the middle of a `make`. EVIS_BACKEND=legacy asks for it). The object is replaced only if a
 kernel or a guard went in. tools/pare_clang always runs the passes of -O3, so such an object has -O3 code, also under -O2.
 
+C does not say that two buffers are apart, so with libevis.so a file is looked at once or twice. The first look drafts a test in front of every loop
+where that is not known, and tools/pare_clang/apart_guard.py proves the drafts. If one is proved, the second look is at the code with the tests in it,
+since the kernels of all engines are chosen for that code. If there is nothing to test, the first look is the only one.
+
     EVIS_CLANG   the folder of clang and clang++, else ~/.cache/pare-clang/clang-23.1.0/bin, else the ones in PATH
+    EVIS_CLANG_GUARD_ALL=0   no tests for loops that read neither a length nor a pointer from memory. LLVM can make a test of its own for those
 """
 import contextlib
 import json
@@ -109,24 +114,76 @@ def with_legacy(source, flags, work):
 
 def with_libevis(source, flags, level, work, back):
     """The same pipeline with one plugin. clang from llvm.org is linked statically and loads no plugins, so `opt` and `llc` of the same LLVM do the second half."""
+    from evis_opt import arbiter, plan_schema
     from pare_clang import driver as old
-    env = back.survey_env(work)
-    for p in env.values():
-        if isinstance(p, Path):
-            p.mkdir(parents=True)
+    every = {"EVIS_CLANG_GUARD_ALL": "0" if os.environ.get("EVIS_CLANG_GUARD_ALL") == "0" else "1"}  # it decides which loops are drafted, so all steps get the same
 
     def opt(out, **env):
         command = [old.llvm() / "opt", f"-load-pass-plugin={back.so}", f"-passes=default<O{level}>", "-S", work / "raw.ll", "-o", out]
         r = subprocess.run([str(x) for x in command], env=driver.clean(**env), capture_output=True, text=True, stdin=subprocess.DEVNULL)
         if r.returncode:
             raise driver.Failed(f"opt with {back.so.name} failed: {r.stderr[-600:]}")
+
+    def look(name, **more):
+        """A compilation that writes down what the loops do. The folder with `contracts` and `survey`."""
+        env = back.survey_env(work / name)
+        for p in env.values():
+            if isinstance(p, Path):
+                p.mkdir(parents=True)
+        opt(work / f"{name}.ll", **env, **more)
+        return work / name
+
+    def planned(found):
+        """(the plan that lies in `work`, what the arbiter said)"""
+        result = arbiter.arbitrate(found)
+        return arbiter.write(work / "evis_plan.json", result, *back.digests(), plan_schema.read_key()), result
     old.raw(source.resolve(), work / "raw.ll", flags)
-    opt(work / "survey.ll", **env)
-    count, made, result = driver.plan(back, work)
-    if not count:
+    guards = []
+    if driver.engines() & {"all", "clang_guard"}:
+        seen = look("draft", EVIS_CLANG_GUARD="draft", **every)
+        if drafted(seen):
+            guards = proved_guards(seen, work / "drafted")
+            env = {}
+            if guards:
+                planned(guards)
+                env = {"EVIS_PLAN": work / "evis_plan.json", "EVIS_CLANG_GUARD": "plan", **every}
+            seen = look("survey", **env)  # the drafts are out of the code again, or finished
+    else:
+        seen = look("survey")
+    found = guards + driver.wanted(back.candidates(seen))
+    if not found:
         return None
-    opt(work / "won.ll", **back.apply_env(work, result))
+    made, result = planned(found)
+    if not plan_schema.entries_of(made):
+        return None
+    opt(work / "won.ll", **back.apply_env(work, result), **every)
     return old.llc(work / "won.ll", work / "won.o"), made, back.log(work)
+
+
+@contextlib.contextmanager
+def nameless():
+    """For planners that start processes. Such a process first loads the file that Python was started with as a module. For us that is bin/evis-cc, which
+    would compile everything once more in each of them. Without a name for the file nothing is loaded, and planners bring along all that they need."""
+    main = sys.modules["__main__"].__dict__
+    name = main.pop("__file__", None)
+    try:
+        yield
+    finally:
+        if name is not None:
+            main["__file__"] = name
+
+
+def drafted(seen):
+    """Did the plugin draft a test for a loop? If not, it has changed nothing, and the look at the code was an ordinary one."""
+    return any(json.loads(f.read_text(encoding="utf-8")).get("loops") for f in (seen / "survey/clang_guard").glob("*.json"))
+
+
+def proved_guards(seen, only):
+    """Candidates for the drafts that both solvers accept. The other engines have to wait: these contracts are about code that nobody will compile."""
+    from evis_opt import vec
+    only.mkdir()
+    (only / "clang_guard").symlink_to(seen / "survey/clang_guard")
+    return driver.wanted(c for c in vec.candidates(seen / "contracts", only, int(os.environ.get("EVIS_WORKERS") or 1)) if c.section == "stage0_clang_guards")
 
 
 def chosen():
@@ -174,6 +231,7 @@ def main(argv, cxx=False):
             driver.say(f"{source}: clang alone. {why}") if os.environ.get("EVIS_VERBOSE") == "1" or driver.strict() else None
             return 1 if driver.strict() and why != "EVIS_BACKEND=off" else 0
         with contextlib.ExitStack() as stack:
+            stack.enter_context(nameless())
             keep = os.environ.get("EVIS_KEEP")
             if keep:
                 Path(keep).mkdir(parents=True, exist_ok=True)

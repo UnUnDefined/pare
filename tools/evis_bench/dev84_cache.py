@@ -9,6 +9,7 @@ The cache is in ~/.cache/evis-dev84-cache (EVIS_DEV_CACHE names another place, E
     callgrind/<split>/<sha256>/         L3  what Callgrind counted in the binary with this hash: instructions, functions, results
     surveys/<split>/<key>/              L4  contracts of layer 1
     lowered/<split>/<key>/                  what a lowering plugin writes down before there is a plan
+    plans/<key>/                        L5  what a planner made of the two: plan.json, plan.proofs.json, and in summary.txt what it said
     locks/                                  one lock per entry
 
 An entry is made in a folder next to its place, gets a file `.ready`, and is renamed into its place. So it is complete or it is not there. Whoever wants
@@ -18,7 +19,10 @@ What the keys say. `sources` depends on the pinned commits, the program and the 
 version, on the processor (the builds are for the native one), on the flags and on the two scripts below. `arms` depends on `plain` and on the bytes
 of the plugins and of the plan. `callgrind` depends on the bytes of the binary, on the data and on the version of Valgrind. `surveys` depends on the
 extractor and not on the lowering plugins: for libevis.so on the file `libevis.so.extract_key` that its build script writes, for all
-others on the bytes of libpare_contract.so.
+others on the bytes of libpare_contract.so. `plans` depends on what is in the contracts and in the survey, on the lowering part of the plugin and the
+digests of its kernels, on every source file that has a say in planning, on both solvers, and on the variables that steer them. Not on the split, the
+flavour or the names of files: whoever asks the same question gets the same plan. If a planner gave up a whole loop
+for lack of time, the entry says so. If only one question to a solver took too long, nobody says so (see WATCHED).
 
 How a build is told what to do. As in tools/pare_thinlto/builds.py, everything goes through a wrapper around rustc and nothing through RUSTFLAGS.
 Cargo hashes RUSTFLAGS into the names of symbols. With the wrapper all arms have the same names, and the same seed gives them the same order of
@@ -326,6 +330,62 @@ def arm_key(split, flavour, arm):
     env = [(k, v, sha256(v) if os.path.isfile(v) else None) for k, v in sorted(arm.env)]
     ours = [LIBEVIS, LIBEVIS_PLAN] if any(stem(p) == "libevis" for p in arm.plugins) else []
     return digest(SCHEMA, "arm", plain_key(split, flavour), [(stem(p), sha256(p)) for p in arm.plugins], [p and sha256(p) for p in plans], env, arm.flags, sorted(arm.only) if arm.only else None, *ours)
+
+
+# Variables about where, how fast and how loudly a planner works. All others that begin with EVIS_ or PARE_ may change what it finds.
+NEUTRAL = re.compile(r"(EVIS|PARE)_(WORKERS|JOBS|BUILD_JOBS|MAX_CPU_SLOTS|SLOT_\w+|TEST_\w+|DEV84_\w+|DEV_CACHE|NO_DEV_CACHE|PROOF_CACHE|CACHE_KEY|CONTRACT_CACHE|CONTRACT_CACHE_KEY|CPP_CACHE|PLUGIN|PYTHON|VERBOSE|KEEP)")
+
+
+def contents(folder):
+    """What is in a folder. The names of the files do not count, they have the number of a process in them."""
+    files = sorted((str(f.parent.relative_to(folder)), sha256(f)) for f in Path(folder).rglob("*") if f.is_file())
+    return digest(files)
+
+
+@functools.lru_cache(None)
+def planner_code():
+    """Everything in this checkout that decides what a plan says: planners, provers, the arbiter, and the sources of the plugins, which some of them read.
+    The benchmarks have no say, and the blind ones among them are not to be opened."""
+    tools, native = ROOT / "tools", ROOT / "llvm-plugin"
+    some = [f for d in tools.glob("pare_*") if d.name != BENCH.name for f in (d.rglob("*.py") if d.is_dir() else (d,)) if f.suffix == ".py"]
+    some += [f for d in ("evis_opt", "evis_contract", "evis_cache", "evis_accel") for f in (tools / d).rglob("*.py")] + [tools / "evis_cli/driver.py"]
+    some += [f for f in native.rglob("*") if f.suffix in (".cpp", ".h", ".inc", ".sh")]
+    return digest([(str(f.relative_to(ROOT)), sha256(f)) for f in sorted(some)])
+
+
+def plan_key(command, contracts, survey, plugin, origin=None):
+    """Of a plan. `command` with its {places} still open. `origin`: where the plugin was built, its digests are there."""
+    from evis_cache import config
+    from evis_opt import plan_schema
+    text = "".join(f.read_text() for f in sorted(Path(origin or plugin).resolve().parent.rglob("evis_digests.cpp"))) if stem(plugin) == "libevis" else ""
+    kernels = re.findall(r'(evisVecSourceKey|evisSeqKernelDigest)\W[^"]*"([0-9a-f]{64})"', text)
+    signer = plan_schema.read_key()  # it signs the plans
+    steer = sorted((k, v) for k, v in os.environ.items() if k.startswith(("EVIS_", "PARE_")) and not NEUTRAL.fullmatch(k))
+    return digest(SCHEMA, "plan", command, WATCHED, contents(contracts), contents(survey), stem(plugin), beside(plugin, "lower_key") or sha256(plugin), kernels, planner_code(),
+                  config.solver_fingerprint(), signer and hashlib.sha256(signer).hexdigest(), steer, sys.version)
+
+
+# tools/evis_opt/plan.py with an eye on the clock. A planner that ran out of time leaves loops out and does not say so. Here <plan>.late says it. Such a plan is
+# kept all the same: two of the three splits have such a loop every time, and the plans came out the same again and again.
+# It does not see everything. All limits are of the real clock, and a single question that a solver does not answer in time counts as a "no" without a word.
+# Of 23 plans for the 84 programs one, made on a busy machine without any proofs in the cache, lacked the hints of a few places in three functions, and had no
+# mark. EVIS_FRESH=1 is the way to ask again.
+WATCHED = """
+import sys
+from pathlib import Path
+sys.path.insert(0, "tools")
+from evis_opt import _context, plan
+real, late = _context.remembered, []
+def remembered(*a, **k):
+    out = real(*a, **k)
+    late.append(not k.get("whole", lambda: True)())
+    return out
+_context.remembered = remembered
+code = plan.main(sys.argv[1:])
+if any(late):
+    Path(sys.argv[3] + ".late").touch()
+sys.exit(code)
+"""
 
 
 # -- Cargo --------------------------------------------------------------------------------------------------------------------
@@ -708,15 +768,28 @@ class Cache:
         """The folder with the survey of a lowering plugin: fingerprints or turns of loops, whatever its planner wants besides the contracts."""
         return self._record(f"lowered/{split}/{lower_key(split, flavour, plugin)}", split, flavour, [plugin], survey_env(plugin), workers)
 
+    # L5
+
+    def planned(self, key, make):
+        """The folder with a plan. `make(folder)` writes plan.json into it. One that is damaged is made again. `about` says `late` if a planner ran out of time."""
+        def whole(part):
+            about = make(part) or {}
+            return {**about, "sha256": sha256(part / "plan.json"), "late": (part / "plan.json.late").exists()}
+
+        def good(folder):
+            return (folder / "plan.json").exists() and sha256(folder / "plan.json") == self.about(folder)["sha256"]
+        return self.entry(f"plans/{key}", whole, good)
+
     # housekeeping
 
-    def prune(self, arms=12):
-        """Delete all but the newest `arms` arms per split and flavour, unless somebody uses them. The names of what went."""
+    def prune(self, arms=12, plans=60):
+        """Delete all but the newest `arms` arms per split and flavour and the newest `plans` plans, unless somebody uses them. The names of what went."""
         gone, groups = [], collections.defaultdict(list)
         for f in (self.root / "arms").glob("*/*/.ready"):
             groups[f.parent.parent.name, f.parent.name.split("-")[0]].append(f)
-        for files in groups.values():
-            for f in sorted(files, key=lambda f: -f.stat().st_mtime)[arms:]:
+        groups["plans"] = list((self.root / "plans").glob("*/.ready"))
+        for group, files in groups.items():
+            for f in sorted(files, key=lambda f: -f.stat().st_mtime)[plans if group == "plans" else arms:]:
                 name = str(f.parent.relative_to(self.root))
                 with self.lock(name) as lock:
                     with contextlib.suppress(BlockingIOError):
