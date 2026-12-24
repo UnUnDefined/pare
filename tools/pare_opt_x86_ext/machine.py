@@ -74,13 +74,24 @@ def _root(w):
     return run
 
 
-def _fused(order, w):
-    """vfmaddXYZps a, b, c: X * Y + Z where 1, 2, 3 are a, b, c."""
+def _fused(order, w, product=False, addend=False):
+    """vfmaddXYZps a, b, c: X * Y + Z where 1, 2, 3 are a, b, c. `product` and `addend` say which of the two is negated first. For the
+    product that is the sign of X. A turn that negates Y instead means the same, but this is not known to the proofs: they refuse it."""
     def run(st, ins):
         bits = X.op_bits(ins, 0)
         v = [st.vreg(ins.op0_register), st.vreg(ins.op1_register), X._vec_source(st, ins, 2, bits)]
         x, y, t = (lanes(v[int(k) - 1], w) for k in order)
-        return _put(st, ins, [Z3.ieee("fma", w, list(p)) for p in zip(x, y, t)])
+        minus = lambda some, yes: [e ^ bv(1 << w - 1, w) for e in some] if yes else some  # noqa: E731
+        return _put(st, ins, [Z3.ieee("fma", w, list(p)) for p in zip(minus(x, product), y, minus(t, addend))])
+    return run
+
+
+def _horizontal(name, w):
+    """vhaddps, vhsubps: neighbours, in each 128-bit lane first those of the first source and then those of the second."""
+    def run(st, ins):
+        a, b = X._sources(st, ins)
+        halves = [lanes(v, w) for pair in zip(lanes(a, 128), lanes(b, 128)) for v in pair]
+        return _put(st, ins, [Z3.ieee(name, w, [e[i], e[i + 1]]) for e in halves for i in range(0, len(e), 2)])
     return run
 
 
@@ -205,13 +216,120 @@ def _signed_product(st, ins):
 def _duplicate(w, odd):
     """vmovsldup, vmovshdup, vmovddup"""
     def run(st, ins):
+        if w == 64 and X.op_bits(ins, 0) == 128:  # this one reads eight bytes of memory, not sixteen
+            return _put(st, ins, [_scalar_source(st, ins, 1, 64)] * 2)
         parts = lanes(X._vec_source(st, ins, 1, X.op_bits(ins, 0)), w)
         return _put(st, ins, [parts[i | 1 if odd else i & ~1] for i in range(len(parts))])
     return run
 
 
+def _by_count(w, op, plain):
+    """vpsllw and its family, one count for all lanes. An immediate is left to `plain`. A register or memory holds 128 bits: the lower 64
+    are the count, one number without a sign, and the upper 64 mean nothing. From w on no bit is left, only zeros or copies of the sign,
+    which is what `op` gives for any count that does not fit; so all counts that need more than w bits become the largest one."""
+    def run(st, ins):
+        last = ins.op_count - 1
+        if ins.op_kind(last) == OK.IMMEDIATE8:
+            return plain(st, ins)
+        a, n = X._vec_source(st, ins, last - 1, X.op_bits(ins, 0)), extract(63, 0, X._vec_source(st, ins, last, 128, X._legacy_align(ins, last)))
+        if w < 64:
+            high, n = st.tidy(extract(63, w, n)), extract(w - 1, 0, n)
+            if not z.is_bv_value(high) or high.as_long():
+                n = z.If(high == bv(0, 64 - w), n, bv(-1, w))
+        return _put(st, ins, [op(x, n) for x in lanes(a, w)])
+    return run
+
+
+def _field_product(st, ins):
+    """vgf2p8mulb: bytes as polynomials over GF(2), multiplied modulo x^8 + x^4 + x^3 + x + 1."""
+    def one(x, y):
+        x, y = (y, x) if z.is_bv_value(x) else (x, y)
+        out = bv(0, 8)
+        for i in range(8):  # x is what the byte was, times x^i
+            if not z.is_bv_value(y):
+                out = out ^ z.If(X.bit(y, i), x, bv(0, 8))
+            elif y.as_long() >> i & 1:
+                out = out ^ x
+            x = x << bv(1, 8) ^ z.If(X.msb(x), bv(0x1B, 8), bv(0, 8))
+        return out
+    a, b = X._sources(st, ins)
+    return _put(st, ins, [one(st.tidy(x), st.tidy(y)) for x, y in zip(lanes(a, 8), lanes(b, 8))])
+
+
+def _insert_single(st, ins):
+    """vinsertps: bits 7 and 6 of the immediate choose an element of the second source, which memory does not have, 5 and 4 the place that
+    it goes to, and 3 to 0 the places that are zero in the end."""
+    at = ins.op_count - 2
+    k, out = ins.immediate(at + 1), lanes(st.vreg(ins.op_register(at - 1)), 32)
+    out[k >> 4 & 3] = X.load(st, ins) if ins.op_kind(at) == OK.MEMORY else lanes(st.vreg(ins.op_register(at)), 32)[k >> 6 & 3]
+    return _put(st, ins, [bv(0, 32) if k >> i & 1 else x for i, x in enumerate(out)])
+
+
+def _permute_inside(w):
+    """vpermilps, vpermilpd: elements stay in their 128-bit lane. The order is an immediate, or in the second source: bits 1 and 0 of
+    each element for four of them, bit 1, not bit 0, for two."""
+    def run(st, ins):
+        bits, n = X.op_bits(ins, 0), 128 // w
+        if ins.op2_kind == OK.IMMEDIATE8:
+            parts, k = lanes(X._vec_source(st, ins, 1, bits), w), ins.immediate(2)
+            return _put(st, ins, [parts[i // n * n + (k >> 2 * (i % 4) & 3 if w == 32 else k >> i & 1)] for i in range(len(parts))])
+        a, order = X._sources(st, ins)
+        parts = lanes(a, w)
+        return _put(st, ins, [X.mux(parts[i // n * n:i // n * n + n], extract(1, 0 if w == 32 else 1, c)) for i, c in enumerate(lanes(order, w))])
+    return run
+
+
+def _with_sign(w):
+    """vpsignb: the first source, negated where the second is negative, zero where that is zero. The least number stays what it is."""
+    return X._binary(X._each(w, lambda x, y: z.If(X.msb(y), -x, z.If(y == bv(0, w), bv(0, w), x))))
+
+
+def _masked_move(w):
+    """vpmaskmovd and its family: only the elements whose place in the mask has its highest bit set. A load gives zero for the others, a
+    store leaves them alone. The processor does not touch those at all, they may even lie in a page without access. Here the whole
+    operand counts as read, and for a store as written with what it held. That asks for more: a proof only passes if all these bytes
+    may be read, and written."""
+    def run(st, ins):
+        mask = lanes(st.vreg(ins.op1_register), w)
+        if ins.op0_kind != OK.MEMORY:
+            return _put(st, ins, [z.If(X.msb(m), x, bv(0, w)) for x, m in zip(lanes(X.load(st, ins), w), mask)])
+        old = st.env.load(st, X.effective_address(st, ins), X.mem_bytes(ins), 1, ins.ip)  # not in the trace: for iced this is a store and nothing else
+        X.store(st, ins, from_bytes([z.If(X.msb(m), y, x) for x, y, m in zip(lanes(old, w), lanes(st.vreg(ins.op2_register), w), mask)]))
+        return X._fall(ins)
+    return run
+
+
+def _move_half(high):
+    """vmovlps, vmovhps: eight bytes of memory and one half of a register. The other half comes from the first source."""
+    def run(st, ins):
+        require(X.vex(ins), "only VEX forms of moves to one half")
+        if ins.op0_kind == OK.MEMORY:
+            X.store(st, ins, lanes(st.vreg(ins.op1_register), 64)[high])
+            return X._fall(ins)
+        parts = lanes(st.vreg(ins.op1_register), 64)
+        parts[high] = X.load(st, ins)
+        return _put(st, ins, parts)
+    return run
+
+
+def _high_to_low(st, ins):
+    """vmovhlps"""
+    require(X.vex(ins), "only VEX forms of moves to one half")
+    return _put(st, ins, [extract(127, 64, st.vreg(ins.op2_register)), extract(127, 64, st.vreg(ins.op1_register))])
+
+
 def _install():
-    more = {M.VPERMD: _permute(32), M.VPERMPS: _permute(32), M.VPERM2I128: _halves, M.VPERM2F128: _halves, M.VPDPWSSD: _dot,
+    shifts = {"SLL": lambda x, k: x << k, "SRL": z.LShR, "SRA": lambda x, k: x >> k}
+    replaced = {getattr(M, f"{v}P{op}{n}"): (w, run) for op, run in shifts.items() for n, w in (("W", 16), ("D", 32), ("Q", 64)) for v in ("", "V") if op + n != "SRAQ"}
+    replaced = {k: _by_count(w, op, X._EXEC[k]) for k, (w, op) in replaced.items()}
+    replaced[M.VMOVSD] = binary_check._move_low(64)
+    X._EXEC.update(replaced)  # instead of those that only know immediates, and of a vmovsd in `pare_opt_x86` that only knows loads
+    more = {M.VGF2P8MULB: _field_product, M.VINSERTPS: _insert_single, M.VEXTRACTPS: X._EXEC[M.VPEXTRD], M.VPERMILPS: _permute_inside(32), M.VPERMILPD: _permute_inside(64),
+            M.VPSIGNB: _with_sign(8), M.VPSIGNW: _with_sign(16), M.VPSIGND: _with_sign(32),
+            M.VPMASKMOVD: _masked_move(32), M.VPMASKMOVQ: _masked_move(64), M.VMASKMOVPS: _masked_move(32), M.VMASKMOVPD: _masked_move(64),
+            M.VMOVDDUP: _duplicate(64, False), M.VMOVHLPS: _high_to_low,
+            M.VMOVLPS: _move_half(0), M.VMOVLPD: _move_half(0), M.VMOVHPS: _move_half(1), M.VMOVHPD: _move_half(1),
+            M.VPERMD: _permute(32), M.VPERMPS: _permute(32), M.VPERM2I128: _halves, M.VPERM2F128: _halves, M.VPDPWSSD: _dot,
             M.VPMULHW: _high(True), M.VPMULHUW: _high(False), M.VPMULHRSW: _rounded, M.VPAVGB: _mean(8), M.VPAVGW: _mean(16), M.VPMULDQ: _signed_product,
             M.VMOVSLDUP: _duplicate(32, False), M.VMOVSHDUP: _duplicate(32, True),
             M.VCVTDQ2PS: _convert("sitofp", 32, 32), M.VCVTDQ2PD: _convert("sitofp", 32, 64), M.VCVTPS2PD: _convert("fpext", 32, 64), M.VCVTPD2PS: _convert("fptrunc", 64, 32),
@@ -235,15 +353,18 @@ def _install():
         more[getattr(M, "VMINP" + p)], more[getattr(M, "VMAXP" + p)] = _extreme(True, w), _extreme(False, w)
         more[getattr(M, "VBLENDVP" + p)] = _blend(w)
         more[getattr(M, "VBLENDP" + p)] = binary_check._select(w)
-        for order, k in (("132", "132"), ("213", "213"), ("231", "231")):
-            more[getattr(M, f"VFMADD{order}P{p}")] = _fused((k[0], k[1], k[2]), w)
+        for name in ("add", "sub"):
+            more[getattr(M, f"VH{name.upper()}P{p}")] = _horizontal("f" + name, w)
+        for order in ("132", "213", "231"):
+            for name, signs in (("MADD", (False, False)), ("MSUB", (False, True)), ("NMADD", (True, False)), ("NMSUB", (True, True))):
+                more[getattr(M, f"VF{name}{order}P{p}")] = _fused(order, w, *signs)
     for k, run in more.items():
         X._EXEC.setdefault(k, run)
-    return {k for k, run in more.items() if X._EXEC[k] is run}
+    return {k for k, run in more.items() if X._EXEC[k] is run} | set(replaced)
 
 
 ADDED = _install()
-FLOAT = {k for k in ADDED if re.search(r"^V(ADD|SUB|MUL|DIV|SQRT|MIN|MAX|CMP)[PS][SD]$|^VCVT|^VFMADD", X.MNEMONIC.get(k, ""))}  # functions without a meaning
+FLOAT = {k for k in ADDED if re.search(r"^VH?(ADD|SUB|MUL|DIV|SQRT|MIN|MAX|CMP)[PS][SD]$|^VCVT|^VFN?M(ADD|SUB)", X.MNEMONIC.get(k, ""))}  # functions without a meaning
 
 
 # -- blocks as machine code -----------------------------------------------------------------------------------------------

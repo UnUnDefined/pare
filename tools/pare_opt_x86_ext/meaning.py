@@ -107,13 +107,13 @@ def checker():
             return got, stored
     mc.Model, mc.Machine = Model, Machine
     draw = mc._random_state
-    mc._random_state = lambda rng: with_numbers(draw(rng), rng)
+    mc._random_state = lambda rng: with_counts(with_numbers(draw(rng), rng), rng)
     return mc
 
 
 def results(ins):
     """(register, width, how many) of the numbers that an instruction calculates; none for moves, comparisons, minimum and maximum"""
-    m = re.match(r"V(?:(?:ADD|SUB|MUL|DIV|SQRT|FMADD\d+)([PS])([SD])|CVT\w+2([PS])([SD]))$", X.MNEMONIC.get(ins.mnemonic, ""))
+    m = re.match(r"V(?:(?:H?ADD|H?SUB|MUL|DIV|SQRT|FN?M(?:ADD|SUB)\d+)([PS])([SD])|CVT\w+2([PS])([SD]))$", X.MNEMONIC.get(ins.mnemonic, ""))
     if not m:
         return None, 0, 0
     many, size = (x for x in m.groups() if x)
@@ -144,17 +144,32 @@ def with_numbers(state, rng):
     return state
 
 
+COUNTS = (0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 255, 0xFFFFFFFF, 1 << 32, 1 << 63)
+
+
+def with_counts(state, rng):
+    """Now and then registers full of numbers that a shift may meet: around the width of an element, and far above it."""
+    for i in range(16):
+        if rng.random() < 0.15:
+            w = rng.choice((16, 32, 64))
+            state[f"ymm{i}"] = sum((rng.choice(COUNTS) & (1 << w) - 1) << at for at in range(0, 256, w))
+    return state
+
+
 # Registers for x86-model: rax, rcx, rdx, r8 and all of ymm. In the blocks some of these read memory; what they do with the value is
 # the same, and the reading itself is compared with the processor only.
 def formal(mnemonics):
-    """{mnemonic: a line of assembly}, one for each mnemonic that x86-model is asked about, by the kind of its operands"""
+    """{mnemonic: a line of assembly}, one for each mnemonic that x86-model is asked about, by the kind of its operands, and one more for
+    those that take an immediate or a register"""
     out = {}
     three, two = "ymm1, ymm2, ymm3", "ymm1, ymm2"
     for m in sorted(mnemonics):
         if m in ("vpsllw", "vpsrlw", "vpsraw", "vpslld", "vpsrld", "vpsrad", "vpsllq", "vpsrlq"):
-            line = f"{m} ymm1, ymm2, 3"
+            line, out[f"{m} by a register"] = f"{m} ymm1, ymm2, 3", f"{m} ymm1, ymm2, xmm3"
         elif m in ("vpslldq", "vpsrldq", "vpshufd", "vpshuflw", "vpshufhw", "vpermq", "vpermilps", "vpermilpd", "vpermpd"):
             line = f"{m} ymm1, ymm2, 57"
+            if m in ("vpermilps", "vpermilpd"):
+                out[f"{m} by a register"] = f"{m} {three}"
         elif m in ("vpalignr", "vperm2i128", "vperm2f128", "vpblendw", "vpblendd", "vblendps", "vblendpd", "vshufps", "vshufpd", "vgf2p8affineqb", "vgf2p8affineinvqb"):
             line = f"{m} ymm1, ymm2, ymm3, 49"
         elif m in ("vsqrtps", "vsqrtpd", "vcvtdq2ps"):
@@ -177,6 +192,12 @@ def formal(mnemonics):
             line = f"{m} {two}" if "mov" not in m or "dup" in m else None
         elif m in ("vpmovmskb", "vmovmskps", "vmovmskpd"):
             line = f"{m} eax, ymm1"
+        elif m == "vinsertps":
+            line = f"{m} xmm1, xmm2, xmm3, 0x98"
+        elif m == "vextractps":
+            line = f"{m} ecx, xmm1, 2"
+        elif m == "vmovhlps":
+            line = f"{m} xmm1, xmm2, xmm3"
         elif m == "vptest":
             line = "vptest ymm1, ymm2; setne al"
         elif m in ("vmovd", "vmovq"):
@@ -185,7 +206,7 @@ def formal(mnemonics):
             line = f"{m} xmm1, xmm2, {'rcx' if m == 'vpinsrq' else 'ecx'}, 1"
         elif m in ("vpextrb", "vpextrw", "vpextrd", "vpextrq"):
             line = f"{m} {'rcx' if m == 'vpextrq' else 'ecx'}, xmm1, 1"
-        elif m in ("vmovss", "vmovsd", "vbroadcasti128", "vbroadcastf128", "vzeroupper"):
+        elif m in MEMORY_OR_CONTROL:
             line = None
         elif m[0] == "v":
             line = f"{m} {three}"
@@ -210,7 +231,8 @@ def formal(mnemonics):
 
 
 # What x86-model is not asked about: control flow, and moves between memory and registers. The processor is.
-MEMORY_OR_CONTROL = {"ret", "nop", "push", "pop", "vzeroupper", "vmovdqa", "vmovdqu", "vmovaps", "vmovups", "vmovapd", "vmovupd", "vmovss", "vmovsd", "vbroadcasti128", "vbroadcastf128"}
+MEMORY_OR_CONTROL = {"ret", "nop", "push", "pop", "vzeroupper", "vmovdqa", "vmovdqu", "vmovaps", "vmovups", "vmovapd", "vmovupd", "vmovss", "vmovsd", "vbroadcasti128", "vbroadcastf128",
+                     "vmovlps", "vmovlpd", "vmovhps", "vmovhpd", "vpmaskmovd", "vpmaskmovq", "vmaskmovps", "vmaskmovpd"}
 
 
 def result(asm):
@@ -223,19 +245,23 @@ def result(asm):
 
 def against_model(mnemonics, part=(0, 1), count=2, seed=0, timeout=280):
     """({line: None or the complaint}, {line: was a wrong claim refused})"""
+    lines = formal(mnemonics)
+    require(all(x or m in MEMORY_OR_CONTROL for m, x in lines.items()), f"no line for {[m for m, x in lines.items() if not x and m not in MEMORY_OR_CONTROL]}")
+    return model_says([x for x in lines.values() if x][part[0]::part[1]], part[0], count, seed, timeout)
+
+
+def model_says(lines, label, count=2, seed=0, timeout=280, aim=lambda state, line, k: state):
+    """The same for any lines of assembly over the registers above. `aim` may change what state k of a line holds."""
     from pare_x86_audit import isa_x86model_check as formal_check
     from pare_x86_core import model_check
     from pare_x86_model_engine.antt_runner import run_antt_project
-    lines = formal(mnemonics)
-    require(all(x or m in MEMORY_OR_CONTROL for m, x in lines.items()), f"no line for {[m for m, x in lines.items() if not x and m not in MEMORY_OR_CONTROL]}")
-    lines = [x for x in lines.values() if x][part[0]::part[1]]
     cases = [formal_check.Case(x, formal_check.SINGLE, [y.strip() for y in x.split(";")], [], []) for x in lines]
     cpu, good, bad = model_check.Machine(), {}, {}
     try:
         for i, c in enumerate(cases):
             rng, claims = random.Random(f"{seed}:{c.spec}"), []
-            for _ in range(count):
-                state = {**with_numbers(model_check._random_state(rng), rng), "rsp": cpu.data + 2048}
+            for k in range(count):
+                state = {**aim(with_counts(with_numbers(model_check._random_state(rng), rng), rng), c.spec, k), "rsp": cpu.data + 2048}
                 claims.append((state, formal_check.trace(cpu, c, state)))
             good[f"Case{i}"] = formal_check.module(c, claims)
             state, after = claims[0]
@@ -243,8 +269,8 @@ def against_model(mnemonics, part=(0, 1), count=2, seed=0, timeout=280):
             bad[f"Case{i}"] = formal_check.module(c, [(state, after[:-1] + [{**after[-1], r: after[-1][r] ^ 1}])])
     finally:
         cpu.close()
-    ok = run_antt_project(f"PareExtForms{part[0]}", good, verify_core=True, jobs=1, timeout=timeout)
-    control = run_antt_project(f"PareExtControl{part[0]}", bad, verify_core=False, jobs=1, timeout=timeout)
+    ok = run_antt_project(f"PareExtForms{label}", good, verify_core=True, jobs=1, timeout=timeout)
+    control = run_antt_project(f"PareExtControl{label}", bad, verify_core=False, jobs=1, timeout=timeout)
     return ({c.spec: ok.errors.get(f"Case{i}") if ok.errors else (None if ok.passed else "not checked: " + ok.antt_output[-600:]) for i, c in enumerate(cases)},
             {c.spec: "agrees0" in control.errors.get(f"Case{i}", "") for i, c in enumerate(cases)})
 
