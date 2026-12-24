@@ -1,0 +1,4373 @@
+{
+ "blind": "Means only for sessions on discovery or optimization: do not read `workloads` or `own_tests`.",
+ "commit": "be2e14e3c3c7a754826be31268ffe0477bc9bc7b",
+ "changed": false,
+ "plugin": "185a4e32a9ae8384de7ee8bfcf6679ef5a8794562e69bfd98009d6f9b9233f69",
+ "proofs": {
+  "regions": 1036,
+  "proved_now": 1036,
+  "wall": 1021.1,
+  "cpu": 1045.7,
+  "cpu_all": 1045.7,
+  "over_budget": 6,
+  "scanned": 0,
+  "scan_wall": 0.0,
+  "workers": 1,
+  "budget": 20,
+  "min_share": 0.1,
+  "checker": "85f391f28deb769aa250dba604d215923e1a85b2212fbbf6e73df2a0e0cf9d97"
+ },
+ "seconds": {
+  "build": 193.6,
+  "callgrind": 52.6,
+  "attribute": 19.0,
+  "prove": 1022.5
+ },
+ "splits": {
+  "val4": {
+   "mean": {
+    "whole": 48.21305204861226,
+    "pieces": 12.626078961687726,
+    "fast": 21.59796192948673,
+    "around": 3.6348961361049756,
+    "declined": 6.0272116335196895,
+    "none": 7.9007992905886155,
+    "known": 16.940294421095953,
+    "cases": 1.1892084702566699,
+    "composed": 1.229527977482614,
+    "float law": 2.6096204765673043,
+    "mixers": 0.02127290661371581,
+    "varlen": 0.332164592820333,
+    "one case": 8.817505388955615,
+    "explained": 31.139594233792202,
+    "old kinds": 19.076768424615903,
+    "firm": 22.32208884483659,
+    "shape": 5.780515482668648,
+    "other": 2.91172625681098,
+    "float": 1.613269201330385,
+    "pieces+": 8.463157665984733,
+    "fast+": 12.643724705860173,
+    "scalar": 57.38838005494577,
+    "scalar whole": 24.483234204262494,
+    "scalar known": 11.42304292863216,
+    "scalar explained": 15.918896934478257,
+    "simd": 6.097298413573385
+   },
+   "paradigms": {
+    "text": {
+     "workloads": 4,
+     "whole": 16.95991024728987,
+     "pieces": 25.82938827266084,
+     "fast": 25.298959158572025,
+     "around": 1.9151586540704169,
+     "declined": 12.000809268204442,
+     "none": 17.995774399202407,
+     "known": 8.704654916372585,
+     "cases": 3.114621810750483,
+     "composed": 0.06101290978428101,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.7984555023507159,
+     "one case": 0.05325384168781355,
+     "explained": 12.731998980945878,
+     "old kinds": 11.88028963690735,
+     "firm": 12.678745139258066,
+     "shape": 1.5629319019632315,
+     "other": 0.6615855969050763,
+     "float": 0.0,
+     "pieces+": 17.515816252964807,
+     "fast+": 15.005810923599052,
+     "scalar": 62.547214502297166,
+     "scalar whole": 12.599380905108646,
+     "scalar known": 6.714932582797651,
+     "scalar explained": 9.329053421462698,
+     "simd": 4.979781693538647
+    },
+    "codec": {
+     "workloads": 8,
+     "whole": 32.32064146916656,
+     "pieces": 7.968861111649048,
+     "fast": 33.37075515658807,
+     "around": 4.6369627546256185,
+     "declined": 14.228717353471962,
+     "none": 7.474062154498742,
+     "known": 9.078662874493542,
+     "cases": 0.6101577366799072,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.08509162645486323,
+     "varlen": 0.12147681005379353,
+     "one case": 11.094010283370006,
+     "explained": 20.989399331052113,
+     "old kinds": 9.68882061117345,
+     "firm": 9.895389047682105,
+     "shape": 0.0,
+     "other": 1.0322849945026502,
+     "float": 0.0,
+     "pieces+": 6.434804338724228,
+     "fast+": 28.074139604938637,
+     "scalar": 65.96358652384819,
+     "scalar whole": 11.712189547779076,
+     "scalar known": 8.551140915071825,
+     "scalar explained": 9.282775461805526,
+     "simd": 9.030429594848696
+    },
+    "hash": {
+     "workloads": 3,
+     "whole": 95.1731717620422,
+     "pieces": 0.0001093010467308395,
+     "fast": 0.0,
+     "around": 0.34176668147063594,
+     "declined": 0.26547291781295923,
+     "none": 4.219479337627478,
+     "known": 33.27679767984824,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 35.357520010815946,
+     "explained": 68.63431769066418,
+     "old kinds": 33.27679767984824,
+     "firm": 33.27679767984824,
+     "shape": 0.0,
+     "other": 26.47361402570969,
+     "float": 0.0,
+     "pieces+": 4.827225956017136e-07,
+     "fast+": 0.0,
+     "scalar": 46.94758063617732,
+     "scalar whole": 46.44450684875853,
+     "scalar known": 33.27679767984824,
+     "scalar explained": 46.397360211418544,
+     "simd": 5.357476096944313
+    },
+    "compression": {
+     "workloads": 6,
+     "whole": 55.86846221016714,
+     "pieces": 13.480286395032232,
+     "fast": 18.213812524035617,
+     "around": 3.433700552970393,
+     "declined": 3.606331320037364,
+     "none": 5.397406997757253,
+     "known": 25.188964278411618,
+     "cases": 0.08251937291648205,
+     "composed": 3.046998031586507,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 1.0772717467362407,
+     "one case": 2.107487699134927,
+     "explained": 31.503241128785774,
+     "old kinds": 28.318481682914605,
+     "firm": 29.39575342965085,
+     "shape": 3.9538812081068015,
+     "other": 0.4749626328634648,
+     "float": 0.0,
+     "pieces+": 11.918690395877062,
+     "fast+": 16.726068164862518,
+     "scalar": 69.87925317004489,
+     "scalar whole": 32.87309808010126,
+     "scalar known": 11.59838976874393,
+     "scalar explained": 14.017120207954795,
+     "simd": 0.9395643579485007
+    },
+    "media": {
+     "workloads": 6,
+     "whole": 47.04553778458366,
+     "pieces": 10.104894192736712,
+     "fast": 32.522987734009476,
+     "around": 1.4269285445055653,
+     "declined": 0.6591401658169138,
+     "none": 8.240511578347682,
+     "known": 2.5897801785309045,
+     "cases": 0.4912188699614084,
+     "composed": 1.5053997025031027,
+     "float law": 13.917975875025622,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.010223568517313706,
+     "explained": 18.51459819453835,
+     "old kinds": 3.080999048492313,
+     "firm": 18.50437462602104,
+     "shape": 19.835164983922013,
+     "other": 0.0,
+     "float": 8.604102407095388,
+     "pieces+": 2.931773035525552,
+     "fast+": 0.19400401477667295,
+     "scalar": 37.94123941022527,
+     "scalar whole": 18.26733127843351,
+     "scalar known": 2.2926557161646026,
+     "scalar explained": 2.3551904612862544,
+     "simd": 10.878309600996467
+    },
+    "structure": {
+     "workloads": 5,
+     "whole": 62.681875511693825,
+     "pieces": 19.090934672083534,
+     "fast": 3.710420461662428,
+     "around": 8.27425301456099,
+     "declined": 0.9297097406944081,
+     "none": 5.312806599304818,
+     "known": 33.62772780648639,
+     "cases": 3.4544984909009804,
+     "composed": 2.3572914471537727,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 14.883249434901417,
+     "explained": 54.32276717944256,
+     "old kinds": 39.43951774454114,
+     "firm": 39.43951774454114,
+     "shape": 7.19809813707418,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 12.03531271065498,
+     "fast+": 3.692479395157011,
+     "scalar": 54.152982833627526,
+     "scalar whole": 38.63847156724968,
+     "scalar known": 17.418370023093598,
+     "scalar explained": 32.08006797466146,
+     "simd": 3.1942627313802827
+    }
+   },
+   "workloads": {
+    "markdown_html": {
+     "ms": 16.04,
+     "instructions": 181471648,
+     "outside_libc": 123811001,
+     "whole": 19.932002649748384,
+     "pieces": 11.759027778153575,
+     "fast": 47.360749470073344,
+     "around": 0.4193044202913762,
+     "declined": 10.245104956384287,
+     "none": 10.283810725349035,
+     "known": 11.436066169919748,
+     "cases": 1.3238960890074702,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 3.1938220094028638,
+     "one case": 0.0,
+     "explained": 15.953784268330082,
+     "old kinds": 12.759962258927217,
+     "firm": 15.953784268330082,
+     "shape": 0.3299302943201307,
+     "other": 2.6463423876203054,
+     "float": 0.0,
+     "pieces+": 8.408849711181965,
+     "fast+": 19.65546179535371,
+     "scalar": 81.36483041599833,
+     "scalar whole": 14.11876316224921,
+     "scalar known": 5.981549248600292,
+     "scalar explained": 10.499267347010626,
+     "simd": 9.38782733854159,
+     "kinds": {
+      "whole": {
+       "known": 11.436066169919748,
+       "cases": 1.3238960890074702,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 3.1938220094028638,
+       "one case": 0.0,
+       "old kinds": 12.759962258927217,
+       "firm": 15.953784268330082
+      },
+      "fast": {
+       "known": 3.2123801341368687,
+       "cases": 15.35862713847213,
+       "composed": 1.0844545227447115,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 19.65546179535371,
+       "firm": 19.65546179535371
+      },
+      "pieces": {
+       "known": 8.364173551912403,
+       "cases": 0.04467615926956281,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 8.408849711181965,
+       "firm": 8.408849711181965
+      }
+     },
+     "why": {
+      "incomplete_callee": 7.879974252045664,
+      "between loops": 6.016146335817122,
+      "precompiled std": 4.267664389531912,
+      "indirect_call": 1.6039439015600883,
+      "external_call+incomplete_callee": 0.4996510770476688,
+      "incomplete_callee+recursive_call": 0.17359846723151848,
+      "external_call+incomplete_callee+recursive_call": 0.03733836220256389,
+      "external_call": 0.031156359037917802,
+      "incomplete_child_loop": 0.019442537258866036
+     }
+    },
+    "sql_parse": {
+     "ms": 15.423,
+     "instructions": 123417654,
+     "outside_libc": 76343788,
+     "whole": 15.071515707342162,
+     "pieces": 28.227106048235385,
+     "fast": 24.02802438883436,
+     "around": 3.1336695003920947,
+     "declined": 6.513326270894496,
+     "none": 23.026358084301503,
+     "known": 5.301067848506547,
+     "cases": 0.6158484040639953,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.2130153667512542,
+     "explained": 6.129931619321797,
+     "old kinds": 5.916916252570543,
+     "firm": 5.916916252570543,
+     "shape": 5.154473079067023,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 18.450567320552654,
+     "fast+": 23.062764451771766,
+     "scalar": 58.19157545601484,
+     "scalar whole": 14.531550360063349,
+     "scalar known": 5.301067848506547,
+     "scalar explained": 6.129931619321797,
+     "simd": 4.3249858128601115,
+     "kinds": {
+      "whole": {
+       "known": 5.301067848506547,
+       "cases": 0.6158484040639953,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.2130153667512542,
+       "old kinds": 5.916916252570543,
+       "firm": 5.916916252570543
+      },
+      "fast": {
+       "known": 7.196328796260411,
+       "cases": 4.03218137407591,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 11.834254281435445,
+       "one case": 0.0,
+       "old kinds": 11.228510170336321,
+       "firm": 23.062764451771766
+      },
+      "pieces": {
+       "known": 14.199557402103233,
+       "cases": 4.251009918449422,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 18.450567320552654,
+       "firm": 18.450567320552654
+      }
+     },
+     "why": {
+      "precompiled std": 15.062819518465602,
+      "between loops": 7.9635385658359,
+      "incomplete_callee": 3.579413691130967,
+      "incomplete_callee+indirect_call": 0.966857971469794,
+      "atomic_mem+external_call": 0.6732649943961387,
+      "incomplete_callee+indirect_call+recursive_call": 0.3578863548138324,
+      "atomic_mem+external_call+indirect_call+recursive_call": 0.2198371398600237,
+      "incomplete_callee+recursive_call": 0.19871164894254395,
+      "external_call+incomplete_callee+indirect_call+recursive_call": 0.12565265951959315,
+      "external_call+incomplete_callee": 0.11358618988096321,
+      "external_call+incomplete_callee+indirect_call": 0.0996859102668576,
+      "external_call": 0.0940927898416568,
+      "external_call+incomplete_callee+recursive_call": 0.03585098502054941,
+      "recursive_call": 0.028314026021344394,
+      "external_call+indirect_call": 0.018558156951813815,
+      "external_call+recursive_call": 0.0016137527784185926
+     }
+    },
+    "jinja_compile": {
+     "ms": 10.711,
+     "instructions": 103178160,
+     "outside_libc": 73924291,
+     "whole": 23.692612757016498,
+     "pieces": 27.74349097240581,
+     "fast": 17.35922228865205,
+     "around": 3.8041582299382486,
+     "declined": 7.042744583103272,
+     "none": 20.35777116888412,
+     "known": 10.638581572598376,
+     "cases": 10.518742749930466,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 21.157324322528844,
+     "old kinds": 21.157324322528844,
+     "firm": 21.157324322528844,
+     "shape": 0.7673242344657726,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 18.10053342276898,
+     "fast+": 6.792641406598002,
+     "scalar": 55.28049771894329,
+     "scalar whole": 14.5246208719134,
+     "scalar known": 9.248246966616156,
+     "scalar explained": 14.114096812913633,
+     "simd": 2.9364583286973964,
+     "kinds": {
+      "whole": {
+       "known": 10.638581572598376,
+       "cases": 10.518742749930466,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 21.157324322528844,
+       "firm": 21.157324322528844
+      },
+      "fast": {
+       "known": 1.3450829038049212,
+       "cases": 5.447558502793081,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 6.792641406598002,
+       "firm": 6.792641406598002
+      },
+      "pieces": {
+       "known": 14.947993211054266,
+       "cases": 2.9918257856541364,
+       "composed": 0.16071442606057595,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 18.10053342276898,
+       "firm": 18.10053342276898
+      }
+     },
+     "why": {
+      "between loops": 18.69615225663781,
+      "external_call+incomplete_callee+recursive_call": 4.7886857650078785,
+      "precompiled std": 1.6616189122463143,
+      "recursive_call": 0.6263042820390391,
+      "incomplete_callee": 0.4924389467597329,
+      "external_call+recursive_call": 0.2425048621704062,
+      "external_call+incomplete_callee+indirect_call+recursive_call": 0.23055074008082133,
+      "external_call+incomplete_callee": 0.16072524794319637,
+      "atomic_mem+external_call+incomplete_callee+indirect_call": 0.15620981741982484,
+      "incomplete_callee+recursive_call": 0.15000482047233973,
+      "atomic_mem+incomplete_callee+indirect_call": 0.0904492949414963,
+      "external_call": 0.05067346537013118,
+      "atomic_mem+external_call+incomplete_callee+indirect_call+recursive_call": 0.03903453061186613,
+      "atomic_mem": 0.006065665208747149,
+      "too_large": 0.0030788256055103726,
+      "atomic_mem+external_call+incomplete_callee": 0.0028434496585161705,
+      "irreducible_cfg": 0.0026351284180730255,
+      "atomic_mem+external_call": 0.0003544166558188566,
+      "atomic_mem+external_call+incomplete_callee+unsupported_call": 0.00018532473987474565
+     }
+    },
+    "jinja_render": {
+     "ms": 7.861,
+     "instructions": 97853942,
+     "outside_libc": 78548950,
+     "whole": 9.143509875052436,
+     "pieces": 35.587928291848584,
+     "fast": 12.447840486728339,
+     "around": 0.3035024656599484,
+     "declined": 24.202061262435716,
+     "none": 18.315157618274974,
+     "known": 7.442904074465668,
+     "cases": 0.0,
+     "composed": 0.24405163913712405,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 7.686955713602791,
+     "old kinds": 7.686955713602791,
+     "firm": 7.686955713602791,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 25.103314557355635,
+     "fast+": 10.512376040672727,
+     "scalar": 55.3519544182322,
+     "scalar whole": 7.222589226208625,
+     "scalar known": 6.328866267467611,
+     "scalar explained": 6.572917906604735,
+     "simd": 3.2698552940554904,
+     "kinds": {
+      "whole": {
+       "known": 7.442904074465668,
+       "cases": 0.0,
+       "composed": 0.24405163913712405,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 7.686955713602791,
+       "firm": 7.686955713602791
+      },
+      "fast": {
+       "known": 8.096145142614892,
+       "cases": 1.6174983879478975,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.7987325101099378,
+       "old kinds": 9.71364353056279,
+       "firm": 9.71364353056279
+      },
+      "pieces": {
+       "known": 23.82703778981132,
+       "cases": 1.0930279780951877,
+       "composed": 0.0,
+       "float law": 0.18324878944912695,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 24.92006576790651,
+       "firm": 25.103314557355635
+      }
+     },
+     "why": {
+      "between loops": 9.319449846242374,
+      "precompiled std": 8.995707772032599,
+      "too_large": 4.537142762570347,
+      "atomic_mem+incomplete_callee+indirect_call": 3.6307487242031877,
+      "atomic_mem+external_call+incomplete_callee+indirect_call": 3.433346976630496,
+      "incomplete_callee": 2.932370197182776,
+      "atomic_mem+external_call+incomplete_callee": 2.1346230598881335,
+      "external_call+incomplete_callee": 1.878713846588656,
+      "external_call": 1.5356004122270253,
+      "incomplete_callee+indirect_call": 1.0539389769054839,
+      "atomic_mem+incomplete_callee": 0.9037892931732379,
+      "external_call+indirect_call": 0.6470512973120582,
+      "atomic_mem": 0.29979776941639574,
+      "atomic_mem+external_call": 0.28632846142437296,
+      "atomic_mem+external_call+indirect_call+unsupported_call": 0.22493998964976616,
+      "external_call+incomplete_callee+indirect_call": 0.20993915259210977,
+      "indirect_call": 0.20968962665955432,
+      "atomic_mem+external_call+indirect_call": 0.17166238377470355,
+      "atomic_mem+external_call+incomplete_callee+recursive_call": 0.11232231621173804,
+      "atomic_mem+external_call+inline_asm": 5.09236597051902e-05,
+      "incomplete_child_loop": 5.09236597051902e-06
+     }
+    },
+    "cbor_encode": {
+     "ms": 9.454,
+     "instructions": 93206582,
+     "outside_libc": 65632417,
+     "whole": 0.0,
+     "pieces": 3.882843443050406,
+     "fast": 70.13927279258968,
+     "around": 0.0,
+     "declined": 25.97713108752341,
+     "none": 0.0007526768365090074,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 0.0,
+     "old kinds": 0.0,
+     "firm": 0.0,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 3.882834301226481,
+     "fast+": 70.13799293724014,
+     "scalar": 99.99928236682187,
+     "scalar whole": 0.0,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 0.0,
+     "kinds": {
+      "whole": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "fast": {
+       "known": 70.13799293724014,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 70.13799293724014,
+       "firm": 70.13799293724014
+      },
+      "pieces": {
+       "known": 3.882834301226481,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 3.882834301226481,
+       "firm": 3.882834301226481
+      }
+     },
+     "why": {
+      "external_call": 17.565970486809896,
+      "external_call+incomplete_callee": 8.410232705585107,
+      "incomplete_callee": 0.0009278951284088776,
+      "precompiled std": 0.0007176331781290334,
+      "between loops": 3.504365837997403e-05
+     }
+    },
+    "cbor_decode": {
+     "ms": 11.686,
+     "instructions": 135048270,
+     "outside_libc": 117674696,
+     "whole": 1.0325074474804676,
+     "pieces": 14.506703293289153,
+     "fast": 50.009641834978694,
+     "around": 0.0,
+     "declined": 4.693216288402394,
+     "none": 29.75793113584929,
+     "known": 0.0,
+     "cases": 1.0325074474804676,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 1.0325074474804676,
+     "old kinds": 1.0325074474804676,
+     "firm": 1.0325074474804676,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 14.236143002230488,
+     "fast+": 48.59472422176472,
+     "scalar": 72.6602004563496,
+     "scalar whole": 1.0325074474804676,
+     "scalar known": 0.0,
+     "scalar explained": 1.0325074474804676,
+     "simd": 0.4696846635575757,
+     "kinds": {
+      "whole": {
+       "known": 0.0,
+       "cases": 1.0325074474804676,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 1.0325074474804676,
+       "firm": 1.0325074474804676
+      },
+      "fast": {
+       "known": 5.001381095558556,
+       "cases": 43.593343126206165,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 48.59472422176472,
+       "firm": 48.59472422176472
+      },
+      "pieces": {
+       "known": 14.236143002230488,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 14.236143002230488,
+       "firm": 14.236143002230488
+      }
+     },
+     "why": {
+      "precompiled std": 27.339799543650404,
+      "external_call+incomplete_callee": 2.955224120570492,
+      "between loops": 2.418131592198887,
+      "external_call": 1.4155906551056652,
+      "incomplete_callee": 0.3224015127262364
+     }
+    },
+    "z85_encode": {
+     "ms": 9.752,
+     "instructions": 120061900,
+     "outside_libc": 119971742,
+     "whole": 67.19022217748577,
+     "pieces": 3.2911800180412483,
+     "fast": 0.0,
+     "around": 0.0,
+     "declined": 29.50495542525339,
+     "none": 0.013642379219599895,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 0.0,
+     "old kinds": 0.0,
+     "firm": 0.0,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 3.282372944122125,
+     "fast+": 0.0,
+     "scalar": 32.80536761731775,
+     "scalar whole": 0.0,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 4.917958097165914,
+     "kinds": {
+      "whole": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "pieces": {
+       "known": 3.282372944122125,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 3.282372944122125,
+       "firm": 3.282372944122125
+      }
+     },
+     "why": {
+      "external_call+incomplete_callee": 29.50495542525339,
+      "between loops": 0.009232174023112875,
+      "precompiled std": 0.00441020519648702
+     }
+    },
+    "z85_decode": {
+     "ms": 10.635,
+     "instructions": 182973099,
+     "outside_libc": 182883900,
+     "whole": 64.50256146112369,
+     "pieces": 4.302011822801242,
+     "fast": 0.01627699321810176,
+     "around": 8.600341528149826,
+     "declined": 22.575896511393292,
+     "none": 0.002911683313840092,
+     "known": 64.50256146112369,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 64.50256146112369,
+     "old kinds": 64.50256146112369,
+     "firm": 64.50256146112369,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 4.302007995236322,
+     "fast+": 0.0,
+     "scalar": 99.99710690771578,
+     "scalar whole": 64.50256146112369,
+     "scalar known": 64.50256146112369,
+     "scalar explained": 64.50256146112369,
+     "simd": 0.0,
+     "kinds": {
+      "whole": {
+       "known": 64.50256146112369,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 64.50256146112369,
+       "firm": 64.50256146112369
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "pieces": {
+       "known": 4.302007995236322,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 4.302007995236322,
+       "firm": 4.302007995236322
+      }
+     },
+     "why": {
+      "external_call+incomplete_callee": 22.575896511393292,
+      "precompiled std": 0.0028930922842305964,
+      "between loops": 1.8591029609495423e-05
+     }
+    },
+    "qp_encode": {
+     "ms": 9.741,
+     "instructions": 187475521,
+     "outside_libc": 186675424,
+     "whole": 0.0,
+     "pieces": 16.37446180382052,
+     "fast": 65.80041141355596,
+     "around": 0.0,
+     "declined": 3.811525827845448,
+     "none": 14.013600954778065,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 0.0,
+     "old kinds": 0.0,
+     "firm": 0.0,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 16.350536319124686,
+     "fast+": 64.88505471400455,
+     "scalar": 80.71242361286936,
+     "scalar whole": 0.0,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 0.22675989743566888,
+     "kinds": {
+      "whole": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "fast": {
+       "known": 53.891578679365956,
+       "cases": 10.993476034638604,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 64.88505471400455,
+       "firm": 64.88505471400455
+      },
+      "pieces": {
+       "known": 16.350536319124686,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 16.350536319124686,
+       "firm": 16.350536319124686
+      }
+     },
+     "why": {
+      "between loops": 13.989034785853761,
+      "incomplete_callee": 3.7954551532182403,
+      "precompiled std": 0.02456616892430361,
+      "external_call": 0.01607067462720749
+     }
+    },
+    "qp_decode": {
+     "ms": 11.753,
+     "instructions": 204268491,
+     "outside_libc": 194024275,
+     "whole": 0.9779266022254174,
+     "pieces": 4.435388819259858,
+     "fast": 81.0004382183621,
+     "around": 0.0,
+     "declined": 1.0972828013401932,
+     "none": 12.488963558812422,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.9718144804303482,
+     "one case": 0.0,
+     "explained": 0.9718144804303482,
+     "old kinds": 0.0,
+     "firm": 0.9718144804303482,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 4.4044571226976625,
+     "fast+": 40.975344966499684,
+     "scalar": 91.77317889733128,
+     "scalar whole": 0.9779266022254174,
+     "scalar known": 0.0,
+     "scalar explained": 0.9718144804303482,
+     "simd": 0.0015461982785401466,
+     "kinds": {
+      "whole": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.9718144804303482,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.9718144804303482
+      },
+      "fast": {
+       "known": 0.2025962988394107,
+       "cases": 39.172898339653635,
+       "composed": 1.5998503280066374,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 40.975344966499684,
+       "firm": 40.975344966499684
+      },
+      "pieces": {
+       "known": 3.2790711368461496,
+       "cases": 1.1253859858515127,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 4.4044571226976625,
+       "firm": 4.4044571226976625
+      }
+     },
+     "why": {
+      "precompiled std": 8.226821102668726,
+      "between loops": 4.262142456143696,
+      "external_call": 0.8876971708823548,
+      "incomplete_callee": 0.20958563045783832
+     }
+    },
+    "packets_build": {
+     "ms": 7.854,
+     "instructions": 177871762,
+     "outside_libc": 15574636,
+     "whole": 62.197652644979954,
+     "pieces": 3.248640931319358,
+     "fast": 0.0,
+     "around": 6.136862524427537,
+     "declined": 25.952086456466784,
+     "none": 2.464757442806368,
+     "known": 5.595604288922066,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 45.14766829863632,
+     "explained": 50.74327258755839,
+     "old kinds": 5.595604288922066,
+     "firm": 5.595604288922066,
+     "shape": 0.0,
+     "other": 3.772839378075995,
+     "float": 0.0,
+     "pieces+": 3.1700901388642406,
+     "fast+": 0.0,
+     "scalar": 11.451895248145767,
+     "scalar whole": 8.805406431328475,
+     "scalar known": 1.3754286135483358,
+     "scalar explained": 1.3754286135483358,
+     "simd": 34.99738292439066,
+     "kinds": {
+      "whole": {
+       "known": 5.595604288922066,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 45.14766829863632,
+       "old kinds": 5.595604288922066,
+       "firm": 5.595604288922066
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "pieces": {
+       "known": 3.1700901388642406,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 3.1700901388642406,
+       "firm": 3.1700901388642406
+      }
+     },
+     "why": {
+      "external_call+incomplete_callee": 25.952086456466784,
+      "between loops": 1.6171549691434202,
+      "precompiled std": 0.8476024736629478
+     }
+    },
+    "packets_parse": {
+     "ms": 11.622,
+     "instructions": 98060674,
+     "outside_libc": 91893002,
+     "whole": 62.664261420037185,
+     "pieces": 13.709658761610596,
+     "fast": 0.0,
+     "around": 22.358497984427583,
+     "declined": 0.2176444295507943,
+     "none": 1.049937404373839,
+     "known": 2.531137245902577,
+     "cases": 3.8487544459587903,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.6807330116389059,
+     "varlen": 0.0,
+     "one case": 43.604413968323726,
+     "explained": 50.665038671824,
+     "old kinds": 6.379891691861367,
+     "firm": 7.060624703500273,
+     "shape": 0.0,
+     "other": 4.485440577945206,
+     "float": 0.0,
+     "pieces+": 1.8499928862918202,
+     "fast+": 0.0,
+     "scalar": 38.30923708423412,
+     "scalar whole": 18.379114440074556,
+     "scalar known": 2.531137245902577,
+     "scalar explained": 6.379891691861367,
+     "simd": 31.630104977961217,
+     "kinds": {
+      "whole": {
+       "known": 2.531137245902577,
+       "cases": 3.8487544459587903,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.6807330116389059,
+       "varlen": 0.0,
+       "one case": 43.604413968323726,
+       "old kinds": 6.379891691861367,
+       "firm": 7.060624703500273
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "pieces": {
+       "known": 1.8499928862918202,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 1.8499928862918202,
+       "firm": 1.8499928862918202
+      }
+     },
+     "why": {
+      "between loops": 1.049937404373839,
+      "external_call": 0.2176444295507943
+     }
+    },
+    "wyhash_blocks": {
+     "ms": 6.303,
+     "instructions": 78544925,
+     "outside_libc": 78544925,
+     "whole": 98.24777348759325,
+     "pieces": 0.0,
+     "fast": 0.0,
+     "around": 1.0012511947780203,
+     "declined": 0.7509422155537102,
+     "none": 3.310207502267015e-05,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 98.20605468781083,
+     "explained": 98.20605468781083,
+     "old kinds": 0.0,
+     "firm": 0.0,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.0,
+     "fast+": 0.0,
+     "scalar": 40.84274190853196,
+     "scalar whole": 39.403406394493345,
+     "scalar known": 0.0,
+     "scalar explained": 39.36168759471092,
+     "simd": 16.061737916230744,
+     "kinds": {
+      "whole": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 98.20605468781083,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "pieces": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      }
+     },
+     "why": {
+      "external_call": 0.7509422155537102,
+      "between loops": 3.310207502267015e-05
+     }
+    },
+    "wyhash_words": {
+     "ms": 7.549,
+     "instructions": 69052772,
+     "outside_libc": 69052772,
+     "whole": 87.34162764675109,
+     "pieces": 1.4481677868051408e-06,
+     "fast": 0.0,
+     "around": 0.0,
+     "declined": 0.0,
+     "none": 12.658370905081117,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 7.866505344636997,
+     "explained": 7.866505344636997,
+     "old kinds": 0.0,
+     "firm": 0.0,
+     "shape": 0.0,
+     "other": 79.42084207712907,
+     "float": 0.0,
+     "pieces+": 1.4481677868051408e-06,
+     "fast+": 0.0,
+     "scalar": 0.0,
+     "scalar whole": 0.0,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 0.01069037460219555,
+     "kinds": {
+      "whole": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 7.866505344636997,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "pieces": {
+       "known": 1.4481677868051408e-06,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 1.4481677868051408e-06,
+       "firm": 1.4481677868051408e-06
+      }
+     },
+     "why": {
+      "between loops": 12.658370905081117
+     }
+    },
+    "crc64_stream": {
+     "ms": 6.515,
+     "instructions": 73517030,
+     "outside_libc": 73517030,
+     "whole": 99.93011415178225,
+     "pieces": 0.00032645497240571335,
+     "fast": 0.0,
+     "around": 0.02404884963388755,
+     "declined": 0.04547653788516756,
+     "none": 3.400572629226181e-05,
+     "known": 99.83039303954472,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 99.83039303954472,
+     "old kinds": 99.83039303954472,
+     "firm": 99.83039303954472,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.0,
+     "fast+": 0.0,
+     "scalar": 100.0,
+     "scalar whole": 99.93011415178225,
+     "scalar known": 99.83039303954472,
+     "scalar explained": 99.83039303954472,
+     "simd": 0.0,
+     "kinds": {
+      "whole": {
+       "known": 99.83039303954472,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 99.83039303954472,
+       "firm": 99.83039303954472
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "pieces": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      }
+     },
+     "why": {
+      "external_call+indirect_call": 0.02687812606140373,
+      "incomplete_child_loop": 0.018598411823763827,
+      "between loops": 3.400572629226181e-05
+     }
+    },
+    "lzstr_compress": {
+     "ms": 16.666,
+     "instructions": 277513525,
+     "outside_libc": 265454772,
+     "whole": 53.956334979730556,
+     "pieces": 16.343743483353165,
+     "fast": 7.692582373316687,
+     "around": 17.888388534978002,
+     "declined": 0.3250022568816356,
+     "none": 3.793948371739951,
+     "known": 6.986388626684775,
+     "cases": 0.0,
+     "composed": 1.2695578891307329,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 12.644926194809562,
+     "explained": 20.90087271062507,
+     "old kinds": 8.255946515815507,
+     "firm": 8.255946515815507,
+     "shape": 0.0,
+     "other": 2.2672924485983623,
+     "float": 0.0,
+     "pieces+": 7.044122002071223,
+     "fast+": 7.633194102082293,
+     "scalar": 30.544162152036957,
+     "scalar whole": 12.644929208505621,
+     "scalar known": 0.0,
+     "scalar explained": 12.644926194809562,
+     "simd": 4.8102397646857895,
+     "kinds": {
+      "whole": {
+       "known": 6.986388626684775,
+       "cases": 0.0,
+       "composed": 1.2695578891307329,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 12.644926194809562,
+       "old kinds": 8.255946515815507,
+       "firm": 8.255946515815507
+      },
+      "fast": {
+       "known": 6.004921245115156,
+       "cases": 0.0007232870539618704,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 1.6275495699131752,
+       "one case": 0.0,
+       "old kinds": 6.005644532169119,
+       "firm": 7.633194102082293
+      },
+      "pieces": {
+       "known": 4.6394961775258645,
+       "cases": 2.404625824545358,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 7.044122002071223,
+       "firm": 7.044122002071223
+      }
+     },
+     "why": {
+      "between loops": 3.7917600516897094,
+      "incomplete_callee": 0.3250022568816356,
+      "precompiled std": 0.0021883200502419296
+     }
+    },
+    "lzstr_decompress": {
+     "ms": 6.435,
+     "instructions": 112624042,
+     "outside_libc": 43399415,
+     "whole": 38.88682600906026,
+     "pieces": 22.752355072067214,
+     "fast": 12.399201694308552,
+     "around": 0.0,
+     "declined": 14.069320980478654,
+     "none": 11.892296244085317,
+     "known": 38.88140658117166,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 38.88140658117166,
+     "old kinds": 38.88140658117166,
+     "firm": 38.88140658117166,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 22.700024873607166,
+     "fast+": 12.390328302812376,
+     "scalar": 88.10806090358591,
+     "scalar whole": 38.88682600906026,
+     "scalar known": 38.88140658117166,
+     "scalar explained": 38.88140658117166,
+     "simd": 0.0,
+     "kinds": {
+      "whole": {
+       "known": 38.88140658117166,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 38.88140658117166,
+       "firm": 38.88140658117166
+      },
+      "fast": {
+       "known": 2.6920408950212806,
+       "cases": 9.698287407791096,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 12.390328302812376,
+       "firm": 12.390328302812376
+      },
+      "pieces": {
+       "known": 22.700024873607166,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 22.700024873607166,
+       "firm": 22.700024873607166
+      }
+     },
+     "why": {
+      "precompiled std": 11.891939096414088,
+      "external_call+incomplete_callee": 8.244597306207929,
+      "incomplete_callee": 5.824723674270724,
+      "between loops": 0.00035714767123013066
+     }
+    },
+    "lzo_compress": {
+     "ms": 53.741,
+     "instructions": 768258786,
+     "outside_libc": 763280360,
+     "whole": 97.2432623577528,
+     "pieces": 0.0001222355570632002,
+     "fast": 4.03521453113244e-05,
+     "around": 2.7106768474954603,
+     "declined": 0.0001118854938177631,
+     "none": 0.04578632155555529,
+     "known": 74.55705843132135,
+     "cases": 0.4951162374988923,
+     "composed": 15.144973859932673,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 6.463630480417445,
+     "one case": 0.0,
+     "explained": 96.66077900917037,
+     "old kinds": 90.19714852875292,
+     "firm": 96.66077900917037,
+     "shape": 0.0,
+     "other": 0.5824833485824266,
+     "float": 0.0,
+     "pieces+": 0.0,
+     "fast+": 0.0,
+     "scalar": 0.6283730397569773,
+     "scalar whole": 0.5824833485824266,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 0.82450569015034,
+     "kinds": {
+      "whole": {
+       "known": 74.55705843132135,
+       "cases": 0.4951162374988923,
+       "composed": 15.144973859932673,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 6.463630480417445,
+       "one case": 0.0,
+       "old kinds": 90.19714852875292,
+       "firm": 96.66077900917037
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "pieces": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      }
+     },
+     "why": {
+      "between loops": 0.04561521797835857,
+      "precompiled std": 0.0001711035771967197,
+      "external_call": 8.895813852723788e-05,
+      "incomplete_callee": 2.2927355290525227e-05
+     }
+    },
+    "lzo_decompress": {
+     "ms": 6.133,
+     "instructions": 84789009,
+     "outside_libc": 81644079,
+     "whole": 0.24402014504934277,
+     "pieces": 35.04129062439421,
+     "fast": 45.238337491687545,
+     "around": 0.0,
+     "declined": 5.801101632856928,
+     "none": 13.675250106011974,
+     "known": 0.17203574554377665,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 0.17203574554377665,
+     "old kinds": 0.17203574554377665,
+     "firm": 0.17203574554377665,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 35.03022919763722,
+     "fast+": 45.23064556830876,
+     "scalar": 99.99574004625615,
+     "scalar whole": 0.24402014504934277,
+     "scalar known": 0.17203574554377665,
+     "scalar explained": 0.17203574554377665,
+     "simd": 0.0009308697082613915,
+     "kinds": {
+      "whole": {
+       "known": 0.17203574554377665,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.17203574554377665,
+       "firm": 0.17203574554377665
+      },
+      "fast": {
+       "known": 40.75963916501526,
+       "cases": 4.4710064032934955,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 45.23064556830876,
+       "firm": 45.23064556830876
+      },
+      "pieces": {
+       "known": 25.101353645008356,
+       "cases": 9.928875552628869,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 35.03022919763722,
+       "firm": 35.03022919763722
+      }
+     },
+     "why": {
+      "between loops": 13.670990152268114,
+      "incomplete_callee": 5.800807674001687,
+      "precompiled std": 0.004259953743859368,
+      "external_call": 0.00029395885524043943
+     }
+    },
+    "huffman_encode": {
+     "ms": 24.852,
+     "instructions": 240623546,
+     "outside_libc": 240317252,
+     "whole": 56.14004898824326,
+     "pieces": 4.331391905230341,
+     "fast": 35.105856653187764,
+     "around": 0.0031379353488945523,
+     "declined": 1.4424511645131495,
+     "none": 2.9771133534765952,
+     "known": 30.536896285748142,
+     "cases": 0.0,
+     "composed": 1.8674564404556357,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 32.404352726203776,
+     "old kinds": 32.404352726203776,
+     "firm": 32.404352726203776,
+     "shape": 23.72328724864081,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 4.3249512523553655,
+     "fast+": 35.10224101597167,
+     "scalar": 99.9991956465947,
+     "scalar whole": 56.14004898824326,
+     "scalar known": 30.536896285748142,
+     "scalar explained": 32.404352726203776,
+     "simd": 0.0017098231466128782,
+     "kinds": {
+      "whole": {
+       "known": 30.536896285748142,
+       "cases": 0.0,
+       "composed": 1.8674564404556357,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 32.404352726203776,
+       "firm": 32.404352726203776
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 35.10224101597167,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 35.10224101597167,
+       "firm": 35.10224101597167
+      },
+      "pieces": {
+       "known": 4.3249512523553655,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 4.3249512523553655,
+       "firm": 4.3249512523553655
+      }
+     },
+     "why": {
+      "between loops": 2.9763090000712893,
+      "incomplete_callee": 1.4420300545047844,
+      "precompiled std": 0.0008043534053060827,
+      "external_call+incomplete_callee": 0.00036618261596966,
+      "external_call": 5.4927392395449e-05
+     }
+    },
+    "huffman_decode": {
+     "ms": 12.704,
+     "instructions": 86160191,
+     "outside_libc": 86153143,
+     "whole": 88.74028078116663,
+     "pieces": 2.4128150495914005,
+     "fast": 8.846856579567852,
+     "around": 0.0,
+     "declined": 0.0,
+     "none": 4.758967412250996e-05,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 0.0,
+     "old kinds": 0.0,
+     "firm": 0.0,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 2.4128150495914005,
+     "fast+": 0.0,
+     "scalar": 99.99998723203865,
+     "scalar whole": 88.74028078116663,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 0.0,
+     "kinds": {
+      "whole": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "pieces": {
+       "known": 2.4128150495914005,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 2.4128150495914005,
+       "firm": 2.4128150495914005
+      }
+     },
+     "why": {
+      "between loops": 3.482171277256826e-05,
+      "precompiled std": 1.2767961349941696e-05
+     }
+    },
+    "earcut": {
+     "ms": 24.307,
+     "instructions": 293637893,
+     "outside_libc": 293166330,
+     "whole": 88.35195637916537,
+     "pieces": 0.05976231990897454,
+     "fast": 9.494406809949833,
+     "around": 0.754085914299913,
+     "declined": 0.08639191274113914,
+     "none": 1.2533966639347704,
+     "known": 0.6515775532613176,
+     "cases": 2.9473132197684504,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 3.5988907730297677,
+     "old kinds": 3.5988907730297677,
+     "firm": 3.5988907730297677,
+     "shape": 55.22303430956754,
+     "other": 0.0,
+     "float": 29.28106716757003,
+     "pieces+": 0.015230944153784644,
+     "fast+": 0.19448413465489028,
+     "scalar": 35.495274644943024,
+     "scalar whole": 33.912051564720954,
+     "scalar known": 0.183448760981522,
+     "scalar explained": 0.183448760981522,
+     "simd": 1.4869992062185313,
+     "kinds": {
+      "whole": {
+       "known": 0.6515775532613176,
+       "cases": 2.9473132197684504,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 3.5988907730297677,
+       "firm": 3.5988907730297677
+      },
+      "fast": {
+       "known": 0.19388379286257054,
+       "cases": 0.0006003417923197388,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.19448413465489028,
+       "firm": 0.19448413465489028
+      },
+      "pieces": {
+       "known": 0.007518257638931456,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0077126865148531894,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.007518257638931456,
+       "firm": 0.015230944153784644
+      }
+     },
+     "why": {
+      "between loops": 1.2528103073773853,
+      "incomplete_callee": 0.08599009306423422,
+      "precompiled std": 0.0005863565573850176,
+      "incomplete_callee+recursive_call": 0.00030767516856386614,
+      "external_call+incomplete_callee": 5.866976606761083e-05,
+      "recursive_call": 3.547474227343911e-05
+     }
+    },
+    "resize_photo": {
+     "ms": 9.556,
+     "instructions": 166300869,
+     "outside_libc": 166171593,
+     "whole": 97.22216841238321,
+     "pieces": 0.1033004479893263,
+     "fast": 0.016611142435157374,
+     "around": 0.1858283924617609,
+     "declined": 0.33029773025044057,
+     "none": 2.1417938744800984,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 9.032398215018617,
+     "float law": 82.91463391098381,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.06134141110388224,
+     "explained": 92.00837353710631,
+     "old kinds": 0.0,
+     "firm": 91.94703212600243,
+     "shape": 5.097637837533398,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.006166517281927964,
+     "fast+": 2.4071503003524795e-05,
+     "scalar": 0.4090663077412997,
+     "scalar whole": 0.061346225404482944,
+     "scalar known": 0.0,
+     "scalar explained": 0.06134141110388224,
+     "simd": 25.300286433433904,
+     "kinds": {
+      "whole": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 9.032398215018617,
+       "float law": 82.91463391098381,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.06134141110388224,
+       "old kinds": 0.0,
+       "firm": 91.94703212600243
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 2.4071503003524795e-05,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 2.4071503003524795e-05,
+       "firm": 2.4071503003524795e-05
+      },
+      "pieces": {
+       "known": 0.006166517281927964,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.006166517281927964,
+       "firm": 0.006166517281927964
+      }
+     },
+     "why": {
+      "between loops": 2.1339080500961436,
+      "float_op": 0.15295995868559797,
+      "indirect_call": 0.1518093408420295,
+      "atomic_mem+external_call+incomplete_callee+indirect_call": 0.01616461605444199,
+      "atomic_mem+external_call": 0.008794523622337784,
+      "precompiled std": 0.007885824383954724,
+      "atomic_mem+incomplete_callee": 0.0005211480400263118,
+      "incomplete_callee": 3.731082965546344e-05,
+      "external_call+incomplete_callee": 1.0832176351586158e-05
+     }
+    },
+    "audio_resample": {
+     "ms": 8.821,
+     "instructions": 147865794,
+     "outside_libc": 147865484,
+     "whole": 25.85590698096927,
+     "pieces": 2.0965000865245873e-05,
+     "fast": 74.14404364983514,
+     "around": 0.0,
+     "declined": 0.0,
+     "none": 2.84041947206557e-05,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 0.0,
+     "old kinds": 0.0,
+     "firm": 0.0,
+     "shape": 25.85590698096927,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 4.734032453442617e-06,
+     "fast+": 0.0,
+     "scalar": 99.99999256080615,
+     "scalar whole": 25.85590698096927,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 1.3525807009836048e-06,
+     "kinds": {
+      "whole": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "pieces": {
+       "known": 4.734032453442617e-06,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 4.734032453442617e-06,
+       "firm": 4.734032453442617e-06
+      }
+     },
+     "why": {
+      "between loops": 2.0965000865245873e-05,
+      "precompiled std": 7.439193855409826e-06
+     }
+    },
+    "audio_loudness": {
+     "ms": 7.895,
+     "instructions": 62622521,
+     "outside_libc": 62622211,
+     "whole": 0.0,
+     "pieces": 0.00024911289063236686,
+     "fast": 99.99966625260166,
+     "around": 0.0,
+     "declined": 0.0,
+     "none": 8.463450771484258e-05,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 0.0,
+     "old kinds": 0.0,
+     "firm": 0.0,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.00023953162560804504,
+     "fast+": 0.0,
+     "scalar": 0.0,
+     "scalar whole": 0.0,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 7.042438983829555,
+     "kinds": {
+      "whole": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "pieces": {
+       "known": 0.00023953162560804504,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.00023953162560804504,
+       "firm": 0.00023953162560804504
+      }
+     },
+     "why": {
+      "between loops": 6.706885517025261e-05,
+      "precompiled std": 1.756565254458997e-05
+     }
+    },
+    "curve_measure": {
+     "ms": 7.295,
+     "instructions": 50800039,
+     "outside_libc": 48162536,
+     "whole": 40.99052840573013,
+     "pieces": 43.97428532417811,
+     "fast": 4.31657294790291,
+     "around": 1.5583730889918255,
+     "declined": 2.144887054950761,
+     "none": 7.0153531782462615,
+     "known": 0.0,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 0.0,
+     "old kinds": 0.0,
+     "firm": 0.0,
+     "shape": 18.646981130727834,
+     "other": 0.0,
+     "float": 22.343547275002297,
+     "pieces+": 3.968709205844144,
+     "fast+": 0.6189624234072724,
+     "scalar": 50.27056922417873,
+     "scalar whole": 32.7124240301632,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 24.197930524256446,
+     "kinds": {
+      "whole": {
+       "known": 0.0,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0,
+       "firm": 0.0
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.0012457815759535586,
+       "composed": 0.0,
+       "float law": 0.6177166418313188,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0012457815759535586,
+       "firm": 0.6189624234072724
+      },
+      "pieces": {
+       "known": 2.02885288266382,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 1.9398563231803243,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 2.02885288266382,
+       "firm": 3.968709205844144
+      }
+     },
+     "why": {
+      "precompiled std": 4.089167979028347,
+      "between loops": 2.926185199217915,
+      "float_op": 1.37655957319191,
+      "external_call+incomplete_callee": 0.7675800128132788,
+      "incomplete_callee": 0.0007474689455721352
+     }
+    },
+    "svg_paths": {
+     "ms": 7.967,
+     "instructions": 91730384,
+     "outside_libc": 89390075,
+     "whole": 29.85266652925395,
+     "pieces": 16.491746986452355,
+     "fast": 7.1666256013321386,
+     "around": 6.063283871279893,
+     "declined": 1.3932642969591422,
+     "none": 39.032412714722525,
+     "known": 14.88710351792411,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.5932213391699246,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 15.480324857094034,
+     "old kinds": 14.88710351792411,
+     "firm": 15.480324857094034,
+     "shape": 14.187429644734049,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 13.600287280215394,
+     "fast+": 0.35055345909487157,
+     "scalar": 41.47253372368241,
+     "scalar whole": 17.062258869343157,
+     "scalar known": 13.572485536006095,
+     "scalar explained": 13.886352595632122,
+     "simd": 7.242201105659661,
+     "kinds": {
+      "whole": {
+       "known": 14.88710351792411,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.5932213391699246,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 14.88710351792411,
+       "firm": 15.480324857094034
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.35055345909487157,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.35055345909487157,
+       "firm": 0.35055345909487157
+      },
+      "pieces": {
+       "known": 6.709737070922023,
+       "cases": 3.721055161884583,
+       "composed": 0.0,
+       "float law": 3.1694950474087866,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 10.430792232806606,
+       "firm": 13.600287280215394
+      }
+     },
+     "why": {
+      "precompiled std": 31.197834882675732,
+      "between loops": 7.83457783204679,
+      "incomplete_callee": 0.8973770298324506,
+      "external_call+float_op+incomplete_callee": 0.38513671679993555,
+      "external_call+incomplete_callee": 0.11075055032675607
+     }
+    },
+    "suffix_sort": {
+     "ms": 5.831,
+     "instructions": 48143412,
+     "outside_libc": 47258993,
+     "whole": 93.57946751002503,
+     "pieces": 4.358048847972702,
+     "fast": 0.7529910762169647,
+     "around": 0.16325570034892617,
+     "declined": 0.384318387825149,
+     "none": 0.7619184776112348,
+     "known": 54.68041394788078,
+     "cases": 17.272492454504903,
+     "composed": 11.786457235768863,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 1.1077574166677653,
+     "explained": 84.84712105482231,
+     "old kinds": 83.73936363815454,
+     "firm": 83.73936363815454,
+     "shape": 3.205893532263796,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 1.8581881336320476,
+     "fast+": 0.7523203044127496,
+     "scalar": 0.008849109417121944,
+     "scalar whole": 0.007420809834014026,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 0.0561163036207733,
+     "kinds": {
+      "whole": {
+       "known": 54.68041394788078,
+       "cases": 17.272492454504903,
+       "composed": 11.786457235768863,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 1.1077574166677653,
+       "old kinds": 83.73936363815454,
+       "firm": 83.73936363815454
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.7523203044127496,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.7523203044127496,
+       "firm": 0.7523203044127496
+      },
+      "pieces": {
+       "known": 0.9212574631033716,
+       "cases": 0.9369306705286758,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 1.8581881336320476,
+       "firm": 1.8581881336320476
+      }
+     },
+     "why": {
+      "between loops": 0.7618211416396452,
+      "incomplete_child_loop": 0.32640560072873326,
+      "use_before_definition": 0.057641939175470794,
+      "incomplete_callee": 0.0002518039265034699,
+      "precompiled std": 9.733597158957662e-05,
+      "external_call+inline_asm": 1.90439944414389e-05
+     }
+    },
+    "trie_insert": {
+     "ms": 7.833,
+     "instructions": 81800945,
+     "outside_libc": 65282756,
+     "whole": 57.579407339971986,
+     "pieces": 8.438404469321117,
+     "fast": 2.436283480433945,
+     "around": 19.68222358749683,
+     "declined": 1.2801405014212328,
+     "none": 10.583540621354896,
+     "known": 7.469718343386115,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 34.48150687755891,
+     "explained": 41.95122522094502,
+     "old kinds": 7.469718343386115,
+     "firm": 7.469718343386115,
+     "shape": 15.62818211902696,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 6.618409308577597,
+     "fast+": 2.4348772898006943,
+     "scalar": 84.92921316005715,
+     "scalar whole": 51.235094915416866,
+     "scalar known": 1.1254059188310004,
+     "scalar explained": 35.606912796389906,
+     "simd": 1.5275166998157983,
+     "kinds": {
+      "whole": {
+       "known": 7.469718343386115,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 34.48150687755891,
+       "old kinds": 7.469718343386115,
+       "firm": 7.469718343386115
+      },
+      "fast": {
+       "known": 2.4348772898006943,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 2.4348772898006943,
+       "firm": 2.4348772898006943
+      },
+      "pieces": {
+       "known": 5.718064353778201,
+       "cases": 0.900344954799396,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 6.618409308577597,
+       "firm": 6.618409308577597
+      }
+     },
+     "why": {
+      "between loops": 8.674673599870692,
+      "precompiled std": 1.9088670214842032,
+      "incomplete_callee": 1.267034437087797,
+      "external_call": 0.013106064333435924
+     }
+    },
+    "trie_find": {
+     "ms": 12.344,
+     "instructions": 131723799,
+     "outside_libc": 112065679,
+     "whole": 62.915329322191496,
+     "pieces": 7.06380407510849,
+     "fast": 0.393341658153876,
+     "around": 21.525785784959194,
+     "declined": 0.8046236885781953,
+     "none": 7.2971154710087465,
+     "known": 6.931931407830938,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 38.82698288028041,
+     "explained": 45.75891428811135,
+     "old kinds": 6.931931407830938,
+     "firm": 6.931931407830938,
+     "shape": 17.156415034080148,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 5.3365660685462855,
+     "fast+": 0.388330311191886,
+     "scalar": 85.10391660590393,
+     "scalar whole": 56.303112213329825,
+     "scalar known": 0.31971429896926784,
+     "scalar explained": 39.14669717924968,
+     "simd": 0.737002628610317,
+     "kinds": {
+      "whole": {
+       "known": 6.931931407830938,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 38.82698288028041,
+       "old kinds": 6.931931407830938,
+       "firm": 6.931931407830938
+      },
+      "fast": {
+       "known": 0.388330311191886,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.388330311191886,
+       "firm": 0.388330311191886
+      },
+      "pieces": {
+       "known": 5.018497233216246,
+       "cases": 0.31806883533003893,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 5.3365660685462855,
+       "firm": 5.3365660685462855
+      }
+     },
+     "why": {
+      "between loops": 5.86042493884323,
+      "precompiled std": 1.436690532165517,
+      "external_call+incomplete_callee": 0.8046236885781953
+     }
+    },
+    "typo_build": {
+     "ms": 16.187,
+     "instructions": 52657044,
+     "outside_libc": 22184290,
+     "whole": 13.688443488612888,
+     "pieces": 75.59313369956848,
+     "fast": 0.6180319496364319,
+     "around": 0.0,
+     "declined": 2.1791997850731306,
+     "none": 7.921191077109071,
+     "known": 13.40984543566641,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 13.40984543566641,
+     "old kinds": 13.40984543566641,
+     "firm": 13.40984543566641,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 46.362123827266956,
+     "fast+": 0.5354149265088042,
+     "scalar": 0.7231784294200987,
+     "scalar whole": 0.0,
+     "scalar known": 0.0,
+     "scalar explained": 0.0,
+     "simd": 13.650678024854525,
+     "kinds": {
+      "whole": {
+       "known": 13.40984543566641,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 13.40984543566641,
+       "firm": 13.40984543566641
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.5354149265088042,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.5354149265088042,
+       "firm": 0.5354149265088042
+      },
+      "pieces": {
+       "known": 35.52237642043085,
+       "cases": 10.839747406836098,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 46.362123827266956,
+       "firm": 46.362123827266956
+      }
+     },
+     "why": {
+      "between loops": 7.470642513237972,
+      "incomplete_callee": 1.978372983764637,
+      "precompiled std": 0.45054856387109976,
+      "external_call+incomplete_callee": 0.20082680130849354
+     }
+    },
+    "typo_find": {
+     "ms": 8.465,
+     "instructions": 99164472,
+     "outside_libc": 99121210,
+     "whole": 85.64672989766771,
+     "pieces": 0.0012822684468843752,
+     "fast": 14.351454143870923,
+     "around": 0.0,
+     "declined": 0.0002663405743331826,
+     "none": 0.0002673494401450507,
+     "known": 85.64672989766771,
+     "cases": 0.0,
+     "composed": 0.0,
+     "float law": 0.0,
+     "mixers": 0.0,
+     "varlen": 0.0,
+     "one case": 0.0,
+     "explained": 85.64672989766771,
+     "old kinds": 85.64672989766771,
+     "firm": 85.64672989766771,
+     "shape": 0.0,
+     "other": 0.0,
+     "float": 0.0,
+     "pieces+": 0.0012762152520131664,
+     "fast+": 14.351454143870923,
+     "scalar": 99.99975686333934,
+     "scalar whole": 85.64672989766771,
+     "scalar known": 85.64672989766771,
+     "scalar explained": 85.64672989766771,
+     "simd": 0.0,
+     "kinds": {
+      "whole": {
+       "known": 85.64672989766771,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 85.64672989766771,
+       "firm": 85.64672989766771
+      },
+      "fast": {
+       "known": 0.0,
+       "cases": 0.00044390095722197096,
+       "composed": 14.351010242913702,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 14.351454143870923,
+       "firm": 14.351454143870923
+      },
+      "pieces": {
+       "known": 0.0012762152520131664,
+       "cases": 0.0,
+       "composed": 0.0,
+       "float law": 0.0,
+       "mixers": 0.0,
+       "varlen": 0.0,
+       "one case": 0.0,
+       "old kinds": 0.0012762152520131664,
+       "firm": 0.0012762152520131664
+      }
+     },
+     "why": {
+      "incomplete_callee": 0.0002663405743331826,
+      "precompiled std": 0.0002431366606602159,
+      "between loops": 2.421277948483478e-05
+     }
+    }
+   }
+  }
+ },
+ "wallclock": {
+  "commit": "be2e14e3c3c7a754826be31268ffe0477bc9bc7b",
+  "flags": "-C opt-level=3 -C target-cpu=x86-64-v3 -C debuginfo=2 --cap-lints allow",
+  "other": null,
+  "load": [
+   7.1044921875,
+   6.7548828125,
+   6.65283203125
+  ],
+  "runs": 11,
+  "rounds": 11,
+  "arms": {
+   "plain": {
+    "markdown_html": {
+     "ms": 14.848974,
+     "spread": 64.58983630788228,
+     "each_ms": [
+      14.848974,
+      15.440108,
+      14.855572,
+      14.745343,
+      14.566143,
+      14.487178,
+      14.846702,
+      14.586098,
+      19.473848,
+      24.078106,
+      18.369979
+     ]
+    },
+    "sql_parse": {
+     "ms": 10.804704,
+     "spread": 252.6328162252293,
+     "each_ms": [
+      10.663372,
+      10.821886,
+      10.805124,
+      10.613828,
+      10.754213,
+      10.804704,
+      10.716595,
+      10.736695,
+      11.312297,
+      37.910056,
+      13.08491
+     ]
+    },
+    "jinja_compile": {
+     "ms": 7.011597,
+     "spread": 119.73449130062666,
+     "each_ms": [
+      7.018525,
+      6.645828,
+      7.011597,
+      7.044088,
+      6.744267,
+      6.931908,
+      6.841763,
+      6.737352,
+      7.194082,
+      15.041128,
+      7.8488
+     ]
+    },
+    "jinja_render": {
+     "ms": 7.30372,
+     "spread": 354.96290931196705,
+     "each_ms": [
+      7.318084,
+      7.118225,
+      7.303591,
+      7.340382,
+      7.149632,
+      7.275565,
+      7.17898,
+      7.30372,
+      7.711301,
+      33.043722,
+      9.211882
+     ]
+    },
+    "cbor_encode": {
+     "ms": 7.002649,
+     "spread": 148.93062611020486,
+     "each_ms": [
+      6.900253,
+      6.847248,
+      7.197601,
+      7.073475,
+      7.002649,
+      6.885286,
+      6.872854,
+      6.830386,
+      7.173861,
+      17.259475,
+      8.177664
+     ]
+    },
+    "cbor_decode": {
+     "ms": 10.373851,
+     "spread": 69.75556136289214,
+     "each_ms": [
+      10.654412,
+      10.39733,
+      10.281233,
+      10.775334,
+      10.18147,
+      10.126144,
+      10.222229,
+      10.373851,
+      10.472304,
+      17.362482,
+      10.35211
+     ]
+    },
+    "z85_encode": {
+     "ms": 8.153336,
+     "spread": 64.31490128703147,
+     "each_ms": [
+      8.518398,
+      8.153336,
+      8.456852,
+      8.054134,
+      7.987989,
+      7.911129,
+      8.123947,
+      8.111325,
+      8.490289,
+      13.154939,
+      8.154581
+     ]
+    },
+    "z85_decode": {
+     "ms": 7.87957,
+     "spread": 76.5835445335215,
+     "each_ms": [
+      8.053007,
+      7.832042,
+      8.066169,
+      7.843205,
+      7.749132,
+      7.965562,
+      7.87957,
+      7.60019,
+      8.119555,
+      13.634644,
+      7.7248
+     ]
+    },
+    "qp_encode": {
+     "ms": 8.560648,
+     "spread": 55.364874247837314,
+     "each_ms": [
+      8.864337,
+      8.560648,
+      8.759024,
+      8.340092,
+      8.326941,
+      8.263819,
+      8.636385,
+      8.626434,
+      8.540653,
+      13.003411,
+      8.354923
+     ]
+    },
+    "qp_decode": {
+     "ms": 9.917921,
+     "spread": 28.923087812455858,
+     "each_ms": [
+      10.126349,
+      9.745766,
+      9.902546,
+      9.917921,
+      9.990036,
+      9.814551,
+      9.842817,
+      9.973506,
+      9.991703,
+      12.562674,
+      9.694105
+     ]
+    },
+    "packets_build": {
+     "ms": 6.865053,
+     "spread": 34.9019301089154,
+     "each_ms": [
+      6.912823,
+      6.865053,
+      7.441301,
+      6.810314,
+      6.698995,
+      6.745452,
+      7.056383,
+      6.818486,
+      6.994984,
+      9.024527,
+      6.628491
+     ]
+    },
+    "packets_parse": {
+     "ms": 10.438308,
+     "spread": 40.87632784930278,
+     "each_ms": [
+      11.007491,
+      10.447469,
+      11.515881,
+      10.297563,
+      10.788933,
+      9.862773,
+      10.018263,
+      10.155656,
+      10.123837,
+      14.12957,
+      10.438308
+     ]
+    },
+    "wyhash_blocks": {
+     "ms": 5.576768,
+     "spread": 91.86202474264664,
+     "each_ms": [
+      5.68048,
+      5.576768,
+      5.940978,
+      5.143693,
+      5.222805,
+      5.943254,
+      5.245266,
+      5.433876,
+      5.234331,
+      10.266625,
+      5.639466
+     ]
+    },
+    "wyhash_words": {
+     "ms": 7.357761,
+     "spread": 33.00014773516019,
+     "each_ms": [
+      7.398586,
+      7.455026,
+      7.617224,
+      7.172008,
+      7.357761,
+      7.279027,
+      7.306956,
+      7.201467,
+      7.24966,
+      9.60008,
+      7.465713
+     ]
+    },
+    "crc64_stream": {
+     "ms": 6.385555,
+     "spread": 15.9347464707453,
+     "each_ms": [
+      6.716238,
+      6.441404,
+      6.315688,
+      6.176367,
+      6.249161,
+      6.426919,
+      6.228933,
+      6.385555,
+      6.459699,
+      7.193889,
+      6.245238
+     ]
+    },
+    "lzstr_compress": {
+     "ms": 16.548602,
+     "spread": 69.71273464670912,
+     "each_ms": [
+      16.471252,
+      16.548602,
+      16.633601,
+      16.369539,
+      16.756931,
+      16.619824,
+      17.379967,
+      16.421117,
+      16.482546,
+      27.906022,
+      16.469156
+     ]
+    },
+    "lzstr_decompress": {
+     "ms": 5.974605,
+     "spread": 15.5336628948692,
+     "each_ms": [
+      6.052123,
+      5.862546,
+      6.063656,
+      5.746784,
+      5.917623,
+      5.994451,
+      5.974605,
+      5.812443,
+      5.885082,
+      6.674859,
+      5.993048
+     ]
+    },
+    "lzo_compress": {
+     "ms": 42.925697,
+     "spread": 33.029332057205735,
+     "each_ms": [
+      43.641432,
+      42.161672,
+      43.55091,
+      41.789955,
+      42.355723,
+      44.603403,
+      41.535211,
+      42.329938,
+      42.925697,
+      55.713282,
+      45.026544
+     ]
+    },
+    "lzo_decompress": {
+     "ms": 6.097219,
+     "spread": 12.076341689547316,
+     "each_ms": [
+      6.177984,
+      6.225349,
+      6.271056,
+      5.942142,
+      6.023062,
+      6.097219,
+      5.934817,
+      5.926179,
+      6.130081,
+      6.6625,
+      6.072413
+     ]
+    },
+    "huffman_encode": {
+     "ms": 24.622665,
+     "spread": 26.693731161919313,
+     "each_ms": [
+      24.355102,
+      24.038646,
+      25.930893,
+      24.622665,
+      24.084054,
+      24.125332,
+      24.566979,
+      25.333806,
+      25.476563,
+      30.611354,
+      24.945418
+     ]
+    },
+    "huffman_decode": {
+     "ms": 11.7514,
+     "spread": 48.29285021359157,
+     "each_ms": [
+      11.779303,
+      11.450154,
+      11.7514,
+      11.38081,
+      11.846967,
+      11.546136,
+      11.631637,
+      11.930197,
+      11.651664,
+      17.055896,
+      11.93429
+     ]
+    },
+    "earcut": {
+     "ms": 23.491124,
+     "spread": 62.66603079529102,
+     "each_ms": [
+      23.60177,
+      22.968962,
+      23.901281,
+      23.106548,
+      23.413559,
+      22.784816,
+      23.491124,
+      24.268043,
+      23.796687,
+      37.505771,
+      23.333341
+     ]
+    },
+    "resize_photo": {
+     "ms": 6.531789,
+     "spread": 175.53048636445544,
+     "each_ms": [
+      6.520935,
+      7.109623,
+      6.773657,
+      6.32171,
+      6.469926,
+      6.531789,
+      6.480923,
+      6.749515,
+      6.646301,
+      17.786991,
+      6.497101
+     ]
+    },
+    "audio_resample": {
+     "ms": 6.764495,
+     "spread": 51.80762200282504,
+     "each_ms": [
+      6.826333,
+      6.846743,
+      6.903273,
+      6.402953,
+      6.4851,
+      6.65266,
+      6.747329,
+      6.985915,
+      6.705367,
+      9.907477,
+      6.764495
+     ]
+    },
+    "audio_loudness": {
+     "ms": 6.343713,
+     "spread": 20.661164841473756,
+     "each_ms": [
+      6.275247,
+      6.715721,
+      6.440891,
+      6.327084,
+      6.360358,
+      6.021987,
+      6.117637,
+      6.467898,
+      6.222174,
+      7.332672,
+      6.343713
+     ]
+    },
+    "curve_measure": {
+     "ms": 6.633491,
+     "spread": 42.346767335630666,
+     "each_ms": [
+      6.755483,
+      6.520771,
+      6.929908,
+      6.577924,
+      6.405071,
+      6.398062,
+      6.633491,
+      6.883906,
+      6.455822,
+      9.207131,
+      6.647676
+     ]
+    },
+    "svg_paths": {
+     "ms": 7.336558,
+     "spread": 17.94141067241614,
+     "each_ms": [
+      7.582647,
+      7.405559,
+      7.218664,
+      7.162513,
+      7.177752,
+      7.080001,
+      7.336558,
+      7.470673,
+      7.181607,
+      8.396283,
+      7.528451
+     ]
+    },
+    "suffix_sort": {
+     "ms": 5.817028,
+     "spread": 17.855303429861433,
+     "each_ms": [
+      5.817028,
+      5.785621,
+      5.689064,
+      5.818727,
+      5.832561,
+      5.529214,
+      5.803807,
+      6.567862,
+      5.546749,
+      6.322007,
+      5.856153
+     ]
+    },
+    "trie_insert": {
+     "ms": 6.653436,
+     "spread": 43.76947489988631,
+     "each_ms": [
+      6.767518,
+      6.951244,
+      6.561458,
+      6.394834,
+      6.954609,
+      6.379984,
+      6.53862,
+      6.88946,
+      6.653436,
+      9.292158,
+      6.571821
+     ]
+    },
+    "trie_find": {
+     "ms": 11.194255,
+     "spread": 35.426368257646445,
+     "each_ms": [
+      12.296033,
+      11.196333,
+      11.081761,
+      11.888847,
+      11.194255,
+      10.366401,
+      10.670758,
+      11.20714,
+      10.596412,
+      14.332119,
+      11.044218
+     ]
+    },
+    "typo_build": {
+     "ms": 8.175524,
+     "spread": 15.724447754052218,
+     "each_ms": [
+      8.522381,
+      8.212479,
+      8.175524,
+      8.220995,
+      7.480463,
+      7.236825,
+      7.337492,
+      8.27357,
+      7.739702,
+      8.344078,
+      7.442812
+     ]
+    },
+    "typo_find": {
+     "ms": 8.154382,
+     "spread": 27.8324096173076,
+     "each_ms": [
+      8.154382,
+      8.334028,
+      7.957667,
+      7.816695,
+      8.188194,
+      8.087647,
+      8.181552,
+      8.840794,
+      8.147758,
+      10.086256,
+      7.979458
+     ]
+    }
+   }
+  }
+ },
+ "layer2_x86": {
+  "commit": "be2e14e3c3c7a754826be31268ffe0477bc9bc7b",
+  "changed": false,
+  "plugin": "185a4e32a9ae8384de7ee8bfcf6679ef5a8794562e69bfd98009d6f9b9233f69",
+  "rounds": 9,
+  "load": [
+   9.232421875,
+   8.94580078125,
+   8.107421875
+  ],
+  "proved": {
+   "scan": 57
+  },
+  "same_results": true,
+  "arms": {
+   "safe": {
+    "instructions": 1.0,
+    "changed_workloads": 0,
+    "time": 1.0010268537061293
+   },
+   "all": {
+    "instructions": 0.9981855732742293,
+    "changed_workloads": 7,
+    "time": 0.9659477526959943
+   }
+  },
+  "workloads": {
+   "markdown_html": {
+    "plain": 177886409,
+    "safe": 177886409,
+    "all": 178123873,
+    "time": {
+     "safe": {
+      "median_ratio": 1.0575118161601762,
+      "interval": [
+       0.8789237711572265,
+       1.1550362334907387
+      ]
+     },
+     "all": {
+      "median_ratio": 0.9648633456499688,
+      "interval": [
+       0.8080813751228242,
+       1.3085390010399176
+      ]
+     }
+    }
+   },
+   "sql_parse": {
+    "plain": 123306588,
+    "safe": 123306588,
+    "all": 123314428,
+    "time": {
+     "safe": {
+      "median_ratio": 1.2467454543199818,
+      "interval": [
+       1.043890492921985,
+       2.219981562532623
+      ]
+     },
+     "all": {
+      "median_ratio": 0.7002654646012211,
+      "interval": [
+       0.5266123912383983,
+       1.1413495164726781
+      ]
+     }
+    }
+   },
+   "jinja_compile": {
+    "plain": 103163679,
+    "safe": 103163679,
+    "all": 106456075,
+    "time": {
+     "safe": {
+      "median_ratio": 0.8544724756160644,
+      "interval": [
+       0.682403201797841,
+       1.2812512932810793
+      ]
+     },
+     "all": {
+      "median_ratio": 0.9203239363754184,
+      "interval": [
+       0.5104974525647961,
+       1.2427108033594219
+      ]
+     }
+    }
+   },
+   "jinja_render": {
+    "plain": 97925207,
+    "safe": 97925207,
+    "all": 98064140,
+    "time": {
+     "safe": {
+      "median_ratio": 1.0473952740834551,
+      "interval": [
+       0.845173886176389,
+       1.4646594837766347
+      ]
+     },
+     "all": {
+      "median_ratio": 1.0105958446675696,
+      "interval": [
+       0.7622836378745467,
+       1.4379898148367378
+      ]
+     }
+    }
+   },
+   "cbor_encode": {
+    "plain": 93206582,
+    "safe": 93206582,
+    "all": 93206582,
+    "time": {
+     "safe": {
+      "median_ratio": 0.9825763081879052,
+      "interval": [
+       0.8379281911710259,
+       1.6143074674473237
+      ]
+     },
+     "all": {
+      "median_ratio": 1.1052173220671004,
+      "interval": [
+       0.5978011522376653,
+       1.7250878619783643
+      ]
+     }
+    }
+   },
+   "cbor_decode": {
+    "plain": 135049305,
+    "safe": 135049305,
+    "all": 135049305,
+    "time": {
+     "safe": {
+      "median_ratio": 0.8896433281593944,
+      "interval": [
+       0.49433485625982476,
+       1.0547433806304831
+      ]
+     },
+     "all": {
+      "median_ratio": 1.0020695143984826,
+      "interval": [
+       0.653621367852461,
+       1.423221266814722
+      ]
+     }
+    }
+   },
+   "z85_encode": {
+    "plain": 120061900,
+    "safe": 120061900,
+    "all": 120061900,
+    "time": {
+     "safe": {
+      "median_ratio": 1.0487816485292134,
+      "interval": [
+       0.6668130673291403,
+       1.5545268963353887
+      ]
+     },
+     "all": {
+      "median_ratio": 1.0843798530722477,
+      "interval": [
+       0.7600774454768069,
+       1.6284664321131037
+      ]
+     }
+    }
+   },
+   "z85_decode": {
+    "plain": 182973099,
+    "safe": 182973099,
+    "all": 182973099,
+    "time": {
+     "safe": {
+      "median_ratio": 1.079632423346904,
+      "interval": [
+       0.9210480696010652,
+       1.372192466282396
+      ]
+     },
+     "all": {
+      "median_ratio": 0.8295653430084287,
+      "interval": [
+       0.6844851394433921,
+       1.0536958894462338
+      ]
+     }
+    }
+   },
+   "qp_encode": {
+    "plain": 187473814,
+    "safe": 187473814,
+    "all": 187473814,
+    "time": {
+     "safe": {
+      "median_ratio": 1.003313496578956,
+      "interval": [
+       0.7531849456663767,
+       1.1083171960920095
+      ]
+     },
+     "all": {
+      "median_ratio": 1.00058380793447,
+      "interval": [
+       0.7863743687818181,
+       1.1429691491708447
+      ]
+     }
+    }
+   },
+   "qp_decode": {
+    "plain": 204262642,
+    "safe": 204262642,
+    "all": 204732239,
+    "time": {
+     "safe": {
+      "median_ratio": 0.9163317731981346,
+      "interval": [
+       0.7493971425034284,
+       1.0836505542448551
+      ]
+     },
+     "all": {
+      "median_ratio": 0.8541431472904595,
+      "interval": [
+       0.6563212946267901,
+       1.312778429321739
+      ]
+     }
+    }
+   },
+   "packets_build": {
+    "plain": 177302083,
+    "safe": 177302083,
+    "all": 177302083,
+    "time": {
+     "safe": {
+      "median_ratio": 0.9056675640721187,
+      "interval": [
+       0.5021666550077267,
+       1.042329817839416
+      ]
+     },
+     "all": {
+      "median_ratio": 0.8961466971866394,
+      "interval": [
+       0.5140338793894442,
+       1.1415607546337232
+      ]
+     }
+    }
+   },
+   "packets_parse": {
+    "plain": 96653868,
+    "safe": 96653868,
+    "all": 96653868,
+    "time": {
+     "safe": {
+      "median_ratio": 0.9848675114669511,
+      "interval": [
+       0.7496731738712478,
+       1.0422786010288623
+      ]
+     },
+     "all": {
+      "median_ratio": 1.0275279187073825,
+      "interval": [
+       0.8515265427070884,
+       1.222847841201278
+      ]
+     }
+    }
+   },
+   "wyhash_blocks": {
+    "plain": 72286237,
+    "safe": 72286237,
+    "all": 72286237,
+    "time": {
+     "safe": {
+      "median_ratio": 0.9925778454003243,
+      "interval": [
+       0.8725171226312075,
+       1.4345583352511655
+      ]
+     },
+     "all": {
+      "median_ratio": 0.988113235605355,
+      "interval": [
+       0.8537088926950857,
+       1.4173881052634645
+      ]
+     }
+    }
+   },
+   "wyhash_words": {
+    "plain": 67023146,
+    "safe": 67023146,
+    "all": 67023146,
+    "time": {
+     "safe": {
+      "median_ratio": 1.0108059320781304,
+      "interval": [
+       0.7780476405576144,
+       1.0738201947344987
+      ]
+     },
+     "all": {
+      "median_ratio": 1.0152201533595127,
+      "interval": [
+       0.9794174386342748,
+       1.1711483711208261
+      ]
+     }
+    }
+   },
+   "crc64_stream": {
+    "plain": 73517030,
+    "safe": 73517030,
+    "all": 73517030,
+    "time": {
+     "safe": {
+      "median_ratio": 0.9948537508499359,
+      "interval": [
+       0.9424296183394084,
+       1.0464872531388227
+      ]
+     },
+     "all": {
+      "median_ratio": 1.023830656129251,
+      "interval": [
+       0.9589829949612794,
+       1.0736060560608054
+      ]
+     }
+    }
+   },
+   "lzstr_compress": {
+    "plain": 276989192,
+    "safe": 276989192,
+    "all": 276989192,
+    "time": {
+     "safe": {
+      "median_ratio": 0.9456681151651616,
+      "interval": [
+       0.890460671184471,
+       1.022790760891478
+      ]
+     },
+     "all": {
+      "median_ratio": 1.0418662463675061,
+      "interval": [
+       0.767701800581604,
+       1.2434849733823787
+      ]
+     }
+    }
+   },
+   "lzstr_decompress": {
+    "plain": 112663171,
+    "safe": 112663171,
+    "all": 112663171,
+    "time": {
+     "safe": {
+      "median_ratio": 1.020126055533212,
+      "interval": [
+       0.9394582279685578,
+       1.0272658494182025
+      ]
+     },
+     "all": {
+      "median_ratio": 0.8276959668892625,
+      "interval": [
+       0.6457552262466069,
+       1.041174254856937
+      ]
+     }
+    }
+   },
+   "lzo_compress": {
+    "plain": 768258722,
+    "safe": 768258722,
+    "all": 768258722,
+    "time": {
+     "safe": {
+      "median_ratio": 0.9947998323882865,
+      "interval": [
+       0.8507388782126748,
+       1.0786842751994712
+      ]
+     },
+     "all": {
+      "median_ratio": 0.9760231639615586,
+      "interval": [
+       0.7869971369519215,
+       1.0265234442759619
+      ]
+     }
+    }
+   },
+   "lzo_decompress": {
+    "plain": 84789041,
+    "safe": 84789041,
+    "all": 85593980,
+    "time": {
+     "safe": {
+      "median_ratio": 0.8945344504341144,
+      "interval": [
+       0.7751281514405461,
+       1.034927335500465
+      ]
+     },
+     "all": {
+      "median_ratio": 1.0418593596061685,
+      "interval": [
+       0.8661557930914333,
+       1.1593330169141318
+      ]
+     }
+    }
+   },
+   "huffman_encode": {
+    "plain": 240623703,
+    "safe": 240623703,
+    "all": 240623703,
+    "time": {
+     "safe": {
+      "median_ratio": 0.9803577844222707,
+      "interval": [
+       0.9262768490275632,
+       1.1155677117538099
+      ]
+     },
+     "all": {
+      "median_ratio": 0.9530747321597577,
+      "interval": [
+       0.8870384859801338,
+       1.0959001081887483
+      ]
+     }
+    }
+   },
+   "huffman_decode": {
+    "plain": 86160191,
+    "safe": 86160191,
+    "all": 86160191,
+    "time": {
+     "safe": {
+      "median_ratio": 1.00116683811397,
+      "interval": [
+       0.9860508935083625,
+       1.2091645274143392
+      ]
+     },
+     "all": {
+      "median_ratio": 0.973858627364306,
+      "interval": [
+       0.7225669867008037,
+       1.1701901740544849
+      ]
+     }
+    }
+   },
+   "earcut": {
+    "plain": 293638566,
+    "safe": 293638566,
+    "all": 293638566,
+    "time": {
+     "safe": {
+      "median_ratio": 0.8816471332910041,
+      "interval": [
+       0.7967069850672593,
+       1.0710715300805305
+      ]
+     },
+     "all": {
+      "median_ratio": 0.8500221783702387,
+      "interval": [
+       0.8201188597186823,
+       1.0539959914312134
+      ]
+     }
+    }
+   },
+   "resize_photo": {
+    "plain": 168355021,
+    "safe": 168355021,
+    "all": 168355021,
+    "time": {
+     "safe": {
+      "median_ratio": 1.086269133235515,
+      "interval": [
+       0.9932328397444575,
+       1.6040634760589945
+      ]
+     },
+     "all": {
+      "median_ratio": 1.0203624490635956,
+      "interval": [
+       0.78521369009343,
+       1.617532502491436
+      ]
+     }
+    }
+   },
+   "audio_resample": {
+    "plain": 147865794,
+    "safe": 147865794,
+    "all": 147865794,
+    "time": {
+     "safe": {
+      "median_ratio": 0.9599023780899145,
+      "interval": [
+       0.7910824953238798,
+       1.1065612724156584
+      ]
+     },
+     "all": {
+      "median_ratio": 1.0057584765881027,
+      "interval": [
+       0.9296205102430694,
+       1.2882872703203334
+      ]
+     }
+    }
+   },
+   "audio_loudness": {
+    "plain": 59976521,
+    "safe": 59976521,
+    "all": 59976521,
+    "time": {
+     "safe": {
+      "median_ratio": 1.1198196266827778,
+      "interval": [
+       0.9098734972790393,
+       1.1572007315017556
+      ]
+     },
+     "all": {
+      "median_ratio": 1.073159445179643,
+      "interval": [
+       0.9652755438848742,
+       1.1825136007542718
+      ]
+     }
+    }
+   },
+   "curve_measure": {
+    "plain": 51890531,
+    "safe": 51890531,
+    "all": 51890531,
+    "time": {
+     "safe": {
+      "median_ratio": 0.9197422732816609,
+      "interval": [
+       0.6786697188524619,
+       1.1385686903083676
+      ]
+     },
+     "all": {
+      "median_ratio": 0.8624276884258042,
+      "interval": [
+       0.7159570227957468,
+       1.0838103425770471
+      ]
+     }
+    }
+   },
+   "svg_paths": {
+    "plain": 91898483,
+    "safe": 91898483,
+    "all": 93020782,
+    "time": {
+     "safe": {
+      "median_ratio": 1.0304630699490986,
+      "interval": [
+       0.9750486272821303,
+       1.3006089238467389
+      ]
+     },
+     "all": {
+      "median_ratio": 0.9972081046646932,
+      "interval": [
+       0.9549355205963352,
+       1.412619970844723
+      ]
+     }
+    }
+   },
+   "suffix_sort": {
+    "plain": 47301589,
+    "safe": 47301589,
+    "all": 47301589,
+    "time": {
+     "safe": {
+      "median_ratio": 1.0923706114781708,
+      "interval": [
+       0.9981830948828228,
+       1.2931968260412687
+      ]
+     },
+     "all": {
+      "median_ratio": 1.0423282697849634,
+      "interval": [
+       0.9446908418938931,
+       1.3790840879636779
+      ]
+     }
+    }
+   },
+   "trie_insert": {
+    "plain": 81801090,
+    "safe": 81801090,
+    "all": 81801090,
+    "time": {
+     "safe": {
+      "median_ratio": 1.1496091115048903,
+      "interval": [
+       0.8235809253835238,
+       1.693390398217486
+      ]
+     },
+     "all": {
+      "median_ratio": 1.0315332997580968,
+      "interval": [
+       0.7985157854260098,
+       1.6952731330879356
+      ]
+     }
+    }
+   },
+   "trie_find": {
+    "plain": 131723944,
+    "safe": 131723944,
+    "all": 131723944,
+    "time": {
+     "safe": {
+      "median_ratio": 0.9740128926863093,
+      "interval": [
+       0.761033500412868,
+       1.5016736207157053
+      ]
+     },
+     "all": {
+      "median_ratio": 1.1236822152586405,
+      "interval": [
+       0.8938052709227606,
+       1.2147732792190018
+      ]
+     }
+    }
+   },
+   "typo_build": {
+    "plain": 52667586,
+    "safe": 52667586,
+    "all": 52667586,
+    "time": {
+     "safe": {
+      "median_ratio": 1.0385446172963109,
+      "interval": [
+       0.8097045849618676,
+       1.4148589182267124
+      ]
+     },
+     "all": {
+      "median_ratio": 0.8813680075218996,
+      "interval": [
+       0.786578477883944,
+       1.3230695093959464
+      ]
+     }
+    }
+   },
+   "typo_find": {
+    "plain": 99164440,
+    "safe": 99164440,
+    "all": 99164440,
+    "time": {
+     "safe": {
+      "median_ratio": 1.0351142813162701,
+      "interval": [
+       0.6806693023035079,
+       1.2554347205424723
+      ]
+     },
+     "all": {
+      "median_ratio": 0.9345993473213741,
+      "interval": [
+       0.7763030375227157,
+       1.0758270702986368
+      ]
+     }
+    }
+   }
+  }
+ },
+ "layer2_hints": {
+  "commit": "be2e14e3c3c7a754826be31268ffe0477bc9bc7b",
+  "changed": false,
+  "plugin": "185a4e32a9ae8384de7ee8bfcf6679ef5a8794562e69bfd98009d6f9b9233f69",
+  "rounds": 9,
+  "planned": 722,
+  "applied": 720,
+  "same_results": true,
+  "arms": {
+   "placebo": {
+    "instructions": 0.9993902572825503,
+    "time": 0.993398299311522,
+    "changed_workloads": 10
+   },
+   "hints": {
+    "instructions": 1.00589496629676,
+    "time": 1.0099347124270566,
+    "changed_workloads": 20
+   }
+  },
+  "workloads": {
+   "markdown_html": {
+    "instructions": {
+     "native": 180939217,
+     "placebo": 180908386,
+     "hints": 180914027
+    },
+    "time": {
+     "placebo": 0.991768322919766,
+     "hints": 1.0429703796412182
+    }
+   },
+   "sql_parse": {
+    "instructions": {
+     "native": 123516026,
+     "placebo": 122820876,
+     "hints": 122655760
+    },
+    "time": {
+     "placebo": 1.0385294423096896,
+     "hints": 1.0651896037494675
+    }
+   },
+   "jinja_compile": {
+    "instructions": {
+     "native": 103296742,
+     "placebo": 103445535,
+     "hints": 103529362
+    },
+    "time": {
+     "placebo": 0.9975062344139651,
+     "hints": 1.0007004903432404
+    }
+   },
+   "jinja_render": {
+    "instructions": {
+     "native": 98117113,
+     "placebo": 98060851,
+     "hints": 97902256
+    },
+    "time": {
+     "placebo": 0.9681479330041631,
+     "hints": 0.99930048965724
+    }
+   },
+   "cbor_encode": {
+    "instructions": {
+     "native": 93206582,
+     "placebo": 93206582,
+     "hints": 93206582
+    },
+    "time": {
+     "placebo": 1.013787510137875,
+     "hints": 0.9905894006934125
+    }
+   },
+   "cbor_decode": {
+    "instructions": {
+     "native": 135049213,
+     "placebo": 135049213,
+     "hints": 135049213
+    },
+    "time": {
+     "placebo": 0.9442870632672333,
+     "hints": 0.902445627650934
+    }
+   },
+   "z85_encode": {
+    "instructions": {
+     "native": 120061900,
+     "placebo": 120061900,
+     "hints": 120060940
+    },
+    "time": {
+     "placebo": 1.180498170227836,
+     "hints": 1.1437721605856115
+    }
+   },
+   "z85_decode": {
+    "instructions": {
+     "native": 182973099,
+     "placebo": 182973099,
+     "hints": 190833580
+    },
+    "time": {
+     "placebo": 0.9662769349695624,
+     "hints": 1.019160211985324
+    }
+   },
+   "qp_encode": {
+    "instructions": {
+     "native": 187475526,
+     "placebo": 187475526,
+     "hints": 187475526
+    },
+    "time": {
+     "placebo": 1.022390348635109,
+     "hints": 1.0347682119205297
+    }
+   },
+   "qp_decode": {
+    "instructions": {
+     "native": 204268475,
+     "placebo": 204268475,
+     "hints": 204268475
+    },
+    "time": {
+     "placebo": 1.0013016921998599,
+     "hints": 0.9566631589017508
+    }
+   },
+   "packets_build": {
+    "instructions": {
+     "native": 177871780,
+     "placebo": 177871780,
+     "hints": 177871780
+    },
+    "time": {
+     "placebo": 0.9938382031405287,
+     "hints": 0.8517887563884157
+    }
+   },
+   "packets_parse": {
+    "instructions": {
+     "native": 98060674,
+     "placebo": 97443278,
+     "hints": 97443278
+    },
+    "time": {
+     "placebo": 0.971534052268532,
+     "hints": 0.9679605072113059
+    }
+   },
+   "wyhash_blocks": {
+    "instructions": {
+     "native": 78544925,
+     "placebo": 78544925,
+     "hints": 78544925
+    },
+    "time": {
+     "placebo": 1.0158472165786265,
+     "hints": 1.0550749103186325
+    }
+   },
+   "wyhash_words": {
+    "instructions": {
+     "native": 69052772,
+     "placebo": 69052772,
+     "hints": 62971406
+    },
+    "time": {
+     "placebo": 1.0246951531919255,
+     "hints": 0.996710854181202
+    }
+   },
+   "crc64_stream": {
+    "instructions": {
+     "native": 73517030,
+     "placebo": 75596050,
+     "hints": 65135398
+    },
+    "time": {
+     "placebo": 1.0108157282927324,
+     "hints": 0.9518370454978108
+    }
+   },
+   "lzstr_compress": {
+    "instructions": {
+     "native": 277481664,
+     "placebo": 277481664,
+     "hints": 277480944
+    },
+    "time": {
+     "placebo": 0.9623712828409201,
+     "hints": 1.0264832683227263
+    }
+   },
+   "lzstr_decompress": {
+    "instructions": {
+     "native": 112623658,
+     "placebo": 112623658,
+     "hints": 112623658
+    },
+    "time": {
+     "placebo": 1.0404744563520967,
+     "hints": 1.0516352928804291
+    }
+   },
+   "lzo_compress": {
+    "instructions": {
+     "native": 768258011,
+     "placebo": 768682637,
+     "hints": 774421796
+    },
+    "time": {
+     "placebo": 0.9919650828290845,
+     "hints": 0.9887284951552303
+    }
+   },
+   "lzo_decompress": {
+    "instructions": {
+     "native": 84788745,
+     "placebo": 84788745,
+     "hints": 84788745
+    },
+    "time": {
+     "placebo": 1.0380982040901068,
+     "hints": 1.0705491917353602
+    }
+   },
+   "huffman_encode": {
+    "instructions": {
+     "native": 240623412,
+     "placebo": 240623412,
+     "hints": 223179901
+    },
+    "time": {
+     "placebo": 0.9285051067780873,
+     "hints": 0.9794319294809012
+    }
+   },
+   "huffman_decode": {
+    "instructions": {
+     "native": 86160191,
+     "placebo": 86160191,
+     "hints": 86160191
+    },
+    "time": {
+     "placebo": 1.0040160642570282,
+     "hints": 0.9859988168014199
+    }
+   },
+   "earcut": {
+    "instructions": {
+     "native": 293637448,
+     "placebo": 293625239,
+     "hints": 282987517
+    },
+    "time": {
+     "placebo": 0.9771350400625366,
+     "hints": 1.127141568981064
+    }
+   },
+   "resize_photo": {
+    "instructions": {
+     "native": 166300869,
+     "placebo": 166300869,
+     "hints": 166270893
+    },
+    "time": {
+     "placebo": 0.9735202492211839,
+     "hints": 1.1554015020219526
+    }
+   },
+   "audio_resample": {
+    "instructions": {
+     "native": 147865794,
+     "placebo": 147865794,
+     "hints": 147865794
+    },
+    "time": {
+     "placebo": 1.054629824931449,
+     "hints": 1.0580890911014706
+    }
+   },
+   "audio_loudness": {
+    "instructions": {
+     "native": 62622521,
+     "placebo": 62622521,
+     "hints": 62622521
+    },
+    "time": {
+     "placebo": 0.9611687812379854,
+     "hints": 1.1093854004881296
+    }
+   },
+   "curve_measure": {
+    "instructions": {
+     "native": 50800039,
+     "placebo": 50800039,
+     "hints": 50800039
+    },
+    "time": {
+     "placebo": 0.9916699722332408,
+     "hints": 1.0309278350515465
+    }
+   },
+   "svg_paths": {
+    "instructions": {
+     "native": 91725032,
+     "placebo": 91523044,
+     "hints": 91473537
+    },
+    "time": {
+     "placebo": 0.9225943352707814,
+     "hints": 0.9617234083477592
+    }
+   },
+   "suffix_sort": {
+    "instructions": {
+     "native": 48143412,
+     "placebo": 48364839,
+     "hints": 48420016
+    },
+    "time": {
+     "placebo": 0.9221689413500553,
+     "hints": 0.9054690329590728
+    }
+   },
+   "trie_insert": {
+    "instructions": {
+     "native": 81800945,
+     "placebo": 81800945,
+     "hints": 84370481
+    },
+    "time": {
+     "placebo": 1.1686338670094658,
+     "hints": 1.0513036164844407
+    }
+   },
+   "trie_find": {
+    "instructions": {
+     "native": 131723799,
+     "placebo": 131723799,
+     "hints": 136342111
+    },
+    "time": {
+     "placebo": 1.0004001600640255,
+     "hints": 1.088139281828074
+    }
+   },
+   "typo_build": {
+    "instructions": {
+     "native": 52666141,
+     "placebo": 52666141,
+     "hints": 52665445
+    },
+    "time": {
+     "placebo": 0.9413536665725313,
+     "hints": 0.9559315553006404
+    }
+   },
+   "typo_find": {
+    "instructions": {
+     "native": 99164127,
+     "placebo": 99164127,
+     "hints": 102441702
+    },
+    "time": {
+     "placebo": 0.8320852055250457,
+     "hints": 0.8760402978537013
+    }
+   }
+  }
+ },
+ "own_tests": {
+  "markdown": {
+   "commit": "1506572f9b406431402928f3a8b3df0b4ae2d8f5",
+   "exit": 0,
+   "passed": 172,
+   "failed": 0,
+   "ignored": 11,
+   "seconds": 123
+  },
+  "sqlparser": {
+   "commit": "85b1a6f2223bf95d98cf1bc504971abd191dc869",
+   "exit": 0,
+   "passed": 1590,
+   "failed": 0,
+   "ignored": 7,
+   "seconds": 54
+  },
+  "minijinja": {
+   "commit": "92956d06cd6a423a7669e87a2401453d3edeade1",
+   "exit": 0,
+   "passed": 335,
+   "failed": 0,
+   "ignored": 1,
+   "seconds": 49
+  },
+  "minicbor": {
+   "commit": "0432e74b1c85edf45db3c64da9f8b0d0897cdfda",
+   "exit": 0,
+   "passed": 255,
+   "failed": 0,
+   "ignored": 0,
+   "seconds": 56
+  },
+  "z85": {
+   "commit": "171235cd9f76b8091e77747a4b4f114801ef2588",
+   "exit": 0,
+   "passed": 13,
+   "failed": 0,
+   "ignored": 0,
+   "seconds": 10
+  },
+  "quoted_printable": {
+   "commit": "b22a680c5ebe97c2f1e5d41b2017839c73508c7e",
+   "exit": 0,
+   "passed": 14,
+   "failed": 0,
+   "ignored": 0,
+   "seconds": 1
+  },
+  "etherparse": {
+   "commit": "bb30178b3619f8b8b96d75afe39915fbc8a8e599",
+   "exit": 0,
+   "passed": 1288,
+   "failed": 0,
+   "ignored": 0,
+   "seconds": 55
+  },
+  "wyhash": {
+   "commit": "acb4e4f5bbd2ba2216ac8ca1a6309513d251db5f",
+   "exit": 0,
+   "passed": 12,
+   "failed": 0,
+   "ignored": 0,
+   "seconds": 4
+  },
+  "crc64": {
+   "commit": "bf5c8997ba9a96918a10daad973b051b094adee6",
+   "exit": 0,
+   "passed": 5,
+   "failed": 0,
+   "ignored": 0,
+   "seconds": 0
+  },
+  "lz-str": {
+   "commit": "dc1d9cb87ca396b00f03773b89d596bf858bf373",
+   "exit": 0,
+   "passed": 20,
+   "failed": 0,
+   "ignored": 0,
+   "seconds": 29
+  },
+  "lzokay-native": {
+   "commit": "e39c4095f8c4c15687291ab594e231f5273a6346",
+   "exit": 0,
+   "passed": 19,
+   "failed": 0,
+   "ignored": 1,
+   "seconds": 7
+  },
+  "huffman-compress": {
+   "commit": "77c6f2c45a21892afda85e0ec2879216ecc6e75b",
+   "exit": 0,
+   "passed": 7,
+   "failed": 0,
+   "ignored": 0,
+   "seconds": 9
+  },
+  "earcutr": {
+   "commit": "c1897dd01de3c3d3d43631b6d36d283969804321",
+   "exit": 0,
+   "passed": 64,
+   "failed": 0,
+   "ignored": 0,
+   "seconds": 29
+  },
+  "resize": {
+   "commit": "d4a9403b344a66d85512709c2f9c06522d2bbbdf",
+   "exit": 0,
+   "passed": 17,
+   "failed": 0,
+   "ignored": 0,
+   "seconds": 12
+  },
+  "dasp": {
+   "commit": "e4d535324f8b6c83d16c4f006a9ba3f07f3f147d",
+   "exit": 0,
+   "passed": 329,
+   "failed": 0,
+   "ignored": 0,
+   "seconds": 5
+  },
+  "kurbo": {
+   "commit": "da6747a941c96494e5a4a16962024045da4b5982",
+   "exit": 0,
+   "passed": 291,
+   "failed": 0,
+   "ignored": 7,
+   "seconds": 31
+  },
+  "divsufsort": {
+   "commit": "d1678f30e867834af2c2057872994fc16229acf4",
+   "exit": 0,
+   "passed": 11,
+   "failed": 0,
+   "ignored": 0,
+   "seconds": 1
+  },
+  "radix_trie": {
+   "commit": "35e5db9a78cec9da4024488283949828f77a6d7c",
+   "exit": 0,
+   "passed": 63,
+   "failed": 0,
+   "ignored": 0,
+   "seconds": 30
+  },
+  "levenshtein_automata": {
+   "commit": "7060ab853caa636a0866e7a6efd2267d9d6d4a9a",
+   "exit": 0,
+   "passed": 33,
+   "failed": 0,
+   "ignored": 3,
+   "seconds": 2
+  }
+ }
+}
