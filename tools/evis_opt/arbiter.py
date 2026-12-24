@@ -17,17 +17,23 @@ from evis_opt import plan_schema
 from evis_opt.types import ACCEPTED, DUPLICATE, INSIDE, LOST, OUTER, REJECTED, REQUIRES, ArbiterDecision, ArbiterResult, Gate
 
 STEADY_MIN, STEADY_NESTED = 1.5, 2.0       # how much cheaper a turn has to get, and in a loop within a loop
+STEADY_NESTED_OUTLINED = 1.75              # the same if the outer loop hardly notices the kernel, see `needed_speedup`
 FEWEST_TURNS = 16                          # no kernel is entered with fewer turns left
 HEAVY_ENTRY, HEAVY_TURNS = 24, 32          # an entry that costs more than the first needs at least the second
 PEEL = 8                                   # turns as before in front of a kernel whose loop may end early
 SHORT_EXIT, SHORT_EXIT_NESTED = 12, 10     # what a run may pay that ends within these turns
 CODE_MAX, CODE_BIG = 160, 128              # bytes: only outlined above the first, a small malus above the second
+CHEAP_EXIT = 2                             # one test of the length and its branch
 IDLE_MIN, PAUSE_MIN, STATES_MIN = 64, 64, 2  # parsers: bytes skipped, turns without another try, branchy states replaced
+# seq_subset_scan: bytes skipped. Few are enough where the test for them is short: a range, up to three bytes that stop it, the sign.
+IDLE_SHORT_TEST, IDLE_LONG_TEST, SHORT_TESTS = 10, 32, {"range", "eq1", "eq2", "eq3", "sign"}
 SCORE_CAP, VERSION_BAR = 16.0, 2.0         # a kernel that scores less than the second leaves the loop to `hints:version`
 
 BEATS_LLVM = {"vec_pixel", "seq_hex_decode", "seq_hex_encode", "seq_crc_fold", "seq_crc32c", "seq_crc32c_step", "seq_adler4"}  # even where LLVM vectorizes
 # The first is preferred to the second whatever the scores say: it knows more about the loop.
 SPECIAL = {"seq_hex_decode": {"vec_lanes"}, "seq_hex_encode": {"vec_lanes"}, "vec_pixel": {"vec_lanes"}}
+# These look at the number of turns before anything else, so that a short input pays for that test only. In exchange nothing is peeled.
+LENGTH_FIRST = ("seq_varint_decode", "vec_dynout", "vec_dyn_copy", "seq_subset_scan")
 # TIE_BREAK is a part of the file format, and the plugin compares it word for word. A kind that came later gets its place here.
 _ORDER = (*plan_schema.TIE_BREAK[:2], "seq_crc32c_step", *plan_schema.TIE_BREAK[2:])
 _RANK = {k: i for i, k in enumerate(_ORDER)}
@@ -43,12 +49,37 @@ def score(cost):
     return min(cost.steady, SCORE_CAP) / (1 + cost.entry_overhead_uops / 32.0) * (1 - malus)
 
 
+def needed_speedup(cost, loop):
+    """In a loop within a loop everything around the kernel is paid again and again, and the registers of the outer loop are at stake: twice as fast, or
+    it is not worth it. Less will do if there is little to pay: the kernel is a function of its own, data does not end the loop, so nobody
+    enters in vain, and a run that is too short is found out by one test."""
+    if loop.depth < 2:
+        return STEADY_MIN
+    calm = cost.outlined and not loop.data_dependent_exit and cost.short_exit_uops is not None and cost.short_exit_uops <= CHEAP_EXIT
+    return STEADY_NESTED_OUTLINED if calm else STEADY_NESTED
+
+
+def length_first(c):
+    """What is wrong with a kernel of LENGTH_FIRST"""
+    cost, loop = c.cost, c.loop
+    if cost.short_exit_uops is None or cost.short_exit_uops > CHEAP_EXIT:
+        yield f"a short input pays {'an unknown number of' if cost.short_exit_uops is None else format(cost.short_exit_uops, 'g')} uops, {CHEAP_EXIT} allowed"
+    if c.plan_kind == "seq_subset_scan":
+        need = IDLE_SHORT_TEST if c.params.get("class") in SHORT_TESTS else IDLE_LONG_TEST
+        if not cost.outlined:
+            yield "the scan is not a function of its own"
+        if loop.idle_bytes is None or loop.idle_bytes < need:
+            yield f"{loop.idle_bytes if loop.idle_bytes is not None else 'an unknown number of'} bytes are skipped, {need} needed"
+    elif loop.data_dependent_exit and cost.entry_overhead_uops > SHORT_EXIT:  # a long input, and it ends at once all the same
+        yield f"data may end the loop at once, after an entry of {cost.entry_overhead_uops:g} uops"
+
+
 def gates(c):
     """The five gates, each with its numbers. All are asked, so that the record says everything that is wrong."""
     cost, loop, kind, out = c.cost, c.loop, c.plan_kind, []
     nested = loop.depth >= 2
 
-    least = STEADY_NESTED if nested else STEADY_MIN
+    least = needed_speedup(cost, loop)
     ok = cost.steady >= least or cost.beats_llvm_vec_measured
     out.append(Gate("steady_state", ok, f"{cost.steady:.2f}x per turn, {least}x needed" + (", measured to beat LLVM" if cost.beats_llvm_vec_measured else "")))
 
@@ -57,13 +88,14 @@ def gates(c):
         why.append(f"the loop never makes more than {loop.max_turns} turns")
     if cost.entry_overhead_uops > HEAVY_ENTRY and turns < HEAVY_TURNS:
         why.append(f"an entry of {cost.entry_overhead_uops:g} uops is too much for {turns} turns")
-    nested_short = cost.short_exit_uops if (not loop.data_dependent_exit and cost.short_exit_uops is not None and cost.min_turns >= FEWEST_TURNS) else cost.short_exit
+    guarded = kind in LENGTH_FIRST or not loop.data_dependent_exit and cost.min_turns >= FEWEST_TURNS
+    nested_short = cost.short_exit_uops if guarded and cost.short_exit_uops is not None else cost.short_exit
     if cost.entry_overhead_uops > HEAVY_ENTRY and nested and cost.peel_turns < PEEL and nested_short > SHORT_EXIT_NESTED:
         why.append(f"an entry of {cost.entry_overhead_uops:g} uops for every turn of the outer loop, and nothing peeled")
     out.append(Gate("breakeven", not why, "; ".join(why) or f"{turns} turns needed, {cost.breakeven} earn back the entry of {cost.entry_overhead_uops:g} uops"))
 
-    why = []
-    if loop.data_dependent_exit:
+    why = list(length_first(c)) if kind in LENGTH_FIRST else []
+    if loop.data_dependent_exit and kind not in LENGTH_FIRST:
         rare_vec_stop = kind == "vec_lanes" and cost.short_exit_uops is not None and cost.short_exit_uops <= 4 and cost.entry_overhead_uops <= SHORT_EXIT
         if cost.peel_turns < PEEL and not rare_vec_stop:
             why.append(f"data may end the loop at once, and only {cost.peel_turns} turns are peeled")
