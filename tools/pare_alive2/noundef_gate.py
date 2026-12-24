@@ -62,7 +62,11 @@ def _entry(c, n):
 
 
 _SHIFT_OPS = {"shl", "lshr", "ashr"}
-_BAD_OPS = {"undef", "opaque", "sdiv", "udiv", "srem", "urem", "insertelement", "extractelement", "freeze"}
+_BAD_OPS = {
+    "undef", "opaque", "sdiv", "udiv", "srem", "urem",
+    "insertelement", "extractelement", "freeze",
+    "cttz", "ctlz", "abs",  # poison flag not recorded in contract
+}
 
 
 def _safe_phis(c):
@@ -73,25 +77,32 @@ def _safe_phis(c):
     nodes = c["body"]["nodes"]
     safe = set(range(len(phis)))
 
-    def ok_node(idx, seen):
-        if idx in seen:
+    def ok_node(idx, path):
+        if idx in path:
             return False
-        seen.add(idx)
+        next_path = path | {idx}
         n = nodes[idx]
         op = n["op"]
         if op in ("const", "iter"):
             return True
         if op == "phi":
             return n["x"] in safe
+        if op == "livein":
+            e = _entry(c, n) or {}
+            if e.get("noundef"):
+                return True
+            if e.get("def") is not None:
+                return ok_node(e["def"], next_path)
+            return False
         if "a" not in n:
             return _promised_leaf(c, idx) is True
-        if n.get("f") or op in _BAD_OPS or op.startswith("f"):
+        if n.get("f") or n.get("fmf") or op in _BAD_OPS or op.startswith("f"):
             return False
         if op in _SHIFT_OPS:
             amt = nodes[n["a"][1]]
             if amt["op"] != "const" or not (0 <= int(amt["v"]) < n["w"]):
                 return False
-        return all(ok_node(k, seen) for k in n["a"])
+        return all(ok_node(k, next_path) for k in n["a"])
 
     changed = True
     while changed:
