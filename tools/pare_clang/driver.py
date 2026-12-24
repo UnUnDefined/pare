@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""One C or C++ file through all of Pare: file.c -> file.o.
+
+    python3 -B tools/pare_clang/driver.py file.c [-o file.o] [--flags "-mavx2 -mbmi -mbmi2"] [--scans] [--laws] [--work folder]
+
+  clang -O3, stopped in front of its first pass      the IR as the front end writes it. No -march=native, nothing is added
+  opt -O3 + pare_clang_guard (draft) + pare_contract what the loops do, and drafts of guards against overlapping buffers
+  apart_guard.py                                     Bitwuzla and Z3 prove the drafts -> guard plan
+  opt -O3 + guard plan + contracts + x86 survey      what the loops do now, with a proved guard in front of some
+  pare_opt_x86/planner.py                            both solvers prove which loops a kernel may replace -> x86 plan
+  opt -O3 + guard plan + x86 plan, then llc -O3      the object file
+
+clang from llvm.org is linked statically and cannot load the plugins, so the second half of clang -O3 runs in the `opt` and `llc` of the
+same LLVM. `plain()` does that without a plugin: the control that shows that this detour by itself changes nothing.
+"""
+import argparse
+import collections
+import ctypes
+import functools
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+
+from pare_clang import apart_guard  # noqa: E402
+from pare_contract import census, schema  # noqa: E402
+from pare_opt_x86 import kernels, planner, proofs  # noqa: E402
+
+OUT = ROOT / "target/pare-clang"
+MODES = {"CALLS": "1", "UNDEF": "1", "FLOAT": "1", "BLOCKS": "1", "ACYCLIC": "400", "FUNCTION": "1", "LOCS": "1"}  # as tools/pare_bench asks for them
+FLAGS = ("-mavx2", "-mbmi", "-mbmi2", "-madx", "-mcrc32")  # what the kernels need. Everything that is compared with Pare gets the same
+SHORT_RUNS = {"scan"}  # kernels that lose when they stop after a few bytes. Off unless asked for, as in bench_x86.blind
+
+
+class Failed(RuntimeError):
+    pass
+
+
+def run(*command, **env):
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("PARE_CONTRACT_", "PARE_GUARD_", "PARE_X86_", "PARE_HINTS_"))}
+    r = subprocess.run([str(x) for x in command], capture_output=True, text=True, env={**clean, **{k: str(v) for k, v in env.items()}}, stdin=subprocess.DEVNULL)
+    if r.returncode:
+        raise Failed(f"{' '.join(map(str, command))[:400]}\nended with {r.returncode}\n{r.stderr[-3000:]}")
+    return r
+
+
+def script(*command):
+    return run("bash", *command).stdout.strip().splitlines()[-1]
+
+
+@functools.lru_cache(None)
+def clang():
+    return Path(script(ROOT / "tools/pare_clang/fetch_clang.sh"))
+
+
+@functools.lru_cache(None)
+def llvm():
+    return Path(script(ROOT / "llvm-plugin/fetch_headers.sh")) / "bin"
+
+
+@functools.lru_cache(None)
+def plugin(name):
+    return script(ROOT / "llvm-plugin" / {"guard": "build_clang.sh", "contract": "build.sh", "x86": "build_x86_lower.sh", "hints": "build_hints.sh"}[name])
+
+
+def compiler(source):
+    return clang() / "bin" / ("clang" if Path(source).suffix == ".c" else "clang++")
+
+
+def raw(source, out, flags=FLAGS):
+    """The IR of the front end for -O3, before any optimization. rustc writes "+64bit" into the features of every x86-64 function and
+    the kernels ask for it. clang takes it for granted, so it is said here."""
+    run(compiler(source), "-O3", *flags, "-Xclang", "-target-feature", "-Xclang", "+64bit", "-Xclang", "-disable-llvm-passes", "-emit-llvm", "-S", source, "-o", out)
+    return out
+
+
+def opt(ir, out, *plugins, passes="default<O3>", **env):
+    """clang -O3's pipeline with plugins. Their order matters: the guard goes first, so that the others see what it did."""
+    return run(llvm() / "opt", *(f"-load-pass-plugin={plugin(p)}" for p in plugins), f"-passes={passes}", "-S", ir, "-o", out, **env)
+
+
+def llc(ir, out):
+    run(llvm() / "llc", "-O3", "-relocation-model=pic", "-function-sections", "-filetype=" + ("asm" if str(out).endswith(".s") else "obj"), ir, "-o", out)
+    return out
+
+
+def plain(source, work, flags=FLAGS):
+    """The control: the same detour without any plugin."""
+    ir = raw(source, work / "raw.ll", flags)
+    opt(ir, work / "plain.ll")
+    return llc(work / "plain.ll", work / "plain.o")
+
+
+def folder(path):
+    shutil.rmtree(path, ignore_errors=True)
+    path.mkdir(parents=True)
+    return path
+
+
+def lines(path):
+    return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+
+def contract_env(where):
+    return {"PARE_CONTRACT_OUT": where, **{f"PARE_CONTRACT_{k}": v for k, v in MODES.items()}}
+
+
+def compile_file(source, work, flags=FLAGS, scans=False, guard=True, every=False):
+    """Everything above. Returns a report. `scans`: also the kernels that lose on short runs. `every`: guards for loops that LLVM guards itself."""
+    work.mkdir(parents=True, exist_ok=True)
+    began, times = time.monotonic(), {}
+
+    def clock(name):
+        nonlocal began
+        now = time.monotonic()
+        times[name], began = round(now - began, 2), now
+    ir = raw(source, work / "raw.ll", flags)
+    clock("clang")
+    # A: drafts of guards, and the contracts of the loops as C has them
+    first, drafts = folder(work / "contracts-a"), folder(work / "drafts")
+    more = {"PARE_GUARD_ALL": "1"} if every else {}
+    log = work / "guard.jsonl"
+    log.unlink(missing_ok=True)
+    opt(ir, work / "draft.ll", "guard", "contract", PARE_GUARD_DRAFT=drafts, PARE_GUARD_LOG=log, **more, **contract_env(first))
+    said = {x["loop"]: x for x in lines(log) if "loop" in x}
+    clock("opt with drafts")
+    found = sorted(drafts.glob("*.json"))
+    plan, proved, refused = work / "guard_plan.json", {}, {}
+    use = {}
+    if guard and found:
+        if len(found) != 1:
+            raise Failed(f"{len(found)} drafts for one file")
+        proved, refused = apart_guard.make(found[0], first, plan)
+        use = {"PARE_GUARD_PLAN": plan, **more}
+    clock("guard proofs")
+    # B: the same with the proved guards
+    second, survey = folder(work / "contracts-b"), folder(work / "survey")
+    log.unlink(missing_ok=True)
+    opt(ir, work / "survey.ll", "guard", "contract", "x86", PARE_GUARD_LOG=log, PARE_X86_SURVEY=survey, **use, **contract_env(second))
+    finished = [x["loop"] for x in lines(log) if x["action"] == "guarded"]
+    if sorted(finished) != sorted(proved):
+        raise Failed(f"proved {sorted(proved)}, but the plugin guarded {sorted(finished)}: {lines(log)[:3]}")
+    clock("opt with guards")
+    proofs.JOBS = 1
+    entries, evidence, no = planner.make(second, survey, workers=1)
+    kept = [e for e in entries if scans or e["kind"] not in SHORT_RUNS]
+    kernels.write_plan(work / "x86_plan.json", kept)
+    (work / "x86_plan.proofs.json").write_text(json.dumps(evidence, indent=1))
+    clock("kernel proofs")
+    # C: both plans, no contracts
+    done = work / "x86.jsonl"
+    done.unlink(missing_ok=True)
+    opt(ir, work / "pare.ll", "guard", "x86", PARE_X86_PLAN=work / "x86_plan.json", PARE_X86_LOG=done, **use)
+    llc(work / "pare.ll", work / "pare.o")
+    clock("opt and llc")
+    report = {"source": str(source), "flags": list(flags), "object": str(work / "pare.o"), "guards": proved, "guards_refused": refused,
+              "guards_not_drafted": {k: x["why"] for k, x in said.items() if x["action"] == "skipped"},
+              "kernels": [{k: e.get(k) for k in ("function", "kind", "class")} for e in entries], "kernels_left_out": [e["function"] for e in entries if e not in kept],
+              "kernels_refused": dict(no), "lowered": [{k: x.get(k) for k in ("function", "kind", "action", "why")} for x in lines(done)],
+              "vectorized": {"before": vectorized(first), "after": vectorized(second)}, "seconds": times}
+    (work / "report.json").write_text(json.dumps(report, indent=1))
+    return report
+
+
+def vectorized(contracts):
+    """function -> did LLVM leave vector instructions in it, from the records that the contract plugin writes after the last pass"""
+    out = {}
+    for f in Path(contracts).glob("*.jsonl"):
+        for x in lines(f):
+            if x["schema"] == schema.POST_OPT:
+                out[x["function"]] = bool(x["is_vectorized"])
+    return out
+
+
+# -- layer 1 --------------------------------------------------------------------------------------------------------------
+
+def _one(job):
+    row = census.discover_region(*job[1:])
+    return job[0], row, census.verdict(row)
+
+
+def laws(contracts, budget=20, kinds=("loop",)):
+    """What layer 1 says about every region: [{function, kind, complete, how much is known, the law}]. Each law is proved, by the same code as for Rust."""
+    regions = [c for c in schema.load(contracts, check=False).contracts if c["kind"] in kinds]
+    all_ = {(c["metadata"]["module"], c["metadata"]["region_id"]): c for c in schema.load(contracts, check=False).contracts}
+    out, jobs = [], []
+    for c in regions:
+        module, near, todo = c["metadata"]["module"], {}, [c]
+        while todo:
+            for e in todo.pop().get("effects", ()):
+                name = e.get("child" if e["kind"] == "loop_call" else "callee") if e["kind"] in schema.CALLS else None
+                if name and name not in near and (module, name) in all_:
+                    near[name] = all_[module, name]
+                    todo.append(near[name])
+        m = c["metadata"]
+        row = {"function": m.get("demangled") or m["function"], "symbol": m["function"], "header": m.get("header_block"), "kind": c["kind"], "complete": schema.full(c),
+               "missing": sorted({u["reason"] for u in c["unaccounted"]}), "trip": c.get("trip", {}).get("trip_kind"), "transition_only": bool(c.get("transition_only")),
+               "sound": False, "known": "none", "law": ""}
+        out.append(row)
+        if row["complete"] or schema.guarded(c):
+            jobs.append((len(out) - 1, c, near))
+    census.BUDGET = budget
+    for i, row, (much, law) in census.in_processes(_one, jobs, 1):
+        out[i].update(sound=row["sound"], known=much if row["sound"] else "not proved", law=law, over=row["over"], errors=row["errors"])
+    return out
+
+
+EXPLAINED = set(census.EXPLAINED)
+
+
+def main(argv):
+    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE, 0
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("source", type=Path), a.add_argument("-o", dest="out", type=Path), a.add_argument("--work", type=Path)
+    a.add_argument("--flags", default=" ".join(FLAGS)), a.add_argument("--scans", action="store_true"), a.add_argument("--laws", action="store_true")
+    a.add_argument("--no-guard", action="store_true"), a.add_argument("--guard-all", action="store_true")
+    a = a.parse_args(argv)
+    work = a.work or OUT / "files" / re.sub(r"\W", "_", str(a.source.resolve()))[-80:]
+    r = compile_file(a.source, work, a.flags.split(), a.scans, not a.no_guard, a.guard_all)
+    for k, x in r["guards"].items():
+        fast = "vectorized" if r["vectorized"]["after"].get(k.replace("#", ".pare.fast.")) else "scalar"
+        print(f"guard    {k}: proved, fast copy {fast}, noalias {x['noalias']}, {x['cells']} values read once, both solvers proved {x['goals']} goals and {x['steps']} rewriting steps, {x['cpu_seconds']} s")
+    for name, where in (("refused", "guards_refused"), ("skipped", "guards_not_drafted")):
+        for k, why in r[where].items():
+            print(f"{name}  {k}: {why}")
+    for x in r["lowered"]:
+        print(f"kernel   {x['function']}: {x['kind']} {x['action']}{' ' + x['why'] if x['why'] else ''}")
+    before, after = r["vectorized"]["before"], r["vectorized"]["after"]
+    print("vectorized by LLVM:", ", ".join(f"{f} {'yes' if before.get(f) else 'no'} -> {'yes' if v else 'no'}" for f, v in after.items() if ".pare." not in f and v != before.get(f)) or "as before")
+    if a.laws:
+        for x in laws(work / "contracts-a"):
+            if ".pare." not in x["symbol"]:
+                print(f"law      {x['function']}: {'complete' if x['complete'] else 'incomplete ' + ' '.join(x['missing'])}, {x['known']} {x['law']}")
+    print("seconds:", r["seconds"])
+    if a.out:
+        shutil.copy(r["object"], a.out)
+    print(a.out or r["object"])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
