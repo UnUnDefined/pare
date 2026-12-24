@@ -27,6 +27,7 @@ of those here (`_untouched`).
 """
 import contextlib
 import functools
+import os
 import sys
 import time
 
@@ -34,6 +35,7 @@ import bitwuzla
 import z3
 from z3 import z3core as z
 
+from .solver_pool import DualRunner, KeptZ3, side_by_side
 from .terms import closure, mask, table_value
 
 try:
@@ -223,27 +225,36 @@ def _options(limit, wanted):
     return opts
 
 
-def _checked(s, limit, blast=False, bits=BITS):
+def _checked(s, limit, blast=False, bits=BITS, names=()):
     """The same for a Z3 solver. It has a count of its own, and what it takes to make clauses comes on top of that. In its other way
-    (`blast`), one of its units takes longer for a large question."""
+    (`blast`), one of its units takes longer for a large question. `names`: what is assumed, see `KeptZ3`."""
+    r, ms, late = _measured(s, limit, blast, bits, names)
+    CLOCK.overdue += late
+    CLOCK.spend(ms)
+    return r
+
+
+def _measured(s, limit, blast=False, bits=BITS, names=(), started=lambda: None):
+    """(answer, what it costs, did the real clock end it?). Leaves CLOCK alone, so that a thread can do it. `started` is called right before Z3 begins."""
     if blast:
         start, units = 1, 7400 * (max(bits, 600) / 600) ** -0.2
     else:
         start, units = 0, UNITS
         if WEIGHT_MS * bits > TOO_LARGE * limit:
-            CLOCK.spend(QUESTION_MS)
-            return "unknown"
+            started()
+            return "unknown", QUESTION_MS, False
     s.set("rlimit", max(1, int((limit - start) * units)))
     s.set("timeout", int(max(AT_LEAST, PATIENCE * limit)))
-    r = str(s.check())
-    if r == "unknown" and "timeout" in s.reason_unknown():
-        CLOCK.overdue += 1
+    started()  # from here to the solver nothing may give the lock of Python away: Bitwuzla would take it and keep it
+    r = str(s.check(*names) if names else z3.CheckSatResult(z.Z3_solver_check(s.ctx.ref(), s.solver)))
+    late = r == "unknown" and "timeout" in s.reason_unknown()
     st = s.statistics()
     count = {k: st.get_key_value(k) for k in st.keys() if k in ("rlimit count", "mk clause")}
     now = count.get("rlimit count", 0)  # of all that was asked in this context
     used, s.ctx.used = now - getattr(s.ctx, "used", 0), now
-    CLOCK.spend(QUESTION_MS + start + max(0, used) / units + (0 if blast else CLAUSE_MS * count.get("mk clause", 0)))
-    return r
+    clauses = count.get("mk clause", 0)
+    s.clauses, clauses = clauses, max(0, clauses - getattr(s, "clauses", 0))  # a solver that is kept counts on
+    return r, QUESTION_MS + start + max(0, used) / units + (0 if blast else CLAUSE_MS * clauses), late
 
 
 # -- for code that talks to a solver by itself -----------------------------------------------------
@@ -310,8 +321,8 @@ FLOATS = {"FP_ADD": 30, "FP_SUB": 30, "FP_MUL": 100, "FP_DIV": 100, "FP_FMA": 20
 class _Z3:
     ANSWERS = {"sat": z3.sat, "unsat": z3.unsat, "unknown": z3.unknown}
 
-    def __init__(self, *args, **more):
-        self.real, self.limit = z3.Solver(*args, **more), TIMEOUT_MS
+    def __init__(self, *args, real=None, **more):
+        self.real, self.limit = real or z3.Solver(*args, **more), TIMEOUT_MS
 
     def set(self, option, value):
         if option == "timeout":
@@ -322,11 +333,20 @@ class _Z3:
     def check(self):
         return self.ANSWERS[_checked(self.real, self.limit, True)]
 
+    def measured(self, started):
+        """For a thread, see `_measured`. Whoever started that has to `pay`."""
+        return _measured(self.real, self.limit, True, started=started)
+
+    @staticmethod
+    def pay(got):
+        CLOCK.overdue += got[2]
+        CLOCK.spend(got[1])
+
     def __getattr__(self, name):
         return getattr(self.real, name)
 
 
-COUNTED = {"bitwuzla": Counted(bitwuzla, Options=_Options, Bitwuzla=_Bitwuzla), "z3": Counted(z3, Solver=_Z3)}
+COUNTED = {"bitwuzla": Counted(bitwuzla, Options=_Options, Bitwuzla=_Bitwuzla), "z3": Counted(z3, Solver=_Z3, SolverFor=lambda logic, ctx=None: _Z3(real=z3.SolverFor(logic, ctx=ctx)))}
 
 
 # -- SMT-LIB -------------------------------------------------------------------------------------
@@ -486,15 +506,54 @@ def _run_bitwuzla(text, limit):
     return _asked(p.bitwuzla(), limit, len(text) // 8)
 
 
+class _TextInZ3:
+    """The same text for Z3, in both of its ways, in contexts of its own. `ask` may run in a thread. Whoever started that has to `pay`."""
+
+    def __init__(self, text, limit):
+        self.text, self.limit, self.ended, self.now = text, limit, False, None
+
+    def ask(self, started=lambda: None):
+        ms = late = 0
+        for make, limit in ((z3.SimpleSolver, min(self.limit, CORE_MS)), (None, self.limit)):
+            ctx = z3.Context()
+            s = make(ctx=ctx) if make else z3.SolverFor("QF_AUFBV", ctx=ctx)
+            s.from_string(self.text)
+            self.now = ctx
+            r, cost, over = _measured(s, limit, not make, started=started)
+            ms, late = ms + cost, late + over
+            if r != "unknown" or self.ended:
+                break
+        return r, ms, late
+
+    def stop(self):
+        self.ended = True
+        if self.now:
+            self.now.interrupt()
+
+    @staticmethod
+    def pay(got):
+        CLOCK.overdue += got[2]
+        CLOCK.spend(got[1])
+
+
 def _run_z3(text, limit):
-    for make, limit in ((z3.SimpleSolver, min(limit, CORE_MS)), (None, limit)):
-        ctx = z3.Context()
-        s = make(ctx=ctx) if make else z3.SolverFor("QF_AUFBV", ctx=ctx)
-        s.from_string(text)
-        r = _checked(s, limit, not make)
-        if r != "unknown":
-            break
-    return r
+    asked = _TextInZ3(text, limit)
+    got = asked.ask()
+    asked.pay(got)
+    return got[0]
+
+
+def _run_both(text, limit):
+    """(what Bitwuzla says, what Z3 says or None if it was not needed, what the first one cost). Both at once if there is time enough for that to pay."""
+    start = CLOCK.ms
+    if side_by_side(limit):
+        other = _TextInZ3(text, limit)
+        a, b = DualRunner().run(lambda: (_run_bitwuzla(text, limit), CLOCK.ms - start), other.ask, other.stop)
+        if b:
+            other.pay(b)
+        return a[0], b and b[0], a[1]
+    a, first = _run_bitwuzla(text, limit), CLOCK.ms - start
+    return a, _run_z3(text, limit) if a == "unsat" else None, first
 
 
 def refute(text, limit=None):
@@ -504,11 +563,10 @@ def refute(text, limit=None):
     if hit is not None:
         return hit.bz_res
     start = CLOCK.ms
-    a = _run_bitwuzla(text, limit)
+    a, b, first = _run_both(text, limit)
     if a != "unsat":
         return a
-    first = CLOCK.ms - start
-    b = _agree(_run_z3(text, limit))
+    b = _agree(b)
     if kept and b == "unsat":
         smt_cache.put_many([(text, "unsat", "unsat", first, CLOCK.ms - start - first, [limit])], MODE, _how())
     return b
@@ -693,6 +751,10 @@ class InBitwuzla:
         return int(self.last.get_value(x).value(10))
 
 
+KEEP_Z3 = os.environ.get("EVIS_KEEP_Z3") == "1"
+SMALL = 4000  # bits of a question that may go to a KeptZ3
+
+
 class InZ3:
     """The same in Z3, through its C interface. The Python classes would cost several times as much as the solver on
     an easy question."""
@@ -710,6 +772,7 @@ class InZ3:
         self.c = self.owner.ref()
         self.mine = z3.AstVector(None, self.owner)  # keeps the terms alive, and frees them all at once
         self.known = {}
+        self.kept = None  # a KeptZ3, from the first short question on
 
     def keep(self, ast):
         z.Z3_ast_vector_push(self.c, self.mine.vector, ast)
@@ -773,6 +836,13 @@ class InZ3:
         (`blast`) cannot. That one in turn can take no time where the core never ends. `values`: name of a symbol -> the only value it may have."""
         if values is not None:
             facts = [*facts, *(self.binary("eq", self.sym(f"t{t.id}", t.w), self.const(values[t.val], t.w)) for t in closure(ts) if t.op == "sym")]
+        elif KEEP_Z3 and not blast and limit <= EASY_MS and ts is not None and (bits := weight(ts)) <= SMALL:
+            if self.kept is None or self.kept.tired():
+                self.kept = KeptZ3(self.owner)
+            names = self.kept.assume(facts)
+            r = _checked(self.kept.solver, limit, False, bits, names)
+            self.kept.clauses = self.kept.solver.clauses
+            return r
         s = z3.Solver(z.Z3_mk_solver_for_logic(self.c, self._name("QF_AUFBV")) if blast else z.Z3_mk_simple_solver(self.c), self.owner)
         for f in facts:
             z.Z3_solver_assert(self.c, s.solver, f)

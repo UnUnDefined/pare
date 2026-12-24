@@ -39,7 +39,7 @@ from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, 
 
 import z3 as z
 
-from . import cache
+from . import cache, fast_reject
 
 TOOLS = str(Path(__file__).resolve().parents[1])
 MEMORY_LIMIT = 12 << 30
@@ -664,14 +664,15 @@ class Printer:
     """SMT-LIB text of terms over bit-vectors and arrays of them, with one definition per distinct subterm.
 
     Queries about one kernel share most of their subterms, and asking Z3 for the parts of
-    a term is slow.  A printer does that once per subterm, and numbers the definitions in
-    the order it met them: the text of a query depends only on what was printed before.
+    a term is slow.  A printer does that once per subterm.  The definitions of each query are
+    numbered from t0 on, arguments first and in the order of a walk from its root: the text
+    of a query depends on the query alone, so `evis_cache` knows it again wherever it comes up.
     """
 
     ON_ARRAYS = (z.Z3_OP_SELECT, z.Z3_OP_STORE, z.Z3_OP_ITE, z.Z3_OP_EQ, z.Z3_OP_DISTINCT)
 
     def __init__(self) -> None:
-        self._entries: Dict[int, Tuple[z.ExprRef, str, str, Tuple[int, ...], int]] = {}
+        self._entries: Dict[int, Tuple[z.ExprRef, str, str, Tuple[int, ...]]] = {}
 
     @staticmethod
     def _sort(node: z.ExprRef) -> str:
@@ -686,7 +687,8 @@ class Printer:
         raise NotImplementedError("not a term over bit-vectors and arrays of them")
 
     def _learn(self, term: z.ExprRef) -> None:
-        """An entry (node, name, line, argument ids, number) per new subterm, arguments first."""
+        """An entry (node, name, text, argument ids) per new subterm, arguments first.  A subterm with arguments has
+        no name yet, and its text is (its sort, its operator).  For the others that is the declaration, if there is one."""
         entries, stack = self._entries, [(term, None)]
         while stack:
             node, children = stack.pop()
@@ -699,16 +701,14 @@ class Printer:
                 stack.extend((c, None) for c in children)
                 continue
             decl, kind = node.decl(), node.decl().kind()
-            sort, line = self._sort(node), ""
+            sort, name, line = self._sort(node), "", ""
             if children and (kind == z.Z3_OP_UNINTERPRETED or kind not in self.ON_ARRAYS and
                              any(z.is_array(t) for t in (node, *children))):
                 raise NotImplementedError("a function, or an unusual operator on arrays")
             if children:
                 head, params = "ite" if kind == z.Z3_OP_ITE else decl.name(), decl.params()
                 head = f"(_ {head} {' '.join(map(str, params))})" if params else head
-                name = f"t{len(entries)}"
-                line = (f"(define-fun {name} () {sort} "
-                        f"({head} {' '.join(entries[c.get_id()][1] for c in children)}))")
+                line = f"{sort} ({head} "
             elif kind == z.Z3_OP_BNUM:
                 name = f"(_ bv{node.as_long()} {node.size()})"
             elif kind == z.Z3_OP_UNINTERPRETED:
@@ -716,20 +716,35 @@ class Printer:
                 line = f"(declare-fun {name} () {sort})"
             else:
                 name = decl.name()                                  # true, false
-            entries[key] = node, name, line, tuple(c.get_id() for c in children), len(entries)
+            entries[key] = node, name, line, tuple(c.get_id() for c in children)
 
     def lines(self, term: z.ExprRef, declare: bool = True) -> Tuple[List[str], str]:
         """The definitions `term` needs, and its name.  Without `declare` its free symbols
         are used but not declared, so a caller can define them."""
         self._learn(term)
-        entries, found, stack = self._entries, set(), [term.get_id()]
+        entries, order, seen, stack = self._entries, [], set(), [(term.get_id(), False)]
         while stack:
-            key = stack.pop()
-            if key not in found:
-                found.add(key)
-                stack.extend(entries[key][3])
-        used = sorted((entries[key] for key in found), key=lambda e: e[4])
-        return [line for _, _, line, args, _ in used if line and (declare or args)], entries[term.get_id()][1]
+            key, ready = stack.pop()
+            if ready:
+                order.append(key)
+            elif key not in seen:
+                seen.add(key)
+                args = entries[key][3]
+                stack.append((key, True))
+                stack.extend((a, False) for a in args if a not in seen)
+        prefix = "t"
+        while any(entries[key][1].startswith("|" + prefix) and entries[key][1][1 + len(prefix):-1].isdigit() for key in order):
+            prefix += "_"                                           # |t0| and t0 are one name
+        out, names, made = [], {}, 0
+        for key in order:
+            _, name, line, args = entries[key]
+            if args:
+                name, made = f"{prefix}{made}", made + 1
+                line = f"(define-fun {name} () {line}{' '.join([names[a] for a in args])}))"
+            names[key] = name
+            if line and (declare or args):
+                out.append(line)
+        return out, names[term.get_id()]
 
     def query(self, bad: z.BoolRef) -> str:
         """`bad` as a closed query.  Terms with functions are left to Z3's own printer."""
@@ -808,8 +823,11 @@ def decide(queries: Sequence[Tuple[str, Query]], *, jobs: Optional[int] = None,
     texts = as_text(queries)
     require(bool(texts), "nothing to prove")
     require(len({name for name, _ in texts}) == len(texts), "duplicate query names")
-    got = {name: (first, third) for name, first, third in
-           _ask(texts, jobs or default_jobs(), budget_ms, stop_early)}
+    models = fast_reject.refute_batch(queries, stop_early)   # a no that needs no solver.  Everything else is asked
+    got = {name: ("sat", "sat") for name in models}
+    if not (models and stop_early):
+        got.update((name, (first, third)) for name, first, third in
+                   _ask([x for x in texts if x[0] not in models], jobs or default_jobs(), budget_ms, stop_early))
     failed = {n: got[n] for n, _ in texts if got.get(n, ("unsat",) * 2) != ("unsat", "unsat")}
     missing = [n for n, _ in texts if n not in got]
     transcript = sha256()

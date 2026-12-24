@@ -30,7 +30,8 @@ A question is asked in up to three forms, and unsat in one of them implies unsat
           and names, and fast at any size
   lemma   the same, with what `lemmas` says about such functions: which operations are one and the same (x - y and x + (-y),
           a sum and the sum turned around), when a result is a NaN and which sign it has. No rounding is computed.
-  exact   the real operations of SMT-LIB. The slow one.
+  exact   the real operations of SMT-LIB. The slow one, so both solvers get it at the same time (solver_pool.py), and evis_cache keeps what
+          they agree on, under the texts of both encodings.
 What was proved says which it was: `fp` is "structural" if no solver had to know how anything is rounded, and "two encoders"
 if the answer rests on real rounding, each solver with its own terms. float_independent.py is a second opinion on all of it.
 
@@ -55,7 +56,7 @@ import z3  # noqa: E402
 
 from evis_contract import blackboard  # noqa: E402
 from evis_contract.fp_lemmas import COMMUTES, canonical_fp_node, halves  # noqa: E402,F401
-from pare_contract import branches, hacks, laws, region as regions, schema, verify  # noqa: E402
+from pare_contract import branches, fast_filter, hacks, laws, region as regions, schema, solver_pool, solvers, verify  # noqa: E402
 from pare_contract.claims import FLOATS, FloatDeadGuard, FloatEqual, FloatIdentity, FloatLaw, FloatNest  # noqa: E402
 
 LIMIT, TOTAL = laws.LIMIT, laws.TOTAL  # the same measure of "short" as for integers
@@ -837,15 +838,22 @@ class OnBitwuzla:
     def no(self, t):
         return self.mk(K.NOT, t)
 
-    def ask(self, asserts, limit, model=False):
-        """'unsat', 'sat' or 'unknown', and with `model` the inputs of a run that shows it."""
+    ANSWERS = {bitwuzla.Result.SAT: "sat", bitwuzla.Result.UNSAT: "unsat"}
+
+    def posed(self, asserts, limit, model=False):
+        """A solver that has been told all of it, and not been asked yet."""
         o = bitwuzla.Options()
         o.set(bitwuzla.Option.TIME_LIMIT_PER, limit)
         o.set(bitwuzla.Option.PRODUCE_MODELS, model)
         s = bitwuzla.Bitwuzla(self.t, o)
         for t in (*asserts, *self.about(asserts)):
             s.assert_formula(t)
-        r = {bitwuzla.Result.SAT: "sat", bitwuzla.Result.UNSAT: "unsat"}.get(s.check_sat(), "unknown")
+        return s
+
+    def ask(self, asserts, limit, model=False):
+        """'unsat', 'sat' or 'unknown', and with `model` the inputs of a run that shows it."""
+        s = self.posed(asserts, limit, model)
+        r = self.ANSWERS.get(s.check_sat(), "unknown")
         return r, {k: int(s.get_value(t).value(10)) for k, t in self.inputs.items()} if model and r == "sat" else None
 
 
@@ -1489,11 +1497,34 @@ class OnZ3:
         m = s.model()
         return r, {k: m.eval(t, model_completion=True).as_long() for k, t in self.names.items()}
 
+    def posed(self, asserts, limit):
+        """A solver that has been told all of it, in a context of its own: nobody else may touch that one while a thread is in it."""
+        c = z3.Context()
+        s = z3.SolverFor(LOGIC, ctx=c)
+        s.set("timeout", limit)
+        s.add(*(t.translate(c) for t in (*asserts, *self.given)))
+        return s
+
 
 SOLVERS = (OnBitwuzla, OnZ3)
+LOGIC = "QF_FPBV"
+MODE = "pare_float_laws"  # in evis_cache
 
 
 # -- the checker -----------------------------------------------------------------------------------------------
+
+CLOCK = solvers.CLOCK
+
+
+def _spelled(first, second):
+    """The question as it was put to Bitwuzla and to Z3, or None if the text does not say which unknown is which."""
+    texts = first.print_formula(), second.to_smt2()
+    for text in texts:
+        names = [line.split(" ", 2)[1] for line in text.splitlines() if line.startswith("(declare-")]
+        if len(set(names)) < len(names) or any(n.startswith(("_let", "?x", "$x", "a!")) for n in names):  # the last ones are what the solvers call parts of a question
+            return None
+    return "".join(texts)
+
 
 NANS = "a NaN from arithmetic is any NaN, its bits are not part of the claim"
 
@@ -1519,6 +1550,11 @@ class Check:
         """Does nothing in the region look at the bits of a NaN that arithmetic made? Then any such NaN is as good as another."""
         return self.c is None or not blackboard.build_blackboard(self.c).fp.nan_payload_observed
 
+    @functools.cached_property
+    def reader(self):
+        """The one that tries a question on concrete numbers, None if it is switched off."""
+        return fast_filter.reader(self.c)
+
     def trust(self, contract):
         """In words for the summary: who answers for the rounding, what is said about NaNs, and which lemmas were at hand."""
         widths = {f for f in FORMAT if any(n["w"] == f for n in contract["body"]["nodes"])} if contract else set(FORMAT)
@@ -1531,12 +1567,18 @@ class Check:
         gives an encoder's statements, and it is closed if both solvers say that these cannot all be true. `alone`: with the lemmas that
         only Bitwuzla confirms."""
         left, used, agnostic = {}, set(), False
-        for solver in SOLVERS:
-            e = solver(self.c, exact, lemmas)
+        at_once = exact and len(builds) == 1 and SOLVERS == (OnBitwuzla, OnZ3) and solver_pool.side_by_side(limit)
+        encoders = [solver(self.c, exact, lemmas) for solver in SOLVERS]
+        for e in encoders:
             e.alone = alone
             if lemmas > 1:
                 e.numbers = self.numbers
-            for i, build in enumerate(builds):
+        if at_once:
+            r = self.at_once(builds[0], *encoders, limit)
+            if r != "unsat":
+                left[0] = r
+        for solver, e in zip(SOLVERS, encoders):
+            for i, build in enumerate(() if at_once else builds):
                 if i not in left:
                     start = time.perf_counter()
                     r, _ = e.ask(build(e), limit)
@@ -1554,10 +1596,41 @@ class Check:
         self.stats.queries += len(builds) - len(left)
         return left
 
+    def at_once(self, build, e, z, limit):
+        """What `open` finds out about one question, with Z3 at work in a thread while Bitwuzla is. The same is said and the same steps are paid for as one
+        after the other. If both once gave the same answer to these two texts, nobody is asked."""
+        first, second = e.posed(build(e), limit), z.posed(build(z), limit)
+        text = _spelled(first, second) if solvers._shared() else None
+        counted = hasattr(second, "measured")
+        how = text and solvers.shared_config.solver_fingerprint({"logic": LOGIC, "counted": counted})
+        hit = text and solvers.smt_cache.lookup_many([text], MODE, how).get(0)
+        if hit and (limit >= hit.note[0] or counted and limit >= hit.ms):
+            CLOCK.spend(hit.ms)
+            return hit.bz_res
+        start, ms = time.perf_counter(), CLOCK.ms
+        a, b = solver_pool.DualRunner(strict=False).run(
+            lambda: (e.ANSWERS.get(first.check_sat(), "unknown"), CLOCK.ms - ms, time.perf_counter() - start),
+            second.measured if counted else lambda started: (started(), str(second.check()), 0)[1:], second.ctx.interrupt)
+        LOG.append(("bitwuzla", "exact", a[0], a[2]))
+        if b is None:
+            return a[0]
+        if counted:
+            second.pay(b)
+        LOG.append(("z3", "exact", b[0], time.perf_counter() - start - a[2]))  # what it took longer than the other one
+        if text and b[0] == "unsat":
+            solvers.smt_cache.put_many([(text, "unsat", "unsat", a[1], b[1], [limit])], MODE, how)
+        return b[0]
+
     def all_equal(self, goals, assume=lambda e: []):
         """Each goal is (name, value of an encoder, first bit, formula, nodes and their values where it matters). Refused
         unless all hold."""
         wrong = lambda value, lo, f, here=(): lambda e: [*assume(e), *where(e, here), e.differ(value(e), lo, e.formula(f))]  # noqa: E731
+        quick = self.reader
+        for g in goals:  # one input on which a goal is wrong ends it here. No such input proves nothing
+            if fast_filter.refuted(quick, wrong(*g[1:])):
+                self.stats.failed += 1
+                self.stats.sampled += 1
+                raise Refused(f"{g[0]}: the formula is something else")
         left = self.open([wrong(*g[1:]) for g in goals], (), QUICK_MS)
         for i in left:
             goal = [wrong(*goals[i][1:])]
@@ -1639,6 +1712,10 @@ def check_dead(contract, claim):
         """Unknown functions first, then with what is known about their results, then the real operations next to the
         question, then more of them."""
         tried = None
+        if fast_filter.refuted(k.reader, build):
+            k.stats.failed += 1
+            k.stats.sampled += 1
+            raise Refused(why)
         for depth, lemmas in ((0, 0), (0, 1), (2, 1), (5, 1)):
             exact = near(nodes, roots, depth)
             if (exact, lemmas) != tried:
@@ -2508,18 +2585,30 @@ class FloatLawHack(hacks.RegionHack):
             if n not in seen and nodes[n]["op"] != "const" and nodes[n]["w"] == 1:
                 seen.add(n)
                 some.append((what, i, n))
-        known = self.invariants(c, phis) if any(touches(nodes, n) for _, _, n in some) else ()
+        quick = fast_filter.reader(c)
+        known = self.invariants(c, phis, quick) if any(touches(nodes, n) for _, _, n in some) else ()
         for what, i, n in some[:GUESSES]:
             for used in ((), known) if known and touches(nodes, n) else ((),):
+                about = lambda e, used=used: [*e.facts(), *(e.invariant(e.node(phis[j]["node"]), kind) for j, kind in used)]  # noqa: E731
+                left = [v for v in (0, 1) if not fast_filter.refuted(quick, lambda e: [*about(e), e.is_bit(e.node(n), 1 - v)])]
+                if not left:  # it was seen going both ways
+                    continue
                 e = OnBitwuzla(c, near(nodes, [n], 2))
-                facts = [*e.facts(), *(e.invariant(e.node(phis[j]["node"]), kind) for j, kind in used)]
-                value = next((v for v in (0, 1) if e.ask([*facts, e.is_bit(e.node(n), 1 - v)], GUESS_MS)[0] == "unsat"), None)
+                facts = about(e)
+                value = None
+                for v in left:
+                    r, model = e.ask([*facts, e.is_bit(e.node(n), 1 - v)], GUESS_MS, quick is not None)
+                    if r == "unsat":
+                        value = v
+                        break
+                    if quick is not None:
+                        quick.learn(model)
                 if value is not None:
                     out.append(hacks.Candidate(self.name, FloatDeadGuard(what, i, value, used)))
                     break
         return out
 
-    def invariants(self, c, phis):
+    def invariants(self, c, phis, quick=None):
         """Carried numbers that never get negative or never become a NaN, as far as one solver can tell quickly."""
         nodes = c["body"]["nodes"]
         some = {(i, kind) for i, p in enumerate(phis) if not p["affine"] and nodes[p["node"]]["w"] in (32, 64) and nodes[p["next"]]["op"] in schema.IEEE for kind in INVARIANTS}
@@ -2527,10 +2616,17 @@ class FloatLawHack(hacks.RegionHack):
             return ()
 
         def holds(i, kind, node, used, turn):
+            def broken(e):
+                facts = [*e.facts(turn), *(e.invariant(e.node(phis[j]["node"]), k) for j, k in used)]
+                facts += [e.is_bit(e.node(c["body"]["backedge"]), 1)] if turn else []
+                return [*facts, e.no(e.invariant(e.node(node), kind))]
+            if fast_filter.refuted(quick, broken):
+                return False
             e = OnBitwuzla(c, near(nodes, [node], 2))
-            facts = [*e.facts(turn), *(e.invariant(e.node(phis[j]["node"]), k) for j, k in used)]
-            facts += [e.is_bit(e.node(c["body"]["backedge"]), 1)] if turn else []
-            return e.ask([*facts, e.no(e.invariant(e.node(node), kind))], GUESS_MS)[0] == "unsat"
+            r, model = e.ask(broken(e), GUESS_MS, quick is not None)
+            if quick is not None:
+                quick.learn(model)
+            return r == "unsat"
         some = {(i, kind) for i, kind in some if holds(i, kind, phis[i]["init"], (), False)}
         while some:
             bad = {(i, kind) for i, kind in some if not holds(i, kind, phis[i]["next"], some, True)}

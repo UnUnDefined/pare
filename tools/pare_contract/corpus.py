@@ -73,6 +73,11 @@ class Corpus:
     def children(self, e):
         return [(name, self.places.get((e.file, e.module, name))) for name in e.refers]
 
+    def classes(self, entries=None):
+        """These entries (all jobs without them) in groups that are the same region apart from names, see monomorph_dedup.py."""
+        from pare_contract import monomorph_dedup
+        return monomorph_dedup.classes(self, self.jobs if entries is None else entries)
+
     def llvm(self, e):
         return self.final.get((e.file, e.module, e.function))
 

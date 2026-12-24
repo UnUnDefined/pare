@@ -9,6 +9,8 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod canon_and_smt; // SMT-LIB2 texts, contracts as JSONL, and many questions at once
+
 const CONST: u8 = 0;
 const LIN: u8 = 1;
 const XOR: u8 = 2;
