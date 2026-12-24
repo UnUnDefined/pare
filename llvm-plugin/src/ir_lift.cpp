@@ -1,6 +1,6 @@
 // ir_lift.cpp - from LLVM values and instructions to terms and effects.
 
-#include "contract_internal.h"
+#include "ir_lift.h"
 
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/IntrinsicsX86.h"
@@ -87,6 +87,10 @@ bool Extractor::leaves(const BasicBlock *To) const {
 }
 
 void Extractor::reject(const char *Code, const Twine &Detail, const Instruction *I) {
+  // bN, new in LLVM 23: bits that may carry a pointer, or be poison one by one. No term stands for that.
+  auto Bytes = [](const Value *V) { return V->getType()->isByteOrByteVectorTy(); };
+  if (I && (Bytes(I) || any_of(I->operands(), [&](const Use &U) { return Bytes(U.get()); })))
+    Code = "byte_type";
   auto It = I ? InstId.find(site(I)) : InstId.end();
   Unaccounted.push_back({It == InstId.end() ? -1 : It->second, {Code, Detail.str()}});
 }
@@ -841,11 +845,11 @@ bool Extractor::evalCall(const CallInst &C, Env &E, int Guard) {
   case Intrinsic::ssub_sat: return Simple("ssub_sat", 2);
   case Intrinsic::ushl_sat: return Simple("ushl_sat", 2);
   case Intrinsic::sshl_sat: return Simple("sshl_sat", 2);
-  case Intrinsic::expect: return Simple("freeze", 1);
   // LLVM answers this after us, and what is no number yet can be one by then: is.constant(zext(is.constant(X))) is true,
   // since the inner answer is a number once it is given. So neither 0 nor 1 would be safe to write down, and the
   // answer is left open. What is claimed about the region then holds for both.
   case Intrinsic::is_constant: return Def({manifest(C) ? G.tru() : undefined(1, E.Loop)});
+  case Intrinsic::expect: // no freeze: poison goes through
   case Intrinsic::expect_with_probability:
   case Intrinsic::annotation:
   case Intrinsic::ptr_annotation:
@@ -920,6 +924,183 @@ bool Extractor::member(Type *T, ArrayRef<unsigned> Idx, unsigned &First, unsigne
     return false;
   Count = W.size();
   return true;
+}
+
+// -- undef and poison -------------------------------------------------------------------------
+
+constexpr unsigned MaxCone = 64; // values looked at below one freeze
+
+// An argument of an inlined function that breaks one of these is poison in there, whatever was passed for it.
+static bool narrowed(const Argument &A) {
+  return A.hasAttribute(Attribute::Range) || A.hasAttribute(Attribute::NonNull) || A.hasAttribute(Attribute::Alignment) ||
+         A.hasAttribute(Attribute::NoFPClass);
+}
+
+// The value that V is under another name: these calls hand on their first argument.
+static const Value *passed(const Value *V) {
+  auto *II = dyn_cast<IntrinsicInst>(V);
+  if (!II || II->hasPoisonGeneratingAnnotations())
+    return V;
+  switch (II->getIntrinsicID()) {
+  case Intrinsic::expect:
+  case Intrinsic::expect_with_probability:
+  case Intrinsic::annotation:
+  case Intrinsic::ptr_annotation:
+  case Intrinsic::launder_invariant_group:
+  case Intrinsic::strip_invariant_group: return II->getArgOperand(0);
+  default: return V;
+  }
+}
+
+// Is V never undef (Undef) or never poison? LLVM asks both at once, and then a counter with nuw is lost: it can be poison, but the loop
+// branches on it and is undefined then, which rules out poison. And it is never undef, which nothing else would rule out.
+static bool never(const Extractor &X, const Value *V, bool Undef, SmallPtrSetImpl<const Value *> &Seen) {
+  if (!Seen.insert(V).second || (Undef ? isGuaranteedNotToBeUndef(V) : isGuaranteedNotToBePoison(V)))
+    return true; // seen before: fine as long as nothing on the way back to it is not
+  if (Seen.size() > MaxCone)
+    return false;
+  if (auto *A = dyn_cast<Argument>(V)) {
+    const Value *Up = X.outward(V);
+    return Up != V && (Undef || !narrowed(*A)) && never(X, Up, Undef, Seen);
+  }
+  if (const Value *Up = passed(V); Up != V)
+    return never(X, Up, Undef, Seen);
+  auto *I = dyn_cast<Instruction>(V);
+  if (!I || canCreateUndefOrPoison(cast<Operator>(I), /*ConsiderFlagsAndMetadata=*/!Undef) || (!Undef && I->hasPoisonGeneratingAnnotations()))
+    return false; // flags make poison and not undef
+  return all_of(I->operands(), [&](const Use &U) { return never(X, U.get(), Undef, Seen); });
+}
+
+bool neverPoison(const Extractor &X, const Value *V) {
+  SmallPtrSet<const Value *, 16> Seen, Again;
+  return isGuaranteedNotToBeUndefOrPoison(V) || (never(X, V, false, Seen) && never(X, V, true, Again));
+}
+
+// A promise about the result of a call that breaks nothing: what counts bits is never more than there are.
+static bool harmless(const IntrinsicInst &C) {
+  Intrinsic::ID ID = C.getIntrinsicID();
+  std::optional<ConstantRange> R = C.getRange();
+  if (!R || C.getRetAttributes().getNumAttributes() != 1 || C.hasMetadata(LLVMContext::MD_range) ||
+      !(ID == Intrinsic::ctpop || ID == Intrinsic::ctlz || ID == Intrinsic::cttz))
+    return false;
+  unsigned W = R->getBitWidth();
+  return isUIntN(W, uint64_t(W) + 1) && R->contains(ConstantRange(APInt(W, 0), APInt(W, W) + 1));
+}
+
+// Do the terms say for each way in which V can be undef or poison that it is? `Makers` gets the instructions that can make it
+// so. False as soon as one way has no term: an argument, a loaded value, what a loop carries from turn to turn.
+static bool shown(const Extractor &X, const Env &E, const Value *V, SmallPtrSetImpl<const Value *> &Seen, SmallVectorImpl<const Instruction *> &Makers) {
+  if (!Seen.insert(V).second || neverPoison(X, V) || isa<Constant>(V)) // undef as a constant is a term
+    return true;
+  if (Seen.size() > MaxCone)
+    return false;
+  if (auto *A = dyn_cast<Argument>(V)) {
+    const Value *Up = X.outward(V);
+    return Up != V && !narrowed(*A) && shown(X, E, Up, Seen, Makers);
+  }
+  if (const Value *Up = passed(V); Up != V)
+    return shown(X, E, Up, Seen, Makers);
+  auto *I = dyn_cast<Instruction>(V);
+  auto It = E.Map.find(V);
+  if (!I || It == E.Map.end() || isa<LoadInst>(I))
+    return false;
+  for (int N : It->second)
+    if (X.G[N].A.empty() && !X.G.isConst(N) && !X.isUndef(N))
+      return false; // comes from outside
+  // In an inlined loop the terms of the turns before are no longer at hand.
+  if (!X.foreign(I) && X.LI.getLoopFor(I->getParent()) != (X.L ? X.L : X.Seg ? X.Seg->Around : nullptr))
+    return false;
+  if (auto *P = dyn_cast<PHINode>(I); P && (P->hasPoisonGeneratingFlags() || (!X.foreign(I) && X.LI.isLoopHeader(I->getParent()))))
+    return false;
+  if (isa<SelectInst>(I) && I->hasPoisonGeneratingFlags() && !sink().Float)
+    return false;
+  if (auto *C = dyn_cast<CallBase>(I)) {
+    auto *II = dyn_cast<IntrinsicInst>(C);
+    if (!II || (C->hasPoisonGeneratingAnnotations() && !harmless(*II)))
+      return false;
+    Intrinsic::ID ID = II->getIntrinsicID(); // the readers know when these have no value
+    bool Known = ID == Intrinsic::abs || ID == Intrinsic::ctlz || ID == Intrinsic::cttz || ID == Intrinsic::ushl_sat || ID == Intrinsic::sshl_sat;
+    if (!Known && canCreateUndefOrPoison(cast<Operator>(I), /*ConsiderFlagsAndMetadata=*/false))
+      return false;
+  }
+  if (canCreateUndefOrPoison(cast<Operator>(I)))
+    Makers.push_back(I);
+  return all_of(I->operands(), [&](const Use &U) { return shown(X, E, U.get(), Seen, Makers); });
+}
+
+// Terms are simplified as they are made, and `p & false` is false although it is poison when p is. So whatever can make
+// poison has to be found again below the finished terms, with its flags.
+static bool kept(const Extractor &X, const Env &E, ArrayRef<int> Roots, ArrayRef<const Instruction *> Makers) {
+  const Graph &G = X.G;
+  DenseSet<int> Below;
+  SmallVector<int, 32> Work(Roots.begin(), Roots.end());
+  while (!Work.empty()) {
+    int N = Work.pop_back_val();
+    if (Below.insert(N).second && G[N].Op != "freeze")
+      Work.append(G[N].A.begin(), G[N].A.end());
+  }
+  return all_of(Makers, [&](const Instruction *I) {
+    return all_of(E.Map.find(I)->second, [&](int N) {
+      if (G[N].Op == "not")
+        N = G[N].A[0];
+      bool Flagged = !I->hasPoisonGeneratingFlags() || ((G[N].Flags & Poisons) && (!isa<TruncInst>(I) || G[N].Op == "trunc"));
+      return !G.isConst(N) && Flagged && Below.contains(N);
+    });
+  });
+}
+
+// `select a, b, false` has become `a & b`. The first does not care what b is when a is false, the second does. In more than one
+// bit it stays what it was.
+static int unfolded(Extractor &X, Env &E, const Value *V, int N, unsigned Depth = 0) {
+  auto *S = dyn_cast<SelectInst>(V);
+  if (!S || !V->getType()->isIntegerTy(1) || Depth > 8 || !E.Map.contains(V))
+    return N;
+  Graph &G = X.G;
+  auto Side = [&](const Value *U) {
+    Nodes T;
+    return X.operand(U, E, T) && T.size() == 1 ? unfolded(X, E, U, T[0], Depth + 1) : -1;
+  };
+  int C = Side(S->getCondition()), P = Side(S->getTrueValue()), Q = Side(S->getFalseValue());
+  if (C < 0 || P < 0 || Q < 0)
+    return N;
+  return G.mk("trunc", 1, {G.ite(C, G.mk("zext", 8, {P}), G.mk("zext", 8, {Q}))});
+}
+
+// The terms of a freeze. Of what is undef or poison it makes some value, another one than the next freeze of the same
+// thing may make, and in a loop another one in every turn. So unless there is nothing to choose, each gets a number that no
+// other has. Readers give a freeze a value of its own where its operand has none by its terms, and where terms do not
+// say it (see `shown`) two flags do. They sit on `smax(x, lowest)`, which is x, and of which no bound is read off.
+static Nodes frozen(Extractor &X, const Instruction &I, Env &E, const Nodes &A) {
+  Graph &G = X.G;
+  const Value *V = I.getOperand(0);
+  Nodes N, Of = A;
+  if (neverPoison(X, V)) {
+    for (int T : A)
+      N.push_back(G.mk("freeze", G[T].W, {T}));
+    return N;
+  }
+  if (Of.size() == 1)
+    Of[0] = unfolded(X, E, V, Of[0]);
+  SmallPtrSet<const Value *, 16> Seen;
+  SmallVector<const Instruction *, 8> Makers;
+  bool Said = shown(X, E, V, Seen, Makers) && (A.size() == 1 || G[A[0]].W > 1 || Makers.empty()) && kept(X, E, Of, Makers);
+  int Last = -1;
+  for (const Node &T : G.N)
+    if (T.Op == "freeze")
+      Last = std::max(Last, T.Aux);
+  bool Turning = E.Loop && X.L && !X.Entering;
+  for (int T : Of) {
+    unsigned W = G[T].W;
+    if (Turning && G[T].Inv && X.mentionsUndef(T)) // such terms are made again later, and only what is below them counts then
+      T = X.undefined(W, true);
+    else if (!Said || W > 1)
+      T = G.mk("smax", W, {T, G.cst(APInt::getSignedMinValue(W))}, Said ? 0u : InBounds | MaybeUndef);
+    int R = G.mk("freeze", W, {T}, 0, ++Last);
+    if (Turning && G[R].Op == "freeze")
+      G.N[size_t(R)].Inv = false;
+    N.push_back(R);
+  }
+  return N;
 }
 
 bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
@@ -1049,9 +1230,10 @@ bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
     return Def(N);
   }
   case Instruction::ExtractElement: {
-    auto *C = dyn_cast<ConstantInt>(I.getOperand(1));
-    if (uint64_t K = C ? C->getLimitedValue() : 0; C)
+    if (G.isConst(A[1][0])) { // also one that is only known here, in an inner loop turn by turn
+      uint64_t K = G[A[1][0]].V.getLimitedValue();
       return Def({K < A[0].size() ? A[0][K] : undefined(W[0], E.Loop)});
+    }
     // An index past the end gives poison, and so does this term then: one of the two flags is violated, or
     // the last shift is too long.
     unsigned Total = W[0] * unsigned(A[0].size()), IW = G[A[1][0]].W;
@@ -1060,14 +1242,23 @@ bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
     return Def({G.mk("trunc", W[0], {G.mk("lshr", Total, {pack(A[0]), At})})});
   }
   case Instruction::InsertElement: {
-    auto *C = dyn_cast<ConstantInt>(I.getOperand(2));
     Nodes N = A[0];
-    if (!C) { // past the end LLVM promises nothing. Here nothing is replaced then.
-      for (size_t J = 0; J < N.size(); ++J)
-        N[J] = G.ite(G.mk("eq", 1, {A[2][0], G.cst(G[A[2][0]].W, J)}), A[1][0], N[J]);
+    int At = A[2][0];
+    if (!G.isConst(At)) {
+      // An index past the end makes the whole vector poison, and so are these terms then: the sum wraps although it says
+      // it does not. If every index of this width is a lane there is nothing to say.
+      unsigned IW = G[At].W;
+      uint64_t Lanes = IW < 32 ? std::min<uint64_t>(N.size(), uint64_t(1) << IW) : N.size();
+      APInt Up(IW, 0);
+      if (IW >= 32 || N.size() < uint64_t(1) << IW) {
+        Up = APInt(IW, 0) - APInt(IW, N.size());
+        At = G.mk("add", IW, {At, G.cst(Up)}, NUW);
+      }
+      for (uint64_t J = 0; J < Lanes; ++J)
+        N[J] = G.ite(G.mk("eq", 1, {At, G.cst(Up + APInt(IW, J))}), A[1][0], N[J]);
       return Def(N);
     }
-    if (uint64_t K = C->getLimitedValue(); K < N.size())
+    if (uint64_t K = G[At].V.getLimitedValue(); K < N.size())
       N[K] = A[1][0];
     else
       for (int &X : N)
@@ -1082,12 +1273,8 @@ bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
                                             : A[1][size_t(K) - A[0].size()]);
     return Def(N);
   }
-  case Instruction::Freeze: {
-    Nodes N;
-    for (int X : A[0])
-      N.push_back(G.mk("freeze", G[X].W, {X}));
-    return Def(N);
-  }
+  case Instruction::Freeze:
+    return Def(frozen(*this, I, E, A[0]));
   case Instruction::Select: {
     Nodes N;
     for (unsigned J = 0; J < W.size(); ++J)
@@ -1125,8 +1312,11 @@ bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
   }
 }
 
-// The range the compiler was told a value lies in.
+// The range the compiler was told a value lies in, if it does. A value outside it is poison, which is not undefined behaviour yet:
+// a freeze makes any number of it. Only noundef rules that out. LICM and others keep `range` and drop `noundef`.
 std::optional<ConstantRange> Extractor::rangeOf(const Value *V) {
+  if (!isGuaranteedNotToBeUndefOrPoison(V))
+    return std::nullopt;
   if (auto *A = dyn_cast<Argument>(V)) {
     if (Attribute At = A->getAttribute(Attribute::Range); At.isValid())
       return At.getRange();
