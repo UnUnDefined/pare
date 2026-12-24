@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of the kernel families of `llvm-plugin/pare_x86_ext.cpp` and `tools/pare_opt_x86_ext`.
 
-    python3 -B tools/test_pare_opt_x86_ext.py [Class ...]
+    python3 -B tools/test_pare_opt_x86_ext.py [--fast] [Class ...]
 
     Proofs     every loop of a small Rust library is planned with all its proofs; claims that were changed must be refused
     Exact      that library, lowered: the same bytes as rustc's own code. Every alignment up to 31, 0 to 256 turns, next to pages
@@ -12,8 +12,13 @@
     Nothing    without a plan the compiler gives the same file as without the plugin
     Sanitized  the plugin built with ASan and UBSan over both libraries
 
-At most two processes at a time. Proofs are remembered on disk: the first run takes several minutes (and the copy kernel, once, the
-better part of an hour), later ones about three.
+As many processes at a time as the CPU gate grants (EVIS_WORKERS, PARE_WORKERS), else two. Proofs are remembered on disk: the first run takes
+several minutes (and the copy kernel, once, the better part of an hour in a single process), later ones about three.
+
+EVIS_TEST_TIER=fast, or --fast: the inner loop, below 25 seconds once its proofs are remembered. Four loops, which between them need every kind of
+proof, and the copy kernel are planned with all their proofs. Every loop is still compiled, lowered and compared, with fewer lengths, and there are
+fewer random loops and changed plans. Left out: `Meaning`, and the two tests that ask solvers about claims and code that were spoiled. If the copy
+proof is not remembered, the fast tier says so and does not start it. The default is `full`, and that is what counts before a merge.
 """
 import concurrent.futures
 import copy
@@ -38,7 +43,11 @@ from pare_x86_core import model_check, solver  # noqa: E402
 
 WORK = ROOT / "target/pare-opt-x86-ext-test"
 HERE = TOOLS / "pare_opt_x86_ext"
-JOBS = min(2, int(os.environ.get("PARE_JOBS", 2)))
+JOBS = proofs.workers()
+TIER = "fast" if "--fast" in sys.argv[1:] and __name__ == "__main__" else os.environ.get("EVIS_TEST_TIER") or "full"
+if TIER not in ("fast", "full"):
+    raise SystemExit(f"EVIS_TEST_TIER is fast or full, not {TIER}")
+FAST = TIER == "fast"
 PAGES = 3
 U64, PTR = ctypes.c_uint64, ctypes.c_void_p
 LIB = {"LD_LIBRARY_PATH": str(kernels.LLVM.parent / "lib")}
@@ -61,6 +70,9 @@ SHAPES = {
     "last_and_count": (1, 0, 1, 0, 0, (0, 1)),
 }
 COPIES = {x for x in SHAPES if x.startswith("copy_")}
+# What gets all its proofs. In the fast tier: tables, floats, several bytes for one, and data that ends the loop (`page`); and the copies, which share one proof
+PLANNED = COPIES | {"table256", "axpy4", "gray", "until_zero"} if FAST else set(SHAPES)
+full_only = unittest.skipIf(FAST, "only in the full tier")
 FLOATS = {x for x, s in SHAPES.items() if s[4] in (1, 2)}
 BAD = {"bad_running_sum": (4, 0, 4, 0, 1, (0,)), "bad_prefix": (1, 0, 0, 0, 0, (0,)), "bad_pack": (1, 0, 1, 0, 0, (0,)), "bad_histogram": (0, 64, 1, 0, 0, (0,)),
        "bad_volatile": (1, 0, 1, 0, 0, (0,)), "bad_varint": (1, 0, 1, 1, 0, (0,)), "bad_hash": (1, 0, 1, 0, 0, (0,)),
@@ -246,13 +258,31 @@ def driver():
     return so
 
 
+def copies_are_proved():
+    """The fast tier does not begin a proof that takes the better part of an hour."""
+    return not FAST or len(proofs.copy_known()) == len(proofs.COPY)
+
+
+NO_COPY = "the proof of the copy kernel is not remembered here. The full tier makes it"
+
+
 @once
 def planned():
-    """(entries, evidence, rows) with every loop at its best number of turns, and the copies by the copy kernel"""
+    """(entries, evidence, rows) with every loop of PLANNED at its best number of turns, and the copies by the copy kernel"""
     names = lambda s: lambda x: x["function"] in s  # noqa: E731
-    a = planner.make(*surveyed(), JOBS, names((set(SHAPES) | set(BAD)) - COPIES), force="any")
-    b = planner.make(*surveyed(), JOBS, names(COPIES), force=0)
+    a = planner.make(*surveyed(), JOBS, names((PLANNED | set(BAD)) - COPIES), force="any")
+    b = planner.make(*surveyed(), JOBS, names(COPIES if copies_are_proved() else ()), force=0)
     return a[0] + b[0], {**a[1], **b[1]}, a[2] + b[2]
+
+
+@once
+def fitting():
+    """An entry that fits for every loop. In the fast tier those that are not planned have no proof, which a test of the plugin does not need."""
+    out = {e["function"]: {k: v for k, v in e.items() if k != "digest"} for e in planned()[0]}
+    for w in (0, *reversed(WIDTHS)) if FAST else ():
+        for e in unproved(surveyed()[1], w, (COPIES if not w else set(SHAPES) - COPIES) - set(out)):
+            out.setdefault(e["function"], e)
+    return list(out.values())
 
 
 # -- proofs ------------------------------------------------------------------------------------------------------------------
@@ -317,7 +347,7 @@ def broken_code(job):
 class Proofs(unittest.TestCase):
     def test_every_loop_is_planned_with_all_its_proofs(self):
         entries, evidence, rows = planned()
-        self.assertEqual({e["function"] for e in entries}, set(SHAPES), [r for r in rows if r["why"]])
+        self.assertEqual({e["function"] for e in entries}, PLANNED if copies_are_proved() else PLANNED - COPIES, [r for r in rows if r["why"]])
         for e in entries:
             x = evidence[e["proof"]]
             kinds = {p["name"].split()[0] for p in x["proofs"]}
@@ -327,21 +357,24 @@ class Proofs(unittest.TestCase):
 
     def test_copies_are_an_option(self):
         """The copy kernel is proved, but it made a decompressor slower. Nobody gets it without asking."""
+        if not copies_are_proved():
+            self.skipTest(NO_COPY)
         by = {copies: {r["function"]: r for r in planner.make(*surveyed(), JOBS, lambda x: x["function"] == "copy_window", copies=copies)[2]} for copies in (False, True)}
         self.assertIn("--copies", by[False]["copy_window"]["why"])
         self.assertEqual((by[True]["copy_window"]["why"], by[True]["copy_window"]["lanes"]), ("", 0))
 
     def test_no_byte_that_nobody_needs_spoils_others(self):
         source = WORK / "random_lint.rs"
-        source.write_text(random_library(4, 160)[0])
+        source.write_text(random_library(4, 40 if FAST else 160)[0])
         blocks = 0
         for folder in (surveyed()[1], survey(source, WORK / "random_lint", contracts=False)[1]):
             for m in kernels.survey(folder):
                 text = run([kernels.LLVM / "opt", "-S", "-passes=verify", m["blocks"], "-o", "-"], LIB).stdout
                 blocks += text.count("define i32 @pare_ext_")
                 self.assertEqual(spoiled(text), [])
-        self.assertGreater(blocks, 300)
+        self.assertGreater(blocks, 200 if FAST else 300)
 
+    @full_only
     def test_changed_claims_are_refused(self):
         """A turn that is described wrongly must fail against the contract or in one of the proofs."""
         jobs = []
@@ -369,6 +402,7 @@ class Proofs(unittest.TestCase):
         with self.assertRaisesRegex(solver.Reject, "read what it wrote"):
             list(proofs.page_queries(turns.Turn(json.dumps(d)), spec))
 
+    @full_only
     def test_broken_blocks_are_not_proved(self):
         """One instruction at a time, in several blocks, reads another register."""
         jobs, rng = [], random.Random(5)
@@ -450,11 +484,11 @@ def exact(test, a, b, shapes, last=256, seed=1):
 
 class Exact(unittest.TestCase):
     def test_the_proved_library(self):
-        so, log = lowered(loops(), "proved", planned()[0])
+        so, log = lowered(loops(), "proved", fitting())
         self.assertEqual({k: {a for a, _ in v} for k, v in log.items()}, dict.fromkeys(SHAPES, {"lowered"}), log)
         self.assertNotEqual(text_of(so), text_of(plain()))
-        calls, nans = exact(self, plain(), so, {**SHAPES, **BAD})
-        self.assertGreater(calls, 1_000_000)
+        calls, nans = exact(self, plain(), so, {**SHAPES, **BAD}, last=70 if FAST else 256)
+        self.assertGreater(calls, 200_000 if FAST else 1_000_000)
         self.assertLessEqual(set(nans), FLOATS)
         print(f"\n  {calls:,} calls in {len(SHAPES)} loops; NaNs with other bits: {nans or 'none'}")
 
@@ -465,16 +499,16 @@ class Exact(unittest.TestCase):
             entries = unproved(surveyed()[1], w, SHAPES)
             so, log = lowered(loops(), f"w{w}", entries)
             self.assertEqual({a for v in log.values() for a, _ in v}, {"lowered"}, log)
-            total[w] = len(entries), exact(self, plain(), so, {n: SHAPES[n] for n in log}, last=100, seed=w)[0]
+            total[w] = len(entries), exact(self, plain(), so, {n: SHAPES[n] for n in log}, last=40 if FAST else 100, seed=w)[0]
         self.assertGreater(min(n for n, _ in total.values()), 15, total)
         print("\n  turns at once: (loops, calls)", total)
 
 
 class Random(unittest.TestCase):
-    SEEDS = (1, 2)
+    SEEDS = (1,) if FAST else (1, 2)
 
     def test_random_loops(self):
-        count, by, calls = 160, {}, 0
+        count, by, calls = 40 if FAST else 160, {}, 0
         for seed in self.SEEDS:
             text, shapes = random_library(seed, count)
             source = WORK / f"random{seed}.rs"
@@ -486,12 +520,13 @@ class Random(unittest.TestCase):
                 self.assertEqual({x for v in log.values() for x, _ in v} - {"lowered"}, set(), log)
                 if log:
                     by[w] = by.get(w, 0) + len(log)
-                    calls += exact(self, a, so, {n: shapes[n] for n in log}, last=80, seed=seed * 100 + w)[0]
+                    calls += exact(self, a, so, {n: shapes[n] for n in log}, last=40 if FAST else 80, seed=seed * 100 + w)[0]
         print(f"\n  {calls:,} calls; loops lowered by turns at once: {by}")
-        self.assertGreater(sum(by.values()), 300)
-        self.assertGreater(min(by[w] for w in WIDTHS), 40)
+        self.assertGreater(sum(by.values()), 40 if FAST else 300)
+        self.assertGreater(min(by[w] for w in WIDTHS), 5 if FAST else 40)
 
 
+@full_only
 class Meaning(unittest.TestCase):
     def test_instructions(self):
         """Those of the test library and those of the benchmark surveys that exist and belong to this version of the plugin."""
@@ -507,7 +542,7 @@ class Refusals(unittest.TestCase):
     def test_loops_that_are_nearly_right(self):
         """The plugin does not understand them, the planner does not plan them, and an entry made by hand is skipped."""
         self.assertEqual({e["function"] for e in planned()[0]} & set(BAD), set())
-        like, hashes = {e["function"]: e for e in planned()[0]}, {}
+        like, hashes = {e["function"]: e for e in fitting()}, {}
         for m in kernels.survey(surveyed()[1]):
             hashes.update(m["functions"])
             headers = {x["function"]: x["header"] for x in m["loops"] if x["function"] in BAD}
@@ -523,7 +558,7 @@ class Refusals(unittest.TestCase):
         """Every digest, and everything that the plugin looks up. Nothing at all may be lowered then."""
         d = WORK / "plans"
         d.mkdir()
-        kernels.write_plan(d / "good.json", planned()[0])
+        kernels.write_plan(d / "good.json", fitting())
         plan = json.loads((d / "good.json").read_text())
 
         def edit(fn):
@@ -532,6 +567,8 @@ class Refusals(unittest.TestCase):
             return p
         cases = {"lanes": edit(lambda p: p["entries"][0].update(lanes=4)), "dropped": edit(lambda p: p["entries"].pop()), "kernels": edit(lambda p: p.update(kernels="0" * 64)), "version": edit(lambda p: p.update(version=2)),
                  "top": edit(lambda p: p.update(digest="0" * 64)), "unproved": edit(lambda p: p["entries"][0].pop("proof")), "not_json": None}
+        if FAST:
+            cases = {k: cases[k] for k in ("lanes", "kernels", "top")}
         with concurrent.futures.ThreadPoolExecutor(JOBS) as threads:
             jobs = {}
             for name, p in cases.items():
@@ -544,10 +581,12 @@ class Refusals(unittest.TestCase):
 
     def test_entries_that_do_not_fit_are_skipped(self):
         """These plans are sealed correctly. What they say is wrong."""
-        by = {e["function"]: {k: v for k, v in e.items() if k != "digest"} for e in planned()[0]}
+        by = {e["function"]: e for e in fitting()}
         a, c = by["gray"], by["copy_back"]
         cases = {"hash": {**a, "ir": "0" * 64}, "header": {**a, "header": 99}, "not_a_loop": {**a, "header": 0}, "turn": {**a, "turn": by["upper"]["turn"]}, "kind": {**a, "kind": "magic"}, "copy_kind": {**a, "kind": "copy"},
                  "no_lanes": {**a, "lanes": 0}, "three": {**a, "lanes": 3}, "many": {**a, "lanes": 64}, "gray_as_copy": {**a, "kind": "copy", "lanes": 0}, "copy_as_lanes": {**c, "lanes": 32}}
+        if FAST:
+            cases = {k: cases[k] for k in ("hash", "turn", "three", "copy_as_lanes")}
         with concurrent.futures.ThreadPoolExecutor(JOBS) as threads:
             jobs = {name: threads.submit(lowered, loops(), f"entry_{name}", [e]) for name, e in cases.items()}
             for name, j in jobs.items():
@@ -559,7 +598,7 @@ class Refusals(unittest.TestCase):
         contracts, found = survey(loops(), WORK / "old_survey", cpu="x86-64-v2")
         self.assertEqual(planner.make(contracts, found, JOBS, force="any")[0], [])
         hashes = {k: v for m in kernels.survey(found) for k, v in m["functions"].items()}
-        so, log = lowered(loops(), "old", [{**{k: v for k, v in e.items() if k != "digest"}, "ir": hashes[e["function"]]} for e in planned()[0]], cpu="x86-64-v2")
+        so, log = lowered(loops(), "old", [{**{k: v for k, v in e.items() if k != "digest"}, "ir": hashes[e["function"]]} for e in fitting()], cpu="x86-64-v2")
         self.assertEqual({x for s in log.values() for x, _ in s}, {"skipped"}, log)
         self.assertEqual(text_of(so), text_of(rustc(loops(), WORK / "old_plain", cpu="x86-64-v2")))
 
@@ -587,7 +626,7 @@ class Sanitized(unittest.TestCase):
         so = kernels.plugin(ROOT / "target/pare-x86-ext-asan", True)
         runtime = run(["g++", "-print-file-name=libasan.so"]).stdout.strip()
         clean = {**LIB, "LD_PRELOAD": runtime, "ASAN_OPTIONS": "detect_leaks=0:alloc_dealloc_mismatch=0:detect_container_overflow=0:halt_on_error=1", "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"}
-        text, _ = random_library(3, 120)
+        text, _ = random_library(3, 30 if FAST else 120)
         (WORK / "random3.rs").write_text(text)
         seen = set()
         for source in (loops(), WORK / "random3.rs"):
@@ -601,7 +640,7 @@ class Sanitized(unittest.TestCase):
                 self.assertNotRegex(r.stderr, "Sanitizer|runtime error")
                 wrote.append([(p.suffix, p.read_bytes()) for p in sorted((d / f"{source.stem}_{arm}").iterdir())])
             self.assertEqual(*wrote)
-            for w in (0, 8, 32):
+            for w in (0, 32) if FAST else (0, 8, 32):
                 entries = unproved(d / f"{source.stem}_real", w)
                 plans = {"good": entries, "wrong": [{**e, "turn": entries[i - 1]["turn"], "header": e["header"] + i % 2} for i, e in enumerate(entries)]}
                 for name, some in plans.items():
@@ -631,4 +670,4 @@ def tearDownModule():
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main(argv=[x for x in sys.argv if x != "--fast"], verbosity=2)

@@ -21,12 +21,16 @@ Not proved, only tested: that LLVM compiles a block next to other code to the sa
 two areas have nothing in common). `test_pare_opt_x86_ext.py` compares some hundred random loops with rustc's own code for that reason.
 """
 import concurrent.futures
+import functools
 import hashlib
 import json
+import multiprocessing
+import os
 import random
 import re
 import struct
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -41,7 +45,12 @@ from pare_opt_x86_ext.machine import I, M, X, Z3  # noqa: E402
 from pare_x86_core import elf, solver  # noqa: E402
 from pare_x86_core.solver import bv, conj, disj, extract, from_bytes, require  # noqa: E402
 
-JOBS = 2
+try:  # results that all worktrees share. This module works without it
+    from evis_cache import artifact_cache, config as evis_cache_config
+except ImportError:
+    artifact_cache = evis_cache_config = None
+
+JOBS = None  # processes at once. A caller that sets a number means it. Else see `workers`
 solver.default_jobs = lambda: 1  # whole proofs run side by side
 MOST = 1 << 56  # turns: `turnsOf` in the plugin
 ONE = bv(1, 1)
@@ -60,16 +69,80 @@ def key(files):
     return h.hexdigest()
 
 
+def workers():
+    """How many processes may run at once: JOBS if somebody has set it, else what the CPU gate granted, else two."""
+    if JOBS:
+        return JOBS
+    for name in ("EVIS_WORKERS", "PARE_WORKERS", "PARE_JOBS"):
+        if (os.environ.get(name) or "").isdigit() and int(os.environ[name]) > 0:
+            return int(os.environ[name])
+    return 2
+
+
+def publish(path, text):
+    """The file is there as a whole or not at all, also when two processes write it at the same time or one of them is stopped."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, new = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(new, path)
+    except BaseException:
+        Path(new).unlink(missing_ok=True)
+        raise
+
+
+def reread(path):
+    """The JSON in this file, or None if there is none. Half a file, from before `publish`, is none."""
+    try:
+        return json.loads(Path(path).read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def _place(name, subject, files):
+    return machine.OUT / "proofs" / kernels.sha(json.dumps([key(files), name, subject], sort_keys=True))[:32]
+
+
+@functools.lru_cache(None)
+def _code():
+    """One hash over every file of tools/ that a proof here may load. `key` names only those that this package is made of."""
+    tools, h = ROOT / "tools", hashlib.sha256()
+    for f in sorted({Path(kernels.__file__), tools / "pare_alive2/noundef_gate.py", *HERE, *(f for d in ("pare_contract", "pare_x86_audit", "pare_x86_core", "pare_x86_codec_opt", "pare_x86_math_synth") for f in (tools / d).glob("*.py"))}):
+        h.update(f"{f.relative_to(tools)} {hashlib.sha256(f.read_bytes()).hexdigest()}\n".encode())
+    return h.hexdigest()
+
+
+def _question(name, subject, files):
+    """For the shared cache. It believes its caller, and other worktrees read it, so everything that has a say stands here: the question, all code
+    that proves, both solvers."""
+    return ["proof", name, subject, key(files), _code(), evis_cache_config.solver_fingerprint()]
+
+
+def known(name, subject, files=HERE):
+    """What was proved about this subject by these very files, here or in another worktree. Else None."""
+    path = _place(name, subject, files)
+    row = reread(path)
+    if row is None and artifact_cache is not None and evis_cache_config.enabled():
+        row = artifact_cache.get("x86-ext", _question(name, subject, files))
+        if not (isinstance(row, dict) and row.get("name") == name and row.get("proved") is True):
+            return None
+        publish(path, json.dumps(row))
+    return row
+
+
 def remembered(name, subject, prove, files=HERE):
-    """The answer of `prove` for this subject, from the disk if these very files gave it before. Only what is proved is kept."""
-    path = machine.OUT / "proofs" / kernels.sha(json.dumps([key(files), name, subject], sort_keys=True))[:32]
-    if path.exists():
-        return json.loads(path.read_text())
+    """The answer of `prove` for this subject, or what `known` says. Only what is proved is kept."""
+    row = known(name, subject, files)
+    if row is not None:
+        return row
     r = prove()
     row = {"name": name, "proved": r.verified, "queries": r.details.get("queries", 0), "seconds": round(r.elapsed_ms / 1000, 1), "why": str(r.details.get("error") or r.details.get("failed") or "")}
     if r.verified:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(row))
+        publish(_place(name, subject, files), json.dumps(row))
+        if artifact_cache is not None and evis_cache_config.enabled():
+            artifact_cache.put("x86-ext", _question(name, subject, files), row)
     return row
 
 
@@ -596,24 +669,51 @@ def page(text, spec):
 
 # -- the copy kernel ----------------------------------------------------------------------------------------------------
 
-def copy_part(what):
-    """`kCopy` is the kernel of `pare_x86_codec_opt`, and that one is proved by induction for all lengths: for each distance below 32 by
-    itself, and for all others together ("far"). "cases": there are no other distances."""
+def _copy_kernel():
+    """(the kernel, its machine code, the files that prove it). `kCopy` in the plugin has to be this very kernel."""
     from pare_x86_codec_opt import lz77_synth, smt_verify
     kernel = lz77_synth.synth_lz77_copy_avx2()
     code, _ = elf.assemble("copy", kernels.copy_text())
     require(code == kernel.code_bytes, "kCopy is not the kernel that synth_lz77_copy_avx2 makes")
+    return kernel, code, (Path(smt_verify.__file__), Path(lz77_synth.__file__))
+
+
+def copy_part(what):
+    """`kCopy` is the kernel of `pare_x86_codec_opt`, and that one is proved by induction for all lengths: for each distance below 32 by
+    itself, and for all others together ("far"). "cases": there are no other distances."""
+    from pare_x86_codec_opt import smt_verify
+    kernel, code, files = _copy_kernel()
     task = ("cases", kernel, None, ()) if what == "cases" else ("inductive", kernel, None if what == "far" else what, ())
-    return remembered(f"copy {what}", hashlib.sha256(code).hexdigest(), lambda: solver.conclude(f"copy {what}", lambda: smt_verify.build_queries([task], 1), {}, budget_ms=120000),
-                      (Path(smt_verify.__file__), Path(lz77_synth.__file__)))
+    return remembered(f"copy {what}", hashlib.sha256(code).hexdigest(), lambda: solver.conclude(f"copy {what}", lambda: smt_verify.build_queries([task], 1), {}, budget_ms=120000), files)
 
 
-COPY = ("cases", "far", *range(32))
+COPY = (*range(1, 16), "far", *range(16, 32), 0, "cases")  # the longest first, so that no process is left with one of them in the end
+
+
+def copy_known():
+    """{part: its row} for all parts that need no solver any more."""
+    _, code, files = _copy_kernel()
+    subject = hashlib.sha256(code).hexdigest()
+    return {x: row for x in COPY if (row := known(f"copy {x}", subject, files)) is not None}
+
+
+def _copy_worker(what):
+    machine.quiet()
+    return copy_part(what)
 
 
 def copy():
-    """The copy kernel for every length and every distance. The first time this takes the better part of an hour."""
-    rows = [copy_part(x) for x in COPY]
+    """The copy kernel for every length and every distance: 34 proofs that do not depend on each other, `workers()` at a time. In a single process
+    the first time takes the better part of an hour. Every part is kept as soon as it is proved."""
+    done = copy_known()
+    todo = [x for x in COPY if x not in done]
+    n = min(workers(), len(todo))
+    if n > 1:
+        with concurrent.futures.ProcessPoolExecutor(n, mp_context=multiprocessing.get_context("forkserver")) as pool:
+            done.update(zip(todo, pool.map(_copy_worker, todo)))
+    else:
+        done.update((x, copy_part(x)) for x in todo)
+    rows = [done[x] for x in COPY]
     return {"name": "copy", "proved": all(r["proved"] for r in rows), "queries": sum(r["queries"] for r in rows), "seconds": round(sum(r["seconds"] for r in rows), 1),
             "why": "; ".join(f"{r['name']}: {r['why']}" for r in rows if not r["proved"])}
 
