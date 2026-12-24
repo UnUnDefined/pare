@@ -10,6 +10,7 @@ the one way of `evis_contract.fp_lemmas.canonical_fp_node`: x - y as x + (-y), s
 Z3 both prove each of these steps with real rounding. The two sides are the same number or a NaN each, but not always the same NaN. So this is
 only allowed where nobody looks at the bits of a NaN that arithmetic made: `turn_observes_nan_payload` for the turn, `nan_bits_decide` for
 machine code. A sign that is put on or taken off is a real change of one bit in both ways of writing, so that -(-x) is x needs nobody's leave.
+The order of two factors is such a lemma too: of two NaNs the processor hands on the first one. Whoever is not loose keeps it.
 """
 import contextlib
 import fractions
@@ -18,7 +19,7 @@ import math
 import struct
 
 import z3 as z
-from evis_contract.fp_lemmas import canonical_fp_node, product_sign
+from evis_contract.fp_lemmas import COMMUTES, canonical_fp_node, product_sign
 from pare_x86_core.solver import extract
 
 # LLVM's predicates by number, in terms of three relations: (less x y | less y x | equal | unordered), a sum of 1, 2, 4, 8
@@ -114,8 +115,8 @@ class OnZ3:
     def ite(self, c, a, b): return z.If(c == z.BitVecVal(1, 1), a, b)
 
     def ieee(self, name, w, args):
-        """An operation on floating-point numbers: a function of which nothing is known but its name, and that some do not care about
-        the order of their first two operands. The smaller one goes first; every such function can be written like that."""
+        """An operation on floating-point numbers: a function of which nothing is known but its name, and if the encoder is loose that some do
+        not care about the order of their first two operands. The smaller one goes first; every such function can be written like that."""
         if not self.loose:
             return self.call(name, w, args)
         given, asked, product, negative = args, name, False, False
@@ -127,8 +128,10 @@ class OnZ3:
 
     def call(self, name, w, args, product=False):
         """`product`: the first two factors are put in order without a sign, and then the first one gets it."""
-        if name in COMMUTE:
+        if self.loose and name in COMMUTE:
             a, b = args[:2]
+            if not a.eq(b):
+                self.lemmas.add(COMMUTES[name])
             args = [z.If(z.ULE(a, b), a, b), z.If(z.ULE(a, b), b, a), *args[2:]]
         if product:
             args[0] = self.xor(args[0], self.const(w, 1 << w - 1))
@@ -166,7 +169,10 @@ class OnTerms:
         product = negative = False
         if self.loose and name in SPELLED:
             name, args, product, negative = spelled(self, name, w, args)
-        args = [*order(self, *args[:2]), *args[2:]] if name in COMMUTE else args
+        if self.loose and name in COMMUTE:
+            if args[0] is not args[1]:
+                self.lemmas.add(COMMUTES[name])
+            args = [*order(self, *args[:2]), *args[2:]]
         sign = self.b.const(w, 1 << w - 1) if product or negative else None
         if product:
             args[0] = self.xor(args[0], sign)
@@ -393,7 +399,7 @@ def fused(x, y, t, w):
     return (math.inf if whole >= two ** most else float(whole)) * (1 if exact > 0 else -1)
 
 
-COMMUTE = ("fadd", "fmul", "fma")  # except for the choice between two NaNs, which LLVM leaves open
+COMMUTE = ("fadd", "fmul", "fma")  # except for the choice between two NaNs. LLVM leaves it open and the processor does not, so only for `loose`
 
 
 def compare(on, relation, x, y):

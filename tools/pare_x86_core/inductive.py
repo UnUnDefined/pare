@@ -447,7 +447,7 @@ class RegionEnv(X.Env):
             if not (z.is_bv_value(top) and 0 < bits <= 9):
                 continue
             start = (start + (top.as_long() << bits)) & X.MASK64     # an aligned start is folded in
-            if start >= len(r.data):
+            if start + n > len(r.data):     # not even index 0 is inside, and the bound below would wrap around
                 continue
             low = extract(bits - 1, 0, index)
             self.ctx.identities.append(addr == r.base + bv(start) + z.ZeroExt(64 - bits, low))
