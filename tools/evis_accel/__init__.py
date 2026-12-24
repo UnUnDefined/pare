@@ -7,6 +7,12 @@
   samples    `Inputs.column`, `truth` and `where` of terms.py and `verify.falsified` run in Rust (src/lib.rs)
   size       `laws.Reader.size` remembers what it found out about a term (remember.py). Plain Python, no Rust
 
+Three more functions of the library are for whoever wants them, installed or not. Each has a twin in Python that says the same:
+
+  falsified_batch     fast_filter.bv_falsified_batch, many questions in one call
+  canon_smt2_hash     canon_smt2.canonical_smt2 with the SHA-256 and the BLAKE2b of the result. canon_smt2.py uses it by itself if the library is there
+  struct_hash_jsonl   monomorph_dedup.rough of each contract of a JSONL text
+
 What runs in Rust is not trusted with a proof. Samples only refuse claims and choose what to try. The one exception is
 `verify.satisfiable`, where a sample that meets the hypotheses shows that they have a model.
 """
@@ -37,7 +43,7 @@ _live = weakref.WeakSet()  # all arenas
 
 def build():
     """Compile if there is no library, or an older one."""
-    sources = HERE / "src/lib.rs", HERE / "build.sh"
+    sources = HERE / "src/lib.rs", HERE / "src/canon_and_smt.rs", HERE / "build.sh"
     if not LIBRARY.exists() or LIBRARY.stat().st_mtime < max(s.stat().st_mtime for s in sources):
         subprocess.run(["bash", HERE / "build.sh"], check=True, stdout=subprocess.DEVNULL)
     return LIBRARY
@@ -50,7 +56,9 @@ def library():
         p, n, i = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32
         for name, result, args in (("arena_new", p, []), ("arena_free", None, [p]), ("batch_new", p, []), ("batch_free", None, [p]), ("table", n, [p, p, n]), ("push", n, [p, p, n]),
                                    ("give", None, [p, i, i, n, p, p, n, ctypes.c_int]), ("falsified", ctypes.c_int, [p, p, n, i, p, n, p]),
-                                   ("where", ctypes.c_int, [p, p, n, p, n, p, p]), ("column", ctypes.c_int, [p, p, n, i, p, p, p])):
+                                   ("where", ctypes.c_int, [p, p, n, p, n, p, p]), ("column", ctypes.c_int, [p, p, n, i, p, p, p]),
+                                   ("fast_falsify_batch", ctypes.c_int, [p, p, n, p, n, n, p, p, p]), ("canon_smt2_hash", ctypes.c_int, [p, n, p, n, p, p, p]),
+                                   ("struct_hash_jsonl", ctypes.c_int64, [p, n, p, n])):
             f = getattr(_lib, "evis_" + name)
             f.restype, f.argtypes = result, args
     return _lib
@@ -186,6 +194,41 @@ def falsified(b, hyps, goal):
         if r < 2:
             return r == 1
         batch.supply(r, [goal, *hyps])
+
+
+def falsified_batch(b, pairs):
+    """[falsified(b, hypotheses, goal) for each pair], in one call."""
+    if not pairs:
+        return []
+    s = b.samples
+    batch = s.__dict__.get("native") or _of(b)
+    asked, terms_ = array("I"), {}
+    for hyps, goal in pairs:
+        asked.extend((goal.id, len(hyps), *(h.id for h in hyps)))
+        terms_[goal.id] = goal
+        terms_.update((h.id, h) for h in hyps)
+    out, done = ctypes.create_string_buffer(len(pairs)), (ctypes.c_size_t * 2)()
+    while True:
+        r = batch.lib.evis_fast_falsify_batch(batch.arena.pointer, batch.pointer, len(s.rows), asked.buffer_info()[0], len(asked), len(pairs), out, done, _need)
+        if r < 2:
+            return [x == 1 for x in out.raw]
+        batch.supply(r, list(terms_.values()))
+
+
+def canon_smt2_hash(text):
+    """(canonical bytes, SHA-256, BLAKE2b of 32 bytes, both as hex) of an SMT-LIB2 text, or None if it has no canonical form."""
+    data = text.encode()
+    out, n, sha, b2b = ctypes.create_string_buffer(len(data) or 1), ctypes.c_size_t(), ctypes.create_string_buffer(32), ctypes.create_string_buffer(32)
+    if library().evis_canon_smt2_hash(data, len(data), out, len(data), ctypes.byref(n), sha, b2b):
+        return None
+    return ctypes.string_at(out, n.value), sha.raw.hex(), b2b.raw.hex()
+
+
+def struct_hash_jsonl(data):
+    """The rough hash of each line of these bytes that is not empty, 0 for one that is no contract."""
+    most = data.count(b"\n") + 1
+    out = (ctypes.c_uint64 * most)()
+    return out[:library().evis_struct_hash_jsonl(data, len(data), out, most)]
 
 
 def where(self, ts):

@@ -68,7 +68,8 @@ def _stamp(file):
 def _outside():
     """Files that are not in this package and have a say in every answer. Those that are missing cannot have one."""
     tools = HERE.parent
-    some = [*tools.glob("evis_cache/*.py"), *(tools / "evis_accel" / f for f in ("__init__.py", "remember.py", "src/lib.rs")), *tools.parent.glob("src/scan/*.rs"), tools.parent / "src/bin/pare-scan.rs"]
+    some = [*tools.glob("evis_cache/*.py"), *tools.glob("evis_contract/*.py"), tools / "pare_alive2/noundef_gate.py",
+            *(tools / "evis_accel" / f for f in ("__init__.py", "remember.py", "src/lib.rs", "src/canon_and_smt.rs")), *tools.parent.glob("src/scan/*.rs"), tools.parent / "src/bin/pare-scan.rs"]
     return sorted(f for f in some if f.is_file())
 
 

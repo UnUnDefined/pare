@@ -824,8 +824,23 @@ class Paid(Builder):
         self.samples = Inputs(self.samples.rows)
         self.paid = 0  # terms
         self.made, self.opposite, self.redone = {name: {} for name in self.ONCE}, {}, {}
+        self.applied, self.numbers = {}, {}
 
     and_, or_, eq, ult = map(_once, ONCE)
+
+    def const(self, w, v):
+        t = self.numbers.get((w, v))
+        if t is None:
+            t = self.numbers[w, v] = Builder.const(self, w, v)
+        return t
+
+    def apply(self, op, w, a, flags=()):
+        """As in Builder. A claim that is written out as a tree asks for the same few hundred terms millions of times."""
+        key = op, w, "disjoint" in flags, *[x.id for x in a]
+        t = self.applied.get(key)
+        if t is None:
+            t = self.applied[key] = Builder.apply(self, op, w, a, flags)
+        return t
 
     def inv(self, a):
         t = self.opposite.get(a.id)

@@ -11,8 +11,16 @@ What stands in "..." or |...| stays as it is. Blanks are never put in where ther
 
 A text about which readers might disagree is turned down (`NotCanonical`): a quote that does not end, a character that some take for a blank or for the
 end of the text, and a comment with a carriage return or a character beyond ASCII in it, where it ends for some and goes on for others.
+
+If tools/evis_accel has been built, its library does this, on texts that are long enough to be worth it. It says the same byte for byte. `in_python` is what
+counts, and what is used without the library, with EVIS_NO_ACCEL=1, and for a text that is turned down.
 """
+import ctypes
+import functools
+import hashlib
+import os
 import re
+from pathlib import Path
 
 
 class NotCanonical(ValueError):
@@ -28,8 +36,59 @@ def _plain(part):
     return _BLANKS.sub(b" ", part).replace(b"( ", b"(").replace(b" )", b")")
 
 
+WORTH_IT = 256  # characters
+
+
+@functools.lru_cache(None)
+def _library():
+    """The function of the library, or None. Loaded from its file, since evis_accel imports what imports this. It is never built from here, and one that is older
+    than its source is not used."""
+    here = Path(__file__).resolve().parents[1] / "evis_accel"
+    file = Path(os.environ.get("EVIS_ACCEL_OUT") or here.parents[1] / "target/evis_accel/libevis_accel.so")
+    try:
+        if os.environ.get("EVIS_NO_ACCEL") == "1" or file.stat().st_mtime < max(f.stat().st_mtime for f in (here / "src").glob("*.rs")):
+            return None
+        f = ctypes.CDLL(str(file)).evis_canon_smt2_hash
+    except (OSError, AttributeError, ValueError):
+        return None
+    p, n = ctypes.c_void_p, ctypes.c_size_t
+    f.restype, f.argtypes = ctypes.c_int, [ctypes.c_char_p, n, p, n, p, p, p]
+    return f
+
+
+def _native(text, hashes):
+    """(the bytes, SHA-256, BLAKE2b) from the library, or None if it has no answer. Then Python does it, and says what is wrong if anything is."""
+    f = _library()
+    if f is None:
+        return None
+    try:
+        data = text.encode()
+    except UnicodeEncodeError:
+        return None
+    out, size = ctypes.create_string_buffer(len(data)), ctypes.c_size_t()
+    sha, b2b = (ctypes.create_string_buffer(32), ctypes.create_string_buffer(32)) if hashes else (None, None)
+    if f(data, len(data), out, len(data), ctypes.byref(size), sha, b2b):
+        return None
+    return ctypes.string_at(out, size.value), sha and sha.raw.hex(), b2b and b2b.raw.hex()
+
+
 def canonical_smt2(text):
     """The bytes that stand for this text (str)."""
+    found = _native(text, False) if len(text) >= WORTH_IT else None
+    return found[0] if found is not None else in_python(text)
+
+
+def canonical_and_hashes(text):
+    """The same bytes with their SHA-256 and their BLAKE2b (32 bytes), both as hex digits."""
+    found = _native(text, True) if len(text) >= WORTH_IT else None
+    if found is not None:
+        return found
+    words = in_python(text)
+    return words, hashlib.sha256(words).hexdigest(), hashlib.blake2b(words, digest_size=32).hexdigest()
+
+
+def in_python(text):
+    """`canonical_smt2` without the library."""
     try:
         data = text.encode()
     except UnicodeEncodeError as e:

@@ -8,10 +8,12 @@ And tools/test_pare_contract.py asks both solvers about every rule in the usual 
 import functools
 import hashlib
 import math
+import os
 import random
 
 LARGE = 3000  # terms, more than anybody would call a formula
 SAMPLES = 12  # inputs on which a claim is tried before any solver sees it
+BOUNDARY = 8  # and so many in which every symbol is at some edge, see `boundary`
 
 
 def mask(w):
@@ -208,6 +210,18 @@ def run_terms(ts, sym, select, memo=None):
     return [memo[t.id] for t in ts]
 
 
+def boundary(k, w):
+    """Number k of the eight edges in w bits: 0, 1, -1, INT_MIN, INT_MAX, 0x55.., 0xAA.., UINT_MAX - 1."""
+    ones = (1 << w) - 1
+    return (0, 1, ones, 1 << w - 1, ones >> 1, ones // 3 if w % 2 == 0 else ones // 2 // 3 * 2 + 1 if w > 1 else 1, ones // 3 * 2 if w % 2 == 0 else ones // 2 // 3 if w > 1 else 0, ones - 1 & ones)[k]
+
+
+def first_rows():
+    """What a new Builder tries every claim on. The edges come last, so whoever starts at row 0 meets the inputs that look like real ones first."""
+    edges = 0 if os.environ.get("EVIS_NO_FAST_FILTER") == "1" else BOUNDARY
+    return [{"*": j} for j in range(SAMPLES)] + [{"*": SAMPLES + k, "boundary": k} for k in range(edges)]
+
+
 class Inputs:
     """Sample inputs, and what terms are worth on each of them. A row says what some symbols are. The others, and memory, follow from
     its number "*" and their names, or for globals, which the program named, the order in which they come up: small numbers, things that look like pointers and the occasional extreme, so that hypotheses about
@@ -220,6 +234,11 @@ class Inputs:
     def symbol(self, row, t):
         if t.val in row:
             return row[t.val] & mask(t.w)
+        k = row.get("boundary")
+        if k is not None:
+            if k == BOUNDARY - 1 and (t.val == "K" or t.w == 64):  # one row in which addresses and the number of turns look like some
+                return 1 if t.val == "K" else 0x10000000
+            return boundary(k, t.w)
         name = f"global {self.globals.setdefault(t.val, len(self.globals))}" if t.val.startswith("global:") else t.val
         r = random.Random(f"{row['*']}:{name}")
         if t.w == 1:
@@ -287,7 +306,7 @@ class Builder:
     def __init__(self):
         self.table = {}
         self.count = 0
-        self.samples = Inputs([{"*": j} for j in range(SAMPLES)])  # and later, with `seed`, some that are known to meet the hypotheses
+        self.samples = Inputs(first_rows())  # and later, with `seed`, some that are known to meet the hypotheses
         self.answers = {}  # (hypotheses, goal) -> what verify.prove found out
         self.models = {}  # what laws.Model knows about a contract, whatever is claimed about it
         self.cut = {}  # (term id, first bit, bits) -> those bits of it
@@ -1063,3 +1082,44 @@ class Builder:
             elif op == "trunc" and f in ("nuw", "nsw"):
                 out.append(self.eq((self.zext if f == "nuw" else self.sext)(self.ext(x, 0, w), x.w), x))
         return self.all(out)
+
+
+# -- formulas as they are written out ------------------------------------------------------------
+#
+# A term is a graph in which a part that is used twice is there once. Written out as nested lists for a claim, it is a tree, and a dozen additions one after the
+# other can make a million lists of it. These two are for the methods that write and read such lists. They change no answer.
+
+def spelled_once(spell):
+    """For a method spell(self, t, known): in one call from outside, each term is written out once, and whoever needs it again gets the same list."""
+    @functools.wraps(spell)
+    def run(self, t, known):
+        now = self.__dict__.get("_spelling")
+        if now is None or now[0] is not known:
+            self.__dict__["_spelling"] = known, {}
+            try:
+                return spell(self, t, known)
+            finally:
+                self.__dict__["_spelling"] = now
+        key = spell, t.id
+        if key not in now[1]:
+            now[1][key] = spell(self, t, known)
+        return now[1][key]
+    return run
+
+
+def read_once(formula):
+    """For a method formula(self, x): in one call from outside, each list is read once, however often it is a part of others."""
+    @functools.wraps(formula)
+    def run(self, x):
+        now = self.__dict__.get("_reading")
+        if now is None:
+            self.__dict__["_reading"] = {}
+            try:
+                return formula(self, x)
+            finally:
+                self.__dict__["_reading"] = None
+        key = formula, id(x)
+        if key not in now:
+            now[key] = formula(self, x), x  # as long as x is kept here, no other list can have its id
+        return now[key][0]
+    return run
