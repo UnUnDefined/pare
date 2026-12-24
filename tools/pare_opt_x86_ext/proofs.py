@@ -4,6 +4,8 @@
 
   turn      One turn of the loop, as the contract of layer 1 has it, is what the plugin says it is: what it writes and where, what it
             carries on, which conditions keep it in the loop. `planner.Check`; it needs the contract.
+            Where data chooses between two ways, a block does both of them in every turn. So here is also asked that every lookup is
+            inside of its table and every shift has a value on the way that is not taken. `Check.both_ways`
   block     The machine code of a block does W of these turns, for all data and all values from outside. It reads and writes nothing
             else. With data that can end the loop: it says so if one of its turns ends it. `block`
   entrance  The conditions that the plugin puts in front of the fast loop are enough: for every turn that it allows, every counting
@@ -34,7 +36,7 @@ if str(ROOT / "tools") not in sys.path:
 
 import iced_x86 as iced  # noqa: E402
 import z3 as z  # noqa: E402
-from pare_opt_x86_ext import kernels, machine, turns  # noqa: E402
+from pare_opt_x86_ext import ifconv_isa, kernels, machine, turns  # noqa: E402  ifconv_isa adds rules to those of `machine`
 from pare_opt_x86_ext.machine import I, M, X, Z3  # noqa: E402
 from pare_x86_core import elf, solver  # noqa: E402
 from pare_x86_core.solver import bv, conj, disj, extract, from_bytes, require  # noqa: E402
@@ -47,7 +49,7 @@ ARGS = (X.RDI, X.RSI, X.RDX, X.RCX, X.R8, X.R9)
 BUDGET_MS = 40000
 
 
-HERE = (Path(__file__), Path(machine.__file__), Path(turns.__file__), ROOT / "tools/pare_x86_audit/binary_check.py")
+HERE = (Path(__file__), Path(machine.__file__), Path(turns.__file__), Path(ifconv_isa.__file__), ROOT / "tools/pare_x86_audit/binary_check.py")
 
 
 def key(files):
@@ -247,7 +249,7 @@ def block_queries(turn, spec, code):
         swaps = [(x, from_bytes([known.get(b, extract(8 * b + 7, 8 * b, x)) for b in range(x.size() // 8)])) for x, known in bytes_of.values()]
         memos[:] = [{} for _ in range(w)]
     swapped = lambda x: z.substitute(x, *swaps) if swaps else x  # noqa: E731
-    # `turn_goals` proves that every index is inside of its table where the loop looks something up.
+    # `Check` proves that every index is inside of its table, also on a way that a turn does not take.
     inside = lambda lane: [z.ULT(value(lane, turn.place(j)[2]), bv(tables[turn.place(j)[1]]["size"])) for j in lookups]  # noqa: E731
     given = []
     if turn.d["stop"]:
@@ -262,10 +264,10 @@ def block_queries(turn, spec, code):
         for off, node in out["elements"]:
             n, below = turn.nodes[node]["w"] // 8, turn.below([node])
             lookups = [j for j in below if turn.nodes[j]["op"] == "load" and turn.place(j)[0] == "table"]
-            counts = [j for j in below if turn.nodes[j]["op"] in ("shl", "lshr", "ashr") and turn.nodes[turn.nodes[j]["a"][1]]["op"] != "const"]
+            counts = turn.counts(below)
             for lane in range(w):
                 at = off + lane * s["stride"]
-                # A shift by too much has no value in the source.
+                # A shift by too much has no value in the source, and `Check` proves that there is none that only one of two ways does.
                 sane = inside(lane) + [z.ULT(value(lane, turn.nodes[j]["a"][1]), bv(turn.nodes[j]["w"], turn.nodes[j]["w"])) for j in counts]
                 proof.claim(f"stream {out['stream']} byte {at}", st, z.Implies(conj(*given, *sane), swapped(written[out["stream"], at]) == value(lane, node)))
                 require(all((f"stream{out['stream']}", at + k) in env.written for k in range(n)), "a byte that a turn writes is left out")

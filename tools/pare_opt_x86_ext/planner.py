@@ -10,11 +10,12 @@ says about itself is checked first, as always (`RegionContract.settled`). `proof
 the conditions in front, the order of the turns, pages.
 
 No profile is used. A loop is lowered if it is proved and if the block needs clearly fewer instructions per turn than the turn has
-steps; see `width`. The kernel for copies within one buffer has to be asked for with --copies: it is proved, and fast for long
+steps; see `width`. A loop that only moves or fills has to be long-winded as well: such loops mostly run a few times; see `idle`. The kernel for copies within one buffer has to be asked for with --copies: it is proved, and fast for long
 copies, but the test and the call in front made the one decompressor of the corpus where it matters 11 percent slower.
 """
 import argparse
 import collections
+import functools
 import hashlib
 import json
 import signal
@@ -142,6 +143,7 @@ class Areas(verify.Memory):
         super().__init__(check.b, "M")
         self.c, self.said, self.t = check, check.said, check.said.t
         self.cells, self.wrote, self.did, self.count = {}, {}, [], 0
+        self.when, self.half = {}, set()  # byte -> for which data a turn writes it, None: for all; and those that hold nothing for other data
         self.fixed = self.t.blocks + self.t.d["scratch"]
 
     def again(self):
@@ -193,6 +195,8 @@ class Areas(verify.Memory):
             return self.said.entry(k, off)
         out = []
         for i in range(off, off + n):
+            if (kind, k, i) in self.half and not self.c.sure(b.or_(b.inv(guard), self.when[kind, k, i])):
+                raise No("a turn reads what it has only written for some data")
             if kind == "stream":
                 self.within(self.t.streams[k], i, 1)
                 out.append(self.wrote.get((k, i), (self.said.byte(k, i), 0)))
@@ -204,20 +208,61 @@ class Areas(verify.Memory):
             self.did.append((k, off, n, guard))
         return self.glue(out)
 
+    def chosen(self, addr):
+        """What decides about an address, or None"""
+        seen, todo = set(), [addr]
+        while todo:
+            x = todo.pop()
+            if x.op == "ite":
+                return x.args[0]
+            if x.id not in seen:
+                seen.add(x.id)
+                todo.extend(x.args)
+        return None
+
     def write(self, guard, addr, value):
-        go = self.c.decide(guard)
-        if go is None:
-            raise No("data decides whether a turn writes")
-        if go:
-            kind, k, off = self.place(addr)
-            if kind == "table":
-                raise No("a turn writes to a table")
-            area = self.t.streams[k] if kind == "stream" else self.fixed[k]
-            self.within(area, off, value.w // 8)
-            if not area.get("writes", True):
-                raise No("a turn writes where the plugin says that it only reads")
-            for i in range(value.w // 8):
-                (self.wrote if kind == "stream" else self.cells)[k, off + i] = value, i
+        """One store. LLVM may have made it of two at different addresses, one from each way: then it is taken apart again."""
+        b = self.b
+        if self.c.decide(guard) is False:
+            return self
+        addr = self.c.tidy(addr)
+        by = self.chosen(addr)
+        if by is None:
+            return self.put(guard, addr, value)
+        for truth, when in ((1, by), (0, b.inv(by))):
+            self.write(b.and_(guard, when), b.rebuild(addr, {by.id: b.const(1, truth)}, {}), value)
+        return self
+
+    def put(self, guard, addr, value):
+        """If data decides whether this happens, the byte is a choice between this and what was there. In the end every byte must have been
+        written for all data (`run` asks): a block writes in every turn."""
+        b, go = self.b, self.c.decide(guard)
+        if go is False:
+            return self
+        kind, k, off = self.place(addr)
+        if kind == "table":
+            raise No("a turn writes to a table")
+        area = self.t.streams[k] if kind == "stream" else self.fixed[k]
+        self.within(area, off, value.w // 8)
+        if not area.get("writes", True):
+            raise No("a turn writes where the plugin says that it only reads")
+        cells, n = self.wrote if kind == "stream" else self.cells, value.w // 8
+        new, old = [(value, i) for i in range(n)], [cells.get((k, off + i)) for i in range(n)]
+        if go is None and all(x is not None and x[0] is old[0][0] and x[1] == i and x[0].w == value.w for i, x in enumerate(old)):
+            both = b.ite(guard, value, old[0][0])
+            new = [(both, i) for i in range(n)]
+        elif go is None:
+            new = [x if y is None else (b.ite(guard, b.ext(value, 8 * i, 8), b.ext(y[0], 8 * y[1], 8)), 0) for i, (x, y) in enumerate(zip(new, old))]
+        for i in range(n):
+            at = kind, k, off + i
+            if go:
+                self.when[at] = None
+                self.half.discard(at)
+            else:
+                self.when[at] = guard if at not in self.when else None if self.when[at] is None else b.or_(self.when[at], guard)
+                if old[i] is None:
+                    self.half.add(at)
+            cells[k, off + i] = new[i]
         return self
 
     def size(self, guard, n):
@@ -226,7 +271,7 @@ class Areas(verify.Memory):
         if go is False:
             return None
         n = self.c.tidy(n)
-        if go is None or n.op != "const" or n.val > 256:
+        if n.op != "const" or n.val > 256:
             raise No("a block of memory whose size is not known")
         return n.val
 
@@ -273,6 +318,7 @@ class Check:
         self.stats, self.said = verify.Stats(), Said(about, b)
         self.loop, t = Loop(c, b, self.said.on), self.said.t
         self.wide, self.known, self.goals = {}, {}, 0  # what a term may be replaced with: narrow counters, and facts
+        self.decided = {}
         for x in about["live"]:
             for i, l in enumerate(c["live_ins"]):
                 if x["what"].get("at") == l.get("made_at", 0) or "arg" in x["what"] and l["kind"] == "argument" and l["arg"] == x["what"]["arg"]:
@@ -340,8 +386,11 @@ class Check:
 
     def decide(self, guard):
         """True, False, or None if data decides."""
-        g = self.tidy(guard)
-        return bool(g.val) if g.op == "const" else True if self.sure(g) else False if self.sure(self.b.inv(g)) else None
+        at = guard.id, tuple(h.id for h in self.hyps)
+        if at not in self.decided:
+            g = self.tidy(guard)
+            self.decided[at] = bool(g.val) if g.op == "const" else True if self.sure(g) else False if self.sure(self.b.inv(g)) else None
+        return self.decided[at]
 
     def certain(self, guard):
         """Whatever the data of this turn is."""
@@ -388,6 +437,9 @@ class Check:
         for x in step.exits:
             self.claim(b.inv(x), "a turn may leave the loop where the plugin says that it goes on")
         self.claim(step.back, "a turn may not go on")
+        for when in {x.id: x for (kind, k, _), x in memory.when.items() if x is not None and (kind == "stream" or k < len(t.blocks))}.values():
+            self.claim(when, "a turn writes something for some data only")
+        self.both_ways(t)
         # What it ends with.
         for i, s in slots.items():
             self.claim(b.eq(step.next[i], said.at(s["now"])), "a carried value ends as something else")
@@ -423,6 +475,23 @@ class Check:
             raise No("nobody asks whether two areas are apart")
         return {"goals": self.goals, "solver_queries": self.stats.queries, "rewritten": self.stats.rewritten}
 
+    def both_ways(self, t):
+        """A block does what stands on either side of a choice in every turn. The proof of a block takes for granted that every index is
+        inside of its table, and that no shift is by too much. The second is right for a shift that every turn of the loop does: it
+        would have no value there. Where only one way does it, it has to be proved. What decides whether the loop goes on is asked
+        for turns that got that far."""
+        b, at = self.b, self.said.at
+        roots = [(n, None) for o in t.d["outs"] for _, n in o["elements"]] + [(s["now"], None) for s in t.slots] + [(x["now"], None) for x in t.d["kept"]]
+        roots += [(g["node"], self.counts + [self.said.fact(h) for h in t.d["stop"][:i]]) for i, g in enumerate(t.d["stop"])]
+        for root, hyps in roots:
+            below = t.below([root])
+            for j in below:
+                if t.nodes[j]["op"] == "load" and t.place(j)[0] == "table":
+                    _, k, index = t.place(j)
+                    self.claim(b.ult(at(index), b.const(64, t.tables[k]["size"])), "a lookup outside of its table, perhaps on a way that is not taken", hyps)
+            for j in t.counts(below - t.always(root)):
+                self.claim(b.ult(at(t.nodes[j]["a"][1]), b.const(t.nodes[j]["w"], t.nodes[j]["w"])), "a shift by too much, perhaps on a way that is not taken", hyps)
+
     def fixed(self, memory, node):
         kind, k, off = memory.place(self.said.at(node))
         if kind != "fixed":
@@ -432,12 +501,18 @@ class Check:
     def readable(self, memory):
         """Every byte of a stream that the fast loop looks at is read by the loop itself, by a turn that takes place."""
         t, stop = self.said.t, self.said.t.d["stop"]
-        real, certain = set(), set()
+        real, certain, some = set(), set(), {}
         for k, off, n, guard in memory.did:
             if self.decide(guard):
                 real |= {(k, off + i) for i in range(n)}
+            else:
+                for i in range(n):
+                    some.setdefault((k, off + i), {})[guard.id] = guard
             if stop and self.certain(guard):  # whatever the data of this turn is
                 certain |= {(k, off + i) for i in range(n)}
+        for at, guards in some.items():  # each of two ways reads it
+            if at not in real and len(guards) > 1 and self.sure(functools.reduce(self.b.or_, guards.values())):
+                real.add(at)
         roots = [n for o in t.d["outs"] for _, n in o["elements"]] + [g["node"] for g in stop] + [s["now"] for s in t.slots] + [x["now"] for x in t.d["kept"]]
         needed = {(j, 0) for j in t.below(roots)} | {(j, 1) for j in t.below(t.d["late"])}
         for j, early in needed:
@@ -460,15 +535,43 @@ class Check:
 
 # -- choosing --------------------------------------------------------------------------------------------------------------
 
-def width(turn, blocks, codes, steps, force=None):
+PLAIN = 32  # steps
+
+
+def rearranges(turn):
+    """Do single bytes of one stream get into another order, or apart from each other? The program loads and stores each of them."""
+    for out in turn.d["outs"]:
+        far = {}
+        for off, n in out["elements"]:
+            for i in turn.below([n]):
+                if turn.nodes[i]["op"] == "load" and turn.nodes[i]["w"] == 8:
+                    kind, k, at = turn.place(i)
+                    if kind == "stream":
+                        far.setdefault(k, set()).add(off - at)
+        if any(len(x) > 1 for x in far.values()):
+            return True
+    return False
+
+
+def idle(turn, steps):
+    """Is this loop better left alone, however fast its block is? One that computes nothing from what it reads copies a few fields or fills
+    a run, and mostly does so a few times: then all that is left of the fast loop is the test in front of it. If a turn takes many
+    steps, bounds checks for example, a few turns are enough to pay for that. Putting single bytes into another order is work too. The
+    number and that exception were chosen after looking at the two workloads of Val-2 that got slower, `daachorse_build` and
+    `pcx_decode`, and at Train and Val-1."""
+    return steps < PLAIN and not turn.calculates() and not rearranges(turn)
+
+
+def width(turn, blocks, codes, steps, force=None, forks=0):
     """(turns per block, instructions per turn) or None. The narrowest block that is nearly as good as the best one: short loops are
-    more common than long ones. It must need at most two thirds of the instructions that the turn itself has. These two numbers
-    were chosen with Train and Val-1 in view."""
+    more common than long ones. It must need at most two thirds of the instructions that the turn itself has, and save at least
+    four. With two ways through the turn it must need at most half: `steps` is then the mean of both, and nobody knows which one is
+    taken. The first numbers were chosen with Train and Val-1 in view."""
     costs = {}
     for x in blocks:
         if isinstance(x, dict):
             costs[x["lanes"]] = machine.cost(codes[x["name"]], len(turn.streams)) / x["lanes"]
-    good = [w for w, c in costs.items() if c <= 1.25 * min(costs.values()) and 1.5 * c <= steps] if force is None else [w for w in costs if w == force or force == "any" and costs[w] <= 1.25 * min(costs.values())]
+    good = [w for w, c in costs.items() if c <= 1.25 * min(costs.values()) and (2 if forks else 1.5) * c <= steps and steps - c >= 4] if force is None else [w for w in costs if w == force or force == "any" and costs[w] <= 1.25 * min(costs.values())]
     return (min(good), round(costs[min(good)], 2)) if good else None
 
 
@@ -581,11 +684,11 @@ def make(contracts, survey, workers=2, only=None, force=None, copies=False):
     0 for the copy kernel, "any" for the best number, whether it pays or not and whatever LLVM does itself."""
     rows, wanted = [], []
     for found, x, turn, codes, enter, m in gather(contracts, survey, only):
-        row = {"function": x["function"], "header": x["header"], "source": x.get("source", ""), "turn": x["turn"], "steps": x["steps"], "why": ""}
+        row = {"function": x["function"], "header": x["header"], "source": x.get("source", ""), "turn": x["turn"], "steps": x["steps"], "forks": x["forks"], "why": ""}
         rows.append(row)
         t = turns.Turn(turn["text"])
         copy = turn["copy"] and (overlapping(t) if force is None else force == 0)
-        choice = (0, None) if copy else width(t, turn["blocks"], codes, x["steps"], force)
+        choice = (0, None) if copy else width(t, turn["blocks"], codes, x["steps"], force, x["forks"])
         # LLVM has no byte shuffle for tables: a loop with tables that it vectorizes fetches every byte with a gather.
         if x["vectorized"] and not copy and not t.tables and force is None:
             row["why"] = "LLVM vectorizes this loop itself"
@@ -593,6 +696,8 @@ def make(contracts, survey, workers=2, only=None, force=None, copies=False):
             row["why"] = "a copy within one buffer: only with --copies"
         elif len(found) != 1:
             row["why"] = "no single contract"
+        elif force is None and not copy and idle(t, x["steps"]):
+            row["why"] = "only moves or fills, in few steps"
         elif choice is None:
             row["why"] = "not cheaper: " + "; ".join(sorted({b for b in turn["blocks"] if isinstance(b, str)}))[:80] if not any(isinstance(b, dict) for b in turn["blocks"]) else "not cheaper"
         else:
@@ -620,7 +725,7 @@ def make(contracts, survey, workers=2, only=None, force=None, copies=False):
     for row, c, x, turn, codes, enter, m in wanted:
         if row["why"]:
             continue
-        more = {k: row[k] for k in ("function", "header", "source", "turn", "lanes", "cost", "steps", "turn_proof", "proofs")}
+        more = {k: row[k] for k in ("function", "header", "source", "turn", "lanes", "cost", "steps", "forks", "turn_proof", "proofs")}
         more["demangled"] = c["metadata"].get("demangled", "")
         more["not_proved_here"] = ["fixed state and tables are readable, and areas with `ask` false are apart: LLVM's analyses in the plugin", "that LLVM compiles the block in its new place as it did alone"]
         proof = hashlib.sha256(json.dumps(more, sort_keys=True).encode()).hexdigest()
@@ -644,7 +749,7 @@ def main(argv):
     print(f"{len(rows)} loops understood, {len(entries)} planned")
     for r in rows:
         if not r["why"]:
-            how = f"{r['lanes']:2} turns at once, {r['cost']:5.1f} instructions for {r['steps']:3} steps" if r["lanes"] else f"{'the copy kernel':>49}"
+            how = f"{r['lanes']:2} turns at once, {r['cost']:5.1f} instructions for {r['steps']:3} steps{', two ways' if r['forks'] else ''}" if r["lanes"] else f"{'the copy kernel':>49}"
             print(f"  {how}  {r['function'][-60:]} {r['header']}  {r['source'][-50:]}")
     for k, n in collections.Counter(r["why"] for r in rows if r["why"]).most_common():
         print(f"{n:6} {k}")
