@@ -146,6 +146,40 @@ def plugin_path():
     return Path(os.environ.get("EVIS_PLUGIN") or ROOT / "target/evis/libevis.so")
 
 
+DIGESTS = ("evisVecSourceKey", "evisSeqKernelDigest")
+
+
+def verify_plugin_digests(plugin, plan=None, origin=None):
+    """(vec_source, seq_kernels) as they stand in the bytes of a libevis.so, or None if no evis_digests.cpp lies near it. Raises `Failed` if that file is about
+    another build, or if `plan`, a file, was made for one: the plugin would refuse the plan with one line on stderr and compile plain code. This reads the
+    library once and loads nothing. `origin`: where the plugin was built, if `plugin` is a copy."""
+    from evis_opt import plan_schema
+    data, home, found = Path(plugin).read_bytes(), Path(origin or plugin).resolve().parent, None
+    source = home / "obj/gen/evis_digests.cpp"
+    build = f"build it again with: bash {ROOT / 'llvm-plugin/build_evis.sh'}"
+    if source.is_file():
+        text = source.read_text()
+        said = [re.search(name + r'\s*\(\s*(?:void)?\s*\)[^"]*"([0-9a-f]{64})"', text) for name in DIGESTS]
+        if not all(said):
+            raise Failed(f"{source} does not have both kernel digests; {build}")
+        for name, x in zip(DIGESTS, said):
+            if x[1].encode() not in data:
+                raise Failed(f"{plugin} and {source} are not from the same build: {name} is {x[1][:16]}... in the file, and the library does not have that. Every plan would be made "
+                             f"for kernels that this plugin does not have; {build}")
+        found = said[0][1], said[1][1]
+    if plan is not None:
+        try:
+            made = plan_schema.read_plan(plan)
+        except (plan_schema.PlanError, OSError) as e:
+            raise Failed(f"{plan} is no plan that the plugin would take: {e}") from e
+        if plan_schema.entries_of(made):
+            for key, name in zip(("vec_source", "seq_kernels"), DIGESTS):
+                if made["digests"][key].encode() not in data:
+                    raise Failed(f"{plan} was made for another plugin: its {key} is {made['digests'][key][:16]}..., and {plugin} has "
+                                 f"{found[DIGESTS.index(name)][:16] + '...' if found else 'another one'}. The plugin would refuse all of it. Plan again (--steps plan,...), or use the plugin that it was made for")
+    return found
+
+
 class Libevis:
     """The one plugin. Names of variables: section 4.2 of the C++ blueprint."""
     name = "libevis"

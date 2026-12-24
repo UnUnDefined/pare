@@ -9,12 +9,14 @@
 
 The router is about time and never about truth. What it does not know, a loop without a contract, is always permitted.
 """
+import ast
 import contextlib
 import functools
 import hashlib
 import inspect
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,6 +57,8 @@ class PlanContext:
     blackboards: dict = field(default_factory=dict)  # (module, region) -> FactBlackboard. Where a region is there twice, that of the first one
     summaries: dict = field(default_factory=dict)  # (module, region) -> RegionSummary. A region that can come back to itself has none
     summaries_by_fn: dict = field(default_factory=dict)  # function without loops that writes nothing but through its arguments -> RegionSummary
+    finished: tuple = ()  # what LLVM made of each function in the end
+    memo: dict = field(default_factory=dict, compare=False, repr=False)  # for `Depends`, which asks the same thing for every loop of a function
 
     def blackboard(self, contract):
         """The one of this very contract, or None"""
@@ -130,7 +134,7 @@ def _loaded(folder, stamp):
             continue  # the parsers take a fast path too, and the blackboard has nothing to say about this one
         routes.setdefault(slot_of(c), []).append(router.route(bb, mode="compile"))
     alone = {f: xs[0] for f, xs in functions.items() if xs[0] is not None and all(x is not None and x.digest == xs[0].digest for x in xs)}  # the same in every module
-    return PlanContext(Path(folder), adapters.Loops(folder), routes, tuple(found.contracts), boards, said, {f: s for f, s in alone.items() if s.pure or -1 not in s.writes_args})
+    return PlanContext(Path(folder), adapters.Loops(folder), routes, tuple(found.contracts), boards, said, {f: s for f, s in alone.items() if s.pure or -1 not in s.writes_args}, tuple(after.values()))
 
 
 def load(contracts):
@@ -198,6 +202,17 @@ def plugin():
 
 # -- results that are kept ----------------------------------------------------------------------------------------------------
 
+# What only reads answers that are there already. An edit of these leaves every proof as it was, and the plan is put together anew each time.
+AFTERWARDS = ("evis_cli/driver.py", "evis_opt/adapters.py", "evis_opt/arbiter.py", "evis_opt/plan.py", "evis_opt/types.py")
+# Variables about where, how fast and how loudly a planner works, as in evis_bench/dev84_cache.py. All others may change what it finds.
+NEUTRAL = re.compile(r"(EVIS|PARE)_(WORKERS|JOBS|BUILD_JOBS|MAX_CPU_SLOTS|SLOT_\w+|TEST_\w+|DEV84_\w+|DEV_CACHE|NO_DEV_CACHE|PROOF_CACHE|CACHE_KEY|CONTRACT_CACHE|CONTRACT_CACHE_KEY|CPP_CACHE|PLUGIN|PYTHON|VERBOSE|KEEP)")
+# Folder of a survey -> what its planner takes from the plugins (`native`). One that is not listed here depends on everything.
+READS = {"vec": ("copy", "x86_ext"), "reduce": ("copy", "x86_ext"), "seq": ("seq",), "parsers": ("seq", "parsers"), "hints": (), "clang_guard": ()}
+LOADS_PLUGIN = {"seq", "parsers"}  # `compiled` in their proofs.py lets libevis.so write kernels: opt -load-pass-plugin
+CHECKS_DIGEST = {"vec", "reduce", "seq", "parsers"}  # refuse a survey that was not made with these kernels
+MAKES_COSTS = {"reduce"}  # its answers are whole candidates, with costs and facts from adapters.py and types.py
+
+
 def _hashed(paths, root=None):
     h = hashlib.sha256()
     for p in paths:
@@ -205,59 +220,311 @@ def _hashed(paths, root=None):
     return h.hexdigest()
 
 
+def _named_in(path, tools):
+    s = path.stat()
+    return _names(path, tools, s.st_mtime_ns, s.st_size)
+
+
+@functools.lru_cache(None)
+def _names(path, tools, *_):
+    """The files below `tools` that a Python file may load: whatever it imports, at the top or inside a function, and every text in it that is the name of
+    a module or the path of a Python file, for those that are loaded by name."""
+    out, package = set(), path.relative_to(tools).parts[:-1]
+
+    def module(name):
+        at = tools
+        for x in name.split("."):
+            if (at / x).is_dir():
+                at = at / x
+                if (at / "__init__.py").is_file():
+                    out.add(at / "__init__.py")
+            else:
+                if (at / f"{x}.py").is_file():
+                    out.add(at / f"{x}.py")
+                return
+    for n in ast.walk(ast.parse(path.read_bytes())):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                module(a.name)
+        elif isinstance(n, ast.ImportFrom):
+            base = ".".join((*(package[:len(package) - n.level + 1] if n.level else ()), *([n.module] if n.module else ())))
+            for a in n.names:
+                module(f"{base}.{a.name}" if base else a.name)
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str) and len(n.value) < 200:
+            if re.fullmatch(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)+", n.value):
+                module(n.value)
+            elif re.fullmatch(r"[\w./-]+\.py", n.value):
+                out |= {f.resolve() for f in (tools.parent / n.value, tools / n.value, path.parent / n.value) if f.is_file() and f.resolve().is_relative_to(tools)}
+    return out
+
+
+def sources(root=None):
+    """Every file that planning runs: the engines in evis_opt and all that they load, however indirectly. Nobody keeps a list, so a planner that is used
+    from now on counts from now on, and one that nobody loads does not. The library in Rust that rewrites formulas comes with its sources. Nothing
+    here runs a benchmark, and the blind ones are not to be opened."""
+    tools, seen = Path(root or ROOT).resolve() / "tools", set()
+    todo = [f for f in sorted((tools / "evis_opt").glob("*.py")) if not f.name.startswith("test_")]
+    while todo:
+        f = todo.pop()
+        inside = f.relative_to(tools).parts
+        if f in seen or inside[0] == "pare_bench" or f.name.startswith("test_"):
+            continue
+        seen.add(f)
+        todo += _named_in(f, tools)
+    if any(f.relative_to(tools).parts[0] == "evis_accel" for f in seen):
+        seen |= {f for f in (tools / "evis_accel").rglob("*") if f.suffix in (".rs", ".sh", ".toml", ".lock") and f.is_file()}
+    return sorted(seen)
+
+
 @functools.lru_cache(None)
 def code():
-    """Everything that is written down in this checkout and has a say in what a planner answers: provers, planners and the sources of the plugins.
-    The benchmarks have none, and the blind ones among them are not to be opened."""
-    tools, native = ROOT / "tools", ROOT / "llvm-plugin"
-    some = [f for d in sorted(tools.glob("pare_*")) if d.name != "pare_bench" for f in (d.rglob("*.py") if d.is_dir() else (d,)) if f.suffix == ".py" and not f.name.startswith("test_")]
-    post_only = {"arbiter.py", "adapters.py", "plan.py", "types.py"}
-    some += [f for d in ("evis_opt", "evis_contract", "evis_cache") for f in (tools / d).glob("*.py") if not (d == "evis_opt" and f.name in post_only)]
-    some += [f for f in native.rglob("*") if f.suffix in (".cpp", ".h", ".inc", ".sh")]
-    return _hashed(sorted(some), ROOT)
+    """The provers and planners of this checkout, everything that has a say in what one of them answers (`sources`). What they read from the sources of the
+    plugins is in `native`."""
+    return _hashed(_planning(), ROOT)
+
+
+def _planning():
+    """`sources` without the files in AFTERWARDS themselves. What these load does count, even if nobody else loads it."""
+    after = {ROOT / "tools" / x for x in AFTERWARDS}
+    return [f for f in sources() if f not in after]
+
+
+@functools.lru_cache(None)
+def native():
+    """{name: digest} of what planners read from the sources of the plugins. Mostly it is a few lines in a long file, and then only these lines count."""
+    from pare_opt_parsers import kernels as parsers
+    from pare_opt_x86 import kernels as seq
+    from pare_opt_x86_ext import kernels as vec
+
+    def ask(what):
+        try:
+            return what()
+        except (SystemExit, OSError, AttributeError, KeyError) as e:  # the planner will say the same, but then it has to be asked again after a repair
+            return f"{type(e).__name__}: {e}"
+    return {"seq": ask(seq.evis_digest) or ask(seq.digest),  # evis_seq_kernels.inc, and the one line SEQ_IR= of build_evis.sh
+            "parsers": ask(parsers.digest),                  # the version of the class "nib" in evis_seq.cpp
+            "copy": ask(vec.copy_text),                      # the text of kCopy, which has to be the same in pare_x86_ext.cpp and in evis_vec_symbolic.cpp
+            "x86_ext": ask(vec.digest)}                      # all of pare_x86_ext.cpp: surveys of that plugin are accepted too
+
+
+def _built():
+    """The digests of the kernels in the libevis.so that is in use, and what the planner for vectors compares a survey with. A build that only changes a
+    hint or a word in a log leaves them alone."""
+    from evis_cli import driver
+    from pare_opt_x86_ext import kernels
+    try:
+        return [driver.Libevis().digests(), kernels.evis_digest()]
+    except (driver.Unavailable, driver.Failed):
+        return [None, kernels.evis_digest()]
+
+
+def _family(path):
+    return path.name if path.name in READS else path.parent.name
 
 
 def depends(ctx, *survey, **more):
-    """One digest over all that decides what a planner says about a compilation: the code above, both solvers, libevis.so, the contracts, what their
-    summaries say, and these files or folders of the survey. An old answer is found for the very same input and for no other."""
+    """One digest over all that decides what a planner says about a compilation: the code above, both solvers, what the planner takes from the plugin, the
+    contracts, what their summaries say, and these files or folders of the survey. An old answer is found for the very same input and for no other.
+
+    Only the planners in LOADS_PLUGIN run libevis.so, and only for them its bytes count. The result also knows what one loop alone depends on, see `Depends`."""
     from evis_cache import config
-    so = plugin()
-    inside = [f for p in map(Path, survey) for f in (sorted(x for x in p.rglob("*") if x.is_file()) if p.is_dir() else [p])]
+    survey = [Path(p) for p in survey]
+    families = {_family(p) for p in survey} or {None}
+    known = families <= set(READS)
+    so = plugin() if not known or families & LOADS_PLUGIN else None
+    steer = sorted((k, v) for k, v in os.environ.items() if k.startswith(("EVIS_", "PARE_")) and not NEUTRAL.fullmatch(k))
+    said = native() if not known or any(READS[f] for f in families) else {}
+    base = [code(), config.solver_fingerprint(), so and _hashed([so]), _built() if not known or families & CHECKS_DIGEST else None,
+            {k: x for k, x in said.items() if not known or any(k in READS[f] for f in families)},
+            _hashed([ROOT / "tools" / x for x in AFTERWARDS], ROOT) if not known or families & MAKES_COSTS else None, steer, more]
+    inside = [f for p in survey for f in (sorted(x for x in p.rglob("*") if x.is_file()) if p.is_dir() else [p])]
     # The names of these files have the number of a process in them, so only what is in them counts.
     data = sorted(hashlib.sha256(f.read_bytes()).hexdigest() for f in (*inside, *files(ctx.contracts, "*.jsonl")))
-    return hashlib.sha256(json.dumps([code(), config.solver_fingerprint(), so and _hashed([so]), data, ctx.said(), more], sort_keys=True).encode()).hexdigest()
+    out = Depends(_digest([base, data, ctx.said()]))
+    if known and len(survey) == 1 and survey[0].is_dir():
+        out.base, out.ctx, out.folder, out.family = _digest(base), ctx, survey[0], next(iter(families))
+    return out
+
+
+def _digest(x):
+    return hashlib.sha256(json.dumps(x, sort_keys=True).encode()).hexdigest()
+
+
+@functools.lru_cache(None)
+def blind_to_target():
+    """Does no planner look at the processor features that a contract names? The plugin does, for every entry, when it carries out a plan. As soon as one of
+    `sources` reads them, they count here again."""
+    reads = re.compile(rb"""\[\s*["']target["']\s*\]|\.get\(\s*["']target["']|["']features_attribute["']""")
+    return not any(reads.search(f.read_bytes()) for f in _planning() if f != Path(__file__).resolve())
+
+
+class Depends(str):
+    """The digest of `depends`, and `of(name)`: what the answer about one loop depends on. A planner looks at a loop with the contracts of its function and of
+    all that it calls, and with the rows of the survey about this function in all modules. Another function of the program has no say.
+
+    Two builds for processors with other features have the same loops and another fingerprint for every function, since the features are in it. So the
+    fingerprints are numbered here and `remembered` puts in those that this survey has: the answer is what the planner would say, about these very
+    functions. Where the features do have a say the text differs: LLVM compiles the blocks of a loop as vectors for them, so the file with the
+    blocks counts as it is."""
+    ctx = folder = family = base = None
+
+    def of(self, name):
+        """(digest, the fingerprints that stand for <ir 0>, <ir 1>, ...). Without a function that is known here it is the digest over everything."""
+        function = name[1] if self.family == "hints" and len(name) > 1 else name[0]
+        if self.ctx is None or function not in (rows := self._rows()):
+            return str(self), ()
+        memo = self.ctx.memo.setdefault(("of", str(self)), {})
+        if function not in memo:
+            prints, texts = [], []
+            for *_, text, mine in sorted(rows[function]):
+                prints += [x for x in mine if x not in prints]
+                texts.append(text)
+            for i, x in enumerate(prints):
+                texts = [t.replace(x, f"<ir {i}>") for t in texts]
+            memo[function] = _digest([self.base, _contracts_of(self.ctx, function), texts, self.ctx.memo["tables", str(self)]]), tuple(prints)
+        return memo[function]
+
+    def prints(self):
+        """The fingerprints of all functions of the survey"""
+        return frozenset() if self.ctx is None else frozenset(p for rows_ in self._rows().values() for *_, mine in rows_ for p in mine)
+
+    def _rows(self):
+        """{function: [(module, hook, text, fingerprints)]}"""
+        memo = self.ctx.memo
+        if ("rows", str(self)) in memo:
+            return memo["rows", str(self)]
+        out, tables = {}, set()
+        for f in sorted(x for x in self.folder.rglob("*") if x.suffix in (".json", ".jsonl")):
+            if f.suffix == ".jsonl":
+                for r in rows(f):
+                    out.setdefault(r.get("function"), []).append((r.get("module", ""), r.get("hook") or EARLY, json.dumps(r, sort_keys=True), tuple(x for x in (r.get("fingerprint"), r.get("ir")) if x)))
+                continue
+            m = json.loads(f.read_text(encoding="utf-8"))
+            loops, turns, blocks = {}, m.get("turns") or {}, f.with_suffix(".ll")
+            for x in m.get("loops", ()):
+                loops.setdefault(x.get("function"), []).append(x)
+            code_ = hashlib.sha256(blocks.read_bytes()).hexdigest() if blocks.is_file() else None
+            tables.add(json.dumps(m.get("tables"), sort_keys=True))  # planners look for a table by its name, in whatever module it is
+            shared = {k: x for k, x in m.items() if k not in ("functions", "loops", "turns", "tables")}
+            for name in m.get("functions", {}).keys() | loops.keys():
+                x, mine = m.get("functions", {}).get(name), loops.get(name, [])
+                used = {y[k]: turns.get(y[k]) for y in mine for k in ("turn", "samples") if y.get(k)}
+                compiled = any(isinstance(b, dict) for t in used.values() for b in (t or {}).get("blocks", ()))
+                ir = x.get("ir") if isinstance(x, dict) else x
+                out.setdefault(name, []).append((m.get("module", ""), m.get("hook") or EARLY, json.dumps([shared, x, mine, used, code_ if compiled else None], sort_keys=True), (ir,) if ir else ()))
+        memo["rows", str(self)], memo["tables", str(self)] = out, sorted(tables)
+        return out
+
+
+def _contracts_of(ctx, function):
+    """One digest over the contracts of a function and of everything it runs, however deep, and what LLVM made of it in the end"""
+    memo = ctx.memo
+    if "calls" not in memo:
+        graph, own, calls = summaries.region_graph(ctx.regions), {}, {}
+        name = [c["metadata"].get("function") for c in ctx.regions]
+        for i, below in enumerate(graph.below):
+            own.setdefault(name[i], []).append(i)
+            calls.setdefault(name[i], set()).update(name[k] for k in below)
+        ends = {}
+        for p in ctx.finished:
+            ends.setdefault(p["function"], []).append(p)
+        memo.update(calls=calls, own=own, ends=ends, texts={})
+    calls, own, ends, texts = (memo[k] for k in ("calls", "own", "ends", "texts"))
+
+    def text(f):
+        if f not in texts:
+            hide = blind_to_target()
+            plain = [{**c, "metadata": {k: x for k, x in c["metadata"].items() if k != "target" or not hide}} for c in (ctx.regions[i] for i in own.get(f, ()))]
+            texts[f] = _digest(sorted(json.dumps(c, sort_keys=True) for c in plain))
+        return texts[f]
+    seen, todo = {function}, [function]
+    while todo:
+        new = calls.get(todo.pop(), set()) - seen
+        seen |= new
+        todo += new
+    said = summaries.fingerprint({"\0".join(k): s for f in seen for i in own.get(f, ()) if (k := summaries.region_key(ctx.regions[i])) in ctx.summaries and (s := ctx.summaries[k]) is not None})
+    return _digest([text(function), sorted(text(f) for f in seen - {function}), said, sorted(json.dumps(p, sort_keys=True) for p in ends.get(function, ()))])
+
+
+def _numbered(x, prints, others=frozenset()):
+    """An answer without the fingerprints of this build. None if that could not be undone, or if it still names one of `others`: then it is also about a
+    function that its key says nothing about."""
+    text = json.dumps(x)
+    if "<ir " in text:
+        return None
+    for i, p in enumerate(prints):
+        text = text.replace(p, f"<ir {i}>")
+    return json.loads(text) if others.isdisjoint(re.findall(r"[0-9a-f]{64}", text)) else None
+
+
+def _filled(x, prints):
+    """And back, with the fingerprints of another build. None if it names one that this build does not have."""
+    text = json.dumps(x)
+    for i, p in enumerate(prints):
+        text = text.replace(f"<ir {i}>", p)
+    return None if "<ir " in text else json.loads(text)
+
+
+# Kinds with an answer from `_unfinished` in this process. The plan then lacks what the planner that ran out of time did not get to, and has to say so.
+LATE = set()
+
+
+def _unfinished():
+    """The cache for answers of planners that ran out of time, or None. dev84.py plans the two builds of a split one after the other and names a folder for just
+    these two, which it removes afterwards. So nobody waits twice for the same loop in one run, both plans lack the same, and the next run asks again."""
+    from evis_cache import artifact_cache, config
+    folder = os.environ.get("EVIS_DEV84_CHAIN")
+    return artifact_cache.ArtifactCache(folder, config.hmac_key()) if folder and Path(folder).is_dir() else None
 
 
 def remembered(kind, about, names, work, whole=lambda: True, cache_missing=False):
     """{name: what `work` found for it}. `names`: lists of strings and numbers as tuples. `work(missing)` returns such a dict for those that nobody
-    has asked about yet. `about()` gives the digest from `depends`, and is not called if there is no cache.
+    has asked about yet. `about()` gives the digest from `depends`, and is not called if there is no cache. If that one knows what a single name
+    depends on, an answer stays as long as nothing changes for this name, and is good for every build in which that is the same.
 
     When cache_missing=False (default), only found entries are kept. When cache_missing=True and whole() is True, clean negative planner verdicts
-    are cached as {"__evis_none__": True} so warm iterations do not re-solve hundreds of non-matching loops."""
+    are cached as {"__evis_none__": True} so warm iterations do not re-solve hundreds of non-matching loops.
+
+    If whole() is False, nothing is kept but for the other build of the same run (`_unfinished`)."""
     from evis_cache import artifact_cache, config
     names = list(dict.fromkeys(names))
     if not names:
         return {}
-    kept, known = config.enabled(), {}
+    kept, known, places, others = config.enabled(), {}, {}, frozenset()
+    unfinished = _unfinished() if kept else None
     if kept:
         what = about()
-        known = {n: x for n in names if (x := artifact_cache.get(kind, [what, list(n)])) is not None}
+        others = what.prints() if isinstance(what, Depends) else others
+        for n in names:
+            digest, prints = what.of(n) if isinstance(what, Depends) else (what, ())
+            places[n] = [digest, list(n)], prints
+            if (x := artifact_cache.get(kind, places[n][0])) is not None and (x := _filled(x, prints)) is not None:
+                known[n] = x
+            elif unfinished and (x := unfinished.get(kind, places[n][0])) is not None and (x := _filled(x, prints)) is not None:
+                known[n] = x
+                LATE.add(kind)
     missing = [n for n in names if n not in known]
+
+    def keep(n, x):
+        question, prints = places[n]
+        if (x := _numbered(x, prints, others)) is not None:
+            (artifact_cache if finished else unfinished).put(kind, question, x)
     if missing:
         found = json.loads(json.dumps(list(work(missing).items())))  # as it would come out of the cache
         found_keys = set()
-        is_whole = kept and whole()
+        finished = whole()
+        is_whole = kept and (finished or unfinished is not None)
         for n, x in found:
             tn = tuple(n)
             found_keys.add(tn)
             known[tn] = x
-            if is_whole:
-                artifact_cache.put(kind, [what, n], x)
+            if is_whole and tn in places:
+                keep(tn, x)
         if cache_missing and is_whole:
             for n in missing:
                 if n not in found_keys:
                     known[n] = {"__evis_none__": True}
-                    artifact_cache.put(kind, [what, list(n)], {"__evis_none__": True})
+                    keep(n, known[n])
     return {n: known[n] for n in names if n in known and known[n] != {"__evis_none__": True}}
 
 

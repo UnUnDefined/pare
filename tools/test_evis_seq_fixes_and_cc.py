@@ -368,7 +368,7 @@ class Plans(unittest.TestCase):
         with dc.Cache(self.d / "cache") as cache:
             run = object.__new__(dev84.Run)
             run.cache, run.a, run.notes, run.plans = cache, argparse.Namespace(planner=planner, workers=workers, plugin=[self.so]), [], [None]
-            run.plugins = [self.so]
+            run.plugins, run.splits, run.parts = [self.so], [], {}  # nothing but `surveys` says what there is to do, and all of it is planned
             run.surveys = {j: (c, {self.so: s}) for j, (c, s) in surveys.items()}
             start = time.monotonic()
             run.plan()
@@ -487,28 +487,29 @@ class Keys(unittest.TestCase):
             self.assertEqual(self.key(), before)
 
     def test_3_every_source_of_a_planner(self):
-        """In a small checkout, then in this one."""
-        files = ["tools/evis_opt/plan.py", "tools/evis_contract/a.py", "tools/evis_cache/a.py", "tools/evis_accel/a.py", "tools/evis_cli/driver.py", "tools/pare_opt_new/deep/a.py", "tools/pare_contract/a.py", "llvm-plugin/evis/a.cpp", "llvm-plugin/evis/a.h", "llvm-plugin/build_evis.sh"]
-        other = ["tools/pare_bench/a.py", "tools/pare_bench/more/a.py", "tools/evis_bench/a.py", "tools/pare_opt_new/notes.md", "docs/a.md"]
+        """In a small checkout, then in this one. A file counts if evis_opt loads it, however indirectly."""
+        loads = {"tools/evis_opt/plan.py": "from evis_cli import driver\nimport evis_contract.a, evis_cache.a, evis_accel.a\nfrom pare_bench import a\n", "tools/evis_contract/a.py": "def f():\n    from pare_opt_new.deep import a\n", "tools/pare_opt_new/deep/a.py": "import pare_contract.a\n"}
+        files = ["tools/evis_opt/plan.py", "tools/evis_contract/a.py", "tools/evis_cache/a.py", "tools/evis_accel/a.py", "tools/evis_cli/driver.py", "tools/pare_opt_new/deep/a.py", "tools/pare_contract/a.py"]
+        other = ["tools/pare_bench/a.py", "tools/pare_bench/more/a.py", "tools/evis_bench/a.py", "tools/pare_opt_new/notes.md", "docs/a.md", "tools/pare_opt_new/unused.py", "llvm-plugin/evis/a.cpp", "llvm-plugin/evis/a.h", "llvm-plugin/build_evis.sh"]
         code = lambda: (dc.planner_code.cache_clear(), dc.planner_code())[1]  # noqa: E731
         self.addCleanup(dc.planner_code.cache_clear)
         for f in files + other:
             (self.d / f).parent.mkdir(parents=True, exist_ok=True)
-            (self.d / f).write_text("1")
+            (self.d / f).write_text(loads.get(f, "") + "1")
         with mock.patch.object(dc, "ROOT", self.d):
             seen = code()
             for f in other:
                 (self.d / f).write_text("2")
                 self.assertEqual(code(), seen, f)
             for f in files:
-                (self.d / f).write_text("2")
+                (self.d / f).write_text(loads.get(f, "") + "2")
                 self.assertNotEqual(code(), seen, f)
                 seen = code()
         read, real = [], dc.sha256
         with mock.patch.object(dc, "sha256", lambda f: (read.append(str(Path(f).relative_to(ROOT))), real(f))[1]):
             code()
         self.assertFalse([f for f in read if "/pare_bench/" in f])
-        self.assertLessEqual({"tools/evis_opt/plan.py", "tools/evis_opt/arbiter.py", "tools/evis_opt/_context.py", "tools/evis_contract/__init__.py", "tools/pare_opt_x86_ext/planner.py", "llvm-plugin/evis/evis_seq_lower.cpp"}, set(read))
+        self.assertLessEqual({"tools/evis_opt/plan.py", "tools/evis_opt/arbiter.py", "tools/evis_opt/_context.py", "tools/evis_contract/__init__.py", "tools/pare_opt_x86_ext/planner.py"}, set(read))
 
     def test_4_an_eye_on_the_clock(self):
         """WATCHED in front of a planner that has the same two names as the real one"""
