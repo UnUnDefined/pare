@@ -84,7 +84,7 @@ class Free(unittest.TestCase):
                 self.assertLess(new, 0.2 * old)
 
     def test_the_loop_has_no_counter(self):
-        text = t.kernels.SOURCE.read_text()
+        text = t.kernels.LEGACY_SOURCE.read_text()
         self.assertNotIn("pare.count", text)
         self.assertNotIn("EveryTurn=*/true", text)
 

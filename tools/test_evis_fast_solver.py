@@ -609,7 +609,7 @@ def plugin_with(change):
     folder = WORK / "llvm-plugin"
     shutil.rmtree(folder, ignore_errors=True)
     shutil.copytree(ROOT / "llvm-plugin", folder)
-    source = folder / p.kernels.SOURCE.name
+    source = folder / p.kernels.SOURCE.relative_to(ROOT / "llvm-plugin")
     text = source.read_text()
     changed = change(text)
     assert changed != text

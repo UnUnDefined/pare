@@ -256,6 +256,7 @@ public:
 struct EvisLowerPass : PassInfoMixin<EvisLowerPass> {
   uint32_t Only; // engines
   std::shared_ptr<FunctionPassManager> Polish; // null if nothing needs it
+  std::shared_ptr<Prints> Kept; // keeps module-wide table fingerprints stable under Fat LTO
   EvisLowerPass(uint32_t Only, std::shared_ptr<FunctionPassManager> Polish) : Only(Only), Polish(std::move(Polish)) {}
   static bool isRequired() { return true; }
 
@@ -295,7 +296,10 @@ struct EvisLowerPass : PassInfoMixin<EvisLowerPass> {
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM) {
     if (!wanted())
       return PreservedAnalyses::all();
-    Prints P(*F.getParent());
+    if (!Kept || !Kept->isFor(*F.getParent()))
+      Kept = std::make_shared<Prints>(*F.getParent());
+    Prints &P = *Kept;
+    P.forget(F);
     Work W = find(F, FAM, P, HookVectorizerStart);
     prepare(W, FAM);
     return lower(W, FAM) ? PreservedAnalyses::none() : PreservedAnalyses::all();

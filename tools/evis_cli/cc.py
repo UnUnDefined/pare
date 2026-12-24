@@ -84,7 +84,7 @@ def legacy_ready():
     if not (driver.ROOT / "target/pare-opt-x86/kernel_proofs.json").exists():
         return False
     from pare_opt_x86 import proofs
-    return json.loads((proofs.OUT / "kernel_proofs.json").read_text())["key"] == proofs.key()
+    return json.loads((proofs.OUT / "kernel_proofs.json").read_text())["key"] == proofs.together(proofs.TASKS)
 
 
 def with_legacy(source, flags, work):

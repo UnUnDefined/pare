@@ -765,6 +765,8 @@ std::string oldHints(const json::Object &O, std::string Text, EvisPlan &P) {
     X.Origin = PlanOrigin::LegacyHints;
     P.Stage1Hints.push_back(std::move(X));
   }
+  if (P.Digests.PlanSha256.empty())
+    P.Digests.PlanSha256 = Sum;
   return "";
 }
 
@@ -876,6 +878,8 @@ const EvisPlan &PlanLoader::get() {
         Error = P.Error;
       All.Path += (All.Path.empty() ? "" : ",") + *Path;
       append(All.Stage0ClangGuards, std::move(P.Stage0ClangGuards));
+      if (All.Digests.PlanSha256.empty() && !P.Digests.PlanSha256.empty())
+        All.Digests.PlanSha256 = P.Digests.PlanSha256;
       append(All.Stage1Hints, std::move(P.Stage1Hints));
       append(All.PixelKernels, std::move(P.PixelKernels));
       append(All.Stage2Lowering, std::move(P.Stage2Lowering));

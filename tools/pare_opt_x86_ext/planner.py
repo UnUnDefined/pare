@@ -749,7 +749,7 @@ def make(contracts, survey, workers=None, only=None, force=None, copies=False):
         more["not_proved_here"] = ["fixed state and tables are readable, and areas with `ask` false are apart: LLVM's analyses in the plugin", "that LLVM compiles the block in its new place as it did alone"]
         proof = hashlib.sha256(json.dumps(more, sort_keys=True).encode()).hexdigest()
         evidence[proof] = more
-        entries.append({"function": x["function"], "ir": m["functions"][x["function"]], "region": row["turn_proof"]["region"], "header": x["header"], "kind": "lanes" if row["lanes"] else "copy",
+        entries.append({"function": x["function"], "ir": m["functions"][x["function"]], "hook": m.get("hook", "optimizer_early"), "region": row["turn_proof"]["region"], "header": x["header"], "kind": "lanes" if row["lanes"] else "copy",
                         "lanes": row["lanes"], "turn": x["turn"], "proof": proof})
     entries.sort(key=lambda e: (e["function"], e["header"]))
     return entries, evidence, rows
