@@ -1,0 +1,556 @@
+{
+ "root": "/home/micah/work/pare-ood",
+ "crates": {
+  "markdown": {
+   "split": "val4",
+   "paradigm": "text",
+   "domain": "Markdown to HTML (CommonMark and GFM)",
+   "repo": "https://github.com/wooorm/markdown-rs",
+   "commit": "1506572f9b406431402928f3a8b3df0b4ae2d8f5",
+   "version": "1.0.0",
+   "license": "MIT",
+   "dir": "val4_targets/markdown",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "markdown",
+     "path": "."
+    }
+   ],
+   "tests": {
+    "precise": {
+     "env_logger": "0.11.6",
+     "semver": "1.0.26",
+     "serde_json": "1.0.143",
+     "cargo-platform": "0.3.1",
+     "camino": "1.1.12",
+     "serde": "1.0.219"
+    }
+   }
+  },
+  "sqlparser": {
+   "split": "val4",
+   "paradigm": "text",
+   "domain": "SQL lexer and parser",
+   "repo": "https://github.com/apache/datafusion-sqlparser-rs",
+   "commit": "85b1a6f2223bf95d98cf1bc504971abd191dc869",
+   "version": "0.63.0",
+   "license": "Apache-2.0",
+   "dir": "val4_targets/sqlparser",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "sqlparser",
+     "path": ".",
+     "options": {
+      "default-features": false,
+      "features": [
+       "std"
+      ]
+     }
+    }
+   ]
+  },
+  "minijinja": {
+   "split": "val4",
+   "paradigm": "text",
+   "domain": "template engine",
+   "repo": "https://github.com/mitsuhiko/minijinja",
+   "commit": "92956d06cd6a423a7669e87a2401453d3edeade1",
+   "version": "3.1.0",
+   "license": "Apache-2.0",
+   "dir": "val4_targets/minijinja",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "minijinja",
+     "path": "minijinja"
+    }
+   ],
+   "tests": {
+    "dir": "minijinja"
+   }
+  },
+  "minicbor": {
+   "split": "val4",
+   "paradigm": "codec",
+   "domain": "CBOR",
+   "repo": "https://github.com/twittner/minicbor",
+   "commit": "0432e74b1c85edf45db3c64da9f8b0d0897cdfda",
+   "version": "2.3.1",
+   "license": "BlueOak-1.0.0",
+   "dir": "val4_targets/minicbor",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "minicbor",
+     "path": "minicbor",
+     "options": {
+      "features": [
+       "std"
+      ]
+     }
+    }
+   ],
+   "tests": {
+    "args": [
+     "--workspace",
+     "--all-features"
+    ]
+   }
+  },
+  "z85": {
+   "split": "val4",
+   "paradigm": "codec",
+   "domain": "base 85 of ZeroMQ",
+   "repo": "https://github.com/decafbad/z85",
+   "commit": "171235cd9f76b8091e77747a4b4f114801ef2588",
+   "version": "3.0.7",
+   "license": "MIT/Apache-2.0",
+   "dir": "val4_targets/z85",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "z85",
+     "path": "."
+    }
+   ]
+  },
+  "quoted_printable": {
+   "split": "val4",
+   "paradigm": "codec",
+   "domain": "quoted-printable of MIME",
+   "repo": "https://github.com/staktrace/quoted-printable",
+   "commit": "b22a680c5ebe97c2f1e5d41b2017839c73508c7e",
+   "version": "0.5.2",
+   "license": "0BSD",
+   "dir": "val4_targets/quoted_printable",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "quoted_printable",
+     "path": "."
+    }
+   ]
+  },
+  "etherparse": {
+   "split": "val4",
+   "paradigm": "codec",
+   "domain": "network packets",
+   "repo": "https://github.com/JulianSchmid/etherparse",
+   "commit": "bb30178b3619f8b8b96d75afe39915fbc8a8e599",
+   "version": "0.21.2",
+   "license": "MIT OR Apache-2.0",
+   "dir": "val4_targets/etherparse",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "etherparse",
+     "path": "etherparse"
+    }
+   ],
+   "tests": {
+    "dir": "etherparse"
+   }
+  },
+  "wyhash": {
+   "split": "val4",
+   "paradigm": "hash",
+   "domain": "hash (wyhash)",
+   "repo": "https://github.com/eldruin/wyhash-rs",
+   "commit": "acb4e4f5bbd2ba2216ac8ca1a6309513d251db5f",
+   "version": "0.6.0",
+   "license": "MIT OR Apache-2.0",
+   "dir": "val4_targets/wyhash",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "wyhash",
+     "path": "."
+    }
+   ]
+  },
+  "crc64": {
+   "split": "val4",
+   "paradigm": "hash",
+   "domain": "checksum (CRC-64, table driven)",
+   "repo": "https://github.com/badboy/crc64-rs",
+   "commit": "bf5c8997ba9a96918a10daad973b051b094adee6",
+   "version": "2.0.0",
+   "license": "BSD-3-Clause",
+   "dir": "val4_targets/crc64",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "crc64",
+     "path": "."
+    }
+   ]
+  },
+  "lz-str": {
+   "split": "val4",
+   "paradigm": "compression",
+   "domain": "LZ78 for strings",
+   "repo": "https://github.com/adumbidiot/lz-str-rs",
+   "commit": "dc1d9cb87ca396b00f03773b89d596bf858bf373",
+   "version": "0.2.1",
+   "license": "MIT OR Apache-2.0",
+   "dir": "val4_targets/lz-str",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "lz-str",
+     "path": "."
+    }
+   ],
+   "tests": {
+    "fresh_lock": true
+   }
+  },
+  "lzokay-native": {
+   "split": "val4",
+   "paradigm": "compression",
+   "domain": "LZO1X (LZ77)",
+   "repo": "https://github.com/arma-tools/lzokay-native-rs",
+   "commit": "e39c4095f8c4c15687291ab594e231f5273a6346",
+   "version": "0.2.1",
+   "license": "MIT",
+   "dir": "val4_targets/lzokay-native",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "lzokay-native",
+     "path": "."
+    }
+   ]
+  },
+  "huffman-compress": {
+   "split": "val4",
+   "paradigm": "compression",
+   "domain": "Huffman coding",
+   "repo": "https://github.com/niklasf/rust-huffman-compress",
+   "commit": "77c6f2c45a21892afda85e0ec2879216ecc6e75b",
+   "version": "0.7.0",
+   "license": "MIT OR Apache-2.0",
+   "dir": "val4_targets/huffman-compress",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "huffman-compress",
+     "path": "."
+    }
+   ]
+  },
+  "earcutr": {
+   "split": "val4",
+   "paradigm": "media",
+   "domain": "triangulation of polygons",
+   "repo": "https://github.com/frewsxcv/earcutr",
+   "commit": "c1897dd01de3c3d3d43631b6d36d283969804321",
+   "version": "0.5.0",
+   "license": "ISC",
+   "dir": "val4_targets/earcutr",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "earcutr",
+     "path": "."
+    }
+   ]
+  },
+  "resize": {
+   "split": "val4",
+   "paradigm": "media",
+   "domain": "scaling of images",
+   "repo": "https://github.com/PistonDevelopers/resize.git",
+   "commit": "d4a9403b344a66d85512709c2f9c06522d2bbbdf",
+   "version": "0.8.9",
+   "license": "MIT",
+   "dir": "val4_targets/resize",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "resize",
+     "path": ".",
+     "options": {
+      "default-features": false,
+      "features": [
+       "std"
+      ]
+     }
+    }
+   ]
+  },
+  "dasp": {
+   "split": "val4",
+   "paradigm": "media",
+   "domain": "sound processing",
+   "repo": "https://github.com/rustaudio/dasp.git",
+   "commit": "e4d535324f8b6c83d16c4f006a9ba3f07f3f147d",
+   "version": "0.11.0",
+   "license": "MIT OR Apache-2.0",
+   "dir": "val4_targets/dasp",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "dasp",
+     "path": "dasp",
+     "options": {
+      "features": [
+       "signal",
+       "signal-rms",
+       "rms",
+       "ring_buffer",
+       "interpolate",
+       "interpolate-linear"
+      ]
+     }
+    }
+   ],
+   "tests": {
+    "args": [
+     "--workspace",
+     "--exclude",
+     "examples",
+     "--all-features"
+    ]
+   }
+  },
+  "kurbo": {
+   "split": "val4",
+   "paradigm": "media",
+   "domain": "Bezier curves",
+   "repo": "https://github.com/linebender/kurbo",
+   "commit": "da6747a941c96494e5a4a16962024045da4b5982",
+   "version": "0.13.2",
+   "license": "Apache-2.0 OR MIT",
+   "dir": "val4_targets/kurbo",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "kurbo",
+     "path": "kurbo"
+    }
+   ],
+   "tests": {
+    "dir": "kurbo"
+   }
+  },
+  "divsufsort": {
+   "split": "val4",
+   "paradigm": "structure",
+   "domain": "suffix arrays",
+   "repo": "https://github.com/fasterthanlime/stringsearch",
+   "commit": "d1678f30e867834af2c2057872994fc16229acf4",
+   "version": "2.0.0",
+   "license": "MIT",
+   "dir": "val4_targets/divsufsort",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "divsufsort",
+     "path": "crates/divsufsort"
+    }
+   ],
+   "tests": {
+    "dir": "crates/divsufsort"
+   }
+  },
+  "radix_trie": {
+   "split": "val4",
+   "paradigm": "structure",
+   "domain": "radix trie",
+   "repo": "https://github.com/michaelsproul/rust_radix_trie",
+   "commit": "35e5db9a78cec9da4024488283949828f77a6d7c",
+   "version": "0.3.1",
+   "license": "MIT",
+   "dir": "val4_targets/radix_trie",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "radix_trie",
+     "path": "."
+    }
+   ]
+  },
+  "levenshtein_automata": {
+   "split": "val4",
+   "paradigm": "structure",
+   "domain": "automata for fuzzy search",
+   "repo": "https://github.com/tantivy-search/levenshtein-automata",
+   "commit": "7060ab853caa636a0866e7a6efd2267d9d6d4a9a",
+   "version": "0.2.1",
+   "license": "MIT",
+   "dir": "val4_targets/levenshtein_automata",
+   "hand_x86": false,
+   "packages": [
+    {
+     "name": "levenshtein_automata",
+     "path": "."
+    }
+   ]
+  }
+ },
+ "workloads": {
+  "markdown_html": {
+   "split": "val4",
+   "crate": "markdown",
+   "result": "11941408584462744426"
+  },
+  "sql_parse": {
+   "split": "val4",
+   "crate": "sqlparser",
+   "result": "4644512923776003181"
+  },
+  "jinja_compile": {
+   "split": "val4",
+   "crate": "minijinja",
+   "result": "3875754306059754995"
+  },
+  "jinja_render": {
+   "split": "val4",
+   "crate": "minijinja",
+   "result": "17000292808693077520"
+  },
+  "cbor_encode": {
+   "split": "val4",
+   "crate": "minicbor",
+   "result": "15474873994779758039"
+  },
+  "cbor_decode": {
+   "split": "val4",
+   "crate": "minicbor",
+   "result": "817339928912572638"
+  },
+  "z85_encode": {
+   "split": "val4",
+   "crate": "z85",
+   "result": "5097379969664090028"
+  },
+  "z85_decode": {
+   "split": "val4",
+   "crate": "z85",
+   "result": "13837375977732840818"
+  },
+  "qp_encode": {
+   "split": "val4",
+   "crate": "quoted_printable",
+   "result": "15203571635064363175"
+  },
+  "qp_decode": {
+   "split": "val4",
+   "crate": "quoted_printable",
+   "result": "11891658140172537735"
+  },
+  "packets_build": {
+   "split": "val4",
+   "crate": "etherparse",
+   "result": "6077576093675572274"
+  },
+  "packets_parse": {
+   "split": "val4",
+   "crate": "etherparse",
+   "result": "7455201599297085255"
+  },
+  "wyhash_blocks": {
+   "split": "val4",
+   "crate": "wyhash",
+   "result": "8897934116454123739"
+  },
+  "wyhash_words": {
+   "split": "val4",
+   "crate": "wyhash",
+   "result": "7732936179267456162"
+  },
+  "crc64_stream": {
+   "split": "val4",
+   "crate": "crc64",
+   "result": "4231588582739731759"
+  },
+  "lzstr_compress": {
+   "split": "val4",
+   "crate": "lz-str",
+   "result": "14156992638584680783"
+  },
+  "lzstr_decompress": {
+   "split": "val4",
+   "crate": "lz-str",
+   "result": "18309525706870604845"
+  },
+  "lzo_compress": {
+   "split": "val4",
+   "crate": "lzokay-native",
+   "result": "7854807863854393817"
+  },
+  "lzo_decompress": {
+   "split": "val4",
+   "crate": "lzokay-native",
+   "result": "4765498751873902158"
+  },
+  "huffman_encode": {
+   "split": "val4",
+   "crate": "huffman-compress",
+   "result": "979384992344035593"
+  },
+  "huffman_decode": {
+   "split": "val4",
+   "crate": "huffman-compress",
+   "result": "1564614624256002427"
+  },
+  "earcut": {
+   "split": "val4",
+   "crate": "earcutr",
+   "result": "3828768289404332598"
+  },
+  "resize_photo": {
+   "split": "val4",
+   "crate": "resize",
+   "result": "1964274453084235222"
+  },
+  "audio_resample": {
+   "split": "val4",
+   "crate": "dasp",
+   "result": "5681871911743084869"
+  },
+  "audio_loudness": {
+   "split": "val4",
+   "crate": "dasp",
+   "result": "3048529622164005324"
+  },
+  "curve_measure": {
+   "split": "val4",
+   "crate": "kurbo",
+   "result": "6298821944577615418"
+  },
+  "svg_paths": {
+   "split": "val4",
+   "crate": "kurbo",
+   "result": "13535874288880032731"
+  },
+  "suffix_sort": {
+   "split": "val4",
+   "crate": "divsufsort",
+   "result": "5438497784308458093"
+  },
+  "trie_insert": {
+   "split": "val4",
+   "crate": "radix_trie",
+   "result": "14212334317882927881"
+  },
+  "trie_find": {
+   "split": "val4",
+   "crate": "radix_trie",
+   "result": "9784279433123736863"
+  },
+  "typo_build": {
+   "split": "val4",
+   "crate": "levenshtein_automata",
+   "result": "581286615671809054"
+  },
+  "typo_find": {
+   "split": "val4",
+   "crate": "levenshtein_automata",
+   "result": "13208068297973109938"
+  }
+ }
+}
