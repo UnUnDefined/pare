@@ -597,7 +597,7 @@ attributes #0 = { nounwind "target-cpu"="x86-64-v3" }
             proofs.noundef_gate.judge = judge
 
     def test_the_arbiter(self):
-        """Takes all but one: `b_full` skips 13 bytes, and with a test as long as that one 32 are wanted"""
+        """Takes all but one: `b_full` skips 13 bytes, and with a test as long as that one 64 are wanted"""
         _, found, *_ = planned()
         said = {d.candidate.function: d for d in arbiter.arbitrate(found).decisions}
         self.assertEqual({k for k, d in said.items() if d.verdict != "accepted"}, {"b_full"}, {k: [g for g in d.gates if not g.passed] for k, d in said.items()})

@@ -123,14 +123,16 @@ def turns_in_front(row):
     return PEEL if row["leaves"] and row["copyable"] and row["size"] <= LONGEST else 0
 
 
-def price(name, rows, mode, scalar, least, peel, bounds):
+def price(name, rows, mode, scalar, least, peel, bounds, size):
     """What the arbiter wants to know. By count, from the source of the kernels, and without the way into the cold function and back, as in `adapters.from_parsers`:
-    the gates were set with numbers like these."""
+    the gates were set with numbers like these. `size`: LLVM instructions in a turn. The search is a function of its own, but the copies of the turns in front of it are
+    not. As in `adapters`, half of the instructions of a turn are free or a part of others."""
     each, once = COPYING[mode]
     n, _ = adapters.CLASS[name]
     entry = adapters.GUARD + adapters.SEARCH_ENTRY + n + len(rows) + once
     short = 0 if peel else SHORT + SHORT_MORE * (bounds - 1)  # the peeled turns are copies of the loop's own, with nothing added
-    return types.CostVector(scalar, (adapters.SEARCH_LOOP + n) / 32 + each, entry, peel, least, adapters.STUB, True, short_exit_uops=short)
+    inline = adapters.STUB + adapters._copies(peel, max(scalar, size / 2))
+    return types.CostVector(scalar, (adapters.SEARCH_LOOP + n) / 32 + each, entry, peel, least, inline, True, short_exit_uops=short)
 
 
 def places(survey):
@@ -200,7 +202,7 @@ def make(contracts, survey, workers=1, only=None, least=None):
             continue
         at = m["function"], hook, m["header_block"]
         about = loops.facts(*at, data_exit=row["leaves"] > 0, idle_bytes=len(idle))
-        cost = price(name, rows, mode, float(adapters.SEARCH_SCALAR), least or (MIN[name] if mode == "none" else max(MIN[name], MIN_COPY)), turns_in_front(row), row["bounds"])
+        cost = price(name, rows, mode, float(adapters.SEARCH_SCALAR), least or (MIN[name] if mode == "none" else max(MIN[name], MIN_COPY)), turns_in_front(row), row["bounds"], row["size"])
         params = dict(sorted({"loads": [row["loads"]], "class": name, "tables": list(hexed), "set": row["set"], "copy": mode, "min": cost.min_turns, "peel": cost.peel_turns, "outline": True}.items()))
         if mode == "widen1to4":
             params["widen"] = proofs.compiled()[0]
