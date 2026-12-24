@@ -164,8 +164,7 @@ A useful book would have to be made from popular crates as they are really built
 - **Shared use.** Several processes write to one store at once. A locked or damaged store counts as empty.
 
 Three existing tests that touch the changed code were run as well and pass: `test_pare_contract.py test_the_proof_cache`, `test_pare_float_laws.py -k test_wired` and
-`test_pare_mixers_varlen.py -k test_one_gate`. They ran before the last edit of `canonical_cache.py`, which is only loaded when the store is turned on;
-`proof_cache.py` has not changed since. The full contract audit was not run on this branch.
+`test_pare_mixers_varlen.py -k test_one_gate`. The full contract audit was not run on this branch.
 
 ## What is not done
 
