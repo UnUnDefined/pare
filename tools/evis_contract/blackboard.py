@@ -22,6 +22,7 @@ condition that is always 1. `or disjoint` and the index of an insertelement are 
 
 A contract is taken for well-formed. No solver is imported, and a test looks. Not a script: `types.py` beside it would hide the one of Python.
 """
+import dataclasses
 import functools
 import hashlib
 import json
@@ -30,9 +31,9 @@ import time
 from pare_alive2 import noundef_gate
 from pare_contract import schema
 
-from . import fp_lemmas
-from .types import (BlockFact, CFGStructure, FactBlackboard, FloatLemmaFacts, Interval, KnownBits, NoundefFact, PhiFact, ReductionCandidate,
-                    StreamFact, StreamGroup, TableFact)
+from . import fp_lemmas, types
+from .types import (BlockFact, CFGStructure, FloatLemmaFacts, Interval, KnownBits, NoundefFact, PhiFact, ReductionCandidate, StreamFact, StreamGroup,
+                    TableFact)
 
 ROUNDS = 3  # of joins before the bounds of a carried value are widened
 MOST_NODES = 2000  # beyond that nothing is known about carried values that are no counters
@@ -49,6 +50,19 @@ OPPOSITE = {"eq": "ne", "ne": "eq", "ult": "uge", "uge": "ult", "ule": "ugt", "u
 SWAPPED = {"eq": "eq", "ne": "ne", "ult": "ugt", "ugt": "ult", "ule": "uge", "uge": "ule", "slt": "sgt", "sgt": "slt", "sle": "sge", "sge": "sle"}
 OUTSIDE = {"load", "mem_result", "call_out", "call_exit"}  # leaves that come out of memory or a call
 GROWS = ("grow", "reserve", "realloc", "alloc")
+SHORT_STEP = 255  # bytes that a cursor over text moves on in one turn at most. A letter or an escape has up to four, but where a table of bytes says how many,
+# nobody knows more than that it is a byte
+BY_ONE_BIT = {"and": 0x80, "lshr": 7, "ashr": 7, "shl": None}  # ways to ask for the highest bit of a byte, besides comparing it with 127, 128 or 0
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class FactBlackboard(types.FactBlackboard):
+    """With four facts that the engines of Wave G start from. All are guesses about a shape, and a guess may only be too generous. (types.py is where
+    they belong: whoever may edit it moves the four lines there and drops this class.)"""
+    has_monotonic_byte_cursor: bool = False  # a byte is loaded at a cursor that moves on by 0 to SHORT_STEP bytes, as the data decides
+    has_monotonic_write_cursor: bool = False  # something is stored at a place that a carried value decides about which is no counter
+    has_varint_shape: bool = False  # bytes of which the highest bit is asked for and the others are put together, here or in a loop inside
+    has_pure_summarized_callee: bool = False  # every function that is called here has a summary, comes back, and writes only through its arguments
 
 
 # -- bounds: (umin, umax, smin, smax, known zeros, known ones) -----------------------------------------------------------
@@ -933,6 +947,51 @@ def _memory(r, S, sets):
     return tuple(streams), tuple(tables), tuple(blocks), chasing
 
 
+def _cursors(r, sets):
+    """(is a byte read at a cursor that moves in short steps, is anything stored at a cursor). A range says `monotonic_cursor` only where nothing better is known: with
+    a bounds check in front the same store has a range with bounds, `bounded_symbolic` or `in_object`. So a write is judged by what moves its address."""
+    if not r.loop:
+        return False, False
+    reads = any(x["kind"] == "monotonic_cursor" and e["kind"] == "load" and e["bytes"] == 1 and x["max_advance"] * x["scale"] <= SHORT_STEP for e, x in zip(r.effects, r.ranges))
+    writes = any(r.reach[e[k]] & sets["states"] for e in r.effects for k in ("addr", "dst", "ptr") if e["kind"] not in schema.CALLS and schema.writes(e) and e.get(k) is not None)
+    return reads, writes
+
+
+def _varint(r):
+    """Does this look like numbers of 7 bits per byte? There is a byte from memory whose highest bit is asked for, and its low bits, or those of several bytes,
+    are shifted and put together. The mask can be missing: where the highest bit is known to be 0, LLVM takes it away, and then a sum may be an `or`."""
+    if not r.loop:
+        return False
+    nodes, load = r.nodes, r.bits_of(n for n in (e["value"] for e in r.effects if e["kind"] == "load" and e["bytes"] == 1))
+    if not load:
+        return False
+    top_bit = lower = joined = False
+    for i, n in enumerate(nodes):
+        a = n.get("a", ())
+        if not a or not r.reach[i] & load:
+            continue
+        op, by = n["op"], [r.number(k) for k in a]
+        if op in COMPARE and nodes[a[0]]["w"] > 1:  # x < 128, x > 127, (signed) x < 0, x >= 0, x > -1
+            m = (1 << nodes[a[0]]["w"]) - 1
+            top_bit |= any(v is not None and v in (127, 128, 0, m) for v in by)
+        elif op in BY_ONE_BIT:
+            top_bit |= any(v is not None and v == BY_ONE_BIT[op] for v in by)
+            lower |= op == "and" and any(v is not None and v & 0xff == 0x7f for v in by)
+        elif op == "trunc" and n["w"] == 1:
+            top_bit = True
+        if op in ("shl", "mul", "fshl", "fshr"):
+            lower = True
+        joined |= op in ("or", "add", "xor", "fshl", "fshr")
+    return top_bit and lower and joined
+
+
+def _all_summarized(r):
+    """Does every function that is called have a summary that says it comes back, does not panic, and writes only through its arguments? A function that can come
+    back to itself has none, so it is never among them."""
+    called = [r.children.get(e["callee"]) for e in r.effects if e["kind"] == "fn_call"]
+    return bool(called) and all(s is not None and s.bounded and not s.can_panic and -1 not in s.writes_args for s in called)
+
+
 def _groups(streams):
     by = {}
     for s in streams:
@@ -1228,6 +1287,14 @@ def attach_blackboard(region, child_summaries=None):
     return kept[1]
 
 
+def nested(bb, inside):
+    """`bb` with what the blackboards of its inner loops add: one that puts numbers together makes the loop around it one over such numbers. A summary does not say
+    that much about a loop, so whoever has the blackboards calls this."""
+    if bb.has_varint_shape or not any(getattr(x, "has_varint_shape", False) for x in inside):
+        return bb
+    return dataclasses.replace(bb, has_varint_shape=True)
+
+
 def attached(region):
     """The blackboard that somebody has attached to this region, if it is about the contract as it is now. Else None."""
     kept = getattr(region, "_blackboard", None)
@@ -1294,4 +1361,5 @@ def build_blackboard(contract, children=(), post_opt=None):
     return FactBlackboard(
         contract["metadata"]["region_id"], digest_of(contract), tuple([Interval(w, *s[:4]) for w, s in zip(widths, S)]),
         tuple([KnownBits(w, s[4], s[5]) for w, s in zip(widths, S)]), streams, groups, pairs, tables, blocks, facts, phis, cfg, fp,
-        _reductions(r, phis, mine), tuple(g for g in groups if g.is_strided_aos), children, (time.perf_counter() - start) * 1000)
+        _reductions(r, phis, mine), tuple(g for g in groups if g.is_strided_aos), children, (time.perf_counter() - start) * 1000, True, *_cursors(r, sets), _varint(r),
+        _all_summarized(r))

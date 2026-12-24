@@ -12,6 +12,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
+from evis_contract import summaries
 from evis_opt import _context, adapters
 from evis_opt.types import OptCandidate
 
@@ -39,7 +40,7 @@ def stage1(ctx, survey, records, workers):
 
     def work(missing):
         left = set(missing)
-        made = planner.plan(ctx.contracts, survey / "hints", workers, only={f for _, f in left})
+        made = planner.plan(ctx.contracts, survey / "hints", workers, only={f for _, f in left}, **_context.knowing(planner.plan, ctx))
         late.append(made["summary"]["not_used"].get("out of time"))
         return {k: f for f in made["functions"] if (k := (f["module"], f["function"])) in left}
 
@@ -101,6 +102,9 @@ def anti_slp(ctx, prints):
         function, hook, header = _context.slot_of(c)
         if not c["contract_complete"] or c["kind"] not in ("loop", "acyclic_function") or (function, hook) not in prints:
             continue
+        bb = ctx.blackboards.get(summaries.region_key(c))
+        if bb is not None and bb.cfg.has_float:
+            continue  # `side_by_side` would find the same after a walk through all nodes
         w = 64
         n = side_by_side(c)
         if not n and c["kind"] == "loop" and hook == _context.EARLY:

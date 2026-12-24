@@ -6,15 +6,15 @@
 
 A plan proves nothing and hides nothing. What an engine is not asked about stays the code that LLVM made, and `skip_reasons` says for each
 engine and each of its passes what was missing. A trigger may only be too generous: a loop that an engine could take and that is skipped
-here is a mistake, one that is asked about in vain costs time. Triggers follow section 1.4 of the architecture blueprint. Where they are
-wider than there, the line says why.
+here is a mistake, one that is asked about in vain costs time. Triggers follow section 1.4 of the architecture blueprint, and section 5.3 of the
+one for Wave G. Where they are wider than there, the line says why.
 """
 from .types import FactBlackboard, RouteConfig, RoutePlan
 
 DEFAULT = RouteConfig()
 ENGINES = {
-    "evis_vec": ("vec.lanes", "vec.pixel", "vec.map_synth", "vec.reduce", "vec.strided", "vec.vec_prefix", "vec.apart_guard"),
-    "evis_seq": ("seq.scan", "seq.limbs", "seq.hex", "seq.adler", "seq.crc", "seq.parser_skip", "seq.overlap_copy"),
+    "evis_vec": ("vec.lanes", "vec.pixel", "vec.map_synth", "vec.reduce", "vec.strided", "vec.vec_prefix", "vec.apart_guard", "vec.coldexit", "vec.dynout"),
+    "evis_seq": ("seq.scan", "seq.limbs", "seq.hex", "seq.adler", "seq.crc", "seq.parser_skip", "seq.overlap_copy", "seq.subset_scan", "seq.varint"),
     "evis_hints": ("hints.edge", "hints.version"),
 }
 # The names of the plug-ins of pare_contract, those that ask about any region first.
@@ -38,6 +38,11 @@ NEEDS = {
     "seq.crc": ("loop_family", "algebra"),
     "seq.parser_skip": ("loop_family", "branches"),
     "seq.overlap_copy": ("loop_family",),
+    # The planners of Wave G read the contract and no claim. These are the plug-ins that say something about the same loops.
+    "vec.coldexit": ("loop_family", "algebra", "float_laws", "branches"),
+    "vec.dynout": ("loop_family", "branches"),
+    "seq.subset_scan": ("loop_family", "branches"),
+    "seq.varint": ("loop_family",),
     "hints.edge": ("dead_guard",),
     "hints.version": ("dead_guard",),
 }
@@ -64,7 +69,8 @@ def _bailout(bb, config):
         return {"evis_seq": "the contract is not complete", "evis_hints": "the contract is not complete"}, ("vec.vec_prefix",)
     if cfg.kind == "straight_block":
         return _all("a piece between loops"), ()
-    if cfg.has_pointer_chasing and not cfg.has_panic_exit and not cfg.has_grow_call_pattern:  # a push may load the buffer again in each turn
+    # A push may load the buffer again in each turn. And a parser that goes on by one to four letters has a pointer that data moves, but it follows no list.
+    if cfg.has_pointer_chasing and not (cfg.has_panic_exit or cfg.has_grow_call_pattern or _has(bb, "monotonic_byte_cursor", "monotonic_write_cursor", "varint_shape")):
         return _all("an address is loaded from memory or carried without a stride"), ()
     skip, left = {}, None
     if cfg.optsize:
@@ -77,6 +83,11 @@ def _bailout(bb, config):
             return _all(f"{cfg.node_count} nodes"), ()
         skip, left = dict.fromkeys(("evis_vec", "evis_seq"), f"{cfg.node_count} nodes"), ("hints.edge",)
     return skip, left
+
+
+def _has(bb, *names):
+    """Facts of Wave G. A blackboard from somewhere else may not know them, and then they are not there."""
+    return any(getattr(bb, f"has_{n}", False) for n in names)
 
 
 def _triggers(bb, config):
@@ -96,8 +107,11 @@ def _triggers(bb, config):
     one_byte = r.count((1, 1)) == 1, "not one byte per turn"
     acts = cfg.has_data_dependent_exit or cfg.has_stores, "the data decides nothing"
     affine = any(p.is_affine for p in bb.phis), "no counter"
-    pixels = {(s.rw, s.base_sym, s.stride_bytes) for s in streams}
+    guarded = cfg.shape == "guarded_fast_path" or cfg.has_panic_exit, "no way out that is cold"
     total = sum(n for n, _ in r)
+    # Besides loops with a cursor its planner takes copies, as runs of bytes or one by one, and those that write more than they read in every turn.
+    moves = any(b.kind.startswith("bulk_copy") for b in bb.blocks) or len(r) == 1 and r == w or sum(n for n, _ in w) > total > 0
+    pixels = {(s.rw, s.base_sym, s.stride_bytes) for s in streams}
     step = {abs(s) for _, s in r}
     return {
         "vec.lanes": [loop, alone, (not cfg.inner_loop_ids, "runs an inner loop"), (bool(writes) or cfg.has_stores, "writes nothing"), fresh, straight, (not cfg.llvm_vectorized or bb.tables, ours[1])],
@@ -123,6 +137,12 @@ def _triggers(bb, config):
         "seq.parser_skip": [loop, ints, one_byte, (1 <= len(states) <= 4, f"{len(states)} carried values"), (cfg.inst_count <= 96, "a long turn"), acts],
         "seq.overlap_copy": [(config.enable_overlap_copy, "switched off"), loop, (bool(bb.same_base_rw_pairs), "reads and writes different areas"),
                              (len(r) == 1 and r == w, "not one value read and written per turn")],
+        # The planner takes a loop that ends at a cold call as well as one with checks that panic, so `alone` is not asked here.
+        "vec.coldexit": [loop, guarded, (bool(writes) or cfg.has_stores, "writes nothing"), fresh],
+        "vec.dynout": [loop, (_has(bb, "monotonic_write_cursor") or moves, "nothing is stored at a cursor"), (cfg.inst_count <= 200, "a long turn")],
+        "seq.subset_scan": [loop, ints, (one_byte[0] or _has(bb, "monotonic_byte_cursor"), one_byte[1]), (cfg.inst_count <= 96, "a long turn"),
+                            (acts[0] or states, acts[1])],  # one that only counts some of the bytes has a carried value and nothing else
+        "seq.varint": [loop, ints, (_has(bb, "varint_shape"), "no numbers of 7 bits per byte")],
         "hints.edge": [alone, (cfg.has_panic_exit or cfg.has_internal_branches or cfg.has_informed_select, "no edge or select that could be dead"),
                        (cfg.has_value_facts or bb.noundef.disjoint_or_discharged or bb.noundef.vec_index_discharged, "nothing is known about any value")],
         "hints.version": [loop, alone, (cfg.has_panic_exit, "no panic"), (cfg.trip_bounded, "no bound on the turns"), (cfg.inst_count <= 80, "a long turn"), affine],

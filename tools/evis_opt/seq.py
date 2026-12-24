@@ -4,20 +4,23 @@
 
     <survey>/seq/*.json             tools/pare_opt_x86/planner.py        seq_scan, seq_limbs, seq_hex_*, seq_adler4, seq_crc*
     <survey>/parsers/*.json         tools/pare_opt_parsers/plan.py       seq_parser_run
+    <survey>/seq/*.json             .../varint_planner.py                seq_varint_decode, from the part "varint" that a plugin with that pass writes
+    <survey>/subset_scan.jsonl      tools/pare_opt_parsers/subset_scan.py  seq_subset_scan
     <survey>/vec_prefix.jsonl       tools/pare_opt_vec/proofs.py         seq_vec_prefix
 
 Some kernels are not assembly but IR that the plugin puts together, and their proofs are about the machine code that comes out of it. So where
 libevis.so is built, the planners are told to take that one (EVIS_USE_LIBEVIS=1) and not the older plugins, which may emit something else.
 """
 import concurrent.futures
+import dataclasses
 import hashlib
 import json
 import tempfile
 from pathlib import Path
 
 from evis_opt import _context, adapters
-from evis_opt.types import CostVector, OptCandidate
-from evis_opt.vec import hooked
+from evis_opt.types import PLACES, CostVector, OptCandidate
+from evis_opt.vec import candidate, hooked
 
 TURNS = 16  # fewer pushes than this do not go through the vector copy
 
@@ -25,7 +28,7 @@ TURNS = 16  # fewer pushes than this do not go through the vector copy
 def candidates(contracts, survey, workers=1):
     ctx, survey, workers = _context.load(contracts), Path(survey), max(1, workers)
     with tempfile.TemporaryDirectory(prefix="evis-seq-") as d, _context.environment(EVIS_USE_LIBEVIS="1" if _context.plugin() else None):
-        return [*kernels(ctx, survey, Path(d), workers), *parsers(ctx, survey, Path(d), workers), *prefixes(ctx, survey, workers)]
+        return [*kernels(ctx, survey, Path(d), workers), *parsers(ctx, survey, Path(d), workers), *varints(ctx, survey, workers), *subsets(ctx, survey, workers), *prefixes(ctx, survey, workers)]
 
 
 def loops_of(ctx, family, where):
@@ -54,7 +57,7 @@ def kernels(ctx, survey, out, workers):
     def work(missing):
         from pare_opt_x86 import planner, proofs
         proofs.JOBS, left = workers, set(missing)
-        entries, evidence, _ = planner.make(ctx.contracts, where, workers=workers, only=lambda c: _context.slot_of(c) in left)
+        entries, evidence, _ = planner.make(ctx.contracts, where, workers=workers, only=lambda c: _context.slot_of(c) in left, **_context.knowing(planner.make, ctx))
         return _context.by_loop(entries, evidence)
 
     from pare_opt_x86 import kernels as texts
@@ -73,7 +76,7 @@ def parsers(ctx, survey, out, workers):
     def work(missing):
         from pare_opt_parsers import plan, proofs
         proofs.JOBS, left = workers, set(missing)
-        entries, evidence, _ = plan.make(ctx.contracts, where, workers=workers, only=lambda c: _context.slot_of(c) in left)
+        entries, evidence, _ = plan.make(ctx.contracts, where, workers=workers, only=lambda c: _context.slot_of(c) in left, **_context.knowing(plan.make, ctx))
         return _context.by_loop(hooked(entries, hooks), evidence)
 
     from pare_opt_parsers import kernels as texts
@@ -81,6 +84,51 @@ def parsers(ctx, survey, out, workers):
     texts.write_plan(out / "parsers.json", entries)
     (out / "parsers.proofs.json").write_text(json.dumps(evidence))
     return adapters.from_parsers(out / "parsers.json", ctx.loops)
+
+
+# -- Wave G ---------------------------------------------------------------------------------------------------------------------
+
+def varints(ctx, survey, workers):
+    """Numbers of seven bits per byte. Where they are read by a loop inside of another one, the survey names the outer one, and so does the router."""
+    names = []
+    for f in _context.files(survey / "seq"):
+        m = json.loads(f.read_text(encoding="utf-8"))
+        hook = m.get("hook") or _context.EARLY
+        names += [at for name, some in m.get("varint", {}).items() for x in some if not x.get("why") and ctx.permits("varint", *(at := (name, hook, x["header"])))]
+
+    def make(left):
+        from pare_opt_x86 import proofs, varint_planner
+        proofs.JOBS, functions = workers, {f for f, *_ in left}
+        found = varint_planner.make(ctx.contracts, survey / "seq", workers=workers, only=lambda f: f in functions, **_context.knowing(varint_planner.make, ctx))[0]
+        return [c for c in found if (c.function, c.plan_hook, c.header_block) in left]
+    return wave_g(ctx, "varint", "varint_decode", names, make, survey / "seq")
+
+
+def subsets(ctx, survey, workers):
+    """Runs of bytes that a turn only counts, or counts and copies. A row has no hook, so a loop is asked for if it is worth it at any of them."""
+    names = [at for r in _context.rows(survey / "subset_scan.jsonl") for at in ctx.routes if (at[0], at[2]) == (r["function"], r["header"]) and ctx.permits("subset_scan", *at)]
+
+    def make(left):
+        from pare_opt_parsers import subset_scan
+        return subset_scan.make(ctx.contracts, survey, workers=workers, only=lambda c: _context.slot_of(c) in left, **_context.knowing(subset_scan.make, ctx))[0]
+    return wave_g(ctx, "subset_scan", "subset_scan", names, make, *(survey / x for x in ("subset_scan.jsonl", "seq", "vec", "parsers")))  # those have the fingerprints
+
+
+def wave_g(ctx, family, kind, names, make, *seen):
+    """The candidates of one planner, from the cache if it was asked before"""
+    if not names:
+        return []
+    if ("evis_seq", kind) not in PLACES:  # all those proofs, and nowhere to write them down
+        _context.note(f"seq_{kind}: evis.plan.v1 has no place for it, {len(set(names))} loops are left out")
+        return []
+
+    def work(missing):
+        found = {}
+        for c in make(set(missing)):
+            found.setdefault((c.function, c.plan_hook, c.header_block), []).append(dataclasses.asdict(c))
+        return found
+    found = _context.remembered(f"evis-opt-{family}", lambda: _context.depends(ctx, *(p for p in seen if p.exists())), names, work, cache_missing=True)
+    return getattr(adapters, f"from_{family}")([candidate(x) for at in sorted(found) for x in found[at]], ctx.loops)
 
 
 # -- pushes ---------------------------------------------------------------------------------------------------------------------

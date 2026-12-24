@@ -6,9 +6,11 @@
     from_parsers      pare_opt_parsers     runs over idle bytes, states as bits
     from_hints        pare_opt_hints       closed edges, known bits, tables, second versions of loops
     from_clang_guard  pare_clang           guards against overlapping buffers
+    from_callee_vec   pare_opt_x86_ext     loops as vectors in which a function was put in place of its call
 
-Each reads a plan file as its planner wrote it and checks the digests in it first. Proofs are taken over by their ids, and the evidence
-goes along. Nothing is proved here and nothing is made up: what a plan does not say about its loop comes from the contracts (`Loops`), and
+Each reads a plan file as its planner wrote it and checks the digests in it first. The planners of Wave G have no format of their own. They make
+candidates, and `from_subset_scan`, `from_coldexit`, `from_dynout` and `from_varint` take those: they look at what the plugin cannot do without, and
+count the front of a kernel as the arbiter does. Proofs are taken over by their ids, and the evidence goes along. Nothing is proved here and nothing is made up: what a plan does not say about its loop comes from the contracts (`Loops`), and
 where there are none, from the assumption written down in `Loops.facts`.
 
 The older plans have no costs. The numbers in `KERNELS` are counts of the instructions in the kernels that the older plugins emit (Wave D,
@@ -167,7 +169,13 @@ def _outlined(facts):
     return facts.function_loops > 1
 
 
+LENGTH_TEST = 2  # uops of one test in front of a kernel: take one number from the other, then compare and jump, which the processor does as one
 STUB = 24  # bytes that stay in the function if the way behind a gate is moved out: compare, branch, call, and the branch on what comes back
+
+
+def _copies(turns, scalar):
+    """Bytes of the turns that are peeled. They are copies of the turn in front of the loop, also where the kernel behind them is a function of its own."""
+    return round(turns * scalar * BYTES_PER_INSTRUCTION)
 
 
 def _hook(path, e):
@@ -190,8 +198,11 @@ def from_x86(path, loops=NOTHING):
             n, rows = CLASS[e["class"]][0], len(_list(e["tables"]))
             fold = e["peel"] == 0  # such a loop never leaves early, so nothing is peeled (planner.py: `folds`)
             facts = loops.facts(*at, data_exit=not fold)
-            cost = CostVector(loops.scalar(*at, SEARCH_SCALAR), (SEARCH_LOOP + n) / 32, GUARD + SEARCH_ENTRY + n + rows, e["peel"], e["min"], SCAN_SIZE[e["class"]], _outlined(facts),
-                              short_exit_uops=None if fold else 0)  # the peeled turns are copies of the loop's own, with nothing added
+            scalar, apart = loops.scalar(*at, SEARCH_SCALAR), _outlined(facts)
+            # In front of a fold stands one test of the length. In front of peeled turns there may be one too: `lowerScan` puts it there if the search begins
+            # where its text begins. The plan does not say so, and here it is always counted.
+            cost = CostVector(scalar, (SEARCH_LOOP + n) / 32, GUARD + SEARCH_ENTRY + n + rows, e["peel"], e["min"], (STUB if apart else SCAN_SIZE[e["class"]]) + _copies(e["peel"], scalar), apart,
+                              short_exit_uops=LENGTH_TEST)
             params = {"loads": _list(e["loads"]), "class": e["class"], "tables": e["tables"], "every_turn": e["every_turn"], "peel": e["peel"], "min": e["min"], **({"entry": e["entry"]} if "entry" in e else {})}
         elif kind in KERNELS:
             k = KERNELS[kind]
@@ -222,6 +233,57 @@ def from_x86_ext(path, loops=NOTHING):
             cost = CostVector(x["steps"], x["cost"], LANES_ENTRY, 0, e["lanes"], round(x["cost"] * e["lanes"] * BYTES_PER_INSTRUCTION), _outlined(facts), short_exit_uops=2)
         out.append(_candidate(e, "evis_vec", e["kind"], _HOOK[hook], params, cost, facts, {**x, "contract": (x.get("turn_proof") or {}).get("contract", "")}))
     return out
+
+
+def from_callee_vec(path, loops=NOTHING):
+    """The entries of a plan of pare_opt_x86_ext whose turns run functions. `callees` in the evidence says which, and what is known of each. The call and
+    the return are gone from the kernel and are not counted in `steps`, so the gain is rather too low."""
+    out = []
+    for c in from_x86_ext(path, loops):
+        some = c.evidence.get("callees")
+        if not some:
+            continue
+        if any(not x.get("digest") or not x.get("function") for x in some):
+            raise AdapterError(f"{path}: {c.function}: a function that nobody has looked at")
+        if c.plan_kind != "vec_lanes":
+            raise AdapterError(f"{path}: {c.function}: a call in a {c.plan_kind}")
+        out.append(c)
+    return out
+
+
+def _ready(made, engine, kind, asks, loops, front=lambda c: c.cost.short_exit_uops):
+    """Candidates of Wave G as the arbiter wants them. `asks`: parameters without which the plugin refuses the entry. `front`: uops of a run that is too short.
+    Where a contract is at hand, what surrounds the loop is read from there; what data does to the loop only its planner knows."""
+    out = []
+    for c in made:
+        if (c.engine, c.kind) != (engine, kind):
+            raise AdapterError(f"{c.label}: not a candidate for {engine}:{kind}")
+        if missing := [k for k in asks if k not in c.params]:
+            raise AdapterError(f"{c.label}: nothing is said about {', '.join(missing)}")
+        at, loop = (c.function, c.plan_hook, c.header_block), c.loop
+        if loops.contract(*at) is not None:
+            loop = loops.facts(*at, data_exit=loop.data_dependent_exit, idle_bytes=loop.idle_bytes, states_replaced=loop.states_replaced)
+        out.append(dataclasses.replace(c, cost=dataclasses.replace(c.cost, short_exit_uops=front(c)), loop=loop))
+    return out
+
+
+def from_subset_scan(made, loops=NOTHING):
+    """Its planner counts instructions in front of a short text: three for the length, and one push that the function pays once, however often it gets here.
+    The arbiter counts uops for each time."""
+    return _ready(made, "evis_seq", "subset_scan", ("loads", "class", "tables", "set", "copy", "min"), loops, lambda c: LENGTH_TEST)
+
+
+def from_varint(made, loops=NOTHING):
+    """One limit in front, or two and the stack if numbers are stored: that is more than the arbiter allows for a short input, and it stays so."""
+    return _ready(made, "evis_seq", "varint_decode", ("loads", "sink", "width", "kernel", "min"), loops, lambda c: 2 * LENGTH_TEST + 2 if c.params["sink"].startswith("decode_") else LENGTH_TEST)
+
+
+def from_coldexit(made, loops=NOTHING):
+    return _ready(made, "evis_vec", "lanes", ("lanes", "turn_sha256", "min", "cold", "again"), loops)
+
+
+def from_dynout(made, loops=NOTHING):
+    return _ready(made, "evis_vec", "lanes", ("lanes", "turn_sha256", "min", "dynout"), loops)
 
 
 def from_parsers(path, loops=NOTHING):
