@@ -15,12 +15,15 @@
 // WHERE A TURN WRITES depends on all turns before it. A phi that data moves is a cursor. In a compaction it is now + unit * kept, where `kept` counts the turns
 // that kept something. That is never more than the turns so far, which is all that is needed: what has to hold for a cursor in the loop is
 // asked in front of it for every value that it could have (`room`). In an expansion that is under way every cursor is a counter. A filter may write into its
-// own input, as Vec::retain does: what a turn writes lies where turns up to that one have read (`conditions`).
+// own input, as Vec::retain does: what a turn writes lies where turns up to that one have read (`conditions`). Not so if a turn reads after it has written.
 //
 // WHAT IS WRITTEN. Not one byte behind the last element that the loop itself would have written: another thread, a canary or a page that nobody may touch
 // can begin there: `exactWrite`. Only with "slack" in the plan are whole vectors written, and
 // only if nobody can tell: into memory that this function has just been given and that nobody has written to (`freshRoom`). Whoever read those
 // bytes would read undefined ones, and any value will do for them.
+//
+// UNDEF AND POISON. The proofs know numbers only. So the new code freezes what it is made of, once for all of its uses: values from outside and carried ones in
+// `Outside`, memory in `Lanes::load`. One number for every use is among what the loop itself may have done.
 //
 // WHY IT MAY BE BELIEVED. A plan names the turn by its hash, and the turn is derived again here. tools/pare_opt_x86_ext/dynout_proofs.py proves with two
 // solvers that the turn is what the contract of layer 1 says, that the conditions in front are enough, and what the machine code of each
@@ -136,6 +139,7 @@ struct Node {
   SmallVector<APInt, 2> C;
   Value *V = nullptr;
   bool Turns = false, Data = false, Keeps = false; // depends on the turn; on what a turn loads; on how far the cursors are
+  bool Shifts = false;                             // by a number that is not known, which may be too much: then it has no value
   uint32_t Uses = 0;                               // which phis of the header that are not explained: a bit for each
   bool isConst() const { return K == Op::Const; }
   bool isConst(uint64_t X) const { return K == Op::Const && C[0] == X; }
@@ -165,6 +169,7 @@ struct Lin {
 // Formulas, each of them stored once. The rules only make them smaller: the planner proves the result, not the rules.
 struct Terms {
   std::map<std::string, std::unique_ptr<Node>> All;
+  bool Numbers = false; // a pointer becomes a number in this loop. q + (p - q) is p as a formula, but memory of q: no address says any more what it is based on
 
   N make(Op K, unsigned W, ArrayRef<N> A, ArrayRef<APInt> C = {}, Value *V = nullptr) {
     std::string Key;
@@ -180,10 +185,11 @@ struct Terms {
       Slot->K = K, Slot->W = W, Slot->Id = unsigned(All.size()), Slot->V = V;
       Slot->A.assign(A.begin(), A.end()), Slot->C.assign(C.begin(), C.end());
       Slot->Turns = K == Op::Turn, Slot->Data = K == Op::Load, Slot->Keeps = K == Op::Kept;
+      Slot->Shifts = (K == Op::Shl || K == Op::LShr || K == Op::AShr) && !A[1]->isConst();
       if (K == Op::Carried)
         Slot->Uses = 1u << C[0].getZExtValue();
       for (N X : A)
-        Slot->Turns |= X->Turns, Slot->Data |= X->Data, Slot->Keeps |= X->Keeps, Slot->Uses |= X->Uses;
+        Slot->Turns |= X->Turns, Slot->Data |= X->Data, Slot->Keeps |= X->Keeps, Slot->Shifts |= X->Shifts, Slot->Uses |= X->Uses;
     }
     return Slot.get();
   }
@@ -480,6 +486,7 @@ struct Way { // from the header back to it
   SmallPtrSet<N, 16> Loads;
   SmallVector<N, 8> Next; // what each phi of the header ends the turn with
   unsigned Steps = 0;     // instructions
+  bool Rereads = false;   // loads something after it has stored something, and nobody has said yet that this is another place
 };
 struct Fork { // where ways part. Without a condition: the end of way number Yes
   N Cond = nullptr;
@@ -731,6 +738,7 @@ private:
       }
     N X = T.make(Op::Load, W, {At});
     P.Does.Loads.insert(X);
+    P.Does.Rereads |= !P.Does.Stores.empty();
     return X;
   }
   bool store(Path &P, StoreInst &I) {
@@ -799,7 +807,8 @@ private:
       return R ? R : fail("a shift by too much");
     }
     switch (I.getOpcode()) {
-    case Instruction::Freeze: return A[0];
+    case Instruction::Freeze: // what formulas are made of is frozen in the new code, and besides shifts nothing in them makes poison
+      return A[0]->Shifts ? fail("a freeze of a shift that may have no value") : A[0];
     case Instruction::Select:
       if (auto Is = settled(P, A[0]))
         return A[*Is ? 1 : 2];
@@ -816,9 +825,9 @@ private:
     case Instruction::SExt: return wider(P, A[0], W, true);
     case Instruction::Trunc: return T.low(A[0], W);
     case Instruction::PtrToInt:
-    case Instruction::PtrToAddr:
-    case Instruction::IntToPtr:
+    case Instruction::PtrToAddr: T.Numbers = true; [[fallthrough]];
     case Instruction::BitCast: return A[0]->W == W ? A[0] : fail("a pointer of another size");
+    case Instruction::IntToPtr: return fail("a number that becomes a pointer: inttoptr"); // nobody knows which memory it means
     default: return fail(Twine("an instruction: ") + I.getOpcodeName());
     }
   }
@@ -976,6 +985,7 @@ struct PreparedDynOut { // what is known about one loop. Points into the functio
   int64_t Stride = 0;                              // bytes that such a turn writes
   int Tells = -1;                                  // expand: turns of the usual kind, and no others, move this cursor by its Step
   bool Scribbles = false;                          // compact: turns that keep nothing write as well, and the next turn writes over it
+  bool Rereads = false;                            // some turn loads after it has stored: input and output must have nothing in common, not even in one turn
   SmallVector<MemTransferInst *, 4> Blocks;        // "blocks"
   DenseMap<N, std::pair<unsigned, int64_t>> Where; // load -> stream, offset
   MapVector<Value *, N> Outer;
@@ -1000,8 +1010,10 @@ private:
 
 namespace {
 
-// The pointer that an address is based on.
-Value *base(N X) {
+// The pointer that an address is based on, or null.
+Value *base(const Terms &T, N X) {
+  if (T.Numbers)
+    return nullptr;
   if (X->K == Op::Sym)
     return X->V->getType()->isPointerTy() ? X->V : nullptr;
   if (X->K != Op::Sum)
@@ -1066,7 +1078,7 @@ bool PreparedDynOut::fits(unsigned W) const {
 
 // LLVM's own analyses say that these two have no byte in common, whatever the loop does.
 bool PreparedDynOut::apart(LoopSite &S, N X) const {
-  Value *A = base(Out), *B = base(X);
+  Value *A = base(T, Out), *B = base(T, X);
   return S.AA && A && B && S.AA->isNoAlias(MemoryLocation::getBeforeOrAfter(A), MemoryLocation::getBeforeOrAfter(B));
 }
 
@@ -1269,7 +1281,7 @@ bool PreparedDynOut::expand(LoopSite &S, Walker &W, unsigned First, ArrayRef<N> 
 
 // dst[i] = dst[i - distance], or two areas that nobody knows to be apart: one byte after the other, so a later byte may be a copy of an earlier one.
 bool PreparedDynOut::copy(LoopSite &S) {
-  if (!Cursors.empty() || !When->isConst(1) || Stride != 1 || Elements.size() != 1 || Elements[0].Val->K != Op::Load)
+  if (!Cursors.empty() || !When->isConst(1) || Stride != 1 || Elements.size() != 1 || Elements[0].Val->K != Op::Load || Rereads)
     return false;
   auto P = placed(T, Elements[0].Val->A[0], Op::Turn);
   if (!P || P->Stride != 1 || apart(S, P->Root))
@@ -1351,6 +1363,7 @@ bool PreparedDynOut::understand(LoopSite &S) {
   }
   if (all_of(Two.Ways, [](const Way &X) { return X.Stores.empty(); }))
     return S.fail("writes nothing");
+  Rereads = any_of(Two.Ways, [](const Way &X) { return X.Rereads; });
   if (Open.empty() || !compact(S, Two, *Start, Begin, Open))
     if (!expand(S, Two, *Start, Begin, Open))
       return false;
@@ -1411,7 +1424,7 @@ json::Object PreparedDynOut::describe(function_ref<json::Value(const Value *)> N
   for (const Element &X : Elements)
     ElementsJ.push_back(json::Array{X.Off, Num(X.Val)});
   O["slots"] = std::move(SlotsJ), O["cursors"] = std::move(CursorsJ), O["once"] = std::move(OnceJ), O["count"] = std::move(CountJ), O["room"] = std::move(RoomJ);
-  O["streams"] = std::move(StreamsJ), O["when"] = Num(When), O["elements"] = std::move(ElementsJ), O["scribbles"] = Scribbles;
+  O["streams"] = std::move(StreamsJ), O["when"] = Num(When), O["elements"] = std::move(ElementsJ), O["scribbles"] = Scribbles, O["rereads"] = Rereads;
   O["out"] = json::Object{{"root", Num(Out)}, {"stride", Stride}};
   O["distance"] = Distance ? json::Value(Num(Distance)) : json::Value(nullptr);
   O["tables"] = json::Array(), O["blocks"] = json::Array();
@@ -1527,7 +1540,7 @@ struct Scalars {
   DenseMap<N, Value *> Memo = DenseMap<N, Value *>();
 
   Value *ptr(N X) {
-    Value *V = base(X);
+    Value *V = base(T, X);
     if (!V)
       return B.CreateIntToPtr((*this)(X), B.getPtrTy());
     Lin Rest = T.lin(X);
@@ -1564,16 +1577,16 @@ struct Lanes {
   DenseMap<unsigned, Value *> Read = DenseMap<unsigned, Value *>();
 
   Type *type(unsigned Bits) { return FixedVectorType::get(B.getIntNTy(Bits), W); }
-  Value *load(N X) {
+  Value *load(N X) { // all bytes of the area, once and frozen: who is kept and what is written has to be about the same number, also where memory holds none
     auto [I, Off] = S.Where.lookup(X);
     const Stream &Y = S.Streams[I];
     const unsigned Size = X->W / 8;
-    if (Y.Stride == Size && Y.Hi - Y.Lo == Size)
-      return B.CreateAlignedLoad(type(X->W), field(B, Pointer(I), uint64_t(Off)), Align(1));
-    // Elements with others between them: all bytes of the area, once, and from these each time the ones that are wanted.
     Value *&All = Read[I];
     if (!All)
-      All = B.CreateAlignedLoad(FixedVectorType::get(B.getInt8Ty(), unsigned((W - 1) * Y.Stride + Y.Hi - Y.Lo)), field(B, Pointer(I), uint64_t(Y.Lo)), Align(1));
+      All = B.CreateFreeze(B.CreateAlignedLoad(FixedVectorType::get(B.getInt8Ty(), unsigned((W - 1) * Y.Stride + Y.Hi - Y.Lo)), field(B, Pointer(I), uint64_t(Y.Lo)), Align(1)));
+    if (Y.Stride == Size && Y.Hi - Y.Lo == Size)
+      return B.CreateBitCast(All, type(X->W));
+    // Elements with others between them: each time the bytes that are wanted
     SmallVector<int, 64> Mine;
     for (unsigned Lane = 0; Lane < W; ++Lane)
       for (unsigned J = 0; J < Size; ++J)
@@ -1943,15 +1956,20 @@ Value *conditions(IR &B, PreparedDynOut &S, Scalars &At, Value *Turns, const Fre
       Value *From = B.CreateAdd(At(X.Root), B.getInt64(uint64_t(X.Lo))), *Whole = B.CreateAdd(Far, B.getInt64(uint64_t(X.Hi - X.Lo)));
       Value *Good = emitApart(B, From, Whole, To, Size);
       // A filter may also write into what it reads, as long as it begins to write where it begins to read, or before: turn T has written at most
-      // Stride * T bytes, exactly, and what it reads lies behind them. Whole vectors would go further.
-      if (S.How == Mode::Compact && !Room && X.Stride >= S.Stride)
+      // Stride * T bytes, exactly, and what it reads lies behind them. Whole vectors would go further. And it has to read before it writes: where both begin at the same
+      // byte, the first turns write what they have read.
+      if (S.How == Mode::Compact && !Room && !S.Rereads && X.Stride >= S.Stride)
         Good = B.CreateOr(Good, B.CreateICmpULE(B.CreateSub(From, To), B.getInt64(uint64_t(1) << 62)));
       Ok = B.CreateAnd(Ok, Good);
     }
-  if (Room) { // the last vector ends at most Stride * Turns bytes behind the cursor as well
+  if (Room) { // the last vector ends at most Stride * Turns bytes behind the cursor as well. malloc may have given nothing, and a loop that keeps nothing does not notice
     Output();
-    Value *Used = B.CreateSub(To, Room->Object->getType()->isPointerTy() ? B.CreatePtrToInt(Room->Object, B.getInt64Ty()) : Room->Object);
-    Ok = B.CreateAnd(Ok, B.CreateAnd(B.CreateICmpULE(Used, Room->Size), B.CreateICmpULE(Size, B.CreateSub(Room->Size, Used))));
+    Value *Object = At.Out.get(Room->Object), *Whole = At.Out.get(Room->Size);
+    if (Object->getType()->isPointerTy())
+      Object = B.CreatePtrToInt(Object, B.getInt64Ty());
+    Value *Used = B.CreateSub(To, Object);
+    Ok = B.CreateAnd(Ok, B.CreateICmpNE(Object, B.getInt64(0)));
+    Ok = B.CreateAnd(Ok, B.CreateAnd(B.CreateICmpULE(Used, Whole), B.CreateICmpULE(Size, B.CreateSub(Whole, Used))));
   }
   return Ok;
 }
@@ -1960,10 +1978,10 @@ Value *conditions(IR &B, PreparedDynOut &S, Scalars &At, Value *Turns, const Fre
 
 // Has the output just been given to this function, with nothing in it? Then the bytes behind the last element are undefined for whoever reads them, and stay so
 // until somebody writes them. Every use of that memory in front of the loop is a reason to say no, whatever it does, and so is every use behind
-// the loop from which the loop can be reached again.
+// the loop from which the loop can be reached again. The loop itself is such a use: it must not be reached a second time, because it would find what it has written.
 std::optional<Fresh> freshRoom(const PreparedDynOut &S, LoopSite &Site) {
   const BasicBlock *H = Site.L.getHeader();
-  Value *P = base(S.Out);
+  Value *P = base(S.T, S.Out);
   if (auto *X = dyn_cast_or_null<PHINode>(P); X && X->getParent() == H)
     P = X->getIncomingValueForBlock(Site.L.getLoopPredecessor());
   Value *O = P ? getUnderlyingObject(P, 0) : nullptr;
@@ -1981,6 +1999,10 @@ std::optional<Fresh> freshRoom(const PreparedDynOut &S, LoopSite &Site) {
       R.Size = C->getArgOperand(Size);
   }
   if (!R.Size)
+    return std::nullopt;
+  SmallVector<BasicBlock *, 4> Exits;
+  Site.L.getExitBlocks(Exits);
+  if (Site.L.getParentLoop() || any_of(Exits, [&](const BasicBlock *X) { return isPotentiallyReachable(X, H, nullptr, &Site.DT, &Site.LI); })) // not every circle is a loop
     return std::nullopt;
   SmallVector<Value *, 8> Todo{O};
   SmallPtrSet<Value *, 16> Seen;
@@ -2057,6 +2079,8 @@ public:
       const unsigned I = unsigned(Q->getBasicBlockIndex(Pre));
       PHINode *M = B.CreatePHI(P.getType(), 3);
       Q->setIncomingValue(I, M), Q->setIncomingBlock(I, Entry);
+      for (int J; (J = Q->getBasicBlockIndex(Pre)) >= 0;) // a switch may have several edges to the loop. Entry has one
+        Q->removeIncomingValue(unsigned(J), /*DeletePHIIfEmpty=*/false);
       Begin.push_back({&P, M});
     }
     B.CreateBr(cast<BasicBlock>(In(H)));
