@@ -1,6 +1,8 @@
 """Results that this checker reached before, kept on disk.
 
-Off unless `$PARE_CONTRACT_CACHE` names a directory (census.py: `--cache`). An answer is looked up by
+Off unless `$PARE_CONTRACT_CACHE` names a directory (census.py: `--cache`). `shared` stands for the one of all worktrees, `contracts` in
+evis_cache.config.cache_root(), which is what runtime_bench.py takes if nothing is said. It is never taken without being asked for: a process that changes the
+checker while it runs, as some tests do to see whether a mistake is found, would leave its wrong proofs to all others. An answer is looked up by
 
     sha256(what was asked, canonical contract bytes, code that can have a say in the answer, solver versions, limits)
 
@@ -14,6 +16,9 @@ its own methods by a name that comes from data, all of them count. That is more 
 together at run time and looked up in some other object. tools/test_pare_canonical_cache.py compares it with what Python did execute. If a module loads others by
 name (importlib), or a kind of question is not known here, all modules count.
 
+Some files outside this package count for every answer (`OUTSIDE`): evis_cache, which can answer in place of the solvers, evis_accel, which can stand in for
+the samples, and the source of pare-scan. The program itself differs from one worktree to the next, and where it took part it is in the question (scan.version).
+
 The sources are read once, when this module is loaded, and all keys of the process speak of what they were then. If one of them is edited
 while the process runs, nobody can say which version was loaded, so answers that it has a say in are no longer kept.
 
@@ -25,7 +30,6 @@ not guard against somebody who can read that key or change this code.
 "Not proved" is kept too, with the time limits as part of the key: it means "not within these limits".
 """
 import ast
-import fcntl
 import functools
 import hashlib
 import hmac
@@ -33,6 +37,7 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 from typing import NamedTuple
@@ -40,6 +45,7 @@ from typing import NamedTuple
 HERE = Path(__file__).resolve().parent
 GATE_VERSION = 3  # what counts as proved. Also changes with every byte of the code, see `checker`
 KEY_FILE = "PARE_CONTRACT_CACHE_KEY"  # environment variable: another place for the key
+SHARED = "shared"  # as a directory: the one of all worktrees
 CANONICAL = "PARE_CONTRACT_CANONICAL"  # environment variable: a file with what was proved about the same regions in other crates, see canonical_cache.py
 
 
@@ -59,7 +65,15 @@ def _stamp(file):
     return s.st_mtime_ns, s.st_ctime_ns, s.st_size
 
 
+def _outside():
+    """Files that are not in this package and have a say in every answer. Those that are missing cannot have one."""
+    tools = HERE.parent
+    some = [*tools.glob("evis_cache/*.py"), *(tools / "evis_accel" / f for f in ("__init__.py", "remember.py", "src/lib.rs")), *tools.parent.glob("src/scan/*.rs"), tools.parent / "src/bin/pare-scan.rs"]
+    return sorted(f for f in some if f.is_file())
+
+
 _SOURCES = {f: (_stamp(f), f.read_bytes()) for f in HERE.glob("*.py")}
+OUTSIDE = {f: (_stamp(f), f.read_bytes()) for f in _outside()}
 
 
 def _bytes(file):
@@ -73,13 +87,19 @@ def _package(where):
 def unchanged(files=tuple(_SOURCES)):
     """Whether these files are still what they were when this process started."""
     try:
-        return all(f in _SOURCES and _stamp(f) == _SOURCES[f][0] for f in files)
+        return all(f in _SOURCES and _stamp(f) == _SOURCES[f][0] for f in files) and all(_stamp(f) == was for f, (was, _) in OUTSIDE.items())
     except OSError:
         return False
 
 
+@functools.lru_cache(None)
+def outside():
+    """Hash of the files in OUTSIDE."""
+    return hashlib.sha256(b"".join(f"{f.relative_to(HERE.parents[1])}\0".encode() + hashlib.sha256(text).digest() for f, (_, text) in OUTSIDE.items())).hexdigest()
+
+
 def _digest(files):
-    h = hashlib.sha256(repr((GATE_VERSION, _versions())).encode())
+    h = hashlib.sha256(repr((GATE_VERSION, _versions(), outside())).encode())
     for f in sorted(files):
         h.update(f"{f.name}\0".encode() + hashlib.sha256(_bytes(f)).digest())
     return h.hexdigest()
@@ -341,12 +361,13 @@ def secret():
 
 
 class ProofCache:
-    """256 append-only files. `get` and `put` take the parts of the question; what is stored is JSON."""
+    """A file for each entry, with its key as the name. `get` and `put` take the parts of the question; what is stored is JSON. A file is
+    renamed into its place, so whoever reads it gets all of it, and the last one who writes it wins."""
 
     def __init__(self, directory):
         self.dir = Path(directory)
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.secret, self.shards = secret(), {}  # name of a file -> [entries, how much of it was read]
+        self.secret = secret()
         self.hits = self.misses = self.rejected = 0
 
     def key(self, *question):
@@ -355,34 +376,17 @@ class ProofCache:
     def _mac(self, key, body):
         return hmac.new(self.secret, key.encode() + b"\0" + body, hashlib.sha256).hexdigest()
 
-    def _line(self, key):
-        """The last entry with this key. Other processes write too, so the end of the file is read when nothing is found."""
-        shard = self.shards.setdefault(key[:2], [{}, 0])
-        if key not in shard[0]:
-            try:
-                with open(self.dir / key[:2], "rb") as f:
-                    f.seek(shard[1])
-                    new = f.read()
-            except FileNotFoundError:
-                return None
-            new = new[:new.rfind(b"\n") + 1]  # somebody may be writing the last line right now
-            shard[1] += len(new)
-            for line in new.split(b"\n"):
-                name, _, rest = line.partition(b" ")
-                if len(name) == 64:
-                    shard[0][name.decode("ascii", "replace")] = rest  # looked at when somebody asks for it
-        return shard[0].get(key)
-
     def get(self, *question):
         """What was stored for this question, or None."""
         key = self.key(*question)
-        line = self._line(key)
-        if line is None:
+        try:
+            line = (self.dir / key).read_bytes()
+        except OSError:
             self.misses += 1
             return None
-        mac, _, body = line.partition(b" ")
+        name, mac, body = (line.rstrip(b"\n").split(b" ", 2) + [b"", b""])[:3]
         try:
-            if not hmac.compare_digest(mac.decode("ascii"), self._mac(key, body)):
+            if name != key.encode() or not hmac.compare_digest(mac.decode("ascii"), self._mac(key, body)):
                 raise ValueError("it was changed after it was written")
             out = json.loads(zlib.decompress(bytes.fromhex(body.decode("ascii"))))
         except (ValueError, zlib.error) as e:
@@ -398,9 +402,25 @@ class ProofCache:
         key = self.key(*question)
         body = zlib.compress(canonical(value), 1).hex().encode()
         line = b" ".join((key.encode(), self._mac(key, body).encode(), body))
-        with open(self.dir / key[:2], "ab") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)  # several workers may write at once
-            f.write(line + b"\n")
+        fd, mine = tempfile.mkstemp(prefix=".tmp-", dir=self.dir)
+        try:
+            with open(fd, "wb") as f:
+                f.write(line + b"\n")
+            os.replace(mine, self.dir / key)
+        except BaseException:
+            Path(mine).unlink(missing_ok=True)
+            raise
+
+
+class NoCache:
+    """Knows nothing and keeps nothing, for whoever asks for the shared cache while it is turned off."""
+    hits = misses = rejected = 0
+
+    def get(self, *question):
+        return None
+
+    def put(self, value, *question):
+        pass
 
 
 @functools.lru_cache(4)
@@ -408,9 +428,21 @@ def _open(directory):
     return ProofCache(directory)
 
 
+def shared():
+    """The directory that all worktrees share, or None if shared caches are turned off (see evis_cache/config.py)."""
+    try:
+        from evis_cache import config
+    except ImportError:
+        return None
+    return config.cache_root() / "contracts" if config.enabled() else None
+
+
 def current():
     """The cache in use, or None."""
     directory = os.environ.get("PARE_CONTRACT_CACHE")
+    if directory == SHARED:
+        directory = shared()
+        return NoCache() if directory is None else _open(str(directory))
     return _open(directory) if directory else None
 
 

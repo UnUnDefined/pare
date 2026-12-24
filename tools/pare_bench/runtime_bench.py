@@ -60,7 +60,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT / "tools")]
 import corpus  # noqa: E402
-from pare_contract import census, region as regions_, scan, schema  # noqa: E402
+from pare_contract import census, proof_cache, region as regions_, scan, schema  # noqa: E402
 
 OUT = ROOT / "target/pare-bench-runtime"
 TRIPLE = "x86_64-unknown-linux-gnu"
@@ -329,6 +329,7 @@ def checker():
     h = hashlib.sha256()
     for f in sorted((ROOT / "tools/pare_contract").glob("*.py")):
         h.update(f.name.encode() + f.read_bytes())
+    h.update(proof_cache.outside().encode())
     return h.hexdigest()
 
 
@@ -377,7 +378,10 @@ def prove(profiles, workers, budget, min_share, fresh, use=None):
     seen, looked = look(list(jobs.values()), workers, use)
     ordered = sorted(jobs.values(), key=lambda j: len(j[2]))  # a region that others run comes before them, so that they find it explained
     with tempfile.TemporaryDirectory(prefix="proofs-", dir=OUT) as empty:
-        os.environ["PARE_CONTRACT_CACHE"] = empty if fresh else str(OUT / "proof-cache")
+        if fresh:
+            os.environ.update(PARE_CONTRACT_CACHE=empty, EVIS_NO_PROOF_CACHE="1")  # and no answer of the solvers either
+        else:  # the one that all worktrees share, unless somebody chose another. With EVIS_NO_PROOF_CACHE=1 there is none
+            os.environ.setdefault("PARE_CONTRACT_CACHE", proof_cache.SHARED)
         work = [(*j, seen.get(regions_.RegionContract(j[1]).digest)) for j in ordered]
         for i, (d, row) in enumerate(census.in_processes(prove_one, work, workers), 1):
             (store / f"{d}.tmp").write_text(json.dumps(row))

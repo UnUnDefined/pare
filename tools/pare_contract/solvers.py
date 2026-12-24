@@ -17,8 +17,17 @@ Val-1 (`Price`, `UNITS`). Seconds of the real clock only end what hangs, at PATI
 that happened, and 0 means that nothing depended on time. The limit of a question is for both solvers together.
 
 `CLOCK` adds the steps up. Whoever wants to stop after a while reads it instead of `time`, and gets the same answer every time.
+
+Before a question goes to the solvers, evis_cache/smt_cache.py is asked whether both of them have answered the same text before, in any worktree. Only answers
+on which they agree are kept there, never `unknown`. What the question cost at that time is put on `CLOCK` again, and an answer that took a longer
+limit than there is now does not count, so budgets last as long as without it. One thing does differ: a solver that is kept (`Kept`) has not seen the
+questions that were answered here, so a later one that is close to its limit can come out another way, as `unknown` or not. To compare two runs step by step,
+turn it off with EVIS_NO_PROOF_CACHE=1. It is also off with verify.STRICT_SMT and in a process where somebody has put another function in the place of one
+of those here (`_untouched`).
 """
 import contextlib
+import functools
+import sys
 import time
 
 import bitwuzla
@@ -26,6 +35,11 @@ import z3
 from z3 import z3core as z
 
 from .terms import closure, mask, table_value
+
+try:
+    from evis_cache import config as shared_config, smt_cache
+except ImportError:  # there is only this package
+    shared_config = smt_cache = None
 
 TIMEOUT_MS = 60000
 CORE_MS = 500  # for the SMT core of Z3, and for Bitwuzla to say which facts were needed
@@ -336,9 +350,8 @@ def _mux(lines, name, bits, lo, values, w, cache, fresh):
     return cache[key]
 
 
-def smtlib(assertions, exact_tables):
-    """SMT-LIB text asserting every term equals 1. With exact_tables off, a constant table is an
-    uninterpreted function keyed by its contents, which only makes unsat harder to reach."""
+def _in_order(assertions):
+    """The terms of a question, each after its arguments."""
     order, seen, stack = [], set(), [(t, False) for t in reversed(assertions)]
     while stack:
         t, done = stack.pop()
@@ -348,10 +361,18 @@ def smtlib(assertions, exact_tables):
             seen.add(t.id)
             stack.append((t, True))
             stack.extend((a, False) for a in reversed(t.args))
-    decl, lines, name, fresh, memories, tables = [], [], {}, [0], set(), set()
-    for t in order:
+    return order
+
+
+def smtlib(assertions, exact_tables, own_numbers=False):
+    """SMT-LIB text asserting every term equals 1. With exact_tables off, a constant table is an
+    uninterpreted function keyed by its contents, which only makes unsat harder to reach. With `own_numbers` a term is called by its
+    place in this question and not in its Builder, so that the same question has the same text whatever was built before."""
+    decl, lines, name, fresh, memories, tables, number = [], [], {}, [0], set(), set(), {}
+    for i, t in enumerate(_in_order(assertions)):
         w, a = t.w, [name[x.id] for x in t.args]
-        me = name[t.id] = f"t{t.id}"
+        number[t.id] = i if own_numbers else t.id
+        me = name[t.id] = f"t{number[t.id]}"
         if t.op == "const":
             name[t.id] = _bv(t.val, w)
             continue
@@ -398,7 +419,7 @@ def smtlib(assertions, exact_tables):
             memories.add(t.val)
             body = f"(select {t.val} {a[0]})"
         elif t.op == "lut":
-            body = _table(t, a[0], lines, fresh, tables, exact_tables)
+            body = _table(t, a[0], lines, fresh, tables, exact_tables, number)
         else:
             body = f"(bv{t.op} {a[0]} {a[1]})"
         lines.append(f"(define-fun {me} () (_ BitVec {w}) {body})")
@@ -431,7 +452,7 @@ def _linear_table(t):
     return columns if all(v == values[0] ^ _xor_of(columns, i) for i, v in enumerate(values)) else None
 
 
-def _table(t, offset, lines, fresh, tables, exact):
+def _table(t, offset, lines, fresh, tables, exact, number):
     if not exact:
         name = f"tab_{t.val[0]}_{t.w // 8}"
         tables.add((name, t.w))
@@ -444,10 +465,10 @@ def _table(t, offset, lines, fresh, tables, exact):
     y, values = found
     columns = _linear_table(t)
     if columns is None:
-        return _mux(lines, f"t{y.id}", y.w, 0, values, t.w, {}, fresh)
+        return _mux(lines, f"t{number[y.id]}", y.w, 0, values, t.w, {}, fresh)
     body = _bv(values[0], t.w)
     for i, v in enumerate(columns):
-        body = f"(bvxor {body} (ite (= ((_ extract {i} {i}) t{y.id}) #b1) {_bv(v, t.w)} {_bv(0, t.w)}))"
+        body = f"(bvxor {body} (ite (= ((_ extract {i} {i}) t{number[y.id]}) #b1) {_bv(v, t.w)} {_bv(0, t.w)}))"
     return body
 
 
@@ -478,8 +499,19 @@ def _run_z3(text, limit):
 
 def refute(text, limit=None):
     """The answer of both solvers to SMT-LIB text: 'unsat' only if both say so."""
-    a = _run_bitwuzla(text, limit or TIMEOUT_MS)
-    return _agree(_run_z3(text, limit or TIMEOUT_MS)) if a == "unsat" else a
+    limit, kept = limit or TIMEOUT_MS, _shared()
+    hit = _known(text, limit) if kept else None
+    if hit is not None:
+        return hit.bz_res
+    start = CLOCK.ms
+    a = _run_bitwuzla(text, limit)
+    if a != "unsat":
+        return a
+    first = CLOCK.ms - start
+    b = _agree(_run_z3(text, limit))
+    if kept and b == "unsat":
+        smt_cache.put_many([(text, "unsat", "unsat", first, CLOCK.ms - start - first, [limit])], MODE, _how())
+    return b
 
 
 def _agree(b):
@@ -491,6 +523,37 @@ def _agree(b):
 
 def _said(r):
     return {bitwuzla.Result.SAT: "sat", bitwuzla.Result.UNSAT: "unsat"}.get(r, "unknown")
+
+
+# -- answers that all worktrees share --------------------------------------------------------------
+
+MODE = "pare_contract"  # Bitwuzla on all facts, and Z3 on all of them or on a few that are enough. With a `sat` there are the values that Bitwuzla found
+
+
+@functools.lru_cache(None)
+def _how():
+    return shared_config.solver_fingerprint({"logic": "QF_AUFBV"})
+
+
+def _shared():
+    """Can a question of this process be answered from the cache, and its answer be kept there?"""
+    strict = getattr(sys.modules.get(f"{__package__}.verify"), "STRICT_SMT", False)
+    return smt_cache is not None and shared_config.enabled() and not strict and _untouched()
+
+
+def _untouched():
+    """Is everything here what this file says? A test or a tool that listens to a solver, or that puts a mistake into this module to see whether it
+    is found, gets the solvers themselves, and nothing it does is kept for others."""
+    return all(space.get(name) is x for space, name, x in _OURS)
+
+
+def _known(text, limit):
+    """What both solvers said to this text, if they would have said it within this limit too. The cost is put on the clock as if they had been asked."""
+    hit = smt_cache.lookup_many([text], MODE, _how()).get(0)
+    if hit is None or limit < hit.note[0] and limit < hit.ms:
+        return None
+    CLOCK.spend(hit.ms)
+    return hit
 
 
 # -- the same, without text ----------------------------------------------------------------------
@@ -705,9 +768,11 @@ class InZ3:
     def sext(self, a, more):
         return self.keep(z.Z3_mk_sign_ext(self.c, more, a))
 
-    def check(self, facts, limit, blast=False, ts=None):
+    def check(self, facts, limit, blast=False, values=None, ts=None):
         """The plain SMT core is faster on most questions, and settles many about arrays that the bit-blasting tactic
-        (`blast`) cannot. That one in turn can take no time where the core never ends."""
+        (`blast`) cannot. That one in turn can take no time where the core never ends. `values`: name of a symbol -> the only value it may have."""
+        if values is not None:
+            facts = [*facts, *(self.binary("eq", self.sym(f"t{t.id}", t.w), self.const(values[t.val], t.w)) for t in closure(ts) if t.op == "sym")]
         s = z3.Solver(z.Z3_mk_solver_for_logic(self.c, self._name("QF_AUFBV")) if blast else z.Z3_mk_simple_solver(self.c), self.owner)
         for f in facts:
             z.Z3_solver_assert(self.c, s.solver, f)
@@ -800,6 +865,7 @@ class Session:
         self.calls = 0  # questions that reached a solver
         self.learned = 0  # samples that verify.py made from answers
         self.new = False  # was the last answer given just now?
+        self.given, self.values_of = None, {}  # values that came with the last answer if it was in the cache, and question -> those
 
     def _terms(self, kind, ts, exact):
         if kind not in self.solvers:
@@ -821,6 +887,7 @@ class Session:
     def ask(self, kind, ts, exact, limit, *how):
         to, facts = self._terms(kind, ts, exact)
         self.calls += 1
+        self.given = None
         return to.check(facts, limit, *how, ts=ts)
 
     def refute(self, ts, exact, limit):
@@ -831,14 +898,50 @@ class Session:
         if key in self.asked:
             r, given = self.asked[key]
             if r != "unknown" or limit <= given:
+                self.given = self.values_of.get(key)
                 return r
         self.new = True
+        text = self._text(ts, exact)
+        hit = _known(text, limit) if text else None
+        if hit is not None:
+            if hit.bz_res == "sat":
+                names = [t.val for t in _in_order(ts) if t.op == "sym"]
+                self.given = self.values_of[key] = dict(zip(names, hit.note[1], strict=True))
+            self.asked[key] = hit.bz_res, limit
+            return hit.bz_res
         start = CLOCK.ms
         r = self.ask(InBitwuzla, ts, exact, limit, True)
+        first = CLOCK.ms - start
         if r == "unsat":  # Z3 gets what is left. What takes the two of them longer is better asked in another way
             r = self._second(ts, exact, int(max(min(limit, CORE_MS), limit - CLOCK.ms + start)))
         self.asked[key] = r, limit
+        if text and r != "unknown":
+            self._keep(text, ts, exact, limit, r, first, CLOCK.ms - start - first)
         return r
+
+    def _text(self, ts, exact):
+        """The question as it is looked up, or None if it is not."""
+        if not _shared():
+            return None
+        try:
+            return smtlib(ts, exact, True)
+        except Unsupported:  # whoever asks will hear about it
+            return None
+
+    def _keep(self, text, ts, exact, limit, r, bz_ms, z3_ms):
+        """For the next one who asks the same. A `sat` ends a proof attempt without Z3 being asked, but only what both say is kept. So it is asked now, and that
+        costs the one who asked nothing. It gets the values that Bitwuzla found: if the facts can hold with those, they can hold, and there is little left to search."""
+        note = [limit]
+        if r == "sat":
+            values = self.values(ts)
+            note.append([values[t.val] for t in _in_order(ts) if t.op == "sym"])
+            with CLOCK.apart():
+                second = self.ask(InZ3, ts, exact, EASY_MS, False, values)
+            if second != "sat":
+                if second == "unsat":
+                    print("solvers: Bitwuzla says sat, Z3 says unsat. The question counts as open and is not kept", file=sys.stderr)
+                return
+        smt_cache.put_many([(text, r, r, bz_ms, z3_ms, note)], MODE, _how())
 
     def _second(self, ts, exact, limit):
         """Z3 on what Bitwuzla refuted, in both of its ways. Most facts have no part in it. Bitwuzla names a few that are enough, at
@@ -858,15 +961,21 @@ class Session:
     def example(self, ts, exact):
         """Symbol name -> value for which all of these are 1, right after `refute` said sat. None if the answer is not only
         about symbols: what memory contains has no name, and an unknown table is not the real one."""
-        if any(t.uses("select") or t.uses("lut") and not exact for t in ts) or InBitwuzla not in self.solvers:
+        if any(t.uses("select") or t.uses("lut") and not exact for t in ts) or self.given is None and InBitwuzla not in self.solvers:
             return None
         return self.values(ts)
 
     def values(self, ts):
         """The same for any question. With other memory or another table, they need not be an example."""
+        if self.given is not None:
+            return {t.val: self.given[t.val] for t in closure(ts) if t.op == "sym" and t.val in self.given}
         to, done = self.solvers[InBitwuzla]
         out = {}
         for t in closure(ts):
             if t.op == "sym":
                 out[t.val] = to.value(done[t.id, False])
         return out
+
+
+_OURS = [(space, name, x) for space in (vars(sys.modules[__name__]), *map(vars, (Session, InBitwuzla, InZ3, Kept, Clock, Price, Again)))
+         for name, x in space.items() if callable(x) or isinstance(x, staticmethod)]  # see `_untouched`
