@@ -7,7 +7,9 @@
 which fingerprint. Nothing in them is believed: a loop is planned if all of `subset_scan_proofs.py` holds for it. The set of bytes comes from the loop, and which kernel looks
 for it depends on nothing but the set (`choose`). No byte is special here, and no function has a name.
 
-A candidate says how many turns have to be left (`MIN`). With fewer, two instructions run in front of the loop and nothing else. The loop itself is never changed.
+A candidate says how many turns have to be left (`MIN`). With fewer, a few instructions run in front of the loop and nothing else. Where data can end the loop, the number of
+turns that are left says nothing about how long the text is. There the first turns are copied in front of all that (`peel`), and a text that ends within them pays nothing.
+The loop itself is never changed.
 """
 import argparse
 import collections
@@ -34,7 +36,13 @@ KIND = "seq_subset_scan"
 ORDER = ("sign", "eq1", "eq2", "eq3", "range", "nib", "high", "low", "full")
 MIN = {"sign": 16, "eq1": 16, "eq2": 16, "eq3": 16, "range": 16, "nib": 16, "high": 32, "low": 32, "full": 32}  # turns that have to be left
 MIN_COPY = 32   # the same if the bytes are copied: the test of the areas and a second call make the entry one that `arbiter.HEAVY_ENTRY` calls heavy
-SHORT = 4       # what an input pays that is too short: counting the turns, a comparison and a branch, and in a function without a call one push for the stack
+# What an input pays that is too short: a subtraction for the turns that are left, and a comparison that is one uop with its branch. For each further counter that can end the
+# loop another subtraction and a minimum. The push that a function without a call now makes to align its stack is not in here, and in no other count of this kind.
+SHORT, SHORT_MORE = 2, 3
+# Turns in front of the search if data can end the loop: a token of eight bytes and the byte behind it, which ends the loop. Measured with eight loops (`test_evis_subset_scan.py
+# --times`): with four a token of 4 to 7 bytes took up to twice as long as before, and with eight one of 8 bytes, for then it is the search that finds out that nothing is left.
+PEEL = 9
+LONGEST = 96  # LLVM instructions in a turn that is copied. As in evis_seq_parsers.cpp. The plugin wants no more than 1024 in all copies together
 COPYING = {"none": (0, 0), "copy1": (5 / 32, 12), "widen1to4": (5 / 8, 14)}  # copy_mode -> (instructions for each byte, for the test and the call)
 NOT_PROVED = ["that areas which the loop reads through other pointers stay as they are: a turn on a byte of the set reads nothing else",
               "that the plugin finds the same loop, byte and set in the code: it does so on its own, for all 256 bytes, and refuses a plan that says otherwise",
@@ -109,13 +117,20 @@ def one_turn(job):
         signal.setitimer(signal.ITIMER_REAL, 0)
 
 
-def price(name, rows, mode, scalar, least):
+def turns_in_front(row):
+    """How many turns to peel. None if only counters end the loop: then the first test knows all. Also none if a turn cannot be copied or is too long, and the arbiter refuses
+    such a loop."""
+    return PEEL if row["leaves"] and row["copyable"] and row["size"] <= LONGEST else 0
+
+
+def price(name, rows, mode, scalar, least, peel, bounds):
     """What the arbiter wants to know. By count, from the source of the kernels, and without the way into the cold function and back, as in `adapters.from_parsers`:
     the gates were set with numbers like these."""
     each, once = COPYING[mode]
     n, _ = adapters.CLASS[name]
     entry = adapters.GUARD + adapters.SEARCH_ENTRY + n + len(rows) + once
-    return types.CostVector(scalar, (adapters.SEARCH_LOOP + n) / 32 + each, entry, 0, least, adapters.STUB, True, short_exit_uops=SHORT)
+    short = 0 if peel else SHORT + SHORT_MORE * (bounds - 1)  # the peeled turns are copies of the loop's own, with nothing added
+    return types.CostVector(scalar, (adapters.SEARCH_LOOP + n) / 32 + each, entry, peel, least, adapters.STUB, True, short_exit_uops=short)
 
 
 def places(survey):
@@ -157,7 +172,7 @@ def gather(contracts, survey, only=None):
         c = found[at]
         if len(c) != 1:
             refused["no single contract"] += 1
-        elif not c[0]["contract_complete"] and not schema.guarded(c[0]):
+        elif not c[0]["contract_complete"]:  # one that is about a fast path alone (`schema.guarded`) has to be complete for that path. `validate` asks no more of the others
             refused["the contract is not complete"] += 1
         elif schema.has_float(c[0]):
             refused["floating point"] += 1
@@ -185,8 +200,8 @@ def make(contracts, survey, workers=1, only=None, least=None):
             continue
         at = m["function"], hook, m["header_block"]
         about = loops.facts(*at, data_exit=row["leaves"] > 0, idle_bytes=len(idle))
-        cost = price(name, rows, mode, float(adapters.SEARCH_SCALAR), least or (MIN[name] if mode == "none" else max(MIN[name], MIN_COPY)))
-        params = {"loads": [row["loads"]], "class": name, "tables": list(hexed), "set": row["set"], "copy": mode, "min": cost.min_turns, "outline": True}
+        cost = price(name, rows, mode, float(adapters.SEARCH_SCALAR), least or (MIN[name] if mode == "none" else max(MIN[name], MIN_COPY)), turns_in_front(row), row["bounds"])
+        params = {"loads": [row["loads"]], "class": name, "tables": list(hexed), "set": row["set"], "copy": mode, "min": cost.min_turns, "peel": cost.peel_turns, "outline": True}
         if mode == "widen1to4":
             params["widen"] = proofs.compiled()[0]
         more = {"claim": "a turn on one of these bytes counts" + (" and copies the byte" if mode != "none" else "") + ", and does nothing else", "idle": show(idle), "idle_bytes": len(idle), "turn": facts,

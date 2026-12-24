@@ -177,7 +177,12 @@ class Check(planner.Check):
                     raise No("a carried value that is taken from somewhere else")
                 slots[i], start[i] = s, form
             else:
+                begin = t.nodes[s["first"]]
+                if begin["op"] != "init" or begin["a"] != [s["at"]] or begin["w"] != 8 * s["bytes"]:
+                    raise No("state that begins with something else than what is in memory")
                 k, off = self.fixed(memory, s["at"])
+                if any((k, off + i) in memory.cells for i in range(s["bytes"])):
+                    raise No("state that is mentioned twice")
                 for i in range(s["bytes"]):
                     memory.cells[k, off + i] = form, i
             self.claim(b.eq(said.at(s["now"]), said.at(s["form"], 1)), "a carried value has another formula in the next turn")
@@ -245,7 +250,8 @@ class Check(planner.Check):
             raise No("a turn writes more than the plugin says")
 
     def state(self, memory):
-        """What a turn leaves behind in memory that does not move, a length for example"""
+        """What a turn leaves behind in memory that does not move, a length for example. The plugin puts back what is `kept` and nothing else, so all other
+        state has to end as it began."""
         b, said, t, ends = self.b, self.said, self.said.t, {}
         for x in t.d["kept"]:
             k = next(i for i, y in enumerate(t.blocks) if y["root"] == x["root"])
@@ -254,7 +260,7 @@ class Check(planner.Check):
             if "at" in s:
                 k, off = self.fixed(memory, s["at"])
                 for i in range(s["bytes"]):
-                    ends.setdefault((k, off + i), b.ext(said.at(s["now"]), 8 * i, 8))
+                    ends.setdefault((k, off + i), b.ext(said.at(s["form"]), 8 * i, 8))
         for at, x in memory.cells.items():
             if at not in ends:
                 raise No("a turn changes state that the plugin does not mention")
@@ -311,11 +317,29 @@ class Check(planner.Check):
                 raise No("the fast loop looks at a byte that the loop may not read")
 
 
+# An operand that is poison makes the result poison, whatever the other one is. Not so for `ite`, `and`, `or`, `mul`, minima, maxima, shifts, divisions and `freeze`.
+STRICT = {"add", "sub", "xor", "not", "eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"}
+
+
+def branched_on(contract):
+    """The nodes that every turn branches on for certain, whatever the data is: those that the condition of the first exit is made of, as far as nothing on the
+    way can hide them. Whether a turn gets to a later exit is for data to say, and an exit that stands behind another condition has an `and` in its own."""
+    nodes, exits = contract["body"]["nodes"], contract["exits"]
+    seen, stack = set(), [min(exits, key=lambda x: x["ord"])["cond"]] if exits else []
+    while stack:
+        i = stack.pop()
+        if i not in seen:
+            seen.add(i)
+            stack += nodes[i]["a"] if nodes[i]["op"] in STRICT and not nodes[i].get("f") else []
+    return seen
+
+
 def undefined(contract):
-    """WD-01. Why undef or poison may spoil this, or []. The gate names what has to be initialized. It is, if every turn branches on it: that would be
-    undefined behaviour already. Else the contract has to promise it."""
+    """WD-01. Why undef or poison may spoil this, or []. The gate names what has to be initialized. The contract has to promise it, unless every turn branches
+    on it: poison would be undefined behaviour already. Undef might not be, if the branch goes the same way for every number (`x < 0`). For those the fast loop
+    freezes whatever it loads, and one number for all uses is among what undef may be."""
     ruling = noundef_gate.judge(contract)
-    asked = noundef_gate.cone(contract, [x["cond"] for x in contract["exits"]], through_freeze=False)
+    asked = branched_on(contract)
     return [*ruling.refused, *(n.text for n in ruling.requires if not set(n.nodes) <= asked)]
 
 

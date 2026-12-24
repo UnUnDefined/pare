@@ -6,12 +6,17 @@
 //
 // THE REWRITE. In front of the loop, once:
 //     turns = how many turns no counter ends          (evis::Bound: exact for all inputs)
-//     if (turns >= min) {                             first of all, so a short input runs these two instructions and then the loop as it was
+//     if (turns >= min) {                             first of all, so a short input runs these few instructions and then the loop as it was
 //       k = how many of the next `turns` bytes are in S, before the first that is not
 //       copy those k bytes, if the loop does, if source and target are apart, and if k is at least 4. Else k = 0
 //       every carried value moves on by k turns
 //     }
 // and then the untouched loop, at the first byte that is not in S. All that stands behind the test is a cold function of its own.
+//
+// PEEL. Where data can end the loop, `turns` says nothing about how long the text is. There the plan asks for some turns as they were in front of all that:
+// copies of the loop's own turn, so a text that ends within them pays nothing. What a copy does is not known here. A turn on a byte that is not in S may move
+// on by two, three or four, and may leave. So nothing that was known in front of the copies is used behind them: `turns`, and every value that moves,
+// is computed again from what the last copy hands on.
 //
 // WHY IT MAY BE BELIEVED. The plan is a hint. The turn is executed here once for each of the 256 bytes, on linear forms, and whatever a turn does that is not
 // understood keeps its byte out of S. The set, the tables and the way of copying in the plan have to be the ones found here.
@@ -67,6 +72,8 @@ constexpr const char *nameOf(CopyMode M) { return M == CopyMode::Widen1to4 ? "wi
 
 constexpr int64_t kCopyMin = 4;                // both kernels that copy want at least so many bytes
 constexpr int64_t kCopyMax = int64_t(1) << 57; // no program can have read more in a row, and four times as much does not wrap. SPACE in proofs.py
+constexpr int64_t kMostPeeled = 64;            // turns in front of the search
+constexpr uint64_t kMostCopied = 1024;         // and LLVM instructions in all of them together
 
 // -- one turn, for one value of the byte ------------------------------------------------------------------------------
 
@@ -362,7 +369,10 @@ private:
     for (BasicBlock *X : L.blocks()) {
       Block &Y = Blocks[X];
       for (Instruction &I : *X)
-        if (!isa<PHINode>(I) && !I.isTerminator() && (Depends.contains(&I) || I.mayReadOrWriteMemory() || I.mayThrow() || !I.willReturn()))
+        // Every call and every alloca is looked at in every turn, whatever it says about memory: a `convergent` one may not be made less often, and nothing
+        // else here would see it.
+        if (!isa<PHINode>(I) && !I.isTerminator() &&
+            (Depends.contains(&I) || isa<CallBase>(I) || isa<AllocaInst>(I) || I.mayReadOrWriteMemory() || I.mayThrow() || !I.willReturn()))
           Y.Own.push_back(&I);
     }
   }
@@ -433,7 +443,7 @@ private:
         if (auto *C = dyn_cast<CallInst>(I)) {
           if (!harmless(*C))
             return Stop("a call");
-        } else if (I->mayReadOrWriteMemory() || I->mayThrow() || !I->willReturn()) {
+        } else if (isa<AllocaInst>(I) || I->mayReadOrWriteMemory() || I->mayThrow() || !I->willReturn()) {
           return Stop("an instruction with side effects");
         }
         if (!I->getType()->isVoidTy() && Depends.contains(I))
@@ -721,6 +731,14 @@ Function *widenKernel(Module &M) {
 
 } // namespace
 
+// LLVM instructions in one turn, at most
+static uint64_t turnSize(const Loop &L) {
+  uint64_t N = 0;
+  for (const BasicBlock *B : L.blocks())
+    N += B->size();
+  return N;
+}
+
 // -- the survey -------------------------------------------------------------------------------------------------------
 
 namespace detail {
@@ -781,6 +799,8 @@ void surveySubsetScan(Function &F, StringRef Print, StringRef OutDir) {
                                     {"copies", S.Does.Copy ? Spot(S.Does.Copy) : ""},
                                     {"has_variable_stride_complement", P.VariableStride},
                                     {"leaves", int64_t(P.Leaving)},
+                                    {"size", int64_t(turnSize(*L))},
+                                    {"copyable", LoopGuard::canPeelLoop(*L, Why)},
                                     {"bounds", int64_t(C.Bounds.size())}});
       }
     }
@@ -828,7 +848,13 @@ bool lowerSubsetScan(LoopSite &S) {
   for (unsigned B = 0; B < 256; ++B)
     if (skipsByte(Class->Name, Tables, B) != Run.Set[B])
       return S.fail("the tables are for another set of bytes");
-  const int64_t Min = E.min();
+  const int64_t Min = E.min(), Count = E.paramInt("peel", 0);
+  if (Count < 0 || Count > kMostPeeled)
+    return S.fail("no such number of turns to peel");
+  if (Count && uint64_t(Count) * turnSize(S.L) > kMostCopied)
+    return S.fail("a turn is too long to be copied so often");
+  if (Count && !LoopGuard::canPeelLoop(S.L, S.Why))
+    return false;
   Function *Widen = nullptr;
   if (Mode == CopyMode::Widen1to4) {
     Widen = widenKernel(*S.F.getParent());
@@ -844,7 +870,9 @@ bool lowerSubsetScan(LoopSite &S) {
   const Steps Moves = stepsOf(P, Run);
   LLVMContext &Ctx = S.F.getContext();
   const DebugLoc Where = Byte->getDebugLoc();
-  LoopGuard::PreheaderFork Fork(S.L, /*EveryTurn=*/false);
+  if (Count)
+    LoopGuard::peelLoop(S.L, unsigned(Count), S.DT, S.LI);
+  LoopGuard::PreheaderFork Fork(S.L, /*EveryTurn=*/false); // behind the copies. `Fork.At` is what the last of them hands on
   auto New = [&](const char *Name) { return BasicBlock::Create(Ctx, Name, &S.F, Fork.Rest); };
   BasicBlock *Fast = New("evis.subset");
   SmallVector<BasicBlock *, 4> Cold{Fast};
