@@ -12,7 +12,7 @@ import random
 
 from . import bits, fingerprint, laws
 from .hacks import Candidate, RegionHack
-from .terms import evaluate_all, mask, signed
+from .terms import evaluate_all, mask, signed, spelled_once
 from .verify import Unsupported, _closure, trial
 
 GUESSES = 4  # laws for one loop that the gate may turn down
@@ -656,6 +656,7 @@ class Phrases:
                     return u, self.size([u])
         return t, size
 
+    @spelled_once
     def spell(self, t, known):
         """A formula for a term, or None if some part of it has no place in the contract."""
         if t.id in known:

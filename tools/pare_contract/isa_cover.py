@@ -46,13 +46,13 @@ class Piece:
         self.ok = all((kind, x) in order for kind, x, _ in self.program.atoms)  # a floating-point result is an atom too, and never a leaf
         self.place = [order.index((kind, x)) for kind, x, _ in self.program.atoms] if self.ok else []
         self.tried = inputs(tuple(self.widths))
-        self.got = self.run(self.tried)
+        self.got = self.run(self.tried) if self.ok else []
 
     def run(self, rows):
         return [out[0] for out in self.program.run([tuple(r[k] for k in self.place) for r in rows])]
 
     def is_(self, f):
-        return all(f(*x) & mask(self.w) == y for x, y in zip(self.tried, self.got))
+        return self.ok and all(f(*x) & mask(self.w) == y for x, y in zip(self.tried, self.got))  # no answers fit nothing, and not everything
 
 
 # -- one input -----------------------------------------------------------------------------------
