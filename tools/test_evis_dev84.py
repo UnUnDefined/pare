@@ -633,5 +633,128 @@ class Runner(unittest.TestCase):
             self.assertEqual({s: x["tests"] for s, x in rows.items()}, {"test_evis_a.A": 1, "test_evis_a.B": 1})
 
 
+class Shards(Runner):
+    """A suite that takes long runs as one process for each class. Nothing may get lost on the way."""
+
+    # Every test writes down its name and when it ran. `Later` gets its tests while the file is loaded, as `Model` of test_pare_opt_x86_ext_isa.py does.
+    LONG = """import os, time, unittest
+def note(t, start):
+    with open(os.environ["I_RAN"], "a") as f:
+        f.write(f"{t.id().split('.', 1)[1]} {os.getpid()} {start} {time.time()}\\n")
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(note, self, time.time())
+        time.sleep(float(os.environ.get("NAP", 0)))
+class Mixin:
+    def test_mixed(self): pass
+class Mixed(Mixin, Case): pass
+class First(Case):
+    def test_a(self): pass
+    def test_b(self): pass
+class Later(Case): pass
+for i in range(3):
+    setattr(Later, f"test_{i}", lambda self: None)
+@unittest.skip("not here")
+class Skipped(Case):
+    def test_s(self): pass
+class NotHere(Case):
+    @classmethod
+    def setUpClass(cls): raise unittest.SkipTest("nor here")
+    def test_n(self): pass
+class Empty(Case): pass
+class Odd(Exception):
+    def test_odd(self): raise SystemExit("this is no test")
+"""
+    MAIN = "if __name__ == '__main__':\n    unittest.main()\n"
+    SMALL = "import unittest\nclass A(unittest.TestCase):\n    def test_a(self): pass\n" + MAIN
+
+    def shard(self, d, files, *argv, seconds=100.0, nap="0"):
+        """(what evis_test.py said, its rows, [(test, process, from, to)])"""
+        (Path(d) / "history.json").write_text(json.dumps({"fast": {"test_evis_long": seconds}}))
+        (Path(d) / "ran").unlink(missing_ok=True)
+        r, rows = self.go(d, files, "--fast", "--workers", "3", *argv, I_RAN=f"{d}/ran", NAP=nap)
+        ran = [x.split() for x in (Path(d) / "ran").read_text().splitlines()] if (Path(d) / "ran").exists() else []
+        return r, rows, [(n, p, float(a), float(b)) for n, p, a, b in ran]
+
+    def test_the_same_tests_run(self):
+        with folder() as d:
+            files = {"test_evis_long.py": self.LONG + self.MAIN, "test_evis_small.py": self.SMALL}
+            r, rows, whole = self.shard(d, files, "--jobs", "3", "--no-shard", nap="0.4")
+            self.assertEqual((r.returncode, set(rows)), (0, {"test_evis_long", "test_evis_small"}), r.stdout + r.stderr)
+            r, parts, apart = self.shard(d, files, "--jobs", "3", nap="0.4")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(sorted(n for n, *_ in whole), sorted(["Mixed.test_mixed", "First.test_a", "First.test_b", "Later.test_0", "Later.test_1", "Later.test_2"]))
+            self.assertEqual(sorted(n for n, *_ in apart), sorted(n for n, *_ in whole))
+            self.assertEqual(set(parts), {"test_evis_small", *(f"test_evis_long.{c}" for c in ("Mixed", "First", "Later", "Skipped", "NotHere"))})
+            mine = {s: x for s, x in parts.items() if "." in s}
+            self.assertEqual(sum(x["tests"] for x in mine.values()), rows["test_evis_long"]["tests"])
+            self.assertEqual({x["status"] for x in mine.values()}, {"ok"}, "a class that is skipped is no failure, as it is none in one piece")
+            # and that it is good for something
+            self.assertEqual((len({p for _, p, *_ in whole}), len({p for _, p, *_ in apart})), (1, 3))
+            self.assertGreater(max(sum(a <= t < b for _, _, a, b in apart) for _, _, t, _ in apart), 1, "classes ran side by side")
+            self.assertLess(max(b for *_, b in apart) - min(a for _, _, a, _ in apart), max(b for *_, b in whole) - min(a for _, _, a, _ in whole))
+            self.assertIn("test_evis_long in 5 shards: 7 tests", r.stdout)
+            self.assertIn("2 of 2 suites passed", r.stdout)
+            kept = json.loads((Path(d) / "history.json").read_text())["fast"]
+            self.assertEqual((set(kept), kept["test_evis_long"]), ({"test_evis_long", *parts}, 100.0), "each shard has its own time, and the time of the whole is not touched")
+
+    def test_when_a_suite_stays_whole(self):
+        long = {"test_evis_long.py": self.LONG + self.MAIN}
+        with folder() as d:
+            for what, files, argv, seconds in (("one job", long, ("--jobs", "1"), 100.0), ("a quick one", long, ("--jobs", "3"), 60.0), ("asked for", long, ("--jobs", "auto", "--no-shard"), 100.0),
+                                               ("one class", {"test_evis_long.py": self.SMALL}, ("--jobs", "3"), 100.0),
+                                               ("its own way to load", {"test_evis_long.py": self.LONG + "def load_tests(loader, tests, pattern): return tests\n" + self.MAIN}, ("--jobs", "3"), 100.0),
+                                               ("one folder for all", {"test_evis_long.py": "from pathlib import Path\nROOT = Path()\nWORK = ROOT / 'target/one'\n" + self.LONG + self.MAIN}, ("--jobs", "3"), 100.0),
+                                               ("no guard around main", {"test_evis_long.py": self.LONG + "unittest.main()\n"}, ("--jobs", "3"), 100.0)):
+                with self.subTest(what):
+                    r, rows, _ = self.shard(d, files, *argv, seconds=seconds)
+                    self.assertEqual((r.returncode, set(rows)), (0, {"test_evis_long"}), r.stdout + r.stderr)
+                    self.assertEqual("stays in one piece" in r.stdout, what not in ("one job", "a quick one", "asked for"), r.stdout)
+
+    def test_auto_counts_the_shards(self):
+        with folder() as d:
+            _, rows, _ = self.shard(d, {"test_evis_long.py": self.LONG + self.MAIN}, "--jobs", "auto")
+            self.assertEqual(len(rows), 5, "one suite is reason enough for more than one job")
+
+    def test_a_shard_that_fails(self):
+        with folder() as d:
+            r, rows, _ = self.shard(d, {"test_evis_long.py": self.LONG.replace("def test_b(self): pass", "def test_b(self): self.fail('no')") + self.MAIN}, "--jobs", "3")
+            self.assertEqual((r.returncode, {s for s, x in rows.items() if x["status"] != "ok"}), (1, {"test_evis_long.First"}))
+            self.assertIn("0 of 1 suites passed", r.stdout)
+
+    def test_lost_tests_are_a_failure(self):
+        """The file loads five tests for `First`, and its main runs fewer."""
+        with folder() as d:
+            text = self.LONG + "if __name__ == '__main__':\n    del First.test_b\n    unittest.main()\n"
+            r, rows, _ = self.shard(d, {"test_evis_long.py": text}, "--jobs", "3")
+            self.assertEqual((r.returncode, rows["test_evis_long.First"]["status"]), (1, "LOST TESTS (1 of 2)"), r.stdout)
+
+    def test_all_shards_skipped(self):
+        rows = [{"suite": f"s.{c}", "seconds": 1.0, "status": "NO TESTS", "tests": 0, "skipped": 1} for c in "AB"]
+        rows = [evis_test.count_shard(r, ("s", c, 2, {})) for r, c in zip(rows, "AB")]
+        self.assertEqual({r["status"] for r in rows}, {"ok"})
+        evis_test.put_together(rows)
+        self.assertEqual({r["status"] for r in rows}, {"NO TESTS"}, "in one piece that would not have passed either")
+
+    def test_what_shards_share_is_made_first(self):
+        """If that fails, the suite stays whole. Each shard gets the folder that FOLDERS says."""
+        with folder() as d:
+            path = Path(d) / "test_evis_long.py"
+            path.write_text(self.LONG + self.MAIN)
+            c, before = ("test_evis_long", path, (), "own tier"), {"test_evis_long own tier": 99.0}
+            for first, whole in (("open('made', 'a').write('x')", False), ("raise SystemExit(1)", True)):
+                with mock.patch.dict(evis_test.FOLDERS, {"test_evis_long": ({"PLACE": "target/x-{}"}, first)}), mock.patch.object(evis_test, "ROOT", Path(d)):
+                    out, shards, why = evis_test.apart([c], before, {**os.environ, "I_RAN": f"{d}/ran"}, 2)
+                self.assertEqual((out == [c], bool(why), not shards), (whole,) * 3)
+                if not whole:
+                    self.assertEqual({n: s[3] for n, s in shards.items()}, {f"test_evis_long.{k}": {"PLACE": f"target/x-{k}"} for k in ("Mixed", "First", "Later", "Skipped", "NotHere")})
+                    self.assertEqual({x[2:] for x in out}, {((k,), "own tier") for k in ("Mixed", "First", "Later", "Skipped", "NotHere")})
+            self.assertEqual((Path(d) / "made").read_text(), "x", "once")
+
+
+for _name in [n for n in dir(Runner) if n.startswith("test_")]:
+    setattr(Shards, _name, None)  # it only takes `go` from there
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

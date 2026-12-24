@@ -7,7 +7,9 @@
 from, and look at who is measured again. Both programs really run, under Callgrind and under the clock.
 """
 import collections
+import concurrent.futures
 import contextlib
+import importlib.util
 import json
 import os
 import random
@@ -719,6 +721,168 @@ class Plans(unittest.TestCase):
         self.assertEqual(self.moved([f, self.slp("f")], [f, self.slp("f"), self.slp("g")]), {"right"})
 
 
+class Planning(unittest.TestCase):
+    """Which plans are made, by whom, with how many workers, and out of what. The planner is a few lines that write down what they saw."""
+
+    PLANNER = """
+import json, os, pathlib, sys, time
+contracts, survey, plan, workers, split, flavour, log = sys.argv[1:]
+start = time.time()
+seen = sorted({json.loads(x)["metadata"]["function"] for f in pathlib.Path(contracts).glob("*.jsonl") for x in f.read_text().splitlines() if "metadata" in x})
+time.sleep(0.25)
+pathlib.Path(plan).write_text(json.dumps(seen))
+print("saw", len(seen))
+with open(log, "a") as f:
+    f.write(json.dumps([start, time.time(), split, flavour, int(workers), os.environ["EVIS_WORKERS"], os.environ["PARE_JOBS"], seen]) + "\\n")
+"""
+    # function -> modules. `both` is in a package that counts and in one that does not, and nobody knows the package of `m.new`
+    FUNCTIONS = {"of_base32": ["m.base32"], "of_main": ["m.workloads"], "of_hex": ["m.hex"], "both": ["m.base32", "m.hex"], "of_new": ["m.new"]}
+    MODULES = {"m.base32": "base32", "m.hex": "hex", "m.workloads": "workloads"}
+    MINE = ["both", "of_base32", "of_main", "of_new"]
+
+    def setUp(self):
+        self.temporary = folder()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        (self.root / "planner.py").write_text(self.PLANNER)
+        (self.root / "libevis.so").write_text("plugin")
+        command = "{python} -B %s {contracts} {survey} {plan} {workers} {split} {flavour} %s" % (self.root / "planner.py", self.root / "log")
+        self.surveys = {}
+        for s in dc.SPLITS:
+            for flavour in ("count", "wall64"):
+                contracts, survey = (self.root / f"{s}-{flavour}-{k}" for k in ("contracts", "survey"))
+                self.write(contracts, survey, f"{s} {flavour}")
+                self.surveys[s, flavour] = contracts, survey
+        key = lambda command, contracts, survey, plugin, origin=None: dc.digest("plan", command, dc.contents(contracts), dc.contents(survey))  # noqa: E731
+        for thing, name, value in ((dev84, "PLANNERS", {"libevis": command}), (dev84, "OUT", self.root / "out"), (dc, "plan_key", key), (dc, "closure", lambda split, names, needs: frozenset(["workloads", *names]))):
+            p = mock.patch.object(thing, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.dict(os.environ)
+        p.start()
+        self.addCleanup(p.stop)
+        for k in ("EVIS_NO_PROOF_CACHE", "EVIS_FRESH", "EVIS_FRESH_PROOFS"):
+            os.environ.pop(k, None)
+
+    def write(self, contracts, survey, what):
+        contracts.mkdir()
+        for m in ("m.base32", "m.hex", "m.workloads", "m.new"):
+            mine = [n for n, where in self.FUNCTIONS.items() if m in where]
+            rows = [{"kind": "loop", "metadata": {"module": m, "function": n}, "what": what} for n in mine] + [{"schema": "summary", "module": m}]
+            (contracts / f"{m}.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+            for part, more in (("seq", {"holes": dict.fromkeys(mine, 1), "tables": {"T": "00"}}), ("vec", {"loops": [{"function": n, "turn": f"t-{n}"} for n in mine], "turns": {f"t-{n}": {} for n in mine}})):
+                (survey / part).mkdir(parents=True, exist_ok=True)
+                (survey / part / f"{m}.json").write_text(json.dumps({"module": m, "functions": {n: f"ir of {n} in {m}" for n in mine}, **more}))
+            (survey / "vec" / f"{m}.ll").write_text(f"; {m}")
+        (survey / "pixel.jsonl").write_text("".join(json.dumps({"function": n, "module": m}) + "\n" for n, where in self.FUNCTIONS.items() for m in where))
+
+    def go(self, *argv):
+        """(the Run after its step `plan`, what the planner wrote down this time)"""
+        a = dev84.arguments(["--plugin", str(self.root / "libevis.so"), "--steps", "plan,build,count,time", *argv])
+        chosen = dev84.choose(a.splits.split(","), [x for x in a.only.split(",") if x], a.profile)
+        (self.root / "log").unlink(missing_ok=True)
+        with dc.Cache(self.root / "cache") as c, mock.patch.multiple(c, dependencies=lambda split: {}, modules=lambda split, flavour: self.MODULES):
+            run = dev84.Run(c, a, chosen)
+            run.surveys = {(s, f): (self.surveys[s, f][0], {p: self.surveys[s, f][1] for p in run.plugins}) for f in run.flavours for s in run.splits}
+            run.plan()
+        rows = [json.loads(x) for x in (self.root / "log").read_text().splitlines()] if (self.root / "log").exists() else []
+        return run, sorted(rows)
+
+    def test_the_shares(self):
+        self.assertEqual([dev84.shares(n, w) for n, w in ((1, 1), (6, 1), (6, 2), (6, 3), (6, 4), (3, 6), (2, 6), (1, 6), (2, 5))], [[1], [1], [2], [3], [2, 2], [2, 2, 2], [3, 3], [6], [3, 2]])
+        for n in range(1, 8):
+            for w in range(1, 13):
+                got = dev84.shares(n, w)
+                self.assertEqual(sum(got), w)
+                self.assertTrue(1 <= len(got) <= n and min(got) >= 1)
+
+    def test_only_missing_plans_get_workers(self):
+        """Six plans. Three are there already, and the other three share four workers, the split that takes longest first."""
+        self.go("--splits", "val2", "--workers", "2")
+        self.go("--splits", "train", "--steps", "plan,count", "--workers", "2")
+        run, rows = self.go("--workers", "4")
+        self.assertEqual({(s, f) for _, _, s, f, *_ in rows}, {("train", "wall64"), ("val", "count"), ("val", "wall64")})
+        self.assertEqual({(n, a, b) for *_, n, a, b, _ in rows}, {(2, "2", "2")}, "one worker each if known plans had a share")
+        self.assertEqual(rows[0][2:4] if rows[0][2] == "train" else rows[1][2:4], ["train", "wall64"], "it is among the first two")
+        for at, *_ in rows:
+            self.assertLessEqual(sum(n for a, b, _, _, n, *_ in rows if a <= at < b), 4)
+        self.assertEqual(sum("(known)" in x for x in run.notes), 3)
+        self.assertEqual(self.go("--workers", "4")[1], [], "now all are known")
+
+    def test_the_longest_first(self):
+        _, rows = self.go("--workers", "1")
+        self.assertEqual([s for _, _, s, *_ in rows], ["train", "train", "val", "val", "val2", "val2"])
+        self.assertTrue(all(b[0] >= a[1] for a, b in zip(rows, rows[1:])), "one worker, one planner")
+
+    def test_a_part_is_planned_from_its_packages(self):
+        run, rows = self.go("--only", "base32", "--workers", "2")
+        self.assertEqual([r[-1] for r in rows], [self.MINE] * 2)
+        self.assertIn("for 2 packages", run.notes[0])
+        self.assertEqual(self.go("--only", "base32", "--workers", "2")[1], [], "it is kept")
+        self.assertEqual(len(self.go("--only", "adler2", "--workers", "2")[1]), 2, "another part is another plan")
+        self.assertEqual([r[-1] for r in self.go("--only", "base32", "--all-crates")[1]], [sorted(self.FUNCTIONS)] * 2, "all packages get the plugin, so all are planned")
+
+    def test_a_part_never_passes_for_the_whole(self):
+        part, _ = self.go("--only", "base32")
+        whole, rows = self.go("--splits", "train")
+        self.assertEqual([r[-1] for r in rows], [sorted(self.FUNCTIONS)] * 2, "the planner is asked, and sees everything")
+        a, b = (Path(r.plans[0].replace("{split}", "train").replace("{flavour}", "count")) for r in (part, whole))
+        self.assertEqual((json.loads(a.read_text()), json.loads(b.read_text())), (self.MINE, sorted(self.FUNCTIONS)), "neither lies where the other one is looked for")
+        # Now the other way round: a plan for everything is good for a part, and nobody plans.
+        again, rows = self.go("--only", "base32")
+        self.assertEqual((rows, json.loads(a.read_text())), ([], sorted(self.FUNCTIONS)))
+        self.assertEqual(again.plans, part.plans)
+
+    def test_a_part_under_the_key_of_the_whole_is_refused(self):
+        """What no run does: the entry of a part lies where that of the whole split belongs."""
+        self.go("--only", "base32")
+        plans = self.root / "cache/plans"
+        part, = [d for d in plans.iterdir() if json.loads((d / "plan.json").read_text()) == self.MINE and "count" in self.flavour_of(d)]
+        contracts, survey = self.surveys["train", "count"]
+        key = dc.plan_key(dev84.PLANNERS["libevis"], contracts, survey, None)
+        self.assertEqual(part.name, dc.part_key(key, ["workloads", "base32"]))
+        shutil.copytree(part, plans / key)
+        with dc.Cache(self.root / "cache") as c:
+            self.assertFalse(c.has_plan(key))
+            self.assertTrue(c.has_plan(part.name, {"base32", "workloads"}))
+        _, rows = self.go("--splits", "train")
+        self.assertEqual([r[-1] for r in rows], [sorted(self.FUNCTIONS)] * 2)
+        self.assertIsNone(json.loads((plans / key / ".ready").read_text())["only"])
+
+    def flavour_of(self, entry):
+        """Which of the two flavours of Train an entry was made for"""
+        return [f for f in ("count", "wall64") if entry.name == dc.part_key(dc.plan_key(dev84.PLANNERS["libevis"], *self.surveys["train", f], None), ["base32", "workloads"])]
+
+    def test_the_key_of_a_part(self):
+        self.assertEqual(dc.part_key("k", ["a", "b"]), dc.part_key("k", {"b", "a"}))
+        self.assertEqual(len({"k", dc.part_key("k", ["a"]), dc.part_key("k", ["b"]), dc.part_key("k", ["a", "b"]), dc.part_key("l", ["a"])}), 5)
+
+    def test_what_a_planner_sees_of_a_part(self):
+        """All rows about a function that counts, in every module, and nothing about others: neither in the contracts nor in the survey."""
+        contracts, survey = dc.part_of_survey(*self.surveys["train", "count"], self.MODULES, {"base32", "workloads"}, self.root / "part")
+        rows = [json.loads(x) for f in sorted(contracts.iterdir()) for x in f.read_text().splitlines()]
+        self.assertEqual({(r["metadata"]["function"], r["metadata"]["module"]) for r in rows if "metadata" in r}, {(n, m) for n in self.MINE for m in self.FUNCTIONS[n]})
+        self.assertEqual(sum(r.get("schema") == "summary" for r in rows), 4, "without its last line a file counts as damaged")
+        hexes = {part: json.loads((survey / part / "m.hex.json").read_text()) for part in ("seq", "vec")}
+        for m in hexes.values():
+            self.assertEqual(m["functions"], {"both": "ir of both in m.hex"}, "a second fingerprint of the same function has to stay visible")
+        self.assertEqual((hexes["seq"]["holes"], hexes["seq"]["tables"]), ({"both": 1}, {"T": "00"}))
+        self.assertEqual((hexes["vec"]["loops"], hexes["vec"]["turns"]), ([{"function": "both", "turn": "t-both"}], {"t-both": {}}))
+        self.assertEqual({(r["function"], r["module"]) for r in map(json.loads, (survey / "pixel.jsonl").read_text().splitlines())}, {(n, m) for n in self.MINE for m in self.FUNCTIONS[n]})
+        self.assertEqual(sorted(f.relative_to(survey) for f in survey.rglob("*.ll")), sorted(f.relative_to(self.surveys["train", "count"][1]) for f in self.surveys["train", "count"][1].rglob("*.ll")))
+        everything = dc.part_of_survey(*self.surveys["train", "count"], self.MODULES, set(self.MODULES.values()), self.root / "all")
+        for copy, original in zip(everything, self.surveys["train", "count"]):
+            self.assertEqual({str(f.relative_to(copy)): f.read_text() for f in copy.rglob("*") if f.is_file()}, {str(f.relative_to(original)): f.read_text() for f in original.rglob("*") if f.is_file()})
+
+    def test_quick_looks_do_not_push_out_the_plans_of_whole_splits(self):
+        with dc.Cache(self.root / "cache") as c:
+            for i in range(6):
+                c.planned(f"k{i}", lambda d: (d / "plan.json").write_text("[]") and None, ["hex"] if i % 2 else None)
+                os.utime(self.root / f"cache/plans/k{i}/.ready", (i + 1,) * 2)
+        with dc.Cache(self.root / "cache") as c:
+            self.assertEqual(sorted(c.prune(plans=2)), ["plans/k0", "plans/k1"])
+
+
 class Compilers(unittest.TestCase):
     def test_never_more_than_there_are_tokens(self):
         """Nine threads that each take the byte for a Cargo."""
@@ -868,6 +1032,40 @@ class Suites(unittest.TestCase):
         reach = evis_test.Reach(ROOT, [f for f in files.split("\0") if f])
         for suite, needs in (("test_pare_contract", {"tools/pare_contract/verify.py"}), ("test_evis_seq_plugin", {"llvm-plugin/evis/evis_seq.cpp", "llvm-plugin/build_evis.sh"}), ("test_evis_plugin_core", {"llvm-plugin/evis/evis_seq.cpp"})):
             self.assertLessEqual(needs, reach.closure(f"tools/{suite}.py"), suite)
+
+    @unittest.skipUnless(importlib.util.find_spec("z3") and importlib.util.find_spec("iced_x86"), "the suites cannot be loaded without the solvers")
+    def test_every_test_of_the_slow_suites_is_in_one_shard(self):
+        """The real ones, loaded and not run. What unittest finds in the file is what it finds if it is asked for the shards one by one, name by name."""
+        code = """
+import collections, importlib, json, sys, unittest
+sys.path.insert(0, sys.argv[1])
+name, asked = sys.argv[2], json.loads(sys.argv[3])
+def names(suite):
+    return [n for t in suite for n in names(t)] if isinstance(suite, unittest.TestSuite) else [suite.id()]
+m, whole, shards = importlib.import_module(name), unittest.TestLoader(), []
+for a in asked:
+    x = unittest.TestLoader()
+    if a[0] == ".":  # test_pare_contract.py makes -k out of it
+        x.testNamePatterns = [f"*{a}*"]
+    shards += names(x.loadTestsFromModule(m) if a[0] == "." else x.loadTestsFromName(a, m))
+print(json.dumps([sorted(names(whole.loadTestsFromModule(m))), sorted(shards)]))
+"""
+        every = evis_test.suites()
+        slow = [*evis_test.FOLDERS, "test_evis_vec_plugin", "test_pare_opt_x86_ext_ifconv", "test_pare_opt_x86_ext_isa"]
+        env = evis_test.environment("fast", 1)
+
+        def look(suite):
+            found, _ = evis_test.loaded(every[suite], env)
+            asked = [evis_test.ASKED.get(suite, "{}").format(k) for k in found]
+            r = subprocess.run([sys.executable, "-B", "-c", code, TOOLS, suite, json.dumps(asked)], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
+            return found, *json.loads(r.stdout.splitlines()[-1])
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            for suite, (found, whole, shards) in zip(slow, pool.map(look, slow)):
+                self.assertGreater(len(found), 1, suite)
+                self.assertEqual(shards, whole, f"{suite}: a test is missing, or runs twice")
+                self.assertEqual(sum(found.values()), len(whole), suite)
+                self.assertLessEqual(set(evis_test.classes(every[suite])), set(found), suite)
+                self.assertTrue(suite in evis_test.FOLDERS or not evis_test.fixed_folder(every[suite]), f"{suite}: two classes could get in each other's way")
 
     def test_the_slowest_first(self):
         chosen = [("a", None, (), ""), ("b", None, (), "own tier"), ("c", None, (), ""), ("d", None, (), "")]

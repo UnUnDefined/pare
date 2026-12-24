@@ -25,6 +25,8 @@ others on the bytes of libpare_contract.so. `plans` depends on what is in the co
 digests of its kernels, on every source file that has a say in planning, on both solvers, and on the variables that steer them. Not on the split, the
 flavour or the names of files: whoever asks the same question gets the same plan. If a planner gave up a whole loop
 for lack of time, the entry says so. If only one question to a solver took too long, nobody says so (see WATCHED).
+With --only the planner may have seen just the functions of some packages (`part_of_survey`). Such a plan has the names of these packages in its key (`part_key`) and
+in its entry (`only`), and nobody who asks for the plan of a whole split gets it. The other way round is fine: a plan for the split is good for any part of it.
 
 An arm that only differs from an earlier one in its plan does not start with the plain program but with that arm (`Cache.seed`). For every split and flavour the newest arm
 of the whole program and the newest of a part of it (--only) keep Cargo's target folder for this, and `seed.json` says what they were made from. Everything but the plan has to be the same, to the last bit of the
@@ -92,6 +94,7 @@ PLUGINS = {
 
 # libevis.so does what these say and does not listen to the names of the older plugins. `--env` can say something else.
 LIBEVIS = {"EVIS_LEGACY_ENV": "0", "EVIS_ENGINES": "all"}
+PART = 1  # of `part_key`. One more if `part_of_survey` leaves out something else
 LIBEVIS_PLAN = {"EVIS_ANTI_SLP": "auto"}  # as evis_cli/driver.py: SLP is tried on a copy before a function goes without it
 
 
@@ -379,6 +382,52 @@ def plan_key(command, contracts, survey, plugin, origin=None):
     steer = sorted((k, v) for k, v in os.environ.items() if k.startswith(("EVIS_", "PARE_")) and not NEUTRAL.fullmatch(k))
     return digest(SCHEMA, "plan", command, WATCHED, contents(contracts), contents(survey), stem(plugin), beside(plugin, "lower_key") or sha256(plugin), kernels, planner_code(),
                   config.solver_fingerprint(), signer and hashlib.sha256(signer).hexdigest(), steer, sys.version)
+
+
+def part_key(key, only):
+    """Of a plan for the packages `only`, made from the same contracts and survey as the plan `key` of the whole split."""
+    return digest(SCHEMA, PART, "plan of a part", key, sorted(only))
+
+
+def part_of_survey(contracts, survey, modules, only, out):
+    """What a planner has to see if only the packages `only` count: (contracts, survey), two folders in `out`. `modules`: {module: package}
+
+    It keeps every row about a function that one of these packages has, and that in every module. The same `#[inline]` function can be in several, planners look
+    things up by its name, and they leave it out if it is not the same everywhere. So they have to see all of them to say what they would say about the
+    whole split. A module that no package is known for counts as one of them. Contracts and survey have to go together: planners ask the
+    solvers about a loop in the survey that has no contract."""
+    functions = {f for f, where in ds.functions_of(contracts).items() if any(modules.get(m) is None or modules[m] in only for m in where)}
+    places = Path(out) / "contracts", Path(out) / "survey"
+    for folder, copy in zip((Path(contracts), Path(survey)), places):
+        copy.mkdir(parents=True)
+        for f in sorted(x for x in folder.rglob("*") if x.is_file()):
+            to = copy / f.relative_to(folder)
+            to.parent.mkdir(parents=True, exist_ok=True)
+            if f.suffix == ".jsonl":
+                with open(f, "rb") as rows, open(to, "wb") as kept:
+                    kept.writelines(x for x in rows if (name := _function(x)) is None or name in functions)
+            elif f.suffix != ".json":
+                shutil.copy(f, to)  # blocks of code. Who uses them is in the .json next to it
+            else:
+                m = json.loads(f.read_text(encoding="utf-8"))
+                for k in ("functions", "holes"):
+                    if m.get(k):
+                        m[k] = {name: x for name, x in m[k].items() if name in functions}
+                if m.get("loops"):
+                    m["loops"] = [x for x in m["loops"] if x.get("function") is None or x["function"] in functions]
+                    if m.get("turns"):
+                        used = {x.get("turn") for x in m["loops"]}
+                        m["turns"] = {k: x for k, x in m["turns"].items() if k in used}
+                to.write_text(json.dumps(m), encoding="utf-8")
+    return places
+
+
+def _function(line):
+    """The function that a row of a .jsonl file is about, or None"""
+    if m := ds._ABOUT.search(line):
+        return m[2].decode()
+    row = json.loads(line) if line.strip() else {}
+    return row.get("metadata", row).get("function")
 
 
 # tools/evis_opt/plan.py with an eye on the clock. A planner that ran out of time leaves loops out and does not say so. Here <plan>.late says it. Such a plan is
@@ -748,10 +797,15 @@ class Cache:
         entry = self.entry(f"functions/{split}/{digest(key, ds.VERSION)}", make, lambda f: sha256(f / "functions.json") == self.about(f)["sha256"])
         return json.loads((entry / "functions.json").read_text())
 
+    def modules(self, split, flavour):
+        """{module: package}, from the plain program"""
+        plain = self.plain(split, flavour)
+        return ds.modules_of(plain / "relink", ds.packages_of(plain / "target", TRIPLE))
+
     def plan_digests(self, split, flavour, arm):
         """For every plugin what its plan says about which package, with the ids of the entries and without. None if nobody can tell."""
         from evis_opt import plan_schema
-        plain, out = self.plain(split, flavour), []
+        out = []
         for i, p in enumerate(arm.plugins):
             path = arm.plan(i, split, flavour)
             if not path:
@@ -762,7 +816,7 @@ class Cache:
                 with contextlib.suppress(plan_schema.PlanError, ds.Unclear, OSError, KeyError, ValueError):
                     if (functions := self.functions(split, flavour, p)) is None:
                         continue
-                    plan, modules = plan_schema.read_plan(path), ds.modules_of(plain / "relink", ds.packages_of(plain / "target", TRIPLE))
+                    plan, modules = plan_schema.read_plan(path), self.modules(split, flavour)
                     out[-1] = {k: ds.plan_packages(plan, functions, modules, ids=k == "ids") for k in ("plain", "ids")}
         return out
 
@@ -921,30 +975,53 @@ class Cache:
 
     # L5
 
-    def planned(self, key, make):
-        """The folder with a plan. `make(folder)` writes plan.json into it. One that is damaged is made again. `about` says `late` if a planner ran out of time."""
+    def planned(self, key, make, only=None):
+        """The folder with a plan. `make(folder)` writes plan.json into it. One that is damaged is made again. `about` says `late` if a planner ran out of time.
+        `only`: the packages that it is about, None for all. An entry that says something else about this is not used, whatever its key is."""
         def whole(part):
             about = make(part) or {}
-            return {**about, "sha256": sha256(part / "plan.json"), "late": (part / "plan.json.late").exists()}
+            return {**about, "sha256": sha256(part / "plan.json"), "late": (part / "plan.json.late").exists(), "only": only and sorted(only)}
+        return self.entry(f"plans/{key}", whole, lambda folder: self._good_plan(folder, only))
 
-        def good(folder):
-            return (folder / "plan.json").exists() and sha256(folder / "plan.json") == self.about(folder)["sha256"]
-        return self.entry(f"plans/{key}", whole, good)
+    def _good_plan(self, folder, only):
+        about = self.about(folder)
+        return (folder / "plan.json").exists() and sha256(folder / "plan.json") == about["sha256"] and about.get("only") == (only and sorted(only))
+
+    def has_plan(self, key, only=None):
+        """Would `planned` find it without making anything? Then it stays here until `close`. A plan that somebody is making now does not count."""
+        name, folder = f"plans/{key}", self.root / f"plans/{key}"
+        if name in self.known:
+            return True
+        if not (folder / ".ready").exists():
+            return False
+        f = self.lock(name)
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if (folder / ".ready").exists() and self._good_plan(folder, only):
+                self.held.append(f)
+                self.known.add(name)
+                self.log.append((name, "hit", 0.0))
+                return True
+        f.close()
+        return False
 
     # housekeeping
 
     def prune(self, arms=12, plans=60, rows=6000):
         """Delete all but the newest `arms` arms per split and flavour and the newest `plans` plans, unless somebody uses them. The names of what went.
+        Plans for a part of a split are counted for themselves, so that many quick looks do not push out the plans of the whole splits.
         Of the arms that stay only two keep Cargo's folder, as a seed: the newest of the whole program, and the newest of a part of it. A quick look at one workload
         would else take the place of the seed for all. Of `counts` and `times` the newest `rows` stay."""
         gone, groups = [], collections.defaultdict(list)
         for f in (self.root / "arms").glob("*/*/.ready"):
             groups[f.parent.parent.name, f.parent.name.split("-")[0]].append(f)
-        groups["plans"] = list((self.root / "plans").glob("*/.ready"))
+        for f in (self.root / "plans").glob("*/.ready"):
+            with contextlib.suppress(OSError, ValueError):
+                groups["parts" if json.loads(f.read_text()).get("only") else "plans"].append(f)
         for group, files in groups.items():
             files.sort(key=lambda f: -f.stat().st_mtime)
             kept = set()
-            for f in [] if group == "plans" else [f for f in files if (f.parent / "target").exists()]:
+            for f in [] if group in ("plans", "parts") else [f for f in files if (f.parent / "target").exists()]:
                 with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
                     if (part := json.loads((f.parent / "seed.json").read_text())["part"]) not in kept:
                         kept.add(part)
@@ -953,7 +1030,7 @@ class Cache:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     (f.parent / "seed.json").unlink(missing_ok=True)
                     shutil.rmtree(f.parent / "target")
-            for f in files[plans if group == "plans" else arms:]:
+            for f in files[plans if group in ("plans", "parts") else arms:]:
                 name = str(f.parent.relative_to(self.root))
                 with self.lock(name) as lock:
                     with contextlib.suppress(BlockingIOError):
