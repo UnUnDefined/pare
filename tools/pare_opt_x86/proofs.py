@@ -13,6 +13,10 @@ What is proved about machine code, for all inputs, by Bitwuzla and Z3 (both have
   blocks   The kernels in LLVM IR, as llc compiles them for this processor: hex decoding and encoding, four sums of
            sums, CRC-32C. In a program they are compiled again next to other code; that LLVM does the same there is
            trusted, and tested by `test_pare_opt_x86.py`.
+  fold     A CRC by carry-less multiplication, for one polynomial at a time: `ensure_fold` proves the one that a loop has
+           before the planner may use it. Four lanes hold a message whose CRC from 0 is the checksum so far. Three parts:
+           the first 64 bytes make such lanes, a block of 64 bytes keeps that true, the end gives the checksum. Each is compared
+           with the CRC bit by bit, for every checksum, every lane and every byte. By induction this is any number of blocks.
 
 The meaning of the instructions comes from `pare_x86_core/x86sem.py`. Every instruction of every kernel is compared with
 this processor, and those that work on registers alone with x86-model in AnTT.
@@ -27,6 +31,7 @@ import functools
 import hashlib
 import importlib.util
 import json
+import os
 import random
 import re
 import subprocess
@@ -46,7 +51,7 @@ from pare_x86_audit import binary_check  # noqa: E402
 from pare_x86_core import elf, solver  # noqa: E402
 from pare_x86_core.solver import bv, byte_of, conj, disj, extract, require  # noqa: E402
 
-JOBS = 3
+JOBS = 2
 solver.default_jobs = lambda: 1  # `prove` runs whole proofs side by side
 X = binary_check.X  # x86sem with more instructions
 _spec = importlib.util.spec_from_file_location("pare_x86_core.inductive_with_more", ROOT / "tools/pare_x86_core/inductive.py")
@@ -72,7 +77,14 @@ def _crc32(st, ins):
     return X._fall(ins)
 
 
+def _vmovsd(st, ins):
+    """Only the load of 8 bytes, which is what `vmovq` does. LLVM picks either for a 64-bit remainder in memory."""
+    require(ins.op_count == 2 and ins.op0_kind == iced.OpKind.REGISTER and ins.op1_kind == iced.OpKind.MEMORY, "a form of vmovsd that is no load")
+    return X._EXEC[M.VMOVQ](st, ins)
+
+
 X._EXEC[M.CRC32] = _crc32
+X._EXEC[M.VMOVSD] = _vmovsd
 
 
 # -- the scan kernels ---------------------------------------------------------------------------------------------------
@@ -306,15 +318,16 @@ BLOCKS = ("pare_hex_decode", "pare_hex_encode", "pare_adler4", "pare_crc32c", "p
 
 
 @functools.lru_cache(None)
-def compiled():
-    """kernel -> its machine code with the constants behind it"""
+def compiled(fold=None):
+    """kernel -> its machine code with the constants behind it. With `fold` = (width, order, polynomial) the parts of that fold."""
+    names = BLOCKS if fold is None else [f"pare_crc_{part}_{bits}_{spelled(fold, '_')}" for part in PARTS for bits in (128, 256)]
     with tempfile.TemporaryDirectory() as d:
         d, out = Path(d), {}
         (d / "stub.ll").write_text(STUB)
         run = lambda *a, **k: subprocess.run([str(x) for x in a], check=True, capture_output=True, **k)  # noqa: E731
-        run(LLVM / "opt", "-load-pass-plugin", kernels.plugin(), "-passes=pare-x86-kernels", d / "stub.ll", "-o", d / "k.bc", env={"PARE_X86_KERNELS": "1", "PATH": "/usr/bin:/bin"})
+        run(LLVM / "opt", "-load-pass-plugin", kernels.plugin(), "-passes=pare-x86-kernels", d / "stub.ll", "-o", d / "k.bc", env={"PARE_X86_KERNELS": spelled(fold, ":") if fold else "1", "PATH": "/usr/bin:/bin"})
         run(LLVM / "llc", "-O3", "-mcpu=raptorlake", "-function-sections", "-filetype=obj", d / "k.bc", "-o", d / "k.o")
-        for name in BLOCKS:
+        for name in names:
             (d / "one.ld").write_text("SECTIONS { .text 0 : SUBALIGN(32) { *(.text.%s) *(.rodata*) } /DISCARD/ : { *(*) } }" % name)
             run("ld", "-T", d / "one.ld", "-e", name, d / "k.o", "-o", d / "k.elf")
             run("objcopy", "-O", "binary", "--only-section=.text", d / "k.elf", d / "k.bin")
@@ -322,10 +335,10 @@ def compiled():
         return out
 
 
-def straight(name, size_in, size_out):
+def straight(name, size_in, size_out, fold=None):
     """(proof, state at the end) of a kernel `void f(in, out)` without branches"""
     source, target = z.BitVecs("in out", 64)
-    proof = I.Bounded(I.Program(compiled()[name]), name, {X.RDI: source, X.RSI: target},
+    proof = I.Bounded(I.Program(compiled(fold)[name]), name, {X.RDI: source, X.RSI: target},
                       [I.Region("in", source, size_in), I.Region("out", target, size_out, writable=True)])
     (st,) = proof.paths()
     return proof, st
@@ -410,6 +423,65 @@ def crc32c(name="pare_crc32c", size=8):
     return proof.queries()
 
 
+# -- a CRC by folding ----------------------------------------------------------------------------------------------------
+
+PARTS = ("start", "block", "end")
+# Proved and compared with the processor whenever the kernels are. What a program has is proved when it is planned.
+FOLDS = [(32, "lsb", 0xEDB88320), (32, "msb", 0x04C11DB7), (64, "lsb", 0xC96C5795D7870F42), (64, "msb", 0x42F0E1EBA9EA3693), (16, "lsb", 0xA001), (8, "msb", 0x07)]
+
+
+def spelled(fold, by):
+    """The last part of a kernel's name, and what the plugin wants in PARE_X86_KERNELS"""
+    width, order, poly = fold
+    return f"{width}{order}_{poly:x}" if by == "_" else f"{width}:{order}:{poly:x}"
+
+
+def fold_part(fold, bits, part):
+    """The counterexamples to one of the three claims."""
+    width, order, poly = fold
+    lsb, size = order == "lsb", width // 8
+    proof, st = straight(f"pare_crc_{part}_{bits}_{spelled(fold, '_')}", {"start": 64 + size, "block": 128, "end": 64}[part], size if part == "end" else 64, fold)
+    zero = bv(0, width)
+    # The bytes of the lanes in the order of the message: the first bit is the lowest one of a lane, or the highest.
+    place = lambda i: i if lsb else i ^ 15  # noqa: E731
+    given = lambda at, n: [st.env.initial("in", at + i, 1) for i in range(n)]  # noqa: E731
+    lanes = [st.env.initial("in", place(i), 1) for i in range(64)]
+    after = [st.env.read("out", place(i), 1) for i in range(64)] if part != "end" else None
+    crc = lambda state, message: I.crc_update(state, message, poly, lsb)  # noqa: E731
+    if part == "start":
+        have, want = crc(zero, after), crc(st.env.initial("in", 64, size), given(0, 64))
+    elif part == "block":
+        have, want = crc(zero, after), crc(zero, lanes + given(64, 64))
+    else:
+        have, want = st.env.read("out", 0, size), crc(zero, lanes)
+    I.affine_zero(proof, part, have ^ want)
+    return proof.queries()
+
+
+def fold(spec, widths=(128, 256)):
+    """All three claims, with registers of 128 and of 256 bits. A program uses one of the two, by what its processor has."""
+    return solver.conclude(f"CRC fold {spelled(spec, ':')}, {' and '.join(map(str, widths))} bits", lambda: [q for bits in widths for part in PARTS for q in fold_part(spec, bits, part)],
+                           {"code": hashlib.sha256(b"".join(compiled(spec)[k] for k in sorted(compiled(spec)))).hexdigest()})
+
+
+def ensure_fold(spec):
+    """The proof for one polynomial, from an earlier run if nothing changed since. Raises if there is none."""
+    path = OUT / "folds" / f"{spelled(spec, '_')}.json"
+    if path.exists():
+        d = json.loads(path.read_text())
+        if d["key"] == key() and d["proved"]:
+            return d
+    r = fold(spec)
+    d = {"key": key(), "fold": spelled(spec, ":"), "proved": r.verified, "queries": r.details.get("queries", 0), "why": r.details.get("error") or r.details.get("failed") or "", "code": r.details["code"]}
+    if not r.verified:
+        raise solver.Reject(f"the fold for {spelled(spec, ':')} is not proved: {d['why']}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new = path.with_suffix(f".{os.getpid()}")  # two planners may prove the same one
+    new.write_text(json.dumps(d))
+    new.replace(path)
+    return d
+
+
 SPECS = {"pare_hex_decode": hex_decode, "pare_hex_encode": hex_encode, "pare_adler4": adler4, "pare_crc32c": crc32c, "pare_crc32c_byte": lambda: crc32c("pare_crc32c_byte", 1)}
 
 
@@ -433,7 +505,7 @@ def instructions():
     """Every instruction of every kernel -> its bytes"""
     out = {}
     code = [scan_code(n)[0] for n in kernels.CLASSES] + [elf.assemble("k", kernels.texts()["kMulAcc"])[0]]
-    code += [c[:max(i.next_ip for i in I.Program(c).ins.values())] for c in compiled().values()]
+    code += [c[:max(i.next_ip for i in I.Program(c).ins.values())] for f in (None, *FOLDS) for c in compiled(f).values()]
     show = iced.Formatter(iced.FormatterSyntax.INTEL)
     for c in code:
         for i in iced.Decoder(64, c, ip=0):
@@ -458,8 +530,12 @@ cmp rcx, r8; cmova rcx, r8 | lea rcx, [r8 + 32] | mov rcx, r8 | mulx r8, rax, rc
 crc32 rax, rcx | crc32 eax, cl | vpsrlw ymm1, ymm0, 4 | vpsllw ymm1, ymm0, 8 | vpshufb ymm2, ymm3, ymm0 | vpand ymm1, ymm1, ymm5 | vpor ymm2, ymm2, ymm1
 vpxor ymm1, ymm8, ymm0 | vpxor xmm3, xmm3, xmm3 | vpcmpeqb ymm1, ymm1, ymm6 | vpmovmskb eax, ymm1 | vpsubb ymm1, ymm0, ymm3 | vpaddb ymm1, ymm0, ymm3
 vpminub ymm2, ymm1, ymm4 | vextracti128 xmm1, ymm0, 1 | vpackuswb xmm0, xmm0, xmm1 | vpmaddubsw ymm0, ymm0, ymm1 | vpmaddwd ymm2, ymm2, ymm3
-vpaddd ymm2, ymm1, ymm2 | vpmovzxbw ymm0, xmm1 | vgf2p8affineqb ymm1, ymm0, ymm2, 0 | vpbroadcastd ymm3, xmm1"""
-MEMORY_OR_CONTROL = {"push", "pop", "ret", "nop", "vmovdqu", "vmovdqa", "vbroadcasti128", "vzeroupper"}  # compared with the processor only
+vpaddd ymm2, ymm1, ymm2 | vpmovzxbw ymm0, xmm1 | vgf2p8affineqb ymm1, ymm0, ymm2, 0 | vpbroadcastd ymm3, xmm1
+vpclmullqlqdq xmm4, xmm0, xmm3 | vpclmulhqhqdq xmm4, xmm0, xmm3 | vpclmullqhqdq xmm4, xmm0, xmm3 | vpclmulhqlqdq xmm4, xmm0, xmm3
+vpclmullqlqdq ymm3, ymm0, ymm2 | vpclmulhqhqdq ymm3, ymm0, ymm2 | vxorps xmm2, xmm2, xmm1 | vxorps ymm1, ymm1, ymm3
+vpslldq xmm2, xmm2, 8 | vpsllq xmm2, xmm2, 32 | vpsllq xmm2, xmm2, 56 | vpshufd xmm1, xmm0, 238 | vpbroadcastq xmm1, xmm2
+vmovd xmm2, eax | vmovq xmm2, rcx | vmovq rax, xmm0 | vpextrq rax, xmm0, 1 | movzx eax, cl | movzx eax, cx"""
+MEMORY_OR_CONTROL = {"push", "pop", "ret", "nop", "vmovdqu", "vmovdqa", "vmovups", "vmovss", "vmovsd", "vbroadcasti128", "vzeroupper"}  # compared with the processor only
 
 
 def model_cases():
@@ -510,7 +586,7 @@ def key():
     return h.hexdigest()
 
 
-TASKS = [("mul_acc", "disjoint"), ("mul_acc", "same_base"), ("cpu", None)] + [("scan", n) for n in kernels.CLASSES] + [("block", n) for n in BLOCKS] + [("in_place", None)]
+TASKS = [("mul_acc", "disjoint"), ("mul_acc", "same_base"), ("cpu", None)] + [("scan", n) for n in kernels.CLASSES] + [("block", n) for n in BLOCKS] + [("fold", (f, (bits,))) for f in FOLDS for bits in (128, 256)] + [("in_place", None)]
 
 
 def one(task):
@@ -520,15 +596,18 @@ def one(task):
     if kind == "cpu":
         began, cpu = time.time(), against_cpu()
         return {"name": f"{cpu['instructions']} instructions on this processor", "proved": not cpu["mismatches"], "queries": cpu["runs"], "seconds": round(time.time() - began, 1), "why": cpu["mismatches"]}
-    r = in_place() if kind == "in_place" else {"scan": scan, "block": block, "mul_acc": mul_acc}[kind](arg)
+    r = in_place() if kind == "in_place" else {"scan": scan, "block": block, "mul_acc": mul_acc, "fold": lambda x: fold(*x)}[kind](arg)
     return {"name": r.property_name, "proved": r.verified, "queries": r.details.get("queries", 0), "seconds": round(r.elapsed_ms / 1000, 1), "why": r.details.get("error") or r.details.get("failed") or ""}
 
 
-def prove():
-    """Everything but x86-model, one row each."""
+def prove(say=None):
+    """Everything but x86-model, one row each. `say` gets a row as soon as it is there."""
     kernels.plugin()
     with concurrent.futures.ProcessPoolExecutor(JOBS) as pool:
-        return list(pool.map(one, TASKS))
+        jobs = [pool.submit(one, t) for t in TASKS]
+        for j in concurrent.futures.as_completed(jobs) if say else ():
+            say(j.result())
+        return [j.result() for j in jobs]
 
 
 def model(parts=JOBS):
@@ -545,9 +624,14 @@ def ensure():
         d = json.loads(path.read_text())
         if d["key"] == key() and all(r["proved"] for r in d["proofs"]):
             return d
-    d = {"key": key(), "kernels": kernels.digest(), "proofs": prove()}
-    if not all(r["proved"] for r in d["proofs"]):
-        raise SystemExit("kernels without proof: " + "; ".join(f"{r['name']}: {r['why']}" for r in d["proofs"] if not r["proved"]))
+    return keep(prove())
+
+
+def keep(rows):
+    """Writes the rows down for `ensure`. Raises if one of them is not proved."""
+    d, path = {"key": key(), "kernels": kernels.digest(), "proofs": rows}, OUT / "kernel_proofs.json"
+    if not all(r["proved"] for r in rows):
+        raise SystemExit("kernels without proof: " + "; ".join(f"{r['name']}: {r['why']}" for r in rows if not r["proved"]))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(d, indent=1))
     return d
@@ -558,10 +642,10 @@ def main(argv):
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--no-model", action="store_true", help="skip x86-model")
     a = a.parse_args(argv)
-    rows = prove()
-    for r in rows:
-        print(f"{'proved' if r['proved'] else 'FAILED':7} {r['name']:44} {r['queries']:6} queries {r['seconds']:6.1f} s  {r['why'] or ''}", flush=True)
+    rows = prove(lambda r: print(f"{'proved' if r['proved'] else 'FAILED':7} {r['name']:52} {r['queries']:6} queries {r['seconds']:6.1f} s  {r['why'] or ''}", flush=True))
     ok = all(r["proved"] for r in rows)
+    if ok:
+        keep(rows)
     if not a.no_model:
         began = time.time()
         agreed, refused = model()
