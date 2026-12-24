@@ -800,12 +800,12 @@ struct Walker : Doings {
     auto *I = dyn_cast<IntrinsicInst>(&C);
     if (!I) {
       Lent Me(*this);
-      detail::TurnHost::Term R = nullptr;
-      Ok = detail::traceCallee(C, Me, R);
+      N R = nullptr;
+      Ok = CalleeInliner::call(C, Me, R);
       if (!Ok)
         return nullptr;
       Callees.insert(C.getCalledFunction());
-      return Lent::of(R); // null if it returns nothing
+      return R; // null if it returns nothing
     }
     auto Arg = [&](unsigned K) { return value(I->getArgOperand(K)); };
     switch (I->getIntrinsicID()) {
@@ -3001,11 +3001,11 @@ const char *name(AccessStrategy How) {
 class Surveyor {
   Module K; // the blocks
   json::Object Functions, Turns;
-  json::Array Loops;
+  json::Array Loops, Refused; // Refused: they write nothing and add nothing up. Nobody plans anything for these, so they do not stand among the others
 
 public:
   explicit Surveyor(const Module &M) : K("evis-vec-blocks", M.getContext()) { K.setDataLayout(M.getDataLayout()), K.setTargetTriple(M.getTargetTriple()); }
-  bool empty() const { return Loops.empty(); }
+  bool empty() const { return Loops.empty() && Refused.empty(); }
 
   void look(Function &F, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP) {
     Functions[F.getName().str()] = FP.own(F);
@@ -3040,9 +3040,11 @@ public:
       if (DebugLoc D = L->getStartLoc())
         O["source"] = (Twine(D->getFilename()) + ":" + Twine(D->getLine())).str();
       if (!S) {
-        if (Why == "writes nothing" && Reduced.empty())
-          continue;
         O["why"] = Why;
+        if (Why == "writes nothing" && Reduced.empty()) {
+          Refused.push_back(std::move(O));
+          continue;
+        }
         if (!Reduced.empty()) {
           json::Array List;
           for (const ReductionSlot &R : Reduced)
@@ -3087,6 +3089,8 @@ public:
     if (verifyModule(K, &errs()))
       report_fatal_error("evis vec: a block is broken");
     json::Object O{{"module", M.getModuleIdentifier()}, {"hook", Hook}, {"kernels", evisVecSourceKey()}, {"functions", std::move(Functions)}, {"loops", std::move(Loops)}, {"turns", std::move(Turns)}};
+    if (!Refused.empty())
+      O["refused"] = std::move(Refused);
     auto Write = [&](const char *End, function_ref<void(raw_ostream &)> What) {
       std::error_code EC;
       raw_fd_ostream OS((Folder + "/" + Id + End).str(), EC);
@@ -3247,14 +3251,10 @@ bool lowerLanes(LoopSite &S, const LoweringEntry &E, PreparedLanes *Known) {
 
 void surveyLanes(Module &M, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
   AnalysisCacheGuard Clean(M, FAM);
-  SmallVector<Function *> All; // the survey makes copies of functions while it goes through them
-  for (Function &F : M)
-    if (!F.isDeclaration())
-      All.push_back(&F);
   Surveyor X(M);
-  for (Function *F : All)
+  for (Function *F : defined(M))
     X.look(*F, FAM, FP);
-  X.write(M, Hook, OutDir, sha256Hex(M.getModuleIdentifier()).substr(0, 24));
+  X.write(M, Hook, OutDir, surveyId(M, Hook, nullptr));
 }
 
 void surveyLanesFunction(Function &F, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
@@ -3265,7 +3265,7 @@ void surveyLanesFunction(Function &F, FunctionAnalysisManager &FAM, const Functi
   Surveyor X(M);
   X.look(F, FAM, FP);
   if (!X.empty()) // a link has thousands of functions without any loop
-    X.write(M, Hook, OutDir, sha256Hex((Hook + "\n" + M.getModuleIdentifier() + "\n" + F.getName()).str()).substr(0, 24));
+    X.write(M, Hook, OutDir, surveyId(M, Hook, &F));
 }
 
 } // namespace detail

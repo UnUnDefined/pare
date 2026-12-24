@@ -28,7 +28,6 @@
 // what, stands in tools/pare_opt_x86_ext/coldexit_proofs.py.
 //
 // `Terms`, `Maker` and `turnsUntil` are those of evis_vec_symbolic.cpp: evis_vec_ir.h.
-#include "evis_digests.h"
 #include "evis_vec_ir.h"
 
 #include "llvm/ADT/MapVector.h"
@@ -46,9 +45,6 @@
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
-#include "llvm/IR/Verifier.h"
-#include "llvm/Support/FileSystem.h"
-#include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
 #include "llvm/Transforms/Scalar/LoopRotation.h"
@@ -1977,6 +1973,78 @@ SmallPtrSet<BasicBlock *, 8> vectorized(Function &F, ArrayRef<BasicBlock *> Head
   return R;
 }
 
+void look(SurveyFile &X, Function &F, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP) {
+  X.Functions[F.getName().str()] = FP.own(F);
+  const TargetFeatures &Has = TargetFeatures::of(F);
+  if (!allowed(F) || !fits(Has))
+    return;
+  auto &LI = FAM.getResult<LoopAnalysis>(F);
+  auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+  auto &AA = FAM.getResult<AAManager>(F);
+  DenseMap<const BasicBlock *, int64_t> Number;
+  for (BasicBlock &B : F)
+    Number.try_emplace(&B, int64_t(Number.size()));
+  auto Names = [&](const Value *V) -> json::Value {
+    if (auto *P = dyn_cast<PHINode>(V); P && LI.isLoopHeader(P->getParent()) && !Number.empty())
+      if (Loop *Of = LI.getLoopFor(P->getParent()); Of->isInnermost())
+        return json::Object{{"begins", json::Array{Number.lookup(P->getParent()), int64_t(std::distance(P->getParent()->begin(), P->getIterator()))}}};
+    if (auto *A = dyn_cast<Argument>(V))
+      return json::Object{{"arg", int64_t(A->getArgNo())}};
+    if (auto *I = dyn_cast<Instruction>(V))
+      return json::Object{{"at", json::Array{Number.lookup(I->getParent()), int64_t(std::distance(I->getParent()->begin(), I->getIterator()))}}};
+    if (auto *G = dyn_cast<GlobalValue>(V))
+      return json::Object{{"global", G->getName()}};
+    return json::Object{{"other", isa<UndefValue>(V) ? "undef" : "constant"}};
+  };
+  SmallVector<std::pair<BasicBlock *, json::Object>, 4> Mine;
+  for (Loop *L : LI.getLoopsInPreorder()) {
+    if (!L->isInnermost() || LoopGuard::isLowered(*L))
+      continue;
+    LoopSite Site(F, *L, DT, LI, Has, &AA);
+    Terms T{Dialect::ColdExit};
+    json::Object O{{"function", F.getName()}, {"header", Number.lookup(L->getHeader())}, {"innermost", true}};
+    if (DebugLoc D = L->getStartLoc())
+      O["source"] = (Twine(D->getFilename()) + ":" + Twine(D->getLine())).str();
+    json::Array Cold; // for whoever reads this
+    SmallSetVector<BasicBlock *, 16> Near(L->block_begin(), L->block_end());
+    SmallVector<BasicBlock *> Exits;
+    L->getExitBlocks(Exits);
+    Near.insert(Exits.begin(), Exits.end());
+    for (BasicBlock *B : Near)
+      if (isColdBailoutBlock(B, *L))
+        Cold.push_back(Number.lookup(B));
+    O["cold"] = std::move(Cold);
+    auto S = understand(T, Site);
+    if (!S) {
+      O["why"] = Site.Why;
+      (Site.Why == "writes nothing" || Site.Why == "no cold path" ? X.Refused : X.Loops).push_back(std::move(O));
+      continue;
+    }
+    const std::string Turn = sha256Hex(S->Text);
+    if (!X.Turns.get(Turn)) { // many functions share a turn
+      json::Array Ks;
+      for (unsigned W : {4u, 8u, 16u, 32u}) {
+        const std::string End = Turn.substr(0, 24) + "_" + std::to_string(W);
+        json::Value Block = sample(X.K, F, *S, W, "pare_coldexit_" + End);
+        if (json::Object *Y = Block.getAsObject())
+          (*Y)["enter"] = entrance(X.K, *S, W, "pare_coldexit_enter_" + End), (*Y)["page"] = paging(X.K, *S, W, "pare_coldexit_page_" + End);
+        Ks.push_back(std::move(Block));
+      }
+      X.Turns[Turn] = json::Object{{"blocks", std::move(Ks)}, {"text", S->Text}};
+    }
+    O["turn"] = Turn, O["steps"] = int64_t(S->Executed), O["avoided"] = int64_t(S->Avoided), O["again"] = Redirect::possible(*S), O["usual"] = S->Usual, O["about"] = S->describe(Names);
+    Mine.push_back({L->getHeader(), std::move(O)});
+  }
+  if (Mine.empty())
+    return;
+  SmallVector<BasicBlock *> Headers(make_first_range(Mine));
+  auto Theirs = vectorized(F, Headers, FAM);
+  for (auto &[H, O] : Mine) {
+    O["vectorized"] = Theirs.contains(H);
+    X.Loops.push_back(std::move(O));
+  }
+}
+
 } // namespace
 
 // -- what the glue calls --------------------------------------------------------------------------------------------------
@@ -1985,108 +2053,19 @@ SmallPtrSet<BasicBlock *, 8> vectorized(Function &F, ArrayRef<BasicBlock *> Head
 // would take these blocks for theirs. Changes nothing.
 void surveyColdExit(Module &M, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
   AnalysisCacheGuard Clean(M, FAM);
-  Module K("evis-vec-coldexit", M.getContext());
-  K.setDataLayout(M.getDataLayout()), K.setTargetTriple(M.getTargetTriple());
-  json::Object Functions, Turns;
-  json::Array Loops;
-  SmallVector<Function *> All; // copies of functions are made on the way
-  for (Function &F : M)
-    if (!F.isDeclaration())
-      All.push_back(&F);
-  for (Function *F : All) {
-    Functions[F->getName().str()] = FP.own(*F);
-    const TargetFeatures &Has = TargetFeatures::of(*F);
-    if (!allowed(*F) || !fits(Has))
-      continue;
-    auto &LI = FAM.getResult<LoopAnalysis>(*F);
-    auto &DT = FAM.getResult<DominatorTreeAnalysis>(*F);
-    auto &AA = FAM.getResult<AAManager>(*F);
-    DenseMap<const BasicBlock *, int64_t> Number;
-    for (BasicBlock &B : *F)
-      Number.try_emplace(&B, int64_t(Number.size()));
-    auto Names = [&](const Value *V) -> json::Value {
-      if (auto *P = dyn_cast<PHINode>(V); P && LI.isLoopHeader(P->getParent()) && !Number.empty())
-        if (Loop *Of = LI.getLoopFor(P->getParent()); Of->isInnermost())
-          return json::Object{{"begins", json::Array{Number.lookup(P->getParent()), int64_t(std::distance(P->getParent()->begin(), P->getIterator()))}}};
-      if (auto *A = dyn_cast<Argument>(V))
-        return json::Object{{"arg", int64_t(A->getArgNo())}};
-      if (auto *I = dyn_cast<Instruction>(V))
-        return json::Object{{"at", json::Array{Number.lookup(I->getParent()), int64_t(std::distance(I->getParent()->begin(), I->getIterator()))}}};
-      if (auto *G = dyn_cast<GlobalValue>(V))
-        return json::Object{{"global", G->getName()}};
-      return json::Object{{"other", isa<UndefValue>(V) ? "undef" : "constant"}};
-    };
-    SmallVector<std::pair<BasicBlock *, json::Object>, 4> Mine;
-    for (Loop *L : LI.getLoopsInPreorder()) {
-      if (!L->isInnermost() || LoopGuard::isLowered(*L))
-        continue;
-      LoopSite Site(*F, *L, DT, LI, Has, &AA);
-      Terms T{Dialect::ColdExit};
-      json::Object O{{"function", F->getName()}, {"header", Number.lookup(L->getHeader())}, {"innermost", true}};
-      if (DebugLoc D = L->getStartLoc())
-        O["source"] = (Twine(D->getFilename()) + ":" + Twine(D->getLine())).str();
-      json::Array Cold; // for whoever reads this
-      SmallSetVector<BasicBlock *, 16> Near(L->block_begin(), L->block_end());
-      SmallVector<BasicBlock *> Exits;
-      L->getExitBlocks(Exits);
-      Near.insert(Exits.begin(), Exits.end());
-      for (BasicBlock *B : Near)
-        if (isColdBailoutBlock(B, *L))
-          Cold.push_back(Number.lookup(B));
-      O["cold"] = std::move(Cold);
-      auto S = understand(T, Site);
-      if (!S) {
-        O["why"] = Site.Why;
-        if (Site.Why != "writes nothing" && Site.Why != "no cold path")
-          Loops.push_back(std::move(O));
-        continue;
-      }
-      const std::string Turn = sha256Hex(S->Text);
-      if (!Turns.get(Turn)) { // many functions share a turn
-        json::Array Ks;
-        for (unsigned W : {4u, 8u, 16u, 32u}) {
-          const std::string End = Turn.substr(0, 24) + "_" + std::to_string(W);
-          json::Value X = sample(K, *F, *S, W, "pare_coldexit_" + End);
-          if (json::Object *Y = X.getAsObject())
-            (*Y)["enter"] = entrance(K, *S, W, "pare_coldexit_enter_" + End), (*Y)["page"] = paging(K, *S, W, "pare_coldexit_page_" + End);
-          Ks.push_back(std::move(X));
-        }
-        Turns[Turn] = json::Object{{"blocks", std::move(Ks)}, {"text", S->Text}};
-      }
-      O["turn"] = Turn, O["steps"] = int64_t(S->Executed), O["avoided"] = int64_t(S->Avoided), O["again"] = Redirect::possible(*S), O["usual"] = S->Usual, O["about"] = S->describe(Names);
-      Mine.push_back({L->getHeader(), std::move(O)});
-    }
-    if (Mine.empty())
-      continue;
-    SmallVector<BasicBlock *> Headers(make_first_range(Mine));
-    auto Theirs = vectorized(*F, Headers, FAM);
-    for (auto &[H, O] : Mine) {
-      O["vectorized"] = Theirs.contains(H);
-      Loops.push_back(std::move(O));
-    }
-  }
-  if (Loops.empty())
+  SurveyFile X("evis-vec-coldexit", M);
+  for (Function *F : defined(M))
+    look(X, *F, FAM, FP);
+  X.write(Hook, OutDir, "coldexit");
+}
+
+void surveyColdExitFunction(Function &F, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
+  if (F.isDeclaration())
     return;
-  if (verifyModule(K, &errs()))
-    report_fatal_error("evis vec: a sample of a block with a cold exit is broken");
-  SmallString<128> Path(OutDir);
-  sys::path::append(Path, "coldexit");
-  if (std::error_code EC = sys::fs::create_directories(Path)) {
-    errs() << "evis vec: " << Path << ": " << EC.message() << "\n";
-    return;
-  }
-  sys::path::append(Path, sha256Hex(M.getModuleIdentifier()).substr(0, 24));
-  json::Object O{{"module", M.getModuleIdentifier()}, {"hook", Hook}, {"kernels", evisVecSourceKey()}, {"functions", std::move(Functions)}, {"loops", std::move(Loops)}, {"turns", std::move(Turns)}};
-  auto Write = [&](const char *End, function_ref<void(raw_ostream &)> What) {
-    std::error_code EC;
-    raw_fd_ostream OS((Path + End).str(), EC);
-    if (EC)
-      errs() << "evis vec: " << Path << End << ": " << EC.message() << "\n";
-    else
-      What(OS);
-  };
-  Write(".ll", [&](raw_ostream &OS) { K.print(OS, nullptr); });
-  Write(".json", [&](raw_ostream &OS) { OS << json::Value(std::move(O)) << "\n"; });
+  AnalysisCacheGuard Clean(F, FAM);
+  SurveyFile X("evis-vec-coldexit", *F.getParent());
+  look(X, F, FAM, FP);
+  X.write(Hook, OutDir, "coldexit", &F);
 }
 
 // What is known about a loop before other loops of the function are lowered. After each of them LLVM forgets all its Loops, and with them everything that a

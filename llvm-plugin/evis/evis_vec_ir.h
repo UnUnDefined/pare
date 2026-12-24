@@ -17,6 +17,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Module.h"
 
 #include <map>
 #include <memory>
@@ -26,6 +27,13 @@ namespace evis::vec::detail {
 
 llvm::Function *copyKernel(llvm::Module &M);                  // evis_vec_symbolic.cpp: (dst, distance, length), right if the source does not begin inside of dst[1 .. length)
 bool isColdBailoutBlock(llvm::BasicBlock *B, llvm::Loop &L); // evis_vec_coldexit.cpp: does a turn that comes here end in a panic or the like?
+
+// Fat LTO: the surveys of single functions, like `surveyLanesFunction`. The name of a file is made of hook, module and function, and a function without anything
+// to say has none. OutDir is <EVIS_SURVEY> for the first one and <EVIS_SURVEY>/vec for the others. `surveySymbolicFunction` does not call them yet.
+void surveyReduceFunction(llvm::Function &F, llvm::FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, llvm::StringRef Hook, llvm::StringRef OutDir);
+void surveyColdExitFunction(llvm::Function &F, llvm::FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, llvm::StringRef Hook, llvm::StringRef OutDir);
+void surveyDynOutFunction(llvm::Function &F, llvm::FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, llvm::StringRef Hook, llvm::StringRef OutDir);
+void surveyWalkerFunction(llvm::Function &F, llvm::FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, llvm::StringRef Hook, llvm::StringRef OutDir);
 
 } // namespace evis::vec::detail
 
@@ -58,7 +66,7 @@ static_assert(bitop(detail::BitopKind::Ctlz) == Op::Ctlz && bitop(detail::BitopK
               bitop(detail::BitopKind::UDiv) == Op::UDiv && bitop(detail::BitopKind::URem) == Op::URem && bitop(detail::BitopKind::SDiv) == Op::SDiv &&
               bitop(detail::BitopKind::SRem) == Op::SRem);
 
-enum class Dialect : uint8_t { Lanes, ColdExit, Reduce, DynOut }; // whose formulas these are
+enum class Dialect : uint8_t { Lanes, ColdExit, Reduce, DynOut, Walker }; // whose formulas these are
 constexpr bool lean(Dialect D) { return D == Dialect::Reduce || D == Dialect::DynOut; }
 const char *opName(Op K, Dialect D);
 
@@ -156,7 +164,7 @@ protected:
   N made(Lin X);        // a `Sum`, or less where that is enough
 };
 
-class Terms final : public Formulas { // Lanes, ColdExit
+class Terms final : public Formulas { // Lanes, ColdExit, Walker
   DenseMap<N, APInt> Tops;
 
 public:
@@ -274,6 +282,127 @@ struct Scalars {
 
 // How many turns pass before a guard fails, at least. Exact as long as nothing wraps around, and never too many.
 Value *turnsUntil(IR &B, Scalars &At, const Guard &G);
+
+// `Outside` and `Scalars` in one. Values from outside are read in front of `Where`, everything else is calculated at B. Every load has its `freeze`, and there
+// is no option to leave it out.
+struct ScalarEmitter {
+  struct Options {
+    ArrayRef<Fence> Fences;
+    const Now *At = nullptr;
+    Instruction *There = nullptr; // where what `At` says is frozen
+    Value *Time = nullptr;        // the turn, or null where nothing depends on it
+  };
+  Outside Out;
+  Scalars Do;
+  ScalarEmitter(IR &B, Formulas &T, Instruction *Where, const Options &O) : Out(Where, O.There, O.At), Do{B, T, Out, O.Time} { Out.Fences = O.Fences; }
+  ScalarEmitter(const ScalarEmitter &) = delete; // `Do` points to `Out`
+  ScalarEmitter &operator=(const ScalarEmitter &) = delete;
+  Value *operator()(N X) { return Do(X); }
+  Value *ptr(N X) { return Do.ptr(X); }
+};
+
+struct BitopEmitter { // X is one of the operations from Op::BitReverse on, A are its operands: numbers, or vectors of any length
+  static Value *emit(IR &B, N X, ArrayRef<Value *> A);
+};
+
+struct CalleeInliner { // what C returns, as if the walker had gone through the function. Null for one that returns nothing. False: refused, and H knows why
+  static bool call(CallBase &C, detail::TurnHost &H, N &Result);
+};
+
+// -- surveys ---------------------------------------------------------------------------------------------------------------
+
+SmallVector<Function *> defined(Module &M); // all functions with a body. A survey makes copies of functions while it goes through them
+
+// What the survey of one kind says about a module or, in a link, about a single function: <Kind>/<id>.json with the loops, and .ll with samples of their blocks.
+struct SurveyFile {
+  const Module &M;
+  Module K; // the samples
+  json::Object Functions, Turns;
+  json::Array Loops;
+  json::Array Refused; // loops with nothing in them for this kind. Nobody plans anything for them, so they do not stand among the others
+
+  SurveyFile(const char *Samples, const Module &M);
+  void write(StringRef Hook, StringRef OutDir, StringRef Kind, const Function *Alone = nullptr); // nothing if there are no Loops
+};
+std::string surveyId(const Module &M, StringRef Hook, const Function *Alone); // the name of the files
+
+// -- one turn with everything in it: evis_vec_walker.cpp and evis_vec_lower.cpp ------------------------------------------------
+//
+// A block of W turns has five phases. Count: how many turns there are, in front of the loop; the last one always stays with the loop. Ask: loads that every turn
+// does, and all guards about data; one that fails leaves the block with everything as it was. Compute: the other loads and all values. Commit: stores. Fold:
+// sums and the like, and the next block. tools/fixtures/walker_turns.json has a turn for each rule about what goes together, as JSON.
+
+struct BailoutGuard {
+  Guard If; // as long as it holds the turn goes on
+  enum PhaseT : uint8_t { Count, Ask } Phase = Count;
+  BasicBlock *Cold = nullptr; // where the turn goes otherwise, or null: an ordinary way out
+  bool Returns = false;       // does that place come back into the loop?
+};
+
+struct StreamPlan { // the bytes [Root + Stride * t + Lo, Root + Stride * t + Hi) of turn t
+  N Root = nullptr;
+  int64_t Stride = 0, Lo = 0, Hi = 0;
+  bool Reads = false, Writes = false;
+  bool InAsk = false; // read before the guards about data are known
+  AccessStrategy How = AccessStrategy::Contiguous;
+  std::optional<PageBounds> Page; // with InAsk: what a block looks at
+};
+
+struct ReductionPlan { // Phi = Phi Op Lane, in the turns in which Mask holds
+  PHINode *Phi = nullptr;
+  ReduceOp Op = ReduceOp::None;
+  unsigned Width = 0;
+  N Lane = nullptr;
+  N Mask = nullptr; // null: in all
+};
+
+struct CursorPlan { // a number of elements, or a pointer to the next one, that moves by Unit in the turns in which Mask holds
+  PHINode *Phi = nullptr;
+  int64_t Unit = 0;
+  N Mask = nullptr;
+  bool Fresh = false;   // nobody has looked at the memory behind it, so a block may write more than it keeps
+  bool InPlace = false; // it writes into what the loop reads
+};
+
+struct StorePlan { // Val at byte Off of a stream, of turn t or, with a Cursor, of where that one stands
+  unsigned Stream = 0;
+  int64_t Off = 0;
+  N Val = nullptr;
+  int Cursor = -1;
+};
+
+struct CalleePlan { // a function that the turn runs, and what it was like
+  std::string Function, Fingerprint;
+};
+
+struct TurnPlan {
+  SmallVector<BailoutGuard, 8> Guards;
+  SmallVector<StreamPlan, 6> Streams;
+  SmallVector<ReductionPlan, 4> Folds;
+  SmallVector<CursorPlan, 2> Cursors;
+  SmallVector<N, 16> Values;             // of the phase Compute
+  SmallVector<StorePlan, 8> SideEffects; // of the phase Commit
+  SmallVector<CalleePlan, 2> Callees;
+  unsigned Lookahead = 0;                                // so many turns more stay with the loop: a load that only a later turn does for certain
+  enum RewindT : uint8_t { None, Idempotent } Rewind = None; // may a block begin a few turns earlier, so that it does not touch the next page?
+  bool HasFreeze = false;                                // the loop has a freeze of its own: no shift may be without a value
+  std::string Text, Turn;                                // JSON, and its hash, which a plan names
+};
+
+// Goes through one turn. The formulas of a plan are those of `terms()`, so it is of no use without its walker.
+class LoopWalker {
+  struct State; // evis_vec_walker.cpp
+  std::unique_ptr<State> S;
+
+public:
+  explicit LoopWalker(LoopSite &Site);
+  ~LoopWalker();
+  std::unique_ptr<TurnPlan> walk(); // null, and Site.Why, for a loop that it has no plan for
+  Terms &terms();
+};
+
+// The five phases. E says how many lanes, and P has the turn that it names. False, S.Why, and nothing has changed, if the loop stays as it is.
+bool lowerTurn(LoopSite &S, const LoweringEntry &E, Terms &T, const TurnPlan &P);
 
 } // namespace evis::vec::ir
 

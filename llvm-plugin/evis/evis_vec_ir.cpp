@@ -1,5 +1,6 @@
 // evis_vec_ir.cpp - Engine A: formulas and what becomes of them, see evis_vec_ir.h.
 #include "evis_vec_ir.h"
+#include "evis_digests.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -7,6 +8,9 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 #include <numeric>
 
@@ -57,6 +61,7 @@ const char *PointerGuard::refuse(Dialect D, const Instruction &I) {
     return nullptr;
   switch (D) {
   case Dialect::Lanes:
+  case Dialect::Walker:
   case Dialect::Reduce: break;
   case Dialect::ColdExit: return "an integer turned into a pointer";
   case Dialect::DynOut: return "a number that becomes a pointer: inttoptr"; // nobody knows which memory it means
@@ -979,8 +984,10 @@ Value *Maker::operator()(N X, function_ref<Value *(N)> Get) const {
   auto R = [&](unsigned I) { return B.CreateBitCast(A(I), reals(X->A[I]->W)); };
   auto Bits = [&](Value *V) { return B.CreateBitCast(V, ints(W)); };
   if (X->K >= Op::BitReverse) {
-    Value *P = A(0), *Q = X->A.size() > 1 ? A(1) : nullptr;
-    return detail::emitBitopsOp(B, {detail::BitopKind(unsigned(X->K) - unsigned(Op::BitReverse)), W, X->C.empty() ? APInt(W, 0) : X->C[0]}, P, Q);
+    SmallVector<Value *, 2> Of;
+    for (unsigned I = 0; I < X->A.size(); ++I)
+      Of.push_back(A(I));
+    return BitopEmitter::emit(B, X, Of);
   }
   switch (X->K) {
   case Op::Const: return constant(X->C[0]);
@@ -1124,6 +1131,17 @@ Value *Scalars::operator()(N X) {
   return Memo[X] = V;
 }
 
+Value *BitopEmitter::emit(IR &B, N X, ArrayRef<Value *> A) {
+  return detail::emitBitopsOp(B, {detail::BitopKind(unsigned(X->K) - unsigned(Op::BitReverse)), X->W, X->C.empty() ? APInt(X->W, 0) : X->C[0]}, A[0], A.size() > 1 ? A[1] : nullptr);
+}
+
+bool CalleeInliner::call(CallBase &C, detail::TurnHost &H, N &Result) {
+  detail::TurnHost::Term R = nullptr;
+  const bool Done = detail::traceCallee(C, H, R);
+  Result = static_cast<N>(R);
+  return Done;
+}
+
 Value *turnsUntil(IR &B, Scalars &At, const Guard &G) {
   Formulas &T = At.T;
   Type *I64 = B.getInt64Ty();
@@ -1164,6 +1182,49 @@ Value *turnsUntil(IR &B, Scalars &At, const Guard &G) {
   if (!DA.isZero())
     return DA.isNegative() ? Upto(Has, B.CreateSub(VA, VC), -DA) : Upto(Has, B.CreateNot(VA), DA);
   return DC.isNegative() ? Upto(Has, VC, -DC) : Upto(Has, B.CreateSub(VA, VC), DC);
+}
+
+// -- surveys ---------------------------------------------------------------------------------------------------------------
+
+SmallVector<Function *> defined(Module &M) {
+  SmallVector<Function *> R;
+  for (Function &F : M)
+    if (!F.isDeclaration())
+      R.push_back(&F);
+  return R;
+}
+
+std::string surveyId(const Module &M, StringRef Hook, const Function *Alone) {
+  return sha256Hex(Alone ? (Hook + "\n" + M.getModuleIdentifier() + "\n" + Alone->getName()).str() : M.getModuleIdentifier()).substr(0, 24);
+}
+
+SurveyFile::SurveyFile(const char *Samples, const Module &M) : M(M), K(Samples, M.getContext()) { K.setDataLayout(M.getDataLayout()), K.setTargetTriple(M.getTargetTriple()); }
+
+void SurveyFile::write(StringRef Hook, StringRef OutDir, StringRef Kind, const Function *Alone) {
+  if (Loops.empty())
+    return;
+  if (verifyModule(K, &errs()))
+    report_fatal_error("evis vec: a sample of the survey " + Kind + " is broken");
+  SmallString<128> Path(OutDir);
+  sys::path::append(Path, Kind);
+  if (std::error_code EC = sys::fs::create_directories(Path)) {
+    errs() << "evis vec: " << Path << ": " << EC.message() << "\n";
+    return;
+  }
+  sys::path::append(Path, surveyId(M, Hook, Alone));
+  json::Object O{{"module", M.getModuleIdentifier()}, {"hook", Hook}, {"kernels", evisVecSourceKey()}, {"functions", std::move(Functions)}, {"loops", std::move(Loops)}, {"turns", std::move(Turns)}};
+  if (!Refused.empty())
+    O["refused"] = std::move(Refused);
+  auto Write = [&](const char *End, function_ref<void(raw_ostream &)> What) {
+    std::error_code EC;
+    raw_fd_ostream OS((Path + End).str(), EC);
+    if (EC)
+      errs() << "evis vec: " << Path << End << ": " << EC.message() << "\n";
+    else
+      What(OS);
+  };
+  Write(".ll", [&](raw_ostream &OS) { K.print(OS, nullptr); });
+  Write(".json", [&](raw_ostream &OS) { OS << json::Value(std::move(O)) << "\n"; });
 }
 
 } // namespace evis::vec::ir

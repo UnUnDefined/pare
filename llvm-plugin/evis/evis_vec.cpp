@@ -5,8 +5,8 @@
 //
 // writes the LZ77 copy and the kernels of "pixel_kernels" of EVIS_PLAN into a module, exactly as a lowered program gets them.
 //
-// "vec_lanes" with "reductions" among its parameters belongs to evis_vec_reduce.cpp, with "cold" to evis_vec_coldexit.cpp, with "dynout" to evis_vec_dynout.cpp.
-// Any other "vec_lanes" and "vec_copy" is for evis_vec_symbolic.cpp.
+// "vec_lanes" with "reductions" among its parameters belongs to evis_vec_reduce.cpp, with "cold" to evis_vec_coldexit.cpp, with "dynout" to evis_vec_dynout.cpp,
+// with "walker" to evis_vec_walker.cpp. Any other "vec_lanes" and "vec_copy" is for evis_vec_symbolic.cpp.
 #include "evis_vec_ir.h"
 
 #include "llvm/IR/Module.h"
@@ -37,25 +37,32 @@ std::shared_ptr<PreparedDynOut> prepareDynOut(LoopSite &S, const LoweringEntry &
 bool lowerDynOut(LoopSite &S, const LoweringEntry &E, const PreparedDynOut *Known);
 void surveyDynOut(Module &M, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir); // into <OutDir>/dynout
 
+struct PreparedWalker; // evis_vec_walker.cpp
+std::shared_ptr<PreparedWalker> prepareWalker(LoopSite &S, const LoweringEntry &E);
+bool lowerWalker(LoopSite &S, const LoweringEntry &E, const PreparedWalker *Known);
+void surveyWalker(Module &M, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir); // into <OutDir>/walker
+
 unsigned pixelPointers(StringRef Formula); // evis_vec_pixel.cpp
 Function *pixelKernel(Module &M, const PixelKernelEntry &K, unsigned Pointers);
 } // namespace detail
 
-struct PreparedSymbolic { // one of the four
+struct PreparedSymbolic { // one of the five
   std::shared_ptr<detail::PreparedLanes> Lanes;
   std::shared_ptr<detail::PreparedReduce> Reduce;
   std::shared_ptr<detail::PreparedColdExit> ColdExit;
   std::shared_ptr<detail::PreparedDynOut> DynOut;
+  std::shared_ptr<detail::PreparedWalker> Walker;
 };
 
 namespace {
-enum class Family : uint8_t { Lanes, Reduce, ColdExit, DynOut, Unclear };
+enum class Family : uint8_t { Lanes, Reduce, ColdExit, DynOut, Walker, Unclear };
 // Each parameter names one file. An entry with two of them is for nobody.
 Family familyOf(const LoweringEntry &E) {
-  const bool Reduce = E.has("reductions"), ColdExit = E.has("cold"), DynOut = E.has("dynout");
-  if (Reduce + ColdExit + DynOut > 1 || (E.Kind != "vec_lanes" && (Reduce || ColdExit || DynOut)))
+  const bool Reduce = E.has("reductions"), ColdExit = E.has("cold"), DynOut = E.has("dynout"), Walker = E.has("walker");
+  const int Named = Reduce + ColdExit + DynOut + Walker;
+  if (Named > 1 || (Named && E.Kind != "vec_lanes"))
     return Family::Unclear;
-  return Reduce ? Family::Reduce : ColdExit ? Family::ColdExit : DynOut ? Family::DynOut : Family::Lanes;
+  return Reduce ? Family::Reduce : ColdExit ? Family::ColdExit : DynOut ? Family::DynOut : Walker ? Family::Walker : Family::Lanes;
 }
 constexpr const char *kUnclear = "an entry for more than one file of Engine A";
 } // namespace
@@ -68,6 +75,7 @@ std::shared_ptr<PreparedSymbolic> prepareSymbolic(LoopSite &S, const LoweringEnt
   case Family::Reduce: Done = bool(R.Reduce = detail::prepareReduce(S, E)); break;
   case Family::ColdExit: Done = bool(R.ColdExit = detail::prepareColdExit(S, E)); break;
   case Family::DynOut: Done = bool(R.DynOut = detail::prepareDynOut(S, E)); break;
+  case Family::Walker: Done = bool(R.Walker = detail::prepareWalker(S, E)); break;
   case Family::Unclear: S.fail(kUnclear); break;
   }
   return Done ? std::make_shared<PreparedSymbolic>(std::move(R)) : nullptr;
@@ -79,6 +87,7 @@ bool lowerSymbolic(LoopSite &S, const LoweringEntry &E, PreparedSymbolic *Known)
   case Family::Reduce: return detail::lowerReduce(S, E, Known ? Known->Reduce.get() : nullptr);
   case Family::ColdExit: return detail::lowerColdExit(S, E, Known ? Known->ColdExit.get() : nullptr);
   case Family::DynOut: return detail::lowerDynOut(S, E, Known ? Known->DynOut.get() : nullptr);
+  case Family::Walker: return detail::lowerWalker(S, E, Known ? Known->Walker.get() : nullptr);
   case Family::Unclear: break;
   }
   return S.fail(kUnclear);
@@ -86,16 +95,18 @@ bool lowerSymbolic(LoopSite &S, const LoweringEntry &E, PreparedSymbolic *Known)
 
 void surveySymbolic(Module &M, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
   detail::surveyLanes(M, FAM, FP, Hook, OutDir);
-  // OutDir is <EVIS_SURVEY>/vec. Reductions go to a folder beside it, the other two to <EVIS_SURVEY>/vec/coldexit and <EVIS_SURVEY>/vec/dynout. The survey of
+  // OutDir is <EVIS_SURVEY>/vec. Reductions go to a folder beside it, the others to <EVIS_SURVEY>/vec/coldexit, vec/dynout and vec/walker. The survey of
   // the old plugin has none of them: nobody reads them there.
   if (const EvisConfig &C = EvisConfig::get(); !C.Survey.empty()) {
     detail::surveyReduce(M, FAM, FP, Hook, C.Survey);
     detail::surveyColdExit(M, FAM, FP, Hook, OutDir);
     detail::surveyDynOut(M, FAM, FP, Hook, OutDir);
+    detail::surveyWalker(M, FAM, FP, Hook, OutDir);
   }
 }
 
-// Fat LTO. These three are looked for in whole modules only. An entry for one is lowered in a link all the same.
+// Fat LTO. The other four are looked for in whole modules only. An entry for one is lowered in a link all the same. evis_vec_ir.h has the functions that would
+// look for them here: surveyReduceFunction and its like. Their place is this one, once the planners know what to do with files from a link.
 void surveySymbolicFunction(Function &F, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
   detail::surveyLanesFunction(F, FAM, FP, Hook, OutDir);
 }

@@ -44,7 +44,6 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/Verifier.h"
-#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
@@ -56,10 +55,6 @@
 #include "llvm/Transforms/Vectorize/LoopVectorize.h"
 
 using namespace llvm;
-
-namespace evis {
-const char *evisVecSourceKey(); // evis_digests.h
-}
 
 namespace evis::vec::detail {
 
@@ -1954,6 +1949,70 @@ SmallPtrSet<BasicBlock *, 8> vectorized(Function &F, ArrayRef<BasicBlock *> Head
   return R;
 }
 
+void look(SurveyFile &X, Function &F, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP) {
+  X.Functions[F.getName().str()] = FP.own(F);
+  const TargetFeatures &Has = TargetFeatures::of(F);
+  if (!allowed(F) || !Has.has(Feat_AVX2 | Feat_POPCNT))
+    return;
+  auto &LI = FAM.getResult<LoopAnalysis>(F);
+  auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+  auto &AA = FAM.getResult<AAManager>(F);
+  DenseMap<const BasicBlock *, int64_t> Number;
+  for (BasicBlock &B : F)
+    Number.try_emplace(&B, int64_t(Number.size()));
+  auto Names = [&](const Value *V) -> json::Value {
+    if (auto *A = dyn_cast<Argument>(V))
+      return json::Object{{"arg", int64_t(A->getArgNo())}};
+    if (auto *I = dyn_cast<Instruction>(V))
+      return json::Object{{"at", json::Array{Number.lookup(I->getParent()), int64_t(std::distance(I->getParent()->begin(), I->getIterator()))}}};
+    if (auto *G = dyn_cast<GlobalValue>(V))
+      return json::Object{{"global", G->getName()}};
+    return json::Object{{"other", "constant"}};
+  };
+  SmallVector<std::pair<BasicBlock *, json::Object>, 4> Mine;
+  for (Loop *L : LI.getLoopsInPreorder()) {
+    if (!L->isInnermost() || LoopGuard::isLowered(*L))
+      continue;
+    LoopSite Site(F, *L, DT, LI, Has, &AA);
+    PreparedDynOut S;
+    json::Object O{{"function", F.getName()}, {"header", Number.lookup(L->getHeader())}, {"innermost", true}};
+    if (DebugLoc D = L->getStartLoc())
+      O["source"] = (Twine(D->getFilename()) + ":" + Twine(D->getLine())).str();
+    if (!S.understand(Site)) {
+      O["why"] = Site.Why;
+      X.Loops.push_back(std::move(O));
+      continue;
+    }
+    if (!X.Turns.get(S.Turn)) { // many functions share a turn
+      json::Array Ks;
+      json::Object Is{{"text", S.Text}};
+      if (S.How == Mode::Compact || S.How == Mode::Expand)
+        for (unsigned W : {8u, 16u, 32u})
+          Ks.push_back(emitDynOutSample(X.K, F, S, W));
+      else if (S.How == Mode::Copy) {
+        Ks.push_back(json::Object{{"name", emitCopySample(X.K, F, Copies::Loop)}, {"entrance", entrance(X.K, S, 1, "pare_enter_" + S.Turn.substr(0, 24) + "_1_dynout")}});
+      } else
+        for (bool Moves : {false, true})
+          if (any_of(S.Blocks, [&](const MemTransferInst *B) { return isa<MemMoveInst>(B) == Moves; }))
+            Ks.push_back(json::Object{{"name", emitCopySample(X.K, F, Moves ? Copies::Move : Copies::Apart)}});
+      Is["blocks"] = std::move(Ks);
+      X.Turns[S.Turn] = std::move(Is);
+    }
+    O["about"] = S.describe(Names, /*Keep=*/false), O["mode"] = ModeNames[int(S.How)];
+    O["fresh"] = S.How == Mode::Compact && freshRoom(S, Site).has_value();
+    O["turn"] = S.Turn, O["steps"] = int64_t(S.Steps), O["forks"] = int64_t(S.Forks);
+    Mine.push_back({L->getHeader(), std::move(O)});
+  }
+  if (Mine.empty())
+    return;
+  SmallVector<BasicBlock *> Headers(make_first_range(Mine));
+  auto Theirs = vectorized(F, Headers, FAM);
+  for (auto &[H, O] : Mine) {
+    O["vectorized"] = Theirs.contains(H);
+    X.Loops.push_back(std::move(O));
+  }
+}
+
 } // namespace
 
 // -- what evis_vec.cpp and evis_plugin.cpp need of this file: they declare it for themselves, since evis_vec.h is frozen ----------------------
@@ -1962,99 +2021,19 @@ SmallPtrSet<BasicBlock *, 8> vectorized(Function &F, ArrayRef<BasicBlock *> Head
 // take these blocks for theirs. Changes nothing.
 void surveyDynOut(Module &M, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
   AnalysisCacheGuard Clean(M, FAM);
-  Module K("evis-vec-dynout", M.getContext());
-  K.setDataLayout(M.getDataLayout()), K.setTargetTriple(M.getTargetTriple());
-  json::Object Functions, Turns;
-  json::Array Loops;
-  SmallVector<Function *> All; // copies of functions are made on the way
-  for (Function &F : M)
-    if (!F.isDeclaration())
-      All.push_back(&F);
-  for (Function *F : All) {
-    Functions[F->getName().str()] = FP.own(*F);
-    const TargetFeatures &Has = TargetFeatures::of(*F);
-    if (!allowed(*F) || !Has.has(Feat_AVX2 | Feat_POPCNT))
-      continue;
-    auto &LI = FAM.getResult<LoopAnalysis>(*F);
-    auto &DT = FAM.getResult<DominatorTreeAnalysis>(*F);
-    auto &AA = FAM.getResult<AAManager>(*F);
-    DenseMap<const BasicBlock *, int64_t> Number;
-    for (BasicBlock &B : *F)
-      Number.try_emplace(&B, int64_t(Number.size()));
-    auto Names = [&](const Value *V) -> json::Value {
-      if (auto *A = dyn_cast<Argument>(V))
-        return json::Object{{"arg", int64_t(A->getArgNo())}};
-      if (auto *I = dyn_cast<Instruction>(V))
-        return json::Object{{"at", json::Array{Number.lookup(I->getParent()), int64_t(std::distance(I->getParent()->begin(), I->getIterator()))}}};
-      if (auto *G = dyn_cast<GlobalValue>(V))
-        return json::Object{{"global", G->getName()}};
-      return json::Object{{"other", "constant"}};
-    };
-    SmallVector<std::pair<BasicBlock *, json::Object>, 4> Mine;
-    for (Loop *L : LI.getLoopsInPreorder()) {
-      if (!L->isInnermost() || LoopGuard::isLowered(*L))
-        continue;
-      LoopSite Site(*F, *L, DT, LI, Has, &AA);
-      PreparedDynOut S;
-      json::Object O{{"function", F->getName()}, {"header", Number.lookup(L->getHeader())}, {"innermost", true}};
-      if (DebugLoc D = L->getStartLoc())
-        O["source"] = (Twine(D->getFilename()) + ":" + Twine(D->getLine())).str();
-      if (!S.understand(Site)) {
-        O["why"] = Site.Why;
-        Loops.push_back(std::move(O));
-        continue;
-      }
-      if (!Turns.get(S.Turn)) { // many functions share a turn
-        json::Array Ks;
-        json::Object Is{{"text", S.Text}};
-        if (S.How == Mode::Compact || S.How == Mode::Expand)
-          for (unsigned W : {8u, 16u, 32u})
-            Ks.push_back(emitDynOutSample(K, *F, S, W));
-        else if (S.How == Mode::Copy) {
-          Ks.push_back(json::Object{{"name", emitCopySample(K, *F, Copies::Loop)}, {"entrance", entrance(K, S, 1, "pare_enter_" + S.Turn.substr(0, 24) + "_1_dynout")}});
-        } else
-          for (bool Moves : {false, true})
-            if (any_of(S.Blocks, [&](const MemTransferInst *X) { return isa<MemMoveInst>(X) == Moves; }))
-              Ks.push_back(json::Object{{"name", emitCopySample(K, *F, Moves ? Copies::Move : Copies::Apart)}});
-        Is["blocks"] = std::move(Ks);
-        Turns[S.Turn] = std::move(Is);
-      }
-      O["about"] = S.describe(Names, /*Keep=*/false), O["mode"] = ModeNames[int(S.How)];
-      O["fresh"] = S.How == Mode::Compact && freshRoom(S, Site).has_value();
-      O["turn"] = S.Turn, O["steps"] = int64_t(S.Steps), O["forks"] = int64_t(S.Forks);
-      Mine.push_back({L->getHeader(), std::move(O)});
-    }
-    if (Mine.empty())
-      continue;
-    SmallVector<BasicBlock *> Headers(make_first_range(Mine));
-    auto Theirs = vectorized(*F, Headers, FAM);
-    for (auto &[H, O] : Mine) {
-      O["vectorized"] = Theirs.contains(H);
-      Loops.push_back(std::move(O));
-    }
-  }
-  if (Loops.empty())
+  SurveyFile X("evis-vec-dynout", M);
+  for (Function *F : defined(M))
+    look(X, *F, FAM, FP);
+  X.write(Hook, OutDir, "dynout");
+}
+
+void surveyDynOutFunction(Function &F, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
+  if (F.isDeclaration())
     return;
-  if (verifyModule(K, &errs()))
-    report_fatal_error("evis vec: a sample of a loop with a cursor is broken");
-  SmallString<128> Path(OutDir);
-  sys::path::append(Path, "dynout");
-  if (std::error_code EC = sys::fs::create_directories(Path)) {
-    errs() << "evis vec: " << Path << ": " << EC.message() << "\n";
-    return;
-  }
-  sys::path::append(Path, sha256Hex(M.getModuleIdentifier()).substr(0, 24));
-  json::Object O{{"module", M.getModuleIdentifier()}, {"hook", Hook}, {"kernels", evisVecSourceKey()}, {"functions", std::move(Functions)}, {"loops", std::move(Loops)}, {"turns", std::move(Turns)}};
-  auto Write = [&](const char *End, function_ref<void(raw_ostream &)> What) {
-    std::error_code EC;
-    raw_fd_ostream OS((Path + End).str(), EC);
-    if (EC)
-      errs() << "evis vec: " << Path << End << ": " << EC.message() << "\n";
-    else
-      What(OS);
-  };
-  Write(".ll", [&](raw_ostream &OS) { K.print(OS, nullptr); });
-  Write(".json", [&](raw_ostream &OS) { OS << json::Value(std::move(O)) << "\n"; });
+  AnalysisCacheGuard Clean(F, FAM);
+  SurveyFile X("evis-vec-dynout", *F.getParent());
+  look(X, F, FAM, FP);
+  X.write(Hook, OutDir, "dynout", &F);
 }
 
 // Null, and S.Why, if the loop is not the one that was proved. An entry is one with "dynout" among its parameters: {"mode": one of ModeNames}.

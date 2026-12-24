@@ -6,6 +6,10 @@
     Surveys   every file that the survey writes: loops, refusals, the text and hash of each turn, the IR of its blocks and conditions
     Lowered   whole modules right after `evis-lower`, for every loop that has a turn, in all four modes and with 0 (a copy), 4, 8, 16 and 32 lanes. What LLVM's own passes would make of
               them afterwards is not compared: one `freeze` more is enough for another order of instructions
+    Refusals  every loop that a survey has looked at stands in its file, under "loops" or under "refused" (H1c)
+    Hooks     the surveys of single functions, which only a link will use, say what the survey of the whole module says
+    Entries   an entry for the walker that Wave H2 is to bring is refused, and changes nothing
+    Fixture   the turns of tools/fixtures/walker_turns.json are what the loops beside them do
 
 Compared with the library built from BEFORE, the commit that H1 started from, in target/wh-h1/base. Nothing is checked in as an expected result. The loops are those of the suites
 of Engine A and the witnesses of `test_evis_h1_soundness.py`. DELTAS says what is meant to be different: the holes that H1b has closed. Whatever stands there has to happen at least once,
@@ -17,8 +21,10 @@ Nothing here is proved: entries say "none, this is a test of the plugin".
 import collections
 import concurrent.futures
 import functools
+import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -39,7 +45,7 @@ import test_evis_vec_reduce as reduce  # noqa: E402
 import test_evis_vec_strided as strided  # noqa: E402
 from evis_opt import plan_schema  # noqa: E402
 from evis_test_plugin import evis  # noqa: E402
-from pare_opt_x86_ext import kernels, machine  # noqa: E402
+from pare_opt_x86_ext import coldexit_proofs, kernels, machine, turns as reader  # noqa: E402
 
 BEFORE = "8961251"  # wave-g-complete
 BASE = ROOT / "target/wh-h1"
@@ -334,7 +340,11 @@ class Surveys(Parity):
         for name in modules():
             with self.subTest(name):
                 was, now = surveyed("before", name), surveyed("now", name)
-                self.assertEqual(list(was), list(now))
+                self.assertEqual(list(was), [f for f in now if f in was])
+                for f in set(now) - set(was):  # of a link: a function that writes nothing had no file
+                    m = json.loads(now[f])
+                    self.assertEqual((m["loops"], m["turns"], str(Path(f).parent)), ([], {}, "vec"))
+                    self.assertTrue(m["refused"])
                 other = changed(name)
                 (old, texts), (_, others) = loops("before", name), loops("now", name)
                 gone = {x["turn"] for at, x in old.items() if other.get(at, "P0-3") != "P0-3"}
@@ -389,6 +399,347 @@ class Lowered(Parity):
         self.assertEqual(set(done), set(MODES.values()))
         self.assertGreater(min(done.values()), 30, done)
         self.assertEqual({d for d, n in seen.items() if n}, set(DELTAS))  # each of them, and no other
+
+
+# -- what a survey leaves out -----------------------------------------------------------------------------------------------------
+
+NOTHING = {"vec": {"writes nothing"}, "reduce": {"no reduction"}, "vec/coldexit": {"writes nothing", "no cold path"}}  # why a loop stands under "refused"
+
+
+@once
+def all_loops(name):
+    """function -> [is it an innermost one?] for all loops of a module, from LLVM itself"""
+    r = T.llvm("opt", "-passes=print<loops>", "-disable-output", module(name)[0])
+    out = {}
+    for part in r.stderr.split("Loop info for function '")[1:]:
+        depth = [int(d) for d in re.findall(r"^ *Loop at depth (\d+) containing", part, re.M)]
+        out[part.split("'")[0]] = [i + 1 == len(depth) or depth[i + 1] <= d for i, d in enumerate(depth)]
+    return out
+
+
+class Refusals(unittest.TestCase):
+    def test_no_loop_is_left_out(self):
+        rows = collections.Counter()
+        for name, x in modules().items():
+            if x[1] != "evis-survey":
+                continue  # other passes have changed the loops by then
+            loops_of = all_loops(name)
+            for file, text in surveyed("now", name).items():
+                if not file.endswith(".json"):
+                    continue
+                m, kind = json.loads(text), str(Path(file).parent)
+                with self.subTest(name, kind=kind):
+                    self.assertNotEqual(m.get("refused"), [])
+                    self.assertLessEqual({y["why"] for y in m.get("refused", ())}, NOTHING.get(kind, set()))
+                    self.assertFalse(any("turn" in y or "reductions" in y for y in m.get("refused", ())))
+                    self.assertFalse({y.get("why") for y in m["loops"]} & NOTHING.get(kind, set()) and any("reductions" not in y for y in m["loops"] if y.get("why") in NOTHING[kind]))
+                    at = [(y["function"], y["header"]) for y in (*m["loops"], *m.get("refused", ()))]
+                    self.assertEqual(len(at), len(set(at)))
+                    seen_ = collections.Counter(f for f, _ in at)
+                    for f, inner in loops_of.items():
+                        want = len(inner) if kind == "vec" else sum(inner)
+                        if f in seen_:  # not a function that may not be touched, or for a processor without AVX2
+                            self.assertEqual(seen_[f], want, f)
+                        elif want:
+                            rows["functions that are not looked at"] += 1
+                    rows[kind, "loops"] += len(m["loops"])
+                    rows[kind, "refused"] += len(m.get("refused", ()))
+        print(f"\n  {dict(rows)}", file=sys.stderr)
+        self.assertTrue(all(rows[kind, "refused"] > 3 for kind in NOTHING), rows)
+        self.assertLess(rows["functions that are not looked at"], 20, rows)
+
+
+# -- surveys of single functions --------------------------------------------------------------------------------------------------
+
+# What `surveySymbolicFunction` in evis_vec.cpp gets once the planners know what to do with such files from a link: Wave H2c.
+WIRED = """  if (const EvisConfig &C = EvisConfig::get(); !C.Survey.empty()) {
+    detail::surveyReduceFunction(F, FAM, FP, Hook, C.Survey);
+    detail::surveyColdExitFunction(F, FAM, FP, Hook, OutDir);
+    detail::surveyDynOutFunction(F, FAM, FP, Hook, OutDir);
+    detail::surveyWalkerFunction(F, FAM, FP, Hook, OutDir);
+  }
+"""
+CALL = "  detail::surveyLanesFunction(F, FAM, FP, Hook, OutDir);\n"
+
+
+@once
+def wired():
+    """This library with these lines in it"""
+    source = BASE / "hooks-src"
+    for f in (f for f in (ROOT / "llvm-plugin").rglob("*") if f.is_file()):
+        text = f.read_bytes()
+        if f.name == "evis_vec.cpp":
+            assert text.count(CALL.encode()) == 1 and WIRED.encode() not in text
+            text = text.replace(CALL.encode(), (CALL + WIRED).encode())
+        to = source / f.relative_to(ROOT / "llvm-plugin")
+        if not to.exists() or to.read_bytes() != text:
+            to.parent.mkdir(parents=True, exist_ok=True)
+            to.write_bytes(text)
+        shutil.copymode(f, to)
+    r = T.run(["bash", source / "build_evis.sh", BASE / "hooks"], {"EVIS_BUILD_JOBS": os.environ.get("EVIS_WORKERS", "1")}, ok=False)
+    if r.returncode or "warning" in r.stderr:
+        raise AssertionError(r.stderr[-4000:])
+    return Path(r.stdout.split()[-1])
+
+
+class Hooks(unittest.TestCase):
+    def test_a_function_and_its_module(self):
+        found = collections.Counter()
+        for name in ("reduce", "coldexit", "dynout", "witnesses", "sums.early"):
+            d, source = folder("hooks", name), module(name)[0]
+            T.llvm("opt", f"-load-pass-plugin={wired()}", "-passes=function(evis-survey)", "-disable-output", source, env={"EVIS_SURVEY": d, "EVIS_SURVEY_ENGINES": "vec"})
+            for kind in ("reduce", "vec/coldexit", "vec/dynout", "vec"):
+                whole = {f: t for f, t in surveyed("now", name).items() if str(Path(f).parent) == kind}
+                with self.subTest(name, kind=kind):
+                    ms = [json.loads(t) for f, t in whole.items() if f.endswith(".json")]
+                    got = {f: json.loads(f.read_text()) for f in sorted((d / kind).glob("*.json"))}
+                    rows = lambda ms, key: sorted((json.dumps(x, sort_keys=True) for m in ms for x in m.get(key, ()) if key == "loops" or kind == "vec"))  # noqa: E731
+                    self.assertEqual(rows(got.values(), "loops"), rows(ms, "loops"))
+                    self.assertEqual(rows(got.values(), "refused"), rows(ms, "refused"))
+                    turns_ = {k: v for m in got.values() for k, v in m["turns"].items()}
+                    self.assertEqual(turns_, {k: v for m in ms for k, v in m["turns"].items()})
+                    samples = {}
+                    for f, m in got.items():
+                        (function,), hook = m["functions"], m["hook"]
+                        self.assertEqual((f.stem, hook), (hashlib.sha256(f"{hook}\n{m['module']}\n{function}".encode()).hexdigest()[:24], T.LATE))
+                        self.assertTrue(m["loops"] or kind == "vec" and m["refused"], f"{function}: a file with nothing in it")
+                        if f.with_suffix(".ll").exists():
+                            samples.update(functions(groups(f.with_suffix(".ll").read_text())))
+                    for f, t in whole.items():
+                        if f.endswith(".ll"):
+                            want = functions(groups(t))
+                            self.assertEqual({k: plain(v) for k, v in samples.items() if k}, {k: plain(v) for k, v in want.items() if k})
+                    found[kind] += len(got)
+        print(f"\n  files of single functions: {dict(found)}", file=sys.stderr)
+        self.assertEqual(sorted(k for k, n in found.items() if n > 5), ["reduce", "vec", "vec/coldexit", "vec/dynout"])
+
+    def test_they_are_not_used_yet(self):
+        """Planners would read these files today without knowing how far a link has come with a function"""
+        d = folder("hooks", "now")
+        T.llvm("opt", f"-load-pass-plugin={evis()}", "-passes=function(evis-survey)", "-disable-output", module("reduce")[0], env={"EVIS_SURVEY": d, "EVIS_SURVEY_ENGINES": "vec"})
+        self.assertEqual({str(f.parent.relative_to(d)) for f in d.rglob("*.json")}, {"vec"})
+
+
+class Entries(unittest.TestCase):
+    def test_the_walker_is_not_there_yet(self):
+        (_, x, ir, key), hook = turns("now", "reduce")[0], module("reduce")[3]
+        source = module("reduce")[0]
+        for more, why in (({"walker": 2}, "no walker yet"), ({"walker": 2, "cold": 1}, "an entry for more than one file of Engine A"),
+                          ({"walker": 2, "reductions": [{"op": "add", "width": 8}]}, "an entry for more than one file of Engine A")):
+            with self.subTest(more):
+                d = folder("walker", str(len(more)), *sorted(more))
+                plan_schema.write_plan(d / "plan.json", plan_schema.build_plan({"stage2_lowering": [T.entry(x["function"], ir, x["header"], "vec_lanes", hook, lanes=16, turn_sha256=x["turn"], min=16, **more)]}, key, "0" * 64))
+                T.llvm("opt", f"-load-pass-plugin={evis()}", "-passes=evis-lower,verify", "-S", source, "-o", d / "out.ll", env={"EVIS_PLAN": d / "plan.json", "EVIS_LOG": d / "log"})
+                self.assertEqual(T.log(d / "log")[x["function"]], [("vec_lanes", "skipped", why)])
+                T.llvm("opt", "-passes=verify", "-S", source, "-o", d / "plain.ll")
+                self.assertEqual(module_text((d / "out.ll").read_text()), module_text((d / "plain.ll").read_text()))
+
+
+# -- turns for Wave H2 --------------------------------------------------------------------------------------------------------------
+
+M64, M32 = (1 << 64) - 1, (1 << 32) - 1
+
+
+class Gone(Exception):
+    """The turn leaves on a cold or an ordinary way out"""
+
+
+def stop(when):
+    if when:
+        raise Gone
+
+
+# name -> (out, what is kept between two turns, x, i, the values from outside) -> what is kept afterwards. The loops of "source", by hand
+def _push(o, s, x, i, v):
+    stop(x == 255)
+    if x < v["k"]:
+        stop(v["len"] + s[0] == v["cap"])
+        o["out"][v["len"] + s[0]] = x
+        s[0] += 1
+
+
+def _checked_sum(o, s, x, i, v):
+    stop(x > v["most"])
+    s[0] = s[0] + x & M32
+
+
+def _kept_sum(o, s, x, i, v):
+    if x < v["k"]:
+        o["out"][v["len"] + s[0]] = x
+        s[0], s[1] = s[0] + 1, s[1] + x & M32
+
+
+def _zeros(o, s, x, i, v):
+    s[0] = s[0] + 8 - x.bit_length() & M32
+
+
+def _one_of_two(o, s, x, i, v):
+    stop(x == 255)
+    o["out"][i] = x + 1 if x < v["k"] else v["other"]
+
+
+def _called(o, s, x, i, v):
+    if (x ^ v["k"]) < 100:
+        o["out"][v["len"] + s[0]] = x
+        s[0] += 1
+
+
+def _asked_first(o, s, x, i, v):
+    stop(min(x + v["k"], 255) == 255)
+    o["out"][i] = min(x + v["k"], 255)
+
+
+def _until_zero(o, s, x, i, v):
+    stop(x == 0)
+    o["out"][i] = x ^ v["k"]
+
+
+def _looks_ahead(o, s, x, i, v):
+    o["out"][i] = v["a"][i + 1] if x < v["k"] else x
+
+
+LOOPS = {"push": _push, "checked_sum": _checked_sum, "kept_sum": _kept_sum, "zeros": _zeros, "one_of_two": _one_of_two, "called": _called, "asked_first": _asked_first, "until_zero": _until_zero, "looks_ahead": _looks_ahead}
+KEYS = {"v", "nodes", "streams", "count", "stop", "once", "apart", "beside", "asks", "folds", "cursors", "callees", "lookahead", "rewind", "freeze", "slots", "outs", "looks", "first",
+        "blocks", "kept", "late", "tables", "scratch", "paged", "copy"}
+RULES = {  # what a turn has in it -> which of the rules of the composition matrix it is there for
+    "push": {"stop", "cursors"}, "checked_sum": {"stop", "folds"}, "kept_sum": {"cursors", "folds"}, "zeros": {"folds", "bitops"}, "one_of_two": {"stop", "select"}, "called": {"callees", "cursors"},
+    "asked_first": {"stop", "bitops"}, "until_zero": {"stop", "rewind"}, "looks_ahead": {"lookahead", "select"},
+    "gaps": {"stop", "folds"}, "two_each": {"stop", "cursors"}, "in_place": {"stop", "cursors", "rewind"}, "in_order": {"folds"}, "asked_table": {"stop", "folds", "looks"}, "two_cursors": {"cursors", "folds"},
+}
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.all = json.loads((TOOLS / "fixtures/walker_turns.json").read_text())["turns"]
+
+    def test_shape(self):
+        """Both readers of today take every turn, so a prover may build on them. All numbers in it mean something"""
+        self.assertEqual([x["name"] for x in self.all], list(RULES))
+        self.assertEqual({x["name"] for x in self.all if x["refused"] is None}, set(LOOPS))
+        self.assertEqual(len({x["rule"] for x in self.all}), len(self.all))
+        for x in self.all:
+            with self.subTest(x["name"]):
+                d = x["turn"]
+                nodes, streams = d["nodes"], d["streams"]
+                self.assertEqual((set(x), set(d), d["v"]), ({"name", "rule", "source", "symbols", "turn", "refused"}, KEYS, 2))
+                self.assertEqual(json.loads(json.dumps(d, sort_keys=True)), d)
+                for i, n in enumerate(nodes):
+                    self.assertTrue(all(a < i for a in n["a"]), n)
+                    self.assertEqual(len(n["c"]), {"sum": len(n["a"]) + 1, "const": 1}.get(n["op"], 0), n)
+                self.assertEqual(sorted({n["of"] for n in nodes if n["op"] == "sym"}), list(range(len(x["symbols"]))))
+                used = [g["node"] for k in ("count", "stop") for g in d[k]] + [s["root"] for s in streams] + [n for o in d["outs"] for _, n in o["elements"]] + [n for s in d["slots"] for n in (s["first"], s["form"], s["now"])]
+                used += [f[k] for f in d["folds"] for k in ("node", "mask") if f[k] is not None] + [c["mask"] for c in d["cursors"]] + d["first"]
+                t = coldexit_proofs.Turn(json.dumps(d))
+                self.assertEqual(t.below(used), set(range(len(nodes))), "a formula that nobody needs")
+                loads = {i: t.place(i) for i, n in enumerate(nodes) if n["op"] == "load"}
+                looked_at = [(a["stream"], b) for a in d["asks"] for b in range(a["low"], a["high"])]
+                self.assertEqual(sorted(looked_at), sorted((k, off) for i, (kind, k, off) in loads.items() if kind == "stream" and i in d["first"]))  # all of them have one byte
+                self.assertEqual(bool(d["asks"]), bool(d["stop"]))
+                for a in d["asks"]:
+                    self.assertTrue(a["first_min"] <= a["low"] <= a["sure"] < a["high"] and streams[a["stream"]]["reads"])
+                for guards in ("count", "stop"):
+                    for g in d[guards]:
+                        self.assertEqual(any(nodes[i]["op"] == "load" for i in t.below([g["node"]])), guards == "stop")
+                for c in d["cursors"]:
+                    self.assertEqual((nodes[c["mask"]]["w"], set(c)), (1, {"phi", "unit", "mask", "fresh", "in_place"}))
+                for f in d["folds"]:
+                    self.assertEqual((nodes[f["node"]]["w"], set(f)), (f["width"], {"phi", "op", "width", "node", "mask"}))
+                self.assertEqual({o["cursor"] for o in d["outs"] if "cursor" in o}, set(range(len(d["cursors"]))))
+                phis = [y["phi"] for k in ("slots", "folds", "cursors") for y in d[k]]
+                self.assertEqual(sorted(phis), list(range(len(phis))))
+                has = {k for k in ("stop", "folds", "cursors", "callees", "lookahead", "looks") if d[k]}
+                has |= {"rewind"} if d["rewind"] != "none" else set()
+                has |= {"bitops"} if any(n["op"] in reader.OPS for n in nodes) else set()
+                has |= {"select"} if any(n["op"] == "select" for n in nodes) else set()
+                self.assertEqual(has, RULES[x["name"]])
+                if x["refused"] is None:
+                    self.assertEqual(d["rewind"] == "idempotent", bool(d["stop"]) and not d["folds"] and not d["cursors"] and x["name"] == "until_zero")
+
+    def one(self, x, values, areas, turn, kept):
+        """Turn number `turn`: (does it leave?, {area: {offset: byte}} that it writes, its folds and cursors afterwards, does the loop go on?)"""
+        d, on = x["turn"], reader.OnNumbers()
+        t, symbols = coldexit_proofs.Turn(json.dumps(d)), x["symbols"]
+        base = {s: i + 1 << 32 for i, s in enumerate(symbols) if s in areas}
+
+        def leaf(j, n):
+            if n["op"] == "turn":
+                return turn, 64
+            if n["op"] == "sym":
+                s = symbols[n["of"]]
+                return base.get(s, values.get(s, 0)), n["w"]
+            if n["op"] == "load":
+                kind, k, off = t.place(j)
+                self.assertEqual(kind, "stream")
+                at = value(d["streams"][k]["root"]) + turn * d["streams"][k]["stride"] + off
+                name = next(s for s, b in base.items() if b <= at < b + (1 << 31))
+                return int.from_bytes(bytes(areas[name][at - base[name] + i] for i in range(n["w"] // 8)), "little"), n["w"]
+        memo = {}
+        value = lambda n: t.value(on, n, leaf, memo)[0]  # noqa: E731
+        holds = lambda g: value(g["node"]) == int(g["is"]) if g["kind"] == "fact" else value(g["node"]) < 1 << 63  # noqa: E731
+        if not all(map(holds, d["stop"])):
+            return True, {}, kept, False
+        # A turn that a count ends is the last one: what it still does is the business of the loop itself. Only for the room of a cursor nothing more is done.
+        folds, cursors = [f["phi"] for f in d["folds"]], [c["phi"] for c in d["cursors"]]
+        now, written = dict(kept), {}
+        for o in d["outs"]:
+            s, c = d["streams"][o["stream"]], d["cursors"][o["cursor"]] if "cursor" in o else None
+            if c and not value(c["mask"]):
+                continue
+            to = value(s["root"]) + (kept[c["phi"]] if c else turn * s["stride"])
+            for off, n in o["elements"]:
+                name = next(q for q, b in base.items() if b <= to + off < b + (1 << 31))
+                written.setdefault(name, {})[to + off - base[name]] = value(n)
+        for f in d["folds"]:
+            if f["mask"] is None or value(f["mask"]):
+                self.assertEqual(f["op"], "add")
+                now[f["phi"]] = now[f["phi"]] + value(f["node"]) & (1 << f["width"]) - 1
+        for c in d["cursors"]:
+            now[c["phi"]] += c["unit"] * value(c["mask"])
+        self.assertEqual(set(now), {*folds, *cursors})
+        return False, written, now, all(map(holds, d["count"]))
+
+    def test_each_turn_is_its_loop(self):
+        rng, ways = random.Random("walker"), collections.Counter()
+        for x in self.all:
+            if x["refused"] is not None:
+                continue
+            loop, name = LOOPS[x["name"]], x["name"]
+            phis = sorted([y["phi"] for k in ("folds", "cursors") for y in x["turn"][k]])
+            for _ in range(60):
+                n = rng.randrange(1, 40)
+                a = [rng.choice((0, 255, *range(200, 256))) if rng.random() < 0.05 else rng.randrange(1, 200) for _ in range(n + 4)]
+                a[rng.randrange(n)] = rng.choice((0, 255, 1, 1))
+                values = {"n": n, "k": rng.randrange(256) if name != "asked_first" else rng.randrange(60), "most": rng.randrange(150, 256), "other": rng.randrange(256), "len": 3, "cap": 3 + rng.randrange(n, n + 9) if rng.random() < 0.8 else 3 + rng.randrange(1, n + 1), "a": a}
+                areas = {"a": a, "out": [0] * 80}
+                mine, theirs, state, s = [0] * 80, [0] * 80, dict.fromkeys(phis, 0), [0] * len(phis)
+                for i in range(n):
+                    left, written, state_, more = self.one(x, values, areas, i, state)
+                    if not left and not more and i + 1 < n:  # a count says stop: there may be no room any more. It asks as if every turn had kept something
+                        self.assertEqual((name, i), ("push", values["cap"] - values["len"]))
+                        ways[name, "no room"] += 1
+                        break
+                    try:
+                        loop({"out": theirs}, s, a[i], i, values)
+                        gone = False
+                    except Gone:
+                        gone = True
+                    self.assertEqual(left, gone, (name, i))
+                    if left:
+                        ways[name, "left"] += 1
+                        break
+                    state = state_
+                    for area, bytes_ in written.items():
+                        self.assertEqual(area, "out")
+                        for at, v in bytes_.items():
+                            mine[at] = v
+                    self.assertEqual((mine, [state[p] for p in phis]), (theirs, s), (name, i))
+                    self.assertEqual(more or i + 1 == n, True)
+                    ways[name, "turns"] += 1
+        for x in self.all:
+            if x["refused"] is None:
+                self.assertGreater(ways[x["name"], "turns"], 300, ways)
+                self.assertEqual(ways[x["name"], "left"] > 5, bool(x["turn"]["stop"]), (x["name"], ways))
+        self.assertGreater(ways["push", "no room"], 5)
 
 
 def begin(what):

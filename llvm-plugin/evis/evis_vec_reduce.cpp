@@ -28,8 +28,6 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
-#include "llvm/IR/Verifier.h"
-#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
@@ -38,10 +36,6 @@
 #include "llvm/Transforms/Vectorize/LoopVectorize.h"
 
 using namespace llvm;
-
-namespace evis {
-const char *evisVecSourceKey(); // evis_digests.h
-}
 
 namespace evis::vec::detail {
 
@@ -1043,6 +1037,81 @@ json::Value emitReduceSample(Module &K, const Function &Like, PreparedReduce &S,
   return json::Object{{"name", Name}, {"fold", Fold}, {"lanes", int64_t(W)}, {"numbers", std::move(Nums)}};
 }
 
+namespace {
+struct Survey : SurveyFile {
+  using SurveyFile::SurveyFile;
+  StringMap<SmallVector<std::string, 1>> Compiled; // turn -> for which processors there are samples of it
+};
+
+void look(Survey &X, Function &F, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP) {
+  X.Functions[F.getName().str()] = FP.own(F);
+  const TargetFeatures &Has = TargetFeatures::of(F);
+  if (!allowed(F) || !Has.has(Feat_AVX2))
+    return;
+  const std::string Processor = Has.Cpu + " " + join(Has.Enabled, ",");
+  auto &LI = FAM.getResult<LoopAnalysis>(F);
+  auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+  auto &AA = FAM.getResult<AAManager>(F);
+  DenseMap<const BasicBlock *, int64_t> Number;
+  for (BasicBlock &B : F)
+    Number.try_emplace(&B, int64_t(Number.size()));
+  auto Names = [&](const Value *V) -> json::Value {
+    if (auto *A = dyn_cast<Argument>(V))
+      return json::Object{{"arg", int64_t(A->getArgNo())}};
+    if (auto *I = dyn_cast<Instruction>(V))
+      return json::Object{{"at", json::Array{Number.lookup(I->getParent()), int64_t(std::distance(I->getParent()->begin(), I->getIterator()))}}};
+    if (auto *G = dyn_cast<GlobalValue>(V))
+      return json::Object{{"global", G->getName()}};
+    return json::Object{{"other", "constant"}};
+  };
+  SmallVector<std::pair<BasicBlock *, json::Object>, 4> Mine;
+  for (Loop *L : LI.getLoopsInPreorder()) {
+    if (!L->isInnermost() || LoopGuard::isLowered(*L))
+      continue;
+    LoopSite Site(F, *L, DT, LI, Has, &AA);
+    PreparedReduce S;
+    json::Object O{{"function", F.getName()}, {"header", Number.lookup(L->getHeader())}, {"innermost", true}};
+    if (DebugLoc D = L->getStartLoc())
+      O["source"] = (Twine(D->getFilename()) + ":" + Twine(D->getLine())).str();
+    if (!S.understand(Site)) {
+      O["why"] = Site.Why;
+      (Site.Why == "no reduction" ? X.Refused : X.Loops).push_back(std::move(O));
+      continue;
+    }
+    auto &Known = X.Compiled[S.Turn];
+    auto *Mine_ = find(Known, Processor);
+    const size_t At = size_t(Mine_ - Known.begin());
+    const std::string For = At ? "_p" + std::to_string(At) : "", Samples = S.Turn + For;
+    if (Mine_ == Known.end()) { // many functions share a turn
+      Known.push_back(Processor);
+      json::Array Ks;
+      for (unsigned W : {4u, 8u, 16u, 32u})
+        Ks.push_back(emitReduceSample(X.K, F, S, W, For));
+      X.Turns[Samples] = json::Object{{"blocks", std::move(Ks)}, {"text", S.Text}, {"lanes", entrance(X.K, S, "pare_enter_" + S.Turn.substr(0, 24) + For + "_reduce")}, {"copy", nullptr}};
+    }
+    if (!For.empty())
+      O["samples"] = Samples;
+    json::Object About = S.describe(Names, /*Keep=*/false);
+    json::Array List;
+    for (const json::Value &One : *About.getArray("reductions"))
+      List.push_back(One);
+    for (auto [One, R] : zip_equal(List, S.Reductions))
+      (*One.getAsObject())["exit_kind"] = exitKind(*R.P, *L);
+    O["reductions"] = std::move(List), O["about"] = std::move(About);
+    O["turn"] = S.Turn, O["steps"] = int64_t(S.Steps), O["forks"] = int64_t(S.Forks);
+    Mine.push_back({L->getHeader(), std::move(O)});
+  }
+  if (Mine.empty())
+    return;
+  SmallVector<BasicBlock *> Headers(make_first_range(Mine));
+  auto Theirs = vectorized(F, Headers, FAM);
+  for (auto &[H, O] : Mine) {
+    O["vectorized"] = Theirs.contains(H);
+    X.Loops.push_back(std::move(O));
+  }
+}
+} // namespace
+
 // <OutDir>/reduce/<id>.json and .ll, in the form of the other surveys of Engine A. They have a folder of their own because those who read the others would
 // take these blocks for theirs. Changes nothing.
 //
@@ -1050,105 +1119,19 @@ json::Value emitReduceSample(Module &K, const Function &Like, PreparedReduce &S,
 // turn and is compiled for something else (`target_feature`), its loops need samples of their own: "samples" of such a loop says under which key.
 void surveyReduce(Module &M, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
   AnalysisCacheGuard Clean(M, FAM);
-  Module K("evis-vec-reduce", M.getContext());
-  K.setDataLayout(M.getDataLayout()), K.setTargetTriple(M.getTargetTriple());
-  json::Object Functions, Turns;
-  json::Array Loops;
-  StringMap<SmallVector<std::string, 1>> Compiled; // turn -> for which processors there are samples of it
-  SmallVector<Function *> All; // copies of functions are made on the way
-  for (Function &F : M)
-    if (!F.isDeclaration())
-      All.push_back(&F);
-  for (Function *F : All) {
-    Functions[F->getName().str()] = FP.own(*F);
-    const TargetFeatures &Has = TargetFeatures::of(*F);
-    if (!allowed(*F) || !Has.has(Feat_AVX2))
-      continue;
-    const std::string Processor = Has.Cpu + " " + join(Has.Enabled, ",");
-    auto &LI = FAM.getResult<LoopAnalysis>(*F);
-    auto &DT = FAM.getResult<DominatorTreeAnalysis>(*F);
-    auto &AA = FAM.getResult<AAManager>(*F);
-    DenseMap<const BasicBlock *, int64_t> Number;
-    for (BasicBlock &B : *F)
-      Number.try_emplace(&B, int64_t(Number.size()));
-    auto Names = [&](const Value *V) -> json::Value {
-      if (auto *A = dyn_cast<Argument>(V))
-        return json::Object{{"arg", int64_t(A->getArgNo())}};
-      if (auto *I = dyn_cast<Instruction>(V))
-        return json::Object{{"at", json::Array{Number.lookup(I->getParent()), int64_t(std::distance(I->getParent()->begin(), I->getIterator()))}}};
-      if (auto *G = dyn_cast<GlobalValue>(V))
-        return json::Object{{"global", G->getName()}};
-      return json::Object{{"other", "constant"}};
-    };
-    SmallVector<std::pair<BasicBlock *, json::Object>, 4> Mine;
-    for (Loop *L : LI.getLoopsInPreorder()) {
-      if (!L->isInnermost() || LoopGuard::isLowered(*L))
-        continue;
-      LoopSite Site(*F, *L, DT, LI, Has, &AA);
-      PreparedReduce S;
-      json::Object O{{"function", F->getName()}, {"header", Number.lookup(L->getHeader())}, {"innermost", true}};
-      if (DebugLoc D = L->getStartLoc())
-        O["source"] = (Twine(D->getFilename()) + ":" + Twine(D->getLine())).str();
-      if (!S.understand(Site)) {
-        O["why"] = Site.Why;
-        if (Site.Why != "no reduction")
-          Loops.push_back(std::move(O));
-        continue;
-      }
-      auto &Known = Compiled[S.Turn];
-      auto *Mine_ = find(Known, Processor);
-      const size_t At = size_t(Mine_ - Known.begin());
-      const std::string For = At ? "_p" + std::to_string(At) : "", Samples = S.Turn + For;
-      if (Mine_ == Known.end()) { // many functions share a turn
-        Known.push_back(Processor);
-        json::Array Ks;
-        for (unsigned W : {4u, 8u, 16u, 32u})
-          Ks.push_back(emitReduceSample(K, *F, S, W, For));
-        Turns[Samples] = json::Object{{"blocks", std::move(Ks)}, {"text", S.Text}, {"lanes", entrance(K, S, "pare_enter_" + S.Turn.substr(0, 24) + For + "_reduce")}, {"copy", nullptr}};
-      }
-      if (!For.empty())
-        O["samples"] = Samples;
-      json::Object About = S.describe(Names, /*Keep=*/false);
-      json::Array List;
-      for (const json::Value &X : *About.getArray("reductions"))
-        List.push_back(X);
-      for (auto [X, R] : zip_equal(List, S.Reductions))
-        (*X.getAsObject())["exit_kind"] = exitKind(*R.P, *L);
-      O["reductions"] = std::move(List), O["about"] = std::move(About);
-      O["turn"] = S.Turn, O["steps"] = int64_t(S.Steps), O["forks"] = int64_t(S.Forks);
-      Mine.push_back({L->getHeader(), std::move(O)});
-    }
-    if (Mine.empty())
-      continue;
-    SmallVector<BasicBlock *> Headers(make_first_range(Mine));
-    auto Theirs = vectorized(*F, Headers, FAM);
-    for (auto &[H, O] : Mine) {
-      O["vectorized"] = Theirs.contains(H);
-      Loops.push_back(std::move(O));
-    }
-  }
-  if (Loops.empty())
+  Survey X("evis-vec-reduce", M);
+  for (Function *F : defined(M))
+    look(X, *F, FAM, FP);
+  X.write(Hook, OutDir, "reduce");
+}
+
+void surveyReduceFunction(Function &F, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
+  if (F.isDeclaration())
     return;
-  if (verifyModule(K, &errs()))
-    report_fatal_error("evis vec: a sample of a reduction is broken");
-  SmallString<128> Path(OutDir);
-  sys::path::append(Path, "reduce");
-  if (std::error_code EC = sys::fs::create_directories(Path)) {
-    errs() << "evis vec: " << Path << ": " << EC.message() << "\n";
-    return;
-  }
-  sys::path::append(Path, sha256Hex(M.getModuleIdentifier()).substr(0, 24));
-  json::Object O{{"module", M.getModuleIdentifier()}, {"hook", Hook}, {"kernels", evisVecSourceKey()}, {"functions", std::move(Functions)}, {"loops", std::move(Loops)}, {"turns", std::move(Turns)}};
-  auto Write = [&](const char *End, function_ref<void(raw_ostream &)> What) {
-    std::error_code EC;
-    raw_fd_ostream OS((Path + End).str(), EC);
-    if (EC)
-      errs() << "evis vec: " << Path << End << ": " << EC.message() << "\n";
-    else
-      What(OS);
-  };
-  Write(".ll", [&](raw_ostream &OS) { K.print(OS, nullptr); });
-  Write(".json", [&](raw_ostream &OS) { OS << json::Value(std::move(O)) << "\n"; });
+  AnalysisCacheGuard Clean(F, FAM);
+  Survey X("evis-vec-reduce", *F.getParent());
+  look(X, F, FAM, FP);
+  X.write(Hook, OutDir, "reduce", &F);
 }
 
 // Null, and S.Why, if the loop is not the one that was proved. An entry is one of vec_lanes with "reductions" among its parameters.
