@@ -31,8 +31,9 @@ bool Extractor::terminator(const BasicBlock *B, int Guard, Env &E, DenseMap<Edge
       return false;
     if (E.Loop)
       Uses.push_back({C[0], Guard});
-    Out[Br->getSuccessor(0)].push_back(G.land(Guard, C[0]));
-    Out[Br->getSuccessor(1)].push_back(G.land(Guard, G.lnot(C[0])));
+    int Way = G.path(C[0]);
+    Out[Br->getSuccessor(0)].push_back(G.land(Guard, Way));
+    Out[Br->getSuccessor(1)].push_back(G.land(Guard, G.lnot(Way)));
   } else if (auto *S = dyn_cast<SwitchInst>(T)) {
     Nodes C;
     if (!operand(S->getCondition(), E, C))
@@ -41,7 +42,7 @@ bool Extractor::terminator(const BasicBlock *B, int Guard, Env &E, DenseMap<Edge
       Uses.push_back({C[0], Guard});
     int None = Guard;
     for (auto &Case : S->cases()) {
-      int Eq = G.mk("eq", 1, {C[0], G.cst(Case.getCaseValue()->getValue())});
+      int Eq = G.path(G.mk("eq", 1, {C[0], G.cst(Case.getCaseValue()->getValue())}));
       Out[Case.getCaseSuccessor()].push_back(G.land(Guard, Eq));
       None = G.land(None, G.lnot(Eq));
     }
@@ -64,8 +65,12 @@ bool Extractor::terminator(const BasicBlock *B, int Guard, Env &E, DenseMap<Edge
       Leaves = true;
       if (G.isFalse(C))
         continue;
+      Panic P;
+      if (cold().contains(To))
+        P = panic(To);
+      if (P.Never && steady()) // it is undefined to go there, if nothing before it runs forever
+        Assumes.push_back({G.lnot(C), G.tru()});
       if (Cur) {
-        Panic P = panic(To);
         const Frame *Here = Cur;
         Cur = Cur->Up; // the call that led here is what does not come back
         thrown(*Here->Call, C, P.Callee, P.Effects);
@@ -94,7 +99,7 @@ bool Extractor::mergePhi(const PHINode &P, ArrayRef<std::pair<const BasicBlock *
       Out = V;
     else
       for (size_t J = 0; J < V.size(); ++J)
-        Out[J] = G.ite(It->second, V[J], Out[J], Fl);
+        Out[J] = G.choose(It->second, V[J], Out[J], Fl);
     First = false;
   }
   return !First;
@@ -268,7 +273,11 @@ void Extractor::restore(Checkpoint &&C) {
   EdgeCond = std::move(C.EdgeCond);
   Role = std::move(C.Role);
   RoleNodes = std::move(C.RoleNodes);
-  // Node numbers from Mark on will be given out again.
+  forget(Mark);
+}
+
+// Node numbers from Mark on will be given out again.
+void Extractor::forget(int Mark) {
   auto Stale = [&](int N) { return N >= Mark; };
   auto Purge = [&](auto &Set) {
     SmallVector<int, 32> Drop;
@@ -366,6 +375,12 @@ void Extractor::poisonFacts() {
         Ops.push_back(A->getArgOperand(0));
       for (const Value *V : Ops)
         Work.push_back({V, Guard});
+      if (I.getOpcode() == Instruction::SDiv || I.getOpcode() == Instruction::SRem) { // see `divided`
+        Nodes By;
+        if (operand(I.getOperand(1), Body, By) && By.size() == 1)
+          if (int Minus = G.mk("eq", 1, {By[0], G.cst(APInt::getAllOnes(G[By[0]].W))}); !G.isFalse(Minus))
+            Work.push_back({I.getOperand(0), G.land(Guard, Minus)});
+      }
     }
   }
   unsigned Budget = 2048;
@@ -386,12 +401,16 @@ void Extractor::poisonFacts() {
     }
     for (int X : N) {
       fact(X, Guard);
-      if (G[X].Op == "gep") { // the scaled index is no IR value of its own
-        int Y = G[X].A[1];
-        fact(Y, Guard);
-        for (int Z : SmallVector<int, 3>(G[Y].A.begin(), G[Y].A.end()))
-          if (G[Y].Op == "add" && G[Z].Op == "mul")
-            fact(Z, Guard);
+      if (G[X].Op == "gep") { // the indices, scaled and summed up, are no IR values of their own
+        SmallVector<int, 8> Sums{G[X].A[1]};
+        for (unsigned K = 0; !Sums.empty() && K < 64; ++K) {
+          const Node Y = G[Sums.back()];
+          fact(Sums.pop_back_val(), Guard);
+          if (Y.Op == "add" || Y.Op == "mul")
+            for (int Z : Y.A)
+              if (G[Z].Op == "add" || G[Z].Op == "mul" || G[Z].Op == "trunc")
+                Sums.push_back(Z);
+        }
       }
     }
     for (const Use &U : I->operands())
@@ -417,17 +436,72 @@ void Extractor::poisonFacts() {
   }
 }
 
+// Does nobody but this function get to know where Slot is, apart from the panic itself? What a panic is given is its message, and that is not
+// compared. A message is made of slots that point to each other, so a slot may also hold the address of another one, as long as nobody takes it
+// out again (`Holds`).
+static bool ownSlot(const Value *Slot, bool Holds, SmallDenseMap<const Value *, bool, 8> &Seen) {
+  if (auto [It, New] = Seen.try_emplace(Slot, Holds); !New) {
+    if (It->second || !Holds)
+      return true;
+    It->second = true;
+  }
+  SmallVector<const Value *, 8> Work{Slot};
+  SmallPtrSet<const Value *, 16> Names{Slot};
+  for (unsigned Budget = 256; !Work.empty();)
+    for (const Use &U : Work.pop_back_val()->uses()) {
+      auto *I = dyn_cast<Instruction>(U.getUser());
+      if (!I || !Budget--)
+        return false;
+      if (auto *S = dyn_cast<StoreInst>(I)) {
+        if (U.getOperandNo() == StoreInst::getPointerOperandIndex())
+          continue;
+        const Value *To = getUnderlyingObject(S->getPointerOperand(), 0);
+        if (!isa<AllocaInst>(To) || !ownSlot(To, true, Seen))
+          return false;
+      } else if (isa<GetElementPtrInst, PHINode, SelectInst, BitCastInst>(I)) {
+        if (Names.insert(I).second)
+          Work.push_back(I);
+      } else if (auto *C = dyn_cast<CallBase>(I)) {
+        if (C->doesNotReturn() || isa<LifetimeIntrinsic, DbgInfoIntrinsic>(C) || (isa<MemIntrinsic>(C) && U.getOperandNo() == 0))
+          continue;
+        if (Holds || !C->isDataOperand(&U) || !C->doesNotCapture(C->getDataOperandNo(&U)))
+          return false;
+      } else if (Holds || !isa<LoadInst, ICmpInst>(I)) {
+        return false;
+      }
+    }
+  return true;
+}
+
+// Does every way from B end in `unreachable`, for certain, with nothing on it that could stop the program or leave the function before that?
+static bool undefinedFrom(const BasicBlock *B, unsigned Depth = 0) {
+  if (Depth > 8 || !all_of(make_range(B->begin(), B->getTerminator()->getIterator()), [](const Instruction &I) { return isGuaranteedToTransferExecutionToSuccessor(&I); }))
+    return false;
+  const Instruction *T = B->getTerminator();
+  return isa<UnreachableInst>(T) ||
+         (isa<UncondBrInst, CondBrInst, SwitchInst>(T) && all_of(successors(B), [&](const BasicBlock *S) { return undefinedFrom(S, Depth + 1); }));
+}
+
+// A block that can only end in a panic, or, which is something else, in `unreachable` without one: then it is undefined to go there.
 Extractor::Panic Extractor::panic(const BasicBlock *From) {
   Panic R;
+  bool Bare = false;
+  SmallDenseMap<const Value *, bool, 8> Slots;
   SmallVector<const BasicBlock *, 8> Work{From};
   SmallPtrSet<const BasicBlock *, 8> Seen{From};
   while (!Work.empty()) {
     const BasicBlock *B = Work.pop_back_val();
+    const CallBase *Last = nullptr; // what does not come back
     for (const Instruction &I : *B) {
       auto *C = dyn_cast<CallBase>(&I);
       if (C && C->doesNotReturn()) {
         if (R.Callee.empty())
           R.Callee = C->getCalledFunction() ? C->getCalledFunction()->getName().str() : "<indirect>";
+        Last = C;
+        break;
+      }
+      if (I.isVolatile() || I.isAtomic()) {
+        R.Effects = true;
         continue;
       }
       if (!I.mayWriteToMemory() || isa<LifetimeIntrinsic, AssumeInst, DbgInfoIntrinsic>(I))
@@ -435,18 +509,72 @@ Extractor::Panic Extractor::panic(const BasicBlock *From) {
       const Value *Ptr = getLoadStorePointerOperand(&I);
       if (!Ptr && isa<MemIntrinsic>(I))
         Ptr = cast<MemIntrinsic>(I).getRawDest();
-      if (!Ptr || !isa<AllocaInst>(getUnderlyingObject(Ptr, 0)))
+      const Value *Slot = Ptr ? getUnderlyingObject(Ptr, 0) : nullptr;
+      if (!Slot || !isa<AllocaInst>(Slot) || !ownSlot(Slot, false, Slots))
         R.Effects = true;
     }
-    for (const BasicBlock *S : successors(B))
+    Bare |= !Last && isa<UnreachableInst>(B->getTerminator());
+    for (const BasicBlock *S : successors(B)) {
+      if (Last && (!isa<InvokeInst>(Last) || S == cast<InvokeInst>(Last)->getNormalDest()))
+        continue;
       if (Seen.insert(S).second)
         Work.push_back(S);
+    }
     if (Seen.size() > 64) {
       R.Effects = true;
       break;
     }
   }
+  if (Bare) { // some ways are a panic and others are not, or it is not clear
+    R.Never = undefinedFrom(From);
+    R.Effects |= !R.Never;
+  }
   return R;
+}
+
+// ctlz(x, true) is poison if x is 0. Readers know the number that ctlz(x, false) has there, and they see to it that a freeze of it is not
+// taken for that number. But a result, or a value in memory, is compared as it is. So there the term says what it is: undefined for this x.
+// Only for code without loops, which is all that one function can be exchanged for. Whoever has not asked for undefined values gets no contract
+// if such a value is stored, see `undefinedUses`.
+void Extractor::spellOut() {
+  if (L || none_of(G.N, [](const Node &X) { return X.Flags & Partial; }))
+    return;
+  auto Spelled = [&](int Root, int Guard) {
+    SmallVector<int, 32> Work{Root}, Order;
+    DenseMap<int, int> Now;
+    bool Any = false;
+    while (!Work.empty()) {
+      int N = Work.pop_back_val();
+      if (!Now.try_emplace(N, N).second || G[N].Op == "freeze")
+        continue;
+      Any |= bool(G[N].Flags & Partial);
+      Order.push_back(N);
+      Work.append(G[N].A.begin(), G[N].A.end());
+    }
+    if (!Any)
+      return Root;
+    llvm::sort(Order); // operands come first
+    for (int N : Order) {
+      const Node X = G[N];
+      SmallVector<int, 3> A;
+      for (int Y : X.A)
+        A.push_back(Now.lookup(Y));
+      int R = X.A == Operands(A) ? N : G.mk(X.Op, X.W, A, X.Flags, X.Aux);
+      if (X.Flags & Partial) {
+        int Hole = G.mk("eq", 1, {A[0], G.cst(X.Op == "abs" ? APInt::getSignedMinValue(X.W) : APInt(X.W, 0))});
+        if (!G.isFalse(assuming(Hole, {Guard}, false))) // readers refuse a term that is there, needed or not
+          R = G.ite(Hole, undefined(X.W, false), R);
+      }
+      Now[N] = R;
+    }
+    return defined(Now.lookup(Root), {Guard});
+  };
+  for (Effect &E : Effects)
+    if (E.Store && E.Val >= 0)
+      E.Val = Spelled(E.Val, E.Guard);
+  for (ExitEdge &X : Exits)
+    for (int &V : X.Values)
+      V = Spelled(V, X.Cond);
 }
 
 bool Extractor::run() {
@@ -475,6 +603,10 @@ bool Extractor::run() {
       Collect(&BB);
   Role.assign(Insts.size(), nullptr);
   RoleNodes.resize(Insts.size());
+  if (!DL.isLittleEndian() || DL.getPointerSizeInBits(0) != 64 || DL.getIndexSizeInBits(0) != 64) { // every address and every lane is written for that
+    reject("unsupported_target", "not little-endian with 64-bit pointers");
+    return false;
+  }
   if (Mine > MaxInstructions || Insts.size() > 4 * MaxInstructions) {
     reject("too_large", Twine(Mine) + " instructions");
     return false;
@@ -503,6 +635,7 @@ bool Extractor::run() {
   if (!(L ? runLoop() : Seg ? runSegment() : runAcyclic()))
     return false;
   definedEffects();
+  spellOut();
   for (Effect &E : Effects) {
     if (E.Call >= 0)
       continue;
@@ -579,12 +712,14 @@ void Extractor::summarizeFunction() {
   Summing = false;
   if (!Ok) {
     G.rollback(Before);
+    forget(int(Before));
   }
 }
 
 bool Extractor::summarizeAll() {
   DenseMap<Edge, int> Edges;
   ReversePostOrderTraversal<const Function *> Order(&F);
+  const SmallPtrSet<const BasicBlock *, 16> Runs(Order.begin(), Order.end());
   Ord = 0;
   if (L) {
     Enter = G.fls();
@@ -609,8 +744,12 @@ bool Extractor::summarizeAll() {
           continue; // that edge is never taken
       } else {
         auto It = Edges.find({P, B});
-        if (It == Edges.end())
-          continue; // unreachable predecessor
+        if (It == Edges.end() && !Runs.contains(P))
+          continue; // nobody ever gets there
+        if (It == Edges.end()) { // an edge back that belongs to no loop
+          FunctionFail = "irreducible_cfg";
+          return false;
+        }
         C = It->second;
       }
       In.push_back({P, C});

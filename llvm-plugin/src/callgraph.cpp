@@ -329,7 +329,7 @@ bool Extractor::inlineCall(const CallBase &C, Callee &X, int Guard) {
       if (Out.size() <= J)
         Out.push_back(E.Values[J]);
       else
-        Out[J] = G.ite(E.Guard, E.Values[J], Out[J]);
+        Out[J] = G.choose(E.Guard, E.Values[J], Out[J]);
   }
   for (size_t J = Out.size(); J < W.size(); ++J)
     Out.push_back(G.cst(W[J], 0)); // it always panics, or is not called at all

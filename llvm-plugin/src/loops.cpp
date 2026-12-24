@@ -784,7 +784,7 @@ bool Extractor::liveOuts() {
     bool Direct = false;
     for (const User *U : I->users()) {
       auto *J = dyn_cast<Instruction>(U);
-      if (!J || L->contains(J))
+      if (!J || (L->contains(J) && !Skip.contains(J->getParent()))) // what the fast path leaves to somebody else still needs it
         continue;
       auto *P = dyn_cast<PHINode>(J);
       if (P) {

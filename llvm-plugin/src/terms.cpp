@@ -28,9 +28,51 @@ int Graph::lor(SmallVector<int, 4> L) {
   if (L.empty())
     return fls();
   int R = L[0];
-  for (size_t I = 1; I < L.size(); ++I)
-    R = mk("or", 1, {R, L[I]});
+  for (size_t I = 1; I < L.size(); ++I) {
+    int X = L[I];
+    if (!(*this)[R].Undef && !(*this)[X].Undef)
+      R = mk("or", 1, {R, X});
+    else
+      R = (*this)[R].Undef && !(*this)[X].Undef ? ite(X, tru(), R) : ite(R, tru(), X);
+  }
   return R;
+}
+
+int Graph::land(int A, int B) {
+  if (isFalse(A) || isFalse(B))
+    return fls();
+  if (isTrue(A) || A == B)
+    return B;
+  if (isTrue(B))
+    return A;
+  if (!(*this)[A].Undef && !(*this)[B].Undef)
+    return mk("and", 1, {A, B});
+  return (*this)[A].Undef && !(*this)[B].Undef ? ite(B, A, fls()) : ite(A, B, fls());
+}
+
+int Graph::path(int N, unsigned &Budget) {
+  const Node X = (*this)[N];
+  if (X.W != 1 || !X.Loose || X.A.empty() || !Budget)
+    return N;
+  --Budget;
+  if (X.Op == "not")
+    return lnot(path(X.A[0], Budget));
+  int P, Q;
+  if (both(N, P, Q)) {
+    P = path(P, Budget);
+    return isFalse(P) ? P : land(P, path(Q, Budget));
+  }
+  if (either(N, P, Q)) {
+    P = path(P, Budget);
+    return isTrue(P) ? P : lor({P, path(Q, Budget)});
+  }
+  if (X.Op == "ite" && !(X.Flags & Poisons)) {
+    P = path(X.A[0], Budget);
+    if (isConst(P))
+      return path(isTrue(P) ? X.A[1] : X.A[2], Budget);
+    return choose(P, path(X.A[1], Budget), path(X.A[2], Budget));
+  }
+  return N;
 }
 
 int Graph::merge(int A, int B) {
@@ -38,13 +80,13 @@ int Graph::merge(int A, int B) {
     return A;
   if (complement(A, B))
     return tru();
-  auto IsAnd = [&](int X) { return (*this)[X].Op == "and"; };
-  for (int S = 0; S < 2; ++S, std::swap(A, B)) {
-    if (IsAnd(B) && ((*this)[B].A[0] == A || (*this)[B].A[1] == A))
-      return A; // absorption
-  }
-  if (IsAnd(A) && IsAnd(B)) {
-    int A0 = (*this)[A].A[0], A1 = (*this)[A].A[1], B0 = (*this)[B].A[0], B1 = (*this)[B].A[1];
+  int A0 = -1, A1 = -1, B0 = -1, B1 = -1;
+  const bool AndA = both(A, A0, A1), AndB = both(B, B0, B1);
+  if (AndB && (B0 == A || B1 == A)) // absorption
+    return A;
+  if (AndA && (A0 == B || A1 == B))
+    return B;
+  if (AndA && AndB) {
     if (A0 == B0 && complement(A1, B1))
       return A0;
     if (A1 == B1 && complement(A0, B0))
@@ -53,16 +95,70 @@ int Graph::merge(int A, int B) {
   return -1;
 }
 
+bool Graph::broken(OpName Op, unsigned W, ArrayRef<int> A, unsigned Flags) const {
+  if (!(Flags & Poisons) || !all_of(A, [&](int I) { return isConst(I); }))
+    return false;
+  const APInt &X = (*this)[A[0]].V;
+  if (A.size() == 1) {
+    if (Op == "zext")
+      return (Flags & NNeg) && X.isNegative();
+    return Op == "trunc" && (((Flags & NUW) && X.getActiveBits() > W) || ((Flags & NSW) && X.getSignificantBits() > W));
+  }
+  if (A.size() != 2)
+    return false;
+  const APInt &Y = (*this)[A[1]].V;
+  auto Wraps = [&](auto Unsigned, auto Signed) {
+    bool U = false, S = false;
+    (void)(X.*Unsigned)(Y, U);
+    (void)(X.*Signed)(Y, S);
+    return ((Flags & NUW) && U) || ((Flags & NSW) && S);
+  };
+  using Over = APInt (APInt::*)(const APInt &, bool &) const;
+  if (Op == "add")
+    return Wraps(Over(&APInt::uadd_ov), Over(&APInt::sadd_ov));
+  if (Op == "sub")
+    return Wraps(Over(&APInt::usub_ov), Over(&APInt::ssub_ov));
+  if (Op == "mul")
+    return Wraps(Over(&APInt::umul_ov), Over(&APInt::smul_ov));
+  if (Op == "shl")
+    return Y.uge(W) || Wraps(Over(&APInt::ushl_ov), Over(&APInt::sshl_ov));
+  if (Op == "lshr" || Op == "ashr")
+    return Y.uge(W) || ((Flags & Exact) && X.countr_zero() < Y.getZExtValue());
+  if (Op == "udiv" || Op == "sdiv")
+    return (Flags & Exact) && !Y.isZero() && !(Op == "udiv" ? X.urem(Y) : X.srem(Y)).isZero();
+  if (Op == "or")
+    return (Flags & Disjoint) && X.intersects(Y);
+  if (Op == "gep") { // a number is the address of no object, and moving it by nothing is fine
+    bool U;
+    (void)X.uadd_ov(Y, U);
+    return !Y.isZero() && ((Flags & InBounds) || ((Flags & NUW) && U) || ((Flags & NSW) && U != Y.isNegative()));
+  }
+  return (Flags & SameSign) && X.isNegative() != Y.isNegative(); // comparisons
+}
+
+// The simplest term that says the same. A value that is undef or poison is no number, so whatever can make it one must not get lost: `and` is
+// poison if either side is, also next to a false one, and a `select` is where its condition is. What has flags is only worked out if they hold.
 int Graph::fold(OpName Op, unsigned W, ArrayRef<int> A, unsigned Flags) {
+  auto Loose = [&](int I) { return (*this)[I].Loose; };
   if (Op == "ite") {
     if (isTrue(A[0]))
       return A[1];
     if (isFalse(A[0]))
       return A[2];
-    if (A[1] == A[2])
+    if (A[1] == A[2] && !Loose(A[0]))
       return A[1];
-    if (W == 1) {
+    if (!Loose(A[0]) && !(Flags & Poisons)) // the same question twice has the same answer
+      for (unsigned I = 1; I < 3; ++I)
+        if (const Node &X = (*this)[A[I]]; X.Op == "ite" && X.A[0] == A[0])
+          return I == 1 ? ite(A[0], X.A[1], A[2], Flags) : ite(A[0], A[1], X.A[2], Flags);
+    if (W == 1 && !(Flags & Poisons)) {
       int C = A[0], X = A[1], Y = A[2];
+      if (isTrue(X) && isFalse(Y))
+        return C;
+      if (isFalse(X) && isTrue(Y))
+        return lnot(C);
+      if ((*this)[C].Undef || (*this)[X].Undef || (*this)[Y].Undef)
+        return -1; // an arm that is not taken does not count here, and it does below `and` and `or`
       if (isTrue(X))
         return mk("or", 1, {C, Y});
       if (isFalse(X))
@@ -80,10 +176,12 @@ int Graph::fold(OpName Op, unsigned W, ArrayRef<int> A, unsigned Flags) {
     return (*this)[A[0]].Op == "not" ? (*this)[A[0]].A[0] : -1;
   }
   if (A.size() == 1) {
-    if (Op == "trunc" && (*this)[A[0]].Op == "zext" && (*this)[(*this)[A[0]].A[0]].W == W)
+    if (Op == "trunc" && !(Flags & NSW) && (*this)[A[0]].Op == "zext" && !((*this)[A[0]].Flags & NNeg) && (*this)[(*this)[A[0]].A[0]].W == W)
       return (*this)[A[0]].A[0];
     if (!isConst(A[0]))
       return ((Op == "zext" || Op == "sext" || Op == "trunc") && (*this)[A[0]].W == W) ? A[0] : -1;
+    if (broken(Op, W, A, Flags))
+      return -1;
     const APInt V = (*this)[A[0]].V;
     if (Op == "zext")
       return cst(V.zext(W));
@@ -107,6 +205,8 @@ int Graph::fold(OpName Op, unsigned W, ArrayRef<int> A, unsigned Flags) {
     return lnot(mk(Op == "ule" ? OpName("ult") : OpName("slt"), 1, {Q, P}, Flags));
   bool C0 = isConst(A[0]), C1 = isConst(A[1]);
   if (C0 && C1) {
+    if (broken(Op, W, A, Flags))
+      return -1;
     const APInt X = (*this)[A[0]].V, Y = (*this)[A[1]].V;
     auto B = [&](bool R) { return cst(1, R); };
     if (Op == "add" || Op == "gep")
@@ -135,11 +235,11 @@ int Graph::fold(OpName Op, unsigned W, ArrayRef<int> A, unsigned Flags) {
       return B(X.slt(Y));
     return -1;
   }
-  if (Op == "eq" && (*this)[P].Op == "ite" && ((*this)[P].A[1] == Q || (*this)[P].A[2] == Q)) {
+  if (Op == "eq" && !(Flags & Poisons) && !Loose(Q) && (*this)[P].Op == "ite" && ((*this)[P].A[1] == Q || (*this)[P].A[2] == Q)) {
     int C = (*this)[P].A[0], X = (*this)[P].A[1], Y = (*this)[P].A[2]; // which of two pointers is it
     return X == Q ? ite(C, tru(), mk("eq", 1, {Y, Q})) : ite(C, mk("eq", 1, {X, Q}), tru());
   }
-  if (Op == "eq" && C1 && (*this)[P].Op == "ite") {
+  if (Op == "eq" && !(Flags & Poisons) && C1 && (*this)[P].Op == "ite") {
     int C = (*this)[P].A[0], X = (*this)[P].A[1], Y = (*this)[P].A[2];
     if (isConst(X) || isConst(Y)) { // a null check on an Option decides which arm was taken
       int E = mk("eq", 1, {X, Q}), N = mk("eq", 1, {Y, Q});
@@ -150,19 +250,19 @@ int Graph::fold(OpName Op, unsigned W, ArrayRef<int> A, unsigned Flags) {
     int K = C0 ? A[0] : C1 ? A[1] : -1, O = C0 ? A[1] : A[0];
     if (K >= 0) {
       bool One = (*this)[K].V.isOne();
-      if (Op == "and")
-        return One ? O : K;
-      if (Op == "or")
-        return One ? K : O;
-      return One ? mk("not", 1, {O}) : O;
+      if (Op == "xor")
+        return One ? mk("not", 1, {O}) : O;
+      if (One == (Op == "and"))
+        return O;
+      return Loose(O) || (Flags & Poisons) ? -1 : K;
     }
-    if (A[0] == A[1] && Op != "xor")
+    if (A[0] == A[1] && Op != "xor" && !(Flags & Poisons))
       return A[0];
   }
   if (C1 && (*this)[A[1]].V.isZero() && !Flags &&
       (Op == "add" || Op == "sub" || Op == "or" || Op == "xor" || Op == "shl" || Op == "lshr" || Op == "ashr"))
     return A[0];
-  if (C1 && (*this)[A[1]].V.isZero() && Op == "gep")
+  if (C1 && (*this)[A[1]].V.isZero() && Op == "gep") // whatever the flags: a step of nothing wraps nowhere, and is in bounds of anything
     return A[0];
   return -1;
 }
@@ -301,7 +401,7 @@ APInt Extractor::top(int N, unsigned Depth) {
   return All;
 }
 
-// The literals of a conjunction, looking through and / not-or.
+// The literals of a conjunction, looking through and / not-or, and through what `land` and `lor` make of them.
 SmallVector<int, 8> Extractor::conjuncts(ArrayRef<int> True) {
   SmallVector<int, 8> Work(True.begin(), True.end()), Out;
   SmallDenseSet<int, 16> Seen;
@@ -309,11 +409,10 @@ SmallVector<int, 8> Extractor::conjuncts(ArrayRef<int> True) {
     int C = Work.pop_back_val();
     if (C < 0 || G.isConst(C) || !Seen.insert(C).second)
       continue;
-    int X = G[C].Op == "not" ? G[C].A[0] : -1;
-    if (G[C].Op == "and") {
-      Work.append(G[C].A.begin(), G[C].A.end());
-    } else if (X >= 0 && G[X].Op == "or") {
-      int P = G[X].A[0], Q = G[X].A[1];
+    int X = G[C].Op == "not" ? G[C].A[0] : -1, P, Q;
+    if (G.both(C, P, Q)) {
+      Work.append({P, Q});
+    } else if (X >= 0 && G.either(X, P, Q)) {
       Work.push_back(G.lnot(P));
       Work.push_back(G.lnot(Q));
     } else {
@@ -355,7 +454,8 @@ int Extractor::rebuild(int N, unsigned &Budget, bool Narrow) {
   return R;
 }
 
-// N without the undefined values that nobody can see: what counts only under a condition is simplified under it.
+// N without the undefined values that nobody can see: what counts only under a condition is simplified under it. That is the arm of an `ite`,
+// and nothing else: `and` and `or` are undefined where one side is, whatever the other one says.
 // The result is N wherever all of True hold. Only for terms with an undefined value in them, others stay as they are.
 int Extractor::defined(int N, ArrayRef<int> True) {
   unsigned Budget = 64;
@@ -373,20 +473,13 @@ int Extractor::definedUnder(int N, ArrayRef<int> True, unsigned &Budget) {
   OpName Op = X.Op;
   auto Under = [&](int M, int C) { return definedUnder(M, C, Budget); };
   SmallVector<int, 3> A(X.A.begin(), X.A.end());
-  bool Junction = X.W == 1 && (Op == "and" || Op == "or");
-  if (Junction && mentionsUndef(A[0]) && !mentionsUndef(A[1])) {
-    A[0] = Under(A[0], Op == "and" ? A[1] : G.lnot(A[1]));
+  A[0] = definedUnder(A[0], {}, Budget);
+  if (Op == "ite") {
+    A[1] = Under(A[1], A[0]);
+    A[2] = Under(A[2], G.lnot(A[0]));
   } else {
-    A[0] = definedUnder(A[0], {}, Budget);
-    if (Op == "ite") {
-      A[1] = Under(A[1], A[0]);
-      A[2] = Under(A[2], G.lnot(A[0]));
-    } else if (Junction) {
-      A[1] = Under(A[1], Op == "and" ? A[0] : G.lnot(A[0]));
-    } else {
-      for (size_t I = 1; I < A.size(); ++I)
-        A[I] = definedUnder(A[I], {}, Budget);
-    }
+    for (size_t I = 1; I < A.size(); ++I)
+      A[I] = definedUnder(A[I], {}, Budget);
   }
   return G.mk(X.Op, X.W, A, X.Flags, X.Aux);
 }
@@ -406,6 +499,10 @@ void Extractor::definedEffects() {
   }
   for (ExitEdge &X : Exits)
     X.Cond = defined(X.Cond);
+  for (auto &[N, Guard] : Assumes) {
+    Guard = defined(Guard);
+    N = defined(N, {Guard});
+  }
 }
 
 void Extractor::undefinedUses() {
@@ -455,11 +552,12 @@ bool Extractor::hasUndef() {
 SmallVector<int, 8> Extractor::implied(int N, unsigned Depth) {
   SmallVector<int, 8> Out;
   for (int C : conjuncts({N})) {
-    if (G[C].Op != "or" || Depth >= 6) {
+    int A, B;
+    if (!G.either(C, A, B) || Depth >= 6) {
       Out.push_back(C);
       continue;
     }
-    SmallVector<int, 8> P = implied(G[C].A[0], Depth + 1), Q = implied(G[C].A[1], Depth + 1);
+    SmallVector<int, 8> P = implied(A, Depth + 1), Q = implied(B, Depth + 1);
     for (int X : P)
       if (is_contained(Q, X))
         Out.push_back(X);
@@ -493,6 +591,11 @@ unsigned Extractor::lowZeros(int N, unsigned Depth) {
   if (Op == "zext" || Op == "sext" || Op == "trunc")
     return std::min(Of(0), X.W);
   return 0;
+}
+
+unsigned wrapFlags(const Value &V) {
+  auto *O = dyn_cast<OverflowingBinaryOperator>(&V);
+  return O ? (O->hasNoUnsignedWrap() ? NUW : 0u) | (O->hasNoSignedWrap() ? NSW : 0u) : 0u;
 }
 
 unsigned fastMath(const Value &V) {

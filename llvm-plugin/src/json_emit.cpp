@@ -33,6 +33,7 @@ void Extractor::writeNodes(Json &J) {
       {NUW, "nuw"}, {NSW, "nsw"}, {Exact, "exact"}, {Disjoint, "disjoint"},
       {NNeg, "nneg"}, {SameSign, "samesign"}, {InBounds, "inbounds"}, {MaybeUndef, "maybe_undef"}};
   constexpr unsigned Plain = NUW | NSW | Exact | Disjoint | NNeg | SameSign | InBounds | MaybeUndef;
+  constexpr unsigned Float = Ieee | NNaN | NInf | NSZ | ARcp | Contract | AFn | Reassoc;
   J.attributeArray("nodes", [&] {
     for (const Node &X : G.N) // this and the roles are most of the output
       J.object([&] {
@@ -67,7 +68,7 @@ void Extractor::writeNodes(Json &J) {
           J.attribute("pred", CmpInst::getPredicateName(CmpInst::Predicate(X.Aux)));
         else if (X.Aux >= 0)
           J.attribute("x", X.Aux);
-        if (X.Flags & ~Plain)
+        if (X.Flags & Float)
           fastMathList(J, X.Flags);
         if (X.Flags & Plain)
           J.attributeArray("f", [&] {
@@ -101,15 +102,16 @@ void Extractor::pointerAttributes(Json &J, const Value *V, bool Holds) {
     return;
   if (!Holds) // whoever says so leaves out writeRange as well
     J.attribute("noundef", neverPoison(*this, V));
-  Holds &= isGuaranteedNotToBeUndefOrPoison(V);
+  Holds &= wellDefined(V);
+  const bool Promise = isa<Argument, LoadInst, CallBase>(V);
   bool CanBeNull = true, CanBeFreed = true;
   uint64_t D = V->getPointerDereferenceableBytes(DL, CanBeNull, &CanBeFreed);
-  if (CanBeFreed && (L || Seg)) // the promise is about the start of the function, and the region starts later
+  if ((Promise && !Holds) || (CanBeFreed && (L || Seg || !Calls.empty()))) // it is about the start of the function, and the region starts later
     D = 0;
+  D = std::min<uint64_t>(D, INT64_MAX);
   J.attribute("dereferenceable", int64_t(CanBeNull ? 0 : D));
   J.attribute("dereferenceable_or_null", int64_t(CanBeNull ? D : 0));
   J.attribute("can_be_freed", V->canBeFreed()); // LLVM itself takes dereferenceable to hold in the whole function anyway
-  bool Promise = isa<Argument, LoadInst, CallBase>(V);
   J.attribute("align", Promise && !Holds ? int64_t(1) : int64_t(V->getPointerAlignment(DL).value()));
   bool NoAlias = false, NonNull = false, ReadOnly = false, WriteOnly = false;
   if (auto *A = dyn_cast<Argument>(V)) {
@@ -272,7 +274,7 @@ void Extractor::writeRange(Json &J, const Value *V) {
     if (A ? A->hasNonNullAttr(/*AllowUndefOrPoison=*/true) : C ? C->isReturnNonNull() : I && I->hasMetadata(LLVMContext::MD_nonnull))
       R = ConstantRange(APInt(64, 1), APInt(64, 0));
   }
-  if (R)
+  if (R && !R->isFullSet() && !R->isEmptySet())
     J.attributeArray("range", [&] {
       J.value(toString(R->getLower(), 10, false));
       J.value(toString(R->getUpper(), 10, false));
@@ -735,7 +737,7 @@ void Extractor::writeExits(Json &J) {
         if (Never) {
           Panic P = X.Thrown ? Panic{X.Callee, X.Acts} : panic(X.To);
           J.attribute("noreturn_callee", P.Callee);
-          J.attribute("effects_on_the_way", P.Effects);
+          J.attribute("effects_on_the_way", P.Effects || (P.Never && !steady())); // see `terminator`
         }
         if (X.Thrown)
           J.attribute("in_call", InstId.lookup(X.Thrown));
