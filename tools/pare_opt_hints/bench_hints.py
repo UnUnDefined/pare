@@ -69,10 +69,10 @@ def export(split):
     shutil.copy(rb.HERE / f"{split}.lock", work / "bin/Cargo.lock")
 
 
-def cargo(cwd, arm, work, target, manifest=None, verb=("build", "--release"), jobs=1, options=FLAGS):
+def cargo(cwd, arm, work, target, manifest=None, verb=("build", "--release"), jobs=1, options=None):
     """`work` receives what the plugins write."""
     env = build.environment(arm, work, manifest)
-    env.update(CARGO_TARGET_DIR=str(target), CARGO_INCREMENTAL="0", RUSTFLAGS=" ".join([*build.flags(arm), *options]), **layouts.variable())
+    env.update(CARGO_TARGET_DIR=str(target), CARGO_INCREMENTAL="0", RUSTFLAGS=" ".join([*build.flags(arm), *(FLAGS if options is None else options)]), **layouts.variable())
     return subprocess.run(["cargo", *verb, "--offline", f"-j{jobs}", "--target", rb.TRIPLE], cwd=cwd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
 
