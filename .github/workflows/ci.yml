@@ -48,13 +48,3 @@ jobs:
       - run: cargo build --release --locked --bins
       - name: Compile and import every module
         run: python3 -B tools/test_imports.py
-      - name: IR layer
-        run: python3 -B tools/test_pare_tv_flow.py
-      - name: Solver boundary
-        run: python3 -B tools/test_pare_tv_solver.py
-      - name: Slice facts
-        run: python3 -B tools/test_pare_inline_vec.py
-      - name: Driver units and codegen
-        run: python3 -B tools/test_pare_iter15_driver_e2e.py Units Codegen
-      - name: Machine-code optimizer
-        run: python3 -B tools/test_pare_x86opt.py

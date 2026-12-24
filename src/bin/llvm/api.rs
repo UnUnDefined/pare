@@ -150,7 +150,7 @@ impl Api {
                     .into());
             }
             let api = Self::load(handle)?;
-            // Match pare_tv. Distinct rustc locals can share a 1024-byte prefix.
+            // Distinct rustc locals can share a 1024-byte prefix.
             static OPTIONS: std::sync::Once = std::sync::Once::new();
             OPTIONS.call_once(|| {
                 let args = [

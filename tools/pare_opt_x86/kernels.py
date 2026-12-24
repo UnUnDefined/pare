@@ -1,5 +1,6 @@
 """The assembly of Engine B, read from the source of the plugin, so that there is only one text: llvm-plugin/evis/evis_seq_kernels.inc, which
 libevis.so is built from. pare_x86_lower.cpp has the same texts, and refuses a plan if they are not the same: `digest` goes over all of them."""
+import contextlib
 import functools
 import hashlib
 import json
@@ -52,14 +53,26 @@ def accepts_digest(h):
 
 
 def libevis(use_evis=None):
-    """Path of libevis.so if it is asked for, by the caller or with EVIS_USE_LIBEVIS=1, else None. EVIS_PLUGIN names another file. If it is not
+    """Path of libevis.so, or None if the caller or EVIS_USE_LIBEVIS=0 asks for the older plugin. EVIS_PLUGIN names another file. If it is not
     there, that is an error: proofs about the kernels of the old plugin would say nothing about those of libevis.so."""
-    if not (os.environ.get("EVIS_USE_LIBEVIS") == "1" if use_evis is None else use_evis):
+    if not (os.environ.get("EVIS_USE_LIBEVIS", "1") != "0" if use_evis is None else use_evis):
         return None
     p = Path(os.environ.get("EVIS_PLUGIN") or ROOT / "target/evis/libevis.so")
     if not p.is_file():
-        raise SystemExit(f"{p} is asked for and not there. Build it with: bash {EVIS_BUILD}")
+        raise SystemExit(f"{p} is not there. Build it with: bash {EVIS_BUILD}")
     return str(p.resolve())
+
+
+@contextlib.contextmanager
+def old_plugin():
+    """For whoever loads libpare_x86_lower.so. The kernels written in IR are other machine code in libevis.so, so what is proved about one
+    plugin says nothing about the other. In here plans and proofs are about the old one."""
+    before = os.environ.get("EVIS_USE_LIBEVIS")
+    os.environ["EVIS_USE_LIBEVIS"] = "0"
+    try:
+        yield
+    finally:
+        os.environ.pop("EVIS_USE_LIBEVIS") if before is None else os.environ.__setitem__("EVIS_USE_LIBEVIS", before)
 
 
 def scan_text(name):

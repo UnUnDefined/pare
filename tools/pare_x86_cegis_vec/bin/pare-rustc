@@ -1,8 +1,0 @@
-#!/bin/sh
-# Standalone entry point for the unified mode. Leave legacy invocations alone.
-set -eu
-root=${PARE_ROOT:-$(CDPATH='' cd -- "$(dirname -- "$0")/../../.." && pwd)}
-if [ "${PARE_AUTO:-0}" = 1 ] || [ "${PARE_CEGIS_VEC:-0}" = 1 ]; then
-    export PARE_ENABLE="${PARE_ENABLE:-1}" PARE_MODE="${PARE_MODE:-ir}"
-fi
-exec "${PARE_BIN_DIR:-$root/target/release}/pare-rustc" "$@"

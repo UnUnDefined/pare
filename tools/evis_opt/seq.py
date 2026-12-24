@@ -24,7 +24,7 @@ TURNS = 16  # fewer pushes than this do not go through the vector copy
 
 def candidates(contracts, survey, workers=1):
     ctx, survey, workers = _context.load(contracts), Path(survey), max(1, workers)
-    with tempfile.TemporaryDirectory(prefix="evis-seq-") as d, _context.environment(EVIS_USE_LIBEVIS="1" if _context.plugin() else None):
+    with tempfile.TemporaryDirectory(prefix="evis-seq-") as d, _context.environment(EVIS_USE_LIBEVIS="1" if _context.plugin() else "0"):
         return [*kernels(ctx, survey, Path(d), workers), *parsers(ctx, survey, Path(d), workers), *prefixes(ctx, survey, workers)]
 
 

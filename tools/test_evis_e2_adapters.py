@@ -288,7 +288,7 @@ class Seq(Case):
             self.assertEqual(make.calls, [])  # it would have proved all kernels first
             self.write(reads("f", 1))
             self.assertEqual(len(seq.candidates(self.contracts, self.survey)), 1)
-        self.assertEqual((make.calls[0]["libevis"], os.environ["EVIS_USE_LIBEVIS"]), (None, "1"))
+        self.assertEqual((make.calls[0]["libevis"], os.environ["EVIS_USE_LIBEVIS"]), ("0", "1"))
 
     def test_a_survey_of_another_plugin_ends_it(self):
         from pare_opt_x86 import planner

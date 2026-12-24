@@ -25,6 +25,7 @@ import collections
 import ctypes
 import hashlib
 import json
+import os
 import signal
 import sys
 from pathlib import Path
@@ -423,6 +424,7 @@ def main(argv):
     a.add_argument("survey")
     a.add_argument("-o", default=None)
     a = a.parse_args(argv)
+    os.environ.setdefault("EVIS_USE_LIBEVIS", "0")  # the plan written here is for the old plugin
     entries, evidence, refused = make(a.contracts, a.survey)
     for e in entries:
         x = evidence[e["proof"]]

@@ -88,8 +88,9 @@ def legacy_ready():
     """Are the kernels of tools/pare_opt_x86 proved in this checkout, by the code that is there now?"""
     if not (driver.ROOT / "target/pare-opt-x86/kernel_proofs.json").exists():
         return False
-    from pare_opt_x86 import proofs
-    return json.loads((proofs.OUT / "kernel_proofs.json").read_text())["key"] == proofs.together(proofs.TASKS)
+    from pare_opt_x86 import kernels, proofs
+    with kernels.old_plugin():
+        return json.loads((proofs.OUT / "kernel_proofs.json").read_text())["key"] == proofs.together(proofs.TASKS)
 
 
 def with_legacy(source, flags, work):

@@ -72,40 +72,30 @@ CLOSED = re.compile("|".join(("val" + "[3-9]", "seal" + "ed")), re.I)  # files w
 # A suite that is not in here runs whole.
 FAST = {
     "test_pare_canonical_cache": ("Twins", "Near", "Mapping", "Questions", "Stored"),
-    "test_pare_cegis_vec_e2e": None,
     "test_pare_clang": ("Guards",),
     "test_pare_contract": ("Verifier", "RedTeam", "Schema"),
     "test_pare_contract_cpp_ext": None,
     "test_pare_crc64_wd": ("Definition",),
     "test_pare_float_laws": ("Encoders",),
     "test_pare_independent_smt": None,
-    "test_pare_inline_vec_e2e": None,
-    "test_pare_iter15_driver_e2e": ("Units", "Codegen"),
-    "test_pare_loopsynth_e2e": None,
     "test_pare_math_ir_rewrite": ("MathIrSoundness",),
-    "test_pare_mathsynth_driver_e2e": None,
     "test_pare_mixers_varlen": None,
     "test_pare_opt_hints": ("NothingAsked", "BothLayers", "Layouts"),
     "test_pare_opt_parsers": None,
     "test_pare_opt_pixel": None,
-    "test_pare_opt_synth": ("Programs", "Tier1", "Census"),
     "test_pare_opt_vec": None,
     "test_pare_opt_x86": ("Refusals",),
     "test_pare_opt_x86_ext": None,
     "test_pare_scan_fast": None,  # compares contracts of the whole corpus, which a new checkout does not have
-    "test_pare_showcase": ("Numbers", "Outputs"),
     "test_pare_soundness_wd": None,
     "test_pare_std_summaries": None,
     "test_pare_thinlto": None,
-    "test_pare_tv_solver": ("WorkerTests", "CacheTests"),
     "test_pare_x86_audit": None,
-    "test_pare_x86_cegis_vec": ("TestInlineProofs",),
     "test_pare_x86_codec_opt": ("Tables", "Hygiene", "Model"),
     "test_pare_x86_core": ("Structure", "Features", "Strings", "Elf", "Solver"),
-    "test_pare_x86_loopsynth": ("TestDetectorAndFeatureGating", "TestIRTranslation"),
+    "test_pare_x86_loopsynth": ("TestDetectorAndFeatureGating", "TestQueryWorker"),
     "test_pare_x86_math_synth": ("TestGroupAGf2AndSymbolicExtraction", "TestGroupBIrLifters"),
     "test_pare_x86_model_engine": None,
-    "test_pare_x86opt": ("LayoutTraps", "SolverTraps", "EngineTraps"),
 }
 
 
@@ -117,7 +107,7 @@ FOLDERS = {
     "test_evis_seq_plugin": ({"EVIS_SEQ_TEST_WORK": "target/e1-seq-test-{}"}, "import test_evis_seq_plugin as t; t.plugin()"),
     "test_pare_contract": ({}, ""),  # the class it is asked for is in the name of its folder
     "test_pare_opt_parsers_gate": ({"PARE_PARSERS_WORK": "target/pare-parsers-gate-test-{}"}, ""),
-    "test_pare_opt_x86_v3_crc": ({}, "from pare_opt_x86 import proofs; proofs.ensure()"),  # folders with the names of the classes
+    "test_pare_opt_x86_v3_crc": ({}, "import test_pare_opt_x86_v3_crc as t; t.proofs.ensure()"),  # folders with the names of the classes
 }
 ASKED = {"test_pare_contract": ".{}."}  # how to ask for one class, if not by its name. This one takes any part of the name of a test
 

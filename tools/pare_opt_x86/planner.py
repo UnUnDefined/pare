@@ -10,6 +10,7 @@ import collections
 import contextlib
 import hashlib
 import json
+import os
 import re
 import signal
 import sys
@@ -583,6 +584,7 @@ def main(argv):
     a.add_argument("contracts"), a.add_argument("survey"), a.add_argument("plan")
     a.add_argument("--workers", type=int, default=2)
     a = a.parse_args(argv)
+    os.environ.setdefault("EVIS_USE_LIBEVIS", "0")  # the plan written here is for the old plugin
     entries, evidence, refused = make(a.contracts, a.survey, a.workers)
     kernels.write_plan(a.plan, entries)
     Path(a.plan).with_suffix(".proofs.json").write_text(json.dumps(evidence, indent=1))

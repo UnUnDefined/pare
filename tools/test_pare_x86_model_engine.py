@@ -6,8 +6,7 @@ and `antt-core --allow-native-ext nat --hashes` with `axioms: none` and `0` hole
 
 1. Bitwise & Memory ProgEq AnTT Prover (Deliverable 1):
    - Zero-axiom `BitwiseLib` + `MemLib` verification & SHA-256 hashes
-   - 77/77 (100.0%) re-certification of Fable's previously refused Train-50 obligations
-     in `certs/x86opt_certs.json` (unlocking all 165/165 Train-50 rewrites!)
+   - A small certificate store, written here: only its refused obligations are loaded and replayed
    - 12/12 individual adversarial false bitwise/flag/memory rewrite traps MUST fail AnTT!
 2. Arbitrary-Length (`∀ n : Nat`) Inductive Loop Theorem Engine (Deliverable 2):
    - Zero-axiom `LoopPrelude` verification & SHA-256 hashes
@@ -27,7 +26,7 @@ and `antt-core --allow-native-ext nat --hashes` with `axioms: none` and `0` hole
    - 48/48 zero-axiom AnTT capability & equivalence theorems verified via `antt-core --hashes`
    - `uiCA -arch RKL` cycles/element & real host i9-14900K native execution speedups!
 
-Strict ML data-split hygiene: Train-50 ONLY (`certs/x86opt_certs.json`).
+Strict ML data-split hygiene: Train-50 ONLY.
 """
 
 from __future__ import annotations
@@ -45,7 +44,6 @@ from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
-CERTS_JSON = REPO_ROOT / "certs" / "x86opt_certs.json"
 
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
@@ -110,7 +108,7 @@ FULL_THEOREM_DOC = REPO_ROOT / "docs" / "tierA_adx_add_carry_theorem.md"
 
 # Self-contained diverse x86-64 fixture covering ALL strategies (`refl`, `simp_grind`,
 # `reflect_bits`, `grind_all`, and `prog_bisim` memory effect-tree bisimulation)
-# without brittle dependence on historical refusal counts in `certs/x86opt_certs.json` (P2).
+# without a store of certificates.
 DIVERSE_FIXTURE_JOBS: tuple[RewriteJob, ...] = (
     # Pure `refl`: cmov + redundant mov
     RewriteJob(
@@ -288,22 +286,32 @@ def tearDownModule() -> None:
 # ---------------------------------------------------------------------------
 
 
+def small_store(path: Path) -> Path:
+    """A certificate store in the format of the old machine-code optimizer: two refused obligations and an accepted one."""
+    fields = ("before", "after", "asm_before", "asm_after", "live_out", "features", "kind")
+    path.write_text(json.dumps({"certs": {
+        job.key: {**{k: getattr(job, k) for k in fields}, "verdict": verdict}
+        for job, verdict in zip(DIVERSE_FIXTURE_JOBS, ("refused", "accepted", "refused"))
+    }}), encoding="utf8")
+    return path
+
+
 class TestBitwiseProver(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cdir = _SharedCache.get()
+        store = small_store(cdir / "small_store.json")
         cls.lib_res = verify_bitwise_library(jobs=1, cache_dir=cdir)
         cls.fixture_res = certify_batch(
             DIVERSE_FIXTURE_JOBS, verify_core=True, jobs=1, cache_dir=cdir
         )
-        cls.refused_jobs = load_refused_x86opt_jobs(CERTS_JSON)
+        cls.refused_jobs = load_refused_x86opt_jobs(store)
         cls.replay_res = replay_x86opt_refused(
-            CERTS_JSON, verify_core=True, jobs=1, cache_dir=cdir
+            store, verify_core=True, jobs=1, cache_dir=cdir
         )
 
     def test_01_antt_and_x86_model_available(self):
         self.assertTrue(eng.available(), "antt, antt-core, and Anthropic x86-model must be installed")
-        self.assertTrue(CERTS_JSON.is_file(), f"Train-50 certs file missing: {CERTS_JSON}")
 
     def test_02_bitwise_library_zero_axioms_and_hashes(self):
         self.assertTrue(self.lib_res.passed)
@@ -315,22 +323,13 @@ class TestBitwiseProver(unittest.TestCase):
         for sym, h in self.lib_res.statement_hashes.items():
             self.assertRegex(h, SHA256_RE, f"Invalid SHA-256 hash for {sym}: {h}")
 
-    def test_03_live_store_structure_and_refused_loader(self):
-        raw = json.loads(CERTS_JSON.read_text(encoding="utf8"))
-        certs = raw["certs"]
-        accepted_in_file = [e for e in certs.values() if e.get("verdict") == "accepted"]
-        refused_in_file = [e for e in certs.values() if e.get("verdict") == "refused"]
-        self.assertGreater(len(accepted_in_file), 400)
-        self.assertEqual(len(self.refused_jobs), len(refused_in_file))
-        for e in accepted_in_file:
-            self.assertEqual(e.get("axioms"), "none")
+    def test_03_store_loader_takes_only_the_refused(self):
+        first, _, third = DIVERSE_FIXTURE_JOBS[:3]
+        self.assertEqual([(j.key, j.before, j.after) for j in self.refused_jobs], [(j.key, j.before, j.after) for j in (first, third)])
 
-    def test_04_live_store_replay_consistent_and_zero_axioms(self):
+    def test_04_store_replay_certifies_all_with_zero_axioms(self):
         self.assertEqual(self.replay_res["total_previously_refused"], len(self.refused_jobs))
-        self.assertEqual(
-            self.replay_res["now_certified"] + self.replay_res["still_refused"],
-            self.replay_res["total_previously_refused"],
-        )
+        self.assertEqual((self.replay_res["now_certified"], self.replay_res["still_refused"]), (2, 0))
         self.assertEqual(self.replay_res["axioms"], "none")
         self.assertEqual(self.replay_res["holes"], 0)
         for key, rec in self.replay_res["results"].items():

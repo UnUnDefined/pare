@@ -51,7 +51,7 @@ def run_text(name):
 
 
 def plugin(out=None, *flags, use_evis=None):
-    """Path of the plugin, built if its source changed. With EVIS_USE_LIBEVIS=1 that of libevis.so, unless a build of its own is asked for."""
+    """Path of libevis.so. With EVIS_USE_LIBEVIS=0, or if a build of its own is asked for, that of the old plugin, built if its source changed."""
     if out is None and not flags and (so := lower.libevis(use_evis)):
         return so
     r = subprocess.run(["bash", ROOT / "llvm-plugin/build_x86_parsers.sh", *([out] if out else []), *flags], capture_output=True, text=True)
