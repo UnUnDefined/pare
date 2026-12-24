@@ -16,9 +16,9 @@ real C/C++ libraries I tried any faster.**
 
 All means here are geometric. Read this before quoting the numbers:
 
-- **1.00x is the number for code that nobody wrote for Pare.** 15 guards were proved in these libraries, and they make no difference that
-  I can measure. No kernel other than scans found a loop there. I did not profile the libraries, so I cannot say what share of the time those
-  15 loops have.
+- **1.00x is the number for code that nobody wrote for Pare.** 15 guards were proved in these libraries, but they sit in the wrong
+  places: on the benchmark inputs only 2 of the 15 fast copies run at all, both in lodepng, and they take at most 0.05% of the instructions
+  (Callgrind, with what they call). No kernel other than scans found a loop there.
 - **2.77x is what I got on functions I chose.** I knew which kernels exist when I wrote them. Six of the 22 are there because I expected
   nothing from them, and got nothing (1.00x).
 - **The overlap guard is worth as much as copying the length and the pointers into local variables by hand.** It gives 10.83x on its
@@ -200,7 +200,9 @@ libraries it is the output and the return value, and they were not tested on una
 
 ## What I would do next
 
-1. Profile the libraries before writing another kernel or widening the guard.
+1. Go after the loops where the libraries spend their instructions, and not after more guards. These are match finders (`encodeLZ77` has 80% of
+   `lodepng_encode`, `tdefl_compress_normal` 89% of `miniz_deflate`), a parser (`jsmn_parse`, 99%), the AES rounds (`Cipher`, 87%) and
+   inflate. None of them is a loop that a guard or a kernel of today could take.
 2. Lower the threshold of 32 turns, and add a scalar path for short bignums.
 3. Let the kernels accept a folded digit table, and the CRC-32 polynomial of zlib.
 
