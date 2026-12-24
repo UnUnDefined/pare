@@ -27,6 +27,7 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -84,6 +85,116 @@ Function *pixelKernel(Module &M, const PixelKernelEntry &K, unsigned Pointers) {
 namespace {
 
 constexpr unsigned kTurns = 16; // that a kernel does per round
+// Sizes in bytes are computed modulo 2^64, and a size that wraps around to 0 would be apart from everything. So a pointer moves by at most kMostBytes
+// per turn, the elements of one turn lie within as many, and no more than kMostTurns are done here: what is left stays with the loop.
+constexpr int64_t kMostBytes = 4096, kMostTurns = int64_t(1) << 50, kMostLeast = int64_t(1) << 40;
+
+// What the text of a kernel needs, for Feat_*. Nothing if there is an instruction or a directive in it that is not known here: the assembler takes any
+// instruction of any processor, whatever the function was compiled for.
+std::optional<uint64_t> featuresOf(StringRef Asm, std::string &Why) {
+  static const StringSet<> Base = {
+      "mov", "movabs", "movzx", "movsx", "movsxd", "lea", "add", "adc", "sub", "sbb", "and", "or", "xor", "not", "neg", "inc", "dec", "cmp", "test", "shl", "shr", "sar", "rol", "ror",
+      "imul", "mul", "push", "pop", "bswap", "bt", "nop", "ret", "jmp", "ja", "jae", "jb", "jbe", "jc", "jnc", "je", "jne", "jz", "jnz", "jg", "jge", "jl", "jle", "js", "jns",
+      "cmova", "cmovae", "cmovb", "cmovbe", "cmove", "cmovne", "cmovg", "cmovge", "cmovl", "cmovle", "cmovs", "cmovns", "seta", "setae", "setb", "setbe", "sete", "setne", "setg", "setge", "setl", "setle"};
+  static const StringSet<> Avx2 = {
+      "vzeroupper", "vzeroall", "vmovdqa", "vmovdqu", "vmovd", "vmovq", "vmovaps", "vmovups", "vlddqu", "vpand", "vpandn", "vpor", "vpxor", "vptest",
+      "vpaddb", "vpaddw", "vpaddd", "vpaddq", "vpaddsb", "vpaddsw", "vpaddusb", "vpaddusw", "vpsubb", "vpsubw", "vpsubd", "vpsubq", "vpsubsb", "vpsubsw", "vpsubusb", "vpsubusw",
+      "vpavgb", "vpavgw", "vpabsb", "vpabsw", "vpabsd", "vpsignb", "vpsignw", "vpsignd", "vphaddw", "vphaddd", "vphaddsw", "vphsubw", "vphsubd", "vphsubsw",
+      "vpmullw", "vpmulld", "vpmulhw", "vpmulhuw", "vpmulhrsw", "vpmuludq", "vpmuldq", "vpmaddwd", "vpmaddubsw", "vpsadbw",
+      "vpminsb", "vpminsw", "vpminsd", "vpminub", "vpminuw", "vpminud", "vpmaxsb", "vpmaxsw", "vpmaxsd", "vpmaxub", "vpmaxuw", "vpmaxud",
+      "vpcmpeqb", "vpcmpeqw", "vpcmpeqd", "vpcmpeqq", "vpcmpgtb", "vpcmpgtw", "vpcmpgtd", "vpcmpgtq",
+      "vpsllw", "vpslld", "vpsllq", "vpslldq", "vpsrlw", "vpsrld", "vpsrlq", "vpsrldq", "vpsraw", "vpsrad", "vpsllvd", "vpsllvq", "vpsrlvd", "vpsrlvq", "vpsravd",
+      "vpshufb", "vpshufd", "vpshufhw", "vpshuflw", "vpalignr", "vpunpcklbw", "vpunpcklwd", "vpunpckldq", "vpunpcklqdq", "vpunpckhbw", "vpunpckhwd", "vpunpckhdq", "vpunpckhqdq",
+      "vpacksswb", "vpackssdw", "vpackuswb", "vpackusdw", "vpblendvb", "vpblendw", "vpblendd", "vpmovmskb", "vpmovzxbw", "vpmovzxbd", "vpmovzxbq", "vpmovzxwd", "vpmovzxwq", "vpmovzxdq",
+      "vpmovsxbw", "vpmovsxbd", "vpmovsxbq", "vpmovsxwd", "vpmovsxwq", "vpmovsxdq", "vinserti128", "vextracti128", "vperm2i128", "vpermq", "vpermd", "vbroadcasti128",
+      "vpbroadcastb", "vpbroadcastw", "vpbroadcastd", "vpbroadcastq", "vpinsrb", "vpinsrw", "vpinsrd", "vpinsrq", "vpextrb", "vpextrw", "vpextrd", "vpextrq"};
+  static const StringSet<> Bmi = {"andn", "bextr", "blsi", "blsmsk", "blsr", "tzcnt"}, Bmi2 = {"bzhi", "mulx", "pdep", "pext", "rorx", "sarx", "shlx", "shrx"};
+  static const StringSet<> Data = {".byte", ".short", ".word", ".value", ".long", ".int", ".quad", ".octa", ".zero"};
+  auto No = [&](const Twine &What) -> std::optional<uint64_t> {
+    Why = ("the kernel has something that is not known: " + What).str();
+    return std::nullopt;
+  };
+  const std::string Lower = Asm.lower();
+  uint64_t Needs = Feat_AVX | Feat_AVX2;
+  StringRef Last;       // instruction
+  bool Constants = false; // after the code
+  SmallVector<StringRef, 64> Lines;
+  SplitString(Lower, Lines, "\n\r");
+  for (StringRef Line : Lines) {
+    SmallVector<StringRef, 4> Parts;
+    Line.split('#').first.split(Parts, ';');
+    for (StringRef X : Parts) {
+      X = X.trim();
+      for (size_t At; (At = X.find(':')) != StringRef::npos && X.take_front(At).find_first_of(" \t,[") == StringRef::npos;)
+        X = X.drop_front(At + 1).ltrim(); // a label
+      if (X.empty())
+        continue;
+      const size_t End = X.find_first_of(" \t");
+      const StringRef Op = X.take_front(End), Rest = End == StringRef::npos ? StringRef() : X.drop_front(End).trim();
+      if (Op == ".p2align" || Op == ".align" || Op == ".balign")
+        continue;
+      if (Data.contains(Op)) {
+        if (Last != "ret")
+          return No("data between instructions");
+        Constants = true;
+        continue;
+      }
+      if (Constants)
+        return No("an instruction after data");
+      Last = Op;
+      // Only AVX-512 and APX have these registers, masks and broadcasts
+      if (Rest.contains("zmm") || Rest.contains('{'))
+        return No(X);
+      SmallVector<StringRef, 4> Args;
+      if (!Rest.empty())
+        Rest.split(Args, ',');
+      StringRef Tail = Rest;
+      while (!Tail.empty()) {
+        const StringRef Word = Tail.take_while([](char C) { return isAlnum(C) || C == '_' || C == '.' || C == '$'; });
+        StringRef Digits = Word;
+        unsigned N = 0;
+        if ((Digits.consume_front("xmm") || Digits.consume_front("ymm") || Digits.consume_front("r")) && !Digits.consumeInteger(10, N) && N > 15)
+          return No(X);
+        Tail = Tail.drop_front(std::max<size_t>(Word.size(), 1));
+      }
+      auto Number = [&](size_t I) { return I < Args.size() && !Args[I].trim().empty() && (isDigit(Args[I].trim()[0]) || Args[I].trim()[0] == '-'); };
+      auto Vector = [&](size_t I) { return I < Args.size() && (Args[I].trim().starts_with("xmm") || Args[I].trim().starts_with("ymm")); };
+      auto Memory = [&](size_t I) { return I < Args.size() && Args[I].contains('['); };
+      if (Base.contains(Op))
+        continue;
+      if (Avx2.contains(Op)) {
+        // Forms that only AVX-512 has
+        if (Op == "vpermq" && !Number(2))
+          return No(X);
+        if (Op.starts_with("vpbroadcast") && !Vector(1) && !Memory(1))
+          return No(X);
+        if ((Op.starts_with("vpsll") || Op.starts_with("vpsrl") || Op.starts_with("vpsra")) && Memory(1))
+          return No(X);
+      } else if (Bmi.contains(Op))
+        Needs |= Feat_BMI;
+      else if (Bmi2.contains(Op))
+        Needs |= Feat_BMI2;
+      else if (Op == "adcx" || Op == "adox")
+        Needs |= Feat_ADX;
+      else if (Op == "popcnt")
+        Needs |= Feat_POPCNT;
+      else if (Op == "crc32")
+        Needs |= Feat_CRC32;
+      else if (Op == "vpclmulqdq")
+        Needs |= Rest.contains("ymm") ? Feat_PCLMUL | Feat_VPCLMULQDQ : Feat_PCLMUL;
+      else if (Op == "vgf2p8affineqb" || Op == "vgf2p8affineinvqb" || Op == "vgf2p8mulb")
+        Needs |= Feat_GFNI;
+      else if ((Op.starts_with("vfmadd") || Op.starts_with("vfmsub") || Op.starts_with("vfnmadd") || Op.starts_with("vfnmsub")) &&
+               (Op.ends_with("ps") || Op.ends_with("pd") || Op.ends_with("ss") || Op.ends_with("sd")))
+        Needs |= Feat_FMA;
+      else
+        return No(X);
+    }
+  }
+  if (Last != "ret")
+    return No("it does not end with ret");
+  return Needs;
+}
 
 // -- what a value is ------------------------------------------------------------------------------------------------------
 
@@ -1286,7 +1397,11 @@ struct PixelLoop {
     if (!Step)
       return no("a pointer that does not move on by the same number of bytes in every turn");
     int64_t First = *min_element(Places), D = Step->getSExtValue();
-    if (!D || D % Out.size() || any_of(Places, [&](int64_t X) { return (X - First) % Out.size(); }))
+    if (D <= 0) // what a turn uses begins at First, and so do all turns together only if they go up
+      return no("a pointer that moves backwards");
+    if (D > kMostBytes || uint64_t(*max_element(Places)) - uint64_t(First) > uint64_t(kMostBytes))
+      return no("a pointer that moves too far in a turn");
+    if (D % Out.size() || any_of(Places, [&](int64_t X) { return (X - First) % Out.size(); }))
       return no("data that is not aligned to its elements");
     Out.Step = D / Out.size();
     for (int64_t X : Places)
@@ -1532,7 +1647,7 @@ struct PixelLoop {
     auto Block = [&](const char *Name) { return BasicBlock::Create(C, Name, &F, H); };
     BasicBlock *Check = Block("evis.pixel.check"), *Fast = Block("evis.pixel"), *Last = Block("evis.pixel.last"), *Done = Block("evis.pixel.done"), *Rest = Block("evis.pixel.rest");
 
-    Value *Ok = nullptr, *Turns = Left.emit(M);
+    Value *Ok = nullptr, *Turns = B.CreateBinaryIntrinsic(Intrinsic::umin, Left.emit(M), Num(kMostTurns));
     Instruction *Old = Test->getTerminator();
     B.CreateCondBr(B.CreateICmpUGE(Turns, Num(Least + Spare)), Check, Rest);
     Old->eraseFromParent();
@@ -1567,8 +1682,10 @@ struct PixelLoop {
       for (size_t J = 0; J < NS; ++J) {
         Value *X = emitApart(B, Ptr[NS + I], Size[NS + I], Ptr[J], Size[J]);
         Clear = Clear ? B.CreateAnd(Clear, X) : X;
-        // The same place, turn by turn: a round reads everything before it writes, and a later turn reads nothing that an earlier one wrote.
-        if (!Late && P.Sources[J].Step * P.Sources[J].size() == P.Targets[I].Step * P.Targets[I].size())
+        // The same place, turn by turn: a round reads everything before it writes, and a later turn reads nothing that an earlier one wrote. That is
+        // so if a turn writes nothing at or after the place where the next one begins.
+        const Side &To = P.Targets[I];
+        if (!Late && P.Sources[J].Step * P.Sources[J].size() == To.Step * To.size() && To.At.back() < To.Step)
           X = B.CreateOr(X, B.CreateICmpEQ(Ptr[NS + I], Ptr[J]));
         And(X);
       }
@@ -1718,10 +1835,20 @@ bool lowerPixel(LoopSite &S, const PixelKernelEntry &K) {
     return S.fail("an attribute of the function forbids it");
   if (!S.Features.has(Feat_AVX2))
     return S.fail("the function is not compiled for AVX2");
+  // The kernel is a function of the System V convention in a section of ELF.
+  const Triple &TT = S.F.getParent()->getTargetTriple();
+  if (!TT.isX86_64() || TT.isX32() || !TT.isOSBinFormatELF() || TT.isOSWindows())
+    return S.fail("not a target with ELF and the System V convention of x86-64");
   if (LoopGuard::isLowered(S.L))
     return S.fail("this loop has been lowered already");
   if (K.Formula.empty() || K.Asm.empty() || K.Min < int64_t(kTurns))
     return S.fail("not a complete kernel");
+  std::string Why;
+  const std::optional<uint64_t> Needs = featuresOf(K.Asm, Why);
+  if (!Needs)
+    return S.fail(Why);
+  if (!S.Features.has(*Needs))
+    return S.fail("the function is not compiled for all instructions of the kernel");
   PixelLoop X(S.F, S.L);
   if (!X.understand())
     return S.fail(X.Why);
@@ -1729,6 +1856,8 @@ bool lowerPixel(LoopSite &S, const PixelKernelEntry &K) {
     return S.fail("the formula of the loop is not the one of the kernel");
   // The arbiter may ask for more turns than the kernel was measured with.
   const int64_t Least = S.Entry && S.Entry->Kind == "vec_pixel" ? std::max(K.Min, S.Entry->min()) : K.Min;
+  if (Least > kMostLeast)
+    return S.fail("a kernel for more turns than there are");
   return X.lower(K, Least) || S.fail(X.Why);
 }
 

@@ -28,6 +28,7 @@
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/BasicAliasAnalysis.h"
+#include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/SimplifyQuery.h"
@@ -610,12 +611,15 @@ private:
           Sure = Later, At = Look;
           B.SetInsertPoint(Look->getTerminator());
         }
+        // The copy writes the field back at its end, whatever its turns did. If the program might not have written it, then another thread may have done so
+        // in the meantime, or the page may be read-only. Neither can be with an object of this function that is writable and whose address nobody else ever
+        // gets. LICM asks for the same.
         if (S.Written && !Always) {
           bool OnlyKnown = false;
-          APInt Off(64, 0);
           const Value *O = getUnderlyingObject(S.Base);
-          if (!isWritableObject(O, OnlyKnown) || (OnlyKnown && !isDereferenceableAndAlignedPointer(S.Ptr, S.Ty, S.A, SimplifyQuery(DL, &TLI, &*DT, &*AC, At->getTerminator()))))
-            return no("a header that may not be there to write");
+          if (!isIdentifiedFunctionLocal(O) || !isWritableObject(O, OnlyKnown) || PointerMayBeCaptured(O, /*ReturnCaptures=*/false) ||
+              !isDereferenceableAndAlignedPointer(S.Ptr, S.Ty, S.A, SimplifyQuery(DL, &TLI, &*DT, &*AC, At->getTerminator())))
+            return no("a header that a turn may leave alone, and somebody else may see it or it may not be there to write");
         }
         Value *V = PoisonValue::get(S.Ty);
         if (!Blind) {

@@ -116,10 +116,10 @@ class Graph:
     def never_undef(self):
         """The values that are never undef, though perhaps poison: undef comes from outside or from the word itself, and goes through everything
         but a freeze."""
-        bad = {name for name, _, a in self.f.params if not a.get("noundef") and not a.get("dereferenceable")}
+        bad = {name for name, _, a in self.f.params if not a.get("noundef")}
         for name, (_, i) in self.defined.items():
             says = {**i.more.get("ret", {}), **i.more}
-            if i.op in FROM_OUTSIDE and not says.get("noundef") and not says.get("dereferenceable") or i.op != "freeze" and re.search(r"(?<![%@\w.$-])undef\b", i.text):
+            if i.op in FROM_OUTSIDE and not says.get("noundef") or i.op != "freeze" and re.search(r"(?<![%@\w.$-])undef\b", i.text):
                 bad.add(name)
         moved = True
         while moved:
@@ -164,7 +164,7 @@ class Part:
                 return
             if name in params:
                 t, a = params[name]
-                sure = {"noundef": True, "nonnull": True} if a.get("dereferenceable") else {}
+                sure = {"nonnull": True} if a.get("dereferenceable") else {}  # the memory may be gone by now, and without noundef it may be poison
                 return symbol(name, t, {**{k: v for k, v in a.items() if k != "dereferenceable"}, **sure})
             i = g.defined[name][1]
             if i.op not in OPAQUE and depth < DEEPEST:
@@ -303,8 +303,16 @@ class Whole:
 
 def check(before, after_, name, turns=4, seconds=60):
     """Like ir_refine.check. The seconds are for one part."""
-    begun = time.monotonic()
     before, after_ = (x if isinstance(x, ll_text.Module) else ll_text.Module(x) for x in (before, after_))
+    for harsh in ir_refine.readings(after_.functions[name]):
+        a = _check(before, after_, name, turns, seconds, harsh)
+        if a.verdict != "refines":
+            break
+    return a
+
+
+def _check(before, after_, name, turns, seconds, harsh):
+    begun = time.monotonic()
     say = lambda verdict, why, turns=0: ir_refine.Answer(verdict, why, turns, paths, queries, round(time.monotonic() - begun, 2))  # noqa: E731
     paths = queries = 0
     f, g = before.functions[name], after_.functions[name]
@@ -324,7 +332,7 @@ def check(before, after_, name, turns=4, seconds=60):
             if left <= 0:
                 return say("undecided", "out of time" + wrong)
             stops = {b: [*whole.g.phis[b], *sorted(whole.g.live[b])] for b in here}
-            job = ir_refine.Refinement(before, after_, name, left, part=Part(whole, start, stops))
+            job = ir_refine.Refinement(before, after_, name, left, part=Part(whole, start, stops), harsh=harsh)
             a = job.answer(turns)
             paths, queries = paths + a.paths, queries + a.queries
             if a.verdict == "refines":

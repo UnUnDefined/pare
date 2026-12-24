@@ -156,9 +156,13 @@ class Copy:
                 self.untouched(st)
                 if not outside:
                     self.owe("ends", st, z.UGT(rax, self.turn))
+                    self.owe("the bound of the loop stays", st, st.gpr[X.RCX] == self.bound)
+                    self.owe("the last block stays", st, st.vec[1] == self.tail)
                     continue
                 require(not seen and not st.env.stored, "the loop is entered twice, or after a store")
-                seen = True  # any turn: rax, ymm0, the flags and dst[j] are what the invariant allows
+                seen = True  # any turn: rax, ymm0, the flags and dst[j] are what the invariant allows, and all else is what it is now
+                self.bound, self.tail = st.gpr[X.RCX], st.vec[1]  # k - 32 and the last block of src: a turn has to leave both alone
+                self.owe("the bound of the loop", st, self.bound == self.k - bv(32))
                 self.turn, now = z.BitVec("rax", 64), z.BitVec("now", 8)
                 st.gpr[X.RAX], st.vec[0], st.env.now = self.turn, z.BitVec("ymm0", 256), now
                 for f in X.FLAGS:
@@ -179,7 +183,7 @@ class Copy:
         return self.claims
 
     def untouched(self, st):
-        """The plugin declares rax, rcx, ymm0 and ymm1."""
+        """The plugin declares rax, rcx, ymm0 and ymm1. That a turn of the loop leaves rcx and ymm1 alone is a claim of its own, see `run`."""
         require(all(z.eq(st.gpr[i], self.entry.gpr[i]) for i in range(16) if i not in (X.RAX, X.RCX)), "another register changes")
         require(all(z.eq(st.vec[i], self.entry.vec[i]) for i in range(2, 16)), "another vector register changes")
 
@@ -249,6 +253,7 @@ def bits(name, law=None, code=None):
         ins = program.ins[ip]
         if ins.mnemonic in (M.PCLMULQDQ, M.VPCLMULQDQ):  # P is any number that O3a allows
             require(ins.immediate(ins.op_count - 1) == 0 and ins.op_kind(ins.op_count - 2) == iced.OpKind.REGISTER, "another product")
+            require(X.op_bits(ins, 0) == 128, "a product in each half of a ymm register")
             factor, ones = (extract(63, 0, st.vreg(ins.op_register(ins.op_count - i))) for i in (3, 2))
             if not z.is_true(z.simplify(ones == bv(X.MASK64))):
                 factor, ones = ones, factor
@@ -256,7 +261,7 @@ def bits(name, law=None, code=None):
             product, high = proof.fresh("P", 64), proof.fresh("high", 64)
             given.append(product == (product << 1) ^ factor)
             ((_, ip),) = X.execute(st, ins)
-            st.vec[P.X._REG.number(ins.op0_register)] = z.Concat(bv(0, 128), high, product)
+            st.set_vreg(ins.op0_register, z.Concat(high, product), X.vex(ins))  # only the VEX form clears the upper half
         elif ins.mnemonic == M.VPMOVMSKB:
             vector = st.vreg(ins.op1_register)
             require(vector.size() == 256, "half a mask")

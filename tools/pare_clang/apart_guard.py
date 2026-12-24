@@ -15,6 +15,9 @@ and the guard. So this is about the guard that was emitted, and nothing has to b
             cells hold what they held. By `guard` and `ranges` no turn changes a cell, so this goes on by induction
   cells     the old loop reads every cell in its first turn, whatever happens. So reading it in front of the loop cannot fail
 
+Before any of this, each of the three contracts has to be believable, see `believed`: well-formed, true about itself, with nothing said about undef
+and poison that LLVM does not promise. And the facts of both loops together have to allow at least one input, or `turn` would prove anything.
+
 What `apart` means, and that the opposite convention of LLVM is the opposite, is in `lemmas`: once, for all addresses and sizes.
 
 From these follows what `noalias` on a parameter asks for: during the call, no byte that is written is touched both through this
@@ -29,6 +32,7 @@ import inspect
 import json
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,7 +40,8 @@ if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 import z3 as z  # noqa: E402
-from pare_contract import region as regions, schema, strict, verify  # noqa: E402
+from pare_alive2 import noundef_gate  # noqa: E402
+from pare_contract import laws, region as regions, schema, strict, verify  # noqa: E402
 from pare_x86_core import solver  # noqa: E402
 
 MIN_TURNS, GUARD_TURNS = 32, 1 << 40  # as in the plugin. If these ever differ from it, a proof fails or gets slow, nothing worse
@@ -143,6 +148,31 @@ def one(contracts, what):
     return contracts[0]
 
 
+def believed(c, name):
+    """The contract without what nobody can prove, or `No`. `or disjoint` and the index of an insertelement are read as if their flag were true.
+    So each such flag has to follow from the rest of the contract, with all of these flags away, or it goes. What is proved afterwards
+    leans on none that is open, and there is nothing left that `noundef_gate.leans_on` would have to ask about."""
+    try:
+        schema.validate(c)
+    except schema.SchemaError as e:
+        raise No(f"the contract of {name} is malformed: {e}")
+    ruling = noundef_gate.judge(c)
+    if not ruling.ok:
+        raise No(f"undef or poison in {name}: " + "; ".join(ruling.refused[:2]))
+    asked = noundef_gate.overlaps(c) + noundef_gate.indexes(c)
+    if asked:
+        bare, open_ = noundef_gate.without(c, [(i, flag) for i, flag, _, _ in asked]), []
+        for i, flag, condition, _ in asked:
+            longer, last = noundef_gate.plus(bare, condition)
+            if not laws.check(longer, laws.DeadGuard("node", last, 1)).ok:
+                open_.append((i, flag))
+        c = noundef_gate.without(c, open_) if open_ else c
+    region = regions.RegionContract(c).settled()  # without the claims of LLVM that nobody could prove
+    if not region.check().ok:
+        raise No(f"the contract of {name} does not hold: " + "; ".join(region.check().problems[:2]))
+    return region.contract
+
+
 class Loop:
     """The three contracts of a draft over the terms of one builder."""
 
@@ -158,13 +188,7 @@ class Loop:
         for c in (old, new):
             if any(e["kind"] not in ("load", "store") for e in c["effects"]):
                 raise No("a turn does more than read and write")
-        self.old = old
-        new = regions.RegionContract(new).settled()  # without the claims of LLVM that nobody could prove
-        if not new.check().ok:
-            raise No("the contract of the copy does not hold: " + "; ".join(new.check().problems[:2]))
-        if not regions.RegionContract(guard).check().ok:
-            raise No("the contract of the guard does not hold")
-        self.new, self.guard = new.contract, guard
+        self.old, self.new, self.guard = old, new, guard = believed(old, "the old loop"), believed(new, "the copy"), believed(guard, "the guard")
         self.b = b = verify.builder()
 
         # Symbols: the parameters of the copy. The old loop sees them as its live-ins.
@@ -195,6 +219,11 @@ class Loop:
     def proved(self, hyps, goal, what):
         if not verify.prove(self.b, hyps, goal, self.stats):
             raise No("not proved: " + what)
+
+    def possible(self, hyps, what):
+        """From facts that contradict each other everything follows."""
+        if not verify.satisfiable(self.b, hyps):
+            raise No("no input is known to meet the facts about " + what)
 
     def implied(self, ok, goals, what):
         """The guard implies each goal. Mostly one of its tests is enough, and asking for that alone is quick. If not, all of them together."""
@@ -271,10 +300,12 @@ class Loop:
             raise No("a value of the copy that the old loop does not have")
         old = o.step([inv.phis[x] if kind == "phi" else x for kind, x in pairs], inv.k, Shared(b, held))
         hyps = hyps + old.facts  # the old program has no undefined behaviour here
+        self.possible(hyps, "a turn of both loops")
 
         reads = [r for r, h in zip(old.reads, held) if h is None]
         if len(reads) != len(new.reads) or len(old.writes) != len(new.writes) or len(old.exits) != len(new.exits):
             raise No("the copy makes other accesses")
+        self.looks([k for kind, k in pairs], {y[3]: x[3] for x, y in zip(reads, new.reads)}, [kind == "phi" for kind, _ in pairs])
         for x, y in zip(reads, new.reads):
             self.proved(hyps, b.eq(x[0], y[0]), "the copy reads when the old loop does")
         for x, y in zip(old.writes, new.writes):
@@ -289,6 +320,25 @@ class Loop:
         self.first_store = min(e["ord"] for e in effects if e["kind"] == "store")
         self.old_guards = {i: g for g, _, _, i in old.reads}
         return [(address[i], effects[i]["bytes"], i) for i in mine]
+
+    def looks(self, partner, loads, carried):
+        """Everything here takes a value for one number, and undef is another one at each look. What the guard and the copy are given is no such
+        value: the plugin freezes it in front of both. What the copy loads or carries on by itself it may not look at more often than the old loop."""
+        def seen(c):
+            nodes, out = c["body"]["nodes"], Counter()
+            for i, n in noundef_gate.uses(c, noundef_gate.results(c)).items():
+                out[nodes[i]["op"], nodes[i].get("x")] += n
+            return out
+        for need in noundef_gate.judge(self.guard).requires:
+            if self.guard["body"]["nodes"][need.nodes[0]]["op"] != "arg":
+                raise No(f"undef in the guard: {need.text}")
+        phis = {j: i for i, (j, yes) in enumerate(zip(partner, carried)) if yes}
+        old, new = seen(self.old), seen(self.new)
+        for need in noundef_gate.judge(self.new).requires:
+            n = self.new["body"]["nodes"][need.nodes[0]]
+            key = n["op"], n.get("x")
+            if key[0] not in ("arg", "livein") and new[key] > old[key[0], (loads if key[0] == "load" else phis if key[0] == "phi" else {}).get(key[1])]:
+                raise No(f"undef in the copy, more often than in the old loop: {need.text}")
 
     def cells(self, cells, hyps):
         """Reading a cell in front of the loop cannot fail: the first turn reads the same address in any case. If the loop reads a cell
@@ -374,10 +424,12 @@ class Loop:
             raise No("a guard that touches memory")
         returns, (ok,) = verify._returns(g, step)
         self.proved([], returns, "the guard returns")
+        self.possible([ok, *self.f.entry_hypotheses()], "a guard that says yes")
         where = {i: (guard, a) for guard, a, _, i in (*new.reads, *new.writes)}
         turns = self.turns(ok, counts)
         self.implied(ok, [b.ult(turns, b.const(64, MAX_TURNS))], "the guard limits the number of turns")
         inside = hyps + [b.ule(self.k, turns), b.ult(turns, b.const(64, MAX_TURNS))]
+        self.possible(inside, "a turn after the guard has said yes")
         hulls = {i: self.hull(i, turns) for i in where}
         hulls = self.joined({i: h for i, h in hulls.items() if h is not None}, turns)
         for i, (_, start, size) in hulls.items():
