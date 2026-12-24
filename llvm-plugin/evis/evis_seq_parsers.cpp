@@ -6,7 +6,7 @@
 // without a counter (LoopGuard::TurnGate). Behind them, if at least 16 turns are left, stands a gate in front of the next turn:
 //   1. The dry run: the next turn again, the same loads in the same order, without its stores. Wherever it would leave the idle path the gate gives
 //      up. So nothing is read that the loop would not have read, and tables that exist only at run time are asked about the state the parser is
-//      really in.
+//      really in. The stores it leaves out must not matter to any of its loads, and that has to be known now: the tests of step 5 come too late.
 //   2. The state must stay what it is, and every counter tells how many turns are left before it matters.
 //   3. The bytes that are idle in this state: a set known now, or built from the 256 entries of the loop's own table.
 //   4. The scan. It finds K, the number of idle bytes from here on. It never asks a page that the loop would not touch.
@@ -145,6 +145,7 @@ struct Walk {
     Know At;
     bool ByByte;     // its address contains the byte
     unsigned Before; // the number of stores that precede it in the turn
+    int From = -1;   // the one of them whose value it certainly reads
   };
   struct Write {
     StoreInst *I;
@@ -168,10 +169,25 @@ struct Walk {
 
   // With `Fold` the entries of constant tables are constants, without it they are values that the program has to look up. That
   // is the better view of a table of classes if the class is what the state decides about.
-  // `State` gives header phis a value.
-  Walk(const Loop &L, LoadInst *Byte, unsigned X, ArrayRef<int> Take, bool Fold, const DataLayout &DL, const State *Given = nullptr)
-      : X(X), L(L), Byte(Byte), Take(Take), Fold(Fold), DL(DL), Given(Given) {
+  // `State` gives header phis a value. Without `AA` two addresses are only apart if their distance is a number.
+  Walk(const Loop &L, LoadInst *Byte, unsigned X, ArrayRef<int> Take, bool Fold, const DataLayout &DL, BatchAAResults *AA, const State *Given = nullptr)
+      : X(X), L(L), Byte(Byte), Take(Take), Fold(Fold), DL(DL), AA(AA), Given(Given) {
     run();
+  }
+
+  // Is it known now that a store does not change what a load of the same turn reads?
+  bool apart(const Write &S, const LoadInst &I, const Know &At) const {
+    const TypeSize Stored = DL.getTypeStoreSize(S.I->getValueOperand()->getType()), Loaded = DL.getTypeStoreSize(I.getType());
+    if (Stored.isScalable() || Loaded.isScalable())
+      return false;
+    if (S.At.Kind == Know::Linear && At.Kind == Know::Linear)
+      if (Lin D = At.A.minus(S.At.A); D.isConst()) // in [size of the store, 2^64 - size of the load]
+        return D.C.uge(Stored.getFixedValue()) && (-D.C).uge(Loaded.getFixedValue());
+    if (!AA)
+      return false;
+    // Without the metadata of either: what it promises may be about one turn, or about a way that the dry run does not take.
+    const MemoryLocation Read(I.getPointerOperand(), LocationSize::precise(Loaded));
+    return !isModSet(AA->getModRefInfoMask(Read)) || AA->isNoAlias(MemoryLocation(S.I->getPointerOperand(), LocationSize::precise(Stored)), Read);
   }
 
   Know get(Value *V) const {
@@ -256,6 +272,7 @@ private:
   ArrayRef<int> Take;
   bool Fold;
   const DataLayout &DL;
+  BatchAAResults *AA;
   const State *Given;
   DenseMap<const Value *, Know> Known;
   SmallPtrSet<const Value *, 2> Born; // allocas that begin or end their life in the turn
@@ -465,23 +482,35 @@ private:
     }
   }
 
-  // A load that yields the same for the whole turn: the last store to the same address, a constant, or a symbol.
-  Know load(LoadInst &I, const Know &At, bool ByByte) {
+  // A load that yields the same for the whole turn: the last store to the same address, a constant, or a symbol. No store in between may be one that
+  // could go to this address as well. Then the load is a symbol of its own, and `Model::memory` decides whether that will do.
+  Know load(Read &R) {
+    LoadInst &I = *R.I;
+    const Know &At = R.At;
     unsigned W = widthOf(I.getType());
     if (!W || At.Kind != Know::Linear)
       return {};
-    for (const Write &S : reverse(Writes))
-      if (S.At.Kind == Know::Linear && S.At.A == At.A)
-        return S.I->getValueOperand()->getType() == I.getType() ? S.What : Know();
-    if (At.A.T.size() == 1 && At.A.T[0].second.isOne() && (Fold || !ByByte))
+    for (unsigned J = Writes.size(); J-- > 0;) {
+      const Write &S = Writes[J];
+      if (S.At.Kind == Know::Linear && S.At.A == At.A) {
+        if (S.I->getValueOperand()->getType() != I.getType())
+          return {};
+        R.From = int(J);
+        return S.What;
+      }
+      if (!apart(S, I, At))
+        break;
+    }
+    if (At.A.T.size() == 1 && At.A.T[0].second.isOne() && (Fold || !R.ByByte))
       if (auto *G = dyn_cast<GlobalVariable>(At.A.T[0].first); G && G->isConstant() && G->hasDefinitiveInitializer()) {
         if (auto *C = dyn_cast_or_null<ConstantInt>(ConstantFoldLoadFromConst(G->getInitializer(), I.getType(), At.A.C, DL)))
           return Know::constant(C->getValue());
         return {};
       }
-    for (const Read &R : Reads) // the same address again, and no store to it in between
-      if (R.I != &I && R.I->getType() == I.getType() && R.At.Kind == Know::Linear && R.At.A == At.A && R.I != Byte)
-        if (auto It = Known.find(R.I); It != Known.end())
+    for (const Read &Q : Reads) // the same address again, and no store in between that could go there
+      if (Q.I != &I && Q.I->getType() == I.getType() && Q.At.Kind == Know::Linear && Q.At.A == At.A && Q.I != Byte &&
+          all_of(ArrayRef(Writes).drop_front(Q.Before), [&](const Write &S) { return apart(S, I, At); }))
+        if (auto It = Known.find(Q.I); It != Known.end())
           return It->second;
     return Know::symbol(&I, W);
   }
@@ -526,7 +555,7 @@ private:
           if (!X->isSimple() || X->getPointerAddressSpace())
             return fail("a load that is atomic or volatile");
           Read R{X, get(X->getPointerOperand()), byByte(X->getPointerOperand()), unsigned(Writes.size())};
-          Know V = X == Byte ? Know::constant(APInt(8, this->X)) : load(*X, R.At, R.ByByte);
+          Know V = X == Byte ? Know::constant(APInt(8, this->X)) : load(R);
           Reads.push_back(std::move(R));
           Known[X] = std::move(V);
         } else if (auto *X = dyn_cast<StoreInst>(&I)) {
@@ -607,6 +636,9 @@ private:
 };
 
 // -- what all turns of a run have in common -----------------------------------------------------------------------
+
+struct Model;
+SmallPtrSet<Instruction *, 32> needed(const Walk &W, const Model &M, const Loop &L);
 
 // Derived from the turn of one byte. It holds for every byte whose turn has the same `effects`, and if `Dry` the same `way`.
 struct Model {
@@ -851,6 +883,10 @@ private:
     std::vector<Area> Stores;
     for (const Walk::Write &S : W.Writes)
       Stores.push_back({S.At.A, &S == Out ? 0 : sizeOf(S.I->getValueOperand()->getType()), S.I->getPointerOperand()});
+    // The loads of the dry run. It does more than those whose value matters: it also asks conditions of which the answer is known.
+    SmallPtrSet<Instruction *, 32> Need;
+    if (Dry && !Stores.empty())
+      Need = needed(W, *this, L);
 
     for (unsigned I = 0; I < Stores.size(); ++I) {
       for (unsigned J = 0; J < I; ++J) {
@@ -863,11 +899,14 @@ private:
           Apart.push_back({Stores[I].At, Stores[J].At, Stores[I].Size, Stores[J].Size, false});
       }
       for (const Walk::Read &R : W.Reads) {
-        if (&R != In && !Used.count(R.I))
-          continue; // nobody looks at it
+        if (&R != In && !Used.count(R.I)) { // nobody looks at it, but with another value the dry run may go to a place that the loop never sees
+          if (I < R.Before && R.From < 0 && Need.count(R.I) && !W.apart(W.Writes[I], *R.I, R.At))
+            return fail("a load that may see a store of the same turn");
+          continue;
+        }
         Area A = Of(R);
-        if (A.At == Stores[I].At && A.Size == Stores[I].Size && A.Size)
-          continue; // `Walk` has passed the value on, and `symbol` from turn to turn
+        if (I >= R.Before && A.At == Stores[I].At && A.Size == Stores[I].Size && A.Size)
+          continue; // `symbol` has passed the value on to the next turn. In the same turn `Walk` does, and then nobody looks at the load
         if (apart(Stores[I], A))
           continue;
         if (I < R.Before && &R != In) // the dry run leaves the store out, and what it reads decides where it reads next
@@ -1086,15 +1125,10 @@ SmallPtrSet<Instruction *, 32> needed(const Walk &W, const Model &M, const Loop 
         Todo.push_back(P->getIncomingValueForBlock(Before.lookup(P->getParent())));
       continue;
     }
-    if (isa<LoadInst>(I))
-      for (const Walk::Read &R : W.Reads)
-        if (R.I == I)
-          for (unsigned J = R.Before; J-- > 0;)
-            if (W.Writes[J].At.A == R.At.A) {
-              Todo.push_back(W.Writes[J].I->getValueOperand());
-              break;
-            }
-    append_range(Todo, I->operands());
+    if (auto R = find_if(W.Reads, [&](const Walk::Read &R) { return R.I == I; }); R != W.Reads.end() && R->From >= 0)
+      Todo.push_back(W.Writes[size_t(R->From)].I->getValueOperand()); // in place of the load
+    else
+      append_range(Todo, I->operands());
   }
   return Need;
 }
@@ -1121,14 +1155,9 @@ void dryRun(IR &B, const Walk &W, const SmallPtrSetImpl<Instruction *> &Need, Ba
       if (isa<PHINode>(I) || I.isTerminator() || !Need.count(&I))
         continue;
       if (auto *X = dyn_cast<LoadInst>(&I)) {
-        Value *Passed = nullptr;
-        for (const Walk::Read &R : W.Reads)
-          if (R.I == X)
-            for (unsigned J = R.Before; J-- > 0 && !Passed;)
-              if (W.Writes[J].At.A == R.At.A)
-                Passed = W.Writes[J].I->getValueOperand();
-        if (Passed) {
-          Map[X] = Now(Passed);
+        if (auto R = find_if(W.Reads, [&](const Walk::Read &R) { return R.I == X; }); R != W.Reads.end() && R->From >= 0) {
+          Value *Passed = Now(W.Writes[size_t(R->From)].I->getValueOperand());
+          Map[X] = Passed;
           continue;
         }
       }
@@ -1255,18 +1284,18 @@ bool Variant::prepare(Site &S, LoadInst *Byte, AAResults &Aliases) {
   unsigned First = 0;
   while (!Idle[First])
     ++First;
-  W = std::make_unique<Walk>(L, Byte, First, Take, Fold, DL);
-  if (!W->Why.empty())
-    return S.fail("byte " + Twine(First) + ": " + W->Why);
   BatchAAResults AA(Aliases);
   AA.enableCrossIterationMode();
+  W = std::make_unique<Walk>(L, Byte, First, Take, Fold, DL, &AA);
+  if (!W->Why.empty())
+    return S.fail("byte " + Twine(First) + ": " + W->Why);
   M = std::make_unique<Model>(*W, L, Byte, AA, DL);
   if (!M->Why.empty())
     return S.fail(M->Why);
   std::string Effects = W->effects(), Way = W->way();
   for (unsigned B = First + 1; B < 256; ++B)
     if (Idle[B]) {
-      Walk V(L, Byte, B, Take, Fold, DL);
+      Walk V(L, Byte, B, Take, Fold, DL, &AA);
       if (!V.Why.empty())
         return S.fail("byte " + Twine(B) + ": " + V.Why);
       if (V.effects() != Effects)
@@ -1282,7 +1311,7 @@ bool Variant::prepare(Site &S, LoadInst *Byte, AAResults &Aliases) {
     }
   GoesOn = ByTable;
   for (unsigned B = 0; B < 256 && !GoesOn; ++B)
-    GoesOn = !Idle[B] && Walk(L, Byte, B, Take, Fold, DL).Why != Walk::Leaves;
+    GoesOn = !Idle[B] && Walk(L, Byte, B, Take, Fold, DL, &AA).Why != Walk::Leaves;
   if (M->Tables.empty() == ByTable)
     return S.fail(ByTable ? "the loop has no table" : "the loop asks a table");
 
@@ -1640,7 +1669,7 @@ bool bits(Site &S) {
       Walk::State Given;
       for (unsigned J = 0; J < State.size(); ++J)
         Given.insert({State[J], Values[I][J]});
-      Walk W(L, Byte, X, {}, Fold, DL, &Given);
+      Walk W(L, Byte, X, {}, Fold, DL, /*AA=*/nullptr, &Given); // a turn that stores is none of these
       if (!W.Why.empty() || !W.Writes.empty())
         continue;
       Turn_ T;
@@ -1922,7 +1951,7 @@ void look(Loop &L, LoadInst *Byte, bool Fold, BatchAAResults &AA, const DataLayo
     while (!Todo.empty() && Budget--) {
       SmallVector<int, 4> Take = Todo.back();
       Todo.pop_back();
-      Walk W(L, Byte, Probe, Take, Fold, DL);
+      Walk W(L, Byte, Probe, Take, Fold, DL, &AA);
       if (W.More && Take.size() < 8) {
         for (unsigned I = W.More; I-- > 0;) {
           Todo.push_back(Take);
@@ -1949,7 +1978,7 @@ void look(Loop &L, LoadInst *Byte, bool Fold, BatchAAResults &AA, const DataLayo
       StringMap<bool> Fits; // another way with the same effects, by the rule of `Variant::prepare`
       Fits[Way] = true;
       for (unsigned B = 0; B < 256; ++B) {
-        Walk V(L, Byte, B, Take, Fold, DL);
+        Walk V(L, Byte, B, Take, Fold, DL, &AA);
         if (!V.Why.empty() || V.effects() != Effects)
           continue;
         auto [It, New] = Fits.try_emplace(V.way(), false);

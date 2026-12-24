@@ -864,6 +864,7 @@ class Claims:
         """Two functions without loops: the same way out, the same results, the same memory after it, the same bytes read. Where
         this one returns an undefined value, the other one may return anything."""
         need(not self.loop and not any(e["kind"] in CALLS for c in (self.c, other) for e in c["effects"]), "a function that runs others")
+        need(not any(x.get("effects_on_the_way") for c in (self.c, other) for x in c["exits"]), "a panic path that does more than panic")
         if self.c["args"] != other["args"]:
             raise Refuted("other arguments")
         if any(n["op"] in ("undef", "opaque") or n["op"] in FLOATS for n in other["body"]["nodes"]):
