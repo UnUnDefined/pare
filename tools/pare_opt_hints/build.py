@@ -16,7 +16,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = {"CALLS": 1, "UNDEF": 1, "FLOAT": 1, "BLOCKS": 1, "ACYCLIC": 400, "FUNCTION": 1}  # what the contract plugin is asked for
-ARMS = ("native", "idle", "record", "placebo", "facts", "hints", "assume", "bare", "force", "early", "trace")
+ARMS = ("native", "idle", "record", "placebo", "facts", "hints", "assume", "bare", "force", "early", "trace", "antislp", "words")
+ALONE = ("antislp", "words", "hints")  # where LLVM may not pack 64-bit multiplications. The other arms are there to be compared with, so they say no
 
 
 @functools.lru_cache(None)
@@ -51,14 +52,22 @@ def environment(arm, work, manifest=None):
       bare      the hints alone
       force     the hints, and LLVM's vectorizer has to take the loops without panics, whatever it thinks of the cost
       early     the same, and the vectorizer, LICM and the unroller run on these loops right after the hints
-      trace     the hints, and trace.jsonl says what became of each of these loops. Not for measuring"""
+      trace     the hints, and trace.jsonl says what became of each of these loops. Not for measuring
+      antislp   no manifest. 64-bit multiplications stay out of vectors where the processor cannot multiply those. `hints` does that as well
+      words     the same, and 32-bit multiplications too"""
     env, work = clean(), Path(work)
+    if arm != "native":
+        env.update(PARE_HINTS_ANTISLP=str(int(arm in ALONE)), PARE_HINTS_ANTISLP_WORDS=str(int(arm == "words")))
+    if arm in ALONE:
+        work.mkdir(parents=True, exist_ok=True)
+        (work / "antislp.jsonl").unlink(missing_ok=True)
+        env["PARE_HINTS_ANTISLP_LOG"] = str(work / "antislp.jsonl")
     if arm == "record":
         for d in ("contracts", "record"):
             shutil.rmtree(work / d, ignore_errors=True)
             (work / d).mkdir(parents=True)
         env.update(PARE_CONTRACT_OUT=str(work / "contracts"), PARE_HINTS_RECORD=str(work / "record"), **{f"PARE_CONTRACT_{k}": str(v) for k, v in CONTRACT.items()})
-    elif arm not in ("native", "idle"):
+    elif arm not in ("native", "idle", "antislp", "words"):
         work.mkdir(parents=True, exist_ok=True)
         for f in ("stats.jsonl", "trace.jsonl"):
             (work / f).unlink(missing_ok=True)

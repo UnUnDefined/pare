@@ -2,7 +2,8 @@
 //
 // Loaded with `rustc -Zllvm-plugins=libpare_hints.so`. It runs at the place where libpare_contract.so reads a function
 // (OptimizerEarly: inlining and simplification are over, the loop vectorizer has not started), so a fact about a block of
-// a contract is a fact about the same block here. Environment, and without the first two no pass is registered at all:
+// a contract is a fact about the same block here. Under fat LTO that place is VectorizerStart in the pipeline of the link, one
+// function at a time. Environment, and without the first two nothing of a manifest is looked for:
 //   PARE_HINTS_FILE=<file>    the manifest that tools/pare_opt_hints/planner.py wrote. Applies it
 //   PARE_HINTS_RECORD=<dir>   writes the fingerprint and the branches of every function, for the planner. Changes nothing
 //   PARE_HINTS_STATS=<file>   appends one JSON line per module: what was applied, what was skipped, and why
@@ -15,8 +16,13 @@
 //   PARE_HINTS_TRACE=<file>   one JSON line for every loop that lost its panics and is still there at the end. The name stays on the
 //                             loop until then, so a build with a trace is for looking and not for measuring
 //   PARE_HINTS_FAULT=1        breaks the IR of the trial run on purpose, to test that nothing gets past it
+//   PARE_HINTS_ANTISLP=0      does not keep LLVM from packing 64-bit multiplications, see class Lanes. 1: also while recording and for a placebo
+//   PARE_HINTS_ANTISLP_WORDS=1  the same for 32-bit multiplications. Not what this was made for, so only if asked
+//   PARE_HINTS_ANTISLP_LOG=<file>  one JSON line for every function with such multiplications side by side: what was tried, what was done
 //
-// This file proves nothing. It believes the manifest, whose every line went through hacks.gate, and it makes sure that the
+// Lanes is no hint of a manifest and needs no proof: it leaves out one optional pass of LLVM for a function and changes no instruction.
+//
+// The rest of this file proves nothing. It believes the manifest, whose every line went through hacks.gate, and it makes sure that the
 // manifest speaks about this very code:
 //   1. the SHA-256 in the manifest is the one of the manifest;
 //   2. the fingerprint of the function is the recorded one. It covers the text of all its instructions, attributes, metadata
@@ -32,9 +38,11 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -46,10 +54,15 @@
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ModuleSlotTracker.h"
+#include "llvm/IR/PassInstrumentation.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/MC/MCSubtargetInfo.h"
+#include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Plugins/PassPlugin.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
@@ -65,6 +78,7 @@
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Vectorize/LoopVectorize.h"
+#include "llvm/Transforms/Vectorize/SLPVectorizer.h"
 
 #include <cstdlib>
 #include <fcntl.h>
@@ -286,6 +300,27 @@ public:
       S += "\n" + Name + " " + D;
     return sha256(S);
   }
+
+  // Under fat LTO functions pass by one at a time. F counts as it is now, and what it calls as it was when it was first looked at.
+  // Every function is looked at before a manifest changes it, with a manifest or without, so both builds see the same.
+  std::string passing(const Function &F) {
+    std::optional<std::pair<std::string, SmallVector<const Function *, 8>>> First;
+    if (auto It = Own.find(&F); It != Own.end()) {
+      First.emplace(It->second, Calls[&F]);
+      Own.erase(It);
+    }
+    for (const Function &G : M) // the tracker numbers the values of F anew only if it saw another function in between
+      if (&G != &F && !G.isDeclaration()) {
+        Slots.incorporateFunction(G);
+        break;
+      }
+    std::string S = of(F);
+    if (First) {
+      Own[&F] = std::move(First->first);
+      Calls[&F] = std::move(First->second);
+    }
+    return S;
+  }
 };
 
 // What a branch or a value tests, in one word or three. Not a proof of anything, but a wrong place seldom reads the same.
@@ -304,12 +339,11 @@ std::string describe(const Value *V) {
 // ---------------------------------------------------------------------------------------------
 // Recording
 
-void record(Module &M, FunctionAnalysisManager &AM, OptimizationLevel Level, const std::string &Dir) {
-  Fingerprints Prints(M, Level);
-  std::string S;
-  for (Function &F : M) {
-    if (F.isDeclaration() || F.hasAvailableExternallyLinkage())
-      continue;
+bool ours(const Function &F) { return !F.isDeclaration() && !F.hasAvailableExternallyLinkage(); }
+
+void record(Function &F, FunctionAnalysisManager &AM, const std::string &Print, std::string &S) {
+  const Module &M = *F.getParent();
+  {
     DenseMap<const BasicBlock *, int> Id;
     for (const BasicBlock &B : F)
       Id[&B] = int(Id.size());
@@ -321,7 +355,7 @@ void record(Module &M, FunctionAnalysisManager &AM, OptimizationLevel Level, con
       J.attribute("schema", "pare.hint_record.v1");
       J.attribute("module", json::fixUTF8(M.getModuleIdentifier()));
       J.attribute("function", json::fixUTF8(F.getName()));
-      J.attribute("fingerprint", Prints.of(F));
+      J.attribute("fingerprint", Print);
       J.attribute("args", int64_t(F.arg_size()));
       J.attributeArray("blocks", [&] { // opcodes, the loop around, what the branch tests, where it goes
         for (const BasicBlock &B : F)
@@ -376,9 +410,12 @@ void record(Module &M, FunctionAnalysisManager &AM, OptimizationLevel Level, con
       AM.invalidate(F, PA);
     }
   }
+}
+
+std::string recordFile(const std::string &Dir) {
   timespec T;
   clock_gettime(CLOCK_REALTIME, &T);
-  append(Dir + "/record-" + std::to_string(::getpid()) + "-" + std::to_string(uint64_t(T.tv_sec) * 1000000000u + uint64_t(T.tv_nsec)) + ".jsonl", S);
+  return Dir + "/record-" + std::to_string(::getpid()) + "-" + std::to_string(uint64_t(T.tv_sec) * 1000000000u + uint64_t(T.tv_nsec)) + ".jsonl";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1153,16 +1190,23 @@ FunctionPassManager vectorizer() {
 struct HintPass : PassInfoMixin<HintPass> {
   OptimizationLevel Level;
   FunctionPassManager Cleanup;
-  HintPass(OptimizationLevel L, FunctionPassManager C) : Level(L), Cleanup(std::move(C)) {
+  bool Rewrite; // not in front of a link that shows the functions to a planner again
+  HintPass(OptimizationLevel L, FunctionPassManager C, bool Rewrite = true) : Level(L), Cleanup(std::move(C)), Rewrite(Rewrite) {
     if (word("PARE_HINTS_VECTOR") == "early")
       Cleanup.addPass(vectorizer());
   }
 
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
     FunctionAnalysisManager &AM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
-    if (const char *Dir = std::getenv("PARE_HINTS_RECORD"))
-      record(M, AM, Level, Dir);
-    const char *Path = std::getenv("PARE_HINTS_FILE");
+    if (const char *Dir = std::getenv("PARE_HINTS_RECORD")) {
+      Fingerprints Prints(M, Level);
+      std::string S;
+      for (Function &F : M)
+        if (ours(F))
+          record(F, AM, Prints.of(F), S);
+      append(recordFile(Dir), S);
+    }
+    const char *Path = Rewrite ? std::getenv("PARE_HINTS_FILE") : nullptr;
     return Path && apply(M, AM, manifest(Path)) ? changed() : PreservedAnalyses::all();
   }
 
@@ -1174,14 +1218,15 @@ struct HintPass : PassInfoMixin<HintPass> {
     return PA;
   }
 
-  bool apply(Module &M, FunctionAnalysisManager &AM, const Manifest &All) {
+  // With `Only`, what the manifest says about this one function, whose fingerprint is Print.
+  bool apply(Module &M, FunctionAnalysisManager &AM, const Manifest &All, const Function *Only = nullptr, StringRef Print = "") {
     const bool Placebo = flag("PARE_HINTS_PLACEBO"), Clean = flag("PARE_HINTS_CLEANUP", true);
     Applier A(M);
     std::vector<Job> Jobs;
     std::optional<Fingerprints> Prints;
     size_t Mine = 0;
     for (const Plan &P : All.Plans) {
-      if (P.Module != M.getModuleIdentifier())
+      if (P.Module != M.getModuleIdentifier() || (Only && P.Name != Only->getName()))
         continue;
       Mine += P.Hints.size();
       Function *F = M.getFunction(P.Name);
@@ -1189,9 +1234,9 @@ struct HintPass : PassInfoMixin<HintPass> {
         A.skip(P, "no such function");
         continue;
       }
-      if (!Prints)
+      if (!Only && !Prints)
         Prints.emplace(M, Level);
-      if (int(F->size()) != P.Blocks || Prints->of(*F) != P.Print) {
+      if (int(F->size()) != P.Blocks || (Only ? Print.str() : Prints->of(*F)) != P.Print) {
         A.skip(P, "the function is not the one of the proof");
         continue;
       }
@@ -1239,22 +1284,292 @@ struct HintPass : PassInfoMixin<HintPass> {
   static bool isRequired() { return true; }
 };
 
+// The same in the pipeline of a link with fat LTO, which has no place where a plugin gets the whole module before the vectorizer.
+struct Link {
+  std::optional<Fingerprints> Prints;
+  std::set<std::string> Came;
+  std::string File; // of the record
+};
+
+struct LinkHintPass : PassInfoMixin<LinkHintPass> {
+  std::shared_ptr<Link> S;
+  HintPass Hints;
+  LinkHintPass(std::shared_ptr<Link> S, HintPass H) : S(std::move(S)), Hints(std::move(H)) {}
+
+  static bool about(const Manifest &All, const Module &M) {
+    return any_of(All.Plans, [&](const Plan &P) { return P.Module == M.getModuleIdentifier(); });
+  }
+
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+    Module &M = *F.getParent();
+    const char *Dir = std::getenv("PARE_HINTS_RECORD"), *Path = std::getenv("PARE_HINTS_FILE");
+    const Manifest *All = Path ? &manifest(Path) : nullptr;
+    if (!ours(F) || (!Dir && !(All && about(*All, M))))
+      return PreservedAnalyses::all();
+    if (!S->Prints)
+      S->Prints.emplace(M, Hints.Level);
+    std::string Print = S->Prints->passing(F); // also of functions without hints, since a later one may call them
+    S->Came.insert(F.getName().str());
+    if (Dir) {
+      if (S->File.empty())
+        S->File = recordFile(Dir);
+      std::string Line;
+      record(F, AM, Print, Line);
+      append(S->File, Line);
+    }
+    return All && Hints.apply(M, AM, *All, &F, Print) ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  }
+  static bool isRequired() { return true; }
+};
+
+// At the end of the link: which functions of the manifest never came.
+struct LinkEndPass : PassInfoMixin<LinkEndPass> {
+  std::shared_ptr<Link> S;
+  explicit LinkEndPass(std::shared_ptr<Link> S) : S(std::move(S)) {}
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    const char *Path = std::getenv("PARE_HINTS_FILE"), *Stats = std::getenv("PARE_HINTS_STATS");
+    if (Path && Stats) {
+      Applier A(M);
+      const Manifest &All = manifest(Path);
+      for (const Plan &P : All.Plans)
+        if (P.Module == M.getModuleIdentifier() && !S->Came.count(P.Name))
+          A.skip(P, "no such function");
+      if (!A.Skipped.empty())
+        A.write(Stats, All.Sum, {}, {}, {}, 0, flag("PARE_HINTS_PLACEBO"));
+    }
+    S->Prints.reset();
+    return PreservedAnalyses::all();
+  }
+  static bool isRequired() { return true; }
+};
+
+// ---------------------------------------------------------------------------------------------
+// 64-bit multiplications side by side
+
+// Below AVX-512DQ x86 has no vector instruction for the low 64 bits of a 64-bit product. A vector of them becomes three `vpmuludq`, two shifts
+// and two additions, one after the other, and often a way into vector registers and back. LLVM's SLP pass takes the lanes of a hash
+// for a bargain all the same: it counts instructions, and in a chain of multiplications the time goes by latency. `imul` needs 3 cycles.
+//
+// So the SLP pass is left out for a function if all of this holds:
+//   1. it is compiled for x86-64 without AVX-512DQ, which is asked of LLVM's own table of processors with the function's attributes;
+//   2. one of its blocks has two such multiplications that do not wait for each other, each mixed with xor, shift or rotate, and what
+//      they give is multiplied again or carried into the next turn of the loop. Without such a chain latency does not matter. A sum of
+//      products is no mixing: there vectors can pay. No name and no constant is looked for;
+//   3. SLP, let loose on a copy of the function just then, does pack multiplications of this kind. The copy is thrown away;
+//   4. it packs no floating point there, which would be lost as well, and not much else: a vector multiplication costs about ten
+//      cycles more than `imul`, and in ten cycles a core does some 40 instructions. Every other vector of four saves three.
+// Nothing else is touched: the loop vectorizer has run, all other functions get their SLP pass, and no attribute or instruction is
+// added. What the pass would have done is an optimization, so leaving it out cannot change a result.
+class Lanes {
+  FunctionAnalysisManager *AM = nullptr;
+  const Function *Next = nullptr; // whose passes run now
+  std::map<std::pair<std::string, std::string>, bool> Targets;
+  const bool Words = flag("PARE_HINTS_ANTISLP_WORDS"); // `vpmulld` exists, and takes ten cycles too
+  static constexpr unsigned MostOthers = 13;            // for one multiplication, see 4
+
+  struct Count {
+    unsigned Packed = 0, Floats = 0, Others = 0;
+  };
+
+public:
+  void enter(const Function &F, FunctionAnalysisManager &A) {
+    Next = &F;
+    AM = &A;
+  }
+
+  // Whether F can do without its SLP pass, asked right before that would run.
+  bool better(const Function &F) {
+    if (Next != &F || !AM || !ours(F) || F.hasOptNone() || none_of(F, [&](const BasicBlock &B) { return side(B); }) || !lacks(F))
+      return false;
+    const Count Before = count(F);
+    ValueToValueMapTy Map;
+    Function *Copy = CloneFunction(const_cast<Function *>(&F), Map);
+    SLPVectorizerPass().run(*Copy, *AM);
+    const Count After = count(*Copy);
+    AM->clear(*Copy, Copy->getName());
+    Copy->eraseFromParent();
+    const int Packed = int(After.Packed) - int(Before.Packed), Floats = int(After.Floats) - int(Before.Floats), Others = int(After.Others) - int(Before.Others);
+    const char *Why = Packed <= 0 ? "SLP packs none of them" : Floats > 0 ? "SLP packs floating point too" : Others > int(MostOthers) * Packed ? "SLP packs much else" : nullptr;
+    if (const char *Path = std::getenv("PARE_HINTS_ANTISLP_LOG")) {
+      std::string S;
+      raw_string_ostream OS(S);
+      json::OStream J(OS);
+      J.object([&] {
+        J.attribute("schema", "pare.antislp.v1");
+        J.attribute("module", json::fixUTF8(F.getParent()->getModuleIdentifier()));
+        J.attribute("function", json::fixUTF8(F.getName()));
+        J.attribute("what", Why ? Why : "without SLP");
+        J.attribute("multiplications", int64_t(Packed)); // vectors of them that SLP makes
+        J.attribute("floats", int64_t(Floats));
+        J.attribute("others", int64_t(Others));
+      });
+      OS << "\n";
+      append(Path, S);
+    }
+    return !Why;
+  }
+
+private:
+  // Whether a vector of this multiplication, or this vector of them, has to be put together.
+  bool emulated(const Instruction &I) const {
+    if (I.getOpcode() != Instruction::Mul || !lane(I.getType()->getScalarType()))
+      return false;
+    const DataLayout &DL = I.getDataLayout();
+    const Value *A = I.getOperand(0), *B = I.getOperand(1);
+    const APInt *C;
+    if (PatternMatch::match(B, PatternMatch::m_APInt(C)) && (C->isPowerOf2() || (*C - 1).isPowerOf2() || (*C + 1).isPowerOf2()))
+      return false; // a shift, and an addition or subtraction
+    if (I.getType()->getScalarType()->isIntegerTy(32))
+      return true;
+    if (computeKnownBits(A, DL).countMinLeadingZeros() >= 32 && computeKnownBits(B, DL).countMinLeadingZeros() >= 32)
+      return false; // one pmuludq
+    return ComputeNumSignBits(A, DL) <= 32 || ComputeNumSignBits(B, DL) <= 32; // else one pmuldq
+  }
+
+  bool lane(const Type *T) const { return T->isIntegerTy(64) || (Words && T->isIntegerTy(32)); }
+
+  static bool stirs(const Value *V) {
+    if (auto *C = dyn_cast<IntrinsicInst>(V))
+      return C->getIntrinsicID() == Intrinsic::fshl || C->getIntrinsicID() == Intrinsic::fshr;
+    auto *I = dyn_cast<BinaryOperator>(V);
+    return I && (I->getOpcode() == Instruction::Xor || I->getOpcode() == Instruction::Shl || I->getOpcode() == Instruction::LShr);
+  }
+
+  // The products in a sum, 2 for two or more.
+  static unsigned products(const Value *V, unsigned Depth = 0) {
+    auto *I = dyn_cast<BinaryOperator>(V);
+    if (!I || Depth == 8)
+      return 0;
+    if (I->getOpcode() == Instruction::Mul)
+      return 1;
+    return I->getOpcode() == Instruction::Add ? std::min(2u, products(I->getOperand(0), Depth + 1) + products(I->getOperand(1), Depth + 1)) : 0;
+  }
+
+  bool mixed(const Instruction &I) const {
+    return any_of(I.operands(), [](const Use &U) { return stirs(U.get()); }) || any_of(I.users(), [&](const User *U) {
+             return stirs(U) || (lane(U->getType()) && products(U) == 1 && !isa<PHINode>(U) && cast<Instruction>(U)->getOpcode() == Instruction::Add && any_of(U->users(), stirs));
+           });
+  }
+
+  // Two of them that do not wait for each other, in a chain. The rank of a value is the number of multiplications on the longest way
+  // to it, and of two with the same rank neither can depend on the other.
+  bool side(const BasicBlock &B) const {
+    if (count_if(B, [&](const Instruction &I) { return I.getOpcode() == Instruction::Mul && lane(I.getType()); }) < 2)
+      return false;
+    DenseMap<const Value *, unsigned> Rank;
+    SmallSet<unsigned, 8> Seen;
+    bool Two = false, Chain = false;
+    for (const Instruction &I : B) {
+      if (isa<PHINode>(I))
+        continue;
+      unsigned R = 0;
+      for (const Use &U : I.operands())
+        R = std::max(R, Rank.lookup(U.get()));
+      if (lane(I.getType()) && emulated(I)) {
+        if (mixed(I)) {
+          Two |= !Seen.insert(R).second;
+          Chain |= R > 0;
+        }
+        ++R;
+      }
+      Rank[&I] = R;
+    }
+    for (const PHINode &P : B.phis())
+      if (int N = P.getBasicBlockIndex(&B); N >= 0 && lane(P.getType()))
+        Chain |= Rank.lookup(P.getIncomingValue(unsigned(N))) > 0;
+    return Two && Chain;
+  }
+
+  // Compiled for x86-64, and for a processor that lacks the instruction.
+  bool lacks(const Function &F) {
+    const Triple &T = F.getParent()->getTargetTriple();
+    if (T.getArch() != Triple::x86_64 || !F.hasFnAttribute("target-cpu"))
+      return false;
+    std::pair<std::string, std::string> Key{F.getFnAttribute("target-cpu").getValueAsString().str(), F.getFnAttribute("target-features").getValueAsString().str()};
+    auto [It, New] = Targets.try_emplace(Key, false);
+    if (New) {
+      std::string Error;
+      const Target *X = TargetRegistry::lookupTarget(T, Error);
+      std::unique_ptr<MCSubtargetInfo> Info(X ? X->createMCSubtargetInfo(T, Key.first, Key.second) : nullptr);
+      It->second = Info && !Info->checkFeatures("+avx512dq");
+    }
+    return It->second;
+  }
+
+  Count count(const Function &F) const {
+    Count N;
+    for (const BasicBlock &B : F)
+      for (const Instruction &I : B) {
+        if (!I.getType()->isVectorTy() || !(isa<BinaryOperator>(I) || isa<UnaryOperator>(I) || isa<CallBase>(I) || isa<CastInst>(I)))
+          continue;
+        if (I.getType()->isFPOrFPVectorTy())
+          ++N.Floats;
+        else if (emulated(I))
+          ++N.Packed;
+        else
+          ++N.Others;
+      }
+    return N;
+  }
+};
+
+struct EnterPass : PassInfoMixin<EnterPass> {
+  std::shared_ptr<Lanes> S;
+  explicit EnterPass(std::shared_ptr<Lanes> S) : S(std::move(S)) {}
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+    S->enter(F, AM);
+    return PreservedAnalyses::all();
+  }
+  static bool isRequired() { return true; }
+};
+
 } // namespace
 
 extern "C" LLVM_ATTRIBUTE_VISIBILITY_DEFAULT PassPluginLibraryInfo llvmGetPassPluginInfo() {
   return {LLVM_PLUGIN_API_VERSION, "pare_hints", LLVM_VERSION_STRING, [](PassBuilder &PB) {
+            // An optional pass can be left out for one function, and that is asked right before it would run.
+            if (auto *Ask = PB.getPassInstrumentationCallbacks(); Ask && flag("PARE_HINTS_ANTISLP", !std::getenv("PARE_HINTS_RECORD") && !flag("PARE_HINTS_PLACEBO"))) {
+              auto S = std::make_shared<Lanes>();
+              PB.registerVectorizerStartEPCallback([S](FunctionPassManager &FPM, OptimizationLevel L) {
+                if (L != OptimizationLevel::O0)
+                  FPM.addPass(EnterPass(S));
+              });
+              Ask->registerShouldRunOptionalPassCallback([S](StringRef Pass, Any IR) {
+                if (Pass != SLPVectorizerPass::name())
+                  return true;
+                const auto *F = any_cast<const Function *>(&IR);
+                return !F || !S->better(**F);
+              });
+            }
             if (!std::getenv("PARE_HINTS_FILE") && !std::getenv("PARE_HINTS_RECORD"))
               return;
-            PB.registerOptimizerEarlyEPCallback([&PB](ModulePassManager &MPM, OptimizationLevel L, ThinOrFullLTOPhase Phase) {
-              if (L != OptimizationLevel::O0 && Phase != ThinOrFullLTOPhase::ThinLTOPreLink)
-                MPM.addPass(HintPass(L, PB.buildFunctionSimplificationPipeline(L, ThinOrFullLTOPhase::None)));
+            // The callbacks are asked while a pipeline is put together, in its order. In a link with fat LTO there is no OptimizerEarly.
+            auto Early = std::make_shared<bool>(false);
+            auto Late = std::make_shared<Link>();
+            auto Pass = [&PB](OptimizationLevel L, bool Rewrite = true) { return HintPass(L, PB.buildFunctionSimplificationPipeline(L, ThinOrFullLTOPhase::None), Rewrite); };
+            PB.registerOptimizerEarlyEPCallback([Pass, Early](ModulePassManager &MPM, OptimizationLevel L, ThinOrFullLTOPhase Phase) {
+              if (L == OptimizationLevel::O0 || Phase == ThinOrFullLTOPhase::ThinLTOPreLink)
+                return;
+              *Early = true; // the vectorizer of this pipeline comes next
+              MPM.addPass(Pass(L, Phase != ThinOrFullLTOPhase::FullLTOPreLink));
+            });
+            PB.registerVectorizerStartEPCallback([Pass, Early, Late](FunctionPassManager &FPM, OptimizationLevel L) {
+              if (L != OptimizationLevel::O0 && !std::exchange(*Early, false))
+                FPM.addPass(LinkHintPass(Late, Pass(L)));
+            });
+            PB.registerFullLinkTimeOptimizationLastEPCallback([Late](ModulePassManager &MPM, OptimizationLevel L) {
+              if (L == OptimizationLevel::O0)
+                return;
+              MPM.addPass(LinkEndPass(Late));
+              if (std::getenv("PARE_HINTS_TRACE"))
+                MPM.addPass(TracePass());
             });
             if (std::getenv("PARE_HINTS_TRACE"))
               PB.registerOptimizerLastEPCallback([](ModulePassManager &MPM, OptimizationLevel, ThinOrFullLTOPhase) { MPM.addPass(TracePass()); });
-            PB.registerPipelineParsingCallback([&PB](StringRef Name, ModulePassManager &MPM, ArrayRef<PassBuilder::PipelineElement>) {
+            PB.registerPipelineParsingCallback([Pass](StringRef Name, ModulePassManager &MPM, ArrayRef<PassBuilder::PipelineElement>) {
               if (Name != "pare-hints")
                 return false;
-              MPM.addPass(HintPass(OptimizationLevel::O3, PB.buildFunctionSimplificationPipeline(OptimizationLevel::O3, ThinOrFullLTOPhase::None)));
+              MPM.addPass(Pass(OptimizationLevel::O3));
               return true;
             });
           }};

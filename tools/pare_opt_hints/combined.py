@@ -47,6 +47,7 @@ OUT = ROOT / "target/pare-opt-hints/combined"
 FLAVOUR = "count"
 WORKERS = int(os.environ.get("PARE_WORKERS", 2))  # never more: this machine makes mistakes under load
 ARMS = ("native", "hints", "x86", "combined")
+ALONE = ("hints", "combined-all", "combined")  # where 64-bit multiplications stay out of vectors. Not where hints are chosen by a profile
 bx.OUT, bx.JOBS = OUT, WORKERS
 
 
@@ -68,7 +69,7 @@ def flags(arm):
 def cargo(split, arm, **asked):
     w, target, start = bx.prepare(split, OUT), folder(split) / f"target-{arm}", time.monotonic()
     shutil.rmtree(target, ignore_errors=True)
-    env = {**build.clean(), "CARGO_TARGET_DIR": str(target), "CARGO_INCREMENTAL": "0", "RUSTFLAGS": flags(arm), **layouts.variable(), **asked}
+    env = {**build.clean(), "CARGO_TARGET_DIR": str(target), "CARGO_INCREMENTAL": "0", "RUSTFLAGS": flags(arm), "PARE_HINTS_ANTISLP": str(int(arm in ALONE)), **layouts.variable(), **asked}
     r = subprocess.run(["cargo", "build", "--release", "--locked", "--offline", f"-j{WORKERS}", "--target", rb.TRIPLE], cwd=w / "bin", env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if r.returncode:
         raise SystemExit(f"{split} {arm}: build failed\n{r.stderr[-5000:]}")
