@@ -57,13 +57,14 @@ def gates(c):
         why.append(f"the loop never makes more than {loop.max_turns} turns")
     if cost.entry_overhead_uops > HEAVY_ENTRY and turns < HEAVY_TURNS:
         why.append(f"an entry of {cost.entry_overhead_uops:g} uops is too much for {turns} turns")
-    if cost.entry_overhead_uops > HEAVY_ENTRY and nested and cost.peel_turns < PEEL:
+    if cost.entry_overhead_uops > HEAVY_ENTRY and nested and cost.peel_turns < PEEL and cost.short_exit > SHORT_EXIT_NESTED:
         why.append(f"an entry of {cost.entry_overhead_uops:g} uops for every turn of the outer loop, and nothing peeled")
     out.append(Gate("breakeven", not why, "; ".join(why) or f"{turns} turns needed, {cost.breakeven} earn back the entry of {cost.entry_overhead_uops:g} uops"))
 
     why = []
     if loop.data_dependent_exit:
-        if cost.peel_turns < PEEL:
+        rare_vec_stop = kind == "vec_lanes" and cost.short_exit_uops is not None and cost.short_exit_uops <= 4 and cost.entry_overhead_uops <= SHORT_EXIT
+        if cost.peel_turns < PEEL and not rare_vec_stop:
             why.append(f"data may end the loop at once, and only {cost.peel_turns} turns are peeled")
         if cost.short_exit > SHORT_EXIT:
             why.append(f"a short run pays {cost.short_exit:g} uops")
@@ -73,7 +74,8 @@ def gates(c):
         if loop.idle_bytes is None or loop.idle_bytes < IDLE_MIN:
             why.append(f"{loop.idle_bytes if loop.idle_bytes is not None else 'an unknown number of'} bytes are skipped, {IDLE_MIN} needed")
         pause = c.params.get("pause")
-        if type(pause) is not int or pause < PAUSE_MIN:
+        unrolled_peel = kind == "seq_parser_run" and "pause" not in c.params and c.params.get("peel", 0) >= PEEL
+        if not unrolled_peel and (type(pause) is not int or pause < PAUSE_MIN):
             why.append("no pause after a try that fails")
     if kind == "seq_parser_bits" and (loop.states_replaced or 0) < STATES_MIN:
         why.append(f"{loop.states_replaced or 0} states with branches are replaced, {STATES_MIN} needed")

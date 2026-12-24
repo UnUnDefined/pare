@@ -72,7 +72,7 @@ def _triggers(bb, config):
     total = sum(n for n, _ in r)
     step = {abs(s) for _, s in r}
     return {
-        "vec.lanes": [loop, alone, flat, (bool(writes), "writes nothing that moves"), fresh, straight, (not cfg.llvm_vectorized or bb.tables, ours[1])],
+        "vec.lanes": [loop, alone, (not cfg.inner_loop_ids, "runs an inner loop"), (bool(writes) or cfg.has_stores, "writes nothing"), fresh, straight, (not cfg.llvm_vectorized or bb.tables, ours[1])],
         # Streams are counted by their base: three bytes read and four written are two areas and not seven. Bytes that are only moved or
         # negated need no clamp, but there LLVM's vectors are as good.
         "vec.pixel": [loop, ints, (cfg.has_clamp_or_floor or not cfg.llvm_vectorized, "nothing is rounded or clamped, and " + ours[1]), (1 <= len(pixels) <= 6, f"{len(pixels)} areas of memory"),

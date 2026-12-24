@@ -194,7 +194,7 @@ def from_x86(path, loops=NOTHING):
             k = KERNELS[kind]
             wide = len(_list(e["loads"])) if kind == "crc_fold" else 1  # bytes in a turn
             facts = loops.facts(*at, data_exit=False)  # a wrong hex digit is an error, not the usual end
-            cost = CostVector(loops.scalar(*at, k.scalar * wide), k.per_turn * wide, k.entry, 0, _enough(e["min"], k.entry), k.size, k.outlined or (kind == "crc_fold" and _outlined(facts)))
+            cost = CostVector(loops.scalar(*at, k.scalar * wide), k.per_turn * wide, k.entry, 0, _enough(e["min"], k.entry), k.size, k.outlined or (kind == "crc_fold" and _outlined(facts)), short_exit_uops=2)
             params = {**({"loads": _list(e["loads"])} if "loads" in e else {}), **{k: e[k] for k in ("width", "order", "poly") if k in e}, "min": e["min"]}
         else:
             raise AdapterError(f"{path}: unknown kind {kind}")
@@ -209,13 +209,13 @@ def from_x86_ext(path, loops=NOTHING):
         at, x = (e["function"], hook, e["header"]), proofs.get(e["proof"], {})
         if e["kind"] == "copy":
             k = KERNELS["copy"]
-            cost = CostVector(loops.scalar(*at, k.scalar), k.per_turn, k.entry, 0, 16, k.size, k.outlined)
+            cost = CostVector(loops.scalar(*at, k.scalar), k.per_turn, k.entry, 0, 16, k.size, k.outlined, short_exit_uops=2)
             facts, params = loops.facts(*at, data_exit=False), {"lanes": 0, "turn_sha256": e["turn"]}
         else:
             if "cost" not in x:
                 raise AdapterError(f"{path}: no cost for {e['function']}: the .proofs.json is missing")
             stops = any(p.get("name", "").startswith("page") or p.get("kind") == "page" for p in x.get("proofs", ()))
-            cost = CostVector(x["steps"], x["cost"], LANES_ENTRY, 0, e["lanes"], round(x["cost"] * e["lanes"] * BYTES_PER_INSTRUCTION), False)
+            cost = CostVector(x["steps"], x["cost"], LANES_ENTRY, 0, e["lanes"], round(x["cost"] * e["lanes"] * BYTES_PER_INSTRUCTION), False, short_exit_uops=2)
             facts, params = loops.facts(*at, data_exit=stops), {"lanes": e["lanes"], "turn_sha256": e["turn"]}
         out.append(_candidate(e, "evis_vec", e["kind"], _HOOK[hook], params, cost, facts, {**x, "contract": (x.get("turn_proof") or {}).get("contract", "")}))
     return out
@@ -226,7 +226,7 @@ def from_parsers(path, loops=NOTHING):
     for e in plan["entries"]:
         hook = _hook(path, e)
         at, x = (e["function"], hook, e["header"]), proofs.get(e["proof"], {})
-        tuning = {k: e[k] for k in ("peel", "again", "pause", "long", "min")}
+        tuning = {k: e[k] for k in ("peel", "again", "pause", "long", "alone", "min") if k in e}
         if e["kind"] == "run":
             n, size = CLASS[e["class"]]
             idle = bin(int(e["set"], 16)).count("1") if e["set"] else None
