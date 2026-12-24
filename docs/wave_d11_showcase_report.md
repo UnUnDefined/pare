@@ -211,5 +211,5 @@ JPEG is the row to watch. For the others I would promise nothing.
 | `tools/pare_showcase/golden.json` | SHA-256 of 8 inputs and 14 outputs |
 | `tools/test_pare_showcase.py` | 34 tests: 16 on numbers and tables, 11 on outputs, 7 on the real command |
 
-**Test status.** The full suite passed four times in a row under `pare_slot.py`, 33 of 33 each time, and a short `--all` with two link orders went through in one piece. After that came one last change,
-the refusal above, with one more test. On that final code the 16 quick tests pass. The two full runs on it are still waiting for a processor slot.
+**Test status.** On the final code `tools/test_pare_showcase.py` ran twice under `pare_slot.py`: 34 of 34 both times. A short `--all` with two link orders went through in one piece, just before the
+last change (the refusal above).
