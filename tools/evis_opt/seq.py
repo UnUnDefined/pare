@@ -114,7 +114,7 @@ def subsets(ctx, survey, workers):
     def make(left):
         from pare_opt_parsers import subset_scan
         return subset_scan.make(ctx.contracts, survey, workers=workers, only=lambda c: _context.slot_of(c) in left, **_context.knowing(subset_scan.make, ctx))[0]
-    return wave_g(ctx, "subset_scan", "subset_scan", names, make, *(survey / x for x in ("subset_scan.jsonl", "seq", "vec", "parsers")))  # those have the fingerprints
+    return wave_g(ctx, "subset_scan", "subset_scan", names, make, survey / "subset_scan.jsonl")
 
 
 def wave_g(ctx, family, kind, names, make, *seen):

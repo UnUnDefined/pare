@@ -201,14 +201,14 @@ def make(contracts, survey, workers=1, only=None, least=None):
         at = m["function"], hook, m["header_block"]
         about = loops.facts(*at, data_exit=row["leaves"] > 0, idle_bytes=len(idle))
         cost = price(name, rows, mode, float(adapters.SEARCH_SCALAR), least or (MIN[name] if mode == "none" else max(MIN[name], MIN_COPY)), turns_in_front(row), row["bounds"])
-        params = {"loads": [row["loads"]], "class": name, "tables": list(hexed), "set": row["set"], "copy": mode, "min": cost.min_turns, "peel": cost.peel_turns, "outline": True}
+        params = dict(sorted({"loads": [row["loads"]], "class": name, "tables": list(hexed), "set": row["set"], "copy": mode, "min": cost.min_turns, "peel": cost.peel_turns, "outline": True}.items()))
         if mode == "widen1to4":
             params["widen"] = proofs.compiled()[0]
         more = {"claim": "a turn on one of these bytes counts" + (" and copies the byte" if mode != "none" else "") + ", and does nothing else", "idle": show(idle), "idle_bytes": len(idle), "turn": facts,
                 "kernel": proofs.search_name(name, rows), "proofs": [{k: r[k] for k in ("name", "queries", "proved")} for r in done.values()], "moves": row["moves"], "copy": mode,
                 "variable_stride": row["has_variable_stride_complement"], "bytes_that_end_the_loop": row["leaves"], "contract": facts["contract"], "module": row["module"], "function": m["function"], "demangled": m.get("demangled", ""),
                 "source": m.get("source", ""), "not_proved_here": NOT_PROVED}
-        proof = hashlib.sha256(json.dumps([*at, row["ir"], params, more], sort_keys=True).encode()).hexdigest()
+        proof = hashlib.sha256(json.dumps([*at, params, more], sort_keys=True).encode()).hexdigest()
         evidence[proof] = more
         candidates.append(types.OptCandidate("evis_seq", "subset_scan", row["module"], m["function"], adapters._HOOK[hook], row["ir"], m["header_block"], m["region_id"], facts["contract"], params, cost, proof,
                                              more, about))

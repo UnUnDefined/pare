@@ -222,10 +222,10 @@ AFTERWARDS = ("evis_cli/driver.py", "evis_opt/adapters.py", "evis_opt/arbiter.py
 # Variables about where, how fast and how loudly a planner works, as in evis_bench/dev84_cache.py. All others may change what it finds.
 NEUTRAL = re.compile(r"(EVIS|PARE)_(WORKERS|JOBS|BUILD_JOBS|MAX_CPU_SLOTS|SLOT_\w+|TEST_\w+|DEV84_\w+|DEV_CACHE|NO_DEV_CACHE|PROOF_CACHE|CACHE_KEY|CONTRACT_CACHE|CONTRACT_CACHE_KEY|CPP_CACHE|PLUGIN|PYTHON|VERBOSE|KEEP)")
 # Folder of a survey -> what its planner takes from the plugins (`native`). One that is not listed here depends on everything.
-READS = {"vec": ("copy", "x86_ext"), "reduce": ("copy", "x86_ext"), "seq": ("seq",), "parsers": ("seq", "parsers"), "hints": (), "clang_guard": ()}
-LOADS_PLUGIN = {"seq", "parsers"}  # `compiled` in their proofs.py lets libevis.so write kernels: opt -load-pass-plugin
-CHECKS_DIGEST = {"vec", "reduce", "seq", "parsers"}  # refuse a survey that was not made with these kernels
-MAKES_COSTS = {"reduce"}  # its answers are whole candidates, with costs and facts from adapters.py and types.py
+READS = {"vec": ("copy", "x86_ext"), "reduce": ("copy", "x86_ext"), "seq": ("seq",), "parsers": ("seq", "parsers"), "subset_scan.jsonl": ("seq", "parsers"), "hints": (), "clang_guard": ()}
+LOADS_PLUGIN = {"seq", "parsers", "subset_scan.jsonl", "vec"}  # `compiled` / `bitops_proofs` let libevis.so write kernels: opt -load-pass-plugin
+CHECKS_DIGEST = {"vec", "reduce", "seq", "parsers", "subset_scan.jsonl"}  # refuse a survey that was not made with these kernels
+MAKES_COSTS = {"reduce", "subset_scan.jsonl"}  # their answers are whole candidates, with costs and facts from adapters.py and types.py
 
 
 def _hashed(paths, root=None):
@@ -357,7 +357,7 @@ def depends(ctx, *survey, **more):
     # The names of these files have the number of a process in them, so only what is in them counts.
     data = sorted(hashlib.sha256(f.read_bytes()).hexdigest() for f in (*inside, *files(ctx.contracts, "*.jsonl")))
     out = Depends(_digest([base, data, ctx.said()]))
-    if known and len(survey) == 1 and survey[0].is_dir():
+    if known and len(survey) == 1 and (survey[0].is_dir() or survey[0].suffix == ".jsonl"):
         out.base, out.ctx, out.folder, out.family = _digest(base), ctx, survey[0], next(iter(families))
     return out
 
@@ -366,12 +366,27 @@ def _digest(x):
     return hashlib.sha256(json.dumps(x, sort_keys=True).encode()).hexdigest()
 
 
+_TARGET_RE = re.compile(rb"""\[\s*["']target["']\s*\]|\.get\(\s*["']target["']|["']features_attribute["']""")
+
+
 @functools.lru_cache(None)
+def _target_readers():
+    """Files in `_planning()` that inspect a contract's target/features metadata."""
+    here = Path(__file__).resolve()
+    return frozenset(f.relative_to(ROOT / "tools").as_posix() for f in _planning() if f != here and _TARGET_RE.search(f.read_bytes()))
+
+
 def blind_to_target():
-    """Does no planner look at the processor features that a contract names? The plugin does, for every entry, when it carries out a plan. As soon as one of
-    `sources` reads them, they count here again."""
-    reads = re.compile(rb"""\[\s*["']target["']\s*\]|\.get\(\s*["']target["']|["']features_attribute["']""")
-    return not any(reads.search(f.read_bytes()) for f in _planning() if f != Path(__file__).resolve())
+    """Do the active planners ignore the processor features that a contract names?
+    `pare_opt_parsers/prefix_xor.py` checks `pclmulqdq` only when EVIS_PARSER_BITS=1 (handled per-family below).
+    Any other reader disables cross-feature sharing everywhere automatically."""
+    return not (_target_readers() - {"pare_opt_parsers/prefix_xor.py"})
+
+
+def _blind_for(family):
+    if not blind_to_target():
+        return False
+    return not (family == "parsers" and os.environ.get("EVIS_PARSER_BITS", "0") == "1" and "pare_opt_parsers/prefix_xor.py" in _target_readers())
 
 
 class Depends(str):
@@ -397,7 +412,7 @@ class Depends(str):
                 texts.append(text)
             for i, x in enumerate(prints):
                 texts = [t.replace(x, f"<ir {i}>") for t in texts]
-            memo[function] = _digest([self.base, _contracts_of(self.ctx, function), texts, self.ctx.memo["tables", str(self)]]), tuple(prints)
+            memo[function] = _digest([self.base, _contracts_of(self.ctx, function, self.family), texts, self.ctx.memo["tables", str(self)]]), tuple(prints)
         return memo[function]
 
     def prints(self):
@@ -410,10 +425,18 @@ class Depends(str):
         if ("rows", str(self)) in memo:
             return memo["rows", str(self)]
         out, tables = {}, set()
-        for f in sorted(x for x in files(self.folder, "*") if x.is_file() and x.suffix in (".json", ".jsonl")):
+        targets = [self.folder] if self.folder.is_file() else sorted(x for x in files(self.folder, "*") if x.is_file() and x.suffix in (".json", ".jsonl"))
+        seen_hooks = {}
+        if self.folder.is_file() and self.family == "subset_scan.jsonl":
+            for (fn, hk), ir in fp_index(self.folder.parent).items():
+                seen_hooks.setdefault((fn, ir), []).append(hk)
+        for f in targets:
             if f.suffix == ".jsonl":
                 for r in rows(f):
-                    out.setdefault(r.get("function"), []).append((r.get("module", ""), r.get("hook") or EARLY, json.dumps(r, sort_keys=True), tuple(x for x in (r.get("fingerprint"), r.get("ir")) if x)))
+                    fn, ir = r.get("function"), r.get("ir")
+                    extra = sorted(seen_hooks.get((fn, ir), ())) if self.family == "subset_scan.jsonl" else None
+                    payload = json.dumps([r, extra], sort_keys=True) if extra is not None else json.dumps(r, sort_keys=True)
+                    out.setdefault(fn, []).append((r.get("module", ""), r.get("hook") or EARLY, payload, tuple(x for x in (r.get("fingerprint"), ir) if x)))
                 continue
             m = json.loads(f.read_text(encoding="utf-8"))
             loops, turns, blocks = {}, m.get("turns") or {}, f.with_suffix(".ll")
@@ -432,7 +455,7 @@ class Depends(str):
         return out
 
 
-def _contracts_of(ctx, function):
+def _contracts_of(ctx, function, family=None):
     """One digest over the contracts of a function and of everything it runs, however deep, and what LLVM made of it in the end"""
     memo = ctx.memo
     if "calls" not in memo:
@@ -447,12 +470,14 @@ def _contracts_of(ctx, function):
         memo.update(calls=calls, own=own, ends=ends, texts={})
     calls, own, ends, texts = (memo[k] for k in ("calls", "own", "ends", "texts"))
 
+    hide = _blind_for(family)
+
     def text(f):
-        if f not in texts:
-            hide = blind_to_target()
+        key = (hide, f)
+        if key not in texts:
             plain = [{**c, "metadata": {k: x for k, x in c["metadata"].items() if k != "target" or not hide}} for c in (ctx.regions[i] for i in own.get(f, ()))]
-            texts[f] = _digest(sorted(json.dumps(c, sort_keys=True) for c in plain))
-        return texts[f]
+            texts[key] = _digest(sorted(json.dumps(c, sort_keys=True) for c in plain))
+        return texts[key]
     seen, todo = {function}, [function]
     while todo:
         new = calls.get(todo.pop(), set()) - seen

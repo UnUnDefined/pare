@@ -129,7 +129,7 @@ class Keys(unittest.TestCase):
         calls = set(re.findall(r'_context\.depends\(ctx, survey / "(\w+)"', "".join(f.read_text() for f in (TOOLS / "evis_opt").glob("*.py"))))
         self.assertLessEqual(calls, set(_context.READS))
         loads = {f.parent.name for f in _context.sources() if "-load-pass-plugin" in f.read_text(errors="replace") and f != Path(_context.__file__)}
-        self.assertEqual(loads, {"pare_opt_x86", "pare_opt_parsers"}, "another planner runs libevis.so: it belongs into LOADS_PLUGIN")
+        self.assertEqual(loads, {"pare_opt_x86", "pare_opt_parsers", "pare_opt_x86_ext"}, "another planner runs libevis.so: it belongs into LOADS_PLUGIN")
         self.assertTrue(_context.blind_to_target())
         names = {f.relative_to(ROOT).as_posix() for f in _context.sources()}
         self.assertFalse([n for n in names if "/pare_bench/" in n or "/test_" in n or n.startswith("llvm-plugin")])
@@ -154,7 +154,7 @@ class Depends(e2.Case):
     def test_the_bytes_of_the_plugin(self):
         self.assertEqual(self.changed(), set())
         self.so.write_bytes(b"\x7fELF, built again with another word in a log")
-        self.assertEqual(self.changed(), {"seq", "parsers"})
+        self.assertEqual(self.changed(), {"seq", "parsers", "subset_scan.jsonl", "vec"})
         (self.so.parent / "obj/gen/evis_digests.cpp").write_text(f'const char *evisVecSourceKey() {{ return "{"e" * 64}"; }}\nconst char *evisSeqKernelDigest() {{ return "{e2.SEQ}"; }}\n')
         self.assertEqual(self.changed(), _context.CHECKS_DIGEST)
 
