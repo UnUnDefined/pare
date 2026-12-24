@@ -115,6 +115,7 @@ def name(c, i):
 def unmarked_freezes(c):
     """Freezes that the checker would see through although there may be nothing to see."""
     nodes, out, count = c["body"]["nodes"], [], None
+    sure = {i for i, when in c["body"].get("no_poison_facts", ()) if nodes[when]["op"] == "const" and int(nodes[when]["v"])}  # else the program is undefined
     speaks = any("noundef" in x for x in (*c.get("args", ()), *c.get("live_ins", ()), *c["effects"], *c["body"].get("phis", ())))
     for i, n in enumerate(nodes):
         if n["op"] != "freeze" or "maybe_undef" in nodes[n["a"][0]].get("f", ()):
@@ -126,7 +127,7 @@ def unmarked_freezes(c):
                 break
         else:
             count = count or uses(c, results(c))
-            if "x" not in n and count[i] > 1 and any(nodes[k].get("f") or nodes[k]["op"] == "undef" for k in below):
+            if "x" not in n and count[i] > 1 and any(nodes[k].get("f") and k not in sure or nodes[k]["op"] == "undef" for k in below):
                 out.append(f"node {i} has no number and is used {count[i]} times: it may be more than one freeze")
     return out
 
@@ -198,7 +199,15 @@ def _get(claim, key):
 
 
 def judge(c, claim=None):
-    """What can be said from the JSON alone. `claim` is one of hacks.py or laws.py, or its words (`hacks.in_words`)."""
+    """What can be said from the JSON alone. `claim` is one of hacks.py or laws.py, or its words (`hacks.in_words`). What cannot be read
+    is refused."""
+    try:
+        return _judge(c, claim)
+    except (KeyError, TypeError, IndexError, ValueError, AttributeError) as e:
+        return Ruling((f"this is not a contract or not a claim: {type(e).__name__} {e}",), ())
+
+
+def _judge(c, claim):
     refused = unmarked_freezes(c) + broken_promises(c)
     kind = _kind(claim) if claim is not None else None
     if kind == "SameAs":  # the other contract is what will be computed
@@ -347,6 +356,21 @@ class Rules(unittest.TestCase):
             f = self.freeze(s, self.flagged(s, "add", s.arg(0), s.const(8, 1), "nsw"), x)
             c = s.contract([s.node("xor", 8, f, s.node("shl", 8, f, s.const(8, 1)))])
             self.assertEqual(len(judge(c).refused), x is None)
+            if x is None:  # were the sum poison, the program would be undefined: then all its freezes are the sum
+                sum_ = s.nodes[f]["a"][0]
+                c["body"]["no_poison_facts"] = [[sum_, s.const(1, 1)]]
+                self.assertEqual(judge(c).refused, ())
+                c["body"]["no_poison_facts"] = [[sum_, s.node("eq", 1, s.arg(0), s.const(8, 3))]]  # only sometimes
+                self.assertEqual(len(judge(c).refused), 1)
+
+    def test_what_is_no_contract(self):
+        """It is refused, whatever is missing."""
+        from pare_contract import hacks
+        s = self.sketch()
+        c = s.contract([s.arg(0)])
+        for other in ({}, {"body": {}}, {**c, "effects": None}, {**c, "body": {**c["body"], "nodes": []}}, None):
+            self.assertFalse(judge(c, hacks.SameAs(other)).ok, other)
+        self.assertTrue(judge(c, hacks.SameAs(c)).ok)
 
     def test_a_range_without_noundef(self):
         for noundef in (True, False):

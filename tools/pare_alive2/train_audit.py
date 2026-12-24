@@ -4,7 +4,7 @@
     python3 -B tools/pare_alive2/train_audit.py count                how many regions had what the holes are made of
     python3 -B tools/pare_alive2/train_audit.py prove [--part I/N]   every region whose contract changed, with both contracts
     python3 -B tools/pare_alive2/train_audit.py report               what was proved before and is not now, and the other way round
-    python3 -B tools/pare_alive2/train_audit.py refine [--part I/N] crate ...   functions that the hint pass changes, through ir_refine.py
+    python3 -B tools/pare_alive2/train_audit.py refine [--part I/N] crate ...   functions that the hint pass changes, through parts.py and Alive2
 
 FILE is a libpare_contract.so built from the commit before. Everything is written to target/wd-audit/, and `prove` and `refine` go
 on where they stopped. A region counts as hot if it has 0.1% or more of the instructions of some workload. One process at a time and
@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -251,6 +252,8 @@ def rewritten(bc, work):
             raise RuntimeError(r.stderr[-1500:])
         return r.stdout
     work.mkdir(parents=True, exist_ok=True)
+    opt("idle", "-passes=instnamer", bc, "-o", work / "named.bc")  # else every number after the first change is another one
+    bc = work / "named.bc"
     opt("record", "-passes=pare-hints,function(pare-contract)", "-disable-output", bc)
     m = planner.plan(work / "contracts", work / "record", 0, budget=6, with_tables=True)
     path = work / "hints.json"
@@ -259,29 +262,82 @@ def rewritten(bc, work):
     return m["summary"], {arm: (before, opt(arm, "-S", "-passes=pare-hints", bc, manifest=path)) for arm in ("bare", "hints")} if m["functions"] else {}
 
 
-def refine(crates, part, turns, seconds):
-    from pare_alive2 import ir_refine, ll_text
-    store = OUT / "refine"
+def alive(files, name, turns, seconds):
+    """What Alive2 says to the same rewrite: one word, and why."""
+    import re
+    tool = Path.home() / ".cache/pare-alive2/bin/alive-tv"
+    if not tool.exists():
+        return "not built", ""
+    with tempfile.TemporaryDirectory(prefix="pare-wd-") as d:
+        for f in files:  # it does not read these attributes and notes about aliases, and both sides lose the same ones
+            Path(d, f.name).write_text(re.sub(r"\n[^\n]*call void @llvm\.experimental\.noalias\.scope\.decl\([^\n]*|, !(?:noalias|alias\.scope) !\d+| (?:noalias|nofree)(?= )| captures\([^()]*(?:\([^()]*\))?[^()]*\)| sret\([^()]*(?:\([^()]*\))?[^()]*\)", "", f.read_text()))
+        try:
+            r = subprocess.run([tool, f"--func={name[1:]}", f"--src-unroll={turns}", f"--tgt-unroll={2 * turns}", f"--smt-to={seconds * 500}", "--smt-max-mem=4000", *(Path(d, f.name) for f in files)], capture_output=True, text=True, timeout=2 * seconds)
+        except subprocess.TimeoutExpired:
+            return "out of time", ""
+    text = r.stdout + r.stderr
+    why = " ".join(x for x in text.splitlines() if x.startswith("ERROR"))[:300]
+    for word, sign in (("wrong", "Transformation doesn't verify"), ("refines", "Transformation seems to be correct"), ("out of time", "Timeout"), ("out of memory", "Out of memory"), ("unsupported", "Unsupported"), ("unsupported", "Could not translate"), ("undecided", "Couldn't prove")):
+        if sign in text:
+            return word, why
+    return "no answer", " ".join(text.split())[-300:]
+
+
+OPPOSITE = {"eq": "ne", "ne": "eq", "ult": "uge", "uge": "ult", "ugt": "ule", "ule": "ugt", "slt": "sge", "sge": "slt", "sgt": "sle", "sle": "sgt"}
+
+
+def broken(before, after, name, most=4):
+    """The rewritten function with one comparison turned round. First those that the rewrite put in, then some of the others."""
+    import re
+    start = next(m.start() for m in re.finditer(r"^define .*", after, re.M) if f"{name}(" in m[0])
+    end, old, new, rest = after.index("\n}", start), set(re.findall(r"= (icmp .*)", before)), [], []
+    for m in re.finditer(r"= (icmp (?:samesign )?)(\w+)( .*)", after[start:end]):
+        (rest if m[1] + m[2] + m[3] in old else new).append((m[0][2:], after[:start + m.start(2)] + OPPOSITE[m[2]] + after[start + m.end(2):]))
+    return (new[:most - 1] + rest[::max(1, len(rest) // most)])[:most]
+
+
+def refine(crates, part, turns, seconds, into):
+    from pare_alive2 import ir_refine, ll_text, parts
+    store = OUT / into
     store.mkdir(parents=True, exist_ok=True)
     jobs = [(crate, bc) for crate in crates for bc in bitcode(crate)]
     for n, (crate, bc) in enumerate(jobs):
-        file = store / f"{crate}--{bc.stem}.json"
+        file, work = store / f"{crate}--{bc.stem}.json", OUT / "work" / crate / bc.stem
         if n % part[1] != part[0] or file.exists():
             continue
-        summary, arms = rewritten(bc, OUT / "work" / crate / bc.stem)
-        rows = []
+        paths = lambda arm: [store / f"{file.stem}.{arm}.{side}.ll" for side in ("before", "after")]  # noqa: E731
+        if all(f.exists() for arm in ("bare", "hints") for f in paths(arm)):
+            summary, arms = json.loads((work / "hints.json").read_text())["summary"], {arm: [f.read_text() for f in paths(arm)] for arm in ("bare", "hints")}
+        else:
+            summary, arms = rewritten(bc, work)
+            for arm, texts in arms.items():
+                for f, text in zip(paths(arm), texts):
+                    f.write_text(text)
+        rows, seen = [], set()
         for arm, texts in arms.items():
-            for side, text in zip(("before", "after"), texts):
-                (store / f"{file.stem}.{arm}.{side}.ll").write_text(text)
             before, after = map(ll_text.Module, texts)
             for name in ir_refine.changed(before, after):
+                same = before.functions[name].text, after.functions[name].text
+                if str(same) in seen:
+                    continue
+                seen.add(str(same))
                 start = time.process_time()
-                a = ir_refine.check(before, after, name, turns, seconds)
-                rows.append({"arm": arm, "function": name, "verdict": a.verdict, "why": str(a), "cpu": round(time.process_time() - start, 1)})
-                print(f"{crate} {arm} {a.verdict} {name[:80]} {rows[-1]['cpu']} s", flush=True)
+                a = parts.check(before, after, name, turns, seconds)
+                row = {"arm": arm, "function": name, "verdict": a.verdict, "turns": a.turns, "why": str(a), "cpu": round(time.process_time() - start, 1), "broken": []}
+                row["alive"], row["alive_why"] = alive(paths(arm), name, turns, seconds)
+                if a.verdict == "refines" and arm == "bare":
+                    for what, text in broken(*texts, name):
+                        row["broken"].append([what, *parts.check(before, text, name, turns, seconds)[:2]])
+                rows.append(row)
+                print(f"{crate} {arm} {a.verdict} (alive2: {row['alive']} {row['alive_why'][:120]}) {name[-70:]} {row['cpu']} s, broken: {[x[1] for x in row['broken']]}. {a.why[:150]}", flush=True)
         file.write_text(json.dumps({"summary": summary, "rows": rows}, indent=1))
-    rows = [(f.stem, r) for f in store.glob("*.json") for r in json.loads(f.read_text())["rows"]]
-    print(collections.Counter((r["arm"], r["verdict"]) for _, r in rows))
+        print(f"{crate} {bc.stem}: {summary.get('hints', 0)} hints in {summary.get('functions', 0)} functions", flush=True)
+    files = [json.loads(f.read_text()) for f in store.glob("*.json")]
+    rows = [r for f in files for r in f["rows"]]
+    print("modules", len(files), "hints", sum(f["summary"].get("hints", 0) for f in files))
+    print("verdicts", collections.Counter((r["arm"], r["verdict"], "all ways" if "all of them" in r["why"] else f"{r['turns']} turns" if r["verdict"] == "refines" else "") for r in rows))
+    print("alive2", collections.Counter((r["verdict"], r["alive"]) for r in rows))
+    print("broken on purpose", collections.Counter(x[1] for r in rows for x in r["broken"]))
 
 
 def main(argv):
@@ -292,11 +348,12 @@ def main(argv):
     p.add_argument("--part", default="1/1")
     p.add_argument("--budget", type=int, default=20)
     p.add_argument("--turns", type=int, default=2)
-    p.add_argument("--seconds", type=int, default=30)
+    p.add_argument("--seconds", type=int, default=30, help="for one part of a function")
+    p.add_argument("--into", default="refine", help="folder for the answers")
     a = p.parse_args(argv)
     part = int(a.part.split("/")[0]) - 1, int(a.part.split("/")[1])
     os.environ["PARE_WORKERS"] = "1"
-    {"build": lambda: build(a.old), "count": count, "prove": lambda: prove(part, a.budget), "report": report, "refine": lambda: refine(a.crates, part, a.turns, a.seconds)}[a.what]()
+    {"build": lambda: build(a.old), "count": count, "prove": lambda: prove(part, a.budget), "report": report, "refine": lambda: refine(a.crates, part, a.turns, a.seconds, a.into)}[a.what]()
 
 
 if __name__ == "__main__":

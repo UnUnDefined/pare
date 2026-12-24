@@ -3,6 +3,10 @@
 The plugin and `independent_smt.py` on this branch are complete by themselves. `hacks.py`, `verify.py` and `straight_blocks.cpp` were off
 limits here, so these three patches wait for the merge. All apply to this branch with `git apply`.
 
+Tried on a copy of this branch with all three patches and the plugin rebuilt: the tests of the gate, the schema, the plugin and discovery
+(51 tests) and the 29 tests of `test_pare_soundness_wd.py` that use the plugin or the gate pass. The whole of `test_pare_contract.py` was
+run on this branch, and not on the merged copy, so run it once after the merge.
+
 ## 1. `merge_gate.patch`: the gate asks `noundef_gate.judge` first (recommended)
 
 Six lines in `hacks.gate`, right after the JSON was validated and before the proof cache is asked:
@@ -14,7 +18,7 @@ Six lines in `hacks.gate`, right after the JSON was validated and before the pro
     return dataclasses.replace(p, requires=(*p.requires, *(n.text for n in ruling.requires))) if p.proved and ruling.requires else p
 
 It only reads the JSON, so it costs no solver time. The verdict does not go into the proof cache: it is made anew each time.
-It refuses contracts whose freezes or ranges promise more than LLVM does. The plugin on this branch does not write such contracts
+It refuses contracts whose freezes or ranges promise more than LLVM does, and any claim or contract that it cannot read. The plugin on this branch does not write such contracts
 any more. Older plugins do, and so could a later change to the plugin.
 
 What it does not do is find out whether a proof leans on `or disjoint` or on the index of an `insertelement`. That needs further

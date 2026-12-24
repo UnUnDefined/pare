@@ -29,6 +29,7 @@ PTR, VOID = ("ptr",), ("void",)
 FLOATS = {"half": 16, "bfloat": 16, "float": 32, "double": 64}
 CASTS = ("zext", "sext", "trunc", "ptrtoint", "inttoptr", "bitcast", "ptrtoaddr", "fptoui", "fptosi", "uitofp", "sitofp", "fptrunc", "fpext")
 BINARY = ("add", "sub", "mul", "udiv", "sdiv", "urem", "srem", "shl", "lshr", "ashr", "and", "or", "xor", "fadd", "fsub", "fmul", "fdiv", "frem")
+ONLY_READS = "only reads"  # what a function with memory(read) or less does
 FLAGS = {"nuw", "nsw", "nusw", "exact", "disjoint", "nneg", "samesign", "inbounds", "fast", "nnan", "ninf", "nsz", "arcp", "contract", "afn", "reassoc", "tail", "musttail", "notail", "volatile", "atomic", "inrange"}
 CC = {"fastcc", "coldcc", "ccc", "tailcc", "swiftcc", "preserve_mostcc", "preserve_allcc", "preserve_nonecc", "cold_cc"}
 
@@ -274,12 +275,12 @@ class Reader:
             if x == "align":
                 out["align"] = int(self.next())
             elif x[:1] == "!" and self.peek()[:1] == "!":
-                key, at = x[1:], self.next()
+                key, at = x[1:].replace("align", "aligned"), self.next()  # of the loaded pointer. "align" is where the load is
                 if at == "!":  # written in place: !{}
                     self.skip()
                     out[key] = True
                 else:
-                    out[key] = self.m.ranges.get(at, True) if key == "range" else True
+                    out[key] = self.m.ranges.get(at, True) if key == "range" else self.m.nodes.get(at, True)
         return out
 
 
@@ -302,6 +303,7 @@ class Module:
     def __init__(self, text):
         self.types, self.ranges, self.globals, self.functions, self.declared = {}, {}, {}, {}, {}
         self.groups = {}  # attributes #3 = { ... }
+        self.nodes = {}  # !3 = !{ ... }, if it mentions no other
         lines = joined(text)
         for x in lines:
             m = re.match(r"(%\S+|%\"[^\"]*\") = type (.*)", x)
@@ -314,17 +316,23 @@ class Module:
             if m:
                 v = [int(k.split()[1]) for k in m[2].split(", ")]
                 self.ranges[m[1]] = list(zip(v[::2], v[1::2]))
+            m = re.match(r"(!\d+) = !\{([^!]+)\}", x)
+            if m:
+                self.nodes[m[1]] = m[2]
             m = re.match(r"attributes (#\d+) = \{(.*)\}", x)
             if m:
-                self.groups[m[1]] = set(re.findall(r"[a-z]\w*", re.sub(r'"[^"]*"', "", m[2])))
+                text = re.sub(r'"[^"]*"', "", m[2])
+                does = re.search(r"\bmemory\(([^)]*)\)", text)
+                self.groups[m[1]] = set(re.findall(r"[a-z]\w*", text)) | ({ONLY_READS} if does and all(x.split()[-1] in ("none", "read") for x in does[1].split(",")) else set())
+        for x in lines:  # a call may stand before the function that it calls
+            if x.startswith(("declare", "define")):
+                f = self._head(x)
+                self.declared[f.name] = f
         i = 0
         while i < len(lines):
             x = lines[i]
             if x[0] == "@":
                 self._global(x)
-            elif x.startswith("declare"):
-                f = self._head(x)
-                self.declared[f.name] = f
             elif x.startswith("define"):
                 f = self._head(x)
                 i += 1
@@ -471,6 +479,14 @@ class Module:
             r.expect(",")
             u = r.type()
             return done(t, [(u, r.value(u))])
+        if op in ("atomicrmw", "cmpxchg"):  # only its type, nobody can execute it
+            while r.peek() in ("weak", "volatile") or op == "atomicrmw" and r.peek() != "ptr":
+                r.next()
+            need(r.type() == PTR, "an address")
+            v = r.value(PTR)
+            r.expect(",")
+            t = r.type()
+            return done(("struct", (t, ("int", 1)), False) if op == "cmpxchg" else t, [(PTR, v), (t, r.value(t))])
         if op == "store":
             t = r.type()
             v = r.value(t)
@@ -579,13 +595,21 @@ class Module:
                     at = r.i
                     r.skip()
                     bundles = r.t[at:r.i]
-            known = self.declared.get(v) or self.functions.get(v)
+            known = self.declared.get(v)
             words = set(r.t).union(known.attrs if known else (), *(self.groups.get(g, ()) for g in {*groups, *(known.attrs if known else ())}))
             nounwind, noreturn, willreturn = (w in words for w in ("nounwind", "noreturn", "willreturn"))
             said = [{}] * len(a) if known is None else [x[2] for x in known.params] + [{}] * len(a)  # the declaration speaks too
             attrs = {**known.ret_attrs, **attrs} if known is not None else attrs
-            return done(t, [x[:2] for x in a], callee=v, ret=attrs, params=[{**d, **x[2]} for d, x in zip(said, a)], to=to, nounwind=nounwind, noreturn=noreturn, willreturn=willreturn, metadata=metadata, bundles=bundles)
+            return done(t, [x[:2] for x in a], callee=v, reads=ONLY_READS in words, ret=attrs, params=[{**d, **x[2]} for d, x in zip(said, a)], to=to, nounwind=nounwind, noreturn=noreturn, willreturn=willreturn, metadata=metadata, bundles=bundles)
         raise Unsupported(f"instruction {op}")
+
+
+def meaning(i):
+    """What an instruction says without the numbers of its metadata, to compare two of them. The whole text if not all of it is in the fields."""
+    if i.more.get("callee") == "@llvm.experimental.noalias.scope.decl":
+        return i._replace(text="")
+    all_read = i.op not in ("?", "atomicrmw", "cmpxchg", "fence", "landingpad") and not i.flags & {"atomic", "volatile"} and not i.more.get("bundles") and not i.more.get("metadata")
+    return i._replace(text="" if all_read else i.text)
 
 
 def flat(t, v):

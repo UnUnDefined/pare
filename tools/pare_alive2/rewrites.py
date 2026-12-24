@@ -27,6 +27,31 @@ def line(params, body, ret="i8 %r", kind="i8"):
     return f"define {kind} @f({params}) {{\n{body}\n  ret {ret}\n}}"
 
 
+# -- calls and stack slots -------------------------------------------------------------------------
+LOOK = "declare void @look(ptr noundef) nounwind willreturn\n"
+SLOT = "  %s = alloca i64, align 8\n"
+both("slot_that_a_call_sees",
+     LOOK + line("i64 noundef %x", SLOT + "  store i64 %x, ptr %s\n  call void @look(ptr noundef %s)", "void", "void"),
+     LOOK + line("i64 noundef %x", SLOT + "  store i64 0, ptr %s\n  call void @look(ptr noundef %s)", "void", "void"),
+     LOOK + line("i64 noundef %x", SLOT + "  store i64 7, ptr %s\n  store i64 %x, ptr %s\n  call void @look(ptr noundef %s)", "void", "void"),
+     "The callee reads the slot.")
+both("slot_across_a_call",
+     line("i8 noundef %x", SLOT + "  store i8 %x, ptr %s\n  call void @use(i8 noundef 1)\n  %r = load i8, ptr %s"),
+     line("i8 noundef %x", SLOT + "  call void @use(i8 noundef 1)\n  store i8 1, ptr %s\n  %r = load i8, ptr %s"),
+     line("i8 noundef %x", "  call void @use(i8 noundef 1)\n  %r = or i8 %x, 0"),
+     "Nobody but this function knows the slot, so it still holds x.")
+both("slot_that_a_call_changes",
+     LOOK + line("i8 noundef %x", SLOT + "  store i8 %x, ptr %s\n  call void @look(ptr noundef %s)\n  %r = load i8, ptr %s"),
+     LOOK + line("i8 noundef %x", SLOT + "  store i8 %x, ptr %s\n  call void @look(ptr noundef %s)\n  %r = or i8 %x, 0"),
+     LOOK + line("i8 noundef %x", SLOT + "  store i8 %x, ptr %s\n  call void @look(ptr noundef %s)\n  %a = load i8, ptr %s\n  %r = or i8 %a, 0"),
+     "The callee may have written another number.")
+both("argument_that_may_be_undef",
+     LOOK + line("ptr noundef %p, i1 noundef %c", "  %x = load ptr, ptr %p\n  call void @look(ptr %x)\n  store ptr %x, ptr %p\n  %r = ptrtoint ptr %x to i64", "i64 %r", "i64"),
+     LOOK + line("ptr noundef %p, i1 noundef %c", "  %x = load ptr, ptr %p\n  %y = select i1 %c, ptr null, ptr %x\n  call void @look(ptr %y)\n  store ptr %x, ptr %p\n  %r = ptrtoint ptr %x to i64", "i64 %r", "i64"),
+     LOOK + line("ptr noundef %p, i1 noundef %c", "  %x = load ptr, ptr %p\n  %y = select i1 %c, ptr %x, ptr %x\n  call void @look(ptr %y)\n  store ptr %x, ptr %p\n  %r = ptrtoint ptr %x to i64", "i64 %r", "i64"),
+     "The callee gets another pointer. The right one looked wrong once: a value from memory is looked at again after the call.")
+
+
 # -- freeze ----------------------------------------------------------------------------------------
 
 both("dropped_freeze", line("i8 %x", "  %r = freeze i8 %x"), line("i8 %x", "", "i8 %x"), line("i8 %x", "  %y = freeze i8 %x\n  %r = add i8 %y, 0"),

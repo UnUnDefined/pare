@@ -14,15 +14,18 @@ Every "no" is asked again in Z3. A value is a number, a poison bit, and the unde
 new ones, unless a freeze has settled them. What the first function may choose (a freeze, a look at undef) is chosen like the
 second one does it, and if that does not fit, the choice is searched for before anything is called wrong.
 
-  refines      no path of up to that many turns shows a difference. Says nothing about longer ones
+  refines      no path of up to that many turns shows a difference. Says nothing about longer ones, so a second function that hangs
+               where the first returns can pass, unless `parts.py` says that all ways were covered
   wrong        with an input on which the two differ
   undecided    out of time, or the two solvers do not agree
   unsupported  an instruction, a type or a call that is not modelled, by name
 
 What is not modelled. Pointers are numbers: two objects may be neighbours, and `inbounds` only says that the sum does not wrap.
 A byte is readable or it is not, there is no writable. noalias, readonly and TBAA are ignored. An undefined value that is stored
-is one number from then on. Floating point is an unknown function of its operands, so another order of additions is called wrong. A
-call may do anything to all memory, and the same call does the same in both functions. An integer that is loaded where
+is one number from then on, and so is what is in a stack slot of more than 512 bytes before anything is stored there. That a slot
+is dead after lifetime.end is ignored. Floating point is an unknown function of its operands, so another order of additions is called wrong.
+Where the first function had to choose, memory is compared bit by bit, so what it left undefined has to be undefined in the second. A
+call may do anything to all memory unless it is declared to read only, and the same call does the same in both functions. An integer that is loaded where
 a pointer was stored is that pointer's address.
 """
 import argparse
@@ -44,6 +47,7 @@ from pare_alive2.ll_text import Unsupported, need, width  # noqa: E402
 QUERY_MS = 10000
 MOST_PATHS = 400
 CELL = 10  # of memory: 8 bits, bit 8 poison, bit 9 undef
+SMALL = 512  # bytes of a stack slot that is followed byte by byte
 LARGEST = 4096  # bytes of a constant, of a stack slot
 
 
@@ -134,6 +138,11 @@ class Terms:
     def plus(self, a, n):
         return self.op(Kind.BV_ADD, a, self.num(64, n)) if n else a
 
+    def known(self, x, terms):
+        """Does one of them depend on the symbol x?"""
+        other = self.const("another", x.sort())
+        return any(self.swap(t, [x], [other]) != t for t in terms)
+
     def swap(self, t, old, new):
         return self.m.substitute_term(t, dict(zip(old, new))) if old else t
 
@@ -142,12 +151,14 @@ class Event(NamedTuple):
     what: str
     args: tuple  # of Val
     memory: object
+    counts: dict  # how often each undefined value had been looked at by then
 
 
 class End(NamedTuple):
     kind: str  # "return", "unwind", "stop", "cut" (more turns than asked for) or "undefined"
     values: tuple
     path: "Path_"
+    why: str = ""  # the block where it was cut
 
 
 class Path_:
@@ -157,12 +168,13 @@ class Path_:
         self.facts, self.memory, self.valid = [], None, None
         self.env, self.seen, self.events, self.slots, self.counts = {}, {}, [], [], {}
         self.looked = {}  # name: the value it had when somebody looked at it
+        self.given = []  # everything that was stored or handed to a call, for who knows the address of a stack slot
         self.chosen, self.undefined = [], []  # symbols this function chose; (facts so far, condition) under which it is undefined
 
     def fork(self):
         p = Path_()
         p.facts, p.memory, p.valid, p.env, p.seen, p.events, p.slots, p.counts = list(self.facts), self.memory, self.valid, dict(self.env), dict(self.seen), list(self.events), list(self.slots), dict(self.counts)
-        p.chosen, p.undefined, p.looked = list(self.chosen), list(self.undefined), dict(self.looked)
+        p.chosen, p.undefined, p.looked, p.given = list(self.chosen), list(self.undefined), dict(self.looked), list(self.given)
         return p
 
 
@@ -191,6 +203,8 @@ class Machine:
         if a.get("noundef") or a.get("dereferenceable"):
             p.facts.append(kept)
             return Val(x)
+        if a.get("number"):  # perhaps poison, but not undef
+            return Val(x, b.any(b.flag(f"{name}.poison"), b.inv(kept)))
         u, is_undef = b.sym(f"{name}.look", w), b.flag(f"{name}.undef")
         p.chosen.append(u)
         v = b.ite(is_undef, u, x)
@@ -303,12 +317,20 @@ class Machine:
         return v
 
     # -- memory ----------------------------------------------------------------------------------
-    def readable(self, p, at, n):
-        b = self.b
-        return b.all(*(b.eq(b.op(Kind.ARRAY_SELECT, p.valid, b.plus(at, i)), b.num(1, 1)) for i in range(n)))
+    def readable(self, p, at, n, align=1):
+        """All in one stack slot, or all in memory that was there. The two never overlap, which is said here for the bytes in question."""
+        b, there, low = self.b, [], (align or 1).bit_length() - 1
+        for i in range(n):
+            x = b.plus(at, i)
+            there.append(b.eq(b.op(Kind.ARRAY_SELECT, p.valid, x), b.num(1, 1)))
+            p.facts += [b.inv(b.all(there[-1], b.op(Kind.BV_ULT, b.op(Kind.BV_SUB, x, s), b.num(64, size)))) for s, size in p.slots]
+        where = b.any(b.all(*there), *(b.op(Kind.BV_ULE, b.op(Kind.BV_SUB, at, s), b.num(64, size - n)) for s, size in p.slots if size >= n))
+        return b.all(where, b.eq(b.cut(at, 0, low), b.num(low, 0)) if low else None)
 
     def load(self, p, at, t, more, check=True):
         """A scalar or a vector. Its bytes, and what `!range` and the like say about it."""
+        align, says = more.get("align"), str(more.get("aligned")).split()  # where it is, and what the pointer that comes back is
+        more = {**more, "align": int(says[1]) if says[0] == "i64" else 1}
         b, n = self.b, ll_text.size_of(t) if t[0] != "vec" else (t[1] * width(t[2]) + 7) // 8
         w = width(t) if t[0] != "vec" else t[1] * width(t[2])
         need(w % 8 == 0 or w == 1, f"a load of {w} bits")
@@ -322,7 +344,7 @@ class Machine:
             cells = [b.op(Kind.ARRAY_SELECT, self.job.table(name, data), b.plus(off, i)) for i in range(n)]
             return self.lanes(Val(b.cut(b.cat(cells), 0, w)), t)
         if check:
-            self.undefined(p, b.inv(self.readable(p, at.t, n)))
+            self.undefined(p, b.inv(self.readable(p, at.t, n, align)))
         cells = [b.op(Kind.ARRAY_SELECT, p.memory, b.plus(at.t, i)) for i in range(n)]
         cells = [b.simple.simplify_term(x) for x in cells] if len(p.facts) < 60 else cells
         bits, one = b.cat([b.cut(c, 0, 8) for c in cells]), b.num(1, 1)
@@ -350,12 +372,13 @@ class Machine:
             return v
         return Val(self.b.cat([x.t for x in v]), self.b.any(*(x.p for x in v)), tuple(dict.fromkeys(u for x in v for u in x.u)))
 
-    def store(self, p, at, v, t):
+    def store(self, p, at, v, t, align=1):
         b, x = self.b, self.packed(v)
         w = x.t.sort().bv_size()
         need(w % 8 == 0 or w == 1, f"a store of {w} bits")
         n = (w + 7) // 8
-        self.undefined(p, b.inv(self.readable(p, at.t, n)))
+        self.undefined(p, b.inv(self.readable(p, at.t, n, align)))
+        p.given += [x.t, x.p] if x.p is not None else [x.t]
         bits = b.wide(x.t, 8 * n)
         mark = b.ite(x.p, b.num(2, 1), b.num(2, 0)) if x.p is not None else b.num(2, 0)
         for i in range(n):
@@ -533,7 +556,7 @@ class Machine:
             out = []
             for off, t in ll_text.parts(i.type):
                 here = at._replace(t=b.plus(at.t, off), base=(at.base[0], b.plus(at.base[1], off)) if at.base else ())
-                v = self.load(p, here, t, i.more)
+                v = self.load(p, here, t, i.more if off == 0 else {**i.more, "align": 1})
                 if v is None:
                     return None
                 out += self.scalars(v)
@@ -544,7 +567,7 @@ class Machine:
             at = self.settled(p, at)
             values = iter(self.scalars(v))
             for off, t in ll_text.parts(i.args[0][0]):
-                self.store(p, at._replace(t=b.plus(at.t, off)), self.shape(t, values), t)
+                self.store(p, at._replace(t=b.plus(at.t, off)), self.shape(t, values), t, i.more.get("align") if off == 0 else 1)
             return None
         raise Unsupported(i.more.get("why") or f"instruction {op}")
 
@@ -554,22 +577,16 @@ class Machine:
 
     def slot(self, p, i):
         b, size = self.b, ll_text.size_of(i.more["element"])
-        need(size <= 512, f"a stack slot of {size} bytes")
+        need(size <= 1 << 16, f"a stack slot of {size} bytes")
         x = b.sym(f"slot{len(p.slots)}:{size}", 64)
         p.facts += [b.inv(b.eq(x, b.num(64, 0))), b.op(Kind.BV_ULE, x, b.num(64, -size - 1))]
         align = (i.more.get("align") or 1).bit_length() - 1
         p.facts += [b.eq(b.cut(x, 0, align), b.num(align, 0))] if align else []
-        for k in range(size):  # no other pointer led here before, and nothing is written there
-            p.facts.append(b.eq(b.op(Kind.ARRAY_SELECT, p.valid, b.plus(x, k)), b.num(1, 0)))
+        p.facts += [b.any(b.op(Kind.BV_ULE, b.plus(x, size), y), b.op(Kind.BV_ULE, b.plus(y, n), x)) for y, n in p.slots]
         p.slots.append((x, size))
-        self.own(p, x, size)
-        for k in range(size):
+        for k in range(size if size <= SMALL else 0):
             p.memory = b.op(Kind.ARRAY_STORE, p.memory, b.plus(x, k), b.num(CELL, 1 << 9))
         return Val(x)
-
-    def own(self, p, x, size):
-        for k in range(size):
-            p.valid = self.b.op(Kind.ARRAY_STORE, p.valid, self.b.plus(x, k), self.b.num(1, 1))
 
     # -- calls -----------------------------------------------------------------------------------
     PURE = {"umin": Kind.BV_ULE, "smin": Kind.BV_SLE, "umax": Kind.BV_UGE, "smax": Kind.BV_SGE}
@@ -677,12 +694,17 @@ class Machine:
         if name[0] == "%":
             args.append(self.settled(p, self.operand(p, (ll_text.PTR, ("local", name)))))
             name = "indirect"
-        event = Event(name, tuple(x for v in args for x in self.scalars(v)), p.memory)
+        event = Event(name, tuple(x for v in args for x in self.scalars(v)), p.memory, dict(p.counts))
+        p.given += [t for x in event.args for t in x[:2] if t is not None]
         self.job.event(self, p, event)
         p.events.append(event)
-        p.memory, p.valid = b.array(f"memory after {n}", CELL), b.array(f"valid after {n}", 1)
-        for x, size in p.slots:
-            self.own(p, x, size)
+        old = p.memory
+        if not i.more["reads"]:
+            p.memory, p.valid = b.array(f"memory after {n}", CELL), b.array(f"valid after {n}", 1)
+        for x, size in p.slots if not i.more["reads"] else ():
+            if size <= SMALL and not b.known(x, p.given):  # nobody else can have changed it
+                for k in range(size):
+                    p.memory = b.op(Kind.ARRAY_STORE, p.memory, b.plus(x, k), b.op(Kind.ARRAY_SELECT, old, b.plus(x, k)))
         if not i.more["willreturn"] and not i.more["noreturn"]:
             self.aside(p, "stop")
         if i.type == ll_text.VOID:
@@ -701,19 +723,22 @@ class Machine:
         return self.shape(i.type, iter(out))
 
     # -- paths -----------------------------------------------------------------------------------
-    def run(self, turns, p=None):
-        """Every way through the function that is possible, one after the other, each with how it ends."""
-        stack = [(p or self.start(), self.f.entry, None)]
+    def run(self, turns, p, first=None, cuts=()):
+        """Every way through the function that is possible, one after the other, each with how it ends. `first` and `cuts`: see parts.py."""
+        stack = [(p, first or self.f.entry, None)]
         while stack:
             p, block, last = stack.pop()
             self.job.tick()
+            if block in cuts and last is not None:
+                yield self.arrived(p, block, last, cuts[block])
+                continue
             seen = p.seen[block] = p.seen.get(block, 0) + 1
             if seen > turns + 1:
-                yield End("cut", (), p)
+                yield End("cut", (), p, block)
                 continue
             new = {}
             for i in self.f.blocks[block]:
-                if i.op != "phi":
+                if i.op != "phi" or last is None:
                     break
                 need(last in i.more["ways"], "a phi without this edge")
                 new[i.name] = self.operand(p, (i.type, i.more["ways"][last]))
@@ -738,6 +763,12 @@ class Machine:
                     break
             if isinstance(end, End):
                 yield end
+
+    def arrived(self, p, block, last, names):
+        """At a cut, with the values that go on from there."""
+        phis = {i.name: self.operand(p, (i.type, i.more["ways"][last])) for i in self.f.blocks[block] if i.op == "phi"}
+        need(all(n in phis or n in p.env for n in names), "a value that is not there yet")
+        return End(f"at {block}", tuple(x for n in names for x in self.scalars(phis[n] if n in phis else p.env[n])), p)
 
     def plain_call(self, p, i):
         name = i.more["callee"]
@@ -808,18 +839,23 @@ class Machine:
 class Refinement:
     """One question about two functions."""
 
-    def __init__(self, before, after, name, seconds=60, other=None):
+    def __init__(self, before, after, name, seconds=60, other=None, part=None):
         need(name in before.functions and (other or name) in after.functions, "the function is not in both files")
         self.b, self.numbers = Terms(), {}
         self.f, self.g = Machine(self, before, before.functions[name], 0), Machine(self, after, after.functions[other or name], 1)
         self.solver = bitwuzla.Bitwuzla(self.b.m, self.options())
         self.deadline, self.queries, self.paths, self.tables = time.monotonic() + seconds, 0, 0, {}
-        self.ways, self.goals = [], []
+        self.ways, self.goals, self.part, self.apart = [], [], part, set()
+
+    def start(self, machine):
+        """Where a function starts and stops, and in which state."""
+        return (self.part.begin(self.f), self.part.start, self.part.cuts) if self.part else (machine.start(),)
 
     @staticmethod
     def options():
         o = bitwuzla.Options()
         o.set(bitwuzla.Option.PRODUCE_MODELS, True)
+        o.set(bitwuzla.Option.PRODUCE_UNSAT_ASSUMPTIONS, True)
         o.set(bitwuzla.Option.TIME_LIMIT_PER, QUERY_MS)
         return o
 
@@ -860,14 +896,16 @@ class Refinement:
             return
         n, theirs = len(p.events), self.path.events
         if n >= len(theirs):
-            self.never(p, self.b.true, f"a call of {e.what} that the original does not make")
+            self.never(p, self.b.true, f"a call of {e.what} that the original does not make", None, e)
             return
         want = theirs[n]
         if want.what != e.what or len(want.args) != len(e.args):
-            self.never(p, self.b.true, f"a call of {e.what} where the original calls {want.what}")
+            self.never(p, self.b.true, f"a call of {e.what} where the original calls {want.what}", None, e)
             return
-        self.never(p, self.b.any(*(self.worse(p, x, y) for x, y in zip(want.args, e.args))), f"other arguments of {e.what}")
-        self.never(p, self.other_memory(p, want.memory, e.memory), f"other memory when {e.what} is called")
+        self.never(p, self.b.any(*(self.worse(p, x, y, want.counts) for x, y in zip(want.args, e.args))), f"other arguments of {e.what}", None, e)
+        self.never(p, self.other_memory(p, want.memory, e.memory, True), f"other memory when {e.what} is called", None, e)
+        if any(size > SMALL for _, size in self.private(p, True)) and want.memory != e.memory and self.possible([*p.facts, self.b.inv(self.b.eq(want.memory, e.memory))]):
+            raise Undecided(f"a stack slot of more than {SMALL} bytes that is not the same when {e.what} is called")
 
     def aside(self, machine, end):
         """A call threw and nobody here catches it, or it never came back."""
@@ -876,49 +914,66 @@ class Refinement:
         elif self.possible(end.path.facts):
             self.compare(end)
 
-    def worse(self, p, x, y):
-        """Is y something that x cannot be?"""
+    def worse(self, p, x, y, counts=None):
+        """Is y something that x cannot be? `counts`: of the first function when it had x, if that was not at its end."""
         b = self.b
         if x.t.sort() != y.t.sort():
             return b.true
         differ = b.any(y.p, b.inv(b.eq(x.t, y.t)))
         if y.u:  # it may be seen as another number the next time, and the original's may not
             new = self.g.look(p, y)
-            old = self.f.look(self.path.fork(), x) if x.u else x  # counted from where the first function was: the same look, if it can be
+            q = self.path.fork()
+            q.counts = dict(q.counts if counts is None else counts)
+            old = self.f.look(q, x) if x.u else x  # the same look, if it can be
             differ = b.any(differ, b.inv(b.eq(old.t, new.t)))
         return b.all(b.inv(x.p) if x.p is not None else None, differ)
 
-    def other_memory(self, p, old, new):
+    def private(self, p, at_a_call, end=None):
+        """The stack slots that nobody else sees: at the end all of them, at a call those whose address the second function kept to
+        itself. At a cut none, it goes on from there."""
+        if end is not None and end.kind[:3] == "at ":
+            return []
+        slots = list(dict.fromkeys([*self.path.slots, *p.slots]))
+        return [x for x in slots if not at_a_call or not self.b.known(x[0], p.given)]
+
+    def other_memory(self, p, old, new, at_a_call=False, end=None):
         b = self.b
         if old == new:
             return b.false
         at = b.sym("somewhere", 64)
         x, y = (b.op(Kind.ARRAY_SELECT, m, at) for m in (old, new))
-        own = [b.op(Kind.BV_ULT, b.op(Kind.BV_SUB, at, s), b.num(64, size)) for s, size in p.slots]
+        own = [b.op(Kind.BV_ULT, b.op(Kind.BV_SUB, at, s), b.num(64, size)) for s, size in self.private(p, at_a_call, end)]
         poison = lambda c: b.eq(b.cut(c, 8, 1), b.num(1, 1))  # noqa: E731
         undef = lambda c: b.eq(b.cut(c, 9, 1), b.num(1, 1))  # noqa: E731
         return b.all(b.inv(b.any(*own)), b.inv(poison(x)), b.any(poison(y), b.all(b.inv(undef(x)), b.any(undef(y), b.inv(b.eq(b.cut(x, 0, 8), b.cut(y, 0, 8)))))))
 
-    def never(self, p, condition, what, end=None):
+    def without(self, memory, slots):
+        """The same memory, with nothing in these stack slots."""
+        for x, size in slots:
+            for k in range(size):
+                memory = self.b.op(Kind.ARRAY_STORE, memory, self.b.plus(x, k), self.b.num(CELL, 0))
+        return memory
+
+    def never(self, p, condition, what, end=None, event=None):
         """The second function must not get here. If it can, is there another choice for the first one that allows it?"""
         if condition == self.b.false:
             return
         facts = [*p.facts, condition]
         said = self.ask(facts)
         if said == Result.UNSAT:
-            self.goals.append(facts)
+            self.goals.append((self.solver.get_unsat_assumptions() or facts, facts))  # those that it takes. If they contradict each other, all of them do
             return
         if said != Result.SAT:
             raise Undecided(f"no answer in time: {what}")
         shown = self.input()
         if not any(e.path.chosen for e in self.ways):
             raise Wrong(f"{what}, for {shown}")
-        self.other_choice(p, condition, what, end, shown)
+        self.other_choice(p, condition, what, end, shown, [*p.events, event] if event else p.events if end else None)
 
     def input(self):
         out = []
         for name, t in sorted(self.b.names.items()):
-            if re.match(r"arg\d+\.\d+(\.undef|\.poison)?$|result ", name) and (t.sort().is_bv() or t.sort().is_bool()):
+            if re.match(r"arg\d+\.\d+(\.undef|\.poison)?$|result |at the start ", name) and (t.sort().is_bv() or t.sort().is_bool()):
                 v = self.solver.get_value(t)
                 if t.sort().is_bv():
                     out.append(f"{name} = {int(v.value(10)):#x}")
@@ -926,7 +981,7 @@ class Refinement:
                     out.append(name)
         return ", ".join(out)[:400] or "every input"
 
-    def other_choice(self, p, condition, what, end, shown):
+    def other_choice(self, p, condition, what, end, shown, events):
         """The first function may choose what a freeze gives and what undef looks like. So: is there an input, and a run of the
         second function, that no choice of the first one matches?"""
         b = self.b
@@ -934,23 +989,27 @@ class Refinement:
         renamed = [b.const(f"{x.symbol()} (original)", x.sort()) for x in mine]
         own = lambda t: None if t is None else b.swap(t, mine, renamed)  # noqa: E731  (the second function chose the others)
         value = lambda v: v._replace(t=own(v.t), p=own(v.p), u=tuple(own(u) for u in v.u))  # noqa: E731
-        match = []
+        match, slots = [], self.private(p, end is None, end)
+        big = any(size > SMALL for _, size in slots)
+        outside = lambda m: self.without(m, [x for x in slots if x[1] <= SMALL])  # noqa: E731
         for e in self.ways:
             for facts, bad in e.path.undefined:
                 match.append(own(b.all(*facts, bad)))
             if e.kind == "cut":
                 match.append(own(b.all(*e.path.facts)))
-            elif end is not None and end.kind == e.kind and [x.what for x in end.path.events] == [x.what for x in e.path.events]:
-                pairs = [(x, y) for old, new in zip(e.path.events, end.path.events) for x, y in zip(old.args, new.args)] + list(zip(e.values, end.values))
-                memory = [(old.memory, new.memory) for old, new in zip(e.path.events, end.path.events)] + ([(e.path.memory, end.path.memory)] if e.kind != "stop" else [])
-                match.append(b.all(*map(own, e.path.facts), *(b.inv(self.worse_than(value(x), y)) for x, y in pairs), *(b.eq(own(m), n) for m, n in memory)))
+            elif events is not None and [x.what for x in e.path.events[:len(events)]] == [x.what for x in events] and (end is None or end.kind == e.kind and len(events) == len(e.path.events)):
+                pairs = [(x, y) for old, new in zip(e.path.events, events) for x, y in zip(old.args, new.args)] + (list(zip(e.values, end.values)) if end else [])
+                memory = [(old.memory, new.memory) for old, new in zip(e.path.events, events)] + ([(e.path.memory, end.path.memory)] if end and e.kind != "stop" else [])
+                match.append(b.all(*map(own, e.path.facts), *(b.inv(self.worse_than(value(x), y)) for x, y in pairs), *(b.true if m == n else b.eq(outside(own(m)), outside(n)) for m, n in memory)))
         none, facts = b.inv(b.any(*match)), [*p.facts, condition]
         bound = [b.m.mk_var(x.sort(), x.symbol()) for x in renamed]
         no_choice = b.op(Kind.FORALL, *bound, b.swap(none, renamed, bound))
         said = self.ask([*facts, no_choice])
         if said == Result.UNSAT:
-            self.goals.append([*facts, no_choice])
+            self.goals.append((self.solver.get_unsat_assumptions() or facts, [*facts, no_choice]))
             return
+        if big:
+            raise Undecided(f"{what}: perhaps, there is a stack slot of more than {SMALL} bytes")
         if said == Result.SAT:
             raise Wrong(f"{what}, for {self.input()}")
         free = [t for name, t in b.names.items() if t not in renamed and not t.sort().is_fun()]
@@ -984,65 +1043,80 @@ class Refinement:
             self.cut += 1
             return
         if end.kind != want.kind or len(p.events) != len(want.path.events):
+            self.apart = {k[3:] for k in (end.kind, want.kind) if k[:3] == "at "}
             self.never(p, self.b.true, f"it ends with {end.kind} after {len(p.events)} calls, the original with {want.kind} after {len(want.path.events)}", end)
             return
         self.never(p, self.b.any(*(self.worse(p, x, y) for x, y in zip(want.values, end.values))), "another result", end)
         if end.kind != "stop":
-            self.never(p, self.other_memory(p, want.path.memory, p.memory), "other memory afterwards", end)
+            self.never(p, self.other_memory(p, want.path.memory, p.memory, False, end), "other memory afterwards", end)
 
     def turn(self, turns):
-        self.thrown = []
-        self.ways = [e for e in itertools.islice(self.f.run(turns), MOST_PATHS + 1)] + self.thrown
+        self.thrown, self.never_ends = [], ""
+        self.ways = [e for e in itertools.islice(self.f.run(turns, *self.start(self.f)), MOST_PATHS + 1)] + self.thrown
         if len(self.ways) > MOST_PATHS:
             raise Undecided(f"more than {MOST_PATHS} paths")
         done = 0
+        over = set().union(*(e.path.seen for e in self.ways if e.kind != "cut"))
+        stuck = [e.why for e in self.ways if e.kind == "cut" and e.why not in over and self.possible(e.path.facts)]
+        if stuck:
+            self.never_ends = f"the loop at {stuck[0]} never ends within {turns} turns, so nothing is known about what comes after it"
         for self.end in self.ways:
             self.path = self.end.path
             if self.end.kind == "cut" or not self.possible(self.path.facts):
                 continue
             done += 1
-            p = self.g.start()
+            p, *where = self.start(self.g)
             p.facts = [*self.path.facts, *p.facts]
-            for end in self.g.run(2 * turns + 1, p):  # a second copy of a loop may need its first turn again
+            for end in self.g.run(2 * turns + 1, p, *where):  # a second copy of a loop may need its first turn again
                 if end.kind == "cut" or self.possible(end.path.facts):
                     self.compare(end)
         return done
 
     def second_opinion(self):
-        """Everything that must not happen, once more, in Z3."""
-        for facts in self.goals:
-            self.tick()
-            s = bitwuzla.Bitwuzla(self.b.m)
-            for f in facts:
-                s.assert_formula(f)
-            z = z3.Solver()
-            z.set("timeout", QUERY_MS)
-            z.from_string(s.print_formula("smt2").replace("(check-sat)", "").replace("(exit)", ""))
-            said = z.check()
+        """Everything that must not happen, once more, in Z3. First only what Bitwuzla needed of it, then all of it, and with other seeds."""
+        for few, everything in self.goals:
+            said = z3.unknown
+            for facts, seed in ((few, 0), (everything, 0), (few, 1), (few, 2), (everything, 1)):
+                self.tick()
+                s = bitwuzla.Bitwuzla(self.b.m)
+                for f in facts:
+                    s.assert_formula(f)
+                z = z3.Solver()
+                z.set("timeout", QUERY_MS // 2)
+                z.set("random_seed", seed)
+                z.from_string(s.print_formula("smt2").replace("(check-sat)", "").replace("(exit)", ""))
+                said = z.check()
+                if said != z3.unknown:
+                    break
             if said == z3.sat:
                 raise Undecided("Bitwuzla says it cannot happen and Z3 says it can")
             if said != z3.unsat:
                 raise Undecided("no answer from Z3 in time")
 
     def answer(self, turns):
-        start, done, loops, k = time.monotonic(), 0, 0, 0
+        start, done, loops, k, partly, endless = time.monotonic(), 0, 0, 0, "", ""
         say = lambda verdict, why, k: Answer(verdict, why, k, self.paths, self.queries, round(time.monotonic() - start, 2))  # noqa: E731
         try:
             need(len(self.f.f.params) == len(self.g.f.params) and [t for _, t, _ in self.f.f.params] == [t for _, t, _ in self.g.f.params], "another signature")
             loops = 0
             for k in range(1, turns + 1):
                 self.goals, self.cut = [], 0  # the last round has all that the shorter ones had
-                done, loops = self.turn(k), k
+                ways = self.turn(k)
+                self.second_opinion()
+                done, loops, endless = ways, k, self.never_ends
                 if not any(e.kind == "cut" for e in self.ways):
                     break  # nothing goes round
-            self.second_opinion()
         except Wrong as e:
             return say("wrong", str(e), k)
         except Undecided as e:
-            return say("undecided", str(e), loops)
+            if not loops or "Z3 says it can" in str(e):
+                return say("undecided", str(e), 0)
+            partly = f", and with {k} turns it is undecided: {e}"
         except (Unsupported, bitwuzla.BitwuzlaException, RecursionError) as e:
             return say("unsupported", str(e)[:200], 0)
-        return say("refines", f"{done} ways through the original" + (", all of them" if not any(e.kind == "cut" for e in self.ways) else ""), loops)
+        if endless:
+            return say("undecided", endless + partly, loops)
+        return say("refines", f"{done} ways through the original" + (partly or ", all of them" * (not any(e.kind == "cut" for e in self.ways))), loops)
 
 
 def check(before, after, name, turns=4, seconds=60, other=None):
@@ -1055,22 +1129,26 @@ def check(before, after, name, turns=4, seconds=60, other=None):
 
 
 def changed(before, after):
-    """The functions whose text is not the same."""
-    return [n for n, f in before.functions.items() if n in after.functions and f.text != after.functions[n].text]
+    """The functions that are not the same. Numbers of metadata do not count, and what they stand for does if it is a plain value."""
+    before, after = (x if isinstance(x, ll_text.Module) else ll_text.Module(x) for x in (before, after))
+    plain = lambda f: (f.params, f.ret_attrs, {k: [ll_text.meaning(i) for i in b] for k, b in f.blocks.items()})  # noqa: E731
+    return [n for n, f in before.functions.items() if n in after.functions and plain(f) != plain(after.functions[n])]
 
 
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--turns", type=int, default=4)
     p.add_argument("--seconds", type=float, default=60)
+    p.add_argument("--parts", action="store_true", help="part by part, see parts.py")
     p.add_argument("before", type=Path)
     p.add_argument("after", type=Path)
     p.add_argument("names", nargs="*")
     a = p.parse_args(argv)
+    from pare_alive2 import parts
     before, after = ll_text.Module(a.before.read_text()), ll_text.Module(a.after.read_text())
     worst = 0
     for name in [x if x[0] == "@" else "@" + x for x in a.names] or changed(before, after):
-        r = check(before, after, name, a.turns, a.seconds)
+        r = (parts.check if a.parts else check)(before, after, name, a.turns, a.seconds)
         worst = max(worst, {"refines": 0, "unsupported": 2, "undecided": 2, "wrong": 3}[r.verdict])
         print(f"{r.verdict:12}{name}  turns {r.turns}, paths {r.paths}, queries {r.queries}, {r.seconds} s. {r.why}", flush=True)
     return worst

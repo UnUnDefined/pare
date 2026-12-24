@@ -22,7 +22,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from pare_alive2 import cases, ir_refine, ll_text, noundef_gate, pipeline, rewrites  # noqa: E402
+from pare_alive2 import cases, ir_refine, ll_text, noundef_gate, parts, pipeline, rewrites  # noqa: E402
 from pare_contract import hacks, independent_smt, laws, region, schema, verify  # noqa: E402
 
 ALIVE = Path.home() / ".cache/pare-alive2/bin/alive-tv"
@@ -134,9 +134,9 @@ class OldContracts(unittest.TestCase):
                     self.assertNotEqual(pipeline.by_second(old, i)[0], "agreed")
 
     def test_the_hole_was_there(self):
-        """Otherwise the test above says nothing."""
-        proved = [name for name in ("two_freezes_arg", "two_freezes_load", "undef_minus_itself", "undef_plus_itself") if any(hacks.gate(*claim(before_this(c), i)).proved for c, i in found(name))]
-        self.assertEqual(len(proved), 4, proved)
+        """Otherwise the test above says nothing. `hacks._judge` is the proof without the new gate, also after the merge."""
+        proved = [name for name in ("two_freezes_arg", "two_freezes_load", "undef_minus_itself", "undef_plus_itself") if any(hacks._judge(*claim(before_this(c), i)).proved for c, i in found(name))]
+        self.assertLessEqual({"two_freezes_arg", "two_freezes_load"}, set(proved))  # merge_no_value.patch closes the other two
 
 
 class Contract(unittest.TestCase):
@@ -311,7 +311,10 @@ class Refine(unittest.TestCase):
         for c in cases.CASES:
             with self.subTest(c.name):
                 a = ir_refine.check(c.ir, c.ir, "@" + c.name, turns=2)
-                self.assertEqual(a.verdict, "refines", a.why)
+                if "never ends" in a.why:  # it always takes more turns than that
+                    self.assertIn("_from_the_last_turn", c.name)
+                else:
+                    self.assertEqual(a.verdict, "refines", a.why)
 
     def test_what_a_false_proof_would_have_done(self):
         """Take the panic out and hand the value on: right exactly where the panic is dead."""
@@ -344,6 +347,144 @@ class Refine(unittest.TestCase):
         text = "define i8 @f(ptr noundef %p) {\n  %x = load volatile i8, ptr %p\n  ret i8 %x\n}\n"
         self.assertEqual(ir_refine.check(text, text, "@f").verdict, "unsupported")
 
+    def test_part_by_part(self):
+        """The same answers when the functions are cut into parts."""
+        for r in rewrites.REWRITES:
+            with self.subTest(r.name):
+                a = parts.check(r.before, r.after, "@f")
+                self.assertEqual(a.verdict, "refines" if r.right else "wrong", (a.why, r.why))
+
+    def test_a_part_of_a_function_that_is_not_understood(self):
+        """The start cannot be followed, the loop behind it can. The guard has to be the right one, and nothing after the loop may change."""
+        text = """define i64 @f(ptr noundef %p, ptr noundef %n, i64 noundef %k) {
+start:
+  %len = load atomic i64, ptr %n seq_cst, align 8, !noundef !0
+  %some = icmp ne i64 %k, 0
+  br i1 %some, label %before, label %done
+before:
+  GUARD
+loop:
+  %i = phi i64 [ 0, %before ], [ %i2, %next ]
+  %s = phi i64 [ 0, %before ], [ %s2, %next ]
+  %in = icmp ult i64 %i, %len
+  br i1 %in, label %next, label %panic
+next:
+  %at = getelementptr inbounds i8, ptr %p, i64 %i
+  %x = load i8, ptr %at, align 1, !noundef !0
+  %y = zext i8 %x to i64
+  %s2 = add i64 %s, %y
+  %i2 = add nuw i64 %i, 1
+  %end = icmp eq i64 %i2, %k
+  br i1 %end, label %done, label %loop
+FAST
+done:
+  %r = phi i64 [ 7, %start ], [ %s2, %next ]MORE
+  br label %rest
+rest:
+  %t = atomicrmw add ptr %n, i64 1 seq_cst
+  ret i64 %r
+panic:
+  call void @stop(i64 noundef %i) noreturn
+  unreachable
+}
+declare void @stop(i64 noundef) noreturn
+!0 = !{}
+"""
+        fast = """fast:
+  %j = phi i64 [ 0, %before ], [ %j2, %fast ]
+  %u = phi i64 [ 0, %before ], [ %u2, %fast ]
+  %at2 = getelementptr inbounds i8, ptr %p, i64 %j
+  %x2 = load i8, ptr %at2, align 1, !noundef !0
+  %y2 = zext i8 %x2 to i64
+  %u2 = add i64 %u, %y2
+  %j2 = add nuw i64 %j, 1
+  %end2 = icmp eq i64 %j2, %k
+  br i1 %end2, label %done, label %fast"""
+        before = text.replace("GUARD", "br label %loop").replace("FAST\n", "").replace("MORE", "")
+        after = text.replace("GUARD", "%all = icmp uge i64 %len, %k\n  br i1 %all, label %fast, label %loop").replace("FAST", fast).replace("MORE", ", [ %u2, %fast ]")
+        self.assertEqual(ir_refine.check(before, after, "@f").verdict, "unsupported")
+        a = parts.check(before, after, "@f", turns=3)
+        self.assertEqual((a.verdict, a.turns), ("refines", 3), a.why)
+        for old, new in (("uge i64 %len", "ule i64 %len"), ("[ %u2, %fast ]\n  br", "[ %u, %fast ]\n  br"), ("%j2 = add nuw i64 %j, 1", "%j2 = add nuw i64 %j, 2"), ("%u = phi i64 [ 0", "%u = phi i64 [ 1")):
+            with self.subTest(new):
+                self.assertEqual(after.count(old), 1)
+                a = parts.check(before, after.replace(old, new), "@f", turns=3)
+                self.assertNotEqual(a.verdict, "refines")
+                self.assertIn("on its own: wrong", a.why)
+
+    def test_what_is_never_undef(self):
+        text = """define i64 @f(ptr noundef %p, i64 %a, i64 noundef %b) {
+start:
+  %x = load i64, ptr %p, align 8, !noundef !0
+  %y = load i64, ptr %p, align 8
+  br label %loop
+loop:
+  %i = phi i64 [ %x, %start ], [ %i2, %loop ]
+  %j = phi i64 [ %b, %start ], [ %j2, %loop ]
+  %k = phi i64 [ %b, %start ], [ undef, %loop ]
+  %i2 = add nsw i64 %i, %b
+  %j2 = add i64 %j, %y
+  %z = freeze i64 %j2
+  %w = add i64 %z, %i
+  %end = icmp eq i64 %w, %a
+  br i1 %end, label %done, label %loop
+done:
+  ret i64 %w
+}
+!0 = !{}
+"""
+        self.assertEqual(parts.Graph(ll_text.Module(text).functions["@f"]).numbers, {"%p", "%b", "%x", "%i", "%i2", "%z", "%w"})
+
+    def test_a_loop_that_is_too_long(self):
+        """It always takes 1000 turns, so nobody sees its end. A turn that is the same from any state is proved for all of them."""
+        text = """define void @f(ptr noundef %p) {
+start:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %start ], [ %i2, %loop ]
+  %at = getelementptr inbounds i8, ptr %p, i64 %i
+  store i8 VALUE, ptr %at, align 1
+  %i2 = add nuw i64 %i, 1
+  %end = icmp HOW i64 %i2, 1000
+  br i1 %end, label %done, label %loop
+done:
+  ret void
+}
+"""
+        before = text.replace("VALUE", "7").replace("HOW", "eq")
+        a = ir_refine.check(before, before, "@f", turns=2)
+        self.assertEqual(a.verdict, "undecided")
+        self.assertIn("never ends within 2 turns", a.why)
+        a = parts.check(before, before.replace("%end = icmp eq i64 %i2, 1000", "%end = icmp eq i64 1000, %i2"), "@f", turns=2)
+        self.assertEqual(a.verdict, "refines", a.why)
+        a = parts.check(before, before.replace("%end = icmp eq i64 %i2, 1000", "%end = icmp uge i64 %i2, 1000"), "@f", turns=2)
+        self.assertEqual(a.verdict, "refines", a.why)
+        self.assertNotIn("all of them", a.why, "true, but only the number of turns shows it, and it looked at two")
+        self.assertEqual(parts.check(before, before.replace("icmp eq", "icmp ne"), "@f", turns=2).verdict, "undecided")
+        a = parts.check(before, before.replace("i8 7", "i8 8"), "@f", turns=2)
+        self.assertEqual(a.verdict, "undecided", "nobody has seen the end of the function")
+        self.assertIn("on its own: wrong", a.why)
+
+    def test_a_call_that_only_reads(self):
+        text = "define i8 @f(ptr noundef %p) {{\n  %x = load i8, ptr %p, align 1, !noundef !0\n  %c = call i32 @look(ptr %p) nounwind willreturn\n  {}\n  ret i8 %y\n}}\ndeclare i32 @look(ptr) #0\nattributes #0 = {{ memory({}) }}\n!0 = !{{}}\n"
+        again = "%y = load i8, ptr %p, align 1, !noundef !0"
+        for says, answer in (("argmem: read", "refines"), ("read, inaccessiblemem: none", "refines"), ("argmem: readwrite", "wrong"), ("read, argmem: write", "wrong")):
+            with self.subTest(says):
+                self.assertEqual(ir_refine.check(text.format(again, says), text.format("%y = or i8 %x, 0", says), "@f").verdict, answer)
+
+    def test_where_a_load_is_and_what_it_gives(self):
+        """`align 8` of a load is about its address, `!align` about the pointer that comes back."""
+        text = "define i64 @f(ptr noundef %p) {{\n  %x = load ptr, ptr %p, align {}, !noundef !0\n  %y = ptrtoint ptr %x to i64\n  {}\n  ret i64 %r\n}}\n!0 = !{{}}\n"
+        whole, low = "%r = or i64 %y, 0", "%r = and i64 %y, -8"
+        self.assertEqual(ir_refine.check(text.format(8, whole), text.format(8, low), "@f").verdict, "wrong")
+        self.assertEqual(ir_refine.check(text.format(1, whole), text.format(8, whole), "@f").verdict, "wrong")
+        self.assertEqual(ir_refine.check(text.format(8, whole), text.format(1, whole), "@f").verdict, "refines")
+
+    def test_what_counts_as_changed(self):
+        text = "define i8 @f(ptr noundef %p) #0 {{\n  %x = load i8, ptr %p, align 1, !range !{0}, !noundef !{1}\n  ret i8 %x\n}}\nattributes #0 = {{ nounwind }}\n!{0} = !{{i8 0, i8 {2}}}\n!{1} = !{{}}\n"
+        self.assertEqual(ir_refine.changed(text.format(3, 4, 9), text.format(7, 1, 9)), [])
+        self.assertEqual(ir_refine.changed(text.format(3, 4, 9), text.format(3, 4, 8)), ["@f"])
+
     def test_reading(self):
         m = ll_text.Module('%t = type { i8, i64, [3 x i16] }\n@s = private constant <{ [2 x i8], i16 }> <{ [2 x i8] c"a\\00", i16 -1 }>\n@e = external global i8\n')
         self.assertEqual((ll_text.offsets(m.types["%t"]), ll_text.size_of(m.types["%t"])), ([0, 8, 16, 22], 24))
@@ -358,7 +499,10 @@ class Alive(unittest.TestCase):
     # What Alive2 lets pass. The source panics if the frozen number is 100 or more, and otherwise returns it. The rewrite returns it
     # always, so it can return 200. Alive2 asks "can the source return as well?" and "can it have the same number?" one after the
     # other, and each time the freeze may choose anew. The same with `ret` in place of the panic is one question, and it says no.
-    BLIND = {"range_without_noundef"}
+    # The other two hand the address of a stack slot to a callee. Alive2 neither compares what the slot holds at the call nor lets the
+    # callee write to it, and its source says so: "TODO: missing refinement of escaped local blocks!" and "TODO: havoc local blocks"
+    # in ir/memory.cpp. If a newer Alive2 catches one of these, this test fails and the name can go.
+    BLIND = {"range_without_noundef", "slot_that_a_call_sees", "slot_that_a_call_changes"}
 
     def ask(self, r, turns):
         with tempfile.TemporaryDirectory(prefix="pare-wd-") as d:
