@@ -1,103 +1,103 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 440" width="1100" height="440" role="img" aria-labelledby="sound-title sound-desc" font-family="ui-monospace, 'IBM Plex Mono', 'JetBrains Mono', SFMono-Regular, Menlo, Consolas, monospace">
 <title id="sound-title">Caught before codegen: what is proved, and how the proofs were attacked</title>
 <desc id="sound-desc">Train: 54.8% firm, 57.0% explained. Val-1: 28.4% firm, 32.8% explained. Val-2: 31.3% firm, 36.1% explained. damaged claims: 0 of 93,906 accepted by the gate. second translator: 0 of 2,448 proofs refuted. guard pages: 0 of 150,000+ calls that faulted. poison and undef: 3 kinds of holes still open.</desc>
-<defs><pattern id="sound-ink-accent" patternUnits="userSpaceOnUse" width="144" height="12"><path d="M0 0.5h23M24 0.5h55M80 0.5h3M84 0.5h3M88 0.5h8M0 1.5h6M7 1.5h3M11 1.5h3M15 1.5h1M17 1.5h1M19 1.5h1M21 1.5h1M23 1.5h1M25 1.5h1M27 1.5h1M29 1.5h1M31 1.5h15M47 1.5h3M51 1.5h7M59 1.5h3M63 1.5h7M71 1.5h3M75 1.5h1M77 1.5h1M79 1.5h1M81 1.5h1M83 1.5h1M85 1.5h1M87 1.5h1M89 1.5h1M91 1.5h5M0 2.5h13M14 2.5h3M18 2.5h3M22 2.5h3M26 2.5h3M30 2.5h35M66 2.5h3M70 2.5h11M82 2.5h3M86 2.5h10M1 3.5h1M3 3.5h1M5 3.5h1M7 3.5h1M9 3.5h1M11 3.5h1M13 3.5h1M15 3.5h1M17 3.5h3M21 3.5h1M23 3.5h1M25 3.5h1M27 3.5h1M29 3.5h1M31 3.5h1M33 3.5h3M37 3.5h3M41 3.5h3M45 3.5h3M49 3.5h1M51 3.5h1M53 3.5h1M55 3.5h1M57 3.5h1M59 3.5h1M61 3.5h1M63 3.5h1M65 3.5h1M67 3.5h1M69 3.5h1M71 3.5h1M73 3.5h3M77 3.5h1M79 3.5h1M81 3.5h1M83 3.5h1M85 3.5h1M87 3.5h1M89 3.5h1M91 3.5h1M93 3.5h1M95 3.5h1M0 4.5h3M4 4.5h1M6 4.5h1M8 4.5h1M10 4.5h1M12 4.5h47M60 4.5h1M62 4.5h1M64 4.5h1M66 4.5h1M68 4.5h28M1 5.5h1M3 5.5h1M5 5.5h1M7 5.5h1M9 5.5h1M11 5.5h3M15 5.5h3M19 5.5h7M27 5.5h1M29 5.5h1M31 5.5h1M33 5.5h1M35 5.5h1M37 5.5h1M39 5.5h1M41 5.5h1M43 5.5h1M45 5.5h1M47 5.5h1M49 5.5h1M51 5.5h1M53 5.5h1M55 5.5h1M57 5.5h1M59 5.5h1M61 5.5h1M63 5.5h1M65 5.5h1M67 5.5h1M69 5.5h1M71 5.5h1M73 5.5h1M75 5.5h7M83 5.5h3M87 5.5h1M89 5.5h1M91 5.5h1M93 5.5h1M95 5.5h1M0 6.5h1M2 6.5h1M4 6.5h1M6 6.5h3M10 6.5h19M30 6.5h3M34 6.5h3M38 6.5h1M40 6.5h1M42 6.5h1M44 6.5h1M46 6.5h1M48 6.5h1M50 6.5h15M66 6.5h3M70 6.5h11M82 6.5h3M86 6.5h10M1 7.5h1M3 7.5h1M5 7.5h1M7 7.5h1M9 7.5h1M11 7.5h1M13 7.5h1M15 7.5h1M17 7.5h1M19 7.5h1M21 7.5h1M23 7.5h1M25 7.5h1M27 7.5h1M29 7.5h1M31 7.5h1M33 7.5h1M35 7.5h1M37 7.5h1M39 7.5h1M43 7.5h1M45 7.5h1M47 7.5h1M49 7.5h1M51 7.5h1M53 7.5h1M55 7.5h1M57 7.5h3M61 7.5h3M65 7.5h1M67 7.5h1M69 7.5h1M71 7.5h1M73 7.5h1M75 7.5h1M77 7.5h1M79 7.5h1M81 7.5h1M83 7.5h1M85 7.5h1M87 7.5h1M89 7.5h1M91 7.5h1M93 7.5h1M95 7.5h1" transform="scale(1.5)" stroke="#10e89b" fill="none"/></pattern><pattern id="sound-ink-pale" patternUnits="userSpaceOnUse" width="144" height="12"><path d="M0 0.5h1M2 0.5h1M4 0.5h1M6 0.5h1M8 0.5h1M10 0.5h1M12 0.5h1M14 0.5h1M16 0.5h1M18 0.5h1M20 0.5h1M22 0.5h1M24 0.5h1M26 0.5h1M28 0.5h1M30 0.5h1M32 0.5h1M34 0.5h1M36 0.5h1M38 0.5h1M40 0.5h1M42 0.5h1M44 0.5h1M46 0.5h1M48 0.5h1M50 0.5h1M52 0.5h1M54 0.5h1M56 0.5h1M58 0.5h1M60 0.5h1M62 0.5h1M64 0.5h1M66 0.5h1M68 0.5h1M70 0.5h1M72 0.5h1M74 0.5h1M76 0.5h1M78 0.5h1M80 0.5h1M82 0.5h1M84 0.5h1M86 0.5h1M88 0.5h1M90 0.5h1M92 0.5h1M94 0.5h1M1 1.5h1M3 1.5h1M5 1.5h1M9 1.5h1M13 1.5h1M17 1.5h1M25 1.5h1M29 1.5h1M33 1.5h1M35 1.5h1M37 1.5h1M39 1.5h1M41 1.5h1M45 1.5h1M49 1.5h1M53 1.5h1M57 1.5h1M61 1.5h1M65 1.5h1M69 1.5h1M73 1.5h1M77 1.5h1M81 1.5h1M89 1.5h1M93 1.5h1M95 1.5h1M0 2.5h1M2 2.5h1M4 2.5h1M6 2.5h1M8 2.5h1M10 2.5h1M12 2.5h1M14 2.5h1M16 2.5h1M18 2.5h1M20 2.5h1M22 2.5h1M24 2.5h1M26 2.5h1M28 2.5h1M30 2.5h1M32 2.5h1M34 2.5h1M36 2.5h1M38 2.5h1M40 2.5h1M42 2.5h1M44 2.5h1M46 2.5h1M48 2.5h1M50 2.5h1M52 2.5h1M54 2.5h1M56 2.5h1M58 2.5h1M60 2.5h1M62 2.5h1M64 2.5h1M66 2.5h1M68 2.5h1M70 2.5h1M72 2.5h1M74 2.5h1M76 2.5h1M78 2.5h1M80 2.5h1M82 2.5h1M84 2.5h1M86 2.5h1M88 2.5h1M90 2.5h1M92 2.5h1M94 2.5h1M19 3.5h1M35 3.5h1M43 3.5h1M75 3.5h1M91 3.5h1M0 4.5h1M2 4.5h1M4 4.5h1M6 4.5h1M8 4.5h1M10 4.5h1M12 4.5h1M14 4.5h1M16 4.5h1M18 4.5h1M20 4.5h1M22 4.5h1M24 4.5h1M26 4.5h1M28 4.5h1M30 4.5h1M32 4.5h1M34 4.5h1M36 4.5h1M38 4.5h1M40 4.5h1M42 4.5h1M44 4.5h1M46 4.5h1M48 4.5h1M50 4.5h1M52 4.5h1M54 4.5h1M56 4.5h1M58 4.5h1M60 4.5h1M62 4.5h1M64 4.5h1M66 4.5h1M68 4.5h1M70 4.5h1M72 4.5h1M74 4.5h1M76 4.5h1M78 4.5h1M80 4.5h1M82 4.5h1M84 4.5h1M86 4.5h1M88 4.5h1M90 4.5h1M92 4.5h1M94 4.5h1M13 5.5h1M17 5.5h1M21 5.5h1M25 5.5h1M53 5.5h1M77 5.5h1M81 5.5h1M85 5.5h1M93 5.5h1M2 6.5h1M6 6.5h1M10 6.5h1M12 6.5h1M14 6.5h1M16 6.5h1M18 6.5h1M20 6.5h1M22 6.5h1M24 6.5h1M26 6.5h1M28 6.5h1M30 6.5h1M34 6.5h1M36 6.5h1M38 6.5h1M42 6.5h1M46 6.5h1M50 6.5h1M52 6.5h1M54 6.5h1M56 6.5h1M58 6.5h1M60 6.5h1M62 6.5h1M64 6.5h1M66 6.5h1M68 6.5h1M70 6.5h1M72 6.5h1M74 6.5h1M76 6.5h1M78 6.5h1M80 6.5h1M82 6.5h1M84 6.5h1M86 6.5h1M88 6.5h1M90 6.5h1M92 6.5h1M94 6.5h1" transform="scale(1.5)" stroke="#10e89b" fill="none"/></pattern><pattern id="sound-hatch-second" patternUnits="userSpaceOnUse" width="5" height="5"><rect width="5" height="5" fill="#101215"/><path d="M-1 1L1 -1M0 5L5 0M4 6L6 4" stroke="#38bdf8" stroke-width="1" fill="none"/></pattern><pattern id="sound-hatch" patternUnits="userSpaceOnUse" width="6" height="6"><rect width="6" height="6" fill="#101215"/><path d="M-1 1L1 -1M0 6L6 0M5 7L7 5" stroke="#272b30" stroke-width="1" fill="none"/></pattern><pattern id="sound-hatch-bad" patternUnits="userSpaceOnUse" width="6" height="6"><rect width="6" height="6" fill="#ff5f561a"/><path d="M-1 1L1 -1M0 6L6 0M5 7L7 5" stroke="#ff5f56" stroke-width="1" fill="none"/></pattern></defs>
-<rect width="1100" height="440" fill="#0a0b0c"/>
-<text x="40" y="50" font-size="18" fill="#f4f3ee" textLength="126.36" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">CAUGHT BEFORE</text>
-<text x="40" y="71" font-size="18" fill="#f4f3ee" textLength="68.04" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">CODEGEN</text>
-<rect x="40" y="88.55" width="56.9" height="21.3" fill="#10e89b" rx="1.5"/>
-<text x="48.2" y="104" font-size="15" fill="#090a0b" textLength="40.5" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">31.3%</text>
-<text x="105.9" y="104" font-size="12" fill="#8d9196" textLength="57.6">on Val-2</text>
-<text x="40" y="125" font-size="12" fill="#8d9196" textLength="180">of the instructions in 31</text>
-<text x="40" y="143.6" font-size="12" fill="#8d9196" textLength="172.8">programs that nobody had</text>
-<text x="40" y="162.2" font-size="12" fill="#8d9196" textLength="201.6">looked at are explained by a</text>
-<text x="40" y="180.8" font-size="12" fill="#8d9196" textLength="79.2">firm proof.</text>
-<text x="40" y="211.4" font-size="12" fill="#8d9196" textLength="165.6">explained does not mean</text>
-<text x="40" y="230" font-size="12" fill="#8d9196" textLength="194.4">faster. it means that a law</text>
-<text x="40" y="248.6" font-size="12" fill="#8d9196" textLength="165.6">for the code is proved.</text>
-<text x="40" y="279.2" font-size="12" fill="#ff5f56" textLength="201.6">poison and undef: 3 kinds of</text>
-<text x="40" y="297.8" font-size="12" fill="#ff5f56" textLength="122.4">holes still open.</text>
-<text x="40" y="372" font-size="10.5" fill="#62666c" textLength="189">share of executed instructions</text>
-<text x="40" y="387.23" font-size="10.5" fill="#62666c" textLength="170.1">outside libc, mean over the</text>
-<text x="40" y="402.45" font-size="10.5" fill="#62666c" textLength="126">programs of a split.</text>
-<text x="288" y="46" font-size="12" fill="#f4f3ee" textLength="58.32" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">EXPLAINED</text>
-<rect x="288" y="53" width="58.32" height="2" fill="#10e89b"/>
+<defs><pattern id="sound-ink-accent" patternUnits="userSpaceOnUse" width="144" height="12"><path d="M0 0.5h23M24 0.5h55M80 0.5h3M84 0.5h3M88 0.5h8M0 1.5h6M7 1.5h3M11 1.5h3M15 1.5h1M17 1.5h1M19 1.5h1M21 1.5h1M23 1.5h1M25 1.5h1M27 1.5h1M29 1.5h1M31 1.5h15M47 1.5h3M51 1.5h7M59 1.5h3M63 1.5h7M71 1.5h3M75 1.5h1M77 1.5h1M79 1.5h1M81 1.5h1M83 1.5h1M85 1.5h1M87 1.5h1M89 1.5h1M91 1.5h5M0 2.5h13M14 2.5h3M18 2.5h3M22 2.5h3M26 2.5h3M30 2.5h35M66 2.5h3M70 2.5h11M82 2.5h3M86 2.5h10M1 3.5h1M3 3.5h1M5 3.5h1M7 3.5h1M9 3.5h1M11 3.5h1M13 3.5h1M15 3.5h1M17 3.5h3M21 3.5h1M23 3.5h1M25 3.5h1M27 3.5h1M29 3.5h1M31 3.5h1M33 3.5h3M37 3.5h3M41 3.5h3M45 3.5h3M49 3.5h1M51 3.5h1M53 3.5h1M55 3.5h1M57 3.5h1M59 3.5h1M61 3.5h1M63 3.5h1M65 3.5h1M67 3.5h1M69 3.5h1M71 3.5h1M73 3.5h3M77 3.5h1M79 3.5h1M81 3.5h1M83 3.5h1M85 3.5h1M87 3.5h1M89 3.5h1M91 3.5h1M93 3.5h1M95 3.5h1M0 4.5h3M4 4.5h1M6 4.5h1M8 4.5h1M10 4.5h1M12 4.5h47M60 4.5h1M62 4.5h1M64 4.5h1M66 4.5h1M68 4.5h28M1 5.5h1M3 5.5h1M5 5.5h1M7 5.5h1M9 5.5h1M11 5.5h3M15 5.5h3M19 5.5h7M27 5.5h1M29 5.5h1M31 5.5h1M33 5.5h1M35 5.5h1M37 5.5h1M39 5.5h1M41 5.5h1M43 5.5h1M45 5.5h1M47 5.5h1M49 5.5h1M51 5.5h1M53 5.5h1M55 5.5h1M57 5.5h1M59 5.5h1M61 5.5h1M63 5.5h1M65 5.5h1M67 5.5h1M69 5.5h1M71 5.5h1M73 5.5h1M75 5.5h7M83 5.5h3M87 5.5h1M89 5.5h1M91 5.5h1M93 5.5h1M95 5.5h1M0 6.5h1M2 6.5h1M4 6.5h1M6 6.5h3M10 6.5h19M30 6.5h3M34 6.5h3M38 6.5h1M40 6.5h1M42 6.5h1M44 6.5h1M46 6.5h1M48 6.5h1M50 6.5h15M66 6.5h3M70 6.5h11M82 6.5h3M86 6.5h10M1 7.5h1M3 7.5h1M5 7.5h1M7 7.5h1M9 7.5h1M11 7.5h1M13 7.5h1M15 7.5h1M17 7.5h1M19 7.5h1M21 7.5h1M23 7.5h1M25 7.5h1M27 7.5h1M29 7.5h1M31 7.5h1M33 7.5h1M35 7.5h1M37 7.5h1M39 7.5h1M43 7.5h1M45 7.5h1M47 7.5h1M49 7.5h1M51 7.5h1M53 7.5h1M55 7.5h1M57 7.5h3M61 7.5h3M65 7.5h1M67 7.5h1M69 7.5h1M71 7.5h1M73 7.5h1M75 7.5h1M77 7.5h1M79 7.5h1M81 7.5h1M83 7.5h1M85 7.5h1M87 7.5h1M89 7.5h1M91 7.5h1M93 7.5h1M95 7.5h1" transform="scale(1.5)" stroke="#ef233c" fill="none"/></pattern><pattern id="sound-ink-pale" patternUnits="userSpaceOnUse" width="144" height="12"><path d="M0 0.5h1M2 0.5h1M4 0.5h1M6 0.5h1M8 0.5h1M10 0.5h1M12 0.5h1M14 0.5h1M16 0.5h1M18 0.5h1M20 0.5h1M22 0.5h1M24 0.5h1M26 0.5h1M28 0.5h1M30 0.5h1M32 0.5h1M34 0.5h1M36 0.5h1M38 0.5h1M40 0.5h1M42 0.5h1M44 0.5h1M46 0.5h1M48 0.5h1M50 0.5h1M52 0.5h1M54 0.5h1M56 0.5h1M58 0.5h1M60 0.5h1M62 0.5h1M64 0.5h1M66 0.5h1M68 0.5h1M70 0.5h1M72 0.5h1M74 0.5h1M76 0.5h1M78 0.5h1M80 0.5h1M82 0.5h1M84 0.5h1M86 0.5h1M88 0.5h1M90 0.5h1M92 0.5h1M94 0.5h1M1 1.5h1M3 1.5h1M5 1.5h1M9 1.5h1M13 1.5h1M17 1.5h1M25 1.5h1M29 1.5h1M33 1.5h1M35 1.5h1M37 1.5h1M39 1.5h1M41 1.5h1M45 1.5h1M49 1.5h1M53 1.5h1M57 1.5h1M61 1.5h1M65 1.5h1M69 1.5h1M73 1.5h1M77 1.5h1M81 1.5h1M89 1.5h1M93 1.5h1M95 1.5h1M0 2.5h1M2 2.5h1M4 2.5h1M6 2.5h1M8 2.5h1M10 2.5h1M12 2.5h1M14 2.5h1M16 2.5h1M18 2.5h1M20 2.5h1M22 2.5h1M24 2.5h1M26 2.5h1M28 2.5h1M30 2.5h1M32 2.5h1M34 2.5h1M36 2.5h1M38 2.5h1M40 2.5h1M42 2.5h1M44 2.5h1M46 2.5h1M48 2.5h1M50 2.5h1M52 2.5h1M54 2.5h1M56 2.5h1M58 2.5h1M60 2.5h1M62 2.5h1M64 2.5h1M66 2.5h1M68 2.5h1M70 2.5h1M72 2.5h1M74 2.5h1M76 2.5h1M78 2.5h1M80 2.5h1M82 2.5h1M84 2.5h1M86 2.5h1M88 2.5h1M90 2.5h1M92 2.5h1M94 2.5h1M19 3.5h1M35 3.5h1M43 3.5h1M75 3.5h1M91 3.5h1M0 4.5h1M2 4.5h1M4 4.5h1M6 4.5h1M8 4.5h1M10 4.5h1M12 4.5h1M14 4.5h1M16 4.5h1M18 4.5h1M20 4.5h1M22 4.5h1M24 4.5h1M26 4.5h1M28 4.5h1M30 4.5h1M32 4.5h1M34 4.5h1M36 4.5h1M38 4.5h1M40 4.5h1M42 4.5h1M44 4.5h1M46 4.5h1M48 4.5h1M50 4.5h1M52 4.5h1M54 4.5h1M56 4.5h1M58 4.5h1M60 4.5h1M62 4.5h1M64 4.5h1M66 4.5h1M68 4.5h1M70 4.5h1M72 4.5h1M74 4.5h1M76 4.5h1M78 4.5h1M80 4.5h1M82 4.5h1M84 4.5h1M86 4.5h1M88 4.5h1M90 4.5h1M92 4.5h1M94 4.5h1M13 5.5h1M17 5.5h1M21 5.5h1M25 5.5h1M53 5.5h1M77 5.5h1M81 5.5h1M85 5.5h1M93 5.5h1M2 6.5h1M6 6.5h1M10 6.5h1M12 6.5h1M14 6.5h1M16 6.5h1M18 6.5h1M20 6.5h1M22 6.5h1M24 6.5h1M26 6.5h1M28 6.5h1M30 6.5h1M34 6.5h1M36 6.5h1M38 6.5h1M42 6.5h1M46 6.5h1M50 6.5h1M52 6.5h1M54 6.5h1M56 6.5h1M58 6.5h1M60 6.5h1M62 6.5h1M64 6.5h1M66 6.5h1M68 6.5h1M70 6.5h1M72 6.5h1M74 6.5h1M76 6.5h1M78 6.5h1M80 6.5h1M82 6.5h1M84 6.5h1M86 6.5h1M88 6.5h1M90 6.5h1M92 6.5h1M94 6.5h1" transform="scale(1.5)" stroke="#ef233c" fill="none"/></pattern><pattern id="sound-hatch-second" patternUnits="userSpaceOnUse" width="5" height="5"><rect width="5" height="5" fill="#121011"/><path d="M-1 1L1 -1M0 5L5 0M4 6L6 4" stroke="#38bdf8" stroke-width="1" fill="none"/></pattern><pattern id="sound-hatch" patternUnits="userSpaceOnUse" width="6" height="6"><rect width="6" height="6" fill="#121011"/><path d="M-1 1L1 -1M0 6L6 0M5 7L7 5" stroke="#2c2628" stroke-width="1" fill="none"/></pattern><pattern id="sound-hatch-bad" patternUnits="userSpaceOnUse" width="6" height="6"><rect width="6" height="6" fill="#f59e0b22"/><path d="M-1 1L1 -1M0 6L6 0M5 7L7 5" stroke="#f59e0b" stroke-width="1" fill="none"/></pattern></defs>
+<rect width="1100" height="440" fill="#0a090a"/>
+<text x="40" y="50" font-size="18" fill="#f5f2ec" textLength="126.36" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">CAUGHT BEFORE</text>
+<text x="40" y="71" font-size="18" fill="#f5f2ec" textLength="68.04" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">CODEGEN</text>
+<rect x="40" y="88.55" width="56.9" height="21.3" fill="#ef233c" rx="1.5"/>
+<text x="48.2" y="104" font-size="15" fill="#090809" textLength="40.5" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">31.3%</text>
+<text x="105.9" y="104" font-size="12" fill="#928c8e" textLength="57.6">on Val-2</text>
+<text x="40" y="125" font-size="12" fill="#928c8e" textLength="180">of the instructions in 31</text>
+<text x="40" y="143.6" font-size="12" fill="#928c8e" textLength="172.8">programs that nobody had</text>
+<text x="40" y="162.2" font-size="12" fill="#928c8e" textLength="201.6">looked at are explained by a</text>
+<text x="40" y="180.8" font-size="12" fill="#928c8e" textLength="79.2">firm proof.</text>
+<text x="40" y="211.4" font-size="12" fill="#928c8e" textLength="165.6">explained does not mean</text>
+<text x="40" y="230" font-size="12" fill="#928c8e" textLength="194.4">faster. it means that a law</text>
+<text x="40" y="248.6" font-size="12" fill="#928c8e" textLength="165.6">for the code is proved.</text>
+<text x="40" y="279.2" font-size="12" fill="#f59e0b" textLength="201.6">poison and undef: 3 kinds of</text>
+<text x="40" y="297.8" font-size="12" fill="#f59e0b" textLength="122.4">holes still open.</text>
+<text x="40" y="372" font-size="10.5" fill="#676164" textLength="189">share of executed instructions</text>
+<text x="40" y="387.23" font-size="10.5" fill="#676164" textLength="170.1">outside libc, mean over the</text>
+<text x="40" y="402.45" font-size="10.5" fill="#676164" textLength="126">programs of a split.</text>
+<text x="288" y="46" font-size="12" fill="#f5f2ec" textLength="58.32" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">EXPLAINED</text>
+<rect x="288" y="53" width="58.32" height="2" fill="#ef233c"/>
 <rect x="372" y="37" width="18" height="10" fill="url(#sound-ink-accent)"/>
-<text x="396" y="46" font-size="10.5" fill="#8d9196" textLength="75.6">proved, firm</text>
+<text x="396" y="46" font-size="10.5" fill="#928c8e" textLength="75.6">proved, firm</text>
 <rect x="489.6" y="37" width="18" height="10" fill="url(#sound-ink-pale)"/>
-<text x="513.6" y="46" font-size="10.5" fill="#8d9196" textLength="107.1">rests on one case</text>
+<text x="513.6" y="46" font-size="10.5" fill="#928c8e" textLength="107.1">rests on one case</text>
 <rect x="638.7" y="37" width="18" height="10" fill="url(#sound-hatch-second)"/>
-<text x="662.7" y="46" font-size="10.5" fill="#8d9196" textLength="132.3">fast paths and pieces</text>
+<text x="662.7" y="46" font-size="10.5" fill="#928c8e" textLength="132.3">fast paths and pieces</text>
 <rect x="813" y="37" width="18" height="10" fill="url(#sound-hatch)"/>
-<text x="837" y="46" font-size="10.5" fill="#8d9196" textLength="81.9">not explained</text>
-<text x="932" y="66" font-size="10.5" fill="#10e89b" textLength="25.2" text-anchor="end">firm</text>
-<text x="1060" y="66" font-size="10.5" fill="#62666c" textLength="81.9" text-anchor="end">with one case</text>
-<text x="288" y="88" font-size="12" fill="#e5e3dc" textLength="36">Train</text>
+<text x="837" y="46" font-size="10.5" fill="#928c8e" textLength="81.9">not explained</text>
+<text x="932" y="66" font-size="10.5" fill="#ef233c" textLength="25.2" text-anchor="end">firm</text>
+<text x="1060" y="66" font-size="10.5" fill="#676164" textLength="81.9" text-anchor="end">with one case</text>
+<text x="288" y="88" font-size="12" fill="#e6e2dc" textLength="36">Train</text>
 <rect x="372" y="77" width="480" height="14" fill="url(#sound-hatch)"/>
 <g transform="translate(372.00 77.00)"><rect width="261.59" height="14.00" fill="url(#sound-ink-accent)"/></g>
 <g transform="translate(635.09 77.00)"><rect width="9.01" height="14.00" fill="url(#sound-ink-pale)"/></g>
 <g transform="translate(645.60 77.00)"><rect width="67.72" height="14.00" fill="url(#sound-hatch-second)"/></g>
-<rect x="631.59" y="77" width="2.5" height="14" fill="#10e89b"/>
-<text x="932" y="88" font-size="12.5" fill="#10e89b" textLength="37.5" text-anchor="end" font-weight="600">54.8%</text>
-<text x="1060" y="88" font-size="12" fill="#8d9196" textLength="36" text-anchor="end">57.0%</text>
-<text x="288" y="115" font-size="12" fill="#e5e3dc" textLength="36">Val-1</text>
+<rect x="631.59" y="77" width="2.5" height="14" fill="#ef233c"/>
+<text x="932" y="88" font-size="12.5" fill="#ef233c" textLength="37.5" text-anchor="end" font-weight="600">54.8%</text>
+<text x="1060" y="88" font-size="12" fill="#928c8e" textLength="36" text-anchor="end">57.0%</text>
+<text x="288" y="115" font-size="12" fill="#e6e2dc" textLength="36">Val-1</text>
 <rect x="372" y="104" width="480" height="14" fill="url(#sound-hatch)"/>
 <g transform="translate(372.00 104.00)"><rect width="134.92" height="14.00" fill="url(#sound-ink-accent)"/></g>
 <g transform="translate(508.42 104.00)"><rect width="19.33" height="14.00" fill="url(#sound-ink-pale)"/></g>
 <g transform="translate(529.25 104.00)"><rect width="146.24" height="14.00" fill="url(#sound-hatch-second)"/></g>
-<rect x="504.92" y="104" width="2.5" height="14" fill="#10e89b"/>
-<text x="932" y="115" font-size="12.5" fill="#10e89b" textLength="37.5" text-anchor="end" font-weight="600">28.4%</text>
-<text x="1060" y="115" font-size="12" fill="#8d9196" textLength="36" text-anchor="end">32.8%</text>
-<text x="288" y="142" font-size="12" fill="#e5e3dc" textLength="36">Val-2</text>
+<rect x="504.92" y="104" width="2.5" height="14" fill="#ef233c"/>
+<text x="932" y="115" font-size="12.5" fill="#ef233c" textLength="37.5" text-anchor="end" font-weight="600">28.4%</text>
+<text x="1060" y="115" font-size="12" fill="#928c8e" textLength="36" text-anchor="end">32.8%</text>
+<text x="288" y="142" font-size="12" fill="#e6e2dc" textLength="36">Val-2</text>
 <text x="330" y="142" font-size="9.5" fill="#38bdf8" textLength="28.5">blind</text>
 <rect x="372" y="131" width="480" height="14" fill="url(#sound-hatch)"/>
 <g transform="translate(372.00 131.00)"><rect width="148.93" height="14.00" fill="url(#sound-ink-accent)"/></g>
 <g transform="translate(522.43 131.00)"><rect width="21.54" height="14.00" fill="url(#sound-ink-pale)"/></g>
 <g transform="translate(545.47 131.00)"><rect width="84.95" height="14.00" fill="url(#sound-hatch-second)"/></g>
-<rect x="518.93" y="131" width="2.5" height="14" fill="#10e89b"/>
-<text x="932" y="142" font-size="12.5" fill="#10e89b" textLength="37.5" text-anchor="end" font-weight="600">31.3%</text>
-<text x="1060" y="142" font-size="12" fill="#8d9196" textLength="36" text-anchor="end">36.1%</text>
-<path d="M288 165.5L1060 165.5" fill="none" stroke="#24282d" stroke-width="1"/>
-<text x="288" y="206" font-size="10" fill="#62666c" textLength="84">DAMAGED CLAIMS</text>
-<rect x="288" y="215.49" width="27.98" height="24.14" fill="#10e89b" rx="1.5"/>
-<text x="297.4" y="233" font-size="17" fill="#090a0b" textLength="9.18" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">0</text>
-<text x="322.98" y="233" font-size="13" fill="#e5e3dc" textLength="62.4">/ 93,906</text>
-<text x="288" y="254" font-size="11" fill="#e5e3dc" textLength="132">accepted by the gate</text>
-<text x="288" y="270" font-size="9.8" fill="#62666c" textLength="135.24">32,618 proved claims, 0</text>
-<text x="288" y="283.72" font-size="9.8" fill="#62666c" textLength="123.48">contradicted by a run</text>
-<text x="486.5" y="206" font-size="10" fill="#62666c" textLength="102">SECOND TRANSLATOR</text>
-<rect x="486.5" y="215.49" width="27.98" height="24.14" fill="#10e89b" rx="1.5"/>
-<text x="495.9" y="233" font-size="17" fill="#090a0b" textLength="9.18" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">0</text>
-<text x="521.48" y="233" font-size="13" fill="#e5e3dc" textLength="54.6">/ 2,448</text>
-<text x="486.5" y="254" font-size="11" fill="#e5e3dc" textLength="92.4">proofs refuted</text>
-<text x="486.5" y="270" font-size="9.8" fill="#62666c" textLength="147">1,501 agreed, 941 have no</text>
-<text x="486.5" y="283.72" font-size="9.8" fill="#62666c" textLength="135.24">formula, 6 undecided or</text>
-<text x="486.5" y="297.44" font-size="9.8" fill="#62666c" textLength="64.68">unsupported</text>
-<text x="685" y="206" font-size="10" fill="#62666c" textLength="66">GUARD PAGES</text>
-<rect x="685" y="215.49" width="27.98" height="24.14" fill="#10e89b" rx="1.5"/>
-<text x="694.4" y="233" font-size="17" fill="#090a0b" textLength="9.18" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">0</text>
-<text x="719.98" y="233" font-size="13" fill="#e5e3dc" textLength="78">/ 150,000+</text>
-<text x="685" y="254" font-size="11" fill="#e5e3dc" textLength="118.8">calls that faulted</text>
-<text x="685" y="270" font-size="9.8" fill="#62666c" textLength="176.4">every alignment 0 to 31, every</text>
-<text x="685" y="283.72" font-size="9.8" fill="#62666c" textLength="88.2">length 0 to 128</text>
-<text x="883.5" y="206" font-size="10" fill="#62666c" textLength="96">POISON AND UNDEF</text>
-<rect x="883.5" y="215.49" width="27.98" height="24.14" fill="#ff5f56" rx="1.5"/>
-<text x="892.9" y="233" font-size="17" fill="#090a0b" textLength="9.18" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">3</text>
-<text x="883.5" y="254" font-size="11" fill="#ff5f56" textLength="165">kinds of holes still open</text>
-<text x="883.5" y="270" font-size="9.8" fill="#62666c" textLength="170.52">range without noundef, merged</text>
-<text x="883.5" y="283.72" font-size="9.8" fill="#62666c" textLength="147">freezes, undef read twice</text>
-<text x="288" y="332" font-size="12" fill="#f4f3ee" textLength="142.56" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">A FALSE CLAIM, STOPPED</text>
-<rect x="288" y="339" width="142.56" height="2" fill="#10e89b"/>
+<rect x="518.93" y="131" width="2.5" height="14" fill="#ef233c"/>
+<text x="932" y="142" font-size="12.5" fill="#ef233c" textLength="37.5" text-anchor="end" font-weight="600">31.3%</text>
+<text x="1060" y="142" font-size="12" fill="#928c8e" textLength="36" text-anchor="end">36.1%</text>
+<path d="M288 165.5L1060 165.5" fill="none" stroke="#292426" stroke-width="1"/>
+<text x="288" y="206" font-size="10" fill="#676164" textLength="84">DAMAGED CLAIMS</text>
+<rect x="288" y="215.49" width="27.98" height="24.14" fill="#ef233c" rx="1.5"/>
+<text x="297.4" y="233" font-size="17" fill="#090809" textLength="9.18" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">0</text>
+<text x="322.98" y="233" font-size="13" fill="#e6e2dc" textLength="62.4">/ 93,906</text>
+<text x="288" y="254" font-size="11" fill="#e6e2dc" textLength="132">accepted by the gate</text>
+<text x="288" y="270" font-size="9.8" fill="#676164" textLength="135.24">32,618 proved claims, 0</text>
+<text x="288" y="283.72" font-size="9.8" fill="#676164" textLength="123.48">contradicted by a run</text>
+<text x="486.5" y="206" font-size="10" fill="#676164" textLength="102">SECOND TRANSLATOR</text>
+<rect x="486.5" y="215.49" width="27.98" height="24.14" fill="#ef233c" rx="1.5"/>
+<text x="495.9" y="233" font-size="17" fill="#090809" textLength="9.18" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">0</text>
+<text x="521.48" y="233" font-size="13" fill="#e6e2dc" textLength="54.6">/ 2,448</text>
+<text x="486.5" y="254" font-size="11" fill="#e6e2dc" textLength="92.4">proofs refuted</text>
+<text x="486.5" y="270" font-size="9.8" fill="#676164" textLength="147">1,501 agreed, 941 have no</text>
+<text x="486.5" y="283.72" font-size="9.8" fill="#676164" textLength="135.24">formula, 6 undecided or</text>
+<text x="486.5" y="297.44" font-size="9.8" fill="#676164" textLength="64.68">unsupported</text>
+<text x="685" y="206" font-size="10" fill="#676164" textLength="66">GUARD PAGES</text>
+<rect x="685" y="215.49" width="27.98" height="24.14" fill="#ef233c" rx="1.5"/>
+<text x="694.4" y="233" font-size="17" fill="#090809" textLength="9.18" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">0</text>
+<text x="719.98" y="233" font-size="13" fill="#e6e2dc" textLength="78">/ 150,000+</text>
+<text x="685" y="254" font-size="11" fill="#e6e2dc" textLength="118.8">calls that faulted</text>
+<text x="685" y="270" font-size="9.8" fill="#676164" textLength="176.4">every alignment 0 to 31, every</text>
+<text x="685" y="283.72" font-size="9.8" fill="#676164" textLength="88.2">length 0 to 128</text>
+<text x="883.5" y="206" font-size="10" fill="#676164" textLength="96">POISON AND UNDEF</text>
+<rect x="883.5" y="215.49" width="27.98" height="24.14" fill="#f59e0b" rx="1.5"/>
+<text x="892.9" y="233" font-size="17" fill="#090809" textLength="9.18" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">3</text>
+<text x="883.5" y="254" font-size="11" fill="#f59e0b" textLength="165">kinds of holes still open</text>
+<text x="883.5" y="270" font-size="9.8" fill="#676164" textLength="170.52">range without noundef, merged</text>
+<text x="883.5" y="283.72" font-size="9.8" fill="#676164" textLength="147">freezes, undef read twice</text>
+<text x="288" y="332" font-size="12" fill="#f5f2ec" textLength="142.56" font-weight="600" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">A FALSE CLAIM, STOPPED</text>
+<rect x="288" y="339" width="142.56" height="2" fill="#ef233c"/>
 <rect x="288" y="350" width="772" height="74" fill="url(#sound-hatch-bad)"/>
-<rect x="288" y="350" width="2.5" height="74" fill="#ff5f56"/>
-<rect x="302" y="359" width="520" height="56" fill="#0a0b0c"/>
-<text x="312" y="376" font-size="12" fill="#f4f3ee" textLength="273.6">if freeze(x +nsw 1) != x + 1 { panic }</text>
-<text x="312" y="392" font-size="10.5" fill="#8d9196" textLength="195.3" font-style="italic">claim: this panic is dead code.</text>
-<text x="312" y="407" font-size="10.5" fill="#ff5f56" textLength="378">x = 0x7f, the 8-bit sum overflows, freeze may pick any value</text>
-<rect x="836" y="359" width="210" height="56" fill="#0a0b0c"/>
-<rect x="846" y="363.61" width="63.54" height="18.46" fill="#ff5f56" rx="1.5"/>
-<text x="853.2" y="377" font-size="13" fill="#090a0b" textLength="49.14" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">REFUTED</text>
-<text x="918.54" y="378" font-size="17" fill="#ff5f56" textLength="10.2" font-weight="700">×</text>
-<text x="846" y="393" font-size="9.8" fill="#8d9196" textLength="170.52">passed the gate until Wave B,</text>
-<text x="846" y="406.23" font-size="9.8" fill="#8d9196" textLength="123.48">blocked since 7ba05ee</text>
+<rect x="288" y="350" width="2.5" height="74" fill="#f59e0b"/>
+<rect x="302" y="359" width="520" height="56" fill="#0a090a"/>
+<text x="312" y="376" font-size="12" fill="#f5f2ec" textLength="273.6">if freeze(x +nsw 1) != x + 1 { panic }</text>
+<text x="312" y="392" font-size="10.5" fill="#928c8e" textLength="195.3" font-style="italic">claim: this panic is dead code.</text>
+<text x="312" y="407" font-size="10.5" fill="#f59e0b" textLength="378">x = 0x7f, the 8-bit sum overflows, freeze may pick any value</text>
+<rect x="836" y="359" width="210" height="56" fill="#0a090a"/>
+<rect x="846" y="363.61" width="63.54" height="18.46" fill="#f59e0b" rx="1.5"/>
+<text x="853.2" y="377" font-size="13" fill="#090809" textLength="49.14" font-weight="700" letter-spacing=".06em" lengthAdjust="spacingAndGlyphs">REFUTED</text>
+<text x="918.54" y="378" font-size="17" fill="#f59e0b" textLength="10.2" font-weight="700">×</text>
+<text x="846" y="393" font-size="9.8" fill="#928c8e" textLength="170.52">passed the gate until Wave B,</text>
+<text x="846" y="406.23" font-size="9.8" fill="#928c8e" textLength="123.48">blocked since 7ba05ee</text>
 </svg>

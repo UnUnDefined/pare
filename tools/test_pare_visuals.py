@@ -269,7 +269,7 @@ class Pictures(unittest.TestCase):
             "feturbulence": good.replace("</svg>", "<feTurbulence/></svg>"),
             "an address": good.replace("</svg>", "<title>https://example.org/a.css</title></svg>"),
             "nothing has the id": good.replace("url(#sound-hatch)", "url(#gone)"),
-            "a stamp without ink": re.sub(r'(<rect x="40"[^>]*fill=")#10e89b', r"\1#121417", good, count=1),
+            "a stamp without ink": re.sub(r'(<rect x="40"[^>]*fill=")#ef233c', r"\1#121417", good, count=1),
         }
         for want, text in broken.items():
             with self.subTest(want):
@@ -405,7 +405,7 @@ class Numbers(unittest.TestCase):
             self.assertIn(r["name"], speed)
         self.assertIn("kinds of holes still open", sound)
         self.assertIn("REFUTED", sound)
-        self.assertRegex(FRESH["pare_soundness_dark.svg"], r'fill="#ff5f56" rx="1.5"/>\n<text[^>]*>3<')
+        self.assertRegex(FRESH["pare_soundness_dark.svg"], r'fill="#f59e0b" rx="1.5"/>\n<text[^>]*>3<')
         for v in SOURCE["layout"]["lanes"]:
             self.assertIn(v["name"], words(FRESH["pare_layout_ci_dark.svg"]))
 
@@ -460,7 +460,7 @@ class Merged(unittest.TestCase):
             self.assertIn(w, speed)
         for w in ("23.4%", "31.1%", "45.6%", "67.8%", "75.5%", "ALIVE2", "/ 512", "45.6% on Val-4"):
             self.assertIn(w, sound)
-        red = 'fill="#ff5f56" rx="1.5"'  # the open holes and the example, then the example alone
+        red = 'fill="#f59e0b" rx="1.5"'  # the open holes and the example, then the example alone
         self.assertEqual((FRESH["pare_soundness_dark.svg"].count(red), got["pare_soundness_dark.svg"].count(red)), (2, 1))
         for w in ("Rust & C", "333K-LINE", "2 MISCOMPILATIONS IN 713 WORKLOADS", "1.37× compile"):
             self.assertIn(w, hero)

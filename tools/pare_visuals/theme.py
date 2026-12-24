@@ -4,18 +4,18 @@ MONO = "ui-monospace, 'IBM Plex Mono', 'JetBrains Mono', SFMono-Regular, Menlo, 
 
 THEMES = {
     "dark": {
-        "name": "dark", "ground": "#0a0b0c", "cut": "#090a0b", "surface": "#121417", "surface2": "#181b1f",
-        "rule": "#24282d", "rule2": "#343a40", "track": "#101215", "hatch": "#272b30",
-        "ink": "#e5e3dc", "head": "#f4f3ee", "dim": "#8d9196", "faint": "#62666c",
-        "accent": "#10e89b", "second": "#38bdf8", "bad": "#ff5f56",
-        "plus": "#10e89b1a", "minus": "#ff5f561a",
+        "name": "dark", "ground": "#0a090a", "cut": "#090809", "surface": "#141213", "surface2": "#1c191a",
+        "rule": "#292426", "rule2": "#3c3538", "track": "#121011", "hatch": "#2c2628",
+        "ink": "#e6e2dc", "head": "#f5f2ec", "dim": "#928c8e", "faint": "#676164",
+        "accent": "#ef233c", "second": "#38bdf8", "bad": "#f59e0b",
+        "plus": "#ef233c22", "minus": "#f59e0b22",
     },
     "light": {
-        "name": "light", "ground": "#f8f7f3", "cut": "#f8f7f3", "surface": "#efede6", "surface2": "#e8e5dc",
-        "rule": "#d6d3c9", "rule2": "#b9b5a9", "track": "#f2f0e9", "hatch": "#d5d2c8",
-        "ink": "#141619", "head": "#141619", "dim": "#5a5f66", "faint": "#848990",
-        "accent": "#059669", "second": "#0284c7", "bad": "#dc2626",
-        "plus": "#0596691a", "minus": "#dc26261a",
+        "name": "light", "ground": "#f9f7f4", "cut": "#f9f7f4", "surface": "#f0ece6", "surface2": "#e7e1d9",
+        "rule": "#d8d1c8", "rule2": "#bdb5aa", "track": "#f3efe9", "hatch": "#d6cfc5",
+        "ink": "#161314", "head": "#161314", "dim": "#5e575a", "faint": "#898184",
+        "accent": "#c81d32", "second": "#0284c7", "bad": "#d97706",
+        "plus": "#c81d321c", "minus": "#d977061c",
     },
 }
 
