@@ -144,6 +144,20 @@ class View:
     def holds(self, goal, extra=()):
         return self.entails(self.hyps + self.calm + list(extra), goal)
 
+    def narrowed(self, t):
+        """t with the index of every constant table written as one zero-extended value. LLVM widens first and combines then,
+        zext(a) ^ zext(b), where the solvers only spell out a table for zext(a ^ b). Each new index is proved to be the old one."""
+        b, found = self.b, {}
+        for table in verify._closure([t]):
+            for x in b._parts(table.args[0])[1] if table.op == "lut" else ():
+                if x.op == "xor" and x.id not in found and all(y.op == "zext" for y in x.args):
+                    n = max(y.args[0].w for y in x.args)
+                    if n <= 12 and not x.val >> n:
+                        y = b.zext(b.xor(*(b.zext(y.args[0], n) for y in x.args), b.const(n, x.val)), x.w)
+                        if self.entails([], b.eq(x, y)):
+                            found[x.id] = y
+        return b.rebuild(t, found, {}) if found else t
+
     def assumed(self):
         """What every match of this loop takes for granted, in words and as nodes."""
         words, panics = [], []
@@ -166,6 +180,7 @@ class View:
     def leaves_with(self, allowed, extra=()):
         """Every value read after the loop is a counter, an invariant, or one of `allowed`."""
         for i, t in self.live_outs():
+            t = self.narrowed(t)
             if self.uses(t) and not any(t.w == a.w and (t is a or self.holds(self.b.eq(t, a), [*extra, self.step.exits[i]])) for a in allowed):
                 return False
         return True
@@ -245,7 +260,7 @@ def find_crc(v):
     if v.stores or not v.loads or not v.affine or len(v.state) != 1 or v.split_exits()[1]:
         return None
     b, s = v.b, v.state[0]
-    state, after = v.phis[s], v.step.next[s]
+    state, after = v.phis[s], v.narrowed(v.step.next[s])
     block = consecutive(b, v.loads)
     if state.w not in (8, 16, 32, 64) or block is None or sum(a.bytes for a in block) != block[0].stride:
         return None

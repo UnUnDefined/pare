@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of tools/pare_contract/float_laws.py, and what it can say about real code.
 
-    python3 -B tools/test_pare_float_laws.py [--workers 3] [name ...]
+    python3 -B tools/test_pare_float_laws.py [--workers 1] [name ...]
     python3 -B tools/test_pare_float_laws.py measure  DIR ...    what is known about the float regions in these contracts
                                                                  (here and below, every=5 before DIR takes one of five)
     python3 -B tools/test_pare_float_laws.py scramble DIR ...    the same answers without the names?
@@ -14,6 +14,7 @@ test wants refused comes with an input on which `Exact` sees the difference, so 
 """
 import collections
 import contextlib
+import functools
 import json
 import os
 import random
@@ -26,12 +27,14 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+import z3  # noqa: E402
+
 import test_pare_contract as t  # noqa: E402
 import test_pare_contract_cpp_ext as ext  # noqa: E402
-from pare_contract import census, float_laws as F, hacks, region, schema  # noqa: E402
+from pare_contract import census, float_independent as I, float_laws as F, hacks, region, schema  # noqa: E402
 
 ext.WORK = ROOT / "target/pare-float-tests"
-WORKERS = 3
+WORKERS = 1
 SECONDS = 30  # for one region
 HACK = F.PLUGINS[0]
 
@@ -453,6 +456,11 @@ out:
 """ for name, flags in (("none", ""), ("reassoc", "reassoc"), ("nsz", "nsz"), ("both", "reassoc nsz"), ("fast", "fast")))
 
 
+@functools.lru_cache(None)
+def kernels():
+    return region.load(ext.rust("kernels", KERNELS, 3, FLOAT=1, UNDEF=1, CALLS=1))
+
+
 def outermost(regions):
     """Name of the function -> the region with the most in it: its only loop, or the function itself if it has none."""
     out = {}
@@ -745,10 +753,448 @@ class Formulas(unittest.TestCase):
         show_log(log)
 
 
+# -- lemmas ------------------------------------------------------------------------------------------------------------
+
+LEMMA_MS = 90000
+COMMUTES = ("x + y is y + x", "x * y is y * x", "fma(x, y, z) is fma(y, x, z)")
+
+
+class RealOnBitwuzla(F.OnBitwuzla):
+    """The encoder of the lemma step with the real operations in place of its unknown functions. Then everything it takes for
+    granted is a statement that can be asked: the operation it wrote instead of another one, and the facts it states. Without
+    `rounding` the functions stay unknown, and what is proved then is true of every function."""
+    rounding = True
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.stated, self.stating = [], False
+
+    def function(self, name, a, result):
+        op, _, w = (name + "..").split(".")[:3]
+        if not self.rounding:
+            return super().function(name, a, result)
+        if op in self.ROUNDED:
+            return self.mk(self.ROUNDED[op], self.rm(), *a)
+        if op in self.NEAREST:
+            return self.mk(F.K.FP_RTI, self.rm(self.NEAREST[op]), a[0])
+        if op in ("sitofp", "uitofp", "fpext", "fptrunc"):
+            return self.mk({"sitofp": F.K.FP_TO_FP_FROM_SBV, "uitofp": F.K.FP_TO_FP_FROM_UBV}.get(op, F.K.FP_TO_FP_FROM_FP), self.rm(), a[0], i=F.FORMAT[int(w)])
+        return super().function(name, a, result)
+
+    def normal(self, op, w, a):
+        """That the factors of fma may change places is asked alone, in `test_as_written`, and taken back here."""
+        before, self.used = self.used, set()
+        op, x, flip = super().normal(op, w, a)
+        if op == "fma" and self.used & set(COMMUTES):
+            x[0], x[1] = x[1], x[0]
+        self.used |= before
+        return op, x, flip
+
+    def classify(self, *a):
+        self.stating = True
+        super().classify(*a)
+        self.stating = False
+
+    def know(self, t, *facts):
+        if self.stating:
+            self.stated += facts
+        else:
+            super().know(t, *facts)
+
+
+class RealOnZ3(F.OnZ3):
+    """The same for the other encoder. A result is a floating-point term of Z3, or with `plain` a pattern of bits that reads as
+    one, which is what the encoder has where the operation is an unknown function."""
+    plain, rounding = False, True
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.stated = []
+
+    def unknown(self, name, x, result):
+        op, _, w = (name + "..").split(".")[:3]
+        if not self.rounding:
+            return super().unknown(name, x, result)
+        near = z3.RNE()
+        plain = {"fadd": z3.fpAdd, "fsub": z3.fpSub, "fmul": z3.fpMul, "fdiv": z3.fpDiv, "sqrt": z3.fpSqrt, "fma": z3.fpFMA}
+        whole = {"ffloor": z3.RTN(), "fceil": z3.RTP(), "ftrunc": z3.RTZ(), "fround": z3.RNA(), "froundeven": near}
+        if op in plain:
+            r = plain[op](near, *map(self.as_float, x))
+        elif op in whole:
+            r = z3.fpRoundToIntegral(whole[op], self.as_float(x[0]))
+        elif op in ("fpext", "fptrunc"):
+            r = z3.fpFPToFP(near, self.as_float(x[0]), z3.FPSort(*F.FORMAT[int(w)]))
+        elif op in ("sitofp", "uitofp"):
+            r = (z3.fpSignedToFP if op == "sitofp" else z3.fpUnsignedToFP)(near, x[0], z3.FPSort(*F.FORMAT[int(w)]))
+        else:
+            return super().unknown(name, x, result)
+        nan = z3.BitVecVal(self.layout(int(w))[2], int(w))
+        if self.plain:
+            p = self.symbol(int(w))
+            self.given.append(z3.If(z3.fpIsNaN(r), p == nan, z3.fpBVToFP(p, r.sort()) == r))
+            return p
+        return self.standing_for(r, z3.If(z3.fpIsNaN(r), nan, z3.fpToIEEEBV(r)))
+
+    def number(self, x):
+        return x if self.term(x) is not None else super().number(x)
+
+    def state_class(self, *a):
+        n = len(self.given)
+        super().state_class(*a)
+        self.stated += self.given[n:]
+        del self.given[n:]
+
+    def one_spelling(self, op, w, values):
+        """Above 16 bits Z3 cannot show that a sum may be turned around, and for fma at no width, so there that step is taken back
+        before it is asked."""
+        before, self.used = self.used, set()
+        op, x, flip = super().one_spelling(op, w, values)
+        if (w > 16 or op == "fma") and self.used & set(COMMUTES):
+            x[0], x[1] = x[1], x[0]
+        self.used |= before
+        return op, x, flip
+
+
+REAL = (RealOnBitwuzla, RealOnZ3)
+
+
+def lemma_one(job):
+    solver, w, name = job
+    left, right, assume, _ = F.lemmas(w)[name]
+    e, start = F.SOLVERS[solver](None, True), time.time()
+    alone = (name, w) in F.ALONE and solver == 1
+    said = e.ask([*(e.is_bit(e.formula(a), 1) for a in assume), e.differ(e.formula(left), 0, e.formula(right))], 1500 if alone else LEMMA_MS)[0]
+    return solver, w, name, said, time.time() - start
+
+
+def spellings(w):
+    """Operations with operands that the encoders rewrite in some way, or must not rewrite."""
+    e, p = F.FORMAT[w]
+    x, y, z, one = ("in", w, "x"), ("in", w, "y"), ("in", w, "z"), (1 << e - 1) - 1 << p - 1
+    neg = lambda v: ("fneg", w, v)  # noqa: E731
+    top, step = 1 << w - 1, 1 << p - 1
+    # 2.0, -2.0, 0.5, 4.0, 3.0, both zeros, an infinity, a NaN, a subnormal, and powers of two at both ends of what `halves` takes and beyond
+    some = [one + step, one + step | top, one - step, one + 2 * step, one + step + step // 2, 0, top, (1 << e) - 1 << p - 1, ((1 << e) - 1 << p - 1) + 1, 1, step, (1 << e) - 3 << p - 1, (1 << e) - 2 << p - 1, step // 2]
+    pairs = [(x, y), (neg(x), y), (x, neg(y)), (neg(x), neg(y)), (neg(neg(x)), y), (x, x), (x, neg(x)), *((x, ("const", w, k)) for k in some), *((("const", w, k), x) for k in some[:4])]
+    return [(op, w, a, b) for op in ("fadd", "fsub", "fmul", "fdiv") for a, b in pairs] + [("fma", w, a, b, c) for a, b in pairs[:6] for c in (z, neg(z))] + [("fneg", w, neg(x)), ("fabs", w, neg(x))]
+
+
+def applied_one(job):
+    """One operation in the way the lemma step writes it, against the operation itself. If only the operands were written in another
+    way, it is enough that they are equal, and then it holds for any function. If not, there is real rounding on both sides."""
+    solver, w, i = job
+    f, start = spellings(w)[i], time.time()
+    for real in (False, True):
+        e = REAL[solver](None, (), 2)
+        e.rounding = real
+        mine = e.formula(f)
+        e.lemmas = 0
+        truth = e.formula(json_copy(f))
+        said = e.ask([e.differ(truth, 0, mine)], LEMMA_MS if real else 5000)[0]
+        if said == "unsat":
+            break
+    return solver, w, i, real, said, time.time() - start
+
+
+def json_copy(f):
+    """The same formula and none of its parts, as formulas are remembered by their identity."""
+    return tuple(json_copy(x) if isinstance(x, tuple) else x for x in f)
+
+
+def classes():
+    """(operator, width of the operands, width of the result) of everything whose result the encoders state facts about."""
+    out = [(op, w, w) for w in F.FORMAT for op in ("fadd", "fsub", "fmul", "fdiv", "sqrt", "ffloor", "fceil", "ftrunc", "fround", "froundeven")]
+    out += [(op, n, w) for w in F.FORMAT for n in (1, 8, 16, 32, 64, 128) for op in ("sitofp", "uitofp")]
+    return out + [("fpext", 16, 32), ("fpext", 16, 64), ("fpext", 32, 64), ("fptrunc", 32, 16), ("fptrunc", 64, 16), ("fptrunc", 64, 32)]
+
+
+def class_one(job):
+    """The facts that an encoder states about one operation, asked with the real operation. How: 0 as in the lemma step, 1 as in
+    the last step, where Z3 has the result as a term."""
+    solver, i, how = job
+    op, got, w = classes()[i]
+    e = REAL[solver](None, how == 1, 1)
+    e.plain, start = how == 0, time.time()
+    e.formula((op, w, *(("in", got, n) for n in "xy"[:2 if op in ("fadd", "fsub", "fmul", "fdiv") else 1])))
+    said = [e.ask([e.no(f) if solver == 0 else z3.Not(f)], LEMMA_MS)[0] for f in e.stated]
+    return solver, (op, got, w), how, said, time.time() - start
+
+
+FORBIDDEN = ("another order of a sum", "fused is not separate", "separate is not fused", "a common factor", "x + 0.0 is x", "x * 0.0 is 0.0", "x == x")
+
+
+def forbidden_one(job):
+    """A false law in each form of the question, by each solver. Nobody may say unsat, whatever the time limit."""
+    w, i = job
+    name, left, right, assume, _ = laws_of_numbers(w)[i]
+    out = {}
+    for step, exact, lemmas in (("quick", (), 0), ("lemma", (), 1), ("lemma", (), 2), ("exact", True, 0)):
+        for solver in F.SOLVERS:
+            e = solver(None, exact, lemmas)
+            out[f"{step} {lemmas}", solver.name] = e.ask([*(e.is_bit(e.formula(a), 1) for a in assume), e.differ(e.formula(left), 0, e.formula(right))], 1500 if exact else 4000)[0]
+    return w, name, out
+
+
+class Lemmas(unittest.TestCase):
+    """The step between unknown functions and real rounding. What it may use is proved here, for 16, 32 and 64 bits, by both
+    solvers: as it is written down, and once more as each of the two encoders really applies it."""
+
+    def test_as_written(self):
+        jobs = [(s, w, name) for w in F.FORMAT for name in F.lemmas(w) for s in (0, 1)]
+        slowest, open_ = (0, ""), []
+        for solver, w, name, said, seconds in census.in_processes(lemma_one, jobs, WORKERS):
+            who = F.SOLVERS[solver].name
+            with self.subTest(lemma=name, bits=w, solver=who):
+                if (name, w) in F.ALONE and solver == 1:
+                    self.assertNotEqual(said, "sat")
+                    open_.append(f"{name} ({w} bits)") if said != "unsat" else None
+                else:
+                    self.assertEqual(said, "unsat")
+            slowest = max(slowest, (seconds, f"{name}, {w} bits, {who}"))
+        print(f"\n{len(F.lemmas(32))} lemmas in {len(F.FORMAT)} formats, slowest {slowest[0]:.1f} s ({slowest[1]}). No answer from Z3: {', '.join(sorted(open_))}")
+
+    def test_alone_is_said(self):
+        """What Z3 cannot confirm is on the list, for sums and products it is confirmed for 16 bits, and a proof that uses it says so."""
+        for name, w in F.ALONE:
+            self.assertIn(name, COMMUTES)
+            self.assertTrue(w > 16 or name.startswith("fma"))
+        x, y = ("in", 64, "x"), ("in", 64, "y")
+        p = F.verify_float_claim(None, F.FloatEqual(("fadd", 64, x, y), ("fadd", 64, y, x)))
+        self.assertTrue(p.ok, p.reason)
+        self.assertTrue(any("Bitwuzla alone" in r and "x + y is y + x" in r and "for 16 bits" in r for r in p.requires), p.requires)
+        fused = F.verify_float_claim(None, F.FloatEqual(("fma", 64, x, y, x), ("fma", 64, y, x, x)))
+        self.assertTrue(any("Bitwuzla alone" in r and "no answer for any width" in r for r in fused.requires), fused.requires)
+        self.assertEqual(p.summary["fp"], "structural")
+
+    def test_as_applied(self):
+        """Every operation that an encoder writes in another way is the operation that was asked for."""
+        jobs = [(s, w, i) for w in F.FORMAT for i in range(len(spellings(w))) for s in (0, 1)]
+        slowest, rounded = (0, ""), 0
+        for solver, w, i, real, said, seconds in census.in_processes(applied_one, jobs, WORKERS):
+            f = spellings(w)[i]
+            with self.subTest(operation=F.text(f), bits=w, solver=F.SOLVERS[solver].name):
+                self.assertEqual(said, "unsat")
+            rounded += real
+            slowest = max(slowest, (seconds, f"{F.text(f)}, {w} bits, {F.SOLVERS[solver].name}"))
+        self.assertGreater(rounded, len(jobs) // 4)
+        print(f"\n{len(jobs)} rewritten operations are the ones asked for, {rounded} of them shown with real rounding, slowest {slowest[0]:.1f} s ({slowest[1]})")
+
+    def test_stated_facts(self):
+        """When a result is a NaN or an infinity and which sign it has: each fact that an encoder states is true."""
+        jobs = [(s, i, how) for i in range(len(classes())) for s, how in ((0, 0), (1, 0), (1, 1))]
+        facts, slowest = 0, (0, "")
+        for solver, what, how, said, seconds in census.in_processes(class_one, jobs, WORKERS):
+            with self.subTest(operation=what, solver=F.SOLVERS[solver].name, step=("lemma", "exact")[how]):
+                self.assertGreater(len(said), 1)
+                self.assertEqual(set(said), {"unsat"}, said)
+            facts += len(said)
+            slowest = max(slowest, (seconds, f"{what}, {F.SOLVERS[solver].name}"))
+        print(f"\n{facts} facts about results asked with real rounding, slowest {slowest[0]:.1f} s ({slowest[1]})")
+
+    def test_forbidden_in_every_step(self):
+        """What holds for real numbers only is refused by both solvers with unknown functions, with lemmas and with real rounding."""
+        jobs = [(w, i) for w in F.FORMAT for i, x in enumerate(laws_of_numbers(w)) if x[4] is False]
+        named = set()
+        for w, name, said in census.in_processes(forbidden_one, jobs, WORKERS):
+            named.add(name)
+            for (step, solver), answer in said.items():
+                with self.subTest(law=name, bits=w, step=step, solver=solver):
+                    self.assertNotEqual(answer, "unsat")
+                    if step != "exact 0" or name in FORBIDDEN and solver == "bitwuzla":
+                        self.assertEqual(answer, "sat")
+        self.assertLessEqual(set(FORBIDDEN), named)
+
+    def test_operand_order(self):
+        """Sums and products with their operands turned around, however many: no question with real rounding is needed."""
+        for w in (32, 64):
+            here, there = ("in", w, "s"), ("in", w, "s")
+            for i in range(60):
+                a, b = ("in", w, f"a{i}"), ("in", w, f"b{i}")
+                here = ("fadd", w, here, ("fmul", w, a, b)) if i % 3 else ("fma", w, a, b, here)
+                there = ("fadd", w, ("fmul", w, b, a), there) if i % 3 else ("fma", w, b, a, there)
+            F.LOG.clear()
+            start = time.time()
+            p = F.verify_float_claim(None, F.FloatEqual(here, there))
+            self.assertTrue(p.ok, p.reason)
+            self.assertNotIn("exact", {q[1] for q in F.LOG})
+            self.assertLess(time.time() - start, 10)
+            self.assertEqual(p.summary["fp"], "structural")
+            wrong = ("fadd", w, ("fmul", w, ("in", w, "a1"), ("in", w, "b2")), there)
+            self.assertFalse(F.verify_float_claim(None, F.FloatEqual(("fadd", w, here, ("fmul", w, ("in", w, "a1"), ("in", w, "b1"))), wrong)).ok)
+
+    def test_nan_bits_that_are_looked_at(self):
+        """Two sums that are equal may be two NaNs with other bits. As soon as the program looks at the bits nothing is proved."""
+        for w in (32, 64):
+            x, y = ("in", w, "x"), ("in", w, "y")
+            f = lambda op, *a, w=w: (op, w, *a)  # noqa: E731
+            same = lambda a, b: F.verify_float_claim(None, F.FloatEqual(("eq", 1, a, b), ("const", 1, 1)))  # noqa: E731
+            for name, a, b in (("turned around", f("fadd", x, y), f("fadd", y, x)), ("difference", f("fsub", x, y), f("fadd", x, f("fneg", y))), ("doubled", f("fmul", x, number(w, 2.0)), f("fadd", x, x)),
+                               ("halved", f("fdiv", x, number(w, 2.0)), f("fmul", x, number(w, 0.5))), ("sign outside", f("fmul", f("fneg", x), y), f("fneg", f("fmul", x, y)))):
+                with self.subTest(law=name, bits=w):
+                    p = F.verify_float_claim(None, F.FloatEqual(a, b))
+                    self.assertTrue(p.ok, p.reason)
+                    self.assertIn("any NaN", p.summary["nan"])
+                    p = same(a, b)
+                    self.assertFalse(p.ok, "the bits of a NaN were taken to be known")
+                    self.assertIn("something else", p.reason)
+                    kept = F.verify_float_claim(None, F.FloatEqual(("bits", w // 2, 0, a), ("bits", w // 2, 0, x)))
+                    self.assertFalse(kept.ok)
+            for name, a, b in (("twice negated", f("fneg", f("fneg", x)), x), ("size of a negative", f("fabs", f("fneg", x)), f("fabs", x))):
+                with self.subTest(law=name, bits=w):  # these copy a NaN with all its bits
+                    p = same(a, b)
+                    self.assertTrue(p.ok, p.reason)
+                    self.assertEqual(p.summary["nan"], "bit for bit")
+
+    def test_trust_is_said(self):
+        x, y = ("in", 64, "x"), ("in", 64, "y")
+        for left, right, assume, fp in ((("fneg", 64, ("fneg", 64, x)), x, (), "structural"), (("fsub", 64, x, y), ("fadd", 64, ("fneg", 64, y), x), (), "structural"),
+                                        (("fdiv", 64, x, number(64, 8.0)), ("fmul", 64, x, number(64, .125)), (), "structural"),
+                                        (("fmul", 64, x, number(64, 1.0)), x, (("fcmp", 1, "ord", x, x),), "two encoders")):
+            p = F.verify_float_claim(None, F.FloatEqual(left, right, assume))
+            self.assertTrue(p.ok, p.reason)
+            self.assertEqual(p.summary["fp"], fp, F.text(left))
+
+
+# -- the second opinion ------------------------------------------------------------------------------------------------
+
+def ask_both(s, facts, real=True, ms=20000):
+    text = s.text(facts, real)
+    return {"bitwuzla": I.S.ask_bitwuzla(text, ms)[0], "z3": I.ask_z3(text, ms)}
+
+
+def opinion_one(i):
+    """One operator of float_independent.py on numbers: does it give what the judge computes, and nothing that is off by a bit?"""
+    make, widths, w, name = operators()[i]
+    rng, judge = random.Random(1000 + i), Exact(None, random.Random(0))
+    f, right, wrong, floats = I.Formula(I.Script()), [], [], name.split(".")[0].split()[0] in (*schema.IEEE, "xmin", "xmax") and not name.startswith(("sitofp", "uitofp"))
+    while len(right) < 10:
+        v = [ext.some_number(rng, n) if floats else rng.choice((rng.getrandbits(n), rng.randrange(min(1 << n, 40)), 0, (1 << n) - 1, 1 << n - 1)) for n in widths]
+        if name.startswith(("minnum", "maxnum", "fmuladd")) and any(ext.is_nan(x, w) for x in v) or name.startswith(("minnum", "maxnum")) and (v[0] | v[1]) << 1 & (1 << w) - 1 == 0:
+            v = [number(w, x)[2] for x in (1.5, -2.0, 3.25)[:len(v)]]  # what LLVM leaves open is no matter of samples
+        g = make([("const", n, x) for n, x in zip(widths, v)])
+        want = judge.formula(g)
+        if want is None:
+            v = [3] * len(v) if not floats else [number(n, 2.0)[2] for n in widths]
+            g = make([("const", n, x) for n, x in zip(widths, v)])
+            want = judge.formula(g)
+        if name.startswith("fmuladd"):
+            judge.fuse = True
+            other = judge.formula(g)
+            judge.fuse = False
+            if other != want:
+                continue
+        right.append(f.gives(g, I.S.num(w, want)))
+        if not (floats and w in ext.FORMAT and ext.is_nan(want, w)):
+            wrong.append(f.gives(g, I.S.num(w, want ^ 1 << rng.randrange(w))))
+    good = ask_both(f.s, [f"(not {I.S.both(*right)})"])
+    bad = ask_both(f.s, [I.S.either(*wrong)]) if wrong else {"none": "unsat"}
+    return name, good, bad
+
+
+def opinion_law(job):
+    w, i = job
+    name, left, right, assume, true = laws_of_numbers(w)[i]
+    return w, name, true, I.Floats().check("FloatEqual", {"left": left, "right": right, "assume": assume})
+
+
+def opinion_code(job):
+    """What the second translator says about the law and the dead guards of one region, and about damaged versions of the law."""
+    contract, near, seed = job
+    r, rng, rows = with_children({"contract": contract, "near": near}), random.Random(seed), []
+    s = r.settled()
+    candidate = HACK.propose(s) if s.check().ok else None
+    if candidate is None:
+        return r.name, rows
+
+    def say(claim, *limits):
+        """A damaged claim gets less time: nobody has to refute it, but nobody may agree."""
+        return I.Floats(s.contract, near, *limits).check(type(claim).__name__, {k: v for k, v in hacks.in_words(claim).items() if k != "claim"})
+    if F.verify_extra_claim(s, candidate).proved:
+        rows.append(("right", *say(candidate.claim)))
+        nest = HACK.nest(s, candidate)
+        if nest is not None and F.verify_extra_claim(s, nest).proved:
+            rows.append(("right", *say(nest.claim)))
+        for what, bad, *where in broken(s.contract, candidate.claim, rng, 2):
+            seen = judged(s.contract, *where[:4], rng, 60)
+            if type(seen) is dict:
+                rows.append((what, *say(bad, 500, 1000)))
+        some = [f for f in ("states", "outputs") if getattr(candidate.claim, f)]
+        if some:
+            f = rng.choice(some)
+            rows.append(("left out", *say(F.FloatLaw(**{**vars(candidate.claim), f: getattr(candidate.claim, f)[1:]}), 500, 1000)))
+    for c in HACK.dead(s):
+        if F.verify_extra_claim(s, c).proved:
+            rows.append(("right", *say(c.claim)))
+            rows.append(("other value", *say(F.FloatDeadGuard(c.claim.what, c.claim.index, 1 - c.claim.value, c.claim.invariants), 500, 1000)))
+    return r.name, rows
+
+
+class SecondOpinion(unittest.TestCase):
+    """float_independent.py: other code, other text, the same answers."""
+
+    def test_shares_nothing(self):
+        import ast
+        used = set()
+        for node in ast.walk(ast.parse((ROOT / "tools/pare_contract/float_independent.py").read_text())):
+            used |= {a.name for a in node.names} if isinstance(node, ast.Import) else {node.module or a.name for a in node.names} if isinstance(node, ast.ImportFrom) else set()
+        self.assertEqual({u for u in used if u.split(".")[0] not in sys.stdlib_module_names}, {"bitwuzla", "z3", "independent_smt"})
+
+    def test_every_operator(self):
+        n = collections.Counter()
+        for name, good, bad in census.in_processes(opinion_one, list(range(len(operators()))), WORKERS):
+            with self.subTest(operator=name):
+                self.assertEqual(set(good.values()), {"unsat"}, good)
+                self.assertEqual(set(bad.values()), {"unsat"}, bad)
+                n[name.split(".")[0]] += 1
+        print(f"\n{sum(n.values())} operators of the second translator give what the judge computes, in both solvers")
+
+    def test_laws_of_numbers(self):
+        n = collections.Counter()
+        for w, name, true, (answer, why) in census.in_processes(opinion_law, [(w, i) for w in (32, 64) for i in range(len(laws_of_numbers(w)))], WORKERS):
+            with self.subTest(law=name, bits=w):
+                if true:
+                    self.assertEqual(answer, "agreed", why)
+                elif true is None:  # what LLVM leaves open can be picked to fit, or not
+                    self.assertIn(answer, ("agreed", "refuted", "undecided"))
+                else:
+                    self.assertIn(answer, ("refuted", "undecided"), why)
+                n[true, answer] += 1
+        self.assertGreater(n[False, "refuted"], 30)
+        print("\n", dict(n))
+
+    def test_an_integer_is_no_nan(self):
+        """A choice between integers of 32 bits, as wide as a float and negative, which would be a NaN if anybody read it as one."""
+        x, k, c, d = ("in", 64, "x"), ("in", 32, "k"), ("in", 1, "c"), ("in", 1, "d")
+        less = lambda n: ("add", 32, k, ("const", 32, 2**32 - n))  # noqa: E731
+        scaled = lambda n: ("fmul", 64, x, ("zext", 64, n))  # noqa: E731
+        one = scaled(("ite", 32, c, ("ite", 32, d, less(1), less(2)), less(3)))
+        same = scaled(("sub", 32, k, ("ite", 32, c, ("ite", 32, d, ("const", 32, 1), ("const", 32, 2)), ("const", 32, 3))))
+        other = scaled(("sub", 32, k, ("ite", 32, c, ("ite", 32, d, ("const", 32, 1), ("const", 32, 2)), ("const", 32, 4))))
+        for right, want in ((same, "agreed"), (other, "refuted")):
+            answer = I.Floats().check("FloatEqual", {"left": one, "right": right, "assume": ()})
+            self.assertEqual(answer[0], want, answer)
+
+    def test_laws_of_code(self):
+        """Every claim proved about compiled kernels is agreed on, and no damaged one of which the judge knows that it is wrong."""
+        regions = [r for r in kernels() if r.usable and r.has_float and r.kind in ("loop", "acyclic_function", "straight_block")]
+        n = collections.Counter()
+        for name, rows in census.in_processes(opinion_code, damaging(regions), WORKERS):
+            for what, answer, why in rows:
+                with self.subTest(region=name, claim=what):
+                    if what == "right":
+                        self.assertEqual(answer, "agreed", why)
+                    else:
+                        self.assertNotEqual(answer, "agreed")
+                    n["right" if what == "right" else "damaged", answer] += 1
+        self.assertGreater(n["right", "agreed"], 15)
+        self.assertGreater(n["damaged", "refuted"], 40)
+        print("\n", dict(n))
+
+
 class Code(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.regions = region.load(ext.rust("kernels", KERNELS, 3, FLOAT=1, UNDEF=1, CALLS=1))
+        cls.regions = kernels()
         cls.of = outermost(cls.regions)
         cls.ir = outermost(region.load(ext.opt("ir", IR, FLOAT=1, UNDEF=1)))
         cls.ir_all = region.load(ext.WORK / "ir")
