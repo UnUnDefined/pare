@@ -5,12 +5,22 @@
     which workloads have to be measured again      `code_digests`: one digest per workload, over all that the linker takes for it
 
 The digest of a workload. All 25 to 31 workloads of a split are one program, so the hash of the program says nothing about one of them. But keep_link.sh keeps
-everything the program was linked from. From the function `work_<name>` this follows the relocations through the object file of the program: sections with code,
-constants, tables, unwinding. For each it takes the bytes, the flags, the alignment and every relocation. Of all libraries that the workload can
-reach, by what Cargo says it depends on or by a symbol that something refers to, it takes every object file in full. Not in the digest:
+everything the program was linked from. From the function `work_<name>` this follows the relocations through all of these object files, those of the program and
+those in the libraries: sections with code, constants, tables, unwinding. For each it takes the bytes, the flags, the alignment and every relocation. A name
+that another file has leads there, as it does for the linker (`Link`). So a change in one function of a library only counts for the workloads that can get there.
+
+What counts for everybody, since no relocation says who needs it:
+  * a file that is not plain code and data (`Elf.unsure`): with functions that run before `main`, sections that are found by their name, symbols of a rare kind or
+    no table of symbols. All of it counts, and all that it refers to. So does a library that no package is known for
+  * what the standard library or the C library asks for by its name. The programs here have a `getrandom` of their own, and `HashMap` calls it
+If the linker might take one of several things that are not the same, or it depends on the other files whether it takes anything (`Doubt`), every byte of every file
+counts for that workload. That is never wrong, it only measures too often.
+
+Not in the digest:
   * `lib.rmeta` in a library. rustc reads it, the linker does not: it has no section that is loaded. It is different in every build with a plugin, since
     the path of the plugin is in it, so with it no workload would ever be the same as in the plain program
-  * what `main` does before the clock starts, such as reading the input. The clock and Callgrind only look at `work_<name>`
+  * what `main` does before the clock starts, such as reading the input. The clock and Callgrind only look at `work_<name>`. That is right as long as `main` hands
+    over data and no code: whoever writes a workload that gets a `dyn` or a function pointer has to follow `main` as well (test_evis_infra6.py looks for that)
   * the standard library, which does not get compiled here. The version of rustc and the C library's own hash stand for it
 A file that this module cannot read to its end gives no digest, and a workload without one is measured.
 
@@ -29,20 +39,32 @@ import re
 import struct
 from pathlib import Path
 
-VERSION = 1  # part of every digest and of every seed. One more if the meaning changes
+VERSION = 2  # part of every digest and of every seed. One more if the meaning changes. 1: libraries and the other files of the program counted in full
 
-ALLOC, MERGE, STRINGS, GROUPED = 0x2, 0x10, 0x20, 0x200  # flags of a section
-SYMTAB, RELA, NOBITS, REL, WIDE, CREL = 2, 4, 8, 9, 18, 0x40000014  # types of sections. WIDE: more sections than 16 bits can count
-UNDEFINED, ABSOLUTE = 0, 0xFFF1  # instead of the number of a section
-WEAK, OF_SECTION = 2, 3  # binding and type of a symbol
+WRITE, ALLOC, CODE, MERGE, STRINGS, INFO, GROUPED, THREAD = 0x1, 0x2, 0x4, 0x10, 0x20, 0x40, 0x200, 0x400  # flags of a section
+PROGBITS, SYMTAB, RELA, NOBITS, REL, GROUP, WIDE, CREL, UNWIND = 1, 2, 4, 8, 9, 17, 18, 0x40000014, 0x70000001  # types of sections. WIDE: more sections than 16 bits can count
+UNDEFINED, SPECIAL, ABSOLUTE = 0, 0xFF00, 0xFFF1  # instead of the number of a section
+LOCAL, WEAK = 0, 2  # who can use a symbol
+OF_SECTION, COMMON, PER_THREAD = 3, 5, 6  # types of symbols
+
+# Sections that are only used if a relocation leads there. Others may run by themselves (.init_array), or be found by their name (__start_x).
+USUAL = re.compile(r"\.(text|rodata|data|bss|tdata|tbss|eh_frame|gcc_except_table|debug_gdb_scripts)(\.|$)")
+BY_NAME = re.compile(r"__(start|stop)_|dl(v?sym|m?open)$")  # stands for whatever has the right name, in any file
+MAIN = "main"  # calls every workload, and is over with its own work before the clock starts. So nobody follows it there, and rustc's list of names to keep has it too
+PERSONALITY = "DW.ref."  # a pointer to the function behind the dot. Every file with unwinding has one, also those of the standard library, and all are the same
 
 
-# Constants without a name of their own. rustc numbers them, so if one is gone, all later ones in the crate have another name and the same content
-ANONYMOUS = re.compile(r"(\.\.Lanon\.[0-9a-f]+\.)\d+$")
+# Constants without a name of their own. They get a hash of the names of all exported functions in the module, and a number. So with one function more all of them have another
+# name, and with one constant less all later ones, and the same content. No linker looks at that part of the name.
+ANONYMOUS = re.compile(r"(\.\.Lanon\.)[0-9a-f]+\.\d+$")
 
 
 class Unclear(Exception):
     """A file is not what this module knows how to read. Whoever asked has to do all the work."""
+
+
+class Doubt(Exception):
+    """What the linker takes does not only depend on what can be reached. Then everything counts."""
 
 
 def digest(*parts):
@@ -55,7 +77,7 @@ class Elf:
     """A relocatable x86-64 object file."""
 
     def __init__(self, data, name="?"):
-        self.data, self.name = data, name
+        self.data, self.name, self._pieces = data, name, {}
         try:
             if data[:7] != b"\x7fELF\x02\x01\x01" or struct.unpack_from("<HH", data, 16) != (1, 62):
                 raise Unclear(f"{name}: not an object file for x86-64")
@@ -102,13 +124,52 @@ class Elf:
         return any(s[2] & ALLOC and s[5] for s in self.sections)
 
     @functools.cached_property
+    def names_of(self):
+        """The name of every symbol"""
+        return [self.symbol_name(n) for n in range(len(self.symbols))]
+
+    @functools.cached_property
     def globals(self):
-        """(names that others can use, names that somebody else has to have)"""
-        has, needs = set(), set()
+        """({name that others can use: number of its symbol}, {name that somebody else should have: must he?})"""
+        has, needs = {}, {}
         for n, (_, info, _, section, _, _) in enumerate(self.symbols):
-            if info >> 4:  # not a local one
-                (needs if section == UNDEFINED else has).add(self.symbol_name(n))
+            if info >> 4 == LOCAL:
+                continue
+            if section == UNDEFINED:
+                needs[self.names_of[n]] = needs.get(self.names_of[n], False) or info >> 4 != WEAK
+            else:
+                has[self.names_of[n]] = n
         return has, needs
+
+    @functools.cached_property
+    def groups(self):
+        """{section: name of its group}. Of all groups with one name in a program the linker keeps one and throws the others away."""
+        out = {}
+        for i, s in enumerate(self.sections):
+            if s[1] == GROUP:
+                if s[5] % 4 or not s[5] or s[6] != self.symtab or s[7] >= len(self.symbols):
+                    raise Unclear(f"{self.name}: a strange group")
+                alone, *mine = struct.unpack(f"<{s[5] // 4}I", self.body(i))
+                if alone & 1:
+                    out.update(dict.fromkeys(mine, self.names_of[s[7]] or f"section {self.section_name(self.symbols[s[7]][3])}"))
+        return out
+
+    @functools.cached_property
+    def unsure(self):
+        """Why the relocations may not say everything about this file. None if they do."""
+        if self.symtab is None:
+            return "no table of symbols"
+        for i, (_, kind, flags, _, _, size, *_) in enumerate(self.sections):
+            if flags & ALLOC and size and (kind not in (PROGBITS, NOBITS, UNWIND) or flags & ~(WRITE | ALLOC | CODE | MERGE | STRINGS | INFO | GROUPED | THREAD) or not USUAL.match(self.section_name(i))):
+                return f"section {self.section_name(i)}"
+        for n, (_, info, _, section, _, _) in enumerate(self.symbols):
+            if info >> 4 > WEAK or info & 15 == COMMON or info & 15 > PER_THREAD or section >= SPECIAL and (section, info >> 4) != (ABSOLUTE, LOCAL):
+                return f"symbol {self.names_of[n]}"
+        return None
+
+    @functools.cached_property
+    def sha256(self):
+        return hashlib.sha256(self.data).hexdigest()
 
     @functools.cached_property
     def relocations(self):
@@ -146,64 +207,159 @@ class Elf:
                 at = ends[at]
         return out
 
+    def piece(self, section, at):
+        """(hash of a section without its relocations, its relocations as [(offset, type, symbol, addend)]), with what is said about its unwinding. `at`: only this one of
+        a pool of constants, or None for all of it. What LLVM makes up for the name of an anonymous constant is left out."""
+        if (section, at) not in self._pieces:
+            _, kind, flags, _, _, size, _, _, align, each = self.sections[section]
+            size = size if at is None else each
+            h, rows = hashlib.sha256(json.dumps([ANONYMOUS.sub(r"\1N", self.section_name(section)), kind, flags, align, each, size]).encode()), []
+            parts = [(section, (at or 0) * each, (at or 0) * each + size)]
+            for (start, end), common, frames in self.unwinding.get(section, ()):
+                parts += [(frames, start + 8, end), (frames, common[0] + 8, common[1])]  # behind its length and the way back to the common part, both of which say where it stands
+            for s, start, end in parts:
+                body = self.body(s)[start:end]
+                mine = [(where - start, kind, n, add) for where, kind, n, add in self.relocations.get(s, ()) if start <= where < end]
+                h.update(b"%d %d\n" % (len(body), len(mine)) + body)
+                rows += mine
+            self._pieces[section, at] = h.digest(), rows
+        return self._pieces[section, at]
+
     def reach(self, wanted):
-        """(digest of everything that can be reached from the functions whose name contains `wanted`, names of what is not in this file, numbers of the
-        sections on the way). None if there is no such function.
+        """(digest of everything in this file that can be reached from the functions whose name contains `wanted`, names of what is not in this file, numbers of
+        the sections on the way). None if there is no such function."""
+        link = Link([(self.name, self)], {0})
+        if not (roots := link.roots(wanted)):
+            return None
+        sha, outside, places = link.walk(roots)
+        return sha, outside, {section for _, section in places}
+
+
+class Link:
+    """All object files that a program is linked from, and which of them has what.
+
+    `files`: [(name, Elf)] in the order in which the linker gets them. `mine`: numbers of those with the workloads. `whole`: numbers of those that count in full and for
+    everybody, besides those that are `unsure`. The standard library is always the same and not one of the files, but it matters what it has (`elsewhere`), since the linker may take
+    that instead, and what it and the C library may call (`called`)."""
+
+    def __init__(self, files, mine, whole=(), elsewhere=(), called=()):
+        self.files, self.mine, self.elsewhere = files, sorted(mine), elsewhere
+        self.whole = {o for o, (_, elf) in enumerate(files) if o in whole or elf.unsure}
+        self.where, self.groups, self._alone = collections.defaultdict(list), collections.Counter(), {}
+        for o, (_, elf) in enumerate(files):
+            for name, n in elf.globals[0].items():
+                self.where[name].append((o, n))
+            self.groups.update(set(elf.groups.values()))
+        self.called = sorted(n for n in self.where if n in called and n != MAIN)
+
+    def roots(self, wanted):
+        """[(name, file, number of the symbol)] of the functions of the workloads with `wanted` in their name"""
+        return sorted((name, o, n) for o in self.mine for n, name in enumerate(self.files[o][1].names_of) if wanted in name and self.files[o][1].symbols[n][3] not in (UNDEFINED, ABSOLUTE))
+
+    def find(self, name, must=True):
+        """(file, number of the symbol) of what the linker takes for a name, or None if none of the files has it."""
+        some = self.where.get(name, ())
+        if not some:
+            if BY_NAME.match(name):
+                raise Doubt(f"{name} can stand for something in any file")
+            return None
+        if not must:
+            raise Doubt(f"{name} is only there if somebody else needs the file it is in")
+        if name in self.elsewhere and not name.startswith(PERSONALITY):
+            raise Doubt(f"the standard library has a {name} as well")
+        if len(some) > 1 and len({self.alone(*x) for x in some}) > 1:
+            raise Doubt(f"{len(some)} files have a {name}, and it is not the same everywhere")
+        return some[0]
+
+    def alone(self, o, n):
+        """Digest of one symbol with everything it needs in its own file. What other files could have as well is only a name in it."""
+        if (o, n) not in self._alone:
+            self._alone[o, n] = self.walk([("", o, n)], alone=True)[0]
+        return self._alone[o, n]
+
+    def walk(self, starts, names=(), alone=False):
+        """(digest of everything that can be reached from `starts`, as `roots` returns them, and from what has one of the `names`, names that nobody has,
+        {(file, section)} on the way).
 
         The things on the way are numbered in the order in which they are met, and a relocation is written down with the number of its target and
-        not with a local name: compilers number those (.LCPI12_0), and one more function would give all others new names. For the same reason the number in
-        the name of a section for an anonymous constant is left out. What is in the section counts, and where the relocations in it lead."""
-        roots = sorted({(self.symbol_name(n), s[3]) for n, s in enumerate(self.symbols) if s[3] not in (UNDEFINED, ABSOLUTE) and wanted in self.symbol_name(n)})
-        if not roots:
-            return None
-        number, todo, outside, h = {}, collections.deque(), set(), hashlib.sha256()
+        not with a local name: compilers number those (.LCPI12_0), and one more function would give all others new names."""
+        number, todo, outside, h, known = {}, collections.deque(), set(), hashlib.sha256(), {}
 
-        def met(section, piece=None):
-            if section >= len(self.sections) or not self.sections[section][2] & ALLOC:
-                raise Unclear(f"{self.name}: something points to section {section}")
-            if (section, piece) not in number:
-                number[section, piece] = len(number)
-                todo.append((section, piece))
-            return number[section, piece]
+        def met(*node):
+            if node not in number:
+                number[node] = len(number)
+                todo.append(node)
+            return number[node]
 
-        def target(n):
-            if n >= len(self.symbols):
-                raise Unclear(f"{self.name}: no symbol {n}")
-            _, info, _, section, value, _ = self.symbols[n]
-            if section == UNDEFINED:
-                if not n:
-                    return ["nothing"]
-                outside.add(self.symbol_name(n))
-                return ["outside", self.symbol_name(n), info >> 4]
+        def place(o, n):
+            """What a symbol stands for that file `o` has"""
+            if o in self.whole and not alone:
+                return ["in", met(o, None, None), n]
+            elf = self.files[o][1]
+            _, info, _, section, value, _ = elf.symbols[n]
             if section == ABSOLUTE:
                 return ["number", value]
-            if section >= 0xFF00:
-                raise Unclear(f"{self.name}: a symbol in section {section:#x}")
-            _, _, flags, _, _, size, _, _, _, each = self.sections[section]
-            if info >> 4 == WEAK or flags & GROUPED:  # the linker may take the one of another file
-                outside.add(self.symbol_name(n))
+            if section >= len(elf.sections) or not elf.sections[section][2] & ALLOC:
+                raise Unclear(f"{elf.name}: something points to section {section:#x}")
+            _, _, flags, _, _, size, _, _, _, each = elf.sections[section]
             if flags & MERGE and not flags & STRINGS and info & 15 != OF_SECTION and each and value + each <= size:
                 # A pool of constants of one size. The linker takes it apart, so a symbol in it stands for the one constant and not for its neighbours.
-                return ["here", met(section, value // each), value % each]
-            return ["here", met(section), value]
+                return ["here", met(o, section, value // each), value % each]
+            return ["here", met(o, section, None), value]
 
-        def write(section, start, end):
-            body = self.body(section)[start:end]
-            h.update(b"%d\n" % len(body) + body)
-            rows = [[at - start, kind, target(n), add] for at, kind, n, add in self.relocations.get(section, ()) if start <= at < end]
-            h.update(json.dumps(rows).encode())
+        def named(name, must=True):
+            if alone:
+                return ["name", name, must]
+            if found := self.find(name, must):
+                return place(*found)
+            outside.add(name)
+            return ["outside", name, must]
 
-        for name, section in roots:
-            h.update(f"{name} {met(section)}\n".encode())
+        def target(o, n):
+            if (o, n) not in known:
+                elf = self.files[o][1]
+                if n >= len(elf.symbols):
+                    raise Unclear(f"{elf.name}: no symbol {n}")
+                _, info, _, section, *_ = elf.symbols[n]
+                if info >> 4 != LOCAL:
+                    known[o, n] = named(elf.names_of[n], section != UNDEFINED or info >> 4 != WEAK)
+                elif section == UNDEFINED:
+                    if n:
+                        raise Unclear(f"{elf.name}: symbol {n} is nowhere")
+                    known[o, n] = ["nothing"]
+                else:
+                    if self.groups[elf.groups.get(section)] > 1 and not alone:
+                        raise Doubt(f"{elf.name}: the linker may throw away {elf.section_name(section)}")
+                    known[o, n] = place(o, n)
+            return known[o, n]
+
+        h.update(json.dumps([[name, place(o, n)] for name, o, n in starts] + [[name, named(name)] for name in names]).encode())
+        for o in () if alone else sorted(self.whole):
+            met(o, None, None)
         while todo:
-            section, piece = todo.popleft()
-            _, kind, flags, _, _, size, _, _, align, each = self.sections[section]
-            h.update(json.dumps([ANONYMOUS.sub(r"\1N", self.section_name(section)), kind, flags, align, each, size if piece is None else each]).encode())
-            write(section, *((0, size) if piece is None else (piece * each, piece * each + each)))
-            for (start, end), common, frames in self.unwinding.get(section, ()):
-                write(frames, start + 8, end)  # behind its length and the way back to the common part, both of which say where it stands
-                write(frames, common[0] + 8, common[1])
-        return h.hexdigest(), outside, {section for section, _ in number}
+            o, section, at = todo.popleft()
+            elf = self.files[o][1]
+            try:
+                if section is None:  # all of it, and all that it asks for or that another file might have instead
+                    has, needs = elf.globals
+                    h.update(json.dumps([elf.sha256, [[x, named(x, needs[x])] for x in sorted(needs) if x != MAIN], [[x, named(x)] for x in sorted(has) if x != MAIN and (len(self.where[x]) > 1 or x in self.elsewhere)]]).encode())
+                    continue
+                sha, rows = elf.piece(section, at)
+                h.update(sha + json.dumps([[where, kind, target(o, n), add] for where, kind, n, add in rows]).encode())
+            except Unclear as e:
+                if o in self.mine:
+                    raise
+                raise Doubt(str(e)) from e
+        return h.hexdigest(), outside, {(o, section) for o, section, _ in number if section is not None}
+
+    def code(self, w):
+        """(digest of all the code that a workload can reach, None), or (digest of everything, why it has to be that)"""
+        if not (roots := self.roots(f"work_{w}")):
+            raise Unclear(f"no object file has a function work_{w}")
+        try:
+            return self.walk(roots, self.called)[0], None
+        except Doubt as e:
+            return digest("everything", [[name, elf.sha256] for name, elf in self.files]), str(e)
 
 
 def members(data, name="?"):
@@ -232,17 +388,12 @@ def members(data, name="?"):
 # -- what a program was linked from -------------------------------------------------------------------------------------------
 
 class Library:
-    """An .rlib: its object files with their hashes, and the names in them."""
+    """An .rlib: its object files, and their hashes."""
 
     def __init__(self, path):
-        self.objects, self.has, self.needs = [], set(), set()
-        for name, body in members(Path(path).read_bytes(), Path(path).name):
-            elf = Elf(body, f"{Path(path).name}({name})")
-            if elf.loaded:  # else the linker has no use for it, as for lib.rmeta
-                has, needs = elf.globals
-                self.objects.append((name, hashlib.sha256(body).hexdigest()))
-                self.has |= has
-                self.needs |= needs
+        found = [(name, Elf(body, f"{Path(path).name}({name})")) for name, body in members(Path(path).read_bytes(), Path(path).name)]
+        self.files = [(name, elf) for name, elf in found if elf.loaded]  # else the linker has no use for it, as for lib.rmeta
+        self.objects = [(name, elf.sha256) for name, elf in self.files]
 
 
 _libraries = {}
@@ -263,15 +414,27 @@ def plain_name(kept):
 
 
 @functools.lru_cache(None)
-def c_library():
-    """Hashes of what a program loads when it starts: memcpy is in there."""
+def c_files():
+    """{name: content} of what a program loads when it starts: memcpy is in there."""
     out = {}
     for name in ("libc.so.6", "libm.so.6", "libgcc_s.so.1", "ld-linux-x86-64.so.2"):
         for folder in ("/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib64", "/usr/lib64", "/usr/lib"):
             if (f := Path(folder) / name).exists():
-                out[name] = hashlib.sha256(f.read_bytes()).hexdigest()
+                out[name] = f.read_bytes()
                 break
     return out
+
+
+@functools.lru_cache(None)
+def c_library():
+    """Hashes of these"""
+    return {name: hashlib.sha256(data).hexdigest() for name, data in c_files().items()}
+
+
+@functools.lru_cache(None)
+def in_c(name):
+    """Do they have this name, or one that ends like it? Then one of them may call a function of the program that has it."""
+    return any(name.encode() + b"\0" in data for data in c_files().values())
 
 
 def arguments(relink):
@@ -283,47 +446,48 @@ def arguments(relink):
     return out
 
 
+def linked(relink, packages):
+    """The `Link` of a program, from the folder of keep_link.sh, and what else the linker was given."""
+    relink = Path(relink)
+    kept = sorted((f for f in relink.iterdir() if f.name != "args"), key=lambda f: int(f.name.split("-")[0]))
+    if len({plain_name(f.name) for f in kept}) != len(kept):
+        raise Unclear("two files with one name")
+    files, mine, whole, other = [], set(), set(), []
+    for f in kept:
+        name = plain_name(f.name)
+        if f.suffix == ".rlib":
+            some, all_of_it = library(f).files, packages.get(name) is None
+        elif f.suffix == ".a":  # C code: rare, so it counts for everybody
+            some, all_of_it = [(n, Elf(b, f"{name}({n})")) for n, b in members(f.read_bytes(), name)], True
+        elif f.suffix == ".o":
+            some, all_of_it = [("", Elf(f.read_bytes(), name))], False
+            mine.add(len(files))
+        else:
+            other.append((name, hashlib.sha256(f.read_bytes()).hexdigest()))
+            continue
+        for n, elf in some:
+            if all_of_it or not elf.loaded:  # the list of symbols that rustc wants to keep is only names
+                whole.add(len(files))
+            files.append((f"{name}({n})", elf))
+    std = [elf.globals for a in (relink / "args").read_text().splitlines() if a.endswith(".rlib") and not a.startswith("@KEEP@") for _, elf in library(a).files]
+    called = {x for _, needs in std for x in needs} | {x for _, elf in files for x in elf.globals[0] if in_c(x)}
+    return Link(files, mine, whole, {x for has, _ in std for x in has}, called), other
+
+
 def code_digests(relink, names, packages, needs, about=()):
     """({workload: digest or None}, {workload: why there is none}).
 
-    `relink`: the folder of keep_link.sh. `packages`: {file name of a library: package}. `needs`: {workload: packages it can use}. `about`: whatever else a
-    digest depends on, such as the version of rustc. A library that no package is known for counts for every workload."""
-    relink = Path(relink)
+    `relink`: the folder of keep_link.sh. `packages`: {file name of a library: package}. `needs`: {workload: packages it can use}, which nobody has to say any more: the
+    files themselves say who uses what. `about`: whatever else a digest depends on, such as the version of rustc. A library that no package is known for counts for every workload."""
     try:
-        kept = sorted((f for f in relink.iterdir() if f.name != "args"), key=lambda f: int(f.name.split("-")[0]))
-        libraries = {plain_name(f.name): library(f) for f in kept if f.suffix == ".rlib"}
-        if len(libraries) != sum(f.suffix == ".rlib" for f in kept):
-            raise Unclear("two libraries with one name")
-        objects = {plain_name(f.name): f.read_bytes() for f in kept if f.suffix != ".rlib"}
-        # The allocator, the list of symbols, archives of C code: small or rare, so these count for everybody.
-        mine = {n: Elf(b, n) for n, b in objects.items() if n.endswith(".o") and b"work_" in b}
-        other = [(n, hashlib.sha256(b).hexdigest()) for n, b in sorted(objects.items()) if n not in mine]
-        common = [VERSION, list(about), arguments(relink), other, c_library()]
+        link, other = linked(relink, packages)
+        common = [VERSION, list(about), arguments(Path(relink)), other, c_library()]
     except (Unclear, OSError, ValueError, IndexError) as e:
         return dict.fromkeys(names), dict.fromkeys(names, str(e))
-    owner = {}
-    for n, x in libraries.items():
-        for symbol in x.has:
-            owner.setdefault(symbol, n)
     out, why = {}, {}
     for w in names:
         try:
-            found = [(n, r) for n, x in sorted(mine.items()) if (r := x.reach(f"work_{w}"))]
-            if len(found) != 1:
-                raise Unclear(f"{len(found)} object files have a function work_{w}")
-            (name, (sha, outside, _)), = found
-            used = {n for n in libraries if packages.get(n) is None or packages[n] in needs[w]}
-            todo = [*outside, *(s for n in used for s in libraries[n].needs)]
-            todo += [s for n, x in mine.items() if n != name for s in x.globals[1]]
-            seen = set()
-            while todo:
-                if (s := todo.pop()) not in seen:
-                    seen.add(s)
-                    if (n := owner.get(s)) and n not in used:
-                        used.add(n)
-                        todo += libraries[n].needs
-            rest = [(n, hashlib.sha256(objects[n]).hexdigest()) for n in sorted(mine) if n != name]
-            out[w] = digest(common, w, sha, rest, [(n, libraries[n].objects) for n in sorted(used)])
+            out[w] = digest(common, w, *link.code(w))
         except (Unclear, KeyError, IndexError) as e:
             out[w], why[w] = None, str(e)
     return out, why

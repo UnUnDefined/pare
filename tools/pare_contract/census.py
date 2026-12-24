@@ -33,12 +33,14 @@ what a concrete run refuted (scan.py). --no-scan leaves it out. What gets proved
 
 Budgets and limits are counted in steps and not in seconds (solvers.CLOCK), so a busy machine finds the same proofs. `overdue` in a row of
 `discover` says how often the real clock had to end something all the same. A worker that dies is replaced and its region is tried again,
-up to CRASHES_MOST times, and $PARE_WORKERS is the most workers that any command starts.
+up to CRASHES_MOST times, and $PARE_WORKERS is the most workers that any command starts. One that hangs in a solver, where no alarm reaches it, is
+killed and its region has no answer (`hard_limit`, $EVIS_WORKER_HARD_TIMEOUT_S). One that has grown beyond $EVIS_WORKER_MAX_RSS_MB (2048) is replaced after its job.
 
 A contract that the plugin wrote only because another one refers to it is in none of the coverage numbers.
 """
 import bisect
 import collections
+import contextlib
 import ctypes
 import dataclasses
 import gc
@@ -279,18 +281,42 @@ def coverage(crates, everything, acyclic, calls=True):
 
 
 BUDGET = 90  # seconds per region, and in `discover` for each plug-in, counted in steps
+BEAT = 10.0  # seconds between two signs of life, see `limited`
+_until = None  # in a worker of `in_processes`: a number that the parent can see, the time at which this process is taken for one that hangs. 0: not now
+
+
+def hard_limit(seconds):
+    """How long to wait for something that ends itself after so many seconds. Python only notices an alarm between two of its own steps, so a solver that does
+    not come back is never interrupted, and nobody but another process can end that. Long enough for one last question to a solver on a busy machine."""
+    return float(os.environ.get("EVIS_WORKER_HARD_TIMEOUT_S") or max(30.0, seconds * 2.5 + 15.0))
 
 
 def limited(fn, seconds=None):
-    """fn(), or None and True if it does not finish within the budget, which is in seconds of the real clock."""
+    """fn(), or None and True if it does not finish within the budget, which is in seconds of the real clock.
+
+    In a worker the parent watches as well, and kills it if that did not help: after `hard_limit(seconds)`. Discovery allows itself SAFETY times the budget, for a machine
+    that is very busy, and that would be an hour. So with more than one budget there is an alarm every BEAT seconds, which says that Python
+    still runs, and the worker is also taken for one that hangs if it has not said so for `hard_limit(BUDGET)`."""
     from pare_contract.solvers import Hung
+    seconds = seconds or BUDGET
+    watched = _until is not None  # and not its truth: a number that is 0 is false
+    outer, start = _until.value if watched else 0, time.monotonic()
+    beats = watched and seconds > BUDGET
+
+    def alive():
+        _until.value = min(start + hard_limit(seconds), time.monotonic() + hard_limit(min(seconds, BUDGET)))
 
     def stop(*_):
+        if beats and time.monotonic() < start + seconds:
+            return alive()
+        signal.setitimer(signal.ITIMER_REAL, 1, 1)  # repeats: an exception raised inside a destructor is lost
         raise Hung
 
     try:
+        if watched:
+            alive()
         signal.signal(signal.SIGALRM, stop)
-        signal.setitimer(signal.ITIMER_REAL, seconds or BUDGET, 1)  # repeats: an exception raised inside a destructor is lost
+        signal.setitimer(signal.ITIMER_REAL, min(seconds, BEAT) if beats else seconds, BEAT if beats else 1)
         try:
             return fn(), False
         finally:
@@ -298,7 +324,11 @@ def limited(fn, seconds=None):
             signal.setitimer(signal.ITIMER_REAL, 0)
     except TimeoutError:
         signal.signal(signal.SIGALRM, signal.SIG_IGN)
+        signal.setitimer(signal.ITIMER_REAL, 0)  # if it came while the `finally` above began
         return None, True
+    finally:
+        if watched:
+            _until.value = outer
 
 
 def isolate():
@@ -311,6 +341,9 @@ def isolate():
 ROUNDS = 200  # jobs for one worker before a new one takes over: what a library leaks or gets wrong does not last
 CRASHES_MOST = 3  # tries for one job. This machine has a bad core, and a job that is fine crashes now and then
 CRASHES = []  # every worker that died since the program started, as {"job", "how", "try"}
+HANGS = []  # every worker that had to be killed, as {"job", "seconds"}
+LOOK = 2.0  # seconds between two looks at workers that say nothing
+HARD = "hard_timeout"  # in every answer that stands for a job whose worker was killed
 
 
 def job_name(job):
@@ -332,69 +365,156 @@ def how_it_ended(code):
         return f"signal {-code}"
 
 
-def in_processes(fn, jobs, n):
+def resident(pid):
+    """Bytes of memory that a process has now, 0 if it is gone."""
+    try:
+        return int(Path(f"/proc/{pid}/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, IndexError, ValueError):
+        return 0
+
+
+def _work(fn, pipe, until):
+    """What a worker does until it is told to stop"""
+    global _until
+    _until = until
+    isolate()
+    gc.freeze()
+    gc.set_threshold(100000, 20, 100)  # a region leaves no cycles behind, and has many terms to look through
+    for _ in range(ROUNDS):
+        job = pipe.recv()
+        if job is None:
+            return
+        pipe.send((fn(job), None))
+
+
+class Worker:
+    """A process that does one job after the other, as its parent sees it."""
+
+    def __init__(self, fn, whole):
+        """`whole`: the seconds after which a job as a whole should have ended by itself, as a function of the job, or None"""
+        self.pipe, theirs = multiprocessing.Pipe()
+        self.until, self.whole = multiprocessing.RawValue("d", 0.0), whole
+        self.process = multiprocessing.get_context("fork").Process(target=_work, args=(fn, theirs, self.until))
+        self.process.start()
+        theirs.close()
+        self.born, self.done = resident(self.process.pid), 0
+
+    def give(self, job, tries):
+        self.job, self.tries, self.started, self.until.value = job, tries, time.monotonic(), 0
+        soft = self.whole(job) if self.whole else None
+        self.end = float("inf") if soft is None and not os.environ.get("EVIS_WORKER_HARD_TIMEOUT_S") else self.started + hard_limit(soft or 0)
+        try:
+            self.pipe.send(job)
+        except BrokenPipeError:  # it is dead, which shows when the answer is read
+            pass
+
+    def hangs_at(self):
+        """When to take it for one that hangs: by what it is just doing under `limited`, and by the job as a whole"""
+        return min(self.end, self.until.value or float("inf"))
+
+    def tired(self):
+        """Has it done enough? What a library keeps goes away with the process. A worker begins with all the memory of its parent, and a new one would have that
+        as well, so what counts besides the limit is whether it has grown."""
+        now, most = resident(self.process.pid), float(os.environ.get("EVIS_WORKER_MAX_RSS_MB") or 2048) * 2**20
+        return self.done >= ROUNDS or now > most and now - self.born > most / 8
+
+    def leave(self):
+        """There is nothing more to do for it."""
+        if self.done < ROUNDS:  # else it stops by itself
+            with contextlib.suppress(BrokenPipeError):
+                self.pipe.send(None)
+        self.process.join(10.0)
+        self.kill()
+
+    def kill(self):
+        self.process.kill()  # nothing happens if it is gone already
+        self.process.join(2.0)
+        self.pipe.close()
+
+
+def in_processes(fn, jobs, n, timeout_s=None, lost=None):
     """Yield fn(job) for every job, from `n` worker processes. A solver that crashes takes down one of them. It is logged, and another
-    one tries the job again. The run stops if a job crashes CRASHES_MOST times: that is no accident any more."""
+    one tries the job again. The run stops if a job crashes CRASHES_MOST times: that is no accident any more.
+
+    A worker that hangs is killed, another one takes over its place, and all other jobs get their answers. When that is, `hard_limit` says: for whatever the worker is
+    doing under `limited`, and for the whole job if `timeout_s` says after how many seconds it should have ended by itself (a number, or a function of the job).
+    With $EVIS_WORKER_HARD_TIMEOUT_S every job has that many seconds, whatever it does. `lost(job, seconds)` is the answer in place of the one that is
+    missing. It has to say that nothing is known, and nobody may keep it. If there is none here and none in `LOST`, nobody can know what the caller would make of
+    it, and the run stops, but only after all others have their answers."""
     from pare_contract import corpus, hacks, proof_cache  # loaded once, inherited by the workers
     hacks.everything()
     proof_cache.checker()
     n = min(n, int(os.environ.get("PARE_WORKERS", n)))
-
-    def work(pipe):
-        isolate()
-        gc.freeze()
-        gc.set_threshold(100000, 20, 100)  # a region leaves no cycles behind, and has many terms to look through
-        for _ in range(ROUNDS):
-            job = pipe.recv()
-            if job is None:
-                return
-            pipe.send((fn(job), None))
-
-    waiting, live = [(j, 0) for j in reversed(jobs)], {}  # pipe -> [process, job, tries, jobs done]
-
-    def give(pipe):
-        live[pipe][1:3] = waiting.pop()
-        try:
-            pipe.send(live[pipe][1])
-        except BrokenPipeError:  # it is dead, which shows when the answer is read
-            pass
+    known = LOST.get((*Path(fn.__code__.co_filename).with_suffix("").parts[-2:], fn.__name__)) if hasattr(fn, "__code__") else None
+    if known:
+        timeout_s, lost = timeout_s or known[0] and (lambda job: known[0](fn, job)), lost or known[1]
+    whole = timeout_s if callable(timeout_s) or timeout_s is None else lambda job: timeout_s
+    waiting, live, unanswered = [(j, 0) for j in reversed(jobs)], {}, []  # `live`: pipe -> Worker
     try:
         while waiting or live:
             while waiting and len(live) < n:
-                mine, theirs = multiprocessing.Pipe()
-                p = multiprocessing.get_context("fork").Process(target=work, args=(theirs,))
-                p.start()
-                theirs.close()
-                live[mine] = [p, None, 0, 0]
-                give(mine)
-            for pipe in multiprocessing.connection.wait(list(live)):
-                p, job, tries, done = live[pipe]
+                w = Worker(fn, whole)
+                live[w.pipe] = w
+                w.give(*waiting.pop())
+            pause = min(w.hangs_at() for w in live.values()) - time.monotonic()
+            for pipe in multiprocessing.connection.wait(list(live), max(0.0, min(LOOK, pause))):
+                w = live[pipe]
                 try:
                     result, _ = pipe.recv()
                 except (EOFError, ConnectionResetError):  # it died without an answer
-                    p.join()
-                    pipe.close()
                     del live[pipe]
-                    tries, name = tries + 1, job_name(job) or str(job)[:160]
-                    CRASHES.append({"job": name, "how": how_it_ended(p.exitcode), "try": tries})
-                    print(f"worker {p.pid} died with {how_it_ended(p.exitcode)} on {name}, try {tries} of {CRASHES_MOST}", flush=True)
-                    if tries == CRASHES_MOST:
-                        raise SystemExit(f"{name} crashed {tries} times")
-                    waiting.append((job, tries))
+                    w.process.join()
+                    pipe.close()
+                    name = job_name(w.job) or str(w.job)[:160]
+                    CRASHES.append({"job": name, "how": how_it_ended(w.process.exitcode), "try": w.tries + 1})
+                    print(f"worker {w.process.pid} died with {how_it_ended(w.process.exitcode)} on {name}, try {w.tries + 1} of {CRASHES_MOST}", flush=True)
+                    if w.tries + 1 == CRASHES_MOST:
+                        raise SystemExit(f"{name} crashed {w.tries + 1} times")
+                    waiting.append((w.job, w.tries + 1))
                     continue
-                live[pipe][3] = done + 1
-                if waiting and done + 1 < ROUNDS:
-                    give(pipe)
+                w.done += 1
+                if waiting and not w.tired():
+                    w.give(*waiting.pop())
                 else:
-                    if done + 1 < ROUNDS:
-                        pipe.send(None)
-                    p.join()
-                    pipe.close()
                     del live[pipe]
+                    w.leave()
                 yield result
+            for pipe, w in list(live.items()):
+                if time.monotonic() < w.hangs_at() or pipe.poll():  # with an answer that nobody has read yet it does not hang: whoever asks us may have taken his time
+                    continue
+                del live[pipe]
+                w.kill()
+                name, seconds = job_name(w.job) or str(w.job)[:160], round(time.monotonic() - w.started, 1)
+                HANGS.append({"job": name, "seconds": seconds})
+                print(f"worker {w.process.pid} hung on {name} and was killed after {seconds} s with this job", flush=True)
+                if lost:
+                    yield lost(w.job, seconds)
+                else:
+                    unanswered.append(name)
     finally:
-        for p, *_ in live.values():
-            p.kill()
+        for w in live.values():
+            w.process.kill()
+    if unanswered:
+        raise SystemExit(f"{HARD}: no answer for {len(unanswered)} of {len(jobs)} jobs, their workers hung: {', '.join(unanswered[:9])}")
+
+
+def _late(job, seconds):
+    return None, f"not decided in {seconds:.0f} s ({HARD})"
+
+
+# How `in_processes` treats functions of other files: {(folder, file, function): (seconds after which a job ends itself if not by `limited`, as a function of the function and the
+# job, the answer if it had to be killed)}. Each answer is what the function itself says when it runs out of time. What is not in here keeps its answers on disk
+# (runtime_bench.py, std_summaries.py) or is a test: there an answer that says nothing would do harm. The names are in
+# three pieces since evis_opt/_context.py takes a text like "a/b.py" for something that is loaded here, and then every plan would depend on it.
+LOST = {
+    ("pare_opt_hints", "planner", "one_region"): (None, lambda job, seconds: (job[0]["metadata"]["module"], job[0]["metadata"]["function"], [], {"out of time": True}, seconds)),
+    ("pare_opt_x86", "planner", "plan_region"): (lambda fn, job: sum(fn.__globals__["SECONDS"].get(kind, 30) for kind in job[3]), lambda job, seconds: (None, dict.fromkeys(job[3], _late(job, seconds)[1]))),
+    ("pare_opt_parsers", "prefix_xor", "plan_loop"): (lambda fn, job: fn.__globals__["SECONDS"], _late),
+    ("pare_opt_parsers", "state_skip", "plan_loop"): (lambda fn, job: fn.__globals__["SECONDS"], _late),
+    ("pare_opt_parsers", "subset_scan", "_numbered"): (lambda fn, job: fn.__globals__["SECONDS"], lambda job, seconds: (job[0], _late(job, seconds))),
+    ("pare_contract", "std_summaries", "_enriched_one"): (None, lambda job, seconds: (job[0], (None, "not checked in time"))),
+    ("pare_clang", "driver", "_one"): (None, lambda job, seconds: (job[0], *(lambda row: (row, verdict(row)))(nothing_known(job[1], seconds)))),
+}
 
 
 def distinct(crates, kinds, fast=True):
@@ -438,12 +558,19 @@ def check_one(job):
             "queries": r.stats.queries if r else 0, "rewritten": r.stats.rewritten if r else 0, "seconds": round(time.process_time() - start, 2)}
 
 
+def check_lost(job, seconds):
+    c = read_one(job[0])
+    m = c["metadata"]
+    return {"crate": job[0][0], "digest": job[0][4], "kind": c["kind"], "guarded": guarded(c), "calls": 0, "inlined": 0, "region": m["region_id"], "at": m.get("source", m["header"]), "late": True,
+            "trip": c.get("trip", {}).get("trip_kind"), "ok": False, "settled": False, "problems": [HARD], "queries": 0, "rewritten": 0, "seconds": seconds}
+
+
 def check_all(crates, every):
     """check_self on every distinct complete contract (or each `every`-th one). One that fails is a
     false or unprovable claim."""
     all_ = distinct(crates, KINDS)
     start = time.monotonic()
-    rows = list(in_processes(check_one, [(j, all_.nested(j)) for j in all_.jobs[::every]], WORKERS))
+    rows = list(in_processes(check_one, [(j, all_.nested(j)) for j in all_.jobs[::every]], WORKERS, lost=check_lost))
     (OUT / "checked.json").write_text(json.dumps(rows, indent=1))
     for fast in (False, True):
         for kind, trip in (("loop", "counted"), ("loop", "transition_only"), ("acyclic_function", None), ("function", None), ("straight_block", None)):
@@ -470,12 +597,18 @@ def name_one(job):
             "note": "budget" if late else None, "match": found, "seconds": round(time.process_time() - start, 2)}
 
 
+def name_lost(job, seconds):
+    c = read_one(job)
+    meta = c["metadata"]
+    return {"crate": job[0], "digest": job[4], "function": meta["demangled"], "at": meta.get("source", meta["header"]), "trip": c["trip"]["trip_kind"], "note": "budget", "match": None, "seconds": seconds}
+
+
 def recognize_all(crates):
     """Every distinct complete loop contract of the coverage run, own code and dependencies."""
     before, start = resource.getrusage(resource.RUSAGE_CHILDREN), time.monotonic()
     all_ = distinct(crates, ("loop",), fast=False)
     jobs, copies, loops = all_.jobs, all_.copies, all_.regions
-    rows = list(in_processes(name_one, jobs, 12))
+    rows = list(in_processes(name_one, jobs, 12, lost=name_lost))
     wall, after = time.monotonic() - start, resource.getrusage(resource.RUSAGE_CHILDREN)
     rows.sort(key=lambda r: (r["match"] is None, r["match"] and r["match"]["family"], crates.index(r["crate"]), r["function"]))
     (OUT / "recognized.json").write_text(json.dumps(rows, indent=1))
@@ -512,6 +645,19 @@ def discover_region(c, children, seen=None, child_summaries=None, mode=None):
         verify.TIMEOUT_MS, hacks.BUDGET = limits
 
 
+def described(c):
+    """What a row of `discover_region` says about the region itself"""
+    from pare_contract import schema
+    m = c["metadata"]
+    return {"kind": c["kind"], "guarded": guarded(c), "float": schema.has_float(c), "inlined": len(m.get("inlined_calls", ())), "calls": sum(e["kind"] == "fn_call" for e in c["effects"]), "function": m["demangled"], "region": m["region_id"], "at": m.get("source", m["header"]), "trip": c.get("trip", {}).get("trip_kind"),
+            "instructions": m["instructions"]}
+
+
+def nothing_known(c, seconds):
+    """The row of a region whose worker was killed: nothing is proved, not even that the contract holds. `errors` and `overdue` both keep it out of every cache."""
+    return {**described(c), "sound": False, "as_extracted": True, "over": [HARD], "errors": [f"{HARD}: a solver did not come back, killed after {seconds} s"], "refused": 0, "seconds": {HARD: seconds}, "overdue": 1, "proofs": []}
+
+
 SAFETY = 15  # times the budget: when the real clock ends what the counted one does not
 
 
@@ -544,9 +690,7 @@ def _discover_region(c, children, seen, child_summaries, mode):
         if sound:
             s.ask(hacks.about_parts())
     settled, proofs, refused, over, errors = s.region, s.proofs, s.refused, s.over, s.errors
-    m = c["metadata"]
-    return {"kind": c["kind"], "guarded": guarded(c), "float": r.has_float, "inlined": len(m.get("inlined_calls", ())), "calls": sum(e["kind"] == "fn_call" for e in c["effects"]), "function": m["demangled"], "region": m["region_id"], "at": m.get("source", m["header"]), "trip": c.get("trip", {}).get("trip_kind"),
-            "instructions": m["instructions"], "sound": sound, "as_extracted": settled is r, "over": over, "errors": errors, "refused": len(refused), "seconds": times, "overdue": solvers.CLOCK.overdue - before,
+    return {**described(c), "sound": sound, "as_extracted": settled is r, "over": over, "errors": errors, "refused": len(refused), "seconds": times, "overdue": solvers.CLOCK.overdue - before,
             "proofs": [{"by": p.candidate.hack, "says": type(p.candidate.claim).__name__, "claim": {k: v for k, v in hacks.in_words(p.candidate.claim).items() if k != "claim"}, "queries": p.queries, "rewritten": p.rewritten, "requires": list(p.requires),
                         "what": p.summary or (dict(p.candidate.claim.detail, property=p.candidate.claim.family) if hasattr(p.candidate.claim, "family") else p.candidate.note)} for p in proofs]}
 
@@ -567,6 +711,10 @@ def discover_class(jobs):
         find = lambda: same.discover(read_one(e), read_nested(e.file, children), seen)[0]  # noqa: B023, E731
         out.append((e, proof_cache.answer(find, *question, keep=lambda r: not r["errors"] and not r["overdue"])))
     return out
+
+
+def class_lost(jobs, seconds):
+    return [(e, nothing_known(read_one(e), seconds)) for e, *_ in jobs]
 
 
 def best_claim(row):
@@ -720,7 +868,7 @@ def discover_all(crates, every, scalar_only=False):
         asked += len(work)
         jobs = monomorph_dedup.grouped(all_, [(e, nested, question, seen.get(e.key), below, mode) for e, nested, question, below in work])
         copies += len(work) - len(jobs)
-        known.update((e.key, r) for found in in_processes(discover_class, jobs, WORKERS) for e, r in found)
+        known.update((e.key, r) for found in in_processes(discover_class, jobs, WORKERS, lost=class_lost) for e, r in found)
         for i in wave:
             waves.learn(i, known[some[i].key])
     rows = [{"crate": e.crate, "digest": e.key, "llvm": all_.llvm(e), **known[e.key]} for e in some]
@@ -871,6 +1019,10 @@ def audit_one(job):
     return row, out
 
 
+def audit_lost(job, seconds):
+    return job[0], [("contract", True, (HARD, None)) if job[3] == "contract" else (HARD, True, None)]
+
+
 def audit_all(crates, every):
     """Every N-th region of the last `discover` run, by means that share nothing with the proofs. Contracts with calls,
     fast paths or a panic in a nested loop are corrupted too, whether or not anything was proved about them. A change can
@@ -886,7 +1038,7 @@ def audit_all(crates, every):
         for what, n in (("claims", len(r["proofs"]) + 7 >> 3), ("contract", min(40, 1 + int(4 * slow)))):
             jobs += [(slow, *at, what, i, n) for i in range(n)]
     jobs.sort(key=lambda j: -j[0])
-    for row, out in in_processes(audit_one, [j[1:] for j in jobs], WORKERS):
+    for row, out in in_processes(audit_one, [j[1:] for j in jobs], WORKERS, lost=audit_lost):
         for by, late, r in out:
             if by == "contract":
                 tamper[r[0]]["out of time" if late else r[1] or "refused"] += 1
@@ -953,7 +1105,7 @@ def strict_all(crates, every):
     all_ = distinct(crates, KINDS)
     places, start = {e.key: e for e in all_.jobs}, time.monotonic()
     said, log, bad = collections.Counter(), collections.Counter(), []
-    for row, n, m, wrong in in_processes(strict_one, [(r, places[r["digest"]], all_.nested(places[r["digest"]])) for r in rows[::every]], WORKERS):
+    for row, n, m, wrong in in_processes(strict_one, [(r, places[r["digest"]], all_.nested(places[r["digest"]])) for r in rows[::every]], WORKERS, lost=lambda job, seconds: (job[0], {"out of time": 1}, {}, None)):
         said.update(n)
         log.update(m)
         if wrong:
@@ -1035,7 +1187,7 @@ def names_all(crates):
             some[r["digest"]] = r
     all_ = distinct(crates, KINDS)
     places, bad, again = {e.key: e for e in all_.jobs}, [], 0
-    for key, says, turn in in_processes(names_one, [(places[k], all_.nested(places[k])) for k in some], WORKERS):
+    for key, says, turn in in_processes(names_one, [(places[k], all_.nested(places[k])) for k in some], WORKERS, lost=lambda job, seconds: (job[0].key, [], None)):
         tally.update(says)
         again += bool(turn)
         if turn is None:
@@ -1179,7 +1331,7 @@ def runtime(again, calls=True):
         place[at] = (status, simd[s[0]] < 3, name, found)
     hot = {r.id: r for c in costs.values() for (where, at) in c if where == binary for r in place[at][3] if r.usable}
     jobs = sorted(((k, json.dumps(r.contract), json.dumps({x.id: x.contract for x in r.below()})) for k, r in hot.items()), key=lambda j: -len(j[1]))
-    found_out = dict(in_processes(prove_one, jobs, WORKERS))
+    found_out = dict(in_processes(prove_one, jobs, WORKERS, lost=lambda job, seconds: (job[0], nothing_known(json.loads(job[1]), seconds))))
     proved = {k: (r["sound"] and r["as_extracted"], r["sound"], any(p["says"] == "Named" for p in r["proofs"]), *verdict(r)) for k, r in found_out.items()}
     for fast in (False, True):
         some = [p for k, p in proved.items() if hot[k].guarded == fast]
