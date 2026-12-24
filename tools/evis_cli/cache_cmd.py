@@ -2,8 +2,10 @@
 
 Two caches, shared by all checkouts of this user:
 
-    proofs   $EVIS_PROOF_CACHE or ~/.cache/evis-proof-cache    smt2/v1, bundles/v1, contracts/v1: one file for each answer
-    dev      $EVIS_DEV_CACHE or ~/.cache/evis-dev-cache        sources, plain, callgrind, contracts: one folder <split>/<key> for each build
+    proofs   $EVIS_PROOF_CACHE or ~/.cache/evis-proof-cache    smt_v1.sqlite3 with the answers of the solvers, which goes as a whole, and in blobs,
+                                                               artifacts and contracts one file for each question, proof or region
+    dev      $EVIS_DEV_CACHE or ~/.cache/evis-dev84-cache      one folder <split>/<key> for each build in sources, trees, plain, arms, callgrind,
+                                                               surveys and lowered, and one folder <key> in plugins and tools
 
 Only what lies in these places is ever deleted, never the folder itself and nothing behind a symbolic link, because the two variables could
 name any folder. The key that signs the entries is not part of a cache and stays.
@@ -15,13 +17,17 @@ import sys
 import time
 from pathlib import Path
 
-PLACES = {"proofs": ("EVIS_PROOF_CACHE", ".cache/evis-proof-cache", ("smt2/v1", "bundles/v1", "contracts/v1")),
-          "dev": ("EVIS_DEV_CACHE", ".cache/evis-dev-cache", ("sources", "plain", "callgrind", "contracts"))}
+DATABASE = "smt_v1.sqlite3"  # tools/evis_cache/smt_cache.py: FILE
+PLACES = {"proofs": ("EVIS_PROOF_CACHE", ".cache/evis-proof-cache", (DATABASE, "blobs", "artifacts", "contracts")),
+          "dev": ("EVIS_DEV_CACHE", ".cache/evis-dev84-cache", ("sources/*", "trees/*", "plain/*", "arms/*", "callgrind/*", "surveys/*", "lowered/*", "plugins", "tools"))}
 SWITCH = {"proofs": "EVIS_NO_PROOF_CACHE", "dev": "EVIS_NO_DEV_CACHE"}
 FRESH = 3600  # seconds. A build that was used so recently may be in use, so `prune` leaves it alone
 
 
 def root(name):
+    if name == "proofs":
+        from evis_cache import config  # there EVIS_PROOF_CACHE may also be a word that switches it on or off
+        return config.cache_root()
     env, default, _ = PLACES[name]
     return Path(os.environ.get(env) or Path.home() / default)
 
@@ -40,22 +46,28 @@ def _size(path):
         return 0, 0.0
 
 
+def _database(path):
+    """The files of a SQLite database, itself last. What was written lately is in the first one, and must not be left behind for the next database."""
+    return [f for f in (Path(f"{path}-wal"), Path(f"{path}-shm"), path) if f.is_file() and not f.is_symlink()]
+
+
+def _item(path, files):
+    sizes = [_size(f) for f in files]
+    return path, sum(n for n, _ in sizes), max((t for _, t in sizes), default=0.0)
+
+
 def items(name):
     """[(path, bytes, last use)]: what can be deleted by itself. A build is a whole folder, half of one would be worse than none."""
     base, out = root(name), []
-    for part in PLACES[name][2]:
-        folder = base / part
-        if not folder.is_dir() or any(p.is_symlink() for p in (folder, *folder.parents) if base in p.parents):
+    for folder in (f for part in PLACES[name][2] for f in base.glob(part)):
+        if any(p.is_symlink() for p in (folder, *folder.parents) if base in p.parents):
             continue
-        if name == "proofs":
+        if folder.name == DATABASE:
+            out.append(_item(folder, _database(folder)))
+        elif folder.is_dir() and name == "proofs":
             out += [(f, *_size(f)) for f in _files(folder)]
-            continue
-        for split in folder.iterdir():
-            if split.is_dir() and not split.is_symlink():
-                for entry in split.iterdir():
-                    if not entry.is_symlink():
-                        sizes = [_size(f) for f in _files(entry)] if entry.is_dir() else [_size(entry)]
-                        out.append((entry, sum(n for n, _ in sizes), max((t for _, t in sizes), default=0.0)))
+        elif folder.is_dir():
+            out += [_item(e, _files(e) if e.is_dir() else [e]) for e in folder.iterdir() if not e.is_symlink()]
     return out
 
 
@@ -66,6 +78,9 @@ def remove(path):
             gone = path.with_name(f".gone.{os.getpid()}.{path.name}")
             path.rename(gone)
             shutil.rmtree(gone, ignore_errors=True)
+        elif path.name == DATABASE:
+            for f in _database(path):
+                f.unlink()
         else:
             path.unlink()
         return True

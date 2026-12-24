@@ -69,13 +69,32 @@ MODES = {"CALLS": "1", "UNDEF": "1", "FLOAT": "1", "BLOCKS": "1", "ACYCLIC": "40
 
 # plugin -> the environment variables for (its plan, its log, its survey)
 PLUGINS = {
-    "libevis": ("EVIS_PLAN_FILE", "EVIS_APPLY_LOG", "EVIS_SURVEY_OUT"),
+    "libevis": ("EVIS_PLAN", "EVIS_LOG", "EVIS_SURVEY"),
     "libpare_x86_lower": ("PARE_X86_PLAN", "PARE_X86_LOG", "PARE_X86_SURVEY"),
     "libpare_x86_ext": ("PARE_X86_EXT_PLAN", "PARE_X86_EXT_LOG", "PARE_X86_EXT_SURVEY"),
     "libpare_x86_parsers": ("PARE_PARSERS_PLAN", "PARE_PARSERS_LOG", "PARE_PARSERS_SURVEY"),
     "libpare_x86_pixel": ("PARE_PIXEL_PLAN", "PARE_PIXEL_LOG", "PARE_PIXEL_SURVEY"),
     "libpare_hints": ("PARE_HINTS_FILE", "PARE_HINTS_STATS", "PARE_HINTS_RECORD"),
 }
+
+# libevis.so does what these say and does not listen to the names of the older plugins. `--env` can say something else.
+LIBEVIS = {"EVIS_LEGACY_ENV": "0", "EVIS_ENGINES": "all"}
+LIBEVIS_PLAN = {"EVIS_ANTI_SLP": "auto"}  # as evis_cli/driver.py: SLP is tried on a copy before a function goes without it
+
+
+def contract_env(plugin, modes=None):
+    """What makes a plugin write contracts. None stands for the folder of the entry."""
+    modes = modes or MODES
+    if stem(plugin) != "libevis":
+        return {"PARE_CONTRACT_OUT": None, **{f"PARE_CONTRACT_{k}": v for k, v in modes.items()}}
+    flags = ",".join(k.lower() if v == "1" else f"{k.lower()}={v}" for k, v in modes.items() if v != "0")
+    return {"EVIS_CONTRACT_OUT": None, "EVIS_CONTRACT_MODE": "full", "EVIS_CONTRACT_FLAGS": flags, **LIBEVIS}
+
+
+def survey_env(plugin):
+    """The same for the survey of a lowering plugin."""
+    return {PLUGINS[stem(plugin)][2]: None, **({"EVIS_SURVEY_ENGINES": "all", **LIBEVIS} if stem(plugin) == "libevis" else {})}
+
 
 WRAP = """#!/bin/bash
 # $1 is rustc. Code for the target gets the options of the flavour, and those of the arm if the package is one that the arm is about.
@@ -305,7 +324,8 @@ class Arm:
 def arm_key(split, flavour, arm):
     plans = [arm.plan(i, split, flavour) for i in range(len(arm.plugins))]
     env = [(k, v, sha256(v) if os.path.isfile(v) else None) for k, v in sorted(arm.env)]
-    return digest(SCHEMA, "arm", plain_key(split, flavour), [(stem(p), sha256(p)) for p in arm.plugins], [p and sha256(p) for p in plans], env, arm.flags, sorted(arm.only) if arm.only else None)
+    ours = [LIBEVIS, LIBEVIS_PLAN] if any(stem(p) == "libevis" for p in arm.plugins) else []
+    return digest(SCHEMA, "arm", plain_key(split, flavour), [(stem(p), sha256(p)) for p in arm.plugins], [p and sha256(p) for p in plans], env, arm.flags, sorted(arm.only) if arm.only else None, *ours)
 
 
 # -- Cargo --------------------------------------------------------------------------------------------------------------------
@@ -575,6 +595,8 @@ class Cache:
             for i, p in enumerate(arm.plugins):
                 names, plan = PLUGINS.get(stem(p)), arm.plan(i, split, flavour)
                 more.append(f"-Zllvm-plugins={p}")
+                if stem(p) == "libevis":
+                    env = {**LIBEVIS, **(LIBEVIS_PLAN if plan else {}), **env}
                 if plan:
                     if not names:
                         raise SystemExit(f"{p}: who takes a plan? Known are {', '.join(PLUGINS)}")
@@ -680,13 +702,11 @@ class Cache:
 
     def contracts(self, split, flavour, extractor, workers=1, modes=None):
         """The folder with the contracts of layer 1. A new lowering plugin does not change it."""
-        modes = modes or MODES
-        env = {f"{p}_CONTRACT_OUT": None for p in ("EVIS", "PARE")} | {f"{p}_CONTRACT_{k}": v for p in ("EVIS", "PARE") for k, v in modes.items()}
-        return self._record(f"surveys/{split}/{extract_key(split, flavour, extractor, modes)}", split, flavour, [extractor], env, workers)
+        return self._record(f"surveys/{split}/{extract_key(split, flavour, extractor, modes)}", split, flavour, [extractor], contract_env(extractor, modes), workers)
 
     def lowered(self, split, flavour, plugin, workers=1):
         """The folder with the survey of a lowering plugin: fingerprints or turns of loops, whatever its planner wants besides the contracts."""
-        return self._record(f"lowered/{split}/{lower_key(split, flavour, plugin)}", split, flavour, [plugin], {PLUGINS[stem(plugin)][2]: None}, workers)
+        return self._record(f"lowered/{split}/{lower_key(split, flavour, plugin)}", split, flavour, [plugin], survey_env(plugin), workers)
 
     # housekeeping
 

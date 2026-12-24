@@ -61,6 +61,7 @@ CLOCK = {  # rounds per order, orders at least and at most, seconds of work per 
 OTHER_CODE = {"ahash"}  # computes something else than the manifest says if the processor has AES: the crate has other code for that
 ONE_RUN = {"bio_seq", "libflate_decompress"}  # these add to what is in their output already, so a second run in the same process has another result
 PLANNERS = {
+    "libevis": "{python} -B tools/evis_opt/plan.py {contracts} {survey} {plan} --workers {workers}",
     "libpare_x86_lower": "{python} -B tools/pare_opt_x86/planner.py {contracts} {survey} {plan} --workers {workers}",
     "libpare_x86_ext": "{python} -B tools/pare_opt_x86_ext/planner.py {contracts} {survey} {plan} --workers {workers}",
     "libpare_x86_parsers": "{python} -B tools/pare_opt_parsers/plan.py {contracts} {survey} -o {plan}",
@@ -182,7 +183,8 @@ class Run:
             (OUT / "plans").mkdir(parents=True, exist_ok=True)
             for (split, flavour), (contracts, lowered) in self.surveys.items():
                 values = {"python": sys.executable, "contracts": contracts, "survey": lowered[p], "plan": self.plans[i].format(split=split, flavour=flavour), "workers": self.a.workers, "split": split, "flavour": flavour}
-                r = subprocess.run([w.format(**values) for w in shlex.split(command)], cwd=ROOT, capture_output=True, text=True)
+                env = {**os.environ, "EVIS_PLUGIN": str(Path(self.a.plugin[i]).resolve())} if dc.stem(p) == "libevis" else None  # its digests lie next to the original
+                r = subprocess.run([w.format(**values) for w in shlex.split(command)], cwd=ROOT, capture_output=True, text=True, env=env)
                 if r.returncode:
                     raise SystemExit(f"planner for {split} {flavour}: exit code {r.returncode}\n{(r.stdout + r.stderr)[-3000:]}")
                 self.notes.append(f"plan {split} {flavour} {dc.stem(p)}: {(r.stdout.strip().splitlines() or ['nothing said'])[0]}")
