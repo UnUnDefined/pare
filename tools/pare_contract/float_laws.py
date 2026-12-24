@@ -40,6 +40,7 @@ if the answer rests on real rounding, each solver with its own terms. float_inde
             print(r.name, p.summary)
 """
 import dataclasses
+import functools
 import json
 import struct
 import sys
@@ -52,6 +53,8 @@ if __package__ in (None, ""):
 import bitwuzla  # noqa: E402
 import z3  # noqa: E402
 
+from evis_contract import blackboard  # noqa: E402
+from evis_contract.fp_lemmas import COMMUTES, canonical_fp_node, halves  # noqa: E402,F401
 from pare_contract import branches, hacks, laws, region as regions, schema, verify  # noqa: E402
 from pare_contract.claims import FLOATS, FloatDeadGuard, FloatEqual, FloatIdentity, FloatLaw, FloatNest  # noqa: E402
 
@@ -175,17 +178,15 @@ def as_tuple(f):
 #
 # What the second form of a question may use about an operation that is an unknown function in it. All of it holds for every
 # bit pattern and none of it is fast-math: sums are not reordered, nothing is distributed, -0.0 and NaN are numbers like
-# others. Each encoder applies them in its own code: `normal` and `classify` for Bitwuzla, `one_spelling` and `state_class` for
-# Z3. test_pare_float_laws.py has every lemma proved with real rounding in f16, f32 and f64, as it is written here and as
-# each encoder applies it. What the encoders state about conversions is not repeated here, and proved there as well.
+# others. Which operations are one and the same is read from evis_contract/fp_lemmas.py, by `normal` for Bitwuzla and `one_spelling` for
+# Z3. What is known about a result each of them states in its own code, `classify` and `state_class`. test_pare_float_laws.py has every
+# lemma proved with real rounding in f16, f32 and f64, as it is written here and as each encoder applies it. What the encoders state about
+# conversions is not repeated here, and proved there as well.
+#
+# Those that are equal but for the bits of a NaN are not used for a region that may look at such bits (`Check.numbers`), and those in ALONE
+# only if it does not work without them (`Check.all_equal`).
 
 ALONE = {("x + y is y + x", 32), ("x + y is y + x", 64), ("x * y is y * x", 64), ("fma(x, y, z) is fma(y, x, z)", 16), ("fma(x, y, z) is fma(y, x, z)", 32), ("fma(x, y, z) is fma(y, x, z)", 64)}  # Z3 gives no answer, so a proof that needs one of them says so
-
-
-def halves(k, w):
-    """Is the pattern k a power of two that has a normal reciprocal, and is normal itself?"""
-    e, p = FORMAT[w]
-    return not k & (1 << p - 1) - 1 and 1 <= k >> p - 1 <= (1 << e) - 3
 
 
 def lemmas(w):
@@ -236,6 +237,18 @@ def lemmas(w):
     return out
 
 
+def one_way(op, w, signs, known, numbers):
+    """(operator, operands, is the result negated, lemmas used). The operands are numbered, `signs` says which of them are the negative of
+    something, `known(i)` is what number i is without that sign if it is a constant. An operand that comes out is the number of one, a
+    constant, or the negative of either, as in fp_lemmas.py. The sign of a product inside an fma stays where it is: nobody needs that here
+    so far, and Z3 cannot confirm it for f64 with the whole question at once, as test_as_applied asks it."""
+    op, x, used = canonical_fp_node(op, w, [("fneg", w, i) if s else i for i, s in enumerate(signs)], known, allow_arith_nan=numbers, fma_sign=False)
+    if op == "fneg":
+        op, _, *x = x[0]
+        return op, x, True, set(used)
+    return op, x, False, set(used)
+
+
 # -- the question for Bitwuzla ---------------------------------------------------------------------------------
 
 K = bitwuzla.Kind
@@ -246,6 +259,7 @@ class OnBitwuzla:
     """A value is a pattern of bits, a floating-point number, or both once somebody asks for the other. Bits of a
     computed number are a new unknown that reads as that number: for a NaN that is any NaN."""
     name = "bitwuzla"
+    numbers, alone = True, True  # may lemmas be used that keep a NaN but not its bits, and those that only Bitwuzla confirms? See `Check.open`
     BV2 = {"add": K.BV_ADD, "gep": K.BV_ADD, "sub": K.BV_SUB, "mul": K.BV_MUL, "udiv": K.BV_UDIV, "sdiv": K.BV_SDIV, "urem": K.BV_UREM, "srem": K.BV_SREM,
            "shl": K.BV_SHL, "lshr": K.BV_SHR, "ashr": K.BV_ASHR, "and": K.BV_AND, "or": K.BV_OR, "xor": K.BV_XOR}
     TEST = {"eq": K.EQUAL, "ne": K.DISTINCT, "ult": K.BV_ULT, "ule": K.BV_ULE, "ugt": K.BV_UGT, "uge": K.BV_UGE, "slt": K.BV_SLT, "sle": K.BV_SLE, "sgt": K.BV_SGT, "sge": K.BV_SGE,
@@ -647,36 +661,23 @@ class OnBitwuzla:
 
     def normal(self, op, w, a):
         """(operator, numbers, is the result negated): the one way to write everything that the lemmas say is equal to this."""
-        e, p = FORMAT[w]
-        one, x, flips = (1 << e - 1) - 1 << p - 1, [], []
+        inside, signs = [], []
         for v in a:
             flip = False
             while v.minus is not None:
                 v, flip = v.minus, not flip
-            k = self.constant(v)
-            if k is not None and k >> w - 1:
-                v, flip = self.of_bits(w, self.num(w, k ^ 1 << w - 1)), not flip
-            x.append(v)
-            flips.append(flip)
-        out = False
-        if op == "fsub":
-            self.used.add("x - y is x + (-y)")
-            op, flips[1] = "fadd", not flips[1]
-        if op in ("fmul", "fdiv"):
-            if any(flips):
-                self.used.add("(-x) * y is -(x * y)" if op == "fmul" else "(-x) / y is -(x / y)")
-            out, flips = flips[0] != flips[1], [False, False]
-            k = self.constant(x[1])
-            if op == "fdiv" and k is not None and halves(k, w):
-                self.used.add("x / 2^k is x * 2^-k")
-                op, x[1] = "fmul", self.of_bits(w, self.num(w, 2 * one - k))
-            two = next((i for i in (0, 1) if self.constant(x[i]) == one + (1 << p - 1)), None) if op == "fmul" else None
-            if two is not None:
-                self.used.add("x * 2 is x + x")
-                op, x = "fadd", [x[1 - two]] * 2
-        x = [self.mk(K.FP_NEG, self.number(v)) if f else self.number(v) for v, f in zip(x, flips)]
-        if op != "fdiv" and x[0].id() > x[1].id():
-            self.used.add({"fadd": "x + y is y + x", "fmul": "x * y is y * x", "fma": "fma(x, y, z) is fma(y, x, z)"}[op])
+            inside.append(v)
+            signs.append(flip)
+        op, x, out, used = one_way(op, w, signs, lambda i: self.constant(inside[i]), self.numbers)
+        self.used |= used
+
+        def number(v):
+            if type(v) is int:
+                return self.number(inside[v])
+            return self.number(self.of_bits(w, self.num(w, v[2]))) if v[0] == "const" else self.mk(K.FP_NEG, number(v[2]))
+        x = [number(v) for v in x]
+        if self.alone and self.numbers and op in COMMUTES and x[0].id() > x[1].id():
+            self.used.add(COMMUTES[op])
             x[:2] = x[1], x[0]
         return op, x, out
 
@@ -876,6 +877,7 @@ class OnZ3:
     through signs, choices, comparisons and the next operation: `native` knows which pattern stands for which term. Its bits
     are taken where the program looks at bits."""
     name = "z3"
+    numbers, alone = True, True  # as for OnBitwuzla
     TESTS = {"eq": lambda x, y: x == y, "ne": lambda x, y: x != y, "ult": z3.ULT, "ule": z3.ULE, "ugt": z3.UGT, "uge": z3.UGE,
              "slt": lambda x, y: x < y, "sle": lambda x, y: x <= y, "sgt": lambda x, y: x > y, "sge": lambda x, y: x >= y}
     PLAIN = {"add": lambda x, y: x + y, "gep": lambda x, y: x + y, "sub": lambda x, y: x - y, "mul": lambda x, y: x * y, "udiv": z3.UDiv, "urem": z3.URem, "sdiv": lambda x, y: x / y,
@@ -1311,41 +1313,28 @@ class OnZ3:
     def one_spelling(self, op, w, values):
         """The operation, its operands and whether the sign of the result is flipped, after everything that the lemmas say is
         the same was written in one way. As `OnBitwuzla.normal`, and written for patterns."""
-        fraction, inf, _, top = self.layout(w)
-        one = inf // 2 >> fraction << fraction  # the exponent of 1.0 is all ones but the highest
-        operands = []  # (number, its bits if it is a constant, is it the negative of that?)
+        inside, signs, bits = [], [], []  # what the operands are without their signs, and that as a number if it is a constant
         for v in values:
             minus = False
             while id(v) in self.opposite:
                 v, minus = self.opposite[id(v)][1], not minus
-            bits = z3.simplify(v[0])
-            number = bits.as_long() if z3.is_bv_value(bits) else None
-            if number is not None and number & top:
-                number, minus = number ^ top, not minus
-                v = z3.BitVecVal(number, w), None, False
-            operands.append([self.read(v), number, minus])
-        a, b, *rest = operands
-        flip = False
-        if op == "fsub":
-            self.used.add("x - y is x + (-y)")
-            op, b[2] = "fadd", not b[2]
-        elif op in ("fmul", "fdiv"):
-            if a[2] or b[2]:
-                self.used.add("(-x) * y is -(x * y)" if op == "fmul" else "(-x) / y is -(x / y)")
-            flip, a[2], b[2] = a[2] != b[2], False, False
-            if op == "fdiv" and b[1] is not None and halves(b[1], w):
-                self.used.add("x / 2^k is x * 2^-k")
-                other = 2 * one - b[1]
-                op, b = "fmul", [self.number(z3.BitVecVal(other, w)), other, False]
-            if op == "fmul" and one + (1 << fraction) in (a[1], b[1]):
-                self.used.add("x * 2 is x + x")
-                x = a if b[1] == one + (1 << fraction) else b
-                op, a, b = "fadd", x, list(x)
-        out = [self.signed("fneg", x) if minus else x for x, _, minus in (a, b, *rest)]
+            pattern = z3.simplify(v[0])
+            inside.append(v)
+            signs.append(minus)
+            bits.append(pattern.as_long() if z3.is_bv_value(pattern) else None)
+        op, operands, flip, used = one_way(op, w, signs, bits.__getitem__, self.numbers)
+        self.used |= used
+        read = {}
+
+        def number(v):
+            if v not in read:
+                read[v] = self.read(inside[v]) if type(v) is int else self.number(z3.BitVecVal(v[2], w)) if v[0] == "const" else self.signed("fneg", number(v[2]))
+            return read[v]
+        out = [number(v) for v in operands]
         out = [z3.simplify(x) if z3.is_bv_value(z3.simplify(x)) else x for x in out]
         self.native.setdefault("alive", []).append(out)  # so that no other term gets their ids
-        if op != "fdiv" and out[0].get_id() > out[1].get_id():
-            self.used.add({"fadd": "x + y is y + x", "fmul": "x * y is y * x", "fma": "fma(x, y, z) is fma(y, x, z)"}[op])
+        if self.alone and self.numbers and op in COMMUTES and out[0].get_id() > out[1].get_id():
+            self.used.add(COMMUTES[op])
             out[0], out[1] = out[1], out[0]
         return op, out, flip
 
@@ -1523,20 +1512,30 @@ class Check:
     def __init__(self, contract=None):
         self.c, self.stats = contract, verify.Stats()
         self.rounded, self.agnostic, self.lemmas = False, False, set()  # what the proof rests on, see `trust`
+        self.used_alone = set()  # lemmas of ALONE that were tried after everything else had failed
+
+    @functools.cached_property
+    def numbers(self):
+        """Does nothing in the region look at the bits of a NaN that arithmetic made? Then any such NaN is as good as another."""
+        return self.c is None or not blackboard.build_blackboard(self.c).fp.nan_payload_observed
 
     def trust(self, contract):
         """In words for the summary: who answers for the rounding, what is said about NaNs, and which lemmas were at hand."""
         widths = {f for f in FORMAT if any(n["w"] == f for n in contract["body"]["nodes"])} if contract else set(FORMAT)
         alone = sorted(x for x in self.lemmas if any((x, w) in ALONE for w in widths))
         out = {"fp": "two encoders" if self.rounded else "structural", "nan": NANS if self.agnostic else "bit for bit"}
-        return {**out, **({"lemmas": sorted(self.lemmas)} if self.lemmas else {})}, tuple(f"IEEE-754: {x} (Bitwuzla alone, Z3 {'confirms it for 16 bits and gives no answer for more' if (x, 16) not in ALONE else 'gives no answer for any width'})" for x in alone)
+        return {**out, **({"lemmas": sorted(self.lemmas)} if self.lemmas else {}), **({"used_alone": sorted(self.used_alone)} if self.used_alone else {})}, tuple(f"IEEE-754: {x} (Bitwuzla alone, Z3 {'confirms it for 16 bits and gives no answer for more' if (x, 16) not in ALONE else 'gives no answer for any width'})" for x in alone)
 
-    def open(self, builds, exact, limit, lemmas=0):
+    def open(self, builds, exact, limit, lemmas=0, alone=False):
         """Which of the questions stay open: {number: the first answer that was not unsat}. A question is a function that
-        gives an encoder's statements, and it is closed if both solvers say that these cannot all be true."""
+        gives an encoder's statements, and it is closed if both solvers say that these cannot all be true. `alone`: with the lemmas that
+        only Bitwuzla confirms."""
         left, used, agnostic = {}, set(), False
         for solver in SOLVERS:
             e = solver(self.c, exact, lemmas)
+            e.alone = alone
+            if lemmas > 1:
+                e.numbers = self.numbers
             for i, build in enumerate(builds):
                 if i not in left:
                     start = time.perf_counter()
@@ -1549,6 +1548,7 @@ class Check:
         if len(left) < len(builds):
             self.rounded |= bool(exact)
             self.lemmas |= used
+            self.used_alone |= used & set(COMMUTES.values())
             self.agnostic |= agnostic
         self.stats.failed += len(left)
         self.stats.queries += len(builds) - len(left)
@@ -1560,7 +1560,9 @@ class Check:
         wrong = lambda value, lo, f, here=(): lambda e: [*assume(e), *where(e, here), e.differ(value(e), lo, e.formula(f))]  # noqa: E731
         left = self.open([wrong(*g[1:]) for g in goals], (), QUICK_MS)
         for i in left:
-            r = self.open([wrong(*goals[i][1:])], (), QUICK_MS, 2).get(0) and self.open([wrong(*goals[i][1:])], True, EXACT_MS).get(0)
+            goal = [wrong(*goals[i][1:])]
+            r = self.open(goal, (), QUICK_MS, 2).get(0) and self.numbers and self.open(goal, (), QUICK_MS, 2, alone=True).get(0)
+            r = r if r is None else self.open(goal, True, EXACT_MS).get(0)
             need(r is None, f"{goals[i][0]}: " + ("no answer in time" if r == "unknown" else "the formula is something else"))
 
 

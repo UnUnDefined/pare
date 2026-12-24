@@ -4,17 +4,50 @@ turn loads. The same description is read in three ways: as Z3 terms for machine 
 
 Floating point is never computed here. An operation is a function that nothing is known about but its name: whatever holds then
 holds for every input, for both zeros, infinities, subnormals and NaNs, and for every rounding.
+
+LLVM writes x * 2.0 as x + x and moves the sign of a factor. Those are other functions, so an encoder that is `loose` writes every operation in
+the one way of `evis_contract.fp_lemmas.canonical_fp_node`: x - y as x + (-y), signs of factors in front of the product, and so on. Bitwuzla and
+Z3 both prove each of these steps with real rounding. The two sides are the same number or a NaN each, but not always the same NaN. So this is
+only allowed where nobody looks at the bits of a NaN that arithmetic made: `turn_observes_nan_payload` for the turn, `nan_bits_decide` for
+machine code. A sign that is put on or taken off is a real change of one bit in both ways of writing, so that -(-x) is x needs nobody's leave.
 """
+import contextlib
 import fractions
 import json
 import math
 import struct
 
 import z3 as z
+from evis_contract.fp_lemmas import canonical_fp_node, product_sign
+from pare_x86_core.solver import extract
 
 # LLVM's predicates by number, in terms of three relations: (less x y | less y x | equal | unordered), a sum of 1, 2, 4, 8
 FCMP = {0: 0, 1: 4, 2: 2, 3: 6, 4: 1, 5: 5, 6: 3, 7: 7, 8: 8, 9: 12, 10: 10, 11: 14, 12: 9, 13: 13, 14: 11, 15: 15}
 FCMP_NAMES = dict(zip("false oeq ogt oge olt ole one ord uno ueq ugt uge ult ule une true".split(), range(16)))
+
+
+# The result may be a NaN, and then LLVM does not say which one. A comparison and an integer that becomes a number are not like that.
+ARITHMETIC = frozenset(("fadd", "fsub", "fmul", "fdiv", "fsqrt", "fma", "fpext", "fptrunc"))
+SPELLED = ("fadd", "fsub", "fmul", "fdiv", "fma")  # what the lemmas are about
+
+
+def spelled(on, name, w, args):
+    """(operator, operands, is the product of an fma negated, is the result negated), equal to name(args) but for the bits of a NaN."""
+    base, minus, known = zip(*(on.unsigned(a, w) for a in args))
+    op, out, used = canonical_fp_node(name, w, [("fneg", w, i) if s else i for i, s in enumerate(minus)], known.__getitem__, allow_arith_nan=True)
+    on.lemmas.update(used)
+    negative, product = op == "fneg", False
+    if negative:
+        op, _, *out = out[0]
+    if op == "fma":
+        x, y, product = product_sign(*out[:2], w)
+        out = x, y, out[2]
+
+    def term(x):
+        if type(x) is int:
+            return base[x]
+        return on.const(w, x[2]) if x[0] == "const" else on.xor(term(x[2]), on.const(w, 1 << w - 1))
+    return op, [term(x) for x in out], product, negative
 
 
 def signed(v, w):
@@ -23,8 +56,41 @@ def signed(v, w):
 
 
 class OnZ3:
-    """Bit vectors; a truth value is a vector of one bit."""
+    """Bit vectors; a truth value is a vector of one bit. `made`, if `loose`: the calls of functions by the id of the term, with what they were
+    given before anything was written in another way."""
     functions = {}
+
+    def __init__(self, loose=False):
+        self.loose, self.made, self.lemmas = loose, {}, set()
+
+    @contextlib.contextmanager
+    def being(self, loose):
+        """The encoder is loose, or is not, for a while. The meaning of all instructions shares one."""
+        before = self.loose, self.made, self.lemmas
+        self.loose, self.made, self.lemmas = loose, {}, set()
+        try:
+            yield self
+        finally:
+            self.loose, self.made, self.lemmas = before
+
+    def unsigned(self, x, w):
+        """(x without the signs that were put on it, is it the negative of that?, its bits if it is a constant). A lane of a vector is looked for in
+        what the whole vector was combined with."""
+        top, minus = 1 << w - 1, False
+        while True:
+            kind, hi, lo = x.decl().kind(), w - 1, 0
+            whole = x
+            if kind == z.Z3_OP_EXTRACT:
+                (hi, lo), whole = x.decl().params(), x.arg(0)
+            if whole.decl().kind() != z.Z3_OP_BXOR or whole.num_args() != 2:
+                return x, minus, constant(x)
+            for a, b in (whole.children(), reversed(whole.children())):
+                k = constant(extract(hi, lo, b))
+                if k in (0, top):
+                    x, minus = extract(hi, lo, a), minus != (k == top)
+                    break
+            else:
+                return x, minus, None
 
     def const(self, w, v): return z.BitVecVal(v, w)
     def bit(self, x): return z.If(x, z.BitVecVal(1, 1), z.BitVecVal(0, 1))
@@ -50,15 +116,28 @@ class OnZ3:
     def ieee(self, name, w, args):
         """An operation on floating-point numbers: a function of which nothing is known but its name, and that some do not care about
         the order of their first two operands. The smaller one goes first; every such function can be written like that."""
+        if not self.loose:
+            return self.call(name, w, args)
+        given, asked, product, negative = args, name, False, False
+        if name in SPELLED:
+            name, args, product, negative = spelled(self, name, w, args)
+        r = self.call(name, w, args, product)
+        self.made.setdefault(r.get_id(), (r, asked, []))[2].append(given)
+        return self.xor(r, self.const(w, 1 << w - 1)) if negative else r
+
+    def call(self, name, w, args, product=False):
+        """`product`: the first two factors are put in order without a sign, and then the first one gets it."""
         if name in COMMUTE:
             a, b = args[:2]
             args = [z.If(z.ULE(a, b), a, b), z.If(z.ULE(a, b), b, a), *args[2:]]
+        if product:
+            args[0] = self.xor(args[0], self.const(w, 1 << w - 1))
         if name == "fma":  # `solver.as_text` does not see functions with a declaration longer than a line
             args = [z.Concat(*args[:2]), args[2]]
         sorts = [a.sort() for a in args] + [z.BitVecSort(w)]
         key = f"{name}:{','.join(str(s.size()) for s in sorts)}"
         f = self.functions.get(key)
-        if f is None:
+        if f is None or f.ctx != sorts[0].ctx:  # the contract checker starts over with a fresh context now and then
             f = self.functions[key] = z.Function("ieee_" + key.replace(":", "_").replace(",", "_"), *sorts)
         return f(*args)
 
@@ -66,8 +145,8 @@ class OnZ3:
 class OnTerms:
     """Terms of `pare_contract.terms.Builder`."""
 
-    def __init__(self, b):
-        self.b = b
+    def __init__(self, b, loose=False):
+        self.b, self.loose, self.lemmas = b, loose, set()
         self.const, self.add, self.mul, self.and_, self.or_, self.inv = b.const, b.add, b.mul, b.and_, b.or_, b.inv
         self.zext, self.sext, self.ext, self.eq, self.ult, self.slt, self.ite = b.zext, b.sext, b.ext, b.eq, b.ult, b.slt, b.ite
 
@@ -77,9 +156,172 @@ class OnTerms:
     def lshr(self, a, b): return self.b.apply("lshr", a.w, [a, b])
     def ashr(self, a, b): return self.b.apply("ashr", a.w, [a, b])
     def concat(self, low_first): return self.b.concat(*reversed(low_first))
+
+    def unsigned(self, x, w):
+        minus = x.op == "xor" and len(x.args) == 1 and x.val == 1 << w - 1
+        x = self.b.xor(x, self.b.const(w, 1 << w - 1)) if minus else x
+        return x, minus, x.val if x.op == "const" else None
+
     def ieee(self, name, w, args):
+        product = negative = False
+        if self.loose and name in SPELLED:
+            name, args, product, negative = spelled(self, name, w, args)
         args = [*order(self, *args[:2]), *args[2:]] if name in COMMUTE else args
-        return self.b.sym(f"ieee_{name}.{w}:" + ":".join(str(a.id) for a in args), w)
+        sign = self.b.const(w, 1 << w - 1) if product or negative else None
+        if product:
+            args[0] = self.xor(args[0], sign)
+        r = self.b.sym(f"ieee_{name}.{w}:" + ":".join(str(a.id) for a in args), w)
+        return self.xor(r, sign) if negative else r
+
+
+def constant(x):
+    """The bits of a term that is put together from numbers only, else None."""
+    if z.is_bv_value(x):
+        return x.as_long()
+    if x.decl().kind() != z.Z3_OP_CONCAT:
+        return None
+    v = 0
+    for part in x.children():
+        k = constant(part)
+        if k is None:
+            return None
+        v = v << part.size() | k
+    return v
+
+
+class Observed(Exception):
+    """Something other than arithmetic, a sign or a copy uses the bits of a NaN."""
+
+
+def _choice(when, a, b):
+    """What a byte is that is a or b."""
+    if a == b:
+        return a
+    if a and b and a[1:] != b[1:]:
+        raise Observed("a choice between different bytes of two numbers")
+    return ("choice", when, a and a[0], b and b[0]), *(a or b)[1:]
+
+
+def _masked(kind, k, mark):
+    """What a byte is after xor, and, or with the number k."""
+    if mark is None or k == (255 if kind == z.Z3_OP_BAND else 0):
+        return mark
+    if k == (0 if kind == z.Z3_OP_BAND else 255 if kind == z.Z3_OP_BOR else None):
+        return None  # a constant
+    if mark[1] == mark[2] - 1 and k == {z.Z3_OP_BXOR: 128, z.Z3_OP_BAND: 127}.get(kind):
+        return mark  # -x or |x| of the number that it is the last byte of
+    raise Observed("bits of a NaN are changed")
+
+
+def _whole(marks):
+    """Are these the bytes of one number, or of none at all?"""
+    return not any(marks) or None not in marks and len({m[0] for m in marks}) == 1 and [m[1:] for m in marks] == [(i, len(marks)) for i in range(len(marks))]
+
+
+def nan_marks(roots, made):
+    """For each of the roots, for each of its bytes: None, or (a name for a result of arithmetic, which of its bytes this is, how many it has). The
+    result may have got another sign on the way. `made` is that of the encoder that made the terms. Raises `Observed` if bits of such a result go
+    into anything but arithmetic, a comparison of numbers, a sign, a choice that they do not decide, or a copy."""
+    known, stack = {}, [(r, False) for r in reversed(roots)]
+    while stack:
+        x, ready = stack.pop()
+        i = x.get_id()
+        if i in known:
+            continue
+        call = made.get(i)
+        args = [a for given in call[2] for a in given] if call else x.children()
+        if not ready:
+            stack.append((x, True))
+            stack += [(a, False) for a in args if a.get_id() not in known]
+            continue
+        marks = [known[a.get_id()] for a in args]
+        size = x.size() if z.is_bv(x) else 0
+        n = (size + 7) // 8
+        if call:
+            if not all(map(_whole, marks)) or call[1] == "sitofp" and any(map(any, marks)):
+                raise Observed("arithmetic with a part of a number, or with its bits as an integer")
+            known[i] = [(i, k, n) for k in range(n)] if call[1] in ARITHMETIC else [None] * n
+            continue
+        if not any(map(any, marks)):
+            known[i] = [None] * n
+            continue
+        kind, out = x.decl().kind(), None
+        if kind == z.Z3_OP_ITE and not any(marks[0]):
+            out = [_choice(x.arg(0).get_id(), a, b) for a, b in zip(*marks[1:])]
+        elif kind in (z.Z3_OP_BXOR, z.Z3_OP_BAND, z.Z3_OP_BOR) and len(args) == 2:
+            for a, b in ((0, 1), (1, 0)):
+                k = constant(args[b])
+                if k is not None:
+                    out = [_masked(kind, k >> 8 * j & 255, m) for j, m in enumerate(marks[a])]
+        elif kind == z.Z3_OP_EXTRACT:
+            hi, lo = x.decl().params()
+            out = marks[0][lo // 8:hi // 8 + 1]
+            if any(out) and (lo % 8 or hi % 8 != 7):
+                raise Observed("a few bits of a NaN are taken")
+            out = out if any(out) else [None] * n
+        elif kind == z.Z3_OP_ZERO_EXT and args[0].size() % 8 == 0:
+            out = marks[0] + [None] * (n - len(marks[0]))
+        elif kind == z.Z3_OP_CONCAT:
+            out, at = [None] * n, 0
+            for a, m in zip(reversed(args), reversed(marks)):
+                if any(m):
+                    if at % 8 or a.size() % 8:
+                        raise Observed("bits of a NaN are moved")
+                    out[at // 8:at // 8 + len(m)] = m
+                at += a.size()
+        if out is None:
+            raise Observed(f"a NaN goes into {x.decl().name()}")
+        known[i] = out
+    return [known[r.get_id()] for r in roots]
+
+
+def nan_bits_decide(stored, others, made):
+    """Do bits of a NaN that arithmetic made decide anything here? `stored`: {(area, first byte): term}; whoever stores such a number has to store
+    all of it. `others`: terms that must not contain any of it."""
+    try:
+        marks = nan_marks([*stored.values(), *others], made)
+    except Observed:
+        return True
+    bytes_ = {(area, at + k): m for ((area, at), ms) in zip(stored, marks) for k, m in enumerate(ms)}
+    return any(map(any, marks[len(stored):])) or not all(
+        m is None or m[1] == 0 and _whole([bytes_.get((area, at + k)) for k in range(m[2])]) or m[1] and bytes_.get((area, at - 1), None) == (m[0], m[1] - 1, m[2])
+        for (area, at), m in bytes_.items())
+
+
+def turn_observes_nan_payload(turn):
+    """May the bits of a NaN that this turn calculates decide anything but how that NaN looks? Whatever is not clear counts as yes: numbers that are
+    carried from turn to turn, that decide where memory is or whether the loop goes on, and all that `nan_marks` does not know. A stream that
+    gets such numbers may be read by a later turn, so what is loaded from it is one of them too."""
+    d, on = turn.d, OnZ3(loose=True)
+    if not any(n["op"] in ARITHMETIC for n in turn.nodes):
+        return False
+    plain = [g["node"] for k in ("once", "count", "stop") for g in d[k]] + [*d["late"]] + [s[k] for s in d["slots"] for k in ("first", "form", "now")]
+    plain += [x[k] for x in d["kept"] for k in x if k in ("now", "first", "form")] + [x["root"] for k in ("streams", "tables", "blocks", "scratch") for x in d[k]]
+    plain += [n["a"][0] for n in turn.nodes if n["op"] == "load"]
+    dirty, memo = set(), {}
+
+    def leaf(j, n):
+        if n["op"] not in ("load", "sym", "init", "start", "turn"):
+            return None
+        x = z.BitVec(f"node{j}", n["w"])
+        if n["op"] == "load" and turn.place(j)[0] != "table" and turn.place(j)[1] in dirty:
+            on.made[x.get_id()] = x, "fadd", []
+        return x
+    while True:
+        value = lambda i: turn.value(on, i, leaf, memo)  # noqa: E731
+        try:
+            stored = {(o["stream"], at): value(i) for o in d["outs"] for at, i in o["elements"]}
+            others = [value(i) for i in dict.fromkeys(plain)]
+            if nan_bits_decide(stored, others, on.made):
+                return True
+            now = {area for (area, _), m in zip(stored, nan_marks(list(stored.values()), on.made)) if any(m)}
+        except (KeyError, ValueError):
+            return True
+        if now <= dirty:
+            return False
+        dirty |= now
+        memo.clear()
+        on.made.clear()
 
 
 class OnNumbers:

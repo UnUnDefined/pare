@@ -40,6 +40,7 @@ if str(ROOT / "tools") not in sys.path:
 
 import iced_x86 as iced  # noqa: E402
 import z3 as z  # noqa: E402
+from evis_contract import fp_lemmas  # noqa: E402
 from pare_opt_x86_ext import ifconv_isa, kernels, machine, turns  # noqa: E402  ifconv_isa adds rules to those of `machine`
 from pare_opt_x86_ext.machine import I, M, X, Z3  # noqa: E402
 from pare_x86_core import elf, solver  # noqa: E402
@@ -58,7 +59,7 @@ ARGS = (X.RDI, X.RSI, X.RDX, X.RCX, X.R8, X.R9)
 BUDGET_MS = 40000
 
 
-HERE = (Path(__file__), Path(machine.__file__), Path(turns.__file__), Path(ifconv_isa.__file__), ROOT / "tools/pare_x86_audit/binary_check.py")
+HERE = (Path(__file__), Path(machine.__file__), Path(turns.__file__), Path(fp_lemmas.__file__), Path(ifconv_isa.__file__), ROOT / "tools/pare_x86_audit/binary_check.py")
 
 
 def key(files):
@@ -139,6 +140,8 @@ def remembered(name, subject, prove, files=HERE):
         return row
     r = prove()
     row = {"name": name, "proved": r.verified, "queries": r.details.get("queries", 0), "seconds": round(r.elapsed_ms / 1000, 1), "why": str(r.details.get("error") or r.details.get("failed") or "")}
+    if "fp" in r.details:
+        row["fp"] = r.details["fp"]
     if r.verified:
         publish(_place(name, subject, files), json.dumps(row))
         if artifact_cache is not None and evis_cache_config.enabled():
@@ -239,7 +242,22 @@ def equal_parts(wanted, given, roots):
             yield i, found[good].get(tuple(marks[i][k] for k in good), [])
 
 
-def block_queries(turn, spec, code):
+def same_number(x, y):
+    """Two results of arithmetic in LLVM's sense: the same bits, or a NaN each."""
+    w = x.size()
+    e, p = fp_lemmas.FORMAT[w]
+    nan = lambda v: z.UGT(v & bv((1 << w - 1) - 1, w), bv((1 << e) - 1 << p - 1, w))  # noqa: E731
+    return disj(conj(nan(x), nan(y)), x == y)
+
+
+def block_queries(turn, spec, code, loose=False):
+    """`loose`: results of arithmetic are compared as numbers, see `turns`. For a turn that does not look at the bits of its NaNs. If the machine
+    code does, there are no questions."""
+    with Z3.being(loose):
+        return _block_queries(turn, spec, code)
+
+
+def _block_queries(turn, spec, code):
     w, streams, tables = spec["lanes"], turn.streams, turn.tables
     name = spec["name"]
     pointers = z.BitVecs(" ".join(["numbers", *(f"stream{i}" for i in range(len(streams))), *(f"table{i}" for i in range(len(tables)))]), 64)
@@ -292,6 +310,8 @@ def block_queries(turn, spec, code):
     stop = lambda lane: [value(lane, g["node"]) == bv(0 if g["is"] else 1, 1) for g in turn.d["stop"]]  # noqa: E731
     written = {(out["stream"], off + lane * streams[out["stream"]]["stride"]): env.read(f"stream{out['stream']}", off + lane * streams[out["stream"]]["stride"], turn.nodes[node]["w"] // 8)
                for out in turn.d["outs"] for off, node in out["elements"] for lane in range(w)}
+    if Z3.loose:
+        require(not turns.nan_bits_decide(written, [st.gpr[X.RAX]] if turn.d["stop"] else [], Z3.made), "the machine code looks at the bits of a NaN")
     *rest, rax = narrow([*written.values(), st.gpr[X.RAX]])
     written = dict(zip(written, rest))
     # A table row by row, found by shuffles, and the same table found by an index: that is one question for each lookup. Everywhere
@@ -342,14 +362,35 @@ def block_queries(turn, spec, code):
                 at = off + lane * s["stride"]
                 # A shift by too much has no value in the source, and `Check` proves that there is none that only one of two ways does.
                 sane = inside(lane) + [z.ULT(value(lane, turn.nodes[j]["a"][1]), bv(turn.nodes[j]["w"], turn.nodes[j]["w"])) for j in counts]
-                proof.claim(f"stream {out['stream']} byte {at}", st, z.Implies(conj(*given, *sane), swapped(written[out["stream"], at]) == value(lane, node)))
+                number = Z3.loose and turn.nodes[node]["op"] in turns.ARITHMETIC and turn.nodes[node]["w"] in (32, 64)
+                same = same_number if number else lambda x, y: x == y
+                proof.claim(f"stream {out['stream']} byte {at}", st, z.Implies(conj(*given, *sane), same(swapped(written[out["stream"], at]), value(lane, node))))
                 require(all((f"stream{out['stream']}", at + k) in env.written for k in range(n)), "a byte that a turn writes is left out")
     return proof.queries()
 
 
 def block(text, spec, code):
     about = {"code": hashlib.sha256(code).hexdigest(), "lanes": spec["lanes"]}
-    return remembered(f"block {spec['name']}", [text, spec, about["code"]], lambda: solver.conclude(spec["name"], lambda: block_queries(turns.Turn(text), spec, code), about, budget_ms=BUDGET_MS))
+
+    def prove():
+        """With the lemmas about floating point if nobody looks at the bits of a NaN, and bit for bit if that is not so or not enough."""
+        turn = turns.Turn(text)
+        real = any(n["op"] in turns.ARITHMETIC for n in turn.nodes)
+        for loose in (True, False) if real and not turns.turn_observes_nan_payload(turn) else (False,):
+            used = set()
+
+            def queries():
+                with Z3.being(loose):
+                    out = _block_queries(turn, spec, code)
+                    used.update(Z3.lemmas)
+                    return out
+            r = solver.conclude(spec["name"], queries, about, budget_ms=BUDGET_MS)
+            if real:
+                r.details["fp"] = {"nan": "any NaN for a NaN" if loose else "bit for bit", "lemmas": sorted(used)}
+            if r.verified:
+                break
+        return r
+    return remembered(f"block {spec['name']}", [text, spec, about["code"]], prove)
 
 
 # -- the conditions in front ----------------------------------------------------------------------------------------------

@@ -514,7 +514,11 @@ def _leaf_doubt(r, i, n, safe, before):
         return UNDEF | POISON
     if op == "livein":
         v = r.live[n["x"]]
-        return 0 if v.get("noundef") else before[v["def"]] if before is not None and v.get("def") is not None else UNDEF | POISON
+        if v.get("noundef"):
+            return 0
+        if before is None or v.get("def") is None:
+            return UNDEF | POISON
+        return before[v["def"]] | (0 if noundef_gate._promised_leaf(r.c, i) else POISON)  # never less doubt than the gate has
     if i in r.lut and r.c["globals"][r.effects[r.lut[i]]["global"]]["bytes"] is not None:
         return 0
     if op == "arg":
@@ -831,15 +835,42 @@ class _Addresses:
                 del out[k]
         return out, p + by * q
 
+    def moves(self, i, moving):
+        """(name of what stays, bytes from there at turn 0, bytes per turn) of an address that is a sum of counters and of things that stay the
+        same, or None. A counter is a carried value of 64 bits that the contract calls affine with a constant step. `moving`: the leaves that
+        change, as bits."""
+        r, step, stays = self.r, 0, {}
+        x, start = self.of(i)
+        for name, by in x.items():
+            j = int(name[1:]) if name[0] == "n" and name[1:].isdigit() else None
+            if j is None or not r.reach[j] & moving:
+                stays, start = self.plus(stays, start, {name: 1}, 0, by)
+            elif r.nodes[j]["op"] == "iter":
+                step += by
+            elif r.nodes[j]["op"] == "phi" and r.phis[r.nodes[j]["x"]]["affine"] and r.signed(r.phis[r.nodes[j]["x"]]["affine"]["step"]) is not None:
+                counts = r.phis[r.nodes[j]["x"]]["affine"]
+                step += by * r.signed(counts["step"])
+                stays, start = self.plus(stays, start, *self.of(counts["start"]), by)
+            else:
+                return None
+        return self.text(stays, start) + (self.whole(step),)
+
+    @staticmethod
+    def whole(p):
+        """A number of bytes modulo 2^64, as the smaller of the two."""
+        p &= (1 << 64) - 1
+        return p - (1 << 64) if p >> 63 else p
+
+    def text(self, x, p):
+        return "+".join(k if v == 1 else f"{v}*{k}" for k, v in sorted(x.items())) or "0", self.whole(p)
+
     def named(self, *roots):
         """(name of the sum without its constant, the constant)."""
         x, p = {}, 0
         for i in roots:
             if i is not None:
                 x, p = self.plus(x, p, *self.of(i), 1)
-        text = "+".join(k if v == 1 else f"{v}*{k}" for k, v in sorted(x.items()))
-        p &= (1 << 64) - 1
-        return text or "0", p - (1 << 64) if p >> 63 else p
+        return self.text(x, p)
 
 
 def _split(r, i, moving):
@@ -891,6 +922,9 @@ def _memory(r, S, sets):
             if parts is not None and S[parts[1]][1] + size <= LOOKUP:
                 tables.append(TableFact(k, -1, *parts, size, S[parts[1]][1] + size, False))
                 continue
+        if r.loop and not reads and stride is None:
+            # LLVM names no stride, or nobody could prove the one it named: base + 5 * i moves all the same if i does.
+            name, start, stride = at.moves(e["addr"], moving) or (name, start, None)
         below = r.reach[e["addr"]] & (sets["data"] | sets["states"])
         if r.loop and reads and below:
             cursor = 1 << r.phis[x["cursor_phi"]]["node"] if how == "monotonic_cursor" else 0
@@ -1069,45 +1103,49 @@ def _structure(r, S, phis, chasing, sets):
 
 # -- E: floating point -----------------------------------------------------------------------------------------------------
 
-MOVES = {"zext", "trunc", "or", "shl", "lshr"}  # how lanes are packed: the bits go to another place and nobody looks at them
-
-
 def _nan_bits_seen(r, S):
     """Can the sign or the payload of a NaN that arithmetic made decide anything here? Followed through signs, selects, lanes that are packed,
-    carried values, and memory that may be the same. Storing or returning such a NaN is no look at it. In doubt the answer is yes."""
+    carried values, and memory that may be the same. Storing or returning such a NaN is no look at it, but to take a part of it is: its sign
+    says something of its own, as in x.to_bits() >> 31. In doubt the answer is yes."""
     nodes, arithmetic = r.nodes, fp_lemmas.ARITHMETIC
     if not any(n["op"] in arithmetic for n in nodes):
         return False
-    phis, loads = set(), set()
+    phis, loads = {}, {}  # as `has`: how wide the widest number in it is, 0 if there is none. All of them begin at a multiple of that
     pairs = [(d["stores"], d["others"]) for d in r.c["footprint"].get("dependences", ()) if d["relation"] != "no_alias"]
     while True:
-        has = [False] * len(nodes)
+        has = [0] * len(nodes)
         for i in r.order:
             n = nodes[i]
             op, a = n["op"], n.get("a")
             if a is None:
-                has[i] = op == "phi" and n["x"] in phis or i in loads
+                has[i] = phis.get(n["x"], 0) if op == "phi" else loads.get(i, 0)
+                if has[i] and n["w"] % has[i]:
+                    return True  # half of a number is read again
                 continue
             if op in arithmetic:
-                has[i] = True
+                has[i] = n["w"]
                 continue
             mine = [k for k in a if has[k]]
             if not mine or op == "fcmp" or op.startswith("fpto"):  # a comparison sees a NaN and not which one
                 continue
-            if op in ("fneg", "fabs", "freeze"):
-                has[i] = True
+            wide = max(has[k] for k in mine)
+            if op in ("fneg", "fabs", "freeze", "zext"):
+                pass
             elif op == "copysign":
                 if has[a[1]]:
                     return True  # its sign goes to a number
-                has[i] = True
             elif op == "ite" and not has[a[0]]:
-                has[i] = True
-            elif op in MOVES and (op in ("zext", "trunc") or op == "or" and S[a[0]][4] | S[a[1]][4] == (1 << n["w"]) - 1 or
-                                  op in ("shl", "lshr") and not has[a[1]] and r.number(a[1]) is not None):
-                has[i] = True
+                pass
+            elif op == "or" and S[a[0]][4] | S[a[1]][4] == (1 << n["w"]) - 1:
+                pass
+            elif op == "trunc" and n["w"] % wide == 0:
+                pass
+            elif op in ("shl", "lshr") and not has[a[1]] and r.number(a[1]) is not None and r.number(a[1]) % wide == 0:
+                pass
             else:
                 return True
-        written = {k for k, e in enumerate(r.effects) if e["kind"] == "store" and has[e["value"]]}
+            has[i] = wide
+        written = {k: has[e["value"]] for k, e in enumerate(r.effects) if e["kind"] == "store" and has[e["value"]]}
         for k, e in enumerate(r.effects):
             if e["kind"] in schema.CALLS and (any(has[i] for i in (*e["args"], *e["exits"])) or written and e["reads"]):
                 return True
@@ -1115,14 +1153,19 @@ def _nan_bits_seen(r, S):
                 return True
         if any(has[x["cond"]] for x in r.exits):
             return True
-        again = {r.effects[k]["value"] for stores, others in pairs if written.intersection(stores) for k in others if r.effects[k]["kind"] == "load"}
-        if any(r.effects[k]["kind"] not in ("load", "store") for stores, others in pairs if written.intersection(stores) for k in others):
-            return True
-        now = {j for j, p in enumerate(r.phis) if has[p["next"]] or has[p["init"]]}
-        if now <= phis and again <= loads:
+        again = {}
+        for stores, others in pairs:
+            wide = max((written.get(k, 0) for k in stores), default=0)
+            for k in others if wide else ():
+                if r.effects[k]["kind"] not in ("load", "store"):
+                    return True
+                if r.effects[k]["kind"] == "load":
+                    again[r.effects[k]["value"]] = max(wide, again.get(r.effects[k]["value"], 0), loads.get(r.effects[k]["value"], 0))
+        now = {j: max(has[p["next"]], has[p["init"]], phis.get(j, 0)) for j, p in enumerate(r.phis) if has[p["next"]] or has[p["init"]]}
+        if now.items() <= phis.items() and again.items() <= loads.items():
             return False
-        phis |= now
-        loads |= again
+        phis.update(now)
+        loads.update(again)
 
 
 def _floating(r, S):
@@ -1148,6 +1191,24 @@ def _floating(r, S):
 def digest_of(c):
     """What RegionContract.digest is: of everything but the metadata."""
     return hashlib.sha256(json.dumps({k: v for k, v in c.items() if k != "metadata"}, sort_keys=True).encode()).hexdigest()
+
+
+def attach_blackboard(region, child_summaries=None):
+    """The blackboard of a pare_contract.region.RegionContract. It stays with the region until the contract, or what is said about the regions that
+    it runs, is another one. `child_summaries`: as `children` of `build_blackboard`."""
+    children = child_summaries or ()
+    said = children.values() if isinstance(children, dict) else children
+    key = region.digest, hashlib.sha256(repr(sorted((s.region_id, s.digest, repr(s)) for s in said)).encode()).hexdigest()
+    kept = getattr(region, "_blackboard", None)
+    if kept is None or kept[0] != key:
+        kept = region._blackboard = key, build_blackboard(region.contract, children, region.post_opt)
+    return kept[1]
+
+
+def attached(region):
+    """The blackboard that somebody has attached to this region, if it is about the contract as it is now. Else None."""
+    kept = getattr(region, "_blackboard", None)
+    return kept[1] if kept is not None and kept[0][0] == region.digest else None
 
 
 def _passed(r):

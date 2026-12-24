@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
+from evis_contract import blackboard  # noqa: E402
 from pare_contract import region as regions, schema, verify  # noqa: E402
 from pare_opt_x86_ext import kernels, machine, proofs, turns  # noqa: E402
 
@@ -85,8 +86,9 @@ class Said:
     """The formulas of the plugin as terms. K is the turn; a byte of a stream has a name that depends on where it lies as seen from
     turn K, and one more for what turn 0 finds there."""
 
-    def __init__(self, about, b):
-        self.b, self.on, self.t = b, turns.OnTerms(b), turns.Turn({k: v for k, v in about.items() if k != "live"})
+    def __init__(self, about, b, loose=False):
+        self.b, self.t = b, turns.Turn({k: v for k, v in about.items() if k != "live"})
+        self.on = turns.OnTerms(b, loose)
         self.k, self.memos, self.entries, self.same = b.sym("K", 64), {}, {}, None
 
     def symbol(self, of, w):
@@ -305,6 +307,14 @@ class Areas(verify.Memory):
         return self.b.sym(f"found{self.count}", 64), [], self.b.const(64, 0)
 
 
+def numbers_only(contract, about):
+    """May operations on numbers be written in the one way of `turns.spelled`? Only if neither the turn nor the contract looks at the bits of a NaN."""
+    turn = turns.Turn({k: v for k, v in about.items() if k != "live"})
+    if not any(n["op"] in turns.SPELLED for n in turn.nodes) or turns.turn_observes_nan_payload(turn):
+        return False
+    return not blackboard.build_blackboard(contract).fp.nan_payload_observed
+
+
 class Check:
     """One turn of the contract is one turn of the plugin. By induction all of them are, as long as the guards hold: `form` is what
     a turn begins with, `now` what it ends with, and form(K + 1) = now(K)."""
@@ -315,7 +325,7 @@ class Check:
         c = dict(contract)  # tables are memory like any other: what is proved holds for whatever they contain
         c["footprint"] = dict(c["footprint"], ranges=[dict(r, kind="opaque_addr") if r["kind"] == "lut" else r for r in c["footprint"]["ranges"]])
         self.b = b = verify.builder()
-        self.stats, self.said = verify.Stats(), Said(about, b)
+        self.stats, self.said = verify.Stats(), Said(about, b, numbers_only(contract, about))
         self.loop, t = Loop(c, b, self.said.on), self.said.t
         self.wide, self.known, self.goals = {}, {}, 0  # what a term may be replaced with: narrow counters, and facts
         self.decided = {}
@@ -593,7 +603,7 @@ def _late(*_):
 def one_turn(job):
     """(evidence, None) or (None, why not) for one loop. Runs in a process of its own. What was proved is remembered, together with
     the contract, the claim and every file that has a part in it."""
-    files = [Path(__file__), Path(turns.__file__), *sorted(Path(verify.__file__).parent.glob("*.py")), *sorted((ROOT / "tools/pare_x86_core").glob("*.py"))]
+    files = [Path(__file__), Path(turns.__file__), *sorted(Path(blackboard.__file__).parent.glob("*.py")), *sorted(Path(verify.__file__).parent.glob("*.py")), *sorted((ROOT / "tools/pare_x86_core").glob("*.py"))]
     name = hashlib.sha256(b"".join(hashlib.sha256(f.read_bytes()).digest() for f in files) + json.dumps(job, sort_keys=True).encode()).hexdigest()
     path = machine.OUT / "proofs" / f"turn-{name[:32]}"
     if (known := proofs.reread(path)) is not None:

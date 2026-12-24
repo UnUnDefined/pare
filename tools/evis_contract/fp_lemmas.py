@@ -14,6 +14,10 @@ Which lemmas there are:
          be said where somebody looks at the bits of such a NaN (FloatLemmaFacts.nan_payload_observed).
   ALONE  Z3 does not confirm them for every format. Only used if `allow_alone` is true, and whoever does that has to say so in the proof.
 
+`canonical_fp_node` is the same for a caller with terms of its own, which it asks what is a constant. It also knows FMA_SIGN, that the
+sign of a product may stand at either factor of an fma. Both solvers prove that for f16, f32 and f64 as well, but Z3 needs the product of
+the two significands as one unknown number for 64 bits, so test_evis_blackboard_wiring.py asks it and not the tests of float_laws.py.
+
 None of this is fast-math. A sum is never put in another order, x + 0.0 stays (it turns -0.0 into 0.0), and fma stays one operation.
 test_evis_blackboard_router.py asks both solvers about everything this file does. No solver is imported here.
 """
@@ -23,6 +27,7 @@ BITS = ("-(-x) is x", "|-x| is |x|")
 DUAL = ("x - y is x + (-y)", "(-x) * y is -(x * y)", "x * (-y) is -(x * y)", "(-x) * (-y) is x * y", "(-x) / y is -(x / y)",
         "x / (-y) is -(x / y)", "x * 2 is x + x", "x / 2^k is x * 2^-k")
 ALONE = ("x + y is y + x", "x * y is y * x", "fma(x, y, z) is fma(y, x, z)")
+FMA_SIGN = "fma(-x, y, z) is fma(x, -y, z)"  # as DUAL: equal unless the result is a NaN, and then a NaN on both sides
 COMMUTES = dict(zip(("fadd", "fmul", "fma"), ALONE))
 
 # The operators of schema.IEEE whose result is some NaN if it is one. The same set as float_laws.ARITHMETIC, which a test compares.
@@ -120,6 +125,34 @@ def normalize_fp_op(op, w, args, allow_arith_nan=True, allow_alone=False):
         args = (args[1], args[0], *args[2:])
     used = tuple(dict.fromkeys(used))
     return ("fneg", ((op, w, *args),), used) if out else (op, args, used)
+
+
+def canonical_fp_node(op, w, args, const_lookup=None, *, allow_arith_nan, allow_alone=False, fma_sign=True):
+    """(operator, arguments, names of the lemmas used), as `normalize_fp_op`, for arguments that are anything at all, such as terms of a
+    solver. A negated one is given as ("fneg", w, x). `const_lookup(x)` gives the bits of an argument that is a constant, else None.
+
+    Of an fma that has one sign in its product the sign goes to the first factor, two of them go away. Whoever puts the factors in an order
+    has to do that before he looks at the sign, or -x * y and -y * x stay two things: see `product_sign`. `fma_sign` turns this off."""
+    def known(x):
+        inside = x[2] if is_neg(x) else x
+        k = None if const_lookup is None or is_const(inside) or is_neg(inside) else const_lookup(inside)
+        inside = inside if k is None else ("const", w, k)
+        return negated(inside, w) if is_neg(x) else inside
+    if w not in FORMAT:
+        return op, tuple(args), ()
+    op, args, used = normalize_fp_op(op, w, map(known, args), allow_arith_nan, allow_alone)
+    if op == "fma" and allow_arith_nan and fma_sign:
+        x, y, minus = product_sign(args[0], args[1], w)
+        new = (negated(x, w) if minus else x, y, args[2])
+        if new != args:
+            args, used = new, (*used, FMA_SIGN)
+    return op, args, used
+
+
+def product_sign(x, y, w):
+    """(x without a sign, y without a sign, is their product negated?)"""
+    (x, a), (y, b) = (_peeled(v, w, []) for v in (x, y))
+    return x, y, a != b
 
 
 def _as_operation(x, w):

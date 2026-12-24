@@ -3,6 +3,7 @@
     python3 -B tools/pare_alive2/noundef_gate.py                 the unit tests
     ruling = noundef_gate.judge(contract, claim)                 only reads the JSON
     proof = noundef_gate.gate(region, candidate)                 in place of hacks.gate
+    proof = noundef_gate.gate(region, candidate, bb=bb)          the same, and flags that evis_contract.blackboard has settled cost no solver
 
 The checker (verify.py) takes every argument, loaded value and result of a call for one fixed number. In LLVM it can be undef,
 which is another number each time it is looked at, or poison. That is safe for most claims, since the program is undefined as soon
@@ -69,6 +70,18 @@ _BAD_OPS = {
 }
 
 
+def _makes_poison(c, n):
+    """May this operation give poison where none of its operands is any? A flag is a promise that nobody has checked. `f*` are operations on
+    numbers, whose flags older contracts do not have, and a freeze or funnel shift, which nothing here needs."""
+    op = n["op"]
+    if n.get("f") or n.get("fmf") or op in _BAD_OPS or op.startswith("f"):
+        return True
+    if op in _SHIFT_OPS:
+        by = c["body"]["nodes"][n["a"][1]]
+        return by["op"] != "const" or not 0 <= int(by["v"]) < n["w"]
+    return False
+
+
 def _safe_phis(c):
     """Greatest fixed point of loop phis guaranteed never undef and never poison by induction over flag-free pure ops and noundef leaves."""
     phis = c["body"].get("phis") or ()
@@ -96,13 +109,7 @@ def _safe_phis(c):
             return False
         if "a" not in n:
             return _promised_leaf(c, idx) is True
-        if n.get("f") or n.get("fmf") or op in _BAD_OPS or op.startswith("f"):
-            return False
-        if op in _SHIFT_OPS:
-            amt = nodes[n["a"][1]]
-            if amt["op"] != "const" or not (0 <= int(amt["v"]) < n["w"]):
-                return False
-        return all(ok_node(k, next_path) for k in n["a"])
+        return not _makes_poison(c, n) and all(ok_node(k, next_path) for k in n["a"])
 
     changed = True
     while changed:
@@ -126,8 +133,9 @@ def _promised_leaf(c, i):
     e = _entry(c, n)
     if e is None:
         return None if n["op"] in ("opaque", "loopout") else True
-    if n["op"] == "livein" and not e.get("noundef") and e.get("def") is not None:
-        return all(_promised_leaf(c, k) is not False for k in cone(c, [e["def"]]) if "a" not in c["body"]["nodes"][k])
+    if n["op"] == "livein" and not e.get("noundef") and e.get("def") is not None:  # what it is computed from, and by what: `add nuw` of two good values can be poison
+        nodes = c["body"]["nodes"]
+        return all(not _makes_poison(c, nodes[k]) if "a" in nodes[k] else _promised_leaf(c, k) is not False for k in cone(c, [e["def"]]))
     return bool(e.get("noundef"))
 
 
@@ -335,17 +343,67 @@ def plus(c, new):
     return {**c, "body": {**c["body"], "nodes": [*c["body"]["nodes"], *new(at)]}}, at + len(new(at)) - 1
 
 
-def leans_on(region, candidate, ask):
+DISJOINT, INDEX = "zero_smt:known_bits_disjoint", "zero_smt:vec_index_range"  # why a flag needs no solver
+AUDIT = Counter()  # under verify.STRICT_SMT: "agreed" or "open" for each flag that needs no solver, and what both solvers said about it
+
+
+class Disagreement(AssertionError):
+    """The blackboard says that a flag always holds, and there is an input for which it does not."""
+
+
+def discharged(region, bb):
+    """{node: evidence}: flags of `overlaps` and `indexes` that hold whatever anybody promised. `bb` is the blackboard of this very contract. Its
+    bounds hold if what the contract says about itself is true, so that has to be proved first. They never use the flags they are about."""
+    if bb is None or not bb.usable or bb.digest != region.digest or not region.check().ok:
+        return {}
+    return {**dict.fromkeys(bb.noundef.disjoint_or_discharged, DISJOINT), **dict.fromkeys(bb.noundef.vec_index_discharged, INDEX)}
+
+
+def _told(c, i):
+    """Does the blackboard know more about node i than a question about it says? Then a sample input need not be one that can occur: bounds of a
+    carried value come from all turns so far, those of a live-in or a result from where it was computed, and samples do not keep to ranges."""
+    nodes = c["body"]["nodes"]
+    return any(n["op"] in ("loopout", "call_out") or e and (e.get("range") or e.get("def") is not None or n["op"] == "phi" and e.get("affine") is None)
+               for n in (nodes[k] for k in cone(c, [i]) if "a" not in nodes[k]) for e in [_entry(c, n)])
+
+
+def audit(asked, known, bare):
+    """Asks both solvers about each flag of `known`, with none of the promises in the contract. "agreed": both have proved it. "open": they have
+    not, and it rests on something that the question does not say, see `_told`. If there is an input that breaks any other, somebody is wrong."""
+    from pare_contract import laws, verify
+    true = verify.check_self(bare).ok  # what it says about itself, without the flags: every proof below begins with that
+    for i, _, condition, need in asked:
+        if i in known:
+            longer, last = plus(bare, condition)
+            claim = laws.DeadGuard("node", last, 1)
+            answer = laws.check(longer, claim)
+            if answer.reason.startswith("malformed"):  # an error on the way. Nobody has said anything about the flag then
+                raise RuntimeError(f"{need.text}: {answer.reason}")
+            if true and answer.ok:
+                AUDIT["agreed", known[i]] += 1
+            elif not _told(bare, i) and not laws.check(longer, claim, sure=False).ok:
+                raise Disagreement(f"{need.text}: {known[i]}, and a sample input says otherwise")
+            else:
+                AUDIT["open", known[i]] += 1
+
+
+def leans_on(region, candidate, ask, bb=None):
     """The Needs of a claim that was proved: a smallest set of these flags that the proof cannot do without, and of those the ones
-    that do not follow from the rest of the contract."""
-    from pare_contract import laws
+    that do not follow from the rest of the contract. With `bb`, see `discharged`, only flags that it leaves open are asked about, and if there
+    are none, nothing is. Under verify.STRICT_SMT all of them are asked about, and what `bb` says is compared with that."""
+    from pare_contract import laws, verify
     c = region.contract
     asked = overlaps(c) + indexes(c)
+    known = discharged(region, bb) if asked else {}
 
     def again(contract, claim):
         other = copy.copy(region)
         other.contract = contract
         return ask(other, dataclasses.replace(candidate, claim=claim)).proved
+    if known and verify.STRICT_SMT:
+        audit(asked, known, without(c, [(i, flag) for i, flag, _, _ in asked]))
+    elif known:
+        asked = [x for x in asked if x[0] not in known]
     bare = without(c, [(i, flag) for i, flag, _, _ in asked])
     if not asked or again(bare, candidate.claim):
         return ()
@@ -360,9 +418,11 @@ def leans_on(region, candidate, ask):
     return tuple(needs)
 
 
-def gate(region, candidate, ask=None):
-    """hacks.gate, and what it does not look at. The answer is a hacks.ProofResult, with every Need in `requires`."""
+def gate(region, candidate, ask=None, bb=None):
+    """hacks.gate, and what it does not look at. The answer is a hacks.ProofResult, with every Need in `requires`. `bb`: see `leans_on`. If
+    nobody gives one, it is the one that a search in compile mode has left with the region."""
     from pare_contract import hacks
+    bb = bb or hacks.blackboard.attached(region)
     ask = ask or hacks.gate
     ruling = judge(region.contract, candidate.claim)
     if not ruling.ok:
@@ -370,7 +430,7 @@ def gate(region, candidate, ask=None):
     p = ask(region, candidate)
     if not p.proved:
         return p
-    needs = (*ruling.requires, *leans_on(region, candidate, ask))
+    needs = (*ruling.requires, *leans_on(region, candidate, ask, bb))
     return dataclasses.replace(p, requires=(*p.requires, *(n.text for n in needs))) if needs else p
 
 
