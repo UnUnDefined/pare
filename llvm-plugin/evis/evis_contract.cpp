@@ -7,6 +7,11 @@
 //
 // A contract of the mode on_demand reads the same as one of the mode full. A loop is described by reference to the loops inside it, so these come
 // along unasked; so do the contracts of called functions, which full writes for the same reason.
+//
+// In a fat LTO link the functions come to the vectorizer one after the other, and what one of them calls has been through it already. So the merged
+// module can be looked at as a whole before the link optimizes it: fullLinkContract, a module pass for FullLinkTimeOptimizationEarly. Its contracts
+// say "full_lto_early", and the function pass keeps quiet about that module afterwards. The code is not yet what the vectorizer will see, so
+// blocks and fingerprints of such a contract are those of the start of the link.
 
 #include "evis_contract.h"
 
@@ -18,8 +23,11 @@
 #include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SaveAndRestore.h"
 
+#include <cstdlib>
 #include <ctime>
+#include <mutex>
 #include <unistd.h>
 
 using namespace llvm;
@@ -627,6 +635,7 @@ void facts(Function &F, FunctionAnalysisManager &FAM, const FunctionFingerprint 
 // full and on_demand
 
 struct ContractState {
+  bool FullLink = false; // set by fullLinkContract, before the first run
   std::unique_ptr<pare::CallGraphInfo> Late;
   const Module *LateFor = nullptr;
   Function *Last = nullptr;
@@ -634,9 +643,97 @@ struct ContractState {
   const Module *PrintsFor = nullptr;
 };
 
+} // namespace evis::contract
+
+namespace pare { // callgraph.cpp
+extern thread_local const char *PlaceInstead;
+void writeContract(StringRef Line);
+} // namespace pare
+
+namespace evis::contract {
+
+// The pass for FullLinkTimeOptimizationEarly. evis_contract.h is frozen, so whoever adds it declares it.
+EvisContractPass fullLinkContract(OptimizationLevel L) {
+  EvisContractPass P(L);
+  P.State = std::make_shared<ContractState>();
+  P.State->FullLink = true;
+  return P;
+}
+
 namespace {
 
 using namespace pare;
+
+constexpr char HookFullLink[] = "full_lto_early";
+
+// Modules that were described as a whole when their link began. An entry goes when the pipeline does that made it: a later module can lie at the
+// same address, and nobody has looked at that one.
+class ExtractedModules {
+  static std::mutex &lock() {
+    static std::mutex M;
+    return M;
+  }
+  static DenseMap<const Module *, unsigned> &all() {
+    static DenseMap<const Module *, unsigned> A;
+    return A;
+  }
+
+public:
+  static bool has(const Module &M) {
+    const std::lock_guard<std::mutex> L(lock());
+    return all().contains(&M);
+  }
+
+  class Entry {
+    const Module *M;
+
+  public:
+    explicit Entry(const Module &M) : M(&M) {
+      const std::lock_guard<std::mutex> L(lock());
+      ++all()[&M];
+    }
+    Entry(Entry &&O) : M(std::exchange(O.M, nullptr)) {}
+    Entry &operator=(Entry &&) = delete;
+    ~Entry() {
+      if (!M)
+        return;
+      const std::lock_guard<std::mutex> L(lock());
+      if (auto It = all().find(M); !--It->second)
+        all().erase(It);
+    }
+  };
+
+  // An analysis that is never out of date, so its result lives exactly as long as the analysis manager of the pipeline.
+  struct Mark : AnalysisInfoMixin<Mark> {
+    struct Result {
+      Entry E;
+      bool invalidate(Module &, const PreservedAnalyses &, ModuleAnalysisManager::Invalidator &) { return false; }
+    };
+    Result run(Module &M, ModuleAnalysisManager &) { return {Entry(M)}; }
+    static AnalysisKey Key;
+  };
+
+  // False if that has been done before.
+  static bool enter(Module &M, ModuleAnalysisManager &MAM) {
+    if (has(M))
+      return false;
+    MAM.registerPass([] { return Mark(); });
+    (void)MAM.getResult<Mark>(M);
+    return true;
+  }
+};
+AnalysisKey ExtractedModules::Mark::Key;
+
+// `opt` has no name for the pass of the link: EVIS_CONTRACT_HOOK=full_lto_early makes the module pass that one.
+bool saysFullLink() {
+  static const bool Yes = [] {
+    const char *V = std::getenv("EVIS_CONTRACT_HOOK");
+    if (V && *V && StringRef(V) != HookFullLink)
+      errs() << "evis: EVIS_CONTRACT_HOOK can only be " << HookFullLink << ", ignored\n";
+    return V && StringRef(V) == HookFullLink;
+  }();
+  return Yes;
+}
 
 // The regions of one function after the other. What pare_contract.cpp says about the order of things holds here as well.
 class Regions {
@@ -768,7 +865,9 @@ private:
   void write(const Json &X) {
     if (X.empty())
       return;
-    if (!Early || Ctx)
+    if (Ctx)
+      return writeContract(X.text());
+    if (!Early)
       return S.line(X.text());
     // No quote stands in a name without a backslash in front of it, so the first place that reads like this is the right one.
     static constexpr StringRef Says = "\"hook\":\"vectorizer_start\"";
@@ -866,11 +965,14 @@ PreservedAnalyses EvisContractPass::run(Module &M, ModuleAnalysisManager &MAM) {
   if (C.ExtractMode == Mode::Off)
     return PreservedAnalyses::all();
   FunctionAnalysisManager &FAM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+  const bool FullLink = State ? State->FullLink : saysFullLink();
+  if (FullLink && !ExtractedModules::enter(M, MAM))
+    return PreservedAnalyses::all();
   if (C.ExtractMode == Mode::FastFacts) {
     const FunctionFingerprint FP(M);
     std::string Lines;
     for (Function &F : M)
-      facts(F, FAM, FP, Level, HookOptimizerEarly, Lines);
+      facts(F, FAM, FP, Level, FullLink ? HookFullLink : HookOptimizerEarly, Lines);
     if (!Lines.empty())
       JsonLog::append(factsFile(), Lines);
     return PreservedAnalyses::all();
@@ -886,8 +988,8 @@ PreservedAnalyses EvisContractPass::run(Module &M, ModuleAnalysisManager &MAM) {
   // Everything that is looked at, callees and what they call included, before the first question.
   AnalysisCacheGuard Keep(M, FAM);
   std::unique_ptr<CallGraphInfo> Ctx;
-  // The old plugin was a module pass only with calls, or if `opt` was told so, and had them in both cases.
-  if (S.Calls || EvisConfig::get().Contract.Legacy) {
+  // The old plugin was a module pass only with calls, or if `opt` was told so, and had them in both cases. A whole link is looked at for its calls.
+  if (S.Calls || FullLink || EvisConfig::get().Contract.Legacy) {
     Ctx = std::make_unique<CallGraphInfo>(M, FAM, Level);
     Ctx->AtOnce = true;
   }
@@ -897,6 +999,7 @@ PreservedAnalyses EvisContractPass::run(Module &M, ModuleAnalysisManager &MAM) {
       R.function(const_cast<Function &>(*F), want(*F));
     return PreservedAnalyses::all();
   }
+  const SaveAndRestore Place(PlaceInstead, FullLink ? HookFullLink : nullptr);
   const SmallPtrSet<const Function *, 16> Below = C.ExtractMode == Mode::OnDemand ? below(Asked) : SmallPtrSet<const Function *, 16>();
   for (Callee *X : Ctx->Order)
     if (const Want *W = want(*X->Fn); W || Below.contains(X->Fn))
@@ -907,7 +1010,7 @@ PreservedAnalyses EvisContractPass::run(Module &M, ModuleAnalysisManager &MAM) {
 
 PreservedAnalyses EvisContractPass::run(Function &F, FunctionAnalysisManager &FAM) {
   const Config &C = config();
-  if (C.ExtractMode == Mode::Off)
+  if (C.ExtractMode == Mode::Off || ExtractedModules::has(*F.getParent()))
     return PreservedAnalyses::all();
   if (!State)
     State = std::make_shared<ContractState>();

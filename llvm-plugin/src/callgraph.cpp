@@ -3,8 +3,55 @@
 #include "contract_internal.h"
 
 #include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/Analysis/ValueTracking.h"
 
 namespace pare {
+
+// Set by evis_contract.cpp while it looks at a linked module: what metadata.hook says then. json_emit.cpp knows two places only.
+thread_local const char *PlaceInstead = nullptr;
+
+// Every contract that was made with a CallGraphInfo goes out here. No quote stands in a name without a backslash in front of it, so the first
+// place that reads like this is the right one.
+void writeContract(StringRef Line) {
+  static constexpr StringRef Says = "\"hook\":\"optimizer_early\"";
+  const size_t At = PlaceInstead ? Line.find(Says) : StringRef::npos;
+  if (At == StringRef::npos)
+    return sink().line(Line);
+  sink().line((Line.take_front(At) + "\"hook\":\"" + PlaceInstead + "\"" + Line.drop_front(At + Says.size())).str());
+}
+
+// Everything that Ptr can point into, looked for through any chain of GEPs, casts, phis and selects, around loops as well. It ends at the values
+// that Enough says yes to, and at those that say nothing about where they come from, such as a pointer that was loaded: the caller has to look at
+// each. Offsets do not matter, for an object is all of it. Empty if there are more than a few, and that means anything.
+SmallVector<const Value *, 4> pointees(const Value *Ptr, function_ref<bool(const Value *)> Enough) {
+  SmallVector<const Value *, 4> Out;
+  SmallPtrSet<const Value *, 16> Seen;
+  SmallVector<const Value *, 8> Work{Ptr};
+  while (!Work.empty()) {
+    const Value *V = Work.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    if (Seen.size() > 64 || Out.size() == 8)
+      return {};
+    if (!Enough(V)) {
+      if (auto *P = dyn_cast<PHINode>(V)) {
+        Work.append(P->value_op_begin(), P->value_op_end());
+        continue;
+      }
+      if (auto *S = dyn_cast<SelectInst>(V)) {
+        Work.push_back(S->getTrueValue());
+        Work.push_back(S->getFalseValue());
+        continue;
+      }
+      if (const Value *Up = getUnderlyingObject(V, 1); Up != V) {
+        Work.push_back(Up);
+        continue;
+      }
+    }
+    Out.push_back(V);
+  }
+  return Out;
+}
 
 // F may have changed since it was last looked at. What was written about it stays true, since passes keep
 // the behaviour, but nothing that points into its old body may be used again.
@@ -401,14 +448,24 @@ bool Extractor::describe(Callee &X) {
     if (E.Two)
       All.push_back({E.Source2.Object, true, false});
   }
+  // An argument and a global mean something to a caller, and a stack slot is of no interest to it. Any other pointer came from somewhere, and
+  // if that is one of several places, all of them count.
+  auto Named = [&](const Value *V) {
+    auto *P = dyn_cast<Argument>(V);
+    return P ? P->getParent() == &F : isa<GlobalValue, AllocaInst>(V);
+  };
+  auto Add = [&](const Value *V, const ChildInfo::Access &A) {
+    if (none_of(X.Memory, [&](const ChildInfo::Access &Z) { return Z.Ptr == V && Z.Reads == A.Reads && Z.Writes == A.Writes; }))
+      X.Memory.push_back({V, A.Reads, A.Writes});
+  };
   for (const ChildInfo::Access &A : All) {
-    if (isa_and_nonnull<AllocaInst>(A.Ptr))
-      continue;
-    ChildInfo::Access Y = A;
-    if (Y.Ptr && !isa<Argument, GlobalValue>(Y.Ptr))
-      Y.Ptr = nullptr; // a pointer it got from somewhere
-    if (none_of(X.Memory, [&](const ChildInfo::Access &Z) { return Z.Ptr == Y.Ptr && Z.Reads == Y.Reads && Z.Writes == Y.Writes; }))
-      X.Memory.push_back(Y);
+    const SmallVector<const Value *, 4> From = A.Ptr ? pointees(A.Ptr, Named) : SmallVector<const Value *, 4>();
+    if (From.empty() || !all_of(From, Named))
+      Add(nullptr, A);
+    else
+      for (const Value *V : From)
+        if (!isa<AllocaInst>(V))
+          Add(V, A);
   }
   return true;
 }
@@ -490,7 +547,7 @@ void CallGraphInfo::emit(Callee &X) {
     if (Y.Emitted || Y.Line.empty())
       continue;
     Y.Emitted = true;
-    sink().line(Y.Line.text());
+    writeContract(Y.Line.text());
     Y.Line = Json();
     ++*Y.Seen;
     if (Y.Kept)

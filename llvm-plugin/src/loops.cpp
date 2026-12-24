@@ -7,6 +7,8 @@
 
 namespace pare {
 
+SmallVector<const Value *, 4> pointees(const Value *Ptr, function_ref<bool(const Value *)> Enough); // callgraph.cpp
+
 // A loop inside the region: run it if it is short and its trip count is fixed, else refer to its
 // own contract.
 bool Extractor::innerLoop(Loop *Y) {
@@ -39,6 +41,27 @@ bool Extractor::callChild(Loop *Y) {
   int Guard;
   if (!incoming(H, L, Y, In, Guard))
     return false;
+  // The objects of this region that a pointer of Y can point into. Y may move it, and so may this region from one turn to the next: what counts is
+  // where it started. A value that is another one in each turn of either is no object, and one that nobody can follow is anything.
+  auto Fixed = [&](const Value *V) {
+    auto *I = dyn_cast<Instruction>(V);
+    return !varies(V) && !foreign(V) && !(I && Y->contains(I));
+  };
+  auto Objects = [&](const Value *Ptr) -> SmallVector<const Value *, 4> {
+    if (!Ptr)
+      return {nullptr};
+    if (!L && !Seg) { // a whole function: its caller knows nothing but arguments and globals, so name those if it is certain which
+      auto Named = [](const Value *V) { return isa<Argument, GlobalValue, AllocaInst>(V); };
+      if (SmallVector<const Value *, 4> From = pointees(Ptr, Named); !From.empty() && all_of(From, [&](const Value *V) { return Named(V) && !foreign(V); }))
+        return From;
+    }
+    if (const Value *Obj = stable(Ptr); Obj && (Fixed(Obj) || isa<AllocaInst>(Obj)))
+      return {Obj};
+    SmallVector<const Value *, 4> From = pointees(Ptr, [&](const Value *V) { return isa<PHINode, SelectInst>(V) && Fixed(V); });
+    if (From.empty() || !all_of(From, Fixed))
+      return {nullptr};
+    return From;
+  };
   LoopCall Call;
   Call.Child = &Info;
   for (const LiveIn &X : Info.Ins) {
@@ -53,13 +76,13 @@ bool Extractor::callChild(Loop *Y) {
     E.InnerCopy = true;
     E.Kind = "child";
     E.Call = int(Calls.size());
-    for (const ChildInfo::Access &A : Info.Memory) {
-      const Value *Obj = A.Ptr ? stable(A.Ptr) : nullptr;
-      if (A.Reads && !is_contained(Call.Reads, Obj))
-        Call.Reads.push_back(Obj);
-      if (A.Writes && !is_contained(Call.Writes, Obj))
-        Call.Writes.push_back(Obj);
-    }
+    for (const ChildInfo::Access &A : Info.Memory)
+      for (const Value *Obj : Objects(A.Ptr)) {
+        if (A.Reads && !is_contained(Call.Reads, Obj))
+          Call.Reads.push_back(Obj);
+        if (A.Writes && !is_contained(Call.Writes, Obj))
+          Call.Writes.push_back(Obj);
+      }
     E.Store = !Call.Writes.empty();
     Effects.push_back(std::move(E));
   }
