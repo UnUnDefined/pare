@@ -2,6 +2,8 @@
 
     ctx = _context.load(contracts)                       the facts of every loop, and what the router says about it
     ctx.permits("seq", function, hook, header)           is that loop worth a solver's time?
+    ctx.region(contract)                                 the RegionContract, with what is known about all that it runs
+    planner.make(..., **_context.knowing(make, ctx))     the same facts for a planner that takes them
     prints = _context.fp_index(survey)                   {(function, hook): fingerprint}
     _context.remembered(kind, depends, names, work)      results of planners in evis_cache.artifact_cache
 
@@ -10,6 +12,7 @@ The router is about time and never about truth. What it does not know, a loop wi
 import contextlib
 import functools
 import hashlib
+import inspect
 import json
 import os
 import sys
@@ -20,17 +23,21 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
-from evis_contract import router, summaries  # noqa: E402
+from evis_contract import blackboard, router, summaries  # noqa: E402
 from evis_opt import adapters  # noqa: E402
 from pare_contract import schema  # noqa: E402
+from pare_contract.region import RegionContract  # noqa: E402
 
 EARLY = "optimizer_early"
+# The passes of Wave G have planners of their own, which take loops that the older ones cannot. family -> the pass of the router
+LATER = {"subset_scan": "seq.subset_scan", "varint": "seq.varint", "coldexit": "vec.coldexit", "dynout": "vec.dynout"}
+_older = lambda engine: tuple(p for p in router.ENGINES[engine] if p not in LATER.values())  # noqa: E731
 # family -> (engine of the router, or None, passes of the router). One of them is enough. The copy kernel is planned with the loops as vectors and
 # belongs to evis_seq in the router.
 FAMILIES = {
-    "vec": ("evis_vec", ("seq.overlap_copy",)),
+    "vec": (None, (*_older("evis_vec"), "seq.overlap_copy")),
     "pixel": (None, ("vec.pixel",)),
-    "seq": ("evis_seq", ()),
+    "seq": (None, _older("evis_seq")),
     "parsers": (None, ("seq.parser_skip",)),
     "vec_prefix": (None, ("vec.vec_prefix",)),
     "hints": ("evis_hints", ()),
@@ -45,10 +52,39 @@ class PlanContext:
     loops: adapters.Loops
     routes: dict = field(default_factory=dict)  # (function, hook, header) -> [RoutePlan], one for each module that has the function
     regions: tuple = ()  # every contract, as the plugin wrote it
+    blackboards: dict = field(default_factory=dict)  # (module, region) -> FactBlackboard. Where a region is there twice, that of the first one
+    summaries: dict = field(default_factory=dict)  # (module, region) -> RegionSummary. A region that can come back to itself has none
+    summaries_by_fn: dict = field(default_factory=dict)  # function without loops that writes nothing but through its arguments -> RegionSummary
+
+    def blackboard(self, contract):
+        """The one of this very contract, or None"""
+        bb = self.blackboards.get(summaries.region_key(contract))
+        return bb if bb is not None and bb.digest == blackboard.digest_of(contract) else None
+
+    def region(self, contract):
+        """The contract as a RegionContract that has `child_summaries` for everything it runs, directly or not. `summary_verify` starts from there."""
+        module, same = contract["metadata"].get("module", ""), {}
+        for c in (*self.regions, contract):
+            m = c["metadata"]
+            if m.get("module", "") == module and (c is contract or m["region_id"] != contract["metadata"]["region_id"]):
+                same.setdefault(m["region_id"], c)
+        known, todo = {}, [contract["metadata"]["region_id"]]
+        while todo:
+            name = todo.pop()
+            if name in known or name not in same:
+                continue
+            below = summaries.runs(same[name])
+            known[name] = RegionContract(same[name], regions=known, child_summaries={n: s for n in below if (s := self.summaries.get((module, n))) is not None})
+            todo += below
+        return known[contract["metadata"]["region_id"]]
+
+    def said(self):
+        """One digest over all summaries"""
+        return summaries.fingerprint({"\0".join(k): s for k, s in self.summaries.items()})
 
     def permits(self, family, function, hook, header):
         """False only if the router has seen this region and has a reason against it in every module."""
-        engine, passes = FAMILIES[family]
+        engine, passes = FAMILIES[family] if family in FAMILIES else (None, (LATER[family],))
         plans = self.routes.get((function, hook, header))
         return plans is None or any(engine in p.engines or any(x in p.sub_passes for x in passes) for p in plans)
 
@@ -79,18 +115,38 @@ def _loaded(folder, stamp):
         return PlanContext(Path(folder), adapters.Loops())
     found = schema.load(folder, check=False)
     after = {(p.get("module", ""), p["function"]): p for p in found.post_opt if "function" in p}
-    routes = {}
-    for c, bb, _ in summaries.bottom_up(found.contracts, after):
+    routes, boards, said, functions = {}, {}, {}, {}
+    for c, bb, summary in summaries.bottom_up(found.contracts, after):
+        key = summaries.region_key(c)
+        # What an inner loop reads makes the shape of the outer one, and a summary has no word for that. Inner loops come first.
+        bb = blackboard.nested(bb, [boards[k] for name in bb.cfg.inner_loop_ids if (k := (key[0], name)) in boards])
+        if key not in boards:  # the one that a name means, as in `region_graph`
+            boards[key] = bb
+            if summary is not None:
+                said[key] = summary
+            if c["kind"] == "acyclic_function":
+                functions.setdefault(c["metadata"].get("function"), []).append(summary)
         if schema.guarded(c) and not c["contract_complete"]:
             continue  # the parsers take a fast path too, and the blackboard has nothing to say about this one
         routes.setdefault(slot_of(c), []).append(router.route(bb, mode="compile"))
-    return PlanContext(Path(folder), adapters.Loops(folder), routes, tuple(found.contracts))
+    alone = {f: xs[0] for f, xs in functions.items() if xs[0] is not None and all(x is not None and x.digest == xs[0].digest for x in xs)}  # the same in every module
+    return PlanContext(Path(folder), adapters.Loops(folder), routes, tuple(found.contracts), boards, said, {f: s for f, s in alone.items() if s.pure or -1 not in s.writes_args})
 
 
 def load(contracts):
     """The context of a folder of contracts. The engines ask one after the other, and only the first one waits."""
     folder = str(Path(contracts).resolve())
     return _loaded(folder, _stamp(folder))
+
+
+def knowing(make, ctx):
+    """{"summaries": ..., "blackboards": ...}, as far as `make` has parameters of these names. A planner that has none loads the contracts itself and
+    goes on as before. Whoever wants the facts where no parameter leads finds them in `ctx.region(contract).child_summaries`."""
+    try:
+        names = inspect.signature(make).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {k: getattr(ctx, k) for k in ("summaries", "blackboards") if k in names}
 
 
 # -- surveys ------------------------------------------------------------------------------------------------------------------
@@ -162,14 +218,14 @@ def code():
 
 
 def depends(ctx, *survey, **more):
-    """One digest over all that decides what a planner says about a compilation: the code above, both solvers, libevis.so, the contracts, and
-    these files or folders of the survey. An old answer is found for the very same input and for no other."""
+    """One digest over all that decides what a planner says about a compilation: the code above, both solvers, libevis.so, the contracts, what their
+    summaries say, and these files or folders of the survey. An old answer is found for the very same input and for no other."""
     from evis_cache import config
     so = plugin()
     inside = [f for p in map(Path, survey) for f in (sorted(x for x in p.rglob("*") if x.is_file()) if p.is_dir() else [p])]
     # The names of these files have the number of a process in them, so only what is in them counts.
     data = sorted(hashlib.sha256(f.read_bytes()).hexdigest() for f in (*inside, *files(ctx.contracts, "*.jsonl")))
-    return hashlib.sha256(json.dumps([code(), config.solver_fingerprint(), so and _hashed([so]), data, more], sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([code(), config.solver_fingerprint(), so and _hashed([so]), data, ctx.said(), more], sort_keys=True).encode()).hexdigest()
 
 
 def remembered(kind, about, names, work, whole=lambda: True, cache_missing=False):
