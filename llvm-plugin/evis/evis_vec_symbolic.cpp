@@ -13,7 +13,7 @@
 // these are what stops LLVM's own vectorizer. Plain copies that may overlap (LZ77) get a kernel in assembly.
 //
 // WAYS THAT DATA CHOOSES. Where data decides between two ways that meet again within the turn, both are executed and every value
-// behind them is a `select` (vpblendvb). Nothing may happen that the program would not do: there is no form for a division, a
+// behind them is a `select` (vpblendvb). Nothing may happen that the program would not do: there is no form for a division but by a constant, a
 // place that only one way writes ends it, and so does a byte that only one way reads, unless every turn reads it anyway. Tables
 // are read whole, so an index on the way not taken does no harm. Flags such as nsw are never taken over.
 //
@@ -30,6 +30,9 @@
 //
 // SEVERAL LOOPS. In a function with more than one loop the block becomes a function of its own (`lower`, "evis.vec_lanes"). Then the others keep
 // their registers and their place in the cache, and the caller has only the tests and a call.
+//
+// CALLS. A turn may call a small function: evis_vec_callee_inline.cpp goes through it, with the walker of this file. The text of the turn then has the
+// fingerprint of that function ("callees").
 //
 // EXTENSION POINT for Wave F: `Walker::reduction` finds sums and the like. The survey writes them down ("reductions"). No loop is lowered because
 // of them yet, and the text of a turn, which is what gets hashed, does not have them. Nor does it have "access", how each stream is reached.
@@ -71,6 +74,9 @@ namespace evis::vec {
 namespace detail {
 llvm::Function *copyKernel(llvm::Module &M); // evis_vec.cpp needs it too
 }
+using detail::BitopKind;
+using detail::emitBitopsOp;
+using detail::surveyBitopsOp;
 
 // for i in 0 .. rdx: rdi[i] = rdi[i - rsi], one byte after the other, for every distance rsi >= 1. The text is the one that
 // tools/pare_x86_codec_opt/lz77_synth.py makes; tools/pare_opt_x86_ext/proofs.py compares the two and proves it for all lengths.
@@ -345,11 +351,13 @@ enum class Op : uint8_t {
   Concat, // lowest first
   Load,   // memory at A[0], which moves with the turn or depends on data
   Eq, ULt, SLt, Select, UMin, UMax, SMin, SMax,
-  FAdd, FSub, FMul, FDiv, FSqrt, FMA, FPExt, FPTrunc, SIToFP, UIToFP, FCmp
+  FAdd, FSub, FMul, FDiv, FSqrt, FMA, FPExt, FPTrunc, SIToFP, UIToFP, FCmp,
+  BitReverse, Ctlz, Cttz, UAddSat, USubSat, SAddSat, SSubSat, UDiv, URem, SDiv, SRem // in the order of BitopKind. C[0] is the divisor
 };
 const char *const kOpNames[] = {"const", "sym", "init", "start", "turn", "sum", "mul", "and", "or", "xor", "not", "shl", "lshr", "ashr", "zext", "sext",
                                 "ext", "concat", "load", "eq", "ult", "slt", "select", "umin", "umax", "smin", "smax",
-                                "fadd", "fsub", "fmul", "fdiv", "fsqrt", "fma", "fpext", "fptrunc", "sitofp", "uitofp", "fcmp"};
+                                "fadd", "fsub", "fmul", "fdiv", "fsqrt", "fma", "fpext", "fptrunc", "sitofp", "uitofp", "fcmp",
+                                "bitreverse", "ctlz", "cttz", "uadd_sat", "usub_sat", "sadd_sat", "ssub_sat", "udiv", "urem", "sdiv", "srem"};
 
 struct Node {
   Op K;
@@ -465,6 +473,10 @@ struct Terms {
     case Op::Select: R = APIntOps::umax(Of(1), Of(2)); break;
     case Op::UMin: R = APIntOps::umin(Of(0), Of(1)); break;
     case Op::UMax: R = APIntOps::umax(Of(0), Of(1)); break;
+    case Op::Ctlz:
+    case Op::Cttz: R = APInt(W, W); break;
+    case Op::UDiv: R = Of(0).udiv(X->C[0]); break;
+    case Op::URem: R = APIntOps::umin(Of(0), X->C[0] - 1); break;
     default: break;
     }
     if (Given)
@@ -1052,6 +1064,16 @@ struct Walker : Doings {
   SmallVector<std::pair<std::pair<const Instruction *, unsigned>, unsigned>, 8> Ways;
   DenseMap<const Instruction *, unsigned> Met;
 
+  // The functions that this turn goes through in place of calls. What they promise, `nsw` or an `assume`, does not show in a formula, but the proof was made with
+  // it. So their fingerprints are a part of the turn.
+  SmallSetVector<const Function *, 2> Callees;
+  std::unique_ptr<FunctionFingerprint> Prints;
+  std::string printOf(const Function &H) {
+    if (!Prints)
+      Prints = std::make_unique<FunctionFingerprint>(*F.getParent());
+    return Prints->own(H);
+  }
+
   Walker(Terms &T, Function &F, Loop &L) : T(T), F(F), L(L), DL(F.getDataLayout()) {
     for (PHINode &P : L.getHeader()->phis()) {
       Slot S;
@@ -1316,13 +1338,15 @@ struct Walker : Doings {
         Old->Val = V, Old->Word = Val, Old->Byte = I;
       else
         Writes.push_back({A, V, Base, Off + I, Val, I});
-      if (Writes.size() > 64)
-        return no("a turn writes more than 64 bytes");
+      if (Writes.size() > 128) // a matrix of sixteen doubles
+        return no("a turn writes more than 128 bytes");
     }
     return true;
   }
 
   // -- instructions
+
+  using Phis = SmallVector<std::pair<PHINode *, N>, 8>;
 
   N compare(CmpInst::Predicate P, N X, N Y) {
     switch (P) {
@@ -1372,10 +1396,80 @@ struct Walker : Doings {
       return fail("an index that leads from one pointer to another");
     return R;
   }
+  N bitop(const Instruction &I, N X, N Y) { // see evis_vec_bitops.cpp. None of them can trap, so they may stand on a way that a turn does not take
+    std::string No;
+    auto O = surveyBitopsOp(I, No);
+    if (!O)
+      return fail(No);
+    const Op K = Op(unsigned(Op::BitReverse) + unsigned(O->Kind));
+    if (O->Kind >= BitopKind::UDiv)
+      return T.make(K, O->Width, {X}, O->Divisor);
+    return O->Kind >= BitopKind::UAddSat ? T.make(K, O->Width, {X, Y}) : T.make(K, O->Width, {X});
+  }
+  // A function in place of its call: evis_vec_callee_inline.cpp goes through it, and whatever it comes across is done here.
+  struct Lent final : detail::TurnHost {
+    Walker &W;
+    explicit Lent(Walker &W) : W(W) {}
+    static N of(Term X) { return static_cast<N>(X); }
+    static Ends plain(const Phis &P) { return Ends(P.begin(), P.end()); }
+    bool no(const Twine &X) override { return W.no(X); }
+    Term value(Value *V) override { return W.value(V); }
+    bool bound(const Value *V) const override { return W.Env.contains(const_cast<Value *>(V)); }
+    void bind(Value *V, Term X) override {
+      if (X)
+        W.Env[V] = of(X);
+      else
+        W.Env.erase(V);
+    }
+    bool step(Instruction &I) override {
+      if (++W.Executed > 2000 || ++W.Work > 40000)
+        return W.no("a turn is too long");
+      if (I.isTerminator())
+        return true;
+      bool Ok = false;
+      N X = W.compute(I, Ok);
+      if (X)
+        W.Env[&I] = X;
+      return X || Ok || W.no(Twine("an instruction: ") + I.getOpcodeName());
+    }
+    bool arrive(BasicBlock *B, BasicBlock *From, Ends &Now) override {
+      Phis P;
+      const bool Done = W.arrive(B, From, P);
+      Now = plain(P);
+      return Done;
+    }
+    Term known(Term X) override { return W.known(of(X)); }
+    const APInt *number(Term X) const override { return of(X)->isConst() ? &of(X)->C[0] : nullptr; }
+    bool data(Term X) const override { return of(X)->Data; }
+    Term is(Term X, const APInt &K) override { return W.T.eq(of(X), W.T.num(K)); }
+    Term either(Term X, Term Y) override { return W.T.both(Op::Or, of(X), of(Y)); }
+    std::optional<bool> decide(const Instruction *I, Term X) override { return W.decide(I, of(X), true); }
+    bool fork(Term X, function_ref<bool(Ends &)> Yes, function_ref<bool(Ends &)> No, Ends &Last) override {
+      auto Walk = [](function_ref<bool(Ends &)> Go, Phis &P) {
+        Ends E;
+        if (!Go(E))
+          return false;
+        for (auto &[Phi, V] : E)
+          P.push_back({Phi, of(V)});
+        return true;
+      };
+      Phis P;
+      const bool Done = W.fork(of(X), [&](Phis &Q) { return Walk(Yes, Q); }, [&](Phis &Q) { return Walk(No, Q); }, P);
+      Last = plain(P);
+      return Done;
+    }
+  };
   N call(CallBase &C, bool &Ok) {
     auto *I = dyn_cast<IntrinsicInst>(&C);
-    if (!I)
-      return fail("a call");
+    if (!I) {
+      Lent Me(*this);
+      detail::TurnHost::Term R = nullptr;
+      Ok = detail::traceCallee(C, Me, R);
+      if (!Ok)
+        return nullptr;
+      Callees.insert(C.getCalledFunction());
+      return Lent::of(R); // null if it returns nothing
+    }
     auto Arg = [&](unsigned K) { return value(I->getArgOperand(K)); };
     switch (I->getIntrinsicID()) {
     case Intrinsic::assume:
@@ -1449,9 +1543,14 @@ struct Walker : Doings {
     case Intrinsic::smin: return Y ? extremum(I, Op::SMin, X, Y) : nullptr;
     case Intrinsic::smax: return Y ? extremum(I, Op::SMax, X, Y) : nullptr;
     case Intrinsic::usub_sat: // max(x, y) - y
-      return Y && X->Data | Y->Data ? T.sub(T.order(Op::UMax, X, Y), Y) : fail("a saturated count");
+      return Y && X->Data | Y->Data ? T.sub(T.order(Op::UMax, X, Y), Y) : Y ? bitop(*I, X, Y) : nullptr;
     case Intrinsic::uadd_sat: // min(x, ~y) + y
-      return Y && X->Data | Y->Data ? T.add(T.order(Op::UMin, X, T.notOf(Y)), Y) : fail("a saturated count");
+      return Y && X->Data | Y->Data ? T.add(T.order(Op::UMin, X, T.notOf(Y)), Y) : Y ? bitop(*I, X, Y) : nullptr;
+    case Intrinsic::sadd_sat:
+    case Intrinsic::ssub_sat: return Y ? bitop(*I, X, Y) : nullptr;
+    case Intrinsic::bitreverse:
+    case Intrinsic::ctlz:
+    case Intrinsic::cttz: return bitop(*I, X, nullptr);
     case Intrinsic::abs: return X->Data ? T.order(Op::SMax, X, T.sub(T.num(W, 0), X)) : fail("a count without its sign");
     case Intrinsic::bswap: {
       SmallVector<N, 8> P;
@@ -1550,6 +1649,10 @@ struct Walker : Doings {
       if (Y->isConst() && Y->C[0].isAllOnes() && !X->Data && W > 1)
         return T.sub(Y, X);
       return T.both(Op::Xor, X, Y);
+    case Instruction::UDiv:
+    case Instruction::URem:
+    case Instruction::SDiv:
+    case Instruction::SRem: return bitop(I, X, Y);
     case Instruction::Shl: return T.shl(X, Y);
     case Instruction::LShr: return T.lshr(X, Y);
     case Instruction::AShr: return T.ashr(X, Y);
@@ -1574,8 +1677,6 @@ struct Walker : Doings {
   }
 
   // -- ways that data chooses
-
-  using Phis = SmallVector<std::pair<PHINode *, N>, 8>;
 
   // The first block that every way from B to the end of the turn goes through; the header stands for that end. Ways out of the loop
   // do not count. Null if there is a loop inside.
@@ -1861,7 +1962,7 @@ struct Walker : Doings {
 
   // One turn along the chosen way, from the present forms of the slots.
   bool run() {
-    Env.clear(), Cells.clear(), Dead.clear(), Gone.clear(), Writes.clear(), Guards.clear(), Known.clear(), Met.clear(), Looked.clear(), Real.clear(), Early.clear(), Fetched.clear();
+    Env.clear(), Cells.clear(), Dead.clear(), Gone.clear(), Writes.clear(), Guards.clear(), Known.clear(), Met.clear(), Looked.clear(), Real.clear(), Early.clear(), Fetched.clear(), Callees.clear();
     Path = nullptr, Here.clear(), Sure = &Real, Forks = 0;
     Why.clear(), Undecided = false, Executed = 0;
     for (Slot &S : Slots) {
@@ -2119,6 +2220,7 @@ struct Summary {
   int64_t First = 0;
   SmallVector<ReductionSlot, 2> Reductions; // none as long as `explain` refuses them
   SmallSet<unsigned, 4> Sizes;              // bits of everything that the loop reads in one piece
+  SmallVector<std::string, 1> Callees;      // fingerprints of the functions that a turn goes through, in the order in which it meets them
 
   Summary(Walker &W, const Around &At)
       : T(W.T), F(W.F), Header(W.L.getHeader()), Slots(W.Slots), Known(W.Known), Executed(W.Executed), Forks(W.Forks), Reductions(W.Reductions) {
@@ -2134,6 +2236,8 @@ struct Summary {
         if (I.mayReadFromMemory())
           Sizes.insert(isa<LoadInst>(I) ? F.getDataLayout().getTypeSizeInBits(I.getType()).getFixedValue() : 8);
       }
+    for (const Function *H : W.Callees)
+      Callees.push_back(W.printOf(*H));
     Text = print();
   }
   bool ok() const { return Why.empty(); }
@@ -2545,6 +2649,8 @@ struct Summary {
     O["blocks"] = std::move(BlocksJ), O["scratch"] = std::move(ScratchJ), O["outs"] = std::move(OutsJ), O["kept"] = std::move(KeptJ), O["apart"] = std::move(ApartJ);
     O["paged"] = Stop.empty() ? json::Value(nullptr) : json::Value(json::Array{int64_t(Paged), First});
     O["copy"] = Copy;
+    if (!Callees.empty()) // a turn without calls has the text that it always had
+      O["callees"] = json::Array(Callees);
     if (Names) { // values from outside that the loop uses, for whoever reads the loop on his own
       json::Array Live;
       for (auto &[V, X] : Outer)
@@ -2588,7 +2694,7 @@ std::unique_ptr<Summary> understand(Terms &T, Function &F, Loop &L, AAResults &A
   for (BasicBlock *B : L.blocks()) {
     Size += B->size();
     for (Instruction &I : *B)
-      Writes |= isa<StoreInst>(I) || isa<MemIntrinsic>(I);
+      Writes |= isa<StoreInst>(I) || isa<MemIntrinsic>(I) || detail::writesThrough(I);
   }
   if (!Writes || Size > 1500) {
     Why = Writes ? "a large loop" : "writes nothing";
@@ -2650,6 +2756,10 @@ struct Maker {
     auto A = [&](unsigned I) { return Get(X->A[I]); };
     auto R = [&](unsigned I) { return B.CreateBitCast(A(I), reals(X->A[I]->W)); };
     auto Bits = [&](Value *V) { return B.CreateBitCast(V, ints(W)); };
+    if (X->K >= Op::BitReverse) {
+      Value *P = A(0), *Q = X->A.size() > 1 ? A(1) : nullptr;
+      return emitBitopsOp(B, {BitopKind(unsigned(X->K) - unsigned(Op::BitReverse)), W, X->C.empty() ? APInt(W, 0) : X->C[0]}, P, Q);
+    }
     switch (X->K) {
     case Op::Const: return constant(X->C[0]);
     case Op::Sum: {

@@ -3,20 +3,16 @@
 
     python3 -B tools/pare_opt_x86_ext/dynout_isa.py [--no-model] [--trials N] [survey ...]
 
-The executor of these proofs has a formula for all of them already. `install` adds one form of an instruction that it refused: MOVZX from the
-second byte of a register (`movzx edx, dh`), which LLVM likes for the upper half of a mask of 16 bits. What was missing are lines for x86-model: it
-had never been asked about POPCNT, TZCNT, RORX, BZHI, the shifts of BMI2, CMOVcc and a few more, and about no store at all. `against_model` asks
-for all of these. A claim about a store lists every byte that the instruction writes, with its address, in order: nothing is written besides.
+The executor of these proofs has a formula for all of them (`machine.py`), and `meaning.formal` has the lines for x86-model. What stands here are the forms
+that compaction needs, whether a block at hand has them or not, and stores: a claim about a store lists every byte that the instruction writes, with
+its address, in order, and nothing is written besides.
 
 `against_cpu` compares the formulas with this processor, `against_model` and `stores_against_model` this processor with x86-model. Those are
 tests on chosen numbers, no proofs. Every kind of claim is also made with one wrong bit, and then has to be refused.
-
-To be folded into `meaning.py` when the tracks are merged.
 """
 import argparse
 import functools
 import random
-import re
 import sys
 import time
 from pathlib import Path
@@ -28,8 +24,7 @@ if str(ROOT / "tools") not in sys.path:
 import iced_x86 as iced  # noqa: E402
 from pare_opt_x86_ext import kernels, machine, meaning  # noqa: E402
 from pare_opt_x86_ext.machine import X  # noqa: E402
-from pare_x86_core import solver  # noqa: E402
-from pare_x86_core.solver import extract, require  # noqa: E402
+from pare_x86_core.solver import require  # noqa: E402
 
 # What compaction, expansion and copies are made of. These are asked about even if no block at hand has one of them.
 NEEDED = ("popcnt", "tzcnt", "rorx", "vpermd", "vpshufb", "vpunpcklbw", "vpunpckhbw", "vmovq", "vmovd", "vpmovmskb", "vmovmskps", "shrx", "shlx", "bzhi", "vpermps")
@@ -41,88 +36,7 @@ FORMS = ("popcnt eax, ecx", "popcnt rax, rcx", "popcnt eax, dword ptr [rsi]", "t
 STORES = ("vmovq qword ptr [rdx], xmm1", "vmovd dword ptr [rdx], xmm1", "vmovdqu xmmword ptr [rdx], xmm1", "vmovdqu ymmword ptr [rdx], ymm1", "vmovups xmmword ptr [rdx], xmm1",
           "mov byte ptr [rdx], cl", "mov word ptr [rdx], cx", "mov dword ptr [rdx], ecx", "mov qword ptr [rdx], rcx")
 
-_known = meaning.formal
-_SHIFTS = {"rorx": "rorx {}, {}, 13", "shlx": "shlx {}, {}, {}", "shrx": "shrx {}, {}, {}", "sarx": "sarx {}, {}, {}", "bzhi": "bzhi {}, {}, {}"}
-
-
-def lines(m):
-    """[(what, a line of assembly)] over rcx, rdx, r8, r11 for a mnemonic that `meaning.formal` has no line for"""
-    if m in ("popcnt", "tzcnt", "lzcnt", "blsr", "blsi"):
-        return [(m, f"{m} rcx, r8"), (f"{m} of 32 bits", f"{m} ecx, r8d")]
-    if m in _SHIFTS:
-        return [(m, _SHIFTS[m].format("rcx", "r8", "rdx")), (f"{m} of 32 bits", _SHIFTS[m].format("ecx", "r8d", "edx"))]
-    if m.startswith("cmov"):
-        return [(m, f"cmp rcx, r8; {m} rdx, r8"), (f"{m} of 32 bits", f"cmp rcx, r8; {m} edx, ecx")]
-    if m in ("adc", "sbb"):
-        return [(m, f"cmp rcx, r8; {m} rdx, r8")]
-    if m in ("inc", "dec", "not"):
-        return [(m, f"{m} rcx"), (f"{m} of 32 bits", f"{m} ecx")]
-    if m == "xchg":
-        return [(m, "xchg rcx, r8")]
-    if m in ("mul", "imul"):
-        return [(m, f"{m} r8")]
-    return []
-
-
-def formal(mnemonics):
-    """`meaning.formal`, and a line for those that it has none for. Jumps are left to the processor."""
-    out = _known(mnemonics)
-    if "movzx" in mnemonics:
-        out["movzx of the second byte"] = "movzx edx, ch"
-    for m in [m for m, line in out.items() if not line and m not in meaning.MEMORY_OR_CONTROL]:
-        more = dict(lines(m))
-        if more or m[0] == "j":
-            del out[m]
-            out |= more
-    return out
-
-
-SECOND = (iced.Register.AH, iced.Register.BH, iced.Register.CH, iced.Register.DH)
-
-
-def second_byte(rule):
-    """The rule of the executor for MOVZX, and AH, BH, CH, DH as its source: bits 8 to 15 of RAX, RBX, RCX, RDX"""
-    def run(st, ins):
-        if ins.op1_kind != iced.OpKind.REGISTER or ins.op1_register not in SECOND:
-            return rule(st, ins)
-        require(iced.RegisterExt.size(ins.op0_register) == 4, "a second byte goes to 32 bits")
-        st.set_reg(ins.op0_register, X.widen(extract(15, 8, st.reg(iced.RegisterExt.full_register(ins.op1_register))), 24, False))
-        return X._fall(ins)
-    run.second_byte = True
-    return run
-
-
-def aligned(checker):
-    """`meaning.checker`, which chooses an address that is a multiple of 32 for VMOVDQA alone. A row of a table is read with VMOVAPS."""
-    @functools.wraps(checker)
-    def run():
-        mc = checker()
-        if not hasattr(mc._needs_alignment, "aligned"):
-            before = mc._needs_alignment
-            mc._needs_alignment = lambda i: before(i) or i.mnemonic == iced.Mnemonic.VMOVAPS
-            mc._needs_alignment.aligned = True
-        return mc
-    run.aligned = True
-    return run
-
-
-def install():
-    """MOVZX from a second byte, addresses for VMOVAPS, and the lines above for `meaning.against_model`. Returns the mnemonics of `NEEDED` for which the
-    executor has no formula of its own: none."""
-    if not hasattr(meaning.checker, "aligned"):
-        meaning.checker = aligned(meaning.checker)
-    if not hasattr(X._EXEC[iced.Mnemonic.MOVZX], "second_byte"):
-        X._EXEC[iced.Mnemonic.MOVZX] = second_byte(X._EXEC[iced.Mnemonic.MOVZX])
-    meaning.formal = formal
-    return {m for m in NEEDED if getattr(iced.Mnemonic, m.upper()) not in X._EXEC}
-
-
-ADDED = install()
-
-
-def shape(i, text):
-    """`meaning.shape`, which does not know the name that iced-x86 prints for the lowest byte of r8 to r15"""
-    return meaning.shape(i, re.sub(r"\b(r\d+)b\b", r"\1l", text))
+require(all(getattr(iced.Mnemonic, m.upper()) in X._EXEC for m in NEEDED), "machine.py has no rule for one of these")
 
 
 def reached(code):
@@ -150,7 +64,7 @@ def instructions(codes):
     for code in codes:
         for i in reached(code):
             text = show.format(i)
-            key = shape(i, "" if i.mnemonic in meaning.STACK else text)
+            key = meaning.shape(i, "" if i.mnemonic in meaning.STACK else text)
             if key not in seen:
                 seen.add(key)
                 checker.Model(i)  # raises if there is no formula
@@ -265,7 +179,7 @@ def main(argv):
     mnemonics = {x.split()[0] for x in instructions(codes)}
     began, row = time.time(), against_cpu(codes, a.trials)
     print(f"processor: {row['runs']} runs of {row['instructions']} instructions, {len(row['mismatches'])} differ from the formulas, {time.time() - began:.0f} s", *row["mismatches"][:20], sep="\n  ", flush=True)
-    ok = not row["mismatches"] and not ADDED
+    ok = not row["mismatches"]
     if not a.no_model:
         for what, (said, refused) in (("lines", against_model(mnemonics)), ("stores", stores_against_model())):
             for k, why in said.items():

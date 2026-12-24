@@ -1,11 +1,8 @@
 """The instructions that choose between two ways: blends, comparisons into masks, minima and maxima of whole numbers.
 
-`proofs.py` calls `install`. A rule from here is used where the executor has none; where it has one, that one stays, and `agree` proves
-with both solvers that the two say the same for all inputs. The rules are written on purpose in another way than the ones that exist: a
+The executor has a rule for each of them (`machine.py`). `agree` proves with both solvers that it says the same as the one from here, for all inputs. The rules are written on purpose in another way than the ones that exist: a
 blend is masks with `and` and `or`, "less" is the sign of a difference with one more bit, "equal" is a difference without a bit. So the
-agreement of the two says something. `meaning.py` compares whatever is installed with this processor and with x86-model.
-
-To be folded into `machine.py` when the tracks are merged.
+agreement of the two says something. `meaning.py` compares the rules in use with this processor and with x86-model.
 """
 import iced_x86 as iced
 import z3 as z
@@ -81,15 +78,7 @@ def rules():
 RULES = rules()
 
 
-def install():
-    """The mnemonics that had no rule before and have one from here now"""
-    new = {m for m in RULES if m not in X._EXEC}
-    for m in new:
-        X._EXEC[m] = RULES[m]
-    return new
-
-
-ADDED = install()
+solver.require(all(m in X._EXEC for m in RULES), "machine.py has no rule for one of these")
 
 
 # -- the same as what was there -------------------------------------------------------------------------------------------

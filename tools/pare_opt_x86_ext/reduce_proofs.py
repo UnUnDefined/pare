@@ -42,7 +42,7 @@ MOST = 4  # reductions in one loop
 WIDTHS = (8, 16, 32, 64)
 LANES = (4, 8, 16, 32)
 ARGS = proofs.ARGS
-HERE = (*proofs.HERE, Path(__file__), Path(proofs.__file__), Path(reduce_isa.__file__))
+HERE = proofs.HERE
 
 
 # -- the operations ---------------------------------------------------------------------------------------------------------
@@ -273,7 +273,7 @@ def check(contract, about, text):
 
 def turn(contract, about, text):
     """(evidence, None) or (None, why not). What was proved is remembered, together with every file that has a part in it."""
-    path = proofs._place("reduce turn", [contract, about, text], [*HERE, *planner.files()])
+    path = proofs._place("reduce turn", [contract, about, text, *planner.settings()], [*HERE, *planner.files()])
     if (row := proofs.reread(path)) is not None:
         return row, None
     facts, why, _ = check(contract, about, text)

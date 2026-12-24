@@ -16,15 +16,12 @@ both solvers are asked about single bytes. The counterexample queries, all of wh
 What a turn loads and stores is read from the turn itself, never from the block or from what the plugin says about its strategy. One thing is
 allowed on top: a block may load bytes between two that the turns load, if fewer than 16 of them lie in between and the step is at most 16.
 Such a byte is in a page that the loop uses, and `stream` proves that it changes nothing. `loaded` says for which streams.
-
-To be folded into `proofs.py` when the tracks are merged.
 """
 import hashlib
-from pathlib import Path
 
 import z3 as z
 
-from pare_opt_x86_ext import machine, proofs, strided_isa, turns
+from pare_opt_x86_ext import machine, proofs, turns
 from pare_opt_x86_ext.machine import I
 from pare_x86_core import solver
 from pare_x86_core.solver import bv, conj, disj, extract, require
@@ -33,9 +30,8 @@ NEAR, FAR = proofs.MOST, 1 << 50  # turns: `turnsOf` in the plugin
 FAR_STEP = 64  # with a larger step it is FAR
 LONGEST_STEP = 4096  # `kLongestStep` in the plugin
 FRAME = 16  # the largest step whose gaps a block may load
-STACK = 4088  # bytes that a block may use there
 AROUND = 4096  # so far outside of a stream the executor lets the code go, for the solvers to say no
-HERE = (*proofs.HERE, Path(strided_isa.__file__), Path(__file__))
+HERE = proofs.HERE
 
 
 # -- which bytes --------------------------------------------------------------------------------------------------------
@@ -398,8 +394,6 @@ def _instrumented(turn, lanes):
                 lo, hi = proofs.extent(s, lanes)
                 around = ((lo - AROUND, hi + AROUND),)
                 more.update(writable=True, reads=around, writes=around)
-            elif name == "stack":  # a block for many turns keeps more there. Below a page nobody has to touch the stack step by step
-                base, size = base + bv(size) - bv(STACK), STACK
             return I.Region(name, base, size, **more)
     Exact.Bounded = Bounded
     return Exact
@@ -411,17 +405,17 @@ _far.MOST = FAR
 
 
 def block_queries(turn, spec, code):
+    """As loose as `machine.Z3` is at the moment, see `proofs.conclude_block`"""
     _private.I = _instrumented(turn, spec["lanes"])
     try:
-        return _private.block_queries(turn, spec, code)
+        return _private._block_queries(turn, spec, code)
     finally:
         _private.I = I
 
 
 def block(text, spec, code):
     about = {"code": hashlib.sha256(code).hexdigest(), "lanes": spec["lanes"]}
-    return proofs.remembered(f"strided block {spec['name']}", [text, spec, about["code"]],
-                             lambda: solver.conclude(spec["name"], lambda: block_queries(turns.Turn(text), spec, code), about, budget_ms=proofs.BUDGET_MS), HERE)
+    return proofs.remembered(f"strided block {spec['name']}", [text, spec, about["code"]], lambda: proofs.conclude_block(text, spec, code, about, block_queries), HERE)
 
 
 # -- the conditions in front --------------------------------------------------------------------------------------------

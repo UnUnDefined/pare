@@ -25,17 +25,6 @@ using namespace llvm;
 
 namespace evis::vec::detail {
 
-// These two, and the functions that are not static, are repeated word for word where they are used: evis_vec.h is frozen.
-enum class BitopKind : uint8_t { BitReverse, Ctlz, Cttz, UAddSat, USubSat, SAddSat, SSubSat, UDiv, URem, SDiv, SRem };
-struct BitopsOp {
-  BitopKind Kind;
-  unsigned Width;
-  APInt Divisor; // of the last four. For the others 0
-};
-std::optional<BitopsOp> surveyBitopsOp(const Instruction &I, std::string &Why);
-Value *emitBitopsOp(IRBuilder<> &B, const BitopsOp &Op, Value *X, Value *Y);
-unsigned bitopsSamples(Module &M);
-
 namespace {
 
 using IR = IRBuilder<>;

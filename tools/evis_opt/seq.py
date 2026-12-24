@@ -72,15 +72,18 @@ def parsers(ctx, survey, out, workers):
     names, hooks = loops_of(ctx, "parsers", where)
     if not names:
         return []
+    # EVIS_PARSER_BITS=1 (else 0): also 64 turns at a time for loops with a few bits of state, `seq_parser_bits`. 11 to 17 times as fast on whole buffers, but the real
+    # parsers of the corpus call such loops for short texts and got slower: docs/wave_d04_parser_skip_report.md
+    bits = _context.switch("EVIS_PARSER_BITS", False)
 
     def work(missing):
         from pare_opt_parsers import plan, proofs
         proofs.JOBS, left = workers, set(missing)
-        entries, evidence, _ = plan.make(ctx.contracts, where, workers=workers, only=lambda c: _context.slot_of(c) in left, **_context.knowing(plan.make, ctx))
+        entries, evidence, _ = plan.make(ctx.contracts, where, workers=workers, only=lambda c: _context.slot_of(c) in left, blocks=bits, **_context.knowing(plan.make, ctx))
         return _context.by_loop(hooked(entries, hooks), evidence)
 
     from pare_opt_parsers import kernels as texts
-    entries, evidence = _context.together(_context.remembered("evis-opt-parsers", lambda: _context.depends(ctx, where), names, work, cache_missing=True))
+    entries, evidence = _context.together(_context.remembered("evis-opt-parsers" + "-bits" * bits, lambda: _context.depends(ctx, where), names, work, cache_missing=True))
     texts.write_plan(out / "parsers.json", entries)
     (out / "parsers.proofs.json").write_text(json.dumps(evidence))
     return adapters.from_parsers(out / "parsers.json", ctx.loops)

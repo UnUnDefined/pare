@@ -9,7 +9,6 @@ EVIS_NO_PROOF_CACHE=1 proves everything anew.
 import collections
 import ctypes
 import dataclasses
-import fcntl
 import functools
 import json
 import mmap
@@ -31,33 +30,17 @@ sys.path.insert(0, str(TOOLS))
 
 BASE = ROOT / "target/wg-t1-test"
 PLUGIN = ROOT / "llvm-plugin"
-os.environ["EVIS_PLUGIN"] = str(BASE / "libevis.so")
 
-import z3 as z  # noqa: E402
 from evis_opt import arbiter, plan_schema  # noqa: E402
+from evis_test_plugin import evis  # noqa: E402
 from pare_contract import region as regions  # noqa: E402
 from pare_opt_parsers import kernels, subset_scan, subset_scan_proofs as proofs  # noqa: E402
 from pare_opt_parsers.state_skip import lean, members  # noqa: E402
 from pare_opt_x86.planner import No  # noqa: E402
-from pare_x86_core import elf, solver  # noqa: E402
+from pare_x86_core import solver  # noqa: E402
 
 once = functools.lru_cache(None)
 CPU, PROVED, REFUTED = "raptorlake", proofs.PROVED, proofs.REFUTED
-
-# What WG-G.1 has to put into evis_seq.cpp and evis_plan.cpp. Here it goes into a copy of the tree that git ignores. (file, what is there, what will be there)
-WIRING = [
-    ("evis/evis_seq.cpp", "void emitParserKernels(Module &M);\n",
-     "void emitParserKernels(Module &M);\n"
-     "bool lowerSubsetScan(LoopSite &S);                                     // evis_seq_subset_scan.cpp\n"
-     "void surveySubsetScan(Function &F, StringRef Print, StringRef OutDir); // the same\n"
-     "void emitSubsetWidenKernel(Module &M);                                 // the same\n"),
-    ("evis/evis_seq.cpp", "    Done = detail::lowerParserBits(S);\n",
-     "    Done = detail::lowerParserBits(S);\n  else if (E.Kind == \"seq_subset_scan\")\n    Done = detail::lowerSubsetScan(S);\n"),
-    ("evis/evis_seq.cpp", "    Functions[F.getName().str()] = FP.own(F);\n",
-     "    Functions[F.getName().str()] = FP.own(F), detail::surveySubsetScan(F, FP.own(F), EvisConfig::get().Survey);\n"),
-    ("evis/evis_seq.cpp", "  detail::emitParserKernels(M);\n", "  detail::emitParserKernels(M);\n  detail::emitSubsetWidenKernel(M);\n"),
-    ("evis/evis_plan.cpp", 'return Kind == "seq_crc32c_step" ||', 'return Kind == "seq_crc32c_step" || Kind == "seq_subset_scan" ||'),
-]
 
 
 def run(cmd, env=None, ok=True):
@@ -71,33 +54,6 @@ def run(cmd, env=None, ok=True):
 @once
 def sysroot():
     return run(["rustc", "--print", "sysroot"]).stdout.strip()
-
-
-@once
-def evis(sanitize=False):
-    """libevis.so with every file of this checkout, and `WIRING` in a copy of two of them"""
-    here = BASE / "tree/llvm-plugin"
-    files = {str(f.relative_to(PLUGIN)): f.read_bytes() for d in ("evis", "src", "include") for f in (PLUGIN / d).iterdir() if f.is_file()}
-    files |= {f: (PLUGIN / f).read_bytes() for f in ("build_evis.sh", "fetch_headers.sh")}
-    for name, old, new in WIRING:
-        text = files[name].decode()
-        if new not in text:  # else it is there already
-            if text.count(old) != 1:
-                raise AssertionError(f"{name}: WIRING does not fit any more: {old!r}")
-            files[name] = text.replace(old, new).encode()
-    BASE.mkdir(parents=True, exist_ok=True)
-    with open(BASE / "lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)  # another part of these tests may be at it
-        for f, b in files.items():
-            if not (here / f).exists() or (here / f).read_bytes() != b:
-                (here / f).parent.mkdir(parents=True, exist_ok=True)
-                (here / f).write_bytes(b)
-                (here / f).chmod(0o755 if f.endswith(".sh") else 0o644)
-        more = {"SANITIZE": "1"} if sanitize else {}
-        r = run(["bash", here / "build_evis.sh", BASE], {"EVIS_BUILD_JOBS": os.environ.get("EVIS_WORKERS", "1"), "RUSTUP_TOOLCHAIN": os.environ.get("RUSTUP_TOOLCHAIN", ""), **more}, ok=False)
-    if r.returncode or "warning" in r.stderr:
-        raise AssertionError(r.stderr[-4000:])
-    return Path(r.stdout.split()[-1])
 
 
 def llvm(name, *args, env=None, ok=True):
@@ -814,7 +770,7 @@ class Refused(unittest.TestCase):
         self.assertIn("copies in another way", said("c_decode", copy="none"))
         self.assertIn("copies in another way", said("c_width", copy="copy1"))
         self.assertIn("another kernel that widens", said("c_decode", widen="evis_seq_widen1to4_0000000000000000"))
-        self.assertIn("another kernel that widens", said("c_decode", widen=None))
+        self.assertRaises(plan_schema.PlanError, said, "c_decode", widen=None)
         for peel in (-1, 65, 1 << 40):
             self.assertIn("no such number of turns", said("d_token", peel=peel))
             self.assertIn("no such number of turns", said("d_widen", peel=peel))

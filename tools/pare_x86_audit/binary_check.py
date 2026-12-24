@@ -538,6 +538,19 @@ def _move_low(width):
     return run
 
 
+def _crc32(st, ins):
+    """The manual's words: both operands bit-reflected, the remainder modulo 0x11EDC6F41, reflected back. Reflecting
+    everything once more leaves a division from the lowest bit up."""
+    bits = X.op_bits(ins, 1)
+    crc = extract(31, 0, X.read_op(st, ins, 0, X.op_bits(ins, 0)))
+    data = X.read_op(st, ins, 1, bits)
+    rest = z.ZeroExt(32, data) ^ z.ZeroExt(bits, crc)
+    for i in range(bits):
+        rest = rest ^ (z.SignExt(bits + 31, extract(i, i, rest)) & bv(1 << i | 0x82F63B78 << i + 1, bits + 32))
+    X.write_op(st, ins, z.ZeroExt(X.op_bits(ins, 0) - 32, extract(bits + 31, bits, rest)))
+    return X._fall(ins)
+
+
 def _insert(width):
     def run(st, ins):
         at = ins.op_count - 2
@@ -707,6 +720,8 @@ def _install():
             m = getattr(_M, prefix + name, None)
             if m is not None:
                 table.setdefault(m, handler)
+    table.setdefault(_M.VMOVSD, _move_low(64))  # without a V this mnemonic is a string instruction too
+    table.setdefault(_M.CRC32, _crc32)
 
 
 _install()
@@ -748,6 +763,8 @@ def forms():
     out += ["vpshuflw ymm3, ymm9, 0x1b", "vpshufhw ymm3, ymm9, 0x72", "vptest ymm3, ymm9", "vmovmskps ebx, ymm9", "vpmovzxbd ymm3, xmm9", "vpmovsxdq ymm3, xmm9", "vpmovzxwd ymm3, xmm9", "vpsraw ymm3, ymm9, 5"]
     out += [f"{op} ymm3, {x}, {n}" for op in ("vpermq", "vpermpd") for x in ("ymm9", mem(256)) for n in (0x1b, 0xd8, 0x4e)] + ["vpblendd xmm3, xmm1, xmm2, 5", "vpblendd ymm3, ymm1, ymm2, 0xa6"]
     out += ["vinsertf128 ymm3, ymm1, xmm2, 1", "vextractf128 xmm3, ymm9, 1", f"vbroadcastf128 ymm3, {mem(128)}", "vbroadcastss ymm3, xmm9", "vbroadcastsd ymm3, xmm9", f"vbroadcastss xmm3, {mem(32)}"]
+    out += [f"vmovsd xmm3, {mem(64)}", f"vmovsd {mem(64)}, xmm9", "vmovsd xmm3, xmm1, xmm9"]
+    out += [f"crc32 {to}, {x}" for to, sizes in (("ebx", (8, 16, 32)), ("rbx", (8, 64))) for n in sizes for x in (regs[n][1], mem(n))]
     return out
 
 

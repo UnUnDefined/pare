@@ -5,9 +5,10 @@
 
     Context    blackboards, summaries and their digest in `_context.PlanContext`, and planners that take them or do not
     Adapters   the candidates of Wave G, and the front of a scan
-    Router     every loop that a planner of Wave G can take is asked about. Each suite of Wave G brings its own library and its own process
-    Callees    loops that call a function: turn, machine code, results. The library has `WIRING` in it, which WG-G.1 has to bring
+    Router     every loop that a planner of Wave G can take is asked about. Each suite of Wave G in its own process
+    Callees    loops that call a function: turn, machine code, results.
     Refused    what may not stand in place of its call, and turns with something wrong in them
+    Audit      F-01 to F-07 of the review of this work: what once got through
     Sanitized  the same loops with a library that watches its memory
 
 Classes do not depend on each other and may run side by side: the library is built once, under a lock.
@@ -32,133 +33,19 @@ ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
 BASE = ROOT / "target/wg-5-test"
-PLUGIN = ROOT / "llvm-plugin"
-SOURCE = PLUGIN / "evis/evis_vec_callee_inline.cpp"
-WAVE = sys.argv[1:2] == ["--wave"]  # then this process belongs to a suite of Wave G and to its library
-if not WAVE:
-    os.environ["EVIS_PLUGIN"] = str(BASE / "libevis.so")  # `kernels.survey` asks it which sources a survey is from
 
 import test_evis_vec_plugin as T  # noqa: E402  how `opt` runs with the library
 from evis_contract import blackboard, summaries, summary_verify  # noqa: E402
-from evis_opt import _context, adapters, arbiter, types, vec  # noqa: E402
+from evis_opt import _context, adapters, arbiter, plan_schema, types, vec  # noqa: E402
 from evis_opt.types import CostVector, LoopFacts, OptCandidate  # noqa: E402
+from evis_test_plugin import evis  # noqa: E402
 from pare_contract import region as regions  # noqa: E402
-from pare_opt_x86_ext import kernels, machine, planner  # noqa: E402
+from pare_opt_x86_ext import kernels, machine, planner, strided_planner  # noqa: E402
 
-if not WAVE:
-    machine.OUT = BASE / "proofs"
 once = functools.lru_cache(None)
 EARLY = "optimizer_early"
 
-# What WG-G.1 has to do in evis_vec_symbolic.cpp, which another track owns. Here it is done to a copy that git ignores.
-DECLARED = re.search(r"// >>> [^\n]*\n(.*?)// <<<", SOURCE.read_text(encoding="utf-8"), re.S)[1]
-WIRING = {
-    "evis_vec_symbolic.cpp": [
-        ("llvm::Function *copyKernel(llvm::Module &M); // evis_vec.cpp needs it too\n}\n", "llvm::Function *copyKernel(llvm::Module &M); // evis_vec.cpp needs it too\n" + DECLARED + "}\n"),
-        ("  N call(CallBase &C, bool &Ok) {\n    auto *I = dyn_cast<IntrinsicInst>(&C);\n    if (!I)\n      return fail(\"a call\");\n", """  // A function in place of its call: evis_vec_callee_inline.cpp goes through it, and whatever it comes across is done here.
-  struct Lent final : detail::TurnHost {
-    Walker &W;
-    explicit Lent(Walker &W) : W(W) {}
-    static N of(Term X) { return static_cast<N>(X); }
-    static Ends plain(const Phis &P) { return Ends(P.begin(), P.end()); }
-    bool no(const Twine &X) override { return W.no(X); }
-    Term value(Value *V) override { return W.value(V); }
-    bool bound(const Value *V) const override { return W.Env.contains(const_cast<Value *>(V)); }
-    void bind(Value *V, Term X) override {
-      if (X)
-        W.Env[V] = of(X);
-      else
-        W.Env.erase(V);
-    }
-    bool step(Instruction &I) override {
-      if (++W.Executed > 2000 || ++W.Work > 40000)
-        return W.no("a turn is too long");
-      if (I.isTerminator())
-        return true;
-      bool Ok = false;
-      N X = W.compute(I, Ok);
-      if (X)
-        W.Env[&I] = X;
-      return X || Ok || W.no(Twine("an instruction: ") + I.getOpcodeName());
-    }
-    bool arrive(BasicBlock *B, BasicBlock *From, Ends &Now) override {
-      Phis P;
-      const bool Done = W.arrive(B, From, P);
-      Now = plain(P);
-      return Done;
-    }
-    Term known(Term X) override { return W.known(of(X)); }
-    const APInt *number(Term X) const override { return of(X)->isConst() ? &of(X)->C[0] : nullptr; }
-    bool data(Term X) const override { return of(X)->Data; }
-    Term is(Term X, const APInt &K) override { return W.T.eq(of(X), W.T.num(K)); }
-    Term either(Term X, Term Y) override { return W.T.both(Op::Or, of(X), of(Y)); }
-    std::optional<bool> decide(const Instruction *I, Term X) override { return W.decide(I, of(X), true); }
-    bool fork(Term X, function_ref<bool(Ends &)> Yes, function_ref<bool(Ends &)> No, Ends &Last) override {
-      auto Walk = [](function_ref<bool(Ends &)> Go, Phis &P) {
-        Ends E;
-        if (!Go(E))
-          return false;
-        for (auto &[Phi, V] : E)
-          P.push_back({Phi, of(V)});
-        return true;
-      };
-      Phis P;
-      const bool Done = W.fork(of(X), [&](Phis &Q) { return Walk(Yes, Q); }, [&](Phis &Q) { return Walk(No, Q); }, P);
-      Last = plain(P);
-      return Done;
-    }
-  };
-  N call(CallBase &C, bool &Ok) {
-    auto *I = dyn_cast<IntrinsicInst>(&C);
-    if (!I) {
-      Lent Me(*this);
-      detail::TurnHost::Term R = nullptr;
-      Ok = detail::traceCallee(C, Me, R);
-      return Ok ? Lent::of(R) : nullptr;
-    }
-"""),
-        ("  using Phis = SmallVector<std::pair<PHINode *, N>, 8>;\n", ""),
-        ("  // -- instructions\n\n  N compare(", "  // -- instructions\n\n  using Phis = SmallVector<std::pair<PHINode *, N>, 8>;\n\n  N compare("),
-        ("      Writes |= isa<StoreInst>(I) || isa<MemIntrinsic>(I);\n", "      Writes |= isa<StoreInst>(I) || isa<MemIntrinsic>(I) || detail::writesThrough(I);\n"),
-        # a matrix of sixteen doubles
-        ("      if (Writes.size() > 64)\n        return no(\"a turn writes more than 64 bytes\");", "      if (Writes.size() > 128)\n        return no(\"a turn writes more than 128 bytes\");"),
-    ],
-}
-
-
-def glued(name, text):
-    for old, new in WIRING.get(name, ()):
-        if text.count(old) != 1:
-            raise AssertionError(f"{name}: this has to stand there once: {old}")
-        text = text.replace(old, new)
-    return text
-
-
-@once
-def evis(sanitize=False):
-    """libevis.so with every file of this checkout and `WIRING`. A warning is an error."""
-    import fcntl
-    here = BASE / "tree/llvm-plugin"
-    here.mkdir(parents=True, exist_ok=True)
-    with open(BASE / "tree/lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        files = {str(f.relative_to(PLUGIN)): f.read_bytes() for d in ("evis", "src", "include") for f in (PLUGIN / d).iterdir() if f.is_file()}
-        files |= {f: (PLUGIN / f).read_bytes() for f in ("build_evis.sh", "fetch_headers.sh")}
-        files |= {f"evis/{n}": glued(n, files[f"evis/{n}"].decode()).encode() for n in WIRING}
-        for f, b in files.items():
-            if not (here / f).exists() or (here / f).read_bytes() != b:
-                (here / f).parent.mkdir(parents=True, exist_ok=True)
-                (here / f).write_bytes(b)
-                (here / f).chmod(0o755 if f.endswith(".sh") else 0o644)
-        env = {"EVIS_BUILD_JOBS": os.environ.get("EVIS_WORKERS", "1"), "RUSTUP_TOOLCHAIN": os.environ.get("RUSTUP_TOOLCHAIN", ""), **({"SANITIZE": "1"} if sanitize else {})}
-        r = T.run(["bash", here / "build_evis.sh", BASE], env, ok=False)
-    if r.returncode or "warning" in r.stderr:
-        raise AssertionError(r.stderr[-6000:])
-    return Path(r.stdout.split()[-1])
-
-
-if not WAVE:
-    T.evis, T.WORK = evis, BASE / f"work-{os.getpid()}"
+T.WORK = BASE / f"work-{os.getpid()}"
 
 
 # -- loops that call -------------------------------------------------------------------------------------------------------------------
@@ -343,7 +230,7 @@ class Context(unittest.TestCase):
         self.assertEqual(_context.knowing(lambda *a, **k: 0, ctx), {})  # whoever takes everything has not said that it knows what this is
         got, real = [], planner.make
 
-        def make(contracts, survey, workers=None, only=None, force=None, summaries=None, blackboards=None):
+        def make(contracts, survey, workers=None, only=None, force=None, summaries=None, blackboards=None, turn_of=None):
             got.append((summaries, blackboards))
             return real(contracts, survey, workers, lambda x: False, force)
         with mock.patch.object(planner, "make", make), mock.patch.object(_context, "remembered", lambda kind, about, names, work, **k: work(names)):
@@ -364,8 +251,9 @@ class Adapters(unittest.TestCase):
         """Each takes its own kind with all that the plugin asks for, and nothing else"""
         a = self.candidate
         for take, engine, kind, params, front in WAVE_G:
-            with self.subTest(take.__name__), mock.patch.dict(types.PLACES, {("evis_seq", "subset_scan"): PLACE("seq_subset_scan"), ("evis_seq", "varint_decode"): PLACE("seq_varint_decode")}):
-                good = a(engine, kind, params)
+            with self.subTest(take.__name__):
+                good = a(engine, kind, params, **({} if kind == "subset_scan" else {"short_exit_uops": front}))
+                self.assertEqual(plan_schema._bad_params(types.PLACES[engine, kind][2], params), None)
                 (c,) = take([good])
                 self.assertEqual((c.params, c.proof_id, c.cost.short_exit_uops), (good.params, good.proof_id, front))
                 for k in params:
@@ -395,13 +283,13 @@ class Adapters(unittest.TestCase):
                 self.assertRaises(adapters.AdapterError, adapters.from_callee_vec, path)
 
 
-PLACE = lambda kind: ("stage2_lowering", "seq", kind)  # noqa: E731  what WG-G.1 adds to types.PLACES
-SCAN, SUM, STORE = {"loads": [0], "class": "table", "tables": "00", "set": "20", "copy": False, "min": 32}, {"loads": [0], "sink": "sum", "width": 8, "kernel": "k", "min": 16}, {"loads": [0], "sink": "decode_u64", "width": 8, "kernel": "k", "min": 16}
+SCAN = {"loads": ["4:0"], "class": "nib", "tables": ["00" * 16], "set": "f" * 60 + "0000", "copy": "none", "min": 32}
+SUM, STORE = ({"loads": ["4:0"], "sink": sink, "width": 64, "kernel": "5" * 64, "min": 16} for sink in ("sum_add", "decode_u64"))
 TURN = {"lanes": 8, "turn_sha256": "3" * 64, "min": 16}
 WAVE_G = (  # adapter, engine, kind, what the plugin asks for, uops of a run that is too short
     (adapters.from_subset_scan, "evis_seq", "subset_scan", SCAN, 2),
-    (adapters.from_varint, "evis_seq", "varint_decode", SUM, 2),
-    (adapters.from_varint, "evis_seq", "varint_decode", STORE, 6),
+    (adapters.from_varint, "evis_seq", "varint_decode", SUM, 3),
+    (adapters.from_varint, "evis_seq", "varint_decode", STORE, 9),
     (adapters.from_coldexit, "evis_vec", "lanes", {**TURN, "cold": {"exits": 1}, "again": 0}, None),
     (adapters.from_dynout, "evis_vec", "lanes", {**TURN, "dynout": {"mode": "filter"}}, None),
 )
@@ -410,7 +298,7 @@ WAVE_G = (  # adapter, engine, kind, what the plugin asks for, uops of a run tha
 # -- Router -------------------------------------------------------------------------------------------------------------------------------
 
 def wave(suite):
-    """What the library of a Wave G suite can take, against what the router asks. The suites do not go together in one process."""
+    """What the library of a Wave G suite can take, against what the router asks. Each in a process of its own."""
     asked = {"dynout": "vec.dynout", "coldexit": "vec.coldexit", "varint": "seq.varint", "subset": "seq.subset_scan"}[suite]
     seen = []  # (contracts, {(function, header)})
     if suite == "dynout":
@@ -597,7 +485,7 @@ class Callees(unittest.TestCase):
         other["outs"][0]["elements"][:2] = [[a, q], [b, p]]
         next(n for n in sign["nodes"] if n["op"] == "fsub")["op"] = "fadd"
         for text, fine in ((right, True), (other, False), (sign, False)):
-            self.assertEqual(vec.one_proof(("block", (json.dumps(text), spec, code)))["proved"], fine)
+            self.assertEqual(strided_planner.one_proof(("block", (json.dumps(text), spec, code)))["proved"], fine)
 
     def turn(self, name, change=None, which="calls"):
         """`planner.one_turn` or what `vec` has in its place, without a cache. `change` may spoil the turn"""
@@ -740,6 +628,162 @@ class Refused(unittest.TestCase):
             self.assertEqual(self.turn(f, change), (None, why), f)
 
 
+# -- Audit --------------------------------------------------------------------------------------------------------------------------------
+
+AUDIT = """target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+@changes = internal global [2 x i32] [i32 5, i32 6]
+@stays = internal constant [2 x i32] [i32 5, i32 6]
+declare void @llvm.assume(i1)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)
+define internal %s #1 {
+%s
+}
+define void @f(ptr noalias noundef %%d, ptr noalias noundef %%s, i64 noundef %%n) #0 {
+entry:
+  %%some = icmp ne i64 %%n, 0
+  br i1 %%some, label %%loop, label %%end
+loop:
+  %%i = phi i64 [ 0, %%entry ], [ %%next, %%loop ]
+  %%from = getelementptr inbounds i32, ptr %%s, i64 %%i
+  %%to = getelementptr inbounds i32, ptr %%d, i64 %%i
+%s
+  %%next = add i64 %%i, 1
+  %%more = icmp ult i64 %%next, %%n
+  br i1 %%more, label %%loop, label %%end
+end:
+  ret void
+}
+@keep = global ptr @f
+attributes #0 = { nounwind "target-cpu"="x86-64-v3" }
+attributes #1 = { noinline nounwind %s }
+!0 = !{}
+!1 = !{i32 0, i32 1000}
+"""
+
+
+def calling(body, how="value", more="", load="!noundef !0"):
+    """A loop that calls @h. With `value` that is i32 h(i32 %x), else void h(ptr %to, ptr %from). The loop stores something itself, or nobody would look at it if the
+    call is refused."""
+    if how == "value":
+        return AUDIT % ("i32 @h(i32 noundef %x)", body, f"  %x = load i32, ptr %from, align 4, {load}\n  %y = call i32 @h(i32 noundef %x)\n  store i32 %y, ptr %to, align 4", more)
+    return AUDIT % ("void @h(ptr noundef %to, ptr noundef %from)", body, "  store i32 1, ptr %to, align 4\n  call void @h(ptr noundef %to, ptr noundef %from)", more)
+
+
+class Audit(unittest.TestCase):
+    def seen(self, text):
+        """(module of the survey, its only loop, path of the source)"""
+        d = T.fresh(f"audit{len(list(T.WORK.glob('audit*')))}")
+        (d / "in.ll").write_text(text)
+        (d / "survey").mkdir()
+        T.llvm("opt", f"-load-pass-plugin={evis()}", "-passes=evis-survey", "-disable-output", d / "in.ll", env={"EVIS_SURVEY": d / "survey", "EVIS_SURVEY_ENGINES": "vec"})
+        (m,) = kernels.survey(d / "survey/vec")
+        (x,) = m["loops"]
+        return m, x, d / "in.ll"
+
+    def refused(self, text, why):
+        x = self.seen(text)[1]
+        self.assertNotIn("turn", x)
+        self.assertEqual(x["why"], why)
+
+    def test_f01_a_promise_in_the_function(self):
+        """Another flag or another assumption in the function: the caller reads the same and the formula is the same, but the turn is another one, and an old plan does nothing.
+        Whoever proved the turn may have used that promise."""
+        copy = "  %%y = load i32, ptr %%from, align 4\n  call void @llvm.%s.p0.p0.i64(ptr align 4 %%to, ptr align 4 %%from, i64 4, i1 false)\n  %%z = add i32 %%y, 7\n  store i32 %%z, ptr %%to, align 4\n  ret void"
+        some = {
+            "nsw": ("  %y = add nsw i32 %x, 7\n  ret i32 %y", "  %y = add i32 %x, 7\n  ret i32 %y", "value"),
+            "nuw": ("  %y = mul nuw i32 %x, 3\n  ret i32 %y", "  %y = mul i32 %x, 3\n  ret i32 %y", "value"),
+            "exact": ("  %y = lshr exact i32 %x, 3\n  ret i32 %y", "  %y = lshr i32 %x, 3\n  ret i32 %y", "value"),
+            "disjoint": ("  %y = or disjoint i32 %x, 4096\n  ret i32 %y", "  %y = or i32 %x, 4096\n  ret i32 %y", "value"),
+            "assume": ("  %c = icmp ult i32 %x, 9\n  call void @llvm.assume(i1 %c)\n  %y = add i32 %x, 7\n  ret i32 %y", "  %c = icmp ult i32 %x, 9\n  %y = add i32 %x, 7\n  ret i32 %y", "value"),
+            "range": ("  %y = load i32, ptr %from, align 4, !range !1\n  store i32 %y, ptr %to, align 4\n  ret void", "  %y = load i32, ptr %from, align 4\n  store i32 %y, ptr %to, align 4\n  ret void", "pointers"),
+            "memcpy": (copy % "memcpy", copy % "memmove", "pointers"),
+        }
+        for name, (promise, plain, how) in some.items():
+            with self.subTest(name):
+                (a, x, _), (b, y, source) = (self.seen(calling(body, how)) for body in (promise, plain))
+                self.assertEqual(a["functions"]["f"], b["functions"]["f"])  # nothing to see from outside
+                one, two = (json.loads(m["turns"][z["turn"]]["text"]) for m, z in ((a, x), (b, y)))
+                self.assertNotEqual(one.pop("callees"), two.pop("callees"))
+                self.assertEqual(one, two)
+                self.assertNotEqual(x["turn"], y["turn"])
+                lanes = max(T.lanes_in(b["turns"][y["turn"]]))
+                for turn, action in ((y["turn"], "lowered"), (x["turn"], "skipped")):
+                    chosen = [T.entry("f", b["functions"]["f"], y["header"], "vec_lanes", lanes=lanes, turn_sha256=turn)]
+                    _, said = T.rewrite(source, "evis-lower", f"{name}.{action}", T.plan(f"{name}.{action}", chosen, source=kernels.evis_digest()))
+                    self.assertEqual([x[1] for x in said["f"]], [action], said)
+
+    def test_f02_an_instruction_that_writes_and_is_no_call(self):
+        self.refused(calling("  %y = va_arg ptr %from, i32\n  store i32 %y, ptr %to, align 4\n  ret void", "pointers"), "a call of a function with an effect that is not handled")
+
+    def test_f03_a_loop_whose_promises_may_break(self):
+        """The contract of the loop itself takes a pointer for one that is not null, and it may be poison. That there are blocks of machine code for the turn does not
+        make up for it. Our plugin leaves such a promise out, so this puts it into the contract, as an older plugin did."""
+        body = "  %a = xor i32 %x, 1234567\n  %b = mul i32 %a, 77\n  %c = lshr i32 %b, 5\n  %e = xor i32 %c, %a\n  %g = mul i32 %e, 12345\n  %y = xor i32 %g, %x\n  ret i32 %y"
+        for promise, fine in (("nonnull noundef", True), ("nonnull", False)):
+            with self.subTest(promise):
+                text = calling(body).replace("ptr noalias noundef %d", f"ptr noalias {promise} %d")
+                d = T.fresh(f"audit.f03.{fine}")
+                (d / "in.ll").write_text(text)
+                contracts, survey = look(d / "in.ll", f"audit.f03.{fine}.seen")
+                if not fine:
+                    self.assertEqual(_context.load(contracts).undefined, frozenset())
+                    self.promise(contracts)
+                ctx = _context.load(contracts)
+                (c,) = [c for c in ctx.regions if c["kind"] == "loop"]
+                (m,) = kernels.survey(survey / "vec")
+                (x,) = m["loops"]
+                turn = m["turns"][x["turn"]]
+                self.assertTrue(T.lanes_in(turn))
+                at = ("f", EARLY, x["header"])
+                self.assertEqual(ctx.refused(*at), not fine)
+                self.assertEqual([c.function for c in vec.candidates(contracts, survey, 1)], ["f"] if fine else [])
+                want = None if fine else "a promise about a value that may be undefined"
+                self.assertEqual(vec.inside(ctx.region(c), c, x["about"], turn["text"])[1], want)
+                self.assertEqual(planner.check(c, x["about"], turn["text"])[1] if not fine else None, want)
+
+    def promise(self, contracts):
+        """Writes `nonnull` into the contract of the only loop, for the pointer %d"""
+        changed = 0
+        for p in sorted(contracts.rglob("*.json*")):
+            old = p.read_text()
+            rows = [json.loads(x) for x in old.splitlines()] if p.suffix == ".jsonl" else [json.loads(old)]
+            for r in rows:
+                for x in r.get("live_ins", ()) if r.get("kind") == "loop" else ():
+                    if x["name"] == "d":
+                        self.assertEqual((x["nonnull"], x["noundef"]), (False, False))
+                        x["nonnull"], changed = True, changed + 1
+            p.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        self.assertEqual(changed, 1)
+
+    def test_f04_a_variable_that_others_may_write(self):
+        """A block reads what stays the same once, in front of the loop, even if there is no turn. The program would not have read it then."""
+        value = "  %%g = load i32, ptr %s, align 4\n  %%y = add i32 %%x, %%g\n  ret i32 %%y"
+        copy = "  call void @llvm.memcpy.p0.p0.i64(ptr align 4 %%to, ptr align 4 %s, i64 4, i1 false)\n  ret void"
+        second = "getelementptr inbounds (i8, ptr %s, i64 4)"
+        for at in ("@changes", second % "@changes"):
+            self.refused(calling(value % at), "a call of a function that reads memory it was not given")
+            self.refused(calling(copy % at, "pointers"), "a call of a function that reads memory it was not given")
+        for at in ("@stays", second % "@stays"):
+            self.assertIn("turn", self.seen(calling(value % at))[1])
+        self.assertIn("turn", self.seen(calling("  %y = load i32, ptr %from, align 4\n  store i32 %y, ptr %to, align 4\n  ret void", "pointers"))[1])
+
+    def test_f05_a_number_deep_in_a_constant(self):
+        number = "inttoptr (i64 4096 to ptr)"
+        other = "inttoptr (i64 add (i64 ptrtoint (ptr @stays to i64), i64 8) to ptr)"
+        for at in (number, other, f"getelementptr (i8, ptr {other}, i64 -8)", f"inttoptr (i64 xor (i64 ptrtoint (ptr {other} to i64), i64 1) to ptr)"):
+            with self.subTest(at):
+                self.refused(calling(f"  %g = load i32, ptr {at}, align 4\n  %y = add i32 %x, %g\n  ret i32 %y"), "a call of a function that makes a pointer from a number")
+        deep = f"ptrtoint (ptr getelementptr (i8, ptr {other}, i64 -8) to i64)"  # nowhere an address: a part of a number
+        self.refused(calling(f"  %g = trunc i64 {deep} to i32\n  %y = add i32 %x, %g\n  ret i32 %y"), "a call of a function that makes a pointer from a number")
+
+    def test_f07_a_function_that_may_not_be_copied(self):
+        body = "  %y = add i32 %x, 7\n  ret i32 %y"
+        self.assertIn("turn", self.seen(calling(body))[1])
+        self.refused(calling(body, more="noduplicate"), "a call of a function of an unusual kind")
+
+
 # -- Sanitized ----------------------------------------------------------------------------------------------------------------------------
 
 class Sanitized(unittest.TestCase):
@@ -763,7 +807,7 @@ class Sanitized(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if WAVE:
+    if sys.argv[1:2] == ["--wave"]:
         wave(sys.argv[2])
     else:
         T.WORK.mkdir(parents=True, exist_ok=True)

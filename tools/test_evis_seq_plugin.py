@@ -41,7 +41,7 @@ EVIS = PLUGIN / "evis"
 HOME = ROOT / "target/e1-seq-test"
 WORK = ROOT / os.environ.get("EVIS_SEQ_TEST_WORK", HOME)  # two runs at the same time need two of them
 DEV = Path(os.environ.get("EVIS_LLVM_DEV", Path.home() / ".cache/pare-llvm-23.1-headers/rust-dev"))
-UNITS = [f"evis/{n}.cpp" for n in ("evis_seq", "evis_seq_lower", "evis_seq_parsers", "evis_seq_vec_prefix")]
+UNITS = [f"evis/{n}.cpp" for n in ("evis_seq", "evis_seq_lower", "evis_seq_parsers", "evis_seq_vec_prefix", "evis_seq_subset_scan", "evis_seq_varint")]
 JOBS = max(1, min(4, int(os.environ.get("EVIS_WORKERS") or os.environ.get("PARE_WORKERS") or 1)))
 FULL = "raptorlake"  # has everything that a kernel can ask for
 ASAN = os.environ.get("EVIS_SEQ_TEST_ASAN") == "1"
@@ -560,7 +560,7 @@ def but(stops):
 # -- Sources -----------------------------------------------------------------------------------------------------------------
 
 class Sources(unittest.TestCase):
-    def test_1_all_four_files_compile_alone(self):
+    def test_1_all_files_compile_alone(self):
         """As the brief says it: build_evis.sh with -Wall -Wextra -Werror against the frozen headers and nothing else."""
         r = run(["bash", PLUGIN / "build_evis.sh", "--compile-only", *UNITS], {"EVIS_BUILD_JOBS": JOBS}, ok=False, cwd=PLUGIN)
         self.assertEqual(r.returncode, 0, r.stderr[-3000:])
@@ -580,17 +580,22 @@ class Sources(unittest.TestCase):
                 self.assertNotRegex(text, r"\bgetenv\b|cl::opt")
 
     def test_3_the_frozen_files_are_as_they_were(self):
-        """All that a compiler sees of them. A comment may say what a default is now."""
+        """All that a compiler sees of them. A comment may say what a default is now, and Wave G has added lines to two of them: what was there still is, in the same order."""
         frozen = ["llvm-plugin/include/evis_pch.h", *(f"llvm-plugin/evis/{n}" for n in ("evis_common.h", "evis_digests.h", "evis_seq.h", "evis_seq_kernels.inc", "evis_vec.h", "evis_hints.h", "evis_contract.h"))]
         code = lambda text: [x for x in (re.sub(r"\s*//.*", "", line) for line in text.splitlines()) if x]  # noqa: E731
         for name in frozen:
             r = run(["git", "-C", ROOT, "show", f"wave-e0-headers-frozen:{name}"], ok=False)
             if r.returncode:
                 self.skipTest("the tag wave-e0-headers-frozen is not here")
-            self.assertEqual(code((ROOT / name).read_text()), code(r.stdout), name)
+            now, before = code((ROOT / name).read_text()), code(r.stdout)
+            if name.endswith(("/evis_seq.h", "/evis_vec.h")):
+                rest = iter(now)
+                self.assertEqual([x for x in before if x not in rest], [], name)  # `in` goes on from where it has found the last one
+            else:
+                self.assertEqual(now, before, name)
 
     def test_4_nothing_is_missing_but_the_core_and_llvm(self):
-        """nm on the four objects."""
+        """nm on the objects."""
         mine, shared, _ = objects()
         nm = lambda f, *how: {x.split()[-1]: x.split()[-2] for x in run(["nm", *how, f]).stdout.splitlines() if x.strip()}  # noqa: E731
         plain = lambda names: dict(zip(names, run(["c++filt", *names]).stdout.splitlines())) if names else {}  # noqa: E731
@@ -720,7 +725,8 @@ class Kernels(unittest.TestCase):
         ir, names = self.k["ir"], self.k["names"]
         kinds = sorted(re.sub("_[0-9a-f]{16}$", "", n) for n in names)
         old = ("low", "high", "full", "eq1", "eq2", "eq3", "range", "sign")
-        self.assertEqual(kinds, sorted([*(f"evis_seq_scan_{c}" for c in old), *(f"evis_seq_run_{c}" for c in (*old, "nib", "rows")), "evis_seq_copy", "evis_seq_mul_acc"]))
+        self.assertEqual(kinds, sorted([*(f"evis_seq_scan_{c}" for c in old), *(f"evis_seq_run_{c}" for c in (*old, "nib", "rows")), "evis_seq_copy", "evis_seq_mul_acc",
+                                        *(f"evis_seq_varint_{x}" for x in ("decode_u32", "decode_u64", "sum_add", "sum_xor"))]))
         asm = "\n".join(re.findall(r'^    "(.*)"$', ir[ir.index("module asm"):], re.M)).replace("\\22", '"')
         for n in names:
             self.assertRegex(asm, rf'\.section \.text\.{n},\s*"axG",@progbits,{n},comdat')

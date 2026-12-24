@@ -5,7 +5,6 @@
 """
 import copy
 import ctypes
-import fcntl
 import functools
 import itertools
 import json
@@ -23,55 +22,14 @@ ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
 BASE = ROOT / "target/wg-t2-test"
-PLUGIN = ROOT / "llvm-plugin"
-os.environ["EVIS_PLUGIN"] = str(BASE / "libevis.so")  # `kernels.survey` asks it which sources a survey is from
 
-from evis_opt import arbiter, plan_schema, vec  # noqa: E402
+from evis_opt import _context, arbiter, plan_schema, vec  # noqa: E402
+from evis_test_plugin import evis  # noqa: E402
 from pare_opt_x86_ext import coldexit_planner, coldexit_proofs, kernels, machine, meaning, planner  # noqa: E402
 from pare_x86_core import solver  # noqa: E402
 
 SYSROOT = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
 once = functools.lru_cache(None)
-
-# What WG-G.1 has to write into evis_plugin.cpp: (what is there, what comes instead of it). Here it goes into a copy.
-WIRING = [
-    ("namespace evis {\n", """namespace evis::vec::detail { // evis_vec_coldexit.cpp
-struct PreparedColdExit;
-bool isColdBailoutBlock(llvm::BasicBlock *B, llvm::Loop &L);
-void surveyColdExit(llvm::Module &M, llvm::FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, llvm::StringRef Hook, llvm::StringRef OutDir);
-std::shared_ptr<PreparedColdExit> prepareColdExit(LoopSite &S, const LoweringEntry &E);
-bool lowerColdExit(LoopSite &S, const LoweringEntry &E, const PreparedColdExit *Known);
-} // namespace evis::vec::detail
-
-namespace evis {
-"""),
-    ("      vec::surveySymbolic(M, FAM, P.of(schemeOf(Engine_Vec)), HookOptimizerEarly, C.surveyPath(Engine_Vec));\n",
-     """      vec::surveySymbolic(M, FAM, P.of(schemeOf(Engine_Vec)), HookOptimizerEarly, C.surveyPath(Engine_Vec)),
-      vec::detail::surveyColdExit(M, FAM, P.of(schemeOf(Engine_Vec)), HookOptimizerEarly, C.surveyPath(Engine_Vec)), listCold(M, FAM, C.surveyPath(Engine_Vec));
-"""),
-    ("  std::shared_ptr<vec::PreparedSymbolic> Known;\n", "  std::shared_ptr<vec::PreparedSymbolic> Known;\n  std::shared_ptr<vec::detail::PreparedColdExit> Cold; // instead of `Known`, for an entry with \"cold\"\n"),
-    ("        X.Known = vec::prepareSymbolic(S, *X.E);\n", """        if (X.E->has("cold"))
-          X.Cold = vec::detail::prepareColdExit(S, *X.E);
-        else
-          X.Known = vec::prepareSymbolic(S, *X.E);
-"""),
-    ("      if (!X.Known)\n", "      if (!X.Known && !X.Cold)\n"),
-    ("      Done = isSymbolic(*X.E)              ?", "      Done = X.E->has(\"cold\")              ? vec::detail::lowerColdExit(S, *X.E, X.Cold.get())\n             : isSymbolic(*X.E)            ?"),
-]
-# Only for the tests: which blocks are cold, as lines "function header block". WG-G.1 leaves this out, and `, listCold(..)` above.
-LIST_COLD = r"""
-static void listCold(Module &M, FunctionAnalysisManager &FAM, const std::string &Dir) {
-  std::error_code EC;
-  raw_fd_ostream OS(Dir + "/cold", EC);
-  for (Function &F : M)
-    if (!F.isDeclaration())
-      for (Loop *L : FAM.getResult<LoopAnalysis>(F).getLoopsInPreorder())
-        for (BasicBlock &B : F)
-          if (vec::detail::isColdBailoutBlock(&B, *L))
-            OS << F.getName() << " " << L->getHeader()->getName() << " " << B.getName() << "\n";
-}
-
-"""
 
 
 def run(cmd, env=None, ok=True, **kw):
@@ -84,43 +42,6 @@ def run(cmd, env=None, ok=True, **kw):
 
 def llvm(name, *args, env=None, ok=True):
     return run([kernels.LLVM / name, *args], {"LD_LIBRARY_PATH": f"{SYSROOT}/lib", **(env or {})}, ok)
-
-
-@once
-def evis(sanitize=False):
-    """libevis.so with every file of this checkout, and `WIRING` in its copy of evis_plugin.cpp. Classes of this file may run side by side, so one of them builds."""
-    BASE.mkdir(parents=True, exist_ok=True)
-    with open(BASE / "lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        return build(sanitize)
-
-
-def build(sanitize):
-    here = BASE / "tree/llvm-plugin"
-    files = {str(f.relative_to(PLUGIN)): f.read_bytes() for d in ("evis", "src", "include") for f in (PLUGIN / d).iterdir() if f.is_file()}
-    files |= {f: (PLUGIN / f).read_bytes() for f in ("build_evis.sh", "fetch_headers.sh")}
-    text = files["evis/evis_plugin.cpp"].decode()
-    for old, new in WIRING:
-        if text.count(old) != 1:
-            raise AssertionError(f"evis_plugin.cpp has changed: {text.count(old)} times {old!r}")
-        text = text.replace(old, new)
-    at = "struct EvisSurveyPass : PassInfoMixin<EvisSurveyPass> {\n"
-    files["evis/evis_plugin.cpp"] = text.replace(at, LIST_COLD + at).encode()
-    for f, b in files.items():
-        if not (here / f).exists() or (here / f).read_bytes() != b:
-            (here / f).parent.mkdir(parents=True, exist_ok=True)
-            (here / f).write_bytes(b)
-            (here / f).chmod(0o755 if f.endswith(".sh") else 0o644)
-    for d in ("evis", "src"):
-        for f in (here / d).iterdir():
-            if f"{d}/{f.name}" not in files:
-                f.unlink()
-    r = run(["bash", here / "build_evis.sh", BASE], {"EVIS_BUILD_JOBS": os.environ.get("EVIS_WORKERS", "1"), "RUSTUP_TOOLCHAIN": os.environ.get("RUSTUP_TOOLCHAIN", ""), **({"SANITIZE": 1} if sanitize else {})}, ok=False)
-    if r.returncode:
-        raise AssertionError(r.stderr[-4000:])
-    if "warning" in r.stderr:
-        raise AssertionError(r.stderr[-4000:])
-    return Path(r.stdout.split()[-1])
 
 
 # -- loops --------------------------------------------------------------------------------------------------------------------
@@ -652,13 +573,10 @@ def built(lanes, least_first=True):
 # -- tests --------------------------------------------------------------------------------------------------------------------------
 
 def cold(name, text):
-    """{loop: its cold blocks}"""
+    """{loop: its cold blocks}, as the survey numbers them: in the loop, or right behind it. A loop without any is not in there."""
     _, survey = look(name, text)
-    out = {}
-    for line in (survey / "cold").read_text().splitlines():
-        f, header, block = line.split()
-        out.setdefault((f, header), set()).add(block)
-    return out, survey
+    names = {m[1]: re.findall(r"^([\w.]+):", m[0], re.M) for m in re.finditer(r"^define [^\n]*@(\w+)\(.*?^}", text, re.M | re.S)}
+    return {(f, names[f][x["header"]]): {names[f][b] for b in x["cold"]} for m in kernels.survey(survey / "coldexit") for x in m["loops"] for f in (x["function"],)}, survey
 
 
 class ColdBlocks(unittest.TestCase):
@@ -666,7 +584,7 @@ class ColdBlocks(unittest.TestCase):
 
     def test_the_loops_here(self):
         got, _ = cold("cold", module(*ALL.values()))
-        self.assertEqual({f: b for (f, _), b in got.items() if f != "rows"}, {"checked": {"p1", "p2", "never"}, **dict.fromkeys(("add8", "add32", "table8", "table32", "mul16", "sadd32", "ssub32", "index64", "mayalias", "worked", "slice"), {"bad"}),
+        self.assertEqual({f: b for (f, _), b in got.items() if f != "rows"}, {"checked": {"p1", "p2"}, **dict.fromkeys(("add8", "add32", "table8", "table32", "mul16", "sadd32", "ssub32", "index64", "mayalias", "worked", "slice"), {"bad"}),
                                                           "guards": {"bad1", "bad2"}, "rare": {"tell"}, **dict.fromkeys(("push", "push32", "pushge"), {"grow"}), "masked": {"bad"}, "chosen": {"bad1", "bad2"}, "tally": {"bad"}})
         self.assertEqual(got["rows", "loop"], {"bad"})
 
@@ -832,7 +750,7 @@ class Instructions(unittest.TestCase):
             i = next(iter(meaning.iced.Decoder(64, code, ip=0)))
             forms[line] = code[:i.len]
         self.assertEqual(meaning.against_cpu(list(forms.values()), trials=200)["mismatches"], [])
-        wrong = {m: coldexit_proofs._signs(w) for m, w in ((machine.M.VTESTPS, 64), (machine.M.VTESTPD, 32))}
+        wrong = {m: machine._sign_test(w) for m, w in ((machine.M.VTESTPS, 64), (machine.M.VTESTPD, 32))}
         right = {m: machine.X._EXEC[m] for m in wrong}
         try:
             machine.X._EXEC.update(wrong)
@@ -1360,12 +1278,12 @@ class Plans(unittest.TestCase):
         self.assertEqual(plan_schema.verify_plan(plan), (True, []))
 
     def test_a_vector_that_grows_keeps_its_way_back(self):
-        """The older planner has an entry for `push` too, one with a better score that never comes back. `merged` settles that."""
+        """The older planner has an entry for `push` too, one with a better score that never comes back. `merged` settles that, and `vec.candidates` asks it."""
         contracts, survey = look("both", module(PUSH, ADD8))
-        cold, older = coldexit_planner.make(contracts, survey)[0], vec.candidates(contracts, survey.parent, 1)
+        cold, older = coldexit_planner.make(contracts, survey)[0], vec.lanes(_context.load(contracts), survey.parent, contracts.parent, 1)
         self.assertEqual([{c.function for c in x if c.plan_kind == "vec_lanes"} for x in (cold, older)], [{"push", "add8"}] * 2)
         turns = {}
-        for name, both in (("scores", [*older, *cold]), ("merged", coldexit_planner.merged(older, cold))):
+        for name, both in (("scores", [*older, *cold]), ("merged", coldexit_planner.merged(older, cold)), ("pipeline", vec.candidates(contracts, survey.parent, 1))):
             plan, _ = arbiter.make_plan(arbiter.arbitrate(both), kernels.evis_digest(), "0" * 64)
             path, out = contracts.parent / f"{name}.json", contracts.parent / f"{name}.ll"
             plan_schema.write_plan(path, plan)
@@ -1375,6 +1293,7 @@ class Plans(unittest.TestCase):
             turns[name] = blocks(lib) * 32
         self.assertEqual(turns["scores"], 0)
         self.assertGreater(turns["merged"], 2500)
+        self.assertEqual(turns["pipeline"], turns["merged"])
 
     def test_a_plan_that_says_otherwise(self):
         found, _, folder = planned("otherwise", module(TABLE8, PUSH))
@@ -1506,8 +1425,7 @@ class Sanitized(unittest.TestCase):
         now, log = lowered(contracts.parent, found, least, so, env)
         self.assertEqual([x["action"] for x in log], ["lowered"] * len(ALL))
         _, other = look("noasan", text)  # and it does the same as the one without
-        for f in ("cold", "coldexit/*.ll"):
-            self.assertEqual(*[[x.read_text() for x in d.glob(f)] for d in (survey, other)])
+        self.assertEqual(*[[re.sub(r'"module":"[^"]*"', "", x.read_text()) for x in sorted(d.glob("coldexit/*"))] for d in (survey, other)])
 
     def test_the_loops(self):
         for w in (8, 32):

@@ -1,7 +1,7 @@
 """The instructions that fold a vector into one number: halves, shifts and shuffles that bring lanes together, minima, maxima, sums, moves.
 
-LLVM makes them of `llvm.vector.reduce.*`. As in `ifconv_isa.py`, a rule from here is used where the executor has none, and for all others
-`agree` proves with both solvers that the rule in use and the one from here say the same for all inputs. For VPHMINPOSUW it also proves the definition.
+LLVM makes them of `llvm.vector.reduce.*`. As in `ifconv_isa.py`, `agree` proves with both solvers that the rule in use, which stands in `machine.py` or
+below it, and the one from here say the same for all inputs. For VPHMINPOSUW it also proves the definition.
 So the rules are written in another way on purpose: a lane is found by shifting the whole register, a sum is the bits without the
 carries plus the carries. Minima, maxima, comparisons and blends stand in `ifconv_isa` already, in another way as well; they are taken
 from there. `against_cpu` and `against_model` compare what is installed with this processor and with x86-model.
@@ -117,15 +117,7 @@ MOVES = {M.MOV, M.VMOVDQU, M.VMOVDQA, M.VMOVUPS, M.VMOVAPS, M.VZEROUPPER, M.RET,
 FOLDS = frozenset(RULES) | OTHERS | MOVES
 
 
-def install():
-    """The mnemonics that had no rule before and have one from here now"""
-    new = {m for m in RULES if m not in X._EXEC}
-    for m in new:
-        X._EXEC[m] = RULES[m]
-    return new
-
-
-ADDED = install()
+require(all(m in X._EXEC for m in RULES), "machine.py has no rule for one of these")
 
 
 def unknown(code, table=None):

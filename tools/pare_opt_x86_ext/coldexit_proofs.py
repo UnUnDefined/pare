@@ -47,7 +47,7 @@ LANES = (4, 8, 16, 32)
 ARGS = proofs.ARGS
 PAGE = 4096
 MOST_ENTRIES = 1 << 40  # of a table whose place is asked for: kMostEntries in the plugin
-HERE = (*proofs.HERE, Path(__file__), Path(proofs.__file__))
+HERE = proofs.HERE
 
 
 class Turn(turns.Turn):
@@ -373,8 +373,7 @@ def check(contract, about, text):
 
 def turn(contract, about, text):
     """(evidence, None) or (None, why not). What was proved is remembered, together with every file that has a part in it."""
-    files = [*HERE, Path(planner.__file__), Path(noundef_gate.__file__), *sorted(Path(verify.__file__).parent.glob("*.py"))]
-    path = proofs._place("coldexit turn", [contract, about, text], files)
+    path = proofs._place("coldexit turn", [contract, about, text, *planner.settings()], [*HERE, *planner.files()])
     if (row := proofs.reread(path)) is not None:
         return row, None
     facts, why, _ = check(contract, about, text)
@@ -442,25 +441,6 @@ def harmless(prog):
         ins = prog.ins[ip]
         require(ins.mnemonic not in TRAPS, f"{ins} in a block")
         require(ins.flow_control in (FLOW.NEXT, FLOW.RETURN, FLOW.CONDITIONAL_BRANCH, FLOW.UNCONDITIONAL_BRANCH), f"{ins} in a block")
-
-
-def _signs(w):
-    """VTESTPS and VTESTPD: like VPTEST, but only the highest bit of each lane counts. The test compares this rule with the processor."""
-    def run(st, ins):
-        bits = X.op_bits(ins, 0)
-        a, b = st.vreg(ins.op0_register), X._vec_source(st, ins, 1, bits, 1)
-        top = bv(sum(1 << i for i in range(w - 1, bits, w)), bits)
-        st.set_flag("ZF", a & b & top == bv(0, bits))
-        st.set_flag("CF", ~a & b & top == bv(0, bits))
-        for f in ("OF", "AF", "PF", "SF"):
-            st.set_flag(f, z.BoolVal(False))
-        return X._fall(ins)
-    return run
-
-
-RULES = {M.VTESTPS: _signs(32), M.VTESTPD: _signs(64)}
-for _m, _run in RULES.items():
-    X._EXEC.setdefault(_m, _run)
 
 
 class _Watched(I.RegionEnv):

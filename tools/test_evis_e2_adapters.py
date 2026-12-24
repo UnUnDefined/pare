@@ -309,7 +309,7 @@ class Seq(Case):
             both = [[c["metadata"]["header_block"] for c in schema.load(self.contracts, check=False).contracts if x["only"](c)] for x in make.calls]
             self.assertEqual(both, [[1, 2]])  # clean negative verdict is cached when whole() is True
 
-    RUN = dict(kind="run", **{"class": "nib"}, tables="00" * 16, set="f" * 60 + "0000", loads="7:0", ways="0", fold=1, peel=8, again=8, pause=64, long=16, min=16, function="p", ir=IR, region="p#L7", header=7, proof="5" * 64)
+    RUN = dict(kind="run", **{"class": "nib"}, tables="00" * 16, set="f" * 60 + "0000", loads="7:0", ways="0", fold=1, peel=8, again=8, long=16, min=16, function="p", ir=IR, region="p#L7", header=7, proof="5" * 64)
 
     def test_parsers_get_the_hook_of_the_survey(self):
         from pare_opt_parsers import plan as planner

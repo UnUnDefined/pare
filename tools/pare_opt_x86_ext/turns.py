@@ -11,6 +11,9 @@ Z3 both prove each of these steps with real rounding. The two sides are the same
 only allowed where nobody looks at the bits of a NaN that arithmetic made: `turn_observes_nan_payload` for the turn, `nan_bits_decide` for
 machine code. A sign that is put on or taken off is a real change of one bit in both ways of writing, so that -(-x) is x needs nobody's leave.
 The order of two factors is such a lemma too: of two NaNs the processor hands on the first one. Whoever is not loose keeps it.
+
+The operations of `evis_vec_bitops.cpp` stand at the end: bitreverse, ctlz, cttz, sums and differences that saturate, and divisions by a constant. For machine
+code a division is the formula with the multiplier, and only after `bitops_proofs.theorem` has shown that this is the division.
 """
 import contextlib
 import fractions
@@ -20,7 +23,7 @@ import struct
 
 import z3 as z
 from evis_contract.fp_lemmas import COMMUTES, canonical_fp_node, product_sign
-from pare_x86_core.solver import extract
+from pare_x86_core.solver import bv, extract, require
 
 # LLVM's predicates by number, in terms of three relations: (less x y | less y x | equal | unordered), a sum of 1, 2, 4, 8
 FCMP = {0: 0, 1: 4, 2: 2, 3: 6, 4: 1, 5: 5, 6: 3, 7: 7, 8: 8, 9: 12, 10: 10, 11: 14, 12: 9, 13: 13, 14: 11, 15: 15}
@@ -58,7 +61,11 @@ def signed(v, w):
 
 class OnZ3:
     """Bit vectors; a truth value is a vector of one bit. `made`, if `loose`: the calls of functions by the id of the term, with what they were
-    given before anything was written in another way."""
+    given before anything was written in another way.
+
+    The lemma that x * y is y * x needs an order of the operands, and each is as good as any other: they are the same two operands. `loose` is True:
+    the order of the terms. Two sides that do the same then are the same term, also with a dozen products inside of each other. "value": the smaller
+    number goes first, which is a choice for the solver. That finds equal operands which are written in different ways, and is slow."""
     functions = {}
 
     def __init__(self, loose=False):
@@ -116,7 +123,7 @@ class OnZ3:
 
     def ieee(self, name, w, args):
         """An operation on floating-point numbers: a function of which nothing is known but its name, and if the encoder is loose that some do
-        not care about the order of their first two operands. The smaller one goes first; every such function can be written like that."""
+        not care about the order of their first two operands. One of them goes first, see `call`; every such function can be written like that."""
         if not self.loose:
             return self.call(name, w, args)
         given, asked, product, negative = args, name, False, False
@@ -132,7 +139,10 @@ class OnZ3:
             a, b = args[:2]
             if not a.eq(b):
                 self.lemmas.add(COMMUTES[name])
-            args = [z.If(z.ULE(a, b), a, b), z.If(z.ULE(a, b), b, a), *args[2:]]
+            if self.loose == "value":
+                args = [z.If(z.ULE(a, b), a, b), z.If(z.ULE(a, b), b, a), *args[2:]]
+            else:  # by what the term is made of, which is the same in every process, and by its number if two should agree in that. `made` keeps both alive
+                args = [*sorted((a, b), key=lambda x: (x.hash(), x.get_id())), *args[2:]]
         if product:
             args[0] = self.xor(args[0], self.const(w, 1 << w - 1))
         if name == "fma":  # `solver.as_text` does not see functions with a declaration longer than a line
@@ -563,7 +573,76 @@ class Turn:
             return compare(on, FCMP[c[0]], *a)
         if op in ("fadd", "fsub", "fmul", "fdiv", "fsqrt", "fma", "fpext", "fptrunc", "sitofp"):
             return on.ieee(op, w, a)
+        if op in OPS:
+            return operation(on, op, w, c, a)
         raise ValueError(f"node {op}")
+
+
+# -- bits, saturated sums and divisions ---------------------------------------------------------------------------------------------
+
+UNARY = ("bitreverse", "ctlz", "cttz")
+PAIRS = ("uadd_sat", "usub_sat", "sadd_sat", "ssub_sat")
+DIVISIONS = ("udiv", "urem", "sdiv", "srem")
+OPS = UNARY + PAIRS + DIVISIONS
+
+
+def on_numbers(op, w, a, b=0):
+    """The operation on integers from 0 to 2^w - 1, as the language reference of LLVM has it. `b` of a signed division: with its sign."""
+    top = (1 << w) - 1
+    if op == "bitreverse":
+        return int(f"{a:0{w}b}"[::-1], 2)
+    if op == "ctlz":
+        return w - a.bit_length()
+    if op == "cttz":
+        return (a & -a).bit_length() - 1 if a else w
+    if op == "uadd_sat":
+        return min(a + b, top)
+    if op == "usub_sat":
+        return max(a - b, 0)
+    if op in ("sadd_sat", "ssub_sat"):
+        r = signed(a, w) + signed(b, w) * (1 if op == "sadd_sat" else -1)
+        return max(-(1 << w - 1), min(r, (1 << w - 1) - 1)) & top
+    require(op in DIVISIONS and b, f"no operation: {op} by {b}")
+    if op in ("udiv", "urem"):
+        return a // b if op == "udiv" else a % b
+    x = signed(a, w)
+    q = abs(x) // abs(b) * (1 if (x < 0) == (b < 0) else -1)
+    return (q if op == "sdiv" else x - q * b) & top
+
+
+def on_bits(op, x, y=None):
+    """All but the divisions, as a formula: what the operation is by definition, without anything clever"""
+    w = x.size()
+    if op == "bitreverse":
+        return z.Concat(*(extract(i, i, x) for i in range(w)))
+    if op in ("ctlz", "cttz"):  # the first one that is found wins, so it is asked last
+        out = bv(w, w)
+        for n in reversed(range(w)):
+            at = w - 1 - n if op == "ctlz" else n
+            out = z.If(extract(at, at, x) == bv(1, 1), bv(n, w), out)
+        return out
+    top, least = bv((1 << w) - 1, w), bv(1 << w - 1, w)
+    if op == "uadd_sat":
+        return z.If(z.ULT(x + y, x), top, x + y)
+    if op == "usub_sat":
+        return z.If(z.ULT(x, y), bv(0, w), x - y)
+    require(op in ("sadd_sat", "ssub_sat"), f"no operation: {op}")
+    a, b = z.SignExt(1, x), z.SignExt(1, y)
+    r = a + b if op == "sadd_sat" else a - b
+    return z.If(r > z.SignExt(1, ~least), ~least, z.If(r < z.SignExt(1, least), least, extract(w - 1, 0, r)))
+
+
+def operation(on, op, w, c, a):
+    """A node of the plugin for one of `OPS`: c[0] is the divisor, as a number without a sign"""
+    if isinstance(on, OnTerms):  # the contract knows all of them
+        return on.b.apply(op, w, [*a, on.const(w, c[0])] if op in DIVISIONS else list(a))
+    d = (c[0] if op in ("udiv", "urem") else signed(c[0], w)) if op in DIVISIONS else None
+    if isinstance(on, OnNumbers):
+        return on_numbers(op, w, a[0][0], d if d is not None else a[1][0] if len(a) > 1 else 0), w
+    if d is None:
+        return on_bits(op, *a)
+    from pare_opt_x86_ext import bitops_proofs  # which needs this module
+    return bitops_proofs.proved(op, w, d)(a[0])
 
 
 def same(about, text):

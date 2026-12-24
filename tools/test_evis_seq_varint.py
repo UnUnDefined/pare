@@ -5,7 +5,6 @@
     /home/micah/work/pare-ood/pare_slot.py --slots 1 -- python3 -B tools/test_evis_seq_varint.py --bench
 
 SANITIZE=1 runs all of it with a plugin that has ASan and UBSan. EVIS_NO_PROOF_CACHE=1 proves everything again.
-The plugin comes from a copy of the sources under target/, with `GLUE` in it: that is what WG-G.1 has to add to the files of others.
 """
 import ctypes
 import dataclasses
@@ -25,40 +24,19 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
-from evis_opt import plan_schema, types  # noqa: E402
-
-NEW, BEFORE = "seq_varint_decode", "seq_hex_encode"
-if NEW not in plan_schema.TIE_BREAK:  # what WG-G.1 writes into plan_schema.py and types.py. arbiter.py reads it when it is imported
-    at = plan_schema.TIE_BREAK.index(BEFORE) + 1
-    plan_schema.TIE_BREAK = (*plan_schema.TIE_BREAK[:at], NEW, *plan_schema.TIE_BREAK[at:])
-    plan_schema.KINDS["seq"].add(NEW)
-    types.PLACES["evis_seq", "varint_decode"] = ("stage2_lowering", "seq", NEW)
-
-from evis_opt import arbiter  # noqa: E402
+import evis_test_plugin  # noqa: E402
+from evis_opt import arbiter, plan_schema  # noqa: E402
 from pare_contract import region as regions  # noqa: E402
 from pare_opt_x86 import kernels, varint_planner, varint_proofs  # noqa: E402
 from pare_x86_core import elf, solver  # noqa: E402
 
 ASAN = os.environ.get("SANITIZE") == "1"
-BASE, PLUGIN = ROOT / "target/wg-t4b-test", ROOT / "llvm-plugin"
+BASE = ROOT / "target/wg-t4b-test"
 SYSROOT = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
 LLVM = varint_proofs.proofs.LLVM
 once = functools.lru_cache(None)
 
-# (file, a line that is there once, what stands there afterwards)
-GLUE = [
-    ("evis/evis_seq.cpp", "bool lowerParserBits(LoopSite &S);", "bool lowerVarint(LoopSite &S);                                                                       // evis_seq_varint.cpp\n"
-     "json::Array surveyVarint(Function &F);\nvoid emitVarintKernels(Module &M);\nbool lowerParserBits(LoopSite &S);"),
-    ("evis/evis_seq.cpp", "    Done = detail::lowerParserBits(S);\n", "    Done = detail::lowerParserBits(S);\n  else if (E.Kind == \"seq_varint_decode\")\n    Done = detail::lowerVarint(S);\n"),
-    ("evis/evis_seq.cpp", "  if (!Back.empty()) // else there is nothing to plan in it\n    Functions[F.getName().str()] = FP.own(F);\n",
-     "  if (Back.empty()) // there is nothing to plan in it\n    return;\n  Functions[F.getName().str()] = FP.own(F);\n  if (json::Array Found = detail::surveyVarint(F); !Found.empty())\n    Varint[F.getName().str()] = std::move(Found);\n"),
-    ("evis/evis_seq.cpp", '{"holes", std::move(Holes)}});', '{"holes", std::move(Holes)}, {"varint", std::move(Varint)}});'),
-    ("evis/evis_seq.cpp", "Holes = json::Object(), Parsers = json::Object();", "Holes = json::Object(), Parsers = json::Object(), Varint = json::Object();"),
-    ("evis/evis_seq.cpp", "  detail::emitParserKernels(M);\n", "  detail::emitParserKernels(M);\n  detail::emitVarintKernels(M);\n"),
-    ("evis/evis_seq.h", '  llvm::json::Object Parsers;       // name -> {"ir", "loops", "refused"}\n',
-     '  llvm::json::Object Parsers;       // name -> {"ir", "loops", "refused"}\n  llvm::json::Object Varint;        // name -> [{"header", "form", "load", "sink", "width"}]\n'),
-    ("evis/evis_plan.cpp", '"seq_hex_encode", ', '"seq_hex_encode", "seq_varint_decode", '),
-]
+NEW = "seq_varint_decode"
 
 
 def run(cmd, env=None, ok=True, **kw):
@@ -69,6 +47,10 @@ def run(cmd, env=None, ok=True, **kw):
     return r
 
 
+def evis():
+    return evis_test_plugin.evis(ASAN)
+
+
 @once
 def watched():
     """What a process needs that loads a plugin with ASan"""
@@ -77,28 +59,6 @@ def watched():
     return {"LD_PRELOAD": " ".join(run(["gcc", f"-print-file-name={x}"]).stdout.strip() for x in ("libasan.so", "libubsan.so")),
             "ASAN_OPTIONS": "detect_leaks=0:alloc_dealloc_mismatch=0", "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"}
 
-
-@once
-def evis():
-    """libevis.so with every file of this checkout and `GLUE`"""
-    here = BASE / "tree/llvm-plugin"
-    files = {str(f.relative_to(PLUGIN)): f.read_bytes() for d in ("evis", "src", "include") for f in (PLUGIN / d).iterdir() if f.is_file()}
-    files |= {f: (PLUGIN / f).read_bytes() for f in ("build_evis.sh", "fetch_headers.sh")}
-    for name, old, new in GLUE:
-        text = files[name].decode()
-        if new not in text:  # it is not there yet
-            if text.count(old) != 1:
-                raise AssertionError(f"{name} has changed: {old!r} stands there {text.count(old)} times")
-            files[name] = text.replace(old, new).encode()
-    for f, b in files.items():
-        if not (here / f).exists() or (here / f).read_bytes() != b:
-            (here / f).parent.mkdir(parents=True, exist_ok=True)
-            (here / f).write_bytes(b)
-            (here / f).chmod(0o755 if f.endswith(".sh") else 0o644)
-    r = run(["bash", here / "build_evis.sh", BASE], {"EVIS_BUILD_JOBS": os.environ.get("EVIS_WORKERS", "1"), "SANITIZE": int(ASAN)}, ok=False)
-    if r.returncode or "warning" in r.stderr:
-        raise AssertionError(r.stderr[-4000:])
-    return Path(r.stdout.split()[-1])
 
 
 # -- the loops ----------------------------------------------------------------------------------------------------------------------
@@ -793,11 +753,12 @@ class Plugin(unittest.TestCase):
 
     def test_a_plan_that_does_not_fit(self):
         b, (one, *_) = built(), [e for e in varint_planner.entries(built().planned[0]) if e["function"] == "nested_store_32"]
-        for change, why in (({"sink": "decode_u64"}, "another use"), ({"width": 64}, "another use"), ({"kernel": "0" * 64}, "not the one that was proved"), ({"loads": ["1:0"]}, ""), ({"loads": []}, "first byte")):
+        for change, why in (({"sink": "decode_u64"}, "another use"), ({"width": 64}, "another use"), ({"kernel": "0" * 64}, "not the one that was proved"), ({"loads": ["1:0"]}, "")):
             with self.subTest(change=change):
                 _, ((said),) = b.lowered([{**one, "params": {**one["params"], **change}}])
                 self.assertEqual(said["action"], "skipped")
                 self.assertIn(why, said["why"])
+        self.assertRaises(plan_schema.PlanError, b.lowered, [{**one, "params": {**one["params"], "loads": []}}])
 
     def test_a_processor_without_avx2(self):
         b = Built("old", HEAD + function("nested_store", LOOPS["nested_store"], 32), ("-C", "target-cpu=x86-64-v2"))
@@ -807,14 +768,17 @@ class Plugin(unittest.TestCase):
         self.assertEqual(len(b.planned[0]), 1)
 
     def test_the_arbiter(self):
-        """Refuses them for one reason only: a short input pays 3 or 9 uops as the planner counts, and the gate of WG-4a allows 2. Which of the two numbers has to move is for WG-G.1
-        to say. With 2 every gate is passed. What a loop in a loop needs, WG-5 may still change."""
+        """Every gate is passed with what the planner has counted: 3 uops for an input that is too short, or 9 if numbers are stored, and no kernel would do if it were half a turn
+        and more"""
         for c in built().planned[0]:
             with self.subTest(function=c.function):
                 self.assertTrue(c.cost.outlined)
+                self.assertIn(c.cost.short_exit_uops, (3, 6, 9))
                 failed = lambda c: [g.name for g in arbiter.gates(c) if not g.passed]  # noqa: E731
-                self.assertEqual(failed(c), ["short_runs"] if c.cost.short_exit_uops > arbiter.CHEAP_EXIT else [])
-                self.assertEqual(failed(dataclasses.replace(c, cost=dataclasses.replace(c.cost, short_exit_uops=2))), [])
+                self.assertEqual(failed(c), [])
+                most = arbiter.most_in_front(c)
+                self.assertLessEqual(most, 12)
+                self.assertEqual(failed(dataclasses.replace(c, cost=dataclasses.replace(c.cost, short_exit_uops=most + 1))), ["short_runs"])
 
 
 class Programs(unittest.TestCase):

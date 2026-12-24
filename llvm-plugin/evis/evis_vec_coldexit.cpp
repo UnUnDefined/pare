@@ -2881,6 +2881,15 @@ void surveyColdExit(Module &M, FunctionAnalysisManager &FAM, const FunctionFinge
       json::Object O{{"function", F->getName()}, {"header", Number.lookup(L->getHeader())}, {"innermost", true}};
       if (DebugLoc D = L->getStartLoc())
         O["source"] = (Twine(D->getFilename()) + ":" + Twine(D->getLine())).str();
+      json::Array Cold; // for whoever reads this
+      SmallSetVector<BasicBlock *, 16> Near(L->block_begin(), L->block_end());
+      SmallVector<BasicBlock *> Exits;
+      L->getExitBlocks(Exits);
+      Near.insert(Exits.begin(), Exits.end());
+      for (BasicBlock *B : Near)
+        if (isColdBailoutBlock(B, *L))
+          Cold.push_back(Number.lookup(B));
+      O["cold"] = std::move(Cold);
       auto S = understand(T, Site);
       if (!S) {
         O["why"] = Site.Why;

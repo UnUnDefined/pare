@@ -6,7 +6,7 @@
                                     .../strided_planner.py               vec_lanes, for turns with gaps
     <survey>/reduce/*.json, *.ll    .../reduce_planner.py                vec_lanes with "reductions"
     <survey>/vec/coldexit/*.json    .../coldexit_planner.py              vec_lanes with "cold"
-    <survey>/vec/dynout/*.json      .../dynout_planner.py                vec_lanes with "dynout"
+    <survey>/vec/dynout/*.json      .../dynout_planner.py                vec_lanes with "dynout", see `moving` for what is on
     <survey>/pixel.jsonl            tools/pare_opt_pixel/planner.py      vec_pixel
     <survey>/clang_guard/*.json     tools/pare_clang/apart_guard.py      apart_guard
 
@@ -16,7 +16,6 @@ into the contract of the function. Either way the evidence names it, under `call
 The planners prove, `adapters` puts what they say into the words of the arbiter, and nothing is proved here. What is missing in the survey is
 left out. If a survey belongs to another plugin, its planner raises SystemExit, and that goes on to whoever called.
 """
-import contextlib
 import dataclasses
 import functools
 import hashlib
@@ -49,7 +48,7 @@ def lanes(ctx, survey, out, workers):
             at = x["function"], hook, x["header"]
             hooks.setdefault((x["function"], m["functions"].get(x["function"]), x["header"]), set()).add(hook)
             has_blocks = "turn" in x and any(isinstance(b, dict) for b in (m.get("turns", {}).get(x["turn"]) or {}).get("blocks", ()))
-            if "turn" in x and (has_blocks or ctx.permits("vec", *at)):
+            if "turn" in x and (has_blocks and not ctx.refused(*at) or ctx.permits("vec", *at)):
                 names.append(at)
                 if x["turn"] in apart:
                     gaps.add((x["function"], x["header"], x["turn"]))
@@ -98,12 +97,11 @@ def packs(turn):
 
 def with_functions(ctx, one, where, workers, there, texts, only):
     """[(entries, evidence)] of `one.make`, for `planner` or `strided_planner`. `there`: {(function, header)} of the loops that it is asked about, and `texts`
-    has the texts of their turns. What is proved of a loop that runs functions is proved here the same way, except for four things:
+    has the texts of their turns. What is proved of a loop that runs functions is proved here the same way, except for three things:
 
       a call                is followed into the contract of the function, see `inside`
       fewer turns at once   are tried if the best number is not proved. A turn with a whole function in it needs many registers, and a wide block then more
                             stack than its proof knows
-      numbers               may be compared as numbers in a block with gaps as well, see `one_proof`
       what pays             is what pays for `planner.width`, but if `packs` holds for the turn the block must need a third of its steps. Timed on two loops:
                             the inverse of a 2x2 matrix (13 for 20) was slower than the call, 0.8x to 0.9x, and that of a 4x4 matrix (56 for 178) 1.1x"""
     from pare_opt_x86_ext import turns
@@ -113,8 +111,8 @@ def with_functions(ctx, one, where, workers, there, texts, only):
         if c["kind"] == "loop" and k in there and c["contract_complete"] and (c["metadata"].get("inlined_calls") or any(e["kind"] == "fn_call" for e in c["effects"])):
             calling[k] = c  # of two with one name none is used: the planners want a single one
 
-    def run(some, force=None):
-        entries, evidence, rows = one.make(ctx.contracts, where, workers=workers, only=lambda x: at(x) in some and only(x), force=force, **_context.knowing(one.make, ctx))
+    def run(some, force=None, **more):
+        entries, evidence, rows = one.make(ctx.contracts, where, workers=workers, only=lambda x: at(x) in some and only(x), force=force, **more, **_context.knowing(one.make, ctx))
         return entries, evidence, {at(r): r for r in rows}
 
     def pays(r):
@@ -126,15 +124,15 @@ def with_functions(ctx, one, where, workers, there, texts, only):
     if not calling:
         return out
     packed = {k for k in calling if any(t and packs(turns.Turn(t)) for t in texts.get(k, ()))}
-    with following(ctx, calling.values()):
-        some, left = set(calling), {}
-        for force in (None, *NARROWER):
-            if force is not None and not (some := {k for k, n in left.items() if n > force}):
-                continue
-            entries, evidence, rows = run(some, force)
-            good = {k for k, r in rows.items() if not r["why"] and pays(r)}
-            out.append(named([e for e in entries if at(e) in good], evidence, calling))
-            left = {k: n for k, n in left.items() if k not in good} | ({k: r["lanes"] for k, r in rows.items() if r["why"].startswith("not proved")} if force is None else {})
+    follow = functools.partial(one_turn, {whole(c): ctx.region(c) for c in calling.values() if any(e["kind"] == "fn_call" for e in c["effects"])})
+    some, left = set(calling), {}
+    for force in (None, *NARROWER):
+        if force is not None and not (some := {k for k, n in left.items() if n > force}):
+            continue
+        entries, evidence, rows = run(some, force, turn_of=follow)
+        good = {k for k, r in rows.items() if not r["why"] and pays(r)}
+        out.append(named([e for e in entries if at(e) in good], evidence, calling))
+        left = {k: n for k, n in left.items() if k not in good} | ({k: r["lanes"] for k, r in rows.items() if r["why"].startswith("not proved")} if force is None else {})
     return out
 
 
@@ -154,93 +152,19 @@ def named(entries, evidence, calling):
     return out, said
 
 
-@contextlib.contextmanager
-def instead(module, **values):
-    """Other values for names of a module, for a while"""
-    before = {k: getattr(module, k) for k in values}
-    try:
-        for k, v in values.items():
-            setattr(module, k, v)
-        yield
-    finally:
-        for k, v in before.items():
-            setattr(module, k, v)
-
-
 def whole(contract):
     return hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest()
 
 
-@contextlib.contextmanager
-def following(ctx, contracts):
-    """Until the end of this, the planners check turns of these loops with `inside`, wherever something is called, and blocks with gaps with `one_proof`"""
-    from pare_opt_x86_ext import planner, strided_planner
-    known = {whole(c): ctx.region(c) for c in contracts if any(e["kind"] == "fn_call" for e in c["effects"])}
-    with instead(planner, one_turn=functools.partial(one_turn, known)), instead(strided_planner, one_proof=one_proof):
-        yield
-
-
-def one_proof(job):
-    """`strided_planner.one_proof`. A block that is not what the turns are bit for bit may still be the same numbers, with another NaN for a NaN. `proofs.block`
-    asks for that first if nobody looks at the bits, and `strided_proofs.block` never does. All its other questions, about gaps and about what is read and
-    written, are asked again along with it. Runs in a process of its own.
-
-    The lemma that x * y is y * x needs an order of the operands. `turns.OnZ3` takes the smaller number first, which is a choice for the solver, and in the
-    inverse of a matrix a dozen of these are inside of each other. Here it is the order of the terms. By the same lemma that is as good, and two sides that
-    do the same then are the same term. Where the solvers cannot see that two operands are equal, less is proved and never more."""
-    import z3
-    from pare_opt_x86_ext import machine, proofs, strided_planner, strided_proofs, turns
-    said, (kind, args) = strided_planner.one_proof(job), job
-    if kind != "block" or said["proved"]:
-        return said
-    text, spec, code = args
-    turn = turns.Turn(text)
-    if not any(n["op"] in turns.ARITHMETIC for n in turn.nodes) or turns.turn_observes_nan_payload(turn):
-        return said
-    fp = {"nan": "any NaN for a NaN", "lemmas": []}
-    about, on, alive = {"code": hashlib.sha256(code).hexdigest(), "lanes": spec["lanes"], "fp": fp}, machine.Z3, []
-
-    def call(name, w, args, product=False):
-        if not on.loose or name not in turns.COMMUTE:
-            return turns.OnZ3.call(on, name, w, args, product)
-        x, y, *rest = map(z3.simplify, args)
-        alive.append((x, y))  # the number of a term is given away again once nobody has the term
-        if not x.eq(y):
-            on.lemmas.add(turns.COMMUTES[name])
-        if x.get_id() > y.get_id():
-            x, y = y, x
-        on.loose = False  # then it leaves the order alone
-        try:
-            return turns.OnZ3.call(on, name, w, [x, y, *rest], product)
-        finally:
-            on.loose = True
-
-    def queries():
-        mine = strided_proofs._private
-        mine.I, on.call = strided_proofs._instrumented(turn, spec["lanes"]), call
-        try:
-            with on.being(True):
-                out = mine._block_queries(turn, spec, code)
-                fp["lemmas"] = sorted(on.lemmas)
-                return out
-        finally:
-            mine.I = strided_proofs.I
-            del on.call
-    try:
-        again = proofs.remembered(f"strided block of numbers {spec['name']}", [text, spec, about["code"]],
-                                  lambda: proofs.solver.conclude(spec["name"], queries, about, budget_ms=proofs.BUDGET_MS), (*strided_proofs.HERE, Path(machine.__file__), Path(__file__)))
-    except (proofs.solver.Reject, ValueError, KeyError, IndexError):
-        return said
-    return again if again["proved"] else said
-
-
 def one_turn(known, job):
-    """`planner.one_turn`, for a loop that may be one of `known`: {`whole` of a contract: RegionContract}. Runs in a process of its own."""
+    """`planner.one_turn`, for a loop that may be one of `known`: {`whole` of a contract: RegionContract}. Runs in a process of its own. Where a turn calls
+    something, `inside` checks it."""
+    from evis_cache import config
     from pare_opt_x86_ext import machine, planner, proofs
     region = known.get(whole(job[0]))
     if region is None:
         return planner.one_turn(job)
-    about = [_context._hashed([*planner.files(), Path(__file__)]), job, region.deep(), summaries.fingerprint({f"{r.id}\0{n}": s for r in (region, *region.below()) for n, s in r.child_summaries.items()})]
+    about = [_context._hashed([*planner.files(), Path(__file__)]), planner.settings(), config.solver_fingerprint(), job, region.deep(), summaries.fingerprint({f"{r.id}\0{n}": s for r in (region, *region.below()) for n, s in r.child_summaries.items()})]
     path = machine.OUT / "proofs" / f"turn-{hashlib.sha256(json.dumps(about, sort_keys=True).encode()).hexdigest()[:32]}"
     if (said := proofs.reread(path)) is not None:
         return said, None
@@ -265,7 +189,7 @@ def why_not(region, name):
         return "a function that may not come back"
     if -1 in s.writes_args:
         return "a function that writes to memory it was not given"
-    return None if noundef_gate.judge(c).ok else "a function whose result may be undefined"
+    return None if noundef_gate.judge(c).ok else "a function with a promise about a value that may be undefined"
 
 
 def inside(region, contract, about, text):
@@ -317,7 +241,7 @@ def inside(region, contract, about, text):
 
     class Check(planner.Check):
         def __init__(self, *a):
-            super().__init__(*a)
+            super().__init__(*a, numbers=False)
             loop = self.loop
             loop.__class__, loop.all = Following, loop.c  # `run` refuses every call that it finds in the contract, and `step` still sees them all
             loop.c = dict(loop.c, effects=[e for e in loop.c["effects"] if e["kind"] != "fn_call" or e["callee"] not in functions])
@@ -328,12 +252,13 @@ def inside(region, contract, about, text):
     try:
         if region.contract != contract or not region.usable:
             raise planner.No("the contract is not complete")
+        planner.defined(contract)
         functions = {}
         for name in dict.fromkeys(e["callee"] for e in contract["effects"] if e["kind"] == "fn_call"):
             if why := why_not(region, name):
                 raise planner.No(f"a turn calls {why}")
             functions[name] = summary_verify.vouch(region, name).child
-        with verify.one_builder(), instead(planner, numbers_only=lambda *_: False):
+        with verify.one_builder():
             facts = Check(contract, about, text).run()
         r = region.settled()
         if problems := r.check().problems:
@@ -360,7 +285,7 @@ def reductions(ctx, survey, workers):
             if "turn" not in x or not x.get("reductions"):
                 continue
             at = x["function"], hook, x["header"]
-            if any(isinstance(b, dict) for b in m["turns"][x.get("samples", x["turn"])]["blocks"]) or ctx.permits("vec", *at):
+            if any(isinstance(b, dict) for b in m["turns"][x.get("samples", x["turn"])]["blocks"]) and not ctx.refused(*at) or ctx.permits("vec", *at):
                 names.append(at)
     if not names:
         return []
@@ -380,21 +305,32 @@ def reductions(ctx, survey, workers):
 def later(ctx, survey, others, workers):
     """The candidates so far, and those of Wave G: turns that leave through a cold exit, and what is stored at a place that the data moves"""
     cold = surveyed_by(ctx, survey, "coldexit", "pare_opt_x86_ext.coldexit_planner", workers)
-    moved = surveyed_by(ctx, survey, "dynout", "pare_opt_x86_ext.dynout_planner", workers)
+    some = moving()
+    moved = surveyed_by(ctx, survey, "dynout", "pare_opt_x86_ext.dynout_planner", workers, lambda x: x.get("mode") in some, copies=True) if some else []
     if cold:
         from pare_opt_x86_ext import coldexit_planner
         others = coldexit_planner.merged(others, cold)
     return [*others, *moved]
 
 
-def surveyed_by(ctx, survey, family, planner, workers):
-    """What one of these planners finds. Each has a folder of its own, which only a plugin with that pass writes: under the one of the engine, as the
-    reports of WG-2 and WG-3 have it, or next to that, where `reduce` is."""
-    where, names = next((d for d in (survey / "vec" / family, survey / family) if d.is_dir()), survey / family), []
+def moving():
+    """The kinds of loops with a cursor that are planned. Set to 0 or 1:
+
+      EVIS_DYNOUT_COMPACT   (0)  elements that are kept go next to each other. 13 times as fast if data keeps half of them, and 0.76 to 0.86 times if it keeps one in
+                                 twenty, which nobody knows beforehand
+      EVIS_DYNOUT_COPIES    (1)  copies of areas that may overlap, blocks that are copied, and texts in which some elements become several (escapes).
+                                 The last ones lose about 10% if every tenth element is unusual"""
+    return {*(["compact"] if _context.switch("EVIS_DYNOUT_COMPACT", False) else []), *(["expand", "copy", "blocks"] if _context.switch("EVIS_DYNOUT_COPIES", True) else [])}
+
+
+def surveyed_by(ctx, survey, family, planner, workers, wanted=lambda x: True, **more):
+    """What one of these planners finds in <survey>/vec/<family>, a folder that only a plugin with that pass writes. `wanted`: which loops of the survey count.
+    `more` goes to the planner."""
+    where, names = survey / "vec" / family, []
     for f in _context.files(where):
         m = json.loads(f.read_text(encoding="utf-8"))
         hook = m.get("hook") or _context.EARLY
-        names += [at for x in m.get("loops", ()) if "turn" in x and ctx.permits(family, *(at := (x["function"], hook, x["header"])))]
+        names += [at for x in m.get("loops", ()) if "turn" in x and wanted(x) and ctx.permits(family, *(at := (x["function"], hook, x["header"])))]
     if not names:
         return []
 
@@ -403,7 +339,7 @@ def surveyed_by(ctx, survey, family, planner, workers):
         make = importlib.import_module(planner).make
         proofs.JOBS = workers
         left, found = {(function, header) for function, _, header in missing}, {}
-        for c in make(ctx.contracts, where.parent, workers=workers, only=lambda x: (x["function"], x["header"]) in left, **_context.knowing(make, ctx))[0]:
+        for c in make(ctx.contracts, where.parent, workers=workers, only=lambda x: (x["function"], x["header"]) in left, **more, **_context.knowing(make, ctx))[0]:
             found.setdefault((c.function, c.plan_hook, c.header_block), []).append(dataclasses.asdict(c))
         return found
 

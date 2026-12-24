@@ -11,9 +11,7 @@
     Kernels    one copy of each kernel in a program, however many units bring it
     Planner    one proof for many copies, workers, files that are there as a whole, the shared cache, the fast tier
 
-Which library: the real one. When `llvm-plugin/evis/evis_plugin.cpp` is in this checkout, `build_evis.sh` builds it. Before the tracks of
-Wave E.1 are merged, the core and the two other engines are taken from their branches into target/e1-vec-test/tree, which git ignores,
-next to the files of this checkout. Without those branches the tests that need a library are skipped, and say so.
+Which library: target/evis/libevis.so of this checkout, see evis_test_plugin.py.
 
 Nothing here is proved: entries say "none, this is a test of the plugin".
 """
@@ -41,15 +39,13 @@ sys.path.insert(0, str(TOOLS))
 import test_pare_opt_x86_ext as ext  # noqa: E402  the test loops, and the driver that compares two libraries
 import test_pare_opt_x86_ext_ifconv as ifconv  # noqa: E402  the loops of B2-T2
 from evis_opt import plan_schema  # noqa: E402
+from evis_test_plugin import evis  # noqa: E402
 from pare_opt_pixel import codegen, planner as pixel_planner, refit  # noqa: E402
 from pare_opt_x86_ext import kernels, machine, planner, proofs  # noqa: E402
 from pare_x86_core import elf  # noqa: E402
 
 PLUGIN = ROOT / "llvm-plugin"
 MINE = ("evis/evis_vec.cpp", "evis/evis_vec_symbolic.cpp", "evis/evis_vec_pixel.cpp")
-TRACKS = {"feat/e1-cpp-core": ("evis_common", "evis_plan", "evis_loop_utils", "evis_contract", "evis_plugin"),
-          "feat/e1-cpp-seq": ("evis_seq", "evis_seq_lower", "evis_seq_parsers", "evis_seq_vec_prefix"),
-          "feat/e1-cpp-hints": ("evis_hints", "evis_clang_guard")}
 BASE = ROOT / "target/e1-vec-test"
 WORK = BASE / str(os.getpid())
 EARLY, LATE = "optimizer_early", "vectorizer_start"
@@ -77,34 +73,7 @@ def together(*jobs):
         return [f.result() for f in [pool.submit(j) for j in jobs]]
 
 
-# -- the library ------------------------------------------------------------------------------------------------------------
-
-@once
-def evis():
-    """The path of libevis.so with the three files of this checkout"""
-    here = PLUGIN
-    if not (PLUGIN / "evis/evis_plugin.cpp").exists():
-        here = BASE / "tree/llvm-plugin"
-        files = {str(f.relative_to(PLUGIN)): f.read_bytes() for d in (PLUGIN / "evis", PLUGIN / "src", PLUGIN / "include") for f in d.iterdir() if f.is_file()}
-        files |= {f: (PLUGIN / f).read_bytes() for f in ("build_evis.sh", "fetch_headers.sh")}
-        for branch, names in TRACKS.items():
-            for n in names:
-                r = subprocess.run(["git", "-C", ROOT, "show", f"{branch}:llvm-plugin/evis/{n}.cpp"], capture_output=True)
-                if r.returncode:
-                    raise unittest.SkipTest(f"there is no evis_plugin.cpp here, and no {n}.cpp on {branch}: no library, so this was not tested")
-                files.setdefault(f"evis/{n}.cpp", r.stdout)
-        for f, text in files.items():
-            if not (here / f).exists() or (here / f).read_bytes() != text:
-                (here / f).parent.mkdir(parents=True, exist_ok=True)
-                (here / f).write_bytes(text)
-        for f in (here / "evis").iterdir():
-            if f"evis/{f.name}" not in files:
-                f.unlink()  # from an earlier run
-    r = run(["bash", here / "build_evis.sh", BASE / "so"], {"EVIS_BUILD_JOBS": JOBS}, ok=False)
-    if r.returncode:
-        raise AssertionError(r.stderr[-4000:])
-    return Path(r.stdout.split()[-1])
-
+# -- plans and logs --------------------------------------------------------------------------------------------------------------
 
 def plan(name, lowering=(), pixels=(), source=None):
     """A sealed plan with these entries of "stage2_lowering" and "pixel_kernels\""""

@@ -121,9 +121,9 @@ def one_proof(job):
         return {"name": kind, "proved": False, "queries": 0, "seconds": 0, "why": f"error {e!r}"}
 
 
-def make(contracts, survey, workers=None, only=None, force=None):
+def make(contracts, survey, workers=None, only=None, force=None, turn_of=planner.one_turn):
     """(entries, evidence by proof id, a row for every loop with gaps), as `planner.make` has them. `force`: this many turns at once, or "any"
-    for the best number, whether it pays or not and whatever LLVM does itself."""
+    for the best number, whether it pays or not and whatever LLVM does itself. `turn_of`: what checks a turn."""
     rows, wanted = [], []
     for found, x, turn, codes, enter, m in planner.gather(contracts, survey, only):
         t = turns.Turn(turn["text"])
@@ -141,7 +141,7 @@ def make(contracts, survey, workers=None, only=None, force=None):
         else:
             row["lanes"], row["cost"], _ = choice
             wanted.append((row, found[0], x, turn, codes, enter, m))
-    checked = planner.each(planner.one_turn, [(c, x["about"], turn["text"]) for _, c, x, turn, *_ in wanted], workers, [f"turn {r['function'][-50:]} {r['header']}" for r, *_ in wanted])
+    checked = planner.each(turn_of, [(c, x["about"], turn["text"]) for _, c, x, turn, *_ in wanted], workers, [f"turn {r['function'][-50:]} {r['header']}" for r, *_ in wanted])
     jobs = []
     for (row, _, x, turn, codes, enter, m), (facts, why) in zip(wanted, checked):
         row["why"], row["turn_proof"] = why or "", facts

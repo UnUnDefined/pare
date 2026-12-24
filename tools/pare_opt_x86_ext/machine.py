@@ -331,6 +331,34 @@ def _least_word(st, ins):
     return X._fall(ins)
 
 
+def _sign_test(w):
+    """vtestps, vtestpd: like vptest, but only the highest bit of each lane counts."""
+    def run(st, ins):
+        bits = X.op_bits(ins, 0)
+        a, b = st.vreg(ins.op0_register), X._vec_source(st, ins, 1, bits, 1)
+        top = bv(sum(1 << i for i in range(w - 1, bits, w)), bits)
+        st.set_flag("ZF", a & b & top == bv(0, bits))
+        st.set_flag("CF", ~a & b & top == bv(0, bits))
+        for f in ("OF", "AF", "PF", "SF"):
+            st.set_flag(f, z.BoolVal(False))
+        return X._fall(ins)
+    return run
+
+
+SECOND = (iced.Register.AH, iced.Register.BH, iced.Register.CH, iced.Register.DH)
+
+
+def _second_byte(plain):
+    """movzx, and AH, BH, CH, DH as its source: bits 8 to 15 of RAX, RBX, RCX, RDX. LLVM likes `movzx edx, dh` for the upper half of a mask."""
+    def run(st, ins):
+        if ins.op1_kind != OK.REGISTER or ins.op1_register not in SECOND:
+            return plain(st, ins)
+        require(iced.RegisterExt.size(ins.op0_register) == 4, "a second byte goes to 32 bits")
+        st.set_reg(ins.op0_register, X.widen(extract(15, 8, st.reg(iced.RegisterExt.full_register(ins.op1_register))), 24, False))
+        return X._fall(ins)
+    return run
+
+
 # The eight instructions of AVX2 that load elements from places of their own. strided_isa.py has the witnesses: this processor and x86-model.
 R, NUMBER = iced.Register, iced.RegisterExt.number
 # {mnemonic: (bits of an index, bits of an element)}
@@ -405,15 +433,17 @@ footprint._handles_gather = True  # whoever else has one for them must not put i
 
 
 def _install():
+    """All rules that the proofs of this package need, here and nowhere else: what an instruction means does not depend on what was imported before.
+    ifconv_isa, reduce_isa, bitops_isa, strided_isa and dynout_isa only look at these, in other words, and put nothing on top."""
     shifts = {"SLL": lambda x, k: x << k, "SRL": z.LShR, "SRA": lambda x, k: x >> k}
     replaced = {getattr(M, f"{v}P{op}{n}"): (w, run) for op, run in shifts.items() for n, w in (("W", 16), ("D", 32), ("Q", 64)) for v in ("", "V") if op + n != "SRAQ"}
     replaced = {k: _by_count(w, op, X._EXEC[k]) for k, (w, op) in replaced.items()}
-    replaced[M.VMOVSD] = binary_check._move_low(64)
-    X._EXEC.update(replaced)  # instead of those that only know immediates, and of a vmovsd in `pare_opt_x86` that only knows loads
+    replaced[M.MOVZX] = _second_byte(X._EXEC[M.MOVZX])
+    X._EXEC.update(replaced)  # instead of those that only know immediates, or no second byte
     more = {M.VGF2P8MULB: _field_product, M.VINSERTPS: _insert_single, M.VEXTRACTPS: X._EXEC[M.VPEXTRD], M.VPERMILPS: _permute_inside(32), M.VPERMILPD: _permute_inside(64),
             M.VPSIGNB: _with_sign(8), M.VPSIGNW: _with_sign(16), M.VPSIGND: _with_sign(32),
             M.VPMASKMOVD: _masked_move(32), M.VPMASKMOVQ: _masked_move(64), M.VMASKMOVPS: _masked_move(32), M.VMASKMOVPD: _masked_move(64),
-            M.VMOVDDUP: _duplicate(64, False), M.VMOVHLPS: _high_to_low, M.VPHMINPOSUW: _least_word, **dict.fromkeys(GATHERS, gather()),
+            M.VTESTPS: _sign_test(32), M.VTESTPD: _sign_test(64), M.VMOVDDUP: _duplicate(64, False), M.VMOVHLPS: _high_to_low, M.VPHMINPOSUW: _least_word, **dict.fromkeys(GATHERS, gather()),
             M.VMOVLPS: _move_half(0), M.VMOVLPD: _move_half(0), M.VMOVHPS: _move_half(1), M.VMOVHPD: _move_half(1),
             M.VPERMD: _permute(32), M.VPERMPS: _permute(32), M.VPERM2I128: _halves, M.VPERM2F128: _halves, M.VPDPWSSD: _dot,
             M.VPMULHW: _high(True), M.VPMULHUW: _high(False), M.VPMULHRSW: _rounded, M.VPAVGB: _mean(8), M.VPAVGW: _mean(16), M.VPMULDQ: _signed_product,

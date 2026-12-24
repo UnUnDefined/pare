@@ -6,7 +6,7 @@
             all inputs. `sample`
   operator  D2. What D0 takes for a division is the operator bvudiv (bvsdiv, ..) of the solvers. `operator`, for the divisors that are asked for
 
-Blocks of a loop are proved in `proofs.block`, where the nodes have the meaning that `bitops_isa.compute` gives them. For a division that is the
+Blocks of a loop are proved in `proofs.block`, where the nodes have the meaning that `turns.operation` gives them. For a division that is the
 formula of D0, and `proved` hands it out only after its theorem.
 
 THE MULTIPLIER IS NOT TRUSTED. `magic` guesses the numbers that LLVM's generator finds. If either of the two is wrong, or they differ, a proof
@@ -39,7 +39,7 @@ from pare_opt_x86_ext.machine import I, X, Z3
 from pare_x86_core import solver
 from pare_x86_core.solver import Reject, bv, conj, extract, require
 
-HERE = (*proofs.HERE, Path(__file__), Path(proofs.__file__), Path(bitops_isa.__file__))
+HERE = proofs.HERE
 BUDGET_MS = 40000
 WIDTHS = (8, 16, 32, 64)
 

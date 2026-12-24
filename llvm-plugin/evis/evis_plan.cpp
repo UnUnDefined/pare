@@ -255,7 +255,30 @@ unsigned rankOf(ArrayRef<std::string> TieBreak, StringRef Kind) { // seq_crc32c_
 bool isKind(StringRef Engine, StringRef Kind) {
   if (Engine == "vec")
     return Kind == "vec_lanes" || Kind == "vec_copy" || Kind == "vec_pixel";
-  return Kind == "seq_crc32c_step" || (Kind.starts_with("seq_") && is_contained(kTieBreak, Kind));
+  // The first three have no name in kTieBreak and come last. That list stands in every plan, so it stays as it is.
+  return Kind == "seq_crc32c_step" || Kind == "seq_subset_scan" || Kind == "seq_varint_decode" || (Kind.starts_with("seq_") && is_contained(kTieBreak, Kind));
+}
+
+// What the plan has to say about a loop of the two kinds that came last. Whether it is true of the loop is for the engine to find out.
+const char *badParams(StringRef Kind, const json::Object &P) {
+  if (Kind != "seq_subset_scan" && Kind != "seq_varint_decode")
+    return nullptr;
+  auto Words = [&](StringRef Key) { // a list of texts
+    const json::Array *A = P.getArray(Key);
+    return A && all_of(*A, [](const json::Value &V) { return V.getAsString().has_value(); });
+  };
+  if (!Words("loads") || P.getArray("loads")->size() != 1)
+    return "params: loads is not one load";
+  if (P.getInteger("min").value_or(0) < 1)
+    return "params: min is less than 1";
+  if (Kind == "seq_varint_decode")
+    return misfit(P.get("sink"), Want::Word) || misfit(P.get("width"), Want::Int) || misfit(P.get("kernel"), Want::Hash) ? "params: sink, width or the hash of the kernel is missing" : nullptr;
+  if (misfit(P.get("set"), Want::Hash) || misfit(P.get("class"), Want::Word) || !Words("tables"))
+    return "params: set, class or tables is missing";
+  const StringRef Copy = P.getString("copy").value_or("");
+  if (Copy != "none" && Copy != "copy1" && Copy != "widen1to4")
+    return "params: no such way to copy";
+  return Copy == "widen1to4" && misfit(P.get("widen"), Want::Word) ? "params: the kernel that widens has no name" : nullptr;
 }
 
 std::vector<std::string> tieBreak() { return {std::begin(kTieBreak), std::end(kTieBreak)}; }
@@ -545,6 +568,8 @@ std::string take(const Section &S, const json::Object &E, EvisPlan &P) {
     if (!isKind(X.Engine, X.Kind))
       return "engine " + X.Engine + " has no kind " + X.Kind;
     X.Params = *E.getObject("params");
+    if (const char *Why = badParams(X.Kind, X.Params))
+      return Why;
     P.Stage2Lowering.push_back(std::move(X));
   } else {
     AntiSlpEntry X;

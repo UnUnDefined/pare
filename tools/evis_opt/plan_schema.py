@@ -27,8 +27,10 @@ SECTIONS = ("stage0_clang_guards", "stage1_hints", "pixel_kernels", "stage2_lowe
 TIE_BREAK = ("seq_crc_fold", "seq_crc32c", "seq_limbs", "seq_adler4", "seq_hex_decode", "seq_hex_encode", "vec_pixel", "vec_lanes", "vec_copy",
              "seq_parser_bits", "seq_parser_run", "seq_scan", "seq_vec_prefix")
 HOOKS = ("optimizer_early", "vectorizer_start")
-# `seq_crc32c_step` is a kind of the C++ dispatcher that the tie-break list does not name. It ranks behind all that are named.
-KINDS = {"vec": {"vec_lanes", "vec_copy", "vec_pixel"}, "seq": {k for k in TIE_BREAK if k.startswith("seq_")} | {"seq_crc32c_step"}}
+# Kinds of the C++ dispatcher that the tie-break list does not name. They rank behind all that are named. The list itself stays as it is: it stands in every plan,
+# and the plugin compares it word for word.
+UNNAMED = {"seq_crc32c_step", "seq_subset_scan", "seq_varint_decode"}
+KINDS = {"vec": {"vec_lanes", "vec_copy", "vec_pixel"}, "seq": {k for k in TIE_BREAK if k.startswith("seq_")} | UNNAMED}
 PARSER_VARIANTS = 4  # so many `seq_parser_run` entries may share a loop, if they read the same byte
 KEY_ENV, KEY_FILE = "EVIS_CACHE_KEY", ".config/evis/cache.key"
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -161,6 +163,25 @@ def _fits(value, want):
     return type(value) is want
 
 
+def _bad_params(kind, p):
+    """`badParams` in evis_plan.cpp: what the plan has to say about a loop of the two kinds that came last"""
+    words = lambda k: type(p.get(k)) is list and all(type(x) is str for x in p[k])  # noqa: E731
+    if kind not in ("seq_subset_scan", "seq_varint_decode"):
+        return None
+    if not words("loads") or len(p["loads"]) != 1:
+        return "params: loads is not one load"
+    if not _fits(p.get("min"), _INT) or p["min"] < 1:
+        return "params: min is less than 1"
+    if kind == "seq_varint_decode":
+        fine = _fits(p.get("sink"), _TEXT) and _fits(p.get("width"), _INT) and _fits(p.get("kernel"), _HASH)
+        return None if fine else "params: sink, width or the hash of the kernel is missing"
+    if not _fits(p.get("set"), _HASH) or not _fits(p.get("class"), _TEXT) or not words("tables"):
+        return "params: set, class or tables is missing"
+    if p.get("copy") not in ("none", "copy1", "widen1to4"):
+        return "params: no such way to copy"
+    return "params: the kernel that widens has no name" if p["copy"] == "widen1to4" and not _fits(p.get("widen"), _TEXT) else None
+
+
 def _entry_problems(section, e):
     if type(e) is not dict:
         return ["not an object"]
@@ -178,6 +199,8 @@ def _entry_problems(section, e):
             out.append(str(why))
     if section == "stage2_lowering" and not out and e["kind"] not in KINDS[e["engine"]]:
         out.append(f"engine {e['engine']} has no kind {e['kind']}")
+    if section == "stage2_lowering" and not out and (why := _bad_params(e["kind"], e["params"])):
+        out.append(why)
     if section == "stage1_hints" and not out and not (e["hints"] and all(type(h) is dict and _fits(h.get("id"), _TEXT) and _fits(h.get("kind"), _TEXT) and type(h.get("block")) is int for h in e["hints"])):
         out.append("a hint without id, kind or block")
     return out

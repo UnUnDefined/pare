@@ -28,8 +28,10 @@ if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 from evis_contract import blackboard  # noqa: E402
+from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import region as regions, schema, verify  # noqa: E402
 from pare_opt_x86_ext import kernels, machine, proofs, turns  # noqa: E402
+from pare_x86_core import solver  # noqa: E402
 
 SECONDS = 60  # for the contract of one loop
 
@@ -319,13 +321,14 @@ class Check:
     """One turn of the contract is one turn of the plugin. By induction all of them are, as long as the guards hold: `form` is what
     a turn begins with, `now` what it ends with, and form(K + 1) = now(K)."""
 
-    def __init__(self, contract, about, text):
+    def __init__(self, contract, about, text, numbers=None):
+        """`numbers`: may operations on numbers be written in one way? None: `numbers_only` says so"""
         if not turns.same(about, text):
             raise No("the description is not the one that was hashed")
         c = dict(contract)  # tables are memory like any other: what is proved holds for whatever they contain
         c["footprint"] = dict(c["footprint"], ranges=[dict(r, kind="opaque_addr") if r["kind"] == "lut" else r for r in c["footprint"]["ranges"]])
         self.b = b = verify.builder()
-        self.stats, self.said = verify.Stats(), Said(about, b, numbers_only(contract, about))
+        self.stats, self.said = verify.Stats(), Said(about, b, numbers_only(contract, about) if numbers is None else numbers)
         self.loop, t = Loop(c, b, self.said.on), self.said.t
         self.wide, self.known, self.goals = {}, {}, 0  # what a term may be replaced with: narrow counters, and facts
         self.decided = {}
@@ -601,16 +604,21 @@ def _late(*_):
 
 
 def files():
-    """Every file that has a part in what is proved about a turn: this one, what reads turns, the checker of the contracts, the blackboard and the
-    summaries that it uses, the rules about undef, and the solvers."""
+    """Every file that has a part in what is proved about a turn: this package, the checker of the contracts, the blackboard and the summaries that
+    it uses, the rules about undef, and the solvers."""
     tools = ROOT / "tools"
-    return [Path(__file__), Path(turns.__file__), *(f for d in ("evis_contract", "pare_contract", "pare_x86_core") for f in sorted((tools / d).glob("*.py"))), tools / "pare_alive2/noundef_gate.py"]
+    return [*proofs.HERE, *(f for d in ("evis_contract", "pare_contract", "pare_x86_core") for f in sorted((tools / d).glob("*.py"))), tools / "pare_alive2/noundef_gate.py"]
+
+
+def settings():
+    """How the solvers are asked, and which ones: what one of them proved counts for another only if all of this is the same."""
+    return [verify.STRICT_SMT, verify.TIMEOUT_MS, solver.solver_versions()]
 
 
 def one_turn(job):
     """(evidence, None) or (None, why not) for one loop. Runs in a process of its own. What was proved is remembered, together with
-    the contract, the claim and every file that has a part in it."""
-    name = hashlib.sha256(b"".join(hashlib.sha256(f.read_bytes()).digest() for f in files()) + json.dumps(job, sort_keys=True).encode()).hexdigest()
+    the contract, the claim, every file that has a part in it, and `settings`."""
+    name = hashlib.sha256(b"".join(hashlib.sha256(f.read_bytes()).digest() for f in files()) + json.dumps([job, settings()], sort_keys=True).encode()).hexdigest()
     path = machine.OUT / "proofs" / f"turn-{name[:32]}"
     if (known := proofs.reread(path)) is not None:
         return known, None
@@ -618,6 +626,17 @@ def one_turn(job):
     if facts:
         proofs.publish(path, json.dumps(facts))
     return facts, why
+
+
+def defined(contract):
+    """The facts at the entry of a loop are used as if whatever breaks them were undefined there. A `range` or `nonnull` without `noundef` only makes poison,
+    which a loop may carry along and never look at. Such a contract proves nothing about a turn."""
+    try:
+        fine = noundef_gate.judge(contract).ok
+    except RecursionError:  # it follows operands by calling itself
+        fine = False
+    if not fine:
+        raise No("a promise about a value that may be undefined")
 
 
 def check(contract, about, text):
@@ -628,6 +647,7 @@ def check(contract, about, text):
         r = regions.RegionContract(contract)
         if not r.usable:
             raise No("the contract is not complete")
+        defined(contract)
         # A contract that ends at a call without a summary will do: the way there is an exit, and `run` proves that no turn takes one.
         with verify.one_builder():
             facts = Check(contract, about, text).run()
@@ -714,10 +734,10 @@ def gather(contracts, survey, only=None):
     return out
 
 
-def make(contracts, survey, workers=None, only=None, force=None, copies=False):
+def make(contracts, survey, workers=None, only=None, force=None, copies=False, turn_of=one_turn):
     """(entries, evidence by proof id, a row for every loop that the plugin understands). `workers`: processes at once, but never more than
     `proofs.workers()`, which is also the default. `copies`: use the copy kernel. `force`, for tests: this many turns at once,
-    0 for the copy kernel, "any" for the best number, whether it pays or not and whatever LLVM does itself."""
+    0 for the copy kernel, "any" for the best number, whether it pays or not and whatever LLVM does itself. `turn_of`: what checks a turn."""
     rows, wanted = [], []
     for found, x, turn, codes, enter, m in gather(contracts, survey, only):
         row = {"function": x["function"], "header": x["header"], "source": x.get("source", ""), "turn": x["turn"], "steps": x["steps"], "forks": x["forks"], "why": ""}
@@ -739,7 +759,7 @@ def make(contracts, survey, workers=None, only=None, force=None, copies=False):
         else:
             row["lanes"], row["cost"] = choice
             wanted.append((row, found[0], x, turn, codes, enter, m))
-    checked = each(one_turn, [(c, x["about"], turn["text"]) for _, c, x, turn, *_ in wanted], workers, [f"turn {r['function'][-50:]} {r['header']}" for r, *_ in wanted])
+    checked = each(turn_of, [(c, x["about"], turn["text"]) for _, c, x, turn, *_ in wanted], workers, [f"turn {r['function'][-50:]} {r['header']}" for r, *_ in wanted])
     jobs = []
     for (row, _, x, turn, codes, enter, m), (facts, why) in zip(wanted, checked):
         row["why"], row["turn_proof"] = why or "", facts

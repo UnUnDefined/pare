@@ -40,9 +40,9 @@ def sha(text):
 
 GOOD = dict(scalar_uops_per_turn=8.0, kernel_uops_per_turn=1.0, entry_overhead_uops=8, peel_turns=8, min_turns=16, code_size_bytes=120, outlined=False)
 FACTS = dict(data_dependent_exit=False, depth=1, function_loops=1, llvm_vectorized=False)
-RUN = dict(loads=["7:0"], ways="0", fold=1, gate="turn", set="f" * 64, min=16, peel=8, again=8, pause=64, long=16)
+RUN = dict(loads=["7:0"], ways="0", fold=1, gate="turn", set="f" * 64, min=16, peel=8, again=8, long=16)
 PARAMS = {"lanes": dict(lanes=16, turn_sha256=IR), "copy": dict(lanes=0, turn_sha256=IR), "pixel": dict(formula="f", asm="ret", min=16), "state_skip": RUN,
-          "prefix_xor": dict(loads=["7:0"], pause=64, min=16)}
+          "prefix_xor": dict(loads=["7:0"], peel=8, again=8, long=16, min=16)}
 
 
 def cand(kind, function="f", header=7, engine=None, cost=None, loop=None, params=None, proof=None, hook="OptimizerEarly", module="m", ir=IR):
@@ -314,8 +314,11 @@ class Gates(unittest.TestCase):
             self.check([], kind, loop=dict(early, idle_bytes=64))
             self.check(["short_runs"], kind, loop=dict(early, idle_bytes=63))
             self.check(["short_runs"], kind, loop=dict(early, idle_bytes=None))
-            for pause in (0, 63, None, "64"):
-                self.check(["short_runs"], kind, loop=dict(early, idle_bytes=250), params=dict(pause=pause))
+            for name, least in (("again", 8), ("long", 16)):  # when a loop tries again, see evis_seq_parsers.cpp
+                self.check([], kind, loop=dict(early, idle_bytes=250), params={name: least + 1})
+                for value in (0, least - 1, None, str(least), True):
+                    self.check(["short_runs"], kind, loop=dict(early, idle_bytes=250), params={name: value})
+            self.check([], kind, loop=dict(early, idle_bytes=250), params=dict(pause=0))  # nobody writes or reads that one
         self.check(["short_runs"], "prefix_xor", loop=dict(data_dependent_exit=True, idle_bytes=250, states_replaced=1))
 
     def test_code_size(self):
@@ -499,7 +502,7 @@ class Adapters(unittest.TestCase):
 
     def parsers(self):
         from pare_opt_parsers import kernels
-        tuning = dict(peel=8, again=8, pause=64, long=16, min=16)
+        tuning = dict(peel=8, again=8, long=16, min=16)
         run = lambda ways, proof: dict(self.BASE, kind="run", **{"class": "nib"}, tables="00" * 16, set="f" * 60 + "0000", loads="7:0", ways=ways, fold=1, **tuning, proof=proof * 64)  # noqa: E731
         bits = dict(self.BASE, header=20, kind="bits", loads="20:0", phis="1,2", layers=2, codes="0,1", states="0,1;1,0", fold=1, **tuning, proof="7" * 64)
         kernels.write_plan(self.d / "par.json", [run("0", "5"), run("1", "6"), bits])
@@ -539,7 +542,7 @@ class Adapters(unittest.TestCase):
 
     def test_parsers(self):
         a, b, bits = adapters.from_parsers(self.parsers())
-        self.assertEqual((a.plan_kind, a.loop.idle_bytes, a.params["pause"], a.params["loads"], a.params["ways"], b.params["ways"]), ("seq_parser_run", 240, 64, ["7:0"], "0", "1"))
+        self.assertEqual((a.plan_kind, a.loop.idle_bytes, a.params["again"], a.params["long"], a.params["loads"], a.params["ways"], b.params["ways"]), ("seq_parser_run", 240, 8, 16, ["7:0"], "0", "1"))
         self.assertEqual((bits.plan_kind, bits.loop.idle_bytes, bits.loop.states_replaced), ("seq_parser_bits", 252, 2))
         # 189 bytes and nothing known about the function, so it counts as one with several loops. There the plugin makes a function of the kernel.
         self.assertEqual((a.cost.outlined, a.loop.function_loops > 1, winners(a, b)), (True, True, ["state_skip"] * 2))
