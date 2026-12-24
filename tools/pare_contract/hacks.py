@@ -32,7 +32,9 @@ and what it finds depends on nothing but the region: not on time, and not on wha
 import abc
 import contextlib
 import dataclasses
+import functools
 import json
+import os
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -40,9 +42,17 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from evis_contract import blackboard, router  # noqa: E402
 from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import cases, claims, laws, proof_cache, recognize, region as regions, schema, verify  # noqa: E402
 from pare_contract.solvers import CLOCK, COUNTED, Hung  # noqa: E402
+
+# These lie outside of this package and have a say in answers: the lemmas about floating point, the blackboard that decides which of them may be
+# used, and the rules about undef. No cache may take one version of them for another.
+for _f in (*Path(blackboard.__file__).resolve().parent.glob("*.py"), Path(noundef_gate.__file__).resolve()):
+    proof_cache.OUTSIDE.setdefault(_f, (proof_cache._stamp(_f), _f.read_bytes()))
+for _f in (proof_cache.outside, proof_cache._everything, proof_cache._code):
+    _f.cache_clear()
 
 laws.time = CLOCK  # its limit is on the counted clock as well. That module takes the time from nowhere else
 laws.DEAD_MS = 1000  # of 85 conditions that were proved never to change, four took longer than 700, and as many again were never proved
@@ -181,7 +191,7 @@ def _judge(region, candidate):
         stats.append(v.stats)
         return result(v.equivalent, v.reason)
     if type(claim) is Named:
-        m = recognize.recognize(c)
+        m = recognize.recognize(c, blackboard.attached(region))
         if m is None or (m.family, m.detail) != (claim.family, claim.detail):
             return result(False, "the loop is not proved to be that" + (f", it is {m.family} {m.detail}" if m else ""))
         stats.append(verify.Stats(queries=m.queries, rewritten=m.rewritten))
@@ -281,13 +291,34 @@ def here(region):
         _here = old
 
 
+MODES = ("census", "compile")
+
+
+def mode_of(mode=None):
+    """"census": every plug-in is asked about every region. "compile": only what can end in faster code, as evis_contract.router sees it. If nobody
+    says which, $EVIS_DISCOVERY_MODE does, and without that it is the census."""
+    mode = mode or os.environ.get("EVIS_DISCOVERY_MODE") or "census"
+    if mode not in MODES:
+        raise ValueError(f"no such mode: {mode}")
+    return mode
+
+
+def useful(h, route):
+    """Is a plug-in asked on this route? One that the router has never heard of always is."""
+    wanted = None if route is None else router.wanted_hacks(route)
+    return wanted is None or h.name in wanted or h.name not in router.ALL_LAYER1_PLUGINS
+
+
 class Search:
     """All that the plug-ins have to say about one region. Each has BUDGET seconds of the counted clock (solvers.CLOCK) to itself.
-    To be used with a fresh builder and inside `here(region)`."""
+    To be used with a fresh builder and inside `here(region)`. `mode` as in `mode_of`. In compile mode `route` says what is asked and why the rest
+    is not, and `skipped_by_router` that no solver was asked anything, not even whether the contract is true."""
 
-    def __init__(self, region):
+    def __init__(self, region, mode=None):
         self.asked, self.region, self.sound = region, None, False  # `region`: with the claims that are proved, see `settled`
         self.proofs, self.refused, self.over, self.errors = [], [], [], []
+        self.mode, self.route, self.skipped_by_router = mode_of(mode), None, False
+        self.apart = frozenset()  # `or disjoint` that hold anyway, see verify.Region
 
     def turn(self, name, fn, purse=None):
         """fn(), or None and True if that takes too long. `purse`: ms for goals that stay open, see `verify.prove`."""
@@ -303,7 +334,7 @@ class Search:
     def settle(self, region):
         """`region.settled()`, worked out with the builder in use: what is proved on the way is needed again and again."""
         _here.add(region.digest)
-        verify.settle(region.contract, check=verify.check_here)
+        verify.settle(region.contract, check=functools.partial(verify.check_here, discharged_disjoint=self.apart) if self.apart else verify.check_here)
         out = region.settled()
         _here.add(out.digest)
         return out
@@ -312,16 +343,25 @@ class Search:
         """A loop whose own check does not finish is tried once more without trip counts: that contract says less, and what is proved
         about it is true all the same."""
         r = self.asked
+        if self.mode == "compile":
+            bb = blackboard.attach_blackboard(r)
+            self.route = router.route(bb, mode="compile")
+            if not self.route.run_smt:
+                self.region, self.skipped_by_router = r, True
+                return False
+            self.apart = bb.noundef.disjoint_or_discharged if bb.usable else frozenset()
         self.region, late = self.turn("check", lambda: self.settle(r))
         if late and r.is_loop:
             counts = [("count", i) for i in range(len(r.contract["trip"]["counted_exits"]))]
             self.region, _ = self.turn("check without counts", lambda: self.settle(r.weaker(verify._without(r.contract, counts))))
         self.sound = self.region is not None and self.region.check().ok
+        if self.sound and self.route is not None:
+            blackboard.attach_blackboard(self.region)  # claims that were not proved are gone from it, so it is another one
         return self.sound
 
     def ask(self, hacks, enough=lambda proofs: False):
         for h in hacks:
-            if h.name == "float_laws" and len(self.region.contract["body"]["nodes"]) > LARGE_FLOAT:
+            if h.name == "float_laws" and len(self.region.contract["body"]["nodes"]) > LARGE_FLOAT or not useful(h, self.route):
                 continue
             purse = h.purse if h.whole else laws.DEAD_MS  # if one condition cannot be settled in that time, hardly any after it can
             error, late = self.turn(h.name, lambda: ask(h, self.region, self.proofs, self.refused), purse)
@@ -331,14 +371,22 @@ class Search:
                 return
 
 
-def discover(region, hacks=None):
+def discover(region, hacks=None, mode=None):
     """Every proof every plug-in gets through the gate, about the region without the claims LLVM made and
-    nobody could prove (`settled`). Returns (region the proofs are about, proofs)."""
+    nobody could prove (`settled`). Returns (region the proofs are about, proofs). `mode` as in `mode_of`: in compile mode only plug-ins that the
+    router has a use for, and nothing at all, not even the check, for a region that it skips."""
     if not region.usable:
+        return region, []
+    route = router.route(blackboard.attach_blackboard(region), mode="compile") if mode_of(mode) == "compile" else None
+    if route is not None and not route.run_smt:
         return region, []
     region, proofs = region.settled(), []
     if region.check().ok:
+        if route is not None:
+            blackboard.attach_blackboard(region)
         for h in hacks if hacks is not None else everything():
+            if not useful(h, route):
+                continue
             error = ask(h, region, proofs, [])
             if error:
                 print(f"{region.id}: error in plug-in {error}", file=sys.stderr)
@@ -453,7 +501,7 @@ class Families(RegionHack):
         return region.is_loop and region.complete and recognize.plausible(region.contract)
 
     def propose(self, region):
-        for _, _, m in recognize.guess(region.contract):
+        for _, _, m in recognize.guess(region.contract, blackboard.attached(region)):
             return Candidate(self.name, Named(m.family, m.detail))
         return None
 

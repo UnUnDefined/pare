@@ -27,6 +27,7 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from evis_contract import blackboard  # noqa: E402
 from pare_contract import schema, verify  # noqa: E402
 from pare_contract.verify import Loop, Memory, Stats  # noqa: E402
 
@@ -500,21 +501,36 @@ def plausible(c):
     return (not stores and (state == 1 or loads == [1])) or (stores == 1 and len(loads) <= 2) or (state == 0 and stores == len(loads))
 
 
-def guess(contract):
+def possible(bb):
+    """The finders that do not give up at once, for a contract that is `plausible`. Read off the blackboard, with the very conditions that they
+    begin with: how much is read and written in a turn, and how many values are carried that are no counters."""
+    reads, writes = ([s for s in bb.streams if s.rw == rw] for rw in "rw")
+    r, w, states = len(reads), len(writes), len(bb.state_phis)
+    byte = r == 1 and reads[0].elem_bytes == 1 and reads[0].stride_bytes in (1, -1)
+    can = {find_crc: r and not w and states == 1, find_limbs: w == 1 and 1 <= r <= 2 and states == 1, find_scan: byte and not w and not states,
+           find_count: byte and not w and states == 1, find_map: byte and w == 1 and not states, find_copy: w and r == w and not states}
+    return tuple(f for f in FINDERS if can.get(f, True))
+
+
+def guess(contract, bb=None):
     """(view, finder, match) for each family the loop seems to belong to. No solver runs, nothing is
-    proved. Whatever can be proved is among the guesses: a sample input never contradicts a true claim."""
+    proved. Whatever can be proved is among the guesses: a sample input never contradicts a true claim.
+
+    `bb`: the blackboard of this contract, if somebody has it. Then families that its shape rules out cost nothing, and a loop that all of them
+    are ruled out for is not even looked at. The answer is the same. A blackboard of another contract is not used."""
     if plausible(contract):
-        v = View(contract)
-        for find in FINDERS:
+        some = FINDERS if bb is None or bb.digest != blackboard.digest_of(contract) else possible(bb)
+        v = View(contract) if some else None
+        for find in some:
             v.sure = False
             m = find(v)
             if m is not None:
                 yield v, find, m
 
 
-def recognize(contract):
-    """Match for a complete loop contract, or None. Nothing is returned that was not proved."""
-    for v, find, _ in guess(contract):
+def recognize(contract, bb=None):
+    """Match for a complete loop contract, or None. Nothing is returned that was not proved. `bb` as in `guess`."""
+    for v, find, _ in guess(contract, bb):
         v.sure = True
         m = find(v)
         if m is not None:

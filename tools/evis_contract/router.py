@@ -2,6 +2,7 @@
 
     plan = router.route(bb)                      compile mode: only what can end in faster code
     plan = router.route(bb, mode="census")       everything, as Layer 1 does without a router
+    names = router.wanted_hacks(plan)            the plug-ins of Layer 1 that these passes can use, None for all of them
 
 A plan proves nothing and hides nothing. What an engine is not asked about stays the code that LLVM made, and `skip_reasons` says for each
 engine and each of its passes what was missing. A trigger may only be too generous: a loop that an engine could take and that is skipped
@@ -19,6 +20,33 @@ ENGINES = {
 # The names of the plug-ins of pare_contract, those that ask about any region first.
 ALL_LAYER1_PLUGINS = ("small_table", "loop_family", "algebra", "straight_line", "mixers", "float_laws", "branches", "composed", "varlen",
                       "branchless_codec", "isa_cover", "dead_guard")
+# What Layer 1 can say that a pass has a use for. The planners of the kernels start from `recognize`, which is loop_family, or from the contract
+# itself; what algebra, branches and float_laws know about a loop is what is to be rewritten by hand or by a new kernel. A dead edge or a bound
+# that is checked once needs conditions that always come out the same, and nothing else.
+NEEDS = {
+    "vec.lanes": ("loop_family", "algebra", "float_laws", "branches"),
+    "vec.pixel": ("loop_family", "algebra", "branches"),
+    "vec.map_synth": ("loop_family", "algebra"),
+    "vec.reduce": ("loop_family", "algebra"),
+    "vec.strided": ("loop_family", "algebra", "float_laws", "branches"),
+    "vec.vec_prefix": ("algebra", "branches"),
+    "vec.apart_guard": ("loop_family", "algebra"),
+    "seq.scan": ("loop_family", "branches"),
+    "seq.limbs": ("loop_family",),
+    "seq.hex": ("loop_family", "algebra"),
+    "seq.adler": ("loop_family", "algebra"),
+    "seq.crc": ("loop_family", "algebra"),
+    "seq.parser_skip": ("loop_family", "branches"),
+    "seq.overlap_copy": ("loop_family",),
+    "hints.edge": ("dead_guard",),
+    "hints.version": ("dead_guard",),
+}
+
+
+class RouteDecision(RoutePlan):
+    """A RoutePlan that also says it the other way round: is there anything to ask a solver?"""
+    __slots__ = ()
+    run_smt = property(lambda self: not self.smt_skipped)
 
 
 def _all(why):
@@ -101,14 +129,21 @@ def _triggers(bb, config):
     }
 
 
-def route(bb: FactBlackboard, mode: str = "compile", config: RouteConfig = DEFAULT) -> RoutePlan:
+def wanted_hacks(decision: RoutePlan) -> frozenset[str] | None:
+    """Names of the plug-ins of pare_contract that are of use to these passes, None for all. A pass that nobody has listed in NEEDS may need any."""
+    if decision.mode == "census" or any(p not in NEEDS for p in decision.sub_passes):
+        return None
+    return frozenset(name for p in decision.sub_passes for name in NEEDS[p])
+
+
+def route(bb: FactBlackboard, mode: str = "compile", config: RouteConfig = DEFAULT) -> RouteDecision:
     if mode == "census":
-        return RoutePlan("census", ("census_all",), ALL_LAYER1_PLUGINS)
+        return RouteDecision("census", ("census_all",), ALL_LAYER1_PLUGINS)
     if mode != "compile":
         raise ValueError(f"no such mode: {mode}")
     skip, left = _bailout(bb, config)
     if left == ():
-        return RoutePlan(mode, (), (), skip, True)
+        return RouteDecision(mode, (), (), skip, True)
     triggers = _triggers(bb, config)
     engines, passes = [], []
     for engine, names in ENGINES.items():
@@ -129,4 +164,4 @@ def route(bb: FactBlackboard, mode: str = "compile", config: RouteConfig = DEFAU
             engines.append(engine)
         else:
             skip[engine] = "no pass has a trigger"
-    return RoutePlan(mode, tuple(engines), tuple(passes), skip, not engines)
+    return RouteDecision(mode, tuple(engines), tuple(passes), skip, not engines)

@@ -961,7 +961,10 @@ class Step:
 class Region:
     """A loop or a function without loops, over the terms of one builder."""
 
-    def __init__(self, contract, b, tag="", args=None):
+    def __init__(self, contract, b, tag="", args=None, discharged_disjoint=frozenset()):
+        """`discharged_disjoint`: `or disjoint` nodes whose sides have no bit in common whatever anybody promised, as evis_contract.blackboard reads
+        off their bounds. What follows anyway need not be among the facts of every question. To leave out a fact can only make less provable, so
+        nothing rests on that list being right. Under STRICT_SMT it is not looked at."""
         self.c, self.b, self.tag = contract, b, tag
         self.nodes = contract["body"]["nodes"]
         self.phis = contract["body"].get("phis", [])
@@ -972,6 +975,7 @@ class Region:
         self.outer = {}  # concrete runs only: values loaded outside the loop
         self.base = {}  # values that do not change during the loop
         self.kept = {i for i, g in contract["body"]["no_poison_facts"] if self.nodes[g].get("v") == "1"}  # always have a value, or the source would be undefined
+        self.apart = frozenset() if STRICT_SMT else frozenset(i for i in discharged_disjoint if self.nodes[i]["op"] == "or")
 
     def _leaf(self, i, n, frame):
         b, op, w, x = self.b, n["op"], n["w"], n.get("x")
@@ -1127,7 +1131,7 @@ class Region:
                 reads.append((guard, at[0], seen, i))
             if kind in BULK:
                 writes.append((guard, at[0], n, i))
-        facts = [b.implies(self.value(g, memo, frame), self.flags_hold(n, memo, frame)) for n, g in c["body"]["no_poison_facts"]]
+        facts = [b.implies(self.value(g, memo, frame), self.flags_hold(n, memo, frame)) for n, g in c["body"]["no_poison_facts"] if n not in self.apart]
         facts += [b.implies(self.value(g, memo, frame), self.value(n, memo, frame)) for n, g in c["body"]["assumes"]] + known
         # Where a constant table sits in memory never matters: its loads are not memory reads here.
         facts = [f for f in facts if not any(t.op == "sym" and t.val.startswith("global:") for t in closure([f]))]
@@ -1323,10 +1327,13 @@ def check_self(contract):
     return SelfCheck(r.ok, list(r.problems), replace(r.stats), list(r.lost))
 
 
-def check_here(contract):
+def check_here(contract, discharged_disjoint=frozenset()):
     """`check_self` with the builder in use, whether the answer is known or not. For the region that all the work to come is about:
-    most of what is proved here is needed again."""
-    r = _check_self(contract)
+    most of what is proved here is needed again. `discharged_disjoint` as for `Region`: if it does not work without those facts, it is done once
+    more with them, so that the answer is the one of `check_self`."""
+    r = _check_self(contract, discharged_disjoint)
+    if discharged_disjoint and not r.ok and not STRICT_SMT:
+        r = _check_self(contract)
     _keep(_check_key(contract), r)
     return r
 
@@ -1348,21 +1355,21 @@ def _sooner(share):
         TIMEOUT_MS = old
 
 
-def _check_self(contract):
+def _check_self(contract, discharged_disjoint=frozenset()):
     """First with unknown memory contents, and if that is not enough with every load and store in order."""
     with one_builder(), _sooner(CHECK_SHARE):
-        r = _check(contract, Unknowns)
+        r = _check(contract, Unknowns, discharged_disjoint)
         if r.ok or not any(e["kind"] != "load" for e in contract["effects"]) and not any(n["op"] == "mem_result" for n in contract["body"]["nodes"]):
             return r
         if r.lost and not any(what in ("affine", "count", "early", "footprint", "trip") for what, *_ in r.lost):
             return r
-        again = _check(contract, lambda b: Memory(b, "M"))
+        again = _check(contract, lambda b: Memory(b, "M"), discharged_disjoint)
     again.stats.queries += r.stats.queries
     again.stats.rewritten += r.stats.rewritten
     return again
 
 
-def _check(contract, memory):
+def _check(contract, memory, discharged_disjoint=frozenset()):
     b, stats, problems, lost = builder(), Stats(), [], []
     tried = trial(contract)
     wrong = tried.wrong if tried else set()
@@ -1371,7 +1378,7 @@ def _check(contract, memory):
         problems.append(text)
         lost.append(claim)
 
-    region = Region(contract, b)
+    region = Region(contract, b, discharged_disjoint=discharged_disjoint)
     if tried and tried.rows:
         region.seed(tried, memory(b))
     if contract["kind"] != "loop":
