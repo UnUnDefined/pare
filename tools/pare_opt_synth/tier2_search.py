@@ -5,7 +5,8 @@ from f alone: 15, f of the first and the last legal byte, and the places where f
 in one shuffle, whose table is read off, or in the sum of two halves that were met before.
 
 The search stops after a number of candidates, not after a time: the same question has the same answer on every machine. The
-number is chosen so that two seconds are enough. A clock watches that, and a run that it stopped is not remembered as "nothing".
+number is chosen so that two seconds are enough on a quiet machine (2.2 on a busy one). A clock looks between the rounds, and a run
+that it stopped is not remembered as "nothing".
 
 What comes back is a plain program without `gfni`, and is checked here like everything else.
 """
