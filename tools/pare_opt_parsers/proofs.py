@@ -20,6 +20,8 @@ The meaning of the instructions comes from `pare_x86_core/x86sem.py`. Every inst
 those that work on registers alone with x86-model in AnTT.
 
 In a program LLVM compiles the block again, next to other code. That it does the same there is trusted, and tested.
+
+Each proof is remembered by itself, under the machine code that it is about (`subject`), the files that prove, and the versions of the solvers.
 """
 import argparse
 import concurrent.futures
@@ -49,7 +51,7 @@ from pare_x86_core.solver import bv, byte_of, conj, extract, require  # noqa: E4
 P = binary_check.private("pare_opt_x86.proofs")  # a copy for the kernels of this plugin
 X, I, M = P.X, P.I, P.M
 OUT = ROOT / "target/pare-parsers"
-JOBS = 1
+JOBS = solver.workers(1)  # EVIS_WORKERS or PARE_WORKERS, which the gate for processors sets
 BLOCKS = ("pare_rows", "pare_bits_toggle", "pare_bits_latch", "pare_bits_parity", "pare_bits_two", "pare_bits_three")
 
 P.kernels = types.SimpleNamespace(SOURCE=kernels.SOURCE, CLASSES=kernels.CLASSES, scan_text=kernels.run_text, texts=lambda: {**kernels.texts(), "kScan": kernels.texts()["kRun"]})
@@ -357,14 +359,41 @@ P.MEMORY_OR_CONTROL |= {"vperm2i128", "vpblendvb"}  # what the cases above say n
 
 # -- all of it ---------------------------------------------------------------------------------------------------------------
 
-def key():
-    """What the proofs depend on."""
-    here = Path(__file__).parent
-    h = hashlib.sha256()
-    for f in (kernels.SOURCE, ROOT / "llvm-plugin/pare_x86_lower.cpp", *(here / n for n in ("proofs.py", "kernels.py", "prefix_xor.py")), ROOT / "tools/pare_opt_x86/proofs.py", ROOT / "tools/pare_opt_x86/kernels.py",
+@functools.lru_cache(None)
+def prover():
+    """The digest of the files that prove."""
+    here, h = Path(__file__).parent, hashlib.sha256()
+    for f in (*(here / n for n in ("proofs.py", "kernels.py", "prefix_xor.py")), ROOT / "tools/pare_opt_x86/proofs.py", ROOT / "tools/pare_opt_x86/kernels.py",
               *sorted((ROOT / "tools/pare_x86_core").glob("*.py")), ROOT / "tools/pare_x86_audit/binary_check.py"):
-        h.update(f.read_bytes())
+        data = f.read_bytes()
+        h.update(f"{f.parent.name}/{f.name}:{len(data)}:".encode() + data)
     return h.hexdigest()
+
+
+def subject(task):
+    """The bytes that a proof is about, as the processor gets them, and what else of the plugins is in it."""
+    kind, arg = task
+    if kind == "scan":
+        code, spots = P.scan_code(arg)
+        return [code, json.dumps([spots, sorted(P.clobbers()[arg])]).encode()]
+    if kind == "cpu":
+        return [P.processor(), *sorted(P.instructions().values())]
+    if kind in ("copy", "rows", "bits"):
+        return [copy_code() if kind == "copy" else compiled()["pare_rows" if kind == "rows" else arg]]
+    require(kind in ("obligations", "product"), f"an unknown proof: {kind}")  # about laws and the meaning of an instruction, not about code
+    return []
+
+
+def proof_key(task):
+    h = hashlib.sha256(json.dumps(["parsers", task, prover(), solver.solver_versions()]).encode())
+    for data in subject(task):
+        h.update(f":{len(data)}:".encode() + data)
+    return h.hexdigest()
+
+
+def key():
+    """What the proofs depend on, all together."""
+    return hashlib.sha256("".join(map(proof_key, TASKS)).encode()).hexdigest()
 
 
 TASKS = [("obligations", None), ("cpu", None), ("copy", None), ("product", None), ("rows", None), *[("bits", n) for n in LAWS], *[("scan", n) for n in kernels.CLASSES]]
@@ -391,23 +420,44 @@ def one(task):
 
 
 def prove(tasks=TASKS):
-    """Everything but x86-model, one row each."""
+    """Everything but x86-model, one row each, and all of it now. In up to JOBS processes."""
     kernels.plugin()
-    return [one(t) for t in tasks]
+    rows, tasks = {}, list(tasks)
+
+    def done(t, row):
+        rows[t] = row
+        if row["proved"]:  # at once: whoever is stopped half way has these
+            solver.keep("pare_opt_parsers", proof_key(t), OUT / "proofs", row)
+    if min(JOBS, len(tasks)) < 2:
+        for t in tasks:
+            done(t, one(t))
+    else:
+        with concurrent.futures.ProcessPoolExecutor(min(JOBS, len(tasks))) as pool:
+            jobs = {pool.submit(one, t): t for t in tasks}
+            for j in concurrent.futures.as_completed(jobs):
+                done(jobs[j], j.result())
+    return [rows[t] for t in tasks]
+
+
+def known(task):
+    """The row about this proof from an earlier run, or None."""
+    row = solver.recall("pare_opt_parsers", proof_key(task), OUT / "proofs")
+    return row if row and row.get("proved") is True else None
 
 
 def ensure():
-    """The proofs, from the last run if nothing changed since. Raises if one of them fails: then nothing may be planned."""
-    path = OUT / "kernel_proofs.json"
-    if path.exists():
-        d = json.loads(path.read_text())
-        if d["key"] == key() and all(r["proved"] for r in d["proofs"]):
-            return d
-    d = {"key": key(), "kernels": kernels.digest(), "proofs": prove()}
+    """The proofs of all kernels, and only those are done that are new. Raises if one of them fails: then nothing may be planned."""
+    rows = {t: known(t) for t in TASKS}
+    new = [t for t, r in rows.items() if r is None]
+    if new:
+        rows.update(zip(new, prove(new), strict=True))
+    d, path = {"key": key(), "kernels": kernels.digest(), "proofs": list(rows.values())}, OUT / "kernel_proofs.json"
     if not all(r["proved"] for r in d["proofs"]):
         raise SystemExit("kernels without proof: " + "; ".join(f"{r['name']}: {r['why']}" for r in d["proofs"] if not r["proved"]))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(d, indent=1))
+    data = json.dumps(d, indent=1).encode()
+    if not path.exists() or path.read_bytes() != data:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        solver.cache.publish(path, data)
     return d
 
 

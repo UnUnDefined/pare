@@ -16,8 +16,8 @@ The arms:
                This is what somebody gets who just uses the crate. The Val-1 workload switches it off
 
 The order in which the linker places functions moves times by itself. So every program is linked `--orders` times with the
-sections shuffled, every binary runs, and what is compared are medians over the orders. The sources are copies of the
-pinned commit.
+sections shuffled, every binary runs, and what is compared are medians over the orders. rustc runs once for each program: the first link
+keeps its object files (`pare_thinlto/builds.py`), and lld alone makes the other orders. The sources are copies of the pinned commit.
 """
 import argparse
 import ctypes
@@ -39,6 +39,7 @@ for p in (ROOT / "tools", ROOT / "tools/pare_bench"):
 import corpus  # noqa: E402
 import runtime_bench as rb  # noqa: E402
 from pare_opt_pixel import planner  # noqa: E402
+from pare_thinlto import builds  # noqa: E402
 
 OUT = ROOT / "target/pare-x86-pixel"
 HERE = Path(__file__).resolve().parent
@@ -106,11 +107,29 @@ def synthetic(arm, cpu):
     return folder / "synthetic", *twice(build, folder, CPUS[cpu] if arm == "tuned" else None)
 
 
-def link(what, arm, cpu, flags=(), env=None, order=None):
-    """The program around a decoder. `order` shuffles all its functions."""
+LLD = Path.home() / ".cache/pare-llvm-23.1-headers/rust-dev/bin/lld"
+
+
+def link(what, arm, cpu, flags=(), env=None):
+    """The program around a decoder. What the linker got is kept for `relink`."""
     folder, name = OUT / what / cpu / arm, CRATES[what].replace("-", "_")
-    more = [] if order is None else [f"-Clink-arg=-Wl,--shuffle-sections=.text*={order}"]
-    return rustc(HERE / f"{what}.rs", folder / f"{what}{order or ''}", "--extern", f"{name}={folder / f'lib{name}.rlib'}", "-L", folder, *more, *flags, cpu=cpu, env=env)
+    out = rustc(HERE / f"{what}.rs", folder / what, "--extern", f"{name}={folder / f'lib{name}.rlib'}", "-L", folder, f"-Clinker={builds.script('keep_link.sh', builds.LINK)}", *flags,
+                cpu=cpu, env={**(env or {}), "PARE_THINLTO_KEEP": str(folder / "relink")})
+    if LLD.exists():  # `cc` looks for a program of this name in the first -B
+        (OUT / "lld").mkdir(parents=True, exist_ok=True)
+        if not (OUT / "lld/ld.lld").exists():
+            new = OUT / f"lld/{os.getpid()}"
+            new.symlink_to(LLD)
+            new.replace(OUT / "lld/ld.lld")
+        args = folder / "relink" / what / "args"
+        args.write_text(f"-B{OUT / 'lld'}\n-fuse-ld=lld\n{args.read_text()}")
+    return out
+
+
+def relink(what, arm, cpu, order):
+    """The same program with all its functions in another order. No compiler runs."""
+    folder = OUT / what / cpu / arm
+    return builds.relink(folder, what, folder / f"{what}{order}", f"-Wl,--shuffle-sections=.text*={order}")
 
 
 def decoder(what, arm, cpu):
@@ -224,8 +243,7 @@ def time_decoder(what, cpu, orders, rounds=3):
     for arm in ["tuned" if a == "pixel" else a for a in FEATURES[what]]:
         log = decoder(what, arm, cpu)[2]
         kernels[arm] = sorted({r["function"] for r in lowered(log)})
-        env, flags = ({"PARE_PIXEL_PLAN": str(OUT / what / cpu / arm / "plan.json")}, [f"-Zllvm-plugins={planner.plugin()}"]) if arm == "tuned" else ({}, [])
-        paths[arm] = [link(what, arm, cpu, flags, env, i + 1) for i in range(orders)]
+        paths[arm] = [relink(what, arm, cpu, i + 1) for i in range(orders)]
     best, hashes = {arm: [None] * orders for arm in paths}, set()
     for _ in range(rounds):
         for i in range(orders):

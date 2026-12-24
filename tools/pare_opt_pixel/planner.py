@@ -7,7 +7,8 @@
     refit     narrow lanes for each formula (refit.py)
     kernel    AVX2 code (codegen.py)
     proof     both solvers, or the formula is left out (proofs.py). Kept in target/pare-x86-pixel/proofs by a key over
-              the formula and every file that the proof depends on
+              the formula, every file that the proof depends on, and the versions of the solvers. As many formulas at a time as
+              EVIS_WORKERS or PARE_WORKERS says
     profit    each kernel against LLVM's code for the same formula, on this processor (profit.py). A kernel gets the number of
               turns from which it is faster, or is left out. `--all` skips this: every proved kernel, from 16 turns on
     plan      what the second build reads with PARE_PIXEL_PLAN. Each entry has a digest over formula, code and proof
@@ -15,6 +16,7 @@
 A formula without a floor and without a clamp moves bytes around, or adds a constant. LLVM does that well, so it gets no kernel.
 """
 import argparse
+import concurrent.futures
 import ctypes
 import hashlib
 import json
@@ -27,6 +29,7 @@ if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 from pare_opt_pixel import codegen, proofs, refit  # noqa: E402
+from pare_x86_core import solver  # noqa: E402
 
 PLAIN = "nothing is rounded or clamped"
 CACHE = ROOT / "target/pare-x86-pixel/proofs"
@@ -60,21 +63,35 @@ def kernel(text):
         return None, str(why)
 
 
-def proved(text, code):
-    """The record of the proof, from the cache if there is one"""
-    key = proofs.key(text + "\n" + code.text)
-    file = CACHE / f"{key}.json"
-    if file.exists():
-        return json.loads(file.read_text())
+def key(text, code):
+    return hashlib.sha256(f"{proofs.key(text + chr(10) + code.text)}\n{solver.solver_versions()}".encode()).hexdigest()
+
+
+def prove(text):
+    """The record of a new proof. Runs in a process of its own if there are several."""
+    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE, 0
+    code, _ = kernel(text)
     try:
-        r = {"key": key, "formula": text, **proofs.prove(code.plan, code)}
-    except (refit.No, proofs.solver.Reject) as why:
-        r = {"key": key, "formula": text, "proved": False, "why": [str(why)]}
-    CACHE.mkdir(parents=True, exist_ok=True)
-    new = file.with_suffix(f".{ctypes.CDLL(None).getpid()}")
-    new.write_text(json.dumps(r, indent=1))
-    new.replace(file)
-    return r
+        return {"key": key(text, code), "formula": text, **proofs.prove(code.plan, code)}
+    except (refit.No, solver.Reject) as why:
+        return {"key": key(text, code), "formula": text, "proved": False, "why": [str(why)]}
+
+
+def proved(codes, workers=None):
+    """{formula: the record of its proof} for {formula: its kernel}. What was proved before is not proved again."""
+    out = {t: solver.recall("pare_opt_pixel", key(t, c), CACHE) for t, c in codes.items()}
+    new = [t for t, r in out.items() if r is None]
+    workers = min(workers or solver.workers(1), len(new))
+    if workers < 2:
+        rows = map(prove, new)
+    else:
+        with concurrent.futures.ProcessPoolExecutor(workers) as pool:
+            rows = list(pool.map(prove, new))
+    for r in rows:
+        out[r["formula"]] = r
+        if r["proved"]:  # a proof that failed may have run out of time, and is tried again
+            solver.keep("pare_opt_pixel", r["key"], CACHE, r)
+    return out
 
 
 def entry(text, asm, proof, least=codegen.TURNS):
@@ -86,10 +103,11 @@ def make(formulas, path=None, cpu=None):
     """(entries, {formula: why it has no kernel}). Writes the plan if there is a path. With a `cpu`, a value for -Ctarget-cpu,
     only kernels that are faster than what LLVM does there."""
     entries, left = [], {}
-    for text in dict.fromkeys(formulas):
-        code, why = kernel(text)
+    made = {text: kernel(text) for text in dict.fromkeys(formulas)}
+    records = proved({text: code for text, (code, _) in made.items() if code})
+    for text, (code, why) in made.items():
         if code:
-            r = proved(text, code)
+            r = records[text]
             if r["proved"]:
                 entries.append(entry(text, code.text, r["key"]))
                 continue

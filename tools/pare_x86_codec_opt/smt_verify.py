@@ -26,7 +26,10 @@ at `ret` gives
 
 which determines the final memory and is the byte loop's result.  The universal
 statements are proved at fresh constants; hypotheses of that form are supplied at
-finitely many terms.  A missing instance makes a proof fail, never succeed.
+finitely many terms.  A missing instance makes a proof fail, never succeed.  The same
+goes for a hypothesis that `Context.relevant` leaves out of a query because it speaks
+of vectors or of memory and the goal does not: what follows from fewer hypotheses
+follows from all of them.
 An invariant is a hint: a wrong one cannot be established.
 
 What this does not cover is stated in the report.  In short: the semantics in
@@ -262,6 +265,29 @@ class Context(Induction):
         self.cuts = self._cut_points()
         prog.require_cut(self.cuts)
 
+    # -- hypotheses that can matter ------------------------------------------
+    # An invariant says of every byte of the pattern register which byte of memory it
+    # is.  Queries about addresses, lengths and counters need none of that, and with it
+    # they are no longer about bit-vectors alone: each of those equations reads the array.
+    KINDS = (lambda name: name.endswith("_ymm0"),                    # the pattern register
+             lambda name: name.endswith("_M") or name == "M0")       # memory
+
+    def relevant(self, hyps: Sequence[z.BoolRef], goal) -> List[z.BoolRef]:
+        """`hyps` without those about vectors, or about memory, if `goal` has no symbol of that kind.
+
+        Any subset would do: a proof from some of the hypotheses is a proof from all.
+        """
+        names = self.symbols(goal)
+        idle = [kind for kind in self.KINDS if not any(map(kind, names))]
+        return [h for h in hyps if not any(kind(name) for name in self.symbols(h) for kind in idle)]
+
+    def emit(self, what: str, hyps: Sequence[z.BoolRef], goal) -> None:
+        super().emit(what, self.relevant(hyps, goal), goal)
+
+    def _infeasible(self, st: X.State) -> bool:
+        # The obligation that follows from a "yes" has no memory in it, so neither has the question.
+        return self._asking(self.relevant(st.env.hyps + st.pc, z.BoolVal(False)), 5000).check() == z.unsat
+
     # -- questions to Z3; whatever is concluded from an answer is an obligation -------
     def _asking(self, facts: Sequence[z.BoolRef], timeout: int) -> z.Solver:
         solver = z.Solver()
@@ -271,7 +297,7 @@ class Context(Induction):
 
     def values_of(self, facts: Sequence[z.BoolRef], term: z.BitVecRef) -> List[int]:
         """Candidate values of `term` under `facts`.  The caller proves they are all."""
-        solver, found = self._asking(facts, 5000), []
+        solver, found = self._asking(self.relevant(facts, term), 5000), []
         while solver.check() == z.sat:
             found.append(solver.model().eval(term, model_completion=True).as_long())
             require(len(found) <= 64, "table offset has too many values")
@@ -280,6 +306,7 @@ class Context(Induction):
 
     def refuted(self, facts: Sequence[z.BoolRef], claim: z.BoolRef) -> bool:
         """True when `facts` exclude `claim`; then that is recorded as an obligation."""
+        facts = self.relevant(facts, claim)       # as `emit` will do
         key = tuple(f.get_id() for f in facts)
         if self._oracle[1] is None or self._oracle[0] != key:
             self._oracle = key, self._asking(facts, 3000)     # keep one: facts change path by path
@@ -413,6 +440,8 @@ class Context(Induction):
     # the byte is byte k of some store, for each concrete k, or it is in no store.
     # In a "byte k" case the index is substituted, so the reads resolve by
     # position; that the cases are exhaustive is `x < n  =>  x in {0..n-1}`.
+    # The claim is about bytes below `bound` only, so that is a fact in each case, and
+    # `env.read` can use it: a byte below the bound is not in the store at the very end.
     def _for_all_bytes(self, what: str, st, hyps, bound, known) -> None:
         env = st.env
         j = self.fresh("j", 64)
@@ -423,12 +452,15 @@ class Context(Induction):
                 # Byte k of store w, and of no later store.
                 at = start - self.dst0 + bv(k)
                 addr = self.normal(self.dst0 + at)
-                facts = hyps + known(at) + [z.Not(z.ULT(addr - s2, bv(n2)))
-                                             for s2, n2, _ in writes[w + 1:]]
+                facts = hyps + known(at) + [z.ULT(at, bound)] + [z.Not(z.ULT(addr - s2, bv(n2)))
+                                                                 for s2, n2, _ in writes[w + 1:]]
                 self.emit(f"{what}:store{w}+{k}", facts, self.periodic(
                     lambda a: env.read(a, 1, facts), bound, at))
         addr = self.normal(self.dst0 + j)
-        facts = hyps + known(j) + [z.Not(z.ULT(addr - s2, bv(n2))) for s2, n2, _ in writes]
+        # A byte that no store of this path touched is what it was: one instance, at the byte
+        # itself, and none a period or more in front of it.
+        facts = hyps + known(j)[:1] + [z.ULT(j, bound)] + [z.Not(z.ULT(addr - s2, bv(n2)))
+                                                           for s2, n2, _ in writes]
         self.emit(f"{what}:untouched", facts,
                   self.periodic(lambda a: env.read(a, 1, facts), bound, j))
 

@@ -10,6 +10,7 @@ import argparse
 import collections
 import ctypes
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -18,10 +19,13 @@ if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 from pare_opt_parsers import kernels, prefix_xor, state_skip  # noqa: E402
+from pare_x86_core import cache, solver  # noqa: E402
 
 
-def make(contracts, survey, workers=1, only=None, blocks=False):
-    """(entries, evidence by proof id, refusals of each planner). `blocks`: with `prefix_xor`"""
+def make(contracts, survey, workers=None, only=None, blocks=False):
+    """(entries, evidence by proof id, refusals of each planner). `blocks`: with `prefix_xor`. `workers`: EVIS_WORKERS or PARE_WORKERS if
+    nothing is said, else 1"""
+    workers = workers or solver.workers(1)
     bits, evidence, refused = [], {}, collections.Counter()
     if blocks:
         prints = {n: v[0][0] for n, v in state_skip.candidates(survey).items() if len({p for p, _ in v}) == 1}
@@ -42,8 +46,10 @@ def main(argv):
     a.add_argument("--prefix-xor", action="store_true", help="also plan 64 turns at a time for loops with a few bits of state")
     a = a.parse_args(argv)
     entries, evidence, refused = make(a.contracts, a.survey, only=(lambda c: a.only in (c["metadata"].get("demangled") or c["metadata"]["function"])) if a.only else None, blocks=a.prefix_xor)
-    kernels.write_plan(a.o, entries)
-    Path(a.o).with_suffix(".proofs.json").write_text(json.dumps(evidence, indent=1))
+    out = Path(a.o)
+    kernels.write_plan(out.with_suffix(f".{os.getpid()}"), entries)  # a build that runs now sees the old plan or the new one
+    os.replace(out.with_suffix(f".{os.getpid()}"), out)
+    cache.publish(out.with_suffix(".proofs.json"), json.dumps(evidence, indent=1).encode())
     for e in entries:
         x = evidence[e["proof"]]
         print(f'{e["kind"]:4} {(x["demangled"] or e["function"])[:90]} {e["region"]}: {x["claim"]}, {x["goals"]} goals')
