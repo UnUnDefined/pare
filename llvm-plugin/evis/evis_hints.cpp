@@ -1,0 +1,1142 @@
+// evis_hints.cpp - Engine C: facts for LLVM instead of code. Stage 1 (proved hints), stage 3 (multiplications that are better left alone) and
+// the trace. The port of pare_hints.cpp as of B2-T3.
+//
+// STAGE 1 proves nothing. It believes the plan, whose every line went through hacks.gate, and it makes sure that the plan speaks about
+// this very code:
+//   1. PlanLoader has checked the hashes of the plan and that every operation of a test is defined for all inputs;
+//   2. the fingerprint of the function is the recorded one. It covers the text of all its instructions, attributes, metadata other than debug
+//      info, the constants it refers to, and the same for every function it can reach by direct calls, since a contract may have taken
+//      those in. One changed bit anywhere and the function is left alone;
+//   3. the branch is where it should be, tests what it should test, and lies in the loop the proof was about; what holds only under a
+//      condition is used in a copy of the loop, behind a test of that very condition. The old loop stays and runs whenever the test fails;
+//   4. the edit is done on a copy first (CloneRehearsal) and LLVM's verifier has to accept that. Only then the function itself is touched.
+// Whatever does not fit is skipped and counted. All facts of a plan are about the unchanged program, so all functions of a module are compared
+// before the first one is changed.
+//
+// The place is OptimizerEarly: inlining and simplification are over, the loop vectorizer has not started, and the contracts are from the same
+// place. A link with fat LTO has no such place for a module, so there it is VectorizerStart, one function at a time.
+//
+// STAGE 3 needs no proof: it leaves out one optional pass of LLVM for a function and changes no instruction. See class AntiSlpVeto.
+#include "evis_hints.h"
+
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallSet.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/MDBuilder.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/PassInstrumentation.h"
+#include "llvm/IR/PatternMatch.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/KnownBits.h"
+#include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Scalar/LICM.h"
+#include "llvm/Transforms/Scalar/LoopPassManager.h"
+#include "llvm/Transforms/Scalar/LoopRotation.h"
+#include "llvm/Transforms/Scalar/LoopUnrollPass.h"
+#include "llvm/Transforms/Scalar/SimplifyCFG.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/LoopSimplify.h"
+#include "llvm/Transforms/Utils/LoopUtils.h"
+#include "llvm/Transforms/Vectorize/LoopVectorize.h"
+#include "llvm/Transforms/Vectorize/SLPVectorizer.h"
+
+#include <atomic>
+#include <ctime>
+#include <set>
+#include <tuple>
+#include <unistd.h>
+
+using namespace llvm;
+
+namespace evis::hints {
+namespace {
+
+constexpr const char TraceName[] = "evis.hint"; // on a loop, only while there is a trace
+
+using Scheme = FunctionFingerprint::Scheme;
+
+bool ours(const Function &F) { return !F.isDeclaration() && !F.hasAvailableExternallyLinkage(); }
+
+// What a branch or a value tests, in one word or three. Not a proof of anything, but a wrong place seldom reads the same.
+std::string describe(const Value *V) {
+  std::string S;
+  raw_string_ostream OS(S);
+  if (auto *C = dyn_cast<ICmpInst>(V))
+    OS << "icmp " << ICmpInst::getPredicateName(C->getPredicate()) << " " << *C->getOperand(0)->getType();
+  else if (auto *I = dyn_cast<Instruction>(V))
+    OS << I->getOpcodeName() << " " << *I->getType();
+  else
+    OS << (isa<Constant>(V) ? "constant " : "argument ") << *V->getType();
+  return S;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fingerprints
+
+// Those of one module, in the old way and in the new one. Each is made when somebody asks for it: a manifest of the old plugin holds hashes of
+// the old kind, and a plan may come from either.
+class Prints {
+  const Module &M;
+  OptimizationLevel Level;
+  std::unique_ptr<FunctionFingerprint> Evis, Pare;
+
+public:
+  Prints(const Module &M, OptimizationLevel Level) : M(M), Level(Level) {}
+
+  FunctionFingerprint &by(Scheme How) {
+    std::unique_ptr<FunctionFingerprint> &P = How == Scheme::Evis ? Evis : Pare;
+    if (!P)
+      P = std::make_unique<FunctionFingerprint>(M, How);
+    return *P;
+  }
+  std::string transitive(const Function &F, Scheme How) { return by(How).transitive(F, Level); }
+  std::string passing(const Function &F, Scheme How) { return by(How).passing(F, Level); }
+};
+
+Scheme schemeOf(const HintPlan &P) { return P.Origin == PlanOrigin::Evis ? Scheme::Evis : Scheme::PareHints; }
+
+// Who asks by the old name gets the fingerprints that the old planner puts into the old manifest.
+Scheme schemeOfRecord() { return EvisConfig::get().Legacy.Hints.Survey.empty() ? Scheme::Evis : Scheme::PareHints; }
+
+// ---------------------------------------------------------------------------------------------
+// Recording
+
+// One line about F, for the planner. Looks only.
+std::string record(Function &F, FunctionAnalysisManager &FAM, StringRef Print, StringRef Hook) {
+  AnalysisCacheGuard Quiet(F, FAM);
+  DenseMap<const BasicBlock *, int> Id;
+  for (const BasicBlock &B : F)
+    Id[&B] = int(Id.size());
+  LoopInfo &LI = FAM.getResult<LoopAnalysis>(F); // the order of its blocks is the order of a contract's instructions
+  std::string S;
+  raw_string_ostream OS(S);
+  json::OStream J(OS);
+  J.object([&] {
+    J.attribute("schema", "pare.hint_record.v1"); // the planner knows this one, and reads the same from both
+    J.attribute("module", json::fixUTF8(F.getParent()->getModuleIdentifier()));
+    J.attribute("function", json::fixUTF8(F.getName()));
+    J.attribute("fingerprint", Print);
+    J.attribute("hook", Hook);
+    J.attribute("args", int64_t(F.arg_size()));
+    J.attributeArray("blocks", [&] { // opcodes, the loop around, what the branch tests, where it goes
+      for (const BasicBlock &B : F)
+        J.object([&] {
+          J.attributeArray("ops", [&] {
+            for (const Instruction &I : B)
+              J.value(I.getOpcodeName());
+          });
+          const Loop *L = LI.getLoopFor(&B);
+          J.attribute("loop", L ? Id.lookup(L->getHeader()) : -1);
+          const Instruction *T = B.getTerminator();
+          if (auto *Br = dyn_cast<CondBrInst>(T))
+            J.attribute("tests", describe(Br->getCondition()));
+          else if (auto *Sw = dyn_cast<SwitchInst>(T))
+            J.attribute("tests", "switch " + describe(Sw->getCondition()));
+          J.attributeArray("to", [&] {
+            for (const BasicBlock *X : successors(&B))
+              J.value(Id.lookup(X));
+          });
+          J.attributeArray("bits", [&] { // conditions computed here: position, description
+            int At = 0;
+            for (const Instruction &I : B) {
+              if (I.getType()->isIntegerTy(1) && !I.isTerminator())
+                J.array([&] {
+                  J.value(At);
+                  J.value(describe(&I));
+                });
+              ++At;
+            }
+          });
+        });
+    });
+    J.attributeArray("loops", [&] {
+      for (const Loop *L : LI.getLoopsInPreorder())
+        J.object([&] {
+          J.attribute("header", Id.lookup(L->getHeader()));
+          J.attribute("depth", int64_t(L->getLoopDepth()));
+          J.attributeArray("blocks", [&] {
+            for (const BasicBlock *B : L->blocks())
+              J.value(Id.lookup(B));
+          });
+        });
+    });
+  });
+  return S;
+}
+
+std::string recordFile() { // a new one for every module, whatever else runs in this process or beside it
+  static std::atomic<unsigned> Number{0};
+  timespec T;
+  clock_gettime(CLOCK_REALTIME, &T);
+  return EvisConfig::get().surveyPath(Engine_Hints) + "/record-" + std::to_string(::getpid()) + "-" +
+         std::to_string(uint64_t(T.tv_sec) * 1000000000u + uint64_t(T.tv_nsec)) + "-" + std::to_string(Number++) + ".jsonl";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Applying
+
+struct Size {
+  uint64_t Blocks = 0, Instructions = 0, Branches = 0, Panics = 0;
+  void add(const Function &F) {
+    for (const BasicBlock &B : F) {
+      ++Blocks;
+      for (const Instruction &I : B) {
+        ++Instructions;
+        Branches += isa<CondBrInst>(I) || isa<SwitchInst>(I);
+        if (auto *C = dyn_cast<CallBase>(&I))
+          Panics += C->doesNotReturn();
+      }
+    }
+  }
+};
+
+struct Job {
+  Function *F;
+  const HintPlan *P;
+  std::vector<const HintItem *> Use;
+};
+
+using Closing = std::map<int, SmallPtrSet<const BasicBlock *, 4>>; // block -> ways out of it that are never taken
+
+class Applier {
+  Module &M;
+  const EvisConfig &Cfg = EvisConfig::get();
+  std::vector<std::pair<std::string, std::string>> Log; // hint, what became of it
+  std::vector<GlobalVariable *> Made;                   // tables
+  std::map<std::string, unsigned> Skipped;
+  unsigned Applied = 0, Rejected = 0;
+
+public:
+  explicit Applier(Module &M) : M(M) {}
+
+  void skip(const HintItem &H, const char *Why) {
+    ++Skipped[Why];
+    Log.push_back({H.Id, Why});
+  }
+  void skip(const HintPlan &P, const char *Why) {
+    for (const HintItem &H : P.Hints)
+      skip(H, Why);
+  }
+  bool skippedAny() const { return !Skipped.empty(); }
+  void done(const Job &J, const std::map<const HintItem *, const char *> &Left) {
+    for (const HintItem *H : J.Use) {
+      if (auto It = Left.find(H); It != Left.end()) {
+        skip(*H, It->second);
+        continue;
+      }
+      ++Applied;
+      Log.push_back({H->Id, "applied"});
+    }
+  }
+
+  // Keeps the hints that fit the function. Looks only.
+  void select(Job &J) {
+    Function &F = *J.F;
+    std::vector<BasicBlock *> At;
+    for (BasicBlock &B : F)
+      At.push_back(&B);
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+    Closing Closed;
+    std::set<const HintItem *> Odd; // numbers of blocks that there are not, or the same way a second time
+    std::set<std::pair<int, int>> Twice;
+    for (const HintItem &H : J.P->Hints) {
+      if (!inside(H, int(At.size())) || (H.Kind == HintItem::Edge && !Twice.insert({H.Block, H.To}).second))
+        Odd.insert(&H);
+      else if (H.Kind == HintItem::Edge)
+        Closed[H.Block].insert(At[size_t(H.To)]);
+    }
+    for (const HintItem &H : J.P->Hints)
+      if (const char *Why = Odd.count(&H)                                          ? "malformed"
+                            : H.Kind == HintItem::Version && !Cfg.Hints.Versions ? "not asked for"
+                                                                                 : misfit(H, At, DT, LI, Closed))
+        skip(H, Why);
+      else
+        J.Use.push_back(&H);
+  }
+
+  // Does it, on the function or on a copy of it. Places are found before anything moves. Returns what came to nothing, and why.
+  std::map<const HintItem *, const char *> edit(Function &F, const Job &J) {
+    std::vector<BasicBlock *> At;
+    for (BasicBlock &B : F)
+      At.push_back(&B);
+    std::vector<std::pair<Instruction *, const HintItem *>> Bits;
+    std::vector<Copy> Copies;
+    std::vector<std::tuple<Instruction *, Value *, const HintItem *>> Entries; // a value, and the number it depends on
+    for (const HintItem *H : J.Use) {
+      if (H->Kind == HintItem::Table)
+        Entries.push_back({instruction(At[size_t(H->Block)], H->At), outer(F, At, H->Guard[0]), H});
+      if (H->Kind == HintItem::Bit)
+        Bits.push_back({instruction(At[size_t(H->Block)], H->At), H});
+      if (H->Kind != HintItem::Version)
+        continue;
+      Copy C{H, WeakTrackingVH(At[size_t(H->Header)]), {}, {}};
+      for (const HintWay &W : H->Ways)
+        C.Cuts.push_back({WeakTrackingVH(At[size_t(W.Block)]), ways(At[size_t(W.Block)], At[size_t(W.To)])});
+      for (const HintOp &X : H->Guard)
+        if (X.What == HintOp::Arg || X.What == HintOp::Outer)
+          C.Values.push_back(WeakTrackingVH(outer(F, At, X)));
+      Copies.push_back(std::move(C));
+    }
+    SmallVector<WeakTrackingVH, 8> Dead; // deleted at the end: the condition of a closed branch may have a hint of its own
+    for (const HintItem *H : J.Use)
+      if (H->Kind == HintItem::Edge)
+        close(At[size_t(H->Block)], ways(At[size_t(H->Block)], At[size_t(H->To)]), Dead);
+    for (auto &[I, Of, H] : Entries) {
+      I->replaceAllUsesWith(entry(*H, I->getParent(), Of));
+      Dead.push_back(I);
+    }
+    for (auto &[I, H] : Bits) {
+      SmallPtrSet<const User *, 2> Keep;
+      if (Cfg.Hints.Assume) {
+        IRBuilder<> B(I->getParent(), isa<PHINode>(I) ? I->getParent()->getFirstInsertionPt() : std::next(I->getIterator()));
+        Value *Fact = I;
+        if (!H->Value)
+          Keep.insert(cast<User>(Fact = B.CreateNot(I)));
+        CallInst *A = B.CreateAssumption(Fact);
+        if (H->Value)
+          Keep.insert(A);
+      }
+      I->replaceUsesWithIf(ConstantInt::getBool(F.getContext(), H->Value), [&](const Use &U) { return !Keep.contains(U.getUser()); });
+      Dead.push_back(I);
+    }
+    std::map<const HintItem *, const char *> Left;
+    auto Sweep = [&] {
+      for (WeakTrackingVH &V : Dead)
+        if (auto *I = dyn_cast_or_null<Instruction>(V))
+          RecursivelyDeleteTriviallyDeadInstructions(I);
+      Dead.clear();
+      removeUnreachableBlocks(F);
+    };
+    Sweep();
+    for (Copy &C : Copies) {
+      if (const char *Why = version(F, C, Dead))
+        Left[C.H] = Why;
+      Sweep();
+    }
+    return Left;
+  }
+  void keep() { Made.clear(); } // the tables of the last edit stay
+
+  // The same on a copy that is thrown away, whatever comes out. False if LLVM does not accept it.
+  bool rehearse(const Job &J, FunctionAnalysisManager &FAM) {
+    CloneRehearsal Trial(*J.F, &FAM);
+    edit(Trial.fn(), J);
+    for (GlobalVariable *G : Made)
+      Trial.track(G);
+    Made.clear();
+    std::string Why;
+    if (Trial.verify(Why, Cfg.FaultInject))
+      return true;
+    errs() << "evis_hints: " << J.F->getName() << " is left as it was, LLVM does not accept the changed copy: " << Why << "\n";
+    ++Rejected;
+    for (const HintItem *H : J.Use)
+      skip(*H, "refused by the verifier");
+    return false;
+  }
+
+  void write(const Size &Before, const Size &Edited, const Size &After, size_t Functions) const {
+    const std::string Path = Cfg.logPath(Engine_Hints);
+    if (Path.empty())
+      return;
+    std::string S;
+    raw_string_ostream OS(S);
+    json::OStream J(OS);
+    auto Sizes = [&](const char *Key, const Size &X) {
+      J.attributeObject(Key, [&] {
+        J.attribute("blocks", int64_t(X.Blocks));
+        J.attribute("instructions", int64_t(X.Instructions));
+        J.attribute("branches", int64_t(X.Branches));
+        J.attribute("panic_calls", int64_t(X.Panics));
+      });
+    };
+    J.object([&] {
+      J.attribute("schema", "pare.hint_stats.v1");
+      J.attribute("engine", "hints");
+      J.attribute("module", json::fixUTF8(M.getModuleIdentifier()));
+      J.attribute("manifest", PlanLoader::get().Digests.PlanSha256);
+      J.attribute("placebo", Cfg.Hints.Placebo);
+      J.attribute("applied", int64_t(Applied));
+      J.attributeObject("skipped", [&] {
+        for (auto &[Why, N] : Skipped)
+          J.attribute(Why, int64_t(N));
+      });
+      J.attribute("functions", int64_t(Functions));
+      J.attribute("rejected_functions", int64_t(Rejected));
+      Sizes("before", Before);
+      Sizes("edited", Edited);
+      Sizes("after", After);
+      J.attributeArray("hints", [&] {
+        for (auto &[Id, What] : Log)
+          J.array([&] {
+            J.value(json::fixUTF8(Id));
+            J.value(What);
+          });
+      });
+    });
+    JsonLog::append(Path, S);
+  }
+
+private:
+  struct Copy { // a version of a loop to be made. Handles, since hints without a condition go first and may take things away
+    const HintItem *H;
+    WeakTrackingVH Header;
+    std::vector<std::pair<WeakTrackingVH, SmallVector<unsigned, 2>>> Cuts; // block, which of its ways
+    std::vector<WeakTrackingVH> Values;                                    // for the leaves of the guard, in order
+  };
+
+  // Whether everything that is used as an index below is one. The loader answers for widths and operands, but only here is it known how many blocks
+  // there are, and a wrong number would read behind the end.
+  static bool inside(const HintItem &H, int Blocks) {
+    auto Block = [&](int B) { return B >= 0 && B < Blocks; };
+    if (!Block(H.Block) || H.Header >= Blocks || any_of(H.Guard, [&](const HintOp &X) { return X.What == HintOp::Outer && !Block(X.Block); }))
+      return false;
+    switch (H.Kind) {
+    case HintItem::Edge: return Block(H.To);
+    case HintItem::Bit: return true;
+    case HintItem::Table:
+      return H.Guard.size() == 1 && (H.Guard[0].What == HintOp::Arg || H.Guard[0].What == HintOp::Outer) && H.Guard[0].Width <= 8 &&
+             H.Values.size() == size_t(1) << H.Guard[0].Width && H.Width >= 1 && H.Width <= 64;
+    case HintItem::Version: {
+      std::set<std::pair<int, int>> Twice; // a way can be closed once
+      return Block(H.Header) && !H.Ways.empty() && !H.Guard.empty() && H.Guard.back().Width == 1 && H.First < int(H.Guard.size()) &&
+             all_of(H.Ways, [&](const HintWay &W) { return Block(W.Block) && Block(W.To) && Twice.insert({W.Block, W.To}).second; });
+    }
+    }
+    return false;
+  }
+
+  static const char *misfit(const HintItem &H, ArrayRef<BasicBlock *> At, const DominatorTree &DT, const LoopInfo &LI, const Closing &Closed) {
+    BasicBlock *B = At[size_t(H.Block)];
+    if (H.Header >= 0) {
+      const Loop *L = LI.getLoopFor(At[size_t(H.Header)]);
+      if (!L || L->getHeader() != At[size_t(H.Header)] || int(L->getLoopDepth()) != H.Depth || !L->contains(B))
+        return "not the loop of the proof";
+    }
+    if (H.Kind == HintItem::Table) {
+      auto *I = dyn_cast_or_null<PHINode>(instruction(B, H.At));
+      Value *Of = outer(*B->getParent(), At, H.Guard[0]);
+      if (!I || !I->getType()->isIntegerTy(H.Width) || describe(I) != H.Tests)
+        return "no such value";
+      auto *N = dyn_cast_or_null<Instruction>(Of);
+      if (!Of || !Of->getType()->isIntegerTy(H.Guard[0].Width) || (N && (N == I || !DT.dominates(N, &*B->getFirstInsertionPt()))))
+        return "the number is not there yet";
+      return nullptr;
+    }
+    if (H.Kind == HintItem::Bit) {
+      Instruction *I = instruction(B, H.At);
+      if (!I || !I->getType()->isIntegerTy(1) || I->isTerminator())
+        return "no such condition";
+      return describe(I) == H.Tests ? nullptr : "the condition is another one";
+    }
+    if (H.Kind == HintItem::Version) {
+      const Loop *L = LI.getLoopFor(At[size_t(H.Header)]);
+      if ("loop of " + std::to_string(L->getNumBlocks()) != H.Tests || H.Block != H.Header || !L->isInnermost())
+        return "not the loop of the proof";
+      Closing Here;
+      for (const HintWay &W : H.Ways) {
+        if (auto It = Closed.find(W.Block); It != Closed.end())
+          Here[W.Block].insert(It->second.begin(), It->second.end());
+        Here[W.Block].insert(At[size_t(W.To)]);
+      }
+      for (const HintWay &W : H.Ways) {
+        if (!L->contains(At[size_t(W.Block)]) || L->contains(At[size_t(W.To)]))
+          return "the branch does not leave the loop";
+        if (const char *Why = blocked(At[size_t(W.Block)], At[size_t(W.To)], W.Tests, Here[W.Block]))
+          return Why;
+      }
+      for (const HintOp &X : H.Guard)
+        if (X.What == HintOp::Arg || X.What == HintOp::Outer) {
+          Value *V = outer(*B->getParent(), At, X);
+          if (!V || !V->getType()->isIntegerTy(X.Width))
+            return "no such value in front of the loop";
+        }
+      return nullptr;
+    }
+    return blocked(B, At[size_t(H.To)], H.Tests, Closed.at(H.Block));
+  }
+
+  static Value *outer(Function &F, ArrayRef<BasicBlock *> At, const HintOp &X) {
+    if (X.What == HintOp::Arg)
+      return X.At >= 0 && size_t(X.At) < F.arg_size() ? F.getArg(unsigned(X.At)) : nullptr;
+    return instruction(At[size_t(X.Block)], X.At);
+  }
+
+  // Why the way from B to To cannot be closed, or null.
+  static const char *blocked(BasicBlock *B, BasicBlock *To, StringRef Tests, const SmallPtrSet<const BasicBlock *, 4> &Never) {
+    if (all_of(successors(B), [&](const BasicBlock *S) { return Never.contains(S); }))
+      return "every way out would be closed"; // then the block is dead itself. Another hint may say so, this one does not
+    Instruction *T = B->getTerminator();
+    if (auto *Br = dyn_cast<CondBrInst>(T)) {
+      if ((Br->getSuccessor(0) == To) == (Br->getSuccessor(1) == To))
+        return "the branch does not go there";
+      return describe(Br->getCondition()) == Tests ? nullptr : "the branch tests something else";
+    }
+    if (auto *Sw = dyn_cast<SwitchInst>(T)) {
+      if (!is_contained(successors(Sw), To))
+        return "the branch does not go there";
+      return "switch " + describe(Sw->getCondition()) == Tests ? nullptr : "the branch tests something else";
+    }
+    return "no branch";
+  }
+
+  static Instruction *instruction(BasicBlock *B, int N) {
+    if (N >= 0)
+      for (Instruction &I : *B)
+        if (!N--)
+          return &I;
+    return nullptr;
+  }
+
+  // The entry of a table, at the start of block B. A small table is a constant that is shifted.
+  Value *entry(const HintItem &H, BasicBlock *Where, Value *Of) {
+    IRBuilder<> B(Where, Where->getFirstInsertionPt());
+    const size_t Bits = H.Values.size() * H.Width;
+    Type *T = B.getIntNTy(H.Width);
+    if (!isGuaranteedNotToBeUndefOrPoison(Of, nullptr, &*B.GetInsertPoint()))
+      Of = B.CreateFreeze(Of);
+    if (Bits <= 64) {
+      uint64_t All = 0;
+      for (size_t I = 0; I < H.Values.size(); ++I)
+        All |= H.Values[I] << (I * H.Width);
+      return B.CreateTrunc(B.CreateLShr(B.getInt64(All), B.CreateMul(B.CreateZExt(Of, B.getInt64Ty()), B.getInt64(H.Width))), T);
+    }
+    Type *Cell = B.getIntNTy(unsigned(std::max<uint64_t>(8, PowerOf2Ceil(H.Width))));
+    std::vector<Constant *> Cells;
+    for (uint64_t V : H.Values)
+      Cells.push_back(ConstantInt::get(Cell, V));
+    auto *Array = ArrayType::get(Cell, Cells.size());
+    auto *G = new GlobalVariable(M, Array, /*isConstant=*/true, GlobalValue::PrivateLinkage, ConstantArray::get(Array, Cells), "evis_table");
+    G->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+    Made.push_back(G);
+    Value *P = B.CreateInBoundsGEP(Array, G, {B.getInt64(0), B.CreateZExt(Of, B.getInt64Ty())});
+    return B.CreateTrunc(B.CreateLoad(Cell, P), T);
+  }
+
+  // Two versions of a loop: the one that is there loses the ways that are never taken if the guard holds, a copy of the old one runs
+  // if it does not. Looks at everything before it changes anything. Returns why it did nothing, or null.
+  const char *version(Function &F, Copy &C, SmallVectorImpl<WeakTrackingVH> &Dead) {
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+    auto *Header = dyn_cast_or_null<BasicBlock>(C.Header);
+    Loop *L = Header ? LI.getLoopFor(Header) : nullptr;
+    if (!L || L->getHeader() != Header || !L->isInnermost() || !L->getLoopLatch())
+      return "nothing is left of the loop";
+    if (!L->isSafeToClone() || any_of(predecessors(Header), [](const BasicBlock *P) { return isa<IndirectBrInst>(P->getTerminator()) || isa<CallBrInst>(P->getTerminator()); }))
+      return "a loop that cannot be copied";
+    for (auto &[B, Ways] : C.Cuts) {
+      auto *From = dyn_cast_or_null<BasicBlock>(B);
+      if (!From || !L->contains(From) || any_of(Ways, [&](unsigned N) { return N >= From->getTerminator()->getNumSuccessors() || L->contains(From->getTerminator()->getSuccessor(N)); }))
+        return "nothing is left of the loop";
+    }
+    for (WeakTrackingVH &V : C.Values)
+      if (auto *I = dyn_cast_or_null<Instruction>(V); !V || (I && (L->contains(I) || !DT.dominates(I, Header))))
+        return "no such value in front of the loop";
+
+    simplifyLoop(L, &DT, &LI, nullptr, nullptr, nullptr, /*PreserveLCSSA=*/false); // a block in front of it, and exits of its own
+    formLCSSA(*L, DT, &LI, nullptr);
+    BasicBlock *Check = L->getLoopPreheader();
+    if (!Check || !L->hasDedicatedExits())
+      return "a loop that cannot be copied";
+    BasicBlock *Fast = SplitBlock(Check, Check->getTerminator(), &DT, &LI);
+    ValueToValueMapTy Map;
+    SmallVector<BasicBlock *, 8> Blocks, Exits;
+    cloneLoopWithPreheader(Fast, Check, L, Map, ".slow", &LI, &DT, Blocks);
+    remapInstructionsInBlocks(Blocks, Map);
+    L->getUniqueExitBlocks(Exits);
+    for (BasicBlock *E : Exits)
+      for (PHINode &P : E->phis())
+        for (unsigned I = 0, N = P.getNumIncomingValues(); I < N; ++I) {
+          Value *V = P.getIncomingValue(I), *W = Map.lookup(V);
+          P.addIncoming(W ? W : V, cast<BasicBlock>(Map.lookup(P.getIncomingBlock(I))));
+        }
+
+    // The test and the fast loop have to see the same values. An undefined one could be another one at every look.
+    Instruction *T = Check->getTerminator();
+    IRBuilder<> B(T);
+    std::vector<Value *> Values;
+    for (WeakTrackingVH &H : C.Values) {
+      Value *V = H;
+      if (!isGuaranteedNotToBeUndefOrPoison(V, nullptr, T, &DT)) {
+        Value *Fixed = B.CreateFreeze(V);
+        V->replaceUsesWithIf(Fixed, [&](const Use &U) {
+          auto *I = dyn_cast<Instruction>(U.getUser());
+          return I && (I->getParent() == Fast || L->contains(I));
+        });
+        V = Fixed;
+      }
+      Values.push_back(V);
+    }
+    auto *Slow = cast<BasicBlock>(Map.lookup(Fast));
+    guard(B, C.H->Guard, Values, C.H->First, Slow, Fast);
+    T->eraseFromParent();
+    for (auto &[From, Ways] : C.Cuts)
+      close(cast<BasicBlock>(From), Ways, Dead);
+    mark(*L, *C.H); // after that, since the name of a loop hangs on its last branch
+    return nullptr;
+  }
+
+  // What becomes of the two loops is up to LLVM. To keep it from unrolling the old one changed nothing, and to tell it that the old one runs for
+  // few turns made the inflate loop of yazi slower (0.857 instead of 0.841 of the instructions of the workload).
+  void mark(Loop &Fast, const HintItem &H) const {
+    if (Cfg.Hints.Vector != EvisConfig::VectorMode::Off)
+      addStringMetadataToLoop(&Fast, "llvm.loop.vectorize.enable", 1);
+    if (!Cfg.Hints.Trace.empty()) {
+      LLVMContext &Ctx = Fast.getHeader()->getContext();
+      Fast.setLoopID(makePostTransformationMetadata(Ctx, Fast.getLoopID(), {}, {MDNode::get(Ctx, {MDString::get(Ctx, TraceName), MDString::get(Ctx, H.Id)})}));
+    }
+  }
+
+  // Computes the test at B and ends the block: to Yes if it holds, else to No. If operation `First` is false, it goes to No right there.
+  static void guard(IRBuilder<> &B, ArrayRef<HintOp> Ops, ArrayRef<Value *> Values, int First, BasicBlock *No, BasicBlock *Yes) {
+    std::vector<Value *> V;
+    size_t Leaf = 0;
+    for (const HintOp &X : Ops) {
+      auto A = [&](int I) { return V[size_t(X.Args[size_t(I)])]; };
+      Type *T = B.getIntNTy(X.Width);
+      auto Make = [&]() -> Value * {
+        switch (X.What) {
+        case HintOp::Const: return ConstantInt::get(T, X.Value);
+        case HintOp::Arg:
+        case HintOp::Outer: return Values[Leaf++];
+        case HintOp::Add: return B.CreateAdd(A(0), A(1));
+        case HintOp::Sub: return B.CreateSub(A(0), A(1));
+        case HintOp::Mul: return B.CreateMul(A(0), A(1));
+        case HintOp::And: return B.CreateAnd(A(0), A(1));
+        case HintOp::Or: return B.CreateOr(A(0), A(1));
+        case HintOp::Xor: return B.CreateXor(A(0), A(1));
+        case HintOp::UMin: return B.CreateBinaryIntrinsic(Intrinsic::umin, A(0), A(1));
+        case HintOp::UMax: return B.CreateBinaryIntrinsic(Intrinsic::umax, A(0), A(1));
+        case HintOp::SMin: return B.CreateBinaryIntrinsic(Intrinsic::smin, A(0), A(1));
+        case HintOp::SMax: return B.CreateBinaryIntrinsic(Intrinsic::smax, A(0), A(1));
+        case HintOp::Shl: return B.CreateShl(A(0), A(1));
+        case HintOp::LShr: return B.CreateLShr(A(0), A(1));
+        case HintOp::UDiv: return B.CreateUDiv(A(0), A(1));
+        case HintOp::URem: return B.CreateURem(A(0), A(1));
+        case HintOp::Eq: return B.CreateICmpEQ(A(0), A(1));
+        case HintOp::ULt: return B.CreateICmpULT(A(0), A(1));
+        case HintOp::ULe: return B.CreateICmpULE(A(0), A(1));
+        case HintOp::SLt: return B.CreateICmpSLT(A(0), A(1));
+        case HintOp::SLe: return B.CreateICmpSLE(A(0), A(1));
+        case HintOp::ZExt: return B.CreateZExt(A(0), T);
+        case HintOp::SExt: return B.CreateSExt(A(0), T);
+        case HintOp::Trunc: return B.CreateTrunc(A(0), T);
+        case HintOp::Not: return B.CreateNot(A(0));
+        case HintOp::Ite: return B.CreateSelect(A(0), A(1), A(2));
+        }
+        llvm_unreachable("all kinds are there");
+      };
+      V.push_back(Make());
+      if (int(V.size()) == First + 1 && V.size() < Ops.size()) {
+        BasicBlock *Rest = BasicBlock::Create(B.getContext(), "", Yes->getParent(), Yes);
+        B.CreateCondBr(V.back(), Rest, No);
+        B.SetInsertPoint(Rest);
+      }
+    }
+    B.CreateCondBr(V.back(), Yes, No, MDBuilder(B.getContext()).createLikelyBranchWeights());
+  }
+
+  static SmallVector<unsigned, 2> ways(const BasicBlock *From, const BasicBlock *To) {
+    SmallVector<unsigned, 2> Out;
+    const Instruction *T = From->getTerminator();
+    for (unsigned I = 0; I < T->getNumSuccessors(); ++I)
+      if (T->getSuccessor(I) == To)
+        Out.push_back(I);
+    return Out;
+  }
+
+  void close(BasicBlock *From, ArrayRef<unsigned> Ways, SmallVectorImpl<WeakTrackingVH> &Dead) const {
+    Instruction *T = From->getTerminator();
+    if (auto *Br = dyn_cast<CondBrInst>(T)) {
+      Value *C = Br->getCondition();
+      bool First = Ways[0] == 0;
+      if (Cfg.Hints.Assume) {
+        IRBuilder<> B(Br);
+        B.CreateAssumption(First ? B.CreateNot(C) : C);
+      }
+      Br->getSuccessor(!First)->removePredecessor(From, /*KeepOneInputPHIs=*/true);
+      auto *New = UncondBrInst::Create(Br->getSuccessor(First), Br->getIterator());
+      New->setDebugLoc(Br->getDebugLoc());
+      Br->eraseFromParent();
+      Dead.push_back(C);
+      return;
+    }
+    auto *Sw = cast<SwitchInst>(T);
+    BasicBlock *Never = BasicBlock::Create(From->getContext(), "", From->getParent());
+    new UnreachableInst(From->getContext(), Never);
+    for (unsigned I : Ways) {
+      Sw->getSuccessor(I)->removePredecessor(From, /*KeepOneInputPHIs=*/true);
+      Sw->setSuccessor(I, Never);
+    }
+  }
+};
+
+// The vectorizer and what goes with it, for loops that carry `llvm.loop.vectorize.enable` and no others.
+FunctionPassManager vectorizer() {
+  FunctionPassManager P;
+  P.addPass(createFunctionToLoopPassAdaptor(LoopRotatePass()));
+  P.addPass(LoopVectorizePass(LoopVectorizeOptions(/*InterleaveOnlyWhenForced=*/true, /*VectorizeOnlyWhenForced=*/true)));
+  P.addPass(InstCombinePass());
+  P.addPass(SimplifyCFGPass());
+  P.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), /*UseMemorySSA=*/true));
+  P.addPass(LoopUnrollPass(LoopUnrollOptions(/*OptLevel=*/3, /*OnlyWhenForced=*/true)));
+  P.addPass(InstCombinePass());
+  P.addPass(SimplifyCFGPass());
+  return P;
+}
+
+// Whether the plan speaks about this place. The old manifests do not say from which one they are, and there the fingerprint decides alone.
+bool proved(const HintPlan &P, StringRef Hook) { return P.Origin != PlanOrigin::Evis || P.Hook == Hook; }
+
+// Puts the hints of `Mine` into M. True if a function was changed or at least simplified once more.
+bool apply(Module &M, FunctionAnalysisManager &FAM, FunctionPassManager &Cleanup, ArrayRef<const HintPlan *> Mine, StringRef Hook,
+           function_ref<std::string(const Function &, Scheme)> PrintOf) {
+  if (all_of(Mine, [](const HintPlan *P) { return P->Hints.empty(); }))
+    return false;
+  const EvisConfig::HintsEnv &Env = EvisConfig::get().Hints;
+  Applier A(M);
+  std::vector<Job> Jobs;
+  for (const HintPlan *P : Mine) {
+    Function *F = M.getFunction(P->Function);
+    if (!F || !ours(*F))
+      A.skip(*P, "no such function");
+    else if (!proved(*P, Hook))
+      A.skip(*P, "proved at another place of the pipeline");
+    else if (int(F->size()) != P->Blocks || PrintOf(*F, schemeOf(*P)) != P->IrSha256)
+      A.skip(*P, "the function is not the one of the proof");
+    else if (any_of(Jobs, [&](const Job &J) { return J.F == F; }))
+      A.skip(*P, "a second entry for the same function");
+    else {
+      Job J{F, P, {}};
+      A.select(J);
+      if (!J.Use.empty())
+        Jobs.push_back(std::move(J));
+    }
+  }
+  Size Before, Edited, After;
+  size_t Functions = 0;
+  for (const Job &J : Jobs) {
+    bool Nothing = false;
+    if (!A.rehearse(J, FAM))
+      continue;
+    ++Functions;
+    Before.add(*J.F);
+    if (!Env.Placebo) {
+      const auto Left = A.edit(*J.F, J);
+      A.keep();
+      if (verifyFunction(*J.F, &errs())) // the copy was fine, so this cannot happen. If it does, no code is better than wrong code
+        report_fatal_error("evis_hints: broken IR");
+      A.done(J, Left);
+      Nothing = Left.size() == J.Use.size();
+    }
+    Edited.add(*J.F);
+    FAM.invalidate(*J.F, PreservedAnalyses::none());
+    if (Env.Cleanup && !Nothing) {
+      FAM.invalidate(*J.F, Cleanup.run(*J.F, FAM));
+      if (verifyFunction(*J.F, &errs()))
+        report_fatal_error("evis_hints: broken IR after simplification");
+    }
+    After.add(*J.F);
+  }
+  A.write(Before, Edited, After, Functions);
+  return Functions != 0;
+}
+
+bool records() {
+  const EvisConfig &C = EvisConfig::get();
+  return C.runs(Engine_Hints) && C.surveys(Engine_Hints);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------------------------
+// Stage 1
+
+struct HintsLinkState {
+  const Module *Of = nullptr;
+  std::unique_ptr<Prints> Seen;
+  bool Applies = false;              // the plan has entries for this module
+  bool Needs[2] = {false, false};    // which fingerprints they and the record are made of: Evis, PareHints
+  std::set<std::string> Came;
+  std::string File; // of the record
+
+  static size_t index(Scheme How) { return How == Scheme::Evis ? 0 : 1; }
+
+  void begin(const Module &M, OptimizationLevel Level) {
+    if (Of == &M)
+      return;
+    *this = HintsLinkState();
+    Of = &M;
+    Seen = std::make_unique<Prints>(M, Level);
+    if (records())
+      Needs[index(schemeOfRecord())] = true;
+    if (EvisConfig::get().runs(Engine_Hints))
+      for (const HintPlan &P : PlanLoader::get().Stage1Hints)
+        if (P.Module == M.getModuleIdentifier())
+          Applies = Needs[index(schemeOf(P))] = true;
+  }
+};
+
+std::shared_ptr<HintsLinkState> makeHintsLinkState() { return std::make_shared<HintsLinkState>(); }
+
+EvisHintsPass::EvisHintsPass(OptimizationLevel L, FunctionPassManager C, bool Rewrite, std::shared_ptr<HintsLinkState> Link)
+    : Level(L), Cleanup(std::make_shared<FunctionPassManager>(std::move(C))), Rewrite(Rewrite), Link(std::move(Link)) {
+  if (EvisConfig::get().Hints.Vector == EvisConfig::VectorMode::Early)
+    Cleanup->addPass(vectorizer());
+}
+
+PreservedAnalyses EvisHintsPass::run(Module &M, ModuleAnalysisManager &MAM) {
+  FunctionAnalysisManager &FAM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+  Prints All(M, Level); // of the module as it is now. Nobody asks after the first change
+  if (records()) {
+    std::string S;
+    for (Function &F : M)
+      if (ours(F))
+        S += (S.empty() ? "" : "\n") + record(F, FAM, All.transitive(F, schemeOfRecord()), HookOptimizerEarly);
+    if (!S.empty())
+      JsonLog::append(recordFile(), S);
+  }
+  if (!Rewrite || !EvisConfig::get().runs(Engine_Hints))
+    return PreservedAnalyses::all();
+  SmallVector<const HintPlan *, 8> Mine;
+  for (const HintPlan &P : PlanLoader::get().Stage1Hints)
+    if (P.Module == M.getModuleIdentifier())
+      Mine.push_back(&P);
+  if (!apply(M, FAM, *Cleanup, Mine, HookOptimizerEarly, [&](const Function &F, Scheme How) { return All.transitive(F, How); }))
+    return PreservedAnalyses::all();
+  PreservedAnalyses PA; // function analyses of what was changed have been thrown away one by one
+  PA.preserveSet<AllAnalysesOn<Function>>();
+  PA.preserve<FunctionAnalysisManagerModuleProxy>();
+  return PA;
+}
+
+PreservedAnalyses EvisHintsPass::run(Function &F, FunctionAnalysisManager &FAM) {
+  if (!Link)
+    Link = makeHintsLinkState();
+  Module &M = *F.getParent();
+  Link->begin(M, Level);
+  const bool Records = records();
+  if (!ours(F) || (!Records && !Link->Applies))
+    return PreservedAnalyses::all();
+  // Also of functions without hints: a later one may call them, and has to see what the planner saw.
+  std::string Now[2];
+  for (Scheme How : {Scheme::Evis, Scheme::PareHints})
+    if (Link->Needs[HintsLinkState::index(How)])
+      Now[HintsLinkState::index(How)] = Link->Seen->passing(F, How);
+  Link->Came.insert(F.getName().str());
+  if (Records) {
+    if (Link->File.empty())
+      Link->File = recordFile();
+    JsonLog::append(Link->File, record(F, FAM, Now[HintsLinkState::index(schemeOfRecord())], HookVectorizerStart));
+  }
+  if (!Rewrite || !Link->Applies)
+    return PreservedAnalyses::all();
+  const auto Mine = PlanLoader::get().hints(M.getModuleIdentifier(), F.getName());
+  return apply(M, FAM, *Cleanup, Mine, HookVectorizerStart, [&](const Function &, Scheme How) { return Now[HintsLinkState::index(How)]; }) ? PreservedAnalyses::none()
+                                                                                                                                          : PreservedAnalyses::all();
+}
+
+PreservedAnalyses EvisHintsLinkEndPass::run(Module &M, ModuleAnalysisManager &) {
+  if (!Link)
+    return PreservedAnalyses::all();
+  if (EvisConfig::get().runs(Engine_Hints)) {
+    Applier A(M);
+    for (const HintPlan &P : PlanLoader::get().Stage1Hints)
+      if (P.Module == M.getModuleIdentifier() && !Link->Came.count(P.Function))
+        A.skip(P, "no such function");
+    if (A.skippedAny())
+      A.write({}, {}, {}, 0);
+  }
+  *Link = HintsLinkState();
+  return PreservedAnalyses::all();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stage 3: 64-bit multiplications side by side
+
+AntiSlpConfig AntiSlpConfig::from(const EvisConfig &C) {
+  AntiSlpConfig A;
+  A.Enabled = C.AntiSlp.Mode != EvisConfig::AntiSlpMode::Off && C.runs(Engine_AntiSlp);
+  A.Speculative = C.AntiSlp.Mode == EvisConfig::AntiSlpMode::Auto;
+  A.Target64Bit = C.AntiSlp.Width64;
+  A.Target32Bit = C.AntiSlp.Width32;
+  return A;
+}
+
+// Below AVX-512DQ x86 has no vector instruction for the low 64 bits of a 64-bit product. A vector of them becomes three `vpmuludq`, two shifts
+// and two additions, one after the other, and often a way into vector registers and back. LLVM's SLP pass takes the lanes of a hash
+// for a bargain all the same: it counts instructions, and in a chain of multiplications the time goes by latency. `imul` needs 3 cycles.
+//
+// So the SLP pass is left out for a function if the plan names it, or if all of this holds:
+//   1. it is compiled for x86-64 without AVX-512DQ, which is asked of LLVM's own table of processors with the function's attributes;
+//   2. one of its blocks has two such multiplications that do not wait for each other, each mixed with xor, shift or rotate, and what
+//      they give is multiplied again or carried into the next turn of the loop. Without such a chain latency does not matter. A sum of
+//      products is no mixing: there vectors can pay. No name and no constant is looked for;
+//   3. SLP, let loose on a copy of the function just then, does pack multiplications of this kind. The copy is thrown away;
+//   4. it packs no floating point there, which would be lost as well, and not much else: a vector multiplication costs about ten
+//      cycles more than `imul`, and in ten cycles a core does some 40 instructions. Every other vector of four saves three.
+// Nothing else is touched: the loop vectorizer has run, all other functions get their SLP pass, and no attribute or instruction is
+// added. What the pass would have done is an optimization, so leaving it out cannot change a result.
+//
+// A function that this plugin has moved out, or that has a loop with a kernel of ours in it, keeps its SLP pass whatever the plan or the trial says:
+// what is there was measured with that pass.
+class AntiSlpVeto {
+  const AntiSlpConfig Cfg;
+  FunctionAnalysisManager *FAM = nullptr;
+  const Function *Next = nullptr;      // whose passes run now
+  const AntiSlpEntry *Named = nullptr; // the plan about it
+  std::string Print;                   // of it, as it came to VectorizerStart
+
+  struct Count {
+    unsigned Packed = 0, Floats = 0, Others = 0, Crossings = 0;
+  };
+
+public:
+  explicit AntiSlpVeto(const AntiSlpConfig &C) : Cfg(C) {}
+
+  void enter(const Function &F, FunctionAnalysisManager &A) {
+    Next = &F;
+    FAM = &A;
+    const EvisPlan &P = PlanLoader::get();
+    Named = P.antiSlp(F.getName(), HookVectorizerStart);
+    if (!Named)
+      Named = P.antiSlp(F.getName(), HookOptimizerEarly);
+    // The log says the fingerprint too, for a plan that is to hold for this version of the function only.
+    const bool Says = !EvisConfig::get().logPath(Engine_AntiSlp).empty() && any_of(F, [&](const BasicBlock &B) { return several(B); });
+    Print = (Named && !Named->IrSha256.empty()) || (Says && ours(F)) ? FunctionFingerprint(*F.getParent()).own(F) : "";
+  }
+
+  // Whether F can do without its SLP pass, asked right before that would run.
+  bool better(const Function &F) const {
+    if (Next != &F || !FAM || !ours(F) || F.hasOptNone())
+      return false;
+    const bool Tries = Cfg.Speculative && any_of(F, [&](const BasicBlock &B) { return side(B); }) && lacks(F);
+    if (!Named && !Tries)
+      return false;
+    if (F.hasFnAttribute(OutlinedAttr) || lowered(F))
+      return say(F, "a kernel is in it", "", {}, false);
+    if (Named) {
+      if (Named->IrSha256.empty() || Named->IrSha256 == Print)
+        return say(F, "without SLP", Named->Id, {}, true);
+      if (!Tries)
+        return say(F, "the function is not the one of the plan", Named->Id, {}, false);
+    }
+    const Count N = trial(const_cast<Function &>(F));
+    const char *Why = !N.Packed                             ? "SLP packs none of them"
+                      : N.Floats                            ? "SLP packs floating point too"
+                      : N.Others > Cfg.MostOthers * N.Packed ? "SLP packs much else"
+                                                            : nullptr;
+    return say(F, Why ? Why : "without SLP", "", N, !Why);
+  }
+
+private:
+  // What SLP adds to F. It runs on a copy, and nothing of that is left, in the module or in the analysis manager.
+  Count trial(Function &F) const {
+    const Count Before = count(F);
+    CloneRehearsal Trial(F, FAM);
+    SLPVectorizerPass().run(Trial.fn(), *FAM);
+    const Count After = count(Trial.fn());
+    auto More = [](unsigned B, unsigned A) { return A > B ? A - B : 0; };
+    return {More(Before.Packed, After.Packed), More(Before.Floats, After.Floats), More(Before.Others, After.Others), More(Before.Crossings, After.Crossings)};
+  }
+
+  bool say(const Function &F, const char *What, StringRef Entry, const Count &N, bool Veto) const {
+    const std::string Path = EvisConfig::get().logPath(Engine_AntiSlp);
+    if (!Path.empty())
+      JsonLog::write(Path, json::Object{{"schema", "pare.antislp.v1"},
+                                        {"engine", "anti_slp"},
+                                        {"module", json::fixUTF8(F.getParent()->getModuleIdentifier())},
+                                        {"function", json::fixUTF8(F.getName())},
+                                        {"what", What},
+                                        {"entry", json::fixUTF8(Entry)}, // of the plan, if that decided
+                                        {"ir_sha256", Print},
+                                        {"multiplications", int64_t(N.Packed)}, // vectors of them that SLP makes
+                                        {"floats", int64_t(N.Floats)},
+                                        {"others", int64_t(N.Others)},
+                                        {"crossings", int64_t(N.Crossings)}, // looked at and not decided by, see MinExtractInsert
+                                        {"many_crossings", N.Crossings >= Cfg.MinExtractInsert}});
+    return Veto;
+  }
+
+  // Compiled for x86-64, and for a processor that lacks the instruction.
+  static bool lacks(const Function &F) {
+    const TargetFeatures &T = TargetFeatures::of(F);
+    return F.hasFnAttribute("target-cpu") && T.Mask && !T.hasByName("avx512dq");
+  }
+
+  static bool lowered(const Function &F) {
+    if (none_of(F, [](const BasicBlock &B) { return B.getTerminator()->hasMetadata(LLVMContext::MD_loop); }))
+      return false; // no loop is marked with anything
+    DominatorTree DT(const_cast<Function &>(F));
+    LoopInfo LI(DT);
+    return any_of(LI.getLoopsInPreorder(), [](const Loop *L) { return LoopGuard::isLowered(*L); });
+  }
+
+  bool lane(const Type *T) const { return (Cfg.Target64Bit && T->isIntegerTy(64)) || (Cfg.Target32Bit && T->isIntegerTy(32)); }
+
+  bool several(const BasicBlock &B) const {
+    return count_if(B, [&](const Instruction &I) { return I.getOpcode() == Instruction::Mul && lane(I.getType()); }) >= 2;
+  }
+
+  // Whether a vector of this multiplication, or this vector of them, has to be put together. For 32 bits there is `vpmulld`, which takes ten cycles too.
+  bool emulated(const Instruction &I) const {
+    if (I.getOpcode() != Instruction::Mul || !lane(I.getType()->getScalarType()))
+      return false;
+    const DataLayout &DL = I.getDataLayout();
+    const Value *A = I.getOperand(0), *B = I.getOperand(1);
+    const APInt *C;
+    if (PatternMatch::match(B, PatternMatch::m_APInt(C)) && (C->isPowerOf2() || (*C - 1).isPowerOf2() || (*C + 1).isPowerOf2()))
+      return false; // a shift, and an addition or subtraction
+    if (I.getType()->getScalarType()->isIntegerTy(32))
+      return true;
+    if (computeKnownBits(A, DL).countMinLeadingZeros() >= 32 && computeKnownBits(B, DL).countMinLeadingZeros() >= 32)
+      return false; // one pmuludq
+    return ComputeNumSignBits(A, DL) <= 32 || ComputeNumSignBits(B, DL) <= 32; // else one pmuldq
+  }
+
+  static bool stirs(const Value *V) {
+    if (auto *C = dyn_cast<IntrinsicInst>(V))
+      return C->getIntrinsicID() == Intrinsic::fshl || C->getIntrinsicID() == Intrinsic::fshr;
+    auto *I = dyn_cast<BinaryOperator>(V);
+    return I && (I->getOpcode() == Instruction::Xor || I->getOpcode() == Instruction::Shl || I->getOpcode() == Instruction::LShr);
+  }
+
+  // The products in a sum, 2 for two or more.
+  static unsigned products(const Value *V, unsigned Depth = 0) {
+    auto *I = dyn_cast<BinaryOperator>(V);
+    if (!I || Depth == 8)
+      return 0;
+    if (I->getOpcode() == Instruction::Mul)
+      return 1;
+    return I->getOpcode() == Instruction::Add ? std::min(2u, products(I->getOperand(0), Depth + 1) + products(I->getOperand(1), Depth + 1)) : 0;
+  }
+
+  bool mixed(const Instruction &I) const {
+    return any_of(I.operands(), [](const Use &U) { return stirs(U.get()); }) || any_of(I.users(), [&](const User *U) {
+             return stirs(U) || (lane(U->getType()) && products(U) == 1 && !isa<PHINode>(U) && cast<Instruction>(U)->getOpcode() == Instruction::Add && any_of(U->users(), stirs));
+           });
+  }
+
+  // Two of them that do not wait for each other, in a chain. The rank of a value is the number of multiplications on the longest way
+  // to it, and of two with the same rank neither can depend on the other.
+  bool side(const BasicBlock &B) const {
+    if (!several(B))
+      return false;
+    DenseMap<const Value *, unsigned> Rank;
+    SmallSet<unsigned, 8> Seen;
+    bool Two = false, Chain = false;
+    for (const Instruction &I : B) {
+      if (isa<PHINode>(I))
+        continue;
+      unsigned R = 0;
+      for (const Use &U : I.operands())
+        R = std::max(R, Rank.lookup(U.get()));
+      if (lane(I.getType()) && emulated(I)) {
+        if (mixed(I)) {
+          Two |= !Seen.insert(R).second;
+          Chain |= R > 0;
+        }
+        ++R;
+      }
+      Rank[&I] = R;
+    }
+    for (const PHINode &P : B.phis())
+      if (int N = P.getBasicBlockIndex(&B); N >= 0 && lane(P.getType()))
+        Chain |= Rank.lookup(P.getIncomingValue(unsigned(N))) > 0;
+    return Two && Chain;
+  }
+
+  Count count(const Function &F) const {
+    Count N;
+    for (const BasicBlock &B : F)
+      for (const Instruction &I : B) {
+        N.Crossings += isa<ExtractElementInst>(I) || isa<InsertElementInst>(I);
+        if (!I.getType()->isVectorTy() || !(isa<BinaryOperator>(I) || isa<UnaryOperator>(I) || isa<CallBase>(I) || isa<CastInst>(I)))
+          continue;
+        if (I.getType()->isFPOrFPVectorTy())
+          ++N.Floats;
+        else if (emulated(I))
+          ++N.Packed;
+        else
+          ++N.Others;
+      }
+    return N;
+  }
+};
+
+std::shared_ptr<AntiSlpVeto> registerAntiSlpVeto(PassBuilder &PB, const AntiSlpConfig &Cfg) {
+  PassInstrumentationCallbacks *Ask = PB.getPassInstrumentationCallbacks();
+  if (!Cfg.Enabled || !Ask)
+    return nullptr;
+  auto Veto = std::make_shared<AntiSlpVeto>(Cfg);
+  Ask->registerShouldRunOptionalPassCallback([Veto](StringRef Pass, Any IR) {
+    if (Pass != SLPVectorizerPass::name())
+      return true;
+    const auto *F = any_cast<const Function *>(&IR);
+    return !F || !Veto->better(**F);
+  });
+  return Veto;
+}
+
+PreservedAnalyses EvisAntiSlpPass::run(Function &F, FunctionAnalysisManager &FAM) {
+  if (Veto) {
+    Veto->enter(F, FAM);
+  } else if (Cfg.Enabled) { // nobody will ask. Only the log says what the answer would have been
+    AntiSlpVeto Alone(Cfg);
+    Alone.enter(F, FAM);
+    Alone.better(F);
+  }
+  return PreservedAnalyses::all();
+}
+
+// ---------------------------------------------------------------------------------------------
+// At the very end. Looks only
+
+PreservedAnalyses EvisTracePass::run(Module &M, ModuleAnalysisManager &) {
+  const std::string &Path = EvisConfig::get().Hints.Trace;
+  if (Path.empty())
+    return PreservedAnalyses::all();
+  std::string S;
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+    for (const Loop *L : LI.getLoopsInPreorder()) {
+      MDNode *Name = findOptionMDForLoop(L, TraceName);
+      if (!Name || Name->getNumOperands() != 2)
+        continue;
+      int64_t Instructions = 0, Wide = 0;
+      for (const BasicBlock *B : L->blocks())
+        for (const Instruction &I : *B) {
+          ++Instructions;
+          Wide += I.getType()->isVectorTy() || any_of(I.operands(), [](const Use &U) { return U->getType()->isVectorTy(); });
+        }
+      SmallVector<BasicBlock *, 8> Exits;
+      L->getExitingBlocks(Exits);
+      raw_string_ostream OS(S);
+      OS << (S.empty() ? "" : "\n")
+         << json::Value(json::Object{{"id", json::fixUTF8(cast<MDString>(Name->getOperand(1))->getString())},
+                                     {"function", json::fixUTF8(F.getName())},
+                                     {"blocks", int64_t(L->getNumBlocks())},
+                                     {"exits", int64_t(Exits.size())},
+                                     {"instructions", Instructions},
+                                     {"vector_instructions", Wide},
+                                     {"vectorized", findOptionMDForLoop(L, "llvm.loop.isvectorized") != nullptr}});
+    }
+  }
+  if (!S.empty())
+    JsonLog::append(Path, S);
+  return PreservedAnalyses::all();
+}
+
+} // namespace evis::hints
