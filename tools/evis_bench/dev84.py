@@ -17,12 +17,20 @@ more than 1 is better. A result that differs from the plain one in a single bit 
     --steps LIST     build,count,time,report if not given. `survey` and `plan` can be put in front: contracts and surveys from the cache, then
                      the planner of the plugin (or --planner CMD with {contracts} {survey} {plan} {workers} {split} {flavour} in it). Plans are
                      kept as well, but not those of --planner, and none with EVIS_NO_PROOF_CACHE=1 or EVIS_FRESH=1
-    --mode dev       functions at multiples of 64 bytes, 4 to 6 random orders of the functions, 5 rounds each. Stops when the 95% interval is
-                     narrower than +-1.5%, or when it is clear that the ratio is more than 1.5% away from 1
-    --mode final     the alignment that users get, 24 orders, processor 0, and it waits for a quiet machine
-    --workers N      compilers and Callgrinds at once (EVIS_WORKERS, else 1). Callgrind uses 6 at most, the clock always runs alone
+    --mode dev       functions at multiples of 64 bytes, 3 to 6 random orders of the functions, 3 or 5 rounds each (dev84_timer.py). Stops when the 95%
+                     interval is narrower than +-1.5%, or when it is clear that the ratio is more than 1.5% away from 1, or that it is 1.
+                     Only what the change can have touched is compiled and measured, see below
+    --force-all      in the dev mode: build the changed program anew and measure every workload, all 6 orders with 5 rounds each. Waits for a quiet machine.
+                     Says so if a quick run made another program from the same plugin and plan
+    --mode final     the alignment that users get, 24 orders, processor 0, and it waits for a quiet machine. Leaves nothing out, as with --force-all
+    --workers N      compilers and Callgrinds at once (EVIS_WORKERS, else 1). Both use 6 at most, the clock always runs alone
     --all-crates     with --only or --profile the plugins only see the packages that the chosen workloads can run. This gives them all packages
     --fresh          use nothing from the cache and leave nothing in it
+
+What the dev mode leaves out. If only the plan is new, the packages it says something else about are compiled, and those that use them. Then every workload has a digest
+of all the code it can reach (dev84_select.py). If that is the digest of the plain program, the workload is not measured and counts as x1 (`unchanged_by_sha`). If it is
+one that was measured before, that result is shown again (`cached_by_sha`), also if it was a poor one: --force-all measures again and replaces it. All
+others are `measured`. Without any change of the build nothing is left out, since that run is there to see the noise.
 
 What does not change between two runs is in ~/.cache/evis-dev84-cache, see dev84_cache.py. Instructions are counted in builds without the three
 instruction sets that Valgrind cannot decode, times are taken with all that this processor has. A workload that repeats its work REPS times in one process
@@ -47,7 +55,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
-from evis_bench import dev84_cache as dc  # noqa: E402
+from evis_bench import dev84_cache as dc, dev84_select as ds, dev84_timer  # noqa: E402
 from pare_thinlto import adaptive_layout as al  # noqa: E402
 from pare_thinlto import builds  # noqa: E402
 
@@ -57,6 +65,8 @@ SMOKE15 = {
     "checksums": ("adler2", "crc_sliced"), "codecs": ("base32", "lzfse_decompress"), "pixels": ("qoi_decode", "jpeg_decoder"), "parsers": ("csv_core", "tinyjson"),
     "hashes": ("seahash", "xxh64", "metro_blocks"), "float and DSP": ("fft_spectrum", "glam"), "controls": ("semver", "diff_words"),
 }
+MOST_COMPILERS = 6  # whatever --workers says. The gate for the processors of this machine gives nobody more
+SECONDS = {"val": 58, "train": 25, "val2": 22}  # what one compiler needs for each split. Only says who starts first
 CLOCK = {  # rounds per order, orders at least and at most, seconds of work per process
     "dev": {"flavour": "wall64", "least": 4, "most": 6, "rounds": 5, "target": 0.015, "seconds": 0.01},
     "final": {"flavour": "wall", "least": 24, "most": 24, "rounds": 7, "target": 0.0, "seconds": 0.02},
@@ -128,6 +138,10 @@ class Run:
         self.flavours = [f for f, step in (("count", "count"), (self.clock["flavour"], "time")) if step in a.steps or a.build_all]
         self.phases, self.rows, self.wrong = {}, {w.name: {"split": w.split, "crate": w.crate} for w in chosen}, []
         self.entries, self.plugins, self.links, self.notes = {}, [cache.keep(p) for p in a.plugin], [], []
+        self.force = a.force_all or a.mode == "final"  # nothing is left out, and nothing that is known is used
+        if self.force:
+            self.clock = {**self.clock, "least": self.clock["most"], "target": 0.0}
+        self.packages, self.digests = {}, {}
         plans, self.plans = list(a.plan), []
         for p in self.plugins:  # one plan for each plugin that takes one
             self.plans.append(plans.pop(0) if plans and dc.stem(p) in dc.PLUGINS else None)
@@ -229,15 +243,54 @@ class Run:
         return out
 
     def build(self):
-        jobs = [(s, f) for f in self.flavours for s in self.splits]
+        jobs = ds.longest_first([(s, f) for f in self.flavours for s in self.splits], lambda j: SECONDS[j[0]])
+        most = min(self.a.workers, MOST_COMPILERS)
 
-        def one(job, compilers):
+        def one(job):
             s, f = job
-            return job, self.cache.plain(s, f, compilers), self.cache.arm(s, f, self.arm(s), compilers)
-        for job, plain, arm in self.each(one, jobs):
+            return job, self.cache.plain(s, f, most, pool), self.cache.arm(s, f, self.arm(s), most, pool, self.force)
+        with ds.Tokens(most) as pool, ThreadPoolExecutor(min(most, len(jobs))) as threads:
+            rows = sorted(threads.map(one, jobs), key=lambda r: (self.flavours.index(r[0][1]), self.splits.index(r[0][0])))
+        made = {self.cache.root / x[0] for x in self.cache.log if x[1] == "made"}
+        for job, plain, arm in rows:
             self.entries[job] = {"old": plain, "new": arm}
+            if arm != plain and arm in made:
+                about = self.cache.about(arm)
+                self.packages[job] = about["rebuilt"]
+                if about.get("differs"):
+                    self.wrong.append(f"{job[0]} {job[1]}: the program that an earlier run made for the same plugin and plan is another one (build)")
+                print(f"  {job[0]} {job[1]}: {len(about['rebuilt'])} packages compiled, from {'an earlier arm' if about['seed'] != 'plain' else 'the plain program'}, {about['build_seconds']} s")
             for log, said in self.cache.said_by_plugins(arm).items():
                 self.notes.append(f"{job[0]} {job[1]} {log.replace('log', 'plugin ')}: " + (", ".join(f"{n} x {k}" for k, n in list(said.items())[:8]) or "nothing done"))
+
+    def rebuilt(self):
+        """Workloads with a package that was compiled in this run, besides the program itself, which always is."""
+        out = set()
+        for (split, _), packages in self.packages.items():
+            needs = self.cache.dependencies(split)
+            out |= {w.name for w in self.chosen if w.split == split and set(packages) - {"workloads"} & dc.closure(split, [w.name], needs)}
+        return out
+
+    def changed(self, w, flavour):
+        """Was there anything to build besides the plain program?"""
+        e = self.entries[w.split, flavour]
+        return e["old"] != e["new"]
+
+    def code(self, w, flavour, force=None):
+        """(digest of the plain code of a workload, of the new code). None: not known, or not to be used, as with --force-all.
+        `force` False: for writing down what was measured, which is right in any case."""
+        e = self.entries[w.split, flavour]
+        if (self.force if force is None else force) or not self.changed(w, flavour) or not all((Path(x) / "relink").is_dir() for x in e.values()):
+            return None, None
+        if (w.split, flavour) not in self.digests:
+            names, both = [x.name for x in self.chosen if x.split == w.split], []
+            for side in ("old", "new"):
+                got, why = self.cache.codes(w.split, flavour, e[side], names)
+                both.append(got)
+                self.notes += [f"{n}: measured, since its code has no digest: {x}" for n, x in why.items()]
+            self.digests[w.split, flavour] = both
+        old, new = self.digests[w.split, flavour]
+        return old[w.name], new[w.name]
 
     def same(self, split, flavour):
         """Is the program with the plugins the same as without, byte by byte?"""
@@ -246,11 +299,27 @@ class Run:
 
     def count(self):
         long = self.cache.durations()
-        jobs = [(w, side) for w in self.chosen for side in ("old", "new")]
+        jobs, rows = [], {}
+        for w in self.chosen:
+            old, new = self.code(w, "count")
+            row = self.cache.recall("counts", w.name, new) if new and new != old else None
+            self.rows[w.name]["count_by"] = "unchanged_by_sha" if new and new == old else "cached_by_sha" if row else "measured"
+            if row:
+                rows[w.name, "new"] = row, True
+            jobs += [(w, "old")] + [(w, "new")] * (self.rows[w.name]["count_by"] == "measured")
         jobs.sort(key=lambda j: -long.get(j[0].name, 1e9))  # the longest first, and first of all what nobody has timed yet
-        got = self.each(lambda j, _: self.cache.counted(j[0].split, self.entries[j[0].split, "count"][j[1]], j[0].name), jobs, 6)
-        for (w, side), (row, known) in zip(jobs, got):
-            self.rows[w.name][side] = row
+        fresh = {"fresh": True} if self.force else {}
+        got = self.each(lambda j, _: self.cache.counted(j[0].split, self.entries[j[0].split, "count"][j[1]], j[0].name, **fresh), jobs, 6)
+        rows |= {(w.name, side): x for (w, side), x in zip(jobs, got)}
+        for w in self.chosen:
+            if self.rows[w.name]["count_by"] == "measured":
+                if new := self.code(w, "count", force=False)[1]:
+                    self.cache.remember("counts", rows[w.name, "new"][0], w.name, new)
+                if rows[w.name, "new"][1] and self.changed(w, "count"):  # the whole program was counted before
+                    self.rows[w.name]["count_by"] = "cached_by_sha"
+            rows.setdefault((w.name, "new"), (rows[w.name, "old"][0], True))
+        for (name, side), (row, known) in rows.items():
+            self.rows[name][side] = row
             self.phases.setdefault("callgrind", {"counted": 0, "reused": 0, "cpu_seconds": 0.0})["reused" if known else "counted"] += 1
             self.phases["callgrind"]["cpu_seconds"] = round(self.phases["callgrind"]["cpu_seconds"] + (0 if known else row["seconds"]), 1)
         for w in self.chosen:
@@ -277,18 +346,42 @@ class Run:
             return place
         return link
 
+    def known_time(self, w):
+        """What needs no clock: (the row, why)."""
+        flavour = self.clock["flavour"]
+        if self.force:
+            return None, "measured"
+        if self.same(w.split, flavour):
+            return {"same_program": True, "ratio": 1.0, "half_width": 0.0}, "unchanged_by_sha"
+        old, new = self.code(w, flavour)
+        if new and new == old:
+            return {"same_code": True, "code_sha256": new, "ratio": 1.0, "half_width": 0.0}, "unchanged_by_sha"
+        if new and old and (row := self.cache.recall("times", *self.time_key(w, old, new))):
+            return {**row, "cached": True}, "cached_by_sha"
+        return None, "measured"
+
+    def time_key(self, w, old, new):
+        return w.name, old, new, dc.processor(), CLOCK["dev"], dev84_timer.RULES
+
     def time(self):
         c, folder = self.clock, self.cache.root / f"run/{os.getpid()}"
-        cpu = self.a.cpu if self.a.cpu is not None else 0 if self.a.mode == "final" else al.quietest()
-        self.machine = {"cpu": cpu, "pace": builds.calm(patience=600 if self.a.mode == "final" else 0), "load": os.getloadavg()[0]}
+        todo = []
+        for w in self.chosen:
+            row, by = self.known_time(w)
+            self.rows[w.name]["time_by"] = by
+            if row:
+                self.rows[w.name]["time"] = row
+            else:
+                todo.append(w)
+        if not todo:
+            return
+        cpu = self.a.cpu if self.a.cpu is not None else 0 if self.a.mode == "final" else al.quietest(2.0 if self.force else 0.5)
+        self.machine = {"cpu": cpu, "pace": builds.calm(patience=600 if self.force else 0), "load": os.getloadavg()[0]}
         folder.mkdir(parents=True, exist_ok=True)
         clocks = []
         try:
-            for i, w in enumerate(self.chosen, 1):
+            for i, w in enumerate(todo, 1):
                 row = self.rows[w.name]
-                if self.same(w.split, c["flavour"]):
-                    row["time"] = {"same_program": True, "ratio": 1.0, "half_width": 0.0}
-                    continue
                 linkers = {side: self.linker(w.split, side, folder) for side in ("old", "new")}
                 clock = al.Clock(w.name, self.cache.sources(w.split) / "src", cpu=cpu, tries=8)
                 clocks.append(clock)
@@ -298,18 +391,31 @@ class Run:
                     elif "result" in row:
                         clock.expected = row["result"]
                     if w.name not in ONE_RUN:
-                        clock.settle(linkers["old"](1), c["seconds"])
-                    row["time"] = compare(linkers, clock, **c) | {"reps": clock.reps}
+                        self.settle(w, clock, linkers["old"])
+                    row["time"] = (compare(linkers, clock, **c) if self.force else dev84_timer.compare_dev(linkers, clock, c["target"])) | {"reps": clock.reps}
+                    old, new = self.code(w, c["flavour"], force=False)
+                    if old and new and self.a.mode == "dev":  # after --force-all this takes the place of what was known
+                        self.cache.remember("times", row["time"], *self.time_key(w, old, new))
                 except SystemExit as e:
                     self.wrong.append(f"{w.name}: {e} (time)")
                     row["time_failed"] = str(e)[:400]
-                if i % 10 == 0 or i == len(self.chosen):
-                    print(f"  {i} of {len(self.chosen)}", flush=True)
+                if i % 10 == 0 or i == len(todo):
+                    print(f"  {i} of {len(todo)}", flush=True)
         finally:
             shutil.rmtree(folder, ignore_errors=True)
         self.machine.update(load_after=os.getloadavg()[0], pace_after=round(builds.pace(), 2), processes=sum(x.runs for x in clocks), repeated=sum(x.repeated for x in clocks))
         if self.links:
             self.phases["relink"] = {"orders": len(self.links), "seconds": round(sum(self.links), 2), "per_order": round(statistics.median(self.links), 3), "slowest": round(max(self.links), 3)}
+
+    def settle(self, w, clock, link):
+        """How often the plain program has to repeat this work. That is the same every time, so it is looked up. Every run is still checked for its result."""
+        key = w.name, dc.plain_key(w.split, self.clock["flavour"]), self.clock["seconds"]
+        reps = None if self.force else self.cache.recall("reps", *key)
+        if type(reps) is int and 2 <= reps <= 200:
+            clock.reps = reps
+            return
+        clock.settle(link(1), self.clock["seconds"])
+        self.cache.remember("reps", clock.reps, *key)
 
     # -- what comes out
 
@@ -326,7 +432,11 @@ class Run:
         means["all"] = summary(list(self.rows.values()))
         about = {"mode": self.a.mode, "profile": self.a.profile, "steps": self.a.steps, "workers": self.a.workers, "plugins": [{"name": p.name, "sha256": dc.sha256(p)} for p in self.plugins], "plans": self.plans,
                  "flags": self.a.flags, "env": self.a.env, "rustc": dc.rustc_version().splitlines()[0], "valgrind": dc.valgrind_version(), "processor": dc.processor(), "flavours": {f: dc.FLAVOURS[f] for f in self.flavours}}
-        return {"schema": "evis.dev84.v1", "about": about, "machine": getattr(self, "machine", None), "phases": self.phases, "means": means, "wrong": self.wrong, "notes": self.notes, "workloads": self.rows}
+        selection = {"force_all": self.force, "rebuilt": sorted(self.rebuilt()) if self.packages else [], "packages": {" ".join(k): v for k, v in self.packages.items()}}
+        for step in ("count", "time"):
+            if by := [r[f"{step}_by"] for r in self.rows.values() if f"{step}_by" in r]:
+                selection[step] = {k: by.count(k) for k in ("measured", "unchanged_by_sha", "cached_by_sha")}
+        return {"schema": "evis.dev84.v1", "about": about, "selection": selection, "machine": getattr(self, "machine", None), "phases": self.phases, "means": means, "wrong": self.wrong, "notes": self.notes, "workloads": self.rows}
 
 
 def faster(r):
@@ -337,6 +447,16 @@ def faster(r):
 def slower(r):
     t = r.get("time")
     return bool(t and t["ratio"] - t["half_width"] > 1)
+
+
+def selected(r):
+    """One line for each step: how much of the work was not needed."""
+    x = r.get("selection")
+    if not x:
+        return []
+    many = len(r["workloads"])
+    out = [f"rebuilt: {len(x['rebuilt'])} of {many} workloads use a package that was compiled in this run"]
+    return out + [f"{step}: " + ", ".join(f"{n} {k}" for k, n in x[step].items()) + (" (nothing may be left out)" if x["force_all"] else "") for step in ("count", "time") if step in x]
 
 
 def ms(ns):
@@ -362,16 +482,17 @@ def markdown(r):
         t = w.get("time")
         ir = f"{w['prev_ir']:,} -> {w['new_ir']:,} (x{w['prev_ir'] / w['new_ir']:.3f})" if "prev_ir" in w else "-"
         clock, width = "-", "-"
-        if t and t.get("same_program"):
-            clock = "same program (x1.000)"
+        if t and (t.get("same_program") or t.get("same_code")):
+            clock = f"same {'program' if t.get('same_program') else 'code'} (x1.000)"
         elif t:
             # the interval of 1 / ratio, to the first order
-            clock, width = f"{ms(t['prev_ns'])} -> {ms(t['new_ns'])} (x{1 / t['ratio']:.3f})", f"+-{t['half_width'] / t['ratio'] ** 2:.3f}" + (" faster" if faster(w) else " slower" if slower(w) else "")
+            clock, width = f"{ms(t['prev_ns'])} -> {ms(t['new_ns'])} (x{1 / t['ratio']:.3f})", f"+-{t['half_width'] / t['ratio'] ** 2:.3f}" + (" faster" if faster(w) else " slower" if slower(w) else "") + (" (cached)" if t.get("cached") else "")
         wrong = any(x.startswith(f"{n}: ") for x in r["wrong"])
         result = "WRONG" if wrong else "same" + ("" if w.get("recorded_result", True) else " (other code for this processor)")
         out.append(f"| {n} | {w['split']} | {ir} | {clock} | {width} | {result} |")
     if r["wrong"]:
         out += ["", "**Wrong results:**", ""] + [f"- {x}" for x in r["wrong"]]
+    out += [""] + [f"- {x}" for x in selected(r)]
     out += ["", "| phase | seconds | |", "|---|---:|---|"]
     for p, x in r["phases"].items():
         out.append(f"| {p} | {x.get('seconds', x.get('cpu_seconds', 0)):.1f} | " + ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in x.items() if k != "seconds") + " |")
@@ -398,6 +519,7 @@ def arguments(argv):
     p.add_argument("--cpu", type=int, help="the processor for the clock")
     p.add_argument("--all-crates", action="store_true")
     p.add_argument("--fresh", action="store_true")
+    p.add_argument("--force-all", action="store_true")
     p.add_argument("--out", type=Path, default=OUT / "results.json", help="where the results go, next to it the same as .md")
     a = p.parse_args(argv)
     a.steps = [s for s in a.steps.split(",") if s]
@@ -434,6 +556,8 @@ def main(argv):
     a.out.with_suffix(".md").write_text(markdown(results), encoding="utf-8")
     if "report" in a.steps:
         print("\n" + markdown(results))
+    else:
+        print("\n".join(selected(results)))
     if run.wrong:
         print("WRONG RESULTS:\n" + "\n".join(run.wrong), file=sys.stderr)
     return int(bool(run.wrong))

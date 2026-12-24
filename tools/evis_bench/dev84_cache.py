@@ -7,8 +7,10 @@ The cache is in ~/.cache/evis-dev84-cache (EVIS_DEV_CACHE names another place, E
     plain/<split>/<flavour>-<key>/      L2  the program without any plugin: binary, Cargo's target folder, and what it takes to link it again
     arms/<split>/<flavour>-<key>/           the same program with plugins, a plan or more flags
     callgrind/<split>/<sha256>/         L3  what Callgrind counted in the binary with this hash: instructions, functions, results
+    counts/ and times/                      the same, and what the clock said, for one workload with this code (dev84_select.py), whatever else is in the binary
     surveys/<split>/<key>/              L4  contracts of layer 1
     lowered/<split>/<key>/                  what a lowering plugin writes down before there is a plan
+    functions/<split>/<key>/                which functions are in which module, taken from the contracts
     plans/<key>/                        L5  what a planner made of the two: plan.json, plan.proofs.json, and in summary.txt what it said
     locks/                                  one lock per entry
 
@@ -23,6 +25,11 @@ others on the bytes of libpare_contract.so. `plans` depends on what is in the co
 digests of its kernels, on every source file that has a say in planning, on both solvers, and on the variables that steer them. Not on the split, the
 flavour or the names of files: whoever asks the same question gets the same plan. If a planner gave up a whole loop
 for lack of time, the entry says so. If only one question to a solver took too long, nobody says so (see WATCHED).
+
+An arm that only differs from an earlier one in its plan does not start with the plain program but with that arm (`Cache.seed`). For every split and flavour the newest arm
+of the whole program and the newest of a part of it (--only) keep Cargo's target folder for this, and `seed.json` says what they were made from. Everything but the plan has to be the same, to the last bit of the
+plugin: with EVIS_ANTI_SLP=auto a new plugin may change any function. Then only the packages whose part of the plan is another one are compiled.
+`counts` and `times` have the hash of their content in them, and one that does not fit is not used.
 
 How a build is told what to do. As in tools/pare_thinlto/builds.py, everything goes through a wrapper around rustc and nothing through RUSTFLAGS.
 Cargo hashes RUSTFLAGS into the names of symbols. With the wrapper all arms have the same names, and the same seed gives them the same order of
@@ -46,6 +53,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+from evis_bench import dev84_select as ds
 
 ROOT = Path(__file__).resolve().parents[2]
 BENCH = ROOT / "tools/pare_bench"
@@ -332,6 +341,13 @@ def arm_key(split, flavour, arm):
     return digest(SCHEMA, "arm", plain_key(split, flavour), [(stem(p), sha256(p)) for p in arm.plugins], [p and sha256(p) for p in plans], env, arm.flags, sorted(arm.only) if arm.only else None, *ours)
 
 
+def arm_base(split, flavour, arm):
+    """Everything an arm is made from but what its plans say. Two arms with the same base may share compiled packages."""
+    env = [(k, v, sha256(v) if os.path.isfile(v) else None) for k, v in sorted(arm.env)]
+    plugins = [(str(p), sha256(p), beside(p, "extract_key"), beside(p, "lower_key"), arm.plan(i, split, flavour) is not None) for i, p in enumerate(arm.plugins)]
+    return digest(SCHEMA, ds.VERSION, "base", plain_key(split, flavour), plugins, env, arm.flags, sorted(arm.only) if arm.only else None, LIBEVIS, LIBEVIS_PLAN)
+
+
 # Variables about where, how fast and how loudly a planner works. All others that begin with EVIS_ or PARE_ may change what it finds.
 NEUTRAL = re.compile(r"(EVIS|PARE)_(WORKERS|JOBS|BUILD_JOBS|MAX_CPU_SLOTS|SLOT_\w+|TEST_\w+|DEV84_\w+|DEV_CACHE|NO_DEV_CACHE|PROOF_CACHE|CACHE_KEY|CONTRACT_CACHE|CONTRACT_CACHE_KEY|CPP_CACHE|PLUGIN|PYTHON|VERBOSE|KEEP)")
 
@@ -440,17 +456,20 @@ def clean():
     return {k: v for k, v in os.environ.items() if not k.startswith(("PARE_", "EVIS_", "CARGO_PROFILE_", "CARGO_TARGET_")) and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER")}
 
 
-def cargo(cwd, target, tools, base, more=(), only=None, keep=None, workers=1, env=None):
-    """`cargo build --release` for the target. `base` goes to rustc for all of its code, `more` only for the packages `only`. (stderr, seconds)"""
+def cargo(cwd, target, tools, base, more=(), only=None, keep=None, workers=1, env=None, pool=None):
+    """`cargo build --release` for the target. `base` goes to rustc for all of its code, `more` only for the packages `only`. (stderr, seconds)
+    `pool`: the `Tokens` that this Cargo shares with others. Then `workers` does not count."""
     target = Path(target)
     target.mkdir(parents=True, exist_ok=True)
     for name, words in (("base", (*base, f"--remap-path-prefix={target}=/evis-target")), ("more", more)):  # without the remapping the place of a build would be in its panic messages
         (target / f"rustc.{name}").write_text("".join(f"{x}\n" for x in words))
     e = {**clean(), "CARGO_TARGET_DIR": str(target), "CARGO_INCREMENTAL": "0", "CARGO_BUILD_JOBS": str(workers), "CARGO_NET_OFFLINE": "true", "RUSTC_WRAPPER": str(tools / "wrap.sh"),
          f"CARGO_TARGET_{TRIPLE.upper().replace('-', '_')}_LINKER": str(tools / "keep_link.sh"), "EVIS_DEV84_BASE": str(target / "rustc.base"), "EVIS_DEV84_MORE": str(target / "rustc.more"),
-         "EVIS_DEV84_KEEP": str(keep or target / "relink"), "EVIS_DEV84_ONLY": " ".join(sorted(only)) if only else "", **(env or {})}
-    start = time.monotonic()
-    r = subprocess.run(["cargo", "build", "--release", "--locked", "--offline", f"-j{workers}", "--target", TRIPLE], cwd=cwd, env=e, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+         "EVIS_DEV84_KEEP": str(keep or target / "relink"), "EVIS_DEV84_ONLY": " ".join(sorted(only)) if only else "", **(env or {}), **(pool.env if pool else {})}
+    with pool.one() if pool else contextlib.nullcontext():
+        start = time.monotonic()
+        r = subprocess.run(["cargo", "build", "--release", "--locked", "--offline", *([] if pool else [f"-j{workers}"]), "--target", TRIPLE], cwd=cwd, env=e, capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, pass_fds=(pool.read, pool.write) if pool else ())
     if r.returncode:
         raise SystemExit(f"{cwd}: build failed\n{r.stderr[-6000:]}")
     return r.stderr, time.monotonic() - start
@@ -620,7 +639,7 @@ class Cache:
         os.link(target / TRIPLE / "release/workloads", part / "workloads")
         return {"sha256": sha256(part / "workloads"), "cargo_seconds": round(seconds, 1), "compiled": len(re.findall(r"^\s+Compiling ", stderr, re.M)), **more}
 
-    def plain(self, split, flavour, workers=1):
+    def plain(self, split, flavour, workers=1, pool=None):
         """The program without a plugin. Its target folder stays, as a seed for the arms."""
         src, tools = self.sources(split), self.tools()
 
@@ -630,7 +649,7 @@ class Cache:
                 if (o / ".ready").exists():
                     seed_cargo_target(o / "target", target)
                     break
-            return self._finish(part, target, *cargo(src / "bin", target, tools, FLAVOURS[flavour], keep=part / "relink", workers=workers), flavour=flavour, rustc=rustc_version().splitlines()[0])
+            return self._finish(part, target, *cargo(src / "bin", target, tools, FLAVOURS[flavour], keep=part / "relink", workers=workers, pool=pool), flavour=flavour, rustc=rustc_version().splitlines()[0])
         return self.entry(f"plain/{split}/{flavour}-{plain_key(split, flavour)}", make, self._intact)
 
     def keep(self, path):
@@ -644,11 +663,13 @@ class Cache:
         sides = [beside(path, k) for k in ("extract_key", "lower_key")]
         return self.entry(f"plugins/{digest(path.name, sha256(path), sides)[:24]}", make) / path.name
 
-    def arm(self, split, flavour, arm, workers=1):
-        """The program with the plugins, plans and flags of `arm`."""
+    def arm(self, split, flavour, arm, workers=1, pool=None, fresh=False):
+        """The program with the plugins, plans and flags of `arm`. `fresh`: made now and from the plain program, also if it is here already. If the one that is
+        here is another program, the new one `differs`: then something was taken over that should have been compiled."""
         if not arm:
-            return self.plain(split, flavour, workers)
-        plain, src, tools = self.plain(split, flavour, workers), self.sources(split), self.tools()
+            return self.plain(split, flavour, workers, pool)
+        plain, src, tools = self.plain(split, flavour, workers, pool), self.sources(split), self.tools()
+        base, plans = arm_base(split, flavour, arm), self.plan_digests(split, flavour, arm)
 
         def make(part):
             target, env, more = part / "target", dict(arm.env), []
@@ -664,11 +685,119 @@ class Cache:
                     env[names[0]] = str(part / f"plan{i}.json")
                 if names:
                     env[names[1]] = str(part / f"log{i}.jsonl")
-            took = seed_cargo_target(plain / "target", target, arm.only)
-            row = self._finish(part, target, *cargo(src / "bin", target, tools, FLAVOURS[flavour], (*more, *arm.flags), arm.only, part / "relink", workers, env), flavour=flavour, seed_seconds=round(took, 2))
-            shutil.rmtree(target)
-            return row
-        return self.entry(f"arms/{split}/{flavour}-{arm_key(split, flavour, arm)}", make, self._intact)
+            with self.seed(split, flavour, base, plans, arm.only) if not fresh else contextlib.nullcontext((None, None)) as (seed, changed):
+                origin, start = seed or plain, time.monotonic()
+                if seed and not changed:  # another plan that says the same
+                    row = self._copy(seed, part)
+                else:
+                    took = seed_cargo_target(origin / "target", target, changed | {"workloads"} if seed else arm.only)
+                    row = self._finish(part, target, *cargo(src / "bin", target, tools, FLAVOURS[flavour], (*more, *arm.flags), arm.only, part / "relink", workers, env, **({"pool": pool} if pool else {})), flavour=flavour, seed_seconds=round(took, 2))
+                rebuilt = self._after(part, origin, plain, copied=bool(seed) and not changed)
+                name = f"{seed.name}" if seed else "plain"
+            (part / "seed.json").write_text(json.dumps({"base": base, "part": bool(arm.only), "plans": plans, "files": self._compiled(target)}))
+            differs = fresh and here.exists() and json.loads(here.read_text())["sha256"] != row["sha256"]
+            return {**row, "seed": name, "rebuilt": rebuilt, "build_seconds": round(time.monotonic() - start, 2), "differs": differs}
+        name = f"arms/{split}/{flavour}-{arm_key(split, flavour, arm)}"
+        here = self.root / name / ".ready"
+        if fresh and here.exists():
+            # A name of the same length: Valgrind puts the path of the program on its stack, and 25 letters more made memcpy take another way for 246 instructions.
+            name = f"arms/{split}/{flavour}-{digest(name, time.time_ns(), os.getpid())}"
+        return self.entry(name, make, self._intact)
+
+    @staticmethod
+    def _compiled(target):
+        """{file: hash} of all compiled code in a target folder."""
+        return {str(f.relative_to(target)): sha256(f) for f in sorted((target / TRIPLE / "release/build").glob("*/*/out/*")) if f.suffix in (".rlib", ".rmeta")}
+
+    def _copy(self, seed, part):
+        """The arm `seed` once more, as hard links."""
+        seed_cargo_target(seed / "target", part / "target", set())
+        subprocess.run(["cp", "-al", seed / "relink", seed / "workloads", part], check=True)
+        for f in (seed / "orders").glob("[0-9]" * 5):  # the same files in the same orders give the same programs
+            (part / "orders").mkdir(exist_ok=True)
+            os.link(f, part / "orders" / f.name)
+        about = self.about(seed)
+        return {"sha256": about["sha256"], "cargo_seconds": 0.0, "compiled": 0, "flavour": about["flavour"]}
+
+    def _after(self, part, origin, plain, copied):
+        """The packages that were compiled for the arm in `part`. Of all others the plugins say nothing this time, so what they said before is taken over."""
+        packages = ds.packages_of(plain / "target", TRIPLE)
+        old, new = ({ds.plain_name(f.name): f for f in (d / "relink").glob("*.rlib")} for d in (origin, part))
+        kept = {n for n, f in new.items() if n in old and f.samefile(old[n])}
+        rebuilt = set() if copied else {packages.get(n, n) for n in new if n not in kept} | {"workloads"}
+        if origin != plain:
+            silent = {m for m, p in ds.modules_of(part / "relink", packages).items() if p not in rebuilt}
+            for log in origin.glob("log*.jsonl"):
+                rows = [json.loads(x) for x in log.read_text(errors="replace").splitlines() if x.startswith("{")]
+                with open(part / log.name, "a") as f:  # `from_seed`: the ids in it are those of the older plan
+                    f.writelines(json.dumps({**r, "from_seed": True}, sort_keys=True) + "\n" for r in rows if r.get("module") in silent)
+        return sorted(rebuilt)
+
+    # what an arm can be made from
+
+    def functions(self, split, flavour, extractor):
+        """`dev84_select.functions_of` the contracts of a survey, or None if there was no survey with this extractor."""
+        key = extract_key(split, flavour, extractor)
+        contracts = self.root / f"surveys/{split}/{key}"
+        if not (contracts / ".ready").exists():
+            return None
+
+        def make(part):
+            (part / "functions.json").write_text(json.dumps(ds.functions_of(contracts / "out")))
+            return {"sha256": sha256(part / "functions.json")}
+        entry = self.entry(f"functions/{split}/{digest(key, ds.VERSION)}", make, lambda f: sha256(f / "functions.json") == self.about(f)["sha256"])
+        return json.loads((entry / "functions.json").read_text())
+
+    def plan_digests(self, split, flavour, arm):
+        """For every plugin what its plan says about which package, with the ids of the entries and without. None if nobody can tell."""
+        from evis_opt import plan_schema
+        plain, out = self.plain(split, flavour), []
+        for i, p in enumerate(arm.plugins):
+            path = arm.plan(i, split, flavour)
+            if not path:
+                out.append({"plain": {}, "ids": {}})
+                continue
+            out.append(None)
+            if stem(p) == "libevis":
+                with contextlib.suppress(plan_schema.PlanError, ds.Unclear, OSError, KeyError, ValueError):
+                    if (functions := self.functions(split, flavour, p)) is None:
+                        continue
+                    plan, modules = plan_schema.read_plan(path), ds.modules_of(plain / "relink", ds.packages_of(plain / "target", TRIPLE))
+                    out[-1] = {k: ds.plan_packages(plan, functions, modules, ids=k == "ids") for k in ("plain", "ids")}
+        return out
+
+    @contextlib.contextmanager
+    def seed(self, split, flavour, base, plans, only=None):
+        """(an arm that was made from the same but for its plans, the packages to compile again). (None, None) if there is none that is surely right.
+        Nobody deletes it while it is in use here."""
+        from evis_opt import plan_schema
+        best = None
+        if None not in plans:
+            for f in sorted((self.root / f"arms/{split}").glob(f"{flavour}-*/seed.json"), key=lambda f: -f.stat().st_mtime):
+                with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+                    about = json.loads(f.read_text())
+                    if ".part-" in f.parent.name or about["base"] != base or None in about["plans"]:
+                        continue
+                    changed, strictly = (ds.moved([x[k] for x in about["plans"]], [x[k] for x in plans]) for k in ("plain", "ids"))
+                    if changed is not None and (best is None or len(changed) < len(best[2])):
+                        best = f.parent, about, changed, strictly
+        if not best:
+            yield None, None
+            return
+        folder, about, changed, strictly = best
+        with self.lock(str(folder.relative_to(self.root))) as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                good = (folder / ".ready").exists() and self._intact(folder) and about["files"] and self._compiled(folder / "target") == about["files"]
+                if good and strictly != changed:  # only the numbers of some entries are new. Is it still true that nobody sees them?
+                    if any(ds.ids_show(plan_schema.read_plan(p), folder / "workloads") for p in folder.glob("plan*.json")):
+                        changed = strictly
+            except (OSError, ValueError, KeyError):
+                good = False
+            if good and changed is not None:
+                yield folder, frozenset(changed if only is None else changed & only)
+            else:
+                yield None, None
 
     def said_by_plugins(self, entry):
         """{plugin number: {"kind action: why": how often}} from the logs of an arm."""
@@ -695,15 +824,37 @@ class Cache:
 
     # L3
 
-    def counted(self, split, entry, name):
-        """What Callgrind counts in one workload of a `count` build: {ir, result, stdout_sha256, functions, seconds}, and if it was known before."""
+    def codes(self, split, flavour, entry, names):
+        """({workload: digest of all the code it can reach, or None}, {workload: why there is none}) for a build. See dev84_select.py"""
+        plain, needs = self.plain(split, flavour), self.dependencies(split)
+        return ds.code_digests(entry / "relink", names, ds.packages_of(plain / "target", TRIPLE), {n: closure(split, [n], needs) for n in names}, [plain_key(split, flavour)])
+
+    def recall(self, kind, *key):
+        """What `remember` was told, if it is whole and about exactly this."""
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            said = json.loads((self.root / kind / f"{digest(*key)}.json").read_text())
+            if said["key"] == json.loads(json.dumps(key)) and said["sha256"] == digest(said["key"], said["row"]):
+                return said["row"]
+        return None
+
+    def remember(self, kind, row, *key):
+        path = self.root / kind / f"{digest(*key)}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        key, row = json.loads(json.dumps([key, row]))  # as they come back
+        part = path.with_suffix(f".{os.getpid()}.{random.randrange(1 << 32)}")
+        part.write_text(json.dumps({"key": key, "row": row, "sha256": digest(key, row)}))
+        os.replace(part, path)
+
+    def counted(self, split, entry, name, fresh=False):
+        """What Callgrind counts in one workload of a `count` build: {ir, result, stdout_sha256, functions, seconds}, and if it was known before.
+        `fresh`: count, whatever is known."""
         sha, data = self.about(entry)["sha256"], self.sources(split) / "src"
         out, what = self.root / f"callgrind/{split}/{sha}/{name}.json", digest(SCHEMA, valgrind_version(), sources_key(split))
 
         def known():
-            with contextlib.suppress(OSError, ValueError):
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
                 row = json.loads(out.read_text())
-                return row if row["what"] == what else None
+                return row if not fresh and row["what"] == what else None
         if row := known():
             return row, True
         with self.alone(f"callgrind-{sha[:24]}-{name}"):
@@ -782,14 +933,27 @@ class Cache:
 
     # housekeeping
 
-    def prune(self, arms=12, plans=60):
-        """Delete all but the newest `arms` arms per split and flavour and the newest `plans` plans, unless somebody uses them. The names of what went."""
+    def prune(self, arms=12, plans=60, rows=6000):
+        """Delete all but the newest `arms` arms per split and flavour and the newest `plans` plans, unless somebody uses them. The names of what went.
+        Of the arms that stay only two keep Cargo's folder, as a seed: the newest of the whole program, and the newest of a part of it. A quick look at one workload
+        would else take the place of the seed for all. Of `counts` and `times` the newest `rows` stay."""
         gone, groups = [], collections.defaultdict(list)
         for f in (self.root / "arms").glob("*/*/.ready"):
             groups[f.parent.parent.name, f.parent.name.split("-")[0]].append(f)
         groups["plans"] = list((self.root / "plans").glob("*/.ready"))
         for group, files in groups.items():
-            for f in sorted(files, key=lambda f: -f.stat().st_mtime)[plans if group == "plans" else arms:]:
+            files.sort(key=lambda f: -f.stat().st_mtime)
+            kept = set()
+            for f in [] if group == "plans" else [f for f in files if (f.parent / "target").exists()]:
+                with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                    if (part := json.loads((f.parent / "seed.json").read_text())["part"]) not in kept:
+                        kept.add(part)
+                        continue
+                with self.lock(str(f.parent.relative_to(self.root))) as lock, contextlib.suppress(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    (f.parent / "seed.json").unlink(missing_ok=True)
+                    shutil.rmtree(f.parent / "target")
+            for f in files[plans if group == "plans" else arms:]:
                 name = str(f.parent.relative_to(self.root))
                 with self.lock(name) as lock:
                     with contextlib.suppress(BlockingIOError):
@@ -798,4 +962,7 @@ class Cache:
                         os.rename(f.parent, trash)
                         shutil.rmtree(trash)
                         gone.append(name)
+        for kind in ("counts", "times"):
+            for f in sorted((self.root / kind).glob("*.json"), key=lambda f: -f.stat().st_mtime)[rows:]:
+                f.unlink(missing_ok=True)
         return gone

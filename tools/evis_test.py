@@ -4,16 +4,23 @@
     python3 -B tools/evis_test.py --fast                    the inner loop: is what I just edited still right?
     python3 -B tools/evis_test.py --full                    before a merge: everything (this is the default)
     python3 -B tools/evis_test.py --fast --suite NAME ...   only these. A part of a name is enough, if only one suite has it
+    python3 -B tools/evis_test.py --fast --changed          only the suites that can see what is not committed yet. --changed REF: what is different from REF
 
     --fresh        do not use a proof of an earlier run: the proof cache is an empty folder that is thrown away afterwards
     --workers N    processes that all suites together may use (EVIS_WORKERS, else 1)
-    --jobs J       suites side by side, 1 if not given. Each of them gets N / J workers
+    --jobs J       suites side by side, 1 if not given. Each of them gets N / J workers. `auto`: as many as there are workers, but 4 at most
     --timeout S    seconds per suite, then it is stopped and counts as failed. If not given: ten times what the suite took when it last passed (full: three
                    times), and never less than 90 (full: 7200). 720 if nobody knows, or if the suite chooses its own tests
     --by-class     every class of the chosen suites in a process of its own, to see where the time goes
     --list         only say what would run
 
 The fast tier leaves out whole suites whose quickest part takes too long. It names them at the end, and --suite NAME runs them anyway.
+
+The suite that took longest the last time starts first, and before it those that nobody has timed yet. So the long ones do not run alone at the end.
+
+--changed follows from every suite what it imports and which files and folders its text names, and takes those that reach a changed file (`Reach`). That is
+for the inner loop. It cannot see a name that is put together while a suite runs, so before a merge run everything. If it is not sure what a file is good for,
+it runs everything, and it says which suites it left out.
 
 A suite is a file tools/test_evis_*.py or tools/test_pare_*.py and runs in a process of its own. It is told the tier in EVIS_TEST_TIER
 (fast or full), the workers in EVIS_WORKERS (and PARE_WORKERS, PARE_JOBS, CARGO_BUILD_JOBS), and EVIS_PROOF_CACHE is passed on as it is. A
@@ -24,10 +31,13 @@ return code is 0 only if every suite ran to its end and passed. A suite that hit
 """
 import argparse
 import ast
+import collections
 import concurrent.futures
 import contextlib
 import ctypes
 import fcntl
+import fnmatch
+import functools
 import json
 import os
 import re
@@ -48,6 +58,8 @@ FIRST = {"fast": 720, "full": 7200}  # for a suite that has not passed here yet 
 ROOM = {"fast": 10, "full": 3}  # times the last run. That one had its proofs from the cache and the machine for itself, this one may not
 SLOWER, AT_LEAST = 1.5, 2.0  # a suite is called slower if it takes this many times as long, and this many seconds more
 WORKERS = ("EVIS_WORKERS", "PARE_WORKERS", "PARE_JOBS", "CARGO_BUILD_JOBS", "PARE_BUILD_JOBS")
+MOST_JOBS = 4  # what `--jobs auto` starts at once
+CLOSED = re.compile("|".join(("val" + "[3-9]", "seal" + "ed")), re.I)  # files with this in their path are not opened to see what they use
 
 # What the fast tier runs of suites that do not look at EVIS_TEST_TIER: these classes, or nothing if it says None. The full tier always runs everything.
 # A suite that is not in here runs whole.
@@ -185,6 +197,137 @@ def run(name, path, args, note, env, limit, logs):
     return {"suite": name, "seconds": round(time.monotonic() - start, 2), "note": note, "log": str(log), **row}
 
 
+# -- which suites can see a change? -------------------------------------------------------------------------------------------
+
+def changed_files(ref, root):
+    """What is different from `ref` and what Git does not know yet, as paths from `root`. None if a file is gone: nobody can say any more who used it."""
+    def git(*command):
+        r = subprocess.run(["git", "--no-optional-locks", "-C", root, *command], capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit(f"--changed {ref}: {r.stderr.strip()[-400:]}")
+        return [x for x in r.stdout.split("\0") if x]
+    out = sorted({*git("diff", "--name-only", "--no-renames", "-z", ref, "--"), *git("ls-files", "--others", "--exclude-standard", "-z")})
+    return out if all((Path(root) / f).exists() for f in out) else None
+
+
+class Reach:
+    """What a suite can use: the files that it imports, or names in a string, and what these use in turn.
+
+    It rather takes too much than too little. A module may be in any folder below tools/, since many suites put folders on the path. A string counts if there is
+    a file of this checkout in it, a pattern such as `pare_*`, or a program with imports, and if it is the name of a folder. That stands for all that is in it,
+    but `tools` does not: everybody has that on the path. A text (.md) in a folder only counts for who names it or has a pattern for it. What a module says about itself in its first string does not count. A shell script stands for everything
+    in its folder, since it builds that. The files of the blind splits are not opened, so nobody knows what these use."""
+
+    WORDS = re.compile(r"[\w.*?/-]+")
+    IMPORTS = re.compile(r"^\s*(?:from\s+([\w.]+)\s+import\s+(.+)|import\s+([\w., ]+))", re.M)
+
+    def __init__(self, root, files):
+        """`files`: all files of the checkout, as paths from `root`."""
+        self.root, self.files = Path(root), set(files)
+        self.names, self.folders, self.modules = (collections.defaultdict(set) for _ in range(3))
+        for f in self.files:
+            parts = f.split("/")
+            self.names[parts[-1]].add(f)
+            for i in range(1, len(parts)):
+                self.folders["/".join(parts[:i])].add(f)
+            if f.endswith(".py"):
+                path = parts[:-1] if parts[-1] == "__init__.py" else [*parts[:-1], parts[-1][:-3]]
+                for i in range(len(path)):  # `import c` finds a/b/c.py if a/b is on the path
+                    self.modules[".".join(path[i:])].add(f)
+        self.short = collections.defaultdict(set)
+        for d in self.folders:
+            self.short[d.split("/")[-1]].add(d)
+
+    def imported(self, name):
+        """The files that `import a.b.c` runs, wherever they are: also those of the packages a and a.b."""
+        parts = name.split(".")
+        return {f for i in range(1, len(parts) + 1) for f in self.modules.get(".".join(parts[:i]), ())}
+
+    @functools.lru_cache(None)
+    def named(self, text):
+        """The files that a string can mean."""
+        out = set()
+        for package, some, plain in self.IMPORTS.findall(text) if "import" in text else ():
+            for n in [package] * bool(package) + [f"{package}.{x.split()[0]}" for x in some.strip("() ").split(",") if package and x.split()] + [x.split()[0] for x in plain.split(",") if x.split()]:
+                out |= self.imported(n)
+        for word in self.WORDS.findall(text):
+            word = word.strip("./").removeprefix("../") if "*" not in word else word.strip("/")
+            last = word.split("/")[-1]
+            if "*" in word:
+                if len(re.sub(r"[*?./]|\w+$" if "." in last else r"[*?./]", "", word)) >= 3:  # `*.py` alone says nothing. What is in the folder does, and that has a name
+                    out |= {f for f in self.files if fnmatch.fnmatch(f, f"*{word}") or fnmatch.fnmatch(f, f"*{word}/*")}
+            elif "." in last and last in self.names:
+                out |= {f for f in self.names[last] if f"/{f}".endswith(f"/{word}")} or (self.names[last] if "/" not in word else set())
+            elif last in self.short and word != "tools" and (word == text.strip("/") or "/" in word):
+                for d in self.short[last]:
+                    if f"/{d}".endswith(f"/{word}"):
+                        out |= {f for f in self.folders[d] if not f.endswith(".md")}
+            elif "." in word and word in self.modules:  # python -m, or a name for `mock.patch`
+                out |= self.imported(word)
+        return frozenset(out)
+
+    @functools.lru_cache(None)
+    def uses(self, f):
+        """The files that `f` uses directly."""
+        if f.endswith(".sh") and "/" in f:
+            return frozenset(self.folders[f.rsplit("/", 1)[0]] - {f})
+        if not f.endswith(".py") or CLOSED.search(f):
+            return frozenset()
+        out = set()
+        try:
+            nodes = list(ast.walk(ast.parse((self.root / f).read_text(encoding="utf-8"))))
+        except (SyntaxError, ValueError):  # its suite will say so
+            return frozenset()
+        about = {id(n.body[0].value) for n in nodes if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef)) and n.body and isinstance(n.body[0], ast.Expr)}
+        for node in nodes:
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    out |= self.imported(a.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    above = f.split("/")[:-node.level]
+                    base = ".".join([*above, *([node.module] if node.module else [])])
+                else:
+                    base = node.module
+                out |= self.imported(base) if base else set()
+                for a in node.names:
+                    out |= self.modules.get(f"{base}.{a.name}", set())
+            elif isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) in ("import_module", "__import__") and node.args and isinstance(node.args[0], ast.Constant):
+                out |= self.imported(str(node.args[0].value))
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in about:
+                out |= self.named(node.value)
+        return frozenset(out - {f})
+
+    def closure(self, f):
+        todo, seen = [f], set()
+        while todo:
+            if (x := todo.pop()) not in seen:
+                seen.add(x)
+                todo += self.uses(x) - seen
+        return seen
+
+
+def affected(chosen, changed, root, every=None):
+    """{suite: a changed file that it can reach}. All of `chosen`, with the reason, if none of the suites `every` uses a changed file: who knows what it is good for?"""
+    if changed is None:
+        return dict.fromkeys(chosen, "a file is gone")
+    r = subprocess.run(["git", "--no-optional-locks", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], capture_output=True, text=True, check=True)
+    reach, changed = Reach(root, [f for f in r.stdout.split("\0") if f]), set(changed)
+    out, found = {}, set()
+    for suite, path in {**(every or {}), **chosen}.items():
+        mine = str(Path(path).resolve().relative_to(Path(root).resolve()))
+        hits = changed & reach.closure(mine)
+        found |= hits
+        if suite not in chosen:
+            continue
+        if CLOSED.search(mine) and changed:
+            out[suite] = "nobody looks into it"
+        elif hits:
+            out[suite] = min(hits, key=lambda f: (f != mine, f))
+    lost = sorted(f for f in changed - found if not (f.endswith((".md", ".txt", ".png", ".svg", ".html")) or Path(f).name in (".gitignore", "LICENSE") or re.fullmatch(r"tools/test_\w+\.py", f)))
+    return dict.fromkeys(chosen, f"no suite uses {lost[0]}?") if lost else out
+
+
 # -- how long did it take last time? ----------------------------------------------------------------------------------------
 
 def history_file():
@@ -221,6 +364,16 @@ def compare(rows, tier):
     return rows
 
 
+def slowest_first(chosen, before):
+    """The order in which the suites start. Those that nobody has timed come first: they may be the longest."""
+    return sorted(chosen, key=lambda c: -before.get(f"{c[0]} {c[3]}".strip(), float("inf")))
+
+
+def side_by_side(jobs, workers, suites):
+    """How many suites run at once. Together they never get more than `workers`."""
+    return max(1, min(workers, suites, MOST_JOBS)) if jobs == "auto" else jobs
+
+
 def leaderboard(rows, tier, wall):
     lines = [f"{'suite':34}{'seconds':>9}{'share':>7}  {'last time':>10} {'':8} {'tests':>6}  result"]
     total = sum(r["seconds"] for r in rows) or 1
@@ -240,15 +393,24 @@ def main(argv):
     tier.add_argument("--full", action="store_true")
     p.add_argument("--fresh", action="store_true")
     p.add_argument("--workers", type=int, default=int(os.environ.get("EVIS_WORKERS") or 1))
-    p.add_argument("--jobs", type=int, default=1)
+    p.add_argument("--jobs", type=lambda x: x if x == "auto" else int(x), default=1, metavar="J|auto")
     p.add_argument("--suite", nargs="+", action="extend", default=[], metavar="NAME")
+    p.add_argument("--changed", nargs="?", const="HEAD", metavar="REF")
     p.add_argument("--timeout", type=float)
     p.add_argument("--by-class", action="store_true")
     p.add_argument("--list", action="store_true")
     a = p.parse_args(argv)
-    if a.workers < 1 or not 1 <= a.jobs <= a.workers:
+    if a.workers < 1 or a.jobs != "auto" and not 1 <= a.jobs <= a.workers:
         p.error("one worker at least, and not more jobs than workers")
-    tier, chosen = "fast" if a.fast else "full", suites(a.suite)
+    tier, chosen, untouched = "fast" if a.fast else "full", suites(a.suite), []
+    if a.changed:
+        start, changed = time.monotonic(), changed_files(a.changed, ROOT)
+        why = affected(chosen, changed, ROOT, suites())
+        untouched, chosen = [s for s in chosen if s not in why], {s: f for s, f in chosen.items() if s in why}
+        print(f"different from {a.changed}: {'?' if changed is None else len(changed)} files. {len(chosen)} of {len(chosen) + len(untouched)} suites can see that ({time.monotonic() - start:.1f} s to find out)")
+        print("".join(f"  {s:34} {x}\n" for s, x in why.items()), end="", flush=True)
+        if not chosen:
+            return 0
     if a.by_class:
         chosen = [(f"{s}.{c}" if c else s, f, (c,) if c else (), "") for s, f in chosen.items() for c in classes(f) or [None]]
     else:
@@ -260,7 +422,11 @@ def main(argv):
     left_out = [s for s, _, args, _ in chosen if args is None and not a.suite]
     chosen = [(s, f, args or (), note if args is not None else "asked for by name") for s, f, args, note in chosen if s not in left_out]
     if not chosen:
+        if a.changed:
+            print(f"Nothing of them is in this tier: {', '.join(left_out)}")
+            return 0
         raise SystemExit("no suites")
+    a.jobs = side_by_side(a.jobs, a.workers, len(chosen))
     logs = ROOT / "target/evis-test" / tier
     logs.mkdir(parents=True, exist_ok=True)
     with history() as known:
@@ -276,12 +442,14 @@ def main(argv):
             return r
 
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
-            rows = compare(list(pool.map(one, chosen)), tier)
+            rows = compare(list(pool.map(one, slowest_first(chosen, before))), tier)
     wall = time.monotonic() - start
     print("\n" + leaderboard(rows, tier, wall))
     if left_out:
         print(f"Not in the fast tier, so not run: {', '.join(left_out)}")
-    (logs / "results.json").write_text(json.dumps({"tier": tier, "workers": a.workers, "jobs": a.jobs, "fresh": a.fresh, "left_out": left_out, "wall": round(wall, 1), "suites": rows}, indent=1) + "\n")
+    if untouched:
+        print(f"Cannot see the change, so not run: {', '.join(untouched)}")
+    (logs / "results.json").write_text(json.dumps({"tier": tier, "workers": a.workers, "jobs": a.jobs, "fresh": a.fresh, "left_out": left_out, "changed": a.changed, "untouched": untouched, "wall": round(wall, 1), "suites": rows}, indent=1) + "\n")
     for r in rows:
         if r["status"] != "ok":
             tail = Path(r["log"]).read_text(encoding="utf-8", errors="replace").splitlines()[-12:]
