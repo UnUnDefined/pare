@@ -28,7 +28,7 @@
 // WHY IT MAY BE BELIEVED. A plan names the turn by its hash, and the turn is derived again here. tools/pare_opt_x86_ext/dynout_proofs.py proves with two
 // solvers that the turn is what the contract of layer 1 says, that the conditions in front are enough, and what the machine code of each
 // piece does: for a compaction for all 256 masks, together with the bytes of the table. The survey writes these pieces as functions.
-#include "evis_vec.h"
+#include "evis_vec_ir.h"
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -63,11 +63,9 @@ const char *evisVecSourceKey(); // evis_digests.h
 
 namespace evis::vec::detail {
 
-Function *copyKernel(Module &M); // evis_vec_symbolic.cpp: (dst, distance, length), right if the source does not begin inside of dst[1 .. length): distance <= ~length
+using namespace ir;
 
 namespace {
-
-using IR = IRBuilder<>;
 
 constexpr unsigned MostStreams = 3; // areas that are read: a sample has six arguments, and numbers, output and sometimes the values take the others
 constexpr unsigned MostWays = 64;   // ways through a turn
@@ -115,368 +113,8 @@ const char kWideCopy[] = R"pare(
 5:
 )pare";
 
-// -- formulas -------------------------------------------------------------------------------------------------------------
-
-// Bit vectors of at most 64 bits, pointers too. The names are those that tools/pare_opt_x86_ext/turns.py reads. `Carried` never leaves this file.
-enum class Op : uint8_t {
-  Const, Sym, // a number; a value from before the loop, or what a phi of the header has where the new code stands
-  Carried,    // a phi of the header that is not explained
-  Kept,       // how far the cursors have moved
-  Turn,       // the number of the turn, counted from there
-  Sum,        // C[0] + the sum of A[i] * C[i + 1]
-  Mul, And, Or, Xor, Not, Shl, LShr, AShr, ZExt, SExt,
-  Ext,  // W bits of A[0] from bit C[0] on
-  Load, // memory at A[0]
-  Eq, ULt, SLt, Select, UMin, UMax, SMin, SMax
-};
-const char *const OpNames[] = {"const", "sym", "carried", "kept", "turn", "sum", "mul", "and", "or", "xor", "not", "shl", "lshr", "ashr", "zext", "sext",
-                               "ext", "load", "eq", "ult", "slt", "select", "umin", "umax", "smin", "smax"};
-
-struct Node {
-  Op K;
-  unsigned W, Id;
-  SmallVector<const Node *, 3> A;
-  SmallVector<APInt, 2> C;
-  Value *V = nullptr;
-  bool Turns = false, Data = false, Keeps = false; // depends on the turn; on what a turn loads; on how far the cursors are
-  bool Shifts = false;                             // by a number that is not known, which may be too much: then it has no value
-  uint32_t Uses = 0;                               // which phis of the header that are not explained: a bit for each
-  bool isConst() const { return K == Op::Const; }
-  bool isConst(uint64_t X) const { return K == Op::Const && C[0] == X; }
-  bool fixed() const { return !Turns && !Data && !Keeps && !Uses; }
-};
-using N = const Node *;
-
-struct Lin {
-  APInt C;
-  SmallVector<std::pair<N, APInt>, 4> T;
-  explicit Lin(APInt C) : C(std::move(C)) {}
-  void add(N X, const APInt &K) {
-    for (auto &[Y, L] : T)
-      if (Y == X) {
-        L += K;
-        return;
-      }
-    T.push_back({X, K});
-  }
-  void add(const Lin &X, const APInt &K) {
-    C += X.C * K;
-    for (auto &[Y, L] : X.T)
-      add(Y, L * K);
-  }
-};
-
-// Formulas, each of them stored once. The rules only make them smaller: the planner proves the result, not the rules.
-struct Terms {
-  std::map<std::string, std::unique_ptr<Node>> All;
-  bool Numbers = false; // a pointer becomes a number in this loop. q + (p - q) is p as a formula, but memory of q: no address says any more what it is based on
-
-  N make(Op K, unsigned W, ArrayRef<N> A, ArrayRef<APInt> C = {}, Value *V = nullptr) {
-    std::string Key;
-    raw_string_ostream OS(Key);
-    OS << int(K) << ',' << W << ',' << (const void *)V;
-    for (N X : A)
-      OS << ',' << X->Id;
-    for (const APInt &X : C)
-      OS << ';' << toString(X, 16, false);
-    auto &Slot = All[Key];
-    if (!Slot) {
-      Slot = std::make_unique<Node>();
-      Slot->K = K, Slot->W = W, Slot->Id = unsigned(All.size()), Slot->V = V;
-      Slot->A.assign(A.begin(), A.end()), Slot->C.assign(C.begin(), C.end());
-      Slot->Turns = K == Op::Turn, Slot->Data = K == Op::Load, Slot->Keeps = K == Op::Kept;
-      Slot->Shifts = (K == Op::Shl || K == Op::LShr || K == Op::AShr) && !A[1]->isConst();
-      if (K == Op::Carried)
-        Slot->Uses = 1u << C[0].getZExtValue();
-      for (N X : A)
-        Slot->Turns |= X->Turns, Slot->Data |= X->Data, Slot->Keeps |= X->Keeps, Slot->Shifts |= X->Shifts, Slot->Uses |= X->Uses;
-    }
-    return Slot.get();
-  }
-  N num(const APInt &X) { return make(Op::Const, X.getBitWidth(), {}, X); }
-  N num(unsigned W, uint64_t X) { return num(APInt(W, X)); }
-  N bit(bool X) { return num(1, X); }
-  N turn(unsigned W = 64) { return make(Op::Turn, W, {}); }
-
-  Lin lin(N X) {
-    Lin R(APInt(X->W, 0));
-    if (X->isConst())
-      R.C = X->C[0];
-    else if (X->K == Op::Sum) {
-      R.C = X->C[0];
-      for (unsigned I = 0; I < X->A.size(); ++I)
-        R.add(X->A[I], X->C[I + 1]);
-    } else
-      R.add(X, APInt(X->W, 1));
-    return R;
-  }
-  N sum(Lin X) {
-    erase_if(X.T, [](auto &Y) { return Y.second.isZero(); });
-    if (X.T.empty())
-      return num(X.C);
-    llvm::sort(X.T, [](auto &P, auto &Q) { return P.first->Id < Q.first->Id; });
-    if (X.C.isZero() && X.T.size() == 1 && X.T[0].second.isOne())
-      return X.T[0].first;
-    SmallVector<N, 4> A;
-    SmallVector<APInt, 4> C{X.C};
-    for (auto &[Y, K] : X.T)
-      A.push_back(Y), C.push_back(K);
-    return make(Op::Sum, X.C.getBitWidth(), A, C);
-  }
-  N add(N X, N Y) {
-    Lin R = lin(X);
-    R.add(lin(Y), APInt(X->W, 1));
-    return sum(std::move(R));
-  }
-  N sub(N X, N Y) {
-    Lin R = lin(X);
-    R.add(lin(Y), APInt::getAllOnes(X->W));
-    return sum(std::move(R));
-  }
-  N plus(N X, int64_t K) { return add(X, num(APInt(X->W, uint64_t(K), true, true))); }
-  N times(N X, const APInt &K) {
-    Lin R(APInt(X->W, 0));
-    R.add(lin(X), K);
-    return sum(std::move(R));
-  }
-  N mul(N X, N Y) {
-    if (X->isConst())
-      std::swap(X, Y);
-    if (Y->isConst())
-      return times(X, Y->C[0]);
-    if (X->Id > Y->Id)
-      std::swap(X, Y);
-    return make(Op::Mul, X->W, {X, Y});
-  }
-  N notOf(N X) {
-    if (X->isConst())
-      return num(~X->C[0]);
-    return X->K == Op::Not ? X->A[0] : make(Op::Not, X->W, {X});
-  }
-  N both(Op K, N X, N Y) { // and, or, xor
-    if (X->isConst() || (!Y->isConst() && X->Id > Y->Id))
-      std::swap(X, Y);
-    if (X->isConst())
-      return num(K == Op::And ? X->C[0] & Y->C[0] : K == Op::Or ? X->C[0] | Y->C[0] : X->C[0] ^ Y->C[0]);
-    if (X == Y)
-      return K == Op::Xor ? num(X->W, 0) : X;
-    if (Y->isConst()) {
-      if (Y->C[0].isZero())
-        return K == Op::And ? Y : X;
-      if (Y->C[0].isAllOnes())
-        return K == Op::And ? X : K == Op::Or ? Y : notOf(X);
-    }
-    return make(K, X->W, {X, Y});
-  }
-  N shift(Op K, N X, N By) {
-    if (By->isConst()) {
-      const unsigned S = unsigned(By->C[0].getLimitedValue(X->W));
-      if (S >= X->W)
-        return nullptr; // no value
-      if (!S)
-        return X;
-      if (K == Op::Shl)
-        return times(X, APInt::getOneBitSet(X->W, S));
-      if (X->isConst())
-        return num(K == Op::LShr ? X->C[0].lshr(S) : X->C[0].ashr(S));
-    }
-    return make(K, X->W, {X, By});
-  }
-  N zext(N X, unsigned W) {
-    if (X->W == W)
-      return X;
-    if (X->isConst())
-      return num(X->C[0].zext(W));
-    return make(Op::ZExt, W, {X->K == Op::ZExt ? X->A[0] : X});
-  }
-  N sext(N X, unsigned W) {
-    if (X->W == W)
-      return X;
-    if (X->isConst())
-      return num(X->C[0].sext(W));
-    if (X->K == Op::ZExt)
-      return zext(X, W);
-    return make(Op::SExt, W, {X->K == Op::SExt ? X->A[0] : X});
-  }
-  N low(N X, unsigned W) { // the W lowest bits
-    if (W == X->W)
-      return X;
-    switch (X->K) {
-    case Op::Const: return num(X->C[0].trunc(W));
-    case Op::Turn: return turn(W);
-    case Op::ZExt: return W <= X->A[0]->W ? low(X->A[0], W) : zext(X->A[0], W);
-    case Op::SExt: return W <= X->A[0]->W ? low(X->A[0], W) : sext(X->A[0], W);
-    case Op::And:
-    case Op::Or:
-    case Op::Xor: return both(X->K, low(X->A[0], W), low(X->A[1], W));
-    case Op::Not: return notOf(low(X->A[0], W));
-    case Op::Mul: return mul(low(X->A[0], W), low(X->A[1], W));
-    case Op::Select: return select(X->A[0], low(X->A[1], W), low(X->A[2], W));
-    case Op::Sum: {
-      Lin R(X->C[0].trunc(W));
-      for (unsigned I = 0; I < X->A.size(); ++I)
-        R.add(lin(low(X->A[I], W)), X->C[I + 1].trunc(W));
-      return sum(std::move(R));
-    }
-    default: return make(Op::Ext, W, {X}, APInt(32, 0));
-    }
-  }
-  N eq(N X, N Y) {
-    if (X == Y)
-      return bit(true);
-    if (!X->Data && !Y->Data) { // X - Y = 0
-      X = sub(X, Y), Y = num(X->W, 0);
-      if (X->isConst())
-        return bit(X->C[0].isZero());
-    }
-    if (X->isConst() || (!Y->isConst() && X->Id > Y->Id))
-      std::swap(X, Y);
-    if (Y->isConst() && X->W == 1)
-      return Y->isConst(1) ? X : notOf(X);
-    return make(Op::Eq, 1, {X, Y});
-  }
-  N ult(N X, N Y) {
-    if (X == Y || Y->isConst(0))
-      return bit(false);
-    if (X->isConst()) {
-      if (Y->isConst())
-        return bit(X->C[0].ult(Y->C[0]));
-      return X->C[0].isMaxValue() ? bit(false) : notOf(ult(Y, num(X->C[0] + 1)));
-    }
-    return Y->isConst(1) ? eq(X, num(X->W, 0)) : make(Op::ULt, 1, {X, Y});
-  }
-  N slt(N X, N Y) {
-    if (X == Y)
-      return bit(false);
-    if (X->isConst()) {
-      if (Y->isConst())
-        return bit(X->C[0].slt(Y->C[0]));
-      return X->C[0].isMaxSignedValue() ? bit(false) : notOf(slt(Y, num(X->C[0] + 1)));
-    }
-    return make(Op::SLt, 1, {X, Y});
-  }
-  // Truth values stay a choice and do not become `and` and `or`: where one of the two decides, the other one need not have a value.
-  N select(N C, N X, N Y) {
-    if (C->isConst())
-      return C->isConst(1) ? X : Y;
-    if (X == Y)
-      return X;
-    if (C->K == Op::Not)
-      return select(C->A[0], Y, X);
-    if (X->W == 1 && X->isConst() && Y->isConst())
-      return X->isConst(1) ? C : notOf(C);
-    if ((C->K == Op::ULt || C->K == Op::SLt) && ((C->A[0] == X && C->A[1] == Y) || (C->A[0] == Y && C->A[1] == X))) {
-      const bool Least = C->A[0] == X, Signed = C->K == Op::SLt;
-      return order(Signed ? (Least ? Op::SMin : Op::SMax) : (Least ? Op::UMin : Op::UMax), X, Y);
-    }
-    return make(Op::Select, X->W, {C, X, Y});
-  }
-  N land(N X, N Y) { return select(X, Y, bit(false)); }
-  N either(N X, N Y) { return select(X, bit(true), Y); }
-  N order(Op K, N X, N Y) { // the four minima and maxima
-    if (X == Y)
-      return X;
-    if (X->isConst() || (!Y->isConst() && X->Id > Y->Id))
-      std::swap(X, Y);
-    if (X->isConst())
-      return num(K == Op::UMin   ? APIntOps::umin(X->C[0], Y->C[0])
-                 : K == Op::UMax ? APIntOps::umax(X->C[0], Y->C[0])
-                 : K == Op::SMin ? APIntOps::smin(X->C[0], Y->C[0])
-                                 : APIntOps::smax(X->C[0], Y->C[0]));
-    return make(K, X->W, {X, Y});
-  }
-  // The part of X that does not move, and by how much X moves per turn.
-  std::optional<std::pair<N, APInt>> moves(N X) {
-    if (X->Data || X->Uses || X->Keeps)
-      return std::nullopt;
-    Lin All = lin(X), R(All.C);
-    APInt D(X->W, 0);
-    for (auto &[Y, K] : All.T) {
-      if (Y->K == Op::Turn)
-        D = K;
-      else if (Y->Turns)
-        return std::nullopt;
-      else
-        R.add(Y, K);
-    }
-    return std::pair{sum(R), D};
-  }
-  std::optional<int64_t> distance(N X, N Y) { // bytes from X to Y, if that does not depend on anything
-    N D = sub(Y, X);
-    return D->isConst() ? std::optional<int64_t>(D->C[0].getSExtValue()) : std::nullopt;
-  }
-
-  // X with other nodes in place of some. All rules are applied again, so that what gets simpler does.
-  N with(N X, DenseMap<N, N> &To) {
-    if (N Y = To.lookup(X))
-      return Y;
-    if (X->A.empty())
-      return X;
-    SmallVector<N, 4> A;
-    bool Same = true;
-    for (N Y : X->A) {
-      A.push_back(with(Y, To));
-      Same &= A.back() == Y;
-    }
-    N R = Same ? X : again(X, A);
-    To[X] = R;
-    return R;
-  }
-  N clock(N X) { // with turns in place of what was kept: as if every turn kept something
-    DenseMap<N, N> To{{make(Op::Kept, 64, {}), turn()}};
-    return with(X, To);
-  }
-
-private:
-  N again(N X, ArrayRef<N> A) {
-    switch (X->K) {
-    case Op::Sum: {
-      Lin R(X->C[0]);
-      for (unsigned I = 0; I < A.size(); ++I)
-        R.add(lin(A[I]), X->C[I + 1]);
-      return sum(std::move(R));
-    }
-    case Op::Mul: return mul(A[0], A[1]);
-    case Op::And:
-    case Op::Or:
-    case Op::Xor: return both(X->K, A[0], A[1]);
-    case Op::Not: return notOf(A[0]);
-    case Op::Shl:
-    case Op::LShr:
-    case Op::AShr: {
-      N R = shift(X->K, A[0], A[1]);
-      return R ? R : make(X->K, X->W, A); // no value, on a way that is not taken
-    }
-    case Op::ZExt: return zext(A[0], X->W);
-    case Op::SExt: return sext(A[0], X->W);
-    case Op::Ext: return low(A[0], X->W); // `low` makes no others
-    case Op::Load: return make(Op::Load, X->W, A);
-    case Op::Eq: return eq(A[0], A[1]);
-    case Op::ULt: return ult(A[0], A[1]);
-    case Op::SLt: return slt(A[0], A[1]);
-    case Op::Select: return select(A[0], A[1], A[2]);
-    case Op::UMin:
-    case Op::UMax:
-    case Op::SMin:
-    case Op::SMax: return order(X->K, A[0], A[1]);
-    case Op::Const:
-    case Op::Sym:
-    case Op::Carried:
-    case Op::Kept:
-    case Op::Turn: break;
-    }
-    return X;
-  }
-};
-
 // -- one turn, way by way -------------------------------------------------------------------------------------------------
 
-struct Guard {
-  enum KindT { Fact, Unsigned, Signed } Kind; // X is `Is`; or: X, a count of fewer than 64 bits, does not wrap around as such a number
-  N X;
-  bool Is;
-  bool operator==(const Guard &G) const { return Kind == G.Kind && X == G.X && Is == G.Is; }
-};
 struct Store {
   N At, Val;
 };
@@ -502,7 +140,7 @@ struct Walker {
     SmallPtrSet<const BasicBlock *, 16> Been;
     Way Does;
   };
-  Terms &T;
+  LeanTerms &T;
   const LoopSite &S;
   const Loop &L;
   const DataLayout &DL;
@@ -512,7 +150,7 @@ struct Walker {
   std::vector<Fork> Forks;
   MapVector<Value *, N> Outer; // values from outside that the loop uses
 
-  Walker(Terms &T, const LoopSite &S, bool Explained) : T(T), S(S), L(S.L), DL(S.DL), Explained(Explained) {}
+  Walker(LeanTerms &T, const LoopSite &S, bool Explained) : T(T), S(S), L(S.L), DL(S.DL), Explained(Explained) {}
 
   bool no(const Twine &X) {
     if (Why.empty())
@@ -827,7 +465,7 @@ private:
     case Instruction::PtrToInt:
     case Instruction::PtrToAddr: T.Numbers = true; [[fallthrough]];
     case Instruction::BitCast: return A[0]->W == W ? A[0] : fail("a pointer of another size");
-    case Instruction::IntToPtr: return fail("a number that becomes a pointer: inttoptr"); // nobody knows which memory it means
+    case Instruction::IntToPtr: return fail(PointerGuard::refuse(T.D, I));
     default: return fail(Twine("an instruction: ") + I.getOpcodeName());
     }
   }
@@ -969,7 +607,7 @@ struct Element {
 } // namespace
 
 struct PreparedDynOut { // what is known about one loop. Points into the function: only good as long as nobody has changed it
-  Terms T;
+  LeanTerms T{Dialect::DynOut};
   const BasicBlock *Header = nullptr;
   std::string Text, Turn; // the turn as JSON, and its hash
   Mode How = Mode::Compact;
@@ -1010,25 +648,7 @@ private:
 
 namespace {
 
-// The pointer that an address is based on, or null.
-Value *base(const Terms &T, N X) {
-  if (T.Numbers)
-    return nullptr;
-  if (X->K == Op::Sym)
-    return X->V->getType()->isPointerTy() ? X->V : nullptr;
-  if (X->K != Op::Sum)
-    return nullptr;
-  Value *R = nullptr;
-  for (unsigned I = 0; I < X->A.size(); ++I)
-    if (X->A[I]->K == Op::Sym && X->A[I]->V->getType()->isPointerTy()) {
-      if (R || !X->C[I + 1].isOne())
-        return nullptr;
-      R = X->A[I]->V;
-    }
-  return R;
-}
-
-bool countable(Terms &T, const Guard &G) {
+bool countable(LeanTerms &T, const Guard &G) {
   if (G.Kind != Guard::Fact)
     return true;
   N X = G.X;
@@ -1045,7 +665,7 @@ struct Place {
   N Root;
   int64_t Stride, Off;
 };
-std::optional<Place> placed(Terms &T, N X, Op Clock) {
+std::optional<Place> placed(LeanTerms &T, N X, Op Clock) {
   Lin R = T.lin(X);
   Place P{nullptr, 0, R.C.getSExtValue()};
   for (auto &[Y, K] : R.T)
@@ -1078,7 +698,7 @@ bool PreparedDynOut::fits(unsigned W) const {
 
 // LLVM's own analyses say that these two have no byte in common, whatever the loop does.
 bool PreparedDynOut::apart(LoopSite &S, N X) const {
-  Value *A = base(T, Out), *B = base(T, X);
+  Value *A = T.base(Out), *B = T.base(X);
   return S.AA && A && B && S.AA->isNoAlias(MemoryLocation::getBeforeOrAfter(A), MemoryLocation::getBeforeOrAfter(B));
 }
 
@@ -1441,7 +1061,7 @@ json::Object PreparedDynOut::describe(function_ref<json::Value(const Value *)> N
       A.push_back(int64_t(At[Y]));
     for (const APInt &Y : X->C)
       C.push_back(toString(Y, 10, false));
-    json::Object E{{"op", OpNames[int(X->K)]}, {"w", int64_t(X->W)}, {"a", std::move(A)}, {"c", std::move(C)}};
+    json::Object E{{"op", opName(X->K, T.D)}, {"w", int64_t(X->W)}, {"a", std::move(A)}, {"c", std::move(C)}};
     if (X->K == Op::Sym)
       E["of"] = Names ? Names(X->V) : json::Value(int64_t(Syms++));
     Nodes.push_back(std::move(E));
@@ -1455,112 +1075,6 @@ json::Object PreparedDynOut::describe(function_ref<json::Value(const Value *)> N
 namespace {
 
 // -- formulas as code -------------------------------------------------------------------------------------------------------
-
-// The operations that numbers and vectors of numbers share. `Lanes` = 0: plain numbers.
-struct Maker {
-  IR &B;
-  unsigned Lanes;
-  Type *ints(unsigned W) const { return Lanes ? static_cast<Type *>(FixedVectorType::get(B.getIntNTy(W), Lanes)) : B.getIntNTy(W); }
-  Value *constant(const APInt &C) const { return ConstantInt::get(ints(C.getBitWidth()), C); }
-
-  Value *operator()(N X, function_ref<Value *(N)> Get) const {
-    const unsigned W = X->W;
-    auto A = [&](unsigned I) { return Get(X->A[I]); };
-    switch (X->K) {
-    case Op::Const: return constant(X->C[0]);
-    case Op::Sum: {
-      Value *S = nullptr;
-      for (bool Minus : {false, true}) // what is subtracted comes last, so that there is something to subtract it from
-        for (unsigned I = 0; I < X->A.size(); ++I) {
-          APInt K = X->C[I + 1];
-          const bool Down = W > 1 && K.isNegative() && (-K).isPowerOf2();
-          if (Down != Minus)
-            continue;
-          if (Down)
-            K = -K;
-          Value *V = A(I);
-          if (!K.isOne())
-            V = K.isPowerOf2() ? B.CreateShl(V, constant(APInt(W, K.logBase2()))) : B.CreateMul(V, constant(K));
-          S = Down ? (S ? B.CreateSub(S, V) : B.CreateNeg(V)) : (S ? B.CreateAdd(S, V) : V);
-        }
-      return X->C[0].isZero() ? S : B.CreateAdd(S, constant(X->C[0]));
-    }
-    case Op::Mul: return B.CreateMul(A(0), A(1));
-    case Op::And: return B.CreateAnd(A(0), A(1));
-    case Op::Or: return B.CreateOr(A(0), A(1));
-    case Op::Xor: return B.CreateXor(A(0), A(1));
-    case Op::Not: return B.CreateNot(A(0));
-    case Op::Shl: return B.CreateShl(A(0), A(1));
-    case Op::LShr: return B.CreateLShr(A(0), A(1));
-    case Op::AShr: return B.CreateAShr(A(0), A(1));
-    case Op::ZExt: return B.CreateZExt(A(0), ints(W));
-    case Op::SExt: return B.CreateSExt(A(0), ints(W));
-    case Op::Ext: return B.CreateTrunc(A(0), ints(W)); // `low` makes no others
-    case Op::Eq: return B.CreateICmpEQ(A(0), A(1));
-    case Op::ULt: return B.CreateICmpULT(A(0), A(1));
-    case Op::SLt: return B.CreateICmpSLT(A(0), A(1));
-    case Op::Select: return B.CreateSelect(A(0), A(1), A(2));
-    case Op::UMin: return B.CreateBinaryIntrinsic(Intrinsic::umin, A(0), A(1));
-    case Op::UMax: return B.CreateBinaryIntrinsic(Intrinsic::umax, A(0), A(1));
-    case Op::SMin: return B.CreateBinaryIntrinsic(Intrinsic::smin, A(0), A(1));
-    case Op::SMax: return B.CreateBinaryIntrinsic(Intrinsic::smax, A(0), A(1));
-    case Op::Sym:
-    case Op::Carried:
-    case Op::Kept:
-    case Op::Turn:
-    case Op::Load: break;
-    }
-    report_fatal_error("evis vec: a formula that is no operation");
-  }
-};
-
-// Values from outside, frozen: the new code looks at some that the loop might have left alone, and a branch on poison is undefined. The name of a phi of the
-// header stands for what that phi is where the new code stands.
-struct Outside {
-  IR Front, Here; // where values from before the loop are frozen, and phis
-  const Now *At;
-  DenseMap<Value *, Value *> Frozen;
-  Outside(Instruction *Front, Instruction *Here, const Now *At) : Front(Front), Here(Here), At(At) {}
-  Value *get(Value *V) {
-    IR *B = &Front;
-    if (Value *Is = At ? At->lookup(V) : nullptr)
-      V = Is, B = &Here;
-    if (isGuaranteedNotToBeUndefOrPoison(V))
-      return V;
-    Value *&F = Frozen[V];
-    return F ? F : F = B->CreateFreeze(V);
-  }
-};
-
-// Formulas that do not depend on the turn, as plain numbers.
-struct Scalars {
-  IR &B;
-  Terms &T;
-  Outside &Out;
-  DenseMap<N, Value *> Memo = DenseMap<N, Value *>();
-
-  Value *ptr(N X) {
-    Value *V = base(T, X);
-    if (!V)
-      return B.CreateIntToPtr((*this)(X), B.getPtrTy());
-    Lin Rest = T.lin(X);
-    erase_if(Rest.T, [&](auto &Y) { return Y.first->K == Op::Sym && Y.first->V == V; });
-    N By = T.sum(Rest);
-    return By->isConst(0) ? Out.get(V) : B.CreateGEP(B.getInt8Ty(), Out.get(V), (*this)(By));
-  }
-  Value *operator()(N X) {
-    if (Value *V = Memo.lookup(X))
-      return V;
-    Value *V;
-    if (X->K == Op::Sym) {
-      V = Out.get(X->V);
-      if (V->getType()->isPointerTy())
-        V = B.CreatePtrToInt(V, B.getInt64Ty());
-    } else
-      V = Maker{B, 0}(X, [&](N Y) { return (*this)(Y); });
-    return Memo[X] = V;
-  }
-};
 
 Value *bytesAt(IR &B, Value *P, Value *Off) { return B.CreateGEP(B.getInt8Ty(), P, Off); }
 Value *field(IR &B, Value *P, uint64_t Off) { return Off ? bytesAt(B, P, B.getInt64(Off)) : P; }
@@ -1598,7 +1112,7 @@ struct Lanes {
       return V;
     Value *V;
     if (X->isConst())
-      V = Maker{B, W}(X, nullptr);
+      V = Maker{B, W, Dialect::DynOut}(X, nullptr);
     else if (X->fixed())
       V = B.CreateVectorSplat(W, Fixed(X));
     else if (auto M = S.T.moves(X)) { // base + D * turn
@@ -1612,7 +1126,7 @@ struct Lanes {
     } else if (X->K == Op::Load)
       V = load(X);
     else
-      V = Maker{B, W}(X, [&](N Y) { return (*this)(Y); });
+      V = Maker{B, W, Dialect::DynOut}(X, [&](N Y) { return (*this)(Y); });
     return Memo[X] = V;
   }
 
@@ -1859,55 +1373,11 @@ void callOverlappingCopy(IR &B, Value *To, Value *Distance, Value *Len) {
 
 // -- conditions -----------------------------------------------------------------------------------------------------------------------
 
-// How many turns pass before a guard fails, at least. Exact as long as nothing wraps around, and never too many. The same as in
-// evis_vec_symbolic.cpp, instruction by instruction: proofs.py proves both of them from their IR.
-Value *turnsUntil(IR &B, Scalars &At, const Guard &G) {
-  Terms &T = At.T;
-  Type *I64 = B.getInt64Ty();
-  auto Num = [&](const APInt &X) { return ConstantInt::get(B.getContext(), X); };
-  auto Wide = [&](Value *V) { return B.CreateZExt(V, I64); };
-  auto Over = [&](Value *V, const APInt &D) { return D.isOne() ? V : B.CreateUDiv(V, Num(D)); };
-  // Turns t = 0, 1, .. with D * t <= Room, if `Has`. The last + 1 can only wrap to 0, which is safe.
-  auto Upto = [&](Value *Has, Value *Room, const APInt &D) {
-    Value *R = B.CreateAdd(Wide(Over(Room, D)), B.getInt64(1));
-    return Has ? B.CreateSelect(Has, R, B.getInt64(0)) : R;
-  };
-  if (G.Kind != Guard::Fact) { // Base + D * t stays inside of the numbers of this width
-    auto [Base, D] = *T.moves(G.X);
-    if (G.Kind == Guard::Signed)
-      Base = T.add(Base, T.num(APInt::getSignMask(Base->W)));
-    Value *X = At(Base);
-    return D.isNegative() ? Upto(nullptr, X, -D) : Upto(nullptr, B.CreateNot(X), D);
-  }
-  if (G.X->K == Op::Eq) { // Base + D * t is not 0
-    auto [Base, D] = *T.moves(G.X->A[0]);
-    return D.isNegative() ? Wide(Over(At(Base), -D)) : Wide(Over(At(T.sub(T.num(Base->W, 0), Base)), D));
-  }
-  N X = G.X->A[0], Y = G.X->A[1];
-  if (G.X->K == Op::SLt) { // as unsigned numbers with another zero
-    N Zero = T.num(APInt::getSignMask(X->W));
-    X = T.add(X, Zero), Y = T.add(Y, Zero);
-  }
-  auto [A, DA] = *T.moves(X);
-  auto [C, DC] = *T.moves(Y);
-  Value *VA = At(A), *VC = At(C), *One = Num(APInt(A->W, 1));
-  if (G.Is) { // A < C
-    Value *Has = B.CreateICmpULT(VA, VC);
-    if (!DA.isZero())
-      return DA.isNegative() ? Upto(Has, VA, -DA) : Upto(Has, B.CreateSub(B.CreateSub(VC, VA), One), DA);
-    return DC.isNegative() ? Upto(Has, B.CreateSub(B.CreateSub(VC, VA), One), -DC) : Upto(Has, B.CreateNot(VC), DC);
-  }
-  Value *Has = B.CreateICmpUGE(VA, VC); // A >= C
-  if (!DA.isZero())
-    return DA.isNegative() ? Upto(Has, B.CreateSub(VA, VC), -DA) : Upto(Has, B.CreateNot(VA), DA);
-  return DC.isNegative() ? Upto(Has, VC, -DC) : Upto(Has, B.CreateSub(VA, VC), DC);
-}
-
 // The turns that a condition about cursors leaves. U is for how many units it holds, counted from where the cursors are. After t turns of the fast loop they
 // have moved by Step * t. A block that begins there reads what its last turn reads, so that one has to come, however far the W - 1 turns before it move
 // the cursors: Step * t + Most * (W - 1) < U. The result is the largest number of turns whose last block may still begin.
-Value *turnsWithin(IR &B, Scalars &At, const Room &R, unsigned W) {
-  Value *U = turnsUntil(B, At, {R.G.Kind, At.T.clock(R.G.X), R.G.Is});
+Value *turnsWithin(IR &B, LeanTerms &T, Scalars &At, const Room &R, unsigned W) {
+  Value *U = turnsUntil(B, At, {R.G.Kind, T.clock(R.G.X), R.G.Is});
   if (R.Step == 1 && R.Most == 1)
     return U;
   Value *Need = B.getInt64(R.Most * (W - 1) + 1), *Left = B.CreateSub(U, Need), *Turns = B.getInt64(uint64_t(1) << 56);
@@ -1918,12 +1388,12 @@ Value *turnsWithin(IR &B, Scalars &At, const Room &R, unsigned W) {
 
 // The turns that all counting conditions allow. The clamp keeps sizes from wrapping. If turns write what only the next one makes good, that one has to be a
 // whole turn, which writes: one less.
-Value *turnsOf(IR &B, const PreparedDynOut &S, Scalars &At, unsigned W) {
+Value *turnsOf(IR &B, PreparedDynOut &S, Scalars &At, unsigned W) {
   Value *Turns = B.getInt64(uint64_t(1) << 56);
   for (const Guard &G : S.Count)
     Turns = B.CreateBinaryIntrinsic(Intrinsic::umin, Turns, turnsUntil(B, At, G));
   for (const Room &R : S.Rooms)
-    Turns = B.CreateBinaryIntrinsic(Intrinsic::umin, Turns, turnsWithin(B, At, R, W));
+    Turns = B.CreateBinaryIntrinsic(Intrinsic::umin, Turns, turnsWithin(B, S.T, At, R, W));
   return S.Scribbles ? B.CreateSub(B.CreateBinaryIntrinsic(Intrinsic::umax, Turns, B.getInt64(1)), B.getInt64(1)) : Turns;
 }
 
@@ -1981,7 +1451,7 @@ Value *conditions(IR &B, PreparedDynOut &S, Scalars &At, Value *Turns, const Fre
 // the loop from which the loop can be reached again. The loop itself is such a use: it must not be reached a second time, because it would find what it has written.
 std::optional<Fresh> freshRoom(const PreparedDynOut &S, LoopSite &Site) {
   const BasicBlock *H = Site.L.getHeader();
-  Value *P = base(S.T, S.Out);
+  Value *P = S.T.base(S.Out);
   if (auto *X = dyn_cast_or_null<PHINode>(P); X && X->getParent() == H)
     P = X->getIncomingValueForBlock(Site.L.getLoopPredecessor());
   Value *O = P ? getUnderlyingObject(P, 0) : nullptr;
@@ -2106,7 +1576,7 @@ void lower(PreparedDynOut &S, LoopSite &Site, unsigned W, int64_t Least, const F
   Loop &L = Site.L;
   Function &F = Site.F;
   LLVMContext &C = F.getContext();
-  Terms &T = S.T;
+  LeanTerms &T = S.T;
   BasicBlock *Pre = L.getLoopPredecessor();
   const DebugLoc Loc = Pre->getTerminator()->getDebugLoc();
 
@@ -2144,7 +1614,7 @@ void lower(PreparedDynOut &S, LoopSite &Site, unsigned W, int64_t Least, const F
   Instruction *Old = P.Test->getTerminator();
   Outside Out(Asks && isa<UncondBrInst, CondBrInst, SwitchInst>(Pre->getTerminator()) ? Pre->getTerminator() : Old, Old, &P.At);
   IR B(Old);
-  Out.Front.SetCurrentDebugLocation(Loc), Out.Here.SetCurrentDebugLocation(Loc), B.SetCurrentDebugLocation(Loc);
+  Out.B.SetCurrentDebugLocation(Loc), Out.Here->SetCurrentDebugLocation(Loc), B.SetCurrentDebugLocation(Loc);
   const uint64_t Fewest = uint64_t(std::max<int64_t>(Least, W));
 
   Scalars At{B, T, Out};
@@ -2244,7 +1714,7 @@ void lowerCopy(PreparedDynOut &S, LoopSite &Site) {
   Instruction *Old = P.Test->getTerminator();
   Outside Out(Old, Old, &P.At);
   IR B(Old);
-  Out.Front.SetCurrentDebugLocation(Loc), Out.Here.SetCurrentDebugLocation(Loc), B.SetCurrentDebugLocation(Loc);
+  Out.B.SetCurrentDebugLocation(Loc), Out.Here->SetCurrentDebugLocation(Loc), B.SetCurrentDebugLocation(Loc);
   Scalars At{B, S.T, Out};
   B.SetInsertPoint(Ask);
   Value *Turns = turnsOf(B, S, At, 1), *Ok = B.CreateAnd(B.CreateICmpUGE(Turns, B.getInt64(16)), conditions(B, S, At, Turns, nullptr));
@@ -2329,7 +1799,7 @@ json::Value entrance(Module &K, PreparedDynOut &S, unsigned W, const std::string
   Function *F = sample(K, nullptr, Type::getInt64Ty(K.getContext()), {PointerType::get(K.getContext(), 0)}, Name);
   IR B(&F->getEntryBlock());
   Instruction *End = B.CreateRet(B.getInt64(0));
-  Outside None(End, End, nullptr);
+  Outside None(End);
   B.SetInsertPoint(End);
   Scalars At{B, S.T, None};
   SmallVector<std::pair<unsigned, N>, 16> Symbols;
@@ -2418,7 +1888,7 @@ json::Value emitDynOutSample(Module &K, const Function &Like, PreparedDynOut &S,
     if (Value *V = Got.lookup(X))
       return V;
     auto It = S.Listed.find(X); // a part of a formula need not have a number of its own
-    Value *V = It != S.Listed.end() && !X->isConst() ? Read(X->W, It->second) : Maker{Front, 0}(X, Number);
+    Value *V = It != S.Listed.end() && !X->isConst() ? Read(X->W, It->second) : Maker{Front, 0, Dialect::DynOut}(X, Number);
     return Got[X] = V;
   };
   Value *First = nullptr;

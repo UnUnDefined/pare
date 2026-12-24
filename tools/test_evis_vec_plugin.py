@@ -226,7 +226,7 @@ class Sources(unittest.TestCase):
             source = (PLUGIN / f).read_text()
             mine = {x for x in re.findall(r'^\s*#include\s+"([^"]+)"', source, re.M) if not x.startswith("llvm/")}
             with self.subTest(f):
-                self.assertLessEqual(mine, {"evis_vec.h", "evis_common.h", "evis_digests.h"})
+                self.assertLessEqual(mine, {"evis_vec.h", "evis_vec_ir.h", "evis_common.h", "evis_digests.h"})
                 self.assertNotRegex(source, r"\bgetenv\b|cl::opt|CommandLine\.h")
 
     def test_3_the_copy_kernel_is_the_proved_one(self):

@@ -7,7 +7,7 @@
 //
 // "vec_lanes" with "reductions" among its parameters belongs to evis_vec_reduce.cpp, with "cold" to evis_vec_coldexit.cpp, with "dynout" to evis_vec_dynout.cpp.
 // Any other "vec_lanes" and "vec_copy" is for evis_vec_symbolic.cpp.
-#include "evis_vec.h"
+#include "evis_vec_ir.h"
 
 #include "llvm/IR/Module.h"
 
@@ -16,8 +16,7 @@ using namespace llvm;
 namespace evis::vec {
 
 namespace detail {
-Function *copyKernel(Module &M); // evis_vec_symbolic.cpp
-struct PreparedLanes;
+struct PreparedLanes; // evis_vec_symbolic.cpp
 std::shared_ptr<PreparedLanes> prepareLanes(LoopSite &S, const LoweringEntry &E);
 bool lowerLanes(LoopSite &S, const LoweringEntry &E, PreparedLanes *Known);
 void surveyLanes(Module &M, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir);

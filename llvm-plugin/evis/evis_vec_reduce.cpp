@@ -15,7 +15,7 @@
 // WHY IT MAY BE BELIEVED. A plan names the turn by its hash, and the turn is derived again here. tools/pare_opt_x86_ext/reduce_proofs.py proves with
 // two solvers that it is what the contract of layer 1 says about the loop (R0), that the operation may be regrouped (R1), and what the machine
 // code of a block (R2) and of the end (R3) does. The survey writes both of these as functions of their own: `emitReduceSample`.
-#include "evis_vec.h"
+#include "evis_vec_ir.h"
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -45,9 +45,9 @@ const char *evisVecSourceKey(); // evis_digests.h
 
 namespace evis::vec::detail {
 
-namespace {
+using namespace ir;
 
-using IR = IRBuilder<>;
+namespace {
 
 constexpr unsigned MostSlots = 4;   // reductions in one loop, each needs a register of its own
 constexpr unsigned MostStreams = 3; // areas of memory that move: a sample has six arguments, and three are taken
@@ -55,447 +55,16 @@ constexpr unsigned SlotBytes = 32;  // between two vectors in `acc_in` and `acc_
 
 // -- the operations -------------------------------------------------------------------------------------------------------
 
-const char *name(ReduceOp Op) {
-  switch (Op) {
-  case ReduceOp::None: return "none";
-  case ReduceOp::Add: return "add";
-  case ReduceOp::Xor: return "xor";
-  case ReduceOp::Or: return "or";
-  case ReduceOp::And: return "and";
-  case ReduceOp::UMin: return "umin";
-  case ReduceOp::UMax: return "umax";
-  case ReduceOp::SMin: return "smin";
-  case ReduceOp::SMax: return "smax";
-  case ReduceOp::FAddReassoc: return "fadd_reassoc";
-  }
-  return "none";
-}
-
 // Every operation that is lowered. FAddReassoc is not among them, whatever flags an instruction has.
 constexpr ReduceOp Known[] = {ReduceOp::Add, ReduceOp::Xor, ReduceOp::Or, ReduceOp::And, ReduceOp::UMin, ReduceOp::UMax, ReduceOp::SMin, ReduceOp::SMax};
 
-APInt identity(ReduceOp Op, unsigned W) {
-  switch (Op) {
-  case ReduceOp::And:
-  case ReduceOp::UMin: return APInt::getAllOnes(W);
-  case ReduceOp::SMin: return APInt::getSignedMaxValue(W);
-  case ReduceOp::SMax: return APInt::getSignedMinValue(W);
-  default: return APInt(W, 0);
-  }
-}
-
-Intrinsic::ID foldOf(ReduceOp Op) {
-  switch (Op) {
-  case ReduceOp::Add: return Intrinsic::vector_reduce_add;
-  case ReduceOp::Xor: return Intrinsic::vector_reduce_xor;
-  case ReduceOp::Or: return Intrinsic::vector_reduce_or;
-  case ReduceOp::And: return Intrinsic::vector_reduce_and;
-  case ReduceOp::UMin: return Intrinsic::vector_reduce_umin;
-  case ReduceOp::UMax: return Intrinsic::vector_reduce_umax;
-  case ReduceOp::SMin: return Intrinsic::vector_reduce_smin;
-  case ReduceOp::SMax: return Intrinsic::vector_reduce_smax;
-  case ReduceOp::None:
-  case ReduceOp::FAddReassoc: break;
-  }
-  report_fatal_error("evis vec: no such reduction");
-}
-
-// Op of two numbers or of two vectors. A sum gets no flags: what did not wrap in the order of the loop may do so in another one.
-Value *emitScalarOp(IR &B, ReduceOp Op, Value *X, Value *Y) {
-  switch (Op) {
-  case ReduceOp::Add: return B.CreateAdd(X, Y);
-  case ReduceOp::Xor: return B.CreateXor(X, Y);
-  case ReduceOp::Or: return B.CreateOr(X, Y);
-  case ReduceOp::And: return B.CreateAnd(X, Y);
-  case ReduceOp::UMin: return B.CreateBinaryIntrinsic(Intrinsic::umin, X, Y);
-  case ReduceOp::UMax: return B.CreateBinaryIntrinsic(Intrinsic::umax, X, Y);
-  case ReduceOp::SMin: return B.CreateBinaryIntrinsic(Intrinsic::smin, X, Y);
-  case ReduceOp::SMax: return B.CreateBinaryIntrinsic(Intrinsic::smax, X, Y);
-  case ReduceOp::None:
-  case ReduceOp::FAddReassoc: break;
-  }
-  report_fatal_error("evis vec: no such reduction");
-}
-
-// All lanes, and what the loop begins with.
-Value *emitFold(IR &B, ReduceOp Op, Value *Lanes, Value *Init) { return emitScalarOp(B, Op, Init, B.CreateUnaryIntrinsic(foldOf(Op), Lanes)); }
-
-// -- formulas -------------------------------------------------------------------------------------------------------------
-
-// Bit vectors of at most 64 bits, pointers too. The names are those that tools/pare_opt_x86_ext/turns.py reads.
-enum class Op : uint8_t {
-  Const, Sym, Carried, Turn, // a number; a value from before the loop; a phi of the header that is not explained; the number of the turn
-  Sum,                       // C[0] + the sum of A[i] * C[i + 1]
-  Mul, And, Or, Xor, Not, Shl, LShr, AShr, ZExt, SExt,
-  Ext,  // W bits of A[0] from bit C[0] on
-  Load, // memory at A[0]
-  Eq, ULt, SLt, Select, UMin, UMax, SMin, SMax
-};
-const char *const OpNames[] = {"const", "sym", "sym", "turn", "sum", "mul", "and", "or", "xor", "not", "shl", "lshr", "ashr", "zext", "sext",
-                               "ext", "load", "eq", "ult", "slt", "select", "umin", "umax", "smin", "smax"};
-
-struct Node {
-  Op K;
-  unsigned W, Id;
-  SmallVector<const Node *, 3> A;
-  SmallVector<APInt, 2> C;
-  Value *V = nullptr;
-  bool Turns = false, Data = false; // depends on the turn; on what a turn loads
-  uint32_t Uses = 0;                // which phis of the header that are not explained: a bit for each
-  bool isConst() const { return K == Op::Const; }
-  bool isConst(uint64_t X) const { return K == Op::Const && C[0] == X; }
-  bool fixed() const { return !Turns && !Data && !Uses; }
-};
-using N = const Node *;
-
-struct Lin {
-  APInt C;
-  SmallVector<std::pair<N, APInt>, 4> T;
-  explicit Lin(APInt C) : C(std::move(C)) {}
-  void add(N X, const APInt &K) {
-    for (auto &[Y, L] : T)
-      if (Y == X) {
-        L += K;
-        return;
-      }
-    T.push_back({X, K});
-  }
-  void add(const Lin &X, const APInt &K) {
-    C += X.C * K;
-    for (auto &[Y, L] : X.T)
-      add(Y, L * K);
-  }
-};
-
-// Formulas, each of them stored once. The rules only make them smaller: the planner proves the result, not the rules.
-struct Terms {
-  std::map<std::string, std::unique_ptr<Node>> All;
-
-  N make(Op K, unsigned W, ArrayRef<N> A, ArrayRef<APInt> C = {}, Value *V = nullptr) {
-    std::string Key;
-    raw_string_ostream OS(Key);
-    OS << int(K) << ',' << W << ',' << (const void *)V;
-    for (N X : A)
-      OS << ',' << X->Id;
-    for (const APInt &X : C)
-      OS << ';' << toString(X, 16, false);
-    auto &Slot = All[Key];
-    if (!Slot) {
-      Slot = std::make_unique<Node>();
-      Slot->K = K, Slot->W = W, Slot->Id = unsigned(All.size()), Slot->V = V;
-      Slot->A.assign(A.begin(), A.end()), Slot->C.assign(C.begin(), C.end());
-      Slot->Turns = K == Op::Turn, Slot->Data = K == Op::Load;
-      if (K == Op::Carried)
-        Slot->Uses = 1u << C[0].getZExtValue();
-      for (N X : A)
-        Slot->Turns |= X->Turns, Slot->Data |= X->Data, Slot->Uses |= X->Uses;
-    }
-    return Slot.get();
-  }
-  N num(const APInt &X) { return make(Op::Const, X.getBitWidth(), {}, X); }
-  N num(unsigned W, uint64_t X) { return num(APInt(W, X)); }
-  N bit(bool X) { return num(1, X); }
-  N turn(unsigned W = 64) { return make(Op::Turn, W, {}); }
-
-  Lin lin(N X) {
-    Lin R(APInt(X->W, 0));
-    if (X->isConst())
-      R.C = X->C[0];
-    else if (X->K == Op::Sum) {
-      R.C = X->C[0];
-      for (unsigned I = 0; I < X->A.size(); ++I)
-        R.add(X->A[I], X->C[I + 1]);
-    } else
-      R.add(X, APInt(X->W, 1));
-    return R;
-  }
-  N sum(Lin X) {
-    erase_if(X.T, [](auto &Y) { return Y.second.isZero(); });
-    if (X.T.empty())
-      return num(X.C);
-    llvm::sort(X.T, [](auto &P, auto &Q) { return P.first->Id < Q.first->Id; });
-    if (X.C.isZero() && X.T.size() == 1 && X.T[0].second.isOne())
-      return X.T[0].first;
-    SmallVector<N, 4> A;
-    SmallVector<APInt, 4> C{X.C};
-    for (auto &[Y, K] : X.T)
-      A.push_back(Y), C.push_back(K);
-    return make(Op::Sum, X.C.getBitWidth(), A, C);
-  }
-  N add(N X, N Y) {
-    Lin R = lin(X);
-    R.add(lin(Y), APInt(X->W, 1));
-    return sum(std::move(R));
-  }
-  N sub(N X, N Y) {
-    Lin R = lin(X);
-    R.add(lin(Y), APInt::getAllOnes(X->W));
-    return sum(std::move(R));
-  }
-  N plus(N X, int64_t K) { return add(X, num(APInt(X->W, uint64_t(K), true, true))); }
-  N times(N X, const APInt &K) {
-    Lin R(APInt(X->W, 0));
-    R.add(lin(X), K);
-    return sum(std::move(R));
-  }
-  N mul(N X, N Y) {
-    if (X->isConst())
-      std::swap(X, Y);
-    if (Y->isConst())
-      return times(X, Y->C[0]);
-    if (X->Id > Y->Id)
-      std::swap(X, Y);
-    return make(Op::Mul, X->W, {X, Y});
-  }
-  N notOf(N X) {
-    if (X->isConst())
-      return num(~X->C[0]);
-    return X->K == Op::Not ? X->A[0] : make(Op::Not, X->W, {X});
-  }
-  N both(Op K, N X, N Y) { // and, or, xor
-    if (X->isConst() || (!Y->isConst() && X->Id > Y->Id))
-      std::swap(X, Y);
-    if (X->isConst())
-      return num(K == Op::And ? X->C[0] & Y->C[0] : K == Op::Or ? X->C[0] | Y->C[0] : X->C[0] ^ Y->C[0]);
-    if (X == Y)
-      return K == Op::Xor ? num(X->W, 0) : X;
-    if (Y->isConst()) {
-      if (Y->C[0].isZero())
-        return K == Op::And ? Y : X;
-      if (Y->C[0].isAllOnes())
-        return K == Op::And ? X : K == Op::Or ? Y : notOf(X);
-    }
-    return make(K, X->W, {X, Y});
-  }
-  N shift(Op K, N X, N By) {
-    if (By->isConst()) {
-      const unsigned S = unsigned(By->C[0].getLimitedValue(X->W));
-      if (S >= X->W)
-        return nullptr; // no value
-      if (!S)
-        return X;
-      if (K == Op::Shl)
-        return times(X, APInt::getOneBitSet(X->W, S));
-      if (X->isConst())
-        return num(K == Op::LShr ? X->C[0].lshr(S) : X->C[0].ashr(S));
-    }
-    return make(K, X->W, {X, By});
-  }
-  N zext(N X, unsigned W) {
-    if (X->W == W)
-      return X;
-    if (X->isConst())
-      return num(X->C[0].zext(W));
-    return make(Op::ZExt, W, {X->K == Op::ZExt ? X->A[0] : X});
-  }
-  N sext(N X, unsigned W) {
-    if (X->W == W)
-      return X;
-    if (X->isConst())
-      return num(X->C[0].sext(W));
-    if (X->K == Op::ZExt)
-      return zext(X, W);
-    return make(Op::SExt, W, {X->K == Op::SExt ? X->A[0] : X});
-  }
-  N low(N X, unsigned W) { // the W lowest bits
-    if (W == X->W)
-      return X;
-    switch (X->K) {
-    case Op::Const: return num(X->C[0].trunc(W));
-    case Op::Turn: return turn(W);
-    case Op::ZExt: return W <= X->A[0]->W ? low(X->A[0], W) : zext(X->A[0], W);
-    case Op::SExt: return W <= X->A[0]->W ? low(X->A[0], W) : sext(X->A[0], W);
-    case Op::And:
-    case Op::Or:
-    case Op::Xor: return both(X->K, low(X->A[0], W), low(X->A[1], W));
-    case Op::Not: return notOf(low(X->A[0], W));
-    case Op::Mul: return mul(low(X->A[0], W), low(X->A[1], W));
-    case Op::Select: return select(X->A[0], low(X->A[1], W), low(X->A[2], W));
-    case Op::Sum: {
-      Lin R(X->C[0].trunc(W));
-      for (unsigned I = 0; I < X->A.size(); ++I)
-        R.add(lin(low(X->A[I], W)), X->C[I + 1].trunc(W));
-      return sum(std::move(R));
-    }
-    default: return make(Op::Ext, W, {X}, APInt(32, 0));
-    }
-  }
-  N eq(N X, N Y) {
-    if (X == Y)
-      return bit(true);
-    if (!X->Data && !Y->Data) { // X - Y = 0
-      X = sub(X, Y), Y = num(X->W, 0);
-      if (X->isConst())
-        return bit(X->C[0].isZero());
-    }
-    if (X->isConst() || (!Y->isConst() && X->Id > Y->Id))
-      std::swap(X, Y);
-    if (Y->isConst() && X->W == 1)
-      return Y->isConst(1) ? X : notOf(X);
-    return make(Op::Eq, 1, {X, Y});
-  }
-  N ult(N X, N Y) {
-    if (X == Y || Y->isConst(0))
-      return bit(false);
-    if (X->isConst()) {
-      if (Y->isConst())
-        return bit(X->C[0].ult(Y->C[0]));
-      return X->C[0].isMaxValue() ? bit(false) : notOf(ult(Y, num(X->C[0] + 1)));
-    }
-    return Y->isConst(1) ? eq(X, num(X->W, 0)) : make(Op::ULt, 1, {X, Y});
-  }
-  N slt(N X, N Y) {
-    if (X == Y)
-      return bit(false);
-    if (X->isConst()) {
-      if (Y->isConst())
-        return bit(X->C[0].slt(Y->C[0]));
-      return X->C[0].isMaxSignedValue() ? bit(false) : notOf(slt(Y, num(X->C[0] + 1)));
-    }
-    return make(Op::SLt, 1, {X, Y});
-  }
-  // Truth values stay a choice and do not become `and` and `or`: where one of the two decides, the other one need not have a value.
-  N select(N C, N X, N Y) {
-    if (C->isConst())
-      return C->isConst(1) ? X : Y;
-    if (X == Y)
-      return X;
-    if (C->K == Op::Not)
-      return select(C->A[0], Y, X);
-    if (X->W == 1 && X->isConst() && Y->isConst())
-      return X->isConst(1) ? C : notOf(C);
-    if ((C->K == Op::ULt || C->K == Op::SLt) && ((C->A[0] == X && C->A[1] == Y) || (C->A[0] == Y && C->A[1] == X))) {
-      const bool Least = C->A[0] == X, Signed = C->K == Op::SLt;
-      return order(Signed ? (Least ? Op::SMin : Op::SMax) : (Least ? Op::UMin : Op::UMax), X, Y);
-    }
-    return make(Op::Select, X->W, {C, X, Y});
-  }
-  N land(N X, N Y) { return select(X, Y, bit(false)); }
-  N either(N X, N Y) { return select(X, bit(true), Y); }
-  N order(Op K, N X, N Y) { // the four minima and maxima
-    if (X == Y)
-      return X;
-    if (X->isConst() || (!Y->isConst() && X->Id > Y->Id))
-      std::swap(X, Y);
-    if (X->isConst())
-      return num(K == Op::UMin   ? APIntOps::umin(X->C[0], Y->C[0])
-                 : K == Op::UMax ? APIntOps::umax(X->C[0], Y->C[0])
-                 : K == Op::SMin ? APIntOps::smin(X->C[0], Y->C[0])
-                                 : APIntOps::smax(X->C[0], Y->C[0]));
-    return make(K, X->W, {X, Y});
-  }
-  N reduce(ReduceOp K, N X, N Y) {
-    switch (K) {
-    case ReduceOp::Add: return add(X, Y);
-    case ReduceOp::Xor: return both(Op::Xor, X, Y);
-    case ReduceOp::Or: return both(Op::Or, X, Y);
-    case ReduceOp::And: return both(Op::And, X, Y);
-    case ReduceOp::UMin: return order(Op::UMin, X, Y);
-    case ReduceOp::UMax: return order(Op::UMax, X, Y);
-    case ReduceOp::SMin: return order(Op::SMin, X, Y);
-    case ReduceOp::SMax: return order(Op::SMax, X, Y);
-    case ReduceOp::None:
-    case ReduceOp::FAddReassoc: break;
-    }
-    return nullptr;
-  }
-
-  // The part of X that does not move, and by how much X moves per turn.
-  std::optional<std::pair<N, APInt>> moves(N X) {
-    if (X->Data || X->Uses)
-      return std::nullopt;
-    Lin All = lin(X), R(All.C);
-    APInt D(X->W, 0);
-    for (auto &[Y, K] : All.T) {
-      if (Y->K == Op::Turn)
-        D = K;
-      else if (Y->Turns)
-        return std::nullopt;
-      else
-        R.add(Y, K);
-    }
-    return std::pair{sum(R), D};
-  }
-  std::optional<int64_t> distance(N X, N Y) { // bytes from X to Y, if that does not depend on anything
-    N D = sub(Y, X);
-    return D->isConst() ? std::optional<int64_t>(D->C[0].getSExtValue()) : std::nullopt;
-  }
-};
-
-// Is X = K(A, R) for an R that knows nothing of the carried value A? Then R; for A itself the number that changes nothing. On a way that leaves A alone
-// a turn contributes that number as well: select(C, K(A, R), A) is K(A, select(C, R, identity)).
-N peel(Terms &T, N X, N A, ReduceOp K) {
-  static const std::map<ReduceOp, Op> Kinds{{ReduceOp::Xor, Op::Xor}, {ReduceOp::Or, Op::Or}, {ReduceOp::And, Op::And}, {ReduceOp::UMin, Op::UMin},
-                                            {ReduceOp::UMax, Op::UMax}, {ReduceOp::SMin, Op::SMin}, {ReduceOp::SMax, Op::SMax}};
-  if (X == A)
-    return T.num(identity(K, A->W));
-  if (!(X->Uses & A->Uses))
-    return nullptr;
-  if (X->K == Op::Select) {
-    if (X->A[0]->Uses & A->Uses)
-      return nullptr;
-    N P = peel(T, X->A[1], A, K), Q = peel(T, X->A[2], A, K);
-    return P && Q ? T.select(X->A[0], P, Q) : nullptr;
-  }
-  N In = nullptr, Rest = nullptr; // the part with A, and everything else
-  if (K == ReduceOp::Add) {
-    if (X->K != Op::Sum)
-      return nullptr;
-    Lin R(X->C[0]);
-    for (unsigned I = 0; I < X->A.size(); ++I) {
-      if (!(X->A[I]->Uses & A->Uses)) {
-        R.add(X->A[I], X->C[I + 1]);
-        continue;
-      }
-      if (In || !X->C[I + 1].isOne())
-        return nullptr;
-      In = X->A[I];
-    }
-    Rest = T.sum(std::move(R));
-  } else {
-    if (X->K != Kinds.at(K) || ((X->A[0]->Uses & A->Uses) && (X->A[1]->Uses & A->Uses)))
-      return nullptr;
-    const bool First = (X->A[0]->Uses & A->Uses) != 0;
-    In = X->A[First ? 0 : 1], Rest = X->A[First ? 1 : 0];
-  }
-  N P = peel(T, In, A, K);
-  if (!P)
-    return nullptr;
-  return P->isConst() && P->C[0] == identity(K, A->W) ? Rest : T.reduce(K, P, Rest);
-}
-
 // -- one turn, executed ---------------------------------------------------------------------------------------------------
-
-struct Guard {
-  enum KindT { Fact, Unsigned, Signed } Kind; // X is `Is`; or: X, a count of fewer than 64 bits, does not wrap around as such a number
-  N X;
-  bool Is;
-  bool operator==(const Guard &G) const { return Kind == G.Kind && X == G.X && Is == G.Is; }
-};
-
-// The pointer that an address is based on, or null. AliasAnalysis is asked about it, and what is written in front of the loop takes its place. So it must
-// be the one that the program goes through: a formula only knows addresses. `Walker` therefore refuses every step at which the two could part:
-// inttoptr, and an index that takes one pointer out of an address and puts another one in.
-Value *base(N X) {
-  if (X->K == Op::Sym)
-    return X->V->getType()->isPointerTy() ? X->V : nullptr;
-  if (X->K != Op::Sum)
-    return nullptr;
-  Value *R = nullptr;
-  for (unsigned I = 0; I < X->A.size(); ++I)
-    if (X->A[I]->K == Op::Sym && X->A[I]->V->getType()->isPointerTy()) {
-      if (R || !X->C[I + 1].isOne())
-        return nullptr;
-      R = X->A[I]->V;
-    }
-  return R;
-}
 
 struct Walker {
   struct Store {
     N At, Val;
   };
-  Terms &T;
+  LeanTerms &T;
   const LoopSite &S;
   const Loop &L;
   const DataLayout &DL;
@@ -508,7 +77,7 @@ struct Walker {
   MapVector<Value *, N> Outer; // values from outside that the loop uses
   unsigned Always = 0, Sometimes = 0, Forks = 0; // instructions
 
-  Walker(Terms &T, const LoopSite &S, bool Explained) : T(T), S(S), L(S.L), DL(S.DL), Explained(Explained) {}
+  Walker(LeanTerms &T, const LoopSite &S, bool Explained) : T(T), S(S), L(S.L), DL(S.DL), Explained(Explained) {}
 
   bool no(const Twine &X) {
     if (Why.empty())
@@ -618,7 +187,7 @@ private:
     APInt Off(64, 0);
     if (!R || !G.getType()->isPointerTy() || !G.collectOffset(DL, 64, Var, Off))
       return fail("an address of another kind");
-    const Value *From = base(R);
+    const N From = R;
     R = T.add(R, T.num(Off));
     for (auto &[V, K] : Var) {
       N X = value(V);
@@ -626,9 +195,8 @@ private:
         return nullptr;
       R = T.add(R, T.times(wider(X, 64, /*Signed=*/true), K));
     }
-    // p + (q as usize - p as usize) is the address of q, but it is a pointer into what p points into.
-    if (const Value *To = base(R); To && To != From)
-      return fail("an index that leads from one pointer to another");
+    if (const char *No = PointerGuard::refuseSum(From, R))
+      return fail(No);
     return R;
   }
   static bool element(Type *Ty) { return Ty->isIntegerTy(8) || Ty->isIntegerTy(16) || Ty->isIntegerTy(32) || Ty->isIntegerTy(64); }
@@ -739,7 +307,7 @@ private:
     case Instruction::ZExt: return wider(A[0], W, false);
     case Instruction::SExt: return wider(A[0], W, true);
     case Instruction::Trunc: return T.low(A[0], W);
-    case Instruction::IntToPtr: return fail("a pointer made from a number"); // it can point into anything whose address is known, see `base`
+    case Instruction::IntToPtr: return fail(PointerGuard::refuse(T.D, I));
     case Instruction::PtrToInt:
     case Instruction::PtrToAddr:
     case Instruction::BitCast: return A[0]->W == W ? A[0] : fail("a pointer of another size");
@@ -866,7 +434,7 @@ struct Stream {
 } // namespace
 
 struct PreparedReduce { // what is known about one loop. Points into the function: only good as long as nobody has changed it
-  Terms T;
+  LeanTerms T{Dialect::Reduce};
   const BasicBlock *Header = nullptr;
   std::string Text, Turn; // the turn as JSON, and its hash
   SmallVector<Slot, 8> Slots;
@@ -900,7 +468,7 @@ private:
 
 namespace {
 
-bool countable(Terms &T, const Guard &G) {
+bool countable(LeanTerms &T, const Guard &G) {
   if (G.Kind != Guard::Fact)
     return true;
   N X = G.X;
@@ -1000,7 +568,7 @@ bool PreparedReduce::memory(LoopSite &S, const Walker &W) {
   for (unsigned I = 0; I < Streams.size(); ++I)
     for (unsigned J = I + 1; J < Streams.size(); ++J)
       if (Streams[I].Writes || Streams[J].Writes) {
-        Value *A = base(Streams[I].Root), *B = base(Streams[J].Root);
+        Value *A = baseOf(Streams[I].Root), *B = baseOf(Streams[J].Root);
         const bool Strangers = S.AA && A && B && S.AA->isNoAlias(MemoryLocation::getBeforeOrAfter(A), MemoryLocation::getBeforeOrAfter(B));
         Apart.push_back({I, J, !Strangers});
       }
@@ -1068,7 +636,7 @@ bool PreparedReduce::understand(LoopSite &S) {
       N Lane = nullptr;
       ReduceOp How = ReduceOp::None;
       for (ReduceOp K : Known)
-        if (!Lane && (Lane = peel(T, Two.Next[I], Begin[I], K)))
+        if (!Lane && (Lane = T.peel(Two.Next[I], Begin[I], K)))
           How = K;
       if (!Lane)
         return S.fail("a carried value that is neither a counter nor a reduction");
@@ -1155,7 +723,7 @@ json::Object PreparedReduce::describe(function_ref<json::Value(const Value *)> N
     if (X->K != Op::Carried)
       for (const APInt &Y : X->C)
         C.push_back(toString(Y, 10, false));
-    json::Object E{{"op", OpNames[int(X->K)]}, {"w", int64_t(X->W)}, {"a", std::move(A)}, {"c", std::move(C)}};
+    json::Object E{{"op", opName(X->K, T.D)}, {"w", int64_t(X->W)}, {"a", std::move(A)}, {"c", std::move(C)}};
     if (X->K == Op::Sym || X->K == Op::Carried)
       E["of"] = !Names ? json::Value(int64_t(Syms++)) : X->K == Op::Sym ? Names(X->V) : json::Value(json::Object{{"acc", int64_t(X->C[0].getZExtValue())}});
     Nodes.push_back(std::move(E));
@@ -1169,106 +737,6 @@ json::Object PreparedReduce::describe(function_ref<json::Value(const Value *)> N
 namespace {
 
 // -- formulas as code -------------------------------------------------------------------------------------------------------
-
-// The operations that numbers and vectors of numbers share. `Lanes` = 0: plain numbers.
-struct Maker {
-  IR &B;
-  unsigned Lanes;
-  Type *ints(unsigned W) const { return Lanes ? static_cast<Type *>(FixedVectorType::get(B.getIntNTy(W), Lanes)) : B.getIntNTy(W); }
-  Value *constant(const APInt &C) const { return ConstantInt::get(ints(C.getBitWidth()), C); }
-
-  Value *operator()(N X, function_ref<Value *(N)> Get) const {
-    const unsigned W = X->W;
-    auto A = [&](unsigned I) { return Get(X->A[I]); };
-    switch (X->K) {
-    case Op::Const: return constant(X->C[0]);
-    case Op::Sum: {
-      Value *S = nullptr;
-      for (bool Minus : {false, true}) // what is subtracted comes last, so that there is something to subtract it from
-        for (unsigned I = 0; I < X->A.size(); ++I) {
-          APInt K = X->C[I + 1];
-          const bool Down = W > 1 && K.isNegative() && (-K).isPowerOf2();
-          if (Down != Minus)
-            continue;
-          if (Down)
-            K = -K;
-          Value *V = A(I);
-          if (!K.isOne())
-            V = K.isPowerOf2() ? B.CreateShl(V, constant(APInt(W, K.logBase2()))) : B.CreateMul(V, constant(K));
-          S = Down ? (S ? B.CreateSub(S, V) : B.CreateNeg(V)) : (S ? B.CreateAdd(S, V) : V);
-        }
-      return X->C[0].isZero() ? S : B.CreateAdd(S, constant(X->C[0]));
-    }
-    case Op::Mul: return B.CreateMul(A(0), A(1));
-    case Op::And: return B.CreateAnd(A(0), A(1));
-    case Op::Or: return B.CreateOr(A(0), A(1));
-    case Op::Xor: return B.CreateXor(A(0), A(1));
-    case Op::Not: return B.CreateNot(A(0));
-    case Op::Shl: return B.CreateShl(A(0), A(1));
-    case Op::LShr: return B.CreateLShr(A(0), A(1));
-    case Op::AShr: return B.CreateAShr(A(0), A(1));
-    case Op::ZExt: return B.CreateZExt(A(0), ints(W));
-    case Op::SExt: return B.CreateSExt(A(0), ints(W));
-    case Op::Ext: return B.CreateTrunc(A(0), ints(W)); // `low` makes no others
-    case Op::Eq: return B.CreateICmpEQ(A(0), A(1));
-    case Op::ULt: return B.CreateICmpULT(A(0), A(1));
-    case Op::SLt: return B.CreateICmpSLT(A(0), A(1));
-    case Op::Select: return B.CreateSelect(A(0), A(1), A(2));
-    case Op::UMin: return B.CreateBinaryIntrinsic(Intrinsic::umin, A(0), A(1));
-    case Op::UMax: return B.CreateBinaryIntrinsic(Intrinsic::umax, A(0), A(1));
-    case Op::SMin: return B.CreateBinaryIntrinsic(Intrinsic::smin, A(0), A(1));
-    case Op::SMax: return B.CreateBinaryIntrinsic(Intrinsic::smax, A(0), A(1));
-    case Op::Sym:
-    case Op::Carried:
-    case Op::Turn:
-    case Op::Load: break;
-    }
-    report_fatal_error("evis vec: a formula that is no operation");
-  }
-};
-
-// Values from outside, frozen: the new code looks at some that the loop might have left alone, and a branch on poison is undefined.
-struct Outside {
-  IR B; // at the end of the block in front of everything
-  DenseMap<Value *, Value *> Frozen;
-  explicit Outside(Instruction *Where) : B(Where) {}
-  Value *get(Value *V) {
-    if (isGuaranteedNotToBeUndefOrPoison(V))
-      return V;
-    Value *&F = Frozen[V];
-    return F ? F : F = B.CreateFreeze(V);
-  }
-};
-
-// Formulas that do not depend on the turn, as plain numbers.
-struct Scalars {
-  IR &B;
-  Terms &T;
-  Outside &Out;
-  DenseMap<N, Value *> Memo = DenseMap<N, Value *>();
-
-  Value *ptr(N X) {
-    Value *V = base(X);
-    if (!V)
-      return B.CreateIntToPtr((*this)(X), B.getPtrTy());
-    Lin Rest = T.lin(X);
-    erase_if(Rest.T, [&](auto &Y) { return Y.first->K == Op::Sym && Y.first->V == V; });
-    N By = T.sum(Rest);
-    return By->isConst(0) ? Out.get(V) : B.CreateGEP(B.getInt8Ty(), Out.get(V), (*this)(By));
-  }
-  Value *operator()(N X) {
-    if (Value *V = Memo.lookup(X))
-      return V;
-    Value *V;
-    if (X->K == Op::Sym) {
-      V = Out.get(X->V);
-      if (V->getType()->isPointerTy())
-        V = B.CreatePtrToInt(V, B.getInt64Ty());
-    } else
-      V = Maker{B, 0}(X, [&](N Y) { return (*this)(Y); });
-    return Memo[X] = V;
-  }
-};
 
 // W turns at once.
 struct Lanes {
@@ -1293,7 +761,7 @@ struct Lanes {
       return V;
     Value *V;
     if (X->isConst())
-      V = Maker{B, W}(X, nullptr);
+      V = Maker{B, W, Dialect::Reduce}(X, nullptr);
     else if (X->fixed())
       V = B.CreateVectorSplat(W, Fixed(X));
     else if (auto M = S.T.moves(X)) { // base + D * turn
@@ -1308,7 +776,7 @@ struct Lanes {
       auto [I, Off] = S.Where.lookup(X);
       V = turned(I, B.CreateAlignedLoad(type(X->W), place(I, Off), Align(1)));
     } else
-      V = Maker{B, W}(X, [&](N Y) { return (*this)(Y); });
+      V = Maker{B, W, Dialect::Reduce}(X, [&](N Y) { return (*this)(Y); });
     return Memo[X] = V;
   }
 
@@ -1327,50 +795,6 @@ struct Lanes {
 };
 
 // -- the program --------------------------------------------------------------------------------------------------------------
-
-// How many turns pass before a guard fails, at least. Exact as long as nothing wraps around, and never too many. The same as in
-// evis_vec_symbolic.cpp, instruction by instruction: proofs.py proves both of them from their IR.
-Value *turnsUntil(IR &B, Scalars &At, const Guard &G) {
-  Terms &T = At.T;
-  Type *I64 = B.getInt64Ty();
-  auto Num = [&](const APInt &X) { return ConstantInt::get(B.getContext(), X); };
-  auto Wide = [&](Value *V) { return B.CreateZExt(V, I64); };
-  auto Over = [&](Value *V, const APInt &D) { return D.isOne() ? V : B.CreateUDiv(V, Num(D)); };
-  // Turns t = 0, 1, .. with D * t <= Room, if `Has`. The last + 1 can only wrap to 0, which is safe.
-  auto Upto = [&](Value *Has, Value *Room, const APInt &D) {
-    Value *R = B.CreateAdd(Wide(Over(Room, D)), B.getInt64(1));
-    return Has ? B.CreateSelect(Has, R, B.getInt64(0)) : R;
-  };
-  if (G.Kind != Guard::Fact) { // Base + D * t stays inside of the numbers of this width
-    auto [Base, D] = *T.moves(G.X);
-    if (G.Kind == Guard::Signed)
-      Base = T.add(Base, T.num(APInt::getSignMask(Base->W)));
-    Value *X = At(Base);
-    return D.isNegative() ? Upto(nullptr, X, -D) : Upto(nullptr, B.CreateNot(X), D);
-  }
-  if (G.X->K == Op::Eq) { // Base + D * t is not 0
-    auto [Base, D] = *T.moves(G.X->A[0]);
-    return D.isNegative() ? Wide(Over(At(Base), -D)) : Wide(Over(At(T.sub(T.num(Base->W, 0), Base)), D));
-  }
-  N X = G.X->A[0], Y = G.X->A[1];
-  if (G.X->K == Op::SLt) { // as unsigned numbers with another zero
-    N Zero = T.num(APInt::getSignMask(X->W));
-    X = T.add(X, Zero), Y = T.add(Y, Zero);
-  }
-  auto [A, DA] = *T.moves(X);
-  auto [C, DC] = *T.moves(Y);
-  Value *VA = At(A), *VC = At(C), *One = Num(APInt(A->W, 1));
-  if (G.Is) { // A < C
-    Value *Has = B.CreateICmpULT(VA, VC);
-    if (!DA.isZero())
-      return DA.isNegative() ? Upto(Has, VA, -DA) : Upto(Has, B.CreateSub(B.CreateSub(VC, VA), One), DA);
-    return DC.isNegative() ? Upto(Has, B.CreateSub(B.CreateSub(VC, VA), One), -DC) : Upto(Has, B.CreateNot(VC), DC);
-  }
-  Value *Has = B.CreateICmpUGE(VA, VC); // A >= C
-  if (!DA.isZero())
-    return DA.isNegative() ? Upto(Has, B.CreateSub(VA, VC), -DA) : Upto(Has, B.CreateNot(VA), DA);
-  return DC.isNegative() ? Upto(Has, VC, -DC) : Upto(Has, B.CreateSub(VA, VC), DC);
-}
 
 // The turns that all counting conditions allow. The clamp keeps sizes from wrapping.
 Value *turnsOf(IR &B, const PreparedReduce &S, Scalars &At) {
@@ -1407,7 +831,7 @@ void lower(PreparedReduce &S, LoopSite &Site, unsigned W, int64_t Least) {
   Loop &L = Site.L;
   Function &F = Site.F;
   LLVMContext &C = F.getContext();
-  Terms &T = S.T;
+  LeanTerms &T = S.T;
   const DebugLoc Loc = L.getLoopPredecessor()->getTerminator()->getDebugLoc();
 
   LoopGuard::PreheaderFork P(L, /*EveryTurn=*/false);
@@ -1590,7 +1014,7 @@ json::Value emitReduceSample(Module &K, const Function &Like, PreparedReduce &S,
     if (Value *V = Got.lookup(X))
       return V;
     auto It = S.Listed.find(X); // a part of a formula need not have a number of its own
-    Value *V = It != S.Listed.end() && !X->isConst() ? Read(X->W, It->second) : Maker{B, 0}(X, Number);
+    Value *V = It != S.Listed.end() && !X->isConst() ? Read(X->W, It->second) : Maker{B, 0, Dialect::Reduce}(X, Number);
     return Got[X] = V;
   };
   Value *First = nullptr;
