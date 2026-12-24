@@ -648,7 +648,7 @@
     "name": "ymm1",
     "bits": 256,
     "lane_bits": 64,
-    "input": "pare folds 32 bytes in one turn.",
+    "input": "eviscerate proves 32 bytes/turn.",
     "output": "",
     "input_label": "32 message bytes in four 64-bit lanes",
     "output_label": "each lane times x^n mod P, then xor"
