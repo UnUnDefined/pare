@@ -7,6 +7,7 @@ region must pass `check`, claims go through `hacks.gate`, and what is asked beyo
 """
 import argparse
 import collections
+import contextlib
 import hashlib
 import json
 import re
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
+from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import census, hacks, recognize, region as regions, schema, verify  # noqa: E402
 from pare_opt_x86 import kernels, proofs  # noqa: E402
 from pare_x86_core import solver  # noqa: E402
@@ -318,15 +320,59 @@ def adler4(region):
             {"claim": "a[j] += x[4 t + j], then b[j] += a[j], for four lanes, modulo 2^32", **proved(v, goals)})
 
 
+class Indexed(recognize.View):
+    """A view that also understands how LLVM looks up a byte it has widened twice: zext(zext(a) ^ zext(b)). The solvers only spell out
+    a table for one zero-extended narrow value, so an index that is proved to be below 256 is written as its low 8 bits."""
+
+    def narrowed(self, t):
+        t = super().narrowed(t)
+        b, found = self.b, {}
+        for table in verify._closure([t]):
+            for x in b._parts(table.args[0])[1] if table.op == "lut" else ():
+                if x.id not in found and x.w > 12 and not (x.op == "zext" and x.args[0].w <= 12):
+                    y = b.zext(b.ext(x, 0, 8), x.w)
+                    if y is not x and self.entails([], b.eq(x, y)):
+                        found[x.id] = y
+        return b.rebuild(t, found, {}) if found else t
+
+
+@contextlib.contextmanager
+def indexed():
+    """`recognize` and the gate look at loops this way for a while. It lets them prove more, not believe more: every index is proved to be
+    the old one, and all that they ask of a claim stays as it is. (Its place would be `recognize.View.narrowed`.)"""
+    real, recognize.View = recognize.View, Indexed
+    try:
+        yield
+    finally:
+        recognize.View = real
+
+
+def crc_claim(region):
+    """The CRC that this loop seems to be, or None."""
+    with indexed():
+        return next((x for _, _, x in recognize.guess(region.contract) if x.family == "crc"), None)
+
+
+def crc_proof(region, m, frozen=False):
+    """What the gate says about it. `frozen`: the kernel freezes what it loads. Then a loaded word that may be undef, and that the loop looks
+    at more than once, needs no promise: the kernel takes one number for it, and the loop may take the same one each time."""
+    claim = hacks.Named(m.family, m.detail)
+    with indexed():
+        p = hacks.gate(region, hacks.Candidate("crc", claim))
+    nodes = region.contract["body"]["nodes"]
+    met = {n.text for n in noundef_gate.judge(region.contract, claim).requires if n.kind == "initialized" and all(nodes[i]["op"] == "load" for i in n.nodes)} if frozen else set()
+    if not p.proved or not met.issuperset(p.requires):
+        raise No(f"{p.reason} {p.requires or ''}")
+    return p
+
+
 def crc32c(region):
     """One byte per turn of a CRC that the processor has an instruction for. `recognize` finds the polynomial, the gate proves it."""
-    m = next((x for _, _, x in recognize.guess(region.contract) if x.family == "crc"), None)
+    m = crc_claim(region)
     if m is None or m.detail.get("polynomial") not in ("0x82f63b78", 0x82F63B78):
         raise No(f"no CRC-32C{'' if m is None else ': ' + str(m.detail)}")
     region = settled(region)
-    p = hacks.gate(region, hacks.Candidate("crc", hacks.Named(m.family, m.detail)))
-    if not p.proved or p.requires:
-        raise No(f"{p.reason} {p.requires or ''}")
+    p = crc_proof(region, m)
     v, (x,), _ = one_turn(region, [(1, 1)], [], state=1)
     return {"kind": "crc32c", "loads": spot(v.c, x.effect), "min": 8}, {"claim": hacks.in_words(p.candidate.claim), "solver_queries": p.queries, "rewritten": p.rewritten}
 
@@ -334,7 +380,7 @@ def crc32c(region):
 def crc_fold(region):
     """Any CRC of whole bytes, by table, by several tables or bit by bit: `recognize` reads the polynomial off the loop and the
     gate proves that a turn is that many bytes of this CRC. Then the kernel for this polynomial is proved."""
-    m = next((x for _, _, x in recognize.guess(region.contract) if x.family == "crc"), None)
+    m = crc_claim(region)
     if m is None:
         raise No("no CRC")
     width, order, poly = spec = m.detail["width"], {"lsb_first": "lsb", "msb_first": "msb"}[m.detail["bit_order"]], int(m.detail["polynomial"], 16)
@@ -343,9 +389,7 @@ def crc_fold(region):
     if 64 % m.detail["bytes_per_iteration"]:
         raise No(f"{m.detail['bytes_per_iteration']} bytes per turn do not add up to 64")
     region = settled(region)
-    p = hacks.gate(region, hacks.Candidate("crc", hacks.Named(m.family, m.detail)))
-    if not p.proved or p.requires:
-        raise No(f"{p.reason} {p.requires or ''}")
+    p = crc_proof(region, m, frozen=True)
     v = recognize.View(region.contract)
     if any(e["kind"] != "load" for e in v.c["effects"]) or len(v.state) != 1:
         raise No("a turn does more than read")
@@ -357,7 +401,7 @@ def crc_fold(region):
     except solver.Reject as e:
         raise No(str(e)) from e
     return ({"kind": "crc_fold", "loads": ",".join(spot(v.c, a.effect) for a in message), "width": width, "order": order, "poly": f"{poly:x}", "min": 64 // message[0].stride},
-            {"claim": hacks.in_words(p.candidate.claim), "solver_queries": p.queries, "rewritten": p.rewritten, "kernel": {k: kernel[k] for k in ("fold", "queries", "code")}})
+            {"claim": hacks.in_words(p.candidate.claim), "solver_queries": p.queries, "rewritten": p.rewritten, "frozen": list(p.requires), "kernel": {k: kernel[k] for k in ("fold", "queries", "code")}})
 
 
 # What each kernel takes for granted, and who answers for it. The words are those of `pare_x86_audit/precondition_audit.py`:
@@ -366,7 +410,7 @@ def crc_fold(region):
 # the bytes behind the one it finds are readable. This scan does not need it: its loads never leave a page that the loop reads.
 COMMON = [("the kernel computes what its text says", "proved", "proofs.py, both solvers, all inputs"),
           ("no counter stops one of the turns", "guard", "the plugin emits the exact number of turns that are left"),
-          ("the processor has the instructions", "form", "target-features of the function, checked by the plugin")]
+          ("the processor has the instructions", "form", "target-cpu and target-features of the function, read by the plugin with the table of LLVM")]
 NEEDS = {
     "scan": [("a skipped turn does nothing but count", "proved", "`Idle.goals` here, and all 256 bytes once more in the plugin"),
              ("every load is readable", "proved", "it stays in a page that holds a byte which the loop reads"), ("nothing is written", "proved", "the kernel has no store")],
@@ -380,7 +424,8 @@ NEEDS = {
     "adler4": [("each turn adds four bytes to four sums and these to four more", "proved", "both solvers"), ("no data ends the loop", "form", "the loop reads the same bytes")],
     "crc32c": [("each turn is one byte of CRC-32C", "proved", "both solvers"), ("no data ends the loop", "form", "the loop reads the same bytes")],
     "crc_fold": [("each turn is so many bytes of a CRC with this polynomial", "proved", "both solvers"), ("the constants belong to this polynomial", "proved", "proofs.py, the kernel for it, both solvers"),
-                 ("no data ends the loop", "form", "the loop reads the same bytes")],
+                 ("no data ends the loop", "form", "the loop reads the same bytes"),
+                 ("a word that was never written is one number", "form", "the kernel freezes what it reads, and the loop may take the same number at each look")],
 }
 KINDS = {"scan": scan, "limbs": limbs, "hex_decode": hex_decode, "hex_encode": hex_encode, "adler4": adler4, "crc32c": crc32c, "crc_fold": crc_fold}
 
@@ -403,6 +448,39 @@ def shapes(c):
     return out
 
 
+def filled(region, known):
+    """(the region with the contents of its tables, what was proved for that). A contract says nothing about a constant that has padding or
+    an address in it, for example a table in a struct beside its parameters. The survey of the same module has the other bytes. Every read
+    is proved to miss the ones without a value; here they count as 0, and no turn can see that."""
+    at = lambda g: known.get(g["name"]) if g["bytes"] is None and g["immutable"] and g["definitive_initializer"] else None  # noqa: E731
+    c = region.contract
+    if not any(at(g) for g in c["globals"]) or any(e["kind"] not in ("load", "store") for e in c["effects"]):
+        return region, None
+    region = settled(region)
+    c = region.contract
+    v = recognize.View(c)
+    b, facts, seen = v.b, {}, lambda node: v.loop.value(node, v.step.memo, v.loop.frame)
+    for i, g in enumerate(c["globals"]):
+        x = at(g)
+        if x is None or len(x["bytes"]) != 2 * g["size"]:
+            continue
+        for e, r in zip(c["effects"], c["footprint"]["ranges"]):
+            if e["global"] != i:
+                continue
+            if e["kind"] != "load" or r["kind"] != "lut":
+                raise No("a table with padding is used for more than looking up")
+            off = seen(e["object_offset"])
+            for lo, hi in x["without"]:
+                before = b.ule(off, b.const(64, lo - e["bytes"])) if lo >= e["bytes"] else b.const(1, 0)
+                if not verify.prove(b, [*v.hyps, seen(e["guard"])], b.or_(before, b.ule(b.const(64, hi), off)), v.stats):
+                    raise No("a lookup may read padding")
+        facts[g["name"]] = {"sha256": hashlib.sha256(bytes.fromhex(x["bytes"])).hexdigest(), "without_a_value": x["without"], "claim": "no lookup reads one of these bytes"}
+    if not facts:
+        return region, None
+    tables = [{**g, "bytes": known[g["name"]]["bytes"]} if g["name"] in facts else g for g in c["globals"]]
+    return region.weaker({**c, "globals": tables}), {"tables": facts, "solver_queries": v.stats.queries}
+
+
 SECONDS = {"crc_fold": 600}  # for one kernel and one loop, else 30. A new polynomial is proved on the way, once
 
 
@@ -412,16 +490,21 @@ def _late(*_):
 
 def plan_region(job):
     """(entry, evidence) or (None, {kind: why not}) for one loop. Runs in a process of its own."""
-    contract, tables, print_, kinds = job
+    contract, tables, print_, kinds, known = job
     r = regions.RegionContract(contract)
     meta, why = contract["metadata"], {}
     if not r.usable or contract["kind"] != "loop" or meta.get("header_block") is None:
         return None, {"": "not a loop with a complete contract"}
+    whole = None
     for kind in kinds:
         signal.signal(signal.SIGALRM, _late)
         signal.setitimer(signal.ITIMER_REAL, SECONDS.get(kind, 30))
         try:
-            entry, evidence = KINDS[kind](r, tables) if kind == "scan" else KINDS[kind](r)
+            whole = whole or filled(r, known)
+            (full, facts) = whole
+            entry, evidence = KINDS[kind](full, tables) if kind == "scan" else KINDS[kind](full)
+            if facts:
+                evidence["lookups"] = facts
         except No as e:
             why[kind] = str(e)
             continue
@@ -456,10 +539,21 @@ def surveys(folder):
     return out, tables
 
 
+def holes(folder):
+    """(place in the pipeline, function name) -> {constant: its bytes and which of them have no value}, from the module of the function. The
+    fingerprint of a function covers what its constants hold, so what is proved with these bytes is about them as well."""
+    out = {}
+    for f in sorted(Path(folder).glob("*.json")):
+        d = json.loads(f.read_text())
+        if d.get("holes"):
+            out.update(((d["hook"], name), d["holes"]) for name in d["functions"])
+    return out
+
+
 def make(contracts, survey, workers=2, only=None):
     """(entries, evidence by proof id, refusals) for all loops in a folder of contracts."""
     proofs.ensure()  # no kernel is planned unless all of them are proved
-    (prints, tables), jobs, refused = surveys(survey), [], collections.Counter()
+    (prints, tables), open_, jobs, refused = surveys(survey), holes(survey), [], collections.Counter()
     for c in schema.load(contracts, check=False).contracts:
         name = c["metadata"].get("hook"), c["metadata"].get("function")
         if c["kind"] != "loop" or not c["contract_complete"] or (only and not only(c)):
@@ -469,7 +563,8 @@ def make(contracts, survey, workers=2, only=None):
             continue
         kinds = shapes(c)
         if kinds:
-            jobs.append((c, tables, next(iter(prints[name])), kinds))
+            mine = {g["name"] for g in c["globals"] if g["bytes"] is None}
+            jobs.append((c, tables, next(iter(prints[name])), kinds, {k: x for k, x in open_.get(name, {}).items() if k in mine}))
         else:
             refused["no kernel for this shape"] += 1
     entries, evidence = [], {}

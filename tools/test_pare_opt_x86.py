@@ -10,7 +10,8 @@
     Binary     the proved bytes are in the library and in the benchmark programs; without a plan nothing changes at all
     Sanitized  the plugin built with ASan and UBSan over the same library
 
-At most two processes at a time.
+At most two processes at a time, or as many as pare_slot.py says. Classes may run side by side when each has a folder of its own:
+PARE_X86_TEST_WORK=<name of a folder in target>.
 """
 import collections
 import concurrent.futures
@@ -36,8 +37,8 @@ from pare_contract import schema  # noqa: E402
 from pare_opt_x86 import bench_x86, kernels, planner, proofs  # noqa: E402
 from pare_x86_core import model_check, solver  # noqa: E402
 
-WORK = ROOT / "target/pare-opt-x86-test"
-JOBS = 2
+WORK = ROOT / "target" / os.environ.get("PARE_X86_TEST_WORK", "pare-opt-x86-test")
+JOBS = int(os.environ.get("PARE_BUILD_JOBS", 2))
 PAGE = 4096
 LIB = {"LD_LIBRARY_PATH": str(proofs.LLVM.parent / "lib")}
 
@@ -736,17 +737,16 @@ class Refusals(unittest.TestCase):
             self.assertGreater(exact_crc((FIX["plain"], so, f, 64 // CRCS[f]["min"])), 500)
 
     def test_nothing_is_planned_without_the_proofs_of_the_kernels(self):
-        real, path = proofs.prove, proofs.OUT / "kernel_proofs.json"
-        keep = path.read_text()
+        real, out = proofs.prove, proofs.OUT
+        self.assertTrue((out / "kernel_proofs.json").exists())
         try:
-            path.unlink()
+            proofs.OUT = WORK / "no_proofs"  # a folder without any, so that nobody else misses theirs
             proofs.prove = lambda: [{"name": "scan eq1", "proved": False, "why": "made up"}]
             with self.assertRaises(SystemExit):
                 planner.make(*FIX["survey"], JOBS)
-            self.assertFalse(path.exists())
+            self.assertFalse((proofs.OUT / "kernel_proofs.json").exists())
         finally:
-            proofs.prove = real
-            path.write_text(keep)
+            proofs.prove, proofs.OUT = real, out
 
     def test_every_entry_says_who_answers_for_its_preconditions(self):
         for e in FIX["entries"]:

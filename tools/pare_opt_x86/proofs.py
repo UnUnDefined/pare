@@ -51,7 +51,7 @@ from pare_x86_audit import binary_check  # noqa: E402
 from pare_x86_core import elf, solver  # noqa: E402
 from pare_x86_core.solver import bv, byte_of, conj, disj, extract, require  # noqa: E402
 
-JOBS = 2
+JOBS = int(os.environ.get("PARE_BUILD_JOBS", 2))  # pare_slot.py says how many
 solver.default_jobs = lambda: 1  # `prove` runs whole proofs side by side
 X = binary_check.X  # x86sem with more instructions
 _spec = importlib.util.spec_from_file_location("pare_x86_core.inductive_with_more", ROOT / "tools/pare_x86_core/inductive.py")
@@ -469,10 +469,10 @@ def ensure_fold(spec):
     path = OUT / "folds" / f"{spelled(spec, '_')}.json"
     if path.exists():
         d = json.loads(path.read_text())
-        if d["key"] == key() and d["proved"]:
+        if d["key"] == key([spec]) and d["proved"]:
             return d
     r = fold(spec)
-    d = {"key": key(), "fold": spelled(spec, ":"), "proved": r.verified, "queries": r.details.get("queries", 0), "why": r.details.get("error") or r.details.get("failed") or "", "code": r.details["code"]}
+    d = {"key": key([spec]), "fold": spelled(spec, ":"), "proved": r.verified, "queries": r.details.get("queries", 0), "why": r.details.get("error") or r.details.get("failed") or "", "code": r.details["code"]}
     if not r.verified:
         raise solver.Reject(f"the fold for {spelled(spec, ':')} is not proved: {d['why']}")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -577,10 +577,14 @@ def against_model(part=(0, 1), count=2, seed=0, timeout=280):
 
 # -- all of it ----------------------------------------------------------------------------------------------------------
 
-def key():
-    """What the proofs depend on."""
-    h = hashlib.sha256()
-    for f in (kernels.SOURCE, Path(__file__), Path(kernels.__file__), *sorted((ROOT / "tools/pare_x86_core").glob("*.py")), ROOT / "tools/pare_x86_audit/binary_check.py",
+def key(folds=(None, *FOLDS)):
+    """What the proofs depend on: the programs that prove, the assembly, and the code that llc makes of the kernels in LLVM IR.
+    Of the plugin's source nothing else is in a proof, so a change somewhere else in it does not ask for new ones."""
+    h = hashlib.sha256(json.dumps([sorted(kernels.texts().items()), sorted((n, sorted(x)) for n, x in clobbers().items())]).encode())
+    for f in folds:
+        for name, code in sorted(compiled(f).items()):
+            h.update(f"{name}:{len(code)}:".encode() + code)
+    for f in (Path(__file__), Path(kernels.__file__), *sorted((ROOT / "tools/pare_x86_core").glob("*.py")), ROOT / "tools/pare_x86_audit/binary_check.py",
               ROOT / "tools/pare_x86_loopsynth/smt_verify.py", ROOT / "tools/pare_x86_loopsynth/synth.py"):
         h.update(f.read_bytes())
     return h.hexdigest()
