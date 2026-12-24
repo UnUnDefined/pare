@@ -504,8 +504,8 @@
     "bits": 256,
     "lane_bits": 8,
     "decode": "hex",
-    "input": "7061726520736861766573206c6f6f70",
-    "output": "pare shaves loop",
+    "input": "65766973636572617465206c6f6f7073",
+    "output": "eviscerate loops",
     "input_label": "32 hex digits in, one per byte lane",
     "output_label": "16 bytes out, two lanes each"
    },
