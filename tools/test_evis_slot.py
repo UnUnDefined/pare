@@ -5,6 +5,7 @@
 
 The commands only sleep or print, so this needs no slot itself.
 """
+import contextlib
 import fcntl
 import json
 import os
@@ -41,7 +42,7 @@ class Gate(unittest.TestCase):
         self.cap(self.CAP)
         before = dict(os.environ)
         self.addCleanup(lambda: (os.environ.clear(), os.environ.update(before)))
-        for name in (evis_slot.TICKET_VAR, "EVIS_SLOT_V1_DIR", "PARE_MAX_CPU_SLOTS"):
+        for name in (evis_slot.TICKET_VAR, "EVIS_SLOT_V1_DIR", "EVIS_SLOT_BACKFILL_S", "PARE_MAX_CPU_SLOTS"):
             os.environ.pop(name, None)
         os.environ["EVIS_SLOT_DIR"] = str(self.dir / "state")
 
@@ -86,6 +87,31 @@ class Gate(unittest.TestCase):
         proc = self.start(*args)
         self.until(lambda: evis_slot.status()["queue_depth"] == before + 1)
         return proc
+
+    def age(self, tag, seconds):
+        """Make a waiting job look as if it had waited longer."""
+        with evis_slot._locked() as state:
+            next(job for job in state["queue"] if job["tag"] == tag)["enqueued_ts"] -= seconds
+
+    @contextlib.contextmanager
+    def hammer(self):
+        """8 workers that ask for one slot again and again."""
+        stop = threading.Event()
+
+        def work():
+            while not stop.is_set():
+                self.run_gate("--", "sh", "-c", f"echo $EVIS_SLOT_TICKET >> {self.log}; sleep 0.05")
+
+        workers = [threading.Thread(target=work) for _ in range(8)]
+        for w in workers:
+            w.start()
+        try:
+            self.until(lambda: len(self.logged()) >= 12)
+            yield
+        finally:
+            stop.set()
+            for w in workers:
+                w.join()
 
     def note(self, word, seconds=0.0):
         return ["--", "sh", "-c", f"echo {word} >> {self.log}; sleep {seconds}"]
@@ -136,7 +162,8 @@ class CommandLine(Gate):
 
 class Fifo(Gate):
     def test_order(self):
-        """No later job overtakes, even if it would fit and the head does not."""
+        """Without backfill no later job overtakes, even if it would fit and the head does not."""
+        os.environ["EVIS_SLOT_BACKFILL_S"] = "0"
         holder = self.hold("--slots", 1)
         waiting = [self.queue("--slots", n, *self.note(word, 0.05)) for word, n in (("a", 4), ("b", 1), ("c", 4), ("d", 3), ("e", 2))]
         time.sleep(0.3)
@@ -147,18 +174,9 @@ class Fifo(Gate):
         self.assertEqual(self.logged(), list("abcde"))
 
     def test_big_job_is_not_starved(self):
-        """8 workers ask for one slot again and again. A job for all 4 gets its turn after exactly those that were there before it."""
-        stop = threading.Event()
-
-        def hammer():
-            while not stop.is_set():
-                self.run_gate("--", "sh", "-c", f"echo $EVIS_SLOT_TICKET >> {self.log}; sleep 0.05")
-
-        workers = [threading.Thread(target=hammer) for _ in range(8)]
-        for w in workers:
-            w.start()
-        try:
-            self.until(lambda: len(self.logged()) >= 12)
+        """Without backfill a job for all 4 slots gets its turn after exactly those that were there before it."""
+        os.environ["EVIS_SLOT_BACKFILL_S"] = "0"
+        with self.hammer():
             big = self.start("--slots", 4, "--tag", "big", "--", "sh", "-c", f"echo big $EVIS_WORKERS >> {self.log}")
             before = None
             while before is None:  # under the lock nothing starts or ends, so this is exactly who came first
@@ -169,10 +187,6 @@ class Fifo(Gate):
                         before = {*self.logged(), *state["active"], *(job["ticket_id"] for job in state["queue"][:tags.index("big")])}
             waited = self.until(lambda: "big" in self.logged())
             self.until(lambda: len(self.logged()) >= self.logged().index("big") + 10)  # and the small ones go on afterwards
-        finally:
-            stop.set()
-            for w in workers:
-                w.join()
         log = self.logged()
         self.assertEqual(log[log.index("big") + 1], "4")
         self.assertLessEqual(set(log[:log.index("big")]), before)
@@ -193,6 +207,64 @@ class Fifo(Gate):
         waiting = self.queue("--slots", 2, "--", "printenv", "EVIS_WORKERS")
         self.cap(3)
         self.assertEqual(waiting.communicate(timeout=5)[0], "2\n")
+
+
+class Backfill(Gate):
+    def test_small_jobs_use_idle_slots(self):
+        holder = self.hold("--slots", 1)
+        big, three = self.queue("--slots", 4, *self.note("big")), self.queue("--slots", 3, *self.note("three"))
+        for n in (1, 2):
+            self.assertEqual(self.run_gate("--slots", n, *self.note(n)).returncode, 0)
+        self.assertEqual(self.logged(), ["1", "2"])  # 3 slots are free, but a job for 3 is not small
+        holder.terminate()
+        self.assertEqual((big.wait(5), three.wait(5), self.logged()), (0, 0, ["1", "2", "big", "three"]))
+
+    def test_stops_when_the_head_has_waited_long(self):
+        holder = self.hold("--slots", 1)
+        big = self.queue("--slots", 4, "--tag", "big", *self.note("big"))
+        self.assertEqual(self.run_gate(*self.note("early")).returncode, 0)
+        self.age("big", 45)
+        late = self.queue(*self.note("late"))
+        time.sleep(0.4)
+        self.assertEqual(self.logged(), ["early"])
+        holder.terminate()
+        self.assertEqual((big.wait(5), late.wait(5), self.logged()), (0, 0, ["early", "big", "late"]))
+
+    def test_big_job_is_not_starved(self):
+        os.environ["EVIS_SLOT_BACKFILL_S"] = "1"
+        with self.hammer():
+            began = time.monotonic()
+            self.assertEqual(self.run_gate("--slots", 4, "--", "true").returncode, 0)
+            self.assertLess(time.monotonic() - began, 3.0)
+
+    def test_never_past_an_exclusive_job(self):
+        holder = self.hold("--slots", 1)
+        alone, small = self.queue("--exclusive", "--slots", 4, *self.note("alone")), self.queue(*self.note("small"))
+        time.sleep(0.4)
+        self.assertEqual(self.logged(), [])
+        holder.terminate()
+        self.assertEqual((alone.wait(5), small.wait(5), self.logged()), (0, 0, ["alone", "small"]))
+
+    def test_who_may_pass(self):
+        """The last job of each queue asks. A job is (slots, seconds it has waited), "x" stands for an exclusive one for 4."""
+        def job(i, slots, waited, exclusive=False):
+            return {"ticket_id": str(i), "slots": slots, "enqueued_ts": time.time() - waited, "exclusive": exclusive, "fast_lane": False, "parent": None}
+
+        def ask(used, *jobs):
+            queue = [job(i, 4, 0, True) if j == "x" else job(i, *j) for i, j in enumerate(jobs)]
+            return evis_slot._grant({"active": {"r": job("r", used, 0)}, "queue": queue}, queue[-1], 12, lambda n, among: True)
+
+        big, one, two = (4, 9), (1, 0), (2, 0)
+        for want, used, jobs in ((1, 9, [big, one]), (2, 9, [big, two]), (0, 9, [big, (3, 0)]), (0, 11, [big, two]), (1, 11, [big, two, one]),
+                                 (0, 12, [big, one]), (1, 9, [(4, 44), one]), (0, 9, [(4, 46), one]), (0, 9, [big, (4, 46), one]),
+                                 (0, 9, [(4, -60), one]),  # the clock was set back
+                                 (0, 9, ["x", one]), (0, 9, [big, "x", one]), (0, 9, [big, "x"]),
+                                 (0, 9, [(3, 0), one]), (0, 9, [big, two, one]),  # somebody ahead can start right now
+                                 (3, 9, [(3, 0)]), (0, 9, [big])):
+            with self.subTest(used=used, jobs=jobs):
+                self.assertEqual(ask(used, *jobs), want)
+        os.environ["EVIS_SLOT_BACKFILL_S"] = "0"
+        self.assertEqual(ask(9, big, one), 0)
 
 
 class Dead(Gate):
@@ -282,9 +354,10 @@ class FastLane(Gate):
         self.assertEqual((r.returncode, self.logged()), (0, ["fast"]))
         self.assertEqual((evis_slot.status()["active_normal_slots"], evis_slot.status()["queue_depth"]), (4, 1))
 
-    def test_one_at_a_time_in_order(self):
-        holder = self.hold("--fast-lane")
+    def test_two_at_a_time_in_order(self):
+        holder, _ = self.hold("--fast-lane"), self.hold("--fast-lane")
         waiting = [self.queue("--fast-lane", *self.note(word, 0.05)) for word in "ab"]
+        self.assertEqual(evis_slot.status()["fast_lane"], {"cap": 2, "active": 2, "waiting": 2})
         self.assertEqual(self.run_gate(*self.note("normal")).returncode, 0)  # the normal lane does not care
         holder.terminate()
         self.assertEqual([proc.wait(5) for proc in waiting], [0, 0])
@@ -413,11 +486,11 @@ class Status(Gate):
         s = json.loads(self.run_gate("--status", "--json").stdout)
         self.assertEqual({k: s[k] for k in ("max_slots", "active_normal_slots", "queue_depth", "exclusive_active")},
                          {"max_slots": 4, "active_normal_slots": 3, "queue_depth": 1, "exclusive_active": False})
-        self.assertEqual(s["fast_lane"], {"cap": 1, "active": 1, "waiting": 0})
+        self.assertEqual(s["fast_lane"], {"cap": 2, "active": 1, "waiting": 0})
         self.assertLessEqual({"pid", "slots", "start_ts", "tag", "fast_lane", "exclusive"}, set(next(iter(s["active"].values()))))
         self.assertLessEqual({"ticket_id", "pid", "slots", "enqueued_ts", "tag", "exclusive"}, set(s["queue"][0]))
         text = self.run_gate("--status").stdout
-        self.assertRegex(text, r"slots: 3 of 4 in use .*queue: 1, fast lane: 1 of 1, exclusive: no\n")
+        self.assertRegex(text, r"slots: 3 of 4 in use .*queue: 1, fast lane: 1 of 2, exclusive: no\n")
         for line in (r"runs +3 slot\(s\) .*builder\n", r"runs +fast lane .*smoke\n", r"waits +2 slot\(s\) .*next in line\n"):
             self.assertRegex(text, line)
 
@@ -465,6 +538,7 @@ class NextToVersion1(Gate):
         return f is None
 
     def test_both_count(self):
+        os.environ["EVIS_SLOT_BACKFILL_S"] = "0"
         old = [self.lock(0), self.lock(2)]
         self.hold("--slots", 2)
         self.assertTrue(all(self.taken(i) for i in range(4)))  # version 1 sees that all are taken
@@ -476,6 +550,16 @@ class NextToVersion1(Gate):
         self.assertEqual(self.logged(), [])
         old.pop().close()
         self.assertEqual((waiting.wait(5), self.logged()), (0, ["new"]))
+
+    def test_backfill(self):
+        """The real gate has the lock files too. The head must not sit on those of the idle slots while others may pass it."""
+        holder = self.hold("--slots", 2)
+        big = self.queue("--slots", 4, "--tag", "big", *self.note("big"))
+        self.assertEqual(self.run_gate("--slots", 2, *self.note("small")).returncode, 0)
+        self.age("big", 45)
+        self.until(lambda: all(self.taken(i) for i in range(4)))  # now it collects
+        holder.terminate()
+        self.assertEqual((big.wait(5), self.logged()), (0, ["small", "big"]))
 
     def test_exclusive(self):
         old = self.lock(3)

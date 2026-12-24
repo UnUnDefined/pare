@@ -2,7 +2,7 @@
 """One gate for the processors that all agents on this machine share, version 2: a fair queue.
 
     evis_slot.py [--slots N] [--] CMD ...          wait for N slots (default 1), run CMD, give them back
-    evis_slot.py --fast-lane -- CMD ...            a short job (45 s at most) in a slot of its own, past the queue
+    evis_slot.py --fast-lane -- CMD ...            a short job (45 s at most) in one of two extra slots, past the queue
     evis_slot.py --exclusive [--pin-cpu C] -- CMD  wait until nothing else runs, then keep everybody out (timing)
     evis_slot.py --status [--json]                 who runs, who waits
 
@@ -14,7 +14,8 @@ From Python, one lease per phase:
         subprocess.run(cmd, env=lease.env())
 
 Rules:
-  * First come, first served. Only the head of the queue may start, so a job that needs 4 slots is never overtaken by jobs that need 1.
+  * First come, first served, with one exception: a job for 1 or 2 slots may use slots that lie idle because the head of the queue needs more of them.
+    That ends as soon as anybody ahead of it has waited 45 s ($EVIS_SLOT_BACKFILL_S), so big jobs cannot starve. Nobody passes an exclusive job.
   * A request for more slots than there are gets all of them.
   * Whoever died without giving its slots back is thrown out at the next look at the state, and what is left of its command is killed.
   * A command that runs under the gate and calls the gate again gets its slots out of those its caller holds, so it cannot wait for itself.
@@ -38,7 +39,8 @@ import time
 
 STATE_DIR, V1_DIR = "/tmp/evis-slots", "/tmp/pare_cpu_slots"
 DEFAULT_CAP, MOST_CAP = 6, 16  # version 1 has the same two numbers
-FAST_CAP, FAST_TIMEOUT = 1, 45.0
+FAST_CAP, FAST_TIMEOUT = 2, 45.0
+BACKFILL_SLOTS, BACKFILL_GRACE_S = 2, 45.0  # how big a job that passes others may be, and how long the others put up with it
 GRACE = 10.0  # seconds between passing on a signal and SIGKILL
 TIMEOUT_GRACE = 2.0  # the same after a timeout. SIGTERM comes first because make and ninja then delete half-written files
 NAP, MOST_NAP = 0.05, 0.25  # seconds between two looks at the state, for the head of the queue and for those far behind
@@ -82,6 +84,12 @@ def max_slots() -> int:
             if 1 <= int(word) <= MOST_CAP:
                 return int(word)
     return DEFAULT_CAP
+
+
+def backfill_grace() -> float:
+    with contextlib.suppress(ValueError):
+        return float(os.environ.get("EVIS_SLOT_BACKFILL_S", ""))
+    return BACKFILL_GRACE_S
 
 
 # Processes
@@ -198,9 +206,25 @@ def _ahead(state: dict, job: dict) -> int:
     return lane.index(job["ticket_id"])
 
 
+def _lets_pass(job: dict) -> bool:
+    """Whether small jobs may still pass this waiting one. Not if the clock was set back, because then nobody knows how long it has waited."""
+    return not job["exclusive"] and 0 <= time.time() - job["enqueued_ts"] < backfill_grace()
+
+
+def _may_pass(state: dict, job: dict, cap: int) -> bool:
+    """Whether a job that is not the head of the normal queue may take idle slots."""
+    if _lane(state, job) != "normal" or job["exclusive"] or min(job["slots"], cap) > BACKFILL_SLOTS:
+        return False
+    ahead = [other for other in state["queue"] if _lane(state, other) == "normal"][:_ahead(state, job)]
+    idle = cap - _in_use(state, "normal")
+    # Somebody ahead who could start right now has only not looked yet. Those slots are not left over.
+    could_start = any(min(other["slots"], cap) <= (min(idle, BACKFILL_SLOTS) if i else idle) for i, other in enumerate(ahead))
+    return all(map(_lets_pass, ahead)) and not could_start
+
+
 def _grant(state: dict, job: dict, cap: int, grab) -> int:
     """How many slots the queued job gets now, 0 if it has to wait. grab(n, among) takes version 1's lock files and says whether there are n by now."""
-    if _ahead(state, job):
+    if _ahead(state, job) and not _may_pass(state, job, cap):
         return 0
     lane = _lane(state, job)
     if lane in state["active"]:
@@ -245,7 +269,7 @@ class Lease:
         return env
 
     def _grab_v1(self, n: int, among: int) -> bool:
-        """Take free lock files until there are n. What is there already stays: only the head of the queue collects, so two can never block each other."""
+        """Take free lock files until there are n. What is there already stays. _try() sees to it that only one job at a time collects."""
         where = v1_dir()
         if not where:
             return True
@@ -284,6 +308,8 @@ class Lease:
             got = _grant(state, job, cap, self._grab_v1)
             if not got:
                 ahead = _ahead(state, job)
+                if ahead or _lets_pass(job):  # what the head keeps, nobody can pass it with, and two that collect could block each other for ever
+                    self._drop_v1()
                 return 0, ahead, MOST_NAP if _exclusive_runs(state) else min(NAP * (ahead + 1), MOST_NAP)  # a timing run wants quiet
             state["queue"].remove(job)
             job.pop("reserved", None)
