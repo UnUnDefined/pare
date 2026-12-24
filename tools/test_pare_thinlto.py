@@ -72,7 +72,8 @@ class Hooks(unittest.TestCase):
         r = self.of("fat")
         self.assertNotIn("OptimizerEarly FullLTOPostLink", r["hooks"])
         self.assertTrue(all(self.whole(r, c) for c in hooks.CALLERS))
-        self.assertEqual((r["x86 survey"]["functions"], r["hint records"]), (0, 0))  # a gap to close, see the report
+        self.assertEqual(r["x86 survey"]["functions"], 0)  # unified libevis.so closes x86 survey in Fat LTO
+        self.assertGreater(r["hint records"], 0)  # B2-T3 closed Fat-LTO hints via VectorizerStart
 
     def test_modules_compiled_at_once_write_the_same_as_one_by_one(self):
         """rustc optimizes the modules of a program in threads of one process, if it gets more than one job."""

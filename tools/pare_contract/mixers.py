@@ -995,6 +995,8 @@ def with_partial_words(t, x, p, facts):
                 break
         else:
             raise NoProgram("nobody counts the bytes")
+    if each is None:
+        raise NoProgram("nobody counts the bytes")
     top = each[1] + 1
     limit = next((n for n in range(1, EACH + 1) if n >= top and _below(t, each[0], n, facts)), None)
     if limit is None:
