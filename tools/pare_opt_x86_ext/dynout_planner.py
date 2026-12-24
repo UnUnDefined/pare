@@ -20,6 +20,7 @@ What comes out are `OptCandidate`s for the arbiter, or by `entries` lines of a p
 """
 import argparse
 import collections
+import dataclasses
 import hashlib
 import json
 import sys
@@ -41,6 +42,7 @@ APART = 4  # instructions that ask whether two areas are apart
 LATCH = 2  # counting and jumping, once for each block
 CURSOR = 1  # moving on, once for each eight elements
 CALL = 20  # instructions of a call of memcpy for a few bytes: the call, asking for the length, the moves, the way back
+ASKS = 2  # comparisons with their jumps in front of each block that is copied: fewer than 32 bytes? At least 16? See `lengthFirst` in the plugin
 HOOK = {"optimizer_early": "OptimizerEarly", "vectorizer_start": "VectorizerStart"}
 MOVES = (M.VMOVDQU, M.VMOVDQA, M.VMOVUPS, M.VMOVAPS, M.VMOVUPD, M.VMOVAPD, M.VMOVD, M.VMOVQ, M.MOV)
 NOT_PROVED = ["areas with `ask` false are apart, and with slack nobody has written to the output yet: LLVM's analyses in the plugin", "that LLVM compiles these pieces in their new place as it did alone",
@@ -81,8 +83,13 @@ def price(x, turn, spec, codes, slack=False):
         pieces = [len(dynout_isa.reached(codes[b["name"]])) for b in d["blocks"]]
         if mode == "copy":  # a turn is one byte
             return CostVector(x["steps"], pieces[0] / 16, LANES_ENTRY, 0, 16, (pieces[0] + LANES_ENTRY + x["steps"]) * BYTES_PER_INSTRUCTION, True, short_exit_uops=2)
-        calls = len(x["about"]["copies"])  # a turn is one of the loop around the calls
-        return CostVector(CALL * calls, max(pieces) * calls, 0, 0, 1, max(pieces) * calls * BYTES_PER_INSTRUCTION, False)
+        # A turn is one of the loop around the calls. Nothing stands in front of that loop. Every block pays for the questions about its length, and one that is too
+        # short or too long pays for them and then for its call. So that is what goes in vain, and nobody knows how often: a loop has to make enough turns that a
+        # few blocks of the right length can be expected. The plugin does not count them. It is the arbiter that leaves out loops that are known to be shorter.
+        calls = len(x["about"]["copies"])
+        asks, each = ASKS * calls, (max(pieces) + ASKS) * calls
+        first = CostVector(CALL * calls, each, asks, 0, 0, each * BYTES_PER_INSTRUCTION, False, short_exit_uops=asks)
+        return dataclasses.replace(first, min_turns=max(16, 2 * first.breakeven))
     w, code = spec["lanes"], codes[spec["name"]]
     streams = json.loads(d["text"])["streams"]
     each = LATCH + spent(code, STREAMS[:len(streams)], R.RSI if mode == "compact" else None)

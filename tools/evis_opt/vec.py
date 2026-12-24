@@ -103,7 +103,8 @@ def with_functions(ctx, one, where, workers, there, texts, only):
       fewer turns at once   are tried if the best number is not proved. A turn with a whole function in it needs many registers, and a wide block then more
                             stack than its proof knows
       what pays             is what pays for `planner.width`, but if `packs` holds for the turn the block must need a third of its steps. Timed on two loops:
-                            the inverse of a 2x2 matrix (13 for 20) was slower than the call, 0.8x to 0.9x, and that of a 4x4 matrix (56 for 178) 1.1x"""
+                            the inverse of a 2x2 matrix (13 for 20) was slower than the call, 0.8x to 0.9x, and that of a 4x4 matrix (56 for 178) 1.1x.
+                            Only where the block really has a function in it. A call that no turn makes is not in there, and says nothing about the loop"""
     from pare_opt_x86_ext import turns
     at, calling = lambda x: (x["function"], x["header"]), {}  # noqa: E731
     for c in ctx.regions:
@@ -115,8 +116,11 @@ def with_functions(ctx, one, where, workers, there, texts, only):
         entries, evidence, rows = one.make(ctx.contracts, where, workers=workers, only=lambda x: at(x) in some and only(x), force=force, **more, **_context.knowing(one.make, ctx))
         return entries, evidence, {at(r): r for r in rows}
 
+    def follows(r):
+        return bool(calling[at(r)]["metadata"].get("inlined_calls") or r["turn_proof"].get("callees"))
+
     def pays(r):
-        return (3 if at(r) in packed else 2 if r["forks"] else 1.5) * r["cost"] <= r["steps"] and r["steps"] - r["cost"] >= 4
+        return (3 if at(r) in packed and follows(r) else 2 if r["forks"] else 1.5) * r["cost"] <= r["steps"] and r["steps"] - r["cost"] >= 4
 
     out = []
     if rest := there - set(calling):
@@ -195,7 +199,11 @@ def why_not(region, name):
 def inside(region, contract, about, text):
     """(evidence, None) or (None, why not), as `planner.check`. The contract of a function runs where it is called, on the memory of the turn and on what
     the caller passes, and both solvers are asked about the whole turn. So nothing has to be summed up. What the function takes for granted on entry
-    is not used. Operations on numbers stay in their order, because the blackboard of the loop does not see whether the function looks at bits of a NaN."""
+    is not used. Operations on numbers stay in their order, because the blackboard of the loop does not see whether the function looks at bits of a NaN.
+
+    A function that `why_not` has something against is not followed. Its call stays an effect of the loop, and then `run` wants a proof that no turn makes it, as
+    `planner.check` does for every call. Loops over iterators have such calls, on a way out that is never taken. If all calls are of that sort, no function is
+    in the turn, and what is asked is what `planner.check` asks."""
     from evis_contract import summary_verify
     from pare_contract import schema, verify
     from pare_opt_x86_ext import machine, planner
@@ -253,15 +261,19 @@ def inside(region, contract, about, text):
         if region.contract != contract or not region.usable:
             raise planner.No("the contract is not complete")
         planner.defined(contract)
-        functions = {}
+        functions, nodes = {}, contract["body"]["nodes"]
         for name in dict.fromkeys(e["callee"] for e in contract["effects"] if e["kind"] == "fn_call"):
-            if why := why_not(region, name):
-                raise planner.No(f"a turn calls {why}")
-            functions[name] = summary_verify.vouch(region, name).child
+            if (why := why_not(region, name)) is None:
+                functions[name] = summary_verify.vouch(region, name).child
+            elif any(nodes[e["guard"]].get("v") == "1" for e in contract["effects"] if e["kind"] == "fn_call" and e["callee"] == name):
+                raise planner.No(f"a turn calls {why}")  # each of them does, and no solver has to be asked
         with verify.one_builder():
-            facts = Check(contract, about, text).run()
+            facts = (Check if functions else planner.Check)(contract, about, text).run()
         r = region.settled()
-        if problems := r.check().problems:
+        # As in `planner.check`: what is wrong with the contract of something that no turn runs does not matter. What is followed has to be right.
+        followed = tuple(f"effect {i}: " for i, e in enumerate(r.contract["effects"]) if e["kind"] == "fn_call" and e["callee"] in functions)
+        unused = {p for p in r._child_problems() if not p.startswith(followed)}
+        if problems := [p for p in r.check().problems if p not in unused]:
             raise planner.No("the contract does not hold: " + "; ".join(problems[:2]))
         return {**facts, "region": r.id, "contract": r.digest, "callees": [{"function": f.contract["metadata"]["function"], "digest": f.deep(), "in": "its own contract"} for f in functions.values()]}, None
     except planner.No as e:
@@ -318,9 +330,13 @@ def moving():
 
       EVIS_DYNOUT_COMPACT   (0)  elements that are kept go next to each other. 13 times as fast if data keeps half of them, and 0.76 to 0.86 times if it keeps one in
                                  twenty, which nobody knows beforehand
-      EVIS_DYNOUT_COPIES    (1)  copies of areas that may overlap, blocks that are copied, and texts in which some elements become several (escapes).
-                                 The last ones lose about 10% if every tenth element is unusual"""
-    return {*(["compact"] if _context.switch("EVIS_DYNOUT_COMPACT", False) else []), *(["expand", "copy", "blocks"] if _context.switch("EVIS_DYNOUT_COPIES", True) else [])}
+      EVIS_DYNOUT_COPIES    (0)  copies of areas that may overlap, and texts in which some elements become several (escapes). The last ones lose about 10% if every
+                                 tenth element is unusual
+      EVIS_DYNOUT_BLOCKS    (0)  blocks that a loop copies with memcpy or memmove, 16 to 31 bytes in place. Any other length pays for the question and then for the call
+
+    None of them unless somebody asks for it. What they gain depends on the data, and each costs its function something for certain: a function with a kernel gets no
+    hints, see `arbiter`. Decompressors have lost more by that than the short copies gave them."""
+    return {mode for name, modes in (("COMPACT", ("compact",)), ("COPIES", ("expand", "copy")), ("BLOCKS", ("blocks",))) if _context.switch(f"EVIS_DYNOUT_{name}", False) for mode in modes}
 
 
 def surveyed_by(ctx, survey, family, planner, workers, wanted=lambda x: True, **more):

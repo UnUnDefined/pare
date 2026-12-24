@@ -23,13 +23,16 @@ HEAVY_ENTRY, HEAVY_TURNS = 24, 32          # an entry that costs more than the f
 PEEL = 8                                   # turns as before in front of a kernel whose loop may end early
 SHORT_EXIT, SHORT_EXIT_NESTED = 12, 10     # what a run may pay that ends within these turns
 CODE_MAX, CODE_BIG = 160, 128              # bytes: only outlined above the first, a small malus above the second
+COPIES_MAX = 1620                          # bytes of peeled turns, which stay in line whatever is outlined. LLVM at -O3 peels no further than to 300 instructions with the
+                                           # loop itself: that leaves 270 for nine copies, of `adapters.BYTES_PER_INSTRUCTION` each
 CHEAP_EXIT = 2                             # one test of the length and its branch
 IDLE_MIN, STATES_MIN = 64, 2               # parsers: bytes skipped, branchy states replaced
 # and when they try again. A try that skips fewer than `long` bytes is the last one until the loop begins anew. After a longer one the loop makes `again` turns as
 # before and then comes back to the gate. So whoever fails pays once, and everybody else has skipped so many bytes for each try.
 AGAIN_MIN, LONG_MIN = 8, 16
-# seq_subset_scan: bytes skipped. Few are enough where the test for them is short: a range, up to three bytes that stop it, one table of nibbles, the sign.
-IDLE_SHORT_TEST, IDLE_LONG_TEST, SHORT_TESTS = 10, 32, {"range", "eq1", "eq2", "eq3", "nib", "sign"}
+# seq_subset_scan: bytes skipped. Few are enough where the test for them is short: a range, up to three bytes that stop it, one table of nibbles, the sign. With a longer one
+# it takes as many as for a parser, and for the same reason: a small set makes short tokens, and those end before the search has paid for its entry.
+IDLE_SHORT_TEST, IDLE_LONG_TEST, SHORT_TESTS = 10, IDLE_MIN, {"range", "eq1", "eq2", "eq3", "nib", "sign"}
 SCAN_PEEL = 4                              # and turns as before in front of it if data can end the loop. A short text is a token there, not a short input
 SCORE_CAP, VERSION_BAR = 16.0, 2.0         # a kernel that scores less than the second leaves the loop to `hints:version`
 
@@ -85,6 +88,13 @@ def one_test(c):
     return "reductions" not in c.params or loop.depth < 2 or cost.short_exit_uops <= CHEAP_EXIT
 
 
+def heavy_entry(c):
+    """Uops from which on an entry is only worth it for `HEAVY_TURNS` turns. A reduction in line gets no more than a short run may pay: it has to put its lanes together
+    again behind the loop, each time, and it stands in functions that fold a handful of elements and are called from hot loops. `depth` does not see those: it only
+    counts the loops of the function itself (4 lanes: an entry of 19 uops for 16 turns)."""
+    return SHORT_EXIT if "reductions" in c.params and not c.cost.outlined else HEAVY_ENTRY
+
+
 def length_first(c):
     """What is wrong with a kernel of LENGTH_FIRST"""
     cost, loop, most = c.cost, c.loop, most_in_front(c)
@@ -114,7 +124,7 @@ def gates(c):
     turns, why = needed_turns(cost), []
     if loop.max_turns is not None and loop.max_turns < turns:
         why.append(f"the loop never makes more than {loop.max_turns} turns")
-    if cost.entry_overhead_uops > HEAVY_ENTRY and turns < HEAVY_TURNS:
+    if cost.entry_overhead_uops > heavy_entry(c) and turns < HEAVY_TURNS:
         why.append(f"an entry of {cost.entry_overhead_uops:g} uops is too much for {turns} turns")
     nested_short = cost.short_exit_uops if one_test(c) and cost.short_exit_uops is not None else cost.short_exit
     if cost.entry_overhead_uops > HEAVY_ENTRY and nested and cost.peel_turns < PEEL and nested_short > SHORT_EXIT_NESTED:
@@ -142,8 +152,10 @@ def gates(c):
         why.append(f"{loop.states_replaced or 0} states with branches are replaced, {STATES_MIN} needed")
     out.append(Gate("short_runs", not why, "; ".join(why) or "short runs are as fast as before"))
 
-    big = cost.code_size_bytes > CODE_MAX and not cost.outlined and loop.function_loops > 1
-    out.append(Gate("code_size", not big, f"{cost.code_size_bytes} bytes {'outlined' if cost.outlined else 'inline'} in a function with {loop.function_loops} loops"))
+    copies = cost.outlined and cost.peel_turns > 0  # then `code_size_bytes` is what stays in the function: these copies and the way to the kernel
+    big = cost.code_size_bytes > (COPIES_MAX if copies else CODE_MAX) and (copies or not cost.outlined) and loop.function_loops > 1
+    where = f"in line for {cost.peel_turns} copies of a turn" if copies else "outlined" if cost.outlined else "inline"
+    out.append(Gate("code_size", not big, f"{cost.code_size_bytes} bytes {where} in a function with {loop.function_loops} loops"))
 
     taken = loop.llvm_vectorized and kind not in BEATS_LLVM and not (kind == "vec_lanes" and loop.tables)
     out.append(Gate("llvm_vectorized", not taken, "LLVM makes vector code of this loop by itself" if taken else "LLVM leaves it scalar" if not loop.llvm_vectorized else "vector code of LLVM is known to be slower here"))

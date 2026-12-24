@@ -5,7 +5,7 @@
 
     Shipped    `evis rustc` compiles one program with a loop for each engine: survey, contracts, proofs, arbiter, plan, second pass. Each of these loops is lowered, and the
                program prints what it prints without us
-    Choices    EVIS_DYNOUT_COMPACT, EVIS_DYNOUT_COPIES, EVIS_PARSER_BITS
+    Choices    EVIS_DYNOUT_COMPACT, EVIS_DYNOUT_COPIES, EVIS_DYNOUT_BLOCKS, EVIS_PARSER_BITS
     Sanitized  survey and lowering of the same program by the plugin with ASan and UBSan
     Keys       what a proof is remembered under: any change of any file that proves is noticed, and what an instruction means does not depend on who was imported first
     Library    what libevis.so exports, and that both readers of a plan refuse the same entries
@@ -151,7 +151,7 @@ fn numbers(r: &mut Some_, n: usize, most: usize) -> Vec<u8> {
 }
 """
 RUSTC = ["--edition=2021", "--crate-type=bin", "--crate-name=waveg", "-Copt-level=3", "-Ctarget-cpu=x86-64-v3", "-Ctarget-feature=+pclmulqdq", "-Ccodegen-units=1", "--cap-lints=allow"]
-ON = {"EVIS_DYNOUT_COMPACT": "1", "EVIS_PARSER_BITS": "1"}
+ON = {"EVIS_DYNOUT_COMPACT": "1", "EVIS_DYNOUT_COPIES": "1", "EVIS_PARSER_BITS": "1"}
 # loop -> (kind of its entry, what has to stand in there)
 WANT = {
     "subset_token": ("seq_subset_scan", lambda p: p["copy"] == "none" and p["peel"] >= 4),
@@ -262,17 +262,19 @@ class Shipped(unittest.TestCase):
 
 class Choices(unittest.TestCase):
     def modes(self, **env):
-        with _context.environment(**{**dict.fromkeys((*ON, "EVIS_DYNOUT_COPIES")), **env}):
+        with _context.environment(**{**dict.fromkeys((*ON, "EVIS_DYNOUT_BLOCKS")), **env}):
             made = vec.candidates(shipped()[1] / "contracts", shipped()[1] / "survey", int(os.environ.get("EVIS_WORKERS", "1")))
         return {c.params["dynout"]["mode"] for c in made if "dynout" in c.params}
 
     def test_cursors(self):
-        self.assertEqual(self.modes(), {"copy", "expand"})  # filters lose if data keeps little, so nobody gets them without asking
-        self.assertEqual(self.modes(EVIS_DYNOUT_COMPACT=1), {"copy", "expand", "compact"})
-        self.assertEqual(self.modes(EVIS_DYNOUT_COPIES=0), set())
-        self.assertEqual(self.modes(EVIS_DYNOUT_COMPACT=1, EVIS_DYNOUT_COPIES=0), {"compact"})
-        for bad in ("yes", "2", " 1"):
-            self.assertRaises(SystemExit, self.modes, EVIS_DYNOUT_COMPACT=bad)
+        self.assertEqual(self.modes(), set())  # each of them loses with some data, so nobody gets one without asking
+        self.assertEqual(self.modes(EVIS_DYNOUT_COPIES=1), {"copy", "expand"})
+        self.assertEqual(self.modes(EVIS_DYNOUT_COMPACT=1), {"compact"})
+        self.assertEqual(self.modes(EVIS_DYNOUT_COMPACT=1, EVIS_DYNOUT_COPIES=1), {"copy", "expand", "compact"})
+        self.assertNotIn("copy", self.modes(EVIS_DYNOUT_BLOCKS=1))  # a switch of its own
+        for name in ("COMPACT", "COPIES", "BLOCKS"):
+            for bad in ("yes", "2", " 1"):
+                self.assertRaises(SystemExit, self.modes, **{f"EVIS_DYNOUT_{name}": bad})
 
     def test_parser_bits(self):
         kinds = {}
