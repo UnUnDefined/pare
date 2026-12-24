@@ -15,6 +15,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
@@ -25,7 +26,7 @@ PLUGIN = ROOT / "llvm-plugin"
 os.environ["EVIS_PLUGIN"] = str(BASE / "libevis.so")  # `kernels.survey` asks it which sources a survey is from
 
 from evis_opt import arbiter, plan_schema  # noqa: E402
-from pare_contract import schema  # noqa: E402
+from pare_contract import schema, verify  # noqa: E402
 from pare_opt_x86_ext import dynout_isa, dynout_planner, dynout_proofs, kernels, planner, proofs  # noqa: E402
 from pare_x86_core import elf, solver  # noqa: E402
 
@@ -1120,6 +1121,224 @@ class Spoiled(unittest.TestCase):
         for a, b in ((before.replace("push rcx", "nop"), after), (before, after.replace("pop rcx\n    pop rax", "pop rax\n    pop rcx")), (before, after.replace("vzeroupper", "nop"))):
             with self.assertRaises(solver.Reject):
                 dynout_proofs.wide_queries(code(kernel, a, b))
+
+
+def witnesses():
+    """Loops for which this engine once did something else than they do, or had a proof for something else. See `Witnesses`."""
+    small = "  %tt = trunc i64 %t to i8\n  %k = icmp ult i8 %x, %tt\n"
+    kept = "  br i1 %k, label %yes, label %back\nyes:\n"
+    back = "  %c1 = add nuw i64 %c, 1\n  br label %back\nback:\n  %cn = phi i64 [ %c, %loop ], [ %c1, %yes ]"
+    either = "  br i1 %k, label %yes, label %no\nno:\n  %i2 = mul i64 %i, 2\n  %i3 = add i64 %i2, 4096\n" + put(8, "%x", "%i3", k="r") + "  br label %back\nyes:\n" + put(8, "%x") + back.replace("[ %c, %loop ]", "[ %c, %no ]")
+    grow = ("fast:\n{}  %c1 = add nuw i64 %c, {}\n  br label %back\nslow:\n{}  %c3 = add nuw i64 %c, {}\n  br label %back\nback:\n  %cn = phi i64 [ %c1, %fast ], [ %c3, %slow ]")
+    words = lambda way, n: "".join(f"  %{way}{j} = add nuw i64 %c, {4 * j}\n  %o{way}{j} = getelementptr inbounds i8, ptr %q, i64 %{way}{j}\n  store i32 %x, ptr %o{way}{j}, align 1\n" for j in range(n))  # noqa: E731
+    passes = lambda name, first: f"""define i64 @{name}(ptr noalias noundef %p, i64 noundef %n, ptr noalias noundef %q, i64 noundef %t, i64 noundef %cap) #0 {{
+entry:
+  %buf = alloca [64 x i32], align 4
+  %some = icmp ne i64 %n, 0
+  br i1 %some, label %outer, label %{first}
+outer:
+  %pass = phi i64 [ 0, %entry ], [ 1, %again ]
+  %is.first = icmp eq i64 %pass, 0
+  %lim = select i1 %is.first, i64 %n, i64 %cap
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %outer ], [ %next, %back ]
+  %c = phi i64 [ 0, %outer ], [ %cn, %back ]
+{element(32)}  %tt = trunc i64 %t to i32
+  %k = icmp ult i32 %x, %tt
+{kept}{put(32, "%x", array="%buf")}{back}
+  %next = add nuw i64 %i, 1
+  %more = icmp ult i64 %next, %lim
+  br i1 %more, label %loop, label %after
+after:
+  br i1 %is.first, label %again, label %end
+again:
+  br label %outer
+none:
+  ret i64 0
+end:
+  %at12 = getelementptr inbounds i32, ptr %buf, i64 12
+  %r = load i32, ptr %at12, align 4
+  %rr = zext i32 %r to i64
+  ret i64 %rr
+}}
+"""  # noqa: E731
+    return {
+        # P0-1: q[c] is written before p[i] is read, and they may be the same byte
+        "late.scribble": shape("late.scribble", CURSOR, put(8, "99") + element(8) + "  %k = icmp ne i8 %x, 99\n  %kk = zext i1 %k to i64\n  %cn = add nuw i64 %c, %kk", back="loop", alias=""),
+        "late.keep": shape("late.keep", CURSOR, element(8) + small + kept + put(8, "77") + "  %y = load i8, ptr %ax, align 1\n  store i8 %y, ptr %o, align 1\n" + back, alias=""),
+        # P0-2: the second pass finds in %buf what the first one has left there. In `circle` LLVM sees no loop around the filter
+        "passes": passes("passes", "none"), "circle": passes("circle", "again").replace("[ 1, %again ]", "[ %which, %again ]").replace("again:\n", "again:\n  %which = phi i64 [ 0, %entry ], [ 1, %after ]\n").replace("%is.first, i64 %n,", "%is.first, i64 40,"),
+        # P0-4: the output is made of %q, and its address is that of %p
+        "number": shape("number", CURSOR, element(8, array="%q") + small + kept + "  %pi = ptrtoint ptr %p to i64\n  %qi = ptrtoint ptr %q to i64\n  %far = sub i64 %pi, %qi\n  %at = add i64 %far, %c\n" + put(8, "%x", "%at") + back),
+        "pointer": shape("pointer", CURSOR, element(8) + small + kept + "  %qi = ptrtoint ptr %q to i64\n  %at = add i64 %qi, %c\n  %o = inttoptr i64 %at to ptr\n  store i8 %x, ptr %o, align 1\n" + back),
+        # P0-5: a promise that only makes poison, and a freeze of what may have no value
+        "promise": keep(8, "promise").replace("i64 noundef %t", "i64 %t"),
+        "frozen": keep(8, "frozen").replace("  %tt = ", "  %f = freeze i8 %x\n  %tt = ").replace("icmp ult i8 %x", "icmp ult i8 %f"),
+        "no.value": shape("no.value", CURSOR, element(8) + small + "  %tx = trunc i64 %t to i8\n  %s = shl i8 %x, %tx\n  %f = freeze i8 %s\n" + kept + put(8, "%f") + back),
+        # P0-6: what is not kept goes somewhere else
+        "rejected": shape("rejected", CURSOR, element(8) + small + either),
+        # P0-7: the cursor and the number of the turn are not the same
+        "in.place": shape("in.place", CURSOR, element(8) + small + kept + put(8, "%x", "%i") + back),
+        "two.places": shape("two.places", CURSOR, element(8) + small + kept + put(8, "-86", k="1") + put(8, "%x", "%i") + back),
+        # P0-8: a cursor that moves by 16, or by 20
+        "words": shape("words", CURSOR, element(32) + "  %tt = trunc i64 %t to i32\n  %k = icmp eq i32 %x, %tt\n  br i1 %k, label %slow, label %fast\n" + grow.format(words("f", 4), 16, words("s", 5), 20)),
+        # P1: a switch with two edges to the loop
+        "switch.in": keep(8, "switch.in").replace("  %some = icmp ne i64 %n, 0\n  br i1 %some, label %loop, label %none\n", "  switch i64 %n, label %loop [\n    i64 0, label %none\n    i64 77, label %loop\n  ]\n").replace("%entry ]", "%entry ], [ BEGIN, %entry ]"),
+    }
+
+
+def begun_twice(text):
+    """The phis of a loop that is entered over two edges name the block in front twice, with the same value"""
+    return re.sub(r"\[ (\S+), %entry \], \[ BEGIN, %entry \]", r"[ \1, %entry ], [ \1, %entry ]", text)
+
+
+class Witnesses(unittest.TestCase):
+    """The findings of the review of 2026-12-24, each with a loop that shows it"""
+
+    @classmethod
+    def setUpClass(cls):
+        loops = {k: begun_twice(v) for k, v in witnesses().items()}
+        cls.text, _ = module(keep(8), fresh_room(32), *loops.values(), ALLOC, MEMCPY), shared()
+        cls.found, rows, cls.folder = planned("witnesses", cls.text)
+        cls.rows = {r["function"]: r for r in rows}
+        cls.contracts = {planner.key(c)[0]: c for c in schema.load(cls.folder / "contracts", check=False).contracts if c["kind"] == "loop"}
+        (m,) = kernels.survey(cls.folder / "survey/dynout")
+        cls.path, cls.loops = m["blocks"], {x["function"]: (x, m["turns"].get(x.get("turn"))) for x in m["loops"]}
+        cls.now, cls.log = lowered(cls.folder, cls.found)
+        cls.libs = library(cls.folder, "scalar", cls.text, "verify"), library(cls.folder, "fast", counted(cls.now))
+        cls.blocks = ctypes.c_int64.in_dll(cls.libs[1], "blocks")
+
+    def claimed(self, name, contract=None, change=lambda c, d: None):
+        """What `check` says to the turn of one loop and the contract of another"""
+        x, t = self.loops[name]
+        about, text, c = json.loads(json.dumps(x["about"])), json.loads(t["text"]), json.loads(json.dumps(self.contracts[contract or name]))
+        for d in (about, text):
+            change(c, d)
+        return dynout_proofs.check(c, about, json.dumps(text))
+
+    def same(self, name, begin, memory, *args):
+        """How many fast blocks ran, if both libraries do the same"""
+        out = []
+        for lib in self.libs:
+            begin()
+            self.blocks.value = 0
+            out.append((function(lib, name)(*args), memory.all()))
+        self.assertEqual(*out, (name, args[1:]))
+        return self.blocks.value
+
+    def test_all_that_is_planned_is_lowered(self):
+        self.assertEqual([x for x in self.log if x["action"] != "lowered"], [])
+
+    def test_p01_reads_after_it_writes(self):
+        a = Arena(2)
+        for name in ("late.scribble", "late.keep"):
+            self.assertEqual(self.rows[name]["why"], "")
+            ran = 0
+            for far in (0, 1, -1, -8, 64, -64, 300, -300):
+                for data_ in (bytes([1] + [99] * 40), bytes(range(1, 101)), bytes([99, 5] * 60)):
+                    ran += (blocks := self.same(name, lambda: a.put(data_, 1000), a, p := a.at + a.size - 1000 - len(data_), len(data_), p + far, 100, 0))  # noqa: B023
+                    self.assertEqual(blocks > 0, abs(far) >= len(data_), (name, far))
+            self.assertGreater(ran, 10)
+            facts, why = self.claimed(name, change=lambda c, d: d.update(rereads=False))
+            self.assertIsNone(facts)
+            self.assertIn("after writing", why)
+        self.assertIsNone(self.claimed("keep8", change=lambda c, d: d.update(rereads=True))[1])  # costs a wider question in front, and is not wrong
+
+    def test_p02_a_loop_that_is_reached_again(self):
+        p = Arena(1)
+        for name in ("passes", "circle"):
+            self.assertEqual((self.rows[name]["why"], self.rows[name]["slack"]), ("", False), name)
+            xs = [i if i % 2 else 1000 for i in range(64)]
+            at = p.put(packed(xs, 32))
+            self.assertGreater(self.same(name, lambda: None, p, at, 40, 0, 100, 25), 0)
+            self.assertEqual(function(self.libs[1], name)(at, 40, 0, 100, 25), 25)  # element 12, which only the first pass writes
+
+    def test_p03_no_memory(self):
+        end, p, q = ctypes.c_void_p.in_dll(shared(), "arena_end"), Arena(1), Arena(1)
+        self.assertTrue(self.rows["fresh32"]["slack"])
+        at = p.put(packed([200] * 32, 32))
+        end.value = 4 * 32  # so 32 elements are at address 0
+        self.assertEqual(self.same("fresh32", lambda: q.put(b""), q, at, 32, q.at, 100, 32), 0)
+        x, t = self.loops["fresh32"]
+        spec = next(b for b in t["blocks"] if isinstance(b, dict))["entrance_slack"]
+        body, turn = proofs.functions(self.path)[spec["name"]], dynout_proofs.turn_of(t["text"])
+        bad, n = re.subn(r"icmp ne i64 (%\d+), 0", r"icmp ne i64 \1, 1", body)
+        self.assertEqual(n, 1)
+        self.assertEqual([answers([q for q in dynout_proofs.entrance_queries(turn, spec, b, True) if q[0] == "memory"]) for b in (body, bad)], [PROVED, SPOILED])
+
+    def test_p04_numbers_and_pointers(self):
+        self.assertIn("inttoptr", self.loops["pointer"][0].get("why", ""))
+        x, _ = self.loops["number"]
+        self.assertEqual([s["ask"] for s in x["about"]["streams"]], [True])
+        self.assertEqual(self.rows["number"]["why"], "")
+        fast, a = self.now[self.now.index("@number("):].split("\n}\n")[0], Arena(1)
+        self.assertNotRegex(fast, r"getelementptr i8, ptr %p\b")  # %p has nothing to do with these addresses
+        for far in (1, 5, -1, 200):
+            blocks = self.same("number", lambda: a.put(bytes(range(100)), 1000), a, a.at + a.size - 1100 + far, 100, a.at + a.size - 1100, 90, 0)  # noqa: B023
+            self.assertEqual(blocks > 0, far in (-1, 200))
+
+    def test_p05_undef_and_poison(self):
+        def promised(c, d):
+            (x,) = [x for x in c["live_ins"] if x["kind"] == "argument" and x["arg"] == 3]
+            self.assertFalse(x["noundef"])
+            x["range"] = ["0", "100"]
+        self.assertEqual(self.rows["promise"]["why"], "")  # the plugin leaves out a range that only makes poison. Nobody has to rely on that
+        facts, why = self.claimed("promise", change=promised)
+        self.assertIsNone(facts)
+        self.assertRegex(why, r"undef or poison: live-in \d+ has range without noundef")
+        self.assertIn("a freeze of", self.loops["no.value"][0].get("why", ""))
+
+        def unmarked(c, d):
+            for n in c["body"]["nodes"]:
+                if "maybe_undef" in n.get("f", ()):
+                    n["f"] = [f for f in n["f"] if f != "maybe_undef"]
+        facts, why = self.claimed("frozen", change=unmarked)
+        self.assertIsNone(facts)
+        self.assertIn("is not marked", why)
+        for block in re.findall(r"^evis\.fast\d*:.*?(?=^\S)", self.now, re.M | re.S):  # each load of the fast loops is frozen, and nobody uses it before
+            loads = [x for x, at in re.findall(r"(%\S+) = load <\d+ x i\d+>, ptr (%\S+),", block) if not re.search(rf"{re.escape(at)} = .*@evis\.", block)]  # but those of our own tables
+            self.assertTrue(loads, block)
+            for x in loads:
+                self.assertEqual(len(re.findall(rf"{re.escape(x)}\b", block)), 2, block)
+                self.assertRegex(block, rf"= freeze <\d+ x i\d+> {re.escape(x)}\n")
+
+    def test_p06_what_is_not_kept(self):
+        facts, why = self.claimed("keep8", "rejected")
+        self.assertIsNone(facts)
+        self.assertIn("does not mention", why)
+
+    def test_p07_cursor_and_turn(self):
+        def counts(c, d):  # says that the output begins where the counter stands
+            root = d["nodes"][d["out"]["root"]]
+            root["a"] = [d["slots"][0]["first"] if a == d["cursors"][0]["first"] else a for a in root["a"]]
+        for contract, change, want in (("in.place", counts, "does not follow a cursor"), ("in.place", lambda c, d: None, "does not mention"), ("two.places", counts, "does not follow a cursor"), ("two.places", lambda c, d: None, "does not mention")):
+            facts, why = self.claimed("keep8", contract, change)
+            with self.subTest(contract=contract, want=want):
+                self.assertIsNone(facts)
+                self.assertIn(want, why)
+
+    def test_p08_a_long_step(self):
+        self.assertIsNone(self.claimed("words")[1])
+        x, t = self.loops["words"]
+        self.assertEqual([(c["step"], c["most"]) for c in x["about"]["cursors"]], [(16, 20)])
+        with verify.one_builder():
+            check = dynout_proofs.Check(self.contracts["words"], x["about"], t["text"])
+            below = lambda n: check.sure(check.b.ult(check.j, check.b.const(64, n)))  # noqa: E731
+            self.assertEqual([below(n) for n in (8 * dynout_proofs.MOST, dynout_proofs.farthest(16, 20))], [False, True])
+        spec = next(b for b in t["blocks"] if isinstance(b, dict))["entrance"]
+        every = lambda: list(dynout_proofs.entrance_queries(dynout_proofs.turn_of(t["text"]), spec, proofs.functions(self.path)[spec["name"]]))  # noqa: E731
+        ask = lambda: [q for q in every() if q[0] == "cursors"]  # noqa: E731
+        self.assertEqual((len(ask()), answers(every())), (1, PROVED))
+        with mock.patch.object(dynout_proofs, "farthest", lambda step, most: 8 * dynout_proofs.MOST):  # what was taken for granted before
+            self.assertEqual(answers(ask()), SPOILED)
+        self.assertIsNone(self.claimed("words", change=lambda c, d: d["cursors"][0].update(most=65))[0])
+
+    def test_two_edges_to_the_loop(self):
+        p, q = Arena(1), Arena(1)
+        self.assertEqual(self.rows["switch.in"]["why"], "")
+        for n in (77, 100):
+            self.assertGreater(self.same("switch.in", lambda: q.put(b""), q, p.put(bytes(range(n))), n, q.at, 50, 0), 0)  # noqa: B023
 
 
 class Mutants(unittest.TestCase):

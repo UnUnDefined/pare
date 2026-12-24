@@ -44,6 +44,7 @@ CALL = 20  # instructions of a call of memcpy for a few bytes: the call, asking 
 HOOK = {"optimizer_early": "OptimizerEarly", "vectorizer_start": "VectorizerStart"}
 MOVES = (M.VMOVDQU, M.VMOVDQA, M.VMOVUPS, M.VMOVAPS, M.VMOVUPD, M.VMOVAPD, M.VMOVD, M.VMOVQ, M.MOV)
 NOT_PROVED = ["areas with `ask` false are apart, and with slack nobody has written to the output yet: LLVM's analyses in the plugin", "that LLVM compiles these pieces in their new place as it did alone",
+              "that the plugin freezes what it loads and what comes from outside, once for all uses: undef and poison are numbers for the proofs",
               "the branches around them, the copy of the loop and the values behind it: tested with compiled loops"]
 
 

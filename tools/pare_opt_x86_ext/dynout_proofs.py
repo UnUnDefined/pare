@@ -9,8 +9,9 @@ have to agree to everything. `dynout_planner.py` asks for them, loop by loop.
             whatever the data is, as long as the guards hold. `check`
   entrance  VC-1. The conditions in front, read from the LLVM IR that the plugin emits. For every turn that the fast loop may do, however far the
             data has moved the cursors by then, every guard holds; all bytes that are written lie in the area that was compared with
-            the others; no turn reads what a turn before it has written, also if a filter writes into its own input; nothing wraps around.
-            With slack, the output lies in the memory that it was given. `entrance`
+            the others; no turn reads what a turn before it has written, also if a filter writes into its own input; if a turn reads after it has written
+            (`rereads`), input and output have nothing in common; no cursor goes further than D0 takes for granted; nothing wraps around.
+            With slack, there is memory, and the output lies in it. `entrance`
   front     The machine code that loads W elements and asks who is kept: bit i of the mask is `when` of turn i. `front`
   unit      VC-2. The machine code that puts eight elements side by side, with the table that it was compiled with, for each of the 256 masks
             by itself: it returns their number, the output begins with the elements that are kept, and no byte behind them has changed.
@@ -22,9 +23,11 @@ have to agree to everything. `dynout_planner.py` asks for them, loop by loop.
   wide      VC-4. The kernel for blocks from 4 bytes on, by induction over its loop, and that the function around it gives back the registers
             that preserve_most promises. The kernel for copies within one area is that of `proofs.copy`. `wide`
 
+Values are numbers in all of this, and in LLVM some are undef or poison. `undefined` asks pare_alive2/noundef_gate.py whether a contract may be read like that.
+
 Not proved: that areas with `ask` false are apart and that nobody has written to the memory of `freshRoom` (LLVM's analyses in the plugin), that LLVM
-compiles these pieces in their place to what it makes of them alone, and what `lower` does around them. `tools/test_evis_vec_dynout.py` runs
-compiled loops for that reason.
+compiles these pieces in their place to what it makes of them alone, that the plugin freezes what it loads and what comes from outside, and what `lower`
+does around them. `tools/test_evis_vec_dynout.py` runs compiled loops for that reason.
 """
 import hashlib
 import json
@@ -40,6 +43,7 @@ if str(ROOT / "tools") not in sys.path:
 
 import iced_x86 as iced  # noqa: E402
 import z3 as z  # noqa: E402
+from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import region as regions, verify  # noqa: E402
 from pare_opt_parsers import proofs as parsers  # noqa: E402
 from pare_opt_x86_ext import dynout_isa, kernels, machine, planner, proofs, turns  # noqa: E402
@@ -54,6 +58,14 @@ HERE = (*proofs.HERE, Path(__file__), Path(proofs.__file__), Path(dynout_isa.__f
 SIZES = {1: 16, 2: 8, 4: 8}  # bytes of an element -> elements in one vector
 AROUND = 16  # bytes in front of an output that a proof watches
 GROWTH = 4
+FAR = 64  # units that one turn may move a cursor by: `expand` in the plugin
+
+
+def farthest(step, most):
+    """No cursor has moved by so many units when a turn begins that the fast loop looks at: that is behind at most MOST turns of the usual kind, and in a block of at
+    most 32 turns, each of which may still turn out to be of another kind. `entrance_queries` proves it, and `Check` uses it."""
+    require(0 <= step <= most <= FAR, "a step that is longer than the longest one, or a cursor that goes far")
+    return step * MOST + most * 32 + 1
 
 
 def text_of(d):
@@ -107,23 +119,19 @@ class Areas(planner.Areas):
             if x.op == "const":
                 return "stream", k, turns.signed(x.val, 64)
         root, stride = at(d["out"]["root"]), d["out"]["stride"]
-        moved = [b.scale(self.said.k, stride)]
-        if d["cursors"] and self.c.step and stride % self.c.step == 0:
-            moved.append(b.scale(self.said.j, stride // self.c.step))
-        for far in moved:
-            x = tidy(b.sub(addr, b.add(root, far)))
-            if x.op == "const":
-                return "out", 0, turns.signed(x.val, 64)
-            if d["mode"] == "copy" and self.c.sure(b.eq(b.add(x, at(d["distance"])), b.const(64, 0))):
-                return "source", 0, 0
+        x = tidy(b.sub(addr, b.add(root, b.scale(self.said.j, stride // self.c.step) if self.c.follows else b.scale(self.said.k, stride))))
+        if x.op == "const":
+            return "out", 0, turns.signed(x.val, 64)
+        if d["mode"] == "copy" and self.c.sure(b.eq(b.add(x, at(d["distance"])), b.const(64, 0))):
+            return "source", 0, 0
         raise No("a turn uses memory that the plugin does not mention")
 
     def where(self, guard, addr):
-        """`place`, or None if only turns of another kind get here, which the loop does itself"""
+        """`place`, or None if only turns of another kind get here and the loop does those itself. In a compaction nobody does them again: what they do has to be known."""
         try:
             return self.place(addr)
         except No:
-            if self.c.sure(self.b.implies(guard, self.b.inv(self.c.when))):
+            if self.t.d["mode"] == "expand" and self.c.sure(self.b.implies(guard, self.b.inv(self.c.when))):
                 return None
             raise
 
@@ -139,6 +147,9 @@ class Areas(planner.Areas):
             return b.sym("source", 8)
         if kind != "stream":
             raise No("a turn reads what the loop writes")
+        # The value is that from before the turn. If the output may lie on the input, that is only right in front of the first store, or if the entrance asks for more.
+        if self.t.streams[k]["ask"] and not self.t.d["rereads"] and any(not self.c.sure(b.inv(b.and_(guard, g))) for g, _, _ in self.stores):
+            raise No("a turn reads what may be the output after writing to it")
         self.within(self.t.streams[k], off, n)
         self.did.append((k, off, n, guard))
         return self.glue([(self.said.byte(k, off + i), 0) for i in range(n)])
@@ -179,9 +190,12 @@ class Check(planner.Check):
         if len(steps) > 1 or d["mode"] == "compact" and steps != {(1, 1)}:
             raise No("cursors that do not keep step with each other")
         self.step, self.most = steps.pop() if steps else (0, 0)
-        if not 0 <= self.step <= self.most:
-            raise No("a step that is longer than the longest one")
-        far = b.ule(self.j, self.said.k) if d["mode"] == "compact" else b.ult(self.j, b.const(64, 8 * MOST))
+        # The output moves with the cursors if its address is made of one, and else with the number of the turn. Never with either: they are the same only as long as every
+        # turn is of the usual kind.
+        self.follows = bool(self.step) and d["out"]["stride"] % self.step == 0 and not {x["first"] for x in d["cursors"]}.isdisjoint(self.said.t.below([d["out"]["root"]]))
+        if d["mode"] == "compact" and not self.follows:
+            raise No("a compaction whose output does not follow a cursor")
+        far = b.ule(self.j, self.said.k) if d["mode"] == "compact" else b.ult(self.j, b.const(64, farthest(self.step, self.most)))
         self.hyps = self.hyps + [self.tidy(h) for h in [far, *map(self.said.room, d["room"])]]
         self.counts = self.hyps
         self.known = verify._literals(b, self.hyps)[1]
@@ -305,6 +319,14 @@ class Check(planner.Check):
         return {"goals": self.goals, "solver_queries": self.stats.queries, "rewritten": self.stats.rewritten}
 
 
+def undefined(contract):
+    """WD-01. Why undef or poison may spoil this, or []. What the gate wants to be initialized is looked at more than once, and may be another number each time. The
+    fast loop freezes everything that comes from outside or is carried (`Outside`), and what it loads, once for all uses (`Lanes::load`): one number for all of them is
+    among what the loop may do. For any other value nobody does that."""
+    ruling, nodes = noundef_gate.judge(contract), contract["body"]["nodes"]
+    return [*ruling.refused, *(n.text for n in ruling.requires if n.kind != "initialized" or any(nodes[i]["op"] not in ("arg", "livein", "phi", "load") for i in n.nodes))]
+
+
 def check(contract, about, text):
     """(evidence, None) or (None, why not)"""
     machine.quiet()
@@ -314,6 +336,8 @@ def check(contract, about, text):
         r = regions.RegionContract(contract)
         if not r.usable:
             raise No("the contract is not complete")
+        if why := undefined(contract):
+            raise No("undef or poison: " + "; ".join(why[:2]))
         with verify.one_builder():
             facts = Check(contract, about, text).run()
         r = r.settled()
@@ -332,9 +356,9 @@ def check(contract, about, text):
 
 
 def turn(contract, about, text):
-    """`check`, remembered with every file that has a part in it"""
-    files = [*HERE, Path(planner.__file__), *sorted(Path(verify.__file__).parent.glob("*.py")), *sorted((ROOT / "tools/evis_contract").glob("*.py"))]
-    path = proofs._place("dynout turn", [contract, about, text], files)
+    """`check`, remembered with every file that has a part in it, and with the solvers and how they were asked"""
+    files = [*HERE, Path(planner.__file__), Path(noundef_gate.__file__), *sorted(Path(verify.__file__).parent.glob("*.py")), *sorted((ROOT / "tools/evis_contract").glob("*.py"))]
+    path = proofs._place("dynout turn", [contract, about, text, verify.STRICT_SMT, solver.solver_versions()], files)
     if (row := proofs.reread(path)) is not None:
         return row, None
     facts, why = check(contract, about, text)
@@ -400,6 +424,10 @@ def entrance_queries(turn, spec, body, slack=False):
     yield "at least one block", conj(*given, z.Not(z.ULE(least, fast)))
     if d["scribbles"]:  # that T is one more, if the fast loop is entered
         yield "one turn fewer", conj(z.UGE(fast, bv(1)), fast == z.If(z.UGT(count, bv(1)), count, bv(1)) - bv(1), count != fast + bv(1))
+    # A block begins behind `start` turns of the usual kind, and within it each turn may be of another kind. `Check` believes this bound.
+    for step, most in sorted({(x["step"], x["most"]) for x in [*d["cursors"], *d["room"]]} if not compact else ()):
+        start = z.BitVec("start", 64)
+        yield "cursors", conj(*below, z.ULE(bv(w), count), z.ULE(start, count - bv(w)), z.ULE(j, start * bv(step) + bv(most * (w - 1))), z.Not(z.ULT(j, bv(farthest(step, most)))))
     lemmas = {}
     # Count i: every t < T is below the i-th bound, and below that the guard holds.
     for i, (g, bound) in enumerate(zip(d["count"], bounds[1:])):
@@ -423,8 +451,8 @@ def entrance_queries(turn, spec, body, slack=False):
                     s, p = z.BitVecs("s p", 64)
                     lemmas["times", by] = f"times {by}", conj(z.ULE(p, top), z.ULE(s, p), z.UGT(s * bv(by), p * bv(by)))
             # A block that begins at turn `start` asks about its last turn, which is as far as its W - 1 turns before it may have moved the cursors.
-            yield f"room {i} blocks", conj(z.ULE(count, swap(bound)), *below, *facts, z.ULE(bv(w), count), z.ULE(start, count - bv(w)), z.ULE(far, bv(8 * MOST)),
-                                           z.ULE(j, far + bv(g["most"] * (w - 1))), z.Not(z.ULT(j, u)))
+            yield f"room {i} blocks", conj(z.ULE(count, swap(bound)), *below, *facts, z.ULE(bv(w), count), z.ULE(start, count - bv(w)), z.ULE(j, far + bv(g["most"] * (w - 1))),
+                                           z.Not(z.ULT(j, u)))
         else:  # J never passes the number of the turn
             yield f"room {i} blocks", conj(z.ULE(count, bound), z.ULT(t, count), z.ULE(j, t), z.Not(z.ULT(j, bound)))
         c = proofs.Count(units, quotients, minima, j)
@@ -455,7 +483,7 @@ def entrance_queries(turn, spec, body, slack=False):
             near = [z.simplify(z.substitute(products(c, fast, size, stride, reach, s["stride"]), *swaps)) for c in given]
             near = [c for c in near if {"reach", "size"} & set(proofs.variables(c))]
             read, sizes = z.ULT(o, bv(s["hi"] - s["lo"])), [z.ULE(size, bv(MOST * stride)), z.ULE(reach, bv(MOST * s["stride"]))]
-            if compact and not slack and s["stride"] >= stride:
+            if compact and not slack and not d["rereads"] and s["stride"] >= stride:
                 # `now`: how far the area is read before turn t. The turns before it have written less than that, and less than `size`; what is written later does not
                 # change what this turn has read. So the output may lie on what has been read already.
                 yield f"behind {k}", conj(inside, z.ULT(t, fast), z.ULT(e, bv(stride) * t), z.Not(conj(z.ULT(e, bv(s["stride"]) * t), z.ULT(e, bv(stride) * fast), z.ULE(bv(s["stride"]) * t, (fast - bv(1)) * bv(s["stride"])))))
@@ -463,6 +491,7 @@ def entrance_queries(turn, spec, body, slack=False):
             else:
                 yield f"apart {k}", conj(*near, *sizes, z.ULT(o, reach + bv(s["hi"] - s["lo"])), z.ULT(p, size), a + o == b + p)
     if slack:  # `used`: from the beginning of the memory to the cursor
+        yield "memory", conj(*[c for c in given if set(proofs.variables(c)) == {"object"}], memory[-2] == bv(0))  # malloc may have given none
         used = z.BitVec("used", 64)
         swaps = named(turn, known, [(d["out"]["root"], first, used + memory[-2])])
         require(swaps is not None, "an output that begins nowhere")
