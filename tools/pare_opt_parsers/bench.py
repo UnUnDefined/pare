@@ -31,10 +31,12 @@ from pare_opt_parsers import kernels  # noqa: E402
 from pare_opt_x86 import bench_x86 as bx  # noqa: E402
 
 OUT = ROOT / "target/pare-parsers"
-NAMES = {"train": ["csv_core", "json_rust", "roxmltree", "xml_rs", "pulldown_cmark"], "val": ["toml"]}
+# Parsers, and the programs that the first gate of this layer made slower: http, urlencoding, url_parse and rkyv.
+NAMES = {"train": ["csv_core", "json_rust", "roxmltree", "xml_rs", "pulldown_cmark", "http"], "val": ["toml", "urlencoding", "url_parse", "rkyv"]}
 FLAGS = "-C opt-level=3 -C debuginfo=2 --cap-lints allow "
 # Valgrind 3.22 decodes neither GFNI nor AVX-VNNI, and it wants a program without a separate read-only part.
-FLAVOURS = {"wall": bx.FLAVOURS["wall"], "count": bx.FLAVOURS["count"] + " -C relro-level=off"}
+# Every function on a cache line: otherwise the order of the functions moves the times by more than what is measured.
+FLAVOURS = {"wall": bx.FLAVOURS["wall"] + " -C llvm-args=-align-all-functions=6", "count": bx.FLAVOURS["count"] + " -C relro-level=off"}
 JOBS = int(os.environ.get("PARE_BUILD_JOBS", "1"))
 LINKER = """#!/bin/bash
 # Links as usual, and keeps what is needed to link the benchmark program again.
@@ -142,11 +144,11 @@ def summary(times, base, arm):
 
 # -- what is chosen ----------------------------------------------------------------------------------------------------------
 
-def planned(split, flavour):
+def planned(split, flavour, blocks=False):
     """The plan with every proved loop, blind: nothing in it was chosen by a measurement."""
     from pare_opt_parsers import plan
     here = folder(split, flavour)
-    entries, evidence, refused = plan.make(here / "contracts", here / "survey")
+    entries, evidence, refused = plan.make(here / "contracts", here / "survey", blocks=blocks)
     kernels.write_plan(here / "plan.json", entries)
     (here / "plan.proofs.json").write_text(json.dumps(evidence, indent=1))
     (here / "refused.json").write_text(json.dumps(refused, indent=1))
@@ -193,7 +195,7 @@ def micro_build():
     both = rb.plugin(), kernels.plugin()
     out = {"plain": rustc("plain")}
     rustc("survey-program", both, PARE_CONTRACT_OUT=d / "contracts", PARE_PARSERS_SURVEY=d / "survey", **{f"PARE_CONTRACT_{k}": v for k, v in rb.MODES.items()})
-    entries, _, refused = plan.make(d / "contracts", d / "survey", only=lambda c: c["metadata"]["function"] in MICRO)
+    entries, _, refused = plan.make(d / "contracts", d / "survey", only=lambda c: c["metadata"]["function"] in MICRO, blocks=True)
     kernels.write_plan(d / "plan.json", entries)
     out["run"] = rustc("run", both, PARE_PARSERS_PLAN=d / "plan.json", PARE_PARSERS_LOG=d / "log")
     said = {x["function"]: (x["kind"], x["action"], x["why"]) for x in map(json.loads, (d / "log").read_text().splitlines())}
@@ -227,6 +229,7 @@ def main(argv):
     a.add_argument("--names", default="")
     a.add_argument("--seeds", default="1-24", help="first-last")
     a.add_argument("--rounds", type=int, default=5)
+    a.add_argument("--prefix-xor", action="store_true", help="also the blocks of 64 turns, which are off by default")
     a = a.parse_args(argv)
     steps, split, names = a.steps.split(","), a.split, a.names.split(",") if a.names else NAMES[a.split]
     save = lambda name, d: (OUT / f"{split}-{name}.json").write_text(json.dumps(d, indent=1))  # noqa: E731
@@ -235,7 +238,7 @@ def main(argv):
         for f in flavours:
             build(split, f, "plain")
             survey(split, f)
-            entries, _ = planned(split, f)
+            entries, _ = planned(split, f, a.prefix_xor)
             said = lower(split, f, folder(split, f) / "plan.json")
             print(f"{split} {f}: {len(entries)} loops planned,", dict(collections.Counter((x["kind"], x["action"], x["why"]) for x in said)), flush=True)
     if "count" in steps:

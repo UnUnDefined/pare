@@ -32,7 +32,7 @@ from pare_opt_parsers import bench, kernels, prefix_xor, proofs, state_skip  # n
 from pare_opt_x86 import bench_x86  # noqa: E402
 from pare_x86_core import elf, model_check, solver  # noqa: E402
 
-WORK = ROOT / "target/pare-parsers-test"
+WORK = ROOT / os.environ.get("PARE_PARSERS_WORK", "target/pare-parsers-test")  # one folder for each process that runs at the same time
 JOBS = 1
 PAGE = 4096
 LIB = {"LD_LIBRARY_PATH": str(proofs.P.LLVM.parent / "lib")}
@@ -419,12 +419,14 @@ def work_of(name, plain, other):
     return [steps(name, so) for so in (plain, other)]
 
 
-def steps(name, so):
+def steps(name, so, data=b"abcdefgh" * 750):
+    """Instructions of one call for these bytes. Only those inside the library: Python's own way to a call takes thousands,
+    and not always the same number."""
     libc = ctypes.CDLL(None, use_errno=True)
     libc.ptrace.argtypes, libc.ptrace.restype = [ctypes.c_long, ctypes.c_long, PTR, PTR], ctypes.c_long
     lib, arena, out = ctypes.CDLL(str(so)), model_check.Arena(2), model_check.Arena(2)
-    n = 6000
-    ctypes.memmove(arena.lo, b"abcdefgh" * (n // 8), n)
+    n = len(data)
+    ctypes.memmove(arena.lo, data, n)
     cells = [ctypes.create_string_buffer(512) for _ in range(3)]
     a, s, m = (ctypes.addressof(c) for c in cells)
     if name.startswith("dfa"):
@@ -436,6 +438,8 @@ def steps(name, so):
         (arena.lo, n, s) + ((m,) if name in ("five_states", "strings", "strings_comments") else ())
     f = getattr(lib, name)
     f.restype, f.argtypes = U64, [PTR if x > 1 << 32 else U64 for x in args]
+    ranges = [tuple(int(x, 16) for x in l.split()[0].split("-")) for l in Path("/proc/self/maps").read_text().splitlines() if l.endswith(str(so))]
+    low, high, regs = min(r[0] for r in ranges), max(r[1] for r in ranges), (U64 * 27)()  # struct user_regs_struct
     pid = os.fork()
     if pid == 0:
         libc.ptrace(0, 0, None, None)  # PTRACE_TRACEME
@@ -450,7 +454,8 @@ def steps(name, so):
         _, status = os.waitpid(pid, 0)
         if os.WIFEXITED(status) or os.WSTOPSIG(status) == 19:
             break
-        count += 1
+        libc.ptrace(12, pid, None, ctypes.addressof(regs))  # PTRACE_GETREGS
+        count += low <= regs[16] < high  # rip
     libc.ptrace(8, pid, None, None)  # PTRACE_KILL
     os.waitpid(pid, 0)
     return count

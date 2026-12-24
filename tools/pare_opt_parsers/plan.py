@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Both planners over one survey, and one plan.
+"""One plan from one survey.
 
-    python3 -B tools/pare_opt_parsers/plan.py <contracts> <survey> -o plan.json [--only text]
+    python3 -B tools/pare_opt_parsers/plan.py <contracts> <survey> -o plan.json [--only text] [--prefix-xor]
 
-A loop that both of them can do goes to the blocks of `prefix_xor`: they do not stop at every byte that has a meaning.
+The plan has the runs of `state_skip`. The blocks of `prefix_xor` have to be asked for: they pay on whole buffers, and real parsers
+return after every token. Then a loop that both can do goes to the blocks, which do not stop at every byte that has a meaning.
 """
 import argparse
+import collections
 import ctypes
 import json
 import sys
@@ -18,10 +20,12 @@ if str(ROOT / "tools") not in sys.path:
 from pare_opt_parsers import kernels, prefix_xor, state_skip  # noqa: E402
 
 
-def make(contracts, survey, workers=1, only=None):
-    """(entries, evidence by proof id, refusals of each planner)"""
-    prints = {n: v[0][0] for n, v in state_skip.candidates(survey).items() if len({p for p, _ in v}) == 1}
-    bits, evidence, refused = prefix_xor.make(contracts, prints, workers, only)
+def make(contracts, survey, workers=1, only=None, blocks=False):
+    """(entries, evidence by proof id, refusals of each planner). `blocks`: with `prefix_xor`"""
+    bits, evidence, refused = [], {}, collections.Counter()
+    if blocks:
+        prints = {n: v[0][0] for n, v in state_skip.candidates(survey).items() if len({p for p, _ in v}) == 1}
+        bits, evidence, refused = prefix_xor.make(contracts, prints, workers, only)
     runs, more, also = state_skip.make(contracts, survey, workers, only)
     taken = {(e["function"], e["header"]) for e in bits}
     entries = bits + [e for e in runs if (e["function"], e["header"]) not in taken]
@@ -35,8 +39,9 @@ def main(argv):
     a.add_argument("survey")
     a.add_argument("-o", required=True)
     a.add_argument("--only", help="functions whose name has this in it")
+    a.add_argument("--prefix-xor", action="store_true", help="also plan 64 turns at a time for loops with a few bits of state")
     a = a.parse_args(argv)
-    entries, evidence, refused = make(a.contracts, a.survey, only=(lambda c: a.only in (c["metadata"].get("demangled") or c["metadata"]["function"])) if a.only else None)
+    entries, evidence, refused = make(a.contracts, a.survey, only=(lambda c: a.only in (c["metadata"].get("demangled") or c["metadata"]["function"])) if a.only else None, blocks=a.prefix_xor)
     kernels.write_plan(a.o, entries)
     Path(a.o).with_suffix(".proofs.json").write_text(json.dumps(evidence, indent=1))
     for e in entries:

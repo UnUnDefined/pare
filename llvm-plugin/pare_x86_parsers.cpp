@@ -8,8 +8,8 @@
 // below, and its principle: no loop is replaced. A "fast forward" performs K turns at once and enters the untouched loop
 // again with its phis moved on. Every way out of the loop and every odd turn stay with the original code.
 //
-// RUN. In one state of a parser most bytes do nothing but move on, or are copied to the output. The loop counts its turns;
-// after 8 of them, and later again after longer pauses, it reaches a gate in front of the next turn:
+// RUN. In one state of a parser most bytes do nothing but move on, or are copied to the output. The first 8 turns are copies in
+// front of the loop, without a counter. Behind them, if at least 16 turns are left, stands a gate in front of the next turn:
 //   1. The dry run: the next turn again, the same loads in the same order, without its stores. Wherever it would leave the
 //      idle path the gate gives up. So nothing is read that the loop would not have read, and tables that exist only at run
 //      time are asked about the state the parser is really in.
@@ -32,7 +32,7 @@
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/ADT/StringSet.h"
-#include "llvm/IR/MDBuilder.h"
+#include "llvm/TargetParser/X86TargetParser.h"
 #include <array>
 #include <bitset>
 #include <map>
@@ -157,6 +157,22 @@ std::string digest() {
   return sha256(All);
 }
 
+// May this function use these? -Ctarget-cpu=native writes down every feature, and then `has` knows. -Ctarget-cpu=x86-64-v3 writes
+// down only the name of the processor. Whatever was taken away explicitly stays away.
+bool supports(const Function &F, std::initializer_list<const char *> Features) {
+  if (has(F, Features))
+    return true;
+  StringRef Cpu = F.getFnAttribute("target-cpu").getValueAsString();
+  if (X86::parseArchX86(Cpu, /*Only64Bit=*/true) == X86::CK_None)
+    return false;
+  SmallVector<StringRef, 64> Said, Usual;
+  X86::getFeaturesForCPU(Cpu, Usual);
+  F.getFnAttribute("target-features").getValueAsString().split(Said, ',');
+  return all_of(Features, [&](const char *X) { return is_contained(Usual, StringRef(X).drop_front()) || is_contained(Said, X); }) && none_of(Said, [&](StringRef X) {
+    return X.consume_front("-") && (X.starts_with("sse") || X.starts_with("ssse") || X.starts_with("avx") || any_of(Features, [&](const char *Y) { return StringRef(Y).drop_front() == X; }));
+  });
+}
+
 // -- one turn, for one value of the byte --------------------------------------------------------------------------
 
 // What is known about a value: nothing, a linear form, that it is the bit P(A, B), or that all or any of some bits are set.
@@ -237,6 +253,7 @@ struct Walk {
   };
   using State = SmallDenseMap<const Value *, APInt, 4>;
 
+  static constexpr const char *Leaves = "leaves the loop";
   std::string Why;  // what was not understood. Then nothing else may be used
   unsigned More = 0; // the number of ways at the first fork that `Take` does not cover
   SmallVector<BasicBlock *, 8> Blocks;
@@ -675,7 +692,7 @@ private:
       } else
         return fail("an unusual end of a block");
       if (!L.contains(To))
-        return fail("leaves the loop");
+        return fail(Leaves);
       From = B;
       if (To == H)
         break;
@@ -1133,15 +1150,14 @@ SmallPtrSet<Instruction *, 32> needed(const Walk &W, const Model &M, const Loop 
 
 // The next turn along the way of `W`, without its stores. `B` stands in an open block and ends in one that is reached only if
 // the turn goes that way. `Map` gets the values. Every load is one that the loop itself would do next.
-void dryRun(IR &B, const Walk &W, const SmallPtrSetImpl<Instruction *> &Need, BasicBlock *Header, BasicBlock *Rest, BasicBlock *No, DenseMap<Value *, Value *> &Map) {
+void dryRun(IR &B, const Walk &W, const SmallPtrSetImpl<Instruction *> &Need, BasicBlock *Header, BasicBlock *No, DenseMap<Value *, Value *> &Map) {
   auto Now = [&](Value *V) {
     auto It = Map.find(V);
     return It == Map.end() ? V : It->second;
   };
   Function *F = B.GetInsertBlock()->getParent();
   for (unsigned N = 0; N < W.Blocks.size(); ++N) {
-    BasicBlock *Old = W.Blocks[N], *From = !N ? nullptr : W.Blocks[N - 1] == Header ? Rest : W.Blocks[N - 1], *To = N + 1 < W.Blocks.size() ? W.Blocks[N + 1] : Header;
-    BasicBlock *Code = Old == Header ? Rest : Old;
+    BasicBlock *Old = W.Blocks[N], *From = !N ? nullptr : W.Blocks[N - 1], *To = N + 1 < W.Blocks.size() ? W.Blocks[N + 1] : Header;
     if (Old != Header) {
       SmallVector<std::pair<PHINode *, Value *>, 4> Values;
       for (PHINode &P : Old->phis())
@@ -1150,7 +1166,7 @@ void dryRun(IR &B, const Walk &W, const SmallPtrSetImpl<Instruction *> &Need, Ba
       for (auto &[P, V] : Values)
         Map[P] = V;
     }
-    for (Instruction &I : *Code) {
+    for (Instruction &I : *Old) {
       if (isa<PHINode>(I) || I.isTerminator() || !Need.count(&I))
         continue;
       if (auto *X = dyn_cast<LoadInst>(&I)) {
@@ -1172,7 +1188,7 @@ void dryRun(IR &B, const Walk &W, const SmallPtrSetImpl<Instruction *> &Need, Ba
       B.Insert(C);
       Map[&I] = C;
     }
-    Instruction *T = Code->getTerminator();
+    Instruction *T = Old->getTerminator();
     if (isa<UncondBrInst>(T))
       continue;
     BasicBlock *Next = BasicBlock::Create(B.getContext(), "pare.dry", F, No);
@@ -1189,47 +1205,59 @@ void dryRun(IR &B, const Walk &W, const SmallPtrSetImpl<Instruction *> &Need, Ba
   }
 }
 
-// The visits: a counter in the header of the loop, a place for new code in front of every turn, and the ways back.
+// Where the kernels are asked. The first `Peel` turns are copies in front of the loop, in a straight line and without a counter:
+// which turn it is is a constant there, so an input that ends in them needs no more instructions than before. Behind them
+// stands the gate. Who comes out of it with a long run behind him comes back to it after `Again` more copies; everybody else
+// goes on in the loop itself, which has not one instruction more than before.
+// A turn that is too long to be copied gets no copies: the gate is asked once, in front of the loop.
 struct Gate {
+  Peeled Back; // the copies on the way back to the gate, or nothing
   Place P;
   IR B;
   BasicBlock *No;
-  PHINode *Left;
-  Value *Due;
 
-  Gate(Loop &L, const DebugLoc &Where, uint32_t Peel) : Gate(L, inside(L), Where, Peel) {}
+  Gate(Loop &L, const DominatorTree &DT, const LoopInfo &LI, const DebugLoc &Where, unsigned Peel, unsigned Again)
+      : Back(Peel ? copy(L, DT, LI, Peel, Again) : Peeled()), P(L, /*EveryTurn=*/false), B(P.Test->getContext()) {
+    No = BasicBlock::Create(B.getContext(), "pare.no", P.Rest->getParent(), P.Rest);
+    B.SetInsertPoint(P.Test->getTerminator());
+    B.SetCurrentDebugLocation(Where);
+  }
 
   // `End` stands after K turns that move the phis by `Moves`, or to `States`. On to the turn behind them.
-  void leave(BasicBlock *End, Value *K, int64_t Long, uint32_t Again, uint32_t Pause, const Steps &Moves, const DenseMap<PHINode *, Value *> &States = DenseMap<PHINode *, Value *>()) {
+  void leave(BasicBlock *End, Value *K, int64_t Long, const Steps &Moves, const DenseMap<PHINode *, Value *> &States = DenseMap<PHINode *, Value *>()) {
     B.SetInsertPoint(End);
-    Left->addIncoming(B.CreateSelect(B.CreateICmpUGE(K, B.getInt64(Long)), B.getInt32(Again), B.getInt32(Pause)), End);
-    for (auto &[Phi, Merged] : P.Merged) {
+    for (unsigned I = 0; I < P.Merged.size(); ++I) {
+      auto [Phi, Merged] = P.Merged[I];
       Value *V = States.lookup(Phi);
       if (!V) {
         APInt By = find_if(Moves, [&, Phi = Phi](auto &X) { return X.first == Phi; })->second;
-        V = Phi;
+        V = P.At.lookup(Phi);
         if (!By.isZero()) {
           bool Ptr = Phi->getType()->isPointerTy();
           Value *D = B.CreateZExtOrTrunc(K, Ptr ? B.getInt64Ty() : Phi->getType());
           if (!By.isOne())
             D = B.CreateMul(D, ConstantInt::get(B.getContext(), By));
-          V = Ptr ? B.CreateGEP(B.getInt8Ty(), Phi, D) : B.CreateAdd(Phi, D);
+          V = Ptr ? B.CreateGEP(B.getInt8Ty(), V, D) : B.CreateAdd(V, D);
         }
       }
       Merged->addIncoming(V, End);
+      if (Back.First)
+        Back.Phis[I]->addIncoming(V, End);
     }
-    B.CreateBr(P.Rest);
+    if (Back.First)
+      B.CreateCondBr(B.CreateICmpUGE(K, B.getInt64(Long)), Back.First, P.Rest);
+    else
+      B.CreateBr(P.Rest);
   }
 
-  // The visit begins at `Fast`. Whoever comes to `No` has changed nothing.
-  void close(BasicBlock *Fast, uint32_t Pause) {
+  // The visit begins at `Fast`, if enough is left (`Due`). Whoever comes to `No` has changed nothing.
+  void close(BasicBlock *Fast, Value *Due) {
     Instruction *Old = P.Test->getTerminator();
     B.SetInsertPoint(Old);
-    B.CreateCondBr(Due, Fast, P.Rest, MDBuilder(B.getContext()).createBranchWeights(1, 31));
+    B.CreateCondBr(Due, Fast, P.Rest);
     Old->eraseFromParent();
-    Left->addIncoming(B.getInt32(Pause), No);
     for (auto &[Phi, Merged] : P.Merged)
-      Merged->addIncoming(Phi, No);
+      Merged->addIncoming(P.At.lookup(Phi), No);
     B.SetInsertPoint(No);
     B.CreateBr(P.Rest);
   }
@@ -1237,29 +1265,38 @@ struct Gate {
   BasicBlock *block(const Twine &Name) { return BasicBlock::Create(B.getContext(), Name, P.Rest->getParent(), No); }
 
 private:
-  static SmallPtrSet<BasicBlock *, 4> inside(const Loop &L) {
-    SmallPtrSet<BasicBlock *, 4> R;
-    for (BasicBlock *Q : predecessors(L.getHeader()))
-      if (L.contains(Q))
-        R.insert(Q);
+  // From the way in through `Peel` copies to the gate, which is the new preheader. If `Again`, as many more copies lead to the
+  // same gate. They have no way in yet: `leave` makes it.
+  static Peeled copy(Loop &L, const DominatorTree &DT, const LoopInfo &LI, unsigned Peel, unsigned Again) {
+    BasicBlock *First = peel(L, Peel, DT, LI).Gate;
+    if (!Again)
+      return Peeled();
+    DominatorTree Now(*First->getParent());
+    LoopInfo Loops(Now);
+    Peeled R = peel(*Loops.getLoopFor(L.getHeader()), Again, Now, Loops);
+    First->getTerminator()->replaceSuccessorWith(R.First, R.Gate);
+    auto Mine = First->phis().begin();
+    auto Theirs = R.Gate->phis().begin();
+    for (PHINode *Q : R.Phis) {
+      Q->removeIncomingValue(First, /*DeletePHIIfEmpty=*/false);
+      (Theirs++)->addIncoming(&*Mine++, First);
+    }
     return R;
   }
-  Gate(Loop &L, SmallPtrSet<BasicBlock *, 4> Inside, const DebugLoc &Where, uint32_t Peel) : P(L, /*EveryTurn=*/true), B(P.Test->getContext()) {
-    LLVMContext &X = B.getContext();
-    Function *F = P.Test->getParent();
-    if (Inside.count(P.Test)) // the turn was one block, and its end has moved
-      Inside.insert(P.Rest);
-    No = BasicBlock::Create(X, "pare.no", F, P.Rest);
-    PHINode *Count = PHINode::Create(B.getInt32Ty(), 2, "pare.count", P.Test->begin()); // turns until the next visit
-    Left = PHINode::Create(B.getInt32Ty(), 3, "pare.left", P.Rest->begin());
-    for (BasicBlock *Q : predecessors(P.Test))
-      Count->addIncoming(Inside.count(Q) ? static_cast<Value *>(Left) : B.getInt32(Peel), Q);
-    B.SetInsertPoint(P.Test->getTerminator());
-    B.SetCurrentDebugLocation(Where);
-    Due = B.CreateICmpEQ(Count, B.getInt32(0));
-    Left->addIncoming(B.CreateAdd(Count, B.getInt32(uint32_t(-1))), P.Test);
-  }
 };
+
+// The number of turns in front of the gate that are copies: as many as the plan says, or none if the loop cannot be copied so
+// often. Asked before anything is changed.
+constexpr unsigned kLongest = 96, kMostCopies = 32; // LLVM instructions in one turn, turns
+unsigned copies(const Loop &L, int64_t Peel) {
+  unsigned Size = 0;
+  for (const BasicBlock *X : L.blocks())
+    Size += X->size();
+  std::string Why;
+  return Size <= kLongest && canCopy(L, Why) ? unsigned(std::clamp<int64_t>(Peel, 0, kMostCopies)) : 0;
+}
+// Without copies more turns must be left before anything is asked, for the question comes in front of every short input.
+int64_t fewest(const Entry &E, unsigned Peel) { return Peel ? E.Min : std::max<int64_t>(E.Min, E.num("alone", 48)); }
 
 // One entry of the plan, checked: a way through the turn, the bytes that are idle on it, and what such a turn does.
 struct Variant {
@@ -1269,7 +1306,7 @@ struct Variant {
     LoadInst *I;
   };
   const Entry &E;
-  int64_t Again, Pause, Long;
+  int64_t Long;
   bool ByTable = false;
   const ScanClass *Class = nullptr;
   SmallVector<std::string, 6> Rows;
@@ -1280,16 +1317,19 @@ struct Variant {
   std::vector<Table> Tables;
   SmallPtrSet<Instruction *, 32> Need;
 
-  explicit Variant(const Entry &E) : E(E), Again(E.num("again", 8)), Pause(E.num("pause", 64)), Long(E.num("long", 16)) {}
+  explicit Variant(const Entry &E) : E(E), Long(E.num("long", 16)) {}
   bool prepare(Site &S, LoadInst *Byte, AAResults &Aliases);
   void emit(Gate &G, BasicBlock *Fast, BasicBlock *No, BasicBlock *Header);
+  Value *enough(Gate &G, const Loop &L);
+  int64_t Fewest = 1; // turns that must be left
+  bool GoesOn = false; // the loop may take another turn behind a run. A search does not: there is no second run to come back for
 };
 
 bool Variant::prepare(Site &S, LoadInst *Byte, AAResults &Aliases) {
   Function &F = S.F;
   Loop &L = S.L;
   const DataLayout &DL = F.getDataLayout();
-  if (!has(F, {"+avx2", "+bmi", "+bmi2"}))
+  if (!supports(F, {"+avx2", "+bmi", "+bmi2"}))
     return S.no("the function is not compiled for AVX2 and BMI2");
   if (!Byte || !L.contains(Byte) || !Byte->getType()->isIntegerTy(8) || Byte->getPointerAddressSpace())
     return S.no("there is no load of one byte where the plan says");
@@ -1298,9 +1338,8 @@ bool Variant::prepare(Site &S, LoadInst *Byte, AAResults &Aliases) {
     return S.no("the ways are no numbers");
   Take = *Ways;
   bool Fold = E.num("fold", 1) != 0;
-  for (int64_t X : {Again, Pause, Long})
-    if (X < 0 || X > 1 << 20)
-      return S.no("a pause that makes no sense");
+  if (Long < 1 || Long > 1 << 20)
+    return S.no("a length that makes no sense");
 
   // The bytes that the kernel will skip, whatever the plan calls them.
   ByTable = E.str("class") == "rows";
@@ -1359,6 +1398,9 @@ bool Variant::prepare(Site &S, LoadInst *Byte, AAResults &Aliases) {
         if (none_of(M->Bounds, [&](const Bound &Y) { return X.E == Y.E; }))
           M->Bounds.push_back(X);
     }
+  GoesOn = ByTable;
+  for (unsigned B = 0; B < 256 && !GoesOn; ++B)
+    GoesOn = !Idle[B] && Walk(L, Byte, B, Take, Fold, DL).Why != Walk::Leaves;
   if (M->Tables.empty() == ByTable)
     return S.no(ByTable ? "the loop has no table" : "the loop asks a table");
 
@@ -1391,6 +1433,22 @@ bool Variant::prepare(Site &S, LoadInst *Byte, AAResults &Aliases) {
   return true;
 }
 
+// The first question at the gate: are there enough turns left? Only for the bounds that can be computed without a load.
+Value *Variant::enough(Gate &G, const Loop &L) {
+  auto Free = [&](const Lin &X) {
+    return all_of(X.T, [&](auto &V) {
+      auto *I = dyn_cast<Instruction>(V.first);
+      return !I || !L.contains(I) || G.P.At.count(I);
+    });
+  };
+  Emitter Now{G.B, G.P.At};
+  Value *Ok = G.B.getTrue();
+  for (const Bound &Y : M->Bounds)
+    if (Y.Kind != Bound::Invariant && Free(Y.E.A) && Free(Y.E.B))
+      Ok = G.B.CreateAnd(Ok, G.B.CreateICmpUGE(Y.emit(Now), G.B.getInt64(Fewest)));
+  return Ok;
+}
+
 void Variant::emit(Gate &G, BasicBlock *Fast, BasicBlock *No, BasicBlock *Header) {
   IR &B = G.B;
   LLVMContext &X = B.getContext();
@@ -1400,12 +1458,12 @@ void Variant::emit(Gate &G, BasicBlock *Fast, BasicBlock *No, BasicBlock *Header
   DebugLoc Where = B.getCurrentDebugLocation();
   DenseMap<Value *, Value *> Map;
   for (auto &[Phi, Merged] : G.P.Merged)
-    Map[Merged] = Phi;
+    Map[Phi] = G.P.At.lookup(Phi);
   Now At = G.P.At;
   Value *Ok = nullptr;
   auto Must = [&](Value *V) { Ok = Ok ? B.CreateAnd(Ok, V) : V; };
   if (M->Dry) {
-    dryRun(B, *W, Need, Header, G.P.Rest, No, Map);
+    dryRun(B, *W, Need, Header, No, Map);
     B.SetCurrentDebugLocation(Where);
     for (Instruction *I : W->Code)
       if (M->isUsed(I) && !isa<PHINode>(I))
@@ -1434,7 +1492,7 @@ void Variant::emit(Gate &G, BasicBlock *Fast, BasicBlock *No, BasicBlock *Header
     }
   if (!Turns)
     Turns = B.getInt64(INT64_MAX);
-  Must(B.CreateICmpUGE(Turns, B.getInt64(E.Min)));
+  Must(B.CreateICmpUGE(Turns, B.getInt64(Fewest)));
   B.CreateCondBr(Ok, Scan, No);
 
   B.SetInsertPoint(Scan);
@@ -1483,7 +1541,7 @@ void Variant::emit(Gate &G, BasicBlock *Fast, BasicBlock *No, BasicBlock *Header
     }
     B.CreateAlignedStore(V, Now.pointer(Y->At.A), Y->I->getAlign());
   }
-  G.leave(End, K, Long, uint32_t(Again), uint32_t(Pause), M->Moves);
+  G.leave(End, K, Long, M->Moves);
 }
 
 // -- BITS ---------------------------------------------------------------------------------------------------------
@@ -1626,16 +1684,16 @@ bool bits(Site &S) {
   Function &F = S.F;
   Loop &L = S.L;
   const DataLayout &DL = F.getDataLayout();
-  if (!has(F, {"+avx2", "+bmi", "+bmi2", "+pclmul", "+popcnt"}))
+  if (!supports(F, {"+avx2", "+bmi", "+bmi2", "+pclmul", "+popcnt"}))
     return S.no("the function is not compiled for AVX2, BMI2 and PCLMULQDQ");
   LoadInst *Byte = S.Loads.size() == 1 ? S.Loads[0] : nullptr;
   if (!Byte || !L.contains(Byte) || !Byte->getType()->isIntegerTy(8) || Byte->getPointerAddressSpace())
     return S.no("there is no load of one byte where the plan says");
   bool Fold = S.E.num("fold", 1) != 0;
-  int64_t Peel = S.E.num("peel", 8), Again = S.E.num("again", 8), Pause = S.E.num("pause", 128), Long = S.E.num("long", 48);
-  for (int64_t X : {Peel, Again, Pause, Long})
-    if (X < 0 || X > 1 << 20)
-      return S.no("a pause that makes no sense");
+  int64_t Peel = S.E.num("peel", 8), Long = S.E.num("long", 48);
+  if (Long < 1 || Long > 1 << 20)
+    return S.no("a length that makes no sense");
+
   auto Phis = numbers(S.E.str("phis")), Codes = numbers(S.E.str("codes"));
   SmallVector<StringRef, 8> Rows;
   S.E.str("states").split(Rows, ';');
@@ -1827,7 +1885,8 @@ bool bits(Site &S) {
 
   // From here on the function changes.
   LLVMContext &X = F.getContext();
-  Gate G(L, Byte->getDebugLoc(), uint32_t(Peel));
+  const unsigned Copies = copies(L, Peel);
+  Gate G(L, S.DT, S.LI, Byte->getDebugLoc(), Copies, copies(L, S.E.num("again", 8)));
   IR &B = G.B;
   Type *I64 = B.getInt64Ty();
   BasicBlock *Fast = G.block("pare.gate"), *End_ = G.block("pare.end");
@@ -1839,7 +1898,7 @@ bool bits(Site &S) {
     Turns = Turns ? B.CreateBinaryIntrinsic(Intrinsic::umin, Turns, V) : V;
   }
   Turns = Turns ? B.CreateBinaryIntrinsic(Intrinsic::umin, Turns, B.getInt64(INT64_MAX)) : B.getInt64(INT64_MAX);
-  Ok = B.CreateICmpUGE(Turns, B.getInt64(S.E.Min));
+  Ok = B.CreateICmpUGE(Turns, B.getInt64(fewest(S.E, Copies)));
   SmallVector<Value *, 3> Bit(Rule.Layers, B.getInt64(0));
   Value *Any = nullptr;
   for (unsigned I = 0; I < Values.size(); ++I) {
@@ -1942,10 +2001,11 @@ bool bits(Site &S) {
     bool Ptr = P->getType()->isPointerTy();
     Type *T = Ptr ? I64 : P->getType();
     Value *By = B.CreateAdd(B.CreateMul(B.CreateZExtOrTrunc(K, T), ConstantInt::get(X, Usual)), B.CreateMul(B.CreateZExtOrTrunc(Amount[N], T), ConstantInt::get(X, Other - Usual)));
-    States[P] = Ptr ? B.CreateGEP(B.getInt8Ty(), P, By) : B.CreateAdd(P, By);
+    Value *Was = G.P.At.lookup(P);
+    States[P] = Ptr ? B.CreateGEP(B.getInt8Ty(), Was, By) : B.CreateAdd(Was, By);
   }
-  G.leave(End_, K, Long, uint32_t(Again), uint32_t(Pause), Moves, States);
-  G.close(Fast, uint32_t(Pause));
+  G.leave(End_, K, Long, Moves, States);
+  G.close(Fast, B.getTrue());
   return true;
 }
 
@@ -2107,15 +2167,25 @@ struct ParsersPass : PassInfoMixin<ParsersPass> {
     if (Good.empty())
       return false;
     // From here on the function changes.
-    int64_t Peel = std::clamp<int64_t>(Good[0]->E.num("peel", 8), 0, 1 << 20);
-    Gate G(*L, Byte->getDebugLoc(), uint32_t(Peel));
+    int64_t Peel = kMostCopies;
+    for (auto &V : Good)
+      Peel = std::min(Peel, V->E.num("peel", 8));
+    const unsigned Copies = copies(*L, Peel);
+    const bool GoesOn = any_of(Good, [](auto &V) { return V->GoesOn; });
+    Gate G(*L, DT, LI, Byte->getDebugLoc(), Copies, GoesOn ? copies(*L, Good[0]->E.num("again", 8)) : 0);
+    Value *Due = nullptr;
+    for (auto &V : Good) {
+      V->Fewest = fewest(V->E, Copies);
+      Value *Ok = V->enough(G, *L);
+      Due = Due ? G.B.CreateOr(Due, Ok) : Ok;
+    }
     SmallVector<BasicBlock *, 5> Begin;
     for (size_t I = 0; I < Good.size(); ++I)
       Begin.push_back(G.block("pare.gate"));
     Begin.push_back(G.No);
     for (size_t I = 0; I < Good.size(); ++I)
       Good[I]->emit(G, Begin[I], Begin[I + 1], H);
-    G.close(Begin[0], uint32_t(Good[0]->Pause));
+    G.close(Begin[0], Due);
     return true;
   }
 };

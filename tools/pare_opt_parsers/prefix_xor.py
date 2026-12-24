@@ -270,7 +270,7 @@ def same_law(does, codes, count):
 
 MOST = 8
 SECONDS = 60
-TUNING = {"peel": 8, "again": 8, "pause": 128, "long": 48, "min": 48}
+TUNING = {"peel": 8, "again": 8, "min": 64, "alone": 64, "long": 48}  # as in `state_skip`
 NEEDS = [("64 turns at once give the states of 64 single turns", "proved", "O3 and O4 here, and the machine code in proofs.py"),
          ("each layer moves by its k and c", "proved", "O1 for this loop, and all states and bytes once more in the plugin"),
          ("nothing is read outside of pages that the loop reads", "proved", "O5"), ("nothing is written", "form", "a turn that writes is a mark")]
