@@ -110,7 +110,7 @@ def _place(name, subject, files):
 def _code():
     """One hash over every file of tools/ that a proof here may load. `key` names only those that this package is made of."""
     tools, h = ROOT / "tools", hashlib.sha256()
-    for f in sorted({Path(kernels.__file__), tools / "pare_alive2/noundef_gate.py", *HERE, *(f for d in ("pare_contract", "pare_x86_audit", "pare_x86_core", "pare_x86_codec_opt", "pare_x86_math_synth") for f in (tools / d).glob("*.py"))}):
+    for f in sorted({Path(kernels.__file__), tools / "pare_alive2/noundef_gate.py", *HERE, *(f for d in ("evis_contract", "pare_contract", "pare_x86_audit", "pare_x86_core", "pare_x86_codec_opt", "pare_x86_math_synth") for f in (tools / d).glob("*.py"))}):
         h.update(f"{f.relative_to(tools)} {hashlib.sha256(f.read_bytes()).hexdigest()}\n".encode())
     return h.hexdigest()
 

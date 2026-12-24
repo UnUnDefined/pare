@@ -22,7 +22,7 @@ sys.path.insert(0, str(TOOLS))
 
 BASE = ROOT / "target/wf-t1-test"
 PLUGIN = ROOT / "llvm-plugin"
-os.environ["EVIS_PLUGIN"] = str(BASE / "libevis.so")  # `kernels.survey` asks it which sources a survey is from
+os.environ["EVIS_PLUGIN"] = str(ROOT / "target/evis/libevis.so")  # `kernels.survey` asks it which sources a survey is from
 
 import z3 as z  # noqa: E402
 from evis_opt import arbiter, plan_schema  # noqa: E402
@@ -32,71 +32,6 @@ from pare_x86_core import elf, solver  # noqa: E402
 
 SYSROOT = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
 once = functools.lru_cache(None)
-
-# What evis_vec.cpp and evis_plugin.cpp will do once this is wired in. Here it goes into a copy of evis_vec.cpp that git ignores.
-WIRING = r"""
-} // namespace evis::vec
-#include "llvm/Analysis/AliasAnalysis.h"
-#include "llvm/Analysis/LoopInfo.h"
-#include "llvm/IR/Dominators.h"
-namespace evis::vec {
-namespace detail {
-struct PreparedReduce;
-void surveyReduce(Module &M, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir);
-std::shared_ptr<PreparedReduce> prepareReduce(LoopSite &S, const LoweringEntry &E);
-bool lowerReduce(LoopSite &S, const LoweringEntry &E, const PreparedReduce *Known);
-} // namespace detail
-
-static bool reductions(Module &M, ModuleAnalysisManager &MAM) {
-  auto &FAM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
-  const FunctionFingerprint FP(M);
-  const EvisConfig &C = EvisConfig::get();
-  if (!C.Survey.empty())
-    detail::surveyReduce(M, FAM, FP, HookOptimizerEarly, C.Survey);
-  const EvisPlan &P = PlanLoader::get();
-  struct Job {
-    const LoweringEntry *E;
-    BasicBlock *Header;
-    std::shared_ptr<detail::PreparedReduce> Known;
-  };
-  for (Function &F : M) {
-    std::vector<Job> Jobs;
-    auto Loops = [&](BasicBlock *H, function_ref<void(LoopSite &)> Do) {
-      auto &LI = FAM.getResult<LoopAnalysis>(F);
-      Loop *L = LI.getLoopFor(H);
-      if (!L || L->getHeader() != H)
-        return;
-      LoopSite S(F, *L, FAM.getResult<DominatorTreeAnalysis>(F), LI, TargetFeatures::of(F), &FAM.getResult<AAManager>(F));
-      Do(S);
-    };
-    for (const LoweringEntry *E : P.lowering(F.getName(), HookOptimizerEarly)) {
-      if (!E->has("reductions"))
-        continue;
-      if (!E->Rejected.empty() || E->IrSha256 != FP.own(F)) {
-        JsonLog::entry(M, Engine_Vec, *E, "skipped", E->Rejected.empty() ? "the function is another one" : E->Rejected);
-        continue;
-      }
-      if (E->Header < 0 || E->Header >= int64_t(F.size()))
-        continue;
-      BasicBlock *H = &*std::next(F.begin(), E->Header);
-      Loops(H, [&](LoopSite &S) {
-        if (auto K = detail::prepareReduce(S, *E))
-          Jobs.push_back({E, H, K});
-        else
-          JsonLog::entry(M, Engine_Vec, *E, "skipped", S.Why);
-      });
-    }
-    for (Job &J : Jobs)
-      Loops(J.Header, [&](LoopSite &S) {
-        const bool Ok = detail::lowerReduce(S, *J.E, J.Known.get());
-        JsonLog::entry(M, Engine_Vec, *J.E, Ok ? "lowered" : "skipped", S.Why);
-        if (Ok)
-          FAM.invalidate(F, PreservedAnalyses::none());
-      });
-  }
-  return !C.Survey.empty() || !C.Plan.empty();
-}
-"""
 
 
 def run(cmd, env=None, ok=True, **kw):
@@ -113,27 +48,9 @@ def llvm(name, *args, env=None, ok=True):
 
 @once
 def evis():
-    """libevis.so with every file of this checkout, and `WIRING` in its copy of evis_vec.cpp"""
-    here = BASE / "tree/llvm-plugin"
-    files = {str(f.relative_to(PLUGIN)): f.read_bytes() for d in ("evis", "src", "include") for f in (PLUGIN / d).iterdir() if f.is_file()}
-    files |= {f: (PLUGIN / f).read_bytes() for f in ("build_evis.sh", "fetch_headers.sh")}
-    text, at = files["evis/evis_vec.cpp"].decode(), "PreservedAnalyses EvisVecKernelsPass::run(Module &M, ModuleAnalysisManager &"
-    head, tail = text.split(at)
-    tail = tail[tail.index("{") + 1:]
-    files["evis/evis_vec.cpp"] = f"{head}{WIRING}\n{at}MAM) {{\n  if (reductions(M, MAM))\n    return PreservedAnalyses::none();{tail}".encode()
-    for f, b in files.items():
-        if not (here / f).exists() or (here / f).read_bytes() != b:
-            (here / f).parent.mkdir(parents=True, exist_ok=True)
-            (here / f).write_bytes(b)
-            (here / f).chmod(0o755 if f.endswith(".sh") else 0o644)
-    for d in ("evis", "src"):
-        for f in (here / d).iterdir():
-            if f"{d}/{f.name}" not in files:
-                f.unlink()
-    r = run(["bash", here / "build_evis.sh", BASE], {"EVIS_BUILD_JOBS": os.environ.get("EVIS_WORKERS", "1"), "RUSTUP_TOOLCHAIN": os.environ.get("RUSTUP_TOOLCHAIN", "")}, ok=False)
-    if r.returncode:
-        raise AssertionError(r.stderr[-4000:])
-    if "warning" in r.stderr:
+    """libevis.so from the sources of this checkout"""
+    r = run(["bash", PLUGIN / "build_evis.sh"], {"EVIS_BUILD_JOBS": os.environ.get("EVIS_WORKERS", "1"), "RUSTUP_TOOLCHAIN": os.environ.get("RUSTUP_TOOLCHAIN", "")}, ok=False)
+    if r.returncode or "warning" in r.stderr:
         raise AssertionError(r.stderr[-4000:])
     return Path(r.stdout.split()[-1])
 
@@ -333,7 +250,7 @@ def look(name, text):
     d = fresh(name)
     (d / "in.ll").write_text(text)
     for passes, env in (("evis-contract", {"EVIS_CONTRACT_OUT": d / "contracts", "EVIS_CONTRACT_MODE": "full", "EVIS_CONTRACT_FLAGS": "calls,undef,float,blocks"}),
-                        ("evis-vec-kernels", {"EVIS_SURVEY": d / "survey"})):
+                        ("evis-survey", {"EVIS_SURVEY": d / "survey", "EVIS_SURVEY_ENGINES": "vec"})):
         next(iter(env.values())).mkdir()
         llvm("opt", f"-load-pass-plugin={evis()}", f"-passes={passes}", "-disable-output", d / "in.ll", env=env)
     return d / "contracts", d / "survey/reduce"
@@ -356,7 +273,7 @@ def lowered(folder, candidates, change=None):
     plan, log, out = (folder / f"{x}{n}" for x in ("plan", "log", "out"))
     plan, out = plan.with_suffix(".json"), out.with_suffix(".ll")
     plan_schema.write_plan(plan, plan_schema.build_plan({"stage2_lowering": entries}, kernels.evis_digest(), "0" * 64))
-    llvm("opt", f"-load-pass-plugin={evis()}", "-passes=evis-vec-kernels,verify", "-S", folder / "in.ll", "-o", out, env={"EVIS_PLAN": plan, "EVIS_LOG": log})
+    llvm("opt", f"-load-pass-plugin={evis()}", "-passes=evis-lower,verify", "-S", folder / "in.ll", "-o", out, env={"EVIS_PLAN": plan, "EVIS_LOG": log})
     return out.read_text(), [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 

@@ -21,7 +21,7 @@
 // planner proves with two solvers that this turn is what the contract of layer 1 says about the loop, and that the machine code
 // of a block does W of these turns. Anything unexpected leaves the function alone.
 //
-// TWO STEPS. `prepareSymbolic` understands a loop, `lowerSymbolic` rewrites it. A function with several loops is prepared as a whole first, since a
+// TWO STEPS. `prepareLanes` understands a loop, `lowerLanes` rewrites it. A function with several loops is prepared as a whole first, since a
 // rewrite changes what stands in front of the next loop. In between nothing points to a Loop, a DominatorTree or an AAResults.
 //
 // FIELDS OF RECORDS. A turn may write some bytes of a record and leave the others alone. `classifyAccess` says how a stream is reached. What
@@ -1005,6 +1005,24 @@ struct Doings {
   SmallVector<Write, 16> Writes;
 };
 
+// The pointer that an address is based on, or null. AliasAnalysis is asked about it, and what is written in front of the loop takes its place. So it must
+// be the one that the program goes through: a formula only knows addresses. `Walker` therefore refuses every step at which the two could part:
+// inttoptr, and an index that takes one pointer out of an address and puts another one in.
+Value *baseOf(N X) {
+  if (X->K == Op::Sym)
+    return X->V->getType()->isPointerTy() ? X->V : nullptr;
+  if (X->K != Op::Sum)
+    return nullptr;
+  Value *R = nullptr;
+  for (unsigned I = 0; I < X->A.size(); ++I)
+    if (X->A[I]->K == Op::Sym && X->A[I]->V->getType()->isPointerTy()) {
+      if (R || !X->C[I + 1].isOne())
+        return nullptr;
+      R = X->A[I]->V;
+    }
+  return R;
+}
+
 struct Walker : Doings {
   Terms &T;
   Function &F;
@@ -1340,6 +1358,7 @@ struct Walker : Doings {
     APInt Off(64, 0);
     if (!R || !G->collectOffset(DL, 64, Var, Off))
       return fail("an address of another kind");
+    const Value *From = baseOf(R);
     R = T.add(R, T.num(Off));
     for (auto &[V, K] : Var) {
       N X = value(V);
@@ -1348,6 +1367,9 @@ struct Walker : Doings {
       X = X->W > 64 ? T.ext(X, 0, 64) : wider(X, 64, /*Signed=*/true);
       R = T.add(R, T.times(X, K));
     }
+    // p + (q as usize - p as usize) is the address of q, but it is a pointer into what p points into.
+    if (const Value *To = baseOf(R); To && To != From)
+      return fail("an index that leads from one pointer to another");
     return R;
   }
   N call(CallBase &C, bool &Ok) {
@@ -1534,9 +1556,9 @@ struct Walker : Doings {
     case Instruction::ZExt: return wider(X, W, false);
     case Instruction::SExt: return wider(X, W, true);
     case Instruction::Trunc: return T.ext(X, 0, W);
+    case Instruction::IntToPtr: return fail("a pointer made from a number"); // it can point into anything whose address is known, see `baseOf`
     case Instruction::PtrToInt:
     case Instruction::PtrToAddr:
-    case Instruction::IntToPtr:
     case Instruction::BitCast: return X->W == W ? X : fail("a pointer of another size");
     case Instruction::FAdd: return T.make(Op::FAdd, W, {X, Y});
     case Instruction::FSub: return T.make(Op::FSub, W, {X, Y});
@@ -2391,28 +2413,15 @@ struct Summary {
         return no("a table that may be smaller than what is read of it");
     return true;
   }
-  // The pointer that an address is based on.
-  static Value *base(N X) {
-    if (X->K == Op::Sym)
-      return X->V->getType()->isPointerTy() ? X->V : nullptr;
-    Value *R = nullptr;
-    if (X->K != Op::Sum)
-      return nullptr;
-    for (unsigned I = 0; I < X->A.size(); ++I)
-      if (X->A[I]->K == Op::Sym && X->A[I]->V->getType()->isPointerTy()) {
-        if (R || !X->C[I + 1].isOne())
-          return nullptr;
-        R = X->A[I]->V;
-      }
-    return R;
-  }
   static bool strangers(N X, N Y, AAResults &AA) {
-    Value *A = base(X), *B = base(Y);
+    Value *A = baseOf(X), *B = baseOf(Y);
     return A && B && AA.isNoAlias(MemoryLocation::getBeforeOrAfter(A), MemoryLocation::getBeforeOrAfter(B));
   }
   bool readable(N Root, int64_t Lo, int64_t Hi, const Around &Now) {
     Lin X = T.lin(Root);
     if (X.T.size() != 1 || X.T[0].first->K != Op::Sym || !X.T[0].second.isOne() || !X.T[0].first->V->getType()->isPointerTy())
+      return false;
+    if (X.C.getSignificantBits() > 48) // the sums below must not overflow
       return false;
     Lo += X.C.getSExtValue(), Hi += X.C.getSExtValue();
     return Lo >= 0 && isDereferenceablePointer(X.T[0].first->V, APInt(64, Hi), SimplifyQuery(F.getDataLayout(), &Now.DT, nullptr, Now.L.getLoopPredecessor()->getTerminator()));
@@ -2714,7 +2723,7 @@ struct Maker {
 
 // Plain numbers at one turn. What comes from outside is taken in front of the loop, and frozen: the new code looks at values
 // that the loop might have left alone, and a branch on poison is undefined. Where the loop does look, frozen or not is the same.
-// Between `prepareSymbolic` and `lowerSymbolic` other loops of the function are rewritten, and what this loop uses may have got another name.
+// Between `prepareLanes` and `lowerLanes` other loops of the function are rewritten, and what this loop uses may have got another name.
 using Replaced = DenseMap<Value *, Value *>; // a value as it was when the loop was understood -> what stands for it now
 
 struct Outside {
@@ -2744,10 +2753,10 @@ struct Scalars {
   DenseMap<N, Value *> Memo = DenseMap<N, Value *>();
 
   static bool isPointer(N X) { // one pointer from outside and a number
-    return X->W == 64 && Summary::base(X);
+    return X->W == 64 && baseOf(X);
   }
   Value *ptr(N X) {
-    Value *V = Summary::base(X);
+    Value *V = baseOf(X);
     if (!V)
       return B.CreateIntToPtr((*this)(X), B.getPtrTy());
     Lin Rest = T.lin(X);
@@ -3913,14 +3922,18 @@ private:
 
 } // namespace
 
-struct PreparedSymbolic {
+// -- what evis_vec.cpp needs of this file. It says for each entry whether this file or evis_vec_reduce.cpp is meant ------------------------
+
+namespace detail {
+
+struct PreparedLanes {
   Terms T; // S points into it
   std::unique_ptr<Summary> S;
   std::string Turn;
   std::vector<Named> Outer;
 };
 
-std::shared_ptr<PreparedSymbolic> prepareSymbolic(LoopSite &S, const LoweringEntry &E) {
+std::shared_ptr<PreparedLanes> prepareLanes(LoopSite &S, const LoweringEntry &E) {
   auto No = [&](const char *Why) {
     S.fail(Why);
     return nullptr;
@@ -3938,7 +3951,7 @@ std::shared_ptr<PreparedSymbolic> prepareSymbolic(LoopSite &S, const LoweringEnt
     return No("this loop has been lowered already");
   if (!S.AA)
     return No("nobody can say which pointers are apart");
-  auto R = std::make_shared<PreparedSymbolic>();
+  auto R = std::make_shared<PreparedLanes>();
   std::string Why;
   R->S = understand(R->T, S.F, S.L, *S.AA, S.DT, Why);
   if (!R->S) {
@@ -3954,10 +3967,10 @@ std::shared_ptr<PreparedSymbolic> prepareSymbolic(LoopSite &S, const LoweringEnt
   return R;
 }
 
-bool lowerSymbolic(LoopSite &S, const LoweringEntry &E, PreparedSymbolic *Known) {
-  std::shared_ptr<PreparedSymbolic> Mine;
+bool lowerLanes(LoopSite &S, const LoweringEntry &E, PreparedLanes *Known) {
+  std::shared_ptr<PreparedLanes> Mine;
   if (!Known) {
-    Mine = prepareSymbolic(S, E);
+    Mine = prepareLanes(S, E);
     Known = Mine.get();
   }
   if (!Known)
@@ -3983,7 +3996,7 @@ bool lowerSymbolic(LoopSite &S, const LoweringEntry &E, PreparedSymbolic *Known)
   return lower(*Known->S, S, unsigned(Lanes), E.min(), Now);
 }
 
-void surveySymbolic(Module &M, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
+void surveyLanes(Module &M, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
   AnalysisCacheGuard Clean(M, FAM);
   SmallVector<Function *> All; // the survey makes copies of functions while it goes through them
   for (Function &F : M)
@@ -3995,7 +4008,7 @@ void surveySymbolic(Module &M, FunctionAnalysisManager &FAM, const FunctionFinge
   X.write(M, Hook, OutDir, sha256Hex(M.getModuleIdentifier()).substr(0, 24));
 }
 
-void surveySymbolicFunction(Function &F, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
+void surveyLanesFunction(Function &F, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
   if (F.isDeclaration())
     return;
   AnalysisCacheGuard Clean(F, FAM);
@@ -4005,5 +4018,7 @@ void surveySymbolicFunction(Function &F, FunctionAnalysisManager &FAM, const Fun
   if (!X.empty()) // a link has thousands of functions without any loop
     X.write(M, Hook, OutDir, sha256Hex((Hook + "\n" + M.getModuleIdentifier() + "\n" + F.getName()).str()).substr(0, 24));
 }
+
+} // namespace detail
 
 } // namespace evis::vec

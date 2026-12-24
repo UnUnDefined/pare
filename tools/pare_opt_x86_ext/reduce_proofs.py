@@ -273,8 +273,7 @@ def check(contract, about, text):
 
 def turn(contract, about, text):
     """(evidence, None) or (None, why not). What was proved is remembered, together with every file that has a part in it."""
-    files = [*HERE, Path(planner.__file__), *sorted(Path(verify.__file__).parent.glob("*.py"))]
-    path = proofs._place("reduce turn", [contract, about, text], files)
+    path = proofs._place("reduce turn", [contract, about, text], [*HERE, *planner.files()])
     if (row := proofs.reread(path)) is not None:
         return row, None
     facts, why, _ = check(contract, about, text)
@@ -302,7 +301,7 @@ def compiled(path, names=None):
             machine.run(kernels.LLVM / "llc", "-O3", "-function-sections", "-filetype=obj", d / "k.bc", "-o", d / "k.o")
             for n in todo:
                 (d / "one.ld").write_text("SECTIONS { .text 0 : SUBALIGN(32) { *(.text.%s) *(.rodata*) } /DISCARD/ : { *(*) } }" % n)
-                machine.run("ld", "-T", d / "one.ld", "-e", n, d / "k.o", "-o", d / "k.elf")
+                machine.run("ld", "--unresolved-symbols=ignore-all", "-T", d / "one.ld", "-e", n, d / "k.o", "-o", d / "k.elf")
                 machine.run("objcopy", "-O", "binary", "--only-section=.text", d / "k.elf", d / "k.bin")
                 proofs.publish(store / n, (d / "k.bin").read_bytes().hex())
     return {n: bytes.fromhex((store / n).read_text()) for n in names}

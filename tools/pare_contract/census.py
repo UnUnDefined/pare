@@ -499,22 +499,27 @@ def family(c, children, child_summaries=None):
     return region.RegionContract(c, None, known, child_summaries)
 
 
-def discover_region(c, children, seen=None, child_summaries=None):
-    """`seen`: what pare-scan saw of this region (scan.Seen). `child_summaries`: what is known about the regions below it, see `family`."""
-    from pare_contract import verify
-    with verify.one_builder():
-        return _discover_region(c, children, seen, child_summaries)
+def discover_region(c, children, seen=None, child_summaries=None, mode=None):
+    """`seen`: what pare-scan saw of this region (scan.Seen). `child_summaries`: what is known about the regions below it, see `family`. `mode`: as in
+    hacks.mode_of. The limits of the search end with it: whoever proves something in this process afterwards has his own."""
+    from pare_contract import hacks, verify
+    limits = verify.TIMEOUT_MS, hacks.BUDGET
+    try:
+        verify.TIMEOUT_MS, hacks.BUDGET = 2000, BUDGET
+        with verify.one_builder():
+            return _discover_region(c, children, seen, child_summaries, hacks.mode_of(mode))
+    finally:
+        verify.TIMEOUT_MS, hacks.BUDGET = limits
 
 
 SAFETY = 15  # times the budget: when the real clock ends what the counted one does not
 
 
-def _discover_region(c, children, seen, child_summaries=None):
+def _discover_region(c, children, seen, child_summaries, mode):
     """Runs in a worker: everything the plug-ins of hacks.py get through the gate for one region, each plug-in with a budget of its own.
     That is counted in steps (solvers.CLOCK), so it comes out the same on a busy machine. `seconds` are real, and `overdue` says how
     often the real clock had to end something, after which nothing is remembered for others."""
-    from pare_contract import branches, hacks, solvers, verify
-    verify.TIMEOUT_MS, hacks.BUDGET = 2000, BUDGET
+    from pare_contract import branches, hacks, solvers
     r, before = family(c, children, child_summaries), solvers.CLOCK.overdue
     r.scan = seen
 
@@ -527,7 +532,7 @@ def _discover_region(c, children, seen, child_summaries=None):
             self.times[name] = round(time.process_time() - start, 3)
             solvers.CLOCK.overdue += hung
             return (None, True) if hung else out
-    s = Timed(r)
+    s = Timed(r, mode)
     s.times = times = {}
     with hacks.here(r):
         with branches.searching(r):
@@ -676,7 +681,8 @@ def discover_all(crates, every, scalar_only=False):
     """Everything all plug-ins can prove about every distinct complete region of the coverage run, in waves: a region that others run comes
     before them, and they are given a summary of it."""
     from evis_contract import summaries
-    from pare_contract import proof_cache, scan
+    from pare_contract import hacks, proof_cache, scan
+    mode = hacks.mode_of()  # part of every question: in compile mode most regions are not looked at, and that is no answer for a census
     before, start = resource.getrusage(resource.RUSAGE_CHILDREN), time.monotonic()
     use = scan.wanted(SCAN)
     all_ = distinct(crates, KINDS)
@@ -689,7 +695,7 @@ def discover_all(crates, every, scalar_only=False):
         for i in wave:
             e = some[i]
             below = waves.below(e)
-            question = "everything", e.line, all_.deep(e), BUDGET, *([scan.version()] if use else []), *([summaries.fingerprint(below)] if below else [])
+            question = "everything", e.line, all_.deep(e), BUDGET, mode, *([scan.version()] if use else []), *([summaries.fingerprint(below)] if below else [])
             found = proof_cache.current().get(*question)
             if found is None:
                 work.append((e, all_.nested(e), question, below))
@@ -700,7 +706,7 @@ def discover_all(crates, every, scalar_only=False):
             seen = scan.scan([OUT / "lib" / c for c in crates], OUT / "scan_results.jsonl", WORKERS, sure=bool(SCAN))
             looked = time.monotonic() - looked
         asked += len(work)
-        known.update((e.key, r) for e, r in in_processes(discover_one, [(e, nested, question, seen.get(e.key), below) for e, nested, question, below in work], WORKERS))
+        known.update((e.key, r) for e, r in in_processes(discover_one, [(e, nested, question, seen.get(e.key), below, mode) for e, nested, question, below in work], WORKERS))
         for i in wave:
             waves.learn(i, known[some[i].key])
     rows = [{"crate": e.crate, "digest": e.key, "llvm": all_.llvm(e), **known[e.key]} for e in some]
@@ -1235,8 +1241,9 @@ def runtime(again, calls=True):
 
 def prove_one(job):
     """Runs in a worker: (key, what `discover_region` finds out about it)."""
-    from pare_contract import proof_cache
-    return job[0], proof_cache.answer(lambda: discover_region(json.loads(job[1]), json.loads(job[2])), "everything about", *job[1:], BUDGET)
+    from pare_contract import hacks, proof_cache
+    mode = hacks.mode_of()
+    return job[0], proof_cache.answer(lambda: discover_region(json.loads(job[1]), json.loads(job[2]), mode=mode), "everything about", *job[1:], BUDGET, mode)
 
 
 def main(argv):

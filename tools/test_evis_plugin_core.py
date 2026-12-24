@@ -1698,7 +1698,7 @@ class Pipeline(Test):
 
     def test_the_veto_is_registered_once(self):
         r = self.opt(CLAIMS, "default<O3>", self.everything())
-        self.assertEqual(r.did("veto"), [{"do": "veto", "auto": True, "words": False}])
+        self.assertEqual(r.did("veto"), [{"do": "veto", "auto": True, "words": True}])
         self.assertEqual({(e["function"], e["veto"]) for e in r.did("anti_slp")}, {("f", True), ("g", True)})
         self.assertEqual(self.opt(CLAIMS, "default<O3>", {**self.everything(), "EVIS_ANTI_SLP": "off"}).did("veto"), [])
 

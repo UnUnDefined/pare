@@ -12,8 +12,11 @@ Whatever is missing for one of them, the call stays the black box it was. All of
   - the digest is that of the contract at hand, and neither the region nor anything below it can come back to itself
   - what the summary says about effects, panics and termination is worked out again from the contract, and has to agree
   - the contracts of the region and of all that it runs pass `RegionContract.check`
-  - the claim goes through `hacks.gate`, so through both solvers and noundef_gate, and must require nothing
-  - bounds are proved again, by both solvers, for one turn that leaves the region
+  - the claim goes through `noundef_gate.gate`, so through both solvers, and must require nothing: neither that something is initialized nor
+    that a flag of LLVM holds which the proof leans on
+  - bounds are proved again, by both solvers, for one turn that leaves the region. There has to be such a turn, and a number within the bounds
+
+Whoever goes on behind a call knows that it came back. So nothing is said about the results of one that may panic or run forever.
 
 At the call, whatever the callee takes for granted (`entry_hypotheses`: ranges, not null, facts on entry) is proved from what the caller knows
 on entry and the guard of the call. For Mode 2 nothing has to be proved there, but `no_alias` is LLVM's word, as everywhere in this layer: the
@@ -22,10 +25,10 @@ contract has to say it for this object and every single one that is written.
 Nobody uses this unless asked: `SummaryRegion(contract, builder, region=r)` for one region, or
 
     with summary_verify.wired(), summary_verify.about(region):
-        hacks.gate(summary_verify.strengthened(region).region, candidate)
+        verify.check_self(summary_verify.strengthened(region).region.contract)
 
-for the checkers of pare_contract as they are. `wired` puts `call` and `step` in the place of the methods of `verify.Region`. To have that for
-good, those two methods hand over to them (Wave F.1). RegionContract.deep then says which summaries were in force, so no cache mixes the two.
+for the checkers of pare_contract as they are. `hacks.gate` does this by itself for a region that has summaries. `wired` puts `call` and `step`
+in the place of the methods of `verify.Region`. RegionContract.deep then says which summaries were in force, so no cache mixes the two.
 """
 import contextlib
 import copy
@@ -180,10 +183,10 @@ def _vouch(child, s):
     again = summaries.build_region_summary(c, build_blackboard(c))
     if s.output_nodes != again.output_nodes or not len(s.noundef_outputs) == len(s.output_intervals) == len(again.noundef_outputs):
         return None
-    sound = noundef_gate.judge(c).ok
+    sound = s.bounded and not s.can_panic and noundef_gate.judge(c).ok  # else nobody asks for its results
     return Vouched(child, s, proof_id(child, s.proved_claim_json), _formula(child, s),
                    tuple(sound and x is True and y for x, y in zip(s.noundef_outputs, again.noundef_outputs)),
-                   tuple(x if _bounds_hold(child, j, x) else None for j, x in enumerate(s.output_intervals)))
+                   tuple(x if sound and _bounds_hold(child, j, x) else None for j, x in enumerate(s.output_intervals)))
 
 
 def _formula(child, s):
@@ -198,7 +201,7 @@ def _formula(child, s):
     if type(claim).__name__ != s.proved_claim_kind:
         return None
     c = claim.contract if s.proved_claim_kind == "SameAs" else child.contract  # a law is about these very terms, and says that there is nothing else
-    p = hacks.gate(child, hacks.Candidate("summary", claim))
+    p = noundef_gate.gate(child, hacks.Candidate("summary", claim))
     if not p.proved or p.requires:  # tier `shape` will do: a formula that is too long to explain anything is still the formula
         return None
     return c if _only_computes(c) else None
@@ -219,12 +222,23 @@ def _within(b, t, x):
                   b.inv(b.slt(t, n(x.smin))) if x.smin > -top else b.const(1, 1), b.inv(b.slt(n(x.smax), t)) if x.smax < top - 1 else b.const(1, 1)])
 
 
+def _possible(x):
+    """Is there a number of x.w bits within all four bounds? If not, "it is within them" is a contradiction, and everything would follow from it."""
+    if type(x) is not Interval or not all(type(v) is int for v in (x.w, x.umin, x.umax, x.smin, x.smax)) or x.w < 1:
+        return False
+    top = 1 << x.w - 1
+    if not (0 <= x.umin <= x.umax < 2 * top and -top <= x.smin <= x.smax < top):
+        return False
+    signed = [(max(x.smin, 0), x.smax), (x.smin + 2 * top, min(x.smax, -1) + 2 * top)]  # the same numbers without a sign: those from 0 on, and those below 0
+    return any(max(lo, x.umin) <= min(hi, x.umax) for lo, hi in signed)
+
+
 def _bounds_hold(child, j, x):
     """Is output j inside these bounds whenever the region is left, proved by both solvers? In a loop this is about any turn, with nothing known
-    about carried values but what `check` proves."""
+    about carried values but what `check` proves. A region that is never left has no output: then any bounds would do, and none are believed."""
     from pare_contract import laws
     c = child.contract
-    if type(x) is not Interval:
+    if not _possible(x):
         return False
     try:
         m = laws.Model(c)
@@ -232,6 +246,8 @@ def _bounds_hold(child, j, x):
             pairs = [(m.b.any(m.step.exits), m.value(summaries._outputs(c)[j][0]))]
         else:
             pairs = [(m.step.exits[i], m.value(c["exits"][i]["values"][j])) for i in c["returns"]]
+        if m.holds(m.b.inv(m.b.any([leaves for leaves, _ in pairs]))):
+            return False
         return all(t.w == x.w and m.holds(m.b.implies(leaves, _within(m.b, t, x))) for leaves, t in pairs)
     except (laws.Refused, verify.Unsupported, KeyError, IndexError):
         return False
@@ -301,7 +317,7 @@ def call(self, i, e, guard, args, calls, k, memory):
         self.used, self.learned, self.asked = [], [], verify.Stats()
     note = lambda mode: self.used.append(Used(mode, i, x.child.id, x.proof_id))  # noqa: E731
     s, c = x.summary, x.child.contract
-    if not s.can_panic and _met(self, x, i, e, guard, args, k):
+    if s.bounded and not s.can_panic and _met(self, x, i, e, guard, args, k):
         if e["kind"] == "fn_call" and len(e["returns"]) == len(s.output_intervals):
             outs = list(zip(e["returns"], range(len(e["returns"]))))
             values = _results(self, i, e, guard, args, k, x) if x.formula is not None and not e["writes"] else None
@@ -379,6 +395,17 @@ def about(region):
         _about = old
 
 
+@contextlib.contextmanager
+def forgotten():
+    """Until the end of this, no region is known with its summaries, whatever `about` said."""
+    global _about
+    old, _about = _about, {}
+    try:
+        yield
+    finally:
+        _about = old
+
+
 def also(region, weaker):
     """The same region with fewer claims about it."""
     if _about.get(region.digest) is region:
@@ -390,6 +417,12 @@ def in_force(region):
     if not _wired or _about.get(region.digest) is None:
         return None
     return f"{_code()} {summaries.fingerprint({name: region.child_summaries.get(name) for name in summaries.runs(region.contract)})}"
+
+
+def in_force_at(contract):
+    """The same for whoever has only the contract."""
+    region = _about.get(_digest(contract)) if _wired and _about else None
+    return None if region is None else in_force(region)
 
 
 @functools.lru_cache(None)

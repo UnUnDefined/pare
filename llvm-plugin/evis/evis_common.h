@@ -200,7 +200,7 @@ struct EvisConfig {
     bool OnlyC = false;  // EVIS_VEC_PREFIX_CC=c     PARE_VEC_CC=c: never preserve_most
   } VecPrefix;
 
-  // EVIS_ANTI_SLP=off|plan|auto|64|32,64. "auto" is what B2-T3 measured: tries SLP on a copy, 64-bit products only. A list of widths is the
+  // EVIS_ANTI_SLP=off|plan|auto|64|32,64. "auto" tries SLP on a copy, for products of 64 and of 32 bits. A list of widths is the
   // same for those widths. All but "off" obey stage3_anti_slp of the plan as well, and "plan" does nothing else.
   // Not set: Plan if there is an EVIS_PLAN. With the variables of the old plugin instead: Auto if PARE_HINTS_FILE is set and neither
   // PARE_HINTS_RECORD nor PARE_HINTS_PLACEBO=1, and PARE_HINTS_ANTISLP=0 or 1 decides whatever else is set. PARE_HINTS_ANTISLP_WORDS=1

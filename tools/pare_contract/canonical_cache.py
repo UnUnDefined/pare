@@ -1298,7 +1298,9 @@ def discover(contract, children, store, search=None, new=True):
         family = canonical(contract, children)
     except BROKEN as e:
         return search(contract, children), f"not canonical: {e}"
-    code, found = _code("region"), store.get("region", family.key, _code("region"), census.BUDGET, family.text, seeds=True)
+    mode = hacks.mode_of()  # in compile mode only a part of the plug-ins is asked, so what comes out is no answer for a census
+    code = _code("region") + ("" if mode == "census" else f" {mode}")
+    found = store.get("region", family.key, code, census.BUDGET, family.text, seeds=True)
     if found is not None and same_region(contract, family.root) is None:
         try:
             told, everything, about_all, about_parts, before = _told(family, found[1]["proofs"]), hacks.everything, hacks.about_all, hacks.about_parts, (found[1]["sound"], len(found[1]["proofs"]), found[1]["over"])

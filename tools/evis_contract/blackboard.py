@@ -1106,11 +1106,22 @@ def _structure(r, S, phis, chasing, sets):
 def _nan_bits_seen(r, S):
     """Can the sign or the payload of a NaN that arithmetic made decide anything here? Followed through signs, selects, lanes that are packed,
     carried values, and memory that may be the same. Storing or returning such a NaN is no look at it, but to take a part of it is: its sign
-    says something of its own, as in x.to_bits() >> 31. In doubt the answer is yes."""
+    says something of its own, as in x.to_bits() >> 31. In doubt the answer is yes.
+
+    `has`: how wide the numbers in a value are, 0 if there is none. All of them begin at a multiple of that, and there is one width per value: what
+    puts numbers of two widths into one place, or takes a number of one width for a number of another, looks at bits. zext(x: f32) is an f64 whose
+    lower bits are the payload of x.
+
+    Not seen: numbers of one width at two places that overlap by some bytes, but where the offsets of both in one object are known. `align 1` alone
+    is no sign of that: all that is read with read_unaligned has it."""
+    def one(*widths):
+        """The width that all of them have that have one. 0 if none has, and None if they are not the same."""
+        got = {w for w in widths if w != 0}
+        return 0 if not got else got.pop() if len(got) == 1 else None
     nodes, arithmetic = r.nodes, fp_lemmas.ARITHMETIC
     if not any(n["op"] in arithmetic for n in nodes):
         return False
-    phis, loads = {}, {}  # as `has`: how wide the widest number in it is, 0 if there is none. All of them begin at a multiple of that
+    phis, loads = {}, {}  # as `has`
     pairs = [(d["stores"], d["others"]) for d in r.c["footprint"].get("dependences", ()) if d["relation"] != "no_alias"]
     while True:
         has = [0] * len(nodes)
@@ -1122,13 +1133,17 @@ def _nan_bits_seen(r, S):
                 if has[i] and n["w"] % has[i]:
                     return True  # half of a number is read again
                 continue
+            mine = [k for k in a if has[k]]
+            if (op in arithmetic or op == "fcmp" or op.startswith("fpto") or op in ("fneg", "fabs", "copysign")) and any(has[k] != nodes[k]["w"] for k in mine):
+                return True  # it takes a number with zeros in front, or two of them, for one of its own
             if op in arithmetic:
                 has[i] = n["w"]
                 continue
-            mine = [k for k in a if has[k]]
             if not mine or op == "fcmp" or op.startswith("fpto"):  # a comparison sees a NaN and not which one
                 continue
-            wide = max(has[k] for k in mine)
+            wide = one(*(has[k] for k in mine))
+            if wide is None:
+                return True
             if op in ("fneg", "fabs", "freeze", "zext"):
                 pass
             elif op == "copysign":
@@ -1140,7 +1155,7 @@ def _nan_bits_seen(r, S):
                 pass
             elif op == "trunc" and n["w"] % wide == 0:
                 pass
-            elif op in ("shl", "lshr") and not has[a[1]] and r.number(a[1]) is not None and r.number(a[1]) % wide == 0:
+            elif op in ("shl", "lshr") and not has[a[1]] and r.number(a[1]) is not None and 0 <= r.number(a[1]) < n["w"] and r.number(a[1]) % wide == 0:
                 pass
             else:
                 return True
@@ -1155,13 +1170,21 @@ def _nan_bits_seen(r, S):
             return True
         again = {}
         for stores, others in pairs:
-            wide = max((written.get(k, 0) for k in stores), default=0)
-            for k in others if wide else ():
-                if r.effects[k]["kind"] not in ("load", "store"):
+            places = (*stores, *others)  # these may be about the same bytes
+            wide = one(*(written.get(k, 0) for k in places))
+            offsets = {}
+            for k in places if wide != 0 else ():
+                e = r.effects[k]
+                if wide is None or e["kind"] not in ("load", "store") or nodes[e["value"]]["w"] % wide:
+                    return True  # a part of a number is read or replaced
+                at = r.number(e["object_offset"]) if e["object"] >= 0 and e["object_offset"] is not None else None
+                if at is not None and 8 * (at - offsets.setdefault(e["object"], at)) % wide:
                     return True
-                if r.effects[k]["kind"] == "load":
-                    again[r.effects[k]["value"]] = max(wide, again.get(r.effects[k]["value"], 0), loads.get(r.effects[k]["value"], 0))
-        now = {j: max(has[p["next"]], has[p["init"]], phis.get(j, 0)) for j, p in enumerate(r.phis) if has[p["next"]] or has[p["init"]]}
+                if e["kind"] == "load":
+                    again[e["value"]] = one(wide, again.get(e["value"], 0), loads.get(e["value"], 0))
+        now = {j: one(has[p["next"]], has[p["init"]], phis.get(j, 0)) for j, p in enumerate(r.phis) if has[p["next"]] or has[p["init"]]}
+        if None in (*again.values(), *now.values()):
+            return True
         if now.items() <= phis.items() and again.items() <= loads.items():
             return False
         phis.update(now)

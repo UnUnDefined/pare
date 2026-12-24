@@ -5,10 +5,11 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-python = os.environ.get("EVIS_PYTHON")
-if python and os.path.realpath(python) != os.path.realpath(sys.executable) and "EVIS_PYTHON_SET" not in os.environ:
-    os.environ["EVIS_PYTHON_SET"] = "1"  # once, or two that disagree about their names would go on for ever
-    os.execv(python, [python, os.path.realpath(__file__), *sys.argv[1:]])
-from evis_cli.main import main  # noqa: E402
+if __name__ == "__main__":  # a process that a planner starts loads this file too, under another name
+    python = os.environ.get("EVIS_PYTHON")
+    if python and os.path.realpath(python) != os.path.realpath(sys.executable) and "EVIS_PYTHON_SET" not in os.environ:
+        os.environ["EVIS_PYTHON_SET"] = "1"  # once, or two that disagree about their names would go on for ever
+        os.execv(python, [python, os.path.realpath(__file__), *sys.argv[1:]])
+    from evis_cli.main import main
 
-sys.exit(main(sys.argv[1:]))
+    sys.exit(main(sys.argv[1:]))

@@ -113,9 +113,10 @@ def gather(contracts, survey, only=None):
     for m in kernels.survey(Path(survey) / "reduce"):
         mine = [x for x in m["loops"] if "turn" in x and x.get("reductions") and (only is None or only(x))]
         if mine:
-            names = [b[k] for x in mine for b in m["turns"][x["turn"]]["blocks"] if isinstance(b, dict) for k in ("name", "fold")]
+            of = lambda x, m=m: m["turns"][x.get("samples", x["turn"])]  # noqa: E731  the same turn, compiled for the processor of this function
+            names = [b[k] for x in mine for b in of(x)["blocks"] if isinstance(b, dict) for k in ("name", "fold")]
             codes, enter = reduce_proofs.compiled(m["blocks"], names), proofs.functions(m["blocks"])
-            out += [(known.get((x["function"], x["header"]), []), x, m["turns"][x["turn"]], codes, enter, m) for x in mine]
+            out += [(known.get((x["function"], x["header"]), []), x, machine.usable(of(x), codes), codes, enter, m) for x in mine]
     return out
 
 

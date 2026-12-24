@@ -9,6 +9,7 @@ A plan with one damaged hint is refused as a whole by evis_plan.cpp, so every hi
 """
 import json
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 from evis_opt import _context, adapters
@@ -91,21 +92,35 @@ def anti_slp(ctx, prints):
 
     It cannot see what SLP would really do. An entry without a fingerprint, or with the one that the function has right before SLP, switches
     the pass off at once. These have the one from the survey, which came earlier, so the plugin finds other code, and with EVIS_ANTI_SLP=auto (driver.py
-    sets it) it tries SLP on a copy and decides by that. The entry is what makes pass 2 happen. No proof is needed: a pass that may be left out is left out."""
+    sets it) it tries SLP on a copy and decides by that. The entry is what makes pass 2 happen. No proof is needed: a pass that may be left out is left out.
+
+    One entry for each function, for 64 bits if there is something of that width. Products of 32 bits count only where the trial comes: at the start of
+    the vectorizer, as in a link, the fingerprint is the one that SLP finds, and whether vectors of 32-bit products pay is not to be seen from here."""
     out = {}
     for c in ctx.regions:
         function, hook, header = _context.slot_of(c)
-        n = side_by_side(c) if c["contract_complete"] and c["kind"] in ("loop", "acyclic_function") and (function, hook) not in out else 0
-        if n and (function, hook) in prints:
+        if not c["contract_complete"] or c["kind"] not in ("loop", "acyclic_function") or (function, hook) not in prints:
+            continue
+        w = 64
+        n = side_by_side(c)
+        if not n and c["kind"] == "loop" and hook == _context.EARLY:
+            w, n = 32, side_by_side(c, 32)
+        if n and w > max(out[function, hook].params["widths"] if (function, hook) in out else (0,)):
             m, header = c["metadata"], header if c["kind"] == "loop" else -1
-            out[function, hook] = OptCandidate("evis_hints", "anti_slp", m.get("module", ""), function, adapters._HOOK[hook], prints[function, hook], header, m["region_id"], "", {"widths": [64], "mode": "suppress_64"},
+            out[function, hook] = OptCandidate("evis_hints", "anti_slp", m.get("module", ""), function, adapters._HOOK[hook], prints[function, hook], header, m["region_id"], "", {"widths": [w], "mode": f"suppress_{w}"},
                                                None, "static:anti_slp_v1", {"multiplications": n}, ctx.loops.facts(function, hook, header, data_exit=False))
     return list(out.values())
 
 
-def side_by_side(contract):
-    """How many 64-bit multiplications of a region are mixed with xor, shifts or rotations, if two of them do not wait for each other and what they
-    give is multiplied again or carried into the next turn. Else 0. Below AVX-512DQ a vector of such products takes seven instructions."""
+FEW_LANES = 4  # kFewLanes32 in evis_hints.cpp
+
+
+def side_by_side(contract, width=64):
+    """How many multiplications of this width are mixed with xor, shifts or rotations in a region, if two of them do not wait for each other. Else 0.
+
+    64 bits: and what they give is multiplied again or carried into the next turn. Below AVX-512DQ a vector of such products takes seven instructions.
+    32 bits: there is an instruction, which takes ten cycles and not three. So one of them has to lie on a chain that closes around the loop: it depends
+    on a carried value which, some turns later, depends on it. And more than four at once are worth a vector."""
     from pare_contract import schema
     nodes, phis = contract["body"]["nodes"], contract["body"].get("phis", ())
     if any(n["op"] in schema.IEEE for n in nodes):
@@ -128,10 +143,10 @@ def side_by_side(contract):
 
     def slow(i):
         n = nodes[i]
-        if n["op"] != "mul" or n["w"] != 64:
+        if n["op"] != "mul" or n["w"] != width:
             return False
-        easy = lambda v: v is not None and any((v + d & (1 << 64) - 1).bit_count() == 1 for d in (-1, 0, 1))  # noqa: E731  (a shift, and one addition)
-        return not any(easy(number(a)) for a in n["a"]) and not all(map(small, n["a"]))
+        easy = lambda v: v is not None and any((v + d & (1 << width) - 1).bit_count() == 1 for d in (-1, 0, 1))  # noqa: E731  (a shift, and one addition)
+        return not any(easy(number(a)) for a in n["a"]) and not (width == 64 and all(map(small, n["a"])))
 
     def products(i, deep=0):
         n = nodes[i]
@@ -149,5 +164,22 @@ def side_by_side(contract):
                 two, chain, count = two or rank[i] in seen, chain or rank[i] > 0, count + 1
                 seen.add(rank[i])
             rank[i] += 1
-    chain = chain or any(nodes[p["next"]]["w"] == 64 and rank[p["next"]] > 0 for p in phis)
-    return count if two and chain else 0
+    if width == 64:
+        chain = chain or any(nodes[p["next"]]["w"] == 64 and rank[p["next"]] > 0 for p in phis)
+        return count if two and chain else 0
+    if not two or max(Counter(rank[i] - 1 for i in range(len(nodes)) if slow(i) and mixed(i)).values()) > FEW_LANES:
+        return 0
+    every, through = [0] * len(nodes), [0] * len(nodes)  # the carried values that a node depends on, one bit for each, and those with such a product on the way
+    for i, n in enumerate(nodes):
+        if n["op"] == "phi":
+            every[i] = 1 << n["x"]
+        for a in n.get("a", ()):
+            every[i] |= every[a]
+            through[i] |= through[a]
+        if slow(i) and mixed(i):
+            through[i] |= every[i]
+    later = [every[p["next"]] for p in phis]  # what a carried value depends on after any number of turns
+    for k in range(len(phis)):
+        later = [x | later[k] if x >> k & 1 else x for x in later]
+    closed = any(through[p["next"]] >> j & 1 and (i == j or later[j] >> i & 1) for i, p in enumerate(phis) for j in range(len(phis)))
+    return count if closed else 0

@@ -52,6 +52,7 @@
 
 #include <atomic>
 #include <ctime>
+#include <map>
 #include <set>
 #include <tuple>
 #include <unistd.h>
@@ -554,6 +555,8 @@ private:
     if (auto *Sw = dyn_cast<SwitchInst>(T)) {
       if (!is_contained(successors(Sw), To))
         return "the branch does not go there";
+      if (isa<UnreachableInst>(To->getFirstNonPHIOrDbg())) // `close` would put the same thing in its place, and Cleanup would run for nothing
+        return "the branch already leads to unreachable";
       return "switch " + describe(Sw->getCondition()) == Tests ? nullptr : "the branch tests something else";
     }
     return "no branch";
@@ -812,8 +815,9 @@ bool apply(Module &M, FunctionAnalysisManager &FAM, FunctionPassManager &Cleanup
       Nothing = Left.size() == J.Use.size();
     }
     Edited.add(*J.F);
-    FAM.invalidate(*J.F, PreservedAnalyses::none());
-    if (Env.Cleanup && !Nothing) {
+    if (!Nothing && !Env.Placebo) // else the function is what it was
+      FAM.invalidate(*J.F, PreservedAnalyses::none());
+    if (Env.Cleanup && !Nothing) { // for a placebo too: it is there to show what this does without a proof
       FAM.invalidate(*J.F, Cleanup.run(*J.F, FAM));
       if (verifyFunction(*J.F, &errs()))
         report_fatal_error("evis_hints: broken IR after simplification");
@@ -984,6 +988,7 @@ class AntiSlpVeto {
   struct Count { // vectors of products, of floating point, of anything else, and moves between the two kinds of registers
     unsigned Packed64 = 0, Packed32 = 0, Floats = 0, Others = 0, Crossings = 0;
     unsigned Lanes32 = 0; // of the widest vector of 32-bit products
+    std::map<unsigned, unsigned> ByLanes; // how many vectors of 32-bit products there are of each width
   };
   struct Shape { // which of the two rules has something to say, by what stands in the function
     bool Wide = false, Narrow = false;
@@ -1044,8 +1049,16 @@ private:
     SLPVectorizerPass().run(Trial.fn(), *FAM);
     const Count After = count(Trial.fn());
     auto More = [](unsigned B, unsigned A) { return A > B ? A - B : 0; };
-    return {More(Before.Packed64, After.Packed64), More(Before.Packed32, After.Packed32), More(Before.Floats, After.Floats), More(Before.Others, After.Others),
-            More(Before.Crossings, After.Crossings), After.Lanes32};
+    Count New;
+    New.Packed64 = More(Before.Packed64, After.Packed64);
+    New.Packed32 = More(Before.Packed32, After.Packed32);
+    New.Floats = More(Before.Floats, After.Floats);
+    New.Others = More(Before.Others, After.Others);
+    New.Crossings = More(Before.Crossings, After.Crossings);
+    for (auto [Lanes, N] : After.ByLanes) // a wide vector that the loop vectorizer or the source put there says nothing about SLP
+      if (auto Was = Before.ByLanes.find(Lanes); N > (Was == Before.ByLanes.end() ? 0 : Was->second))
+        New.Lanes32 = Lanes; // the map is in order
+    return New;
   }
 
   // Reason: why the pass is left out, or empty if it stays.
@@ -1246,7 +1259,7 @@ private:
           ++N.Packed64;
         else if (slow(I, 32)) {
           ++N.Packed32;
-          N.Lanes32 = std::max(N.Lanes32, cast<VectorType>(I.getType())->getElementCount().getKnownMinValue());
+          ++N.ByLanes[cast<VectorType>(I.getType())->getElementCount().getKnownMinValue()];
         } else
           ++N.Others;
       }

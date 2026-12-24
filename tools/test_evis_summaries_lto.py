@@ -3,8 +3,8 @@
 
     python3 -B tools/test_evis_summaries_lto.py [names of tests]
 
-Uses the real target/evis/libevis.so. For the pipeline of a link it builds a second library in which evis_plugin.cpp has the four lines that Wave F.1
-will add (`wired_plugin`). Nothing here is a mock: contracts come from LLVM IR or rustc, proofs from both solvers.
+Uses the real target/evis/libevis.so. In a link it describes everything at the start if EVIS_CONTRACT_HOOK=full_lto_early says so. Nothing here is a
+mock: contracts come from LLVM IR or rustc, proofs from both solvers.
 """
 import copy
 import dataclasses
@@ -69,30 +69,6 @@ def evis():
     return Path(r.stdout.split()[-1])
 
 
-# What Wave F.1 adds to evis_plugin.cpp, which is frozen now.
-GLUE = (("using Contract = contract::EvisContractPass;\n", "using Contract = contract::EvisContractPass;\n} // namespace\nnamespace contract { EvisContractPass fullLinkContract(OptimizationLevel L); }\nnamespace {\n"),
-        ("      if (!Quiet(L) && Me->surveys(Engine_Seq | Engine_Parsers))\n        MPM.addPass(EvisLinkSurveyPass(Me->Survey, /*End=*/false));\n",
-         "      if (!Quiet(L) && Me->describes())\n        MPM.addPass(contract::fullLinkContract(L));\n      if (!Quiet(L) && Me->surveys(Engine_Seq | Engine_Parsers))\n        MPM.addPass(EvisLinkSurveyPass(Me->Survey, /*End=*/false));\n"))
-
-
-@functools.cache
-def wired_plugin():
-    """The same library with the pass at FullLinkTimeOptimizationEarly."""
-    to = WORK / "wired"
-    for d in ("src", "include", "evis"):
-        for f in (PLUGIN / d).iterdir():
-            if f.is_file():
-                data = f.read_text()
-                for old, new in GLUE if f.name == "evis_plugin.cpp" else ():
-                    assert data.count(old) == 1, old
-                    data = data.replace(old, new)
-                put(to / "llvm-plugin" / d / f.name, data)
-    for n in ("build_evis.sh", "fetch_headers.sh"):
-        put(to / "llvm-plugin" / n, (PLUGIN / n).read_text())
-        (to / "llvm-plugin" / n).chmod(0o755)
-    return Path(run([to / "llvm-plugin/build_evis.sh", to / "lib"]).stdout.split()[-1])
-
-
 def put(path, text):
     if not path.exists() or path.read_text() != text:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -140,8 +116,13 @@ def proved(r, claim):
         return hacks.gate(r, hacks.Candidate("test", claim))
 
 
+def alone(r, claim):
+    """The gate about the same region, if nobody has a summary of what it runs."""
+    return proved(region.RegionContract(r.contract, r.post_opt, r.regions), claim)
+
+
 def with_summaries(r, claim):
-    """The gate as it is, with the methods of verify.Region that Wave F.1 puts in."""
+    """The gate with summaries in force from the beginning. `hacks.gate` asks without them first."""
     with summary_verify.wired(), summary_verify.about(r):
         return proved(summary_verify.strengthened(r).region, claim)
 
@@ -613,20 +594,21 @@ fn main() { let v: Vec<u64> = (0..100).map(|i| i * 77 + std::env::args().count()
         self.assertFalse(g.missing)
 
     def test_the_passes_of_a_link(self):
-        """At FullLinkTimeOptimizationEarly, with the lines of Wave F.1: once, before anything is vectorized, and the rest of the link gives the same code."""
+        """At FullLinkTimeOptimizationEarly, if EVIS_CONTRACT_HOOK asks for it: once, before anything is vectorized, and the rest of the link gives the
+        same code. If not, the link is described at its end, which is what plans for fat LTO are about."""
         _, merged = self.units()
         d = folder()
-        env = {"EVIS_CONTRACT_OUT": d / "c", "EVIS_CONTRACT_FLAGS": FLAGS}
+        env = {"EVIS_CONTRACT_OUT": d / "c", "EVIS_CONTRACT_FLAGS": FLAGS, "EVIS_CONTRACT_HOOK": "full_lto_early"}
         (d / "c").mkdir()
         without_name = lambda f: re.sub(r"(?m)^(; ModuleID|source_filename).*$", "", f.read_text())  # noqa: E731
         llvm("opt", "-passes=lto<O3>", merged, "-S", "-o", d / "plain.ll")
-        llvm("opt", f"-load-pass-plugin={wired_plugin()}", "-passes=lto<O3>", merged, "-S", "-o", d / "seen.ll", env=env)
+        llvm("opt", f"-load-pass-plugin={evis()}", "-passes=lto<O3>", merged, "-S", "-o", d / "seen.ll", env=env)
         self.assertTrue(without_name(d / "plain.ll") == without_name(d / "seen.ll"))
         got = only_contracts(written(d / "c"))
         self.assertEqual({c["metadata"]["hook"] for c in got}, {"full_lto_early"})
         ids = [c["metadata"]["region_id"] for c in got]
         self.assertEqual(len(ids), len(set(ids)))
-        now = by_id(extract(merged, plugin=wired_plugin(), EVIS_CONTRACT_HOOK="full_lto_early"))
+        now = by_id(extract(merged, EVIS_CONTRACT_HOOK="full_lto_early"))
         self.assertEqual({k: summaries.runs(c) for k, c in by_id(got).items()}, {k: summaries.runs(c) for k, c in now.items()})
         # Without that pass the functions come one by one, right before the vectorizer.
         late = extract(merged, "lto<O3>")
@@ -671,7 +653,7 @@ fn main() { let v: Vec<u64> = (0..100).map(|i| i * 77 + std::env::args().count()
         (d / "only").write_text("entry\n")
         build = lambda out, *more, env=None: run(["rustc", *more, "-Copt-level=3", "-Ccodegen-units=8", "-Clto=fat", "-o", d / out, d / "krate.rs"], env={"RUSTC_BOOTSTRAP": "1", **(env or {})})  # noqa: E731
         build("plain")
-        build("seen", f"-Zllvm-plugins={wired_plugin()}", env={"EVIS_CONTRACT_OUT": d / "c", "EVIS_CONTRACT_FLAGS": FLAGS, "EVIS_CONTRACT_MODE": "on_demand", "EVIS_CONTRACT_FILTER": d / "only"})
+        build("seen", f"-Zllvm-plugins={evis()}", env={"EVIS_CONTRACT_OUT": d / "c", "EVIS_CONTRACT_FLAGS": FLAGS, "EVIS_CONTRACT_HOOK": "full_lto_early", "EVIS_CONTRACT_MODE": "on_demand", "EVIS_CONTRACT_FILTER": d / "only"})
         got = [c for c in only_contracts(written(d / "c")) if c["metadata"]["hook"] == "full_lto_early"]
         self.assertIn("entry", {c["metadata"]["function"] for c in got})
         self.assertNotIn("vectorizer_start", {c["metadata"]["hook"] for c in only_contracts(written(d / "c"))})
@@ -814,14 +796,15 @@ class Formula(unittest.TestCase):
         r = family(self.contracts, "crc_all#L0", [self.proof])
         self.assertEqual(r.child_summaries["crc_word#fn"].proved_claim_kind, "Law")
         good = self.claim(self.matrix())
-        self.assertFalse(proved(r, good).proved)
+        self.assertFalse(alone(r, good).proved)
         p = with_summaries(r, good)
         self.assertTrue(p.proved, p.reason)
         self.assertGreater(p.queries + p.rewritten, 0)
         wrong = list(self.matrix())
         wrong[5] ^= 1
         self.assertFalse(with_summaries(r, self.claim(tuple(wrong))).proved)
-        self.assertFalse(proved(r, good).proved)  # the answer from before is not mixed up with this
+        self.assertFalse(alone(r, good).proved)  # the answer from before is not mixed up with this
+        self.assertTrue(proved(r, good).proved)
 
     def test_both_solvers_say_so(self):
         """The result at the call against the same function written here, as a question to each solver alone."""
@@ -860,8 +843,9 @@ class Formula(unittest.TestCase):
         for name, sure in (("never#fn", True), ("guarded#fn", True), ("unsure#fn", False)):
             with self.subTest(name):
                 r = family(self.contracts, name, [p])
-                self.assertFalse(proved(r, dead(r)).proved)
+                self.assertFalse(alone(r, dead(r)).proved)
                 self.assertEqual(with_summaries(r, dead(r)).proved, sure)
+                self.assertEqual(proved(r, dead(r)).proved, sure)
                 if not sure:
                     self.refuses(r)
 
@@ -1051,8 +1035,9 @@ class Results(unittest.TestCase):
             self.assertEqual(both(b, step.facts, b.ule(t, b.const(32, 7))), ("unsat", "unsat"))
             self.assertEqual(both(b, step.facts, b.ule(t, b.const(32, 6))), ("sat", "sat"))
         claim = laws.DeadGuard("exit", panic_exit(r.contract), 0)
-        self.assertFalse(proved(r, claim).proved)
+        self.assertFalse(alone(r, claim).proved)
         self.assertTrue(with_summaries(r, claim).proved)
+        self.assertTrue(proved(r, claim).proved)
 
     def test_initialized(self):
         """noundef_gate reads the caller as it always does. That the result is initialized is written where LLVM would write it."""

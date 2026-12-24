@@ -786,6 +786,7 @@ EvisConfig EvisConfig::read(function_ref<const char *(const char *)> Env) {
       A.Mode = AntiSlpMode::Plan;
     } else if (V == "auto") {
       A.Mode = AntiSlpMode::Auto;
+      A.Width32 = true;
     } else if (V != "off") {
       A.Width64 = A.Width32 = false;
       for (StringRef W : words(V)) {

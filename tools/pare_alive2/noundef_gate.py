@@ -62,7 +62,7 @@ def _entry(c, n):
     return (lists[op][x] if x < len(lists[op]) else {}) if op in lists else None
 
 
-_SHIFT_OPS = {"shl", "lshr", "ashr"}
+_SHIFT_OPS = {"shl", "lshr", "ashr", "ushl_sat", "sshl_sat"}  # schema.SHIFTS, which a test compares: the saturating ones have no flag that would say so
 _BAD_OPS = {
     "undef", "opaque", "sdiv", "udiv", "srem", "urem",
     "insertelement", "extractelement", "freeze",
@@ -71,10 +71,11 @@ _BAD_OPS = {
 
 
 def _makes_poison(c, n):
-    """May this operation give poison where none of its operands is any? A flag is a promise that nobody has checked. `f*` are operations on
-    numbers, whose flags older contracts do not have, and a freeze or funnel shift, which nothing here needs."""
+    """May this operation give poison where none of its operands is any? A flag is a promise that nobody has checked. Operations on floating
+    point count whatever their flags say: older contracts do not have those, and a conversion to an integer can be out of range without any."""
+    from pare_contract import schema  # this file is also run by itself, and then finds that package only later
     op = n["op"]
-    if n.get("f") or n.get("fmf") or op in _BAD_OPS or op.startswith("f"):
+    if n.get("f") or n.get("fmf") or op in _BAD_OPS or op in schema.IEEE:
         return True
     if op in _SHIFT_OPS:
         by = c["body"]["nodes"][n["a"][1]]
@@ -135,7 +136,7 @@ def _promised_leaf(c, i):
         return None if n["op"] in ("opaque", "loopout") else True
     if n["op"] == "livein" and not e.get("noundef") and e.get("def") is not None:  # what it is computed from, and by what: `add nuw` of two good values can be poison
         nodes = c["body"]["nodes"]
-        return all(not _makes_poison(c, nodes[k]) if "a" in nodes[k] else _promised_leaf(c, k) is not False for k in cone(c, [e["def"]]))
+        return all(not _makes_poison(c, nodes[k]) if "a" in nodes[k] else _promised_leaf(c, k) is True for k in cone(c, [e["def"]]))  # no word on it is no promise
     return bool(e.get("noundef"))
 
 
@@ -353,8 +354,10 @@ class Disagreement(AssertionError):
 
 def discharged(region, bb):
     """{node: evidence}: flags of `overlaps` and `indexes` that hold whatever anybody promised. `bb` is the blackboard of this very contract. Its
-    bounds hold if what the contract says about itself is true, so that has to be proved first. They never use the flags they are about."""
-    if bb is None or not bb.usable or bb.digest != region.digest or not region.check().ok:
+    bounds hold if what the contract says about itself is true, so that has to be proved first. They never use the flags they are about.
+    A blackboard that was told something about the regions below, `child_summaries`, settles nothing: nobody has proved that here, nor that this
+    region keeps what they take for granted."""
+    if bb is None or not bb.usable or bb.child_summaries or bb.digest != region.digest or not region.check().ok:
         return {}
     return {**dict.fromkeys(bb.noundef.disjoint_or_discharged, DISJOINT), **dict.fromkeys(bb.noundef.vec_index_discharged, INDEX)}
 

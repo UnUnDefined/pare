@@ -193,7 +193,9 @@ def origins(c, node, below=None):
 
 def touches(c, write, below=None):
     """What a region reads or writes: a set of ("argument", number), ("global", number in the contract) and ("unknown", None). Constant tables
-    and own stack slots, which are gone when it returns, do not count. `below` as in `origins`."""
+    do not count, and neither do the stack slots of a function, which are gone when it returns. A loop, or a piece of a function, has none of its own:
+    the slots are those of the function around it, which goes on using them, and there is no name for them that both know. `below` as in `origins`."""
+    whole = c["kind"] not in ("loop", "straight_block")
     out = set()
 
     def add(o, node=None):
@@ -202,8 +204,8 @@ def touches(c, write, below=None):
             out.add(("argument", x["arg"]))
         elif x["kind"] == "global":
             out.add(("global", x["global"]))
-        elif x["kind"] != "alloca":
-            out.update({("unknown", None)} if node is None or c["kind"] == "loop" or (found := origins(c, node, below)) is None else {f for f in found if f[0] != "alloca"})
+        elif x["kind"] != "alloca" or not whole:
+            out.update({("unknown", None)} if node is None or not whole or (found := origins(c, node, below)) is None else {f for f in found if f[0] != "alloca"})
     for e, r in zip(c["effects"], c["footprint"]["ranges"]):
         if e["kind"] in schema.CALLS:
             for o in e["writes" if write else "reads"]:

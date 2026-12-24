@@ -132,12 +132,19 @@ def lookup(b, values, x, w):
     return b.ext(b.lut(b"".join(v.to_bytes(n, "little") for v in values), n, b.scale(b.zext(x, 64), n)), 0, w)
 
 
+def _words(contract):
+    """A contract as part of a key, with the summaries of what it runs that are in force. Otherwise the turn that was worked out before somebody
+    vouched for a callee would be taken for the one after that, and the other way round."""
+    used = sys.modules.get("evis_contract.summary_verify")  # whoever has not loaded that cannot have put summaries to use
+    return json.dumps(contract, sort_keys=True), used.in_force_at(contract) if used is not None else None
+
+
 class Model:
     """A region with every load unknown, and formulas over it."""
 
     def __init__(self, contract, sure=True):
         b = self.b = builder()
-        key = type(self)._build, json.dumps(contract, sort_keys=True)
+        key = type(self)._build, *_words(contract)
         if key not in b.models:  # it is the same for every claim about these words
             self._build(contract)
             b.models[key] = dict(self.__dict__)
@@ -1341,7 +1348,7 @@ def check_cover(contract, claim, sure=True):
 
 def _any_turn(contract):
     """(region, its turn, what holds in every turn, work done)."""
-    b, stats, key = builder(), Stats(), ("any turn", json.dumps(contract, sort_keys=True))
+    b, stats, key = builder(), Stats(), ("any turn", *_words(contract))
     if key not in b.models:
         region = Region(contract, b)
         if contract["kind"] == "loop":

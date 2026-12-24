@@ -1985,6 +1985,21 @@ void look(Loop &L, LoadInst *Byte, bool Fold, BatchAAResults &AA, const DataLayo
   }
 }
 
+// What a loop needs from outside, and its own state: the values that a function with its body in it would be called with. Constants are none.
+size_t liveIns(const Loop &L) {
+  SmallPtrSet<const Value *, 16> In;
+  for (const PHINode &P : L.getHeader()->phis())
+    In.insert(&P);
+  for (const BasicBlock *B : L.blocks())
+    for (const Instruction &I : *B)
+      for (const Value *V : I.operands())
+        if (isa<Argument>(V) || (isa<Instruction>(V) && !L.contains(cast<Instruction>(V))))
+          In.insert(V);
+  return In.size();
+}
+
+constexpr size_t kMostArguments = 6; // in registers: rdi, rsi, rdx, rcx, r8, r9
+
 } // namespace
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2029,7 +2044,11 @@ bool lowerParserRunGroup(Function &F, Loop &L, DominatorTree &DT, LoopInfo &LI, 
   const bool GoesOn = Copies && any_of(Good, [](auto &V) { return V->GoesOn; });
   // The whole way behind the gate becomes a function of its own if the plan says so, if the function has other loops, or if the loop is a search: that
   // one gets here once at most, and many get through it on a few bytes. In there the kernel stands in line, so there is one call and not two.
-  const bool Cold = any_of(Good, [](auto &V) { return V->E.paramBool("outline", false); }) || keepsKernelsFar(F, LI) || (!GoesOn && Copies);
+  // Not so for a loop that comes back again and again and has more state than fits into the registers for arguments: every run would write it to
+  // the stack and read it back (6% of csv_core). There the gate stays, and only the scan and the copy are functions, as before.
+  const bool Asked = any_of(Good, [](auto &V) { return V->E.paramBool("outline", false); }), Many = keepsKernelsFar(F, LI);
+  const bool Heavy = GoesOn && liveIns(L) > kMostArguments, Cold = !Heavy && (Asked || Many || (!GoesOn && Copies));
+  const bool Far = !Cold && (Many || (Asked && F.getParent()->getTargetTriple().isOSBinFormatELF()));
   if (Cold && !GoesOn) // every copy of a turn takes a place in the branch predictor
     Copies = copies(L, std::min<int64_t>(Peel, 4));
   const unsigned Again = GoesOn ? copies(L, Good[0]->E.paramInt("again", 8)) : 0;
@@ -2053,7 +2072,7 @@ bool lowerParserRunGroup(Function &F, Loop &L, DominatorTree &DT, LoopInfo &LI, 
   Begin.push_back(Miss);
   SmallVector<Value *, 4> Turns;
   for (size_t I = 0; I < Good.size(); ++I)
-    Turns.push_back(Good[I]->emit(G, Begin[I], Begin[I + 1], Header, /*Far=*/false, Out));
+    Turns.push_back(Good[I]->emit(G, Begin[I], Begin[I + 1], Header, Far, Out));
   if (!Cold) {
     G.close(Begin[0], Due);
   } else {

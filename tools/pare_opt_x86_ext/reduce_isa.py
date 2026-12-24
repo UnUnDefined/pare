@@ -1,12 +1,10 @@
 """The instructions that fold a vector into one number: halves, shifts and shuffles that bring lanes together, minima, maxima, sums, moves.
 
-LLVM makes them of `llvm.vector.reduce.*`. As in `ifconv_isa.py`, a rule from here is used where the executor has none, which is so for
-VPHMINPOSUW, and for all others `agree` proves with both solvers that the rule in use and the one from here say the same for all inputs.
+LLVM makes them of `llvm.vector.reduce.*`. As in `ifconv_isa.py`, a rule from here is used where the executor has none, and for all others
+`agree` proves with both solvers that the rule in use and the one from here say the same for all inputs. For VPHMINPOSUW it also proves the definition.
 So the rules are written in another way on purpose: a lane is found by shifting the whole register, a sum is the bits without the
 carries plus the carries. Minima, maxima, comparisons and blends stand in `ifconv_isa` already, in another way as well; they are taken
 from there. `against_cpu` and `against_model` compare what is installed with this processor and with x86-model.
-
-To be folded into `machine.py` and `meaning.py` when the tracks are merged.
 """
 import iced_x86 as iced
 import z3 as z
@@ -191,14 +189,14 @@ def effect(rule, raw):
 
 def agree(others=None, only=None):
     """{mnemonic: do both solvers say that our rule and the one in use do the same, in every form?} `others`: rules to compare with instead.
-    What stands in the executor because it came from here is compared with what it is to mean, see `least_word`."""
+    The rule for VPHMINPOSUW looks much the same in both places, so the one in use is also compared with what it is to mean, see `least_word`."""
     out = {}
     for m, rule in RULES.items():
         if only is not None and m not in only:
             continue
         theirs = (others or X._EXEC)[m]
-        if m in ADDED and theirs is rule:
-            out[X.MNEMONIC[m]] = solver.conclude("least word", lambda: list(least_word(rule)), {}, budget_ms=60000).verified
+        if m == M.VPHMINPOSUW and not solver.conclude("least word", lambda t=theirs: list(least_word(t)), {}, budget_ms=60000).verified:
+            out[X.MNEMONIC[m]] = False
             continue
         lines = forms(m)
         pairs = [(line, effect(rule, raw), effect(theirs, raw)) for line, raw in zip(lines, encoded(lines))]

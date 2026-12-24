@@ -22,7 +22,7 @@ from . import proof_cache, schema, verify
 
 # What `check` takes from summaries.py: SHA-256 of `origins` and `touches`. A proof is remembered under the code of this package (proof_cache.code), which
 # does not see that file, so whoever changes them has to change this line. test_evis_summaries_lto.py holds them together.
-TAKEN = "7760adad54aa4f9855bb46ef53a93ac8ff49e8408ceed0962e99d00828e0051c"
+TAKEN = "34d006357e28854093dd8061269fc677259262fbad3b47276835ba91a51932cd"
 
 
 def without_names(contract):

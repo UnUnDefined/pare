@@ -696,6 +696,19 @@ class Planned(unittest.TestCase):
                 done += Whole.same(self, call(plain("columns"), name, 1), call(so, name, 1), 4096, Whole.matrices(self, name, 4096, rng))
         print(f"\n  {', '.join(sorted(e['function'] for e in entries))}: {sum(p['queries'] for e in evidence.values() for p in e['proofs'])} queries unsat in both solvers, {done} calls with the same result", end="")
 
+    def test_a_block_that_llvm_makes_a_call_of(self):
+        """Many turns that write zeros are `memset` for LLVM, which is no code that could be proved. It used to end the plan of a whole workspace."""
+        text = "\n".join(f"""define void @pare_ext_{name}(ptr %numbers, ptr noalias %p) #0 {{
+  call void @llvm.memset.p0.i64(ptr align 1 %p, i8 0, i64 {n}, i1 false)
+  ret void
+}}""" for name, n in (("few_4", 64), ("many_32", 2048)))
+        path = T.fresh("zeros") / "zeros.ll"
+        path.write_text(text + '\ndeclare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\nattributes #0 = { nounwind "target-cpu"="x86-64-v3" }\n')
+        codes = machine.compiled(path)
+        self.assertEqual(set(codes), {"pare_ext_few_4", "pare_ext_many_32"})
+        few, many = ({"name": f"pare_ext_{name}", "lanes": n} for name, n in (("few_4", 4), ("many_32", 32)))
+        self.assertEqual(machine.usable({"text": "t", "blocks": [few, many, "no"]}, codes), {"text": "t", "blocks": [few, "32 turns at once are a call or have a branch", "no"]})
+
     def test_what_is_worth_it(self):
         """Nobody forces anything: no copy of fields, and the columns where LLVM has no vectors of its own"""
         entries, evidence, rows = made(None)
