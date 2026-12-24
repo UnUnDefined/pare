@@ -31,7 +31,7 @@ def candidates(contracts, survey, workers=1):
 # -- stage 1 --------------------------------------------------------------------------------------------------------------------
 
 def stage1(ctx, survey, records, workers):
-    wanted, late = ctx.functions("hints"), []
+    wanted, late = ctx.functions("hints"), set()
     names = sorted(k for k in records if k[1] in wanted)
     if not names:
         return []
@@ -40,10 +40,12 @@ def stage1(ctx, survey, records, workers):
     def work(missing):
         left = set(missing)
         made = planner.plan(ctx.contracts, survey / "hints", workers, only={f for _, f in left}, **_context.knowing(planner.plan, ctx))
-        late.append(made["summary"]["not_used"].get("out of time"))
+        said = made["summary"]
+        if said["not_used"].get("out of time"):  # one region is enough: the function may lack hints. If nobody says which function, it may be any
+            late.update(left.intersection(map(tuple, said["timed_out"])) if "timed_out" in said else left)
         return {k: f for f in made["functions"] if (k := (f["module"], f["function"])) in left}
 
-    found = _context.remembered("evis-opt-hints", lambda: _context.depends(ctx, survey / "hints"), names, work, whole=lambda: not any(late), cache_missing=True)
+    found = _context.remembered("evis-opt-hints", lambda: _context.depends(ctx, survey / "hints"), names, work, whole=lambda: not late, cache_missing=True, late=lambda: late)
     functions = []
     for k, f in found.items():
         if hints := complete(f, records[k]):

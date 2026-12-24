@@ -493,15 +493,17 @@ def _unfinished():
     return artifact_cache.ArtifactCache(folder, config.hmac_key()) if folder and Path(folder).is_dir() else None
 
 
-def remembered(kind, about, names, work, whole=lambda: True, cache_missing=False):
+def remembered(kind, about, names, work, whole=lambda: True, cache_missing=False, late=None):
     """{name: what `work` found for it}. `names`: lists of strings and numbers as tuples. `work(missing)` returns such a dict for those that nobody
     has asked about yet. `about()` gives the digest from `depends`, and is not called if there is no cache. If that one knows what a single name
     depends on, an answer stays as long as nothing changes for this name, and is good for every build in which that is the same.
 
-    When cache_missing=False (default), only found entries are kept. When cache_missing=True and whole() is True, clean negative planner verdicts
+    When cache_missing=False (default), only found entries are kept. When cache_missing=True, clean negative planner verdicts
     are cached as {"__evis_none__": True} so warm iterations do not re-solve hundreds of non-matching loops.
 
-    If whole() is False, nothing is kept but for the other build of the same run (`_unfinished`)."""
+    If whole() is False, the planner ran out of time. `late()` says for which names, and is also asked after `work`: what was found for these, or not found,
+    is kept for the other build of the same run only (`_unfinished`), and everything else for good. Without `late`, or if it has none of `names` to
+    say, it may have been any of them, and nothing is kept for good."""
     from evis_cache import artifact_cache, config
     names = list(dict.fromkeys(names))
     if not names:
@@ -523,20 +525,22 @@ def remembered(kind, about, names, work, whole=lambda: True, cache_missing=False
 
     def keep(n, x):
         question, prints = places[n]
-        if (x := _numbered(x, prints, others)) is not None:
-            (artifact_cache if finished else unfinished).put(kind, question, x)
+        store = unfinished if n in cut else artifact_cache
+        if store is not None and (x := _numbered(x, prints, others)) is not None:
+            store.put(kind, question, x)
     if missing:
         found = json.loads(json.dumps(list(work(missing).items())))  # as it would come out of the cache
         found_keys = set()
-        finished = whole()
-        is_whole = kept and (finished or unfinished is not None)
+        cut = frozenset(map(tuple, late() if late else ())) & frozenset(names)
+        if not cut and not whole():
+            cut = frozenset(names)
         for n, x in found:
             tn = tuple(n)
             found_keys.add(tn)
             known[tn] = x
-            if is_whole and tn in places:
+            if tn in places:
                 keep(tn, x)
-        if cache_missing and is_whole:
+        if cache_missing and kept:
             for n in missing:
                 if n not in found_keys:
                     known[n] = {"__evis_none__": True}

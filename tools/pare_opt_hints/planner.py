@@ -347,7 +347,7 @@ def looped(manifest, records):
     functions = [f for f in manifest["functions"] if any(in_a_loop(h, records[f["module"], f["function"]]) for h in f["hints"])]
     s, t = manifest["summary"], totals(functions)
     lost = {"hint dropped: no loop of the function changes": s["hints"] - t["hints"]}
-    return {**manifest, "functions": functions, "summary": {**t, "asked": s["asked"], "cpu_seconds": s["cpu_seconds"], "not_used": {**s["not_used"], **lost}}}
+    return {**manifest, "functions": functions, "summary": {**t, "asked": s["asked"], "cpu_seconds": s["cpu_seconds"], "not_used": {**s["not_used"], **lost}, **{k: s[k] for k in ("timed_out",) if k in s}}}
 
 
 def seal(manifest):
@@ -383,7 +383,9 @@ def assemble(found, records):
 
 def plan(contracts, record, workers=2, budget=12, only=None, log=lambda *_: None, twice=True, with_tables=False, everywhere=False):
     """The manifest as a dict. `only`: a set of functions to look at. `twice`: also hints that make a second copy of a loop.
-    `with_tables`: also those that turn branches into a small table. `everywhere`: also in functions where no loop changes."""
+    `with_tables`: also those that turn branches into a small table. `everywhere`: also in functions where no loop changes.
+    If a region ran out of time, summary["timed_out"] has the [module, function] of every such region, sorted. What is said about these may lack something,
+    and about all others it is complete."""
     records, jobs, seen, why = read_records(record), [], set(), collections.Counter()
     for c, near in read_contracts(contracts):
         key = c["metadata"]["module"], c["metadata"]["function"]
@@ -402,15 +404,17 @@ def plan(contracts, record, workers=2, budget=12, only=None, log=lambda *_: None
         with tempfile.TemporaryDirectory(prefix="pare-scan-") as d:
             seen = scan.scan([contracts], f"{d}/seen.jsonl", max(1, workers))
     jobs = [(*j, seen.get(regions.RegionContract(j[0]).digest), twice, with_tables) for j in jobs]
-    found, cpu, start = [], 0, time.monotonic()
+    found, late, cpu, start = [], set(), 0, time.monotonic()
     for i, (module, function, hs, no, seconds) in enumerate(census.in_processes(one_region, jobs, workers) if workers else map(one_region, jobs), 1):
         found.append((module, function, hs))
         why.update({k: v for k, v in no.items() if v})
+        if no.get("out of time"):
+            late.add((module, function))
         cpu += seconds
         if i % 1000 == 0:
             log(f"  {i} of {len(jobs)} regions, {time.monotonic() - start:.0f} s")
     functions = assemble(found, records)
-    m = {"checker": hacks.proof_cache.checker(), "summary": {**totals(functions), "asked": len(jobs), "cpu_seconds": round(cpu, 1), "not_used": dict(why)}, "functions": functions}
+    m = {"checker": hacks.proof_cache.checker(), "summary": {**totals(functions), "asked": len(jobs), "cpu_seconds": round(cpu, 1), "not_used": dict(why), **({"timed_out": sorted(map(list, late))} if late else {})}, "functions": functions}
     return m if everywhere else looped(m, records)
 
 
