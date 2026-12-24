@@ -95,7 +95,7 @@ def table(split, r):
 
 def main(argv):
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("--split", default="both", choices=(*SPLITS, "both"))
+    a.add_argument("--split", default="both", choices=(*SPLITS, "val2", "both"))
     a.add_argument("--blind", action="store_true")
     a.add_argument("--copies", action="store_true", help="also use the kernel for copies within one buffer, which costs yazi 11 percent of its time")
     a.add_argument("--steps", default="survey,plan,build,count,time,table")
@@ -104,6 +104,9 @@ def main(argv):
     a.add_argument("--only", default="", help="time only these workloads, with commas between them")
     a = a.parse_args(argv)
     steps, ok = a.steps.split(","), True
+    if a.split == "val2":
+        import val2_bench  # from here on corpus.py and runtime_bench.py know the split
+        val2_bench.prepare()
     machine.quiet()
     for split in SPLITS if a.split == "both" else (a.split,):
         base.prepare(split)
