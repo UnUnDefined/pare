@@ -596,12 +596,11 @@ def one_turn(job):
     files = [Path(__file__), Path(turns.__file__), *sorted(Path(verify.__file__).parent.glob("*.py")), *sorted((ROOT / "tools/pare_x86_core").glob("*.py"))]
     name = hashlib.sha256(b"".join(hashlib.sha256(f.read_bytes()).digest() for f in files) + json.dumps(job, sort_keys=True).encode()).hexdigest()
     path = machine.OUT / "proofs" / f"turn-{name[:32]}"
-    if path.exists():
-        return json.loads(path.read_text()), None
+    if (known := proofs.reread(path)) is not None:
+        return known, None
     facts, why = check(*job)
     if facts:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(facts))
+        proofs.publish(path, json.dumps(facts))
     return facts, why
 
 
@@ -645,9 +644,9 @@ def one_proof(job):
 def each(task, jobs, workers, names=()):
     """Results in order, and a line for each job that took long. Every eight jobs get fresh processes, so nothing piles up in the
     solvers. (`max_tasks_per_child` would do that too, but Python 3.12 can hang with it.)"""
-    context, out = __import__("multiprocessing").get_context("forkserver"), []
+    context, out, workers = __import__("multiprocessing").get_context("forkserver"), [], max(1, min(workers or proofs.workers(), proofs.workers()))
     for i in range(0, len(jobs), 8 * workers):
-        with proofs.concurrent.futures.ProcessPoolExecutor(min(workers, proofs.JOBS), mp_context=context) as pool:
+        with proofs.concurrent.futures.ProcessPoolExecutor(workers, mp_context=context) as pool:
             began = time.time()
             for k, r in enumerate(pool.map(task, jobs[i:i + 8 * workers]), i):
                 if time.time() - began > 15 and names:
@@ -655,6 +654,25 @@ def each(task, jobs, workers, names=()):
                 began = time.time()
                 out.append(r)
     return out
+
+
+def question(job):
+    """(kind, key) of a proof: two jobs with the same one are the same proof."""
+    kind, args = job
+    return kind, hashlib.sha256(json.dumps(args, sort_keys=True, default=lambda x: {"bytes": x.hex()}).encode()).hexdigest()
+
+
+def every_proof(jobs, workers=None, names=()):
+    """What `one_proof` says about each of the jobs, in order. Each different question is asked once, however many loops need it: the copy kernel is the
+    same for all copies. Its proof shares itself out among processes, so it is not given to one of ours."""
+    first = {}
+    for i, job in enumerate(jobs):
+        first.setdefault(question(job), i)
+    alone = [q for q in first if q[0] == "copy"]
+    rest = [q for q in first if q[0] != "copy"]
+    said = {q: one_proof(jobs[first[q]]) for q in alone}
+    said.update(zip(rest, each(one_proof, [jobs[first[q]] for q in rest], workers, [names[first[q]] for q in rest] if names else ())))
+    return [said[question(job)] for job in jobs]
 
 
 def key(contract):
@@ -679,8 +697,9 @@ def gather(contracts, survey, only=None):
     return out
 
 
-def make(contracts, survey, workers=2, only=None, force=None, copies=False):
-    """(entries, evidence by proof id, a row for every loop that the plugin understands). `copies`: use the copy kernel. `force`, for tests: this many turns at once,
+def make(contracts, survey, workers=None, only=None, force=None, copies=False):
+    """(entries, evidence by proof id, a row for every loop that the plugin understands). `workers`: processes at once, but never more than
+    `proofs.workers()`, which is also the default. `copies`: use the copy kernel. `force`, for tests: this many turns at once,
     0 for the copy kernel, "any" for the best number, whether it pays or not and whatever LLVM does itself."""
     rows, wanted = [], []
     for found, x, turn, codes, enter, m in gather(contracts, survey, only):
@@ -717,7 +736,7 @@ def make(contracts, survey, workers=2, only=None, force=None, copies=False):
             jobs += [(row, ("block", (turn["text"], spec, codes[spec["name"]]))), (row, ("entrance", (turn["text"], head, enter[head["name"]], True))), (row, ("order", (turn["text"],)))]
             if x["about"]["stop"]:
                 jobs.append((row, ("page", (turn["text"], spec))))
-    for (row, _), r in zip(jobs, each(one_proof, [j for _, j in jobs], workers, [f"{j[0]} {r['function'][-50:]} {r['header']}" for r, j in jobs])):
+    for (row, _), r in zip(jobs, every_proof([j for _, j in jobs], workers, [f"{j[0]} {r['function'][-50:]} {r['header']}" for r, j in jobs])):
         row.setdefault("proofs", []).append(r)
         if not r["proved"]:
             row["why"] = row["why"] or f"not proved: {r['name']} {r['why']}"[:200]
@@ -739,13 +758,13 @@ def make(contracts, survey, workers=2, only=None, force=None, copies=False):
 def main(argv):
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("contracts"), a.add_argument("survey"), a.add_argument("plan")
-    a.add_argument("--workers", type=int, default=2)
+    a.add_argument("--workers", type=int, help="processes at once. Default: EVIS_WORKERS or PARE_WORKERS, which the CPU gate sets, else 2")
     a.add_argument("--only", default="", help="only functions with this in their name")
     a.add_argument("--copies", action="store_true", help="also use the copy kernel")
     a = a.parse_args(argv)
     entries, evidence, rows = make(a.contracts, a.survey, a.workers, lambda x: a.only in x["function"], copies=a.copies)
     kernels.write_plan(a.plan, entries)
-    Path(a.plan).with_suffix(".proofs.json").write_text(json.dumps({"entries": evidence, "loops": rows}, indent=1))
+    proofs.publish(Path(a.plan).with_suffix(".proofs.json"), json.dumps({"entries": evidence, "loops": rows}, indent=1))
     print(f"{len(rows)} loops understood, {len(entries)} planned")
     for r in rows:
         if not r["why"]:
