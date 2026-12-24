@@ -193,6 +193,8 @@ class Model:
         """t, simplified by conditions that hold wherever it is used."""
         return self.b.rebuild(t, _literals(self.b, facts)[1], {})
 
+    _reading = None  # during a call of `formula` from outside: id of a list -> (its term, the list), as terms.read_once has it
+
     def formula(self, x):
         """The term a formula stands for: nested lists over nodes of the contract. The operators are those of
         the schema, with the same width rules, and `table`, `matrix`, `bits` and `concat`."""
@@ -221,16 +223,30 @@ class Model:
             y = self.formula(x[3])
             need(0 <= x[2] and x[2] + w <= y.w, "formula: bits")
             return b.ext(y, x[2], w)
+        # A list can be a part of many others. Only lists with several parts multiply the work, so only they are looked up: this is
+        # called ten million times for some regions, mostly for a node or a number, and `terms.read_once` for each of them cost a third more.
+        done = self._reading
+        if done is None:
+            self._reading = {}
+            try:
+                return Model.formula(self, x)
+            finally:
+                self._reading = None
+        if id(x) in done:
+            return done[id(x)][0]
         args = [self.formula(y) for y in x[2:]]
         if op == "concat":
             need(args and sum(a.w for a in args) == w, "formula: concat")
-            return b.concat(*args)
-        need(op in schema.OPS and op != "freeze" and len(args) == len(schema.OPS[op]), f"formula: operator {op}")
-        try:
-            schema.check_operator(op, w, [a.w for a in args], "formula")
-        except schema.SchemaError as e:
-            raise Refused(str(e))
-        return b.apply(op, w, args)
+            t = b.concat(*args)
+        else:
+            need(op in schema.OPS and op != "freeze" and len(args) == len(schema.OPS[op]), f"formula: operator {op}")
+            try:
+                schema.check_operator(op, w, [a.w for a in args], "formula")
+            except schema.SchemaError as e:
+                raise Refused(str(e))
+            t = b.apply(op, w, args)
+        done[id(x)] = t, x  # as long as x is kept here, no other list can have its id
+        return t
 
 
 # -- saying what a term is -----------------------------------------------------------------------
