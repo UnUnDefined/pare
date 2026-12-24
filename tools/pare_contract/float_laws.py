@@ -25,9 +25,14 @@ says which NaN it is, or that two of them are the same one.
 Fast-math flags. A node is always read as the strict operation, which every flag allows. `reassoc` and `nsz` on all
 additions of a chain are reported (`order_sensitive` is False then), and nothing is ever proved with them.
 
-A question is asked twice at most. First every rounding operation is some unknown function of its operands: enough for
-all claims that only regroup lanes and names, and fast at any size. What that leaves open is asked again with the real
-operations. Unsat in the first form implies unsat in the second.
+A question is asked in up to three forms, and unsat in one of them implies unsat in all that follow.
+  quick   every rounding operation is some unknown function of its operands: enough for all claims that only regroup lanes
+          and names, and fast at any size
+  lemma   the same, with what `lemmas` says about such functions: which operations are one and the same (x - y and x + (-y),
+          a sum and the sum turned around), when a result is a NaN and which sign it has. No rounding is computed.
+  exact   the real operations of SMT-LIB. The slow one.
+What was proved says which it was: `fp` is "structural" if no solver had to know how anything is rounded, and "two encoders"
+if the answer rests on real rounding, each solver with its own terms. float_independent.py is a second opinion on all of it.
 
     from pare_contract import float_laws, region
     for r in region.load("contracts/"):
@@ -68,7 +73,7 @@ ARITHMETIC = (ROUND | CHOOSE) - TO_INT - {"sitofp", "uitofp"}  # a NaN from here
 SELECT = {"xmin", "xmax"}  # x86 minss and maxss: a < b ? a : b and a > b ? a : b
 BITWISE = {"and", "or", "xor", "not"}
 
-LOG = []  # (solver, "quick" or "exact", answer, seconds) of every question asked
+LOG = []  # (solver, "quick", "lemma" or "exact", answer, seconds) of every question asked
 
 
 class Refused(Exception):
@@ -166,6 +171,71 @@ def as_tuple(f):
     return tuple(map(as_tuple, f)) if isinstance(f, (list, tuple)) else f
 
 
+# -- lemmas ----------------------------------------------------------------------------------------------------
+#
+# What the second form of a question may use about an operation that is an unknown function in it. All of it holds for every
+# bit pattern and none of it is fast-math: sums are not reordered, nothing is distributed, -0.0 and NaN are numbers like
+# others. Each encoder applies them in its own code: `normal` and `classify` for Bitwuzla, `one_spelling` and `state_class` for
+# Z3. test_pare_float_laws.py has every lemma proved with real rounding in f16, f32 and f64, as it is written here and as
+# each encoder applies it. What the encoders state about conversions is not repeated here, and proved there as well.
+
+ALONE = {("x + y is y + x", 32), ("x + y is y + x", 64), ("x * y is y * x", 64), ("fma(x, y, z) is fma(y, x, z)", 16), ("fma(x, y, z) is fma(y, x, z)", 32), ("fma(x, y, z) is fma(y, x, z)", 64)}  # Z3 gives no answer, so a proof that needs one of them says so
+
+
+def halves(k, w):
+    """Is the pattern k a power of two that has a normal reciprocal, and is normal itself?"""
+    e, p = FORMAT[w]
+    return not k & (1 << p - 1) - 1 and 1 <= k >> p - 1 <= (1 << e) - 3
+
+
+def lemmas(w):
+    """name -> (left, right, assumptions, what it says about NaNs). Formulas over free inputs."""
+    e, p = FORMAT[w]
+    bias = (1 << e - 1) - 1
+    x, y, z, k = ("in", w, "x"), ("in", w, "y"), ("in", w, "z"), ("in", e, "k")
+    f = lambda op, *a: (op, w, *a)  # noqa: E731
+    bit = lambda op, *a: (op, 1, *a)  # noqa: E731
+    is_nan, sign = lambda v: bit("fcmp", "uno", v, v), lambda v: ("bits", 1, w - 1, v)
+    zero, inf = lambda v: bit("fcmp", "oeq", v, ("const", w, 0)), lambda v: bit("fcmp", "oeq", f("fabs", v), ("const", w, (1 << e) - 1 << p - 1))
+    neg, two, yes = lambda v: f("fneg", v), ("const", w, bias + 1 << p - 1), ("const", 1, 1)
+    power = lambda e_: ("concat", w, ("const", p - 1, 0), e_, ("const", 1, 0))  # noqa: E731
+    any_nan, bits = "a NaN on one side is a NaN on the other, its bits stay open", "the same bits, NaN or not"
+    out = {
+        "x - y is x + (-y)": (f("fsub", x, y), f("fadd", x, neg(y)), (), any_nan),
+        "(-x) * y is -(x * y)": (f("fmul", neg(x), y), neg(f("fmul", x, y)), (), any_nan),
+        "x * (-y) is -(x * y)": (f("fmul", x, neg(y)), neg(f("fmul", x, y)), (), any_nan),
+        "(-x) * (-y) is x * y": (f("fmul", neg(x), neg(y)), f("fmul", x, y), (), any_nan),
+        "(-x) / y is -(x / y)": (f("fdiv", neg(x), y), neg(f("fdiv", x, y)), (), any_nan),
+        "x / (-y) is -(x / y)": (f("fdiv", x, neg(y)), neg(f("fdiv", x, y)), (), any_nan),
+        "x * 2 is x + x": (f("fmul", x, two), f("fadd", x, x), (), any_nan),
+        "x / 2^k is x * 2^-k": (f("fdiv", x, power(k)), f("fmul", x, power(("sub", e, ("const", e, 2 * bias), k))), (("uge", 1, k, ("const", e, 1)), ("ule", 1, k, ("const", e, 2 * bias - 1))), any_nan),
+        "x + y is y + x": (f("fadd", x, y), f("fadd", y, x), (), any_nan),
+        "x * y is y * x": (f("fmul", x, y), f("fmul", y, x), (), any_nan),
+        "fma(x, y, z) is fma(y, x, z)": (f("fma", x, y, z), f("fma", y, x, z), (), any_nan),
+        "-(-x) is x": (neg(neg(x)), x, (), bits),
+        "|-x| is |x|": (f("fabs", neg(x)), f("fabs", x), (), bits),
+    }
+
+    def results(name, r, bad, kept):
+        """When r is a NaN, and what holds if it is none."""
+        out[f"class of {name}: NaN"] = is_nan(r), bad, (), any_nan
+        out[f"class of {name}: sign"] = bit("or", is_nan(r), kept), yes, (), any_nan
+    any_of = lambda *a: a[0] if len(a) == 1 else bit("or", a[0], any_of(*a[1:]))  # noqa: E731
+    apart = bit("xor", sign(x), sign(y))
+    for op, clash in (("fadd", apart), ("fsub", bit("not", apart))):
+        r = f(op, x, y)
+        results(op, r, any_of(is_nan(x), is_nan(y), bit("and", bit("and", inf(x), inf(y)), clash)), bit("or", clash, bit("eq", sign(r), sign(x))))
+    for op, clash in (("fmul", bit("or", bit("and", zero(x), inf(y)), bit("and", inf(x), zero(y)))), ("fdiv", bit("or", bit("and", zero(x), zero(y)), bit("and", inf(x), inf(y))))):
+        r = f(op, x, y)
+        results(op, r, any_of(is_nan(x), is_nan(y), clash), bit("eq", sign(r), apart))
+    r = f("sqrt", x)
+    results("sqrt", r, bit("or", is_nan(x), bit("and", sign(x), bit("not", zero(x)))), bit("eq", sign(r), sign(x)))
+    for op in ("ffloor", "fceil", "ftrunc", "fround", "froundeven"):
+        r = f(op, x)
+        results(op, r, is_nan(x), bit("and", bit("eq", sign(r), sign(x)), bit("eq", inf(r), inf(x))))
+    return out
+
+
 # -- the question for Bitwuzla ---------------------------------------------------------------------------------
 
 K = bitwuzla.Kind
@@ -185,7 +255,7 @@ class OnBitwuzla:
     ORDER = {"eq": K.FP_EQUAL, "lt": K.FP_LT, "le": K.FP_LEQ, "gt": K.FP_GT, "ge": K.FP_GEQ}
 
     class Value:
-        __slots__ = ("w", "bits", "number", "free", "tainted", "loose", "late", "pieces")
+        __slots__ = ("w", "bits", "number", "free", "tainted", "loose", "late", "pieces", "minus")
 
         def __init__(self, w, bits=None, number=None, free=None, tainted=False, loose=False, late=None, pieces=()):
             self.w, self.bits, self.number = w, bits, number
@@ -194,12 +264,17 @@ class OnBitwuzla:
             self.loose = loose  # if it is a NaN, can it be any?
             self.late = late  # makes the bits, for one whose number is known
             self.pieces = pieces  # the values it is glued together from, the lowest first
+            self.minus = None  # the value that this one is with the other sign
 
-    def __init__(self, contract=None, exact=()):
-        """`exact`: the nodes whose rounding operation is the real one, True for all of them and those in formulas."""
+    def __init__(self, contract=None, exact=(), lemmas=0):
+        """`exact`: the nodes whose rounding operation is the real one, True for all of them and those in formulas.
+        `lemmas`: 1 to state what LEMMAS say about each result, 2 to write equal operations in one way as well."""
         self.t, self.c, self.exact, self.unsure = bitwuzla.TermManager(), contract, exact, schema.unsure(contract) if contract else ()
+        self.lemmas, self.used, self.agnostic = lemmas, set(), False
         self.nodes = contract["body"]["nodes"] if contract else []
-        self.memo, self.side, self.inputs, self.count, self.functions, self.formulas = {}, [], {}, 0, {}, {}
+        self.memo, self.inputs, self.count, self.functions, self.formulas = {}, {}, 0, {}, {}
+        self.side, self.inside = {}, {}  # id of a term -> what is known about it, id of a term -> the terms it is made of
+        self.shared = {}  # see `where`
 
     # terms
     def mk(self, kind, *a, i=()):
@@ -242,13 +317,33 @@ class OnBitwuzla:
         e, p = FORMAT[w]
         return self.real(self.num(w, (k + (1 << e - 1) - 1) << p - 1), w)
 
+    def know(self, t, *facts):
+        self.side.setdefault(t.id(), []).extend(facts)
+
+    def about(self, asserts):
+        """What is known about the terms in these statements, and about those that this brings in. A question about one lane has
+        nothing to do with the thousands of others, and leaving something out can only make it harder to prove."""
+        out, seen, stack = [], set(), list(asserts)
+        while stack:
+            t = stack.pop()
+            i = t.id()
+            if i not in seen:
+                seen.add(i)
+                if i not in self.inside:
+                    self.inside[i] = t.children()
+                stack += self.inside[i]
+                for fact in self.side.get(i, ()):
+                    out.append(fact)
+                    stack.append(fact)
+        return out
+
     # the two sides of a value
     def bits(self, v):
         if v.bits is None and v.late is not None:
             v.bits = v.late()
         if v.bits is None:
             v.bits = self.unknown(v.w)
-            self.side.append(self.mk(K.EQUAL, self.real(v.bits, v.w), v.number))
+            self.know(v.bits, self.mk(K.EQUAL, self.real(v.bits, v.w), v.number))
         return v.bits
 
     def number(self, v):
@@ -498,9 +593,14 @@ class OnBitwuzla:
             top, known = self.num(w, 1 << w - 1), a[0].number is not None
             rest = lambda: self.mk(K.BV_AND, self.bits(a[0]), self.mk(K.BV_NOT, top))  # noqa: E731
             free = a[0].free
+            if self.lemmas > 1 and op != "copysign" and a[0].minus is not None:
+                self.used.add("-(-x) is x" if op == "fneg" else "|-x| is |x|")
+                return a[0].minus if op == "fneg" else self.ieee(op, w, [a[0].minus], pred, exact)
             if op == "fneg":
                 r = lambda: self.mk(K.BV_XOR, self.bits(a[0]), top)  # noqa: E731
-                return self.Value(w, None, self.mk(K.FP_NEG, a[0].number), free, a[0].tainted, a[0].loose, r) if known else self.of_bits(w, r(), *a, free=free)
+                v = self.Value(w, None, self.mk(K.FP_NEG, a[0].number), free, a[0].tainted, a[0].loose, r) if known else self.of_bits(w, r(), *a, free=free)
+                v.minus = a[0]
+                return v
             if op == "fabs":
                 r, free = rest, None if free is None else self.mk(K.BV_AND, free, self.mk(K.BV_NOT, top))
                 return self.Value(w, None, self.mk(K.FP_ABS, a[0].number), free, a[0].tainted, False, r) if known else self.of_bits(w, r(), *a, free=free)
@@ -518,9 +618,16 @@ class OnBitwuzla:
         x = [self.bits(v) if op in ("sitofp", "uitofp") else self.number(v) for v in a]
         name = f"{op}.{a[0].w}.{w}"
         if not exact or op in NEVER_EXACT:
+            flip = False
+            if self.lemmas > 1 and op in ("fadd", "fsub", "fmul", "fdiv", "fma"):
+                op, x, flip = self.normal(op, w, a)
+                name = f"{op}.{w}.{w}"
             r = self.function(name, x, result)
+            if self.lemmas:
+                self.classify(op, w, x, r)
+            r = self.mk(K.FP_NEG, r) if flip else r
             if op in ("sitofp", "uitofp"):  # an integer is a number
-                self.side.append(self.mk(K.NOT, self.mk(K.FP_IS_NAN, r)))
+                self.know(r, self.mk(K.NOT, self.mk(K.FP_IS_NAN, r)))
         elif op in self.ROUNDED:
             r = self.mk(self.ROUNDED[op], self.rm(), *x)
         elif op == "fmuladd":  # one rounding or two, nobody says which
@@ -534,7 +641,71 @@ class OnBitwuzla:
             r = self.mk(K.FP_TO_FP_FROM_SBV if op == "sitofp" else K.FP_TO_FP_FROM_UBV, self.rm(), x[0], i=FORMAT[w])
         else:
             r = self.to_integer(op, w, x[0], a[0].w, name)
+        if exact and self.lemmas:
+            self.classify(op, w, x, r)
         return self.Value(w, r) if op in TO_INT else self.Value(w, None, r) if op in ("sitofp", "uitofp") else self.computed(w, r)
+
+    def normal(self, op, w, a):
+        """(operator, numbers, is the result negated): the one way to write everything that the lemmas say is equal to this."""
+        e, p = FORMAT[w]
+        one, x, flips = (1 << e - 1) - 1 << p - 1, [], []
+        for v in a:
+            flip = False
+            while v.minus is not None:
+                v, flip = v.minus, not flip
+            k = self.constant(v)
+            if k is not None and k >> w - 1:
+                v, flip = self.of_bits(w, self.num(w, k ^ 1 << w - 1)), not flip
+            x.append(v)
+            flips.append(flip)
+        out = False
+        if op == "fsub":
+            self.used.add("x - y is x + (-y)")
+            op, flips[1] = "fadd", not flips[1]
+        if op in ("fmul", "fdiv"):
+            if any(flips):
+                self.used.add("(-x) * y is -(x * y)" if op == "fmul" else "(-x) / y is -(x / y)")
+            out, flips = flips[0] != flips[1], [False, False]
+            k = self.constant(x[1])
+            if op == "fdiv" and k is not None and halves(k, w):
+                self.used.add("x / 2^k is x * 2^-k")
+                op, x[1] = "fmul", self.of_bits(w, self.num(w, 2 * one - k))
+            two = next((i for i in (0, 1) if self.constant(x[i]) == one + (1 << p - 1)), None) if op == "fmul" else None
+            if two is not None:
+                self.used.add("x * 2 is x + x")
+                op, x = "fadd", [x[1 - two]] * 2
+        x = [self.mk(K.FP_NEG, self.number(v)) if f else self.number(v) for v, f in zip(x, flips)]
+        if op != "fdiv" and x[0].id() > x[1].id():
+            self.used.add({"fadd": "x + y is y + x", "fmul": "x * y is y * x", "fma": "fma(x, y, z) is fma(y, x, z)"}[op])
+            x[:2] = x[1], x[0]
+        return op, x, out
+
+    def classify(self, op, w, x, r):
+        """States when the result r of an operation is a NaN, and which sign it has if it is none."""
+        nan, neg, inf, zero = (lambda t, k=k: self.mk(k, t) for k in (K.FP_IS_NAN, K.FP_IS_NEG, K.FP_IS_INF, K.FP_IS_ZERO))
+        same, both, some, no = (lambda *t, k=k: self.mk(k, *t) for k in (K.EQUAL, K.AND, K.OR, K.NOT))
+        if op in ("sitofp", "uitofp"):
+            nothing = self.num(x[0].sort().bv_size(), 0)
+            out = [no(nan(r)), same(zero(r), same(x[0], nothing)), same(neg(r), self.mk(K.BV_SLT, x[0], nothing)) if op == "sitofp" else no(neg(r))]
+        elif op in self.NEAREST or op in ("fpext", "fptrunc"):
+            out = [same(nan(r), nan(x[0])), same(neg(r), neg(x[0]))] + ([] if op == "fptrunc" else [same(inf(r), inf(x[0]))])
+        elif op == "sqrt":
+            out = [same(nan(r), some(nan(x[0]), both(neg(x[0]), no(zero(x[0]))))), some(nan(r), same(neg(r), neg(x[0])))]
+        elif op in ("fadd", "fsub", "fmul", "fdiv"):
+            a, b = x
+            apart = self.mk(K.DISTINCT, neg(a), neg(b))
+            if op in ("fmul", "fdiv"):
+                bad = some(both(zero(a), inf(b)), both(inf(a), zero(b))) if op == "fmul" else some(both(zero(a), zero(b)), both(inf(a), inf(b)))
+                sign = same(neg(r), apart)
+            else:
+                alike = no(apart) if op == "fadd" else apart
+                bad = both(inf(a), inf(b), no(alike))
+                sign = some(no(alike), same(neg(r), neg(a)))
+            out = [same(nan(r), some(nan(a), nan(b), bad)), some(nan(r), sign)]
+        else:
+            return
+        self.used.add(f"class of {op}")
+        self.know(r, *out)
 
     def to_integer(self, op, w, x, got, name):
         signed, whole = "tosi" in op, self.mk(K.FP_RTI, self.rm(RM.RTZ), x)
@@ -575,6 +746,7 @@ class OnBitwuzla:
     def differ(self, x, lo, f):
         """The lane of x from bit lo on is not the value f."""
         x = self.slice(x, lo, f.w)
+        self.agnostic |= x.free is not None and f.free is not None
         if x.loose and f.loose:
             return self.mk(K.DISTINCT, self.number(x), self.number(f))  # two results of arithmetic: equal, or a NaN each
         off = self.mk(K.BV_XOR, self.bits(x), self.bits(f))
@@ -658,6 +830,9 @@ class OnBitwuzla:
     def any_of(self, ts):
         return self.mk(K.OR, *ts) if len(ts) > 1 else ts[0]
 
+    def all_of(self, ts):
+        return self.mk(K.AND, *ts) if len(ts) > 1 else ts[0]
+
     def no(self, t):
         return self.mk(K.NOT, t)
 
@@ -667,7 +842,7 @@ class OnBitwuzla:
         o.set(bitwuzla.Option.TIME_LIMIT_PER, limit)
         o.set(bitwuzla.Option.PRODUCE_MODELS, model)
         s = bitwuzla.Bitwuzla(self.t, o)
-        for t in (*asserts, *self.side):
+        for t in (*asserts, *self.about(asserts)):
             s.assert_formula(t)
         r = {bitwuzla.Result.SAT: "sat", bitwuzla.Result.UNSAT: "unsat"}.get(s.check_sat(), "unknown")
         return r, {k: int(s.get_value(t).value(10)) for k, t in self.inputs.items()} if model and r == "sat" else None
@@ -696,17 +871,22 @@ class Row(tuple):
 
 
 class OnZ3:
-    """Everything is a pattern of bits. A number is a pattern in which every NaN is the same one, comparisons and signs
-    are done on the pattern, and Z3's floating point only rounds."""
+    """Everything is a pattern of bits. A number is a pattern in which every NaN is the same one, and comparisons and signs
+    are done on the pattern. Only what comes out of a real rounding operation is a floating-point term of Z3, and stays one
+    through signs, choices, comparisons and the next operation: `native` knows which pattern stands for which term. Its bits
+    are taken where the program looks at bits."""
     name = "z3"
     TESTS = {"eq": lambda x, y: x == y, "ne": lambda x, y: x != y, "ult": z3.ULT, "ule": z3.ULE, "ugt": z3.UGT, "uge": z3.UGE,
              "slt": lambda x, y: x < y, "sle": lambda x, y: x <= y, "sgt": lambda x, y: x > y, "sge": lambda x, y: x >= y}
     PLAIN = {"add": lambda x, y: x + y, "gep": lambda x, y: x + y, "sub": lambda x, y: x - y, "mul": lambda x, y: x * y, "udiv": z3.UDiv, "urem": z3.URem, "sdiv": lambda x, y: x / y,
              "srem": z3.SRem, "and": lambda x, y: x & y, "or": lambda x, y: x | y, "xor": lambda x, y: x ^ y, "shl": lambda x, y: x << y, "lshr": z3.LShR, "ashr": lambda x, y: x >> y}
 
-    def __init__(self, contract=None, exact=()):
+    def __init__(self, contract=None, exact=(), lemmas=0):
         self.contract, self.exact, self.unsure = contract, exact, schema.unsure(contract) if contract else ()
         self.known, self.given, self.names, self.fresh, self.seen = {}, [], {}, 0, {}
+        self.lemmas, self.used, self.agnostic = lemmas, set(), False
+        self.native, self.opposite = {}, {}  # id of a pattern -> (pattern, its term), id of a value -> (value, the one with the other sign)
+        self.shared = {}  # see `where`
 
     # patterns
     @staticmethod
@@ -719,11 +899,34 @@ class OnZ3:
     def magnitude(self, x):
         return x & ((1 << x.size() - 1) - 1)
 
+    def term(self, x):
+        """The floating-point term that a number stands for, None if it did not come out of a real operation."""
+        return self.native[x.get_id()][1] if x.get_id() in self.native else None
+
+    def as_float(self, x):
+        r = self.term(x)
+        return z3.fpBVToFP(x, z3.FPSort(*FORMAT[x.size()])) if r is None else r
+
+    def standing_for(self, r, x):
+        """x, the pattern of the floating-point term r."""
+        self.native[x.get_id()] = x, r
+        return x
+
     def is_nan(self, x):
-        return z3.UGT(self.magnitude(x), z3.BitVecVal(self.layout(x.size())[1], x.size()))
+        r = self.term(x)
+        return z3.UGT(self.magnitude(x), z3.BitVecVal(self.layout(x.size())[1], x.size())) if r is None else z3.fpIsNaN(r)
 
     def negative(self, x):
-        return z3.Extract(x.size() - 1, x.size() - 1, x) == 1
+        r = self.term(x)
+        return z3.Extract(x.size() - 1, x.size() - 1, x) == 1 if r is None else z3.fpIsNegative(r)
+
+    def is_inf(self, x):
+        r = self.term(x)
+        return self.magnitude(x) == z3.BitVecVal(self.layout(x.size())[1], x.size()) if r is None else z3.fpIsInf(r)
+
+    def no_size(self, x):
+        r = self.term(x)
+        return self.magnitude(x) == 0 if r is None else z3.fpIsZero(r)
 
     def number(self, x):
         return z3.If(self.is_nan(x), z3.BitVecVal(self.layout(x.size())[2], x.size()), x)
@@ -910,19 +1113,34 @@ class OnZ3:
         three = z3.If(test, p[0], q[0]), free, p[2] or q[2]
         if not isinstance(p, Pattern) and not isinstance(q, Pattern):
             return three
-        return Pattern(three, z3.If(test, self.read(p), self.read(q)), getattr(p, "loose", False) and getattr(q, "loose", False))
+        x, y = self.read(p), self.read(q)
+        number = z3.If(test, x, y)
+        if self.term(x) is not None or self.term(y) is not None:
+            self.standing_for(z3.If(test, self.as_float(x), self.as_float(y)), number)
+        return Pattern(three, number, getattr(p, "loose", False) and getattr(q, "loose", False))
 
     def apply(self, op, w, a, pred, exact):
         x = a[0][0]
         if op == "fcmp":
             return self.one_bit(self.compare(pred, self.read(a[0]), self.read(a[1]))), None, False
         if op in ("fneg", "fabs", "copysign"):
-            return self.signs(op, w, a)
+            before = self.opposite.get(id(a[0])) if self.lemmas > 1 and op != "copysign" else None
+            if before:
+                self.used.add("-(-x) is x" if op == "fneg" else "|-x| is |x|")
+                return before[1] if op == "fneg" else self.apply(op, w, [before[1]], pred, exact)
+            v = self.signs(op, w, a)
+            if op == "fneg":
+                self.opposite[id(v)] = v, a[0]
+            return v
         if op in CHOOSE:
             return self.result(self.extreme(op, self.read(a[0]), self.read(a[1])))
         if op in schema.IEEE:
-            r = self.rounded(op, w, [v[0] if op in ("sitofp", "uitofp") else self.read(v) for v in a], exact)
-            return (r, None, False) if op in TO_INT or op in ("sitofp", "uitofp") else self.result(self.number(r))
+            r = self.rounded(op, w, a, exact)
+            if op in TO_INT:
+                return r, None, False
+            if op in ("sitofp", "uitofp"):
+                return (r, None, False) if self.term(r) is None else Pattern((r, None, False), r, False)
+            return self.result(r)
         if op == "freeze":  # only `meaning` can say what it gives
             raise NotImplementedError
         tainted = any(v[2] for v in a)
@@ -1002,8 +1220,11 @@ class OnZ3:
         unordered = z3.Or(self.is_nan(x), self.is_nan(y))
         if pred == "uno" or pred == "ord":
             return unordered if pred == "uno" else z3.Not(unordered)
-        same = z3.Or(x == y, self.magnitude(x | y) == 0)
-        less, more = self.below(x, y), self.below(y, x)
+        if self.term(x) is not None or self.term(y) is not None:
+            p, q = self.as_float(x), self.as_float(y)
+            same, less, more = z3.fpEQ(p, q), z3.fpLT(p, q), z3.fpLT(q, p)
+        else:
+            same, less, more = z3.Or(x == y, self.magnitude(x | y) == 0), self.below(x, y), self.below(y, x)
         holds = {"eq": same, "ne": z3.Not(same), "lt": less, "gt": more, "le": z3.Or(less, same), "ge": z3.Or(more, same)}[pred[1:]]
         return z3.Or(unordered, holds) if pred[0] == "u" else z3.And(z3.Not(unordered), holds)
 
@@ -1014,8 +1235,7 @@ class OnZ3:
             three = (x ^ top, free, tainted) if op == "fneg" else (x & low, None if free is None else free & low, tainted)
             if not isinstance(a[0], Pattern):
                 return three
-            number = a[0].number
-            return Pattern(three, z3.If(self.is_nan(number), number, number ^ top if op == "fneg" else number & low), op == "fneg" and a[0].loose)
+            return Pattern(three, self.signed(op, a[0].number), op == "fneg" and a[0].loose)
         y, sign, other = a[1]
         if (free is not None or sign is not None) and not (tainted and other):
             zero = z3.BitVecVal(0, w)
@@ -1023,6 +1243,12 @@ class OnZ3:
         else:
             free = None
         return x & low | y & top, free, tainted or other
+
+    def signed(self, op, number):
+        """-x or |x| of a number."""
+        w, r = number.size(), self.term(number)
+        x = z3.If(self.is_nan(number), number, number ^ z3.BitVecVal(1 << w - 1, w) if op == "fneg" else number & z3.BitVecVal((1 << w - 1) - 1, w))
+        return x if r is None else self.standing_for(z3.fpNeg(r) if op == "fneg" else z3.fpAbs(r), x)
 
     def unknown(self, name, a, result):
         return z3.Function(name, *(x.sort() for x in a), result)(*a)
@@ -1042,25 +1268,32 @@ class OnZ3:
             other = z3.If(self.unknown(f"{op}.nan", [x, y], z3.BoolSort()), other, nan)
         return z3.If(some, other, r)
 
-    def rounded(self, op, w, a, exact):
-        """The pattern of the result. The operands are numbers, only integers come as they are."""
-        got = a[0].size()
-        x = a
-        name, sort = f"{op}.{got}.{w}", z3.BitVecSort(w)
+    def rounded(self, op, w, values, exact):
+        """The number that comes out, for an integer its bits."""
+        whole = op in ("sitofp", "uitofp")
+        x = [v[0] if whole else self.read(v) for v in values]
+        got = x[0].size()
         if not exact or op == "frem":
-            r = self.unknown(name, x, sort)
-            if op in ("sitofp", "uitofp"):  # the only thing known about it here: it is no NaN
+            flip = False
+            if self.lemmas > 1 and op in ("fadd", "fsub", "fmul", "fdiv", "fma"):
+                op, x, flip = self.one_spelling(op, w, values)
+            r = self.unknown(f"{op}.{got}.{w}", x, z3.BitVecSort(w))
+            if op in TO_INT:
+                return r
+            if whole:  # the only thing known about it here: it is no NaN
                 self.given.append(z3.Not(self.is_nan(r)))
-            return r
+            else:
+                r = self.number(r)
+            if self.lemmas:
+                self.state_class(op, w, x, r)
+            return self.signed("fneg", r) if flip else r
         if op in TO_INT:
-            return self.cut_off(op, w, x[0], name)
+            return self.cut_off(op, w, x[0], f"{op}.{got}.{w}")
         into, near = z3.FPSort(*FORMAT[w]), z3.RNE()
-        if op == "sitofp":
-            r = z3.fpSignedToFP(near, x[0], into)
-        elif op == "uitofp":
-            r = z3.fpUnsignedToFP(near, x[0], into)
+        if whole:
+            r = (z3.fpSignedToFP if op == "sitofp" else z3.fpUnsignedToFP)(near, x[0], into)
         else:
-            v = [z3.fpBVToFP(t, z3.FPSort(*FORMAT[got])) for t in x]
+            v = [self.as_float(t) for t in x]
             if op in ("fpext", "fptrunc"):
                 r = z3.fpFPToFP(near, v[0], into)
             elif op == "fmuladd":
@@ -1070,7 +1303,75 @@ class OnZ3:
                 r = z3.fpRoundToIntegral({"ffloor": z3.RTN(), "fceil": z3.RTP(), "ftrunc": z3.RTZ(), "fround": z3.RNA(), "froundeven": near}[op], v[0])
             else:
                 r = {"fadd": z3.fpAdd, "fsub": z3.fpSub, "fmul": z3.fpMul, "fdiv": z3.fpDiv, "sqrt": z3.fpSqrt, "fma": z3.fpFMA}[op](near, *v)
-        return z3.If(z3.fpIsNaN(r), z3.BitVecVal(self.layout(w)[2], w), z3.fpToIEEEBV(r))
+        r = self.standing_for(r, z3.If(z3.fpIsNaN(r), z3.BitVecVal(self.layout(w)[2], w), z3.fpToIEEEBV(r)))
+        if self.lemmas:
+            self.state_class(op, w, x, r)
+        return r
+
+    def one_spelling(self, op, w, values):
+        """The operation, its operands and whether the sign of the result is flipped, after everything that the lemmas say is
+        the same was written in one way. As `OnBitwuzla.normal`, and written for patterns."""
+        fraction, inf, _, top = self.layout(w)
+        one = inf // 2 >> fraction << fraction  # the exponent of 1.0 is all ones but the highest
+        operands = []  # (number, its bits if it is a constant, is it the negative of that?)
+        for v in values:
+            minus = False
+            while id(v) in self.opposite:
+                v, minus = self.opposite[id(v)][1], not minus
+            bits = z3.simplify(v[0])
+            number = bits.as_long() if z3.is_bv_value(bits) else None
+            if number is not None and number & top:
+                number, minus = number ^ top, not minus
+                v = z3.BitVecVal(number, w), None, False
+            operands.append([self.read(v), number, minus])
+        a, b, *rest = operands
+        flip = False
+        if op == "fsub":
+            self.used.add("x - y is x + (-y)")
+            op, b[2] = "fadd", not b[2]
+        elif op in ("fmul", "fdiv"):
+            if a[2] or b[2]:
+                self.used.add("(-x) * y is -(x * y)" if op == "fmul" else "(-x) / y is -(x / y)")
+            flip, a[2], b[2] = a[2] != b[2], False, False
+            if op == "fdiv" and b[1] is not None and halves(b[1], w):
+                self.used.add("x / 2^k is x * 2^-k")
+                other = 2 * one - b[1]
+                op, b = "fmul", [self.number(z3.BitVecVal(other, w)), other, False]
+            if op == "fmul" and one + (1 << fraction) in (a[1], b[1]):
+                self.used.add("x * 2 is x + x")
+                x = a if b[1] == one + (1 << fraction) else b
+                op, a, b = "fadd", x, list(x)
+        out = [self.signed("fneg", x) if minus else x for x, _, minus in (a, b, *rest)]
+        out = [z3.simplify(x) if z3.is_bv_value(z3.simplify(x)) else x for x in out]
+        self.native.setdefault("alive", []).append(out)  # so that no other term gets their ids
+        if op != "fdiv" and out[0].get_id() > out[1].get_id():
+            self.used.add({"fadd": "x + y is y + x", "fmul": "x * y is y * x", "fma": "fma(x, y, z) is fma(y, x, z)"}[op])
+            out[0], out[1] = out[1], out[0]
+        return op, out, flip
+
+    def state_class(self, op, w, x, r):
+        """As `OnBitwuzla.classify`: when is r a NaN, and what is its sign if not?"""
+        nan, minus = self.is_nan(r), self.negative(r)
+        if op in ("sitofp", "uitofp"):
+            facts = [z3.Not(nan), self.no_size(r) == (x[0] == 0), minus == (x[0] < 0 if op == "sitofp" else z3.BoolVal(False))]
+        elif op in ("ffloor", "fceil", "ftrunc", "fround", "froundeven", "fpext", "fptrunc"):
+            facts = [nan == self.is_nan(x[0]), z3.Implies(z3.Not(nan), minus == self.negative(x[0]))]
+            if op != "fptrunc":
+                facts.append(self.is_inf(r) == self.is_inf(x[0]))
+        elif op == "sqrt":
+            facts = [nan == z3.Or(self.is_nan(x[0]), z3.And(self.negative(x[0]), z3.Not(self.no_size(x[0])))), z3.Implies(z3.Not(nan), minus == self.negative(x[0]))]
+        elif op in ("fadd", "fsub"):
+            p, q = self.negative(x[0]), self.negative(x[1])
+            q = z3.Not(q) if op == "fsub" else q
+            facts = [nan == z3.Or(self.is_nan(x[0]), self.is_nan(x[1]), z3.And(self.is_inf(x[0]), self.is_inf(x[1]), p != q)), z3.Implies(z3.And(z3.Not(nan), p == q), minus == p)]
+        elif op in ("fmul", "fdiv"):
+            (z, i), (y, j) = ((self.no_size(t), self.is_inf(t)) for t in x)
+            clash = z3.Or(z3.And(z, j), z3.And(i, y)) if op == "fmul" else z3.Or(z3.And(z, y), z3.And(i, j))
+            facts = [nan == z3.Or(self.is_nan(x[0]), self.is_nan(x[1]), clash), z3.Implies(z3.Not(nan), minus == (self.negative(x[0]) != self.negative(x[1])))]
+        else:
+            return
+        self.used.add(f"class of {op}")
+        self.given += facts
 
     def cut_off(self, op, w, x, name):
         """To an integer, toward zero. Whether it fits is read off the pattern: the size of a number grows with it."""
@@ -1085,7 +1386,7 @@ class OnZ3:
                 fraction, e = fraction >> 1, e + 1
             return z3.ULT(size, z3.BitVecVal(min((e + bias - 1 << p - 1) + fraction, self.layout(got)[1]), got))
         fits_up, fits_down = under(1 << (w - 1 if signed else w)), under((1 << w - 1) + 1 if signed else 1)
-        v = z3.fpBVToFP(x, z3.FPSort(*FORMAT[got]))
+        v = self.as_float(x)
         r = z3.fpToSBV(z3.RTZ(), v, z3.BitVecSort(w)) if signed else z3.fpToUBV(z3.RTZ(), v, z3.BitVecSort(w))
         if not signed:
             r = z3.If(negative, z3.BitVecVal(0, w), r)  # -0.5 becomes 0
@@ -1098,8 +1399,10 @@ class OnZ3:
     # questions
     def differ(self, x, lo, f):
         x = self.out_of(x, lo + f[0].size() - 1, lo)
-        if getattr(x, "loose", False) and getattr(f, "loose", False):
-            return x.number != f.number  # two results of arithmetic: equal, or a NaN each
+        self.agnostic |= x[1] is not None and f[1] is not None
+        if getattr(x, "loose", False) and getattr(f, "loose", False):  # two results of arithmetic: equal, or a NaN each
+            p, q = x.number, f.number
+            return p != q if self.term(p) is None and self.term(q) is None else self.as_float(p) != self.as_float(q)
         off = x[0] ^ f[0]
         return (off if x[1] is None or f[1] is None else off & ~(x[1] & f[1])) != 0
 
@@ -1107,10 +1410,10 @@ class OnZ3:
         return v[0] == value
 
     def invariant(self, v, kind):
-        x = v[0]
+        x = v.number if isinstance(v, Pattern) else v[0]
         if kind == "not nan":
             return z3.Not(self.is_nan(x))
-        return z3.Or(self.is_nan(x), z3.Not(self.negative(x)), self.magnitude(x) == 0)
+        return z3.Or(self.is_nan(x), z3.Not(self.negative(x)), self.no_size(x))
 
     def facts(self, turn=True):
         c, nodes, out = self.contract, self.contract["body"]["nodes"], []
@@ -1181,6 +1484,9 @@ class OnZ3:
     def any_of(self, ts):
         return z3.Or(*ts)
 
+    def all_of(self, ts):
+        return z3.And(*ts)
+
     def no(self, t):
         return z3.Not(t)
 
@@ -1200,25 +1506,50 @@ SOLVERS = (OnBitwuzla, OnZ3)
 
 # -- the checker -----------------------------------------------------------------------------------------------
 
+NANS = "a NaN from arithmetic is any NaN, its bits are not part of the claim"
+
+
+def where(e, here):
+    """The statement of an encoder that these nodes have these values, as a list. Thousands of goals have the same ones."""
+    here = tuple(here)
+    if here not in e.shared:
+        e.shared[here] = [e.all_of([e.is_bit(e.node(n), v) for n, v in here])] if here else []
+    return e.shared[here]
+
+
 class Check:
     """Asks both solvers and keeps count. Bitwuzla goes first, as it is mostly the faster one."""
 
     def __init__(self, contract=None):
         self.c, self.stats = contract, verify.Stats()
+        self.rounded, self.agnostic, self.lemmas = False, False, set()  # what the proof rests on, see `trust`
 
-    def open(self, builds, exact, limit):
+    def trust(self, contract):
+        """In words for the summary: who answers for the rounding, what is said about NaNs, and which lemmas were at hand."""
+        widths = {f for f in FORMAT if any(n["w"] == f for n in contract["body"]["nodes"])} if contract else set(FORMAT)
+        alone = sorted(x for x in self.lemmas if any((x, w) in ALONE for w in widths))
+        out = {"fp": "two encoders" if self.rounded else "structural", "nan": NANS if self.agnostic else "bit for bit"}
+        return {**out, **({"lemmas": sorted(self.lemmas)} if self.lemmas else {})}, tuple(f"IEEE-754: {x} (Bitwuzla alone, Z3 {'confirms it for 16 bits and gives no answer for more' if (x, 16) not in ALONE else 'gives no answer for any width'})" for x in alone)
+
+    def open(self, builds, exact, limit, lemmas=0):
         """Which of the questions stay open: {number: the first answer that was not unsat}. A question is a function that
         gives an encoder's statements, and it is closed if both solvers say that these cannot all be true."""
-        left = {}
+        left, used, agnostic = {}, set(), False
         for solver in SOLVERS:
-            e = solver(self.c, exact)
+            e = solver(self.c, exact, lemmas)
             for i, build in enumerate(builds):
                 if i not in left:
                     start = time.perf_counter()
                     r, _ = e.ask(build(e), limit)
-                    LOG.append((solver.name, "exact" if exact else "quick", r, time.perf_counter() - start))
+                    LOG.append((solver.name, "exact" if exact else "lemma" if lemmas else "quick", r, time.perf_counter() - start))
                     if r != "unsat":
                         left[i] = r
+            used |= e.used
+            agnostic |= e.agnostic
+        if len(left) < len(builds):
+            self.rounded |= bool(exact)
+            self.lemmas |= used
+            self.agnostic |= agnostic
         self.stats.failed += len(left)
         self.stats.queries += len(builds) - len(left)
         return left
@@ -1226,10 +1557,10 @@ class Check:
     def all_equal(self, goals, assume=lambda e: []):
         """Each goal is (name, value of an encoder, first bit, formula, nodes and their values where it matters). Refused
         unless all hold."""
-        wrong = lambda value, lo, f, here=(): lambda e: [*assume(e), *(e.is_bit(e.node(n), v) for n, v in here), e.differ(value(e), lo, e.formula(f))]  # noqa: E731
+        wrong = lambda value, lo, f, here=(): lambda e: [*assume(e), *where(e, here), e.differ(value(e), lo, e.formula(f))]  # noqa: E731
         left = self.open([wrong(*g[1:]) for g in goals], (), QUICK_MS)
         for i in left:
-            r = self.open([wrong(*goals[i][1:])], True, EXACT_MS).get(0)
+            r = self.open([wrong(*goals[i][1:])], (), QUICK_MS, 2).get(0) and self.open([wrong(*goals[i][1:])], True, EXACT_MS).get(0)
             need(r is None, f"{goals[i][0]}: " + ("no answer in time" if r == "unknown" else "the formula is something else"))
 
 
@@ -1303,12 +1634,13 @@ def check_dead(contract, claim):
         need(type(i) is int and 0 <= i < len(phis) and kind in INVARIANTS and nodes[phis[i]["node"]]["w"] in FORMAT, "no such invariant")
 
     def closed(build, roots, why):
-        """Unknown functions first, then the real operations next to the question, then more of them."""
+        """Unknown functions first, then with what is known about their results, then the real operations next to the
+        question, then more of them."""
         tried = None
-        for depth in (0, 2, 5):
+        for depth, lemmas in ((0, 0), (0, 1), (2, 1), (5, 1)):
             exact = near(nodes, roots, depth)
-            if exact != tried:
-                left, tried = k.open([build], exact, DEAD_MS), exact
+            if (exact, lemmas) != tried:
+                left, tried = k.open([build], exact, DEAD_MS, lemmas), (exact, lemmas)
                 if not left:
                     return
         raise Refused(why)
@@ -1764,7 +2096,8 @@ def verify_float_claim(contract, claim):
                 return laws.Proof(False, "unknown kind of claim")
             claim = type(claim)(**{k: as_tuple(v) for k, v in vars(claim).items()})
             k, summary, requires = CHECKS[type(claim)](contract, claim)
-            return laws.Proof(True, "proved", summary, requires, k.stats)
+            trust, more = k.trust(contract)
+            return laws.Proof(True, "proved", {**summary, **trust}, (*requires, *more), k.stats)
     except Refused as e:
         return laws.Proof(False, str(e))
     except TimeoutError:  # the caller's clock, not an answer
@@ -1795,7 +2128,7 @@ def verify_extra_claim(region, claim):
         return result(p.ok, p.reason, p)
     # A region that runs others, as the gate in hacks.py does it for CompositionalLaw: every one of them has a claim that
     # says all about it, proved by its own gate, and the code around them is short.
-    parts, known, requires, queries = {}, [], [], 0
+    parts, known, requires, queries, trust = {}, [], [], 0, set()
     try:
         parts = {i: x for i, x in candidate.claim.parts}
         children = dict(zip((i for i, e in enumerate(c["effects"]) if e["kind"] in schema.CALLS), region.children))
@@ -1814,10 +2147,12 @@ def verify_extra_claim(region, claim):
         if not q.proved or q.summary.get("tier") == "shape":
             return result(False, f"effect {i}: {'not known in full' if q.proved else q.reason}")
         queries += q.queries
+        trust |= {q.summary.get("fp"), q.summary.get("nan")}
         known.append({"effect": i, "region": child.id, "digest": q.digest, "says": type(inner).__name__, "tier": q.summary.get("tier", "identified"), "property": q.summary.get("property") or getattr(inner, "family", None)})
         requires += [f"{child.id}: {x}" for x in q.requires if f"{child.id}: {x}" not in requires]
     out = result(True, "proved", p)
-    return dataclasses.replace(out, requires=(*out.requires, *requires), queries=out.queries + queries, summary={**p.summary, "tier": "composed", "order_sensitive": True, "composed_of": known})
+    return dataclasses.replace(out, requires=(*out.requires, *requires), queries=out.queries + queries, summary={**p.summary, "tier": "composed", "order_sensitive": True, "composed_of": known,
+                               "fp": "two encoders" if "two encoders" in trust else p.summary["fp"], "nan": NANS if NANS in trust else p.summary["nan"]})
 
 
 def proved_part(child, claim):
