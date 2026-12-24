@@ -274,8 +274,8 @@ def from_subset_scan(made, loops=NOTHING):
 
 
 def from_varint(made, loops=NOTHING):
-    """One limit in front, or two and the stack if numbers are stored: that is more than the arbiter allows for a short input, and it stays so."""
-    return _ready(made, "evis_seq", "varint_decode", ("loads", "sink", "width", "kernel", "min"), loops, lambda c: 2 * LENGTH_TEST + 2 if c.params["sink"].startswith("decode_") else LENGTH_TEST)
+    """What a short input pays is what the planner has counted: one limit in front, or two and the stack if numbers are stored"""
+    return _ready(made, "evis_seq", "varint_decode", ("loads", "sink", "width", "kernel", "min"), loops)
 
 
 def from_coldexit(made, loops=NOTHING):
@@ -291,7 +291,7 @@ def from_parsers(path, loops=NOTHING):
     for e in plan["entries"]:
         hook = _hook(path, e)
         at, x = (e["function"], hook, e["header"]), proofs.get(e["proof"], {})
-        tuning = {k: e[k] for k in ("peel", "again", "pause", "long", "alone", "min") if k in e}
+        tuning = {k: e[k] for k in ("peel", "again", "long", "alone", "min") if k in e}
         if e["kind"] == "run":
             n, size = CLASS[e["class"]]
             idle = bin(int(e["set"], 16)).count("1") if e["set"] else None

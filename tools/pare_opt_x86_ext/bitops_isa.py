@@ -5,19 +5,17 @@ is taken with all its bits, a saturated sum with one bit more, a shift is a choi
 with both solvers that the rule in use and the one from here say the same for all inputs, `against_cpu` and `against_model` compare what
 is in use with this processor and with x86-model. Comparisons, minima, maxima and blends by a mask stand in `ifconv_isa` like that already.
 
-OPERATIONS. `install` teaches `turns.Turn.compute` the nodes bitreverse, ctlz, cttz, uadd_sat, usub_sat, sadd_sat, ssub_sat, udiv, urem, sdiv and
-srem: for machine code (`OnZ3`), for the contract of layer 1 (`OnTerms`: its own operators) and on plain integers (`OnNumbers`). A division in a
-question about machine code is the formula with the multiplier, and only after `bitops_proofs.theorem` has shown that this is the division.
-
-To be folded into `machine.py` and `turns.py` when the tracks are merged.
+OPERATIONS. `turns.operation` has them: bitreverse, ctlz, cttz, uadd_sat, usub_sat, sadd_sat, ssub_sat, udiv, urem, sdiv and srem, for machine code, for
+the contract of layer 1 and on plain integers.
 """
 import random
 
 import iced_x86 as iced
 import z3 as z
 
-from pare_opt_x86_ext import ifconv_isa, machine, meaning, turns
+from pare_opt_x86_ext import ifconv_isa, machine, meaning
 from pare_opt_x86_ext.machine import M, X
+from pare_opt_x86_ext.turns import DIVISIONS, OPS, PAIRS, UNARY, on_bits, on_numbers  # noqa: F401  for bitops_proofs and the tests
 from pare_x86_core import elf, solver
 from pare_x86_core.solver import bv, extract, from_bytes, require
 
@@ -282,85 +280,5 @@ def against_model(part=(0, 1), count=2, seed=0, timeout=280, mnemonics=None):
     return meaning.model_says(lines(mnemonics)[part[0]::part[1]], f"Bitops{part[0]}", count, seed, timeout, lambda state, line, k: with_edges(state, random.Random(f"{seed}:{line}:{k}")))
 
 
-# -- the operations -----------------------------------------------------------------------------------------------------------------
-
-UNARY = ("bitreverse", "ctlz", "cttz")
-PAIRS = ("uadd_sat", "usub_sat", "sadd_sat", "ssub_sat")
-DIVISIONS = ("udiv", "urem", "sdiv", "srem")
-OPS = UNARY + PAIRS + DIVISIONS
-
-
-def on_numbers(op, w, a, b=0):
-    """The operation on integers from 0 to 2^w - 1, as the language reference of LLVM has it. `b` of a signed division: with its sign."""
-    top, signed = (1 << w) - 1, turns.signed
-    if op == "bitreverse":
-        return int(f"{a:0{w}b}"[::-1], 2)
-    if op == "ctlz":
-        return w - a.bit_length()
-    if op == "cttz":
-        return (a & -a).bit_length() - 1 if a else w
-    if op == "uadd_sat":
-        return min(a + b, top)
-    if op == "usub_sat":
-        return max(a - b, 0)
-    if op in ("sadd_sat", "ssub_sat"):
-        r = signed(a, w) + signed(b, w) * (1 if op == "sadd_sat" else -1)
-        return max(-(1 << w - 1), min(r, (1 << w - 1) - 1)) & top
-    require(op in DIVISIONS and b, f"no operation: {op} by {b}")
-    if op in ("udiv", "urem"):
-        return a // b if op == "udiv" else a % b
-    x = signed(a, w)
-    q = abs(x) // abs(b) * (1 if (x < 0) == (b < 0) else -1)
-    return (q if op == "sdiv" else x - q * b) & top
-
-
-def on_bits(op, x, y=None):
-    """All but the divisions, as a formula: what the operation is by definition, without anything clever"""
-    w = x.size()
-    if op == "bitreverse":
-        return z.Concat(*(extract(i, i, x) for i in range(w)))
-    if op in ("ctlz", "cttz"):  # the first one that is found wins, so it is asked last
-        out = bv(w, w)
-        for n in reversed(range(w)):
-            at = w - 1 - n if op == "ctlz" else n
-            out = z.If(extract(at, at, x) == bv(1, 1), bv(n, w), out)
-        return out
-    top, least = bv((1 << w) - 1, w), bv(1 << w - 1, w)
-    if op == "uadd_sat":
-        return z.If(z.ULT(x + y, x), top, x + y)
-    if op == "usub_sat":
-        return z.If(z.ULT(x, y), bv(0, w), x - y)
-    require(op in ("sadd_sat", "ssub_sat"), f"no operation: {op}")
-    a, b = z.SignExt(1, x), z.SignExt(1, y)
-    r = a + b if op == "sadd_sat" else a - b
-    return z.If(r > z.SignExt(1, ~least), ~least, z.If(r < z.SignExt(1, least), least, extract(w - 1, 0, r)))
-
-
-def compute(on, op, w, c, a):
-    """A node of the plugin: c[0] is the divisor, as a number without a sign"""
-    if isinstance(on, turns.OnTerms):  # the contract knows all of them
-        return on.b.apply(op, w, [*a, on.const(w, c[0])] if op in DIVISIONS else list(a))
-    d = (c[0] if op in ("udiv", "urem") else turns.signed(c[0], w)) if op in DIVISIONS else None
-    if isinstance(on, turns.OnNumbers):
-        return on_numbers(op, w, a[0][0], d if d is not None else a[1][0] if len(a) > 1 else 0), w
-    if d is None:
-        return on_bits(op, *a)
-    from pare_opt_x86_ext import bitops_proofs
-    return bitops_proofs.proved(op, w, d)(a[0])
-
-
-def install():
-    """Rules for mnemonics that have none so far (there are none today), and the nodes above for `turns.Turn`. Doing it twice changes nothing."""
-    new = {m for m in RULES if m not in X._EXEC}
-    X._EXEC.update({m: RULES[m] for m in new})
-    if not getattr(turns.Turn.compute, "bitops", False):
-        before = turns.Turn.compute
-
-        def both(self, on, n, a):
-            return compute(on, n["op"], n["w"], [int(x) for x in n["c"]], a) if n["op"] in OPS else before(self, on, n, a)
-        both.bitops = True
-        turns.Turn.compute = both
-    return new
-
-
+require(all(m in X._EXEC for m in RULES), "machine.py has no rule for one of these")
 assert machine.X is X

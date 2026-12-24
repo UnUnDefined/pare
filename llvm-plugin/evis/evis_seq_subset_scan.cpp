@@ -667,9 +667,12 @@ CallInst *callAssembly(IR &B, const Twine &Name, const std::string &Body, Type *
 
 // void (ptr to, ptr from, i64 k): to[i] = from[i], from 8 to 32 bits, for k >= 4 and areas that are apart. Reads from[0 .. k) and writes to[0 .. k), and no
 // byte beside them: the last block of eight, or of four, goes back as far as it has to. In LLVM IR for AVX2 whatever the module is built for, so
-// llc makes the same code everywhere. The name ends in the digest of the text.
+// llc makes the same code everywhere. The name ends in the digest of the text, which has only numbers for values and blocks: rustc throws their names
+// away and `opt` keeps them, and the kernel that was proved with one has to be found again by the other.
 Function *widenKernel(Module &M) {
   LLVMContext &C = M.getContext();
+  const bool Nameless = C.shouldDiscardValueNames();
+  C.setDiscardValueNames(true);
   IR B(C);
   Type *I64 = B.getInt64Ty(), *Ptr = B.getPtrTy();
   Function *F = Function::Create(FunctionType::get(B.getVoidTy(), {Ptr, Ptr, I64}, false), GlobalValue::WeakAnyLinkage, "evis_seq_widen1to4", M);
@@ -719,6 +722,7 @@ Function *widenKernel(Module &M) {
       Y.print(OS, Slots), OS << '\n';
   OS << "target-features=+avx2 widen-1";
   LoopGuard::markLoweredLatch(*Back, /*DisableVectorize=*/true, /*DisableUnroll=*/true, /*AlignBytes=*/32); // after that: metadata has numbers of the module
+  C.setDiscardValueNames(Nameless);
   const std::string Name = "evis_seq_widen1to4_" + sha256Hex(Text).substr(0, 16);
   if (Function *Old = M.getFunction(Name)) {
     F->eraseFromParent();

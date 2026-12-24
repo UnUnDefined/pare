@@ -40,7 +40,7 @@ def shape(i, text):
         kind = r[0] if r[0] in "xy" else "b" if r[-1] in "lb" or r in ("ah", "bh", "ch", "dh") else "e" if r[0] == "e" or r[-1] == "d" else "w" if r[-1] == "w" or len(r) == 2 and r[0] != "r" else "r"
         full = r.lstrip("xy") if r[0] in "xy" else iced.RegisterExt.full_register(getattr(iced.Register, r.upper()))
         return f"{kind}{seen.setdefault(full, len(seen))}"
-    text = re.sub(r"[+-]-?[0-9A-F]+h?(?=\])", "", text)
+    text = re.sub(r"[+-]-?[0-9A-F]+h?(?=\])", "", re.sub(r"\b(r\d+)b\b", r"\1l", text))  # iced-x86 writes r8b for the lowest byte of r8, and Register has R8L
     return i.code, re.sub(r"\b(?:[xy]mm\d+|r\d+[dwbl]?|[re]?(?:ax|bx|cx|dx|si|di|bp|sp)|[abcd][lh]|(?:si|di|bp|sp)l)\b", name, text)
 
 
@@ -71,6 +71,8 @@ def checker():
     proofs; here it gets the one in `turns.OnNumbers`, element by element."""
     mc = machine.binary_check.private("pare_x86_core.model_check")
     mc.X = X
+    vmovdqa = mc._needs_alignment
+    mc._needs_alignment = lambda i: vmovdqa(i) or i.mnemonic == M.VMOVAPS  # both want an address that is a multiple of 32
     numbers = turns.OnNumbers()
 
     class Evaluator(solver.Evaluator):
@@ -156,11 +158,27 @@ def with_counts(state, rng):
     return state
 
 
+_SHIFTS = {"rorx": "rorx {}, {}, 13", "shlx": "shlx {}, {}, {}", "shrx": "shrx {}, {}, {}", "sarx": "sarx {}, {}, {}", "bzhi": "bzhi {}, {}, {}"}
+
+
+def _general(m):
+    """[(what, a line of assembly)] over rcx, rdx, r8 for instructions on general registers, of both sizes"""
+    if m in ("popcnt", "tzcnt", "lzcnt", "blsr", "blsi"):
+        return [(m, f"{m} rcx, r8"), (f"{m} of 32 bits", f"{m} ecx, r8d")]
+    if m in _SHIFTS:
+        return [(m, _SHIFTS[m].format("rcx", "r8", "rdx")), (f"{m} of 32 bits", _SHIFTS[m].format("ecx", "r8d", "edx"))]
+    if m in ("adc", "sbb"):
+        return [(m, f"cmp rcx, r8; {m} rdx, r8")]
+    if m in ("inc", "dec"):
+        return [(m, f"{m} rcx"), (f"{m} of 32 bits", f"{m} ecx")]
+    return {"xchg": [(m, "xchg rcx, r8")], "mul": [(m, "mul r8")]}.get(m, [])
+
+
 # Registers for x86-model: rax, rcx, rdx, r8 and all of ymm. In the blocks some of these read memory; what they do with the value is
 # the same, and the reading itself is compared with the processor only.
 def formal(mnemonics):
     """{mnemonic: a line of assembly}, one for each mnemonic that x86-model is asked about, by the kind of its operands, and one more for
-    those that take an immediate or a register"""
+    those that take an immediate or a register. Jumps are left to the processor."""
     out = {}
     three, two = "ymm1, ymm2, ymm3", "ymm1, ymm2"
     for m in sorted(mnemonics):
@@ -200,8 +218,8 @@ def formal(mnemonics):
             line = f"{m} xmm1, xmm2, xmm3"
         elif m == "vphminposuw":
             line = f"{m} xmm1, xmm2"
-        elif m == "vptest":
-            line = "vptest ymm1, ymm2; setne al"
+        elif m in ("vptest", "vtestps", "vtestpd"):
+            line = f"{m} ymm1, ymm2; setne al"
         elif m in ("vmovd", "vmovq"):
             line = f"{m} xmm1, {'ecx' if m == 'vmovd' else 'rcx'}"
         elif m in ("vpinsrb", "vpinsrw", "vpinsrd", "vpinsrq"):
@@ -220,6 +238,8 @@ def formal(mnemonics):
             line = f"{m} rcx, r8, 13"
         elif m in ("movzx", "movsx"):
             line = f"{m} ecx, cl"
+            if m == "movzx":
+                out["movzx of the second byte"] = "movzx edx, ch"
         elif m.startswith("set"):
             line = f"cmp rcx, r8; {m} al"
         elif m == "lea":
@@ -228,6 +248,12 @@ def formal(mnemonics):
             line = f"{m} ecx"
         elif m.startswith("cmov"):
             line = f"cmp rcx, r8; {m} rcx, r8"
+            out[f"{m} of 32 bits"] = f"cmp rcx, r8; {m} edx, ecx"
+        elif more := _general(m):
+            line = more[0][1]
+            out |= dict(more)
+        elif m[0] == "j":
+            continue
         else:
             line = None
         out[m] = line

@@ -59,6 +59,7 @@ class PlanContext:
     summaries_by_fn: dict = field(default_factory=dict)  # function without loops that writes nothing but through its arguments -> RegionSummary
     finished: tuple = ()  # what LLVM made of each function in the end
     memo: dict = field(default_factory=dict, compare=False, repr=False)  # for `Depends`, which asks the same thing for every loop of a function
+    undefined: frozenset = frozenset()  # (function, hook, header) of loops with a promise about a value that may be undefined, see `refused`
 
     def blackboard(self, contract):
         """The one of this very contract, or None"""
@@ -92,6 +93,10 @@ class PlanContext:
         plans = self.routes.get((function, hook, header))
         return plans is None or any(engine in p.engines or any(x in p.sub_passes for x in passes) for p in plans)
 
+    def refused(self, function, hook, header):
+        """Does the contract of this loop, in some module, break the rules of `noundef_gate`? Then nothing can be proved with it, whatever blocks there are."""
+        return (function, hook, header) in self.undefined
+
     def anywhere(self, family, function, header):
         """The same where a survey does not say at which hook it was made."""
         hooks = {k[1] for k in self.routes if k[0] == function and k[2] == header}
@@ -119,11 +124,13 @@ def _loaded(folder, stamp):
         return PlanContext(Path(folder), adapters.Loops())
     found = schema.load(folder, check=False)
     after = {(p.get("module", ""), p["function"]): p for p in found.post_opt if "function" in p}
-    routes, boards, said, functions = {}, {}, {}, {}
+    routes, boards, said, functions, undefined = {}, {}, {}, {}, set()
     for c, bb, summary in summaries.bottom_up(found.contracts, after):
         key = summaries.region_key(c)
         # What an inner loop reads makes the shape of the outer one, and a summary has no word for that. Inner loops come first.
         bb = blackboard.nested(bb, [boards[k] for name in bb.cfg.inner_loop_ids if (k := (key[0], name)) in boards])
+        if bb.noundef.refused:
+            undefined.add(slot_of(c))
         if key not in boards:  # the one that a name means, as in `region_graph`
             boards[key] = bb
             if summary is not None:
@@ -134,7 +141,7 @@ def _loaded(folder, stamp):
             continue  # the parsers take a fast path too, and the blackboard has nothing to say about this one
         routes.setdefault(slot_of(c), []).append(router.route(bb, mode="compile"))
     alone = {f: xs[0] for f, xs in functions.items() if xs[0] is not None and all(x is not None and x.digest == xs[0].digest for x in xs)}  # the same in every module
-    return PlanContext(Path(folder), adapters.Loops(folder), routes, tuple(found.contracts), boards, said, {f: s for f, s in alone.items() if s.pure or -1 not in s.writes_args}, tuple(after.values()))
+    return PlanContext(Path(folder), adapters.Loops(folder), routes, tuple(found.contracts), boards, said, {f: s for f, s in alone.items() if s.pure or -1 not in s.writes_args}, finished=tuple(after.values()), undefined=frozenset(undefined))
 
 
 def load(contracts):
@@ -191,6 +198,14 @@ def environment(**values):
     finally:
         for k, v in before.items():
             os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+
+def switch(name, default):
+    """A choice that somebody makes in the environment, 0 or 1. Anything else ends the run: a typing mistake must not look like a measurement."""
+    value = os.environ.get(name) or "01"[default]
+    if value not in ("0", "1"):
+        raise SystemExit(f"{name}={value}: 0 or 1")
+    return value == "1"
 
 
 def plugin():
@@ -324,7 +339,8 @@ def _family(path):
 
 def depends(ctx, *survey, **more):
     """One digest over all that decides what a planner says about a compilation: the code above, both solvers, what the planner takes from the plugin, the
-    contracts, what their summaries say, and these files or folders of the survey. An old answer is found for the very same input and for no other.
+    contracts, what their summaries say, and these files or folders of the survey, without the folders in them: <survey>/vec/coldexit is for another planner
+    than <survey>/vec. `more`: settings that change the answer. An old answer is found for the very same input and for no other.
 
     Only the planners in LOADS_PLUGIN run libevis.so, and only for them its bytes count. The result also knows what one loop alone depends on, see `Depends`."""
     from evis_cache import config
@@ -337,7 +353,7 @@ def depends(ctx, *survey, **more):
     base = [code(), config.solver_fingerprint(), so and _hashed([so]), _built() if not known or families & CHECKS_DIGEST else None,
             {k: x for k, x in said.items() if not known or any(k in READS[f] for f in families)},
             _hashed([ROOT / "tools" / x for x in AFTERWARDS], ROOT) if not known or families & MAKES_COSTS else None, steer, more]
-    inside = [f for p in survey for f in (sorted(x for x in p.rglob("*") if x.is_file()) if p.is_dir() else [p])]
+    inside = [f for p in survey for f in (files(p, "*") if p.is_dir() else [p]) if f.is_file()]
     # The names of these files have the number of a process in them, so only what is in them counts.
     data = sorted(hashlib.sha256(f.read_bytes()).hexdigest() for f in (*inside, *files(ctx.contracts, "*.jsonl")))
     out = Depends(_digest([base, data, ctx.said()]))
@@ -394,7 +410,7 @@ class Depends(str):
         if ("rows", str(self)) in memo:
             return memo["rows", str(self)]
         out, tables = {}, set()
-        for f in sorted(x for x in self.folder.rglob("*") if x.suffix in (".json", ".jsonl")):
+        for f in sorted(x for x in files(self.folder, "*") if x.is_file() and x.suffix in (".json", ".jsonl")):
             if f.suffix == ".jsonl":
                 for r in rows(f):
                     out.setdefault(r.get("function"), []).append((r.get("module", ""), r.get("hook") or EARLY, json.dumps(r, sort_keys=True), tuple(x for x in (r.get("fingerprint"), r.get("ir")) if x)))

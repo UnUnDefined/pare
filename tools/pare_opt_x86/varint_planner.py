@@ -28,7 +28,7 @@ from pare_contract import region as regions  # noqa: E402
 from pare_opt_x86 import kernels, proofs, varint_proofs  # noqa: E402
 from pare_x86_core import solver  # noqa: E402
 
-ENGINE, KIND = "evis_seq", "varint_decode"  # has to be in `types.PLACES`, `plan_schema.TIE_BREAK` and `KINDS`
+ENGINE, KIND = "evis_seq", "varint_decode"
 HOOK = {"optimizer_early": "OptimizerEarly", "vectorizer_start": "VectorizerStart"}
 NOT_PROVED = ["the bounds that the plugin puts in front: it derives them from the tests of the loop, and `bound` is about the forms it takes",
               "that input and output are apart: LLVM's analyses, or else a test when the program runs", "the call, and the values after it: tested with compiled loops"]

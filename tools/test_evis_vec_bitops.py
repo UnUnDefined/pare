@@ -7,7 +7,6 @@ Classes do not depend on each other and may run side by side: the library is bui
 """
 import ctypes
 import functools
-import hashlib
 import json
 import mmap
 import os
@@ -28,67 +27,16 @@ ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
 BASE = ROOT / "target/wg-t4a-test"
-PLUGIN = ROOT / "llvm-plugin"
-os.environ["EVIS_PLUGIN"] = str(BASE / "libevis.so")  # `kernels.survey` asks it which sources a survey is from
-os.environ["EVIS_NO_PROOF_CACHE"] = "1"  # `HERE` in proofs.py does not name bitops_isa.py yet, so nothing from here may reach other worktrees
 
 import test_evis_vec_plugin as T  # noqa: E402  how `opt` runs with the library
 from evis_opt import adapters, arbiter, plan_schema, types  # noqa: E402
 from evis_opt.types import CostVector, LoopFacts, OptCandidate  # noqa: E402
+from evis_test_plugin import evis  # noqa: E402
 from pare_opt_x86_ext import bitops_isa, bitops_proofs, kernels, machine, planner, turns  # noqa: E402
 from pare_x86_core import solver  # noqa: E402
 
-bitops_isa.install()  # also in every process that the planner starts: they load this file again
-machine.OUT = BASE / "proofs" / hashlib.sha256(b"".join(Path(m.__file__).read_bytes() for m in (bitops_isa, bitops_proofs))).hexdigest()[:16]
-
 SYSROOT = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
 once = functools.lru_cache(None)
-
-# What WG-G.1 has to do in the two files that other tracks own. Here it is done to copies of them that git ignores.
-DECLARED = """
-// evis_vec_bitops.cpp
-enum class BitopKind : uint8_t { BitReverse, Ctlz, Cttz, UAddSat, USubSat, SAddSat, SSubSat, UDiv, URem, SDiv, SRem };
-struct BitopsOp {
-  BitopKind Kind;
-  unsigned Width;
-  APInt Divisor; // of the last four. For the others 0
-};
-std::optional<BitopsOp> surveyBitopsOp(const Instruction &I, std::string &Why);
-Value *emitBitopsOp(IRBuilder<> &B, const BitopsOp &Op, Value *X, Value *Y);
-"""
-GLUE = {
-    "evis_vec.cpp": [
-        ("Function *copyKernel(Module &M);                   // evis_vec_symbolic.cpp\n", "Function *copyKernel(Module &M);                   // evis_vec_symbolic.cpp\nunsigned bitopsSamples(Module &M);                 // evis_vec_bitops.cpp\n"),
-        ("  detail::copyKernel(M);\n", "  if (detail::bitopsSamples(M))\n    return PreservedAnalyses::none();\n  detail::copyKernel(M);\n"),
-    ],
-    "evis_vec_symbolic.cpp": [
-        ("llvm::Function *copyKernel(llvm::Module &M); // evis_vec.cpp needs it too\n}\n",
-         "llvm::Function *copyKernel(llvm::Module &M); // evis_vec.cpp needs it too\n" + DECLARED + "}\nusing detail::BitopKind;\nusing detail::emitBitopsOp;\nusing detail::surveyBitopsOp;\n"),
-        ("SIToFP, UIToFP, FCmp\n};", "SIToFP, UIToFP, FCmp,\n  BitReverse, Ctlz, Cttz, UAddSat, USubSat, SAddSat, SSubSat, UDiv, URem, SDiv, SRem // in the order of BitopKind. C[0] is the divisor\n};"),
-        ('"sitofp", "uitofp", "fcmp"};', '"sitofp", "uitofp", "fcmp",\n                                "bitreverse", "ctlz", "cttz", "uadd_sat", "usub_sat", "sadd_sat", "ssub_sat", "udiv", "urem", "sdiv", "srem"};'),
-        ("    case Op::UMax: R = APIntOps::umax(Of(0), Of(1)); break;\n    default: break;\n",
-         "    case Op::UMax: R = APIntOps::umax(Of(0), Of(1)); break;\n    case Op::Ctlz:\n    case Op::Cttz: R = APInt(W, W); break;\n"
-         "    case Op::UDiv: R = Of(0).udiv(X->C[0]); break;\n    case Op::URem: R = APIntOps::umin(Of(0), X->C[0] - 1); break;\n    default: break;\n"),
-        ("  N call(CallBase &C, bool &Ok) {\n",
-         "  N bitop(const Instruction &I, N X, N Y) { // see evis_vec_bitops.cpp. None of them can trap, so they may stand on a way that a turn does not take\n"
-         "    std::string No;\n    auto O = surveyBitopsOp(I, No);\n    if (!O)\n      return fail(No);\n"
-         "    const Op K = Op(unsigned(Op::BitReverse) + unsigned(O->Kind));\n"
-         "    if (O->Kind >= BitopKind::UDiv)\n      return T.make(K, O->Width, {X}, O->Divisor);\n"
-         "    return O->Kind >= BitopKind::UAddSat ? T.make(K, O->Width, {X, Y}) : T.make(K, O->Width, {X});\n  }\n"
-         "  N call(CallBase &C, bool &Ok) {\n"),
-        ("T.sub(T.order(Op::UMax, X, Y), Y) : fail(\"a saturated count\");", "T.sub(T.order(Op::UMax, X, Y), Y) : Y ? bitop(*I, X, Y) : nullptr;"),
-        ("T.add(T.order(Op::UMin, X, T.notOf(Y)), Y) : fail(\"a saturated count\");\n",
-         "T.add(T.order(Op::UMin, X, T.notOf(Y)), Y) : Y ? bitop(*I, X, Y) : nullptr;\n    case Intrinsic::sadd_sat:\n    case Intrinsic::ssub_sat: return Y ? bitop(*I, X, Y) : nullptr;\n"
-         "    case Intrinsic::bitreverse:\n    case Intrinsic::ctlz:\n    case Intrinsic::cttz: return bitop(*I, X, nullptr);\n"),
-        ("    case Instruction::Shl: return T.shl(X, Y);\n",
-         "    case Instruction::UDiv:\n    case Instruction::URem:\n    case Instruction::SDiv:\n    case Instruction::SRem: return bitop(I, X, Y);\n    case Instruction::Shl: return T.shl(X, Y);\n"),
-        ("    switch (X->K) {\n    case Op::Const: return constant(X->C[0]);\n",
-         "    if (X->K >= Op::BitReverse) {\n"
-         "      Value *P = A(0), *Q = X->A.size() > 1 ? A(1) : nullptr;\n"
-         "      return emitBitopsOp(B, {BitopKind(unsigned(X->K) - unsigned(Op::BitReverse)), W, X->C.empty() ? APInt(W, 0) : X->C[0]}, P, Q);\n    }\n"
-         "    switch (X->K) {\n    case Op::Const: return constant(X->C[0]);\n"),
-    ],
-}
 
 
 def run(cmd, env=None, ok=True, **kw):
@@ -103,38 +51,6 @@ def llvm(name, *args, env=None, ok=True):
     return run([kernels.LLVM / name, *args], {"LD_LIBRARY_PATH": f"{SYSROOT}/lib", **(env or {})}, ok)
 
 
-def glued(name, text):
-    for old, new in GLUE.get(name, ()):
-        if text.count(old) != 1:
-            raise AssertionError(f"{name}: this has to stand there once: {old}")
-        text = text.replace(old, new)
-    return text
-
-
-@once
-def evis(sanitize=False):
-    """libevis.so with every file of this checkout and `GLUE`. A warning is an error."""
-    import fcntl
-    here = BASE / "tree/llvm-plugin"
-    here.mkdir(parents=True, exist_ok=True)
-    with open(BASE / "tree/lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        files = {str(f.relative_to(PLUGIN)): f.read_bytes() for d in ("evis", "src", "include") for f in (PLUGIN / d).iterdir() if f.is_file()}
-        files |= {f: (PLUGIN / f).read_bytes() for f in ("build_evis.sh", "fetch_headers.sh")}
-        files |= {f"evis/{n}": glued(n, files[f"evis/{n}"].decode()).encode() for n in GLUE}
-        for f, b in files.items():
-            if not (here / f).exists() or (here / f).read_bytes() != b:
-                (here / f).parent.mkdir(parents=True, exist_ok=True)
-                (here / f).write_bytes(b)
-                (here / f).chmod(0o755 if f.endswith(".sh") else 0o644)
-        env = {"EVIS_BUILD_JOBS": os.environ.get("EVIS_WORKERS", "1"), "RUSTUP_TOOLCHAIN": os.environ.get("RUSTUP_TOOLCHAIN", ""), **({"SANITIZE": "1"} if sanitize else {})}
-        r = run(["bash", here / "build_evis.sh", BASE], env, ok=False)
-    if r.returncode or "warning" in r.stderr:
-        raise AssertionError(r.stderr[-4000:])
-    return Path(r.stdout.split()[-1])
-
-
-T.evis = evis
 T.WORK = BASE / f"work-{os.getpid()}"
 
 
@@ -719,14 +635,12 @@ class Refusals(unittest.TestCase):
 # -- the arbiter ------------------------------------------------------------------------------------------------------------------------------
 
 LIMBS = dict(scalar_uops_per_turn=10.5, kernel_uops_per_turn=46 / 8, entry_overhead_uops=28, peel_turns=0, min_turns=32, code_size_bytes=327, outlined=True, short_exit_uops=2)
-WAVE_G = {("evis_seq", "subset_scan"): ("stage2_lowering", "seq", "seq_subset_scan"), ("evis_seq", "varint_decode"): ("stage2_lowering", "seq", "seq_varint_decode"),
-          ("evis_vec", "dynout"): ("stage2_lowering", "vec", "vec_dynout"), ("evis_vec", "dyn_copy"): ("stage2_lowering", "vec", "vec_dyn_copy")}
+OTHERS = {("evis_vec", "dynout"): ("stage2_lowering", "vec", "vec_dynout"), ("evis_vec", "dyn_copy"): ("stage2_lowering", "vec", "vec_dyn_copy")}  # a plan calls them vec_lanes, so types.py does not have them
 
 
 class Arbiter(unittest.TestCase):
     def setUp(self):
-        # WG-G.1 writes these into types.py and plan_schema.py
-        patch = unittest.mock.patch.dict(types.PLACES, WAVE_G)
+        patch = unittest.mock.patch.dict(types.PLACES, OTHERS)
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -814,8 +728,10 @@ class Arbiter(unittest.TestCase):
                 self.assertEqual(ask(scalar_uops_per_turn=2.9), ["steady_state"])
                 self.assertEqual(ask(dict(depth=2), scalar_uops_per_turn=3.5), [])
                 self.assertEqual(ask(dict(depth=2), scalar_uops_per_turn=3.4), ["steady_state"])
-                self.assertEqual(ask(short_exit_uops=3), ["short_runs"])
                 self.assertEqual(ask(short_exit_uops=None), ["short_runs"])
+                # Half a turn, never more than 12, or 10 in a loop within a loop, and one test is always allowed.
+                for depth, turn, most in ((1, 6, 3), (1, 18, 9), (1, 24, 12), (1, 100, 12), (2, 18, 9), (2, 100, 10), (3, 100, 10), (1, 3, 2)):
+                    self.assertEqual([ask(dict(depth=depth), scalar_uops_per_turn=turn, kernel_uops_per_turn=1, short_exit_uops=x) for x in (most, most + 0.5)], [[], ["short_runs"]], (depth, turn))
                 self.assertEqual(ask(outlined=False), ["code_size"])
                 self.assertEqual(ask(outlined=False, code_size_bytes=160), [])
                 self.assertEqual(ask(dict(data_dependent_exit=True)), [])

@@ -39,6 +39,12 @@ bool lowerParserBits(LoopSite &S);                                              
 bool lowerVecPrefix(LoopSite &S, FunctionAnalysisManager &FAM, FunctionPassManager &Polish);         // evis_seq_vec_prefix.cpp
 void emitLowerKernels(Module &M, StringRef Folds);
 void emitParserKernels(Module &M);
+bool lowerSubsetScan(LoopSite &S);                                     // evis_seq_subset_scan.cpp
+void surveySubsetScan(Function &F, StringRef Print, StringRef OutDir); // appends lines to <OutDir>/subset_scan.jsonl
+void emitSubsetWidenKernel(Module &M);
+bool lowerVarint(LoopSite &S); // evis_seq_varint.cpp
+json::Array surveyVarint(Function &F);
+void emitVarintKernels(Module &M);
 } // namespace detail
 
 namespace {
@@ -101,6 +107,10 @@ bool lowerSingle(LoopSite &S, const LoweringEntry &E, FunctionAnalysisManager &F
     Done = PolishFPM ? detail::lowerVecPrefix(S, FAM, *PolishFPM) : S.fail("there is no pipeline for the new function");
   else if (E.Kind == "seq_parser_bits")
     Done = detail::lowerParserBits(S);
+  else if (E.Kind == "seq_subset_scan")
+    Done = detail::lowerSubsetScan(S);
+  else if (E.Kind == "seq_varint_decode")
+    Done = detail::lowerVarint(S);
   else
     Done = detail::lowerCounted(S);
   if (Done && verifyFunction(S.F, &errs()))
@@ -115,8 +125,12 @@ void SeqSurvey::lower(Function &F, const FunctionFingerprint &FP) {
     return;
   SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 8> Back;
   FindFunctionBackedges(F, Back);
-  if (!Back.empty()) // else there is nothing to plan in it
-    Functions[F.getName().str()] = FP.own(F);
+  if (Back.empty()) // there is nothing to plan in it
+    return;
+  Functions[F.getName().str()] = FP.own(F);
+  detail::surveySubsetScan(F, FP.own(F), EvisConfig::get().Survey); // nothing if only an older variable has asked for a survey
+  if (json::Array Found = detail::surveyVarint(F); !Found.empty())
+    Varint[F.getName().str()] = std::move(Found);
 }
 
 void SeqSurvey::tables(Module &M) {
@@ -161,10 +175,10 @@ void SeqSurvey::tables(Module &M) {
 void SeqSurvey::write(const Module &M, StringRef Hook, StringRef LowerDir, StringRef ParsersDir) {
   const EvisConfig::LegacyFiles &Old = EvisConfig::get().Legacy;
   if (!LowerDir.empty())
-    writeSurvey(M, Hook, LowerDir, json::Object{{"kernels", digestFor(LowerDir, Old.Lower, legacySeqLowerDigest)}, {"functions", std::move(Functions)}, {"tables", std::move(Tables)}, {"holes", std::move(Holes)}});
+    writeSurvey(M, Hook, LowerDir, json::Object{{"kernels", digestFor(LowerDir, Old.Lower, legacySeqLowerDigest)}, {"functions", std::move(Functions)}, {"tables", std::move(Tables)}, {"holes", std::move(Holes)}, {"varint", std::move(Varint)}});
   if (!ParsersDir.empty())
     writeSurvey(M, Hook, ParsersDir, json::Object{{"kernels", digestFor(ParsersDir, Old.Parsers, legacySeqParsersDigest)}, {"functions", std::move(Parsers)}});
-  Functions = json::Object(), Tables = json::Object(), Holes = json::Object(), Parsers = json::Object();
+  Functions = json::Object(), Tables = json::Object(), Holes = json::Object(), Parsers = json::Object(), Varint = json::Object();
 }
 
 void surveyLowerModule(Module &M, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
@@ -181,6 +195,8 @@ PreservedAnalyses EvisSeqKernelsPass::run(Module &M, ModuleAnalysisManager &) {
   emitScanKernels(M);
   detail::emitLowerKernels(M, EvisConfig::get().KernelsEmit);
   detail::emitParserKernels(M);
+  detail::emitSubsetWidenKernel(M);
+  detail::emitVarintKernels(M);
   if (verifyModule(M, &errs()))
     report_fatal_error("evis: broken IR in the kernels of Engine B");
   return PreservedAnalyses::none();

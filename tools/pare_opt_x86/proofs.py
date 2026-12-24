@@ -67,29 +67,6 @@ LLVM = Path.home() / ".cache/pare-llvm-23.1-headers/rust-dev/bin"
 POLY = 0x82F63B78
 
 
-def _crc32(st, ins):
-    """The manual's words: both operands bit-reflected, the remainder modulo 0x11EDC6F41, reflected back. Reflecting
-    everything once more leaves a division from the lowest bit up."""
-    bits = X.op_bits(ins, 1)
-    crc = extract(31, 0, X.read_op(st, ins, 0, X.op_bits(ins, 0)))
-    data = X.read_op(st, ins, 1, bits)
-    rest = z.ZeroExt(32, data) ^ z.ZeroExt(bits, crc)
-    for i in range(bits):
-        rest = rest ^ (z.SignExt(bits + 31, extract(i, i, rest)) & bv(1 << i | POLY << i + 1, bits + 32))
-    X.write_op(st, ins, z.ZeroExt(X.op_bits(ins, 0) - 32, extract(bits + 31, bits, rest)))
-    return X._fall(ins)
-
-
-def _vmovsd(st, ins):
-    """Only the load of 8 bytes, which is what `vmovq` does. LLVM picks either for a 64-bit remainder in memory."""
-    require(ins.op_count == 2 and ins.op0_kind == iced.OpKind.REGISTER and ins.op1_kind == iced.OpKind.MEMORY, "a form of vmovsd that is no load")
-    return X._EXEC[M.VMOVQ](st, ins)
-
-
-X._EXEC[M.CRC32] = _crc32
-X._EXEC[M.VMOVSD] = _vmovsd
-
-
 # -- the scan kernels ---------------------------------------------------------------------------------------------------
 
 ROWS = {"low": 4, "high": 4, "full": 6, "eq1": 1, "eq2": 2, "eq3": 3, "range": 2, "sign": 0}

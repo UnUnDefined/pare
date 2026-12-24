@@ -6,14 +6,15 @@
 //
 // WHICH FUNCTIONS. A rule about their shape, no names (`whyNotInline`): defined here and not replaceable, no way back to an earlier block, at most
 // `kCalleeInsts` instructions in `kCalleeBlocks` blocks, no call in it but of intrinsics, no way out but to return, nothing volatile or atomic, no pointer made from
-// a number, no stack of its own, and it writes only through pointers that it was given. Whether the walker understands each instruction is for the walker
+// a number, no stack of its own, it writes only through pointers that it was given, and it reads through those or from constants. Whether the walker understands each instruction is for the walker
 // to say: there is one set of rules for formulas, and it is not here.
 //
 // WHAT STAYS WITH THE WALKER. Memory, facts, counters, and the choice between two ways that data makes: if only one of them writes, the loop is refused, in a function
 // as in the loop itself. What a function does with addresses it was given are the reads and writes of the turn, so the tests whether two areas are apart cover them.
 //
 // WHY IT MAY BE BELIEVED. As everywhere in Engine A the formula of the turn, now with the function in it, is made again when the plan is applied and has to have the hash
-// that was proved. If somebody changes the function, the hash is another one, although the fingerprint of the caller stays the same. The planner proves with both solvers
+// that was proved. If somebody changes the function, the hash is another one, although the fingerprint of the caller stays the same: the text that is hashed has
+// the fingerprint of the function in it. That covers what no formula shows, a flag like `nsw` or an `assume` that the contract relies on. The planner proves with both solvers
 // that this turn is the one in the contract of the loop, in which layer 1 has put the function by itself (or as a step of its own, see `callees` in
 // tools/evis_opt/vec.py), and that the machine code does several of them.
 //
@@ -35,30 +36,6 @@ using namespace llvm;
 
 namespace evis::vec::detail {
 
-// >>> evis_vec_symbolic.cpp needs this too
-// What the walker lends to `traceCallee`. A term is a `const Node *` there, and nobody looks into it here. Null: refused, and the walker has written down why.
-struct TurnHost {
-  using Term = const void *;
-  using Ends = llvm::SmallVector<std::pair<llvm::PHINode *, Term>, 8>; // the phis of a block, or the one value that is returned, without a phi
-  virtual ~TurnHost() = default;
-  virtual bool no(const llvm::Twine &Why) = 0;                          // false
-  virtual Term value(llvm::Value *V) = 0;
-  virtual bool bound(const llvm::Value *V) const = 0;
-  virtual void bind(llvm::Value *V, Term X) = 0;                        // null takes it away
-  virtual bool step(llvm::Instruction &I) = 0;                          // counts it, computes it and binds what it gives
-  virtual bool arrive(llvm::BasicBlock *B, llvm::BasicBlock *From, Ends &Phis) = 0;
-  virtual Term known(Term X) = 0;                                       // with what the way to this place says about it
-  virtual const llvm::APInt *number(Term X) const = 0;                  // null: not a constant
-  virtual bool data(Term X) const = 0;                                  // does it depend on what the turn loads?
-  virtual Term is(Term X, const llvm::APInt &K) = 0;
-  virtual Term either(Term X, Term Y) = 0;
-  virtual std::optional<bool> decide(const llvm::Instruction *I, Term X) = 0; // of what no data decides: one of the two is assumed for all turns
-  virtual bool fork(Term X, llvm::function_ref<bool(Ends &)> Yes, llvm::function_ref<bool(Ends &)> No, Ends &Last) = 0;
-};
-bool traceCallee(llvm::CallBase &C, TurnHost &H, TurnHost::Term &Result); // Result stays null for a function that returns nothing
-bool writesThrough(const llvm::Instruction &I);                           // may this call of a function store something?
-// <<<
-
 namespace {
 
 constexpr unsigned kCalleeInsts = 300, kCalleeBlocks = 16, kCalleeCases = 16;
@@ -72,11 +49,32 @@ bool nobodyComes(const BasicBlock &B) {
          });
 }
 
-// Is everything that P may point into something that the caller has passed?
-bool passedIn(const Value *P) {
+// Is everything that P may point into something that the caller has passed? With `OrConstant` it may also be a constant.
+//
+// A block reads what stays the same in all turns once, in front of the loop, and there nobody knows yet whether there is a turn. From a variable that others may
+// write in the meantime that would be a read that the program does not do.
+bool passedIn(const Value *P, bool OrConstant = false) {
   SmallVector<const Value *, 4> From;
   getUnderlyingObjects(P, From);
-  return !From.empty() && all_of(From, [](const Value *V) { return isa<Argument>(V); });
+  return !From.empty() && all_of(From, [&](const Value *V) {
+    auto *G = dyn_cast<GlobalVariable>(V);
+    return isa<Argument>(V) || (OrConstant && G && G->isConstant());
+  });
+}
+
+// Does this instruction, or a constant that it uses, however deep, make a pointer from a number?
+bool fromNumber(const Instruction &I) {
+  SmallVector<const Value *, 8> Open(I.value_op_begin(), I.value_op_end());
+  SmallPtrSet<const Value *, 8> Seen;
+  while (!Open.empty()) {
+    const Value *V = Open.pop_back_val();
+    if (!isa<Constant>(V) || isa<GlobalValue>(V) || !Seen.insert(V).second)
+      continue;
+    if (Operator::getOpcode(V) == Instruction::IntToPtr)
+      return true;
+    append_range(Open, cast<Constant>(V)->operand_values());
+  }
+  return isa<IntToPtrInst>(I);
 }
 
 // Null if the function that C runs can stand in its place, else the reason why not.
@@ -94,7 +92,7 @@ const char *whyNotInline(const CallBase &C) {
     return "a call of a function that may be replaced";
   if (H->isVarArg() || C.hasOperandBundles() || C.isMustTailCall() || C.getCallingConv() != H->getCallingConv() || C.getFunctionType() != H->getFunctionType())
     return "a call with a convention of its own";
-  for (auto Kind : {Attribute::Naked, Attribute::ReturnsTwice, Attribute::PresplitCoroutine, Attribute::OptimizeNone, Attribute::StrictFP, Attribute::Convergent})
+  for (auto Kind : {Attribute::Naked, Attribute::ReturnsTwice, Attribute::PresplitCoroutine, Attribute::OptimizeNone, Attribute::StrictFP, Attribute::Convergent, Attribute::NoDuplicate})
     if (H->hasFnAttribute(Kind) || C.hasFnAttr(Kind))
       return "a call of a function of an unusual kind";
   for (unsigned I = 0; I < C.arg_size(); ++I)
@@ -126,7 +124,7 @@ const char *whyNotInline(const CallBase &C) {
     }
     if (I.isVolatile() || I.isAtomic())
       return "a call of a function with a volatile or atomic access";
-    if (isa<IntToPtrInst>(I) || any_of(I.operands(), [](const Use &U) { return Operator::getOpcode(U.get()) == Instruction::IntToPtr; }))
+    if (fromNumber(I))
       return "a call of a function that makes a pointer from a number";
     if (isa<AllocaInst>(I))
       return "a call of a function with a stack of its own";
@@ -134,6 +132,10 @@ const char *whyNotInline(const CallBase &C) {
       return Inner->getCalledFunction() == H ? "a call of a function that calls itself"
              : Inner->doesNotReturn()        ? "a call of a function that may panic"
                                              : "a call of a function that calls another one";
+    auto *X = dyn_cast<LoadInst>(&I);
+    auto *Copies = dyn_cast<AnyMemTransferInst>(&I);
+    if ((X && !passedIn(X->getPointerOperand(), /*OrConstant=*/true)) || (Copies && !passedIn(Copies->getRawSource(), /*OrConstant=*/true)))
+      return "a call of a function that reads memory it was not given";
     if (!I.mayWriteToMemory())
       continue;
     if (auto *S = dyn_cast<StoreInst>(&I)) {
@@ -142,9 +144,11 @@ const char *whyNotInline(const CallBase &C) {
     } else if (auto *M = dyn_cast<AnyMemIntrinsic>(&I)) {
       if (!passedIn(M->getRawDest()))
         return "a call of a function that writes to memory it was not given";
-    } else if (!isa<AssumeInst>(I) && !I.isLifetimeStartOrEnd() && cast<IntrinsicInst>(I).getIntrinsicID() != Intrinsic::experimental_noalias_scope_decl &&
-               cast<IntrinsicInst>(I).getIntrinsicID() != Intrinsic::sideeffect)
-      return "a call of a function with an effect that is not handled";
+    } else { // not every instruction that is left is a call: `va_arg` writes as well
+      auto *Other = dyn_cast<IntrinsicInst>(&I);
+      if (!Other || (!isa<AssumeInst>(Other) && !Other->isLifetimeStartOrEnd() && Other->getIntrinsicID() != Intrinsic::experimental_noalias_scope_decl && Other->getIntrinsicID() != Intrinsic::sideeffect))
+        return "a call of a function with an effect that is not handled";
+    }
   }
   // Post order: whatever a block can go to has had its turn before. If not, there is a way back.
   SmallPtrSet<const BasicBlock *, 16> Done;

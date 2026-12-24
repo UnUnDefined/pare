@@ -46,7 +46,7 @@ import z3 as z  # noqa: E402
 from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import region as regions, verify  # noqa: E402
 from pare_opt_parsers import proofs as parsers  # noqa: E402
-from pare_opt_x86_ext import dynout_isa, kernels, machine, planner, proofs, turns  # noqa: E402
+from pare_opt_x86_ext import kernels, machine, planner, proofs, turns  # noqa: E402
 from pare_opt_x86_ext.machine import I, M, X, Z3  # noqa: E402
 from pare_x86_core import elf, solver  # noqa: E402
 from pare_x86_core.solver import bv, conj, disj, extract, require  # noqa: E402
@@ -54,7 +54,7 @@ from pare_x86_core.solver import bv, conj, disj, extract, require  # noqa: E402
 No = planner.No
 ARGS, MOST = proofs.ARGS, proofs.MOST
 SOURCE = ROOT / "llvm-plugin/evis/evis_vec_dynout.cpp"
-HERE = (*proofs.HERE, Path(__file__), Path(proofs.__file__), Path(dynout_isa.__file__))
+HERE = proofs.HERE
 SIZES = {1: 16, 2: 8, 4: 8}  # bytes of an element -> elements in one vector
 AROUND = 16  # bytes in front of an output that a proof watches
 GROWTH = 4
@@ -357,8 +357,7 @@ def check(contract, about, text):
 
 def turn(contract, about, text):
     """`check`, remembered with every file that has a part in it, and with the solvers and how they were asked"""
-    files = [*HERE, Path(planner.__file__), Path(noundef_gate.__file__), *sorted(Path(verify.__file__).parent.glob("*.py")), *sorted((ROOT / "tools/evis_contract").glob("*.py"))]
-    path = proofs._place("dynout turn", [contract, about, text, verify.STRICT_SMT, solver.solver_versions()], files)
+    path = proofs._place("dynout turn", [contract, about, text, *planner.settings()], [*HERE, *planner.files()])
     if (row := proofs.reread(path)) is not None:
         return row, None
     facts, why = check(contract, about, text)

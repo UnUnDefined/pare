@@ -31,8 +31,8 @@ import time
 from pare_alive2 import noundef_gate
 from pare_contract import schema
 
-from . import fp_lemmas, types
-from .types import (BlockFact, CFGStructure, FloatLemmaFacts, Interval, KnownBits, NoundefFact, PhiFact, ReductionCandidate, StreamFact, StreamGroup,
+from . import fp_lemmas
+from .types import (BlockFact, CFGStructure, FactBlackboard, FloatLemmaFacts, Interval, KnownBits, NoundefFact, PhiFact, ReductionCandidate, StreamFact, StreamGroup,
                     TableFact)
 
 ROUNDS = 3  # of joins before the bounds of a carried value are widened
@@ -53,16 +53,6 @@ GROWS = ("grow", "reserve", "realloc", "alloc")
 SHORT_STEP = 255  # bytes that a cursor over text moves on in one turn at most. A letter or an escape has up to four, but where a table of bytes says how many,
 # nobody knows more than that it is a byte
 BY_ONE_BIT = {"and": 0x80, "lshr": 7, "ashr": 7, "shl": None}  # ways to ask for the highest bit of a byte, besides comparing it with 127, 128 or 0
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class FactBlackboard(types.FactBlackboard):
-    """With four facts that the engines of Wave G start from. All are guesses about a shape, and a guess may only be too generous. (types.py is where
-    they belong: whoever may edit it moves the four lines there and drops this class.)"""
-    has_monotonic_byte_cursor: bool = False  # a byte is loaded at a cursor that moves on by 0 to SHORT_STEP bytes, as the data decides
-    has_monotonic_write_cursor: bool = False  # something is stored at a place that a carried value decides about which is no counter
-    has_varint_shape: bool = False  # bytes of which the highest bit is asked for and the others are put together, here or in a loop inside
-    has_pure_summarized_callee: bool = False  # every function that is called here has a summary, comes back, and writes only through its arguments
 
 
 # -- bounds: (umin, umax, smin, smax, known zeros, known ones) -----------------------------------------------------------

@@ -12,7 +12,6 @@ import random
 import re
 import subprocess
 import sys
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,84 +22,15 @@ sys.path.insert(0, str(TOOLS))
 
 BASE = ROOT / "target/wg-t3-test"
 PLUGIN = ROOT / "llvm-plugin"
-os.environ["EVIS_PLUGIN"] = str(BASE / "libevis.so")  # `kernels.survey` asks it which sources a survey is from
 
 from evis_opt import arbiter, plan_schema  # noqa: E402
+from evis_test_plugin import evis  # noqa: E402
 from pare_contract import schema, verify  # noqa: E402
 from pare_opt_x86_ext import dynout_isa, dynout_planner, dynout_proofs, kernels, planner, proofs  # noqa: E402
 from pare_x86_core import elf, solver  # noqa: E402
 
 SYSROOT = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
 once = functools.lru_cache(None)
-
-# What evis_vec.cpp and evis_plugin.cpp will do once this is wired in. Here it goes into a copy of evis_vec.cpp that git ignores.
-WIRING = r"""
-} // namespace evis::vec
-#include "llvm/Analysis/AliasAnalysis.h"
-#include "llvm/Analysis/LoopInfo.h"
-#include "llvm/IR/Dominators.h"
-namespace evis::vec {
-namespace detail {
-struct PreparedDynOut;
-void surveyDynOut(Module &M, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir);
-std::shared_ptr<PreparedDynOut> prepareDynOut(LoopSite &S, const LoweringEntry &E);
-bool lowerDynOut(LoopSite &S, const LoweringEntry &E, const PreparedDynOut *Known);
-} // namespace detail
-
-static bool cursors(Module &M, ModuleAnalysisManager &MAM) {
-  auto &FAM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
-  const FunctionFingerprint FP(M);
-  const EvisConfig &C = EvisConfig::get();
-  if (!C.Survey.empty())
-    detail::surveyDynOut(M, FAM, FP, HookOptimizerEarly, C.Survey);
-  const EvisPlan &P = PlanLoader::get();
-  struct Job {
-    const LoweringEntry *E;
-    BasicBlock *Header;
-    std::shared_ptr<detail::PreparedDynOut> Known;
-  };
-  SmallVector<Function *> All;
-  for (Function &F : M)
-    All.push_back(&F);
-  for (Function *Of : All) {
-    Function &F = *Of;
-    std::vector<Job> Jobs;
-    auto Loops = [&](BasicBlock *H, function_ref<void(LoopSite &)> Do) {
-      auto &LI = FAM.getResult<LoopAnalysis>(F);
-      Loop *L = LI.getLoopFor(H);
-      if (!L || L->getHeader() != H)
-        return;
-      LoopSite S(F, *L, FAM.getResult<DominatorTreeAnalysis>(F), LI, TargetFeatures::of(F), &FAM.getResult<AAManager>(F));
-      Do(S);
-    };
-    for (const LoweringEntry *E : P.lowering(F.getName(), HookOptimizerEarly)) {
-      if (!E->has("dynout"))
-        continue;
-      if (!E->Rejected.empty() || E->IrSha256 != FP.own(F)) {
-        JsonLog::entry(M, Engine_Vec, *E, "skipped", E->Rejected.empty() ? "the function is another one" : E->Rejected);
-        continue;
-      }
-      if (E->Header < 0 || E->Header >= int64_t(F.size()))
-        continue;
-      BasicBlock *H = &*std::next(F.begin(), E->Header);
-      Loops(H, [&](LoopSite &S) {
-        if (auto K = detail::prepareDynOut(S, *E))
-          Jobs.push_back({E, H, K});
-        else
-          JsonLog::entry(M, Engine_Vec, *E, "skipped", S.Why);
-      });
-    }
-    for (Job &J : Jobs)
-      Loops(J.Header, [&](LoopSite &S) {
-        const bool Ok = detail::lowerDynOut(S, *J.E, J.Known.get());
-        JsonLog::entry(M, Engine_Vec, *J.E, Ok ? "lowered" : "skipped", S.Why);
-        if (Ok)
-          FAM.invalidate(F, PreservedAnalyses::none());
-      });
-  }
-  return !C.Survey.empty() || !C.Plan.empty();
-}
-"""
 
 
 def run(cmd, env=None, ok=True, **kw):
@@ -113,32 +43,6 @@ def run(cmd, env=None, ok=True, **kw):
 
 def llvm(name, *args, env=None, ok=True):
     return run([kernels.LLVM / name, *args], {"LD_LIBRARY_PATH": f"{SYSROOT}/lib", **(env or {})}, ok)
-
-
-@once
-def evis(sanitize=False):
-    """libevis.so with every file of this checkout, and `WIRING` in its copy of evis_vec.cpp"""
-    here = BASE / "tree/llvm-plugin"
-    files = {str(f.relative_to(PLUGIN)): f.read_bytes() for d in ("evis", "src", "include") for f in (PLUGIN / d).iterdir() if f.is_file()}
-    files |= {f: (PLUGIN / f).read_bytes() for f in ("build_evis.sh", "fetch_headers.sh")}
-    text, at = files["evis/evis_vec.cpp"].decode(), "PreservedAnalyses EvisVecKernelsPass::run(Module &M, ModuleAnalysisManager &"
-    head, tail = text.split(at)
-    tail = tail[tail.index("{") + 1:]
-    files["evis/evis_vec.cpp"] = f"{head}{WIRING}\n{at}MAM) {{\n  if (cursors(M, MAM))\n    return PreservedAnalyses::none();{tail}".encode()
-    for f, b in files.items():
-        if not (here / f).exists() or (here / f).read_bytes() != b:
-            (here / f).parent.mkdir(parents=True, exist_ok=True)
-            (here / f).write_bytes(b)
-            (here / f).chmod(0o755 if f.endswith(".sh") else 0o644)
-    for d in ("evis", "src"):
-        for f in (here / d).iterdir():
-            if f"{d}/{f.name}" not in files:
-                f.unlink()
-    more = {"SANITIZE": "1"} if sanitize else {}
-    r = run(["bash", here / "build_evis.sh", BASE], {"EVIS_BUILD_JOBS": os.environ.get("EVIS_WORKERS", "1"), "RUSTUP_TOOLCHAIN": os.environ.get("RUSTUP_TOOLCHAIN", ""), **more}, ok=False)
-    if r.returncode or "warning" in r.stderr:
-        raise AssertionError(r.stderr[-4000:])
-    return Path(r.stdout.split()[-1])
 
 
 # -- loops --------------------------------------------------------------------------------------------------------------------
@@ -300,10 +204,10 @@ def look(name, text):
     d = fresh(name)
     (d / "in.ll").write_text(text)
     for passes, env in (("evis-contract", {"EVIS_CONTRACT_OUT": d / "contracts", "EVIS_CONTRACT_MODE": "full", "EVIS_CONTRACT_FLAGS": "calls,undef,float,blocks"}),
-                        ("evis-vec-kernels", {"EVIS_SURVEY": d / "survey"})):
+                        ("evis-survey", {"EVIS_SURVEY": d / "survey", "EVIS_SURVEY_ENGINES": "vec"})):
         next(iter(env.values())).mkdir()
         llvm("opt", f"-load-pass-plugin={evis()}", f"-passes={passes}", "-disable-output", d / "in.ll", env=env)
-    return d / "contracts", d / "survey/dynout"
+    return d / "contracts", d / "survey/vec/dynout"
 
 
 def applied(folder, entries):
@@ -312,7 +216,7 @@ def applied(folder, entries):
     plan, log, out = (folder / f"{x}{n}" for x in ("plan", "log", "out"))
     plan, out = plan.with_suffix(".json"), out.with_suffix(".ll")
     plan_schema.write_plan(plan, plan_schema.build_plan({"stage2_lowering": entries}, kernels.evis_digest(), "0" * 64))
-    llvm("opt", f"-load-pass-plugin={evis()}", "-passes=evis-vec-kernels,verify", "-S", folder / "in.ll", "-o", out, env={"EVIS_PLAN": plan, "EVIS_LOG": log})
+    llvm("opt", f"-load-pass-plugin={evis()}", "-passes=evis-lower,verify", "-S", folder / "in.ll", "-o", out, env={"EVIS_PLAN": plan, "EVIS_LOG": log})
     return out.read_text(), [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 
@@ -515,7 +419,6 @@ class Rules(unittest.TestCase):
         cls.codes = list(dynout_proofs.compiled(m["blocks"]).values())
 
     def test_nothing_is_missing(self):
-        self.assertEqual(dynout_isa.ADDED, set())
         used = {x.split()[0] for x in dynout_isa.instructions(self.codes)}
         self.assertLessEqual({"popcnt", "vpermps", "vpshufb", "vpmovmskb"}, used)  # LLVM writes VPERMD on what comes from memory as VPERMPS
 
@@ -919,7 +822,7 @@ class FromRust(unittest.TestCase):
         found, rows, folder = planned("rust", text)
         self.assertEqual({r["function"]: (r["mode"], r["why"]) for r in rows},
                          {**dict.fromkeys(("filter", "bytes", "branchless", "retain"), ("compact", "")), **dict.fromkeys(("escape", "latin1", "rgba"), ("expand", "")), "again": ("copy", "")})
-        (m,) = kernels.survey(folder / "survey/dynout")
+        (m,) = kernels.survey(folder / "survey/vec/dynout")
         whys = {(x["function"], x["why"]) for x in m["loops"] if x.get("why")}
         self.assertLessEqual({("push", "a turn that ends in an unusual way"), ("collect", "data can end the loop, and what the turns behind it read may not be there")}, whys)  # not yet
         now, log = lowered(folder, found)
@@ -996,7 +899,7 @@ class Refused(unittest.TestCase):
         found, _, folder = planned("otherwise", module(keep(8), expansions()["escape"], copies()["match"], copies()["records"]))
         self.assertEqual({x["action"] for x in lowered(folder, found)[1]}, {"lowered"})
         param = lambda **new: lambda e: e["params"].update(new)  # noqa: E731
-        for change, why in ((param(turn_sha256="0" * 64), "not the one that was proved"), (lambda e: e["params"]["dynout"].update(mode="other"), "another kind"), (lambda e: e.update(ir_sha256="0" * 64), "another one")):
+        for change, why in ((param(turn_sha256="0" * 64), "not the one that was proved"), (lambda e: e["params"]["dynout"].update(mode="other"), "another kind"), (lambda e: e.update(ir_sha256="0" * 64), "not the one that was proved")):
             now, log = lowered(folder, found, change)
             with self.subTest(why=why):
                 self.assertEqual({x["action"] for x in log}, {"skipped"})
@@ -1203,7 +1106,7 @@ class Witnesses(unittest.TestCase):
         cls.found, rows, cls.folder = planned("witnesses", cls.text)
         cls.rows = {r["function"]: r for r in rows}
         cls.contracts = {planner.key(c)[0]: c for c in schema.load(cls.folder / "contracts", check=False).contracts if c["kind"] == "loop"}
-        (m,) = kernels.survey(cls.folder / "survey/dynout")
+        (m,) = kernels.survey(cls.folder / "survey/vec/dynout")
         cls.path, cls.loops = m["blocks"], {x["function"]: (x, m["turns"].get(x.get("turn"))) for x in m["loops"]}
         cls.now, cls.log = lowered(cls.folder, cls.found)
         cls.libs = library(cls.folder, "scalar", cls.text, "verify"), library(cls.folder, "fast", counted(cls.now))
@@ -1430,13 +1333,13 @@ class Sanitized(unittest.TestCase):
         (plan,), so = folder.glob("plan*.json"), evis(sanitize=True)
         env = {"LD_PRELOAD": " ".join(run(["gcc", f"-print-file-name={x}"]).stdout.strip() for x in ("libasan.so", "libubsan.so")), "ASAN_OPTIONS": "detect_leaks=0:alloc_dealloc_mismatch=0", "UBSAN_OPTIONS": "print_stacktrace=1"}
         (folder / "sane").mkdir()
-        for passes, out, more in (("evis-vec-kernels", folder / "nothing.ll", {"EVIS_SURVEY": folder / "sane"}), ("evis-vec-kernels,verify", folder / "sane.ll", {"EVIS_PLAN": plan, "EVIS_LOG": folder / "sane.log"})):
+        for passes, out, more in (("evis-survey", folder / "nothing.ll", {"EVIS_SURVEY": folder / "sane", "EVIS_SURVEY_ENGINES": "vec"}), ("evis-lower,verify", folder / "sane.ll", {"EVIS_PLAN": plan, "EVIS_LOG": folder / "sane.log"})):
             r = llvm("opt", f"-load-pass-plugin={so}", f"-passes={passes}", "-S", folder / "in.ll", "-o", out, env={**env, **more})
             self.assertNotIn("runtime error", r.stderr)
             self.assertNotIn("AddressSanitizer", r.stderr)
         self.assertEqual((folder / "sane.ll").read_text(), plain)
         self.assertEqual([json.loads(x)["action"] for x in (folder / "sane.log").read_text().splitlines()], ["lowered"] * len(found))
-        same = [[f.read_bytes() for f in sorted((folder / d / "dynout").iterdir())] for d in ("survey", "sane")]
+        same = [[f.read_bytes() for f in sorted((folder / d / "vec/dynout").iterdir())] for d in ("survey", "sane")]
         self.assertEqual(same[0], same[1])
 
 

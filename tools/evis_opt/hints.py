@@ -12,7 +12,6 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from evis_contract import summaries
 from evis_opt import _context, adapters
 from evis_opt.types import OptCandidate
 
@@ -102,7 +101,7 @@ def anti_slp(ctx, prints):
         function, hook, header = _context.slot_of(c)
         if not c["contract_complete"] or c["kind"] not in ("loop", "acyclic_function") or (function, hook) not in prints:
             continue
-        bb = ctx.blackboards.get(summaries.region_key(c))
+        bb = ctx.blackboard(c)
         if bb is not None and bb.cfg.has_float:
             continue  # `side_by_side` would find the same after a walk through all nodes
         w = 64

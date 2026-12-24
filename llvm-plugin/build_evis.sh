@@ -6,7 +6,7 @@
 #   build_evis.sh --compile-only FILE.cpp ..  compile these files against the frozen headers, throw the objects away. For a track that works
 #                                             while the files of the others do not exist yet
 #
-#   SANITIZE=1          with ASan and UBSan, into <output directory>/asan/libevis.so
+#   SANITIZE=1          with ASan and UBSan, into <output directory>/asan/libevis.so. EVIS_ASAN=1 is the same
 #   EVIS_BUILD_JOBS     compilers at once. Else EVIS_WORKERS, else PARE_WORKERS, else 1. Never more than 4, nor more than the slots of the gate
 #   EVIS_CPP_CACHE      ~/.cache/evis-cpp-obj, shared by all worktrees: pch/<key>/evis_pch.h.gch, obj/<file>-<key of its headers>-<its hash>.o
 #   EVIS_WERROR=0       with --compile-only: warnings are only shown
@@ -60,7 +60,7 @@ FLAGS=(-std=c++17 -O2 -fPIC -fno-exceptions -fno-rtti -fvisibility=hidden
   -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS
   -Wall -Wextra -Werror)
 SAN=()
-if [ "${SANITIZE:-0}" = 1 ]; then
+if [ "${SANITIZE:-${EVIS_ASAN:-0}}" = 1 ]; then
   SAN=(-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined)
 fi
 FLAGS+=("${SAN[@]}")

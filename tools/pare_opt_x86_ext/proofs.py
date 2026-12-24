@@ -41,7 +41,7 @@ if str(ROOT / "tools") not in sys.path:
 import iced_x86 as iced  # noqa: E402
 import z3 as z  # noqa: E402
 from evis_contract import fp_lemmas  # noqa: E402
-from pare_opt_x86_ext import ifconv_isa, kernels, machine, turns  # noqa: E402  ifconv_isa adds rules to those of `machine`
+from pare_opt_x86_ext import kernels, machine, turns  # noqa: E402
 from pare_opt_x86_ext.machine import I, M, X, Z3  # noqa: E402
 from pare_x86_core import elf, solver  # noqa: E402
 from pare_x86_core.solver import bv, conj, disj, extract, from_bytes, require  # noqa: E402
@@ -57,16 +57,20 @@ MOST = 1 << 56  # turns: `turnsOf` in the plugin
 ONE = bv(1, 1)
 ARGS = (X.RDI, X.RSI, X.RDX, X.RCX, X.R8, X.R9)
 BUDGET_MS = 40000
+STACK = 4088  # bytes that a block may use there. Below a page nobody has to touch the stack step by step
+
+# These choose what to ask, or measure and test what came out. No proof goes through them, and nothing that proves imports them: there is a test for that.
+APART = frozenset(("__init__", "bench_ext", "crate_tests", "micro", "coldexit_planner", "dynout_planner", "reduce_planner", "strided_planner"))
+# Every other file of this package has a say in what is proved, whichever of them a proof goes through, and a new one has it from its first day on.
+HERE = (*sorted(f for f in Path(__file__).resolve().parent.glob("*.py") if f.stem not in APART), Path(fp_lemmas.__file__), ROOT / "tools/pare_x86_audit/binary_check.py")
 
 
-HERE = (Path(__file__), Path(machine.__file__), Path(turns.__file__), Path(fp_lemmas.__file__), Path(ifconv_isa.__file__), ROOT / "tools/pare_x86_audit/binary_check.py")
-
-
+@functools.lru_cache(64)
 def key(files):
-    """What a proof depends on besides its subject."""
-    h = hashlib.sha256()
+    """What a proof depends on besides its subject: these files, the core, and both solvers to the exact build."""
+    h = hashlib.sha256(solver.solver_versions().encode())
     for f in (*files, *sorted((ROOT / "tools/pare_x86_core").glob("*.py"))):
-        h.update(f.read_bytes())
+        h.update(f"{f.name}\0".encode() + hashlib.sha256(f.read_bytes()).digest())
     return h.hexdigest()
 
 
@@ -103,14 +107,16 @@ def reread(path):
 
 
 def _place(name, subject, files):
-    return machine.OUT / "proofs" / kernels.sha(json.dumps([key(files), name, subject], sort_keys=True))[:32]
+    return machine.OUT / "proofs" / kernels.sha(json.dumps([key(tuple(files)), name, subject], sort_keys=True))[:32]
 
 
 @functools.lru_cache(None)
 def _code():
-    """One hash over every file of tools/ that a proof here may load. `key` names only those that this package is made of."""
+    """One hash over every file of tools/ that a proof here may load. `key` names only those that this package is made of. The wide copies are proved by
+    the parsers, with a copy of the proofs of pare_opt_x86."""
     tools, h = ROOT / "tools", hashlib.sha256()
-    for f in sorted({Path(kernels.__file__), tools / "pare_alive2/noundef_gate.py", *HERE, *(f for d in ("evis_contract", "pare_contract", "pare_x86_audit", "pare_x86_core", "pare_x86_codec_opt", "pare_x86_math_synth") for f in (tools / d).glob("*.py"))}):
+    older = [tools / f"{d}/{f}.py" for d, fs in (("pare_opt_x86", ("proofs", "kernels")), ("pare_opt_parsers", ("proofs", "kernels", "prefix_xor"))) for f in fs]
+    for f in sorted({tools / "pare_alive2/noundef_gate.py", *HERE, *older, *(f for d in ("evis_contract", "pare_contract", "pare_x86_audit", "pare_x86_core", "pare_x86_codec_opt", "pare_x86_math_synth") for f in (tools / d).glob("*.py"))}):
         h.update(f"{f.relative_to(tools)} {hashlib.sha256(f.read_bytes()).hexdigest()}\n".encode())
     return h.hexdigest()
 
@@ -118,7 +124,7 @@ def _code():
 def _question(name, subject, files):
     """For the shared cache. It believes its caller, and other worktrees read it, so everything that has a say stands here: the question, all code
     that proves, both solvers."""
-    return ["proof", name, subject, key(files), _code(), evis_cache_config.solver_fingerprint()]
+    return ["proof", name, subject, key(tuple(files)), _code(), evis_cache_config.solver_fingerprint()]
 
 
 def known(name, subject, files=HERE):
@@ -251,7 +257,7 @@ def same_number(x, y):
 
 
 def block_queries(turn, spec, code, loose=False):
-    """`loose`: results of arithmetic are compared as numbers, see `turns`. For a turn that does not look at the bits of its NaNs. If the machine
+    """`loose`: results of arithmetic are compared as numbers, see `turns.OnZ3`. For a turn that does not look at the bits of its NaNs. If the machine
     code does, there are no questions."""
     with Z3.being(loose):
         return _block_queries(turn, spec, code)
@@ -272,7 +278,7 @@ def _block_queries(turn, spec, code):
         regions.append(I.Region(f"table{i}", pointers[1 + len(streams) + i], max(t["size"], 16)))
     proof = I.Bounded(I.Program(code), name, dict(zip(ARGS, pointers)), regions)
     # The calling convention: rsp + 8 is a multiple of 16 when a function starts.
-    proof.start.env.regions["stack"] = I.Region("stack", proof.entry[X.RSP] - bv(1016), 1016, writable=True, align=16, unset=lambda d: True)
+    proof.start.env.regions["stack"] = I.Region("stack", proof.entry[X.RSP] - bv(STACK), STACK, writable=True, align=16, unset=lambda d: True)
     (st,) = proof.paths()
     env, first = st.env, None
     atoms = {}
@@ -369,28 +375,32 @@ def _block_queries(turn, spec, code):
     return proof.queries()
 
 
+def conclude_block(text, spec, code, about, queries):
+    """The answer of the solvers to `queries(turn, spec, code)`. With the lemmas about floating point if nobody looks at the bits of a NaN, and bit for
+    bit if that is not so or not enough."""
+    turn = turns.Turn(text)
+    real, used = any(n["op"] in turns.ARITHMETIC for n in turn.nodes), set()
+    for loose in (True, "value", False) if real and not turns.turn_observes_nan_payload(turn) else (False,):
+        if loose == "value" and not {fp_lemmas.COMMUTES[x] for x in turns.COMMUTE} & used:
+            continue  # nothing was put in order, so it is the same question again
+        used = set()
+
+        def asked():
+            with Z3.being(loose):
+                out = queries(turn, spec, code)
+                used.update(Z3.lemmas)
+                return out
+        r = solver.conclude(spec["name"], asked, about, budget_ms=BUDGET_MS)
+        if real:
+            r.details["fp"] = {"nan": "any NaN for a NaN" if loose else "bit for bit", "lemmas": sorted(used)}
+        if r.verified:
+            break
+    return r
+
+
 def block(text, spec, code):
     about = {"code": hashlib.sha256(code).hexdigest(), "lanes": spec["lanes"]}
-
-    def prove():
-        """With the lemmas about floating point if nobody looks at the bits of a NaN, and bit for bit if that is not so or not enough."""
-        turn = turns.Turn(text)
-        real = any(n["op"] in turns.ARITHMETIC for n in turn.nodes)
-        for loose in (True, False) if real and not turns.turn_observes_nan_payload(turn) else (False,):
-            used = set()
-
-            def queries():
-                with Z3.being(loose):
-                    out = _block_queries(turn, spec, code)
-                    used.update(Z3.lemmas)
-                    return out
-            r = solver.conclude(spec["name"], queries, about, budget_ms=BUDGET_MS)
-            if real:
-                r.details["fp"] = {"nan": "any NaN for a NaN" if loose else "bit for bit", "lemmas": sorted(used)}
-            if r.verified:
-                break
-        return r
-    return remembered(f"block {spec['name']}", [text, spec, about["code"]], prove)
+    return remembered(f"block {spec['name']}", [text, spec, about["code"]], lambda: conclude_block(text, spec, code, about, _block_queries))
 
 
 # -- the conditions in front ----------------------------------------------------------------------------------------------

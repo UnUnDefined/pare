@@ -24,7 +24,7 @@ if str(ROOT / "tools") not in sys.path:
 
 import iced_x86 as iced  # noqa: E402
 from evis_opt import plan_schema  # noqa: E402
-from evis_opt.adapters import BYTES_PER_INSTRUCTION, LANES_ENTRY, Loops  # noqa: E402
+from evis_opt.adapters import BYTES_PER_INSTRUCTION, LANES_ENTRY, LENGTH_TEST, Loops  # noqa: E402
 from evis_opt.types import CostVector, OptCandidate  # noqa: E402
 from pare_contract import schema  # noqa: E402
 from pare_opt_x86_ext import kernels, machine, planner, proofs, reduce_proofs, turns  # noqa: E402
@@ -62,6 +62,43 @@ def moving(code, streams):
     return out
 
 
+def linear(turn, i, by=1):
+    """(constant, {node: factor}, turns) of node `i`, times `by`: `turns` is the factor of the turn number. What is no sum counts as one number."""
+    n = turn.nodes[i]
+    if n["op"] == "turn":
+        return 0, {}, by
+    if n["op"] == "const":
+        return by * int(n["c"][0]), {}, 0
+    if n["op"] != "sum":
+        return 0, {i: by}, 0
+    c, rest, t = by * int(n["c"][0]), {}, 0
+    for a, k in zip(n["a"], n["c"][1:]):
+        c2, rest2, t2 = linear(turn, a, by * int(k))
+        c, t = c + c2, t + t2
+        for x, f in rest2.items():
+            rest[x] = rest.get(x, 0) + f
+    return c, rest, t
+
+
+def front(turn):
+    """Uops until a run knows that it has too few turns: the number of turns that each counter allows (`turnsOf` in the plugin), the smallest of these numbers, and the
+    test. A counter that goes from zero to a number costs nothing, the bytes between two pointers one, and a step that is no power of two a multiplication
+    and two shifts."""
+    out = LENGTH_TEST
+    for at, g in enumerate(turn.d["count"]):
+        n = turn.nodes[g["node"]]
+        w = n["w"] if g["kind"] != "fact" else turn.nodes[n["a"][0]]["w"]
+        c, rest, step = linear(turn, g["node"]) if g["kind"] != "fact" else linear(turn, n["a"][0])
+        if g["kind"] == "fact":
+            c2, rest2, step2 = linear(turn, n["a"][1])
+            c, step = c - c2, step - step2
+            rest = {x: rest.get(x, 0) - rest2.get(x, 0) for x in {*rest, *rest2}}
+        signed = lambda x: ((x + (1 << w - 1)) & (1 << w) - 1) - (1 << w - 1)  # noqa: B023, E731
+        c, step, rest = signed(c), abs(signed(step)), [f for f in map(signed, rest.values()) if f]
+        out += max(0, len(rest) + (c != 0) - 1) + (0 if step <= 1 else 1 if step & step - 1 == 0 else 3) + (at > 0)
+    return out
+
+
 def price(turn, steps, lanes, code, fold):
     """What the arbiter wants to know. The fold and the vector of identities are paid once each time the loop is entered."""
     slots = len(turn.d["reductions"])
@@ -70,7 +107,7 @@ def price(turn, steps, lanes, code, fold):
     per_turn = (moving(code, len(turn.streams)) + LATCH) / lanes
     size = round((moving(code, len(turn.streams)) + LATCH + LANES_ENTRY + APART * asks) * BYTES_PER_INSTRUCTION + len(fold.rstrip(b"\0\xcc")))
     first = CostVector(steps, per_turn, entry, 0, 0, size, False)
-    return CostVector(steps, per_turn, entry, 0, max(16, 2 * lanes, 2 * first.breakeven), size, False, short_exit_uops=2)
+    return CostVector(steps, per_turn, entry, 0, max(16, 2 * lanes, 2 * first.breakeven), size, False, short_exit_uops=front(turn))
 
 
 def width(turn, steps, forks, blocks, codes, force=None):

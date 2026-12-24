@@ -49,7 +49,7 @@ from pare_x86_audit import binary_check  # noqa: E402
 from pare_x86_core import elf, solver  # noqa: E402
 from pare_x86_core.solver import bv, conj, extract, from_bytes, require  # noqa: E402
 
-X = binary_check.X  # x86sem with more instructions, a private copy
+X = binary_check.private("pare_x86_audit.binary_check").X  # x86sem with more instructions. A copy of its own: what is put into it below is for nobody else
 M = iced.Mnemonic
 _spec = importlib.util.spec_from_file_location("pare_x86_core.inductive_for_pixels", ROOT / "tools/pare_x86_core/inductive.py")
 I = sys.modules[_spec.name] = importlib.util.module_from_spec(_spec)  # noqa: E741

@@ -775,7 +775,7 @@ TASKS = [("bound", None), ("cpu", None)] + [(kind, s) for s in SINKS for kind in
 def prover(kind):
     """The digest of the programs that a proof goes through"""
     here = ROOT / "tools"
-    files = [Path(__file__), Path(proofs.__file__), Path(machine.__file__), Path(reduce_proofs.__file__), here / "pare_x86_audit/binary_check.py", *sorted((here / "pare_x86_core").glob("*.py"))]
+    files = [Path(__file__), Path(proofs.__file__), *reduce_proofs.HERE, *sorted((here / "pare_x86_core").glob("*.py"))]
     if kind == "turn":
         files += [Path(planner.__file__), Path(noundef_gate.__file__), *sorted((here / "pare_contract").glob("*.py"))]
     h = hashlib.sha256(solver.solver_versions().encode())

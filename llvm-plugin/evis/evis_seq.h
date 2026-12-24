@@ -1,7 +1,7 @@
 // evis_seq.h - Engine B: loops in which one turn depends on the one before. FROZEN (Wave E.0).
 //
-// evis_seq_lower.cpp is pare_x86_lower.cpp, evis_seq_parsers.cpp is pare_x86_parsers.cpp, evis_seq_vec_prefix.cpp is pare_vec_prefix.cpp, and evis_seq.cpp
-// what they share: the choice by kind, EvisSeqKernelsPass, SeqSurvey::write and the two old digests of evis_digests.h. The assembly is in
+// evis_seq_lower.cpp is pare_x86_lower.cpp, evis_seq_parsers.cpp is pare_x86_parsers.cpp, evis_seq_vec_prefix.cpp is pare_vec_prefix.cpp, evis_seq_subset_scan.cpp
+// skips bytes of any set, evis_seq_varint.cpp decodes numbers of one to four bytes, and evis_seq.cpp is what they share: the choice by kind, EvisSeqKernelsPass, SeqSurvey::write and the two old digests of evis_digests.h. The assembly is in
 // evis_seq_kernels.inc, which the .cpp files that need it include inside `namespace evis::seq`.
 #ifndef EVIS_SEQ_H
 #define EVIS_SEQ_H
@@ -21,6 +21,8 @@ namespace evis::seq {
 //   seq_crc32c, seq_crc32c_step CRC32, 64Bit
 //   seq_crc_fold                PCLMUL, SSSE3; twice as wide with AVX2 and VPCLMULQDQ
 //   seq_parser_bits             AVX2, BMI, BMI2, PCLMUL, POPCNT
+//   seq_subset_scan             AVX2, BMI, BMI2, 64Bit
+//   seq_varint_decode           AVX2
 
 // One entry of any kind but seq_parser_run. PolishFPM is for seq_vec_prefix alone and may be null for the others.
 bool lowerSingle(LoopSite &S, const LoweringEntry &E, llvm::FunctionAnalysisManager &FAM, llvm::FunctionPassManager *PolishFPM);
@@ -49,6 +51,7 @@ struct SeqSurvey {
   llvm::json::Object Functions;     // name -> fingerprint
   llvm::json::Object Tables, Holes; // constants of 256 bytes, and those of which some bytes have no value here
   llvm::json::Object Parsers;       // name -> {"ir", "loops", "refused"}
+  llvm::json::Object Varint;        // name -> [{"header", "form", "load", "sink", "width"}]. Loops for seq_subset_scan have a file of their own
 
   void tables(llvm::Module &M);
   void lower(llvm::Function &F, const FunctionFingerprint &FP);

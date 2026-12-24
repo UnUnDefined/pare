@@ -271,6 +271,7 @@ def same_law(does, codes, count):
 MOST = 8
 SECONDS = 60
 TUNING = {"peel": 8, "again": 8, "min": 64, "alone": 64, "long": 48}  # as in `state_skip`
+ASKS = {"avx2", "bmi", "bmi2", "pclmul", "popcnt"}  # `bits` in evis_seq_parsers.cpp. x86-64-v3 alone does not have pclmul
 NEEDS = [("64 turns at once give the states of 64 single turns", "proved", "O3 and O4 here, and the machine code in proofs.py"),
          ("each layer moves by its k and c", "proved", "O1 for this loop, and all states and bytes once more in the plugin"),
          ("nothing is read outside of pages that the loop reads", "proved", "O5"), ("nothing is written", "form", "a turn that writes is a mark")]
@@ -460,7 +461,10 @@ def make(contracts, prints, workers=1, only=None):
     for c in regions_:
         name = c["metadata"].get("function")
         if c["kind"] == "loop" and c["contract_complete"] and name in prints and plausible(c) and (not only or only(c)):
-            if c["metadata"].get("innermost") and (name, c["metadata"].get("source")) in taken:
+            has = (c["metadata"].get("target") or {}).get("enabled")
+            if has is not None and not ASKS <= set(has):  # the plugin would refuse it, and a run of `state_skip` may do there
+                refused["the function is not compiled for AVX2, BMI2 and PCLMULQDQ"] += 1
+            elif c["metadata"].get("innermost") and (name, c["metadata"].get("source")) in taken:
                 refused["LLVM makes vector code of this loop by itself"] += 1
             else:
                 jobs.append((c, prints[name]))

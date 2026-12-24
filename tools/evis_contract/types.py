@@ -177,6 +177,11 @@ class FactBlackboard:
     child_summaries: dict[str, RegionSummary]
     elapsed_ms: float
     usable: bool = True  # the contract is complete, or complete up to a fallback call
+    # Four guesses about a shape, for the engines of Wave G. A guess may only be too generous.
+    has_monotonic_byte_cursor: bool = False  # a byte is loaded at a cursor that moves on by 0 to blackboard.SHORT_STEP bytes, as the data decides
+    has_monotonic_write_cursor: bool = False  # something is stored at a place that a carried value decides about which is no counter
+    has_varint_shape: bool = False  # bytes of which the highest bit is asked for and the others are put together, here or in a loop inside
+    has_pure_summarized_callee: bool = False  # every function that is called here has a summary, comes back, and writes only through its arguments
 
     @property
     def state_phis(self):
