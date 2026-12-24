@@ -697,6 +697,24 @@ class Refusals(unittest.TestCase):
             with self.subTest(op=op, w=w, d=d):
                 self.assertNotIn("define", bitops_proofs.samples([(op, w, 8, d)], evis()))
 
+    def test_divisors_that_do_not_fit(self):
+        """Cut off they would be another number: 256 of 8 bits is 0, 266 is 10. The largest and the smallest that fit are taken."""
+        for op, w, d in (("udiv", 8, 256), ("udiv", 8, 266), ("urem", 16, 65546), ("udiv", 32, -7), ("urem", 8, -1), ("sdiv", 8, 128), ("srem", 8, 266), ("sdiv", 32, 1 << 31), ("sdiv", 16, -32769)):
+            with self.subTest(op=op, w=w, d=d):
+                self.assertNotIn("define", bitops_proofs.samples([(op, w, 8, d)], evis()))
+        for op, w, d in (("udiv", 8, 255), ("urem", 16, 65535), ("udiv", 32, (1 << 32) - 1), ("sdiv", 8, 127), ("sdiv", 8, -128), ("srem", 32, -(1 << 31))):
+            with self.subTest(op=op, w=w, d=d):
+                self.assertIn("define", bitops_proofs.samples([(op, w, 8, d)], evis()))
+
+    def test_no_lanes(self):
+        """Without a lane there is no question, and an empty list of questions would be a proof"""
+        code = bytes.fromhex("c3")
+        for lanes in (0, -1):
+            with self.assertRaisesRegex(solver.Reject, "at least one lane"):
+                bitops_proofs.lanes_of("udiv", 32, lanes, code)
+            with self.assertRaisesRegex(solver.Reject, "at least one lane"):
+                bitops_proofs.sample("udiv", 32, lanes, 10, code)
+
 
 # -- the arbiter ------------------------------------------------------------------------------------------------------------------------------
 
@@ -757,11 +775,11 @@ class Arbiter(unittest.TestCase):
 
     SCAN = dict(scalar_uops_per_turn=6, kernel_uops_per_turn=0.4, entry_overhead_uops=18, peel_turns=0, min_turns=16, code_size_bytes=200, outlined=True, short_exit_uops=2)
 
-    def scan(self, name, idle, depth=1, **cost):
-        return self.failed("evis_seq", "subset_scan", {**self.SCAN, **cost}, dict(data_dependent_exit=True, idle_bytes=idle, depth=depth), {"class": name} if name else {})
+    def scan(self, name, idle, depth=1, data=False, **cost):
+        return self.failed("evis_seq", "subset_scan", {**self.SCAN, **cost}, dict(data_dependent_exit=data, idle_bytes=idle, depth=depth), {"class": name} if name else {})
 
     def test_subset_scan(self):
-        for names, least in ((("range", "eq1", "eq2", "eq3", "sign"), 10), (("nib", "high", "low", "full", "rows", None), 32)):
+        for names, least in ((("range", "eq1", "eq2", "eq3", "nib", "sign"), 10), (("high", "low", "full", "rows", None), 32)):
             for name in names:
                 with self.subTest(name):
                     self.assertEqual(self.scan(name, least), [])
@@ -771,7 +789,20 @@ class Arbiter(unittest.TestCase):
         self.assertEqual(self.scan("range", 62, short_exit_uops=3), ["short_runs"])
         self.assertEqual(self.scan("range", 62, short_exit_uops=None), ["short_runs"])
         self.assertEqual(self.scan("range", 62, depth=2), [])
-        self.assertEqual(self.scan("range", 62, depth=2, scalar_uops_per_turn=0.78), ["steady_state"])  # 1.95 times, and data ends the loop
+        self.assertEqual(self.scan("range", 62, depth=2, scalar_uops_per_turn=0.78), [])  # 1.95 times, which is enough if data does not end the loop
+        self.assertEqual(self.scan("range", 62, depth=2, scalar_uops_per_turn=0.78, data=True, peel_turns=8, short_exit_uops=0), ["steady_state"])
+
+    def test_subset_scan_that_data_ends(self):
+        """There the number of turns that are left says nothing about how long the text is. Nothing but copied turns in front makes up for that, whatever else is good."""
+        for name in ("range", "eq1", "nib", "sign", "high"):
+            for peel, short in ((0, 2), (0, 0), (1, 0), (3, 0)):
+                with self.subTest(name, peel=peel, short=short):
+                    self.assertEqual(self.scan(name, 200, data=True, peel_turns=peel, short_exit_uops=short), ["short_runs"])
+            for peel in (4, 8):
+                with self.subTest(name, peel=peel):
+                    self.assertEqual(self.scan(name, 200, data=True, peel_turns=peel, short_exit_uops=0), [])
+                    self.assertEqual(self.scan(name, 200, depth=2, data=True, peel_turns=peel, short_exit_uops=0), [])
+                    self.assertEqual(self.scan(name, 9, data=True, peel_turns=peel, short_exit_uops=0), ["short_runs"])
 
     def test_varints_and_moving_outputs(self):
         for engine, kind in (("evis_seq", "varint_decode"), ("evis_vec", "dynout"), ("evis_vec", "dyn_copy")):

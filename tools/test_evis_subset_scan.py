@@ -3,11 +3,12 @@
 
     /home/micah/work/pare-ood/pare_slot.py --slots 1 -- python3 -B tools/test_evis_subset_scan.py [Class ...]
 
-Parts that can run side by side, once `Build` is through: "Selector Kernels Turns Rest", "Loops Refused Audit", "Sanitized".
+Parts that can run side by side, once `Build` is through: "Selector Kernels Turns Rest", "Loops Refused Audit", "Times", "Sanitized".
 EVIS_NO_PROOF_CACHE=1 proves everything anew.
 """
 import collections
 import ctypes
+import dataclasses
 import fcntl
 import functools
 import json
@@ -16,9 +17,12 @@ import os
 import random
 import re
 import signal
+import statistics
 import subprocess
 import sys
+import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
@@ -143,6 +147,15 @@ bytes!(b_widen, p, n, out, r, { let (out, mut i, mut k) = (out as *mut u32, 0usi
 
 bytes!(b_flag, p, n, _out, r, { let (mut i, mut flag, mut q) = (0usize, 0u64, 0u64); while i < n { let c = *p.add(i); if c == b'\n' { flag = 1 } if c == b'\\' { i += 2; q = q * 5 + i as u64 } else { i += 1 } } *r = flag; *r.add(1) = q; });
 
+// Loops that data can end, as in a parser that looks for the end of a token. Some bytes end it, some take the next ones along
+bytes!(d_token, p, n, _out, r, { let (mut i, mut col, mut q) = (0usize, 0u64, 0u64); while i < n { match *p.add(i) { b' ' => break, b'%' => { i += 3; q = q * 31 + col } _ => { i += 1; col += 1 } } } *r = col; *r.add(1) = q; *r.add(2) = i as u64; });
+bytes!(d_url, p, n, _out, r, { let (mut i, mut col, mut q) = (0usize, 0u64, 0u64); while i < n { match *p.add(i) { b'/' | b'?' => break, b'%' => { i += 3; q = q * 5 + i as u64 } _ => { i += 1; col += 1 } } } *r = col; *r.add(1) = q; *r.add(2) = i as u64; });
+bytes!(d_ident, p, n, _out, r, { let (mut i, mut col) = (0usize, 0u64); while i < n { match *p.add(i) { b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => { i += 1; col += 1 } b'\\' => { i += 2; col += 7 } _ => break } } *r = col; *r.add(1) = i as u64; });
+bytes!(d_digits, p, n, _out, r, { let (mut i, mut gaps) = (0usize, 0u64); while i < n { match *p.add(i) { b'0'..=b'9' => i += 1, b'_' => { i += 2; gaps = gaps * 3 + i as u64 } _ => break } } *r = gaps; *r.add(1) = i as u64; });
+bytes!(d_string, p, n, _out, r, { let (mut i, mut col, mut lines) = (0usize, 0u64, 0u64); while i < n { match *p.add(i) { b'"' => break, b'\\' => i += 4, b'\n' | b'\r' | b'\t' => { i += 1; lines = lines * 3 + col } _ => { i += 1; col += 1 } } } *r = col; *r.add(1) = lines; *r.add(2) = i as u64; });
+bytes!(d_copy, p, n, out, r, { let (mut i, mut k) = (0usize, 0usize); while i < n { let c = *p.add(i); if c == b'"' { break } if c == b'%' { i += 3; *out.add(k) = 0x5f } else { *out.add(k) = c; i += 1 } k += 1 } *r = k as u64; *r.add(1) = i as u64; });
+bytes!(d_widen, p, n, out, r, { let (out, mut i, mut k) = (out as *mut u32, 0usize, 0usize); while i < n { let c = *p.add(i); if c == b'"' { break } if c == b'\\' { i += 2 } else { out.add(k).write_unaligned(c as u32); i += 1; k += 1 } } *r = k as u64; *r.add(1) = i as u64; });
+
 // Nothing to skip here, or nothing that may be skipped
 bytes!(n_sum, p, n, _out, r, { let (mut i, mut sum) = (0usize, 0u64); while i < n { let c = *p.add(i); if c == b'\\' { i += 2 } else { i += 1 } sum = sum * 3 + c as u64 } *r = sum; });
 bytes!(n_acc, p, n, _out, r, { let (mut i, mut sum) = (0usize, 0u64); while i < n { let c = *p.add(i); sum = sum.wrapping_add(c as u64); i += if c == b'\\' { 2 } else { 1 } } *r = sum; *r.add(1) = i as u64; });
@@ -157,10 +170,14 @@ WANTED = {
     "c_find": ("range", "none", frozenset(range(32, 128))), "c_decode": ("sign", "widen1to4", ASCII), "c_decode_lines": ("high", "widen1to4", ASCII - set(b"\n")),
     "b_eq1": ("eq1", "none", ALL - set(b"\\")), "b_eq2": ("eq2", "none", ALL - set(b'"\\')), "b_eq3": ("eq3", "none", ALL - {1, 17, 200}), "b_nib": ("nib", "none", ALL - set(b'\t\n\r"\\')),
     "b_low": ("low", "none", ALL - set(b'"2BR')), "b_full": ("full", "none", frozenset(b"0123456789") | {200, 201, 220}), "b_space": ("eq1", "none", ALL - {32}), "b_rem": ("sign", "none", ASCII),
-    "b_table": ("range", "none", frozenset(range(0xc0))), "b_copy": ("eq1", "copy1", ALL - set(b"%")), "b_widen": ("eq1", "widen1to4", ALL - set(b"\\")), "b_flag": ("eq2", "none", ALL - set(b"\n\\")), "n_sum": None,
+    "b_table": ("range", "none", frozenset(range(0xc0))), "b_copy": ("eq1", "copy1", ALL - set(b"%")), "b_widen": ("eq1", "widen1to4", ALL - set(b"\\")), "b_flag": ("eq2", "none", ALL - set(b"\n\\")),
+    "d_token": ("eq2", "none", ALL - set(b" %")), "d_url": ("eq3", "none", ALL - set(b"/?%")), "d_ident": ("high", "none", frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")),
+    "d_digits": ("range", "none", frozenset(b"0123456789")), "d_string": ("nib", "none", ALL - set(b'"\\\n\r\t')), "d_copy": ("eq2", "copy1", ALL - set(b'"%')), "d_widen": ("eq2", "widen1to4", ALL - set(b'"\\')), "n_sum": None,
     "n_acc": None, "n_half": None, "n_volatile": None, "n_zero": None,
 }
 LOOPS = [k for k, v in WANTED.items() if v]
+# The loops that data can end -> (a byte that does, a character that moves on by more than one byte and does not)
+DATA = {"c_find": (b"\n", "\U0001f600".encode()), "d_token": (b" ", b"%%%"), "d_url": (b"?", b"%%%"), "d_ident": (b" ", b"\\\\"), "d_digits": (b" ", b"__"), "d_string": (b'"', b"\\xxx"), "d_copy": (b'"', b"%%%"), "d_widen": (b'"', b"\\\\")}
 WORK = BASE / f"work-{os.getpid()}"
 
 
@@ -210,12 +227,13 @@ def lowered(d, lines, passes="default<O3>", name="new", ok=True, sanitize=False)
     return (d / f"{name}.ll").read_text(), {x["function"]: (x["action"], x["why"]) for x in said if x.get("kind") == subset_scan.KIND}
 
 
-def library(d, name, text=None):
+def library(d, name, text=None, more=()):
     if text is not None:
         (d / f"{name}.ll").write_text(text)
-    llvm("llc", "-O3", f"-mcpu={CPU}", "-relocation-model=pic", "-filetype=obj", d / f"{name}.ll", "-o", d / f"{name}.o")
-    run(["cc", "-shared", d / f"{name}.o", "-o", d / f"{name}.so"])
-    return ctypes.CDLL(str(d / f"{name}.so"))
+    out = name + "-aligned" * bool(more)
+    llvm("llc", "-O3", f"-mcpu={CPU}", "-relocation-model=pic", "-filetype=obj", *more, d / f"{name}.ll", "-o", d / f"{out}.o")
+    run(["cc", "-shared", d / f"{out}.o", "-o", d / f"{out}.so"])
+    return ctypes.CDLL(str(d / f"{out}.so"))
 
 
 @once
@@ -225,6 +243,18 @@ def built():
     llvm("opt", "-passes=default<O3>", f"-mcpu={CPU}", d / "in.ll", "-S", "-o", d / "old.ll")
     text, said = lowered(d, subset_scan.entries(found))
     return d, library(d, "old"), library(d, "new"), text, said
+
+
+@once
+def peeled(count):
+    """(library, IR) with the loops that data can end, and `count` turns in front of the search whatever the planner wants"""
+    d, found, *_ = planned()
+    built()
+    lines = [{**e, "params": {**e["params"], "peel": count}} for e in subset_scan.entries(found) if e["function"] in DATA]
+    text, said = lowered(d, lines, name=f"peel{count}")
+    if said != {k: ("lowered", "") for k in DATA}:
+        raise AssertionError(said)
+    return library(d, f"peel{count}"), text
 
 
 # -- running them -----------------------------------------------------------------------------------------------------------------------
@@ -265,6 +295,19 @@ def some(name, n, rate, rng):
         x = rng.choice(stop if rng.random() < rate else go)
         out += x if len(out) + len(x) <= n else rng.choice(go)
     return out
+
+
+def wide(name, n, first, rng):
+    """n bytes: `first` characters of more than one byte, and then nothing but idle bytes. Whoever takes a turn for one byte thinks that there are more left than there are."""
+    go, big = pieces(name)[0], DATA[name][1]
+    head = big * min(first, n // len(big))
+    return head + b"".join(rng.choice(go) for _ in range(n - len(head)))
+
+
+def token(name, k, n, rng):
+    """n bytes of which the loop looks at the first k and at the one behind them"""
+    go = pieces(name)[0]
+    return b"".join(rng.choice(go) for _ in range(k)) + DATA[name][0] + b"".join(rng.choice(go) for _ in range(n - k - 1))
 
 
 def stopped(name, n, k, rng):
@@ -598,17 +641,35 @@ attributes #0 = { nounwind "target-cpu"="x86-64-v3" }
             proofs.noundef_gate.judge = judge
 
     def test_the_arbiter(self):
-        """Takes loops that only their length ends. Where a byte can end the loop it wants turns that are peeled, and there are none: a decision for WG-G.1"""
+        """Takes all but one: `b_full` skips 13 bytes, and with a test as long as that one 32 are wanted"""
         _, found, *_ = planned()
         said = {d.candidate.function: d for d in arbiter.arbitrate(found).decisions}
-        self.assertEqual({k for k, d in said.items() if d.verdict != "accepted"}, {"c_find"})
-        self.assertEqual([g.name for g in said["c_find"].gates if not g.passed], ["short_runs"])
+        self.assertEqual({k for k, d in said.items() if d.verdict != "accepted"}, {"b_full"}, {k: [g for g in d.gates if not g.passed] for k, d in said.items()})
+        self.assertEqual([g.name for g in said["b_full"].gates if not g.passed], ["short_runs"])
         # and the plan that it writes, with its own idea of `min`, is one that the plugin takes
         plan, _ = arbiter.make_plan(arbiter.arbitrate(found), "0" * 64, kernels.evis_digest())
         self.assertEqual(plan_schema.verify_plan(plan), (True, []))
         d = planned()[0]
         _, log = lowered(d, [{k: v for k, v in e.items() if k != "sha256"} for e in plan["stage2_lowering"]], name="arbiter")
-        self.assertEqual(log, {k: ("lowered", "") for k in LOOPS if k != "c_find"})
+        self.assertEqual(log, {k: ("lowered", "") for k in LOOPS if k != "b_full"})
+
+    def test_the_arbiter_wants_copies_where_data_ends_the_loop(self):
+        """A loop that only a counter ends has none and needs none. One that data can end is refused without them, whatever else is good about it."""
+        _, found, *_ = planned()
+        self.assertEqual({c.function for c in found if c.loop.data_dependent_exit}, set(DATA))
+        for c in found:
+            data = c.function in DATA
+            self.assertEqual((c.cost.peel_turns, c.params["peel"], c.cost.short_exit_uops), (9, 9, 0) if data else (0, 0, 2), c.function)
+            if data:
+                for peel, short, want in ((0, 2, ["short_runs"]), (0, 0, ["short_runs"]), (3, 0, ["short_runs"]), (4, 0, [])):
+                    x = dataclasses.replace(c, params={**c.params, "peel": peel}, cost=dataclasses.replace(c.cost, peel_turns=peel, short_exit_uops=short))
+                    self.assertEqual([g.name for g in arbiter.gates(x) if not g.passed], want, (c.function, peel, short))
+
+    def test_how_many_copies(self):
+        row = {"leaves": 1, "copyable": True, "size": 20}
+        self.assertEqual([subset_scan.turns_in_front({**row, "size": n}) for n in (1, 96, 97, 4096)], [9, 9, 0, 0])
+        self.assertEqual(subset_scan.turns_in_front({**row, "leaves": 0}), 0)
+        self.assertEqual(subset_scan.turns_in_front({**row, "copyable": False}), 0)
 
 
 class Loops(unittest.TestCase):
@@ -638,13 +699,31 @@ class Loops(unittest.TestCase):
                 same.call(name, some(name, n, 0, rng))
         print(f"{same.count} calls", end=" ", flush=True)
 
+    def test_3b_loops_that_data_ends(self):
+        """With 0, 1, 4, 8 and 9 turns in front, all of them with the end of the text at a forbidden page: the byte that ends the loop at every place around the copies and around the
+        first block of the search, copies that move on by two to four bytes each, and texts that end within the copies"""
+        old, count = built()[1], 0
+        for peel in (0, 1, 4, 8, 9):
+            same, rng = Same(old, peeled(peel)[0]), random.Random(100 + peel)
+            for name in DATA:
+                for n in (*range(0, 80), 95, 96, 97, 128, 129, 1000):
+                    for first in {0, 1, peel - 1, peel, peel + 1} - {-1}:
+                        same.call(name, wide(name, n, first, rng))
+                    for k in {0, 1, 2, 3, peel - 1, peel, peel + 1, peel + 15, peel + 16, peel + 31, peel + 32, peel + 33, n - 1}:
+                        if 0 <= k < n:
+                            same.call(name, token(name, k, n, rng))
+                    for rate in (.5, .1, .02):
+                        same.call(name, some(name, n, rate, rng))
+            count += same.count
+        print(f"{count} calls", end=" ", flush=True)
+
     def test_4_areas_that_overlap(self):
         """The output begins anywhere in, in front of or behind the text"""
         _, old, new, *_ = built()
         same, rng = Same(old, new), random.Random(6)
-        for name in ("b_copy", "b_widen"):
+        for name in ("b_copy", "b_widen", "d_copy", "d_widen"):
             for n in (16, 33, 64, 129, 300):
-                width = 4 if name == "b_widen" else 1
+                width = 4 if name.endswith("widen") else 1
                 for gap in (0, 1, 3, 4, 7, 8, 31, 32, 33, 64, n - 1, n, n + 1, *(-x for x in (1, 4, 8, 31, 32, 33, 64, n, 4 * n - 1, 4 * n, 4 * n + 1))):
                     to = n - gap  # bytes from the output to the end of the memory
                     if to < width * n:  # it would end in the forbidden page: move both to the front
@@ -681,7 +760,7 @@ class Loops(unittest.TestCase):
         lib = library(d, "counted", "\n".join(out) + "\n@runs = global i64 0\n")
         runs, src, dst, r, rng = ctypes.c_uint64.in_dll(lib, "runs"), Arena(1), Arena(1), (ctypes.c_uint64 * 4)(), random.Random(7)
         for c in planned()[1]:
-            least, f = c.params["min"], getattr(lib, c.function)
+            least, f = c.params["min"] + c.params["peel"], getattr(lib, c.function)  # of an idle text, a copy takes one byte
             f.argtypes, f.restype = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p], None
             first = None
             for n in range(1, 80):
@@ -693,6 +772,9 @@ class Loops(unittest.TestCase):
                     first = n
                 self.assertEqual(bool(runs.value), first is not None)
             self.assertIn(first, (least, least + 1), c.function)
+
+
+DATA_ENDS = "%stop = icmp eq i8 %b, 10"
 
 
 class Refused(unittest.TestCase):
@@ -733,6 +815,76 @@ class Refused(unittest.TestCase):
         self.assertIn("copies in another way", said("c_width", copy="copy1"))
         self.assertIn("another kernel that widens", said("c_decode", widen="evis_seq_widen1to4_0000000000000000"))
         self.assertIn("another kernel that widens", said("c_decode", widen=None))
+        for peel in (-1, 65, 1 << 40):
+            self.assertIn("no such number of turns", said("d_token", peel=peel))
+            self.assertIn("no such number of turns", said("d_widen", peel=peel))
+        self.assertIn("too long to be copied", said("d_widen", peel=64))
+
+    CALL = "  %b = load i8, ptr %at, align 1\n"
+
+    def hand(self, name, text):
+        """(folder, plan, rows of the survey, their fingerprint). The plan is the one for the loop without a call, with the fingerprint of this one: layer 1 has no contract for
+        calls of strange functions, so the planner would leave the loop alone, and here the question is what the plugin does."""
+        d = look(name, Rest.HEAD + text, "alone")
+        rows = [json.loads(x) for x in (d / "survey/subset_scan.jsonl").read_text().splitlines()] if (d / "survey/subset_scan.jsonl").exists() else []
+        (_, ir), = subset_scan.places(d / "survey")
+        return d, [{**e, "ir_sha256": ir} for e in self.plain(DATA_ENDS in text)], rows
+
+    @functools.lru_cache(None)
+    def plain(self, data):
+        d = look(f"no-call-{data}", Rest.HEAD + (self.stops(self.HAND) if data else self.HAND), "alone")
+        found, _, refused = subset_scan.make(d / "contracts", d / "survey")
+        self.assertEqual(len(found), 1, refused)
+        self.assertEqual((found[0].params["peel"], found[0].loop.data_dependent_exit), (9, True) if data else (0, False))
+        return subset_scan.entries(found)
+
+    HAND = Rest.HAND.replace("ATTR", "noundef")
+
+    def stops(self, text):
+        """The same loop, and a line feed ends it"""
+        text = text.replace("br i1 %esc, label %skip, label %one", DATA_ENDS + "\n  br i1 %stop, label %end, label %go\ngo:\n  br i1 %esc, label %skip, label %one")
+        return text.replace("[ %newcol, %latch ]\n  %x", "[ %newcol, %latch ], [ %col, %loop ]\n  %x")
+
+    def calls(self, text, how, used=False, who="llvm.bitreverse.i32"):
+        text = text.replace(self.CALL, self.CALL + f"  %call = call i32 @{who}(i32 7) #1\n") + f"declare i32 @{who}(i32)\nattributes #1 = {{ {how} memory(none) nounwind willreturn }}\n"
+        return text.replace("mul i32 %col, 3", "mul i32 %col, %call") if used else text
+
+    def test_calls_that_may_not_be_made_less_often(self):
+        """A call that reads and writes nothing, always comes back, and whose result no byte of the set needs. If it is an intrinsic it may be left out, unless it is convergent. A
+        loop with a call of a function, or with an alloca, is left alone."""
+        for who, how, ok in (("llvm.bitreverse.i32", "", True), ("llvm.bitreverse.i32", "convergent", False), ("other", "", False), ("other", "convergent", False)):
+            for used in (False, True):
+                with self.subTest(who=who, how=how, used=used):
+                    d, plan, rows = self.hand(f"call-{who}-{how}-{used}", self.calls(self.HAND, how, used, who))
+                    self.assertEqual(len(rows), ok)
+                    text, said = lowered(d, plan, "evis-lower")
+                    self.assertEqual(said["hand"][0], "lowered" if ok else "skipped", said)
+                    self.assertEqual("evis_seq_run" in text, ok)
+        d, plan, rows = self.hand("alloca", self.HAND.replace(self.CALL, self.CALL + "  %room = alloca i32, align 4\n"))
+        self.assertEqual((rows, lowered(d, plan, "evis-lower")[1]["hand"][0]), ([], "skipped"))
+
+    def test_turns_that_cannot_be_copied(self):
+        """The survey says so, and the planner asks for no copies. If a plan does all the same, the plugin refuses before it changes anything."""
+        d, plan, (row,) = self.hand("noduplicate", self.calls(self.stops(self.HAND), "noduplicate"))
+        self.assertEqual((row["copyable"], row["leaves"], subset_scan.turns_in_front(row)), (False, 1, 0))
+        (line,), = [plan]
+        before, _ = lowered(d, [{**line, "ir_sha256": "0" * 64}], "evis-lower", name="none")
+        after, said = lowered(d, [line], "evis-lower")
+        self.assertEqual(said, {"hand": ("skipped", "an instruction that cannot be copied")})
+        self.assertEqual(after.split("\n", 2)[2], before.split("\n", 2)[2])
+        _, said = lowered(d, [{**line, "params": {**line["params"], "peel": 0}}], "evis-lower")
+        self.assertEqual(said, {"hand": ("lowered", "")})
+
+    def test_contracts_that_are_not_complete(self):
+        """Also not if they say that they are about a fast path alone. That path has to be described whole."""
+        d, found, *_ = planned()
+        whole = subset_scan.schema.load(d / "contracts", check=False).contracts
+        one = lambda c: c["metadata"].get("function") == "b_eq1"  # noqa: E731
+        for change, n in (({}, 1), ({"contract_complete": False, "unaccounted": ["a call"]}, 0), ({"contract_complete": False, "unaccounted": ["a call"], "region_mode": "guarded_fast_path"}, 0)):
+            some = types.SimpleNamespace(contracts=[{**c, **change} for c in whole])
+            with unittest.mock.patch.object(subset_scan.schema, "load", lambda *a, some=some, **k: some):
+                jobs, refused = subset_scan.gather(d / "contracts", d / "survey", one)
+            self.assertEqual((len(jobs), refused["the contract is not complete"]), (n, 1 - n), change)
 
 
 class Audit(unittest.TestCase):
@@ -773,21 +925,108 @@ class Audit(unittest.TestCase):
         return out
 
     def test_no_register_is_saved_for_short_inputs(self):
-        """No callee-saved register more than before, no vector register at all, and the cold part is a function of its own"""
+        """No callee-saved register more than before, no vector register at all, and the cold part is a function of its own. With turns in front it may be one more."""
         d, *_ = built()
         old, new = self.functions(d / "old.o"), self.functions(d / "new.o")
         saved = lambda code: sorted(x for x in code if re.match(r"push\s+(rbx|rbp|r1[2-5])", x))  # noqa: E731
         aligned = []
         for name in LOOPS:
             with self.subTest(loop=name):
-                self.assertLessEqual(len(saved(new[name])), len(saved(old[name])))
+                self.assertLessEqual(len(saved(new[name])), len(saved(old[name])) + (name in DATA))
                 self.assertFalse([x for x in new[name] if re.search(r"\b[xyz]mm\d", x)] if not [x for x in old[name] if re.search(r"\b[xyz]mm\d", x)] else [])
                 self.assertIn(f"{name}.evis.subset_scan", new)
                 push = lambda code: sum(x.startswith("push") for x in code)  # noqa: E731
-                self.assertLessEqual(push(new[name]) - push(old[name]), 1)  # a leaf function has to align its stack for the call
+                self.assertLessEqual(push(new[name]) - push(old[name]), 1 + (name in DATA))  # a leaf function has to align its stack for the call
                 if push(new[name]) > push(old[name]):
                     aligned.append(name)
         print(f"{len(aligned)} of {len(LOOPS)} align their stack", end=" ", flush=True)
+
+
+CLOCK = r"""
+#include <stdint.h>
+#include <x86intrin.h>
+typedef void (*loop)(const uint8_t *, uint64_t, uint8_t *, uint64_t *);
+static uint64_t now(void) { _mm_lfence(); uint64_t t = __rdtsc(); _mm_lfence(); return t; }
+// spent[lib * reps + rep]: all texts once
+void clock_them(loop *f, int libs, const uint8_t **text, const uint64_t *n, int texts, uint8_t *out, uint64_t *r, int reps, uint64_t *spent) {
+  for (int rep = 0; rep < reps; ++rep)
+    for (int k = 0; k < libs; ++k) {
+      const int lib = (k + rep) % libs;
+      const uint64_t t = now();
+      for (int i = 0; i < texts; ++i) f[lib](text[i], n[i], out, r);
+      spent[lib * reps + rep] = now() - t;
+    }
+}
+"""
+
+
+@once
+def clock_library():
+    d = fresh("clock")
+    (d / "clock.c").write_text(CLOCK)
+    run(["cc", "-O2", "-shared", "-fPIC", d / "clock.c", "-o", d / "clock.so"])
+    return ctypes.CDLL(str(d / "clock.so"))
+
+
+class Clock:
+    """Cycles per call, the lower quartile of many rounds in which the libraries take turns"""
+
+    def __init__(self, libs):
+        self.f, self.libs = clock_library().clock_them, libs
+
+    def __call__(self, name, texts, reps=400):
+        k, out, r = len(texts), ctypes.create_string_buffer(4 * max(map(len, texts)) + 64), (ctypes.c_uint64 * 4)()
+        keep = [ctypes.create_string_buffer(t, len(t)) for t in texts]
+        spent = (ctypes.c_uint64 * (reps * len(self.libs)))()
+        self.f((ctypes.c_void_p * len(self.libs))(*[ctypes.cast(getattr(x, name), ctypes.c_void_p).value for x in self.libs]), len(self.libs),
+               (ctypes.c_void_p * k)(*map(ctypes.addressof, keep)), (ctypes.c_uint64 * k)(*map(len, texts)), k, out, r, reps, spent)
+        return [sorted(spent[i * reps:(i + 1) * reps])[reps // 4] / k for i in range(len(self.libs))]
+
+
+def timed(peels=(0, 4, 8, 9), reps=400):
+    """{(loop, case): cycles per call for [the loop as it is, *peels]}. A case is the number of bytes in front of the one that ends the loop (`1-8`: any of them, mixed), in a text
+    that goes on behind it, or `all N`: a text of N bytes that nothing but its length ends."""
+    d, *_ = built()
+    aligned = ("-align-loops=64",)
+    for p in peels:
+        peeled(p)
+    clock, rng, out = Clock([library(d, "old", more=aligned), *(library(d, f"peel{p}", more=aligned) for p in peels)]), random.Random(11), {}
+    for name in DATA:
+        for case in (*range(0, 10), "1-8", 12, 16, 24, 32, 48, 100, 1000):
+            out[name, case] = clock(name, [token(name, rng.randrange(1, 9) if case == "1-8" else case, 1200, rng) for _ in range(200 if case != 1000 else 10)], reps)
+        for n in ("all 1-8", "all 1000"):
+            out[name, n] = clock(name, [wide(name, rng.randrange(1, 9) if n == "all 1-8" else 1000, 0, rng) for _ in range(200 if n == "all 1-8" else 10)], reps)
+    return out
+
+
+def mean(xs):
+    return statistics.geometric_mean(list(xs))
+
+
+def show_times(peels=(0, 4, 8, 9)):
+    t = timed(peels)
+    cases = list(dict.fromkeys(c for _, c in t))
+    print("times as fast as the loop as it is, with " + ", ".join(map(str, peels)) + " turns in front. Mean of all loops, then the worst one")
+    for c in cases:
+        print(f"{c!s:>9}", *(f"{mean(t[n, c][0] / t[n, c][i] for n in DATA):7.2f} {min(t[n, c][0] / t[n, c][i] for n in DATA):5.2f}" for i in range(1, len(peels) + 1)), sep="  ")
+    print("cycles per call: as it is, and with these turns in front")
+    for c in cases:
+        for n in DATA:
+            print(f"{c!s:>9} {n:9}", *(f"{x:7.1f}" for x in t[n, c]))
+
+
+class Times(unittest.TestCase):
+    def test_short_tokens_and_long_ones(self):
+        """Tokens of 1 to 8 bytes in a long text are as fast as before if turns are peeled, and not without. Long ones are faster. The limits are wide: this may run on a busy machine."""
+        for attempt in range(3):
+            t = timed((0, 4, 9), reps=200)
+            gain = lambda case, i: mean(v[0] / v[i] for (_, c), v in t.items() if c == case)  # noqa: B023, E731
+            table = {c: [round(gain(c, i), 2) for i in (1, 2, 3)] for c in ("1-8", "all 1-8", 1000, "all 1000")}
+            if table["1-8"][2] >= .9 and table["all 1-8"][2] >= .85 and min(table[1000][2], table["all 1000"][2]) >= 3 and table["1-8"][0] < table["1-8"][2]:
+                break
+        else:
+            self.fail(table)
+        print(f"{table} times as fast with 0, 4 and 9 turns in front", end=" ", flush=True)
 
 
 class Sanitized(unittest.TestCase):
@@ -806,5 +1045,7 @@ class Sanitized(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--times"]:
+        sys.exit(show_times(tuple(map(int, sys.argv[2:])) or (0, 4, 8, 9)))
     ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE, 0: the mutants die on purpose
     unittest.main(verbosity=2)

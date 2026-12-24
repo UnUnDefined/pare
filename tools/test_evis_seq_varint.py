@@ -8,6 +8,7 @@ SANITIZE=1 runs all of it with a plugin that has ASan and UBSan. EVIS_NO_PROOF_C
 The plugin comes from a copy of the sources under target/, with `GLUE` in it: that is what WG-G.1 has to add to the files of others.
 """
 import ctypes
+import dataclasses
 import functools
 import json
 import mmap
@@ -242,7 +243,84 @@ OTHERS = {
     "ends_at_zero": LOOPS["nested_store"].replace("out[n] = v;", "if v == 0 { break; }\n        out[n] = v;"),
     "product": LOOPS["nested_add"].replace("t.wrapping_add(v)", "t.wrapping_mul(v | 1)").replace("(0usize, 0 as T);", "(0usize, 3 as T);"),
     "stored_and_summed": LOOPS["nested_store"].replace("out[n] = v;", "out[n] = v;\n        t = t.wrapping_add(v);").replace("let (mut i", "let mut t = 0 as T;\n    let (mut i").replace("n as u64", "n as u64 ^ t as u64"),
+    "drops_four": LOOPS["flat_store"].replace("out[n] = v;", "if k < 4 { out[n] = v; }"),
+    "two_sums": LOOPS["nested_add"].replace("t = t.wrapping_add(v);", "t = t.wrapping_add(v);\n        u = u.wrapping_add(v);").replace("let (mut i", "let mut u = 100 as T;\n    let (mut i").replace("t as u64", "t as u64 ^ (u as u64) << 1"),
+    "until_a_sum": LOOPS["nested_add"].replace("while i < x.len()", "while i < x.len() && t < 1000"),
+    "only_the_last": LOOPS["nested_add"].replace("while i < x.len()", "while i < x.len() && t == 0").replace("t = t.wrapping_add(v)", "t = v"),
 }
+
+
+def flat_ir(name, w, test, body, carried=""):
+    """One turn over a number of one to four bytes in LLVM IR, exactly as it stands here: rustc would turn the loop around and test the sum it has just made, and then
+    the bits of the number are in the test. `test` defines %more, `body` uses the number %v, its size %k and what the header has: %i, %n and `carried`."""
+    steps = "".join(f"""b{t}:
+  %j{t} = add i64 %i, {t}
+  %c{t} = icmp ult i64 %j{t}, %len
+  br i1 %c{t}, label %r{t}, label %out
+r{t}:
+  %p{t} = getelementptr i8, ptr %x, i64 %j{t}
+  %y{t} = load i8, ptr %p{t}, align 1, !noundef !0
+  %l{t} = and i8 %y{t}, 127
+  %z{t} = zext i8 %l{t} to i{w}
+  %s{t} = shl i{w} %z{t}, {7 * t}
+  %v{t} = or i{w} {f'%v{t - 1}' if t else 0}, %s{t}
+  %e{t} = icmp sgt i8 %y{t}, -1
+  br i1 %e{t}, label %have, label %{f'b{t + 1}' if t < 3 else 'out'}
+""" for t in range(4))
+    of = lambda what: ", ".join(f"[ {what.format(t=t, size=t + 1)}, %r{t} ]" for t in range(4))  # noqa: E731
+    return f"""define i64 @{name}_{w}(ptr noalias noundef %x, i64 noundef %len, ptr noalias noundef %q, i64 noundef %m) {{
+start:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %start ], [ %i.on, %next ]
+  %n = phi i64 [ 0, %start ], [ %n.on, %next ]
+{carried}{test}  br i1 %more, label %b0, label %out
+{steps}have:
+  %v = phi i{w} {of("%v{t}")}
+  %k = phi i64 {of("{size}")}
+  %wide = {f"zext i{w} %v to i64" if w < 64 else "or i64 %v, 0"}
+{body}  br label %next
+next:
+  %i.on = add i64 %i, %k
+  %n.on = add i64 %n, 1
+  br label %loop
+out:
+  ret i64 %i
+}}
+"""
+
+
+PLACES, STORED = "  %more = icmp ult i64 %n, %m\n", "  %to = getelementptr i{w}, ptr %q, i64 %n\n  store i{w} {what}, ptr %to, align 1\n"
+SUM, ADDED = "  %t = phi i{w} [ 0, %start ], [ %t.on, %next ]\n", "  %t.on = add i{w} %t, %v\n"
+# {name: (test, what stands in the header, body, why this is no kernel of ours, or what it is)}
+BY_HAND = {
+    "store": (PLACES, "", STORED, "decode_u{w}"),
+    "add": (PLACES, SUM, ADDED, "sum_add"),
+    "xor": (PLACES, SUM, ADDED.replace("add", "xor"), "sum_xor"),
+    # P0-1: numbers of one size go nowhere
+    **{f"drops_{size}": (PLACES, "", f"  %has = icmp eq i64 %k, {size}\n  br i1 %has, label %next, label %put\nput:\n" + STORED, "goes to no place") for size in (1, 2, 4)},
+    "adds_no_3": (PLACES, SUM, "  %has = icmp eq i64 %k, 3\n  %w = select i1 %has, i{w} 0, i{w} %v\n  %t.on = add i{w} %t, %w\n", "goes to no place"),
+    "add_or_xor": (PLACES, SUM, "  %has = icmp eq i64 %k, 3\n  %a = add i{w} %t, %v\n  %b = xor i{w} %t, %v\n  %t.on = select i1 %has, i{w} %a, i{w} %b\n", "neither with the bytes nor with the numbers"),
+    # P0-2: more than one sum, and a pointer
+    "two_sums": (PLACES, SUM + SUM.replace("%t", "%u").replace("[ 0,", "[ 100,"), ADDED + ADDED.replace("%t", "%u"), "to more than one"),
+    "sum_and_xor": (PLACES, SUM + SUM.replace("%t", "%u"), ADDED + ADDED.replace("%t", "%u").replace("add", "xor"), "to more than one"),
+    "sum_by_turns": (PLACES, SUM + SUM.replace("%t", "%u"), "  %has = icmp eq i64 %k, 3\n  %a = select i1 %has, i{w} 0, i{w} %v\n  %b = select i1 %has, i{w} %v, i{w} 0\n  %t.on = add i{w} %t, %a\n  %u.on = add i{w} %u, %b\n", "neither with the bytes nor with the numbers"),
+    "moves_a_pointer": (PLACES, "  %t = phi ptr [ %q, %start ], [ %t.on, %next ]\n", "  %t.on = getelementptr i8, ptr %t, i64 %wide\n", "a pointer that a number moves"),
+    # P0-3: a test that the numbers have a part in, or one that hides what the turn does
+    "until_a_sum": ("  %a = icmp ult i64 %n, %m\n  %b = icmp ult i{w} %t, 1000\n  %more = and i1 %a, %b\n", SUM, ADDED, "the sum decides whether the loop ends"),
+    "only_the_last": ("  %a = icmp ult i64 %n, %m\n  %b = icmp eq i{w} %t, 0\n  %more = and i1 %a, %b\n", SUM, "  %t.on = add i{w} %v, 0\n", "neither a counter"),
+    "once": ("  %more = icmp ult i64 %n, 1\n", "", "  %nw = trunc i64 %n to i{w}\n  %a = mul i{w} %nw, 999\n  %b = add i{w} %v, %a\n".replace("trunc i64 %n to i{w}", "{cut}") + STORED.replace("{what}", "%b"), "something else than the number"),
+    "one_turn": ("  %more = icmp ult i64 %n, 1\n", "", STORED, "no two turns"),
+}
+
+
+def by_hand():
+    texts = []
+    for name, (test, carried, body, _) in BY_HAND.items():
+        for w in (32, 64):
+            fill = lambda x, w=w: x.replace("{w}", str(w)).replace("{what}", "%v").replace("{cut}", "trunc i64 %n to i32" if w == 32 else "or i64 %n, 0")  # noqa: E731
+            texts.append(flat_ir(name, w, fill(test), fill(body), fill(carried)))
+    return 'target triple = "x86_64-unknown-linux-gnu"\n' + "\n".join(texts) + "\n!0 = !{}\n"
 
 
 def others():
@@ -596,6 +674,27 @@ class Turns(unittest.TestCase):
                     p["next"] = p["node"]
         self.assertIsNone(varint_proofs.check(self.changed(self.loop("nested_store_32"), change))[0])
 
+    def test_loops_that_only_look_like_it(self):
+        """Loops whose turns are a number of `spec` for some sizes, for some values of a counter, or as long as nobody asks how many sums there are"""
+        d = WORK / "by_hand"
+        (d / "contracts").mkdir(parents=True)
+        (d / "in.ll").write_text(by_hand())
+        run([LLVM / "opt", f"-load-pass-plugin={evis()}", "-passes=evis-contract", "-disable-output", d / "in.ll"],
+            {"LD_LIBRARY_PATH": f"{SYSROOT}/lib", "EVIS_CONTRACT_OUT": d / "contracts", "EVIS_CONTRACT_MODE": "full", "EVIS_CONTRACT_FLAGS": "calls,undef,float,blocks", **watched()})
+        found = {r.function: r for r in regions.load(d / "contracts") if r.is_loop}
+        self.assertEqual(set(found), {f"{n}_{w}" for n in BY_HAND for w in (32, 64)})
+        for name, (*_, want) in BY_HAND.items():
+            for w in (32, 64):
+                with self.subTest(loop=name, w=w):
+                    self.assertTrue(found[f"{name}_{w}"].usable)
+                    facts, why = varint_proofs.check(found[f"{name}_{w}"])
+                    if name in ("store", "add", "xor"):
+                        self.assertIsNotNone(facts, why)
+                        self.assertEqual((facts["sink"], facts["width"]), (want.format(w=w), w))
+                    else:
+                        self.assertIsNone(facts, "this was taken for a loop over numbers")
+                        self.assertIn(want, why)
+
     def test_undef_and_poison(self):
         """A byte that may be undef is read once. Something frozen that nobody has marked is refused, and so is a range without noundef."""
         def load(c):
@@ -707,12 +806,15 @@ class Plugin(unittest.TestCase):
             self.assertEqual((said["action"], said["why"]), ("skipped", "the function is not compiled for AVX2"))
         self.assertEqual(len(b.planned[0]), 1)
 
-    def test_the_arbiter_takes_them(self):
-        """The gates as they are today. What a loop in a loop needs, WG-5 may still change."""
+    def test_the_arbiter(self):
+        """Refuses them for one reason only: a short input pays 3 or 9 uops as the planner counts, and the gate of WG-4a allows 2. Which of the two numbers has to move is for WG-G.1
+        to say. With 2 every gate is passed. What a loop in a loop needs, WG-5 may still change."""
         for c in built().planned[0]:
             with self.subTest(function=c.function):
                 self.assertTrue(c.cost.outlined)
-                self.assertEqual([g for g in arbiter.gates(c) if not g.passed], [])
+                failed = lambda c: [g.name for g in arbiter.gates(c) if not g.passed]  # noqa: E731
+                self.assertEqual(failed(c), ["short_runs"] if c.cost.short_exit_uops > arbiter.CHEAP_EXIT else [])
+                self.assertEqual(failed(dataclasses.replace(c, cost=dataclasses.replace(c.cost, short_exit_uops=2))), [])
 
 
 class Programs(unittest.TestCase):

@@ -59,6 +59,8 @@ const char *refusal(const BitopsOp &Op) {
     return nullptr;
   if (Op.Width == 64)
     return "a division of 64 bits";
+  if (Op.Divisor.getBitWidth() != Op.Width)
+    return "a divisor of another size than the number";
   if (Op.Divisor.isZero())
     return "a division by zero";
   if (Op.Kind >= BitopKind::SDiv && Op.Divisor.isAllOnes())
@@ -323,7 +325,8 @@ std::optional<BitopsOp> surveyBitopsOp(const Instruction &I, std::string &Why) {
 }
 
 Value *emitBitopsOp(IRBuilder<> &B, const BitopsOp &Op, Value *X, Value *Y) {
-  if (refusal(Op) || !X || pairs(Op.Kind) != (Y != nullptr) || X->getType()->getScalarSizeInBits() != Op.Width || (Y && Y->getType() != X->getType()))
+  if (refusal(Op) || !X || pairs(Op.Kind) != (Y != nullptr) || !X->getType()->isIntOrIntVectorTy() || isa<ScalableVectorType>(X->getType()) ||
+      X->getType()->getScalarSizeInBits() != Op.Width || (Y && Y->getType() != X->getType()))
     return nullptr;
   X = B.CreateFreeze(X);
   Y = Y ? B.CreateFreeze(Y) : nullptr;
@@ -358,6 +361,10 @@ unsigned bitopsSamples(Module &M) {
       continue;
     }
     const BitopKind Kind = BitopKind(Name - std::begin(Names));
+    if (divides(Kind) && !(Kind >= BitopKind::SDiv ? isIntN(unsigned(W), D) : D >= 0 && isUIntN(unsigned(W), uint64_t(D)))) {
+      errs() << "evis vec: " << Text(0) << ": the divisor " << D << " does not fit into " << W << " bits\n"; // cut off it would be another one
+      continue;
+    }
     const BitopsOp Op{Kind, unsigned(W), divides(Kind) ? APInt(64, uint64_t(D), true).trunc(unsigned(W)) : APInt(unsigned(W), 0)};
     if (const char *Why = refusal(Op)) {
       errs() << "evis vec: " << Text(0) << ": " << Why << "\n";

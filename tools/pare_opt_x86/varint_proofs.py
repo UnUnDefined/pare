@@ -188,7 +188,7 @@ class Kernel(I.Obligations):
         self.sink, self.stores, self.w = sink, sink.startswith("decode_"), 32 if sink == "decode_u32" else 64
         self.p, self.o, self.n, self.k = z.BitVecs("in out bytes_left numbers_left", 64)
         self.base, self.sum = z.BitVec("code", 64), z.BitVec("lanes", 256)
-        self.regions = [I.code_region(self.prog.code, self.base), I.Region("in", self.p, LOAD), I.Region("out", self.o, 64 * self.w // 8, writable=True)]
+        self.regions = [I.code_region(self.prog.code, self.base), I.Region("in", self.p, LOAD), I.Region("out", self.o, 64 * self.w // 8, writable=True, reads=((0, 0),))]  # `writeonly` in the plugin
         self.prog.require_cut([self.at["next"]])
         self.constants = [z.ZeroExt(128, z.Concat(*[bv(127 << 8 * i, 32)] * 4)) for i in range(4)]
 
@@ -524,8 +524,8 @@ class Loop(verify.Region):
 
 
 class Turn(Loop):
-    """One turn, in which the counters do not end the loop: `given` are the tests that say so, and no byte is in one of them. A loop inside runs turn by
-    turn, as its own contract says."""
+    """One turn, in which the counters do not end the loop: `given` are the tests that say so, and no byte is in one of them. That there is no sum in them
+    either is for `compare` to see, since only it knows which values are sums. A loop inside runs turn by turn, as its own contract says."""
 
     def __init__(self, region, b, stats, low, size, phis, k):
         super().__init__(region.contract, b, "", stats, low)
@@ -541,6 +541,14 @@ class Turn(Loop):
 
     def sure(self, goal):
         return verify.prove(self.b, self.given, goal, self.stats)
+
+    def always(self, goal):
+        """Without the tests on the counters. `n < 1` would make `v + 999 * n` the number, and `t == 0` a sum of what is only the last one."""
+        return verify.prove(self.b, [], goal, self.stats)
+
+    def stores(self):
+        """What it does store. The other stores belong to ways that a turn with a number of this size does not go."""
+        return [w for w in self.writes if not self.sure(self.b.inv(w[0]))]
 
     def told(self, x):
         """x in this turn: what the tests and the size of the number decide is no choice any more"""
@@ -622,10 +630,18 @@ def gate(region):
     return out
 
 
+def possible(b, given, why):
+    said = solver.dual(verify.smtlib(given or [b.const(1, 1)], True))
+    if (said["bitwuzla"], said["z3"]) != ("sat", "sat"):
+        raise No(why)
+
+
 def compare(region, b, stats):
-    """What the plan has to say about this loop, after every number of up to four bytes was taken through a turn"""
+    """What the plan has to say about this loop, after every number of up to four bytes was taken through a turn. Numbers of all sizes have to go to the same
+    place: one store, or one of the carried values, which is a sum then."""
     low = [b.sym(f"low{t}", 7) for t in range(MOST)]
-    k, sink, load, moves, counters = b.sym("K", 64), set(), set(), [], 0
+    k, sinks, load, moves, counters = b.sym("K", 64), set(), set(), [], 0
+    pointer = [p["ptr"] for p in region.contract["body"]["phis"]]
 
     def spec(size, w):  # `number`, in the terms of the contract
         return b.concat(b.const(w - 7 * size, 0), *low[:size][::-1])
@@ -634,9 +650,7 @@ def compare(region, b, stats):
         phis = verify.Region(region.contract, b).symbols()
         t = Turn(region, b, stats, low, size, phis, k)
         m = t.memory
-        said = solver.dual(verify.smtlib(t.given or [b.eq(k, k)], True))
-        if (said["bitwuzla"], said["z3"]) != ("sat", "sat"):
-            raise No("no number of this size can be shown to go through a turn")
+        possible(b, t.given, "no number of this size can be shown to go through a turn")
         for goal, why in t.must + [(g if at < size else b.inv(g), "a turn reads something else than the number") for at, g in m.reads]:
             if not t.sure(goal):
                 raise No(why)
@@ -644,35 +658,47 @@ def compare(region, b, stats):
             raise No("a byte of the number is not read")
         load.add(t.load)
         by = []
-        for old, new in zip(phis, t.next):
+        for old, new, is_pointer in zip(phis, t.next, pointer, strict=True):
             d = b.sub(new, old)
             if d.op == "const":
                 by.append(verify.signed(d.val, d.w))
-            elif d.w in (32, 64) and t.sure(b.eq(new, b.add(old, spec(size, d.w)))):
+                continue
+            if is_pointer:
+                raise No("a pointer that a number moves")
+            if d.w in (32, 64) and t.always(b.eq(new, b.add(old, spec(size, d.w)))):
                 by.append("sum_add")
-            elif d.w in (32, 64) and t.sure(b.eq(new, b.xor(old, spec(size, d.w)))):
+            elif d.w in (32, 64) and t.always(b.eq(new, b.xor(old, spec(size, d.w)))):
                 by.append("sum_xor")
             else:
                 raise No("a value that is neither a counter, nor a place in the input, nor a sum of the numbers")
         moves.append(by)
-        sink |= {(x, old.w) for x, old in zip(by, phis) if isinstance(x, str)}
-        did = [w for w in t.writes if not t.sure(b.inv(w[0]))]
+        into = [(x, old.w, i) for i, (x, old) in enumerate(zip(by, phis)) if isinstance(x, str)]  # the place of each number: how, how wide, and which carried value
+        sums = {phis[i].id for *_, i in into}
+        if any(sums & b.symbols(x) for x in t.given):
+            raise No("the sum decides whether the loop ends")
+        did = t.stores()
         for guard, _, value in did:
-            if len(did) > 1 or value.w not in (32, 64) or not t.sure(guard) or not t.sure(b.eq(value, spec(size, value.w))):
+            if len(did) > 1 or value.w not in (32, 64) or not t.sure(guard) or not t.always(b.eq(value, spec(size, value.w))):
                 raise No("a turn stores something else than the number")
-            sink.add((f"decode_u{value.w}", value.w))
+            into.append((f"decode_u{value.w}", value.w, None))
+        if len(into) != 1:
+            raise No("a number goes to no place or to more than one")
+        sinks.add(into[0])
         after = Turn(region, b, stats, low, 1, t.next, b.add(k, b.const(64, 1)))
+        possible(b, t.given + after.given, "no two turns can be shown to follow each other")
         if b.sub(after.memory.first, m.first) is not b.const(64, size):
             raise No("the next number does not begin behind the last byte")
-        if did and b.sub(after.writes[0][1], did[0][1]) is not b.const(64, did[0][2].w // 8):
-            raise No("the numbers are not stored one after the other")
+        if did:
+            then = after.stores()
+            if len(then) != 1 or b.sub(then[0][1], did[0][1]) is not b.const(64, did[0][2].w // 8):
+                raise No("the numbers are not stored one after the other")
         counters = max(counters, len(t.given))
     for one, *more in zip(*moves):
         if any(x != one for x in more) and (isinstance(one, str) or more != [one * n for n in range(2, MOST + 1)]):
             raise No("a value that moves neither with the bytes nor with the numbers")
-    if len(sink) != 1 or len(load) != 1 or None in load:
-        raise No("the numbers go to no place or to more than one, or come from more than one")
-    ((name, w),) = sink
+    if len(sinks) != 1 or len(load) != 1 or None in load:
+        raise No("numbers of different sizes go to different places, or come from different ones")
+    ((name, w, _),) = sinks
     return {"sink": name, "width": w, "load": load.pop(), "numbers": f"1 to {MOST} bytes", "tests on counters": counters}
 
 

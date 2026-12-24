@@ -358,11 +358,35 @@ PUSH32 = (PUSH.replace("@push(", "@push32(").replace("i8 noundef %k", "i32 nound
           .replace("%y = xor i8 %x", "%y = xor i32 %x").replace("getelementptr inbounds nuw i8, ptr %p, i64 %len", "getelementptr inbounds nuw i32, ptr %p, i64 %len").replace("store i8 %y, ptr %to, align 1", "store i32 %y, ptr %to, align 4"))
 PUSHGE = PUSH.replace("@push(", "@pushge(").replace("icmp eq i64 %len, %cap", "icmp uge i64 %len, %cap")
 TAIL = TAIL.replace("declare void @frob(", "declare void @blip(i64 noundef) #2\ndeclare void @frob(")
+# d[i] = (t[i] != 0 && s[i] == 7). Nobody promises that s[i] is initialized, and nobody has to: if t[i] is 0 the program does not care.
+MASKED = filled("masked", THREE + ", i64 noundef %sn", "  %c = icmp uge i64 %i, %sn\n" + leave("%c", "bad", 12) + load("x", 8, "%s").replace(", !noundef !0", "") + load("z", 8, "%t")
+                + "  %nz = icmp ne i8 %z, 0\n  %seven = icmp eq i8 %x, 7\n  %both = select i1 %nz, i1 %seven, i1 false\n  %y = zext i1 %both to i8\n" + store("%y", 8, "%d"))
+# Guards that are a choice themselves: if z != 0 && x == 99 { panic }, if !(x < 200 && z < 200) { panic }
+CHOSEN = filled("chosen", THREE, G1 + G2 + "  %nz = icmp ne i8 %z, 0\n  %nn = icmp eq i8 %x, 99\n  %c1 = select i1 %nz, i1 %nn, i1 false\n" + leave("%c1", "bad1", 13, on="mid")
+                + "  %l1 = icmp ult i8 %x, 200\n  %l2 = icmp ult i8 %z, 200\n  %ok = select i1 %l1, i1 %l2, i1 false\n  %c2 = xor i1 %ok, true\n" + leave("%c2", "bad2", 14) + "  %y = add i8 %x, %z\n" + store("%y", 8, "%d"))
+# A count that is kept in memory only, without a phi
+TALLY = filled("tally", TWO + ", ptr noalias noundef align 8 dereferenceable(8) %c, i8 noundef %k", load("x", 8, "%s") + "  %y = add i8 %x, %k\n  %over = icmp ult i8 %y, %x\n" + leave("%over", "bad", 15) + store("%y", 8, "%d")
+               + "  %old = load i64, ptr %c, align 8, !noundef !0\n  %new = add i64 %old, 1\n  store i64 %new, ptr %c, align 8\n")
 
 MAIN = {"checked": CHECKED, "add8": ADD8, "add32": ADD32, "table8": TABLE8, "table32": TABLE32, "push": PUSH}
-MORE = {"mul16": MUL16, "sadd32": SADD32, "ssub32": SSUB32, "guards": GUARDS, "index64": INDEX64, "worked": WORKED, "mayalias": MAYALIAS, "slice": SLICE, "rows": ROWS, "rare": RARE, "push32": PUSH32, "pushge": PUSHGE}
+MORE = {"mul16": MUL16, "sadd32": SADD32, "ssub32": SSUB32, "guards": GUARDS, "index64": INDEX64, "worked": WORKED, "mayalias": MAYALIAS, "slice": SLICE, "rows": ROWS, "rare": RARE, "push32": PUSH32, "pushge": PUSHGE, "masked": MASKED, "chosen": CHOSEN, "tally": TALLY}
 ALL = {**MAIN, **MORE}
 WIDTHS = (4, 8, 16, 32)
+
+
+def one_of(k, body):
+    """Loop number k of `SEVERAL`"""
+    return f"ahead{k}:\n  br label %loop{k}\nloop{k}:\n  %i{k} = phi i64 [ 0, %ahead{k} ], [ %next{k}, %body{k} ]\n{body}  %next{k} = add nuw i64 %i{k}, 1\n  %done{k} = icmp eq i64 %next{k}, %n\n  br i1 %done{k}, label %ahead{k + 1}, label %loop{k}\n"
+
+
+def adds(k, to, source, code):
+    return one_of(k, load(f"x{k}", 8, source, f"%i{k}") + f"  %y{k} = add i8 %x{k}, %k\n  %c{k} = icmp ult i8 %y{k}, %x{k}\n" + leave(f"%c{k}", f"bad{k}", code, f"%i{k}", f"body{k}") + store(f"%y{k}", 8, to, f"%i{k}"))
+
+
+# Three loops in one function: d = s + k, e = t ^ s where t must not be 77, d = t + k. The first one and the last one are the same turn.
+SEVERAL = ("define void @several(ptr noalias noundef %d, ptr noalias noundef %e, ptr noalias noundef %s, ptr noalias noundef %t, i8 noundef %k, i64 noundef %n) #0 {\nstart:\n  %none = icmp eq i64 %n, 0\n  br i1 %none, label %ahead4, label %ahead1\n"
+           + adds(1, "%d", "%s", 21) + one_of(2, load("x2", 8, "%s", "%i2") + load("z2", 8, "%t", "%i2") + "  %c2 = icmp eq i8 %z2, 77\n" + leave("%c2", "bad2", 22, "%i2", "body2") + "  %y2 = xor i8 %x2, %z2\n" + store("%y2", 8, "%e", "%i2"))
+           + adds(3, "%d", "%t", 23) + "ahead4:\n  ret void\n}\n")
 
 
 # -- what `opt` does --------------------------------------------------------------------------------------------------------------
@@ -576,6 +600,22 @@ def job(name, n, bad, rng):
         for i in ([] if bad is None else [bad, n - 1]):
             s[i] = 0
         return [blank(8), packed(s, 8), 77, n], 8, lambda i: s[i] ^ 77, None
+    if name == "masked":
+        s, t = [rng.choice((7, 7, 8, 0)) for _ in range(n)], few(8, 3)
+        return [blank(8), packed(s, 8), packed(t, 8), n if bad is None else bad, n], 8, lambda i: int(t[i] != 0 and s[i] == 7), (bad, 12)
+    if name == "chosen":
+        s, t = few(8, 99), few(8, 200)
+        s[:3], t[:3] = [99, 199, 98][:n], [0, 199, 99][:n]  # just allowed
+        code = rng.choice((13, 14))
+        if bad is not None:
+            s[bad], t[bad] = (99, 1 + rng.randrange(255)) if code == 13 else rng.choice(((200, 5), (5, 200), (255, 0), (201, 201)))
+        return [blank(8), packed(s, 8), packed(t, 8), n], 8, lambda i: s[i] + t[i] & 255, (bad, code)
+    if name == "tally":
+        k = 3
+        s = few(8, 256 - k)
+        if bad is not None:
+            s[bad] = 254
+        return [blank(8), packed(s, 8), packed([(1 << 32) - 5], 64), k, n], 8, lambda i: s[i] + k, (bad, 15)
     raise KeyError(name)
 
 
@@ -627,7 +667,7 @@ class ColdBlocks(unittest.TestCase):
     def test_the_loops_here(self):
         got, _ = cold("cold", module(*ALL.values()))
         self.assertEqual({f: b for (f, _), b in got.items() if f != "rows"}, {"checked": {"p1", "p2", "never"}, **dict.fromkeys(("add8", "add32", "table8", "table32", "mul16", "sadd32", "ssub32", "index64", "mayalias", "worked", "slice"), {"bad"}),
-                                                          "guards": {"bad1", "bad2"}, "rare": {"tell"}, **dict.fromkeys(("push", "push32", "pushge"), {"grow"})})
+                                                          "guards": {"bad1", "bad2"}, "rare": {"tell"}, **dict.fromkeys(("push", "push32", "pushge"), {"grow"}), "masked": {"bad"}, "chosen": {"bad1", "bad2"}, "tally": {"bad"}})
         self.assertEqual(got["rows", "loop"], {"bad"})
 
     def test_names_mean_nothing(self):
@@ -669,7 +709,7 @@ class Surveys(unittest.TestCase):
         got = {x["function"]: x for x in m["loops"]}
         self.assertEqual(set(got), set(ALL))
         data = {f for f, x in got.items() if x["about"]["stop"]}
-        self.assertEqual(data, set(ALL) - {"checked", "slice", "push", "push32", "pushge"})
+        self.assertEqual(data, set(ALL) - {"checked", "slice", "push", "push32", "pushge", "masked"})
         self.assertEqual({f for f, x in got.items() if x["again"]}, {"push", "push32", "pushge", "rare"})
         self.assertEqual({f: len(x["about"]["looks"]) for f, x in got.items() if x["about"]["looks"]}, dict.fromkeys(("table8", "table32", "index64", "mayalias", "worked"), 1))
         self.assertEqual([ask for *_, ask in got["mayalias"]["about"]["beside"]], [True])
@@ -696,6 +736,23 @@ class Surveys(unittest.TestCase):
             with self.subTest(loop=f):
                 self.assertTrue(said[f], "this was taken")
                 self.assertIn(want, said[f])
+
+    def test_numbers_made_into_pointers(self):
+        """The plugin asks LLVM which objects are apart, and takes an object from the pointer in the formula of an address. In all of these the formula is
+        `a + something`, but the address belongs to another object: here the loop writes b[i + 1] and reads b[i], and LLVM knows that a and b are apart."""
+        stop = "  %c = icmp eq i8 %x, 0\n" + leave("%c", "bad", 1)
+        ab, x = "ptr noalias noundef %a, ptr noalias noundef %b, i64 noundef %diff, ptr noalias noundef align 8 dereferenceable(8) %m", load("x", 8, "%b") + stop
+        number = "  %pa = ptrtoint ptr %a to i64\n  %pb = add i64 %pa, %diff\n"
+        some = {
+            "cast": (x + number + "  %j = add i64 %pb, %i\n  %j1 = add i64 %j, 1\n  %to = inttoptr i64 %j1 to ptr\n  store i8 %x, ptr %to, align 1\n", "an integer turned into a pointer"),
+            "distance": (x + "  %pa = ptrtoint ptr %a to i64\n  %q = ptrtoint ptr %b to i64\n  %off = sub i64 %pa, %q\n  %j = add i64 %off, %i\n  %to = getelementptr i8, ptr %b, i64 %j\n  store i8 %x, ptr %to, align 1\n", "an address made of two pointers"),
+            "memory": (x + number + "  store i64 %pb, ptr %m, align 8\n  %p = load ptr, ptr %m, align 8, !noundef !0\n  %to = getelementptr i8, ptr %p, i64 %i\n  store i8 %x, ptr %to, align 1\n", "a pointer that was written as a number"),
+        }
+        _, survey = look("pointers", module(*[filled(f, ab, b) for f, (b, _) in some.items()]))
+        got = {x["function"]: x for m in kernels.survey(survey / "coldexit") for x in m["loops"]}
+        for f, (_, want) in some.items():
+            with self.subTest(loop=f):
+                self.assertEqual(got[f].get("why"), want)
 
     def test_nothing_without_a_cold_exit(self):
         _, survey = look("nocold", module(filled("copy", TWO, load("x", 8, "%s") + "  br label %body\nbody:\n" + store("%x", 8, "%d"))))
@@ -915,7 +972,7 @@ class Mutants(unittest.TestCase):
         self.assertIsNone(self.turn("push", lambda d: None)[1])
         said = []
         for i in range(3):
-            facts, why, got = self.turn("push", lambda d: d["count"].pop(i))
+            facts, why, got = self.turn("push", lambda d, i=i: d["count"].pop(i))
             if why and "cold call" in why:
                 said.append(got)
                 self.assertIsNone(facts)
@@ -937,6 +994,31 @@ class Mutants(unittest.TestCase):
                 self.assertIsNone(facts)
                 self.assertTrue(why)
 
+    def test_4c_state_that_is_not_put_back(self):
+        """A count in memory, and the description does not say that a turn changes it: the plugin would then not write it back after the fast loop."""
+        self.assertIsNone(self.turn("tally", lambda d: None)[1])
+        facts, why, got = self.turn("tally", lambda d: d["kept"].clear())
+        self.assertIsNone(facts)
+        self.assertIn("leaves other state behind", why)
+        self.assertEqual(got, SPOILED)
+
+    def test_4d_state_that_begins_with_something_else(self):
+        """What the count is before the first turn has to be what is in memory there."""
+        slot = lambda d: next(s for s in d["slots"] if "at" in s)  # noqa: E731
+
+        def number(d):  # 0 in the place of the load: the forms fit together
+            d["nodes"][slot(d)["first"]].update(op="const", a=[], c=["0"])
+
+        def elsewhere(d):  # the memory behind another pointer
+            other = next(i for i, n in enumerate(d["nodes"]) if n["op"] == "sym" and n["w"] == 64 and i != slot(d)["at"])
+            d["nodes"][slot(d)["first"]]["a"] = [other]
+
+        for change, want in ((number, "begins with something else"), (elsewhere, "begins with something else"), (lambda d: slot(d).update(bytes=4), "begins with something else"), (lambda d: d["slots"].append(dict(slot(d))), "mentioned twice")):
+            with self.subTest(want=want):
+                facts, why, _ = self.turn("tally", change)
+                self.assertIsNone(facts)
+                self.assertIn(want, why)
+
     def test_5_undef(self):
         """WD-01: a contract that does not promise that what is looked at twice is initialized. A guard on it is as good as a promise."""
         contract = copy.deepcopy(self.rows["add8"][0])
@@ -950,6 +1032,70 @@ class Mutants(unittest.TestCase):
         self.assertIn("undef or poison", rows[0]["why"])
         found, rows, _ = planned("noundef", module(text.replace("%x = load i8, ptr %x.at, align 1", "%x = load i8, ptr %x.at, align 1, !noundef !0")))
         self.assertEqual(len(found), 1, rows)
+
+    def test_5b_a_branch_that_is_not_always_taken(self):
+        """A guard on a number is as good as a promise only if every turn branches on it, and if nothing hides it from the branch."""
+        x, y = load("x", 8, "%s").replace(", !noundef !0", ""), "  %q = mul i8 %x, %x\n  %y = xor i8 %q, 1\n" + store("%y", 8, "%d")
+        ask, second = "  %c = icmp eq i8 %x, 99\n", "\nask:\n  %c = icmp eq i8 %x, 99\n" + leave("%c", "bad", 1)
+        z = load("z", 8, "%t") + "  %nz = icmp ne i8 %z, 0\n"
+        some = {
+            "always": ("", x + ask + leave("%c", "bad", 1) + y, True),
+            "flag": (", i1 noundef %flag", x + "  br i1 %flag, label %ask, label %body" + second + y, False),
+            "second": (", i1 noundef %flag, i64 noundef %sn", "  %over = icmp uge i64 %i, %sn\n" + leave("%over", "bad0", 1, on="go") + x + "  br i1 %flag, label %ask, label %body" + second + y, False),
+            "select": ("", x + z + ask + "  %e = select i1 %nz, i1 %c, i1 false\n" + leave("%e", "bad", 1) + y, False),
+            "product": ("", x + "  %p = mul i8 %x, 2\n  %c = icmp eq i8 %p, 98\n" + leave("%c", "bad", 1) + y, False),
+            "behind": ("", x + z + leave("%nz", "bad0", 1, on="ask") + "  %c = icmp eq i8 %x, 99\n" + leave("%c", "bad", 1) + y, False),
+        }
+        for promise in (False, True):
+            text = module(*[filled(f, THREE + more, b.replace("%x.at, align 1\n", "%x.at, align 1, !noundef !0\n") if promise else b) for f, (more, b, _) in some.items()])
+            contracts, _ = look("branches", text)
+            loops = {r.function: r.contract for r in coldexit_proofs.regions.load(contracts) if r.is_loop}
+            self.assertEqual(set(loops), set(some))
+            for f, (*_, fine) in some.items():
+                with self.subTest(loop=f, promise=promise):
+                    self.assertEqual(coldexit_proofs.undefined(loops[f]) == [], fine or promise)
+            _, rows, _ = planned("branches", text, 8)
+            why = {r["function"]: r["why"] or "" for r in rows}
+            self.assertEqual({f for f, x in why.items() if "undef or poison" in x}, set() if promise else set(why) - {"always"}, why)
+            self.assertLessEqual({"always", "second", "select"}, set(why))
+
+    def test_5c_a_choice_hides_poison(self):
+        """`t != 0 && s == 7` where t is 0 and s was never written is 0, also in the fast loop. LLVM itself says so: it folds a block that gets poison there."""
+        _, _, turn, _, _, m = self.rows["masked"]
+        ops = {n["op"] for n in json.loads(turn["text"])["nodes"]}
+        self.assertTrue("select" in ops and not {"and", "or"} & ops, ops)
+        for lanes in (8, 32):
+            spec, text = next(b for b in turn["blocks"] if b["lanes"] == lanes), m["blocks"].read_text()
+            a, b = body_of(text, spec["name"])
+            loads = re.findall(rf"^  (%\d+) = load <{lanes} x i8>, ptr (%\d+), align 1$", text[a:b], re.M)
+            self.assertEqual(len(loads), 2, text[a:b])
+            stored = []
+            for spoiled, _ in loads:
+                new = text[a:b]
+                for v, p in loads:
+                    new = new.replace(f"  {v} = load <{lanes} x i8>, ptr {p}, align 1\n", f"  {v} = " + (f"insertelement <{lanes} x i8> poison, i8 poison, i64 0\n" if v == spoiled else f"xor <{lanes} x i8> zeroinitializer, zeroinitializer\n"))
+                d = fresh(f"poison{lanes}")
+                (d / "k.ll").write_text(text[:a] + new + text[b:])
+                out = llvm("opt", "-passes=instsimplify", "-S", d / "k.ll", "-o", "-").stdout
+                a2, b2 = body_of(out, spec["name"])
+                stored.append(re.findall(rf"store <{lanes} x i8> (\S+), ", out[a2:b2]))
+            self.assertIn(["zeroinitializer"], stored)  # s is poison, t is 0
+
+    def test_5d_every_load_is_frozen(self):
+        """What the fast loop loads is one number from then on, whoever uses it and how often."""
+        found, _, folder = planned("frozen", module(*ALL.values()), 8)
+        now, log = lowered(folder, found, least)
+        self.assertEqual({x["action"] for x in log}, {"lowered"})
+        seen = 0
+        for f in re.findall(r"^define .*?^}$", now, re.M | re.S):
+            blocks = re.split(r"\n(?=evis\.|[\w.]+:)", f)
+            for block in (b for b in blocks if b.startswith("evis.")):
+                for v in re.findall(r"^  (%\S+) = load (?!volatile)", block, re.M):
+                    uses = [line for line in f.splitlines() if re.search(rf"{re.escape(v)}(?![\w.])", line) and not line.startswith(f"  {v} = ")]
+                    with self.subTest(load=v):
+                        self.assertEqual([line.split(" = ")[-1].split()[0] for line in uses], ["freeze"], uses)
+                    seen += 1
+        self.assertGreater(seen, 20)
 
     def test_6_instructions_that_have_no_place_in_a_block(self):
         _, _, turn, codes, _, _ = self.rows["add8"]
@@ -1140,12 +1286,64 @@ class Runs32(Runs, unittest.TestCase):
     lanes = (32,)
 
 
+ASAN = {"ASAN_OPTIONS": "detect_leaks=0:alloc_dealloc_mismatch=0:detect_container_overflow=0:halt_on_error=1", "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"}
+
+
+def watched():
+    """(the plugin with ASan and UBSan, what `opt` needs in its environment to load it)"""
+    return evis(True), {"LD_PRELOAD": run(["g++", "-print-file-name=libasan.so"]).stdout.strip(), **ASAN}
+
+
+class SeveralLoops(unittest.TestCase):
+    """A function with three such loops. All of them are looked at before the first one is changed, and after each change LLVM makes its Loops anew."""
+
+    def three(self, lanes, *how):
+        found, rows, folder = planned(f"several{lanes}", module(SEVERAL), lanes)
+        self.assertEqual(len(found), 3, [(r["function"], r["why"]) for r in rows])
+        now, log = lowered(folder, found, least, *how)
+        self.assertEqual([(x["action"], x["why"]) for x in log], [("lowered", "")] * 3)
+        self.assertEqual(len(re.findall(r"^evis\.fast\d*:", now, re.M)), 3)
+        return folder, now
+
+    def test_they_run(self):
+        rng = random.Random(8)
+        for w in (8, 32):
+            folder, now = self.three(w)
+            scalar, fast = library(folder, "scalar", (folder / "in.ll").read_text(), "verify"), library(folder, "fast", counted(now), "default<O3>")
+            for n in (0, 1, w - 1, w, w + 1, 2 * w, 65, 200):
+                for which in (None, 1, 2, 3) if n else (None,):
+                    for bad in {0, n // 2, n - 1} if which else (None,):
+                        k = 7
+                        s, t = [rng.randrange(248) for _ in range(n)], [rng.choice((5, 76, 78, 240)) for _ in range(n)]
+                        if which == 1:
+                            s[bad] = 251
+                        elif which:
+                            t[bad] = 77 if which == 2 else 252
+                        # the arguments that are memory share the four arenas in this order
+                        arguments = [b"\xA5" * n, b"\xA5" * n, packed(s, 8), packed(t, 8), k, n]
+                        want, got = called(scalar, "several", arguments), called(fast, "several", arguments)
+                        with self.subTest(lanes=w, n=n, loop=which, turn=bad):
+                            self.assertEqual(want[:2], (1, (bad, 20 + which)) if which else (0, (0, 0)))
+                            self.assertEqual(got[:4], want[:4])
+                            self.assertTrue(got[4] == want[4], "other memory")
+                            if n >= 2 * w and which is None:
+                                self.assertGreaterEqual(blocks(fast), 3)
+
+    def test_the_plugin_with_asan(self):
+        """What is known about the second loop must not point to anything that is gone when the first one has been lowered."""
+        for w in (8, 32):
+            _, now = self.three(w)
+            _, same = self.three(w, *watched())
+            code = lambda text: [x for x in text.splitlines() if not x.startswith(("; ModuleID", "source_filename"))]  # those name the folder  # noqa: E731
+            self.assertEqual(code(now), code(same))
+
+
 class Plans(unittest.TestCase):
     def test_what_is_worth_it(self):
         contracts, survey = look("worth", module(*ALL.values()))
         found, evidence, rows = coldexit_planner.make(contracts, survey)
         why = {r["function"]: r["why"] for r in rows}
-        self.assertEqual({f for f, x in why.items() if "vectorizes" in x}, {r["function"] for r in rows} & {"checked", "slice"}, why)
+        self.assertEqual({f for f, x in why.items() if "vectorizes" in x}, {r["function"] for r in rows} & {"checked", "slice", "masked"}, why)
         self.assertEqual({c.function for c in found}, {f for f, x in why.items() if not x})
         self.assertEqual({f for f, x in why.items() if x == "not cheaper"}, {"table8", "table32", "index64", "mayalias"}, why)  # hardly anything but a lookup
         self.assertGreaterEqual(len(found), 10, why)
@@ -1300,9 +1498,7 @@ class Sanitized(unittest.TestCase):
     """AddressSanitizer and UndefinedBehaviorSanitizer, in the plugin and in the loops"""
 
     def test_the_plugin(self):
-        so = evis(True)
-        asan = run(["g++", "-print-file-name=libasan.so"]).stdout.strip()
-        env = {"LD_PRELOAD": asan, "ASAN_OPTIONS": "detect_leaks=0:alloc_dealloc_mismatch=0:detect_container_overflow=0:halt_on_error=1", "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"}
+        so, env = watched()
         text = module(*ALL.values())
         contracts, survey = look("asan", text, so, env)
         found, _, rows = coldexit_planner.make(contracts, survey, None, None, 8)

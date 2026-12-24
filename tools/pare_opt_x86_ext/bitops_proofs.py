@@ -316,6 +316,7 @@ def meaning_of(op, w, d, x, y):
 
 def lanes_of(op, w, lanes, code, name="sample"):
     """[(x, y, what the machine code stores)] for each lane, and the queries of the executor: that it reads and writes nothing else"""
+    require(lanes > 0, "at least one lane")  # without any there is nothing to ask, and nothing asked would count as proved
     if strange := bitops_isa.unknown(code):
         raise Reject(f"instructions that nothing was verified about: {', '.join(strange)}")
     size, one = lanes * w // 8, w // 8
@@ -344,6 +345,7 @@ def sample_queries(op, w, lanes, d, code):
 def sample(op, w, lanes, d, code):
     """D1 for one of them"""
     require(op in bitops_isa.OPS and w in WIDTHS, f"no operation: {op} of {w} bits")
+    require(lanes > 0, "at least one lane")
     about = {"code": hashlib.sha256(code).hexdigest()}
     return proofs.remembered(f"sample {label(op, w, lanes, d)}", [op, w, lanes, d, about["code"]], lambda: solver.conclude(label(op, w, lanes, d), lambda: sample_queries(op, w, lanes, d, code), about, budget_ms=BUDGET_MS), HERE)
 

@@ -25,14 +25,16 @@ SHORT_EXIT, SHORT_EXIT_NESTED = 12, 10     # what a run may pay that ends within
 CODE_MAX, CODE_BIG = 160, 128              # bytes: only outlined above the first, a small malus above the second
 CHEAP_EXIT = 2                             # one test of the length and its branch
 IDLE_MIN, PAUSE_MIN, STATES_MIN = 64, 64, 2  # parsers: bytes skipped, turns without another try, branchy states replaced
-# seq_subset_scan: bytes skipped. Few are enough where the test for them is short: a range, up to three bytes that stop it, the sign.
-IDLE_SHORT_TEST, IDLE_LONG_TEST, SHORT_TESTS = 10, 32, {"range", "eq1", "eq2", "eq3", "sign"}
+# seq_subset_scan: bytes skipped. Few are enough where the test for them is short: a range, up to three bytes that stop it, one table of nibbles, the sign.
+IDLE_SHORT_TEST, IDLE_LONG_TEST, SHORT_TESTS = 10, 32, {"range", "eq1", "eq2", "eq3", "nib", "sign"}
+SCAN_PEEL = 4                              # and turns as before in front of it if data can end the loop. A short text is a token there, not a short input
 SCORE_CAP, VERSION_BAR = 16.0, 2.0         # a kernel that scores less than the second leaves the loop to `hints:version`
 
 BEATS_LLVM = {"vec_pixel", "seq_hex_decode", "seq_hex_encode", "seq_crc_fold", "seq_crc32c", "seq_crc32c_step", "seq_adler4"}  # even where LLVM vectorizes
 # The first is preferred to the second whatever the scores say: it knows more about the loop.
 SPECIAL = {"seq_hex_decode": {"vec_lanes"}, "seq_hex_encode": {"vec_lanes"}, "vec_pixel": {"vec_lanes"}}
-# These look at the number of turns before anything else, so that a short input pays for that test only. In exchange nothing is peeled.
+# These look at the number of turns before anything else, so that a short input pays for that test only. In exchange nothing is peeled. The one exception is
+# seq_subset_scan in a loop that data can end: the number of turns that are left does not say there that the text is long.
 LENGTH_FIRST = ("seq_varint_decode", "vec_dynout", "vec_dyn_copy", "seq_subset_scan")
 # TIE_BREAK is a part of the file format, and the plugin compares it word for word. A kind that came later gets its place here.
 _ORDER = (*plan_schema.TIE_BREAK[:2], "seq_crc32c_step", *plan_schema.TIE_BREAK[2:])
@@ -70,6 +72,8 @@ def length_first(c):
             yield "the scan is not a function of its own"
         if loop.idle_bytes is None or loop.idle_bytes < need:
             yield f"{loop.idle_bytes if loop.idle_bytes is not None else 'an unknown number of'} bytes are skipped, {need} needed"
+        if loop.data_dependent_exit and cost.peel_turns < SCAN_PEEL:
+            yield f"data may end the loop at once, and only {cost.peel_turns} turns are peeled"
     elif loop.data_dependent_exit and cost.entry_overhead_uops > SHORT_EXIT:  # a long input, and it ends at once all the same
         yield f"data may end the loop at once, after an entry of {cost.entry_overhead_uops:g} uops"
 

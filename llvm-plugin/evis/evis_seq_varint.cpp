@@ -833,6 +833,8 @@ private:
       return fail("an address that is not linear");
     if (V.Kind != Val::Linear)
       return fail("a store of something that is not understood");
+    if (!I.getValueOperand()->getType()->isIntegerTy())
+      return fail("a store of a pointer"); // the kernel stores numbers, and those belong to no object
     Store = &I, To = A.L, Stored = V.L;
     return true;
   }
@@ -1231,7 +1233,7 @@ bool lowerVarint(LoopSite &S) {
   DenseMap<PHINode *, Value *> States;
   for (PHINode *Y : T.Cursors) {
     const APInt By = *T.PerByte.find(Y);
-    Value *Here = P.At.lookup(Y);
+    Value *Here = M.value(Y); // the frozen one, from which the kernel began
     const bool Ptr = Y->getType()->isPointerTy();
     Value *Way = B.CreateZExtOrTrunc(Gone, Ptr ? I64 : Y->getType());
     if (By.isAllOnes())

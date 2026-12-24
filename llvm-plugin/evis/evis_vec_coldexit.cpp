@@ -638,6 +638,11 @@ struct Terms {
       return select(C, X->A[1], Y);
     if (Y->K == Op::Select && Y->A[0] == C)
       return select(C, X, Y->A[2]);
+    if (X->W == 1 && X->isConst() && Y->isConst())
+      return X->isConst(1) ? C : notOf(C);
+    // What data decides stays a choice. `select c, x, false` does not look at x if c is false, and `c & x` does: a poisoned x would get through.
+    if (C->Data || X->Data || Y->Data)
+      return make(Op::Select, X->W, {C, X, Y});
     // Two tests that share an outcome are one test.
     if (Y->K == Op::Select && Y->A[1] == X)
       return select(both(Op::Or, C, Y->A[0]), X, Y->A[2]);
@@ -825,6 +830,12 @@ struct Walker {
   Facts Known;
   SmallPtrSet<const void *, 16> Looked; // carried values that a turn uses
   SmallVector<N, 16> Real, Early;       // loads that every turn does; those that it does before data can end the loop
+  struct Piece {
+    N Base;
+    int64_t Off;
+    unsigned Bytes;
+  };
+  SmallVector<Piece, 8> Numbers, Pointers; // memory that a turn writes numbers to, and memory that it reads pointers from
   DenseMap<N, std::pair<unsigned, unsigned>> Fetched; // fixed address -> how many guards came before the turn first read it, and bytes
   DenseMap<BasicBlock *, BasicBlock *> Colds;         // see `coldFrom`
   unsigned Executed = 0, Work = 0; // instructions of this turn, and of all that were tried
@@ -901,6 +912,8 @@ struct Walker {
       return T.notOf(known(X->A[0]));
     if (X->K == Op::And || X->K == Op::Or || X->K == Op::Xor)
       return T.both(X->K, known(X->A[0]), known(X->A[1]));
+    if (X->K == Op::Select)
+      return T.select(known(X->A[0]), known(X->A[1]), known(X->A[2]));
     return X;
   }
   bool require(N X, bool Is) {
@@ -917,6 +930,10 @@ struct Walker {
       return require(X->A[0], !Is);
     if ((X->K == Op::And && Is) || (X->K == Op::Or && !Is))
       return require(X->A[0], Is) && require(X->A[1], Is);
+    if (X->K == Op::Select) // `a && b` and `a || b` of the program: if one arm is the other outcome, it was not taken
+      for (unsigned Arm : {1u, 2u})
+        if (X->A[Arm]->isConst(!Is))
+          return require(X->A[0], Arm == 2) && require(X->A[3 - Arm], Is);
     if (X->K == Op::And || X->K == Op::Or) { // one of the two is enough: a counter rather than a flag, a flag rather than data
       N A = X->A[0], B = X->A[1];
       auto Rank = [](N Y) { return Y->Data ? 2 : Y->fixed() ? 1 : 0; };
@@ -1096,6 +1113,27 @@ struct Walker {
     auto D = decide(I, Less, !Min); // X < Y: the minimum is X. First try the other way
     return D ? (*D == Min ? X : Y) : nullptr;
   }
+  // `Summary::base` takes the object that an address belongs to from the one pointer in its formula, and asks LLVM about that one. So a pointer may only get
+  // into the formula of an address as its base: `p + (int(a) - int(p))` is the number a, but still an address in the object of p. For the same reason
+  // `inttoptr` is refused, and a pointer that a turn has written as a number.
+  bool hasPointer(N X) {
+    SmallPtrSet<N, 16> Seen;
+    SmallVector<N, 16> Todo{X};
+    while (!Todo.empty()) {
+      N Y = Todo.pop_back_val();
+      if (!Seen.insert(Y).second)
+        continue;
+      if (Y->K == Op::Sym && Y->V->getType()->isPointerTy())
+        return true;
+      if (Y->K != Op::Load && Y->K != Op::Init) // the address of a number is no part of the number
+        append_range(Todo, Y->A);
+    }
+    return false;
+  }
+  void piece(SmallVectorImpl<Piece> &To, N At, unsigned Bytes) {
+    auto [Base, Off] = T.split(At);
+    To.push_back({Base, Off, Bytes});
+  }
   N gep(GEPOperator *G) {
     N R = value(G->getPointerOperand());
     SmallMapVector<Value *, APInt, 4> Var;
@@ -1107,6 +1145,8 @@ struct Walker {
       N X = value(V);
       if (!X)
         return nullptr;
+      if (hasPointer(X))
+        return fail("an address made of two pointers");
       X = X->W > 64 ? T.ext(X, 0, 64) : wider(X, 64, /*Signed=*/true);
       R = T.add(R, T.times(X, K));
     }
@@ -1169,6 +1209,7 @@ struct Walker {
       for (unsigned K = 0; K < Size; ++K)
         if (!write(T.plus(To, K), Bytes[K]))
           return nullptr;
+      piece(Numbers, To, Size);
       Ok = true;
       return nullptr;
     }
@@ -1225,15 +1266,19 @@ struct Walker {
       const unsigned W = bits(X->getType()), Bytes = W ? (W + 7) / 8 : 0;
       if (!W || !X->isSimple())
         return fail("a load of an unusual kind");
-      N V = read(value(X->getPointerOperand()), Bytes);
+      N At = value(X->getPointerOperand()), V = read(At, Bytes);
+      if (V && X->getType()->isPointerTy())
+        piece(Pointers, At, Bytes);
       return V ? T.ext(V, 0, W) : nullptr;
     }
     if (auto *X = dyn_cast<StoreInst>(&I)) {
       const unsigned W = bits(X->getValueOperand()->getType());
       if (!W || !X->isSimple())
         return fail("a store of an unusual kind");
-      N V = value(X->getValueOperand());
-      Ok = V && write(value(X->getPointerOperand()), T.zext(V, alignTo(W, 8)));
+      N V = value(X->getValueOperand()), At = value(X->getPointerOperand());
+      Ok = V && write(At, T.zext(V, alignTo(W, 8)));
+      if (Ok && !X->getValueOperand()->getType()->isPointerTy())
+        piece(Numbers, At, alignTo(W, 8) / 8);
       return nullptr;
     }
     if (auto *X = dyn_cast<GEPOperator>(&I))
@@ -1293,8 +1338,8 @@ struct Walker {
     case Instruction::Trunc: return T.ext(X, 0, W);
     case Instruction::PtrToInt:
     case Instruction::PtrToAddr:
-    case Instruction::IntToPtr:
     case Instruction::BitCast: return X->W == W ? X : fail("a pointer of another size");
+    case Instruction::IntToPtr: return fail("an integer turned into a pointer"); // see `hasPointer`
     case Instruction::FAdd: return T.make(Op::FAdd, W, {X, Y});
     case Instruction::FSub: return T.make(Op::FSub, W, {X, Y});
     case Instruction::FMul: return T.make(Op::FMul, W, {X, Y});
@@ -1395,6 +1440,7 @@ struct Walker {
   // One turn, from the present forms of the slots.
   bool run() {
     Env.clear(), Pairs.clear(), Cells.clear(), Writes.clear(), Guards.clear(), Known.clear(), Met.clear(), Looked.clear(), Real.clear(), Early.clear(), Fetched.clear();
+    Numbers.clear(), Pointers.clear();
     Why.clear(), Undecided = Usual = false, Executed = Avoided = 0;
     for (Slot &S : Slots) {
       if (!S.P)
@@ -1447,6 +1493,9 @@ struct Walker {
           return false;
         Slots[I].Now = X;
       }
+    for (const Piece &X : Pointers)
+      if (any_of(Numbers, [&](const Piece &Y) { return X.Base == Y.Base && X.Off < Y.Off + Y.Bytes && Y.Off < X.Off + X.Bytes; }))
+        return no("a pointer that was written as a number");
     return true;
   }
 
@@ -2135,7 +2184,7 @@ struct Scalars {
     } else if (X->K == Op::Turn)
       V = B.CreateTrunc(Time, B.getIntNTy(X->W));
     else if (X->K == Op::Load)
-      V = B.CreateAlignedLoad(B.getIntNTy(X->W), ptr(X->A[0]), Align(1));
+      V = B.CreateFreeze(B.CreateAlignedLoad(B.getIntNTy(X->W), ptr(X->A[0]), Align(1)));
     else
       V = Maker{B, 0}(X, [&](N Y) { return (*this)(Y); });
     return Memo[X] = V;
@@ -2194,21 +2243,11 @@ struct Lanes {
   bool whole(N X) const {
     return X->W == 8 || all_of(S.Sizes, [&](unsigned Size) { return Size >= X->W; });
   }
-  // Bytes that were never written may be another number each time LLVM looks at the load. Whoever uses a number twice wants one number.
-  bool once(N X) const {
-    unsigned Uses = 0;
-    for (N Y : S.Order)
-      Uses += count(Y->A, X);
-    for (const Out &O : S.Outs)
-      Uses += O.Val == X;
-    return Uses <= 1;
-  }
-  // A number of a turn that takes place, as the program loads it.
+  // A number of a turn that takes place, as the program loads it. Bytes that were never written may be another number each time LLVM looks at the load, or
+  // poison, and the proofs take what is loaded for one number. So every load is frozen, also one that is used once: the instructions are the same.
   Value *number(N X, Value *P) {
-    if (whole(X)) {
-      Value *V = B.CreateAlignedLoad(B.getIntNTy(X->W), P, Align(1));
-      return once(X) ? V : B.CreateFreeze(V);
-    }
+    if (whole(X))
+      return B.CreateFreeze(B.CreateAlignedLoad(B.getIntNTy(X->W), P, Align(1)));
     return B.CreateBitCast(B.CreateFreeze(B.CreateAlignedLoad(vec(B, X->W / 8, 8), P, Align(1))), B.getIntNTy(X->W));
   }
   // A number that the first phase has asked about. An ordinary load of the same bytes may give LLVM another number, if they were never written, and then
@@ -2258,7 +2297,7 @@ struct Lanes {
       return no("a load of the second phase in the first one");
     if (std::abs(Step) == Size) {
       Value *V = B.CreateAlignedLoad(vec(B, W * Size, 8), at(Stream(I), Step > 0 ? Off : Off + (W - 1) * Step), Align(1));
-      V = B.CreateBitCast(whole(X) && once(X) ? V : B.CreateFreeze(V), vec(B, W, X->W));
+      V = B.CreateBitCast(B.CreateFreeze(V), vec(B, W, X->W));
       return Step > 0 ? V : B.CreateVectorReverse(V);
     }
     Value *V = PoisonValue::get(vec(B, W, X->W));
@@ -2897,13 +2936,14 @@ void surveyColdExit(Module &M, FunctionAnalysisManager &FAM, const FunctionFinge
   Write(".json", [&](raw_ostream &OS) { OS << json::Value(std::move(O)) << "\n"; });
 }
 
+// What is known about a loop before other loops of the function are lowered. After each of them LLVM forgets all its Loops, and with them everything that a
+// Summary points to. So this keeps the header and nothing else.
 struct PreparedColdExit {
-  Terms T; // S points into it
-  std::unique_ptr<Summary> S;
+  BasicBlock *Header = nullptr;
 };
 
-// Null, and S.Why, if the loop is not the one that was proved. An entry is one of vec_lanes with "cold" among its parameters.
-std::shared_ptr<PreparedColdExit> prepareColdExit(LoopSite &S, const LoweringEntry &E) {
+// Null, and S.Why, if the loop is not the one that was proved. An entry is one of vec_lanes with "cold" among its parameters. The result points into T and S.
+static std::unique_ptr<Summary> recognize(Terms &T, LoopSite &S, const LoweringEntry &E) {
   auto No = [&](const char *Why) {
     S.fail(Why);
     return nullptr;
@@ -2921,24 +2961,33 @@ std::shared_ptr<PreparedColdExit> prepareColdExit(LoopSite &S, const LoweringEnt
     return No("this loop has been lowered already");
   if (!S.AA)
     return No("nobody can say which pointers are apart");
-  auto R = std::make_shared<PreparedColdExit>();
-  R->S = understand(R->T, S);
-  if (!R->S)
+  std::unique_ptr<Summary> R = understand(T, S);
+  if (!R)
     return nullptr;
-  if (sha256Hex(R->S->Text) != E.paramStr("turn_sha256"))
+  if (sha256Hex(R->Text) != E.paramStr("turn_sha256"))
     return No("the turn is not the one that was proved");
-  if (E.paramInt("again") && !Redirect::possible(*R->S))
+  if (E.paramInt("again") && !Redirect::possible(*R))
     return No("no cold path that comes back, or more than one latch");
   return R;
 }
 
-// `Known` says that the loop was the right one before other loops of the function were lowered. It is derived again all the same, because it points to
+std::shared_ptr<PreparedColdExit> prepareColdExit(LoopSite &S, const LoweringEntry &E) {
+  Terms T;
+  if (!recognize(T, S, E))
+    return nullptr;
+  auto R = std::make_shared<PreparedColdExit>();
+  R->Header = S.L.getHeader();
+  return R;
+}
+
+// `Known` says that the loop was the right one before other loops of the function were lowered. The turn is derived again all the same, since it consists of
 // values, and some of them may be others by now: if that changes the turn, the loop stays as it is.
 bool lowerColdExit(LoopSite &S, const LoweringEntry &E, const PreparedColdExit *Known) {
-  if (Known && &Known->S->L != &S.L && Known->S->L.getHeader() != S.L.getHeader())
+  if (Known && Known->Header != S.L.getHeader())
     return S.fail("this was prepared for another loop");
-  auto R = prepareColdExit(S, E);
-  return R && lower(*R->S, S, unsigned(E.paramInt("lanes")), E.min(), E.paramInt("again") != 0);
+  Terms T;
+  std::unique_ptr<Summary> R = recognize(T, S, E);
+  return R && lower(*R, S, unsigned(E.paramInt("lanes")), E.min(), E.paramInt("again") != 0);
 }
 
 } // namespace evis::vec::detail
