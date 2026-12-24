@@ -81,7 +81,7 @@ bool constantBytes(const Constant *C, const DataLayout &DL, std::string &Out, ui
     return PutInt(CF->getValueAPF().bitcastToAPInt());
   if (auto *CD = dyn_cast<ConstantDataSequential>(C)) {
     uint64_t Step = DL.getTypeAllocSize(CD->getElementType()).getFixedValue();
-    if (sys::IsLittleEndianHost && CD->getElementByteSize() == Step && CD->getRawDataValues().size() == Size) { // as it is in memory
+    if (sys::IsLittleEndianHost && DL.isLittleEndian() && CD->getElementByteSize() == Step && CD->getRawDataValues().size() == Size) { // as it is in memory
       copy(CD->getRawDataValues(), Out.begin() + long(At));
       return true;
     }

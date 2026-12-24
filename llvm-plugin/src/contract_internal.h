@@ -95,10 +95,14 @@ enum Flag : unsigned {
   // Fast-math flags. With the first two a NaN or an infinity, as operand or result, makes the result poison. The
   // others allow other results than the exact one.
   NNaN = 128, NInf = 256, NSZ = 512, ARcp = 1024, Contract = 2048, AFn = 4096, Reassoc = 8192,
-  Ieee = 16384 // the operands and the result are floating-point numbers. No flag of LLVM, set on each such term
+  Ieee = 16384, // the operands and the result are floating-point numbers. No flag of LLVM, set on each such term
+  // ctlz, cttz and abs whose second operand says that 0, or the lowest number, gives poison. Not written out: see Extractor::spellOut.
+  Partial = 1u << 16
 };
 constexpr unsigned Poisons = NUW | NSW | Exact | Disjoint | NNeg | SameSign | InBounds | NNaN | NInf;
 unsigned fastMath(const Value &V);
+unsigned wrapFlags(const Value &V);
+bool wellDefined(const Value *V);
 
 // The name of an operator, compared and hashed as one number: its first eight characters. All names in OPS, IEEE and LEAVES
 // of schema.py differ in those.
@@ -160,6 +164,7 @@ struct Node {
   int Aux = -1;
   bool Inv = true;    // does not depend on the iteration (no phi, load or counter below it)
   bool Undef = false; // is an undefined value, or one is below it
+  bool Loose = false; // may be undef or poison as far as its own operators and leaves say
   APInt V = APInt(1, 0);
 };
 
@@ -185,9 +190,12 @@ public:
       Table[slot(N.back(), Hash.back())] = -1;
   }
 
-  int cst(const APInt &V) { return intern({"const", V.getBitWidth(), {}, 0, -1, true, false, V}); }
+  int cst(const APInt &V) { return intern({"const", V.getBitWidth(), {}, 0, -1, true, false, false, V}); }
   int cst(unsigned W, uint64_t V) { return cst(APInt(W, V, false, true)); }
-  int leaf(OpName Op, unsigned W, int Aux, bool Inv) { return intern({Op, W, {}, 0, Aux, Inv, Op == "undef"}); }
+  // Solid: whoever asks knows that the value is neither undef nor poison. The same leaf is always made with the same answer.
+  int leaf(OpName Op, unsigned W, int Aux, bool Inv, bool Solid = false) {
+    return intern({Op, W, {}, 0, Aux, Inv, Op == "undef", !Solid && Op != "global" && Op != "iter" && Op != "exit" && Op != "call_exit"});
+  }
   bool isConst(int I) const { return (*this)[I].Op == "const"; }
   bool isTrue(int I) const { return isConst(I) && (*this)[I].W == 1 && (*this)[I].V.isOne(); }
   bool isFalse(int I) const { return isConst(I) && (*this)[I].W == 1 && (*this)[I].V.isZero(); }
@@ -196,22 +204,52 @@ public:
     if (int F = fold(Op, W, A, Flags); F >= 0)
       return F;
     Node X{Op, W, A, Flags, Aux};
+    X.Loose = (Flags & (Poisons | Partial)) || Op == "shl" || Op == "lshr" || Op == "ashr" || Op == "ushl_sat" || Op == "sshl_sat";
     for (int I : A) {
       X.Inv &= (*this)[I].Inv;
       X.Undef |= (*this)[I].Undef;
+      X.Loose |= (*this)[I].Loose;
     }
     return intern(std::move(X));
   }
+  // Do numbers as operands break one of these flags? Then the result is poison, and no number.
+  bool broken(OpName Op, unsigned W, ArrayRef<int> A, unsigned Flags) const;
 
   int tru() { return True >= 0 ? True : True = cst(1, 1); }
   int fls() { return False >= 0 ? False : False = cst(1, 0); }
   int lnot(int A) { return mk("not", 1, {A}); }
-  int land(int A, int B) { return mk("and", 1, {A, B}); }
   int ite(int C, int A, int B, unsigned Flags = 0) { return mk("ite", (*this)[A].W, {C, A, B}, Flags); }
 
+  // Conditions under which a place in the program is reached. They are not values: somebody has branched on each part, so it is neither undef
+  // nor poison wherever the parts before it hold, and where they do not nobody has looked at it. As values `and` and `or` look at both
+  // sides, see `fold`. So a part with an undefined value in it goes under an `ite`, which says what is looked at when.
+  int land(int A, int B);
   int lor(SmallVector<int, 4> L);
+  // A value that is branched on, as such a condition.
+  int path(int N) {
+    unsigned Budget = 64;
+    return path(N, Budget);
+  }
+  // A where C holds and B elsewhere, for such a C.
+  int choose(int C, int A, int B, unsigned Flags = 0) { return A == B ? A : ite(C, A, B, Flags); }
+  // Is N both of P and Q? As `and`, or as what `land` makes.
+  bool both(int N, int &P, int &Q) const {
+    const Node &X = (*this)[N];
+    if (X.Op != "and" && !(X.Op == "ite" && X.W == 1 && isFalse(X.A[2])))
+      return false;
+    P = X.A[0], Q = X.A[1];
+    return true;
+  }
+  // Is it one of P and Q? As `or`, or as what `lor` makes.
+  bool either(int N, int &P, int &Q) const {
+    const Node &X = (*this)[N];
+    if (X.Op == "ite" && X.W == 1 && isTrue(X.A[1]))
+      return P = X.A[0], Q = X.A[2], true;
+    return X.Op == "or" && (P = X.A[0], Q = X.A[1], true);
+  }
 
 private:
+  int path(int N, unsigned &Budget);
   bool complement(int A, int B) const {
     auto Neg = [&](int X, int Y) { return (*this)[X].Op == "not" && (*this)[X].A[0] == Y; };
     return Neg(A, B) || Neg(B, A);
@@ -758,6 +796,8 @@ public:
   // -- instructions -------------------------------------------------------------------------
 
   static unsigned gepFlags(const GEPOperator &GEP);
+  void divided(int X, int Y, bool Signed, int Guard);
+  uint64_t laneIndex(int &At, uint64_t Size, APInt &Up);
 
   bool gepOffset(const GEPOperator &GEP, Env &E, int &Off);
 
@@ -841,6 +881,7 @@ public:
   };
   Checkpoint save();
   void restore(Checkpoint &&C);
+  void forget(int Mark);
 
   bool innerLoop(Loop *Y);
 
@@ -957,8 +998,10 @@ public:
   struct Panic {
     std::string Callee;
     bool Effects = false; // may do something visible before it gets there
+    bool Never = false;   // no panic at all: it is undefined to go there
   };
   Panic panic(const BasicBlock *From);
+  void spellOut();
 
   bool run();
 

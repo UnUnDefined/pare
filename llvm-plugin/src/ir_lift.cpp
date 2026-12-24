@@ -3,6 +3,7 @@
 #include "ir_lift.h"
 
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/IntrinsicsX86.h"
 
 namespace pare {
@@ -252,6 +253,8 @@ bool Extractor::constant(const Constant *C, Env &E, Nodes &Out) {
     case Instruction::IntToPtr:
     case Instruction::BitCast:
     case Instruction::Trunc:
+      if (CE->getOpcode() == Instruction::Trunc && cast<Operator>(CE)->hasPoisonGeneratingFlags())
+        return fail(E, "constant_expr", "trunc with flags");
       Out.push_back(resize(A[0], W[0]));
       return true;
     case Instruction::Add:
@@ -262,7 +265,9 @@ bool Extractor::constant(const Constant *C, Env &E, Nodes &Out) {
       Out.push_back(G.mk(CE->getOpcode() == Instruction::Add   ? "add"
                          : CE->getOpcode() == Instruction::Sub ? "sub"
                                                                : "xor",
-                         W[0], {A[0], B[0]}));
+                         W[0], {A[0], B[0]}, wrapFlags(*CE)));
+      if (G.broken(G[Out.back()].Op, W[0], G[Out.back()].A, G[Out.back()].Flags))
+        Out.back() = undefined(W[0], E.Loop);
       return true;
     default:
       return fail(E, "constant_expr", CE->getOpcodeName());
@@ -285,7 +290,7 @@ bool Extractor::liveIn(const Value *V, Nodes &Out, bool PhiEntry) {
   for (unsigned C = 0; C < W.size(); ++C) {
     LiveIn X{V, C};
     X.PhiEntry = PhiEntry;
-    X.Node = G.leaf("livein", W[C], int(LiveIns.size()), true);
+    X.Node = G.leaf("livein", W[C], int(LiveIns.size()), true, wellDefined(V));
     if (V->getType()->isPointerTy())
       Pointers.insert(X.Node);
     LiveIns.push_back(X);
@@ -321,7 +326,7 @@ bool Extractor::input(const Value *V, Nodes &Out) {
   if (!widths(V->getType(), W))
     return fail(Body, typeReason(V->getType()), "input");
   for (unsigned C = 0; C < W.size(); ++C) {
-    Out.push_back(G.leaf("arg", W[C], int(Inputs.size()), true));
+    Out.push_back(G.leaf("arg", W[C], int(Inputs.size()), true, wellDefined(V)));
     Inputs.push_back({V, C});
   }
   if (V->getType()->isPointerTy())
@@ -351,7 +356,7 @@ bool Extractor::outerValue(const Value *V, Nodes &Out) {
     if (First < 0)
       return false;
     for (unsigned X : W)
-      Out.push_back(G.leaf("arg", X, First++, true));
+      Out.push_back(G.leaf("arg", X, First++, true, wellDefined(A)));
   } else if (auto *I = dyn_cast<Instruction>(V); I && varies(I)) {
     auto It = Body.Map.find(V); // only used by the function summary, after the body is known
     if (It == Body.Map.end())
@@ -388,27 +393,51 @@ unsigned Extractor::gepFlags(const GEPOperator &GEP) {
          (GEP.hasNoUnsignedSignedWrap() ? NSW : 0u); // NSW on gep means nusw
 }
 
+// LangRef: an index narrower than the pointer index type is sign-extended, a wider one truncated. With nusw (which inbounds implies) none of
+// these wraps as a signed number, and with nuw not as an unsigned one: the truncation, the index times the size of the element, and the sum of
+// the offsets, one after the other and without the base. Adding that to the base is what the flags on the `gep` itself are about.
 bool Extractor::gepOffset(const GEPOperator &GEP, Env &E, int &Off) {
+  const unsigned Wrap = (GEP.hasNoUnsignedSignedWrap() ? NSW : 0u) | (GEP.hasNoUnsignedWrap() ? NUW : 0u);
+  // The offsets as `collectOffset` has them: all numbers in one, and a value that is an index twice only once. Fine if nothing can wrap
+  // on the way, that is without flags, or if there is one term and nothing to add to it.
   SmallMapVector<Value *, APInt, 4> Var;
   APInt C(64, 0);
   if (!GEP.collectOffset(DL, 64, Var, C))
     return false;
-  Off = G.cst(C);
-  // LangRef: with nusw (implied by inbounds) the index times the element size does not wrap as a
-  // signed product, with nuw not as an unsigned one. Clear only if one index is variable.
-  unsigned Scaled = 0;
-  if (count_if(GEP.indices(), [](const Use &U) { return !isa<Constant>(U); }) == 1)
-    Scaled = (GEP.hasNoUnsignedSignedWrap() ? NSW : 0u) | (GEP.hasNoUnsignedWrap() ? NUW : 0u);
-  for (auto &[V, Scale] : Var) {
+  auto Term = [&](Value *V, const APInt &Scale, int &X) {
     Nodes I;
     if (!operand(V, E, I) || I.size() != 1)
       return false;
-    // LangRef: an index narrower than the pointer index type is sign-extended, a wider one truncated.
     unsigned W = G[I[0]].W;
-    int X = W == 64 ? I[0] : G.mk(W < 64 ? "sext" : "trunc", 64, {I[0]});
+    X = W == 64 ? I[0] : W < 64 ? G.mk("sext", 64, {I[0]}) : G.mk("trunc", 64, {I[0]}, Wrap);
     if (!Scale.isOne())
-      X = G.mk("mul", 64, {X, G.cst(Scale)}, Scaled);
-    Off = G.isConst(Off) && G[Off].V.isZero() ? X : G.mk("add", 64, {X, Off});
+      X = G.mk("mul", 64, {X, G.cst(Scale)}, Wrap);
+    return true;
+  };
+  const auto Variable = count_if(GEP.indices(), [](const Use &U) { return !isa<Constant>(U); });
+  if (!Wrap || Variable == 0 || (Variable == 1 && Var.size() == 1 && C.isZero())) {
+    Off = G.cst(C);
+    for (auto &[V, Scale] : Var) {
+      int X;
+      if (!Term(V, Scale, X))
+        return false;
+      Off = G.isConst(Off) && G[Off].V.isZero() ? X : G.mk("add", 64, {X, Off});
+    }
+    return true;
+  }
+  Off = G.cst(64, 0);
+  for (auto It = gep_type_begin(GEP), End = gep_type_end(GEP); It != End; ++It) {
+    Value *V = It.getOperand();
+    int X;
+    if (StructType *S = It.getStructTypeOrNull()) {
+      auto *Field = cast<Constant>(V);
+      X = G.cst(64, DL.getStructLayout(S)->getElementOffset(unsigned(Field->getUniqueInteger().getZExtValue())));
+    } else if (TypeSize Size = It.getSequentialElementStride(DL); Size.isScalable()) {
+      return false;
+    } else if (!Term(V, APInt(64, Size.getFixedValue()), X)) {
+      return false;
+    }
+    Off = G.isConst(Off) && G[Off].V.isZero() ? X : G.isConst(X) && G[X].V.isZero() ? Off : G.mk("add", 64, {X, Off}, Wrap);
   }
   return true;
 }
@@ -475,7 +504,7 @@ int Extractor::access(const Instruction &I, const Value *Ptr, int Addr, uint64_t
   X.Store = Val >= 0;
   locate(X, Ptr, Addr, Off, Bytes);
   X.Align = Off ? MinAlign(Align, Off) : Align;
-  X.Val = X.Store ? Val : G.leaf("load", unsigned(Bytes) * 8, int(Effects.size()), false);
+  X.Val = X.Store ? Val : G.leaf("load", unsigned(Bytes) * 8, int(Effects.size()), false, isa<LoadInst>(I) && wellDefined(&I));
   Uses.push_back({X.Addr, Guard});
   int V = X.Val;
   Effects.push_back(std::move(X));
@@ -611,6 +640,8 @@ bool Extractor::evalBulk(const MemIntrinsic &C, int Guard) {
   if (!operand(C.getRawDest(), Body, D) || !operand(Copy ? Copy->getRawSource() : C.getArgOperand(1), Body, S) ||
       !operand(C.getLength(), Body, N))
     return false;
+  if (G[N[0]].W > 64) // the top half would be lost
+    return fail(Body, "unsupported_call", "a length of more than 64 bits", &C);
   int Len = resize(N[0], 64);
   uint64_t DA = C.getDestAlign().valueOrOne().value(), SA = Copy ? Copy->getSourceAlign().valueOrOne().value() : 1;
   if (G.isFalse(Guard) || (G.isConst(Len) && G[Len].V.isZero())) {
@@ -619,6 +650,14 @@ bool Extractor::evalBulk(const MemIntrinsic &C, int Guard) {
   }
   if (G.isConst(Len) && G[Len].V.ule(MaxExpand)) {
     uint64_t Size = G[Len].V.getZExtValue();
+    // LangRef: they are the same place, or they do not overlap. Nothing new if the two pointers say so already.
+    if (Copy && !isa<MemMoveInst>(C) && Size > 1 &&
+        !(!Cur && AM.getResult<AAManager>(F).isNoAlias(MemoryLocation::getForDest(&C), MemoryLocation::getForSource(Copy)))) {
+      auto Apart = [&](int P, int Q) { return G.mk("uge", 1, {G.mk("sub", 64, {P, Q}), G.cst(64, Size)}); };
+      int Holds = G.lor({G.mk("eq", 1, {D[0], S[0]}), G.land(Apart(D[0], S[0]), Apart(S[0], D[0]))});
+      if (!G.isTrue(Holds))
+        Assumes.push_back({Holds, Guard});
+    }
     SmallVector<int, 8> Vals;
     for (uint64_t At = 0; At < Size; At += chunk(Size - At)) {
       unsigned Bytes = chunk(Size - At);
@@ -660,6 +699,8 @@ bool Extractor::evalLibcall(const CallInst &C, LibFunc LF, int Guard) {
   if (!operand(C.getArgOperand(0), Body, P) || !operand(C.getArgOperand(1), Body, Q) || !operand(C.getArgOperand(2), Body, N))
     return false;
   unsigned W = C.getType()->isPointerTy() ? 64 : C.getType()->getIntegerBitWidth();
+  if (G[N[0]].W > 64)
+    return fail(Body, "unsupported_call", "a length of more than 64 bits", &C);
   int Len = resize(N[0], 64);
   auto Def = [&](int R) {
     if (C.getType()->isPointerTy())
@@ -686,7 +727,7 @@ bool Extractor::evalLibcall(const CallInst &C, LibFunc LF, int Guard) {
     for (auto &[A, B] : reverse(Pairs)) {
       int Same = G.mk("eq", 1, {A, B});
       if (Equality) {
-        R = G.land(Same, R);
+        R = G.mk("and", 1, {Same, R});
         continue;
       }
       unsigned Bits = G[A].W;
@@ -778,6 +819,23 @@ bool Extractor::evalCall(const CallInst &C, Env &E, int Guard) {
     }
     return Def(Out);
   };
+  // The second operand says whether there is one number for which the result is poison: 0, or the lowest one for `abs`.
+  auto Count = [&](OpName Op) {
+    if (!Lanes(1))
+      return false;
+    const Value *X = C.getArgOperand(0);
+    bool Poison = !cast<Constant>(C.getArgOperand(1))->isNullValue();
+    if (Poison && Op != "abs" && isKnownNonZero(X, SimplifyQuery(DL)))
+      Poison = false;
+    if (Poison && Op == "abs" && ComputeNumSignBits(X, DL) > 1)
+      Poison = false;
+    Nodes Out;
+    for (int Y : A[0]) {
+      bool Number = G.isConst(Y) && !(Op == "abs" ? G[Y].V.isMinSignedValue() : G[Y].V.isZero());
+      Out.push_back(G.mk(Op, G[Y].W, {Y}, Poison && !Number ? unsigned(Partial) : 0));
+    }
+    return Def(Out);
+  };
   auto Overflow = [&](OpName Op, OpName Ov) {
     if (!Lanes(2))
       return false;
@@ -804,8 +862,21 @@ bool Extractor::evalCall(const CallInst &C, Env &E, int Guard) {
     for (unsigned I = 0; E.Loop && I < C.getNumOperandBundles(); ++I) {
       OperandBundleUse U = C.getOperandBundleAt(I);
       Nodes P;
-      if (U.getTagName() == "nonnull" && U.Inputs.size() == 1 && operand(U.Inputs[0], E, P))
+      StringRef Tag = U.getTagName();
+      if (Tag == "ignore" || Tag == "cold")
+        continue;
+      if (Tag == "nonnull" && U.Inputs.size() == 1 && operand(U.Inputs[0], E, P)) {
         Assumes.push_back({G.mk("ne", 1, {P[0], G.cst(64, 0)}), Guard});
+        continue;
+      }
+      auto *By = Tag == "align" && U.Inputs.size() == 2 ? dyn_cast<ConstantInt>(U.Inputs[1]) : nullptr;
+      if (By && By->getValue().isPowerOf2() && By->getValue().getActiveBits() <= 32 && operand(U.Inputs[0], E, P)) {
+        if (int Low = G.mk("and", 64, {P[0], G.cst(64, By->getZExtValue() - 1)}); !By->isOne())
+          Assumes.push_back({G.mk("eq", 1, {Low, G.cst(64, 0)}), Guard});
+        continue;
+      }
+      // Whoever reads this as the code that is to be put in must know that it can be undefined here.
+      return fail(E, "unsupported_call", "an assumption of another kind", &C);
     }
     account(&C, "assume", {A[0][0]});
     return true;
@@ -831,10 +902,10 @@ bool Extractor::evalCall(const CallInst &C, Env &E, int Guard) {
   case Intrinsic::umax: return Simple("umax", 2);
   case Intrinsic::smin: return Simple("smin", 2);
   case Intrinsic::smax: return Simple("smax", 2);
-  case Intrinsic::abs: return Simple("abs", 1);     // the poison flag only widens the source
+  case Intrinsic::abs: return Count("abs");
   case Intrinsic::ctpop: return Simple("ctpop", 1);
-  case Intrinsic::ctlz: return Simple("ctlz", 1);
-  case Intrinsic::cttz: return Simple("cttz", 1);
+  case Intrinsic::ctlz: return Count("ctlz");
+  case Intrinsic::cttz: return Count("cttz");
   case Intrinsic::bswap: return Simple("bswap", 1);
   case Intrinsic::bitreverse: return Simple("bitreverse", 1);
   case Intrinsic::fshl: return Simple("fshl", 3);
@@ -930,10 +1001,50 @@ bool Extractor::member(Type *T, ArrayRef<unsigned> Idx, unsigned &First, unsigne
 
 constexpr unsigned MaxCone = 64; // values looked at below one freeze
 
-// An argument of an inlined function that breaks one of these is poison in there, whatever was passed for it.
-static bool narrowed(const Argument &A) {
-  return A.hasAttribute(Attribute::Range) || A.hasAttribute(Attribute::NonNull) || A.hasAttribute(Attribute::Alignment) ||
-         A.hasAttribute(Attribute::NoFPClass);
+// What breaks one of these is poison, whatever it was before. For the two about dereferenceable bytes LLVM says more: it is undefined behaviour
+// at once, as if noundef stood there too. That is only relied on for "noundef" of the arguments of F itself, see `never`: elsewhere noundef has to
+// be there, see `wellDefined`.
+constexpr Attribute::AttrKind Narrowing[] = {Attribute::Range,           Attribute::NonNull,        Attribute::Alignment,
+                                             Attribute::NoFPClass,       Attribute::Dereferenceable, Attribute::DereferenceableOrNull};
+
+// isGuaranteedNotToBeUndefOrPoison, but a pointer that only says how many bytes can be read behind it has not said that it is a value.
+bool wellDefined(const Value *V) {
+  constexpr Attribute::AttrKind D = Attribute::Dereferenceable, N = Attribute::DereferenceableOrNull;
+  bool Bytes = false, Sure = false;
+  if (auto *A = dyn_cast<Argument>(V)) {
+    Bytes = A->hasAttribute(D) || A->hasAttribute(N);
+    Sure = A->hasAttribute(Attribute::NoUndef) || A->hasPassPointeeByValueCopyAttr();
+  } else if (auto *C = dyn_cast<CallBase>(V)) {
+    Bytes = C->hasRetAttr(D) || C->hasRetAttr(N);
+    Sure = C->hasRetAttr(Attribute::NoUndef);
+  } else if (auto *I = dyn_cast<LoadInst>(V)) {
+    Bytes = I->hasMetadata(LLVMContext::MD_dereferenceable) || I->hasMetadata(LLVMContext::MD_dereferenceable_or_null);
+    Sure = I->hasMetadata(LLVMContext::MD_noundef);
+  }
+  return Bytes ? Sure : isGuaranteedNotToBeUndefOrPoison(V);
+}
+
+// What is passed for an argument of an inlined function, and what the function makes of it: the value itself, unless it breaks a promise that
+// is made in the function or at the call. `Sure`: whoever passes undef or poison there, or breaks the promise, is undefined already.
+struct Passed {
+  const Value *V = nullptr; // null: A is no argument of a function that is being inlined
+  bool Narrowed = true, Sure = false;
+};
+static Passed given(const Extractor &X, const Argument &A) {
+  auto It = X.Actual.find(&A);
+  if (It == X.Actual.end())
+    return {};
+  const CallBase *C = nullptr;
+  for (const Extractor::Frame *Fr = X.Cur; Fr && !C; Fr = Fr->Up)
+    if (Fr->X->Fn == A.getParent())
+      C = Fr->Call;
+  Passed P{It->second};
+  if (!C) // that call is over, and nobody knows any more which one it was
+    return P;
+  const unsigned I = A.getArgNo();
+  P.Sure = A.hasAttribute(Attribute::NoUndef) || C->paramHasAttr(I, Attribute::NoUndef);
+  P.Narrowed = any_of(Narrowing, [&](Attribute::AttrKind K) { return A.hasAttribute(K) || C->paramHasAttr(I, K); });
+  return P;
 }
 
 // The value that V is under another name: these calls hand on their first argument.
@@ -955,14 +1066,18 @@ static const Value *passed(const Value *V) {
 // Is V never undef (Undef) or never poison? LLVM asks both at once, and then a counter with nuw is lost: it can be poison, but the loop
 // branches on it and is undefined then, which rules out poison. And it is never undef, which nothing else would rule out.
 static bool never(const Extractor &X, const Value *V, bool Undef, SmallPtrSetImpl<const Value *> &Seen) {
-  if (!Seen.insert(V).second || (Undef ? isGuaranteedNotToBeUndef(V) : isGuaranteedNotToBePoison(V)))
+  if (!Seen.insert(V).second)
     return true; // seen before: fine as long as nothing on the way back to it is not
+  if (auto *A = dyn_cast<Argument>(V)) {
+    Passed P = given(X, *A);
+    if (P.V ? wellDefined(V) : isGuaranteedNotToBeUndefOrPoison(V))
+      return true;
+    return P.V && (P.Sure || ((Undef || !P.Narrowed) && Seen.size() <= MaxCone && never(X, P.V, Undef, Seen)));
+  }
+  if (Undef ? isGuaranteedNotToBeUndef(V) : isGuaranteedNotToBePoison(V))
+    return true;
   if (Seen.size() > MaxCone)
     return false;
-  if (auto *A = dyn_cast<Argument>(V)) {
-    const Value *Up = X.outward(V);
-    return Up != V && (Undef || !narrowed(*A)) && never(X, Up, Undef, Seen);
-  }
   if (const Value *Up = passed(V); Up != V)
     return never(X, Up, Undef, Seen);
   auto *I = dyn_cast<Instruction>(V);
@@ -973,7 +1088,17 @@ static bool never(const Extractor &X, const Value *V, bool Undef, SmallPtrSetImp
 
 bool neverPoison(const Extractor &X, const Value *V) {
   SmallPtrSet<const Value *, 16> Seen, Again;
-  return isGuaranteedNotToBeUndefOrPoison(V) || (never(X, V, false, Seen) && never(X, V, true, Again));
+  return wellDefined(V) || (never(X, V, false, Seen) && never(X, V, true, Again));
+}
+
+// A constant that is a number, or the address of something. Not undef or poison, nothing with one of them in it, and no expression that says it
+// does not wrap.
+static bool solid(const Constant *C) {
+  if (isa<ConstantInt, ConstantFP, ConstantPointerNull, ConstantAggregateZero, ConstantData, GlobalValue, ConstantTokenNone>(C))
+    return !isa<UndefValue>(C);
+  if (auto *CE = dyn_cast<ConstantExpr>(C); CE && cast<Operator>(CE)->hasPoisonGeneratingFlags())
+    return false;
+  return isa<ConstantExpr, ConstantAggregate>(C) && all_of(C->operands(), [](const Use &U) { return solid(cast<Constant>(U.get())); });
 }
 
 // A promise about the result of a call that breaks nothing: what counts bits is never more than there are.
@@ -990,13 +1115,15 @@ static bool harmless(const IntrinsicInst &C) {
 // Do the terms say for each way in which V can be undef or poison that it is? `Makers` gets the instructions that can make it
 // so. False as soon as one way has no term: an argument, a loaded value, what a loop carries from turn to turn.
 static bool shown(const Extractor &X, const Env &E, const Value *V, SmallPtrSetImpl<const Value *> &Seen, SmallVectorImpl<const Instruction *> &Makers) {
-  if (!Seen.insert(V).second || neverPoison(X, V) || isa<Constant>(V)) // undef as a constant is a term
+  if (!Seen.insert(V).second || neverPoison(X, V))
     return true;
+  if (auto *C = dyn_cast<Constant>(V)) // undef is a term, but the terms above it may have been simplified without it
+    return solid(C);
   if (Seen.size() > MaxCone)
     return false;
   if (auto *A = dyn_cast<Argument>(V)) {
-    const Value *Up = X.outward(V);
-    return Up != V && !narrowed(*A) && shown(X, E, Up, Seen, Makers);
+    Passed P = given(X, *A);
+    return P.V && !P.Narrowed && shown(X, E, P.V, Seen, Makers);
   }
   if (const Value *Up = passed(V); Up != V)
     return shown(X, E, Up, Seen, Makers);
@@ -1011,6 +1138,11 @@ static bool shown(const Extractor &X, const Env &E, const Value *V, SmallPtrSetI
   if (!X.foreign(I) && X.LI.getLoopFor(I->getParent()) != (X.L ? X.L : X.Seg ? X.Seg->Around : nullptr))
     return false;
   if (auto *P = dyn_cast<PHINode>(I); P && (P->hasPoisonGeneratingFlags() || (!X.foreign(I) && X.LI.isLoopHeader(I->getParent()))))
+    return false;
+  // With nuw a negative index of less than 64 bits is no poison by itself, and LLVM may treat it as if it were. The terms do not say so.
+  if (auto *GEP = dyn_cast<GEPOperator>(I); GEP && GEP->hasNoUnsignedWrap() && any_of(GEP->indices(), [&](const Use &U) {
+        return U->getType()->getScalarSizeInBits() < 64 && !isa<ConstantInt>(U) && !isKnownNonNegative(U, SimplifyQuery(X.DL));
+      }))
     return false;
   if (isa<SelectInst>(I) && I->hasPoisonGeneratingFlags() && !sink().Float)
     return false;
@@ -1103,6 +1235,39 @@ static Nodes frozen(Extractor &X, const Instruction &I, Env &E, const Nodes &A) 
   return N;
 }
 
+// What a division under Guard says about its operands. By zero it is undefined at once, not poison, and so is the lowest number by -1, also for
+// the remainder. In SMT-LIB both are numbers, so whoever divides has to say it.
+void Extractor::divided(int X, int Y, bool Signed, int Guard) {
+  if (G.isFalse(Guard))
+    return;
+  const unsigned W = G[Y].W;
+  auto Holds = [&](int N) {
+    if (!G.isTrue(N))
+      Assumes.push_back({N, Guard});
+  };
+  Uses.push_back({Y, Guard});
+  Holds(G.mk("ne", 1, {Y, G.cst(W, 0)}));
+  if (!Signed)
+    return;
+  int Minus = G.mk("eq", 1, {Y, G.cst(APInt::getAllOnes(W))});
+  if (G.isFalse(Minus))
+    return;
+  Uses.push_back({X, G.land(Guard, Minus)}); // poison may be the lowest number
+  Holds(G.lnot(G.land(G.mk("eq", 1, {X, G.cst(APInt::getSignedMinValue(W))}), Minus)));
+}
+
+// The index of a lane out of `Size`, made ready for comparing: it is lane J if At is Up + J. An index past the end is poison, and so is At
+// then: the sum wraps although it says it does not. If every index of this width is a lane there is nothing to say. Returns how many can be named.
+uint64_t Extractor::laneIndex(int &At, uint64_t Size, APInt &Up) {
+  const unsigned IW = G[At].W;
+  Up = APInt(IW, 0);
+  if (IW < 32 && Size >= uint64_t(1) << IW)
+    return uint64_t(1) << IW;
+  Up -= APInt(IW, Size);
+  At = G.mk("add", IW, {At, G.cst(Up)}, NUW);
+  return Size;
+}
+
 bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
   if (G.full())
     return fail(E, "too_large", "term graph", &I);
@@ -1133,7 +1298,8 @@ bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
       SmallVector<int, 2> X;
       for (auto &Y : A)
         X.push_back(Y[J]);
-      N.push_back(G.mk(Op, Test ? 1 : W[J], X, Flags));
+      const unsigned Wide = Test ? 1 : W[J];
+      N.push_back(G.broken(Op, Wide, X, Flags) ? undefined(Wide, E.Loop) : G.mk(Op, Wide, X, Flags));
     }
     return Def(N);
   };
@@ -1148,6 +1314,9 @@ bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
     auto *C = dyn_cast<FCmpInst>(&I);
     if (!C)
       return EachLane(Op, false, Fl);
+    if ((C->getPredicate() == CmpInst::FCMP_TRUE || C->getPredicate() == CmpInst::FCMP_FALSE) &&
+        ((Fl & (NNaN | NInf)) || !neverPoison(*this, I.getOperand(0)) || !neverPoison(*this, I.getOperand(1))))
+      return fail(E, "unsupported_op", "fcmp that asks nothing of what may be poison", &I);
     Nodes N;
     for (size_t J = 0; J < W.size(); ++J)
       N.push_back(C->getPredicate() == CmpInst::FCMP_TRUE    ? G.tru()
@@ -1156,9 +1325,7 @@ bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
     return Def(N);
   }
   if (auto *B = dyn_cast<BinaryOperator>(&I)) {
-    unsigned Fl = 0;
-    if (auto *O = dyn_cast<OverflowingBinaryOperator>(B))
-      Fl |= (O->hasNoUnsignedWrap() ? NUW : 0u) | (O->hasNoSignedWrap() ? NSW : 0u);
+    unsigned Fl = wrapFlags(*B);
     if (auto *P = dyn_cast<PossiblyExactOperator>(B))
       Fl |= P->isExact() ? Exact : 0u;
     if (auto *D = dyn_cast<PossiblyDisjointInst>(B))
@@ -1181,8 +1348,8 @@ bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
     default: return fail(E, "unsupported_op", I.getOpcodeName(), &I);
     }
     if (E.Loop && B->isIntDivRem())
-      for (int X : A[1])
-        Uses.push_back({X, Guard});
+      for (size_t J = 0; J < W.size(); ++J)
+        divided(A[0][J], A[1][J], B->getOpcode() == Instruction::SDiv || B->getOpcode() == Instruction::SRem, Guard);
     return EachLane(Op, false, Fl);
   }
   switch (I.getOpcode()) {
@@ -1210,7 +1377,18 @@ bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
     return EachLane("sext", false, 0);
   case Instruction::Trunc: {
     auto &T = cast<TruncInst>(I);
-    return EachLane("trunc", false, (T.hasNoUnsignedWrap() ? NUW : 0u) | (T.hasNoSignedWrap() ? NSW : 0u));
+    const unsigned Fl = (T.hasNoUnsignedWrap() ? NUW : 0u) | (T.hasNoSignedWrap() ? NSW : 0u);
+    // Back to what was extended with `nneg`, or not a negative number now: that is the number itself, and poison if it is negative.
+    if (all_of(A[0], [&](int X) { return G[X].Op == "zext" && G[G[X].A[0]].W == W[0] && ((G[X].Flags & NNeg) || (Fl & NSW)); })) {
+      Nodes N;
+      for (int X : A[0]) {
+        int Y = G[X].A[0];
+        bool Low = top(Y).isNonNegative();
+        N.push_back(Low ? Y : G.ite(G.mk("slt", 1, {Y, G.cst(W[0], 0)}), undefined(W[0], E.Loop), Y));
+      }
+      return Def(N);
+    }
+    return EachLane("trunc", false, Fl);
   }
   case Instruction::PtrToInt:
   case Instruction::PtrToAddr:
@@ -1225,6 +1403,18 @@ bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
     if (Unit % From || Unit % W[0])
       return fail(E, "vector_op", "bitcast", &I);
     Nodes N;
+    if (W[0] % From && From % W[0]) { // three of 16 bits as two of 24: each is made of the lanes that it has bits of, and of no others
+      if (Unit != W[0] * W.size())
+        return fail(E, "vector_op", "bitcast", &I);
+      for (size_t J = 0; J < W.size(); ++J) {
+        const size_t Lo = J * W[0] / From, Hi = ((J + 1) * W[0] - 1) / From;
+        int X = pack(ArrayRef<int>(A[0]).slice(Lo, Hi - Lo + 1));
+        if (uint64_t Skip = J * W[0] - Lo * From)
+          X = G.mk("lshr", G[X].W, {X, G.cst(G[X].W, Skip)});
+        N.push_back(resize(X, W[0]));
+      }
+      return Def(N);
+    }
     for (size_t J = 0; J < A[0].size(); J += Unit / From)
       N.append(unpack(pack(ArrayRef<int>(A[0]).slice(J, Unit / From)), W[0]));
     return Def(N);
@@ -1234,28 +1424,23 @@ bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
       uint64_t K = G[A[1][0]].V.getLimitedValue();
       return Def({K < A[0].size() ? A[0][K] : undefined(W[0], E.Loop)});
     }
-    // An index past the end gives poison, and so does this term then: one of the two flags is violated, or
-    // the last shift is too long.
-    unsigned Total = W[0] * unsigned(A[0].size()), IW = G[A[1][0]].W;
-    int At = IW > Total ? G.mk("trunc", Total, {A[1][0]}, NUW) : resize(A[1][0], Total);
-    At = G.mk("mul", Total, {At, G.cst(Total, W[0])}, NUW);
-    return Def({G.mk("trunc", W[0], {G.mk("lshr", Total, {pack(A[0]), At})})});
+    // The lane that the index names, and nothing about the others: they may be poison.
+    APInt Up;
+    int At = A[1][0];
+    uint64_t Lanes = laneIndex(At, A[0].size(), Up);
+    int R = A[0][Lanes - 1];
+    for (uint64_t J = Lanes - 1; J-- > 0;)
+      R = G.ite(G.mk("eq", 1, {At, G.cst(Up + J)}), A[0][J], R);
+    return Def({R});
   }
   case Instruction::InsertElement: {
     Nodes N = A[0];
     int At = A[2][0];
     if (!G.isConst(At)) {
-      // An index past the end makes the whole vector poison, and so are these terms then: the sum wraps although it says
-      // it does not. If every index of this width is a lane there is nothing to say.
-      unsigned IW = G[At].W;
-      uint64_t Lanes = IW < 32 ? std::min<uint64_t>(N.size(), uint64_t(1) << IW) : N.size();
-      APInt Up(IW, 0);
-      if (IW >= 32 || N.size() < uint64_t(1) << IW) {
-        Up = APInt(IW, 0) - APInt(IW, N.size());
-        At = G.mk("add", IW, {At, G.cst(Up)}, NUW);
-      }
+      APInt Up;
+      uint64_t Lanes = laneIndex(At, N.size(), Up);
       for (uint64_t J = 0; J < Lanes; ++J)
-        N[J] = G.ite(G.mk("eq", 1, {At, G.cst(Up + APInt(IW, J))}), A[1][0], N[J]);
+        N[J] = G.ite(G.mk("eq", 1, {At, G.cst(Up + J)}), A[1][0], N[J]);
       return Def(N);
     }
     if (uint64_t K = G[At].V.getLimitedValue(); K < N.size())
@@ -1289,6 +1474,8 @@ bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
       return false;
     if (!gepOffset(GEP, E, Off))
       return fail(E, "unsupported_op", "getelementptr", &I);
+    if (G.broken("gep", 64, {B[0], Off}, gepFlags(GEP)))
+      return Def({undefined(64, E.Loop)}, "address");
     return Def({G.mk("gep", 64, {B[0], Off}, gepFlags(GEP))}, "address");
   }
   case Instruction::ExtractValue: {
@@ -1315,7 +1502,7 @@ bool Extractor::evalInst(const Instruction &I, Env &E, int Guard) {
 // The range the compiler was told a value lies in, if it does. A value outside it is poison, which is not undefined behaviour yet:
 // a freeze makes any number of it. Only noundef rules that out. LICM and others keep `range` and drop `noundef`.
 std::optional<ConstantRange> Extractor::rangeOf(const Value *V) {
-  if (!isGuaranteedNotToBeUndefOrPoison(V))
+  if (!wellDefined(V))
     return std::nullopt;
   if (auto *A = dyn_cast<Argument>(V)) {
     if (Attribute At = A->getAttribute(Attribute::Range); At.isValid())

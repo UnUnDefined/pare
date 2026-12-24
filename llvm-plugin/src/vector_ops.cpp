@@ -88,7 +88,7 @@ bool Extractor::evalVector(const CallInst &C, Intrinsic::ID ID, ArrayRef<Nodes> 
   auto Test = [&](bool Inverted) { // are X and Y, or not X and Y, zero?
     int R = G.tru();
     for (size_t J = 0; J < N; ++J)
-      R = G.land(R, G.mk("eq", 1, {Two("and", Inverted ? G.mk("not", W, {X[J]}) : X[J], Y[J]), K(W, 0)}));
+      R = Two("and", R, G.mk("eq", 1, {Two("and", Inverted ? G.mk("not", W, {X[J]}) : X[J], Y[J]), K(W, 0)}));
     return R;
   };
   switch (ID) {
@@ -287,7 +287,7 @@ bool Extractor::evalIeee(const CallInst &C, Intrinsic::ID ID, ArrayRef<Nodes> A,
   case Intrinsic::x86_avx_min_pd_256: { // the second operand if one is a NaN or both are zero
     auto Pred = StringRef(Op) == "max" ? CmpInst::FCMP_OGT : CmpInst::FCMP_OLT;
     for (size_t J = 0; J < A[0].size(); ++J)
-      Out.push_back(G.ite(G.mk("fcmp", 1, {A[0][J], A[1][J]}, Ieee, int(Pred)), A[0][J], A[1][J]));
+      Out.push_back(G.ite(G.mk("fcmp", 1, {A[0][J], A[1][J]}, Ieee | (fastMath(C) & (NNaN | NInf)), int(Pred)), A[0][J], A[1][J]));
     return true;
   }
   default:
