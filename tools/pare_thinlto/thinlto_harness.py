@@ -44,6 +44,8 @@ import corpus  # noqa: E402
 import runtime_bench as rb  # noqa: E402
 from pare_thinlto import builds  # noqa: E402
 
+os.environ.setdefault("EVIS_USE_LIBEVIS", "0")  # the plugins of `builds.load` are the old ones, so the proofs have to be about those
+
 BASE = builds.OUT / "modes"
 SPLIT = "train"  # Val-1 has been used up, Val-2 and later are blind. Nothing here may be chosen by them
 ARMS = ("native", "survey", "pare", "placebo")

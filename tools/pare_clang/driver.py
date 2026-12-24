@@ -150,7 +150,8 @@ def compile_file(source, work, flags=FLAGS, scans=False, guard=True, every=False
         raise Failed(f"proved {sorted(proved)}, but the plugin guarded {sorted(finished)}: {lines(log)[:3]}")
     clock("opt with guards")
     proofs.JOBS = 1
-    entries, evidence, no = planner.make(second, survey, workers=1)
+    with kernels.old_plugin():
+        entries, evidence, no = planner.make(second, survey, workers=1)
     kept = [e for e in entries if scans or e["kind"] not in SHORT_RUNS]
     kernels.write_plan(work / "x86_plan.json", kept)
     (work / "x86_plan.proofs.json").write_text(json.dumps(evidence, indent=1))

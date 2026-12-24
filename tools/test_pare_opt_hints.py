@@ -693,6 +693,7 @@ class BothLayers(unittest.TestCase):
 
     def test_one_build(self):
         from pare_opt_x86 import kernels, planner as x86_planner
+        os.environ.setdefault("EVIS_USE_LIBEVIS", "0")  # libevis.so has hints and contracts of its own, and would do everything twice
         where = WORK / "layers"
         shutil.rmtree(where, ignore_errors=True)
         for d in ("contracts", "record", "survey", "contracts2", "survey2"):

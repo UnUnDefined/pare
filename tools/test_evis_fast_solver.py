@@ -593,6 +593,7 @@ class Shared(unittest.TestCase):
 @functools.cache
 def x86():
     from pare_opt_x86 import proofs
+    os.environ.setdefault("EVIS_USE_LIBEVIS", "0")  # `plugin_with` builds copies of the old plugin
     return proofs
 
 

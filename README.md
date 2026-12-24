@@ -4,7 +4,9 @@ Pare is a compiler wrapper for Rust on x86-64 Linux. It finds slow loops in ordi
 
 It runs behind Cargo as `RUSTC_WRAPPER`. After linking, it reads the finished executable back and confirms that every replacement kernel in it is byte for byte the one that was checked. A few loops get much faster, and most crates barely move.
 
-This is a research prototype. For how it fits together and where it is going, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+This is a research prototype.
+
+> **This page describes the first pipeline, most of which is no longer in this tree.** `pare-rustc`, `pare_llvm_driver.py`, `cegis_vec`, `pare-x86opt`, `pare_inline_vec` and `pare_tv` are gone, so the quick start and the settings below do not work here. The last commit that has them is `bab72ab`. What replaces them is `bin/evis`, see `bin/evis --help`.
 
 ## Quick start
 
@@ -102,31 +104,24 @@ Measured on an Intel Core i9-14900K under WSL2, pinned to one CPU, with `-C opt-
 
 | Path | What is there |
 |---|---|
-| `src/bin/pare-rustc.rs` | the Cargo wrapper: decides whether a compilation goes through Pare |
 | `src/bin/pare-llvm.rs`, `src/bin/llvm/`, `src/bin/common/` | check, print and compile LLVM IR with rustc's own `libLLVM` |
-| `tools/pare_llvm_driver.py` | **start here:** the pipeline, from IR to audited executable |
-| `tools/pare_x86_cegis_vec/` | byte scans, counts, copies and maps, with `shortstr` for short inputs |
 | `tools/pare_x86_loopsynth/` | 64-bit carry chains and ASCII scans |
 | `tools/pare_x86_math_synth/` | CRC-32 with any polynomial, borrow chains, 32-bit limbs, dot products |
 | `tools/pare_x86_codec_opt/` | LZ77 match copies, and copy or fill loops with a CRC |
-| `tools/pare_x86opt/`, `tools/pare_x86opt_certs.py` | the machine-code optimizer and the tool that maintains its certificates |
 | `tools/pare_x86_model_engine/` | Tier A theorems over `x86-model` |
-| `tools/pare_inline_vec.py` | slice facts for LLVM's own vectorizer |
-| `tools/pare_tv/` | structural view of LLVM IR through `libLLVM`: values, control flow, loops, bit-vectors |
 | `tools/kernel.py` | reads a linked kernel's bytes out of an ELF file |
 | `tools/test_*.py` | tests, named after what they test. `*_e2e` suites build and run real Rust |
-| `certs/` | the certificates that ship with `pare-x86opt` |
-| `docs/` | the architecture page, the Tier A theorem and two audits |
+| `docs/` | the Tier A theorem, two audits and reports |
 | `.github/` | CI |
 
 ## Testing
 
-[CI](.github/workflows/ci.yml) runs what a stock machine can: formatting, Clippy, the Rust tests, `tools/test_imports.py` and the Python suites that need no proof checker.
+[CI](.github/workflows/ci.yml) runs what a stock machine can: formatting, Clippy, the Rust tests and `tools/test_imports.py`.
 
-The other suites need a CPU with AVX2, ADX and VPCLMULQDQ and the proof checker below. Each one is a script, for example the whole pipeline with real builds, audited executables and tampering tests:
+The other suites need a CPU with AVX2, ADX and VPCLMULQDQ and the proof checker below. Each one is a script, for example the x86 model against the processor, and the proofs for every length:
 
 ```sh
-python3 -B tools/test_pare_iter15_driver_e2e.py
+python3 -B tools/test_pare_x86_core.py
 ```
 
 ### The proof checker

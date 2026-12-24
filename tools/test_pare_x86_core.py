@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of `pare_x86_core`: the parts the four synthesizer packages share.
+"""Tests of `pare_x86_core`: the parts the three synthesizer packages share.
 
     Features, Strings, Elf, Solver   the helpers, and that they fail closed
     Semantics                        what the executor refuses
@@ -41,7 +41,7 @@ from pare_x86_loopsynth import synth as loops  # noqa: E402
 from pare_x86_loopsynth.detector import AsciiPredicate  # noqa: E402
 from pare_x86_math_synth import synth as math  # noqa: E402
 
-PACKAGES = ("pare_x86_codec_opt", "pare_x86_cegis_vec", "pare_x86_loopsynth", "pare_x86_math_synth")
+PACKAGES = ("pare_x86_codec_opt", "pare_x86_loopsynth", "pare_x86_math_synth")
 REFLECTED, NORMAL, CRC64 = 0xEDB88320, 0x04C11DB7, 0xC96C5795D7870F42
 
 
@@ -354,8 +354,6 @@ class Semantics(unittest.TestCase):
 @lru_cache(None)
 def shipped():
     """One kernel of every family the packages ship."""
-    from pare_x86_cegis_vec import BytePredicate, ByteTransform, LoopSpec, synthesize_kernel
-
     text = AsciiPredicate(sum(1 << b for b in b"abcXYZ019_- \t"), False, "find_first_mismatch")
     out = [lz77_synth.synth_lz77_copy_avx2(), lz77_synth.synth_lz77_copy_sse(), loops.synth_adx_add_carry(),
            loops.synth_adx_mul_acc(), loops.synth_avx2_ascii_mask(text), math.synth_adx_sub_borrow_u64(),
@@ -365,12 +363,6 @@ def shipped():
     out += [math.synth_avx2_dot_i8_i32(a_signed=a, b_signed=b) for a in (False, True) for b in (False, True)]
     out += [fn(poly, use_vpclmul=wide) for fn, poly in ((math.synth_pclmul_crc32_reflected, REFLECTED),
                                                         (math.synth_pclmul_crc32_normal, NORMAL)) for wide in (False, True)]
-    quote = BytePredicate.from_bytes([34, 92])
-    lower = ByteTransform.from_callable(lambda b: b + 32 if 65 <= b <= 90 else b)
-    out += [synthesize_kernel(spec, allowed_features=("avx2", "bmi1", "popcnt", *extra), use_uica=False)
-            for extra in ((), ("gfni",)) for spec in (
-                LoopSpec("scan_until", predicate=quote), LoopSpec("count_match", predicate=quote),
-                LoopSpec("lane_map", transform=lower), LoopSpec("lane_reduce", reduce_op="add", transform=lower))]
     return out
 
 
@@ -675,8 +667,8 @@ class Structure(unittest.TestCase):
 
     def test_each_package_imports_alone(self):
         for package in PACKAGES:
-            S.in_child(f"import {package}, {package}.proof, {package}.ir_rewrite" if package != "pare_x86_loopsynth"
-                       else f"import {package}, {package}.proof, {package}.ir_tv", b"", package)
+            rewriter = f", {package}.ir_rewrite" if package != "pare_x86_loopsynth" else ""
+            S.in_child(f"import {package}, {package}.proof{rewriter}", b"", package)
 
     def test_the_shared_parts_exist_once(self):
         """No second executor, solver process, feature table, unescaper or COMDAT writer."""

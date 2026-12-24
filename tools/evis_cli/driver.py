@@ -82,7 +82,7 @@ def codegen(args):
 
 
 def not_eligible(args, crates=None):
-    """Why this command goes to rustc as it is, or None. The same rules as src/bin/pare-rustc.rs, and three more of pass 2."""
+    """Why this command goes to rustc as it is, or None. The rules of the old pare-rustc, and three more of pass 2."""
     name, emits, c = next(iter(values(args, "--crate-name")), ""), values(args, "--emit"), codegen(args)
     kinds = [k for v in values(args, "--crate-type") for k in v.split(",")]
     if any(a in ("-vV", "-V", "--version", "--print", "-") or a.startswith(("--print=", "@")) for a in args):
@@ -227,7 +227,8 @@ class Legacy:
         from pare_opt_x86_ext import kernels as wide, planner as lanes
         proofs.JOBS = 1
         paths = {part: work / f"{part}.json" for _, _, part in self.PARTS}
-        entries, evidence, _ = planner.make(work / "contracts", work / "survey-x86", workers=1)
+        with kernels.old_plugin():
+            entries, evidence, _ = planner.make(work / "contracts", work / "survey-x86", workers=1)
         kernels.write_plan(paths["x86"], entries)
         paths["x86"].with_suffix(".proofs.json").write_text(json.dumps(evidence))
         entries, evidence, loops = lanes.make(work / "contracts", work / "survey-x86_ext", workers=1)

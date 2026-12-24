@@ -45,6 +45,7 @@ def main(argv):
     a.add_argument("--only", help="functions whose name has this in it")
     a.add_argument("--prefix-xor", action="store_true", help="also plan 64 turns at a time for loops with a few bits of state")
     a = a.parse_args(argv)
+    os.environ.setdefault("EVIS_USE_LIBEVIS", "0")  # the plan written here is for the old plugin
     entries, evidence, refused = make(a.contracts, a.survey, only=(lambda c: a.only in (c["metadata"].get("demangled") or c["metadata"]["function"])) if a.only else None, blocks=a.prefix_xor)
     out = Path(a.o)
     kernels.write_plan(out.with_suffix(f".{os.getpid()}"), entries)  # a build that runs now sees the old plan or the new one

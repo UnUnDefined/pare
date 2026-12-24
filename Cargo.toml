@@ -8,10 +8,6 @@ license = "Apache-2.0"
 publish = false
 
 [[bin]]
-name = "pare-rustc"
-path = "src/bin/pare-rustc.rs"
-
-[[bin]]
 name = "pare-llvm"
 path = "src/bin/pare-llvm.rs"
 

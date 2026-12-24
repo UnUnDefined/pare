@@ -52,6 +52,8 @@ import corpus  # noqa: E402
 import runtime_bench as rb  # noqa: E402
 from pare_opt_x86 import kernels, planner  # noqa: E402
 
+os.environ.setdefault("EVIS_USE_LIBEVIS", "0")  # this and all that import it load the old plugins, so the proofs have to be about those
+
 OUT = ROOT / "target/pare-opt-x86"
 # Two flavours. `wall` is what gets timed: everything this processor has. Valgrind 3.22 cannot decode GFNI, AVX-VNNI and carry-less
 # multiplication in 256 bits, so instructions are counted in builds without those three. That holds for both sides alike. A CRC is
