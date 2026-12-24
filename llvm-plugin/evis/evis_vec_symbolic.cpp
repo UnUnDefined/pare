@@ -24,8 +24,15 @@
 // TWO STEPS. `prepareSymbolic` understands a loop, `lowerSymbolic` rewrites it. A function with several loops is prepared as a whole first, since a
 // rewrite changes what stands in front of the next loop. In between nothing points to a Loop, a DominatorTree or an AAResults.
 //
-// EXTENSION POINTS for Wave F: `Walker::reduction` finds sums and the like, `accessPlan` says how a stream is reached. The survey writes both
-// down ("reductions", "access"). No loop is lowered because of them yet, and the text of a turn, which is what gets hashed, does not have them.
+// FIELDS OF RECORDS. A turn may write some bytes of a record and leave the others alone. `classifyAccess` says how a stream is reached. What
+// lies between the bytes of a turn belongs to somebody else: it is never written, not even with what was there, and it is only read
+// in frames of up to 16 bytes, where it shares a page with bytes on both sides. Everything else is gathered and stored number by number.
+//
+// SEVERAL LOOPS. In a function with more than one loop the block becomes a function of its own (`lower`, "evis.vec_lanes"). Then the others keep
+// their registers and their place in the cache, and the caller has only the tests and a call.
+//
+// EXTENSION POINT for Wave F: `Walker::reduction` finds sums and the like. The survey writes them down ("reductions"). No loop is lowered because
+// of them yet, and the text of a turn, which is what gets hashed, does not have them. Nor does it have "access", how each stream is reached.
 #include "evis_digests.h"
 #include "evis_vec.h"
 
@@ -2007,20 +2014,43 @@ struct Around {
   DominatorTree &DT;
 };
 
+struct Span { // bytes [Off, Off + Bytes) of a turn
+  int64_t Off, Bytes;
+};
 struct Stream { // memory that is walked through: turn t is at Root + Stride * t
   N Root;
   int64_t Stride, Lo = INT64_MAX, Hi = INT64_MIN; // bytes [Lo, Hi) belong to one turn
   bool Reads = false, Writes = false;
+  SmallVector<Span, 4> Put; // what a turn writes, in order, with a gap between any two
   void cover(int64_t A, int64_t B) { Lo = std::min(Lo, A), Hi = std::max(Hi, B); }
+  // Every byte of a step is written. The hull [Lo, Hi) does not say so: there may be gaps inside of it.
+  bool dense() const { return Put.size() == 1 && Put[0].Bytes == std::abs(Stride); }
 };
-// EXTENSION POINT for fields of large records. How a block gets at elements of `Bytes` bytes in this stream. A gather is only a name so far:
-// `Lanes::gather` refuses it.
-StreamAccessPlan accessPlan(unsigned Index, const Stream &S, unsigned Bytes) {
+constexpr int64_t kLongestStep = 4096;
+
+// How a block gets at elements of `Bytes` bytes in this stream.
+//   Contiguous     the elements follow each other, forward or backward
+//   FrameWeave     short steps forward: whole frames. What is read of the gaps lies between bytes of the first and of the last turn, and is dropped.
+//                  A block writes frames only if it owns every byte of them
+//   GatherScatter  all others: exactly the bytes of the element, turn by turn
+StreamAccessPlan classifyAccess(unsigned Index, const Stream &S, unsigned Bytes, bool Write) {
   StreamAccessPlan P;
   P.StreamIndex = Index, P.StrideBytes = S.Stride, P.SpanBytes = unsigned(S.Hi - S.Lo);
   const uint64_t Width = std::abs(S.Stride);
-  P.Strategy = Bytes == Width ? AccessStrategy::Contiguous : S.Stride > 0 && Width <= 16 ? AccessStrategy::FrameWeave : AccessStrategy::GatherScatter;
+  P.Strategy = Bytes == Width                                              ? AccessStrategy::Contiguous
+               : S.Stride > 0 && Width <= 16 && (!Write || S.dense()) ? AccessStrategy::FrameWeave
+                                                                           : AccessStrategy::GatherScatter;
   return P;
+}
+// Does a turn read some of the bytes that an earlier one wrote? They do if D * Step is strictly between Gap - Read.Bytes and Gap + Write.Bytes for
+// some D >= 1, where Gap is from the byte that is read to the one that is written.
+bool readsBack(const Span &Write, const Span &Read, int64_t Step) {
+  const int64_t Gap = int64_t(uint64_t(Write.Off) - uint64_t(Read.Off)), Width = std::abs(Step);
+  if (Gap > (int64_t(1) << 40) || Gap < -(int64_t(1) << 40))
+    return true; // nobody has such records, and the numbers below stay small
+  const int64_t From = Step > 0 ? Gap - Read.Bytes : -Gap - Write.Bytes, To = Step > 0 ? Gap + Write.Bytes : Read.Bytes - Gap;
+  const int64_t D = From < Width ? 1 : From / Width + 1; // the first turn after `From`
+  return D * Width < To;
 }
 
 struct Table {
@@ -2051,7 +2081,7 @@ struct Summary {
   SmallVector<Stream, 8> Streams;
   SmallVector<Table, 2> Tables;
   SmallVector<Block, 4> Blocks, Scratch; // Scratch: stack slots that live no longer than a turn
-  SmallVector<std::pair<unsigned, SmallVector<Out, 8>>, 2> Outs; // stream -> elements, all of one size, without a gap
+  SmallVector<std::pair<unsigned, SmallVector<Out, 8>>, 2> Outs; // stream -> elements in order. Of one size, unless they are stored one by one
   DenseMap<N, std::pair<unsigned, int64_t>> Where;               // load -> stream and offset
   DenseMap<N, std::pair<unsigned, N>> Looks;                     // load -> table and index
   Facts Known;
@@ -2215,30 +2245,64 @@ struct Summary {
     }
     for (auto &[S, List] : Outs) {
       llvm::sort(List, [](const Out &A, const Out &B) { return A.Off < B.Off; });
-      int64_t Width = std::abs(Streams[S].Stride);
-      if (int64_t(List.size()) != Width || List.back().Off - List.front().Off != Width - 1)
-        return no("leaves gaps in what it writes");
-      for (unsigned Size : {8u, 4u, 2u}) {
-        SmallVector<Out, 8> Big;
-        for (unsigned I = 0; Width % Size == 0 && I < Width; I += Size) {
-          SmallVector<N, 8> Parts;
-          for (unsigned K = 0; K < Size; ++K)
-            Parts.push_back(List[I + K].Val);
-          // Two ways may have written it, each a number of its own. In single bytes that is hard to see.
-          N Word = From[{S, List[I].Off}]->Word;
-          bool Chosen = Forks && Word->K == Op::Select && Word->W == 8 * Size;
-          for (unsigned K = 0; K < Size && Chosen; ++K) {
-            const Write *X = From[{S, List[I + K].Off}];
-            Chosen = X->Word == Word && X->Byte == K;
+      Stream &To = Streams[S];
+      const int64_t Width = std::abs(To.Stride);
+      if (Width > kLongestStep)
+        return no("steps that are too long");
+      if (uint64_t(List.back().Off) - uint64_t(List.front().Off) >= uint64_t(Width)) // turns could write over each other
+        return no("writes further than a step");
+      for (const Out &X : List)
+        if (To.Put.empty() || To.Put.back().Off + To.Put.back().Bytes != X.Off)
+          To.Put.push_back({X.Off, 1});
+        else
+          ++To.Put.back().Bytes;
+      const SmallVector<Out, 8> Bytes = List;
+      // The number that these bytes are together. Null if they are not one number.
+      auto Number = [&, S = S](unsigned I, unsigned Size, bool Any = false) -> N {
+        SmallVector<N, 8> Parts;
+        for (unsigned K = 0; K < Size; ++K)
+          Parts.push_back(Bytes[I + K].Val);
+        // Two ways may have written it, each a number of its own. In single bytes that is hard to see. A sum is, too: its lowest byte is a
+        // sum of bytes. `Any`: whatever the program has stored in one piece is one number.
+        N Word = From[{S, Bytes[I].Off}]->Word;
+        bool Chosen = (Any || (Forks && Word->K == Op::Select)) && Word->W == 8 * Size;
+        for (unsigned K = 0; K < Size && Chosen; ++K) {
+          const Write *X = From[{S, Bytes[I + K].Off}];
+          Chosen = X->Word == Word && X->Byte == K;
+        }
+        N V = Chosen ? Word : T.concat(Parts);
+        return V->K == Op::Concat && !(Any && Chosen) ? nullptr : V;
+      };
+      if (To.dense()) {
+        for (unsigned Size : {8u, 4u, 2u}) {
+          SmallVector<Out, 8> Big;
+          for (unsigned I = 0; Width % Size == 0 && I < Width; I += Size)
+            if (N V = Number(I, Size))
+              Big.push_back({Bytes[I].Off, V});
+          if (!Big.empty() && Big.size() * Size == Bytes.size()) {
+            List = Big;
+            break;
           }
-          if (N V = Chosen ? Word : T.concat(Parts); V->K != Op::Concat)
-            Big.push_back({List[I].Off, V});
         }
-        if (!Big.empty() && Big.size() * Size == List.size()) {
-          List = Big;
-          break;
-        }
+        if (classifyAccess(S, To, List[0].Val->W / 8, /*Write=*/true).Strategy != AccessStrategy::GatherScatter)
+          continue;
       }
+      // Numbers of 8, 4, 2 or 1 bytes that are stored one by one. None of them has a byte that the turn does not write.
+      List.clear();
+      unsigned I = 0;
+      for (const Span &X : To.Put)
+        for (const unsigned End = I + unsigned(X.Bytes); I < End;) {
+          Out Next = Bytes[I];
+          for (unsigned Size : {8u, 4u, 2u})
+            if (N V = I + Size <= End ? Number(I, Size, /*Any=*/true) : nullptr) {
+              Next.Val = V;
+              break;
+            }
+          List.push_back(Next);
+          I += Next.Val->W / 8;
+        }
+      if (List.size() > 32)
+        return no("writes too many numbers in a turn");
     }
     SmallPtrSet<N, 32> Seen;
     for (auto &[S, List] : Outs)
@@ -2251,7 +2315,7 @@ struct Summary {
     Copy = Outs.size() == 1 && Stop.empty() && Outs[0].second.size() == 1 && Outs[0].second[0].Val->K == Op::Load && Where.contains(Outs[0].second[0].Val);
     if (Copy) { // both sides go forward by the size of the element
       const Stream &To = Streams[Outs[0].first], &From = Streams[Where.lookup(Outs[0].second[0].Val).first];
-      Copy = To.Stride > 0 && To.Stride == From.Stride && To.Hi - To.Lo == To.Stride && From.Hi - From.Lo == To.Stride;
+      Copy = To.Stride > 0 && To.dense() && To.Stride == From.Stride && To.Hi - To.Lo == To.Stride && From.Hi - From.Lo == To.Stride;
     }
     // What has to be put right after the last fast turn.
     for (const Cell &C : W.Cells) {
@@ -2276,14 +2340,11 @@ struct Summary {
     // A stream that is read and written: later turns must not read what earlier ones wrote.
     for (auto &[X, At] : Where) {
       const Stream &S = Streams[At.first];
-      if (!S.Writes)
-        continue;
-      auto &List = find_if(Outs, [&, I = At.first](auto &Y) { return Y.first == I; })->second;
-      int64_t Lo = List.front().Off, Hi = Lo + std::abs(S.Stride), A = At.second, B = A + X->W / 8;
-      bool Ok = S.Stride > 0 ? A + S.Stride >= Hi : B + S.Stride <= Lo;
-      if (!Ok)
+      if (any_of(S.Put, [&, X = X, Off = At.second](const Span &Y) { return readsBack(Y, {Off, int64_t(X->W / 8)}, S.Stride); }))
         return no("reads what an earlier turn wrote");
     }
+    if (any_of(Streams, [](const Stream &X) { return std::abs(X.Stride) > kLongestStep; }))
+      return no("steps that are too long");
     for (const Guard &G : Count)
       if (G.Kind == Guard::Fact && !countable(G))
         return no("an exit whose turn cannot be computed");
@@ -2398,16 +2459,22 @@ struct Summary {
     return A && B && (A->second.isZero() || B->second.isZero());
   }
 
-  // How each stream is read and written, by its smallest element.
+  // How each stream is read and written, by its smallest element. The one of the two that costs more.
   SmallVector<StreamAccessPlan, 8> access() const {
-    SmallVector<unsigned, 8> Least(Streams.size(), ~0u);
+    SmallVector<std::array<unsigned, 2>, 8> Least(Streams.size(), {~0u, ~0u}); // read, written
     for (auto &[X, At] : Where)
-      Least[At.first] = std::min(Least[At.first], X->W / 8);
+      Least[At.first][0] = std::min(Least[At.first][0], X->W / 8);
     for (auto &[S, List] : Outs)
-      Least[S] = std::min(Least[S], List[0].Val->W / 8);
+      for (const Out &X : List)
+        Least[S][1] = std::min(Least[S][1], X.Val->W / 8);
     SmallVector<StreamAccessPlan, 8> R;
-    for (unsigned I = 0; I < Streams.size(); ++I)
-      R.push_back(accessPlan(I, Streams[I], Least[I]));
+    for (unsigned I = 0; I < Streams.size(); ++I) {
+      StreamAccessPlan P = classifyAccess(I, Streams[I], std::min(Least[I][0], Least[I][1]), /*Write=*/false);
+      for (bool Write : {false, true})
+        if (Least[I][Write] != ~0u)
+          P.Strategy = std::max(P.Strategy, classifyAccess(I, Streams[I], Least[I][Write], Write).Strategy);
+      R.push_back(P);
+    }
     return R;
   }
 
@@ -2812,23 +2879,20 @@ struct Lanes {
     for (auto &[Off, X] : Need)
       Low = std::min(Low, Off), High = std::max(High, Off + X->W / 8 + (W - 1) * Step);
     SmallVector<std::pair<int64_t, N>, 8> Rest;
-    bool Far = false;
     for (auto &[Off, X] : Need) {
-      if (StreamAccessPlan P = accessPlan(I, St, X->W / 8); P.Strategy != AccessStrategy::Contiguous) {
-        Far |= P.Strategy == AccessStrategy::GatherScatter;
+      const AccessStrategy How = classifyAccess(I, St, X->W / 8, /*Write=*/false).Strategy;
+      if (How == AccessStrategy::FrameWeave)
         Rest.push_back({Off, X});
+      if (How == AccessStrategy::GatherScatter && !gather(Base, Step, {Off, X}))
+        return false;
+      if (How != AccessStrategy::Contiguous)
         continue;
-      }
       Value *V = bytes(at(Base, Step > 0 ? Off : Off + (W - 1) * Step), W * Width);
       if (!V)
         return false;
       V = B.CreateBitCast(whole(X) ? V : solid(V), vec(B, W, X->W));
       Fetched[X] = Step > 0 ? V : B.CreateVectorReverse(V);
     }
-    if (Rest.empty())
-      return true;
-    if (Far)
-      return gather(I, Rest);
     for (unsigned From = 0; From < Rest.size();) {
       int64_t Lo = Rest[From].first, Hi = Lo;
       unsigned To = From;
@@ -2842,9 +2906,44 @@ struct Lanes {
     }
     return true;
   }
-  // EXTENSION POINT: vpgatherdd, vpgatherdq, or small loads put together. Whoever fills it in has to put a value of W lanes into `Fetched` for each
-  // of these loads, and teach tools/pare_opt_x86_ext/machine.py what the instructions mean.
-  bool gather(unsigned, ArrayRef<std::pair<int64_t, N>>) { return no("parts of large or backward elements"); }
+  // One number of each turn, and no byte beside it. Numbers of 4 and 8 bytes come with vpgatherdd and vpgatherdq, 32 bytes at a time, and smaller
+  // ones with a load each. tools/pare_opt_x86_ext/strided_isa.py has the meaning of the first two.
+  bool gather(Value *Base, int64_t Step, std::pair<int64_t, N> Need) {
+    auto [Off, X] = Need;
+    const unsigned Size = X->W / 8;
+    if (loose()) // a turn that the loop never gets to may lie in a page that is not there
+      return no("parts of large or backward elements");
+    if (Size > std::abs(Step))
+      return no("an element that is larger than a step");
+    if (X->W % 8 || !isPowerOf2_32(Size) || Size > 8)
+      return no("an element of an odd size");
+    if (Size < 4 || !whole(X)) {
+      Value *V = PoisonValue::get(vec(B, W, X->W));
+      for (unsigned L = 0; L < W; ++L) {
+        Value *P = at(Base, Off + L * Step);
+        Value *One = whole(X) ? B.CreateAlignedLoad(B.getIntNTy(X->W), P, Align(1)) : B.CreateBitCast(solid(B.CreateAlignedLoad(vec(B, Size, 8), P, Align(1))), B.getIntNTy(X->W));
+        V = B.CreateInsertElement(V, One, L);
+      }
+      Fetched[X] = V;
+      return true;
+    }
+    const unsigned Each = std::min(W, 32 / Size);
+    Type *Some = vec(B, Each, X->W);
+    SmallVector<Constant *, 8> Far;
+    for (unsigned L = 0; L < Each; ++L)
+      Far.push_back(ConstantInt::getSigned(B.getInt32Ty(), L * Step));
+    const Intrinsic::ID Id = Size == 8 ? Intrinsic::x86_avx2_gather_d_q_256 : Each == 8 ? Intrinsic::x86_avx2_gather_d_d_256 : Intrinsic::x86_avx2_gather_d_d;
+    SmallVector<Value *, 8> Parts;
+    for (unsigned L = 0; L < W; L += Each)
+      Parts.push_back(B.CreateIntrinsic(Id, {}, {Constant::getNullValue(Some), at(Base, Off + L * Step), ConstantVector::get(Far), Constant::getAllOnesValue(Some), B.getInt8(1)}));
+    Fetched[X] = Parts.size() == 1 ? Parts[0] : concatenateVectors(B, Parts);
+    return true;
+  }
+  bool gatherAll(Value *Base, int64_t Step, ArrayRef<std::pair<int64_t, N>> Need, const char *Else) {
+    if (loose())
+      return no(Else);
+    return all_of(Need, [&](const auto &X) { return gather(Base, Step, X); });
+  }
   bool frame(Value *Base, int64_t Lo, unsigned Span, unsigned Step, ArrayRef<std::pair<int64_t, N>> Need) {
     unsigned E = 8;
     for (auto &[Off, X] : Need)
@@ -2855,13 +2954,13 @@ struct Lanes {
     unsigned P = PowerOf2Ceil(Step), Count = P / E, Total = (W - 1) * Step + Span;
     bool Wide = W * E == 32, Narrow = W * E == 16, Whole = all_of(Need, [&](auto &X) { return whole(X.second); });
     if (Count == 1)
-      return no("an element with a gap behind it");
+      return gatherAll(Base, Step, Need, "an element with a gap behind it");
     SmallVector<Value *, 16> Units(Count, nullptr);
     if ((Wide || Narrow) && P <= 16) {
       // Half a register holds 16 / P turns. In wide registers the upper halves hold the second half of the turns.
       unsigned T = 16 / P, Regs = Count;
       if (Total < 16)
-        return no("a short block");
+        return gatherAll(Base, Step, Need, "a short block");
       SmallVector<Value *, 16> R;
       auto Lane = [&](unsigned C) -> Value * {
         int64_t A = C * T * Step, Shift = std::max<int64_t>(A + 16 - Total, 0);
@@ -2892,7 +2991,7 @@ struct Lanes {
         U = B.CreateBitCast(U, vec(B, W, 8 * E));
     } else {
       if (P > 8)
-        return no("frames of 16 bytes in a block of this size");
+        return gatherAll(Base, Step, Need, "frames of 16 bytes in a block of this size");
       Value *V = bytes(at(Base, Lo), Total);
       if (!V)
         return false;
@@ -3096,18 +3195,26 @@ struct Lanes {
         return false;
     return true;
   }
+  // Each number of each turn by itself. What lies between them may belong to another thread, so it is not enough to write back what was there: no
+  // vector is stored here, and no vpmaskmov either.
+  bool scatter(Value *Base, int64_t Step, ArrayRef<Out> List, ArrayRef<Value *> V) {
+    for (unsigned L = 0; L < W; ++L)
+      for (unsigned K = 0; K < List.size(); ++K) // how the program's own store is aligned is not known here, and 1 divides everything
+        B.CreateAlignedStore(B.CreateExtractElement(V[K], L), at(Base, List[K].Off + L * Step), Align(1));
+    return true;
+  }
   bool put(unsigned I, ArrayRef<Out> List, SmallVector<Value *, 8> V) {
     int64_t Step = S.Streams[I].Stride, Lo = List[0].Off;
     Value *Base = Stream(I);
     unsigned Width = std::abs(Step), E = List[0].Val->W / 8, P = PowerOf2Ceil(Width), Count = P / E;
     auto Store = [&](Value *X, int64_t Off) { B.CreateAlignedStore(X, at(Base, Lo + Off), Align(1)); };
-    const AccessStrategy How = accessPlan(I, S.Streams[I], E).Strategy;
+    const AccessStrategy How = classifyAccess(I, S.Streams[I], E, /*Write=*/true).Strategy;
     if (How == AccessStrategy::Contiguous) {
       Store(Step > 0 ? V[0] : B.CreateVectorReverse(V[0]), Step > 0 ? 0 : (W - 1) * Step);
       return true;
     }
     if (How == AccessStrategy::GatherScatter)
-      return no("writes large or backward elements in parts");
+      return scatter(Base, Step, List, V);
     unsigned T = 16 / P, Total = W * Width;
     SmallVector<Value *, 32> Parts; // 16 bytes each, in the order of the turns
     if (W * E == 32 || W * E == 16) {
@@ -3216,9 +3323,11 @@ Value *turnsUntil(IR &B, Scalars &At, const Guard &G) {
   return DC.isNegative() ? Upto(Has, VC, -DC) : Upto(Has, B.CreateSub(VA, VC), DC);
 }
 
-// The turns that all counting conditions allow. The clamp keeps sizes from wrapping.
+// The turns that all counting conditions allow. The clamp keeps sizes from wrapping: all steps together are less than 2^63 bytes.
 Value *turnsOf(IR &B, const Summary &S, Scalars &At) {
-  Value *Turns = B.getInt64(int64_t(1) << 56);
+  const bool Long = any_of(S.Streams, [](const Stream &X) { return std::abs(X.Stride) > 64; });
+  static_assert(kLongestStep <= 1 << 12);
+  Value *Turns = B.getInt64(int64_t(1) << (Long ? 50 : 56));
   for (const Guard &G : S.Count)
     Turns = B.CreateBinaryIntrinsic(Intrinsic::umin, Turns, turnsUntil(B, At, G));
   return Turns;
@@ -3316,6 +3425,8 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
   }
   Least = std::max<int64_t>(Least, Width ? Width : 16); // a block needs as many, and the copy kernel was measured from there on
 
+  // With other loops around, the block goes into a function of its own.
+  const bool Far = Width && Site.LI.getLoopsInPreorder().size() > 1;
   BasicBlock *H = L.getHeader(), *Test = L.getLoopPreheader();
   if (!Test)
     Test = SplitEdge(L.getLoopPredecessor(), H);
@@ -3366,6 +3477,7 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
 
   B.SetInsertPoint(Enter);
   Value *Done; // turns
+  BasicBlock *Last = End;
   if (!Width) {
     Value *To = Here.ptr(T.plus(S.Streams[S.Outs[0].first].Root, S.Streams[S.Outs[0].first].Lo));
     B.CreateCall(detail::copyKernel(*F.getParent()), {To, Asked.Distance, Asked.Size});
@@ -3414,8 +3526,12 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
       Time = Here;
       IR Q(Leave);
       Q.SetCurrentDebugLocation(Loc);
-      Q.CreateCondBr(Q.CreateICmpEQ(K, Q.getInt64(0)), Rest, End);
-      Skip(Leave);
+      if (Far) { // one way out is enough, and whoever calls asks if a turn was done
+        Q.CreateBr(End);
+      } else {
+        Q.CreateCondBr(Q.CreateICmpEQ(K, Q.getInt64(0)), Rest, End);
+        Skip(Leave);
+      }
     }
     Lanes Do(Setup, V, S, Width, [&](N X) { return Fix(X); },
              [&](unsigned I) { return V.CreateGEP(V.getInt8Ty(), Base[I], V.CreateMul(Time, V.getInt64(S.Streams[I].Stride))); },
@@ -3439,6 +3555,20 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
     for (BasicBlock *P : predecessors(End))
       Sum->addIncoming(P == Latch->getParent() ? Next : K, P);
     Done = Sum;
+    if (Far) { // the state is computed out here, so that the number of turns is the only thing that the block hands over
+      Last = New("evis.after");
+      Last->moveBefore(Rest);
+      B.CreateBr(Last);
+      B.SetInsertPoint(Last);
+      if (Leave) {
+        BasicBlock *Some = New("evis.state");
+        Some->moveBefore(Rest);
+        B.CreateCondBr(B.CreateICmpEQ(Done, B.getInt64(0)), Rest, Some);
+        Skip(Last);
+        Last = Some;
+        B.SetInsertPoint(Last);
+      }
+    }
   }
 
   // The state after `Done` >= 1 turns is what turn Done - 1 leaves behind.
@@ -3460,7 +3590,7 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
       if (P->getType()->isFloatingPointTy())
         V = B.CreateBitCast(V, P->getType());
     }
-    M->addIncoming(V, End);
+    M->addIncoming(V, Last);
   }
   for (auto &[V, P] : Stores)
     B.CreateAlignedStore(V, P, Align(1));
@@ -3474,6 +3604,18 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
   Mark->eraseFromParent();
   // The rest of the turns stay with this loop, and LLVM may do with it what it likes. Only nobody should lower it for a second time.
   LoopGuard::markLoweredLoop(L, /*DisableVectorize=*/false, /*DisableUnroll=*/false, /*AlignBytes=*/0);
+  if (Far) {
+    SmallVector<BasicBlock *, 8> Blocks;
+    for (BasicBlock &X : make_range(Enter->getIterator(), std::next(End->getIterator())))
+      Blocks.push_back(&X);
+    DominatorTree Tree(F);
+    OutlineOptions O;
+    O.Suffix = "evis.vec_lanes";
+    O.PreserveMost = true;
+    const OutlineResult Own = Outliner::extractRegion(F, Blocks, Tree, O); // if LLVM cannot, the block stays where it is, and is as right there
+    if (Own.Fn && (verifyFunction(F, &errs()) || verifyFunction(*Own.Fn, &errs())))
+      report_fatal_error(Twine("evis vec: broken IR after a block has left ") + F.getName());
+  }
   return true;
 }
 
@@ -3662,8 +3804,12 @@ public:
         Turns[Turn] = json::Object{{"blocks", std::move(Ks)}, {"text", S->Text}, {"lanes", entrance(K, *S, true, Name + "_lanes")}, {"copy", S->Copy ? entrance(K, *S, false, Name + "_copy") : json::Value(nullptr)}};
       }
       json::Array Access;
-      for (const StreamAccessPlan &P : S->access())
-        Access.push_back(json::Object{{"stream", int64_t(P.StreamIndex)}, {"stride", P.StrideBytes}, {"span", int64_t(P.SpanBytes)}, {"strategy", name(P.Strategy)}});
+      for (const StreamAccessPlan &P : S->access()) {
+        json::Array Put; // what a turn writes, without what lies between
+        for (const Span &X : S->Streams[P.StreamIndex].Put)
+          Put.push_back(json::Array{X.Off, X.Bytes});
+        Access.push_back(json::Object{{"stream", int64_t(P.StreamIndex)}, {"stride", P.StrideBytes}, {"span", int64_t(P.SpanBytes)}, {"strategy", name(P.Strategy)}, {"writes", std::move(Put)}});
+      }
       O["access"] = std::move(Access);
       O["turn"] = Turn, O["steps"] = int64_t(S->Executed), O["forks"] = int64_t(S->Forks), O["about"] = S->describe(Names);
       Mine.push_back({L->getHeader(), std::move(O)});
