@@ -94,7 +94,8 @@ PLUGINS = {
 
 # libevis.so does what these say and does not listen to the names of the older plugins. `--env` can say something else.
 LIBEVIS = {"EVIS_LEGACY_ENV": "0", "EVIS_ENGINES": "all"}
-PART = 1  # of `part_key`. One more if `part_of_survey` leaves out something else
+PART = 2  # of `part_key`. One more if `part_of_survey` leaves out something else
+ENOUGH = 10  # entries of a plan. If not one of so many is carried out, something is wrong, see `carried_out`
 LIBEVIS_PLAN = {"EVIS_ANTI_SLP": "auto"}  # as evis_cli/driver.py: SLP is tried on a copy before a function goes without it
 
 
@@ -363,13 +364,11 @@ def contents(folder):
 
 @functools.lru_cache(None)
 def planner_code():
-    """Everything in this checkout that decides what a plan says: planners, provers, the arbiter, and the sources of the plugins, which some of them read.
-    The benchmarks have no say, and the blind ones among them are not to be opened."""
-    tools, native = ROOT / "tools", ROOT / "llvm-plugin"
-    some = [f for d in tools.glob("pare_*") if d.name != BENCH.name for f in (d.rglob("*.py") if d.is_dir() else (d,)) if f.suffix == ".py"]
-    some += [f for d in ("evis_opt", "evis_contract", "evis_cache", "evis_accel") for f in (tools / d).rglob("*.py")] + [tools / "evis_cli/driver.py"]
-    some += [f for f in native.rglob("*") if f.suffix in (".cpp", ".h", ".inc", ".sh")]
-    return digest([(str(f.relative_to(ROOT)), sha256(f)) for f in sorted(some)])
+    """Everything in this checkout that decides what a plan says: planners, provers and the arbiter, as far as evis_opt loads them, and the few things that they
+    read from the sources of the plugins (evis_opt/_context.py: `sources`, `native`). A tool that no planner loads does not count, nor does a plugin
+    of an earlier wave or a script. The benchmarks have no say, and the blind ones among them are not to be opened."""
+    from evis_opt import _context
+    return digest([(str(f.relative_to(ROOT)), sha256(f)) for f in _context.sources(root=ROOT)], _context.native())
 
 
 def plan_key(command, contracts, survey, plugin, origin=None):
@@ -413,9 +412,11 @@ def part_of_survey(contracts, survey, modules, only, out):
                 shutil.copy(f, to)  # blocks of code. Who uses them is in the .json next to it
             else:
                 m = json.loads(f.read_text(encoding="utf-8"))
-                for k in ("functions", "holes"):
-                    if m.get(k):
-                        m[k] = {name: x for name, x in m[k].items() if name in functions}
+                every = set(m.get("functions") or ())
+                if m.get("functions"):
+                    m["functions"] = {name: x for name, x in m["functions"].items() if name in functions}
+                if m.get("holes"):  # these are about the constants of the module, and go by their names
+                    m["holes"] = {name: x for name, x in m["holes"].items() if name in functions or name not in every}
                 if m.get("loops"):
                     m["loops"] = [x for x in m["loops"] if x.get("function") is None or x["function"] in functions]
                     if m.get("turns"):
@@ -450,7 +451,7 @@ def remembered(*a, **k):
     return out
 _context.remembered = remembered
 code = plan.main(sys.argv[1:])
-if any(late):
+if any(late) or getattr(_context, "LATE", None):
     Path(sys.argv[3] + ".late").touch()
 sys.exit(code)
 """
@@ -689,7 +690,8 @@ class Cache:
 
     def _finish(self, part, target, stderr, seconds, **more):
         os.link(target / TRIPLE / "release/workloads", part / "workloads")
-        return {"sha256": sha256(part / "workloads"), "cargo_seconds": round(seconds, 1), "compiled": len(re.findall(r"^\s+Compiling ", stderr, re.M)), **more}
+        refused = sorted(set(re.findall(r"evis: .*plan refused.*", stderr)))  # the plugin says this once, to stderr, and compiles plain code
+        return {"sha256": sha256(part / "workloads"), "cargo_seconds": round(seconds, 1), "compiled": len(re.findall(r"^\s+Compiling ", stderr, re.M)), **({"refused": refused} if refused else {}), **more}
 
     def plain(self, split, flavour, workers=1, pool=None):
         """The program without a plugin. Its target folder stays, as a seed for the arms."""
@@ -769,7 +771,7 @@ class Cache:
             (part / "orders").mkdir(exist_ok=True)
             os.link(f, part / "orders" / f.name)
         about = self.about(seed)
-        return {"sha256": about["sha256"], "cargo_seconds": 0.0, "compiled": 0, "flavour": about["flavour"]}
+        return {"sha256": about["sha256"], "cargo_seconds": 0.0, "compiled": 0, "flavour": about["flavour"], **({"refused": about["refused"]} if about.get("refused") else {})}
 
     def _after(self, part, origin, plain, copied):
         """The packages that were compiled for the arm in `part`. Of all others the plugins say nothing this time, so what they said before is taken over."""
@@ -862,6 +864,34 @@ class Cache:
         for f in sorted(entry.glob("log*.jsonl")):
             rows = [json.loads(x) for x in f.read_text(errors="replace").splitlines() if x.startswith("{")]
             out[f.stem] = dict(collections.Counter(f"{r.get('kind', '?')} {r.get('action', '?')}" + (f": {r['why']}" if r.get("why") else "") for r in rows).most_common())
+        return out
+
+    def carried_out(self, split, flavour, arm, entry):
+        """[what is wrong] with an arm whose plan did nothing. A plugin that refuses a plan says so on stderr and compiles plain code, and such an arm looks like
+        one that wins nothing. It is asked about the arm as it lies there, so also about one that an earlier run has made.
+
+        Only entries for packages that get the plugin count. What the plugin says about SLP does not: with EVIS_ANTI_SLP=auto it says that without any plan."""
+        from evis_cli import driver
+        from evis_opt import plan_schema
+        out = [f"{split} {flavour}: {x}" for x in self.about(entry).get("refused", ())]
+        for i, p in enumerate(arm.plugins):
+            path = entry / f"plan{i}.json"
+            if stem(p) != "libevis" or not path.exists():
+                continue
+            plan = plan_schema.read_plan(path)
+            entries = [e for section, _, e in plan_schema.entries_of(plan) if section != "stage3_anti_slp"]
+            if arm.only is not None:
+                functions, modules = self.functions(split, flavour, p), self.modules(split, flavour)
+                if functions is None:
+                    continue  # nobody can tell which of them are about these packages
+                inside = lambda e: any(modules.get(m) is None or modules[m] in arm.only for m in ([e["module"]] if "module" in e else functions.get(e.get("function"), ())))  # noqa: E731
+                entries = [e for e in entries if inside(e)]
+            log = entry / f"log{i}.jsonl"
+            rows = [json.loads(x) for x in log.read_text(errors="replace").splitlines() if x.startswith("{")] if log.exists() else []
+            done = sum(r.get("engine") != "anti_slp" and r.get("action") in driver.DONE for r in rows)
+            done += sum(what == "applied" for r in rows if isinstance(r.get("hints"), list) for _, what in r["hints"])
+            if len(entries) >= ENOUGH and not done:
+                out.append(f"{split} {flavour}: {Path(p).name} carried out 0 of {len(entries)} entries of its plan, so these numbers are those of plain code")
         return out
 
     def relink(self, entry, seed, threads=1):

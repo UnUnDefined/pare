@@ -13,7 +13,8 @@ more than 1 is better. A result that differs from the plain one in a single bit 
     --plugin SO      an LLVM plugin, may be repeated: libevis.so or one of the libpare_*.so
     --plan FILE      its plan, as many as there are plugins that take one, in the same order. {split} and {flavour} in the path are filled in
     --flags="..."    more flags for rustc (the = is needed), --env K=V more environment for it, may be repeated
-    --splits, --only, --profile    which workloads. A part of a name is enough for --only, if it fits only one
+    --splits, --only, --profile, --tier    which workloads, and with several of these only those that are in all. A part of a name is enough for --only, if it fits only one
+    --tier LIST      active, val, mastered, floor, regression (the last two together) or all, as corpus_tiers.json sorts the workloads. For daily work: --tier active
     --steps LIST     build,count,time,report if not given. `survey` and `plan` can be put in front: contracts and surveys from the cache, then
                      the planner of the plugin (or --planner CMD with {contracts} {survey} {plan} {workers} {split} {flavour} in it). Plans are
                      kept as well, but not those of --planner, and none with EVIS_NO_PROOF_CACHE=1 or EVIS_FRESH=1. With --only or --profile a
@@ -25,7 +26,10 @@ more than 1 is better. A result that differs from the plain one in a single bit 
                      Says so if a quick run made another program from the same plugin and plan
     --mode final     the alignment that users get, 24 orders, processor 0, and it waits for a quiet machine. Leaves nothing out, as with --force-all
     --workers N      compilers and Callgrinds at once (EVIS_WORKERS, else 1). Both use 6 at most, the clock always runs alone. Planners share them: only plans
-                     that are missing get any, two workers or more for each planner, and the split that takes longest starts first
+                     that are missing get any, two workers or more for each planner, and the split that takes longest starts first. The two builds of a split are
+                     planned one after the other: what was found out about a loop in the first one is not asked again in the second
+    --allow-zero-lowered    return 0 although the plugin refused a plan, or carried out nothing of it. Without this the report begins with an error, and
+                     the return code is 3. A plan for another build of libevis.so ends the run before anything is compiled, with or without it
     --all-crates     with --only or --profile the plugins only see the packages that the chosen workloads can run. This gives them all packages
     --fresh          use nothing from the cache and leave nothing in it
 
@@ -40,6 +44,7 @@ gives the median of all but the first (two workloads cannot repeat and give thei
 """
 import argparse
 import contextlib
+import functools
 import json
 import math
 import os
@@ -87,8 +92,24 @@ PLANNERS = {
 }
 
 
-def choose(splits, only=(), profile=None):
-    """[Workload], in the order of the catalog."""
+TIERS = ("active_train", "holdout_val", "mastered", "floor_locked")
+ALIASES = {"active": TIERS[:1], "val": TIERS[1:2], "floor": TIERS[3:], "regression": TIERS[2:], "all": TIERS, **{t: (t,) for t in TIERS}}
+TRIMMED = {"crc_frames", "crc_sliced"}  # so much faster that the mean of Val-2 says little about the others. `trimmed_val2` is without them
+
+
+@functools.lru_cache(None)
+def tiers():
+    """{workload: its row in corpus_tiers.json}. The file has to name every workload once, with its split, and no others."""
+    path = Path(__file__).with_name("corpus_tiers.json")
+    rows, known = json.loads(path.read_text(encoding="utf-8"))["workloads"], dc.catalog()
+    bad = sorted(rows.keys() ^ known.keys()) + [n for n, r in rows.items() if n in known and (r["split"] != known[n].split or r["tier"] not in TIERS)]
+    if bad:
+        raise SystemExit(f"{path}: wrong or missing: {', '.join(bad)}")
+    return rows
+
+
+def choose(splits, only=(), profile=None, tier=()):
+    """[Workload], in the order of the catalog. `tier`: words from ALIASES, nothing means all."""
     known = dc.catalog()
     bad = [s for s in splits if s not in dc.SPLITS]
     if bad:
@@ -102,6 +123,11 @@ def choose(splits, only=(), profile=None):
                 raise SystemExit(f"--only {word}: " + (f"fits {', '.join(hits)}" if hits else "there is no such workload"))
             picked.add(hits[0])
         names &= picked
+    if tier:
+        if bad := [t for t in tier if t not in ALIASES]:
+            raise SystemExit(f"--tier: {', '.join(bad)}? There are {', '.join(ALIASES)}")
+        wanted = {t for word in tier for t in ALIASES[word]}
+        names &= {n for n, r in tiers().items() if r["tier"] in wanted}
     out = [w for n, w in known.items() if n in names and w.split in splits]
     if not out:
         raise SystemExit("no workload is in all of what was asked for")
@@ -146,7 +172,8 @@ class Run:
         self.splits = [s for s in dc.SPLITS if any(w.split == s for w in chosen)]
         self.clock = CLOCK[a.mode]
         self.flavours = [f for f, step in (("count", "count"), (self.clock["flavour"], "time")) if step in a.steps or a.build_all]
-        self.phases, self.rows, self.wrong = {}, {w.name: {"split": w.split, "crate": w.crate} for w in chosen}, []
+        self.phases, self.rows, self.wrong = {}, {w.name: {"split": w.split, "tier": tiers().get(w.name, {}).get("tier"), "crate": w.crate} for w in chosen}, []
+        self.errors = []  # why the numbers may say nothing about the plugin
         self.entries, self.plugins, self.links, self.notes = {}, [cache.keep(p) for p in a.plugin], [], []
         self.force = a.force_all or a.mode == "final"  # nothing is left out, and nothing that is known is used
         if self.force:
@@ -187,6 +214,20 @@ class Run:
         if r.returncode:
             raise SystemExit(r.stderr[-4000:])
         return self.cache.keep(r.stdout.strip())
+
+    def preflight(self, plans=False):
+        """Does every libevis.so go with the digests that its plans are made for, and with the plans that are there? A tenth of a second, instead of a scorecard
+        of plain code after ten minutes."""
+        from evis_cli import driver
+        for i, p in enumerate(self.plugins):
+            if dc.stem(p) == "libevis":
+                arm = dc.Arm((), tuple(self.plans))
+                files = [arm.plan(i, s, flavour) for s in self.splits for flavour in self.flavours] if plans else []
+                try:
+                    for f in {f: None for f in files if f} or [None]:
+                        driver.verify_plugin_digests(p, f, origin=self.a.plugin[i])
+                except driver.Failed as e:
+                    raise SystemExit(f"nothing was compiled: {e}") from e
 
     # -- the steps
 
@@ -233,25 +274,32 @@ class Run:
         for g in known:
             said.update(self.one_plan(*g, 1, kept))
         if missing:
-            missing, free = ds.longest_first(missing, lambda g: PLANNING[g[1][0][2]]), queue.SimpleQueue()
-            each = shares(len(missing), self.a.workers)
+            # The two flavours of a split have the same loops, and the planner of libevis.so keeps what it found out about each. Side by side both would ask
+            # everything, so one waits for the other: first the one that is timed, which has all instructions of this processor.
+            chains = {}
+            for g in missing:
+                i, _, split, flavour, *_ = g[1][0]
+                chains.setdefault((i, split) if kept and dc.stem(self.plugins[i]) == "libevis" else (i, split, flavour), []).append(g)
+            chains = ds.longest_first([sorted(c, key=lambda g: g[1][0][3] == "count") for c in chains.values()], lambda c: PLANNING[c[0][1][0][2]])
+            free, each = queue.SimpleQueue(), shares(len(chains), self.a.workers)
             for n in each:
                 free.put(n)
 
-            def one(g):
+            def one(chain):
                 n = free.get()
                 try:
-                    return self.one_plan(*g, n, kept)
+                    with tempfile.TemporaryDirectory(prefix="chain-", dir=OUT / "plans") as both:  # see _context.py: _unfinished
+                        return {k: x for g in chain for k, x in self.one_plan(*g, n, kept, both if len(chain) > 1 else None).items()}
                 finally:
                     free.put(n)
             with ThreadPoolExecutor(len(each)) as pool:
-                for rows in pool.map(one, missing):
+                for rows in pool.map(one, chains):
                     said.update(rows)
         self.notes += [f"plan {j[2]} {j[3]} {dc.stem(self.plugins[j[0]])}: {said[j[:4]]}" for j in jobs]
 
-    def one_plan(self, key, jobs, only, workers, kept):
+    def one_plan(self, key, jobs, only, workers, kept, chain=None):
         """The plan that all of `jobs` need, put where each of them looks for it. {job: what the planner said, and whether this time}
-        `only`: the packages that it is about, None for the whole split."""
+        `only`: the packages that it is about, None for the whole split. `chain`: a folder for what only the other build of this run may use."""
         i, command, split, flavour, contracts, survey = jobs[0]
         name, asked = dc.stem(self.plugins[i]), []
 
@@ -262,6 +310,9 @@ class Run:
         def ask(folder, contracts, survey):
             values = {"python": sys.executable, "watched": dc.WATCHED, "contracts": contracts, "survey": survey, "plan": folder / "plan.json", "workers": workers, "split": split, "flavour": flavour}
             env = {**os.environ, **dict.fromkeys(("EVIS_WORKERS", "PARE_WORKERS", "PARE_JOBS"), str(workers))}  # the gate has put the number for all planners there
+            env.pop("EVIS_DEV84_CHAIN", None)
+            if chain:
+                env["EVIS_DEV84_CHAIN"] = chain
             if name == "libevis":
                 env["EVIS_PLUGIN"] = str(Path(self.a.plugin[i]).resolve())  # its digests lie next to the original
             r = subprocess.run([w.format(**values) for w in shlex.split(command)], cwd=ROOT, capture_output=True, text=True, env=env)
@@ -292,6 +343,7 @@ class Run:
     def build(self):
         jobs = ds.longest_first([(s, f) for f in self.flavours for s in self.splits], lambda j: SECONDS[j[0]])
         most = min(self.a.workers, MOST_COMPILERS)
+        self.preflight(plans=True)
 
         def one(job):
             s, f = job
@@ -309,6 +361,11 @@ class Run:
                 print(f"  {job[0]} {job[1]}: {len(about['rebuilt'])} packages compiled, from {'an earlier arm' if about['seed'] != 'plain' else 'the plain program'}, {about['build_seconds']} s")
             for log, said in self.cache.said_by_plugins(arm).items():
                 self.notes.append(f"{job[0]} {job[1]} {log.replace('log', 'plugin ')}: " + (", ".join(f"{n} x {k}" for k, n in list(said.items())[:8]) or "nothing done"))
+            if arm != plain and any(dc.stem(p) == "libevis" for p in self.plugins):
+                self.errors += self.cache.carried_out(*job, self.arm(job[0]), arm)
+        for x in self.errors:
+            print(f"ERROR: {x}", file=sys.stderr, flush=True)
+        self.notes += [f"ERROR: {x}" for x in self.errors]
 
     def rebuilt(self):
         """Workloads with a package that was compiled in this run, besides the program itself, which always is."""
@@ -477,13 +534,15 @@ class Run:
                     "changed": sum(r.get("prev_ir") != r.get("new_ir") for r in rows), "faster": sum(faster(r) for r in rows), "slower": sum(slower(r) for r in rows)}
         means = {s: summary([r for r in self.rows.values() if r["split"] == s]) for s in self.splits}
         means["all"] = summary(list(self.rows.values()))
-        about = {"mode": self.a.mode, "profile": self.a.profile, "steps": self.a.steps, "workers": self.a.workers, "plugins": [{"name": p.name, "sha256": dc.sha256(p)} for p in self.plugins], "plans": self.plans,
+        groups = {t: [r for r in self.rows.values() if r["tier"] == t] for t in TIERS} | {"trimmed_val2": [r for n, r in self.rows.items() if r["split"] == "val2" and n not in TRIMMED]}
+        means["by_tier"] = {t: summary(rows) for t, rows in groups.items() if rows}
+        about = {"mode": self.a.mode, "profile": self.a.profile, "tier": self.a.tier, "steps": self.a.steps, "workers": self.a.workers, "plugins": [{"name": p.name, "sha256": dc.sha256(p)} for p in self.plugins], "plans": self.plans,
                  "flags": self.a.flags, "env": self.a.env, "rustc": dc.rustc_version().splitlines()[0], "valgrind": dc.valgrind_version(), "processor": dc.processor(), "flavours": {f: dc.FLAVOURS[f] for f in self.flavours}}
         selection = {"force_all": self.force, "rebuilt": sorted(self.rebuilt()) if self.packages else [], "packages": {" ".join(k): v for k, v in self.packages.items()}}
         for step in ("count", "time"):
             if by := [r[f"{step}_by"] for r in self.rows.values() if f"{step}_by" in r]:
                 selection[step] = {k: by.count(k) for k in ("measured", "unchanged_by_sha", "cached_by_sha")}
-        return {"schema": "evis.dev84.v1", "about": about, "selection": selection, "machine": getattr(self, "machine", None), "phases": self.phases, "means": means, "wrong": self.wrong, "notes": self.notes, "workloads": self.rows}
+        return {"schema": "evis.dev84.v1", "about": about, "selection": selection, "machine": getattr(self, "machine", None), "phases": self.phases, "means": means, "errors": self.errors, "wrong": self.wrong, "notes": self.notes, "workloads": self.rows}
 
 
 def faster(r):
@@ -514,12 +573,19 @@ def markdown(r):
     """The same for people. Rows sorted by what was won, the best first."""
     about, means = r["about"], r["means"]
     what = ", ".join([p["name"] for p in about["plugins"]] + ([about["flags"]] if about["flags"] else []) + about["env"]) or "nothing, plain against plain"
-    out = [f"# dev84: {means['all']['workloads']} workloads, mode {about['mode']}" + (f", {about['profile']}" if about["profile"] else ""), "", f"Changed: {what}", "",
+    out = [f"# dev84: {means['all']['workloads']} workloads, mode {about['mode']}" + (f", {about['profile']}" if about["profile"] else "") + (f", tier {about['tier']}" if about.get("tier") else ""), ""]
+    if r.get("errors"):
+        out += ["> **ERROR: THIS IS NO SCORECARD OF THE PLUGIN.** It refused a plan or carried out nothing of it, and what was measured is plain code.", ">"] + [f"> - {x}" for x in r["errors"]] + [""]
+    out += [f"Changed: {what}", "",
            "`prev` is plain rustc, `newest` has the change. x is prev / newest: more than 1 is better.", ""]
-    out += ["| split | workloads | instructions | time | other count | faster | slower |", "|---|---:|---:|---:|---:|---:|---:|"]
     show = lambda x: f"x{x:.4f}" if x else "-"  # noqa: E731
-    for s, m in means.items():
-        out.append(f"| {s} | {m['workloads']} | {show(m['instructions'])} | {show(m['time'])} | {m['changed'] if m['instructions'] else '-'} | {m['faster'] if m['time'] else '-'} | {m['slower'] if m['time'] else '-'} |")
+
+    def table(name, rows):
+        head = [f"| {name} | workloads | instructions | time | other count | faster | slower |", "|---|---:|---:|---:|---:|---:|---:|"]
+        return head + [f"| {s} | {m['workloads']} | {show(m['instructions'])} | {show(m['time'])} | {m['changed'] if m['instructions'] else '-'} | {m['faster'] if m['time'] else '-'} | {m['slower'] if m['time'] else '-'} |" for s, m in rows]
+    out += table("split", [(s, m) for s, m in means.items() if s != "by_tier"])
+    if means.get("by_tier"):
+        out += [""] + table("tier", means["by_tier"].items())
     out += ["", "| workload | split | instructions prev -> newest | ms prev -> newest | 95% | result |", "|---|---|---:|---:|---:|---|"]
 
     def gain(kv):
@@ -555,6 +621,7 @@ def arguments(argv):
     p.add_argument("--splits", default=",".join(dc.SPLITS))
     p.add_argument("--only", default="")
     p.add_argument("--profile", choices=("smoke15",))
+    p.add_argument("--tier", default="", help=f"one or more of {', '.join(ALIASES)}, with commas between them")
     p.add_argument("--mode", choices=tuple(CLOCK), default="dev")
     p.add_argument("--steps", default="build,count,time,report")
     p.add_argument("--plugin", action="append", default=[], type=Path)
@@ -567,6 +634,7 @@ def arguments(argv):
     p.add_argument("--all-crates", action="store_true")
     p.add_argument("--fresh", action="store_true")
     p.add_argument("--force-all", action="store_true")
+    p.add_argument("--allow-zero-lowered", action="store_true", help="return 0 although the plugin carried out nothing of a plan")
     p.add_argument("--out", type=Path, default=OUT / "results.json", help="where the results go, next to it the same as .md")
     a = p.parse_args(argv)
     a.steps = [s for s in a.steps.split(",") if s]
@@ -588,9 +656,10 @@ def arguments(argv):
 def main(argv):
     a = arguments(argv)
     start = time.monotonic()
-    chosen = choose(a.splits.split(","), [x for x in a.only.split(",") if x], a.profile)
+    chosen = choose(a.splits.split(","), [x for x in a.only.split(",") if x], a.profile, [x for x in a.tier.split(",") if x])
     with dc.Cache(fresh=a.fresh) as cache:
         run = Run(cache, a, chosen)
+        run.preflight()
         run.phases["start"] = {"seconds": round(time.monotonic() - start, 2)}
         for step in a.steps:
             if step != "report":
@@ -607,7 +676,9 @@ def main(argv):
         print("\n".join(selected(results)))
     if run.wrong:
         print("WRONG RESULTS:\n" + "\n".join(run.wrong), file=sys.stderr)
-    return int(bool(run.wrong))
+    if run.errors:
+        print("ERROR: these numbers say nothing about the plugin" + (" (--allow-zero-lowered)" if a.allow_zero_lowered else "") + ":\n" + "\n".join(run.errors), file=sys.stderr)
+    return 1 if run.wrong else 3 if run.errors and not a.allow_zero_lowered else 0
 
 
 if __name__ == "__main__":

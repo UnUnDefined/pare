@@ -212,7 +212,8 @@ class Cache(Case):
         with mock.patch.object(_context, "_hashed", lambda paths, root=None: [p.relative_to(root).as_posix() for p in paths]):
             names = _context.code.__wrapped__()
         self.assertEqual([n for n in names if n.startswith("tools/pare_bench/") or n.rpartition("/")[2].startswith(("val", "test_"))], [])
-        self.assertLessEqual({"tools/pare_opt_x86/planner.py", "tools/evis_opt/seq.py", "llvm-plugin/evis/evis_plan.cpp"}, set(names))
+        self.assertLessEqual({"tools/pare_opt_x86/planner.py", "tools/evis_opt/seq.py", "tools/evis_contract/router.py"}, set(names))
+        self.assertEqual([n for n in names if n.startswith("llvm-plugin/")], [])  # what planners read there is in _context.native
 
     def test_switched_off(self):
         with mock.patch.dict(os.environ, {"EVIS_NO_PROOF_CACHE": "1"}):
@@ -730,6 +731,7 @@ class Dev84(Case):
         kept.write_bytes(so.read_bytes())  # without evis_digests.cpp, as in the cache
         run = dev84.Run.__new__(dev84.Run)
         run.a = mock.Mock(planner=None, workers=2, plugin=[str(so)])
+        run.splits = []  # nothing but the survey says what there is to do, and all of it is planned
         run.plugins, run.plans, run.notes, run.surveys = [kept], [None], [], {("train", "count"): (self.write(reads("f", 5, most=3)), {kept: self.survey})}
         with mock.patch.object(dev84, "OUT", self.d / "out"):
             run.plan()
