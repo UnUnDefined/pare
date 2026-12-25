@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""llvm-plugin/pare_vec_prefix.cpp under AddressSanitizer and UndefinedBehaviorSanitizer.
+"""The safe prefixes (build.py says from which plugin) under AddressSanitizer and UndefinedBehaviorSanitizer.
 
     python3 -B tools/pare_opt_vec/sanitize.py [Train crate ...]
 
@@ -30,11 +30,17 @@ LIMITS = "detect_leaks=1:alloc_dealloc_mismatch=0:detect_container_overflow=0:ch
 def sanitized():
     """(plugin, runtime library)"""
     OUT.mkdir(parents=True, exist_ok=True)
+    runtime = subprocess.run(["g++", "-print-file-name=libasan.so"], capture_output=True, text=True, check=True).stdout.strip()
+    if build.libevis():  # it has a build of that kind of its own
+        r = subprocess.run(["bash", build.EVIS, OUT / "plugin"], env={**os.environ, "SANITIZE": "1"}, capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit("the plugin does not build\n" + r.stderr[-3000:])
+        return r.stdout.strip(), runtime
     cxx = OUT / "cxx"
     cxx.write_text('#!/bin/sh\nexec g++ "$@" -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined\n')
     cxx.chmod(0o755)
-    so = subprocess.run(["bash", build.ROOT / "llvm-plugin/build_vec_prefix.sh", OUT / "plugin"], env={**os.environ, "CXX": str(cxx)}, capture_output=True, text=True, check=True).stdout.strip()
-    return so, subprocess.run(["g++", "-print-file-name=libasan.so"], capture_output=True, text=True, check=True).stdout.strip()
+    so = subprocess.run(["bash", build.LEGACY, OUT / "plugin"], env={**os.environ, "CXX": str(cxx)}, capture_output=True, text=True, check=True).stdout.strip()
+    return so, runtime
 
 
 def bitcode(crates):
@@ -67,7 +73,7 @@ def main(crates):
             env = {**build.environment("native"), **variables, ("PARE_VEC_SURVEY" if arm == "survey" else "PARE_VEC_LOG"): str(log),
                    "LD_PRELOAD": runtime, "LD_LIBRARY_PATH": str(dev / "lib"), "UBSAN_OPTIONS": "print_stacktrace=1", "ASAN_OPTIONS": LIMITS}
             r = subprocess.run([dev / "bin/opt", f"-load-pass-plugin={so}", "-passes=default<O3>", "-verify-each=0", "-disable-output", f], env=env, capture_output=True, text=True)
-            wrong = any("runtime error:" in x or "ERROR: AddressSanitizer" in x for x in r.stderr.splitlines()) or any("leak of" in b and "pare_vec_prefix.cpp" in b for b in r.stderr.split("\n\n"))
+            wrong = any("runtime error:" in x or "ERROR: AddressSanitizer" in x for x in r.stderr.splitlines()) or any("leak of" in b and any(s in b for s in build.SOURCES) for b in r.stderr.split("\n\n"))
             if wrong or (r.returncode and "LeakSanitizer" not in r.stderr):
                 bad.append(f"{f.name}, {arm}: {r.stderr[:3000]}")
             rows = [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []

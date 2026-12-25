@@ -19,6 +19,7 @@ from pare_opt_x86 import byte_class  # noqa: E402
 EVIS_SOURCE = ROOT / "llvm-plugin/evis/evis_seq_kernels.inc"
 EVIS_BUILD = ROOT / "llvm-plugin/build_evis.sh"
 LEGACY_SOURCE = ROOT / "llvm-plugin/pare_x86_lower.cpp"
+LEGACY_BUILD = ROOT / "llvm-plugin/build_x86_lower.sh"
 SOURCE = EVIS_SOURCE if EVIS_SOURCE.exists() else LEGACY_SOURCE
 CLASSES = ("low", "high", "full", "eq1", "eq2", "eq3", "range", "sign")
 
@@ -82,13 +83,26 @@ def scan_text(name):
 
 
 def plugin(use_evis=None):
-    """Path of the plugin, built if its source changed. See `libevis` for the other one."""
+    """Path of the plugin. The older one is built if its source changed, see `libevis` for the other one."""
     if so := libevis(use_evis):
         return so
-    r = subprocess.run(["bash", ROOT / "llvm-plugin/build_x86_lower.sh"], capture_output=True, text=True)
+    if not LEGACY_BUILD.is_file():
+        raise SystemExit(f"the older plugin was requested, but this checkout has no {LEGACY_BUILD.name} any more. Unset EVIS_USE_LIBEVIS to use libevis.so")
+    # A proof can ask for the same library hundreds of times. Run the build script again if its inputs changed.
+    inputs = LEGACY_BUILD, LEGACY_BUILD.stat().st_mtime_ns, LEGACY_SOURCE.stat().st_mtime_ns, os.environ.get("CXX")
+    so = _build_legacy(*inputs)
+    if not Path(so).is_file():
+        _build_legacy.cache_clear()
+        so = _build_legacy(*inputs)
+    return so
+
+
+@functools.lru_cache(maxsize=1)
+def _build_legacy(script, script_time, source_time, cxx):
+    r = subprocess.run(["bash", script], capture_output=True, text=True)
     if r.returncode:
         raise SystemExit(r.stderr[-4000:])
-    return r.stdout.strip()
+    return str(Path(r.stdout.strip()).resolve())
 
 
 # -- a set of bytes as tables ---------------------------------------------------------------------------------------

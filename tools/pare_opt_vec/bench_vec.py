@@ -104,7 +104,7 @@ def arm(name):
     r = cargo(WORK / "bin", name, target, ("build", "--release", "--locked"), log_of(name))
     if r.returncode:
         raise SystemExit(f"{name}: build failed\n{r.stderr[-4000:]}")
-    said = [x for x in r.stderr.splitlines() if "pare_vec_prefix:" in x]
+    said = [x for x in r.stderr.splitlines() if any(s in x for s in build.SAYS)]
     lines = [json.loads(x) for x in log_of(name).read_text().splitlines()] if log_of(name).exists() else []
     print(f"{name}: built in {time.monotonic() - start:.0f} s, {len(lines)} loops in the log, {sum(x['applied'] for x in lines)} changed", *said[:5], sep="\n  ", flush=True)
 
@@ -176,7 +176,7 @@ def count(arms, only, part):
         if any(g[0][1] != corpus.WORKLOADS[w]["result"] for g in got.values()):
             raise SystemExit(f"{w}: wrong result under Callgrind")
         n = {a: sum(g[1].values()) for a, g in got.items()}
-        fast = {a: sum(v for f, v in g[1].items() if "pare.fast" in f) for a, g in got.items()}
+        fast = {a: sum(v for f, v in g[1].items() if build.is_fast(f)) for a, g in got.items()}
         save(f"count-{w}", {"instructions": n, "in fast functions": fast})
         print(f"{w:18}" + "  ".join(f"{a} {v}" + (f" ({v / n[arms[0]]:.4f}x, {100 * fast[a] / max(v, 1):.1f}% in fast functions)" if a != arms[0] else "") for a, v in n.items()), flush=True)
 
@@ -250,7 +250,8 @@ def clock(arms, only, rounds, n_orders, seconds):
 
 def micro_binary(arm):
     """micro.rs in this arm. Built again if it, the plugin or this folder changed."""
-    d, key = MICRO / arm, "\n".join([str(build.plugin()), Path(build.plugin() + ".key").read_text(), (Path(__file__).parent / "micro.rs").read_text(), KEEP, repr(build.ARMS[arm]), repr(build.FLAGS)])
+    so = build.plugin()
+    d, key = MICRO / arm, "\n".join([so, build.stamp(so), (Path(__file__).parent / "micro.rs").read_text(), KEEP, repr(build.ARMS[arm]), repr(build.FLAGS)])
     MICRO.mkdir(parents=True, exist_ok=True)
     with open(MICRO / f"{arm}.lock", "w") as lock:  # another process may want the same one
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -300,7 +301,7 @@ def real(crates, rounds, n_orders, seconds):
         for case, side, turns in REAL[crate]:
             got = {a: callgrind(p, "real", "time", case, str(side), "1") for a, p in programs.items()}
             n = {a: sum(g[1].values()) for a, g in got.items()}
-            fast = {f: v for f, v in got["vec"][1].items() if "pare.fast" in f}
+            fast = {f: v for f, v in got["vec"][1].items() if build.is_fast(f)}
             row, _ = orders(programs, lambda p, c=case, s=side, t=turns: small(p, c, s, t, pin=0), rounds, n_orders, seconds)
             row |= {"instructions": n, "in fast functions": sum(fast.values()), "same": len({g[0][0] for g in got.values()}) == 1}
             save(f"real-{crate}-{case}", row)

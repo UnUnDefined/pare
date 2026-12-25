@@ -24,7 +24,7 @@ this processor, and those that work on registers alone with x86-model in AnTT.
 Not proved: that LLVM keeps the promises of an inline assembly statement (operands in the registers that were asked for).
 
 Each proof is remembered by itself (`proof_key`): under the bytes that the assembler or llc made of its kernel, the files that prove, and the
-versions of both solvers. So another byte in a kernel asks for one new proof, and an edit elsewhere in the plugin for none.
+versions of both solvers and of the decoder. So another byte in a kernel asks for one new proof, and an edit elsewhere in the plugin for none.
 """
 import argparse
 import collections
@@ -32,6 +32,7 @@ import concurrent.futures
 import ctypes
 import functools
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -54,7 +55,7 @@ from pare_x86_audit import binary_check  # noqa: E402
 from pare_x86_core import elf, solver  # noqa: E402
 from pare_x86_core.solver import bv, byte_of, conj, disj, extract, require  # noqa: E402
 
-JOBS = solver.workers(int(os.environ.get("PARE_BUILD_JOBS", 2)))  # pare_slot.py says how many
+JOBS = solver.workers(int(os.environ.get("PARE_BUILD_JOBS") or 2))  # pare_slot.py says how many
 solver.default_jobs = lambda: 1  # `prove` runs whole proofs side by side
 X = binary_check.X  # x86sem with more instructions
 _spec = importlib.util.spec_from_file_location("pare_x86_core.inductive_with_more", ROOT / "tools/pare_x86_core/inductive.py")
@@ -299,15 +300,30 @@ target triple = "x86_64-unknown-linux-gnu"
 BLOCKS = ("pare_hex_decode", "pare_hex_encode", "pare_adler4", "pare_crc32c", "pare_crc32c_byte")
 
 
-@functools.lru_cache(None)
 def compiled(fold=None):
-    """kernel -> its machine code with the constants behind it. With `fold` = (width, order, polynomial) the parts of that fold."""
+    """kernel -> its machine code with the constants behind it. With `fold` = (width, order, polynomial) the parts of that fold. The two plugins
+    make other code of the same kernels, so what is remembered here belongs to one file: `kernels.old_plugin` may begin and end in between."""
+    if fold is not None:
+        width, order, poly = fold
+        require(width in (8, 16, 32, 64) and order in ("lsb", "msb") and 0 < poly < 1 << width, f"no kernel for a CRC of {width} bits, {order}, with {poly:#x}")
+    so = kernels.plugin()
+    s = os.stat(so)
+    return _compiled(so, (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns), fold)
+
+
+@functools.lru_cache(None)
+def _compiled(so, stamp, fold):
+    """Cache the machine code by plugin path, file identity and fold parameters."""
     names = BLOCKS if fold is None else [f"pare_crc_{part}_{bits}_{spelled(fold, '_')}" for part in PARTS for bits in (128, 256)]
     with tempfile.TemporaryDirectory() as d:
         d, out = Path(d), {}
         (d / "stub.ll").write_text(STUB)
-        run = lambda *a, **k: subprocess.run([str(x) for x in a], check=True, capture_output=True, **k)  # noqa: E731
-        run(LLVM / "opt", "-load-pass-plugin", kernels.plugin(), "-passes=pare-x86-kernels", d / "stub.ll", "-o", d / "k.bc", env={"PARE_X86_KERNELS": spelled(fold, ":") if fold else "1", "PATH": "/usr/bin:/bin"})
+
+        def run(*a, **k):
+            r = subprocess.run([str(x) for x in a], capture_output=True, text=True, **k)
+            if r.returncode:
+                raise RuntimeError(f"{Path(a[0]).name} does not make the kernels (exit code {r.returncode}): {r.stderr[-2000:]}")
+        run(LLVM / "opt", "-load-pass-plugin", so, "-passes=pare-x86-kernels", d / "stub.ll", "-o", d / "k.bc", env={"PARE_X86_KERNELS": spelled(fold, ":") if fold else "1", "PATH": "/usr/bin:/bin"})
         run(LLVM / "llc", "-O3", "-mcpu=raptorlake", "-function-sections", "-filetype=obj", d / "k.bc", "-o", d / "k.o")
         for name in names:
             (d / "one.ld").write_text("SECTIONS { .text 0 : SUBALIGN(32) { *(.text.%s) *(.rodata*) } /DISCARD/ : { *(*) } }" % name)
@@ -315,6 +331,9 @@ def compiled(fold=None):
             run("objcopy", "-O", "binary", "--only-section=.text", d / "k.elf", d / "k.bin")
             out[name] = (d / "k.bin").read_bytes()
         return out
+
+
+compiled.cache_clear = _compiled.cache_clear
 
 
 def straight(name, size_in, size_out, fold=None):
@@ -484,8 +503,7 @@ def instructions():
     show = iced.Formatter(iced.FormatterSyntax.INTEL)
     for c in code:
         for i in iced.Decoder(64, c, ip=0):
-            if i.is_invalid:
-                break
+            require(not i.is_invalid, f"bytes of a kernel at {i.ip} that are no instruction")  # what follows would never be compared
             out.setdefault(show.format(i) if not i.is_ip_rel_memory_operand else re.sub(r"\[[^]]*\]", "[rip]", show.format(i)), c[i.ip:i.ip + i.len])
     return out
 
@@ -577,20 +595,31 @@ def subject(task):
     return []
 
 
+def prover_files(kind):
+    """The files that a proof of this kind runs through."""
+    more = [ROOT / "tools/pare_opt_x86/limbs.py"] if kind == "mul_acc" else []
+    return [Path(__file__), Path(kernels.__file__), Path(kernels.byte_class.__file__), *sorted((ROOT / "tools/pare_x86_core").glob("*.py")), ROOT / "tools/pare_x86_audit/binary_check.py", *more]
+
+
 @functools.lru_cache(None)
 def prover(kind):
-    """The digest of the files that a proof of this kind runs through."""
-    more = [ROOT / "tools/pare_opt_x86/limbs.py"] if kind == "mul_acc" else []
+    """The digest of `prover_files`."""
     h = hashlib.sha256()
-    for f in (Path(__file__), Path(kernels.__file__), Path(kernels.byte_class.__file__), *sorted((ROOT / "tools/pare_x86_core").glob("*.py")), ROOT / "tools/pare_x86_audit/binary_check.py", *more):
+    for f in prover_files(kind):
         data = f.read_bytes()
         h.update(f"{f.name}:{len(data)}:".encode() + data)
     return h.hexdigest()
 
 
+@functools.lru_cache(None)
+def decoder():
+    """It says which instructions the bytes are, so a proof is only as good as this version of it."""
+    return "iced-x86 " + importlib.metadata.version("iced-x86")
+
+
 def proof_key(task):
-    """What a proof depends on: which claim, the kernel's machine code, the programs that prove, and the solvers. Not the plugin's source."""
-    h = hashlib.sha256(json.dumps([task, prover(task[0]), solver.solver_versions()]).encode())
+    """What a proof depends on: which claim, the kernel's machine code, the programs that prove, the decoder and the solvers. Not the plugin's source."""
+    h = hashlib.sha256(json.dumps([task, prover(task[0]), decoder(), solver.solver_versions()]).encode())
     for data in subject(task):
         h.update(f":{len(data)}:".encode() + data)
     return h.hexdigest()
