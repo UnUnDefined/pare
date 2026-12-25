@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""From proofs about compiled code to a manifest that llvm-plugin/pare_hints.cpp can apply.
+"""From proofs about compiled code to a manifest that llvm-plugin/evis/evis_hints.cpp can apply.
 
     python3 -B tools/pare_opt_hints/planner.py CONTRACTS RECORD hints.json [--workers N] [--budget S] [--cache DIR] [--tables] [--everywhere]
     python3 -B tools/pare_opt_hints/planner.py --recheck hints.json CONTRACTS RECORD
 
-CONTRACTS is what libpare_contract.so wrote, RECORD what libpare_hints.so wrote in the same compiler run (PARE_HINTS_RECORD).
+CONTRACTS is what libevis.so wrote, RECORD what libevis.so wrote in the same compiler run (PARE_HINTS_RECORD).
 
 Nothing that is read here is believed. A plug-in proposes conditions that never change, `noundef_gate.gate` judges each of them, and only
 what comes out of the gate with proved=True and without a condition attached (`requires == ()`) can become a hint. That gate is `hacks.gate`, and

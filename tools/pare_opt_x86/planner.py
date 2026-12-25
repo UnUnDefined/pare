@@ -10,7 +10,6 @@ import collections
 import contextlib
 import hashlib
 import json
-import os
 import re
 import sys
 import traceback
@@ -600,8 +599,6 @@ def main(argv):
         p.error("plan and proof outputs must be files")
     if a.workers < 1:
         p.error(f"--workers {a.workers}: at least 1")
-    if kernels.LEGACY_BUILD.is_file():
-        os.environ.setdefault("EVIS_USE_LIBEVIS", "0")  # the plan written here is for the old plugin, as long as there is one
     entries, evidence, refused = make(a.contracts, a.survey, a.workers)
     kernels.write_plan(a.plan, entries)
     a.plan.with_suffix(".proofs.json").write_text(json.dumps(evidence, indent=1))

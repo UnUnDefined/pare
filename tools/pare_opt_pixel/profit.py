@@ -106,7 +106,14 @@ def measured(entries, cpu, folder):
         bench.rustc(folder / "loops.rs", folder / arm / "libloops.rlib", *flags, cpu=cpu, env=env)
         for o in range(ORDERS):
             paths[arm, o] = bench.rustc(folder / "main.rs", folder / arm / f"main{o}", "--extern", f"loops={folder / arm / 'libloops.rlib'}", f"-Clink-arg=-Wl,--shuffle-sections=.text*={o + 1}", cpu=cpu)
-    has = {int(m[1]) for r in planner.read(log) if r["action"] == "lowered" and (m := re.fullmatch(r"loop_(\d+)", r["function"])) and r["formula"] == entries[int(m[1])]["formula"]}
+    # offerPixels logs pixelName(Asm). Check which kernel actually ran in each generated loop.
+    expected = {f"loop_{i}": (i, "evis_pixel_" + hashlib.sha256(e["asm"].encode()).hexdigest()[:16]) for i, e in enumerate(entries)}
+    has = set()
+    for row in planner.read(log):
+        if row["action"] == "lowered" and row["function"] in expected:
+            i, kernel = expected[row["function"]]
+            if row["id"] == kernel:
+                has.add(i)
     best, results = {}, {}
     for _ in range(3):
         for (arm, o), p in paths.items():
@@ -138,7 +145,7 @@ def processor():
 def files():
     """One hash over all files that have a say in a measurement"""
     plugin = bench.ROOT / "llvm-plugin"
-    return hashlib.sha256(b"".join(hashlib.sha256(f.read_bytes()).digest() for f in (Path(__file__), Path(bench.__file__), plugin / "pare_x86_pixel.cpp", plugin / "build_x86_pixel.sh"))).hexdigest()
+    return hashlib.sha256(b"".join(hashlib.sha256(f.read_bytes()).digest() for f in (Path(__file__), Path(bench.__file__), plugin / "evis/evis_vec_pixel.cpp", plugin / "build_evis.sh"))).hexdigest()
 
 
 def known(path):

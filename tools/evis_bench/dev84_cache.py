@@ -21,8 +21,7 @@ What the keys say. `sources` depends on the pinned commits, the program and the 
 version, on the processor (the builds are for the native one), on the flags and on the two scripts below. `arms` depends on `plain` and on the bytes
 of the plugins and of the plan. With link-time optimization (`PROFILES`) the keys of `plain`, `surveys` and `lowered` also have the variables in them that Cargo gets for it.
 Without, they are what they were before anybody could choose. `callgrind` depends on the bytes of the binary, on the data and on the version of Valgrind. `surveys` depends on the
-extractor and not on the lowering plugins: for libevis.so on the file `libevis.so.extract_key` that its build script writes, for all
-others on the bytes of libpare_contract.so. `plans` depends on what is in the contracts and in the survey, on the lowering part of the plugin and the
+extractor, using libevis.so.extract_key or the library bytes if the key is absent. `plans` depends on what is in the contracts and in the survey, on the lowering part of the plugin and the
 digests of its kernels, on every source file that has a say in planning, on both solvers, and on the variables that steer them. Not on the split, the
 flavour or the names of files: whoever asks the same question gets the same plan. If a planner gave up a whole loop
 for lack of time, the entry says so. If only one question to a solver took too long, nobody says so (see WATCHED).
@@ -90,11 +89,6 @@ MODES = {"CALLS": "1", "UNDEF": "1", "FLOAT": "1", "BLOCKS": "1", "ACYCLIC": "40
 # plugin -> the environment variables for (its plan, its log, its survey)
 PLUGINS = {
     "libevis": ("EVIS_PLAN", "EVIS_LOG", "EVIS_SURVEY"),
-    "libpare_x86_lower": ("PARE_X86_PLAN", "PARE_X86_LOG", "PARE_X86_SURVEY"),
-    "libpare_x86_ext": ("PARE_X86_EXT_PLAN", "PARE_X86_EXT_LOG", "PARE_X86_EXT_SURVEY"),
-    "libpare_x86_parsers": ("PARE_PARSERS_PLAN", "PARE_PARSERS_LOG", "PARE_PARSERS_SURVEY"),
-    "libpare_x86_pixel": ("PARE_PIXEL_PLAN", "PARE_PIXEL_LOG", "PARE_PIXEL_SURVEY"),
-    "libpare_hints": ("PARE_HINTS_FILE", "PARE_HINTS_STATS", "PARE_HINTS_RECORD"),
 }
 
 # libevis.so does what these say and does not listen to the names of the older plugins. `--env` can say something else.
@@ -107,15 +101,13 @@ LIBEVIS_PLAN = {"EVIS_ANTI_SLP": "auto"}  # as evis_cli/driver.py: SLP is tried 
 def contract_env(plugin, modes=None):
     """What makes a plugin write contracts. None stands for the folder of the entry."""
     modes = modes or MODES
-    if stem(plugin) != "libevis":
-        return {"PARE_CONTRACT_OUT": None, **{f"PARE_CONTRACT_{k}": v for k, v in modes.items()}}
     flags = ",".join(k.lower() if v == "1" else f"{k.lower()}={v}" for k, v in modes.items() if v != "0")
     return {"EVIS_CONTRACT_OUT": None, "EVIS_CONTRACT_MODE": "full", "EVIS_CONTRACT_FLAGS": flags, **LIBEVIS}
 
 
 def survey_env(plugin):
     """The same for the survey of a lowering plugin."""
-    return {PLUGINS[stem(plugin)][2]: None, **({"EVIS_SURVEY_ENGINES": "all", **LIBEVIS} if stem(plugin) == "libevis" else {})}
+    return {PLUGINS[stem(plugin)][2]: None, "EVIS_SURVEY_ENGINES": "all", **LIBEVIS}
 
 
 WRAP = """#!/bin/bash

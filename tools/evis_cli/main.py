@@ -146,6 +146,7 @@ def build(argv):
     a, cargo = p.parse_known_args(argv)
     from evis_cli import driver
     env = {**os.environ, "RUSTC_WRAPPER": str(driver.ROOT / "bin/evis")}
+    env.pop("EVIS_PYTHON_SET", None)  # Each wrapper invocation must select EVIS_PYTHON for itself.
     env.update({k: v for k, v in (("EVIS_ENGINES", a.engines), ("EVIS_STRICT", "1" if a.strict else None), ("EVIS_NO_PROOF_CACHE", "1" if a.no_cache else None)) if v})
     script = driver.ROOT / "llvm-plugin/build_evis.sh"
     if script.exists() and (env.get("EVIS_BACKEND") or "auto") in ("auto", "libevis") and not env.get("EVIS_PLUGIN"):

@@ -7,7 +7,7 @@
     Edges      the same results as rustc's own code with 1 to 32 copies in front of the gate and with none, next to
                pages without access and with input and output on top of each other
     Plans      which loops get a gate; prefix-XOR only if asked for; numbers that make no sense do no harm
-    Credit     the same with libevis.so, where a loop comes back after one turn for as long as that pays
+    Credit     a loop comes back after one turn for as long as that pays
     Processor  -Ctarget-cpu=x86-64-v3 gets the kernels, a processor without AVX2 does not
 
 Classes can run at the same time if each has a folder of its own: PARE_PARSERS_WORK=target/some-name
@@ -18,7 +18,6 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from unittest import mock
 
 TOOLS = Path(__file__).resolve().parent
 os.environ.setdefault("PARE_PARSERS_WORK", "target/pare-parsers-gate-test")
@@ -41,11 +40,11 @@ def steps(plain, other, name, *data):
     return [(t.steps(name, plain, bytes.fromhex(d)), t.steps(name, other, bytes.fromhex(d))) for d in data]
 
 
-def count(name, *data, other=None):
+def count(name, *data, other=None, plain=None):
     """The same in a process of its own, for a loop of the test library, or of `other`."""
     b = t.built()
     code = f"import sys, json; sys.path.insert(0, {str(TOOLS)!r}); import test_pare_opt_parsers_gate as g; g.setUpModule(); print(json.dumps(g.steps(*sys.argv[1:])))"
-    r = subprocess.run([sys.executable, "-B", "-c", code, str(b["plain"]), str(other or b["lowered"]), name, *(d.hex() for d in data)], capture_output=True, text=True, timeout=300)
+    r = subprocess.run([sys.executable, "-B", "-c", code, str(plain or b["plain"]), str(other or b["lowered"]), name, *(d.hex() for d in data)], capture_output=True, text=True, timeout=300)
     if r.returncode:
         raise AssertionError(f"{name} ended with {r.returncode}: {r.stderr[-1500:]}")
     return json.loads(r.stdout)
@@ -72,11 +71,17 @@ class Free(unittest.TestCase):
             with self.subTest(name, more=more):
                 self.assertLess(max(more), 64)
 
-    def test_a_long_input_without_runs_pays_once(self):
-        """6000 bytes with a mark after every few: one visit at the gate, and then rustc's own loop. With a counter in the loop
-        this would cost thousands of instructions more."""
+    def test_a_long_input_without_runs_pays_once_without_credit(self):
+        """Paid re-entry stops after a short run. Credit-based re-entry retries after a wait instead."""
+        entries = [{k: v for k, v in e.items() if k not in ("first", "ask", "cap")} for e in runs(again=8)]
+        # Otherwise LLVM unrolls plain dfa_skip four times and leaves the fallback scalar.
+        # Match the loop bodies so this measures the cost of visiting the gate.
+        options = ("-Cllvm-args=-unroll-count=1",)
+        plain = t.rustc(t.WORK / "no-unroll", options=options)
+        paid, said = t.lowered("paid", entries, options=options)
+        self.assertEqual({name for name, rows in said.items() if any(a == "lowered" for a, _ in rows)}, set(t.RUNS))
         for name, text in (("five_states", b"ab<c>d"), ("dfa_skip", b'ab,cd,"e",')):
-            short, long_ = (new - old for old, new in count(name, text * 10, text * 600))
+            short, long_ = (new - old for old, new in count(name, text * 10, text * 600, other=paid, plain=plain))
             with self.subTest(name, short=short, long=long_):
                 self.assertLess(long_, 100)
                 self.assertEqual(long_, short)  # it does not grow with the input
@@ -88,7 +93,7 @@ class Free(unittest.TestCase):
                 self.assertLess(new, 0.2 * old)
 
     def test_the_loop_has_no_counter(self):
-        text = t.kernels.LEGACY_SOURCE.read_text()
+        text = (t.ROOT / "llvm-plugin/evis/evis_seq_parsers.cpp").read_text()
         self.assertNotIn("pare.count", text)
         self.assertNotIn("EveryTurn=*/true", text)
 
@@ -182,7 +187,10 @@ class Plans(unittest.TestCase):
 
     def test_the_plan_says_how_many_turns_are_free(self):
         for e in runs():
-            self.assertEqual((e["peel"], e["again"], e["min"]), (8, 8, 16), e["function"])  # the plugin of this suite knows no credit
+            self.assertEqual((e["peel"], e["min"]), (8, 16), e["function"])
+            self.assertIn((e["again"], e["ask"]), {(1, 8), (4, 4)})
+            if e["function"] == "five_states":
+                self.assertEqual((e["again"], e["ask"]), (4, 4))
             self.assertNotIn("pause", e)
         self.assertGreaterEqual(prefix_xor.TUNING["min"], 64)
         self.assertGreaterEqual(state_skip.TUNING["alone"], 32)
@@ -202,17 +210,14 @@ class Credit(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """What libevis.so makes of the plan as it is, and of one with eight turns between two visits"""
-        with mock.patch.dict(os.environ, {"EVIS_USE_LIBEVIS": "1"}):
-            cls.usual = state_skip.tuning()
+        cls.usual = state_skip.TUNING
         cls.libs = {}
         for again in (cls.usual["again"], 8):
-            cls.libs[again], said = t.lowered(f"credit{again}", runs(**{**cls.usual, "again": again}), plugins=(t.bench.rb.plugin(), evis()))
+            cls.libs[again], said = t.lowered(f"credit{again}", runs(**{**cls.usual, "again": again}), plugins=(evis(),))
             assert {a for s in said.values() for a, _ in s} == {"lowered"}, said
 
     def test_who_gets_which_plan(self):
         self.assertEqual({k: self.usual[k] for k in ("again", "first", "ask", "cap")}, {"again": arbiter.AGAIN_MIN_BACKOFF, "first": 8, "ask": 8, "cap": 64})
-        with mock.patch.dict(os.environ, {"EVIS_USE_LIBEVIS": "0"}):
-            self.assertEqual(state_skip.tuning(), {**self.usual, "again": arbiter.AGAIN_MIN})
 
     def test_runs_that_come_again_are_found_again(self):
         """Also where the first turn behind a stop leads to a state without a kernel, or to another stop. What eight turns find, one finds for about the same price at most"""
@@ -245,23 +250,11 @@ class Processor(unittest.TestCase):
     def lowered(self, name, cpu, *features):
         """What the plugin says, and the library without and with the plan, for a processor that has only a name."""
         entries = [e for e in t.built()["runs"] if e["function"] in t.RUNS]
-        real = t.rustc
-
-        def rustc(out, env=None, cpu=cpu, plugins=None):
-            real_run = t.run
-            t.run = lambda cmd, *a, **k: real_run([*cmd, *(f"-Ctarget-feature={x}" for x in features)] if cmd[0] == "rustc" else cmd, *a, **k)
-            try:
-                return real(out, env, cpu, plugins)
-            finally:
-                t.run = real_run
-        t.rustc = rustc
-        try:
-            _, found = t.survey(name, cpu=cpu)
-            prints = t.fingerprints(found)
-            so, said = t.lowered(name + "-lowered", [{**e, "ir": prints[e["function"]]} for e in entries], cpu=cpu)
-            return t.rustc(t.WORK / (name + "-plain"), cpu=cpu), so, said
-        finally:
-            t.rustc = real
+        options = tuple(f"-Ctarget-feature={x}" for x in features)
+        _, found = t.survey(name, cpu=cpu, options=options)
+        prints = t.fingerprints(found)
+        so, said = t.lowered(name + "-lowered", [{**e, "ir": prints[e["function"]]} for e in entries], cpu=cpu, options=options)
+        return t.rustc(t.WORK / (name + "-plain"), cpu=cpu, options=options), so, said
 
     def test_a_processor_that_is_only_named(self):
         plain, so, said = self.lowered("v3", "x86-64-v3")

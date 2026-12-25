@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of layer 2B: `llvm-plugin/pare_x86_lower.cpp` and `tools/pare_opt_x86`.
+"""Tests of layer 2B: `llvm-plugin/evis/evis_seq_lower.cpp` and `tools/pare_opt_x86`.
 
     python3 -B tools/test_pare_opt_x86.py [--fast | --full] [Class ...]
 
@@ -929,7 +929,7 @@ class Binary(unittest.TestCase):
             self.assertIn(proofs.scan_code(kind)[0], symbol(FIX["lowered"], name), name)
             self.assertNotIn(proofs.scan_code(kind)[0], symbol(FIX["plain"], name), name)
         kernel = proofs.elf.assemble("k", kernels.texts()["kMulAcc"])[0]
-        self.assertEqual(symbol(FIX["lowered"], "pare_x86_mul_acc")[:len(kernel)], kernel)
+        self.assertEqual(symbol(FIX["lowered"], kernels.mul_acc_symbol())[:len(kernel)], kernel)
         for name, wanted in {"hex_decode": "vpmaddubsw", "hex_encode": "vpshufb", "adler4": "vpmaddubsw", "crc32c": "crc32"}.items():
             has = lambda lib: re.search(wanted, " ".join(map(str, listing(symbol(FIX[lib], name)))))  # noqa: E731
             self.assertTrue(has("lowered"), name)
@@ -983,9 +983,7 @@ class Sanitized(unittest.TestCase):
     def setUpClass(cls):
         cls.d = d = WORK / "asan"
         d.mkdir()
-        (d / "cxx").write_text('#!/bin/sh\nexec g++ "$@" -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined\n')
-        (d / "cxx").chmod(0o755)
-        cls.so = run(["bash", ROOT / "llvm-plugin/build_x86_lower.sh", ROOT / "target/pare-x86-lower-asan"], {"CXX": d / "cxx"}).stdout.strip()
+        cls.so = kernels.build_plugin(sanitize=True)
         cls.clean = {**LIB, "LD_PRELOAD": run(["g++", "-print-file-name=libasan.so"]).stdout.strip(), "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1",
                      "ASAN_OPTIONS": "detect_leaks=0:alloc_dealloc_mismatch=0:detect_container_overflow=0:halt_on_error=1"}
         run(["rustc", "--edition=2021", "-Cpanic=abort", "-Ccodegen-units=1", "-Copt-level=3", "-Ctarget-cpu=native", "-Cno-prepopulate-passes", "--emit=llvm-bc", "--crate-type=lib", "--crate-name=loops", "--extern",
@@ -1005,7 +1003,7 @@ class Sanitized(unittest.TestCase):
                 last = w / f"{out}{i}.bc"
             self.assertNotRegex(said, "Sanitizer|runtime error")
             return last.read_bytes()
-        opt("s", [bench_x86.rb.plugin(), kernels.plugin()], {**LIB, "PARE_CONTRACT_OUT": w / "contracts", "PARE_X86_SURVEY": w / "survey", **modes})
+        opt("s", [kernels.plugin()], {**LIB, "PARE_CONTRACT_OUT": w / "contracts", "PARE_X86_SURVEY": w / "survey", **modes})
         opt("a", [self.so], {**self.clean, "PARE_X86_SURVEY": w / "asan_survey"})
         seen = [sorted(((x["hook"], x["functions"], x["tables"]) for x in (json.loads(f.read_text()) for f in (w / folder).glob("*.json"))), key=str) for folder in ("survey", "asan_survey")]
         self.assertEqual(*seen)
@@ -1016,13 +1014,24 @@ class Sanitized(unittest.TestCase):
                 (w / "survey" / f.name).write_text(json.dumps({**x, "functions": {}}))
         entries, _, _ = planner.make(w / "contracts", w / "survey", JOBS)
         self.assertGreater(len(entries), 12)
-        hook, both = "optimizer_early" if len(steps) == 1 else "vectorizer_start", []
+        hook = "optimizer_early" if len(steps) == 1 else "vectorizer_start"
         for name, plan in {"good": entries, "forged": [forged(f, k, (w / "contracts", w / "survey"), entries, hook) for f, k in BAD.items()]}.items():
             kernels.write_plan(w / f"{name}.json", plan)
             made = [opt(f"{name}_{arm}", [plugin], {**env, "PARE_X86_PLAN": w / f"{name}.json", "PARE_X86_LOG": w / f"{name}_{arm}.log"}) for arm, plugin, env in (("real", kernels.plugin(), LIB), ("asan", self.so, self.clean))]
             self.assertEqual(*made)
-            both.append({json.loads(x)["action"] for x in (w / f"{name}_asan.log").read_text().splitlines()})
-        self.assertEqual(both, [{"lowered"}, {"skipped"}])
+            def decisions(arm):
+                return [(r["function"], r["header"], r["action"], r["why"]) for r in map(json.loads, (w / f"{name}_{arm}.log").read_text().splitlines())]
+            actual = decisions("asan")
+            self.assertEqual(actual, decisions("real"))
+            self.assertCountEqual([(f, h) for f, h, _, _ in actual], [(e["function"], e["header"]) for e in plan if e["hook"] == hook])
+            if name == "forged":
+                self.assertEqual({action for _, _, action, _ in actual}, {"skipped"})
+            else:
+                # At link time LLVM can expose a trip bound below the minimum in the plan.
+                self.assertGreater(sum(action == "lowered" for _, _, action, _ in actual), 12)
+                for f, h, action, why in actual:
+                    if action != "lowered":
+                        self.assertEqual((hook, action, why), ("vectorizer_start", "skipped", "it never takes enough turns"), (f, h))
 
     def test_the_plugin_is_clean(self):
         self.check("usual", "default<O3>")

@@ -41,10 +41,8 @@ def main(crates):
         shutil.rmtree(OUT / d, ignore_errors=True)
     (OUT / "in").mkdir(parents=True)
     dev = t.headers()
-    env = {**os.environ, "CXX": str(OUT / "cxx")}
-    (OUT / "cxx").write_text('#!/bin/sh\nexec g++ "$@" -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined\n')
-    (OUT / "cxx").chmod(0o755)
-    so = subprocess.run(["bash", ROOT / "llvm-plugin/build.sh", OUT / "plugin"], env=env, capture_output=True, text=True, check=True).stdout.strip()
+    env = {**os.environ, "SANITIZE": "1"}
+    so = subprocess.run(["bash", ROOT / "llvm-plugin/build_evis.sh", OUT / "plugin"], env=env, capture_output=True, text=True, check=True).stdout.strip()
     runtime = subprocess.run(["g++", "-print-file-name=libasan.so"], capture_output=True, text=True, check=True).stdout.strip()
 
     sources = {"corpus": t.corpus(), "red": t.HEAD + t.RED_RS, "straight": t.HEAD + t.STRAIGHT_RS, "beyond": t.HEAD + t.BEYOND_RS, "hacks": t.HEAD + t.HACK_RS,
@@ -85,7 +83,7 @@ def main(crates):
         if mode in ("extensions", "all"):
             e.update(PARE_CONTRACT_UNDEF="1", PARE_CONTRACT_FLOAT="1", PARE_CONTRACT_BLOCKS="1", PARE_CONTRACT_BLOCKS_MIN="1")
         r = subprocess.run([dev / "bin/opt", f"-load-pass-plugin={so}", f"-passes={passes}", "-disable-output", path], env=e, capture_output=True, text=True)
-        leaks = [b for b in r.stderr.split("\n\n") if "leak of" in b and any(where in b for where in ("pare_contract.cpp", "llvm-plugin/src/"))]
+        leaks = [b for b in r.stderr.split("\n\n") if "leak of" in b and any(where in b for where in ("evis_contract.cpp", "llvm-plugin/src/"))]
         errors = [x for x in r.stderr.splitlines() if "runtime error:" in x or "ERROR: AddressSanitizer" in x]
         real = errors + leaks or r.returncode and "LeakSanitizer" not in r.stderr
         n = collections.Counter()

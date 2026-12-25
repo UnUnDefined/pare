@@ -636,7 +636,7 @@ def run(cmd, env=None, cwd=None, ok=True, timeout=600):
 
 @functools.lru_cache(None)
 def plugin():
-    return Path(run(["bash", ROOT / "llvm-plugin/build.sh"]).stdout.strip())
+    return Path(run(["bash", ROOT / "llvm-plugin/build_evis.sh"]).stdout.strip())
 
 
 @functools.lru_cache(None)

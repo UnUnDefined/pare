@@ -51,13 +51,13 @@ def build():
     rustc(HERE / "micro.rs", "libcounted.so", *OLD)
     rustc(HERE / "micro.rs", "libcountedscalar.so", *OLD, *SCALAR)
     rustc(loops, "libplain.so", *OLD)
-    rustc(loops, "libsurvey.so", *OLD, f"-Zllvm-plugins={bench_ext.rb.plugin()}", plugin, PARE_CONTRACT_OUT=OUT / "contracts", PARE_X86_EXT_SURVEY=OUT / "survey", **bench_ext.MODES)
+    rustc(loops, "libsurvey.so", *OLD, plugin, PARE_CONTRACT_OUT=OUT / "contracts", EVIS_SURVEY=OUT / "survey", EVIS_SURVEY_ENGINES="vec", **bench_ext.MODES)
     good = lambda x: not x["function"].startswith("bad_")  # noqa: E731
     copies = lambda x: x["function"] in ("copy_back", "copy_window", "copy_back4")  # noqa: E731
-    chosen = {e["function"]: e["lanes"] for e in planner.make(OUT / "contracts", OUT / "survey", 1, good, copies=True)[0]}
-    entries = planner.make(OUT / "contracts", OUT / "survey", 1, lambda x: good(x) and not copies(x), force="any")[0] + planner.make(OUT / "contracts", OUT / "survey", 1, copies, force=0)[0]
-    kernels.write_plan(OUT / "plan.json", entries)
-    rustc(loops, "libext.so", *OLD, plugin, PARE_X86_EXT_PLAN=OUT / "plan.json")
+    chosen = {e["function"]: e["lanes"] for e in planner.make(OUT / "contracts", OUT / "survey/vec", 1, good, copies=True)[0]}
+    entries = planner.make(OUT / "contracts", OUT / "survey/vec", 1, lambda x: good(x) and not copies(x), force="any")[0] + planner.make(OUT / "contracts", OUT / "survey/vec", 1, copies, force=0)[0]
+    kernels.write_evis_plan(OUT / "plan.json", entries)
+    rustc(loops, "libext.so", *OLD, plugin, EVIS_PLAN=OUT / "plan.json")
     (OUT / "chosen.json").write_text(json.dumps({"chosen": chosen, "lanes": {e["function"]: e["lanes"] for e in entries}}))
 
 

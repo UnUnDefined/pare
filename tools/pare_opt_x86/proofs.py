@@ -301,8 +301,7 @@ BLOCKS = ("pare_hex_decode", "pare_hex_encode", "pare_adler4", "pare_crc32c", "p
 
 
 def compiled(fold=None):
-    """kernel -> its machine code with the constants behind it. With `fold` = (width, order, polynomial) the parts of that fold. The two plugins
-    make other code of the same kernels, so what is remembered here belongs to one file: `kernels.old_plugin` may begin and end in between."""
+    """kernel -> its machine code with the constants behind it. With `fold` = (width, order, polynomial) the parts of that fold. The cache key includes the library that emitted the code."""
     if fold is not None:
         width, order, poly = fold
         require(width in (8, 16, 32, 64) and order in ("lsb", "msb") and 0 < poly < 1 << width, f"no kernel for a CRC of {width} bits, {order}, with {poly:#x}")

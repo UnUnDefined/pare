@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Proofs behind the loops that llvm-plugin/pare_x86_ext.cpp rewrites. Bitwuzla and Z3 both have to agree to everything.
+"""Proofs behind the loops that llvm-plugin/evis/evis_vec_symbolic.cpp rewrites. Bitwuzla and Z3 both have to agree to everything.
 `planner.py` asks for them, loop by loop. What the instructions mean is checked in `meaning.py`.
 
   turn      One turn of the loop, as the contract of layer 1 has it, is what the plugin says it is: what it writes and where, what it

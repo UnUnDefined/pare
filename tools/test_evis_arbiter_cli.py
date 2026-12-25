@@ -840,7 +840,8 @@ class Command(unittest.TestCase):
             self.assertEqual(sum(n for _, n, _ in cache_cmd.items("proofs")), sum((proofs / f).stat().st_size for f in there))
             self.assertIn(f"{smt_cache.FILE}-wal", there)
             self.assertEqual(self.call("cache", "clear", "--proofs")[0], 0)
-            self.assertEqual([f.name for f in proofs.iterdir() if f.is_file()], [])
+            # The repair lock is still held by c. The database and its sidecars are gone.
+            self.assertEqual([f.name for f in proofs.iterdir() if f.is_file()], [f"{smt_cache.FILE}.lock"])
             c.close()
         with mock.patch.dict(os.environ, {**env, "EVIS_PROOF_CACHE": "off"}):
             self.assertEqual(cache_cmd.root("proofs"), config.cache_root())
@@ -959,6 +960,7 @@ class Command(unittest.TestCase):
             self.assertRaisesRegex(driver.Unavailable, "is not built", driver.backend)
             self.assertIsNone(driver.backend("off"))
             self.assertRaises(driver.Unavailable, driver.backend, "gcc")
+            self.assertRaises(driver.Unavailable, driver.backend, "legacy")
         code, _, err = self.call("build", "--release", env=none)
         self.assertEqual((code, "is not built" in err), (1, True))
         (self.d / "e/gen").mkdir(parents=True)
@@ -1116,7 +1118,7 @@ def crc_table():
     return out
 
 
-@unittest.skipUnless(cc.legacy_ready(), "the kernels of tools/pare_opt_x86 are not proved in this checkout (python3 -B tools/pare_opt_x86/proofs.py --no-model)")
+@unittest.skipUnless(driver.plugin_path().is_file(), "build libevis.so first")
 class EndToEnd(unittest.TestCase):
     """The whole way, with the plugins that exist today: survey, proofs, arbiter, plan, second pass, lock"""
 
@@ -1124,17 +1126,17 @@ class EndToEnd(unittest.TestCase):
         self.d = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
     def test_cargo(self):
-        features = "-Ctarget-cpu=native"  # lists every feature. pare_x86_lower of this branch does not see what x86-64-v3 brings along
+        features = "-Ctarget-cpu=native"
         package(self.d, {"src/main.rs": CRC_MAIN, "sums/src/lib.rs": CRC_RS, "sums/Cargo.toml": '[package]\nname = "sums"\nversion = "0.1.0"\nedition = "2021"\n'}, '[dependencies]\nsums = { path = "sums" }\n')
         r = shell("cargo", "build", "--release", "--offline", cwd=self.d, CARGO_TARGET_DIR=self.d / "plain", RUSTFLAGS=features)
         self.assertEqual(r.returncode, 0, r.stderr)
-        r = shell(ROOT / "bin/evis", "build", "--release", "--offline", "--report", cwd=self.d, RUSTFLAGS=features, EVIS_BACKEND="legacy", EVIS_STRICT=1, EVIS_KEEP=self.d / "keep")
+        r = shell(ROOT / "bin/evis", "build", "--release", "--offline", "--report", cwd=self.d, RUSTFLAGS=features, EVIS_BACKEND="libevis", EVIS_ENGINES="seq", EVIS_STRICT=1, EVIS_KEEP=self.d / "keep")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("crc32c in ", r.stdout, r.stderr)
         self.assertNotIn("jobserver", r.stderr)
         lib, = (self.d / "target/release").rglob("libsums-*.rlib")
         lock, bad = driver.audit(lib)
-        self.assertEqual((bad, [x["kind"] for x in lock["applied"]], lock["backend"]), ([], ["crc32c"], "legacy"))
+        self.assertEqual((bad, [x["kind"] for x in lock["applied"]], lock["backend"]), ([], ["seq_crc32c"], "libevis"))
         e, = lock["plan"]["stage2_lowering"]
         self.assertEqual((e["kind"], e["params"]["min"], ps.verify_plan(lock["plan"])), ("seq_crc32c", 16, (True, [])))  # the planner says 8, the arbiter 16
         side, = (self.d / "keep").glob("evis-sums-*/evis_plan.proofs.json")
@@ -1149,11 +1151,11 @@ class EndToEnd(unittest.TestCase):
     def test_cc(self):
         (self.d / "crc.c").write_text(CRC_C % ",".join(map(str, crc_table())))
         args = ["-O3", *FEATURES, "-fPIC", "-c", self.d / "crc.c", "-MD", "-MF", self.d / "crc.d", "-o"]
-        r = shell(ROOT / "bin/evis-cc", *args, self.d / "crc.o", EVIS_STRICT=1, EVIS_VERBOSE=1, EVIS_BACKEND="legacy")
+        r = shell(ROOT / "bin/evis-cc", *args, self.d / "crc.o", EVIS_STRICT=1, EVIS_VERBOSE=1, EVIS_BACKEND="libevis", EVIS_ENGINES="seq")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("crc32c lowered", r.stderr)
         lock, bad = driver.audit(self.d / "crc.o")
-        self.assertEqual((bad, lock["kind"], [x["kind"] for x in lock["applied"]]), ([], "object", ["crc32c"]))
+        self.assertEqual((bad, lock["kind"], [x["kind"] for x in lock["applied"]]), ([], "object", ["seq_crc32c"]))
         self.assertIn("crc.c", (self.d / "crc.d").read_text())
         self.assertEqual(shell(cc.clang(False), *args, self.d / "plain.o").returncode, 0)
         libs = []
@@ -1169,7 +1171,7 @@ class EndToEnd(unittest.TestCase):
         # A file without such a loop stays what clang made of it.
         (self.d / "x.c").write_text("int f(int x) { return x + 1; }\n")
         for command, name in ((cc.clang(False), "a.o"), (ROOT / "bin/evis-cc", "b.o")):
-            self.assertEqual(shell(command, "-O2", "-c", self.d / "x.c", "-o", self.d / name, EVIS_BACKEND="legacy", EVIS_STRICT=1).returncode, 0)
+            self.assertEqual(shell(command, "-O2", "-c", self.d / "x.c", "-o", self.d / name, EVIS_BACKEND="libevis", EVIS_ENGINES="seq", EVIS_STRICT=1).returncode, 0)
         self.assertEqual((self.d / "a.o").read_bytes(), (self.d / "b.o").read_bytes())
 
 

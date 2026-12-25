@@ -7,7 +7,7 @@ The engines belong to other tracks. Here stubs take their place, written into ta
 of llvm-plugin/, also when the real ones exist. So this file tests the core and nothing else. The stubs write down what they are asked, "lower" a loop by marking it,
 and two of them do a small rewrite with the tools of evis_loop_utils.cpp, which is then compiled and run against the original.
 
-What is compared with something that was not written for this test: contracts with those of libpare_contract.so byte for byte, canonical JSON and
+What is compared with something that was not written for this test: contracts with the frozen reference, canonical JSON and
 digests with plan_schema.py, the numbers of the fast mode with the contracts, processor features with LLVM's table read in another way and with this machine.
 """
 import copy
@@ -869,9 +869,9 @@ def evis():
     return Path(run([to / "build_evis.sh", WORK]).stdout.split()[-1])
 
 
-@functools.cache
-def old_contract():
-    return Path(run([PLUGIN / "build.sh", WORK / "pare-contract"], env={"PARE_BUILD_JOBS": 1}).stdout.split()[-1])
+# Captured on d738878 after byte-for-byte parity with the standalone extractor.
+# Each digest covers all JSONL records in emission order, including summaries.
+GOLDEN = json.loads((ROOT / "tools/fixtures/evis_contract.json").read_text())
 
 
 @functools.cache
@@ -1040,11 +1040,10 @@ class Build(Test):
         self.assertEqual(len(re.findall("^ok ", r.stderr, re.M)), len(CORE))
         self.assertNotIn("warning", r.stderr)
 
-    def test_the_list_of_vector_intrinsics_is_the_old_one(self):
-        cases_of = lambda f: re.findall(r"case (Intrinsic::\w+):", re.search(r"bool pare::vectorIntrinsic.*?\n}\n", f.read_text(), re.S)[0])  # noqa: E731
-        old = cases_of(PLUGIN / "pare_contract.cpp")
-        self.assertGreater(len(old), 100)
-        self.assertEqual(cases_of(PLUGIN / "evis/evis_contract.cpp"), old)
+    def test_vector_intrinsics(self):
+        text = (PLUGIN / "evis/evis_contract.cpp").read_text()
+        body = re.search(r"bool pare::vectorIntrinsic.*?\n}\n", text, re.S)[0]
+        self.assertEqual(re.findall(r"case Intrinsic::(\w+):", body), GOLDEN["intrinsics"])
 
 
 class Features(Test):
@@ -1775,23 +1774,24 @@ def contracts_of(plugin, source, passes, env, var="PARE_CONTRACT_OUT"):
 class Contracts(Test):
     ALL = {f"PARE_CONTRACT_{x}": "1" for x in ("UNDEF", "FLOAT", "BLOCKS", "FUNCTION", "LOCS")}
 
-    def same(self, source, passes, env):
-        old = contracts_of(old_contract(), source, passes, env)[0]
-        new = contracts_of(evis(), source, passes, env)[0]
-        self.assertEqual(len(new), len(old))
-        for x, y in zip(old, new):
-            self.assertEqual(x, y)
-        return old
+    def check_reference(self, key, source, records):
+        # opt records its input path, including the worktree and process-specific scratch directory.
+        text = "\n".join(records).replace(json.dumps(str(source)), json.dumps(source.name))
+        self.assertEqual(sha(text), GOLDEN["sha256"][key], key)
+        return records
 
-    def test_the_same_text_as_the_old_plugin(self):
-        """Every byte, for a program of a few hundred loops: alone, in the pipeline and in a link, with and without calls."""
+    def same(self, key, source, passes, env):
+        return self.check_reference(key, source, contracts_of(evis(), source, passes, env)[0])
+
+    def test_contract_text(self):
+        """Every byte except the input directory, including the order of records and keys."""
         seen = 0
         for passes in ("pare-contract", "pare-contract-module", "default<O3>", "lto<O3>"):
             for calls in ("0", "1"):
-                for more in ({}, self.ALL, {**self.ALL, "PARE_CONTRACT_FUNCTION": "0", "PARE_CONTRACT_ACYCLIC": "60", "PARE_CONTRACT_BLOCKS_MIN": "3"}):
+                for mode, more in enumerate(({}, self.ALL, {**self.ALL, "PARE_CONTRACT_FUNCTION": "0", "PARE_CONTRACT_ACYCLIC": "60", "PARE_CONTRACT_BLOCKS_MIN": "3"})):
                     with self.subTest(passes=passes, calls=calls, more=sorted(more)):
                         source = rust_bitcode() if passes == "default<O3>" else rust_simple()
-                        got = self.same(source, passes, {"PARE_CONTRACT_CALLS": calls, **more})
+                        got = self.same(f"{passes}-{calls}-{mode}", source, passes, {"PARE_CONTRACT_CALLS": calls, **more})
                         self.assertEqual(json.loads(got[-1])["schema"], "pare.process_summary.v1")
                         seen += len(got)
         self.assertGreater(seen, 5000)
@@ -1805,7 +1805,7 @@ class Contracts(Test):
             (d / "in.ll").write_text(c.ir)
             for passes in ("pare-contract", "pare-contract-module"):
                 with self.subTest(c.name, passes=passes):
-                    got = self.same(d / "in.ll", passes, {"PARE_CONTRACT_CALLS": str(int(passes != "pare-contract")), **self.ALL})
+                    got = self.same(f"{c.name}-{passes}", d / "in.ll", passes, {"PARE_CONTRACT_CALLS": str(int(passes != "pare-contract")), **self.ALL})
                     marked += sum("maybe_undef" in x or '"op":"undef"' in x for x in got)
         self.assertGreater(marked, 20)
 
@@ -1813,11 +1813,11 @@ class Contracts(Test):
         return contracts_of(evis(), source or rust_simple(), "evis-contract", {"EVIS_CONTRACT_FLAGS": flags, **env}, "EVIS_CONTRACT_OUT")
 
     def test_the_new_variables(self):
-        old = contracts_of(old_contract(), rust_simple(), "pare-contract-module", {**self.ALL, "PARE_CONTRACT_CALLS": "1"})[0]
-        self.assertEqual(self.full()[0], old)
+        expected = self.check_reference("pare-contract-module-1-1", rust_simple(), self.full()[0])
         plain = [json.loads(x) for x in self.full("undef,float")[0]]  # without calls, but where the module passes stand: the place has to be right
         self.assertEqual({c["metadata"]["hook"] for c in plain if "metadata" in c}, {"optimizer_early"})
-        before = [json.loads(x) for x in contracts_of(old_contract(), rust_simple(), "pare-contract", {"PARE_CONTRACT_UNDEF": "1", "PARE_CONTRACT_FLOAT": "1"})[0]]
+        records = self.same("plain", rust_simple(), "pare-contract", {"PARE_CONTRACT_UNDEF": "1", "PARE_CONTRACT_FLOAT": "1"})
+        before = [json.loads(x) for x in records]
         for c in before:
             c.get("metadata", {}).pop("hook", None)
         for c in plain:
@@ -1826,7 +1826,7 @@ class Contracts(Test):
         self.assertEqual(self.full("undef,float")[0], self.full("")[0])  # the defaults
         self.assertEqual(self.full(EVIS_CONTRACT_MODE="off")[0], [])
         got, _, err = self.full(PARE_CONTRACT_OUT=self.folder(), PARE_CONTRACT_TEXT="1", PARE_CONTRACT_CALLS="0")  # the new ones win
-        self.assertEqual(got, old, err)
+        self.assertEqual(got, expected, err)
 
     def test_on_demand(self):
         """The same text as in the mode `full`, for what is listed, what stands inside of it and what it refers to. Nothing else."""
@@ -1996,7 +1996,7 @@ def main():
     start = time.time()
     shutil.rmtree(RUN, ignore_errors=True)  # of an old process with the same number
     RUN.mkdir(parents=True)
-    print(f"built {evis().relative_to(ROOT)} and {old_contract().relative_to(ROOT)} in {time.time() - start:.0f} s", file=sys.stderr)
+    print(f"built {evis().relative_to(ROOT)} in {time.time() - start:.0f} s", file=sys.stderr)
     if unittest.main(verbosity=2, exit=False).result.wasSuccessful():
         shutil.rmtree(RUN)
     else:

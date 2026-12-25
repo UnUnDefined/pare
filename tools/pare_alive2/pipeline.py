@@ -28,10 +28,8 @@ def quiet():
 
 
 def plugin():
-    """The plugin that writes contracts. The one of its own as long as its script is there, else libevis.so: that has the same pass and the same variables."""
-    script = next((x for x in (ROOT / "llvm-plugin/build.sh", ROOT / "llvm-plugin/build_evis.sh") if x.is_file()), None)
-    if script is None:
-        raise SystemExit("llvm-plugin has neither build.sh nor build_evis.sh")
+    """Build the unified contract extractor."""
+    script = ROOT / "llvm-plugin/build_evis.sh"
     r = subprocess.run(["bash", script], capture_output=True, text=True)
     if r.returncode:
         raise SystemExit(f"{script.name}: the plugin does not build\n{r.stderr[-3000:]}")

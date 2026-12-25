@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of layer 2C: `llvm-plugin/pare_x86_parsers.cpp` and `tools/pare_opt_parsers`.
+"""Tests of layer 2C: `llvm-plugin/evis/evis_seq_parsers.cpp` and `tools/pare_opt_parsers`.
 
     python3 -B tools/test_pare_opt_parsers.py [Class ...]
 
@@ -107,30 +107,30 @@ def run(cmd, env=None, ok=True, timeout=300):
     return r
 
 
-def rustc(out, env=None, cpu="native", plugins=None):
+def rustc(out, env=None, cpu="native", plugins=None, options=()):
     out.mkdir(parents=True, exist_ok=True)
-    plugins = (bench.rb.plugin(), kernels.plugin()) if plugins is None else plugins
-    run(["rustc", "--edition=2021", "-Cpanic=abort", "-Ccodegen-units=1", "-Copt-level=3", f"-Ctarget-cpu={cpu}", "--cap-lints=allow", *(f"-Zllvm-plugins={p}" for p in plugins),
+    plugins = (kernels.plugin(),) if plugins is None else plugins
+    run(["rustc", "--edition=2021", "-Cpanic=abort", "-Ccodegen-units=1", "-Copt-level=3", f"-Ctarget-cpu={cpu}", "--cap-lints=allow", *options, *(f"-Zllvm-plugins={p}" for p in plugins),
          "--crate-type=cdylib", "--crate-name=loops", WORK / "loops.rs", "-o", out / "libloops.so"], env)
     return out / "libloops.so"
 
 
-def survey(name, cpu="native", plugins=None):
+def survey(name, cpu="native", plugins=None, options=()):
     d = WORK / name
     for x in ("contracts", "survey"):
         (d / x).mkdir(parents=True)
-    rustc(d, cpu=cpu, plugins=plugins, env={"PARE_CONTRACT_OUT": d / "contracts", "PARE_PARSERS_SURVEY": d / "survey", **{f"PARE_CONTRACT_{k}": v for k, v in bench.rb.MODES.items()}, **LIB, "ASAN_OPTIONS": "detect_leaks=0"})
+    rustc(d, cpu=cpu, plugins=plugins, options=options, env={"PARE_CONTRACT_OUT": d / "contracts", "PARE_PARSERS_SURVEY": d / "survey", **{f"PARE_CONTRACT_{k}": v for k, v in bench.rb.MODES.items()}, **LIB, "ASAN_OPTIONS": "detect_leaks=0"})
     return d / "contracts", d / "survey"
 
 
-def lowered(name, entries, cpu="native", raw=None, plugins=None, env=None):
+def lowered(name, entries, cpu="native", raw=None, plugins=None, env=None, options=()):
     """(library, function -> [(action, why)]) with these entries, or with the plan file `raw`"""
     d = WORK / name
     d.mkdir(parents=True)
     plan = raw or d / "plan.json"
     if raw is None:
         kernels.write_plan(plan, entries)
-    so = rustc(d, cpu=cpu, plugins=plugins, env={"PARE_PARSERS_PLAN": plan, "PARE_PARSERS_LOG": d / "log", **(env or {})})
+    so = rustc(d, cpu=cpu, plugins=plugins, options=options, env={"PARE_PARSERS_PLAN": plan, "PARE_PARSERS_LOG": d / "log", **(env or {})})
     said = {}
     for x in (d / "log").read_text().splitlines() if (d / "log").exists() else []:
         x = json.loads(x)
@@ -649,12 +649,12 @@ class Sanitized(unittest.TestCase):
         d = WORK / "asan"
         for x in ("contracts", "survey", "asan_survey"):
             (d / x).mkdir(parents=True)
-        so = kernels.plugin(ROOT / "target/pare-x86-parsers-asan", "-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", "-fno-sanitize=vptr", "-fno-sanitize-recover=undefined")
+        so = kernels.lower.build_plugin(sanitize=True)
         runtime = run(["g++", "-print-file-name=libasan.so"]).stdout.strip()
         run(["rustc", "--edition=2021", "-Cpanic=abort", "-Ccodegen-units=1", "-Copt-level=3", "-Ctarget-cpu=native", "-Cno-prepopulate-passes", "--emit=llvm-bc", "--crate-type=lib", "--crate-name=loops", WORK / "loops.rs", "-o", d / "in.bc"])
         clean = {**LIB, "LD_PRELOAD": runtime, "ASAN_OPTIONS": "detect_leaks=0:alloc_dealloc_mismatch=0:detect_container_overflow=0:halt_on_error=1", "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"}
         opt, modes = [proofs.P.LLVM / "opt", "-passes=default<O3>", d / "in.bc"], {f"PARE_CONTRACT_{k}": v for k, v in bench.rb.MODES.items()}
-        run([*opt, f"-load-pass-plugin={bench.rb.plugin()}", f"-load-pass-plugin={kernels.plugin()}", "-o", d / "s.bc"], {**LIB, "PARE_CONTRACT_OUT": d / "contracts", "PARE_PARSERS_SURVEY": d / "survey", **modes})
+        run([*opt, f"-load-pass-plugin={kernels.plugin()}", "-o", d / "s.bc"], {**LIB, "PARE_CONTRACT_OUT": d / "contracts", "PARE_PARSERS_SURVEY": d / "survey", **modes})
         run([*opt, f"-load-pass-plugin={so}", "-o", d / "s2.bc"], {**clean, "PARE_PARSERS_SURVEY": d / "asan_survey"})
         self.assertEqual(*[json.loads(next((d / x).glob("*.json")).read_text())["functions"] for x in ("survey", "asan_survey")])
         runs, _, _ = state_skip.make(d / "contracts", d / "survey")

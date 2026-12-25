@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Proofs of the machine code that pare_x86_parsers.cpp puts into programs.
+"""Proofs of the machine code that evis_seq_parsers.cpp puts into programs.
 
     python3 -B tools/pare_opt_parsers/proofs.py [--no-model]
 

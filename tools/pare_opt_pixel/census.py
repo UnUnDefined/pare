@@ -8,6 +8,7 @@ Only crates of Train and Val-1, from copies of the pinned commits. A loop counts
 """
 import collections
 import ctypes
+import fcntl
 import json
 import shutil
 import subprocess
@@ -63,9 +64,12 @@ def main(argv):
         for f, k in x["other"].items():
             print("     no kernel:", k, "\n         ", f)
         print("     left:", x["why none"])
-    with cache.locked(OUT / "census.json"):
-        old = json.loads((OUT / "census.json").read_text()) if (OUT / "census.json").exists() else {}
-        cache.publish(OUT / "census.json", json.dumps({**old, **out}, indent=1).encode())
+    # Lock a stable sibling because publish replaces the JSON file atomically.
+    path = OUT / "census.json"
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = json.loads(path.read_text()) if path.exists() else {}
+        cache.publish(path, json.dumps({**old, **out}, indent=1).encode())
 
 
 if __name__ == "__main__":

@@ -36,9 +36,9 @@ CACHE = ROOT / "target/pare-x86-pixel/proofs"
 
 
 def plugin():
-    r = subprocess.run(["bash", ROOT / "llvm-plugin/build_x86_pixel.sh"], capture_output=True, text=True)
+    r = subprocess.run(["bash", ROOT / "llvm-plugin/build_evis.sh"], capture_output=True, text=True)
     if r.returncode or not Path(r.stdout.strip()).is_file():
-        raise SystemExit(f"build_x86_pixel.sh made no plugin\n{r.stdout[-400:]}\n{r.stderr[-4000:]}")
+        raise SystemExit(f"build_evis.sh made no plugin\n{r.stdout[-400:]}\n{r.stderr[-4000:]}")
     return r.stdout.strip()
 
 

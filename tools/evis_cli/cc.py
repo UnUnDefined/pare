@@ -4,9 +4,7 @@ Whatever is not one C or C++ file compiled to an object with -O2 or -O3 goes to 
 -flto, several files, and every option that is not in `KNOWN`, because nobody here can say what it means for the second half of the pipeline.
 
 The rest is compiled by clang first, also with the very same arguments, so the object and the dependency file are there in any case. Then
-evis looks for loops: with libevis.so if it is built, else with tools/pare_clang/driver.py if its kernels are proved in this checkout (the first
-proof takes 20 minutes, which nobody wants in the middle of a `make`. EVIS_BACKEND=legacy asks for it). The object is replaced only if a
-kernel or a guard went in. tools/pare_clang always runs the passes of -O3, so such an object has -O3 code, also under -O2.
+evis looks for loops with libevis.so if it is built. The object is replaced only if a kernel or a guard went in.
 
 C does not say that two buffers are apart, so with libevis.so a file is looked at more than once. The first look drafts a test in front of every loop that reads a
 length or a pointer from memory in each turn, and tools/pare_clang/apart_guard.py proves the drafts. The second look is at the code with the proved tests in it, and
@@ -87,35 +85,6 @@ def job(args, cxx=False):
     if cxx and language == "c":
         return None, "a C file that is compiled as C++"
     return (source, Path(out) if out else Path(source.stem + ".o"), flags, level), None
-
-
-def legacy_ready():
-    """Are the kernels of tools/pare_opt_x86 proved in this checkout, by the code that is there now?"""
-    if not (driver.ROOT / "target/pare-opt-x86/kernel_proofs.json").exists():
-        return False
-    from pare_opt_x86 import kernels, proofs
-    with kernels.old_plugin():
-        return json.loads((proofs.OUT / "kernel_proofs.json").read_text())["key"] == proofs.together(proofs.TASKS)
-
-
-def with_legacy(source, flags, work):
-    """tools/pare_clang, with the arbiter between its planner and its last step. (object, plan, log of the plugin), or None if nothing changes."""
-    from evis_opt import adapters, arbiter, plan_schema
-    from pare_clang import driver as old
-    from pare_opt_x86 import kernels
-    r = old.compile_file(source.resolve(), work, flags, scans=True)
-    draft = next(iter(sorted((work / "drafts").glob("*.json"))), None)
-    found = adapters.collect(x86=work / "x86_plan.json", guard=work / "guard_plan.json" if r["guards"] else None, draft=draft, contracts=work / "contracts-b")
-    result = arbiter.arbitrate(driver.wanted(found))
-    made = arbiter.write(work / "evis_plan.json", result, *adapters.kernel_digests(x86=work / "x86_plan.json"), plan_schema.read_key())
-    if not plan_schema.entries_of(made):
-        return None
-    guards, log = {}, work / "won.jsonl"
-    if made["stage0_clang_guards"]:
-        guards = {"PARE_GUARD_PLAN": work / "guard_plan.json", "PARE_GUARD_LOG": log}
-    kernels.write_plan(work / "x86_won.json", adapters.survivors(work / "x86_plan.json", result))
-    old.opt(work / "raw.ll", work / "won.ll", "guard", "x86", PARE_X86_PLAN=work / "x86_won.json", PARE_X86_LOG=log, **guards)
-    return old.llc(work / "won.ll", work / "won.o"), made, driver.rows(log)
 
 
 def hook_for(source):
@@ -319,27 +288,15 @@ def proved_guards(seen, only):
 
 
 def chosen():
-    """How to optimize: `Libevis`, "legacy", or None with a reason"""
+    """The selected backend, or the reason for keeping clang's object."""
     want = os.environ.get("EVIS_BACKEND") or "auto"
-    if want == "legacy":
-        return "legacy", None
     try:
         back = driver.backend(want)
         return back, None if back else "EVIS_BACKEND=off"
     except driver.Unavailable as e:
         if want != "auto":
             raise
-        return ("legacy", None) if legacy_ready() else (None, f"{e}. The kernels of tools/pare_clang are not proved in this checkout either")
-
-
-class _Old:
-    """What a lock says about tools/pare_clang"""
-    name = "pare_clang"
-
-    @property
-    def plugins(self):
-        from pare_clang import driver as old
-        return [Path(old.plugin(p)) for p in ("guard", "contract", "x86")]
+        return None, str(e)
 
 
 def main(argv, cxx=False):
@@ -370,7 +327,7 @@ def main(argv, cxx=False):
             work = Path(tempfile.mkdtemp(prefix=f"evis-{source.stem}-", dir=keep)).resolve()
             if not keep:
                 stack.callback(shutil.rmtree, work, ignore_errors=True)
-            got = with_legacy(source, flags, work) if back == "legacy" else with_libevis(source, flags, level, work, back)
+            got = with_libevis(source, flags, level, work, back)
             if got is None or not any(x.get("action") in driver.DONE for x in got[2]):
                 return 0
             obj, made, log = got
@@ -379,7 +336,7 @@ def main(argv, cxx=False):
             near = out.with_name(f".{out.name}.evis-{os.getpid()}")
             shutil.copyfile(obj, near)
             os.replace(near, out)
-            driver.write_lock(out, _Old() if back == "legacy" else back, made, log)
+            driver.write_lock(out, back, made, log)
             if os.environ.get("EVIS_VERBOSE") == "1":
                 for x in log:
                     driver.say(f"{x.get('function') or x.get('loop')}: {x.get('kind', 'guard')} {x['action']} {x.get('why', '')}".rstrip())

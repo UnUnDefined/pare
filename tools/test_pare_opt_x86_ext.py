@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of the kernel families of `llvm-plugin/pare_x86_ext.cpp` and `tools/pare_opt_x86_ext`.
+"""Tests of the kernel families of `llvm-plugin/evis/evis_vec_symbolic.cpp` and `tools/pare_opt_x86_ext`.
 
     python3 -B tools/test_pare_opt_x86_ext.py [--fast] [Class ...]
 
@@ -65,8 +65,8 @@ SHAPES = {
     "xor_key": (1, 0, 0, 0, 0, (0,)), "swap16": (2, 0, 2, 0, 0, (0, 1)), "backward": (1, 0, 1, 0, 0, (0, 1)), "until_zero": (1, 0, 1, 0, 4, (0, 1)),
     "ycbcr": (3, 0, 3, 0, 0, (0, 1)), "gray": (1, 0, 3, 0, 0, (0, 1)), "blend": (1, 0, 1, 0, 0, (0, 1)), "bgr": (3, 0, 3, 0, 0, (0, 1)),
     "clamp16": (1, 0, 2, 0, 0, (0, 1)), "smooth": (2, 0, 1, 1, 0, (0, 1)), "mix32": (4, 0, 4, 0, 0, (0, 1)),
-    **{f"{x}4": (4, 0, 4, 0, 1, (0, 1)) for x in ("axpy", "fused", "ratio", "negated", "smaller", "between", "rows")},
-    **{f"{x}8": (8, 0, 8, 0, 2, (0, 1)) for x in ("axpy", "fused", "ratio", "root", "larger", "reversed", "rows")},
+    **{f"{x}4": (4, 0, 4, 0, 1, (0, 1)) for x in ("axpy", "fused", "ratio", "negated", "smaller", "between")},
+    **{f"{x}8": (8, 0, 8, 0, 2, (0, 1)) for x in ("axpy", "fused", "ratio", "root", "larger", "reversed")},
     "last_and_count": (1, 0, 1, 0, 0, (0, 1)),
 }
 COPIES = {x for x in SHAPES if x.startswith("copy_")}
@@ -76,7 +76,9 @@ full_only = unittest.skipIf(FAST, "only in the full tier")
 FLOATS = {x for x, s in SHAPES.items() if s[4] in (1, 2)}
 BAD = {"bad_running_sum": (4, 0, 4, 0, 1, (0,)), "bad_prefix": (1, 0, 0, 0, 0, (0,)), "bad_pack": (1, 0, 1, 0, 0, (0,)), "bad_histogram": (0, 64, 1, 0, 0, (0,)),
        "bad_volatile": (1, 0, 1, 0, 0, (0,)), "bad_varint": (1, 0, 1, 1, 0, (0,)), "bad_hash": (1, 0, 1, 0, 0, (0,)),
-       "bad_in_place": (1, 0, 0, 0, 4, (0,))}
+       "bad_in_place": (1, 0, 0, 0, 4, (0,)),
+       # libevis refuses these two loops because they construct a pointer from a number.
+       "rows4": (4, 0, 4, 0, 1, (0, 1)), "rows8": (8, 0, 8, 0, 2, (0, 1))}
 
 
 # -- loops made up at random ------------------------------------------------------------------------------------------------
@@ -183,9 +185,9 @@ def survey(source, out, cpu="native", contracts=True):
     """(contracts, survey) of a build"""
     for x in ("contracts", "survey"):
         (out / x).mkdir(parents=True)
-    env = {"PARE_X86_EXT_SURVEY": out / "survey", **({"PARE_CONTRACT_OUT": out / "contracts", **bench_ext.MODES} if contracts else {})}
-    rustc(source, out, cpu=cpu, env=env, plugins=([bench_ext.rb.plugin()] if contracts else []) + [kernels.plugin()])
-    return out / "contracts", out / "survey"
+    env = {"EVIS_SURVEY_ENGINES": "vec", "EVIS_SURVEY": out / "survey", **({"PARE_CONTRACT_OUT": out / "contracts", **bench_ext.MODES} if contracts else {})}
+    rustc(source, out, cpu=cpu, env=env, plugins=[kernels.plugin()])
+    return out / "contracts", out / "survey/vec"
 
 
 def lowered(source, name, entries, cpu="native", raw=None):
@@ -194,8 +196,8 @@ def lowered(source, name, entries, cpu="native", raw=None):
     d.mkdir(parents=True)
     plan = raw or d / "plan.json"
     if raw is None:
-        kernels.write_plan(plan, entries)
-    so = rustc(source, d, cpu=cpu, env={"PARE_X86_EXT_PLAN": plan, "PARE_X86_EXT_LOG": d / "log"}, plugins=[kernels.plugin()])
+        kernels.write_evis_plan(plan, entries)
+    so = rustc(source, d, cpu=cpu, env={"EVIS_PLAN": plan, "EVIS_LOG": d / "log"}, plugins=[kernels.plugin()])
     return so, said(d / "log")
 
 
@@ -531,7 +533,7 @@ class Meaning(unittest.TestCase):
     def test_instructions(self):
         """Those of the test library and those of the benchmark surveys that exist and belong to this version of the plugin."""
         folders = [surveyed()[1]]
-        for x in sorted((ROOT / "target/pare-opt-x86-ext").glob("*/count/survey")):
+        for x in sorted((ROOT / "target/pare-opt-x86-ext").glob("*/count/survey/vec")):
             some = next(iter(x.glob("*.json")), None)
             if some and json.loads(some.read_text())["kernels"] == kernels.digest():
                 folders.append(x)
@@ -558,15 +560,17 @@ class Refusals(unittest.TestCase):
         """Every digest, and everything that the plugin looks up. Nothing at all may be lowered then."""
         d = WORK / "plans"
         d.mkdir()
-        kernels.write_plan(d / "good.json", fitting())
+        kernels.write_evis_plan(d / "good.json", fitting())
         plan = json.loads((d / "good.json").read_text())
 
         def edit(fn):
             p = copy.deepcopy(plan)
             fn(p)
             return p
-        cases = {"lanes": edit(lambda p: p["entries"][0].update(lanes=4)), "dropped": edit(lambda p: p["entries"].pop()), "kernels": edit(lambda p: p.update(kernels="0" * 64)), "version": edit(lambda p: p.update(version=2)),
-                 "top": edit(lambda p: p.update(digest="0" * 64)), "unproved": edit(lambda p: p["entries"][0].pop("proof")), "not_json": None}
+        cases = {"lanes": edit(lambda p: p["stage2_lowering"][0]["params"].update(lanes=3)),
+                 "dropped": edit(lambda p: p["stage2_lowering"].pop()), "kernels": edit(lambda p: p["digests"].update(vec_source="0" * 64)),
+                 "version": edit(lambda p: p.update(version=2)), "top": edit(lambda p: p["digests"].update(plan_sha256="0" * 64)),
+                 "unproved": edit(lambda p: p["stage2_lowering"][0].pop("proof")), "not_json": None}
         if FAST:
             cases = {k: cases[k] for k in ("lanes", "kernels", "top")}
         with concurrent.futures.ThreadPoolExecutor(JOBS) as threads:
@@ -585,6 +589,9 @@ class Refusals(unittest.TestCase):
         a, c = by["gray"], by["copy_back"]
         cases = {"hash": {**a, "ir": "0" * 64}, "header": {**a, "header": 99}, "not_a_loop": {**a, "header": 0}, "turn": {**a, "turn": by["upper"]["turn"]}, "kind": {**a, "kind": "magic"}, "copy_kind": {**a, "kind": "copy"},
                  "no_lanes": {**a, "lanes": 0}, "three": {**a, "lanes": 3}, "many": {**a, "lanes": 64}, "gray_as_copy": {**a, "kind": "copy", "lanes": 0}, "copy_as_lanes": {**c, "lanes": 32}}
+        from evis_opt.plan_schema import PlanError
+        with self.assertRaises(PlanError):
+            kernels.write_evis_plan(WORK / "unknown.json", [cases.pop("kind")])
         if FAST:
             cases = {k: cases[k] for k in ("hash", "turn", "three", "copy_as_lanes")}
         with concurrent.futures.ThreadPoolExecutor(JOBS) as threads:
@@ -623,7 +630,7 @@ class Sanitized(unittest.TestCase):
         """`opt` with the instrumented plugin gives what it gives with the real one: surveys, lowered code, refusals."""
         d = WORK / "asan"
         d.mkdir()
-        so = kernels.plugin(ROOT / "target/pare-x86-ext-asan", True)
+        so = kernels.seq.build_plugin(sanitize=True)
         runtime = run(["g++", "-print-file-name=libasan.so"]).stdout.strip()
         clean = {**LIB, "LD_PRELOAD": runtime, "ASAN_OPTIONS": "detect_leaks=0:alloc_dealloc_mismatch=0:detect_container_overflow=0:halt_on_error=1", "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"}
         text, _ = random_library(3, 30 if FAST else 120)
@@ -636,20 +643,21 @@ class Sanitized(unittest.TestCase):
             arms, wrote = (("real", kernels.plugin(), LIB), ("asan", so, clean)), []
             for arm, plugin, env in arms:
                 (d / f"{source.stem}_{arm}").mkdir()
-                r = run([*opt, f"-load-pass-plugin={plugin}", "-o", "/dev/null"], {**env, "PARE_X86_EXT_SURVEY": d / f"{source.stem}_{arm}"})
+                r = run([*opt, f"-load-pass-plugin={plugin}", "-o", "/dev/null"], {**env, "EVIS_SURVEY_ENGINES": "vec", "EVIS_SURVEY": d / f"{source.stem}_{arm}"})
                 self.assertNotRegex(r.stderr, "Sanitizer|runtime error")
-                wrote.append([(p.suffix, p.read_bytes()) for p in sorted((d / f"{source.stem}_{arm}").iterdir())])
+                folder = d / f"{source.stem}_{arm}/vec"
+                wrote.append([(p.suffix, p.read_bytes()) for p in sorted(folder.iterdir()) if p.is_file()])
             self.assertEqual(*wrote)
             for w in (0, 32) if FAST else (0, 8, 32):
-                entries = unproved(d / f"{source.stem}_real", w)
+                entries = unproved(d / f"{source.stem}_real/vec", w)
                 plans = {"good": entries, "wrong": [{**e, "turn": entries[i - 1]["turn"], "header": e["header"] + i % 2} for i, e in enumerate(entries)]}
                 for name, some in plans.items():
                     if not some:
                         continue
                     base = d / f"{source.stem}_{w}_{name}"
-                    kernels.write_plan(base.with_suffix(".json"), some)
+                    kernels.write_evis_plan(base.with_suffix(".json"), some)
                     for arm, plugin, env in arms:
-                        r = run([*opt, f"-load-pass-plugin={plugin}", "-o", f"{base}_{arm}.bc"], {**env, "PARE_X86_EXT_PLAN": base.with_suffix(".json"), "PARE_X86_EXT_LOG": f"{base}_{arm}.log"})
+                        r = run([*opt, f"-load-pass-plugin={plugin}", "-o", f"{base}_{arm}.bc"], {**env, "EVIS_PLAN": base.with_suffix(".json"), "EVIS_LOG": f"{base}_{arm}.log"})
                         self.assertNotRegex(r.stderr, "Sanitizer|runtime error")
                     self.assertEqual(Path(f"{base}_real.bc").read_bytes(), Path(f"{base}_asan.bc").read_bytes())
                     seen |= {(name, a) for s in said(Path(f"{base}_asan.log")).values() for a, _ in s}

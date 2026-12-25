@@ -6,7 +6,7 @@
 rustc cannot host a sanitized plugin, so bitcode goes through the `opt` that belongs to rustc's own libLLVM: that of micro.rs and of whole
 crates, as rustc hands it to LLVM. Each file goes through the plugin in every arm, with broken IR, and with chunks of one turn. libLLVM
 itself is not instrumented, and its own `operator new` keeps the check that new and delete belong together switched off.
-The code that comes out is another matter: tools/test_pare_opt_vec.py runs it under AddressSanitizer.
+The compiler skips prefix lowering in functions with sanitizer attributes.
 """
 import collections
 import json
@@ -31,15 +31,7 @@ def sanitized():
     """(plugin, runtime library)"""
     OUT.mkdir(parents=True, exist_ok=True)
     runtime = subprocess.run(["g++", "-print-file-name=libasan.so"], capture_output=True, text=True, check=True).stdout.strip()
-    if build.libevis():  # it has a build of that kind of its own
-        r = subprocess.run(["bash", build.EVIS, OUT / "plugin"], env={**os.environ, "SANITIZE": "1"}, capture_output=True, text=True)
-        if r.returncode:
-            raise SystemExit("the plugin does not build\n" + r.stderr[-3000:])
-        return r.stdout.strip(), runtime
-    cxx = OUT / "cxx"
-    cxx.write_text('#!/bin/sh\nexec g++ "$@" -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined\n')
-    cxx.chmod(0o755)
-    so = subprocess.run(["bash", build.LEGACY, OUT / "plugin"], env={**os.environ, "CXX": str(cxx)}, capture_output=True, text=True, check=True).stdout.strip()
+    so = subprocess.run(["bash", build.EVIS, OUT / "plugin"], env={**os.environ, "SANITIZE": "1"}, capture_output=True, text=True, check=True).stdout.strip()
     return so, runtime
 
 

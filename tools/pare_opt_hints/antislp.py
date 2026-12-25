@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What is it worth to keep LLVM from packing 64-bit multiplications? Real crates, with libpare_hints.so doing only that.
+"""What is it worth to keep LLVM from packing 64-bit multiplications? Real crates, with libevis.so doing only that.
 
     python3 -B tools/pare_opt_hints/antislp.py export                 the sources, once
     python3 -B tools/pare_opt_hints/antislp.py build SPLIT ARM        SPLIT: train or val, ARM: native, idle, antislp or words. Builds may run side by side

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of the extraction extensions in llvm-plugin/pare_contract.cpp.
+"""Tests of the extraction extensions in llvm-plugin/evis/evis_contract.cpp.
 
     python3 -B tools/test_pare_contract_cpp_ext.py [name ...]
     python3 -B tools/test_pare_contract_cpp_ext.py --schema-diff     prints the change to schema.py for `git apply`
@@ -39,7 +39,7 @@ from pare_contract import census, hacks, schema, verify  # noqa: E402
 WORK = ROOT / "target/pare-contract-ext-tests"
 WORKERS = 4
 CAPPED = "import os, runpy, sys; os.cpu_count = lambda: 2 * %d; sys.argv = sys.argv[1:]; sys.path.insert(0, os.path.dirname(sys.argv[0])); runpy.run_path(sys.argv[0], run_name='__main__')" % WORKERS
-CPP = ROOT / "llvm-plugin/pare_contract.cpp"
+CPP = ROOT / "llvm-plugin/evis/evis_contract.cpp"
 ALL = {"UNDEF": 1, "FLOAT": 1, "BLOCKS": 1}
 
 # -- the reader --------------------------------------------------------------------------------

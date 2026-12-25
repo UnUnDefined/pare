@@ -25,7 +25,6 @@ import collections
 import ctypes
 import hashlib
 import json
-import os
 import signal
 import sys
 from pathlib import Path
@@ -53,11 +52,6 @@ TUNING = {"peel": 8, "again": 1, "min": 16, "alone": 48, "long": 16, "first": 8,
 # (1, 8): six take 14 to 80% less, three up to 0.3% more, and lines of `key = value` with comments 69% more, which is still a fifth of what rustc's loop takes. None of five programs of
 # Dev-84 that were counted runs such a loop, so nothing real says that these are the best numbers.
 STATES = {"again": 4, "ask": 4}
-
-
-def tuning():
-    """The older plugin knows no credit. There a run that is shorter than `long` ends all of them, and right behind a stop that is what comes. So its plans keep eight turns."""
-    return {**TUNING, "again": 8} if os.environ.get("EVIS_USE_LIBEVIS", "1") == "0" else TUNING
 
 
 def tuned(entry, states):
@@ -326,7 +320,7 @@ def plan_loop(job):
         if not cand["tables"] and kernels.skipped(name, rows) != run.set:
             raise No("the tables do not describe the set")
         meta = c["metadata"]
-        entry = {**outline({}, 1, goes_on), "kind": "run", "class": name, "tables": ",".join(x.hex() for x in rows), "set": cand["set"], "loads": cand["loads"], "ways": cand["ways"], "fold": int(cand["fold"]), **tuning()}
+        entry = {**outline({}, 1, goes_on), "kind": "run", "class": name, "tables": ",".join(x.hex() for x in rows), "set": cand["set"], "loads": cand["loads"], "ways": cand["ways"], "fold": int(cand["fold"]), **TUNING}
         evidence = {"claim": "a turn on one of these bytes keeps the state, moves the counters" + (" and copies the byte" if cand["copies"] else " and writes no byte"), "idle": show(run.set), "goals": goals,
                     "solver_queries": stats.queries, "rewritten": stats.rewritten, "the_program_checks": len(run.checks), "tables_at_run_time": len(cand["tables"]), "cells": len(cand["cells"]),
                     "preconditions": [{"need": n, "status": s, "by": by} for n, s, by in COMMON + NEEDS],
@@ -471,7 +465,6 @@ def main(argv):
     a.add_argument("survey")
     a.add_argument("-o", default=None)
     a = a.parse_args(argv)
-    os.environ.setdefault("EVIS_USE_LIBEVIS", "0")  # the plan written here is for the old plugin
     entries, evidence, refused = make(a.contracts, a.survey)
     for e in entries:
         x = evidence[e["proof"]]

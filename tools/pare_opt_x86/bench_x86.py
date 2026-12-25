@@ -10,9 +10,9 @@ Functions start at multiples of 64 bytes in all builds, plain included, unless -
 Four builds per split and flavour, all with -C target-cpu=native:
 
     plain    no plugin at all. This is what everything is compared with
-    survey   both plugins loaded, nothing changed: contracts of layer 1 and one fingerprint per function
-    all      both plugins loaded, every proved loop lowered
-    pare     both plugins loaded, only the loops of functions that `all` made cheaper
+    survey   libevis.so loaded, nothing changed: contracts of layer 1 and one fingerprint per function
+    all      libevis.so loaded, every proved loop lowered
+    pare     libevis.so loaded, only the loops of functions that `all` made cheaper
 
 A proof says that a rewrite is right, not that it pays: skipping three bytes with a vector costs more than three turns.
 So functions are kept by measurement, on the same workloads that are reported afterwards. That is profile-guided
@@ -52,7 +52,6 @@ import corpus  # noqa: E402
 import runtime_bench as rb  # noqa: E402
 from pare_opt_x86 import kernels, planner  # noqa: E402
 
-os.environ.setdefault("EVIS_USE_LIBEVIS", "0")  # this and all that import it load the old plugins, so the proofs have to be about those
 
 OUT = ROOT / "target/pare-opt-x86"
 # Two flavours. `wall` is what gets timed: everything this processor has. Valgrind 3.22 cannot decode GFNI, AVX-VNNI and carry-less
@@ -93,7 +92,7 @@ def environment(**more):
 
 
 def plugins():
-    return f"-Zllvm-plugins={rb.plugin()} -Zllvm-plugins={kernels.plugin()} "
+    return f"-Zllvm-plugins={kernels.plugin()} "
 
 
 def align64(on=True):
@@ -222,7 +221,7 @@ def choose(entries, before, after):
         if not old[f]:
             continue
         # The limb kernel is a function of its own. Its cost goes to its callers; with more than one, to each in full.
-        now = new[f] + (new["pare_x86_mul_acc"] if f in limbs else 0)
+        now = new[f] + (new[kernels.mul_acc_symbol()] if f in limbs else 0)
         rows.append({"function": f, "kinds": sorted(k), "before": old[f], "after": now, "kept": now <= GAIN * old[f]})
     rows.sort(key=lambda r: r["after"] - r["before"])
     return {r["function"] for r in rows if r["kept"]}, rows

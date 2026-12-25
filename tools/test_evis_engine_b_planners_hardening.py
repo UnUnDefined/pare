@@ -276,15 +276,6 @@ class Keys(unittest.TestCase):
     def test_each_plugin_answers_for_its_own_code(self):
         new = proofs.compiled()
         self.assertIs(proofs.compiled(), new)
-        if kernels.LEGACY_BUILD.is_file():
-            task = ("block", "pare_adler4")
-            key = proofs.proof_key(task)
-            with kernels.old_plugin():
-                old, old_key = proofs.compiled(), proofs.proof_key(task)
-            self.assertEqual(old.keys(), new.keys())
-            self.assertNotEqual(old["pare_adler4"], new["pare_adler4"], "if both plugins make the same code by now, this test says nothing")
-            self.assertNotEqual(old_key, key)
-            self.assertEqual(proofs.proof_key(task), key)
         with tempfile.TemporaryDirectory(dir=WORK) as d:
             so = Path(d, "libevis.so")
             shutil.copy(LIBEVIS, so)
@@ -296,14 +287,11 @@ class Keys(unittest.TestCase):
                 self.assertEqual(proofs.compiled(), new)
                 self.assertEqual(proofs._compiled.cache_info().misses, misses + 2)
 
-    def test_replacing_the_legacy_library_recompiles_its_kernels(self):
-        if not kernels.LEGACY_BUILD.is_file():
-            self.skipTest("no standalone x86 plugin")
-        with tempfile.TemporaryDirectory(dir=WORK) as d, kernels.old_plugin():
-            so, script = Path(d, "legacy.so"), Path(d, "build.sh")
-            shutil.copy(kernels.plugin(), so)
-            script.write_text(f'echo "{so}"\n')
-            with mock.patch.object(kernels, "LEGACY_BUILD", script):
+    def test_replacing_the_library_recompiles_its_kernels(self):
+        with tempfile.TemporaryDirectory(dir=WORK) as d:
+            so = Path(d, "libevis.so")
+            shutil.copy(LIBEVIS, so)
+            with mock.patch.dict(os.environ, EVIS_PLUGIN=str(so)):
                 first = proofs.compiled()
                 self.assertIs(proofs.compiled(), first)
                 copy = Path(d, "replacement.so")
@@ -313,10 +301,7 @@ class Keys(unittest.TestCase):
                 self.assertIsNot(second, first)
                 self.assertEqual(second, first)
 
-    def test_the_older_plugin_is_missed_with_a_sentence(self):
-        with mock.patch.object(kernels, "LEGACY_BUILD", ROOT / "llvm-plugin/gone.sh"), kernels.old_plugin():
-            with self.assertRaisesRegex(SystemExit, "no gone.sh any more"):
-                kernels.plugin()
+    def test_missing_override_is_an_error(self):
         with mock.patch.dict(os.environ, EVIS_PLUGIN="/nonexistent.so"), self.assertRaisesRegex(SystemExit, "is not there"):
             kernels.plugin()
 
@@ -583,25 +568,18 @@ class Prefix(unittest.TestCase):
         self.assertEqual(set(re.findall(r'"form", (?:"(\w+)"|Up \? "(\w+)" : "(\w+)")', text)), {("same", "", ""), ("", "up", "down")})  # the ones that `covers` knows
 
     def test_which_plugin(self):
-        there, gone = Path(__file__), ROOT / "llvm-plugin/gone.sh"
-        for asked, legacy, want in ((None, there, False), ("", there, False), ("0", there, False), ("1", there, True), (None, gone, True), ("", gone, True), ("1", gone, True), ("0", gone, None)):
-            env = {k: v for k, v in os.environ.items() if k not in ("EVIS_USE_LIBEVIS", "EVIS_PLUGIN")} | ({} if asked is None else {"EVIS_USE_LIBEVIS": asked})
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(build, "LEGACY", legacy), mock.patch.object(build, "_built", lambda script: script.name):
-                if want is None:
-                    with self.assertRaisesRegex(SystemExit, "no gone.sh any more"):
-                        build.plugin()
-                else:
-                    self.assertEqual(build.plugin(), build.EVIS.name if want else legacy.name, (asked, legacy.name))
-        with mock.patch.dict(os.environ, EVIS_USE_LIBEVIS="1", EVIS_PLUGIN=str(LIBEVIS)):
+        with mock.patch.dict(os.environ, EVIS_PLUGIN=""), mock.patch.object(build, "_built", lambda script: script.name):
+            self.assertEqual(build.plugin(), build.EVIS.name)
+        with mock.patch.dict(os.environ, EVIS_PLUGIN=str(LIBEVIS)):
             self.assertEqual(build.plugin(), str(LIBEVIS.resolve()))
-        with mock.patch.dict(os.environ, EVIS_USE_LIBEVIS="1", EVIS_PLUGIN="/nonexistent.so"), self.assertRaisesRegex(SystemExit, "is not there"):
+        with mock.patch.dict(os.environ, EVIS_PLUGIN="/nonexistent.so"), self.assertRaisesRegex(SystemExit, "is not there"):
             build.plugin()
 
     def test_a_script_that_fails(self):
         with tempfile.TemporaryDirectory(dir=WORK) as d:
-            script = Path(d, "build.sh")
+            script = Path(d, "build_evis.sh")
             script.write_text("echo no compiler >&2; exit 1\n")
-            with self.assertRaisesRegex(SystemExit, "build.sh: the plugin does not build\nno compiler"):
+            with self.assertRaisesRegex(SystemExit, "build_evis.sh: the plugin does not build\nno compiler"):
                 build._built(script)
 
     def test_stamp(self):
@@ -626,7 +604,7 @@ class Prefix(unittest.TestCase):
     def test_libevis_does_all_of_it(self):
         """The programs of micro.rs through libevis.so alone: the same results, functions of their own, and no test in them that is not proved."""
         source, arms = Path(build.__file__).parent / "micro.rs", ("native", "vec", "all", "c")
-        with tempfile.TemporaryDirectory(dir=WORK) as d, mock.patch.dict(os.environ, EVIS_USE_LIBEVIS="1", EVIS_PLUGIN=str(LIBEVIS)), mock.patch.object(build, "LEGACY", ROOT / "llvm-plugin/gone.sh"):
+        with tempfile.TemporaryDirectory(dir=WORK) as d, mock.patch.dict(os.environ, EVIS_PLUGIN=str(LIBEVIS)):
             d = Path(d)
 
             def run(arm):
@@ -653,7 +631,7 @@ class Prefix(unittest.TestCase):
 
     def test_a_copy_that_llvm_does_not_accept_is_dropped(self):
         """And what the plugin says about it is found, by the name that it has in libevis.so."""
-        with tempfile.TemporaryDirectory(dir=WORK) as d, mock.patch.dict(os.environ, EVIS_USE_LIBEVIS="1", EVIS_PLUGIN=str(LIBEVIS)):
+        with tempfile.TemporaryDirectory(dir=WORK) as d, mock.patch.dict(os.environ, EVIS_PLUGIN=str(LIBEVIS)):
             said = build.rustc(Path(build.__file__).parent / "micro.rs", Path(d, "x"), "vec", Path(d, "log.jsonl"), PARE_VEC_FAULT="1")
             self.assertTrue([x for x in said.splitlines() if any(s in x for s in build.SAYS)], said[-500:])
             self.assertEqual(sum(json.loads(x)["applied"] for x in Path(d, "log.jsonl").read_text().splitlines()), 0)
@@ -751,16 +729,13 @@ class Reader(unittest.TestCase):
                 t[rng.randrange(len(t))] = rng.choice(words)
                 self.read("\n".join([*lines[:i], " ".join(t), *lines[i + 1:]]) + "\n")
 
-    def test_libevis_writes_the_same_contracts(self):
-        """What is left when the plugin of its own is gone"""
+    def test_libevis_extracts_contracts_in_a_clean_environment(self):
         def strip(contracts):
             return [{k: v for k, v in c.items() if k != "metadata"} for c in contracts]
         some = [c for c in cases.CASES if c.dead][:4] + [c for c in cases.CASES if not c.dead][:4]
         for c in some:
             new = pipeline.extract(c.ir, LIBEVIS)
             self.assertTrue(pipeline.judged(new), c.name)
-            if (ROOT / "llvm-plugin/build.sh").is_file():
-                self.assertEqual(strip(new), strip(pipeline.extract(c.ir, old_contract_plugin())), c.name)
         baseline = strip(pipeline.extract(some[0].ir, LIBEVIS))
         with mock.patch.dict(os.environ, EVIS_ENGINES="none", PARE_CONTRACT_MAX="0", EVIS_CONTRACT_MODE="off", EVIS_LEGACY_ENV="0"):
             self.assertEqual(strip(pipeline.extract(some[0].ir, LIBEVIS)), baseline)
@@ -768,14 +743,12 @@ class Reader(unittest.TestCase):
     def test_which_plugin_writes_contracts(self):
         with tempfile.TemporaryDirectory(dir=WORK) as d, mock.patch.object(pipeline, "ROOT", Path(d)):
             (Path(d) / "llvm-plugin").mkdir()
-            with self.assertRaisesRegex(SystemExit, "neither build.sh nor build_evis.sh"):
+            with self.assertRaisesRegex(SystemExit, "build_evis.sh: the plugin does not build"):
                 pipeline.plugin()
             (Path(d) / "llvm-plugin/build_evis.sh").write_text("echo /new.so\n")
             self.assertEqual(pipeline.plugin(), Path("/new.so"))
-            (Path(d) / "llvm-plugin/build.sh").write_text("echo /old.so\n")
-            self.assertEqual(pipeline.plugin(), Path("/old.so"))
-            (Path(d) / "llvm-plugin/build.sh").write_text("echo no compiler >&2; exit 3\n")
-            with self.assertRaisesRegex(SystemExit, "build.sh: the plugin does not build\nno compiler"):
+            (Path(d) / "llvm-plugin/build_evis.sh").write_text("echo no compiler >&2; exit 3\n")
+            with self.assertRaisesRegex(SystemExit, "build_evis.sh: the plugin does not build\nno compiler"):
                 pipeline.plugin()
 
     def test_the_audit_asks_before_it_deletes(self):
@@ -800,11 +773,6 @@ class Reader(unittest.TestCase):
             with mock.patch.object(pipeline, "plugin", return_value=Path(d, "missing.so")), mock.patch.dict(os.environ):
                 self.assertIn("did not produce", ends(train_audit.main, "build", "--old", f"{d}/old.so")[0])
             self.assertEqual(Path(d, "audit/results.json").read_text(), "{}")
-
-
-@functools.lru_cache(None)
-def old_contract_plugin():
-    return subprocess.run(["bash", ROOT / "llvm-plugin/build.sh"], capture_output=True, text=True, check=True).stdout.strip()
 
 
 # -- the command ----------------------------------------------------------------------------------------------------------

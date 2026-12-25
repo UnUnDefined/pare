@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of `tools/pare_opt_pixel` and `llvm-plugin/pare_x86_pixel.cpp`.
+"""Tests of `tools/pare_opt_pixel` and `llvm-plugin/evis/evis_vec_pixel.cpp`.
 
     /home/micah/work/pare-ood/pare_slot.py -- python3 -B tools/test_pare_opt_pixel.py [Class ...]
 
@@ -258,7 +258,7 @@ class Contract(unittest.TestCase):
         bench.shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir()
         env = {"PARE_CONTRACT_OUT": str(folder), **{f"PARE_CONTRACT_{k}": x for k, x in bench.rb.MODES.items()}}
-        bench.rustc(bench.sources() / "src/lib.rs", WORK / "libjpeg_decoder.rlib", "--crate-type=rlib", "--crate-name=jpeg_decoder", *bench.FEATURES["jpeg"]["plain"], f"-Zllvm-plugins={bench.rb.plugin()}", env=env)
+        bench.rustc(bench.sources() / "src/lib.rs", WORK / "libjpeg_decoder.rlib", "--crate-type=rlib", "--crate-name=jpeg_decoder", *bench.FEATURES["jpeg"]["plain"], f"-Zllvm-plugins={planner.plugin()}", env=env)
         survey = WORK / "survey.jsonl"
         survey.unlink(missing_ok=True)
         bench.rustc(bench.sources() / "src/lib.rs", WORK / "libjpeg_decoder.rlib", "--crate-type=rlib", "--crate-name=jpeg_decoder", *bench.FEATURES["jpeg"]["plain"], f"-Zllvm-plugins={planner.plugin()}", env={"PARE_PIXEL_SURVEY": str(survey)})
@@ -321,7 +321,7 @@ class Plugin(unittest.TestCase):
         good = json.loads(self.plan.read_text())
         log, err, text = self.build(self.plan, "-Ctarget-cpu=x86-64-v3")
         self.assertTrue(bench.lowered(log))
-        self.assertIn("pare_pixel_", text)
+        self.assertIn("evis_pixel_", text)
         for change in ("formula", "asm", "proof", "min", "version", "none"):
             bad = json.loads(json.dumps(good))
             if change == "version":
@@ -337,13 +337,13 @@ class Plugin(unittest.TestCase):
             log, err, text = self.build(path, "-Ctarget-cpu=x86-64-v3")
             self.assertIn("plan refused", err, change)
             self.assertFalse(bench.lowered(log))
-            self.assertNotIn("pare_pixel_", text)
+            self.assertNotIn("evis_pixel_", text)
 
     def test_processor_without_avx2(self):
         log, _, text = self.build(self.plan, "-Ctarget-cpu=x86-64")
         self.assertFalse(bench.lowered(log))
         self.assertIn("the function is not compiled for AVX2", {r["why"] for r in log})
-        self.assertNotIn("pare_pixel_", text)
+        self.assertNotIn("evis_pixel_", text)
 
     def test_nearly_right(self):
         """Loops that must not get a kernel"""

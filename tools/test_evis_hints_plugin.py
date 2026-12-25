@@ -2,16 +2,14 @@
 """Engine C of libevis.so: proved hints, multiplications left alone, guards for C loops, the trace.
 
     python3 -B tools/test_evis_hints_plugin.py [-v] [class or test ...]
-    python3 -B tools/test_evis_hints_plugin.py --build [plain | asan | old]      only compile, for running the parts one by one
+    python3 -B tools/test_evis_hints_plugin.py --build [plain | asan]      only compile, for running the parts one by one
 
 The `opt` that belongs to rustc's own libLLVM (23.1) runs its real pipelines, `default<O3>` and `lto<O3>`, on what clang makes of `SOURCE`. The plans are
 written here, by the real plan writer. The hints in them are true for all inputs, which is easy to see and which LLVM does not find out.
 Every program is also run, and has to compute what the program without the plugin computes. The classes that end in `Sanitized` do all of it again with
 AddressSanitizer and UndefinedBehaviorSanitizer in the plugin.
 
-Which plugin: libevis.so, if llvm-plugin/evis/evis_plugin.cpp is there. Before the tracks are merged it is not. Then the two files of Engine C are linked with
-`ENTRY` and with whatever stands in for the common files under target/e1-hints-test/core/, which is not in git. Without that either, only
-`Compiles` runs. Work files go to a directory of each run under target/e1-hints-test/, so several runs may go side by side.
+Work files go to a directory of each run under target/e1-hints-test/, so several runs may go side by side.
 """
 import ctypes as ct
 import functools
@@ -25,7 +23,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,67 +32,8 @@ from evis_opt import plan_schema  # noqa: E402
 HOME = ROOT / "target/e1-hints-test"
 PLUGIN = ROOT / "llvm-plugin"
 MINE = [PLUGIN / "evis/evis_hints.cpp", PLUGIN / "evis/evis_clang_guard.cpp"]
-WORKERS = max(1, int(os.environ.get("EVIS_WORKERS") or os.environ.get("PARE_WORKERS") or 1))
 WHERE = {"default<O3>": "optimizer_early", "lto<O3>": "vectorizer_start"}  # pipeline -> where the hints go in
 ZERO = "0" * 64
-
-# What evis_plugin.cpp does with Engine C.
-ENTRY = r"""
-#include "evis_hints.h"
-#include "llvm/Passes/PassBuilder.h"
-#include "llvm/Plugins/PassPlugin.h"
-using namespace llvm;
-using namespace evis;
-using namespace evis::hints;
-
-extern "C" LLVM_ATTRIBUTE_VISIBILITY_DEFAULT PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "evis-hints-test", LLVM_VERSION_STRING, [](PassBuilder &PB) {
-            const EvisConfig &C = EvisConfig::get();
-            const AntiSlpConfig Slp = AntiSlpConfig::from(C);
-            PB.registerPipelineParsingCallback([Slp](StringRef Name, FunctionPassManager &FPM, ArrayRef<PassBuilder::PipelineElement>) {
-              if (Name != "evis-anti-slp")
-                return false;
-              FPM.addPass(EvisAntiSlpPass(Slp));
-              return true;
-            });
-            if (!C.active())
-              return;
-            auto Simplify = [&PB](OptimizationLevel L) {
-              InternalPipelineScope Own;
-              return PB.buildFunctionSimplificationPipeline(L, ThinOrFullLTOPhase::None);
-            };
-            const bool Hints = C.surveys(Engine_Hints) || !PlanLoader::get().Stage1Hints.empty();
-            auto Veto = registerAntiSlpVeto(PB, Slp);
-            auto Early = std::make_shared<bool>(false);
-            auto Link = makeHintsLinkState();
-            PB.registerOptimizerEarlyEPCallback([=](ModulePassManager &MPM, OptimizationLevel L, ThinOrFullLTOPhase Phase) {
-              if (L == OptimizationLevel::O0 || Phase == ThinOrFullLTOPhase::ThinLTOPreLink || InternalPipelineScope::active())
-                return;
-              *Early = true; // the vectorizer of this pipeline comes next
-              if (EvisConfig::get().ClangGuard.Mode != EvisConfig::GuardMode::Off)
-                MPM.addPass(EvisClangGuardPass(Simplify(L)));
-              if (Hints)
-                MPM.addPass(EvisHintsPass(L, Simplify(L), Phase != ThinOrFullLTOPhase::FullLTOPreLink));
-            });
-            PB.registerVectorizerStartEPCallback([=](FunctionPassManager &FPM, OptimizationLevel L) {
-              if (L == OptimizationLevel::O0 || InternalPipelineScope::active())
-                return;
-              if (!std::exchange(*Early, false) && Hints)
-                FPM.addPass(EvisHintsPass(L, Simplify(L), true, Link));
-              if (Veto)
-                FPM.addPass(EvisAntiSlpPass(Slp, Veto));
-            });
-            PB.registerFullLinkTimeOptimizationLastEPCallback([=](ModulePassManager &MPM, OptimizationLevel L) {
-              if (L == OptimizationLevel::O0)
-                return;
-              if (Hints)
-                MPM.addPass(EvisHintsLinkEndPass(Link));
-              MPM.addPass(EvisTracePass());
-            });
-            PB.registerOptimizerLastEPCallback([](ModulePassManager &MPM, OptimizationLevel, ThinOrFullLTOPhase) { MPM.addPass(EvisTracePass()); });
-          }};
-}
-"""
 
 # The square of a number is 0, 1 or 4 modulo 8, and LLVM only knows that it is not 2, 3, 6 or 7.
 SOURCE = r"""
@@ -176,52 +114,10 @@ def clang():
     return Path(run("bash", ROOT / "tools/pare_clang/fetch_clang.sh").stdout.strip()) / "bin/clang"
 
 
-def flags():
-    """Those of build_evis.sh, read from there."""
-    text = re.search(r"^FLAGS=\((.*?)\)$", (PLUGIN / "build_evis.sh").read_text(), re.M | re.S)[1]
-    return text.split()
-
-
-SANITIZE = ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", "-fno-sanitize=vptr", "-fno-sanitize-recover=undefined"]
-
-
-def write_once(path, make):
-    """The file `path`, made by `make(temporary path)` if it is not there. Its name says what it was made of, so it never gets old."""
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        make(tmp)
-        os.replace(tmp, path)
-    return path
-
-
-def compiled(source, kind):
-    more = SANITIZE if kind == "asan" else []
-    seen = hashlib.sha256("\0".join([*flags(), *more, source.read_text(), *(p.read_text() for p in sorted((PLUGIN / "evis").glob("*.h")))]).encode()).hexdigest()[:16]
-    return write_once(HOME / "obj" / f"{source.stem}-{kind}-{seen}.o",
-                      lambda out: run("g++", *flags(), *more, f"-I{PLUGIN / 'evis'}", "-isystem", llvm() / "include", "-x", "c++", "-c", source, "-o", out))
-
-
 @functools.lru_cache(None)
 def plugin(kind="plain"):
-    """The library to load. "old": libpare_hints.so and libpare_clang_guard.so, which this is a port of."""
-    if kind == "old":
-        if not (PLUGIN / "pare_hints.cpp").exists():
-            raise unittest.SkipTest("the old plugins are gone")
-        return tuple(Path(run("bash", PLUGIN / s, HOME / "old").stdout.strip()).resolve() for s in ("build_hints.sh", "build_clang.sh"))
-    if (PLUGIN / "evis/evis_plugin.cpp").exists():
-        return Path(run("bash", PLUGIN / "build_evis.sh", env={**os.environ, **({"SANITIZE": "1"} if kind == "asan" else {})}).stdout.strip())
-    core = sorted((HOME / "core").glob("*.cpp"))
-    if not core:
-        raise unittest.SkipTest("neither evis_plugin.cpp nor anything that stands in for the common files")
-    entry = write_once(HOME / f"entry-{hashlib.sha256(ENTRY.encode()).hexdigest()[:16]}.cpp", lambda out: out.write_text(ENTRY))
-    with ThreadPoolExecutor(WORKERS) as pool:
-        objects = list(pool.map(lambda s: compiled(s, kind), [*MINE, *core, entry]))
-    key = hashlib.sha256("".join(o.name for o in objects).encode()).hexdigest()[:16]
-    sysroot = run("rustc", "--print", "sysroot").stdout.strip()
-    return write_once(HOME / f"libevis-hints-{kind}-{key}.so", lambda out: run(
-        "g++", *(SANITIZE if kind == "asan" else []), "-shared", *objects, "-o", out, f"-L{sysroot}/lib", "-l:libLLVM.so.23.1-rust-1.99.0-nightly",
-        *([] if kind == "asan" else ["-Wl,--no-undefined"]), "-Wl,-z,now", "-Wl,-Bsymbolic-functions"))
+    env = {**os.environ, "SANITIZE": str(int(kind == "asan"))}
+    return Path(run("bash", PLUGIN / "build_evis.sh", env=env).stdout.strip())
 
 
 # -- running opt ---------------------------------------------------------------------------------------------------------------
@@ -255,7 +151,7 @@ def opt(kind, ll, pipeline, name, **env):
     """The finished IR of `ll`, as a file. Plugins only do what `env` asks for. `kind` None: without any."""
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("EVIS_", "PARE_"))}
     clean |= {"LD_LIBRARY_PATH": str(llvm() / "lib"), **{k: str(v) for k, v in env.items()}}
-    plugins = () if kind is None else plugin("old") if kind == "old" else (plugin(kind),)
+    plugins = () if kind is None else (plugin(kind),)
     if kind == "asan":
         clean |= {"LD_PRELOAD": run("g++", "-print-file-name=libasan.so").stdout.strip(), "UBSAN_OPTIONS": "print_stacktrace=1",
                   "ASAN_OPTIONS": "detect_leaks=1:alloc_dealloc_mismatch=0:detect_container_overflow=0:check_initialization_order=1:detect_stack_use_after_return=1"}
@@ -585,6 +481,8 @@ class Hints(Case):
         out = self.opt(before(p), p, "old", PARE_HINTS_FILE=path, PARE_HINTS_STATS=log, PARE_HINTS_ANTISLP=0)
         self.assertEqual({k: v for r in lines(log) for k, v in r["hints"]}, {h["id"]: "applied" for e in entries for h in e["hints"]})
         self.assertEqual(hinted_results(library(out)), hinted_results(library(self.native(p))))
+        unified, _, _ = self.applied(p, "unified", self.entries(p), EVIS_ANTI_SLP="off")
+        self.assertEqual(out.read_text(), unified.read_text())
 
 
 def old_manifest(path, entries):
@@ -823,6 +721,9 @@ class ClangGuard(Case):
     def test_old_names(self):
         """PARE_GUARD_* give the same drafts, and a plan as apart_guard.py writes it finishes them."""
         d, drafted, _ = self.draft("old-draft", old=True, PARE_GUARD_ALL=1)
+        unified, ir, _ = self.draft("unified-draft", EVIS_CLANG_GUARD_ALL=1)
+        self.assertEqual(d, unified)
+        self.assertEqual(drafted.read_bytes(), ir.read_bytes())
         self.assertLessEqual({"invert#0", "blend#0", "plain#0"}, {x["id"] for x in d["loops"]})  # the last one because of ALL
         loops = [{"id": e["id"], "digest": e["draft_sha256"], "noalias": e["noalias"], "proof": "ef" * 32} for e in self.entries(d, drafted)]
         text = d["module"] + "\n" + "".join(" ".join([x["id"], x["digest"], x["proof"], *map(str, x["noalias"])]) + "\n" for x in loops)
@@ -832,51 +733,6 @@ class ClangGuard(Case):
         self.assertEqual({r["loop"] for r in lines(log, action="guarded")}, {x["id"] for x in loops})
         self.assertEqual(guard_results(library(out)), guard_results(library(self.native(self.P))))
         self.assertEqual(lane_results(library(out)), lane_results(library(self.native(self.P))))
-
-
-class LikeTheOldPlugins(Case):
-    """The same orders, by the old names, to the plugins that this is a port of. What comes out is the same text."""
-
-    def both(self, ll, pipeline, name, logs, **env):
-        out = {}
-        for kind in ("old", "plain"):
-            files = {k: WORK / f"like-{pipeline[:3]}-{name}-{kind}-{k}" for k in logs}
-            out[kind] = opt(kind, ll, pipeline, f"like-{pipeline[:3]}-{name}-{kind}", **env, **files), files
-        return out["old"], out["plain"]
-
-    @everywhere
-    def test_hints(self, p):
-        records = {}
-        for kind in ("old", "plain"):
-            where = WORK / f"like-{p[:3]}-record-{kind}"
-            where.mkdir()
-            opt(kind, before(p), p, f"like-{p[:3]}-record-{kind}-out", PARE_HINTS_RECORD=where)
-            records[kind] = {r["function"]: r for f in where.glob("record-*.jsonl") for r in lines(f)}
-        self.assertEqual(records["old"], {f: {k: v for k, v in r.items() if k != "hook"} for f, r in records["plain"].items()})
-        path = old_manifest(WORK / f"like-{p[:3]}.json", true_hints(records["plain"]))
-        # HGP-01 fixed unsound bit-assume emission in evis_hints.cpp (legacy pare_hints.cpp still has it, so skip legacy assume parity).
-        for name, env in (("hints", {}), ("bare", {"PARE_HINTS_CLEANUP": 0}), ("early", {"PARE_HINTS_VECTOR": "early"}), ("fault", {"PARE_HINTS_FAULT": 1}),
-                          ("words", {"PARE_HINTS_ANTISLP_WORDS": 1})):
-            (old, a), (new, b) = self.both(before(p), p, name, ("PARE_HINTS_STATS", "PARE_HINTS_ANTISLP_LOG"), PARE_HINTS_FILE=path, **env)
-            self.assertEqual(old.read_text().replace("pare_table", "evis_table"), new.read_text(), name)
-            strip = lambda f: [{k: v for k, v in r.items() if k not in ("engine", "entry", "ir_sha256", "crossings", "many_crossings", "packed_64", "packed_32", "lanes_32", "loop_carried_32", "veto_reason")} for r in lines(f)]  # noqa: E731
-            for k in a:
-                self.assertEqual(strip(a[k]), strip(b[k]), (name, k))
-
-    def test_drafts(self):
-        """The same guards and copies. The hashes differ, since the copy is moved out by another function now, which aligns it."""
-        out = []
-        for kind in ("old", "plain"):
-            where = WORK / f"like-guard-{kind}"
-            where.mkdir()
-            ll = opt(kind, source(), "default<O3>", f"like-guard-{kind}-out", PARE_GUARD_DRAFT=where, PARE_GUARD_ALL=1, PARE_HINTS_ANTISLP=0)  # which the old one does unless told not to
-            (d,) = (json.loads(f.read_text()) for f in where.glob("*.json"))
-            for x in d["loops"]:
-                del x["digest"]
-            out.append((d, {f: re.sub(r"sub i64 0, %", "sub i64 %, %", re.sub(r"icmp u[gl]e i64 %, %", "icmp u_e i64 %, %", re.sub(r"\band i1 %\S+, %\S+", "and", "\n".join(sorted(re.sub(r"%[\w.]+|#\d+|!\d+", "%", t.split("{", 1)[1]).splitlines()))))) for f, t in functions(ll).items()}))
-        self.assertGreater(len(out[0][0]["loops"]), 2)
-        self.assertEqual(out[0][0], out[1][0])
-        self.assertEqual(set(out[0][1]), set(out[1][1]))
 
 
 class HintsSanitized(Hints):
@@ -898,7 +754,7 @@ class ClangGuardSanitized(ClangGuard):
 if __name__ == "__main__":
     ct.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE: a crash is not written to disk, which can stall WSL
     if sys.argv[1:2] == ["--build"]:
-        for k in sys.argv[2:] or ("plain", "asan", "old"):
+        for k in sys.argv[2:] or ("plain", "asan"):
             print(plugin(k))
     else:
         unittest.main()

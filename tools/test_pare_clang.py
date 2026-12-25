@@ -463,15 +463,15 @@ void deep(struct layer *l) { for (size_t i = 0; i < l->top->n; i++) { l->top->p[
                "module": {**plan, "module": "0" * 64}, "version": {**plan, "version": 2}, "loop": {**plan, "loops": [{**loop, "id": "ring_write#0"}]}}
         for what, p in bad.items():
             (work / "bad.json").write_text(json.dumps(p))
-            r = driver.opt(work / "raw.ll", work / "bad.ll", "guard", PARE_GUARD_PLAN=work / "bad.json")
+            r = driver.opt(work / "raw.ll", work / "bad.ll", load=True, PARE_GUARD_PLAN=work / "bad.json")
             self.assertIn("plan refused", r.stderr, what)
             self.assertEqual((work / "bad.ll").read_text(), plain.read_text(), what)
         # A plan with a correct seal for another draft: the loop is left alone
         apart_guard.write_plan(work / "bad.json", plan["module"], [{**loop, "digest": "0" * 64}])
-        driver.opt(work / "raw.ll", work / "bad.ll", "guard", PARE_GUARD_PLAN=work / "bad.json")
+        driver.opt(work / "raw.ll", work / "bad.ll", load=True, PARE_GUARD_PLAN=work / "bad.json")
         self.assertNotIn(".pare.fast.", (work / "bad.ll").read_text())
         # and the module of another file refuses this one
-        r = driver.opt(OUT / "image_c/raw.ll", work / "bad.ll", "guard", PARE_GUARD_PLAN=work / "guard_plan.json")
+        r = driver.opt(OUT / "image_c/raw.ll", work / "bad.ll", load=True, PARE_GUARD_PLAN=work / "guard_plan.json")
         self.assertIn("another module", r.stderr)
 
     def test_loops_that_must_stay(self):
@@ -498,7 +498,7 @@ class Pipeline(unittest.TestCase):
         self.assertTrue(Path(r["object"]).exists())
         work = OUT / "stream_c"
         driver.opt(work / "raw.ll", work / "none.ll")
-        driver.opt(work / "raw.ll", work / "loaded.ll", "guard", "contract", "x86")
+        driver.opt(work / "raw.ll", work / "loaded.ll", load=True)
         self.assertEqual((work / "none.ll").read_text(), (work / "loaded.ll").read_text())
 
     def test_kernels(self):

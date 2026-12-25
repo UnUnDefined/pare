@@ -592,7 +592,6 @@ class Shared(unittest.TestCase):
 @functools.cache
 def x86():
     from pare_opt_x86 import proofs
-    os.environ.setdefault("EVIS_USE_LIBEVIS", "0")  # `plugin_with` builds copies of the old plugin
     return proofs
 
 
@@ -617,7 +616,7 @@ def plugin_with(change):
 
     @functools.cache
     def build():
-        return subprocess.run(["bash", folder / "build_x86_lower.sh", WORK / "plugin"], check=True, capture_output=True, text=True).stdout.strip()
+        return subprocess.run(["bash", folder / "build_evis.sh", WORK / "plugin"], check=True, capture_output=True, text=True).stdout.strip()
     with mock.patch.object(p.kernels, "SOURCE", source), mock.patch.object(p.kernels, "plugin", build):
         forget()
         try:
@@ -641,7 +640,7 @@ class Keys(unittest.TestCase):
             at = text.index("static const char kScan[]")
             return "// a new first line\n\n" + text[:at] + "// next to a kernel\n[[maybe_unused]] static int nobodyCallsThis(int x) { return x + 1; }\n" + text[at:] + "\n// the end\n"
         with plugin_with(edit):
-            self.assertNotEqual(Path(self.p.kernels.SOURCE).read_bytes(), (ROOT / "llvm-plugin/pare_x86_lower.cpp").read_bytes())
+            self.assertNotEqual(Path(self.p.kernels.SOURCE).read_bytes(), (ROOT / "llvm-plugin/evis/evis_seq_kernels.inc").read_bytes())
             self.assertIn("evis-fast-solver-test", self.p.kernels.plugin())
             self.assertEqual({t: self.p.proof_key(t) for t in self.p.TASKS}, self.keys)
 

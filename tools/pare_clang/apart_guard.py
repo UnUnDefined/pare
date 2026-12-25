@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Proofs for the guards that llvm-plugin/pare_clang_guard.cpp puts in front of C loops: draft + contracts -> guard plan.
+"""Proofs for the guards that llvm-plugin/evis/evis_clang_guard.cpp puts in front of C loops: draft + contracts -> guard plan.
 
     python3 -B tools/pare_clang/apart_guard.py lemmas
     python3 -B tools/pare_clang/apart_guard.py plan <draft.json> <folder of contracts> <plan.json>

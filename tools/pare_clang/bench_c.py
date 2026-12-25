@@ -3,7 +3,7 @@
 
     python3 -B tools/pare_clang/bench_c.py build [file ...]   objects of all arms, and what Pare did (needs no quiet machine)
     python3 -B tools/pare_clang/bench_c.py laws [file ...]    what layer 1 proves about every loop of these files
-    python3 -B tools/pare_clang/bench_c.py hints [file ...]   how many facts libpare_hints.so could use
+    python3 -B tools/pare_clang/bench_c.py hints [file ...]   how many facts libevis.so could use
     python3 -B tools/pare_clang/bench_c.py time [seeds]       links every arm with shuffled functions, once per seed, and times it on CPU 0
     python3 -B tools/pare_clang/bench_c.py table              the tables of the report, from what the others wrote to target/pare-clang/bench
 
@@ -297,12 +297,12 @@ def laws(files=()):
 
 
 def hints(files=()):
-    """How much of layer 2A there would be: facts for libpare_hints.so, proved about these files. It was made for the panics of Rust."""
+    """How much of layer 2A there would be: facts for libevis.so, proved about these files. It was made for the panics of Rust."""
     from pare_opt_hints import planner
     for f in chosen(files):
         work = OUT / "work/pare" / f.replace(".", "_")
         contracts, record = driver.folder(work / "contracts-h"), driver.folder(work / "record")
-        driver.opt(work / "raw.ll", work / "record.ll", "contract", "hints", PARE_HINTS_RECORD=record, **driver.contract_env(contracts))
+        driver.opt(work / "raw.ll", work / "record.ll", load=True, PARE_HINTS_RECORD=record, **driver.contract_env(contracts))
         s = planner.plan(contracts, record, workers=1, budget=6)["summary"]
         (OUT / "hints").mkdir(exist_ok=True)
         (OUT / "hints" / f"{f}.json").write_text(json.dumps(s, indent=1))

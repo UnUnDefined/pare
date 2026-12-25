@@ -72,7 +72,7 @@ class Keys(unittest.TestCase):
         cls.temporary = speed.folder()
         cls.addClassCleanup(cls.temporary.cleanup)
         cls.root = Path(cls.temporary.name)
-        shutil.copytree(TOOLS, cls.root / "tools", ignore=shutil.ignore_patterns("pare_bench", "__pycache__", "target", "*.so"))
+        shutil.copytree(TOOLS, cls.root / "tools", ignore=shutil.ignore_patterns("pare_bench", "*val3*", "*val4*", "*sealed*", "__pycache__", "target", "*.so"))
         shutil.copytree(ROOT / "llvm-plugin", cls.root / "llvm-plugin", ignore=shutil.ignore_patterns("__pycache__", "*.so"))
         (cls.root / "tools/pare_bench").symlink_to(TOOLS / "pare_bench")  # only imported, never copied
 
@@ -85,8 +85,8 @@ class Keys(unittest.TestCase):
         return [(x[0] != first[0], x[1] != first[1], sorted(k for k in x[2] if x[2][k] != first[2][k])) for x in rest]
 
     def test_a_what_no_planner_loads_does_not_count(self):
-        files = ["llvm-plugin/pare_x86_lower.cpp", "llvm-plugin/pare_x86_pixel.cpp", "llvm-plugin/build_evis.sh", "llvm-plugin/build_x86_lower.sh", "llvm-plugin/evis/evis_plan.cpp", "llvm-plugin/evis/evis_vec.cpp",
-                 "llvm-plugin/evis/evis_hints.cpp", "llvm-plugin/evis/evis_common.h", "tools/pare_x86_egraph/search.py", "tools/pare_x86_cegis_vec/new.py", "tools/pare_x86opt_certs.py", "tools/test_evis_dev84.py",
+        files = ["llvm-plugin/evis/evis_seq_lower.cpp", "llvm-plugin/evis/evis_contract.cpp", "llvm-plugin/build_evis.sh", "llvm-plugin/fetch_headers.sh",
+                 "llvm-plugin/evis/evis_plan.cpp", "llvm-plugin/evis/evis_hints.cpp", "tools/pare_x86_egraph/search.py", "tools/pare_x86_cegis_vec/new.py", "tools/pare_x86opt_certs.py", "tools/test_evis_dev84.py",
                  "tools/pare_opt_x86/test_new.py", "tools/evis_bench/dev84.py", "tools/evis_test.py", "tools/evis_bench/corpus_tiers.json"]
         self.assertFalse((TOOLS / "pare_x86_egraph").exists(), "somebody has written it, so it needs another name here")
         for f, got in zip(files, self.ask(*[[(f, "", "\n# an edit\n" if f.endswith((".py", ".sh")) else "\n// an edit\n")] for f in files])):
@@ -107,9 +107,9 @@ class Keys(unittest.TestCase):
 
     def test_d_what_is_read_from_the_plugins(self):
         native, marker = "llvm-plugin/", re.search(r"^SEQ_IR=\S+", (ROOT / "llvm-plugin/build_evis.sh").read_text(), re.M)[0]
-        got = self.ask([(native + "evis/evis_seq_kernels.inc", "", "\n// an edit\n")], [(native + "build_evis.sh", marker, marker + "0")], [(native + "pare_x86_ext.cpp", "", "\n// an edit\n")],
+        got = self.ask([(native + "evis/evis_seq_kernels.inc", "", "\n// an edit\n")], [(native + "build_evis.sh", marker, marker + "0")], [(native + "evis/evis_vec_pixel.cpp", "", "\n// an edit\n")],
                        [(native + "evis/evis_vec_symbolic.cpp", "", "\n// an edit\n")])
-        self.assertEqual(got, [(True, False, ["seq"]), (True, False, ["seq"]), (True, False, ["x86_ext"]), (False, False, [])])
+        self.assertEqual(got, [(True, False, ["seq"]), (True, False, ["seq"]), (True, False, ["x86_ext"]), (True, False, ["x86_ext"])])
 
     def test_e_a_planner_that_is_new(self):
         """It counts from the moment somebody loads it, also inside a function, by its name, or only from a file in AFTERWARDS."""

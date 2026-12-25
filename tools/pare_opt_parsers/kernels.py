@@ -1,10 +1,8 @@
-"""The assembly for parsers, read from the source of the plugin, and the format of its plans. The source is llvm-plugin/evis/evis_seq_kernels.inc, as in
-pare_opt_x86/kernels.py. pare_x86_parsers.cpp has the same texts."""
+"""Parser kernels and plans for the sequential engine of libevis.so."""
 import functools
 import hashlib
 import json
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -14,25 +12,22 @@ if str(ROOT / "tools") not in sys.path:
 
 from pare_opt_x86 import byte_class, kernels as lower  # noqa: E402
 
-EVIS_SOURCE = lower.EVIS_SOURCE
+SOURCE = lower.SOURCE
 EVIS_SEQ_CPP = ROOT / "llvm-plugin/evis/evis_seq.cpp"
-LEGACY_SOURCE = ROOT / "llvm-plugin/pare_x86_parsers.cpp"
-SOURCE = EVIS_SOURCE if EVIS_SOURCE.exists() else LEGACY_SOURCE
 CLASSES = (*lower.CLASSES, "nib")
 
 
 @functools.lru_cache(None)
 def texts():
-    """name -> assembly text, with the classes that both plugins use. The copy has two names: kCopy in pare_x86_parsers.cpp, kParserCopy in libevis.so."""
-    t = {**lower.texts(), **dict(re.findall(r'^static const char (k\w+)\[\] = R"pare\((.*?)\)pare";', SOURCE.read_text(), re.M | re.S))}
-    copy = t["kParserCopy"] if "kParserCopy" in t else t["kCopy"]
-    return {**t, "kCopy": copy, "kParserCopy": copy}
+    """The parser copy also goes by kCopy in the proof code."""
+    t = lower.texts()
+    return {**t, "kCopy": t["kParserCopy"]}
 
 
 @functools.lru_cache(None)
 def digest():
-    """The same number as `digest` in pare_x86_parsers.cpp and `legacySeqParsersDigest` in libevis.so."""
-    version = re.search(r'kClass_nib \+ "([^"]+)"', (EVIS_SEQ_CPP if EVIS_SEQ_CPP.exists() else LEGACY_SOURCE).read_text()).group(1)
+    """The same number as `legacySeqParsersDigest` in libevis.so."""
+    version = re.search(r'kClass_nib \+ "([^"]+)"', EVIS_SEQ_CPP.read_text()).group(1)
     t = texts()
     text = t["kRun"] + t["kCopy"] + t["kClass_nib"] + version + "".join(f"{c}:{t['kClass_' + c]}" for c in lower.CLASSES)
     return hashlib.sha256(text.encode()).hexdigest()
@@ -42,7 +37,7 @@ evis_digest = lower.evis_digest  # one for all of Engine B
 
 
 def accepts_digest(h):
-    """Whether a survey with this digest was made with the kernels that are proved here, by the old plugin or by libevis.so."""
+    """Whether a survey with this digest was made with the kernels that are proved here, in either supported survey format."""
     return h is not None and h in (digest(), evis_digest())
 
 
@@ -50,14 +45,7 @@ def run_text(name):
     return texts()["kRun"].replace("@CLASS@", texts()["kClass_" + name])
 
 
-def plugin(out=None, *flags, use_evis=None):
-    """Path of libevis.so. With EVIS_USE_LIBEVIS=0, or if a build of its own is asked for, that of the old plugin, built if its source changed."""
-    if out is None and not flags and (so := lower.libevis(use_evis)):
-        return so
-    r = subprocess.run(["bash", ROOT / "llvm-plugin/build_x86_parsers.sh", *([out] if out else []), *flags], capture_output=True, text=True)
-    if r.returncode:
-        raise SystemExit(r.stderr[-4000:])
-    return r.stdout.strip()
+plugin = lower.plugin
 
 
 def tables(idle):

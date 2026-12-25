@@ -1,10 +1,9 @@
-"""llvm-plugin/pare_x86_ext.cpp and Engine A of libevis.so from Python: the built plugin, the copy kernel in its source, surveys, and the plan file."""
+"""Engine A of libevis.so from Python: the built plugin, the copy kernel in its source, surveys, and the plan file."""
 import functools
 import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -12,10 +11,10 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
-SOURCE = ROOT / "llvm-plugin/pare_x86_ext.cpp"
+from pare_opt_x86 import kernels as seq  # noqa: E402
+
 EVIS = ROOT / "llvm-plugin/evis"
-_ENGINE_A = [f for f in (EVIS / "evis_vec_kernels.inc", EVIS / "evis_vec_symbolic.cpp", EVIS / "evis_vec_lower.cpp") if f.exists()]
-EVIS_COPY_SOURCE = next((f for f in _ENGINE_A if " kCopy[] = " in f.read_text()), _ENGINE_A[0] if _ENGINE_A else SOURCE)  # without one, `copy_text` complains
+SOURCE = EVIS / "evis_vec_symbolic.cpp"
 # What `evisVecSourceKey` is made of, in this order: evis_digests.h. Behind them build_evis.sh puts what else there is of Engine A, by name.
 VEC_SOURCES = ("evis_vec.h", "evis_vec.cpp", "evis_vec_symbolic.cpp", "evis_vec_pixel.cpp", "evis_common.h", "evis_loop_utils.cpp")
 LLVM = Path.home() / ".cache/pare-llvm-23.1-headers/rust-dev/bin"
@@ -24,11 +23,6 @@ WIDTHS = (4, 8, 16, 32)
 
 def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
-
-
-def digest():
-    """The same number as `kernelDigest` in the plugin: a plan belongs to one version of its source."""
-    return sha(hashlib.sha256(SOURCE.read_bytes()).hexdigest())
 
 
 def computed_digest():
@@ -45,37 +39,28 @@ def evis_digest():
     return found[1] if found else computed_digest()
 
 
-def accepts_digest(h):
-    """Whether a survey with this digest is from the old plugin or from libevis.so, as they are here."""
-    return h in (digest(), evis_digest())
+# The plan cache follows the checkout even before the next build.
+digest = computed_digest
 
 
 @functools.lru_cache(None)
 def copy_text():
-    """The text of the copy kernel. Both plugins have it, and what is proved about it is used for both, so it has to be one text."""
-    of = lambda f: re.search(r'^static const char kCopy\[\] = R"pare\((.*?)\)pare";', f.read_text(), re.M | re.S)  # noqa: E731
-    texts = {f.name: found[1] if (found := of(f)) else None for f in (EVIS_COPY_SOURCE, SOURCE) if f.exists()}
-    if None in texts.values() or len({" ".join(t.split()) for t in texts.values()}) != 1:
-        raise SystemExit(f"not one kCopy in {' and '.join(texts)}")
-    return texts[EVIS_COPY_SOURCE.name]
+    """The exact assembly that libevis.so uses for a copy."""
+    found = re.search(r'^static const char kCopy\[\] = R"pare\((.*?)\)pare";', SOURCE.read_text(), re.M | re.S)
+    if not found:
+        raise SystemExit(f"no kCopy in {SOURCE}")
+    return found[1]
 
 
-@functools.lru_cache(None)
-def plugin(folder=None, sanitize=False):
-    """Path of the plugin, built if its source changed."""
-    r = subprocess.run(["env", f"SANITIZE={int(sanitize)}", "bash", str(ROOT / "llvm-plugin/build_x86_ext.sh"), *([str(folder)] if folder else [])], capture_output=True, text=True)
-    if r.returncode:
-        raise SystemExit(r.stderr[-4000:])
-    if r.stderr.strip():
-        raise SystemExit("the plugin does not build without warnings:\n" + r.stderr[-4000:])
-    return r.stdout.strip()
+plugin = seq.plugin
 
 
 def survey(folder):
     """The modules of a survey, each with the path of its blocks."""
+    expected = evis_digest()
     for path in sorted(Path(folder).glob("*.json")):
         m = json.loads(path.read_text())
-        if not accepts_digest(m["kernels"]):
+        if m["kernels"] != expected:
             raise SystemExit(f"{path} was written by another version of the plugin")
         m["blocks"] = path.with_suffix(".ll")
         yield m
@@ -89,6 +74,20 @@ def seal(entry):
 
 
 def write_plan(path, entries):
+    """Intermediate format consumed by evis_opt.adapters.from_x86_ext."""
     entries = [{**e, "digest": seal(e)} for e in entries]
-    top = sha(digest() + "\n" + "".join(e["digest"] + "\n" for e in entries))
-    Path(path).write_text(json.dumps({"version": 1, "kernels": digest(), "digest": top, "entries": entries}, indent=1))
+    key = digest()
+    top = sha(key + "\n" + "".join(e["digest"] + "\n" for e in entries))
+    Path(path).write_text(json.dumps({"version": 1, "kernels": key, "digest": top, "entries": entries}, indent=1))
+
+
+def write_evis_plan(path, entries):
+    """For direct compilation, use the unified schema and the fingerprints from EVIS_SURVEY."""
+    from evis_opt import plan_schema
+    lowering = []
+    for e in entries:
+        hook = e.get("hook", "optimizer_early")
+        lowering.append({"id": f"{e['function']}#{hook}#{e['header']}", "engine": "vec", "kind": "vec_" + e["kind"],
+                         "function": e["function"], "region": e["region"], "hook": hook, "ir_sha256": e["ir"], "header": e["header"],
+                         "priority": 1, "params": {"lanes": e["lanes"], "turn_sha256": e["turn"]}, "proof": e["proof"]})
+    plan_schema.write_plan(path, plan_schema.build_plan({"stage2_lowering": lowering}, evis_digest(), seq.evis_digest()))
