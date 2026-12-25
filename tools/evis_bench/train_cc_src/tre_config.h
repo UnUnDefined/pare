@@ -1,0 +1,23 @@
+/* What the configure script of TRE 0.9.0 finds with glibc and its default options: approximate matching, wide and multibyte characters, alloca, no assertions */
+#define HAVE_ALLOCA_H 1
+#define HAVE_ISASCII 1
+#define HAVE_ISBLANK 1
+#define HAVE_ISWBLANK 1
+#define HAVE_ISWCTYPE 1
+#define HAVE_ISWLOWER 1
+#define HAVE_ISWUPPER 1
+#define HAVE_MALLOC_H 1
+#define HAVE_MBRTOWC 1
+#define HAVE_MBSTATE_T 1
+#define HAVE_SYS_TYPES_H 1
+#define HAVE_TOWLOWER 1
+#define HAVE_TOWUPPER 1
+#define HAVE_WCHAR_H 1
+#define HAVE_WCHAR_T 1
+#define HAVE_WCSRTOMBS 1
+#define HAVE_WCTYPE 1
+#define HAVE_WCTYPE_H 1
+#define NDEBUG 1
+#define TRE_REGEX_T_FIELD value
+#define TRE_USE_ALLOCA 1
+#define USE_LOCAL_TRE_H 1
