@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Tests of `pare_x86_core`, and of the two kernels that are written down in Python as well: the match copy and the limbs.
 
-    Features, Strings, Elf, Solver   the helpers, and that they fail closed
-    Semantics                        what the executor refuses
-    Hardware                         every modelled instruction against this processor
-    EveryLength                      the inductive proofs of the shipped kernels
-    Traps                            broken kernels, most of them right at every listed length
-    Tables, Copies                   the match copy: its tables, its proofs, and many ways to break it
-    Antt                             what counts as accepted by AnTT
-    Structure                        one copy of each part, and nothing above the core is imported
+    Elf, Solver      the helpers, and that they fail closed
+    Semantics        what the executor refuses
+    Hardware         every modelled instruction against this processor
+    EveryLength      the inductive proof of the limb kernel. `test_evis_vec_plugin.py` has the whole one of the match copy
+    Traps            broken kernels, most of them right at every listed length
+    Tables, Copies   the match copy: its tables, its proofs, and many ways to break it
+    Antt             what counts as accepted by AnTT
+    Structure        one copy of each part, and nothing above the core is imported
 
 A trap shows two things: the finite list of lengths that used to be the whole proof
 accepts the broken kernel, and the proof for every length does not.
+
+With EVIS_TEST_TIER=fast only Elf, Solver and Structure run.
 """
 
 from __future__ import annotations
@@ -35,11 +37,12 @@ import iced_x86 as iced  # noqa: E402
 import z3 as z  # noqa: E402
 
 from pare_opt_x86 import limbs as shipped_limbs  # noqa: E402
-from pare_x86_core import antt_runner, cache, elf, features, inductive as I, llvm_cstr, lz77_copy, lz77_proof, model_check, solver as S  # noqa: E402
+from pare_x86_core import antt_runner, cache, elf, inductive as I, lz77_copy, lz77_proof, model_check, solver as S  # noqa: E402
 from pare_x86_core import x86sem as X  # noqa: E402
 from pare_x86_core.solver import Reject, bv  # noqa: E402
 
-AVX2, SSE = lz77_copy.synth_lz77_copy_avx2(), lz77_copy.synth_lz77_copy_sse()
+AVX2 = lz77_copy.synth_lz77_copy_avx2()
+full_tier = unittest.skipIf(os.environ.get("EVIS_TEST_TIER") == "fast", "full tier only")
 
 
 class Kernel:
@@ -49,7 +52,6 @@ class Kernel:
         self.symbol = base.symbol
         self.asm = base.asm_source if asm is None else asm
         self.code_bytes, self.labels = elf.assemble(base.symbol, self.asm)
-        self.code_sha256 = S.digest(self.code_bytes)
         if asm is None:
             assert self.code_bytes == base.code_bytes
 
@@ -66,112 +68,28 @@ def edited(base, old: str, new: str, count: int = 1) -> Kernel:
 # ---------------------------------------------------------------------------
 
 
-class Features(unittest.TestCase):
-    def test_a_feature_brings_what_it_implies(self):
-        on = features.enabled
-        self.assertLessEqual({"avx", "sse4.2", "sse4.1", "ssse3", "sse3", "sse2", "sse"}, on("+avx2"))
-        self.assertLessEqual({"avx", "pclmulqdq"}, on("+vpclmulqdq"))
-        self.assertEqual(on(""), set())
-        self.assertEqual(on("+pclmul"), on("+pclmulqdq"))
-
-    def test_a_minus_takes_its_dependants_whatever_the_order(self):
-        on = features.enabled
-        for raw in ("+avx2,+vpclmulqdq,-avx", "-avx,+avx2,+vpclmulqdq"):
-            self.assertFalse(on(raw) & {"avx", "avx2", "vpclmulqdq"}, raw)
-        self.assertFalse(on("+pclmulqdq,+sse4.1,+gfni,-sse2") & {"sse2", "pclmulqdq", "sse4.1", "gfni"})
-        self.assertNotIn("vpclmulqdq", on("+vpclmulqdq,-pclmul"))
-        self.assertIn("avx", on("+avx2,+vpclmulqdq,-avx2"))              # vpclmulqdq still needs it
-        self.assertNotIn("sse2", on("+soft-float", ("sse2",)))
-        self.assertNotIn("sse2", on("-sse2", ("sse2",)))                  # over a baseline too
-
-    def test_required_features(self):
-        self.assertTrue(features.check_required_features(("bmi1", "pclmul"), ("bmi", "pclmulqdq")))
-        self.assertFalse(features.check_required_features(("adx",), ("bmi2",)))
-        self.assertTrue(features.check_required_features(("adx",), None))
-        self.assertFalse(features.check_required_features(("adx",), ()))
-
-
-class Strings(unittest.TestCase):
-    def test_every_byte_survives_the_way_llvm_prints_it(self):
-        data = bytes(range(256))
-        text = "".join("\\\\" if b == 0x5C else chr(b) if 32 <= b < 127 and b != 0x22 else f"\\{b:02X}" for b in data)
-        self.assertEqual(llvm_cstr.decode(text), data)
-        self.assertEqual(llvm_cstr.constant(text, 256), data)
-
-    def test_a_backslash_does_not_start_an_escape_of_its_neighbour(self):
-        self.assertEqual(llvm_cstr.decode(r"\\41"), b"\\41")
-        self.assertEqual(llvm_cstr.decode(r"\5C\\\5c"), b"\\\\\\")
-
-    def test_malformed_literals_are_errors(self):
-        for text in ("\\", "\\4", "\\G0", "\\n", "ab\\", 'a"b', "a\nb", "\u00e9", "\\0g"):
-            with self.assertRaises(ValueError):
-                llvm_cstr.decode(text)
-            self.assertIsNone(llvm_cstr.constant(text, 1))
-        self.assertIsNone(llvm_cstr.constant("abc", 4))
-
-
 class Elf(unittest.TestCase):
-    CALLER = """
-    #include <string.h>
-    unsigned long KERNEL(unsigned long *, const unsigned long *, unsigned long, unsigned long, unsigned long);
-    int main(void) { unsigned long a[2] = {~0ul, 1}, b[2] = {1, 2};
-                     return KERNEL(a, b, 1, 2, 0) != 0 || a[0] != 0 || a[1] != 4; }
-    """
-
-    def test_embed_link_and_audit(self):
-        k = Kernel(shipped_limbs.synth_adx_mul_acc())
-        with tempfile.TemporaryDirectory() as td:
-            obj, binary = elf.embed({k.symbol: k}, Path(td) / "k.o"), Path(td) / "main"
-            described = subprocess.check_output(["readelf", "-WsSg", str(obj)], text=True)
-            self.assertRegex(described, rf"WEAK\s+HIDDEN\s+\d+ {k.symbol}\b")
-            self.assertRegex(described, rf"\.text\.{k.symbol}\s+PROGBITS.*AXG\s+\d+\s+\d+\s+32\b")
-            self.assertIn("COMDAT group section", described)
-            (Path(td) / "main.c").write_text(self.CALLER.replace("KERNEL", k.symbol))
-            subprocess.run(["cc", "-O1", "-o", str(binary), str(Path(td) / "main.c"), str(obj)], check=True)
-            self.assertEqual(subprocess.run([str(binary)]).returncode, 0)
-
-            def audit(path):
-                return list(elf.audit(path, "pare_adx_", "test", lambda sym, code: (k, lambda: "proof")))
-            self.assertEqual(audit(binary), [dict(symbol=k.symbol, cert_key=k.symbol, bytes_len=len(k.code_bytes),
-                                                  bytes_sha256=k.code_sha256, proof="proof")])
-            data = bytearray(binary.read_bytes())
-            data[bytes(data).index(k.code_bytes) + 9] ^= 1
-            patched = Path(td) / "patched"
-            patched.write_bytes(bytes(data))
-            with self.assertRaisesRegex(ValueError, "unexpected linked test kernel bytes"):
-                audit(patched)
-
-    def test_wrong_name_wrong_hash_and_relocations_are_refused(self):
-        k = Kernel(shipped_limbs.synth_adx_mul_acc())
-        with tempfile.TemporaryDirectory() as td:
-            with self.assertRaisesRegex(ValueError, "symbol mismatch"):
-                elf.embed({"other": k}, Path(td) / "a.o")
-            k.code_sha256 = "0" * 64
-            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
-                elf.embed({k.symbol: k}, Path(td) / "a.o")
+    def test_relocations_are_refused(self):
         with self.assertRaisesRegex(ValueError, "position independent"):
             elf.assemble("f", "    call somewhere_else\n    ret")
 
-    def test_cache_key_covers_every_core_file_and_an_entry_is_whole(self):
+    def test_symbols_of_a_linked_file(self):
+        text = ".intel_syntax noprefix\n.text\n" + "".join(
+            f".globl {name}\n.hidden {name}\n.type {name}, @function\n{name}:\n    mov eax, {i}\n    ret\n" + (f".size {name}, .-{name}\n" if sized else "")
+            for i, (name, sized) in enumerate((("pare_one", True), ("other", True), ("pare_two", True), ("odd", False))))
         with tempfile.TemporaryDirectory() as td:
-            package = Path(td) / "proof.py"
-            package.write_text("a")
-            first = cache.verifier_digest(package, ("proof.py",), "z3 4")
-            package.write_text("b")
-            self.assertEqual(len({first, cache.verifier_digest(package, ("proof.py",), "z3 4"),
-                                  cache.verifier_digest(package, ("proof.py",), "z3 5")}), 3)
-            real, cache.CORE = cache.CORE, Path(td)
-            try:                                                        # the core's files count as well
-                (Path(td) / "x86sem.py").write_text("one")
-                before = cache.verifier_digest(package, ("proof.py",))
-                (Path(td) / "x86sem.py").write_text("two")
-                self.assertNotEqual(before, cache.verifier_digest(package, ("proof.py",)))
-            finally:
-                cache.CORE = real
+            subprocess.run(["cc", "-shared", "-nostdlib", "-x", "assembler", "-o", f"{td}/k.so", "-"], input=text.encode(), check=True)
+            self.assertEqual(dict(elf.linked_symbols(f"{td}/k.so", "pare_")), {"pare_one": b"\xb8\0\0\0\0\xc3", "pare_two": b"\xb8\2\0\0\0\xc3"})
+            with self.assertRaisesRegex(ValueError, "without a size"):
+                list(elf.linked_symbols(f"{td}/k.so", "odd"))
+
+    def test_an_entry_of_a_cache_is_whole(self):
+        with tempfile.TemporaryDirectory() as td:
             entry = Path(td) / "entry.json"
-            with cache.locked(entry):
-                cache.publish(entry, b"{}")
-            self.assertEqual(entry.read_bytes(), b"{}")
+            for data in (b"an older one", b"{}"):
+                cache.publish(entry, data)
+                self.assertEqual(entry.read_bytes(), data)
+            self.assertEqual(os.listdir(td), ["entry.json"])
 
 
 class Solver(unittest.TestCase):
@@ -263,6 +181,7 @@ def run_code(asm: str, regions=(), args=None):
     return run, list(run.paths())
 
 
+@full_tier
 class Semantics(unittest.TestCase):
     BUF = z.BitVec("buf", 64)
 
@@ -350,9 +269,10 @@ class Semantics(unittest.TestCase):
 
 def shipped():
     """The kernels that the core or its callers write down. Those that are only in the plugin are compared by `pare_opt_x86/proofs.py`."""
-    return [AVX2, SSE, shipped_limbs.synth_adx_mul_acc()]
+    return [AVX2, shipped_limbs.synth_adx_mul_acc()]
 
 
+@full_tier
 class Hardware(unittest.TestCase):
     NAMED = ("adcx adox mulx sbb dec neg pclmulqdq vpclmulqdq vpmaddwd vgf2p8affineqb vpshufb vpmovmskb tzcnt bsf "
              "popcnt vzeroupper lea vmovdqa movdqa").upper().split()
@@ -373,7 +293,7 @@ class Hardware(unittest.TestCase):
         encodings = {}
         for k in shipped():
             encodings.update(dict.fromkeys(model_check.encodings_of(k.code_bytes, sorted(I.Program(k.code_bytes).reachable))))
-        self.clean(model_check.check_parallel(list(encodings), trials=60), 150)
+        self.clean(model_check.check_parallel(list(encodings), trials=60), 140)
 
     def test_jrcxz(self):
         """The one conditional jump that `setcc` cannot stand in for."""
@@ -432,6 +352,7 @@ def outcome(queries, **options):
     return out["proved"], out["failed"]
 
 
+@full_tier
 class EveryLength(unittest.TestCase):
     def proved(self, queries, at_least: int):
         out = S.decide(queries, stop_early=False)
@@ -443,14 +364,49 @@ class EveryLength(unittest.TestCase):
             with self.subTest(same_base=same_base):
                 self.proved(limbs(Kernel(shipped_limbs.synth_adx_mul_acc()), same_base=same_base), 10)
 
-    def test_lz77_every_distance_and_length(self):
-        """The SSE kernel in full: dist >= 16 as a symbol, 0..15 one by one, len always a symbol.
 
-        `pare_opt_x86_ext/proofs.py` does the same for the AVX2 kernel, which is the one in the plugin.
-        """
-        r = lz77_proof.verify_lz77_kernel(SSE, bounded=False)
-        self.assertTrue(r.verified, r.details)
-        self.assertEqual(r.details["method"], "inductive")
+# The finite check of a copy kernel: numbers for the distance, the length and all addresses.
+
+
+def bounded_claims(prog, table_off: int, dist: int, length: int, base: int, tag: str):
+    """One run, with registers, flags and memory as symbols. Each byte of each access is checked against the exact sets of `lz77_proof.py`; a byte
+    of the destination may only be read once it is written. Returns the obligations that together are the proof of this case."""
+    run = I.Obligations(prog, tag)
+    run.max_steps, run.oracle = 4096, False
+    size = len(prog.code)
+    # The kernel is at an odd address too: it may not rely on where it is placed, not for its tables either.
+    env = I.RegionEnv(run, [
+        I.Region("code", bv(0x7F00_0040_0001), size, data=prog.code, reads=((table_off, size),)),
+        I.Region("memory", bv(base), dist + length, writable=True, reads=((0, length),),
+                 writes=((dist, dist + length),), unset=lambda at: at >= dist)], tag=tag)
+    st = X.State.symbolic(tag, env)
+    before = list(st.gpr)
+    st.gpr[X.RDI], st.gpr[X.RSI], st.gpr[X.RDX] = bv(base + dist), bv(dist), bv(length)
+    _, st = next(run.explore(0, st))
+    S.require(not st.pc, "a branch depends on data")
+    S.require(not st.dirty, "a ymm register is dirty at ret: missing vzeroupper")
+    for reg in X.CALLEE_SAVED:
+        S.require(z.eq(st.gpr[reg], before[reg]), f"{X.GPR_NAMES[reg]} is not preserved")
+    if dist:                                        # the specification: the sequential byte loop, on terms
+        cells = [env.initial("memory", k, 1) for k in range(dist)]
+        for i in range(length):
+            cells.append(cells[i])
+        run.emit("bytes", [], S.conj(*[st.env.read("memory", k, 1) == cells[k] for k in range(dist, dist + length)]))
+    else:
+        S.require(not st.env.written, "dist == 0 must leave every byte alone")
+    return run.queries()
+
+
+def bounded_query(task):
+    """All runs with one distance as one query, at two addresses that are aligned differently."""
+    kernel, dist, lens = task
+    prog = lz77_proof.Program(kernel.code_bytes, kernel.text_end)
+    return S.as_text([(f"dist{dist}", S.disj(*[q for base in (0x100001, 0x20001F) for n in lens
+                                               for _, q in bounded_claims(prog, kernel.text_end, dist, n, base, f"{base:x}_{dist}_{n}_")]))])
+
+
+def bounded(kernel, dists, lens):
+    return [q for part in S.in_processes(bounded_query, [(kernel, dist, lens) for dist in dists]) for q in part]
 
 
 # ---------------------------------------------------------------------------
@@ -473,6 +429,7 @@ def drops_long_tails(base, limit: int = 24) -> Kernel:
                   rf"\1    cmp {m[2]}, {limit}\n    jb .Lkeep\n    xor {m[3]}, {m[3]}\n.Lkeep:\n")
 
 
+@full_tier
 class Traps(unittest.TestCase):
     SHORT = (0, 1, 7, 8, 9, 16, 17)                 # what the finite proof of a limb kernel looked at
 
@@ -502,11 +459,11 @@ class Traps(unittest.TestCase):
         self.missed_by_the_list_and_refused(lambda n: limbs(bad, n), self.SHORT, wrong_at=25)
 
     def test_lz77_32_bit_counter(self):
-        bad = lz77_copy.variant("lz77_copy_ssse3", [
-            ("    add     rcx, 16\n    cmp     rcx, r10\n    jb      .Lfloop",
-             "    add     ecx, 16\n    nop\n    cmp     rcx, r10\n    jb      .Lfloop")])
-        short = lz77_proof.verify_lz77_kernel(bad, inductive=False, dists=(16, 40), lens=(16, 40, 100, 257))
-        self.assertTrue(short.verified, short.details)
+        bad = lz77_copy.variant("lz77_copy_avx2", [
+            ("    add     rcx, 32\n    cmp     rcx, r10\n    jb      .Lfloop",
+             "    add     ecx, 32\n    nop\n    cmp     rcx, r10\n    jb      .Lfloop")])
+        ok, why = outcome(lambda: bounded(bad, (32, 40), (32, 40, 100, 257)))
+        self.assertTrue(ok, why)
         ok, why = outcome(lambda: lz77_proof.build_queries([("inductive", bad, None, ())]), stop_early=False)
         self.assertFalse(ok)
         self.assertIn(("sat", "sat"), why.values())
@@ -546,6 +503,7 @@ class Traps(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+@full_tier
 class Tables(unittest.TestCase):
     def test_shuffle_controls_give_the_period(self):
         """Rows 1..31, applied the way the kernel applies them, give hist[t mod dist]."""
@@ -576,112 +534,96 @@ class Tables(unittest.TestCase):
                 if dist:
                     self.assertTrue(d % dist == 0 and d >= max(t, dist) and d < t + dist + (t == 0))
 
-    def test_kernels_are_self_contained(self):
-        for k in (AVX2, SSE):
-            self.assertEqual(k.code_bytes[k.text_end:], lz77_copy.table_bytes())
-            self.assertEqual(k.text_end % 32, 0)
-            names = {X.MNEMONIC[i.mnemonic] for i in
-                     iced.Decoder(64, k.code_bytes[:k.text_end], ip=0)}
-            self.assertFalse(names & {"CALL", "PUSH", "POP", "SYSCALL", "INT"})
-        legacy = [i for i in iced.Decoder(64, SSE.code_bytes[:SSE.text_end], ip=0)]
-        self.assertTrue(all(i.encoding == iced.EncodingKind.LEGACY for i in legacy))
+    def test_the_kernel_is_self_contained(self):
+        self.assertEqual(AVX2.code_bytes[AVX2.text_end:], lz77_copy.table_bytes())
+        self.assertEqual(AVX2.text_end % 32, 0)
+        names = {X.MNEMONIC[i.mnemonic] for i in iced.Decoder(64, AVX2.code_bytes[:AVX2.text_end], ip=0)}
+        self.assertFalse(names & {"CALL", "PUSH", "POP", "SYSCALL", "INT"})
 
 
 MUTANTS = {
-    # name: (family, edits, table patch, dists, lens)
-    "broadcast reads the wrong byte": ("lz77_copy_avx2", [
+    # name: (edits, table patch, dists, lens)
+    "broadcast reads the wrong byte": ([
         ("vpbroadcastb ymm0, byte ptr [rax]", "vpbroadcastb ymm0, byte ptr [rax + 1]")], None, (1,), (64,)),
-    "broadcast of a word for dist 1": ("lz77_copy_avx2", [
+    "broadcast of a word for dist 1": ([
         ("vpbroadcastb ymm0, byte ptr [rax]", "vpbroadcastw ymm0, word ptr [rax]")], None, (1,), (64,)),
-    "store one byte past dst+len (period path)": ("lz77_copy_avx2", [
+    "store one byte past dst+len (period path)": ([
         ("    lea     r10, [rdx - 32]\n    xor     r11d, r11d", "    lea     r10, [rdx - 31]\n    xor     r11d, r11d")],
         None, (3,), (64, 65)),
-    "store one byte past dst+len (far path)": ("lz77_copy_avx2", [
+    "store one byte past dst+len (far path)": ([
         ("    lea     r10, [rdx - 32]\n    xor     ecx, ecx", "    lea     r10, [rdx - 31]\n    xor     ecx, ecx")],
         None, (40,), (64,)),
-    "load one byte before dst-dist": ("lz77_copy_avx2", [
+    "load one byte before dst-dist": ([
         ("vmovdqu xmm1, xmmword ptr [rdi - 16]", "vmovdqu xmm1, xmmword ptr [rdi - 17]")], None, (16,), (32,)),
-    "far load shifted by one": ("lz77_copy_avx2", [
+    "far load shifted by one": ([
         (".Lfloop:\n    vmovdqu ymm0, ymmword ptr [rax + rcx]", ".Lfloop:\n    vmovdqu ymm0, ymmword ptr [rax + rcx + 1]")],
         None, (64,), (64,)),
-    "missing vzeroupper": ("lz77_copy_avx2", [
+    "missing vzeroupper": ([
         ("    vmovdqu ymmword ptr [rdi + r10], ymm1\n    vzeroupper\n", "    vmovdqu ymmword ptr [rdi + r10], ymm1\n")],
         None, (3,), (64,)),
-    "callee-saved register as scratch": ("lz77_copy_avx2", [
+    "callee-saved register as scratch": ([
         ("    lea     r10, [rdx - 32]\n    xor     ecx, ecx", "    lea     r10, [rdx - 32]\n    mov     rbx, rdx\n    xor     ecx, ecx")],
         None, (40,), (64,)),
-    "wrong step table entry": ("lz77_copy_avx2", [], lambda code, t: code.__setitem__(
+    "wrong step table entry": ([], lambda code, t: code.__setitem__(
         t + lz77_copy.STEP32_OFF + 3, 31), (3,), (64, 100)),
-    "wrong shuffle control byte": ("lz77_copy_avx2", [], lambda code, t: code.__setitem__(
+    "wrong shuffle control byte": ([], lambda code, t: code.__setitem__(
         t + 5 * 32 + 7, 1), (5,), (64,)),
-    "final distance table says zero": ("lz77_copy_avx2", [], lambda code, t: code.__setitem__(
+    "final distance table says zero": ([], lambda code, t: code.__setitem__(
         t + lz77_copy.D16_OFF + 3 * 16, 0), (3,), (16,)),
-    "period path taken too early": ("lz77_copy_avx2", [
+    "period path taken too early": ([
         ("    cmp     rdx, 64\n    jb      .Lnear16", "    cmp     rdx, 32\n    jb      .Lnear16")], None, (3,), (33, 40)),
-    "cmova turned into cmovb": ("lz77_copy_avx2", [("cmova   r9, rcx", "cmovb   r9, rcx")], None, (3,), (16, 20)),
-    "aligned load": ("lz77_copy_avx2", [
+    "cmova turned into cmovb": ([("cmova   r9, rcx", "cmovb   r9, rcx")], None, (3,), (16, 20)),
+    "aligned load": ([
         (".Lfloop:\n    vmovdqu ymm0, ymmword ptr [rax + rcx]", ".Lfloop:\n    vmovdqa ymm0, ymmword ptr [rax + rcx]")],
         None, (64,), (64,)),
-    "write below the stack pointer": ("lz77_copy_avx2", [
+    "write below the stack pointer": ([
         ("    mov     rax, rdi\n    sub     rax, rsi\n", "    mov     qword ptr [rsp - 8], rdi\n    mov     rax, rdi\n    sub     rax, rsi\n")],
         None, (3,), (8,)),
-    "push and pop": ("lz77_copy_avx2", [
+    "push and pop": ([
         ("    mov     rax, rdi\n    sub     rax, rsi\n", "    push    rbx\n    pop     rbx\n    mov     rax, rdi\n    sub     rax, rsi\n")],
         None, (3,), (8,)),
-    "pair loads both before storing": ("lz77_copy_avx2", [
+    "pair loads both before storing": ([
         ("    vmovdqu xmmword ptr [rdi], xmm0\n    vmovdqu xmm1, xmmword ptr [rax + rdx - 16]\n",
          "    vmovdqu xmm1, xmmword ptr [rax + rdx - 16]\n    vmovdqu xmmword ptr [rdi], xmm0\n")], None, (16,), (31,)),
-    "byte loop does not advance its source": ("lz77_copy_avx2", [
+    "byte loop does not advance its source": ([
         ("    mov     byte ptr [rdi], cl\n    inc     rax\n", "    mov     byte ptr [rdi], cl\n")], None, (3,), (9,)),
-    "dist == 0 not filtered": ("lz77_copy_avx2", [
+    "dist == 0 not filtered": ([
         ("    test    rsi, rsi\n    jz      .Lret\n", "")], None, (0,), (8, 64)),
-    "imul in the address computation": ("lz77_copy_avx2", [
+    "imul in the address computation": ([
         ("    mov     r9, rsi\n    shl     r9, 5\n    vinserti128", "    imul    r9, rsi, 32\n    vinserti128")],
         None, (3,), (64,)),
-    "legacy instruction with an aligned table operand": ("lz77_copy_ssse3", [
-        ("    movdqu  xmm2, xmmword ptr [r8 + r9]\n    pshufb  xmm0, xmm2\n", "    pshufb  xmm0, xmmword ptr [r8 + r9]\n")],
-        None, (3,), (16, 40)),
-    "sse byte loop off by one": ("lz77_copy_ssse3", [
-        ("    lea     r10, [rdx - 16]\n    xor     ecx, ecx", "    lea     r10, [rdx - 15]\n    xor     ecx, ecx")],
-        None, (20,), (16, 40)),
 }
 
 
+@full_tier
 class Copies(unittest.TestCase):
     def test_bounded_grid_named_in_the_task(self):
-        """dist 1..33 and len 0,1,7,15,16,17,31,32,33,64,65, both bases, both solvers."""
-        for k in (AVX2, SSE):
-            r = lz77_proof.verify_lz77_kernel(k, inductive=False, dists=tuple(range(0, 34)),
-                                              lens=lz77_proof.SECOND_LENS)
-            self.assertTrue(r.verified, r.details)
-            self.assertEqual((r.bitwuzla_status, r.z3_status), ("unsat", "unsat"))
-            self.assertEqual(r.details["queries"], 34)
+        """dist 0..33 and len 0,1,7,15,16,17,31,32,33,64,65, both bases, both solvers."""
+        out = S.decide(bounded(AVX2, range(34), (0, 1, 7, 15, 16, 17, 31, 32, 33, 64, 65)), stop_early=False)
+        self.assertTrue(out["proved"], (out["failed"], out["missing"]))
+        self.assertEqual(out["queries"], 34)
 
     def test_induction_on_a_sample_of_cases(self):
-        """Of both kernels. The whole one of the SSE kernel is in `EveryLength`, the one of the AVX2 kernel is made for the plugin."""
-        for k, cases in ((AVX2, (None, 0, 1, 3, 16, 31)), (SSE, (None, 0, 1, 7))):
-            tasks = [("inductive", k, d, ()) for d in cases] + [("cases", k, None, ())]
-            out = S.decide(lz77_proof.build_queries(tasks, S.workers(2)), stop_early=False)
-            self.assertTrue(out["proved"], (k.symbol, out["failed"]))
-            self.assertGreater(out["queries"], 800)
+        """The whole one is made for the plugin, by `proofs.copy` of `pare_opt_x86_ext`."""
+        tasks = [("inductive", AVX2, d, ()) for d in (None, 0, 1, 3, 16, 31)] + [("cases", AVX2, None, ())]
+        out = S.decide(lz77_proof.build_queries(tasks, S.workers(2)), stop_early=False)
+        self.assertTrue(out["proved"], out["failed"])
+        self.assertGreater(out["queries"], 800)
 
     def test_every_mutant_is_refused(self):
-        for name, (family, edits, patch, dists, lens) in MUTANTS.items():
+        for name, (edits, table_patch, dists, lens) in MUTANTS.items():
             with self.subTest(name):
-                try:
-                    mutant = lz77_copy.variant(family, edits, patch)
-                    result = lz77_proof.verify_lz77_kernel(mutant, inductive=False, dists=dists, lens=lens)
-                except Reject:
-                    continue
-                self.assertFalse(result.verified, name)
-                self.assertNotEqual((result.bitwuzla_status, result.z3_status), ("unsat", "unsat"))
+                mutant = lz77_copy.variant("lz77_copy_avx2", edits, table_patch)
+                ok, why = outcome(lambda: bounded(mutant, dists, lens))  # noqa: B023
+                self.assertFalse(ok)
+                self.assertTrue(why)
 
     def test_registers_start_symbolic(self):
         """C1: a kernel that reads a scratch register it never wrote is refused."""
         bad = lz77_copy.variant("lz77_copy_avx2", [(".Lpow2:\n    mov     ecx, 32\n", ".Lpow2:\n")])
-        result = lz77_proof.verify_lz77_kernel(bad, inductive=False, dists=(1,), lens=(64, 100))
-        self.assertFalse(result.verified)
-        self.assertIn("depends on data", result.details["error"])
+        ok, why = outcome(lambda: bounded(bad, (1,), (64, 100)))
+        self.assertFalse(ok)
+        self.assertIn("depends on data", why)
 
     def test_wrong_invariant_or_missing_cut_point_proves_nothing(self):
         labels = dict(AVX2.label_offsets)
@@ -697,6 +639,7 @@ class Copies(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+@full_tier
 class Antt(unittest.TestCase):
     def test_only_a_clean_verdict_is_accepted(self):
         """An axiom, a hole or a file that was not read to its end is a rejection, whatever the numbers in front of it say."""
@@ -734,7 +677,7 @@ class Structure(unittest.TestCase):
     CORE = sorted((TOOLS / "pare_x86_core").glob("*.py"))
 
     def test_the_core_imports_nothing_above_it(self):
-        """All of its files are part of the key of a proof, so nothing else may have a say in what they do. `kernel` reads ELF files for `elf.audit`, in no proof."""
+        """All of its files are part of the key of a proof, so nothing else may have a say in what they do. `kernel` reads ELF files for `elf.linked_symbols`, in no proof."""
         ours = {p.name for p in TOOLS.iterdir() if p.is_dir()} | {p.stem for p in TOOLS.glob("*.py")}
         for path in self.CORE:
             for node in ast.walk(ast.parse(path.read_text())):
@@ -743,10 +686,8 @@ class Structure(unittest.TestCase):
                 self.assertLessEqual({name.split(".")[0] for name in names} & ours, {"pare_x86_core", "kernel"}, path.name)
 
     def test_the_shared_parts_exist_once(self):
-        """No second executor, solver process, feature table, unescaper or COMDAT writer."""
-        marks = {"solver process": r"import bitwuzla as bz", "register file": r"^class State\b",
-                 "feature table": r"\"vpclmulqdq\": \(|\(\"vpclmulqdq\", \(", "COMDAT section": r"\"axG\"",
-                 "string escapes": r"0x5C if", "assembler": r"--only-section=\.text"}
+        """No second executor, solver process or assembler."""
+        marks = {"solver process": r"import bitwuzla as bz", "register file": r"^class State\b", "assembler": r"--only-section=\.text"}
         for what, mark in marks.items():
             homes = [p.name for p in self.CORE if re.search(mark, p.read_text(), re.M)]
             self.assertEqual(len(homes), 1, (what, homes))

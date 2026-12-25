@@ -1,9 +1,8 @@
 """x86-64 machine-code synthesizer for the overlapping LZ77 / RLE match copy.
 
     void __pare_co_lz77_copy(uint8_t *dst, uint64_t dist, uint64_t len)
-    void __pare_co_lz77_copy_sse2(uint8_t *dst, uint64_t dist, uint64_t len)
 
-Both compute exactly the sequential byte loop
+It computes exactly the sequential byte loop
 
     for i in 0..len { dst[i] = dst[i - dist] }
 
@@ -29,12 +28,12 @@ Memory discipline, stricter than "inside [dst - dist, dst + len)":
     the destination, which may be unmapped when they are two allocations;
   * a destination byte is read only after it holds its final value.
 
-Shape of the code (W is 32 for ymm, 16 for xmm):
+Shape of the code:
 
   small     len < 16                    the byte loop itself
-  far       dist >= W, len >= W         W-byte copies while cur < len - W, then one
-                                        W-byte copy that ends exactly at len
-  pair      dist >= 16, 16 <= len < 32  (AVX2 kernel only) two 16-byte copies
+  far       dist >= 32, len >= 32       32-byte copies while cur < len - 32, then one
+                                        32-byte copy that ends exactly at len
+  pair      dist >= 16, 16 <= len < 32  two 16-byte copies
   near32    dist < 32, enough length    the period is built in ymm0 from exactly
                                         `dist` history bytes; stores of ymm0 advance
                                         by S = the largest multiple of dist <= 32;
@@ -50,16 +49,12 @@ name or a particular input.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 from pare_x86_core.elf import assemble
-from pare_x86_core.solver import digest
 
 SYMBOL_AVX2 = "__pare_co_lz77_copy"
-SYMBOL_SSE = "__pare_co_lz77_copy_sse2"
 
-# The byte loop is used below this length.  The IR rewriter never calls with less.
-MIN_VECTOR_LEN = 16
 # ymm period path for dist < 16 needs len >= 32 + S - dist; 64 covers every dist.
 NEAR32_MIN_LEN = 64
 
@@ -68,18 +63,11 @@ NEAR32_MIN_LEN = 64
 class CodecKernel:
     """An assembled kernel: exact bytes, label offsets and the table layout."""
 
-    family: str
     symbol: str
-    required_features: Tuple[str, ...]
     asm_source: str
     code_bytes: bytes
-    code_sha256: str
     label_offsets: Dict[str, int] = field(default_factory=dict)
     metadata: Dict[str, object] = field(default_factory=dict)
-
-    @property
-    def abi_sig(self) -> str:
-        return "void(*mut u8, u64, u64)"
 
     @property
     def text_end(self) -> int:
@@ -142,7 +130,6 @@ def final_distance_table() -> List[List[int]]:
     return rows
 
 
-TABLE_ROWS_OFF = 0
 STEP32_OFF = 32 * 32
 STEP16_OFF = STEP32_OFF + 16
 D16_OFF = STEP16_OFF + 16
@@ -197,22 +184,8 @@ _SMALL = """\
 """
 
 
-def _near16(vex: bool) -> str:
-    """dist in 1..15, len >= 16.  rax = dst - dist.  Leaves through `ret`."""
-    if vex:
-        movd, movq, movdqu = "vmovd", "vmovq", "vmovdqu"
-        unpck_d = "vpunpckldq xmm0, xmm0, xmm1"
-        unpck_q = "vpunpcklqdq xmm0, xmm0, xmm1"
-        shuf = "    vpshufb xmm0, xmm0, xmmword ptr [r8 + r9]\n"
-    else:
-        movd, movq, movdqu = "movd", "movq", "movdqu"
-        unpck_d = "punpckldq xmm0, xmm1"
-        unpck_q = "punpcklqdq xmm0, xmm1"
-        # A legacy-SSE memory operand must be 16-aligned.  Load the control with
-        # an unaligned move instead of relying on where the kernel is placed.
-        shuf = ("    movdqu  xmm2, xmmword ptr [r8 + r9]\n"
-                "    pshufb  xmm0, xmm2\n")
-    return f"""\
+# dist in 1..15, len >= 16.  rax = dst - dist.  Leaves through `ret`.
+_NEAR16 = f"""\
 .Lnear16:
     cmp     rsi, 8
     jae     .Ln8
@@ -221,33 +194,34 @@ def _near16(vex: bool) -> str:
     cmp     rsi, 2
     jae     .Ln2
     movzx   ecx, byte ptr [rax]
-    {movd}  xmm0, ecx
+    vmovd  xmm0, ecx
     jmp     .Lshuf16
 .Ln2:
     movzx   ecx, word ptr [rax]
     movzx   r8d, word ptr [rdi - 2]
     shl     r8d, 16
     or      ecx, r8d
-    {movd}  xmm0, ecx
+    vmovd  xmm0, ecx
     jmp     .Lshuf16
 .Ln4:
-    {movd}  xmm0, dword ptr [rax]
-    {movd}  xmm1, dword ptr [rdi - 4]
-    {unpck_d}
+    vmovd  xmm0, dword ptr [rax]
+    vmovd  xmm1, dword ptr [rdi - 4]
+    vpunpckldq xmm0, xmm0, xmm1
     jmp     .Lshuf16
 .Ln8:
-    {movq}  xmm0, qword ptr [rax]
-    {movq}  xmm1, qword ptr [rdi - 8]
-    {unpck_q}
+    vmovq  xmm0, qword ptr [rax]
+    vmovq  xmm1, qword ptr [rdi - 8]
+    vpunpcklqdq xmm0, xmm0, xmm1
 .Lshuf16:
     lea     r8, [rip + .Ltab]
     mov     r9, rsi
     shl     r9, 5
-{shuf}    movzx   ecx, byte ptr [r8 + rsi + {STEP16_OFF}]
+    vpshufb xmm0, xmm0, xmmword ptr [r8 + r9]
+    movzx   ecx, byte ptr [r8 + rsi + {STEP16_OFF}]
     lea     r10, [rdx - 16]
     xor     r11d, r11d
 .Lloop16:
-    {movdqu} xmmword ptr [rdi + r11], xmm0
+    vmovdqu xmmword ptr [rdi + r11], xmm0
     add     r11, rcx
     cmp     r11, r10
     jbe     .Lloop16
@@ -260,8 +234,8 @@ def _near16(vex: bool) -> str:
     movzx   ecx, byte ptr [r8 + rsi + {D16_OFF}]
     mov     rax, r10
     sub     rax, rcx
-    {movdqu} xmm1, xmmword ptr [rdi + rax]
-    {movdqu} xmmword ptr [rdi + r10], xmm1
+    vmovdqu xmm1, xmmword ptr [rdi + rax]
+    vmovdqu xmmword ptr [rdi + r10], xmm1
     ret
 """
 
@@ -369,32 +343,9 @@ _AVX2_BODY = f"""\
     ret
 """
 
-_SSE_BODY = """\
-    cmp     rsi, 16
-    jb      .Lnear16
-    lea     r10, [rdx - 16]
-    xor     ecx, ecx
-.Lfloop:
-    movdqu  xmm0, xmmword ptr [rax + rcx]
-    movdqu  xmmword ptr [rdi + rcx], xmm0
-    add     rcx, 16
-    cmp     rcx, r10
-    jb      .Lfloop
-    movdqu  xmm0, xmmword ptr [rax + r10]
-    movdqu  xmmword ptr [rdi + r10], xmm0
-    ret
-"""
 
-
-def _kernel(family: str, symbol: str, features: Tuple[str, ...], body: str,
-            vex: bool) -> CodecKernel:
-    return _finish(family, symbol, features,
-                   _PROLOGUE + body + _near16(vex) + _SMALL + _table_asm(), vex)
-
-
-def _finish(family: str, symbol: str, features: Tuple[str, ...], asm: str, vex: bool,
-            table_patch=None) -> CodecKernel:
-    code, offsets = assemble(symbol, asm)
+def _finish(asm: str, table_patch=None) -> CodecKernel:
+    code, offsets = assemble(SYMBOL_AVX2, asm)
     table_off = offsets[".Ltab"]
     if code[table_off:] != table_bytes() or table_off % 32:
         raise ValueError("assembled table does not match the generated table")
@@ -402,31 +353,13 @@ def _finish(family: str, symbol: str, features: Tuple[str, ...], asm: str, vex: 
         patched = bytearray(code)
         table_patch(patched, table_off)
         code = bytes(patched)
-    meta = dict(
-        table_offset=table_off,
-        table_rows_off=table_off + TABLE_ROWS_OFF,
-        step32_off=table_off + STEP32_OFF,
-        step16_off=table_off + STEP16_OFF,
-        d16_off=table_off + D16_OFF,
-        vector_bytes=32 if vex else 16,
-        min_vector_len=MIN_VECTOR_LEN,
-        near32_min_len=NEAR32_MIN_LEN,
-    )
-    return CodecKernel(
-        family=family, symbol=symbol, required_features=features, asm_source=asm,
-        code_bytes=code, code_sha256=digest(code),
-        label_offsets=offsets, metadata=meta,
-    )
+    return CodecKernel(symbol=SYMBOL_AVX2, asm_source=asm, code_bytes=code, label_offsets=offsets,
+                       metadata=dict(table_offset=table_off, vector_bytes=32, near32_min_len=NEAR32_MIN_LEN))
 
 
 def synth_lz77_copy_avx2() -> CodecKernel:
-    """AVX2 kernel: ymm copies and periods, VEX-128 for 16 <= len < 64 at dist < 16."""
-    return _kernel("lz77_copy_avx2", SYMBOL_AVX2, ("avx2",), _AVX2_BODY, vex=True)
-
-
-def synth_lz77_copy_sse() -> CodecKernel:
-    """Legacy-SSE kernel.  `pshufb` makes SSSE3 the real requirement."""
-    return _kernel("lz77_copy_ssse3", SYMBOL_SSE, ("ssse3",), _SSE_BODY, vex=False)
+    """ymm copies and periods, VEX-128 for 16 <= len < 64 at dist < 16."""
+    return _finish(_PROLOGUE + _AVX2_BODY + _NEAR16 + _SMALL + _table_asm())
 
 
 def variant(family: str, edits=(), table_patch=None) -> CodecKernel:
@@ -435,19 +368,11 @@ def variant(family: str, edits=(), table_patch=None) -> CodecKernel:
     For the negative controls: the verifier must refuse what this returns.  Each
     edit is (old, new) and must apply exactly once.
     """
-    base = synth_lz77_copy_avx2() if family == "lz77_copy_avx2" else synth_lz77_copy_sse()
-    asm = base.asm_source
+    if family != "lz77_copy_avx2":
+        raise ValueError(f"no such kernel: {family}")
+    asm = synth_lz77_copy_avx2().asm_source
     for old, new in edits:
         if asm.count(old) != 1:
             raise ValueError(f"edit does not apply exactly once: {old!r}")
         asm = asm.replace(old, new)
-    return _finish(base.family, base.symbol, base.required_features, asm,
-                   family == "lz77_copy_avx2", table_patch)
-
-
-def reference_copy(memory: bytearray, dst: int, dist: int, length: int) -> None:
-    """The specification, on a Python buffer: the sequential byte loop."""
-    if dist == 0:
-        return
-    for i in range(length):
-        memory[dst + i] = memory[dst + i - dist]
+    return _finish(asm, table_patch)

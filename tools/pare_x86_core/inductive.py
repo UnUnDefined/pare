@@ -16,8 +16,7 @@ expression of the arguments): a wrong one cannot be established.
     Bounded        a whole run at concrete sizes, for kernels without an induction
     Induction      the cut-point driver; `lz77_proof` builds LZ77 on it directly
     Stream         loops that walk memory regions front to back in step with a counter
-    LimbProof      multi-limb add, subtract and multiply-accumulate, for all lengths
-    CrcProof       CRC kernels that fold with carry-less multiplication, for all lengths
+    LimbProof      multi-limb multiply-accumulate, for all lengths
     affine_zero    bit-vector identities over GF(2), one input bit at a time
 
 What this does not cover: the semantics in `x86sem.py` are written by hand; the
@@ -653,13 +652,9 @@ class Stream(Induction):
         if old is None or len(keep) != len(old) or dirty != self.dirty[cut]:
             self.carried[cut], self.dirty[cut], self.changed = keep, dirty, True
 
-    def position(self, st: X.State) -> z.BitVecRef:
-        """The address of the first unit not yet consumed."""
-        return st.gpr[self.pointer]
-
     def _advance(self, st: X.State, begun: Start) -> int:
         """How many units this path consumed, by its pointer; checks what it wrote."""
-        found = st.env.place(self.position(st))
+        found = st.env.place(st.gpr[self.pointer])
         require(found is not None and found[0].moving, "the pointer does not advance by a constant")
         delta = found[1]
         require(delta >= 0 and delta % self.unit == 0, f"the pointer advances by {delta} bytes")
@@ -692,11 +687,7 @@ class Stream(Induction):
         require(not st.dirty, "a ymm register is dirty at ret: missing vzeroupper")
         self.emit("callee-saved", st.env.hyps + st.pc, conj(
             *[st.gpr[r] == self.entry[r] for r in X.CALLEE_SAVED]))
-        self.leave(st, begun)
-
-    def leave(self, st: X.State, begun: Start) -> None:
-        """What holds at `ret`: everything was consumed, and `result`."""
-        units = self._advance(st, begun)
+        units = self._advance(st, begun)             # everything was consumed, and `result`
         self.emit("return", st.env.hyps + st.pc, begun.i + bv(units) == self.length)
         self.result(st, begun, units)
 
@@ -718,8 +709,8 @@ class Stream(Induction):
 class LimbShape:
     """The calling convention of a limb kernel: which register holds what on entry.
 
-    `op` is "add", "sub" or "mul_acc".  For "mul_acc", `scalar` is the multiplier and
-    `chain` the register that holds the reference's carry limb at each loop head.
+    `op` is "mul_acc".  `scalar` is the multiplier and `chain` the register that holds the
+    reference's carry limb at each loop head.
     """
 
     op: str
@@ -729,20 +720,19 @@ class LimbShape:
     b: int
     n: int
     carry: int
-    scalar: Optional[int] = None
-    chain: Optional[int] = None
+    scalar: int
+    chain: int
     group: int = 8
 
 
 class LimbProof(Stream):
-    """`out[j] = a[j] op b[j]` with carry, one reference limb at a time, for n limbs.
+    """`out[j] = a[j] + b[j] * scalar` with carry, one reference limb at a time, for n limbs.
 
     The reference is the sequential loop on unsigned integers twice as wide as a limb:
 
-        add, sub    t = a ± b ± c;              out = low(t);  c = carry out of t
-        mul_acc     t = a + b * scalar + c;     out = low(t);  c = high(t)
+        t = a + b * scalar + c;     out = low(t);  c = high(t)
 
-    For mul_acc the kernel keeps the reference's carry limb split as h + x + y (the high
+    The kernel keeps the reference's carry limb split as h + x + y (the high
     half of the last product and the two carry flags).  Its stored limbs are compared
     with the reference in that split form, and `limb_lemma` shows that one step of the
     split form is one step of the reference.  Products are fresh values bounded by the
@@ -757,6 +747,7 @@ class LimbProof(Stream):
 
     def __init__(self, prog: Program, labels: Mapping[str, int], shape: LimbShape, *,
                  same_base: bool, length: Optional[int] = None):
+        require(shape.op == "mul_acc", f"no reference for {shape.op}")
         size = shape.bits // 8
         count = z.BitVec("n", 64) if length is None else bv(length)
         limit = ((1 << 63) - 1) // size
@@ -776,7 +767,6 @@ class LimbProof(Stream):
         self.region_b = "out" if same_base else "b"
         self.shape, self.size = shape, size
         pointers = {reg: args[reg] for reg in (shape.out, shape.a, shape.b)}
-        flags = {"CF": False, "OF": False} if shape.op == "mul_acc" else {}
 
         def cut(label: str, group: int) -> Cut:
             require(label in labels, f"no loop head {label}")
@@ -788,7 +778,7 @@ class LimbProof(Stream):
                                  X.gpr_number(counter): z.LShR(count - i, shift)},
                 facts=lambda i: [z.ULE(i, count), z.ULE(bv(group), count - i),
                                  i & bv(group - 1) == bv(0)],
-                flags=flags)
+                flags={"CF": False, "OF": False})
 
         cuts = {} if length is not None else {
             labels[".Lloop"]: cut(".Lloop", shape.group), labels[".Ltail"]: cut(".Ltail", 1)}
@@ -800,11 +790,8 @@ class LimbProof(Stream):
         return extract(self.shape.bits - 1, 0, value)
 
     def memorize(self, st, start):
-        s = self.shape
-        if s.op == "mul_acc":
-            limb = st.gpr[s.carry if start is None else s.chain]
-            return self._low(limb), z.BoolVal(False), z.BoolVal(False)
-        return self._low(st.gpr[s.carry]) != bv(0, s.bits) if start is None else st.peek("CF")
+        limb = st.gpr[self.shape.carry if start is None else self.shape.chain]
+        return self._low(limb), z.BoolVal(False), z.BoolVal(False)
 
     def _window(self, st, begun: Start, units: int):
         """Claims about the consumed limbs, and the reference's carry after them."""
@@ -813,37 +800,23 @@ class LimbProof(Stream):
         for j in range(units):
             a = env.initial(self.region_a, j * self.size, self.size)
             b = env.initial(self.region_b, j * self.size, self.size)
-            if s.op == "mul_acc":
-                h, x, y = state
-                product = self.multiply(self._low(self.args_scalar), b)
-                first = X.add_wide(self._low(product), h, x)
-                wide = X.add_wide(self._low(first), a, y)
-                state = extract(2 * s.bits - 1, s.bits, product), X.msb(first), X.msb(wide)
-                if (j + 1) % s.group == 0 or j >= grouped:      # where the kernels add it up too
-                    state = self._carry_limb(state), z.BoolVal(False), z.BoolVal(False)
-            else:
-                wide = (X.add_wide if s.op == "add" else X.sub_wide)(a, b, state)
-                state = X.msb(wide)
+            h, x, y = state
+            product = self.multiply(self._low(self.entry[s.scalar]), b)
+            first = X.add_wide(self._low(product), h, x)
+            wide = X.add_wide(self._low(first), a, y)
+            state = extract(2 * s.bits - 1, s.bits, product), X.msb(first), X.msb(wide)
+            if (j + 1) % s.group == 0 or j >= grouped:      # where the kernel adds it up too
+                state = self._carry_limb(state), z.BoolVal(False), z.BoolVal(False)
             claims.append(st.env.read("out", j * self.size, self.size) == self._low(wide))
         return claims, state
 
-    @property
-    def args_scalar(self) -> z.BitVecRef:
-        return self.entry[self.shape.scalar]
-
     def _carry_limb(self, state) -> z.BitVecRef:
-        bits = self.shape.bits
-        if self.shape.op != "mul_acc":
-            return X.flag_bit(state, bits)
         h, x, y = state
-        return h + X.flag_bit(x, bits) + X.flag_bit(y, bits)
+        return h + X.flag_bit(x, self.shape.bits) + X.flag_bit(y, self.shape.bits)
 
     def relate(self, cut, st, begun, units):
         claims, state = self._window(st, begun, units)
-        if self.shape.op == "mul_acc":
-            claims.append(self._low(st.gpr[self.shape.chain]) == self._carry_limb(state))
-        else:
-            claims.append(st.peek("CF") == state)
+        claims.append(self._low(st.gpr[self.shape.chain]) == self._carry_limb(state))
         self.emit("limbs", st.env.hyps + st.pc, conj(*claims))
 
     def result(self, st, begun, units):
@@ -853,7 +826,7 @@ class LimbProof(Stream):
 
     def queries(self):
         out = super().queries()
-        return out + limb_lemma(self.shape.bits) if self.shape.op == "mul_acc" and self.cuts else out
+        return out + limb_lemma(self.shape.bits) if self.cuts else out
 
 
 def limb_lemma(bits: int) -> List[Tuple[str, z.BoolRef]]:
@@ -889,68 +862,6 @@ def limb_lemma(bits: int) -> List[Tuple[str, z.BoolRef]]:
             (f"limb-lemma-u{bits}/low", z.Not(low)),
             (f"limb-lemma-u{bits}/sum", conj(s == ext(lo, w) + ext(a, w) + ext(c, w), t != total)),
             (f"limb-lemma-u{bits}/high", conj(fits, z.Not(high)))]
-
-
-# ---------------------------------------------------------------------------
-# Scans for the first byte outside a set
-# ---------------------------------------------------------------------------
-
-
-class ScanProof(Stream):
-    """rax = the index in rsi bytes at rdi of the first one that is not `wanted`, or rsi.
-
-    With `every`, rax = 1 if all of them are wanted and 0 otherwise.
-
-    rax counts the bytes already seen, all of them wanted, at each loop head.  A path that
-    returns from there has looked at a window of further bytes; it must return the first
-    unwanted one in that window, or the window must end the buffer.
-    """
-
-    max_steps = 4096
-    HEADS = {".Lvec_loop": 32, ".Ltail_loop": 1}        # label: bytes that must be left
-
-    def __init__(self, prog: Program, labels: Mapping[str, int], wanted: Callable[[z.BitVecRef], z.BoolRef], *,
-                 every: bool, length: Optional[int] = None):
-        count, buf = z.BitVec("n", 64) if length is None else bv(length), z.BitVec("buf", 64)
-        self.wanted, self.every = wanted, every
-
-        def cut(left: int) -> Cut:
-            return Cut(binds=lambda i: {X.RAX: i}, flags={},
-                       facts=lambda i: [z.ULE(i, count), z.ULE(bv(left), count - i)])
-
-        super().__init__(
-            prog, "scan/" + ("all" if length is None else f"n{length}"), [z.ULE(count, bv((1 << 63) - 1))],
-            args={X.RDI: buf, X.RSI: count}, pointer=X.RAX, unit=1, length=count,
-            regions=[code_region(prog.code, z.BitVec("code_base", 64)),
-                     Region("buf", buf, count if length is None else length, moving=True)],
-            cuts={} if length is not None else {labels[name]: cut(left) for name, left in self.HEADS.items()})
-
-    def position(self, st):
-        return self.args[X.RDI] + st.gpr[X.RAX]
-
-    def memorize(self, st, start):
-        return None
-
-    def _window(self, begun: Start, units: int) -> List[z.BoolRef]:
-        return [self.wanted(begun.env.initial("buf", k, 1)) for k in range(units)]
-
-    def relate(self, cut, st, begun, units):
-        self.emit("wanted", st.env.hyps + st.pc, conj(*self._window(begun, units)))
-
-    def leave(self, st, begun):
-        # The window is what the path has looked at.  Any choice is sound: the claim
-        # then covers exactly those bytes, and asks for the end of the buffer after them.
-        looked = self.symbols(conj(*st.pc, st.gpr[X.RAX] == bv(0)))
-        prefix = begun.env.tag + "buf_"
-        units = max([int(s[len(prefix):]) + 1 for s in looked if s.startswith(prefix)], default=0)
-        window = self._window(begun, units)
-        value = bv(1) if self.every else begun.i + bv(units)
-        for k in reversed(range(units)):
-            value = z.If(window[k], value, bv(0) if self.every else begun.i + bv(k))
-        end = begun.i + bv(units)
-        self.emit("result", st.env.hyps + st.pc, conj(
-            st.gpr[X.RAX] == value, z.ULE(end, self.length),
-            z.Implies(conj(*window), end == self.length)))
 
 
 # ---------------------------------------------------------------------------
@@ -1043,77 +954,3 @@ def crc_update(crc: z.BitVecRef, data: Iterable[z.BitVecRef], poly: int, reflect
             crc = (z.LShR(crc, bv(1, bits)) if reflected else crc << bv(1, bits)) ^ (
                 z.SignExt(bits - 1, out if z.is_bv(out) else X.flag_bit(out, 1)) & bv(poly, bits))
     return crc
-
-
-# What a CRC kernel may use on data.  `require_affine` checks the terms themselves; this
-# list also covers results that a mutated kernel computes and then drops.
-CRC_MNEMONICS = frozenset(
-    "mov movzx cmp test add sub shr shl sar and xor neg dec inc lea nop ret jmp jb jae je jne "
-    "movd movq movdqu movdqa pxor pand psrldq pslldq pshufb pclmulqdq pextrd pextrq vmovd vmovq "
-    "vmovdqu vmovdqa vpxor vpand vpsrldq vpslldq vpshufb vpclmulqdq vbroadcasti128 vextracti128 "
-    "vinserti128 vpextrd vpextrq vzeroupper".upper().split())
-
-
-class CrcProof(Stream):
-    """rax = the CRC register after n bytes at rsi, from the register value in rdi.
-
-    At the head of a folding loop, and between the reductions that follow it, the first
-    vector registers hold a message whose CRC from zero equals the CRC of everything
-    consumed so far; at the head of the byte loop eax holds that CRC itself.  Each path
-    must take one such state to the next by the reference, over the bytes it consumes.
-    Every claim is an identity over GF(2).
-    """
-
-    max_steps = 4096
-    # label: (registers, bytes used of each, bytes that must be left)
-    POINTS = {".Lloop128": (4, 32, 128), ".Lfold128_to_64": (4, 32, 0),
-              ".Lloop64": (4, 16, 64), ".Lfold64_to_16": (4, 16, 0),
-              ".Lloop16": (1, 16, 16), ".Lbarrett": (1, 16, 0), ".Lbyte_loop": (0, 0, 1)}
-
-    def __init__(self, prog: Program, labels: Mapping[str, int], *, bits: int, poly: int, reflected: bool,
-                 length: Optional[int] = None):
-        used = {X.MNEMONIC[prog.ins[ip].mnemonic] for ip in prog.reachable}
-        require(used <= CRC_MNEMONICS, f"non-GF(2)-linear operation {sorted(used - CRC_MNEMONICS)}")
-        count, src = z.BitVec("n", 64) if length is None else bv(length), z.BitVec("src", 64)
-        self.bits, self.poly, self.reflected = bits, poly, reflected
-        self.points = {} if length is not None else {
-            labels[name]: shape for name, shape in self.POINTS.items() if labels.get(name) in prog.reachable}
-
-        def cut(left: int) -> Cut:
-            return Cut(binds=lambda i: {X.RSI: src + i, X.RDX: count - i},
-                       facts=lambda i: [z.ULE(i, count), z.ULE(bv(left), count - i)], flags={})
-
-        super().__init__(
-            prog, f"crc{bits}/{'reflected' if reflected else 'normal'}/" + ("all" if length is None else f"n{length}"),
-            [z.ULE(count, bv((1 << 63) - 1))], args={X.RSI: src, X.RDX: count},
-            regions=[code_region(prog.code, z.BitVec("code_base", 64)),
-                     Region("src", src, count if length is None else length, moving=True)],
-            pointer=X.RSI, unit=1, length=count, cuts={at: cut(left) for at, (_, _, left) in self.points.items()})
-
-    def update(self, crc, data):
-        return crc_update(crc, data, self.poly, self.reflected)
-
-    def _state(self, cut: Optional[int], st: X.State) -> z.BitVecRef:
-        count, width, _ = self.points.get(cut, (0, 0, 0))
-        if not count:
-            return extract(self.bits - 1, 0, st.gpr[X.RDI if cut is None else X.RAX])
-        message = []
-        for k in range(count):
-            for lane in range(0, width, 16):
-                block = [extract(8 * j + 7, 8 * j, st.vec[k]) for j in range(lane, lane + 16)]
-                message += block if self.reflected else block[::-1]
-        return self.update(bv(0, self.bits), message)
-
-    def memorize(self, st, start):
-        return self._state(start, st)
-
-    def _window(self, begun: Start, units: int):
-        return self.update(begun.data, [begun.env.initial("src", k, 1) for k in range(units)])
-
-    def relate(self, cut, st, begun, units):
-        affine_zero(self, "crc", self._state(cut, st) ^ self._window(begun, units))
-
-    def result(self, st, begun, units):
-        for term in st.vec:
-            require_affine(subterms(term), self.symbols)
-        affine_zero(self, "crc", extract(self.bits - 1, 0, st.gpr[X.RAX]) ^ self._window(begun, units))
