@@ -863,19 +863,6 @@ FunctionPassManager vectorizer() {
   return P;
 }
 
-// Lightweight local cleanup at OptimizerEarlyEP: removes unreachable panic blocks, folds constant
-// branches/PHIs, and sweeps dead instructions without re-running a second full -O3 function
-// simplification pipeline across unrelated loops right before LLVM's own default<O3> pipeline.
-FunctionPassManager lightCleanup() {
-  FunctionPassManager P;
-  P.addPass(SimplifyCFGPass());
-  P.addPass(ADCEPass());
-  P.addPass(SimplifyCFGPass());
-  if (EvisConfig::get().Hints.Vector == EvisConfig::VectorMode::Early)
-    P.addPass(vectorizer());
-  return P;
-}
-
 // Whether the plan speaks about this place. The old manifests do not say from which one they are, and there the fingerprint decides alone.
 bool proved(const HintPlan &P, StringRef Hook) { return P.Origin != PlanOrigin::Evis || P.Hook == Hook; }
 
@@ -1001,8 +988,7 @@ PreservedAnalyses EvisHintsPass::run(Module &M, ModuleAnalysisManager &MAM) {
   for (const HintPlan &P : PlanLoader::get().Stage1Hints)
     if (P.Module == M.getModuleIdentifier())
       Mine.push_back(&P);
-  FunctionPassManager Light = lightCleanup();
-  if (!apply(M, FAM, Light, *Cleanup, Mine, HookOptimizerEarly, [&](const Function &F, Scheme How) { return All.transitive(F, How); }))
+  if (!apply(M, FAM, *Cleanup, *Cleanup, Mine, HookOptimizerEarly, [&](const Function &F, Scheme How) { return All.transitive(F, How); }))
     return PreservedAnalyses::all();
   PreservedAnalyses PA; // function analyses of what was changed have been thrown away one by one
   PA.preserveSet<AllAnalysesOn<Function>>();

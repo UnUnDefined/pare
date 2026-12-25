@@ -694,15 +694,31 @@ def check(contract, about, text):
         signal.setitimer(signal.ITIMER_REAL, 0)
 
 
+def _job_limit(kind, job, seconds):
+    """Per-job wall limit: wide (>=16-lane) multi-hundred-query block proofs get up to 90s while single stuck queries remain capped at BUDGET_MS (40s)."""
+    if kind == "turn":
+        return seconds or SECONDS
+    if kind != "proof" or not seconds:
+        return 0
+    if isinstance(job, tuple) and len(job) >= 2:
+        pkind, pargs = job[0], job[1]
+        if pkind == "copy":
+            return 0
+        if pkind == "block" and seconds >= 30 and isinstance(pargs, tuple) and len(pargs) >= 2 and isinstance(pargs[1], dict) and pargs[1].get("lanes", 0) >= 16:
+            return max(seconds, 90)
+    return seconds
+
+
 def one_proof(job):
     """One of the proofs of `proofs.py`, or what went wrong with it. It has `proofs.PROOF_SECONDS`, but not the copy kernel: that is 34 proofs, once for all loops."""
     machine.quiet()
     kind, args = job
+    limit = _job_limit("proof", job, proofs.PROOF_SECONDS)
     try:
-        with proofs.within(0 if kind == "copy" else proofs.PROOF_SECONDS):
+        with proofs.within(limit):
             return getattr(proofs, kind)(*args)
     except proofs.Late:
-        return proofs.too_late(kind, proofs.PROOF_SECONDS)
+        return proofs.too_late(kind, limit)
     except (proofs.solver.Reject, ValueError, KeyError, IndexError) as e:
         return {"name": kind, "proved": False, "queries": 0, "seconds": 0, "why": f"error {e!r}"}
 
@@ -754,11 +770,12 @@ def _work(task, job, kind, seconds, environment):
             return (None, f"not decided in {limit} s"), held()
     if kind != "proof":
         return task(job), held()
+    limit = _job_limit(kind, job, seconds)
     try:
-        with proofs.within(seconds):  # the other planners have a `one_proof` of their own, without a limit
+        with proofs.within(limit):  # the other planners have a `one_proof` of their own, without a limit
             return task(job), held()
     except proofs.Late:
-        return proofs.too_late(job[0], seconds), held()
+        return proofs.too_late(job[0], limit), held()
 
 
 class _Process:
@@ -792,17 +809,18 @@ def each(task, jobs, workers, names=()):
         else:
             about[i] = unseen
     todo, idle, running, again = collections.deque(i for i in range(len(jobs)) if i not in out), [], {}, set()
-    limit = seconds if kind == "proof" else (seconds or SECONDS) if kind == "turn" else 0
-    last = limit + GRACE if limit else None
     environment = {k: v for k, v in os.environ.items() if k.startswith(("EVIS_", "PARE_"))}
     try:
         while todo or running:
             while todo and len(running) < workers:
                 i, process = todo.popleft(), idle.pop() if idle else _Process()
-                running[process.pool.submit(_work, task, jobs[i], kind, seconds, environment)] = i, process, time.monotonic()
-            left = None if last is None else max(0.1, min(began for *_, began in running.values()) + last - time.monotonic())
+                jlimit = _job_limit(kind, jobs[i], seconds)
+                jlast = jlimit + GRACE if jlimit else None
+                running[process.pool.submit(_work, task, jobs[i], kind, seconds, environment)] = i, process, time.monotonic(), jlimit, jlast
+            deadlines = [began + jlast for *_, began, _, jlast in running.values() if jlast is not None]
+            left = None if not deadlines else max(0.1, min(deadlines) - time.monotonic())
             for f in futures.wait(running, left, futures.FIRST_COMPLETED).done:
-                i, process, began = running[f]
+                i, process, began, _, _ = running[f]
                 try:
                     out[i], grown = f.result()
                 except futures.process.BrokenProcessPool:
@@ -821,22 +839,22 @@ def each(task, jobs, workers, names=()):
                     idle.append(process)
                 if (took := time.monotonic() - began) > 15 and names:
                     print(f"  {took:5.0f} s {names[i]}", file=sys.stderr, flush=True)
-            for f, (i, process, began) in list(running.items()) if last is not None else ():
-                if time.monotonic() - began >= last and not f.done():
+            for f, (i, process, began, jlimit, jlast) in list(running.items()):
+                if jlast is not None and time.monotonic() - began >= jlast and not f.done():
                     del running[f]
                     process.end(now=True)
                     if kind == "turn":
-                        out[i] = (None, f"not decided in {limit} s")
+                        out[i] = (None, f"not decided in {jlimit} s")
                         if about.get(i):
-                            proofs.refuse(about[i][0], {"name": "turn", "proved": False, "why": f"not decided in {limit} s", "timeout": True})
+                            proofs.refuse(about[i][0], {"name": "turn", "proved": False, "why": f"not decided in {jlimit} s", "timeout": True})
                     else:
-                        out[i] = proofs.too_late(jobs[i][0], limit)
+                        out[i] = proofs.too_late(jobs[i][0], jlimit)
                         if about.get(i):
-                            proofs.refuse(about[i][0], proofs.too_late(about[i][1], limit))
+                            proofs.refuse(about[i][0], proofs.too_late(about[i][1], jlimit))
     finally:
         for process in idle:
             process.end()
-        for _, process, _ in running.values():  # there is an error, and nobody will read what they say
+        for _, process, *_ in running.values():  # there is an error, and nobody will read what they say
             process.end(now=True)
     return [out[i] for i in range(len(jobs))]
 

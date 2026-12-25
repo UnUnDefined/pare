@@ -159,7 +159,11 @@ def with_libevis(source, flags, level, work, back):
     replay = bool(guards and os.environ.get("EVIS_KEEP"))
     if replay:
         with tempfile.TemporaryDirectory(dir=work) as tmp:
-            opt(Path(tmp) / "draft.ll", absolute=True, EVIS_CLANG_GUARD="draft", EVIS_SURVEY=tmp, EVIS_SURVEY_ENGINES="clang_guard", **every)
+            renv = back.survey_env(Path(tmp))
+            for p in renv.values():
+                if isinstance(p, Path):
+                    p.mkdir(parents=True, exist_ok=True)
+            opt(Path(tmp) / "draft.ll", absolute=True, EVIS_CLANG_GUARD="draft", **renv, **every)
             found = replay_guards(work, Path(tmp), guards) + found[len(guards):]
     made, result = planned(found)
     if not plan_schema.entries_of(made):
@@ -197,7 +201,7 @@ def replay_guards(work, replay, guards):
         return ir
 
     name, digest, before = draft(work / "draft/survey")
-    path, binding, after = draft(replay)
+    path, binding, after = draft(replay / "survey" if (replay / "survey/clang_guard").is_dir() else replay)
     if (name != "raw.ll" or path != str(work / name) or before != after or body(work) != body(replay)
             or any(g.ir_fingerprint != digest for g in guards)):
         raise driver.Failed("the saved guard draft differs from the one that was proved")
