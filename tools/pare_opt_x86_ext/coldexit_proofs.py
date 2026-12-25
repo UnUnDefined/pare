@@ -365,7 +365,7 @@ def check(contract, about, text):
         return None, str(e), getattr(e, "answers", None)
     except TimeoutError:
         return None, f"not decided in {planner.SECONDS} s", None
-    except (verify.Unsupported, KeyError, ValueError, IndexError) as e:
+    except (verify.Unsupported, KeyError, ValueError, IndexError, RecursionError) as e:  # the last one: a formula that is too deep for what follows operands by calling itself
         return None, f"error {e!r}", None
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -397,7 +397,7 @@ def functions(path):
 def compiled(path, names=None):
     """{function: machine code} of the blocks, in the way of `machine.compiled`, which knows other names"""
     text = Path(path).read_bytes()
-    store = machine.OUT / "blocks" / hashlib.sha256(b"coldexit" + text + Path(machine.__file__).read_bytes()).hexdigest()[:24]
+    store = machine.OUT / "blocks" / hashlib.sha256(b"coldexit" + text + Path(__file__).read_bytes() + Path(machine.__file__).read_bytes()).hexdigest()[:24]
     names = [n for n in re.findall(rf"^define [^@]*@({NAME})\(", text.decode(), re.M) if names is None or n in names]
     todo = [n for n in names if not (store / n).exists()]
     if todo:
@@ -408,14 +408,18 @@ def compiled(path, names=None):
             machine.run(kernels.LLVM / "llc", "-O3", "-function-sections", "-filetype=obj", d / "k.bc", "-o", d / "k.o")
             for n in todo:
                 (d / "one.ld").write_text("SECTIONS { .text 0 : SUBALIGN(32) { *(.text.%s) *(.rodata*) } /DISCARD/ : { *(*) } }" % n)
-                machine.run("ld", "-T", d / "one.ld", "-e", n, d / "k.o", "-o", d / "k.elf")
+                machine.run("ld", "--unresolved-symbols=ignore-all", "-T", d / "one.ld", "-e", n, d / "k.o", "-o", d / "k.elf")  # a call of `memcpy` is refused by `harmless`
                 machine.run("objcopy", "-O", "binary", "--only-section=.text", d / "k.elf", d / "k.bin")
                 proofs.publish(store / n, (d / "k.bin").read_bytes().hex())
     return {n: bytes.fromhex((store / n).read_text()) for n in names}
 
 
+CALLED = 1000  # instructions that a call stands for in `paths`. Nobody knows what it runs, and no block with one may look cheaper than another one
+
+
 def paths(code):
-    """The instructions of every path through a block, each up to its return. There are no loops in a block."""
+    """The instructions of every path through a block, each up to its return or its first call. There are no loops in a block. This is for the price and proves nothing: many turns
+    that all write one value are a call of `memset`, and `harmless` refuses that. An error here would stop the planner for all loops of the module: it expects none from a price."""
     out, work = [], [(0, [])]
     while work:
         at, done = work.pop()
@@ -429,6 +433,9 @@ def paths(code):
                 break
             if ins.flow_control == FLOW.CONDITIONAL_BRANCH:
                 work.append((ins.near_branch_target, list(done)))
+            elif ins.flow_control in (FLOW.CALL, FLOW.INDIRECT_CALL) or ins.flow_control == FLOW.UNCONDITIONAL_BRANCH and not ins.near_branch_target:
+                out.append(done + [ins] * (CALLED - 1))  # a jump to 0 is a call too, the last thing that a block does: `ld` puts there what it does not know
+                break
             elif ins.flow_control not in (FLOW.NEXT, FLOW.UNCONDITIONAL_BRANCH):
                 raise ValueError(f"a block with {str(ins)}")
             at = ins.near_branch_target if ins.flow_control == FLOW.UNCONDITIONAL_BRANCH else ins.next_ip
@@ -625,6 +632,25 @@ def least_turns(turn, spec, body):
     return known, proofs.Count(*proofs.read_ir(body, number), z.BitVec("t", 64))
 
 
+def besides(name, look, table, end, start, size, near):
+    """A table with `end` entries, and an area [start, start + size), have no byte in common if `near` is so. Asked for the two distances between them, as `apart` in
+    `proofs.entrance_queries`: `intervals` there says why they are enough, and the code in front of the loop asks for the same ones. Byte by byte, with a product for the entry on one
+    side, it was 2 to 6 s for both solvers, and now it is less than 0.1 s. `table`: entry i lies in the first end * scale + bytes bytes. `near` says how large `end` is."""
+    i, r = z.BitVecs("i r", 64)
+    scale, length = bv(look["scale"]), end * bv(look["scale"]) + bv(look["bytes"])
+    few = [g for g in near if proofs.variables(g) and proofs.variables(g) <= proofs.variables(end)]
+    yield f"table {name}", conj(*few, z.ULT(i, end), z.ULT(r, bv(look["bytes"])), z.Not(z.ULT(i * scale + r, length)))
+    apart, gap = conj(*near, z.Not(conj(z.UGE(table - start, size), z.UGE(start - table, length)))), z.BitVec("gap", 64)
+    for v in sorted(proofs.variables(table)):  # the distance gets a name, and the pointer to the table is what follows from it, as in `proofs.solved`: then all else cancels out
+        pointer = z.BitVec(v, 64)
+        here = start + gap - z.substitute(table, (pointer, bv(0)))
+        if v not in proofs.variables(here):
+            yield f"place {name}", conj(gap == table - start, pointer != here)
+            apart = z.simplify(z.substitute(apart, (pointer, here)))
+            break
+    yield f"beside {name}", apart
+
+
 def beside_queries(turn, spec, body):
     """A table [root, root + end * scale + bytes) and an area that the loop writes, where LLVM does not know that they are apart"""
     if not any(ask for *_, ask in turn.d["beside"]):
@@ -635,7 +661,6 @@ def beside_queries(turn, spec, body):
     swaps = [((bound.value - bv(1)) * bv(d), z.BitVec(f"reach{d}", 64)) for d in steps]  # no multiplication is left in the question
     limits = [z.ULE(new, bv(proofs.MOST * d)) for d, (_, new) in zip(steps, swaps)]
     yield "at most, beside", conj(*bound.given, z.UGT(count, bv(proofs.MOST)))
-    o, i, r = z.BitVecs("o i r", 64)
     for k, a, ask in turn.d["beside"]:
         if not ask:
             continue
@@ -643,10 +668,10 @@ def beside_queries(turn, spec, body):
         table, end, root = (known.at(n, None) for n in (x["root"], x["bound"], area["root"]))
         end = z.ZeroExt(64 - end.size(), end) if end.size() < 64 else end
         reach = z.BitVec(f"reach{abs(area['stride'])}", 64) if "stride" in area else bv(0)
-        up, down = (reach, bv(0)) if area.get("stride", 1) > 0 else (bv(0), reach)
+        down = bv(0) if area.get("stride", 1) > 0 else reach
         near = [z.substitute(g, *swaps) for g in bound.given]
         near = [g for g in near if not proofs.variables(g) & {"turns"}]
-        yield f"beside {k} {a}", conj(*near, *limits, o >= bv(area["lo"]) - down, o < bv(area["hi"]) + up, z.ULT(i, end), z.ULT(r, bv(x["bytes"])), root + o == table + i * bv(x["scale"]) + r)
+        yield from besides(f"{k} {a}", x, table, end, root + bv(area["lo"]) - down, bv(area["hi"] - area["lo"]) + reach, [*near, *limits])
 
 
 def entrance_queries(turn, spec, body, lanes):

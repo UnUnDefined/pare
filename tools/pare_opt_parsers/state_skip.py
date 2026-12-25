@@ -47,11 +47,22 @@ FEWEST = 32  # a set with fewer bytes is not worth a kernel
 # long: without a credit only a run of this length does, and through eight copies at least (`arbiter.AGAIN_MIN`). After a shorter one the loop goes on to its end.
 # outline (only there if it is 1): the way behind the gate becomes a function of its own, see `outline`.
 TUNING = {"peel": 8, "again": 1, "min": 16, "alone": 48, "long": 16, "first": 8, "ask": 8, "cap": 64}
+# The same for a loop with states of which a run asks for one. At most three of them have a run, and in any other one a visit finds nothing, but the plugin counts it like a run that was
+# too short (`Leave(Miss, ..)` in evis_seq_byterun.cpp, where this should be told apart). With one turn between two visits eight bytes in such a state used up a full credit, and the loop
+# never came back: `<a href="..">` with long values took 40730 instructions of 44966, and 7958 with these numbers. Ten texts for `five_states`, `strings` and `strings_comments`, against
+# (1, 8): six take 14 to 80% less, three up to 0.3% more, and lines of `key = value` with comments 69% more, which is still a fifth of what rustc's loop takes. None of five programs of
+# Dev-84 that were counted runs such a loop, so nothing real says that these are the best numbers.
+STATES = {"again": 4, "ask": 4}
 
 
 def tuning():
     """The older plugin knows no credit. There a run that is shorter than `long` ends all of them, and right behind a stop that is what comes. So its plans keep eight turns."""
     return {**TUNING, "again": 8} if os.environ.get("EVIS_USE_LIBEVIS", "1") == "0" else TUNING
+
+
+def tuned(entry, states):
+    """The entry with the numbers for its loop. All runs of one loop need the same ones: the plugin takes them from the first. `states`: does any of them ask for a state?"""
+    return {**entry, **STATES} if states and entry["again"] == TUNING["again"] else entry
 
 
 NEEDS = [("the bytes, tables and cells do not overlap with what is written", "checked", "alias analysis across turns, else a test of the addresses in front of the run"),
@@ -61,6 +72,8 @@ NEEDS = [("the bytes, tables and cells do not overlap with what is written", "ch
 
 def members(text):
     raw = bytes.fromhex(text)
+    if len(raw) != 32:
+        raise ValueError(f"a set of bytes has 32 bytes, one bit for each, and not {len(raw)}")
     return frozenset(x for x in range(256) if raw[x // 8] >> (x % 8) & 1)
 
 
@@ -83,6 +96,8 @@ class Run:
 
     def __init__(self, c, cand):
         self.c, self.cand, self.set = c, cand, members(cand["set"])
+        if not self.set or len(self.set) == 256 and not cand["tables"]:
+            raise No("a run of no byte, or of every byte: there is nothing to look for")
         self.v = v = recognize.View(c)
         self.b = v.b
         if len(v.phis) != len(cand["moves"]):
@@ -310,22 +325,22 @@ def plan_loop(job):
         name, rows = ("rows", []) if cand["tables"] else kernels.tables(run.set)
         if not cand["tables"] and kernels.skipped(name, rows) != run.set:
             raise No("the tables do not describe the set")
+        meta = c["metadata"]
+        entry = {**outline({}, 1, goes_on), "kind": "run", "class": name, "tables": ",".join(x.hex() for x in rows), "set": cand["set"], "loads": cand["loads"], "ways": cand["ways"], "fold": int(cand["fold"]), **tuning()}
+        evidence = {"claim": "a turn on one of these bytes keeps the state, moves the counters" + (" and copies the byte" if cand["copies"] else " and writes no byte"), "idle": show(run.set), "goals": goals,
+                    "solver_queries": stats.queries, "rewritten": stats.rewritten, "the_program_checks": len(run.checks), "tables_at_run_time": len(cand["tables"]), "cells": len(cand["cells"]),
+                    "preconditions": [{"need": n, "status": s, "by": by} for n, s, by in COMMON + NEEDS],
+                    "region": meta["region_id"], "contract": r.digest, "function": meta["function"], "demangled": meta.get("demangled", ""), "source": meta.get("source", "")}
+        proof = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+        return {"function": meta["function"], "hook": hook, "ir": print_, "region": meta["region_id"], "header": meta["header_block"], **entry, "proof": proof}, evidence
     except No as e:
         return None, str(e)
     except TimeoutError:
         return None, f"not decided in {SECONDS} s"
-    except (verify.Unsupported, KeyError, ValueError, IndexError) as e:
+    except (verify.Unsupported, KeyError, ValueError, IndexError, TypeError, AttributeError, RecursionError) as e:  # a contract or a candidate that lacks something ends here, and not the whole plan
         return None, unknown(e)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
-    meta = c["metadata"]
-    entry = {**outline({}, 1, goes_on), "kind": "run", "class": name, "tables": ",".join(x.hex() for x in rows), "set": cand["set"], "loads": cand["loads"], "ways": cand["ways"], "fold": int(cand["fold"]), **tuning()}
-    evidence = {"claim": "a turn on one of these bytes keeps the state, moves the counters" + (" and copies the byte" if cand["copies"] else " and writes no byte"), "idle": show(run.set), "goals": goals,
-                "solver_queries": stats.queries, "rewritten": stats.rewritten, "the_program_checks": len(run.checks), "tables_at_run_time": len(cand["tables"]), "cells": len(cand["cells"]),
-                "preconditions": [{"need": n, "status": s, "by": by} for n, s, by in COMMON + NEEDS],
-                "region": meta["region_id"], "contract": r.digest, "function": meta["function"], "demangled": meta.get("demangled", ""), "source": meta.get("source", "")}
-    proof = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
-    return {"function": meta["function"], "hook": hook, "ir": print_, "region": meta["region_id"], "header": meta["header_block"], **entry, "proof": proof}, evidence
 
 
 def plan_numbered(job):
@@ -354,7 +369,11 @@ def cost(x):
     """How dear it is to find the end of a run: the place of the class among those of the parsers, the cheapest first. After all of them come the sets that are
     read from tables at run time, by how many tables that is, and then a view of the loop in which even the constant tables are looked up."""
     order = byte_class.ORDERS["parsers"]
-    return (len(order) + len(x["tables"]) if x["tables"] or not 0 < x["bytes"] < 256 else order.index(kernels.tables(members(x["set"]))[0])), not x["fold"]
+    try:
+        place = len(order) + len(x["tables"]) if x["tables"] else order.index(kernels.tables(members(x["set"]))[0])
+    except ValueError:  # no byte, every byte, or no set at all, whatever `bytes` says: it comes last, and `plan_loop` says why it is refused. Here it would end the plan for all loops
+        place = len(order)
+    return place, not x["fold"]
 
 
 def ranked(loops):
@@ -424,7 +443,8 @@ def make(contracts, survey, workers=1, only=None):
         some = max(by.values(), key=lambda v: (any(x["copies"] for x in v), max(x["bytes"] for x in v)), default=[])
         jobs += [(c, x, print_, hook or "optimizer_early") for x in best(some)]
         rivals[id(c)] = some
-    entries, evidence, no = [], {}, collections.defaultdict(list)
+    entries, evidence, no, stateful = [], {}, collections.defaultdict(list), set()
+    place = lambda e: (e["function"], e["hook"], e["header"])  # noqa: E731
     while jobs:  # where one is refused, the next one for the same way has its turn
         again = {}
         for job, (entry, more) in census.in_processes(plan_numbered, list(enumerate(jobs)), workers, SECONDS, lambda job, seconds: (job[0], census.LOST["pare_opt_parsers", "state_skip", "plan_loop"][1](job[1], seconds))):
@@ -436,7 +456,10 @@ def make(contracts, survey, workers=1, only=None):
             else:
                 entries.append(outline(entry, loops_in[entry["function"], entry["hook"]]))
                 evidence[entry["proof"]] = more
+                if x["asks"]:
+                    stateful.add(place(entry))
         jobs = list(again.values())
+    entries = [tuned(e, place(e) in stateful) for e in entries]
     entries.sort(key=lambda e: (e["function"], e["hook"], e["header"], e["ways"]))
     return entries, evidence, refused
 

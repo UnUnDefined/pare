@@ -349,7 +349,7 @@ def check(contract, about, text):
         return None, str(e)
     except TimeoutError:
         return None, f"not decided in {planner.SECONDS} s"
-    except (verify.Unsupported, solver.Reject, KeyError, ValueError, IndexError) as e:
+    except (verify.Unsupported, solver.Reject, KeyError, ValueError, IndexError, RecursionError) as e:  # the last one: a formula that is too deep for what follows operands by calling itself
         return None, f"error {e!r}"
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -464,6 +464,11 @@ def entrance_queries(turn, spec, body, slack=False):
         return
     # What the fast loop writes lies in Stride * fast bytes from `to` on, what it reads of a stream in (fast - 1) * stride + hi - lo from its beginning on.
     stride, o, p, e, size = d["out"]["stride"], *z.BitVecs("o p e size", 64)
+    if any(s["ask"] for s in turn.streams):
+        # [a, a + m) and [b, b + n) have no byte in common if b - a >= m and a - b >= n, in 64 bits that wrap. So `apart` asks for the two distances and not for bytes, as in
+        # `proofs.entrance_queries`. That is also what the code in front of the loop asks.
+        a, b, m, n = z.BitVecs("a b m n", 64)
+        yield "intervals", conj(z.UGE(b - a, m), z.UGE(a - b, n), z.ULT(o, m), z.ULT(p, n), a + o == b + p)
     first = 0 if compact else d["elements"][0][0]
     inside = conj(z.ULE(fast, bv(MOST)), z.ULE(least, fast))
     if compact:  # eight elements at the most, wherever the cursor is after `t` turns and `kept` of them
@@ -475,20 +480,23 @@ def entrance_queries(turn, spec, body, slack=False):
         require(s["stride"] > 0 and s["lo"] >= 0 and not s.get("writes"), "a stream of another kind")
         yield f"stream {k}", conj(inside, z.ULT(t, fast), z.UGE(o, bv(s["lo"])), z.ULT(o, bv(s["hi"])), z.Not(z.ULT(o - bv(s["lo"]) + bv(s["stride"]) * t, (fast - bv(1)) * bv(s["stride"]) + bv(s["hi"] - s["lo"]))))
         if s["ask"]:
-            reach, a, b, now = z.BitVecs("reach begin to now", 64)
+            reach, a, b, now, gap = z.BitVecs("reach begin to now gap", 64)
             swaps = named(turn, known, places := [(s["root"], s["lo"], a), (d["out"]["root"], first, b)])
             if swaps is None:  # both begin at the same values, as in a filter that keeps things where they are: no names, the sums themselves
-                swaps, (a, b) = [], [known.at(root, None) + bv(off) for root, off, _ in places]
+                swaps, gap = [], z.simplify(known.at(d["out"]["root"], None) + bv(first) - known.at(s["root"], None) - bv(s["lo"]))
             near = [z.simplify(z.substitute(products(c, fast, size, stride, reach, s["stride"]), *swaps)) for c in given]
             near = [c for c in near if {"reach", "size"} & set(proofs.variables(c))]
-            read, sizes = z.ULT(o, bv(s["hi"] - s["lo"])), [z.ULE(size, bv(MOST * stride)), z.ULE(reach, bv(MOST * s["stride"]))]
+            if swaps:  # both addresses have a name, so one of them may as well be the other one and a distance: the same questions about all addresses
+                near = [z.simplify(z.substitute(c, (b, a + gap))) for c in near]
+            element, sizes = bv(s["hi"] - s["lo"]), [z.ULE(size, bv(MOST * stride)), z.ULE(reach, bv(MOST * s["stride"]))]
             if compact and not slack and not d["rereads"] and s["stride"] >= stride:
                 # `now`: how far the area is read before turn t. The turns before it have written less than that, and less than `size`; what is written later does not
                 # change what this turn has read. So the output may lie on what has been read already.
                 yield f"behind {k}", conj(inside, z.ULT(t, fast), z.ULT(e, bv(stride) * t), z.Not(conj(z.ULT(e, bv(s["stride"]) * t), z.ULT(e, bv(stride) * fast), z.ULE(bv(s["stride"]) * t, (fast - bv(1)) * bv(s["stride"])))))
-                yield f"apart {k}", conj(*near, *sizes, read, z.ULE(now, reach), z.ULT(p, now), z.ULT(p, size), a + now + o == b + p)
+                written = z.If(z.ULT(now, size), now, size)
+                yield f"apart {k}", conj(*near, *sizes, z.ULE(now, reach), written != bv(0), z.Not(conj(z.UGE(gap - now, element), z.UGE(now - gap, written))))
             else:
-                yield f"apart {k}", conj(*near, *sizes, z.ULT(o, reach + bv(s["hi"] - s["lo"])), z.ULT(p, size), a + o == b + p)
+                yield f"apart {k}", conj(*near, *sizes, size != bv(0), z.Not(conj(z.UGE(gap, reach + element), z.UGE(-gap, size))))
     if slack:  # `used`: from the beginning of the memory to the cursor
         yield "memory", conj(*[c for c in given if set(proofs.variables(c)) == {"object"}], memory[-2] == bv(0))  # malloc may have given none
         used = z.BitVec("used", 64)
@@ -648,7 +656,7 @@ def table(size):
     return b"".join(bytes([size * i + k for i in r for k in range(size)] + [0x80] * (size * (8 - len(r)))) for r in rows)
 
 
-def unit_queries(size, half, code, slack, masks=range(256)):
+def unit_queries(size, half, code, slack, masks=tuple(range(256))):
     """VC-2: i64 f(vals, out, mask) for each mask by itself, so that the machine code takes one path and every address is a constant"""
     require(size in SIZES and half in range(SIZES[size] // 8) and size <= 4, "elements of another size")
     program, out = I.Program(code), []
@@ -731,7 +739,7 @@ def in_order(before, distance, n, how):
     return [got[k] for k in range(n)]
 
 
-def pair_queries(how, code, lengths=range(16, 32), distances=range(1 - NEAR, NEAR), rest=True):
+def pair_queries(how, code, lengths=tuple(range(16, 32)), distances=tuple(range(1 - NEAR, NEAR)), rest=True):
     """i64 f(to, from, length): 0 nothing was done, 1 all is copied, 2 a kernel is called. `how`: loop, apart, move."""
     program, out = I.Program(code), []
 
