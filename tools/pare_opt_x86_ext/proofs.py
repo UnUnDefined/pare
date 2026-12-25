@@ -60,7 +60,7 @@ MOST = 1 << 56  # turns: `turnsOf` in the plugin
 ONE = bv(1, 1)
 ARGS = (X.RDI, X.RSI, X.RDX, X.RCX, X.R8, X.R9)
 BUDGET_MS = 40000
-PROOF_SECONDS = int(os.environ.get("EVIS_PROOF_SECONDS", "90"))  # for one whole proof of a planner, whatever it spends them on. 0: as long as it takes
+PROOF_SECONDS = int(os.environ.get("EVIS_PROOF_SECONDS", "45"))  # for one whole proof of a planner, whatever it spends them on. 0: as long as it takes
 STACK = 4088  # bytes that a block may use there. Below a page nobody has to touch the stack step by step
 
 # These choose what to ask, or measure and test what came out. No proof goes through them, and nothing that proves imports them: there is a test for that.

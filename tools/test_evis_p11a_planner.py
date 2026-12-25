@@ -63,7 +63,7 @@ def asked():
 
 class Limit(Case):
     def test_from_the_environment(self):
-        for env, want in (({}, "90"), ({"EVIS_PROOF_SECONDS": "2"}, "2"), ({"EVIS_PROOF_SECONDS": "0"}, "0")):
+        for env, want in (({}, "45"), ({"EVIS_PROOF_SECONDS": "2"}, "2"), ({"EVIS_PROOF_SECONDS": "0"}, "0")):
             here = {k: v for k, v in os.environ.items() if k != "EVIS_PROOF_SECONDS"}
             r = subprocess.run([sys.executable, "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); from pare_opt_x86_ext import proofs; print(proofs.PROOF_SECONDS)", str(ROOT / "tools")],
                                env={**here, **env}, capture_output=True, text=True, check=True)

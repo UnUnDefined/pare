@@ -1045,13 +1045,18 @@ struct Walker : Doings {
         }
         BasicBlock *R = nullptr;
         for (BasicBlock *Y : successors(X)) {
-          if (!L.contains(Y))
+          if (!L.contains(Y) || (Y != H && !After.lookup(Y)))
             continue;
           if (!R)
             R = Y;
           while (R != Y) {
             BasicBlock *&Later = Rank.lookup(R) > Rank.lookup(Y) ? R : Y;
-            Later = After.lookup(Later);
+            BasicBlock *Next = After.lookup(Later);
+            if (!Next) {
+              After.clear(), Tangled = true;
+              return nullptr;
+            }
+            Later = Next;
           }
         }
         After[X] = R;
@@ -1214,7 +1219,8 @@ struct Walker : Doings {
       }
       Instruction *E = B->getTerminator();
       BasicBlock *Next = nullptr;
-      ++Executed;
+      if (++Executed > 2000 || ++Work > 40000)
+        return no("a turn is too long");
       SmallVector<std::pair<BasicBlock *, N>, 4> Ways; // more than one: data decides
       if (isa<UncondBrInst>(E))
         Next = E->getSuccessor(0);

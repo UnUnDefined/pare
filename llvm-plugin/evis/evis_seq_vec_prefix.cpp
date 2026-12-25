@@ -801,26 +801,30 @@ private:
       From->getTerminator()->setSuccessor(I, cast<BasicBlock>(Map[To]));
     }
     // With two calls in a turn, the copy of the second one is reached from the old loop too. Then a value has two origins.
+    // Snapshot (B, D, N) before SSAUpdater inserts new PHINodes into blocks of Rest (which are not in Map).
+    SmallVector<std::tuple<BasicBlock *, Instruction *, Instruction *>, 32> Cloned;
     for (BasicBlock *B : Rest)
-      for (Instruction &D : *B) {
-        auto *N = cast<Instruction>(Map[&D]);
-        SSAUpdater SSA;
-        bool Ready = false;
-        for (Use &U : make_early_inc_range(N->uses())) {
-          auto *I = cast<Instruction>(U.getUser());
-          if (I->getParent() == N->getParent() && !isa<PHINode>(I))
-            continue;
-          if (auto *P = dyn_cast<PHINode>(I); P && P->getIncomingBlock(U) == N->getParent())
-            continue;
-          if (!Ready) {
-            SSA.Initialize(D.getType(), D.getName());
-            SSA.AddAvailableValue(B, &D);
-            SSA.AddAvailableValue(N->getParent(), N);
-            Ready = true;
-          }
-          SSA.RewriteUse(U);
+      for (Instruction &D : *B)
+        if (auto *N = dyn_cast_or_null<Instruction>(Map.lookup(&D)))
+          Cloned.push_back({B, &D, N});
+    for (auto &[B, D, N] : Cloned) {
+      SSAUpdater SSA;
+      bool Ready = false;
+      for (Use &U : make_early_inc_range(N->uses())) {
+        auto *I = cast<Instruction>(U.getUser());
+        if (I->getParent() == N->getParent() && !isa<PHINode>(I))
+          continue;
+        if (auto *P = dyn_cast<PHINode>(I); P && P->getIncomingBlock(U) == N->getParent())
+          continue;
+        if (!Ready) {
+          SSA.Initialize(D->getType(), D->getName());
+          SSA.AddAvailableValue(B, D);
+          SSA.AddAvailableValue(N->getParent(), N);
+          Ready = true;
         }
+        SSA.RewriteUse(U);
       }
+    }
   }
 
   // Research D3, 3a. The copy becomes a function with registers of its own and a fixed place in a line of the cache. preserve_most keeps the general

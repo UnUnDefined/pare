@@ -815,7 +815,8 @@ struct Walker {
         if (X)
           Env[&I] = X;
       }
-      ++Executed;
+      if (++Executed > 2000 || ++Work > 40000)
+        return no("a turn is too long");
       BasicBlock *Next = next(B);
       if (!Next)
         return no("no way to go on");

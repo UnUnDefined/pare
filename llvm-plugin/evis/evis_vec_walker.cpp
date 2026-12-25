@@ -1226,7 +1226,8 @@ struct Walker : Doings {
       for (Instruction &I : *B)
         if (!isa<PHINode>(I) && !I.isTerminator() && !I.isDebugOrPseudoInst() && !step(I))
           return false;
-      ++Executed;
+      if (++Executed > 2000 || ++Work > 40000)
+        return no("a turn is too long");
       BasicBlock *Next = nullptr;
       SmallVector<std::pair<BasicBlock *, N>, 4> Ways;
       if (!next(B, Next, Ways))

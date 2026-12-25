@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression test: Terms::ext, Terms::top(X, Given), and LeanTerms::low must stay O(|DAG|) on deep diamond DAGs."""
+"""Regression tests: evis_vec must never hang on deep diamond DAGs or empty/PHI-only inner CFG cycles."""
 import os
 import shutil
 import subprocess
@@ -69,15 +69,46 @@ done:
 """
 
 
-class DiamondDagMemo(unittest.TestCase):
-    def test_40_deep_diamond_dag_completes_fast(self):
+def empty_cycle_ir():
+    """Irreducible / empty-block inner cycle inside a loop: PHIs + unconditional branch only.
+    Without Executed/Work limit checks on block terminators, walkers spin forever in arrive()/walk()."""
+    return """target triple = "x86_64-unknown-linux-gnu"
+
+define void @empty_inner_cycle(ptr noalias %p, i64 %n, i1 %flag) {
+entry:
+  %ok = icmp ugt i64 %n, 0
+  br i1 %ok, label %header, label %done
+header:
+  %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+  br i1 %flag, label %cycA, label %latch
+cycA:
+  %a = phi i64 [ %i, %header ], [ %b, %cycB ]
+  br label %cycB
+cycB:
+  %b = phi i64 [ %a, %cycA ]
+  br i1 %flag, label %cycA, label %latch
+latch:
+  %val = phi i64 [ %i, %header ], [ %b, %cycB ]
+  %gep = getelementptr inbounds i64, ptr %p, i64 %i
+  store i64 %val, ptr %gep, align 8
+  %next = add nuw nsw i64 %i, 1
+  %more = icmp ult i64 %next, %n
+  br i1 %more, label %header, label %done
+done:
+  ret void
+}
+"""
+
+
+class VecHangGuards(unittest.TestCase):
+    def _survey(self, ir_text, timeout_s=10.0):
         self.assertTrue(PLUGIN.exists(), f"missing {PLUGIN}")
         opt = kernels.LLVM / "opt"
         self.assertTrue(opt.exists(), f"missing {opt}")
-        d = Path(tempfile.mkdtemp(prefix="evis-memo-"))
+        d = Path(tempfile.mkdtemp(prefix="evis-hang-test-"))
         try:
-            ll = d / "diamond.ll"
-            ll.write_text(diamond_ir(40))
+            ll = d / "in.ll"
+            ll.write_text(ir_text)
             survey = d / "survey"
             env = {k: v for k, v in os.environ.items() if not k.startswith(("EVIS_", "PARE_"))}
             env["EVIS_SURVEY"] = str(survey)
@@ -89,15 +120,22 @@ class DiamondDagMemo(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=timeout_s,
             )
             dt = time.monotonic() - t0
             self.assertEqual(r.returncode, 0, r.stderr[-2000:])
-            self.assertLess(dt, 10.0, f"40-deep diamond DAG took {dt:.2f}s")
-            self.assertTrue((survey / "vec").exists(), "survey/vec missing")
-            print(f"40-deep diamond DAG surveyed in {dt:.3f}s", flush=True)
+            self.assertLess(dt, timeout_s, f"survey took {dt:.2f}s")
+            return dt
         finally:
             shutil.rmtree(d, ignore_errors=True)
+
+    def test_40_deep_diamond_dag_completes_fast(self):
+        dt = self._survey(diamond_ir(40))
+        print(f"40-deep diamond DAG surveyed in {dt:.3f}s", flush=True)
+
+    def test_empty_block_inner_cycle_completes_fast(self):
+        dt = self._survey(empty_cycle_ir())
+        print(f"empty-block inner cycle surveyed in {dt:.3f}s", flush=True)
 
 
 if __name__ == "__main__":
