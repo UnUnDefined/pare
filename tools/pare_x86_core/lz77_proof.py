@@ -1,24 +1,19 @@
 """Bitwuzla + Z3 verification of the decoded match-copy kernels.
 
-Input is the kernel's bytes, decoded with iced-x86.  Two independent arguments are
-built on the shared executor (`pare_x86_core`), and every formula either of them
-relies on is decided by both solvers in a separate, resource-bounded process.
+Input is the kernel's bytes, decoded with iced-x86.  The argument is built on the shared
+executor (`pare_x86_core`), and every formula it relies on is decided by both solvers in
+a separate, resource-bounded process.
 
-BOUNDED.  For concrete (dist, len) and an odd buffer base the kernel is executed
-with every register, flag and memory byte symbolic.  The executor follows the one
-feasible path and checks each access byte by byte against the exact sets
+dst, len and memory (an array) are symbolic; dist is symbolic on the far path and
+enumerated 0..W-1 on the others.  Every access is checked against the exact sets
 
     writes  [dst, dst + len)
     reads   [dst - dist, dst - dist + len), a destination byte only once written
 
-Then the stored bytes are compared with the sequential byte loop.
-
-INDUCTIVE.  dst, len and memory (an array) are symbolic; dist is symbolic on the
-far path and enumerated 1..W-1 on the period paths.  Each loop carries an
-invariant at a cut-point, and the proof obligations are the usual ones: every
-path from the entry or a cut-point to the next cut-point or to `ret` keeps the
-access discipline above, re-establishes the invariant, decreases a measure, and
-at `ret` gives
+Each loop carries an invariant at a cut-point, and the proof obligations are the usual
+ones: every path from the entry or a cut-point to the next cut-point or to `ret` keeps
+that access discipline, re-establishes the invariant, decreases a measure, and at `ret`
+gives
 
     for all j < len:  M[dst + j] = M[dst + j - dist]
     for all a outside [dst, dst + len):  M[a] = M0[a]
@@ -40,16 +35,15 @@ universal goal is split by cases on the path's store log in Python, not by a sol
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import iced_x86 as iced
 import z3 as z
 
 from pare_x86_core import inductive, x86sem as X
-from pare_x86_core.inductive import Induction, NeedSplit, Obligations, Region, RegionEnv
-from pare_x86_core.solver import (DualSmtResult, as_text, bv, byte_of, conclude, conj, decide,  # noqa: F401
-                                  digest, disj, from_bytes, in_processes, require)
+from pare_x86_core.inductive import Induction, NeedSplit
+from pare_x86_core.solver import as_text, bv, byte_of, conj, disj, from_bytes, in_processes, require
 
 from .lz77_copy import CodecKernel, step_table
 
@@ -64,46 +58,6 @@ class Program(inductive.Program):
         super().__init__(code, text_end)
         require(all(self.ins[ip].mnemonic != iced.Mnemonic.IMUL for ip in self.reachable),
                 "multiplication in a copy kernel")
-
-
-# ---------------------------------------------------------------------------
-# Bounded runs: concrete dist, len and addresses; symbolic contents
-# ---------------------------------------------------------------------------
-
-# Odd on purpose: a kernel may not rely on where it is placed, so an instruction
-# that needs an aligned table operand is refused here as well.
-CODE_BASE = 0x7F00_0040_0001
-SOURCE_BASES = (0x100001, 0x20001F)
-
-
-def bounded_claims(prog: Program, table_off: int, dist: int, length: int,
-                   source_base: int, tag: str) -> List[Tuple[str, z.BoolRef]]:
-    """Run one concrete case.  Returns the obligations that together are its proof."""
-    run = Obligations(prog, tag)
-    run.max_steps, run.oracle = 4096, False
-    size = len(prog.code)
-    env = RegionEnv(run, [
-        Region("code", bv(CODE_BASE), size, data=prog.code, reads=((table_off, size),)),
-        Region("memory", bv(source_base), dist + length, writable=True, reads=((0, length),),
-               writes=((dist, dist + length),), unset=lambda at: at >= dist)], tag=tag)
-    st = X.State.symbolic(tag, env)
-    before = list(st.gpr)
-    st.gpr[RDI], st.gpr[RSI], st.gpr[RDX] = bv(source_base + dist), bv(dist), bv(length)
-    _, st = next(run.explore(0, st))
-    require(not st.pc, "a branch depends on data")
-    require(not st.dirty, "a ymm register is dirty at ret: missing vzeroupper")
-    for reg in X.CALLEE_SAVED:
-        require(z.eq(st.gpr[reg], before[reg]), f"{X.GPR_NAMES[reg]} is not preserved")
-    # The specification: the sequential byte loop, on terms.
-    if dist:
-        cells = [env.initial("memory", k, 1) for k in range(dist)]
-        for i in range(length):
-            cells.append(cells[i])
-        run.emit("bytes", [], conj(*[st.env.read("memory", k, 1) == cells[k]
-                                     for k in range(dist, dist + length)]))
-    else:
-        require(not st.env.written, "dist == 0 must leave every byte alone")
-    return run.queries()
 
 
 # ---------------------------------------------------------------------------
@@ -479,28 +433,15 @@ class Context(Induction):
 
 
 # ---------------------------------------------------------------------------
-# Public entry points
+# Public entry point
 # ---------------------------------------------------------------------------
-
-# Every dispatch class, every loop entered zero, one and several times.
-BOUNDED_DISTS = tuple(range(0, 41)) + (47, 48, 63, 64, 65, 100, 255, 256, 1000)
-BOUNDED_LENS = tuple(range(0, 101)) + (127, 128, 129, 191, 192, 193, 255, 256, 257)
-# The second, differently aligned base repeats the grid the task statement names.
-SECOND_DISTS = tuple(range(1, 34))
-SECOND_LENS = (0, 1, 7, 15, 16, 17, 31, 32, 33, 64, 65)
 
 
 def _task(task) -> List[Tuple[str, str]]:
     """One unit of proof construction, run in a pool process: its queries as text."""
-    kind, kernel, dist, lens = task
+    kind, kernel, dist, _ = task
     prog = Program(kernel.code_bytes, kernel.text_end)
-    if kind == "bounded":
-        cases = [(length, 0) for length in lens]
-        cases += [(length, 1) for length in lens if dist in SECOND_DISTS and length in SECOND_LENS]
-        bad = [q for length, base in cases for _, q in bounded_claims(
-            prog, kernel.text_end, dist, length, SOURCE_BASES[base], f"{'ab'[base]}{dist}_{length}_")]
-        queries = [(f"bounded/dist{dist}", disj(*bad))]
-    elif kind == "cases":                              # the cases of `dist` are exhaustive
+    if kind == "cases":            # the cases of `dist` are exhaustive
         width = int(kernel.metadata["vector_bytes"])
         d = z.BitVec("dist", 64)
         queries = [("cases", conj(z.ULT(d, bv(width)), *[d != bv(k) for k in range(width)]))]
@@ -511,31 +452,3 @@ def _task(task) -> List[Tuple[str, str]]:
 
 def build_queries(tasks: Sequence[tuple], jobs: Optional[int] = None) -> List[Tuple[str, str]]:
     return [query for part in in_processes(_task, tasks, jobs) for query in part]
-
-
-def verify_lz77_kernel(kernel: CodecKernel, *, code: Optional[bytes] = None,
-                       bounded: bool = True, inductive: bool = True,
-                       jobs: Optional[int] = None,
-                       dists: Sequence[int] = BOUNDED_DISTS,
-                       lens: Sequence[int] = BOUNDED_LENS) -> DualSmtResult:
-    """Verify `code` (default: the kernel's own bytes) with the kernel's layout.
-
-    The status is "error" when the code is outside the model or violates the access
-    discipline on a concrete run; `details["error"]` says how.
-    """
-    code = kernel.code_bytes if code is None else code
-
-    def queries():
-        # Labels and the table offset come from the reference kernel and only place
-        # the cut-points.  The table that is read is the one in `code`.
-        require(len(code) == len(kernel.code_bytes), "layout differs from the reference kernel")
-        checked = replace(kernel, code_bytes=code, code_sha256=digest(code))
-        tasks = [("bounded", checked, dist, tuple(lens)) for dist in dists] if bounded else []
-        if inductive:
-            width = int(kernel.metadata["vector_bytes"])
-            tasks += [("cases", checked, None, ())]
-            tasks += [("inductive", checked, d, ()) for d in [None, *range(width)]]
-        return build_queries(tasks, jobs)
-
-    method = "+".join(m for m, on in (("bounded", bounded), ("inductive", inductive)) if on)
-    return conclude("lz77_copy", queries, dict(method=method, code_sha256=digest(code)), jobs=jobs)

@@ -286,10 +286,6 @@ class Evaluator:
         return [out[i] for i in self.outputs]
 
 
-def evaluate(term, values: Mapping[str, int]) -> int:
-    return Evaluator([term]).run(values)[0]
-
-
 # ---------------------------------------------------------------------------
 # Child processes
 # ---------------------------------------------------------------------------
