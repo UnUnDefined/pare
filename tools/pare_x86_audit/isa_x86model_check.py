@@ -373,7 +373,10 @@ def main(argv):
     """Everything against the processor and x86-model, 12 cases at a time. Arguments select definitions or cases. The
     whole table goes to target/x86-audit/isa_isa.json."""
     ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE, 0
-    wanted, total = {a for a in argv if a[0] != "-"}, 0
+    wanted, total = set(argv), 0
+    if unknown := wanted - {x for c in CASES for x in (c.name, c.spec)}:
+        print(f"there is no definition or case called {', '.join(sorted(unknown))}", file=sys.stderr)  # and not: nothing is wrong with it
+        return 2
     binary_check.OUT.mkdir(parents=True, exist_ok=True)
     for title, cases, specs in (("isa.py", CASES, isa.SPECS),):
         whole = not wanted
@@ -397,7 +400,7 @@ def main(argv):
         print(f"{title}: {len(out)} cases for {len({r['spec'] for r in out})} definitions, {bad} wrong, axioms {sorted(axioms) or 'none'}; "
               f"processor {native:.0f} s, antt {spent[0]:.0f} s, antt-core {spent[1]:.0f} s")
         if whole:
-            (binary_check.OUT / f"isa_{title.split('.')[0]}.json").write_text(json.dumps(dict(rows=out, axioms=sorted(axioms)), indent=1))
+            binary_check.save(binary_check.OUT / f"isa_{title.split('.')[0]}.json", json.dumps(dict(rows=out, axioms=sorted(axioms)), indent=1))
         total += bad + len(axioms)
     return bool(total)
 

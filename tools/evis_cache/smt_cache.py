@@ -15,8 +15,11 @@ another text. What has to be believed is that the solvers were right when they w
   conflict   if the same question ever gets the opposite answer, both are thrown away and it is said on stderr. One of them was a fault
 
 SQLite (smt_v1.sqlite3, WAL) holds the entries, and texts of more than 16 KiB lie next to it in blobs/, one file each, put there by a rename.
-Nothing in here raises because of a damaged or locked file: it counts as `errors`, and the solvers are asked.
+Nothing in here raises because of a damaged or locked file: it counts as `errors`, and the solvers are asked. If a second process finds the same database
+damaged, it is moved to smt_v1.sqlite3.damaged and the next question starts a new one. One process alone may be wrong about that, on a machine with a bad core.
 """
+import contextlib
+import fcntl
 import functools
 import hashlib
 import hmac
@@ -43,6 +46,7 @@ INLINE = 16 * 1024  # bytes of a text that go into the database. Larger ones get
 KEEP = frozenset({("unsat", "unsat"), ("sat", "sat")})
 WAIT_MS = 60000
 AT_ONCE = 500  # keys in one SELECT
+DAMAGED = (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
 COLUMNS = "key, smt_len, smt_sha, smt_b2b, words, bz_res, z3_res, bz_ms, z3_ms, note, created, mac"
 
 
@@ -73,42 +77,70 @@ class _Question:
         self.key = hashlib.sha256(json.dumps([SCHEMA, mode, solver_fp, len(self.words), self.sha, self.b2b]).encode()).hexdigest()
 
 
+class _Link:
+    """Keep the repair lock through the final checkpoint, even on thread exit."""
+    def __init__(self, db, lock):
+        self.db, self.pid = db, os.getpid()
+        self.close = weakref.finalize(self, self._close, db, lock)
+
+    @staticmethod
+    def _close(db, lock):
+        with lock, contextlib.suppress(sqlite3.Error):
+            db.close()
+
+
 class SmtCache:
     def __init__(self, root=None, key=None):
         self.root = Path(root) if root is not None else config.cache_root()
         self.secret = key if key is not None else config.hmac_key()
-        self.links, self.bad, self.told = {}, set(), False
+        self.local, self.told = threading.local(), False
         self.counts = dict.fromkeys(CacheStats.__dataclass_fields__, 0)
         _live.add(self)
 
     def close(self):
         """Closes the connection of this thread. The next question opens another one."""
-        db = self.links.pop((os.getpid(), threading.get_ident()), None)
-        if db is not None:
-            db.close()
+        if link := getattr(self.local, "link", None):
+            del self.local.link
+            link.close()
 
     # -- the file
     def _link(self):
-        """A connection of this thread in this process. One that was open before a fork must not be used after it."""
-        me = os.getpid(), threading.get_ident()
-        if me not in self.links:
-            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            until = time.monotonic() + WAIT_MS / 1000
-            while me not in self.links:
-                try:
-                    self.links[me] = self._new_link()
-                except sqlite3.OperationalError as e:  # the change to WAL does not wait for others who do the same just now, whatever the timeout says
-                    if "locked" not in str(e) or time.monotonic() > until:
-                        raise
-                    time.sleep(random.uniform(0.001, 0.02))
-        return self.links[me]
+        """Reuse the connection only in the thread and process that opened it."""
+        link = getattr(self.local, "link", None)
+        if link is not None and link.pid == os.getpid():
+            return link.db
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        until = time.monotonic() + WAIT_MS / 1000
+        while True:
+            try:
+                self.local.link = self._new_link()
+                return self.local.link.db
+            except (sqlite3.OperationalError, BlockingIOError) as e:
+                # Changing journal mode can return BUSY immediately despite the busy timeout.
+                if not isinstance(e, BlockingIOError) and "locked" not in str(e):
+                    raise
+                if time.monotonic() >= until:
+                    raise
+                time.sleep(random.uniform(0.001, 0.02))
 
     def _new_link(self):
+        # A connection can still write or checkpoint its WAL long after opening.
+        # Keep its shared lock until close, including when it is idle.
+        lock = open(self.root / f"{FILE}.lock", "a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return _Link(self._open(), lock)
+        except BaseException:
+            lock.close()
+            raise
+
+    def _open(self):
         db = sqlite3.connect(self.root / FILE, timeout=WAIT_MS / 1000, isolation_level=None)
+        db.text_factory = lambda text: text.decode("utf-8", "surrogateescape")  # a damaged text makes one row a bad one, and not the whole answer
         try:
             db.execute(f"PRAGMA busy_timeout={WAIT_MS}")
-            if db.execute("PRAGMA journal_mode").fetchone() != ("wal",):
-                db.execute("PRAGMA journal_mode=WAL")
+            if db.execute("PRAGMA journal_mode").fetchone() != ("wal",) and db.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
+                raise sqlite3.OperationalError("cannot enable WAL")
             db.execute("PRAGMA synchronous=NORMAL")
             db.execute("""CREATE TABLE IF NOT EXISTS smt (key TEXT PRIMARY KEY, smt_len INTEGER, smt_sha TEXT, smt_b2b TEXT, words BLOB, bz_res TEXT, z3_res TEXT,
                           bz_ms REAL, z3_ms REAL, note TEXT, created INTEGER, mac TEXT)""")
@@ -122,6 +154,39 @@ class SmtCache:
         if not self.told:
             self.told = True
             print(f"smt cache: {self.root / FILE} is not used for now: {e}", file=sys.stderr)
+        self.close()  # the next question opens what is there then
+        if getattr(e, "sqlite_errorcode", 0) & 0xFF in DAMAGED:
+            with contextlib.suppress(sqlite3.Error, OSError):
+                self._damaged()
+
+    def _damaged(self):
+        """Leaves a note, or moves the database away if another process has left one about the same file and it is still damaged."""
+        file, note = self.root / FILE, self.root / f"{FILE}.note"
+        with open(self.root / f"{FILE}.lock", "a") as lock:
+            # A live connection (possibly in this process) defers repair. Never wait for it.
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            which, me = str(file.stat().st_ino).encode(), str(os.getpid()).encode()
+            said = note.read_bytes().split() if note.exists() else []
+            if len(said) != 2 or said[0] != which or not said[1].isdigit():
+                write_atomic(note, which + b" " + me)
+            elif said[1] != me:
+                if not self._is_sound():
+                    for more in ("-wal", "-shm", ""):  # the names that SQLite expects, so that whoever wants to can still open it
+                        with contextlib.suppress(FileNotFoundError):
+                            os.replace(f"{file}{more}", f"{file}.damaged{more}")
+                    print(f"smt cache: {file} is damaged. It is now {file.name}.damaged, and a new one is started", file=sys.stderr)
+                note.unlink()
+
+    def _is_sound(self):
+        db = None
+        try:
+            db = self._open()
+            return db.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+        except sqlite3.DatabaseError as e:
+            return getattr(e, "sqlite_errorcode", 0) & 0xFF not in DAMAGED  # locked, for example, says nothing about it
+        finally:
+            if db is not None:
+                db.close()
 
     def _blob(self, sha):
         return self.root / "blobs" / sha[:4] / f"{sha}.smt2.z"
@@ -140,7 +205,7 @@ class SmtCache:
         if packed is None:
             packed = self._blob(sha).read_bytes()
         opened = zlib.decompressobj()
-        if opened.decompress(packed, len(q.words) + 1) != q.words or not opened.eof:
+        if opened.decompress(packed, len(q.words) + 1) != q.words or not opened.eof or opened.unused_data:
             raise ValueError("its text is another one")
         return SmtCacheHit(key, bz, z3_, bz_ms, z3_ms, json.loads(note))
 
@@ -152,15 +217,13 @@ class SmtCache:
     def _known(self, questions):
         """{key: hit} for those of these questions that have a good entry."""
         by_key, out = {q.key: q for q in questions}, {}
-        try:
-            for row in self._rows(list(by_key)):
-                try:
-                    out[row[0]] = self._verified(by_key[row[0]], row)
-                except (ValueError, TypeError, OSError, zlib.error):
-                    self.counts["rejected"] += 1
-                    self.bad.add(row[0])
-        except (sqlite3.Error, OSError) as e:
-            self._failed(e)
+        for row in self._rows(list(by_key)):
+            try:
+                out[row[0]] = self._verified(by_key[row[0]], row)
+            except TimeoutError:
+                raise  # the caller's watchdog
+            except (ValueError, TypeError, OSError, zlib.error):
+                self.counts["rejected"] += 1
         return out
 
     # -- for everybody
@@ -174,7 +237,13 @@ class SmtCache:
                 asked[i] = _Question(text, mode, solver_fp)
             except NotCanonical:
                 pass
-        known = self._known(asked.values())
+        try:
+            known = self._known(asked.values())
+        except TimeoutError:
+            raise
+        except (sqlite3.Error, OSError) as e:
+            self._failed(e)
+            known = {}
         out = {i: known[q.key] for i, q in asked.items() if q.key in known}
         self.counts["hits"] += len(out)
         self.counts["misses"] += len(queries) - len(out)
@@ -209,6 +278,8 @@ class SmtCache:
                 rows[q.key] = q, (*fields[:4], packed, *fields[4:], self._mac(fields))
         try:
             self._store([r for r in rows.values() if r is not None])
+        except TimeoutError:
+            raise
         except (sqlite3.Error, OSError) as e:
             self._failed(e)
 
@@ -221,29 +292,39 @@ class SmtCache:
                 write_atomic(self._blob(q.sha), row[4])
                 row = (*row[:4], None, *row[5:])
             small.append((q, row))
-        db, met = self._link(), []
+        db = self._link()
         db.execute("BEGIN IMMEDIATE")
         try:
+            # Check under the writer lock. A previously rejected row may have
+            # been repaired by somebody else, possibly with the opposite answer.
+            known = self._known(q for q, _ in small)
+            fresh = []
             for q, row in small:
-                new = db.execute(f"INSERT OR {'REPLACE' if q.key in self.bad else 'IGNORE'} INTO smt ({COLUMNS}) VALUES ({','.join('?' * len(row))})", row).rowcount > 0
-                self.counts["stored"] += new
-                self.bad.discard(q.key)
-                if not new:  # somebody else was faster
-                    met.append((q, row[5]))
+                if q.key not in known:
+                    fresh.append(row)
+                elif known[q.key].bz_res != row[5]:
+                    self._conflict(q, db)
+            db.executemany(f"INSERT OR REPLACE INTO smt ({COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", fresh)
             db.execute("COMMIT")
+            self.counts["stored"] += len(fresh)
         except BaseException:
             if db.in_transaction:
                 db.execute("ROLLBACK")
             raise
-        known = self._known([q for q, _ in met])
-        for q, bz in met:
-            if q.key in known and known[q.key].bz_res != bz:
-                self._conflict(q)
 
-    def _conflict(self, q):
+    def _conflict(self, q, db=None):
         self.counts["conflicts"] += 1
         print(f"smt cache: question {q.key[:16]} got two different answers. It is not kept, and one of the runs was wrong", file=sys.stderr)
-        self._link().execute("DELETE FROM smt WHERE key = ?", (q.key,))
+        sql = "DELETE FROM smt WHERE key = ?"
+        if db is not None:
+            db.execute(sql, (q.key,))
+            return
+        try:
+            self._link().execute(sql, (q.key,))
+        except TimeoutError:
+            raise
+        except (sqlite3.Error, OSError) as e:
+            self._failed(e)
 
     def stats(self):
         return CacheStats(**self.counts)
@@ -265,6 +346,8 @@ def _quietly(what, otherwise):
     """A cache that has no usable key or no place to be is no cache. It must not end a proof."""
     try:
         return what() if config.enabled() else otherwise
+    except TimeoutError:
+        raise
     except OSError as e:
         _complain(str(e))
         return otherwise

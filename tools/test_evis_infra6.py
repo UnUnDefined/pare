@@ -3,6 +3,9 @@
 
     python3 -B tools/test_evis_infra6.py [Class.test ...]
 
+EVIS_INFRA6_CACHED_SOURCES=1 uses the generated development programs in the same read-only cache as Cached. It requires
+a complete source entry per split and never falls back to the benchmark catalog.
+
 `Reach`, `Linker` and `Cached` are about the digest of a workload (evis_bench/dev84_select.py). They compile small files with rustc and the assembler, change one thing, and look at
 whose digest is another one. `Parts` and `Smoke` are about classes that evis_test.py runs in several parts: every test once, or the run fails. `Watchdog` is about
 the workers of pare_contract/census.py: one that hangs in a solver gets killed, and nobody else notices.
@@ -38,8 +41,25 @@ from evis_bench import dev84_cache as dc, dev84_select as ds  # noqa: E402
 from pare_contract import census  # noqa: E402
 
 WORK = ROOT / "target/infra6-test"
-CACHE = Path.home() / ".cache/evis-dev84-cache"
+CACHE = Path(os.environ.get("EVIS_DEV_CACHE") or Path.home() / ".cache/evis-dev84-cache")
 RUST_LLD = next(iter(sorted((Path.home() / ".rustup/toolchains").glob("nightly-2026-08-15*/lib/rustlib/*/bin/rust-lld"))), None)
+
+
+@functools.lru_cache(None)
+def program_and_names(split):
+    """Use a complete generated Cargo package when the catalog is unavailable."""
+    if os.environ.get("EVIS_INFRA6_CACHED_SOURCES") != "1":
+        return "\n".join(dc.program(split).values()), sorted(w.name for w in dc.catalog().values() if w.split == split)
+    root = CACHE / "sources" / split
+    ready = (p for p in root.glob("*/.ready") if re.fullmatch("[0-9a-f]{64}", p.parent.name))
+    package = max(ready, key=lambda p: p.stat().st_mtime, default=None)
+    if package is None:
+        raise FileNotFoundError(f"no complete generated program for {split} in {root}")
+    text = "\n".join((package.parent / "bin" / name).read_text() for name in ("src/main.rs", "Cargo.toml", "Cargo.lock"))
+    names = sorted(set(re.findall(r"\bfn work_(\w+)\b", text)))
+    if len(names) != dc.SPLITS[split]:
+        raise AssertionError(f"{split}: expected {dc.SPLITS[split]} workloads, found {len(names)}")
+    return text, names
 
 
 def folder():
@@ -315,9 +335,9 @@ class Reach(Objects):
         code = re.compile(r"\bdyn\b|\bfn\s*\(|\bimpl\s+Fn")
         self.assertTrue(all(code.search(x) for x in ("a: &dyn Read", "f: fn(u8) -> u8", "f: impl Fn(u8)")))
         for split in dc.SPLITS:
-            text = "\n".join(dc.program(split).values())
+            text, names = program_and_names(split)
             taken = re.findall(r"fn (work_\w+)(<[^>]*>)?\(([^{]*?)\)\s*(?:->[^{]*)?\{", text)
-            self.assertEqual(len({n for n, *_ in taken}), sum(w.split == split for w in dc.catalog().values()))
+            self.assertEqual({n for n, *_ in taken}, {f"work_{n}" for n in names})
             self.assertEqual([n for n, generic, given in taken if code.search(given) or "Fn" in generic], [])
             self.assertIsNone(re.search(r"\bstatic\b[^;=]*(\bdyn\b|\bfn\s*\()", text), "nor through a static")
 
@@ -415,7 +435,7 @@ class Cached(Linker):
     def test_all_of_them_without_doubt(self):
         seen = collections.Counter()
         for split, flavour, place in self.programs():
-            names = sorted(w.name for w in dc.catalog().values() if w.split == split)
+            _, names = program_and_names(split)
             packages = ds.packages_of(place / "target", dc.TRIPLE)
             got, why = ds.code_digests(place / "relink", names, packages, {})
             link, _ = ds.linked(place / "relink", packages)
@@ -430,7 +450,7 @@ class Cached(Linker):
             if flavour != "count":
                 continue
             packages = ds.packages_of(place / "target", dc.TRIPLE)
-            names = sorted(w.name for w in dc.catalog().values() if w.split == split)
+            _, names = program_and_names(split)
             with folder() as d:
                 relink = Path(d) / "relink"
                 relink.mkdir()

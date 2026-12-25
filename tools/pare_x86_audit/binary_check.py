@@ -51,6 +51,7 @@ if str(ROOT / "tools") not in sys.path:
 
 import iced_x86 as iced  # noqa: E402
 import z3 as z  # noqa: E402
+from evis_cache.smt_cache import write_atomic  # noqa: E402
 from pare_contract import census, schema, solvers, verify  # noqa: E402
 from pare_x86_core import elf as assembler  # noqa: E402
 
@@ -1303,18 +1304,44 @@ def _crates(name):
     return [p.split("/")[0] for p in census.RUNTIME.values()] if name == "workloads" else [name]
 
 
+@functools.lru_cache(None)
+def _rustc():
+    return subprocess.run(["rustc", "-vV"], capture_output=True, check=True).stdout
+
+
 def _stamp(name):
     """What a build depends on. A build with another stamp is out of date."""
-    parts = [*(f.name.encode() + f.read_bytes() for f in census.plugin_sources()), (ROOT / "tools/pare_contract/workloads.rs").read_bytes(), repr(OPTIONS).encode()]
+    parts = [_rustc(), *(f.name.encode() + f.read_bytes() for f in census.plugin_sources()), (ROOT / "tools/pare_contract/workloads.rs").read_bytes(), repr(OPTIONS).encode()]
     for c in _crates(name):
         repo = census.checkout(c)
-        parts.append(subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True).stdout if (repo / ".git").exists() else str(repo).encode())
+        if repo is None:
+            raise FileNotFoundError(f"{c}: missing Train checkout")
+        if c in census.CACHED:
+            parts.append(str(repo).encode())
+        else:
+            # An invalid checkout must not silently inherit the enclosing worktree's revision.
+            parts.append(subprocess.run(["git", "-C", repo, "--git-dir=.git", "rev-parse", "--verify", "HEAD"],
+                                        capture_output=True, check=True).stdout)
     return hashlib.sha256(b"\0".join(parts)).hexdigest()
 
 
 def ready(name):
     stamp = OUT / name / "stamp"
-    return stamp.exists() and stamp.read_text() == _stamp(name)
+    try:
+        return stamp.read_bytes() == _stamp(name).encode()
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return False
+
+
+def not_ready(names):
+    """What to say about builds that are missing or out of date, or "". An audit of nothing, or of old bytes, must not look like one that found no mistake."""
+    missing = [n for n in names if n not in ("workloads", *LIBRARIES) or not ready(n)]
+    return f"no build, or not one of these sources, for {', '.join(missing)}. Known: workloads, {', '.join(LIBRARIES)}. First: binary_check.py build" if missing else ""
+
+
+def save(path, text):
+    """All of it or nothing: `mutate` and people read these files later."""
+    write_atomic(path, text.encode())
 
 
 def build(name):
@@ -1333,22 +1360,32 @@ def build(name):
         shutil.copy(ROOT / "tools/pare_contract/workloads.rs", root / "src/main.rs")
         (root / "Cargo.toml").write_text('[package]\nname = "workloads"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\n' + "".join(
             f'{k} = {{ path = "../src/{v}" }}\n' for k, v in census.RUNTIME.items()) + "[profile.release]\ndebug = 0\ncodegen-units = 1\nlto = false\n[workspace]\n")
+    before = os.environ.get("CARGO_PROFILE_RELEASE_LTO")
     os.environ["CARGO_PROFILE_RELEASE_LTO"] = "off"
-    r, wall, _ = census.cargo(root, w / "target", "extract", w / "contracts", jobs=2, options=OPTIONS, flags=flags)
+    try:
+        r, wall, _ = census.cargo(root, w / "target", "extract", w / "contracts", jobs=2, options=OPTIONS, flags=flags)
+    finally:  # what else this process builds is none of our business
+        if before is None:
+            del os.environ["CARGO_PROFILE_RELEASE_LTO"]
+        else:
+            os.environ["CARGO_PROFILE_RELEASE_LTO"] = before
     if r.returncode:
         raise RuntimeError(f"{name}: cargo failed\n{r.stderr[-2000:]}")
     now = {c: census.dirty(census.checkout(c)) for c in crates}
     if now != dirty:
         raise RuntimeError(f"{name}: a checkout changed: {now}")
     link(w)
-    (w / "stamp").write_text(_stamp(name))
+    save(w / "stamp", _stamp(name))
     return wall, sorted(c for c, d in now.items() if d)
 
 
 def link(w):
     """Turn every .rlib into an ELF file of its own, so that all its functions have an address and a symbol."""
     (w / "so").mkdir(exist_ok=True)
-    for lib in sorted((w / "target" / RELEASE / "build").glob("*/*/out/*.rlib")):
+    libraries = sorted((w / "target" / RELEASE / "build").glob("*/*/out/*.rlib"))
+    if not libraries:
+        raise RuntimeError(f"{w.name}: cargo left no .rlib where they are expected, so there is no machine code to look at")
+    for lib in libraries:
         r = subprocess.run(["cc", "-shared", "-nostdlib", "-o", w / "so" / (lib.stem + ".so"), "-Wl,--whole-archive", lib, "-Wl,--no-whole-archive", "-Wl,-z,notext",
                             "-Wl,--unresolved-symbols=ignore-all"], capture_output=True, text=True)
         if r.returncode:
@@ -2311,28 +2348,35 @@ def in_children(fn, jobs, n=WORKERS):
             to.send((True, fn(job)))
         except Exception:  # noqa: BLE001  (shown and raised by the parent)
             to.send((False, traceback.format_exc()))
-    while waiting or live:
-        while waiting and len(live) < n:
-            job, tries = waiting.pop()
-            mine, theirs = multiprocessing.Pipe(False)
-            p = multiprocessing.get_context("fork").Process(target=work, args=(job, theirs))
-            p.start()
-            theirs.close()
-            live[mine] = p, job, tries
-        for pipe in multiprocessing.connection.wait(list(live)):
-            p, job, tries = live.pop(pipe)
-            try:
-                fine, result = pipe.recv()
-            except EOFError:
-                fine, result = True, CRASHED
-            p.join()
+    try:
+        while waiting or live:
+            while waiting and len(live) < n:
+                job, tries = waiting.pop()
+                mine, theirs = multiprocessing.Pipe(False)
+                p = multiprocessing.get_context("fork").Process(target=work, args=(job, theirs))
+                p.start()
+                theirs.close()
+                live[mine] = p, job, tries
+            for pipe in multiprocessing.connection.wait(list(live)):
+                p, job, tries = live[pipe]
+                try:
+                    fine, result = pipe.recv()
+                except (EOFError, OSError):  # OSError: it died in the middle of its answer
+                    fine, result = True, CRASHED
+                p.join()
+                pipe.close()
+                del live[pipe]
+                if not fine:
+                    raise RuntimeError(f"job {str(job)[:200]}\n{result}")
+                if result == CRASHED and not tries:
+                    waiting.append((job, 1))
+                else:
+                    yield job, result
+    finally:  # after an exception, or if the caller wants no more
+        for pipe, (p, *_) in live.items():
             pipe.close()
-            if not fine:
-                raise RuntimeError(f"job {str(job)[:200]}\n{result}")
-            if result == CRASHED and not tries:
-                waiting.append((job, 1))
-            else:
-                yield job, result
+            p.kill()
+            p.join()
 
 
 def _within(seconds, fn):
@@ -2483,12 +2527,21 @@ def main(argv):
     names = argv[1:] or ["workloads", *LIBRARIES]
     census.isolate()
     if argv[0] == "build":
+        if unknown := [n for n in names if n not in ("workloads", *LIBRARIES)]:
+            print(f"unknown build: {', '.join(unknown)}", file=sys.stderr)
+            return 2
         for name in names:
             wall, dirty = build(name)
             print(f"{name}: {wall:.0f} s, checkouts as before" + (f" (already changed: {dirty})" if dirty else ", all clean"), flush=True)
         return 0
+    if problem := not_ready(names):
+        print(problem, file=sys.stderr)
+        return 2
     native_library()
     ts, counts = distinct(names)
+    if not ts:
+        print("no functions with matching code and contracts", file=sys.stderr)
+        return 2
     verify.TIMEOUT_MS = 10000
     wrong = []
     if argv[0] == "run":
@@ -2500,19 +2553,22 @@ def main(argv):
             bad = {k: v for k, v in r.items() if v["status"] in ("differs", "refuted", "open", CRASHED)}
             if bad:
                 print(t.crate, t.name, {k: (v["status"], v.get("why"), "with promises: " + v.get("with promises", "-")) for k, v in bad.items()}, flush=True)
-            wrong += [k for k, v in bad.items() if v["status"] in ("differs", "refuted")]
-        (OUT / f"checked_{'all' if not argv[1:] else '_'.join(names)[:80]}.json").write_text(json.dumps(dict(rows=rows, counts=counts)))
+            wrong += [k for k, v in bad.items() if v["status"] in ("differs", "refuted", CRASHED)]
+        save(OUT / f"checked_{'all' if not argv[1:] else '_'.join(names)[:80]}.json", json.dumps(dict(rows=rows, counts=counts)))
         print("\n".join(report(rows, counts)))
     else:
         done = {r["key"]: r for f in OUT.glob("checked_*.json") for r in json.loads(f.read_text())["rows"]}
         ts = [t for t in ts if done.get(t.key, {}).get("proof", {}).get("status") == "proved" and done[t.key]["proof"]["seconds"] < 5]
+        if not ts:
+            print("no function that `run` has proved, so there is nothing to damage", file=sys.stderr)
+            return 2
         for what in ("code", "contract"):
             seen = collections.Counter()
             for (i, seed), r in in_children(lambda j: mutate(ts[j[0]], j[1], what), [(i, seed) for i in range(len(ts)) for seed in range(3)]):
                 seen[CRASHED if r == CRASHED else r["verdict"]] += 1
                 if r != CRASHED and r["verdict"] in ("CONTRADICTION", "undecided"):
                     print(what, ts[i].crate, ts[i].name, r["verdict"], r["change"], r["run"].get("why") if "run" in r else "", r["proof"].get("why", r["proof"]["status"]), flush=True)
-            wrong += ["contradiction"] * seen["CONTRADICTION"]
+            wrong += ["contradiction"] * (seen["CONTRADICTION"] + seen[CRASHED])
             print(f"{what}: {seen.total()} changes to {len(ts)} proved functions: " + ", ".join(f"{v} {k}" for k, v in seen.most_common()))
     return bool(wrong)
 

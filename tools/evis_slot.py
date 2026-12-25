@@ -18,7 +18,10 @@ Rules:
     That ends as soon as anybody ahead of it has waited 45 s ($EVIS_SLOT_BACKFILL_S), so big jobs cannot starve. Nobody passes an exclusive job.
   * A request for more slots than there are gets all of them.
   * Whoever died without giving its slots back is thrown out at the next look at the state, and what is left of its command is killed.
+  * A command that is stopped, by a signal to the gate or by its timeout, is stopped with everything it started, also in other sessions and process groups.
   * A command that runs under the gate and calls the gate again gets its slots out of those its caller holds, so it cannot wait for itself.
+  * $EVIS_SLOT_DEPTH says how many gates there are around a command. Above 8 the gate refuses with exit code 2 before starting anything.
+    $EVIS_SLOT_MAX_DEPTH can lower this limit. The outermost command receives depth 1.
   * The cap is read again at every look: /tmp/pare_cpu_slots/max_slots, then max_slots in the state directory, then $PARE_MAX_CPU_SLOTS, then 6.
 
 The state is in $EVIS_SLOT_DIR (default /tmp/evis-slots): state.json, only touched under state.lock. Every slot in use there also holds one of the lock files of
@@ -29,6 +32,7 @@ import contextlib
 import ctypes
 import fcntl
 import json
+import math
 import os
 import resource
 import select
@@ -47,7 +51,9 @@ NAP, MOST_NAP = 0.05, 0.25  # seconds between two looks at the state, for the he
 WORKER_VARS = ("EVIS_WORKERS", "PARE_WORKERS", "PARE_JOBS", "CARGO_BUILD_JOBS", "PARE_BUILD_JOBS", "RAYON_NUM_THREADS", "OMP_NUM_THREADS",
                "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 TICKET_VAR = "EVIS_SLOT_TICKET"  # tells a command which lease it runs under
-PR_SET_PDEATHSIG, PR_SET_DUMPABLE = 1, 4
+DEPTH_VAR, MOST_DEPTH_VAR, MOST_DEPTH = "EVIS_SLOT_DEPTH", "EVIS_SLOT_MAX_DEPTH", 8  # how many gates are around this one, and how many there may be
+KILL_WAIT = 5.0  # seconds to wait for processes to be gone after SIGKILL
+PR_SET_PDEATHSIG, PR_SET_DUMPABLE, PR_SET_CHILD_SUBREAPER = 1, 4, 36
 _libc = ctypes.CDLL(None)
 
 
@@ -86,6 +92,16 @@ def max_slots() -> int:
     return DEFAULT_CAP
 
 
+def _depth() -> int:
+    try:
+        depth = int(os.environ.get(DEPTH_VAR) or "0")
+        if depth >= 0:
+            return depth
+    except ValueError:
+        pass
+    raise SlotError(f"invalid {DEPTH_VAR}: expected a non-negative integer")
+
+
 def backfill_grace() -> float:
     with contextlib.suppress(ValueError):
         return float(os.environ.get("EVIS_SLOT_BACKFILL_S", ""))
@@ -95,14 +111,19 @@ def backfill_grace() -> float:
 # Processes
 
 
-def _stat(pid: int) -> tuple[str, int] | None:
-    """State letter and start time of a process."""
+def _process(pid: int) -> tuple[str, int, int] | None:
+    """State, parent and start time. The command name need not be UTF-8."""
     try:
-        with open(f"/proc/{pid}/stat") as f:
-            fields = f.read().rpartition(")")[2].split()
-        return fields[0], int(fields[19])
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            fields = f.read().rpartition(b")")[2].split()
+        return fields[0].decode(), int(fields[1]), int(fields[19])
     except (OSError, IndexError, ValueError):
         return None
+
+
+def _stat(pid: int) -> tuple[str, int] | None:
+    if info := _process(pid):
+        return info[0], info[2]
 
 
 def _alive(pid: int, born: int | None = None) -> bool:
@@ -128,6 +149,72 @@ def _signal_group(pgid: int, sig: int) -> bool:
     return True
 
 
+def _processes() -> dict[int, tuple[str, int, int]]:
+    """{pid: (state letter, parent, start time)} of all processes that can be seen."""
+    return {int(name): info for name in os.listdir("/proc") if name.isdigit() and (info := _process(int(name)))}
+
+
+def _offspring(pid: int, but=()) -> dict[int, int]:
+    """{pid: start time} of everything below a process that still runs. `but`: children to leave out, with all that is below them."""
+    seen, below, out, todo = _processes(), {}, {}, [pid]
+    for p, (_, parent, _) in seen.items():
+        below.setdefault(parent, []).append(p)
+    while todo:
+        for p in below.get(todo.pop(), ()):
+            if p not in but and p not in out:
+                todo.append(p)
+                out[p] = seen[p][2]
+    return {p: born for p, born in out.items() if seen[p][0] not in "ZX"}
+
+
+def _marked(tickets) -> dict[int, int]:
+    """{pid: start time} of all processes that were started under one of these leases, wherever they are by now. What turned its core dumps off cannot be read."""
+    marks = {f"{TICKET_VAR}={t}".encode() for t in tickets}
+    out = {}
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            with contextlib.suppress(OSError), open(f"/proc/{name}/environ", "rb") as f:
+                stat = _stat(int(name))
+                if stat and stat[0] not in "ZX" and not marks.isdisjoint(f.read().split(b"\0")):
+                    out[int(name)] = stat[1]
+    return out
+
+
+def _group_of(pid: int) -> int | None:
+    with contextlib.suppress(ProcessLookupError):
+        return os.getpgid(pid)
+
+
+def _signal_one(pid: int, born: int, sig: int) -> None:
+    """Never to another process that got the number in the meantime: the file descriptor stands for the process that is looked at after it was opened."""
+    with contextlib.suppress(OSError):
+        fd = os.pidfd_open(pid)
+        try:
+            if (stat := _stat(pid)) and stat[1] == born:
+                signal.pidfd_send_signal(fd, sig)
+        finally:
+            os.close(fd)
+
+
+def _kill_all(find, seconds: float) -> None:
+    """SIGKILL for all that find() names, again and again until it names nobody: a process may have started another one in between."""
+    until = time.monotonic() + seconds
+    while left := find():
+        for pid, born in left.items():
+            _signal_one(pid, born, signal.SIGKILL)
+        if time.monotonic() > until:
+            sys.stderr.write(f"[evis_slot] these do not end after SIGKILL: {' '.join(map(str, left))}\n")
+            return
+        time.sleep(0.01)
+
+
+def _bury(mine: int) -> None:
+    """Take note of the end of adopted children, so that they do not stay zombies. Not of `mine`, for which Popen waits."""
+    with contextlib.suppress(ChildProcessError):
+        while (gone := os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)) and gone.si_pid != mine:
+            os.waitpid(gone.si_pid, os.WNOHANG)
+
+
 def no_core_dumps() -> None:
     _libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -136,39 +223,99 @@ def no_core_dumps() -> None:
 # The state
 
 
+def _is_job(job, active=False) -> bool:
+    """Check fields before using them for arithmetic, process lookup or signals."""
+    def timestamp(x):
+        return type(x) in (int, float) and 0 <= x < 2**63
+
+    def process(p):
+        return (isinstance(p, dict) and type(p.get("pid")) is int and 0 < p["pid"] < 2**31
+                and "born" in p and (p["born"] is None or type(p["born"]) is int and p["born"] >= 0))
+
+    return (process(job) and isinstance(job.get("ticket_id"), str) and bool(job["ticket_id"])
+            and type(job.get("slots")) is int and job["slots"] > 0 and timestamp(job.get("enqueued_ts"))
+            and isinstance(job.get("tag"), str) and isinstance(job.get("fast_lane"), bool) and isinstance(job.get("exclusive"), bool)
+            and "parent" in job and isinstance(job["parent"], str | None)
+            and (job.get("child") is None or process(job["child"]))
+            and (not active or timestamp(job.get("start_ts"))))
+
+
 def _load(path: str) -> dict:
     try:
         with open(path) as f:
             state = json.load(f)
         if isinstance(state["active"], dict) and isinstance(state["queue"], list):
-            return state
+            whole = {"active": {t: job for t, job in state["active"].items() if t and t.isascii() and _is_job(job, active=True)},
+                     "queue": [job for job in state["queue"] if _is_job(job)]}
+            if lost := len(state["active"]) + len(state["queue"]) - len(whole["active"]) - len(whole["queue"]):
+                sys.stderr.write(f"[evis_slot] {path}: {lost} entries are damaged and left out\n")
+            return whole
     except FileNotFoundError:
         pass
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         sys.stderr.write(f"[evis_slot] {path} is damaged, starting with an empty one\n")
     return {"active": {}, "queue": []}
 
 
+def _around(state: dict, ticket: str | None) -> list[str]:
+    """The leases that run now and are around a command with this ticket, the closest one first."""
+    out = []
+    while ticket in state["active"] and ticket not in out:
+        out.append(ticket)
+        ticket = state["active"][ticket]["parent"]
+    return out
+
+
+def _parent_ticket(state: dict) -> str | None:
+    """Recover a lost ticket only for a descendant of a recorded command, checking PID reuse."""
+    children = {(child["pid"], child["born"]): t for t, job in state["active"].items() if (child := job.get("child"))}
+    pid, seen = os.getpid(), set()
+    while children and pid > 1 and pid not in seen and (info := _process(pid)):
+        seen.add(pid)
+        if ticket := children.get((pid, info[2])):
+            return ticket
+        pid = info[1]
+
+
 def _reap(state: dict) -> None:
-    for ticket, job in list(state["active"].items()):
-        if not _alive(job["pid"], job["born"]):
-            child, stat = job.get("child"), None
-            if child:
+    active = state["active"]
+    dead = {t for t, job in active.items() if not _alive(job["pid"], job["born"])}
+    if dead:
+        inside = {t for t in active if not dead.isdisjoint(_around(state, t))}
+        for ticket in inside:
+            if child := active[ticket].get("child"):
                 stat = _stat(child["pid"])
-            if child and (stat is None or stat[1] == child["born"]):  # otherwise the number belongs to someone else by now
-                _signal_group(child["pid"], signal.SIGKILL)
-            del state["active"][ticket]
+                if stat is None or stat[1] == child["born"]:  # otherwise this number has a new owner
+                    _signal_group(child["pid"], signal.SIGKILL)
+        # One scan per pass, even when a lot of holders died together.
+        _kill_all(lambda: _marked(inside), 1.0)
+        for ticket in dead:
+            del active[ticket]
     state["queue"] = [job for job in state["queue"] if _alive(job["pid"], job["born"])]
+
+
+def _lock_file(where: str) -> int:
+    """The lock, held. If somebody deleted the file while this process waited for it, the lock on it keeps nobody out any more, so it starts over with the new one."""
+    while True:
+        os.makedirs(where, exist_ok=True)
+        lock = os.open(f"{where}/state.lock", os.O_CREAT | os.O_RDWR, 0o666)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with contextlib.suppress(FileNotFoundError):
+                if os.path.samestat(os.fstat(lock), os.stat(f"{where}/state.lock")):
+                    return lock
+        except BaseException:
+            os.close(lock)
+            raise
+        os.close(lock)
 
 
 @contextlib.contextmanager
 def _locked():
     """The state without the dead. Changes are written at the end, unless the block raises."""
     where = state_dir()
-    os.makedirs(where, exist_ok=True)
-    lock = os.open(f"{where}/state.lock", os.O_CREAT | os.O_RDWR, 0o666)
+    lock = _lock_file(where)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
         state = _load(f"{where}/state.json")
         before = json.dumps(state)
         _reap(state)
@@ -250,6 +397,8 @@ class Lease:
     def __init__(self, slots, fast_lane, exclusive, tag, timeout):
         if fast_lane and exclusive:
             raise SlotError("fast lane and exclusive exclude each other")
+        self.depth = _depth()
+        self._check_depth(tag)
         self.ticket_id = f"{os.getpid()}-{os.urandom(4).hex()}"
         self.slots = self.workers = 0
         self.timeout = FAST_TIMEOUT if fast_lane and timeout is None else timeout
@@ -260,12 +409,21 @@ class Lease:
                      "slots": 1 if fast_lane else max(1, slots or 1), "enqueued_ts": time.time(), "tag": tag, "fast_lane": fast_lane,
                      "exclusive": exclusive, "parent": os.environ.get(TICKET_VAR)}
 
+    def _check_depth(self, tag: str) -> None:
+        most = MOST_DEPTH
+        with contextlib.suppress(ValueError):
+            most = min(most, max(0, int(os.environ.get(MOST_DEPTH_VAR, ""))))
+        if self.depth > most:
+            raise SlotError(f"refused, nothing was started: there are {self.depth} gates around this one already, and {most} is the limit (${MOST_DEPTH_VAR}). "
+                            f"Most likely the command calls itself through the gate, for example because an argument got lost: {tag or '?'}")
+
     def env(self, base=None) -> dict:
         """The environment for commands that run under this lease."""
         env = dict(os.environ if base is None else base)
         env.update(dict.fromkeys(WORKER_VARS, str(self.workers)))
         env["MAKEFLAGS"] = f"-j{self.workers}"
         env[TICKET_VAR] = self.ticket_id
+        env[DEPTH_VAR] = str(self.depth + 1)
         return env
 
     def _grab_v1(self, n: int, among: int) -> bool:
@@ -302,6 +460,10 @@ class Lease:
             job = next((job for job in state["queue"] if job["ticket_id"] == self.ticket_id), None)
             if job is None:  # the first look, or somebody deleted the state
                 job = dict(self._job)
+                if job["parent"] not in state["active"]:
+                    job["parent"] = _parent_ticket(state)
+                self.depth = max(self.depth, len(_around(state, job["parent"])))  # if somebody took the variable away, or a gate without it is in between
+                self._check_depth(job["tag"])
                 if job["exclusive"] and job["parent"] in state["active"] and not _exclusive_runs(state):
                     raise SlotError("an exclusive job inside a job that is not exclusive would wait for its own caller")
                 state["queue"].append(job)
@@ -408,9 +570,33 @@ def status_text(s: dict) -> str:
 # The command line
 
 
+def _end_all(proc, kill_at: float, others, sig: int) -> None:
+    """Until `kill_at` the command and what it started may clean up. What left its process group hears of it once the group is gone: by then whoever would have
+    told it is dead. evis_test.py for example gives every suite a session of its own, so the workers of a suite are in none that the gate knows."""
+    def left():
+        _bury(proc.pid)
+        return _offspring(os.getpid(), others)
+
+    told = set()
+    while time.monotonic() < kill_at and (some := left()):
+        proc.poll()
+        if proc.pid not in map(_group_of, some):
+            for pid, born in some.items():
+                if (pid, born) not in told:
+                    told.add((pid, born))
+                    _signal_one(pid, born, sig)
+        time.sleep(0.02)
+    if proc.poll() is None:
+        _signal_group(proc.pid, signal.SIGKILL)
+        proc.wait()
+    _kill_all(left, KILL_WAIT)
+    _bury(proc.pid)
+
+
 def _run(lease: Lease, cmd: list[str], got: list[int], wake: int, pin_cpu: int | None) -> int:
     """Run the command in a process group of its own. got: signals that came, filled by the handler, which also makes wake readable."""
     me = os.getpid()
+    others = [p for p, (_, parent, _) in _processes().items() if parent == me]  # of whoever became this process by exec
 
     def in_child():
         _libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)  # even SIGKILL for this process ends the command
@@ -419,12 +605,14 @@ def _run(lease: Lease, cmd: list[str], got: list[int], wake: int, pin_cpu: int |
         if pin_cpu is not None:
             os.sched_setaffinity(0, {pin_cpu})
 
+    # What a command leaves behind when it ends goes to this process and not to init, and so it can be found and killed if the command is stopped.
+    _libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
     try:
         proc = subprocess.Popen(cmd, env=lease.env(), start_new_session=True, preexec_fn=in_child)
     except OSError as e:
         sys.stderr.write(f"[evis_slot] cannot run {cmd[0]}: {e.strerror}\n")
         return 127 if isinstance(e, FileNotFoundError) else 126
-    kill_at = None
+    kill_at = ended = None
     try:
         lease._set_child(proc.pid)
         end_at = None if lease.timeout is None else time.monotonic() + lease.timeout
@@ -449,12 +637,15 @@ def _run(lease: Lease, cmd: list[str], got: list[int], wake: int, pin_cpu: int |
             for fd, _ in poller.poll(None if next_at is None else max(1.0, (next_at - time.monotonic()) * 1000 + 1)):
                 if fd == wake:
                     os.read(wake, 512)
+            _bury(proc.pid)
     finally:
-        if kill_at or proc.poll() is None:  # stopped, not finished: nothing of it may go on once the slots are free
-            while kill_at and time.monotonic() < kill_at and _signal_group(proc.pid, 0):
-                time.sleep(0.02)
-            _signal_group(proc.pid, signal.SIGKILL)
-            proc.wait()
+        if ended is not None:
+            os.close(ended)
+        if got and not kill_at:  # signal and exit arrived at the same time
+            _signal_group(proc.pid, got[0])
+            kill_at = time.monotonic() + GRACE
+        if kill_at or proc.poll() is None:
+            _end_all(proc, kill_at or 0.0, others, got[0] if got else signal.SIGTERM)
     return 124 if timed_out else proc.returncode
 
 
@@ -483,7 +674,7 @@ def main(argv: list[str]) -> int:
         timeout = None if opts["--timeout"] is None else float(opts["--timeout"])
         if pin_cpu is not None and pin_cpu not in os.sched_getaffinity(0):
             raise ValueError(f"there is no CPU {pin_cpu} here")
-        if timeout is not None and not timeout > 0:
+        if timeout is not None and not (math.isfinite(timeout) and timeout > 0):
             raise ValueError("--timeout must be more than 0")
         if not args and not flags["--status"]:
             raise ValueError("no command")
@@ -504,9 +695,12 @@ def main(argv: list[str]) -> int:
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
         if signal.getsignal(sig) != signal.SIG_IGN:  # nohup, or a background job of a shell script
             signal.signal(sig, lambda n, _: got.append(n))
+    signal.signal(signal.SIGCHLD, lambda *_: None)  # only to wake up: an adopted child has to be buried
     rc = 1
     try:
-        with acquire(slots, flags["--fast-lane"], flags["--exclusive"], opts["--tag"] or " ".join(args)[:100], timeout, _stop=lambda: got) as lease:
+        command = " ".join(args)
+        tag = opts["--tag"] or (command if len(command) <= 100 else command[:47] + " ... " + command[-48:])
+        with acquire(slots, flags["--fast-lane"], flags["--exclusive"], tag, timeout, _stop=lambda: got) as lease:
             if pin_cpu is not None:
                 lease.workers = 1
             if not got:

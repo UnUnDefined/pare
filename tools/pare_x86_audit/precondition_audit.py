@@ -514,7 +514,7 @@ def stop_set(m):
 
 def faults_past_the_end(a, m):
     """The byte that ends the search is the last one of a page, and the next page is not mapped. The loop never leaves the page, and
-    no contract says how far one may read. Returns the signal that ends the kernel, 0 if it finds the byte and survives."""
+    no contract says how far one may read. Returns 0 if the kernel finds the byte and survives, the number of the signal that ends it, or -1 if it gives another place."""
     run, stops = _machine(a, m), stop_set(m)
     libc = ctypes.CDLL(None)
     libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
@@ -523,10 +523,15 @@ def faults_past_the_end(a, m):
     at = ctypes.addressof(ctypes.c_char.from_buffer(pages))
     child = os.fork()
     if not child:
-        census.isolate()
-        libc.mprotect(at + 4096, 4096, 0)
-        os._exit(0 if run({"ptr": at + 4086}, 100) == 9 else 1)
-    return os.WTERMSIG(os.waitpid(child, 0)[1])
+        fine = False
+        try:
+            census.isolate()
+            if libc.mprotect(at + 4096, 4096, 0) == 0:
+                fine = run({"ptr": at + 4086}, 100) == 9
+        finally:  # an exception must not go on in a copy of the caller
+            os._exit(0 if fine else 1)
+    how = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    return -how if how <= 0 else -1
 
 
 VALUES = ("carry", "factor")  # these arguments are numbers, all others are addresses
@@ -678,7 +683,13 @@ def summary(rows):
 def main(argv):
     census.isolate()
     names = argv or ["workloads", *binary_check.LIBRARIES]
+    if problem := binary_check.not_ready(names):
+        print(problem, file=sys.stderr)
+        return 2
     todo, rows, late, crashed = list(regions(names)), [], 0, 0
+    if not todo:
+        print("no loops to audit", file=sys.stderr)
+        return 2
     print(f"{len(todo)} distinct loops could belong to a family", flush=True)
     for stride in (1, 2, 4, 8, 16):  # shared by the workers
         no_wrap(stride, stride)
@@ -694,8 +705,8 @@ def main(argv):
             rows.append(dict(r, crate=todo[i][0], function=m["demangled"], region=m["region_id"], source=m.get("source", "")))
     print("\n".join(summary(rows)))
     print(f"no family: {len(todo) - len(rows) - late - crashed}, no answer in time: {late}, crashed: {crashed}")
-    (binary_check.OUT / f"preconditions_{'all' if not argv else '_'.join(names)[:80]}.json").write_text(json.dumps(rows, indent=1))
-    return any(r.get("rehearsal", (0, 0))[1] for r in rows)
+    binary_check.save(binary_check.OUT / f"preconditions_{'all' if not argv else '_'.join(names)[:80]}.json", json.dumps(rows, indent=1))
+    return bool(crashed) or any(r.get("rehearsal", (0, 0))[1] for r in rows)
 
 
 if __name__ == "__main__":

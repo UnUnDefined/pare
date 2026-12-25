@@ -47,6 +47,8 @@ def hmac_key():
         try:
             with open(os.open(mine, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
                 out.write(secrets.token_bytes(KEY_BYTES))
+                out.flush()
+                os.fsync(out.fileno())  # or a machine that stops now leaves an empty key behind, and then there is no cache until somebody looks
             os.link(mine, f)  # fails if there is one by now. So a key never changes, and nobody sees half of one
         except FileExistsError:
             pass
@@ -58,7 +60,7 @@ def hmac_key():
     if about.st_uid != os.getuid() or stat.S_IMODE(about.st_mode) & 0o077:
         raise CacheKeyError(f"{f} has to belong to this user, and nobody else may read it (chmod 600)")
     if len(key) < KEY_BYTES:
-        raise CacheKeyError(f"{f} has {len(key)} bytes, {KEY_BYTES} are needed")
+        raise CacheKeyError(f"{f} has {len(key)} bytes, {KEY_BYTES} are needed. Without the file a new key is made, and what was kept under the old one is not believed any more")
     return key
 
 

@@ -14,6 +14,8 @@ minutes; classes or single tests can be named to run less.
 """
 import collections
 import ctypes
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -296,6 +298,9 @@ class Preconditions(unittest.TestCase):
         self.assertEqual(P.rehearse(c, recognize.recognize(c), a, 40)[1], 0)
 
     def test_crc(self):
+        # A clean checkout has no default kernel plugin. Let the build script check its input stamp.
+        if os.environ.get("EVIS_USE_LIBEVIS", "1") != "0" and not os.environ.get("EVIS_PLUGIN"):
+            subprocess.run(["bash", P.kernels.EVIS_BUILD], check=True, stdout=subprocess.DEVNULL)
         c, m, a = self.real("crc32fast", "crc", "update_fast_16", bytes_per_iteration=16)
         self.assertTrue(a.fits(), a.needs)
         self.assertEqual({n.status for n in a.needs} - {P.PROVED, P.FORM}, {P.GUARD})
