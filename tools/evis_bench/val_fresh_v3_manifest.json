@@ -1,0 +1,1085 @@
+{
+ "schema": "evis.val_fresh.v1",
+ "about": "Blind Val-Fresh v3. Plain -O3 only. See docs/w3_val_fresh_v3_report.md.",
+ "toolchain": {
+  "rust": "nightly-2026-08-15",
+  "rustc": "rustc 1.99.0-nightly (d453bdd8f 2026-08-14)\nbinary: rustc\ncommit-hash: d453bdd8f092d099bc336f0bda4163f809ad18e0\ncommit-date: 2026-08-14",
+  "clang": "clang version 23.1.0 (https://github.com/llvm/llvm-project ea7d852a70e8bdfaf601d6626a760f9771b2c4b4)",
+  "cc": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+  "lld": "LLD 23.1.0 (/checkout/src/llvm-project/llvm 21cf28432798952d942bacc6bcee3a328faa3638) (compatible with GNU linkers)",
+  "valgrind": "valgrind-3.22.0",
+  "processor": "Intel(R) Core(TM) i9-14900K 3c2bf6a742914ebf"
+ },
+ "base_flags": {
+  "rust": [],
+  "c": [
+   "-O3",
+   "-march=native",
+   "-ffunction-sections"
+  ],
+  "cpp": [
+   "-O3",
+   "-march=native",
+   "-ffunction-sections"
+  ]
+ },
+ "admission": {
+  "own_crate_ir_pct_min": 50.0,
+  "alloc_ir_pct_max": 20.0,
+  "plain_ms": [
+   0.2,
+   15.0
+  ]
+ },
+ "data": [],
+ "workloads": {
+  "yada_catalog": {
+   "spec_row": 1,
+   "lang": "rust",
+   "domain": "Columnar / Bitmaps / Indexing",
+   "library": "yada",
+   "version": "0.7.0",
+   "sha256": "53c3bb06259642a57b4ea1bf2a8260f7d94b7b78a096c46f193318918d925f61",
+   "source": "https://crates.io/crates/yada/0.7.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "yada"
+   ],
+   "workload": "Look up shuffled catalog paths in a double-array trie, including misses.",
+   "plain_ir": 13903919,
+   "own_crate_ir_pct": 98.11,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.804,
+   "expected_checksum": "d6e172913e282109",
+   "ir_by": {
+    "own": 98.11,
+    "harness": 1.89,
+    "system libraries": 0.0,
+    "standard library": 0.0
+   }
+  },
+  "rsdict_positions": {
+   "spec_row": 2,
+   "lang": "rust",
+   "domain": "Columnar / Bitmaps / Indexing",
+   "library": "rsdict",
+   "version": "0.0.8",
+   "sha256": "2d84f8e6c047da35037a2bdc393bd6f3adec36953fdf1d2e89e6aba14f76c880",
+   "source": "https://crates.io/crates/rsdict/0.0.8",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "rsdict"
+   ],
+   "workload": "Locate set bits by ordinal in a compressed bitmap.",
+   "plain_ir": 9302906,
+   "own_crate_ir_pct": 98.28,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.729,
+   "expected_checksum": "d178b0cb4d7906a0",
+   "ir_by": {
+    "own": 98.28,
+    "harness": 1.55,
+    "standard library": 0.17,
+    "system libraries": 0.0
+   }
+  },
+  "cbitset_pairs": {
+   "spec_row": 3,
+   "lang": "c",
+   "domain": "Columnar / Bitmaps / Indexing",
+   "library": "cbitset",
+   "version": "5abfc03",
+   "commit": "5abfc038260c464c5cfd0a41dc85b62748ab6788",
+   "name": "cbitset",
+   "url": "https://codeload.github.com/lemire/cbitset/tar.gz/5abfc038260c464c5cfd0a41dc85b62748ab6788",
+   "sha256": "706012f207f65194139032229c6d35af26d1771326965806cf5b015d23f641a0",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "include"
+   ],
+   "sources": [
+    "src/bitset.c"
+   ],
+   "harness": [
+    "cbitset_pairs.c"
+   ],
+   "workload": "Materialize bitmap queries with pairs of inclusion and exclusion filters.",
+   "plain_ir": 7951631,
+   "own_crate_ir_pct": 99.87,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.981,
+   "expected_checksum": "7da0e8fa74eed9eb",
+   "ir_by": {
+    "own": 99.87,
+    "harness": 0.13
+   }
+  },
+  "delaunator_mesh": {
+   "spec_row": 4,
+   "lang": "rust",
+   "domain": "Stencils / PDE / Physics",
+   "library": "delaunator",
+   "version": "1.1.0",
+   "sha256": "3e1ee323c1275374f7e612d3724d12707079fb6a2117349fe144def656f5a880",
+   "source": "https://crates.io/crates/delaunator/1.1.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "delaunator"
+   ],
+   "workload": "Triangulate scattered nodes in a two-dimensional mesh.",
+   "plain_ir": 12298690,
+   "own_crate_ir_pct": 81.43,
+   "alloc_ir_pct": 1.11,
+   "plain_ms": 0.93,
+   "expected_checksum": "e021e0ecf2f81d5e",
+   "ir_by": {
+    "own": 81.43,
+    "standard library": 14.46,
+    "other crates": 3.0,
+    "system libraries": 1.11,
+    "harness": 0.0
+   }
+  },
+  "sweeping_field": {
+   "spec_row": 5,
+   "lang": "rust",
+   "domain": "Stencils / PDE / Physics",
+   "library": "fast-sweeping",
+   "version": "0.1.0",
+   "sha256": "8d2d602f17f758eb2ec9e6d44de1ce4c7482080cbc9b9790cb584057ebfe2d52",
+   "source": "https://crates.io/crates/fast-sweeping/0.1.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "fast-sweeping"
+   ],
+   "workload": "Sweep a grid in four directions to compute distances to obstacles.",
+   "plain_ir": 12291978,
+   "own_crate_ir_pct": 100.0,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 1.365,
+   "expected_checksum": "0b9a29dba393d1e5",
+   "ir_by": {
+    "own": 100.0,
+    "harness": 0.0
+   }
+  },
+  "qhull_cloud": {
+   "spec_row": 6,
+   "lang": "c",
+   "domain": "Stencils / PDE / Physics",
+   "library": "qhull",
+   "version": "v8.0.2",
+   "commit": null,
+   "name": "qhull",
+   "url": "https://codeload.github.com/qhull/qhull/tar.gz/v8.0.2",
+   "sha256": "8774e9a12c70b0180b95d6b0b563c5aa4bea8d5960c15e18ae3b6d2521d64f8b",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "src"
+   ],
+   "sources": [
+    "src/libqhull_r/global_r.c",
+    "src/libqhull_r/stat_r.c",
+    "src/libqhull_r/geom2_r.c",
+    "src/libqhull_r/poly2_r.c",
+    "src/libqhull_r/merge_r.c",
+    "src/libqhull_r/libqhull_r.c",
+    "src/libqhull_r/geom_r.c",
+    "src/libqhull_r/poly_r.c",
+    "src/libqhull_r/qset_r.c",
+    "src/libqhull_r/mem_r.c",
+    "src/libqhull_r/random_r.c",
+    "src/libqhull_r/usermem_r.c",
+    "src/libqhull_r/userprintf_r.c",
+    "src/libqhull_r/io_r.c",
+    "src/libqhull_r/user_r.c"
+   ],
+   "harness": [
+    "qhull_cloud.c"
+   ],
+   "workload": "Construct the 3D convex hull of a rounded particle cloud.",
+   "plain_ir": 12748541,
+   "own_crate_ir_pct": 98.11,
+   "alloc_ir_pct": 0.92,
+   "plain_ms": 0.893,
+   "expected_checksum": "9606151541671bc8",
+   "ir_by": {
+    "own": 98.11,
+    "system libraries": 1.89,
+    "harness": 0.0
+   }
+  },
+  "batsat_pigeons": {
+   "spec_row": 7,
+   "lang": "rust",
+   "domain": "Graph / Combinatorial",
+   "library": "batsat",
+   "version": "0.6.0",
+   "sha256": "ec82b6bbce8ea42f5003417b699267860a9f4dd869fc9ba8faceac761d5afed1",
+   "source": "https://crates.io/crates/batsat/0.6.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "batsat"
+   ],
+   "workload": "Solve unsatisfiable pigeonhole constraints with conflict-driven clause learning.",
+   "plain_ir": 31954653,
+   "own_crate_ir_pct": 94.58,
+   "alloc_ir_pct": 0.45,
+   "plain_ms": 2.946,
+   "expected_checksum": "df8ad7fae065d48c",
+   "ir_by": {
+    "own": 94.58,
+    "standard library": 3.14,
+    "other crates": 1.35,
+    "system libraries": 0.93,
+    "harness": 0.0
+   }
+  },
+  "dlx_boards": {
+   "spec_row": 8,
+   "lang": "rust",
+   "domain": "Graph / Combinatorial",
+   "library": "dlx-rs",
+   "version": "1.3.0",
+   "sha256": "c7b06b8872225caed8fe68316c391111d055aca97223461eedec5b34482c9c25",
+   "source": "https://crates.io/crates/dlx-rs/1.3.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "dlx-rs"
+   ],
+   "workload": "Enumerate nonattacking queen arrangements by exact cover.",
+   "plain_ir": 13070583,
+   "own_crate_ir_pct": 87.76,
+   "alloc_ir_pct": 8.7,
+   "plain_ms": 0.618,
+   "expected_checksum": "1a714916a5d4661b",
+   "ir_by": {
+    "own": 87.76,
+    "system libraries": 8.37,
+    "harness": 2.2,
+    "standard library": 1.67
+   }
+  },
+  "kissat_coloring": {
+   "spec_row": 9,
+   "lang": "c",
+   "domain": "Graph / Combinatorial",
+   "library": "kissat",
+   "version": "rel-4.0.2",
+   "commit": null,
+   "name": "kissat",
+   "url": "https://codeload.github.com/arminbiere/kissat/tar.gz/rel-4.0.2",
+   "sha256": "a8e58a70ebac09ccc0ba1465a69cfb9b31e562167d42df7535270d2733c386d7",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-DQUIET"
+   ],
+   "include": [
+    "src"
+   ],
+   "sources": [
+    "src/allocate.c",
+    "src/analyze.c",
+    "src/ands.c",
+    "src/arena.c",
+    "src/assign.c",
+    "src/averages.c",
+    "src/backbone.c",
+    "src/backtrack.c",
+    "src/bump.c",
+    "src/check.c",
+    "src/classify.c",
+    "src/clause.c",
+    "src/collect.c",
+    "src/colors.c",
+    "src/compact.c",
+    "src/config.c",
+    "src/congruence.c",
+    "src/decide.c",
+    "src/deduce.c",
+    "src/definition.c",
+    "src/dense.c",
+    "src/dump.c",
+    "src/eliminate.c",
+    "src/equivalences.c",
+    "src/error.c",
+    "src/extend.c",
+    "src/factor.c",
+    "src/fastel.c",
+    "src/file.c",
+    "src/flags.c",
+    "src/format.c",
+    "src/forward.c",
+    "src/gates.c",
+    "src/heap.c",
+    "src/ifthenelse.c",
+    "src/import.c",
+    "src/internal.c",
+    "src/kimits.c",
+    "src/kitten.c",
+    "src/krite.c",
+    "src/learn.c",
+    "src/logging.c",
+    "src/lucky.c",
+    "src/minimize.c",
+    "src/mode.c",
+    "src/options.c",
+    "src/phases.c",
+    "src/preprocess.c",
+    "src/print.c",
+    "src/probe.c",
+    "src/profile.c",
+    "src/promote.c",
+    "src/proof.c",
+    "src/propbeyond.c",
+    "src/propdense.c",
+    "src/propinitially.c",
+    "src/proprobe.c",
+    "src/propsearch.c",
+    "src/queue.c",
+    "src/reduce.c",
+    "src/reluctant.c",
+    "src/reorder.c",
+    "src/rephase.c",
+    "src/report.c",
+    "src/resize.c",
+    "src/resolve.c",
+    "src/resources.c",
+    "src/restart.c",
+    "src/search.c",
+    "src/shrink.c",
+    "src/smooth.c",
+    "src/sort.c",
+    "src/stack.c",
+    "src/statistics.c",
+    "src/strengthen.c",
+    "src/substitute.c",
+    "src/sweep.c",
+    "src/terminate.c",
+    "src/tiers.c",
+    "src/trail.c",
+    "src/transitive.c",
+    "src/utilities.c",
+    "src/vector.c",
+    "src/vivify.c",
+    "src/walk.c",
+    "src/warmup.c",
+    "src/watch.c",
+    "src/weaken.c"
+   ],
+   "harness": [
+    "kissat_coloring.c"
+   ],
+   "workload": "Find a four-color assignment for a planted graph.",
+   "plain_ir": 84620242,
+   "own_crate_ir_pct": 91.93,
+   "alloc_ir_pct": 7.87,
+   "plain_ms": 6.22,
+   "expected_checksum": "24a9292eb8633f96",
+   "ir_by": {
+    "own": 91.93,
+    "system libraries": 8.07,
+    "harness": 0.0
+   }
+  },
+  "pdqsort_samples": {
+   "spec_row": 10,
+   "lang": "rust",
+   "domain": "Sorting / Partitioning",
+   "library": "pdqsort",
+   "version": "1.0.3",
+   "sha256": "92d11770083078fa188bb64ff3b1b5af04c374bf429be2c77480823c1fc5c5e5",
+   "source": "https://crates.io/crates/pdqsort/1.0.3",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "pdqsort"
+   ],
+   "workload": "Sort out-of-order samples with repeated timestamps.",
+   "plain_ir": 19801210,
+   "own_crate_ir_pct": 99.8,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 1.727,
+   "expected_checksum": "d1216a30c6e4fbdc",
+   "ir_by": {
+    "own": 99.8,
+    "standard library": 0.2,
+    "harness": 0.0
+   }
+  },
+  "fluxsort_keys": {
+   "spec_row": 11,
+   "lang": "c",
+   "domain": "Sorting / Partitioning",
+   "library": "fluxsort",
+   "version": "93aac37",
+   "commit": "93aac374c1bec5265efd3b8a593a0c2246473ea3",
+   "name": "fluxsort",
+   "url": "https://codeload.github.com/scandum/fluxsort/tar.gz/93aac374c1bec5265efd3b8a593a0c2246473ea3",
+   "sha256": "b33e5d5e33414993ddc04f8cd4fed84a3bf6e7b9d4acffb139f79f3f7a15709c",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "src"
+   ],
+   "sources": [],
+   "harness": [
+    "fluxsort_keys.c"
+   ],
+   "workload": "Sort batches of unsigned integer keys by adaptive partitioning.",
+   "plain_ir": 18065974,
+   "own_crate_ir_pct": 99.83,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.952,
+   "expected_checksum": "0cadf2c3f163e01f",
+   "ir_by": {
+    "own": 99.83,
+    "system libraries": 0.17,
+    "harness": 0.0
+   }
+  },
+  "rapidfuzz_titles": {
+   "spec_row": 12,
+   "lang": "rust",
+   "domain": "Regex / Fuzzy Match",
+   "library": "rapidfuzz",
+   "version": "0.5.0",
+   "sha256": "270e04e5ea61d40841942bb15e451c29ee1618637bcf97fc7ede5dd4a9b1601b",
+   "source": "https://crates.io/crates/rapidfuzz/0.5.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "rapidfuzz"
+   ],
+   "workload": "Measure Levenshtein distance to a batch of noisy titles.",
+   "plain_ir": 55140463,
+   "own_crate_ir_pct": 98.39,
+   "alloc_ir_pct": 1.56,
+   "plain_ms": 1.596,
+   "expected_checksum": "293da7a19122d367",
+   "ir_by": {
+    "own": 98.39,
+    "system libraries": 1.42,
+    "standard library": 0.14,
+    "harness": 0.05
+   }
+  },
+  "edlib_align": {
+   "spec_row": 13,
+   "lang": "cpp",
+   "domain": "Regex / Fuzzy Match",
+   "library": "edlib",
+   "version": "v1.2.7",
+   "commit": null,
+   "name": "edlib",
+   "url": "https://codeload.github.com/Martinsos/edlib/tar.gz/v1.2.7",
+   "sha256": "8767bc1b04a1a67282d57662e5702c4908996e96b1753b5520921ff189974621",
+   "flags": [
+    "-std=gnu++17",
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "edlib/include"
+   ],
+   "sources": [
+    "edlib/src/edlib.cpp"
+   ],
+   "harness": [
+    "edlib_align.cpp"
+   ],
+   "workload": "Compute global edit distances for pairs of mutated nucleotide strings.",
+   "plain_ir": 32725499,
+   "own_crate_ir_pct": 99.78,
+   "alloc_ir_pct": 0.21,
+   "plain_ms": 1.547,
+   "expected_checksum": "72f65a8a44205733",
+   "ir_by": {
+    "own": 99.78,
+    "system libraries": 0.21,
+    "harness": 0.0,
+    "standard library": 0.0
+   }
+  },
+  "kodama_clusters": {
+   "spec_row": 14,
+   "lang": "rust",
+   "domain": "ML / Numerical Stats",
+   "library": "kodama",
+   "version": "0.3.0",
+   "sha256": "f868feceed4703c842925c14232667c5f29c8059d0354154b2d06ec3bf9daf82",
+   "source": "https://crates.io/crates/kodama/0.3.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "kodama"
+   ],
+   "workload": "Agglomerative average-linkage clustering from pairwise distances.",
+   "plain_ir": 12621158,
+   "own_crate_ir_pct": 98.72,
+   "alloc_ir_pct": 0.04,
+   "plain_ms": 0.717,
+   "expected_checksum": "3705c310e320500c",
+   "ir_by": {
+    "own": 98.72,
+    "standard library": 0.8,
+    "system libraries": 0.48,
+    "harness": 0.0
+   }
+  },
+  "gbdt_inference": {
+   "spec_row": 15,
+   "lang": "rust",
+   "domain": "ML / Numerical Stats",
+   "library": "gbdt",
+   "version": "0.1.3",
+   "sha256": "dbf6f986e660d06328c6febc0c35d620ef7155765cdf95a228ec8929d27532a7",
+   "source": "https://crates.io/crates/gbdt/0.1.3",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "gbdt"
+   ],
+   "workload": "Score feature vectors using an ensemble of decision trees.",
+   "plain_ir": 7078866,
+   "own_crate_ir_pct": 88.55,
+   "alloc_ir_pct": 7.86,
+   "plain_ms": 0.552,
+   "expected_checksum": "5e7de447a8697855",
+   "ir_by": {
+    "own": 88.55,
+    "system libraries": 9.58,
+    "standard library": 1.87,
+    "harness": 0.0
+   }
+  },
+  "liblinear_fit": {
+   "spec_row": 16,
+   "lang": "cpp",
+   "domain": "ML / Numerical Stats",
+   "library": "liblinear",
+   "version": "v249",
+   "commit": null,
+   "name": "liblinear",
+   "url": "https://codeload.github.com/cjlin1/liblinear/tar.gz/v249",
+   "sha256": "5182ca2fef454bd3ba2a3b27d8324632eb999ccd9d0386ed7d7eb82748e67b7d",
+   "flags": [
+    "-std=gnu++17",
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [
+    "linear.cpp",
+    "newton.cpp",
+    "blas/daxpy.c",
+    "blas/ddot.c",
+    "blas/dnrm2.c",
+    "blas/dscal.c"
+   ],
+   "harness": [
+    "liblinear_fit.cpp"
+   ],
+   "workload": "Fit an L2-regularized logistic classifier to sparse samples.",
+   "plain_ir": 14211950,
+   "own_crate_ir_pct": 83.38,
+   "alloc_ir_pct": 0.07,
+   "plain_ms": 0.588,
+   "expected_checksum": "92e61e626d4e4448",
+   "ir_by": {
+    "own": 83.38,
+    "system libraries": 16.62,
+    "harness": 0.0
+   }
+  },
+  "wasmparser_ops": {
+   "spec_row": 17,
+   "lang": "rust",
+   "domain": "Bytecode VM / Parser",
+   "library": "wasmparser",
+   "version": "0.240.0",
+   "sha256": "b722dcf61e0ea47440b53ff83ccb5df8efec57a69d150e4f24882e4eba7e24a4",
+   "source": "https://crates.io/crates/wasmparser/0.240.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "wasmparser"
+   ],
+   "workload": "Decode WebAssembly operators and extract integer immediates.",
+   "plain_ir": 12594085,
+   "own_crate_ir_pct": 78.54,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 1.08,
+   "expected_checksum": "f9128ca5ee00e289",
+   "ir_by": {
+    "own": 78.54,
+    "harness": 21.46,
+    "system libraries": 0.0,
+    "standard library": 0.0
+   }
+  },
+  "piccolo_loops": {
+   "spec_row": 18,
+   "lang": "rust",
+   "domain": "Bytecode VM / Parser",
+   "library": "piccolo",
+   "version": "0.3.3",
+   "sha256": "003bf52de285e1ff1adcbc6572588db3849988ea660a2d55af3a2ffbc81f597f",
+   "source": "https://crates.io/crates/piccolo/0.3.3",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "piccolo"
+   ],
+   "workload": "Execute a precompiled Lua integer recurrence.",
+   "plain_ir": 11176252,
+   "own_crate_ir_pct": 96.86,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.407,
+   "expected_checksum": "6b01d8cb603b208a",
+   "ir_by": {
+    "own": 96.86,
+    "other crates": 2.84,
+    "standard library": 0.3,
+    "harness": 0.0,
+    "system libraries": 0.0
+   }
+  },
+  "duktape_series": {
+   "spec_row": 19,
+   "lang": "c",
+   "domain": "Bytecode VM / Parser",
+   "library": "duktape",
+   "version": "2.7.0",
+   "commit": null,
+   "name": "duktape",
+   "url": "https://duktape.org/duktape-2.7.0.tar.xz",
+   "sha256": "90f8d2fa8b5567c6899830ddef2c03f3c27960b11aca222fa17aa7ac613c2890",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-fwrapv"
+   ],
+   "include": [
+    "src-noline"
+   ],
+   "sources": [
+    "src-noline/duktape.c"
+   ],
+   "harness": [
+    "duktape_series.c"
+   ],
+   "workload": "Execute a precompiled JavaScript moving-window calculation.",
+   "plain_ir": 17404180,
+   "own_crate_ir_pct": 93.63,
+   "alloc_ir_pct": 0.02,
+   "plain_ms": 0.613,
+   "expected_checksum": "584462b4bb88f144",
+   "ir_by": {
+    "own": 93.63,
+    "system libraries": 6.37,
+    "harness": 0.0
+   }
+  },
+  "dalek_montgomery": {
+   "spec_row": 20,
+   "lang": "rust",
+   "domain": "ECC / Lattice / Bignum",
+   "library": "curve25519-dalek",
+   "version": "4.1.3",
+   "sha256": "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be",
+   "source": "https://crates.io/crates/curve25519-dalek/4.1.3",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "--cfg=curve25519_dalek_backend=\"serial\""
+   ],
+   "own": [
+    "curve25519-dalek"
+   ],
+   "workload": "Compute clamped Montgomery base point products with the serial backend.",
+   "plain_ir": 23475780,
+   "own_crate_ir_pct": 94.5,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 1.05,
+   "expected_checksum": "8799cc0a7bfb83f8",
+   "ir_by": {
+    "own": 94.5,
+    "other crates": 5.46,
+    "system libraries": 0.03,
+    "standard library": 0.01,
+    "harness": 0.0
+   }
+  },
+  "secp256k1_sign": {
+   "spec_row": 21,
+   "lang": "c",
+   "domain": "ECC / Lattice / Bignum",
+   "library": "libsecp256k1",
+   "version": "v0.6.0",
+   "commit": null,
+   "name": "secp256k1",
+   "url": "https://codeload.github.com/bitcoin-core/secp256k1/tar.gz/v0.6.0",
+   "sha256": "785bb98e7d6705c51c8dfa8ac3af6aa2ccfa3774714d51c0b9e28fac1146e9f1",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-DUSE_FORCE_WIDEMUL_INT128"
+   ],
+   "include": [
+    "include",
+    "src"
+   ],
+   "sources": [
+    "src/secp256k1.c",
+    "src/precomputed_ecmult.c",
+    "src/precomputed_ecmult_gen.c"
+   ],
+   "harness": [
+    "secp256k1_sign.c"
+   ],
+   "workload": "Generate deterministic ECDSA signatures and verify them outside the timer.",
+   "plain_ir": 17958863,
+   "own_crate_ir_pct": 99.8,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.747,
+   "expected_checksum": "b8d38eb386fbe4eb",
+   "ir_by": {
+    "own": 99.8,
+    "system libraries": 0.2,
+    "harness": 0.0
+   }
+  },
+  "alac_residuals": {
+   "spec_row": 22,
+   "lang": "rust",
+   "domain": "Audio / DSP",
+   "library": "alac",
+   "version": "0.5.0",
+   "sha256": "498a34d3cad5f3b23cc217ab489424ebcfffed186e30ad5ac02624e50df2c2b8",
+   "source": "https://crates.io/crates/alac/0.5.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "alac"
+   ],
+   "workload": "Decode compressed mono ALAC packets with unary Rice residuals.",
+   "plain_ir": 28712831,
+   "own_crate_ir_pct": 98.07,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 1.765,
+   "expected_checksum": "92aaa24405c0f256",
+   "ir_by": {
+    "own": 98.07,
+    "standard library": 1.28,
+    "system libraries": 0.65,
+    "harness": 0.0
+   }
+  },
+  "biquad_cascade": {
+   "spec_row": 23,
+   "lang": "rust",
+   "domain": "Audio / DSP",
+   "library": "biquad",
+   "version": "0.6.0",
+   "sha256": "8dee8f423f64504139bdc53d7fbe6a1cd8eff4f354be3652e7cf26385c9f1cb4",
+   "source": "https://crates.io/crates/biquad/0.6.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "biquad"
+   ],
+   "workload": "Filter a sample stream through a cascade of second-order sections.",
+   "plain_ir": 3750043,
+   "own_crate_ir_pct": 83.33,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.705,
+   "expected_checksum": "b5648be2161e17bf",
+   "ir_by": {
+    "own": 83.33,
+    "harness": 13.33,
+    "standard library": 3.33
+   }
+  },
+  "gsm_speech": {
+   "spec_row": 24,
+   "lang": "c",
+   "domain": "Audio / DSP",
+   "library": "libgsm",
+   "version": "1.0.22",
+   "commit": null,
+   "name": "gsm",
+   "url": "https://www.quut.com/gsm/gsm-1.0.22.tar.gz",
+   "sha256": "f0072e91f6bb85a878b2f6dbf4a0b7c850c4deb8049d554c65340b3bf69df0ac",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-DSASR",
+    "-DNeedFunctionPrototypes=1",
+    "-fwrapv"
+   ],
+   "include": [
+    "inc"
+   ],
+   "sources": [
+    "src/add.c",
+    "src/decode.c",
+    "src/gsm_create.c",
+    "src/gsm_destroy.c",
+    "src/long_term.c",
+    "src/rpe.c",
+    "src/short_term.c",
+    "src/table.c"
+   ],
+   "harness": [
+    "gsm_speech.c"
+   ],
+   "workload": "Decode unpacked synthetic RPE-LTP frames with the GSM full-rate speech codec.",
+   "plain_ir": 20036839,
+   "own_crate_ir_pct": 99.89,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.75,
+   "expected_checksum": "0ecab2fdd90d0d13",
+   "ir_by": {
+    "own": 99.89,
+    "system libraries": 0.09,
+    "harness": 0.03
+   }
+  },
+  "hickory_answers": {
+   "spec_row": 25,
+   "lang": "rust",
+   "domain": "Packet / Networking",
+   "library": "hickory-proto",
+   "version": "0.26.4",
+   "sha256": "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7",
+   "source": "https://crates.io/crates/hickory-proto/0.26.4",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "hickory-proto"
+   ],
+   "workload": "Parse DNS response packets with compressed answer names.",
+   "plain_ir": 12797035,
+   "own_crate_ir_pct": 64.5,
+   "alloc_ir_pct": 4.25,
+   "plain_ms": 0.689,
+   "expected_checksum": "e070946c4e982450",
+   "ir_by": {
+    "own": 64.5,
+    "system libraries": 18.3,
+    "other crates": 16.31,
+    "standard library": 0.57,
+    "harness": 0.32
+   }
+  },
+  "nghttp2_headers": {
+   "spec_row": 26,
+   "lang": "c",
+   "domain": "Packet / Networking",
+   "library": "nghttp2",
+   "version": "v1.64.0",
+   "commit": null,
+   "name": "nghttp2",
+   "url": "https://codeload.github.com/nghttp2/nghttp2/tar.gz/v1.64.0",
+   "sha256": "b452dc69a1fcbc9375389b8b154175d8b7b125cdd713fc426774c2b79a1ebd77",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-DHAVE_ARPA_INET_H",
+    "-DHAVE_NETINET_IN_H"
+   ],
+   "include": [
+    "lib/includes",
+    "lib"
+   ],
+   "sources": [
+    "lib/nghttp2_hd.c",
+    "lib/nghttp2_hd_huffman.c",
+    "lib/nghttp2_hd_huffman_data.c",
+    "lib/nghttp2_buf.c",
+    "lib/nghttp2_rcbuf.c",
+    "lib/nghttp2_mem.c",
+    "lib/nghttp2_helper.c",
+    "lib/nghttp2_frame.c",
+    "lib/nghttp2_priority_spec.c",
+    "lib/nghttp2_debug.c"
+   ],
+   "harness": [
+    "nghttp2_headers.c"
+   ],
+   "workload": "Encode a sequence of HTTP/2 request headers with HPACK.",
+   "copies": {
+    "lib/includes/nghttp2/nghttp2ver.h.in": "lib/includes/nghttp2/nghttp2ver.h"
+   },
+   "plain_ir": 18172369,
+   "own_crate_ir_pct": 84.54,
+   "alloc_ir_pct": 5.73,
+   "plain_ms": 0.655,
+   "expected_checksum": "fe7773ee1dc1f207",
+   "ir_by": {
+    "own": 84.54,
+    "system libraries": 14.84,
+    "harness": 0.62
+   }
+  },
+  "tiff_strips": {
+   "spec_row": 27,
+   "lang": "rust",
+   "domain": "Image / Codec",
+   "library": "tiff",
+   "version": "0.11.3",
+   "sha256": "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52",
+   "source": "https://crates.io/crates/tiff/0.11.3",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "tiff"
+   ],
+   "workload": "Encode grayscale scanlines into PackBits-compressed TIFF strips.",
+   "plain_ir": 21866883,
+   "own_crate_ir_pct": 94.23,
+   "alloc_ir_pct": 3.44,
+   "plain_ms": 0.764,
+   "expected_checksum": "d55f473ede92c529",
+   "ir_by": {
+    "own": 94.23,
+    "system libraries": 4.96,
+    "standard library": 0.81,
+    "harness": 0.0
+   }
+  },
+  "xz_raster": {
+   "spec_row": 28,
+   "lang": "c",
+   "domain": "Image / Codec",
+   "library": "xz-embedded",
+   "version": "52f2742",
+   "commit": "52f2742ffcc8e19ad8fed94c03b8b16337b28bd0",
+   "name": "xz",
+   "url": "https://codeload.github.com/tukaani-project/xz-embedded/tar.gz/52f2742ffcc8e19ad8fed94c03b8b16337b28bd0",
+   "sha256": "971cb85cda03d4280c801671cf8f3fcbd7e1d194e90db6cc8fc4acc8f57a61dc",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "userspace",
+    "linux/include/linux"
+   ],
+   "sources": [
+    "linux/lib/xz/xz_dec_stream.c",
+    "linux/lib/xz/xz_dec_lzma2.c",
+    "linux/lib/xz/xz_crc32.c"
+   ],
+   "harness": [
+    "xz_raster.c"
+   ],
+   "workload": "Decompress an LZMA2 stream of repeated raster tiles.",
+   "headers": [
+    "raster.h"
+   ],
+   "plain_ir": 15067204,
+   "own_crate_ir_pct": 100.0,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.492,
+   "expected_checksum": "1f5765a35fefec67",
+   "ir_by": {
+    "own": 100.0,
+    "system libraries": 0.0,
+    "harness": 0.0
+   }
+  }
+ },
+ "frozen": {
+  "date": "2026-12-25",
+  "harness_sha256": {
+   "cc/cbitset_pairs.c": "b1ff1f61fc894571b6d974d0d5ce89e49f6bb95ea9a5aeeb86c546f5a72ad0a4",
+   "cc/duktape_series.c": "127136656915e717664be4cd1a4e23d2afebbdaee2dfa39a78b98b6b2692827a",
+   "cc/edlib_align.cpp": "41d65da5d709e1113d89867916242249052751ba8a40b28719933b1e414cc39e",
+   "cc/fluxsort_keys.c": "802218126998b31836be18591b98e32f587022cca82e2fbe8eccc66acd76bfee",
+   "cc/gsm_speech.c": "bc90bd0b44baa9e6cf23e910960daa27e2611ff22f50e7fae48c95513a627133",
+   "cc/kissat_coloring.c": "5d5d5e13743f38abb4b14f5ddbaf135b7be9877018f0aa62a65c4451dd9541bd",
+   "cc/liblinear_fit.cpp": "aab8eed2d2e54f067deb86716491dd994caed2e461f62c96dfb98678e0a42e9d",
+   "cc/nghttp2_headers.c": "bf5b73185227762f2041ca1d802ae5c9ddc87e3d60c91a95141715837c4a560b",
+   "cc/qhull_cloud.c": "77abdc5ece0db73f2e6dedad082fc5bd08d141f75fd01b8d31cb519beeb857e4",
+   "cc/raster.h": "fe9ef4322b589f76bf9c11793856ee94e69e969d43a7018cc7b9aab663bc494c",
+   "cc/secp256k1_sign.c": "26c438e2897402a417f19b2f794bef226bd3a97ade4b11d3bc15dfb8c020d7d0",
+   "cc/sources.lock": "8af89516f83c4d8a38d6244c3fba9d3921e704d8296fb88e3a2e6ece64c7c0a8",
+   "cc/vf.h": "413070ce45c91b85f2a4692b030a7b0a0cddc444347da465ced4da693ff3e0c9",
+   "cc/xz_raster.c": "73f7aa3920aa5fe201594b367b3e608ea7b101c23feb9d036d15924cde26996d",
+   "rust/Cargo.lock": "b2c4c8ce35edc0b166f13a7366835a572054611795ffd28607539831c72f5b20",
+   "rust/Cargo.toml": "4331ebcc084bc2240ee9fb6b1d6e1b5c9feb6a7c497fc3fbef55d2fc8aaba192",
+   "rust/src/compute.rs": "6238fdcc2b274fb8220127fb9d1ef3ddfa569cc2c80f125dfe09ca7124bc0882",
+   "rust/src/data.rs": "2f03af3f0147266ce0bc9ee3d018f449c67a66a4495a95e68eea619c180f0e9b",
+   "rust/src/main.rs": "f117c2e5ca6a7800db05d1ad173595aa14565e85be85e6452607dda4711fbd62",
+   "rust/src/media.rs": "b2370d165b612cae258c77bdda5253a27d3850a1813662b2070f9d3cb0937cf1"
+  }
+ }
+}

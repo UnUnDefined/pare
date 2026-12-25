@@ -1,0 +1,32 @@
+[package]
+name = "workloads_fresh"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+yada = "=0.7.0"
+rsdict = { version = "=0.0.8", default-features = false }
+delaunator = "=1.1.0"
+fast-sweeping = "=0.1.0"
+batsat = "=0.6.0"
+dlx-rs = { version = "=1.3.0", default-features = false, features = ["queens"] }
+pdqsort = "=1.0.3"
+rapidfuzz = "=0.5.0"
+kodama = "=0.3.0"
+gbdt = { version = "=0.1.3", default-features = false }
+wasmparser = { version = "=0.240.0", default-features = false, features = ["std"] }
+piccolo = "=0.3.3"
+curve25519-dalek = { version = "=4.1.3", default-features = false }
+alac = { version = "=0.5.0", default-features = false }
+biquad = "=0.6.0"
+hickory-proto = { version = "=0.26.4", default-features = false, features = ["std"] }
+tiff = { version = "=0.11.3", default-features = false }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 1
+debug = false
