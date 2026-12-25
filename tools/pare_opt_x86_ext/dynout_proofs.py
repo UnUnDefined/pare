@@ -23,6 +23,16 @@ have to agree to everything. `dynout_planner.py` asks for them, loop by loop.
   wide      VC-4. The kernel for blocks from 4 bytes on, by induction over its loop, and that the function around it gives back the registers
             that preserve_most promises. The kernel for copies within one area is that of `proofs.copy`. `wide`
 
+A partition has four proofs of its own, which stand together under "partitions". Its fast loop makes the same turns as the loop, one for one:
+
+  turn      A turn of the contract, from any carried values, makes the stores of the description: these addresses, these values, this order. Each step writes where as many
+            of the steps before it as were kept say, everything that it reads is what was there before the turn, and the carried values end as the description says. `Cut`
+  entrance  The conditions in front, from the LLVM IR. The loop ends within T turns, and what `Cut` takes for granted about the areas holds in each of them, however the data
+            has moved the cursors by then. `cut_entrance_queries`
+  whole     The machine code of a turn without its stores: each bit of the masks, each element, each carried value. `whole_queries`
+  four      The machine code that writes four steps to one output, with its table, for each of the 16 masks by itself: every place holds what the last step that writes
+            there left, no other byte of memory has changed, only masked stores go there, and the number that comes back is that of the steps that were kept. `four_queries`
+
 Values are numbers in all of this, and in LLVM some are undef or poison. `undefined` asks pare_alive2/noundef_gate.py whether a contract may be read like that.
 
 Not proved: that areas with `ask` false are apart and that nobody has written to the memory of `freshRoom` (LLVM's analyses in the plugin), that LLVM
@@ -327,6 +337,469 @@ def undefined(contract):
     return [*ruling.refused, *(n.text for n in ruling.requires if n.kind != "initialized" or any(nodes[i]["op"] not in ("arg", "livein", "phi", "load") for i in n.nodes))]
 
 
+# -- partitions -----------------------------------------------------------------------------------------------------------------
+
+FOUR = 4  # steps in one vector: `Four` in the plugin
+LONGEST = 1 << 55  # the last turn: `MostTurns` in the plugin
+
+
+def cut_of(turn):
+    """The description of a partition, after a look at everything in it that `turns.described` knows nothing about"""
+    d, nodes = turn.d, turn.nodes
+    node = lambda i, w=None: turns.whole(i) and 0 <= i < len(nodes) and w in (None, nodes[i]["w"])  # noqa: E731
+    require(d["mode"] == "partition" and not (turn.tables or turn.blocks or turn.slots or d["cursors"] or d["count"] or d["room"] or d["once"]), "a loop of another kind")
+    require(all(n["op"] not in ("turn", "kept", "init", "start") for n in nodes), "a formula of a partition that knows the turn")
+    groups, targets, streams = d["groups"], d["targets"], turn.streams
+    require(1 <= len(groups) <= 4 and 1 <= len(targets) <= 4 and streams, "a partition of another size")
+    for g in groups:
+        require(len(g["when"]) in (4, 8, 12, 16) and all(node(i, 1) for i in g["when"]) and isinstance(g["reversed"], bool), "steps of another kind")
+    for o in targets:
+        require(turns.whole(o["group"]) and 0 <= o["group"] < len(groups) and isinstance(o["kept"], bool) and isinstance(o["up"], bool) and o["size"] in (4, 8) and node(o["root"], 64), "an output of another kind")
+        require(len(o["vals"]) == len(groups[o["group"]]["when"]) and all(node(i, 8 * o["size"]) for i in o["vals"]), "an output that not every step writes")
+    require(all(s["hi"] - s["lo"] == abs(s["stride"]) for s in streams), "a stream with gaps between the turns")
+    for p in d["phis"]:
+        require(node(p["first"]) and nodes[p["first"]]["op"] == "sym" and turns.whole(p["phi"], p["group"]) and -1 <= p["group"] < len(groups) and (p["group"] >= 0 or int(p["unit"]) == 0), "a carried value of another kind")
+    require(len({p["first"] for p in d["phis"]}) == len({p["phi"] for p in d["phis"]}) == len(d["phis"]), "a carried value that is mentioned twice")
+    require(sorted(map(tuple, d["order"])) == [(i, k) for i, o in enumerate(targets) for k in range(len(o["vals"]))], "stores that are left out")
+    for i in range(len(targets)):  # so stores to one output come in the order of the steps, and between two outputs the order does not matter as long as these are apart
+        mine = [k for j, k in d["order"] if j == i]
+        require(mine == sorted(mine), "steps out of order")
+    require(all(node(i) for i in d["free"]) and d["more"]["kind"] == "fact" and node(d["more"]["node"], 1) and isinstance(d["more"]["is"], bool), "a condition of another kind")
+    pairs = {(x["out"], x["read"], x["with"]): x for x in d["pairs"]}
+    want = [(i, True, k) for i in range(len(targets)) for k in range(len(streams))] + [(i, False, j) for i in range(len(targets)) for j in range(i + 1, len(targets))]
+    require(len(d["pairs"]) == len(want) and set(pairs) == set(want), "nobody asks whether two areas are apart")
+    for (i, read, k), x in pairs.items():
+        require(isinstance(x["ask"], bool) and x["how"] in ("apart", "behind"), "a question of another kind")
+        o = targets[i]
+        require(x["how"] == "apart" or read and streams[k]["stride"] == (1 if o["up"] else -1) * o["size"] * len(o["vals"]), "an output that does not keep step with its input")
+    return d, pairs
+
+
+def widened(turn):
+    """[(node, carried value)]: the carried values of fewer than 64 bits that some address is made of, as numbers of 64 bits"""
+    mine = {p["first"]: p for p in turn.d["phis"]}
+    below = turn.below([x["root"] for x in [*turn.d["targets"], *turn.streams]])
+    return [(j, mine[turn.nodes[j]["a"][0]]) for j in sorted(below) if turn.nodes[j]["op"] in ("zext", "sext") and turn.nodes[j]["w"] == 64 and turn.nodes[j]["a"][0] in mine]
+
+
+def before(on, bits, o, k):
+    """How many of the first k steps move the cursor of this output, in 64 bits. `bits`: what the data says of each step"""
+    n = on.const(64, 0)
+    for x in bits[:k]:
+        n = on.add(n, on.zext(x if o["kept"] else on.inv(x), 64))
+    return n
+
+
+class Passes(planner.Areas):
+    """Memory during a turn of a partition. The stores have to be those of the description, one after the other; a read has to find what was there before the turn."""
+
+    def __init__(self, check):
+        super().__init__(check)
+        self.stores, self.seen, self.said_so = [], set(), []
+
+    def read(self, guard, addr, n):
+        c, b = self.c, self.b
+        if not c.decide(guard):
+            raise No("a turn reads for some data only")
+        for k, s in enumerate(self.t.streams):
+            x = c.tidy(b.sub(addr, self.said.at(s["root"])))
+            if x.op == "const" and s["lo"] <= (off := turns.signed(x.val, 64)) and off + n <= s["hi"]:
+                break
+        else:
+            raise No("a turn reads what the plugin does not mention")
+        for i, step in self.stores:
+            c.clear(i, step, k, off, n)
+        self.seen |= {(k, off + j) for j in range(n)}
+        return b.concat(*(b.sym(f"S{k}@0[{off + j}]", 8) for j in reversed(range(n))))
+
+    def write(self, guard, addr, value):
+        c, b, order = self.c, self.b, self.t.d["order"]
+        if not c.decide(guard):
+            raise No("a turn writes for some data only")
+        if len(self.stores) == len(order):
+            raise No("a turn writes more than the plugin says")
+        i, step = order[len(self.stores)]
+        o = self.t.d["targets"][i]
+        if value.w != 8 * o["size"]:
+            raise No("a turn writes something else")
+        self.said_so += [(b.eq(addr, c.place(o, step)), "a turn writes somewhere else"), (b.eq(value, self.said.at(o["vals"][step])), "a turn writes something else")]
+        self.stores.append((i, step))
+        return self
+
+
+class Cut(planner.Check):
+    """One turn of the contract, from any values that the carried ones may have, is one turn of a partition as the plugin describes it."""
+
+    def __init__(self, contract, about, text):
+        if not turns.same(about, text):
+            raise No("the description is not the one that was hashed")
+        more = {"late": [], "stop": [], "outs": [], "kept": [], "scratch": [], "paged": None, "apart": [], "copy": None}  # as in `Check`
+        super().__init__(contract, {**about, **more}, text_of({**json.loads(text), **more}))
+        b, self.said.same, self.lemmas = self.b, self.sure, set()
+        self.d, self.pairs = cut_of(self.said.t)
+        self.hyps = self.counts = self.hyps + [self.tidy(b.eq(self.said.at(i), b.const(self.said.t.nodes[i]["w"], 0))) for i in self.d["free"]]
+        self.known, self.decided = verify._literals(b, self.hyps)[1], {}
+        if not verify.satisfiable(b, self.hyps):
+            raise No("the conditions can never hold together")
+
+    def bits(self, group):
+        return [self.said.at(i) for i in self.d["groups"][group]["when"]]
+
+    def place(self, o, step):
+        """Where a step writes"""
+        b = self.b
+        return b.add(self.said.at(o["root"]), b.scale(before(self.said.on, self.bits(o["group"]), o, step), o["size"] if o["up"] else -o["size"]))
+
+    def clear(self, i, step, k, off, n):
+        """The bytes [off, off + n) of stream k are what they were before the turn, though this step has written to output i. Either the two areas are apart: `inside` says that the
+        store lies in its one, and the read lies between `lo` and `hi`. Or the output runs behind the input: then the store is in front of what is read, or puts back what is there."""
+        b, o, s, pair = self.b, self.d["targets"][i], self.said.t.streams[k], self.pairs[i, True, k]
+        steps, size = len(o["vals"]), o["size"]
+        whole = f"{size} {steps}"
+        c, out, ahead = b.sym("moved", 64), b.sym("output", 64), b.sym("ahead", 64)
+        if ("inside", whole) not in self.lemmas:
+            self.claim(b.ule(b.scale(c, size), b.const(64, size * (steps - 1))), "a step that writes outside of its area", [b.ule(c, b.const(64, steps - 1))])
+            self.lemmas.add(("inside", whole))
+        if not pair["ask"] or pair["how"] == "apart":
+            return
+        node = self.said.t.nodes[o["vals"][step]]
+        same = node["op"] == "load" and n == size and self.said.t.place(o["vals"][step]) == ("first", k, off)
+        far = off - s["lo"] if o["up"] else s["hi"] - off  # from where the input begins, in the direction in which it is read
+        key = o["up"], size, steps, step, far, n, same
+        if key in self.lemmas:
+            return
+        hyps = [b.ule(c, b.const(64, step)), b.eq(b.ext(ahead, 0, {4: 2, 8: 3}[size]), b.const({4: 2, 8: 3}[size], 0)), b.ule(ahead, b.const(64, -size * steps))]
+        if o["up"]:
+            store, load = b.add(out, b.scale(c, size)), b.add(b.add(out, ahead), b.const(64, far))
+        else:  # `out` is the highest element, and the input ends `size` behind an address that is `ahead` below it
+            store, load = b.add(out, b.scale(c, -size)), b.add(b.add(out, b.scale(ahead, -1)), b.const(64, size - far))
+        goal = b.and_(b.ule(b.const(64, size), b.sub(load, store)), b.ule(b.const(64, n), b.sub(store, load)))
+        self.claim(b.or_(goal, b.eq(load, store)) if same else goal, "a turn may read what it has just written", hyps)
+        self.lemmas.add(key)
+
+    def run(self):
+        b, t, c, d, at = self.b, self.said.t, self.loop.c, self.d, self.said.at
+        for e in c["effects"]:
+            if e.get("volatile") or e.get("atomic"):
+                raise No("a volatile or atomic access")
+        header, phis = c["metadata"]["header_block"], {tuple(p["made_at"]): i for i, p in enumerate(self.loop.phis)}
+        start, mine = [None] * len(phis), {}
+        for p in d["phis"]:
+            i = phis.get((header, p["phi"]))
+            if i is None or t.nodes[p["first"]].get("of") != {"at": [header, p["phi"]]}:
+                raise No("a carried value that the contract does not have")
+            start[i], mine[i] = at(p["first"]), p
+        if None in start:
+            raise No("a carried value that the plugin does not mention")
+        memory = Passes(self)
+        step = self.loop.step(start, b.sym("T0", 64), memory)
+        for e in c["effects"]:
+            if e["kind"] in planner.schema.CALLS:
+                memory.never(self.loop.value(e["guard"], step.memo, self.loop.frame), "a turn calls something")
+        if len(memory.stores) != len(d["order"]):
+            raise No("a turn writes less than the plugin says")
+        if memory.seen != {(k, j) for k, s in enumerate(t.streams) for j in range(s["lo"], s["hi"])}:
+            raise No("the fast loop looks at a byte that the loop may not read")
+        self.hyps = self.hyps + [f for f in map(self.tidy, step.facts) if f.op != "const"]
+        self.decided = {}
+        for goal, why in memory.said_so:  # not before: that a cursor of 32 bits does not wrap around is a promise of the source
+            self.claim(goal, why)
+        more = at(d["more"]["node"]) if d["more"]["is"] else b.inv(at(d["more"]["node"]))
+        if len(step.exits) != 1:
+            raise No("not one way out")
+        self.claim(b.eq(step.exits[0], b.inv(more)), "a turn leaves the loop on another condition")
+        self.claim(b.eq(step.back, more), "a turn goes on on another condition")
+        for i, p in mine.items():
+            now = b.add(start[i], b.const(start[i].w, int(p["always"])))
+            for x in self.bits(p["group"]) if p["group"] >= 0 else ():
+                now = b.add(now, b.scale(b.zext(x, now.w) if now.w > 1 else x, int(p["unit"])))
+            self.claim(b.eq(step.next[i], now), "a carried value ends as something else")
+        for j, p in widened(t):  # a cursor of fewer bits moves on like one of 64
+            n, w = t.nodes[j], start[phis[header, p["phi"]]].w
+            now = b.add(at(j), b.const(64, turns.signed(int(p["always"]), w)))
+            for x in self.bits(p["group"]) if p["group"] >= 0 else ():
+                now = b.add(now, b.scale(b.zext(x, 64), turns.signed(int(p["unit"]), w)))
+            self.claim(b.eq((b.zext if n["op"] == "zext" else b.sext)(step.next[phis[header, p["phi"]]], 64), now), "a narrow cursor that may wrap around")
+        d["outs"], d["kept"] = [{"stream": 0, "elements": [[0, n] for o in d["targets"] for n in o["vals"]]}], [{"now": n} for n in [*(n for g in d["groups"] for n in g["when"]), d["more"]["node"]]]
+        self.both_ways(t)
+        d["outs"], d["kept"] = [], []
+        return {"goals": self.goals, "solver_queries": self.stats.queries, "rewritten": self.stats.rewritten}
+
+
+def single(turn, out, other, swapped):
+    """[(a value from outside, 1 or -1)]: those that `other - out` has just once, or `out - other`"""
+    (_, x), (_, y) = turn.lin(out), turn.lin(other)
+    for n in sorted({*x, *y}):
+        f = turns.signed(y.get(n, 0) - x.get(n, 0) & (1 << 64) - 1, 64)
+        if turn.nodes[n]["op"] == "sym" and turn.nodes[n]["w"] == 64 and f in (1, -1):
+            yield n, -f if swapped else f
+
+
+def cut_entrance_queries(turn, spec, body):
+    """The function of the plugin returns T, the number of turns, or 0 if the loop is left as it is. What is known when it returns T: `given`."""
+    d, _ = cut_of(turn)
+    known = proofs.Outside(turn, [i for i, n in enumerate(turn.nodes) if n["op"] == "sym"])
+    require(set(spec["numbers"]) <= set(known.atoms), "conditions of another kind")
+
+    def number(at):
+        x = known.atoms[spec["numbers"][at // 8]]
+        return z.ZeroExt(64 - x.size(), x) if x.size() < 64 else x
+    value, quotients, minima = proofs.read_ir(body, number)
+    require(z.is_app_of(value, z.Z3_OP_ITE) and z.is_bv_value(value.arg(2)) and value.arg(2).as_long() == 0, "the entrance has another form")
+    many, t = z.BitVecs("turns t", 64)
+    asked = [z.substitute(x, (value.arg(1), many)) for x in pieces(value.arg(0))]
+    given = [many == value.arg(1), *asked]
+    for q, (x, by, product) in quotients.items():  # q = x / by
+        given += [product == q * bv(by, q.size()), z.ULE(q, bv(((1 << q.size()) - 1) // by, q.size())), z.ULE(product, x), z.ULT(x - product, bv(by, q.size()))]
+    given += [m == z.If(z.ULE(x, y), x, y) for m, (x, y) in minima.items()]
+    # A turn t from 0 on: how far the carried values are by then, if of the steps of a group `kept` have moved its cursors
+    kept = [z.BitVec(f"kept{i}", 64) for i in range(len(d["groups"]))]
+    later = proofs.Outside(turn, known.atoms)
+    for p in d["phis"]:
+        first = known.atoms[p["first"]]
+        w = first.size()
+        fit = lambda x: x if w == 64 else z.ZeroExt(w - 64, x) if w > 64 else extract(w - 1, 0, x)  # noqa: E731, B023
+        x = first + bv(int(p["always"]), w) * fit(t)
+        later.atoms[p["first"]] = x if p["group"] < 0 else x + bv(turns.signed(int(p["unit"]), w), w) * fit(kept[p["group"]])
+    for j, p in widened(turn):  # `Cut` proves that they move like this in every turn
+        w = turn.nodes[p["first"]]["w"]
+        x = known.at(j, None) + bv(turns.signed(int(p["always"]), w)) * t
+        later.atoms[j] = x if p["group"] < 0 else x + bv(turns.signed(int(p["unit"]), w)) * kept[p["group"]]
+    steps = [z.ULE(k, bv(len(g["when"])) * t) for k, g in zip(kept, d["groups"])]
+    more = lambda where: (where.at(d["more"]["node"], None) == bv(1, 1)) == z.BoolVal(d["more"]["is"])  # noqa: E731
+    yield "how many", conj(*given, z.Not(conj(z.UGE(many, bv(1)), z.ULE(many, bv(LONGEST + 1)))))
+    require(all(p["group"] < 0 or p["first"] not in turn.below([d["more"]["node"]]) for p in d["phis"]), "data decides how often the loop turns")
+    yield "the last one", conj(*given, t == many - bv(1), more(later))
+    for i in d["free"]:
+        zero = lambda where: where.at(i, None) == bv(0, turn.nodes[i]["w"])  # noqa: E731, B023
+        yield f"free {i}", conj(*given, z.ULT(t, many), z.Not(zero(later)))
+
+    def edge(where, out, i):
+        """(the end of an area from which it grows from turn to turn: its lowest byte, or the one behind its highest; which of the two; how many bytes a turn adds)"""
+        x = d["targets"][i] if out else turn.streams[i]
+        up, root = x["up"] if out else x["stride"] > 0, where.at(x["root"], None)
+        return root + bv((0 if up else x["size"]) if out else x["lo"] if up else x["hi"]), up, x["size"] * len(x["vals"]) if out else abs(x["stride"])
+
+    def gap(where, x):
+        """How far the edges of the two areas are apart, or how far the input is ahead of the output"""
+        (a, up, _), (c, _, _) = edge(where, True, x["out"]), edge(where, not x["read"], x["with"])
+        return a - c if x["how"] == "behind" and not up else c - a
+
+    def holds(gap, x, size):
+        """What `Cut` wants to know about a pair: two conditions. `size(each)`: how many bytes some turns take that move on by `each` bytes"""
+        (_, up, each), (_, other_up, other) = edge(known, True, x["out"]), edge(known, not x["read"], x["with"])
+        if x["how"] == "behind":
+            return gap & bv(d["targets"][x["out"]]["size"] - 1) == bv(0), z.ULE(gap, -size(each))
+        far = gap + (bv(0) if up else size(each)) - (bv(0) if other_up else size(other))  # from the lowest byte of the one to the lowest byte of the other
+        return z.UGE(far, size(each)), z.UGE(-far, size(other))
+    # What all turns take has a name for each size of a turn: neither solver likes to compare products. What is known of them is asked once.
+    each = sorted({edge(known, out, i)[2] for out, some in ((True, d["targets"]), (False, turn.streams)) for i in range(len(some))})
+    both = sorted({x + y for x in each for y in each} - set(each))
+    sizes = {n: z.BitVec(f"size{n}", 64) for n in [*each, *both]}
+    size_facts = [conj(z.UGE(sizes[n], bv(1)), z.ULE(sizes[n], bv(1 << 63))) for n in each] + [sizes[x + y] == sizes[x] + sizes[y] for x in each for y in each if x <= y]
+    for i, c in enumerate(size_facts):
+        yield f"sizes {i}", conj(z.UGE(many, bv(1)), z.ULE(many, bv(LONGEST + 1)), z.Not(z.substitute(c, *((v, many * bv(n)) for n, v in sizes.items()))))
+    asked = [z.substitute(c, *((many * bv(n), v) for n, v in sizes.items())) for c in asked]
+    used, clock = set(), {"t", *(str(k) for k in kept)}
+    for i, x in enumerate(d["pairs"]):
+        if not x["ask"]:
+            continue
+        # First for all turns from the beginning. One of the values that the gap is a sum of is written as the gap minus the others: that is another name for it, and the solvers
+        # have to find out nothing about addresses. The conditions about other areas are left out, or Z3 comes to no end.
+        far, whole_gap = z.BitVec("gap", 64), z.simplify(gap(known, x), som=True)
+        c, f = next(((known.atoms[n], f) for n, f in single(turn, d["targets"][x["out"]]["root"], (turn.streams if x["read"] else d["targets"])[x["with"]]["root"], x["how"] == "behind" and not d["targets"][x["out"]]["up"])), (None, 0))
+        if c is None:  # two areas of one array: how far they are apart is a few cursors, and nothing else is in the way
+            far, renamed = whole_gap, [z.simplify(p, som=True) for p in asked]
+        else:
+            rest = z.simplify(whole_gap - bv(f) * c, som=True)
+            require(str(c) not in proofs.variables(rest), "two areas whose distance is no number of its own")
+            renamed = [z.simplify(z.substitute(p, (c, bv(f) * (far - rest))), som=True) for p in asked]
+        for what, goal in zip(("one", "two"), holds(far, x, sizes.get)):
+            some = [p for p in renamed if set(proofs.variables(p)) <= {*map(str, sizes.values()), *proofs.variables(far)} or x["how"] == "behind" and what == "one" and z.is_eq(p)]  # one condition asks for whole elements in all pairs
+            yield f"pair {i} in all, {what}", conj(*size_facts, *some, z.Not(goal))
+        # Then for one turn, wherever the cursors are. Areas that are apart: `inside` and `parts`. An output behind its input: from any gap that is large enough for all turns.
+        if x["how"] == "apart":
+            used |= {(True, x["out"]), (not x["read"], x["with"])}
+            continue
+        begin, moved = z.BitVec("gap", 64), z.simplify(gap(later, x) - gap(known, x), som=True)
+        require(set(proofs.variables(moved)) <= clock, "two areas that move for other reasons")
+        yield f"pair {i} moves", gap(later, x) != gap(known, x) + moved
+        for what, goal in zip(("one", "two"), holds(begin + moved, x, bv)):
+            yield f"pair {i} in a turn, {what}", conj(*holds(begin, x, lambda each: many * bv(each)), z.ULE(many, bv(LONGEST + 1)), z.ULT(t, many), *steps, z.Not(goal))
+    for out, i in sorted(used):  # what one turn touches lies in what all turns together may touch
+        (now, up, each), (first, _, _) = edge(later, out, i), edge(known, out, i)
+        moved, name = z.simplify(now - first, som=True), f"{'output' if out else 'stream'} {i}"
+        require(set(proofs.variables(moved)) <= clock, "an area that moves for other reasons")
+        yield f"{name} moves", now != first + moved
+        last = bv(each) * many - bv(each)  # where the last turn begins, if every step moves on
+        yield f"{name} inside", conj(z.UGE(many, bv(1)), z.ULE(many, bv(LONGEST + 1)), z.ULT(t, many), *steps, z.Not(z.ULE(moved if up else last + moved, last)))
+    # [a, a + m) and [b, b + n) are apart as `holds` puts it, with b - a = far. Then so are `part` bytes from a + u on and [b, b + n), if they lie inside. The same once more, with
+    # -far, for a part of the other area.
+    far, m, n, part, u = z.BitVecs("far m n part u", 64)
+    inside = [z.UGE(far, m), z.UGE(-far, n), z.UGE(part, bv(1)), z.ULE(part, m), z.ULE(u, m - part)]
+    yield "parts, one", conj(*inside, z.Not(z.UGE(far - u, part)))
+    yield "parts, two", conj(*inside, z.Not(z.UGE(u - far, n)))
+    # `Cut.clear`: parts of two areas that are apart have no byte in common
+    a, b, m, n, o, p = z.BitVecs("a b m n o p", 64)
+    yield "intervals", conj(z.UGE(b - a, m), z.UGE(a - b, n), z.ULT(o, m), z.ULT(p, n), a + o == b + p)
+
+
+def cut_entrance(text, spec, body):
+    return proofs.remembered(f"cut entrance {spec['name']}", [text, spec, body], lambda: solver.conclude(spec["name"], lambda: list(cut_entrance_queries(turn_of(text), spec, body)), {}, budget_ms=proofs.BUDGET_MS), HERE)
+
+
+def lanes_of(group, chunk):
+    """The steps that lie in the lanes of a vector, in the order of memory"""
+    some = list(range(FOUR * chunk, FOUR * (chunk + 1)))
+    return some[::-1] if group["reversed"] else some
+
+
+def whole_queries(turn, spec, code):
+    """i64 f(numbers, vals, stream0, ..): the masks of all groups come back, and `vals` gets what is written and what the carried values end with"""
+    d, _ = cut_of(turn)
+    streams, below = turn.streams, max(0, *(-s["lo"] for s in turn.streams))
+    require(spec["lanes"] == FOUR and len(streams) <= 4, "a block of another kind")
+    size = sum(o["size"] * len(o["vals"]) for o in d["targets"]) + 8 * sum(p["group"] >= 0 for p in d["phis"])
+    numbers, around, *pointers = z.BitVecs(" ".join(["numbers", "around", *(f"stream{i}" for i in range(len(streams)))]), 64)
+    areas = [I.Region("numbers", numbers, max(8 * len(spec["numbers"]), 8), word=8), I.Region("out", around, size + 2 * AROUND, writable=True, reads=((0, 0),))]
+    areas += [I.Region(f"stream{i}", pointers[i], below + max(s["hi"], 1), word=1, reads=((below + s["lo"], below + s["hi"]),)) for i, s in enumerate(streams)]
+    proof, states = run(code, spec["name"], dict(zip(ARGS, [numbers, around + bv(AROUND), *(p + bv(below) for p in pointers)])), areas)
+    (st,) = states
+    env, first = st.env, proof.start.env
+    given = {node: extract(turn.nodes[node]["w"] - 1, 0, first.initial("numbers", 8 * k, 8)) for k, node in enumerate(spec["numbers"])}
+    atoms, memo = {i: given.get(i, z.BitVec(f"node{i}", n["w"])) for i, n in enumerate(turn.nodes) if n["op"] == "sym"}, {}
+
+    def leaf(j, n):
+        if j in atoms:
+            return atoms[j]
+        if n["op"] == "load":
+            kind, k, at = turn.place(j)
+            require(kind == "first", "a load from somewhere else")
+            return first.initial(f"stream{k}", below + at, n["w"] // 8)
+        return None
+    value = lambda i: turn.value(Z3, i, leaf, memo)  # noqa: E731
+    known = [x == value(i) for i, x in given.items() if i not in atoms]  # numbers that the plugin makes of others in front, as this formula says
+    sane = lambda some: known + [z.ULT(value(turn.nodes[j]["a"][1]), bv(turn.nodes[j]["w"], turn.nodes[j]["w"])) for j in turn.counts(turn.below(some))]  # noqa: E731
+    whole = range(AROUND, AROUND + size)
+    require(set(whole) <= set(written(env, "out")), "something is left out")
+    proof.claim("nothing else", st, unchanged(env, "out", [k for k in written(env, "out") if k not in whole]))
+    rax = st.gpr[X.RAX]
+    bit, at = 0, AROUND
+    for i, g in enumerate(d["groups"]):
+        for chunk in range(len(g["when"]) // FOUR):
+            for step in lanes_of(g, chunk):
+                (x,) = proofs.narrow([extract(bit, bit, rax)])
+                proof.claim(f"group {i} step {step}", st, z.Implies(conj(*sane([g["when"][step]])), x == value(g["when"][step])))
+                bit += 1
+    if bit < 64:
+        proof.claim("no other bit", st, extract(63, bit, rax) == bv(0, 64 - bit))
+    for i, o in enumerate(d["targets"]):
+        for chunk in range(len(o["vals"]) // FOUR):
+            for step in lanes_of(d["groups"][o["group"]], chunk):
+                (x,) = proofs.narrow([env.read("out", at, o["size"])])
+                proof.claim(f"output {i} step {step}", st, z.Implies(conj(*sane([o["vals"][step]])), x == value(o["vals"][step])))
+                at += o["size"]
+    bits, bit = {}, 0  # where the mask of each group lies in the result
+    for i, g in enumerate(d["groups"]):
+        bits[i], bit = range(bit, bit + len(g["when"])), bit + len(g["when"])
+    for i, p in enumerate(d["phis"]):
+        if p["group"] >= 0:  # about the bits of the result, which were just proved to be those of the description
+            w = turn.nodes[p["first"]]["w"]
+            now = value(p["first"]) + bv(int(p["always"]), w)
+            for j in bits[p["group"]]:
+                now = now + z.ZeroExt(w - 1, extract(j, j, rax)) * bv(int(p["unit"]), w)
+            proof.claim(f"carried {i}", st, z.Implies(conj(*known), env.read("out", at, 8) == (z.ZeroExt(64 - w, now) if w < 64 else now)))
+            at += 8
+    return proof.queries()
+
+
+def whole(text, spec, code):
+    about = {"code": hashlib.sha256(code).hexdigest(), "lanes": spec["lanes"]}
+    return proofs.remembered(f"whole {spec['name']}", [text, spec, about["code"]], lambda: solver.conclude(spec["name"], lambda: whole_queries(turn_of(text), spec, code), about, budget_ms=proofs.BUDGET_MS), HERE)
+
+
+def steps_of(mask, kept, reverse):
+    """(the lane that is left in each place, how many places there are to move on), as the program does it: write, and move on if the bit says so"""
+    places, count = {}, 0
+    for step in range(FOUR):
+        lane = FOUR - 1 - step if reverse else step
+        places[count] = lane
+        count += (mask >> lane & 1) == kept
+    return places, count
+
+
+def places_table(size):
+    """The table that the machine code has to hold: 8 kinds of 16 rows, each with the lanes as numbers of 32 bits and the masks of the places"""
+    out = bytearray()
+    for kind in range(8):
+        kept, up, reverse = kind & 1, kind >> 1 & 1, kind >> 2
+        for mask in range(1 << FOUR):
+            row = [None] * FOUR
+            for at, lane in steps_of(mask, kept, reverse)[0].items():
+                row[at if up else FOUR - 1 - at] = lane
+            each = size // 4
+            for lane in row:
+                for j in range(each):
+                    out += (0 if lane is None else lane * each + j).to_bytes(4, "little")
+            for lane in row:
+                out += (b"\0" if lane is None else b"\xff") * size
+    return bytes(out)
+
+
+class Masked(I.RegionEnv):
+    """Memory whose region `out` may only be touched by masked stores. For the model such a store reads its whole operand and writes back what it does not change, and that would
+    be the same as a load, a blend and a store, which another thread could see, or a page without access. The processor does not touch what the mask leaves out."""
+
+    def fork(self):
+        other = super().fork()
+        other.__class__, other.code = Masked, self.code
+        return other
+
+    def _check(self, st, r, delta, n, align, ip, write):
+        super()._check(st, r, delta, n, align, ip, write)
+        require(r.name != "out" or self.code[ip].mnemonic in (M.VPMASKMOVD, M.VPMASKMOVQ, M.VMASKMOVPS, M.VMASKMOVPD), f"an output is touched by something else than a masked store at {ip:#x}")
+
+
+def four_queries(size, kept, up, reverse, code, masks=tuple(range(1 << FOUR))):
+    """i64 f(vals, to, mask) for each mask by itself, so that every address is a constant. `to` is the place of the first step; an output that grows downwards goes on below it."""
+    require(size in (4, 8), "elements of another size")
+    program, out, first = I.Program(code), [], AROUND + (0 if up else size * (FOUR - 1))
+    for m in masks:
+        vals, around = z.BitVecs("vals around", 64)
+        areas = [I.Region("vals", vals, FOUR * size, word=size), I.Region("out", around, FOUR * size + 2 * AROUND, writable=True)]
+        proof = I.Bounded(program, f"mask {m:04b}", dict(zip(ARGS, [vals, around + bv(first), bv(m)])), areas)
+        env = Masked(proof, list(proof.start.env.regions.values()))
+        env.code, proof.start.env = program.ins, env
+        env.regions["stack"] = I.Region("stack", proof.entry[X.RSP] - bv(1016), 1016, writable=True, align=16, unset=lambda d: True)
+        (st,) = proof.paths()
+        env, (places, count) = st.env, steps_of(m, kept, reverse)
+        at = {k: first + size * (k if up else -k) for k in places}
+        proof.claim("count", st, st.gpr[X.RAX] == bv(count if up else -count))
+        for k, lane in places.items():
+            proof.claim(f"place {k}", st, env.read("out", at[k], size) == env.initial("vals", size * lane, size))
+        mine = {a + j for a in at.values() for j in range(size)}
+        proof.claim("nothing else", st, unchanged(env, "out", [k for k in written(env, "out") if k not in mine]))
+        out += [(f"mask {m:04b} {what}", q) for what, q in proof.queries()]
+    return out
+
+
+FOURS = re.compile(r"pare_dynout_four_([48])_(yes|no)(up|down)(fwd|rev)_\w+")
+
+
+def four(name, code):
+    size, kept, up, way = FOURS.fullmatch(name).groups()
+    require(places_table(int(size)) in code, "the table is not in the machine code")
+    about = {"code": hashlib.sha256(code).hexdigest()}
+    return proofs.remembered(f"four {name}", about["code"], lambda: solver.conclude(name, lambda: four_queries(int(size), kept == "yes", up == "up", way == "rev", code), about, budget_ms=proofs.BUDGET_MS), HERE)
+
+
+def four_name(o, group):
+    """What a piece that writes this output is called, up to the processor that it is made for. The name says what is proved of it: a piece for another output would be proved, and wrong."""
+    return f"pare_dynout_four_{o['size']}_{'yes' if o['kept'] else 'no'}{'up' if o['up'] else 'down'}{'rev' if group['reversed'] else 'fwd'}_"
+
+
+# -- D0, asked and remembered -------------------------------------------------------------------------------------------------
+
 def check(contract, about, text):
     """(evidence, None) or (None, why not)"""
     machine.quiet()
@@ -339,7 +812,7 @@ def check(contract, about, text):
         if why := undefined(contract):
             raise No("undef or poison: " + "; ".join(why[:2]))
         with verify.one_builder():
-            facts = Check(contract, about, text).run()
+            facts = (Cut if about.get("mode") == "partition" else Check)(contract, about, text).run()
         r = r.settled()
         problems = [p for p in r.check().problems if p not in r._child_problems()]
         if problems:

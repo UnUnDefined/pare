@@ -12,11 +12,12 @@ planned if everything in `dynout_proofs.py` that its kind needs is proved:
   copy     the turn, the conditions in front, the two moves of 16 bytes, the kernel for copies within one area
   blocks   the two moves of 16 bytes, and with --longest the kernel for blocks. There is no turn to be proved: what stands there is
            llvm.memcpy or llvm.memmove, and the same bytes are copied
+  partition  the turn, the conditions in front, a turn without its stores, and a piece for each output that puts four elements side by side
 
 and if it pays, which nobody can know for sure: it depends on the data. docs/wave_g_t3_dynout_report.md has the times. Copies of areas that may overlap
 are planned with --copies only, as in `planner.py`: LLVM has vectors for them, which are better for some lengths and distances.
 
-EVIS_DYNOUT_COMPACT, EVIS_DYNOUT_COPIES and EVIS_DYNOUT_BLOCKS, 0 or 1, say which kinds are planned, as for `moving` in evis_opt/vec.py. There a kind that nobody names is
+EVIS_DYNOUT_COMPACT, EVIS_DYNOUT_COPIES, EVIS_DYNOUT_BLOCKS and EVIS_DYNOUT_PARTITION, 0 or 1, say which kinds are planned, as for `moving` in evis_opt/vec.py. There a kind that nobody names is
 off. Here nothing changes if they are not set, because whoever calls this planner has asked for all kinds. Each row says what was set.
 
 What comes out are `OptCandidate`s for the arbiter, or by `entries` lines of a plan without one.
@@ -43,12 +44,15 @@ from pare_contract import region as regions, schema  # noqa: E402
 from pare_opt_x86_ext import dynout_isa, dynout_proofs, kernels, machine, planner, proofs, turns  # noqa: E402
 from pare_opt_x86_ext.machine import M  # noqa: E402
 
-SWITCHES = {"compact": "EVIS_DYNOUT_COMPACT", "expand": "EVIS_DYNOUT_COPIES", "copy": "EVIS_DYNOUT_COPIES", "blocks": "EVIS_DYNOUT_BLOCKS"}
+SWITCHES = {"compact": "EVIS_DYNOUT_COMPACT", "expand": "EVIS_DYNOUT_COPIES", "copy": "EVIS_DYNOUT_COPIES", "blocks": "EVIS_DYNOUT_BLOCKS", "partition": "EVIS_DYNOUT_PARTITION"}
 APART = 4  # instructions that ask whether two areas are apart
 LATCH = 2  # counting and jumping, once for each block
 CURSOR = 1  # moving on, once for each eight elements
 CALL = 20  # instructions of a call of memcpy for a few bytes: the call, asking for the length, the moves, the way back
 ASKS = 2  # comparisons with their jumps in front of each block that is copied: fewer than 32 bytes? At least 16? See `lengthFirst` in the plugin
+PAIR = 6  # uops that ask whether two areas of a partition are apart, counted in the machine code of eight loops
+CUT_LEAST = 2  # turns of a partition from which its fast loop pays. That is measured: glidesort is faster with 2 than with 8, 16 or 32
+HEAVY = 24, 32  # `HEAVY_ENTRY` and `HEAVY_TURNS` of the arbiter, which lets a loop with a dear entry go only if it makes many turns. A partition says so by itself, and is not refused
 HOOK = {"optimizer_early": "OptimizerEarly", "vectorizer_start": "VectorizerStart"}
 MOVES = (M.VMOVDQU, M.VMOVDQA, M.VMOVUPS, M.VMOVAPS, M.VMOVUPD, M.VMOVAPD, M.VMOVD, M.VMOVQ, M.MOV)
 NOT_PROVED = ["areas with `ask` false are apart, and with slack nobody has written to the output yet: LLVM's analyses in the plugin", "that LLVM compiles these pieces in their new place as it did alone",
@@ -149,6 +153,13 @@ def price(x, turn, spec, codes, slack=False, longest=0, parsed=None):
         return dataclasses.replace(first, min_turns=max(16, 2 * first.breakeven))
     w, code = spec["lanes"], codes[spec["name"]]
     t = parsed if parsed is not None else turns.Turn(d["text"])
+    if mode == "partition":  # one turn stays one turn, and every piece runs once for four of its steps
+        about, _ = dynout_proofs.cut_of(t)
+        each = LATCH + spent(code, STREAMS[:len(t.streams)], R.RSI)
+        each += sum((CURSOR + spent(codes[n], (R.RDI, R.RSI, R.RDX), R.RDI)) * (len(o["vals"]) // w) for n, o in zip(spec["units"], about["targets"], strict=True))
+        entry = LANES_ENTRY + PAIR * sum(x["ask"] for x in about["pairs"])
+        size = round((each + entry + x["steps"]) * BYTES_PER_INSTRUCTION)
+        return CostVector(x["steps"], each, entry, 0, HEAVY[1] if entry > HEAVY[0] else CUT_LEAST, size, False, short_exit_uops=LENGTH_TEST + 2, inline_bytes=size, helper_bytes=sum(len(dynout_proofs.places_table(k)) for k in {o["size"] for o in about["targets"]}))
     each = LATCH + spent(code, STREAMS[:len(t.streams)], R.RSI if mode == "compact" else None)
     if mode == "compact":
         each += sum(CURSOR + spent(codes[n], (R.RDI, R.RSI, R.RDX), R.RDI) for n in spec["slack" if slack else "units"])
@@ -168,6 +179,8 @@ def width(x, turn, codes, force=None):
     if not costs:
         return None
     each = {w: c.kernel_uops_per_turn for w, (_, c) in costs.items()}
+    if x["mode"] == "partition":  # nothing in the loop is a guess before, and nothing is one afterwards
+        return next((c for w, c in costs.items() if force in (w, "any") or force is None and 1.25 * each[w] <= x["steps"]), None)
     if force not in (None, "any"):
         return costs.get(force)
     text = parsed.d
@@ -224,6 +237,11 @@ def needed(x, turn, spec, codes, enter, longest):
     if mode == "blocks":
         return [("pair", (b["name"], codes[b["name"]])) for b in turn["blocks"]] + [("wide", ())] * bool(longest)
     head = spec["entrance_slack" if x["fresh"] else "entrance"]
+    if mode == "partition":
+        about, _ = dynout_proofs.cut_of(dynout_proofs.turn_of(text))
+        if len(spec["units"]) != len(about["targets"]) or not all(n.startswith(dynout_proofs.four_name(o, about["groups"][o["group"]])) for n, o in zip(spec["units"], about["targets"])):
+            raise ValueError("pieces for other outputs")
+        return [("cut_entrance", (text, head, enter[head["name"]])), ("whole", (text, spec, codes[spec["name"]]))] + [("four", (n, codes[n])) for n in spec["units"]]
     out = [("entrance", (text, head, enter[head["name"]], x["fresh"]))]
     if mode == "copy":
         return out + [("pair", (spec["name"], codes[spec["name"]])), ("overlapping", ())]
@@ -303,7 +321,7 @@ def make(contracts, survey, workers=None, only=None, force=None, copies=False, l
         more = {**{k: row[k] for k in ("function", "header", "source", "turn", "mode", "slack", "lanes", "cost", "steps", "forks", "turn_proof", "proofs")}, "module": m.get("module", ""), "not_proved_here": NOT_PROVED}
         proof = hashlib.sha256(json.dumps(more, sort_keys=True).encode()).hexdigest()
         evidence[proof] = more
-        params = {"lanes": row["lanes"], "width": row["lanes"], "turn_sha256": x["turn"], "min": cost.min_turns,
+        params = {"lanes": row["lanes"], "width": row["lanes"], "turn_sha256": x["turn"], "min": CUT_LEAST if x["mode"] == "partition" else cost.min_turns,
                   "dynout": {"mode": x["mode"], **({"slack": True} if x["fresh"] else {}), **({"longest": longest} if x["mode"] == "blocks" and longest else {})}}
         candidates.append(OptCandidate("evis_vec", "lanes", more["module"], x["function"], HOOK[hook], m["functions"][x["function"]], x["header"], row["turn_proof"]["region"], row["turn_proof"]["contract"],
                                        params, cost, proof, more, loops.facts(x["function"], hook, x["header"], data_exit=False)))
@@ -340,7 +358,7 @@ def main(argv):
     print(f"{sum('turn' in r for r in rows)} loops with a cursor or a copy, {len(candidates)} planned")
     for r in rows:
         if not r["why"]:
-            print(f"  {r['mode']:7} {r['lanes']:2} turns at once, {r['cost']:5.2f} instructions for {r['steps']:3} steps  {r['function'][-60:]} {r['header']}  {r['source'][-50:]}")
+            print(f"  {r['mode']:9} {r['lanes']:2} {'steps' if r['mode'] == 'partition' else 'turns'} at once, {r['cost']:5.2f} instructions for {r['steps']:3} steps  {r['function'][-60:]} {r['header']}  {r['source'][-50:]}")
     for k, n in collections.Counter(r["why"] for r in rows if r["why"]).most_common():
         print(f"{n:6} {k}")
 
