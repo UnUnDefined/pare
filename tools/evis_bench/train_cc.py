@@ -19,8 +19,9 @@ Programs are built, counted and timed by the code of val_fresh.py, so the number
 orders of the functions, against the same command line through bin/evis-cc and bin/evis-c++. What `wall`, `wall64`, `count` and `admit` are stands there.
 That code runs here as a second copy of the module with another cache, so nothing that happens here is in the cache or the ledger of Val-Fresh.
 
-Everything that is downloaded or built is in ~/.cache/evis-train-cc (EVIS_TRAIN_CC_CACHE names another place). EVIS_KEEP=DIR keeps the contracts, surveys and
-plans of every file that evis compiles in this run. A program that is in the cache already is not compiled again: use an empty cache to see them all.
+Everything that is downloaded or built is in ~/.cache/evis-train-cc (EVIS_TRAIN_CC_CACHE names another place). Contracts, surveys and plans stay in keep/
+under that cache. EVIS_KEEP=DIR selects another directory, and EVIS_KEEP=0 or an empty value disables saving. Missing surveys for cached builds are regenerated once.
+In run JSON, plain_functions and evis_functions give up to twelve functions per arm, with self Ir and its fraction of the arm's full count.
 
 The return code of `run` is 1 if a result differs in one bit, 3 if evis could not do its work (no plugin, a refused plan, not a single change), else 0.
 """
@@ -60,14 +61,27 @@ def cache():
     return Path(os.environ.get("EVIS_TRAIN_CC_CACHE") or Path.home() / ".cache/evis-train-cc")
 
 
+def keep_dir():
+    keep = os.environ.get("EVIS_KEEP", str(cache() / "keep"))
+    return Path(keep).resolve() if keep not in ("", "0") else None
+
+
 def machinery():
     """val_fresh.py once more, as a module of our own: it looks up `cache` and `archive` when it needs them, and here gets those of this file."""
     spec = importlib.util.spec_from_file_location("evis_bench._train_cc_machinery", HERE / "val_fresh.py")
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
-    theirs = m.evis_environment
+    environment = m.evis_environment
+
+    def evis_environment(plugin, workers):
+        env = {**environment(plugin, workers), "EVIS_DISCOVERY_MODE": "compile"}
+        if keep := keep_dir():
+            keep.mkdir(parents=True, exist_ok=True)
+            env["EVIS_KEEP"] = str(keep)
+        return env
+
     m.cache, m.archive = cache, archive
-    m.evis_environment = lambda plugin, workers: {**theirs(plugin, workers), "EVIS_DISCOVERY_MODE": "compile", **({"EVIS_KEEP": os.environ["EVIS_KEEP"]} if os.environ.get("EVIS_KEEP") else {})}
+    m.evis_environment = evis_environment
     return m
 
 
@@ -126,8 +140,39 @@ Failed = vf.Failed
 
 # -- programs -----------------------------------------------------------------------------------------------------------------
 
+def replay_surveys(name, row, flavour, plugin, workers):
+    """Regenerate missing diagnostics in a scratch build using the same per-source jobs and worker budget."""
+    with tempfile.TemporaryDirectory(dir=cache()) as d:
+        jobs = vf.cc_tasks(name, row, flavour, plugin, SOURCES, Path(d))
+        tasks = [task for _, task in sorted(jobs, key=lambda j: j[0])]
+        if workers <= 1:  # programs() already has one worker per build
+            for task in tasks:
+                task(1)
+        else:
+            with vf.cc_pool(workers) as pool:
+                pool.run(tasks)
+
+
 def program(name, row, flavour, plugin=None, workers=1):
-    return vf.cc_program(name, row, flavour, plugin, workers, SOURCES)
+    def build():
+        return vf.cc_program(name, row, flavour, plugin, workers, SOURCES)
+
+    if not plugin or not (keep := keep_dir()):
+        return build()
+
+    # Preserve the original cache key and binary. A rebuild in a different checkout can change Ir.
+    entry = vf.cc_entry(name, row, flavour, plugin, SOURCES)
+    saved = keep / ".builds" / name / Path(entry).name
+    if saved.is_file():
+        return build()
+    with vf.alone(f"surveys-{name}-{saved.name}"):
+        cached = (cache() / entry / ".ready").is_file()
+        p = build()
+        if cached and not saved.is_file():
+            replay_surveys(name, row, flavour, plugin, workers)
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        saved.touch()
+        return p
 
 
 def programs(rows, flavours, plugin=None, workers=1):
@@ -164,13 +209,23 @@ def verdict(row):
     return out
 
 
+def profile(program, name, row, inputs):
+    """Self costs by function, excluding the inclusive costs on call edges."""
+    text, said = vf.callgrind(program, name, inputs, "--dump-instr=yes", "--compress-pos=no")
+    # Use the same full count as vf.counted, including all functions beyond the top twelve.
+    total = re.search(r"^(?:summary|totals): (\d+)", text, re.M)
+    if not total or not int(total[1]):
+        raise Failed(f"{name}: no positive Ir total in Callgrind output")
+    share = vf.shares(stubs_named(text), vf.owner(row, SOURCES), functools.partial(vf.stacks, program.folder / "workloads"))
+    return share, said, int(total[1])
+
+
 def admit(a, manifest, rows):
     built, inputs = programs(rows, ("wall", "admit"), workers=a.workers), data(manifest)
 
     def count(name):
-        p = built[name, "admit"]
-        text, said = vf.callgrind(p, name, inputs, "--dump-instr=yes", "--compress-pos=no")
-        return name, vf.shares(stubs_named(text), vf.owner(rows[name], SOURCES), functools.partial(vf.stacks, p.folder / "workloads")), said
+        share, said, _ = profile(built[name, "admit"], name, rows[name], inputs)
+        return name, share, said
     with ThreadPoolExecutor(max(1, a.workers)) as pool:
         counts = {n: (s, said) for n, s, said in pool.map(count, rows)}
     out, wrong = {}, []
@@ -203,6 +258,19 @@ def admit(a, manifest, rows):
 
 
 # -- run ----------------------------------------------------------------------------------------------------------------------
+
+def profiled_count(program, name, row, inputs):
+    """Like vf.counted, with a separate cache because old counts have no function data."""
+    key = vf.digest(program.about()["sha256"], str(inputs), vf.versions()["valgrind"])[:32]
+
+    def make(out):
+        share, said, total = profile(program, name, row, inputs)
+        functions = [{"name": fn, "ir": ir, "share": ir / total} for fn, ir in share["functions"] if ir]
+        (out / "count.json").write_text(json.dumps({"ir": total, "result": said, "functions": functions}))
+
+    folder = vf.entry(f"profiles/{key}-{name}", make)
+    return json.loads((folder / "count.json").read_text())
+
 
 def compare(a, name, row, old, new, inputs, cpu, place):
     """The clock for one workload"""
@@ -239,7 +307,7 @@ def run(a, manifest, rows, build=programs):
     print(f"evis programs: {time.monotonic() - start:.0f} s", flush=True)
     out, wrong, errors = {}, [], []
     with ThreadPoolExecutor(max(1, a.workers)) as pool:
-        jobs = {(n, arm): pool.submit(vf.counted, built[n, "count"], n, inputs) for n in rows for arm, built in (("plain", old), ("evis", new))}
+        jobs = {(n, arm): pool.submit(profiled_count, built[n, "count"], n, w, inputs) for n, w in rows.items() for arm, built in (("plain", old), ("evis", new))}
     for n, w in rows.items():
         r = out[n] = {k: w[k] for k in ("lang", "domain", "library")} | {"changes": capabilities(new[n, flavours[1]])}
         try:
@@ -247,7 +315,7 @@ def run(a, manifest, rows, build=programs):
         except (Failed, subprocess.TimeoutExpired) as e:
             wrong.append(f"{n}: {str(e)[-500:]} (count)")
             continue
-        r.update(plain_ir=x["ir"], evis_ir=y["ir"], result=x["result"])
+        r.update(plain_ir=x["ir"], evis_ir=y["ir"], result=x["result"], plain_functions=x["functions"], evis_functions=y["functions"])
         if not x["result"] == y["result"] == w["expected_checksum"]:
             wrong.append(f"{n}: plain computes {x['result']}, evis {y['result']}, the manifest says {w['expected_checksum']} (count)")
     print(f"counted: {time.monotonic() - start:.0f} s", flush=True)
