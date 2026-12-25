@@ -625,9 +625,11 @@ class Exact(unittest.TestCase):
 
     def test_one_wrong_bit_would_be_noticed(self):
         """The comparison above, with one bit of one folding constant changed in the finished library: x^(512 + 64) for the CRC-32
-        of zip, computed here by the other implementation in this repository."""
-        from pare_x86_math_synth import gf2_math as gf2
-        k = gf2.bit_reverse(gf2.x_pow_mod(575, 1 << 64 | gf2.bit_reverse(0xEDB88320, 64)), 64).to_bytes(8, "little")
+        of zip, computed here once more, without the plugin."""
+        k = 1 << 63  # 1 as a polynomial whose highest power is bit 0, then 575 times x, modulo the polynomial
+        for _ in range(575):
+            k = k >> 1 ^ (0xEDB88320 if k & 1 else 0)
+        k = k.to_bytes(8, "little")
         code, d = FIX["lowered"].read_bytes(), WORK / "wrong_bit"
         self.assertGreaterEqual(code.count(k), 1)
         self.assertNotIn(k, FIX["plain"].read_bytes())

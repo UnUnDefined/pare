@@ -692,7 +692,7 @@ def against_model(part=(0, 1), count=2, seed=0, timeout=280):
     bytes, runs them in x86-model and accepts the result by `refl` or not. `antt-core` checks again."""
     from pare_x86_audit import isa_x86model_check as formal
     from pare_x86_core import model_check
-    from pare_x86_model_engine.antt_runner import run_antt_project
+    from pare_x86_core.antt_runner import run_antt_project
     cases, machine, good, bad = model_cases()[part[0]::part[1]], model_check.Machine(), {}, {}
     try:
         for i, c in enumerate(cases):

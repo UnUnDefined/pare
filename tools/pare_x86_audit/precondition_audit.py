@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""May a hand-written kernel stand in for this loop? Every precondition of the kernel against the contract of the loop.
+"""May a kernel of the plugin stand in for this loop? Every precondition of the kernel against the contract of the loop.
 
     python3 -B tools/pare_x86_audit/precondition_audit.py [build ...]     (after `binary_check.py build`)
 
@@ -13,13 +13,14 @@ A theorem about a kernel starts with hypotheses. They have to come from somewher
   missing      not known, and nothing the contract has could decide it
   impossible   the solvers prove the opposite
 
-The kernels:
-  adx_add_carry    250 bytes with a theorem in AnTT, `AdxAddCarryFull.antt`. Its hypotheses are the list below
-  avx2_search      `loopsynth.synth_avx2_ascii_mask`, mode find_first_mismatch. Proved by solvers, no theorem in AnTT
-  crc_fold         `math_synth.synth_pclmul_crc32_reflected`, 128 bytes a turn. The same
-  lz77_copy        `codec_opt.synth_lz77_copy_avx2(dst, dist, len)`. The same. It takes care of overlapping by itself
+The kernels, all of them shipped. Both solvers prove them for every length:
+  mul_acc      `kMulAcc`, y += x * m + carry in 64-bit limbs (pare_opt_x86/limbs.py). y and x are the same or apart
+  scan         `kScan` with the class of a set of bytes (pare_opt_x86/proofs.py). It reads no page that the loop does not read
+  crc_fold     the fold for the polynomial of the loop, 64 bytes a turn (pare_opt_x86/proofs.py)
+  lz77_copy    `kCopy`(dst, dist, len) (pare_x86_core/lz77_copy.py). It takes care of overlapping by itself
 
-Hypotheses that no loop can say anything about are not counted for each region, but listed in GIVEN.
+What no loop can say anything about is not counted: that LLVM hands the values over in the registers that the inline
+assembly asks for, and that the registers it declares as changed are free.
 """
 import collections
 import ctypes
@@ -39,20 +40,12 @@ if str(ROOT / "tools") not in sys.path:
 
 import z3  # noqa: E402
 from pare_contract import census, recognize, schema, verify  # noqa: E402
+from pare_opt_x86 import kernels  # noqa: E402
 from pare_x86_audit import binary_check  # noqa: E402
+from pare_x86_core import elf  # noqa: E402
 
 PROVED, LLVM, FORM, GUARD, MISSING, NEVER = "proved", "LLVM", "form", "guard", "missing", "impossible"
 TOP = (1 << 47) - 4096  # Linux maps no page of a program at or above this address (4-level paging)
-
-GIVEN = {  # hypothesis of adx_add_carry_full_correct: where it comes from
-    "Flat64 r0": "64-bit mode, no LA57, no LASS, no address tagging, no shadow stack: the operating system. LA57 is a real restriction: with 5-level paging the theorem says nothing",
-    "base + 250 < 2^47, rip = base": "the loader and the call instruction",
-    "rdi, rsi, rdx, rcx hold dst, src, len, carryIn": "the System V calling convention, that is the compiler that emits the call",
-    "ValidQwordAddr sp, Readable8 w sp": "rsp is 8 modulo 16 after a call, and the call has just written there",
-    "SlotApart dst len sp": "a return address is not inside memory that Rust code may write to. Follows from the safety of the program, not from the loop",
-    "read64 mem0 sp = retAddr, ValidCodeAddr retAddr": "the call instruction",
-}
-
 
 @dataclasses.dataclass
 class Need:
@@ -270,31 +263,6 @@ def covered(site, what, accesses, how):
     return Need(f"{what} is {how}", PROVED if ok else MISSING, "the loop itself touches every byte of it" if ok else "the loop does not touch all of it")
 
 
-def aligned(site, what, access, to):
-    """An access that LLVM calls aligned is undefined behaviour at another address."""
-    b, says = site.b, site.c["effects"][access.effect]["align"]
-    bits = lambda n: b.eq(b.ext(access.start, 0, n), b.const(n, 0)) if n else b.const(1, 1)  # noqa: E731
-    return site.decide(f"{what} is {to}-aligned", bits(to.bit_length() - 1), f"the load or store in the source is `align {says}`", bits(says.bit_length() - 1),
-                       guard=f"{site.show(access.start)} % {to} == 0")
-
-
-_short = {}
-
-
-def one_compare(stride):
-    """`dst <= src || src + size <= dst` is the same as one unsigned comparison, `dst - src - 1 >= size - 1`, for blocks below
-    TOP that are not empty. Both directions, both solvers."""
-    if stride not in _short:
-        b, stats = verify.Builder(), verify.Stats()
-        dst, src, n, one, top = b.sym("dst", 64), b.sym("src", 64), b.sym("n", 64), b.const(64, 1), b.const(64, TOP)
-        size = b.scale(n, stride)
-        two = b.or_(b.ule(dst, src), b.ule(b.add(src, size), dst))
-        single = b.ule(b.sub(size, one), b.sub(b.sub(dst, src), one))
-        known = [b.ule(dst, top), b.ule(src, top), b.ule(n, b.const(64, TOP // stride)), b.inv(b.eq(n, b.const(64, 0)))]
-        _short[stride] = verify.prove(b, known + [single], two, stats) and verify.prove(b, known + [two], single, stats)
-    return _short[stride]
-
-
 def relation(site, store, load):
     for d in site.c["footprint"]["dependences"]:
         if store.effect in d["stores"] and load.effect in d["others"]:
@@ -307,18 +275,17 @@ def scoped(site, store, load):
     return all(site.c["effects"][a.effect].get("per_iteration_noalias_metadata") for a in (store, load))
 
 
-def no_clobber(site, dst, src):
-    """Hypothesis NoClobber: dst <= src, or dst at or above the end of src."""
-    b, n, name = site.b, site.elements, "dst <= src or src + 8 * len <= dst"
+def same_or_apart(site, dst, src):
+    """The two cases that the proof of `mul_acc` has."""
+    b, n, name = site.b, site.elements, "dst == src or the two are apart"
     if relation(site, dst, src) == "no_alias":
         return Need(name, LLVM, "the two buffers are different objects")
     if n is None:
         return Need(name, MISSING, "the length is not known")
-    if not one_compare(src.stride):
-        raise AssertionError("the short form of the overlap test is not equivalent")
-    goal = b.or_(b.ule(dst.start, src.start), b.ule(b.add(src.start, b.scale(n, src.stride)), dst.start))
+    size = b.scale(n, src.stride)
+    goal = b.any([b.eq(dst.start, src.start), b.ule(b.add(src.start, size), dst.start), b.ule(b.add(dst.start, size), src.start)])
     known = bounded(site, [dst, src]) + [b.inv(b.eq(n, b.const(64, 0)))]
-    text = f"(dst - src - 1) as usize >= {src.stride} * len - 1, where dst = {site.show(dst.start)}, src = {site.show(src.start)}, len = {site.show(n)}"
+    text = f"dst == src || src + {src.stride} * len <= dst || dst + {src.stride} * len <= src, where dst = {site.show(dst.start)}, src = {site.show(src.start)}, len = {site.show(n)}"
     why = "the contract says " + ("same object" if relation(site, dst, src) == "same_object" else "may alias")
     if scoped(site, dst, src):
         why += "; LLVM's IR has !noalias here, the contract does not use it"
@@ -351,11 +318,6 @@ def step_of(stores, loads):
     return max(max(there + a.bytes for there, _, a in places if a.order < s.order) - here for here, s, _ in places)
 
 
-def carry_in(site):
-    b, first = site.b, site.loop.value(site.loop.phis[site.v.state[0]]["init"], {})
-    return site.decide("the incoming carry is 0 or 1", b.ule(first, b.const(first.w, 1)), "its value before the loop")
-
-
 def feature(site, *names):
     on = set(site.c["metadata"]["target"]["enabled"])
     lacks = [n for n in names if n not in on]
@@ -369,61 +331,52 @@ def results(site):
 
 # -- the kernels ------------------------------------------------------------------------------------------
 
-def adx_add_carry(site, m):
-    v, store = site.v, site.v.stores[0]
-    same = [a for a in v.loads if a.start is store.start or site.proves(site.b.eq(a.start, store.start))]
+def mul_acc(site, m):
+    v, b, store = site.v, site.b, site.v.stores[0]
+    same = [a for a in v.loads if a.start is store.start or site.proves(b.eq(a.start, store.start))]
     others = [a for a in v.loads if a not in same]
-    wrong = "" if m.detail["operation"] == "x + y + carry" else f"it computes {m.detail['operation']}"
+    wrong = "" if m.detail["operation"] in ("y + x * m + carry", "x + y * m + carry") else f"it computes {m.detail['operation']}"
     if m.detail["limb_bits"] != 64 or store.stride != 8:
         wrong = wrong or f"limbs of {m.detail['limb_bits']} bits, {store.stride} bytes apart"
-    if not wrong and (not same or len(others) != 1):
-        wrong = "the sum goes to a third buffer, the kernel adds in place"
-    needs = [nothing_else(site), *runs_through(site), *some_element(site), carry_in(site), results(site), feature(site, "adx")]
+    if not wrong and (not same or len(others) != 1 or others[0] is not v.loads[0 if m.detail["operation"].startswith("y") else 1]):
+        wrong = "the kernel adds in place, and multiplies the other number"
+    # the factor that does not come from the loop, 64 bits made wider
+    factors = {a.id: a for t in verify._closure([store.value, v.step.next[v.state[0]]]) if t.op == "mul" and t.w == 128 for a in t.args if not v.uses(a)}
+    if not wrong and len(factors) != 1:
+        wrong = "not one factor for all limbs"
+    needs = [nothing_else(site), *runs_through(site), *some_element(site), results(site), feature(site, "adx", "bmi2")]
     blocks = [("dst", [store], "writable"), *[(n, [a], "readable") for n, a in zip(("src", "src2"), others or v.loads)]]
     for name, accesses, how in blocks:
-        needs += [aligned(site, name, accesses[0], 8), below(site, name, accesses), covered(site, name, accesses, how)]
-    needs += [no_clobber(site, store, a) for a in others]
+        needs += [below(site, name, accesses), covered(site, name, accesses, how)]
+    needs += [same_or_apart(site, store, a) for a in others]
     first = site.loop.value(site.loop.phis[v.state[0]]["init"], {})
-    return wrong, needs, {"dst": store.start, "src": (others or same)[0].start, "carry": first}
+    return wrong, needs, {"dst": store.start, "src": (others or same)[0].start, "carry": first, **{"factor": f for f in factors.values() if len(factors) == 1}}
 
 
-def avx2_search(site, m):
-    v, b = site.v, site.b
+def scan(site, m):
+    v = site.v
     load = v.loads[0]
     wrong = "" if m.detail["direction"] == "forward" and load.stride == 1 else "it searches backwards"
     if not wrong and stop_set(m) is None:
-        wrong = "the byte is only known at run time, the kernel has a constant set"
-    if not wrong:
-        try:
-            _search_kernel(stop_set(m))
-        except ValueError:
-            wrong = "the kernel has no tables for this set of bytes"
+        wrong = "the byte is only known at run time, the audit takes a constant set"
+    if not wrong and len(stop_set(m)) in (0, 256):
+        wrong = "there is nothing to look for"
     needs = [nothing_else(site)]
     if site.elements is None:
         needs.append(Need("the length is known before the loop", MISSING, "only a byte that is found ends the loop"))
-        length = None
     else:
         needs.append(Need("the length is known before the loop", FORM, f"len = {site.show(site.elements)}"))
         needs += [site.decide("the count is right", t, "LLVM's count holds under a condition") for t in site.needs_first]
-        length = site.elements
-    # The loop stops at the byte. The kernel looks at up to 31 bytes more, so somebody has to say that they are there.
-    sizes = [o.get("dereferenceable", 0) for i, o in enumerate(site.c["objects"]) if i == site.c["effects"][load.effect]["object"]]
-    fact = "the loop only shows the bytes up to the one it finds. The contract has no size for the slice"
-    whole = length is not None and sizes and sizes[0] and site.proves(b.eq(load.start, load.base)) and site.proves(b.ule(length, b.const(64, sizes[0])))
-    needs.append(Need("[ptr, ptr + len) is readable", PROVED if whole else MISSING, "the object is large enough" if whole else fact))
-    needs.append(Need("ptr + len does not wrap", PROVED if whole or length is not None and site.proves(b.ule(load.start, b.add(load.start, length))) else MISSING,
-                      "" if whole else "follows if the slice is one object, which the contract does not say"))
-    needs += [results(site), feature(site, "avx2", "bmi")]
-    return wrong, needs, {"ptr": load.start}
+    return wrong, [*needs, results(site), feature(site, "avx2", "bmi", "bmi2")], {"ptr": load.start}
 
 
 def crc_fold(site, m):
     v, d = site.v, m.detail
     block = recognize.consecutive(site.b, v.loads)
-    wrong = "" if d["width"] == 32 and d["bit_order"] == "lsb_first" else f"width {d['width']}, {d['bit_order']}"
+    wrong = "" if 64 % d["bytes_per_iteration"] == 0 else f"{d['bytes_per_iteration']} bytes a turn do not add up to 64"
     needs = [nothing_else(site), *runs_through(site), *some_element(site), Need("the polynomial is a constant", FORM, f"{d['polynomial']}, the folding constants follow from it"),
              below(site, "ptr", v.loads), covered(site, "ptr", v.loads, "readable"),
-             Need("nothing writes to the message", FORM, "the loop has no store"), results(site), feature(site, "avx2", "vpclmulqdq", "sse4.1")]
+             Need("nothing writes to the message", FORM, "the loop has no store"), results(site), feature(site, "pclmulqdq", "ssse3")]
     return wrong, needs, {"ptr": block[0].start, "carry": site.loop.value(site.loop.phis[v.state[0]]["init"], {})}
 
 
@@ -441,7 +394,7 @@ def lz77_copy(site, m):
     return "", needs, {"dst": stores[0].start, "src": loads[0].start}
 
 
-KERNELS = {"limbs": adx_add_carry, "scan": avx2_search, "crc": crc_fold, "copy": lz77_copy}
+KERNELS = {"limbs": mul_acc, "scan": scan, "crc": crc_fold, "copy": lz77_copy}
 
 
 def audit(contract, match=None):
@@ -491,32 +444,60 @@ def _callable(code, result, *arguments):
     return fn
 
 
+def _scanner(stops):
+    """The scan for this set of bytes as a function (ptr, n) -> place. In a program its tables are operands."""
+    name, rows = kernels.tables(set(range(256)) - stops)
+    tables = "".join(f"    vbroadcasti128 ymm{3 + i}, xmmword ptr [rip + .Lrow{i}]\n" for i in range(len(rows)))
+    data = "".join(f".Lrow{i}:\n    .byte {', '.join(map(str, row))}\n" for i, row in enumerate(rows))
+    code, _ = elf.assemble("scan", f"{tables}{kernels.scan_text(name)}\n    vzeroupper\n    ret\n    .p2align 4\n{data}")
+    return _callable(code, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t)
+
+
+def _folder(width, order, poly):
+    """The three parts of the fold as a function (checksum, message) -> checksum. What is left after the last 64 bytes goes bit by bit, in a program that is the loop's work."""
+    from pare_opt_x86 import proofs
+    spec, size = (width, order, poly), width // 8
+    code = proofs.compiled(spec)
+    start, block, end = (_callable(code[f"pare_crc_{part}_256_{proofs.spelled(spec, '_')}"], None, ctypes.c_char_p, ctypes.c_char_p) for part in proofs.PARTS)
+
+    def run(crc, message):
+        whole, out = len(message) & -64, ctypes.create_string_buffer(64)
+        if whole:
+            start(message[:64] + crc.to_bytes(size, "little"), out)
+            for at in range(64, whole, 64):
+                block(out.raw + message[at:at + 64], out)
+            end(out.raw, out)
+            crc = int.from_bytes(out.raw[:size], "little")
+        for x in message[whole:]:
+            crc ^= x if order == "lsb" else x << width - 8
+            for _ in range(8):
+                if order == "lsb":
+                    crc = crc >> 1 ^ (poly if crc & 1 else 0)
+                else:
+                    crc = (crc << 1 ^ (poly if crc >> width - 1 else 0)) % (1 << width)
+        return crc
+    return run
+
+
 def _machine(a, m):
     """A function (addresses, elements, carry) -> result that calls the kernel."""
-    if a.kernel == "adx_add_carry":
-        from pare_x86_loopsynth import bench, synth
-        kernel = bench.ExecutableKernel(synth.synth_adx_add_carry())
-        return lambda w, n: kernel.fn(w["dst"], w["src"], n, w["carry"]) or 0
+    if a.kernel == "mul_acc":
+        from pare_opt_x86 import limbs
+        fn = _callable(limbs.synth_adx_mul_acc().code_bytes, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_uint64)
+        return lambda w, n: fn(w["dst"], w["src"], w["factor"], n, w["carry"])
     if a.kernel == "crc_fold":
-        from pare_x86_math_synth import synth
-        fn = _callable(synth.synth_pclmul_crc32_reflected(int(m.detail["polynomial"], 16), use_vpclmul=True).code_bytes, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t)
+        fold = _folder(m.detail["width"], {"lsb_first": "lsb", "msb_first": "msb"}[m.detail["bit_order"]], int(m.detail["polynomial"], 16))
         size = sum(x.bytes for x in a.site.v.loads)
-        return lambda w, n: fn(w["carry"], w["ptr"], n * size)
+        return lambda w, n: fold(w["carry"], ctypes.string_at(w["ptr"], n * size))
     if a.kernel == "lz77_copy":
-        from pare_x86_codec_opt import lz77_synth
-        fn = _callable(lz77_synth.synth_lz77_copy_avx2().code_bytes, None, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64)
+        from pare_x86_core import lz77_copy as copy
+        fn = _callable(copy.synth_lz77_copy_avx2().code_bytes, None, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64)
         size = sum(x.bytes for x in a.site.v.stores)
         return lambda w, n: fn(w["dst"], w["dst"] - w["src"] & verify.mask(64), n * size)
-    if a.kernel == "avx2_search":
-        from pare_x86_loopsynth import bench
-        kernel = bench.ExecutableKernel(_search_kernel(stop_set(m)))
-        return lambda w, n: kernel.fn(w["ptr"], n)
+    if a.kernel == "scan":
+        fn = _scanner(stop_set(m))
+        return lambda w, n: fn(w["ptr"], n)
     raise ValueError(f"{a.kernel} cannot be called")
-
-
-def _search_kernel(stops):
-    from pare_x86_loopsynth import detector, synth
-    return synth.synth_avx2_ascii_mask(detector.AsciiPredicate.from_callable(lambda x: x not in stops, "find_first_mismatch"))
 
 
 def stop_set(m):
@@ -532,8 +513,8 @@ def stop_set(m):
 
 
 def faults_past_the_end(a, m):
-    """What the missing fact is about: the byte that ends the search is the last one of a page, and the next page is not
-    mapped. The loop never leaves the page. Returns the signal that ends the kernel, 0 if it survives."""
+    """The byte that ends the search is the last one of a page, and the next page is not mapped. The loop never leaves the page, and
+    no contract says how far one may read. Returns the signal that ends the kernel, 0 if it finds the byte and survives."""
     run, stops = _machine(a, m), stop_set(m)
     libc = ctypes.CDLL(None)
     libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
@@ -548,7 +529,8 @@ def faults_past_the_end(a, m):
     return os.WTERMSIG(os.waitpid(child, 0)[1])
 
 
-OVERLAP = ("dst <= src or src + 8 * len <= dst", "the loop copies as if byte by byte", "dist + len does not wrap")
+VALUES = ("carry", "factor")  # these arguments are numbers, all others are addresses
+OVERLAP = ("dst == src or the two are apart", "the loop copies as if byte by byte", "dist + len does not wrap")
 
 
 def _inputs(limits, wishes, rng, trials):
@@ -590,17 +572,15 @@ def rehearse(contract, match, a, trials=40, seed=0, obey=True):
     overlap = next((name for name in OVERLAP if name in guards), None)
     base, const = 0x10000000, lambda v: b.const(64, v)
     live = [site.loop.value(x["node"], {}) for x in contract["live_ins"]]
-    named = {k: b.sym(f"place of {k}", 64) for k in a.where if k != "carry"}  # names for terms, so that wishes can be made
+    named = {k: b.sym(f"place of {k}", 64) for k in a.where if k not in VALUES}  # names for terms, so that wishes can be made
     count = b.sym("number of elements", 64)
     limits = [*site.entry, *(t for name, t in guards.items() if obey or name != overlap), b.eq(count, a.elements), b.ult(b.sub(count, const(1)), const(64))]
     limits += [b.eq(t, a.where[k]) for k, t in named.items()] + [b.ult(b.sub(t, const(base)), const(0x4000)) for t in named.values()]
     if not obey:
         limits.append(b.inv(guards[overlap]))
-    if a.kernel == "adx_add_carry":
-        limits.append(b.ule(a.where["carry"], b.const(a.where["carry"].w, 1)))
     wishes = [(count, lambda: rng.randrange(1, 65))] + [(t, lambda: base + 8 * rng.randrange(64)) for t in named.values()]
     terms, compared, differ = [*a.where.values(), a.elements, *live], 0, 0
-    arena, likely = ctypes.create_string_buffer(1 << 16), sorted(set(range(256)) - stop_set(match)) if a.kernel == "avx2_search" else ()
+    arena, likely = ctypes.create_string_buffer(1 << 16), sorted(set(range(256)) - stop_set(match)) if a.kernel == "scan" else ()
     for values in _inputs(limits, wishes, rng, trials):
         got = verify.run_terms([*limits, *terms], lambda s: values.get(s.id, 0), None)
         if not all(got[:len(limits)]):  # a model that Z3 was still working on when its time ran out can be wrong
@@ -613,7 +593,7 @@ def rehearse(contract, match, a, trials=40, seed=0, obey=True):
             region.live = {i: region.b.const(region.nodes[region.c["live_ins"][i]["node"]]["w"], v) for i, v in now.items()}
             return region
         _, last = verify._run_loop(contract, prepare, memory, 1 << 12)
-        if a.kernel == "avx2_search":  # the place of the byte that ended it, or the length
+        if a.kernel == "scan":  # the place of the byte that ended it, or the length
             want = b.const(64, n if verify._way_out(contract, last) in site.normal else max(memory.before) - where["ptr"])
         else:
             want = last.next[site.v.state[0]] if site.v.state else None
@@ -623,7 +603,7 @@ def rehearse(contract, match, a, trials=40, seed=0, obey=True):
                 raise ValueError(f"the loop touches {at:#x}, away from its buffers: {where}, {n} elements, live-ins {now}")
             arena[at - base + 4096] = x
         here = ctypes.addressof(arena) - base + 4096
-        got = run({k: x if k == "carry" else x + here for k, x in where.items()}, n)
+        got = run({k: x if k in VALUES else x + here for k, x in where.items()}, n)
         same = (want is None or want.op == "const" and got == want.val) and all(arena[at - base + 4096][0] == x for at, x in memory.items())
         compared, differ = compared + 1, differ + (not same)
     return compared, differ
@@ -667,7 +647,7 @@ def one(contract, seconds=100):
 
 def summary(rows):
     out = []
-    for kernel in ("adx_add_carry", "avx2_search", "crc_fold", "lz77_copy"):
+    for kernel in ("mul_acc", "scan", "crc_fold", "lz77_copy"):
         mine = [r for r in rows if r["kernel"] == kernel]
         if not mine:
             continue
@@ -702,7 +682,6 @@ def main(argv):
     print(f"{len(todo)} distinct loops could belong to a family", flush=True)
     for stride in (1, 2, 4, 8, 16):  # shared by the workers
         no_wrap(stride, stride)
-    one_compare(8)
     for i, r in binary_check.in_children(lambda i: one(todo[i][1]), list(range(len(todo)))):
         if r and "late" in r:
             late += 1

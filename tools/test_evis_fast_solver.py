@@ -3,7 +3,7 @@
 
     python3 -B tools/test_evis_fast_solver.py [Class ...]
 
-    Pruning    hypotheses that `pare_x86_codec_opt/smt_verify.py` leaves out: copy kernels still proved, and broken ones still refused
+    Pruning    hypotheses that `pare_x86_core/lz77_proof.py` leaves out: copy kernels still proved, and broken ones still refused
     Printing   the text that `solver.Printer` writes for terms over arrays, against what Z3 itself writes
     Worker     the child that answers one query after the other: mixed logics, crashes, no memory, forks, solvers that disagree
     Shared     `evis_cache`, if there is one: what is asked, kept and believed. A made up one here, and the real one if it is in the tree
@@ -37,8 +37,7 @@ ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
 import z3 as z  # noqa: E402
-from pare_x86_codec_opt import lz77_synth, smt_verify  # noqa: E402
-from pare_x86_core import solver  # noqa: E402
+from pare_x86_core import lz77_copy, lz77_proof, solver  # noqa: E402
 from pare_x86_core.solver import bv  # noqa: E402
 
 WORK = ROOT / "target/evis-fast-solver-test"
@@ -72,7 +71,7 @@ MUTANTS = {  # what is wrong: (edits of the assembly, edit of the tables, distan
     "a store one byte behind the end, far": ([("    lea     r10, [rdx - 32]\n    xor     ecx, ecx", "    lea     r10, [rdx - 31]\n    xor     ecx, ecx")], None, None),
     "a store that leaves out a byte": ([("    mov     byte ptr [rdi], cl\n    inc     rax\n", "    mov     byte ptr [rdi], cl\n")], None, 3),
     "a mask that takes the wrong byte": ([], lambda code, t: code.__setitem__(t + 5 * 32 + 7, 1), 5),
-    "a mask for the next round that is off by one": ([], lambda code, t: code.__setitem__(t + lz77_synth.STEP32_OFF + 3, 31), 3),
+    "a mask for the next round that is off by one": ([], lambda code, t: code.__setitem__(t + lz77_copy.STEP32_OFF + 3, 31), 3),
     "a pattern made from the wrong byte": ([("vpbroadcastb ymm0, byte ptr [rax]", "vpbroadcastb ymm0, byte ptr [rax + 1]")], None, 1),
     "a load that starts one byte early": ([("vmovdqu xmm1, xmmword ptr [rdi - 16]", "vmovdqu xmm1, xmmword ptr [rdi - 17]")], None, 16),
     "a bound that is too low": ([("    cmp     rdx, 64\n    jb      .Lnear16", "    cmp     rdx, 32\n    jb      .Lnear16")], None, 3),
@@ -81,15 +80,15 @@ MUTANTS = {  # what is wrong: (edits of the assembly, edit of the tables, distan
 
 
 def copy_queries(kernel, dist):
-    return smt_verify.build_queries([("inductive", kernel, dist, ())], 1)
+    return lz77_proof.build_queries([("inductive", kernel, dist, ())], 1)
 
 
 def refused(name):
     """(what is wrong, why it is not proved or None if it is, seconds). As few queries as it takes."""
     edits, patch, dist = MUTANTS[name]
     began = time.monotonic()
-    kernel = lz77_synth.variant(AVX2, edits, patch)
-    assert kernel.code_bytes != lz77_synth.synth_lz77_copy_avx2().code_bytes
+    kernel = lz77_copy.variant(AVX2, edits, patch)
+    assert kernel.code_bytes != lz77_copy.synth_lz77_copy_avx2().code_bytes
     try:
         out = solver.decide(copy_queries(kernel, dist), jobs=1, budget_ms=20000)
         why = None if out["proved"] else out["failed"] or out["missing"]
@@ -102,7 +101,7 @@ class Pruning(unittest.TestCase):
     def proved(self, dist):
         """copy_part(dist) of `pare_opt_x86_ext/proofs.py`, without what it remembers."""
         began = time.monotonic()
-        queries = copy_queries(lz77_synth.synth_lz77_copy_avx2(), dist)
+        queries = copy_queries(lz77_copy.synth_lz77_copy_avx2(), dist)
         out = solver.decide(queries, jobs=solver.workers(1), stop_early=False)
         seconds = time.monotonic() - began
         bad = len(out["failed"]) + len(out["missing"])
@@ -126,7 +125,7 @@ class Pruning(unittest.TestCase):
     def test_the_kernel_is_the_one_in_the_plugin(self):
         from pare_opt_x86_ext import kernels
         from pare_x86_core import elf
-        self.assertEqual(elf.assemble("copy", kernels.copy_text())[0], lz77_synth.synth_lz77_copy_avx2().code_bytes)
+        self.assertEqual(elf.assemble("copy", kernels.copy_text())[0], lz77_copy.synth_lz77_copy_avx2().code_bytes)
 
     def test_broken_kernels_are_not_proved(self):
         with concurrent.futures.ProcessPoolExecutor(min(solver.workers(1), len(MUTANTS))) as pool:
@@ -140,9 +139,9 @@ class Pruning(unittest.TestCase):
     def test_only_hypotheses_are_left_out(self):
         """Every obligation of a proof: the goal is the same as without pruning, nothing is added to the hypotheses, and none that is left out
         shares a kind of symbol with the goal."""
-        seen, emit, left = [], smt_verify.Context.emit, 0
-        with mock.patch.object(smt_verify.Context, "emit", lambda c, what, hyps, goal: (seen.append((c, what, list(hyps), goal)), emit(c, what, hyps, goal))[1]):
-            count = len(smt_verify._task(("inductive", lz77_synth.synth_lz77_copy_avx2(), 16, ())))  # in this process
+        seen, emit, left = [], lz77_proof.Context.emit, 0
+        with mock.patch.object(lz77_proof.Context, "emit", lambda c, what, hyps, goal: (seen.append((c, what, list(hyps), goal)), emit(c, what, hyps, goal))[1]):
+            count = len(lz77_proof._task(("inductive", lz77_copy.synth_lz77_copy_avx2(), 16, ())))  # in this process
         self.assertGreaterEqual(len(seen), count - 1)  # that there is a path at all is asked elsewhere
         for c, what, hyps, goal in seen:
             kept = c.relevant(hyps, goal)
@@ -157,7 +156,7 @@ class Pruning(unittest.TestCase):
 
     def test_a_claim_that_needs_what_is_left_out_is_not_proved(self):
         """Leaving something out can lose a proof. It never makes one."""
-        c = smt_verify.Context.__new__(smt_verify.Context)
+        c = lz77_proof.Context.__new__(lz77_proof.Context)
         c.symbols = solver.Symbols()
         x, v, m = z.BitVec("x", 64), z.BitVec("p_ymm0", 256), z.Array("p_M", z.BitVecSort(64), z.BitVecSort(8))
         through_vector = [z.Extract(63, 0, v) == bv(3), x == z.Extract(63, 0, v)]

@@ -9,7 +9,7 @@ What is proved about machine code, for all inputs, by Bitwuzla and Z3 (both have
            The skeleton: whatever the masks are, result <= n, all bytes in front of the result may be skipped, only the
            registers that the plugin declares are changed, and every load stays inside a page that holds a byte which
            the loop reads as well.
-  mul_acc  y += x * m + carry for all lengths, with x and y apart or the same (`pare_x86_loopsynth/smt_verify.py`).
+  mul_acc  y += x * m + carry for all lengths, with x and y apart or the same (`limbs.py`).
   blocks   The kernels in LLVM IR, as llc compiles them for this processor: hex decoding and encoding, four sums of
            sums, CRC-32C. In a program they are compiled again next to other code; that LLVM does the same there is
            trusted, and tested by `test_pare_opt_x86.py`.
@@ -284,11 +284,11 @@ def scan(name):
 # -- limbs --------------------------------------------------------------------------------------------------------------
 
 def mul_acc(aliasing):
-    from pare_x86_loopsynth import smt_verify, synth
-    kernel = synth.synth_adx_mul_acc(8)
+    from pare_opt_x86 import limbs
+    kernel = limbs.synth_adx_mul_acc()
     code, _ = elf.assemble("kernel", kernels.texts()["kMulAcc"])
     require(code == kernel.code_bytes, "kMulAcc is not the kernel that synth_adx_mul_acc makes")
-    return smt_verify.verify_adx_mul_acc(kernel, aliasing=aliasing)
+    return limbs.verify_adx_mul_acc(kernel, aliasing=aliasing)
 
 
 # -- blocks in LLVM IR --------------------------------------------------------------------------------------------------
@@ -529,7 +529,7 @@ def against_model(part=(0, 1), count=2, seed=0, timeout=280):
     does; AnTT decodes the bytes, executes them in x86-model and accepts the result by `refl` or not. `antt-core` checks again."""
     from pare_x86_audit import isa_x86model_check as formal
     from pare_x86_core import model_check
-    from pare_x86_model_engine.antt_runner import run_antt_project
+    from pare_x86_core.antt_runner import run_antt_project
     cases, machine, good, bad = model_cases()[part[0]::part[1]], model_check.Machine(), {}, {}
     adx = lambda text: text.replace("Feature.bmi2", "Feature.bmi2, Feature.adx")  # noqa: E731  the template does without
     try:
@@ -580,7 +580,7 @@ def subject(task):
 @functools.lru_cache(None)
 def prover(kind):
     """The digest of the files that a proof of this kind runs through."""
-    more = [ROOT / f"tools/pare_x86_loopsynth/{x}.py" for x in ("smt_verify", "synth")] if kind == "mul_acc" else []
+    more = [ROOT / "tools/pare_opt_x86/limbs.py"] if kind == "mul_acc" else []
     h = hashlib.sha256()
     for f in (Path(__file__), Path(kernels.__file__), Path(kernels.byte_class.__file__), *sorted((ROOT / "tools/pare_x86_core").glob("*.py")), ROOT / "tools/pare_x86_audit/binary_check.py", *more):
         data = f.read_bytes()

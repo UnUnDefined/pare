@@ -51,7 +51,7 @@ from pare_x86_core.inductive import Induction, NeedSplit, Obligations, Region, R
 from pare_x86_core.solver import (DualSmtResult, as_text, bv, byte_of, conclude, conj, decide,  # noqa: F401
                                   digest, disj, from_bytes, in_processes, require)
 
-from .lz77_synth import CodecKernel, step_table
+from .lz77_copy import CodecKernel, step_table
 
 RAX, RCX, RDX, RSI, RDI = X.RAX, X.RCX, X.RDX, X.RSI, X.RDI
 R8, R10, R11 = X.R8, X.R10, X.R11

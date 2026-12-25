@@ -407,8 +407,8 @@ def crc_fold(region):
 
 # What each kernel takes for granted, and who answers for it. The words are those of `pare_x86_audit/precondition_audit.py`:
 # proved, form (read off the proved contract), guard (one test when the program runs, else the scalar loop goes on alone).
-# Nothing may be missing. That audit refuses `avx2_search` for nearly every search in the corpus, because nobody can say that
-# the bytes behind the one it finds are readable. This scan does not need it: its loads never leave a page that the loop reads.
+# Nothing may be missing. For nearly every search in the corpus nobody can say that the bytes behind the one it finds are readable.
+# The scan does not need it: its loads never leave a page that the loop reads.
 COMMON = [("the kernel computes what its text says", "proved", "proofs.py, both solvers, all inputs"),
           ("no counter stops one of the turns", "guard", "the plugin emits the exact number of turns that are left"),
           ("the processor has the instructions", "form", "target-cpu and target-features of the function, read by the plugin with the table of LLVM")]
