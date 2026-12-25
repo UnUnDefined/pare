@@ -628,11 +628,12 @@ def recalled(about, ask):
     path = machine.OUT / "proofs" / f"turn-{name[:32]}"
     if (known := proofs.reread(path)) is not None:
         return known, None
-    question = ["turn", name, SECONDS, hashlib.sha256(repr([machine.functions_of(m) for m in (sys.modules[__name__], verify, regions)]).encode()).hexdigest()]
+    limit = proofs.PROOF_SECONDS or SECONDS
+    question = ["turn", name, limit, hashlib.sha256(repr([machine.functions_of(m) for m in (sys.modules[__name__], verify, regions)]).encode()).hexdigest()]
     if (row := proofs.refusal(question)) is not None:
         return None, row["why"]
     if proofs._looking:
-        raise proofs.Unseen
+        raise proofs.Unseen(question, "turn")
     facts, why = ask()
     if facts:
         proofs.publish(path, json.dumps(facts))
@@ -661,7 +662,8 @@ def defined(contract):
 def check(contract, about, text):
     machine.quiet()
     signal.signal(signal.SIGALRM, _late)
-    signal.setitimer(signal.ITIMER_REAL, SECONDS)
+    limit = proofs.PROOF_SECONDS or SECONDS
+    signal.setitimer(signal.ITIMER_REAL, limit)
     try:
         r = regions.RegionContract(contract)
         if not r.usable:
@@ -679,7 +681,7 @@ def check(contract, about, text):
     except No as e:
         return None, str(e)
     except TimeoutError:
-        return None, f"not decided in {SECONDS} s"
+        return None, f"not decided in {limit} s"
     except (verify.Unsupported, KeyError, ValueError, IndexError) as e:
         return None, f"error {e!r}"
     finally:
@@ -737,6 +739,13 @@ def _work(task, job, kind, seconds, environment):
         del os.environ[k]
     os.environ.update(environment)
     proofs.PROOF_SECONDS = seconds
+    if kind == "turn":
+        limit = seconds or SECONDS
+        try:
+            with proofs.within(limit):
+                return task(job), held()
+        except proofs.Late:
+            return (None, f"not decided in {limit} s"), held()
     if kind != "proof":
         return task(job), held()
     try:
@@ -777,7 +786,8 @@ def each(task, jobs, workers, names=()):
         else:
             about[i] = unseen
     todo, idle, running, again = collections.deque(i for i in range(len(jobs)) if i not in out), [], {}, set()
-    last = seconds + GRACE if kind == "proof" and seconds else None
+    limit = seconds if kind == "proof" else (seconds or SECONDS) if kind == "turn" else 0
+    last = limit + GRACE if limit else None
     environment = {k: v for k, v in os.environ.items() if k.startswith(("EVIS_", "PARE_"))}
     try:
         while todo or running:
@@ -809,9 +819,14 @@ def each(task, jobs, workers, names=()):
                 if time.monotonic() - began >= last and not f.done():
                     del running[f]
                     process.end(now=True)
-                    out[i] = proofs.too_late(jobs[i][0], seconds)
-                    if about.get(i):
-                        proofs.refuse(about[i][0], proofs.too_late(about[i][1], seconds))
+                    if kind == "turn":
+                        out[i] = (None, f"not decided in {limit} s")
+                        if about.get(i):
+                            proofs.refuse(about[i][0], {"name": "turn", "proved": False, "why": f"not decided in {limit} s", "timeout": True})
+                    else:
+                        out[i] = proofs.too_late(jobs[i][0], limit)
+                        if about.get(i):
+                            proofs.refuse(about[i][0], proofs.too_late(about[i][1], limit))
     finally:
         for process in idle:
             process.end()

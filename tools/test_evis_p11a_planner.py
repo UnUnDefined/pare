@@ -282,6 +282,14 @@ def grows(mib):
     return os.getpid()
 
 
+def slow_turn(_):
+    if proofs._looking:
+        raise proofs.Unseen
+    time.sleep(5)
+    return {"ok": True}, None
+slow_turn.asks = "turn"
+
+
 def environment(_):
     return os.environ.get("EVIS_FRESH_PROOFS"), proofs.PROOF_SECONDS
 
@@ -411,6 +419,16 @@ class Pool(Case):
             self.assertEqual(q0, q2)
         finally:
             proofs.solver.default_jobs = old_jobs
+
+
+    def test_p14_turn_respects_proof_seconds_limit(self):
+        """P14: kind == 'turn' (e.g. walker_planner.one_turn) must respect PROOF_SECONDS and never stall unbounded."""
+        t0 = time.monotonic()
+        with mock.patch.object(proofs, "PROOF_SECONDS", 1):
+            res = planner.each(slow_turn, [("stub",)], 1)
+        dt = time.monotonic() - t0
+        self.assertEqual(res, [(None, "not decided in 1 s")])
+        self.assertLess(dt, 4.0)
 
 
 if __name__ == "__main__":
