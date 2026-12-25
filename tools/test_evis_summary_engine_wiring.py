@@ -40,12 +40,17 @@ from evis_opt import _context, adapters, arbiter, plan_schema, types, vec  # noq
 from evis_opt.types import CostVector, LoopFacts, OptCandidate  # noqa: E402
 from evis_test_plugin import evis  # noqa: E402
 from pare_contract import region as regions  # noqa: E402
-from pare_opt_x86_ext import kernels, machine, planner, strided_planner, turns  # noqa: E402
+from pare_opt_x86_ext import kernels, machine, planner, strided_planner, turns, walker_planner, walker_turn  # noqa: E402
 
 once = functools.lru_cache(None)
 EARLY = "optimizer_early"
 
 T.WORK = BASE / f"work-{os.getpid()}"
+
+
+def setUpModule():
+    """Whichever test comes first, and however it was started: it may put something there"""
+    T.WORK.mkdir(parents=True, exist_ok=True)
 
 
 # -- loops that call -------------------------------------------------------------------------------------------------------------------
@@ -470,6 +475,60 @@ class Callees(unittest.TestCase):
         self.assertTrue(1.5 <= c.cost.steady < 1.7)
         self.assertEqual((found()["int_rounds"].cost.slp_uops, found()["int_rounds"].cost.spill_ops), (None, 0))
 
+    def for_the_walker(self):
+        """function -> (its contracts, loop, turn, blocks, machine code), for the loops that evis_vec_walker.cpp has made blocks for"""
+        contracts, survey = surveyed()[1:]
+        return {x["function"]: (known, x, turn, [b for b in turn["blocks"] if isinstance(b, dict)], codes) for known, x, turn, codes, *_ in walker_planner.gather(contracts, survey / "vec")}
+
+    def test_the_walker_counts_the_same(self):
+        """It gets the loops that `with_functions` has refused, so it has to know what that knows. What LLVM makes of the function and what a block keeps on the stack are the same
+        numbers there, and the inverse of a 2x2 matrix and the product of 4x4 ones are refused for what they cost, before anything is proved."""
+        contracts, survey = surveyed()[1:]
+        plain = {x["function"]: turns.Turn(turn["text"]) for _, x, turn, *_ in planner.gather(contracts, survey / "vec")}
+        ours = self.for_the_walker()
+        self.assertLessEqual({"mat_inv2", "mat_mul4", "fp_blend", "int_rounds"}, set(ours))
+        for f, (known, x, turn, blocks, codes) in ours.items():
+            t, (contract,) = walker_turn.Turn(turn["text"]), known
+            for b in blocks:
+                c = walker_planner.price(t, x["steps"], b, codes, contract=contract)
+                self.assertEqual((c.slp_uops, c.spill_ops), (vec.after_slp(plain[f]), vec.stack_ops(codes[b["name"]])), (f, b["lanes"]))
+                self.assertEqual(c.scalar, x["steps"] if c.slp_uops is None else c.slp_uops)
+                self.assertEqual(walker_planner.pays(c, contract), f not in ("mat_inv2", "mat_mul4") and c.scalar >= 1.5 * c.kernel_uops_per_turn, (f, b["lanes"]))
+            why = walker_planner.considered(known, x, turn, codes, None, context().blackboards)[0]
+            self.assertEqual(why, "not cheaper" if f in ("mat_inv2", "mat_mul4") else "", f)
+            if f in ("mat_inv2", "mat_mul4"):  # by its steps alone each would pay
+                self.assertIsNotNone(walker_planner.width(t, x["steps"], blocks, codes))
+
+    def test_the_bar_of_the_walker(self):
+        """That of `with_functions` for a loop with a function, see `test_the_bar_for_functions`, and for any other loop the one that it had"""
+        about = lambda effects=(), inlined=(): {"metadata": {"inlined_calls": list(inlined)}, "effects": list(effects)}  # noqa: E731
+        call, cost = {"kind": "fn_call", "callee": "g"}, lambda steps, kernel, **more: CostVector(steps, kernel, 9, 0, 16, 200, False, **more)
+        for contract, steps, kernel, slp, fine in ((None, 9, 6, None, True), (about(), 9, 6, None, True), (about(), 9, 6.1, None, False), (about(), 8, 5.1, None, False),
+                                                   (about([call]), 9, 6, None, False), (about([call]), 12, 8, None, True), (about([], [call]), 9, 6, None, False),
+                                                   (about([], [call]), 31, 14.75, None, True), (about([], [call]), 31, 14.75, 16, False), (about([], [call]), 31, 8, 12, True)):
+            self.assertEqual(walker_planner.pays(cost(steps, kernel, slp_uops=slp), contract), fine, (contract, steps, kernel, slp))
+        (contract,), _, turn, *_ = self.for_the_walker()["mat_inv2"]
+        t = walker_turn.Turn(turn["text"])
+        alone, dead = vec.after_slp(t), {**contract, "metadata": {**contract["metadata"], "inlined_calls": []}}
+        self.assertEqual(walker_planner.besides(t, contract, 3), {"spill_ops": 3, "slp_uops": alone})
+        self.assertEqual(walker_planner.besides(t, contract, 0), {"slp_uops": alone})
+        self.assertEqual(walker_planner.besides(t, dead, 3), {})  # nothing about a function in there
+        no_turn_calls = walker_turn.Turn({**t.d, "callees": []})
+        self.assertEqual(walker_planner.besides(no_turn_calls, {**dead, "effects": [call]}, 3), {"spill_ops": 3})
+        self.assertEqual(walker_planner.besides(t, {**dead, "effects": [call]}, 3), {"spill_ops": 3, "slp_uops": alone})
+        # What the walker does besides storing is not free for LLVM either: a sum of one of the numbers that are there anyway is one uop more
+        number = next(i for i, n in enumerate(t.nodes) if n["op"] == "load")
+        adds = walker_turn.Turn({**t.d, "folds": [{"mask": None, "node": number, "op": walker_turn.REASSOC, "phi": 1 << 20, "width": 64}]})
+        self.assertEqual(walker_planner.besides(adds, contract, 0), {"slp_uops": alone + 1})
+
+    def test_what_a_block_keeps_on_the_stack(self):
+        """An argument that lies there because there were no more registers is none of it: in the loop it has one"""
+        # mov rax, [rsp + 8]; vmovdqu ymm0, [rsi]; vmovdqu [rsp - 40], ymm0; vpaddb ymm0, ymm0, [rsp - 40]; vmovdqu [rdx], ymm0; ret
+        code, names = bytes.fromhex("488b442408" "c5fe6f06" "c5fe7f4424d8" "c5fdfc4424d8" "c5fe7f02" "c3"), ["numbers", "stream0", "stream1", "a", "b", "c", "d"]
+        self.assertEqual(walker_planner.measured(code, {"numbers": []}, names), (4, 2))
+        self.assertEqual(walker_planner.cost(code, {"numbers": []}, names), 4)
+        self.assertEqual(vec.stack_ops(code), 3)
+
     def entry(self, name, lanes):
         x, turn, ir, _ = seen()[name]
         self.assertIn(lanes, T.lanes_in(turn))
@@ -876,5 +935,4 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--wave"]:
         wave(sys.argv[2])
     else:
-        T.WORK.mkdir(parents=True, exist_ok=True)
         unittest.main(verbosity=2)

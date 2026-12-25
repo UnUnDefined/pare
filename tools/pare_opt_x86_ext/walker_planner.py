@@ -6,7 +6,7 @@ contracts of layer 1 and a survey -> entries of evis.plan.v1.
 
 Contracts and survey come from one module, see `planner.py`; what `surveyWalker` wrote lies in `<survey>/walker`. Nothing in it is believed. `walker_proofs.py` says what a
 sample has to look like and what is asked about it, and a loop is planned if all of that holds, if LLVM does not make vectors out of the loop itself, and if a block needs
-clearly fewer instructions per turn than the turn has steps.
+clearly fewer instructions per turn than the turn has steps. If the turn runs a function, what counts is what LLVM makes of that function by itself, as for the other blocks (`besides`).
 
 An entry is one of `vec_lanes` with `walker: 2` among its parameters, the version of the text of the turn. It never has `cold`, `dynout` or `reductions`: those are for the
 passes that can do one thing at a time. `again: 1` lets the program come back to the fast loop.
@@ -27,8 +27,8 @@ if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 import iced_x86 as iced  # noqa: E402
-from evis_opt import plan_schema  # noqa: E402
-from evis_opt.adapters import BYTES_PER_INSTRUCTION, LANES_ENTRY, Loops  # noqa: E402
+from evis_opt import plan_schema, vec  # noqa: E402
+from evis_opt.adapters import BYTES_PER_INSTRUCTION, LANES_ENTRY, Loops, block_cost  # noqa: E402
 from evis_opt.types import CostVector, OptCandidate  # noqa: E402
 from pare_contract import schema  # noqa: E402
 from pare_opt_x86_ext import coldexit_planner, coldexit_proofs, dynout_planner, kernels, machine, planner, proofs, walker_proofs, walker_turn  # noqa: E402
@@ -51,15 +51,15 @@ _ARGS = (R.RDI, R.RSI, R.RDX, R.RCX, R.R8, R.R9)
 _IN_REGISTERS = ("acc_in", "acc_out", "kept_in", "kept_out", "vals", "masks")  # lie in memory only in the sample
 
 
-def cost(code, spec, names):
-    """Instructions that every block has to do again, on the longest path. In the way of `coldexit_planner.cost`. What only brings a number that the fast loop has in a
-    register, or puts it back, is free, and so are the arguments that are on the stack. `names`: what the arguments are."""
+def measured(code, spec, names):
+    """(instructions that every block has to do again, those that read or write the stack), on the longest path. In the way of `coldexit_planner.cost` and `vec.stack_ops`. What only
+    brings a number that the fast loop has in a register, or puts it back, is free, and so are the arguments that are on the stack. `names`: what the arguments are."""
     base, info = iced.RegisterExt.full_register, machine._INFO
     counts = {8 * k for k, n in enumerate(spec["numbers"]) if n < 0}  # where the number of the turn is
     streams = lambda what: what.startswith("stream")  # noqa: E731
-    most = 0
+    most = 0, 0
     for path in coldexit_proofs.paths(code):
-        what, deep, out = dict(zip(_ARGS, names)), 8, 0
+        what, deep, out, stack = dict(zip(_ARGS, names)), 8, 0, 0
         moving = {r for r, n in what.items() if streams(n)}
         for i in path:
             if i.mnemonic == M.PUSH:
@@ -75,6 +75,7 @@ def cost(code, spec, names):
                 what[r] = names[len(_ARGS) + k]
                 (moving.add if streams(what[r]) else moving.discard)(r)
                 continue
+            stack += any(base(m.base) == R.RSP for m in used.used_memory())
             free = i.mnemonic in MOVES and what.get(at) in _IN_REGISTERS
             turn = what.get(at) == "numbers" and i.memory_displacement in counts
             if free or reads & moving or turn or what.get(at) in _IN_REGISTERS or i.flow_control != iced.FlowControl.NEXT or any(m.access in machine._WRITE for m in used.used_memory()):
@@ -84,8 +85,22 @@ def cost(code, spec, names):
                 moving -= writes
             for r in writes:
                 what.pop(r, None)
-        most = max(most, out)
+        most = max(most, (out, stack))
     return most
+
+
+def cost(code, spec, names):
+    return measured(code, spec, names)[0]
+
+
+def besides(turn, contract, stack):
+    """What the costs of a loop that runs a function depend on besides steps and instructions, by the rule of `vec.with_functions`: {} for any other loop. LLVM makes vectors out of a
+    single turn of such a function, whichever pass is about to take the loop. `stack`: from `measured`"""
+    if contract is None or not vec.runs_functions(contract):
+        return {}
+    known = [n for o in turn.d["outs"] for _, n in o["elements"]] + [s["now"] for s in turn.slots]  # stored, or numbers that count turns, which `after_slp` has in its two for the loop
+    others = collections.Counter(turn.results()) - collections.Counter(known)
+    return vec.besides(contract, turn.d["callees"], stack, vec.after_slp(turn, tuple(others.elements())))
 
 
 def tried(turn, again=False):
@@ -93,29 +108,38 @@ def tried(turn, again=False):
     return bool(turn.cursors) and not turn.d["stop"] and not again
 
 
-def price(turn, steps, spec, codes, again=False):
-    """What the arbiter wants to know"""
+def price(turn, steps, spec, codes, again=False, contract=None):
+    """What the arbiter wants to know. `contract`: that of the loop, which says whether it runs a function"""
     lanes, asks, folds = spec["lanes"], sum(bool(ask) for k in ("apart", "beside") for *_, ask in turn.d[k]), len(turn.folds)
     short = APART * asks + 2 * len(turn.d["count"])  # to find out that there are too few turns
     entry = LANES_ENTRY + short + folds * (2 + 4 * math.ceil(math.log2(lanes)))  # a fold begins with its identity, and in the end all lanes go into one
-    block = cost(codes[spec["name"]], spec, walker_proofs.pointers(turn, spec)) + LATCH + PAGE * len(turn.d["asks"])
+    block, stack = measured(codes[spec["name"]], spec, walker_proofs.pointers(turn, spec))
+    block += LATCH + PAGE * len(turn.d["asks"])
     block += sum(CURSOR + dynout_planner.spent(codes[n], (R.RDI, R.RSI, R.RDX), R.RDI) for n in spec["units"]) * len(turn.moved)
     size = round((block + entry) * BYTES_PER_INSTRUCTION)
-    each = block / lanes + LOOK * len(turn.looks)
-    first = CostVector(steps, each, entry, 0, 0, size, False)
+    more = besides(turn, contract, stack)
+    each = block_cost(steps, block / lanes, lanes, **more)[1] + LOOK * len(turn.looks)
+    first = CostVector(steps, each, entry, 0, 0, size, False, **more)
     least = max(16, 2 * lanes + turn.ahead + 1, 2 * first.breakeven, TRIAL if tried(turn, again) else 0)
-    return CostVector(steps, each, entry, 0, least, size, False, short_exit_uops=short)
+    return CostVector(steps, each, entry, 0, least, size, False, short_exit_uops=short, **more)
 
 
-def width(turn, steps, blocks, codes, force=None, again=False):
+def pays(c, contract=None):
+    """Is a block with these costs worth it? For a loop that runs a function by the bar that `vec.with_functions` has for it, and else by that of `coldexit_planner.width`"""
+    if contract is not None and vec.runs_functions(contract):
+        return vec.worth(c.scalar, c.kernel_uops_per_turn)
+    return 1.5 * c.kernel_uops_per_turn <= c.scalar and c.scalar - c.kernel_uops_per_turn >= 3
+
+
+def width(turn, steps, blocks, codes, force=None, again=False, contract=None):
     """(block, cost) of the narrowest block that is nearly as good as the best one, or None: `coldexit_planner.width` with the costs from here"""
-    costs = {x["lanes"]: (x, price(turn, steps, x, codes, again)) for x in blocks if isinstance(x, dict)}
+    costs = {x["lanes"]: (x, price(turn, steps, x, codes, again, contract)) for x in blocks if isinstance(x, dict)}
     if not costs:
         return None
     each = {w: c.kernel_uops_per_turn for w, (_, c) in costs.items()}
     looks = LOOK * len(turn.looks)  # the same for every width
     near = [w for w in each if each[w] - looks <= 1.25 * (min(each.values()) - looks)]
-    good = near if force == "any" else [w for w in each if w == force] if force is not None else [w for w in near if 1.5 * each[w] <= steps and steps - each[w] >= 3]
+    good = near if force == "any" else [w for w in each if w == force] if force is not None else [w for w in near if pays(costs[w][1], contract)]
     return costs[min(good)] if good else None
 
 
@@ -208,7 +232,7 @@ def considered(found, x, turn, codes, force, blackboards):
         if why := walker_turn.refused(t):
             return why, None, None
         blocks = [b for b in turn["blocks"] if isinstance(b, dict) and b["lanes"] in walker_turn.lanes_of(t)]
-        choice = width(t, x["steps"], blocks, codes, force, bool(x.get("again", False)))
+        choice = width(t, x["steps"], blocks, codes, force, bool(x.get("again", False)), found[0] if len(found) == 1 else None)
     except (proofs.solver.Reject, ValueError, KeyError, IndexError, TypeError) as e:  # a survey that is not as it should be is no reason to do without all other loops
         return f"error {e!r}"[:200], None, None
     if x.get("vectorized") and force is None:
@@ -235,7 +259,6 @@ def make(contracts, survey, workers=None, only=None, force=None, summaries=None,
             wanted.append((row, found[0], x, turn, codes, read, texts, m, spec, c))
     follow = one_turn
     if wanted and summaries:
-        from evis_opt import vec
         follow = vec.follower(schema.load(contracts, check=False).contracts, summaries, CHECKER)
     name = lambda what, row: f"{what} {row['function'][-50:]} {row['header']}"  # noqa: E731
     checked = planner.each(follow, [(c, x["about"], turn["text"]) for _, c, x, turn, *_ in wanted], workers, [name("turn", w[0]) for w in wanted])
@@ -269,7 +292,7 @@ def make(contracts, survey, workers=None, only=None, force=None, summaries=None,
         hook = m.get("hook", "optimizer_early")
         t = walker_turn.Turn(turn["text"])
         more = {**{k: row[k] for k in ("function", "header", "source", "turn", "lanes", "cost", "steps", "again", "usual", "turn_proof", "proofs")}, "data": bool(t.d["stop"]), "folds": len(t.folds), "cursors": len(t.cursors),
-                "backoff": bool(t.cursors), "module": m.get("module", ""), "not_proved_here": NOT_PROVED}
+                "backoff": bool(t.cursors), "module": m.get("module", ""), "not_proved_here": NOT_PROVED, **{k: getattr(c, k) for k in ("spill_ops", "slp_uops") if getattr(c, k)}}
         proof = hashlib.sha256(json.dumps(more, sort_keys=True).encode()).hexdigest()
         evidence[proof] = more
         params = {"lanes": spec["lanes"], "turn_sha256": x["turn"], "min": c.min_turns, "walker": walker_turn.VERSION, "again": int(row["again"])}
