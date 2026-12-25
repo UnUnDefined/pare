@@ -79,7 +79,7 @@ SMOKE15 = {
 }
 MOST_COMPILERS = 6  # whatever --workers says. The gate for the processors of this machine gives nobody more
 SECONDS = {"val": 58, "train": 25, "val2": 22}  # what one compiler needs for each split. Only says who starts first
-PLANNING = {"train": 400, "val": 390, "val2": 130}  # what a planner needs without a plan in the cache (median of 34 plans on 2026-12-24). Also only for the order
+PLANNING = {"val2": 630, "train": 465, "val": 465}  # what a planner needs without a plan in the cache (post-Wave-H walker). Also only for the order
 CLOCK = {  # rounds per order, orders at least and at most, seconds of work per process
     "dev": {"flavour": "wall64", "least": 4, "most": 6, "rounds": 5, "target": 0.015, "seconds": 0.01},
     "final": {"flavour": "wall", "least": 24, "most": 24, "rounds": 7, "target": 0.0, "seconds": 0.02},
