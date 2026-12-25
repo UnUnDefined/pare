@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""llvm-plugin/pare_hints.cpp under AddressSanitizer and UndefinedBehaviorSanitizer.
+"""llvm-plugin/evis/evis_hints.cpp under AddressSanitizer and UndefinedBehaviorSanitizer.
 
     python3 -B tools/pare_opt_hints/sanitize.py [--seed N] [Train crate ... | none]
 
@@ -40,10 +40,7 @@ WORKERS = int(os.environ.get("PARE_WORKERS", 2))  # never more: this machine mak
 def sanitized():
     """(plugin, runtime library)"""
     OUT.mkdir(parents=True, exist_ok=True)
-    cxx = OUT / "cxx"
-    cxx.write_text('#!/bin/sh\nexec g++ "$@" -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined\n')
-    cxx.chmod(0o755)
-    so = subprocess.run(["bash", ROOT / "llvm-plugin/build_hints.sh", OUT / "plugin"], env={**os.environ, "CXX": str(cxx)}, capture_output=True, text=True, check=True).stdout.strip()
+    so = subprocess.run(["bash", ROOT / "llvm-plugin/build_evis.sh", OUT / "plugin"], env={**os.environ, "SANITIZE": "1"}, capture_output=True, text=True, check=True).stdout.strip()
     return so, subprocess.run(["g++", "-print-file-name=libasan.so"], capture_output=True, text=True, check=True).stdout.strip()
 
 
@@ -53,10 +50,9 @@ def opt(bitcode, arm, work, manifest, so, runtime, dev, pipeline, more=None):
     env.update({"LD_PRELOAD": runtime, "LD_LIBRARY_PATH": str(dev / "lib"), "UBSAN_OPTIONS": "print_stacktrace=1",
                 "ASAN_OPTIONS": "detect_leaks=1:alloc_dealloc_mismatch=0:detect_container_overflow=0:check_initialization_order=1:detect_stack_use_after_return=1"},
                **({"PARE_HINTS_FAULT": "1"} if arm == "fault" else {}), **(more or {}))
-    loads = [f"-load-pass-plugin={p}" for p in ([build.plugins()[0]] if arm == "record" else []) + [so]]
-    r = subprocess.run([dev / "bin/opt", *loads, f"-passes={pipeline}", "-verify-each=0", "-disable-output", bitcode], env=env, capture_output=True, text=True)
+    r = subprocess.run([dev / "bin/opt", f"-load-pass-plugin={so}", f"-passes={pipeline}", "-verify-each=0", "-disable-output", bitcode], env=env, capture_output=True, text=True)
     errors = any("runtime error:" in x or "ERROR: AddressSanitizer" in x for x in r.stderr.splitlines())
-    leaks = any("leak of" in b and "pare_hints.cpp" in b for b in r.stderr.split("\n\n"))
+    leaks = any("leak of" in b and "evis_hints.cpp" in b for b in r.stderr.split("\n\n"))
     lines = [json.loads(x) for x in (work / "stats.jsonl").read_text().splitlines()] if (work / "stats.jsonl").exists() else []
     said = work / "antislp.jsonl"
     lines += [json.loads(x) for x in said.read_text().splitlines()] if said.exists() else []

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Train and Val-1: native LLVM against native LLVM plus the loops of llvm-plugin/pare_x86_ext.cpp. No profile is used.
+"""Train and Val-1: native LLVM against native LLVM plus the loops of llvm-plugin/evis/evis_vec_symbolic.cpp. No profile is used.
 
     python3 -B tools/pare_opt_x86_ext/bench_ext.py [--blind] [--split train|val|both] [--steps survey,plan,build,count,time,table] [--rounds 15]
 
 Builds per split and flavour, all with -C target-cpu=native:
 
     plain    no plugin at all. This is what everything is compared with
-    survey   the contract plugin and this one loaded, nothing changed: contracts of layer 1, and one turn of every loop
+    survey   libevis.so records contracts of layer 1, and one turn of every loop
     ext      this plugin loaded with the plan
 
 Which loops are lowered is decided by the proofs and by a count of machine instructions in `planner.py`, never by a run of the
@@ -28,13 +28,12 @@ for p in (ROOT / "tools", ROOT / "tools/pare_bench"):
         sys.path.insert(0, str(p))
 
 from pare_opt_x86 import bench_x86 as base  # noqa: E402
-from pare_opt_x86_ext import kernels, machine  # noqa: E402
+from pare_opt_x86_ext import machine  # noqa: E402
 
 OUT = ROOT / "target/pare-opt-x86-ext"
 SPLITS = ("train", "val")
 base.OUT, base.JOBS = OUT, 1  # one process here; `both` runs two of them side by side
 base.prepare.__defaults__ = (OUT,)
-base.plugins = lambda: f"-Zllvm-plugins={base.rb.plugin()} -Zllvm-plugins={kernels.plugin()} "
 folder, rb = base.folder, base.rb
 MODES = {"PARE_CONTRACT_BLOCKS_MIN": "1000000", **{f"PARE_CONTRACT_{k}": "1" for k in ("CALLS", "UNDEF", "FLOAT", "BLOCKS")}}  # loops only, with the places of their values: code between loops takes minutes in some crates
 
@@ -45,15 +44,15 @@ def survey(split, flavour):
     for f in folders:
         shutil.rmtree(f, ignore_errors=True)
         f.mkdir(parents=True)
-    base.build(split, "survey", flavour, PARE_CONTRACT_OUT=str(folders[0]), PARE_X86_EXT_SURVEY=str(folders[1]), **MODES)
-    return folders
+    base.build(split, "survey", flavour, PARE_CONTRACT_OUT=str(folders[0]), EVIS_SURVEY=str(folders[1]), EVIS_SURVEY_ENGINES="vec", **MODES)
+    return folders[0], folders[1] / "vec"
 
 
 def lower(split, flavour, plan):
     """Build with a plan. Returns what the plugin said about each entry."""
     log = folder(split, flavour) / "ext.log.jsonl"
     log.unlink(missing_ok=True)
-    base.build(split, "ext", flavour, PARE_X86_EXT_PLAN=str(plan), PARE_X86_EXT_LOG=str(log))
+    base.build(split, "ext", flavour, EVIS_PLAN=str(plan), EVIS_LOG=str(log))
     return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
 
 
@@ -62,7 +61,7 @@ def plan(split, flavour, *more):
     processes start clean. Returns (path, its report)."""
     w = folder(split, flavour)
     path = w / "plan.json"
-    subprocess.run([sys.executable, "-B", ROOT / "tools/pare_opt_x86_ext/planner.py", w / "contracts", w / "survey", path, "--workers", "1", *more], check=True, env=base.environment())
+    subprocess.run([sys.executable, "-B", ROOT / "tools/pare_opt_x86_ext/planner.py", w / "contracts", w / "survey/vec", path, "--workers", "1", *more], check=True, env=base.environment())
     return path
 
 
@@ -81,7 +80,7 @@ def count(split):
 
 def table(split, r):
     rows, clock = r["count"], r.get("time", {})
-    lines = ["", f"{split}: native -> with the loops of pare_x86_ext, no profile used", f"{'workload':24} {'instructions':>27} {'':>9}   {'median milliseconds':>20} {'median ratio':>13}  95% interval"]
+    lines = ["", f"{split}: native -> with vector lowering, no profile used", f"{'workload':24} {'instructions':>27} {'':>9}   {'median milliseconds':>20} {'median ratio':>13}  95% interval"]
     for n, c in sorted(rows.items(), key=lambda kv: -kv[1]["plain"] / kv[1]["ext"]):
         t = clock.get(n)
         lines.append(f"{n:24} {c['plain']:>12,} -> {c['ext']:>11,} (x{c['plain'] / c['ext']:.3f})" + ("" if c["same_result"] else " WRONG RESULT")

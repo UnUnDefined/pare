@@ -169,9 +169,9 @@ class Keys(unittest.TestCase):
 
     def test_without_the_files_the_bytes_of_the_plugin_count(self):
         with folder() as d:
-            before = self.keys(self.plugin(d, extract=None, lower=None, name="libpare_contract.so"))
-            self.assertEqual(self.keys(self.plugin(d, extract=None, lower=None, name="libpare_contract.so")), before)
-            after = self.keys(self.plugin(d, text="x", extract=None, lower=None, name="libpare_contract.so"))
+            before = self.keys(self.plugin(d, extract=None, lower=None))
+            self.assertEqual(self.keys(self.plugin(d, extract=None, lower=None)), before)
+            after = self.keys(self.plugin(d, text="x", extract=None, lower=None))
             self.assertTrue(all(a != b for a, b in zip(before, after)))
 
     def test_another_rustc_changes_everything_that_is_compiled(self):

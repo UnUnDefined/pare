@@ -8,8 +8,7 @@
     <survey>/subset_scan.jsonl      tools/pare_opt_parsers/subset_scan.py  seq_subset_scan
     <survey>/vec_prefix.jsonl       tools/pare_opt_vec/proofs.py         seq_vec_prefix
 
-Some kernels are not assembly but IR that the plugin puts together, and their proofs are about the machine code that comes out of it. So where
-libevis.so is built, the planners are told to take that one (EVIS_USE_LIBEVIS=1) and not the older plugins, which may emit something else.
+Proofs of IR kernels check machine code emitted by the selected libevis.so.
 """
 import concurrent.futures
 import dataclasses
@@ -27,7 +26,7 @@ TURNS = 16  # fewer pushes than this do not go through the vector copy
 
 def candidates(contracts, survey, workers=1):
     ctx, survey, workers = _context.load(contracts), Path(survey), max(1, workers)
-    with tempfile.TemporaryDirectory(prefix="evis-seq-") as d, _context.environment(EVIS_USE_LIBEVIS="1" if _context.plugin() else "0"):
+    with tempfile.TemporaryDirectory(prefix="evis-seq-") as d:
         return [*kernels(ctx, survey, Path(d), workers), *parsers(ctx, survey, Path(d), workers), *varints(ctx, survey, workers), *subsets(ctx, survey, workers), *prefixes(ctx, survey, workers)]
 
 

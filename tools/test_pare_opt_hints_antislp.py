@@ -174,7 +174,7 @@ class Processors(unittest.TestCase):
 
 
 class Defaults(unittest.TestCase):
-    """The plugin alone, without a word in the environment, does it. A build that records or a placebo does not."""
+    """An idle plugin leaves SLP alone. Explicitly requesting anti-SLP enables the trial."""
 
     def said(self, tag, **env):
         where = WORK / f"defaults-{tag}"
@@ -182,15 +182,16 @@ class Defaults(unittest.TestCase):
         where.mkdir(parents=True)
         src, so = where / "t.rs", where / "t.so"
         src.write_text(SOURCE)
-        r = subprocess.run(["rustc", "--edition=2021", "-Copt-level=3", "-Ctarget-cpu=x86-64-v3", "-Ccodegen-units=1", f"-Zllvm-plugins={build.plugins()[1]}", src, "-o", so],
+        r = subprocess.run(["rustc", "--edition=2021", "-Copt-level=3", "-Ctarget-cpu=x86-64-v3", "-Ccodegen-units=1", f"-Zllvm-plugins={build.plugins()[0]}", src, "-o", so],
                            env={**build.clean(), **{k: str(v) for k, v in env.items()}}, capture_output=True, text=True, stdin=subprocess.DEVNULL)
         self.assertEqual(r.returncode, 0, r.stderr[-3000:])
         return bool(WIDE.search(code(so, "lanes_diffuse")))
 
     def test_on(self):
-        self.assertFalse(self.said("on"))
+        self.assertFalse(self.said("on", PARE_HINTS_ANTISLP=1))
 
     def test_off(self):
+        self.assertTrue(self.said("idle"))
         self.assertTrue(self.said("off", PARE_HINTS_ANTISLP=0))
 
     def test_recording_changes_nothing(self):

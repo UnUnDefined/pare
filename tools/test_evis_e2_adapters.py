@@ -254,7 +254,7 @@ class Planner:
         self.entries, self.evidence, self.calls = entries, evidence or {}, []
 
     def __call__(self, contracts, survey, workers=None, only=None, **more):
-        self.calls.append({"survey": Path(survey), "workers": workers, "only": only, "libevis": os.environ.get("EVIS_USE_LIBEVIS"), **more})
+        self.calls.append({"survey": Path(survey), "workers": workers, "only": only, "plugin": os.environ.get("EVIS_PLUGIN"), **more})
         return [dict(e) for e in self.entries], {e["proof"]: {"module": "m", **self.evidence} for e in self.entries}, {}
 
 
@@ -270,10 +270,9 @@ class Seq(Case):
             got = seq.candidates(self.contracts, self.survey, 3)
             self.assertEqual(proofs.JOBS, 3)
         call, = make.calls
-        self.assertEqual((call["survey"], call["workers"], call["libevis"]), (self.survey / "seq", 3, "1"))
+        self.assertEqual((call["survey"], call["workers"], call["plugin"]), (self.survey / "seq", 3, os.environ["EVIS_PLUGIN"]))
         asked = [c["metadata"]["function"] + str(c["metadata"]["header_block"]) for c in schema.load(self.contracts, check=False).contracts if call["only"](c)]
         self.assertEqual(asked, ["f1", "late1"])  # f5 makes three turns, and nobody has a fingerprint of g
-        self.assertNotIn("EVIS_USE_LIBEVIS", os.environ)
         self.assertEqual([(c.plan_kind, c.function, c.plan_hook, c.ir_fingerprint) for c in got], [("seq_crc32c_step", "f", EARLY, IR), ("seq_crc32c_step", "late", LATE, IR2)])
         self.assertEqual((got[0].cost.kernel_uops_per_turn, got[0].cost.code_size_bytes, got[0].cost.scalar_uops_per_turn, got[0].params), (1, 12, 6, {"loads": ["1:0"], "min": 8}))
         self.assertEqual([d.verdict for d in arbiter.arbitrate(got).decisions], ["accepted"] * 2)
@@ -283,13 +282,13 @@ class Seq(Case):
         self.write(reads("f", 5, most=3))
         self.put("seq", hook=EARLY, functions={"f": IR}, tables={})
         make = Planner(crc_entry())
-        os.environ["EVIS_USE_LIBEVIS"] = "1"  # somebody else's
+        os.environ.pop("EVIS_PLUGIN", None)
         with mock.patch.object(planner, "make", make):
             self.assertEqual(seq.candidates(self.contracts, self.survey), [])
             self.assertEqual(make.calls, [])  # it would have proved all kernels first
             self.write(reads("f", 1))
             self.assertEqual(len(seq.candidates(self.contracts, self.survey)), 1)
-        self.assertEqual((make.calls[0]["libevis"], os.environ["EVIS_USE_LIBEVIS"]), ("0", "1"))
+        self.assertIsNone(make.calls[0]["plugin"])
 
     def test_a_survey_of_another_plugin_ends_it(self):
         from pare_opt_x86 import planner
@@ -689,9 +688,9 @@ class Dev84(Case):
         self.assertEqual({k: v for k, v in apply.items() if isinstance(v, str)}, {**dc.LIBEVIS, **dc.LIBEVIS_PLAN})
         self.assertEqual(flags(dc.contract_env("libevis.so", {"CALLS": "1", "UNDEF": "0", "ACYCLIC": "7"})), {"calls", "acyclic=7"})
 
-    def test_the_older_plugins_are_asked_as_before(self):
-        self.assertEqual(dc.survey_env("/x/libpare_x86_lower.so"), {"PARE_X86_SURVEY": None})
-        self.assertEqual(dc.contract_env("/x/libpare_contract.so"), {"PARE_CONTRACT_OUT": None, **{f"PARE_CONTRACT_{k}": v for k, v in dc.MODES.items()}})
+    def test_only_the_unified_plugin_has_a_planner(self):
+        self.assertEqual(set(dc.PLUGINS), {"libevis"})
+        self.assertEqual(set(dev84.PLANNERS), set(dc.PLUGINS))
 
     def cache(self):
         cache = dc.Cache(self.d / "dev")

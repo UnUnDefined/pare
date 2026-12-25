@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What do proved hints do to real crates? The workloads of tools/pare_bench, built with and without them.
 
-    python3 -B tools/pare_opt_hints/bench_hints.py record [--split S]     build with both plugins looking on, S: train, val or both
+    python3 -B tools/pare_opt_hints/bench_hints.py record [--split S]     record contracts and hints with libevis.so, S: train, val or both
     python3 -B tools/pare_opt_hints/bench_hints.py plan [--split S] [--fresh]     prove, and write hints.json. --fresh: no proof of an earlier run
                                                                           --tables: small tables too, which made every function they touched slower
     python3 -B tools/pare_opt_hints/bench_hints.py arms [--split S] [--arm A ...]     build native, placebo, hints, ...

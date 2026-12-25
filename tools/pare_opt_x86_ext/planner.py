@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Which loops get a fast loop in front, and the proof for each: contracts of layer 1 and a survey -> x86_ext_plan.json.
+"""Which loops get a fast loop in front, and the proof for each: contracts of layer 1 and a vector survey -> evis_plan.json.
 
-    python3 -B tools/pare_opt_x86_ext/planner.py <contracts> <survey> <plan>
+    python3 -B tools/pare_opt_x86_ext/planner.py <contracts> <survey>/vec <plan>
 
 Both come from one compiler run, so they speak about the same instructions. The plugin says what a turn of a loop does. That is a
 claim by the program that wants to rewrite the loop, and nothing in it is believed: `Check` executes a turn of the contract on the
@@ -962,7 +962,7 @@ def main(argv):
     a.add_argument("--copies", action="store_true", help="also use the copy kernel")
     a = a.parse_args(argv)
     entries, evidence, rows = make(a.contracts, a.survey, a.workers, lambda x: a.only in x["function"], copies=a.copies)
-    kernels.write_plan(a.plan, entries)
+    kernels.write_evis_plan(a.plan, entries)
     proofs.publish(Path(a.plan).with_suffix(".proofs.json"), json.dumps({"entries": evidence, "loops": rows}, indent=1))
     print(f"{len(rows)} loops understood, {len(entries)} planned")
     for r in rows:

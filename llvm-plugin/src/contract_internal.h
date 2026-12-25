@@ -1,4 +1,4 @@
-// contract_internal.h - what the modules of the contract plugin share. See pare_contract.cpp for what it does and
+// contract_internal.h - what the modules of the contract plugin share. See ../evis/evis_contract.cpp for what it does and
 // how it is switched on. Everything is hidden inside the shared object (-fvisibility=hidden).
 #pragma once
 

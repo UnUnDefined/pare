@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loops in which data chooses between two ways, for `llvm-plugin/pare_x86_ext.cpp` and `tools/pare_opt_x86_ext`.
+"""Loops in which data chooses between two ways, for `llvm-plugin/evis/evis_vec_symbolic.cpp` and `tools/pare_opt_x86_ext`.
 
     python3 -B tools/test_pare_opt_x86_ext_ifconv.py [Class ...]
 
@@ -35,9 +35,9 @@ SHAPES = {"clamp": (1, 0, 2, 0, 0, BOTH), "letters_case": (1, 0, 1, 0, 0, BOTH),
           "nested": (2, 0, 2, 0, 0, BOTH), "variable_shift": (4, 0, 8, 0, 0, BOTH), "both_read": (1, 0, 2, 0, 0, BOTH),
           "last_store_moves": (2, 0, 1, 0, 0, BOTH)}
 # name -> (shape, what the plugin says about it)
-UNSAFE = {"one_way_writes": ((1, 0, 1, 0, 0, (0,)), "only one of two ways writes"), "divides": ((1, 0, 1, 0, 0, (0,)), "an instruction: udiv"),
+UNSAFE = {"one_way_writes": ((1, 0, 1, 0, 0, (0,)), "only one of two ways writes"), "divides": ((1, 0, 1, 0, 0, (0,)), "a division by something that is not a constant"),
           "writes_here_or_there": ((2, 0, 1, 0, 0, (0,)), "data decides where the loop writes"),
-          "remainder": ((4, 0, 4, 0, 0, (0,)), "an instruction: srem"),
+          "remainder": ((4, 0, 4, 0, 0, (0,)), "a division by something that is not a constant"),
           "one_way_reads": ((1, 0, 2, 0, 0, (0,)), "a value from the turn before that the first turns do not read"), "index_of_one_way": ((1, 0, 1, 0, 0, (0,)), "a table that may be smaller"),
           "running_sum": ((4, 0, 4, 0, 0, (0,)), "a carried value"), "calls": ((1, 0, 1, 0, 0, (0,)), "a call"), "loop_inside": ((1, 0, 1, 0, 0, (0,)), "through a loop with a loop inside"),
           "volatile": ((1, 0, 1, 0, 0, (0,)), "a store of an unusual kind"), "state_of_one_way": ((1, 0, 1, 0, 0, (0,)), "only one of two ways changes some state"),

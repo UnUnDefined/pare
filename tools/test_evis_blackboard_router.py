@@ -904,7 +904,7 @@ def contracts():
     """[(where from, directory)]: what the plugin writes about the idioms here, the corpus of test_pare_contract.py, and small crates of Train.
     Made once for each version of the plugin and of the sources."""
     import hashlib
-    so = Path(slot(["bash", ROOT / "llvm-plugin/build.sh"], {}))
+    so = Path(slot(["bash", ROOT / "llvm-plugin/build_evis.sh"], {}))
     import test_pare_contract as T
     sources = {f"idioms-{o}": (IDIOMS, o) for o in "32"}
     sources.update({f"corpus-{o}": (T.corpus(), o) for o in "3s"}, **{"red-3": (T.HEAD + T.RED_RS, "3"), "beyond-3": (T.HEAD + T.STRAIGHT_RS + T.BEYOND_RS, "3"), "guard-2": (T.HEAD + T.GUARD_RS, "2")})

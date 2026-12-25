@@ -6,7 +6,7 @@
     python3 -B tools/pare_alive2/train_audit.py report               what was proved before and is not now, and the other way round
     python3 -B tools/pare_alive2/train_audit.py refine [--part I/N] crate ...   functions that the hint pass changes, through parts.py and Alive2
 
-FILE is a libpare_contract.so built from the commit before. Everything is written to target/wd-audit/, and `prove` and `refine` go
+FILE is a libevis.so built from the commit before. Everything is written to target/wd-audit/, and `prove` and `refine` go
 on where they stopped. A region counts as hot if it has 0.1% or more of the instructions of some workload. One process at a time and
 one core: whoever starts this puts pare_slot.py in front.
 """
@@ -46,7 +46,7 @@ def build(old):
     import runtime_bench as rb
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
-    rb.OUT, so = OUT / "run", OUT / "libpare_contract.so"  # one path for both, since the flags are part of the names of symbols
+    rb.OUT, so = OUT / "run", OUT / "libevis.so"  # one path for both, since the flags are part of the names of symbols
     rb.plugin = lambda: str(so)
     binaries = []
     for side, plugin in zip(SIDES, (Path(old), new)):

@@ -35,7 +35,6 @@ Each executable gets a `.pare-lock.json` beside the file rustc wrote (under Carg
 | `PARE_INLINE_VEC=1` | also tell LLVM which slice memory is readable, so it can vectorize by itself |
 | `PARE_STRICT=1` | fail the build on any pass failure |
 | `PARE_CRATES=a,b` | only optimize these crates |
-| `PARE_CACHE=<dir>` | where proofs are kept between builds |
 | `PARE_PYTHON=<path>` | Python interpreter to use |
 | `PARE_ENABLE=0` | bypass Pare entirely |
 
@@ -76,7 +75,7 @@ The AnTT certificates attached to Tier C and D kernels cover instruction decodin
 - **The machine models.** Tier A trusts `x86-model`. Tiers C and D trust Python models written for this project.
 - **The loop finders.** In every tier, recognizing the source loop and calling the kernel correctly is done by code that is solver-checked in part and otherwise trusted. Adversarial audits have found wrong-code bugs there: see [the first](docs/fable_iter14_redteam_audit.md) and [the second](docs/fable_iter15_redteam_audit.md).
 - **The tools.** AnTT with its native number extension, Bitwuzla, Z3, the `iced-x86` decoder, LLVM and the linker.
-- **The proof cache.** Anyone who can write to `$PARE_CACHE` can forge a result. Delete it to force fresh proofs.
+- **The proof cache.** Anyone with write access to cached proofs can forge a result. Keep the cache private.
 - **The hardware.** The audits recorded intermittent CPU errors on the development machine. Replay proofs on a healthy one before relying on them.
 
 Vector scans can read up to 31 bytes past a match, always within the same 4 KiB page. That cannot fault, but AddressSanitizer and Valgrind may report it.

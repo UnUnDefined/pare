@@ -345,7 +345,7 @@ class Keys(Case):
             for f in d.glob("*.json"):
                 f.write_text(f.read_text()[:20])  # who was stopped in the middle left this, and every later run ended with it
             self.assertEqual((profit.least([e], "native"), asked), (first, [1, 1, 1]))
-        self.assertIn("pare_x86_pixel.cpp", inspect.getsource(profit.files))
+        self.assertIn("evis_vec_pixel.cpp", inspect.getsource(profit.files))
 
     def test_the_lemmas_of_the_guard_belong_to_their_solvers(self):
         d, calls = self.folder(), []

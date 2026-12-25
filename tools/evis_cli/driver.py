@@ -15,7 +15,6 @@ into another folder because Cargo starts those crates as soon as pass 1 has writ
 
     EVIS_BACKEND   auto (default)  libevis.so if it is built, else plain rustc
                    libevis         libevis.so or an error
-                   legacy          the plugins and planners in tools/pare_opt_x86*. The first run proves their kernels, which takes 20 minutes
                    off             plain rustc
     EVIS_PLUGIN    another libevis.so than target/evis/libevis.so
     EVIS_ENGINES   all, or some of vec,seq,hints,anti_slp,clang_guard
@@ -49,7 +48,6 @@ MAKES = {"evis_opt.vec": ("vec", "clang_guard"), "evis_opt.seq": ("seq",), "evis
 # The planners in each engine, and what stands in for the answer of one that breaks down: nothing, or its n-th argument (the candidates that the others had found before it).
 PARTS = {"evis_opt.vec": {"lanes": None, "reductions": None, "surveyed_by": None, "walked": 2, "later": 2, "pixels": None, "guards": None},
          "evis_opt.seq": {"kernels": None, "parsers": None, "varints": None, "subsets": None, "prefixes": None}, "evis_opt.hints": {"stage1": None, "anti_slp": None}}
-CONTRACT = {"CALLS": "1", "UNDEF": "1", "FLOAT": "1", "BLOCKS": "1", "ACYCLIC": "400", "FUNCTION": "1", "LOCS": "1"}  # as tools/pare_bench asks for them
 DONE = ("lowered", "applied", "guarded")  # what the plugins call an entry that they carried out
 OWN = ("PARE_", "EVIS_")  # nobody outside steers the plugins
 
@@ -198,7 +196,7 @@ class Libevis:
         if not self.so.is_file():
             build = ROOT / "llvm-plugin/build_evis.sh"
             how = f"build it with: bash {build}" if build.exists() else "this checkout has no llvm-plugin/build_evis.sh yet"
-            raise Unavailable(f"{self.so} is not built; {how}. EVIS_BACKEND=legacy uses the older plugins, EVIS_BACKEND=off none")
+            raise Unavailable(f"{self.so} is not built; {how}")
         self.flags = [f"-Zllvm-plugins={self.so.resolve()}"]
         self.plugins = [self.so]
 
@@ -256,63 +254,12 @@ class Libevis:
         return out
 
 
-class Legacy:
-    """The plugins of Wave D, two of them: seq kernels (pare_x86_lower) and loops as vectors (pare_x86_ext). Hints change the code that the
-    others have a fingerprint of, pixels need a benchmark for every formula, and parsers wait for proofs of their own, so these three are not here."""
-    name = "legacy"
-    PARTS = (("build_x86_lower.sh", "PARE_X86", "x86"), ("build_x86_ext.sh", "PARE_X86_EXT", "x86_ext"))
-
-    def __init__(self):
-        build = lambda s: subprocess.run(["bash", str(ROOT / "llvm-plugin" / s)], capture_output=True, text=True, stdin=subprocess.DEVNULL)  # noqa: E731
-        self.plugins = []
-        for r in map(build, ("build.sh", *(p[0] for p in self.PARTS))):
-            if r.returncode:
-                raise Unavailable(f"the older plugins do not build here:\n{r.stderr[-2000:]}")
-            self.plugins.append(Path(r.stdout.strip().splitlines()[-1]).resolve())
-        self.flags = [f"-Zllvm-plugins={p}" for p in self.plugins]
-
-    def survey_env(self, work):
-        return {"PARE_CONTRACT_OUT": work / "contracts", **{f"PARE_CONTRACT_{k}": v for k, v in CONTRACT.items()}, **{f"{env}_SURVEY": work / f"survey-{part}" for _, env, part in self.PARTS}}
-
-    def digests(self):
-        return self._digests
-
-    def candidates(self, work):
-        from evis_opt import adapters
-        from pare_opt_x86 import kernels, planner, proofs
-        from pare_opt_x86_ext import kernels as wide, planner as lanes
-        proofs.JOBS = 1
-        paths = {part: work / f"{part}.json" for _, _, part in self.PARTS}
-        with kernels.old_plugin():
-            entries, evidence, _ = planner.make(work / "contracts", work / "survey-x86", workers=1)
-        kernels.write_plan(paths["x86"], entries)
-        paths["x86"].with_suffix(".proofs.json").write_text(json.dumps(evidence))
-        entries, evidence, loops = lanes.make(work / "contracts", work / "survey-x86_ext", workers=1)
-        wide.write_plan(paths["x86_ext"], entries)
-        paths["x86_ext"].with_suffix(".proofs.json").write_text(json.dumps({"entries": evidence, "loops": loops}))
-        self._digests = adapters.kernel_digests(**paths)
-        return adapters.collect(**paths, contracts=work / "contracts")
-
-    def apply_env(self, work, result):
-        from evis_opt import adapters
-        from pare_opt_x86 import kernels
-        from pare_opt_x86_ext import kernels as wide
-        out = {}
-        for (_, env, part), write in zip(self.PARTS, (kernels.write_plan, wide.write_plan)):
-            write(work / f"{part}.won.json", adapters.survivors(work / f"{part}.json", result))
-            out.update({f"{env}_PLAN": work / f"{part}.won.json", f"{env}_LOG": work / f"{part}.log.jsonl"})
-        return out
-
-    def log(self, work):
-        return [x for _, _, part in self.PARTS for x in rows(work / f"{part}.log.jsonl")]
-
-
 def backend(want=None):
     """What there is to optimize with. None: nothing, on purpose. Raises `Unavailable`."""
     want = want or os.environ.get("EVIS_BACKEND") or "auto"
-    if want not in ("auto", "libevis", "legacy", "off"):
-        raise Unavailable(f"EVIS_BACKEND={want}: auto, libevis, legacy or off")
-    return None if want == "off" else Legacy() if want == "legacy" else Libevis()
+    if want not in ("auto", "libevis", "off"):
+        raise Unavailable(f"EVIS_BACKEND={want}: auto, libevis or off")
+    return None if want == "off" else Libevis()
 
 
 def engines():

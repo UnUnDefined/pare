@@ -111,11 +111,12 @@ def export(crate, where=OUT / "src"):
 def plugin_sources():
     """Every file that the contract plugin is compiled from. What was extracted or measured with it is out of date when one of them changes."""
     here = ROOT / "llvm-plugin"
-    return [here / "pare_contract.cpp", *sorted(f for f in (here / "src").iterdir() if f.suffix in (".cpp", ".h"))]
+    inputs = [f for folder in ("src", "evis", "include") for f in (here / folder).iterdir() if f.suffix in (".cpp", ".h", ".inc")]
+    return [here / "build_evis.sh", *sorted(inputs)]
 
 
 def plugin():
-    return subprocess.run(["bash", ROOT / "llvm-plugin/build.sh"], capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run(["bash", ROOT / "llvm-plugin/build_evis.sh"], capture_output=True, text=True, check=True).stdout.strip()
 
 
 def cargo(src, target, mode, contracts=None, everything=False, jobs=WORKERS, host=False, options=None, flags=""):

@@ -4,7 +4,7 @@
     /home/micah/work/pare-ood/pare_slot.py --slots 1 -- python3 -B tools/test_evis_vec_plugin.py [Class ...]
 
     Sources    the three files compile alone, with -Wall -Wextra -Werror. The copy kernel is the one that was proved
-    Survey     the same turns, blocks and formulas as the two older plugins, to the letter
+    Survey     turns, blocks and formulas across both supported survey interfaces
     Symbolic   vec_lanes and vec_copy by `opt`, under default<O3> and lto<O3>, for target-cpu=x86-64-v3. The same results as LLVM alone
     Pixel      vec_pixel from an entry and from the table of formulas, under both. The same results
     Several    functions with several loops, and values that another engine replaces in between
@@ -230,75 +230,40 @@ class Sources(unittest.TestCase):
                 self.assertNotRegex(source, r"\bgetenv\b|cl::opt|CommandLine\.h")
 
     def test_3_the_copy_kernel_is_the_proved_one(self):
-        """`proofs.copy` reads the text in pare_x86_ext.cpp. Both files have to hold the same one."""
-        kernel = lambda f: re.search(r'kCopy\w*(?:\[\])? = R"pare\((.*?)\)pare"', (PLUGIN / f).read_text(), re.S)[1]  # noqa: E731
-        self.assertEqual(kernel("evis/evis_vec_symbolic.cpp"), kernel("pare_x86_ext.cpp"))
+        self.assertEqual(kernels.digest(), vec_source())
+        self.assertEqual(kernels.copy_text(), re.search(r'kCopy\[\] = R"pare\((.*?)\)pare"', (PLUGIN / MINE[1]).read_text(), re.S)[1])
 
 
 # -- Survey -------------------------------------------------------------------------------------------------------------------
 
-# What the older plugin says otherwise, and why this one is right. Each of them has to happen.
-REFUSED = {"rows4": "a pointer made from a number", "rows8": "a pointer made from a number"}  # Wave F.1: nobody knows which object it points into
-REWORDED = {"a call": "a call of a function that is defined elsewhere", "an instruction: udiv": "a division by something that is not a constant", "an instruction: srem": "a division by something that is not a constant"}
-CHOSEN = {"last_store_moves", "short_circuit"}  # Wave H1, P0-11: a choice stays a choice where the other form asks for the value that is not chosen
-# Wave H1, P0-9: every load has its `freeze`. The blocks are compared without them
-
-
 class Survey(unittest.TestCase):
-    def test_turns_are_those_of_the_older_plugin(self):
-        """Proofs are about the text of a turn and the machine code of its blocks. If both are the same, the proofs of pare_opt_x86_ext hold here. `REFUSED`, `REWORDED` and `CHOSEN` say
-        where this plugin is stricter"""
-        import test_evis_h1_ir_parity as parity  # only for the functions that compare text  # noqa: E402
-        seen, frozen = set(), 0
+    def test_turns_and_blocks_across_survey_interfaces(self):
+        """The compatibility survey uses different function fingerprints. The turns and block IR must agree."""
+        loops = {}
+        frozen = 0
         for source in (ext.loops(), ifconv.loops()):
             first, name = bitcode(source), source.stem
-            old = fresh(f"{name}.old")
-            _, new = together(lambda: llvm("opt", f"-load-pass-plugin={kernels.plugin()}", "-passes=default<O3>", "-disable-output", first, env={"PARE_X86_EXT_SURVEY": old}),
-                              lambda: look(first, "default<O3>", f"{name}.new"))
-            (was,), (now,) = [json.loads(f.read_text()) for f in old.glob("*.json")], new
-            if not was["turns"]:  # the older plugin has no AVX2 with the name of a processor alone: B2-T4
-                old = fresh(f"{name}.old_features")
-                llvm("opt", "-passes=default<O3>", "-disable-output", f"-load-pass-plugin={kernels.plugin()}", bitcode(source, "-Ctarget-feature=+avx2,+fma", cpu="haswell"), env={"PARE_X86_EXT_SURVEY": old})
-                new = look(WORK / f"{name}.haswell.in.bc", "default<O3>", f"{name}.new_features")
-                (was,), (now,) = [json.loads(f.read_text()) for f in old.glob("*.json")], new
-            self.assertGreater(len(was["turns"]), 15)
-            theirs, mine = ([{k: v for k, v in x.items() if k not in ("access", "reductions")} for x in m["loops"]] for m in (was, now))
-            self.assertEqual([(x["function"], x["header"]) for x in theirs], [(x["function"], x["header"]) for x in mine])
-            other = {"was": set(), "now": set()}  # the turns that only one of them has
-            for x, y in zip(theirs, mine):
-                f = x["function"]
-                if x != y:
-                    with self.subTest(name, function=f):
-                        seen.add(x.get("why") or f)
-                        other["was"].add(x.get("turn"))
-                        other["now"].add(y.get("turn"))
-                        if f in CHOSEN:
-                            choices = [sum(n["op"] == "select" for n in m["about"]["nodes"]) for m in (x, y)]
-                            self.assertGreater(choices[1], choices[0])
-                            self.assertEqual({**x, "about": 0, "turn": 0}, {**y, "about": 0, "turn": 0})
-                        elif "turn" in x:
-                            self.assertEqual((y["why"], "turn" in y), (REFUSED.get(f), False))
-                        else:
-                            self.assertEqual({**x, "why": REWORDED.get(x["why"])}, y)
-            for side, m, n in (("was", was, now), ("now", now, was)):
-                self.assertLessEqual(set(m["turns"]) - set(n["turns"]), other[side])
-            both = set(was["turns"]) & set(now["turns"])
-            self.assertGreater(len(both), 15)
-            self.assertEqual({k: was["turns"][k] for k in both}, {k: now["turns"][k] for k in both})
-            a, b = (parity.functions(parity.groups(f.read_text())) for f in (next(old.glob("*.ll")), now["blocks"]))
-            gone, come = ({f for f in x if any(t and t[:24] in f for t in other[side])} | {""} for side, x in (("was", a), ("now", b)))
-            self.assertEqual(set(a) - gone, set(b) - come)
-            for f in set(a) - gone:
-                with self.subTest(name, block=f):
-                    (x, few, _), (y, many, _) = parity.plain(a[f]), parity.plain(b[f])
-                    self.assertEqual(x, y)
-                    self.assertGreaterEqual(many, few)
-                    frozen += many > few
-            self.assertEqual((now["hook"], len(now["kernels"])), (EARLY, 64))
-        self.assertEqual(seen, {*REFUSED, *REWORDED, *CHOSEN})
+            folder = fresh(f"{name}.compat")
+            _, (now,) = together(lambda: llvm("opt", f"-load-pass-plugin={kernels.plugin()}", "-passes=default<O3>", "-disable-output", first, env={"PARE_X86_EXT_SURVEY": folder}),
+                                lambda: look(first, "default<O3>", f"{name}.new"))
+            was, = kernels.survey(folder)
+            self.assertGreater(len(now["turns"]), 15)
+            self.assertEqual(was["turns"], now["turns"])
+            self.assertEqual(was["loops"], now["loops"])
+            self.assertEqual(was["blocks"].read_bytes(), now["blocks"].read_bytes())
+            self.assertEqual((now["hook"], now["kernels"]), (EARLY, kernels.digest()))
+            loops.update({x["function"]: x for x in now["loops"]})
+            frozen += now["blocks"].read_text().count(" freeze ")
         self.assertGreater(frozen, 50)
+        for f in ("rows4", "rows8"):
+            self.assertEqual(loops[f]["why"], "a pointer made from a number")
+        for f in ("last_store_moves", "short_circuit"):
+            self.assertIn("select", {n["op"] for n in loops[f]["about"]["nodes"]})
+        for f, reason in (("calls", "a call of a function that is defined elsewhere"), ("divides", "a division by something that is not a constant"),
+                          ("remainder", "a division by something that is not a constant")):
+            self.assertEqual(loops[f]["why"], reason)
 
-    def test_formulas_are_those_of_the_older_plugin(self):
+    def test_formulas_across_survey_interfaces(self):
         first = bitcode(TOOLS / "pare_opt_pixel/synthetic.rs", "-Cdebuginfo=1", crate="bin")
         file = WORK / "old_pixels.jsonl"
         _, now = together(lambda: llvm("opt", f"-load-pass-plugin={pixel_planner.plugin()}", "-passes=default<O3>", "-disable-output", first, env={"PARE_PIXEL_SURVEY": file}),

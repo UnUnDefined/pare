@@ -36,7 +36,7 @@ ZIPPED = {"xml": "tests/xmlts20130923.zip"}  # its tests call `unzip`, which thi
 def cargo(crate, arm, run=True, **env):
     _, folder, more = CRATES[crate]
     w = OUT / crate
-    plugins = "" if arm == "plain" else "".join(f"-Zllvm-plugins={p} " for p in (bench.rb.plugin(), kernels.plugin()))
+    plugins = "" if arm == "plain" else f"-Zllvm-plugins={kernels.plugin()} "
     env = bx.environment(CARGO_TARGET_DIR=str(w / f"target-{arm}"), RUSTFLAGS=plugins + "-C opt-level=3 --cap-lints allow " + bx.FLAVOURS["wall"], CARGO_BUILD_JOBS="1", CARGO_NET_OFFLINE="true", CARGO_PROFILE_RELEASE_LTO="off", **env)
     if crate in DEBUG:
         env |= {f"CARGO_PROFILE_DEV_{k}": v for k, v in (("OPT_LEVEL", "3"), ("DEBUG", "0"), ("DEBUG_ASSERTIONS", "false"), ("OVERFLOW_CHECKS", "false"))}

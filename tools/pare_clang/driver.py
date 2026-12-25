@@ -4,13 +4,13 @@
     python3 -B tools/pare_clang/driver.py file.c [-o file.o] [--flags "-mavx2 -mbmi -mbmi2"] [--scans] [--laws] [--work folder]
 
   clang -O3, stopped in front of its first pass      the IR as the front end writes it. No -march=native, nothing is added
-  opt -O3 + pare_clang_guard (draft) + pare_contract what the loops do, and drafts of guards against overlapping buffers
+  opt -O3 + libevis.so (guard drafts and contracts)  what the loops do, and drafts of guards against overlapping buffers
   apart_guard.py                                     Bitwuzla and Z3 prove the drafts -> guard plan
   opt -O3 + guard plan + contracts + x86 survey      what the loops do now, with a proved guard in front of some
   pare_opt_x86/planner.py                            both solvers prove which loops a kernel may replace -> x86 plan
   opt -O3 + guard plan + x86 plan, then llc -O3      the object file
 
-clang from llvm.org is linked statically and cannot load the plugins, so the second half of clang -O3 runs in the `opt` and `llc` of the
+clang from llvm.org is linked statically and cannot load the plugin, so the second half of clang -O3 runs in the `opt` and `llc` of the
 same LLVM. `plain()` does that without a plugin: the control that shows that this detour by itself changes nothing.
 """
 import argparse
@@ -71,8 +71,8 @@ def llvm():
 
 
 @functools.lru_cache(None)
-def plugin(name):
-    return script(ROOT / "llvm-plugin" / {"guard": "build_clang.sh", "contract": "build.sh", "x86": "build_x86_lower.sh", "hints": "build_hints.sh"}[name])
+def plugin():
+    return script(ROOT / "llvm-plugin/build_evis.sh")
 
 
 def compiler(source):
@@ -86,9 +86,10 @@ def raw(source, out, flags=FLAGS):
     return out
 
 
-def opt(ir, out, *plugins, passes="default<O3>", **env):
-    """clang -O3's pipeline with plugins. Their order matters: the guard goes first, so that the others see what it did."""
-    return run(llvm() / "opt", *(f"-load-pass-plugin={plugin(p)}" for p in plugins), f"-passes={passes}", "-S", ir, "-o", out, **env)
+def opt(ir, out, *, load=False, passes="default<O3>", **env):
+    """Run the pipeline once. libevis.so orders the guard before contracts and lowering."""
+    flags = [f"-load-pass-plugin={plugin()}"] if load else []
+    return run(llvm() / "opt", *flags, f"-passes={passes}", "-S", ir, "-o", out, **env)
 
 
 def llc(ir, out):
@@ -133,7 +134,7 @@ def compile_file(source, work, flags=FLAGS, scans=False, guard=True, every=False
     more = {"PARE_GUARD_ALL": "1"} if every else {}
     log = work / "guard.jsonl"
     log.unlink(missing_ok=True)
-    opt(ir, work / "draft.ll", "guard", "contract", PARE_GUARD_DRAFT=drafts, PARE_GUARD_LOG=log, **more, **contract_env(first))
+    opt(ir, work / "draft.ll", load=True, PARE_GUARD_DRAFT=drafts, PARE_GUARD_LOG=log, **more, **contract_env(first))
     said = {x["loop"]: x for x in lines(log) if "loop" in x}
     clock("opt with drafts")
     found = sorted(drafts.glob("*.json"))
@@ -148,14 +149,13 @@ def compile_file(source, work, flags=FLAGS, scans=False, guard=True, every=False
     # B: the same with the proved guards
     second, survey = folder(work / "contracts-b"), folder(work / "survey")
     log.unlink(missing_ok=True)
-    opt(ir, work / "survey.ll", "guard", "contract", "x86", PARE_GUARD_LOG=log, PARE_X86_SURVEY=survey, **use, **contract_env(second))
+    opt(ir, work / "survey.ll", load=True, PARE_GUARD_LOG=log, PARE_X86_SURVEY=survey, **use, **contract_env(second))
     finished = [x["loop"] for x in lines(log) if x["action"] == "guarded"]
     if sorted(finished) != sorted(proved):
         raise Failed(f"proved {sorted(proved)}, but the plugin guarded {sorted(finished)}: {lines(log)[:3]}")
     clock("opt with guards")
     proofs.JOBS = 1
-    with kernels.old_plugin():
-        entries, evidence, no = planner.make(second, survey, workers=1)
+    entries, evidence, no = planner.make(second, survey, workers=1)
     kept = [e for e in entries if scans or e["kind"] not in SHORT_RUNS]
     kernels.write_plan(work / "x86_plan.json", kept)
     (work / "x86_plan.proofs.json").write_text(json.dumps(evidence, indent=1))
@@ -163,7 +163,7 @@ def compile_file(source, work, flags=FLAGS, scans=False, guard=True, every=False
     # C: both plans, no contracts
     done = work / "x86.jsonl"
     done.unlink(missing_ok=True)
-    opt(ir, work / "pare.ll", "guard", "x86", PARE_X86_PLAN=work / "x86_plan.json", PARE_X86_LOG=done, **use)
+    opt(ir, work / "pare.ll", load=True, PARE_X86_PLAN=work / "x86_plan.json", PARE_X86_LOG=done, **use)
     llc(work / "pare.ll", work / "pare.o")
     clock("opt and llc")
     report = {"source": str(source), "flags": list(flags), "object": str(work / "pare.o"), "guards": proved, "guards_refused": refused,

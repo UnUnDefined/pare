@@ -8,7 +8,7 @@ A bounds check inside a loop is often dead for all turns or for none, and which 
 nothing by itself. It becomes one more fact about the entry of the loop, in a copy of the contract, and there `hacks.gate` has to
 prove that every single exit in question is dead. The test is built from values that exist before the loop and from operations that
 are defined for all inputs, without the promises (nuw, nsw) that LLVM made for the same operations elsewhere: what is proved is about
-the very expression that pare_hints.cpp puts in front of the loop. If the test fails the old loop runs, with everything in it.
+the very expression that evis_hints.cpp puts in front of the loop. If the test fails the old loop runs, with everything in it.
 
 The test costs something every time the loop is entered, and a loop that makes three turns never earns that back. So the first thing
 that is tested is the number of turns, if it is known by then: with fewer than `pays` of them the old loop runs, and the rest of the

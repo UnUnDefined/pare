@@ -693,15 +693,13 @@ class BothLayers(unittest.TestCase):
 
     def test_one_build(self):
         from pare_opt_x86 import kernels, planner as x86_planner
-        os.environ.setdefault("EVIS_USE_LIBEVIS", "0")  # libevis.so has hints and contracts of its own, and would do everything twice
         where = WORK / "layers"
         shutil.rmtree(where, ignore_errors=True)
         for d in ("contracts", "record", "survey", "contracts2", "survey2"):
             (where / d).mkdir(parents=True)
         src = where / "t.rs"
         src.write_text(self.SOURCE)
-        contract, hints = build.plugins()
-        flags = [f"-Zllvm-plugins={p}" for p in (hints, contract, kernels.plugin())]
+        flags = build.flags("hints")
 
         def rustc(name, plugins=flags, **asked):  # native, because layer 2B wants to see AVX2 and BMI2 by name
             cmd = ["rustc", "--edition=2021", "-Copt-level=3", "-Ctarget-cpu=native", "-Ccodegen-units=1", *plugins, *OPTIONS, str(src), "-o", str(where / f"{name}.so")]

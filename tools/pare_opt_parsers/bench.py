@@ -83,7 +83,7 @@ def survey(split, flavour):
     for f in folders:
         shutil.rmtree(f, ignore_errors=True)
         f.mkdir(parents=True)
-    build(split, flavour, "survey", (rb.plugin(), kernels.plugin()), PARE_CONTRACT_OUT=folders[0], PARE_PARSERS_SURVEY=folders[1], **{f"PARE_CONTRACT_{k}": v for k, v in rb.MODES.items()})
+    build(split, flavour, "survey", (kernels.plugin(),), PARE_CONTRACT_OUT=folders[0], PARE_PARSERS_SURVEY=folders[1], **{f"PARE_CONTRACT_{k}": v for k, v in rb.MODES.items()})
     return folders
 
 
@@ -91,7 +91,7 @@ def lower(split, flavour, plan, arm="run"):
     """Build with a plan. Returns what the plugin said about each entry."""
     log = folder(split, flavour) / f"{arm}.log.jsonl"
     log.unlink(missing_ok=True)
-    build(split, flavour, arm, (rb.plugin(), kernels.plugin()), PARE_PARSERS_PLAN=plan, PARE_PARSERS_LOG=log)
+    build(split, flavour, arm, (kernels.plugin(),), PARE_PARSERS_PLAN=plan, PARE_PARSERS_LOG=log)
     return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
 
 
@@ -192,12 +192,12 @@ def micro_build():
         if r.returncode:
             raise SystemExit(r.stderr[-3000:])
         return d / arm
-    both = rb.plugin(), kernels.plugin()
+    plugins = (kernels.plugin(),)
     out = {"plain": rustc("plain")}
-    rustc("survey-program", both, PARE_CONTRACT_OUT=d / "contracts", PARE_PARSERS_SURVEY=d / "survey", **{f"PARE_CONTRACT_{k}": v for k, v in rb.MODES.items()})
+    rustc("survey-program", plugins, PARE_CONTRACT_OUT=d / "contracts", PARE_PARSERS_SURVEY=d / "survey", **{f"PARE_CONTRACT_{k}": v for k, v in rb.MODES.items()})
     entries, _, refused = plan.make(d / "contracts", d / "survey", only=lambda c: c["metadata"]["function"] in MICRO, blocks=True)
     kernels.write_plan(d / "plan.json", entries)
-    out["run"] = rustc("run", both, PARE_PARSERS_PLAN=d / "plan.json", PARE_PARSERS_LOG=d / "log")
+    out["run"] = rustc("run", plugins, PARE_PARSERS_PLAN=d / "plan.json", PARE_PARSERS_LOG=d / "log")
     said = {x["function"]: (x["kind"], x["action"], x["why"]) for x in map(json.loads, (d / "log").read_text().splitlines())}
     if {n: s[:2] for n, s in said.items()} != {n: ("bits", "lowered") for n in MICRO}:
         raise SystemExit(f"micro: {said}, refused {refused}")

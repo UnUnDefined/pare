@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of safe prefixes: llvm-plugin/pare_vec_prefix.cpp, and the proofs in tools/pare_opt_vec/proofs.py.
+"""Tests of safe prefixes: llvm-plugin/evis/evis_seq_vec_prefix.cpp, and the proofs in tools/pare_opt_vec/proofs.py.
 
     python3 -B tools/test_pare_opt_vec.py [-v] [name filter]
 
@@ -20,7 +20,7 @@ from pare_opt_vec import bench_vec as bench, build, proofs  # noqa: E402
 
 ONLY = ""
 SOURCE = ROOT / "tools/pare_opt_vec/micro.rs"
-PLUGIN = ROOT / "llvm-plugin/pare_vec_prefix.cpp"
+PLUGIN = ROOT / "llvm-plugin/evis/evis_seq_vec_prefix.cpp"
 WORK = build.OUT / "test"
 PARTS = 4
 VECTOR = ("xor_u8 upper_u8 copy_u8 widen_u16 mul_i32 scale_f32 wide_u64 new_i32 new_u8 reserved_f32 two_u8 sum_push unzip_u8 zip_u8 index_u32 down_u32 checked_u16 chunks_u16 signed_u32 held through over raw_u8 raw_full machine").split()
@@ -72,7 +72,7 @@ def assembly(arm):
 
 
 def of(functions, name, fast):
-    return [v for k, v in functions.items() if f"5micro{len(name)}{name}" in k and k[k.index("5micro") + len(f"5micro{len(name)}{name}"):][:1] in ("", ".", "1", "B") and (".pare.fast" in k) == fast]
+    return [v for k, v in functions.items() if f"5micro{len(name)}{name}" in k and k[k.index("5micro") + len(f"5micro{len(name)}{name}"):][:1] in ("", ".", "1", "B") and (".evis.fast" in k) == fast]
 
 
 class Proofs(unittest.TestCase):
@@ -115,7 +115,7 @@ class Same(unittest.TestCase):
         for line in out.read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("cfn="):
                 name = line[4:].strip()
-            elif line.startswith("calls=") and ".pare.fast" in name:
+            elif line.startswith("calls=") and ".evis.fast" in name:
                 m = re.search(r"5micro(\d+)(\w+)", name)
                 f = m[2][:int(m[1])]
                 calls[f] = calls.get(f, 0) + int(line[6:].split()[0])
@@ -149,19 +149,21 @@ class Code(unittest.TestCase):
         text = ir("vec")
         for f in VECTOR:
             for fast in of(text, f, True):
-                self.assertRegex(fast.splitlines()[0], r"preserve_mostcc .*align 64")
+                # preserve_most does not save vector registers. The outliner uses C with live FP values.
+                self.assertIn("align 64", fast.splitlines()[0])
+                self.assertEqual("preserve_mostcc" in fast.splitlines()[0], f not in ("scale_f32", "reserved_f32"), f)
                 self.assertRegex(fast, r"store <\d+ x (i8|i16|i32|i64|float)>")
                 self.assertNotRegex(fast, r"grow_one|do_reserve|finish_grow|panic")
             caller = "".join(of(text, f, False))
-            self.assertRegex(caller, r"call [^\n]*preserve_mostcc [^\n]*\.pare\.fast")
-        self.assertFalse([f for f in ir("native") if ".pare.fast" in f])
+            self.assertRegex(caller, r"call [^\n]*\.evis\.fast")
+        self.assertFalse([f for f in ir("native") if ".evis.fast" in f])
 
     def test_every_fast_function_is_called_with_its_own_convention(self):
         for arm in ("vec", "c"):
             text = ir(arm)
-            fast = {f: "preserve_mostcc" in t.splitlines()[0] for f, t in text.items() if ".pare.fast" in f}
+            fast = {f: "preserve_mostcc" in t.splitlines()[0] for f, t in text.items() if ".evis.fast" in f}
             self.assertGreater(len(fast), 20)
-            calls = [(m[2], "preserve_mostcc" in m[1]) for t in text.values() for m in re.finditer(r'(?:call|invoke) ([^\n@]*)@"?([\w.$]+\.pare\.fast[\w.]*)"?\(', t)]
+            calls = [(m[2], "preserve_mostcc" in m[1]) for t in text.values() for m in re.finditer(r'(?:call|invoke) ([^\n@]*)@"?([\w.$]+\.evis\.fast[\w.]*)"?\(', t)]
             self.assertEqual({f for f, _ in calls}, set(fast))
             self.assertEqual([c for c in calls if fast[c[0]] != c[1]], [])
             self.assertTrue(arm == "vec" or not any(fast.values()))
@@ -186,13 +188,13 @@ class Code(unittest.TestCase):
     def test_registers_of_the_caller_survive(self):
         """Every register that preserve_most promises is saved before it is written. Checked by reading the code of the fast functions."""
         most = {f for f, t in ir("vec").items() if "preserve_mostcc" in t.splitlines()[0]}
-        void = {f.split(".pare.fast")[0] for f in most if "preserve_mostcc void" in ir("vec")[f].splitlines()[0]}  # the others return something in rax
+        void = {f.split(".evis.fast")[0] for f in most if "preserve_mostcc void" in ir("vec")[f].splitlines()[0]}  # the others return something in rax
         self.assertGreater(len(most), 20)
         for name, code in assembly("vec").items():
-            if ".pare.fast" in name and name.split(".pare.fast")[0] in {f.split(".pare.fast")[0] for f in most}:
+            if ".evis.fast" in name and name.split(".evis.fast")[0] in {f.split(".evis.fast")[0] for f in most}:
                 saved = {x.split()[1] for x in code if x.startswith("push ")} | {m[1] for x in code if (m := re.match(r"mov\s+QWORD PTR \[rsp[^\]]*\],(r\w+)", x))}
                 written = {full(m[1]) for x in code if (m := re.match(r"(?!cmp|test|push|j|vmovdqu|vmovups|bt\s)\w+\s+(r\w+|e\w\w?|[abcd][lhx]|[sd]il?|bpl?)(?:,|$)", x))}
-                free = {"r11", "rsp"} | ({"rax"} if name.split(".pare.fast")[0] not in void else set())
+                free = {"r11", "rsp"} | ({"rax"} if name.split(".evis.fast")[0] not in void else set())
                 self.assertEqual({r for r in written if r} - saved - free, set(), name)
 
 
@@ -257,7 +259,7 @@ class Pipelines(unittest.TestCase):
         self.assertEqual([x for x in zip(results(bench.micro_binary("native"), 1), results(WORK / name, 1), strict=True) if x[0] != x[1]], [])
         log = WORK / f"{name}.jsonl"  # not there if there was nothing to look at
         rows = [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
-        fast = subprocess.run(["nm", WORK / name], capture_output=True, text=True, check=True).stdout.count(".pare.fast")
+        fast = subprocess.run(["nm", WORK / name], capture_output=True, text=True, check=True).stdout.count(".evis.fast")
         return sum(r["applied"] for r in rows), fast
 
     def enough(self, name, *options):
@@ -281,8 +283,8 @@ class Pipelines(unittest.TestCase):
         self.assertEqual(self.built("os", "-Copt-level=s")[1], 0)
 
     def test_address_sanitizer(self):
-        """The changed code under AddressSanitizer: no write behind the buffer, no read of a freed one."""
-        self.enough("asan", "-Zsanitizer=address")
+        """The unified eligibility check leaves sanitizer-instrumented functions alone."""
+        self.assertEqual(self.built("asan", "-Zsanitizer=address"), (0, 0))
 
 
 class Agreement(unittest.TestCase):

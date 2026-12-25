@@ -211,9 +211,11 @@ def calm(limit=1.35, patience=300):
 
 @functools.lru_cache(None)
 def plugin(which):
-    """Path of a plugin, built if its source changed. contract, hints and x86_lower are used as they are."""
+    """Load the pipeline probe separately from the optimization plugin."""
+    if which == "evis":
+        return str(Path(output("bash", ROOT / "llvm-plugin/build_evis.sh")).resolve(strict=True))
     if which != "probe":
-        return str(Path(output("bash", ROOT / "llvm-plugin" / {"contract": "build.sh"}.get(which, f"build_{which}.sh"))).resolve(strict=True))
+        raise ValueError(which)
     so, source = OUT / "probe/libpare_probe.so", HERE / "probe.cpp"
     if not so.exists() or so.stat().st_mtime < source.stat().st_mtime:
         so.parent.mkdir(parents=True, exist_ok=True)

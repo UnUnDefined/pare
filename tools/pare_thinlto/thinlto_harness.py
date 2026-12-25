@@ -13,7 +13,7 @@ report.py makes the tables.
 MODE is off, thin100 or thin300 (builds.py). The program is the Training split of tools/pare_bench with all its workloads.
 
   native    rustc without any plugin
-  survey    all three plugins look on: contracts, fingerprints. Nothing is changed, so its code is the code of `native`, and that is checked
+  survey    libevis.so records: contracts, fingerprints. Nothing is changed, so its code is the code of `native`, and that is checked
   pare      proved hints and the `safe` x86 kernels in one build, no profile. The kernels go first; a function that has one gets no hints
   placebo   the functions with hints are simplified once more and nothing else. What this arm gains is not due to a proof
 
@@ -44,7 +44,6 @@ import corpus  # noqa: E402
 import runtime_bench as rb  # noqa: E402
 from pare_thinlto import builds  # noqa: E402
 
-os.environ.setdefault("EVIS_USE_LIBEVIS", "0")  # the plugins of `builds.load` are the old ones, so the proofs have to be about those
 
 BASE = builds.OUT / "modes"
 SPLIT = "train"  # Val-1 has been used up, Val-2 and later are blind. Nothing here may be chosen by them
@@ -187,7 +186,7 @@ def build(mode, arm):
         for x in ("contracts", "survey", "record"):
             shutil.rmtree(w / x, ignore_errors=True)
             (w / x).mkdir(parents=True)
-        options += builds.load("contract", "x86_lower", "hints")
+        options += builds.load("evis")
         env = {"PARE_CONTRACT_OUT": w / "contracts", "PARE_X86_SURVEY": w / "survey", "PARE_HINTS_RECORD": w / "record", **CONTRACT}
     elif arm != "native":
         if not current(target(mode, "native")):
@@ -196,7 +195,7 @@ def build(mode, arm):
             plan(mode)  # a proof is about one version of a function, and the plugins refuse it for any other
         for x in (f"{arm}.stats.jsonl", *(("x86.log.jsonl",) if arm == "pare" else ())):
             (w / x).unlink(missing_ok=True)
-        options += builds.load("x86_lower", "hints")  # in this order: hooks run in the order in which plugins are loaded
+        options += builds.load("evis")
         env = {"PARE_HINTS_FILE": w / "hints.json", "PARE_HINTS_STATS": w / f"{arm}.stats.jsonl"}
         env |= {"PARE_X86_PLAN": w / "x86_plan.json", "PARE_X86_LOG": w / "x86.log.jsonl"} if arm == "pare" else {"PARE_HINTS_PLACEBO": 1}
     row = builds.build(w / "bin", mode, target(mode, arm), options, main=stamp(), **env)
@@ -502,10 +501,10 @@ def compile_times(modes, n):
         if a == "survey":
             for x in ("contracts", "survey", "record"):
                 (tmp / x).mkdir(parents=True)
-            options += builds.load("contract", "x86_lower", "hints")
+            options += builds.load("evis")
             env = {"PARE_CONTRACT_OUT": tmp / "contracts", "PARE_X86_SURVEY": tmp / "survey", "PARE_HINTS_RECORD": tmp / "record", **CONTRACT}
         elif a == "pare":
-            options += builds.load("x86_lower", "hints")
+            options += builds.load("evis")
             env = {"PARE_HINTS_FILE": w / "hints.json", "PARE_X86_PLAN": w / "x86_plan.json"}
         before = builds.calm()
         row = builds.build(source() / "bin", m, tmp / "target", options, **env)
@@ -560,7 +559,7 @@ def tests(mode, crate, budget=4):
     said = subprocess.run(["cargo", "tree", "--offline", "-e", "normal", "--prefix", "none", "--format", "{p}"], cwd=w / "src" / folder, env=builds.clean(), capture_output=True, text=True, check=True).stdout
     packages = {x.split()[0] for x in said.splitlines() if x.strip()}
     row["packages"], only = sorted(packages), " ".join(packages)
-    r, _ = cargo("survey", False, builds.load("contract", "x86_lower", "hints"), PARE_THINLTO_ONLY=only, PARE_CONTRACT_OUT=w / "contracts", PARE_X86_SURVEY=w / "survey", PARE_HINTS_RECORD=w / "record", **CONTRACT)
+    r, _ = cargo("survey", False, builds.load("evis"), PARE_THINLTO_ONLY=only, PARE_CONTRACT_OUT=w / "contracts", PARE_X86_SURVEY=w / "survey", PARE_HINTS_RECORD=w / "record", **CONTRACT)
     if r.returncode:
         return {**row, "error": r.stderr[-1500:]}
     hot, crates = set(), {x.replace("-", "_") for x in packages | {crate_name(w / "src" / folder)}}
@@ -575,7 +574,7 @@ def tests(mode, crate, budget=4):
     os.environ["PARE_CONTRACT_CACHE"] = str(BASE / "hint-cache")
     m = hints.plan(w / "contracts-hot", w / "record", 1, budget)
     (w / "hints.json").write_text(hints.seal(m))
-    r, _ = cargo("pare", True, builds.load("x86_lower", "hints"), PARE_THINLTO_ONLY=only, PARE_HINTS_FILE=w / "hints.json", PARE_HINTS_STATS=w / "stats.jsonl", PARE_X86_PLAN=w / "x86_plan.json", PARE_X86_LOG=w / "x86.log.jsonl")
+    r, _ = cargo("pare", True, builds.load("evis"), PARE_THINLTO_ONLY=only, PARE_HINTS_FILE=w / "hints.json", PARE_HINTS_STATS=w / "stats.jsonl", PARE_X86_PLAN=w / "x86_plan.json", PARE_X86_LOG=w / "x86.log.jsonl")
     after, again = crate_tests.outcome(r)
     log = [json.loads(x) for x in (w / "x86.log.jsonl").read_text().splitlines()] if (w / "x86.log.jsonl").exists() else []
     from pare_opt_hints import bench_hints

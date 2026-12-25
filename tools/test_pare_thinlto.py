@@ -41,7 +41,9 @@ class Hooks(unittest.TestCase):
     def test_thin_runs_the_plugins_after_the_link_only(self):
         r = self.of("thin100")
         self.assertGreater(r["hooks"][POST]["modules"], 2)  # std is compiled as well
-        self.assertEqual(r["x86 survey"]["functions"], r["hooks"][POST]["defined"])
+        self.assertGreater(r["x86 survey"]["functions"], 0)
+        self.assertEqual(r["survey hooks"], ["optimizer_early"])
+        self.assertTrue(r["survey matches loops"])
         self.assertEqual(r["hint records"], r["hooks"][POST]["defined"])  # once per function, although the hook before the link runs too
         self.assertEqual(r["written twice"], 0)
 
@@ -68,11 +70,13 @@ class Hooks(unittest.TestCase):
     def test_100_is_the_default_limit(self):
         self.assertEqual(self.of("thin")["hooks"], self.of("thin100")["hooks"])
 
-    def test_fat_lto_is_seen_by_the_contract_plugin_alone(self):
+    def test_fat_lto_surveys_loops_at_vectorizer_start(self):
         r = self.of("fat")
         self.assertNotIn("OptimizerEarly FullLTOPostLink", r["hooks"])
         self.assertTrue(all(self.whole(r, c) for c in hooks.CALLERS))
-        self.assertEqual(r["x86 survey"]["functions"], 0)  # unified libevis.so closes x86 survey in Fat LTO
+        self.assertGreater(r["x86 survey"]["functions"], 0)
+        self.assertEqual(r["survey hooks"], ["vectorizer_start"])
+        self.assertTrue(r["survey matches loops"])
         self.assertGreater(r["hint records"], 0)  # B2-T3 closed Fat-LTO hints via VectorizerStart
 
     def test_modules_compiled_at_once_write_the_same_as_one_by_one(self):
@@ -119,7 +123,7 @@ class Builds(unittest.TestCase):
         def recorded(only):
             folder = self.dir / f"record of {only}"
             folder.mkdir()
-            builds.build(self.src, "off", self.dir / "D", (*hooks.FLAGS, *builds.load("hints")), PARE_HINTS_RECORD=folder, PARE_THINLTO_ONLY=only)
+            builds.build(self.src, "off", self.dir / "D", (*hooks.FLAGS, *builds.load("evis")), PARE_HINTS_RECORD=folder, PARE_THINLTO_ONLY=only)
             return {x for f in folder.iterdir() for x in f.read_text().splitlines()}
         helper, caller = recorded("helper"), recorded("caller")
         self.assertTrue(helper and caller and not helper & caller)

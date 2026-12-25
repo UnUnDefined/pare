@@ -4,11 +4,11 @@
     python3 -B tools/pare_opt_hints/combined.py build | check | count | time | report  [--split train|val] [--layouts 8] [--rounds 12] [--only WORKLOAD ...]
 
   native     rustc without any plugin
-  hints      libpare_hints.so applies hints.json, in functions where that saved instructions
-  x86        libpare_x86_lower.so applies its plan, in functions where that saved instructions
+  hints      libevis.so applies hints.json, in functions where that saved instructions
+  x86        libevis.so applies its plan, in functions where that saved instructions
   combined   both, in one run of rustc
 
-ORDER MATTERS. A plugin acts in the order of the command line, and here the hints come first. A plan of layer 2B is tied to the code of a
+libevis.so applies hints before lowering. A plan of layer 2B is tied to the code of a
 function by a hash, and its proofs are about that code. So for `combined` the contracts and the survey are made anew, by a build in which
 the hints have been applied already: layer 2B proves what it needs about the changed function, its new loops included, and in the last build
 it meets that very function again. Whatever does not fit is skipped, as always.
@@ -62,8 +62,7 @@ def binary(split, arm):
 def flags(arm):
     if arm == "native":
         return bx.FLAGS + bx.FLAVOURS[FLAVOUR]
-    contract, hints = build.plugins()
-    return " ".join(f"-Zllvm-plugins={p}" for p in (hints, contract, kernels.plugin())) + " " + bx.FLAGS + bx.FLAVOURS[FLAVOUR]
+    return " ".join(build.flags("hints")) + " " + bx.FLAGS + bx.FLAVOURS[FLAVOUR]
 
 
 def cargo(split, arm, **asked):

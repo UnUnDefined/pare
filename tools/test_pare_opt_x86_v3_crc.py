@@ -214,7 +214,7 @@ class Processors(unittest.TestCase):
                 self.assertEqual({f for f in KINDS if proofs.scan_code("eq1")[0] in base.symbol(so, f)}, {"find_eq1"} & want)
                 self.assertEqual([bool(re.search(rf"pclmul\w+ {r}mm", text["crc32"])) for r in "xy"], [bits > 0, bits == 256])
                 self.assertEqual(bool(re.search(r"\bcrc32 ", text["crc32c"])), "crc32c" in want)
-                limbs = ["pare_x86_mul_acc"] if re.search(r" pare_x86_mul_acc$", base.run(["nm", so]).stdout, re.M) else []
+                limbs = [kernels.mul_acc_symbol()] if re.search(rf" {kernels.mul_acc_symbol()}$", base.run(["nm", so]).stdout, re.M) else []
                 self.assertEqual(bool(limbs), "mul_acc" in want)
                 self.assertEqual(used(so, [*KINDS, *limbs]) - cfg, set(), "an instruction that this processor does not have")
                 if cfg & EXTENSIONS <= self.host:

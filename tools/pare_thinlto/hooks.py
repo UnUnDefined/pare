@@ -63,7 +63,7 @@ def observed(mode, extra, jobs):
         (w / x).mkdir(parents=True)
     text = b"".join(p.read_bytes() for p in sorted((builds.HERE / "fixture").rglob("*")) if p.is_file())
     src = fixture(builds.OUT / "hooks" / f"src-{hashlib.sha256(text).hexdigest()[:12]}")  # one for all: Cargo hashes the path into the names of symbols
-    row = builds.build(src, mode, w / "target", (*FLAGS, *extra, *builds.load("probe", "contract", "x86_lower", "hints")), PARE_PROBE_OUT=w / "probe.jsonl", PARE_CONTRACT_OUT=w / "contracts",
+    row = builds.build(src, mode, w / "target", (*FLAGS, *extra, *builds.load("probe", "evis")), PARE_PROBE_OUT=w / "probe.jsonl", PARE_CONTRACT_OUT=w / "contracts",
                        PARE_X86_SURVEY=w / "survey", PARE_HINTS_RECORD=w / "record", jobs=jobs, **CONTRACT)
     seen = [json.loads(x) for x in (w / "probe.jsonl").read_text().splitlines()]
     hooks = collections.defaultdict(collections.Counter)
@@ -74,21 +74,26 @@ def observed(mode, extra, jobs):
             t[k] += s[k]
     leaving = {s["hook"]: sorted({x for x in s["leaving"] if x.split(" -> ")[0] in CALLERS and "helper" in x}) for s in seen if any(x.startswith("call_") for x in s["leaving"])}
     states, skipped, twice, everything = {}, 0, collections.Counter(), set()
+    loop_functions = set()
     for f in (w / "contracts").glob("*.jsonl"):
         for line in f.read_text().splitlines():
             c = json.loads(line)
             skipped += c.get("skipped_available_externally", 0) if c["schema"].startswith("pare.process") else 0
             m = c.get("metadata", {})
+            if c.get("kind") == "loop":
+                loop_functions.add((m["module"], m["hook"], m["function"]))
             everything.add(line if m else "")
             if m.get("function") in CALLERS and c["kind"] in ("loop", "acyclic_function", "function"):
                 twice[m["module"], m["region_id"]] += 1
                 states.setdefault(m["function"], []).append(("whole" if c["contract_complete"] else "stopped: " + ", ".join(sorted({f"{u['reason']} {u['detail']}"[:60] for u in c["unaccounted"]}))))
     survey = [json.loads(f.read_text()) for f in (w / "survey").glob("*.json")]
+    surveyed = {(s["module"], s["hook"], f) for s in survey for f in s["functions"]}
     records = [json.loads(x) for f in (w / "record").iterdir() for x in f.read_text().splitlines()]
     out = subprocess.run([builds.program(w / "target", "caller")], capture_output=True, text=True, check=True).stdout.strip()
     digest = hashlib.sha256("\n".join([*sorted(everything), *sorted(json.dumps(x, sort_keys=True) for x in (*survey, *records))]).encode()).hexdigest()
     return {"mode": mode, "extra": list(extra), "written": digest, "hooks": {k: dict(v) for k, v in hooks.items()}, "leaving": leaving, "contracts": states, "written twice": sum(n > 1 for n in twice.values()),
-            "copies skipped by the contract plugin": skipped, "x86 survey": {"modules": len(survey), "functions": sum(len(s["functions"]) for s in survey)}, "hint records": len(records), "output": out, "build": row}
+            "copies skipped by the contract plugin": skipped, "survey matches loops": surveyed == loop_functions, "survey hooks": sorted({s["hook"] for s in survey}),
+            "x86 survey": {"modules": len(survey), "functions": sum(len(s["functions"]) for s in survey)}, "hint records": len(records), "output": out, "build": row}
 
 
 def show(r):

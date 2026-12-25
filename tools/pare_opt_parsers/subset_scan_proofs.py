@@ -392,7 +392,7 @@ def _tool(*command):
 @functools.lru_cache(None)
 def compiled(plugin=None):
     """(name of the kernel in this libevis.so, {pipeline: its machine code}). Raises SystemExit if the plugin has none."""
-    plugin = plugin or kernels.lower.libevis(True)
+    plugin = plugin or kernels.plugin()
     with tempfile.TemporaryDirectory() as d:
         d, out, names = Path(d), {}, set()
         (d / "stub.ll").write_text(P.STUB)

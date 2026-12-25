@@ -10,7 +10,7 @@
 Every row is `prev -> newest (xM)`. `prev` is plain rustc for this processor, `newest` the same with your plugins, plans and flags. M is prev / newest, so
 more than 1 is better. A result that differs from the plain one in a single bit is reported as wrong, and the return code is 1.
 
-    --plugin SO      an LLVM plugin, may be repeated: libevis.so or one of the libpare_*.so
+    --plugin SO      path to libevis.so
     --plan FILE      its plan, as many as there are plugins that take one, in the same order. {split} and {flavour} in the path are filled in
     --flags="..."    more flags for rustc (the = is needed), --env K=V more environment for it, may be repeated
     --splits, --only, --profile, --tier    which workloads, and with several of these only those that are in all. A part of a name is enough for --only, if it fits only one
@@ -91,11 +91,6 @@ OTHER_CODE = {"ahash"}  # computes something else than the manifest says if the 
 ONE_RUN = {"bio_seq", "libflate_decompress"}  # these add to what is in their output already, so a second run in the same process has another result
 PLANNERS = {
     "libevis": "{python} -B -c {watched} {contracts} {survey} {plan} --workers {workers}",  # tools/evis_opt/plan.py
-    "libpare_x86_lower": "{python} -B tools/pare_opt_x86/planner.py {contracts} {survey} {plan} --workers {workers}",
-    "libpare_x86_ext": "{python} -B tools/pare_opt_x86_ext/planner.py {contracts} {survey} {plan} --workers {workers}",
-    "libpare_x86_parsers": "{python} -B tools/pare_opt_parsers/plan.py {contracts} {survey} -o {plan}",
-    "libpare_x86_pixel": "{python} -B tools/pare_opt_pixel/planner.py {survey} {plan}",
-    "libpare_hints": "{python} -B tools/pare_opt_hints/planner.py {contracts} {survey} {plan} --workers {workers}",
 }
 
 
@@ -274,11 +269,11 @@ class Run:
             return list(pool.map(lambda j: work(j, max(1, self.a.workers // n)), jobs))
 
     def extractor(self):
-        """The plugin that writes the contracts: the one for everything, or that of layer 1."""
+        """Reuse the requested libevis.so, or build it for extraction alone."""
         for p in self.plugins:
-            if dc.stem(p) in ("libevis", "libpare_contract"):
+            if dc.stem(p) == "libevis":
                 return p
-        r = subprocess.run(["bash", ROOT / "llvm-plugin/build.sh"], capture_output=True, text=True)
+        r = subprocess.run(["bash", ROOT / "llvm-plugin/build_evis.sh"], capture_output=True, text=True)
         if r.returncode:
             raise SystemExit(r.stderr[-4000:])
         return self.cache.keep(r.stdout.strip())

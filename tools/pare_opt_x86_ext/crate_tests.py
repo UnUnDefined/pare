@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The crates' own test suites, compiled by rustc alone and with the loops of llvm-plugin/pare_x86_ext.cpp.
+"""The crates' own test suites, compiled by rustc alone and with the loops of llvm-plugin/evis/evis_vec_symbolic.cpp.
 
     python3 -B tools/pare_opt_x86_ext/crate_tests.py [--every] [--workers 2] [crate ...]
 
@@ -73,13 +73,13 @@ def one(job):
         return {"crate": crate, "why": "the suite does not build here: " + (re.findall(r"^error.*", plain.stderr, re.M) or [plain.stderr[-200:]])[0][:200]}
     for x in ("contracts", "survey"):
         (w / x).mkdir()
-    r = cargo(crate, "survey", run=False, PARE_CONTRACT_OUT=str(w / "contracts"), PARE_X86_EXT_SURVEY=str(w / "survey"), **bench_ext.MODES)
+    r = cargo(crate, "survey", run=False, PARE_CONTRACT_OUT=str(w / "contracts"), EVIS_SURVEY=str(w / "survey"), EVIS_SURVEY_ENGINES="vec", **bench_ext.MODES)
     if r.returncode:
         return {"crate": crate, "why": "survey: " + r.stderr[-600:]}
-    entries, _, rows = planner.make(w / "contracts", w / "survey", 1, force="any" if every else None, copies=True)
-    kernels.write_plan(w / "plan.json", entries)
+    entries, _, rows = planner.make(w / "contracts", w / "survey/vec", 1, force="any" if every else None, copies=True)
+    kernels.write_evis_plan(w / "plan.json", entries)
     log = w / "log.jsonl"
-    r = cargo(crate, "ext", PARE_X86_EXT_PLAN=str(w / "plan.json"), PARE_X86_EXT_LOG=str(log))
+    r = cargo(crate, "ext", EVIS_PLAN=str(w / "plan.json"), EVIS_LOG=str(log))
     said = [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
     now, again = older.outcome(r)
     return {"crate": crate, "suites": suites, "passed": sum(n for (_, x), n in tests.items() if x == "ok"), "failed_in_both": sorted(t for t, x in tests if x == "FAILED" and (t, x) in now),

@@ -5,7 +5,7 @@
     python3 -B tools/pare_x86_audit/binary_check.py run [name ...]       (both checks, after build)
     python3 -B tools/pare_x86_audit/binary_check.py mutate [name ...]    (one-bit damage, after run)
 
-The contract comes from `pare_contract.cpp`, which reads LLVM IR in the middle of the pipeline. The bytes come
+The contract comes from `evis_contract.cpp`, which reads LLVM IR in the middle of the pipeline. The bytes come
 from the linked ELF file, after the rest of the optimizer, instruction selection, register allocation and the
 linker. The two meet nowhere in between, so a mistake on either side shows up as a disagreement.
 

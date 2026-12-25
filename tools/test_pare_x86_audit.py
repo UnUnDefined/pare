@@ -299,7 +299,7 @@ class Preconditions(unittest.TestCase):
 
     def test_crc(self):
         # A clean checkout has no default kernel plugin. Let the build script check its input stamp.
-        if os.environ.get("EVIS_USE_LIBEVIS", "1") != "0" and not os.environ.get("EVIS_PLUGIN"):
+        if not os.environ.get("EVIS_PLUGIN"):
             subprocess.run(["bash", P.kernels.EVIS_BUILD], check=True, stdout=subprocess.DEVNULL)
         c, m, a = self.real("crc32fast", "crc", "update_fast_16", bytes_per_iteration=16)
         self.assertTrue(a.fits(), a.needs)

@@ -3,7 +3,7 @@
 
     python3 -B tools/test_pare_crc64_wd.py [--workers 1] [name ...]
 
-The Rust below is compiled with the plugin (libpare_contract.so) and the contracts go through `recognize` and `hacks.gate`.
+The Rust below is compiled with the plugin (libevis.so) and the contracts go through `recognize` and `hacks.gate`.
 Three judges here share no code with either:
 
   * the published check value of each named CRC, the CRC of the nine bytes "123456789"

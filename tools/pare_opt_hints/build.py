@@ -1,7 +1,7 @@
 """The two compiler runs that hints need, for one source file or a Cargo project.
 
-  1. record   both plugins only look: libpare_contract.so writes contracts, libpare_hints.so fingerprints of the same functions
-  2. hints    libpare_hints.so applies the manifest that planner.py made of them
+  1. record   libevis.so writes contracts and fingerprints of the same functions
+  2. hints    libevis.so applies the manifest that planner.py made of them
 
 Every run gets the same command line, plugins included, because Cargo and rustc put the flags into the names of symbols. What a run
 does is decided by environment variables alone. In the arms `idle` and `native` nothing is asked of the plugins, or they are not there.
@@ -22,9 +22,9 @@ ALONE = ("antislp", "words", "hints")  # where LLVM may not pack 64-bit multipli
 
 @functools.lru_cache(None)
 def plugins():
-    """(contract plugin, hint plugin), built if necessary."""
-    build = lambda s: subprocess.run(["bash", ROOT / "llvm-plugin" / s], capture_output=True, text=True, check=True).stdout.strip()  # noqa: E731
-    return tuple(str(Path(build(s)).resolve()) for s in ("build.sh", "build_hints.sh"))
+    """One load registers both contract and hint passes."""
+    so = subprocess.run(["bash", ROOT / "llvm-plugin/build_evis.sh"], capture_output=True, text=True, check=True).stdout.strip()
+    return (so,)
 
 
 def isolate():
