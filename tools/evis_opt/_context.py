@@ -5,6 +5,7 @@
     ctx.region(contract)                                 the RegionContract, with what is known about all that it runs
     planner.make(..., **_context.knowing(make, ctx))     the same facts for a planner that takes them
     prints = _context.fp_index(survey)                   {(function, hook): fingerprint}
+    _context.after_link(contracts, survey, folder)       both folders without what fat LTO made out of date
     _context.remembered(kind, depends, names, work)      results of planners in evis_cache.artifact_cache
 
 The router is about time and never about truth. What it does not know, a loop without a contract, is always permitted.
@@ -31,6 +32,7 @@ from pare_contract import schema  # noqa: E402
 from pare_contract.region import RegionContract  # noqa: E402
 
 EARLY = "optimizer_early"
+LINKED = "vectorizer_start"  # only while a program is linked with fat LTO
 # The passes of Wave G have planners of their own, which take loops that the older ones cannot. family -> the pass of the router
 LATER = {"subset_scan": "seq.subset_scan", "varint": "seq.varint", "coldexit": "vec.coldexit", "dynout": "vec.dynout"}
 _older = lambda engine: tuple(p for p in router.ENGINES[engine] if p not in LATER.values())  # noqa: E731
@@ -183,6 +185,68 @@ def fp_index(survey):
                 if ir:
                     seen.setdefault((name, m.get("hook") or EARLY), set()).add(ir)
     return {k: next(iter(v)) for k, v in seen.items() if len(v) == 1}
+
+
+def _hook_of(row):
+    """The hook of a line in a .jsonl file, or None if it does not say. What LLVM made of a function in the end, and the last line of a file, are about no hook."""
+    about = row.get("metadata", row)
+    return None if row.get("schema") in (schema.POST_OPT, schema.SUMMARY) else about.get("hook") or (EARLY if about is not row else None)
+
+
+def after_link(contracts, survey, out):
+    """(contracts, survey) for the planners. With fat LTO a function can be described twice: in its own module before the link, where the plugin rewrites nothing, and in
+    the merged one, where its blocks have other numbers and it sees callees from other crates. A planner that finds both says "no single contract", or takes the
+    old one. So a function that has rows at LINKED loses those at EARLY. The folders that come back lie in `out`, with links to all files that stay as they
+    are. If no function has both, as in every build without fat LTO, `contracts` and `survey` come back themselves.
+
+    Two surveys have rows that do not name a hook. Their fingerprint says where they are from, or else their module. If neither does, the row goes: a loop that
+    stays as it is costs less than a plan for another block."""
+    folders = {"contracts": Path(contracts), "survey": Path(survey)}
+    where = {f: Path(name) / f.relative_to(d) for name, d in folders.items() for f in files(d, "**/*") if f.is_file()}
+    texts = {f: f.read_bytes() for f, to in where.items() if f.suffix in (".json", ".jsonl") and "clang_guard" not in to.parts}
+    if not all(any(f'"{hook}"'.encode() in x for x in texts.values()) for hook in (EARLY, LINKED)):
+        return contracts, survey
+    functions, modules, prints = ({hook: set() for hook in (EARLY, LINKED)} for _ in range(3))
+
+    def seen(hook, module, function, ir=None):
+        if hook in functions and function:
+            functions[hook].add(function), modules[hook].add(module), prints[hook].add((function, ir))
+    read = {f: json.loads(x) if f.suffix == ".json" else [(line, json.loads(line)) for line in x.splitlines(keepends=True) if line.strip()] for f, x in texts.items()}
+    for x in read.values():
+        if isinstance(x, dict):
+            for name, y in x.get("functions", {}).items():
+                seen(x.get("hook") or EARLY, x.get("module"), name, y.get("ir") if isinstance(y, dict) else y)
+        else:
+            for _, row in x:
+                about = row.get("metadata", row)
+                seen(_hook_of(row), about.get("module"), about.get("function"), row.get("fingerprint") or row.get("ir"))
+    old = functions[EARLY] & functions[LINKED]
+    if not old:
+        return contracts, survey
+
+    def stays(row):
+        about, hook = row.get("metadata", row), _hook_of(row)
+        if about.get("function") not in old or hook == LINKED or row.get("schema") in (schema.POST_OPT, schema.SUMMARY):
+            return True
+        if hook:
+            return False
+        if row.get("ir"):
+            return (row["function"], row["ir"]) in prints[LINKED]
+        return row.get("module") in modules[LINKED] - modules[EARLY]
+    for f, to in where.items():
+        x, to = read.get(f), Path(out) / to
+        to.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(x, list) and not all(stays(row) for _, row in x):
+            to.write_bytes(b"".join(line for line, row in x if stays(row)))
+        elif isinstance(x, dict) and (x.get("hook") or EARLY) == EARLY and not old.isdisjoint(x.get("functions", {})):
+            less = {k: {n: y for n, y in x[k].items() if n not in old} for k in ("functions", "varint") if k in x}
+            less |= {k: [y for y in x[k] if y.get("function") not in old] for k in ("loops", "refused") if k in x}
+            to.write_text(json.dumps({**x, **less}), encoding="utf-8")  # its turns, tables and holes may have other users
+        else:
+            to.symlink_to(f.resolve())
+    for name in folders:
+        (Path(out) / name).mkdir(exist_ok=True)
+    return Path(out) / "contracts", Path(out) / "survey"
 
 
 # -- while a planner works ----------------------------------------------------------------------------------------------------

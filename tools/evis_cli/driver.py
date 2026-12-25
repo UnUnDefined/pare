@@ -303,10 +303,12 @@ def engines():
 
 def candidates(contracts, survey, workers=1):
     """What the engines in tools/evis_opt have to offer for one compilation. One that nobody asked for proves nothing. Somebody waits for this, so
-    regions that cannot end in faster code are not looked into (hacks.mode_of), unless EVIS_DISCOVERY_MODE says otherwise."""
+    regions that cannot end in faster code are not looked into (hacks.mode_of), unless EVIS_DISCOVERY_MODE says otherwise. After a link with fat LTO they
+    get the functions as they are now, and not as they were before it (_context.after_link)."""
     from evis_opt import _context
     out = []
-    with _context.environment(EVIS_DISCOVERY_MODE=os.environ.get("EVIS_DISCOVERY_MODE") or "compile"):
+    with tempfile.TemporaryDirectory(prefix="evis-linked-") as d, _context.environment(EVIS_DISCOVERY_MODE=os.environ.get("EVIS_DISCOVERY_MODE") or "compile"):
+        contracts, survey = _context.after_link(contracts, survey, d)
         for name in ENGINES:
             try:
                 found = importlib.util.find_spec(name)
