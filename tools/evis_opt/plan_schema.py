@@ -30,7 +30,7 @@ TIE_BREAK = ("seq_crc_fold", "seq_crc32c", "seq_limbs", "seq_adler4", "seq_hex_d
 HOOKS = ("optimizer_early", "vectorizer_start")
 # Kinds of the C++ dispatcher that the tie-break list does not name. They rank behind all that are named. The list itself stays as it is: it stands in every plan,
 # and the plugin compares it word for word.
-UNNAMED = {"seq_crc32c_step", "seq_subset_scan", "seq_varint_decode"}
+UNNAMED = {"seq_crc32c_step", "seq_subset_scan", "seq_varint_decode", "seq_bitbuf_refill"}
 KINDS = {"vec": {"vec_lanes", "vec_copy", "vec_pixel"}, "seq": {k for k in TIE_BREAK if k.startswith("seq_")} | UNNAMED}
 PARSER_VARIANTS = 4  # so many `seq_parser_run` entries may share a loop, if they read the same byte
 KEY_ENV, KEY_FILE = "EVIS_CACHE_KEY", ".config/evis/cache.key"
@@ -171,17 +171,24 @@ def _fits(value, want):
 
 
 def _bad_params(kind, p):
-    """`badParams` in evis_plan.cpp: what the plan has to say about a loop of the two kinds that came last"""
+    """`badParams` in evis_plan.cpp: what the plan has to say about a loop of the three kinds that came last"""
     words = lambda k: type(p.get(k)) is list and all(type(x) is str for x in p[k])  # noqa: E731
-    if kind not in ("seq_subset_scan", "seq_varint_decode"):
+    if kind not in ("seq_subset_scan", "seq_varint_decode", "seq_bitbuf_refill"):
         return None
-    if not words("loads") or len(p["loads"]) != 1:
-        return "params: loads is not one load"
+    loads = 2 if kind == "seq_bitbuf_refill" and p.get("form") == "msb_skew" else 1  # there a turn reads two bytes
+    if not words("loads") or len(p["loads"]) != loads:
+        return "params: loads is not one load" if loads == 1 else "params: loads is not two loads"
     if not _fits(p.get("min"), _INT) or p["min"] < 1:
         return "params: min is less than 1"
     if kind == "seq_varint_decode":
         fine = _fits(p.get("sink"), _TEXT) and _fits(p.get("width"), _INT) and _fits(p.get("kernel"), _HASH)
         return None if fine else "params: sink, width or the hash of the kernel is missing"
+    if kind == "seq_bitbuf_refill":
+        if p.get("form") not in ("msb", "msb_top", "lsb", "msb_skew"):
+            return "params: no such form of a bit buffer"
+        if p.get("goal") not in ("fixed", "value", "left"):
+            return "params: no such goal"
+        return None if _fits(p.get("offset"), _INT) and _fits(p.get("kernel"), _HASH) else "params: offset or the hash of the kernel is missing"
     if not _fits(p.get("set"), _HASH) or not _fits(p.get("class"), _TEXT) or not words("tables"):
         return "params: set, class or tables is missing"
     if p.get("copy") not in ("none", "copy1", "widen1to4"):
