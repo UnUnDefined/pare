@@ -671,6 +671,9 @@ class Arbiter(unittest.TestCase):
         only = ["steady_state"]
         self.assertEqual(self.limbs(outlined=False, code_size_bytes=100), only)
         self.assertEqual(self.limbs(short_exit_uops=3), only)
+        self.assertEqual([self.limbs(dict(is_leaf=True), short_exit_uops=x) for x in (4, 4.5)], [[], only])  # two of them for the stack
+        self.assertEqual(self.limbs(inline_bytes=adapters.STUB, helper_bytes=327), [])  # 1.69 with the size of the helper, which the 1.75 has in it already
+        self.assertEqual(self.limbs(inline_bytes=200, helper_bytes=327), ["code_size"])
         self.assertIn("steady_state", self.limbs(short_exit_uops=None))
         self.assertIn("steady_state", self.limbs(dict(data_dependent_exit=True)))
         self.assertIn("steady_state", self.limbs(dict(data_dependent_exit=True), peel_turns=8))
@@ -693,14 +696,18 @@ class Arbiter(unittest.TestCase):
         return self.failed("evis_seq", "subset_scan", {**self.SCAN, **cost}, dict(data_dependent_exit=data, idle_bytes=idle, depth=depth), {"class": name} if name else {})
 
     def test_subset_scan(self):
-        for names, least in ((("range", "eq1", "eq2", "eq3", "nib", "sign"), 10), (("high", "low", "full", "rows", None), 32)):
+        for names, least in ((("range", "eq1", "eq2", "eq3", "nib", "sign"), 10), (("high", "low", "full", "rows", None), arbiter.IDLE_LONG_TEST)):
             for name in names:
                 with self.subTest(name):
                     self.assertEqual(self.scan(name, least), [])
                     self.assertEqual(self.scan(name, least - 1), ["short_runs"])
                     self.assertEqual(self.scan(name, None), ["short_runs"])
         self.assertEqual(self.scan("range", 62, outlined=False, code_size_bytes=100), ["short_runs"])
-        self.assertEqual(self.scan("range", 62, short_exit_uops=3), ["short_runs"])
+        # One test of the length, and the smaller one of two bounds. Not of three.
+        for short, want in ((5, []), (5.5, ["short_runs"]), (8, ["short_runs"])):
+            self.assertEqual(self.scan("range", 62, short_exit_uops=short), want, short)
+        # Where nothing was called before the function has to align its stack. It pays that once, so the scan is not refused for it.
+        self.assertEqual([self.failed("evis_seq", "subset_scan", {**self.SCAN, "short_exit_uops": x}, dict(idle_bytes=62, is_leaf=True), {"class": "range"}) for x in (7, 7.5)], [[], ["short_runs"]])
         self.assertEqual(self.scan("range", 62, short_exit_uops=None), ["short_runs"])
         self.assertEqual(self.scan("range", 62, depth=2), [])
         self.assertEqual(self.scan("range", 62, depth=2, scalar_uops_per_turn=0.78), [])  # 1.95 times, which is enough if data does not end the loop
@@ -732,8 +739,7 @@ class Arbiter(unittest.TestCase):
                 # Half a turn, never more than 12, or 10 in a loop within a loop, and one test is always allowed.
                 for depth, turn, most in ((1, 6, 3), (1, 18, 9), (1, 24, 12), (1, 100, 12), (2, 18, 9), (2, 100, 10), (3, 100, 10), (1, 3, 2)):
                     self.assertEqual([ask(dict(depth=depth), scalar_uops_per_turn=turn, kernel_uops_per_turn=1, short_exit_uops=x) for x in (most, most + 0.5)], [[], ["short_runs"]], (depth, turn))
-                self.assertEqual(ask(outlined=False), ["code_size"])
-                self.assertEqual(ask(outlined=False, code_size_bytes=160), [])
+                self.assertEqual([ask(outlined=False, code_size_bytes=n) for n in (160, 400, 640, 641)], [[], [], [], ["code_size"]])  # 3 times as fast, and 512 bytes too many halve that
                 self.assertEqual(ask(dict(data_dependent_exit=True)), [])
                 self.assertEqual(ask(dict(data_dependent_exit=True), entry_overhead_uops=13), ["short_runs"])
 

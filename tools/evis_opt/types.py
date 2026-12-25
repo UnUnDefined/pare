@@ -36,24 +36,38 @@ class CostVector:
     outlined: bool                   # the kernel is a function of its own, not inlined, 64-byte aligned
     beats_llvm_vec_measured: bool = False  # timed: at least 1.15x faster than LLVM's own code from min_turns on
     short_exit_uops: float | None = None   # what a run pays that ends within the peeled turns. None: entry_overhead_uops
+    # New fields go behind the others and have a default: planners give the ones above by position, and answers from before are read back by name.
+    inline_bytes: int | None = None  # what stays in the function: the way to a helper and all copies of a turn, or a whole kernel. None: nobody said, see `arbiter.size_factor`
+    helper_bytes: int = 0            # what goes into a function of its own
+    has_runtime_backoff: bool = False  # the kernel notices that it does not pay, and leaves the loop alone for a while
+    spill_ops: int = 0               # instructions of one block that go to the stack
+    slp_uops: float | None = None    # what a turn costs as it is once LLVM's SLP pass has been there. None: as scalar_uops_per_turn says
 
     def __post_init__(self):
-        for k in ("scalar_uops_per_turn", "kernel_uops_per_turn", "entry_overhead_uops", "peel_turns", "min_turns", "code_size_bytes", "short_exit_uops"):
+        for k in ("scalar_uops_per_turn", "kernel_uops_per_turn", "entry_overhead_uops", "peel_turns", "min_turns", "code_size_bytes", "short_exit_uops", "inline_bytes", "helper_bytes",
+                  "spill_ops", "slp_uops"):
             x = getattr(self, k)
-            if x is None and k == "short_exit_uops":
+            if x is None and k in ("short_exit_uops", "inline_bytes", "slp_uops"):
                 continue
             if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) or x < 0:
                 raise ValueError(f"{k} = {x!r}")
+        if not isinstance(self.has_runtime_backoff, bool):
+            raise ValueError(f"has_runtime_backoff = {self.has_runtime_backoff!r}")
+
+    @property
+    def scalar(self):
+        """What a turn costs without the kernel, whatever LLVM still makes of it"""
+        return self.scalar_uops_per_turn if self.slp_uops is None else self.slp_uops
 
     @property
     def steady(self):
         """S_steady: how many times cheaper a turn is in the kernel"""
-        return self.scalar_uops_per_turn / max(0.1, self.kernel_uops_per_turn)
+        return self.scalar / max(0.1, self.kernel_uops_per_turn)
 
     @property
     def breakeven(self):
         """N*: the number of turns that earn back the entry"""
-        return math.ceil(self.entry_overhead_uops / max(0.1, self.scalar_uops_per_turn - self.kernel_uops_per_turn))
+        return math.ceil(self.entry_overhead_uops / max(0.1, self.scalar - self.kernel_uops_per_turn))
 
     @property
     def short_exit(self):
@@ -73,6 +87,19 @@ class LoopFacts:
     max_turns: int | None = None     # more turns than this are impossible
     idle_bytes: int | None = None    # state_skip, prefix_xor: size of the set that is skipped
     states_replaced: int | None = None  # prefix_xor: states with branches that it takes the place of
+    # From loop_profile.evisprof, if there is one. Without a profile (`has_pgo`) these are LLVM's guesses, about 32 turns for any loop. They say which of two places is the
+    # hotter one, and nothing about how many turns a loop makes: `max_turns` and `min` never come from here.
+    header_freq_milli: int | None = None  # visits of the header for 1000 calls of the function
+    backedge_ppm: int | None = None  # of a million of them, those that come back
+    is_leaf: bool = False            # the function calls nothing, so it has not aligned its stack for a call
+    has_pgo: bool = False
+
+    @property
+    def entry_freq_milli(self):
+        """How often the loop is entered for 1000 calls of the function, or None"""
+        if self.header_freq_milli is None or self.backedge_ppm is None:
+            return None
+        return self.header_freq_milli * (1 - self.backedge_ppm / 1e6)
 
 
 @dataclass(frozen=True)

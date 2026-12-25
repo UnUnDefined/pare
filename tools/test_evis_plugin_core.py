@@ -1975,7 +1975,7 @@ class Rustc(Test):
         d = self.folder()
         env = {"EVIS_CONTRACT_OUT": d / "c", "EVIS_CONTRACT_FLAGS": "calls,undef,float", "EVIS_SURVEY": d / "s", "EVIS_TEST_EVENTS": d / "events"}
         self.assertEqual(self.build(env, "-Ccodegen-units=1"), want)
-        got = [c for f in (d / "c").glob("*") for c in lines(f)]
+        got = [c for f in (d / "c").glob("*.jsonl") for c in lines(f)]
         self.assertGreater(sum(c.get("kind") == "loop" for c in got), 80)
         self.assertEqual(got[-1]["schema"], "pare.process_summary.v1")
 

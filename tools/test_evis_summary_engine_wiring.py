@@ -40,7 +40,7 @@ from evis_opt import _context, adapters, arbiter, plan_schema, types, vec  # noq
 from evis_opt.types import CostVector, LoopFacts, OptCandidate  # noqa: E402
 from evis_test_plugin import evis  # noqa: E402
 from pare_contract import region as regions  # noqa: E402
-from pare_opt_x86_ext import kernels, machine, planner, strided_planner  # noqa: E402
+from pare_opt_x86_ext import kernels, machine, planner, strided_planner, turns  # noqa: E402
 
 once = functools.lru_cache(None)
 EARLY = "optimizer_early"
@@ -252,7 +252,7 @@ class Adapters(unittest.TestCase):
         a = self.candidate
         for take, engine, kind, params, front in WAVE_G:
             with self.subTest(take.__name__):
-                good = a(engine, kind, params, **({} if kind == "subset_scan" else {"short_exit_uops": front}))
+                good = a(engine, kind, params, short_exit_uops=front)
                 self.assertEqual(plan_schema._bad_params(types.PLACES[engine, kind][2], params), None)
                 (c,) = take([good])
                 self.assertEqual((c.params, c.proof_id, c.cost.short_exit_uops), (good.params, good.proof_id, front))
@@ -261,6 +261,40 @@ class Adapters(unittest.TestCase):
                         take([a(engine, kind, {x: v for x, v in params.items() if x != k})])
                 with self.assertRaises(adapters.AdapterError):
                     take([a("evis_vec", "copy", params)])
+
+    def test_what_shows_only_here(self):
+        """Bytes in the function and in the helper, the stack of a function that called nothing, and what the planners do not count"""
+        from evis_opt.adapters import STUB
+
+        def taken(take, engine, kind, params, evidence=None, leaf=False, **cost):
+            c = dataclasses.replace(self.candidate(engine, kind, params, **cost), evidence=evidence or {}, loop=dataclasses.replace(self.LOOP, is_leaf=leaf))
+            (c,) = take([c])
+            return c.cost.short_exit_uops, c.cost.inline_bytes, c.cost.helper_bytes, c.cost.has_runtime_backoff
+        scan, varint, dynout = ((f, "evis_seq", k) for f, k in ((adapters.from_subset_scan, "subset_scan"), (adapters.from_varint, "varint_decode"), (adapters.from_dynout, "lanes")))
+        dynout = (dynout[0], "evis_vec", "lanes")
+        nib = adapters.CLASS["nib"][1]
+        for short in (0, 2, 5, 8):  # what the planner says stays
+            self.assertEqual(taken(*scan, SCAN, outlined=True, short_exit_uops=short), (short, 200, nib, False))
+            self.assertEqual(taken(*scan, SCAN, outlined=True, short_exit_uops=short, leaf=True), (short + 2, 200, nib, False))
+        self.assertTrue(taken(*scan, {**SCAN, "first": 8, "ask": 8, "cap": 64}, outlined=True, short_exit_uops=0)[3])
+        for params, leaf, want in ((SUM, False, 3), (SUM, True, 5), (STORE, False, 9), (STORE, True, 9)):  # numbers that are stored: the stack is in the 9
+            self.assertEqual(taken(*varint, params, leaf=leaf, outlined=True, short_exit_uops=9 if params is STORE else 3), (want, STUB, 200, False))
+        for mode, forks, want, backoff in (("compact", 0, 2, False), ("compact", 2, 5, False), ("expand", 0, 2, False), ("expand", 1, 5, True), ("copy", 1, 2, False), ("blocks", 1, 2, False)):
+            self.assertEqual(taken(*dynout, {**TURN, "dynout": {"mode": mode}}, {"forks": forks}, leaf=True, short_exit_uops=2), (want, 200, 0, backoff), (mode, forks))
+        self.assertEqual(taken(*dynout, {**TURN, "dynout": {"mode": "blocks", "apart_first": 2}}, short_exit_uops=2)[0], 2 + 2 * adapters.APART)
+        self.assertEqual(taken(*dynout, {**TURN, "dynout": {"mode": "copy"}}, outlined=True, leaf=True, short_exit_uops=2), (4, STUB, 200, False))
+        for where in ({"params": {"backoff": 1}}, {"dynout": {"backoff": True}}, {"evidence": {"backoff": 256}}):
+            params = {**TURN, "dynout": {"mode": "compact", **where.get("dynout", {})}, **where.get("params", {})}
+            self.assertTrue(taken(*dynout, params, where.get("evidence"), short_exit_uops=2)[3], where)
+        walker = {**TURN, "walker": 1, "again": 1}
+        self.assertEqual([taken(adapters.from_walker, "evis_vec", "lanes", walker, {"cursors": 1, "backoff": x}, short_exit_uops=2)[3] for x in (0, 1)], [False, True])
+
+    def test_the_length_comes_first(self):
+        """`from_dynout` counts nothing for areas that may overlap, because blocks ask for the length before that. Here is where it would show if the plugin did it the other way round"""
+        text = (ROOT / "llvm-plugin/evis/evis_vec_dynout.cpp").read_text()
+        body = text[text.index("Ways3 lengthFirst("):]
+        body = body[:body.index("\n}\n")]
+        self.assertLess(body.index("CreateICmpULT(Len, I32)"), body.index("emitForwardApart("))
 
     def test_the_front_of_a_scan(self):
         """What stands in front is counted: the turns that are done one by one, and the bytes of their copies"""
@@ -410,6 +444,32 @@ def alike(name, x, y):
 
 
 class Callees(unittest.TestCase):
+    # What WG-5 has timed against the call, for 16, 64 and 1000 turns (docs/wave_g_t5_summary_wiring_report.md)
+    TIMED = {"mat_inv2": (32, (0.87, 0.92, 0.78), False), "mat_inv4": (8, (1.10, 1.15, 1.07), True), "mat_mul4": (8, (0.37, 0.21, 0.45), False)}
+
+    def test_what_a_function_costs(self):
+        """The numbers of `vec.after_slp`: its ratio says within 15% what was timed for the two inverses, and lies between the times of the product. By that the rule decides."""
+        contracts, survey = surveyed()[1:]
+        turns_ = {x["function"]: (x, turns.Turn(turn["text"])) for _, x, turn, *_ in planner.gather(contracts, survey / "vec")}
+        spills = vec.stacks(survey / "vec", {(x["function"], x["header"]) for x, _ in turns_.values()})
+        for f, (lanes, timed, pays) in self.TIMED.items():
+            x, turn = turns_[f]
+            code = next(codes[b["name"]] for _, y, t, codes, *_ in planner.gather(contracts, survey / "vec") if y["function"] == f for b in t["blocks"] if isinstance(b, dict) and b["lanes"] == lanes)
+            cost, spill = machine.cost(code, len(turn.streams)) / lanes, spills[f, x["header"], lanes]
+            self.assertEqual(spill, vec.stack_ops(code))
+            scalar, kernel = adapters.block_cost(x["steps"], cost, lanes, spill, vec.after_slp(turn))
+            said, middle = scalar / kernel / 1.4, sorted(timed)[1]
+            if f != "mat_mul4":
+                self.assertLess(abs(said / middle - 1), 0.15, (f, said))
+            self.assertTrue(min(timed) * 0.95 <= said <= max(timed) * 1.05, (f, said))
+            self.assertEqual(scalar >= 1.5 * kernel and scalar - kernel >= 4, pays, f)
+            print(f"  {f}: {scalar} uops against {kernel:.1f}, {said:.2f}x, timed {min(timed)} to {max(timed)}", file=sys.stderr)
+        self.assertEqual({f for f, (_, t) in turns_.items() if vec.after_slp(t) is not None}, {"mat_inv2", "mat_inv4", "mat_mul4", "own_inv4"})  # the others store less than 16 bytes of results
+        c = found()["mat_inv4"]
+        self.assertEqual((c.cost.slp_uops, c.cost.spill_ops), (vec.after_slp(turns_["mat_inv4"][1]), spills["mat_inv4", c.header_block, c.params["lanes"]]))
+        self.assertTrue(1.5 <= c.cost.steady < 1.7)
+        self.assertEqual((found()["int_rounds"].cost.slp_uops, found()["int_rounds"].cost.spill_ops), (None, 0))
+
     def entry(self, name, lanes):
         x, turn, ir, _ = seen()[name]
         self.assertIn(lanes, T.lanes_in(turn))
