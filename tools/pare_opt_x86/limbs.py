@@ -111,10 +111,14 @@ class LimbKernel:
     labels: dict
 
 
+def assemble_limb_kernel(symbol: str, asm_source: str) -> LimbKernel:
+    """Assemble an Intel-syntax limb kernel and bundle its bytes, SHA-256 digest, and label offsets."""
+    code, labels = elf.assemble(symbol, asm_source)
+    return LimbKernel(symbol, asm_source, code, hashlib.sha256(code).hexdigest(), labels)
+
+
 def synth_adx_mul_acc():
-    symbol = "pare_adx_mul_acc_u8"
-    code, labels = elf.assemble(symbol, ASM)
-    return LimbKernel(symbol, ASM, code, hashlib.sha256(code).hexdigest(), labels)
+    return assemble_limb_kernel("pare_adx_mul_acc_u8", ASM)
 
 
 def verify_adx_mul_acc(kernel, aliasing="disjoint"):

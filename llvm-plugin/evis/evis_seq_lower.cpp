@@ -59,6 +59,8 @@ namespace evis::seq {
 namespace detail {
 bool lowerCounted(LoopSite &S);
 void emitLowerKernels(Module &M, StringRef Folds);
+__attribute__((weak)) bool lowerUnrolledLimbs(LoopSite &S) { return S.fail("unrolled limbs unit not linked"); }
+__attribute__((weak)) void emitUnrolledLimbsKernels(Module &) {}
 } // namespace detail
 using namespace detail;
 
@@ -618,6 +620,8 @@ Function *mulAcc(Module &M) {
 }
 
 bool limbs(Site &S) {
+  if (S.Entry && S.Entry->paramBool("unrolled"))
+    return detail::lowerUnrolledLimbs(S);
   Function &F = S.F;
   Loop &L = S.L;
   if (!S.Features.has(Feat_ADX | Feat_BMI2 | Feat_64Bit))
@@ -1657,6 +1661,7 @@ void emitLowerKernels(Module &M, StringRef Folds) {
     }
   }
   mulAcc(M);
+  detail::emitUnrolledLimbsKernels(M);
 }
 
 } // namespace detail
