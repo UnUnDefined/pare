@@ -23,7 +23,7 @@
 // The planner has proved the same about the contract of layer 1, and the machine code of the kernels: tools/pare_opt_parsers/subset_scan_proofs.py.
 //
 // POISON. Carried values move by add and getelementptr without nuw, nsw and inbounds. What the test in front looks at earlier than the loop is frozen.
-#include "evis_seq.h"
+#include "evis_seq_byterun.h"
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
@@ -51,27 +51,22 @@
 using namespace llvm;
 
 namespace evis::seq {
-#include "evis_seq_kernels.inc"
 
-// Between the files of this engine. There is no header for them, evis_seq.h is all that the others see.
+// Between the files of this engine, beside evis_seq_byterun.h. evis_seq.h is all that the others see.
 namespace detail {
 void surveySubsetScan(Function &F, StringRef Print, StringRef OutDir);
 bool lowerSubsetScan(LoopSite &S);
 void emitSubsetWidenKernel(Module &M);
-bool skips(StringRef Class, ArrayRef<std::string> T, unsigned B); // evis_seq_lower.cpp. It does not know `nib`
-bool wellFormed(StringRef Class, ArrayRef<std::string> T);        // evis_seq_lower.cpp
 } // namespace detail
+using namespace detail;
 
 namespace {
 
-using Bytes = std::bitset<256>;
+using Bytes = ByteSet;
 using IR = IRBuilder<>;
 
-enum class CopyMode : uint8_t { None, Copy1, Widen1to4 };
 constexpr const char *nameOf(CopyMode M) { return M == CopyMode::Widen1to4 ? "widen1to4" : M == CopyMode::Copy1 ? "copy1" : "none"; }
 
-constexpr int64_t kCopyMin = 4;                // both kernels that copy want at least so many bytes
-constexpr int64_t kCopyMax = int64_t(1) << 57; // no program can have read more in a row, and four times as much does not wrap. SPACE in proofs.py
 constexpr int64_t kMostPeeled = 64;            // turns in front of the search
 constexpr uint64_t kMostCopied = 1024;         // and LLVM instructions in all of them together
 
@@ -618,121 +613,6 @@ bool count(const Probe &P, const Subset &S, const Loop &L, Counted &C, std::stri
   return true;
 }
 
-// -- kernels ----------------------------------------------------------------------------------------------------------
-
-const ScanClass *classNamed(StringRef Name) {
-  if (Name == kNib.Name)
-    return &kNib;
-  const ScanClass *C = find_if(kClasses, [&](const ScanClass &X) { return Name == X.Name; });
-  return C == std::end(kClasses) ? nullptr : C;
-}
-
-bool skipsByte(StringRef Class, ArrayRef<std::string> T, unsigned B) {
-  if (Class == kNib.Name)
-    return (B < 128 ? uint8_t(T[0][B & 15]) : 0) != B;
-  return detail::skips(Class, T, B);
-}
-
-// The proved search as a function: i64 (ptr from, i64 turns), and every general register but the result is given back. The text is the one that the parsers
-// call, so a program with both has one copy.
-std::string searchBody(const ScanClass &C, ArrayRef<std::string> Tables) {
-  std::string Body = "\n    push rcx\n    push rdx\n", Rows, Text = kRun;
-  for (unsigned I = 0; I < Tables.size(); ++I) {
-    Body += "    vbroadcasti128 ymm" + std::to_string(3 + I) + ", xmmword ptr [rip + .Lrow" + std::to_string(I) + "]\n";
-    Rows += ".Lrow" + std::to_string(I) + ":\n    .byte ";
-    for (unsigned J = 0; J < 16; ++J)
-      Rows += (J ? "," : "") + std::to_string(uint8_t(Tables[I][J]));
-    Rows += "\n";
-  }
-  for (size_t At; (At = Text.find("@CLASS@")) != std::string::npos;)
-    Text.replace(At, 7, C.Text);
-  return Body + Text + "    pop rdx\n    pop rcx\n    vzeroupper\n    ret\n" + (Rows.empty() ? "" : "    .p2align 4\n" + Rows);
-}
-
-std::string copyBody() { return std::string("\n    push rax\n    push rcx") + kParserCopy + "    pop rcx\n    pop rax\n    vzeroupper\n    ret\n"; }
-
-CallInst *callAssembly(IR &B, const Twine &Name, const std::string &Body, Type *Result, ArrayRef<Value *> Args) {
-  SmallVector<Type *, 4> Types;
-  for (Value *V : Args)
-    Types.push_back(V->getType());
-  // Nothing is said about memory, so that nothing moves across the call: the search reads whole blocks, more than the loop would.
-  Function *K = emitAsmKernelFunction(*B.GetInsertBlock()->getModule(), (Name + "_" + sha256Hex(Body).substr(0, 16)).str(), Body, FunctionType::get(Result, Types, false));
-  K->setCallingConv(CallingConv::PreserveMost);
-  CallInst *C = B.CreateCall(K, Args);
-  C->setCallingConv(CallingConv::PreserveMost);
-  C->setDoesNotThrow();
-  C->addFnAttr(Attribute::WillReturn);
-  return C;
-}
-
-// void (ptr to, ptr from, i64 k): to[i] = from[i], from 8 to 32 bits, for k >= 4 and areas that are apart. Reads from[0 .. k) and writes to[0 .. k), and no
-// byte beside them: the last block of eight, or of four, goes back as far as it has to. In LLVM IR for AVX2 whatever the module is built for, so
-// llc makes the same code everywhere. The name ends in the digest of the text, which has only numbers for values and blocks: rustc throws their names
-// away and `opt` keeps them, and the kernel that was proved with one has to be found again by the other.
-Function *widenKernel(Module &M) {
-  LLVMContext &C = M.getContext();
-  const bool Nameless = C.shouldDiscardValueNames();
-  C.setDiscardValueNames(true);
-  IR B(C);
-  Type *I64 = B.getInt64Ty(), *Ptr = B.getPtrTy();
-  Function *F = Function::Create(FunctionType::get(B.getVoidTy(), {Ptr, Ptr, I64}, false), GlobalValue::WeakAnyLinkage, "evis_seq_widen1to4", M);
-  Argument *To = F->getArg(0), *From = F->getArg(1), *K = F->getArg(2);
-  auto New = [&](const char *Name) { return BasicBlock::Create(C, Name, F); };
-  BasicBlock *Entry = New("entry"), *Few = New("few"), *Many = New("many"), *Turn = New("turn"), *Last = New("last");
-  auto Block = [&](Value *At, unsigned Lanes) {
-    Value *X = B.CreateAlignedLoad(FixedVectorType::get(B.getInt8Ty(), Lanes), B.CreateGEP(B.getInt8Ty(), From, At), Align(1));
-    B.CreateAlignedStore(B.CreateZExt(X, FixedVectorType::get(B.getInt32Ty(), Lanes)), B.CreateGEP(B.getInt32Ty(), To, At), Align(1));
-  };
-  B.SetInsertPoint(Entry);
-  B.CreateCondBr(B.CreateICmpUGE(K, B.getInt64(8)), Many, Few);
-  B.SetInsertPoint(Few);
-  Block(B.getInt64(0), 4);
-  Block(B.CreateSub(K, B.getInt64(4)), 4);
-  B.CreateRetVoid();
-  B.SetInsertPoint(Many);
-  Value *End = B.CreateSub(K, B.getInt64(8));
-  B.CreateBr(Turn);
-  B.SetInsertPoint(Turn);
-  PHINode *I = B.CreatePHI(I64, 2);
-  Block(I, 8);
-  Value *Next = B.CreateAdd(I, B.getInt64(8));
-  Instruction *Back = B.CreateCondBr(B.CreateICmpULT(Next, End), Turn, Last);
-  I->addIncoming(B.getInt64(0), Many);
-  I->addIncoming(Next, Turn);
-  B.SetInsertPoint(Last);
-  Block(End, 8);
-  B.CreateRetVoid();
-
-  F->setVisibility(GlobalValue::HiddenVisibility);
-  F->setDSOLocal(true);
-  F->setAlignment(Align(64));
-  for (Attribute::AttrKind A : {Attribute::NoInline, Attribute::NoUnwind, Attribute::WillReturn, Attribute::NoFree, Attribute::NoRecurse, Attribute::NoCallback, Attribute::NoSync})
-    F->addFnAttr(A);
-  F->addFnAttr(OutlinedAttr); // no engine of this plugin touches it again
-  F->addFnAttr("target-cpu", "x86-64");
-  F->addFnAttr("target-features", "+avx2");
-  F->addFnAttr("tune-cpu", "generic");
-
-  std::string Text;
-  raw_string_ostream OS(Text);
-  ModuleSlotTracker Slots(&M, /*ShouldInitializeAllMetadata=*/false);
-  Slots.incorporateFunction(*F);
-  for (const BasicBlock &X : *F)
-    for (const Instruction &Y : X)
-      Y.print(OS, Slots), OS << '\n';
-  OS << "target-features=+avx2 widen-1";
-  LoopGuard::markLoweredLatch(*Back, /*DisableVectorize=*/true, /*DisableUnroll=*/true, /*AlignBytes=*/32); // after that: metadata has numbers of the module
-  C.setDiscardValueNames(Nameless);
-  const std::string Name = "evis_seq_widen1to4_" + sha256Hex(Text).substr(0, 16);
-  if (Function *Old = M.getFunction(Name)) {
-    F->eraseFromParent();
-    return Old;
-  }
-  F->setName(Name);
-  F->setComdat(M.getOrInsertComdat(Name));
-  return F;
-}
-
 } // namespace
 
 // LLVM instructions in one turn, at most
@@ -840,28 +720,20 @@ bool lowerSubsetScan(LoopSite &S) {
     return S.fail(Why);
 
   // What the plan wants to look with. The tables have to skip exactly this set.
-  const ScanClass *Class = classNamed(E.paramStr("class"));
-  std::vector<std::string> Tables;
-  for (const std::string &X : E.paramStrList("tables"))
-    if (std::string Row; X.size() == 32 && tryGetFromHex(X, Row))
-      Tables.push_back(std::move(Row));
-    else
-      return S.fail("a table that is not 16 bytes");
-  if (!Class || Tables.size() != Class->Tables || (Class != &kNib && !wellFormed(Class->Name, Tables)))
-    return S.fail("no such class of bytes, or other tables than it needs");
-  for (unsigned B = 0; B < 256; ++B)
-    if (skipsByte(Class->Name, Tables, B) != Run.Set[B])
-      return S.fail("the tables are for another set of bytes");
-  const int64_t Min = E.min(), Count = E.paramInt("peel", 0);
+  ByteRunSpec R;
+  if (std::string Why; !readClass(E, R, Why))
+    return S.fail(StringRef(Why).starts_with("a table") ? Why : "no such class of bytes, or other tables than it needs");
+  if (R.Set != Run.Set)
+    return S.fail("the tables are for another set of bytes");
+  const int64_t Count = E.paramInt("peel", 0);
   if (Count < 0 || Count > kMostPeeled)
     return S.fail("no such number of turns to peel");
   if (Count && uint64_t(Count) * turnSize(S.L) > kMostCopied)
     return S.fail("a turn is too long to be copied so often");
   if (Count && !LoopGuard::canPeelLoop(S.L, S.Why))
     return false;
-  Function *Widen = nullptr;
   if (Mode == CopyMode::Widen1to4) {
-    Widen = widenKernel(*S.F.getParent());
+    Function *Widen = widenKernel(*S.F.getParent());
     if (E.paramStr("widen") != Widen->getName()) {
       if (Widen->use_empty())
         Widen->eraseFromParent();
@@ -871,57 +743,13 @@ bool lowerSubsetScan(LoopSite &S) {
 
   // From here on the function changes.
   LoopGuard::markLoweredLoop(S.L, /*DisableVectorize=*/true, /*DisableUnroll=*/false, /*AlignBytes=*/0); // now, while the LoopInfo still knows the loop
-  const Steps Moves = stepsOf(P, Run);
-  LLVMContext &Ctx = S.F.getContext();
-  const DebugLoc Where = Byte->getDebugLoc();
-  if (Count)
-    LoopGuard::peelLoop(S.L, unsigned(Count), S.DT, S.LI);
-  LoopGuard::PreheaderFork Fork(S.L, /*EveryTurn=*/false); // behind the copies. `Fork.At` is what the last of them hands on
-  auto New = [&](const char *Name) { return BasicBlock::Create(Ctx, Name, &S.F, Fork.Rest); };
-  BasicBlock *Fast = New("evis.subset");
-  SmallVector<BasicBlock *, 4> Cold{Fast};
-  IR B(Fork.Test->getTerminator());
-  B.SetCurrentDebugLocation(Where);
-  const LinearEmitter Emit{B, Fork.At};
-  Value *Turns = C.emit(Emit), *Due = B.CreateICmpUGE(Turns, B.getInt64(uint64_t(Min)));
-  B.SetInsertPoint(Fast);
-  Value *From = Emit.pointer(P.Address);
-  Value *K = callAssembly(B, Twine("evis_seq_run_") + Class->Name, searchBody(*Class, Tables), B.getInt64Ty(), {From, Turns});
-  if (Mode != CopyMode::None) {
-    BasicBlock *Copy = New("evis.subset.copy"), *Join = New("evis.subset.join");
-    Value *To = Emit.pointer(Run.Does.To);
-    Value *Fits = B.CreateICmpULE(B.CreateSub(K, B.getInt64(kCopyMin)), B.getInt64(kCopyMax - kCopyMin)); // kCopyMin <= K <= kCopyMax
-    Value *Apart = Widen ? emitApart(B, From, K, To, B.CreateShl(K, 2)) : emitForwardApart(B, To, From, K);
-    B.CreateCondBr(B.CreateAnd(Fits, Apart), Copy, Join);
-    B.SetInsertPoint(Copy);
-    if (Widen)
-      B.CreateCall(Widen, {To, From, K})->setDoesNotThrow();
-    else
-      callAssembly(B, "evis_seq_copy", copyBody(), B.getVoidTy(), {To, From, K});
-    B.CreateBr(Join);
-    B.SetInsertPoint(Join);
-    PHINode *Done = B.CreatePHI(B.getInt64Ty(), 2);
-    Done->addIncoming(B.getInt64(0), Fast);
-    Done->addIncoming(K, Copy);
-    K = Done;
-    Cold.append({Copy, Join});
-  }
-  BasicBlock *End = New("evis.subset.end"); // stays here: only k comes back from the cold function, and the phis move on in front of the loop
-  B.CreateBr(End);
-  Fork.close(Due, Fast, End, K, Moves);
-
-  if (E.paramBool("outline", true)) {
-    DominatorTree Tree(S.F); // the one of the caller is about the function as it was
-    OutlineOptions O;
-    O.Suffix = "evis.subset_scan";
-    O.PreserveMost = true; // the Outliner looks whether a vector register is needed behind the call
-    O.ColdStub = true;
-    O.AlignBytes = 64;
-    const OutlineResult R = Outliner::extractRegion(S.F, Cold, Tree, O);
-    if (R.Fn && verifyFunction(*R.Fn, &errs()))
-      report_fatal_error("evis: broken IR in the cold part of seq_subset_scan for " + S.F.getName());
-    // If LLVM cannot do it they stay where they are, and are as right there.
-  }
+  R.Moves = stepsOf(P, Run);
+  R.Copy = Mode;
+  R.Entry = Count ? EntryOrder::PeelFirst : EntryOrder::LengthFirst;
+  R.Place = E.paramBool("outline", true) ? Placement::RegionFar : Placement::KernelFar;
+  R.PeelTurns = unsigned(Count);
+  R.MinTurns = E.min();
+  emitByteRun(R, {S.L, S.DT, S.LI, Byte->getDebugLoc(), C, P.Address, Mode != CopyMode::None ? &Run.Does.To : nullptr});
   return true;
 }
 

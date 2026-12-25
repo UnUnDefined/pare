@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
-from pare_opt_x86 import kernels as lower  # noqa: E402
+from pare_opt_x86 import byte_class, kernels as lower  # noqa: E402
 
 EVIS_SOURCE = lower.EVIS_SOURCE
 EVIS_SEQ_CPP = ROOT / "llvm-plugin/evis/evis_seq.cpp"
@@ -62,21 +62,10 @@ def plugin(out=None, *flags, use_evis=None):
 
 def tables(idle):
     """(class, tables of 16 bytes) of the cheapest kernel that skips exactly the bytes in `idle`."""
-    idle = frozenset(idle)
-    stops = sorted(set(range(256)) - idle)
-    if len(stops) > 1 and stops[-1] < 128 and len({x & 15 for x in stops}) == len(stops):
-        row = [(n + 1) & 15 for n in range(16)]  # a byte with another low half: never equal to one that looks here
-        for x in stops:
-            row[x & 15] = x
-        return "nib", [bytes(row)]
-    return lower.tables(idle)
+    return byte_class.choose("parsers", idle)
 
 
-def skipped(name, rows):
-    """The set of bytes that a class and its tables skip: `skipsByte` of the plugin once more."""
-    if name == "nib":
-        return frozenset(b for b in range(256) if (rows[0][b & 15] if b < 128 else 0) != b)
-    return lower.skipped(name, rows)
+skipped = byte_class.skipped
 
 
 seal = lower.seal

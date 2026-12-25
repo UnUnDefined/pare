@@ -28,12 +28,13 @@ from evis_opt import adapters, plan_schema, types  # noqa: E402
 from pare_contract import census, region as regions, schema, verify  # noqa: E402
 from pare_opt_parsers import kernels, subset_scan_proofs as proofs  # noqa: E402
 from pare_opt_parsers.state_skip import lean, members, unknown  # noqa: E402
+from pare_opt_x86 import byte_class  # noqa: E402
 from pare_opt_x86.planner import No, show  # noqa: E402
 
 SECONDS = 60  # for one loop
 KIND = "seq_subset_scan"
 # The first of these that can say it gets the set. Their cost for 32 bytes is in `adapters.CLASS`.
-ORDER = ("sign", "eq1", "eq2", "eq3", "range", "nib", "high", "low", "full")
+ORDER = byte_class.ORDERS["subset"]
 MIN = {"sign": 16, "eq1": 16, "eq2": 16, "eq3": 16, "range": 16, "nib": 16, "high": 32, "low": 32, "full": 32}  # turns that have to be left
 MIN_COPY = 32   # the same if the bytes are copied: the test of the areas and a second call make the entry one that `arbiter.HEAVY_ENTRY` calls heavy
 # What an input pays that is too short: a subtraction for the turns that are left, and a comparison that is one uop with its branch. For each further counter that can end the
@@ -51,42 +52,12 @@ NOT_PROVED = ["that areas which the loop reads through other pointers stay as th
 
 # -- a kernel for a set -----------------------------------------------------------------------------------------------------------
 
-def rows_for(name, idle):
-    """The tables, 16 bytes each, with which this class skips `idle` and nothing else. None if it cannot."""
-    idle = frozenset(idle)
-    stops = sorted(set(range(256)) - idle)
-    same = lambda x: bytes([x]) * 16  # noqa: E731
-    if not idle or not stops:
-        return None
-    rows = None
-    if name == "sign":
-        rows = []
-    elif name in ("eq1", "eq2", "eq3"):
-        rows = [same(x) for x in stops] if len(stops) == int(name[2]) else None
-    elif name == "range":  # one run of bytes, which may pass 255
-        first = [x for x in idle if (x - 1) % 256 not in idle]
-        rows = [same(first[0]), same(len(idle) - 1)] if len(first) == 1 else None
-    elif name == "nib":  # below 128 at most one stop for each low half
-        if stops[-1] < 128 and len({x & 15 for x in stops}) == len(stops):
-            row = [(n + 1) & 15 for n in range(16)]  # a byte with another low half, which is never compared with this place
-            for x in stops:
-                row[x & 15] = x
-            rows = [bytes(row)]
-    else:  # a bit for each byte: that it is skipped (high), or that it stops the search (low, full)
-        above = {x in idle for x in range(128, 256)}
-        if name == "full" or above == {name == "low"}:
-            want = idle if name == "high" else frozenset(stops)
-            row = lambda half: bytes(sum(1 << h for h in range(8) if 16 * (h + 8 * half) + lo in want) for lo in range(16))  # noqa: E731
-            rows = [row(0), bytes(1 << (h & 7) for h in range(16)), same(15), same(0)] + ([row(1), same(128)] if name == "full" else [])
-    return rows if rows is not None and kernels.skipped(name, rows) == idle else None
+rows_for = byte_class.rows
 
 
 def choose(idle):
     """(class, tables) for a set of bytes: the first in `ORDER` that can say it. There is always one, for `full` can say everything."""
-    for name in ORDER:
-        if (rows := rows_for(name, idle)) is not None:
-            return name, rows
-    raise ValueError("no byte, or every byte")
+    return byte_class.choose("subset", idle)
 
 
 # -- one loop ----------------------------------------------------------------------------------------------------------------------

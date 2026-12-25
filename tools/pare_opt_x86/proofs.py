@@ -582,7 +582,7 @@ def prover(kind):
     """The digest of the files that a proof of this kind runs through."""
     more = [ROOT / f"tools/pare_x86_loopsynth/{x}.py" for x in ("smt_verify", "synth")] if kind == "mul_acc" else []
     h = hashlib.sha256()
-    for f in (Path(__file__), Path(kernels.__file__), *sorted((ROOT / "tools/pare_x86_core").glob("*.py")), ROOT / "tools/pare_x86_audit/binary_check.py", *more):
+    for f in (Path(__file__), Path(kernels.__file__), Path(kernels.byte_class.__file__), *sorted((ROOT / "tools/pare_x86_core").glob("*.py")), ROOT / "tools/pare_x86_audit/binary_check.py", *more):
         data = f.read_bytes()
         h.update(f"{f.name}:{len(data)}:".encode() + data)
     return h.hexdigest()

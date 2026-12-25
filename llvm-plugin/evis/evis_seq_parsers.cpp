@@ -22,7 +22,7 @@
 //
 // WHY IT MAY BE BELIEVED. A plan entry is only a hint. `Walk` executes one turn for each of the 256 bytes, `Model` derives from it what every turn of
 // a run does, and anything not understood leaves the function alone.
-#include "evis_seq.h"
+#include "evis_seq_byterun.h"
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/StringExtras.h"
@@ -33,7 +33,6 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Dominators.h"
-#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/Module.h"
@@ -50,24 +49,15 @@
 using namespace llvm;
 
 namespace evis::seq {
-#include "evis_seq_kernels.inc"
 
-// Between the files of this engine. There is no header for them, evis_seq.h is all that the others see.
+// Between the files of this engine, beside evis_seq_byterun.h. evis_seq.h is all that the others see.
 namespace detail {
 bool lowerParserBits(LoopSite &S);
 void emitParserKernels(Module &M);
-bool skips(StringRef Class, ArrayRef<std::string> T, unsigned B);    // evis_seq_lower.cpp
-bool wellFormed(StringRef Class, ArrayRef<std::string> T);           // evis_seq_lower.cpp
 } // namespace detail
+using namespace detail;
 
 namespace {
-
-const ScanClass *classNamed(StringRef Name) {
-  if (Name == kNib.Name)
-    return &kNib;
-  const ScanClass *C = find_if(kClasses, [&](const ScanClass &X) { return Name == X.Name; });
-  return C == std::end(kClasses) ? nullptr : C;
-}
 
 // A parameter that is a list, as one text with commas. Old plans have it like this, evis.plan.v1 may have a list.
 std::string listed(const LoweringEntry &E, StringRef Key) { return join(E.paramStrList(Key), ","); }
@@ -922,166 +912,10 @@ private:
 
 // -- RUN ----------------------------------------------------------------------------------------------------------
 
-using Bytes = std::bitset<256>;
+using Bytes = ByteSet;
 using IR = IRBuilder<>;
 
-bool skipsByte(StringRef Class, ArrayRef<std::string> T, unsigned B) {
-  if (Class == kNib.Name)
-    return (B < 128 ? uint8_t(T[0][B & 15]) : 0) != B;
-  return detail::skips(Class, T, B);
-}
-
 Value *x86(IR &B, Intrinsic::ID I, ArrayRef<Value *> Args) { return B.CreateIntrinsic(I, {}, Args); }
-
-// The rows of class `full` for "not idle", where idle is: the entry of the table is `Want`, and `Never` does not have the byte.
-// A row has one bit per high half for each low half; the first row is for bytes below 0x80. Both are in both lanes.
-std::pair<Value *, Value *> rows(IR &B, Value *Table, Value *Want, const Bytes &Never) {
-  auto *V32 = FixedVectorType::get(B.getInt8Ty(), 32);
-  Value *All = B.CreateVectorSplat(32, Want), *Row[2];
-  SmallVector<int, 32> Swap;
-  for (int I = 0; I < 32; ++I)
-    Swap.push_back(I ^ 16);
-  for (unsigned Half = 0; Half < 2; ++Half) {
-    Value *Sum = nullptr;
-    for (unsigned J = 0; J < 4; ++J) {
-      Value *Entries = B.CreateAlignedLoad(V32, B.CreateConstGEP1_64(B.getInt8Ty(), Table, 128 * Half + 32 * J), Align(1));
-      SmallVector<uint8_t, 32> Bit;
-      for (unsigned I = 0; I < 32; ++I)
-        Bit.push_back(uint8_t(1 << (2 * J + (I >= 16))));
-      Value *Stop = B.CreateAnd(B.CreateSExt(B.CreateICmpNE(Entries, All), V32), ConstantDataVector::get(B.getContext(), Bit));
-      Sum = Sum ? B.CreateOr(Sum, Stop) : Stop;
-    }
-    Sum = B.CreateOr(Sum, B.CreateShuffleVector(Sum, Swap));
-    SmallVector<uint8_t, 32> Fixed(32, 0);
-    for (unsigned I = 0; I < 128; ++I)
-      if (Never[128 * Half + I])
-        Fixed[I & 15] |= uint8_t(1 << (I >> 4)), Fixed[16 + (I & 15)] |= uint8_t(1 << (I >> 4));
-    Row[Half] = B.CreateOr(Sum, ConstantDataVector::get(B.getContext(), Fixed)); // folds away for zeros
-  }
-  return {Row[0], Row[1]};
-}
-
-CallInst *assembly(IR &B, StringRef Text, Type *Result, ArrayRef<Value *> Args, StringRef Constraints) {
-  SmallVector<Type *, 8> Types;
-  for (Value *V : Args)
-    Types.push_back(V->getType());
-  auto *T = FunctionType::get(Result, Types, false);
-  // Marked as touching memory, so that nothing moves across it.
-  CallInst *C = B.CreateCall(T, InlineAsm::get(T, Text, (Constraints + ",~{memory},~{dirflag},~{fpsr},~{flags}").str(), /*hasSideEffects=*/true, false, InlineAsm::AD_Intel), Args);
-  C->setDoesNotThrow();
-  C->addFnAttr(Attribute::WillReturn);
-  return C;
-}
-
-// A vector register that a scan wants to hold something, from ymm3 on. Row: the 16 bytes that both lanes have, if they are known now.
-struct Register {
-  Value *V;
-  std::string Row;
-};
-
-std::string scanText(const ScanClass &C) {
-  std::string Text = kRun;
-  for (size_t At; (At = Text.find("@CLASS@")) != std::string::npos;)
-    Text.replace(At, 7, C.Text);
-  return Text;
-}
-
-// The proved texts as functions of their own, for functions with several loops. Around them is only what the call needs: tables that are known now
-// come from behind the code, others in ymm0 and up, and all general registers but the result are given back, as preserve_most asks for. It asks
-// for no vector register, and the caller expects clean upper halves.
-CallInst *callFar(IR &B, StringRef Name, const std::string &Body, Type *Result, ArrayRef<Value *> Args) {
-  SmallVector<Type *, 4> Types;
-  for (Value *V : Args)
-    Types.push_back(V->getType());
-  Module &M = *B.GetInsertBlock()->getModule();
-  // Nothing is said about memory, so that nothing moves across the call: the scan reads whole blocks, more than the loop would.
-  Function *K = emitAsmKernelFunction(M, (Name + "_" + sha256Hex(Body).substr(0, 16)).str(), Body, FunctionType::get(Result, Types, false));
-  K->setCallingConv(CallingConv::PreserveMost);
-  CallInst *C = B.CreateCall(K, Args);
-  C->setCallingConv(CallingConv::PreserveMost);
-  C->setDoesNotThrow();
-  C->addFnAttr(Attribute::WillReturn);
-  return C;
-}
-
-std::string farScanBody(const ScanClass &C, ArrayRef<Register> Tables) {
-  std::string Before = "\n    push rcx\n    push rdx\n", Behind;
-  unsigned Passed = 0;
-  for (unsigned I = 0; I < Tables.size(); ++I) {
-    const std::string To = "ymm" + std::to_string(3 + I), &Row = Tables[I].Row;
-    if (Row.empty()) {
-      Before += "    vmovdqa " + To + ", ymm" + std::to_string(Passed++) + "\n"; // goes up, so none is lost: there are at most three
-      continue;
-    }
-    Before += "    vbroadcasti128 " + To + ", xmmword ptr [rip + .Lrow" + std::to_string(I) + "]\n";
-    Behind += ".Lrow" + std::to_string(I) + ":\n    .byte ";
-    for (unsigned J = 0; J < 16; ++J)
-      Behind += (J ? "," : "") + std::to_string(uint8_t(Row[J]));
-    Behind += "\n";
-  }
-  return Before + scanText(C) + "    pop rdx\n    pop rcx\n    vzeroupper\n    ret\n" + (Behind.empty() ? "" : "    .p2align 4\n" + Behind);
-}
-
-Value *farStop(IR &B, const ScanClass &C, ArrayRef<Register> Tables, Value *From, Value *Turns) {
-  SmallVector<Value *, 4> Args{From, Turns};
-  for (const Register &R : Tables)
-    if (R.Row.empty())
-      Args.push_back(R.V);
-  return callFar(B, std::string("evis_seq_run_") + C.Name, farScanBody(C, Tables), B.getInt64Ty(), Args);
-}
-
-std::string farCopyBody() { return std::string("\n    push rax\n    push rcx") + kParserCopy + "    pop rcx\n    pop rax\n    vzeroupper\n    ret\n"; }
-
-void farCopy(IR &B, Value *To, Value *From, Value *Count) { callFar(B, "evis_seq_copy", farCopyBody(), B.getVoidTy(), {To, From, Count}); }
-
-// Whether the kernels of a loop in this function stand somewhere else. Asked before anything is changed.
-bool keepsKernelsFar(const Function &F, const LoopInfo &LI) {
-  unsigned Loops = 0;
-  for (const Loop *L : LI)
-    Loops += unsigned(L->getLoopsInPreorder().size());
-  return Loops > 1 && F.getParent()->getTargetTriple().isOSBinFormatELF();
-}
-
-// Moves blocks behind a gate into a function of their own that is seldom called. Whoever runs through the function around it on a short input should not pay for
-// the vector registers, tables and saved registers of a kernel that it never reaches. `Blocks` are entered at the first one only and left for one
-// block only. If LLVM cannot do it they stay where they are, and are as right there.
-void moveOut(Function &F, ArrayRef<BasicBlock *> Blocks, StringRef Suffix, StringRef By) {
-  DominatorTree Tree(F); // the one of the caller is about the function as it was
-  OutlineOptions O;
-  O.Suffix = Suffix;
-  O.PreserveMost = true; // the Outliner looks whether a vector register is needed behind the call
-  O.ColdStub = true;
-  const OutlineResult R = Outliner::extractRegion(F, Blocks, Tree, O);
-  if (verifyFunction(F, &errs()) || (R.Fn && verifyFunction(*R.Fn, &errs())))
-    report_fatal_error("evis: broken IR in " + F.getName() + " after moving out " + By + (R.Fn ? "" : ", which failed: " + R.Why));
-}
-
-// k: the first k <= Turns bytes at From are idle.
-Value *findStop(IR &B, const ScanClass &C, ArrayRef<Register> Tables, Value *From, Value *Turns, bool Far) {
-  if (Far)
-    return farStop(B, C, Tables, From, Turns);
-  std::string Text = scanText(C), Constraints = "={rax},{rdi},{rsi}";
-  SmallVector<Value *, 8> Args{From, Turns};
-  for (unsigned I = 0; I < Tables.size(); ++I) {
-    Args.push_back(Tables[I].V);
-    Constraints += ",{ymm" + std::to_string(3 + I) + "}";
-  }
-  return assembly(B, Text, B.getInt64Ty(), Args, Constraints + ",~{rcx},~{rdx}," + C.Clobber);
-}
-
-void copyBytes(IR &B, Value *To, Value *From, Value *Count, bool Far) {
-  if (Far)
-    farCopy(B, To, From, Count);
-  else
-    assembly(B, kParserCopy, B.getVoidTy(), {To, From, Count}, "{rdi},{rsi},{rdx},~{rax},~{rcx},~{ymm0},~{ymm1}");
-}
-
-Constant *lanes(IR &B, StringRef Row) {
-  SmallVector<uint8_t, 32> V;
-  for (unsigned I = 0; I < 32; ++I)
-    V.push_back(uint8_t(Row[I & 15]));
-  return ConstantDataVector::get(B.getContext(), V);
-}
 
 std::optional<SmallVector<int, 4>> numbers(StringRef S) {
   SmallVector<int, 4> R;
@@ -1185,16 +1019,6 @@ void dryRun(IR &B, const Walk &W, const SmallPtrSetImpl<Instruction *> &Need, Ba
   }
 }
 
-// The number of turns in front of the gate that are copies: as many as the plan says, or none if the loop cannot be copied so
-// often. Asked before anything is changed.
-constexpr unsigned kLongest = 96, kMostCopies = 32; // LLVM instructions in one turn, turns
-unsigned copies(const Loop &L, int64_t Peel) {
-  unsigned Size = 0;
-  for (const BasicBlock *X : L.blocks())
-    Size += X->size();
-  std::string Why;
-  return Size <= kLongest && LoopGuard::canPeelLoop(L, Why) ? unsigned(std::clamp<int64_t>(Peel, 0, kMostCopies)) : 0;
-}
 // Without copies more turns must be left before anything is asked, for the question comes in front of every short input.
 int64_t fewest(const LoweringEntry &E, unsigned Peel) { return Peel ? E.min() : std::max<int64_t>(E.min(), E.paramInt("alone", 48)); }
 
@@ -1212,25 +1036,19 @@ struct Variant {
     LoadInst *I;
   };
   const LoweringEntry &E;
-  int64_t Long;
   bool ByTable = false;
-  const ScanClass *Class = nullptr;
-  SmallVector<std::string, 6> Rows;
-  Bytes Idle;
+  ByteRunSpec R;
   SmallVector<int, 4> Take;
   std::unique_ptr<Walk> W;
   std::unique_ptr<Model> M;
   std::vector<Table> Tables;
   SmallPtrSet<Instruction *, 32> Need;
 
-  explicit Variant(const LoweringEntry &E) : E(E), Long(E.paramInt("long", 16)) {}
+  explicit Variant(const LoweringEntry &E) : E(E) {}
   bool prepare(Site &S, LoadInst *Byte, AAResults &Aliases);
-  // Out: where a run ends that is not to go on to the loop by itself. Then the number of its turns is returned, else null.
-  Value *emit(LoopGuard::TurnGate &G, BasicBlock *Fast, BasicBlock *No, BasicBlock *Header, bool Far, BasicBlock *Out);
-  BasicBlock *End = nullptr; // the last block of emit()
-  Value *enough(LoopGuard::TurnGate &G, const Loop &L);
-  int64_t Fewest = 1; // turns that must be left
-  bool GoesOn = false; // the loop may take another turn behind a run. A search does not: there is no second run to come back for
+  // As emitGatedRuns asks for them. Fewest: turns that must be left
+  Value *enough(LoopGuard::TurnGate &G, const Loop &L, int64_t Fewest);
+  RunEnd emit(LoopGuard::TurnGate &G, BasicBlock *Fast, BasicBlock *No, BasicBlock *Header, bool Far, int64_t Fewest);
 };
 
 bool Variant::prepare(Site &S, LoadInst *Byte, AAResults &Aliases) {
@@ -1246,37 +1064,26 @@ bool Variant::prepare(Site &S, LoadInst *Byte, AAResults &Aliases) {
     return S.fail("the ways are no numbers");
   Take = *Ways;
   const bool Fold = E.paramBool("fold", true);
-  if (!inPreheader(E))
+  const std::optional<bool> InFront = inPreheader(E);
+  if (!InFront)
     return S.fail("no such place for a gate");
-  if (Long < 1 || Long > 1 << 20)
+  R.Long = E.paramInt("long", 16);
+  if (R.Long < 1 || R.Long > 1 << 20)
     return S.fail("a length that makes no sense");
 
   // The bytes that the kernel will skip, whatever the plan calls them.
-  const std::string Named = E.paramStr("class"), Asked = E.paramStr("set"), Hex16 = listed(E, "tables");
-  ByTable = Named == "rows";
-  Class = classNamed(ByTable ? "full" : Named);
-  if (!Class)
-    return S.fail("no such class of bytes");
+  const std::string Asked = E.paramStr("set");
+  Bytes &Idle = R.Set;
+  ByTable = E.paramStr("class") == "rows";
   if (ByTable) {
+    R.Class = byteClass("full");
     std::string Set;
     if (Asked.size() != 64 || !tryGetFromHex(Asked, Set))
       return S.fail("a set that is not 256 bits");
     for (unsigned B = 0; B < 256; ++B)
       Idle[B] = uint8_t(Set[B / 8]) >> (B % 8) & 1;
-  } else {
-    SmallVector<StringRef, 6> Hex;
-    if (!Hex16.empty())
-      StringRef(Hex16).split(Hex, ',');
-    for (StringRef X : Hex) {
-      std::string Row;
-      if (X.size() != 32 || !tryGetFromHex(X, Row))
-        return S.fail("a table that is not 16 bytes");
-      Rows.push_back(Row);
-    }
-    if (Rows.size() != Class->Tables || (Class != &kNib && !detail::wellFormed(Class->Name, Rows)))
-      return S.fail("the tables do not fit the class");
-    for (unsigned B = 0; B < 256; ++B)
-      Idle[B] = skipsByte(Class->Name, Rows, B);
+  } else if (std::string Why; !readClass(E, R, Why)) {
+    return S.fail(Why);
   }
   if (Idle.none())
     return S.fail("no byte is idle");
@@ -1309,9 +1116,10 @@ bool Variant::prepare(Site &S, LoadInst *Byte, AAResults &Aliases) {
         if (none_of(M->Bounds, [&](const Bound &Y) { return X.E == Y.E; }))
           M->Bounds.push_back(X);
     }
-  GoesOn = ByTable;
-  for (unsigned B = 0; B < 256 && !GoesOn; ++B)
-    GoesOn = !Idle[B] && Walk(L, Byte, B, Take, Fold, DL, &AA).Why != Walk::Leaves;
+  // May the loop take another turn behind a run? A search does not: there is no second run to come back for.
+  R.GoesOn = ByTable;
+  for (unsigned B = 0; B < 256 && !R.GoesOn; ++B)
+    R.GoesOn = !Idle[B] && Walk(L, Byte, B, Take, Fold, DL, &AA).Why != Walk::Leaves;
   if (M->Tables.empty() == ByTable)
     return S.fail(ByTable ? "the loop has no table" : "the loop asks a table");
 
@@ -1341,11 +1149,19 @@ bool Variant::prepare(Site &S, LoadInst *Byte, AAResults &Aliases) {
     if (X->I->getValueOperand()->getType()->isPointerTy() && !Model::isPlace(X->What))
       return S.fail("a stored pointer that is not one pointer and an offset");
   Need = needed(*W, *M, L);
+  R.Moves = M->Moves;
+  R.Copy = M->Out ? CopyMode::Copy1 : CopyMode::None;
+  R.Entry = EntryOrder::PeelFirst;
+  R.Reenter = R.GoesOn ? ReenterMode::Paid : ReenterMode::Never;
+  R.Place = E.paramBool("outline", false) ? Placement::RegionFar : Placement::Inline;
+  R.PeelTurns = *InFront ? 0 : copies(L, E.paramInt("peel", 8));
+  R.AgainTurns = copies(L, E.paramInt("again", 8));
+  R.MinTurns = fewest(E, 1), R.Alone = fewest(E, 0);
   return true;
 }
 
 // The first question at the gate: are there enough turns left? Only for the bounds that can be computed without a load.
-Value *Variant::enough(LoopGuard::TurnGate &G, const Loop &L) {
+Value *Variant::enough(LoopGuard::TurnGate &G, const Loop &L, int64_t Fewest) {
   auto Free = [&](const Lin &X) {
     return all_of(X.T, [&](auto &V) {
       auto *I = dyn_cast<Instruction>(V.first);
@@ -1360,12 +1176,11 @@ Value *Variant::enough(LoopGuard::TurnGate &G, const Loop &L) {
   return Ok;
 }
 
-Value *Variant::emit(LoopGuard::TurnGate &G, BasicBlock *Fast, BasicBlock *No, BasicBlock *Header, bool Far, BasicBlock *Out) {
+RunEnd Variant::emit(LoopGuard::TurnGate &G, BasicBlock *Fast, BasicBlock *No, BasicBlock *Header, bool Far, int64_t Fewest) {
   IR &B = G.B;
   LLVMContext &X = B.getContext();
   Type *I64 = B.getInt64Ty();
-  BasicBlock *Scan = G.block("evis.scan");
-  End = G.block("evis.end");
+  BasicBlock *Scan = G.block("evis.scan"), *End = G.block("evis.end");
   B.SetInsertPoint(Fast);
   DebugLoc Where = B.getCurrentDebugLocation();
   DenseMap<Value *, Value *> Map;
@@ -1408,23 +1223,20 @@ Value *Variant::emit(LoopGuard::TurnGate &G, BasicBlock *Fast, BasicBlock *No, B
   B.CreateCondBr(Ok, Scan, No);
 
   B.SetInsertPoint(Scan);
-  SmallVector<Register, 6> Registers;
+  SmallVector<TableRow, 6> Rows = knownRows(R.Tables);
   if (ByTable) {
     Value *Low = nullptr, *High = nullptr;
     for (const Table &T : Tables) {
-      auto [R0, R4] = rows(B, Now.pointer(T.Base), Now.value(T.I), Low ? Bytes() : ~Idle);
+      auto [R0, R4] = emitRowsOf(B, Now.pointer(T.Base), Now.value(T.I), Low ? Bytes() : ~R.Set);
       Low = Low ? B.CreateOr(Low, R0) : R0, High = High ? B.CreateOr(High, R4) : R4;
     }
     std::string Bit;
     for (unsigned I = 0; I < 16; ++I)
       Bit.push_back(char(1 << (I & 7)));
-    auto Fixed = [&](const std::string &Row) { return Register{lanes(B, Row), Row}; };
-    Registers = {{Low, ""}, Fixed(Bit), Fixed(std::string(16, 15)), Fixed(std::string(16, 0)), {High, ""}, Fixed(std::string(16, char(128)))};
-  } else
-    for (const std::string &R : Rows)
-      Registers.push_back({lanes(B, R), R});
-  Value *From = Now.pointer(M->In->At.A), *K = findStop(B, *Class, Registers, From, Turns, Far);
-  Value *Good = B.CreateICmpUGE(K, B.getInt64(M->Out ? kParserCopyMin : 1));
+    Rows = {{Low, ""}, {nullptr, Bit}, {nullptr, std::string(16, 15)}, {nullptr, std::string(16, 0)}, {High, ""}, {nullptr, std::string(16, char(128))}};
+  }
+  Value *From = Now.pointer(M->In->At.A), *K = emitSearch(B, R.Text, *R.Class, Rows, From, Turns, Far);
+  Value *Good = B.CreateICmpUGE(K, B.getInt64(M->Out ? kCopyMin : 1));
   for (const Model::Pair &Y : M->Apart) {
     Value *SizeA = Y.SizeA ? B.getInt64(Y.SizeA) : K, *SizeB = Y.SizeB ? B.getInt64(Y.SizeB) : K, *PA = Now.pointer(Y.A), *PB = Now.pointer(Y.B);
     Good = B.CreateAnd(Good, Y.Forward ? emitForwardApart(B, PA, PB, K) : emitApart(B, PA, SizeA, PB, SizeB));
@@ -1433,7 +1245,7 @@ Value *Variant::emit(LoopGuard::TurnGate &G, BasicBlock *Fast, BasicBlock *No, B
 
   B.SetInsertPoint(End);
   if (M->Out)
-    copyBytes(B, Now.pointer(M->Out->At.A), From, K, Far);
+    emitCopy(B, Now.pointer(M->Out->At.A), From, K, Far);
   Value *Before = B.CreateSub(K, B.getInt64(1));
   for (const Walk::Write *Y : M->Cells) { // what the last of the K turns stores
     Type *T = Y->I->getValueOperand()->getType();
@@ -1450,12 +1262,7 @@ Value *Variant::emit(LoopGuard::TurnGate &G, BasicBlock *Fast, BasicBlock *No, B
     }
     B.CreateAlignedStore(V, Now.pointer(Y->At.A), Y->I->getAlign());
   }
-  if (!Out) {
-    G.leave(End, K, Long, M->Moves);
-    return nullptr;
-  }
-  B.CreateBr(Out);
-  return K;
+  return {End, K};
 }
 
 // -- BITS ---------------------------------------------------------------------------------------------------------
@@ -1529,7 +1336,7 @@ private:
           Row[X >> 7][X & 15] = char(uint8_t(Row[X >> 7][X & 15]) | 1 << (X >> 4 & 7));
       for (unsigned I = 0; I < 16; ++I)
         Bit.push_back(char(1 << (I & 7)));
-      auto Look = [&](StringRef T, Value *I) { return x86(B, Intrinsic::x86_avx2_pshuf_b, {lanes(B, T), I}); };
+      auto Look = [&](StringRef T, Value *I) { return x86(B, Intrinsic::x86_avx2_pshuf_b, {inBothLanes(B, T), I}); };
       Value *High = B.CreateAnd(B.CreateLShr(V, 4), B.CreateVectorSplat(32, B.getInt8(15)));
       Value *R = Row[0] == Row[1] ? Look(Row[0], B.CreateAnd(V, B.CreateVectorSplat(32, B.getInt8(15)))) : Look(Row[0], V);
       if (Row[0] != Row[1] && Row[1] != std::string(16, 0))
@@ -1591,7 +1398,7 @@ Blocked block(Block &M, const Law &L, ArrayRef<Value *> State, Value *Pad) {
 
 // 32 bytes of a block that lies inside one page. Some may lie outside of the object, which no load in IR may touch.
 Value *alignedLoad(IR &B, Value *P) {
-  return assembly(B, "vmovdqa $0, ymmword ptr [$1]", FixedVectorType::get(B.getInt8Ty(), 32), {P}, "=x,r");
+  return emitAssembly(B, "vmovdqa $0, ymmword ptr [$1]", FixedVectorType::get(B.getInt8Ty(), 32), {P}, "=x,r");
 }
 
 bool bits(Site &S) {
@@ -2014,21 +1821,6 @@ void look(Loop &L, LoadInst *Byte, bool Fold, BatchAAResults &AA, const DataLayo
   }
 }
 
-// What a loop needs from outside, and its own state: the values that a function with its body in it would be called with. Constants are none.
-size_t liveIns(const Loop &L) {
-  SmallPtrSet<const Value *, 16> In;
-  for (const PHINode &P : L.getHeader()->phis())
-    In.insert(&P);
-  for (const BasicBlock *B : L.blocks())
-    for (const Instruction &I : *B)
-      for (const Value *V : I.operands())
-        if (isa<Argument>(V) || (isa<Instruction>(V) && !L.contains(cast<Instruction>(V))))
-          In.insert(V);
-  return In.size();
-}
-
-constexpr size_t kMostArguments = 6; // in registers: rdi, rsi, rdx, rcx, r8, r9
-
 } // namespace
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2066,79 +1858,13 @@ bool lowerParserRunGroup(Function &F, Loop &L, DominatorTree &DT, LoopInfo &LI, 
 
   // From here on the function changes.
   BasicBlock *Header = L.getHeader();
-  int64_t Peel = kMostCopies;
+  SmallVector<ByteRunSpec, 4> Runs;
   for (auto &V : Good)
-    Peel = std::min(Peel, *inPreheader(V->E) ? 0 : V->E.paramInt("peel", 8));
-  unsigned Copies = copies(L, Peel);
-  const bool GoesOn = Copies && any_of(Good, [](auto &V) { return V->GoesOn; });
-  // The whole way behind the gate becomes a function of its own if the plan says so, if the function has other loops, or if the loop is a search: that
-  // one gets here once at most, and many get through it on a few bytes. In there the kernel stands in line, so there is one call and not two.
-  // Not so for a loop that comes back again and again and has more state than fits into the registers for arguments: every run would write it to
-  // the stack and read it back (6% of csv_core). There the gate stays, and only the scan and the copy are functions, as before.
-  const bool Asked = any_of(Good, [](auto &V) { return V->E.paramBool("outline", false); }), Many = keepsKernelsFar(F, LI);
-  const bool Heavy = GoesOn && liveIns(L) > kMostArguments, Cold = !Heavy && (Asked || Many || (!GoesOn && Copies));
-  const bool Far = !Cold && (Many || (Asked && F.getParent()->getTargetTriple().isOSBinFormatELF()));
-  if (Cold && !GoesOn) // every copy of a turn takes a place in the branch predictor
-    Copies = copies(L, std::min<int64_t>(Peel, 4));
-  const unsigned Again = GoesOn ? copies(L, Good[0]->E.paramInt("again", 8)) : 0;
-  LoopGuard::markLoweredLoop(L); // now, while the LoopInfo still knows the loop
-  LoopGuard::TurnGate G(L, DT, LI, ByteLoad->getDebugLoc(), Copies, Again);
-  Value *Due = nullptr;
-  for (auto &V : Good) {
-    V->Fewest = fewest(V->E, Copies);
-    Value *Ok = V->enough(G, L);
-    Due = Due ? G.B.CreateOr(Due, Ok) : Ok;
-  }
-  // If it is moved out, all ways end in Out, with the number of turns that are done: 0 if there was no run. What follows from it is computed behind the
-  // call, so that one number comes back, and with several ways also which one was taken. Both in one register was tried: the call got shorter,
-  // but LLVM then kept fewer values of the loop in registers, and the program that has such a loop was slower.
-  IR &B = G.B;
-  BasicBlock *Before = G.No->getPrevNode();
-  SmallVector<BasicBlock *, 5> Begin;
-  for (size_t I = 0; I < Good.size(); ++I)
-    Begin.push_back(G.block("evis.gate"));
-  BasicBlock *Out = Cold ? G.block("evis.out") : nullptr, *Miss = Cold ? G.block("evis.miss") : G.No;
-  Begin.push_back(Miss);
-  SmallVector<Value *, 4> Turns;
-  for (size_t I = 0; I < Good.size(); ++I)
-    Turns.push_back(Good[I]->emit(G, Begin[I], Begin[I + 1], Header, Far, Out));
-  if (!Cold) {
-    G.close(Begin[0], Due);
-  } else {
-    B.SetInsertPoint(Miss);
-    B.CreateBr(Out);
-    SmallVector<BasicBlock *, 16> Blocks{Begin[0]}; // the way in comes first
-    for (BasicBlock *X = Before->getNextNode(); X != G.No; X = X->getNextNode())
-      if (X != Begin[0])
-        Blocks.push_back(X);
-    B.SetInsertPoint(Out);
-    const unsigned Ways = unsigned(Good.size());
-    PHINode *K = B.CreatePHI(B.getInt64Ty(), Ways + 1), *Way = Ways > 1 ? B.CreatePHI(B.getInt64Ty(), Ways + 1) : nullptr;
-    K->addIncoming(B.getInt64(0), Miss);
-    if (Way)
-      Way->addIncoming(B.getInt64(Ways), Miss);
-    BasicBlock *After = G.block("evis.after");
-    B.CreateBr(After);
-    SmallVector<BasicBlock *, 4> Leave;
-    for (size_t I = 0; I < Good.size(); ++I) {
-      K->addIncoming(Turns[I], Good[I]->End);
-      if (Way)
-        Way->addIncoming(B.getInt64(I), Good[I]->End);
-      Leave.push_back(G.block("evis.leave"));
-    }
-    B.SetInsertPoint(After);
-    if (Way) {
-      SwitchInst *S = B.CreateSwitch(Way, G.No, Ways);
-      for (size_t I = 0; I < Good.size(); ++I)
-        S->addCase(B.getInt64(I), Leave[I]);
-    } else {
-      B.CreateCondBr(B.CreateICmpNE(K, B.getInt64(0)), Leave[0], G.No);
-    }
-    for (size_t I = 0; I < Good.size(); ++I)
-      G.leave(Leave[I], K, Good[I]->Long, Good[I]->M->Moves);
-    G.close(Begin[0], Due);
-    moveOut(F, Blocks, "evis.parser_run", "seq_parser_run");
-  }
+    Runs.push_back(V->R);
+  int64_t Fewest[4] = {};
+  emitGatedRuns(
+      F, L, DT, LI, ByteLoad->getDebugLoc(), Runs, [&](size_t I, LoopGuard::TurnGate &G, int64_t N) { return Good[I]->enough(G, L, Fewest[I] = N); },
+      [&](size_t I, LoopGuard::TurnGate &G, BasicBlock *Fast, BasicBlock *No, bool Far) { return Good[I]->emit(G, Fast, No, Header, Far, Fewest[I]); });
   if (verifyFunction(F, &errs()))
     report_fatal_error("evis: broken IR in " + F.getName() + " after seq_parser_run");
   return true;
@@ -2226,7 +1952,7 @@ void emitParserKernels(Module &M) {
     F->setDoesNotThrow();
     F->addParamAttr(2, Attribute::NoAlias);
     B.SetInsertPoint(BasicBlock::Create(M.getContext(), "", F));
-    auto [Low, High] = rows(B, F->getArg(0), F->getArg(1), Bytes());
+    auto [Low, High] = emitRowsOf(B, F->getArg(0), F->getArg(1), Bytes());
     B.CreateAlignedStore(Low, F->getArg(2), Align(1));
     B.CreateAlignedStore(High, B.CreateConstGEP1_64(B.getInt8Ty(), F->getArg(2), 32), Align(1));
     B.CreateRetVoid();
@@ -2263,24 +1989,19 @@ void emitParserKernels(Module &M) {
   auto Emit = [&](const Twine &Name, const std::string &Body, Type *Result, ArrayRef<Type *> Types) {
     emitAsmKernelFunction(M, (Name + "_" + sha256Hex(Body).substr(0, 16)).str(), Body, FunctionType::get(Result, Types, false));
   };
-  Emit("evis_seq_copy", farCopyBody(), B.getVoidTy(), {Ptr, Ptr, I64});
+  Emit("evis_seq_copy", copyBody(), B.getVoidTy(), {Ptr, Ptr, I64});
   const std::string Zero(16, 0), Low(16, 15), Top(16, char(128)), Comma(16, ','), Back(16, '\\'), Ends(16, '"');
   std::string Bit, Nib;
   for (unsigned I = 0; I < 16; ++I)
     Bit.push_back(char(1 << (I & 7))), Nib.push_back(char(I == 2 ? '"' : I == 12 ? '\\' : (I + 1) & 15));
-  auto Known = [](std::initializer_list<std::string> Rows) {
-    SmallVector<Register, 6> R;
-    for (const std::string &X : Rows)
-      R.push_back({nullptr, X});
-    return R;
-  };
+  auto Known = [](std::initializer_list<std::string> Rows) { return knownRows(ArrayRef<std::string>(Rows)); };
   auto Mixed = [](unsigned Seed) { // tools/test_evis_seq_plugin.py knows them too
     std::string R;
     for (unsigned I = 0; I < 16; ++I)
       R.push_back(char(uint8_t(53 * I + Seed)));
     return R;
   };
-  for (auto &[Class, Tables] : std::initializer_list<std::pair<const char *, SmallVector<Register, 6>>>{{"eq1", Known({Ends})},
+  for (auto &[Class, Tables] : std::initializer_list<std::pair<const char *, SmallVector<TableRow, 6>>>{{"eq1", Known({Ends})},
                                                                                                        {"eq2", Known({Ends, Back})},
                                                                                                        {"eq3", Known({Ends, Back, Comma})},
                                                                                                        {"range", Known({std::string(16, 'a'), std::string(16, 25)})},
@@ -2289,10 +2010,10 @@ void emitParserKernels(Module &M) {
                                                                                                        {"low", Known({Mixed(7), Bit, Low, Zero})},
                                                                                                        {"high", Known({Mixed(7), Bit, Low, Zero})},
                                                                                                        {"full", Known({Mixed(7), Bit, Low, Zero, Mixed(100), Top})}})
-    Emit(Twine("evis_seq_run_") + Class, farScanBody(*classNamed(Class), Tables), I64, {Ptr, I64});
+    Emit(Twine("evis_seq_run_") + Class, searchBody(SearchText::Run, *byteClass(Class), Tables), I64, {Ptr, I64});
   // The one whose rows are made at run time: i64 (ptr, i64, <32 x i8> low, <32 x i8> high)
   auto *V32 = FixedVectorType::get(B.getInt8Ty(), 32);
-  Emit("evis_seq_run_rows", farScanBody(*classNamed("full"), {{nullptr, ""}, {nullptr, Bit}, {nullptr, Low}, {nullptr, Zero}, {nullptr, ""}, {nullptr, Top}}), I64, {Ptr, I64, V32, V32});
+  Emit("evis_seq_run_rows", searchBody(SearchText::Run, *byteClass("full"), {{nullptr, ""}, {nullptr, Bit}, {nullptr, Low}, {nullptr, Zero}, {nullptr, ""}, {nullptr, Top}}), I64, {Ptr, I64, V32, V32});
 }
 
 } // namespace detail

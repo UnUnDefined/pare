@@ -25,7 +25,7 @@
 //
 // SIZE. In a function with more than one loop the search of seq_scan (up to 250 bytes) and the blocks of seq_crc_fold (up to 700) stand in functions of
 // their own, so that the other loops stay close together. A function with one loop has them in line.
-#include "evis_seq.h"
+#include "evis_seq_byterun.h"
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
@@ -38,7 +38,6 @@
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
-#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/Module.h"
@@ -56,17 +55,14 @@ using namespace llvm;
 namespace evis::seq {
 #include "evis_seq_kernels.inc"
 
-// Between the files of this engine. There is no header for them, evis_seq.h is all that the others see.
+// Between the files of this engine, beside evis_seq_byterun.h. evis_seq.h is all that the others see.
 namespace detail {
 bool lowerCounted(LoopSite &S);
 void emitLowerKernels(Module &M, StringRef Folds);
-bool skips(StringRef Class, ArrayRef<std::string> T, unsigned B);
-bool wellFormed(StringRef Class, ArrayRef<std::string> T);
 } // namespace detail
+using namespace detail;
 
 namespace {
-using detail::skips;
-using detail::wellFormed;
 
 // -- a turn of a loop, executed -----------------------------------------------------------------------------------
 
@@ -446,70 +442,6 @@ bool readable(const Lin &X, uint64_t Size, const Function &F) {
          X.T[0].first->getPointerDereferenceableBytes(F.getDataLayout(), Null, nullptr) >= Size && !Null;
 }
 
-// Whether the kernels of a loop in this function stand somewhere else, as in evis_seq_parsers.cpp. Asked before anything is changed.
-bool keepsKernelsFar(const Site &S) {
-  size_t Loops = 0;
-  for (const Loop *L : S.LI)
-    Loops += L->getLoopsInPreorder().size();
-  return Loops > 1 && S.F.getParent()->getTargetTriple().isOSBinFormatELF();
-}
-
-std::string scanText(const ScanClass &C) {
-  std::string Text = kScan;
-  for (size_t At; (At = Text.find("@CLASS@")) != std::string::npos;)
-    Text.replace(At, 7, C.Text);
-  return Text;
-}
-
-// The proved text as a function of its own: i64 (ptr from, i64 turns), with the rows behind the code. It gives back all general registers but the
-// result, which is what preserve_most asks for and more than the C convention does. Neither of them promises a vector register to the caller, and
-// both expect clean upper halves, so it does not matter what is live there.
-std::string farScanBody(const ScanClass &C, ArrayRef<std::string> Tables) {
-  std::string Before = "\n    push rcx\n    push rdx\n", Behind;
-  for (unsigned I = 0; I < Tables.size(); ++I) {
-    const std::string N = std::to_string(I);
-    Before += "    vbroadcasti128 ymm" + std::to_string(3 + I) + ", xmmword ptr [rip + .Lrow" + N + "]\n";
-    Behind += ".Lrow" + N + ":\n    .byte ";
-    for (unsigned J = 0; J < 16; ++J)
-      Behind += (J ? "," : "") + std::to_string(uint8_t(Tables[I][J]));
-    Behind += "\n";
-  }
-  return Before + scanText(C) + "    pop rdx\n    pop rcx\n    vzeroupper\n    ret\n" + (Behind.empty() ? "" : "    .p2align 4\n" + Behind);
-}
-
-CallInst *farScan(IRBuilder<> &B, const ScanClass &C, ArrayRef<std::string> Tables, Value *From, Value *Turns) {
-  const std::string Body = farScanBody(C, Tables);
-  auto *T = FunctionType::get(B.getInt64Ty(), {B.getPtrTy(), B.getInt64Ty()}, false);
-  // In a COMDAT, on a cache line. The name has the hash of the text in it, so two copies with the same name are the same.
-  Function *K = emitAsmKernelFunction(*B.GetInsertBlock()->getModule(), std::string("evis_seq_scan_") + C.Name + "_" + sha256Hex(Body).substr(0, 16), Body, T);
-  K->setCallingConv(CallingConv::PreserveMost);
-  K->addFnAttr(OutlinedAttr);
-  CallInst *R = B.CreateCall(K, {From, Turns});
-  R->setCallingConv(CallingConv::PreserveMost);
-  return R;
-}
-
-// Do the 256 bytes at `Base` have the values that `Want` gives? Entries without a value may be anything.
-Value *tableHolds(IRBuilder<> &B, Value *Base, function_ref<std::optional<uint8_t>(unsigned)> Want) {
-  Value *Differs = nullptr;
-  auto *V32 = FixedVectorType::get(B.getInt8Ty(), 32);
-  for (unsigned J = 0; J < 256; J += 32) {
-    SmallVector<uint8_t, 32> Value_, Mask;
-    for (unsigned X = J; X < J + 32; ++X) {
-      auto W = Want(X);
-      Value_.push_back(W.value_or(0)), Mask.push_back(W ? 255 : 0);
-    }
-    if (all_of(Mask, [](uint8_t X) { return X == 0; }))
-      continue;
-    Value *X = B.CreateAlignedLoad(V32, B.CreateConstGEP1_64(B.getInt8Ty(), Base, J), Align(1));
-    X = B.CreateXor(X, ConstantDataVector::get(B.getContext(), Value_)); // folds away for zeros
-    X = B.CreateAnd(X, ConstantDataVector::get(B.getContext(), Mask));
-    Differs = Differs ? B.CreateOr(Differs, X) : X;
-  }
-  auto *I256 = B.getIntNTy(256);
-  return B.CreateICmpEQ(B.CreateBitCast(Differs, I256), ConstantInt::get(I256, 0));
-}
-
 // What LLVM knows about the number of turns
 struct Length {
   unsigned Most = 0;  // it is never more than this. 0 if LLVM does not know
@@ -553,19 +485,10 @@ bool scan(Site &S) {
   Loop &L = S.L;
   if (!S.Features.has(Feat_AVX2 | Feat_BMI | Feat_BMI2))
     return S.fail("the function is not compiled for AVX2 and BMI2");
-  const std::string Class = S.Entry->paramStr("class");
-  const ScanClass *C = find_if(kClasses, [&](const ScanClass &X) { return Class == X.Name; });
-  if (C == std::end(kClasses))
-    return S.fail("no such class of bytes");
-  SmallVector<std::string, 6> Tables;
-  for (const std::string &X : S.Entry->paramStrList("tables")) {
-    std::string Row;
-    if (X.size() != 32 || !tryGetFromHex(X, Row))
-      return S.fail("a table that is not 16 bytes");
-    Tables.push_back(Row);
-  }
-  if (Tables.size() != C->Tables || !wellFormed(C->Name, Tables))
-    return S.fail("the tables do not fit the class");
+  ByteRunSpec R;
+  R.Text = SearchText::Scan;
+  if (std::string Why; !readClass(*S.Entry, R, Why))
+    return S.fail(Why);
 
   // The byte, and if the plan names a second load: the entry of a table that this module does not define. Then the program
   // checks that the entries of all bytes to be skipped have the value that the plan expects.
@@ -581,11 +504,10 @@ bool scan(Site &S) {
     return S.fail("it never takes enough turns");
 
   Counted N;
-  Steps First;
   std::optional<Lin> Address;
   unsigned Idle = 0;
   for (unsigned B = 0; B < 256; ++B) {
-    if (!skips(C->Name, Tables, B))
+    if (!R.Set[B])
       continue;
     Fixed Given;
     Given.insert({Load, APInt(8, B)});
@@ -615,17 +537,17 @@ bool scan(Site &S) {
     if (!steps(T, Mine))
       return S.fail("byte " + Twine(B) + " changes a value that is not a counter");
     if (!Idle++) {
-      First = Mine;
+      R.Moves = Mine;
       Address = T.Loads[0].Address.L;
     } else if (!(*Address == T.Loads[0].Address.L) ||
-               !sameSteps(Mine, First))
+               !sameSteps(Mine, R.Moves))
       return S.fail("byte " + Twine(B) + " moves the counters differently");
     if (!N.add(T.Exits, Mine, L))
       return S.fail(N.Why);
   }
   if (!Idle)
     return S.fail("no byte is idle");
-  auto Step = stepOf(*Address, First, L);
+  auto Step = stepOf(*Address, R.Moves, L);
   if (!Step || !Step->isOne())
     return S.fail("the loop does not walk forward byte by byte");
   if (Foreign && !readable(*Table, 256, F))
@@ -638,98 +560,17 @@ bool scan(Site &S) {
   if (Count && !LoopGuard::canPeelLoop(L, S.Why))
     return false;
 
-  LLVMContext &X = F.getContext();
-  DebugLoc Where = Load->getDebugLoc();
-  const bool Far = keepsKernelsFar(S);
   // Does the length come before the copies? Only if a counter knows it there. A test that is the same in every turn says nothing about it.
   const bool Sized = Count && Known.Whole && any_of(N.Bounds, [](const Bound &E) { return E.Kind == Bound::Equal || E.Kind == Bound::Down || E.Kind == Bound::Up; });
-  // With `Sized`, `min` is asked for in front of the copies, and behind them stands what is left of it. Asked again it must be: a copy may go on
-  // behind a byte that matters, and such a turn may move the counters by more. The kernel needs one turn at least.
-  const int64_t Least = Sized ? std::max<int64_t>(S.Entry->min() - Count, 1) : S.Entry->min();
+  R.Entry = Count ? (Sized ? EntryOrder::LengthFirst : EntryOrder::PeelFirst) : EveryTurn ? EntryOrder::EveryTurn : EntryOrder::LengthFirst;
+  R.Place = keepsKernelsFar(F, S.LI) ? Placement::KernelFar : Placement::Inline;
+  R.Reenter = Count && EveryTurn ? ReenterMode::Paid : ReenterMode::Never;
+  R.PeelTurns = unsigned(Count);
+  R.MinTurns = S.Entry->min();
+  R.Long = S.Entry->paramInt("paid", 16);
   // Now, while the LoopInfo still knows the loop. With `Sized` every short text falls into it, past what would fill it up to a cache line.
   LoopGuard::markLoweredLoop(L, /*DisableVectorize=*/true, /*DisableUnroll=*/true, /*AlignBytes=*/Sized ? 0 : 64);
-  LoopGuard::Peeled Front;
-  if (Count)
-    Front = LoopGuard::peelLoop(L, unsigned(Count), S.DT, S.LI);
-  LoopGuard::PreheaderFork P(L, EveryTurn && !Count);
-  IRBuilder<> B(P.Test->getTerminator());
-  B.SetCurrentDebugLocation(Where);
-  LinearEmitter M{B, P.At};
-  Value *Turns = N.emit(M), *Ok = B.CreateICmpUGE(Turns, B.getInt64(Least));
-  BasicBlock *Fast = BasicBlock::Create(X, "evis.scan", &F, P.Rest), *First32 = Fast, *End = Fast;
-  B.SetInsertPoint(Fast);
-  if (Foreign) {
-    First32 = BasicBlock::Create(X, "evis.table", &F, Fast), End = BasicBlock::Create(X, "evis.end", &F, P.Rest);
-    B.SetInsertPoint(First32);
-    Value *Good = tableHolds(B, M.pointer(*Table), [&](unsigned C) -> std::optional<uint8_t> {
-      return skips(Class, Tables, C) ? std::optional<uint8_t>(Expected) : std::nullopt;
-    });
-    B.CreateCondBr(Good, Fast, End);
-    B.SetInsertPoint(Fast);
-  }
-  Value *From = M.pointer(*Address);
-  CallInst *K;
-  if (Far) {
-    K = farScan(B, *C, Tables, From, Turns);
-  } else {
-    std::string Constraints = "={rax},{rdi},{rsi}";
-    SmallVector<Value *, 8> Args{From, Turns};
-    SmallVector<Type *, 8> Types{B.getPtrTy(), B.getInt64Ty()};
-    auto *V32 = FixedVectorType::get(B.getInt8Ty(), 32);
-    for (unsigned I = 0; I < Tables.size(); ++I) {
-      SmallVector<Constant *, 32> Bytes;
-      for (unsigned J = 0; J < 32; ++J)
-        Bytes.push_back(B.getInt8(uint8_t(Tables[I][J & 15])));
-      Args.push_back(ConstantVector::get(Bytes));
-      Types.push_back(V32);
-      Constraints += ",{ymm" + std::to_string(3 + I) + "}";
-    }
-    // `memory` and the side effect are for the code generator. It does not look at what the call says about memory: without them the scan is an
-    // instruction on registers, and the scheduler puts it in front of a store that it has to see.
-    Constraints += std::string(",~{rcx},~{rdx},") + C->Clobber + ",~{memory},~{dirflag},~{fpsr},~{flags}";
-    auto *Type = FunctionType::get(B.getInt64Ty(), Types, false);
-    K = B.CreateCall(Type, InlineAsm::get(Type, scanText(*C), Constraints, /*hasSideEffects=*/true, false, InlineAsm::AD_Intel), Args);
-  }
-  K->setOnlyReadsMemory();
-  K->setDoesNotThrow();
-  K->addFnAttr(Attribute::WillReturn);
-  Value *Skipped = K;
-  if (Foreign) {
-    B.CreateBr(End);
-    B.SetInsertPoint(End);
-    PHINode *Both = B.CreatePHI(B.getInt64Ty(), 2);
-    Both->addIncoming(B.getInt64(0), First32), Both->addIncoming(K, Fast);
-    Skipped = Both;
-  }
-  SmallVector<Value *, 8> Moved = P.close(Ok, First32, End, Skipped, First);
-  if (Sized) {
-    BasicBlock *Before = Front.Phis[0]->getIncomingBlock(0u); // nobody else comes to the first copy yet
-    Now Start;
-    for (auto [Q, M] : zip_equal(Front.Phis, P.Merged))
-      Start[M.first] = Q->getIncomingValue(0u);
-    Instruction *Old = Before->getTerminator();
-    IRBuilder<> A(Old);
-    A.SetCurrentDebugLocation(Where);
-    // Who has no more turns than there are copies never gets behind them.
-    Value *Long = A.CreateICmpUGE(N.emit(LinearEmitter{A, Start}), A.getInt64(std::max<int64_t>(S.Entry->min(), Count + 1)));
-    A.CreateCondBr(Long, Front.First, P.Rest);
-    Old->eraseFromParent();
-    for (auto &[Phi, M] : P.Merged)
-      M->addIncoming(Start.lookup(Phi), Before);
-  }
-  if (Count && EveryTurn) {
-    // This loop goes on after a byte that matters, so there may be more to skip behind it. Back to the first copy, but only if
-    // the kernel was worth its cost this time and enough is left for another go. A text full of such bytes stays scalar.
-    Instruction *Old = End->getTerminator();
-    IRBuilder<> A(Old);
-    A.SetCurrentDebugLocation(Where);
-    Value *Paid = A.CreateICmpUGE(Skipped, A.getInt64(S.Entry->paramInt("paid", 16)));
-    Value *More = A.CreateICmpUGE(A.CreateSub(Turns, Skipped), A.getInt64(S.Entry->min() + Count));
-    A.CreateCondBr(A.CreateAnd(Paid, More), Front.First, P.Rest);
-    Old->eraseFromParent();
-    for (auto [Q, V] : zip_equal(Front.Phis, Moved))
-      Q->addIncoming(V, End);
-  }
+  emitByteRun(R, {L, S.DT, S.LI, Load->getDebugLoc(), N, *Address, /*To=*/nullptr, Foreign ? &*Table : nullptr, uint8_t(Expected)});
   return true;
 }
 
@@ -1246,7 +1087,7 @@ bool hexDecode(Site &S) {
   BasicBlock *Head = K.block("evis.head");
   Head->moveBefore(Edge);
   if (Foreign) {
-    Value *Good = tableHolds(B, K.M.pointer(*Table), [](unsigned X) { return std::optional<uint8_t>(uint8_t(digit(X))); });
+    Value *Good = emitTableHolds(B, K.M.pointer(*Table), [](unsigned X) { return std::optional<uint8_t>(uint8_t(digit(X))); });
     B.CreateCondBr(Good, Head, End);
   } else
     B.CreateBr(Head);
@@ -1640,7 +1481,7 @@ bool crcFold(Site &S) {
   if (!Step || *Step != Bytes)
     return S.fail("the loop does not walk through its message");
 
-  const bool Wide = S.Features.has(Feat_AVX2 | Feat_VPCLMULQDQ), Far = keepsKernelsFar(S);
+  const bool Wide = S.Features.has(Feat_AVX2 | Feat_VPCLMULQDQ), Far = keepsKernelsFar(F, S.LI);
   Blocks K(S, K0.Count, S.Loads[0]->getDebugLoc());
   IR &B = K.B;
   CrcFold X{B, C, Wide};
@@ -1683,49 +1524,14 @@ bool crcFold(Site &S) {
     Count = B.CreateUDiv(K.Turns, B.getInt64(PerBlock));
   }
   K.P.close(Ok, Fast, Last, B.CreateMul(Count, B.getInt64(PerBlock)), K0.Moves, States);
-  if (Far) {
-    DominatorTree Tree(F);
-    OutlineOptions O;
-    O.Suffix = "evis.crc";
-    O.PreserveMost = true; // or a short text pays for the registers that a long one needs. Not used where a vector register is live across the call
-    Outliner::extractRegion(F, {Fast, Head, Body, End}, Tree, O); // if LLVM cannot, the region stays where it is, and is as right there
-  }
+  if (Far)
+    moveOut(F, {Fast, Head, Body, End}, "evis.crc", "seq_crc_fold", /*Cold=*/false);
   return true;
 }
 
 } // namespace
 
 namespace detail {
-
-// The class of a byte, as the kernel computes it: true if the kernel may skip it.
-bool skips(StringRef Class, ArrayRef<std::string> T, unsigned B) {
-  auto At = [&](unsigned I, unsigned J) { return uint8_t(T[I][J]); };
-  if (Class == "low" || Class == "high" || Class == "full") {
-    unsigned Row = B < 128 ? At(0, B & 15) : Class == "full" ? At(4, B & 15) : 0;
-    bool Hit = Row & At(1, B >> 4);
-    return Class == "high" ? Hit : !Hit;
-  }
-  if (Class == "range")
-    return uint8_t(B - At(0, 0)) <= At(1, 0);
-  if (Class == "sign")
-    return B < 128;
-  for (const std::string &X : T)
-    if (uint8_t(X[0]) == B)
-      return false;
-  return true;
-}
-
-// Constant registers must hold what the text of the kernel takes for granted.
-bool wellFormed(StringRef Class, ArrayRef<std::string> T) {
-  auto All = [&](unsigned I, uint8_t B) { return all_of(T[I], [&](char C) { return uint8_t(C) == B; }); };
-  if (Class == "low" || Class == "high")
-    return All(2, 15) && All(3, 0);
-  if (Class == "full")
-    return All(2, 15) && All(3, 0) && All(5, 128);
-  if (Class == "sign")
-    return true;
-  return all_of(T, [](const std::string &X) { return X.find_first_not_of(X[0]) == std::string::npos; });
-}
 
 // Every kind but those of the parsers and seq_vec_prefix.
 bool lowerCounted(LoopSite &S) {

@@ -368,7 +368,7 @@ P.MEMORY_OR_CONTROL |= {"vperm2i128", "vpblendvb"}  # what the cases above say n
 def prover():
     """The digest of the files that prove."""
     here, h = Path(__file__).parent, hashlib.sha256()
-    for f in (*(here / n for n in ("proofs.py", "kernels.py", "prefix_xor.py")), ROOT / "tools/pare_opt_x86/proofs.py", ROOT / "tools/pare_opt_x86/kernels.py",
+    for f in (*(here / n for n in ("proofs.py", "kernels.py", "prefix_xor.py")), ROOT / "tools/pare_opt_x86/proofs.py", ROOT / "tools/pare_opt_x86/kernels.py", ROOT / "tools/pare_opt_x86/byte_class.py",
               *sorted((ROOT / "tools/pare_x86_core").glob("*.py")), ROOT / "tools/pare_x86_audit/binary_check.py"):
         data = f.read_bytes()
         h.update(f"{f.parent.name}/{f.name}:{len(data)}:".encode() + data)
