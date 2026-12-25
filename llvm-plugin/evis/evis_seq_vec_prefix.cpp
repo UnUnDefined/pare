@@ -233,6 +233,7 @@ class Prefix {
   PHINode *Turn = nullptr;
   SmallVector<Slot, 4> Slots;
   DenseMap<PHINode *, std::pair<int64_t, int64_t>> Steps;
+  DenseMap<std::pair<Value *, unsigned>, std::optional<Lin>> Known; // what `linear` has found for one question, by value and depth
   DenseMap<Value *, Value *> Frozen;
   Value *K = nullptr;
 
@@ -297,6 +298,17 @@ private:
   std::optional<Lin> linear(Value *V, unsigned Depth = 0) {
     if (Depth > 24 || (!V->getType()->isPointerTy() && !V->getType()->isIntegerTy()))
       return std::nullopt;
+    if (!isa<Instruction>(V))
+      return form(V, Depth);
+    if (!Depth) // Steps may have changed since the last question
+      Known.clear();
+    if (auto It = Known.find({V, Depth}); It != Known.end()) // sums of sums of the same values: 2^24 ways otherwise
+      return It->second;
+    std::optional<Lin> R = form(V, Depth);
+    Known[{V, Depth}] = R;
+    return R;
+  }
+  std::optional<Lin> form(Value *V, unsigned Depth) {
     if (auto *N = dyn_cast<ConstantInt>(V))
       return N->getValue().getSignificantBits() <= 32 ? number(N->getSExtValue()) : invariant(V);
     if (Fast->isLoopInvariant(V)) {
@@ -348,7 +360,7 @@ private:
         return plus(number(0), At(0), N->getSExtValue());
       return std::nullopt;
     case Instruction::Shl:
-      if (auto *N = dyn_cast<ConstantInt>(I->getOperand(1)); N && N->getZExtValue() < 16)
+      if (auto *N = dyn_cast<ConstantInt>(I->getOperand(1)); N && N->getValue().ult(16))
         return plus(number(0), At(0), int64_t(1) << N->getZExtValue());
       return std::nullopt;
     case Instruction::ZExt: { // of a bit: push if something holds, without a branch

@@ -9,14 +9,27 @@ namespace pare {
 
 SmallVector<const Value *, 4> pointees(const Value *Ptr, function_ref<bool(const Value *)> Enough); // callgraph.cpp
 
+// For loops with others inside them. One alone has at most MaxInnerTrip turns of MaxInstructions, and one that makes terms ends at MaxNodes, but one whose
+// terms all fold goes on for as long as it has turns.
+constexpr uint64_t MaxNested = 1u << 16;
+
 // A loop inside the region: run it if it is short and its trip count is fixed, else refer to its
 // own contract.
 bool Extractor::innerLoop(Loop *Y) {
   bool Small = true;
-  for (Loop *S : Y->getLoopsInPreorder()) {
+  uint64_t Work = 0; // instructions to go through. Five loops of 60 turns inside each other are 60^5 times the innermost one
+  DenseMap<const Loop *, uint64_t> Runs;
+  for (Loop *S : Y->getLoopsInPreorder()) { // the outer ones first
     unsigned T = SE->getSmallConstantTripCount(S);
     Small &= T && T <= MaxInnerTrip;
+    if (!Small)
+      break;
+    const uint64_t Times = Runs[S] = std::min<uint64_t>((S == Y ? 1 : Runs.lookup(S->getParentLoop())) * T, MaxNested + 1);
+    for (const BasicBlock *B : S->blocks())
+      if (LI.getLoopFor(B) == S)
+        Work += Times * B->size();
   }
+  Small &= Y->isInnermost() || Work <= MaxNested;
   if (Small) {
     Checkpoint C = save();
     if (inlineInner(Y))
@@ -270,106 +283,124 @@ bool Extractor::flagsHold(int N) {
 // Self: a phi that may appear as an atom of its own. Expand: replace live-ins by definitions.
 // Any: values that change during the loop may be atoms too.
 bool Extractor::linear(int N, Linear &Out, int Self, bool Expand, bool Any, unsigned Depth) {
-  const Node X = G[N]; // a copy, terms are added below
-  Out = Linear(X.W);
-  if (X.W > 64 || X.W < 8 || Depth > 64)
-    return false;
-  OpName Op = X.Op;
-  APInt One(X.W, 1);
-  auto Sub = [&](int M, Linear &R) { return linear(M, R, Self, Expand, Any, Depth + 1); };
-  if (Op == "const") {
-    Out.K = X.V;
-    return true;
-  }
-  if (Op == "iter" || (Op == "trunc" && G[X.A[0]].Op == "iter")) {
-    Out.Step = One;
-    return true;
-  }
-  if (Op == "add" || Op == "gep" || Op == "sub" || (Op == "or" && (X.Flags & Disjoint))) {
-    Linear A, B;
-    if (!Sub(X.A[0], A) || !Sub(X.A[1], B))
+  // Sums of sums of the same values have 2^60 ways to the leaves. After a while what was found for a term at a depth is kept until the question is
+  // answered. Most questions are over before that.
+  unsigned Steps = 0;
+  DenseMap<std::pair<int, unsigned>, std::pair<bool, Linear>> Known;
+  auto Of = [&](auto &&Next, int N, Linear &Out, unsigned Depth) -> bool {
+    const Node X = G[N]; // a copy, terms are added below
+    Out = Linear(X.W);
+    if (X.W > 64 || X.W < 8 || Depth > 64)
       return false;
-    Out.add(A, One);
-    Out.add(B, Op == "sub" ? -One : One);
-    return true;
-  }
-  if ((Op == "mul" || Op == "shl") && G.isConst(X.A[1])) {
-    APInt M = G[X.A[1]].V;
-    if (Op == "shl" && M.uge(X.W))
-      return false;
-    Linear A;
-    if (!Sub(X.A[0], A))
-      return false;
-    Out.add(A, Op == "shl" ? One.shl(M) : M);
-    return true;
-  }
-  if (Op == "trunc" && G[X.A[0]].W <= 64) { // truncation distributes over sums
-    Linear A;
-    if (Sub(X.A[0], A)) {
-      Out.K = A.K.trunc(X.W);
-      Out.Step = A.Step.trunc(X.W);
-      for (auto &[Atom, C] : A.C) {
-        Linear T(X.W);
-        T.C.insert_or_assign(G.mk("trunc", X.W, {Atom}), One);
-        Out.add(T, C.trunc(X.W));
-      }
+    OpName Op = X.Op;
+    APInt One(X.W, 1);
+    auto Sub = [&](int M, Linear &R) {
+      const bool Keep = ++Steps > 256;
+      if (Keep)
+        if (auto It = Known.find({M, Depth + 1}); It != Known.end()) {
+          R = It->second.second;
+          return It->second.first;
+        }
+      const bool Ok = Next(Next, M, R, Depth + 1);
+      if (Keep)
+        Known.insert_or_assign({M, Depth + 1}, std::make_pair(Ok, R));
+      return Ok;
+    };
+    if (Op == "const") {
+      Out.K = X.V;
       return true;
     }
-  }
-  if ((Op == "zext" || Op == "sext") && X.W == 64) { // widening does only where nothing wraps
-    const Node Y = G[X.A[0]];
-    unsigned Need = Op == "zext" ? NUW : NSW;
-    auto Wide = [&](int M) { return G.mk(X.Op, 64, {M}); };
-    auto Ext = [&](const APInt &V) { return Op == "zext" ? V.zext(64) : V.sext(64); };
-    if ((Y.Op == "add" && (Y.Flags & Need) && flagsHold(X.A[0])) ||
-        (Y.Op == "or" && Op == "zext" && (Y.Flags & Disjoint) && flagsHold(X.A[0]))) {
+    if (Op == "iter" || (Op == "trunc" && G[X.A[0]].Op == "iter")) {
+      Out.Step = One;
+      return true;
+    }
+    if (Op == "add" || Op == "gep" || Op == "sub" || (Op == "or" && (X.Flags & Disjoint))) {
       Linear A, B;
-      if (!Sub(Wide(Y.A[0]), A) || !Sub(Wide(Y.A[1]), B))
+      if (!Sub(X.A[0], A) || !Sub(X.A[1], B))
         return false;
       Out.add(A, One);
-      Out.add(B, One);
+      Out.add(B, Op == "sub" ? -One : One);
       return true;
     }
-    if (Y.Op == "mul" && G.isConst(Y.A[1]) && (Y.Flags & Need) && flagsHold(X.A[0])) {
-      Linear A;
-      if (!Sub(Wide(Y.A[0]), A))
+    if ((Op == "mul" || Op == "shl") && G.isConst(X.A[1])) {
+      APInt M = G[X.A[1]].V;
+      if (Op == "shl" && M.uge(X.W))
         return false;
-      Out.add(A, Ext(G[Y.A[1]].V));
+      Linear A;
+      if (!Sub(X.A[0], A))
+        return false;
+      Out.add(A, Op == "shl" ? One.shl(M) : M);
       return true;
     }
-    if (Y.Op == "phi" && X.A[0] != Self && !CountedExits.empty()) {
-      const Phi P = Phis[size_t(Y.Aux)];
+    if (Op == "trunc" && G[X.A[0]].W <= 64) { // truncation distributes over sums
       Linear A;
-      if (P.Step >= 0 && G.isConst(P.Step) && (Op == "zext" ? P.NUW : P.NSW) && Sub(Wide(P.Start), A)) {
-        Out.add(A, One);
-        Out.Step += Ext(G[P.Step].V);
+      if (Sub(X.A[0], A)) {
+        Out.K = A.K.trunc(X.W);
+        Out.Step = A.Step.trunc(X.W);
+        for (auto &[Atom, C] : A.C) {
+          Linear T(X.W);
+          T.C.insert_or_assign(G.mk("trunc", X.W, {Atom}), One);
+          Out.add(T, C.trunc(X.W));
+        }
         return true;
       }
     }
-  }
-  if (Op == "phi" && N != Self) {
-    const Phi P = Phis[size_t(X.Aux)];
-    Linear A;
-    if (P.Step >= 0 && G.isConst(P.Step) && Sub(P.Start, A)) {
-      Out.add(A, One);
-      Out.Step += G[P.Step].V;
-      return true;
+    if ((Op == "zext" || Op == "sext") && X.W == 64) { // widening does only where nothing wraps
+      const Node Y = G[X.A[0]];
+      unsigned Need = Op == "zext" ? NUW : NSW;
+      auto Wide = [&](int M) { return G.mk(X.Op, 64, {M}); };
+      auto Ext = [&](const APInt &V) { return Op == "zext" ? V.zext(64) : V.sext(64); };
+      if ((Y.Op == "add" && (Y.Flags & Need) && flagsHold(X.A[0])) ||
+          (Y.Op == "or" && Op == "zext" && (Y.Flags & Disjoint) && flagsHold(X.A[0]))) {
+        Linear A, B;
+        if (!Sub(Wide(Y.A[0]), A) || !Sub(Wide(Y.A[1]), B))
+          return false;
+        Out.add(A, One);
+        Out.add(B, One);
+        return true;
+      }
+      if (Y.Op == "mul" && G.isConst(Y.A[1]) && (Y.Flags & Need) && flagsHold(X.A[0])) {
+        Linear A;
+        if (!Sub(Wide(Y.A[0]), A))
+          return false;
+        Out.add(A, Ext(G[Y.A[1]].V));
+        return true;
+      }
+      if (Y.Op == "phi" && X.A[0] != Self && !CountedExits.empty()) {
+        const Phi P = Phis[size_t(Y.Aux)];
+        Linear A;
+        if (P.Step >= 0 && G.isConst(P.Step) && (Op == "zext" ? P.NUW : P.NSW) && Sub(Wide(P.Start), A)) {
+          Out.add(A, One);
+          Out.Step += Ext(G[P.Step].V);
+          return true;
+        }
+      }
     }
-    if (!Any)
+    if (Op == "phi" && N != Self) {
+      const Phi P = Phis[size_t(X.Aux)];
+      Linear A;
+      if (P.Step >= 0 && G.isConst(P.Step) && Sub(P.Start, A)) {
+        Out.add(A, One);
+        Out.Step += G[P.Step].V;
+        return true;
+      }
+      if (!Any)
+        return false;
+    }
+    if (Op == "livein" && Expand) {
+      int D = definition(X.Aux);
+      if (D >= 0) {
+        D = assuming(D, EntryConds);
+        if (D != N)
+          return Sub(D, Out);
+      }
+    }
+    if (N != Self && !X.Inv && !Any)
       return false;
-  }
-  if (Op == "livein" && Expand) {
-    int D = definition(X.Aux);
-    if (D >= 0) {
-      D = assuming(D, EntryConds);
-      if (D != N)
-        return Sub(D, Out);
-    }
-  }
-  if (N != Self && !X.Inv && !Any)
-    return false;
-  Out.C.insert_or_assign(N, One);
-  return true;
+    Out.C.insert_or_assign(N, One);
+    return true;
+  };
+  return Of(Of, N, Out, Depth);
 }
 
 void Extractor::affinePhis() {
@@ -704,6 +735,8 @@ void Extractor::trip() {
   // From the terms: each test that every further turn has to pass, and the exit it belongs to.
   SmallPtrSet<const BasicBlock *, 4> Done;
   SmallVector<Counted, 4> Found;
+  // What holds where the loop is left, and the last exit that says so. There may be a thousand exits, each behind the tests of all others.
+  std::optional<DenseMap<int, const ExitEdge *>> Says;
   for (int X : implied(Backedge)) {
     bool Exact;
     int Requires;
@@ -711,11 +744,15 @@ void Extractor::trip() {
     if (N < 0)
       continue;
     int Leave = G.lnot(X);
-    const ExitEdge *E = nullptr;
-    for (const ExitEdge &Y : Exits)
-      if (!Y.Thrown && is_contained(conjuncts({Y.Cond}), Leave) && LI.getLoopFor(Y.From) == L)
-        E = &Y;
-    if (E)
+    if (!Says) {
+      Says.emplace();
+      for (const ExitEdge &Y : Exits)
+        if (!Y.Thrown)
+          for (int C : conjuncts({Y.Cond}))
+            if (LI.getLoopFor(Y.From) == L)
+              (*Says)[C] = &Y;
+    }
+    if (const ExitEdge *E = Says->lookup(Leave))
       Found.push_back({E->From, N, Exact || exactInScev(E->From), "term", Requires});
     else
       Found.push_back({L->getHeader(), N, false, "term", Requires});

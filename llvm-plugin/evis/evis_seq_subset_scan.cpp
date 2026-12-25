@@ -602,6 +602,16 @@ Steps stepsOf(const Probe &P, const Subset &S) {
   return R;
 }
 
+// Is this never an entry of a constant table, whatever the byte is? See `entry`. A turn that passes such a load does more than count, unless that is the byte.
+bool readsAnything(const LoadInst &I, const Loop &L) {
+  const Value *P = getUnderlyingObject(I.getPointerOperand());
+  if (auto *G = dyn_cast<GlobalVariable>(P))
+    return !G->isConstant();
+  if (auto *D = dyn_cast<Instruction>(P))
+    return !L.contains(D) || isa<LoadInst, AllocaInst>(D) || (isa<PHINode>(D) && D->getParent() == L.getHeader());
+  return isa<Argument>(P);
+}
+
 // How many turns the counters leave. Nothing is said if none of them ends the loop: then its length cannot be asked before the first byte is looked at.
 bool count(const Probe &P, const Subset &S, const Loop &L, Counted &C, std::string &Why) {
   if (!C.add(S.Does.Exits, stepsOf(P, S), L)) {
@@ -643,12 +653,17 @@ void surveySubsetScan(Function &F, StringRef Print, StringRef OutDir) {
       continue;
     SmallVector<BasicBlock *, 4> Latches;
     L->getLoopLatches(Latches);
-    for (BasicBlock *B : L->blocks()) {
-      if (LI.getLoopFor(B) != L || !all_of(Latches, [&](BasicBlock *X) { return DT.dominates(B, X); }))
-        continue; // not read in every turn
-      for (Instruction &I : *B) {
-        auto *X = dyn_cast<LoadInst>(&I);
-        if (!X || !X->getType()->isIntegerTy(8) || !X->isSimple() || X->getPointerAddressSpace() || L->isLoopInvariant(X->getPointerOperand()))
+    SmallVector<LoadInst *, 16> Always; // read in every turn
+    for (BasicBlock *B : L->blocks())
+      if (LI.getLoopFor(B) == L && all_of(Latches, [&](BasicBlock *X) { return DT.dominates(B, X); }))
+        for (Instruction &I : *B)
+          if (auto *X = dyn_cast<LoadInst>(&I))
+            Always.push_back(X);
+    // Each byte is tried with 256 values on the whole turn. For an unrolled loop with hundreds of loads that takes minutes, and then the other loads were in the way.
+    const auto Anything = count_if(Always, [&](const LoadInst *X) { return readsAnything(*X, *L); });
+    if (Anything < 2)
+      for (LoadInst *X : Always) {
+        if (!X->getType()->isIntegerTy(8) || !X->isSimple() || X->getPointerAddressSpace() || L->isLoopInvariant(X->getPointerOperand()) || (Anything && !readsAnything(*X, *L)))
           continue;
         const Probe P(*L, LI, X, DL);
         if (!P.Why.empty())
@@ -682,7 +697,6 @@ void surveySubsetScan(Function &F, StringRef Print, StringRef OutDir) {
                                     {"copyable", LoopGuard::canPeelLoop(*L, Why)},
                                     {"bounds", int64_t(C.Bounds.size())}});
       }
-    }
   }
 }
 

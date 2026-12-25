@@ -243,6 +243,12 @@ struct Walker {
 
 private:
   static N decides(N X) { // the condition of one bit that X is a choice by
+    SmallPtrSet<N, 16> Seen;
+    return decides(X, Seen);
+  }
+  static N decides(N X, SmallPtrSetImpl<N> &Seen) {
+    if (!Seen.insert(X).second) // nothing was found there
+      return nullptr;
     if (X->K == Op::Select && X->W > 1)
       return X->A[0];
     if ((X->K == Op::ZExt || X->K == Op::SExt) && X->A[0]->W == 1)
@@ -250,7 +256,7 @@ private:
     if (X->K == Op::Load)
       return nullptr;
     for (N Y : X->A)
-      if (N C = decides(Y))
+      if (N C = decides(Y, Seen))
         return C;
     return nullptr;
   }
@@ -289,16 +295,22 @@ private:
 
   // X has to be `Is` in every turn that comes this way and goes on. It is asked of all turns, which is more than needed.
   bool require(Path &P, N X, bool Is) {
+    SmallDenseSet<std::pair<N, unsigned>, 8> Seen;
+    return require(P, X, Is, Seen);
+  }
+  bool require(Path &P, N X, bool Is, SmallDenseSet<std::pair<N, unsigned>, 8> &Seen) {
+    if (!Seen.insert({X, Is}).second) // conditions share their parts, and 40 levels of that are 2^40 ways to the same few
+      return true;
     if (X->isConst())
       return X->isConst(Is) || no("a way through the turn that always ends the loop");
     if (X->K == Op::Not)
-      return require(P, X->A[0], !Is);
+      return require(P, X->A[0], !Is, Seen);
     if (X->K == Op::Select && X->A[2]->isConst(0) && Is)
-      return require(P, X->A[0], true) && require(P, X->A[1], true);
+      return require(P, X->A[0], true, Seen) && require(P, X->A[1], true, Seen);
     if (X->K == Op::Select && X->A[1]->isConst(1) && !Is)
-      return require(P, X->A[0], false) && require(P, X->A[2], false);
+      return require(P, X->A[0], false, Seen) && require(P, X->A[2], false, Seen);
     if ((X->K == Op::And && Is) || (X->K == Op::Or && !Is))
-      return require(P, X->A[0], Is) && require(P, X->A[1], Is);
+      return require(P, X->A[0], Is, Seen) && require(P, X->A[1], Is, Seen);
     if (X->Data)
       return no("data can end the loop, and what the turns behind it read may not be there");
     if (Explained) {
@@ -353,7 +365,7 @@ private:
   static bool element(Type *Ty) { return Ty->isIntegerTy(8) || Ty->isIntegerTy(16) || Ty->isIntegerTy(32) || Ty->isIntegerTy(64); }
 
   // Do accesses of A and B bytes, the second one D bytes behind the first, share a byte?
-  static bool meet(int64_t D, unsigned A, unsigned B) { return D < int64_t(A) && -D < int64_t(B); }
+  static bool meet(int64_t D, unsigned A, unsigned B) { return D < int64_t(A) && D > -int64_t(B); }
 
   N load(Path &P, LoadInst &I) {
     N At = value(P, I.getPointerOperand());
@@ -671,7 +683,7 @@ std::optional<Place> placed(LeanTerms &T, N X, Op Clock) {
   erase_if(R.T, [&](auto &Y) { return Y.first->K == Clock; });
   R.C = APInt(64, 0);
   P.Root = T.sum(R);
-  return std::abs(P.Off) <= 4096 ? std::optional(P) : std::nullopt;
+  return P.Off >= -4096 && P.Off <= 4096 ? std::optional(P) : std::nullopt; // the smallest number has no std::abs
 }
 
 // These elements lie side by side, and together they are Stride bytes.
@@ -867,7 +879,7 @@ bool PreparedDynOut::expand(LoopSite &S, Walker &W, unsigned First, ArrayRef<N> 
     int64_t Up = 0, Down = 0;
     for (const Way &X : W.Ways) {
       const int64_t D = T.sub(X.Next[J], Begin[J])->C[0].getSExtValue();
-      Up = std::max(Up, D), Down = std::max(Down, -D);
+      Up = std::max(Up, D), Down = std::max(Down, D < -64 ? 65 : -D); // -D may not be a number
     }
     if ((Up && Down) || std::max(Up, Down) > 64)
       return S.fail("a cursor that goes both ways, or far");
@@ -1449,7 +1461,7 @@ std::optional<Fresh> freshRoom(const PreparedDynOut &S, LoopSite &Site) {
   Value *P = S.T.base(S.Out);
   if (auto *X = dyn_cast_or_null<PHINode>(P); X && X->getParent() == H)
     P = X->getIncomingValueForBlock(Site.L.getLoopPredecessor());
-  Value *O = P ? getUnderlyingObject(P, 0) : nullptr;
+  Value *O = P ? getUnderlyingObject(P, 4096) : nullptr; // not 0: in dead code a pointer may be made of itself
   Fresh R{O, nullptr};
   if (auto *A = dyn_cast_or_null<AllocaInst>(O)) {
     if (auto Size = A->getAllocationSize(Site.DL); Size && !Size->isScalable())

@@ -35,8 +35,13 @@ const Value *Extractor::outward(const Value *V) const {
   return V;
 }
 
+// Code that nobody reaches may have a pointer that is made of itself, and a phi of code that is reached may name it. Such a circle has no object, and
+// any value in it will do.
+constexpr unsigned MaxUp = 4096;
+
 const Value *Extractor::under(const Value *Ptr) const {
-  while (Seg) { // what comes from outside is an input, whatever it was made from
+  unsigned Steps = 0;
+  while (Seg && ++Steps <= MaxUp) { // what comes from outside is an input, whatever it was made from
     auto *I = dyn_cast<Instruction>(Ptr);
     if (I && !foreign(I) && !inside(I))
       return Ptr;
@@ -46,10 +51,10 @@ const Value *Extractor::under(const Value *Ptr) const {
       return Ptr;
     Ptr = Up;
   }
-  for (;;) {
-    const Value *Obj = getUnderlyingObject(Ptr, 0);
+  for (unsigned Round = 0;; ++Round) { // once for each function written out around this one, and all of them together have MaxInline instructions
+    const Value *Obj = getUnderlyingObject(Ptr, MaxUp);
     Ptr = outward(Obj);
-    if (Ptr == Obj)
+    if ((Ptr == Obj && getUnderlyingObject(Obj, 1) == Obj) || Round > MaxInline)
       return Obj;
   }
 }
@@ -63,7 +68,7 @@ const Value *Extractor::stable(const Value *Ptr) const {
   if (!varies(Obj))
     return Obj;
   SmallVector<const Value *, 4> All;
-  getUnderlyingObjects(Obj, All, nullptr, 0);
+  getUnderlyingObjects(Obj, All, nullptr, MaxUp);
   return All.size() == 1 && !varies(All[0]) ? All[0] : nullptr;
 }
 
@@ -602,7 +607,7 @@ bool Extractor::evalMemory(const Instruction &I, Env &E, int Guard) {
       Y.Addr = Fd.Off ? G.mk("gep", 64, {A[0], G.cst(64, Fd.Off)}) : A[0];
       Y.Ord = Ord++;
       Y.Bytes = Fd.Bytes;
-      Y.Object = getUnderlyingObject(Ptr, 0);
+      Y.Object = getUnderlyingObject(Ptr, MaxUp);
       if (!offsetFrom(Ptr, Y.Object, E, Y.ObjectOffset))
         Y.ObjectOffset = -1;
       else if (Fd.Off)

@@ -455,7 +455,7 @@ static bool ownSlot(const Value *Slot, bool Holds, SmallDenseMap<const Value *, 
       if (auto *S = dyn_cast<StoreInst>(I)) {
         if (U.getOperandNo() == StoreInst::getPointerOperandIndex())
           continue;
-        const Value *To = getUnderlyingObject(S->getPointerOperand(), 0);
+        const Value *To = getUnderlyingObject(S->getPointerOperand(), 4096); // not 0: in dead code a pointer may be made of itself
         if (!isa<AllocaInst>(To) || !ownSlot(To, true, Seen))
           return false;
       } else if (isa<GetElementPtrInst, PHINode, SelectInst, BitCastInst>(I)) {
@@ -474,12 +474,18 @@ static bool ownSlot(const Value *Slot, bool Holds, SmallDenseMap<const Value *, 
 }
 
 // Does every way from B end in `unreachable`, for certain, with nothing on it that could stop the program or leave the function before that?
-static bool undefinedFrom(const BasicBlock *B, unsigned Depth = 0) {
+// Known: blocks for which that was found, at which depth. A switch has hundreds of successors, and most of them are the same block.
+static bool undefinedFrom(const BasicBlock *B, SmallDenseSet<std::pair<const BasicBlock *, unsigned>, 8> &Known, unsigned Depth = 0) {
+  if (Known.contains({B, Depth}))
+    return true;
   if (Depth > 8 || !all_of(make_range(B->begin(), B->getTerminator()->getIterator()), [](const Instruction &I) { return isGuaranteedToTransferExecutionToSuccessor(&I); }))
     return false;
   const Instruction *T = B->getTerminator();
-  return isa<UnreachableInst>(T) ||
-         (isa<UncondBrInst, CondBrInst, SwitchInst>(T) && all_of(successors(B), [&](const BasicBlock *S) { return undefinedFrom(S, Depth + 1); }));
+  if (!isa<UnreachableInst>(T) &&
+      !(isa<UncondBrInst, CondBrInst, SwitchInst>(T) && all_of(successors(B), [&](const BasicBlock *S) { return undefinedFrom(S, Known, Depth + 1); })))
+    return false; // and with that the answer to the whole question is no
+  Known.insert({B, Depth});
+  return true;
 }
 
 // A block that can only end in a panic, or, which is something else, in `unreachable` without one: then it is undefined to go there.
@@ -509,7 +515,7 @@ Extractor::Panic Extractor::panic(const BasicBlock *From) {
       const Value *Ptr = getLoadStorePointerOperand(&I);
       if (!Ptr && isa<MemIntrinsic>(I))
         Ptr = cast<MemIntrinsic>(I).getRawDest();
-      const Value *Slot = Ptr ? getUnderlyingObject(Ptr, 0) : nullptr;
+      const Value *Slot = Ptr ? getUnderlyingObject(Ptr, 4096) : nullptr;
       if (!Slot || !isa<AllocaInst>(Slot) || !ownSlot(Slot, false, Slots))
         R.Effects = true;
     }
@@ -526,7 +532,8 @@ Extractor::Panic Extractor::panic(const BasicBlock *From) {
     }
   }
   if (Bare) { // some ways are a panic and others are not, or it is not clear
-    R.Never = undefinedFrom(From);
+    SmallDenseSet<std::pair<const BasicBlock *, unsigned>, 8> Known;
+    R.Never = undefinedFrom(From, Known);
     R.Effects |= !R.Never;
   }
   return R;
