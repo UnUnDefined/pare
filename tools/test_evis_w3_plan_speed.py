@@ -557,13 +557,13 @@ class CompiledBlockBytesCacheKey(e2.Case):
 
 class Dev84WorkerRebalancing(unittest.TestCase):
     def test_planning_weights_and_order(self):
-        self.assertEqual(dev84.PLANNING, {"train": 550, "val2": 400, "val": 330})
+        self.assertEqual(dev84.PLANNING, {"train": 700, "val": 555, "val2": 390})
         order = sorted(dev84.PLANNING, key=dev84.PLANNING.get, reverse=True)
-        self.assertEqual(order, ["train", "val2", "val"])
+        self.assertEqual(order, ["train", "val", "val2"])
 
     def test_balanced_shares_on_three_splits(self):
         weights = sorted(dev84.PLANNING.values(), reverse=True)
-        self.assertEqual(dev84.shares(3, 6, weights), [2, 2, 2])
+        self.assertEqual(dev84.shares(3, 6, weights), [3, 2, 1])
         self.assertEqual(dev84.shares(2, 6, weights[:2]), [3, 3])
         self.assertEqual(dev84.shares(2, 6, weights[1:]), [3, 3])
         self.assertEqual(dev84.shares(3, 4, weights), [2, 2])
@@ -576,10 +576,10 @@ class Dev84WorkerRebalancing(unittest.TestCase):
     def test_crew_balanced_start_and_redistribution(self):
         weights = sorted(dev84.PLANNING.values(), reverse=True)
         crew = dev84.Crew(6, weights)
-        self.assertEqual([crew.take(i) for i in range(3)], [2, 2, 2])
+        self.assertEqual([crew.take(i) for i in range(3)], [3, 2, 1])
+        crew.give(3)
         crew.give(2)
-        crew.give(2)
-        self.assertEqual(crew.take(2, 2), 6)
+        self.assertEqual(crew.take(2, 1), 6)
         crew.give(6)
         self.assertEqual(crew.free, 6)
 

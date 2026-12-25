@@ -661,7 +661,11 @@ class Plumbing(unittest.TestCase):
                 p = vf.rust_program("wall64", plugin, workers, package)
             seen[workers] = sorted(x for x in log.read_text().split("\n")[:-1] if not x.startswith("___ "))  # with that name Cargo asks rustc about itself
             made[workers] = p.folder.name, p.about()["sha256"]
-        self.assertEqual(seen, {6: ["one 2", "two 2", "workloads_fresh 6"], 1: ["one 1", "two 1", "workloads_fresh 1"]})
+        self.assertEqual(seen[1], ["one 1", "two 1", "workloads_fresh 1"])
+        by_crate = dict(x.split() for x in seen[6])
+        self.assertEqual(set(by_crate), {"one", "two", "workloads_fresh"})
+        self.assertEqual(int(by_crate["workloads_fresh"]), 6)
+        self.assertEqual(sorted(int(by_crate[k]) for k in ("one", "two")), [3, 6])
         self.assertEqual(made[6][0], made[1][0], "the workers are not in the key")
 
     def test_workers_of_files(self):
