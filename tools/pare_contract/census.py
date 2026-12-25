@@ -34,7 +34,8 @@ what a concrete run refuted (scan.py). --no-scan leaves it out. What gets proved
 Budgets and limits are counted in steps and not in seconds (solvers.CLOCK), so a busy machine finds the same proofs. `overdue` in a row of
 `discover` says how often the real clock had to end something all the same. A worker that dies is replaced and its region is tried again,
 up to CRASHES_MOST times, and $PARE_WORKERS is the most workers that any command starts. One that hangs in a solver, where no alarm reaches it, is
-killed and its region has no answer (`hard_limit`, $EVIS_WORKER_HARD_TIMEOUT_S). One that has grown beyond $EVIS_WORKER_MAX_RSS_MB (2048) is replaced after its job.
+killed and its region has no answer (`hard_limit`, $EVIS_WORKER_HARD_TIMEOUT_S). One that is beyond $EVIS_WORKER_MAX_RSS_MB (2048) and has
+grown by half of that is replaced after its job.
 
 A contract that the plugin wrote only because another one refers to it is in none of the coverage numbers.
 """
@@ -414,9 +415,10 @@ class Worker:
 
     def tired(self):
         """Has it done enough? What a library keeps goes away with the process. A worker begins with all the memory of its parent, and a new one would have that
-        as well, so what counts besides the limit is whether it has grown."""
+        as well. So it is replaced if it is beyond the limit and has grown by half of the limit: with less room, each worker of a large parent does a
+        few jobs and leaves, and the next one starts with cold solvers."""
         now, most = resident(self.process.pid), float(os.environ.get("EVIS_WORKER_MAX_RSS_MB") or 2048) * 2**20
-        return self.done >= ROUNDS or now > most and now - self.born > most / 8
+        return self.done >= ROUNDS or now > most and now - self.born > most / 2
 
     def leave(self):
         """There is nothing more to do for it."""

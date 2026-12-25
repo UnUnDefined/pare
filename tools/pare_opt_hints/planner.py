@@ -46,6 +46,7 @@ SCHEMA = "pare.opt_hints.v1"
 RECORD = "pare.hint_record.v1"
 TIMEOUT_MS = 2000  # one question to a solver, as in census.py
 PATIENT_MS = 30000  # when a known hint is proved again. The gate has the same words for "no time left" and for a counterexample
+NO_LOOP = "region skipped: no loop in the function"
 LOOK, PLACED = ("loop", "acyclic_function", "function", "straight_block"), ("loop", "acyclic_function", "function")
 
 
@@ -350,6 +351,12 @@ def looped(manifest, records):
     return {**manifest, "functions": functions, "summary": {**t, "asked": s["asked"], "cpu_seconds": s["cpu_seconds"], "not_used": {**s["not_used"], **lost}, **{k: s[k] for k in ("timed_out",) if k in s}}}
 
 
+def loopless(record):
+    """Whether `looped` drops all that could be found out about a function. No block of it is in a loop, and nobody makes a second version of a loop
+    that the record does not have (`places`)."""
+    return not record.get("loops") and all(b["loop"] < 0 for b in record["blocks"])
+
+
 def seal(manifest):
     """The text of a manifest. Its checksum is that of the same text with 64 zeros in place of the checksum."""
     text = json.dumps({"schema": SCHEMA, "sha256": "0" * 64, **{k: v for k, v in manifest.items() if k not in ("schema", "sha256")}}, indent=1) + "\n"
@@ -383,7 +390,8 @@ def assemble(found, records):
 
 def plan(contracts, record, workers=2, budget=12, only=None, log=lambda *_: None, twice=True, with_tables=False, everywhere=False):
     """The manifest as a dict. `only`: a set of functions to look at. `twice`: also hints that make a second copy of a loop.
-    `with_tables`: also those that turn branches into a small table. `everywhere`: also in functions where no loop changes.
+    `with_tables`: also those that turn branches into a small table. `everywhere`: also in functions where no loop changes. Without it nobody is asked
+    about a function that has no loop, and such a function is never late.
     If a region ran out of time, summary["timed_out"] has the [module, function] of every such region, sorted. What is said about these may lack something,
     and about all others it is complete."""
     records, jobs, seen, why = read_records(record), [], set(), collections.Counter()
@@ -398,11 +406,18 @@ def plan(contracts, record, workers=2, budget=12, only=None, log=lambda *_: None
             why["region skipped: no record of the function"] += 1
         elif c["metadata"]["region_id"] + key[0] not in seen:
             seen.add(c["metadata"]["region_id"] + key[0])
-            jobs.append((c, near, records[key], budget))
+            if everywhere or not loopless(records[key]):
+                jobs.append((c, near, records[key], budget))
+            else:
+                why[NO_LOOP] += 1
     seen = {}
-    if scan.available() and len(jobs) > 100:  # has no say in what is true, and saves asking about what a run refuted
+    # A scan has no say in what is true, and saves asking about what a run refuted. But other guesses are made with it than without, so what is
+    # skipped counts here: whether there is a scan, and with it the hints of all others, must not depend on that.
+    if jobs and scan.available() and len(jobs) + why[NO_LOOP] > 100:
         with tempfile.TemporaryDirectory(prefix="pare-scan-") as d:
-            seen = scan.scan([contracts], f"{d}/seen.jsonl", max(1, workers))
+            asked = Path(d, "asked.jsonl")
+            asked.write_text("".join(json.dumps(c) + "\n" for c, *_ in jobs), encoding="utf-8")
+            seen = scan.scan([asked], f"{d}/seen.jsonl", max(1, workers))
     jobs = [(*j, seen.get(regions.RegionContract(j[0]).digest), twice, with_tables) for j in jobs]
     found, late, cpu, start = [], set(), 0, time.monotonic()
     for i, (module, function, hs, no, seconds) in enumerate(census.in_processes(one_region, jobs, workers) if workers else map(one_region, jobs), 1):
