@@ -232,6 +232,12 @@ private:
   N again(N X, ArrayRef<N> A);
 };
 
+// Sums, differences and products of floating-point numbers in the order of the loop: ((acc op lane 0) op lane 1) .. , each step rounded as the program does it. Nothing is
+// regrouped, so no flag of the program is needed. They stand here because evis_vec.h is frozen, and are no enumerators: a `case` cannot name them, ask `isOrdered` first.
+inline constexpr ReduceOp FAddOrdered = ReduceOp(10), FSubOrdered = ReduceOp(11), FMulOrdered = ReduceOp(12);
+static_assert(uint8_t(ReduceOp::FAddReassoc) == 9, "a new operation in evis_vec.h: give these other numbers");
+inline bool isOrdered(ReduceOp Op) { return Op == FAddOrdered || Op == FSubOrdered || Op == FMulOrdered; }
+
 const char *name(ReduceOp Op);
 APInt identity(ReduceOp Op, unsigned W); // the number that changes nothing
 // Op of two numbers or of two vectors. A sum gets no flags: what did not wrap in the order of the loop may do so in another one.
@@ -362,6 +368,7 @@ struct ReductionPlan { // Phi = Phi Op Lane, in the turns in which Mask holds
   unsigned Width = 0;
   N Lane = nullptr;
   N Mask = nullptr; // null: in all
+  bool StrictOrder = false; // Op `isOrdered`: one number goes from block to block, not one for each lane, and a block puts its lanes in one after the other
 };
 
 struct CursorPlan { // a number of elements, or a pointer to the next one, that moves by Unit in the turns in which Mask holds

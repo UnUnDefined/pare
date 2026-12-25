@@ -13,7 +13,9 @@ all in one. Bitwuzla and Z3 both have to agree to everything. `walker_planner.py
   done         the cursors stand where W turns leave them; and what the loop goes on with, in its phis and in memory, is what     `block`, `done`
                it had after as many turns
   fold         lane = lane op (kept ? number : identity), that is the same as leaving a lane alone, and all lanes together         `block`, `fold`
-               with the first number are what the loop has after as many turns
+               with the first number are what the loop has after as many turns. A sum that keeps its order has no lanes: the
+               block leaves (.. ((sum op number 0) op number 1) ..) op number W - 1, bit for bit and for every mask, so one
+               block after the other is the loop itself. No law is needed for that, and none is used
   compact      eight elements next to each other, for each of the 256 masks by itself                                              `compact`
   page         every byte that is read before the guards are known is in a page with a byte that the turn reads for certain:       `page`
                with its lowest (first_min) or its highest one (sure)
@@ -68,7 +70,7 @@ from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import region as regions, schema, verify  # noqa: E402
 from pare_opt_x86_ext import coldexit_proofs, dynout_proofs, machine, planner as shared, proofs, reduce_isa, reduce_proofs, strided_proofs, turns, walker_turn  # noqa: E402
 from pare_opt_x86_ext.machine import I, X, Z3  # noqa: E402
-from pare_opt_x86_ext.walker_turn import REASSOC, Turn  # noqa: E402
+from pare_opt_x86_ext.walker_turn import ORDERED, REASSOC, Turn  # noqa: E402
 from pare_x86_core import solver  # noqa: E402
 from pare_x86_core.solver import bv, conj, disj, extract, require  # noqa: E402
 
@@ -350,6 +352,9 @@ class Check(coldexit_proofs.Check):
         number, mask = at(f["node"]), b.const(1, 1) if f["mask"] is None else at(f["mask"])
         if f["op"] == REASSOC:
             ways = [said.on.ieee("fadd", f["width"], two) for two in ([before, number], [number, before])]
+        elif f["op"] in ORDERED:  # the phi first: which of two NaNs comes out depends on that
+            require(not said.on.loose, "a sum in the order of the loop is compared bit for bit")
+            ways = [said.on.ieee(ORDERED[f["op"]], f["width"], [before, number])]
         else:
             ways = [reduce_proofs.in_terms(b, f["op"], before, number)]
         self.claim(functools.reduce(b.or_, (b.eq(after, b.ite(mask, x, before)) for x in ways)), "a reduction does something else")
@@ -559,11 +564,16 @@ def compiled(path, names=None):
     return {n: bytes.fromhex((store / n).read_text()) for n in names}
 
 
+def numbers_in(op, lanes):
+    """How many numbers a block carries on for a fold"""
+    return 1 if op in ORDERED else lanes
+
+
 def places(turn, w):
-    """(where the lanes of each fold begin in acc_in and acc_out, the bytes from there on that hold something, the size of it all)"""
+    """(where the lanes of each fold begin in acc_in and acc_out, the bytes from there on that hold something, the size of it all). A sum that keeps its order is one number there"""
     at, spans = 0, []
     for f in turn.folds:
-        size = w * f["width"] // 8
+        size = numbers_in(f["op"], w) * f["width"] // 8
         spans.append((at, at + size))
         at += -(-size // SLOT) * SLOT
     return [lo for lo, _ in spans], tuple(spans), at
@@ -674,7 +684,7 @@ def block_queries(turn, spec, code):
     promised |= {("acc_out", i) for lo, hi in full for i in range(lo, hi)} | {(k, i) for k in ("kept_out", "masks") for i in range(8 * len(turn.masks))}
     promised |= {("vals", SLOT * i + j) for i, o in enumerate(turn.moved) for j in range(w * turn.nodes[o["elements"][0][1]]["w"] // 8)}
     given = lambda area, at, size: start.initial(area, at, size)  # noqa: E731
-    before = {(i, lane): given("acc_in", offs[i] + lane * f["width"] // 8, f["width"] // 8) for i, f in enumerate(turn.folds) for lane in lanes}
+    before = {(i, lane): given("acc_in", offs[i] + lane * f["width"] // 8, f["width"] // 8) for i, f in enumerate(turn.folds) for lane in range(numbers_in(f["op"], w))}
     done = 0
     for st in proof.paths():
         env, rax = st.env, z.simplify(extract(31, 0, st.gpr[X.RAX]))
@@ -714,6 +724,13 @@ def block_queries(turn, spec, code):
             proof.claim(f"seen {area} byte {at}", st, z.Implies(conj(went, *value.sane(lane, n)), got == value(lane, n)))
         for i, f in enumerate(turn.folds):
             size, op = f["width"] // 8, f["op"]
+            if op in ORDERED:  # one question about all lanes, with a symbol for each bit of the mask: that is every one of the 2^W masks
+                masks = None if f["mask"] is None else [one(lane, f["mask"]) for lane in lanes]
+                sane = [s for lane in lanes for s in value.sane(lane, f["node"])] if masks is None else \
+                    [s for lane in lanes for s in value.sane(lane, f["mask"])] + [z.Implies(masks[lane], s) for lane in lanes for s in value.sane(lane, f["node"])]
+                (got,) = proofs.narrow([env.read("acc_out", offs[i], size)])
+                proof.claim(f"fold {i} in order", st, z.Implies(conj(went, *sane), got == reduce_proofs.in_order(op, f["width"], before[i, 0], [value(lane, f["node"]) for lane in lanes], masks)))
+                continue
             got = proofs.narrow([env.read("acc_out", offs[i] + lane * size, size) for lane in lanes])
             for lane, x in zip(lanes, got):
                 number, sane = value(lane, f["node"]), value.sane(lane, f["node"])
@@ -764,9 +781,10 @@ def fold_queries(sums, lanes, name, code):
         raise solver.Reject(f"instructions without a rule: {', '.join(strange)}")
     require(lanes in coldexit_proofs.LANES and 1 <= len(sums) <= walker_turn.MOST_FOLDS, "a fold of another kind")
     at, spans = 0, []
-    for _, w in sums:
-        spans.append((at, at + lanes * w // 8))
-        at += -(-lanes * w // 8 // SLOT) * SLOT
+    for op, w in sums:
+        size = numbers_in(op, lanes) * w // 8
+        spans.append((at, at + size))
+        at += -(-size // SLOT) * SLOT
     area = z.BitVecs("acc_in init_in scalar_out", 64)
     numbers, unit = tuple((8 * i, 8 * i + w // 8) for i, (_, w) in enumerate(sums)), min(w for _, w in sums) // 8
     areas = [I.Region("acc_in", area[0], at, word=unit, reads=tuple(spans)), I.Region("init_in", area[1], 8 * len(sums), word=unit, reads=numbers),
@@ -780,8 +798,11 @@ def fold_queries(sums, lanes, name, code):
         require({x for x in env.written if x[0] != "stack"} == {("scalar_out", k) for lo, hi in numbers for k in range(lo, hi)}, "the fold writes other bytes than its results")
         for i, ((op, w), (lo, _)) in enumerate(zip(sums, spans)):
             size = w // 8
-            given, first = [env.initial("acc_in", lo + lane * size, size) for lane in range(lanes)], env.initial("init_in", 8 * i, size)
+            given, first = [env.initial("acc_in", lo + lane * size, size) for lane in range(numbers_in(op, lanes))], env.initial("init_in", 8 * i, size)
             (got,) = proofs.narrow([env.read("scalar_out", 8 * i, size)])
+            if op in ORDERED:  # it began with the number of the program, and there is nothing to add up
+                proof.claim(f"fold {i} as it is", st, got == given[0])
+                continue
             if op == REASSOC:  # in which order is for the program to say, and it says that any will do. But each number has to be in there, and only once
                 some = [x for x in leaves(got) if not (z.is_bv_value(x) and x.as_long() == neutral(op, w))]
                 key = lambda x: x.sexpr()  # noqa: E731
@@ -791,7 +812,7 @@ def fold_queries(sums, lanes, name, code):
             run = reduce_proofs.known(op, w)
             proof.claim(f"fold {i}", st, got == functools.reduce(run, reduce_proofs.paired(op, w, given), first))
         out = list(proof.queries())
-    for op, w in sorted({tuple(x) for x in sums}):
+    for op, w in sorted({tuple(x) for x in sums if x[0] not in ORDERED}):
         out += laws(op, w)
     return out
 

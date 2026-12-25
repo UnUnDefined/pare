@@ -945,6 +945,8 @@ N LeanTerms::again(N X, ArrayRef<N> A) {
 }
 
 const char *name(ReduceOp Op) {
+  if (isOrdered(Op))
+    return Op == FAddOrdered ? "fadd_ordered" : Op == FSubOrdered ? "fsub_ordered" : "fmul_ordered";
   switch (Op) {
   case ReduceOp::None: return "none";
   case ReduceOp::Add: return "add";

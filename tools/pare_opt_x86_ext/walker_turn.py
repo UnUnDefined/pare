@@ -3,7 +3,8 @@
 It is a turn of `coldexit_proofs.py` with these besides:
 
   asks      what a block looks at before the guards about data are known, with the lowest (first_min) and the highest byte (sure) that a turn reads for certain
-  folds     phi = phi op node, in the turns in which `mask` holds (null: in all)
+  folds     phi = phi op node, in the turns in which `mask` holds (null: in all). With `strict_order` it is a sum of floating-point numbers that takes one number after the
+            other, as the loop does: `reduce_proofs.ORDERED`. A block has one number for it and no lanes
   cursors   phi moves by `unit` in the turns in which `mask` holds. An entry of `outs` with `cursor` writes at the root of its stream + stride * J, where J is
             how many turns have moved the cursor since the fast loop began. The root is what it is at that moment. All cursors with one mask have one J
   at, bytes in place of phi: the slot or the cursor lies in memory, at an address that does not move. `vec.len` is one, if the compiler loads it again in each turn
@@ -24,6 +25,7 @@ VERSION = 2
 KEYS = {"v", "nodes", "streams", "count", "stop", "once", "apart", "beside", "asks", "folds", "cursors", "callees", "lookahead", "rewind", "freeze", "slots", "outs", "looks", "first",
         "blocks", "kept", "late", "tables", "scratch", "paged", "copy"}
 REASSOC = "fadd_reassoc"  # a sum of floating-point numbers of which the program says that its order does not matter
+ORDERED = reduce_proofs.ORDERED  # sums of which the program says no such thing. They keep their order
 SIZES = {1: 16, 2: 8, 4: 8}  # bytes of an element that can be put next to others -> how many of them go into one vector: `dynout_proofs.SIZES`
 MOST_AHEAD = 3  # `proofs.entrance_queries`
 MOST_FOLDS, MOST_CURSORS = 4, 2
@@ -114,11 +116,13 @@ class Turn(coldexit_proofs.Turn):
 
     def carried(self):
         """The same turn, with everything that only changes a fold or a cursor as if it were carried on from turn to turn: whoever asks about all that a turn needs, or about
-        who looks at the bits of a NaN, has to be told of these too. A number that goes into a sum of such numbers is not looked at."""
-        roots = [f["mask"] for f in self.folds if f["mask"] is not None] + [c["mask"] for c in self.cursors] + [f["node"] for f in self.folds if f["op"] != REASSOC]
+        who looks at the bits of a NaN, has to be told of these too. A number that goes into a sum of such numbers is not looked at. A sum that keeps its order is one more operation, and
+        what comes out of it is carried on bit for bit."""
+        extra = [{"op": ORDERED[f["op"]], "w": f["width"], "a": [f["node"], f["node"]], "c": []} for f in self.folds if f["op"] in ORDERED]
+        roots = [f["mask"] for f in self.folds if f["mask"] is not None] + [c["mask"] for c in self.cursors] + [f["node"] for f in self.folds if f["op"] != REASSOC] + [len(self.nodes) + i for i in range(len(extra))]
         # What a cursor leaves in memory is made of a count and of what does not change (`state_well`), so no number of a turn is in there
         kept = [x for x in self.d["kept"] if "cursor" not in x or any(self.nodes[i]["op"] in turns.ARITHMETIC for i in self.below([x["now"]]))]
-        return Turn(dict(self.d, kept=kept, slots=[*self.slots, *({"phi": 1 << 32 | i, "first": n, "form": n, "now": n} for i, n in enumerate(roots))]))
+        return Turn(dict(self.d, nodes=[*self.d["nodes"], *extra], kept=kept, slots=[*self.slots, *({"phi": 1 << 32 | i, "first": n, "form": n, "now": n} for i, n in enumerate(roots))]))
 
     def results(self):
         """All nodes that a turn does something with"""
@@ -151,8 +155,10 @@ def refused(turn):
         return "a block that goes back would read what it has written"
     if any(f["op"] in ("fadd", "fmul", "fmin", "fmax") for f in folds):
         return "a sum of floating-point numbers, whose order decides how it is rounded"
-    if any(f["op"] not in reduce_proofs.OPS and (f["op"], f["width"]) not in ((REASSOC, 32), (REASSOC, 64)) or f["width"] not in reduce_proofs.WIDTHS for f in folds):
+    if any(f["op"] not in reduce_proofs.OPS and not (f["op"] in (REASSOC, *ORDERED) and f["width"] in reduce_proofs.ORDERED_WIDTHS) or f["width"] not in reduce_proofs.WIDTHS for f in folds):
         return "a reduction with an operation that is not known"
+    if any(f.get("strict_order", False) is not (f["op"] in ORDERED) for f in folds):
+        return "a sum that does not say whether it keeps its order"
     if len(cursors) > 1 and any(f["mask"] is not None for f in folds):
         return "several cursors, and a number that only some turns change"
     if len(folds) > MOST_FOLDS or len(cursors) > MOST_CURSORS:
