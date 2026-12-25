@@ -44,7 +44,7 @@ if str(ROOT / "tools") not in sys.path:
 import iced_x86 as iced  # noqa: E402
 import z3 as z  # noqa: E402
 from evis_contract import fp_lemmas  # noqa: E402
-from pare_opt_x86_ext import kernels, machine, turns  # noqa: E402
+from pare_opt_x86_ext import cuts, kernels, machine, turns  # noqa: E402
 from pare_opt_x86_ext.machine import I, M, X, Z3  # noqa: E402
 from pare_x86_core import elf, solver  # noqa: E402
 from pare_x86_core.solver import bv, conj, disj, extract, from_bytes, require  # noqa: E402
@@ -520,7 +520,8 @@ def _block_queries(turn, spec, code):
                 # A shift by too much has no value in the source, and `Check` proves that there is none that only one of two ways does.
                 sane = inside(lane) + [z.ULT(value(lane, turn.nodes[j]["a"][1]), bv(turn.nodes[j]["w"], turn.nodes[j]["w"])) for j in counts]
                 number = Z3.loose and turn.nodes[node]["op"] in turns.ARITHMETIC and turn.nodes[node]["w"] in (32, 64)
-                same = same_number if number else lambda x, y: x == y
+                # Any NaN will do for a NaN here, also that of y for a stored y * 1.0. Not if the source says that y is copied: then its bits count.
+                same = (lambda x, y: same_number(Z3.bare(x), y)) if number else lambda x, y: x == y
                 proof.claim(f"stream {out['stream']} byte {at}", st, z.Implies(conj(*given, *sane), same(swapped(written[out["stream"], at]), value(lane, node))))
                 require(all((f"stream{out['stream']}", at + k) in env.written for k in range(n)), "a byte that a turn writes is left out")
     return proof.queries()
@@ -541,7 +542,7 @@ def conclude_block(text, spec, code, about, queries):
                 out = queries(turn, spec, code)
                 used.update(Z3.lemmas)
                 return out
-        r = solver.conclude(spec["name"], asked, about, budget_ms=BUDGET_MS)
+        r = cuts.conclude(spec["name"], asked, about, budget_ms=BUDGET_MS)
         if real:
             r.details["fp"] = {"nan": "any NaN for a NaN" if loose else "bit for bit", "lemmas": sorted(used)}
         if r.verified:
@@ -688,6 +689,26 @@ def variables(x):
     return _VARIABLES[x.get_id()][1]
 
 
+def product_queries(d, w):
+    """What `Count.about` says about products, for all t <= q in w bits with q D below 2^w: t D <= q D, and t D <= q D - D with q D >= D if t < q; and x D is the same
+    number in 128 bits as in w for all x that are no larger than such a q.
+
+    A solver that has to compare t D with q D multiplies two unknown numbers bit by bit, and for D = 2359 neither of the two came to an end. So r = q - t is a number of
+    its own. `split`: q is t + r in 128 bits too, all three are small enough, and r is not 0 if t < q. `fits`: the third claim, which is then true of t, r and q.
+    `share`: (t + r) D is t D + r D. So q D = t D + r D without a wrap. `least`: r D is at least D if r is not 0. The last two are about any numbers P, S and Q with
+    Q = P + S, for t D, r D and q D: `monotone` and `strict` are the first two claims, and nobody multiplies there."""
+    q, t, x, P, S, Q = z.BitVecs("q t x P S Q", w)
+    r, top, factor = q - t, bv(((1 << w) - 1) // d, w), bv(d, w)
+    wide = lambda y: z.ZeroExt(128 - w, y)  # noqa: E731
+    yield f"split {d} {w}", conj(z.ULE(q, top), z.ULE(t, q), z.Not(conj(wide(q) == wide(t) + wide(r), z.ULE(t, top), z.ULE(r, top), z.Implies(z.ULT(t, q), z.UGE(r, bv(1, w))))))
+    yield f"fits {d} {w}", conj(z.ULE(x, top), wide(x) * bv(d, 128) != wide(x * factor))
+    a, b = z.BitVecs("a b", 128)
+    yield f"share {d} {w}", (a + b) * bv(d, 128) != a * bv(d, 128) + b * bv(d, 128)
+    yield f"least {d} {w}", conj(z.UGE(x, bv(1, w)), z.ULE(x, top), z.ULT(x * factor, factor))
+    yield f"monotone {d} {w}", conj(wide(Q) == wide(P) + wide(S), z.UGT(P, Q))
+    yield f"strict {d} {w}", conj(wide(Q) == wide(P) + wide(S), z.UGE(S, factor), z.Not(conj(z.ULE(P, Q - factor), z.UGE(Q, factor))))
+
+
 class Count:
     """How often the fast loop may turn, taken apart: the count is at most each of the numbers that it is the minimum of. With `ahead` it is so many less
     than that minimum, and what is asked about the turns is asked about those that are left alone as well, or about the first `need` of them.
@@ -781,11 +802,7 @@ class Count:
     def proofs(self):
         """q = x / D and Q = q * D: Q <= x < Q + D is what a quotient is. The rest is about t <= q."""
         for d, w in self.lemmas:
-            q, t = z.BitVecs("q t", w)
-            fits = z.ULE(q, bv(((1 << w) - 1) // d, w))
-            yield f"monotone {d} {w}", conj(fits, z.ULE(t, q), z.UGT(t * bv(d, w), q * bv(d, w)))
-            yield f"strict {d} {w}", conj(fits, z.ULT(t, q), z.Not(conj(z.ULE(t * bv(d, w), q * bv(d, w) - bv(d, w)), z.UGE(q * bv(d, w), bv(d, w)))))
-            yield f"exact {d} {w}", conj(z.ULE(t, bv(((1 << w) - 1) // d, w)), z.ZeroExt(128 - w, t) * bv(d, 128) != z.ZeroExt(128 - w, t * bv(d, w)))
+            yield from product_queries(d, w)
 
 
 def solved(turn, known, k, x, y):
@@ -800,6 +817,26 @@ def solved(turn, known, k, x, y):
             if str(s) not in variables(here):
                 return s, here
     return None
+
+
+def inside_queries(streams, limit):
+    """The first and the last turn bound what a stream touches: byte lo <= o < hi of turn t < count <= limit is not in front of the first of these two turns nor behind the
+    last, and the way from one to the other is at most `limit` steps long.
+
+    With both products in one question the solvers run out of time for steps like 6, -24 and 2000. So now = far t and rest = far (count - 1 - t) are symbols there, and what is
+    said about them is asked on its own. `turns`: t, count - 1 - t and count - 1 are below the limit. `share`: far (count - 1) is now + rest. `no wrap`: far x is below
+    2^63 and at most `limit` steps for each such x. `sign`: for a loop that goes backwards the turn has moved by -now."""
+    t, count, x, o, now, rest = z.BitVecs("t count x o now rest", 64)
+    yield "inside: turns", conj(z.UGE(count, bv(1)), z.ULE(count, bv(limit)), z.ULT(t, count), z.Not(conj(z.ULT(t, bv(limit)), z.ULT(count - bv(1), bv(limit)), z.ULT(count - bv(1) - t, bv(limit)))))
+    for k, a in enumerate(streams):
+        step, far, last = a["stride"], abs(a["stride"]), now + rest
+        yield f"inside {k}: share", (count - bv(1)) * bv(far) != t * bv(far) + (count - bv(1) - t) * bv(far)
+        yield f"inside {k}: no wrap", conj(z.ULT(x, bv(limit)), z.Not(conj(z.ULT(x * bv(far), bv(1 << 63)), z.ULE(x * bv(far), bv(limit * far)))))
+        if step < 0:
+            yield f"inside {k}: sign", t * bv(step) != -(t * bv(far))
+        moved, up, down = (now, last, bv(0)) if step > 0 else (-now, bv(0), last)
+        yield f"inside {k}", conj(z.ULT(now, bv(1 << 63)), z.ULT(rest, bv(1 << 63)), z.ULE(last, bv(limit * far)), o >= bv(a["lo"]), o < bv(a["hi"]),
+                                  z.Not(conj(o + moved >= bv(a["lo"]) - down, o + moved < bv(a["hi"]) + up)))
 
 
 def entrance_queries(turn, spec, body, lanes, left=None):
@@ -838,11 +875,7 @@ def entrance_queries(turn, spec, body, lanes, left=None):
             return root + bv(lo), bv(hi - lo)
         reach = z.BitVec(f"reach{far(k)}", 64)
         return root + (bv(lo) if a["stride"] > 0 else bv(lo) - reach), bv(hi - lo) + reach
-    for k, a in enumerate(turn.streams):
-        o, last = z.BitVec("o", 64), (count - bv(1)) * bv(far(k))
-        up, down = (last, bv(0)) if a["stride"] > 0 else (bv(0), last)
-        yield f"inside {k}", conj(z.UGE(count, bv(1)), z.ULE(count, bv(MOST)), z.ULT(t, count), o >= bv(a["lo"]), o < bv(a["hi"]),
-                                  z.Not(conj(o + bv(a["stride"]) * t >= bv(a["lo"]) - down, o + bv(a["stride"]) * t < bv(a["hi"]) + up, z.ULE(last, bv(MOST * far(k))))))
+    yield from inside_queries(turn.streams, MOST)
     first, x, end = z.BitVecs("first x end", 64)
     yield "offsets", conj(first <= x, x < end, z.Not(z.ULT(x - first, end - first)))
     # [a, a + m) and [b, b + n) have no byte in common if b - a >= m and a - b >= n, in 64 bits that wrap. If either of the two is wrong they have one, unless m or n is 0: so nothing
