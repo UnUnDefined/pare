@@ -803,6 +803,13 @@ public:
     if (!is_contained(Mine, true))
       return;
     S.WithLoops += W != nullptr;
+    // What ScalarEvolution says about a loop rests on the conditions in front of it, so on the loops before it. It goes there by recursion, 6 KB of
+    // stack for each, and rustc's threads have 2 MB. Asked in the order of the program it has each answer when the next loop needs it.
+    if (All.size() > 64) {
+      ScalarEvolution &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
+      for (const Loop *L : All)
+        (void)SE.getBackedgeTakenCount(L);
+    }
     Kept K;
     K.Of = Self;
     SmallPtrSet<const Loop *, 8> Covered;

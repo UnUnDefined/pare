@@ -127,18 +127,22 @@ private:
 
   // X has to be `Is` in every turn that goes on. That is also asked of turns that do not come this way, which is more than needed.
   bool require(N X, bool Is) {
-    if (!Explained)
+    SmallDenseSet<std::pair<N, unsigned>, 8> Seen;
+    return !Explained || require(X, Is, Seen);
+  }
+  bool require(N X, bool Is, SmallDenseSet<std::pair<N, unsigned>, 8> &Seen) {
+    if (!Seen.insert({X, Is}).second) // conditions share their parts, and 40 levels of that are 2^40 ways to the same few
       return true;
     if (X->isConst())
       return X->isConst(Is) || no("no turn is followed by another one");
     if (X->K == Op::Not)
-      return require(X->A[0], !Is);
+      return require(X->A[0], !Is, Seen);
     if (X->K == Op::Select && X->A[2]->isConst(0) && Is)
-      return require(X->A[0], true) && require(X->A[1], true);
+      return require(X->A[0], true, Seen) && require(X->A[1], true, Seen);
     if (X->K == Op::Select && X->A[1]->isConst(1) && !Is)
-      return require(X->A[0], false) && require(X->A[2], false);
+      return require(X->A[0], false, Seen) && require(X->A[2], false, Seen);
     if ((X->K == Op::And && Is) || (X->K == Op::Or && !Is))
-      return require(X->A[0], Is) && require(X->A[1], Is);
+      return require(X->A[0], Is, Seen) && require(X->A[1], Is, Seen);
     if (X->Uses)
       return no("a carried value decides when the loop ends");
     if (X->Data)
@@ -207,7 +211,7 @@ private:
         if (auto D = T.distance(X.At, At)) {
           if (*D == 0 && X.Val->W == W)
             return X.Val;
-          if (*D < int64_t(X.Val->W / 8) && -*D < int64_t(W / 8))
+          if (*D < int64_t(X.Val->W / 8) && *D > -int64_t(W / 8)) // -*D may not be a number
             return fail("reads back only a part of what it wrote");
         }
     N X = T.make(Op::Load, W, {At});
@@ -230,7 +234,7 @@ private:
             X.Val = Val;
             return true;
           }
-          if (*D < int64_t(X.Val->W / 8) && -*D < int64_t(Val->W / 8))
+          if (*D < int64_t(X.Val->W / 8) && *D > -int64_t(Val->W / 8))
             return no("writes over a part of what it wrote");
         }
     Stores.push_back({At, Val});

@@ -844,41 +844,50 @@ N LeanTerms::reduce(ReduceOp K, N X, N Y) {
 N LeanTerms::peel(N X, N A, ReduceOp K) {
   static const std::map<ReduceOp, Op> Kinds{{ReduceOp::Xor, Op::Xor}, {ReduceOp::Or, Op::Or}, {ReduceOp::And, Op::And}, {ReduceOp::UMin, Op::UMin},
                                             {ReduceOp::UMax, Op::UMax}, {ReduceOp::SMin, Op::SMin}, {ReduceOp::SMax, Op::SMax}};
-  if (X == A)
-    return num(identity(K, A->W));
-  if (!(X->Uses & A->Uses))
-    return nullptr;
-  if (X->K == Op::Select) {
-    if (X->A[0]->Uses & A->Uses)
+  // `acc = c ? acc + x : acc + y` again and again: each choice has the one before it on both sides. So every choice is looked at once.
+  DenseMap<N, N> Chosen;
+  auto Peel = [&](auto &&Self, N X) -> N {
+    if (X == A)
+      return num(identity(K, A->W));
+    if (!(X->Uses & A->Uses))
       return nullptr;
-    N P = peel(X->A[1], A, K), Q = peel(X->A[2], A, K);
-    return P && Q ? select(X->A[0], P, Q) : nullptr;
-  }
-  N In = nullptr, Rest = nullptr; // the part with A, and everything else
-  if (K == ReduceOp::Add) {
-    if (X->K != Op::Sum)
-      return nullptr;
-    Lin R(X->C[0]);
-    for (unsigned I = 0; I < X->A.size(); ++I) {
-      if (!(X->A[I]->Uses & A->Uses)) {
-        R.add(X->A[I], X->C[I + 1]);
-        continue;
-      }
-      if (In || !X->C[I + 1].isOne())
+    if (X->K == Op::Select) {
+      if (X->A[0]->Uses & A->Uses)
         return nullptr;
-      In = X->A[I];
+      if (auto It = Chosen.find(X); It != Chosen.end())
+        return It->second;
+      N P = Self(Self, X->A[1]), Q = Self(Self, X->A[2]);
+      N R = P && Q ? select(X->A[0], P, Q) : nullptr;
+      Chosen[X] = R;
+      return R;
     }
-    Rest = sum(std::move(R));
-  } else {
-    if (X->K != Kinds.at(K) || ((X->A[0]->Uses & A->Uses) && (X->A[1]->Uses & A->Uses)))
+    N In = nullptr, Rest = nullptr; // the part with A, and everything else
+    if (K == ReduceOp::Add) {
+      if (X->K != Op::Sum)
+        return nullptr;
+      Lin R(X->C[0]);
+      for (unsigned I = 0; I < X->A.size(); ++I) {
+        if (!(X->A[I]->Uses & A->Uses)) {
+          R.add(X->A[I], X->C[I + 1]);
+          continue;
+        }
+        if (In || !X->C[I + 1].isOne())
+          return nullptr;
+        In = X->A[I];
+      }
+      Rest = sum(std::move(R));
+    } else {
+      if (X->K != Kinds.at(K) || ((X->A[0]->Uses & A->Uses) && (X->A[1]->Uses & A->Uses)))
+        return nullptr;
+      const bool First = (X->A[0]->Uses & A->Uses) != 0;
+      In = X->A[First ? 0 : 1], Rest = X->A[First ? 1 : 0];
+    }
+    N P = Self(Self, In);
+    if (!P)
       return nullptr;
-    const bool First = (X->A[0]->Uses & A->Uses) != 0;
-    In = X->A[First ? 0 : 1], Rest = X->A[First ? 1 : 0];
-  }
-  N P = peel(In, A, K);
-  if (!P)
-    return nullptr;
-  return P->isConst() && P->C[0] == identity(K, A->W) ? Rest : reduce(K, P, Rest);
+    return P->isConst() && P->C[0] == identity(K, A->W) ? Rest : reduce(K, P, Rest);
+  };
+  return Peel(Peel, X);
 }
 // X with other nodes in place of some. All rules are applied again, so that what gets simpler does.
 N LeanTerms::with(N X, DenseMap<N, N> &To) {

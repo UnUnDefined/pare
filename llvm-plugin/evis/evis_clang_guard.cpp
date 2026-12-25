@@ -185,6 +185,11 @@ struct Maker {
     return std::nullopt;
   }
 
+  // The digest contains the names. If one is taken, LLVM would give the trial and the function itself two different ones.
+  std::string fastName(unsigned Number) const { return Name + ".pare.fast." + std::to_string(Number); }
+  std::string guardName(unsigned Number) const { return Name + ".pare.guard." + std::to_string(Number); }
+  bool taken(unsigned Number) const { return F.getParent()->getNamedValue(fastName(Number)) || F.getParent()->getNamedValue(guardName(Number)); }
+
   // Instructions that the copy may contain. Anything that could end the program, take time or touch memory unseen is out.
   static const char *unwelcome(const Loop &L) {
     for (BasicBlock *B : L.blocks()) {
@@ -218,10 +223,29 @@ struct Maker {
            });
   }
 
+  // Why nothing can come of this loop, as far as that can be seen without touching it, or null.
+  static const char *refused(const Loop &L) {
+    if (const char *W = unwelcome(L))
+      return W;
+    if (none_of(L.blocks(), [](const BasicBlock *B) { return any_of(*B, [](const Instruction &I) { return isa<StoreInst>(I); }); }))
+      return "the loop writes nothing";
+    BasicBlock *Header = L.getHeader();
+    if (!L.isSafeToClone() || Header->isEHPad() || any_of(predecessors(Header), [](BasicBlock *P) { return !isa<UncondBrInst, CondBrInst, SwitchInst>(P->getTerminator()); }))
+      return "a loop that cannot be copied";
+    if (mayUnwind(L))
+      return "something in the loop may unwind";
+    return nullptr;
+  }
+
   // The same address: one value, or one base and one offset.
   static bool same(const Value *X, const Value *Y, const DataLayout &DL) {
-    APInt A(64, 0), C(64, 0);
-    return X == Y || (X->stripAndAccumulateConstantOffsets(DL, A, true) == Y->stripAndAccumulateConstantOffsets(DL, C, true) && A == C);
+    if (X == Y)
+      return true;
+    if (X->getType() != Y->getType() || !X->getType()->isPointerTy())
+      return false;
+    const unsigned Bits = DL.getIndexTypeSizeInBits(X->getType());
+    APInt A(Bits, 0), C(Bits, 0);
+    return X->stripAndAccumulateConstantOffsets(DL, A, true) == Y->stripAndAccumulateConstantOffsets(DL, C, true) && A == C;
   }
 
   // What the cell contains at the end of `At`. A load a little further up that nothing can have changed since then, or else a
@@ -232,8 +256,9 @@ struct Maker {
     unsigned Left = 100;
     for (BasicBlock *B = At; B && Left; B = B->getSinglePredecessor())
       for (Instruction &I : reverse(*B)) {
-        if (!Left--)
+        if (!Left) // no farther, and not to the block before this one either: what was not looked at may write to the cell
           break;
+        --Left;
         if (auto *X = dyn_cast<LoadInst>(&I); X && X->isSimple() && X->getType() == Old->getType() && same(X->getPointerOperand(), Address, DL))
           return X;
         if (I.mayWriteToMemory()) {
@@ -409,7 +434,7 @@ struct Maker {
   }
 
   // Cells next to each other are tested as one range.
-  void hulls(Draft &D, SmallVectorImpl<std::pair<Value *, uint64_t>> &Out) {
+  bool hulls(Draft &D, SmallVectorImpl<std::pair<Value *, uint64_t>> &Out) {
     const DataLayout &DL = F.getDataLayout();
     struct Hull {
       Value *Base;
@@ -420,8 +445,11 @@ struct Maker {
     SmallVector<unsigned, 8> By;
     SmallVector<std::pair<Value *, int64_t>, 8> Where;
     for (unsigned I = 0; I < D.Cells.size(); ++I) {
-      APInt Off(64, 0);
-      Value *Base = cast<Value>(D.Cells[I].Address)->stripAndAccumulateConstantOffsets(DL, Off, true);
+      Value *Addr = cast<Value>(D.Cells[I].Address);
+      APInt Off(DL.getIndexTypeSizeInBits(Addr->getType()), 0);
+      Value *Base = Addr->stripAndAccumulateConstantOffsets(DL, Off, true);
+      if (Off.getSignificantBits() > 48) // no address, and the end of it may not be a number
+        return no("a cell that is too far from its pointer"), false;
       Where.push_back({Base, Off.getSExtValue()});
       By.push_back(I);
     }
@@ -442,12 +470,11 @@ struct Maker {
         D.Cells[I].Hull = Out.size(), D.Cells[I].Offset = Where[I].second - H.Lo;
       Out.push_back({D.Cells[H.Members[0]].Address, uint64_t(H.Hi - H.Lo)});
     }
+    return true;
   }
 
   std::optional<Draft> make(BasicBlock *Header, unsigned Number) {
-    // The digest contains the names. If one is taken, LLVM would give the trial and the function itself two different ones.
-    const std::string FastName = Name + ".pare.fast." + std::to_string(Number), GuardName = Name + ".pare.guard." + std::to_string(Number);
-    if (F.getParent()->getNamedValue(FastName) || F.getParent()->getNamedValue(GuardName))
+    if (taken(Number))
       return no("this loop has been guarded before");
     Draft D;
     DominatorTree DT(F);
@@ -455,14 +482,8 @@ struct Maker {
     Loop *L = LI.getLoopFor(Header);
     if (!L || L->getHeader() != Header || !L->isInnermost())
       return no("no innermost loop");
-    if (const char *W = unwelcome(*L))
+    if (const char *W = refused(*L))
       return no(W);
-    if (none_of(L->blocks(), [](BasicBlock *B) { return any_of(*B, [](Instruction &I) { return isa<StoreInst>(I); }); }))
-      return no("the loop writes nothing");
-    if (!L->isSafeToClone() || Header->isEHPad() || any_of(predecessors(Header), [](BasicBlock *P) { return !isa<UncondBrInst, CondBrInst, SwitchInst>(P->getTerminator()); }))
-      return no("a loop that cannot be copied");
-    if (mayUnwind(*L))
-      return no("something in the loop may unwind");
 
     simplifyLoop(L, &DT, &LI, nullptr, nullptr, nullptr, /*PreserveLCSSA=*/false); // a block in front of it, and exits of its own
     formLCSSA(*L, DT, &LI, nullptr);
@@ -502,7 +523,7 @@ struct Maker {
       return no("a loop that cannot be moved into a function: " + R.Why);
     D.Fast = R.Fn;
     Made.push_back(D.Fast);
-    D.Fast->setName(FastName);
+    D.Fast->setName(fastName(Number));
     D.CallFast = R.Call;
     // Other functions that were moved out hold a finished kernel, and the engines leave them alone. This one is a plain loop, and they are what
     // it is for.
@@ -546,14 +567,15 @@ struct Maker {
     if (!spans(SE, *FL, Turns, Ranges))
       return std::nullopt;
     SmallVector<std::pair<Value *, uint64_t>, 4> Hulls;
-    hulls(D, Hulls);
+    if (!hulls(D, Hulls))
+      return std::nullopt;
 
     // The guard: a function of the same values and one pointer for each group of cells.
     SmallVector<Type *, 16> Types;
     for (Argument &A : D.Fast->args())
       Types.push_back(A.getType());
     Types.append(Hulls.size(), PointerType::get(F.getContext(), 0));
-    D.Guard = Function::Create(FunctionType::get(Type::getInt1Ty(F.getContext()), Types, false), GlobalValue::InternalLinkage, GuardName, F.getParent());
+    D.Guard = Function::Create(FunctionType::get(Type::getInt1Ty(F.getContext()), Types, false), GlobalValue::InternalLinkage, guardName(Number), F.getParent());
     Made.push_back(D.Guard);
     D.Guard->setDoesNotThrow();
     D.Guard->setWillReturn();
@@ -754,12 +776,13 @@ PreservedAnalyses EvisClangGuardPass::run(Module &M, ModuleAnalysisManager &MAM)
   bool Changed = false;
   for (Function *F : All) {
     SmallVector<BasicBlock *, 8> Headers; // of the untouched function: the numbers of the loops
+    SmallVector<const char *, 8> Refused;  // most loops are, and a function with a thousand of them is not copied for each
     {
       DominatorTree DT(*F);
       LoopInfo LI(DT);
       for (Loop *L : LI.getLoopsInPreorder())
         if (L->isInnermost())
-          Headers.push_back(L->getHeader());
+          Headers.push_back(L->getHeader()), Refused.push_back(Maker::refused(*L));
     }
     bool Touched = false;
     for (unsigned N = 0; N < Headers.size(); ++N) {
@@ -767,6 +790,10 @@ PreservedAnalyses EvisClangGuardPass::run(Module &M, ModuleAnalysisManager &MAM)
       const ClangGuardEntry *E = Mine.lookup(Id);
       if (Finish && !E)
         continue;
+      if (Refused[N] && !Maker(*F, F->getName()).taken(N)) {
+        Say(Id, "skipped", Refused[N]);
+        continue;
+      }
       // On a copy first, which is thrown away. If anything goes wrong there, the function has not been touched.
       std::string Digest, Why;
       {

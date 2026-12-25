@@ -239,38 +239,51 @@ bool Extractor::cursor(Stream &S, const Linear &A) {
 
 // N = P + d with 0 <= d <= Most on every path?
 bool Extractor::advance(int N, int P, APInt &Most, unsigned Depth) {
-  if (G[N].Op == "ite" && Depth < 16) {
-    int X = G[N].A[1], Y = G[N].A[2];
-    APInt A(64, 0), B(64, 0);
-    if (!advance(X, P, A, Depth + 1) || !advance(Y, P, B, Depth + 1))
+  DenseMap<std::pair<int, unsigned>, std::pair<bool, APInt>> Known; // a choice of a choice of ...: both sides go on with the same one
+  auto Of = [&](auto &&Self, int N, APInt &Most, unsigned Depth) -> bool {
+    auto Next = [&](int M, APInt &R) {
+      if (auto It = Known.find({M, Depth + 1}); It != Known.end()) {
+        R = It->second.second;
+        return It->second.first;
+      }
+      const bool Ok = Self(Self, M, R, Depth + 1);
+      Known.insert_or_assign({M, Depth + 1}, std::make_pair(Ok, R));
+      return Ok;
+    };
+    if (G[N].Op == "ite" && Depth < 16) {
+      int X = G[N].A[1], Y = G[N].A[2];
+      APInt A(64, 0), B(64, 0);
+      if (!Next(X, A) || !Next(Y, B))
+        return false;
+      Most = APIntOps::umax(A, B);
+      return true;
+    }
+    Linear X;
+    if (!linear(N, X, P, false, true) || !X.Step.isZero())
       return false;
-    Most = APIntOps::umax(A, B);
-    return true;
-  }
-  Linear X;
-  if (!linear(N, X, P, false, true) || !X.Step.isZero())
-    return false;
-  if (X.C.size() == 1 && X.C.begin()->second.isOne() && G[X.C.begin()->first].Op == "ite" && Depth < 16) {
-    if (!advance(X.C.begin()->first, P, Most, Depth + 1))
+    if (X.C.size() == 1 && X.C.begin()->second.isOne() && G[X.C.begin()->first].Op == "ite" && Depth < 16) {
+      if (!Next(X.C.begin()->first, Most))
+        return false;
+      Most += X.K;
+      return X.K.ult(1u << 30);
+    }
+    auto It = X.C.find(P);
+    if (It == X.C.end() || !It->second.isOne())
       return false;
-    Most += X.K;
-    return X.K.ult(1u << 30);
-  }
-  auto It = X.C.find(P);
-  if (It == X.C.end() || !It->second.isOne())
-    return false;
-  Most = X.K;
-  for (auto &[A, C] : X.C) {
-    if (Most.ugt(1u << 30))
-      return false;
-    if (A == P)
-      continue;
-    APInt T = top(A);
-    if (C.ugt(1u << 20) || T.ugt(1u << 30))
-      return false;
-    Most += C * T;
-  }
-  return Most.ule(1u << 30);
+    Most = X.K;
+    for (auto &[A, C] : X.C) {
+      if (Most.ugt(1u << 30))
+        return false;
+      if (A == P)
+        continue;
+      APInt T = top(A);
+      if (C.ugt(1u << 20) || T.ugt(1u << 30))
+        return false;
+      Most += C * T;
+    }
+    return Most.ule(1u << 30);
+  };
+  return Of(Of, N, Most, Depth);
 }
 
 void Extractor::ranges() {

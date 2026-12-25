@@ -6,23 +6,33 @@ namespace pare {
 
 // OR of path conditions. Only sound boolean identities; keeps join guards of diamonds small.
 int Graph::lor(SmallVector<int, 4> L) {
-  for (bool Changed = true; Changed;) {
-    Changed = false;
-    for (size_t I = 0; I < L.size() && !Changed; ++I) {
-      if (isTrue(L[I]))
-        return L[I];
-      if (isFalse(L[I]) && L.size() > 1) {
-        L.erase(L.begin() + I);
-        Changed = true;
-        break;
+  // What stands in front of I is settled: neither true nor false, and nothing behind it goes together with it. After every change the first pair
+  // that goes together is taken, but it is looked for among the new pairs only: a block may have thousands of predecessors.
+  for (size_t I = 0; I < L.size();) {
+    if (isTrue(L[I]))
+      return L[I];
+    if (isFalse(L[I]) && L.size() > 1) {
+      L.erase(L.begin() + I);
+      continue;
+    }
+    int M = -1;
+    size_t J = I + 1;
+    while (J < L.size() && (M = merge(L[I], L[J])) < 0)
+      ++J;
+    if (M < 0) {
+      ++I;
+      continue;
+    }
+    L[I] = M;
+    L.erase(L.begin() + J);
+    for (size_t K = 0; K < I;) {
+      if (M = merge(L[K], L[I]); M < 0) {
+        ++K;
+        continue;
       }
-      for (size_t J = I + 1; J < L.size(); ++J)
-        if (int M = merge(L[I], L[J]); M >= 0) {
-          L[I] = M;
-          L.erase(L.begin() + J);
-          Changed = true;
-          break;
-        }
+      L[K] = M;
+      L.erase(L.begin() + I);
+      I = K, K = 0;
     }
   }
   if (L.empty())
@@ -550,19 +560,27 @@ bool Extractor::hasUndef() {
 
 // Literals that hold whenever N does; of a disjunction, those that both sides share.
 SmallVector<int, 8> Extractor::implied(int N, unsigned Depth) {
-  SmallVector<int, 8> Out;
-  for (int C : conjuncts({N})) {
-    int A, B;
-    if (!G.either(C, A, B) || Depth >= 6) {
-      Out.push_back(C);
-      continue;
+  using List = SmallVector<int, 8>;
+  DenseMap<std::pair<int, unsigned>, List> Known; // six levels of ten `or` each, two sides of each: 20^6 ways to a few terms
+  auto Of = [&](auto &&Self, int N, unsigned Depth) -> List {
+    if (auto It = Known.find({N, Depth}); It != Known.end())
+      return It->second;
+    List Out;
+    for (int C : conjuncts({N})) {
+      int A, B;
+      if (!G.either(C, A, B) || Depth >= 6) {
+        Out.push_back(C);
+        continue;
+      }
+      List P = Self(Self, A, Depth + 1), Q = Self(Self, B, Depth + 1);
+      for (int X : P)
+        if (is_contained(Q, X))
+          Out.push_back(X);
     }
-    SmallVector<int, 8> P = implied(A, Depth + 1), Q = implied(B, Depth + 1);
-    for (int X : P)
-      if (is_contained(Q, X))
-        Out.push_back(X);
-  }
-  return Out;
+    Known[{N, Depth}] = Out;
+    return Out;
+  };
+  return Of(Of, N, Depth);
 }
 
 // How many low bits of N are zero for certain.

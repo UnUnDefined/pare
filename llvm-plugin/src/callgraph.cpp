@@ -103,68 +103,87 @@ Reason CallGraphInfo::judge(const CallBase &C, const TargetLibraryInfo &TLI, Cal
 }
 
 // Can the body stand in place of the call?
-bool CallGraphInfo::small(Callee &X) {
-  if (X.Small != Callee::Open)
-    return X.Small == Callee::Yes;
-  X.Small = Callee::No;
-  const Function &H = *X.Fn;
-  if (H.getInstructionCount() > MaxInline)
-    return false;
-  const TargetLibraryInfo &TLI = FAM.getResult<TargetLibraryAnalysis>(const_cast<Function &>(H));
-  ReversePostOrderTraversal<const Function *> Rpo(&H);
-  X.Order.assign(Rpo.begin(), Rpo.end());
-  for (const BasicBlock *B : X.Order) {
-    X.Reached.insert(B);
-    if (any_of(successors(B), [&](const BasicBlock *S) { return X.Reached.contains(S); }))
-      return false; // an edge back: some cycle
-  }
-  findCold(H, X.Cold);
-  if (X.Cold.contains(&H.getEntryBlock()))
-    return false;
-  SmallPtrSet<const Callee *, 4> Stacks;
-  for (const BasicBlock *B : X.Order) {
-    if (X.Cold.contains(B)) {
-      X.Panics = true;
+bool CallGraphInfo::small(Callee &Asked) {
+  // Whoever calls a function that nobody has looked at yet waits for it on a stack of our own: there are chains of thousands of calls.
+  SmallVector<Callee *, 8> Work;
+  auto Look = [&](Callee &X) {
+    const Function &H = *X.Fn;
+    if (H.getInstructionCount() > MaxInline)
+      return false;
+    const TargetLibraryInfo &TLI = FAM.getResult<TargetLibraryAnalysis>(const_cast<Function &>(H));
+    ReversePostOrderTraversal<const Function *> Rpo(&H);
+    X.Order.assign(Rpo.begin(), Rpo.end());
+    for (const BasicBlock *B : X.Order) {
+      X.Reached.insert(B);
+      if (any_of(successors(B), [&](const BasicBlock *S) { return X.Reached.contains(S); }))
+        return false; // an edge back: some cycle
+    }
+    findCold(H, X.Cold);
+    if (X.Cold.contains(&H.getEntryBlock()))
+      return false;
+    SmallPtrSet<const Callee *, 4> Stacks;
+    for (const BasicBlock *B : X.Order) {
+      if (X.Cold.contains(B)) {
+        X.Panics = true;
+        continue;
+      }
+      for (const Instruction &I : *B) {
+        ++X.Own;
+        if (auto *A = dyn_cast<AllocaInst>(&I)) {
+          if (!A->isStaticAlloca())
+            return false;
+          X.Allocas = true;
+          continue;
+        }
+        if (auto *C = dyn_cast<CallBase>(&I); C && ordinary(*C, TLI)) {
+          Callee *Y;
+          if (judge(*C, TLI, Y).Code)
+            return false;
+          bool Never;
+          if (Y->Small == Callee::Open) {
+            Work.push_back(Y);
+            return false;
+          }
+          if (Y->Small == Callee::Yes) {
+            if (Y->Allocas && !Stacks.insert(Y).second)
+              return false; // one stack slot cannot be two
+            X.Weight += Y->Weight;
+            X.Allocas |= Y->Allocas;
+            Never = Y->Panics;
+          } else if (step(*Y)) {
+            Never = Y->CanPanic;
+          } else {
+            return false;
+          }
+          X.Panics |= Never;
+          if (auto *Inv = dyn_cast<InvokeInst>(C); Inv && Never && !X.Cold.contains(Inv->getUnwindDest()))
+            return false;
+          continue;
+        }
+        if (classify(I, TLI).Code)
+          return false;
+      }
+    }
+    X.Weight += X.Own;
+    return X.Weight <= MaxInline;
+  };
+  if (Asked.Small == Callee::Open)
+    Work.push_back(&Asked);
+  while (!Work.empty()) {
+    Callee &X = *Work.back();
+    const size_t Before = Work.size();
+    X.Small = Callee::No;
+    const bool Yes = Look(X);
+    if (Work.size() == Before) {
+      X.Small = Yes ? Callee::Yes : Callee::No;
+      Work.pop_back();
       continue;
     }
-    for (const Instruction &I : *B) {
-      ++X.Own;
-      if (auto *A = dyn_cast<AllocaInst>(&I)) {
-        if (!A->isStaticAlloca())
-          return false;
-        X.Allocas = true;
-        continue;
-      }
-      if (auto *C = dyn_cast<CallBase>(&I); C && ordinary(*C, TLI)) {
-        Callee *Y;
-        if (judge(*C, TLI, Y).Code)
-          return false;
-        bool Never;
-        if (small(*Y)) {
-          if (Y->Allocas && !Stacks.insert(Y).second)
-            return false; // one stack slot cannot be two
-          X.Weight += Y->Weight;
-          X.Allocas |= Y->Allocas;
-          Never = Y->Panics;
-        } else if (step(*Y)) {
-          Never = Y->CanPanic;
-        } else {
-          return false;
-        }
-        X.Panics |= Never;
-        if (auto *Inv = dyn_cast<InvokeInst>(C); Inv && Never && !X.Cold.contains(Inv->getUnwindDest()))
-          return false;
-        continue;
-      }
-      if (classify(I, TLI).Code)
-        return false;
-    }
+    X.Small = Callee::Open; // from the beginning, once the other one is known
+    X.Own = X.Weight = 0, X.Allocas = X.Panics = false;
+    X.Order.clear(), X.Reached.clear(), X.Cold.clear();
   }
-  X.Weight += X.Own;
-  if (X.Weight > MaxInline)
-    return false;
-  X.Small = Callee::Yes;
-  return true;
+  return Asked.Small == Callee::Yes;
 }
 
 // Tarjan's strongly connected components of the direct calls, without recursion. They come out callees
