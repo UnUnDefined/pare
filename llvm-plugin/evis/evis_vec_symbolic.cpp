@@ -911,6 +911,12 @@ struct Walker : Doings {
     case Intrinsic::copysign:
       return Fp && Y ? T.both(Op::Or, T.both(Op::And, X, T.num(APInt::getSignedMaxValue(W))), T.both(Op::And, Y, T.num(APInt::getSignMask(W)))) : nullptr;
     case Intrinsic::sqrt: return Fp ? T.make(Op::FSqrt, W, {X}) : nullptr;
+    case Intrinsic::fmuladd:
+      // LLVM leaves open whether this rounds once or twice. The code generator rounds once if the processor has FMA, and then the lanes do the same.
+      // Without FMA it rounds twice, so a fused product would give other bits than the loop.
+      if (!TargetFeatures::of(F).has(Feat_FMA) || !TargetFeatures::of(*I->getFunction()).has(Feat_FMA))
+        return fail("a call of llvm.fmuladd, and a processor without FMA");
+      [[fallthrough]];
     case Intrinsic::fma: {
       N Z = Arg(2);
       return Fp && Y && Z ? T.make(Op::FMA, W, {X, Y, Z}) : nullptr;
