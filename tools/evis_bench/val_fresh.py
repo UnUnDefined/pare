@@ -400,6 +400,79 @@ def cc_entry(name, row, flavour, plugin, sources):
     return f"build/cc/{name}/{'evis' if plugin else 'pure'}-{flavour}-{key[:20]}"
 
 
+def cc_seconds(name, flavour, plugin):
+    """The latest successful build of this arm and flavour, even under an older compiler key."""
+    folder = cache() / "build/cc" / name
+    prefix = "evis" if plugin else "pure"
+    latest, seconds = -1, None
+    for path in folder.glob(f"{prefix}-{flavour}-*/about.json"):
+        try:
+            stamp = path.stat().st_mtime_ns
+            if stamp > latest:
+                value = json.loads(path.read_text())["seconds"]
+                if type(value) in (float, int) and math.isfinite(value) and value > 0:
+                    latest, seconds = stamp, value
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            pass  # An interrupted build or concurrent eviction is no reason to stop a build.
+    return seconds
+
+
+def cc_bytes(files, includes):
+    """Count project headers once, even for a header-only library hidden behind a tiny harness."""
+    todo, seen, size = list(files), set(), 0
+    while todo:
+        file = todo.pop()
+        if file in seen:
+            continue
+        seen.add(file)
+        try:
+            size += file.stat().st_size
+            for match in re.finditer(rb'^\s*#\s*include\s*["<]([^">\n]+)[">]', file.read_bytes(), re.M):
+                header = os.fsdecode(match[1])
+                for folder in (file.parent, *includes):
+                    path = folder / header
+                    if path.is_file():
+                        todo.append(path.resolve())
+                        break
+        except OSError:
+            continue  # Size is only an estimate. Let the compiler diagnose missing inputs.
+    return size
+
+
+def cc_weight(seconds, size):
+    # Measured jobs first. Within the unmeasured group order by descending bytes,
+    # without ever comparing a byte count to a duration.
+    return seconds or -1 / max(1, size)
+
+
+def cc_ordered(jobs, plugin):
+    """Count first, longest first within a flavour. Skip busy inputs instead of stalling unrelated wall work."""
+    pending = sorted(jobs, key=lambda j: j[0])
+    if not plugin or len({key[0] for key, _ in pending}) <= 1:
+        return [task for _, task in pending]
+    busy, changed = set(), threading.Condition()
+
+    def ready():
+        for i, (key, _) in enumerate(pending):
+            identity = key[2:]  # workload (train_cc) or workload and source (Val-Fresh)
+            if identity not in busy:
+                return i, identity
+
+    def take(each):
+        with changed:
+            i, identity = changed.wait_for(ready)
+            _, task = pending.pop(i)
+            busy.add(identity)
+        try:
+            return task(each)
+        finally:
+            with changed:
+                busy.remove(identity)
+                changed.notify_all()
+
+    return [take] * len(pending)
+
+
 def cc_tasks(name, row, flavour, plugin, sources, out):
     """One task per source. The last to finish links in the original object order, in its own slot."""
     (out / "keep").mkdir()
@@ -427,9 +500,16 @@ def cc_tasks(name, row, flavour, plugin, sources, out):
         finish(out, start, locks(out / "keep"), "\n".join(said))
         (out / ".ready").touch()
 
-    for job in jobs:
-        source = Path(job[1][-3])  # cc_commands ends with SOURCE -o OBJECT
-        yield (-source.stat().st_size, name, source, flavour != "count"), functools.partial(one, job)
+    # A program time belongs to all its files together. Split it by estimated translation
+    # unit size, so one library with many small files cannot monopolize the front of the queue.
+    seconds = cc_seconds(name, flavour, plugin)
+    files = [Path(args[-3]) for _, args, _ in jobs]  # cc_commands ends with SOURCE -o OBJECT
+    includes = [Path(arg[2:]) for arg in jobs[0][1] if isinstance(arg, str) and arg.startswith("-I") and len(arg) > 2]
+    sizes = [1] if seconds and len(files) == 1 else [cc_bytes([source], includes) for source in files]
+    total = sum(sizes) or 1
+    for job, source, size in zip(jobs, files, sizes):
+        weight = cc_weight(seconds and seconds * size / total, size)
+        yield (flavour != "count", -weight, name, source), functools.partial(one, job)
 
 
 class CCPool:
@@ -507,7 +587,14 @@ def cc_programs(rows, flavours, plugin=None, workers=1, sources=SOURCES / "cc"):
             out[name, flavour] = Program(folder)
             if needed:
                 tasks.extend(cc_tasks(name, row, flavour, plugin, sources, folder))
-        ordered = [task for _, task in sorted(tasks, key=lambda t: t[0])]
+        # Only a compiler with a plugin can share proofs. For clang alone keep a flat
+        # longest-first queue, with no dependency between flavours of the same source.
+        if len({flavour for _, flavour in out}) <= 1:
+            ordered = [task for _, task in sorted(tasks, key=lambda t: t[0])]
+        elif plugin and Path(plugin).is_file():
+            ordered = cc_ordered(tasks, plugin)
+        else:
+            ordered = [task for _, task in sorted(tasks, key=lambda t: (t[0][1:], t[0][0]))]
         if workers <= 1:  # train_cc already has a pool when it passes one worker per program
             for task in ordered:
                 task(1)

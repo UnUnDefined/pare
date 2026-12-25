@@ -16,6 +16,7 @@ at the code without it, since the kernels of all engines are chosen, and proved,
     EVIS_PIPELINE_HOOK   where in LLVM's pipeline the loops are described and replaced: optimizer_early, or vectorizer_start, right in front of the vectorizer
 """
 import contextlib
+import dataclasses
 import itertools
 import json
 import os
@@ -101,12 +102,15 @@ def with_libevis(source, flags, level, work, back):
     every = {"EVIS_CLANG_GUARD_ALL": "1" if os.environ.get("EVIS_CLANG_GUARD_ALL") == "1" else "0"}  # it decides which loops are drafted, so all steps get the same
     late = {"EVIS_PIPELINE_HOOK": LATE} if hook_for(source) == LATE else {}
 
-    def opt(out, *, bitcode=False, **env):
+    def opt(out, *, bitcode=False, absolute=False, **env):
         # Preserve use-list order via bitcode on the final llc handoff without enabling -preserve-ll-uselistorder
         # (which alters LLVM's Module::print output and therefore FunctionFingerprint::moduleDigest).
         fmt = ["-preserve-bc-uselistorder"] if bitcode else ["-S"]
-        command = [old.llvm() / "opt", f"-load-pass-plugin={back.so}", f"-passes=default<O{level}>", *old.opt_flags(flags, preserve_ll=False), *fmt, work / "raw.ll", "-o", out]
-        r = subprocess.run([str(x) for x in command], env=driver.clean(**env), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        # opt takes the module name from its input argument. Keep the random work directory out of
+        # contracts, surveys and proof keys. Only saved guards need the absolute replay spelling.
+        raw = work / "raw.ll" if absolute else "raw.ll"
+        command = [old.llvm() / "opt", f"-load-pass-plugin={back.so.absolute()}", f"-passes=default<O{level}>", *old.opt_flags(flags, preserve_ll=False), *fmt, raw, "-o", out]
+        r = subprocess.run([str(x) for x in command], cwd=work, env=driver.clean(**env), capture_output=True, text=True, stdin=subprocess.DEVNULL)
         if r.returncode:
             raise driver.Failed(f"opt with {back.so.name} failed: {r.stderr[-600:]}")
 
@@ -149,10 +153,18 @@ def with_libevis(source, flags, level, work, back):
         guards, seen = kept, None
     if not found:
         return None
+    # A saved plan is replayed with opt /.../raw.ll. Only the guard stage fingerprints the
+    # whole printed module (including the ModuleID comment). Ask the plugin for that binding
+    # on the same input and check the drafts before emitting the plan used by both llc and replay.
+    replay = bool(guards and os.environ.get("EVIS_KEEP"))
+    if replay:
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            opt(Path(tmp) / "draft.ll", absolute=True, EVIS_CLANG_GUARD="draft", EVIS_SURVEY=tmp, EVIS_SURVEY_ENGINES="clang_guard", **every)
+            found = replay_guards(work, Path(tmp), guards) + found[len(guards):]
     made, result = planned(found)
     if not plan_schema.entries_of(made):
         return None
-    opt(work / "won.bc", bitcode=True, **back.apply_env(work, result), **every, **late)
+    opt(work / "won.bc", bitcode=True, absolute=replay, **back.apply_env(work, result), **every, **late)
     if os.environ.get("EVIS_KEEP"):
         old.run(old.llvm() / "llvm-dis", work / "won.bc", "-o", work / "won.ll")
     return old.llc(work / "won.bc", work / "won.o", flags=flags, level=level, default_function_sections=False), made, back.log(work)
@@ -169,6 +181,27 @@ def nameless():
     finally:
         if name is not None:
             main["__file__"] = name
+
+
+def replay_guards(work, replay, guards):
+    """The same proof for identical drafts, bound to the name the saved plan will see."""
+    def draft(folder):
+        file, = (folder / "clang_guard").glob("*.json")
+        record = json.loads(file.read_text())
+        return record.pop("name"), record.pop("module"), record
+
+    def body(folder):
+        comment, _, ir = (folder / "draft.ll").read_bytes().partition(b"\n")
+        if not comment.startswith(b"; ModuleID = ") or not ir:
+            raise driver.Failed("missing module identifier in guard draft")
+        return ir
+
+    name, digest, before = draft(work / "draft/survey")
+    path, binding, after = draft(replay)
+    if (name != "raw.ll" or path != str(work / name) or before != after or body(work) != body(replay)
+            or any(g.ir_fingerprint != digest for g in guards)):
+        raise driver.Failed("the saved guard draft differs from the one that was proved")
+    return [dataclasses.replace(g, ir_fingerprint=binding) for g in guards]
 
 
 def drafted(seen):
