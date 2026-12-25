@@ -196,12 +196,15 @@ def constant(x):
         return x.as_long()
     if x.decl().kind() != z.Z3_OP_CONCAT:
         return None
-    v = 0
-    for part in x.children():
-        k = constant(part)
-        if k is None:
+    v, todo = 0, [x]  # the highest part comes first
+    while todo:
+        part = todo.pop()
+        if z.is_bv_value(part):
+            v = v << part.size() | part.as_long()
+        elif part.decl().kind() == z.Z3_OP_CONCAT:
+            todo += reversed(part.children())
+        else:
             return None
-        v = v << part.size() | k
     return v
 
 
@@ -370,10 +373,13 @@ class OnNumbers:
         return v, at
 
     def ieee(self, name, w, args):
-        """Calculated in double precision. For the operations with one rounding that gives the right number in single precision too."""
+        """Calculated in double precision. For the operations with one rounding that gives the right number in single precision too. An integer may have more digits
+        than that, and would be rounded twice."""
+        sizes = {a[1] for a in args if name != "sitofp"} | ({w} if name not in ("less", "equal", "unordered") else set())
+        require(sizes <= {32, 64}, f"{name} with numbers of {sorted(sizes)} bits")
         real = lambda a: struct.unpack("<f" if a[1] == 32 else "<d", a[0].to_bytes(a[1] // 8, "little"))[0]  # noqa: E731
         if name == "sitofp":
-            return number(signed(*args[0]), w), w
+            return number(nearest(fractions.Fraction(signed(*args[0])), w), w), w
         x, y, *t = [*map(real, args), 0.0][:3]
         if name in ("less", "equal", "unordered"):
             return int({"less": x < y, "equal": x == y, "unordered": x != x or y != y}[name]), 1
@@ -400,6 +406,13 @@ def fused(x, y, t, w):
     exact = fractions.Fraction(x) * fractions.Fraction(y) + fractions.Fraction(t)
     if not exact:  # the sign of a zero is that of the sum of zeros
         return -0.0 if not (x and y) and math.copysign(1, x) * math.copysign(1, y) < 0 and math.copysign(1, t) < 0 else 0.0
+    return nearest(exact, w)
+
+
+def nearest(exact, w):
+    """A fraction, rounded once to a number of w bits"""
+    if not exact:
+        return 0.0
     bits, least, most = (24, -149, 128) if w == 32 else (53, -1074, 1024)
     size, two = abs(exact), fractions.Fraction(2)
     top = size.numerator.bit_length() - size.denominator.bit_length()
@@ -431,11 +444,218 @@ def order(on, p, q):
     return p, q
 
 
+def dividing(by):
+    """Uops of a division by a constant that is known to the compiler"""
+    return 0 if by <= 1 else 1 if by & by - 1 == 0 else 3
+
+
+# -- is it a turn at all? ------------------------------------------------------------------------------------------------------------
+
+LISTS = ("nodes", "streams", "tables", "blocks", "slots")  # every kind of turn has these
+MAY_HAVE = ("scratch", "outs", "looks", "kept", "once", "count", "stop", "room", "cursors", "folds", "reductions", "asks")  # some kinds have these. Lists of objects, as above
+NUMBERS = frozenset(("root", "stride", "lo", "hi", "off", "size", "stream", "cursor", "phi", "at", "bytes", "node", "now", "form", "load", "index", "scale", "unit", "step", "most", "width", "low", "sure", "high",
+                     "first", "first_min"))  # what is a number wherever it stands in one of these
+# Which of their numbers are formulas. Not all have to be there: a proof may put in a slot of which only the last value counts
+NUMBERS_OF_NODES = {"streams": ("root",), "tables": ("root",), "blocks": ("root",), "scratch": ("root",), "slots": ("first", "form", "now", "at"), "looks": ("load", "root", "index"), "kept": ("root", "now"),
+                    "once": ("node",), "count": ("node",), "stop": ("node",), "room": ("node",), "cursors": ("first", "at"), "reductions": ("lane_node", "init_node", "acc_node")}
+
+
+MOST_BITS = 1 << 16  # of one number. Far more than anything has, and few enough to count with
+
+
+def fits(op, w, c, of):
+    """Does a node of w bits go together with its numbers and with operands of these widths? What `Turn.compute` does not calculate, somebody else looks at."""
+    if op == "const":
+        return len(c) == 1 and not of
+    if op == "sum":
+        return len(c) == len(of) + 1 and set(of) <= {w}
+    if op in ("mul", "and", "or", "xor", "shl", "lshr", "ashr", "umin", "umax", "smin", "smax", "fadd", "fsub", "fmul", "fdiv") or op in PAIRS:
+        return of == [w, w]
+    if op in ("not", "fsqrt") or op in UNARY:
+        return of == [w]
+    if op in DIVISIONS:
+        return of == [w] and len(c) == 1 and c[0] % (1 << w) != 0
+    if op in ("zext", "sext"):
+        return len(of) == 1 and of[0] <= w
+    if op == "ext":
+        return len(of) == 1 and len(c) == 1 and 0 <= c[0] <= of[0] - w
+    if op == "concat":
+        return bool(of) and sum(of) == w
+    if op in ("eq", "ult", "slt"):
+        return w == 1 and len(of) == 2 and of[0] == of[1]
+    if op == "fcmp":
+        return w == 1 and len(of) == 2 and of[0] == of[1] and len(c) == 1 and c[0] in FCMP
+    if op == "select":
+        return of == [1, w, w]
+    if op == "fma":
+        return of == [w, w, w]
+    if op in ("fpext", "fptrunc", "sitofp", "uitofp"):
+        return len(of) == 1
+    return op != "load" or of == [64] and w % 8 == 0  # half a byte would be read as none at all, and nothing is proved about a byte that nobody names
+
+
+def whole(*some):
+    return all(type(x) is int for x in some)
+
+
+def parse(text):
+    """Keep decoder stack exhaustion separate from recursion errors in the planner."""
+    if not isinstance(text, str):
+        return text
+    try:
+        return json.loads(text)
+    except RecursionError as e:
+        raise ValueError("turn JSON nested too deeply") from e
+
+
+def described(d):
+    """ValueError, if this text says nothing that a loop could do. A key that is missing is a KeyError. Whoever reads a turn takes both for a refusal, and nothing else: a
+    TypeError is a mistake in the program, so no text may lead to one. Strides may be negative, widths may be anything from one bit on."""
+    require(isinstance(d, dict), "a turn that is no object")
+    for k in (*LISTS, *(k for k in MAY_HAVE if k in d)):
+        require(isinstance(d[k], list) and all(isinstance(x, dict) for x in d[k]), f"{k} that are no list of objects")
+        require(all(whole(x[n]) for x in d[k] for n in NUMBERS & x.keys()), f"{k} with something else than a number")
+    widths = []
+    for i, n in enumerate(d["nodes"]):
+        op, w, a, c = n["op"], n["w"], n["a"], n["c"]
+        require(isinstance(op, str) and whole(w) and 0 < w <= MOST_BITS and isinstance(a, list) and isinstance(c, list) and whole(*a) and all(isinstance(x, str) or whole(x) for x in c), f"node {i} is no formula")
+        require(all(0 <= x < i for x in a), "a formula that is made of a later one")
+        require(fits(op, w, [int(x) for x in c], [widths[x] for x in a]), f"node {i}: {op} of {w} bits with other operands than it needs")
+        widths.append(w)
+    node = lambda x: whole(x) and 0 <= x < len(widths)  # noqa: E731
+    for k, names in NUMBERS_OF_NODES.items():
+        require(all(node(x[n]) for x in d.get(k, ()) for n in names if n in x), f"{k} with a formula that is not there")
+    for k in ("first", "late"):
+        if k in d:
+            require(isinstance(d[k], list) and all(map(node, d[k])), f"{k} with a formula that is not there")
+    for k in ("apart", "beside"):
+        if k in d:
+            require(isinstance(d[k], list) and all(isinstance(x, (list, tuple)) and len(x) == 3 and whole(*x[:2]) and min(x[:2]) >= 0 and isinstance(x[2], bool) for x in d[k]), f"{k}: no pairs of areas")
+    require(all(x.get("bound") is None or node(x["bound"]) for x in d.get("looks", ())), "a lookup bound that is not there")
+    if d.get("when") is not None:
+        require(node(d["when"]) and widths[d["when"]] == 1, "a condition that is not one bit")
+    if d.get("distance") is not None:
+        require(node(d["distance"]), "a distance that is not there")
+    if "out" in d:
+        require(isinstance(d["out"], dict) and node(d["out"]["root"]) and whole(d["out"]["stride"]), "an invalid output stream")
+    for s in d["streams"]:
+        require(s["stride"] != 0 and s["lo"] < s["hi"], "a stream that does not move, or without a byte")
+
+    def stores(elements):
+        require(isinstance(elements, list) and all(isinstance(e, (list, tuple)) and len(e) == 2 and whole(e[0]) and node(e[1]) and widths[e[1]] % 8 == 0 for e in elements), "a store of something that is not made of bytes")
+
+    if "elements" in d:
+        stores(d["elements"])
+    for o in d.get("outs", ()):
+        # A stream too high is an IndexError for whoever asks for it: a question about stores alone may leave the streams out. -1 is nowhere, for a turn that stores nothing
+        require(o["stream"] >= 0 or not o["elements"], "a store into a stream that is not there")
+        stores(o["elements"])
+
+
+DEEP = 100  # formulas inside of each other. Python stops after 1000 calls, and nobody needs more than a few of them for each
+
+
+def deep(*some):
+    """Is one of these, a text of a turn or a contract, so deep that whoever walks down into it may run out of stack? This one does not walk. Anything else is not deep."""
+    for d in some:
+        d = json.loads(d) if isinstance(d, str) and d[:1] == "{" else d
+        if not isinstance(d, dict):
+            continue
+        nodes, depth = d["nodes"] if "nodes" in d else d.get("body", {}).get("nodes", ()), []
+        for i, n in enumerate(nodes):
+            depth.append(1 + max((depth[a] for a in n.get("a", n.get("args", ())) if type(a) is int and 0 <= a < i), default=0))
+        if max(depth, default=0) > DEEP:
+            return True
+    return False
+
+
+# -- why a loop gets no plan -----------------------------------------------------------------------------------------------------------
+
+MALFORMED = (ValueError, KeyError, IndexError)  # what reading a text from outside may raise; `solver.Reject` is a ValueError. All else is a mistake in the program, and must stop it
+TOO_DEEP = "formulas so deep inside of each other that Python cannot follow them"
+
+
+def unread(e):
+    return f"cannot be read: {e!r}"[:200]
+
+
+def no_block(blocks):
+    """Why there is no block of any size: a survey has a text in place of each one that the plugin could not make"""
+    return "no block: " + ("; ".join(dict.fromkeys(b for b in blocks if isinstance(b, str) and b)) or "the plugin does not say why")
+
+
+def answer(ask, args):
+    """(what ask(*args) says, None), or (None, why nobody can answer that). A TypeError, an AttributeError or a NameError goes on to whoever runs the planner. So does a
+    RecursionError about formulas that are flat, for then it is not the formula that has no end."""
+    try:
+        return ask(*args), None
+    except MALFORMED as e:
+        return None, f"error {e!r}"
+    except RecursionError:
+        if not deep(*args):
+            raise
+        return None, TOO_DEEP
+
+
+def valid_sample(b):
+    """Check the fields used to gather code and compute per-lane costs before indexing by name or dividing."""
+    if not isinstance(b, dict) or not isinstance(b.get("name"), str):
+        return False
+    if "fold" in b and not isinstance(b["fold"], str):
+        return False
+    if "lanes" in b and (not whole(b["lanes"]) or b["lanes"] <= 0):
+        return False
+    return all(isinstance(b[k], list) and all(isinstance(n, str) for n in b[k]) for k in ("slack", "units") if k in b)
+
+
+def selected(m, only, refused, force, needs=None):
+    """Partition a survey once so that every selected loop has either a turn or a refusal row.
+
+    Forced-width tests operate on turns only. A filter may refer to fields that only loops with turns have.
+    Reduction samples for a different processor have their own key in the table of turns.
+    """
+    mine = []
+    for group, loops in (("loops", m["loops"]), ("refused", m.get("refused", ()))):
+        for x in loops:
+            if "turn" not in x and force is not None:
+                continue
+            if only is not None:
+                try:
+                    if not only(x):
+                        continue
+                except (KeyError, IndexError):
+                    if "turn" in x and (needs is None or x.get(needs)):
+                        raise
+                    continue
+            key = x.get("samples", x.get("turn")) if needs == "reductions" else x.get("turn")
+            if group == "refused" or "turn" not in x:
+                why = f"the plugin: {x.get('why') or 'it does not say why'}"
+            elif not isinstance(key, str) or key not in m["turns"]:
+                why = "the survey has lost its samples" if "samples" in x else "the survey has lost its turn"
+            elif needs and not x.get(needs):
+                why = f"the survey has no {needs} for it"
+            else:
+                turn = m["turns"][key]
+                if not isinstance(turn, dict) or not isinstance(turn.get("blocks"), list):
+                    why = "the survey has no list of blocks for this turn"
+                elif not isinstance(turn.get("text"), str):
+                    why = "the survey has no text for this turn"
+                elif not all(isinstance(b, str) or valid_sample(b) for b in turn["blocks"]):
+                    why = "the survey has a malformed block"
+                else:
+                    mine.append((x, turn))
+                    continue
+            if refused is not None:
+                refused.append({"function": x["function"], "header": x["header"], "source": x.get("source", ""), "why": why})
+    return mine
+
+
 class Turn:
     """The JSON of a turn. `nodes` are listed with what they are made of first."""
 
     def __init__(self, text):
-        self.d = json.loads(text) if isinstance(text, str) else text
+        self.d = parse(text)
+        described(self.d)
         self.nodes = self.d["nodes"]
         self.streams, self.tables, self.blocks, self.slots = (self.d[k] for k in ("streams", "tables", "blocks", "slots"))
         self.moving = []  # does it depend on the turn or on data?
@@ -445,20 +665,27 @@ class Turn:
 
     def lin(self, i):
         """Node i as (constant, {node: factor}) modulo 2 ** its width."""
-        if i not in self._lin:
-            n, top = self.nodes[i], (1 << self.nodes[i]["w"]) - 1
+        todo = [i]
+        while todo:
+            j = todo.pop()
+            if j in self._lin:
+                continue
+            n, top = self.nodes[j], (1 << self.nodes[j]["w"]) - 1
             if n["op"] == "const":
-                self._lin[i] = int(n["c"][0]), {}
+                self._lin[j] = int(n["c"][0]), {}
             elif n["op"] == "sum":
+                if left := [a for a in n["a"] if a not in self._lin]:
+                    todo += [j, *left]
+                    continue
                 c, out = int(n["c"][0]), {}
                 for a, k in zip(n["a"], n["c"][1:]):
-                    c1, more = self.lin(a)
+                    c1, more = self._lin[a]
                     c += c1 * int(k)
                     for x, f in more.items():
                         out[x] = out.get(x, 0) + f * int(k) & top
-                self._lin[i] = c & top, {x: f for x, f in out.items() if f}
+                self._lin[j] = c & top, {x: f for x, f in out.items() if f}
             else:
-                self._lin[i] = 0, {i: 1}
+                self._lin[j] = 0, {j: 1}
         return self._lin[i]
 
     def apart(self, i, root):
@@ -469,21 +696,46 @@ class Turn:
 
     def place(self, i):
         """Where load i reads: ("stream", number, offset), ("table", number, node of the index), or ("first", number, offset) for
-        what turn 0 reads of a stream."""
-        at = self.nodes[i]["a"][0]
+        what turn 0 reads of a stream.
+
+        Accesses to one array that are far apart may be several streams with one root and one stride, each with its own bytes from `lo` to `hi`. It is the one that
+        has all the bytes of this load. If none has, it is the first one, as it always was: whoever compares the bytes with the area finds that out."""
+        at, size, near = self.nodes[i]["a"][0], self.nodes[i]["w"] // 8, None
         for k, s in enumerate(self.streams):
+            if near and s["stride"] != self.streams[near[1]]["stride"]:
+                continue
             off, rest = self.apart(at, s["root"])
-            if not rest:
-                return "first", k, off
+            kind = None if rest else "first"
             if len(rest) == 1:
                 (x, f), = rest.items()
                 if self.nodes[x]["op"] == "turn" and self.nodes[x]["w"] == 64 and signed(f, 64) == s["stride"]:
-                    return "stream", k, off
+                    kind = "stream"
+            if kind and s["lo"] <= off and off + size <= s["hi"]:
+                return kind, k, off
+            near = near or kind and (kind, k, off)
+        if near:
+            return near
         for k, t in enumerate(self.tables):
             off, rest = self.apart(at, t["root"])
             if off == 0 and len(rest) == 1 and list(rest.values()) == [1]:
                 return "table", k, next(iter(rest))
         raise ValueError(f"load {i} is neither in a stream nor in a table")
+
+    def counter(self, g, clock="turn"):
+        """What condition `g` is about, as (constant, nodes that are known before the loop, how far it moves each time). A fact compares two numbers, and this is their difference.
+        `clock` is what the counter counts."""
+        n = self.nodes[g["node"]]
+        sides = ((n["a"][0], 1), (n["a"][1], -1)) if g["kind"] == "fact" else ((g["node"], 1),)  # a fact compares two numbers
+        w, c, step, rest = self.nodes[sides[0][0]]["w"], 0, 0, {}
+        for i, by in sides:
+            d, some = self.lin(i)
+            c += by * d
+            for x, f in some.items():
+                if self.nodes[x]["op"] == clock:
+                    step += by * f
+                else:
+                    rest[x] = rest.get(x, 0) + by * f
+        return signed(c, w), [x for x, f in rest.items() if signed(f, w)], abs(signed(step, w))
 
     def below(self, roots):
         """All nodes that these are made of."""
@@ -614,7 +866,7 @@ def on_bits(op, x, y=None):
     """All but the divisions, as a formula: what the operation is by definition, without anything clever"""
     w = x.size()
     if op == "bitreverse":
-        return z.Concat(*(extract(i, i, x) for i in range(w)))
+        return z.Concat(*(extract(i, i, x) for i in range(w))) if w > 1 else x
     if op in ("ctlz", "cttz"):  # the first one that is found wins, so it is asked last
         out = bv(w, w)
         for n in reversed(range(w)):

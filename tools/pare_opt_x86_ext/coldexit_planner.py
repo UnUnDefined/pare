@@ -30,7 +30,7 @@ from evis_opt import plan_schema  # noqa: E402
 from evis_opt.adapters import BYTES_PER_INSTRUCTION, LANES_ENTRY, Loops  # noqa: E402
 from evis_opt.types import CostVector, OptCandidate  # noqa: E402
 from pare_contract import schema  # noqa: E402
-from pare_opt_x86_ext import coldexit_proofs, kernels, machine, planner, proofs  # noqa: E402
+from pare_opt_x86_ext import coldexit_proofs, kernels, machine, planner, proofs, turns  # noqa: E402
 from pare_opt_x86_ext.machine import M  # noqa: E402
 
 APART = 4  # instructions that ask whether two areas are apart
@@ -97,31 +97,30 @@ def width(turn, steps, blocks, codes, force=None):
 
 def one_turn(job):
     machine.quiet()
-    return coldexit_proofs.turn(*job)
+    said, why = turns.answer(coldexit_proofs.turn, job)
+    return said or (None, why)
 
 
 def one_proof(job):
     """One of the other proofs, or what went wrong with it"""
     machine.quiet()
     kind, args = job
-    try:
-        return getattr(coldexit_proofs, kind)(*args)
-    except (proofs.solver.Reject, ValueError, KeyError, IndexError) as e:
-        return {"name": kind, "proved": False, "queries": 0, "seconds": 0, "why": f"error {e!r}"}
+    said, why = turns.answer(getattr(coldexit_proofs, kind), args)
+    return {"name": kind, "proved": False, "queries": 0, "seconds": 0, "why": why} if why else said
 
 
-def gather(contracts, survey, only=None):
-    """[(contracts of this loop, loop of the survey, its turn, machine code, functions that are read, module)]"""
+def gather(contracts, survey, only=None, refused=None, force=None):
+    """[(contracts of this loop, loop of the survey, its turn, machine code, functions that are read, module)]. `refused` gets a row for each of the others."""
     known, out = {}, []
     for c in schema.load(contracts, check=False).contracts:
         if c["kind"] == "loop":  # complete or a fast path: `coldexit_proofs.check` asks whether it is usable
             known.setdefault(planner.key(c), []).append(c)
     for m in kernels.survey(Path(survey) / "coldexit"):
-        mine = [x for x in m["loops"] if "turn" in x and (only is None or only(x))]
+        mine = turns.selected(m, only, refused, force)
         if mine:
-            names = [b["name"] for x in mine for b in m["turns"][x["turn"]]["blocks"] if isinstance(b, dict)]
+            names = {b["name"] for _, t in mine for b in t["blocks"] if isinstance(b, dict)}
             codes, read = coldexit_proofs.compiled(m["blocks"], names), coldexit_proofs.functions(m["blocks"])
-            out += [(known.get((x["function"], x["header"]), []), x, m["turns"][x["turn"]], codes, read, m) for x in mine]
+            out += [(known.get((x["function"], x["header"]), []), x, t, codes, read, m) for x, t in mine]
     return out
 
 
@@ -133,40 +132,48 @@ def questions(turn, spec, codes, read):
 
 
 def make(contracts, survey, workers=None, only=None, force=None):
-    """(candidates, evidence by proof id, a row for every loop with a cold way out). `force`, for tests: this many lanes, or "any" for the best number,
+    """(candidates, evidence by proof id, a row for every loop: the planned ones have an empty `why`, and all others a reason). `force`, for tests: this many lanes, or "any" for the best number,
     whether it pays or not and whatever LLVM does itself."""
-    rows, wanted, loops = [], [], Loops(contracts)
-    for found, x, turn, codes, read, m in gather(contracts, survey, only):
+    rows, refused, wanted, loops = [], [], [], Loops(contracts)
+    for found, x, turn, codes, read, m in gather(contracts, survey, only, refused, force):
         row = {**{k: x[k] for k in ("function", "header", "turn", "steps", "avoided", "again")}, "source": x.get("source", ""), "usual": x["usual"], "why": ""}
         rows.append(row)
-        t = coldexit_proofs.Turn(turn["text"])
-        choice = width(t, x["steps"], turn["blocks"], codes, force)
-        row["data"] = bool(t.d["stop"])
+        try:
+            t = coldexit_proofs.Turn(turn["text"])
+            row["data"] = bool(t.d["stop"])
+            choice = width(t, x["steps"], turn["blocks"], codes, force)
+        except turns.MALFORMED as e:
+            row["why"] = turns.unread(e)
+            continue
         if x["vectorized"] and force is None:
             row["why"] = "LLVM vectorizes this loop itself"
         elif len(found) != 1:
             row["why"] = "no single contract"
         elif choice is None:
-            row["why"] = "not cheaper" if any(isinstance(b, dict) for b in turn["blocks"]) else f"no block: {turn['blocks'][0]}"
+            row["why"] = "not cheaper" if any(isinstance(b, dict) for b in turn["blocks"]) else turns.no_block(turn["blocks"])
         else:
             spec, c = choice
             row["lanes"], row["cost"] = spec["lanes"], round(c.kernel_uops_per_turn, 2)
             wanted.append((row, found[0], x, turn, codes, read, m, spec, c))
     checked = planner.each(one_turn, [(c, x["about"], turn["text"]) for _, c, x, turn, *_ in wanted], workers)
     jobs = []
-    for (row, _, _, turn, codes, read, _, spec, _), (facts, why) in zip(wanted, checked):
-        row["why"], row["turn_proof"] = why or "", facts
+    for (row, _, _, turn, codes, read, _, spec, _), (facts, why) in zip(wanted, checked, strict=True):
+        row["turn_proof"] = facts
+        row["why"] = why or ("" if facts else "the turn is not proved, and nobody says why")
         if facts:
-            jobs += [(row, job) for job in questions(turn, spec, codes, read)]
+            try:
+                jobs += [(row, job) for job in questions(turn, spec, codes, read)]
+            except turns.MALFORMED as e:
+                row["why"] = turns.unread(e)
     first = {}  # each question once
     for i, (_, job) in enumerate(jobs):
         first.setdefault(planner.question(job), i)
-    said = dict(zip(first, planner.each(one_proof, [jobs[i][1] for i in first.values()], workers)))
+    said = dict(zip(first, planner.each(one_proof, [jobs[i][1] for i in first.values()], workers), strict=True))
     for row, job in jobs:
         r = said[planner.question(job)]
         row.setdefault("proofs", []).append(r)
         if not r["proved"]:
-            row["why"] = row["why"] or f"not proved: {r['name']} {r['why']}"[:200]
+            row["why"] = row["why"] or f"not proved: {r['name']} {r.get('why') or 'no reason given'}"[:200]
     candidates, evidence = [], {}
     for row, _, x, turn, _, _, m, spec, c in wanted:
         if row["why"]:
@@ -179,7 +186,7 @@ def make(contracts, survey, workers=None, only=None, force=None):
         candidates.append(OptCandidate("evis_vec", "lanes", more["module"], x["function"], HOOK[hook], m["functions"][x["function"]], x["header"], row["turn_proof"]["region"], row["turn_proof"]["contract"],
                                        params, c, proof, more, loops.facts(x["function"], hook, x["header"], data_exit=row["usual"])))  # a panic is an error, not the usual end of a loop
     candidates.sort(key=lambda c: (c.function, c.header_block))
-    return candidates, evidence, rows
+    return candidates, evidence, rows + refused
 
 
 def merged(others, cold):
@@ -214,7 +221,7 @@ def main(argv):
     candidates, evidence, rows = make(a.contracts, a.survey, a.workers, lambda x: a.only in x["function"])
     write_plan(a.plan, candidates, kernels.evis_digest())
     proofs.publish(Path(a.plan).with_suffix(".proofs.json"), json.dumps({"entries": evidence, "loops": rows}, indent=1))
-    print(f"{len(rows)} loops with a cold way out, {len(candidates)} planned")
+    print(f"{sum('turn' in r for r in rows)} loops with a cold way out, {len(candidates)} planned")
     for r in rows:
         if not r["why"]:
             how = ", asks data" if r["data"] else ""
