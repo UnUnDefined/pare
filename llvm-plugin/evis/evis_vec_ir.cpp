@@ -4,6 +4,7 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Instructions.h"
@@ -12,6 +13,8 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
+#include <charconv>
+#include <cstdint>
 #include <numeric>
 
 namespace evis::vec::ir {
@@ -95,15 +98,63 @@ static bool below(N By, unsigned W) {
     return (By->A[0]->W < 7 && 1u << By->A[0]->W <= W) || below(By->A[0], W);
   return By->isConst() || (By->K == Op::And && any_of(By->A, [&](N X) { return X->isConst() && X->C[0].ult(W); }));
 }
+static void appendDec(SmallVectorImpl<char> &Out, uint64_t Val) {
+  char Buf[24];
+  auto [Ptr, Ec] = std::to_chars(Buf, Buf + sizeof(Buf), Val);
+  (void)Ec;
+  Out.append(Buf, Ptr);
+}
+static void appendHex(SmallVectorImpl<char> &Out, uint64_t Val, const char *Digits) {
+  char Buf[16];
+  char *End = Buf + sizeof(Buf), *P = End;
+  do {
+    *--P = Digits[Val & 0xf];
+    Val >>= 4;
+  } while (Val);
+  Out.append(P, End);
+}
+static void appendAPIntHex(SmallVectorImpl<char> &Out, const APInt &X) {
+  static constexpr char Upper[] = "0123456789ABCDEF";
+  if (X.getBitWidth() <= 64) {
+    appendHex(Out, X.getZExtValue(), Upper);
+    return;
+  }
+  const uint64_t *Raw = X.getRawData();
+  unsigned Top = X.getNumWords();
+  while (Top > 0 && Raw[Top - 1] == 0)
+    --Top;
+  if (Top == 0) {
+    Out.push_back('0');
+    return;
+  }
+  appendHex(Out, Raw[Top - 1], Upper);
+  for (unsigned I = Top - 1; I > 0; --I) {
+    uint64_t Word = Raw[I - 1];
+    char Buf[16];
+    for (int J = 15; J >= 0; --J) {
+      Buf[J] = Upper[Word & 0xf];
+      Word >>= 4;
+    }
+    Out.append(Buf, Buf + 16);
+  }
+}
 N Formulas::make(Op K, unsigned W, ArrayRef<N> A, ArrayRef<APInt> C, Value *V) {
-  std::string Key;
-  raw_string_ostream OS(Key);
-  OS << int(K) << ',' << W << ',' << (const void *)V;
-  for (N X : A)
-    OS << ',' << X->Id;
-  for (const APInt &X : C)
-    OS << ';' << toString(X, 16, false);
-  auto &Slot = All[Key];
+  static constexpr char Lower[] = "0123456789abcdef";
+  SmallString<128> Buf;
+  appendDec(Buf, unsigned(K));
+  Buf.push_back(',');
+  appendDec(Buf, W);
+  Buf.append(",0x");
+  appendHex(Buf, reinterpret_cast<uintptr_t>(V), Lower);
+  for (N X : A) {
+    Buf.push_back(',');
+    appendDec(Buf, X->Id);
+  }
+  for (const APInt &X : C) {
+    Buf.push_back(';');
+    appendAPIntHex(Buf, X);
+  }
+  auto &Slot = All[std::string(Buf.data(), Buf.size())];
   if (!Slot) {
     Slot = std::make_unique<Node>();
     Slot->K = K, Slot->W = W, Slot->Id = unsigned(All.size()), Slot->V = V;

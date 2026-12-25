@@ -23,6 +23,9 @@ OPS = {"add", "sub", "mul", "udiv", "urem", "and", "or", "xor", "shl", "lshr", "
 FLIP = {"ugt": "ult", "uge": "ule", "sgt": "slt", "sge": "sle"}
 MOST_OPS, MOST_BLOCKS, MOST_INSTRUCTIONS = 24, 24, 160  # of a guard, of a loop
 PER_WAY = 5  # operations of a guard for each way out that it closes
+SINGLE_EXIT_PER_WAY = 12  # operations per closed way even when versioning leaves a single exit
+REACH = 1 << 16  # a runtime lower bound at or above this is unreachable in practice (e.g. len > u16::MAX or u32::MAX)
+LARGE_FUNCTION_BLOCKS = 256  # enclosing-function block span above which partial nested-loop versioning bloats spills
 SAVED = 2  # instructions that a turn no longer needs for each of these ways: a comparison and a branch
 MARGIN, FEWEST = 2, 4  # the turns have to earn the test back so many times over, and there have to be so many
 VARIES = ("phi", "load", "iter", "mem_result", "call_exit", "call_out", "exit", "loopout", "undef")
@@ -330,10 +333,11 @@ def suitable(contract):
 def worth(guard, first, ways, exits_left):
     """Whether a second copy pays, as far as one can tell without running the program. The test costs something every time the loop is
     entered, and what it saves depends on the number of turns. It pays if it is cheap for what it removes, or if a single way out
-    is left, since LLVM can then vectorize the loop or replace it by a call. The number 5 was chosen on Train: loops that copy or
-    compare gain, and loops that scan a few bytes with a single check lose. The number of turns, if it is looked at first, is not part
-    of that price: it is there so that few turns do not pay the rest."""
-    return exits_left == 1 or operations(guard, first) <= PER_WAY * ways
+    is left (still bounded by SINGLE_EXIT_PER_WAY * ways so huge switch/branch guards cannot slip through), since LLVM can then
+    vectorize the loop or replace it by a call. The number 5 was chosen on Train: loops that copy or compare gain, and loops that
+    scan a few bytes with a single check lose. The number of turns, if it is looked at first, is not part of that price: it is there
+    so that few turns do not pay the rest."""
+    return operations(guard, first) <= (SINGLE_EXIT_PER_WAY if exits_left == 1 else PER_WAY) * ways
 
 
 def operations(ops, first=None):
@@ -374,6 +378,9 @@ def guard(contract, exits, lean=True):
             v["def"] = None
     before, tests = len(contract["body"]["nodes"]), []
     some = [t for i in exits for t in g.always(g.c["exits"][i]["cond"], False)]
+    for t in (*g.first, *some):
+        if _unreachable(g.nodes, t):
+            raise NoGuard("an unreachable bound")
     for t in (*g.first, *g.sizes(), *some):
         if g.nodes[t]["op"] == "const":
             if g.nodes[t]["v"] == "0":
@@ -447,6 +454,54 @@ def best(contract, todo, dead):
     return found if found and len(found[3]) == len(todo) else _best(contract, todo, dead, False) or found
 
 
+def _lower_bound(nodes, i):
+    """Non-negative constant lower bound carried by `i` (a constant or non-wrapping `+ extra`), or 0."""
+    n = nodes[i]
+    if n["op"] == "const":
+        return int(n["v"])
+    if n["op"] == "add":
+        half = 1 << (n["w"] - 1)
+        return max((int(nodes[a]["v"]) for a in n["a"] if nodes[a]["op"] == "const" and int(nodes[a]["v"]) < half), default=0)
+    return 0
+
+
+def _unreachable(nodes, i):
+    """Whether boolean test `i` requires a runtime value to reach at least `REACH` (e.g. `len > u16::MAX or u32::MAX`)."""
+    n = nodes[i]
+    op, a = n["op"], n.get("a", ())
+    if op == "not":
+        inner = nodes[a[0]]
+        iop, ia = inner["op"], inner.get("a", ())
+        if iop in ("ult", "ule") and nodes[ia[1]]["op"] == "const" and nodes[ia[0]]["op"] != "const":
+            return int(nodes[ia[1]]["v"]) + (iop == "ule") >= REACH
+        if iop in ("slt", "sle") and nodes[ia[1]]["op"] == "const" and nodes[ia[0]]["op"] != "const":
+            v, half = int(nodes[ia[1]]["v"]), 1 << (nodes[ia[1]]["w"] - 1)
+            return v < half and v + (iop == "sle") >= REACH
+        return False
+    if op in ("ult", "ule"):
+        if nodes[a[1]]["op"] == "const":
+            return False
+        return _lower_bound(nodes, a[0]) + (op == "ult") >= REACH
+    if op in ("slt", "sle"):
+        if nodes[a[1]]["op"] == "const" or nodes[a[0]]["op"] != "const":
+            return False
+        v, half = int(nodes[a[0]]["v"]), 1 << (nodes[a[0]]["w"] - 1)
+        return v < half and v + (op == "slt") >= REACH
+    return False
+
+
+def _function_span(contract):
+    """Lower bound on the enclosing function's block count from block indices present in `contract`."""
+    hi = contract["metadata"].get("header_block", 0)
+    for x in contract.get("exits", ()):
+        hi = max(hi, x.get("from_block", 0), x.get("to_block") or 0)
+    for v in contract.get("live_ins", ()):
+        at = v.get("made_at")
+        if at:
+            hi = max(hi, at[0])
+    return hi + 1
+
+
 def _best(contract, todo, dead, lean):
     try:
         c, ops, first = guard(contract, todo, lean)
@@ -454,6 +509,8 @@ def _best(contract, todo, dead, lean):
             return c, ops, first, todo
     except NoGuard:
         pass
+    if contract["metadata"].get("depth", 1) >= 2 and _function_span(contract) >= LARGE_FUNCTION_BLOCKS:
+        return None  # partial panic elimination in a nested loop of a large function cannot unlock vectorization and inflates spills
     good = []
     for i in todo if len(todo) > 1 else ():
         try:
