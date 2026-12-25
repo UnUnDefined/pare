@@ -7,7 +7,7 @@
 
     --lang all|rust|cc      which half, --only a,b which workloads (a part of a name is enough if it fits only one), --json FILE the results for programs
     --plugin SO             libevis.so, else target/evis/libevis.so of this checkout
-    --workers N             compilers and Callgrinds at once (EVIS_WORKERS, else 1). The clock always runs alone
+    --workers N             compilers, provers and Callgrinds at once (EVIS_WORKERS, else 1), see `split`. The clock always runs alone
     --cpu N                 the processor for the clock. Else 0 with --mode final, and the quietest one in all other cases
     --freeze                with --plain-only: write what was measured into the manifest. Only for a new roster, never after --run-evis has seen it
 
@@ -90,6 +90,15 @@ for a in "$@"; do
   fi
 done
 exec "$@"
+"""
+EVIS = """#!/bin/bash
+# evis for cargo. The program itself comes last, when all that it uses is compiled and nothing else runs: its planners get all workers. Any other crate gets EVIS_WORKERS.
+last=
+for a in "$@"; do
+  [ "$last" = --crate-name ] && [ "$a" = workloads_fresh ] && export EVIS_WORKERS=$VF_WORKERS
+  last=$a
+done
+exec "$VF_EVIS_IS" "$@"
 """
 KEEP = """#!/bin/bash
 # The linker: `cc`, and all that is needed to link the program once more goes to $VF_KEEP/1. evis links twice, the second time into a folder of its own: that is $VF_KEEP/2.
@@ -280,6 +289,15 @@ def evis_environment(plugin, workers):
     return {"EVIS_BACKEND": "libevis", "EVIS_PLUGIN": plugin, "EVIS_WORKERS": workers, "EVIS_PYTHON": sys.executable}
 
 
+def split(workers, jobs=None):
+    """(how many compilers with evis run at once, how many provers each of them may start). Together never more than `workers`. `jobs`: so many files there are, None if nobody
+    knows, as for cargo. A compiler cannot be given more workers later, and one crate may take longer than all others together. So with cargo it is about as many of the
+    one as of the other: 2 x 3 of six, and the last one still has three. With 3 x 2 it had two. No number of workers changes what evis finds, only when."""
+    workers = max(1, workers)
+    at_once = min(workers, max(1, jobs)) if jobs is not None else math.isqrt(workers)
+    return at_once, workers // at_once
+
+
 class Program:
     """One program of one arm: all Rust workloads, or a single one in C or C++. `folder` has the program and what it takes to link it again."""
 
@@ -324,9 +342,12 @@ def rust_program(flavour, plugin=None, workers=1, package=SOURCES / "rust"):
     def make(out):
         shutil.copytree(package, out / "src")
         (out / "base").write_text("\n".join([*RUST[flavour], f"-Clinker={tools() / 'keep.sh'}"]) + "\n")
-        jobs = max(1, workers // 2) if plugin else workers  # a compiler with evis starts solvers of its own
+        jobs, each = split(workers) if plugin else (workers, None)  # a compiler with evis starts provers of its own
+        if plugin:
+            (out / "evis.sh").write_text(EVIS)
+            (out / "evis.sh").chmod(0o755)
         env = environment(RUSTC_WRAPPER=tools() / "wrap.sh", VF_BASE=out / "base", VF_KEEP=out / "links", CARGO_TARGET_DIR=out / "target", CARGO_INCREMENTAL=0,
-                          **({"VF_EVIS": evis(), **evis_environment(plugin, max(1, workers // jobs))} if plugin else {}))
+                          **({"VF_EVIS": out / "evis.sh", "VF_EVIS_IS": evis(), "VF_WORKERS": workers, **evis_environment(plugin, each)} if plugin else {}))
         start = time.monotonic()
         r = run(["cargo", "build", "--release", "--locked", "--target", TRIPLE, "--jobs", jobs], cwd=out / "src", env=env)
         made = out / "target" / TRIPLE / "release"
@@ -371,14 +392,15 @@ def cc_program(name, row, flavour, plugin=None, workers=1, sources=SOURCES / "cc
             (out / "include").mkdir(exist_ok=True)
             shutil.copyfile(sources / f, out / "include" / made)
         jobs, start, said = cc_commands(name, row, flavour, out, sources), time.monotonic(), []
+        at_once, each = split(workers, len(jobs))
 
         def one(job):
             cxx, args, obj = job
             compiler = [evis("evis-c++" if cxx else "evis-cc")] if plugin else [CLANG / ("clang++" if cxx else "clang")]
-            said.append(run([*compiler, *args], cwd=out, env=environment(**(evis_environment(plugin, 1) if plugin else {}))).stderr)
+            said.append(run([*compiler, *args], cwd=out, env=environment(**(evis_environment(plugin, each) if plugin else {}))).stderr)
             if flavour == "wall64":
                 run(["objcopy", "--set-section-alignment", ".text*=64", obj])
-        with ThreadPoolExecutor(max(1, workers)) as pool:
+        with ThreadPoolExecutor(at_once) as pool:
             list(pool.map(one, jobs))
         linker = CLANG / ("clang++" if any(cxx for cxx, _, _ in jobs) else "clang")
         (out / "keep/args").write_text("\n".join(map(str, [linker, *(f"@KEEP@/{obj.name}" for _, _, obj in jobs), *LINK.get(flavour, ()), "-lm", "-o", "workloads"])) + "\n")
@@ -472,6 +494,25 @@ def shares(text, own, files):
     return {"ir": total, "own": by["own"] / total, "alloc": alloc / total, "by": {k: round(100 * v / total, 2) for k, v in by.most_common()}, "functions": functions.most_common(12)}
 
 
+def stubs_named(text):
+    """A Callgrind file in which the jumps to malloc and free inside libstdc++ have the name of malloc. They have none, only an address, so for `shares`
+    `operator new` -> stub -> malloc would be two calls of the allocator from outside of it, and `operator delete` three: 17% instead of 7% for Clipper2."""
+    names, callees, stub, callee = {}, collections.defaultdict(set), None, None
+    for line in text.splitlines():
+        if m := re.fullmatch(r"(c?fn)=\((\d+)\)(?: (.*))?", line):
+            if m[3] is not None:
+                names[m[2]] = m[3]
+            if m[1] == "fn":
+                stub = m[2] if names[m[2]].startswith("0x") else None
+            else:
+                callee = m[2]
+        elif stub and line.startswith("calls="):
+            callees[stub].add(callee)
+    real = lambda x: names[x].split("'")[0]  # noqa: E731
+    only = {i for i, to in callees.items() if all(ALLOC.fullmatch(real(x)) for x in to)}
+    return re.sub(r"^(c?fn=\((\d+)\)) 0x\S+$", lambda m: f"{m[1]} malloc" if m[2] in only else m[0], text, flags=re.M)
+
+
 def owner(row, sources=SOURCES / "cc"):
     """The test for `shares`"""
     if row["lang"] == "rust":
@@ -492,11 +533,13 @@ def counted(program, name, inputs):
     """Instructions and result, looked up if this very program was counted before"""
     known = cache() / f"counts/{digest(program.about()['sha256'], str(inputs), versions()['valgrind'])[:32]}-{name}.json"
     if not known.exists():
-        text, said = callgrind(program, name, inputs)
-        known.parent.mkdir(parents=True, exist_ok=True)
-        part = known.with_suffix(f".{os.getpid()}")
-        part.write_text(json.dumps({"ir": int(re.search(r"^(?:summary|totals): (\d+)", text, re.M)[1]), "result": said}))
-        os.replace(part, known)
+        with alone(f"count-{known.stem}"):  # both arms ask at once, and if evis changed nothing it is about the same program
+            if not known.exists():
+                text, said = callgrind(program, name, inputs)
+                known.parent.mkdir(parents=True, exist_ok=True)
+                part = known.with_suffix(f".{os.getpid()}")
+                part.write_text(json.dumps({"ir": int(re.search(r"^(?:summary|totals): (\d+)", text, re.M)[1]), "result": said}))
+                os.replace(part, known)
     return json.loads(known.read_text())
 
 
@@ -520,7 +563,7 @@ def plain(a, manifest, rows):
     def admit(name):
         program = built[name, "admit"]
         text, said = callgrind(program, name, inputs, "--dump-instr=yes", "--compress-pos=no")
-        return name, shares(text, owner(rows[name]), functools.partial(stacks, program.folder / "workloads")), said
+        return name, shares(stubs_named(text), owner(rows[name]), functools.partial(stacks, program.folder / "workloads")), said
     with ThreadPoolExecutor(max(1, a.workers)) as pool:
         counts = {n: (s, said) for n, s, said in pool.map(admit, rows)}
     out, wrong = {}, []

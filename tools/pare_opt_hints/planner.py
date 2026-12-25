@@ -30,6 +30,7 @@ import collections
 import ctypes
 import hashlib
 import json
+import os
 import re
 import sys
 import tempfile
@@ -47,6 +48,11 @@ RECORD = "pare.hint_record.v1"
 TIMEOUT_MS = 2000  # one question to a solver, as in census.py
 PATIENT_MS = 30000  # when a known hint is proved again. The gate has the same words for "no time left" and for a counterexample
 NO_LOOP = "region skipped: no loop in the function"
+TOO_LARGE = "region skipped: too large"
+# A region beyond one of these is not asked about: {what is counted: (the variable that sets another limit, the limit)}. 0 is no limit. Vector code that was written by
+# hand has thousands of nodes in a few blocks, takes all the time there is, and gives no hint. The largest regions that gave one in Dev-84 have 104 blocks, 2615 nodes and
+# 256 KB. The text alone says little: loops of num_bigint with nine hints each have 222 KB and 322 nodes. So 128 KB would be too low. See docs/fix_bench_infra_report.md.
+LIMITS = {"blocks": ("EVIS_HINTS_MAX_REGION_BLOCKS", 200), "nodes": ("EVIS_HINTS_MAX_REGION_NODES", 4000), "bytes": ("EVIS_HINTS_MAX_REGION_BYTES", 384 << 10)}
 LOOK, PLACED = ("loop", "acyclic_function", "function", "straight_block"), ("loop", "acyclic_function", "function")
 
 
@@ -303,10 +309,15 @@ def one_region(job):
 
 def read_contracts(path):
     """(contract, the regions it runs) for every complete one."""
+    return ((c, near) for c, near, _ in _with_sizes(path))
+
+
+def _with_sizes(path):
+    """The same, and how many bytes the contract has in its file."""
     for f in sorted(Path(path).glob("*.jsonl")):
-        here = [c for c in map(json.loads, f.read_text(encoding="utf-8").splitlines()) if "kind" in c]
-        at = {(c["metadata"]["module"], c["metadata"]["region_id"]): c for c in here}
-        for c in here:
+        here = [(c, len(line.encode())) for line in f.read_text(encoding="utf-8").splitlines() if "kind" in (c := json.loads(line))]
+        at = {(c["metadata"]["module"], c["metadata"]["region_id"]): c for c, _ in here}
+        for c, size in here:
             if not c["contract_complete"] or c["kind"] not in LOOK:
                 continue
             near, stack = {}, [c]
@@ -318,7 +329,23 @@ def read_contracts(path):
                     if y is not None and k not in near and y["contract_complete"]:
                         near[k] = y
                         stack.append(y)
-            yield c, near
+            yield c, near, size
+
+
+def limits():
+    """{what is counted: the most of it that a region may have}"""
+    out = {}
+    for what, (variable, most) in LIMITS.items():
+        said = os.environ.get(variable) or str(most)
+        if not re.fullmatch("[0-9]+", said):  # a typing mistake must not look like a measurement
+            raise SystemExit(f"{variable}={said}: a number is needed, 0 for no limit")
+        out[what] = int(said) or float("inf")
+    return out
+
+
+def too_large(contract, size, most):
+    """`size`: its bytes. `most`: from `limits`"""
+    return contract["metadata"]["blocks"] > most["blocks"] or len(contract["body"]["nodes"]) > most["nodes"] or size > most["bytes"]
 
 
 def plain(symbol):
@@ -391,11 +418,11 @@ def assemble(found, records):
 def plan(contracts, record, workers=2, budget=12, only=None, log=lambda *_: None, twice=True, with_tables=False, everywhere=False):
     """The manifest as a dict. `only`: a set of functions to look at. `twice`: also hints that make a second copy of a loop.
     `with_tables`: also those that turn branches into a small table. `everywhere`: also in functions where no loop changes. Without it nobody is asked
-    about a function that has no loop, and such a function is never late.
+    about a function that has no loop, and such a function is never late. The same goes for a region that is larger than LIMITS allow.
     If a region ran out of time, summary["timed_out"] has the [module, function] of every such region, sorted. What is said about these may lack something,
     and about all others it is complete."""
-    records, jobs, seen, why = read_records(record), [], set(), collections.Counter()
-    for c, near in read_contracts(contracts):
+    records, jobs, seen, why, most = read_records(record), [], set(), collections.Counter(), limits()
+    for c, near, size in _with_sizes(contracts):
         key = c["metadata"]["module"], c["metadata"]["function"]
         if only is not None and key[1] not in only:
             continue
@@ -406,14 +433,16 @@ def plan(contracts, record, workers=2, budget=12, only=None, log=lambda *_: None
             why["region skipped: no record of the function"] += 1
         elif c["metadata"]["region_id"] + key[0] not in seen:
             seen.add(c["metadata"]["region_id"] + key[0])
-            if everywhere or not loopless(records[key]):
-                jobs.append((c, near, records[key], budget))
-            else:
+            if not everywhere and loopless(records[key]):
                 why[NO_LOOP] += 1
+            elif too_large(c, size, most):
+                why[TOO_LARGE] += 1
+            else:
+                jobs.append((c, near, records[key], budget))
     seen = {}
     # A scan has no say in what is true, and saves asking about what a run refuted. But other guesses are made with it than without, so what is
     # skipped counts here: whether there is a scan, and with it the hints of all others, must not depend on that.
-    if jobs and scan.available() and len(jobs) + why[NO_LOOP] > 100:
+    if jobs and scan.available() and len(jobs) + why[NO_LOOP] + why[TOO_LARGE] > 100:
         with tempfile.TemporaryDirectory(prefix="pare-scan-") as d:
             asked = Path(d, "asked.jsonl")
             asked.write_text("".join(json.dumps(c) + "\n" for c, *_ in jobs), encoding="utf-8")
@@ -476,7 +505,6 @@ def main(argv):
     p.add_argument("--everywhere", action="store_true")
     a = p.parse_args(argv)
     if a.cache:
-        import os
         os.environ["PARE_CONTRACT_CACHE"] = str(a.cache.resolve())
     if a.recheck:
         verify.TIMEOUT_MS = laws.DEAD_MS = PATIENT_MS

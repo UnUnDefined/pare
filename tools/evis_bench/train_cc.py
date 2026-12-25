@@ -149,23 +149,7 @@ def capabilities(program):
 
 # -- admit --------------------------------------------------------------------------------------------------------------------
 
-def stubs_named(text):
-    """A Callgrind file in which the jumps to malloc and free inside libstdc++ have the name of malloc. They have none, only an address, so for `shares`
-    `operator new` -> stub -> malloc would be two calls of the allocator from outside of it, and `operator delete` three: 17% instead of 7% for Clipper2."""
-    names, callees, stub, callee = {}, collections.defaultdict(set), None, None
-    for line in text.splitlines():
-        if m := re.fullmatch(r"(c?fn)=\((\d+)\)(?: (.*))?", line):
-            if m[3] is not None:
-                names[m[2]] = m[3]
-            if m[1] == "fn":
-                stub = m[2] if names[m[2]].startswith("0x") else None
-            else:
-                callee = m[2]
-        elif stub and line.startswith("calls="):
-            callees[stub].add(callee)
-    real = lambda x: names[x].split("'")[0]  # noqa: E731
-    only = {i for i, to in callees.items() if all(vf.ALLOC.fullmatch(real(x)) for x in to)}
-    return re.sub(r"^(c?fn=\((\d+)\)) 0x\S+$", lambda m: f"{m[1]} malloc" if m[2] in only else m[0], text, flags=re.M)
+stubs_named = vf.stubs_named
 
 
 def verdict(row):
