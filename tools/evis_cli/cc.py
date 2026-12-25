@@ -8,14 +8,17 @@ evis looks for loops: with libevis.so if it is built, else with tools/pare_clang
 proof takes 20 minutes, which nobody wants in the middle of a `make`. EVIS_BACKEND=legacy asks for it). The object is replaced only if a
 kernel or a guard went in. tools/pare_clang always runs the passes of -O3, so such an object has -O3 code, also under -O2.
 
-C does not say that two buffers are apart, so with libevis.so a file is looked at once or twice. The first look drafts a test in front of every loop
-where that is not known, and tools/pare_clang/apart_guard.py proves the drafts. If one is proved, the second look is at the code with the tests in it,
-since the kernels of all engines are chosen for that code. If there is nothing to test, the first look is the only one.
+C does not say that two buffers are apart, so with libevis.so a file is looked at more than once. The first look drafts a test in front of every loop that reads a
+length or a pointer from memory in each turn, and tools/pare_clang/apart_guard.py proves the drafts. The second look is at the code with the proved tests in it, and
+shows which of them are worth their price, a call and a few comparisons each time the loop begins: see `useful`. If one is not, it goes, and there is one more look
+at the code without it, since the kernels of all engines are chosen, and proved, for the very code that is compiled in the end.
 
     EVIS_CLANG   the folder of clang and clang++, else ~/.cache/pare-clang/clang-23.1.0/bin, else the ones in PATH
-    EVIS_CLANG_GUARD_ALL=0   no tests for loops that read neither a length nor a pointer from memory. LLVM can make a test of its own for those
+    EVIS_CLANG_GUARD_ALL=1   drafts also for loops that read neither a length nor a pointer from memory. LLVM makes a test of its own for those
+    EVIS_PIPELINE_HOOK   where in LLVM's pipeline the loops are described and replaced: optimizer_early, or vectorizer_start, right in front of the vectorizer
 """
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -30,6 +33,8 @@ from evis_cli import driver
 SOURCES = {".c": "c", ".cc": "c++", ".cpp": "c++", ".cxx": "c++", ".C": "c++", ".c++": "c++"}
 WITH_VALUE = {"-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-D", "-U", "--sysroot", "-isysroot"}  # the value may be the next word
 DEPENDENCIES = {"-MD": 0, "-MMD": 0, "-MP": 0, "-MF": 1, "-MT": 1, "-MQ": 1, "-MJ": 1}  # extra files that clang writes while it compiles
+EARLY, LATE = "optimizer_early", "vectorizer_start"  # EVIS_PIPELINE_HOOK
+LATE_FOR = {"c++"}  # languages that get the second one if nobody says anything. For C it changes no object of evis_bench/train_cc.py, and costs one more look per file
 KNOWN = re.compile(
     r"-I.+|-D.+|-U.+|-isystem.+|-iquote.+|--sysroot=.+|-std=.+|-stdlib=.+|-W(?!l,|a,|p,).*|-w|-pedantic(-errors)?|-pipe|-pthread|-ansi"
     r"|-f(no-)?(PIC|pic|PIE|pie|strict-aliasing|exceptions|rtti|math-errno|common|function-sections|data-sections|wrapv|unwind-tables|asynchronous-unwind-tables|builtin"
@@ -113,11 +118,19 @@ def with_legacy(source, flags, work):
     return old.llc(work / "won.ll", work / "won.o"), made, driver.rows(log)
 
 
+def hook_for(source):
+    want = os.environ.get("EVIS_PIPELINE_HOOK") or (LATE if SOURCES.get(Path(source).suffix) in LATE_FOR else EARLY)
+    if want not in (EARLY, LATE):
+        raise driver.Failed(f"EVIS_PIPELINE_HOOK={want}: {EARLY} or {LATE}")
+    return want
+
+
 def with_libevis(source, flags, level, work, back):
     """The same pipeline with one plugin. clang from llvm.org is linked statically and loads no plugins, so `opt` and `llc` of the same LLVM do the second half."""
     from evis_opt import arbiter, plan_schema
     from pare_clang import driver as old
-    every = {"EVIS_CLANG_GUARD_ALL": "0" if os.environ.get("EVIS_CLANG_GUARD_ALL") == "0" else "1"}  # it decides which loops are drafted, so all steps get the same
+    every = {"EVIS_CLANG_GUARD_ALL": "1" if os.environ.get("EVIS_CLANG_GUARD_ALL") == "1" else "0"}  # it decides which loops are drafted, so all steps get the same
+    late = {"EVIS_PIPELINE_HOOK": LATE} if hook_for(source) == LATE else {}
 
     def opt(out, **env):
         command = [old.llvm() / "opt", f"-load-pass-plugin={back.so}", f"-passes=default<O{level}>", "-S", work / "raw.ll", "-o", out]
@@ -139,25 +152,35 @@ def with_libevis(source, flags, level, work, back):
         result = arbiter.arbitrate(found)
         return arbiter.write(work / "evis_plan.json", result, *back.digests(), plan_schema.read_key()), result
     old.raw(source.resolve(), work / "raw.ll", flags)
-    guards = []
+    guards, seen = [], None
     if driver.engines() & {"all", "clang_guard"}:
-        seen = look("draft", EVIS_CLANG_GUARD="draft", **every)
-        if drafted(seen):
-            guards = proved_guards(seen, work / "drafted")
+        first = look("draft", EVIS_CLANG_GUARD="draft", **every)  # always described at EARLY: a proof is about the blocks at the place where the drafts are made
+        if drafted(first):
+            guards = proved_guards(first, work / "drafted")
+        elif not late:
+            seen = first
+    for name in itertools.chain(["survey"], (f"survey{n}" for n in itertools.count(2))):  # each time with fewer guards, so this ends
+        if seen is None:
             env = {}
             if guards:
                 planned(guards)
                 env = {"EVIS_PLAN": work / "evis_plan.json", "EVIS_CLANG_GUARD": "plan", **every}
-            seen = look("survey", **env)  # the drafts are out of the code again, or finished
-    else:
-        seen = look("survey")
-    found = guards + driver.wanted(back.candidates(seen))
+            seen = look(name, **env, **late)
+        found = guards + driver.wanted(back.candidates(seen))
+        if not guards:
+            break
+        why = useful(guards, arbiter.arbitrate(found), work / f"{name}.ll")
+        (work / f"{name}.guards.json").write_text(json.dumps(why, indent=1))
+        kept = [g for g in guards if why[g.params["id"]].startswith("kept")]
+        if len(kept) == len(guards):
+            break
+        guards, seen = kept, None
     if not found:
         return None
     made, result = planned(found)
     if not plan_schema.entries_of(made):
         return None
-    opt(work / "won.ll", **back.apply_env(work, result), **every)
+    opt(work / "won.ll", **back.apply_env(work, result), **every, **late)
     return old.llc(work / "won.ll", work / "won.o"), made, back.log(work)
 
 
@@ -177,6 +200,110 @@ def nameless():
 def drafted(seen):
     """Did the plugin draft a test for a loop? If not, it has changed nothing, and the look at the code was an ordinary one."""
     return any(json.loads(f.read_text(encoding="utf-8")).get("loops") for f in (seen / "survey/clang_guard").glob("*.json"))
+
+
+# -- is a guard worth it? -----------------------------------------------------------------------------------------------------
+# A proved guard is right, and that is no question here. But it costs some comparisons and a call each time the loop begins, and the call stays: nobody may inline the
+# copy of the loop. If the copy is no faster than the loop, that is a loss, and inside of another loop a large one.
+
+NAME = r'(?:"[^"\n]*"|[-\w$.]+)'
+VECTOR = re.compile(r"<(\d+) x (?:i(\d+)|half|bfloat|(float)|(double|ptr))>")
+
+
+def wide(lines):
+    """Is there a vector of 128 bits, or of four elements? One of i1 is only the result of a comparison."""
+    for n, bits, single, double in (m.groups() for x in lines for m in VECTOR.finditer(x)):
+        size = int(bits) if bits else 32 if single else 64 if double else 16
+        if size > 1 and (int(n) >= 4 or int(n) * size >= 128):
+            return True
+    return False
+
+
+class Body:
+    """One function in the text that `opt` writes: its blocks, and the ways between them. `marked`: numbers of loops with the mark of LLVM's vectorizer"""
+
+    def __init__(self, text, marked):
+        self.lines, self.marked, name = {}, marked, ""  # the first block may have no name. No way leads there
+        for line in text.splitlines()[1:-1]:
+            if m := re.match(rf"({NAME}):", line):
+                name = m[1]
+            self.lines.setdefault(name, []).append(line)
+        self.first = next(iter(self.lines))
+        self.to = {b: set(re.findall(rf"\blabel %({NAME})", "\n".join(x))) for b, x in self.lines.items()}
+        self.back = {b: {a for a in self.to if b in self.to[a]} for b in self.to}
+
+    @staticmethod
+    def reach(ways, start, without):
+        """All blocks that one gets to from `start` and never through `without`"""
+        seen, todo = set(), [start]
+        while todo:
+            b = todo.pop()
+            if b not in seen and b != without:
+                seen.add(b)
+                todo += ways[b]
+        return seen
+
+    def loops(self, blocks):
+        """[(its blocks, does it have the mark?)] for the loops that lie completely in `blocks`. A way from b to h closes a loop if there is no way to b but through h."""
+        for b in blocks:
+            for h in self.to[b] & blocks:
+                if b not in self.reach(self.to, self.first, h) and (inside := self.reach(self.back, b, h) | {h}) <= blocks:
+                    yield inside, not self.marked.isdisjoint(re.findall(r"!llvm\.loop !(\d+)", "\n".join(self.lines[b])))
+
+    def vectorized(self, blocks):
+        """Has LLVM's vectorizer been at a loop in these blocks? It marks the vector loop and the rest of the turns alike, so there have to be vectors as well. If no loop
+        is left at all, a short one was unrolled completely, and vectors say enough."""
+        found = list(self.loops(blocks))
+        return any(marked and wide(x for b in inside for x in self.lines[b]) for inside, marked in found) if found else wide(x for b in blocks for x in self.lines[b])
+
+    def beside(self, callee):
+        """For each call of `callee`, the blocks that only the other answer of its guard leads to: the loop as it was, and what LLVM has made of it. None if there is no
+        such test in front of the call."""
+        for call in [b for b, lines in self.lines.items() if any(callee.search(x) for x in lines)]:
+            while len(self.back[call]) == 1 and len(self.to[up := next(iter(self.back[call]))]) == 1:
+                call = up
+            if len(self.back[call]) != 1:
+                yield None
+                continue
+            (fork,) = self.back[call]
+            yield set().union(*(self.reach(self.to, b, fork) for b in self.to[fork] - {call})) - self.reach(self.to, call, fork)
+
+
+def fast_name(guard):
+    """The copy of the loop, as evis_clang_guard.cpp calls it"""
+    function, _, number = guard.params["id"].rpartition("#")
+    return f"{function}.pare.fast.{number}"
+
+
+def useful(guards, result, ir):
+    """{id of a guard: "kept: ..." or "dropped: ..."}. `result`: what the arbiter says with all of them. `ir`: the file that LLVM made of the code with all of them. One stays if
+      * the arbiter has put a kernel into its copy of the loop, or
+      * LLVM's vectorizer has made vector code of the copy, and none of the loop itself, which still stands beside the call.
+    If that cannot be seen the guard goes. Then the loop is what the programmer wrote."""
+    text = Path(ir).read_text(encoding="utf-8", errors="replace")
+    marks = set(re.findall(r'^!(\d+) = !\{!"llvm\.loop\.isvectorized", i32 1\}$', text, re.M))
+    marked = {n for n, x in re.findall(r"^!(\d+) = distinct !\{(.*)\}$", text, re.M) if marks & set(re.findall(r"!(\d+)", x))}
+    functions = {m[1].strip('"'): m[0] for m in re.finditer(rf"^define [^\n]*?@({NAME})\(.*?^\}}$", text, re.M | re.S)}
+    kernels = {d.candidate.function: d.candidate.plan_kind for d in result.accepted if d.candidate.section == "stage2_lowering"}
+
+    def say(name):
+        if name in kernels:
+            return f"kept: {kernels[name]}"
+        callee = re.compile(rf'@"?{re.escape(name)}"?\(')
+        around = [Body(body, marked) for f, body in functions.items() if f != name and callee.search(body)]
+        beside = [(body, blocks) for body in around for blocks in body.beside(callee)]
+        if name not in functions or not beside:
+            return "dropped: nothing calls the copy"
+        copy = Body(functions[name], marked)
+        if not copy.vectorized(set(copy.lines)):
+            calls = sorted(set(re.findall(r"@llvm\.(mem(?:cpy|move|set))\.", functions[name])))  # the work of another pass, and most such loops are short
+            return "dropped: no kernel, and no vector loop in the copy" + (f", only {' and '.join(calls)}" if calls else "")
+        if any(blocks is None for _, blocks in beside):
+            return "dropped: the loop itself was not found"
+        if any(body.vectorized(blocks) for body, blocks in beside):
+            return "dropped: LLVM makes vector code of the loop itself"
+        return "kept: LLVM makes vector code of the copy, and not of the loop itself"
+    return {g.params["id"]: say(fast_name(g)) for g in guards}
 
 
 def proved_guards(seen, only):
