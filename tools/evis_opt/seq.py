@@ -18,9 +18,9 @@ import json
 import tempfile
 from pathlib import Path
 
-from evis_opt import _context, adapters
+from evis_opt import _context, adapters, arbiter
 from evis_opt.types import PLACES, CostVector, OptCandidate
-from evis_opt.vec import candidate, hooked
+from evis_opt.vec import candidate, hooked, refusal_stage
 
 PLACES.setdefault(("evis_seq", "bitbuf_refill"), ("stage2_lowering", "seq", "seq_bitbuf_refill"))  # until types.py has this line itself
 TURNS = 16  # fewer pushes than this do not go through the vector copy
@@ -50,23 +50,73 @@ def loops_of(ctx, family, where):
     return [s for s in sorted(slots) if s[:2] in seen and (listed is None or s in listed) and ctx.permits(family, *s)], hooks
 
 
+def unrolled_slots(where):
+    """{(function, hook, header or block): (module, rows)} for the unrolled rows of big numbers in a survey. A block that is in no loop stands for itself: the
+    router knows only loops, and so does everybody who asks for contracts of loops. These rows are asked for because the plugin has seen them."""
+    out = {}
+    for f in _context.files(where):
+        m = _context.read(f)
+        hook = m.get("hook") or _context.EARLY
+        for name, rows in (m.get("unrolled_limbs") or {}).items():
+            for x in rows:
+                out.setdefault((name, hook, x["header"] if x["header"] >= 0 else x["block"]), (m.get("module", ""), []))[1].append(x)
+    return out
+
+
+def refusal(at, module, why, family, width, source="", origin="planner"):
+    """A line of `planner_refusals` in the record of the arbiter, with the keys that vec.py writes"""
+    return dict(family=family, hook=at[1], module=module, function=at[0], header=at[2], source=source, width=width, stage=refusal_stage({"why": why}), reason=why, origin=origin)
+
+
 def kernels(ctx, survey, out, workers):
     where = survey / "seq"
     names, _ = loops_of(ctx, "seq", where)
+    unrolled, refused = unrolled_slots(where), {}
+    names = [*names, *(at for at in sorted(unrolled) if at not in set(names))]
     if not names:
         return []
 
     def work(missing):
         from pare_opt_x86 import planner, proofs
-        proofs.JOBS, left = workers, set(missing)
-        entries, evidence, _ = planner.make(ctx.contracts, where, workers=workers, only=lambda c: _context.slot_of(c) in left, **_context.knowing(planner.make, ctx))
-        return _context.by_loop(entries, evidence)
+        proofs.JOBS, left, log = workers, set(missing), []
+        entries, evidence, _ = planner.make(ctx.contracts, where, workers=workers, only=lambda c: _context.slot_of(c) in left, log=log, **_context.knowing(planner.make, ctx))
+        made = _context.by_loop(entries, evidence)
+        for x in log:
+            at = x["function"], x["hook"] or _context.EARLY, x["header"]
+            refused.setdefault(at, []).append(refusal(at, x["module"], x["why"], x["family"], x["width"], x["source"]))
+        for at in [at for at, some in made.items() if any(x.get("by_shape") for _, x in some)]:
+            del made[at]
+            refused[at] = [refusal(at, unrolled[at][0], "the contract does not say where values were made, so the rows are proved only by their shape", "limbs_unrolled", None)]
+        for at in left & unrolled.keys() - made.keys() - refused.keys():  # nobody took these rows, and nobody said a word: that is how dead wiring looks
+            refused[at] = [refusal(at, unrolled[at][0], "the planner has not looked at rows that the plugin found", "limbs_unrolled", None)]
+        return made
 
     from pare_opt_x86 import kernels as texts
-    entries, evidence = _context.together(_context.remembered("evis-opt-seq", lambda: _context.depends(ctx, where), names, work, cache_missing=True))
+    entries, evidence = _context.together(_context.remembered("evis-opt-seq", lambda: _context.depends(ctx, where), names, work, cache_missing=True, refusals=refused))
     texts.write_plan(out / "seq.json", entries)
     (out / "seq.proofs.json").write_text(json.dumps(evidence))
-    return adapters.from_x86(out / "seq.json", ctx.loops)
+    made = adapters.from_x86(out / "seq.json", ctx.loops)
+    say([x for at in names for x in refused.get(at, ())] + [x for c in made if c.kind == "limbs" for x in dear(c, unrolled)])
+    return made
+
+
+def dear(c, unrolled):
+    """What the arbiter will have against the price of a kernel for big numbers, in the words of its gates. It writes that down for each decision, but `planner_refusals` is where
+    people look for what became of a loop."""
+    bad = [g for g in arbiter.gates(c) if not g.passed]
+    if bad:
+        module = c.module or unrolled.get((c.function, c.plan_hook, c.header_block), ("",))[0]
+        yield {**refusal((c.function, c.plan_hook, c.header_block), module, "; ".join(f"{g.name}: {g.says}" for g in bad), "limbs_unrolled" if c.params.get("unrolled") else "limbs",
+                         c.params.get("limbs") or None, c.evidence.get("source", "")), "stage": "price_rejected"}
+
+
+def say(rows):
+    """Hands lines over to the record of the arbiter. The engine for vectors, which is asked before this one, has made a new log. If it was not asked, there may be none."""
+    if rows:
+        log = arbiter.pending_log.get()
+        if log is None:
+            arbiter.pending_log.set(log := arbiter.PlannerLog())
+        log.refusals.extend(rows)
 
 
 def parsers(ctx, survey, out, workers):

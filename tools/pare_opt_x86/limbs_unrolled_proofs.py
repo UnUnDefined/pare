@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Row-by-row dual-solver (Bitwuzla + Z3) formal verification for fixed-width unrolled limbs (N in {4, 6, 8}).
+"""Row-by-row dual-solver (Bitwuzla + Z3) formal verification for fixed-width unrolled limbs (N in 3..8).
 
 Mathematical proof structure (verifies in < 100 ms per row, 100% sound, zero multiplier blow-up):
 
@@ -18,7 +18,7 @@ Mathematical proof structure (verifies in < 100 ms per row, 100% sound, zero mul
        * `t < 2^128` and the next split carry `hi + cf' + of' == extract(127, 64, t)` fits in 64 bits.
 
   3. Disassembled Row-Kernel Verification (`verify_unrolled_row`):
-     For each `N in {4, 6, 8}`, `mode in {"memory", "ssa"}`, `aliasing in {"disjoint", "same_base"}`:
+     For each `N in 3..8`, `mode in {"memory", "ssa"}`, `aliasing in {"disjoint", "same_base"}`:
        * Decode assembled x86-64 bytes with `iced-x86`, run `Bounded` symbolic execution with
          unconstrained initial CPU flags (`init_CF`, `init_OF`, ...) and abstracted partial
          products `(H_i, L_i)` bounded ONLY by `Concat(H_i, L_i) <= (2^64 - 1)^2`.
@@ -38,6 +38,16 @@ Mathematical proof structure (verifies in < 100 ms per row, 100% sound, zero mul
   6. Adversarial Mutants (`check_adversarial_mutants`):
      Bypasses concrete fast-reject and queries BOTH Bitwuzla AND Z3 directly to prove all 4
      adversarial mutant classes return literal `("sat", "sat")`.
+
+  7. Every text of inline assembly (`shape_queries`): multiply-accumulate and subtraction, each with and without a carry or borrow
+     that comes in or goes out, on disassembled bytes like step 3.
+
+  8. The rows of a survey (`verify_rows`): the plugin names the instructions of every limb. Whatever these instructions are (128 bits,
+     `icmp ult` on a sum, `llvm.usub.with.overflow`), their formulas in the contract must give the limb and the carry of one step
+     of the kernel. Nothing here knows an idiom. Loaded limbs may be undef only where the plugin freezes them (`_poison`).
+     A row in memory also has to have its limbs side by side (`layout_queries`).
+
+  9. Mutants of all these texts and of the surveys (`check_row_mutants`, `check_survey_mutants`).
 """
 from __future__ import annotations
 
@@ -62,7 +72,8 @@ from pare_x86_core import elf, inductive as I, solver, x86sem as X  # noqa: E402
 from pare_x86_core.solver import bv, conj, extract, require  # noqa: E402
 
 OUT = ROOT / "target/pare-opt-x86"
-MAX_PROD_64 = ((1 << 64) - 1) ** 2
+MASK64 = (1 << 64) - 1
+MAX_PROD_64 = MASK64 ** 2
 BUDGET_MS = 30000
 
 
@@ -194,6 +205,44 @@ def row_kernel_queries(
     carry_ref = h + X.flag_bit(cf, 64) + X.flag_bit(of, 64)
     bnd.claim("carry_out", st, st.gpr[X.RAX] == carry_ref)
     return bnd.queries()
+
+
+def shape_queries(kernel: limbs.LimbKernel, s: limbs_unrolled.RowShape, aliasing: str = "disjoint") -> List[Tuple[str, z.BoolRef]]:
+    """What is wrong with `kernel`, taken for `row_wrapper_asm(s)`: rdi = x[], rsi = y[], rdx = m, rcx = carry in, rax = carry out."""
+    n, prog = s.limbs, I.Program(kernel.code_bytes, text_end=len(kernel.code_bytes))
+    x_ptr, m, cin = z.BitVecs("x_ptr m carry_in", 64)
+    y_ptr = x_ptr if aliasing == "same_base" else z.BitVec("y_ptr", 64)
+    regs = [I.Region("x", x_ptr, 8 * n, word=8, writable=True)]
+    if aliasing != "same_base":
+        regs.append(I.Region("y", y_ptr, 8 * n, word=8, writable=False))
+    bnd = I.Bounded(prog, f"row_{s.op}{n}_{aliasing}", {X.RDI: x_ptr, X.RSI: y_ptr, X.RDX: m, X.RCX: cin}, regs)
+    bnd.opaque_products = True
+    (st,) = bnd.paths()
+    first = lambda area, k: bnd.start.env.initial(area, 8 * k, 8)  # noqa: E731
+    other = "x" if aliasing == "same_base" else "y"
+    if s.op == "sub":
+        borrow = cin != 0 if s.carry_in else z.BoolVal(False)
+        for k in range(n):  # 65 bits: the highest one is the borrow
+            wide = z.ZeroExt(1, first("x", k)) - z.ZeroExt(1, first(other, k)) - X.flag_bit(borrow, 65)
+            bnd.claim(f"limb_out_{k}", st, st.env.read("x", 8 * k, 8) == extract(63, 0, wide))
+            borrow = X.msb(wide)
+        if s.carry_out:
+            bnd.claim("borrow_out", st, st.gpr[X.RAX] == z.If(borrow, bv(MASK64, 64), bv(0, 64)))
+        return bnd.queries()
+    h, cf, of = cin if s.carry_in else bv(0, 64), z.BoolVal(False), z.BoolVal(False)
+    for k in range(n):  # the order of `ssa_limb_lemma`, which says that this is the step in 128 bits
+        p = bnd.multiply(m, first(other, k))
+        one = X.add_wide(first("x", k), h, cf)
+        two = X.add_wide(extract(63, 0, one), extract(63, 0, p), of)
+        bnd.claim(f"limb_out_{k}", st, st.env.read("x", 8 * k, 8) == extract(63, 0, two))
+        h, cf, of = extract(127, 64, p), X.msb(one), X.msb(two)
+    bnd.claim("carry_out", st, st.gpr[X.RAX] == h + X.flag_bit(cf, 64) + X.flag_bit(of, 64))
+    return bnd.queries()
+
+
+def verify_shape(kernel: limbs.LimbKernel, s: limbs_unrolled.RowShape, aliasing: str = "disjoint") -> solver.DualSmtResult:
+    details = {"shape": str(s), "aliasing": aliasing, "code_sha256": kernel.code_sha256}
+    return solver.conclude(f"row[{kernel.symbol},{aliasing}]", lambda: shape_queries(kernel, s, aliasing), details, budget_ms=BUDGET_MS)
 
 
 def _decide_direct_both_solvers(queries: Sequence[Tuple[str, z.BoolRef]], budget_ms: int) -> Tuple[str, str, Dict[str, Tuple[str, str]]]:
@@ -409,7 +458,7 @@ def verify_contract_rows(region) -> dict:
 
     rows = limbs_unrolled.find_unrolled_rows(c)
     if not rows:
-        raise UnrolledLimbsRejected("no unrolled 4/6/8-limb multiply-accumulate row in contract")
+        raise UnrolledLimbsRejected("no unrolled multiply-accumulate row of 3 to 8 limbs in contract")
 
     # WD-01: enforce noundef_gate.judge cleanly!
     ruling = noundef_gate.judge(c)
@@ -505,8 +554,7 @@ def verify_contract_rows(region) -> dict:
         row_summaries.append({
             "limbs": row.limbs,
             "mode": row.mode,
-            "queries": res.details.get("queries", len(queries)),
-            "elapsed_ms": round(res.elapsed_ms, 1),
+            "queries": res.details.get("queries", len(queries)),  # no times in here: this is part of the proof id
         })
 
     # Prefer the largest recognized width (or first row's width/mode).
@@ -518,6 +566,285 @@ def verify_contract_rows(region) -> dict:
         "noundef_ok": True,
         "queries": total_queries,
     }
+
+
+# -- The rows of a survey ----------------------------------------------------------------------------------------------
+
+
+def written(how: str, x: z.BitVecRef, w: int) -> z.BitVecRef:
+    """`As` in the plugin: how a value of `w` bits says the limb or the carry x (64 bits), or the borrow x (one bit)"""
+    if how in ("low64", "low128", "carry64", "carry128"):
+        return widened(x, w)
+    if how == "bit":
+        return widened(x, w)
+    if how == "mask":
+        return z.SignExt(w - 1, x) if w > 1 else x
+    if how == "wide":
+        return widened(z.SignExt(63, x), w)
+    raise UnrolledLimbsRejected(f"a result is written down as {how!r}")
+
+
+def widened(x: z.BitVecRef, w: int) -> z.BitVecRef:
+    if x.size() > w:
+        raise UnrolledLimbsRejected(f"{x.size()} bits do not fit into {w}")
+    return z.ZeroExt(w - x.size(), x) if w > x.size() else x
+
+
+BINARY = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "mul": lambda a, b: a * b, "and": lambda a, b: a & b, "or": lambda a, b: a | b, "xor": lambda a, b: a ^ b,
+          "shl": lambda a, b: a << b, "lshr": z.LShR, "ashr": lambda a, b: a >> b}
+COMPARE = {"eq": lambda a, b: a == b, "ne": lambda a, b: a != b, "ult": z.ULT, "ule": z.ULE, "ugt": z.UGT, "uge": z.UGE,
+           "slt": lambda a, b: a < b, "sle": lambda a, b: a <= b, "sgt": lambda a, b: a > b, "sge": lambda a, b: a >= b,
+           "uadd_ov": lambda a, b: z.ULT(a + b, a), "usub_ov": lambda a, b: z.ULT(a, b)}
+
+
+class Formula:
+    """What the nodes of one step say, in terms of the values that come in from outside. Those are free: s0, s1, ... in the order in which they are met, so
+    that steps of the same form give the same formulas. `inside`: nodes of the step. `known`: nodes whose value was proved before, or is a product."""
+
+    def __init__(self, contract: dict, inside: set, known: Dict[int, z.BitVecRef], front: bool = False):
+        self.c, self.nodes, self.inside, self.memo, self.met = contract, contract["body"]["nodes"], inside, dict(known), 0
+        self.front = front  # take every value from in front of a loop for what is computed there
+
+    def passes(self, n: dict) -> bool:
+        """Casts, masks and shifts by a constant are looked through also outside of the step: they say which half of a value is meant"""
+        return n["op"] in ("zext", "sext", "trunc", "and") or n["op"] in ("lshr", "ashr") and self.nodes[n["a"][1]]["op"] == "const"
+
+    def free(self, w: int) -> z.BitVecRef:
+        self.met += 1
+        return z.BitVec(f"s{self.met - 1}", w)
+
+    def __call__(self, i: int) -> z.BitVecRef:
+        if i not in self.memo:
+            self.memo[i] = self.of(i)
+        return self.memo[i]
+
+    def of(self, i: int) -> z.BitVecRef:
+        n = self.nodes[i]
+        op, w = n["op"], n["w"]
+        if op == "const":
+            return bv(int(n["v"]), w)
+        if op == "undef":
+            raise UnrolledLimbsRejected("WD-01 undef or poison inside an unrolled row")
+        if op == "livein":  # a value that is made in front of a loop: only if it says more than its name
+            at = self.c["live_ins"][n["x"]].get("def") if isinstance(n.get("x"), int) and n["x"] < len(self.c.get("live_ins", ())) else None
+            return self(at) if isinstance(at, int) and at != i and (self.front or self.passes(self.nodes[at])) else self.free(w)
+        if i not in self.inside and not self.passes(n):
+            return self.free(w)
+        a = [self(k) for k in n.get("a", ())]
+        if op == "gep":  # base + bytes. Where that is poison, the access that has this address has no meaning either
+            return a[0] + a[1]
+        if op in ("zext", "sext"):
+            return (z.ZeroExt if op == "zext" else z.SignExt)(w - a[0].size(), a[0])
+        if op == "trunc":
+            return extract(w - 1, 0, a[0])
+        if op == "not":
+            return ~a[0]
+        if op in BINARY:
+            return BINARY[op](*a)
+        if op in COMPARE:
+            return X.flag_bit(COMPARE[op](*a), 1)
+        if op == "ite":
+            return z.If(a[0] == bv(1, 1), a[1], a[2])
+        raise UnrolledLimbsRejected(f"`{op}` inside an unrolled row")
+
+
+def step_queries(contract: dict, row: dict) -> Tuple[List[Tuple[str, z.BoolRef]], dict]:
+    """What is wrong with a row of a survey, limb by limb, and the nodes that come into it. The carry that a step gives is proved, and then free for the next one."""
+    r, nodes = limbs_unrolled.Region(contract), contract["body"]["nodes"]
+    mac, out, inputs = row["op"] == "mac", [], {}
+    block, starts = row["block"], row["starts"]
+    here = lambda at, name: r.instruction([block, at, starts[0] + at, starts[1] + at if starts[1] >= 0 else -1], name)  # noqa: E731
+    carried: Dict[int, str] = {}  # node -> how it says the carry of the step before
+    if len(row["steps"]) != row["limbs"]:
+        raise UnrolledLimbsRejected("a row without all of its limbs")
+
+    def taken(f: Formula, refs, what: str) -> z.BitVecRef:
+        node, number = r.value(refs)
+        if node is None:
+            return bv(number, 64)
+        inputs.setdefault(node, what)
+        v = f(node)
+        if v.size() not in (64, 128):
+            raise UnrolledLimbsRejected(f"{what} has {v.size()} bits")
+        return extract(63, 0, v)
+
+    for k, step in enumerate(row["steps"]):
+        inside, product = set(), None
+        for at, name in step["body"]:
+            node = here(at, name)
+            inside.add(node)
+            if name == "mul":
+                if product is not None:
+                    raise UnrolledLimbsRejected("a step with two products")
+                product = node
+        x = z.BitVec("c", 64 if mac else 1)
+        known = {node: written(how, x, nodes[node]["w"]) for node, how in carried.items()}
+        assumes: List[z.BoolRef] = []
+        if mac:
+            if product is None or nodes[product]["op"] != "mul" or nodes[product]["w"] != 128:
+                raise UnrolledLimbsRejected("a step without a product of 128 bits")
+            p = z.BitVec("p", 128)
+            assumes.append(z.ULE(p, bv(MAX_PROD_64, 128)))
+            f = Formula(contract, inside, {**known, product: p})
+            one, two = (f(i) for i in nodes[product]["a"])
+            a, m, b = taken(f, step["a"], f"limb {k}"), taken(f, row["mult"], "the multiplier"), taken(f, step["b"], f"limb {k} that is added to")
+            wide = lambda v: z.ZeroExt(64, v)  # noqa: E731
+            out.append((f"{k}/factors", z.Not(z.Or(conj(one == wide(a), two == wide(m)), conj(one == wide(m), two == wide(a))))))
+            c = x if k else taken(f, row["carry"], "the carry")
+            total = wide(b) + p + wide(c)
+            low, high = extract(63, 0, total), extract(127, 64, total)
+        else:
+            f = Formula(contract, inside, known)
+            a, b = taken(f, step["a"], f"limb {k}"), taken(f, step["b"], f"limb {k} that is taken away")
+            if k:
+                c = x
+            elif row["in"]:
+                node, number = r.value(row["carry"])
+                if node is None:
+                    raise UnrolledLimbsRejected(f"a constant borrow {number}")
+                inputs.setdefault(node, "the borrow")
+                v = f(node)
+                c = X.flag_bit(v != 0, 1)
+                out.append((f"{k}/borrow", v != written(row["carry_as"], c, v.size())))
+            else:
+                c = bv(0, 1)
+            total = z.ZeroExt(1, a) - z.ZeroExt(1, b) - z.ZeroExt(64, c)
+            low, high = extract(63, 0, total), extract(64, 64, total)
+        carried = {}
+        for at, name, how in step["lows"]:
+            node = r.instruction(at, name)
+            if how == "low_and":  # and(sum, y): only the limb of the sum is looked at
+                if nodes[node]["op"] != "and":
+                    raise UnrolledLimbsRejected("not an `and`")
+                sums = [i for i in nodes[node]["a"] if i in inside]
+                if len(sums) != 1:
+                    raise UnrolledLimbsRejected("an `and` without the sum")
+                y = f(next(i for i in nodes[node]["a"] if i != sums[0]))
+                out.append((f"{k}/low", conj(*assumes, (f(sums[0]) & y) != (written("low128", low, y.size()) & y))))
+            else:
+                out.append((f"{k}/low", conj(*assumes, f(node) != written(how, low, nodes[node]["w"]))))
+        for at, name, how in step["carries"]:
+            node = r.instruction(at, name)
+            carried[node] = how
+            out.append((f"{k}/carry", conj(*assumes, f(node) != written(how, high, nodes[node]["w"]))))
+        if not carried and k + 1 < row["limbs"]:
+            raise UnrolledLimbsRejected(f"limb {k} gives no carry to the next one")
+    if bool(carried) != bool(row["out"]):
+        raise UnrolledLimbsRejected("the survey is wrong about the last carry")
+    return out, inputs
+
+
+def layout_queries(contract: dict, row: dict) -> List[Tuple[str, z.BoolRef]]:
+    """The kernel in memory gets two pointers and finds the rest by itself. So limb k has to stand 8 k bytes behind the first one, and the result has to go
+    to where the limb came from that is added to. The addresses are taken from the accesses that the contract has for these very values."""
+    r, nodes, effects = limbs_unrolled.Region(contract), contract["body"]["nodes"], contract.get("effects", ())
+    outer = contract.get("function", {}).get("effects", ()) if isinstance(contract.get("function"), dict) else ()
+    arithmetic = {i for i, n in enumerate(nodes) if n["op"] in BINARY or n["op"] in ("gep", "zext", "sext", "trunc")}
+    f, out = Formula(contract, arithmetic, {}, front=True), []
+
+    def loaded(refs, what: str) -> z.BitVecRef:
+        i, _ = r.value(refs)
+        while i is not None and (nodes[i]["op"] in ("zext", "trunc") or nodes[i]["op"] == "livein" and isinstance(contract["live_ins"][nodes[i]["x"]].get("def"), int)):
+            i = nodes[i]["a"][0] if nodes[i]["op"] != "livein" else contract["live_ins"][nodes[i]["x"]]["def"]
+        if i is None or nodes[i]["op"] not in ("load", "oload"):
+            raise UnrolledLimbsRejected(f"the contract does not say where {what} stands")
+        return address((effects if nodes[i]["op"] == "load" else outer)[nodes[i]["x"]], what)
+
+    def address(e: dict, what: str) -> z.BitVecRef:
+        if e.get("bytes") != 8 or e.get("volatile") or e.get("atomic") or not isinstance(e.get("addr"), int):
+            raise UnrolledLimbsRejected(f"{what} is no plain access of 8 bytes")
+        return f(e["addr"])
+
+    first = None
+    for k, step in enumerate(row["steps"]):
+        lows = {r.instruction(at, name) for at, name, _ in step["lows"]}
+        stores = [e for e in effects if e["kind"] == "store" and e.get("value") in lows]
+        if len(stores) != 1:
+            raise UnrolledLimbsRejected(f"limb {k} is stored {len(stores)} times")
+        at = loaded(step["a"], f"limb {k}"), loaded(step["b"], f"limb {k} that is added to"), address(stores[0], f"limb {k} of the result")
+        first = first or at
+        out += [(f"{k}/address-a", at[0] != first[0] + bv(8 * k, 64)), (f"{k}/address-acc", at[1] != first[2] + bv(8 * k, 64)), (f"{k}/address-out", at[2] != first[2] + bv(8 * k, 64))]
+    return out
+
+
+def _poison(contract: dict, rows: Sequence[dict], inputs: Dict[int, str]) -> List[str]:
+    """WD-01 for rows. What the plugin puts in reads each limb, multiplier and carry once: from memory, or it freezes the value before (`fixedNumber`).
+    So a limb that may be undef or poison gives one of the numbers that the program could have got, and that is allowed. Everything else that the gate asks for
+    has to be settled before: pointers, numbers that a row computes on its way, and freezes that the contract does not explain. Gives what is frozen."""
+    ruling = noundef_gate.judge(contract)
+    if not ruling.ok:
+        raise UnrolledLimbsRejected("WD-01 noundef_gate refused: " + "; ".join(ruling.refused[:3]))
+    nodes, allowed, seen = contract["body"]["nodes"], set(inputs), set()
+    open_ = list(inputs)
+    while open_:  # the narrow value inside of an input, and what the front of a loop says about it
+        i = open_.pop()
+        if i in seen:
+            continue
+        seen.add(i)
+        n = nodes[i]
+        if n["op"] in ("zext", "trunc"):
+            open_.append(n["a"][0])
+        elif n["op"] == "livein" and isinstance(contract["live_ins"][n["x"]].get("def"), int):
+            open_.append(contract["live_ins"][n["x"]]["def"])
+    allowed |= seen
+    r, used = limbs_unrolled.Region(contract), set()
+    for row in rows:
+        for step in row["steps"]:
+            for at, name in step["body"]:
+                used |= set(nodes[r.instruction([row["block"], at, row["starts"][0] + at, row["starts"][1] + at if row["starts"][1] >= 0 else -1], name)].get("a", ()))
+    bad = [n for n in ruling.requires if not (n.kind == "initialized" and (set(n.nodes) <= allowed or not set(n.nodes) & used))]
+    if bad:
+        raise UnrolledLimbsRejected("WD-01 noundef_gate requires: " + "; ".join(n.text for n in bad[:3]))
+    return sorted({f"{what}: node {i}, `{nodes[i]['op']}`" for i, what in inputs.items() if not noundef_gate.promised(contract, i)})
+
+
+def _by_shape(region, found: Sequence[dict]) -> dict:
+    """For contracts that were taken without `locs`, and do not say where a value from in front of the loop was made. evis always asks for it. Then the rows are
+    looked for in the contract, as Wave 2C did it, and have to be as many and as wide as the plugin says. That the limbs stand side by side is then the word of the
+    plugin alone. seq.py does not let such an entry into a plan."""
+    if any(row["op"] != "mac" or row["idiom"] != "i128" or row.get("why") for row in found):
+        raise UnrolledLimbsRejected("the contract does not say where values were made (EVIS_CONTRACT_FLAGS without `locs`)")
+    facts = verify_contract_rows(region)
+    if sorted(r["limbs"] for r in facts["rows"]) != sorted(row["limbs"] for row in found):
+        raise UnrolledLimbsRejected("the plugin has found other rows than those in the contract")
+    return {**facts, "rows": [{k: row[k] for k in ("op", "limbs", "in", "out", "mode", "idiom", "source", "slots", "guard")} for row in found], "by_shape": True}
+
+
+def verify_rows(region, found: Sequence[dict]) -> dict:
+    """Both solvers prove for every row of a survey that its instructions compute what the kernel does, the gate of WD-01 has nothing against it, and
+    the plugin would put in the text that `ensure_kernels` proves."""
+    c = region.contract
+    if not c.get("contract_complete"):
+        raise UnrolledLimbsRejected("contract is not complete: " + str((c.get("unaccounted") or [""])[0])[:80])
+    if schema.guarded(c) or schema.has_float(c):
+        raise UnrolledLimbsRejected("contract is guarded or contains floating point")
+    if not found:
+        raise UnrolledLimbsRejected("no rows")
+    queries: Dict[int, Tuple[str, z.BoolRef]] = {}
+    inputs, rows = {}, []
+    for i, row in enumerate(found):
+        if row.get("why"):
+            raise UnrolledLimbsRejected(f"the plugin cannot lower a row: {row['why']}")
+        try:
+            if row["kernel"] != limbs_unrolled.expected_digest(row):
+                raise UnrolledLimbsRejected("the plugin has another text for this row than the one that is proved")
+            asked, more = step_queries(c, row)
+            asked += layout_queries(c, row) if row["mode"] == "memory" else []
+        except limbs_unrolled.Misplaced as e:
+            if not limbs_unrolled.Region(c).located:
+                return _by_shape(region, found)
+            raise UnrolledLimbsRejected(f"row {i} ({row['op']}{row['limbs']}): {e}") from e
+        except solver.Reject as e:
+            raise UnrolledLimbsRejected(f"row {i} ({row['op']}{row['limbs']}): {e}") from e
+        for name, bad in asked:  # equal formulas are one object in Z3, and one question is enough
+            queries.setdefault(bad.get_id(), (f"row{i}/{name}#{len(queries)}", bad))
+        inputs.update((k, v) for k, v in more.items() if k not in inputs)
+        rows.append({k: row[k] for k in ("op", "limbs", "in", "out", "mode", "idiom", "source", "slots", "guard")} | {"queries": len(asked)})
+    frozen = _poison(c, found, inputs)
+    res = solver.conclude("unrolled_rows", lambda: list(queries.values()), budget_ms=BUDGET_MS)
+    if not res.verified:
+        raise UnrolledLimbsRejected(f"rows failed dual-solver proof: bz={res.bitwuzla_status} z3={res.z3_status} {res.details.get('failed') or res.details.get('error') or ''}")
+    return {"rows": rows, "noundef_ok": True, "frozen": frozen, "queries": len(queries)}
 
 
 # -- Cached master kernel proof orchestrator --------------------------------------------------------------------------
@@ -538,6 +865,10 @@ def _prover_digest() -> str:
     return h.hexdigest()
 
 
+ALL_SHAPES = [limbs_unrolled.RowShape("mac", n, i, True) for n in limbs_unrolled.SUPPORTED_WIDTHS for i in (False, True)] + [
+    limbs_unrolled.RowShape("sub", n, i, o) for n in limbs_unrolled.SUPPORTED_WIDTHS for i in (False, True) for o in (False, True)]
+
+
 def _cache_key(tag: str, extra: object) -> str:
     return hashlib.sha256(json.dumps([tag, extra, _prover_digest(), solver.solver_versions()], sort_keys=True).encode()).hexdigest()
 
@@ -545,8 +876,10 @@ def _cache_key(tag: str, extra: object) -> str:
 def ensure_kernels(
     widths: Sequence[int] = limbs_unrolled.SUPPORTED_WIDTHS,
     modes: Sequence[str] = limbs_unrolled.MODES,
+    shapes: Optional[Sequence[limbs_unrolled.RowShape]] = None,
 ) -> dict:
-    """Prove (or recall from cache) MULX lemma, split-carry lemmas, all row kernels, and compositions."""
+    """Prove (or recall from cache) MULX lemma, split-carry lemmas, all row kernels, and compositions. `shapes`: texts of inline
+    assembly that are wanted. None: all of them, for the widths given."""
     limbs_unrolled.extract_plugin_asm()
     summary = []
 
@@ -582,6 +915,14 @@ def ensure_kernels(
             for aliasing in ("disjoint", "same_base"):
                 run_cached(f"row_{n}_{mode}_{aliasing}", k.code_sha256, lambda k=k, n=n, mode=mode, aliasing=aliasing: verify_unrolled_row(k, n, mode, aliasing))
         run_cached(f"comp_{n}", n, lambda n=n: verify_schoolbook_composition(n))
+
+    for s in ALL_SHAPES if shapes is None else shapes:
+        if shapes is None and s.limbs not in widths:
+            continue
+        for registers in (False, True) if limbs_unrolled.fits_registers(s) else (False,):
+            k = limbs_unrolled.synth_row(s, registers)
+            for aliasing in ("disjoint", "same_base"):
+                run_cached(f"{k.symbol}_{aliasing}", [limbs_unrolled.row_text_digest(s), k.code_sha256], lambda k=k, s=s, aliasing=aliasing: verify_shape(k, s, aliasing))
 
     return {"proved": True, "summary": summary}
 
@@ -681,11 +1022,118 @@ def check_adversarial_mutants() -> Dict[str, Tuple[str, str]]:
     return out
 
 
+def row_mutants(s: limbs_unrolled.RowShape) -> Dict[str, str]:
+    """Texts for a row that are wrong in one place, and that an assembler takes"""
+    good, src, n = limbs_unrolled.row_asm(s), s.first_source, s.limbs
+
+    def change(old: str, new: str) -> str:
+        require(good.count(old) == 1, f"{old!r} stands {good.count(old)} times in {s}")
+        return good.replace(old, new)
+    off_by_one = change(f"${src + 2}\n" if s.op == "sub" else f", ${src + 2}\n", f"${src + 1}\n" if s.op == "sub" else f", ${src + 1}\n")
+    if s.op == "sub":
+        out = {"dropped_borrow": change(f"sbb $1, ${src + 1}\n", f"sub $1, ${src + 1}\n"), "added_carry": change(f"sbb $1, ${src + 1}\n", f"adc $1, ${src + 1}\n"),
+               "wrong_flag": change(f"$0, ${src}\n", f"$0, ${src}\ncmp $0, ${src}\n"), "off_by_one_limb": off_by_one}
+        out |= {"borrow_in_ignored": change(f"add ${n}, -1\n", f"add ${n}, 0\n")} if s.carry_in else {}
+        out |= {"borrow_out_dropped": change(f"sbb ${n}, ${n}\n", f"xor ${n}, ${n}\n")} if s.carry_out else {}
+        return out
+    carry, low, zero = f"${n}", f"${n + 1}", f"${n + 2 if n <= 6 else n + 1}"
+    out = {"flags_not_cleared": change(f"xor {zero}, {zero}\n", f"mov {zero}, 0\n"), "wrong_flag": change(f"adox $1, {low}\n", f"adcx $1, {low}\n"),
+           "dropped_carry": change(f"adcx $1, {carry}\n", ""), "last_carry_dropped": change(f"adox {carry}, {zero}\n", ""), "off_by_one_limb": off_by_one}
+    return out | ({"carry_in_ignored": change(f"adcx $0, {carry}\n", "")} if s.carry_in else {})
+
+
+def refute(name: str, build) -> solver.DualSmtResult:
+    """Both solvers are asked, also where a few random numbers would have been enough to see that it is wrong"""
+    began, details = time.perf_counter(), {}
+    try:
+        qs = build()
+        one, two, verdicts = _decide_direct_both_solvers(qs, BUDGET_MS)
+        details = {"queries": len(qs), "verdicts": verdicts}
+    except solver.Reject as why:
+        one = two = "error"
+        details["error"] = str(why)
+    return solver.DualSmtResult(name, one, two, one == two == "unsat", (time.perf_counter() - began) * 1000, details)
+
+
+def early_store(s: limbs_unrolled.RowShape) -> str:
+    """The function around a row, but the highest limb is written before the row has read what it takes. That is only wrong if both areas are the same."""
+    lines = limbs_unrolled.row_wrapper_asm(s).splitlines()
+    first = next(i for i, x in enumerate(lines) if "[rsi" in x)
+    return "\n".join([*lines[:first], f"    mov [rdi + {8 * (s.limbs - 1)}], rdi", *lines[first:]]) + "\n"
+
+
+def shifted_queries(kernel: limbs.LimbKernel, n: int, shift: int = 2) -> List[Tuple[str, z.BoolRef]]:
+    """The kernel in memory with a[] that begins `shift` limbs before y[], so that y[k] is a[k + shift]. The guard in the program never lets that in."""
+    prog, base = I.Program(kernel.code_bytes, text_end=len(kernel.code_bytes)), z.BitVec("base", 64)
+    m, cin = z.BitVecs("m carry_in", 64)
+    bnd = I.Bounded(prog, f"shifted{n}", {X.RDI: base + 8 * shift, X.RSI: base, X.RDX: m, X.RCX: cin}, [I.Region("all", base, 8 * (n + shift), word=8, writable=True)])
+    bnd.opaque_products = True
+    (st,) = bnd.paths()
+    first = lambda k: bnd.start.env.initial("all", 8 * k, 8)  # noqa: E731
+    h, cf, of = cin, z.BoolVal(False), z.BoolVal(False)
+    for k in range(n):
+        p = bnd.multiply(m, first(k))
+        one = X.add_wide(extract(63, 0, p), h, cf)
+        two = X.add_wide(extract(63, 0, one), first(k + shift), of)
+        bnd.claim(f"limb_out_{k}", st, st.env.read("all", 8 * (k + shift), 8) == extract(63, 0, two))
+        h, cf, of = extract(127, 64, p), X.msb(one), X.msb(two)
+    return bnd.queries()
+
+
+def check_row_mutants(shapes: Optional[Sequence[limbs_unrolled.RowShape]] = None) -> Dict[str, Tuple[str, str]]:
+    """Every wrong text of every shape, and what goes wrong with areas that overlap. All have to be ("sat", "sat")."""
+    out = {}
+    for s in ALL_SHAPES if shapes is None else shapes:
+        tag = f"{s.op}{s.limbs}{'_in' * s.carry_in}{'_out' * s.carry_out}"
+        for name, text in row_mutants(s).items():
+            k = limbs.assemble_limb_kernel(f"mutant_{tag}_{name}", limbs_unrolled.row_wrapper_asm(s, text))
+            r = refute(f"{tag}/{name}", lambda k=k, s=s: shape_queries(k, s))
+            out[r.property_name] = (r.bitwuzla_status, r.z3_status)
+        k = limbs.assemble_limb_kernel(f"mutant_{tag}_early_store", early_store(s))
+        apart = verify_shape(k, s)
+        require(apart.verified, f"{tag}: a store that comes too early does no harm if the areas are apart: {apart}")
+        r = refute(f"{tag}/early_store_same_area", lambda k=k, s=s: shape_queries(k, s, "same_base"))
+        out[r.property_name] = (r.bitwuzla_status, r.z3_status)
+        if s.op == "mac" and s.carry_in:
+            r = refute(f"memory{s.limbs}/overlap_by_two", lambda s=s: shifted_queries(limbs_unrolled.synth_unrolled_mem(s.limbs), s.limbs))
+            out[r.property_name] = (r.bitwuzla_status, r.z3_status)
+    return out
+
+
+def survey_mutants(row: dict) -> Dict[str, dict]:
+    """A row of a survey that says something wrong in one place. What the plugin would put in for it is not what the program computes."""
+    def changed(what) -> dict:
+        new = json.loads(json.dumps(row))
+        what(new)
+        return new
+    steps = row["steps"]
+    out = {"limb_of_the_next_step": changed(lambda x: x["steps"][1].update(a=steps[2]["a"]))}
+    if steps[1]["b"] != steps[2]["b"]:
+        out["other_side_of_the_next_step"] = changed(lambda x: x["steps"][1].update(b=steps[2]["b"]))
+    if row["op"] == "mac":
+        out["multiplier_is_a_limb"] = changed(lambda x: x.update(mult=steps[0]["a"]))
+        out["one_comes_in"] = changed(lambda x: x.update(carry=["c1"], **{"in": True}))
+    else:
+        out["sides_exchanged"] = changed(lambda x: [y.update(a=y["b"], b=y["a"]) for y in x["steps"]])
+        other = {"bit": "mask", "mask": "bit", "wide": "bit"}
+        if row["idiom"] != "overflow":  # those borrows are single bits, and have no sign
+            out["borrow_with_the_wrong_sign"] = changed(lambda x: [c.__setitem__(2, other[c[2]]) for y in x["steps"] for c in y["carries"]])
+    return out
+
+
+def check_survey_mutants(contract: dict, row: dict) -> Dict[str, Tuple[str, str]]:
+    out = {}
+    for name, bad in survey_mutants(row).items():
+        r = refute(name, lambda bad=bad: step_queries(contract, bad)[0] + (layout_queries(contract, bad) if bad["mode"] == "memory" else []))
+        out[name] = (r.bitwuzla_status, r.z3_status)
+    return out
+
+
 if __name__ == "__main__":
     res = ensure_kernels()
     for row in res["summary"]:
         print(f"{'proved' if row['proved'] else 'FAILED':7s} {row['name']:54s} q={row['queries']:3d} {row['elapsed_ms']:7.1f} ms")
-    muts = check_adversarial_mutants()
+    muts = check_adversarial_mutants() | check_row_mutants()
     for k, v in muts.items():
         print(f"mutant  {k:32s} -> {v}")
     assert all(v == ("sat", "sat") for v in muts.values()), muts

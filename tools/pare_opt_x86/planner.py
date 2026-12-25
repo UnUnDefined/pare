@@ -416,8 +416,9 @@ NEEDS = {
              ("every load is readable", "proved", "it stays in a page that holds a byte which the loop reads"), ("nothing is written", "proved", "the kernel has no store")],
     "limbs": [("each turn is one step y + x * m + carry", "proved", "both solvers"), ("no data ends the loop", "form", "the loop itself touches every limb that the kernel touches"),
               ("x and y are the same or apart", "guard", "compared before the kernel")],
-    "limbs_unrolled": [("each unrolled N-limb row matches MULX+ADCX+ADOX (N in {4,6,8})", "proved", "limbs_unrolled_proofs.py, both solvers, all 64-bit inputs"),
+    "limbs_unrolled": [("each unrolled row of 3 to 8 limbs computes what MULX+ADCX+ADOX or SUB+SBB do", "proved", "limbs_unrolled_proofs.py, both solvers, all 64-bit inputs"),
                        ("WD-01 noundef/poison gate holds on contract", "proved", "noundef_gate.judge"),
+                       ("a limb that may be undef or poison is one number", "form", "the plugin freezes it, or the row reads it from memory once"),
                        ("x and y are the same or apart for memory-backed rows", "guard", "AA static noalias or runtime apart guard")],
     "hex_decode": [("each turn decodes two digits", "proved", "both solvers"), ("the kernel stops in front of a byte that is no digit", "proved", "the mask of the block"),
                    ("every load is readable", "guard", "a block that would cross into the next page is only read after the rest of this page was all digits"),
@@ -489,20 +490,26 @@ def filled(region, known):
 SECONDS = {"crc_fold": 600}  # for one kernel and one loop, else 30. A new polynomial is proved on the way, once
 
 
+STRAIGHT = ("acyclic_function", "function", "straight_block")  # contracts of code that stands in no loop, in the order in which they are asked
+
+
 def plan_region(job):
-    """(entry, evidence) or (None, {kind: why not}) for one loop. Runs in a process of its own."""
-    contract, tables, print_, kinds, known = job
+    """(entry, evidence) or (None, {kind: why not}) for one loop, or for the rows of one block that stands in no loop. Runs in a process of its own.
+    The job of rows has two things more: the rows, and the block (the header of their loop, or their own)."""
+    contract, tables, print_, kinds, known, rows, block = (*job, None, None)[:7]
     r = regions.RegionContract(contract)
     meta, why = contract["metadata"], {}
-    if not r.usable or contract["kind"] != "loop" or meta.get("header_block") is None:
+    straight = contract["kind"] in STRAIGHT and kinds == ["limbs_unrolled"] and rows
+    if not r.usable or not (contract["kind"] == "loop" or straight) or meta.get("header_block") is None:
         return None, {"": "not a loop with a complete contract"}
+    block = meta["header_block"] if block is None else block
     whole = None
 
     def turn(kind):
         nonlocal whole
         whole = whole or filled(r, known)
         full, facts = whole
-        entry, evidence = KINDS[kind](full, tables) if kind == "scan" else KINDS[kind](full)
+        entry, evidence = KINDS[kind](full, tables) if kind == "scan" else KINDS[kind](full, rows) if kind == "limbs_unrolled" else KINDS[kind](full)
         if facts:
             evidence["lookups"] = facts
         return entry, evidence
@@ -529,8 +536,12 @@ def plan_region(job):
         evidence["preconditions"] = [{"need": n, "status": s, "by": by} for n, s, by in COMMON + NEEDS[kind]]
         evidence.update(region=r.id, contract=r.digest, function=meta["function"], demangled=meta.get("demangled", ""), source=meta.get("source", ""))
         proof = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
-        return {"function": meta["function"], "hook": meta["hook"], "ir": print_, "region": r.id, "header": meta["header_block"], **entry, "proof": proof}, evidence
+        return {"function": meta["function"], "hook": meta["hook"], "ir": print_, "region": r.id, "header": block, **entry, "proof": proof}, evidence
     return None, why
+
+
+def _numbered(job):
+    return job[0], *plan_region(job[1])
 
 
 def surveys(folder):
@@ -560,27 +571,112 @@ def holes(folder):
     return out
 
 
-def make(contracts, survey, workers=2, only=None):
-    """(entries, evidence by proof id, refusals) for all loops in a folder of contracts."""
-    proofs.ensure()  # no kernel is planned unless all of them are proved
-    (prints, tables), open_, jobs, refused = surveys(survey), holes(survey), [], collections.Counter()
-    for c in schema.load(contracts, check=False).contracts:
+def unrolled_rows(folder):
+    """(place in the pipeline, function name) -> the rows of big numbers without a loop of their own that the plugin found. None instead of rows: no survey
+    of this function says anything about them."""
+    out = {}
+    for f in sorted(Path(folder).glob("*.json")):
+        d = json.loads(f.read_text())
+        rows = d.get("unrolled_limbs")
+        for name in d["functions"]:
+            if rows is not None or (d["hook"], name) not in out:
+                out[d["hook"], name] = None if rows is None else rows.get(name, [])
+    return out
+
+
+def _why_not_complete(c):
+    lost = c.get("unaccounted") or [""]
+    return f"the contract is not complete: {json.dumps(lost[0]) if not isinstance(lost[0], str) else lost[0]}"[:200]
+
+
+def _row_jobs(contracts, prints, rows, only, refuse):
+    """One job for every block without a loop around it in which the plugin has found rows. The contract of the whole function covers it, or that of the block."""
+    of = collections.defaultdict(list)
+    for c in contracts:
+        if c["kind"] in STRAIGHT:
+            of[c["metadata"].get("hook"), c["metadata"].get("function")].append(c)
+    for name, found in rows.items():
+        blocks = collections.defaultdict(list)
+        for x in found or ():
+            if x["header"] < 0:
+                blocks[x["block"]].append(x)
+        for block, mine in sorted(blocks.items()):
+            at = {"metadata": {"hook": name[0], "function": name[1], "header_block": block}}
+            if only and not only(at):
+                continue
+            some = sorted((c for c in of[name] if c["kind"] != "straight_block" or c["metadata"].get("header_block") == block), key=lambda c: (not c["contract_complete"], STRAIGHT.index(c["kind"])))
+            if len(prints.get(name, ())) != 1:
+                refuse(at, block, "the function has no single fingerprint", mine)
+            elif not some:
+                refuse(at, block, "no contract covers this block", mine)
+            elif not some[0]["contract_complete"]:
+                refuse(some[0], block, _why_not_complete(some[0]), mine)
+            else:
+                yield some[0], {}, next(iter(prints[name])), ["limbs_unrolled"], {}, mine, block
+
+
+def make(contracts, survey, workers=2, only=None, log=None, rows_only=False):
+    """(entries, evidence by proof id, refusals) for all loops in a folder of contracts, and for the unrolled rows of big numbers, wherever they stand.
+    `log`: a list that gets a line for every loop and every row of big numbers that stays as it is, and why. `rows_only`: nothing but unrolled rows."""
+    if not rows_only:
+        proofs.ensure()  # no kernel is planned unless all of them are proved
+    (prints, tables), open_, rows, jobs, refused = surveys(survey), holes(survey), unrolled_rows(survey), [], collections.Counter()
+
+    def refuse(c, header, why, mine=None, family="limbs_unrolled"):
+        refused[f"{family}: {why}"[:110]] += 1
+        if log is not None:
+            m, widths = c["metadata"], {x["limbs"] for x in mine or ()}
+            line = {"family": family, "hook": m.get("hook"), "module": m.get("module", ""), "function": m.get("function"), "header": header, "source": m.get("source") or "",
+                     "width": widths.pop() if len(widths) == 1 else None, "why": why}
+            if line not in log:  # two modules may have the same function
+                log.append(line)
+
+    found, planned = schema.load(contracts, check=False).contracts, set()
+    for c in found:
         name = c["metadata"].get("hook"), c["metadata"].get("function")
-        if c["kind"] != "loop" or not c["contract_complete"] or (only and not only(c)):
+        if c["kind"] != "loop" or (only and not only(c)):
             continue
-        if len(prints.get(name, ())) != 1:
-            refused["the function has no single fingerprint"] += 1
+        header = c["metadata"].get("header_block")
+        mine = [x for x in rows.get(name) or () if x["header"] == header]
+        planned |= {(name, header)} if mine else set()
+        if not c["contract_complete"]:
+            if mine:
+                refuse(c, header, _why_not_complete(c), mine)
             continue
         kinds = shapes(c)
+        if rows.get(name) is not None and "limbs_unrolled" in kinds and not mine:  # the plugin would find nothing there either
+            kinds.remove("limbs_unrolled")
+            refuse(c, header, "the plugin: products of 128 bits, but no row of 3 to 8 limbs")
+        elif mine and "limbs_unrolled" not in kinds:
+            kinds.append("limbs_unrolled")
+        if rows_only:
+            kinds = [k for k in kinds if k == "limbs_unrolled"]
+        if len(prints.get(name, ())) != 1:
+            refused["the function has no single fingerprint"] += 1
+            if mine:
+                refuse(c, header, "the function has no single fingerprint", mine)
+            continue
         if kinds:
-            mine = {g["name"] for g in c["globals"] if g["bytes"] is None}
-            jobs.append((c, tables, next(iter(prints[name])), kinds, {k: x for k, x in open_.get(name, {}).items() if k in mine}))
+            empty = {g["name"] for g in c["globals"] if g["bytes"] is None}
+            jobs.append((c, tables, next(iter(prints[name])), kinds, {k: x for k, x in open_.get(name, {}).items() if k in empty}, mine or None, header))
         else:
             refused["no kernel for this shape"] += 1
+    for name, some in rows.items():  # rows in a loop that nobody described
+        for header in sorted({x["header"] for x in some or () if x["header"] >= 0 and (name, x["header"]) not in planned}):
+            at = {"metadata": {"hook": name[0], "function": name[1], "header_block": header}}
+            if not only or only(at):
+                refuse(at, header, "no contract covers this loop", [x for x in some if x["header"] == header])
+    jobs += _row_jobs(found, prints, rows, only, refuse)
     entries, evidence = [], {}
-    for entry, more in census.in_processes(plan_region, jobs, workers):
+    seconds, late = census.LOST["pare_opt_x86", "planner", "plan_region"]
+    for n, entry, more in census.in_processes(_numbered, list(enumerate(jobs)), workers, timeout_s=lambda job: seconds(plan_region, job[1]), lost=lambda job, s: (job[0], *late(job[1], s))):
         if entry is None:
-            refused.update(f"{k}: {x}"[:110] for k, x in more.items())
+            c, _, _, _, _, mine, block = jobs[n]
+            for k, x in more.items():
+                if k in ("limbs", "limbs_unrolled"):
+                    refuse(c, block, x, mine, k)
+                else:
+                    refused[f"{k}: {x}"[:110]] += 1
         else:
             entries.append(entry)
             evidence[entry["proof"]] = more
@@ -591,27 +687,22 @@ def make(contracts, survey, workers=2, only=None):
 def make_unrolled(contracts, survey=None, workers=2, only=None, require_survey=False):
     """Plan fixed-width unrolled N-limb rows in BOTH loop and straight-line (acyclic) contracts.
 
-    Returns `(entries, evidence, refused)` where each entry has `kind="limbs"` and `unrolled=1`
-    (plus `limbs` in {4, 6, 8} and `mode` in {"memory", "ssa"}).
-    """
-    from pare_opt_x86 import limbs_unrolled_proofs
+    With a survey this is the part of `make` that is about rows, and nothing else. Without one the rows are looked for in the contracts
+    (multiply-accumulate in 128 bits), which is enough to ask whether they can be proved.
 
-    limbs_unrolled_proofs.ensure_kernels()
-    prints, tables = surveys(survey) if survey is not None else ({}, {})
+    Returns `(entries, evidence, refused)` where each entry has `kind="limbs"` and `unrolled=1`
+    (plus `limbs` in 3..8, or 0 for rows of several widths, and `mode` in {"memory", "ssa"}, or "" for both).
+    """
+    if survey is not None:
+        return make(contracts, survey, workers, only, rows_only=True)
     entries, evidence, refused = [], {}, collections.Counter()
     for c in schema.load(contracts, check=False).contracts:
         if c.get("kind") not in ("loop", "acyclic_function", "function") or not c.get("contract_complete"):
             continue
-        if only and not only(c):
+        if (only and not only(c)) or not limbs_unrolled.has_unrolled_shape(c):
             continue
-        if not limbs_unrolled.has_unrolled_shape(c):
-            continue
-        meta = c["metadata"]
-        r = regions.RegionContract(c)
-        name = meta.get("hook"), meta.get("function")
-        fp = next(iter(prints[name])) if len(prints.get(name, ())) == 1 else meta.get("ir_sha256", "")
-        if not fp and not require_survey and c.get("kind") != "loop":
-            fp = r.digest
+        r, meta = regions.RegionContract(c), c["metadata"]
+        fp = meta.get("ir_sha256", "") or (r.digest if not require_survey and c["kind"] != "loop" else "")
         if not fp:
             refused["the function has no single fingerprint"] += 1
             continue
@@ -623,8 +714,7 @@ def make_unrolled(contracts, survey=None, workers=2, only=None, require_survey=F
         ev["preconditions"] = [{"need": n, "status": s, "by": by} for n, s, by in COMMON + NEEDS["limbs_unrolled"]]
         ev.update(region=r.id, contract=r.digest, function=meta["function"], demangled=meta.get("demangled", ""), source=meta.get("source", ""))
         proof = hashlib.sha256(json.dumps(ev, sort_keys=True).encode()).hexdigest()
-        header = meta.get("header_block") if meta.get("header_block") is not None else 0
-        entries.append({"function": meta["function"], "hook": meta["hook"], "ir": fp, "region": r.id, "header": header, **entry, "proof": proof})
+        entries.append({"function": meta["function"], "hook": meta["hook"], "ir": fp, "region": r.id, "header": meta.get("header_block") or 0, **entry, "proof": proof})
         evidence[proof] = ev
     entries.sort(key=lambda e: (e["function"], e["hook"], e["header"]))
     return entries, evidence, refused

@@ -72,6 +72,12 @@ KERNELS = {
     "copy": Kernel(4, 32, GUARD + 18, 1100, 5, outlined=True),
     "bits": Kernel(45, 32, GUARD + 20, 420, 9),                         # by hand from the source, the kernel is built in IR
 }
+# Unrolled rows of big numbers. They stand where the old code stood: no loop is entered, no turns are counted, nothing is peeled. So a "turn" is all rows of the
+# region, once. What LLVM needs for one limb is measured: the instructions of a function as it is, less those of the same function with its rows in, plus those of the rows.
+# Fitted over 84 functions, 48 of them from bls12_381, with a mean error of 11%, and set a little below the fit. `test_evis_w3_unrolled_limbs.py: Price` looks at it again.
+ROW_LIMB = {("mac", "constant"): 4.8, ("mac", "loads"): 5.7, ("mac", "slots"): 5.7, ("sub", "i128"): 4.2, ("sub", "carry64"): 5.3,
+            ("sub", "overflow"): 1.0}  # LLVM makes `sbb` of llvm.usub.with.overflow by itself, and there is nothing to win
+ROW_CALL, ROW_GUARD = 5, 5  # a row in memory is a leaf function: call, three moves for what it gets, return. And the question whether two areas are apart
 CLASS = {"low": (8, 208), "high": (8, 207), "full": (15, 285), "eq1": (3, 184), "eq2": (5, 192), "eq3": (7, 200), "range": (5, 193), "sign": (2, 180), "nib": (4, 189),
          "rows": (11, 285)}  # class of bytes -> (instructions for 32 bytes, bytes of kRun with it)
 SCAN_SIZE = {"low": 208, "high": 205, "full": 247, "eq1": 132, "eq2": 156, "eq3": 180, "range": 159, "sign": 120}
@@ -276,6 +282,38 @@ def _candidate(e, engine, kind, hook, params, cost, loop, evidence):
     return OptCandidate(engine, kind, evidence.get("module", ""), e["function"], hook, e["ir"], e["header"], e["region"], str(evidence.get("contract", "")), params, cost, e["proof"], evidence, loop)
 
 
+def row_cost(rows):
+    """What unrolled rows cost as they are and as kernels, from the lines that the planner has proved (`rows` in its evidence). Nothing is paid once and for all: entry 0.
+    The kernels take the place of the old code, so what grows is only the difference, and that is negative. A row in memory is a call each time."""
+    before = after = helper = 0.0
+    for r in rows:
+        n, sub = r["limbs"], r["op"] == "sub"
+        if r["mode"] == "memory":
+            before += 6 * n - (0 if r["in"] else 4)
+            after += 4 * n + 4 + ROW_CALL + (ROW_GUARD if r["guard"] else 0)
+            helper = max(helper, 6 * (4 * n + 5))
+            continue
+        before += ROW_LIMB[r["op"], r["idiom"] if sub else r["source"]] * n + (r["in"] + r["out"] if r["idiom"] == "overflow" else 0)
+        after += (n + r["in"] + r["out"] if sub else 3 * n + 2 + r["in"] + (n > 6)) + r["slots"]
+    size = round(after * BYTES_PER_INSTRUCTION)
+    return CostVector(before, after, 0, 0, 1, size, helper > 0, short_exit_uops=0, inline_bytes=max(0, round((after - before) * BYTES_PER_INSTRUCTION)), helper_bytes=round(helper))
+
+
+def _rows(path, e, loops, evidence):
+    """The candidate for an entry of `pare_opt_x86/limbs_unrolled.py`"""
+    at, rows = (e["function"], e["hook"], e["header"]), evidence.get("rows")
+    if not rows:
+        raise AdapterError(f"{path}: no rows for {e['function']}: the .proofs.json is missing")
+    if any(k not in r for r in rows for k in ("op", "limbs", "in", "out", "mode", "idiom", "source", "slots", "guard")):
+        raise AdapterError(f"{path}: {e['function']}: a row without what it costs")
+    if loops.contract(*at) is not None:  # inside of a turn, and how many turns there are makes no difference to it
+        facts = dataclasses.replace(loops.facts(*at, data_exit=False), max_turns=None, data_dependent_exit=False)
+    else:  # in no loop. The first block runs once in every call. How often another one does, nobody has said
+        facts = LoopFacts(data_dependent_exit=False, depth=1, function_loops=loops.count[at[:2]], llvm_vectorized=False, **({"header_freq_milli": 1000, "backedge_ppm": 0} if e["header"] == 0 else {}))
+    params = {"unrolled": True, "limbs": int(e["limbs"]), **({"mode": e["mode"]} if e.get("mode") else {}), "min": e["min"]}
+    return _candidate(e, "evis_seq", "limbs", _HOOK[e["hook"]], params, row_cost(rows), facts, evidence)
+
+
 def from_x86(path, loops=NOTHING):
     plan, proofs, out = _sealed(path), _evidence(path), []
     for e in plan["entries"]:
@@ -290,6 +328,9 @@ def from_x86(path, loops=NOTHING):
             cost = CostVector(scalar, (SEARCH_LOOP + n) / 32, GUARD + SEARCH_ENTRY + n + rows, e["peel"], e["min"], (STUB if apart else SCAN_SIZE[e["class"]]) + _copies(e["peel"], scalar), apart,
                               short_exit_uops=_front(LENGTH_TEST, facts, apart), **_bytes(apart, SCAN_SIZE[e["class"]], _copies(e["peel"], scalar)), has_runtime_backoff=bool(more))
             params = {"loads": _list(e["loads"]), "class": e["class"], "tables": e["tables"], "every_turn": e["every_turn"], "peel": e["peel"], "min": e["min"], **more, **({"entry": e["entry"]} if "entry" in e else {})}
+        elif kind == "limbs" and e.get("unrolled"):
+            out.append(_rows(path, e, loops, proofs.get(e["proof"], {})))
+            continue
         elif kind in KERNELS:
             k = KERNELS[kind]
             wide = len(_list(e["loads"])) if kind == "crc_fold" else 1  # bytes in a turn
