@@ -95,6 +95,7 @@ api! {
     LLVMSetSection(Handle,Str);
     LLVMIsAInstruction(Handle) -> Handle;
     LLVMIsACallInst(Handle) -> Handle;
+    LLVMIsAInvokeInst(Handle) -> Handle;
     LLVMGetCalledValue(Handle) -> Handle;
     LLVMGetNumArgOperands(Handle) -> c_uint;
     LLVMGetFirstUse(Handle) -> Handle;
@@ -124,14 +125,13 @@ impl Api {
         let dir = Path::new(std::str::from_utf8(&out.stdout)?.trim()).join("lib");
         let mut paths = Vec::new();
         for entry in fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if path
+            let entry = entry?;
+            if entry
                 .file_name()
-                .unwrap()
                 .as_encoded_bytes()
                 .starts_with(b"libLLVM.so.")
             {
-                paths.push(path.canonicalize()?);
+                paths.push(entry.path().canonicalize()?);
             }
         }
         paths.sort();
@@ -144,10 +144,11 @@ impl Api {
         unsafe {
             let handle = dlopen(name.as_ptr(), 2); // RTLD_NOW, local
             if handle.is_null() {
-                return Err(CStr::from_ptr(dlerror())
-                    .to_string_lossy()
-                    .into_owned()
-                    .into());
+                let reason = dlerror();
+                if reason.is_null() {
+                    return Err("could not load rustc LLVM".into());
+                }
+                return Err(CStr::from_ptr(reason).to_string_lossy().into_owned().into());
             }
             let api = Self::load(handle)?;
             // Distinct rustc locals can share a 1024-byte prefix.
@@ -452,8 +453,11 @@ impl Module<'_> {
                         {
                             let mut len = 0;
                             let data = (a.LLVMGetAsString)(init, &mut len);
-                            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), len);
-                            if bytes.ends_with(&[0]) && !bytes[..len - 1].contains(&0) {
+                            if len > 0
+                                && std::slice::from_raw_parts(data.cast::<u8>(), len)
+                                    .strip_suffix(&[0])
+                                    .is_some_and(|s| !s.contains(&0))
+                            {
                                 continue;
                             }
                         }
@@ -466,12 +470,26 @@ impl Module<'_> {
     }
 
     fn has_relocation(&self, init: Handle) -> bool {
+        // Constant expressions are shared DAGs. Walk each handle at most once,
+        // stopping at references to globals rather than following their definitions.
         let a = self.api;
-        unsafe {
-            !(a.LLVMIsAGlobalValue)(init).is_null()
-                || (0..(a.LLVMGetNumOperands)(init))
-                    .any(|i| self.has_relocation((a.LLVMGetOperand)(init, i as u32)))
+        let mut pending = vec![init];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(value) = pending.pop() {
+            if !seen.insert(value) {
+                continue;
+            }
+            // SAFETY: all operands belong to this live, unmodified module.
+            unsafe {
+                if !(a.LLVMIsAGlobalValue)(value).is_null() {
+                    return true;
+                }
+                for i in 0..(a.LLVMGetNumOperands)(value) {
+                    pending.push((a.LLVMGetOperand)(value, i as u32));
+                }
+            }
         }
+        false
     }
 
     // `asm` prints the assembly that the same flags would have encoded. The machine-code
@@ -491,7 +509,9 @@ impl Module<'_> {
         // including LSDA/jump table sections and non-relaxable GOTPCREL.
         // Never use a system LLVM. An isolated copy of the matching tool
         // can be placed in pare-tools/ beside pare-llvm when rustup is read-only.
-        let lib = LLVM_LIB.get().unwrap();
+        let lib = LLVM_LIB
+            .get()
+            .ok_or("rustc LLVM library path unavailable")?;
         let bundled = lib.join("rustlib/x86_64-unknown-linux-gnu/bin/llc");
         let local = env::current_exe()?.with_file_name("pare-tools").join("llc");
         if let Some(llc) = [bundled, local].iter().find(|p| p.is_file()) {
@@ -526,7 +546,11 @@ impl Module<'_> {
                     (a.LLVMGetBufferStart)(buf).cast(),
                     (a.LLVMGetBufferSize)(buf),
                 );
-                let result = child.stdin.take().unwrap().write_all(data);
+                let result = child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("missing llc input pipe"))
+                    .and_then(|mut pipe| pipe.write_all(data));
                 (a.LLVMDisposeMemoryBuffer)(buf);
                 result
             };
@@ -565,4 +589,28 @@ fn malformed_ir_is_an_error() -> Result<()> {
         assert!(api.parse(ir.replace(old, new).as_bytes()).is_err(), "{new}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relocations_in_shared_constants() -> Result<()> {
+        let api = Api::open()?;
+        let module = api.parse(
+            br#"target triple = "x86_64-unknown-linux-gnu"
+            @plain = constant [2 x {i32,i32}] [{i32,i32} {i32 1,i32 2}, {i32,i32} {i32 1,i32 2}]
+            @refs = constant [2 x ptr] [ptr @plain, ptr @plain]
+        "#,
+        )?;
+        // SAFETY: both globals and their initializers are owned by module.
+        unsafe {
+            let plain = (api.LLVMGetFirstGlobal)(module.raw);
+            let refs = (api.LLVMGetNextGlobal)(plain);
+            assert!(!module.has_relocation((api.LLVMGetInitializer)(plain)));
+            assert!(module.has_relocation((api.LLVMGetInitializer)(refs)));
+        }
+        Ok(())
+    }
 }

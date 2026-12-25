@@ -8,9 +8,18 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 if __name__ == "__main__":  # a process that a planner starts loads this file too, under another name
     python = os.environ.get("EVIS_PYTHON")
     name = os.environ.pop("EVIS_CC_NAME", None) or os.path.basename(sys.argv[0])
-    if python and os.path.realpath(python) != os.path.realpath(sys.executable) and "EVIS_PYTHON_SET" not in os.environ:
+    # A venv can link to the current executable but use different packages.
+    if python and os.path.abspath(python) != os.path.abspath(sys.executable) and "EVIS_PYTHON_SET" not in os.environ:
         os.environ.update(EVIS_PYTHON_SET="1", EVIS_CC_NAME=name)
-        os.execv(python, [python, os.path.realpath(__file__), *sys.argv[1:]])
+        try:
+            os.execvp(python, [python, os.path.realpath(__file__), *sys.argv[1:]])
+        except OSError as error:
+            print(f"{os.path.basename(sys.argv[0])}: {error}", file=sys.stderr)
+            sys.exit(127 if isinstance(error, FileNotFoundError) else 126)
     from evis_cli.cc import main
 
-    sys.exit(main(sys.argv[1:], cxx=name.endswith("++")))
+    status = main(sys.argv[1:], cxx=name.endswith("++"))
+    # subprocess returns -N for a child terminated by signal N.
+    if isinstance(status, int) and status < 0:
+        status = 128 - status
+    sys.exit(status)

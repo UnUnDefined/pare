@@ -178,7 +178,7 @@ impl U256 {
         (q, r)
     }
 
-    /// A decimal number, with or without a sign, modulo 2^256.
+    /// A decimal magnitude that fits in 256 bits, negated modulo 2^256 if signed.
     pub fn parse(s: &[u8]) -> Option<U256> {
         let (minus, digits) = match s {
             [b'-', rest @ ..] => (true, rest),
@@ -196,9 +196,16 @@ impl U256 {
                 }
                 v = v * 10 + (d - b'0') as u64;
             }
-            r = r
-                .mul(U256::from(10u64.pow(part.len() as u32)))
-                .add(U256::from(v));
+            let scale = 10u128.pow(part.len() as u32);
+            let mut carry = v as u128;
+            for limb in &mut r.0 {
+                let product = *limb as u128 * scale + carry;
+                *limb = product as u64;
+                carry = product >> 64;
+            }
+            if carry != 0 {
+                return None;
+            }
         }
         Some(if minus { r.neg() } else { r })
     }
@@ -278,6 +285,12 @@ mod tests {
     fn decimal() {
         let s = b"115792089237316195423570985008687907853269984665640564039457584007913129639935";
         assert_eq!(U256::parse(s), Some(U256::mask(256)));
+        assert_eq!(
+            U256::parse(
+                b"115792089237316195423570985008687907853269984665640564039457584007913129639936"
+            ),
+            None
+        );
         assert_eq!(U256::parse(b"-1"), Some(U256::mask(256)));
         assert_eq!(
             U256::parse(b"340282366920938463463374607431768211456"),

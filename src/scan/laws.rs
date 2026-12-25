@@ -334,9 +334,9 @@ pub fn find(
             for lane in 0..LANES {
                 bench.set(&states[i], lane, tried[lane / PER_ROW * PER_ROW + OWN]);
             }
-            let mut old = saved.iter();
-            for k in states[i].after.iter().flat_map(|&s| program.output(s)) {
-                bench.planes[k] = *old.next().expect("saved in the same order");
+            let changed = states[i].after.iter().flat_map(|&s| program.output(s));
+            for (k, &old) in changed.zip(&saved) {
+                bench.planes[k] = old;
             }
         }
         // Everything read from memory changes at once.
@@ -828,48 +828,52 @@ impl Bench<'_, '_, '_> {
 
 /// Strongly connected parts of a graph given by what each depends on, each part in rising order.
 fn components(needs: &[Vec<bool>]) -> Vec<Vec<usize>> {
-    struct Search<'a> {
-        needs: &'a [Vec<bool>],
-        index: Vec<usize>, // 0: not visited
-        low: Vec<usize>,
-        stack: Vec<usize>,
-        out: Vec<Vec<usize>>,
-        count: usize,
-    }
-    fn visit(s: &mut Search, v: usize) {
-        s.count += 1;
-        (s.index[v], s.low[v]) = (s.count, s.count);
-        s.stack.push(v);
-        for u in (0..s.needs.len()).filter(|&u| s.needs[v][u]) {
-            if s.index[u] == 0 {
-                visit(s, u);
-                s.low[v] = s.low[v].min(s.low[u]);
-            } else if s.stack.contains(&u) {
-                s.low[v] = s.low[v].min(s.index[u]);
+    // Iterative Tarjan search. Each frame holds the next edge to examine.
+    let n = needs.len();
+    let (mut index, mut low) = (vec![0; n], vec![0; n]);
+    let mut active = vec![false; n];
+    let (mut stack, mut frames, mut out) = (vec![], vec![], vec![]);
+    let mut count = 0;
+    for root in 0..n {
+        if index[root] != 0 {
+            continue;
+        }
+        frames.push((root, 0));
+        while let Some((v, next)) = frames.pop() {
+            if index[v] == 0 {
+                count += 1;
+                index[v] = count;
+                low[v] = count;
+                active[v] = true;
+                stack.push(v);
+            }
+            if let Some(u) = (next..n).find(|&u| needs[v][u]) {
+                frames.push((v, u + 1));
+                if index[u] == 0 {
+                    frames.push((u, 0));
+                } else if active[u] {
+                    low[v] = low[v].min(index[u]);
+                }
+                continue;
+            }
+            if low[v] == index[v] {
+                let mut part = vec![];
+                while let Some(u) = stack.pop() {
+                    active[u] = false;
+                    part.push(u);
+                    if u == v {
+                        break;
+                    }
+                }
+                part.sort_unstable();
+                out.push(part);
+            }
+            if let Some(&(parent, _)) = frames.last() {
+                low[parent] = low[parent].min(low[v]);
             }
         }
-        if s.low[v] == s.index[v] {
-            let at = s.stack.iter().position(|&u| u == v).unwrap_or(0);
-            let mut part = s.stack.split_off(at);
-            part.sort_unstable();
-            s.out.push(part);
-        }
     }
-    let n = needs.len();
-    let mut s = Search {
-        needs,
-        index: vec![0; n],
-        low: vec![0; n],
-        stack: vec![],
-        out: vec![],
-        count: 0,
-    };
-    for v in 0..n {
-        if s.index[v] == 0 {
-            visit(&mut s, v);
-        }
-    }
-    s.out
+    out
 }
 
 #[cfg(test)]
@@ -1037,5 +1041,22 @@ mod tests {
         let mut found = components(&edges(5, &[(0, 1), (1, 2), (2, 0), (3, 3), (4, 0)]));
         found.sort();
         assert_eq!(found, [vec![0, 1, 2], vec![3], vec![4]]);
+    }
+
+    #[test]
+    fn deep_component_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let n = 1024;
+                let mut cycle = vec![vec![false; n]; n];
+                for (i, row) in cycle.iter_mut().enumerate() {
+                    row[(i + 1) % n] = true;
+                }
+                assert_eq!(components(&cycle), vec![(0..n).collect::<Vec<_>>()]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

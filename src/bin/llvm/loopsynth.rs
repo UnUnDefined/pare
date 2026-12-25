@@ -9,7 +9,7 @@ pub fn validate(module: &Module, ir: &[u8], expected: &str, vector: bool) -> Res
         return Err(format!("{family} translated IR digest mismatch").into());
     }
     let api = module.api;
-    let mut count = 0;
+    let mut called = false;
     // SAFETY: The module owns the function, use and instruction handles.
     // No mutations occur during traversal.
     unsafe {
@@ -59,12 +59,18 @@ pub fn validate(module: &Module, ir: &[u8], expected: &str, vector: bool) -> Res
                 if (api.LLVMIsAInstruction)(inst).is_null() {
                     return Err(format!("indirect {family} leaf use").into());
                 }
+                let direct = !(api.LLVMIsACallInst)(inst).is_null()
+                    || (!vector && !(api.LLVMIsAInvokeInst)(inst).is_null());
+                // The callee is the final operand. Passing the leaf as data,
+                // even to the same call, would let an unchecked caller use it.
+                if !direct
+                    || (api.LLVMGetCalledValue)(inst) != leaf
+                    || (0..(api.LLVMGetNumOperands)(inst) - 1)
+                        .any(|i| (api.LLVMGetOperand)(inst, i as u32) == leaf)
+                {
+                    return Err(format!("indirect {family} call").into());
+                }
                 if vector {
-                    if (api.LLVMIsACallInst)(inst).is_null()
-                        || (api.LLVMGetCalledValue)(inst) != leaf
-                    {
-                        return Err("indirect CEGIS call".into());
-                    }
                     // All live certificates are for one exact group. A store
                     // takes two pointers, a read takes one and may have a
                     // trailing zero-extended i8 parameter.
@@ -106,13 +112,63 @@ pub fn validate(module: &Module, ir: &[u8], expected: &str, vector: bool) -> Res
                         return Err(format!("{family} caller lacks +{feat}").into());
                     }
                 }
-                count += 1;
+                called = true;
                 usage = (api.LLVMGetNextUse)(usage);
             }
         }
     }
-    if count == 0 {
+    if !called {
         return Err(format!("missing {family} call").into());
     }
     module.verify()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Api;
+
+    #[test]
+    fn leaf_must_be_called_directly_by_an_enabled_function() -> Result<()> {
+        let api = Api::open()?;
+        for (body, features, ok) in [
+            (
+                "call void @__pare_ls_adx_add_carry(ptr null)",
+                "+adx,+bmi2",
+                true,
+            ),
+            (
+                "call void @__pare_ls_adx_add_carry(ptr null)",
+                "+adx,-bmi2",
+                false,
+            ),
+            (
+                "store ptr @__pare_ls_adx_add_carry, ptr %dest",
+                "+adx,+bmi2",
+                false,
+            ),
+            (
+                "call void @__pare_ls_adx_add_carry(ptr @__pare_ls_adx_add_carry)",
+                "+adx,+bmi2",
+                false,
+            ),
+        ] {
+            let ir = format!(
+                r#"target triple = "x86_64-unknown-linux-gnu"
+                declare void @__pare_ls_adx_add_carry(ptr)
+                define void @f(ptr %dest) "target-features"="{features}" {{
+                    {body}
+                    ret void
+                }}"#
+            );
+            let ir = ir.as_bytes();
+            let module = api.parse(ir)?;
+            assert_eq!(
+                validate(&module, ir, &sha256::sha256_hex(ir), false).is_ok(),
+                ok,
+                "{body}"
+            );
+        }
+        Ok(())
+    }
 }
