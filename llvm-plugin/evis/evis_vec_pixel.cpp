@@ -300,11 +300,11 @@ struct Walk {
     if (I && L.contains(I) && !(isa<PHINode>(I) && I->getParent() == L.getHeader()))
       return Known.lookup(V); // unknown when the turn did not pass it
     if (V->getType()->isPointerTy()) { // addresses of places on the stack are often computed in front of the loop
-      APInt Off(64, 0);
+      APInt Off(DL.getIndexTypeSizeInBits(V->getType()), 0);
       Value *Base = V->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/true);
       if (isa<AllocaInst>(Base)) {
         Lin R = Lin::of(Base, 64);
-        R.C = Off;
+        R.C = Off.sextOrTrunc(64);
         return Val::linear(R);
       }
     }
@@ -349,7 +349,13 @@ private:
       return {};
     Val R = A;
     R.Kind = And ? Val::All : Val::Any;
-    R.Tests.append(B.Tests.begin(), B.Tests.end());
+    for (const Exit &E : B.Tests) {
+      if (is_contained(R.Tests, E))
+        continue;
+      if (R.Tests.size() >= 64)
+        return {};
+      R.Tests.push_back(E);
+    }
     return R;
   }
 
@@ -359,7 +365,7 @@ private:
       return {};
     SmallMapVector<Value *, APInt, 4> Var;
     APInt Off(64, 0);
-    if (!G.collectOffset(DL, 64, Var, Off))
+    if (!G.getType()->isPointerTy() || !G.collectOffset(DL, 64, Var, Off))
       return {};
     Lin R = Base.L;
     R.C += Off;
@@ -456,7 +462,8 @@ private:
 
   bool inside(Place P, uint64_t Size) const {
     auto All = P.first->getAllocationSize(DL);
-    return All && !All->isScalable() && P.second >= 0 && uint64_t(P.second) + Size <= All->getFixedValue();
+    return All && !All->isScalable() && P.second >= 0 && All->getFixedValue() <= uint64_t(INT64_MAX) && Size <= All->getFixedValue() &&
+           uint64_t(P.second) <= All->getFixedValue() - Size;
   }
 
   bool load(LoadInst &I) {
@@ -470,10 +477,12 @@ private:
       Loads.push_back({&I, A.L, Count++, nullptr});
       return true;
     }
-    uint64_t Size = DL.getTypeStoreSize(I.getType());
     unsigned W = widthOf(I.getType());
     Stack.insert(P->first);
-    if (!W || W != 8 * Size || !inside(*P, Size) || meets(*P, Size))
+    if (!W)
+      return fail("a load of part of what is on the stack");
+    uint64_t Size = DL.getTypeStoreSize(I.getType());
+    if (W != 8 * Size || !inside(*P, Size) || meets(*P, Size))
       return fail("a load of part of what is on the stack");
     if (auto It = Cells.find(*P); It != Cells.end()) {
       FromStack[&I] = It->second;
@@ -504,9 +513,12 @@ private:
       return true;
     }
     Type *T = I.getValueOperand()->getType();
-    uint64_t Size = DL.getTypeStoreSize(T);
+    unsigned W = widthOf(T);
     Stack.insert(P->first);
-    if (!widthOf(T) || widthOf(T) != 8 * Size || !inside(*P, Size) || meets(*P, Size))
+    if (!W)
+      return fail("a store over part of what is on the stack");
+    uint64_t Size = DL.getTypeStoreSize(T);
+    if (W != 8 * Size || !inside(*P, Size) || meets(*P, Size))
       return fail("a store over part of what is on the stack");
     for (auto &[Q, C] : First)
       if (Q.first == P->first && !(Q.second == P->second && C.Size == Size) && Q.second < P->second + int64_t(Size) && P->second < Q.second + int64_t(C.Size))
@@ -648,7 +660,11 @@ public:
 
 // The same rules as in tools/pare_opt_pixel/refit.py, written a second time. Both must give the same text for the same loop.
 using Int = __int128;
-constexpr Int kHuge = Int(1) << 100;
+constexpr Int kHuge = Int(1) << 100, kLim = Int(1) << 126;
+
+bool safeAdd(Int A, Int B, Int &R) { return !__builtin_add_overflow(A, B, &R) && R >= -kLim && R <= kLim; }
+bool safeSub(Int A, Int B, Int &R) { return !__builtin_sub_overflow(A, B, &R) && R >= -kLim && R <= kLim; }
+bool safeMul(Int A, Int B, Int &R) { return !__builtin_mul_overflow(A, B, &R) && R >= -kLim && R <= kLim; }
 
 std::string str(Int X) {
   if (X == 0)
@@ -675,9 +691,20 @@ using AtomP = std::shared_ptr<const Atom>;
 struct Form { // C + the sum of factor * atom, exact
   Int C = 0;
   std::vector<std::pair<AtomP, Int>> T; // sorted by the text of the atoms, no zeros
+  bool Bad = false;
   std::string text() const;
-  std::pair<Int, Int> span() const;
+  std::pair<Int, Int> span(bool &Ov) const;
+  std::pair<Int, Int> span() const {
+    bool Ov = false;
+    return span(Ov);
+  }
 };
+
+Form badForm() {
+  Form F;
+  F.Bad = true;
+  return F;
+}
 
 struct Atom {
   enum { Input, Floor, Clamp } Kind;
@@ -687,23 +714,46 @@ struct Atom {
   Form F = {};
   Int D = 1, Lo = 0, Hi = 0;
   std::string Text = {};
+  std::pair<Int, Int> Bounds = {0, 0};
+  unsigned Depth = 0;
+  bool Bad = false;
 
   void name() {
-    if (Kind == Input)
+    if (Kind == Input) {
+      Bounds = Wide ? std::pair<Int, Int>(-32768, 32767) : std::pair<Int, Int>(0, 255);
+      Depth = 0;
       Text = (Twine(Wide ? "i16:" : "u8:") + Twine(Group) + "." + Twine(At)).str();
-    else if (Kind == Floor)
+      return;
+    }
+    if (F.Bad || F.T.size() > 64 || (Kind == Floor && D <= 0)) {
+      Bad = true;
+      return;
+    }
+    unsigned Deep = 0;
+    for (auto &[A, K] : F.T)
+      Deep = std::max(Deep, A->Depth);
+    Depth = Deep + 1;
+    if (Depth > 32) {
+      Bad = true;
+      return;
+    }
+    bool Ov = false;
+    auto [A, B] = F.span(Ov);
+    if (Ov) {
+      Bad = true;
+      return;
+    }
+    if (Kind == Floor) {
+      Bounds = {floorDiv(A, D), floorDiv(B, D)};
       Text = "[" + F.text() + "]/" + str(D);
-    else
+    } else {
+      Bounds = {std::min(std::max(A, Lo), Hi), std::min(std::max(B, Lo), Hi)};
       Text = "<" + F.text() + "|" + str(Lo) + "|" + str(Hi) + ">";
+    }
+    if (Text.size() > 8192)
+      Bad = true, Text.clear();
   }
-  std::pair<Int, Int> span() const {
-    if (Kind == Input)
-      return Wide ? std::pair<Int, Int>(-32768, 32767) : std::pair<Int, Int>(0, 255);
-    auto [A, B] = F.span();
-    if (Kind == Floor)
-      return {floorDiv(A, D), floorDiv(B, D)};
-    return {std::min(std::max(A, Lo), Hi), std::min(std::max(B, Lo), Hi)};
-  }
+  std::pair<Int, Int> span() const { return Bounds; }
 };
 
 std::string Form::text() const {
@@ -712,34 +762,63 @@ std::string Form::text() const {
     S += " + " + str(K) + "*" + A->Text;
   return S;
 }
-std::pair<Int, Int> Form::span() const {
+std::pair<Int, Int> Form::span(bool &Ov) const {
+  if (Bad) {
+    Ov = true;
+    return {0, 0};
+  }
   Int L = C, H = C;
   for (auto &[A, K] : T) {
+    if (A->Bad) {
+      Ov = true;
+      return {0, 0};
+    }
     auto [X, Y] = A->span();
-    L += std::min(K * X, K * Y), H += std::max(K * X, K * Y);
+    Int P, Q;
+    if (!safeMul(K, X, P) || !safeMul(K, Y, Q) || !safeAdd(L, std::min(P, Q), L) || !safeAdd(H, std::max(P, Q), H)) {
+      Ov = true;
+      return {0, 0};
+    }
   }
   return {L, H};
 }
 
 Form form(Int C, const std::vector<std::pair<AtomP, Int>> &Terms) {
+  if (C < -kLim || C > kLim)
+    return badForm();
   std::map<std::string, std::pair<AtomP, Int>> M;
   for (auto &[A, K] : Terms) {
+    if (A->Bad)
+      return badForm();
     auto &X = M[A->Text];
     X.first = A;
-    X.second += K;
+    if (!safeAdd(X.second, K, X.second))
+      return badForm();
   }
   Form F;
   F.C = C;
   for (auto &[S, X] : M)
-    if (X.second)
+    if (X.second) {
+      if (F.T.size() >= 64)
+        return badForm();
       F.T.push_back(X);
+    }
   return F;
 }
 Form plus(const Form &A, const Form &B, Int K = 1) {
+  if (A.Bad || B.Bad)
+    return badForm();
   auto T = A.T;
-  for (auto &[X, Q] : B.T)
-    T.push_back({X, K * Q});
-  return form(A.C + K * B.C, T);
+  for (auto &[X, Q] : B.T) {
+    Int P;
+    if (!safeMul(K, Q, P))
+      return badForm();
+    T.push_back({X, P});
+  }
+  Int BC, C;
+  if (!safeMul(K, B.C, BC) || !safeAdd(A.C, BC, C))
+    return badForm();
+  return form(C, T);
 }
 Form times(const Form &A, Int K) { return plus(Form(), A, K); }
 Form constant(Int C) {
@@ -749,12 +828,16 @@ Form constant(Int C) {
 }
 Form of(Atom A) {
   A.name();
+  if (A.Bad)
+    return badForm();
   Form F;
   F.T.push_back({std::make_shared<const Atom>(std::move(A)), 1});
   return F;
 }
 
 Form floorOf(const Form &F, Int D) {
+  if (F.Bad || D <= 0 || D > kHuge)
+    return badForm();
   if (D == 1)
     return F;
   AtomP Inner;
@@ -763,7 +846,7 @@ Form floorOf(const Form &F, Int D) {
   for (auto &[A, K] : F.T)
     if (A->Kind == Atom::Floor)
       ++Floors, Inner = A, Factor = K;
-  if (Floors == 1 && Factor == 1) {
+  if (Floors == 1 && Factor == 1 && Inner->D <= kHuge / D) {
     Form Rest = F;
     erase_if(Rest.T, [&](auto &X) { return X.first == Inner; });
     return floorOf(plus(Inner->F, Rest, Inner->D), Inner->D * D);
@@ -780,9 +863,13 @@ Form floorOf(const Form &F, Int D) {
   Left.C = floorDiv(Left.C, G);
   for (auto &X : Left.T)
     X.second /= G;
-  auto [A, B] = Left.span();
+  bool Ov = false;
+  auto [A, B] = Left.span(Ov);
+  if (Ov)
+    return badForm();
   if (floorDiv(A, D / G) == floorDiv(B, D / G)) {
-    Out.C += floorDiv(A, D / G);
+    if (!safeAdd(Out.C, floorDiv(A, D / G), Out.C))
+      return badForm();
     return Out;
   }
   Atom X{Atom::Floor};
@@ -791,14 +878,21 @@ Form floorOf(const Form &F, Int D) {
 }
 
 Form clampOf(const Form &F, Int Lo, Int Hi) {
+  if (F.Bad)
+    return badForm();
   if (F.T.size() == 1 && F.T[0].second == 1 && F.T[0].first->Kind == Atom::Clamp) {
     const Atom &A = *F.T[0].first;
-    Int X = A.Lo + F.C, Y = A.Hi + F.C;
+    Int X, Y, GC;
+    if (!safeAdd(A.Lo, F.C, X) || !safeAdd(A.Hi, F.C, Y) || !safeAdd(A.F.C, F.C, GC))
+      return badForm();
     Form G = A.F;
-    G.C += F.C;
+    G.C = GC;
     return clampOf(G, std::min(std::max(X, Lo), Hi), std::max(std::min(Y, Hi), Lo));
   }
-  auto [X, Y] = F.span();
+  bool Ov = false;
+  auto [X, Y] = F.span(Ov);
+  if (Ov)
+    return badForm();
   if (X >= Lo && Y <= Hi)
     return F;
   if (Y <= Lo || X >= Hi)
@@ -810,10 +904,23 @@ Form clampOf(const Form &F, Int Lo, Int Hi) {
 
 // F modulo M, with factors around 0. K * floor(G / D) stays the same modulo M if G changes by multiples of D * M / gcd(K, M).
 Form reduced(const Form &F, Int M) {
-  auto Near = [&](Int K) { return floorMod(K + M / 2, M) - M / 2; };
-  Form Out = constant(Near(F.C));
+  if (F.Bad || M <= 0 || M > kLim / 2)
+    return badForm();
+  auto Near = [&](Int K, Int &Out) -> bool {
+    Int S;
+    if (!safeAdd(K, M / 2, S))
+      return false;
+    Out = floorMod(S, M) - M / 2;
+    return true;
+  };
+  Int C0;
+  if (!Near(F.C, C0))
+    return badForm();
+  Form Out = constant(C0);
   for (auto &[A, Old] : F.T) {
-    Int K = Near(Old);
+    Int K;
+    if (!Near(Old, K))
+      return badForm();
     if (!K)
       continue;
     Form X;
@@ -821,10 +928,14 @@ Form reduced(const Form &F, Int M) {
     if (Int Rest = M / gcd(K, M); A->Kind == Atom::Floor && Rest <= kHuge / A->D)
       X = floorOf(reduced(A->F, A->D * Rest), A->D);
     Out = plus(Out, X, K);
+    if (Out.Bad)
+      return Out;
   }
-  Out.C = Near(Out.C);
+  if (!Near(Out.C, Out.C))
+    return badForm();
   for (auto &X : Out.T)
-    X.second = Near(X.second);
+    if (!Near(X.second, X.second))
+      return badForm();
   return form(Out.C, Out.T);
 }
 
@@ -834,16 +945,23 @@ struct Word {
   Form F;
 
   Word() = default;
-  Word(unsigned W, const Form &G, unsigned Known = ~0u) : W(W), V(std::min(W, Known)), F(reduced(G, Int(1) << V)) {}
+  Word(unsigned W, const Form &G, unsigned Known = ~0u) : W(W), V(std::min(W, Known)), F(G.Bad ? badForm() : reduced(G, Int(1) << V)) {}
 
   // The form whose value is this word, read as a number between Lo and Lo + 2^W - 1. Nothing if it may wrap around.
   std::optional<Form> within(Int Lo) const {
-    auto [A, B] = F.span();
-    Int Full = Int(1) << W, Move = floorDiv(A - Lo, Full) * Full;
-    if (V < W || B - Move > Lo + Full - 1)
+    if (F.Bad || V < W)
+      return std::nullopt;
+    bool Ov = false;
+    auto [A, B] = F.span(Ov);
+    if (Ov)
+      return std::nullopt;
+    Int Full = Int(1) << W, Diff, Move, BShift, NewC;
+    if (!safeSub(A, Lo, Diff) || !safeMul(floorDiv(Diff, Full), Full, Move) || !safeSub(B, Move, BShift) || !safeSub(F.C, Move, NewC))
+      return std::nullopt;
+    if (BShift > Lo + Full - 1)
       return std::nullopt;
     Form R = F;
-    R.C -= Move;
+    R.C = NewC;
     return R;
   }
   std::optional<Form> asSigned() const { return within(-(Int(1) << (W - 1))); }
@@ -913,16 +1031,196 @@ struct Reader {
     return std::nullopt;
   }
 
-  std::optional<Word> read(Value *V) {
-    if (auto It = Memo.find(V); It != Memo.end())
+  std::optional<Word> read(Value *Root) {
+    if (auto It = Memo.find(Root); It != Memo.end())
       return It->second;
-    auto R = fresh(V);
-    if (!R)
-      return fail("a value that is not understood");
-    for (auto &[A, K] : R->F.T)
-      if (K > kHuge || K < -kHuge)
-        return fail("a factor that is too large");
-    return Memo[V] = R;
+    SmallVector<std::pair<Value *, uint8_t>, 64> Stack{{Root, 0}};
+    SmallPtrSet<Value *, 32> OnStack{Root};
+    auto Need = [&](Value *Child) -> int { // 0: in Memo, 1: pushed, -1: cycle
+      if (Memo.count(Child))
+        return 0;
+      if (!OnStack.insert(Child).second) {
+        fail("a value from the turn before");
+        return -1;
+      }
+      Stack.push_back({Child, 0});
+      return 1;
+    };
+    auto Finish = [&](Value *V, std::optional<Word> R) -> bool {
+      if (!R) {
+        fail("a value that is not understood");
+        return false;
+      }
+      if (R->F.Bad || R->F.T.size() > 64) {
+        fail("a factor that is too large");
+        return false;
+      }
+      for (auto &[A, K] : R->F.T)
+        if (K > kHuge || K < -kHuge) {
+          fail("a factor that is too large");
+          return false;
+        }
+      Memo[V] = std::move(R);
+      OnStack.erase(V);
+      Stack.pop_back();
+      return true;
+    };
+    while (!Stack.empty()) {
+      Value *V = Stack.back().first;
+      uint8_t Stage = Stack.back().second;
+      if (Memo.count(V)) {
+        OnStack.erase(V);
+        Stack.pop_back();
+        continue;
+      }
+      unsigned W = V->getType()->isIntegerTy() ? V->getType()->getIntegerBitWidth() : 0;
+      if (!W || W > 64)
+        return fail("a value that is not an integer");
+      if (auto *C = dyn_cast<ConstantInt>(V)) {
+        if (!Finish(V, Word(W, constant(Int(C->getZExtValue())))))
+          return std::nullopt;
+        continue;
+      }
+      if (auto It = F.find(V); It != F.end()) {
+        if (!Finish(V, Word(W, constant(Int(It->second.getZExtValue())))))
+          return std::nullopt;
+        continue;
+      }
+      auto *I = dyn_cast<Instruction>(V);
+      if (!I || !L.contains(I))
+        return fail(isa<UndefValue>(V) ? "a value that is undefined" : "a value that is the same in every turn");
+      if (auto *P = dyn_cast<PHINode>(I)) {
+        Value *X = T.Picked.lookup(P);
+        if (!X)
+          return fail("a value from the turn before");
+        if (int S = Need(X)) {
+          if (S < 0)
+            return std::nullopt;
+          continue;
+        }
+        if (!Finish(V, *Memo[X]))
+          return std::nullopt;
+        continue;
+      }
+      if (auto *X = dyn_cast<LoadInst>(I)) {
+        if (auto It = T.FromStack.find(X); It != T.FromStack.end()) {
+          if (It->second.V.isConst()) {
+            if (!Finish(V, Word(W, constant(Int(It->second.V.L.C.getZExtValue())))))
+              return std::nullopt;
+            continue;
+          }
+          if (!It->second.From || It->second.From->getType() != V->getType())
+            return fail("data that an earlier turn left on the stack");
+          if (int S = Need(It->second.From)) {
+            if (S < 0)
+              return std::nullopt;
+            continue;
+          }
+          if (!Finish(V, *Memo[It->second.From]))
+            return std::nullopt;
+          continue;
+        }
+        if (!Finish(V, input(*X)))
+          return std::nullopt;
+        continue;
+      }
+      if (auto *Sel = dyn_cast<SelectInst>(I)) {
+        if (Val C = T.get(Sel->getCondition()); C.isConst()) {
+          Value *Arm = C.L.C.isZero() ? Sel->getFalseValue() : Sel->getTrueValue();
+          if (int S = Need(Arm)) {
+            if (S < 0)
+              return std::nullopt;
+            continue;
+          }
+          if (!Finish(V, *Memo[Arm]))
+            return std::nullopt;
+          continue;
+        }
+        auto *C = dyn_cast<ICmpInst>(Sel->getCondition());
+        if (!C)
+          return fail("a choice by something that is not a comparison");
+        if (Stage == 0) {
+          if (int S = Need(Sel->getTrueValue())) {
+            if (S < 0)
+              return std::nullopt;
+            continue;
+          }
+          Stack.back().second = Stage = 1;
+        }
+        if (Stage == 1) {
+          if (int S = Need(Sel->getFalseValue())) {
+            if (S < 0)
+              return std::nullopt;
+            continue;
+          }
+          const Word &X = *Memo[Sel->getTrueValue()], &Y = *Memo[Sel->getFalseValue()];
+          if (X.F.text() == Y.F.text()) {
+            if (!Finish(V, X))
+              return std::nullopt;
+            continue;
+          }
+          Stack.back().second = Stage = 2;
+        }
+        if (Stage == 2) {
+          if (int S = Need(C->getOperand(0))) {
+            if (S < 0)
+              return std::nullopt;
+            continue;
+          }
+          Stack.back().second = Stage = 3;
+        }
+        if (int S = Need(C->getOperand(1))) {
+          if (S < 0)
+            return std::nullopt;
+          continue;
+        }
+        if (!Finish(V, clampedBy(C->getPredicate(), *Memo[C->getOperand(0)], *Memo[C->getOperand(1)], *Memo[Sel->getTrueValue()], *Memo[Sel->getFalseValue()])))
+          return std::nullopt;
+        continue;
+      }
+      if (isa<FreezeInst>(I)) {
+        if (int S = Need(I->getOperand(0))) {
+          if (S < 0)
+            return std::nullopt;
+          continue;
+        }
+        if (!Finish(V, *Memo[I->getOperand(0)]))
+          return std::nullopt;
+        continue;
+      }
+      auto *Call = dyn_cast<IntrinsicInst>(I);
+      if (!isa<BinaryOperator>(I) && !isa<TruncInst>(I) && !isa<ZExtInst>(I) && !isa<SExtInst>(I) && !Call)
+        return fail(Twine("the operation ") + I->getOpcodeName());
+      if (Stage == 0) {
+        if (int S = Need(I->getOperand(0))) {
+          if (S < 0)
+            return std::nullopt;
+          continue;
+        }
+        Stack.back().second = Stage = 1;
+      }
+      const Word &X0 = *Memo[I->getOperand(0)];
+      if (isa<TruncInst>(I)) {
+        if (!Finish(V, Word(W, X0.F, X0.V)))
+          return std::nullopt;
+        continue;
+      }
+      if (isa<ZExtInst>(I) || isa<SExtInst>(I)) {
+        if (!Finish(V, X0.read(W, isa<SExtInst>(I))))
+          return std::nullopt;
+        continue;
+      }
+      if (I->getNumOperands() < 2)
+        return fail("an operation with one operand");
+      if (int S = Need(I->getOperand(1))) {
+        if (S < 0)
+          return std::nullopt;
+        continue;
+      }
+      if (!Finish(V, stepOp(*I, Call, W, X0, *Memo[I->getOperand(1)])))
+        return std::nullopt;
+    }
+    return Memo[Root];
   }
 
   static std::pair<Lin, int64_t> split(const Lin &A) {
@@ -947,6 +1245,8 @@ private:
     if (!W || W % 8 || W > 64)
       return fail("a load of another width");
     auto [Rest, C] = split(It->second);
+    if (C > INT64_MAX - 8 || C < INT64_MIN + 8)
+      return fail("an address offset that is too large");
     int G = -1;
     for (size_t J = 0; J < Groups.size(); ++J)
       if (Groups[J].Wide == (W == 16) && Groups[J].Rest == Rest)
@@ -986,16 +1286,24 @@ private:
       Int Lo = -kHuge, Hi = kHuge;
       if (H.T.size() == 1 && H.T[0].second == 1 && H.T[0].first->Kind == Atom::Clamp) {
         const Atom &Z = *H.T[0].first;
-        Lo = Z.Lo + H.C, Hi = Z.Hi + H.C;
+        Int NewLo, NewHi, NewC;
+        if (!safeAdd(Z.Lo, H.C, NewLo) || !safeAdd(Z.Hi, H.C, NewHi) || !safeAdd(Z.F.C, H.C, NewC))
+          return fail("a choice that is not a clamp");
+        Lo = NewLo, Hi = NewHi;
         Form In = Z.F;
-        In.C += H.C;
+        In.C = NewC;
         H = In;
       }
       if (plus(constant(0), H).text().substr(str(H.C).size()) != plus(constant(0), *G).text().substr(str(G->C).size()))
         return fail("a choice between different things");
-      Int Move = H.C - G->C, K = Const.C;
+      Int Move, K = Const.C;
+      if (!safeSub(H.C, G->C, Move))
+        return fail("a choice that is not a clamp");
       if (C - 1 + Move <= K && K <= C + Move && Lo <= K && K <= Hi) {
-        auto [A0, B0] = H.span();
+        bool Ov = false;
+        auto [A0, B0] = H.span(Ov);
+        if (Ov)
+          return fail("a choice that is not a clamp");
         if (!Upper)
           return Word(X.W, clampOf(H, K, Hi < kHuge ? Hi : std::max(K, B0)));
         return Word(X.W, clampOf(H, Lo > -kHuge ? Lo : std::min(K, A0), K));
@@ -1004,81 +1312,30 @@ private:
     return fail("a choice that is not a clamp");
   }
 
-  std::optional<Word> fresh(Value *V) {
-    unsigned W = V->getType()->isIntegerTy() ? V->getType()->getIntegerBitWidth() : 0;
-    if (!W || W > 64)
-      return fail("a value that is not an integer");
-    if (auto *C = dyn_cast<ConstantInt>(V))
-      return Word(W, constant(Int(C->getZExtValue())));
-    if (auto It = F.find(V); It != F.end())
-      return Word(W, constant(Int(It->second.getZExtValue())));
-    auto *I = dyn_cast<Instruction>(V);
-    if (!I || !L.contains(I))
-      return fail(isa<UndefValue>(V) ? "a value that is undefined" : "a value that is the same in every turn");
-    if (auto *P = dyn_cast<PHINode>(I)) {
-      Value *X = T.Picked.lookup(P);
-      return X ? read(X) : fail("a value from the turn before");
-    }
-    if (auto *X = dyn_cast<LoadInst>(I)) {
-      if (auto It = T.FromStack.find(X); It != T.FromStack.end()) {
-        if (It->second.V.isConst())
-          return Word(W, constant(Int(It->second.V.L.C.getZExtValue())));
-        if (!It->second.From || It->second.From->getType() != V->getType())
-          return fail("data that an earlier turn left on the stack");
-        return read(It->second.From);
-      }
-      return input(*X);
-    }
+  std::optional<Word> stepOp(Instruction &I, IntrinsicInst *Call, unsigned W, Word X, Word Y) {
     auto Bad = [&](const char *S) { return fail(S); };
-    if (auto *S = dyn_cast<SelectInst>(I)) {
-      if (Val C = T.get(S->getCondition()); C.isConst())
-        return read(C.L.C.isZero() ? S->getFalseValue() : S->getTrueValue());
-      auto *C = dyn_cast<ICmpInst>(S->getCondition());
-      if (!C)
-        return Bad("a choice by something that is not a comparison");
-      auto X = read(S->getTrueValue()), Y = X ? read(S->getFalseValue()) : X;
-      if (!Y)
-        return Y;
-      if (X->F.text() == Y->F.text())
-        return X;
-      auto A = read(C->getOperand(0)), B = A ? read(C->getOperand(1)) : A;
-      return B ? clampedBy(C->getPredicate(), *A, *B, *X, *Y) : B;
-    }
-    if (isa<FreezeInst>(I))
-      return read(I->getOperand(0));
-    auto *Call = dyn_cast<IntrinsicInst>(I);
-    if (!isa<BinaryOperator>(I) && !isa<TruncInst>(I) && !isa<ZExtInst>(I) && !isa<SExtInst>(I) && !Call)
-      return fail(Twine("the operation ") + I->getOpcodeName());
-    auto X = read(I->getOperand(0));
-    if (!X)
-      return X;
-    if (isa<TruncInst>(I))
-      return Word(W, X->F, X->V);
-    if (isa<ZExtInst>(I) || isa<SExtInst>(I))
-      return X->read(W, isa<SExtInst>(I));
-    if (I->getNumOperands() < 2)
-      return Bad("an operation with one operand");
-    auto Y = read(I->getOperand(1));
-    if (!Y)
-      return Y;
     if (Call)
-      return intrinsic(*Call, W, *X, *Y);
-    if (X->value() && I->isCommutative())
+      return intrinsic(*Call, W, std::move(X), std::move(Y));
+    if (X.value() && I.isCommutative())
       std::swap(X, Y);
-    auto K = Y->value();
-    unsigned Both = std::min(X->V, Y->V);
+    auto K = Y.value();
+    unsigned Both = std::min(X.V, Y.V);
     auto Of = [&](std::optional<Form> G) { return G ? std::optional<Word>(Word(W, *G)) : Bad("the value may wrap around"); };
-    switch (I->getOpcode()) {
+    switch (I.getOpcode()) {
     case Instruction::Add:
-      return Word(W, plus(X->F, Y->F), Both);
+      return Word(W, plus(X.F, Y.F), Both);
     case Instruction::Sub:
-      return Word(W, plus(X->F, Y->F, -1), Both);
-    case Instruction::Mul:
-      return K ? std::optional<Word>(Word(W, times(X->F, *K), X->V)) : Bad("a product of two inputs");
+      return Word(W, plus(X.F, Y.F, -1), Both);
+    case Instruction::Mul: {
+      if (!K)
+        return Bad("a product of two inputs");
+      Int Half = Int(1) << (W - 1), SignedK = *K >= Half ? *K - (Int(1) << W) : *K;
+      return Word(W, times(X.F, SignedK), X.V);
+    }
     case Instruction::Or: {
-      if (cast<PossiblyDisjointInst>(I)->isDisjoint())
-        return Word(W, plus(X->F, Y->F), Both);
-      auto A = X->asUnsigned(), B = Y->asUnsigned();
+      if (cast<PossiblyDisjointInst>(&I)->isDisjoint())
+        return Word(W, plus(X.F, Y.F), Both);
+      auto A = X.asUnsigned(), B = Y.asUnsigned();
       if (!A || !B)
         return Bad("the value may wrap around");
       for (auto [P, Q] : {std::pair(&*A, &*B), std::pair(&*B, &*A)}) {
@@ -1092,9 +1349,9 @@ private:
     }
     case Instruction::Xor:
       if (K && *K == (Int(1) << W) - 1)
-        return Word(W, plus(constant(-1), X->F, -1), X->V);
+        return Word(W, plus(constant(-1), X.F, -1), X.V);
       if (K && *K == Int(1) << (W - 1))
-        return Word(W, plus(X->F, constant(*K)), X->V);
+        return Word(W, plus(X.F, constant(*K)), X.V);
       return Bad("an `xor` that is not a sum");
     case Instruction::And: {
       if (!K)
@@ -1105,26 +1362,26 @@ private:
       unsigned Bits = 0;
       while ((*K >> Bits) != 0)
         ++Bits;
-      Word Low = Bits < W ? Word(Bits, X->F, X->V).read(W, false) : *X;
+      Word Low = Bits < W ? Word(Bits, X.F, X.V).read(W, false) : X;
       return S == 1 ? Low : Word(W, times(floorOf(Low.F, S), S), Low.V);
     }
     case Instruction::Shl:
-      return K && *K < W ? std::optional<Word>(Word(W, times(X->F, Int(1) << int(*K)), X->V + unsigned(*K))) : Bad("a shift by an amount that is not constant");
+      return K && *K < W ? std::optional<Word>(Word(W, times(X.F, Int(1) << int(*K)), X.V + unsigned(*K))) : Bad("a shift by an amount that is not constant");
     case Instruction::LShr:
     case Instruction::AShr:
-      return K && *K < W ? std::optional<Word>(X->read(W, I->getOpcode() == Instruction::AShr, unsigned(*K))) : Bad("a shift by an amount that is not constant");
+      return K && *K < W ? std::optional<Word>(X.read(W, I.getOpcode() == Instruction::AShr, unsigned(*K))) : Bad("a shift by an amount that is not constant");
     case Instruction::UDiv: {
-      auto A = X->asUnsigned();
+      auto A = X.asUnsigned();
       return K && *K ? Of(A ? std::optional<Form>(floorOf(*A, *K)) : A) : Bad("a division by an input");
     }
     case Instruction::SDiv: {
-      auto A = X->asSigned();
-      if (!A || !K || Y->asSigned()->C <= 0 || A->span().first < 0)
+      auto A = X.asSigned();
+      if (!A || !K || Y.asSigned()->C <= 0 || A->span().first < 0)
         return Bad("a division that rounds towards zero");
       return Of(floorOf(*A, *K));
     }
     default:
-      return fail(Twine("the operation ") + I->getOpcodeName());
+      return fail(Twine("the operation ") + I.getOpcodeName());
     }
   }
 
@@ -1173,38 +1430,95 @@ struct Trial {
   DenseMap<const LoadInst *, APInt> In = DenseMap<const LoadInst *, APInt>();
   DenseMap<Value *, Constant *> Memo = DenseMap<Value *, Constant *>();
 
-  Constant *get(Value *V) { // null if it is poison or something that the folder cannot do
-    if (auto *C = dyn_cast<Constant>(V))
-      return C;
-    if (auto It = F.find(V); It != F.end())
-      return ConstantInt::get(V->getContext(), It->second);
-    if (auto It = Memo.find(V); It != Memo.end())
-      return It->second;
-    Constant *R = nullptr;
-    auto *I = dyn_cast<Instruction>(V);
-    if (auto *P = dyn_cast<PHINode>(V)) {
-      if (Value *X = T.Picked.lookup(P))
-        R = get(X);
-    } else if (auto *X = dyn_cast<LoadInst>(V)) {
-      if (auto It = In.find(X); It != In.end())
-        R = ConstantInt::get(V->getContext(), It->second);
-      else if (auto It = T.FromStack.find(X); It != T.FromStack.end())
-        R = It->second.V.isConst() ? ConstantInt::get(V->getContext(), It->second.V.L.C) : It->second.From ? get(It->second.From) : nullptr;
-    } else if (I) {
-      if (Val K = T.get(I); K.isConst() && V->getType()->isIntegerTy())
-        R = ConstantInt::get(V->getContext(), K.L.C);
-      else {
-        SmallVector<Constant *, 4> Ops;
-        for (Value *O : I->operands())
-          if (Constant *C = get(O))
-            Ops.push_back(C);
-        if (Ops.size() == I->getNumOperands())
-          R = isa<FreezeInst>(I) ? Ops[0] : isa<ICmpInst>(I) ? ConstantFoldCompareInstOperands(cast<ICmpInst>(I)->getPredicate(), Ops[0], Ops[1], DL) : ConstantFoldInstOperands(I, Ops, DL);
+  Constant *get(Value *Root) { // null if it is poison or something that the folder cannot do
+    auto Ready = [&](Value *V, Constant *&Out) -> bool {
+      if (auto *C = dyn_cast<Constant>(V)) {
+        Out = C;
+        return true;
       }
+      if (auto It = F.find(V); It != F.end()) {
+        Out = ConstantInt::get(V->getContext(), It->second);
+        return true;
+      }
+      if (auto It = Memo.find(V); It != Memo.end()) {
+        Out = It->second;
+        return true;
+      }
+      return false;
+    };
+    Constant *Fast = nullptr;
+    if (Ready(Root, Fast))
+      return Fast;
+    SmallVector<Value *, 64> Stack{Root};
+    SmallPtrSet<Value *, 32> OnStack{Root};
+    auto Need = [&](Value *Child) -> int {
+      Constant *Ignore = nullptr;
+      if (Ready(Child, Ignore))
+        return 0;
+      if (!OnStack.insert(Child).second)
+        return -1;
+      Stack.push_back(Child);
+      return 1;
+    };
+    while (!Stack.empty()) {
+      Value *V = Stack.back();
+      Constant *Ignore = nullptr;
+      if (Ready(V, Ignore)) {
+        OnStack.erase(V);
+        Stack.pop_back();
+        continue;
+      }
+      Constant *R = nullptr;
+      bool Pushed = false;
+      auto *I = dyn_cast<Instruction>(V);
+      if (auto *P = dyn_cast<PHINode>(V)) {
+        if (Value *X = T.Picked.lookup(P)) {
+          if (int S = Need(X); S > 0)
+            Pushed = true;
+          else if (S == 0)
+            Ready(X, R);
+        }
+      } else if (auto *X = dyn_cast<LoadInst>(V)) {
+        if (auto It = In.find(X); It != In.end())
+          R = ConstantInt::get(V->getContext(), It->second);
+        else if (auto It = T.FromStack.find(X); It != T.FromStack.end()) {
+          if (It->second.V.isConst())
+            R = ConstantInt::get(V->getContext(), It->second.V.L.C);
+          else if (It->second.From) {
+            if (int S = Need(It->second.From); S > 0)
+              Pushed = true;
+            else if (S == 0)
+              Ready(It->second.From, R);
+          }
+        }
+      } else if (I) {
+        if (Val K = T.get(I); K.isConst() && V->getType()->isIntegerTy())
+          R = ConstantInt::get(V->getContext(), K.L.C);
+        else {
+          for (Value *O : I->operands())
+            if (Need(O) > 0)
+              Pushed = true;
+          if (!Pushed) {
+            SmallVector<Constant *, 4> Ops;
+            for (Value *O : I->operands()) {
+              Constant *C = nullptr;
+              if (Ready(O, C) && C)
+                Ops.push_back(C);
+            }
+            if (Ops.size() == I->getNumOperands())
+              R = isa<FreezeInst>(I) ? Ops[0] : isa<ICmpInst>(I) ? ConstantFoldCompareInstOperands(cast<ICmpInst>(I)->getPredicate(), Ops[0], Ops[1], DL) : ConstantFoldInstOperands(I, Ops, DL);
+          }
+        }
+      }
+      if (Pushed)
+        continue;
+      if (R && !isa<ConstantInt>(R) && !isa<Function>(R))
+        R = nullptr;
+      Memo[V] = R;
+      OnStack.erase(V);
+      Stack.pop_back();
     }
-    if (R && !isa<ConstantInt>(R) && !isa<Function>(R))
-      R = nullptr;
-    return Memo[V] = R;
+    return Memo.lookup(Root);
   }
 };
 
@@ -1247,8 +1561,10 @@ struct PixelLoop {
     for (unsigned Blocks = 0; B && Blocks < 8; ++Blocks, B = B->getSinglePredecessor())
       for (Instruction &I : reverse(*B))
         if (auto *St = dyn_cast<StoreInst>(&I)) {
-          APInt Off(64, 0);
-          if (St->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, Off, true) == X.first && Off.getSExtValue() == X.second)
+          if (St->getPointerOperand()->getType() != X.first->getType())
+            continue;
+          APInt Off(DL.getIndexTypeSizeInBits(St->getPointerOperand()->getType()), 0);
+          if (St->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, Off, true) == X.first && Off.getSignificantBits() <= 64 && Off.getSExtValue() == X.second)
             return dyn_cast<ConstantInt>(St->getValueOperand());
         }
     return nullptr;
@@ -1287,7 +1603,7 @@ struct PixelLoop {
       if (!L.contains(B))
         Out = Out ? H : B; // H: more than one
     for (PHINode &X : H->phis()) {
-      if (Out == H || !X.getType()->isIntegerTy() || widthOf(X.getType()) > 64)
+      if (!Out || Out == H || !X.getType()->isIntegerTy() || !widthOf(X.getType()) || widthOf(X.getType()) > 64)
         continue;
       auto *C = dyn_cast<ConstantInt>(X.getIncomingValueForBlock(Out));
       bool Moves = any_of(X.incoming_values(), [&](Value *V) { return isa<BinaryOperator>(V) && is_contained(cast<User>(V)->operands(), &X); });
@@ -1300,7 +1616,7 @@ struct PixelLoop {
     auto Hold = [&](Value *Y, const APInt &V) {
       auto *P = dyn_cast<PHINode>(Y);
       bool Mine = P ? P->getParent() == H : any_of(Sym.Of, [&](auto &X) { return X.second.get() == Y; });
-      if (!Mine || Out == H || !Y->getType()->isIntegerTy() || Y->getType()->getIntegerBitWidth() != V.getBitWidth() || V.getBitWidth() > 64 || Pins.count(Y) || Never.count(Y))
+      if (!Mine || !Out || Out == H || !Y->getType()->isIntegerTy() || Y->getType()->getIntegerBitWidth() != V.getBitWidth() || V.getBitWidth() > 64 || Pins.count(Y) || Never.count(Y))
         return false;
       Pins.insert({Y, V});
       return true;
@@ -1309,7 +1625,7 @@ struct PixelLoop {
       bool Fine = walk(), Again = false;
       for (auto &[X, V] : Sym.Of) {
         Value *Y = V.get();
-        if (Out == H || Pins.count(Y) || !Tried.insert(Y).second)
+        if (!Out || Out == H || Pins.count(Y) || !Tried.insert(Y).second)
           continue;
         if (auto *C = guess(X, Out))
           Again |= Hold(Y, C->getValue());
@@ -1322,15 +1638,16 @@ struct PixelLoop {
       if (!Fine)
         return false;
       for (auto &[X, V] : T->Next)
-        if (Pins.count(X) && !(V.isConst() && V.L.C == Pins.lookup(X))) {
+        if (auto PIt = Pins.find(X); PIt != Pins.end() && !(V.isConst() && V.L.C.getBitWidth() == PIt->second.getBitWidth() && V.L.C == PIt->second)) {
           Again = true;
-          if (!(V.Kind == Val::Linear && V.L.T.size() == 1 && V.L.T[0].second.isOne() && V.L.T[0].first != X && Hold(V.L.T[0].first, Pins.lookup(X) - V.L.C)))
+          if (!(V.Kind == Val::Linear && V.L.C.getBitWidth() == PIt->second.getBitWidth() && V.L.T.size() == 1 && V.L.T[0].second.isOne() && V.L.T[0].first != X && Hold(V.L.T[0].first, PIt->second - V.L.C)))
             Pins.erase(X), Never.insert(X);
         }
       for (auto &[X, V] : Sym.Of)
-        if (auto It = T->Cells.find(X); Pins.count(V.get()) && It != T->Cells.end())
-          if (Val &Y = It->second.V; !(Y.isConst() && Y.L.C == Pins.lookup(V.get())))
-            Pins.erase(V.get()), Never.insert(V.get()), Again = true;
+        if (auto PIt = Pins.find(V.get()); PIt != Pins.end())
+          if (auto It = T->Cells.find(X); It != T->Cells.end())
+            if (Val &Y = It->second.V; !(Y.isConst() && Y.L.C.getBitWidth() == PIt->second.getBitWidth() && Y.L.C == PIt->second))
+              Pins.erase(V.get()), Never.insert(V.get()), Again = true;
       if (!Again)
         return true;
     }
@@ -1426,6 +1743,8 @@ struct PixelLoop {
       if (!X)
         return no(R.Why);
       auto [Rest, C] = Reader::split(A.Address);
+      if (C > INT64_MAX - 8 || C < INT64_MIN + 8)
+        return no("an address offset that is too large");
       SmallVector<Form, 8> Parts;
       bool Wide = W == 16 && X->asSigned();
       if (Wide)

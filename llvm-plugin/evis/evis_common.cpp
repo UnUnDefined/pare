@@ -8,6 +8,7 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/bit.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/BasicAliasAnalysis.h"
@@ -37,6 +38,9 @@
 #include <mutex>
 #include <new>
 #include <unistd.h>
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
 
 using namespace llvm;
 
@@ -159,11 +163,169 @@ const TargetFeatures &TargetFeatures::of(const Function &F) {
 // ---------------------------------------------------------------------------------------------------------------------
 // Hashes and JSON
 
+namespace {
+
+#if defined(__x86_64__) && defined(__GNUC__)
+// Hardware SHA-NI compression (FIPS 180-4 SHA-256), dispatched only when the host CPU reports SHA + SSE4.1.
+__attribute__((target("sha,sse4.1"))) void sha256CompressNI(uint32_t State[8], const uint8_t *Data, size_t Blocks) {
+  const __m128i Swap = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+  __m128i S0 = _mm_set_epi32(int(State[0]), int(State[1]), int(State[4]), int(State[5]));
+  __m128i S1 = _mm_set_epi32(int(State[2]), int(State[3]), int(State[6]), int(State[7]));
+#define EVIS_SHA4(M, K0, K1, K2, K3)                                                    \
+  do {                                                                                  \
+    __m128i W = _mm_add_epi32((M), _mm_setr_epi32(int(K0), int(K1), int(K2), int(K3))); \
+    S1 = _mm_sha256rnds2_epu32(S1, S0, W);                                              \
+    S0 = _mm_sha256rnds2_epu32(S0, S1, _mm_shuffle_epi32(W, 0x0E));                     \
+  } while (0)
+#define EVIS_SHANEXT(A, B, C, D)                            \
+  do {                                                      \
+    (A) = _mm_sha256msg1_epu32((A), (B));                   \
+    (A) = _mm_add_epi32((A), _mm_alignr_epi8((D), (C), 4)); \
+    (A) = _mm_sha256msg2_epu32((A), (D));                   \
+  } while (0)
+  for (size_t I = 0; I < Blocks; ++I, Data += 64) {
+    const __m128i Save0 = S0, Save1 = S1;
+    __m128i M0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(Data + 0)), Swap);
+    __m128i M1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(Data + 16)), Swap);
+    __m128i M2 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(Data + 32)), Swap);
+    __m128i M3 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(Data + 48)), Swap);
+    EVIS_SHA4(M0, 0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u);
+    EVIS_SHA4(M1, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u);
+    EVIS_SHA4(M2, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u);
+    EVIS_SHA4(M3, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u);
+    EVIS_SHANEXT(M0, M1, M2, M3); EVIS_SHA4(M0, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu);
+    EVIS_SHANEXT(M1, M2, M3, M0); EVIS_SHA4(M1, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau);
+    EVIS_SHANEXT(M2, M3, M0, M1); EVIS_SHA4(M2, 0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u);
+    EVIS_SHANEXT(M3, M0, M1, M2); EVIS_SHA4(M3, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u);
+    EVIS_SHANEXT(M0, M1, M2, M3); EVIS_SHA4(M0, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u);
+    EVIS_SHANEXT(M1, M2, M3, M0); EVIS_SHA4(M1, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u);
+    EVIS_SHANEXT(M2, M3, M0, M1); EVIS_SHA4(M2, 0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u);
+    EVIS_SHANEXT(M3, M0, M1, M2); EVIS_SHA4(M3, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u);
+    EVIS_SHANEXT(M0, M1, M2, M3); EVIS_SHA4(M0, 0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u);
+    EVIS_SHANEXT(M1, M2, M3, M0); EVIS_SHA4(M1, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u);
+    EVIS_SHANEXT(M2, M3, M0, M1); EVIS_SHA4(M2, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u);
+    EVIS_SHANEXT(M3, M0, M1, M2); EVIS_SHA4(M3, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u);
+    S0 = _mm_add_epi32(S0, Save0);
+    S1 = _mm_add_epi32(S1, Save1);
+  }
+#undef EVIS_SHANEXT
+#undef EVIS_SHA4
+  uint32_t Out0[4], Out1[4];
+  _mm_storeu_si128(reinterpret_cast<__m128i *>(Out0), S0);
+  _mm_storeu_si128(reinterpret_cast<__m128i *>(Out1), S1);
+  State[0] = Out0[3], State[1] = Out0[2], State[2] = Out1[3], State[3] = Out1[2];
+  State[4] = Out0[1], State[5] = Out0[0], State[6] = Out1[1], State[7] = Out1[0];
+}
+
+bool hasShaNI() {
+  static const bool Yes = __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
+  return Yes;
+}
+#else
+bool hasShaNI() { return false; }
+#endif
+
+// Streaming SHA-256 with a 4 KiB L1 staging buffer and optional SHA-NI acceleration.
+struct FastSha256 {
+  bool UseNI = hasShaNI();
+  SHA256 Fallback;
+  uint32_t State[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  uint64_t TotalBytes = 0;
+  uint8_t Buf[4096];
+  size_t Pos = 0;
+
+  void flushBlocks(const uint8_t *Data, size_t Bytes) {
+    if (!Bytes)
+      return;
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (UseNI) {
+      sha256CompressNI(State, Data, Bytes / 64);
+      return;
+    }
+#endif
+    Fallback.update(ArrayRef<uint8_t>(Data, Bytes));
+  }
+
+  void push(const void *Src, size_t Len) {
+    const auto *P = static_cast<const uint8_t *>(Src);
+    TotalBytes += Len;
+    if (Pos + Len < sizeof(Buf)) {
+      std::memcpy(Buf + Pos, P, Len);
+      Pos += Len;
+      return;
+    }
+    if (Pos) {
+      const size_t Fill = sizeof(Buf) - Pos;
+      std::memcpy(Buf + Pos, P, Fill);
+      flushBlocks(Buf, sizeof(Buf));
+      P += Fill;
+      Len -= Fill;
+      Pos = 0;
+    }
+    if (const size_t Bulk = Len & ~size_t(63)) {
+      flushBlocks(P, Bulk);
+      P += Bulk;
+      Len -= Bulk;
+    }
+    if (Len) {
+      std::memcpy(Buf, P, Len);
+      Pos = Len;
+    }
+  }
+
+  void push(StringRef S) { push(S.data(), S.size()); }
+  void pushByte(char C) {
+    ++TotalBytes;
+    Buf[Pos++] = uint8_t(C);
+    if (Pos == sizeof(Buf)) {
+      flushBlocks(Buf, sizeof(Buf));
+      Pos = 0;
+    }
+  }
+
+  std::string hex() {
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (UseNI) {
+      const size_t Bulk = Pos & ~size_t(63);
+      if (Bulk) {
+        sha256CompressNI(State, Buf, Bulk / 64);
+        Pos -= Bulk;
+        if (Pos)
+          std::memmove(Buf, Buf + Bulk, Pos);
+      }
+      uint8_t Pad[128] = {};
+      std::memcpy(Pad, Buf, Pos);
+      Pad[Pos] = 0x80;
+      const size_t PadLen = Pos < 56 ? 64 : 128;
+      const uint64_t Bits = TotalBytes * 8;
+      for (unsigned I = 0; I < 8; ++I)
+        Pad[PadLen - 1 - I] = uint8_t(Bits >> (8 * I));
+      sha256CompressNI(State, Pad, PadLen / 64);
+      uint8_t Digest[32];
+      for (unsigned I = 0; I < 8; ++I) {
+        Digest[4 * I + 0] = uint8_t(State[I] >> 24);
+        Digest[4 * I + 1] = uint8_t(State[I] >> 16);
+        Digest[4 * I + 2] = uint8_t(State[I] >> 8);
+        Digest[4 * I + 3] = uint8_t(State[I]);
+      }
+      return toHex(ArrayRef<uint8_t>(Digest, 32), /*LowerCase=*/true);
+    }
+#endif
+    if (Pos) {
+      Fallback.update(ArrayRef<uint8_t>(Buf, Pos));
+      Pos = 0;
+    }
+    auto D = Fallback.final();
+    return toHex(ArrayRef<uint8_t>(D.data(), D.size()), /*LowerCase=*/true);
+  }
+};
+
+} // namespace
+
 std::string sha256Hex(StringRef Data) {
-  SHA256 H;
-  H.update(Data);
-  auto D = H.final();
-  return toHex(ArrayRef<uint8_t>(D.data(), D.size()), /*LowerCase=*/true);
+  FastSha256 H;
+  H.push(Data);
+  return H.hex();
 }
 
 namespace {
@@ -584,9 +746,265 @@ void lookAway(const Module &M, ModuleSlotTracker &Slots, bool AllMetadata, const
   new (&Slots) ModuleSlotTracker(&M, AllMetadata);
 }
 
+uint64_t prefixKey(StringRef S) {
+  uint64_t K = 0;
+  const size_t N = std::min<size_t>(S.size(), 8);
+  for (size_t I = 0; I < N; ++I)
+    K |= uint64_t(uint8_t(S[I])) << (56 - 8 * I);
+  return K;
+}
+
+// Reusable per-thread index for large call graphs (e.g. deep call chains) without changing the frozen header.
+// Invalidated on construction of a new FunctionFingerprint at the same address, on forget(), and on passing() restore.
+struct TransitiveIndex {
+  const FunctionFingerprint *Owner = nullptr;
+  const Module *Mod = nullptr;
+  FunctionFingerprint::Scheme How = FunctionFingerprint::Scheme::Evis;
+  size_t FuncCount = 0;
+  bool Usable = false;
+  bool SccReady = false;
+  bool SccFailed = false;
+  uint32_t DeepQueries = 0;
+  std::vector<const Function *> Funcs;
+  DenseMap<const Function *, uint32_t> IdOf;
+  std::vector<std::string> Lines;
+  std::vector<SmallVector<uint32_t, 4>> Adj;
+  std::vector<uint8_t> Ready;
+  std::vector<uint32_t> Mark;
+  uint32_t Gen = 0;
+
+  // Dense sorted line buffer + SCC reachability bitsets for deep call graphs (bounded to <= 32 MiB).
+  std::string FlatLines;
+  std::vector<uint32_t> LineOff;
+  std::vector<uint32_t> SccOf;
+  std::vector<uint32_t> SccMinWord;
+  std::vector<uint32_t> SccMaxWord;
+  std::vector<uint64_t> SccReach;
+  uint32_t Words = 0;
+
+  void clearScc() {
+    SccReady = false;
+    SccFailed = false;
+    DeepQueries = 0;
+    FlatLines.clear();
+    LineOff.clear();
+    SccOf.clear();
+    SccMinWord.clear();
+    SccMaxWord.clear();
+    SccReach.clear();
+    Words = 0;
+  }
+
+  void invalidate(const FunctionFingerprint *FP) {
+    if (Owner == FP) {
+      Owner = nullptr;
+      Mod = nullptr;
+      FuncCount = 0;
+      Usable = false;
+      clearScc();
+    }
+  }
+
+  void invalidateOne(const FunctionFingerprint *FP, const Function *F) {
+    if (Owner != FP || !Usable)
+      return;
+    clearScc();
+    auto It = IdOf.find(F);
+    if (It == IdOf.end()) {
+      invalidate(FP);
+      return;
+    }
+    const uint32_t Id = It->second;
+    if (Ready[Id]) {
+      const StringRef Name = F->getName();
+      const std::string &Line = Lines[Id];
+      if (Line.size() < Name.size() + 2 || Line[0] != '\n' || StringRef(Line.data() + 1, Name.size()) != Name || Line[Name.size() + 1] != ' ') {
+        invalidate(FP);
+        return;
+      }
+      Ready[Id] = 0;
+    }
+  }
+
+  bool build(const FunctionFingerprint *FP, const Module &M, FunctionFingerprint::Scheme S) {
+    Owner = FP;
+    Mod = &M;
+    How = S;
+    FuncCount = M.size();
+    Usable = false;
+    clearScc();
+    Funcs.clear();
+    IdOf.clear();
+    Lines.clear();
+    Adj.clear();
+    Ready.clear();
+    Mark.clear();
+    Gen = 0;
+    struct Named {
+      uint64_t Key;
+      const Function *Fn;
+    };
+    std::vector<Named> Sorted;
+    Sorted.reserve(FuncCount);
+    for (const Function &G : M)
+      Sorted.push_back({prefixKey(G.getName()), &G});
+    llvm::sort(Sorted, [](const Named &A, const Named &B) {
+      return A.Key != B.Key ? A.Key < B.Key : A.Fn->getName() < B.Fn->getName();
+    });
+    for (size_t I = 1; I < Sorted.size(); ++I)
+      if (Sorted[I - 1].Key == Sorted[I].Key && Sorted[I - 1].Fn->getName() == Sorted[I].Fn->getName())
+        return false; // duplicate names: fall back to exact map-like deduplication
+    const uint32_t N = uint32_t(Sorted.size());
+    Funcs.resize(N);
+    IdOf.reserve(N);
+    for (uint32_t I = 0; I < N; ++I) {
+      Funcs[I] = Sorted[I].Fn;
+      IdOf[Sorted[I].Fn] = I;
+    }
+    Lines.resize(N);
+    Adj.resize(N);
+    Ready.assign(N, 0);
+    Mark.assign(N, 0);
+    Usable = true;
+    return true;
+  }
+
+  // Iterative Tarjan SCC + dense bitset reachability + flat sorted line packing.
+  template <typename EnsureFn> bool buildSccReach(EnsureFn &&Ensure) {
+    const uint32_t N = uint32_t(Funcs.size());
+    if (N == 0 || N > 16384) {
+      SccFailed = true;
+      return false;
+    }
+    for (uint32_t I = 0; I < N; ++I)
+      if (!Ensure(I)) {
+        SccFailed = true;
+        return false;
+      }
+    std::vector<uint32_t> Disc(N, 0), Low(N, 0);
+    std::vector<uint8_t> OnStack(N, 0);
+    SccOf.assign(N, ~uint32_t(0));
+    std::vector<uint32_t> TarjanStack;
+    TarjanStack.reserve(N);
+    struct Frame {
+      uint32_t U;
+      uint32_t Edge;
+    };
+    std::vector<Frame> Dfs;
+    Dfs.reserve(N);
+    std::vector<uint32_t> SccMembers;
+    SccMembers.reserve(N);
+    std::vector<uint32_t> SccStart;
+    SccStart.reserve(N + 1);
+    uint32_t Timer = 0;
+
+    for (uint32_t Start = 0; Start < N; ++Start) {
+      if (Disc[Start])
+        continue;
+      Disc[Start] = Low[Start] = ++Timer;
+      TarjanStack.push_back(Start);
+      OnStack[Start] = 1;
+      Dfs.push_back({Start, 0});
+      while (!Dfs.empty()) {
+        Frame &Top = Dfs.back();
+        const uint32_t U = Top.U;
+        const auto &Edges = Adj[U];
+        if (Top.Edge < Edges.size()) {
+          const uint32_t V = Edges[Top.Edge++];
+          if (!Disc[V]) {
+            Disc[V] = Low[V] = ++Timer;
+            TarjanStack.push_back(V);
+            OnStack[V] = 1;
+            Dfs.push_back({V, 0});
+          } else if (OnStack[V]) {
+            Low[U] = std::min(Low[U], Disc[V]);
+          }
+          continue;
+        }
+        Dfs.pop_back();
+        if (!Dfs.empty()) {
+          const uint32_t P = Dfs.back().U;
+          Low[P] = std::min(Low[P], Low[U]);
+        }
+        if (Low[U] == Disc[U]) {
+          const uint32_t SccId = uint32_t(SccStart.size());
+          SccStart.push_back(uint32_t(SccMembers.size()));
+          for (;;) {
+            const uint32_t W = TarjanStack.back();
+            TarjanStack.pop_back();
+            OnStack[W] = 0;
+            SccOf[W] = SccId;
+            SccMembers.push_back(W);
+            if (W == U)
+              break;
+          }
+        }
+      }
+    }
+    const uint32_t NumSccs = uint32_t(SccStart.size());
+    SccStart.push_back(uint32_t(SccMembers.size()));
+    Words = (N + 63u) / 64u;
+    if (uint64_t(NumSccs) * uint64_t(Words) > 4u * 1024u * 1024u) {
+      SccFailed = true;
+      return false;
+    }
+    size_t TotalLen = 0;
+    for (uint32_t I = 0; I < N; ++I)
+      TotalLen += Lines[I].size();
+    if (TotalLen > uint64_t(UINT32_MAX)) {
+      SccFailed = true;
+      return false;
+    }
+    FlatLines.clear();
+    FlatLines.reserve(TotalLen);
+    LineOff.resize(N + 1);
+    for (uint32_t I = 0; I < N; ++I) {
+      LineOff[I] = uint32_t(FlatLines.size());
+      FlatLines.append(Lines[I]);
+    }
+    LineOff[N] = uint32_t(FlatLines.size());
+
+    SccReach.assign(size_t(NumSccs) * size_t(Words), 0);
+    SccMinWord.assign(NumSccs, Words);
+    SccMaxWord.assign(NumSccs, 0);
+    for (uint32_t S = 0; S < NumSccs; ++S) {
+      uint64_t *Dst = &SccReach[size_t(S) * size_t(Words)];
+      uint32_t MinW = Words, MaxW = 0;
+      for (uint32_t K = SccStart[S]; K < SccStart[S + 1]; ++K) {
+        const uint32_t U = SccMembers[K];
+        const uint32_t W = U >> 6;
+        Dst[W] |= uint64_t(1) << (U & 63u);
+        MinW = std::min(MinW, W);
+        MaxW = std::max(MaxW, W);
+      }
+      for (uint32_t K = SccStart[S]; K < SccStart[S + 1]; ++K) {
+        const uint32_t U = SccMembers[K];
+        for (uint32_t To : Adj[U]) {
+          const uint32_t T = SccOf[To];
+          if (T == S)
+            continue;
+          const uint64_t *Src = &SccReach[size_t(T) * size_t(Words)];
+          const uint32_t Lo = SccMinWord[T], Hi = SccMaxWord[T];
+          for (uint32_t W = Lo; W <= Hi; ++W)
+            Dst[W] |= Src[W];
+          MinW = std::min(MinW, Lo);
+          MaxW = std::max(MaxW, Hi);
+        }
+      }
+      SccMinWord[S] = MinW;
+      SccMaxWord[S] = MaxW;
+    }
+    SccReady = true;
+    return true;
+  }
+};
+
+thread_local TransitiveIndex TIdx;
+
 } // namespace
 
 FunctionFingerprint::FunctionFingerprint(const Module &M, Scheme How) : M(M), How(How), Slots(&M, /*ShouldInitializeAllMetadata=*/How == Scheme::PareX86) {
+  TIdx.invalidate(this);
   ModuleHeader = (How == Scheme::PareHints ? "pare.fingerprint.v1\n" : "evis.fp.v1\n") + M.getTargetTriple().str() + "\n" + M.getDataLayoutStr();
 }
 
@@ -604,43 +1022,182 @@ const std::string &FunctionFingerprint::own(const Function &F) const {
   return OwnCache[&F] = sha256Hex(S);
 }
 
-namespace {
-
-// F as `Own` says, and below it everything that it can reach, in the order of the names: the order of the module does not matter.
-std::string together(const std::string &Head, const Function &F, const std::string &Own, ArrayRef<const Function *> Callees,
-                     function_ref<std::pair<std::string, ArrayRef<const Function *>>(const Function &)> Ask) {
-  std::map<std::string, std::string> Below;
-  SmallPtrSet<const Function *, 32> Seen{&F};
-  SmallVector<const Function *, 16> Work;
-  auto Reach = [&](ArrayRef<const Function *> L) {
-    for (const Function *H : L)
-      if (Seen.insert(H).second)
-        Work.push_back(H);
-  };
-  Reach(Callees);
-  while (!Work.empty()) {
-    const Function *G = Work.pop_back_val();
-    auto [Print, More] = Ask(*G);
-    Below[G->getName().str()] = Print;
-    Reach(More);
-  }
-  std::string S = Head + Own;
-  for (auto &[Name, D] : Below)
-    S += "\n" + Name + " " + D;
-  return sha256Hex(S);
-}
-
-} // namespace
-
 std::string FunctionFingerprint::transitive(const Function &F, OptimizationLevel Level) const {
-  const std::string Own = own(F);
-  const SmallVector<const Function *, 8> Callees = DirectCallees[&F];
-  SmallVector<const Function *, 8> Held; // the map may move its lists while it grows
-  return together(ModuleHeader + "\nO" + std::to_string(int(Level)), F, Own, Callees, [&](const Function &G) {
-    std::string S = own(G);
-    Held = DirectCallees[&G];
-    return std::make_pair(S, ArrayRef<const Function *>(Held));
-  });
+  const std::string &Own = own(F);
+  auto HashSlow = [&]() -> std::string {
+    struct Item {
+      uint64_t Key;
+      const char *Name;
+      uint32_t NameLen;
+      const char *Digest;
+    };
+    SmallVector<Item, 32> Below;
+    SmallPtrSet<const Function *, 32> Seen{&F};
+    SmallVector<const Function *, 32> Work;
+    auto Reach = [&](ArrayRef<const Function *> L) {
+      for (const Function *H : L)
+        if (Seen.insert(H).second)
+          Work.push_back(H);
+    };
+    Reach(DirectCallees.find(&F)->second);
+    while (!Work.empty()) {
+      const Function *G = Work.pop_back_val();
+      const std::string &Print = own(*G);
+      const StringRef Name = G->getName();
+      Below.push_back({prefixKey(Name), Name.data(), uint32_t(Name.size()), Print.data()});
+      Reach(DirectCallees.find(G)->second);
+    }
+    llvm::sort(Below, [](const Item &A, const Item &B) {
+      return A.Key != B.Key ? A.Key < B.Key : StringRef(A.Name, A.NameLen) < StringRef(B.Name, B.NameLen);
+    });
+    FastSha256 H;
+    H.push(ModuleHeader);
+    H.push("\nO");
+    H.push(std::to_string(int(Level)));
+    H.push(Own);
+    for (size_t I = 0; I < Below.size(); ++I) {
+      if (I + 1 < Below.size() && Below[I].Key == Below[I + 1].Key &&
+          StringRef(Below[I].Name, Below[I].NameLen) == StringRef(Below[I + 1].Name, Below[I + 1].NameLen))
+        continue;
+      H.pushByte('\n');
+      H.push(Below[I].Name, Below[I].NameLen);
+      H.pushByte(' ');
+      H.push(Below[I].Digest, 64);
+    }
+    return H.hex();
+  };
+
+  if (TIdx.Owner != this || TIdx.Mod != &M || TIdx.How != How || TIdx.FuncCount != M.size()) {
+    // Only build the module-wide sorted index once a module is large enough to benefit.
+    if (M.size() <= 128 || !TIdx.build(this, M, How))
+      return HashSlow();
+  }
+  if (!TIdx.Usable)
+    return HashSlow();
+  auto RootIt = TIdx.IdOf.find(&F);
+  if (RootIt == TIdx.IdOf.end())
+    return HashSlow();
+  const uint32_t Root = RootIt->second;
+  auto Ensure = [&](uint32_t Id) -> bool {
+    if (TIdx.Ready[Id])
+      return true;
+    const Function *G = TIdx.Funcs[Id];
+    const std::string &Print = own(*G);
+    const StringRef Name = G->getName();
+    std::string &Line = TIdx.Lines[Id];
+    Line.clear();
+    Line.reserve(Name.size() + Print.size() + 2);
+    Line.push_back('\n');
+    Line.append(Name.data(), Name.size());
+    Line.push_back(' ');
+    Line.append(Print.data(), Print.size());
+    auto &Edges = TIdx.Adj[Id];
+    Edges.clear();
+    for (const Function *Callee : DirectCallees.find(G)->second) {
+      auto It = TIdx.IdOf.find(Callee);
+      if (It == TIdx.IdOf.end())
+        return false;
+      Edges.push_back(It->second);
+    }
+    TIdx.Ready[Id] = 1;
+    return true;
+  };
+  auto HashFromScc = [&]() -> std::string {
+    FastSha256 H;
+    H.push(ModuleHeader);
+    H.push("\nO");
+    H.push(std::to_string(int(Level)));
+    H.push(Own);
+    const uint32_t S = TIdx.SccOf[Root];
+    const uint64_t *Bits = &TIdx.SccReach[size_t(S) * size_t(TIdx.Words)];
+    const uint32_t MinW = TIdx.SccMinWord[S], MaxW = TIdx.SccMaxWord[S];
+    const uint32_t RootW = Root >> 6;
+    const uint64_t RootMask = ~(uint64_t(1) << (Root & 63u));
+    uint32_t RunStart = 0, RunEnd = 0;
+    auto FlushRun = [&]() {
+      if (RunStart < RunEnd)
+        H.push(TIdx.FlatLines.data() + TIdx.LineOff[RunStart], TIdx.LineOff[RunEnd] - TIdx.LineOff[RunStart]);
+      RunStart = RunEnd = 0;
+    };
+    for (uint32_t W = MinW; W <= MaxW; ++W) {
+      uint64_t Mask = Bits[W];
+      if (W == RootW)
+        Mask &= RootMask;
+      if (!Mask) {
+        FlushRun();
+        continue;
+      }
+      const uint32_t Base = W << 6;
+      if (Mask == ~uint64_t(0)) {
+        if (RunStart == RunEnd)
+          RunStart = Base;
+        RunEnd = Base + 64u;
+        continue;
+      }
+      while (Mask) {
+        const uint32_t Lo = uint32_t(llvm::countr_zero(Mask));
+        const uint64_t Shifted = Mask >> Lo;
+        const uint32_t Len = Shifted == ~uint64_t(0) ? 64u - Lo : uint32_t(llvm::countr_one(Shifted));
+        const uint32_t A = Base + Lo, B = A + Len;
+        if (RunStart == RunEnd) {
+          RunStart = A;
+          RunEnd = B;
+        } else if (A == RunEnd) {
+          RunEnd = B;
+        } else {
+          FlushRun();
+          RunStart = A;
+          RunEnd = B;
+        }
+        Mask = (Lo + Len >= 64u) ? 0 : (Mask & (~uint64_t(0) << (Lo + Len)));
+      }
+    }
+    FlushRun();
+    return H.hex();
+  };
+  if (TIdx.SccReady)
+    return HashFromScc();
+  if (!Ensure(Root))
+    return HashSlow();
+  if (++TIdx.Gen == 0) {
+    std::fill(TIdx.Mark.begin(), TIdx.Mark.end(), 0);
+    TIdx.Gen = 1;
+  }
+  const uint32_t Gen = TIdx.Gen;
+  TIdx.Mark[Root] = Gen;
+  SmallVector<uint32_t, 64> Work;
+  uint32_t MinId = uint32_t(TIdx.Funcs.size()), MaxId = 0, Count = 0;
+  for (uint32_t To : TIdx.Adj[Root])
+    if (TIdx.Mark[To] != Gen) {
+      TIdx.Mark[To] = Gen;
+      Work.push_back(To);
+    }
+  while (!Work.empty()) {
+    const uint32_t U = Work.pop_back_val();
+    if (!Ensure(U))
+      return HashSlow();
+    MinId = std::min(MinId, U);
+    MaxId = std::max(MaxId, U);
+    ++Count;
+    for (uint32_t To : TIdx.Adj[U])
+      if (TIdx.Mark[To] != Gen) {
+        TIdx.Mark[To] = Gen;
+        Work.push_back(To);
+      }
+  }
+  if (Count >= 64 && !TIdx.SccFailed && ++TIdx.DeepQueries >= 2 && TIdx.buildSccReach(Ensure))
+    return HashFromScc();
+  FastSha256 H;
+  H.push(ModuleHeader);
+  H.push("\nO");
+  H.push(std::to_string(int(Level)));
+  H.push(Own);
+  if (Count) {
+    for (uint32_t I = MinId; I <= MaxId; ++I)
+      if (TIdx.Mark[I] == Gen && I != Root)
+        H.push(TIdx.Lines[I]);
+  }
+  return H.hex();
 }
 
 std::string FunctionFingerprint::passing(const Function &F, OptimizationLevel Level) const {
@@ -653,6 +1210,7 @@ std::string FunctionFingerprint::passing(const Function &F, OptimizationLevel Le
   if (First) {
     OwnCache[&F] = std::move(First->first);
     DirectCallees[&F] = std::move(First->second);
+    TIdx.invalidateOne(this, &F);
   }
   return S;
 }
@@ -660,6 +1218,7 @@ std::string FunctionFingerprint::passing(const Function &F, OptimizationLevel Le
 void FunctionFingerprint::forget(const Function &F) const {
   OwnCache.erase(&F);
   DirectCallees.erase(&F);
+  TIdx.invalidateOne(this, &F);
   lookAway(M, Slots, How == Scheme::PareX86, F);
 }
 
