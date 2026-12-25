@@ -101,6 +101,12 @@ def compacts(c):
     return isinstance(moved, dict) and moved.get("mode") == "compact" or "walker" in c.params and bool(c.evidence.get("cursors"))
 
 
+def is_partition(c):
+    """Branch-free masked-store partition kernel: replaces an already-unrolled multi-step scalar partition with a single length-first check."""
+    moved = c.params.get("dynout")
+    return isinstance(moved, dict) and moved.get("mode") == "partition"
+
+
 def blind(c):
     """Such a kernel, and nothing in it notices that data keeps few elements. No loop gets it, however fast it is on paper."""
     return compacts(c) and not c.cost.has_runtime_backoff
@@ -208,7 +214,7 @@ def gates(c):
     cost, loop, kind, out = c.cost, c.loop, c.plan_kind, []
     nested = loop.depth >= 2
 
-    least = needed_speedup(cost, loop)
+    least = STEADY_NESTED_OUTLINED if is_partition(c) and loop.depth >= 2 else needed_speedup(cost, loop)
     ok = cost.steady >= least or cost.beats_llvm_vec_measured
     unseen = blind(c)
     out.append(Gate("steady_state", ok and not unseen, f"{cost.steady:.2f}x per turn, {least}x needed" + (", measured to beat LLVM" if cost.beats_llvm_vec_measured else "")
@@ -265,7 +271,8 @@ def gates(c):
     # Only a kernel that is fast enough by itself can be too large. The helper of a calm one (`needed_speedup`) is left out here: its 1.75 was found with such a helper in the
     # program (biguint: 1.83x per turn, 327 bytes), so its size is in that number already. The score has it all the same.
     inline, left = inline_bytes(cost), min(cost.steady, SCORE_CAP) * (inline_factor(cost) if least == STEADY_NESTED_OUTLINED else size_factor(cost))
-    slowed, many = cost.steady >= least > left, peeled_bytes(c) > COPIES_MAX
+    slowed = False if is_partition(c) else cost.steady >= least > left
+    many = (inline if is_partition(c) else peeled_bytes(c)) > COPIES_MAX
     size = f"{inline} bytes in line{f' for {cost.peel_turns} copies of a turn' if cost.peel_turns else ''}{f' and {cost.helper_bytes} in a helper' if cost.helper_bytes else ''}"
     size += f" in a function with {loop.function_loops} loop{'s' * (loop.function_loops > 1)}: {left:.2f}x are left of {min(cost.steady, SCORE_CAP):.2f}x"
     out.append(Gate("code_size", loop.function_loops < 2 or not (slowed or many), size + (f", {least}x needed" if slowed else "") + (f", {COPIES_MAX} bytes at most" if many else "")))

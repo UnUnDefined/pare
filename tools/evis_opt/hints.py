@@ -98,12 +98,16 @@ def anti_slp(ctx, prints):
             continue  # `side_by_side` would find the same after a walk through all nodes
         w = 64
         n = side_by_side(c)
+        ev = {"multiplications": n}
         if not n and c["kind"] == "loop" and hook == _context.EARLY:
             w, n = 32, side_by_side(c, 32)
+            ev = {"multiplications": n}
+        if not n and hook == _context.EARLY and (bw := byte_assembled_load(c)):
+            w, n, ev = bw, 1, {"byte_assembled_load": bw}
         if n and w > max(out[function, hook].params["widths"] if (function, hook) in out else (0,)):
             m, header = c["metadata"], header if c["kind"] == "loop" else -1
             out[function, hook] = OptCandidate("evis_hints", "anti_slp", m.get("module", ""), function, adapters._HOOK[hook], prints[function, hook], header, m["region_id"], "", {"widths": [w], "mode": f"suppress_{w}"},
-                                               None, "static:anti_slp_v1", {"multiplications": n}, ctx.loops.facts(function, hook, header, data_exit=False))
+                                               None, "static:anti_slp_v1", ev, ctx.loops.facts(function, hook, header, data_exit=False))
     return list(out.values())
 
 
@@ -178,3 +182,50 @@ def side_by_side(contract, width=64):
         later = [x | later[k] if x >> k & 1 else x for x in later]
     closed = any(through[p["next"]] >> j & 1 and (i == j or later[j] >> i & 1) for i, p in enumerate(phis) for j in range(len(phis)))
     return count if closed else 0
+
+
+def byte_assembled_load(contract):
+    """Return 64 or 32 if the contract has a 4- or 8-byte OR-reduction tree of shifted 8-bit loads (mirroring `hasByteAssembledLoad` in evis_hints.cpp), else 0."""
+    from pare_contract import schema
+    nodes = contract["body"]["nodes"]
+    if any(n["op"] in schema.IEEE for n in nodes):
+        return 0
+    number = lambda i: int(nodes[i]["v"]) if nodes[i]["op"] == "const" else None  # noqa: E731
+
+    def byte_term(i, w):
+        n = nodes[i]
+        shift = 0
+        if n["op"] == "shl" and n["w"] == w:
+            s = number(n["a"][1])
+            if s is None or s < 0 or s >= w or s % 8 != 0:
+                return None
+            shift, n = s, nodes[n["a"][0]]
+        if n["op"] != "zext" or n["w"] != w:
+            return None
+        src = n["a"][0]
+        return (shift, src) if nodes[src]["op"] == "load" and nodes[src]["w"] == 8 else None
+
+    best = 0
+    for i, n in enumerate(nodes):
+        w = n.get("w")
+        if n["op"] != "or" or w not in (32, 64) or w <= best:
+            continue
+        stack, leaves, seen = [i], [], set()
+        while stack and len(leaves) <= 32:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            cn = nodes[cur]
+            if cn["op"] == "or" and cn.get("w") == w:
+                stack.extend(cn.get("a", ()))
+            else:
+                leaves.append(cur)
+        shifts, loads = set(), set()
+        for leaf in leaves:
+            if (term := byte_term(leaf, w)) is not None:
+                shifts.add(term[0])
+                loads.add(term[1])
+        if len(shifts) >= 4 and len(loads) >= 4:
+            best = w
+    return best

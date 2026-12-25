@@ -158,8 +158,9 @@ def price(x, turn, spec, codes, slack=False, longest=0, parsed=None):
         each = LATCH + spent(code, STREAMS[:len(t.streams)], R.RSI)
         each += sum((CURSOR + spent(codes[n], (R.RDI, R.RSI, R.RDX), R.RDI)) * (len(o["vals"]) // w) for n, o in zip(spec["units"], about["targets"], strict=True))
         entry = LANES_ENTRY + PAIR * sum(x["ask"] for x in about["pairs"])
-        size = round((each + entry + x["steps"]) * BYTES_PER_INSTRUCTION)
-        return CostVector(x["steps"], each, entry, 0, HEAVY[1] if entry > HEAVY[0] else CUT_LEAST, size, False, short_exit_uops=LENGTH_TEST + 2, inline_bytes=size, helper_bytes=sum(len(dynout_proofs.places_table(k)) for k in {o["size"] for o in about["targets"]}))
+        # `places_table` lives in `.rodata` (data, not I-cache executable code), matching `compact` below (`helper_bytes=0`).
+        size = round((each + entry) * BYTES_PER_INSTRUCTION)
+        return CostVector(x["steps"], each, entry, 0, HEAVY[1] if entry > HEAVY[0] else CUT_LEAST, size, False, short_exit_uops=LENGTH_TEST + 2, inline_bytes=size)
     each = LATCH + spent(code, STREAMS[:len(t.streams)], R.RSI if mode == "compact" else None)
     if mode == "compact":
         each += sum(CURSOR + spent(codes[n], (R.RDI, R.RSI, R.RDX), R.RDI) for n in spec["slack" if slack else "units"])
