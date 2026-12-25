@@ -251,11 +251,12 @@ class Body:
 
     @staticmethod
     def reach(ways, start, without):
-        """All blocks that one gets to from `start` and never through `without`"""
+        """All blocks that one gets to from `start` and never through `without` (block name or set of block names)."""
+        stop = without if isinstance(without, (set, frozenset)) else {without}
         seen, todo = set(), [start]
         while todo:
             b = todo.pop()
-            if b not in seen and b != without:
+            if b not in seen and b not in stop:
                 seen.add(b)
                 todo += ways[b]
         return seen
@@ -273,6 +274,15 @@ class Body:
         found = list(self.loops(blocks))
         return any(marked and wide(x for b in inside for x in self.lines[b]) for inside, marked in found) if found else wide(x for b in blocks for x in self.lines[b])
 
+    def has_memcheck(self):
+        """True if LLVM's LoopVectorize had to emit an internal runtime alias/SCEV check inside the fast copy."""
+        return any(b.startswith(("vector.memcheck", "vector.scevcheck")) for b in self.lines)
+
+    def pure_vector_copy(self):
+        """True if every wide-vector instruction in this copy is only a plain load or store (the vector-loop twin of memcpy/memmove)."""
+        vec_lines = [x for b in self.lines for x in self.lines[b] if wide([x])]
+        return bool(vec_lines) and all(re.match(r"^\s*(?:%[^\s=]+\s*=\s*load\b|store\b)", x) for x in vec_lines)
+
     def beside(self, callee):
         """For each call of `callee`, the blocks that only the other answer of its guard leads to: the loop as it was, and what LLVM has made of it. None if there is no
         such test in front of the call."""
@@ -283,7 +293,18 @@ class Body:
                 yield None
                 continue
             (fork,) = self.back[call]
-            yield set().union(*(self.reach(self.to, b, fork) for b in self.to[fork] - {call})) - self.reach(self.to, call, fork)
+            alt = self.to[fork] - {call}
+            # Climb a short-circuit guard chain (raw trip-count check -> alias/no-wrap checks -> call) sharing the same fallback target(s).
+            guard_chain = {fork}
+            cur = fork
+            while len(self.back[cur]) == 1:
+                (up,) = self.back[cur]
+                if self.to[up] - {cur} == alt:
+                    guard_chain.add(up)
+                    cur = up
+                else:
+                    break
+            yield set().union(*(self.reach(self.to, b, guard_chain) for b in alt)) - self.reach(self.to, call, guard_chain)
 
 
 def fast_name(guard):
@@ -325,6 +346,8 @@ def useful(guards, result, ir):
             return "dropped: the loop itself was not found"
         if copy.vectorized(set(copy.lines)):
             if not any(body.vectorized(blocks) for body, blocks in beside):
+                if not no_wrap and copy.has_memcheck() and copy.pure_vector_copy():
+                    return "dropped: copy keeps a runtime alias check for a pure memory copy"
                 return "kept: LLVM makes vector code of the copy, and not of the loop itself"
             if no_wrap:
                 copy_lines = [x for b in copy.lines for x in copy.lines[b]]

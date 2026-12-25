@@ -464,6 +464,37 @@ public:
     return N;
   }
 
+  // Innermost scalar loops (excluding loops already vectorized by LLVM).
+  static unsigned scalarLoops(Function &F, FunctionAnalysisManager &FAM) {
+    const LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
+    unsigned N = 0;
+    for (const Loop *L : LI.getLoopsInPreorder())
+      if (L->isInnermost() && !findOptionMDForLoop(L, "llvm.loop.isvectorized"))
+        ++N;
+    return N;
+  }
+
+  // A tiny register-only loop (<= 8 non-PHI/non-debug/non-assume instructions, no memory/calls) that already
+  // had a small constant bound receives remainder-free constant unrolling from plain LLVM; stripping its constant
+  // exit leaves either a runtime-unroll remainder branch (double mispredict) or a 1x loop capped by taken-branch
+  // front-end bandwidth on OoO x86-64 cores.
+  static bool isTinyPureLoop(const Loop &L) {
+    unsigned Insts = 0;
+    for (const BasicBlock *B : L.blocks()) {
+      for (const Instruction &I : *B) {
+        if (isa<PHINode>(I) || isa<DbgInfoIntrinsic>(I))
+          continue;
+        if (const auto *II = dyn_cast<IntrinsicInst>(&I); II && II->getIntrinsicID() == Intrinsic::assume)
+          continue;
+        if (I.mayReadOrWriteMemory() || isa<CallBase>(I))
+          return false;
+        if (++Insts > 8)
+          return false;
+      }
+    }
+    return Insts > 0;
+  }
+
   // Metadata-only unroll pin on loops that lost an exit and all their ancestor loops (same metadata mechanism as `mark`).
   static void pinUnroll(Function &F, ArrayRef<WeakTrackingVH> ExitLost) {
     if (ExitLost.empty())
@@ -481,11 +512,59 @@ public:
     }
   }
 
+  // Surgical metadata-only unroll pin on specific innermost loops whose small constant upper bound was removed by a hint.
+  static void pinLoopsOnly(Function &F, ArrayRef<WeakTrackingVH> Headers) {
+    if (Headers.empty())
+      return;
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+    SmallPtrSet<Loop *, 8> Seen;
+    for (const WeakTrackingVH &V : Headers) {
+      auto *H = dyn_cast_or_null<BasicBlock>(static_cast<Value *>(V));
+      if (!H)
+        continue;
+      if (Loop *L = LI.getLoopFor(H); L && Seen.insert(L).second)
+        L->setLoopAlreadyUnrolled();
+    }
+  }
+
   // The same on a copy that is thrown away, whatever comes out. False if LLVM does not accept it.
-  // Also rehearses Cleanup when an exit was removed from a loop, setting PinUnroll if Cleanup proliferates innermost early-exit loops.
-  bool rehearse(const Job &J, FunctionAnalysisManager &FAM, FunctionPassManager &Cleanup, bool &PinUnroll) {
+  // Also rehearses Cleanup when an exit was removed from a loop, setting PinUnroll if Cleanup proliferates innermost early-exit loops,
+  // or recording PinConstBlocks / DropConstBlocks when deleting a small constant-bounded exit turns a loop runtime-bounded and downstream
+  // runtime unrolling splits it into an unrolled loop plus remainder loop.
+  bool rehearse(const Job &J, FunctionAnalysisManager &FAM, FunctionPassManager &Cleanup, bool &PinUnroll, SmallVectorImpl<int> &PinConstBlocks,
+                SmallVectorImpl<int> &DropConstBlocks) {
     PinUnroll = false;
+    PinConstBlocks.clear();
+    DropConstBlocks.clear();
     CloneRehearsal Trial(*J.F, &FAM);
+
+    // Snapshot multi-exit innermost loops with a small constant upper bound (<= 128) BEFORE editing.
+    constexpr unsigned kSmallConstBound = 128;
+    SmallVector<std::pair<WeakTrackingVH, int>, 4> SmallConstBefore;
+    const bool MayDropExit = Cfg.Hints.Cleanup && !Cfg.Hints.Placebo &&
+                             any_of(J.Use, [](const HintItem *H) { return H->Kind == HintItem::Edge || H->Kind == HintItem::Bit; });
+    if (MayDropExit) {
+      DenseMap<const BasicBlock *, int> BlockIdx;
+      int Idx = 0;
+      for (const BasicBlock &B : Trial.fn())
+        BlockIdx[&B] = Idx++;
+      const LoopInfo &PreLI = FAM.getResult<LoopAnalysis>(Trial.fn());
+      ScalarEvolution &PreSE = FAM.getResult<ScalarEvolutionAnalysis>(Trial.fn());
+      for (const Loop *L : PreLI.getLoopsInPreorder()) {
+        if (!L->isInnermost())
+          continue;
+        SmallVector<BasicBlock *, 8> Exits;
+        L->getExitingBlocks(Exits);
+        if (Exits.size() <= 1)
+          continue;
+        const unsigned MaxTC = PreSE.getSmallConstantMaxTripCount(L);
+        if (MaxTC > 0 && MaxTC <= kSmallConstBound)
+          SmallConstBefore.push_back({WeakTrackingVH(L->getHeader()), BlockIdx.lookup(L->getHeader())});
+      }
+      FAM.invalidate(Trial.fn(), PreservedAnalyses::none());
+    }
+
     SmallVector<WeakTrackingVH, 8> ExitLost;
     const auto Left = edit(Trial.fn(), J, &ExitLost);
     for (GlobalVariable *G : Made)
@@ -503,10 +582,70 @@ public:
       return true;
     const unsigned Versions = unsigned(count_if(J.Use, [&](const HintItem *H) { return H->Kind == HintItem::Version && !Left.count(H); }));
     FAM.invalidate(Trial.fn(), PreservedAnalyses::none());
+
+    // Detect loops whose small constant upper bound disappeared when an edge/bit hint closed their constant exit.
+    SmallVector<std::pair<WeakTrackingVH, int>, 4> LostConst;
+    if (!SmallConstBefore.empty()) {
+      const LoopInfo &PostLI = FAM.getResult<LoopAnalysis>(Trial.fn());
+      ScalarEvolution &PostSE = FAM.getResult<ScalarEvolutionAnalysis>(Trial.fn());
+      for (const auto &[VH, OrigIdx] : SmallConstBefore) {
+        auto *H = dyn_cast_or_null<BasicBlock>(static_cast<Value *>(VH));
+        const Loop *L = H ? PostLI.getLoopFor(H) : nullptr;
+        if (!L || !L->isInnermost() || L->getHeader() != H)
+          continue;
+        const unsigned PostMaxTC = PostSE.getSmallConstantMaxTripCount(L);
+        if (PostMaxTC == 0 || PostMaxTC > kSmallConstBound)
+          LostConst.push_back({WeakTrackingVH(H), OrigIdx});
+      }
+    }
+
     const unsigned Before = earlyExitLoops(Trial.fn(), FAM);
+    const unsigned ScalarPreCleanup = LostConst.empty() ? 0 : scalarLoops(Trial.fn(), FAM);
     FAM.invalidate(Trial.fn(), Cleanup.run(Trial.fn(), FAM));
     const unsigned After = earlyExitLoops(Trial.fn(), FAM);
     PinUnroll = After > Before + Versions;
+
+    // If a small constant-bounded loop became runtime-bounded, probe downstream vectorization + runtime unrolling
+    // on the throwaway clone (with all unrelated loops pinned so only the affected loop can unroll).
+    if (!PinUnroll && !LostConst.empty()) {
+      DenseMap<const BasicBlock *, int> WatchIdx;
+      for (const auto &[VH, OrigIdx] : LostConst)
+        if (auto *H = dyn_cast_or_null<BasicBlock>(static_cast<Value *>(VH)))
+          WatchIdx[H] = OrigIdx;
+      DenseMap<int, bool> TinyPure;
+      const LoopInfo &MidLI = FAM.getResult<LoopAnalysis>(Trial.fn());
+      bool AnyAlive = false;
+      for (Loop *L : MidLI.getLoopsInPreorder()) {
+        if (!L->isInnermost())
+          continue;
+        if (auto It = WatchIdx.find(L->getHeader()); It != WatchIdx.end()) {
+          AnyAlive = true;
+          TinyPure[It->second] = isTinyPureLoop(*L);
+        } else {
+          L->setLoopAlreadyUnrolled();
+        }
+      }
+      auto Classify = [&] {
+        for (const auto &[VH, OrigIdx] : LostConst) {
+          if (TinyPure.lookup(OrigIdx))
+            DropConstBlocks.push_back(OrigIdx);
+          else
+            PinConstBlocks.push_back(OrigIdx);
+        }
+      };
+      const unsigned ScalarPostCleanup = scalarLoops(Trial.fn(), FAM);
+      if (ScalarPostCleanup > ScalarPreCleanup + Versions) {
+        Classify();
+      } else if (AnyAlive) {
+        FAM.invalidate(Trial.fn(), PreservedAnalyses::none());
+        FunctionPassManager UnrollProbe;
+        UnrollProbe.addPass(LoopVectorizePass());
+        UnrollProbe.addPass(LoopUnrollPass(LoopUnrollOptions(/*OptLevel=*/3)));
+        FAM.invalidate(Trial.fn(), UnrollProbe.run(Trial.fn(), FAM));
+        if (scalarLoops(Trial.fn(), FAM) > ScalarPostCleanup)
+          Classify();
+      }
+    }
     return true;
   }
 
@@ -897,14 +1036,44 @@ bool apply(Module &M, FunctionAnalysisManager &FAM, FunctionPassManager &Cleanup
   }
   Size Before, Edited, After;
   size_t Functions = 0;
-  for (const Job &J : Jobs) {
+  for (Job &J : Jobs) {
     bool Nothing = false;
     bool PinUnroll = false;
-    if (!A.rehearse(J, FAM, RehearsalCleanup, PinUnroll))
+    SmallVector<int, 4> PinConstBlocks;
+    SmallVector<int, 4> DropConstBlocks;
+    if (!A.rehearse(J, FAM, RehearsalCleanup, PinUnroll, PinConstBlocks, DropConstBlocks))
       continue;
+    if (!DropConstBlocks.empty()) {
+      const size_t BeforeUse = J.Use.size();
+      erase_if(J.Use, [&](const HintItem *H) {
+        if (!is_contained(DropConstBlocks, H->Header))
+          return false;
+        A.skip(*H, "tiny constant-bounded loop keeps remainder-free unrolling");
+        return true;
+      });
+      if (J.Use.empty())
+        continue;
+      if (J.Use.size() < BeforeUse) {
+        DropConstBlocks.clear();
+        if (!A.rehearse(J, FAM, RehearsalCleanup, PinUnroll, PinConstBlocks, DropConstBlocks))
+          continue;
+        PinConstBlocks.append(DropConstBlocks.begin(), DropConstBlocks.end());
+      } else {
+        PinConstBlocks.append(DropConstBlocks.begin(), DropConstBlocks.end());
+      }
+    }
     ++Functions;
     Before.add(*J.F);
     if (!Env.Placebo) {
+      SmallVector<WeakTrackingVH, 4> PinConstHandles;
+      if (!PinConstBlocks.empty()) {
+        SmallVector<BasicBlock *, 32> OrigBlocks;
+        for (BasicBlock &B : *J.F)
+          OrigBlocks.push_back(&B);
+        for (int Idx : PinConstBlocks)
+          if (Idx >= 0 && Idx < int(OrigBlocks.size()))
+            PinConstHandles.push_back(WeakTrackingVH(OrigBlocks[size_t(Idx)]));
+      }
       SmallVector<WeakTrackingVH, 8> ExitLost;
       const auto Left = A.edit(*J.F, J, PinUnroll ? &ExitLost : nullptr);
       A.keep();
@@ -912,8 +1081,12 @@ bool apply(Module &M, FunctionAnalysisManager &FAM, FunctionPassManager &Cleanup
         report_fatal_error("evis_hints: broken IR");
       A.done(J, Left);
       Nothing = Left.size() == J.Use.size();
-      if (PinUnroll && !Nothing && Env.Cleanup)
-        Applier::pinUnroll(*J.F, ExitLost);
+      if (!Nothing && Env.Cleanup) {
+        if (PinUnroll)
+          Applier::pinUnroll(*J.F, ExitLost);
+        else if (!PinConstHandles.empty())
+          Applier::pinLoopsOnly(*J.F, PinConstHandles);
+      }
     }
     Edited.add(*J.F);
     if (!Nothing && !Env.Placebo) // else the function is what it was

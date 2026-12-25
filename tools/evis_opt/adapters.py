@@ -336,7 +336,7 @@ def from_x86(path, loops=NOTHING):
             wide = len(_list(e["loads"])) if kind == "crc_fold" else 1  # bytes in a turn
             facts = loops.facts(*at, data_exit=False)  # a wrong hex digit is an error, not the usual end
             apart = k.outlined or (kind == "crc_fold" and _outlined(facts))
-            cost = CostVector(loops.scalar(*at, k.scalar * wide), k.per_turn * wide, k.entry, 0, _enough(e["min"], k.entry), k.size, apart, short_exit_uops=_front(2, facts, apart), **_bytes(apart, k.size))
+            cost = CostVector(loops.scalar(*at, k.scalar * wide), k.per_turn * wide, k.entry, 0, _enough(e["min"], k.entry), k.size, apart, short_exit_uops=_front(LENGTH_TEST, facts, apart), **_bytes(apart, k.size))
             params = {**({"loads": _list(e["loads"])} if "loads" in e else {}), **{k: e[k] for k in ("width", "order", "poly") if k in e}, "min": e["min"]}
         else:
             raise AdapterError(f"{path}: unknown kind {kind}")
@@ -352,7 +352,7 @@ def from_x86_ext(path, loops=NOTHING):
         if e["kind"] == "copy":
             k = KERNELS["copy"]
             facts, params = loops.facts(*at, data_exit=False), {"lanes": 0, "turn_sha256": e["turn"]}
-            cost = CostVector(loops.scalar(*at, k.scalar), k.per_turn, k.entry, 0, 16, k.size, k.outlined, short_exit_uops=_front(2, facts, k.outlined), **_bytes(k.outlined, k.size))
+            cost = CostVector(loops.scalar(*at, k.scalar), k.per_turn, k.entry, 0, 16, k.size, k.outlined, short_exit_uops=_front(LENGTH_TEST, facts, k.outlined), **_bytes(k.outlined, k.size))
         else:
             if "cost" not in x:
                 raise AdapterError(f"{path}: no cost for {e['function']}: the .proofs.json is missing")
@@ -360,7 +360,7 @@ def from_x86_ext(path, loops=NOTHING):
             facts, params = loops.facts(*at, data_exit=stops), {"lanes": e["lanes"], "turn_sha256": e["turn"]}
             apart, size = _outlined(facts), round(x["cost"] * e["lanes"] * BYTES_PER_INSTRUCTION)
             more = {k: x[k] for k in ("spill_ops", "slp_uops") if k in x}
-            cost = CostVector(x["steps"], block_cost(x["steps"], x["cost"], e["lanes"], **more)[1], LANES_ENTRY, 0, e["lanes"], size, apart, short_exit_uops=_front(2, facts, apart), **_bytes(apart, size), **more)
+            cost = CostVector(x["steps"], block_cost(x["steps"], x["cost"], e["lanes"], **more)[1], LANES_ENTRY, 0, e["lanes"], size, apart, short_exit_uops=_front(LENGTH_TEST, facts, apart), **_bytes(apart, size), **more)
         out.append(_candidate(e, "evis_vec", e["kind"], _HOOK[hook], params, cost, facts, {**x, "contract": (x.get("turn_proof") or {}).get("contract", "")}))
     return out
 

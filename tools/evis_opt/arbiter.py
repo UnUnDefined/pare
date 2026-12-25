@@ -58,7 +58,7 @@ BEATS_LLVM = {"vec_pixel", "seq_hex_decode", "seq_hex_encode", "seq_crc_fold", "
 SPECIAL = {"seq_hex_decode": {"vec_lanes"}, "seq_hex_encode": {"vec_lanes"}, "vec_pixel": {"vec_lanes"}}
 # These look at the number of turns before anything else, so that a short input pays for that test only, see `most_in_front`. In exchange nothing is peeled. The
 # one exception is seq_subset_scan in a loop that data can end: the number of turns that are left does not say there that the text is long.
-LENGTH_FIRST = ("seq_varint_decode", "vec_dynout", "vec_dyn_copy", "seq_subset_scan")
+LENGTH_FIRST = ("seq_varint_decode", "vec_dynout", "vec_dyn_copy", "seq_subset_scan", "vec_lanes", "seq_vec_prefix")
 # TIE_BREAK is a part of the file format, and the plugin compares it word for word. A kind that came later gets its place here.
 _ORDER = (*plan_schema.TIE_BREAK[:2], "seq_crc32c_step", *plan_schema.TIE_BREAK[2:])
 _RANK = {k: i for i, k in enumerate(_ORDER)}
@@ -131,11 +131,26 @@ def most_in_front(c):
     return max(CHEAP_EXIT, min(c.cost.scalar_uops_per_turn / 2, SHORT_EXIT_NESTED if c.loop.depth >= 2 else SHORT_EXIT))
 
 
+def short_exit_uops_of(c):
+    """Honest short-exit uop cost for a candidate. `seq_vec_prefix` always emits a single raw-length branch first
+    (CHEAP_EXIT = 2 uops, plus PUSH when outlining forces stack alignment in a leaf function) even when its planner
+    leaves `short_exit_uops` unset."""
+    if c.cost.short_exit_uops is not None:
+        return c.cost.short_exit_uops
+    if c.plan_kind == "seq_vec_prefix":
+        return CHEAP_EXIT + (PUSH if c.loop.is_leaf else 0)
+    return None
+
+
 def one_test(c):
     """Does a run that is too short pay what `short_exit_uops` says, and not the whole entry? So it is if the number of turns is asked for before anything else.
     A reduction in a loop within a loop has to do that with one test: there are loops over a handful of elements in hot functions, and what comes before the
     test (the length of a slice, divided by the size of its elements) is as much as such a loop has to do (fst: `Node::new`, 4.3% more instructions)."""
     cost, loop = c.cost, c.loop
+    if c.plan_kind == "vec_lanes":
+        if "reductions" in c.params and loop.depth >= 2 and (cost.short_exit_uops is None or cost.short_exit_uops > CHEAP_EXIT):
+            return False
+        return cost.short_exit_uops is not None
     if c.plan_kind in LENGTH_FIRST:
         return True
     if c.plan_kind == "seq_bitbuf_refill":
@@ -155,8 +170,22 @@ def heavy_entry(c):
 def length_first(c):
     """What is wrong with a kernel of LENGTH_FIRST"""
     cost, loop, most = c.cost, c.loop, most_in_front(c)
-    if cost.short_exit_uops is None or cost.short_exit_uops > most:
-        yield f"a short input pays {'an unknown number of' if cost.short_exit_uops is None else format(cost.short_exit_uops, 'g')} uops, {most:g} allowed"
+    short = short_exit_uops_of(c)
+    if c.plan_kind == "vec_lanes":
+        if short is not None and short > most:
+            yield f"a short input pays {short:g} uops, {most:g} allowed"
+        if loop.data_dependent_exit:
+            if short is not None and cost.peel_turns == 0:
+                if cost.entry_overhead_uops > SHORT_EXIT:  # a long input, and it ends at once all the same
+                    yield f"data may end the loop at once, after an entry of {cost.entry_overhead_uops:g} uops"
+            else:
+                if cost.peel_turns < PEEL:
+                    yield f"data may end the loop at once, and only {cost.peel_turns} turns are peeled"
+                if cost.short_exit > SHORT_EXIT:
+                    yield f"a short run pays {cost.short_exit:g} uops"
+        return
+    if short is None or short > most:
+        yield f"a short input pays {'an unknown number of' if short is None else format(short, 'g')} uops, {most:g} allowed"
     if c.plan_kind == "seq_subset_scan":
         need = IDLE_SHORT_TEST if c.params.get("class") in SHORT_TESTS else IDLE_LONG_TEST
         if not cost.outlined:
@@ -220,7 +249,8 @@ def gates(c):
     out.append(Gate("steady_state", ok and not unseen, f"{cost.steady:.2f}x per turn, {least}x needed" + (", measured to beat LLVM" if cost.beats_llvm_vec_measured else "")
                     + (", but slower than before where data keeps few elements, and nothing in the kernel notices that" if unseen else "")))
 
-    nested_short = cost.short_exit_uops if one_test(c) and cost.short_exit_uops is not None else cost.short_exit
+    short_eff = short_exit_uops_of(c)
+    nested_short = short_eff if one_test(c) and short_eff is not None else cost.short_exit
     if kind == "seq_bitbuf_refill":
         max_possible = 7 if c.params.get("form") == "msb_skew" else 8
         turns, why = max(BITBUF_MIN_BYTES, cost.breakeven), []
@@ -247,10 +277,9 @@ def gates(c):
 
     why = list(length_first(c)) if kind in LENGTH_FIRST else []
     if loop.data_dependent_exit and kind not in LENGTH_FIRST:
-        rare_vec_stop = kind == "vec_lanes" and cost.short_exit_uops is not None and cost.short_exit_uops <= 4 and cost.entry_overhead_uops <= SHORT_EXIT
-        if cost.peel_turns < PEEL and not rare_vec_stop:
+        if cost.peel_turns < PEEL:
             why.append(f"data may end the loop at once, and only {cost.peel_turns} turns are peeled")
-        if cost.short_exit > SHORT_EXIT and not rare_vec_stop:
+        if cost.short_exit > SHORT_EXIT:
             why.append(f"a short run pays {cost.short_exit:g} uops")
     if nested and nested_short > SHORT_EXIT_NESTED:
         why.append(f"in a loop within a loop a short run pays {nested_short:g} uops")

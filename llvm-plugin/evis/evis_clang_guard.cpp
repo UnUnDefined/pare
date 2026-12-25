@@ -990,26 +990,34 @@ struct Maker {
     for (const char *A : {"target-cpu", "target-features", "tune-cpu"})
       if (F.hasFnAttribute(A))
         D.Guard->addFnAttr(F.getFnAttribute(A));
-    IRBuilder<> B(BasicBlock::Create(F.getContext(), "", D.Guard));
+    BasicBlock *EntryBB = BasicBlock::Create(F.getContext(), "entry", D.Guard);
+    BasicBlock *ChecksBB = BasicBlock::Create(F.getContext(), "checks", D.Guard);
+    BasicBlock *ShortBB = BasicBlock::Create(F.getContext(), "short", D.Guard);
+    IRBuilder<> B(EntryBB);
     Emitter E(B);
     for (Argument &A : D.Fast->args())
       E.Args[&A] = D.Guard->getArg(A.getArgNo());
-    Value *N = nullptr, *DivOk = nullptr;
+    Value *N = nullptr, *ModDiff = nullptr;
+    Type *ModCmpTy = nullptr;
     if (HasModEq) {
       Value *StartV = E.emit(ModInfo.Start), *LimV = E.emit(ModInfo.Limit);
       if (!StartV || !LimV)
         return no("a number of turns that the guard cannot compute");
-      Type *CmpTy = StartV->getType();
-      Value *Diff = B.CreateSub(LimV, StartV);
-      if (ModInfo.Step > 1)
-        DivOk = B.CreateICmpEQ(B.CreateAnd(Diff, ConstantInt::get(CmpTy, ModInfo.Step - 1)), ConstantInt::get(CmpTy, 0));
-      Value *TurnsCmp = ModInfo.Step > 1 ? B.CreateLShr(Diff, ConstantInt::get(CmpTy, Log2_64(ModInfo.Step))) : Diff;
+      ModCmpTy = StartV->getType();
+      ModDiff = B.CreateSub(LimV, StartV);
+      Value *TurnsCmp = ModInfo.Step > 1 ? B.CreateLShr(ModDiff, ConstantInt::get(ModCmpTy, Log2_64(ModInfo.Step))) : ModDiff;
       N = ModInfo.Bits == 32 ? B.CreateZExt(TurnsCmp, B.getInt64Ty()) : TurnsCmp;
     } else {
       N = E.emit(Turns);
       if (!N)
         return no("a number of turns that the guard cannot compute");
     }
+    // Emit divisibility, no-wrap bounds, address spans, and pointer overlap checks strictly in ChecksBB
+    // so short runs execute ONLY the raw trip-count test in EntryBB before branching to ShortBB.
+    B.SetInsertPoint(ChecksBB);
+    Value *DivOk = nullptr;
+    if (HasModEq && ModInfo.Step > 1)
+      DivOk = B.CreateICmpEQ(B.CreateAnd(ModDiff, ConstantInt::get(ModCmpTy, ModInfo.Step - 1)), ConstantInt::get(ModCmpTy, 0));
     SmallVector<Value *, 8> NoWrapConds;
     if (WantNoWrap) {
       D.NoWrapCount = applyNoWrap(SE, *FL, N, B, E, NoWrapConds);
@@ -1024,7 +1032,12 @@ struct Maker {
     if (!HasModEq)
       if (auto *K = dyn_cast<SCEVConstant>(Turns); K && K->getAPInt().ult(D.FloorTurns - 1))
         return no("too few turns");
-    Value *Ok = B.CreateICmpULT(B.CreateSub(N, B.getInt64(D.FloorTurns - 1)), B.getInt64(MaxTurns));
+    IRBuilder<> EB(EntryBB);
+    Value *TripOk = EB.CreateICmpULT(EB.CreateSub(N, EB.getInt64(D.FloorTurns - 1)), EB.getInt64(MaxTurns));
+    EB.CreateCondBr(TripOk, ChecksBB, ShortBB)->setMetadata(LLVMContext::MD_prof, MDBuilder(F.getContext()).createLikelyBranchWeights());
+    IRBuilder<>(ShortBB).CreateRet(EB.getFalse());
+
+    Value *Ok = B.getTrue();
     if (DivOk) {
       Ok = B.CreateAnd(Ok, DivOk);
       ++D.Tests;

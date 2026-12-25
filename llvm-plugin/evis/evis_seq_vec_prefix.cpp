@@ -229,7 +229,7 @@ class Prefix {
   std::optional<DominatorTree> DT;
   std::optional<LoopInfo> LI;
   Loop *Fast = nullptr;
-  BasicBlock *Chunk = nullptr, *Room = nullptr, *Look = nullptr, *Again = nullptr, *FastPH = nullptr, *Done = nullptr;
+  BasicBlock *Chunk = nullptr, *Calc = nullptr, *Room = nullptr, *Look = nullptr, *Again = nullptr, *FastPH = nullptr, *Done = nullptr;
   PHINode *Turn = nullptr;
   SmallVector<Slot, 4> Slots;
   DenseMap<PHINode *, std::pair<int64_t, int64_t>> Steps;
@@ -419,16 +419,21 @@ private:
   // -- values in front of the copy ------------------------------------------------------------------
 
   // The guard and the copy have to see the same value. An undefined one could be another one at every look.
-  Value *fixed(Value *V) {
+  // Values needed only after the raw length check are frozen in `Calc` (or `Room`/`Look`), never ahead of `Chunk`.
+  Value *fixed(Value *V, BasicBlock *At = nullptr) {
     if (isa<Constant>(V) && isGuaranteedNotToBeUndefOrPoison(V))
       return V;
-    if (auto It = Frozen.find(V); It != Frozen.end())
+    if (auto It = Frozen.find(V); It != Frozen.end()) {
+      if (At == Chunk)
+        if (auto *FI = dyn_cast<Instruction>(It->second); FI && FI->getParent() == Calc)
+          FI->moveBefore(Chunk->getFirstInsertionPt());
       return It->second;
+    }
     auto *P = dyn_cast<PHINode>(V);
     if (!(P && P->getParent() == Chunk) && isGuaranteedNotToBeUndefOrPoison(V, &*AC, Chunk->getTerminator(), &*DT)) // the phis are not complete yet
       return V;
     auto *D = dyn_cast<Instruction>(V);
-    BasicBlock *Where = D && (D->getParent() == Room || D->getParent() == Look) ? D->getParent() : Chunk;
+    BasicBlock *Where = D && (D->getParent() == Room || D->getParent() == Look) ? D->getParent() : (At == Chunk ? Chunk : Calc);
     IRBuilder<> B(Where, D && D->getParent() == Where && !isa<PHINode>(D) ? std::next(D->getIterator()) : Where->getFirstInsertionPt());
     return Frozen[V] = B.CreateFreeze(V, "evis.fixed");
   }
@@ -440,7 +445,7 @@ private:
   bool needs(const Lin &S, const BasicBlock *Where) { return any_of(S.Inv, [&](auto &P) { return inRoom(P.first, Where); }) || (S.Phi && inRoom(S.Phi->getIncomingValueForBlock(FastPH), Where)); }
 
   // The value of S with this offset after `After` turns (0 if null), as a number of this width.
-  Value *value(IRBuilder<> &B, const Lin &S, int64_t Offset, unsigned Width, Value *After = nullptr, int64_t Step = 0) {
+  Value *value(IRBuilder<> &B, const Lin &S, int64_t Offset, unsigned Width, Value *After = nullptr, int64_t Step = 0, BasicBlock *FreezeAt = nullptr) {
     Type *T = B.getIntNTy(Width);
     Value *Sum = nullptr;
     auto Term = [&](Value *V, int64_t Times) {
@@ -451,14 +456,53 @@ private:
       Sum = Sum ? B.CreateAdd(Sum, V) : V;
     };
     if (S.Phi)
-      Term(fixed(S.Phi->getIncomingValueForBlock(FastPH)), S.Coef);
+      Term(fixed(S.Phi->getIncomingValueForBlock(FastPH), FreezeAt), S.Coef);
     for (auto &[V, N] : S.Inv)
-      Term(fixed(V), N);
+      Term(fixed(V, FreezeAt), N);
     if (After && Step)
       Term(B.CreateZExtOrTrunc(After, T), Step);
     if (Offset || !Sum)
       Term(ConstantInt::get(T, uint64_t(Offset), /*IsSigned=*/true), 1);
     return Sum;
+  }
+
+  // Raw-length bound recorded for a `!Late` counted exit so `Chunk` can reject short runs with a single sub+cmp+jb
+  // BEFORE `Calc` runs `usub_sat`, `xor`, `lshr`/`udiv`, `umin`, or `Room` loads buffer headers.
+  struct RawBound {
+    Lin X, Y;
+    unsigned Width;
+    int64_t M;
+    bool Up, Signed;
+  };
+
+  Value *rawLengthTest(IRBuilder<> &B, const RawBound &RB) {
+    const unsigned __int128 Need128 = static_cast<unsigned __int128>(Opt.Min) * static_cast<unsigned __int128>(uint64_t(RB.M));
+    if (Need128 >> RB.Width)
+      return nullptr;
+    const uint64_t Need = uint64_t(Need128);
+    // Exact unsigned bound with matching-sign offset: fold `X.Lo` into the immediate threshold so `Limit - Base >= Need + |Lo|`
+    // needs only sub + cmp (no extra lea). If `Base + Lo` wraps around 2^Width, conservatively falls back to `Again` (the original loop).
+    if (!RB.Signed && RB.X.exact() && RB.Up && RB.X.Lo >= 0) {
+      const unsigned __int128 Total = Need128 + static_cast<unsigned __int128>(uint64_t(RB.X.Lo));
+      if (!(Total >> RB.Width)) {
+        Value *Base = value(B, RB.X, 0, RB.Width, nullptr, 0, Chunk);
+        Value *Limit = value(B, RB.Y, RB.Y.Lo, RB.Width, nullptr, 0, Chunk);
+        return B.CreateICmpUGE(B.CreateSub(Limit, Base), ConstantInt::get(Limit->getType(), uint64_t(Total)));
+      }
+    }
+    if (!RB.Signed && RB.X.exact() && !RB.Up && RB.X.Lo <= 0) {
+      const unsigned __int128 Total = Need128 + static_cast<unsigned __int128>(uint64_t(-RB.X.Lo));
+      if (!(Total >> RB.Width)) {
+        Value *Base = value(B, RB.X, 0, RB.Width, nullptr, 0, Chunk);
+        Value *Limit = value(B, RB.Y, RB.Y.Lo, RB.Width, nullptr, 0, Chunk);
+        return B.CreateICmpUGE(B.CreateSub(Base, Limit), ConstantInt::get(Limit->getType(), uint64_t(Total)));
+      }
+    }
+    // General `!Late` bound (including signed: `(Limit ^ Top) - (Bound ^ Top) == Limit - Bound` mod 2^W).
+    Value *Bound = value(B, RB.X, RB.Up ? RB.X.Hi : RB.X.Lo, RB.Width, nullptr, 0, Chunk);
+    Value *Limit = value(B, RB.Y, RB.Y.Lo, RB.Width, nullptr, 0, Chunk);
+    Value *Diff = RB.Up ? B.CreateSub(Limit, Bound) : B.CreateSub(Bound, Limit);
+    return B.CreateICmpUGE(Diff, ConstantInt::get(Diff->getType(), Need));
   }
 
   // -- Forms: how many turns certainly do not take a way. This is what proofs.py is about ------------------
@@ -468,21 +512,27 @@ private:
   // the offset is not one number, A is the end nearer to Y, and the other end must not be on the other side of zero.
   // Signed numbers are compared as unsigned ones with the top bit flipped.
 
-  bool forms(Value *T, bool Taken, bool Cut, SmallVectorImpl<std::pair<Value *, bool>> &Turns, unsigned Depth = 0) {
+  bool forms(Value *T, bool Taken, bool Cut, SmallVectorImpl<std::pair<Value *, bool>> &Turns, SmallVectorImpl<RawBound> &Raw, unsigned Depth = 0) {
     if (auto *N = dyn_cast<ConstantInt>(T))
       return N->isOne() != Taken || no("a way that is always taken");
     Value *P, *Q;
     if (Depth < 4 && match(T, m_Not(m_Value(P))))
-      return forms(P, !Taken, Cut, Turns, Depth + 1);
+      return forms(P, !Taken, Cut, Turns, Raw, Depth + 1);
     const bool Or = match(T, m_LogicalOr(m_Value(P), m_Value(Q)));
     if (Depth < 4 && (Or || match(T, m_LogicalAnd(m_Value(P), m_Value(Q))))) {
       if (Or == Taken) // both parts have to stay false (true)
-        return forms(P, Taken, Cut, Turns, Depth + 1) && forms(Q, Taken, Cut, Turns, Depth + 1);
-      const size_t Kept = R.Why.size();
-      if (forms(P, Taken, Cut, Turns, Depth + 1) || forms(Q, Taken, Cut, Turns, Depth + 1)) { // one is enough
+        return forms(P, Taken, Cut, Turns, Raw, Depth + 1) && forms(Q, Taken, Cut, Turns, Raw, Depth + 1);
+      const size_t Kept = R.Why.size(), RawKept = Raw.size();
+      if (forms(P, Taken, Cut, Turns, Raw, Depth + 1)) {
         R.Why.resize(Kept);
         return true;
       }
+      Raw.resize(RawKept);
+      if (forms(Q, Taken, Cut, Turns, Raw, Depth + 1)) { // one is enough
+        R.Why.resize(Kept);
+        return true;
+      }
+      Raw.resize(RawKept);
       return false;
     }
     auto *I = dyn_cast<ICmpInst>(T);
@@ -501,7 +551,7 @@ private:
     if (needs(*X, Look) || needs(*Y, Look))
       return no("a limit that is only known when it is too late");
     const bool Late = needs(*X, Room) || needs(*Y, Room);
-    IRBuilder<> B((Late ? Room : Chunk)->getTerminator());
+    IRBuilder<> B((Late ? Room : Calc)->getTerminator());
     if (!X->Phi && X->exact() && Y->exact()) { // the same answer in every turn
       Value *Now = B.CreateICmp(Pred, value(B, *X, X->Lo, Width), value(B, *Y, Y->Lo, Width));
       Turns.push_back({B.CreateSelect(Now, B.getInt64(0), B.getInt64(MaxTurns)), Late});
@@ -525,6 +575,8 @@ private:
     const bool Exact = S->first == S->second && X->exact();
     if (M > MaxStep || X->Hi - X->Lo > MaxSpan || (Width < 64 && ((uint64_t(M) | uint64_t(X->Hi - X->Lo)) >> Width))) // or do not fit into the number
       return no("a count with steps that are too large");
+    if (!Late)
+      Raw.push_back({*X, *Y, Width, M, Up, Signed});
     Value *Lo = value(B, *X, X->Lo, Width), *Hi = X->exact() ? Lo : value(B, *X, X->Hi, Width), *Limit = value(B, *Y, Y->Lo, Width);
     if (Signed) {
       Constant *Top = ConstantInt::get(Limit->getType(), APInt::getSignMask(Width));
@@ -883,13 +935,14 @@ public:
     SmallVector<BasicBlock *, 16> Blocks(L->blocks());
     SmallPtrSet<BasicBlock *, 16> InLoop(Blocks.begin(), Blocks.end());
 
-    // the blocks in front
+    // the blocks in front: Chunk (raw length-first test) -> Calc (full early forms) -> Room (header loads & late forms) -> Look (overlap checks)
     BasicBlock *PH = L->getLoopPreheader();
     Chunk = SplitBlock(PH, PH->getTerminator(), &*DT, &*LI);
-    Room = SplitBlock(Chunk, Chunk->getTerminator(), &*DT, &*LI);
+    Calc = SplitBlock(Chunk, Chunk->getTerminator(), &*DT, &*LI);
+    Room = SplitBlock(Calc, Calc->getTerminator(), &*DT, &*LI);
     Look = SplitBlock(Room, Room->getTerminator(), &*DT, &*LI);
     Again = SplitBlock(Look, Look->getTerminator(), &*DT, &*LI);
-    Chunk->setName("evis.chunk"), Room->setName("evis.room"), Look->setName("evis.look"), Again->setName("evis.again");
+    Chunk->setName("evis.chunk"), Calc->setName("evis.calc"), Room->setName("evis.room"), Look->setName("evis.look"), Again->setName("evis.again");
     FastPH = BasicBlock::Create(C, "evis.fast", &G, Again);
     Done = BasicBlock::Create(C, "evis.done", &G, Again);
     UncondBrInst::Create(Again, Done);
@@ -897,9 +950,10 @@ public:
     SmallVector<PHINode *, 8> Merged;                       // in Again
     for (PHINode &P : Header->phis()) {
       auto *X = PHINode::Create(P.getType(), 2, P.getName() + ".chunk", Chunk->begin());
-      auto *Y = PHINode::Create(P.getType(), 4, P.getName() + ".again", Again->begin());
+      auto *Y = PHINode::Create(P.getType(), 5, P.getName() + ".again", Again->begin());
       X->addIncoming(P.getIncomingValueForBlock(Again), PH);
       Y->addIncoming(X, Chunk);
+      Y->addIncoming(X, Calc);
       Y->addIncoming(X, Room);
       Y->addIncoming(X, Look);
       P.setIncomingValueForBlock(Again, Y);
@@ -907,8 +961,9 @@ public:
       Merged.push_back(Y);
     }
     auto Later = [&](Type *T, BasicBlock *B) { return new FreezeInst(PoisonValue::get(T), "evis.later", B->getTerminator()->getIterator()); };
-    Instruction *Enough = Later(Type::getInt1Ty(C), Chunk), *Pays = Later(Type::getInt1Ty(C), Room), *Good = Later(Type::getInt1Ty(C), Look), *Turns = Later(I64, Look);
-    ReplaceInstWithInst(Chunk->getTerminator(), CondBrInst::Create(Enough, Room, Again));
+    Instruction *RawEnough = Later(Type::getInt1Ty(C), Chunk), *Enough = Later(Type::getInt1Ty(C), Calc), *Pays = Later(Type::getInt1Ty(C), Room), *Good = Later(Type::getInt1Ty(C), Look), *Turns = Later(I64, Look);
+    ReplaceInstWithInst(Chunk->getTerminator(), CondBrInst::Create(RawEnough, Calc, Again));
+    ReplaceInstWithInst(Calc->getTerminator(), CondBrInst::Create(Enough, Room, Again));
     ReplaceInstWithInst(Room->getTerminator(), CondBrInst::Create(Pays, Look, Again));
     ReplaceInstWithInst(Look->getTerminator(), CondBrInst::Create(Good, FastPH, Again));
 
@@ -986,31 +1041,45 @@ public:
     R.Slots = unsigned(Slots.size());
     steps();
     SmallVector<std::pair<Value *, bool>, 8> Counts;
+    SmallVector<RawBound, 4> RawBounds;
     bool Fine = true;
     for (Edge &E : Edges) {
-      const bool Known = E.Test && forms(E.Test, E.Taken, E.Cut, Counts);
+      const bool Known = E.Test && forms(E.Test, E.Taken, E.Cut, Counts, RawBounds);
       if (!Known && E.Cut && Unprovable < 0)
         Unprovable = E.Index;
       Fine &= Known;
     }
-    IRBuilder<> B(Room->getTerminator()), Q(Chunk->getTerminator());
+    IRBuilder<> B(Room->getTerminator()), Q(Calc->getTerminator()), RB(Chunk->getTerminator());
     auto Least = [&](IRBuilder<> &Where, Value *A, Value *X) { return A ? Where.CreateBinaryIntrinsic(Intrinsic::umin, A, X) : X; };
     Value *Early = nullptr;
     for (auto &[V, Late] : Counts)
       if (!Late)
         Early = Least(Q, Early, V);
-    K = Early;
+    Value *UnclampedK = Early;
     for (auto &[V, Late] : Counts)
       if (Late)
-        K = Least(B, K, V);
-    K = Least(B, B.getInt64(MaxTurns), K ? K : B.getInt64(0));
+        UnclampedK = Least(B, UnclampedK, V);
+    UnclampedK = UnclampedK ? UnclampedK : B.getInt64(0);
+    // Keep the 64-bit MaxTurns clamp in `Look` (behind Chunk/Calc/Room) whenever Opt.Min <= MaxTurns so short runs avoid
+    // hoisting `movabs $MaxTurns` into the preheader, while still guaranteeing `K <= MaxTurns` before `memory(Checks)` and `Turns`.
+    if (Opt.Min <= MaxTurns) {
+      IRBuilder<> L0(&*Look->getFirstInsertionPt());
+      K = Least(L0, L0.getInt64(MaxTurns), UnclampedK);
+    } else {
+      K = Least(B, B.getInt64(MaxTurns), UnclampedK);
+    }
     Fine &= Fine && !Counts.empty();
     SmallVector<Value *, 8> Checks;
     if (Fine)
       Fine = memory(Checks);
     if (!Fine)
       return no(R.Why.empty() ? "nothing to count" : R.Why.front());
-    Pays->replaceAllUsesWith(B.CreateICmpUGE(K, B.getInt64(Opt.Min), "evis.pays"));
+    Value *RawAll = nullptr;
+    for (const RawBound &Bound : RawBounds)
+      if (Value *Cond = rawLengthTest(RB, Bound))
+        RawAll = RawAll ? RB.CreateAnd(RawAll, Cond) : Cond;
+    RawEnough->replaceAllUsesWith(RawAll ? RawAll : RB.getTrue());
+    Pays->replaceAllUsesWith(B.CreateICmpUGE(Opt.Min <= MaxTurns ? UnclampedK : K, B.getInt64(Opt.Min), "evis.pays"));
     IRBuilder<> A(Look->getTerminator());
     Value *All = A.getTrue();
     for (Value *V : Checks)
@@ -1018,7 +1087,7 @@ public:
     Good->replaceAllUsesWith(All);
     Enough->replaceAllUsesWith(Early ? Q.CreateICmpUGE(Early, Q.getInt64(Opt.Min)) : Q.getTrue());
     Turns->replaceAllUsesWith(K);
-    for (Instruction *I : {Good, Pays, Enough, Turns})
+    for (Instruction *I : {Good, Pays, Enough, RawEnough, Turns})
       I->eraseFromParent();
 
     // the state after them

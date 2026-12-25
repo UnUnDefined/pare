@@ -482,19 +482,64 @@ std::string withoutNotes(StringRef S) {
   return R;
 }
 
+// Removes standalone attribute-group references (` #0`, ` #12`) outside quotes so target-only attribute groups
+// hash identically to functions without attributes when target attributes are stripped.
+std::string withoutAttrRefs(StringRef S) {
+  std::string R;
+  R.reserve(S.size());
+  bool Quoted = false;
+  for (size_t I = 0; I < S.size(); ++I) {
+    Quoted ^= S[I] == '"';
+    if (!Quoted && S[I] == ' ' && I + 2 < S.size() && S[I + 1] == '#' && isDigit(S[I + 2])) {
+      I += 2;
+      while (I + 1 < S.size() && isDigit(S[I + 1]))
+        ++I;
+      continue;
+    }
+    R += S[I];
+  }
+  return R;
+}
+
+bool isTargetAttr(Attribute A) {
+  if (A.isEnumAttribute() && A.getKindAsEnum() == Attribute::NonLazyBind)
+    return true;
+  if (!A.isStringAttribute())
+    return false;
+  const StringRef K = A.getKindAsString();
+  return K == "target-cpu" || K == "target-features" || K == "tune-cpu";
+}
+
 struct Printer {
   Scheme How;
   ModuleSlotTracker &Slots;
   DenseMap<const void *, std::string> &AttrCache;
   DenseMap<const GlobalVariable *, std::string> &GlobalCache;
+  bool TargetBlind = false;
 
   const std::string &attributes(AttributeList L) {
     std::string &S = AttrCache[L.getRawPointer()];
     if (S.empty()) {
       S = "attributes";
-      for (unsigned I : L.indexes())
-        if (L.getAttributes(I).hasAttributes())
-          S += "\n" + std::to_string(I) + " " + L.getAttributes(I).getAsString();
+      for (unsigned I : L.indexes()) {
+        const AttributeSet Set = L.getAttributes(I);
+        if (!Set.hasAttributes())
+          continue;
+        if (!TargetBlind) {
+          S += "\n" + std::to_string(I) + " " + Set.getAsString();
+          continue;
+        }
+        std::string Line;
+        for (Attribute A : Set) {
+          if (isTargetAttr(A))
+            continue;
+          if (!Line.empty())
+            Line += ' ';
+          Line += A.getAsString();
+        }
+        if (!Line.empty())
+          S += "\n" + std::to_string(I) + " " + Line;
+      }
     }
     return S;
   }
@@ -530,7 +575,10 @@ struct Printer {
         }
       }
       Out += '\n';
-      plain(withoutNotes(Line), true, Out);
+      std::string Clean = withoutNotes(Line);
+      if (TargetBlind)
+        Clean = withoutAttrRefs(Clean);
+      plain(Clean, true, Out);
     }
   }
 
@@ -1021,6 +1069,44 @@ const std::string &FunctionFingerprint::own(const Function &F) const {
   DirectCallees[&F] = std::move(Callees);
   return OwnCache[&F] = sha256Hex(S);
 }
+
+namespace detail {
+
+// Target-blind per-function fingerprint for Turn callees (P19a): hashes semantic promises (`nsw`, `assume`, `!range`,
+// `noalias`, `noundef`, etc.) while stripping target-cpu / target-features / tune-cpu so identical x86-64 callees
+// share warm Turn digests across count and wall builds.
+struct CalleeFingerprint {
+  mutable ModuleSlotTracker Slots;
+  mutable DenseMap<const void *, std::string> AttrCache;
+  mutable DenseMap<const GlobalVariable *, std::string> GlobalCache;
+  mutable DenseMap<const Function *, std::string> OwnCache;
+  std::string ModuleHeader;
+
+  explicit CalleeFingerprint(const Module &M)
+      : Slots(&M, /*ShouldInitializeAllMetadata=*/false),
+        ModuleHeader("evis.fp.v1\n" + M.getTargetTriple().str() + "\n" + M.getDataLayoutStr()) {}
+};
+
+struct CalleeFingerprintDeleter {
+  void operator()(CalleeFingerprint *P) const;
+};
+
+void CalleeFingerprintDeleter::operator()(CalleeFingerprint *P) const { delete P; }
+
+std::unique_ptr<CalleeFingerprint, CalleeFingerprintDeleter> makeCalleeFingerprint(const Module &M) {
+  return std::unique_ptr<CalleeFingerprint, CalleeFingerprintDeleter>(new CalleeFingerprint(M));
+}
+
+const std::string &calleeFingerprintOwn(CalleeFingerprint &FP, const Function &F) {
+  if (auto It = FP.OwnCache.find(&F); It != FP.OwnCache.end())
+    return It->second;
+  Printer P{Scheme::Evis, FP.Slots, FP.AttrCache, FP.GlobalCache, /*TargetBlind=*/true};
+  SmallVector<const Function *, 8> Callees;
+  std::string S = FP.ModuleHeader + "\n" + P.text(F, Callees);
+  return FP.OwnCache[&F] = sha256Hex(S);
+}
+
+} // namespace detail
 
 std::string FunctionFingerprint::transitive(const Function &F, OptimizationLevel Level) const {
   const std::string &Own = own(F);

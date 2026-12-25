@@ -73,6 +73,15 @@
 
 using namespace llvm;
 
+namespace evis::detail {
+struct CalleeFingerprint;
+struct CalleeFingerprintDeleter {
+  void operator()(CalleeFingerprint *P) const;
+};
+std::unique_ptr<CalleeFingerprint, CalleeFingerprintDeleter> makeCalleeFingerprint(const llvm::Module &M);
+const std::string &calleeFingerprintOwn(CalleeFingerprint &FP, const llvm::Function &F);
+} // namespace evis::detail
+
 namespace evis::vec {
 
 using namespace ir;
@@ -435,13 +444,13 @@ struct Walker : Doings {
   DenseMap<const Instruction *, unsigned> Met;
 
   // The functions that this turn goes through in place of calls. What they promise, `nsw` or an `assume`, does not show in a formula, but the proof was made with
-  // it. So their fingerprints are a part of the turn.
+  // it. So their target-blind fingerprints are a part of the turn (P19a: target-cpu/target-features do not alter semantic promises).
   SmallSetVector<const Function *, 2> Callees;
-  std::unique_ptr<FunctionFingerprint> Prints;
+  std::unique_ptr<evis::detail::CalleeFingerprint, evis::detail::CalleeFingerprintDeleter> Prints;
   std::string printOf(const Function &H) {
     if (!Prints)
-      Prints = std::make_unique<FunctionFingerprint>(*F.getParent());
-    return Prints->own(H);
+      Prints = evis::detail::makeCalleeFingerprint(*F.getParent());
+    return evis::detail::calleeFingerprintOwn(*Prints, H);
   }
 
   Walker(Terms &T, Function &F, Loop &L) : T(T), F(F), L(L), DL(F.getDataLayout()) {
@@ -2825,6 +2834,83 @@ Value *turnsOf(IR &B, const Summary &S, Scalars &At) {
   return S.Lookahead ? B.CreateBinaryIntrinsic(Intrinsic::usub_sat, Turns, B.getInt64(S.Lookahead)) : Turns;
 }
 
+// Raw trip-count precheck emitted FIRST before `turnsOf`'s min-chains, overflow guards, divisions, or non-bound loads.
+// Whenever this returns false, at least one `Guard::Fact` bound in `S.Count` allows fewer than `Least + S.Lookahead` turns,
+// so `turnsOf` would be `< Least`. Whenever it returns true, `evis.count` still computes full `turnsOf` before entering `Ask`.
+// Prefers register-only bounds (no `Op::Init`/`Op::Load`) so short runs avoid memory loads whenever a register bound exists.
+Value *longEnough(IR &B, const Summary &S, Scalars &At, uint64_t Least) {
+  auto Cheap = [](N X) {
+    SmallPtrSet<N, 16> Seen;
+    for (SmallVector<N, 16> Todo{X}; !Todo.empty();) {
+      N Y = Todo.pop_back_val();
+      if (!Seen.insert(Y).second)
+        continue;
+      if (Y->K == Op::Init || Y->K == Op::Load)
+        return false;
+      append_range(Todo, Y->A);
+    }
+    return true;
+  };
+  auto SymCount = [](N X) {
+    SmallPtrSet<N, 16> Seen;
+    SmallPtrSet<const Value *, 8> Syms;
+    for (SmallVector<N, 16> Todo{X}; !Todo.empty();) {
+      N Y = Todo.pop_back_val();
+      if (!Seen.insert(Y).second)
+        continue;
+      if (Y->K == Op::Sym)
+        Syms.insert(Y->V);
+      append_range(Todo, Y->A);
+    }
+    return Syms.size();
+  };
+  Formulas &T = At.T;
+  const unsigned __int128 Need = static_cast<unsigned __int128>(Least) + S.Lookahead;
+  struct Raw {
+    N Span;
+    uint64_t Far;
+    bool RegisterOnly;
+    bool TwoSyms;
+  };
+  SmallVector<Raw, 4> Bounds;
+  for (const Guard &G : S.Count) {
+    if (G.Kind != Guard::Fact)
+      continue;
+    const bool Equal = G.X->K == Op::Eq;
+    N X = G.X->A[0], Y = Equal ? T.num(X->W, 0) : G.X->A[1];
+    if (G.X->K == Op::SLt) {
+      N Zero = T.num(APInt::getSignMask(X->W));
+      X = T.add(X, Zero), Y = T.add(Y, Zero);
+    }
+    const auto [A, DA] = *T.moves(X);
+    const auto [C, DC] = *T.moves(Y);
+    const bool Up = DA.isZero() ? DC.isNegative() : !DA.isNegative();
+    const APInt &D = DA.isZero() ? DC : DA;
+    if (D.isZero() || (!Equal && Up != G.Is))
+      continue;
+    const unsigned __int128 Far = (Equal ? Need : Need - 1) * D.abs().getZExtValue() + (!Equal && G.Is);
+    N Span = Up ? T.sub(C, A) : T.sub(A, C);
+    if (Span->isConst() || Far >> X->W)
+      continue;
+    // A primary trip bound between two runtime values (e.g. idx != end or idx < end) references >= 2 distinct
+    // symbols; a secondary single-IV wrap bound (e.g. (u32)(idx - 1) != 0) references only 1 symbol and is still
+    // checked inside `evis.count` by `turnsOf`.
+    Bounds.push_back({Span, uint64_t(Far), Cheap(Span), SymCount(Span) >= 2});
+  }
+  if (Bounds.empty())
+    return nullptr;
+  const bool AnyReg = any_of(Bounds, [](const Raw &R) { return R.RegisterOnly; });
+  const bool AnyTwo = any_of(Bounds, [&](const Raw &R) { return (!AnyReg || R.RegisterOnly) && R.TwoSyms; });
+  Value *Ok = nullptr;
+  for (const Raw &R : Bounds) {
+    if ((AnyReg && !R.RegisterOnly) || (AnyTwo && !R.TwoSyms))
+      continue;
+    Value *Is = B.CreateICmpUGE(At(R.Span), ConstantInt::get(B.getContext(), APInt(R.Span->W, R.Far)));
+    Ok = Ok ? B.CreateAnd(Ok, Is) : Is;
+  }
+  return Ok;
+}
+
 struct Conditions {
   Value *Ok, *Distance = nullptr, *Size = nullptr; // the last two for a copy: from source to target, and bytes
 };
@@ -2967,13 +3053,13 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
   Instruction *Old = Test->getTerminator();
   DebugLoc Loc = Old->getDebugLoc();
   auto New = [&](const char *Name) { return BasicBlock::Create(C, Name, &F, H); };
-  BasicBlock *Ask = New("evis.ask"), *Enter = New("evis.enter"), *End = New("evis.end"), *Rest = New("evis.rest");
+  BasicBlock *Count = New("evis.count"), *Ask = New("evis.ask"), *Enter = New("evis.enter"), *End = New("evis.end"), *Rest = New("evis.rest");
   SmallVector<std::pair<PHINode *, PHINode *>, 8> Merged;
   SmallVector<Value *, 8> Initial;
   IR R(Rest);
   R.SetCurrentDebugLocation(Loc);
   for (PHINode &P : H->phis()) {
-    Merged.push_back({&P, R.CreatePHI(P.getType(), 4)});
+    Merged.push_back({&P, R.CreatePHI(P.getType(), 5)});
     Initial.push_back(P.getIncomingValueForBlock(Test));
   }
   R.CreateBr(H);
@@ -2981,16 +3067,33 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
     for (unsigned I = 0; I < Merged.size(); ++I)
       Merged[I].second->addIncoming(Initial[I], From);
   };
-  Skip(Test), Skip(Ask);
+  Skip(Count), Skip(Ask);
 
-  Outside Out(Old, nullptr, &Now);
+  // Raw length test FIRST in Test, before any non-bound loads, freezes, overflow guards, or umin chains.
+  Outside Raw(Old, nullptr, &Now);
+  Raw.Fences = S.Fences;
+  Raw.B.SetCurrentDebugLocation(Loc);
+  auto *RawMark = cast<Instruction>(Raw.B.CreateFreeze(PoisonValue::get(Type::getInt1Ty(C))));
+  Raw.B.SetInsertPoint(RawMark);
+  IR TB(Old);
+  TB.SetCurrentDebugLocation(Loc);
+  Scalars Short{TB, T, Raw, nullptr};
+  if (Value *Long = longEnough(TB, S, Short, uint64_t(Least))) {
+    TB.CreateCondBr(Long, Count, Rest);
+    Skip(Test);
+  } else {
+    TB.CreateBr(Count);
+  }
+
+  IR B(Count);
+  B.SetCurrentDebugLocation(Loc);
+  // Values from outside needed only past the raw length check live at the head of Count.
+  auto *Mark = cast<Instruction>(B.CreateFreeze(PoisonValue::get(Type::getInt1Ty(C))));
+  Outside Out(Mark, nullptr, &Now);
   Out.Fences = S.Fences;
   Out.B.SetCurrentDebugLocation(Loc);
-  // Values from outside go in front of everything that uses them.
-  auto *Mark = cast<Instruction>(Out.B.CreateFreeze(PoisonValue::get(Type::getInt1Ty(C))));
-  Out.B.SetInsertPoint(Mark);
-  IR B(Old);
-  B.SetCurrentDebugLocation(Loc);
+  Out.Frozen = Raw.Frozen;
+  Out.Loaded = Raw.Loaded;
   Scalars At{B, T, Out, nullptr};
   Value *Turns = turnsOf(B, S, At);
   B.CreateCondBr(B.CreateICmpUGE(Turns, B.getInt64(Least)), Ask, Rest);
@@ -3345,6 +3448,7 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
   }
   Old->eraseFromParent();
   Mark->eraseFromParent();
+  RawMark->eraseFromParent();
   // The rest of the turns stay with this loop, and LLVM may do with it what it likes. Only nobody should lower it for a second time.
   LoopGuard::markLoweredLoop(L, /*DisableVectorize=*/false, /*DisableUnroll=*/false, /*AlignBytes=*/0);
   if (Far) {
