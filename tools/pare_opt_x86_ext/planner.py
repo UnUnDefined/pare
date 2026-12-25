@@ -15,9 +15,12 @@ copies, but the test and the call in front made the one decompressor of the corp
 """
 import argparse
 import collections
+import contextlib
 import functools
 import hashlib
 import json
+import multiprocessing
+import os
 import signal
 import sys
 import time
@@ -33,7 +36,8 @@ from pare_contract import region as regions, schema, verify  # noqa: E402
 from pare_opt_x86_ext import kernels, machine, proofs, turns  # noqa: E402
 from pare_x86_core import solver  # noqa: E402
 
-SECONDS = 60  # for the contract of one loop
+SECONDS = 60  # for the contract of one loop. A proof has `proofs.PROOF_SECONDS`
+GRACE = 30  # seconds more until a process of `each` that does not end its proof is ended from outside
 
 
 class No(Exception):
@@ -614,17 +618,30 @@ def settings():
     return [verify.STRICT_SMT, verify.TIMEOUT_MS, solver.solver_versions()]
 
 
-def one_turn(job):
-    """(evidence, None) or (None, why not) for one loop. Runs in a process of its own. What was proved is remembered, together with
-    the contract, the claim, every file that has a part in it, and `settings`."""
-    name = hashlib.sha256(b"".join(hashlib.sha256(f.read_bytes()).digest() for f in files()) + json.dumps([job, settings()], sort_keys=True).encode()).hexdigest()
+def recalled(about, ask):
+    """(evidence, None) or (None, why not): what `ask` says, or what it has said about the same `about`, which names all that has a part in it besides the instructions. A no
+    is remembered for the same time and the same checker, until `proofs.fresh`. But not an error: that is an accident, and the next one may do better."""
+    name = hashlib.sha256(json.dumps([about, machine.rules_digest()], sort_keys=True).encode()).hexdigest()
     path = machine.OUT / "proofs" / f"turn-{name[:32]}"
     if (known := proofs.reread(path)) is not None:
         return known, None
-    facts, why = check(*job)
+    question = ["turn", name, SECONDS, hashlib.sha256(repr([machine.functions_of(m) for m in (sys.modules[__name__], verify, regions)]).encode()).hexdigest()]
+    if (row := proofs.refusal(question)) is not None:
+        return None, row["why"]
+    if proofs._looking:
+        raise proofs.Unseen
+    facts, why = ask()
     if facts:
         proofs.publish(path, json.dumps(facts))
+    elif not proofs._BROKEN.search(why):
+        proofs.refuse(question, {"name": "turn", "proved": False, "why": why})
     return facts, why
+
+
+def one_turn(job):
+    """(evidence, None) or (None, why not) for one loop. Runs in a process of its own. What was proved is remembered, together with
+    the contract, the claim, every file that has a part in it, and `settings`."""
+    return recalled([[hashlib.sha256(f.read_bytes()).hexdigest() for f in files()], job, settings()], lambda: check(*job))
 
 
 def defined(contract):
@@ -667,28 +684,137 @@ def check(contract, about, text):
 
 
 def one_proof(job):
-    """One of the proofs of `proofs.py`, or what went wrong with it."""
+    """One of the proofs of `proofs.py`, or what went wrong with it. It has `proofs.PROOF_SECONDS`, but not the copy kernel: that is 34 proofs, once for all loops."""
     machine.quiet()
     kind, args = job
     try:
-        return getattr(proofs, kind)(*args)
+        with proofs.within(0 if kind == "copy" else proofs.PROOF_SECONDS):
+            return getattr(proofs, kind)(*args)
+    except proofs.Late:
+        return proofs.too_late(kind, proofs.PROOF_SECONDS)
     except (proofs.solver.Reject, ValueError, KeyError, IndexError) as e:
         return {"name": kind, "proved": False, "queries": 0, "seconds": 0, "why": f"error {e!r}"}
 
 
+# -- many of them at once ----------------------------------------------------------------------------------------------------
+
+def asks(task):
+    """"proof" or "turn" for the tasks of the planners here. These look for what is remembered before they do anything else, and a proof has a limit. None for any
+    other task: nothing is known about it, and it runs in a process of the pool and nowhere else. A task may say it by an attribute `asks`."""
+    task = getattr(task, "func", task)  # of a functools.partial
+    said = getattr(task, "asks", None)
+    if said in ("proof", "turn"):
+        return said
+    return {"one_proof": "proof", "one_turn": "turn"}.get(getattr(task, "__name__", "")) if str(getattr(task, "__module__", "")).startswith(("pare_opt_x86_ext.", "evis_opt.")) else None
+
+
+def look(task, job, kind):
+    """What the task says without asking a solver, as (answer, None), or (None, the arguments of `proofs.Unseen`)"""
+    try:
+        with proofs.looking(proofs.PROOF_SECONDS if kind == "proof" else 0):
+            return task(job), None
+    except proofs.Unseen as e:
+        return None, e.args
+
+
+def held():
+    """MiB of memory that this process has, together with the solvers that it has started"""
+    pages = 0
+    for who in ("self", *(w.process.pid for w in list(solver._WORKERS))):
+        try:
+            pages += int(Path(f"/proc/{who}/statm").read_text().split()[1])
+        except (OSError, IndexError):  # it has just ended
+            pass
+    return pages * os.sysconf("SC_PAGE_SIZE") >> 20
+
+
+def _work(task, job, kind, seconds, environment):
+    """In a process of the pool: (what the task says, `held`). The process began with the environment of the first pool, and gets that of today."""
+    for k in [k for k in os.environ if k.startswith(("EVIS_", "PARE_")) and k not in environment]:
+        del os.environ[k]
+    os.environ.update(environment)
+    proofs.PROOF_SECONDS = seconds
+    if kind != "proof":
+        return task(job), held()
+    try:
+        with proofs.within(seconds):  # the other planners have a `one_proof` of their own, without a limit
+            return task(job), held()
+    except proofs.Late:
+        return proofs.too_late(job[0], seconds), held()
+
+
+class _Process:
+    """A pool of one, so that it can be replaced alone"""
+
+    def __init__(self):
+        self.pool = proofs.concurrent.futures.ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("forkserver"))
+
+    def end(self, now=False):
+        for p in list((self.pool._processes or {}).values()) if now else ():
+            with contextlib.suppress(OSError):  # its solvers would go on with their last question
+                for child in Path(f"/proc/{p.pid}/task/{p.pid}/children").read_text().split():
+                    os.kill(int(child), signal.SIGKILL)
+            p.kill()
+        self.pool.shutdown(cancel_futures=True)
+
+
 def each(task, jobs, workers, names=()):
-    """Results in order, and a line for each job that took long. Every eight jobs get fresh processes, so nothing piles up in the
-    solvers. (`max_tasks_per_child` would do that too, but Python 3.12 can hang with it.)"""
-    context, out, workers = __import__("multiprocessing").get_context("forkserver"), [], max(1, min(workers or proofs.workers(), proofs.workers()))
-    for i in range(0, len(jobs), 8 * workers):
-        with proofs.concurrent.futures.ProcessPoolExecutor(workers, mp_context=context) as pool:
-            began = time.time()
-            for k, r in enumerate(pool.map(task, jobs[i:i + 8 * workers]), i):
-                if time.time() - began > 15 and names:
-                    print(f"  {time.time() - began:5.0f} s {names[k]}", file=sys.stderr, flush=True)
-                began = time.time()
-                out.append(r)
-    return out
+    """Results in order, and a line for each job that took long. What is remembered is found here, and only the rest goes to other processes: at most `workers`, each with
+    one job at a time, and the next one as soon as it is done, so nobody waits for a slow proof but the one who does it. A process that has grown beyond
+    EVIS_WORKER_MAX_RSS_MB (2048) makes room for a new one between two jobs. If one dies, its job is tried once more in a new one, and then that is an error. A
+    proof that hears no signal, because it is deep inside of a library, is ended `GRACE` seconds after its time.
+
+    (`max_tasks_per_child` would replace them too, but Python 3.12 can hang with it.)"""
+    futures, workers = proofs.concurrent.futures, max(1, min(workers or proofs.workers(), proofs.workers()))
+    kind, seconds, most, out, about = asks(task), proofs.PROOF_SECONDS, int(os.environ.get("EVIS_WORKER_MAX_RSS_MB", "2048")), {}, {}
+    for i, job in enumerate(jobs if kind else ()):
+        said, unseen = look(task, job, kind)
+        if unseen is None:
+            out[i] = said
+        else:
+            about[i] = unseen
+    todo, idle, running, again = collections.deque(i for i in range(len(jobs)) if i not in out), [], {}, set()
+    last = seconds + GRACE if kind == "proof" and seconds else None
+    environment = {k: v for k, v in os.environ.items() if k.startswith(("EVIS_", "PARE_"))}
+    try:
+        while todo or running:
+            while todo and len(running) < workers:
+                i, process = todo.popleft(), idle.pop() if idle else _Process()
+                running[process.pool.submit(_work, task, jobs[i], kind, seconds, environment)] = i, process, time.monotonic()
+            left = None if last is None else max(0.1, min(began for *_, began in running.values()) + last - time.monotonic())
+            for f in futures.wait(running, left, futures.FIRST_COMPLETED).done:
+                i, process, began = running[f]
+                try:
+                    out[i], grown = f.result()
+                except futures.process.BrokenProcessPool:
+                    del running[f]
+                    process.end()
+                    if i in again:
+                        raise
+                    print(f"warning: a process died at {names[i] if names else getattr(task, '__name__', task)}, trying it once more", file=sys.stderr, flush=True)
+                    again.add(i)
+                    todo.appendleft(i)
+                    continue
+                del running[f]
+                if grown > most:
+                    process.end()
+                else:
+                    idle.append(process)
+                if (took := time.monotonic() - began) > 15 and names:
+                    print(f"  {took:5.0f} s {names[i]}", file=sys.stderr, flush=True)
+            for f, (i, process, began) in list(running.items()) if last is not None else ():
+                if time.monotonic() - began >= last and not f.done():
+                    del running[f]
+                    process.end(now=True)
+                    out[i] = proofs.too_late(jobs[i][0], seconds)
+                    if about.get(i):
+                        proofs.refuse(about[i][0], proofs.too_late(about[i][1], seconds))
+    finally:
+        for process in idle:
+            process.end()
+        for _, process, _ in running.values():  # there is an error, and nobody will read what they say
+            process.end(now=True)
+    return [out[i] for i in range(len(jobs))]
 
 
 def question(job):
@@ -733,10 +859,27 @@ def gather(contracts, survey, only=None):
     return out
 
 
-def make(contracts, survey, workers=None, only=None, force=None, copies=False, turn_of=one_turn):
+def promised(contract, blackboards):
+    """Why this contract proves nothing about undefined values, if its blackboard says so, else "". Only a no counts, and only from the blackboard of this very contract: `defined` asks
+    again for all others."""
+    m = contract["metadata"]
+    bb = (blackboards or {}).get((m.get("module", ""), m["region_id"]))
+    return "a promise about a value that may be undefined" if bb is not None and bb.noundef.refused and bb.digest == blackboard.digest_of(contract) else ""
+
+
+def following(contracts, summaries, turn_of=one_turn):
+    """`turn_of`, or if there are summaries what follows the calls of a turn into the functions, see `evis_opt.vec.one_turn`"""
+    if not summaries or turn_of is not one_turn:
+        return turn_of
+    from evis_opt import vec
+    return vec.follower(schema.load(contracts, check=False).contracts, summaries)
+
+
+def make(contracts, survey, workers=None, only=None, force=None, copies=False, turn_of=one_turn, summaries=None, blackboards=None):
     """(entries, evidence by proof id, a row for every loop that the plugin understands). `workers`: processes at once, but never more than
     `proofs.workers()`, which is also the default. `copies`: use the copy kernel. `force`, for tests: this many turns at once,
-    0 for the copy kernel, "any" for the best number, whether it pays or not and whatever LLVM does itself. `turn_of`: what checks a turn."""
+    0 for the copy kernel, "any" for the best number, whether it pays or not and whatever LLVM does itself. `turn_of`: what checks a turn.
+    `summaries` and `blackboards`: {(module, region): ..} as the context of a build has them. With summaries a turn may call a function; a blackboard can only say no."""
     rows, wanted = [], []
     for found, x, turn, codes, enter, m in gather(contracts, survey, only):
         row = {"function": x["function"], "header": x["header"], "source": x.get("source", ""), "turn": x["turn"], "steps": x["steps"], "forks": x["forks"], "why": ""}
@@ -753,12 +896,14 @@ def make(contracts, survey, workers=None, only=None, force=None, copies=False, t
             row["why"] = "no single contract"
         elif force is None and not copy and idle(t, x["steps"]):
             row["why"] = "only moves or fills, in few steps"
+        elif why := promised(found[0], blackboards):
+            row["why"] = why
         elif choice is None:
             row["why"] = "not cheaper: " + "; ".join(sorted({b for b in turn["blocks"] if isinstance(b, str)}))[:80] if not any(isinstance(b, dict) for b in turn["blocks"]) else "not cheaper"
         else:
             row["lanes"], row["cost"] = choice
             wanted.append((row, found[0], x, turn, codes, enter, m))
-    checked = each(turn_of, [(c, x["about"], turn["text"]) for _, c, x, turn, *_ in wanted], workers, [f"turn {r['function'][-50:]} {r['header']}" for r, *_ in wanted])
+    checked = each(following(contracts, summaries, turn_of) if wanted else turn_of, [(c, x["about"], turn["text"]) for _, c, x, turn, *_ in wanted], workers, [f"turn {r['function'][-50:]} {r['header']}" for r, *_ in wanted])
     jobs = []
     for (row, _, x, turn, codes, enter, m), (facts, why) in zip(wanted, checked):
         row["why"], row["turn_proof"] = why or "", facts

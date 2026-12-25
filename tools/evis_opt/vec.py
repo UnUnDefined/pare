@@ -7,6 +7,7 @@
     <survey>/reduce/*.json, *.ll    .../reduce_planner.py                vec_lanes with "reductions"
     <survey>/vec/coldexit/*.json    .../coldexit_planner.py              vec_lanes with "cold"
     <survey>/vec/dynout/*.json      .../dynout_planner.py                vec_lanes with "dynout", see `moving` for what is on
+    <survey>/vec/walker/*.json      .../walker_planner.py                vec_lanes with "walker", for loops that none of these takes, see `walked`
     <survey>/pixel.jsonl            tools/pare_opt_pixel/planner.py      vec_pixel
     <survey>/clang_guard/*.json     tools/pare_clang/apart_guard.py      apart_guard
 
@@ -160,22 +161,23 @@ def whole(contract):
     return hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest()
 
 
-def one_turn(known, job):
+def one_turn(known, job, checker=None):
     """`planner.one_turn`, for a loop that may be one of `known`: {`whole` of a contract: RegionContract}. Runs in a process of its own. Where a turn calls
-    something, `inside` checks it."""
+    something, `inside` checks it. `checker`: the name of a module that has another `Check` and `turn`, as `walker_proofs` does."""
     from evis_cache import config
-    from pare_opt_x86_ext import machine, planner, proofs
+    from pare_opt_x86_ext import planner
     region = known.get(whole(job[0]))
+    of = checker and importlib.import_module(checker)
     if region is None:
-        return planner.one_turn(job)
-    about = [_context._hashed([*planner.files(), Path(__file__)]), planner.settings(), config.solver_fingerprint(), job, region.deep(), summaries.fingerprint({f"{r.id}\0{n}": s for r in (region, *region.below()) for n, s in r.child_summaries.items()})]
-    path = machine.OUT / "proofs" / f"turn-{hashlib.sha256(json.dumps(about, sort_keys=True).encode()).hexdigest()[:32]}"
-    if (said := proofs.reread(path)) is not None:
-        return said, None
-    facts, why = inside(region, *job)
-    if facts:
-        proofs.publish(path, json.dumps(facts))
-    return facts, why
+        return of.turn(*job) if of else planner.one_turn(job)
+    about = [checker, _context._hashed([*planner.files(), Path(__file__)]), planner.settings(), config.solver_fingerprint(), job, region.deep(), summaries.fingerprint({f"{r.id}\0{n}": s for r in (region, *region.below()) for n, s in r.child_summaries.items()})]
+    return planner.recalled(about, lambda: inside(region, *job, checker=of))
+
+
+def follower(contracts, said, checker=None):
+    """`one_turn` for the loops among these contracts that call a function. `said`: {(module, region): summary}. A contract that layer 1 gave up on has no effects"""
+    ctx = _context.PlanContext(Path(), adapters.Loops(), regions=tuple(contracts), summaries=said)
+    return functools.partial(one_turn, {whole(c): ctx.region(c) for c in contracts if c["kind"] == "loop" and any(e["kind"] == "fn_call" for e in c.get("effects", ()))}, checker=checker)
 
 
 def why_not(region, name):
@@ -196,17 +198,21 @@ def why_not(region, name):
     return None if noundef_gate.judge(c).ok else "a function with a promise about a value that may be undefined"
 
 
-def inside(region, contract, about, text):
+def inside(region, contract, about, text, checker=None):
     """(evidence, None) or (None, why not), as `planner.check`. The contract of a function runs where it is called, on the memory of the turn and on what
     the caller passes, and both solvers are asked about the whole turn. So nothing has to be summed up. What the function takes for granted on entry
     is not used. Operations on numbers stay in their order, because the blackboard of the loop does not see whether the function looks at bits of a NaN.
 
     A function that `why_not` has something against is not followed. Its call stays an effect of the loop, and then `run` wants a proof that no turn makes it, as
     `planner.check` does for every call. Loops over iterators have such calls, on a way out that is never taken. If all calls are of that sort, no function is
-    in the turn, and what is asked is what `planner.check` asks."""
+    in the turn, and what is asked is what `planner.check` asks.
+
+    `checker`: a module with a `Check` of its own for another kind of turn. `unknown_callees` there says whether the plugin went through a function that is not in the proof."""
     from evis_contract import summary_verify
     from pare_contract import schema, verify
-    from pare_opt_x86_ext import machine, planner
+    from pare_opt_x86_ext import machine, planner as shared
+    planner = checker or shared
+    refusals = (shared.No, planner.No, *([planner.planner.No] if checker else ()))  # some checkers have a copy of `planner` with a `No` of its own
     as_memory = lambda c: dict(c, footprint=dict(c["footprint"], ranges=[dict(r, kind="opaque_addr") if r["kind"] == "lut" else r for r in c["footprint"]["ranges"]]))  # noqa: E731
 
     class Under:
@@ -249,7 +255,7 @@ def inside(region, contract, about, text):
 
     class Check(planner.Check):
         def __init__(self, *a):
-            super().__init__(*a, numbers=False)
+            super().__init__(*a, **({} if checker else {"numbers": False}))
             loop = self.loop
             loop.__class__, loop.all = Following, loop.c  # `run` refuses every call that it finds in the contract, and `step` still sees them all
             loop.c = dict(loop.c, effects=[e for e in loop.c["effects"] if e["kind"] != "fn_call" or e["callee"] not in functions])
@@ -269,6 +275,8 @@ def inside(region, contract, about, text):
                 raise planner.No(f"a turn calls {why}")  # each of them does, and no solver has to be asked
         with verify.one_builder():
             facts = (Check if functions else planner.Check)(contract, about, text).run()
+        if checker and (missing := checker.unknown_callees(text, [*facts["runs"], *(f.contract["metadata"]["function"] for f in functions.values())])):
+            raise planner.No(missing)
         r = region.settled()
         # As in `planner.check`: what is wrong with the contract of something that no turn runs does not matter. What is followed has to be right.
         followed = tuple(f"effect {i}: " for i, e in enumerate(r.contract["effects"]) if e["kind"] == "fn_call" and e["callee"] in functions)
@@ -276,7 +284,7 @@ def inside(region, contract, about, text):
         if problems := [p for p in r.check().problems if p not in unused]:
             raise planner.No("the contract does not hold: " + "; ".join(problems[:2]))
         return {**facts, "region": r.id, "contract": r.digest, "callees": [{"function": f.contract["metadata"]["function"], "digest": f.deep(), "in": "its own contract"} for f in functions.values()]}, None
-    except planner.No as e:
+    except refusals as e:
         return None, str(e)
     except TimeoutError:
         return None, f"not decided in {planner.SECONDS} s"
@@ -322,7 +330,26 @@ def later(ctx, survey, others, workers):
     if cold:
         from pare_opt_x86_ext import coldexit_planner
         others = coldexit_planner.merged(others, cold)
-    return [*others, *moved]
+    return walked(ctx, survey, [*others, *moved], workers)
+
+
+def walked(ctx, survey, others, workers):
+    """The candidates so far, and those of evis_vec_walker.cpp for loops that none of the other passes takes: one that asks and stores what is kept, or adds up besides. If
+    another one takes the loop, that one keeps it, as before.
+
+      EVIS_WALKER           (1)  0 leaves all of them out. Without a folder <survey>/vec/walker, which only a plugin with that pass writes, there are none anyway"""
+    if not _context.switch("EVIS_WALKER", True) or not (survey and _context.files(survey / "vec/walker")):
+        return others
+    taken = {(c.function, c.plan_hook, c.header_block) for c in others if c.plan_kind == "vec_lanes"}
+    return [*others, *surveyed_by(ctx, survey, "walker", "pare_opt_x86_ext.walker_planner", workers, taken=taken)]
+
+
+def allowed(ctx, family, at, turn):
+    """May this loop be planned? The router does not know the walker, and no pass that it knows takes a sum behind a cold way out. So here it is as in `lanes`: if the plugin has made
+    blocks for the turn that is enough, as long as the contract does not break the rules about undef."""
+    if family != "walker":
+        return ctx.permits(family, *at)
+    return any(isinstance(b, dict) for b in (turn or {}).get("blocks", ())) and not ctx.refused(*at)
 
 
 def moving():
@@ -339,14 +366,14 @@ def moving():
     return {mode for name, modes in (("COMPACT", ("compact",)), ("COPIES", ("expand", "copy")), ("BLOCKS", ("blocks",))) if _context.switch(f"EVIS_DYNOUT_{name}", False) for mode in modes}
 
 
-def surveyed_by(ctx, survey, family, planner, workers, wanted=lambda x: True, **more):
+def surveyed_by(ctx, survey, family, planner, workers, wanted=lambda x: True, taken=frozenset(), **more):
     """What one of these planners finds in <survey>/vec/<family>, a folder that only a plugin with that pass writes. `wanted`: which loops of the survey count.
-    `more` goes to the planner."""
+    `taken`: (function, hook, header) of loops that nobody has to look at. `more` goes to the planner."""
     where, names = survey / "vec" / family, []
     for f in _context.files(where):
         m = json.loads(f.read_text(encoding="utf-8"))
         hook = m.get("hook") or _context.EARLY
-        names += [at for x in m.get("loops", ()) if "turn" in x and wanted(x) and ctx.permits(family, *(at := (x["function"], hook, x["header"])))]
+        names += [at for x in m.get("loops", ()) if "turn" in x and wanted(x) and (at := (x["function"], hook, x["header"])) not in taken and allowed(ctx, family, at, m["turns"].get(x["turn"]))]
     if not names:
         return []
 

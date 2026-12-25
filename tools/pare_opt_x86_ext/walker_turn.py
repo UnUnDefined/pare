@@ -1,0 +1,124 @@
+"""A turn of a loop that needs several engines at once: version 2 of the text, as evis_vec_walker.cpp writes it. tools/fixtures/walker_turns.json has one for each rule.
+
+It is a turn of `coldexit_proofs.py` with these besides:
+
+  asks      what a block looks at before the guards about data are known, with the lowest (first_min) and the highest byte (sure) that a turn reads for certain
+  folds     phi = phi op node, in the turns in which `mask` holds (null: in all)
+  cursors   phi moves by `unit` in the turns in which `mask` holds. An entry of `outs` with `cursor` writes at the root of its stream + stride * J, where J is
+            how many turns have moved the cursor since the fast loop began. The root is what it is at that moment
+  callees   functions that the turn runs
+  lookahead so many turns more stay with the loop, besides the last one, which always does
+  rewind    may a block begin at an earlier turn, so that it does not touch the next page?
+  freeze    the loop has a freeze of its own: no shift may be without a value, whether somebody uses it or not
+
+`refused` is the table of what goes together. evis_vec_walker.cpp has the same one, and this one counts.
+"""
+import json
+
+from pare_opt_x86_ext import coldexit_proofs, reduce_proofs
+
+VERSION = 2
+KEYS = {"v", "nodes", "streams", "count", "stop", "once", "apart", "beside", "asks", "folds", "cursors", "callees", "lookahead", "rewind", "freeze", "slots", "outs", "looks", "first",
+        "blocks", "kept", "late", "tables", "scratch", "paged", "copy"}
+REASSOC = "fadd_reassoc"  # a sum of floating-point numbers of which the program says that its order does not matter
+SIZES = {1: 16, 2: 8, 4: 8}  # bytes of an element that can be put next to others -> how many of them go into one vector: `dynout_proofs.SIZES`
+MOST_AHEAD = 3  # `proofs.entrance_queries`
+MOST_FOLDS, MOST_CURSORS = 4, 2
+
+
+def need(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+class Turn(coldexit_proofs.Turn):
+    def __init__(self, text):
+        d = json.loads(text) if isinstance(text, str) else text
+        need(d.get("v") == VERSION and KEYS <= set(d) <= KEYS | {"live"}, "a turn of another version")
+        super().__init__(d)
+        self.folds, self.cursors, self.ahead = d["folds"], d["cursors"], d["lookahead"]
+        self.moved = [o for o in d["outs"] if "cursor" in o]  # what is stored where a cursor stands
+        self.cursor_of = {o["stream"]: o["cursor"] for o in self.moved}
+        self.guards = self.below([g["node"] for g in d["stop"]])  # what has to be known before a block does anything
+        self.described_well()
+
+    def described_well(self):
+        """Whatever the numbers in the text say about each other"""
+        d, nodes = self.d, self.nodes
+        need(all(0 <= a < i for i, n in enumerate(nodes) for a in n["a"]), "a formula that is made of a later one")
+        phis = [x["phi"] for k in ("slots", "folds", "cursors") for x in d[k] if "phi" in x]
+        need(len(set(phis)) == len(phis) and all("phi" in x for x in d["slots"]), "a carried value that is there twice, or lies in memory")
+        need(all(nodes[f["node"]]["w"] == f["width"] and (f["mask"] is None or nodes[f["mask"]]["w"] == 1) for f in self.folds), "a reduction of another width")
+        need(all(nodes[c["mask"]]["w"] == 1 and c["unit"] for c in self.cursors), "a cursor that does not move")
+        need(len(self.cursor_of) == len(self.moved) and all(0 <= c < len(self.cursors) for c in self.cursor_of.values()), "a stream with two cursors, or with one that is not there")
+        need(all((k in self.cursor_of) == ("cursor" in o) for o in d["outs"] for k in (o["stream"],)), "a stream that is written with a cursor and without one")
+        for o in d["outs"]:
+            s = self.streams[o["stream"]]
+            need(s["writes"] and o["elements"], "a store into something that is only read")
+            need("cursor" not in o or not s["reads"], "a turn that reads what it has put at a cursor")
+        need(not any(nodes[i]["op"] in ("turn", "load", "start") for s in self.streams + self.looks for i in self.below([s["root"]])), "an area that moves with the data")
+        need(not any(nodes[i]["op"] == "load" for k in ("count", "once") for i in self.below([g["node"] for g in d[k]])), "a count that depends on data")
+        need(self.early == {i for i in self.guards if nodes[i]["op"] == "load"}, "a load in the wrong phase")
+        need(d["rewind"] in ("none", "idempotent") and 0 <= self.ahead <= MOST_AHEAD, "a turn of another kind")
+        need(len({a["stream"] for a in d["asks"]}) == len(d["asks"]) and all(a["first_min"] <= a["low"] <= a["sure"] < a["high"] for a in d["asks"]), "a page that is asked about in another way")
+
+    def carried(self):
+        """The same turn, with everything that only changes a fold or a cursor as if it were carried on from turn to turn: whoever asks about all that a turn needs, or about
+        who looks at the bits of a NaN, has to be told of these too. A number that goes into a sum of such numbers is not looked at."""
+        roots = [f["mask"] for f in self.folds if f["mask"] is not None] + [c["mask"] for c in self.cursors] + [f["node"] for f in self.folds if f["op"] != REASSOC]
+        return Turn(dict(self.d, slots=[*self.slots, *({"phi": 1 << 32 | i, "first": n, "form": n, "now": n} for i, n in enumerate(roots))]))
+
+    def results(self):
+        """All nodes that a turn does something with"""
+        d = self.d
+        return [n for o in d["outs"] for _, n in o["elements"]] + [g["node"] for g in d["stop"]] + [s["now"] for s in self.slots] + [x[k] for x in self.folds for k in ("node", "mask") if x[k] is not None] + [c["mask"] for c in self.cursors]
+
+
+def refused(turn):
+    """Why a block may not do all of this together, or None"""
+    d, folds, cursors = turn.d, turn.folds, turn.cursors
+    looked = {x["load"] for x in turn.looks}
+    if d["blocks"] or d["kept"]:
+        return "state in memory that a turn changes"
+    if looked & turn.guards:
+        return "a guard needs a table, and nothing is looked up before the guards are known"
+    if any(a["high"] - a["low"] < abs(turn.streams[a["stream"]]["stride"]) for a in d["asks"]):
+        return "a guard reads elements with gaps, and a block may touch a page that no turn reads"
+    if any(a["first_min"] < 0 or turn.streams[a["stream"]]["stride"] <= 0 for a in d["asks"]):
+        return "a guard that reads backwards"
+    if any(len(o["elements"]) > 1 for o in turn.moved):
+        return "a turn that stores several elements, and a cold way out" if d["stop"] else "a turn that stores several elements at a cursor"
+    if any(c["in_place"] for c in cursors):
+        return "a filter in place, and a block that would begin at an earlier turn" if d["rewind"] != "none" else "a filter in place"
+    if d["rewind"] != "none" and (folds or cursors):
+        return "a block that would begin at an earlier turn, and a number that would count it twice"
+    if d["rewind"] != "none" and any(s["reads"] and s["writes"] for s in turn.streams):
+        return "a block that goes back would read what it has written"
+    if any(f["op"] in ("fadd", "fmul", "fmin", "fmax") for f in folds):
+        return "a sum of floating-point numbers, whose order decides how it is rounded"
+    if any(f["op"] not in reduce_proofs.OPS and (f["op"], f["width"]) not in ((REASSOC, 32), (REASSOC, 64)) or f["width"] not in reduce_proofs.WIDTHS for f in folds):
+        return "a reduction with an operation that is not known"
+    if len(cursors) > 1 and any(f["mask"] is not None for f in folds):
+        return "several cursors, and a number that only some turns change"
+    if len(folds) > MOST_FOLDS or len(cursors) > MOST_CURSORS:
+        return "more numbers to carry than there are registers for"
+    if d["stop"] and turn.ahead:
+        return "data can end the loop before the turn that reads what this one looks at"
+    if bool(d["stop"]) != bool(d["asks"]):
+        return "a guard on data that nothing is asked for"
+    if not (d["outs"] or folds or cursors):
+        return "a turn that does nothing"
+    for o in turn.moved:
+        (off, n), s = o["elements"][0], turn.streams[o["stream"]]
+        size = turn.nodes[n]["w"] // 8
+        if size not in SIZES or s["stride"] != size or (s["lo"], s["hi"]) != (off, off + size):
+            return "elements of a size that nobody can put next to each other"
+    return None
+
+
+def lanes_of(turn):
+    """How many turns a block may have. Eight elements at a time go next to each other, and what is loaded and compared for them has to fit into registers."""
+    some = coldexit_proofs.LANES
+    if turn.cursors:
+        some = [w for w in some if w % 8 == 0 and all(w <= SIZES[turn.nodes[o["elements"][0][1]]["w"] // 8] for o in turn.moved) and w <= 16]
+    return tuple(some)

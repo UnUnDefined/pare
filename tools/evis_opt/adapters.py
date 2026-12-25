@@ -9,7 +9,7 @@
     from_callee_vec   pare_opt_x86_ext     loops as vectors in which a function was put in place of its call
 
 Each reads a plan file as its planner wrote it and checks the digests in it first. The planners of Wave G have no format of their own. They make
-candidates, and `from_subset_scan`, `from_coldexit`, `from_dynout` and `from_varint` take those: they look at what the plugin cannot do without, and
+candidates, and `from_subset_scan`, `from_coldexit`, `from_dynout`, `from_walker` and `from_varint` take those: they look at what the plugin cannot do without, and
 count the front of a kernel as the arbiter does. Proofs are taken over by their ids, and the evidence goes along. Nothing is proved here and nothing is made up: what a plan does not say about its loop comes from the contracts (`Loops`), and
 where there are none, from the assumption written down in `Loops.facts`.
 
@@ -284,6 +284,14 @@ def from_coldexit(made, loops=NOTHING):
 
 def from_dynout(made, loops=NOTHING):
     return _ready(made, "evis_vec", "lanes", ("lanes", "turn_sha256", "min", "dynout"), loops)
+
+
+def from_walker(made, loops=NOTHING):
+    """One block for loops that need several passes at once. `walker` is the version of the text of the turn. The plugin takes no entry with `cold`, `dynout` or `reductions` besides"""
+    for c in made:
+        if more := sorted({"cold", "dynout", "reductions"} & set(c.params)):
+            raise AdapterError(f"{c.label}: an entry for more than one pass: {', '.join(more)}")
+    return _ready(made, "evis_vec", "lanes", ("lanes", "turn_sha256", "min", "walker"), loops)
 
 
 def from_parsers(path, loops=NOTHING):

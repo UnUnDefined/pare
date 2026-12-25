@@ -4,10 +4,12 @@ import ctypes
 import functools
 import hashlib
 import importlib.util
+import os
 import re
 import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -483,6 +485,102 @@ def _install():
 
 ADDED = _install()
 FLOAT = {k for k in ADDED if re.search(r"^VH?(ADD|SUB|MUL|DIV|SQRT|MIN|MAX|CMP)[PS][SD]$|^VCVT|^VFN?M(ADD|SUB)", X.MNEMONIC.get(k, ""))}  # functions without a meaning
+
+
+# -- which rules these are ------------------------------------------------------------------------------------------------
+
+_CODES = {}  # {id: (code, its hash)}. Code never changes: whoever puts another function somewhere brings other code
+
+
+def _code(c):
+    if id(c) not in _CODES:
+        parts = [c.co_name, c.co_code.hex(), c.co_exceptiontable.hex(), c.co_flags, c.co_argcount, c.co_posonlyargcount, c.co_kwonlyargcount, c.co_names, c.co_varnames, c.co_freevars, c.co_cellvars, _cells(c.co_consts)]
+        _CODES[id(c)] = c, hashlib.sha256(repr(parts).encode()).hexdigest()
+    return _CODES[id(c)][1]
+
+
+def _cells(x, above=()):
+    """What a rule is made of, as text that is the same in every process: its code, and all that it was given when it was made, one inside of the other. Nothing in it is
+    an address, and a thing that this knows no text for is an error."""
+    if x is None or x is Ellipsis or isinstance(x, (bool, int, float, str, bytes)):
+        return f"{type(x).__name__} {x!r}"
+    if isinstance(x, types.CodeType):
+        return f"code {_code(x)}"
+    if isinstance(x, Path):
+        return f"path {_where(x)}"
+    if id(x) in above:
+        return f"above {len(above) - above.index(id(x))}"
+    more = lambda y: _cells(y, (*above, id(x)))  # noqa: E731
+    if isinstance(x, types.FunctionType):
+        inside = []
+        for name, cell in zip(x.__code__.co_freevars, x.__closure__ or ()):
+            try:
+                inside.append((name, more(cell.cell_contents)))
+            except ValueError:  # nothing in it yet
+                inside.append((name, None))
+        return f"function {x.__module__} {x.__qualname__} {_code(x.__code__)} {inside} {more(x.__defaults__)} {more(x.__kwdefaults__)}"
+    if isinstance(x, (tuple, list)):
+        return f"{type(x).__name__} {[more(y) for y in x]}"
+    if isinstance(x, (set, frozenset)):
+        return f"{type(x).__name__} {sorted(more(y) for y in x)}"
+    if isinstance(x, dict):
+        return f"dict {sorted((more(k), more(v)) for k, v in x.items())}"
+    if isinstance(x, types.ModuleType):
+        return f"module {x.__name__}"
+    if isinstance(x, (type, types.BuiltinFunctionType)):
+        return f"{type(x).__name__} {x.__module__} {x.__qualname__}"
+    if isinstance(x, types.MethodType):
+        return f"method {more(x.__func__)} {more(x.__self__)}"
+    if z.is_expr(x):
+        return f"term {x.sexpr()}"
+    if hasattr(x, "__dict__"):
+        return f"object {type(x).__module__} {type(x).__qualname__} {more(vars(x))}"
+    raise TypeError(f"a rule that is made of a {type(x).__name__}")
+
+
+def _where(f):
+    """Another worktree has the same file in another place."""
+    return str(f.relative_to(ROOT)) if f.is_relative_to(ROOT) else f.name
+
+
+def functions_of(module):
+    """Every function that this module has now, also those inside of its classes, as [(name, `_cells`)]. A helper that somebody has replaced is another one. One that is made
+    of things without a text is another one each time."""
+    out = []
+
+    def add(name, f):
+        try:
+            out.append((name, _cells(f)))
+        except TypeError:
+            out.append((name, os.urandom(16).hex()))
+    for name, x in list(vars(module).items()):
+        if isinstance(x, type) and x.__module__ == module.__name__:
+            for k, f in vars(x).items():
+                if isinstance(f, types.FunctionType):
+                    add(f"{name}.{k}", f)
+        elif isinstance(x, types.FunctionType):
+            add(name, x)
+    return sorted(out)
+
+
+def rules_digest():
+    """What all instructions mean, right now: every rule in `X._EXEC` with what it was made from, every function of the modules that they come from, and every file
+    behind them, with `meaning` and `turns`. Worked out again each time, because anybody may put another rule there while the program runs. It is part of the key of every
+    proof: what was proved about other rules is not found again."""
+    h, files, modules = hashlib.sha256(), {__file__, turns.__file__, str(Path(__file__).with_name("meaning.py"))}, {__name__, turns.__name__, X.__name__}
+    for name, rule in sorted((X.MNEMONIC.get(m, str(m)), f"{f.__module__} {f.__qualname__} {_cells(f)}") for m, f in X._EXEC.items()):
+        h.update(f"{name} {rule}\n".encode())
+    for f in X._EXEC.values():
+        modules.add(f.__module__)
+        if isinstance(f, types.FunctionType):
+            files.add(f.__code__.co_filename)
+    for name in sorted(modules & set(sys.modules)):
+        h.update(f"{name} {functions_of(sys.modules[name])}\n".encode())
+        if getattr(sys.modules[name], "__file__", None):
+            files.add(sys.modules[name].__file__)
+    for f in sorted({Path(f).resolve() for f in files if Path(f).exists()}, key=_where):
+        h.update(f"{_where(f)} {hashlib.sha256(f.read_bytes()).hexdigest()}\n".encode())
+    return h.hexdigest()
 
 
 # -- blocks as machine code -----------------------------------------------------------------------------------------------
