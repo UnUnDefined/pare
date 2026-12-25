@@ -152,6 +152,7 @@ def make(contracts, survey, workers=None, only=None, force=None):
         try:
             t = coldexit_proofs.Turn(turn["text"])
             row["data"] = bool(t.d["stop"])
+            idle = force is None and not t.d.get("reductions") and not t.d.get("cursors") and planner.idle(t, x["steps"])
             choice = width(t, x["steps"], turn["blocks"], codes, force)
         except turns.MALFORMED as e:
             row["why"] = turns.unread(e)
@@ -160,6 +161,8 @@ def make(contracts, survey, workers=None, only=None, force=None):
             row["why"] = "LLVM vectorizes this loop itself"
         elif len(found) != 1:
             row["why"] = "no single contract"
+        elif idle:
+            row["why"] = "only moves or fills, in few steps"
         elif choice is None:
             row["why"] = "not cheaper" if any(isinstance(b, dict) for b in turn["blocks"]) else turns.no_block(turn["blocks"])
         else:

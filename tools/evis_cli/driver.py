@@ -513,6 +513,28 @@ def say(text):
     print(f"evis: {text}", file=sys.stderr)
 
 
+def _is_dep_info_json(line):
+    """True for rustc --error-format=json dep-info artifact lines that otherwise drown out real errors."""
+    s = line.strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return False
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return False
+    return isinstance(obj, dict) and "artifact" in obj and obj.get("emit") == "dep-info"
+
+
+def filter_stderr(raw, limit=600):
+    """Decode rustc stderr, strip dep-info JSON artifact noise, and keep the tail up to `limit` chars."""
+    text = raw.decode(errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    kept = [line for line in text.splitlines() if not _is_dep_info_json(line)]
+    cleaned = "\n".join(kept).strip()
+    if not cleaned:
+        cleaned = text.strip()
+    return cleaned[-limit:]
+
+
 def two_pass(compiler, args, back, run=subprocess.run, make_plan=plan):
     """Exit status of the compilation. `run` and `make_plan` can be replaced in tests."""
     crate = next(iter(values(args, "--crate-name")), "crate")
@@ -531,7 +553,7 @@ def two_pass(compiler, args, back, run=subprocess.run, make_plan=plan):
             # Is it the program or the plugin? Plain rustc knows, and says it in its own words.
             again = run([compiler, *args], env=clean(), stdin=subprocess.DEVNULL, close_fds=False)
             if again.returncode == 0:
-                say(f"{crate}: the survey failed, compiled without it. {first.stderr.decode(errors='replace')[-600:]}")
+                say(f"{crate}: the survey failed, compiled without it. {filter_stderr(first.stderr)}")
                 return 1 if strict() else 0
             return again.returncode
         sys.stdout.buffer.write(first.stdout)
@@ -564,7 +586,7 @@ def apply(command, back, work, made, result, crate, run):
     again, home = moved(command[1:], out)
     r = run([command[0], *again], env=clean(**back.apply_env(work, result)), capture_output=True, stdin=subprocess.DEVNULL, close_fds=False)
     if r.returncode:
-        raise Failed(f"pass 2 failed: {r.stderr.decode(errors='replace')[-600:]}")
+        raise Failed(f"pass 2 failed: {filter_stderr(r.stderr)}")
     log = back.log(work)
     done = [x for x in log if x.get("action") in DONE]
     if not done:

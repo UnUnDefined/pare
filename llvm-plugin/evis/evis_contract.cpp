@@ -1205,14 +1205,32 @@ void report(Function &F, OptimizationLevel Level) {
       }
     }
   // LLVM marks the vector loop and its scalar remainder alike, so the mark alone means: a remainder, or a loop that was only interleaved.
+  // Under EVIS_CONTRACT_OUT (!Legacy), require llvm.loop.isvectorized for "vector" so scalar loops whose body merely uses intra-iteration
+  // SLP (e.g. 4-wide matrix rows inside an early-exit loop) stay classified as scalar (tagged slp_scalar=true) instead of blocking Engine A.
+  // Legacy PARE_CONTRACT_OUT preserves byte-for-byte parity with the standalone pare_contract golden fixtures.
+  const bool Legacy = EvisConfig::get().Contract.Legacy;
   unsigned Scalar = 0, Vectorized = 0, Marked = 0;
-  SmallVector<std::pair<const Loop *, const char *>, 8> Kinds;
+  struct LoopKind {
+    const Loop *L;
+    const char *Kind;
+    bool SlpScalar;
+  };
+  SmallVector<LoopKind, 8> Kinds;
   for (const Loop *L : LI.getLoopsInPreorder()) {
     const bool V = Per[L].Vector != 0, Mark = getBooleanLoopAttribute(L, "llvm.loop.isvectorized");
-    Vectorized += V || Mark;
-    Marked += !V && Mark;
-    Scalar += !V && !Mark;
-    Kinds.push_back({L, V ? "vector" : Mark ? "remainder" : "scalar"});
+    if (Legacy) {
+      Vectorized += V || Mark;
+      Marked += !V && Mark;
+      Scalar += !V && !Mark;
+      Kinds.push_back({L, V ? "vector" : Mark ? "remainder" : "scalar", false});
+    } else {
+      const bool LoopVec = V && Mark;
+      const bool SlpScalar = V && !Mark;
+      Vectorized += Mark;
+      Marked += !V && Mark;
+      Scalar += !Mark;
+      Kinds.push_back({L, LoopVec ? "vector" : Mark ? "remainder" : "scalar", SlpScalar});
+    }
   }
   Json J(512);
   J.object([&] {
@@ -1228,9 +1246,11 @@ void report(Function &F, OptimizationLevel Level) {
     J.attribute("vector_insns", int64_t(All.Vector));
     J.attribute("is_vectorized", LI.empty() ? All.Vector != 0 : Vectorized != Marked);
     J.attributeArray("loops", [&] {
-      for (auto &[L, Kind] : Kinds)
-        J.object([&, L = L, Kind = Kind] {
+      for (const LoopKind &K : Kinds)
+        J.object([&, L = K.L, Kind = K.Kind, SlpScalar = K.SlpScalar] {
           J.attribute("kind", Kind);
+          if (SlpScalar)
+            J.attribute("slp_scalar", true);
           if (DebugLoc D = L->getStartLoc())
             J.attribute("source", (D->getFilename() + ":" + Twine(D.getLine())).str());
           J.attribute("depth", int64_t(L->getLoopDepth()));
