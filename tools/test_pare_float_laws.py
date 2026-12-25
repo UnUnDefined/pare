@@ -1049,7 +1049,7 @@ class Lemmas(unittest.TestCase):
         x, y = ("in", 64, "x"), ("in", 64, "y")
         for left, right, assume, fp in ((("fneg", 64, ("fneg", 64, x)), x, (), "structural"), (("fsub", 64, x, y), ("fadd", 64, ("fneg", 64, y), x), (), "structural"),
                                         (("fdiv", 64, x, number(64, 8.0)), ("fmul", 64, x, number(64, .125)), (), "structural"),
-                                        (("fmul", 64, x, number(64, 1.0)), x, (("fcmp", 1, "ord", x, x),), "two encoders")):
+                                        (("fmul", 64, x, number(64, 1.0)), x, (("fcmp", 1, "ord", x, x),), "structural")):
             p = F.verify_float_claim(None, F.FloatEqual(left, right, assume))
             self.assertTrue(p.ok, p.reason)
             self.assertEqual(p.summary["fp"], fp, F.text(left))

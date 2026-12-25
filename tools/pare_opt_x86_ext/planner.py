@@ -163,10 +163,16 @@ class Areas(verify.Memory):
 
     def place(self, addr):
         b, tidy, at = self.b, self.c.tidy, self.said.at
+        near = None
         for k, s in enumerate(self.t.streams):
             d = tidy(b.sub(addr, b.add(at(s["root"]), b.scale(self.said.k, s["stride"]))))
             if d.op == "const":
-                return "stream", k, turns.signed(d.val, 64)
+                off = turns.signed(d.val, 64)
+                if s["lo"] <= off < s["hi"]:
+                    return "stream", k, off
+                near = near or ("stream", k, off)
+        if near is not None:
+            return near
         for k, x in enumerate(self.fixed):
             d = tidy(b.sub(addr, at(x["root"])))
             if d.op == "const":
