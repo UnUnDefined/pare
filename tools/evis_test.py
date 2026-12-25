@@ -40,6 +40,8 @@ suite that reads EVIS_TEST_TIER chooses its own tests. For the big ones that do 
 
 The table at the end is sorted by time and compares with the last passed run of the same suite in the same tier on this machine. The
 return code is 0 only if every suite ran to its end and passed. A suite that hits the time limit is not a passed suite.
+
+Ctrl-C, SIGTERM and SIGHUP end the suites that run, with their workers, and start no others.
 """
 import argparse
 import ast
@@ -75,14 +77,14 @@ MOST_JOBS = 4  # what `--jobs auto` starts at once
 SHARD_THRESHOLD_S = 60.0  # what took longer than this the last time runs as one process for each class, if there is more than one job
 SUBSHARD_AFTER = 120.0  # what took longer than this as one class runs in parts, each of about SUBSHARD_S seconds, but no more than SUBSHARD_MOST of them
 SUBSHARD_S, SUBSHARD_LEAST, SUBSHARD_MOST = 90.0, 4, 4  # and only if it has at least SUBSHARD_LEAST tests
+LIBC = ctypes.CDLL(None)  # loaded here and not in the child: between fork and exec another thread's lock could be held for ever
 CLOSED = re.compile("|".join(("val" + "[3-9]", "seal" + "ed")), re.I)  # files with this in their path are not opened to see what they use
 
 # What the fast tier runs of suites that do not look at EVIS_TEST_TIER: these classes, or nothing if it says None. The full tier always runs everything.
-# A suite that is not in here runs whole.
+# A suite that is not in here runs whole. `stale` says which names in these tables fit nothing any more.
 FAST = {
     "test_pare_canonical_cache": ("Twins", "Near", "Mapping", "Questions", "Stored"),
     "test_pare_clang": ("Guards",),
-    "test_pare_contract": ("Verifier", "RedTeam", "Schema"),
     "test_pare_contract_cpp_ext": None,
     "test_pare_crc64_wd": ("Definition",),
     "test_pare_float_laws": ("Encoders",),
@@ -92,14 +94,11 @@ FAST = {
     "test_pare_opt_parsers": None,
     "test_pare_opt_pixel": None,
     "test_pare_opt_vec": None,
-    "test_pare_opt_x86": ("Refusals",),
-    "test_pare_opt_x86_ext": None,
     "test_pare_scan_fast": None,  # compares contracts of the whole corpus, which a new checkout does not have
     "test_pare_soundness_wd": None,
     "test_pare_std_summaries": None,
     "test_pare_thinlto": None,
     "test_pare_x86_audit": None,
-    "test_pare_x86_core": ("Structure", "Features", "Strings", "Elf", "Solver"),
 }
 
 
@@ -312,6 +311,20 @@ def put_together(rows):
     return said
 
 
+def stale(found):
+    """What the tables above say about suites or classes that are not there, in words. A class of FAST that was renamed would simply be left out of the fast tier, and if
+    it was the only one the whole suite would run, and nobody would be told."""
+    out = [f"{table} names {s}, and there is no such suite" for table, names in (("FAST", FAST), ("FOLDERS", FOLDERS), ("ASKED", ASKED), ("ASKED_TEST", ASKED_TEST), ("NO_FOLDER", [s for s, _ in NO_FOLDER]))
+           for s in names if s not in found]
+    out += [f"NO_FOLDER names {s}.{k}, and there is no such class" for s, k in NO_FOLDER if s in found and k not in classes(found[s])]
+    for s, some in FAST.items():
+        if s in found and reads_tier(found[s]):
+            out.append(f"FAST names {s}, which chooses its own tests, so that says nothing")
+        elif s in found and some is not None:
+            out += [f"FAST names {s}.{k}, and there is no such class" for k in some if k not in classes(found[s])]
+    return out
+
+
 def reads_tier(path):
     return "EVIS_TEST_TIER" in path.read_text(encoding="utf-8")
 
@@ -327,7 +340,7 @@ def selection(suite, path, tier):
     if FAST[suite] is None:
         return None, "full tier only"
     chosen = tuple(c for c in FAST[suite] if c in classes(path))
-    return chosen, "only " + ", ".join(chosen) if chosen else ""
+    return (chosen, "only " + ", ".join(chosen)) if chosen else (None, f"none of {', '.join(FAST[suite])} is there")
 
 
 def environment(tier, workers, fresh=None):
@@ -340,9 +353,8 @@ def environment(tier, workers, fresh=None):
 
 def quiet():
     """In the child: no core dumps, those block WSL, and no life after the parent."""
-    libc = ctypes.CDLL(None)
-    libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
-    libc.prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
+    LIBC.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
+    LIBC.prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
@@ -361,19 +373,44 @@ def verdict(code, text):
     return {**row, "status": "ok" if code == 0 else f"FAILED ({code})"}
 
 
+RUNNING, STOPPED = set(), False  # active suite process groups and whether a signal arrived
+
+
+def end_group(pid):
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pid, signal.SIGKILL)
+
+
+def stop_all(sig, _):
+    """Every suite is in a session of its own, so no signal for this process reaches it, and Ctrl-C would wait until all of them are through. PR_SET_PDEATHSIG only ends
+    the suite itself, and not its workers."""
+    global STOPPED
+    if STOPPED:  # a second signal during shutdown must not interrupt cleanup
+        return
+    STOPPED = True
+    for pid in list(RUNNING):
+        end_group(pid)
+    raise SystemExit(128 + sig)
+
+
 def run(name, path, args, note, env, limit, logs):
     """Run one suite to its end or to the limit. The whole output is in its log."""
     log = logs / f"{name}.log"
     start = time.monotonic()
+    if STOPPED:
+        return {"suite": name, "seconds": 0.0, "note": note, "log": str(log), "tests": None, "skipped": 0, "status": "NOT STARTED"}
     with open(log, "wb") as out:
         p = subprocess.Popen([sys.executable, "-B", path, *args], cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True, preexec_fn=quiet)
+        RUNNING.add(p.pid)
         try:
+            if STOPPED:  # the signal came while this suite was being started, so nobody has ended it
+                end_group(p.pid)
             code = p.wait(limit)
         except subprocess.TimeoutExpired:
             code = None
         finally:
-            with contextlib.suppress(ProcessLookupError):  # what it started and did not wait for goes with it
-                os.killpg(p.pid, signal.SIGKILL)
+            RUNNING.discard(p.pid)
+            end_group(p.pid)  # what it started and did not wait for goes with it
             p.wait()
     text = log.read_text(encoding="utf-8", errors="replace")
     row = verdict(code, text) if code is not None else {"tests": None, "skipped": 0, "status": f"STOPPED after {limit:g} s"}
@@ -519,15 +556,17 @@ def history_file():
 
 @contextlib.contextmanager
 def history():
-    """{tier: {suite: seconds}} of this machine, for all checkouts. Changes are written back."""
+    """{tier: {suite: seconds}} of this machine, for all checkouts. Changes are written back. What is no time is left out: it would stop everybody's tests."""
     path = history_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.with_suffix(".lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             known = json.loads(path.read_text())
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             known = {}
+        times = {tier: some for tier, some in known.items() if isinstance(some, dict)} if isinstance(known, dict) else {}
+        known = {tier: {k: s for k, s in some.items() if type(s) in (int, float) and 0 <= s < sys.float_info.max} for tier, some in times.items()}
         yield known
         part = path.with_suffix(f".{os.getpid()}")
         part.write_text(json.dumps(known, indent=1, sort_keys=True))
@@ -593,6 +632,8 @@ def main(argv):
     if a.workers < 1 or a.jobs != "auto" and not 1 <= a.jobs <= a.workers:
         p.error("one worker at least, and not more jobs than workers")
     tier, chosen, untouched = "fast" if a.fast else "full", suites(a.suite), []
+    for problem in stale(suites()):
+        print(f"evis_test.py: {problem}", file=sys.stderr)
     if a.changed:
         start, changed = time.monotonic(), changed_files(a.changed, ROOT)
         why = affected(chosen, changed, ROOT, suites())
@@ -661,4 +702,7 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        if signal.getsignal(s) != signal.SIG_IGN:  # nohup
+            signal.signal(s, stop_all)
     sys.exit(main(sys.argv[1:]))
