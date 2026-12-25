@@ -18,6 +18,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import tomllib
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -217,6 +219,72 @@ totals: 100
         self.assertEqual(s["by"], {"own": 62.0, "system libraries": 20.0, "harness": 18.0})
         self.assertEqual(vf.shares(self.TEXT, vf.owner({**row, "own": ["some"]}), files)["by"]["other crates"], 62.0)
 
+    # `operator new` in libstdc++ reaches malloc through a jump without a name, and something else reaches memcpy in the same way.
+    CXX = """version: 1
+positions: instr line
+events: Ir
+
+ob=(1) /x/workloads
+fl=(1) /lib/a.cpp
+fn=(1) work_x
+0x10 1 40
+cob=(2) /usr/lib/libstdc++.so.6
+cfi=(2) ???
+cfn=(2) _Znwm
+calls=1 0x200
+0x14 1 30
+
+ob=(2)
+fl=(2)
+fn=(2)
+0x200 0 8
+cfn=(3) 0x00000000000a1230
+calls=1 0x300
+0x204 0 22
+fn=(3)
+0x300 0 2
+cob=(3) /usr/lib/libc.so.6
+cfn=(4) malloc
+calls=1 0x400
+0x304 0 20
+ob=(3)
+fn=(4)
+0x400 0 20
+ob=(2)
+fn=(5) 0x00000000000a1240
+0x500 0 1
+cob=(3)
+cfn=(6) memcpy
+calls=1 0x600
+0x504 0 29
+ob=(3)
+fn=(6)
+0x600 0 29
+totals: 100
+"""
+
+    def test_malloc_of_cxx_counts_once(self):
+        share = lambda text: vf.shares(text, lambda path: path == "/lib/a.cpp", lambda at: {0x10: ["/lib/a.cpp"]})  # noqa: E731
+        self.assertEqual(share(self.CXX)["alloc"], 0.50, "the 20 of malloc are there twice, so this test would notice it")
+        text = vf.stubs_named(self.CXX)
+        named = share(text)
+        self.assertEqual((named["alloc"], named["own"], named["ir"], named["by"]), (0.30, 0.40, 100, {"system libraries": 60.0, "own": 40.0}))
+        self.assertIn("cfn=(3) malloc", text)
+        self.assertIn("fn=(5) 0x00000000000a1240", text, "the way to memcpy is not the allocator's")
+        self.assertEqual(vf.stubs_named(text), text)
+        self.assertEqual(vf.stubs_named(self.TEXT), self.TEXT, "nothing changes for Rust and C")
+
+    def test_plain_only_counts_it_once(self):
+        """The whole way of --plain-only, with a made-up Callgrind and clock"""
+        said, row = "0123456789abcdef", {"lang": "cpp", "expected_checksum": "0123456789abcdef"}
+        program = argparse.Namespace(folder=Path("/x"))
+        args = argparse.Namespace(workers=1, cpu=0, freeze=False)
+        with mock.patch.multiple(vf, programs=lambda *a, **k: {("toy", f): program for f in ("wall", "admit")}, data=lambda m: "", callgrind=lambda *a: (self.CXX, said), result=lambda *a, **k: said, versions=dict,
+                                 owner=lambda row: lambda path: path == "/lib/a.cpp", stacks=lambda program, at: {0x10: ["/lib/a.cpp"]}), \
+                mock.patch.object(vf.al, "Clock", lambda *a, **k: mock.Mock(return_value=1e6)), mock.patch("builtins.print"):
+            r = vf.plain(args, {}, {"toy": row})
+        self.assertEqual((r["workloads"]["toy"]["alloc_ir_pct"], r["workloads"]["toy"]["own_crate_ir_pct"], r["workloads"]["toy"]["plain_ir"]), (30.0, 40.0, 100))
+
     def test_inline_stacks_of_a_program(self):
         """The same from a real program: `twice` is inlined into `main`, and comes from another file."""
         with tempfile.TemporaryDirectory() as d:
@@ -232,6 +300,21 @@ totals: 100
         self.assertEqual(vf.verdict(good), [])
         for k, x in (("own_crate_ir_pct", 49.99), ("alloc_ir_pct", 20.01), ("plain_ms", 0.09), ("plain_ms", 20.1)):
             self.assertEqual(len(vf.verdict({**good, k: x})), 1)
+
+
+class Workers(unittest.TestCase):
+    def test_split(self):
+        self.assertEqual({n: vf.split(n) for n in (1, 2, 3, 4, 6, 8, 12)}, {1: (1, 1), 2: (1, 2), 3: (1, 3), 4: (2, 2), 6: (2, 3), 8: (2, 4), 12: (3, 4)}, "cargo: nobody knows what is still to come")
+        self.assertEqual([vf.split(6, n) for n in (1, 2, 4, 6, 100)], [(1, 6), (2, 3), (4, 1), (6, 1), (6, 1)], "so many files")
+        self.assertEqual((vf.split(0), vf.split(0, 0)), ((1, 1), (1, 1)))
+
+    def test_never_too_many(self):
+        for workers in range(1, 33):
+            for jobs in (None, *range(1, 40)):
+                at_once, each = vf.split(workers, jobs)
+                self.assertGreaterEqual(min(at_once, each), 1)
+                self.assertLessEqual(at_once * each, workers)
+                self.assertLessEqual(at_once, jobs or workers)
 
 
 LOOP = """void blend(unsigned char *restrict out, const unsigned char *restrict a, const unsigned char *restrict b, unsigned long n) {
@@ -363,6 +446,79 @@ class Plumbing(unittest.TestCase):
         self.assertTrue((new.folder / "links/1").is_dir(), "the first program")
         self.assertFalse((new.folder / "links/2").exists(), "the second one is what is kept")
         self.assertEqual(len({vf.result(x, "toy_sum", "") for x in (old.folder / "workloads", new.folder / "workloads", old.ordered(3), new.ordered(3))}), 1)
+
+    def test_workers_of_crates(self):
+        """Cargo compiles two crates at once with three provers each, and the program, which comes last and alone, has all six. How many there are changes nothing else."""
+        package, stub, log = self.dir / "package", self.dir / "evis", self.dir / "log"
+        for name, more in (("one", ""), ("two", ""), ("workloads_fresh", 'one = { path = "one" }\ntwo = { path = "two" }\n')):
+            home = package if more else package / name
+            (home / "src").mkdir(parents=True, exist_ok=True)
+            (home / "Cargo.toml").write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n\n[dependencies]\n{more}' + ("\n[workspace]\n" if more else ""))
+            (home / "src" / ("main.rs" if more else "lib.rs")).write_text(TOY if more else "pub fn f() {}\n")
+        (package / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "one"\nversion = "0.1.0"\n\n[[package]]\nname = "two"\nversion = "0.1.0"\n\n'
+                                            '[[package]]\nname = "workloads_fresh"\nversion = "0.1.0"\ndependencies = [\n "one",\n "two",\n]\n')
+        stub.write_text('#!/bin/bash\nlast=\nfor a in "$@"; do [ "$last" = --crate-name ] && echo "$a $EVIS_WORKERS" >> "$VF_TEST_LOG"; last=$a; done\nexec "$@"\n')
+        stub.chmod(0o755)
+        plugin, seen, made = self.dir / "libevis.so", {}, {}
+        plugin.write_bytes(b"not a plugin")
+        for workers in (6, 1):
+            log.unlink(missing_ok=True)
+            with mock.patch.object(vf, "evis", lambda name="evis": stub), mock.patch.dict(os.environ, {"EVIS_VAL_FRESH_CACHE": str(self.dir / f"cache-{workers}"), "VF_TEST_LOG": str(log)}):
+                p = vf.rust_program("wall64", plugin, workers, package)
+            seen[workers] = sorted(x for x in log.read_text().split("\n")[:-1] if not x.startswith("___ "))  # with that name Cargo asks rustc about itself
+            made[workers] = p.folder.name, p.about()["sha256"]
+        self.assertEqual(seen, {6: ["one 3", "two 3", "workloads_fresh 6"], 1: ["one 1", "two 1", "workloads_fresh 1"]})
+        self.assertEqual(made[6][0], made[1][0], "the workers are not in the key")
+
+    def test_workers_of_files(self):
+        """Two files and six workers: both at once, with three provers each. The object files are the same as with one worker."""
+        stub, log, plugin = self.dir / "evis-cc", self.dir / "log", self.dir / "libevis.so"
+        stub.write_text(f'#!/bin/bash\necho "$EVIS_WORKERS" >> "$VF_TEST_LOG"\nexec {vf.CLANG / "clang"} "$@"\n')
+        stub.chmod(0o755)
+        plugin.write_bytes(b"not a plugin")
+        seen, made = {}, {}
+        for workers in (6, 1):
+            log.unlink(missing_ok=True)
+            with mock.patch.object(vf, "evis", lambda name="evis": stub), mock.patch.dict(os.environ, {"EVIS_VAL_FRESH_CACHE": str(self.dir / f"cache-{workers}"), "VF_TEST_LOG": str(log)}):
+                p = vf.cc_program("toy_blend", self.row, "wall", plugin, workers, self.sources)
+            seen[workers], made[workers] = log.read_text().split(), (p.folder.name, p.about()["sha256"])
+        self.assertEqual(seen, {6: ["3", "3"], 1: ["1", "1"]})
+        self.assertEqual(made[6], made[1])
+
+    def test_a_program_that_evis_left_alone_is_counted_once(self):
+        """Then both arms are the same program, and both threads ask for its number at the same time."""
+        p, asked, both = vf.cc_program("toy_blend", self.row, "count", None, 1, self.sources), [], threading.Barrier(2)
+
+        def callgrind(program, name, inputs):
+            asked.append(name)
+            time.sleep(0.2)
+            return "summary: 123\n", "abc"
+
+        def ask(_):
+            both.wait(20)
+            return vf.counted(p, "toy_blend", "")
+        with mock.patch.object(vf, "callgrind", callgrind), ThreadPoolExecutor(2) as pool:
+            self.assertEqual(list(pool.map(ask, range(2))), [{"ir": 123, "result": "abc"}] * 2)
+        self.assertEqual(asked, ["toy_blend"])
+
+    def test_the_clock_of_the_final_mode_is_alone(self):
+        """Six workers build and count. When the clock starts all of them are gone, it is on processor 0, and there is one workload after the other."""
+        plugin = self.dir / "libevis.so"
+        plugin.write_bytes(b"not a plugin")
+        build = lambda rows, flavours, plugin=None, workers=1: {(n, f): vf.cc_program("toy_blend", self.row, f, None, workers, self.sources) for n in rows for f in flavours}  # noqa: E731
+        rows = {"toy_blend": dict(self.row)}
+        manifest, before, seen, real = self.expected(rows, build), threading.active_count(), [], vf.compare
+
+        def compare(mode, linkers, clock):
+            seen.append((mode, clock.cpu, threading.active_count() - before))
+            out = real(mode, linkers, clock)
+            seen.append("done")
+            return out
+        self.args.plugin, self.args.mode, self.args.workers = plugin, "final", 6
+        with mock.patch("builtins.print"), mock.patch.object(vf, "compare", compare), mock.patch.object(vf.builds, "calm", lambda patience: 1.0), mock.patch.dict(vf.FINAL, {"orders": 2, "rounds": 2, "seconds": 0.001}):
+            r = vf.score(self.args, manifest, rows, build)
+        self.assertEqual((r["wrong"], r["machine"]["cpu"]), ([], 0))
+        self.assertEqual(seen, [("final", "0", 0), "done"])
 
     @unittest.skipUnless(vf.plugin_path().is_file(), "target/evis/libevis.so is not built")
     def test_the_real_plugin_on_a_loop_of_ten_lines(self):

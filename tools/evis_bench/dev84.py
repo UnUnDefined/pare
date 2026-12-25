@@ -24,11 +24,14 @@ more than 1 is better. A result that differs from the plain one in a single bit 
                      Only what the change can have touched is compiled and measured, see below
     --force-all      in the dev mode: build the changed program anew and measure every workload, all 6 orders with 5 rounds each. Waits for a quiet machine.
                      Says so if a quick run made another program from the same plugin and plan
+    --wall-only      only the clock: the builds for Callgrind are not surveyed, planned, compiled or counted, which is about half of the work. For a change that is
+                     about time. The report then has no instructions, and the results are checked by the clock alone, which runs the program with all
+                     instructions of this processor. A plan of such a run is good for later runs without it
     --mode final     the alignment that users get, 24 orders, processor 0, and it waits for a quiet machine. Leaves nothing out, as with --force-all
     --workers N      compilers and Callgrinds at once (EVIS_WORKERS, else 1). Both use 6 at most, the clock always runs alone. Planners share them: only plans
-                     that are missing get any, two workers or more for each planner, and the split that takes longest starts first. The two builds of a split are
-                     planned one after the other: what was found out about a loop in the first one is not asked again in the second. When a split is done, its
-                     workers go to the next planner that starts, so the last one has them all
+                     that are missing get any, and the split that takes longest starts first. If all splits fit side by side it gets more workers than the shortest:
+                     3, 2 and 1 of six. Else each planner has two or more. The two builds of a split are planned one after the other: what was found out about a loop
+                     in the first one is not asked again in the second. When a split is done, its workers go to the next planner that starts, so the last one has them all
     --lto off|thin|fat    link-time optimization for both programs, `prev` and `newest` (off). With `fat` the whole split becomes one module, so a loop sees functions of
                      other crates, and the plugin works in the link. A planner cannot be shown a part of that: with the step `plan`, --only, --profile and --tier
                      need --all-crates, or the run ends before anything is compiled. Everything that is built or found out this way has keys of its own
@@ -140,11 +143,18 @@ def choose(splits, only=(), profile=None, tier=()):
 
 def shares(jobs, workers, weights=None):
     """Workers for each planner of those that start side by side, if `jobs` plans are missing. Two for each if possible, and never more than `workers` in all.
-    `weights`: how long each of the jobs takes, in their order. Every worker beyond the two goes to the one that has the most work per worker."""
+    `weights`: how long each of the jobs takes, in their order. Every worker beyond the two goes to the one that has the most work per worker.
+
+    If that leaves all with the same number, the weights have had no say, and the longest job gets one worker of the shortest: 3, 2, 1 and not 2, 2, 2. What the
+    shortest lacks it gets back from those that end before it (`Crew`). Not if there are only two for each of two, nor if more jobs wait for their turn:
+    those would come into a place with a single worker."""
     side = min(jobs, max(1, workers // 2))
     out = [min(2, workers)] * side
     for _ in range(workers - sum(out)):
         out[max(range(side), key=lambda i: (weights[i] if weights else 1) / out[i])] += 1
+    if weights and side == jobs and workers > 4 and len(set(out)) == 1 and len(set(weights)) > 1:
+        out[max(range(side), key=lambda i: weights[i])] += 1
+        out[min(reversed(range(side)), key=lambda i: weights[i])] -= 1
     return out
 
 
@@ -221,7 +231,7 @@ class Run:
             self.lto, self.counting = a.lto, f"count_{a.lto}"
             self.clock = {**self.clock, "flavour": f"{self.clock['flavour']}_{a.lto}"}
             self.whole_splits()
-        self.flavours = [f for f, step in ((self.counting, "count"), (self.clock["flavour"], "time")) if step in a.steps or a.build_all]
+        self.flavours = [f for f, step in ((self.counting, "count"), (self.clock["flavour"], "time")) if (step in a.steps or a.build_all) and not (a.wall_only and step == "count")]
         self.phases, self.rows, self.wrong = {}, {w.name: {"split": w.split, "tier": tiers().get(w.name, {}).get("tier"), "crate": w.crate} for w in chosen}, []
         self.errors = []  # why the numbers may say nothing about the plugin
         self.entries, self.plugins, self.links, self.notes = {}, [cache.keep(p) for p in a.plugin], [], []
@@ -553,6 +563,8 @@ class Run:
                         clock.expected = w.result
                     elif "result" in row:
                         clock.expected = row["result"]
+                    else:  # nobody has counted, so the plain program says what is right
+                        clock.expected = self.computes(linkers["old"](1), w)
                     if w.name not in ONE_RUN:
                         self.settle(w, clock, linkers["old"])
                     row["time"] = (compare(linkers, clock, **c) if self.force else dev84_timer.compare_dev(linkers, clock, c["target"])) | {"reps": clock.reps}
@@ -569,6 +581,13 @@ class Run:
         self.machine.update(load_after=os.getloadavg()[0], pace_after=round(builds.pace(), 2), processes=sum(x.runs for x in clocks), repeated=sum(x.repeated for x in clocks))
         if self.links:
             self.phases["relink"] = {"orders": len(self.links), "seconds": round(sum(self.links), 2), "per_order": round(statistics.median(self.links), 3), "slowest": round(max(self.links), 3)}
+
+    def computes(self, program, w):
+        """The result of one run"""
+        r = subprocess.run([str(program), w.name, str(self.cache.sources(w.split) / "src")], env={"PATH": "/usr/bin:/bin", "REPS": "1"}, capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit(f"{program} {w.name}: exit code {r.returncode} {r.stderr[-400:]}")
+        return r.stdout.split()[1]
 
     def settle(self, w, clock, link):
         """How often the plain program has to repeat this work. That is the same every time, so it is looked up. Every run is still checked for its result."""
@@ -597,7 +616,7 @@ class Run:
         means["by_tier"] = {t: summary(rows) for t, rows in groups.items() if rows}
         about = {"mode": self.a.mode, "profile": self.a.profile, "tier": self.a.tier, "steps": self.a.steps, "workers": self.a.workers, "plugins": [{"name": p.name, "sha256": dc.sha256(p)} for p in self.plugins], "plans": self.plans,
                  "flags": self.a.flags, "env": self.a.env, "rustc": dc.rustc_version().splitlines()[0], "valgrind": dc.valgrind_version(), "processor": dc.processor(), "flavours": {f: dc.options(f) for f in self.flavours},
-                 **({"lto": self.lto} if self.lto != "off" else {})}
+                 **({"lto": self.lto} if self.lto != "off" else {}), **({"wall_only": True} if self.a.wall_only else {})}
         selection = {"force_all": self.force, "rebuilt": sorted(self.rebuilt()) if self.packages else [], "packages": {" ".join(k): v for k, v in self.packages.items()}}
         for step in ("count", "time"):
             if by := [r[f"{step}_by"] for r in self.rows.values() if f"{step}_by" in r]:
@@ -637,7 +656,7 @@ def markdown(r):
     if r.get("errors"):
         out += ["> **ERROR: THIS IS NO SCORECARD OF THE PLUGIN.** It refused a plan or carried out nothing of it, and what was measured is plain code.", ">"] + [f"> - {x}" for x in r["errors"]] + [""]
     out += [f"Changed: {what}", "",
-           "`prev` is plain rustc, `newest` has the change. x is prev / newest: more than 1 is better.", ""]
+           "`prev` is plain rustc, `newest` has the change. x is prev / newest: more than 1 is better." + (" Instructions were not counted (--wall-only)." if about.get("wall_only") else ""), ""]
     show = lambda x: f"x{x:.4f}" if x else "-"  # noqa: E731
 
     def table(name, rows):
@@ -695,13 +714,16 @@ def arguments(argv):
     p.add_argument("--all-crates", action="store_true")
     p.add_argument("--fresh", action="store_true")
     p.add_argument("--force-all", action="store_true")
+    p.add_argument("--wall-only", action="store_true", help="only the clock: nothing is built, planned or run for Callgrind")
     p.add_argument("--allow-zero-lowered", action="store_true", help="return 0 although the plugin carried out nothing of a plan")
     p.add_argument("--out", type=Path, default=OUT / "results.json", help="where the results go, next to it the same as .md")
     a = p.parse_args(argv)
     a.steps = [s for s in a.steps.split(",") if s]
     if bad := [s for s in a.steps if s not in STEPS]:
         p.error(f"--steps: {', '.join(bad)}? There are {', '.join(STEPS)}")
-    a.steps = [s for s in STEPS if s in a.steps]
+    if a.wall_only and a.steps == ["count"]:
+        p.error("--wall-only leaves out the step `count`, and no other was asked for")
+    a.steps = [s for s in STEPS if s in a.steps and not (a.wall_only and s == "count")]
     a.build_all = not {"count", "time"} & set(a.steps) or "build" in a.steps  # `build` prepares both programs, also if only one of them is used now
     if "build" not in a.steps and {"count", "time"} & set(a.steps):
         a.steps.insert(sum(s in ("survey", "plan") for s in a.steps), "build")  # costs nothing if it was built before

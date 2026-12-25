@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Nobody is asked about a function without a loop unless its hints are wanted, and a worker of a large parent may keep its solvers for a while.
+"""Nobody is asked about a function without a loop unless its hints are wanted, nor about a region of a monstrous size, and a worker of a large parent may keep its
+solvers for a while.
 
     python3 -B tools/test_evis_p12_hints_speed.py [Class.test ...]
 
 `Loopless` runs the real planner with the real proofs over a small module, once for everything and once for loops only: what is left of the first by
-`looped`, which is how it was done before, has to be the second, byte for byte. `Tired` is about census.Worker, with made-up sizes and with real processes.
+`looped`, which is how it was done before, has to be the second, byte for byte. `TooLarge` does the same with the limits of a region. `Tired` is about census.Worker, with made-up sizes and with real processes.
 No compiler runs. One test needs target/release/pare-scan and is skipped without it.
 """
 import collections
@@ -25,6 +26,7 @@ from pare_contract import census, region as regions, scan, schema  # noqa: E402
 from pare_opt_hints import planner  # noqa: E402
 
 MB = 1 << 20
+KNOWN = {"blocks": 104, "nodes": 2615, "bytes": 261894}  # the largest regions of Dev-84 that hints came from when the limits were chosen, see docs/fix_bench_infra_report.md
 
 
 # -- a small module ----------------------------------------------------------------------------------------------------------
@@ -115,7 +117,9 @@ def module(copies):
     return contracts, [record(f) for f in names]
 
 
-class Loopless(e2.Case):
+class Planned(e2.Case):
+    """The real planner over the small module, and who is asked"""
+
     def setUp(self):
         super().setUp()
         self.asked, self.gated, self.scanned = collections.Counter(), collections.Counter(), []
@@ -148,6 +152,8 @@ class Loopless(e2.Case):
                 mock.patch.object(scan, "available", lambda: scanner is not None or scan.BINARY.exists()):
             return planner.plan(self.contracts, self.survey / "hints", workers, **more)
 
+
+class Loopless(Planned):
     def test_the_same_entries_and_nobody_without_a_loop_is_asked(self):
         self.build()
         whole = self.plan(everywhere=True)
@@ -259,6 +265,107 @@ class Loopless(e2.Case):
             self.asked.clear()
             self.assertEqual(hints.candidates(self.contracts, self.survey, 2), first)
             self.assertFalse(self.asked)
+            self.assertFalse(_context.LATE)
+
+
+class TooLarge(Planned):
+    """A region is left out if it has more blocks, nodes or bytes than the limits allow."""
+    NAMES = {"blocks": "EVIS_HINTS_MAX_REGION_BLOCKS", "nodes": "EVIS_HINTS_MAX_REGION_NODES", "bytes": "EVIS_HINTS_MAX_REGION_BYTES"}
+
+    def sizes(self):
+        """{region: how much it has of what is counted}, read off the files"""
+        rows = [(json.loads(x), len(x.encode())) for f in sorted(self.contracts.glob("*.jsonl")) for x in f.read_text(encoding="utf-8").splitlines()]
+        return {c["metadata"]["region_id"]: {"blocks": c["metadata"]["blocks"], "nodes": len(c["body"]["nodes"]), "bytes": n} for c, n in rows if "kind" in c}
+
+    def regions(self, **env):
+        """(the regions that are asked about with this in the environment, the summary)"""
+        got = []
+        with mock.patch.dict(os.environ, env), mock.patch.object(planner, "one_region", lambda job: got.append(job[0]["metadata"]["region_id"]) or ("m", job[0]["metadata"]["function"], [], {}, 0)):
+            return got, self.plan()["summary"]
+
+    def monster(self, nodes):
+        """A loop whose panic never happens, and so many nodes that say nothing"""
+        c = loop("inside7", 2)
+        c["body"]["nodes"] += [e2.node("add", 64, 0, 2) for _ in range(nodes - len(c["body"]["nodes"]))]
+        return schema.validate(c)
+
+    def test_the_names_and_the_defaults(self):
+        self.assertEqual({what: variable for what, (variable, _) in planner.LIMITS.items()}, self.NAMES)
+        self.assertEqual(planner.limits(), {what: most for what, (_, most) in planner.LIMITS.items()})
+        for what, needed in KNOWN.items():
+            self.assertGreater(planner.limits()[what], 1.4 * needed, what)
+
+    def test_small_regions_are_asked_about_as_before(self):
+        self.build(2)
+        m = self.plan()
+        self.assertNotIn(planner.TOO_LARGE, m["summary"]["not_used"])
+        with mock.patch.dict(os.environ, dict.fromkeys(self.NAMES.values(), "0")):
+            self.assertEqual(json.dumps(self.plan()["functions"]), json.dumps(m["functions"]))
+        self.assertEqual({kind_of(f["function"]) for f in m["functions"]}, {"inside", "both"})
+
+    def test_each_limit_to_the_last_one(self):
+        """Exactly as much as allowed is asked about, one more is not."""
+        self.build(2)
+        sizes = self.sizes()
+        everyone = self.regions(**dict.fromkeys(self.NAMES.values(), "0"))[0]
+        self.assertEqual({kind_of(r.split("#")[0]) for r in everyone}, set(KINDS) - LOOPFREE)
+        for what, variable in self.NAMES.items():
+            for most in sorted({sizes[r][what] for r in everyone}):
+                for limit in (most, most - 1):
+                    with self.subTest(what=what, limit=limit):
+                        got, said = self.regions(**{variable: str(limit)})
+                        self.assertEqual(got, [r for r in everyone if sizes[r][what] <= limit], "in the same order")
+                        self.assertEqual(said["not_used"].get(planner.TOO_LARGE, 0), len(everyone) - len(got))
+                        self.assertEqual(said["asked"], len(got))
+
+    def test_a_monster_costs_nothing_and_changes_nobody(self):
+        """With it in the module, all others have the very same hints. It is not asked about, also not by the scanner, and is not late either."""
+        self.build()
+        alone = self.plan()["functions"]
+        contracts, records = module(1)
+        self.write(*contracts, self.monster(planner.LIMITS["nodes"][1] + 1))
+        e2.write_lines(self.survey / "hints/record-1-a.jsonl", [*records, record("inside7")])
+        m = self.plan(scanner={})
+        self.assertEqual(json.dumps(m["functions"]), json.dumps(alone))
+        self.assertNotIn("inside7", self.asked)
+        self.assertEqual((m["summary"]["not_used"][planner.TOO_LARGE], "timed_out" in m["summary"]), (1, False))
+        with mock.patch.dict(os.environ, {self.NAMES["nodes"]: "0"}):
+            self.assertIn("inside7", {f["function"] for f in self.plan()["functions"]}, "it is the limit, and nothing else")
+
+    def test_whether_the_scanner_runs_does_not_depend_on_it(self):
+        self.build(11)  # 110 regions, 22 of them without a loop
+        most = {self.NAMES["nodes"]: str(min(s["nodes"] for s in self.sizes().values()))}
+        with mock.patch.object(planner, "one_region", lambda job: ("m", job[0]["metadata"]["function"], [], {}, 0)), mock.patch.dict(os.environ, most):
+            self.plan(scanner={})
+            (given,) = self.scanned
+            self.assertEqual(len(given), 44, "the pieces behind the loops")
+
+    def test_a_typing_mistake_ends_it(self):
+        self.build()
+        for bad in ("128k", "-1", "1.5", " "):
+            with self.subTest(bad), mock.patch.dict(os.environ, {self.NAMES["bytes"]: bad}), self.assertRaisesRegex(SystemExit, "EVIS_HINTS_MAX_REGION_BYTES=.*a number is needed"):
+                self.plan()
+        with mock.patch.dict(os.environ, {self.NAMES["bytes"]: ""}):
+            self.assertEqual(planner.limits()["bytes"], planner.LIMITS["bytes"][1])
+
+    def test_the_adapter_keeps_it_and_another_limit_is_another_question(self):
+        self.build()
+        real = planner.one_region
+
+        def job_(job):
+            self.asked[job[0]["metadata"]["region_id"]] += 1
+            return real(job)
+        with mock.patch.dict(os.environ, {"EVIS_NO_PROOF_CACHE": ""}), mock.patch.object(planner, "one_region", job_), mock.patch.object(census, "in_processes", lambda fn, jobs, n: map(fn, jobs)), \
+                mock.patch.object(_context.PlanContext, "functions", lambda ctx, family: {c["metadata"]["function"] for c in ctx.regions}):
+            self.addCleanup(_context.LATE.clear)
+            loops = {r: s["nodes"] for r, s in self.sizes().items() if "#L" in r}
+            with mock.patch.dict(os.environ, {self.NAMES["nodes"]: str(min(loops.values()) - 1)}):
+                self.assertEqual(hints.candidates(self.contracts, self.survey, 2), [])
+                self.assertTrue(self.asked and not set(self.asked) & loops.keys())
+                self.asked.clear()
+                self.assertEqual(hints.candidates(self.contracts, self.survey, 2), [])
+                self.assertFalse(self.asked, "that is a whole answer, and it is kept")
+            self.assertEqual({c.function for c in hints.candidates(self.contracts, self.survey, 2)}, {"inside0", "both0"}, "and it is none without the limit")
             self.assertFalse(_context.LATE)
 
 

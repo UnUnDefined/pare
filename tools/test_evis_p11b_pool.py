@@ -6,6 +6,7 @@
     Shares      who starts with how many workers
     Crew        what becomes free goes to the next planner, nobody waits for ever, and there are never more workers than allowed
     Plans       the same with dev84.Run.plan and planners that are processes
+    WallOnly    `--wall-only`: nothing is planned or built for Callgrind, and without it all is as before
     Flushing    definite answers are in the real `smt_cache` (in a folder of its own) although a later question ended everything. Nothing else ever is
     Reading     a text that takes longer to read than its budget is `unknown`, with the real solvers
 """
@@ -59,12 +60,21 @@ class Shares(unittest.TestCase):
                 self.assertEqual(dev84.shares(jobs, workers, [7] * jobs), before(jobs, workers), "equal weights are none")
 
     def test_with_weights(self):
-        """Two for everybody, and the rest where the most work is left for each worker."""
+        """Two for everybody, and the rest where the most work is left for each worker. If that is nothing, the shortest gives one to the longest."""
         heavy = (800, 400, 400)
-        for workers, wanted in ((6, [2, 2, 2]), (7, [3, 2, 2]), (8, [4, 2, 2]), (12, [6, 3, 3]), (4, [2, 2]), (3, [3]), (1, [1])):
+        for workers, wanted in ((6, [3, 2, 1]), (7, [3, 2, 2]), (8, [4, 2, 2]), (12, [6, 3, 3]), (4, [2, 2]), (3, [3]), (1, [1])):
             self.assertEqual(dev84.shares(3, workers, heavy), wanted, workers)
         self.assertEqual(dev84.shares(3, 12, (400, 390, 130)), [5, 5, 2])
         self.assertEqual(dev84.shares(2, 6, (300, 100)), [4, 2])
+
+    def test_the_three_splits(self):
+        """What a run with nothing in the cache begins with. It was 2, 2, 2, whatever the weights said."""
+        weights = sorted(dev84.PLANNING.values(), reverse=True)
+        self.assertEqual(max(dev84.PLANNING, key=dev84.PLANNING.get), "val2")
+        self.assertEqual((dev84.shares(3, 6, weights), dev84.shares(2, 6, weights[:2])), ([3, 2, 1], [4, 2]))
+        self.assertEqual(dev84.shares(2, 6, weights[1:]), [3, 3], "train and val take the same time")
+        self.assertEqual((dev84.shares(3, 4, weights), dev84.shares(2, 4, weights[:2])), ([2, 2], [2, 2]), "two and two stay: a planner with one worker would be the last")
+        self.assertEqual(dev84.shares(6, 6, sorted(weights * 2, reverse=True)), [2, 2, 2], "others wait for these places")
 
     def test_any_weights(self):
         rng = random.Random(11)
@@ -74,16 +84,19 @@ class Shares(unittest.TestCase):
             got = dev84.shares(jobs, workers, weights)
             self.assertEqual(got, dev84.shares(jobs, workers, weights), "the same again")
             self.assertEqual((sum(got), got), (workers, sorted(got, reverse=True)), "all of them, and never more for less work")
-            self.assertGreaterEqual(min(got), min(2, workers))
+            self.assertGreaterEqual(min(got), 1)
+            self.assertLessEqual(sum(n == 1 for n in got), 1)
+            if min(got) == 1 < workers:
+                self.assertEqual((len(got), got[0] > got[-1], weights[0] > weights[-1]), (jobs, True, True))
 
 
 class Crew(unittest.TestCase):
     def test_the_last_one_gets_all(self):
         crew = dev84.Crew(6, [400, 390, 130])
-        self.assertEqual([crew.take(i) for i in range(3)], [2, 2, 2])
-        self.assertEqual(crew.take(0, 2), 2, "the others are at work")
-        crew.give(2), crew.give(2)
-        self.assertEqual(crew.take(2, 2), 6)
+        self.assertEqual([crew.take(i) for i in range(3)], [3, 2, 1])
+        self.assertEqual(crew.take(0, 3), 3, "the others are at work")
+        crew.give(3), crew.give(2)
+        self.assertEqual(crew.take(2, 1), 6)
         self.assertEqual(crew.free, 0)
         crew.give(6)
         self.assertEqual(crew.free, 6)
@@ -208,7 +221,7 @@ if os.environ.get("FAILS") == split:
             run, rows = self.go("--workers", "6")
         got = {(s, f): (n, int(a), int(b)) for _, _, s, f, n, a, b, _ in rows}
         self.assertEqual(len(got), 6)
-        self.assertEqual({got[s, "wall64"] for s in dc.SPLITS}, {(2, 2, 2)}, "three side by side")
+        self.assertEqual({s: got[s, "wall64"] for s in dc.SPLITS}, {"val2": (3, 3, 3), "train": (2, 2, 2), "val": (1, 1, 1)}, "three side by side, and most of them for the longest")
         self.assertEqual(got["val2", "count"], (6, 6, 6), "all that there are, and also in the environment of the planner")
         self.assertLessEqual(self.in_flight(rows), 6)
         self.assertEqual((self.crews[0].free, len(run.notes)), (6, 6))
@@ -232,6 +245,65 @@ if os.environ.get("FAILS") == split:
                 with self.assertRaisesRegex(SystemExit, f"(?s)planner for {bad} .*no plan for {bad}"):
                     self.go("--workers", "4")
                 self.assertEqual(self.crews[0].free, 4)
+
+
+class WallOnly(unittest.TestCase):
+    """The same fixture. Only the build for the clock is there."""
+    PLANNER, FUNCTIONS, MODULES, MINE = (getattr(speed.Planning, n) for n in ("PLANNER", "FUNCTIONS", "MODULES", "MINE"))
+    setUp, write, go = speed.Planning.setUp, speed.Planning.write, speed.Planning.go
+
+    def test_one_build_is_planned(self):
+        run, rows = self.go("--workers", "2", "--wall-only")
+        self.assertEqual((run.flavours, run.a.steps), (["wall64"], ["plan", "build", "time"]))
+        self.assertEqual({(s, f) for _, _, s, f, *_ in rows}, {(s, "wall64") for s in dc.SPLITS})
+        self.assertEqual(len(run.notes), 3)
+        run, rows = self.go("--workers", "2")
+        self.assertEqual(run.flavours, ["count", "wall64"])
+        self.assertEqual({(s, f) for _, _, s, f, *_ in rows}, {(s, "count") for s in dc.SPLITS}, "the plans of the run before are known now")
+        self.assertEqual(self.go("--workers", "2", "--wall-only")[1], [])
+
+    def test_steps(self):
+        steps = lambda *x: dev84.arguments([*x]).steps  # noqa: E731
+        self.assertEqual((steps(), dev84.arguments([]).wall_only), (["build", "count", "time", "report"], False))
+        self.assertEqual(steps("--wall-only"), ["build", "time", "report"])
+        self.assertEqual(steps("--wall-only", "--steps", "survey,plan,build,count,time,report"), ["survey", "plan", "build", "time", "report"])
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            steps("--wall-only", "--steps", "count")
+
+    def test_flavours(self):
+        for more, both in (((), ["count", "wall64"]), (("--mode", "final"), ["count", "wall"]), (("--lto", "fat"), ["count_fat", "wall64_fat"]), (("--steps", "survey"), ["count", "wall64"])):
+            for flag in ((), ("--wall-only",)):
+                with self.subTest(more=more, flag=flag), dc.Cache(self.root / "cache") as c:
+                    a = dev84.arguments([*more, *flag])
+                    self.assertEqual(dev84.Run(c, a, dev84.choose(["train"])).flavours, both[1:] if flag else both)
+
+    def test_what_the_plain_program_computes(self):
+        """`ahash` computes something else on this processor than the manifest says, and without the step `count` only the plain program knows what."""
+        w = next(w for n, w in dc.catalog().items() if n in dev84.OTHER_CODE)
+        for old, new, wrong in (("1", "1", False), ("1", "2", True)):
+            with self.subTest(new=new), dc.Cache(self.root / "cache") as c, mock.patch.object(c, "sources", lambda split: self.root):
+                run = dev84.Run(c, dev84.arguments(["--wall-only", "--cpu", "0"]), [w])
+                programs = {}
+                for side, says in (("old", old), ("new", new)):
+                    programs[side] = self.root / f"{side}-{new}"
+                    programs[side].write_text(f"#!/bin/bash\necho $1 {says}\necho 1000 1000 >&2\n")
+                    programs[side].chmod(0o755)
+                with mock.patch.multiple(run, known_time=lambda w: (None, "measured"), linker=lambda split, side, folder: lambda seed: programs[side], code=lambda *a, **k: (None, None), settle=lambda *a: None), \
+                        mock.patch.object(dev84.builds, "calm", lambda patience: 1.0), mock.patch.object(dev84.builds, "pace", lambda: 1.0), mock.patch("builtins.print"):
+                    run.time()
+                self.assertEqual([x for x in run.wrong if "expected 1" in x] != [], wrong, run.wrong)
+                self.assertEqual(run.wrong == [], not wrong)
+
+    def test_the_report(self):
+        with dc.Cache(self.root / "cache") as c:
+            for flag in ((), ("--wall-only",)):
+                run = dev84.Run(c, dev84.arguments([*flag]), dev84.choose(["train"], ["base32"]))
+                run.rows["base32"]["time"] = {"prev_ns": 1e6, "new_ns": 5e5, "ratio": 0.5, "half_width": 0.01}
+                r = run.results()
+                text = dev84.markdown(r)
+                self.assertEqual((r["about"].get("wall_only"), "Instructions were not counted" in text), (True, True) if flag else (None, False))
+                self.assertEqual((r["means"]["all"]["instructions"], r["means"]["all"]["time"]), (None, 2.0))
+                self.assertIn("| base32 | train | - | 1.000 -> 0.500 (x2.000) |", text)
 
 
 # -- solver.py --------------------------------------------------------------------------------------------------------------
