@@ -83,6 +83,13 @@ CLOSED = re.compile("|".join(("val" + "[3-9]", "seal" + "ed")), re.I)  # files w
 # What the fast tier runs of suites that do not look at EVIS_TEST_TIER: these classes, or nothing if it says None. The full tier always runs everything.
 # A suite that is not in here runs whole. `stale` says which names in these tables fit nothing any more.
 FAST = {
+    "test_evis_hint_unroll_pin": ("HintUnrollPin", "ClangUselistAndCodegenParity"),
+    "test_evis_loop_shares": ("Profile", "Refusals", "Integration"),
+    "test_evis_refusal_diagnostics": ("Refusals", "Cache", "Plans"),
+    "test_evis_vec_cuts": ("Copies", "Direction", "Order", "Products", "Inside", "Cuts", "Fast"),
+    "test_evis_vec_split_streams": ("Streams", "Refused", "Proved", "Broken", "Worth", "Halves", "Lengths", "Clears"),
+    "test_evis_vec_strided_speculative": ("Blocks", "Guarded", "Refused", "Planned", "Constants"),
+    "test_evis_walker_gaps": ("PositiveProofs", "AdversarialMutants"),
     "test_pare_canonical_cache": ("Twins", "Near", "Mapping", "Questions", "Stored"),
     "test_pare_clang": ("Guards",),
     "test_pare_contract_cpp_ext": None,
