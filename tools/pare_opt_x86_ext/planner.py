@@ -85,7 +85,7 @@ class Loop(verify.Region):
             return turns.compare(on, turns.FCMP[turns.FCMP_NAMES[n["pred"]]], *a)
         if op in ("sitofp", "uitofp") and a[0].w < 32 + (op == "sitofp"):
             return on.ieee("sitofp", w, [b.zext(a[0], 32) if op == "uitofp" else b.sext(a[0], 32) if a[0].w < 32 else a[0]])
-        return on.ieee({"sqrt": "fsqrt"}.get(op, op), w, a)
+        return on.ieee({"sqrt": "fsqrt", "fmuladd": "fma"}.get(op, op), w, a)
 
 
 class Said:
