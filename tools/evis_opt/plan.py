@@ -8,7 +8,8 @@ plan goes evis_plan.proofs.json with the evidence and every decision. If there i
 
 EVIS_ENGINES leaves engines out, as for `evis build`. --plugin, or EVIS_PLUGIN, names the libevis.so that the plan is for: its kernel digests are
 in the evis_digests.cpp below its folder. Whatever is wrong ends this with an error and without a plan: another plugin, a kernel that is not proved, a
-plan that the plugin would refuse.
+plan that the plugin would refuse. So does a mistake in one of the planners, whatever EVIS_STRICT says: its name and the traceback are on stderr. A plan without
+what one planner would have found looks like any other, and nobody who measures it would know. (`evis build` can do with less, see evis_cli/driver.py.)
 """
 import os
 import sys
@@ -55,7 +56,11 @@ def main(argv):
     a.add_argument("--plugin", type=Path, help="the libevis.so that the plan is for")
     a = a.parse_args(argv)
     with _context.environment(**({"EVIS_PLUGIN": a.plugin.resolve()} if a.plugin else {})):
-        plan, result = make(a.contracts, a.survey, a.plan, max(1, a.workers))
+        try:
+            plan, result = make(a.contracts, a.survey, a.plan, max(1, a.workers))
+        except Exception as e:  # not SystemExit, which says it all in one sentence
+            driver.shout(driver.planner_error(getattr(e, "planner", "the plan as a whole"), e), "There is no plan.")
+            raise
     kinds = collections.Counter(e.get("kind", section) for section, _, e in plan_schema.entries_of(plan))
     print(f"{kinds.total()} entries from {len(result.decisions)} candidates: {', '.join(f'{n} {k}' for k, n in sorted(kinds.items())) or 'nothing to do'}")
     for d in result.decisions:

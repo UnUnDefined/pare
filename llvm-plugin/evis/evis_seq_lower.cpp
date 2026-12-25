@@ -199,6 +199,26 @@ private:
     return {};
   }
 
+  // x & 0, x * 0 and 0 shifted by x are 0 for every x, also for one that is not known. `value |= (byte & 127) << shift` takes nothing from byte 128, and the planner has
+  // proved that. If x is poison, or shifts by too much, the program has poison there, and whoever puts a 0 in its place takes nothing away from it.
+  template <class Operand> static bool staysZero(const Instruction &I, Operand Op) {
+    auto Zero = [&](unsigned N) {
+      const Val A = Op(N);
+      return A.isConst() && A.L.C.isZero();
+    };
+    switch (I.getOpcode()) {
+    case Instruction::And:
+    case Instruction::Mul:
+      return Zero(0) || Zero(1);
+    case Instruction::Shl:
+    case Instruction::LShr:
+    case Instruction::AShr:
+      return Zero(0);
+    default:
+      return false;
+    }
+  }
+
   Val eval(Instruction &I) {
     unsigned W = widthOf(I.getType());
     if (!W)
@@ -231,6 +251,8 @@ private:
         if (Val A = Op(N); A.isConst() && A.L.C == Neutral)
           return Op(1 - N);
     }
+    if (staysZero(I, Op))
+      return Val::constant(APInt::getZero(W));
     if (I.getOpcode() == Instruction::Or && W == 1) {
       Val A = Op(0), B = Op(1);
       if (A.isConst())

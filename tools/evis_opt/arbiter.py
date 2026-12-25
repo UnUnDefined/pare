@@ -5,7 +5,8 @@ Every candidate is right, and that is no question here. The question is whether 
   1. gates       five of them. A kernel that fails one is out, however good it is otherwise
   2. slots       one winner for each (function, hook, header). Up to four `seq_parser_run` that read the same byte count as one
   3. nesting     when a loop is replaced, nothing inside it is touched
-  4. hints       a function gets kernels or hints, not both: a hint changes the code, and the plugin puts a kernel only into the very code that
+  4. crowds      all `seq_scan` of a function share one budget of bytes in line, and those that save the most get it, see `SCANS_MAX`
+  5. hints       a function gets kernels or hints, not both: a hint changes the code, and the plugin puts a kernel only into the very code that
                  it was proved for. Which of the two is weighed for the function as a whole, see `keeps_kernels`. A second version of a loop
                  competes with the kernels for it
 
@@ -26,10 +27,14 @@ SHORT_EXIT, SHORT_EXIT_NESTED = 12, 10     # what a run may pay that ends within
 INLINE_FREE, INLINE_HALF, HELPER_HALF = 128, 512, 4096  # bytes, see `size_factor`: that many in the function cost nothing, and so many more, or so many in a helper, halve the gain
 COPIES_MAX = 1620                          # bytes of peeled turns, which stay in line whatever is outlined. LLVM at -O3 peels no further than to 300 instructions with the
                                            # loop itself: that leaves 270 for nine copies, of `adapters.BYTES_PER_INSTRUCTION` each
+# The same number for all `seq_scan` of one function together. LLVM asks loop by loop, but a state machine with a small loop in each of its states has two dozen of them: nearly 200
+# copies of a turn in one function, for loops of which each looks fine by itself. The most that a function in the open corpora has a use for is 1248 bytes, four scans of a JSON writer.
+SCANS_MAX = COPIES_MAX
 CHEAP_EXIT = 2                             # one test of the length and its branch
 SECOND_BOUND = 3                           # another counter that can end the loop: a subtraction, and the smaller one of two
+CLEAN_UP = 1                               # vzeroupper. A kernel in line leaves one on the ways out of its function, also for calls that never came near the loop. A helper has its own
 PUSH = 2                                   # aligning the stack for a call and putting it back, in a function that made none
-IDLE_MIN, STATES_MIN = 64, 2               # parsers: bytes skipped, branchy states replaced
+IDLE_MIN, STATES_MIN = 64, 2               # parsers and `seq_scan`: bytes skipped. And parsers: branchy states replaced
 # and when they try again. A try that skips fewer than `long` bytes is the last one until the loop begins anew. After a longer one the loop makes `again` turns as
 # before and then comes back to the gate. So whoever fails pays once, and everybody else has skipped so many bytes for each try.
 # A kernel that keeps count of what its tries bring (`has_runtime_backoff`) waits longer after each one that failed, so it may come back at once, and after a run of any length.
@@ -153,6 +158,38 @@ def length_first(c):
         yield f"data may end the loop at once, after an entry of {cost.entry_overhead_uops:g} uops"
 
 
+def turns_measured(loop):
+    """How many turns a run makes on average, or None if nobody has counted. Without a profile the numbers of LLVM say about 16 for every loop, and that is no reason for anything."""
+    if not loop.has_pgo or loop.backedge_ppm is None:
+        return None
+    return 1e6 / max(1, 10**6 - loop.backedge_ppm)
+
+
+def narrow(c):
+    """What is wrong with a search that skips only few of the 256 values, or None. Numbers, white space, a row of dashes: what a small set can skip is short, and it ends in the turns
+    in front of the kernel or right behind them. So all that such a kernel leaves behind is 8 copies of a turn, a test and a call in a function that is no faster for it.
+    Two things speak for it all the same: no byte ends the loop (it is a fold over all of its input), or a profile has seen that runs are long enough to earn the entry back."""
+    loop = c.loop
+    if not loop.data_dependent_exit or loop.idle_bytes is not None and loop.idle_bytes >= IDLE_MIN:
+        return None
+    seen, need = turns_measured(loop), c.cost.peel_turns + needed_turns(c.cost)
+    if seen is not None and seen >= need:
+        return None
+    return (f"{loop.idle_bytes if loop.idle_bytes is not None else 'an unknown number of'} bytes are skipped, {IDLE_MIN} needed"
+            + (f", or runs of {need} turns, and a profile has seen {seen:.0f}" if seen is not None else ""))
+
+
+def off_the_way(c):
+    """What is wrong with a search in line if its loop is in a corner of the function, or None. Then all calls pay for what few of them have a use for: one case of a `switch` that
+    measures a string, say (nanopb: `encode_basic_field`, a loop in one of a hundred calls by LLVM's guess, 3% more instructions). A run that is just long enough saves as much as
+    the entry costs (`needed_turns`), and that has to be more than what all calls pay until one gets here. The guess about the number of turns has no say, so this is not `kernel_gain`.
+    Behind a call the search is a function of its own, and nobody else notices it."""
+    often = None if c.cost.outlined else c.loop.entry_freq_milli
+    if often is None or often * c.cost.entry_overhead_uops / 1000 > CLEAN_UP:
+        return None
+    return f"1000 calls of the function get to this loop {often:.0f} times, and its vector code in line costs every call {CLEAN_UP} uop"
+
+
 def peeled_bytes(c):
     """What COPIES_MAX is about: the bytes of the turns in front of a kernel. A parser has `again` more of them behind a run, and only who has just skipped `long` bytes gets
     there. Those are left to `size_factor` (csv_core: `read_field`, 8 and 8 copies with 1776 bytes, takes 0.55 of the time)."""
@@ -180,6 +217,8 @@ def gates(c):
     nested_short = cost.short_exit_uops if one_test(c) and cost.short_exit_uops is not None else cost.short_exit
     if cost.entry_overhead_uops > HEAVY_ENTRY and nested and cost.peel_turns < PEEL and nested_short > SHORT_EXIT_NESTED:
         why.append(f"an entry of {cost.entry_overhead_uops:g} uops for every turn of the outer loop, and nothing peeled")
+    if kind == "seq_scan" and (dear := off_the_way(c)):
+        why.append(dear)
     out.append(Gate("breakeven", not why, "; ".join(why) or f"{turns} turns needed, {cost.breakeven} earn back the entry of {cost.entry_overhead_uops:g} uops"))
 
     why = list(length_first(c)) if kind in LENGTH_FIRST else []
@@ -191,6 +230,8 @@ def gates(c):
             why.append(f"a short run pays {cost.short_exit:g} uops")
     if nested and nested_short > SHORT_EXIT_NESTED:
         why.append(f"in a loop within a loop a short run pays {nested_short:g} uops")
+    if kind == "seq_scan" and (few := narrow(c)):
+        why.append(few)
     if kind in ("seq_parser_run", "seq_parser_bits"):
         if loop.idle_bytes is None or loop.idle_bytes < IDLE_MIN:
             why.append(f"{loop.idle_bytes if loop.idle_bytes is not None else 'an unknown number of'} bytes are skipped, {IDLE_MIN} needed")
@@ -280,6 +321,12 @@ class _Round:
         for i in self.open(lambda c: c.replaces):
             if bad := [g for g in self.gates[i] if not g.passed]:
                 self.say(i, REJECTED, "; ".join(f"{g.name}: {g.says}" for g in bad))
+        # Where there is a `seq_scan` for a loop, any other byte ends that loop, so the size of the set says how long a run can be, whoever skips it. `seq_subset_scan` takes smaller
+        # sets because its loops go on behind such a byte. In this loop it would be the same kernel under another name.
+        few = {self.all[i].slot for i in self.gates if self.all[i].plan_kind == "seq_scan" and narrow(self.all[i])}
+        for i in self.open(lambda c: c.plan_kind == "seq_subset_scan" and c.slot in few):
+            if why := narrow(self.all[i]):
+                self.say(i, REJECTED, f"short_runs: {why}, since any other byte ends this loop")
 
     def units(self, slot):
         """What competes for one loop: single kernels, and runs of a parser that read the same byte. The best of a unit comes first."""
@@ -361,6 +408,38 @@ class _Round:
                 replaced[slot] = won[0]
         return replaced
 
+    def crowds(self, replaced):
+        """The scans that find no place in their function any more, as [(index, reason)]. Who saves the most comes first; if nobody knows for one of them how often it runs, the
+        best score does. One that is too large does not stand in the way of a smaller one behind it. Only what stays in the function counts, the search itself is a helper."""
+        functions, out = {}, []
+        for slot, i in replaced.items():
+            if self.all[i].plan_kind == "seq_scan":
+                functions.setdefault(slot[:2], []).append(i)
+        for _, mine in sorted(functions.items()):
+            sizes = {i: inline_bytes(self.all[i].cost) for i in mine}
+            if len(mine) < 2 or sum(sizes.values()) <= SCANS_MAX:  # one alone is no crowd, and `code_size` has seen it
+                continue
+            gains = {i: kernel_gain(self.all[i]) for i in mine}
+            known, taken = None not in gains.values(), 0
+            for i in sorted(mine, key=lambda i: (-round(gains[i], 6) if known else 0, self.order(i)[:-1], self.all[i].header_block, i)):
+                if taken + sizes[i] <= SCANS_MAX:
+                    taken += sizes[i]
+                else:
+                    out.append((i, f"function_size: {len(mine)} scans of this function would leave {sum(sizes.values())} bytes in line, {SCANS_MAX} at most, and those that save more come first"))
+        return out
+
+    def settled(self):
+        """`loops`, until everything has a place. When a scan has to go, its loop is free again for whoever had lost to it, so it is all decided anew without that one."""
+        while True:
+            before = dict(self.said)
+            replaced = self.loops()
+            crowd = self.crowds(replaced)
+            if not crowd:
+                return replaced
+            self.said = before
+            for i, why in crowd:
+                self.say(i, REJECTED, why)
+
     def tables(self):
         """Formulas for loops that nobody can name. One kernel for each."""
         first = {}
@@ -429,7 +508,7 @@ def arbitrate(candidates):
     r = _Round(candidates)
     r.duplicates()
     r.margins()
-    replaced = r.loops()
+    replaced = r.settled()
     r.tables()
     r.hints(replaced)
     return ArbiterResult(tuple(r.said[i] for i in range(len(r.all))))

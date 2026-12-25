@@ -628,6 +628,7 @@ class Adapters(unittest.TestCase):
         self.assertEqual({k: crc.params[k] for k in ("width", "order", "poly", "min", "loads")}, dict(width=32, order="lsb", poly="edb88320", min=64, loads=["9:0"]))
         self.assertEqual((crc.plan_hook, hexd.params["loads"], scan.ir_fingerprint), ("vectorizer_start", ["11:0", "11:1"], IR))
         self.assertTrue(scan.loop.data_dependent_exit)
+        self.assertEqual((scan.loop.idle_bytes, crc.loop.idle_bytes, hexd.loop.idle_bytes), (255, None, None))  # what a search skips is counted from its tables
 
     def test_facts_of_the_contracts(self):
         loops = adapters.Loops(self.contracts())
@@ -906,6 +907,26 @@ class Command(unittest.TestCase):
                 self.assertEqual((code, len(n), lib), (0, calls, b"old"))
                 self.assertFalse(driver.lock_path(self.d / "home/liba.rlib").exists())
         self.assertEqual(self.passes(second=1, env={"EVIS_STRICT": "1"})[0], 1)
+
+    def test_a_planner_that_breaks_down(self):
+        """A mistake in evis is not "nothing to do": it is said loudly, with its place, and EVIS_STRICT=1 stops the build with the traceback. The file is what plain rustc makes either way"""
+        for e in (TypeError("f() takes 1 positional argument but 2 were given"), AttributeError("x"), ImportError("x")):
+            code, calls, lib, err = self.passes(plan=e)
+            self.assertEqual((code, len(calls), lib), (0, 1, b"old"))
+            self.assertIn(f"[evis ERROR] {type(e).__name__}: {e}", err)
+            self.assertIn("The crate is what plain rustc makes of it", err)
+            self.assertNotIn("Traceback", err)
+            (row,) = [json.loads(x.removeprefix("[evis ERROR] ")) for x in err.splitlines() if x.startswith("[evis ERROR] {")]
+            self.assertEqual((row["diagnostic"], row["crate"], row["mistake"], row["error"]), ("planner_error", "a", True, type(e).__name__))
+            code, calls, lib, err = self.passes(plan=e, env={"EVIS_STRICT": "1"})
+            self.assertEqual((code, len(calls), lib), (1, 1, b"old"))
+            self.assertIn("[evis ERROR] Traceback", err)
+        for env, code in (({}, 0), ({"EVIS_STRICT": "1"}, 1)):  # one that says why it has no plan made no mistake, but there is no plan all the same
+            got, _, lib, err = self.passes(plan=SystemExit("a survey of another plugin"), env=env)
+            self.assertEqual((got, lib), (code, b"old"))
+            self.assertIn("a survey of another plugin", err)
+            self.assertNotIn("This is a mistake in evis", err)
+        self.assertNotIn("[evis ERROR]", self.passes()[3] + self.passes(count=0)[3] + self.passes(second=1)[3])
 
     def test_a_survey_that_fails(self):
         code, calls, lib, err = self.passes(first=1)
