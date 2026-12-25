@@ -324,7 +324,7 @@ LOADS_PLUGIN = {"seq", "parsers", "subset_scan.jsonl", "vec"}  # `compiled` / `b
 CHECKS_DIGEST = {"vec", "reduce", "seq", "parsers", "subset_scan.jsonl"}  # refuse a survey that was not made with these kernels
 MAKES_COSTS = {"reduce", "subset_scan.jsonl"}  # their answers are whole candidates, with costs and facts from adapters.py and types.py
 # So are these, though it does not show from their folder: that one is also read for answers without a cost. The names are those that `remembered` is given.
-KEEPS_COSTS = {"evis-opt-coldexit", "evis-opt-dynout", "evis-opt-walker", "evis-opt-varint"}
+KEEPS_COSTS = {"evis-opt-coldexit", "evis-opt-dynout", "evis-opt-walker", "evis-opt-fission", "evis-opt-varint"}
 
 
 def _hashed(paths, root=None):
@@ -390,7 +390,7 @@ def sources(root=None):
     return sorted(seen)
 
 
-_SUBFAMILIES = frozenset(("coldexit", "dynout", "walker"))
+_SUBFAMILIES = frozenset(("coldexit", "dynout", "walker", "fission"))
 # Shared infrastructure every planner depends on (without walking `_context.py`'s cross-family `native()`/`_built()` imports).
 _SHARED_SEEDS = (
     "evis_opt/__init__.py",
@@ -408,7 +408,7 @@ _FAMILY_GRAPH = {
     "vec": (
         ("evis_opt/_context.py",),
         ("evis_opt/vec.py", "pare_opt_x86_ext/planner.py", "pare_opt_x86_ext/strided_planner.py"),
-        ("pare_opt_pixel/planner.py", "pare_clang/apart_guard.py", "pare_opt_x86_ext/coldexit_planner.py", "pare_opt_x86_ext/dynout_planner.py", "pare_opt_x86_ext/walker_planner.py", "pare_opt_x86_ext/reduce_planner.py"),
+        ("pare_opt_pixel/planner.py", "pare_clang/apart_guard.py", "pare_opt_x86_ext/coldexit_planner.py", "pare_opt_x86_ext/dynout_planner.py", "pare_opt_x86_ext/walker_planner.py", "pare_opt_x86_ext/fission_planner.py", "pare_opt_x86_ext/reduce_planner.py"),
     ),
     "reduce": (
         ("evis_opt/_context.py", "evis_opt/vec.py"),
@@ -430,6 +430,11 @@ _FAMILY_GRAPH = {
         ("pare_opt_x86_ext/walker_planner.py", "evis_contract/summary_verify.py", "pare_alive2/noundef_gate.py"),
         (),
     ),
+    "fission": (
+        ("evis_opt/_context.py", "evis_opt/vec.py"),
+        ("pare_opt_x86_ext/fission_planner.py",),
+        (),
+    ),
     "clang_guard": (
         ("evis_opt/_context.py", "evis_opt/vec.py"),
         ("pare_clang/apart_guard.py",),
@@ -438,7 +443,7 @@ _FAMILY_GRAPH = {
     "seq": (
         ("evis_opt/_context.py", "evis_opt/vec.py"),
         ("evis_opt/seq.py", "pare_opt_x86/planner.py", "pare_opt_x86/varint_planner.py"),
-        ("pare_opt_parsers/plan.py", "pare_opt_parsers/subset_scan.py", "pare_opt_vec/proofs.py", "pare_opt_x86/bitbuf_planner.py"),
+        ("pare_opt_parsers/plan.py", "pare_opt_parsers/subset_scan.py", "pare_opt_vec/proofs.py", "pare_opt_x86/bitbuf_planner.py", "pare_opt_x86/bitclosed_planner.py"),
     ),
     "parsers": (
         ("evis_opt/_context.py", "evis_opt/seq.py", "evis_opt/vec.py"),

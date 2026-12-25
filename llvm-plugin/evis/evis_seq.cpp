@@ -50,6 +50,9 @@ void emitVarintKernels(Module &M);
 bool lowerBitbuf(LoopSite &S);                                     // evis_seq_bitbuf.cpp
 void surveyBitbuf(Function &F, StringRef Print, StringRef OutDir); // appends lines to <OutDir>/bitbuf.jsonl
 void emitBitbufKernels(Module &M);
+bool lowerBitclosed(LoopSite &S);                                     // evis_seq_bitclosed.cpp
+void surveyBitclosed(Function &F, StringRef Print, StringRef OutDir); // appends lines to <OutDir>/bitclosed.jsonl
+void emitBitclosedKernels(Module &M);
 bool lowerUnrolledLimbsFunction(Function &F, const TargetFeatures &Features, AAResults *AA,
                                 int64_t BlockIdx, unsigned RequestedLimbs, StringRef Mode, std::string &Why);
 json::Array surveyUnrolledLimbs(Function &F);
@@ -112,6 +115,8 @@ bool lowerSingle(LoopSite &S, const LoweringEntry &E, FunctionAnalysisManager &F
     Done = detail::lowerVarint(S);
   else if (E.Kind == "seq_bitbuf_refill")
     Done = detail::lowerBitbuf(S);
+  else if (E.Kind == "seq_bitclosed")
+    Done = detail::lowerBitclosed(S);
   else
     Done = detail::lowerCounted(S);
   if (Done && verifyFunction(S.F, &errs()))
@@ -143,6 +148,7 @@ void SeqSurvey::lower(Function &F, const FunctionFingerprint &FP) {
   Functions[F.getName().str()] = FP.own(F);
   detail::surveySubsetScan(F, FP.own(F), EvisConfig::get().Survey); // nothing if only an older variable has asked for a survey
   detail::surveyBitbuf(F, FP.own(F), EvisConfig::get().Survey);
+  detail::surveyBitclosed(F, FP.own(F), EvisConfig::get().Survey);
   if (json::Array Found = detail::surveyVarint(F); !Found.empty())
     Varint[F.getName().str()] = std::move(Found);
 }
@@ -212,6 +218,7 @@ PreservedAnalyses EvisSeqKernelsPass::run(Module &M, ModuleAnalysisManager &) {
   detail::emitSubsetWidenKernel(M);
   detail::emitVarintKernels(M);
   detail::emitBitbufKernels(M);
+  detail::emitBitclosedKernels(M);
   if (verifyModule(M, &errs()))
     report_fatal_error("evis: broken IR in the kernels of Engine B");
   return PreservedAnalyses::none();

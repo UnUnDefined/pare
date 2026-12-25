@@ -47,7 +47,7 @@ ENGINES = ("evis_opt.vec", "evis_opt.seq", "evis_opt.hints")  # each has candida
 MAKES = {"evis_opt.vec": ("vec", "clang_guard"), "evis_opt.seq": ("seq",), "evis_opt.hints": ("hints", "anti_slp")}  # words of EVIS_ENGINES for each
 # The planners in each engine, and what stands in for the answer of one that breaks down: nothing, or its n-th argument (the candidates that the others had found before it).
 PARTS = {"evis_opt.vec": {"lanes": None, "reductions": None, "surveyed_by": None, "walked": 2, "later": 2, "pixels": None, "guards": None},
-         "evis_opt.seq": {"kernels": None, "parsers": None, "varints": None, "subsets": None, "prefixes": None}, "evis_opt.hints": {"stage1": None, "anti_slp": None}}
+         "evis_opt.seq": {"kernels": None, "parsers": None, "varints": None, "subsets": None, "bitbufs": None, "bitcloseds": None, "prefixes": None}, "evis_opt.hints": {"stage1": None, "anti_slp": None}}
 DONE = ("lowered", "applied", "guarded")  # what the plugins call an entry that they carried out
 OWN = ("PARE_", "EVIS_")  # nobody outside steers the plugins
 

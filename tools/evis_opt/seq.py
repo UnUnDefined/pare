@@ -30,6 +30,10 @@ _context.READS["bitbuf.jsonl"] = ("seq",)
 _context.LOADS_PLUGIN.add("bitbuf.jsonl")
 _context.CHECKS_DIGEST.add("bitbuf.jsonl")
 _context.MAKES_COSTS.add("bitbuf.jsonl")
+_context.READS["bitclosed.jsonl"] = ("seq",)
+_context.LOADS_PLUGIN.add("bitclosed.jsonl")
+_context.CHECKS_DIGEST.add("bitclosed.jsonl")
+_context.MAKES_COSTS.add("bitclosed.jsonl")
 
 TURNS = 16  # fewer pushes than this do not go through the vector copy
 
@@ -38,7 +42,7 @@ def candidates(contracts, survey, workers=1):
     ctx, survey, workers = _context.load(contracts), Path(survey), max(1, workers)
     with tempfile.TemporaryDirectory(prefix="evis-seq-") as d:
         return [*kernels(ctx, survey, Path(d), workers), *parsers(ctx, survey, Path(d), workers), *varints(ctx, survey, workers), *subsets(ctx, survey, workers), *bitbufs(ctx, survey, workers),
-                *prefixes(ctx, survey, workers)]
+                *bitcloseds(ctx, survey, workers), *prefixes(ctx, survey, workers)]
 
 
 def loops_of(ctx, family, where):
@@ -204,6 +208,31 @@ def bitbufs(ctx, survey, workers):
         inputs.write_text("".join(json.dumps({**r, "hook": hook}, sort_keys=True) + "\n" for hook, _, _, _, r in rows))
         return wave_g(ctx, "bitbuf", "bitbuf_refill", names, make, inputs,
                       ready=lambda made, loops: adapters._ready(made, "evis_seq", "bitbuf_refill", ("loads", "form", "goal", "offset", "kernel", "min"), loops))
+
+
+def bitcloseds(ctx, survey, workers):
+    """Closed-form bit-manipulation loops (`pdep`/`tzcnt` select and `lzcnt`/`tzcnt` unary prefix)."""
+    if not any(not r.get("why") for r in _context.rows(survey / "bitclosed.jsonl")):
+        return []
+    from pare_opt_x86 import bitclosed_planner, proofs
+
+    rows = bitclosed_planner.surveyed(survey)
+    prints = _context.fp_index(survey) if rows else {}
+    names = [(name, hook, r["header"]) for hook, _, name, ir, r in rows
+             if not r.get("why") and prints.get((name, hook)) == ir and not ctx.refused(name, hook, r["header"])]
+    if not names:
+        return []
+
+    def make(left):
+        proofs.JOBS, functions = workers, {f for f, *_ in left}
+        found = bitclosed_planner.make(ctx.contracts, survey, workers=workers, only=lambda f: f in functions)[0]
+        return [c for c in found if (c.function, c.plan_hook, c.header_block) in left]
+
+    with tempfile.TemporaryDirectory(prefix="evis-bitclosed-") as d:
+        inputs = Path(d) / "bitclosed.jsonl"
+        inputs.write_text("".join(json.dumps({**r, "hook": hook}, sort_keys=True) + "\n" for hook, _, _, _, r in rows))
+        return wave_g(ctx, "bitclosed", "bitclosed", names, make, inputs,
+                      ready=lambda made, loops: adapters._ready(made, "evis_seq", "bitclosed", ("form", "width", "kernel"), loops))
 
 
 def wave_g(ctx, family, kind, names, make, *seen, ready=None):

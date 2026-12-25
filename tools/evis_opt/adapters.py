@@ -427,7 +427,7 @@ def from_dynout(made, loops=NOTHING):
     `FORKS` besides. Blocks ask for the length first as well (`lengthFirst` in evis_vec_dynout.cpp). `apart_first`: areas that are asked about before that, should there ever be some."""
     def front(c):
         d, short = c.params["dynout"], c.cost.short_exit_uops
-        more = APART * d.get("apart_first", 0) if d["mode"] == "blocks" else FORKS if d["mode"] in ("compact", "expand") and c.evidence.get("forks") else 0
+        more = APART * d.get("apart_first", 0) if d["mode"] == "blocks" else FORKS if d["mode"] in ("compact", "expand") and c.evidence.get("forks") and not c.evidence.get("steady") else 0
         return None if short is None else short + more
     return _ready(made, "evis_vec", "lanes", ("lanes", "turn_sha256", "min", "dynout"), loops, front)
 
@@ -438,6 +438,11 @@ def from_walker(made, loops=NOTHING):
         if more := sorted({"cold", "dynout", "reductions"} & set(c.params)):
             raise AdapterError(f"{c.label}: an entry for more than one pass: {', '.join(more)}")
     return _ready(made, "evis_vec", "lanes", ("lanes", "turn_sha256", "min", "walker"), loops)
+
+
+def from_fission(made, loops=NOTHING):
+    """A turn that is taken apart: what its lanes can do at once, and a chain that keeps its order"""
+    return _ready(made, "evis_vec", "lanes", ("lanes", "turn_sha256", "min", "fission"), loops)
 
 
 def from_parsers(path, loops=NOTHING):

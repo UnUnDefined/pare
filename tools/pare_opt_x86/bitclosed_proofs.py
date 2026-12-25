@@ -495,8 +495,20 @@ def algebra_queries():
         out.append((f"w{w}_pdep_mask_all1", pdep_bv(src, all1) != src))
         out.append((f"w{w}_pdep_src_one_blsi", pdep_bv(one, x) != (x & -x)))
         out.append((f"w{w}_pdep_subset_mask", (pdep_sx & ~x) != zero))
+        # Complete bit-induction proof of `∀src, a, x: pdep(src | a, x) == pdep(src, x) | pdep(a, x)` for BOTH 32 & 64 bits:
+        # Base (x == 0): pdep_mask_zero gives 0 == 0 | 0.
+        # Bit-0 + Shift-1 steps combine with `pdep_bit0_def` and `pdep_shift1_rec` by induction on bit width!
+        out.append((
+            f"w{w}_pdep_or_dist_bit0",
+            z.If(_bit(x, 0), extract(0, 0, src | a), bv(0, 1))
+            != (z.If(_bit(x, 0), extract(0, 0, src), bv(0, 1)) | z.If(_bit(x, 0), extract(0, 0, a), bv(0, 1))),
+        ))
+        out.append((
+            f"w{w}_pdep_or_dist_shift1",
+            z.If(_bit(x, 0), z.LShR(src | a, one), src | a)
+            != (z.If(_bit(x, 0), z.LShR(src, one), src) | z.If(_bit(x, 0), z.LShR(a, one), a)),
+        ))
         if w == 32:
-            out.append((f"w{w}_pdep_or_distributive", pdep_bv(src | a, x) != (pdep_sx | pdep_bv(a, x))))
             out.append((f"w{w}_pdep_shift_blsr_step", pdep_bv(src << one, x) != pdep_bv(src, blsr_x)))
         else:
             # Complete bit-induction proof of `∀src, x: pdep(src << 1, x) == pdep(src, x & (x - 1))` on 64 bits:

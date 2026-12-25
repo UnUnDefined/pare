@@ -30,7 +30,7 @@ TIE_BREAK = ("seq_crc_fold", "seq_crc32c", "seq_limbs", "seq_adler4", "seq_hex_d
 HOOKS = ("optimizer_early", "vectorizer_start")
 # Kinds of the C++ dispatcher that the tie-break list does not name. They rank behind all that are named. The list itself stays as it is: it stands in every plan,
 # and the plugin compares it word for word.
-UNNAMED = {"seq_crc32c_step", "seq_subset_scan", "seq_varint_decode", "seq_bitbuf_refill"}
+UNNAMED = {"seq_crc32c_step", "seq_subset_scan", "seq_varint_decode", "seq_bitbuf_refill", "seq_bitclosed"}
 KINDS = {"vec": {"vec_lanes", "vec_copy", "vec_pixel"}, "seq": {k for k in TIE_BREAK if k.startswith("seq_")} | UNNAMED}
 PARSER_VARIANTS = 4  # so many `seq_parser_run` entries may share a loop, if they read the same byte
 KEY_ENV, KEY_FILE = "EVIS_CACHE_KEY", ".config/evis/cache.key"

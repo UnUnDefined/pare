@@ -255,12 +255,24 @@ unsigned rankOf(ArrayRef<std::string> TieBreak, StringRef Kind) { // seq_crc32c_
 bool isKind(StringRef Engine, StringRef Kind) {
   if (Engine == "vec")
     return Kind == "vec_lanes" || Kind == "vec_copy" || Kind == "vec_pixel";
-  // The first four have no name in kTieBreak and come last. That list stands in every plan, so it stays as it is.
-  return Kind == "seq_crc32c_step" || Kind == "seq_subset_scan" || Kind == "seq_varint_decode" || Kind == "seq_bitbuf_refill" || (Kind.starts_with("seq_") && is_contained(kTieBreak, Kind));
+  // The first five have no name in kTieBreak and come last. That list stands in every plan, so it stays as it is.
+  return Kind == "seq_crc32c_step" || Kind == "seq_subset_scan" || Kind == "seq_varint_decode" || Kind == "seq_bitbuf_refill" || Kind == "seq_bitclosed" || (Kind.starts_with("seq_") && is_contained(kTieBreak, Kind));
 }
 
-// What the plan has to say about a loop of the three kinds that came last. Whether it is true of the loop is for the engine to find out.
+// What the plan has to say about a loop of the kinds that came last. Whether it is true of the loop is for the engine to find out.
 const char *badParams(StringRef Kind, const json::Object &P) {
+  if (Kind == "seq_bitclosed") {
+    const StringRef Form = P.getString("form").value_or("");
+    const bool KnownForm = Form == "select_blsr_mask" || Form == "select_bitscan" ||
+                           Form == "unary_l1" || Form == "unary_l0" || Form == "unary_t1" || Form == "unary_t0" ||
+                           Form == "unary_idx_l1" || Form == "unary_idx_l0" || Form == "unary_idx_t1" || Form == "unary_idx_t0";
+    const auto W = P.getInteger("width");
+    if (!KnownForm)
+      return "params: no such closed-form bit-manipulation form";
+    if (!W || (*W != 32 && *W != 64))
+      return "params: width is not 32 or 64";
+    return misfit(P.get("kernel"), Want::Hash) ? "params: kernel hash is missing or malformed" : nullptr;
+  }
   if (Kind != "seq_subset_scan" && Kind != "seq_varint_decode" && Kind != "seq_bitbuf_refill")
     return nullptr;
   auto Words = [&](StringRef Key) { // a list of texts

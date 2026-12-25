@@ -16,7 +16,7 @@ PLACES = {
     ("evis_vec", "pixel"): (_LOW, "vec", "vec_pixel"),  # or pixel_kernels, if nobody knows in which loop
     ("evis_vec", "vec_prefix"): (_LOW, "seq", "seq_vec_prefix"),
     ("evis_vec", "apart_guard"): ("stage0_clang_guards", "vec", "apart_guard"),
-    **{("evis_seq", k): (_LOW, "seq", f"seq_{k}") for k in ("scan", "limbs", "hex_decode", "hex_encode", "adler4", "crc32c", "crc32c_step", "crc_fold", "vec_prefix", "subset_scan", "varint_decode", "bitbuf_refill")},
+    **{("evis_seq", k): (_LOW, "seq", f"seq_{k}") for k in ("scan", "limbs", "hex_decode", "hex_encode", "adler4", "crc32c", "crc32c_step", "crc_fold", "vec_prefix", "subset_scan", "varint_decode", "bitbuf_refill", "bitclosed")},
     ("evis_seq", "state_skip"): (_LOW, "seq", "seq_parser_run"),
     ("evis_seq", "prefix_xor"): (_LOW, "seq", "seq_parser_bits"),
     **{("evis_hints", k): (_HINT, "hints", k) for k in ("edge", "bit", "table", "version")},

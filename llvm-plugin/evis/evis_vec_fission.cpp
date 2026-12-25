@@ -19,6 +19,7 @@
 //
 // evis_vec_fission.h declares what evis_vec.cpp calls. It is not included here before build_evis.sh lists it, for that does not build a file with a header it does not
 // know. The merge does both: docs/w4_fission_report.md.
+#include "evis_vec_fission.h"
 #include "evis_vec_ir.h"
 
 #include "llvm/Analysis/AssumptionCache.h"

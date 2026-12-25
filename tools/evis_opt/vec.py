@@ -601,15 +601,18 @@ def walked(ctx, survey, others, workers):
     another one takes the loop, that one keeps it, as before. A filter that the arbiter refuses in any case (`arbiter.blind`) does not take it: the walker's own keeps count.
 
       EVIS_WALKER           (1)  0 leaves all of them out. Without a folder <survey>/vec/walker, which only a plugin with that pass writes, there are none anyway"""
-    if not _context.switch("EVIS_WALKER", True) or not (survey and _context.files(survey / "vec/walker")):
-        return others
-    taken = {(c.function, c.plan_hook, c.header_block) for c in others if c.plan_kind == "vec_lanes" and not arbiter.blind(c)}
-    return [*others, *surveyed_by(ctx, survey, "walker", "pare_opt_x86_ext.walker_planner", workers, taken=taken)]
+    for family, name in (("walker", "EVIS_WALKER"), ("fission", "EVIS_FISSION")):
+        if _context.switch(name, True) and survey and _context.files(survey / "vec" / family):
+            taken = {(c.function, c.plan_hook, c.header_block) for c in others if c.plan_kind == "vec_lanes" and not arbiter.blind(c)}
+            others = [*others, *surveyed_by(ctx, survey, family, f"pare_opt_x86_ext.{family}_planner", workers, taken=taken)]
+    return others
 
 
 def allowed(ctx, family, at, turn):
     """May this loop be planned? The router does not know the walker, and no pass that it knows takes a sum behind a cold way out. So here it is as in `lanes`: if the plugin has made
     blocks for the turn that is enough, as long as the contract does not break the rules about undef."""
+    if family == "fission":
+        return bool((turn or {}).get("samples")) and not ctx.refused(*at)
     if family != "walker":
         return ctx.permits(family, *at)
     return any(isinstance(b, dict) for b in (turn or {}).get("blocks", ())) and not ctx.refused(*at)

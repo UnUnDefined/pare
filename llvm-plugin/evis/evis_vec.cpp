@@ -7,6 +7,7 @@
 //
 // "vec_lanes" with "reductions" among its parameters belongs to evis_vec_reduce.cpp, with "cold" to evis_vec_coldexit.cpp, with "dynout" to evis_vec_dynout.cpp,
 // with "walker" to evis_vec_walker.cpp. Any other "vec_lanes" and "vec_copy" is for evis_vec_symbolic.cpp.
+#include "evis_vec_fission.h"
 #include "evis_vec_ir.h"
 
 #include "llvm/IR/Module.h"
@@ -46,23 +47,24 @@ unsigned pixelPointers(StringRef Formula); // evis_vec_pixel.cpp
 Function *pixelKernel(Module &M, const PixelKernelEntry &K, unsigned Pointers);
 } // namespace detail
 
-struct PreparedSymbolic { // one of the five
+struct PreparedSymbolic { // one of the six
   std::shared_ptr<detail::PreparedLanes> Lanes;
   std::shared_ptr<detail::PreparedReduce> Reduce;
   std::shared_ptr<detail::PreparedColdExit> ColdExit;
   std::shared_ptr<detail::PreparedDynOut> DynOut;
   std::shared_ptr<detail::PreparedWalker> Walker;
+  std::shared_ptr<detail::PreparedFission> Fission;
 };
 
 namespace {
-enum class Family : uint8_t { Lanes, Reduce, ColdExit, DynOut, Walker, Unclear };
+enum class Family : uint8_t { Lanes, Reduce, ColdExit, DynOut, Walker, Fission, Unclear };
 // Each parameter names one file. An entry with two of them is for nobody.
 Family familyOf(const LoweringEntry &E) {
-  const bool Reduce = E.has("reductions"), ColdExit = E.has("cold"), DynOut = E.has("dynout"), Walker = E.has("walker");
-  const int Named = Reduce + ColdExit + DynOut + Walker;
+  const bool Reduce = E.has("reductions"), ColdExit = E.has("cold"), DynOut = E.has("dynout"), Walker = E.has("walker"), Fission = E.has("fission");
+  const int Named = Reduce + ColdExit + DynOut + Walker + Fission;
   if (Named > 1 || (Named && E.Kind != "vec_lanes"))
     return Family::Unclear;
-  return Reduce ? Family::Reduce : ColdExit ? Family::ColdExit : DynOut ? Family::DynOut : Walker ? Family::Walker : Family::Lanes;
+  return Reduce ? Family::Reduce : ColdExit ? Family::ColdExit : DynOut ? Family::DynOut : Walker ? Family::Walker : Fission ? Family::Fission : Family::Lanes;
 }
 constexpr const char *kUnclear = "an entry for more than one file of Engine A";
 } // namespace
@@ -76,6 +78,7 @@ std::shared_ptr<PreparedSymbolic> prepareSymbolic(LoopSite &S, const LoweringEnt
   case Family::ColdExit: Done = bool(R.ColdExit = detail::prepareColdExit(S, E)); break;
   case Family::DynOut: Done = bool(R.DynOut = detail::prepareDynOut(S, E)); break;
   case Family::Walker: Done = bool(R.Walker = detail::prepareWalker(S, E)); break;
+  case Family::Fission: Done = bool(R.Fission = detail::prepareFission(S, E)); break;
   case Family::Unclear: S.fail(kUnclear); break;
   }
   return Done ? std::make_shared<PreparedSymbolic>(std::move(R)) : nullptr;
@@ -88,6 +91,7 @@ bool lowerSymbolic(LoopSite &S, const LoweringEntry &E, PreparedSymbolic *Known)
   case Family::ColdExit: return detail::lowerColdExit(S, E, Known ? Known->ColdExit.get() : nullptr);
   case Family::DynOut: return detail::lowerDynOut(S, E, Known ? Known->DynOut.get() : nullptr);
   case Family::Walker: return detail::lowerWalker(S, E, Known ? Known->Walker.get() : nullptr);
+  case Family::Fission: return detail::lowerFission(S, E, Known ? Known->Fission.get() : nullptr);
   case Family::Unclear: break;
   }
   return S.fail(kUnclear);
@@ -102,6 +106,7 @@ void surveySymbolic(Module &M, FunctionAnalysisManager &FAM, const FunctionFinge
     detail::surveyColdExit(M, FAM, FP, Hook, OutDir);
     detail::surveyDynOut(M, FAM, FP, Hook, OutDir);
     detail::surveyWalker(M, FAM, FP, Hook, OutDir);
+    detail::surveyFission(M, FAM, FP, Hook, OutDir);
   }
 }
 
@@ -114,6 +119,7 @@ void surveySymbolicFunction(Function &F, FunctionAnalysisManager &FAM, const Fun
     detail::surveyColdExitFunction(F, FAM, FP, Hook, OutDir);
     detail::surveyDynOutFunction(F, FAM, FP, Hook, OutDir);
     detail::surveyWalkerFunction(F, FAM, FP, Hook, OutDir);
+    detail::surveyFissionFunction(F, FAM, FP, Hook, OutDir);
   }
 }
 

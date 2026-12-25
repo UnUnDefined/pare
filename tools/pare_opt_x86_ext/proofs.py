@@ -64,7 +64,7 @@ PROOF_SECONDS = int(os.environ.get("EVIS_PROOF_SECONDS", "45"))  # for one whole
 STACK = 4088  # bytes that a block may use there. Below a page nobody has to touch the stack step by step
 
 # These choose what to ask, or measure and test what came out. No proof goes through them, and nothing that proves imports them: there is a test for that.
-APART = frozenset(("__init__", "bench_ext", "crate_tests", "micro", "coldexit_planner", "dynout_planner", "reduce_planner", "strided_planner", "walker_planner"))
+APART = frozenset(("__init__", "bench_ext", "crate_tests", "micro", "coldexit_planner", "dynout_planner", "fission_planner", "reduce_planner", "strided_planner", "walker_planner"))
 # Every other file of this package has a say in what is proved, whichever of them a proof goes through, and a new one has it from its first day on.
 HERE = (*sorted(f for f in Path(__file__).resolve().parent.glob("*.py") if f.stem not in APART), Path(fp_lemmas.__file__), ROOT / "tools/pare_x86_audit/binary_check.py")
 
