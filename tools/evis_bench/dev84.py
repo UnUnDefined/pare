@@ -29,6 +29,9 @@ more than 1 is better. A result that differs from the plain one in a single bit 
                      that are missing get any, two workers or more for each planner, and the split that takes longest starts first. The two builds of a split are
                      planned one after the other: what was found out about a loop in the first one is not asked again in the second. When a split is done, its
                      workers go to the next planner that starts, so the last one has them all
+    --lto off|thin|fat    link-time optimization for both programs, `prev` and `newest` (off). With `fat` the whole split becomes one module, so a loop sees functions of
+                     other crates, and the plugin works in the link. A planner cannot be shown a part of that: with the step `plan`, --only, --profile and --tier
+                     need --all-crates, or the run ends before anything is compiled. Everything that is built or found out this way has keys of its own
     --allow-zero-lowered    return 0 although the plugin refused a plan, or carried out nothing of it. Without this the report begins with an error, and
                      the return code is 3. A plan for another build of libevis.so ends the run before anything is compiled, with or without it
     --all-crates     with --only or --profile the plugins only see the packages that the chosen workloads can run. This gives them all packages
@@ -208,11 +211,17 @@ def compare(linkers, run, least, most, rounds, target, **_):
 
 
 class Run:
+    lto, counting = "off", "count"  # `counting`: the flavour of the builds for Callgrind
+
     def __init__(self, cache, a, chosen):
         self.cache, self.a, self.chosen = cache, a, chosen
         self.splits = [s for s in dc.SPLITS if any(w.split == s for w in chosen)]
         self.clock = CLOCK[a.mode]
-        self.flavours = [f for f, step in (("count", "count"), (self.clock["flavour"], "time")) if step in a.steps or a.build_all]
+        if a.lto != "off":
+            self.lto, self.counting = a.lto, f"count_{a.lto}"
+            self.clock = {**self.clock, "flavour": f"{self.clock['flavour']}_{a.lto}"}
+            self.whole_splits()
+        self.flavours = [f for f, step in ((self.counting, "count"), (self.clock["flavour"], "time")) if step in a.steps or a.build_all]
         self.phases, self.rows, self.wrong = {}, {w.name: {"split": w.split, "tier": tiers().get(w.name, {}).get("tier"), "crate": w.crate} for w in chosen}, []
         self.errors = []  # why the numbers may say nothing about the plugin
         self.entries, self.plugins, self.links, self.notes = {}, [cache.keep(p) for p in a.plugin], [], []
@@ -226,6 +235,14 @@ class Run:
         if plans:
             raise SystemExit(f"--plan {plans[0]}: there is no plugin for it")
 
+    def whole_splits(self):
+        """Ends the run if a planner would have to be shown a part of a program that has no parts."""
+        part = [s for s in self.splits if sum(w.split == s for w in self.chosen) < dc.SPLITS[s]]
+        if part and "plan" in self.a.steps and not self.a.all_crates and not self.a.planner:
+            raise SystemExit(f"--lto {self.lto}: nothing was compiled. A plan for a few workloads of {', '.join(part)} (--only, --profile, --tier) needs to know which package a module belongs to, and "
+                             f"{'the link makes one module of the whole split' if self.lto == 'fat' else 'all modules are compiled in the link, under other names'}. "
+                             "Use --all-crates to plan the whole split and measure only these workloads, or leave out the step `plan` and give a plan with --plan")
+
     def phase(self, name, work):
         start, before = time.monotonic(), len(self.cache.log)
         print(f"{name} ...", flush=True)
@@ -237,7 +254,7 @@ class Run:
     def arm(self, split):
         """What is asked for, limited to the packages that count if only some workloads were chosen."""
         names = [w.name for w in self.chosen if w.split == split]
-        part = len(names) < dc.SPLITS[split] and not self.a.all_crates
+        part = len(names) < dc.SPLITS[split] and not self.a.all_crates and self.lto == "off"  # else the program is compiled as a whole
         return dc.Arm(tuple(map(str, self.plugins)), tuple(self.plans), tuple(tuple(x.split("=", 1)) for x in self.a.env), tuple(shlex.split(self.a.flags)), dc.closure(split, names, self.cache.dependencies(split)) if part else None)
 
     def each(self, work, jobs, most=99):
@@ -321,7 +338,7 @@ class Run:
             for g in missing:
                 i, _, split, flavour, *_ = g[1][0]
                 chains.setdefault((i, split) if kept and dc.stem(self.plugins[i]) == "libevis" else (i, split, flavour), []).append(g)
-            chains = ds.longest_first([sorted(c, key=lambda g: g[1][0][3] == "count") for c in chains.values()], lambda c: PLANNING[c[0][1][0][2]])
+            chains = ds.longest_first([sorted(c, key=lambda g: g[1][0][3] == self.counting) for c in chains.values()], lambda c: PLANNING[c[0][1][0][2]])
             crew = Crew(self.a.workers, [PLANNING[c[0][1][0][2]] for c in chains])
 
             def one(i):
@@ -410,11 +427,11 @@ class Run:
         self.notes += [f"ERROR: {x}" for x in self.errors]
 
     def rebuilt(self):
-        """Workloads with a package that was compiled in this run, besides the program itself, which always is."""
+        """Workloads with a package that was compiled in this run, besides the program itself, which always is. With link-time optimization its link compiles all."""
         out = set()
         for (split, _), packages in self.packages.items():
             needs = self.cache.dependencies(split)
-            out |= {w.name for w in self.chosen if w.split == split and set(packages) - {"workloads"} & dc.closure(split, [w.name], needs)}
+            out |= {w.name for w in self.chosen if w.split == split and (self.lto != "off" or set(packages) - {"workloads"} & dc.closure(split, [w.name], needs))}
         return out
 
     def changed(self, w, flavour):
@@ -447,7 +464,7 @@ class Run:
         long = self.cache.durations()
         jobs, rows = [], {}
         for w in self.chosen:
-            old, new = self.code(w, "count")
+            old, new = self.code(w, self.counting)
             row = self.cache.recall("counts", w.name, new) if new and new != old else None
             self.rows[w.name]["count_by"] = "unchanged_by_sha" if new and new == old else "cached_by_sha" if row else "measured"
             if row:
@@ -455,13 +472,13 @@ class Run:
             jobs += [(w, "old")] + [(w, "new")] * (self.rows[w.name]["count_by"] == "measured")
         jobs.sort(key=lambda j: -long.get(j[0].name, 1e9))  # the longest first, and first of all what nobody has timed yet
         fresh = {"fresh": True} if self.force else {}
-        got = self.each(lambda j, _: self.cache.counted(j[0].split, self.entries[j[0].split, "count"][j[1]], j[0].name, **fresh), jobs, 6)
+        got = self.each(lambda j, _: self.cache.counted(j[0].split, self.entries[j[0].split, self.counting][j[1]], j[0].name, **fresh), jobs, 6)
         rows |= {(w.name, side): x for (w, side), x in zip(jobs, got)}
         for w in self.chosen:
             if self.rows[w.name]["count_by"] == "measured":
-                if new := self.code(w, "count", force=False)[1]:
+                if new := self.code(w, self.counting, force=False)[1]:
                     self.cache.remember("counts", rows[w.name, "new"][0], w.name, new)
-                if rows[w.name, "new"][1] and self.changed(w, "count"):  # the whole program was counted before
+                if rows[w.name, "new"][1] and self.changed(w, self.counting):  # the whole program was counted before
                     self.rows[w.name]["count_by"] = "cached_by_sha"
             rows.setdefault((w.name, "new"), (rows[w.name, "old"][0], True))
         for (name, side), (row, known) in rows.items():
@@ -579,7 +596,8 @@ class Run:
         groups = {t: [r for r in self.rows.values() if r["tier"] == t] for t in TIERS} | {"trimmed_val2": [r for n, r in self.rows.items() if r["split"] == "val2" and n not in TRIMMED]}
         means["by_tier"] = {t: summary(rows) for t, rows in groups.items() if rows}
         about = {"mode": self.a.mode, "profile": self.a.profile, "tier": self.a.tier, "steps": self.a.steps, "workers": self.a.workers, "plugins": [{"name": p.name, "sha256": dc.sha256(p)} for p in self.plugins], "plans": self.plans,
-                 "flags": self.a.flags, "env": self.a.env, "rustc": dc.rustc_version().splitlines()[0], "valgrind": dc.valgrind_version(), "processor": dc.processor(), "flavours": {f: dc.FLAVOURS[f] for f in self.flavours}}
+                 "flags": self.a.flags, "env": self.a.env, "rustc": dc.rustc_version().splitlines()[0], "valgrind": dc.valgrind_version(), "processor": dc.processor(), "flavours": {f: dc.options(f) for f in self.flavours},
+                 **({"lto": self.lto} if self.lto != "off" else {})}
         selection = {"force_all": self.force, "rebuilt": sorted(self.rebuilt()) if self.packages else [], "packages": {" ".join(k): v for k, v in self.packages.items()}}
         for step in ("count", "time"):
             if by := [r[f"{step}_by"] for r in self.rows.values() if f"{step}_by" in r]:
@@ -615,7 +633,7 @@ def markdown(r):
     """The same for people. Rows sorted by what was won, the best first."""
     about, means = r["about"], r["means"]
     what = ", ".join([p["name"] for p in about["plugins"]] + ([about["flags"]] if about["flags"] else []) + about["env"]) or "nothing, plain against plain"
-    out = [f"# dev84: {means['all']['workloads']} workloads, mode {about['mode']}" + (f", {about['profile']}" if about["profile"] else "") + (f", tier {about['tier']}" if about.get("tier") else ""), ""]
+    out = [f"# dev84: {means['all']['workloads']} workloads, mode {about['mode']}" + (f", {about['profile']}" if about["profile"] else "") + (f", tier {about['tier']}" if about.get("tier") else "") + (f", {about['lto']} LTO" if about.get("lto") else ""), ""]
     if r.get("errors"):
         out += ["> **ERROR: THIS IS NO SCORECARD OF THE PLUGIN.** It refused a plan or carried out nothing of it, and what was measured is plain code.", ">"] + [f"> - {x}" for x in r["errors"]] + [""]
     out += [f"Changed: {what}", "",
@@ -665,6 +683,7 @@ def arguments(argv):
     p.add_argument("--profile", choices=("smoke15",))
     p.add_argument("--tier", default="", help=f"one or more of {', '.join(ALIASES)}, with commas between them")
     p.add_argument("--mode", choices=tuple(CLOCK), default="dev")
+    p.add_argument("--lto", choices=("off", "thin", "fat"), default="off", help="link-time optimization for both programs")
     p.add_argument("--steps", default="build,count,time,report")
     p.add_argument("--plugin", action="append", default=[], type=Path)
     p.add_argument("--plan", action="append", default=[])

@@ -19,7 +19,8 @@ an entry that somebody is making waits for it, and nobody makes it twice (`Cache
 
 What the keys say. `sources` depends on the pinned commits, the program and the lock file. `plain` depends on `sources`, on what rustc says about its
 version, on the processor (the builds are for the native one), on the flags and on the two scripts below. `arms` depends on `plain` and on the bytes
-of the plugins and of the plan. `callgrind` depends on the bytes of the binary, on the data and on the version of Valgrind. `surveys` depends on the
+of the plugins and of the plan. With link-time optimization (`PROFILES`) the keys of `plain`, `surveys` and `lowered` also have the variables in them that Cargo gets for it.
+Without, they are what they were before anybody could choose. `callgrind` depends on the bytes of the binary, on the data and on the version of Valgrind. `surveys` depends on the
 extractor and not on the lowering plugins: for libevis.so on the file `libevis.so.extract_key` that its build script writes, for all
 others on the bytes of libpare_contract.so. `plans` depends on what is in the contracts and in the survey, on the lowering part of the plugin and the
 digests of its kernels, on every source file that has a say in planning, on both solvers, and on the variables that steer them. Not on the split, the
@@ -31,6 +32,8 @@ in its entry (`only`), and nobody who asks for the plan of a whole split gets it
 An arm that only differs from an earlier one in its plan does not start with the plain program but with that arm (`Cache.seed`). For every split and flavour the newest arm
 of the whole program and the newest of a part of it (--only) keep Cargo's target folder for this, and `seed.json` says what they were made from. Everything but the plan has to be the same, to the last bit of the
 plugin: with EVIS_ANTI_SLP=auto a new plugin may change any function. Then only the packages whose part of the plan is another one are compiled.
+With link-time optimization an arm always starts with the plain program: the code of all packages is made in the link, and the modules there belong to no package.
+Nothing that was built with one kind of it is a seed for another kind.
 `counts` and `times` have the hash of their content in them, and one that does not fit is not used.
 
 How a build is told what to do. As in tools/pare_thinlto/builds.py, everything goes through a wrapper around rustc and nothing through RUSTFLAGS.
@@ -80,6 +83,8 @@ FLAVOURS = {
     "wall64": (*NATIVE, "-Cllvm-args=-align-all-functions=6"),
     "wall": NATIVE,
 }
+# The same three with link-time optimization, for `dev84.py --lto`. This goes to Cargo and not to rustc: Cargo then tells rustc which packages are to wait for the link.
+PROFILES = {f"{f}_{lto}": {"CARGO_PROFILE_RELEASE_LTO": lto} for lto in ("fat", "thin") for f in FLAVOURS}
 MODES = {"CALLS": "1", "UNDEF": "1", "FLOAT": "1", "BLOCKS": "1", "ACYCLIC": "400", "FUNCTION": "1", "LOCS": "1"}  # as in runtime_bench.py
 
 # plugin -> the environment variables for (its plan, its log, its survey)
@@ -296,8 +301,18 @@ def sources_key(split):
     return digest(SCHEMA, "sources", program(split), {c: corpus.CRATES[c]["commit"] for c in crates(split)})
 
 
+def _profile(flavour):
+    """What Cargo is told about link-time optimization. Nothing for the names in FLAVOURS, and then no key says anything about it."""
+    return PROFILES.get(flavour, {})
+
+
+def options(flavour):
+    """What rustc gets for a flavour. That does not depend on link-time optimization."""
+    return FLAVOURS[flavour.rpartition("_")[0] if flavour in PROFILES else flavour]
+
+
 def plain_key(split, flavour):
-    return digest(SCHEMA, "plain", sources_key(split), rustc_version(), linker_version(), TRIPLE, processor(), FLAVOURS[flavour], WRAP, LINK)
+    return digest(SCHEMA, "plain", sources_key(split), rustc_version(), linker_version(), TRIPLE, processor(), options(flavour), WRAP, LINK, *filter(None, [_profile(flavour)]))
 
 
 def stem(path):
@@ -312,13 +327,13 @@ def beside(plugin, kind):
 
 def extract_key(split, flavour, extractor, modes=None):
     """Of the contracts. What the lowering part of the plugin looks like is not in it."""
-    return digest(SCHEMA, "contracts", sources_key(split), rustc_version(), processor(), FLAVOURS[flavour], modes or MODES, beside(extractor, "extract_key") or sha256(extractor))
+    return digest(SCHEMA, "contracts", sources_key(split), rustc_version(), processor(), options(flavour), modes or MODES, beside(extractor, "extract_key") or sha256(extractor), *filter(None, [_profile(flavour)]))
 
 
 def lower_key(split, flavour, plugin):
     """Of what a lowering plugin writes down about the code before there is a plan."""
     slices = [beside(plugin, "extract_key"), beside(plugin, "lower_key")]
-    return digest(SCHEMA, "lowered", sources_key(split), rustc_version(), processor(), FLAVOURS[flavour], stem(plugin), slices if all(slices) else sha256(plugin))
+    return digest(SCHEMA, "lowered", sources_key(split), rustc_version(), processor(), options(flavour), stem(plugin), slices if all(slices) else sha256(plugin), *filter(None, [_profile(flavour)]))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -524,7 +539,8 @@ def cargo(cwd, target, tools, base, more=(), only=None, keep=None, workers=1, en
         r = subprocess.run(["cargo", "build", "--release", "--locked", "--offline", *([] if pool else [f"-j{workers}"]), "--target", TRIPLE], cwd=cwd, env=e, capture_output=True, text=True,
                            stdin=subprocess.DEVNULL, pass_fds=(pool.read, pool.write) if pool else ())
     if r.returncode:
-        raise SystemExit(f"{cwd}: build failed\n{r.stderr[-6000:]}")
+        why = [x[:400] for x in r.stderr.splitlines() if re.match(r"error\b|rustc-LLVM ERROR", x)][:8]  # the command line of a program with many crates is longer than all that is shown below
+        raise SystemExit("\n".join([f"{cwd}: build failed", *why, r.stderr[-6000:]]))
     return r.stderr, time.monotonic() - start
 
 
@@ -698,12 +714,12 @@ class Cache:
         src, tools = self.sources(split), self.tools()
 
         def make(part):
-            target, others = part / "target", [self.root / f"plain/{split}/{f}-{plain_key(split, f)}" for f in FLAVOURS if f != flavour]
+            target, others = part / "target", [self.root / f"plain/{split}/{f}-{plain_key(split, f)}" for f in (*FLAVOURS, *PROFILES) if f != flavour and _profile(f) == _profile(flavour)]
             for o in others:  # build scripts and macros do not depend on the flavour
                 if (o / ".ready").exists():
                     seed_cargo_target(o / "target", target)
                     break
-            return self._finish(part, target, *cargo(src / "bin", target, tools, FLAVOURS[flavour], keep=part / "relink", workers=workers, pool=pool), flavour=flavour, rustc=rustc_version().splitlines()[0])
+            return self._finish(part, target, *cargo(src / "bin", target, tools, options(flavour), keep=part / "relink", workers=workers, env=_profile(flavour), pool=pool), flavour=flavour, rustc=rustc_version().splitlines()[0])
         return self.entry(f"plain/{split}/{flavour}-{plain_key(split, flavour)}", make, self._intact)
 
     def keep(self, path):
@@ -739,13 +755,13 @@ class Cache:
                     env[names[0]] = str(part / f"plan{i}.json")
                 if names:
                     env[names[1]] = str(part / f"log{i}.jsonl")
-            with self.seed(split, flavour, base, plans, arm.only) if not fresh else contextlib.nullcontext((None, None)) as (seed, changed):
+            with self.seed(split, flavour, base, plans, arm.only) if not fresh and not _profile(flavour) else contextlib.nullcontext((None, None)) as (seed, changed):
                 origin, start = seed or plain, time.monotonic()
                 if seed and not changed:  # another plan that says the same
                     row = self._copy(seed, part)
                 else:
                     took = seed_cargo_target(origin / "target", target, changed | {"workloads"} if seed else arm.only)
-                    row = self._finish(part, target, *cargo(src / "bin", target, tools, FLAVOURS[flavour], (*more, *arm.flags), arm.only, part / "relink", workers, env, **({"pool": pool} if pool else {})), flavour=flavour, seed_seconds=round(took, 2))
+                    row = self._finish(part, target, *cargo(src / "bin", target, tools, options(flavour), (*more, *arm.flags), arm.only, part / "relink", workers, {**_profile(flavour), **env}, **({"pool": pool} if pool else {})), flavour=flavour, seed_seconds=round(took, 2))
                 rebuilt = self._after(part, origin, plain, copied=bool(seed) and not changed)
                 name = f"{seed.name}" if seed else "plain"
             (part / "seed.json").write_text(json.dumps({"base": base, "part": bool(arm.only), "plans": plans, "files": self._compiled(target)}))
@@ -993,7 +1009,7 @@ class Cache:
             (part / "out").mkdir()
             env = {k: str(part / "out") if v is None else v for k, v in variables.items()}
             seed_cargo_target(plain / "target", part / "target")
-            _, seconds = cargo(src / "bin", part / "target", tools, FLAVOURS[flavour], [f"-Zllvm-plugins={p}" for p in plugins], keep=part / "relink", workers=workers, env=env)
+            _, seconds = cargo(src / "bin", part / "target", tools, options(flavour), [f"-Zllvm-plugins={p}" for p in plugins], keep=part / "relink", workers=workers, env={**_profile(flavour), **env})
             shutil.rmtree(part / "target"), shutil.rmtree(part / "relink")
             return {"cargo_seconds": round(seconds, 1), "files": sum(1 for _ in (part / "out").iterdir())}
         return self.entry(name, make) / "out"

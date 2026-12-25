@@ -105,10 +105,16 @@ void surveySymbolic(Module &M, FunctionAnalysisManager &FAM, const FunctionFinge
   }
 }
 
-// Fat LTO. The other four are looked for in whole modules only. An entry for one is lowered in a link all the same. evis_vec_ir.h has the functions that would
-// look for them here: surveyReduceFunction and its like. Their place is this one, once the planners know what to do with files from a link.
+// Fat LTO: the same for one function, into the same folders. Every file is about one function and named after hook, module and function. One without anything to say
+// has none. evis_opt/_context.py (`after_link`) takes away what was written about these functions before the link.
 void surveySymbolicFunction(Function &F, FunctionAnalysisManager &FAM, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
   detail::surveyLanesFunction(F, FAM, FP, Hook, OutDir);
+  if (const EvisConfig &C = EvisConfig::get(); !C.Survey.empty()) {
+    detail::surveyReduceFunction(F, FAM, FP, Hook, C.Survey);
+    detail::surveyColdExitFunction(F, FAM, FP, Hook, OutDir);
+    detail::surveyDynOutFunction(F, FAM, FP, Hook, OutDir);
+    detail::surveyWalkerFunction(F, FAM, FP, Hook, OutDir);
+  }
 }
 
 PreservedAnalyses EvisVecKernelsPass::run(Module &M, ModuleAnalysisManager &) {
