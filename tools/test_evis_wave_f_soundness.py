@@ -456,8 +456,23 @@ dead:
 fine:
   ret i32 %a
 }}
-; the way out is never taken
-define internal noundef i32 @stuck(i32 noundef %x) noinline nounwind memory(none) {{
+; the way out is never taken: every run ends in the panic
+define internal noundef i32 @stuck(i32 noundef %x) noinline {{
+{S.BODY}
+  %e = icmp ult i32 {S.LAST}, {S.LAST}
+  br i1 %e, label %out, label %never
+out:
+  ret i32 {S.LAST}
+never:
+  call void @panic()
+  unreachable
+}}
+define i32 @waits(i32 noundef %x) {{
+  %a = call i32 @stuck(i32 %x)
+  ret i32 %a
+}}
+; the same without a panic. To get to that `unreachable` is undefined, and every run does
+define internal noundef i32 @senseless(i32 noundef %x) noinline nounwind memory(none) {{
 {S.BODY}
   %e = icmp ult i32 {S.LAST}, {S.LAST}
   br i1 %e, label %out, label %never
@@ -466,8 +481,8 @@ out:
 never:
   unreachable
 }}
-define i32 @waits(i32 noundef %x) nounwind {{
-  %a = call i32 @stuck(i32 %x)
+define i32 @trusts(i32 noundef %x) nounwind {{
+  %a = call i32 @senseless(i32 %x)
   ret i32 %a
 }}
 declare void @panic() noreturn cold
@@ -524,6 +539,32 @@ class Endings(unittest.TestCase):
             self.assertTrue(child.check().ok)
             self.assertFalse(summary_verify._bounds_hold(child, 0, Interval(32, 5, 5, 5, 5)))
             self.assertFalse(summary_verify._bounds_hold(child, 0, Interval(32, 6, 6, 6, 6)))
+        self.assertEqual([x["target_kind"] for x in child.contract["exits"]], ["noreturn_panic", "return"])
+        self.assertEqual(child.contract["body"]["assumes"], [])  # nothing is wrong with it but that it does not come back
+        self.nothing_is_known("waits#fn", "stuck#fn")
+
+    def test_a_region_whose_every_run_is_undefined(self):
+        """Layer 1 takes for granted that nobody gets to a bare `unreachable` (TCB H1). Here everybody does: that is a contradiction, and all bounds follow from it. So the contract
+        does not hold, whatever it says, and no word about the region is believed."""
+        r = self.told(FOREVER, "trusts#fn", "senseless#fn")
+        child = r.regions["senseless#fn"]
+        self.assertTrue(child.contract["body"]["assumes"])
+        with verify.one_builder():
+            self.assertEqual((child.check().ok, child.check().problems), (False, ["hypotheses are contradictory"]))
+            for n in (5, 6):
+                self.assertFalse(summary_verify._bounds_hold(child, 0, Interval(32, n, n, n, n)))
+        self.assertIsNone(summary_verify.vouch(r, "senseless#fn"))
+        self.nothing_is_known("trusts#fn", "senseless#fn")
+
+    def nothing_is_known(self, caller, child):
+        """Of the result of this call, whatever its summary says"""
+        for bounds in ((Interval(32, 5, 5, 5, 5),), (Interval(32, 6, 6, 6, 6),)):
+            r = self.told(FOREVER, caller, child, output_intervals=bounds)
+            v = summary_verify.vouch(r, child)
+            self.assertFalse(v and (any(v.noundef) or any(v.intervals) or v.formula), v)
+            self.assertEqual(summary_verify.strengthened(r).used, ())
+            with verify.one_builder():
+                self.assertFalse({u.mode for u in S.stepped(r)[0].used} & {1, 3})
 
     def test_still_bounded(self):
         r = S.family(S.module(S.PURE), "never#fn")

@@ -115,9 +115,12 @@ def packs(turn):
     return out
 
 
-def after_slp(turn):
+def after_slp(turn, others=()):
     """Uops of a turn once LLVM has made `packs` of it, or None if there are none. Counted are loads, stores and what is done with the numbers, and two for the loop. Addresses are a
     part of the instruction that uses them. In a pack all lanes cost as much as the longest one, and `PACK` besides. What several lanes need stays as it is.
+
+    `others`: nodes that a turn does something else with than to store them, as those of the walker do: it asks, adds up or moves a cursor. LLVM makes no vectors of that, so each costs
+    what it is made of and one uop more.
 
     With this and `adapters.SPILL` the ratio of `adapters.block_cost` is 1.4 times what was timed, for the three functions that were (WG-5, 16 to 1000 turns at a time):
 
@@ -140,10 +143,10 @@ def after_slp(turn):
                 todo += () if nodes[i]["op"] == "load" else nodes[i]["a"]
         return seen
     stored = [n for some in turn.d["outs"] for _, n in some["elements"]]
-    trees = [made_of(n) for n in stored]
+    trees = [made_of(n) for n in (*stored, *others)]
     everything = {i for t in trees for i in t if nodes[i]["op"] not in FREE}
     users = collections.Counter(i for t in trees for i in t if nodes[i]["op"] in turns.ARITHMETIC)
-    total = len(everything) + len(stored) + 2
+    total = len(everything) + len(trees) + 2
     for some in vectors:
         own = [1 + sum(users[i] == 1 for i in made_of(n)) for n in some]  # and its store
         total += max(own) + PACK - sum(own)
@@ -158,6 +161,24 @@ def stack_ops(code):
     return sum(any(full(m.base) == iced.Register.RSP for m in info.info(i).used_memory()) for i in machine.decode(code) if i.mnemonic not in (machine.M.PUSH, machine.M.POP))
 
 
+def runs_functions(contract):
+    """Does the contract of this loop say anything about a function? For these loops, and no others, a block has to be worth it by `besides` and `worth`"""
+    return bool(contract["metadata"].get("inlined_calls") or any(e["kind"] == "fn_call" for e in contract.get("effects", ())))
+
+
+def besides(contract, callees, spill, slp):
+    """What there is to know about the costs of such a loop besides steps and instructions, as fields of `CostVector` and arguments of `adapters.block_cost`: what a block keeps on the
+    stack (`stack_ops`), and what LLVM makes of the function by itself (`after_slp`). The latter only where the block really has a function in it, one that the contract has inlined
+    or one of `callees`. A call that no turn makes is not in there, and says nothing about the loop."""
+    inside = contract["metadata"].get("inlined_calls") or callees
+    return {**({"spill_ops": spill} if spill else {}), **({"slp_uops": slp} if slp is not None and inside else {})}
+
+
+def worth(scalar, kernel, forks=0):
+    """The bar of `planner.width`, for the two numbers of `adapters.block_cost`"""
+    return scalar >= (2 if forks else 1.5) * kernel and scalar - kernel >= 4
+
+
 def with_functions(ctx, one, where, workers, there, texts, only):
     """[(entries, evidence)] of `one.make`, for `planner` or `strided_planner`. `there`: {(function, header)} of the loops that it is asked about, and `texts`
     has the texts of their turns. What is proved of a loop that runs functions is proved here the same way, except for three things:
@@ -166,30 +187,24 @@ def with_functions(ctx, one, where, workers, there, texts, only):
       fewer turns at once   are tried if the best number is not proved. A turn with a whole function in it needs many registers, and a wide block then more
                             stack than its proof knows
       what pays             is what pays for `planner.width`, but with the numbers of `adapters.block_cost`: the stack counts, and so does what LLVM makes of the function by
-                            itself. The latter only where the block really has a function in it. A call that no turn makes is not in there, and says
-                            nothing about the loop"""
+                            itself, see `besides`. `walker_planner.width` asks for the same"""
     from pare_opt_x86_ext import turns
     at, calling = lambda x: (x["function"], x["header"]), {}  # noqa: E731
     for c in ctx.regions:
         k = c["metadata"].get("function"), c["metadata"].get("header_block")
-        if c["kind"] == "loop" and k in there and c["contract_complete"] and (c["metadata"].get("inlined_calls") or any(e["kind"] == "fn_call" for e in c["effects"])):
+        if c["kind"] == "loop" and k in there and c["contract_complete"] and runs_functions(c):
             calling[k] = c  # of two with one name none is used: the planners want a single one
 
     def run(some, force=None, **more):
         entries, evidence, rows = one.make(ctx.contracts, where, workers=workers, only=lambda x: at(x) in some and only(x), force=force, **more, **_context.knowing(one.make, ctx))
         return entries, evidence, {at(r): r for r in rows}
 
-    def follows(r):
-        return bool(calling[at(r)]["metadata"].get("inlined_calls") or r["turn_proof"].get("callees"))
-
     def numbers(r):
         """What the evidence says besides, for `adapters.from_x86_ext`"""
-        spill = spills.get((*at(r), r["lanes"]), 0)
-        return {**({"spill_ops": spill} if spill else {}), **({"slp_uops": packed[at(r)]} if at(r) in packed and follows(r) else {})}
+        return besides(calling[at(r)], r["turn_proof"].get("callees"), spills.get((*at(r), r["lanes"]), 0), packed.get(at(r)))
 
     def pays(r):
-        scalar, kernel = adapters.block_cost(r["steps"], r["cost"], r["lanes"], **numbers(r))
-        return scalar >= (2 if r["forks"] else 1.5) * kernel and scalar - kernel >= 4
+        return worth(*adapters.block_cost(r["steps"], r["cost"], r["lanes"], **numbers(r)), r["forks"])
 
     out = []
     if rest := there - set(calling):
