@@ -1,0 +1,641 @@
+{
+ "schema": "evis.train_cc.v1",
+ "about": "The open C and C++ training split, see train_cc.py and docs/train_cc_report.md. Numbers are from plain builds only.",
+ "base_flags": {
+  "c": [
+   "-O3",
+   "-march=native",
+   "-ffunction-sections"
+  ],
+  "cpp": [
+   "-O3",
+   "-march=native",
+   "-ffunction-sections"
+  ]
+ },
+ "admission": {
+  "own_library_ir_pct_min": 50.0,
+  "alloc_ir_pct_max": 20.0,
+  "plain_ms": [
+   0.2,
+   15.0
+  ]
+ },
+ "data": [
+  {
+   "name": "target.ogg",
+   "url": "https://raw.githubusercontent.com/raysan5/raylib/c1ab645ca298a2801097931d1079b10ff7eb9df8/examples/audio/resources/target.ogg",
+   "commit": "c1ab645ca298a2801097931d1079b10ff7eb9df8",
+   "sha256": "dfd807aa4e8cf0d5f6483e550a1f7e30f4494ce95988473f2be21421c1296952",
+   "license": "CC0-1.0"
+  }
+ ],
+ "workloads": {
+  "miniz_deflate": {
+   "spec_row": 1,
+   "lang": "c",
+   "domain": "Compression / Bit-Buffer",
+   "library": "miniz",
+   "version": "3.1.2",
+   "commit": "77d0dce8627735138c51770d1799a1ef48f2117d",
+   "license": "MIT",
+   "name": "miniz-3.1.2",
+   "url": "https://codeload.github.com/richgel999/miniz/tar.gz/77d0dce8627735138c51770d1799a1ef48f2117d",
+   "sha256": "baa14349e7c5efb4a493a03af7d2f29d0ef45d87d488567fe5360edb33f8b7ba",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-w"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [
+    "miniz.c",
+    "miniz_tdef.c",
+    "miniz_tinfl.c"
+   ],
+   "harness": [
+    "miniz_deflate.c"
+   ],
+   "generated": {
+    "miniz_export.h": "miniz_export.h"
+   },
+   "workload": "a log, a table of binary records and noise, 256 KB: compressed at level 6 and read back",
+   "plain_ir": 72178232,
+   "own_library_ir_pct": 99.86,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 6.847,
+   "expected_checksum": "4f90479437f8897f",
+   "ir_by": {
+    "own": 99.86,
+    "system libraries": 0.14,
+    "harness": 0.0
+   }
+  },
+  "stb_dxt_blocks": {
+   "spec_row": 2,
+   "lang": "c",
+   "domain": "Image / 2D Block Stencil",
+   "library": "stb_dxt",
+   "version": "1.13",
+   "commit": "21866938dc8288aec83f31bb02e655a0d3847cd7",
+   "license": "MIT or public domain",
+   "name": "stb-2186693",
+   "url": "https://codeload.github.com/nothings/stb/tar.gz/21866938dc8288aec83f31bb02e655a0d3847cd7",
+   "sha256": "53acae7521c3456309e5ca44a738819040e2c458b1a8e808d2950abbea5e146c",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-w"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [],
+   "harness": [
+    "stb_dxt_blocks.c"
+   ],
+   "workload": "a texture of 256 x 256 RGBA pixels as BC1 and as BC3, in high quality",
+   "plain_ir": 22027290,
+   "own_library_ir_pct": 99.59,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 1.347,
+   "expected_checksum": "dfd330964dcef735",
+   "ir_by": {
+    "own": 99.59,
+    "harness": 0.41
+   }
+  },
+  "stb_vorbis_audio": {
+   "spec_row": 3,
+   "lang": "c",
+   "domain": "Audio / Codec DSP",
+   "library": "stb_vorbis",
+   "version": "1.25",
+   "commit": "21866938dc8288aec83f31bb02e655a0d3847cd7",
+   "license": "MIT or public domain",
+   "name": "stb-2186693",
+   "url": "https://codeload.github.com/nothings/stb/tar.gz/21866938dc8288aec83f31bb02e655a0d3847cd7",
+   "sha256": "53acae7521c3456309e5ca44a738819040e2c458b1a8e808d2950abbea5e146c",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-w"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [
+    "stb_vorbis.c"
+   ],
+   "harness": [
+    "stb_vorbis_audio.c"
+   ],
+   "workload": "a stereo sound effect in Ogg Vorbis, decoded to 16 bits and once more to floats",
+   "plain_ir": 26528959,
+   "own_library_ir_pct": 94.94,
+   "alloc_ir_pct": 0.92,
+   "plain_ms": 1.434,
+   "expected_checksum": "a63310e4ce80a5eb",
+   "ir_by": {
+    "own": 94.94,
+    "system libraries": 5.06,
+    "harness": 0.0
+   }
+  },
+  "cjson_doc": {
+   "spec_row": 4,
+   "lang": "c",
+   "domain": "Text / Byte-Stream Parsing",
+   "library": "cjson",
+   "version": "1.7.19",
+   "commit": "c859b25da02955fef659d658b8f324b5cde87be3",
+   "license": "MIT",
+   "name": "cjson-1.7.19",
+   "url": "https://codeload.github.com/DaveGamble/cJSON/tar.gz/c859b25da02955fef659d658b8f324b5cde87be3",
+   "sha256": "880a86445ad5cf38f877bac31198268d8fac5d2ce996ebf55d3066a4109ddd8d",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-w"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [
+    "cJSON.c"
+   ],
+   "harness": [
+    "cjson_doc.c"
+   ],
+   "workload": "an export of an issue tracker, 150 KB: read, looked through, changed and written again",
+   "plain_ir": 10477136,
+   "own_library_ir_pct": 66.26,
+   "alloc_ir_pct": 18.03,
+   "plain_ms": 0.598,
+   "expected_checksum": "0ba3b53ed56ceef7",
+   "ir_by": {
+    "own": 66.26,
+    "system libraries": 33.61,
+    "harness": 0.13
+   }
+  },
+  "libtommath_arith": {
+   "spec_row": 5,
+   "lang": "c",
+   "domain": "Arbitrary-Precision Bignum",
+   "library": "libtommath",
+   "version": "1.3.0",
+   "commit": "95d80fd8229d05dd6cb4ec88bc8d4f5377ff00ef",
+   "license": "Unlicense",
+   "name": "libtommath-1.3.0",
+   "url": "https://codeload.github.com/libtom/libtommath/tar.gz/95d80fd8229d05dd6cb4ec88bc8d4f5377ff00ef",
+   "sha256": "4705d095e1ffc5c986e84bfbc69ac36287e35014ff0a32767e4225f250c77b6f",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-w"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [
+    "bn_cutoffs.c",
+    "bn_mp_2expt.c",
+    "bn_mp_abs.c",
+    "bn_mp_add.c",
+    "bn_mp_clamp.c",
+    "bn_mp_clear.c",
+    "bn_mp_clear_multi.c",
+    "bn_mp_cmp.c",
+    "bn_mp_cmp_d.c",
+    "bn_mp_cmp_mag.c",
+    "bn_mp_cnt_lsb.c",
+    "bn_mp_copy.c",
+    "bn_mp_count_bits.c",
+    "bn_mp_div.c",
+    "bn_mp_div_2.c",
+    "bn_mp_div_2d.c",
+    "bn_mp_dr_is_modulus.c",
+    "bn_mp_dr_reduce.c",
+    "bn_mp_dr_setup.c",
+    "bn_mp_exch.c",
+    "bn_mp_exptmod.c",
+    "bn_mp_from_ubin.c",
+    "bn_mp_gcd.c",
+    "bn_mp_grow.c",
+    "bn_mp_init.c",
+    "bn_mp_init_copy.c",
+    "bn_mp_init_multi.c",
+    "bn_mp_init_size.c",
+    "bn_mp_invmod.c",
+    "bn_mp_lshd.c",
+    "bn_mp_mod.c",
+    "bn_mp_mod_2d.c",
+    "bn_mp_montgomery_calc_normalization.c",
+    "bn_mp_montgomery_reduce.c",
+    "bn_mp_montgomery_setup.c",
+    "bn_mp_mul.c",
+    "bn_mp_mul_2.c",
+    "bn_mp_mul_2d.c",
+    "bn_mp_mul_d.c",
+    "bn_mp_mulmod.c",
+    "bn_mp_reduce.c",
+    "bn_mp_reduce_2k.c",
+    "bn_mp_reduce_2k_l.c",
+    "bn_mp_reduce_2k_setup.c",
+    "bn_mp_reduce_2k_setup_l.c",
+    "bn_mp_reduce_is_2k.c",
+    "bn_mp_reduce_is_2k_l.c",
+    "bn_mp_reduce_setup.c",
+    "bn_mp_rshd.c",
+    "bn_mp_set.c",
+    "bn_mp_sqr.c",
+    "bn_mp_sub.c",
+    "bn_mp_zero.c",
+    "bn_s_mp_add.c",
+    "bn_s_mp_balance_mul.c",
+    "bn_s_mp_div_3.c",
+    "bn_s_mp_exptmod.c",
+    "bn_s_mp_exptmod_fast.c",
+    "bn_s_mp_invmod_fast.c",
+    "bn_s_mp_invmod_slow.c",
+    "bn_s_mp_karatsuba_mul.c",
+    "bn_s_mp_karatsuba_sqr.c",
+    "bn_s_mp_montgomery_reduce_fast.c",
+    "bn_s_mp_mul_digs.c",
+    "bn_s_mp_mul_digs_fast.c",
+    "bn_s_mp_mul_high_digs.c",
+    "bn_s_mp_mul_high_digs_fast.c",
+    "bn_s_mp_sqr.c",
+    "bn_s_mp_sqr_fast.c",
+    "bn_s_mp_sub.c",
+    "bn_s_mp_toom_mul.c",
+    "bn_s_mp_toom_sqr.c"
+   ],
+   "harness": [
+    "libtommath_arith.c"
+   ],
+   "workload": "one power modulo 2048 bits, six products of 20480 bits and 24 common divisors of 512 bits",
+   "plain_ir": 39095087,
+   "own_library_ir_pct": 97.79,
+   "alloc_ir_pct": 1.57,
+   "plain_ms": 2.767,
+   "expected_checksum": "2cc603bc7e5ed749",
+   "ir_by": {
+    "own": 97.79,
+    "system libraries": 2.2,
+    "harness": 0.0
+   }
+  },
+  "nanopb_wire": {
+   "spec_row": 6,
+   "lang": "c",
+   "domain": "Wire Protocol / Varint",
+   "library": "nanopb",
+   "version": "0.4.9.1",
+   "commit": "cad3c18ef15a663e30e3e43e3a752b66378adec1",
+   "license": "Zlib",
+   "name": "nanopb-0.4.9.1",
+   "url": "https://codeload.github.com/nanopb/nanopb/tar.gz/cad3c18ef15a663e30e3e43e3a752b66378adec1",
+   "sha256": "10e5f014e91a540959cdb82ce486a25fb9a369cabefae128d9bda4ccb3598e30",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-w"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [
+    "pb_common.c",
+    "pb_decode.c",
+    "pb_encode.c"
+   ],
+   "harness": [
+    "nanopb_wire.c"
+   ],
+   "headers": [
+    "nanopb_made.h"
+   ],
+   "workload": "telemetry messages with varints, zigzags, packed arrays and bytes, written and read again",
+   "plain_ir": 127139621,
+   "own_library_ir_pct": 91.69,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 6.49,
+   "expected_checksum": "d07570355bdc2c4a",
+   "ir_by": {
+    "own": 91.69,
+    "system libraries": 8.17,
+    "harness": 0.14
+   }
+  },
+  "tre_regex": {
+   "spec_row": 7,
+   "lang": "c",
+   "domain": "Pattern / Approximate Search",
+   "library": "tre",
+   "version": "0.9.0",
+   "commit": "d0e0c997336b3210f05b3e1daa7bb5cb9900d274",
+   "license": "BSD-2-Clause",
+   "name": "tre-0.9.0",
+   "url": "https://codeload.github.com/laurikari/tre/tar.gz/d0e0c997336b3210f05b3e1daa7bb5cb9900d274",
+   "sha256": "31d5776d8c56186704ec272b97fadf52a0a7ae9caca19487a0c3b17ef1626340",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-DHAVE_CONFIG_H",
+    "-w"
+   ],
+   "include": [
+    "lib"
+   ],
+   "sources": [
+    "lib/regcomp.c",
+    "lib/regerror.c",
+    "lib/regexec.c",
+    "lib/tre-ast.c",
+    "lib/tre-compile.c",
+    "lib/tre-match-approx.c",
+    "lib/tre-match-backtrack.c",
+    "lib/tre-match-parallel.c",
+    "lib/tre-mem.c",
+    "lib/tre-parse.c",
+    "lib/tre-stack.c",
+    "lib/xmalloc.c"
+   ],
+   "harness": [
+    "tre_regex.c"
+   ],
+   "copies": {
+    "win32/tre-config.h": "local_includes/tre-config.h"
+   },
+   "generated": {
+    "config.h": "tre_config.h"
+   },
+   "workload": "six patterns and two phrases with up to two errors, searched in the lines of a server log",
+   "plain_ir": 247626402,
+   "own_library_ir_pct": 91.74,
+   "alloc_ir_pct": 0.07,
+   "plain_ms": 10.146,
+   "expected_checksum": "da6ca6947f1a9ac5",
+   "ir_by": {
+    "own": 91.74,
+    "system libraries": 8.18,
+    "harness": 0.07
+   }
+  },
+  "wren_vm": {
+   "spec_row": 8,
+   "lang": "c",
+   "domain": "Bytecode VM",
+   "library": "wren",
+   "version": "0.4.0",
+   "commit": "4a18fc489f9ea3d253b20dd40f4cdad0d6bb40eb",
+   "license": "MIT",
+   "name": "wren-0.4.0",
+   "url": "https://codeload.github.com/wren-lang/wren/tar.gz/4a18fc489f9ea3d253b20dd40f4cdad0d6bb40eb",
+   "sha256": "fb885f12767ea8b1101145b9d86735995e28c5298b712c1c3f71ed9bbf17f567",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-w"
+   ],
+   "include": [
+    "src/include",
+    "src/vm",
+    "src/optional"
+   ],
+   "sources": [
+    "src/vm/wren_compiler.c",
+    "src/vm/wren_core.c",
+    "src/vm/wren_debug.c",
+    "src/vm/wren_primitive.c",
+    "src/vm/wren_utils.c",
+    "src/vm/wren_value.c",
+    "src/vm/wren_vm.c",
+    "src/optional/wren_opt_meta.c",
+    "src/optional/wren_opt_random.c"
+   ],
+   "harness": [
+    "wren_vm.c"
+   ],
+   "workload": "a script with primes, a product of matrices, counted words and a tree of objects, in a new machine",
+   "plain_ir": 39701265,
+   "own_library_ir_pct": 89.82,
+   "alloc_ir_pct": 9.3,
+   "plain_ms": 2.034,
+   "expected_checksum": "03e356eb506ac09f",
+   "ir_by": {
+    "own": 89.82,
+    "system libraries": 10.18,
+    "harness": 0.0
+   }
+  },
+  "csparse_la": {
+   "spec_row": 9,
+   "lang": "c",
+   "domain": "Sparse Linear Algebra / Prefix Scan",
+   "library": "csparse",
+   "version": "4.4.2",
+   "commit": "e202a5bcef55f5a780c26830ebd6ff13af193baf",
+   "license": "LGPL-2.1-or-later",
+   "name": "suitesparse-7.14.1",
+   "url": "https://codeload.github.com/DrTimothyAldenDavis/SuiteSparse/tar.gz/e202a5bcef55f5a780c26830ebd6ff13af193baf",
+   "sha256": "4168ee44c28f3e59e3c3331865b543c073f87477706254238654d3d4e94393b1",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-w"
+   ],
+   "include": [
+    "Include"
+   ],
+   "sources": [
+    "Source/cs_add.c",
+    "Source/cs_amd.c",
+    "Source/cs_chol.c",
+    "Source/cs_compress.c",
+    "Source/cs_counts.c",
+    "Source/cs_cumsum.c",
+    "Source/cs_dupl.c",
+    "Source/cs_entry.c",
+    "Source/cs_ereach.c",
+    "Source/cs_etree.c",
+    "Source/cs_fkeep.c",
+    "Source/cs_gaxpy.c",
+    "Source/cs_ipvec.c",
+    "Source/cs_leaf.c",
+    "Source/cs_lsolve.c",
+    "Source/cs_ltsolve.c",
+    "Source/cs_malloc.c",
+    "Source/cs_multiply.c",
+    "Source/cs_pinv.c",
+    "Source/cs_post.c",
+    "Source/cs_pvec.c",
+    "Source/cs_scatter.c",
+    "Source/cs_schol.c",
+    "Source/cs_symperm.c",
+    "Source/cs_tdfs.c",
+    "Source/cs_transpose.c",
+    "Source/cs_util.c"
+   ],
+   "harness": [
+    "csparse_la.c"
+   ],
+   "folder": "CSparse",
+   "workload": "2,000 x 2,000: transpose and product of a band with random entries, Cholesky factor and solution for a grid",
+   "plain_ir": 16009794,
+   "own_library_ir_pct": 98.12,
+   "alloc_ir_pct": 1.08,
+   "plain_ms": 2.42,
+   "expected_checksum": "0ce0584bb0660460",
+   "ir_by": {
+    "own": 98.12,
+    "system libraries": 1.88,
+    "harness": 0.0
+   }
+  },
+  "clipper2_bool": {
+   "spec_row": 10,
+   "lang": "cpp",
+   "domain": "2D Computational Geometry",
+   "library": "clipper2",
+   "version": "2.0.1",
+   "commit": "21ebba05db8894f0c7217ad35ea518080f324946",
+   "license": "BSL-1.0",
+   "name": "clipper2-2.0.1",
+   "url": "https://codeload.github.com/AngusJohnson/Clipper2/tar.gz/21ebba05db8894f0c7217ad35ea518080f324946",
+   "sha256": "897b7ed793b6a0565f7b1d34367f2301e08d541d82aa238b5f4042b701c811dc",
+   "flags": [
+    "-std=c++17",
+    "-DNDEBUG",
+    "-w"
+   ],
+   "include": [
+    "CPP/Clipper2Lib/include"
+   ],
+   "sources": [
+    "CPP/Clipper2Lib/src/clipper.engine.cpp",
+    "CPP/Clipper2Lib/src/clipper.offset.cpp",
+    "CPP/Clipper2Lib/src/clipper.rectclip.cpp",
+    "CPP/Clipper2Lib/src/clipper.triangulation.cpp"
+   ],
+   "harness": [
+    "clipper2_bool.cpp"
+   ],
+   "workload": "union, intersection and difference of 400 polygons, and a border around half of them",
+   "plain_ir": 150909806,
+   "own_library_ir_pct": 90.23,
+   "alloc_ir_pct": 7.34,
+   "plain_ms": 9.6,
+   "expected_checksum": "41f6230064a166ba",
+   "ir_by": {
+    "own": 90.23,
+    "system libraries": 7.54,
+    "standard library": 2.23,
+    "harness": 0.0
+   }
+  },
+  "nanoflann_kdtree": {
+   "spec_row": 11,
+   "lang": "cpp",
+   "domain": "Spatial Indexing / Nearest Neighbor",
+   "library": "nanoflann",
+   "version": "1.10.0",
+   "commit": "57d2d8c83c862b66f4689b082423e31314ad27ec",
+   "license": "BSD-2-Clause",
+   "name": "nanoflann-1.10.0",
+   "url": "https://codeload.github.com/jlblancoc/nanoflann/tar.gz/57d2d8c83c862b66f4689b082423e31314ad27ec",
+   "sha256": "c84a1cbd90d26813859d87c43f71ca4363e4df777154cb7bbdedf3feb856864d",
+   "flags": [
+    "-std=c++17",
+    "-DNDEBUG",
+    "-w"
+   ],
+   "include": [
+    "include"
+   ],
+   "sources": [],
+   "harness": [
+    "nanoflann_kdtree.cpp"
+   ],
+   "workload": "an index over 40,000 points, 2,500 queries for the 16 nearest and 1,000 for all within a radius",
+   "plain_ir": 36731634,
+   "own_library_ir_pct": 86.42,
+   "alloc_ir_pct": 0.08,
+   "plain_ms": 5.877,
+   "expected_checksum": "d08ebd5acb6a6db3",
+   "ir_by": {
+    "own": 86.42,
+    "harness": 7.26,
+    "standard library": 4.61,
+    "system libraries": 1.71
+   }
+  },
+  "timsort_records": {
+   "spec_row": 12,
+   "lang": "cpp",
+   "domain": "Adaptive Sorting / Merging",
+   "library": "cpp-timsort",
+   "version": "2.1.0",
+   "commit": "60d53f54f9ecf2547a25a056e4c8ea61b9a2124f",
+   "license": "MIT",
+   "name": "cpp-timsort-2.1.0",
+   "url": "https://codeload.github.com/timsort/cpp-TimSort/tar.gz/60d53f54f9ecf2547a25a056e4c8ea61b9a2124f",
+   "sha256": "3d988bc32cfa3c55564353d88b0b165a507f98ab6dfdb361ce1d2acad96a2c30",
+   "flags": [
+    "-std=c++17",
+    "-DNDEBUG",
+    "-w"
+   ],
+   "include": [
+    "include"
+   ],
+   "sources": [],
+   "harness": [
+    "timsort_records.cpp"
+   ],
+   "workload": "120,000 records of 16 bytes in four lists: runs, reversed parts, nearly sorted, random",
+   "plain_ir": 17287206,
+   "own_library_ir_pct": 69.46,
+   "alloc_ir_pct": 0.12,
+   "plain_ms": 2.057,
+   "expected_checksum": "d11eed17f01e526e",
+   "ir_by": {
+    "own": 69.46,
+    "system libraries": 25.6,
+    "harness": 4.72,
+    "standard library": 0.21
+   }
+  }
+ },
+ "frozen": {
+  "date": "2026-12-24",
+  "harness_sha256": {
+   "cjson_doc.c": "d8ac89a1dcf0d066cdd3e33995b50b8932faca6542552400ecc1c7a5cd3b043c",
+   "clipper2_bool.cpp": "1ffc79e2731e62e81cd9ffb08070d9735cf2b621001244a40d6579dcac88ccf2",
+   "csparse_la.c": "3817da26563bbb3fd2a30495e2700daf86623ef99adca448bbd499834132a6bd",
+   "libtommath_arith.c": "6e59b4a2c26165e7e76137a2c8f25dd1f7b0a1f96559586b0812e2bc9f9f1a8f",
+   "miniz_deflate.c": "3e09d898c23a4b5422ddaec5932c752d61d5f262c5e5fe6f508995eb727e5ec0",
+   "miniz_export.h": "2870992dd9895e9446ee22ac578cc597035a4df94dbd2356980270dedeab8cd6",
+   "nanoflann_kdtree.cpp": "d3bdd225b31e5cb4a185fb5d191e76e321a0a41f1f90d26541db47433174f6c4",
+   "nanopb_made.h": "08345589b2cbb45018fc6bfcb18ec9c9e1c52738f8ab0a1a9150d18f52c404ba",
+   "nanopb_wire.c": "c8e298176b4b5e15ee9ba5c04faf2dcebea511da7655e939d89a0836d17f011d",
+   "stb_dxt_blocks.c": "ee7de68838991623ce0446bdbb61ec401713d1ee4d20c3b3d1c4b97ecae649a7",
+   "stb_vorbis_audio.c": "d1dd877274bddd1c6ac9fdb7b151f1da06f137beb74184a6a662e89a1b8eb316",
+   "timsort_records.cpp": "b26a869a5ddf7e5bc12a1e333ec9ddd08c017fd087637d79dd050add1846138a",
+   "tre_config.h": "41f23b6c9cf1e3b41a8a48fb678542e4a443d6d6e03fbd895f48d05897d6e408",
+   "tre_regex.c": "18b122d9e8f9c8af744f194de74b4c50aff067ac973cb24758c017a29e240d19",
+   "vf.h": "5b63b263aa2de8543edde07d28d3a3b89b9da6221d99117a70ef66c04f2accff",
+   "wren_vm.c": "5c2434d036103bc734d46d5da813dd19b3fe685472a36520db5e601d252616fa"
+  }
+ },
+ "toolchain": {
+  "clang": "clang version 23.1.0 (https://github.com/llvm/llvm-project ea7d852a70e8bdfaf601d6626a760f9771b2c4b4)",
+  "lld": "LLD 23.1.0 (/checkout/src/llvm-project/llvm 21cf28432798952d942bacc6bcee3a328faa3638) (compatible with GNU linkers)",
+  "valgrind": "valgrind-3.22.0",
+  "processor": "Intel(R) Core(TM) i9-14900K 3c2bf6a742914ebf"
+ }
+}
