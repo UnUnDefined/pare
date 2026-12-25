@@ -30,6 +30,7 @@
 // `Terms`, `Maker` and `turnsUntil` are those of evis_vec_symbolic.cpp: evis_vec_ir.h.
 #include "evis_vec_ir.h"
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -184,6 +185,7 @@ struct Walker {
   DenseMap<Value *, std::pair<N, N>> Pairs; // a result and whether it wrapped
   SmallVector<Guard, 16> Guards;
   Facts Known;
+  DenseMap<N, N> KnownMemo; // valid until Known changes
   SmallPtrSet<const void *, 16> Looked; // carried values that a turn uses
   SmallVector<N, 16> Real, Early;       // loads that every turn does; those that it does before data can end the loop
   struct Piece {
@@ -239,9 +241,9 @@ struct Walker {
     if (isa<ConstantPointerNull>(V))
       return T.num(64, 0);
     if (V->getType()->isPointerTy()) {
-      APInt Off(64, 0);
+      APInt Off(DL.getIndexTypeSizeInBits(V->getType()), 0);
       Value *Base = V->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/true);
-      return T.add(T.make(Op::Sym, 64, {}, {}, Base), T.num(Off));
+      return T.add(T.make(Op::Sym, 64, {}, {}, Base), T.num(Off.sextOrTrunc(64)));
     }
     return T.make(Op::Sym, W, {}, {}, V);
   }
@@ -260,21 +262,30 @@ struct Walker {
   // -- facts
 
   N known(N X) {
-    if (X->W != 1 || X->isConst())
+    if (X->W != 1 || X->isConst() || Known.empty())
       return X;
+    if (auto It = KnownMemo.find(X); It != KnownMemo.end())
+      return It->second;
     if (auto It = Known.find(X); It != Known.end())
-      return T.bit(It->second);
+      return KnownMemo[X] = T.bit(It->second);
+    N R = X;
     if (X->K == Op::Not)
-      return T.notOf(known(X->A[0]));
-    if (X->K == Op::And || X->K == Op::Or || X->K == Op::Xor)
-      return T.both(X->K, known(X->A[0]), known(X->A[1]));
-    if (X->K == Op::Select)
-      return T.select(known(X->A[0]), known(X->A[1]), known(X->A[2]));
-    return X;
+      R = T.notOf(known(X->A[0]));
+    else if (X->K == Op::And || X->K == Op::Or || X->K == Op::Xor)
+      R = T.both(X->K, known(X->A[0]), known(X->A[1]));
+    else if (X->K == Op::Select)
+      R = T.select(known(X->A[0]), known(X->A[1]), known(X->A[2]));
+    return KnownMemo[X] = R;
   }
   bool require(N X, bool Is) {
+    SmallDenseSet<std::pair<N, unsigned>, 8> Seen;
+    return require(X, Is, Seen);
+  }
+  bool require(N X, bool Is, SmallDenseSet<std::pair<N, unsigned>, 8> &Seen) {
     if (!X)
       return false;
+    if (!Seen.insert({X, Is}).second)
+      return true;
     X = known(X);
     if (X->isConst()) {
       if (X->isConst(Is))
@@ -283,22 +294,23 @@ struct Walker {
       return no("this way is never taken");
     }
     if (X->K == Op::Not)
-      return require(X->A[0], !Is);
+      return require(X->A[0], !Is, Seen);
     if ((X->K == Op::And && Is) || (X->K == Op::Or && !Is))
-      return require(X->A[0], Is) && require(X->A[1], Is);
+      return require(X->A[0], Is, Seen) && require(X->A[1], Is, Seen);
     if (X->K == Op::Select) // `a && b` and `a || b` of the program: if one arm is the other outcome, it was not taken
       for (unsigned Arm : {1u, 2u})
         if (X->A[Arm]->isConst(!Is))
-          return require(X->A[0], Arm == 2) && require(X->A[3 - Arm], Is);
+          return require(X->A[0], Arm == 2, Seen) && require(X->A[3 - Arm], Is, Seen);
     if (X->K == Op::And || X->K == Op::Or) { // one of the two is enough: a counter rather than a flag, a flag rather than data
       N A = X->A[0], B = X->A[1];
       auto Rank = [](N Y) { return Y->Data ? 2 : Y->fixed() ? 1 : 0; };
       if (Rank(B) < Rank(A))
         std::swap(A, B);
       if (Rank(A) < 2)
-        return require(A, Is);
+        return require(A, Is, Seen);
     }
     Known[X] = Is;
+    KnownMemo.clear();
     Guards.push_back({Guard::Fact, X, Is});
     return true;
   }
@@ -340,6 +352,7 @@ struct Walker {
 
   // -- memory
 
+  static bool farOffset(int64_t Off) { return Off < -(int64_t(1) << 56) || Off > (int64_t(1) << 56); }
   N begin(Slot &S) { return S.Is == Slot::Unknown ? S.Symbol : S.Form; }
   N carried(N Root, int64_t Off, unsigned Bytes) {
     N At = T.plus(Root, Off);
@@ -355,18 +368,21 @@ struct Walker {
   }
   N readCell(N At, unsigned Bytes) {
     auto [Root, Off] = T.split(At);
+    if (farOffset(Off))
+      return fail("an address offset that is too large");
     SmallVector<N, 8> Parts;
     bool Missing = false, Found = false;
-    for (int64_t I = Off; I < Off + Bytes;) {
-      Cell *C = find_if(Cells, [&, R = Root](Cell &C) { return C.Root == R && C.Off <= I && I < C.Off + C.Bytes; });
+    for (unsigned K = 0; K < Bytes;) {
+      const int64_t I = Off + int64_t(K);
+      Cell *C = find_if(Cells, [&, R = Root](Cell &C) { return C.Root == R && C.Off <= I && I < C.Off + int64_t(C.Bytes); });
       if (C == Cells.end()) {
-        Missing = true, ++I;
+        Missing = true, ++K;
         continue;
       }
       Found = true;
-      const unsigned Lo = I - C->Off, Len = std::min<int64_t>(C->Bytes - Lo, Off + Bytes - I);
+      const unsigned Lo = unsigned(I - C->Off), Len = std::min(C->Bytes - Lo, Bytes - K);
       Parts.push_back(T.ext(C->Val, 8 * Lo, 8 * Len));
-      I += Len;
+      K += Len;
     }
     if (Missing && Found)
       return fail("memory that is only partly known");
@@ -377,21 +393,24 @@ struct Walker {
     }
     return T.concat(Parts);
   }
-  void writeCell(N At, N Val) {
+  bool writeCell(N At, N Val) {
     auto [Root, Off] = T.split(At);
+    if (farOffset(Off))
+      return no("an address offset that is too large");
     const unsigned Bytes = Val->W / 8;
     SmallVector<Cell, 8> Pieces;
     erase_if(Cells, [&, R = Root, O = Off](Cell &C) {
-      if (C.Root != R || C.Off + C.Bytes <= O || O + Bytes <= C.Off)
+      if (C.Root != R || C.Off + int64_t(C.Bytes) <= O || O + int64_t(Bytes) <= C.Off)
         return false;
       if (C.Off != O || C.Bytes != Bytes)
-        for (int64_t I = C.Off; I < C.Off + C.Bytes; ++I)
-          if (I < O || I >= O + Bytes)
+        for (int64_t I = C.Off; I < C.Off + int64_t(C.Bytes); ++I)
+          if (I < O || I >= O + int64_t(Bytes))
             Pieces.push_back({R, I, 1, T.ext(C.Val, 8 * (I - C.Off), 8), C.Written});
       return true;
     });
     append_range(Cells, Pieces);
     Cells.push_back({Root, Off, Bytes, Val, true});
+    return true;
   }
   N read(N At, unsigned Bytes) {
     if (!At)
@@ -404,7 +423,7 @@ struct Walker {
     unsigned Mine = 0;
     auto [Base, Off] = T.split(At);
     for (Write &W : Writes)
-      if (const int64_t D = W.Off - Off; W.Base == Base && D >= 0 && D < Bytes)
+      if (const uint64_t D = uint64_t(W.Off) - uint64_t(Off); W.Base == Base && D < Bytes)
         Mine += !Parts[D], Parts[D] = W.Val;
     if (Mine)
       return Mine == Bytes ? T.concat(Parts) : fail("reads back only a part of what it wrote");
@@ -419,10 +438,8 @@ struct Walker {
   bool write(N At, N Val) {
     if (!At || !Val)
       return false;
-    if (At->fixed()) {
-      writeCell(At, Val);
-      return true;
-    }
+    if (At->fixed())
+      return writeCell(At, Val);
     if (At->Data)
       return no("data decides where the loop writes");
     auto [Base, Off] = T.split(At);
@@ -432,7 +449,7 @@ struct Walker {
       if (Old != Writes.end())
         Old->Val = V, Old->Word = Val, Old->Byte = I;
       else
-        Writes.push_back({A, V, Base, Off + I, Val, I});
+        Writes.push_back({A, V, Base, int64_t(uint64_t(Off) + I), Val, I});
       if (Writes.size() > 64)
         return no("a turn writes more than 64 bytes");
     }
@@ -481,7 +498,7 @@ struct Walker {
     N R = value(G->getPointerOperand());
     SmallMapVector<Value *, APInt, 4> Var;
     APInt Off(64, 0);
-    if (!R || !G->collectOffset(DL, 64, Var, Off))
+    if (!R || !G->getType()->isPointerTy() || !G->collectOffset(DL, 64, Var, Off))
       return fail("an address of another kind");
     R = T.add(R, T.num(Off));
     for (auto &[V, K] : Var) {
@@ -706,7 +723,13 @@ struct Walker {
     Now.clear();
     for (PHINode &P : B->phis()) {
       Value *V = P.getIncomingValueForBlock(Prev);
-      N X = isa<UndefValue>(V) ? T.make(Op::Sym, std::max(bits(P.getType()), 1u), {}, {}, V) : value(V);
+      const unsigned W = bits(P.getType());
+      if (!W) {
+        if (isa<UndefValue>(V))
+          continue;
+        return no("a value of a type that is not handled");
+      }
+      N X = isa<UndefValue>(V) ? T.make(Op::Sym, W, {}, {}, V) : value(V);
       if (!X)
         return false;
       Now.push_back({&P, X});
@@ -784,7 +807,7 @@ struct Walker {
 
   // One turn, from the present forms of the slots.
   bool run() {
-    Env.clear(), Pairs.clear(), Cells.clear(), Writes.clear(), Guards.clear(), Known.clear(), Met.clear(), Looked.clear(), Real.clear(), Early.clear(), Fetched.clear();
+    Env.clear(), Pairs.clear(), Cells.clear(), Writes.clear(), Guards.clear(), Known.clear(), KnownMemo.clear(), Met.clear(), Looked.clear(), Real.clear(), Early.clear(), Fetched.clear();
     Numbers.clear(), Pointers.clear();
     Why.clear(), Undecided = Usual = false, Executed = Avoided = 0;
     for (Slot &S : Slots) {
@@ -840,7 +863,7 @@ struct Walker {
         Slots[I].Now = X;
       }
     for (const Piece &X : Pointers)
-      if (any_of(Numbers, [&](const Piece &Y) { return X.Base == Y.Base && X.Off < Y.Off + Y.Bytes && Y.Off < X.Off + X.Bytes; }))
+      if (any_of(Numbers, [&](const Piece &Y) { return X.Base == Y.Base && (uint64_t(X.Off) - uint64_t(Y.Off) < Y.Bytes || uint64_t(Y.Off) - uint64_t(X.Off) < X.Bytes); }))
         return no("a pointer that was written as a number");
     return true;
   }
@@ -967,8 +990,13 @@ struct Summary {
         for (Value *V : I.operands())
           if (auto *X = dyn_cast<Instruction>(V); ((X && !L.contains(X)) || isa<Argument>(V)) && bits(V->getType()))
             Outer.insert({V, W.outer(V)});
-        if (I.mayReadFromMemory())
-          Sizes.push_back(isa<LoadInst>(I) ? F.getDataLayout().getTypeSizeInBits(I.getType()).getFixedValue() : 8);
+        if (I.mayReadFromMemory()) {
+          if (auto *LI = dyn_cast<LoadInst>(&I)) {
+            const TypeSize TS = F.getDataLayout().getTypeSizeInBits(LI->getType());
+            Sizes.push_back(TS.isFixed() ? TS.getFixedValue() : 8);
+          } else
+            Sizes.push_back(8);
+        }
       }
     raw_string_ostream(Text) << json::Value(describe(nullptr, this));
   }
@@ -985,6 +1013,8 @@ struct Summary {
     if (!M || M->second.isZero() || M->second.getSignificantBits() > 16)
       return std::nullopt;
     auto [Root, Off] = T.split(M->first);
+    if (Walker::farOffset(Off))
+      return std::nullopt;
     return std::tuple{Root, M->second.getSExtValue(), Off};
   }
   unsigned stream(N Root, int64_t Stride) {
@@ -1000,7 +1030,7 @@ struct Summary {
   bool among(ArrayRef<N> Loads, N X) {
     return any_of(Loads, [&](N Y) {
       auto D = T.distance(Y->A[0], X->A[0]);
-      return D && *D >= 0 && *D + X->W / 8 <= Y->W / 8;
+      return D && *D >= 0 && uint64_t(*D) + X->W / 8 <= Y->W / 8;
     });
   }
   static N bare(N X) { return X->K == Op::ZExt ? X->A[0] : X; }
@@ -1126,7 +1156,7 @@ struct Summary {
       if (!visit(W, O.Val, false, Seen))
         return false;
     for (const Cell &C : W.Cells) {
-      block(C.Root, C.Off, C.Off + C.Bytes, C.Written);
+      block(C.Root, C.Off, C.Off + int64_t(C.Bytes), C.Written);
       if (C.Written)
         Kept.push_back(C);
     }
@@ -1220,7 +1250,7 @@ struct Summary {
   }
   bool readable(const Block &B, DominatorTree &DT) {
     Lin X = T.lin(B.Root);
-    if (X.T.size() != 1 || X.T[0].first->K != Op::Sym || !X.T[0].second.isOne() || !X.T[0].first->V->getType()->isPointerTy() || isa<PHINode>(X.T[0].first->V))
+    if (X.T.size() != 1 || X.T[0].first->K != Op::Sym || !X.T[0].second.isOne() || !X.T[0].first->V || !X.T[0].first->V->getType()->isPointerTy() || isa<PHINode>(X.T[0].first->V))
       return false;
     int64_t Lo, Hi;
     if (X.C.getSignificantBits() > 48 || __builtin_add_overflow(B.Lo, X.C.getSExtValue(), &Lo) || __builtin_add_overflow(B.Hi, X.C.getSExtValue(), &Hi))

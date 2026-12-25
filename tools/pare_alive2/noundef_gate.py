@@ -102,49 +102,7 @@ def _makes_poison(c, n):
     return False
 
 
-def _safe_phis(c):
-    """Greatest fixed point of loop phis guaranteed never undef and never poison by induction over flag-free pure ops and noundef leaves."""
-    phis = c["body"].get("phis") or ()
-    if not phis:
-        return set()
-    nodes = c["body"]["nodes"]
-    safe = set(range(len(phis)))
-
-    def ok_node(idx, path):
-        if idx in path:
-            return False
-        next_path = path | {idx}
-        n = nodes[idx]
-        op = n["op"]
-        if op in ("const", "iter"):
-            return True
-        if op == "phi":
-            return n["x"] in safe
-        if op == "livein":
-            e = _entry(c, n) or {}
-            if e.get("noundef"):
-                return True
-            if e.get("def") is not None:
-                return ok_node(e["def"], next_path)
-            return False
-        if "a" not in n:
-            return _promised_leaf(c, idx) is True
-        return not _makes_poison(c, n) and all(ok_node(k, next_path) for k in n["a"])
-
-    changed = True
-    while changed:
-        changed = False
-        for i in list(safe):
-            ph = phis[i]
-            if ph.get("noundef"):
-                continue
-            if _PROMISES.intersection(ph.get("fmf") or ()) or not (ok_node(ph["init"], set()) and ok_node(ph["next"], set())):
-                safe.remove(i)
-                changed = True
-    return safe
-
-
-def _promised_leaf(c, i):
+def _leaf_promised(c, i):
     n = c["body"]["nodes"][i]
     if n["op"] == "undef":
         return False
@@ -153,19 +111,179 @@ def _promised_leaf(c, i):
     e = _entry(c, n)
     if e is None:
         return None if n["op"] in ("opaque", "loopout") else True
-    if n["op"] == "livein" and not e.get("noundef") and e.get("def") is not None:  # what it is computed from, and by what: `add nuw` of two good values can be poison
-        nodes = c["body"]["nodes"]
-        return all(not _makes_poison(c, nodes[k]) if "a" in nodes[k] else _promised_leaf(c, k) is True for k in cone(c, [e["def"]]))  # no word on it is no promise
     return bool(e.get("noundef"))
 
 
-def promised(c, i):
+def _ok_node(c, root, safe_phis, memo):
+    """Iterative cycle-safe and memoized check that `root` is never undef or poison assuming phis in `safe_phis` are safe.
+
+    Every non-leaf node is a pure conjunction over its operands (or `livein` def link), so a node is safe iff
+    every node reachable from it (stopping at `phi` leaves) is locally safe and no directed cycle is reachable.
+    Any node on the active stack when a cycle or unsafe node is hit can reach that cycle or unsafe node from
+    any starting path, so memoizing False on unwind and True on complete finish is exact and never over-approximates.
+    """
+    cached = memo.get(root)
+    if cached is not None:
+        return cached
+    nodes = c["body"]["nodes"]
+
+    def step(idx):
+        n = nodes[idx]
+        op = n["op"]
+        if op in ("const", "iter"):
+            return True, True
+        if op == "phi":
+            return True, n["x"] in safe_phis
+        if op == "livein":
+            e = _entry(c, n) or {}
+            if e.get("noundef"):
+                return True, True
+            if e.get("def") is not None:
+                return False, (e["def"],)
+            return True, False
+        if "a" not in n:
+            return True, _leaf_promised(c, idx) is True
+        if _makes_poison(c, n):
+            return True, False
+        return False, n["a"]
+
+    is_leaf, val = step(root)
+    if is_leaf:
+        memo[root] = val
+        return val
+    visiting = {root}
+    stack = [[root, val, 0]]
+    while stack:
+        frame = stack[-1]
+        idx, children, pos = frame
+        if pos >= len(children):
+            stack.pop()
+            visiting.remove(idx)
+            memo[idx] = True
+            continue
+        child = children[pos]
+        frame[2] = pos + 1
+        if child in visiting:
+            while stack:
+                f_idx = stack.pop()[0]
+                visiting.remove(f_idx)
+                memo[f_idx] = False
+            return False
+        c_cached = memo.get(child)
+        if c_cached is True:
+            continue
+        if c_cached is False:
+            while stack:
+                f_idx = stack.pop()[0]
+                visiting.remove(f_idx)
+                memo[f_idx] = False
+            return False
+        c_leaf, c_val = step(child)
+        if c_leaf:
+            memo[child] = c_val
+            if not c_val:
+                while stack:
+                    f_idx = stack.pop()[0]
+                    visiting.remove(f_idx)
+                    memo[f_idx] = False
+                return False
+            continue
+        visiting.add(child)
+        stack.append([child, c_val, 0])
+    return memo[root]
+
+
+def _safe_phis(c):
+    """Greatest fixed point of loop phis guaranteed never undef and never poison by induction over flag-free pure ops and noundef leaves."""
+    phis = c["body"].get("phis") or ()
+    if not phis:
+        return set()
+    all_phis = set(range(len(phis)))
+    base_safe = {i for i, ph in enumerate(phis) if ph.get("noundef")}
+    safe = set(all_phis)
+    init_memo = {}
+    next_memo = {}
+    # Phase 1: check static conditions (`fmf`, pre-loop `init` without inductive loop phis, and local/acyclic `next`).
+    for i in list(safe):
+        ph = phis[i]
+        if ph.get("noundef"):
+            continue
+        if _PROMISES.intersection(ph.get("fmf") or ()) or not _ok_node(c, ph["init"], base_safe, init_memo) or not _ok_node(c, ph["next"], all_phis, next_memo):
+            safe.remove(i)
+    # Phase 2: exact greatest fixed point by O(V + E) reverse-dependency propagation from dropped phis.
+    if len(safe) < len(phis):
+        nodes = c["body"]["nodes"]
+        rev = {}
+        phi_users = {}
+        next_users = {}
+        visited = set()
+        walk = []
+        for i in safe:
+            ph = phis[i]
+            if ph.get("noundef"):
+                continue
+            nxt = ph["next"]
+            next_users.setdefault(nxt, []).append(i)
+            if nxt not in visited:
+                visited.add(nxt)
+                walk.append(nxt)
+        while walk:
+            u = walk.pop()
+            n = nodes[u]
+            op = n["op"]
+            if op == "phi":
+                phi_users.setdefault(n["x"], []).append(u)
+                continue
+            if op == "livein":
+                e = _entry(c, n) or {}
+                children = (e["def"],) if not e.get("noundef") and e.get("def") is not None else ()
+            else:
+                children = n.get("a", ())
+            for ch in children:
+                rev.setdefault(ch, []).append(u)
+                if ch not in visited:
+                    visited.add(ch)
+                    walk.append(ch)
+        bad_nodes = set()
+        queue = []
+        for x, us in phi_users.items():
+            if x not in safe:
+                queue.extend(us)
+        while queue:
+            u = queue.pop()
+            if u in bad_nodes:
+                continue
+            bad_nodes.add(u)
+            for parent in rev.get(u, ()):
+                if parent not in bad_nodes:
+                    queue.append(parent)
+            for i in next_users.get(u, ()):
+                if i in safe:
+                    safe.remove(i)
+                    for pu in phi_users.get(i, ()):
+                        if pu not in bad_nodes:
+                            queue.append(pu)
+    return safe
+
+
+def _promised_leaf(c, i, ok_memo=None):
+    n = c["body"]["nodes"][i]
+    if n["op"] == "livein":
+        e = _entry(c, n) or {}
+        if not e.get("noundef") and e.get("def") is not None:  # what it is computed from, and by what: `add nuw` of two good values can be poison
+            base_safe = {j for j, ph in enumerate(c["body"].get("phis") or ()) if ph.get("noundef")}
+            return _ok_node(c, i, base_safe, {} if ok_memo is None else ok_memo)
+        return bool(e.get("noundef"))
+    return _leaf_promised(c, i)
+
+
+def promised(c, i, safe_phis=None, ok_memo=None):
     """Is node i, which nothing here computes, never undef and never poison? None if the contract has no word on it."""
     n = c["body"]["nodes"][i]
     if n["op"] == "phi" and not (_entry(c, n) or {}).get("noundef"):
-        if n["x"] in _safe_phis(c):
+        if n["x"] in (_safe_phis(c) if safe_phis is None else safe_phis):
             return True
-    return _promised_leaf(c, i)
+    return _promised_leaf(c, i, ok_memo)
 
 
 def cone(c, roots, through_freeze=True):
@@ -215,12 +333,20 @@ def unmarked_freezes(c):
         if n["op"] == "opaque":
             return c["body"]["opaque"][n["x"]] != "alloca"  # the address of a stack slot is one
         return n["op"] == "undef" or n["op"] != "freeze" and k not in sure and _makes_poison(c, n)
+    safe_phis, ok_memo = None, {}
+
+    def is_promised(k):
+        nonlocal safe_phis
+        if nodes[k]["op"] == "phi" and safe_phis is None:
+            safe_phis = _safe_phis(c)
+        return promised(c, k, safe_phis, ok_memo)
+
     for i, n in enumerate(nodes):
         if n["op"] != "freeze" or "maybe_undef" in nodes[n["a"][0]].get("f", ()):
             continue
         below = cone(c, n["a"], through_freeze=False)
         for k in sorted(below):
-            if "a" not in nodes[k] and nodes[k]["op"] != "undef" and (promised(c, k) is False or promised(c, k) is None and not speaks):
+            if "a" not in nodes[k] and nodes[k]["op"] != "undef" and (is_promised(k) is False or is_promised(k) is None and not speaks):
                 out.append(f"node {i} freezes {name(c, k)}, which may be undef or poison, and is not marked")
                 break
         else:
@@ -243,9 +369,15 @@ def broken_promises(c):
 def looked_at_twice(c, roots):
     """An `undef` that the contract has itself is not among them. In what is there already, one number for all its uses is as good as any other. A
     replacement must not have any, see `_judge`."""
-    nodes, count = c["body"]["nodes"], uses(c, roots)
-    return [Need("initialized", (i,), f"{name(c, i)} is initialized: it is used {count[i]} times and may be undef")
-            for i in sorted(count) if count[i] > 1 and "a" not in nodes[i] and nodes[i]["op"] != "undef" and promised(c, i) is False]
+    nodes, count, safe_phis, ok_memo = c["body"]["nodes"], uses(c, roots), None, {}
+    out = []
+    for i in sorted(count):
+        if count[i] > 1 and "a" not in nodes[i] and nodes[i]["op"] != "undef":
+            if nodes[i]["op"] == "phi" and safe_phis is None:
+                safe_phis = _safe_phis(c)
+            if promised(c, i, safe_phis, ok_memo) is False:
+                out.append(Need("initialized", (i,), f"{name(c, i)} is initialized: it is used {count[i]} times and may be undef"))
+    return out
 
 
 MOST_WAYS = 2000
@@ -357,10 +489,12 @@ def lets_through(c, other):
         for leaf, looks in found.items():
             known = [*always.get(leaf, ()), *old.get((place, leaf), ())]
             bad |= {i for w, i in looks.items() if not any(x <= w for x in known)}
-    nodes, out = other["body"]["nodes"], []
+    nodes, out, safe_phis, ok_memo = other["body"]["nodes"], [], None, {}
     for i in sorted(bad):
         if "a" not in nodes[i]:
-            if promised(other, i) is False:
+            if nodes[i]["op"] == "phi" and safe_phis is None:
+                safe_phis = _safe_phis(other)
+            if promised(other, i, safe_phis, ok_memo) is False:
                 out.append(Need("initialized", (i,), f"{name(other, i)} is initialized: it may be poison, and the original may not look at it"))
         elif own := own_poison(other, i):
             out.append(Need("defined", (i,), f"node {i} is not poison: it is `{' '.join([nodes[i]['op'], *filter(None, own)])}`, and the original may not look at it"))
@@ -680,6 +814,261 @@ class Rules(unittest.TestCase):
             p = self.ruling(c, "exit", 1, 0)
             self.assertTrue(p.proved, p.reason)
             self.assertEqual(any("vector of 4 lanes" in t for t in p.requires), most > 4, p.requires)
+
+    @staticmethod
+    def _loop_contract(nodes, phis, args=(), live_ins=()):
+        return {
+            "args": list(args),
+            "live_ins": list(live_ins),
+            "effects": [],
+            "exits": [],
+            "globals": [],
+            "footprint": {"ranges": []},
+            "body": {"nodes": nodes, "phis": phis, "no_poison_facts": []},
+        }
+
+    def test_safe_phis_deep_diamond_dag(self):
+        """60-level shared diamond DAG in phi init & next must complete well under 0.5s with exact soundness."""
+        import time
+        for noundef_arg, poison_top, expect_safe in ((True, False, True), (False, False, False), (True, True, False)):
+            with self.subTest(noundef_arg=noundef_arg, poison_top=poison_top):
+                nodes = [
+                    {"op": "arg", "w": 64, "x": 0},   # 0: root leaf
+                    {"op": "phi", "w": 64, "x": 0},   # 1: phi 0
+                ]
+                cur_init = 0
+                for _ in range(60):
+                    nodes.append({"op": "add", "w": 64, "a": [cur_init, cur_init]})
+                    cur_init = len(nodes) - 1
+                cur_next = 1
+                for _ in range(60):
+                    nodes.append({"op": "xor", "w": 64, "a": [cur_next, cur_next]})
+                    cur_next = len(nodes) - 1
+                if poison_top:
+                    nodes.append({"op": "add", "w": 64, "a": [cur_next, 0], "f": ["nuw"]})
+                    cur_next = len(nodes) - 1
+                c = self._loop_contract(
+                    nodes,
+                    [{"node": 1, "init": cur_init, "next": cur_next, "noundef": False}],
+                    args=[{**self.ARG, "w": 64, "noundef": noundef_arg}],
+                )
+                t0 = time.monotonic()
+                got = _safe_phis(c)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.5, f"_safe_phis took {elapsed:.3f}s")
+                self.assertEqual(got, {0} if expect_safe else set())
+                self.assertEqual(promised(c, 1), expect_safe)
+
+    def test_safe_phis_deep_linear_chain_no_recursion_error(self):
+        """1,500-deep linear chain in phi next & init must not raise RecursionError and must stay fast and sound."""
+        import time
+        for noundef_arg in (True, False):
+            with self.subTest(noundef_arg=noundef_arg):
+                nodes = [
+                    {"op": "arg", "w": 64, "x": 0},     # 0
+                    {"op": "const", "w": 64, "v": "1"},  # 1
+                    {"op": "phi", "w": 64, "x": 0},     # 2
+                ]
+                cur = 0
+                for _ in range(1500):
+                    nodes.append({"op": "add", "w": 64, "a": [cur, 1]})
+                    cur = len(nodes) - 1
+                init_idx = cur
+                cur = 2
+                for _ in range(1500):
+                    nodes.append({"op": "xor", "w": 64, "a": [cur, 1]})
+                    cur = len(nodes) - 1
+                next_idx = cur
+                c = self._loop_contract(
+                    nodes,
+                    [{"node": 2, "init": init_idx, "next": next_idx, "noundef": False}],
+                    args=[{**self.ARG, "w": 64, "noundef": noundef_arg}],
+                )
+                t0 = time.monotonic()
+                got = _safe_phis(c)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.5, f"_safe_phis took {elapsed:.3f}s")
+                self.assertEqual(got, {0} if noundef_arg else set())
+
+    def test_safe_phis_cycles_soundness(self):
+        """Cycles without noundef (self-init phi, ungrounded mutual phi cycle, node-level cycle, diamond into cycle,
+        livein cycle, and deep reverse phi chain) must stay unsafe while valid noundef-rooted cycles stay safe."""
+        import time
+        # 1. Self-init cyclic phi without noundef (init = phi 0, next = phi 0) -> UNSAFE.
+        c_self = self._loop_contract(
+            [{"op": "phi", "w": 64, "x": 0}],
+            [{"node": 0, "init": 0, "next": 0, "noundef": False}],
+        )
+        self.assertEqual(_safe_phis(c_self), set())
+        # Same with explicit noundef=True -> SAFE.
+        c_self["body"]["phis"][0]["noundef"] = True
+        self.assertEqual(_safe_phis(c_self), {0})
+
+        # 2. Mutual 2-phi cycle: unsafe if either init lacks noundef; safe if both inits are noundef.
+        for arg_ok in (False, True):
+            nodes = [
+                {"op": "const", "w": 64, "v": "0"},  # 0
+                {"op": "arg", "w": 64, "x": 0},      # 1
+                {"op": "phi", "w": 64, "x": 0},      # 2
+                {"op": "phi", "w": 64, "x": 1},      # 3
+                {"op": "add", "w": 64, "a": [3, 0]},  # 4
+                {"op": "xor", "w": 64, "a": [2, 0]},  # 5
+            ]
+            c_mut = self._loop_contract(
+                nodes,
+                [
+                    {"node": 2, "init": 0, "next": 4, "noundef": False},
+                    {"node": 3, "init": 1, "next": 5, "noundef": False},
+                ],
+                args=[{**self.ARG, "w": 64, "noundef": arg_ok}],
+            )
+            self.assertEqual(_safe_phis(c_mut), {0, 1} if arg_ok else set())
+
+        # 3. Node-level cycle reachable via a shared diamond (must NEVER be over-approximated as safe),
+        #    even when a safe sibling is visited before the cycle and another phi enters the cycle mid-way.
+        nodes = [
+            {"op": "const", "w": 64, "v": "1"},       # 0: safe leaf
+            {"op": "phi", "w": 64, "x": 0},           # 1
+            {"op": "phi", "w": 64, "x": 1},           # 2
+            {"op": "add", "w": 64, "a": [0, 4]},      # 3: cycle A -> safe leaf, then B
+            {"op": "add", "w": 64, "a": [3, 0]},      # 4: cycle B -> A
+            {"op": "add", "w": 64, "a": [3, 3]},      # 5: diamond -> A
+            {"op": "add", "w": 64, "a": [4, 4]},      # 6: diamond -> B
+        ]
+        c_ncyc = self._loop_contract(
+            nodes,
+            [
+                {"node": 1, "init": 0, "next": 5, "noundef": False},
+                {"node": 2, "init": 0, "next": 6, "noundef": False},
+            ],
+        )
+        self.assertEqual(_safe_phis(c_ncyc), set())
+
+        # 4. 500-phi reverse dependency chain ending in one non-noundef init -> ALL 500 unsafe in <0.5s.
+        n_phis = 500
+        nodes = [{"op": "const", "w": 64, "v": "0"}, {"op": "arg", "w": 64, "x": 0}]
+        phi_nodes = []
+        for k in range(n_phis):
+            phi_nodes.append(len(nodes))
+            nodes.append({"op": "phi", "w": 64, "x": k})
+        phis = []
+        for k in range(n_phis):
+            nxt = phi_nodes[k + 1] if k + 1 < n_phis else phi_nodes[k]
+            nodes.append({"op": "add", "w": 64, "a": [nxt, 0]})
+            phis.append({"node": phi_nodes[k], "init": 1 if k == n_phis - 1 else 0, "next": len(nodes) - 1, "noundef": False})
+        c_chain = self._loop_contract(nodes, phis, args=[{**self.ARG, "w": 64, "noundef": False}])
+        t0 = time.monotonic()
+        got = _safe_phis(c_chain)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual(got, set())
+
+        # 5. Livein def deep diamond (60 levels), 1,500-deep linear chain, and livein cycle.
+        for noundef_arg in (True, False):
+            nodes = [{"op": "arg", "w": 64, "x": 0}]
+            live_ins = []
+            cur = 0
+            for k in range(60):
+                nodes.append({"op": "add", "w": 64, "a": [cur, cur]})
+                def_idx = len(nodes) - 1
+                nodes.append({"op": "livein", "w": 64, "x": k})
+                cur = len(nodes) - 1
+                live_ins.append({"node": cur, "def": def_idx, "noundef": False})
+            c_li = self._loop_contract(nodes, [], args=[{**self.ARG, "w": 64, "noundef": noundef_arg}], live_ins=live_ins)
+            t0 = time.monotonic()
+            self.assertEqual(_promised_leaf(c_li, cur), noundef_arg)
+            self.assertLess(time.monotonic() - t0, 0.5)
+
+        # Cyclic livein def: L0 -> L1 -> L0 (must return False, no RecursionError).
+        c_li_cyc = self._loop_contract(
+            [{"op": "livein", "w": 64, "x": 0}, {"op": "livein", "w": 64, "x": 1}, {"op": "phi", "w": 64, "x": 0}],
+            [{"node": 2, "init": 0, "next": 2, "noundef": False}],
+            live_ins=[{"node": 0, "def": 1, "noundef": False}, {"node": 1, "def": 0, "noundef": False}],
+        )
+        self.assertFalse(_promised_leaf(c_li_cyc, 0))
+        self.assertEqual(_safe_phis(c_li_cyc), set())
+
+    def test_safe_phis_matches_reference_oracle_on_random_graphs(self):
+        """Cross-check iterative _safe_phis against a simple recursive reference on 200 random cyclic/DAG contracts."""
+        import random
+
+        def reference_safe_phis(c):
+            phis = c["body"].get("phis") or ()
+            nodes = c["body"]["nodes"]
+            base_safe = {i for i, ph in enumerate(phis) if ph.get("noundef")}
+            safe = set(range(len(phis)))
+
+            def ref_ok(idx, path, allowed):
+                if idx in path:
+                    return False
+                nxt = path | {idx}
+                n = nodes[idx]
+                op = n["op"]
+                if op in ("const", "iter"):
+                    return True
+                if op == "phi":
+                    return n["x"] in allowed
+                if op == "livein":
+                    e = _entry(c, n) or {}
+                    if e.get("noundef"):
+                        return True
+                    return ref_ok(e["def"], nxt, allowed) if e.get("def") is not None else False
+                if "a" not in n:
+                    return _leaf_promised(c, idx) is True
+                return not _makes_poison(c, n) and all(ref_ok(k, nxt, allowed) for k in n["a"])
+
+            changed = True
+            while changed:
+                changed = False
+                for i in list(safe):
+                    ph = phis[i]
+                    if ph.get("noundef"):
+                        continue
+                    if _PROMISES.intersection(ph.get("fmf") or ()) or not (ref_ok(ph["init"], set(), base_safe) and ref_ok(ph["next"], set(), safe)):
+                        safe.remove(i)
+                        changed = True
+            return safe
+
+        rng = random.Random(20261225)
+        for seed in range(200):
+            n_phis = rng.randint(1, 4)
+            args = [{**self.ARG, "w": 32, "noundef": rng.choice([True, False])} for _ in range(2)]
+            nodes = [
+                {"op": "const", "w": 32, "v": "1"},
+                {"op": "arg", "w": 32, "x": 0},
+                {"op": "arg", "w": 32, "x": 1},
+            ]
+            for p in range(n_phis):
+                nodes.append({"op": "phi", "w": 32, "x": p})
+            live_ins = []
+            for li in range(2):
+                nodes.append({"op": "livein", "w": 32, "x": li})
+                live_ins.append({"node": len(nodes) - 1, "noundef": rng.choice([True, False]), "def": None})
+            # Add 6 internal ops; allow occasional back-edges to test cycles!
+            base_n = len(nodes)
+            for _ in range(6):
+                op = rng.choice(["add", "xor", "add"])
+                flags = ["nuw"] if rng.random() < 0.15 else []
+                total = base_n + 6
+                a = rng.randrange(total)
+                b = rng.randrange(total)
+                n = {"op": op, "w": 32, "a": [a, b]}
+                if flags:
+                    n["f"] = flags
+                nodes.append(n)
+            for li in live_ins:
+                if not li["noundef"] and rng.random() < 0.7:
+                    li["def"] = rng.randrange(len(nodes))
+            phis = []
+            for p in range(n_phis):
+                phis.append({
+                    "node": 3 + p,
+                    "init": rng.randrange(len(nodes)),
+                    "next": rng.randrange(len(nodes)),
+                    "noundef": rng.random() < 0.25,
+                    "fmf": ["nnan"] if rng.random() < 0.1 else [],
+                })
+            c = self._loop_contract(nodes, phis, args=args, live_ins=live_ins)
+            self.assertEqual(_safe_phis(c), reference_safe_phis(c), f"mismatch on seed {seed}")
 
 
 if __name__ == "__main__":

@@ -628,6 +628,158 @@ def calls_again():
 
 
 @case
+def conditions_again():
+    """Unwrapped 45-level boolean condition diamond (exercises KnownMemo + Seen in evis_vec_coldexit.cpp & evis_vec_symbolic.cpp)."""
+    return conditions()
+
+
+@case
+def lattice_again(levels=8):
+    """Unwrapped 8-level boolean lattice (exercises KnownMemo + Seen in evis_vec_coldexit.cpp & evis_vec_symbolic.cpp)."""
+    return lattice(levels)
+
+
+@case
+def ends_again(least=-2**63, most=2**63 - 1):
+    """Unwrapped INT64_MIN/INT64_MAX offsets (exercises farOffset + wrap-safe unsigned offset arithmetic in evis_vec_coldexit.cpp)."""
+    return ends(least, most)
+
+
+@case
+def coldexit_hardening(scalable=True):
+    """Direct-store coldexit loops exercising Summary::Summary scalable loads, Walker::gep vector GEPs,
+    Walker::arrive undef unsupported-type PHIs, Walker::run pointer/number INT64_MAX overlap, and far cell offsets."""
+    panic = "declare void @cold_panic() cold noreturn\n"
+    vec_gep_and_undef_phi = lines(
+        "define void @coldexit_vec_gep_undef_phi(ptr noalias %in, ptr noalias %out, i64 %n) nounwind {",
+        "entry:",
+        "  %some = icmp ne i64 %n, 0",
+        "  br i1 %some, label %loop, label %done",
+        "loop:",
+        "  %i = phi i64 [ 0, %entry ], [ %next, %merge ]",
+        "  %p = getelementptr inbounds i8, ptr %in, i64 %i",
+        "  %x = load i8, ptr %p",
+        "  %bad = icmp eq i8 %x, 99",
+        "  br i1 %bad, label %boom, label %ok",
+        "boom:",
+        "  call void @cold_panic()",
+        "  unreachable",
+        "ok:",
+        "  %vg = getelementptr i8, ptr %in, <2 x i64> <i64 0, i64 1>",
+        "  %vp = extractelement <2 x ptr> %vg, i32 0",
+        "  %vx = load i8, ptr %vp",
+        "  %cond = icmp ugt i8 %x, 5",
+        "  br i1 %cond, label %left, label %right",
+        "left:",
+        "  br label %merge",
+        "right:",
+        "  br label %merge",
+        "merge:",
+        "  %u128 = phi i128 [ undef, %left ], [ undef, %right ]",
+        "  %uas1 = phi ptr addrspace(1) [ undef, %left ], [ undef, %right ]",
+        "  %y = add i8 %x, %vx",
+        "  %q = getelementptr inbounds i8, ptr %out, i64 %i",
+        "  store i8 %y, ptr %q",
+        "  %next = add nuw i64 %i, 1",
+        "  %more = icmp ult i64 %next, %n",
+        "  br i1 %more, label %loop, label %done",
+        "done:",
+        "  ret void",
+        "}",
+    )
+    ptr_num_far_overlap = lines(
+        "define void @coldexit_ptr_num_far_overlap(ptr %base, ptr noalias %out, i64 %n) nounwind {",
+        "entry:",
+        "  %some = icmp ne i64 %n, 0",
+        "  br i1 %some, label %loop, label %done",
+        "loop:",
+        "  %i = phi i64 [ 0, %entry ], [ %next, %ok ]",
+        "  %pi = getelementptr i8, ptr %base, i64 %i",
+        "  %pfar = getelementptr i8, ptr %pi, i64 9223372036854775807",
+        "  %loaded_ptr = load ptr, ptr %pfar",
+        "  %is_null = icmp eq ptr %loaded_ptr, null",
+        "  br i1 %is_null, label %boom, label %ok",
+        "boom:",
+        "  call void @cold_panic()",
+        "  unreachable",
+        "ok:",
+        "  %qfar = getelementptr i8, ptr %pi, i64 -9223372036854775808",
+        "  store i64 42, ptr %qfar",
+        "  %v = load i8, ptr %loaded_ptr",
+        "  %qo = getelementptr inbounds i8, ptr %out, i64 %i",
+        "  store i8 %v, ptr %qo",
+        "  %next = add nuw i64 %i, 1",
+        "  %more = icmp ult i64 %next, %n",
+        "  br i1 %more, label %loop, label %done",
+        "done:",
+        "  ret void",
+        "}",
+    )
+    far_cell = lines(
+        "define void @coldexit_far_cell(ptr noalias %in, ptr noalias %out, i64 %n) nounwind {",
+        "entry:",
+        "  %slot = alloca i64",
+        "  store i64 7, ptr %slot",
+        "  %some = icmp ne i64 %n, 0",
+        "  br i1 %some, label %loop, label %done",
+        "loop:",
+        "  %i = phi i64 [ 0, %entry ], [ %next, %ok ]",
+        "  %ap = getelementptr i8, ptr %slot, i64 9223372036854775804",
+        "  %av = load i64, ptr %ap",
+        "  %bad = icmp eq i64 %av, 0",
+        "  br i1 %bad, label %boom, label %ok",
+        "boom:",
+        "  call void @cold_panic()",
+        "  unreachable",
+        "ok:",
+        "  store i64 %i, ptr %ap",
+        "  %t = trunc i64 %av to i8",
+        "  %q = getelementptr inbounds i8, ptr %out, i64 %i",
+        "  store i8 %t, ptr %q",
+        "  %next = add nuw i64 %i, 1",
+        "  %more = icmp ult i64 %next, %n",
+        "  br i1 %more, label %loop, label %done",
+        "done:",
+        "  ret void",
+        "}",
+    )
+    if not scalable:
+        return panic + vec_gep_and_undef_phi + ptr_num_far_overlap + far_cell
+    scalable_cold = lines(
+        "define void @coldexit_scalable_dead_load(ptr noalias %in, ptr noalias %out, ptr %cell, i64 %n) nounwind {",
+        "entry:",
+        "  %some = icmp ne i64 %n, 0",
+        "  br i1 %some, label %loop, label %done",
+        "loop:",
+        "  %i = phi i64 [ 0, %entry ], [ %next, %latch ]",
+        "  %p = getelementptr inbounds i8, ptr %in, i64 %i",
+        "  %x = load i8, ptr %p",
+        "  %bad = icmp eq i8 %x, 99",
+        "  br i1 %bad, label %boom, label %check_sv",
+        "boom:",
+        "  call void @cold_panic()",
+        "  unreachable",
+        "check_sv:",
+        "  br i1 false, label %dead_sv, label %latch",
+        "dead_sv:",
+        "  %sv = load <vscale x 4 x i8>, ptr %cell",
+        "  store <vscale x 4 x i8> %sv, ptr %cell",
+        "  br label %latch",
+        "latch:",
+        "  %y = add i8 %x, 1",
+        "  %q = getelementptr inbounds i8, ptr %out, i64 %i",
+        "  store i8 %y, ptr %q",
+        "  %next = add nuw i64 %i, 1",
+        "  %more = icmp ult i64 %next, %n",
+        "  br i1 %more, label %loop, label %done",
+        "done:",
+        "  ret void",
+        "}",
+    )
+    return panic + vec_gep_and_undef_phi + ptr_num_far_overlap + far_cell + scalable_cold
+
+
+@case
 def guess_mixed_widths(scalable=True):
     """Mixed-width, odd-width, non-default address-space, and scalable pre-loop stores read inside the loop.
     Reproduces the llvm-stress seeds 20 & 88 APInt::operator== bit-width mismatch crash in evis_vec_symbolic.cpp Walker::guess."""
@@ -789,6 +941,7 @@ ARGS = {
     "scalable_vectors": {"O3": [False]},
     "guess_mixed_widths": {"O3": [False]},
     "pixel_formula_extremes": {"O3": [False]},
+    "coldexit_hardening": {"O3": [False]},
     "boolean_lattice": {"O3": [2]},                                 # O3 takes the switch away that keeps other engines out, see `switched`
     "ends_of_the_numbers": {"O3": [-2**61, 2**61 - 1]},
     "chain_of_calls": {"contracts": [4000]},
@@ -796,11 +949,8 @@ ARGS = {
     "long_chain_of_choices": {"contracts": [2000]},
     "many_freezes": {"O3": [400], "raw": [400], "contracts": [2000]},
 }
-# What is still open in unowned files outside Part-1 & Part-2. Not run unless EVIS_FUZZ_ALL=1: docs/fix_cpp_fuzz_part2_report.md has the places.
+# What is still open in unowned files outside Part-1 & Part-2 & coldexit follow-up. Not run unless EVIS_FUZZ_ALL=1.
 ELSEWHERE = {
-    "conditions_again": conditions,                                 # evis_vec_coldexit.cpp, `known`/`require`: 2^45 ways (unowned; symbolic & pixel fixed)
-    "lattice_again": lattice,                                       # evis_vec_coldexit.cpp, `known`/`require`: 2^45 ways (unowned; symbolic fixed)
-    "ends_again": ends,                                             # evis_vec_coldexit.cpp, `read`/`write`: int64_t overflow (unowned; symbolic & walker fixed)
     "bytes_again": lambda: many_bytes_in_a_turn(600),               # evis_seq_parsers.cpp: each load against all others, for each byte (unowned)
 }
 if "EVIS_FUZZ_ALL" in os.environ:
