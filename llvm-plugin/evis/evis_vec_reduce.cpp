@@ -41,6 +41,9 @@ namespace evis::vec::detail {
 
 using namespace ir;
 
+// An address that the program writes down as a number. In evis_vec_symbolic.cpp.
+std::optional<APInt> constantAddress(const Value *V, const DataLayout &DL);
+
 namespace {
 
 constexpr unsigned MostSlots = 4;   // reductions in one loop, each needs a register of its own
@@ -96,8 +99,8 @@ struct Walker {
       return fail("an undefined value");
     if (auto *C = dyn_cast<ConstantInt>(V))
       return T.num(C->getValue());
-    if (isa<ConstantPointerNull>(V))
-      return T.num(64, 0);
+    if (auto A = constantAddress(V, DL))
+      return T.num(*A);
     N X;
     if (V->getType()->isPointerTy()) {
       APInt Off(64, 0);

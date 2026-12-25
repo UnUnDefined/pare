@@ -51,6 +51,9 @@ namespace evis::vec {
 
 namespace detail {
 
+// An address that the program writes down as a number. In evis_vec_symbolic.cpp.
+std::optional<APInt> constantAddress(const Value *V, const DataLayout &DL);
+
 std::string pixelKernelName(const PixelKernelEntry &K) { return K.Name.empty() ? "evis_pixel_" + sha256Hex(K.Asm).substr(0, 16) : K.Name; }
 
 // void f(ptr source0, .., ptr target0, .., i64 turns). With six pointers no register is left for the number of turns. A `nest` pointer has one of its
@@ -292,8 +295,8 @@ struct Walk {
       return Val::constant(It->second);
     if (auto *C = dyn_cast<ConstantInt>(V))
       return Val::constant(C->getValue());
-    if (isa<ConstantPointerNull>(V))
-      return Val::constant(APInt(64, 0));
+    if (auto A = detail::constantAddress(V, DL))
+      return Val::constant(*A);
     if (isa<Constant>(V) && !isa<GlobalVariable>(V)) // undef, poison and expressions, too
       return {};
     auto *I = dyn_cast<Instruction>(V);
