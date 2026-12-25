@@ -36,6 +36,7 @@ if str(ROOT / "tools") not in sys.path:
 
 from pare_contract import census, recognize, region as regions, schema, verify  # noqa: E402
 from pare_opt_parsers import kernels  # noqa: E402
+from pare_opt_x86 import byte_class  # noqa: E402
 from pare_opt_x86.planner import COMMON, No, show  # noqa: E402
 
 SECONDS = 60  # for one loop
@@ -44,7 +45,7 @@ FEWEST = 32  # a set with fewer bytes is not worth a kernel
 # min: turns that must be left behind them, or the loop goes on as rustc made it. alone: the same, if a turn is too long to be copied.
 # long, again: a run of this length leads back to the gate, through as many copies. After a shorter one the loop goes on to its end.
 # outline (only there if it is 1): the way behind the gate becomes a function of its own, see `outline`.
-TUNING = {"peel": 8, "again": 8, "min": 16, "alone": 48, "long": 16}
+TUNING = {"peel": 8, "again": 8, "min": 16, "alone": 48, "long": 16, "first": 8, "ask": 8, "cap": 64}
 NEEDS = [("the bytes, tables and cells do not overlap with what is written", "checked", "alias analysis across turns, else a test of the addresses in front of the run"),
          ("nothing is read that the loop would not read", "checked", "the dry run follows the loop's own order; the scan stays in pages the loop reads; tables have 256 readable bytes"),
          ("the run ends before a counter matters", "derived", "by the plugin, from the exits that it sees")]
@@ -319,6 +320,11 @@ def plan_loop(job):
     return {"function": meta["function"], "hook": hook, "ir": print_, "region": meta["region_id"], "header": meta["header_block"], **entry, "proof": proof}, evidence
 
 
+def plan_numbered(job):
+    """`plan_loop` of a (number, job), with the number: the answers come in any order."""
+    return job[0], plan_loop(job[1])
+
+
 def places(folder):
     """function -> [(fingerprint, loops, where in the pipeline)] over all modules. The old plugin does not say where: None."""
     out = collections.defaultdict(list)
@@ -336,27 +342,33 @@ def candidates(folder):
     return collections.defaultdict(list, {name: [x[:2] for x in v] for name, v in places(folder).items()})
 
 
-TEXT = frozenset(range(0x20, 0x7f))  # what most inputs are made of
+def cost(x):
+    """How dear it is to find the end of a run: the place of the class among those of the parsers, the cheapest first. After all of them come the sets that are
+    read from tables at run time, by how many tables that is, and then a view of the loop in which even the constant tables are looked up."""
+    order = byte_class.ORDERS["parsers"]
+    return (len(order) + len(x["tables"]) if x["tables"] or not 0 < x["bytes"] < 256 else order.index(kernels.tables(members(x["set"]))[0])), not x["fold"]
 
 
-def words(x):
-    """A search that stops at a space finds words, and words are too short for a kernel. A guess about the input, not a fact:
-    if it is wrong, the loop is as fast as rustc made it. Loops that copy or look up a class have more to win and stay."""
-    return not x["copies"] and not x["tables"] and 0x20 not in members(x["set"])
-
-
-def best(loops):
-    """At most three candidates for one byte of one loop, one for each way: the set with the most bytes that text is made of, and
-    then the largest. A set of bytes that never come skips nothing, however large it is. If the simpler view, in which constant
-    tables are numbers, understands this loop, then the classes of a constant table are not looked up at run time as well."""
+def ranked(loops):
+    """The candidates for one byte of one loop, the best first: the largest set, then the one whose class is cheaper, then the one that the survey names first.
+    Nothing is guessed about the bytes that will come: a run that is short costs the turns in front and one search, and `again`, `long` and the credit bound how
+    often. Two things are said before that. A set that is idle in every state goes before one that is idle only in the state that it asks for: that one may be
+    larger, but only because the turn that led to this state was on one of these bytes. And if the simpler view, in which constant tables are numbers, understands
+    this loop, then the classes of a constant table are not looked up at run time as well."""
     if any(x["fold"] for x in loops):  # first of all: also a view that is no use below has seen the table
         changing = {t for x in loops if x["fold"] for t in x["tables"]}
         loops = [x for x in loops if x["fold"] or set(x["tables"]) <= changing]
-    loops = [x for x in loops if (x["bytes"] >= FEWEST and x["bytes"] < 256 or x["tables"]) and not words(x)]
+    loops = [x for x in loops if x["bytes"] >= FEWEST and x["bytes"] < 256 or x["tables"]]
+    return sorted(loops, key=lambda x: (bool(x["asks"]), -x["bytes"], cost(x)))  # `sorted` keeps the order of what is equal
+
+
+def best(loops, refused=()):
+    """At most three candidates for one byte of one loop, one for each way: the first in `ranked` that has not been refused."""
     out = {}
-    for x in sorted(loops, key=lambda x: (not x["fold"], -len(members(x["set"]) & TEXT), -x["bytes"])):
-        out.setdefault(x["ways"], x)
-    return sorted(out.values(), key=lambda x: (not x["copies"], -x["bytes"]))[:3]
+    for x in ranked(loops):
+        if x not in refused:
+            out.setdefault(x["ways"], x)
+    return list(out.values())[:3]
 
 
 def vectorised(folder):
@@ -376,7 +388,7 @@ def make(contracts, survey, workers=1, only=None):
     """(entries, evidence by proof id, refusals) for all loops in a folder of contracts."""
     from pare_opt_parsers import proofs
     proofs.ensure()  # no kernel is planned unless all of them are proved
-    found, jobs, refused, taken = places(survey), [], collections.Counter(), vectorised(contracts)
+    found, jobs, refused, taken, rivals = places(survey), [], collections.Counter(), vectorised(contracts), {}
     regions_ = schema.load(contracts, check=False).contracts
     loops_in = loops_of(regions_)
     for c in regions_:
@@ -402,17 +414,21 @@ def make(contracts, survey, workers=1, only=None):
             continue
         # one byte per loop: the one that is copied, else the one with the largest set
         some = max(by.values(), key=lambda v: (any(x["copies"] for x in v), max(x["bytes"] for x in v)), default=[])
-        chosen = best(some)
-        if not chosen and any(x["bytes"] >= FEWEST and words(x) for x in some):
-            refused["a search that stops at every space: its runs are words"] += 1
-        jobs += [(c, x, print_, hook or "optimizer_early") for x in chosen]
-    entries, evidence = [], {}
-    for entry, more in census.in_processes(plan_loop, jobs, workers):
-        if entry is None:
-            refused[more[:110]] += 1
-        else:
-            entries.append(outline(entry, loops_in[entry["function"], entry["hook"]]))
-            evidence[entry["proof"]] = more
+        jobs += [(c, x, print_, hook or "optimizer_early") for x in best(some)]
+        rivals[id(c)] = some
+    entries, evidence, no = [], {}, collections.defaultdict(list)
+    while jobs:  # where one is refused, the next one for the same way has its turn
+        again = {}
+        for job, (entry, more) in census.in_processes(plan_numbered, list(enumerate(jobs)), workers, SECONDS, lambda job, seconds: (job[0], census.LOST["pare_opt_parsers", "state_skip", "plan_loop"][1](job[1], seconds))):
+            c, x, *rest = jobs[job]
+            if entry is None:
+                refused[more[:110]] += 1
+                no[id(c)].append(x)
+                again.update({(id(c), y["ways"]): (c, y, *rest) for y in best([z for z in rivals[id(c)] if z["ways"] == x["ways"]], no[id(c)])})
+            else:
+                entries.append(outline(entry, loops_in[entry["function"], entry["hook"]]))
+                evidence[entry["proof"]] = more
+        jobs = list(again.values())
     entries.sort(key=lambda e: (e["function"], e["hook"], e["header"], e["ways"]))
     return entries, evidence, refused
 

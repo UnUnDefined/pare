@@ -130,21 +130,51 @@ class Plans(unittest.TestCase):
 
     def test_which_sets_are_worth_a_gate(self):
         """The choice of the planner, on made-up candidates of one loop."""
-        def cand(have, ways="", fold=True, tables=(), copies=""):
-            return {"set": bytes(sum(1 << i for i in range(8) if 8 * b + i in have) for b in range(32)).hex(), "bytes": len(have), "ways": ways, "fold": fold, "tables": list(tables), "copies": copies}
+        def cand(have, ways="", fold=True, tables=(), copies="", asks=()):
+            return {"set": bytes(sum(1 << i for i in range(8) if 8 * b + i in have) for b in range(32)).hex(), "bytes": len(have), "ways": ways, "fold": fold, "tables": list(tables), "copies": copies, "asks": list(asks)}
         text, letters, high = set(range(256)) - {34, 92}, set(range(65, 91)) | set(range(97, 123)) | {45, 95}, set(range(128, 256))
         a, b, c = cand(text), cand(high), cand(letters)
         self.assertEqual(state_skip.members(a["set"]), text)
         self.assertEqual(state_skip.best([b, a]), [a])
-        self.assertEqual(state_skip.best([c]), [])  # words
-        self.assertEqual(state_skip.best([{**c, "copies": "3:0"}, {**b, "copies": "3:0"}]), [{**c, "copies": "3:0"}])  # fewer bytes, but they come
+        self.assertEqual(state_skip.best([c]), [c])  # it stops at a space, and nobody asks what a space is
+        for x in ({}, {"copies": "3:0"}):
+            self.assertEqual(state_skip.best([{**c, **x}, {**b, **x}]), [{**b, **x}])  # more bytes, whatever they are
+            self.assertEqual(state_skip.best([{**c, **x}, {**b, **x, "ways": "1"}]), [{**b, **x, "ways": "1"}, {**c, **x}])  # another way through the turn: both
+        low, digits = cand(set(range(128))), cand(set(range(256)) - set(range(48, 58)) - set(range(130, 248)))
+        self.assertEqual((low["bytes"], digits["bytes"]), (128, 128))
+        self.assertEqual(state_skip.best([digits, low]), [low])  # as many bytes, and a class that costs less
+        flag = cand(high, asks=[[1, "eq", "1"]])  # idle as soon as one of them has been there
+        self.assertEqual(state_skip.best([flag, c]), [c])
+        self.assertEqual(state_skip.best([flag]), [flag])
+        self.assertEqual(state_skip.best([b, c, a], [a]), [b])  # what was refused makes room for the next one
+        self.assertEqual(state_skip.best([a], [a]), [])
+        self.assertEqual([state_skip.best(x) for x in ([a, dict(a, loads="9:9")], [dict(a, loads="9:9"), a])], [[a], [dict(a, loads="9:9")]])  # the same in all of that: the first
         constant, state = cand(set(range(256)), "1", False, ["6:1"]), cand(set(range(256)), "0", True, ["9:0"])
         self.assertEqual(state_skip.best([a, constant]), [a])  # the simpler view has seen every entry of that table
         for useless in (b, c, cand({32, 9, 10})):  # also if that view leads to no gate: the table must not come back by the other door
             self.assertEqual([x for x in state_skip.best([useless, constant]) if x["tables"]], [])
         self.assertEqual(state_skip.best([constant]), [constant])
-        self.assertEqual(state_skip.best([state, {**state, "fold": False}]), [state])
+        self.assertEqual(state_skip.best([{**state, "fold": False}, state]), [state])
         self.assertEqual(state_skip.best([cand({32, 9, 10})]), [])  # too few bytes
+
+    def test_a_refused_set_makes_room_for_the_next(self):
+        """The survey says that this loop copies every byte but the quote. That is wrong, and it is the largest set. The proof refuses it, and the true one is planned."""
+        contracts, found = t.built()["survey"]
+        usual = [e for e in t.built()["runs"] if e["function"] == "copy_until"]
+        real, claim = state_skip.places, sum(1 << b for b in range(256) if b != 34).to_bytes(32, "little").hex()
+
+        def more(folder):
+            out = real(folder)
+            for _, loops, _ in out["copy_until"]:
+                loops[:0] = [{**x, "set": claim, "bytes": 255} for x in loops]
+            return out
+        state_skip.places = more
+        try:
+            entries, _, refused = state_skip.make(contracts, found, only=lambda c: c["metadata"]["function"] == "copy_until")
+        finally:
+            state_skip.places = real
+        self.assertEqual(entries, usual)
+        self.assertGreaterEqual(sum(refused.values()), 1)
 
     def test_the_plan_says_how_many_turns_are_free(self):
         for e in runs():

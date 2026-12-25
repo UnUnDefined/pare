@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
+from pare_opt_x86 import byte_class  # noqa: E402
+
 EVIS_SOURCE = ROOT / "llvm-plugin/evis/evis_seq_kernels.inc"
 EVIS_BUILD = ROOT / "llvm-plugin/build_evis.sh"
 LEGACY_SOURCE = ROOT / "llvm-plugin/pare_x86_lower.cpp"
@@ -93,35 +95,10 @@ def plugin(use_evis=None):
 
 def tables(idle):
     """(class, tables of 16 bytes) of the cheapest kernel that skips exactly the bytes in `idle`."""
-    idle, same = frozenset(idle), lambda x: bytes([x]) * 16
-    stops = sorted(set(range(256)) - idle)
-    if not idle or not stops:
-        raise ValueError("nothing to look for")
-    if len(stops) <= 3:
-        return f"eq{len(stops)}", [same(x) for x in stops]
-    if stops == list(range(128, 256)):
-        return "sign", []
-    first = [x for x in idle if (x - 1) % 256 not in idle]
-    if len(first) == 1:
-        return "range", [same(first[0]), same(len(idle) - 1)]
-    upper = {x in idle for x in range(128, 256)}
-    want = idle if upper == {False} else set(stops)  # what a set bit means
-    row = lambda half: bytes(sum(1 << h for h in range(8) if 16 * (h + 8 * half) + lo in want) for lo in range(16))  # noqa: E731
-    bits = bytes(1 << (h & 7) for h in range(16))
-    out = [row(0), bits, same(15), same(0)]
-    return ("low", out) if upper == {True} else ("high", out) if upper == {False} else ("full", out + [row(1), same(128)])
+    return byte_class.choose("x86", idle)
 
 
-def skipped(name, rows):
-    """The set of bytes that a class and its tables skip: `skips` of the plugin once more."""
-    def skip(b):
-        if name in ("low", "high", "full"):
-            row = rows[0][b & 15] if b < 128 else rows[4][b & 15] if name == "full" else 0
-            return bool(row & rows[1][b >> 4]) == (name == "high")
-        if name == "range":
-            return (b - rows[0][0]) % 256 <= rows[1][0]
-        return b < 128 if name == "sign" else all(r[0] != b for r in rows)
-    return frozenset(b for b in range(256) if skip(b))
+skipped = byte_class.skipped
 
 
 # -- the plan file ----------------------------------------------------------------------------------------------------

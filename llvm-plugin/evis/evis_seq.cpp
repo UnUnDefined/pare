@@ -3,10 +3,11 @@
 //   evis_seq_lower.cpp       scans, limbs, codecs, sums and checksums
 //   evis_seq_parsers.cpp     runs of idle bytes in a state of a parser, and states as bits
 //   evis_seq_vec_prefix.cpp  the turns of a loop that do not grow a buffer
+//   evis_seq_byterun.cpp     what all searches for the end of a run of bytes have in common: classes, kernels, gates, the way back
 //
 // Who calls lowerSingle or lowerParserRunGroup has found the header and the loads of all entries of a function before the first rewrite, for a
 // rewrite moves the numbers of blocks. Afterwards the DominatorTree and the LoopInfo that were passed in are out of date.
-#include "evis_seq.h"
+#include "evis_seq_byterun.h"
 
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/ConstantFolding.h"
@@ -23,7 +24,7 @@
 using namespace llvm;
 
 namespace evis {
-// As evis_digests.h declares them. This engine includes evis_seq.h and nothing else of the project.
+// As evis_digests.h declares them. This engine includes nothing of the project but its own headers.
 const char *evisSeqKernelDigest();
 std::string legacySeqLowerDigest();
 std::string legacySeqParsersDigest();
@@ -32,7 +33,7 @@ std::string legacySeqParsersDigest();
 namespace evis::seq {
 #include "evis_seq_kernels.inc"
 
-// Between the files of this engine. There is no header for them, evis_seq.h is all that the others see.
+// Between the files of this engine, beside evis_seq_byterun.h. evis_seq.h is all that the others see.
 namespace detail {
 bool lowerCounted(LoopSite &S);                                                                      // evis_seq_lower.cpp
 bool lowerParserBits(LoopSite &S);                                                                   // evis_seq_parsers.cpp
@@ -51,20 +52,11 @@ namespace {
 
 // The search of seq_scan as a function: i64 (ptr from, i64 turns, ptr rows), one row of 32 bytes for each register that the class wants. In a program it
 // stands in line and its registers hold constants. This is the same text, to be run and looked at.
-std::string scanBody(const ScanClass &C) {
-  std::string Text = kScan, Rows = "\n";
-  for (size_t At; (At = Text.find("@CLASS@")) != std::string::npos;)
-    Text.replace(At, 7, C.Text);
-  for (unsigned I = 0; I < C.Tables; ++I)
-    Rows += "    vmovdqu ymm" + std::to_string(3 + I) + ", ymmword ptr [rdx + " + std::to_string(32 * I) + "]\n";
-  return Rows + Text + "    vzeroupper\n    ret\n";
-}
-
 void emitScanKernels(Module &M) {
   Type *I64 = Type::getInt64Ty(M.getContext()), *Ptr = PointerType::get(M.getContext(), 0);
   auto *T = FunctionType::get(I64, {Ptr, I64, Ptr}, false);
-  for (const ScanClass &C : kClasses) {
-    const std::string Body = scanBody(C);
+  for (const detail::ClassRow &C : detail::byteClasses(detail::SearchText::Scan)) {
+    const std::string Body = detail::searchBodyWithRowsInMemory(C);
     emitAsmKernelFunction(M, (Twine("evis_seq_scan_") + C.Name + "_" + sha256Hex(Body).substr(0, 16)).str(), Body, T);
   }
 }

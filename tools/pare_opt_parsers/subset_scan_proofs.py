@@ -47,7 +47,7 @@ from pare_x86_core.solver import bv, byte_of, conj, extract, require  # noqa: E4
 
 P, X, I, M = parsers.P, parsers.X, parsers.I, parsers.M
 OUT = ROOT / "target/evis-subset-scan"
-SPACE = 1 << 57  # kCopyMax in evis_seq_subset_scan.cpp, and SPACE of pare_opt_x86/proofs.py
+SPACE = 1 << 57  # kCopyMax in evis_seq_byterun.h, and SPACE of pare_opt_x86/proofs.py
 COPY_MIN = 4  # kCopyMin
 WIDEN = "evis_seq_widen1to4_"
 MODES = {"none": 0, "copy1": 1, "widen1to4": 4}  # copy_mode -> how far the target moves per turn
@@ -237,7 +237,7 @@ def tables(name, rows, idle):
 # -- SD-3: the search, as it is called ------------------------------------------------------------------------------------------------------
 
 def search_text(name, rows, inside=None):
-    """`searchBody` in evis_seq_subset_scan.cpp, letter by letter. The parsers have the same one."""
+    """`searchBody` in evis_seq_byterun.cpp, letter by letter. The parsers have the same one."""
     before = "\n    push rcx\n    push rdx\n" + "".join(f"    vbroadcasti128 ymm{3 + i}, xmmword ptr [rip + .Lrow{i}]\n" for i in range(len(rows)))
     behind = "".join(f".Lrow{i}:\n    .byte {','.join(map(str, r))}\n" for i, r in enumerate(rows))
     text = kernels.texts()["kRun"]

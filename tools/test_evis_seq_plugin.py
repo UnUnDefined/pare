@@ -41,7 +41,7 @@ EVIS = PLUGIN / "evis"
 HOME = ROOT / "target/e1-seq-test"
 WORK = ROOT / os.environ.get("EVIS_SEQ_TEST_WORK", HOME)  # two runs at the same time need two of them
 DEV = Path(os.environ.get("EVIS_LLVM_DEV", Path.home() / ".cache/pare-llvm-23.1-headers/rust-dev"))
-UNITS = [f"evis/{n}.cpp" for n in ("evis_seq", "evis_seq_lower", "evis_seq_parsers", "evis_seq_vec_prefix", "evis_seq_subset_scan", "evis_seq_varint")]
+UNITS = [f"evis/{n}.cpp" for n in ("evis_seq", "evis_seq_byterun", "evis_seq_lower", "evis_seq_parsers", "evis_seq_vec_prefix", "evis_seq_subset_scan", "evis_seq_varint")]
 JOBS = max(1, min(4, int(os.environ.get("EVIS_WORKERS") or os.environ.get("PARE_WORKERS") or 1)))
 FULL = "raptorlake"  # has everything that a kernel can ask for
 ASAN = os.environ.get("EVIS_SEQ_TEST_ASAN") == "1"
@@ -574,7 +574,7 @@ class Sources(unittest.TestCase):
             text = (PLUGIN / u).read_text()
             mine = [x for x in re.findall(r'^\s*#include\s+"([^"]+)"', text, re.M) if not x.startswith("llvm/")]
             with self.subTest(u):
-                self.assertLessEqual(set(mine), {"evis_seq.h", "evis_seq_kernels.inc"})
+                self.assertLessEqual(set(mine), {"evis_seq.h", "evis_seq_byterun.h", "evis_seq_kernels.inc"})
                 self.assertNotRegex(text, r'#include\s+[<"][^">]*\.cpp')
                 self.assertNotIn("llvm/Support/CommandLine.h", text)
                 self.assertNotRegex(text, r"\bgetenv\b|cl::opt")
