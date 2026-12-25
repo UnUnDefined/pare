@@ -6,7 +6,7 @@ It runs behind Cargo as `RUSTC_WRAPPER`. After linking, it reads the finished ex
 
 This is a research prototype.
 
-> **This page describes the first pipeline, most of which is no longer in this tree.** `pare-rustc`, `pare_llvm_driver.py`, `cegis_vec`, `pare-x86opt`, `pare_inline_vec` and `pare_tv` are gone, so the quick start and the settings below do not work here. The last commit that has them is `bab72ab`. What replaces them is `bin/evis`, see `bin/evis --help`.
+> **This page describes the first pipeline, most of which is no longer in this tree.** `pare-rustc`, `cegis_vec`, `pare-x86opt` and `pare_tv` are gone, so the quick start and the settings below do not work here. The last commit that has them is `bab72ab`. The current pipeline uses `bin/evis` and `libevis.so`. See `bin/evis --help`.
 
 ## Quick start
 
