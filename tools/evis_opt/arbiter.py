@@ -13,7 +13,9 @@ Every candidate is right, and that is no question here. The question is whether 
 `arbitrate` decides, `make_plan` writes the winners down, `write` makes evis_plan.json and evis_plan.proofs.json. Nothing here depends on the
 order in which candidates come in.
 """
+import contextvars
 import json
+from dataclasses import dataclass, field
 
 from evis_opt import plan_schema
 from evis_opt.types import ACCEPTED, DUPLICATE, INSIDE, LOST, OUTER, REJECTED, REQUIRES, ArbiterDecision, ArbiterResult, Gate
@@ -503,15 +505,54 @@ class _Round:
             self.say(i, ACCEPTED, "nothing else changes this loop")
 
 
+@dataclass
+class PlannerLog:
+    refusals: list = field(default_factory=list)
+    # Ordinary and strided evidence omits the module. Keep it out of the proof digest.
+    modules: dict = field(default_factory=dict)
+
+
+# driver.candidates and driver.wanted copy plain lists, including empty ones. Hand the
+# completed log to arbitration separately, scoped to this execution context.
+pending_log = contextvars.ContextVar("planner_log", default=None)
+
+
+@dataclass(frozen=True)
+class _Result(ArbiterResult):
+    # A refusal need not have a candidate. It cannot compete, acquire a proof or change counts.
+    planner_refusals: tuple = field(default=(), compare=False)
+
+
+def _gate_refusals(decisions, modules):
+    """Describe refusals of proved vector loops using the gates already evaluated by this round."""
+    for d in decisions:
+        c = d.candidate
+        if d.verdict != REJECTED or c.plan_kind not in ("vec_lanes", "vec_copy"):
+            continue
+        family = next((name for key, name in (("reductions", "reduction"), ("walker", "walker"), ("cold", "coldexit"), ("dynout", "dynout"))
+                       if key in c.params), "strided" if "instructions" in c.evidence else "ordinary")
+        module = c.module or modules.get((c.slot, c.ir_fingerprint, c.params.get("turn_sha256")), "")
+        bad = [g for g in d.gates if not g.passed]
+        for llvm in (False, True):
+            reasons = [f"{g.name}: {g.says}" for g in bad if (g.name == "llvm_vectorized") == llvm]
+            if reasons:
+                yield dict(family=family, hook=c.plan_hook, module=module, function=c.function, header=c.header_block,
+                           source=c.evidence.get("source", ""), width=c.params.get("lanes", c.params.get("width")),
+                           stage="llvm_vectorized" if llvm else "price_rejected", reason="; ".join(reasons), origin="arbiter")
+
+
 def arbitrate(candidates):
-    """An `ArbiterResult` with one decision for every candidate"""
+    """An ArbiterResult with one decision per candidate and a separate snapshot of refusal diagnostics."""
     r = _Round(candidates)
+    log = pending_log.get() or PlannerLog()
+    pending_log.set(None)
     r.duplicates()
     r.margins()
     replaced = r.settled()
     r.tables()
     r.hints(replaced)
-    return ArbiterResult(tuple(r.said[i] for i in range(len(r.all))))
+    decisions = tuple(r.said[i] for i in range(len(r.all)))
+    return _Result(decisions, (*log.refusals, *_gate_refusals(decisions, log.modules)))
 
 
 # -- the plan -----------------------------------------------------------------------------------------------------------------
@@ -574,6 +615,7 @@ def write(path, result, vec_source, seq_kernels, key=None):
     The companion is written first: a plan never lies there without its proofs."""
     plan, decisions = make_plan(result, vec_source, seq_kernels)
     side = {"schema": "evis.proofs.v1", "plan_sha256": plan["digests"]["plan_sha256"], "plan_hmac": plan_schema.plan_hmac(plan, key) if key else None,
+            "planner_refusals": getattr(result, "planner_refusals", ()),
             "counts": result.count(), "evidence": {d.candidate.proof_id: d.candidate.evidence for d in decisions}, "arbiter_decisions": [d.as_dict() for d in decisions]}
     plan_schema.write_text(companion(path), json.dumps(side, indent=1, sort_keys=True) + "\n")
     plan_schema.write_plan(path, plan)

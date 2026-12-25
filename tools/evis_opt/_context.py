@@ -28,7 +28,7 @@ if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 from evis_contract import blackboard, router, summaries  # noqa: E402
-from evis_opt import adapters  # noqa: E402
+from evis_opt import adapters, arbiter  # noqa: E402
 from pare_contract import schema  # noqa: E402
 from pare_contract.region import RegionContract  # noqa: E402
 
@@ -63,6 +63,9 @@ class PlanContext:
     finished: tuple = ()  # what LLVM made of each function in the end
     memo: dict = field(default_factory=dict, compare=False, repr=False)  # for `Depends`, which asks the same thing for every loop of a function
     undefined: frozenset = frozenset()  # (function, hook, header) of loops with a promise about a value that may be undefined, see `refused`
+
+    # Only set on a per-call copy in vec.candidates, never on the memoized context.
+    diagnostics: arbiter.PlannerLog | None = field(default=None, compare=False, repr=False)
 
     def blackboard(self, contract):
         """The one of this very contract, or None"""
@@ -228,6 +231,7 @@ def after_link(contracts, survey, out):
 
     Two surveys have rows that do not name a hook. Their fingerprint says where they are from, or else their module. If neither does, the row goes: a loop that
     stays as it is costs less than a plan for another block."""
+    arbiter.pending_log.set(None)  # a new compilation, possibly without the vector engine
     folders = {"contracts": Path(contracts), "survey": Path(survey)}
     where = {f: Path(name) / f.relative_to(d) for name, d in folders.items() for f in files(d, "**/*") if f.is_file()}
     texts = {f: f.read_bytes() for f, to in where.items() if f.suffix in (".json", ".jsonl") and "clang_guard" not in to.parts}
@@ -619,13 +623,15 @@ def _unfinished():
     return artifact_cache.ArtifactCache(folder, config.hmac_key()) if folder and Path(folder).is_dir() else None
 
 
-def remembered(kind, about, names, work, whole=lambda: True, cache_missing=False, late=None):
+def remembered(kind, about, names, work, whole=lambda: True, cache_missing=False, late=None, refusals=None):
     """{name: what `work` found for it}. `names`: lists of strings and numbers as tuples. `work(missing)` returns such a dict for those that nobody
     has asked about yet. `about()` gives the digest from `depends`, and is not called if there is no cache. If that one knows what a single name
     depends on, an answer stays as long as nothing changes for this name, and is good for every build in which that is the same.
 
     When cache_missing=False (default), only found entries are kept. When cache_missing=True, clean negative planner verdicts
     are cached as {"__evis_none__": True} so warm iterations do not re-solve hundreds of non-matching loops.
+    Optional refusals[name] holds diagnostic rows supplied by work or restored on a hit. A successful
+    retry can have rows too. These belong to the cached answer, never the question or the plan.
 
     If whole() is False, the planner ran out of time. `late()` says for which names, and is also asked after `work`: what was found for these, or not found,
     is kept for the other build of the same run only (`_unfinished`), and everything else for good. Without `late`, or if it has none of `names` to
@@ -650,11 +656,20 @@ def remembered(kind, about, names, work, whole=lambda: True, cache_missing=False
                 LATE.add(kind)
     missing = [n for n in names if n not in known]
 
+    def negative(x):
+        return isinstance(x, dict) and x.get("__evis_none__") is True
+
     def keep(n, x):
         question, prints = places[n]
         store = unfinished if n in cut else artifact_cache
-        if store is not None and (x := _numbered(x, prints, others)) is not None:
-            store.put(kind, question, x)
+        if store is None or (answer := _numbered(x, prints, others)) is None:
+            return
+        if refusals is not None and (rows := refusals.get(n)):
+            # A diagnostic mentioning another function's IR must not make a cacheable plan uncacheable.
+            if (rows := _numbered(rows, prints, others)) is not None:
+                payload = answer if negative(answer) else {"__evis_found__": answer}
+                answer = {**payload, "refusals": rows}
+        store.put(kind, question, answer)
     if missing:
         found = json.loads(json.dumps(list(work(missing).items())))  # as it would come out of the cache
         found_keys = set()
@@ -672,7 +687,21 @@ def remembered(kind, about, names, work, whole=lambda: True, cache_missing=False
                 if n not in found_keys:
                     known[n] = {"__evis_none__": True}
                     keep(n, known[n])
-    return {n: known[n] for n in names if n in known and known[n] != {"__evis_none__": True}}
+    out = {}
+    for n in names:
+        if n not in known:
+            continue
+        x = known[n]
+        if negative(x):
+            if refusals is not None and x.get("refusals"):
+                refusals[n] = x["refusals"]
+            continue  # including legacy sentinels without rows
+        if isinstance(x, dict) and "__evis_found__" in x and "refusals" in x:
+            if refusals is not None:
+                refusals[n] = x["refusals"]
+            x = x["__evis_found__"]
+        out[n] = x
+    return out
 
 
 def by_loop(entries, evidence, hook=EARLY):

@@ -33,30 +33,113 @@ from evis_opt.types import CostVector, LoopFacts, OptCandidate
 
 
 def candidates(contracts, survey, workers=1):
-    ctx, survey, workers = _context.load(contracts), Path(survey), max(1, workers)
+    arbiter.pending_log.set(None)
+    ctx = dataclasses.replace(_context.load(contracts), diagnostics=arbiter.PlannerLog())
+    survey, workers = Path(survey), max(1, workers)
     with tempfile.TemporaryDirectory(prefix="evis-vec-") as d:
-        return [*later(ctx, survey, [*lanes(ctx, survey, Path(d), workers), *reductions(ctx, survey, workers)], workers), *pixels(ctx, survey, Path(d), workers), *guards(ctx, survey, Path(d), workers)]
+        found = [*later(ctx, survey, [*lanes(ctx, survey, Path(d), workers), *reductions(ctx, survey, workers)], workers), *pixels(ctx, survey, Path(d), workers), *guards(ctx, survey, Path(d), workers)]
+    arbiter.pending_log.set(ctx.diagnostics)
+    return found
+
+
+def refusal_stage(row):
+    """Classify the planner's first failure. Keep its wording separately, including details of the obligation."""
+    why = row["why"].lower()
+    failed = next((p for p in row.get("proofs", ()) if not p.get("proved")), {})
+    if row.get("timeout") or failed.get("timeout") or any(s in why for s in ("timeout", "timed out", "not decided in", "proof exceeded", "budget exceeded", "budget exhausted")):
+        return "timeout"
+    if any(s in why for s in ("wd-01", "wd01", "undef or poison", "undef and poison", "may be undefined", "noundef")):
+        return "wd01_vetoed"
+    if "llvm vectoriz" in why or "llvm_vectorized" in why:
+        return "llvm_vectorized"
+    # Only the ordinary planner uses "not cheaper: <lowering errors>" for a turn with no blocks.
+    if why.startswith(("no block", "missing block", "unlowered", "not cheaper:", "the survey has lost", "the survey has no list of blocks", "the survey has no text", "the survey has a malformed block")):
+        return "no_block"
+    if why.startswith(("not cheaper", "only moves or fills", "margin", "steady", "price", "cost model")):
+        return "price_rejected"
+    if why == "no single contract":
+        return "no_contract"
+    if "only with " in why:
+        return "disabled"
+    if why.startswith("the plugin:"):
+        return "plugin_refused"
+    if "turn_proof" in row or failed or why.startswith(("not proved", "proof failed", "the turn is not proved")) or "obligation" in why or "equivalence" in why:
+        return "proof_failed"
+    return "planner_refused"
+
+
+class _Refusals:
+    """Join planner rows to their survey sites without changing the planner's (function, header) selection."""
+
+    def __init__(self):
+        self.sites = collections.defaultdict(list)
+        self.rows = {}
+        self.skipped = []
+
+    def site(self, m, x):
+        at = x["function"], m.get("hook") or _context.EARLY, x["header"]
+        self.sites[x["function"], x["header"]].append((at, m.get("module", ""), x.get("turn"), x.get("source", "")))
+        return at
+
+    def veto(self, family, m, x, why):
+        self.skipped.append(dict(family=family, hook=m.get("hook") or _context.EARLY, module=m.get("module", ""),
+                                 function=x["function"], header=x["header"], source=x.get("source", ""), width=None,
+                                 stage=refusal_stage({"why": why}), reason=why, origin="router"))
+
+    def capture(self, family, missing, rows, force=None):
+        # kernels.survey and _context.files both visit modules in filename order. Count successes too:
+        # two modules can have identical turns but different verdicts. Start over for each forced width.
+        seen = collections.Counter()
+        for r in rows:
+            key = r["function"], r["header"]
+            sites = self.sites[key]
+            if len(sites) > 1:
+                sites = [s for s in sites if ("turn" not in r or s[2] == r["turn"]) and (not r.get("source") or s[3] == r["source"])
+                         and (not r.get("hook") or s[0][1] == r["hook"]) and (not r.get("module") or s[1] == r["module"])]
+            if not sites:
+                continue
+            match = (*key, r.get("turn"), str(r.get("source")), r.get("hook"), r.get("module"))
+            at, module, _, source = sites[seen[match] % len(sites)]
+            seen[match] += 1
+            if r.get("why") and at in missing:
+                self.rows.setdefault(at, []).append(dict(family=family, hook=at[1], module=r.get("module") or module,
+                                                         function=at[0], header=at[2], source=r.get("source") or source,
+                                                         width=r.get("lanes", r.get("width", force)), stage=refusal_stage(r),
+                                                         reason=r["why"], origin="planner"))
+
+    def all_rows(self):
+        return self.skipped + [r for at in sorted(self.rows) for r in self.rows[at]]
+
+    def remembered(self, ctx, kind, where, names, work):
+        found = _context.remembered(kind, lambda: _context.depends(ctx, where), names, work, cache_missing=True, refusals=self.rows) if names else {}
+        if ctx.diagnostics is not None:
+            ctx.diagnostics.refusals.extend(self.all_rows())
+        return found
 
 
 def lanes(ctx, survey, out, workers):
     """A turn whose elements lie apart is for `strided_planner`, any other for `planner`. Both would take some of them, and no loop is lowered twice."""
     from pare_opt_x86_ext import strided_proofs, turns
     where, names, hooks, gaps, texts = survey / "vec", [], {}, set(), {}
+    log = _Refusals()
     for f in _context.files(where):
         m = json.loads(f.read_text(encoding="utf-8"))
         hook = m.get("hook") or _context.EARLY
         apart = {k for k, t in m.get("turns", {}).items() if t.get("text") and not t.get("copy") and strided_proofs.sparse(turns.Turn(t["text"]))}
         for x in m.get("loops", ()):
-            at = x["function"], hook, x["header"]
-            hooks.setdefault((x["function"], m["functions"].get(x["function"]), x["header"]), set()).add(hook)
+            at = log.site(m, x)
+            ir = m["functions"].get(x["function"])
+            hooks.setdefault((x["function"], ir, x["header"]), set()).add(hook)
             has_blocks = "turn" in x and any(isinstance(b, dict) for b in (m.get("turns", {}).get(x["turn"]) or {}).get("blocks", ()))
             if "turn" in x and (has_blocks and not ctx.refused(*at) or ctx.permits("vec", *at)):
                 names.append(at)
+                if ctx.diagnostics is not None:
+                    ctx.diagnostics.modules.setdefault((at, ir, x["turn"]), m.get("module", ""))
                 if x["turn"] in apart:
                     gaps.add((x["function"], x["header"], x["turn"]))
                 texts.setdefault((x["function"], x["header"]), set()).add((m["turns"].get(x["turn"]) or {}).get("text"))
-    if not names:
-        return []
+            elif "turn" in x and ctx.refused(*at):
+                log.veto("strided" if x["turn"] in apart else "ordinary", m, x, "a promise about a value that may be undefined")
 
     def work(missing):
         from pare_opt_x86_ext import planner, proofs, strided_planner
@@ -65,16 +148,20 @@ def lanes(ctx, survey, out, workers):
         for one, sparse in ((strided_planner, True), (planner, False)) if gaps else ((planner, False),):
             wanted = lambda x, sparse=sparse: (x["function"], x["header"]) in left and ((x["function"], x["header"], x.get("turn")) in gaps) == sparse  # noqa: E731
             there = {at for at in left if (at in {g[:2] for g in gaps}) == sparse}
-            for entries, proofs_ in with_functions(ctx, one, where, workers, there, texts, wanted):
+            capture = functools.partial(log.capture, "strided" if sparse else "ordinary", set(missing))
+            for entries, proofs_ in with_functions(ctx, one, where, workers, there, texts, wanted, capture):
                 evidence.update(proofs_)
                 for e in hooked(entries, hooks):
                     once.setdefault((e["function"], e["hook"], e["header"]), e)
         return _context.by_loop(once.values(), evidence)
 
+    found = log.remembered(ctx, "evis-opt-vec", where, names, work)
+    if not names:
+        return []
     from pare_opt_x86_ext import kernels
-    entries, evidence = _context.together(_context.remembered("evis-opt-vec", lambda: _context.depends(ctx, where), names, work, cache_missing=True))
+    entries, evidence = _context.together(found)
     kernels.write_plan(out / "vec.json", entries)
-    (out / "vec.proofs.json").write_text(json.dumps({"entries": evidence, "loops": []}))
+    (out / "vec.proofs.json").write_text(json.dumps({"entries": evidence, "loops": log.all_rows()}))
     return adapters.from_x86_ext(out / "vec.json", ctx.loops)
 
 
@@ -179,7 +266,7 @@ def worth(scalar, kernel, forks=0):
     return scalar >= (2 if forks else 1.5) * kernel and scalar - kernel >= 4
 
 
-def with_functions(ctx, one, where, workers, there, texts, only):
+def with_functions(ctx, one, where, workers, there, texts, only, capture=None):
     """[(entries, evidence)] of `one.make`, for `planner` or `strided_planner`. `there`: {(function, header)} of the loops that it is asked about, and `texts`
     has the texts of their turns. What is proved of a loop that runs functions is proved here the same way, except for three things:
 
@@ -196,8 +283,7 @@ def with_functions(ctx, one, where, workers, there, texts, only):
             calling[k] = c  # of two with one name none is used: the planners want a single one
 
     def run(some, force=None, **more):
-        entries, evidence, rows = one.make(ctx.contracts, where, workers=workers, only=lambda x: at(x) in some and only(x), force=force, **more, **_context.knowing(one.make, ctx))
-        return entries, evidence, {at(r): r for r in rows}
+        return one.make(ctx.contracts, where, workers=workers, only=lambda x: at(x) in some and only(x), force=force, **more, **_context.knowing(one.make, ctx))
 
     def numbers(r):
         """What the evidence says besides, for `adapters.from_x86_ext`"""
@@ -208,7 +294,10 @@ def with_functions(ctx, one, where, workers, there, texts, only):
 
     out = []
     if rest := there - set(calling):
-        out.append(run(rest)[:2])
+        entries, evidence, rows = run(rest)
+        if capture:
+            capture(rows)
+        out.append((entries, evidence))
     if not calling:
         return out
     packed = {k: min(some) for k in calling if (some := [n for t in texts.get(k, ()) if t and (n := after_slp(turns.Turn(t))) is not None])}
@@ -218,8 +307,13 @@ def with_functions(ctx, one, where, workers, there, texts, only):
     for force in (None, *NARROWER):
         if force is not None and not (some := {k for k, n in left.items() if n > force}):
             continue
-        entries, evidence, rows = run(some, force, turn_of=follow)
+        entries, evidence, attempts = run(some, force, turn_of=follow)
+        rows = {at(r): r for r in attempts}
         good = {k for k, r in rows.items() if not r["why"] and pays(r)}
+        if capture:
+            # Only the last row per key was priced. Never annotate the planner's evidence in place.
+            declined = {id(r) for k, r in rows.items() if not r["why"] and k not in good}
+            capture(({**r, "why": "not cheaper after accounting for calls, spills and SLP"} if id(r) in declined else r for r in attempts), force)
         out.append(named([e for e in entries if at(e) in good], evidence, calling, {k: numbers(rows[k]) for k in good}))
         left = {k: n for k, n in left.items() if k not in good} | ({k: r["lanes"] for k, r in rows.items() if r["why"].startswith("not proved")} if force is None else {})
     return out
@@ -399,28 +493,29 @@ def inside(region, contract, about, text, checker=None):
 # -- the other planners ----------------------------------------------------------------------------------------------------------
 
 def reductions(ctx, survey, workers):
-    where, names = survey / "reduce", []
+    where, names, log = survey / "reduce", [], _Refusals()
     for f in _context.files(where):
         m = json.loads(f.read_text(encoding="utf-8"))
-        hook = m.get("hook") or _context.EARLY
         for x in m.get("loops", ()):
             if "turn" not in x or not x.get("reductions"):
                 continue
-            at = x["function"], hook, x["header"]
+            at = log.site(m, x)
             if any(isinstance(b, dict) for b in m["turns"][x.get("samples", x["turn"])]["blocks"]) and not ctx.refused(*at) or ctx.permits("vec", *at):
                 names.append(at)
-    if not names:
-        return []
+            elif ctx.refused(*at):
+                log.veto("reduction", m, x, "a promise about a value that may be undefined")
 
     def work(missing):
         from pare_opt_x86_ext import proofs, reduce_planner
         proofs.JOBS = workers
         left, found = {(function, header) for function, _, header in missing}, {}
-        for c in reduce_planner.make(ctx.contracts, survey, workers=workers, only=lambda x: (x["function"], x["header"]) in left, **_context.knowing(reduce_planner.make, ctx))[0]:
+        made, _, rows = reduce_planner.make(ctx.contracts, survey, workers=workers, only=lambda x: (x["function"], x["header"]) in left, **_context.knowing(reduce_planner.make, ctx))
+        log.capture("reduction", set(missing), rows)
+        for c in made:
             found.setdefault((c.function, c.plan_hook, c.header_block), []).append(dataclasses.asdict(c))
         return found
 
-    found = _context.remembered("evis-opt-reduce", lambda: _context.depends(ctx, where), names, work, cache_missing=True)
+    found = log.remembered(ctx, "evis-opt-reduce", where, names, work)
     return [ctx.loops.again(candidate(x)) for at in sorted(found) for x in found[at]]
 
 
@@ -472,24 +567,36 @@ def moving():
 def surveyed_by(ctx, survey, family, planner, workers, wanted=lambda x: True, taken=frozenset(), **more):
     """What one of these planners finds in <survey>/vec/<family>, a folder that only a plugin with that pass writes. `wanted`: which loops of the survey count.
     `taken`: (function, hook, header) of loops that nobody has to look at. `more` goes to the planner."""
-    where, names = survey / "vec" / family, []
+    where, names, log = survey / "vec" / family, [], _Refusals()
     for f in _context.files(where):
         m = json.loads(f.read_text(encoding="utf-8"))
-        hook = m.get("hook") or _context.EARLY
-        names += [at for x in m.get("loops", ()) if "turn" in x and wanted(x) and (at := (x["function"], hook, x["header"])) not in taken and allowed(ctx, family, at, m["turns"].get(x["turn"]))]
-    if not names:
-        return []
+        for x in m.get("loops", ()):
+            if "turn" not in x or not wanted(x):
+                continue
+            at = log.site(m, x)
+            if at in taken:
+                continue
+            if allowed(ctx, family, at, m["turns"].get(x["turn"])):
+                names.append(at)
+            elif ctx.refused(*at):
+                log.veto(family, m, x, "a promise about a value that may be undefined")
+            elif family == "walker":
+                log.veto(family, m, x, "no block for the walker")
 
     def work(missing):
         from pare_opt_x86_ext import proofs
         make = importlib.import_module(planner).make
         proofs.JOBS = workers
         left, found = {(function, header) for function, _, header in missing}, {}
-        for c in make(ctx.contracts, where.parent, workers=workers, only=lambda x: (x["function"], x["header"]) in left, **more, **_context.knowing(make, ctx))[0]:
+        made, _, rows = make(ctx.contracts, where.parent, workers=workers, only=lambda x: (x["function"], x["header"]) in left, **more, **_context.knowing(make, ctx))
+        log.capture(family, set(missing), rows)
+        for c in made:
             found.setdefault((c.function, c.plan_hook, c.header_block), []).append(dataclasses.asdict(c))
         return found
 
-    found = _context.remembered(f"evis-opt-{family}", lambda: _context.depends(ctx, where), names, work, cache_missing=True)
+    found = log.remembered(ctx, f"evis-opt-{family}", where, names, work)
+    if not names:
+        return []
     return getattr(adapters, f"from_{family}")([candidate(x) for at in sorted(found) for x in found[at]], ctx.loops)
 
 
