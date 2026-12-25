@@ -15,6 +15,7 @@ import resource
 import shutil
 import statistics
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -84,21 +85,55 @@ exec cc "$@"
 """
 
 
+def write(path, text, mode=0o644):
+    """Write a file in one step. Who reads it at the same time gets the old text or the new one, and never a part. A process that is stopped leaves the old one."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, part = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with open(fd, "w") as f:
+            f.write(text)
+        os.chmod(part, mode)
+        os.replace(part, path)
+    except BaseException:
+        Path(part).unlink(missing_ok=True)
+        raise
+    return path
+
+
+def reread(path, default=None):
+    """The JSON in this file. `default` if there is none, or only the first part of it."""
+    try:
+        return json.loads(Path(path).read_text())
+    except (FileNotFoundError, ValueError):
+        return default
+
+
 def script(name, text):
     """The scripts are written where they are used, since a checkout does not always keep the permission to run them."""
     path = OUT / name
     if not path.exists() or path.read_text() != text:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        part = path.with_name(f"{name}.{os.getpid()}")
-        part.write_text(text)
-        part.chmod(0o755)
-        part.rename(path)
+        write(path, text, 0o755)
     return path
 
 
 def clean():
     """The environment without anything that would steer the plugins, Cargo or rustc."""
     return {k: v for k, v in os.environ.items() if not k.startswith(("PARE_", "CARGO_PROFILE_")) and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER")}
+
+
+@functools.lru_cache(None)
+def compiler():
+    """Which rustc this is. Another one makes other code from the same text."""
+    return output("rustc", "-vV")
+
+
+def output(*command):
+    """What a program prints. An error of it ends this one, with its message."""
+    r = subprocess.run([str(x) for x in command], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode or not r.stdout.strip():
+        raise SystemExit(f"{' '.join(map(str, command))[:300]}: {'exit code %d' % r.returncode if r.returncode else 'printed nothing'}\n{r.stderr[-4000:]}")
+    return r.stdout.strip()
 
 
 def cargo(cwd, mode, target, options=(), verb=("build", "--release", "--locked"), more=(), jobs=1, **env):
@@ -123,7 +158,7 @@ def build(cwd, mode, target, options=(), jobs=1, main="", **env):
     if r.returncode:
         raise SystemExit(f"{target}: build failed\n{r.stderr[-6000:]}")
     row = {"wall": round(wall, 1), "cpu": round(cpu, 1), "said": [x for x in r.stderr.splitlines() if "pare_" in x][:20], "main": main}
-    (Path(target) / "build.json").write_text(json.dumps(row))
+    write(Path(target) / "build.json", json.dumps(row))
     return row
 
 
@@ -131,9 +166,14 @@ def program(target, name):
     return Path(target) / TRIPLE / "release" / name
 
 
+def links(target, name):
+    """The folders with what the linker got for this program. One, if the build is as expected."""
+    return [d for d in sorted((Path(target) / "relink").glob("*")) if d.name == name or d.name.startswith(name + "-")]
+
+
 def relink(target, name, out, *flags):
     """Link the program `name` of a build once more, with more flags for the linker."""
-    kept = [d for d in (Path(target) / "relink").iterdir() if d.name == name or d.name.startswith(name + "-")]
+    kept = links(target, name)
     if len(kept) != 1:
         raise SystemExit(f"{target}: {len(kept)} links of {name} were kept, one was expected")
     args = (kept[0] / "args").read_text().splitlines()
@@ -153,9 +193,11 @@ def pace():
         sum(range(200_000))
         times.append(time.perf_counter() - start)
     path = OUT / "pace.json"
-    best = min(min(times), json.loads(path.read_text()) if path.exists() else 1)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(best))
+    previous = reread(path)
+    best = min(times)
+    if type(previous) in (float, int) and 0 < previous < best:
+        best = previous
+    write(path, json.dumps(best))  # several programs measure at a time, and all read this
     return statistics.median(times) / best
 
 
@@ -171,20 +213,19 @@ def calm(limit=1.35, patience=300):
 def plugin(which):
     """Path of a plugin, built if its source changed. contract, hints and x86_lower are used as they are."""
     if which != "probe":
-        r = subprocess.run(["bash", ROOT / "llvm-plugin" / {"contract": "build.sh"}.get(which, f"build_{which}.sh")], capture_output=True, text=True)
-        if r.returncode:
-            raise SystemExit(r.stderr[-4000:])
-        return str(Path(r.stdout.strip()).resolve())
+        return str(Path(output("bash", ROOT / "llvm-plugin" / {"contract": "build.sh"}.get(which, f"build_{which}.sh"))).resolve(strict=True))
     so, source = OUT / "probe/libpare_probe.so", HERE / "probe.cpp"
     if not so.exists() or so.stat().st_mtime < source.stat().st_mtime:
         so.parent.mkdir(parents=True, exist_ok=True)
-        dev = subprocess.run(["bash", ROOT / "llvm-plugin/fetch_headers.sh"], capture_output=True, text=True, check=True).stdout.strip()
-        root = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, check=True).stdout.strip()
-        lib, = Path(root, "lib").glob("libLLVM.so.*")
+        dev, root = output("bash", ROOT / "llvm-plugin/fetch_headers.sh"), output("rustc", "--print", "sysroot")
+        found = sorted(Path(root, "lib").glob("libLLVM.so.*"))
+        if len(found) != 1:
+            raise SystemExit(f"{root}/lib has {len(found)} files libLLVM.so.*, one was expected")
+        lib, part = found[0], so.with_name(f"{so.name}.{os.getpid()}")  # several builds may find that it is missing
         subprocess.run(["g++", "-std=c++17", "-O1", "-fPIC", "-shared", "-fno-exceptions", "-fno-rtti", "-fvisibility=hidden", "-D_GNU_SOURCE", "-D_GLIBCXX_USE_CXX11_ABI=1", "-D_GLIBCXX_ASSERTIONS",
-                        "-D__STDC_CONSTANT_MACROS", "-D__STDC_FORMAT_MACROS", "-D__STDC_LIMIT_MACROS", "-Wall", "-Wextra", "-isystem", f"{dev}/include", source, "-o", f"{so}.tmp",
+                        "-D__STDC_CONSTANT_MACROS", "-D__STDC_FORMAT_MACROS", "-D__STDC_LIMIT_MACROS", "-Wall", "-Wextra", "-isystem", f"{dev}/include", source, "-o", part,
                         f"-L{root}/lib", f"-l:{lib.name}", "-Wl,--no-undefined", "-Wl,-z,now"], check=True)
-        Path(f"{so}.tmp").rename(so)
+        part.rename(so)
     return str(so)
 
 

@@ -9,7 +9,8 @@ Python and LLVM print most JSON alike, but not all of it, so a plan may not cont
   * integers outside of int64 and uint64. LLVM turns them into doubles
   * half of a surrogate pair. LLVM replaces it with U+FFFD
   * the same key twice in one object
-Every one of these is an error here, when a plan is written and when it is read.
+The structural checks run on both read and write. Reading also checks guard parameters and hint operations against the rules in
+`evis_plan.cpp`. The arbiter can round-trip a version candidate with no loop or guard data. The planner requires complete hints.
 
 These digests find damage and edits. They are no signature: whoever can edit a plan can also compute new digests. `plan_hmac` is one,
 with a key that only the user can read. It is kept next to the plan, in evis_plan.proofs.json, because the plan's own keys are fixed.
@@ -33,6 +34,8 @@ UNNAMED = {"seq_crc32c_step", "seq_subset_scan", "seq_varint_decode"}
 KINDS = {"vec": {"vec_lanes", "vec_copy", "vec_pixel"}, "seq": {k for k in TIE_BREAK if k.startswith("seq_")} | UNNAMED}
 PARSER_VARIANTS = 4  # so many `seq_parser_run` entries may share a loop, if they read the same byte
 KEY_ENV, KEY_FILE = "EVIS_CACHE_KEY", ".config/evis/cache.key"
+PIXEL_MIN = 16  # kPixelMin
+DEEPEST = 64  # brackets inside of each other, as in `Strict::value`
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -47,8 +50,10 @@ def arbiter_block():
 
 # -- one text for one value -------------------------------------------------------------------------------------------------
 
-def _portable(x, at="$"):
+def _portable(x, at="$", deep=0):
     """Raises if Python and LLVM would write this value differently."""
+    if deep > DEEPEST:
+        raise PlanError(f"{at[:80]}: nested too deeply")
     if x is None or x is True or x is False:
         return
     if type(x) is int:
@@ -59,13 +64,13 @@ def _portable(x, at="$"):
             raise PlanError(f"{at}: half of a surrogate pair")
     elif type(x) is list:
         for i, y in enumerate(x):
-            _portable(y, f"{at}[{i}]")
+            _portable(y, f"{at}[{i}]", deep + 1)
     elif type(x) is dict:
         for k, y in x.items():
             if type(k) is not str:
                 raise PlanError(f"{at}: a key that is no text")
             _portable(k, f"{at} key")
-            _portable(y, f"{at}.{k}")
+            _portable(y, f"{at}.{k}", deep + 1)
     else:
         raise PlanError(f"{at}: {type(x).__name__} has no text that both sides agree on")
 
@@ -97,6 +102,8 @@ def entries_of(plan):
 # -- writing ------------------------------------------------------------------------------------------------------------------
 
 def seal(entry):
+    if type(entry) is not dict:
+        raise PlanError(f"an entry that is no object: {entry!r:.80}")
     if not isinstance(entry.get("proof"), str) or not entry["proof"].strip():
         raise PlanError(f"no proof: {entry.get('id') or entry.get('formula')}")
     return {**{k: v for k, v in entry.items() if k != "sha256"}, "sha256": entry_sha256(entry)}
@@ -157,7 +164,7 @@ def _fits(value, want):
     if want is _ANY_TEXT:
         return isinstance(value, str)
     if want is _INT:
-        return type(value) is int
+        return type(value) is int and -2**63 <= value < 2**63  # `getAsInteger` has no more, though a plan may have uint64 elsewhere
     if isinstance(want, tuple):
         return isinstance(value, str) and value in want
     return type(value) is want
@@ -182,11 +189,166 @@ def _bad_params(kind, p):
     return "params: the kernel that widens has no name" if p["copy"] == "widen1to4" and not _fits(p.get("widen"), _TEXT) else None
 
 
+# -- hints: whatever stands in a plan, every operation has to be defined for all inputs -------------------------------------------
+
+_SAME = ("add", "sub", "mul", "and", "or", "xor", "umin", "umax", "smin", "smax", "shl", "lshr", "udiv", "urem")  # two operands as wide as the result
+_TESTS = ("eq", "ult", "ule", "slt", "sle")
+_OPERANDS = {"const": 0, "arg": 0, "value": 0, **dict.fromkeys((*_SAME, *_TESTS), 2), **dict.fromkeys(("zext", "sext", "trunc", "not"), 1), "ite": 3}
+
+
+def _inside(x, end=1 << 31):
+    return type(x) is int and 0 <= x < end
+
+
+def _number(text, width):
+    """A number written as text, if it has no more than so many bits. Else None"""
+    return int(text) if isinstance(text, str) and re.fullmatch(r"[0-9]{1,40}", text) and not int(text) >> width else None
+
+
+def _op_problem(o, blocks, before):
+    """What is wrong with one operation, or None. Then it is added to `before` as (name, width, value of a constant)."""
+    if type(o) is not dict or not isinstance(o.get("op"), str) or o["op"] not in _OPERANDS or not _inside(o.get("w"), 65) or not o["w"]:
+        return "an operation without a known name and a width from 1 to 64"
+    name, w, value = o["op"], o["w"], None
+    if name == "const":
+        value = _number(o.get("v"), w)
+        if value is None:
+            return f"a constant that is no number of {w} bits"
+    elif not _OPERANDS[name]:
+        if not _inside(o.get("at")) or name == "value" and not _inside(o.get("block"), blocks):
+            return f"{name} without its place"
+    else:
+        a = o.get("a")
+        if type(a) is not list or len(a) != _OPERANDS[name] or not all(_inside(x, len(before)) for x in a):
+            return f"{name} needs {_OPERANDS[name]} operands from in front of it"
+        of, last = [before[x][1] for x in a], before[a[-1]]
+        if not (of == [w, w] if name in _SAME else w == 1 and of[0] == of[1] if name in _TESTS else of[0] < w if name in ("zext", "sext") else of[0] > w if name == "trunc"
+                else of == [w] if name == "not" else of == [1, w, w]):
+            return f"{name} of {of} bits cannot have {w}"
+        if name in ("shl", "lshr") and (last[0] != "const" or last[2] >= w) or name in ("udiv", "urem") and (last[0] != "const" or not last[2]):
+            return f"{name} by something for which it has no meaning"
+    before.append((name, w, value))
+    return None
+
+
+def _table_problem(h, blocks):
+    of, values = [], h.get("values")
+    if not _inside(h.get("at")) or not _inside(h.get("w"), 65) or not h["w"]:
+        return "no place and width"
+    if why := _op_problem(h.get("of"), blocks, of):
+        return why
+    if of[0][0] not in ("arg", "value") or of[0][1] > 8:
+        return "its number is no value of 8 bits or less"
+    return None if type(values) is list and len(values) == 1 << of[0][1] and all(_number(v, h["w"]) is not None for v in values) else f"it needs {1 << of[0][1]} values of {h['w']} bits"
+
+
+def _version_problem(h, blocks, compact):
+    ways, guard, ops = h.get("ways"), h.get("guard"), []
+    if type(ways) is not list or not ways or not all(type(x) is dict and _inside(x.get("block"), blocks) and _inside(x.get("to"), blocks) and isinstance(x.get("tests"), str) for x in ways):
+        return "ways without block, to and tests"
+    if len({(x["block"], x["to"]) for x in ways}) != len(ways):
+        return "a way that is closed twice"
+    if type(guard) is not list or not 1 <= len(guard) <= 200:
+        return "a guard of 1 to 200 operations is missing"
+    if compact and all(type(x) is list for x in guard):
+        return None  # positional operations in intermediate hints, never in a plugin plan
+    for x in guard:
+        if why := _op_problem(x, blocks, ops):
+            return f"guard: {why}"
+    if "first" in h and (not _inside(h["first"], len(ops)) or ops[h["first"]][1] != 1):
+        return "first is no test in the guard"
+    return None if ops[-1][1] == 1 else "the guard does not end with a test"
+
+
+def hint_problem(h, blocks, closed, *, compact=False):
+    """What is wrong with one hint for a function of so many blocks, or None. `closed`: the ways that hints before this one have closed. This one adds its own."""
+    if type(h) is not dict:
+        return "not an object"
+    kind, block = h.get("kind"), h.get("block")
+    if not _fits(h.get("id"), _TEXT) or not isinstance(kind, str) or not isinstance(h.get("tests"), str) or type(h.get("requires")) is not list:
+        return "id, kind, tests or requires is missing"
+    if not _inside(block, blocks):
+        return f"block {block!r} of {blocks}"
+    if h["requires"] != (["guard"] if kind == "version" else []):
+        return f"requires {h['requires']!r}"
+    if (kind == "version" or "loop" in h) and not (type(h.get("loop")) is dict and _inside(h["loop"].get("header"), blocks) and _inside(h["loop"].get("depth")) and h["loop"]["depth"]):
+        return "loop without header and depth"
+    if kind == "edge":
+        if not _inside(h.get("to"), blocks):
+            return f"to {h.get('to')!r} of {blocks}"
+        if (block, h["to"]) in closed:
+            return "a way that is closed twice"
+        closed.add((block, h["to"]))
+        return None
+    if kind == "bit":
+        return None if _inside(h.get("at")) and type(h.get("value")) is bool else "no place and value"
+    if kind == "table":
+        return _table_problem(h, blocks)
+    if kind == "version":
+        return _version_problem(h, blocks, compact)
+    return f"no such kind: {kind}"
+
+
+# -- entries ----------------------------------------------------------------------------------------------------------------------
+
+def _guards_refused(e):
+    a = e["noalias"]
+    return [] if all(map(_inside, a)) and len(set(a)) == len(a) else ["noalias is not a list of parameters"]
+
+
+def _hints_problems(e):
+    if not all(type(h) is dict and _fits(h.get("id"), _TEXT) and _fits(h.get("kind"), _TEXT) and type(h.get("block")) is int for h in e["hints"]):
+        return ["a hint without id, kind or block"]
+    return [] if e["hints"] else ["no hints"]
+
+
+def _hints_refused(e):
+    if not _inside(e["blocks"]) or not e["blocks"]:
+        return ["blocks is not the number of blocks of a function"]
+    out, closed = [], set()
+    for h in e["hints"]:
+        # A bare arbiter candidate has no payload. Once any version field is present, validate the entire operation.
+        if (h["kind"] == "version" and not {"loop", "ways", "guard", "first"}.intersection(h)
+                and _inside(h["block"], e["blocks"]) and isinstance(h.get("tests"), str) and h.get("requires") == ["guard"]):
+            continue
+        if why := hint_problem(h, e["blocks"], closed):
+            out.append(f"hint {h['id']}: {why}")
+    return out
+
+
+def _pixel_problems(e):
+    return [] if e["min"] >= PIXEL_MIN else [f"min is less than {PIXEL_MIN}"]
+
+
+def _lowering_problems(e):
+    if e["kind"] not in KINDS[e["engine"]]:
+        return [f"engine {e['engine']} has no kind {e['kind']}"]
+    return [why] if (why := _bad_params(e["kind"], e["params"])) else []
+
+
+def _slp_problems(e):
+    out, widths = [], e["widths"]
+    if e["ir_sha256"] and not _fits(e["ir_sha256"], _HASH):
+        out.append("ir_sha256 is neither empty nor 64 hex digits")
+    if not all(type(w) is int and w in (32, 64) for w in widths) or len(set(widths)) != len(widths):
+        return [*out, "widths is not made of 32 and 64"]
+    if e["mode"] != (mode := "_".join(["suppress", *map(str, sorted(widths))]) if widths else "nothing"):
+        out.append(f"mode does not go with widths, that would be {mode}")
+    return out
+
+
+# What a section asks for besides the FIELDS, once these are right
+FURTHER = {"stage1_hints": _hints_problems, "pixel_kernels": _pixel_problems, "stage2_lowering": _lowering_problems, "stage3_anti_slp": _slp_problems}
+# What evis_plan.cpp asks for on top of that. Tests write plans that break these rules, to see what the plugin does with them, so only `refused` and `read_plan` look
+REFUSED = {"stage0_clang_guards": _guards_refused, "stage1_hints": _hints_refused}
+
+
 def _entry_problems(section, e):
     if type(e) is not dict:
         return ["not an object"]
     out = [f"{k} is not {want if isinstance(want, str) else want.__name__ if isinstance(want, type) else 'one of ' + ', '.join(want)}" if k in e else f"{k} is missing"
            for k, want in FIELDS[section].items() if not _fits(e.get(k), want)]
+    out += [f"{k} belongs to {other}" for k in e if isinstance(k, str) and k not in FIELDS[section] for other in [next((s for s in SECTIONS if k in FIELDS[s]), None)] if other]
     if not _fits(e.get("proof"), _TEXT):
         out.append("no proof")
     if not _fits(e.get("sha256"), _HASH):
@@ -197,19 +359,20 @@ def _entry_problems(section, e):
                 out.append("sha256 does not match: the entry was changed")
         except PlanError as why:
             out.append(str(why))
-    if section == "stage2_lowering" and not out and e["kind"] not in KINDS[e["engine"]]:
-        out.append(f"engine {e['engine']} has no kind {e['kind']}")
-    if section == "stage2_lowering" and not out and (why := _bad_params(e["kind"], e["params"])):
-        out.append(why)
-    if section == "stage1_hints" and not out and not (e["hints"] and all(type(h) is dict and _fits(h.get("id"), _TEXT) and _fits(h.get("kind"), _TEXT) and type(h.get("block")) is int for h in e["hints"])):
-        out.append("a hint without id, kind or block")
-    return out
+    return out or FURTHER.get(section, lambda e: [])(e)
 
 
 def verify_plan(plan):
     """(whether the plan may be used, everything that is wrong with it). Never raises. One problem anywhere spoils the whole plan."""
     if type(plan) is not dict:
         return False, ["the plan is not an object"]
+    level = [plan]
+    for _ in range(DEEPEST + 1):
+        if not level:
+            break
+        level = [y for x in level if type(x) in (dict, list) for y in (x.values() if type(x) is dict else x)]
+    if level:
+        return False, ["nested too deeply"]
     out = []
     want = {"schema", "version", "digests", "arbiter", *SECTIONS}
     if missing := sorted(want - set(plan)):
@@ -232,19 +395,28 @@ def verify_plan(plan):
             out.append(f"{s} is not a list")
             whole = False
             continue
-        seen = set()
+        seen, formulas = set(), set()
         for i, e in enumerate(plan[s]):
             name = f"{s}[{i}]" + (f" {e['id']}" if type(e) is dict and isinstance(e.get("id"), str) else "")
             out += [f"{name}: {why}" for why in _entry_problems(s, e)]
-            whole = whole and type(e) is dict and isinstance(e.get("sha256"), str)
+            whole = whole and type(e) is dict and _fits(e.get("sha256"), _HASH)
             if type(e) is dict and isinstance(e.get("id"), str):
                 if e["id"] in seen:
                     out.append(f"{name}: this id is used twice")
                 seen.add(e["id"])
+            if s == "pixel_kernels" and type(e) is dict and isinstance(e.get("formula"), str):
+                if e["formula"] in formulas:
+                    out.append(f"{name}: a second kernel for the same formula")
+                formulas.add(e["formula"])
     if whole and digests:
         if plan_sha256(digests["vec_source"], digests["seq_kernels"], [e["sha256"] for _, _, e in entries_of(plan)]) != digests["plan_sha256"]:
             out.append("plan_sha256 does not match: an entry, their order or a kernel digest was changed")
     return not out, out
+
+
+def refused(plan):
+    """What the plugin does not like about a plan that is right for `verify_plan`: single hints and parameters. It then takes nothing of the whole plan."""
+    return [f"{s}[{i}] {e['id']}: {why}" for s, look in REFUSED.items() for i, e in enumerate(plan[s]) for why in look(e)]
 
 
 def _once(pairs):
@@ -261,17 +433,22 @@ def _no_number(text):
 def parse_plan(text):
     """The object in a plan file, checked for what a dict could no longer show. `verify_plan` has to follow."""
     try:
-        return json.loads(text, object_pairs_hook=_once, parse_constant=_no_number)
-    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as e:
+        # As text: from bytes Python would also guess UTF-16 and UTF-32, which the plugin does not read
+        return json.loads(text if isinstance(text, str) else bytes(text).decode("utf-8"), object_pairs_hook=_once, parse_constant=_no_number)
+    except PlanError:
+        raise
+    except (ValueError, RecursionError) as e:  # also a number of more than 4300 digits
         raise PlanError(f"not JSON: {e}") from e
 
 
 def read_plan(path):
     """A plan that was verified. Raises `PlanError` or `OSError`."""
-    plan = parse_plan(Path(path).read_bytes())
-    ok, problems = verify_plan(plan)
-    if not ok:
-        raise PlanError("; ".join(problems[:5]))
+    try:
+        plan = parse_plan(Path(path).read_bytes())
+    except PlanError as why:
+        raise PlanError(f"{path}: {why}") from why
+    if problems := verify_plan(plan)[1] or refused(plan):
+        raise PlanError(f"{path}: {'; '.join(problems[:5])}{f' and {len(problems) - 5} more' if len(problems) > 5 else ''}")
     return plan
 
 

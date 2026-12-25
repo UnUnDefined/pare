@@ -12,7 +12,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from evis_opt import _context, adapters
+from evis_opt import _context, adapters, plan_schema
 from evis_opt.types import OptCandidate
 
 KINDS = ("edge", "bit", "table", "version")
@@ -25,7 +25,11 @@ def candidates(contracts, survey, workers=1):
     if _context.files(survey / "hints", "record-*.jsonl"):
         from pare_opt_hints import planner
         records = planner.read_records(survey / "hints")
-    return [*stage1(ctx, survey, records, workers), *anti_slp(ctx, {**{(f, r.get("hook") or _context.EARLY): r["fingerprint"] for (_, f), r in records.items()}, **_context.fp_index(survey)})]
+    prints = {}
+    for (_, f), r in records.items():  # A function in two modules may have two. Not the last one of them: which one that is depends on the names of the files
+        at = f, r.get("hook") or _context.EARLY
+        prints[at] = min(prints.get(at, r["fingerprint"]), r["fingerprint"])
+    return [*stage1(ctx, survey, records, workers), *anti_slp(ctx, {**prints, **_context.fp_index(survey)})]
 
 
 # -- stage 1 --------------------------------------------------------------------------------------------------------------------
@@ -48,7 +52,7 @@ def stage1(ctx, survey, records, workers):
     found = _context.remembered("evis-opt-hints", lambda: _context.depends(ctx, survey / "hints"), names, work, whole=lambda: not late, cache_missing=True, late=lambda: late)
     functions = []
     for k, f in found.items():
-        if hints := complete(f, records[k]):
+        if hints := complete(f, records[k], for_plugin=True):
             functions.append({**f, "hook": f.get("hook") or records[k].get("hook") or _context.EARLY, "hints": hints})
     if not functions:
         return []
@@ -58,32 +62,18 @@ def stage1(ctx, survey, records, workers):
         return adapters.from_hints(plan, ctx.loops)
 
 
-def complete(f, record):
-    """The hints of a function with all that evis_plan.cpp asks for (`hintItems`). One that has no place in the function is left out, with a word."""
-    out, ways, blocks = [], set(), f["blocks"]
-    inside = lambda x, end=1 << 31: type(x) is int and 0 <= x < end  # noqa: E731
+def complete(f, record, *, for_plugin=False):
+    """Fill in missing fields and omit invalid hints. Only intermediate hints can use positional guard operations."""
+    out, closed, blocks = [], set(), f["blocks"]
     for h in f["hints"]:
-        kind, block = h.get("kind"), h.get("block")
-        if ok := kind in KINDS and inside(block, blocks) and isinstance(h.get("id"), str) and bool(h["id"].strip()):
-            h = {"requires": ["guard"] if kind == "version" else [], **h}
-            if not isinstance(h.get("tests"), str):
+        if isinstance(h, dict):
+            block, h = h.get("block"), {"requires": ["guard"] if h.get("kind") == "version" else [], **h}
+            if not isinstance(h.get("tests"), str) and type(block) is int and 0 <= block < len(record["blocks"]):
                 h["tests"] = record["blocks"][block].get("tests") or ""
-            ok = h["requires"] == (["guard"] if kind == "version" else [])
-        if ok and kind == "edge":
-            ok = inside(h.get("to"), blocks) and (block, h["to"]) not in ways
-            ways.add((block, h.get("to")))
-        elif ok and kind == "bit":
-            ok = inside(h.get("at")) and type(h.get("value")) is bool
-        elif ok and kind == "table":
-            ok = inside(h.get("at")) and inside(h.get("w"), 65) and h["w"] > 0 and isinstance(h.get("of"), dict) and isinstance(h.get("values"), list)
-        elif ok:
-            ok = isinstance(h.get("loop"), dict) and bool(h.get("ways")) and 1 <= len(h.get("guard") or ()) <= 200
-        if ok and "loop" in h:
-            ok = isinstance(h["loop"], dict) and inside(h["loop"].get("header"), blocks) and inside(h["loop"].get("depth")) and h["loop"]["depth"] > 0
-        if ok:
-            out.append(h)
+        if why := plan_schema.hint_problem(h, blocks, closed, compact=not for_plugin):
+            _context.note(f"a hint for {f['function']} is left out, the plugin would not read it: {why}: {json.dumps(h, sort_keys=True)[:200]}")
         else:
-            _context.note(f"a hint for {f['function']} is left out, the plugin would not read it: {json.dumps(h, sort_keys=True)[:200]}")
+            out.append(h)
     return out
 
 

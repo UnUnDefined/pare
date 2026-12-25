@@ -42,7 +42,7 @@ if str(ROOT / "tools") not in sys.path:
 import z3 as z  # noqa: E402
 from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import laws, region as regions, schema, strict, verify  # noqa: E402
-from pare_x86_core import solver  # noqa: E402
+from pare_x86_core import cache, solver  # noqa: E402
 
 MIN_TURNS, GUARD_TURNS = 32, 1 << 40  # as in the plugin. If these ever differ from it, a proof fails or gets slow, nothing worse
 MAX_TURNS = 1 << 41
@@ -99,13 +99,13 @@ def lemmas():
 
 
 def ensure():
-    """The lemmas, once for this text of them. Later runs find the answer on disk."""
-    text = "".join(map(inspect.getsource, (apart, conflict, lemmas)))
+    """The lemmas, once for this text of them and these solvers. Later runs find the answer on disk."""
+    text = "".join([solver.solver_versions(), *map(inspect.getsource, (apart, conflict, lemmas))])
     seen = ROOT / "target/pare-clang/lemmas" / hashlib.sha256(text.encode()).hexdigest()
     if not seen.exists():
         rows = lemmas()
         seen.parent.mkdir(parents=True, exist_ok=True)
-        seen.write_text("".join(f"{'proved' if p else 'refuted'} {name}\n" for name, p, _ in rows))
+        cache.publish(seen, "".join(f"{'proved' if p else 'refuted'} {name}\n" for name, p, _ in rows).encode())
 
 
 # -- one loop -------------------------------------------------------------------------------------------------------------
@@ -493,7 +493,7 @@ def prove(entry, contracts):
 
 def write_plan(path, module, loops):
     text = module + "\n" + "".join(" ".join([x["id"], x["digest"], x["proof"], *map(str, x["noalias"])]) + "\n" for x in loops)
-    Path(path).write_text(json.dumps({"version": 1, "module": module, "digest": hashlib.sha256(text.encode()).hexdigest(), "loops": loops}, indent=1))
+    cache.publish(Path(path), json.dumps({"version": 1, "module": module, "digest": hashlib.sha256(text.encode()).hexdigest(), "loops": loops}, indent=1).encode())
 
 
 def make(draft, folder, plan):

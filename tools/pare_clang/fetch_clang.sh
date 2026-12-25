@@ -25,6 +25,7 @@ mkdir -p "$DEST/dl"
 TAR=${PARE_CLANG_TARBALL:-$DEST/dl/$NAME.tar.xz}
 if [ ! -f "$TAR" ]; then
   curl -fL --retry 5 -C - -sS -o "$TAR.part" "$URL" >&2
+  echo "$SHA256  $TAR.part" | sha256sum -c --quiet - >&2 || { rm -f "$TAR.part"; echo "fetch_clang: the download was damaged and is removed, start again" >&2; exit 1; }
   mv "$TAR.part" "$TAR"
 fi
 echo "$SHA256  $TAR" | sha256sum -c - >&2

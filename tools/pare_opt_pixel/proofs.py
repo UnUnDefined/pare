@@ -27,14 +27,18 @@ the same as a source), the calling convention, and the semantics in `x86sem.py`.
 import argparse
 import ctypes
 import dataclasses
+import functools
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import math
 import random
 import re
+import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -182,14 +186,15 @@ class Lemmas:
 
     def __init__(self, plan, fits=None):
         self.plan, self.rows = plan, {}
-        self.r = refit.Refit()  # finds the same lanes again
-        self.fits = dict(plan.fits)
-        self.r.fits = self.fits
-        if fits:
-            self.fits.update(fits)
+        self.fits = {**dict(plan.fits), **(fits or {})}
+        self.r = refit.Refit(self.fits)  # finds the same lanes again
 
     def claim(self, kind, what, hyps, goal):
-        self.rows.setdefault((kind, str(what)), conj(*hyps, z.Not(goal)))
+        """The same claim twice is one. Another one under a name that is taken gets a number: nothing that has to be proved is left out."""
+        query, name, n = conj(*hyps, z.Not(goal)), str(what), 1
+        while not z.eq(self.rows.setdefault((kind, name), query), query):
+            n += 1
+            name = f"{what} ({n})"
 
     def apart(self, f):
         """(atom -> 32 bits, lanes that are known, what may be taken for granted) with a fresh value for each atom of f"""
@@ -301,7 +306,7 @@ class Lemmas:
         # Modulo 2^16. The interval of the floor says which number it is.
         whole, m = 1 << (15 if core.name == "mulhrs" else 16), core.k[0]
         v2, less = z.BitVec("v", 48), k - p * d
-        if whole % d == 0 and m << l == whole // d * less:
+        if whole % d == 0 and m << l == whole // d * less and not chain and self.steps_alike(f.c, o * less + (d // 2 if core.name == "mulhrs" else 0) + q * d, d, (lo * less, hi * less)):
             # The multiplier is not an approximation: the product is a = less * v, times a power of two. Then multiplying and shifting are apart:
             # what is multiplied are identities of two terms, and the lemma about the shifts has a fresh a.
             shifted = lambda a: a * bv(whole // d, 32) + bv(o * (m << l), 32)  # noqa: E731
@@ -316,6 +321,12 @@ class Lemmas:
         else:
             self.claim("sum", F, own, lane(x.core, dict(start)) + extract(15, 0, v32 * bv(p, 32)) + bv(q, 16) == extract(15, 0, divided(v32 * bv(k, 32) + bv(f.c, 32), d)))
         self.claim("range", f"{F} from one input", [within(v2, (lo, hi))], within(times(v2, k) + bv(f.c, 48), (-(1 << 31), (1 << 31) - 1)))
+
+    @staticmethod
+    def steps_alike(c, e, d, span):
+        """floor((a + c) / d) = floor((a + e) / d) for all a between the two ends. If not, it may still be so for the multiples of a factor, and a lemma with a fresh a is false."""
+        (lo, hi), (c, e) = sorted(span), sorted((c, e))
+        return c == e or -(-(lo + c + 1) // d) > (hi + e) // d  # no multiple of d in what lies between a + c and a + e
 
     def clamp(self, a, x, kind=None):
         """The lane x is clamp(form). With `kind`, it is so after it was packed into an output of that kind."""
@@ -421,8 +432,18 @@ json.dump(out, sys.stdout)
 def ask(queries, budget_ms=20000):
     """[(name, Bitwuzla's answer, Z3's answer, seconds of each)]"""
     texts = solver.as_text(queries)
-    out, _ = solver.in_child(_CLOCK, json.dumps(texts).encode(), "solver", (str(budget_ms),), timeout=60 + 3 * len(texts) * budget_ms / 1000)
-    return [tuple(r) for r in json.loads(out)]
+    try:
+        out, _ = solver.in_child(_CLOCK, json.dumps(texts).encode(), "solver", (str(budget_ms),), timeout=60 + 3 * len(texts) * budget_ms / 1000)
+    except subprocess.TimeoutExpired as late:  # the solvers read a query without looking at their clock
+        raise solver.Reject(f"no answers to {len(texts)} queries after {late.timeout:.0f} s") from late
+    try:
+        rows = json.loads(out)
+    except ValueError as why:
+        raise solver.Reject("the solver returned invalid JSON") from why
+    require(isinstance(rows, list) and len(rows) == len(texts) and
+            all(isinstance(r, list) and len(r) == 5 and r[0] == name and all(type(t) in (int, float) and 0 <= t < math.inf for t in r[3:])
+                for r, (name, _) in zip(rows, texts)), "the answers are not those to the questions")
+    return [tuple(r) for r in rows]
 
 
 def failures(rows):
@@ -613,8 +634,7 @@ def changed(x, old, new):
 def spoiled(plan, limit=100):
     """(what, floor, wrong fit): every constant of every fit, off by one. Those that are still right on all inputs, because the
     constant had some room, are taken to the edge of their interval and one beyond."""
-    out, r = [], refit.Refit()
-    r.fits = dict(plan.fits)
+    out, r = [], refit.Refit(dict(plan.fits))
     for F, x in plan.fits:
         ops, stack = [], [x.core]
         skip = {r.fits[a].core if isinstance(a, Floor) else r.atom(a) for a, _ in F.form.terms}  # these have lemmas of their own
@@ -730,21 +750,73 @@ _FILES = b"".join(hashlib.sha256(f.read_bytes()).digest() for f in  # read when 
                   (_HERE / "refit.py", _HERE / "codegen.py", _HERE / "proofs.py", *sorted((ROOT / "tools/pare_x86_core").glob("*.py")), ROOT / "tools/pare_x86_audit/binary_check.py"))
 
 
+_PLAIN = (type(None), type(...), bool, int, float, complex, str, bytes)
+
+
+def _made_of(x, above=()):
+    """What a rule is made of, as text that is the same in every process: its code, what it was given when it was made, its defaults. Never an address."""
+    if isinstance(x, _PLAIN):
+        return repr(x)
+    if id(x) in above:
+        return f"above {len(above) - above.index(id(x))}"
+    more = lambda y: _made_of(y, (*above, id(x)))  # noqa: E731
+    if isinstance(x, types.CodeType):
+        return more((x.co_name, x.co_code, x.co_exceptiontable, x.co_flags, x.co_argcount, x.co_kwonlyargcount, x.co_names, x.co_varnames, x.co_freevars, x.co_cellvars, x.co_consts))
+    if isinstance(x, types.FunctionType):
+        return f"function {x.__module__} {x.__qualname__} " + more((x.__code__, tuple(c.cell_contents for c in x.__closure__ or ()), x.__defaults__, x.__kwdefaults__))
+    if isinstance(x, functools.partial):
+        return "partial " + more((x.func, x.args, x.keywords))
+    if isinstance(x, (tuple, list)):
+        return f"{type(x).__name__}({', '.join(map(more, x))})"
+    if isinstance(x, (set, frozenset)):
+        return f"set({', '.join(sorted(map(more, x)))})"
+    if isinstance(x, dict):
+        return f"dict({', '.join(sorted(more(k) + ': ' + more(v) for k, v in x.items()))})"
+    if isinstance(x, types.ModuleType):
+        return f"module {x.__name__}"
+    if isinstance(x, (type, types.BuiltinFunctionType)):
+        return f"{type(x).__name__} {x.__module__} {x.__qualname__}"
+    if isinstance(x, types.MethodType):
+        return "method " + more((x.__func__, x.__self__))
+    if z.is_expr(x):
+        return f"term {x.sexpr()}"
+    if hasattr(x, "__dict__"):
+        return f"object {type(x).__module__} {type(x).__qualname__} " + more(vars(x))
+    raise TypeError(f"a rule that is made of a {type(x).__name__}")
+
+
+def rules_digest():
+    """What all instructions mean, right now: each rule in `X._EXEC` with what it was made from, and the functions of `x86sem` that they call. The files alone do not say it,
+    because anybody may put another rule there while the program runs. The decoder says which rule an instruction gets, so its version is in it too."""
+    rules = sorted(f"{X.MNEMONIC.get(m, m)} {_made_of(f)}" for m, f in X._EXEC.items())
+    helpers = sorted(f"{name} {_made_of(f)}" for name, f in vars(X).items() if isinstance(f, types.FunctionType))
+    return hashlib.sha256("\n".join([f"iced_x86 {importlib.metadata.version('iced-x86')}", *rules, *helpers]).encode()).hexdigest()
+
+
+@functools.lru_cache(None)
+def _assembler():
+    """The kernels are proved as the bytes that this program makes of their text"""
+    return subprocess.run(["as", "--version"], capture_output=True, text=True, check=True).stdout.split("\n")[0]
+
+
 def key(text):
     """What a proof depends on"""
-    return hashlib.sha256(_FILES + text.encode()).hexdigest()
+    return hashlib.sha256(_FILES + f"{rules_digest()}\n{_assembler()}\n{text}".encode()).hexdigest()
 
 
 def prove(plan, code=None):
     """{"proved", "why", "outputs": seconds of both solvers for the lemmas of each output, "walk": seconds, "queries"}"""
     code = code or codegen.generate(plan)
+    require(code.plan == plan, "the code of another plan")  # its machine code would be compared with other lanes than the lemmas are about
     lemmas = Lemmas(plan)
     asked, per = [], []
     for i in range(len(plan.lanes)):
         q = lemmas.queries(i)
+        require(q, f"output {i} has no lemmas")
         per.append(len(q))
         asked += [(f"{i} {name}", x) for name, x in q]
     walk = Walk(code).queries()
+    require(per and walk, "there is nothing to prove")
     rows = ask(asked + walk)
     out, at = [], 0
     for n in per:
@@ -824,7 +896,9 @@ def main(argv):
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("kernels", nargs="*")
     a.add_argument("--model", action="store_true")
-    a = a.parse_args(argv)
+    p, a = a, a.parse_args(argv)
+    if not a.kernels and not a.model:
+        p.error("a formula, or --model")
     good, codes = True, []
     for text in a.kernels:
         plan = refit.refit(refit.parse_kernel(text))

@@ -179,25 +179,34 @@ def parse(text):
         m = _TOKEN.match(text, at)
         return m and m[1]
 
-    def sum_():
-        c, terms = int(take()), []
+    def number():
+        t = take()
+        need(t.lstrip("-").isdigit(), f"not a formula: {t!r} is not a number")
+        return int(t)
+
+    def sum_(deep=0):
+        need(deep < 50, "not a formula: too many brackets inside of each other")
+        c, terms = number(), []
         while peek() == "+ ":
             take()
             k, t = take(), take()
             need(k[-1] == "*", "not a formula: a factor is missing")
             if t == "[":
-                f = sum_()
+                f = sum_(deep + 1)
                 end = take()
                 need(end[:2] == "]/", "not a formula: ']/d' is missing")
+                need(int(end[2:]) > 1, "not a formula: a division by less than 2")
                 a = Floor(f, int(end[2:]))
             elif t == "<":
-                f = sum_()
-                need(take() == "|", "not a formula")
-                lo = int(take())
-                need(take() == "|", "not a formula")
-                a = Clamp(f, lo, int(take()))
-                need(take() == ">", "not a formula")
+                f = sum_(deep + 1)
+                need(take() == "|", "not a formula: the lower bound is missing")
+                lo = number()
+                need(take() == "|", "not a formula: the upper bound is missing")
+                a = Clamp(f, lo, number())
+                need(take() == ">", "not a formula: '>' is missing")
+                need(a.lo <= a.hi, "not a formula: a clamp with its bounds the wrong way round")
             else:
+                need(":" in t, f"not a formula: {t!r} is no input")
                 kind, _, place = t.partition(":")
                 g, _, i = place.partition(".")
                 a = Var(int(g), int(i), kind)
@@ -414,19 +423,28 @@ def canonical(sources, targets, outputs):
 
 
 def parse_kernel(text):
+    """The inverse of str() for a kernel. It has a formula for every element of its targets, and the formulas read nothing that its sources do not have."""
+    need(isinstance(text, str), "not a formula: expected text")
+    limit = sys.get_int_max_str_digits()
+    if limit:
+        need(not re.search(rf"\d{{{limit + 1}}}", text), "not a formula: too many digits in a number")
     head, *rows = text.split(" ; ")
     left, _, right = head.partition(" -> ")
 
     def side(t):
-        m = re.fullmatch(r"(u8|i16)\*(-?\d+)\[([\d,]+)\]", t)
+        m = re.fullmatch(r"(u8|i16)\*(-?\d+)\[(\d+(?:,\d+)*)\]", t)
         need(m, f"not a pointer: {t!r}")
         return Side(m[1], int(m[2]), tuple(map(int, m[3].split(","))))
     out = []
     for r in rows:
-        place, _, f = r.partition(" = ")
-        g, _, i = place.partition(".")
-        out.append(((int(g), int(i)), parse(f)))
+        m = re.match(r"(\d+)\.(\d+) = ", r)
+        need(m, f"not an output: {r[:40]!r}")
+        out.append(((int(m[1]), int(m[2])), parse(r[m.end():])))
     k = Kernel(tuple(map(side, left.split())), tuple(map(side, right.split())), tuple(out))
+    need(all(list(s.at) == sorted(set(s.at)) for s in (*k.sources, *k.targets)), "the elements of a pointer are not in order")
+    need([p for p, _ in k.outputs] == [(g, i) for g, t in enumerate(k.targets) for i in t.at], "the outputs are not the elements of the targets")
+    for v in {v for _, f in k.outputs for v in f.vars}:
+        need(v.group < len(k.sources) and v.kind == k.sources[v.group].kind and v.at in k.sources[v.group].at, f"no source has {v}")
     need(str(k) == text, "the text is not in its one spelling")
     return k
 
@@ -816,10 +834,11 @@ class Fit:
 
 
 class Refit:
-    """Lanes for the outputs of a kernel."""
+    """Lanes for the outputs of a kernel. `fits`: those of a plan, to get the same lanes again."""
 
-    def __init__(self):
-        self.fits, self.lanes = {}, {}
+    def __init__(self, fits=None):
+        self.fits, self.lanes = {} if fits is None else fits, {}
+        self.settled = set(self.fits)  # floors that some lane has already. Another fit for one of them would leave that lane without its lemmas
 
     # one input: floor(k x + c, d) for all x of an interval
 
@@ -1018,11 +1037,11 @@ class Refit:
         for a, k in f.terms:
             if isinstance(a, Floor):
                 x = self.fit(a)
-                if x.how in ("madd", "split") and sums.c and k == 1:  # the constant goes along with the one that rounds
+                if x.how in ("madd", "split") and sums.c and k == 1 and a not in self.settled:  # the constant goes along with the one that rounds
                     more = min(self.several(Floor(a.form.plus(Form(sums.c * a.d)), a.d)), key=lambda x: x.core.cost, default=None)
                     if more and more.core.cost <= x.core.cost:
-                        x, sums = more, Form(0, sums.terms)
-                        self.fits[a] = Fit(x.how, x.extra.plus(Form(-f.c)), x.core, x.free)
+                        x = self.fits[a] = dataclasses.replace(more, extra=more.extra.plus(Form(-sums.c)))
+                self.settled.add(a)
                 sums = sums.plus(x.extra, k)
                 cores.append((x.core, k))
             else:

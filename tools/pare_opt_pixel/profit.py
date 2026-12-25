@@ -10,17 +10,18 @@ plugin and a plan that has all kernels, so that the checks in front of a kernel 
 time. Every program is linked with its functions in three orders. The answer for a kernel is the smallest tested number
 of turns from which it wins by GAIN at every tested number, or None.
 
-Results are kept in target/pare-x86-pixel/profit by a key over the formula, the code, the processor and this file."""
-import ctypes
+Results are kept in target/pare-x86-pixel/profit by a key over the formula, the code, the processor, rustc and all files that have a say:
+this one, bench.py with the flags, and the source of the plugin, whose checks in front of a kernel are part of the time."""
 import hashlib
 import json
+import platform
 import re
-import shutil
 import statistics
-import subprocess
+import tempfile
 from pathlib import Path
 
 from pare_opt_pixel import bench, planner, refit
+from pare_x86_core import cache
 
 TURNS = (16, 24, 32, 48, 64, 96, 128, 200, 256, 500, 1000, 4000)
 GAIN = 1.05
@@ -88,9 +89,12 @@ def program(kernels):
 
 def measure(entries, cpu):
     """[{"turns": {n: (ns by LLVM, ns with the kernel)}, "least": n or None, "why": ...}] for entries of a plan"""
-    folder = CACHE / f"work-{ctypes.CDLL(None).getpid()}"
-    shutil.rmtree(folder, ignore_errors=True)
-    folder.mkdir(parents=True)
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="work-", dir=CACHE) as folder:
+        return measured(entries, cpu, Path(folder))
+
+
+def measured(entries, cpu, folder):
     lib, main = program([refit.parse_kernel(e["formula"]) for e in entries])
     (folder / "loops.rs").write_text(lib)
     (folder / "main.rs").write_text(main)
@@ -123,20 +127,36 @@ def measure(entries, cpu):
             least = n
         out.append({"formula": entries[j]["formula"], "cpu": cpu, "turns": rows, "least": least if j in has else None,
                     "why": "the plain loop for this formula did not get the kernel, so nothing was measured" if j not in has else None if least else "LLVM's own code is as fast"})
-    shutil.rmtree(folder)
     return out
 
 
 def processor():
-    return re.search(r"model name\s*:\s*(.+)", Path("/proc/cpuinfo").read_text())[1]
+    m = re.search(r"model name\s*:\s*(.+)", Path("/proc/cpuinfo").read_text())
+    return m[1] if m else f"{platform.machine()} without a name"
+
+
+def files():
+    """One hash over all files that have a say in a measurement"""
+    plugin = bench.ROOT / "llvm-plugin"
+    return hashlib.sha256(b"".join(hashlib.sha256(f.read_bytes()).digest() for f in (Path(__file__), Path(bench.__file__), plugin / "pare_x86_pixel.cpp", plugin / "build_x86_pixel.sh"))).hexdigest()
+
+
+def known(path):
+    """What was measured before, or None. The first part of a file is nothing."""
+    try:
+        return json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return None
 
 
 def least(entries, cpu):
     """{formula: record of `measure`}, from the cache where it is there"""
-    tag = f"{cpu} {processor()} {subprocess.run(['rustc', '-V'], capture_output=True, text=True).stdout}{Path(__file__).read_text()}"
+    tag = f"{cpu} {processor()} {bench.run(['rustc', '-V']).stdout}{files()}"
     file = {e["formula"]: CACHE / f"{hashlib.sha256(chr(10).join([tag, e['formula'], e['asm']]).encode()).hexdigest()}.json" for e in entries}
-    new = [e for e in entries if not file[e["formula"]].exists()]
-    CACHE.mkdir(parents=True, exist_ok=True)
+    out = {t: known(f) for t, f in file.items()}
+    new = [e for e in entries if out[e["formula"]] is None]
     for e, r in zip(new, measure(new, cpu) if new else []):
-        file[e["formula"]].write_text(json.dumps(r, indent=1))
-    return {t: json.loads(f.read_text()) for t, f in file.items()}
+        text = json.dumps(r, indent=1)
+        cache.publish(file[e["formula"]], text.encode())
+        out[e["formula"]] = json.loads(text)
+    return out

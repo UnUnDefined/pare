@@ -19,6 +19,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -169,9 +170,34 @@ def files(folder, pattern="*.json"):
     return sorted(Path(folder).glob(pattern)) if Path(folder).is_dir() else []
 
 
+def parsed(text, path, line=None):
+    """The value of a JSON text. What is wrong with it is said with the name of the file: a compiler that was stopped leaves half a line."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as why:
+        raise json.JSONDecodeError(f"{path}{f', line {line}' if line else ''} is damaged, or not complete: {why.msg}", why.doc, why.pos) from None
+
+
+def read(path):
+    """The value in a .json file"""
+    return parsed(Path(path).read_text(encoding="utf-8"), path)
+
+
 def rows(path):
     """The lines of a .jsonl file, or nothing if it is not there."""
-    return [json.loads(x) for x in Path(path).read_text(encoding="utf-8").splitlines() if x.strip()] if Path(path).is_file() else []
+    return [parsed(x, path, i) for i, x in enumerate(Path(path).read_text(encoding="utf-8").split("\n"), 1) if x.strip()] if Path(path).is_file() else []
+
+
+def publish(path, data):
+    """Write a file in one step. A link that has this name is replaced, and the file behind it stays as it is. Who is stopped in the middle leaves nothing under this name."""
+    fd, part = tempfile.mkstemp(dir=Path(path).parent, prefix=f".{Path(path).name}.")
+    try:
+        with open(fd, "wb") as f:
+            f.write(data)
+        os.replace(part, path)
+    except BaseException:
+        os.unlink(part)
+        raise
 
 
 def fp_index(survey):
@@ -180,7 +206,7 @@ def fp_index(survey):
     seen = {}
     for part in ("seq", "vec", "parsers"):
         for f in files(Path(survey) / part):
-            m = json.loads(f.read_text(encoding="utf-8"))
+            m = read(f)
             for name, x in m.get("functions", {}).items():
                 ir = x.get("ir") if isinstance(x, dict) else x  # the parsers write more than the fingerprint
                 if ir:
@@ -198,7 +224,7 @@ def after_link(contracts, survey, out):
     """(contracts, survey) for the planners. With fat LTO a function can be described twice: in its own module before the link, where the plugin rewrites nothing, and in
     the merged one, where its blocks have other numbers and it sees callees from other crates. A planner that finds both says "no single contract", or takes the
     old one. So a function that has rows at LINKED loses those at EARLY. The folders that come back lie in `out`, with links to all files that stay as they
-    are. If no function has both, as in every build without fat LTO, `contracts` and `survey` come back themselves.
+    are. `out` must not have them yet: files from another build would count as part of this one. If no function has both, as in every build without fat LTO, `contracts` and `survey` come back themselves.
 
     Two surveys have rows that do not name a hook. Their fingerprint says where they are from, or else their module. If neither does, the row goes: a loop that
     stays as it is costs less than a plan for another block."""
@@ -212,8 +238,8 @@ def after_link(contracts, survey, out):
     def seen(hook, module, function, ir=None):
         if hook in functions and function:
             functions[hook].add(function), modules[hook].add(module), prints[hook].add((function, ir))
-    read = {f: json.loads(x) if f.suffix == ".json" else [(line, json.loads(line)) for line in x.splitlines(keepends=True) if line.strip()] for f, x in texts.items()}
-    for x in read.values():
+    told = {f: parsed(x, f) if f.suffix == ".json" else [(line, parsed(line, f, i)) for i, line in enumerate(x.splitlines(keepends=True), 1) if line.strip()] for f, x in texts.items()}
+    for x in told.values():
         if isinstance(x, dict):
             for name, y in x.get("functions", {}).items():
                 seen(x.get("hook") or EARLY, x.get("module"), name, y.get("ir") if isinstance(y, dict) else y)
@@ -234,15 +260,17 @@ def after_link(contracts, survey, out):
         if row.get("ir"):
             return (row["function"], row["ir"]) in prints[LINKED]
         return row.get("module") in modules[LINKED] - modules[EARLY]
+    if there := [str(Path(out) / name) for name in folders if (Path(out) / name).exists()]:
+        raise FileExistsError(f"{', '.join(there)}: there already, from another build")
     for f, to in where.items():
-        x, to = read.get(f), Path(out) / to
+        x, to = told.get(f), Path(out) / to
         to.parent.mkdir(parents=True, exist_ok=True)
         if isinstance(x, list) and not all(stays(row) for _, row in x):
-            to.write_bytes(b"".join(line for line, row in x if stays(row)))
+            publish(to, b"".join(line for line, row in x if stays(row)))
         elif isinstance(x, dict) and (x.get("hook") or EARLY) == EARLY and not old.isdisjoint(x.get("functions", {})):
             less = {k: {n: y for n, y in x[k].items() if n not in old} for k in ("functions", "varint") if k in x}
             less |= {k: [y for y in x[k] if y.get("function") not in old] for k in ("loops", "refused") if k in x}
-            to.write_text(json.dumps({**x, **less}), encoding="utf-8")  # its turns, tables and holes may have other users
+            publish(to, json.dumps({**x, **less}).encode())  # its turns, tables and holes may have other users
         else:
             to.symlink_to(f.resolve())
     for name in folders:
@@ -501,14 +529,20 @@ class Depends(str):
             if f.suffix == ".jsonl":
                 for r in rows(f):
                     fn, ir = r.get("function"), r.get("ir")
+                    if not fn:  # nobody knows whom it is about, so it is about all of them
+                        tables.add(json.dumps(r, sort_keys=True))
+                        continue
                     extra = sorted(seen_hooks.get((fn, ir), ())) if self.family == "subset_scan.jsonl" else None
                     payload = json.dumps([r, extra], sort_keys=True) if extra is not None else json.dumps(r, sort_keys=True)
                     out.setdefault(fn, []).append((r.get("module", ""), r.get("hook") or EARLY, payload, tuple(x for x in (r.get("fingerprint"), ir) if x)))
                 continue
-            m = json.loads(f.read_text(encoding="utf-8"))
+            m = read(f)
             loops, turns, blocks = {}, m.get("turns") or {}, f.with_suffix(".ll")
             for x in m.get("loops", ()):
-                loops.setdefault(x.get("function"), []).append(x)
+                if x.get("function"):
+                    loops.setdefault(x["function"], []).append(x)
+                else:
+                    tables.add(json.dumps(x, sort_keys=True))
             code_ = hashlib.sha256(blocks.read_bytes()).hexdigest() if blocks.is_file() else None
             tables.add(json.dumps(m.get("tables"), sort_keys=True))  # planners look for a table by its name, in whatever module it is
             shared = {k: x for k, x in m.items() if k not in ("functions", "loops", "turns", "tables")}
