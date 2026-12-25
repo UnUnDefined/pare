@@ -26,6 +26,8 @@ namespace evis::seq {
 
 // One entry of any kind but seq_parser_run. PolishFPM is for seq_vec_prefix alone and may be null for the others.
 bool lowerSingle(LoopSite &S, const LoweringEntry &E, llvm::FunctionAnalysisManager &FAM, llvm::FunctionPassManager *PolishFPM);
+bool lowerUnrolledLimbsFunction(llvm::Function &F, const TargetFeatures &Features, llvm::AAResults *AA,
+                                int64_t BlockIdx, unsigned RequestedLimbs, llvm::StringRef Mode, std::string &Why);
 
 // One to four entries seq_parser_run for the same loop and the same load share one LoopGuard::TurnGate. WhyOut[i] is empty if entry i was
 // lowered. True if at least one was.
@@ -52,6 +54,7 @@ struct SeqSurvey {
   llvm::json::Object Tables, Holes; // constants of 256 bytes, and those of which some bytes have no value here
   llvm::json::Object Parsers;       // name -> {"ir", "loops", "refused"}
   llvm::json::Object Varint;        // name -> [{"header", "form", "load", "sink", "width"}]. Loops for seq_subset_scan have a file of their own
+  llvm::json::Object UnrolledLimbs; // name -> [{"block", "limbs", "mode", ...}] straight-line unrolled MAC rows
 
   void tables(llvm::Module &M);
   void lower(llvm::Function &F, const FunctionFingerprint &FP);

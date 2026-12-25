@@ -463,6 +463,16 @@ private:
     std::string Why;
     Loop *L = loopOf(X, FAM.getResult<LoopAnalysis>(F), Why);
     if (!L) {
+      if (X.E->Kind == "seq_limbs" && X.E->paramBool("unrolled")) {
+        Why.clear();
+        bool Done = seq::lowerUnrolledLimbsFunction(
+            F, TargetFeatures::of(F), &FAM.getResult<AAManager>(F),
+            X.E->Header, unsigned(X.E->paramInt("limbs", 0)), X.E->paramStr("mode", ""), Why);
+        X.say(F, Done, Done ? StringRef() : StringRef(Why));
+        if (Done)
+          changed(F, FAM, X.E->Id);
+        return Done;
+      }
       X.say(F, false, Why);
       return false;
     }

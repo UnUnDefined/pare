@@ -50,6 +50,9 @@ void emitVarintKernels(Module &M);
 bool lowerBitbuf(LoopSite &S);                                     // evis_seq_bitbuf.cpp
 void surveyBitbuf(Function &F, StringRef Print, StringRef OutDir); // appends lines to <OutDir>/bitbuf.jsonl
 void emitBitbufKernels(Module &M);
+bool lowerUnrolledLimbsFunction(Function &F, const TargetFeatures &Features, AAResults *AA,
+                                int64_t BlockIdx, unsigned RequestedLimbs, StringRef Mode, std::string &Why);
+json::Array surveyUnrolledLimbs(Function &F);
 } // namespace detail
 
 namespace {
@@ -118,9 +121,21 @@ bool lowerSingle(LoopSite &S, const LoweringEntry &E, FunctionAnalysisManager &F
 
 // -- surveys ----------------------------------------------------------------------------------------------------------
 
+bool lowerUnrolledLimbsFunction(Function &F, const TargetFeatures &Features, AAResults *AA,
+                                int64_t BlockIdx, unsigned RequestedLimbs, StringRef Mode, std::string &Why) {
+  bool Done = detail::lowerUnrolledLimbsFunction(F, Features, AA, BlockIdx, RequestedLimbs, Mode, Why);
+  if (Done && verifyFunction(F, &errs()))
+    report_fatal_error("evis: broken IR in " + F.getName() + " after seq_limbs(unrolled)");
+  return Done;
+}
+
 void SeqSurvey::lower(Function &F, const FunctionFingerprint &FP) {
   if (F.isDeclaration())
     return;
+  if (json::Array UL = detail::surveyUnrolledLimbs(F); !UL.empty()) {
+    Functions[F.getName().str()] = FP.own(F);
+    UnrolledLimbs[F.getName().str()] = std::move(UL);
+  }
   SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 8> Back;
   FindFunctionBackedges(F, Back);
   if (Back.empty()) // there is nothing to plan in it
@@ -174,10 +189,10 @@ void SeqSurvey::tables(Module &M) {
 void SeqSurvey::write(const Module &M, StringRef Hook, StringRef LowerDir, StringRef ParsersDir) {
   const EvisConfig::LegacyFiles &Old = EvisConfig::get().Legacy;
   if (!LowerDir.empty())
-    writeSurvey(M, Hook, LowerDir, json::Object{{"kernels", digestFor(LowerDir, Old.Lower, legacySeqLowerDigest)}, {"functions", std::move(Functions)}, {"tables", std::move(Tables)}, {"holes", std::move(Holes)}, {"varint", std::move(Varint)}});
+    writeSurvey(M, Hook, LowerDir, json::Object{{"kernels", digestFor(LowerDir, Old.Lower, legacySeqLowerDigest)}, {"functions", std::move(Functions)}, {"tables", std::move(Tables)}, {"holes", std::move(Holes)}, {"varint", std::move(Varint)}, {"unrolled_limbs", std::move(UnrolledLimbs)}});
   if (!ParsersDir.empty())
     writeSurvey(M, Hook, ParsersDir, json::Object{{"kernels", digestFor(ParsersDir, Old.Parsers, legacySeqParsersDigest)}, {"functions", std::move(Parsers)}});
-  Functions = json::Object(), Tables = json::Object(), Holes = json::Object(), Parsers = json::Object(), Varint = json::Object();
+  Functions = json::Object(), Tables = json::Object(), Holes = json::Object(), Parsers = json::Object(), Varint = json::Object(), UnrolledLimbs = json::Object();
 }
 
 void surveyLowerModule(Module &M, const FunctionFingerprint &FP, StringRef Hook, StringRef OutDir) {
