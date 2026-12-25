@@ -88,6 +88,22 @@ The seven suites, final code, 54 s side by side:
 
 **`Arbiter.test_subset_scan` is red on the base too** (same 5 cases on a clean copy of `b0e7b47`). It is about the limit for short scans in `arbiter.py`. That suite has no classes named Plans or Rules, so I ran all of them.
 
-Also run, all OK: `test_evis_vec_reduce`, `test_evis_vec_strided`, most of `test_evis_vec_coldexit`, `test_evis_vec_dynout` and `test_pare_opt_x86_ext`, `Planner` and `Kernels` of `test_evis_vec_plugin`, and `test_evis_wg_g1_integration` without `Sanitized`. The last one runs the real driver and found a bug of mine that the seven suites did not: a contract that layer 1 had declined stopped the whole build. Fixed, with a test.
+Also run, all OK:
 
-Not run: Dev-84, any timing of compiled code, the `Runs` classes of coldexit, and `Random` and `Sanitized` of `test_pare_opt_x86_ext`.
+- `test_evis_vec_reduce` and `test_evis_vec_strided`, whole
+- `test_evis_vec_coldexit`: `Proofs`, `Mutants`, `Plans`, `Rust`, `SeveralLoops`, `Rewriting`
+- `test_evis_vec_dynout`: `Rules`, `Spoiled`, `Witnesses`, `Mutants`, `Plans`, `Refused`
+- `test_pare_opt_x86_ext`: `Proofs`, `Exact` (both red on the base because of `reversed8`), `Refusals`, `Meaning`
+- `test_evis_vec_plugin`: `Planner`, `Kernels`
+- `test_evis_wg_g1_integration`: `Keys`, `Shipped`, `Choices`, `Library`
+
+The last one runs the real driver and found a bug of mine that the seven suites did not: a contract that layer 1 had declined stopped the whole build. Fixed, with a test.
+
+Not run:
+
+- Dev-84, and any timing of compiled code
+- `test_evis_vec_coldexit`: `Runs4`, `Runs8`, `Runs16`, `Runs32`, `ColdBlocks`, `Surveys`, `Instructions`, `Sanitized`
+- `test_evis_vec_dynout`: `Everything`, `SixteenAtOnce`, `ThirtyTwoAtOnce`, `Masks`, `Slack`, `Copies`, `WideCopies`, `FromRust`, `Sources`, `Sanitized`, `Times`
+- `test_pare_opt_x86_ext`: `Random`, `Nothing`, `Sanitized`
+- `test_evis_wg_g1_integration`: `Sanitized`
+- `test_evis_vec_plugin`: all other classes
