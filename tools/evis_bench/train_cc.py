@@ -104,12 +104,16 @@ def fetch(url, sha256, file):
     return file
 
 
+def vendor(row):
+    key = vf.digest(row["sha256"], row.get("folder", ""), row.get("copies"))[:12]
+    return f"vendor/{row['name']}-{key}"
+
+
 def archive(row):
     """The folder with the content of an archive. `folder` is the only part of it that is unpacked: CSparse is 1% of SuiteSparse. `copies` are files that
     upstream has under another name or lets its configure script write."""
     file, only = cache() / "downloads" / f"{row['name']}.tar.gz", row.get("folder", "")
-    key = vf.digest(row["sha256"], only, row.get("copies"))[:12]
-    if not (cache() / f"vendor/{row['name']}-{key}/.ready").exists():
+    if not (cache() / vendor(row) / ".ready").exists():
         fetch(row["url"], row["sha256"], file)
 
     def make(out):
@@ -122,7 +126,7 @@ def archive(row):
                     t.extract(m, out, filter="data")
         for old, new in row.get("copies", {}).items():
             shutil.copyfile(out / old, out / new)
-    return vf.entry(f"vendor/{row['name']}-{key}", make)
+    return vf.entry(vendor(row), make)
 
 
 def data(manifest):
@@ -175,13 +179,38 @@ def program(name, row, flavour, plugin=None, workers=1):
         return p
 
 
+def workload_bytes(row):
+    """Local sources and headers, without fetching an archive before the build pool starts."""
+    home = cache() / vendor(row) if row.get("name") else SOURCES
+    includes = [home / f for f in row.get("include", ())]
+    files = [SOURCES / f for f in (*row.get("harness", ()), *row.get("headers", ()), *row.get("generated", {}).values())]
+    files.extend(home / f for f in row["sources"])
+    if not row["sources"] and home != SOURCES:
+        # With no vendor translation units the library lives in its public headers. Count
+        # the published set as a conservative estimate, including macro-selected headers.
+        for folder in includes:
+            files.extend(p for p in folder.glob("*") if p.suffix in (".h", ".hh", ".hpp", ".hxx") and p.is_file())
+    return vf.cc_bytes(files, [SOURCES, *includes])
+
+
 def programs(rows, flavours, plugin=None, workers=1):
-    """{(workload, flavour): Program}. Several programs at once, and those with the most files first."""
-    jobs = sorted(((n, f) for n in rows for f in flavours), key=lambda j: -len(rows[j[0]]["sources"]))
-    alone = len(jobs) < workers
+    """{(workload, flavour): Program}. Give the longest counts first access to the proof cache."""
+    def build(name, flavour, each):
+        return (name, flavour), program(name, rows[name], flavour, plugin, each)
+
+    jobs = []
+    for name, row in rows.items():
+        size = None
+        for flavour in flavours:
+            seconds = vf.cc_seconds(name, flavour, plugin)
+            if seconds is None and size is None:
+                size = workload_bytes(row)
+            key = (flavour != "count", -vf.cc_weight(seconds, size), name)
+            jobs.append((key, functools.partial(build, name, flavour)))
+    each = workers if len(jobs) < workers else 1
     with ThreadPoolExecutor(max(1, workers)) as pool:
-        made = [pool.submit(program, n, rows[n], f, plugin, workers if alone else 1) for n, f in jobs]
-        return {j: m.result() for j, m in zip(jobs, made)}
+        made = [pool.submit(task, each) for task in vf.cc_ordered(jobs, plugin)]
+        return dict(future.result() for future in made)
 
 
 def capabilities(program):
