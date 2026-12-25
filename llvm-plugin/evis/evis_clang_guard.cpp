@@ -208,6 +208,16 @@ struct Maker {
     return nullptr;
   }
 
+  // The function around the loop may throw and catch, only the loop may not: no landing pad in it or right behind it, and nothing that could unwind. `unwelcome` lets
+  // none of that through, and Outliner::extractRegion refuses it in the copy. This stands in front of both, so that no change of theirs lets a draft begin here.
+  static bool mayUnwind(const Loop &L) {
+    SmallVector<BasicBlock *, 8> Exits;
+    L.getExitBlocks(Exits);
+    return any_of(Exits, [](const BasicBlock *B) { return B->isEHPad(); }) || any_of(L.blocks(), [](const BasicBlock *B) {
+             return B->isEHPad() || any_of(*B, [](const Instruction &I) { return isa<InvokeInst>(I) || I.mayThrow(/*IncludePhaseOneUnwind=*/true); });
+           });
+  }
+
   // The same address: one value, or one base and one offset.
   static bool same(const Value *X, const Value *Y, const DataLayout &DL) {
     APInt A(64, 0), C(64, 0);
@@ -451,6 +461,8 @@ struct Maker {
       return no("the loop writes nothing");
     if (!L->isSafeToClone() || Header->isEHPad() || any_of(predecessors(Header), [](BasicBlock *P) { return !isa<UncondBrInst, CondBrInst, SwitchInst>(P->getTerminator()); }))
       return no("a loop that cannot be copied");
+    if (mayUnwind(*L))
+      return no("something in the loop may unwind");
 
     simplifyLoop(L, &DT, &LI, nullptr, nullptr, nullptr, /*PreserveLCSSA=*/false); // a block in front of it, and exits of its own
     formLCSSA(*L, DT, &LI, nullptr);
@@ -735,7 +747,7 @@ PreservedAnalyses EvisClangGuardPass::run(Module &M, ModuleAnalysisManager &MAM)
   FunctionAnalysisManager &FAM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
   SmallVector<Function *> All;
   for (Function &F : M)
-    if (isFunctionEligible(F) && !F.hasFnAttribute(Attribute::OptimizeForSize) && !F.hasPersonalityFn())
+    if (isFunctionEligible(F) && !F.hasFnAttribute(Attribute::OptimizeForSize)) // also one that catches exceptions, see `mayUnwind`
       All.push_back(&F);
   json::Array Drafts;
   std::vector<std::pair<std::string, Draft>> Done;

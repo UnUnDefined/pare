@@ -10,6 +10,10 @@
 // fingerprints ("vectorizer_start"). LLVM asks for the callbacks while it puts a pipeline together, in the order of the pipeline, and that is how
 // VectorizerStart knows whether OptimizerEarly came before it.
 //
+// EVIS_PIPELINE_HOOK=vectorizer_start asks for that place in an ordinary compilation as well (evis-cc does). Then OptimizerEarly only has the clang guard, whose
+// drafts and proofs are about the code there, and the tables for the survey, and OptimizerLast writes what FullLinkTimeOptimizationLast writes for a link.
+// Not set, or optimizer_early: everything is where it is in the list above. In front of a later link it is ignored.
+//
 // A module that is compiled for a later fat link (FullLTOPreLink) is described and surveyed, but not rewritten: the link would see functions that
 // nobody has proved. In front of a ThinLTO link nothing happens, because the whole pipeline runs again behind it.
 
@@ -33,6 +37,8 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Vectorize/LoopVectorize.h"
+
+#include <cstdlib>
 
 using namespace llvm;
 
@@ -552,6 +558,18 @@ bool wantsFullLink();
 
 namespace {
 
+// EVIS_PIPELINE_HOOK. Read here and not in EvisConfig: evis_common.h is a part of the key of all kernels of Engine A, and this changes none of them.
+bool hooksLate() {
+  static const bool Yes = [] {
+    const char *V = std::getenv("EVIS_PIPELINE_HOOK");
+    const StringRef S = V ? V : "";
+    if (!S.empty() && S != HookOptimizerEarly && S != HookVectorizerStart)
+      errs() << "evis: EVIS_PIPELINE_HOOK=" << S << ": " << HookOptimizerEarly << " or " << HookVectorizerStart << ", ignored\n";
+    return S == HookVectorizerStart;
+  }();
+  return Yes;
+}
+
 // What the callbacks of one PassBuilder share.
 struct Wiring {
   PassBuilder &PB;
@@ -559,6 +577,7 @@ struct Wiring {
   const EvisPlan &Plan = PlanLoader::get();
   const contract::Config &Terms;
   bool Early = false; // OptimizerEarly has been asked, and the vectorizer of the same pipeline has not
+  bool Late = false;  // OptimizerEarly has left everything to VectorizerStart, and OptimizerLast of the same pipeline has not been asked
   std::shared_ptr<LinkSurvey> Survey = std::make_shared<LinkSurvey>();
   std::shared_ptr<hints::HintsLinkState> Link = hints::makeHintsLinkState();
   hints::AntiSlpConfig Slp;
@@ -605,10 +624,16 @@ struct Wiring {
   void optimizerEarly(ModulePassManager &MPM, OptimizationLevel L, ThinOrFullLTOPhase Phase) {
     if (Phase == ThinOrFullLTOPhase::ThinLTOPreLink)
       return;
-    Early = true;
+    Late = hooksLate() && Phase == ThinOrFullLTOPhase::None;
+    Early = !Late;
     const bool Rewrite = Phase != ThinOrFullLTOPhase::FullLTOPreLink;
     if (guards())
       MPM.addPass(hints::EvisClangGuardPass(cleanup(L)));
+    if (Late) {
+      if (surveys(Engine_Seq | Engine_Parsers))
+        MPM.addPass(EvisLinkSurveyPass(Survey, /*End=*/false));
+      return;
+    }
     if (hintsRecord() || hintsApply())
       MPM.addPass(hint(L, Rewrite));
     if (describes() && !describesLate())
@@ -635,11 +660,16 @@ struct Wiring {
       FPM.addPass(hints::EvisAntiSlpPass(Slp, Veto));
   }
 
-  void linkLast(ModulePassManager &MPM, OptimizationLevel L) {
+  // What the function passes at VectorizerStart have collected.
+  void flush(ModulePassManager &MPM) {
     if (surveys(Engine_Seq | Engine_Parsers))
       MPM.addPass(EvisLinkSurveyPass(Survey, /*End=*/true));
     if (hintsRecord() || hintsApply())
       MPM.addPass(hints::EvisHintsLinkEndPass(Link));
+  }
+
+  void linkLast(ModulePassManager &MPM, OptimizationLevel L) {
+    flush(MPM);
     if (!C.Hints.Trace.empty())
       MPM.addPass(hints::EvisTracePass());
     if (reports())
@@ -660,6 +690,8 @@ struct Wiring {
     PB.registerOptimizerLastEPCallback([Me, Quiet](ModulePassManager &MPM, OptimizationLevel L, ThinOrFullLTOPhase Phase) {
       if (Quiet(L))
         return;
+      if (std::exchange(Me->Late, false))
+        Me->flush(MPM);
       if (!Me->C.Hints.Trace.empty())
         MPM.addPass(hints::EvisTracePass());
       if (Me->reports() && Phase != ThinOrFullLTOPhase::ThinLTOPreLink && Phase != ThinOrFullLTOPhase::FullLTOPreLink)
