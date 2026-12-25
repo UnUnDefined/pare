@@ -235,7 +235,7 @@ def make(contracts, survey, workers=None, only=None, force=None, summaries=None,
         hook = m.get("hook", "optimizer_early")
         t = walker_turn.Turn(turn["text"])
         more = {**{k: row[k] for k in ("function", "header", "source", "turn", "lanes", "cost", "steps", "again", "usual", "turn_proof", "proofs")}, "data": bool(t.d["stop"]), "folds": len(t.folds), "cursors": len(t.cursors),
-                "module": m.get("module", ""), "not_proved_here": NOT_PROVED}
+                "backoff": bool(t.cursors), "module": m.get("module", ""), "not_proved_here": NOT_PROVED}
         proof = hashlib.sha256(json.dumps(more, sort_keys=True).encode()).hexdigest()
         evidence[proof] = more
         params = {"lanes": spec["lanes"], "turn_sha256": x["turn"], "min": c.min_turns, "walker": walker_turn.VERSION, "again": int(row["again"])}
