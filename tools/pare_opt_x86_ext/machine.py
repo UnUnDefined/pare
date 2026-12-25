@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -598,24 +599,160 @@ def compiled(path, names=None):
     text = Path(path).read_bytes()
     store = OUT / "blocks" / hashlib.sha256(text + Path(__file__).read_bytes()).hexdigest()[:24]
     names = [n for n in re.findall(r"^define [^@]*@(pare_ext_\w+)\(", text.decode(), re.M) if names is None or n in names]
-    if all((store / n).exists() for n in names):
-        return {n: (store / n).read_bytes() for n in names}
-    store.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory() as d:
-        d = Path(d)
-        run(kernels.LLVM / "opt", "-passes=default<O3>", path, "-o", d / "k.bc")
-        run(kernels.LLVM / "llc", "-O3", "-function-sections", "-filetype=obj", d / "k.bc", "-o", d / "k.o")
-        for n in names:
-            (d / "one.ld").write_text("SECTIONS { .text 0 : SUBALIGN(32) { *(.text.%s) *(.rodata*) } /DISCARD/ : { *(*) } }" % n)
-            run("ld", "--unresolved-symbols=ignore-all", "-T", d / "one.ld", "-e", n, d / "k.o", "-o", d / "k.elf")  # what it calls is not here, see `usable`
-            run("objcopy", "-O", "binary", "--only-section=.text", d / "k.elf", d / "k.bin")
-            (store / n).write_bytes((d / "k.bin").read_bytes())
+    todo = [n for n in names if not (store / n).exists()]
+    if todo:
+        store.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            run(kernels.LLVM / "opt", "-passes=default<O3>", path, "-o", d / "k.bc")
+            run(kernels.LLVM / "llc", "-O3", "-function-sections", "-filetype=obj", d / "k.bc", "-o", d / "k.o")
+            for n in todo:
+                (d / "one.ld").write_text("SECTIONS { .text 0 : SUBALIGN(32) { *(.text.%s) *(.rodata*) } /DISCARD/ : { *(*) } }" % n)
+                run("ld", "--unresolved-symbols=ignore-all", "-T", d / "one.ld", "-e", n, d / "k.o", "-o", d / "k.elf")  # what it calls is not here, see `usable`
+                run("objcopy", "-O", "binary", "--only-section=.text", d / "k.elf", d / "k.bin")
+                stripped = strip_unreferenced_rodata((d / "k.bin").read_bytes())
+                fd, part = tempfile.mkstemp(dir=store, prefix=f".{n}.")
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(stripped)
+                    os.replace(part, store / n)
+                except BaseException:
+                    Path(part).unlink(missing_ok=True)
+                    raise
     return {n: (store / n).read_bytes() for n in names}
 
 
 _INFO = iced.InstructionInfoFactory()
 _READ = (iced.OpAccess.READ, iced.OpAccess.READ_WRITE, iced.OpAccess.COND_READ, iced.OpAccess.READ_COND_WRITE)
 _WRITE = (iced.OpAccess.WRITE, iced.OpAccess.READ_WRITE, iced.OpAccess.COND_WRITE, iced.OpAccess.READ_COND_WRITE)
+_PURE_READ = (iced.OpAccess.READ, iced.OpAccess.COND_READ)
+_ALIGNED_LOADS = frozenset((M.MOVDQA, M.VMOVDQA, M.MOVAPS, M.VMOVAPS, M.MOVAPD, M.VMOVAPD))
+_UNALIGNED_LEGACY_16 = frozenset((M.MOVDQU, M.MOVUPS, M.MOVUPD, M.LDDQU))
+_FLOW = iced.FlowControl
+
+
+def strip_unreferenced_rodata(code):
+    """Canonicalize a linked block binary by stripping unreferenced `.rodata` and compacting only referenced
+    RIP-relative read-only constants into 32-byte-aligned slots in first-seen IP order, patching `disp32` in place.
+
+    Falls back conservatively to returning raw `code` untouched whenever control flow is unexpected (calls,
+    indirect/out-of-range branches, tail-call jumps to 0), any RIP-relative `LEA` or write appears, an aligned
+    instruction targets a misaligned address, or post-patch decode self-verification fails.
+    """
+    if not isinstance(code, (bytes, bytearray)) or not code:
+        return code
+    raw = bytes(code)
+    n_bytes = len(raw)
+    insns, work, has_return = {}, [0], False
+    while work:
+        ip = work.pop()
+        if ip in insns:
+            continue
+        if not (0 <= ip < n_bytes):
+            return raw
+        dec = iced.Decoder(64, raw[ip:min(n_bytes, ip + 15)], ip=ip)
+        ins = dec.decode()
+        if ins.is_invalid or ins.len <= 0 or ip + ins.len > n_bytes:
+            return raw
+        insns[ip] = (ins, dec.get_constant_offsets(ins))
+        if len(insns) > 5000:
+            return raw
+        fc = ins.flow_control
+        if fc == _FLOW.RETURN:
+            has_return = True
+        elif fc == _FLOW.NEXT:
+            work.append(ins.next_ip)
+        elif fc == _FLOW.UNCONDITIONAL_BRANCH:
+            if ins.op0_kind != OK.NEAR_BRANCH64:
+                return raw
+            target = ins.near_branch_target
+            if target <= 0 or target >= n_bytes:
+                return raw
+            work.append(target)
+        elif fc == _FLOW.CONDITIONAL_BRANCH:
+            if ins.op0_kind != OK.NEAR_BRANCH64:
+                return raw
+            target = ins.near_branch_target
+            if target <= 0 or target >= n_bytes:
+                return raw
+            work.append(target)
+            work.append(ins.next_ip)
+        else:
+            return raw
+    if not has_return or not insns:
+        return raw
+    ordered = sorted(insns.values(), key=lambda p: p[0].ip)
+    for (a, _), (b, _) in zip(ordered, ordered[1:]):
+        if a.next_ip > b.ip:
+            return raw
+    code_end = ordered[-1][0].next_ip
+
+    refs = []
+    for ins, offsets in ordered:
+        if not (ins.is_ip_rel_memory_operand or ins.memory_base in (iced.Register.RIP, iced.Register.EIP)):
+            continue
+        if not ins.is_ip_rel_memory_operand or ins.memory_base != iced.Register.RIP:
+            return raw
+        if ins.mnemonic == M.LEA or ins.is_vsib or ins.memory_index != iced.Register.NONE or ins.segment_prefix != iced.Register.NONE:
+            return raw
+        if ins.encoding not in (iced.EncodingKind.VEX, iced.EncodingKind.LEGACY):
+            return raw
+        mems = _INFO.info(ins).used_memory()
+        if len(mems) != 1 or mems[0].access not in _PURE_READ:
+            return raw
+        size = iced.MemorySizeExt.size(ins.memory_size)
+        if size not in (1, 2, 4, 8, 16, 32):
+            return raw
+        target = ins.ip_rel_memory_address
+        if target < code_end or target + size > n_bytes:
+            return raw
+        if ins.mnemonic in _ALIGNED_LOADS:
+            req_align = size
+        elif ins.encoding == iced.EncodingKind.LEGACY and size == 16 and ins.mnemonic not in _UNALIGNED_LEGACY_16:
+            req_align = 16
+        else:
+            req_align = 1
+        if req_align > 1 and target % req_align != 0:
+            return raw
+        if not offsets.has_displacement or offsets.displacement_size != 4:
+            return raw
+        disp_pos = ins.ip + offsets.displacement_offset
+        if disp_pos < ins.ip or disp_pos + 4 > ins.next_ip:
+            return raw
+        if ins.next_ip + struct.unpack_from("<i", raw, disp_pos)[0] != target:
+            return raw
+        refs.append((ins, disp_pos, size, raw[target:target + size]))
+
+    if not refs:
+        return raw[:code_end]
+
+    rodata_base = (code_end + 31) & ~31
+    out = bytearray(raw[:code_end])
+    slots = {}
+    for ins, disp_pos, _size, data in refs:
+        at = slots.get(data)
+        if at is None:
+            pad = (-len(out)) & 31
+            if pad:
+                out.extend(b"\x00" * pad)
+            at = len(out)
+            slots[data] = at
+            out.extend(data)
+        new_disp = at - ins.next_ip
+        if not (-0x80000000 <= new_disp <= 0x7FFFFFFF):
+            return raw
+        struct.pack_into("<i", out, disp_pos, new_disp)
+    result = bytes(out)
+
+    # Self-check: every patched instruction decodes to the exact same opcode/length and reads byte-identical constant data.
+    for ins, _disp_pos, size, data in refs:
+        chk = iced.Decoder(64, result[ins.ip:min(len(result), ins.ip + 15)], ip=ins.ip).decode()
+        if chk.is_invalid or chk.code != ins.code or chk.len != ins.len or not chk.is_ip_rel_memory_operand:
+            return raw
+        at = chk.ip_rel_memory_address
+        if at < rodata_base or at + size > len(result) or result[at:at + size] != data:
+            return raw
+    return result
 
 
 def decode(code):

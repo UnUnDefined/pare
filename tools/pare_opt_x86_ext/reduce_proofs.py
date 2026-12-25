@@ -324,7 +324,7 @@ def compiled(path, names=None):
                 (d / "one.ld").write_text("SECTIONS { .text 0 : SUBALIGN(32) { *(.text.%s) *(.rodata*) } /DISCARD/ : { *(*) } }" % n)
                 machine.run("ld", "--unresolved-symbols=ignore-all", "-T", d / "one.ld", "-e", n, d / "k.o", "-o", d / "k.elf")
                 machine.run("objcopy", "-O", "binary", "--only-section=.text", d / "k.elf", d / "k.bin")
-                proofs.publish(store / n, (d / "k.bin").read_bytes().hex())
+                proofs.publish(store / n, machine.strip_unreferenced_rodata((d / "k.bin").read_bytes()).hex())
     return {n: bytes.fromhex((store / n).read_text()) for n in names}
 
 

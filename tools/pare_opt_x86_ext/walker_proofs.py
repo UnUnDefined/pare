@@ -560,7 +560,7 @@ def compiled(path, names=None):
     names = [n for n in re.findall(rf"^define [^@\n]*@({NAME}|{FOLD}|{UNITS})\(", text.decode(), re.M) if names is None or n in names]
     todo = [n for n in names if not (store / n).exists()]
     for n, code in (dynout_proofs.assembled(text, todo) if todo else {}).items():
-        proofs.publish(store / n, code.hex())
+        proofs.publish(store / n, machine.strip_unreferenced_rodata(code).hex())
     return {n: bytes.fromhex((store / n).read_text()) for n in names}
 
 

@@ -203,7 +203,7 @@ class Remembered(Case):
         text = json.dumps({**dict.fromkeys(("streams", "tables", "blocks", "slots", "kept", "scratch", "once", "count", "stop", "late", "outs"), []), "nodes": [{"op": "sym", "w": 32, "a": [], "c": []}, {"op": "fsqrt", "w": 32, "a": [0], "c": []}]})
         for first, keeps in (({"error": "solver worker died from signal 11"}, False), ({"failed": ["x"]}, True)):
             said = iter([result(False, **first), result(False, failed=["y"])])
-            with mock.patch.object(solver, "conclude", lambda *a, **k: next(said)), mock.patch.object(proofs.turns, "turn_observes_nan_payload", lambda t: False):
+            with mock.patch.object(proofs.cuts, "conclude", lambda *a, **k: next(said)), mock.patch.object(proofs.turns, "turn_observes_nan_payload", lambda t: False):
                 r = proofs.conclude_block(text, {"name": "b"}, b"", {}, None)
             self.assertEqual((r.verified, proofs.lasting(r.details)), (False, keeps))
 

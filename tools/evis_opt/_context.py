@@ -390,17 +390,125 @@ def sources(root=None):
     return sorted(seen)
 
 
+_SUBFAMILIES = frozenset(("coldexit", "dynout", "walker"))
+# Shared infrastructure every planner depends on (without walking `_context.py`'s cross-family `native()`/`_built()` imports).
+_SHARED_SEEDS = (
+    "evis_opt/__init__.py",
+    "evis_contract/blackboard.py", "evis_contract/router.py", "evis_contract/summaries.py",
+    "evis_cache/config.py", "evis_cache/artifact_cache.py",
+    "pare_contract/schema.py", "pare_contract/region.py",
+)
+# Family / sub-family -> (direct files added without walking their cross-family imports, entry files walked via AST closure, skipped files during walk).
+_FAMILY_GRAPH = {
+    "hints": (
+        ("evis_opt/_context.py",),
+        ("evis_opt/hints.py", "pare_opt_hints/planner.py"),
+        (),
+    ),
+    "vec": (
+        ("evis_opt/_context.py",),
+        ("evis_opt/vec.py", "pare_opt_x86_ext/planner.py", "pare_opt_x86_ext/strided_planner.py"),
+        ("pare_opt_pixel/planner.py", "pare_clang/apart_guard.py", "pare_opt_x86_ext/coldexit_planner.py", "pare_opt_x86_ext/dynout_planner.py", "pare_opt_x86_ext/walker_planner.py", "pare_opt_x86_ext/reduce_planner.py"),
+    ),
+    "reduce": (
+        ("evis_opt/_context.py", "evis_opt/vec.py"),
+        ("pare_opt_x86_ext/reduce_planner.py",),
+        (),
+    ),
+    "coldexit": (
+        ("evis_opt/_context.py", "evis_opt/vec.py"),
+        ("pare_opt_x86_ext/coldexit_planner.py",),
+        (),
+    ),
+    "dynout": (
+        ("evis_opt/_context.py", "evis_opt/vec.py"),
+        ("pare_opt_x86_ext/dynout_planner.py",),
+        (),
+    ),
+    "walker": (
+        ("evis_opt/_context.py", "evis_opt/vec.py"),
+        ("pare_opt_x86_ext/walker_planner.py", "evis_contract/summary_verify.py", "pare_alive2/noundef_gate.py"),
+        (),
+    ),
+    "clang_guard": (
+        ("evis_opt/_context.py", "evis_opt/vec.py"),
+        ("pare_clang/apart_guard.py",),
+        (),
+    ),
+    "seq": (
+        ("evis_opt/_context.py", "evis_opt/vec.py"),
+        ("evis_opt/seq.py", "pare_opt_x86/planner.py", "pare_opt_x86/varint_planner.py"),
+        ("pare_opt_parsers/plan.py", "pare_opt_parsers/subset_scan.py", "pare_opt_vec/proofs.py", "pare_opt_x86/bitbuf_planner.py"),
+    ),
+    "parsers": (
+        ("evis_opt/_context.py", "evis_opt/seq.py", "evis_opt/vec.py"),
+        ("pare_opt_parsers/plan.py",),
+        (),
+    ),
+    "subset_scan.jsonl": (
+        ("evis_opt/_context.py", "evis_opt/seq.py", "evis_opt/vec.py"),
+        ("pare_opt_parsers/subset_scan.py",),
+        (),
+    ),
+}
+
+
+def family_sources(family, root=None):
+    """Per-family AST dependency closure under `tools`, excluding AFTERWARDS and unrelated sibling families.
+    `family` may be a family name or an iterable of family names. Unknown families fall back to `_planning()`."""
+    fams = (family,) if isinstance(family, str) else tuple(sorted(family))
+    if not fams or not all(f in _FAMILY_GRAPH for f in fams):
+        return _planning(root)
+    tools = Path(root or ROOT).resolve() / "tools"
+    after = {tools / x for x in AFTERWARDS}
+    direct, seeds, skip = set(), list(tools / x for x in _SHARED_SEEDS), set(after)
+    for fam in fams:
+        d, s, sk = _FAMILY_GRAPH[fam]
+        direct |= {tools / x for x in d}
+        seeds += [tools / x for x in s]
+        skip |= {tools / x for x in sk}
+    # If a file is explicitly seeded by one of the requested families, do not skip it.
+    skip -= set(seeds)
+    # Never traverse direct-only bridge files (e.g. `_context.py`, sibling engine modules); hash them directly.
+    skip |= direct - set(seeds)
+    seen, todo = set(), [f for f in seeds if f.is_file()]
+    while todo:
+        f = todo.pop()
+        inside = f.relative_to(tools).parts
+        if f in seen or f in skip or inside[0] == "pare_bench" or f.name.startswith("test_"):
+            continue
+        seen.add(f)
+        todo += _named_in(f, tools)
+    seen |= {f for f in direct if f.is_file()}
+    for f in list(seen):
+        cur = f.parent
+        while cur != tools and cur.is_relative_to(tools):
+            if (cur / "__init__.py").is_file():
+                seen.add(cur / "__init__.py")
+            cur = cur.parent
+    seen -= after
+    if any(f.relative_to(tools).parts[0] == "evis_accel" for f in seen):
+        seen |= {f for f in (tools / "evis_accel").rglob("*") if f.suffix in (".rs", ".sh", ".toml", ".lock") and f.is_file()}
+    return sorted(seen)
+
+
 @functools.lru_cache(None)
-def code():
+def code(family=None):
     """The provers and planners of this checkout, everything that has a say in what one of them answers (`sources`). What they read from the sources of the
-    plugins is in `native`."""
-    return _hashed(_planning(), ROOT)
+    plugins is in `native`. With `family`, only the AST dependency closure of that family (or frozenset of families)."""
+    if family is None:
+        return _hashed(_planning(), ROOT)
+    return _hashed(family_sources(family, ROOT), ROOT)
 
 
-def _planning():
+_CODE = code
+
+
+def _planning(root=None):
     """`sources` without the files in AFTERWARDS themselves. What these load does count, even if nobody else loads it."""
-    after = {ROOT / "tools" / x for x in AFTERWARDS}
-    return [f for f in sources() if f not in after]
+    base = Path(root or ROOT).resolve()
+    after = {base / "tools" / x for x in AFTERWARDS}
+    return [f for f in sources(base) if f not in after]
 
 
 @functools.lru_cache(None)
@@ -436,6 +544,12 @@ def _family(path):
     return path.name if path.name in READS else path.parent.name
 
 
+def _subfamily(path):
+    if path.name in _SUBFAMILIES and path.parent.name == "vec":
+        return path.name
+    return _family(path)
+
+
 def depends(ctx, *survey, **more):
     """One digest over all that decides what a planner says about a compilation: the code above, both solvers, what the planner takes from the plugin, the
     contracts, what their summaries say, and these files or folders of the survey, without the folders in them: <survey>/vec/coldexit is for another planner
@@ -445,11 +559,14 @@ def depends(ctx, *survey, **more):
     from evis_cache import config
     survey = [Path(p) for p in survey]
     families = {_family(p) for p in survey} or {None}
+    subfamilies = {_subfamily(p) for p in survey} or {None}
     known = families <= set(READS)
+    known_sub = known and subfamilies <= set(_FAMILY_GRAPH)
     so = plugin() if not known or families & LOADS_PLUGIN else None
     steer = sorted((k, v) for k, v in os.environ.items() if k.startswith(("EVIS_", "PARE_")) and not NEUTRAL.fullmatch(k))
     said = native() if not known or any(READS[f] for f in families) else {}
-    base = [code(), config.solver_fingerprint(), so and _hashed([so]), _built() if not known or families & CHECKS_DIGEST else None,
+    code_digest = code(frozenset(subfamilies)) if code is _CODE and known_sub else code()
+    base = [code_digest, config.solver_fingerprint(), so and _hashed([so]), _built() if not known or families & CHECKS_DIGEST else None,
             {k: x for k, x in said.items() if not known or any(k in READS[f] for f in families)},
             _hashed([ROOT / "tools" / x for x in AFTERWARDS], ROOT) if not known or families & MAKES_COSTS else None, steer, more]
     inside = [f for p in survey for f in (files(p, "*") if p.is_dir() else [p]) if f.is_file()]
@@ -457,7 +574,7 @@ def depends(ctx, *survey, **more):
     data = sorted(hashlib.sha256(f.read_bytes()).hexdigest() for f in (*inside, *files(ctx.contracts, "*.jsonl")))
     out = Depends(_digest([base, data, ctx.said()]))
     if known and len(survey) == 1 and (survey[0].is_dir() or survey[0].suffix == ".jsonl"):
-        out.base, out.ctx, out.folder, out.family = _digest(base), ctx, survey[0], next(iter(families))
+        out.base, out.ctx, out.folder, out.family, out.subfamily = _digest(base), ctx, survey[0], next(iter(families)), next(iter(subfamilies))
     return out
 
 
@@ -488,15 +605,112 @@ def _blind_for(family):
     return not (family == "parsers" and os.environ.get("EVIS_PARSER_BITS", "0") == "1" and "pare_opt_parsers/prefix_xor.py" in _target_readers())
 
 
+_COMPILED_SUBFAMILIES = frozenset(("vec", "reduce", "coldexit", "dynout", "walker"))
+
+
+def _needed_block_artifacts(used, subfamily):
+    """(compiled_names, ir_fn_names, frozen_text_names) referenced in `.ll` by the turns in `used`."""
+    need_code, need_ir, need_text = set(), set(), set()
+    for t in used.values():
+        if not isinstance(t, dict):
+            continue
+        for k in ("lanes", "copy"):
+            if isinstance(t.get(k), dict) and isinstance(t[k].get("name"), str):
+                need_ir.add(t[k]["name"])
+        for b in t.get("blocks", ()):
+            if not isinstance(b, dict):
+                continue
+            if isinstance(b.get("name"), str):
+                need_code.add(b["name"])
+                if subfamily == "walker":
+                    need_text.add(b["name"])
+            if isinstance(b.get("fold"), str) and b["fold"]:
+                need_code.add(b["fold"])
+            for k in ("units", "slack"):
+                for u in b.get(k, ()):
+                    if isinstance(u, str) and u:
+                        need_code.add(u)
+            for k in ("enter", "page", "entrance", "entrance_slack"):
+                if isinstance(b.get(k), dict) and isinstance(b[k].get("name"), str):
+                    need_ir.add(b[k]["name"])
+            for x in b.get("done", ()):
+                if isinstance(x, dict) and isinstance(x.get("name"), str):
+                    need_ir.add(x["name"])
+    return tuple(sorted(need_code)), tuple(sorted(need_ir)), tuple(sorted(need_text))
+
+
+def _frozen_text_hash(text):
+    """Digest over the exact inputs inspected by `walker_proofs.unfrozen` (parameter names + IR body), ignoring target-feature attributes."""
+    head, *lines = text.splitlines()
+    params = re.findall(r"%[\w.]+", head[head.index("("):]) if "(" in head else [head]
+    return _digest([params, lines])
+
+
+def _compiled_blocks_bundle(ctx, blocks, subfamily, all_need_code):
+    """Lazily compile & extract `.ll` artifacts once per `(subfamily, blocks)` file, returning `(codes, ir_bodies, texts)` or None on fallback."""
+    key = ("compiled_blocks", subfamily, str(blocks))
+    if key in ctx.memo:
+        return ctx.memo[key]
+    if subfamily not in _COMPILED_SUBFAMILIES:
+        ctx.memo[key] = None
+        return None
+    try:
+        if subfamily == "vec":
+            from pare_opt_x86_ext import machine, proofs
+            codes = machine.compiled(blocks, all_need_code) if all_need_code else {}
+            ir_bodies, texts = proofs.functions(blocks), {}
+        elif subfamily == "reduce":
+            from pare_opt_x86_ext import proofs, reduce_proofs
+            codes = reduce_proofs.compiled(blocks, all_need_code) if all_need_code else {}
+            ir_bodies, texts = proofs.functions(blocks), {}
+        elif subfamily == "coldexit":
+            from pare_opt_x86_ext import coldexit_proofs
+            codes = coldexit_proofs.compiled(blocks, all_need_code) if all_need_code else {}
+            ir_bodies, texts = coldexit_proofs.functions(blocks), {}
+        elif subfamily == "dynout":
+            from pare_opt_x86_ext import dynout_proofs, proofs
+            codes = dynout_proofs.compiled(blocks, all_need_code) if all_need_code else {}
+            ir_bodies, texts = proofs.functions(blocks), {}
+        else:  # walker
+            from pare_opt_x86_ext import walker_proofs
+            codes = walker_proofs.compiled(blocks, all_need_code) if all_need_code else {}
+            ir_bodies, texts = walker_proofs.functions(blocks), walker_proofs.texts(blocks)
+        bundle = (codes, ir_bodies, texts)
+    except (SystemExit, OSError, ValueError, RuntimeError):
+        bundle = None
+    ctx.memo[key] = bundle
+    return bundle
+
+
+def _block_key(ctx, blocks, used, subfamily, all_need_code, raw_hash):
+    """Second-pass cache key for compiled blocks: hashes post-stripping x86-64 bytes + IR entrance/page/done bodies
+    for ONLY the blocks referenced by `used`. Falls back conservatively to raw `.ll` bytes (`raw_hash`) on any miss or error."""
+    need_code, need_ir, need_text = _needed_block_artifacts(used, subfamily)
+    if not need_code and not need_ir and not need_text:
+        return None
+    bundle = _compiled_blocks_bundle(ctx, blocks, subfamily, all_need_code)
+    if bundle is None:
+        return raw_hash
+    codes, ir_bodies, texts = bundle
+    if not (all(n in codes for n in need_code) and all(n in ir_bodies for n in need_ir) and all(n in texts for n in need_text)):
+        return raw_hash
+    return _digest([
+        "compiled_blocks_v1",
+        {n: hashlib.sha256(codes[n]).hexdigest() for n in need_code},
+        {n: hashlib.sha256(ir_bodies[n].encode()).hexdigest() for n in need_ir},
+        {n: _frozen_text_hash(texts[n]) for n in need_text},
+    ])
+
+
 class Depends(str):
     """The digest of `depends`, and `of(name)`: what the answer about one loop depends on. A planner looks at a loop with the contracts of its function and of
     all that it calls, and with the rows of the survey about this function in all modules. Another function of the program has no say.
 
     Two builds for processors with other features have the same loops and another fingerprint for every function, since the features are in it. So the
     fingerprints are numbered here and `remembered` puts in those that this survey has: the answer is what the planner would say, about these very
-    functions. Where the features do have a say the text differs: LLVM compiles the blocks of a loop as vectors for them, so the file with the
-    blocks counts as it is."""
-    ctx = folder = family = base = None
+    functions. For compiled vector blocks, the second-pass key hashes the actual compiled (and `.rodata`-stripped) machine code and entrance IR bodies
+    referenced by that function's turns, sharing cached verdicts whenever LLVM emits identical machine code across target feature sets."""
+    ctx = folder = family = subfamily = base = None
 
     def of(self, name):
         """(digest, the fingerprints that stand for <ir 0>, <ir 1>, ...). Without a function that is known here it is the digest over everything."""
@@ -505,8 +719,13 @@ class Depends(str):
             return str(self), ()
         memo = self.ctx.memo.setdefault(("of", str(self)), {})
         if function not in memo:
+            resolved = []
+            for module, hook, base_text, mine, blk_info in rows[function]:
+                blk_digest = _block_key(self.ctx, *blk_info) if blk_info is not None else None
+                text = json.dumps([base_text, blk_digest], sort_keys=True) if blk_digest is not None else base_text
+                resolved.append((module, hook, text, mine))
             prints, texts = [], []
-            for *_, text, mine in sorted(rows[function]):
+            for *_, text, mine in sorted(resolved):
                 prints += [x for x in mine if x not in prints]
                 texts.append(text)
             for i, x in enumerate(prints):
@@ -516,10 +735,10 @@ class Depends(str):
 
     def prints(self):
         """The fingerprints of all functions of the survey"""
-        return frozenset() if self.ctx is None else frozenset(p for rows_ in self._rows().values() for *_, mine in rows_ for p in mine)
+        return frozenset() if self.ctx is None else frozenset(p for rows_ in self._rows().values() for _, _, _, mine, _ in rows_ for p in mine)
 
     def _rows(self):
-        """{function: [(module, hook, text, fingerprints)]}"""
+        """{function: [(module, hook, text, fingerprints, block_info_or_None)]}"""
         memo = self.ctx.memo
         if ("rows", str(self)) in memo:
             return memo["rows", str(self)]
@@ -538,7 +757,7 @@ class Depends(str):
                         continue
                     extra = sorted(seen_hooks.get((fn, ir), ())) if self.family == "subset_scan.jsonl" else None
                     payload = json.dumps([r, extra], sort_keys=True) if extra is not None else json.dumps(r, sort_keys=True)
-                    out.setdefault(fn, []).append((r.get("module", ""), r.get("hook") or EARLY, payload, tuple(x for x in (r.get("fingerprint"), ir) if x)))
+                    out.setdefault(fn, []).append((r.get("module", ""), r.get("hook") or EARLY, payload, tuple(x for x in (r.get("fingerprint"), ir) if x), None))
                 continue
             m = read(f)
             loops, turns, blocks = {}, m.get("turns") or {}, f.with_suffix(".ll")
@@ -547,15 +766,19 @@ class Depends(str):
                     loops.setdefault(x["function"], []).append(x)
                 else:
                     tables.add(json.dumps(x, sort_keys=True))
-            code_ = hashlib.sha256(blocks.read_bytes()).hexdigest() if blocks.is_file() else None
+            has_blocks = blocks.is_file()
+            raw_hash = hashlib.sha256(blocks.read_bytes()).hexdigest() if has_blocks else None
+            all_need_code = _needed_block_artifacts(turns, self.subfamily)[0] if has_blocks else ()
             tables.add(json.dumps(m.get("tables"), sort_keys=True))  # planners look for a table by its name, in whatever module it is
             shared = {k: x for k, x in m.items() if k not in ("functions", "loops", "turns", "tables")}
             for name in m.get("functions", {}).keys() | loops.keys():
                 x, mine = m.get("functions", {}).get(name), loops.get(name, [])
                 used = {y[k]: turns.get(y[k]) for y in mine for k in ("turn", "samples") if y.get(k)}
                 compiled = any(isinstance(b, dict) for t in used.values() for b in (t or {}).get("blocks", ()))
+                has_ir = any(isinstance((t or {}).get(k), dict) for t in used.values() for k in ("copy", "lanes"))
+                blk_info = (blocks, used, self.subfamily, all_need_code, raw_hash) if has_blocks and (compiled or has_ir) else None
                 ir = x.get("ir") if isinstance(x, dict) else x
-                out.setdefault(name, []).append((m.get("module", ""), m.get("hook") or EARLY, json.dumps([shared, x, mine, used, code_ if compiled else None], sort_keys=True), (ir,) if ir else ()))
+                out.setdefault(name, []).append((m.get("module", ""), m.get("hook") or EARLY, json.dumps([shared, x, mine, used], sort_keys=True), (ir,) if ir else (), blk_info))
         memo["rows", str(self)], memo["tables", str(self)] = out, sorted(tables)
         return out
 
