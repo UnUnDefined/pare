@@ -166,6 +166,10 @@ protected:
 
 class Terms final : public Formulas { // Lanes, ColdExit, Walker
   DenseMap<N, APInt> Tops;
+  DenseMap<std::pair<N, uint64_t>, N> Exts;
+
+  APInt topWith(N X, const Facts *Given, DenseMap<N, APInt> &Cache);
+  N extUncached(N X, unsigned Lo, unsigned W);
 
 public:
   explicit Terms(Dialect D) : Formulas(D) {}
@@ -195,6 +199,10 @@ public:
 };
 
 class LeanTerms final : public Formulas { // Reduce, DynOut
+  DenseMap<std::pair<N, unsigned>, N> Lows;
+
+  N lowUncached(N X, unsigned W);
+
 public:
   explicit LeanTerms(Dialect D) : Formulas(D) {}
 

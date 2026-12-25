@@ -213,11 +213,16 @@ SmallVector<Value *, 16> Formulas::values() const {
 // An upper bound, as an unsigned number. With `Given`, for turns in which these facts hold.
 APInt Terms::top(N X, const Facts *Given) {
   if (!Given)
-    if (auto It = Tops.find(X); It != Tops.end())
-      return It->second;
+    return topWith(X, nullptr, Tops);
+  DenseMap<N, APInt> Local;
+  return topWith(X, Given, Local);
+}
+APInt Terms::topWith(N X, const Facts *Given, DenseMap<N, APInt> &Cache) {
+  if (auto It = Cache.find(X); It != Cache.end())
+    return It->second;
   unsigned W = X->W;
   APInt Max = APInt::getMaxValue(W), R = Max;
-  auto Of = [&](unsigned I) { return top(X->A[I], Given); };
+  auto Of = [&](unsigned I) { return topWith(X->A[I], Given, Cache); };
   switch (X->K) {
   case Op::Const: R = X->C[0]; break;
   case Op::ZExt: R = Of(0).zext(W); break;
@@ -276,8 +281,7 @@ APInt Terms::top(N X, const Facts *Given) {
       if (F->K == Op::SLt && !Is && F->A[0] == X && F->A[1]->isConst(0))
         R = APIntOps::umin(R, APInt::getSignedMaxValue(W));
     }
-  else
-    Tops[X] = R;
+  Cache[X] = R;
   return R;
 }
 Lin Terms::lin(N X) {
@@ -364,6 +368,14 @@ N Terms::sext(N X, unsigned W) {
 N Terms::ext(N X, unsigned Lo, unsigned W) {
   if (!Lo && W == X->W)
     return X;
+  const std::pair<N, uint64_t> Key{X, (uint64_t(Lo) << 32) | W};
+  if (auto It = Exts.find(Key); It != Exts.end())
+    return It->second;
+  N R = extUncached(X, Lo, W);
+  Exts[Key] = R;
+  return R;
+}
+N Terms::extUncached(N X, unsigned Lo, unsigned W) {
   switch (X->K) {
   case Op::Const: return num(X->C[0].extractBits(W, Lo));
   case Op::Ext: return ext(X->A[0], Lo + X->C[0].getZExtValue(), W);
@@ -724,6 +736,14 @@ N LeanTerms::sext(N X, unsigned W) {
 N LeanTerms::low(N X, unsigned W) { // the W lowest bits
   if (W == X->W)
     return X;
+  const std::pair<N, unsigned> Key{X, W};
+  if (auto It = Lows.find(Key); It != Lows.end())
+    return It->second;
+  N R = lowUncached(X, W);
+  Lows[Key] = R;
+  return R;
+}
+N LeanTerms::lowUncached(N X, unsigned W) {
   switch (X->K) {
   case Op::Const: return num(X->C[0].trunc(W));
   case Op::Turn: return turn(W);
