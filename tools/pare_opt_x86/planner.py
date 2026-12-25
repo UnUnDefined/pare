@@ -21,7 +21,7 @@ if str(ROOT / "tools") not in sys.path:
 
 from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import census, hacks, recognize, region as regions, schema, verify  # noqa: E402
-from pare_opt_x86 import kernels, proofs  # noqa: E402
+from pare_opt_x86 import kernels, limbs_unrolled, proofs  # noqa: E402
 from pare_x86_core import solver  # noqa: E402
 
 # Turns that a search makes as before, in copies in front of the loop, before a vector is touched. Chosen on Train alone, by
@@ -416,6 +416,9 @@ NEEDS = {
              ("every load is readable", "proved", "it stays in a page that holds a byte which the loop reads"), ("nothing is written", "proved", "the kernel has no store")],
     "limbs": [("each turn is one step y + x * m + carry", "proved", "both solvers"), ("no data ends the loop", "form", "the loop itself touches every limb that the kernel touches"),
               ("x and y are the same or apart", "guard", "compared before the kernel")],
+    "limbs_unrolled": [("each unrolled N-limb row matches MULX+ADCX+ADOX (N in {4,6,8})", "proved", "limbs_unrolled_proofs.py, both solvers, all 64-bit inputs"),
+                       ("WD-01 noundef/poison gate holds on contract", "proved", "noundef_gate.judge"),
+                       ("x and y are the same or apart for memory-backed rows", "guard", "AA static noalias or runtime apart guard")],
     "hex_decode": [("each turn decodes two digits", "proved", "both solvers"), ("the kernel stops in front of a byte that is no digit", "proved", "the mask of the block"),
                    ("every load is readable", "guard", "a block that would cross into the next page is only read after the rest of this page was all digits"),
                    ("the output does not overwrite digits that are still needed", "guard", "dst <= src or apart")],
@@ -427,7 +430,7 @@ NEEDS = {
                  ("no data ends the loop", "form", "the loop reads the same bytes"),
                  ("a word that was never written is one number", "form", "the kernel freezes what it reads, and the loop may take the same number at each look")],
 }
-KINDS = {"scan": scan, "limbs": limbs, "hex_decode": hex_decode, "hex_encode": hex_encode, "adler4": adler4, "crc32c": crc32c, "crc_fold": crc_fold}
+KINDS = {"scan": scan, "limbs": limbs, "limbs_unrolled": limbs_unrolled.plan_unrolled_region, "hex_decode": hex_decode, "hex_encode": hex_encode, "adler4": adler4, "crc32c": crc32c, "crc_fold": crc_fold}
 
 
 def shapes(c):
@@ -440,6 +443,8 @@ def shapes(c):
         out.append("scan")
     if len(data) == 3 and sorted(steps) == [("load", 8, 8), ("load", 8, 8), ("store", 8, 8)]:
         out.append("limbs")
+    elif limbs_unrolled.has_unrolled_shape(c):
+        out.append("limbs_unrolled")
     known = {"hex_decode": [("load", 1, 2), ("load", 1, 2), ("store", 1, 1)], "hex_encode": [("load", 1, 1), ("store", 1, 2), ("store", 1, 2)],
              "adler4": [("load", 1, 4)] * 4, "crc32c": [("load", 1, 1)]}
     out += [k for k, want in known.items() if sorted(steps) == want]
@@ -579,6 +584,48 @@ def make(contracts, survey, workers=2, only=None):
         else:
             entries.append(entry)
             evidence[entry["proof"]] = more
+    entries.sort(key=lambda e: (e["function"], e["hook"], e["header"]))
+    return entries, evidence, refused
+
+
+def make_unrolled(contracts, survey=None, workers=2, only=None, require_survey=False):
+    """Plan fixed-width unrolled N-limb rows in BOTH loop and straight-line (acyclic) contracts.
+
+    Returns `(entries, evidence, refused)` where each entry has `kind="limbs"` and `unrolled=1`
+    (plus `limbs` in {4, 6, 8} and `mode` in {"memory", "ssa"}).
+    """
+    from pare_opt_x86 import limbs_unrolled_proofs
+
+    limbs_unrolled_proofs.ensure_kernels()
+    prints, tables = surveys(survey) if survey is not None else ({}, {})
+    entries, evidence, refused = [], {}, collections.Counter()
+    for c in schema.load(contracts, check=False).contracts:
+        if c.get("kind") not in ("loop", "acyclic_function", "function") or not c.get("contract_complete"):
+            continue
+        if only and not only(c):
+            continue
+        if not limbs_unrolled.has_unrolled_shape(c):
+            continue
+        meta = c["metadata"]
+        r = regions.RegionContract(c)
+        name = meta.get("hook"), meta.get("function")
+        fp = next(iter(prints[name])) if len(prints.get(name, ())) == 1 else meta.get("ir_sha256", "")
+        if not fp and not require_survey and c.get("kind") != "loop":
+            fp = r.digest
+        if not fp:
+            refused["the function has no single fingerprint"] += 1
+            continue
+        try:
+            entry, ev = limbs_unrolled.plan_unrolled_region(r)
+        except No as e:
+            refused[f"limbs_unrolled: {e}"[:110]] += 1
+            continue
+        ev["preconditions"] = [{"need": n, "status": s, "by": by} for n, s, by in COMMON + NEEDS["limbs_unrolled"]]
+        ev.update(region=r.id, contract=r.digest, function=meta["function"], demangled=meta.get("demangled", ""), source=meta.get("source", ""))
+        proof = hashlib.sha256(json.dumps(ev, sort_keys=True).encode()).hexdigest()
+        header = meta.get("header_block") if meta.get("header_block") is not None else 0
+        entries.append({"function": meta["function"], "hook": meta["hook"], "ir": fp, "region": r.id, "header": header, **entry, "proof": proof})
+        evidence[proof] = ev
     entries.sort(key=lambda e: (e["function"], e["hook"], e["header"]))
     return entries, evidence, refused
 
