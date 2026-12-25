@@ -694,6 +694,71 @@ class Times(unittest.TestCase):
         print(", ".join(f"{n} {v[2]:.2f}" for (n, _), v in t.items()), end=" ", flush=True)
 
 
+# -- buffers that grow (evis_seq_vec_prefix.cpp) ---------------------------------------------------------------------------------------------
+
+GROWTH_RS = r"""
+#[repr(C)] pub struct Buf { cap: usize, at: *mut u8, len: usize }
+#[repr(C)] pub struct Ends { at: *mut u8, end: *mut u8, limit: *mut u8 }
+pub struct Two { n: u64, a: Vec<u8>, b: Vec<u16> }
+extern "C" { fn more(b: *mut Buf); fn wider(e: *mut Ends); fn grow_one(b: *mut Buf); fn look(b: &Buf); fn start(b: *mut Buf); }
+macro_rules! fill { ($name:ident, $b:ident, $s:ident, $m:ident, $body:block) => { #[no_mangle] pub unsafe fn $name($b: *mut Buf, $s: &[u8], $m: usize) $body } }
+// They grow
+#[no_mangle] pub fn g_new(s: &[u8]) -> Vec<u32> { let mut v = Vec::new(); for &x in s { v.push(x as u32 + 1) } v }
+#[no_mangle] pub fn g_borrowed(v: &mut Vec<u8>, s: &[u8]) { for &x in s { v.push(x ^ 1) } }
+#[no_mangle] pub fn g_slices(v: &mut Vec<u8>, s: &[&[u8]]) { for x in s { v.extend_from_slice(x) } }
+#[no_mangle] pub fn g_string(v: &mut String, s: &[u8]) { for &x in s { v.push((x & 127) as char) } }
+#[no_mangle] pub fn g_two(t: &mut Two, s: &[u8]) { for &x in s { t.n += 1; if x < 128 { t.a.push(x) } else { t.b.push(x as u16) } } }
+fill!(g_own, b, s, _m, { for &x in s { if (*b).len == (*b).cap { more(b) } *(*b).at.add((*b).len) = x; (*b).len += 1 } });
+#[no_mangle] pub unsafe fn g_local(s: &[u8]) -> usize { let mut b = Buf { cap: 0, at: 1 as *mut u8, len: 0 }; start(&mut b); for &x in s { if b.cap - b.len < 2 { more(&mut b) } *b.at.add(b.len) = x; *b.at.add(b.len + 1) = !x; b.len += 2 } b.len }
+#[no_mangle] pub unsafe fn g_ends(e: *mut Ends, s: &[u8]) { for &x in s { if (*e).end == (*e).limit { wider(e) } *(*e).end = x; (*e).end = (*e).end.add(1) } }
+// They do not: one point is missing in each
+fill!(n_every, b, s, _m, { for &x in s { grow_one(b); if (*b).len < (*b).cap { *(*b).at.add((*b).len) = x; (*b).len += 1 } } });
+fill!(n_limit, b, s, m, { let mut i = 0; for &x in s { if i == m { grow_one(b) } *(*b).at.add(i) = x; i += 1 } });
+fill!(n_still, b, s, _m, { for &x in s { if (*b).cap == 64 { grow_one(b) } *(*b).at.add((*b).len) = x; (*b).len += 1 } });
+#[no_mangle] pub unsafe fn n_other(b: *mut Buf, c: *mut Buf, s: &[u8]) { for &x in s { if (*b).len == (*b).cap { grow_one(c) } *(*b).at.add((*b).len) = x; (*b).len += 1 } }
+fill!(n_looks, b, s, _m, { for &x in s { if (*b).len == (*b).cap { look(&*b) } *(*b).at.add((*b).len) = x; (*b).len += 1 } });
+fill!(n_kept, b, s, _m, { let at = (*b).at; for &x in s { if (*b).len == (*b).cap { grow_one(b) } *at.add((*b).len) = x; (*b).len += 1 } });
+fill!(n_leaves, b, s, _m, { for &x in s { if (*b).len == (*b).cap { grow_one(b); break } *(*b).at.add((*b).len) = x; (*b).len += 1 } });
+"""
+
+
+@once
+def growing(swapped=False):
+    """{function: does a buffer grow in it}, and the calls that were seen. Swapped: what grows a buffer is called something else, and everything else has a name that says so"""
+    d = seq.folder("growing" + "-swapped" * swapped)
+    source = seq.raw(d, "growth", GROWTH_RS)
+    if swapped:
+        text = source.read_text()
+        for a, b in (("grow_one", "tidy_up"), ("do_reserve_and_handle", "do_something_and_say_so"), ("finish_grow", "finish_what"), ("@more", "@note_it"), ("@wider", "@close_it"), ("@tidy_up(", "@grow_one("), ("@look(", "@finish_grow(")):
+            # In a mangled name a number says how long the next part is, but nobody reads it
+            text = text.replace(a, b)
+        source.write_text(text)
+    log = d / "vec.jsonl"
+    log.unlink(missing_ok=True)
+    seq.opt(source, d / "out.ll", "default<O3>", env={"E1_SURVEY_VEC": log})
+    grows, calls = dict.fromkeys(re.findall(r"pub (?:unsafe )?fn (\w+)", GROWTH_RS) + re.findall(r"^fill!\((\w+)", GROWTH_RS, re.M), False), set()
+    for row in map(json.loads, log.read_text().splitlines()):
+        if row["function"] in grows:
+            grows[row["function"]] |= row["growth"]
+            calls |= {c for c in row["calls"] if row["growth"]}
+    return grows, calls
+
+
+class Grown(unittest.TestCase):
+    def test_the_form_decides(self):
+        grows, calls = growing()
+        self.assertEqual(grows, {k: k.startswith("g_") for k in grows})
+        self.assertEqual(len(grows), 15)
+        self.assertLessEqual({"more", "wider"}, calls)
+        self.assertNotIn("grow_one", calls)  # the function of this name that does not grow anything
+
+    def test_no_name_decides(self):
+        grows, calls = growing(True)
+        self.assertEqual(grows, growing()[0])
+        self.assertLessEqual({"note_it", "close_it"}, calls)
+        self.assertFalse([c for c in calls if re.search("grow_one|finish_grow|do_reserve", c)], calls)
+
+
 # -- main -------------------------------------------------------------------------------------------------------------------------------------------
 
 if __name__ == "__main__":

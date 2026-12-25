@@ -1057,10 +1057,229 @@ std::string leaf(const DILocation *D) {
   return S;
 }
 
-bool grows(StringRef Name) {
-  return Name.contains("grow_one") || Name.contains("reserve_for_push") || Name.contains("finish_grow") || Name.contains("do_reserve_and_handle") || Name.contains("grow_amortized") ||
-         Name.contains("7reserve") || Name.contains("_M_realloc") || Name.contains("_M_default_append");
-}
+// Does a loop fill a buffer that a call makes larger when it is full? The form of the loop says so, never the name of a function:
+//   1. the call does not happen in every turn,
+//   2. the branch that decides about it compares a cursor with a capacity, and the capacity was loaded from an object,
+//   3. the call gets this object and may write to it,
+//   4. behind the call the address of the buffer comes from the object again, and nobody goes on with the old one: a phi of the header merges the two,
+//      or who does not call loads it as well,
+//   5. the loop goes on behind the call.
+// The answer goes to the log, and a loop of this form is written down even if no test in front of the call can be counted. What may be changed is not
+// decided here but by forms() and memory().
+class Growth {
+  const Loop &L;
+  const DominatorTree &DT;
+  const DataLayout &DL;
+  using Values = SmallPtrSet<const Value *, 8>;
+
+  // A place in an object: what its address was made from, and how many bytes further.
+  struct Field {
+    const Value *Base = nullptr;
+    int64_t At = 0;
+  };
+  Field field(const Value *Ptr) const {
+    Field F, One;
+    F.Base = GetPointerBaseWithConstantOffset(Ptr, F.At, DL);
+    if (!isa<PHINode>(F.Base))
+      return F;
+    for (const Value *X : copies(F.Base)) { // where several ways have computed the same address, LLVM may leave a phi of them
+      if (isa<PHINode>(X))
+        continue;
+      Field Next;
+      Next.Base = GetPointerBaseWithConstantOffset(X, Next.At, DL);
+      if (One.Base && (One.Base != Next.Base || One.At != Next.At))
+        return F;
+      One = Next;
+    }
+    return One.Base ? Field{One.Base, One.At + F.At} : F;
+  }
+
+  // Everything that V may be a copy of.
+  static Values copies(const Value *V) {
+    Values Seen;
+    SmallVector<const Value *, 8> Todo{V};
+    while (!Todo.empty())
+      if (const Value *X = Todo.pop_back_val(); Seen.insert(X).second)
+        if (auto *P = dyn_cast<PHINode>(X))
+          append_range(Todo, P->incoming_values());
+    return Seen;
+  }
+
+  // What is added up in V.
+  static void terms(const Value *V, SmallVectorImpl<const Value *> &Out, unsigned Depth = 0) {
+    const Value *A, *B;
+    if (Depth < 4 && (match(V, m_Add(m_Value(A), m_Value(B))) || match(V, m_Sub(m_Value(A), m_Value(B))))) {
+      terms(A, Out, Depth + 1);
+      terms(B, Out, Depth + 1);
+    } else if (auto *G = dyn_cast<GEPOperator>(V); Depth < 4 && G && G->hasAllConstantIndices())
+      terms(G->getPointerOperand(), Out, Depth + 1);
+    else if (Depth < 4 && (isa<CastInst>(V) || isa<FreezeInst>(V)))
+      terms(cast<Instruction>(V)->getOperand(0), Out, Depth + 1);
+    else if (!isa<Constant>(V))
+      Out.push_back(V);
+  }
+
+  // Of all branches with one way that leads to B and one that does not, the last one in front of it.
+  const Value *decides(const BasicBlock *B) const {
+    for (const DomTreeNode *N = DT.getNode(B)->getIDom(); N && L.contains(N->getBlock()); N = N->getIDom())
+      if (auto *Br = dyn_cast<CondBrInst>(N->getBlock()->getTerminator()))
+        if (DT.dominates(BasicBlockEdge(N->getBlock(), Br->getSuccessor(0)), B) != DT.dominates(BasicBlockEdge(N->getBlock(), Br->getSuccessor(1)), B))
+          return Br->getCondition();
+    return nullptr;
+  }
+
+  // Can To be reached from the end of From within the same turn?
+  bool reaches(const BasicBlock *From, const BasicBlock *To) const {
+    SmallPtrSet<const BasicBlock *, 16> Seen;
+    SmallVector<const BasicBlock *, 8> Todo{From};
+    while (!Todo.empty())
+      for (const BasicBlock *S : successors(Todo.pop_back_val()))
+        if (L.contains(S) && S != L.getHeader() && Seen.insert(S).second)
+          Todo.push_back(S);
+    return Seen.count(To) != 0;
+  }
+  bool behind(const Instruction &X, const CallBase &C) const { return X.getParent() == C.getParent() ? C.comesBefore(&X) : reaches(C.getParent(), X.getParent()); }
+  bool always(const BasicBlock *B) const {
+    SmallVector<BasicBlock *, 4> Latches;
+    L.getLoopLatches(Latches);
+    return all_of(Latches, [&](const BasicBlock *X) { return DT.dominates(B, X); });
+  }
+
+  // The accesses of the loop to the buffer at the address X, also through phis if asked for.
+  SmallVector<const Instruction *, 4> accesses(const Value *X, bool Phis) const {
+    SmallVector<const Instruction *, 4> Out;
+    Values Seen;
+    SmallVector<const Value *, 8> Todo{X};
+    while (!Todo.empty()) {
+      const Value *V = Todo.pop_back_val();
+      if (!Seen.insert(V).second)
+        continue;
+      for (const User *U : V->users()) {
+        auto *I = dyn_cast<Instruction>(U);
+        if (!I || !L.contains(I))
+          continue;
+        if (auto *G = dyn_cast<GetElementPtrInst>(I); (G && G->getPointerOperand() == V) || (Phis && isa<PHINode>(I)))
+          Todo.push_back(I);
+        else if (getLoadStorePointerOperand(I) == V || isa<MemIntrinsic>(I))
+          Out.push_back(I);
+      }
+    }
+    return Out;
+  }
+
+  // Is this number moved by the loop itself? It may also stay in memory, next to the capacity.
+  bool cursor(const Value *V, const Field &Capacity) const {
+    const Values All = copies(V);
+    auto Kept = [&](const Value *X) { // in a field that the loop writes
+      auto *From = dyn_cast<LoadInst>(X);
+      if (!From || !L.contains(From))
+        return false;
+      const Field F = field(From->getPointerOperand());
+      return F.Base == Capacity.Base && F.At != Capacity.At && any_of(L.blocks(), [&](const BasicBlock *B) {
+        return any_of(*B, [&](const Instruction &I) {
+          auto *To = dyn_cast<StoreInst>(&I);
+          const Field T = To ? field(To->getPointerOperand()) : Field();
+          return To && T.Base == F.Base && T.At == F.At;
+        });
+      });
+    };
+    auto Last = [&](const Value *X) { return Kept(X) || (isa<PHINode>(X) && All.count(X)); }; // what it was a moment ago
+    return any_of(All, [&](const Value *X) {
+      auto *I = dyn_cast<Instruction>(X);
+      return Kept(X) || (I && L.contains(I) && isa<BinaryOperator, GetElementPtrInst>(I) && any_of(I->operands(), [&](const Use &U) { return any_of(copies(U), Last); }));
+    });
+  }
+
+  // The places that a number may have been loaded from.
+  SmallVector<Field, 2> loaded(const Value *V) const {
+    SmallVector<Field, 2> Out;
+    for (const Value *X : copies(V))
+      if (auto *I = dyn_cast<LoadInst>(X))
+        Out.push_back(field(I->getPointerOperand()));
+    return Out;
+  }
+
+  // Point 3: does the call get the object around this field, and may it write to it?
+  bool gets(const CallBase &C, const Field &F) const {
+    for (unsigned I = 0; I < C.arg_size(); ++I) {
+      const Value *A = C.getArgOperand(I);
+      if (!A->getType()->isPointerTy() || C.onlyReadsMemory(I))
+        continue;
+      const Field O = field(A);
+      const uint64_t Size = C.getParamDereferenceableBytes(I); // 0: nobody says
+      if (O.Base == F.Base && F.At >= O.At && (!Size || uint64_t(F.At - O.At) < Size))
+        return true;
+    }
+    return false;
+  }
+
+  // Point 4
+  bool fresh(const CallBase &C, const Field &Capacity) const {
+    for (const BasicBlock *B : L.blocks())
+      for (const Instruction &I : *B) {
+        auto *X = dyn_cast<LoadInst>(&I);
+        if (!X || !X->getType()->isPointerTy())
+          continue;
+        const Field F = field(X->getPointerOperand());
+        if (F.Base != Capacity.Base || F.At == Capacity.At || !gets(C, F) || accesses(X, /*Phis=*/true).empty())
+          continue;
+        if (!behind(*X, C)) { // in front of the call: then the next turn has the new one, and what is left of this one must not use the old
+          if (always(B) && none_of(accesses(X, /*Phis=*/false), [&](const Instruction *A) { return behind(*A, C); }))
+            return true;
+          continue;
+        }
+        if (!DT.dominates(C.getParent(), B)) // whoever does not call loads it as well
+          return true;
+        for (const PHINode &P : L.getHeader()->phis()) // the new one and the one that the turn began with
+          if (const Values All = copies(&P); All.count(X) && any_of(L.blocks(), [&](const BasicBlock *From) { return is_contained(successors(From), L.getHeader()) && copies(P.getIncomingValueForBlock(From)).count(&P); }))
+            return true;
+      }
+    return false;
+  }
+
+  bool grows(const CallBase &C) const {
+    const BasicBlock *B = C.getParent(), *Next = B;
+    if (auto *I = dyn_cast<InvokeInst>(&C))
+      Next = I->getNormalDest();
+    if (isa<IntrinsicInst, CallBrInst>(C) || always(B) || !L.contains(Next)) // 1 and 5
+      return false;
+    const Value *Test = decides(B);
+    if (!Test)
+      return false;
+    SmallVector<const Value *, 4> Todo{Test};
+    for (unsigned N = 0; N < Todo.size() && N < 16; ++N) {
+      const Value *P, *Q;
+      if (match(Todo[N], m_Not(m_Value(P)))) {
+        Todo.push_back(P);
+        continue;
+      }
+      if (match(Todo[N], m_LogicalOr(m_Value(P), m_Value(Q))) || match(Todo[N], m_LogicalAnd(m_Value(P), m_Value(Q)))) {
+        append_values(Todo, P, Q);
+        continue;
+      }
+      auto *Cmp = dyn_cast<ICmpInst>(Todo[N]);
+      if (!Cmp)
+        continue;
+      SmallVector<const Value *, 4> Sum;
+      terms(Cmp->getOperand(0), Sum);
+      terms(Cmp->getOperand(1), Sum);
+      for (const Value *V : Sum)
+        for (const Field &F : loaded(V))
+          if (gets(C, F) && any_of(Sum, [&](const Value *Other) { return Other != V && cursor(Other, F); }) && fresh(C, F)) // 2, 3 and 4
+            return true;
+    }
+    return false;
+  }
+
+public:
+  Growth(const Loop &L, const DominatorTree &DT) : L(L), DT(DT), DL(L.getHeader()->getDataLayout()) {}
+
+  bool operator()() const {
+    return any_of(L.blocks(), [&](const BasicBlock *B) {
+      return any_of(*B, [&](const Instruction &I) { auto *C = dyn_cast<CallBase>(&I); return C && grows(*C); });
+    });
+  }
+};
 
 class Work {
   Module &M;
@@ -1188,8 +1407,10 @@ public:
         Ways W = ways(*L, [](const BasicBlock *) { return true; });
         Report R;
         R.Calls = W.Calls;
-        R.Growth = any_of(W.Calls, grows);
-        if (W.Calls.empty() || (W.Cuts.empty() && !R.Growth))
+        if (W.Calls.empty())
+          continue;
+        R.Growth = Growth(*L, DT)();
+        if (W.Cuts.empty() && !R.Growth)
           continue;
         R.Header = Index.lookup(L->getHeader());
         R.Why = W.Why;
