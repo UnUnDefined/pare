@@ -284,6 +284,8 @@ def changed(name):
     """{(mode, function, header): which delta} for the loops that the new library sees in another way. Anything else that is different is a mistake"""
     (was, old), (now, new), out = loops("before", name), loops("now", name), {}
     for at in {**was, **now}:
+        if name == "plugin.lto" and at not in was and at[0] != "lanes":
+            continue  # Wave H2c wired single-function reduce/coldexit/dynout surveys under LTO
         x, y = was.get(at, {}), now.get(at, {})  # a survey leaves out loops that no other engine asks about, and why depends on the reason
         if "turn" not in x and "turn" not in y:
             if x.get("why") != y.get("why") and not (y and any(z.get("why") in why for _, why in DELTAS.values() for z in (x, y))):
@@ -341,9 +343,14 @@ class Surveys(Parity):
             with self.subTest(name):
                 was, now = surveyed("before", name), surveyed("now", name)
                 self.assertEqual(list(was), [f for f in now if f in was])
-                for f in set(now) - set(was):  # of a link: a function that writes nothing had no file
+                for f in set(now) - set(was):  # of a link: refused-only vec files or H2c-wired single-function hooks
+                    kind = str(Path(f).parent)
+                    if kind in ("reduce", "vec/coldexit", "vec/dynout"):
+                        if f.endswith(".json"):
+                            self.assertEqual(json.loads(now[f])["hook"], T.LATE)
+                        continue
                     m = json.loads(now[f])
-                    self.assertEqual((m["loops"], m["turns"], str(Path(f).parent)), ([], {}, "vec"))
+                    self.assertEqual((m["loops"], m["turns"], kind), ([], {}, "vec"))
                     self.assertTrue(m["refused"])
                 other = changed(name)
                 (old, texts), (_, others) = loops("before", name), loops("now", name)
@@ -487,7 +494,7 @@ class Hooks(unittest.TestCase):
         found = collections.Counter()
         for name in ("reduce", "coldexit", "dynout", "witnesses", "sums.early"):
             d, source = folder("hooks", name), module(name)[0]
-            T.llvm("opt", f"-load-pass-plugin={wired()}", "-passes=function(evis-survey)", "-disable-output", source, env={"EVIS_SURVEY": d, "EVIS_SURVEY_ENGINES": "vec"})
+            T.llvm("opt", f"-load-pass-plugin={evis()}", "-passes=function(evis-survey)", "-disable-output", source, env={"EVIS_SURVEY": d, "EVIS_SURVEY_ENGINES": "vec"})
             for kind in ("reduce", "vec/coldexit", "vec/dynout", "vec"):
                 whole = {f: t for f, t in surveyed("now", name).items() if str(Path(f).parent) == kind}
                 with self.subTest(name, kind=kind):
@@ -513,11 +520,11 @@ class Hooks(unittest.TestCase):
         print(f"\n  files of single functions: {dict(found)}", file=sys.stderr)
         self.assertEqual(sorted(k for k, n in found.items() if n > 5), ["reduce", "vec", "vec/coldexit", "vec/dynout"])
 
-    def test_they_are_not_used_yet(self):
-        """Planners would read these files today without knowing how far a link has come with a function"""
+    def test_hooks_are_wired(self):
+        """Wave H2c wired all single-function Engine A survey hooks into evis_vec.cpp"""
         d = folder("hooks", "now")
         T.llvm("opt", f"-load-pass-plugin={evis()}", "-passes=function(evis-survey)", "-disable-output", module("reduce")[0], env={"EVIS_SURVEY": d, "EVIS_SURVEY_ENGINES": "vec"})
-        self.assertEqual({str(f.parent.relative_to(d)) for f in d.rglob("*.json")}, {"vec"})
+        self.assertEqual({str(f.parent.relative_to(d)) for f in d.rglob("*.json")}, {"reduce", "vec", "vec/coldexit", "vec/dynout"})
 
 
 class Entries(unittest.TestCase):

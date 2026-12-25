@@ -2742,7 +2742,7 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
     B.CreateCondBr(Ok, First, Rest);
     Skip(First);
     B.SetInsertPoint(First);
-    Scalars There{B, T, Out, nullptr};
+    Scalars There{B, T, Out, B.getInt64(0)};
     Ok = late(B, S, There);
   }
   B.CreateCondBr(Ok, Enter, Rest);
