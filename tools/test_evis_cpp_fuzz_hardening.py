@@ -606,6 +606,179 @@ def long_line_of_steps(count=600):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# Part-2 hardening regressions (evis_vec_symbolic, evis_vec_walker, evis_vec_pixel, evis_common)
+
+
+@case
+def accumulators_again():
+    """Unwrapped 45-level select accumulator diamond (exercises evis_vec_walker.cpp Walker::peel memoization)."""
+    return accumulators()
+
+
+@case
+def steps_again():
+    """3000 sequential steps in one turn (exercises iterative Reader::read and Trial::get in evis_vec_pixel.cpp on 2 MB stack)."""
+    return long_line_of_steps(3000)
+
+
+@case
+def calls_again():
+    """6000-deep call chain (exercises TransitiveIndex + SCC reachability + SHA-NI in evis_common.cpp)."""
+    return chain_of_calls(6000)
+
+
+@case
+def guess_mixed_widths(scalable=True):
+    """Mixed-width, odd-width, non-default address-space, and scalable pre-loop stores read inside the loop.
+    Reproduces the llvm-stress seeds 20 & 88 APInt::operator== bit-width mismatch crash in evis_vec_symbolic.cpp Walker::guess."""
+    mixed_two = loop(
+        lines("  %v = load i8, ptr %cell", "  %p = getelementptr inbounds i8, ptr %in, i64 %i", "  %x = load i8, ptr %p", "  %y = add i8 %x, %v",
+              "  %q = getelementptr inbounds i8, ptr %out, i64 %i", "  store i8 %y, ptr %q"),
+        args="ptr noalias %in, ptr noalias %out, ptr %cell, i64 %n", name="guess_i1_i8",
+        before=["  store i1 true, ptr %cell", "  store i8 1, ptr %cell"])
+    mixed_one = loop(
+        lines("  %v = load i8, ptr %cell", "  %p = getelementptr inbounds i8, ptr %in, i64 %i", "  %x = load i8, ptr %p", "  %y = add i8 %x, %v",
+              "  %q = getelementptr inbounds i8, ptr %out, i64 %i", "  store i8 %y, ptr %q"),
+        args="ptr noalias %in, ptr noalias %out, ptr %cell, i64 %n", name="guess_only_i1",
+        before=["  store i1 true, ptr %cell"])
+    mixed_i7 = loop(
+        lines("  %v = load i8, ptr %cell", "  %p = getelementptr inbounds i8, ptr %in, i64 %i", "  %x = load i8, ptr %p", "  %y = xor i8 %x, %v",
+              "  %q = getelementptr inbounds i8, ptr %out, i64 %i", "  store i8 %y, ptr %q"),
+        args="ptr noalias %in, ptr noalias %out, ptr %cell, i64 %n", name="guess_i7_i8",
+        before=["  store i7 3, ptr %cell", "  store i8 3, ptr %cell"])
+    as270 = loop(
+        lines("  %v = load i8, ptr %slot", "  %p = getelementptr inbounds i8, ptr %in, i64 %i", "  %x = load i8, ptr %p", "  %y = add i8 %x, %v",
+              "  %q = getelementptr inbounds i8, ptr %out, i64 %i", "  store i8 %y, ptr %q"),
+        args="ptr noalias %in, ptr noalias %out, ptr addrspace(270) %p270, i64 %n", name="guess_as270",
+        before=["  %slot = alloca i8", "  store i8 5, ptr %slot", "  %q270 = getelementptr inbounds i8, ptr addrspace(270) %p270, i32 4", "  store i8 1, ptr addrspace(270) %q270"])
+    if not scalable:
+        return mixed_two + mixed_one + mixed_i7 + as270
+    scale_loop = lines(
+        "define internal void @put_scale_i8(ptr %p, i8 %v) nounwind {",
+        "  store i8 %v, ptr %p",
+        "  ret void",
+        "}",
+        "define void @guess_scalable(ptr noalias %in, ptr noalias %out, ptr %cell, i64 %n) nounwind {",
+        "entry:",
+        "  store <vscale x 4 x i8> zeroinitializer, ptr %cell",
+        "  store i8 1, ptr %cell",
+        "  %some = icmp ne i64 %n, 0",
+        "  br i1 %some, label %loop, label %done",
+        "loop:",
+        "  %i = phi i64 [ 0, %entry ], [ %next, %latch ]",
+        "  %v = load i8, ptr %cell",
+        "  br i1 false, label %dead_sv, label %latch",
+        "dead_sv:",
+        "  %sv = load <vscale x 4 x i8>, ptr %cell",
+        "  store <vscale x 4 x i8> %sv, ptr %cell",
+        "  br label %latch",
+        "latch:",
+        "  %p = getelementptr inbounds i8, ptr %in, i64 %i",
+        "  %x = load i8, ptr %p",
+        "  %y = add i8 %x, %v",
+        "  %q = getelementptr inbounds i8, ptr %out, i64 %i",
+        "  call void @put_scale_i8(ptr %q, i8 %y)",
+        "  %next = add nuw i64 %i, 1",
+        "  %more = icmp ult i64 %next, %n",
+        "  br i1 %more, label %loop, label %done",
+        "done:",
+        "  ret void",
+        "}",
+    )
+    return mixed_two + mixed_one + mixed_i7 + as270 + scale_loop
+
+
+@case
+def walker_cursor_and_reduction_diamonds():
+    """45-level select cursor diamond (Walker::moved), 45-level umax/xor reduction diamond (Walker::reduction),
+    undef unsupported-type inner PHIs (Walker::arrive), and scalar-ptr vector-index GEPs (Walker::gep)."""
+    cur_body = ["  %p = getelementptr inbounds i32, ptr %in, i64 %i", "  %x = load i32, ptr %p", "  %q = getelementptr inbounds i32, ptr %out, i64 %o0", "  store i32 %x, ptr %q"]
+    for k in range(45):
+        cur_body += [f"  %c{k} = icmp sgt i32 %x, {k * 3 - 50}", f"  %u{k} = add i64 %o{k}, 1", f"  %v{k} = add i64 %o{k}, 2", f"  %o{k + 1} = select i1 %c{k}, i64 %u{k}, i64 %v{k}"]
+    cur_fn = loop(lines(cur_body), name="cursor_select_diamond", ret="i64", phis=["  %o0 = phi i64 [ 0, %entry ], [ %o45, %loop ]"],
+                  result="%r", done=["  %r = phi i64 [ 0, %entry ], [ %o45, %loop ]"])
+    red_body = ["  %p = getelementptr inbounds i32, ptr %in, i64 %i", "  %x = load i32, ptr %p", "  %m0 = call i32 @llvm.umax.i32(i32 %acc, i32 %x)"]
+    for k in range(45):
+        red_body += [f"  %m{k + 1} = call i32 @llvm.umax.i32(i32 %m{k}, i32 %m{k})"]
+    red_fn = "declare i32 @llvm.umax.i32(i32, i32)\n" + loop(
+        lines(red_body, "  %q = getelementptr inbounds i32, ptr %out, i64 %i", "  store i32 %x, ptr %q"),
+        name="reduction_umax_diamond", ret="i32", phis=["  %acc = phi i32 [ 0, %entry ], [ %m45, %loop ]"],
+        result="%r", done=["  %r = phi i32 [ 0, %entry ], [ %m45, %loop ]"])
+    arrive_fn = lines(
+        "define void @arrive_undef_wide_and_vec_gep(ptr noalias %in, ptr noalias %out, i64 %n) nounwind {",
+        "entry:",
+        "  %some = icmp ne i64 %n, 0",
+        "  br i1 %some, label %loop, label %done",
+        "loop:",
+        "  %i = phi i64 [ 0, %entry ], [ %next, %merge ]",
+        "  %p = getelementptr inbounds i8, ptr %in, i64 %i",
+        "  %x = load i8, ptr %p",
+        "  %vg = getelementptr i8, ptr %in, <2 x i64> <i64 0, i64 1>",
+        "  %vp = extractelement <2 x ptr> %vg, i32 0",
+        "  %vx = load i8, ptr %vp",
+        "  %cond = icmp ugt i8 %x, 5",
+        "  br i1 %cond, label %left, label %right",
+        "left:",
+        "  br label %merge",
+        "right:",
+        "  br label %merge",
+        "merge:",
+        "  %u128 = phi i128 [ undef, %left ], [ undef, %right ]",
+        "  %uas1 = phi ptr addrspace(1) [ undef, %left ], [ undef, %right ]",
+        "  %y = add i8 %x, %vx",
+        "  %q = getelementptr inbounds i8, ptr %out, i64 %i",
+        "  store i8 %y, ptr %q",
+        "  %next = add nuw i64 %i, 1",
+        "  %more = icmp ult i64 %next, %n",
+        "  br i1 %more, label %loop, label %done",
+        "done:",
+        "  ret void",
+        "}",
+    )
+    return cur_fn + red_fn + arrive_fn
+
+
+@case
+def pixel_formula_extremes(scalable=True):
+    """Pixel formula overflow/division/blowup/width/stack guards in evis_vec_pixel.cpp:
+    chained lshr (__int128 floorOf overflow/SIGFPE), huge mul, 25-level udiv tree, i256 PHI pin,
+    INT64_MAX alloca offset, scalable alloca access, and 3000-step pixel-eligible add chain."""
+    lshr_body = ["  %p = getelementptr inbounds i64, ptr %in, i64 %i", "  %x0 = load i64, ptr %p"]
+    for k in range(6):
+        lshr_body += [f"  %s{k} = lshr i64 %x{k}, 32", f"  %x{k + 1} = add i64 %s{k}, 1"]
+    lshr_body += ["  %m1 = mul i64 %x6, -4611686018427387904", "  %m2 = mul i64 %m1, 9223372036854775807",
+                  "  %b = trunc i64 %m2 to i8", "  %q = getelementptr inbounds i8, ptr %out, i64 %i", "  store i8 %b, ptr %q"]
+    lshr_fn = loop(lines(lshr_body), name="pixel_floor_mul_overflow")
+
+    udiv_body = ["  %p = getelementptr inbounds i8, ptr %in, i64 %i", "  %b0 = load i8, ptr %p", "  %z0 = zext i8 %b0 to i32"]
+    for k in range(25):
+        udiv_body += [f"  %d{k}a = udiv i32 %z{k}, 3", f"  %d{k}b = udiv i32 %z{k}, 5", f"  %z{k + 1} = add i32 %d{k}a, %d{k}b"]
+    udiv_body += ["  %res = trunc i32 %z25 to i8", "  %q = getelementptr inbounds i8, ptr %out, i64 %i", "  store i8 %res, ptr %q"]
+    udiv_fn = loop(lines(udiv_body), name="pixel_udiv_blowup")
+
+    wide_pin_fn = loop(
+        lines("  %p = getelementptr inbounds i8, ptr %in, i64 %i", "  %b = load i8, ptr %p",
+              "  %t = trunc i256 %big to i8", "  %y = add i8 %b, %t",
+              "  %q = getelementptr inbounds i8, ptr %out, i64 %i", "  store i8 %y, ptr %q"),
+        name="pixel_i256_pin", phis=["  %big = phi i256 [ 123456789012345678901234567890, %entry ], [ %big, %loop ]"])
+
+    deep_valid_body = ["  %p = getelementptr inbounds i16, ptr %in, i64 %i", "  %w0 = load i16, ptr %p", "  %x0 = sext i16 %w0 to i32"]
+    for k in range(3000):
+        deep_valid_body += [f"  %x{k + 1} = add i32 %x{k}, 1"]
+    deep_valid_body += ["  %shr = ashr i32 %x3000, 8", "  %res = trunc i32 %shr to i8",
+                        "  %q = getelementptr inbounds i8, ptr %out, i64 %i", "  store i8 %res, ptr %q"]
+    deep_valid_fn = loop(lines(deep_valid_body), name="pixel_3000_valid_steps")
+
+    if not scalable:
+        return lshr_fn + udiv_fn + wide_pin_fn + deep_valid_fn
+    scalable_alloca_fn = loop(
+        lines("  store <vscale x 4 x i8> zeroinitializer, ptr %slot", "  %sv = load <vscale x 4 x i8>, ptr %slot",
+              "  %e = extractelement <vscale x 4 x i8> %sv, i32 0", "  %q = getelementptr inbounds i8, ptr %out, i64 %i", "  store i8 %e, ptr %q"),
+        name="pixel_scalable_alloca", before=["  %slot = alloca <vscale x 4 x i8>"])
+    return lshr_fn + udiv_fn + wide_pin_fn + deep_valid_fn + scalable_alloca_fn
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 
 
 # What a case is made with, by pipeline, if not as it stands above. LLVM itself needs 2^60 steps for one of them and seconds for others, and does not take
@@ -614,6 +787,8 @@ ARGS = {
     "fibonacci_sums": {"O3": [26]},
     "fibonacci_growth": {"O3": [24]},
     "scalable_vectors": {"O3": [False]},
+    "guess_mixed_widths": {"O3": [False]},
+    "pixel_formula_extremes": {"O3": [False]},
     "boolean_lattice": {"O3": [2]},                                 # O3 takes the switch away that keeps other engines out, see `switched`
     "ends_of_the_numbers": {"O3": [-2**61, 2**61 - 1]},
     "chain_of_calls": {"contracts": [4000]},
@@ -621,15 +796,12 @@ ARGS = {
     "long_chain_of_choices": {"contracts": [2000]},
     "many_freezes": {"O3": [400], "raw": [400], "contracts": [2000]},
 }
-# What is still open in files that this test does not come with. Not run, unless EVIS_FUZZ_ALL=1: docs/fix_cpp_fuzz_hardening_report.md has the places.
+# What is still open in unowned files outside Part-1 & Part-2. Not run unless EVIS_FUZZ_ALL=1: docs/fix_cpp_fuzz_part2_report.md has the places.
 ELSEWHERE = {
-    "accumulators_again": accumulators,                             # evis_vec_walker.cpp, `peel`: 2^45 ways
-    "conditions_again": conditions,                                 # evis_vec_symbolic.cpp, `known`, and the walk of evis_vec_pixel.cpp: 2^45 ways
-    "lattice_again": lattice,                                       # evis_vec_symbolic.cpp, `known`
-    "ends_again": ends,                                             # evis_vec_symbolic.cpp: distances that do not fit into int64_t
-    "bytes_again": lambda: many_bytes_in_a_turn(600),               # evis_seq_parsers.cpp: each load against all others, for each byte
-    "steps_again": lambda: long_line_of_steps(3000),                # evis_vec_pixel.cpp, `Reader`: a frame for each step, and 2 MB of stack
-    "calls_again": lambda: chain_of_calls(6000),                    # evis_common.cpp, `FunctionFingerprint::transitive`: each function with all below it
+    "conditions_again": conditions,                                 # evis_vec_coldexit.cpp, `known`/`require`: 2^45 ways (unowned; symbolic & pixel fixed)
+    "lattice_again": lattice,                                       # evis_vec_coldexit.cpp, `known`/`require`: 2^45 ways (unowned; symbolic fixed)
+    "ends_again": ends,                                             # evis_vec_coldexit.cpp, `read`/`write`: int64_t overflow (unowned; symbolic & walker fixed)
+    "bytes_again": lambda: many_bytes_in_a_turn(600),               # evis_seq_parsers.cpp: each load against all others, for each byte (unowned)
 }
 if "EVIS_FUZZ_ALL" in os.environ:
     CASES |= ELSEWHERE
@@ -667,7 +839,7 @@ def pipelines(name):
 WRONG = re.compile(r"runtime error:|ERROR: AddressSanitizer|SUMMARY: \w*Sanitizer|PLEASE submit a bug report|broken IR|LLVM ERROR|Assertion")
 
 
-def run(name, which, pipeline, library, limit=LIMIT, keep=None, text=None):
+def run(name, which, pipeline, library, limit=LIMIT, keep=None, text=None, extra_env=None):
     """One case through opt. Returns (seconds, what went wrong or an empty string, folder with what was written if `keep` is one)."""
     folder = Path(keep or tempfile.mkdtemp(prefix="evis-fuzz-"))
     try:
@@ -678,6 +850,8 @@ def run(name, which, pipeline, library, limit=LIMIT, keep=None, text=None):
             (folder / f).mkdir(exist_ok=True)
         env |= {"EVIS_SURVEY": str(folder / "survey"), "EVIS_SURVEY_ENGINES": "all", "EVIS_CONTRACT_MODE": "full", "EVIS_CONTRACT_OUT": str(folder / "contracts"), "EVIS_CONTRACT_FLAGS": FULL, "EVIS_CLANG_GUARD": "draft",
                 "EVIS_CLANG_GUARD_ALL": "1", "EVIS_VEC_PREFIX": "1", "EVIS_ANTI_SLP": "auto", "EVIS_LOG": str(folder / "log.jsonl")}
+        if extra_env:
+            env |= extra_env
         if which == "asan":
             env |= {"LD_PRELOAD": runtimes(), "ASAN_OPTIONS": "detect_leaks=0:alloc_dealloc_mismatch=0:detect_container_overflow=0:halt_on_error=1:detect_stack_use_after_return=1", "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"}
         # 2 MB of stack is what the threads of rustc have that run the passes. The sanitizers need many times as much for each call.
@@ -735,6 +909,95 @@ class Hardening(unittest.TestCase):
                             self.assertIn("pare.cell", held[1], "the value from before the store")
                         elif padding < 90:
                             self.assertEqual(held[1], "%old")
+
+    def test_symbolic_walker_and_pixel_hardening(self):
+        """Directly exercise conditions(), lattice(), and ends() through evis_vec_symbolic.cpp, evis_vec_walker.cpp, and evis_vec_pixel.cpp
+        without hitting unowned evis_vec_coldexit.cpp."""
+        def with_cpu(ir):
+            return HEAD + re.sub(r"^(define .*?)(?= personality | \{$)", rf"\1 {CPU}", ir, flags=re.M)
+
+        def via_helper_store(ir):
+            # Rewrite simple stores into a 1-block internal helper call: evis_vec_symbolic & evis_vec_walker inline it via writesThrough,
+            # while unowned evis_vec_coldexit.cpp skips calls in the loop body.
+            helper = (
+                f"define internal void @put_i8(ptr %p, i8 %v) {CPU} {{\n  store i8 %v, ptr %p\n  ret void\n}}\n"
+                f"define internal void @put_i32(ptr %p, i32 %v) {CPU} {{\n  store i32 %v, ptr %p\n  ret void\n}}\n"
+            )
+            rewritten = re.sub(r"store (i8|i32) ([^,\n]+), ptr (%\S+)", r"call void @put_\1(ptr \3, \1 \2)", ir)
+            return helper + rewritten
+
+        def pixel_alloca_far():
+            return loop(
+                lines("  %ap = getelementptr i8, ptr %slot, i64 9223372036854775804", "  %av = load i64, ptr %ap",
+                      "  %t = trunc i64 %av to i8", "  %q = getelementptr inbounds i8, ptr %out, i64 %i", "  store i8 %t, ptr %q"),
+                name="pixel_alloca_far", before=["  %slot = alloca i64", "  store i64 7, ptr %slot"])
+
+        # 1. evis_vec_pixel.cpp alone (EVIS_SURVEY_ENGINES=pixel) and
+        # 2. Both evis_vec_symbolic.cpp AND evis_vec_walker.cpp via internal helper store (full survey engines=all)
+        for name, gen in (("conditions", conditions), ("lattice", lattice), ("ends", ends), ("pixel_alloca_far", pixel_alloca_far)):
+            text = with_cpu(gen())
+            for which, library in self.libraries.items():
+                with self.subTest(case=name, library=which, mode="pixel_only"), tempfile.TemporaryDirectory() as d:
+                    took, wrong = run(name, which, "raw", library, keep=d, text=text, extra_env={"EVIS_SURVEY_ENGINES": "pixel"})
+                    self.assertFalse(wrong, f"{name} {which} pixel_only ({took:.2f}s): {wrong}")
+            helper_text = with_cpu(via_helper_store(gen()))
+            for which, library in self.libraries.items():
+                with self.subTest(case=name, library=which, mode="symbolic_and_walker_helper"):
+                    took, wrong = run(name + "_helper", which, "raw", library, text=helper_text)
+                    self.assertFalse(wrong, f"{name}_helper {which} ({took:.2f}s): {wrong}")
+
+    def test_transitive_fingerprint_equivalence(self):
+        """FunctionFingerprint::transitive must produce bit-for-bit identical SHA-256 digests between HashSlow (<= 128 functions)
+        and TransitiveIndex + SCC reachability (> 128 functions), including chains, diamonds, 2-cycles, 5-cycles, self-loops, and decls."""
+        sub_n = 100
+        edges = {i: [] for i in range(sub_n)}
+        for i in range(79):
+            edges[i].append(i + 1)
+        edges[5].append(40)
+        edges[10].append(70)
+        edges[0].append(80)
+        for i in range(80, 84):
+            edges[i].append(i + 1)
+        edges[84].append(80)
+        edges[82].append(85)
+        edges[90].append(91)
+        edges[91].extend([90, 92])
+        edges[95].extend([95, 96])
+
+        def build_mod(pad):
+            parts = [HEAD, "declare i64 @ext_a(i64)\n"]
+            for i in range(sub_n):
+                body = [f"  %a0 = add i64 %x, {i + 7}"]
+                cur = "%a0"
+                for j, to in enumerate(edges[i]):
+                    nxt = f"%c{j}"
+                    body.append(f"  {nxt} = call i64 @fn_{to}(i64 {cur})")
+                    cur = nxt
+                if i in (0, 82, 95):
+                    body.append(f"  %ea = call i64 @ext_a(i64 {cur})")
+                    cur = "%ea"
+                body.append(f"  ret i64 {cur}")
+                parts.append(f"define internal i64 @fn_{i}(i64 %x) noinline {CPU} {{\n" + "\n".join(body) + "\n}\n")
+            for k in range(pad):
+                parts.append(f"define internal i64 @pad_{k}(i64 %x) noinline {CPU} {{\n  %y = add i64 %x, {k}\n  ret i64 %y\n}}\n")
+            return "".join(parts)
+
+        small_ir, large_ir = build_mod(0), build_mod(200)
+        for which, library in self.libraries.items():
+            with self.subTest(library=which), tempfile.TemporaryDirectory() as d_small, tempfile.TemporaryDirectory() as d_large:
+                for label, ir, d in (("small", small_ir, d_small), ("large", large_ir, d_large)):
+                    took, wrong = run("fp_" + label, which, "raw", library, keep=d, text=ir, extra_env={"EVIS_SURVEY_ENGINES": "hints", "EVIS_CONTRACT_MODE": "off"})
+                    self.assertFalse(wrong, f"fp_{label} {which} ({took:.2f}s): {wrong}")
+                recs_small = list((Path(d_small) / "survey").rglob("*.jsonl"))
+                recs_large = list((Path(d_large) / "survey").rglob("*.jsonl"))
+                self.assertEqual(len(recs_small), 1)
+                self.assertEqual(len(recs_large), 1)
+                fp_small = {o["function"]: o["fingerprint"] for o in map(json.loads, recs_small[0].read_text().splitlines())}
+                fp_large = {o["function"]: o["fingerprint"] for o in map(json.loads, recs_large[0].read_text().splitlines())}
+                self.assertEqual(len(fp_small), sub_n)
+                for i in range(sub_n):
+                    fn = f"fn_{i}"
+                    self.assertEqual(fp_small[fn], fp_large[fn], f"fingerprint mismatch for {fn} on {which}")
 
 
 for _name in CASES:

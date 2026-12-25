@@ -220,6 +220,7 @@ struct Walker : Doings {
   // On one of two ways that data chose between: when a turn comes here, what is true then, and which loads this way has done.
   N Path = nullptr;
   Facts Here;
+  DenseMap<N, N> KnownMemo; // valid until Known or Here changes
   SmallPtrSet<N, 16> *Sure = &Real;
   unsigned Forks = 0;
   DenseMap<BasicBlock *, BasicBlock *> After; // see `join`
@@ -286,9 +287,9 @@ struct Walker : Doings {
     if (isa<ConstantPointerNull>(V))
       return T.num(64, 0);
     if (V->getType()->isPointerTy()) {
-      APInt Off(64, 0);
+      APInt Off(DL.getIndexTypeSizeInBits(V->getType()), 0);
       Value *Base = V->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/true);
-      return Outer[V] = T.add(T.make(Op::Sym, 64, {}, {}, Base), T.num(Off));
+      return Outer[V] = T.add(T.make(Op::Sym, 64, {}, {}, Base), T.num(Off.sextOrTrunc(64)));
     }
     return Outer[V] = T.make(Op::Sym, W, {}, {}, V);
   }
@@ -307,26 +308,35 @@ struct Walker : Doings {
   // -- facts
 
   N known(N X) {
-    if (X->W != 1 || X->isConst())
+    if (X->W != 1 || X->isConst() || (Known.empty() && Here.empty()))
       return X;
+    if (auto It = KnownMemo.find(X); It != KnownMemo.end())
+      return It->second;
     for (const Facts *Of : {&Known, &Here})
       if (auto It = Of->find(X); It != Of->end())
-        return T.bit(It->second);
+        return KnownMemo[X] = T.bit(It->second);
+    N R = X;
     if (X->K == Op::Not)
-      return T.notOf(known(X->A[0]));
-    if (X->K == Op::And || X->K == Op::Or || X->K == Op::Xor)
-      return T.both(X->K, known(X->A[0]), known(X->A[1]));
-    if (X->K == Op::Select)
-      return T.select(known(X->A[0]), known(X->A[1]), known(X->A[2]));
-    return X;
+      R = T.notOf(known(X->A[0]));
+    else if (X->K == Op::And || X->K == Op::Or || X->K == Op::Xor)
+      R = T.both(X->K, known(X->A[0]), known(X->A[1]));
+    else if (X->K == Op::Select)
+      R = T.select(known(X->A[0]), known(X->A[1]), known(X->A[2]));
+    return KnownMemo[X] = R;
   }
   void ask(Guard::KindT K, N X, bool Is) {
     BasicBlock *Cold = Leads ? cold(Leads) : nullptr;
     Guards.push_back({{K, X, Is}, Cold, Cold && L.contains(Cold) && none_of(*Cold, [](Instruction &I) { auto *C = dyn_cast<CallBase>(&I); return C && C->doesNotReturn(); })});
   }
   bool require(N X, bool Is) {
+    SmallDenseSet<std::pair<N, unsigned>, 8> Seen;
+    return require(X, Is, Seen);
+  }
+  bool require(N X, bool Is, SmallDenseSet<std::pair<N, unsigned>, 8> &Seen) {
     if (!X)
       return false;
+    if (!Seen.insert({X, Is}).second)
+      return true;
     X = known(X);
     if (X->isConst()) {
       if (X->isConst(Is))
@@ -335,23 +345,24 @@ struct Walker : Doings {
       return no("this way is never taken");
     }
     if (X->K == Op::Not)
-      return require(X->A[0], !Is);
+      return require(X->A[0], !Is, Seen);
     if ((X->K == Op::And && Is) || (X->K == Op::Or && !Is))
-      return require(X->A[0], Is) && require(X->A[1], Is);
+      return require(X->A[0], Is, Seen) && require(X->A[1], Is, Seen);
     if (X->K == Op::Select) // `a && b` and `a || b` of the program: if one arm is the other outcome, it was not taken
       for (unsigned Arm : {1u, 2u})
         if (X->A[Arm]->isConst(!Is))
-          return require(X->A[0], Arm == 2) && require(X->A[3 - Arm], Is);
+          return require(X->A[0], Arm == 2, Seen) && require(X->A[3 - Arm], Is, Seen);
     if (X->K == Op::And || X->K == Op::Or) { // one of the two is enough: a counter rather than a flag, a flag rather than data
       N A = X->A[0], B = X->A[1];
       auto Rank = [](N Y) { return Y->Data ? 2 : Y->fixed() ? 1 : 0; };
       if (Rank(B) < Rank(A))
         std::swap(A, B);
       if (Rank(A) < 2)
-        return require(A, Is);
+        return require(A, Is, Seen);
     }
     if (Path && X->Data) { // the loop only ends here for a turn that comes this way
       Here[X] = Is;
+      KnownMemo.clear();
       X = T.both(Op::And, Path, Is ? T.notOf(X) : X), Is = false;
       if (X->isConst())
         return X->isConst(0) || no("this way is never taken");
@@ -360,6 +371,7 @@ struct Walker : Doings {
     }
     // Anything else is asked of every turn, whichever way it goes. That is more than needed.
     Known[X] = Is;
+    KnownMemo.clear();
     ask(Guard::Fact, X, Is);
     return true;
   }
@@ -380,11 +392,18 @@ struct Walker : Doings {
     Usual |= Because->Data && !isDeadEnd(Other, L);
   }
   void learn(N X, bool Is) {
+    SmallDenseSet<std::pair<N, unsigned>, 8> Seen;
+    learn(X, Is, Seen);
+    KnownMemo.clear();
+  }
+  void learn(N X, bool Is, SmallDenseSet<std::pair<N, unsigned>, 8> &Seen) {
+    if (!Seen.insert({X, Is}).second)
+      return;
     if (X->K == Op::Not)
-      return learn(X->A[0], !Is);
+      return learn(X->A[0], !Is, Seen);
     Here[X] = Is;
     if ((X->K == Op::And && Is) || (X->K == Op::Or && !Is))
-      learn(X->A[0], Is), learn(X->A[1], Is);
+      learn(X->A[0], Is, Seen), learn(X->A[1], Is, Seen);
   }
   // Which of two ways? 0 comes first.
   unsigned way(const Instruction *I) {
@@ -443,23 +462,27 @@ struct Walker : Doings {
     Is.push_back(Unknown);
     return S.Symbol;
   }
+  static bool farOffset(int64_t Off) { return Off < -(int64_t(1) << 56) || Off > (int64_t(1) << 56); }
   bool certain(N If) { return !If || known(If)->isConst(1); }
   N readCell(N At, unsigned Bytes) {
     auto [Root, Off] = T.split(At);
+    if (farOffset(Off))
+      return fail("an address offset that is too large");
     SmallVector<N, 8> Parts;
     bool Missing = false, Found = false;
-    for (int64_t I = Off; I < Off + Bytes;) {
-      Cell *C = find_if(Cells, [&, R = Root](Cell &C) { return C.Root == R && C.Off <= I && I < C.Off + C.Bytes; });
+    for (unsigned K = 0; K < Bytes;) {
+      const int64_t I = Off + int64_t(K);
+      Cell *C = find_if(Cells, [&, R = Root](Cell &C) { return C.Root == R && C.Off <= I && I < C.Off + int64_t(C.Bytes); });
       if (C == Cells.end()) {
-        Missing = true, ++I;
+        Missing = true, ++K;
         continue;
       }
       if (!C->Known && !certain(C->If))
         return fail("reads what only some turns have written");
       Found = true;
-      const unsigned Lo = I - C->Off, Len = std::min<int64_t>(C->Bytes - Lo, Off + Bytes - I);
+      const unsigned Lo = unsigned(I - C->Off), Len = std::min(C->Bytes - Lo, Bytes - K);
       Parts.push_back(T.ext(C->Val, 8 * Lo, 8 * Len));
-      I += Len;
+      K += Len;
     }
     if (Missing && Found)
       return fail("memory that is only partly known");
@@ -472,21 +495,24 @@ struct Walker : Doings {
     }
     return T.concat(Parts);
   }
-  void writeCell(N At, N Val) {
+  bool writeCell(N At, N Val) {
     auto [Root, Off] = T.split(At);
+    if (farOffset(Off))
+      return no("an address offset that is too large");
     const unsigned Bytes = Val->W / 8;
     SmallVector<Cell, 8> Pieces;
     erase_if(Cells, [&, R = Root, O = Off](Cell &C) {
-      if (C.Root != R || C.Off + C.Bytes <= O || O + Bytes <= C.Off)
+      if (C.Root != R || C.Off + int64_t(C.Bytes) <= O || O + int64_t(Bytes) <= C.Off)
         return false;
       if (C.Off != O || C.Bytes != Bytes)
-        for (int64_t I = C.Off; I < C.Off + C.Bytes; ++I)
-          if (I < O || I >= O + Bytes)
+        for (int64_t I = C.Off; I < C.Off + int64_t(C.Bytes); ++I)
+          if (I < O || I >= O + int64_t(Bytes))
             Pieces.push_back({R, I, 1, T.ext(C.Val, 8 * (I - C.Off), 8), C.Written, C.If, C.Known});
       return true;
     });
     append_range(Cells, Pieces);
     Cells.push_back({Root, Off, Bytes, Val, true});
+    return true;
   }
   N read(N At, unsigned Bytes) {
     if (!At)
@@ -500,7 +526,7 @@ struct Walker : Doings {
     unsigned Mine = 0;
     auto [Base, Off] = T.split(At);
     for (Write &W : Writes)
-      if (const int64_t D = W.Off - Off; W.Base == Base && D >= 0 && D < Bytes) {
+      if (const uint64_t D = uint64_t(W.Off) - uint64_t(Off); W.Base == Base && D < Bytes) {
         if (!certain(W.If))
           return fail("reads what only some turns have written");
         Mine += !Parts[D], Parts[D] = W.Val;
@@ -517,10 +543,8 @@ struct Walker : Doings {
   bool write(N At, N Val) {
     if (!At || !Val)
       return false;
-    if (At->fixed()) {
-      writeCell(At, Val);
-      return true;
-    }
+    if (At->fixed())
+      return writeCell(At, Val);
     if (At->Data)
       return no("data decides where the loop writes");
     auto [Base, Off] = T.split(At);
@@ -530,7 +554,7 @@ struct Walker : Doings {
       if (Old != Writes.end())
         Old->Val = V, Old->Word = Val, Old->Byte = I, Old->If = nullptr;
       else
-        Writes.push_back({A, V, Base, Off + I, Val, I});
+        Writes.push_back({A, V, Base, int64_t(uint64_t(Off) + I), Val, I});
       if (Writes.size() > 64)
         return no("a turn writes more than 64 bytes");
     }
@@ -579,7 +603,7 @@ struct Walker : Doings {
     N R = value(G->getPointerOperand());
     SmallMapVector<Value *, APInt, 4> Var;
     APInt Off(64, 0);
-    if (!R || !G->collectOffset(DL, 64, Var, Off))
+    if (!R || !G->getType()->isPointerTy() || !G->collectOffset(DL, 64, Var, Off))
       return fail("an address of another kind");
     const N From = R;
     R = T.add(R, T.num(Off));
@@ -1096,12 +1120,14 @@ struct Walker : Doings {
       N C = I ? T.notOf(X) : X;
       static_cast<Doings &>(*this) = Before;
       Here = Outer, Path = Come ? T.both(Op::And, Come, C) : C, Sure = &Loads[I], Executed = Start;
+      KnownMemo.clear();
       learn(X, !I);
       if (!(I ? No : Yes)(Got[I]))
         return false;
       Left[I] = *this, Steps += Executed - Start;
     }
     Here = Outer, Path = Come, Sure = Certain, Executed = Start + Steps / 2;
+    KnownMemo.clear();
     for (N Load : Loads[0])
       if (Loads[1].contains(Load))
         Sure->insert(Load);
@@ -1115,7 +1141,13 @@ struct Walker : Doings {
     Now.clear();
     for (PHINode &P : B->phis()) {
       Value *V = P.getIncomingValueForBlock(Prev);
-      N X = isa<UndefValue>(V) ? T.make(Op::Sym, std::max(bits(P.getType()), 1u), {}, {}, V) : value(V);
+      const unsigned W = bits(P.getType());
+      if (!W) {
+        if (isa<UndefValue>(V))
+          continue;
+        return no("a value of a type that is not handled");
+      }
+      N X = isa<UndefValue>(V) ? T.make(Op::Sym, W, {}, {}, V) : value(V);
       if (!X)
         return false;
       Now.push_back({&P, X});
@@ -1260,7 +1292,7 @@ struct Walker : Doings {
   // One turn along the chosen way, from the present forms of the slots.
   bool run() {
     static_cast<Doings &>(*this) = Doings();
-    Env.clear(), Pairs.clear(), Guards.clear(), Known.clear(), Met.clear(), Looked.clear(), Real.clear(), Early.clear(), Fetched.clear(), Callees.clear();
+    Env.clear(), Pairs.clear(), Guards.clear(), Known.clear(), KnownMemo.clear(), Met.clear(), Looked.clear(), Real.clear(), Early.clear(), Fetched.clear(), Callees.clear();
     Numbers.clear(), Pointers.clear(), Ordered.clear();
     Path = nullptr, Here.clear(), Sure = &Real, Forks = 0, Leads = nullptr, Rereads = false;
     Why.clear(), Undecided = Usual = false, Executed = Avoided = 0;
@@ -1290,7 +1322,7 @@ struct Walker : Doings {
           return false;
       }
     for (const Piece &X : Pointers)
-      if (any_of(Numbers, [&](const Piece &Y) { return X.Base == Y.Base && X.Off < Y.Off + Y.Bytes && Y.Off < X.Off + X.Bytes; }))
+      if (any_of(Numbers, [&](const Piece &Y) { return X.Base == Y.Base && (uint64_t(X.Off) - uint64_t(Y.Off) < Y.Bytes || uint64_t(Y.Off) - uint64_t(X.Off) < X.Bytes); }))
         return no("a pointer that was written as a number");
     return true;
   }
@@ -1299,22 +1331,28 @@ struct Walker : Doings {
 
   // In which turns X is S + Unit, if it is S in the others. Null: it is something else. Unit is 0 until one of them has been seen.
   N moved(N X, N S, APInt &Unit) {
+    DenseMap<N, N> Memo;
     auto Step = [&](const APInt &By) {
       if (Unit.isZero())
         Unit = By;
       return Unit == By;
     };
-    if (X == S)
-      return T.bit(false);
-    const Lin D = T.lin(T.sub(X, S));
-    if (D.T.empty())
-      return Step(D.C) ? T.bit(true) : nullptr;
-    if (D.C.isZero() && D.T.size() == 1 && D.T[0].first->K == Op::ZExt && D.T[0].first->A[0]->W == 1 && !D.T[0].first->Open) // len += c as usize
-      return Step(D.T[0].second) ? D.T[0].first->A[0] : nullptr;
-    if (X->K != Op::Select || X->A[0]->Open)
-      return nullptr;
-    N Yes = moved(X->A[1], S, Unit), No = moved(X->A[2], S, Unit);
-    return Yes && No ? T.select(X->A[0], Yes, No) : nullptr;
+    auto Moved = [&](auto &&Self, N X) -> N {
+      if (X == S)
+        return T.bit(false);
+      if (auto It = Memo.find(X); It != Memo.end())
+        return It->second;
+      const Lin D = T.lin(T.sub(X, S));
+      if (D.T.empty())
+        return Memo[X] = Step(D.C) ? T.bit(true) : nullptr;
+      if (D.C.isZero() && D.T.size() == 1 && D.T[0].first->K == Op::ZExt && D.T[0].first->A[0]->W == 1 && !D.T[0].first->Open) // len += c as usize
+        return Memo[X] = Step(D.T[0].second) ? D.T[0].first->A[0] : nullptr;
+      if (X->K != Op::Select || X->A[0]->Open)
+        return Memo[X] = nullptr;
+      N Yes = Self(Self, X->A[1]), No = Yes ? Self(Self, X->A[2]) : nullptr;
+      return Memo[X] = Yes && No ? T.select(X->A[0], Yes, No) : nullptr;
+    };
+    return Moved(Moved, X);
   }
 
   struct Part {
@@ -1338,53 +1376,63 @@ struct Walker : Doings {
   static APInt neutral(ReduceOp K, unsigned W) { return K == ReduceOp::FAddReassoc ? APInt::getSignMask(W) : identity(K, W); }
   // Is X = K(A, Lane), in the turns of Mask and A in the others, for a Lane that knows nothing of any carried value?
   std::optional<Part> peel(N X, N A, ReduceOp K) {
-    if (X == A)
-      return Part();
-    if (!X->Open)
-      return std::nullopt;
-    if (X->K == Op::Select) {
-      N C = X->A[0];
-      if (C->Open)
+    DenseMap<N, std::optional<Part>> Memo;
+    auto Peel = [&](auto &&Self, N X) -> std::optional<Part> {
+      if (X == A)
+        return Part();
+      if (!X->Open)
         return std::nullopt;
-      auto P = peel(X->A[1], A, K), Q = peel(X->A[2], A, K);
-      if (!P || !Q)
-        return std::nullopt;
-      auto When = [&](const Part &Y) { return !Y.Lane ? T.bit(false) : Y.Mask ? Y.Mask : T.bit(true); };
-      N Mask = T.select(C, When(*P), When(*Q));
-      if (Mask->isConst(1))
-        Mask = nullptr;
-      return Part{!P->Lane ? Q->Lane : !Q->Lane ? P->Lane : T.select(C, P->Lane, Q->Lane), Mask};
-    }
-    N In = nullptr, Rest = nullptr; // the part with A, and everything else
-    if (K == ReduceOp::Add) {
-      Lin R(APInt(X->W, 0));
-      const Lin All = T.lin(X);
-      R.C = All.C;
-      for (auto &[Y, By] : All.T) {
-        if (!Y->Open) {
-          R.add(Y, By);
-          continue;
-        }
-        if (In || !By.isOne())
-          return std::nullopt;
-        In = Y;
+      if (auto It = Memo.find(X); It != Memo.end())
+        return It->second;
+      auto Keep = [&](std::optional<Part> R) {
+        Memo[X] = R;
+        return R;
+      };
+      if (X->K == Op::Select) {
+        N C = X->A[0];
+        if (C->Open)
+          return Keep(std::nullopt);
+        auto P = Self(Self, X->A[1]), Q = P ? Self(Self, X->A[2]) : std::nullopt;
+        if (!P || !Q)
+          return Keep(std::nullopt);
+        auto When = [&](const Part &Y) { return !Y.Lane ? T.bit(false) : Y.Mask ? Y.Mask : T.bit(true); };
+        N Mask = T.select(C, When(*P), When(*Q));
+        if (Mask->isConst(1))
+          Mask = nullptr;
+        return Keep(Part{!P->Lane ? Q->Lane : !Q->Lane ? P->Lane : T.select(C, P->Lane, Q->Lane), Mask});
       }
-      Rest = T.sum(std::move(R));
-    } else {
-      static const std::map<ReduceOp, Op> Kinds{{ReduceOp::Xor, Op::Xor}, {ReduceOp::Or, Op::Or}, {ReduceOp::And, Op::And}, {ReduceOp::UMin, Op::UMin},
-                                                {ReduceOp::UMax, Op::UMax}, {ReduceOp::SMin, Op::SMin}, {ReduceOp::SMax, Op::SMax}, {ReduceOp::FAddReassoc, Op::FAdd}};
-      if (X->K != Kinds.at(K) || X->A[0]->Open == X->A[1]->Open || Ordered.contains(X))
-        return std::nullopt;
-      In = X->A[X->A[0]->Open ? 0 : 1], Rest = X->A[X->A[0]->Open ? 1 : 0];
-    }
-    if (!In || In == X)
-      return std::nullopt;
-    auto P = peel(In, A, K);
-    if (!P)
-      return std::nullopt;
-    if (!P->Lane)
-      return Part{Rest};
-    return Part{fold(K, P->Mask ? T.select(P->Mask, P->Lane, T.num(neutral(K, X->W))) : P->Lane, Rest)};
+      N In = nullptr, Rest = nullptr; // the part with A, and everything else
+      if (K == ReduceOp::Add) {
+        Lin R(APInt(X->W, 0));
+        const Lin All = T.lin(X);
+        R.C = All.C;
+        for (auto &[Y, By] : All.T) {
+          if (!Y->Open) {
+            R.add(Y, By);
+            continue;
+          }
+          if (In || !By.isOne())
+            return Keep(std::nullopt);
+          In = Y;
+        }
+        Rest = T.sum(std::move(R));
+      } else {
+        static const std::map<ReduceOp, Op> Kinds{{ReduceOp::Xor, Op::Xor}, {ReduceOp::Or, Op::Or}, {ReduceOp::And, Op::And}, {ReduceOp::UMin, Op::UMin},
+                                                  {ReduceOp::UMax, Op::UMax}, {ReduceOp::SMin, Op::SMin}, {ReduceOp::SMax, Op::SMax}, {ReduceOp::FAddReassoc, Op::FAdd}};
+        if (X->K != Kinds.at(K) || X->A[0]->Open == X->A[1]->Open || Ordered.contains(X))
+          return Keep(std::nullopt);
+        In = X->A[X->A[0]->Open ? 0 : 1], Rest = X->A[X->A[0]->Open ? 1 : 0];
+      }
+      if (!In || In == X)
+        return Keep(std::nullopt);
+      auto P = Self(Self, In);
+      if (!P)
+        return Keep(std::nullopt);
+      if (!P->Lane)
+        return Keep(Part{Rest});
+      return Keep(Part{fold(K, P->Mask ? T.select(P->Mask, P->Lane, T.num(neutral(K, X->W))) : P->Lane, Rest)});
+    };
+    return Peel(Peel, X);
   }
   static void starts(N X, SmallPtrSetImpl<N> &To, SmallPtrSetImpl<N> &Seen) {
     if (!X || !X->Open || !Seen.insert(X).second)
@@ -1531,6 +1579,8 @@ struct Reader {
     if (!M || M->second.isZero() || M->second.getSignificantBits() > 16)
       return std::nullopt;
     auto [Root, Off] = T.split(M->first);
+    if (Walker::farOffset(Off))
+      return std::nullopt;
     return std::tuple{Root, M->second.getSExtValue(), Off};
   }
   // X with something in place of every cursor. `Mask`: all of them have to go up in the same turns, and here is which one of P.Masks says when.
@@ -1585,7 +1635,7 @@ struct Reader {
     // Does one of these loads read all of it?
     const bool Real = any_of(W.Real, [&](N Y) {
       auto D = T.distance(Y->A[0], At);
-      return D && *D >= 0 && *D + X->W / 8 <= Y->W / 8;
+      return D && *D >= 0 && uint64_t(*D) + X->W / 8 <= Y->W / 8;
     });
     if (!At->Data) {
       auto Q = place(At);
@@ -1715,6 +1765,8 @@ struct Reader {
         if (X.If != P.Masks[unsigned(Mask)])
           return no("writes at a cursor in other turns than those that move it");
         auto [Root, Off] = T.split(*Begin);
+        if (Walker::farOffset(Off))
+          return no("an address offset that is too large");
         From[{Root, *Step, Mask}][Off] = {&X, Cursor};
         continue;
       }
@@ -1997,8 +2049,13 @@ struct Reader {
         P.Rejoin.push_back(B);
       for (Instruction &I : *B) {
         P.HasFreeze |= isa<FreezeInst>(I);
-        if (I.mayReadFromMemory())
-          P.Sizes.push_back(isa<LoadInst>(I) ? Site.DL.getTypeSizeInBits(I.getType()).getFixedValue() : 8);
+        if (I.mayReadFromMemory()) {
+          if (auto *LI = dyn_cast<LoadInst>(&I)) {
+            const TypeSize TS = Site.DL.getTypeSizeInBits(LI->getType());
+            P.Sizes.push_back(TS.isFixed() ? TS.getFixedValue() : 8);
+          } else
+            P.Sizes.push_back(8);
+        }
       }
     }
     if (!guards() || !written() || !state())
