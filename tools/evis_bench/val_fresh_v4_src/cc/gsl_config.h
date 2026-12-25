@@ -1,0 +1,1 @@
+/* The portable CBLAS kernels require no optional GSL configuration. */

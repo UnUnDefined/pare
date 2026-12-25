@@ -1,0 +1,32 @@
+[package]
+name = "workloads_fresh"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+sux = { version = "=0.15.7", default-features = false }
+qfilter = { version = "=0.3.1", features = ["legacy_x86_64_support"] }
+earcutr = "=0.5.0"
+differential-equations = "=0.7.1"
+splr = "=0.19.0"
+mwmatching = "=0.1.1"
+sorting_rs = "=1.2.10"
+fuzzy-matcher = "=0.3.7"
+statrs = { version = "=0.19.1", default-features = false, features = ["std"] }
+kiddo = { version = "=5.3.2", default-features = false }
+koto_runtime = "=0.16.1"
+pest = { version = "=2.9.7", default-features = false, features = ["std"] }
+bnum = "=0.14.4"
+chfft = "=0.3.4"
+adpcm = "=0.1.2"
+prost = "=0.14.6"
+exr = { version = "=1.74.3", default-features = false }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 1
+debug = false

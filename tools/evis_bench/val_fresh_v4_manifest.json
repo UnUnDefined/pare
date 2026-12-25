@@ -1,0 +1,1010 @@
+{
+ "schema": "evis.val_fresh.v1",
+ "about": "Blind Val-Fresh v4. Plain -O3 only. See docs/w4_val_fresh_v4_report.md.",
+ "toolchain": {
+  "rust": "nightly-2026-08-15",
+  "rustc": "rustc 1.99.0-nightly (d453bdd8f 2026-08-14)\nbinary: rustc\ncommit-hash: d453bdd8f092d099bc336f0bda4163f809ad18e0\ncommit-date: 2026-08-14",
+  "clang": "clang version 23.1.0 (https://github.com/llvm/llvm-project ea7d852a70e8bdfaf601d6626a760f9771b2c4b4)",
+  "cc": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+  "lld": "LLD 23.1.0 (/checkout/src/llvm-project/llvm 21cf28432798952d942bacc6bcee3a328faa3638) (compatible with GNU linkers)",
+  "valgrind": "valgrind-3.22.0",
+  "processor": "Intel(R) Core(TM) i9-14900K 3c2bf6a742914ebf"
+ },
+ "base_flags": {
+  "rust": [],
+  "c": [
+   "-O3",
+   "-march=native",
+   "-ffunction-sections"
+  ],
+  "cpp": [
+   "-O3",
+   "-march=native",
+   "-ffunction-sections"
+  ]
+ },
+ "admission": {
+  "own_crate_ir_pct_min": 50.0,
+  "alloc_ir_pct_max": 20.0,
+  "plain_ms": [
+   0.2,
+   15.0
+  ]
+ },
+ "data": [],
+ "workloads": {
+  "sux_rank": {
+   "spec_row": 1,
+   "lang": "rust",
+   "domain": "Columnar / Bitmaps / Indexing",
+   "library": "sux",
+   "version": "0.15.7",
+   "sha256": "5c66500956eb60bebbf2bd2d8e6abfbbbe3e90097bb52a5b5592b297eed1edb2",
+   "source": "https://crates.io/crates/sux/0.15.7",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "sux"
+   ],
+   "workload": "Probe rank at random positions in a sparse bitmap using Rank9.",
+   "plain_ir": 12250367,
+   "own_crate_ir_pct": 81.63,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.51,
+   "expected_checksum": "cd4a69cd2b59dac0",
+   "ir_by": {
+    "own": 81.63,
+    "harness": 14.29,
+    "other crates": 4.08,
+    "system libraries": 0.0,
+    "standard library": 0.0
+   }
+  },
+  "qfilter_lookup": {
+   "spec_row": 2,
+   "lang": "rust",
+   "domain": "Columnar / Bitmaps / Indexing",
+   "library": "qfilter",
+   "version": "0.3.1",
+   "sha256": "61fdff403faf3c509233ef35830f39449163f13791f1b520a974181d69892eb9",
+   "source": "https://crates.io/crates/qfilter/0.3.1",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "qfilter"
+   ],
+   "workload": "Test a mixed batch of present and absent fingerprints in a quotient filter.",
+   "plain_ir": 10876753,
+   "own_crate_ir_pct": 94.32,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.958,
+   "expected_checksum": "515473c94a5652f4",
+   "ir_by": {
+    "own": 94.32,
+    "harness": 4.62,
+    "standard library": 1.06,
+    "system libraries": 0.0
+   }
+  },
+  "art_routes": {
+   "spec_row": 3,
+   "lang": "c",
+   "domain": "Columnar / Bitmaps / Indexing",
+   "library": "libart",
+   "version": "3010468",
+   "commit": "301046804af165269e37da6725f5a4aec9ecc881",
+   "name": "libart",
+   "url": "https://codeload.github.com/armon/libart/tar.gz/301046804af165269e37da6725f5a4aec9ecc881",
+   "sha256": "fe1944cdd42a3aac8872a957bfb2afa2cc0c20d2ec9299a04900dceb02331afc",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "src"
+   ],
+   "sources": [],
+   "harness": [
+    "art_routes.c"
+   ],
+   "workload": "Probe an adaptive radix tree with one fifth missing routing paths.",
+   "plain_ir": 9313298,
+   "own_crate_ir_pct": 94.78,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.827,
+   "expected_checksum": "714c7056040b70dd",
+   "ir_by": {
+    "own": 94.78,
+    "harness": 5.22
+   }
+  },
+  "earcutr_coast": {
+   "spec_row": 4,
+   "lang": "rust",
+   "domain": "Stencils / PDE / Physics",
+   "library": "earcutr",
+   "version": "0.5.0",
+   "sha256": "afc28d89ac6cb489f679fcf51aaa62b4667bb0fb73a30f1d4d23949069707c07",
+   "source": "https://crates.io/crates/earcutr/0.5.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "earcutr"
+   ],
+   "workload": "Triangulate a jagged coastline polygon by ear clipping.",
+   "plain_ir": 5160909,
+   "own_crate_ir_pct": 97.41,
+   "alloc_ir_pct": 0.03,
+   "plain_ms": 0.491,
+   "expected_checksum": "4a70ea3d8e7730d7",
+   "ir_by": {
+    "own": 97.41,
+    "other crates": 2.06,
+    "standard library": 0.49,
+    "system libraries": 0.03,
+    "harness": 0.0
+   }
+  },
+  "yee_fields": {
+   "spec_row": 5,
+   "lang": "rust",
+   "domain": "Stencils / PDE / Physics",
+   "library": "differential-equations",
+   "version": "0.7.1",
+   "sha256": "9ed6985774e16b9dc5bccbc2fe4b7c8d40da45c75565601887ed18719fe26738",
+   "source": "https://crates.io/crates/differential-equations/0.7.1",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "differential-equations"
+   ],
+   "workload": "Evaluate a staggered-grid Maxwell curl stencil for three field components.",
+   "plain_ir": 21833601,
+   "own_crate_ir_pct": 66.2,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 1.402,
+   "expected_checksum": "14068f24b006594e",
+   "ir_by": {
+    "own": 66.2,
+    "harness": 17.59,
+    "system libraries": 16.21
+   }
+  },
+  "tess_plate": {
+   "spec_row": 6,
+   "lang": "c",
+   "domain": "Stencils / PDE / Physics",
+   "library": "libtess2",
+   "version": "cb2755f",
+   "commit": "cb2755f65ef28b303d9b7c70477dee4f0deef4e0",
+   "name": "libtess2",
+   "url": "https://codeload.github.com/memononen/libtess2/tar.gz/cb2755f65ef28b303d9b7c70477dee4f0deef4e0",
+   "sha256": "12230719a329e919c7f60c083ee44c7a722a71205091291dcb85cf0c471818db",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "Include",
+    "Source"
+   ],
+   "sources": [
+    "Source/bucketalloc.c",
+    "Source/dict.c",
+    "Source/geom.c",
+    "Source/mesh.c",
+    "Source/priorityq.c",
+    "Source/sweep.c",
+    "Source/tess.c"
+   ],
+   "harness": [
+    "tess_plate.c"
+   ],
+   "workload": "Triangulate a sheet with a grid of disjoint rectangular cutouts.",
+   "plain_ir": 7492518,
+   "own_crate_ir_pct": 99.75,
+   "alloc_ir_pct": 0.25,
+   "plain_ms": 1.58,
+   "expected_checksum": "94cf69fc89966b5e",
+   "ir_by": {
+    "own": 99.75,
+    "system libraries": 0.25,
+    "harness": 0.0
+   }
+  },
+  "splr_queens": {
+   "spec_row": 7,
+   "lang": "rust",
+   "domain": "Graph / Combinatorial",
+   "library": "splr",
+   "version": "0.19.0",
+   "sha256": "845af82f4f17018c75e2542318d9ef2cffdaf4451f4af84e1e21b0d3eaae9b24",
+   "source": "https://crates.io/crates/splr/0.19.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "splr"
+   ],
+   "workload": "Solve the SAT encoding of a nonattacking queens placement.",
+   "plain_ir": 89112822,
+   "own_crate_ir_pct": 93.0,
+   "alloc_ir_pct": 5.38,
+   "plain_ms": 4.131,
+   "expected_checksum": "a34a1fd14e06a6f2",
+   "ir_by": {
+    "own": 93.0,
+    "system libraries": 5.04,
+    "standard library": 1.92,
+    "harness": 0.04
+   }
+  },
+  "matching_pairs": {
+   "spec_row": 8,
+   "lang": "rust",
+   "domain": "Graph / Combinatorial",
+   "library": "mwmatching",
+   "version": "0.1.1",
+   "sha256": "f13b50448d988736cc2c938a76ae336241fcb31a225017c0e3121bd349e7dc06",
+   "source": "https://crates.io/crates/mwmatching/0.1.1",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "mwmatching"
+   ],
+   "workload": "Find a maximum-weight matching on a sparse undirected graph.",
+   "plain_ir": 11964114,
+   "own_crate_ir_pct": 74.87,
+   "alloc_ir_pct": 15.27,
+   "plain_ms": 0.718,
+   "expected_checksum": "19eed4f81a74212b",
+   "ir_by": {
+    "own": 74.87,
+    "system libraries": 15.44,
+    "standard library": 9.69,
+    "harness": 0.0
+   }
+  },
+  "lemon_paths": {
+   "spec_row": 9,
+   "lang": "cpp",
+   "domain": "Graph / Combinatorial",
+   "library": "lemon",
+   "version": "c428415",
+   "commit": "c4284157265976120e57771693a9be7c45d1b617",
+   "name": "lemon",
+   "url": "https://codeload.github.com/tpet/lemon/tar.gz/c4284157265976120e57771693a9be7c45d1b617",
+   "sha256": "5ebffb86df8f0a53931e687d8bcf741c422683329de963be4a75230a2bbd482a",
+   "flags": [
+    "-std=c++17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [],
+   "harness": [
+    "lemon_paths.cpp"
+   ],
+   "headers": [
+    "lemon/config.h"
+   ],
+   "workload": "Find shortest travel costs from a hub in a weighted directed graph.",
+   "plain_ir": 4754375,
+   "own_crate_ir_pct": 89.32,
+   "alloc_ir_pct": 0.19,
+   "plain_ms": 0.755,
+   "expected_checksum": "15cda5af9ced0a58",
+   "ir_by": {
+    "own": 89.32,
+    "standard library": 9.1,
+    "system libraries": 1.57,
+    "harness": 0.0
+   }
+  },
+  "sorting_heap": {
+   "spec_row": 10,
+   "lang": "rust",
+   "domain": "Sorting / Partitioning",
+   "library": "sorting_rs",
+   "version": "1.2.10",
+   "sha256": "3d67697249206b32c14d9513ccd63c9bdff700eed24868c1e2264b6d337c470d",
+   "source": "https://crates.io/crates/sorting_rs/1.2.10",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "sorting_rs"
+   ],
+   "workload": "Heap-sort a batch of unsigned integer keys.",
+   "plain_ir": 10893857,
+   "own_crate_ir_pct": 100.0,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 1.431,
+   "expected_checksum": "6ed9dd07fa1819bb",
+   "ir_by": {
+    "own": 100.0,
+    "harness": 0.0
+   }
+  },
+  "wikisort_runs": {
+   "spec_row": 11,
+   "lang": "c",
+   "domain": "Sorting / Partitioning",
+   "library": "wikisort",
+   "version": "df036bd",
+   "commit": "df036bd85af713f5012ccc4d329f05eb6a553128",
+   "name": "wikisort",
+   "url": "https://codeload.github.com/BonzaiThePenguin/WikiSort/tar.gz/df036bd85af713f5012ccc4d329f05eb6a553128",
+   "sha256": "b0222eef842638a890589d3bc8d39eb3ec259318dd880080c00b9f474478f43d",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [],
+   "harness": [
+    "wikisort_runs.c"
+   ],
+   "workload": "Block merge-sort partially ordered records with repeated keys.",
+   "plain_ir": 7055526,
+   "own_crate_ir_pct": 94.41,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.561,
+   "expected_checksum": "f8622984154065f4",
+   "ir_by": {
+    "own": 94.41,
+    "system libraries": 5.55,
+    "harness": 0.04
+   }
+  },
+  "fuzzy_paths": {
+   "spec_row": 12,
+   "lang": "rust",
+   "domain": "Regex / Fuzzy Match",
+   "library": "fuzzy-matcher",
+   "version": "0.3.7",
+   "sha256": "54614a3312934d066701a80f20f15fa3b56d67ac7722b39eea5b4c9dd1d66c94",
+   "source": "https://crates.io/crates/fuzzy-matcher/0.3.7",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "fuzzy-matcher"
+   ],
+   "workload": "Score abbreviated queries over source file paths with the Skim matcher.",
+   "plain_ir": 21403330,
+   "own_crate_ir_pct": 87.89,
+   "alloc_ir_pct": 7.19,
+   "plain_ms": 0.946,
+   "expected_checksum": "372459ee15eae361",
+   "ir_by": {
+    "own": 87.89,
+    "system libraries": 6.74,
+    "standard library": 4.25,
+    "other crates": 0.9,
+    "harness": 0.22
+   }
+  },
+  "ksw2_events": {
+   "spec_row": 13,
+   "lang": "c",
+   "domain": "Regex / Fuzzy Match",
+   "library": "ksw2",
+   "version": "289609b",
+   "commit": "289609bd9e5381a13b16239d0a7703f1ff03f9ca",
+   "name": "ksw2",
+   "url": "https://codeload.github.com/lh3/ksw2/tar.gz/289609bd9e5381a13b16239d0a7703f1ff03f9ca",
+   "sha256": "b7bb4bdd246ac13ef4c94d3d8236b9805056dcaf4ddcbe34db85ab24eacf9ad2",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [
+    "ksw2_gg.c"
+   ],
+   "harness": [
+    "ksw2_events.c"
+   ],
+   "workload": "Align event logs with dropped and substituted codes using scalar banded alignment.",
+   "plain_ir": 8634271,
+   "own_crate_ir_pct": 99.83,
+   "alloc_ir_pct": 0.16,
+   "plain_ms": 0.347,
+   "expected_checksum": "e410ff463e5c2e4e",
+   "ir_by": {
+    "own": 99.83,
+    "system libraries": 0.16,
+    "harness": 0.0
+   }
+  },
+  "statrs_quantiles": {
+   "spec_row": 14,
+   "lang": "rust",
+   "domain": "ML / Numerical Stats",
+   "library": "statrs",
+   "version": "0.19.1",
+   "sha256": "c1837f9a1bd13dabbdbb04489c39451482d3cdd35a6e1a0d0f3570dea2b8c8be",
+   "source": "https://crates.io/crates/statrs/0.19.1",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "statrs"
+   ],
+   "workload": "Evaluate central Gaussian quantiles using the inverse error function.",
+   "plain_ir": 10302594,
+   "own_crate_ir_pct": 71.17,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.987,
+   "expected_checksum": "c993c06e0e2ee9d7",
+   "ir_by": {
+    "own": 71.17,
+    "system libraries": 19.22,
+    "harness": 9.61,
+    "standard library": 0.0
+   }
+  },
+  "kiddo_neighbors": {
+   "spec_row": 15,
+   "lang": "rust",
+   "domain": "ML / Numerical Stats",
+   "library": "kiddo",
+   "version": "5.3.2",
+   "sha256": "da26797630e4a7511fa95300ecb03250d8d91f7e44fe756d61febefbce1ea3be",
+   "source": "https://crates.io/crates/kiddo/5.3.2",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "kiddo"
+   ],
+   "workload": "Query nearest training samples in a three-dimensional k-d tree.",
+   "plain_ir": 7675192,
+   "own_crate_ir_pct": 95.2,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.696,
+   "expected_checksum": "decdbd920067d2c8",
+   "ir_by": {
+    "own": 95.2,
+    "other crates": 4.17,
+    "harness": 0.56,
+    "standard library": 0.07,
+    "system libraries": 0.0
+   }
+  },
+  "gsl_covariance": {
+   "spec_row": 16,
+   "lang": "c",
+   "domain": "ML / Numerical Stats",
+   "library": "gsl",
+   "version": "2.8",
+   "commit": null,
+   "name": "gsl",
+   "url": "https://ftp.gnu.org/gnu/gsl/gsl-2.8.tar.gz",
+   "sha256": "6a99eeed15632c6354895b1dd542ed5a855c0f15d9ad1326c6fe2b2c9e423190",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [
+    "cblas/dgemm.c",
+    "cblas/xerbla.c"
+   ],
+   "harness": [
+    "gsl_covariance.c"
+   ],
+   "copies": {
+    "gsl_math.h": "gsl/gsl_math.h",
+    "gsl_inline.h": "gsl/gsl_inline.h",
+    "gsl_machine.h": "gsl/gsl_machine.h",
+    "gsl_precision.h": "gsl/gsl_precision.h",
+    "gsl_nan.h": "gsl/gsl_nan.h",
+    "gsl_pow_int.h": "gsl/gsl_pow_int.h",
+    "gsl_minmax.h": "gsl/gsl_minmax.h",
+    "gsl_types.h": "gsl/gsl_types.h",
+    "sys/gsl_sys.h": "gsl/gsl_sys.h",
+    "cblas/gsl_cblas.h": "gsl/gsl_cblas.h"
+   },
+   "generated": {
+    "config.h": "gsl_config.h"
+   },
+   "workload": "Compute a covariance matrix of centered observations with GSL CBLAS.",
+   "plain_ir": 5274669,
+   "own_crate_ir_pct": 99.72,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.482,
+   "expected_checksum": "34bdfc72ae1c3a25",
+   "ir_by": {
+    "own": 99.72,
+    "system libraries": 0.28,
+    "harness": 0.0
+   }
+  },
+  "koto_recurrence": {
+   "spec_row": 17,
+   "lang": "rust",
+   "domain": "Bytecode VM / Parser",
+   "library": "koto_runtime",
+   "version": "0.16.1",
+   "sha256": "e106394ce66cd3cc9d76711c2358df8fae19e6671378ce2b36a260c810d4ce83",
+   "source": "https://crates.io/crates/koto_runtime/0.16.1",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "koto_runtime"
+   ],
+   "workload": "Execute a compiled Koto loop with a modular recurrence.",
+   "plain_ir": 20762978,
+   "own_crate_ir_pct": 53.35,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 1.03,
+   "expected_checksum": "655022153f66d098",
+   "ir_by": {
+    "own": 53.35,
+    "other crates": 40.11,
+    "standard library": 6.53,
+    "system libraries": 0.0,
+    "harness": 0.0
+   }
+  },
+  "pest_records": {
+   "spec_row": 18,
+   "lang": "rust",
+   "domain": "Bytecode VM / Parser",
+   "library": "pest",
+   "version": "2.9.7",
+   "sha256": "44cf434b793f79ab490e99ae3b2f9acce4ef02cdac3eee541a69de78c1aadd7c",
+   "source": "https://crates.io/crates/pest/2.9.7",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "pest"
+   ],
+   "workload": "Parse sensor records and retain the boundaries of all fields.",
+   "plain_ir": 10061339,
+   "own_crate_ir_pct": 84.47,
+   "alloc_ir_pct": 0.9,
+   "plain_ms": 0.539,
+   "expected_checksum": "57f421f34adee132",
+   "ir_by": {
+    "own": 84.47,
+    "harness": 8.69,
+    "system libraries": 4.62,
+    "standard library": 2.16,
+    "other crates": 0.05
+   }
+  },
+  "tinyexpr_curves": {
+   "spec_row": 19,
+   "lang": "c",
+   "domain": "Bytecode VM / Parser",
+   "library": "tinyexpr",
+   "version": "ba2e32b",
+   "commit": "ba2e32bbcc2d1e644a7e132d24c2f542821cabe0",
+   "name": "tinyexpr",
+   "url": "https://codeload.github.com/codeplea/tinyexpr/tar.gz/ba2e32bbcc2d1e644a7e132d24c2f542821cabe0",
+   "sha256": "e3020f4f625ab846f4ad9adf0535e457ac830ebba1a960efed9d4e5ccfdf9045",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [
+    "tinyexpr.c"
+   ],
+   "harness": [
+    "tinyexpr_curves.c"
+   ],
+   "workload": "Evaluate a compiled bivariate expression at sampled coordinates.",
+   "plain_ir": 29736011,
+   "own_crate_ir_pct": 99.19,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 1.576,
+   "expected_checksum": "4df094bf7bb7acbe",
+   "ir_by": {
+    "own": 99.19,
+    "harness": 0.81
+   }
+  },
+  "bnum_division": {
+   "spec_row": 20,
+   "lang": "rust",
+   "domain": "ECC / Lattice / Bignum",
+   "library": "bnum",
+   "version": "0.14.4",
+   "sha256": "b1b08cb4ecbb540b940016b0a0f35b7e48ab0cc372ab88150c351de4cc469959",
+   "source": "https://crates.io/crates/bnum/0.14.4",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "bnum"
+   ],
+   "workload": "Divide 1024-bit unsigned integers by divisors of up to 512 bits.",
+   "plain_ir": 10037731,
+   "own_crate_ir_pct": 96.14,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.586,
+   "expected_checksum": "483a071f37d90075",
+   "ir_by": {
+    "own": 96.14,
+    "standard library": 2.96,
+    "harness": 0.9,
+    "system libraries": 0.0
+   }
+  },
+  "bearssl_public": {
+   "spec_row": 21,
+   "lang": "c",
+   "domain": "ECC / Lattice / Bignum",
+   "library": "bearssl",
+   "version": "0.6",
+   "commit": null,
+   "name": "bearssl",
+   "url": "https://bearssl.org/bearssl-0.6.tar.gz",
+   "sha256": "6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-DBR_USE_INTRINSICS=0"
+   ],
+   "include": [
+    "inc",
+    "src"
+   ],
+   "sources": [
+    "src/ec/ec_c25519_i31.c",
+    "src/int/i31_add.c",
+    "src/int/i31_sub.c",
+    "src/int/i31_decmod.c",
+    "src/int/i31_encode.c",
+    "src/int/i31_montmul.c",
+    "src/int/i31_fmont.c"
+   ],
+   "harness": [
+    "bearssl_public.c"
+   ],
+   "workload": "Generate public keys from fixed test inputs with the portable i31 implementation.",
+   "plain_ir": 41727973,
+   "own_crate_ir_pct": 99.34,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 1.53,
+   "expected_checksum": "3668a2f498e2b4c2",
+   "ir_by": {
+    "own": 99.34,
+    "system libraries": 0.66,
+    "harness": 0.0
+   }
+  },
+  "chfft_audio": {
+   "spec_row": 22,
+   "lang": "rust",
+   "domain": "Audio / DSP",
+   "library": "chfft",
+   "version": "0.3.4",
+   "sha256": "103be009e532bf7f2cdbf24dc76953f55c83f03bac8a8ced0d2a21b639907dc0",
+   "source": "https://crates.io/crates/chfft/0.3.4",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "chfft"
+   ],
+   "workload": "Run forward and inverse real transforms on a synthetic audio block.",
+   "plain_ir": 12984016,
+   "own_crate_ir_pct": 65.17,
+   "alloc_ir_pct": 0.01,
+   "plain_ms": 0.913,
+   "expected_checksum": "ed544ee0419b14d4",
+   "ir_by": {
+    "own": 65.17,
+    "other crates": 30.79,
+    "system libraries": 4.04,
+    "harness": 0.0,
+    "standard library": 0.0
+   }
+  },
+  "adpcm_encode": {
+   "spec_row": 23,
+   "lang": "rust",
+   "domain": "Audio / DSP",
+   "library": "adpcm",
+   "version": "0.1.2",
+   "sha256": "3bc245c7a385bdb2fa249f18a09abff161a35b9d68421141e36783cdff352003",
+   "source": "https://crates.io/crates/adpcm/0.1.2",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "adpcm"
+   ],
+   "workload": "Encode a synthetic correlated PCM stream using adaptive differential coding.",
+   "plain_ir": 7152042,
+   "own_crate_ir_pct": 100.0,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.523,
+   "expected_checksum": "93a25034a11497aa",
+   "ir_by": {
+    "own": 100.0,
+    "harness": 0.0,
+    "standard library": 0.0
+   }
+  },
+  "minimp3_frames": {
+   "spec_row": 24,
+   "lang": "c",
+   "domain": "Audio / DSP",
+   "library": "minimp3",
+   "version": "43ca0d8",
+   "commit": "43ca0d8b20ff6a03c69de11f355364fc290c0cb7",
+   "name": "minimp3",
+   "url": "https://codeload.github.com/lieff/minimp3/tar.gz/43ca0d8b20ff6a03c69de11f355364fc290c0cb7",
+   "sha256": "f6d7b1d1864263409180976edcc1859810f14b7a687a54d0b1acfc8c5e5ae7a6",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-DMINIMP3_NO_SIMD",
+    "-DMINIMP3_ONLY_MP3"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [],
+   "harness": [
+    "minimp3_frames.c"
+   ],
+   "workload": "Decode synthetic mono Layer III frames with varying signed spectral coefficients.",
+   "plain_ir": 22506191,
+   "own_crate_ir_pct": 90.35,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.854,
+   "expected_checksum": "d863924622c4d580",
+   "ir_by": {
+    "own": 90.35,
+    "system libraries": 9.64,
+    "harness": 0.01
+   }
+  },
+  "prost_telemetry": {
+   "spec_row": 25,
+   "lang": "rust",
+   "domain": "Packet / Networking",
+   "library": "prost",
+   "version": "0.14.6",
+   "sha256": "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4",
+   "source": "https://crates.io/crates/prost/0.14.6",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "prost"
+   ],
+   "workload": "Decode a packed stream of signed telemetry deltas from a protobuf message.",
+   "plain_ir": 19318413,
+   "own_crate_ir_pct": 86.05,
+   "alloc_ir_pct": 0.7,
+   "plain_ms": 0.564,
+   "expected_checksum": "c8cec7d579fa9e47",
+   "ir_by": {
+    "own": 86.05,
+    "other crates": 11.6,
+    "harness": 1.66,
+    "system libraries": 0.69,
+    "standard library": 0.01
+   }
+  },
+  "cares_names": {
+   "spec_row": 26,
+   "lang": "c",
+   "domain": "Packet / Networking",
+   "library": "c-ares",
+   "version": "cares-1_19_1",
+   "commit": null,
+   "name": "c-ares",
+   "url": "https://codeload.github.com/c-ares/c-ares/tar.gz/cares-1_19_1",
+   "sha256": "9eadec0b34015941abdf3eb6aead694c8d96a192a792131186a7e0a86f2ad6d9",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-DHAVE_CONFIG_H"
+   ],
+   "include": [
+    "include",
+    "src/lib"
+   ],
+   "sources": [
+    "src/lib/ares_expand_name.c",
+    "src/lib/ares_free_string.c",
+    "src/lib/ares_library_init.c",
+    "src/lib/ares_nowarn.c"
+   ],
+   "harness": [
+    "cares_names.c"
+   ],
+   "copies": {
+    "include/ares_build.h.dist": "include/ares_build.h"
+   },
+   "workload": "Expand DNS names with backward compression pointers in generated messages.",
+   "generated": {
+    "ares_config.h": "cares_config.h"
+   },
+   "plain_ir": 14205011,
+   "own_crate_ir_pct": 94.11,
+   "alloc_ir_pct": 5.53,
+   "plain_ms": 0.544,
+   "expected_checksum": "676a9c07e964488a",
+   "ir_by": {
+    "own": 94.11,
+    "system libraries": 5.53,
+    "harness": 0.35
+   }
+  },
+  "exr_tiles": {
+   "spec_row": 27,
+   "lang": "rust",
+   "domain": "Image / Codec",
+   "library": "exr",
+   "version": "1.74.3",
+   "sha256": "cb29d0be702adf92c645d9b2f93472906ba83d400e59f98adb3770ce5c18c2f6",
+   "source": "https://crates.io/crates/exr/1.74.3",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native",
+    "-Ctarget-feature=-bmi2"
+   ],
+   "own": [
+    "exr"
+   ],
+   "workload": "Run-length encode floating-point luminance tiles with OpenEXR prediction.",
+   "plain_ir": 26300980,
+   "own_crate_ir_pct": 80.59,
+   "alloc_ir_pct": 5.84,
+   "plain_ms": 0.901,
+   "expected_checksum": "ba3dcbf811bc4065",
+   "ir_by": {
+    "own": 80.59,
+    "system libraries": 19.36,
+    "standard library": 0.05,
+    "harness": 0.01
+   }
+  },
+  "snappy_raster": {
+   "spec_row": 28,
+   "lang": "cpp",
+   "domain": "Image / Codec",
+   "library": "snappy",
+   "version": "1.1.7",
+   "commit": null,
+   "name": "snappy117",
+   "url": "https://codeload.github.com/google/snappy/tar.gz/1.1.7",
+   "sha256": "3dfa02e873ff51a11ee02b9ca391807f0c8ea0529a4924afa645fbf97163f9d4",
+   "flags": [
+    "-std=c++17",
+    "-DNDEBUG",
+    "-DSNAPPY_HAVE_SSE2=0",
+    "-DHAVE_BYTESWAP_H",
+    "-DHAVE_BUILTIN_CTZ"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [
+    "snappy.cc",
+    "snappy-sinksource.cc",
+    "snappy-stubs-internal.cc"
+   ],
+   "harness": [
+    "snappy_raster.cpp"
+   ],
+   "generated": {
+    "snappy-stubs-public.h": "snappy_public.h"
+   },
+   "workload": "Compress a noisy tiled grayscale raster into a raw Snappy block.",
+   "plain_ir": 10326248,
+   "own_crate_ir_pct": 94.9,
+   "alloc_ir_pct": 0.01,
+   "plain_ms": 1.644,
+   "expected_checksum": "694fd326ad35f8f5",
+   "ir_by": {
+    "own": 94.9,
+    "system libraries": 5.1,
+    "harness": 0.0
+   }
+  }
+ },
+ "frozen": {
+  "date": "2026-12-25",
+  "harness_sha256": {
+   "cc/art_routes.c": "81dc22a72e3f3c96c3ff504b4868a6fff53d5e77afb7471e3176af7abb30d690",
+   "cc/bearssl_public.c": "a96ac21bd900471015f6475a32049ffb787d3c24a52d0870b10f11d030bff3e1",
+   "cc/cares_config.h": "40f6d2e1363839905bf4ecdaa9c5616faa30eb1128e3d9bf9763d126eb38d7ff",
+   "cc/cares_names.c": "9970d7035f939aadef0310f8c328478e86457509742ed913a60273fa4353cd2c",
+   "cc/gsl_config.h": "f2b39afe144c206078e726dce5e6fdd0f166982117c0e60eba1337aea374b63c",
+   "cc/gsl_covariance.c": "28819b09bf0e1c3499f101e8c1f3c195c1dcb6fafb03f14fe5c308c943903b8f",
+   "cc/ksw2_events.c": "f70932845fdc19dc57fcd7c28f6370185d5f2f319ac6cb66bc0ab66901c9b243",
+   "cc/lemon/config.h": "609f77a895ef44f1eb2badd523de3db5e50ee5218eee12857184a9a9451fb6b9",
+   "cc/lemon_paths.cpp": "47ff72de2e322945bd87ccf9c8c15ea2a60da2383ddf4b2e5bf2d6b6da1b193e",
+   "cc/minimp3_frames.c": "acc7448a062eafe9185cd081619606faaf95262aa7fae423198ca997b4dbffd0",
+   "cc/snappy_public.h": "87dbeab39f7142bb5e69ee8ae0606b1f588a5647c639da104596fa2817021779",
+   "cc/snappy_raster.cpp": "f69de7df03ef08444777e9eabeb24d7e96f7a1303c1946d7b9c21b962fcfd56d",
+   "cc/sources.lock": "64d2ad24c5f2293bffc6ec688f67a022100c4601afc780a0be58757edf73ddcc",
+   "cc/tess_plate.c": "e65dffc334b38b5102641be3bf4094d4c175d0ca709ed3bbe6d9abe696cadb3b",
+   "cc/tinyexpr_curves.c": "4b0afb25b337759d7ff68595248a36f320d2ea899cc0d47f3fc81fece02125ac",
+   "cc/vf.h": "413070ce45c91b85f2a4692b030a7b0a0cddc444347da465ced4da693ff3e0c9",
+   "cc/wikisort_runs.c": "d0ddb3e2380d4e5805f92e0cfb9edef5fb88b3446a2ee730a0ab5d8342ffd92e",
+   "rust/Cargo.lock": "1c4414c8a856fd8d5a6e924cc15c0318a8362f026851e03a92574b0700079015",
+   "rust/Cargo.toml": "6cb026f9386069e5cd705bc23d1c39079d80c7de105270b6643c2c2428d6988b",
+   "rust/src/compute.rs": "7a0685ab23e2588c1fceb83a3d8bfde2b989b1e4949324f9bfd85bfc24468fed",
+   "rust/src/data.rs": "9ca3dfc2e429f2fb537f86c39fcda5d946bf516f3410118dd185f37dc3f62b1f",
+   "rust/src/main.rs": "b76b687bf4e2a470deaedb8e44150dade829d90c3840130d872c976b1a8ee358",
+   "rust/src/media.rs": "0976d11d0593384f20bbaaab0af16189b22bb0257737084e163e8c4a60eca062"
+  }
+ }
+}
