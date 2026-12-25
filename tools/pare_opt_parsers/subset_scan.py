@@ -93,7 +93,7 @@ def one_turn(job):
         return None, str(e)
     except TimeoutError:
         return None, f"not decided in {SECONDS} s"
-    except (verify.Unsupported, KeyError, ValueError, IndexError) as e:
+    except (verify.Unsupported, KeyError, ValueError, IndexError, TypeError, AttributeError, RecursionError) as e:  # the last one: `poison` follows operands by calling itself
         return None, unknown(e)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -133,7 +133,7 @@ def price(name, rows, mode, scalar, least, peel, bounds, size, again=0):
     each, once = COPYING[mode]
     n, _ = adapters.CLASS[name]
     entry = adapters.GUARD + adapters.SEARCH_ENTRY + n + len(rows) + once
-    short = 0 if peel else SHORT + SHORT_MORE * (bounds - 1)  # the peeled turns are copies of the loop's own, with nothing added
+    short = 0 if peel else SHORT + SHORT_MORE * max(0, bounds - 1)  # the peeled turns are copies of the loop's own, with nothing added
     return types.CostVector(scalar, (adapters.SEARCH_LOOP + n) / 32 + each, entry, peel, least, inline(copied(peel, again), scalar, size), True, short_exit_uops=short)
 
 

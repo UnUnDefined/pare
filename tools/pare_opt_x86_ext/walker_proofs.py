@@ -513,7 +513,7 @@ def check(contract, about, text):
         return None, str(e), getattr(e, "answers", None)
     except TimeoutError:
         return None, f"not decided in {SECONDS} s", None
-    except (verify.Unsupported, solver.Reject, KeyError, ValueError, IndexError) as e:
+    except (verify.Unsupported, solver.Reject, KeyError, ValueError, IndexError, RecursionError) as e:
         return None, f"error {e!r}", None
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -763,7 +763,7 @@ def fold(sums, lanes, name, code):
     return proofs.remembered(f"fold {name}", ["walker", sums, lanes, about["code"]], lambda: solver.conclude(name, lambda: fold_queries([tuple(x) for x in sums], lanes, name, code), about, budget_ms=proofs.BUDGET_MS))
 
 
-def compact_queries(name, code, masks=range(256)):
+def compact_queries(name, code, masks=tuple(range(256))):
     require(re.fullmatch(UNITS, name) is not None, "a unit of another kind: it may write only what is kept")
     size, half = unit_of(name)
     require(dynout_proofs.table(size) in code, "the table is not in the machine code")
@@ -812,7 +812,7 @@ def beside_queries(turn, bound):
     swaps = [((bound.value - bv(1)) * bv(d), z.BitVec(f"reach{d}", 64)) for d in steps]  # no multiplication is left in the question
     limits = [z.ULE(new, bv(proofs.MOST * d)) for d, (_, new) in zip(steps, swaps)]
     near = [g for g in (z.substitute(g, *swaps) for g in bound.given) if "turns" not in proofs.variables(g)]
-    known, areas, (o, i, r) = proofs.Outside(turn, bound.numbers), turn.streams + turn.blocks + turn.d["scratch"], z.BitVecs("o i r", 64)
+    known, areas = proofs.Outside(turn, bound.numbers), turn.streams + turn.blocks + turn.d["scratch"]
     for k, a, ask in turn.d["beside"]:
         if not ask:
             continue
@@ -820,9 +820,9 @@ def beside_queries(turn, bound):
         table, end, root = (known.at(n, None) for n in (x["root"], x["bound"], area["root"]))
         end = z.ZeroExt(64 - end.size(), end) if end.size() < 64 else end
         reach = z.BitVec(f"reach{abs(area['stride'])}", 64) if "stride" in area else bv(0)
-        up, down = (reach, bv(0)) if area.get("stride", 1) > 0 else (bv(0), reach)
-        q = conj(*near, *limits, o >= bv(area["lo"]) - down, o < bv(area["hi"]) + up, z.ULT(i, end), z.ULT(r, bv(x["bytes"])), root + o == table + i * bv(x["scale"]) + r)
-        yield f"beside {k} {a}", about(q, turn, known, [area], x["root"], x["bound"])
+        down = bv(0) if area.get("stride", 1) > 0 else reach
+        for name, q in coldexit_proofs.besides(f"{k} {a}", x, table, end, root + bv(area["lo"]) - down, bv(area["hi"] - area["lo"]) + reach, [*near, *limits]):
+            yield name, about(q, turn, known, [area], x["root"], x["bound"])
 
 
 def entrance_queries(turn, spec, body, lanes):

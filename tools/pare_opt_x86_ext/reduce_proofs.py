@@ -254,6 +254,7 @@ def check(contract, about, text):
         r = regions.RegionContract(contract)
         if not r.usable:
             raise No("the contract is not complete")
+        planner.defined(contract)
         with verify.one_builder():
             facts = Check(contract, about, text).run()
         r = r.settled()
@@ -265,7 +266,7 @@ def check(contract, about, text):
         return None, str(e), getattr(e, "answers", None)
     except TimeoutError:
         return None, f"not decided in {planner.SECONDS} s", None
-    except (verify.Unsupported, KeyError, ValueError, IndexError) as e:
+    except (verify.Unsupported, KeyError, ValueError, IndexError, RecursionError) as e:  # the last one: a formula that is too deep for what follows operands by calling itself
         return None, f"error {e!r}", None
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -290,7 +291,7 @@ NAMES = r"pare_(?:ext|fold)_\w+"
 def compiled(path, names=None):
     """{function: machine code} for blocks and folds, made in the way of `machine.compiled`, which takes no folds"""
     text = Path(path).read_bytes()
-    store = machine.OUT / "blocks" / hashlib.sha256(b"reduce" + text + Path(machine.__file__).read_bytes()).hexdigest()[:24]
+    store = machine.OUT / "blocks" / hashlib.sha256(b"reduce" + text + Path(__file__).read_bytes() + Path(machine.__file__).read_bytes()).hexdigest()[:24]
     names = [n for n in re.findall(rf"^define [^@]*@({NAMES})\(", text.decode(), re.M) if names is None or n in names]
     todo = [n for n in names if not (store / n).exists()]
     if todo:
