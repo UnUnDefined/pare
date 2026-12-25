@@ -1,0 +1,45 @@
+[package]
+name = "workloads_fresh"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "workloads_fresh"
+path = "src/main.rs"
+
+[dependencies]
+ark-bn254 = "=0.6.0"
+ark-ec = "=0.6.0"
+ark-ff = "=0.6.0"
+ark-poly = "=0.6.0"
+geo = "=0.34.0"
+ndarray = "=0.17.2"
+nucleo-matcher = "=0.3.1"
+oxc_allocator = "=0.164.0"
+oxc_ast = "=0.164.0"
+oxc_ast_visit = "=0.164.0"
+oxc_parser = "=0.164.0"
+oxc_span = "=0.164.0"
+p256 = "=0.14.0"
+pathfinding = "=4.18.0"
+pco = "=1.1.0"
+petgraph = "=0.8.3"
+radsort = "=0.1.1"
+regex-automata = "=0.4.19"
+roaring = "=0.12.0"
+rubato = "=5.1.1"
+smartcore = "=0.9.1"
+smoltcp = "=0.14.0"
+symphonia = { version = "=0.6.1", default-features = false, features = ["mp3"] }
+wasmi = "=2.0.6"
+wat = "=1.264.0"
+
+[workspace]
+# What `cargo build --release` does by default, except for codegen-units: one, as in the 84 development workloads. The processor and the rest are in
+# FLAVOURS in val_fresh.py.
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 1
+debug = false
