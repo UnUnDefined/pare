@@ -48,9 +48,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -164,17 +165,26 @@ def alone(name):
         yield
 
 
-def entry(name, make):
-    """A folder in the cache that `make(folder)` fills. It is complete or not there."""
+def reserve(name, stack):
+    """Keep the cache lock until the caller has finished building this entry."""
     out = cache() / name
     if not (out / ".ready").exists():
-        with alone(name.replace("/", "-")):
-            if not (out / ".ready").exists():
-                shutil.rmtree(out, ignore_errors=True)  # a run that was interrupted
-                out.mkdir(parents=True)
-                make(out)
-                (out / ".ready").touch()
-    return out
+        stack.enter_context(alone(name.replace("/", "-")))
+        if not (out / ".ready").exists():
+            shutil.rmtree(out, ignore_errors=True)  # a run that was interrupted
+            out.mkdir(parents=True)
+            return out, True
+    return out, False
+
+
+def entry(name, make):
+    """A folder in the cache that `make(folder)` fills. It is complete or not there."""
+    with contextlib.ExitStack() as stack:
+        out, needed = reserve(name, stack)
+        if needed:
+            make(out)
+            (out / ".ready").touch()
+        return out
 
 
 # -- the manifest -------------------------------------------------------------------------------------------------------------
@@ -290,11 +300,11 @@ def evis_environment(plugin, workers):
 
 
 def split(workers, jobs=None):
-    """(how many compilers with evis run at once, how many provers each of them may start). Together never more than `workers`. `jobs`: so many files there are, None if nobody
-    knows, as for cargo. A compiler cannot be given more workers later, and one crate may take longer than all others together. So with cargo it is about as many of the
-    one as of the other: 2 x 3 of six, and the last one still has three. With 3 x 2 it had two. No number of workers changes what evis finds, only when."""
+    """Cargo gets two provers per crate, except with one worker. For a known file count divide the workers among the files."""
     workers = max(1, workers)
-    at_once = min(workers, max(1, jobs)) if jobs is not None else math.isqrt(workers)
+    if jobs is None:
+        return max(1, workers // 2), min(2, workers)
+    at_once = min(workers, max(1, jobs))
     return at_once, workers // at_once
 
 
@@ -317,9 +327,12 @@ class Program:
         run([driver, *lld, *args, *more])
         return out
 
+    def order_path(self, seed):
+        return self.folder / f"orders/{seed:05}"
+
     def ordered(self, seed):
         """The same, kept"""
-        out = self.folder / f"orders/{seed:05}"
+        out = self.order_path(seed)
         if not out.exists():
             out.parent.mkdir(exist_ok=True)
             os.replace(self.link(out.with_name(f"{out.name}.{os.getpid()}"), seed), out)
@@ -381,45 +394,161 @@ def cc_commands(name, row, flavour, folder, sources=SOURCES / "cc"):
     return out
 
 
-def cc_program(name, row, flavour, plugin=None, workers=1, sources=SOURCES / "cc"):
-    """One C or C++ workload: every file by itself, and lld for the program."""
+def cc_entry(name, row, flavour, plugin, sources):
     files = {f.name: sha256(f) for f in sorted(sources.iterdir()) if f.name in ("vf.h", *row["harness"], *row.get("generated", {}).values(), *row.get("headers", ()))}
     key = digest({k: row[k] for k in ("sha256", "flags", "include", "sources", "harness")}, row.get("generated"), files, CC[flavour], flavour, LINK.get(flavour), versions(), evis_key(plugin) if plugin else None)
+    return f"build/cc/{name}/{'evis' if plugin else 'pure'}-{flavour}-{key[:20]}"
 
-    def make(out):
-        (out / "keep").mkdir()
-        for made, f in row.get("generated", {}).items():
-            (out / "include").mkdir(exist_ok=True)
-            shutil.copyfile(sources / f, out / "include" / made)
-        jobs, start, said = cc_commands(name, row, flavour, out, sources), time.monotonic(), []
-        at_once, each = split(workers, len(jobs))
 
-        def one(job):
-            cxx, args, obj = job
-            compiler = [evis("evis-c++" if cxx else "evis-cc")] if plugin else [CLANG / ("clang++" if cxx else "clang")]
-            said.append(run([*compiler, *args], cwd=out, env=environment(**(evis_environment(plugin, each) if plugin else {}))).stderr)
-            if flavour == "wall64":
-                run(["objcopy", "--set-section-alignment", ".text*=64", obj])
-        with ThreadPoolExecutor(at_once) as pool:
-            list(pool.map(one, jobs))
+def cc_tasks(name, row, flavour, plugin, sources, out):
+    """One task per source. The last to finish links in the original object order, in its own slot."""
+    (out / "keep").mkdir()
+    for made, f in row.get("generated", {}).items():
+        (out / "include").mkdir(exist_ok=True)
+        shutil.copyfile(sources / f, out / "include" / made)
+    jobs = cc_commands(name, row, flavour, out, sources)
+    if not jobs:
+        raise Failed(f"{name}: no files to compile")
+    start, said, lock = time.monotonic(), [], threading.Lock()
+
+    def one(job, each):
+        cxx, args, obj = job
+        compiler = evis("evis-c++" if cxx else "evis-cc") if plugin else CLANG / ("clang++" if cxx else "clang")
+        message = run([compiler, *args], cwd=out, env=environment(**(evis_environment(plugin, each) if plugin else {}))).stderr
+        if flavour == "wall64":
+            run(["objcopy", "--set-section-alignment", ".text*=64", obj])
+        with lock:
+            said.append(message)
+            if len(said) != len(jobs):
+                return
         linker = CLANG / ("clang++" if any(cxx for cxx, _, _ in jobs) else "clang")
         (out / "keep/args").write_text("\n".join(map(str, [linker, *(f"@KEEP@/{obj.name}" for _, _, obj in jobs), *LINK.get(flavour, ()), "-lm", "-o", "workloads"])) + "\n")
         Program(out).link(out / "workloads")
         finish(out, start, locks(out / "keep"), "\n".join(said))
-    return Program(entry(f"build/cc/{name}/{'evis' if plugin else 'pure'}-{flavour}-{key[:20]}", make))
+        (out / ".ready").touch()
+
+    for job in jobs:
+        source = Path(job[1][-3])  # cc_commands ends with SOURCE -o OBJECT
+        yield (-source.stat().st_size, name, source, flavour != "count"), functools.partial(one, job)
+
+
+class CCPool:
+    """Bound the sum of prover allocations, including concurrent calls from train_cc.programs."""
+    def __init__(self, workers):
+        self.pool = ThreadPoolExecutor(workers)
+        self.workers = self.free = workers
+        self.remaining = self.users = 0
+        self.changed = threading.Condition()
+
+    def run(self, tasks):
+        futures, failed = [], threading.Event()
+
+        def one(task, each):
+            try:
+                task(each)
+            except BaseException:
+                failed.set()
+                raise
+            finally:
+                with self.changed:
+                    self.free += each
+                    self.remaining -= 1
+                    self.changed.notify_all()
+
+        try:
+            with self.changed:
+                self.remaining += len(tasks)
+                for task in tasks:
+                    self.changed.wait_for(lambda: self.free or failed.is_set())
+                    if failed.is_set():
+                        break
+                    # Include running jobs. Their allocations cannot change once the compiler starts.
+                    each = min(self.free, split(self.workers, self.remaining)[1])
+                    futures.append(self.pool.submit(one, task, each))
+                    self.free -= each
+        finally:
+            with self.changed:
+                self.remaining -= len(tasks) - len(futures)
+            # All writers must have stopped before an exception releases any cache locks.
+            wait(futures)
+        for future in futures:
+            future.result()
+
+
+_cc_pools, _cc_lock = {}, threading.Lock()
+
+
+@contextlib.contextmanager
+def cc_pool(workers):
+    """train_cc gives each of several simultaneous cc_program calls the full budget for small selections."""
+    with _cc_lock:
+        if workers not in _cc_pools:
+            _cc_pools[workers] = CCPool(workers)
+        pool = _cc_pools[workers]
+        pool.users += 1
+    try:
+        yield pool
+    finally:
+        with _cc_lock:
+            pool.users -= 1
+            if not pool.users:
+                del _cc_pools[workers]
+                pool.pool.shutdown()
+
+
+def cc_programs(rows, flavours, plugin=None, workers=1, sources=SOURCES / "cc"):
+    """All uncached C/C++ files across workloads and flavours in one longest-first queue."""
+    out, tasks = {}, []
+    with contextlib.ExitStack() as stack:
+        # Take multiple cache locks in the same order even when two callers request different subsets.
+        for name, flavour in sorted({(n, f) for n in rows for f in flavours}):
+            row = rows[name]
+            folder, needed = reserve(cc_entry(name, row, flavour, plugin, sources), stack)
+            out[name, flavour] = Program(folder)
+            if needed:
+                tasks.extend(cc_tasks(name, row, flavour, plugin, sources, folder))
+        ordered = [task for _, task in sorted(tasks, key=lambda t: t[0])]
+        if workers <= 1:  # train_cc already has a pool when it passes one worker per program
+            for task in ordered:
+                task(1)
+        elif ordered:
+            with cc_pool(workers) as pool:
+                pool.run(ordered)
+    return out
+
+
+def cc_program(name, row, flavour, plugin=None, workers=1, sources=SOURCES / "cc"):
+    """Single-program interface used by train_cc."""
+    return cc_programs({name: row}, (flavour,), plugin, workers, sources)[name, flavour]
 
 
 def programs(rows, flavours, plugin=None, workers=1):
-    """{(workload, flavour): Program}"""
+    """{(workload, flavour): Program}. Keep Cargo builds sequential so the next flavour can reuse proofs."""
+    workers, flavours = max(1, workers), tuple(dict.fromkeys(flavours))
+    rust = [n for n, w in rows.items() if w["lang"] == "rust"]
+    cc = {n: w for n, w in rows.items() if w["lang"] != "rust"}
     out = {}
-    for flavour in flavours:
-        if any(w["lang"] == "rust" for w in rows.values()):
-            p = rust_program(flavour, plugin, workers)
-            out |= {(n, flavour): p for n, w in rows.items() if w["lang"] == "rust"}
-        for n, w in rows.items():
-            if w["lang"] != "rust":
-                out[n, flavour] = cc_program(n, w, flavour, plugin, workers)
-    return out
+
+    def cargo(other=None, reserved=0):
+        for flavour in flavours:
+            if other is not None and other.done():
+                other.result()  # surface C/C++ failures before starting another Cargo build
+                reserved = 0
+            p = rust_program(flavour, plugin, workers - reserved)
+            out.update(((n, flavour), p) for n in rust)
+
+    if rust and cc and workers >= 2:
+        cc_w = max(1, workers // 3)
+        with ThreadPoolExecutor(1) as lane:
+            other = lane.submit(cc_programs, cc, flavours, plugin, cc_w)
+            cargo(other, cc_w)
+            out.update(other.result())
+    else:
+        if rust:
+            cargo()
+        if cc:
+            out.update(cc_programs(cc, flavours, plugin, workers))
+    return {(n, f): out[n, f] for f in flavours for n in rows}
 
 
 # -- running ------------------------------------------------------------------------------------------------------------------
@@ -639,6 +768,36 @@ def compare(mode, linkers, clock):
     return {"prev_ns": r["ns"]["old"], "new_ns": r["ns"]["new"], "ratio": one["mean"], "half_width": one["half_width"], "clear": abs(one["mean"] - 1) > one["half_width"], "ratios": r["ratios"]["new"], "orders": r["orders"]}
 
 
+def prelink(rows, old, new, timed, orders, workers, place):
+    """Link each missing layout once, even for the Rust program shared across rows. Stage all clock paths before calm()."""
+    programs = {(n, side): built[n, timed] for n in rows for side, built in (("old", old), ("new", new))}
+    unique = {p.folder: p for p in programs.values()}
+    seeds = range(1, orders + 1)
+    with ThreadPoolExecutor(max(1, workers)) as pool:
+        pending = {(p.folder, seed): pool.submit(p.ordered, seed) for p in unique.values() for seed in seeds if not p.order_path(seed).exists()}
+
+    def linker(n, side):
+        p = programs[n, side]
+        paths, failed = {}, {}
+        for seed in seeds:
+            future = pending.get((p.folder, seed))
+            try:
+                src = future.result() if future else p.order_path(seed)
+            except (Failed, SystemExit) as e:
+                failed[seed] = e  # As before, only report failures for orders the clock actually requests.
+                continue
+            paths[seed] = place / f"{side}-{n}-{seed:05}"  # equal-length names on the program stack
+            os.link(src, paths[seed])
+
+        def link(seed):
+            if seed in failed:
+                raise failed[seed]
+            return paths[seed]
+        return link
+
+    return {n: {side: linker(n, side) for side in ("old", "new")} for n in rows}
+
+
 def score(a, manifest, rows, build=programs):
     """`build` makes the programs. The test of this file has another one."""
     from evis_cli import driver
@@ -674,20 +833,15 @@ def score(a, manifest, rows, build=programs):
         r.update(plain_ir=x["ir"], evis_ir=y["ir"], result=x["result"])
         if not x["result"] == y["result"] == w["expected_checksum"]:
             wrong.append(f"{n}: plain computes {x['result']}, evis {y['result']}, the manifest says {w['expected_checksum']} (count)")
-    cpu = a.cpu if a.cpu is not None else 0 if a.mode == "final" else al.quietest(0.5)
-    machine = {"cpu": cpu, "pace": builds.calm(patience=600 if a.mode == "final" else 0), "load": os.getloadavg()[0]}
     place = Path(tempfile.mkdtemp(prefix="run-", dir=cache()))
     clocks = []
     try:
+        orders = FINAL["orders"] if a.mode == "final" else dev84_timer.MOST
+        prepared = prelink(rows, old, new, timed, orders, a.workers, place)
+        cpu = a.cpu if a.cpu is not None else 0 if a.mode == "final" else al.quietest(0.5)
+        machine = {"cpu": cpu, "pace": builds.calm(patience=600 if a.mode == "final" else 0), "load": os.getloadavg()[0]}
         for i, (n, w) in enumerate(rows.items(), 1):
-            def linker(side, program):
-                def link(seed):  # names of the same length: the name of a program is on its stack
-                    to = place / f"{side}-{n}-{seed:05}"
-                    if not to.exists():
-                        os.link(program.ordered(seed), to)
-                    return to
-                return link
-            linkers = {"old": linker("old", old[n, timed]), "new": linker("new", new[n, timed])}
+            linkers = prepared[n]
             clocks.append(clock := al.Clock(n, inputs, expected=w["expected_checksum"], cpu=cpu, tries=8))
             try:
                 clock.settle(linkers["old"](1), FINAL["seconds"] if a.mode == "final" else DEV_SECONDS)
