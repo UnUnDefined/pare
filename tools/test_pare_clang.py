@@ -464,15 +464,24 @@ void deep(struct layer *l) { for (size_t i = 0; i < l->top->n; i++) { l->top->p[
         for what, p in bad.items():
             (work / "bad.json").write_text(json.dumps(p))
             r = driver.opt(work / "raw.ll", work / "bad.ll", load=True, PARE_GUARD_PLAN=work / "bad.json")
-            self.assertIn("plan refused", r.stderr, what)
+            self.assertIn("plan refused, nothing is changed:", r.stderr, what)
             self.assertEqual((work / "bad.ll").read_text(), plain.read_text(), what)
         # A plan with a correct seal for another draft: the loop is left alone
         apart_guard.write_plan(work / "bad.json", plan["module"], [{**loop, "digest": "0" * 64}])
         driver.opt(work / "raw.ll", work / "bad.ll", load=True, PARE_GUARD_PLAN=work / "bad.json")
         self.assertNotIn(".pare.fast.", (work / "bad.ll").read_text())
-        # and the module of another file refuses this one
-        r = driver.opt(OUT / "image_c/raw.ll", work / "bad.ll", load=True, PARE_GUARD_PLAN=work / "guard_plan.json")
-        self.assertIn("another module", r.stderr)
+        # A multi-module plan ignores absent functions. Keep the function name
+        # and seal the plan for a different module so the guard logs the mismatch.
+        Built.report("image.c")
+        other = json.loads((OUT / "image_c/guard_plan.json").read_text())["module"]
+        apart_guard.write_plan(work / "bad.json", other, [loop])
+        log = work / "wrong-module.jsonl"
+        log.unlink(missing_ok=True)
+        driver.opt(work / "raw.ll", work / "bad.ll", load=True, PARE_GUARD_PLAN=work / "bad.json", EVIS_LOG=log)
+        self.assertEqual((work / "bad.ll").read_text(), plain.read_text())
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertIn(("clang_guard", loop["id"], "skipped", "the plan was proved for another module"),
+                      [(e["engine"], e.get("loop"), e["action"], e["why"]) for e in events])
 
     def test_loops_that_must_stay(self):
         """ring_write stores its own index in every turn. There is nothing to hold."""

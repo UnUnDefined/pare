@@ -1,0 +1,1091 @@
+{
+ "schema": "evis.val_fresh.v1",
+ "about": "Blind Val-Fresh v2. Plain -O3 only. See docs/w2d_val_fresh_v2_report.md.",
+ "toolchain": {
+  "rust": "nightly-2026-08-15",
+  "rustc": "rustc 1.99.0-nightly (d453bdd8f 2026-08-14)\nbinary: rustc\ncommit-hash: d453bdd8f092d099bc336f0bda4163f809ad18e0\ncommit-date: 2026-08-14",
+  "clang": "clang version 23.1.0 (https://github.com/llvm/llvm-project ea7d852a70e8bdfaf601d6626a760f9771b2c4b4)",
+  "cc": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+  "lld": "LLD 23.1.0 (/checkout/src/llvm-project/llvm 21cf28432798952d942bacc6bcee3a328faa3638) (compatible with GNU linkers)",
+  "valgrind": "valgrind-3.22.0",
+  "processor": "Intel(R) Core(TM) i9-14900K 3c2bf6a742914ebf"
+ },
+ "base_flags": {
+  "rust": [],
+  "c": [
+   "-O3",
+   "-march=native",
+   "-ffunction-sections"
+  ],
+  "cpp": [
+   "-O3",
+   "-march=native",
+   "-ffunction-sections"
+  ]
+ },
+ "admission": {
+  "own_crate_ir_pct_min": 50.0,
+  "alloc_ir_pct_max": 20.0,
+  "plain_ms": [
+   0.2,
+   15.0
+  ]
+ },
+ "data": [],
+ "workloads": {
+  "sucds_index": {
+   "spec_row": 1,
+   "lang": "rust",
+   "domain": "Columnar / Bitmaps / Indexing",
+   "library": "sucds",
+   "version": "0.8.3",
+   "sha256": "cd324eaa05be64f105ea5269bb8aabd70e5dd57fa5c673b167f451b07d6c0dcd",
+   "source": "https://crates.io/crates/sucds/0.8.3",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "sucds"
+   ],
+   "workload": "Rank, select and predecessor searches in an Elias-Fano posting list.",
+   "plain_ir": 16245820,
+   "own_crate_ir_pct": 93.84,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.952,
+   "expected_checksum": "91c56f13970b0d60",
+   "ir_by": {
+    "own": 93.84,
+    "harness": 4.56,
+    "standard library": 1.6,
+    "system libraries": 0.0
+   }
+  },
+  "bitstream_fields": {
+   "spec_row": 2,
+   "lang": "rust",
+   "domain": "Columnar / Bitmaps / Indexing",
+   "library": "bitstream-io",
+   "version": "4.10.0",
+   "sha256": "7eff00be299a18769011411c9def0d827e8f2d7bf0c3dbf53633147a8867fd1f",
+   "source": "https://crates.io/crates/bitstream-io/4.10.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "bitstream-io"
+   ],
+   "workload": "Pack and read variable-width integer fields from a big-endian bit stream.",
+   "plain_ir": 12118943,
+   "own_crate_ir_pct": 78.95,
+   "alloc_ir_pct": 0.01,
+   "plain_ms": 1.146,
+   "expected_checksum": "04ae1a27e0a86253",
+   "ir_by": {
+    "own": 78.95,
+    "system libraries": 13.21,
+    "harness": 7.84,
+    "standard library": 0.0
+   }
+  },
+  "rax_routes": {
+   "spec_row": 3,
+   "lang": "c",
+   "domain": "Columnar / Bitmaps / Indexing",
+   "library": "rax",
+   "version": "1927550",
+   "commit": "1927550cb218ec3c3dda8b39d82d1d019bf0476d",
+   "name": "rax",
+   "url": "https://codeload.github.com/antirez/rax/tar.gz/1927550cb218ec3c3dda8b39d82d1d019bf0476d",
+   "sha256": "53727eba23850135771b774ad70f0f7e56304e9d50022d4e0ebc27d479d8ed03",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [
+    "rax.c"
+   ],
+   "harness": [
+    "rax_routes.c"
+   ],
+   "workload": "Search compressed radix tree paths for web resources in mixed order.",
+   "plain_ir": 18561945,
+   "own_crate_ir_pct": 98.11,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 3.456,
+   "expected_checksum": "a5ec448c58d5adec",
+   "ir_by": {
+    "own": 98.11,
+    "harness": 1.89
+   }
+  },
+  "parry_queries": {
+   "spec_row": 4,
+   "lang": "rust",
+   "domain": "Stencils / PDE / Physics",
+   "library": "parry3d",
+   "version": "0.17.6",
+   "sha256": "6aeb9659a05b1783fb2e9bc94f48225ae5b40817eb45b62569c0e4dd767a6e51",
+   "source": "https://crates.io/crates/parry3d/0.17.6",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "parry3d"
+   ],
+   "workload": "Ray casts on a triangulated height field and GJK/EPA cone contacts.",
+   "plain_ir": 80001114,
+   "own_crate_ir_pct": 53.16,
+   "alloc_ir_pct": 9.1,
+   "plain_ms": 5.89,
+   "expected_checksum": "ccc6051c6cf8b56e",
+   "ir_by": {
+    "own": 53.16,
+    "other crates": 36.34,
+    "system libraries": 8.71,
+    "standard library": 1.76,
+    "harness": 0.03
+   }
+  },
+  "sprs_poisson": {
+   "spec_row": 5,
+   "lang": "rust",
+   "domain": "Stencils / PDE / Physics",
+   "library": "sprs",
+   "version": "0.11.3",
+   "sha256": "8bff8419009a08f6cb7519a602c5590241fbff1446bcc823c07af15386eb801b",
+   "source": "https://crates.io/crates/sprs/0.11.3",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "sprs"
+   ],
+   "workload": "Solve the five-point Poisson system using sparse BiCGSTAB.",
+   "plain_ir": 84742026,
+   "own_crate_ir_pct": 97.72,
+   "alloc_ir_pct": 1.94,
+   "plain_ms": 3.34,
+   "expected_checksum": "dcc3cfca6b75bdc9",
+   "ir_by": {
+    "own": 97.72,
+    "system libraries": 2.06,
+    "standard library": 0.22,
+    "other crates": 0.0,
+    "harness": 0.0
+   }
+  },
+  "chipmunk_stack": {
+   "spec_row": 6,
+   "lang": "c",
+   "domain": "Stencils / PDE / Physics",
+   "library": "Chipmunk2D",
+   "version": "Chipmunk-7.0.3",
+   "commit": null,
+   "name": "chipmunk",
+   "url": "https://codeload.github.com/slembcke/Chipmunk2D/tar.gz/Chipmunk-7.0.3",
+   "sha256": "1e6f093812d6130e45bdf4cb80280cb3c93d1e1833d8cf989d554d7963b7899a",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "include",
+    "include/chipmunk"
+   ],
+   "sources": [
+    "src/chipmunk.c",
+    "src/cpArbiter.c",
+    "src/cpArray.c",
+    "src/cpBBTree.c",
+    "src/cpBody.c",
+    "src/cpCollision.c",
+    "src/cpConstraint.c",
+    "src/cpDampedRotarySpring.c",
+    "src/cpDampedSpring.c",
+    "src/cpGearJoint.c",
+    "src/cpGrooveJoint.c",
+    "src/cpHashSet.c",
+    "src/cpMarch.c",
+    "src/cpPinJoint.c",
+    "src/cpPivotJoint.c",
+    "src/cpPolyShape.c",
+    "src/cpPolyline.c",
+    "src/cpRatchetJoint.c",
+    "src/cpRobust.c",
+    "src/cpRotaryLimitJoint.c",
+    "src/cpShape.c",
+    "src/cpSimpleMotor.c",
+    "src/cpSlideJoint.c",
+    "src/cpSpace.c",
+    "src/cpSpaceComponent.c",
+    "src/cpSpaceDebug.c",
+    "src/cpSpaceHash.c",
+    "src/cpSpaceQuery.c",
+    "src/cpSpaceStep.c",
+    "src/cpSpatialIndex.c",
+    "src/cpSweep1D.c"
+   ],
+   "harness": [
+    "chipmunk_stack.c"
+   ],
+   "workload": "Step a pile of 140 rigid bodies with gravity, friction and contacts for 24 ticks.",
+   "plain_ir": 34037908,
+   "own_crate_ir_pct": 97.77,
+   "alloc_ir_pct": 1.19,
+   "plain_ms": 2.829,
+   "expected_checksum": "9bf29f1a494aba9c",
+   "ir_by": {
+    "own": 97.77,
+    "system libraries": 2.23,
+    "harness": 0.0
+   }
+  },
+  "microlp_capacity": {
+   "spec_row": 7,
+   "lang": "rust",
+   "domain": "Graph / Combinatorial",
+   "library": "microlp",
+   "version": "0.2.11",
+   "sha256": "51d1790c73b93164ff65868f63164497cb32339458a9297e17e212d91df62258",
+   "source": "https://crates.io/crates/microlp/0.2.11",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "microlp"
+   ],
+   "workload": "Revised simplex optimization of a resource-constrained production plan.",
+   "plain_ir": 50810981,
+   "own_crate_ir_pct": 93.26,
+   "alloc_ir_pct": 2.36,
+   "plain_ms": 3.702,
+   "expected_checksum": "06e5d257f918c981",
+   "ir_by": {
+    "own": 93.26,
+    "other crates": 3.29,
+    "system libraries": 2.7,
+    "standard library": 0.75,
+    "harness": 0.0
+   }
+  },
+  "varisat_queens": {
+   "spec_row": 8,
+   "lang": "rust",
+   "domain": "Graph / Combinatorial",
+   "library": "varisat",
+   "version": "0.2.2",
+   "sha256": "ebe609851d1e9196674ac295f656bd8601200a1077343d22b345013497807caf",
+   "source": "https://crates.io/crates/varisat/0.2.2",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "varisat"
+   ],
+   "workload": "CDCL search for nonattacking queens on a square board.",
+   "plain_ir": 8903466,
+   "own_crate_ir_pct": 81.2,
+   "alloc_ir_pct": 6.29,
+   "plain_ms": 0.492,
+   "expected_checksum": "494e1224aed0a83d",
+   "ir_by": {
+    "own": 81.2,
+    "other crates": 9.23,
+    "system libraries": 6.67,
+    "standard library": 2.77,
+    "harness": 0.13
+   }
+  },
+  "bliss_torus": {
+   "spec_row": 9,
+   "lang": "cpp",
+   "domain": "Graph / Combinatorial",
+   "library": "bliss",
+   "version": "104c138",
+   "commit": "104c1384251ea56d1a30abf4f5bd78d396d12ccc",
+   "name": "bliss",
+   "url": "https://codeload.github.com/ds4dm/Bliss/tar.gz/104c1384251ea56d1a30abf4f5bd78d396d12ccc",
+   "sha256": "e02899c1deb6c6ad9c8ab744091905d0dae72a45cc50c90b71145dde25bc3f8c",
+   "flags": [
+    "-std=c++17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "include",
+    "src"
+   ],
+   "sources": [
+    "src/abstractgraph.cc",
+    "src/defs.cc",
+    "src/digraph.cc",
+    "src/graph.cc",
+    "src/orbit.cc",
+    "src/partition.cc",
+    "src/uintseqhash.cc",
+    "src/utils.cc"
+   ],
+   "harness": [
+    "bliss_torus.cpp"
+   ],
+   "workload": "Find a canonical labeling and automorphism generators for an 48 by 48 toroidal grid.",
+   "plain_ir": 16709979,
+   "own_crate_ir_pct": 97.05,
+   "alloc_ir_pct": 0.22,
+   "plain_ms": 0.896,
+   "expected_checksum": "4b87f855b851b817",
+   "ir_by": {
+    "own": 97.05,
+    "system libraries": 2.91,
+    "standard library": 0.04,
+    "harness": 0.0
+   }
+  },
+  "glidesort_events": {
+   "spec_row": 10,
+   "lang": "rust",
+   "domain": "Sorting / Partitioning",
+   "library": "glidesort",
+   "version": "0.1.2",
+   "sha256": "f2e102e6eb644d3e0b186fc161e4460417880a0a0b87d235f2e5b8fb30f2e9e0",
+   "source": "https://crates.io/crates/glidesort/0.1.2",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "glidesort"
+   ],
+   "workload": "Stable ordering of event keys and sequence numbers with duplicate keys.",
+   "plain_ir": 17889867,
+   "own_crate_ir_pct": 99.53,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.93,
+   "expected_checksum": "2b388f99a6c95851",
+   "ir_by": {
+    "own": 99.53,
+    "system libraries": 0.34,
+    "standard library": 0.13,
+    "harness": 0.0
+   }
+  },
+  "vergesort_runs": {
+   "spec_row": 11,
+   "lang": "cpp",
+   "domain": "Sorting / Partitioning",
+   "library": "vergesort",
+   "version": "a1a5081",
+   "commit": "a1a5081f4989b0db443e81d0143a3507d16f8195",
+   "name": "vergesort",
+   "url": "https://codeload.github.com/Morwenn/vergesort/tar.gz/a1a5081f4989b0db443e81d0143a3507d16f8195",
+   "sha256": "bb973460fe7c0380d12199e62e2cb76b4bed8af2ddf6b4582151c9ca441559e0",
+   "flags": [
+    "-std=c++17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [],
+   "harness": [
+    "vergesort_runs.cpp"
+   ],
+   "workload": "Adaptive sort of alternating nearly sorted and unordered stretches of event counters.",
+   "plain_ir": 14931104,
+   "own_crate_ir_pct": 99.98,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 1.292,
+   "expected_checksum": "a04a212582618f64",
+   "ir_by": {
+    "own": 99.98,
+    "standard library": 0.02,
+    "system libraries": 0.0
+   }
+  },
+  "fancy_repeats": {
+   "spec_row": 12,
+   "lang": "rust",
+   "domain": "Regex / Fuzzy Match",
+   "library": "fancy-regex",
+   "version": "0.16.2",
+   "sha256": "998b056554fbe42e03ae0e152895cd1a7e1002aec800fdc6635d20270260c46f",
+   "source": "https://crates.io/crates/fancy-regex/0.16.2",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "fancy-regex"
+   ],
+   "workload": "Match repeated identifiers with lookaround and backreferences.",
+   "plain_ir": 31544368,
+   "own_crate_ir_pct": 52.67,
+   "alloc_ir_pct": 13.92,
+   "plain_ms": 1.25,
+   "expected_checksum": "9aeeb4e259ed6788",
+   "ir_by": {
+    "own": 52.67,
+    "other crates": 29.4,
+    "system libraries": 14.22,
+    "standard library": 3.56,
+    "harness": 0.14
+   }
+  },
+  "strsim_labels": {
+   "spec_row": 13,
+   "lang": "rust",
+   "domain": "Regex / Fuzzy Match",
+   "library": "strsim",
+   "version": "0.11.1",
+   "sha256": "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f",
+   "source": "https://crates.io/crates/strsim/0.11.1",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "strsim"
+   ],
+   "workload": "Levenshtein, Damerau-Levenshtein and Jaro-Winkler comparison of noisy labels.",
+   "plain_ir": 16155095,
+   "own_crate_ir_pct": 96.16,
+   "alloc_ir_pct": 1.17,
+   "plain_ms": 0.668,
+   "expected_checksum": "7e2b4dd528516f4a",
+   "ir_by": {
+    "own": 96.16,
+    "standard library": 2.55,
+    "system libraries": 1.25,
+    "harness": 0.04
+   }
+  },
+  "pcre2_paths": {
+   "spec_row": 14,
+   "lang": "c",
+   "domain": "Regex / Fuzzy Match",
+   "library": "pcre2",
+   "version": "pcre2-10.45",
+   "commit": null,
+   "name": "pcre2",
+   "url": "https://codeload.github.com/PCRE2Project/pcre2/tar.gz/pcre2-10.45",
+   "sha256": "35ce7d21f511c4a81d7079164077d25fbc41af00f19e1b547801df905c5f0fab",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-DHAVE_CONFIG_H",
+    "-DPCRE2_CODE_UNIT_WIDTH=8",
+    "-DSUPPORT_PCRE2_8",
+    "-DHAVE_MEMMOVE",
+    "-DPCRE2_STATIC"
+   ],
+   "include": [
+    "src"
+   ],
+   "sources": [
+    "src/pcre2_auto_possess.c",
+    "src/pcre2_chartables.c",
+    "src/pcre2_chkdint.c",
+    "src/pcre2_compile.c",
+    "src/pcre2_compile_class.c",
+    "src/pcre2_config.c",
+    "src/pcre2_context.c",
+    "src/pcre2_convert.c",
+    "src/pcre2_dfa_match.c",
+    "src/pcre2_error.c",
+    "src/pcre2_extuni.c",
+    "src/pcre2_find_bracket.c",
+    "src/pcre2_jit_compile.c",
+    "src/pcre2_maketables.c",
+    "src/pcre2_match.c",
+    "src/pcre2_match_data.c",
+    "src/pcre2_newline.c",
+    "src/pcre2_ord2utf.c",
+    "src/pcre2_pattern_info.c",
+    "src/pcre2_script_run.c",
+    "src/pcre2_serialize.c",
+    "src/pcre2_string_utils.c",
+    "src/pcre2_study.c",
+    "src/pcre2_substitute.c",
+    "src/pcre2_substring.c",
+    "src/pcre2_tables.c",
+    "src/pcre2_ucd.c",
+    "src/pcre2_valid_utf.c",
+    "src/pcre2_xclass.c"
+   ],
+   "harness": [
+    "pcre2_paths.c"
+   ],
+   "copies": {
+    "src/pcre2.h.generic": "src/pcre2.h",
+    "src/config.h.generic": "src/config.h",
+    "src/pcre2_chartables.c.dist": "src/pcre2_chartables.c"
+   },
+   "workload": "Match method, resource identifiers and a repeated path component in HTTP request lines without JIT.",
+   "plain_ir": 12511049,
+   "own_crate_ir_pct": 90.12,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.505,
+   "expected_checksum": "3395e01944ed7b17",
+   "ir_by": {
+    "own": 90.12,
+    "system libraries": 9.31,
+    "harness": 0.57
+   }
+  },
+  "kurbo_fit": {
+   "spec_row": 15,
+   "lang": "rust",
+   "domain": "ML / Numerical Stats",
+   "library": "kurbo",
+   "version": "0.12.0",
+   "sha256": "ce9729cc38c18d86123ab736fd2e7151763ba226ac2490ec092d1dd148825e32",
+   "source": "https://crates.io/crates/kurbo/0.12.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "kurbo"
+   ],
+   "workload": "Cubic Bezier fitting by signed area and moment matching on 8 noisy sensor traces.",
+   "plain_ir": 60620341,
+   "own_crate_ir_pct": 58.2,
+   "alloc_ir_pct": 0.05,
+   "plain_ms": 4.527,
+   "expected_checksum": "6c122cc2b80a2d78",
+   "ir_by": {
+    "own": 58.2,
+    "standard library": 18.12,
+    "system libraries": 16.34,
+    "other crates": 7.34,
+    "harness": 0.0
+   }
+  },
+  "fann_train": {
+   "spec_row": 16,
+   "lang": "c",
+   "domain": "ML / Numerical Stats",
+   "library": "fann",
+   "version": "2.2.0",
+   "commit": null,
+   "name": "fann",
+   "url": "https://codeload.github.com/libfann/fann/tar.gz/2.2.0",
+   "sha256": "f31c92c1589996f97d855939b37293478ac03d24b4e1c08ff21e0bd093449c3c",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "src/include"
+   ],
+   "sources": [
+    "src/floatfann.c"
+   ],
+   "harness": [
+    "fann_train.c"
+   ],
+   "workload": "Incremental backpropagation training and inference in a 40-64-8 multilayer perceptron.",
+   "plain_ir": 18871017,
+   "own_crate_ir_pct": 99.09,
+   "alloc_ir_pct": 0.07,
+   "plain_ms": 0.644,
+   "expected_checksum": "23d3d27a48eee598",
+   "ir_by": {
+    "own": 99.09,
+    "system libraries": 0.87,
+    "harness": 0.03
+   }
+  },
+  "rhai_eval": {
+   "spec_row": 17,
+   "lang": "rust",
+   "domain": "Bytecode VM / Parser",
+   "library": "rhai",
+   "version": "1.27.0",
+   "sha256": "c3925b784c0bee6542637e425ed7511a63257bf11b7ecf51ffd845e2d24d9163",
+   "source": "https://crates.io/crates/rhai/1.27.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "rhai"
+   ],
+   "workload": "Parse and execute a script computing a recurrence over a series of integers.",
+   "plain_ir": 20783903,
+   "own_crate_ir_pct": 84.03,
+   "alloc_ir_pct": 0.07,
+   "plain_ms": 1.111,
+   "expected_checksum": "6ca074dafbd7a63f",
+   "ir_by": {
+    "own": 84.03,
+    "standard library": 9.29,
+    "other crates": 6.61,
+    "system libraries": 0.07,
+    "harness": 0.0
+   }
+  },
+  "naga_shaders": {
+   "spec_row": 18,
+   "lang": "rust",
+   "domain": "Bytecode VM / Parser",
+   "library": "naga",
+   "version": "26.0.0",
+   "sha256": "916cbc7cb27db60be930a4e2da243cf4bc39569195f22fd8ee419cd31d5b662c",
+   "source": "https://crates.io/crates/naga/26.0.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "naga"
+   ],
+   "workload": "Parse WGSL to shader IR and validate modules with dataflow and vector expressions.",
+   "plain_ir": 17243023,
+   "own_crate_ir_pct": 69.4,
+   "alloc_ir_pct": 11.27,
+   "plain_ms": 0.838,
+   "expected_checksum": "de89cf64005f45fb",
+   "ir_by": {
+    "own": 69.4,
+    "system libraries": 11.13,
+    "standard library": 10.93,
+    "other crates": 8.54,
+    "harness": 0.0
+   }
+  },
+  "quickjs_vm": {
+   "spec_row": 19,
+   "lang": "c",
+   "domain": "Bytecode VM / Parser",
+   "library": "quickjs",
+   "version": "2025-09-13-2",
+   "commit": null,
+   "name": "quickjs",
+   "url": "https://bellard.org/quickjs/quickjs-2025-09-13-2.tar.xz",
+   "sha256": "996c6b5018fc955ad4d06426d0e9cb713685a00c825aa5c0418bd53f7df8b0b4",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-D_GNU_SOURCE",
+    "-DCONFIG_VERSION=\"2025-09-13\"",
+    "-fwrapv"
+   ],
+   "include": [
+    "."
+   ],
+   "sources": [
+    "quickjs.c",
+    "libregexp.c",
+    "libunicode.c",
+    "cutils.c",
+    "dtoa.c"
+   ],
+   "harness": [
+    "quickjs_vm.c"
+   ],
+   "workload": "Compile and execute array updates with loop-carried dependencies and a final JS reduce.",
+   "plain_ir": 25550725,
+   "own_crate_ir_pct": 99.79,
+   "alloc_ir_pct": 0.15,
+   "plain_ms": 0.989,
+   "expected_checksum": "2e8242bd047464d1",
+   "ir_by": {
+    "own": 99.79,
+    "system libraries": 0.21,
+    "harness": 0.0
+   }
+  },
+  "mlkem_roundtrip": {
+   "spec_row": 20,
+   "lang": "rust",
+   "domain": "ECC / Lattice / Bignum",
+   "library": "ml-kem",
+   "version": "0.2.1",
+   "sha256": "97befee0c869cb56f3118f49d0f9bb68c9e3f380dec23c1100aedc4ec3ba239a",
+   "source": "https://crates.io/crates/ml-kem/0.2.1",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "ml-kem"
+   ],
+   "workload": "ML-KEM-512 decapsulation with deterministic encapsulation test vectors verified off the clock.",
+   "plain_ir": 28916637,
+   "own_crate_ir_pct": 51.71,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 1.071,
+   "expected_checksum": "6a215e3e0de98fb8",
+   "ir_by": {
+    "own": 51.71,
+    "other crates": 43.62,
+    "system libraries": 2.51,
+    "standard library": 2.16,
+    "harness": 0.0
+   }
+  },
+  "bls_curve": {
+   "spec_row": 21,
+   "lang": "rust",
+   "domain": "ECC / Lattice / Bignum",
+   "library": "bls12_381",
+   "version": "0.8.0",
+   "sha256": "d7bc6d6292be3a19e6379786dac800f551e5865a5bb51ebbe3064ab80433f403",
+   "source": "https://crates.io/crates/bls12_381/0.8.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "bls12_381"
+   ],
+   "workload": "G1 scalar multiplication and aggregation with compressed point encoding.",
+   "plain_ir": 34929254,
+   "own_crate_ir_pct": 98.9,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 1.847,
+   "expected_checksum": "c02c39ac0bdce22a",
+   "ir_by": {
+    "own": 98.9,
+    "other crates": 1.1,
+    "standard library": 0.0,
+    "harness": 0.0
+   }
+  },
+  "mbedtls_verify": {
+   "spec_row": 22,
+   "lang": "c",
+   "domain": "ECC / Lattice / Bignum",
+   "library": "mbedtls",
+   "version": "mbedtls-3.6.4",
+   "commit": null,
+   "name": "mbedtls",
+   "url": "https://codeload.github.com/Mbed-TLS/mbedtls/tar.gz/mbedtls-3.6.4",
+   "sha256": "722a1d9af69f5ec5a5b728de93cdf90aad4355deac2842862ea924ec0e5c4a97",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-DMBEDTLS_CONFIG_FILE=\"scalar_config.h\""
+   ],
+   "include": [
+    "include",
+    "library"
+   ],
+   "sources": [
+    "library/asn1parse.c",
+    "library/asn1write.c",
+    "library/bignum.c",
+    "library/bignum_core.c",
+    "library/bignum_mod.c",
+    "library/bignum_mod_raw.c",
+    "library/chacha20.c",
+    "library/chachapoly.c",
+    "library/constant_time.c",
+    "library/ecdsa.c",
+    "library/ecp.c",
+    "library/ecp_curves.c",
+    "library/ecp_curves_new.c",
+    "library/platform_util.c",
+    "library/poly1305.c"
+   ],
+   "harness": [
+    "mbedtls_verify.c"
+   ],
+   "generated": {
+    "scalar_config.h": "scalar_config.h"
+   },
+   "workload": "Verify a P-384 ECDSA signature and authenticate and decrypt a 128 KiB ChaChaPoly record with portable C.",
+   "plain_ir": 20970870,
+   "own_crate_ir_pct": 95.31,
+   "alloc_ir_pct": 2.53,
+   "plain_ms": 1.023,
+   "expected_checksum": "c2a41b4a68179b0b",
+   "ir_by": {
+    "own": 95.31,
+    "system libraries": 4.69,
+    "harness": 0.0
+   }
+  },
+  "fundsp_filter": {
+   "spec_row": 23,
+   "lang": "rust",
+   "domain": "Audio / DSP",
+   "library": "fundsp",
+   "version": "0.20.0",
+   "sha256": "7fec70d22aa69e70c0e1e461b8a4f3392fa85e1d7421c773c1537dff44a3f74b",
+   "source": "https://crates.io/crates/fundsp/0.20.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "fundsp"
+   ],
+   "workload": "Stereo state-variable filters feeding a feedback delay network reverb.",
+   "plain_ir": 37862120,
+   "own_crate_ir_pct": 57.57,
+   "alloc_ir_pct": 0.04,
+   "plain_ms": 3.032,
+   "expected_checksum": "6b4d7177f45696fb",
+   "ir_by": {
+    "own": 57.57,
+    "other crates": 39.9,
+    "system libraries": 2.26,
+    "harness": 0.25,
+    "standard library": 0.01
+   }
+  },
+  "lewton_decode": {
+   "spec_row": 24,
+   "lang": "rust",
+   "domain": "Audio / DSP",
+   "library": "lewton",
+   "version": "0.10.2",
+   "sha256": "777b48df9aaab155475a83a7df3070395ea1ac6902f5cd062b8f2b028075c030",
+   "source": "https://crates.io/crates/lewton/0.10.2",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "lewton"
+   ],
+   "workload": "Decode an Ogg Vorbis stereo sweep with independent white noise.",
+   "plain_ir": 36140713,
+   "own_crate_ir_pct": 85.51,
+   "alloc_ir_pct": 10.34,
+   "plain_ms": 1.65,
+   "expected_checksum": "7c20f496ef6d9d21",
+   "ir_by": {
+    "own": 85.51,
+    "system libraries": 11.81,
+    "standard library": 2.25,
+    "other crates": 0.41,
+    "harness": 0.02
+   }
+  },
+  "speexdsp_resample": {
+   "spec_row": 25,
+   "lang": "c",
+   "domain": "Audio / DSP",
+   "library": "speexdsp",
+   "version": "SpeexDSP-1.2.1",
+   "commit": null,
+   "name": "speexdsp",
+   "url": "https://codeload.github.com/xiph/speexdsp/tar.gz/SpeexDSP-1.2.1",
+   "sha256": "d17ca363654556a4ff1d02cc13d9eb1fc5a8642c90b40bd54ce266c3807b91a7",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-DOUTSIDE_SPEEX",
+    "-DRANDOM_PREFIX=vf",
+    "-DFLOATING_POINT"
+   ],
+   "include": [
+    "libspeexdsp",
+    "include/speex"
+   ],
+   "sources": [
+    "libspeexdsp/resample.c"
+   ],
+   "harness": [
+    "speexdsp_resample.c"
+   ],
+   "workload": "Resample a half second of mono audio from 48 to 44.1 kHz at quality 7 with portable C.",
+   "plain_ir": 42936979,
+   "own_crate_ir_pct": 100.0,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 2.245,
+   "expected_checksum": "434c8a9f793b321a",
+   "ir_by": {
+    "own": 100.0,
+    "harness": 0.0
+   }
+  },
+  "etherparse_frames": {
+   "spec_row": 26,
+   "lang": "rust",
+   "domain": "Packet / Networking",
+   "library": "etherparse",
+   "version": "0.17.0",
+   "sha256": "b14e4ac78394e3ea04edbbc412099cf54f2f52ded51efb79c466a282729399d2",
+   "source": "https://crates.io/crates/etherparse/0.17.0",
+   "flags": [
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Ctarget-cpu=native"
+   ],
+   "own": [
+    "etherparse"
+   ],
+   "workload": "Build Ethernet/IPv4/UDP frames with transport checksums and parse the headers.",
+   "plain_ir": 40861431,
+   "own_crate_ir_pct": 66.29,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 2.014,
+   "expected_checksum": "23c927b48566f692",
+   "ir_by": {
+    "own": 66.29,
+    "system libraries": 32.53,
+    "harness": 0.76,
+    "standard library": 0.42
+   }
+  },
+  "mpack_rpc": {
+   "spec_row": 27,
+   "lang": "c",
+   "domain": "Packet / Networking",
+   "library": "mpack",
+   "version": "v1.1.1",
+   "commit": null,
+   "name": "mpack",
+   "url": "https://codeload.github.com/ludocode/mpack/tar.gz/v1.1.1",
+   "sha256": "7e8dfc95266ac3e1a1a87383c01eb3bf66a61ae06374cf040b3383644bc8d2e6",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG"
+   ],
+   "include": [
+    "src/mpack"
+   ],
+   "sources": [
+    "src/mpack/mpack-common.c",
+    "src/mpack/mpack-expect.c",
+    "src/mpack/mpack-node.c",
+    "src/mpack/mpack-platform.c",
+    "src/mpack/mpack-reader.c",
+    "src/mpack/mpack-writer.c"
+   ],
+   "harness": [
+    "mpack_rpc.c"
+   ],
+   "workload": "Stream 16000 MessagePack RPC lookups to a byte buffer and decode the requests.",
+   "plain_ir": 10301916,
+   "own_crate_ir_pct": 88.66,
+   "alloc_ir_pct": 0.0,
+   "plain_ms": 0.503,
+   "expected_checksum": "03c2ce1529d26973",
+   "ir_by": {
+    "own": 88.66,
+    "harness": 6.83,
+    "system libraries": 4.5
+   }
+  },
+  "brotli_tiles": {
+   "spec_row": 28,
+   "lang": "c",
+   "domain": "Image / Codec (C)",
+   "library": "brotli",
+   "version": "v1.1.0",
+   "commit": null,
+   "name": "brotli",
+   "url": "https://codeload.github.com/google/brotli/tar.gz/v1.1.0",
+   "sha256": "e720a6ca29428b803f4ad165371771f5398faba397edf6778837a18599ea13ff",
+   "flags": [
+    "-std=gnu17",
+    "-DNDEBUG",
+    "-DBROTLI_BUILD_PORTABLE"
+   ],
+   "include": [
+    "c/include"
+   ],
+   "sources": [
+    "c/common/constants.c",
+    "c/common/context.c",
+    "c/common/dictionary.c",
+    "c/common/platform.c",
+    "c/common/shared_dictionary.c",
+    "c/common/transform.c",
+    "c/enc/backward_references.c",
+    "c/enc/backward_references_hq.c",
+    "c/enc/bit_cost.c",
+    "c/enc/block_splitter.c",
+    "c/enc/brotli_bit_stream.c",
+    "c/enc/cluster.c",
+    "c/enc/command.c",
+    "c/enc/compound_dictionary.c",
+    "c/enc/compress_fragment.c",
+    "c/enc/compress_fragment_two_pass.c",
+    "c/enc/dictionary_hash.c",
+    "c/enc/encode.c",
+    "c/enc/encoder_dict.c",
+    "c/enc/entropy_encode.c",
+    "c/enc/fast_log.c",
+    "c/enc/histogram.c",
+    "c/enc/literal_cost.c",
+    "c/enc/memory.c",
+    "c/enc/metablock.c",
+    "c/enc/static_dict.c",
+    "c/enc/utf8_util.c",
+    "c/dec/bit_reader.c",
+    "c/dec/decode.c",
+    "c/dec/huffman.c",
+    "c/dec/state.c"
+   ],
+   "harness": [
+    "brotli_tiles.c"
+   ],
+   "workload": "Compress a generated 256 by 256 RGB tile and decompress it losslessly.",
+   "plain_ir": 31373862,
+   "own_crate_ir_pct": 95.09,
+   "alloc_ir_pct": 0.07,
+   "plain_ms": 1.709,
+   "expected_checksum": "eaf2de384e6b7d75",
+   "ir_by": {
+    "own": 95.09,
+    "system libraries": 4.91,
+    "harness": 0.0
+   }
+  }
+ },
+ "frozen": {
+  "date": "2026-12-25",
+  "harness_sha256": {
+   "cc/bliss_torus.cpp": "b062db290fd9a0224c0bded2705551666ad2f11e6869ec9be7ab1093ebff1161",
+   "cc/brotli_tiles.c": "19647891e276002b39661f9aa3a223479d8d1a9af0172df11214cd5d51de793b",
+   "cc/chipmunk_stack.c": "fe7754eb7471c789cf779b405e633d7c5bb3519de354a2d53fc816dbefd2bc96",
+   "cc/fann_train.c": "db9ac6798108b8b92161fa26e27ac3b9ff1b314171ad440186a8b89868f6f9b5",
+   "cc/mbedtls_verify.c": "1f9c68e7e1694fada99d470fb352d177303586804694ff4a7930d26a1a425fe7",
+   "cc/mpack_rpc.c": "76feb228fc757beb22051a13d7f0dce7f6c7e384960e0f1a5b73395da01ecd3d",
+   "cc/pcre2_paths.c": "4c1980832d623f2b556d9105874d7e1a83112d2e2cc74908a01c88a8e3459278",
+   "cc/quickjs_vm.c": "2c06700ee0152fad7bc2bb4d25097c9829aacfe5c06be117bb4875820c2e7f34",
+   "cc/rax_routes.c": "f2408c07807334c34364ad902703b393cbd9d422bd53881fc39405525f04f236",
+   "cc/scalar_config.h": "0b5df006dfda2615c3bf0d5d13825929c71112e8f2ae1c31e2bc479c869106fe",
+   "cc/speexdsp_resample.c": "4ecae84ae69d051d1c4851b198a10e6817571eb705464cdb0bd02813512822fd",
+   "cc/vergesort_runs.cpp": "6516d04dad67b8d72733252516f4a756d928794e9355a896451d1038808fc4e8",
+   "cc/vf.h": "b8079ff3bd6e121028a90354fae86559ad96aff265ff975b73d95e33070dacff",
+   "rust/Cargo.lock": "6cb72ff64bea0d992d93cd1c72c95236a7aa038c6f8f6a5070d4987e42f36630",
+   "rust/Cargo.toml": "f5348054567e68558a90e7c0d409122273051979ec6e8f2ae81b479704faeaf5",
+   "rust/src/compute.rs": "2cbf05b797f5417812f46bd553b9228e6f448c6e0729afb8438455d74a402bac",
+   "rust/src/data.rs": "b91a028d19142269fb6140cec761286726d2027522696d4b4d9a905678e2df49",
+   "rust/src/main.rs": "79380ac85e816ffc4413237c6525fe3c987d6195a1681027f1250fd397cb6409",
+   "rust/src/media.rs": "7265046a390f6e38110f1fe08e4ebbdba7d51a7610098471fd8f358fb617fc85",
+   "rust/src/sweep.ogg": "fb1c84f8423ad14d6aa2d013e461bfea46485a4d3ba8d67499152aa3dd3ac4e1"
+  }
+ }
+}

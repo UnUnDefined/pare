@@ -524,14 +524,14 @@ class Pass(unittest.TestCase):
         far = copy.deepcopy(m)
         far["functions"][0]["hints"][0]["block"] = 10 ** 6
         cases = {"changed": (text.replace('"to": ', '"to": 1', 1), "checksum"), "cut": (text[:-40], "not JSON"), "schema": (text.replace(planner.SCHEMA, "pare.opt_hints.v9"), "schema"),
-                 "fast": (planner.seal(fast), "malformed"), "far": (planner.seal(far), "malformed"), "none": (None, "cannot read"), **{k: (v, "malformed") for k, v in forged.items()}}
+                 "fast": (planner.seal(fast), "malformed"), "far": (planner.seal(far), "malformed"), "none": (None, "the plan cannot be read"), **{k: (v, "malformed") for k, v in forged.items()}}
         (WORK / "broken").mkdir(parents=True, exist_ok=True)
         for name, (body, why) in cases.items():
             name = name.replace(" ", "-")
             p = WORK / "broken" / f"{name}.json"
             p.write_text(body) if body is not None else p.unlink(missing_ok=True)
             so, did, said = self.compiled(f"broken-{name}", p)
-            self.assertIn("is refused, no hint is applied", said, name)
+            self.assertIn("plan refused, nothing is changed:", said, name)
             self.assertIn(why, said, name)
             self.assertIsNone(did, name)
             self.same_as_native(so)
