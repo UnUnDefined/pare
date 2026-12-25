@@ -21,6 +21,7 @@ Not proved, only tested: that LLVM compiles a block next to other code to the sa
 two areas have nothing in common). `test_pare_opt_x86_ext.py` compares some hundred random loops with rustc's own code for that reason.
 """
 import concurrent.futures
+import contextlib
 import functools
 import hashlib
 import json
@@ -28,9 +29,11 @@ import multiprocessing
 import os
 import random
 import re
+import signal
 import struct
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -57,10 +60,11 @@ MOST = 1 << 56  # turns: `turnsOf` in the plugin
 ONE = bv(1, 1)
 ARGS = (X.RDI, X.RSI, X.RDX, X.RCX, X.R8, X.R9)
 BUDGET_MS = 40000
+PROOF_SECONDS = int(os.environ.get("EVIS_PROOF_SECONDS", "90"))  # for one whole proof of a planner, whatever it spends them on. 0: as long as it takes
 STACK = 4088  # bytes that a block may use there. Below a page nobody has to touch the stack step by step
 
 # These choose what to ask, or measure and test what came out. No proof goes through them, and nothing that proves imports them: there is a test for that.
-APART = frozenset(("__init__", "bench_ext", "crate_tests", "micro", "coldexit_planner", "dynout_planner", "reduce_planner", "strided_planner"))
+APART = frozenset(("__init__", "bench_ext", "crate_tests", "micro", "coldexit_planner", "dynout_planner", "reduce_planner", "strided_planner", "walker_planner"))
 # Every other file of this package has a say in what is proved, whichever of them a proof goes through, and a new one has it from its first day on.
 HERE = (*sorted(f for f in Path(__file__).resolve().parent.glob("*.py") if f.stem not in APART), Path(fp_lemmas.__file__), ROOT / "tools/pare_x86_audit/binary_check.py")
 
@@ -106,8 +110,21 @@ def reread(path):
         return None
 
 
+def solvers():
+    """Both solvers to the exact build, and what counts as proved"""
+    return evis_cache_config.solver_fingerprint() if evis_cache_config is not None else solver.solver_versions()
+
+
+def _path(name, subject, files):
+    return machine.OUT / "proofs" / kernels.sha(json.dumps([key(tuple(files)), machine.rules_digest(), solvers(), name, subject], sort_keys=True))[:32]
+
+
 def _place(name, subject, files):
-    return machine.OUT / "proofs" / kernels.sha(json.dumps([key(tuple(files)), name, subject], sort_keys=True))[:32]
+    """Where the answer to this question is kept. The name of the file says all that it depends on, also what the instructions mean at this moment."""
+    path = _path(name, subject, files)
+    if _looking and reread(path) is None:
+        raise Unseen
+    return path
 
 
 @functools.lru_cache(None)
@@ -123,13 +140,13 @@ def _code():
 
 def _question(name, subject, files):
     """For the shared cache. It believes its caller, and other worktrees read it, so everything that has a say stands here: the question, all code
-    that proves, both solvers."""
-    return ["proof", name, subject, key(tuple(files)), _code(), evis_cache_config.solver_fingerprint()]
+    that proves, what the instructions mean at this moment, both solvers."""
+    return ["proof", name, subject, key(tuple(files)), _code(), machine.rules_digest(), solvers()]
 
 
 def known(name, subject, files=HERE):
     """What was proved about this subject by these very files, here or in another worktree. Else None."""
-    path = _place(name, subject, files)
+    path = _path(name, subject, files)
     row = reread(path)
     if row is None and artifact_cache is not None and evis_cache_config.enabled():
         row = artifact_cache.get("x86-ext", _question(name, subject, files))
@@ -139,19 +156,152 @@ def known(name, subject, files=HERE):
     return row
 
 
+# -- the time for a proof, and what could not be proved in it ---------------------------------------------------------------
+
+class Late(BaseException):
+    """The time for this proof is over. No `Exception`, and no `TimeoutError`: those are caught on the way here, and then the solver would look broken."""
+
+
+class Unseen(BaseException):
+    """While `looking`: nobody has answered this question yet. It says which one, as (what `refuse` wants, its name), if it is one of `remembered`."""
+
+
+_limit = 0  # seconds that the proof which runs now has. 0: nobody has set a limit
+_over = False  # are they over?
+_looking = False
+_depth = 0  # proofs that others wait for: a division needs its theorem
+# What a solver that broke leaves behind in a text. The next one may do better, so nothing of this kind is remembered.
+_BROKEN = re.compile(r"solver worker|proof construction|\b(died|exited|killed|signal \d+|broken pipe|bad_alloc|out of memory|crash\w*|\w*Error)\b", re.I)
+
+
+def _late(*_):
+    global _over
+    if _limit:
+        _over = True
+        raise Late
+
+
+def _no_more():
+    global _limit
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    _limit = 0
+
+
+def end_solvers():
+    """The answer to what they were asked last may still come, and nobody waits for it."""
+    solver.close_workers()
+    for worker in list(solver._WORKERS):
+        worker.close()
+
+
+@contextlib.contextmanager
+def within(seconds):
+    """`Late` after so many seconds. Inside of another one that one counts. A signal can come while a `__del__` runs, and there nobody hears the exception, so it comes again
+    each second. No limit for 0, and none outside of the main thread, which gets no signals."""
+    global _limit, _over
+    if not seconds or _limit or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    before = signal.signal(signal.SIGALRM, _late)
+    _limit, _over = seconds, False
+    try:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, seconds, 1)
+            yield
+        finally:
+            _no_more()
+    except Late:  # also one that came at the last moment, between two lines from here
+        _no_more()
+        raise
+    finally:
+        signal.signal(signal.SIGALRM, before)
+        if _over:
+            end_solvers()
+
+
+@contextlib.contextmanager
+def looking(seconds):
+    """In here nothing is proved: whoever asks something that is not remembered gets `Unseen`. `seconds`: the limit that the proof would have."""
+    global _looking, _limit
+    before, _looking, _limit = (_looking, _limit), True, seconds
+    try:
+        yield
+    finally:
+        _looking, _limit = before
+
+
+def too_late(name, seconds, queries=0):
+    return {"name": name, "proved": False, "queries": queries, "seconds": seconds, "why": f"proof exceeded {seconds}s", "timeout": True}
+
+
+def fresh():
+    """Shall everything be tried again that could not be proved?"""
+    return solver.fresh() or os.environ.get("EVIS_FRESH") == "1"
+
+
+def doubt(name, subject, files, *more):
+    """The question under which a refusal is kept. A proof holds however it was found, but whether one is found is also a matter of time and of the code that looks for
+    it. So here are the budget of a query, the limit for the proof, and the functions of the core as they are now: a test that puts others there keeps its refusals."""
+    return ["refused", *_question(name, subject, files), BUDGET_MS, _limit, hashlib.sha256(repr([machine.functions_of(m) for m in (solver, sys.modules[__name__])]).encode()).hexdigest(), *more]
+
+
+def refusal(question):
+    """The row that `refuse` got for this question, here or in another worktree. Else None."""
+    if fresh():
+        return None
+    path = machine.OUT / "proofs" / f"not-{kernels.sha(json.dumps(question, sort_keys=True))[:32]}"
+    row = reread(path)
+    if row is None and artifact_cache is not None and evis_cache_config.enabled():
+        row = artifact_cache.get("x86-ext-not", question)
+        if isinstance(row, dict) and row.get("proved") is False:
+            publish(path, json.dumps(row))
+    return row if isinstance(row, dict) and row.get("proved") is False else None
+
+
+def refuse(question, row):
+    """Remembers that this could not be proved. `lasting` has to say that it is the answer of the solvers, or the time, and not an accident."""
+    publish(machine.OUT / "proofs" / f"not-{kernels.sha(json.dumps(question, sort_keys=True))[:32]}", json.dumps(row))
+    if artifact_cache is not None and evis_cache_config.enabled():
+        artifact_cache.put("x86-ext-not", question, row)
+
+
+def lasting(details):
+    """Would the same question get the same no again? Yes if both solvers have answered, or if the question is one that nobody can state. Not if a solver broke."""
+    return bool(details.get("failed")) and not details.get("error") or bool(details.get("error")) and not _BROKEN.search(str(details["error"]))
+
+
 def remembered(name, subject, prove, files=HERE):
-    """The answer of `prove` for this subject, or what `known` says. Only what is proved is kept."""
-    row = known(name, subject, files)
-    if row is not None:
+    """The answer of `prove` for this subject, or what it was before. What is proved counts for good. That something is not proved, or not within the time that `within`
+    allows, is remembered as well, for the same time and the same code, until `fresh`. An exception goes on to the caller, and nothing of it stays."""
+    global _depth
+    if (row := known(name, subject, files)) is not None:
         return row
-    r = prove()
+    question = doubt(name, subject, files)
+    if (row := refusal(question)) is not None:
+        return row
+    if _looking:
+        raise Unseen(question, name)
+    began, seconds, _depth = time.monotonic(), _limit, _depth + 1
+    try:
+        r = prove()
+    except Late:
+        if _depth > 1:  # the time is that of the proof that waits for this one
+            raise
+        _no_more()
+        row = {**too_late(name, seconds), "seconds": round(time.monotonic() - began, 1)}
+        refuse(question, row)
+        return row
+    finally:
+        _depth -= 1
     row = {"name": name, "proved": r.verified, "queries": r.details.get("queries", 0), "seconds": round(r.elapsed_ms / 1000, 1), "why": str(r.details.get("error") or r.details.get("failed") or "")}
     if "fp" in r.details:
         row["fp"] = r.details["fp"]
     if r.verified:
-        publish(_place(name, subject, files), json.dumps(row))
+        publish(_path(name, subject, files), json.dumps(row))
         if artifact_cache is not None and evis_cache_config.enabled():
             artifact_cache.put("x86-ext", _question(name, subject, files), row)
+    elif lasting(r.details):
+        refuse(question, row)
     return row
 
 
@@ -379,7 +529,7 @@ def conclude_block(text, spec, code, about, queries):
     """The answer of the solvers to `queries(turn, spec, code)`. With the lemmas about floating point if nobody looks at the bits of a NaN, and bit for
     bit if that is not so or not enough."""
     turn = turns.Turn(text)
-    real, used = any(n["op"] in turns.ARITHMETIC for n in turn.nodes), set()
+    real, used, broke = any(n["op"] in turns.ARITHMETIC for n in turn.nodes), set(), None
     for loose in (True, "value", False) if real and not turns.turn_observes_nan_payload(turn) else (False,):
         if loose == "value" and not {fp_lemmas.COMMUTES[x] for x in turns.COMMUTE} & used:
             continue  # nothing was put in order, so it is the same question again
@@ -394,7 +544,10 @@ def conclude_block(text, spec, code, about, queries):
         if real:
             r.details["fp"] = {"nan": "any NaN for a NaN" if loose else "bit for bit", "lemmas": sorted(used)}
         if r.verified:
-            break
+            return r
+        broke = broke or not lasting(r.details) and r.details.get("error")
+    if broke:  # one of the other ways might have proved it, so this is not the last word
+        r.details["error"] = broke
     return r
 
 
@@ -529,20 +682,18 @@ def variables(x, known={}):
 
 class Count:
     """How often the fast loop may turn, taken apart: the count is at most each of the numbers that it is the minimum of. With `ahead` it is so many less
-    than that minimum, and what is asked about the turns is asked about those that are left alone as well.
+    than that minimum, and what is asked about the turns is asked about those that are left alone as well, or about the first `need` of them.
 
     A question about D * t with t below a count that comes from x / D is asked without any multiplication: P stands for D * t, Q for
     D * q. What is said about P and Q is true by `lemmas`, which are asked too."""
 
-    def __init__(self, value, quotients, minima, t, ahead=0):
+    def __init__(self, value, quotients, minima, t, ahead=0, need=None):
         self.t, self.quotients, self.lemmas = t, quotients, {}
         self.count, self.least = z.BitVec("turns", 64), []
         self.all = self.count + bv(ahead) if ahead else self.count
+        self.asked = self.all if need is None else self.count + bv(need)
         self.sure = [z.UGE(self.count, bv(1))]
-
-        def shorter(x):
-            """`if all >= ahead then all - ahead else 0`"""
-            return ahead and z.is_app_of(x, z.Z3_OP_ITE) and z.is_app_of(x.arg(1), z.Z3_OP_BSUB) and x.arg(1).arg(1).eq(bv(ahead))
+        shorter = lambda x: ahead and self.less(x) == ahead  # noqa: E731
         while not shorter(value) and self.gate(value):  # it is not 0, so it is this
             value = value.arg(1)
         self.value = value
@@ -564,6 +715,20 @@ class Count:
         for c in self.given:
             flat += self.pieces(c)
         self.given = flat
+
+    @staticmethod
+    def less(x):
+        """n if x is `if all >= n then all - n else 0`, else 0"""
+        if z.is_app_of(x, z.Z3_OP_ITE) and z.is_app_of(x.arg(1), z.Z3_OP_BSUB) and z.is_bv_value(x.arg(1).arg(1)) and z.is_bv_value(x.arg(2)) and x.arg(2).as_long() == 0:
+            return x.arg(1).arg(1).as_long()
+        return 0
+
+    @staticmethod
+    def left_alone(value):
+        """How many turns this number leaves to the loop, whatever else has to hold"""
+        while z.is_app_of(value, z.Z3_OP_ITE) and not Count.less(value):
+            value = value.arg(1)
+        return Count.less(value)
 
     def gate(self, x):
         """`if c then .. else 0`: c is true then"""
@@ -587,7 +752,7 @@ class Count:
 
     def about(self, goal, only=None):
         """The query: is there a turn below the count, or one of those `ahead` of it, for which `goal` is false? With `only`, the count is at most this one bound."""
-        t, out, swaps = self.t, [z.ULT(self.t, self.all)], []
+        t, out, swaps = self.t, [z.ULT(self.t, self.asked)], []
         given = self.given if only is None else [c for c in self.given if c not in self.least or c is only]
         names = set().union(*(variables(c) for c in given if only is None or c is only), set())
         for q, (x, d, product) in self.quotients.items():
@@ -612,7 +777,23 @@ class Count:
             yield f"exact {d} {w}", conj(z.ULE(t, bv(((1 << w) - 1) // d, w)), z.ZeroExt(128 - w, t) * bv(d, 128) != z.ZeroExt(128 - w, t * bv(d, w)))
 
 
-def entrance_queries(turn, spec, body, lanes):
+def solved(turn, known, k, x, y):
+    """x == y with y = the root of an area + something: (the symbol of a pointer that the root of this area has once, what it is then), or None if there is no such
+    symbol or more than one place where it stands. With the pointer gone a question is about distances only. Bitwuzla did not finish without that for loops that read
+    backwards (`reversed8`), and needs a tenth of a second with it. Nobody has to believe this: `entrance_queries` asks both solvers whether it is so."""
+    root = (turn.streams + turn.tables + turn.blocks + turn.d["scratch"])[k]["root"]
+    for n, f in turn.lin(root)[1].items():
+        s = known.atoms.get(n)
+        if s is not None and f == 1 and s.size() == 64:
+            here = x - z.substitute(y, (s, bv(0)))
+            if str(s) not in variables(here):
+                return s, here
+    return None
+
+
+def entrance_queries(turn, spec, body, lanes, left=None):
+    """`left`: so many turns the code leaves to the loop, for a walker that reads it off the code. `lookahead` says how many it has to be, and that is asked. Without it
+    the code has to have the form that belongs to `lookahead`."""
     known, t = Outside(turn, spec["numbers"]), z.BitVec("t", 64)
 
     def number(at):
@@ -620,8 +801,8 @@ def entrance_queries(turn, spec, body, lanes):
         return z.ZeroExt(64 - x.size(), x) if x.size() < 64 else x
     # A turn may look at bytes that only a turn up to `ahead` later reads for certain: `planner.readable`. So all conditions are asked for those turns too.
     ahead = turn.d.get("lookahead", 0)
-    require(0 <= ahead < 4 and not (ahead and turn.d["stop"]), "turns that look ahead too far, or where data can end the loop")
-    bound = Count(*read_ir(body, number), t, ahead)
+    require(0 <= ahead < 4 + (left is not None) and not (ahead and turn.d["stop"]), "turns that look ahead too far, or where data can end the loop")
+    bound = Count(*read_ir(body, number), t, ahead) if left is None else Count(*read_ir(body, number), t, left, ahead)
     count, given = bound.count, bound.given
     require(len(bound.least) == 1 + len(turn.d["count"]), "one bound for each counting condition, and one for all")
     yield "at most", conj(*given, z.UGT(count, bv(MOST)))
@@ -638,23 +819,29 @@ def entrance_queries(turn, spec, body, lanes):
     far = lambda k: abs(areas[k]["stride"])  # noqa: E731
 
     def touches(k, off):
-        """(the address of a byte of area k in any of the turns, a condition on the offset). `inside k` says why."""
+        """(the address of a byte of area k in any of the turns, a condition on `off`, which counts from the first byte of all of them). `inside k` says where they lie as seen
+        from the root, first <= x < end, and `offsets` that x - first is then below end - first."""
         a, root = areas[k], known.at(areas[k]["root"], None)
         lo, hi = (0, max(a["size"], 16)) if "size" in a else (a["lo"], a["hi"])
-        reach = z.BitVec(f"reach{far(k)}", 64) if k < len(turn.streams) else bv(0)
-        up, down = (reach, bv(0)) if k >= len(turn.streams) or a["stride"] > 0 else (bv(0), reach)
-        return root + off, conj(off >= bv(lo) - down, off < bv(hi) + up)
+        if k >= len(turn.streams):
+            return root + bv(lo) + off, z.ULT(off, bv(hi - lo))
+        reach = z.BitVec(f"reach{far(k)}", 64)
+        return root + (bv(lo) if a["stride"] > 0 else bv(lo) - reach) + off, z.ULT(off, bv(hi - lo) + reach)
     for k, a in enumerate(turn.streams):
         o, last = z.BitVec("o", 64), (count - bv(1)) * bv(far(k))
         up, down = (last, bv(0)) if a["stride"] > 0 else (bv(0), last)
         yield f"inside {k}", conj(z.UGE(count, bv(1)), z.ULE(count, bv(MOST)), z.ULT(t, count), o >= bv(a["lo"]), o < bv(a["hi"]),
                                   z.Not(conj(o + bv(a["stride"]) * t >= bv(a["lo"]) - down, o + bv(a["stride"]) * t < bv(a["hi"]) + up, z.ULE(last, bv(MOST * far(k))))))
     o, p = z.BitVecs("o p", 64)
+    first, x, end = z.BitVecs("first x end", 64)
+    yield "offsets", conj(first <= x, x < end, z.Not(z.ULT(x - first, end - first)))
     reaches = sorted({far(k) for k in range(len(turn.streams))})
     swaps = [((bound.value - bv(1)) * bv(d), z.BitVec(f"reach{d}", 64)) for d in reaches]
     limits = [z.ULE(new, bv(MOST * d)) for d, (_, new) in zip(reaches, swaps)]
-    target = turn.d["outs"][0]["stream"]
-    source = None if lanes else turn.place(turn.d["outs"][0]["elements"][0][1])[1]
+    target = source = None
+    if not lanes:
+        target = turn.d["outs"][0]["stream"]
+        source = turn.place(turn.d["outs"][0]["elements"][0][1])[1]
     for a, b, ask in turn.d["apart"]:
         if not ask or {a, b} == {target, source}:
             continue  # LLVM's alias analysis answers for these; the copy kernel has a condition of its own
@@ -662,9 +849,16 @@ def entrance_queries(turn, spec, body, lanes):
         # Only the conditions about both areas: with fewer, what is proved is more.
         names = variables(known.at(areas[a]["root"], None)) | variables(known.at(areas[b]["root"], None))
         near = [z.substitute(g, *swaps) for g in given if names <= variables(g)]
-        yield f"apart {a} {b}", conj(*near, *limits, c, d, x == y)
+        for one, (l, r) in ((b, (x, y)), (a, (y, x))):
+            if (pointer := solved(turn, known, one, l, r)) is not None:
+                # If the two addresses are the same, the pointer is this. So it may stand in its place, and the first question is whether that is true.
+                yield f"pointer {a} {b}", conj(x == y, pointer[0] != pointer[1])
+                yield f"apart {a} {b}", z.substitute(conj(*near, *limits, c, d), pointer)
+                break
+        else:
+            yield f"apart {a} {b}", conj(*near, *limits, c, d, x == y)
     if not lanes:
-        (to, _), (off, _) = touches(target, bv(turn.streams[target]["lo"])), touches(source, bv(turn.streams[source]["lo"]))
+        to, off = (known.at(turn.streams[k]["root"], None) + bv(turn.streams[k]["lo"]) for k in (target, source))
         step = turn.streams[target]["stride"]
         yield "distance", conj(*given, z.Not(conj(z.UGE(to - off, bv(step)), z.ULE(count, bv(MOST)), z.ULE(to - off, ~(count * bv(step))))))
 
