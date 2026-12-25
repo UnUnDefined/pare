@@ -1047,7 +1047,7 @@ struct Variant {
   explicit Variant(const LoweringEntry &E) : E(E) {}
   bool prepare(Site &S, LoadInst *Byte, AAResults &Aliases);
   // As emitGatedRuns asks for them. Fewest: turns that must be left
-  Value *enough(LoopGuard::TurnGate &G, const Loop &L, int64_t Fewest, Value **Left);
+  Value *enough(LoopGuard::TurnGate &G, const Loop &L, int64_t Fewest);
   RunEnd emit(LoopGuard::TurnGate &G, BasicBlock *Fast, BasicBlock *No, BasicBlock *Header, bool Far, int64_t Fewest);
 };
 
@@ -1153,6 +1153,14 @@ bool Variant::prepare(Site &S, LoadInst *Byte, AAResults &Aliases) {
   Need = needed(*W, *M, L);
   R.Moves = M->Moves;
   R.Copy = M->Out ? CopyMode::Copy1 : CopyMode::None;
+  auto HeaderPhi = [&](const Lin &X) {
+    return any_of(X.T, [&](auto &V) {
+      auto *P = dyn_cast<PHINode>(V.first);
+      return P && P->getParent() == L.getHeader();
+    });
+  };
+  auto StateBound = [&](const Bound &Y) { return Y.Kind == Bound::Invariant && (HeaderPhi(Y.E.A) || HeaderPhi(Y.E.B)); };
+  R.AsksState = M->Dry || !M->Held.empty() || !W->Picks.empty() || any_of(M->Bounds, StateBound);
   R.Entry = EntryOrder::PeelFirst;
   R.Reenter = !R.GoesOn ? ReenterMode::Never : R.HasCredit ? ReenterMode::Credit : ReenterMode::Paid;
   R.Place = E.paramBool("outline", false) ? Placement::RegionFar : Placement::Inline;
@@ -1163,7 +1171,7 @@ bool Variant::prepare(Site &S, LoadInst *Byte, AAResults &Aliases) {
 }
 
 // The first question at the gate: are there enough turns left? Only for the bounds that can be computed without a load.
-Value *Variant::enough(LoopGuard::TurnGate &G, const Loop &L, int64_t Fewest, Value **Left) {
+Value *Variant::enough(LoopGuard::TurnGate &G, const Loop &L, int64_t Fewest) {
   auto Free = [&](const Lin &X) {
     return all_of(X.T, [&](auto &V) {
       auto *I = dyn_cast<Instruction>(V.first);
@@ -1173,12 +1181,8 @@ Value *Variant::enough(LoopGuard::TurnGate &G, const Loop &L, int64_t Fewest, Va
   LinearEmitter Now{G.B, G.P.At};
   Value *Ok = G.B.getTrue();
   for (const Bound &Y : M->Bounds)
-    if (Y.Kind != Bound::Invariant && Free(Y.E.A) && Free(Y.E.B)) {
-      Value *V = Y.emit(Now);
-      Ok = G.B.CreateAnd(Ok, G.B.CreateICmpUGE(V, G.B.getInt64(Fewest)));
-      if (Left)
-        *Left = *Left ? G.B.CreateBinaryIntrinsic(Intrinsic::umin, *Left, V) : V;
-    }
+    if (Y.Kind != Bound::Invariant && Free(Y.E.A) && Free(Y.E.B))
+      Ok = G.B.CreateAnd(Ok, G.B.CreateICmpUGE(Y.emit(Now), G.B.getInt64(Fewest)));
   return Ok;
 }
 
@@ -1869,7 +1873,7 @@ bool lowerParserRunGroup(Function &F, Loop &L, DominatorTree &DT, LoopInfo &LI, 
     Runs.push_back(V->R);
   int64_t Fewest[4] = {};
   emitGatedRuns(
-      F, L, DT, LI, ByteLoad->getDebugLoc(), Runs, [&](size_t I, LoopGuard::TurnGate &G, int64_t N, Value **Left) { return Good[I]->enough(G, L, Fewest[I] = N, Left); },
+      F, L, DT, LI, ByteLoad->getDebugLoc(), Runs, [&](size_t I, LoopGuard::TurnGate &G, int64_t N) { return Good[I]->enough(G, L, Fewest[I] = N); },
       [&](size_t I, LoopGuard::TurnGate &G, BasicBlock *Fast, BasicBlock *No, bool Far) { return Good[I]->emit(G, Fast, No, Header, Far, Fewest[I]); });
   if (verifyFunction(F, &errs()))
     report_fatal_error("evis: broken IR in " + F.getName() + " after seq_parser_run");

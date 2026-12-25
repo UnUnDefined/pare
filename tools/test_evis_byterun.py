@@ -45,6 +45,8 @@ bytes!(token, p, n, _out, r, { let (mut i, mut col, mut q) = (0usize, 0u64, 0u64
 bytes!(copying, p, n, out, r, { let (mut i, mut k) = (0usize, 0usize); while i < n { let c = *p.add(i); if c == b'%' { i += 3; *out.add(k) = 0x5f } else { *out.add(k) = c; i += 1 } k += 1 } *r = k as u64; *r.add(1) = i as u64; });
 bytes!(widening, p, n, out, r, { let (out, mut i, mut k) = (out as *mut u32, 0usize, 0usize); while i < n { let c = *p.add(i); if c == b'\\' { i += 2 } else { out.add(k).write_unaligned(c as u32); i += 1; k += 1 } } *r = k as u64; });
 bytes!(quoted, p, n, _out, r, { let (mut i, mut st, mut t) = (0usize, *r as u32 & 1, 0u64); while i < n { let b = *p.add(i); if st == 0 { if b == b'"' { st = 1; t += 1; } else if b == b';' { break } } else if b == b'"' { st = 0; } else if b == b'\n' { t += 100; } i += 1; } *r = st as u64; *r.add(1) = t; *r.add(2) = i as u64; });
+// Three states: st < 2 skips idle bytes (Bound::Invariant on header phi st, not Held/Dry), while st == 2 hashes every byte (no kernel) until ']'
+bytes!(modes, p, n, _out, r, { let (mut i, mut st, mut q) = (0usize, *r as u32 % 3, 1u64); while i < n { let b = *p.add(i); if st < 2 { if b == b'[' { st = 2 } else if b == b'#' { st ^= 1; q = q.wrapping_mul(31) ^ i as u64 } } else if b == b']' { st = 0 } else { q = q.wrapping_mul(33).wrapping_add(b as u64) } i += 1 } *r = st as u64; *r.add(1) = q; });
 // Its state is in memory, and what it writes might be that state: every turn waits for the one before
 bytes!(stored, p, n, out, r, { *r = 0; *r.add(1) = 1; while (*r as usize) < n { let i = *r as usize; let c = *p.add(i); if c == b'%' { *r.add(1) = (*r.add(1)).wrapping_mul(31) ^ i as u64 } *out.add(i) = c; *r = i as u64 + 1; } });
 // A table says what comes next, as in every generated lexer
@@ -57,9 +59,10 @@ bytes!(until, p, n, out, r, { let mut i = 0usize; while i < n { let b = *p.add(i
 # name -> the bytes that a turn only counts. A copy of 1 is a byte for a byte, 4 makes 32 bits of it
 IDLE = {"lines": ALL - set(b"\n"), "marks": ALL - set(b'"\\;'), "escapes": ALL - set(b"\\"), "token": ALL - set(b" %"), "copying": ALL - set(b"%"), "widening": ALL - set(b"\\"), "stored": ALL - set(b"%"), "word": WORDS, "until": ALL - set(b'"\\')}
 COPY = {"copying": 1, "widening": 4, "stored": 1, "until": 1}
-STOPS = {**{k: bytes(sorted(ALL - v)) for k, v in IDLE.items()}, "quoted": b'";\n', "automaton": b'"\\', "token": b"%%%%%%% "}  # more often one behind which the loop goes on
+STOPS = {**{k: bytes(sorted(ALL - v)) for k, v in IDLE.items()}, "quoted": b'";\n', "modes": b"[#]", "automaton": b'"\\', "token": b"%%%%%%% "}  # more often one behind which the loop goes on
 SEARCHES = ("word", "until")
-KINDS = {"scan": ("lines", "marks", "escapes", "token", "word"), "run": ("lines", "marks", "escapes", "token", "copying", "stored", "quoted", "automaton", "word", "until"), "subset": ("lines", "marks", "escapes", "token", "copying", "widening", "word", "until")}
+KINDS = {"scan": ("lines", "marks", "escapes", "token", "word"), "run": ("lines", "marks", "escapes", "token", "copying", "stored", "quoted", "modes", "automaton", "word", "until"), "subset": ("lines", "marks", "escapes", "token", "copying", "widening", "word", "until")}
+STATEFUL = frozenset({"quoted", "modes", "automaton"})
 CREDIT = {"first": 8, "ask": 8, "cap": 64}
 EAGER = {"first": 0, "ask": 1, "cap": 1 << 20, "again": 1, "min": 1}  # comes back whenever it can
 
@@ -101,7 +104,7 @@ def states():
 
 def entries(kind, name, **more):
     """What a planner writes down for this loop, with other numbers in it"""
-    if name == "quoted":
+    if name in ("quoted", "modes"):
         return seq.runs(name, states()[name], **more)
     if name == "automaton":  # which bytes are idle is read from the table on every visit
         c = next(c for c in states()[name] if c["fold"])
@@ -401,7 +404,7 @@ def graph(function):
 
 
 class Shape(unittest.TestCase):
-    CASES = [(k, n, {"peel": p}) for k in KINDS for n in KINDS[k] if n not in SEARCHES for p in ((8,) if k == "run" else (0, 8))] + [("run", n, {"peel": 8, "outline": True}) for n in ("lines", "quoted")]
+    CASES = [(k, n, {"peel": p}) for k in KINDS for n in KINDS[k] if n not in SEARCHES for p in ((8,) if k == "run" else (0, 8))] + [("run", n, {"peel": 8, "outline": True}) for n in ("lines", "quoted", "modes")]
 
     def test_the_arithmetic(self):
         for kind, name, more in self.CASES:
@@ -409,51 +412,97 @@ class Shape(unittest.TestCase):
                 ir, why = rewritten("shape", entries(kind, name, first=5, ask=7, cap=99, again=3, **more))
                 self.assertEqual(set(why), {""})
                 f = seq.body(ir, name)
+                g = graph(f)
+                if kind == "run" and name in STATEFUL:
+                    # Patience: never gives up to evis.rest; exponential backoff in evis.wait with strict wrapping arithmetic (no nsw/nuw).
+                    self.assertNotIn("@llvm.smin.i64", f)
+                    waits = [(b, t) for b, (t, _) in g.items() if b.startswith("evis.wait")]
+                    self.assertEqual(len(waits), 1, list(g))
+                    wtext = "\n".join(waits[0][1])
+                    fewer = re.search(r"(%\S+) = sub i64 (%\S+), 1\b", wtext)
+                    twice = re.search(r"(%\S+) = shl i64 (%\S+), 1\b", wtext)
+                    self.assertIsNotNone(fewer, wtext)
+                    self.assertIsNotNone(twice, wtext)
+                    done = re.search(rf"(%\S+) = icmp eq i64 {re.escape(fewer[1])}, 0\b", wtext)
+                    self.assertIsNotNone(done, wtext)
+                    self.assertRegex(wtext, rf"br i1 {re.escape(done[1])}, label %evis\.gate\w*, label %")
+                    now, left = twice[2], fewer[2]
+                    self.assertRegex(f, rf"{re.escape(now)} = phi i64 .*\[ {re.escape(twice[1])}, %{re.escape(waits[0][0])} \]")
+                    self.assertRegex(f, rf"{re.escape(left)} = phi i64 .*\[ {re.escape(fewer[1])}, %{re.escape(waits[0][0])} \]")
+                    self.assertRegex(f, r"icmp uge i64 %\S+, 7\b")  # productive run threshold = Ask
+                    for v in (now, left, fewer[1], twice[1]):
+                        self.assertNotRegex(f, r"(nsw|nuw)[^\n]*" + re.escape(v) + r"\b")
+                    continue
+                # Purse: credit settled in evis.credit on the way back with strict wrapping arithmetic (no nsw/nuw).
                 credit = re.search(r"(%\S+) = phi i64 (?=.*\[ 5, )", f)[1]
-                turns = [(b, t) for b, (t, _) in graph(f).items() if any("@llvm.smin.i64" in x for x in t)]
-                self.assertTrue(turns)
-                for _, t in turns:
-                    text = "\n".join(t)
-                    # The visit that skipped nothing has K = 0, and there the subtraction is a number
-                    ask = re.search(r"(%\S+) = sub i64 %\S+, 7\b", text)
-                    total = re.search(rf"(%\S+) = add i64 {re.escape(credit)}, {re.escape(ask[1]) if ask else '-7'}\b", text)
-                    self.assertIsNotNone(total, text)
-                    kept = re.search(rf"(%\S+) = call i64 @llvm\.smin\.i64\(i64 {re.escape(total[1])}, i64 99\)", text)
-                    pays = re.search(rf"(%\S+) = icmp sge i64 {re.escape(kept[1])}, 0", text)
-                    self.assertRegex(text, r"icmp uge i64 [^\n]*, 19\b")  # 16 for the kernel and 3 on the way
-                    self.assertRegex(text, rf"br i1 (?:{re.escape(pays[1])}|%\S+), label %")
-                self.assertNotRegex(f, r"(nsw|nuw)[^\n]*" + re.escape(credit) + r"\b")
+                checks = [(b, t) for b, (t, _) in g.items() if b.startswith("evis.credit")]
+                self.assertEqual(len(checks), 1, list(g))
+                ctext = "\n".join(checks[0][1])
+                sub = re.search(r"(%\S+) = sub i64 (%\S+), 7\b", ctext)
+                self.assertIsNotNone(sub, ctext)
+                kept = re.search(rf"(%\S+) = call i64 @llvm\.smin\.i64\(i64 {re.escape(sub[1])}, i64 99\)", ctext)
+                self.assertIsNotNone(kept, ctext)
+                pays = re.search(rf"(%\S+) = icmp sge i64 {re.escape(kept[1])}, 0\b", ctext)
+                self.assertIsNotNone(pays, ctext)
+                self.assertRegex(ctext, rf"br i1 {re.escape(pays[1])}, label %evis\.gate\w*, label %evis\.rest\w*")
+                sum_phi = sub[2]
+                self.assertRegex(f, rf"{re.escape(sum_phi)} = phi i64 ")
+                self.assertRegex(f, rf"add i64 {re.escape(credit)}, %\S+")
+                for v in (credit, sum_phi, sub[1]):
+                    self.assertNotRegex(f, r"(nsw|nuw)[^\n]*" + re.escape(v) + r"\b")
 
     def test_a_turn_of_the_loop_lies_between_two_visits(self):
-        """Every way from the end of a visit to the next gate leads through three copies of a turn, and the other way out never sees a gate again"""
+        """Every way back to the gate leads through the expected copies of a turn, and evis.rest never sees a gate again"""
         for kind, name, more in self.CASES:
             with self.subTest(kind=kind, loop=name, **more):
                 ir, _ = rewritten("way", entries(kind, name, **CREDIT, again=3, **more))
                 f = graph(seq.body(ir, name))
-                gate, = [b for b, (t, _) in f.items() if any(re.search(r"= phi i64 .*\[ 8, ", x) for x in t) and b.startswith("evis.gate")]
-                ends = [b for b, (t, _) in f.items() if any("@llvm.smin.i64" in x for x in t)]
-                for end in ends:
-                    back, rest = f[end][1]
-                    self.assertTrue(rest.startswith("evis.rest"), rest)
-                    # The fewest loads of the byte on a way from `back` to the gate: one in each turn
-                    loads = lambda b: sum(" load i8, " in x for x in f[b][0])  # noqa: B023, E731
-                    best, todo = {back: loads(back)}, [back]
+                loads = lambda b: sum(" load i8, " in x for x in f[b][0])  # noqa: B023, E731
+
+                def min_loads(start, target):
+                    best, todo = {start: loads(start)}, [start]
                     while todo:
                         b = todo.pop()
-                        for to in f[b][1] if b != gate else ():
-                            if to != gate and ".peel" not in to:
+                        for to in f[b][1] if b != target else ():
+                            if to != target and ".peel" not in to:
                                 continue  # out of the loop
-                            cost = best[b] + (loads(to) if to != gate else 0)
+                            cost = best[b] + (loads(to) if to != target else 0)
                             if cost < best.get(to, 99):
                                 best[to] = cost
                                 todo.append(to)
-                    self.assertEqual(best[gate], 3 * (2 if name == "automaton" else 1))  # which also loads from its table
-                    seen, todo = {rest}, [rest]
+                    return best[target]
+
+                def reaches(start, target):
+                    seen, todo = {start}, [start]
                     while todo:
                         for to in f[todo.pop()][1]:
                             if to not in seen:
                                 seen.add(to), todo.append(to)
-                    self.assertNotIn(gate, seen)
+                    return target in seen
+
+                per_turn = 2 if name == "automaton" else 1  # automaton also loads from its table
+                if kind == "run" and name in STATEFUL:
+                    wait, = [b for b in f if b.startswith("evis.wait")]
+                    gate, round_first = f[wait][1]
+                    self.assertTrue(gate.startswith("evis.gate"), gate)
+                    _, rest = f[gate][1]
+                    self.assertTrue(rest.startswith("evis.rest"), rest)
+                    self.assertFalse(reaches(rest, gate))
+                    # Wait loop runs 1 turn/round for single-block loops (automaton), 4 turns/round for multi-block loops
+                    self.assertEqual(min_loads(round_first, wait), (1 if name == "automaton" else 4) * per_turn)
+                    # Productive leaves go through Again=3 copies back to the gate
+                    leaves = [b for b, (t, s) in f.items() if len(s) == 2 and s[1] == round_first and any("icmp uge i64" in x for x in t)]
+                    self.assertTrue(leaves)
+                    for leaf in leaves:
+                        self.assertEqual(min_loads(f[leaf][1][0], gate), 3 * per_turn)
+                    continue
+                check, = [b for b in f if b.startswith("evis.credit")]
+                gate, rest = f[check][1]
+                self.assertTrue(gate.startswith("evis.gate"), gate)
+                self.assertTrue(rest.startswith("evis.rest"), rest)
+                self.assertFalse(reaches(rest, gate))
+                sum_block, = [b for b, (t, _) in f.items() if any("= phi i64 " in x and re.search(r"evis\.(?:scan|subset|end|leave|miss)", x) for x in t) and ".peel" in b]
+                self.assertEqual(min_loads(sum_block, check), 3 * per_turn)
 
     def test_a_search_may_have_sixteen_turns_in_front(self):
         """`peel` of a plan that knows of the credit is meant for this very loop. Any other says 8 for all loops, and a search gets 4 of them"""
@@ -485,10 +534,9 @@ def expected(text, idle, peel, min_, again, first, ask, cap, least=None):
     while n - i >= (least or min_):
         k = next((j for j in range(i, n) if text[j] not in idle), n) - i
         out.append(k)
-        i, credit = i + k, min(credit + k - ask, cap)
-        if credit < 0 or n - i < min_ + again:
+        i, credit = i + k + again, min(credit + k - ask, cap)
+        if credit < 0:
             break
-        i += again
     return out
 
 
@@ -526,6 +574,52 @@ class Visits(unittest.TestCase):
             ctypes.CDLL(None).dlclose(ctypes.c_void_p(lib_handle))
         self.assertGreater(total, 20000)
         print(f"{total} visits", end=" ", flush=True)
+
+    def test_non_kernel_run_then_kernel_run_fast_forwards(self):
+        """A stateful parser that spends thousands of bytes in a non-kernel state (or dense stops) must never permanently give up,
+        and MUST still fast-forward subsequent kernel runs with logarithmic backoff overhead."""
+        ref = ctypes.CDLL(str(plain()))
+
+        def check_case(tag, name, plan, text, init_st=0):
+            lib = self.noted(tag, plan)
+            try:
+                seen, visits = (seq.U64 * 4096).in_dll(lib, "seen"), seq.U64.in_dll(lib, "visits")
+                r_got, r_ref = (seq.U64 * 4)(init_st, 0, 0, 0), (seq.U64 * 4)(init_st, 0, 0, 0)
+                visits.value = 0
+                getattr(lib, name)(text, seq.U64(len(text)), None, r_got)
+                getattr(ref, name)(text, seq.U64(len(text)), None, r_ref)
+                self.assertEqual(list(r_got), list(r_ref), (tag, name))
+                return list(seen[:visits.value])
+            finally:
+                handle = lib._handle
+                del lib
+                ctypes.CDLL(None).dlclose(ctypes.c_void_p(handle))
+
+        # 1. `modes`: 3-state parser whose kernel guard is Bound::Invariant (st < 2) and st == 2 has NO kernel
+        # With exponential backoff (4, 8, 16, ..., 2^k), overshoot after an N-byte non-kernel run is at most N bytes.
+        modes_plan = entries("run", "modes", peel=8, **CREDIT, again=1)
+        for st0 in (0, 1):
+            got = check_case(f"modes_rec5k_{st0}", "modes", modes_plan, b"[" + b"a" * 5000 + b"]" + b"b" * 5000, init_st=st0)
+            self.assertTrue(got and max(got) >= 1500, (st0, got))
+            got = check_case(f"modes_rec2k_{st0}", "modes", modes_plan, b"[" + b"a" * 2000 + b"]" + b"b" * 6000, init_st=st0)
+            self.assertTrue(got and max(got) >= 5000, (st0, got))
+        # Repeated alternating non-kernel and kernel sections: every single kernel section must fast-forward (backoff resets)
+        got = check_case("modes_alt", "modes", modes_plan, (b"[" + b"a" * 2000 + b"]" + b"b" * 2000) * 5)
+        self.assertEqual(sum(k >= 1000 for k in got), 5, got)
+        # Dense stops (50%) in kernel state followed by a long clean run: logarithmic wasted visits, then fast-forwards
+        got = check_case("modes_dense_rec", "modes", modes_plan, b"a#" * 2000 + b"b" * 5000)
+        self.assertLessEqual(len(got), 16, got)
+        self.assertGreaterEqual(max(got), 1500, got)
+
+        # 2. Single-state `quoted` (only st == 0 has a kernel, which stops on '"' and ';' (0x3b); st == 1 is non-kernel)
+        q_one = [e for e in entries("run", "quoted", peel=8, **CREDIT, again=1) if "3b" in e["tables"][0]][:1]
+        self.assertEqual(len(q_one), 1)
+        got = check_case("quoted_one_rec5k", "quoted", q_one, b'"' + b"a" * 5000 + b'"' + b"b" * 5000, init_st=0)
+        self.assertTrue(got and max(got) >= 1500, got)
+        got = check_case("quoted_one_rec2k", "quoted", q_one, b'"' + b"a" * 2000 + b'"' + b"b" * 6000, init_st=0)
+        self.assertTrue(got and max(got) >= 5000, got)
+        got = check_case("quoted_one_alt", "quoted", q_one, (b'"' + b"a" * 2000 + b'"' + b"b" * 2000) * 4, init_st=0)
+        self.assertEqual(sum(k >= 1000 for k in got), 4, got)
 
 
 # -- and what comes out? ---------------------------------------------------------------------------------------------------------------------
@@ -574,7 +668,7 @@ class Results(unittest.TestCase):
 
 def dense(name, n, rate, rng, go=b"abcdefghijklmnopqrstuvwxyz"):
     """n bytes, about `rate` of them such that the loop does more than count, but goes on"""
-    stop = {"token": b"%", "quoted": b'"', "automaton": b'"'}.get(name, STOPS[name])
+    stop = {"token": b"%", "quoted": b'"', "modes": b"#", "automaton": b'"'}.get(name, STOPS[name])
     return bytes(rng.choice(stop if rng.random() < rate else go) for _ in range(n))
 
 
@@ -692,6 +786,43 @@ class Times(unittest.TestCase):
         """9 to 15 bytes up to the one that ends the loop, with 16 turns in front: never slower than the loop alone"""
         t = self.until(lambda: token_times(40, ("9-15",)), lambda t: [(f"{n} {c}: {v[2]:.2f}", v[2] >= .99) for (n, c), v in t.items()])
         print(", ".join(f"{n} {v[2]:.2f}" for (n, _), v in t.items()), end=" ", flush=True)
+
+    def test_stateful_stop_density_and_recovery(self):
+        """Multi-state parsers: (1) dense 5-50% stops must stay >= 0.99x in the geometric mean (and >= 0.99x at every single density for automaton),
+        and (2) a long non-kernel run followed by a long kernel run must still fast-forward strongly (>= 2.5x)."""
+        plan = [e for n in ("quoted", "modes", "automaton") for e in entries("run", n, peel=8, **CREDIT, again=1)]
+        q_one = [e for e in entries("run", "quoted", peel=8, **CREDIT, again=1) if "3b" in e["tables"][0]][:1]
+        libs = [*map(aligned, (plain(), lowered("stateful-dense", plan)[0]))]
+        qlibs = [*map(aligned, (plain(), lowered("quoted-one-dense", q_one)[0]))]
+        clock, qclock = Clock(libs), Clock(qlibs)
+        rates = (.5, .2, .1, .05)
+
+        def measure():
+            rng, ratios = random.Random(11), {}
+            for name in ("quoted", "modes", "automaton"):
+                for r in rates:
+                    t = clock(name, [dense(name, 1000, r, rng) for _ in range(TEXTS)], 40)
+                    ratios[name, r] = t[0] / t[1]
+            t_m = clock("modes", [b"[" + b"a" * 1500 + b"]" + b"b" * 12000] * 32, 40)
+            ratios["modes_recovery"] = t_m[0] / t_m[1]
+            t_q = qclock("quoted", [b'"' + b"a" * 1500 + b'"' + b"b" * 12000] * 32, 40)
+            ratios["quoted_recovery"] = t_q[0] / t_q[1]
+            return ratios
+
+        def right(ratios):
+            for r in rates:
+                yield f"automaton dense {r:.0%}: {ratios['automaton', r]:.2f}", ratios["automaton", r] >= .99
+            for name in ("quoted", "modes", "automaton"):
+                g = statistics.geometric_mean(ratios[name, r] for r in rates)
+                yield f"{name} 5-50% geomean {g:.2f} ({[round(ratios[name, r], 2) for r in rates]})", g >= .99
+            all_g = statistics.geometric_mean(ratios[n, r] for n in ("quoted", "modes", "automaton") for r in rates)
+            yield f"all stateful 5-50% geomean {all_g:.2f}", all_g >= 1.05
+            yield f"modes non-kernel->kernel recovery {ratios['modes_recovery']:.2f}", ratios["modes_recovery"] >= 2.5
+            yield f"quoted single-state non-kernel->kernel recovery {ratios['quoted_recovery']:.2f}", ratios["quoted_recovery"] >= 2.5
+
+        ratios = self.until(measure, right)
+        summary = ", ".join(f"{n}:{statistics.geometric_mean(ratios[n, r] for r in rates):.2f}x" for n in ("quoted", "modes", "automaton"))
+        print(f"5-50% geomean [{summary}], recovery modes={ratios['modes_recovery']:.2f}x quoted={ratios['quoted_recovery']:.2f}x", end=" ", flush=True)
 
 
 # -- buffers that grow (evis_seq_vec_prefix.cpp) ---------------------------------------------------------------------------------------------

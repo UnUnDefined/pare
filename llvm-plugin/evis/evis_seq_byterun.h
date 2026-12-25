@@ -41,10 +41,18 @@ enum class ReenterMode : uint8_t { Never, Paid, Credit };           // Paid: aft
 enum class EntryOrder : uint8_t { LengthFirst, PeelFirst, EveryTurn }; // LengthFirst with PeelTurns: the length, the copies, and what is left of the length
 enum class Placement : uint8_t { Inline, KernelFar, RegionFar };    // RegionFar: all that stands behind the gate
 
-// Whether it is worth while to come back to the gate, decided while the program runs. A loop starts with a credit of `First` bytes. Each visit costs `Ask` of
-// them and earns the bytes that it skipped, up to `Cap`. As long as the credit is not below zero the loop makes `AgainTurns` turns of its own and asks again.
-// Once it is, the loop goes back to its original code for good, and pays nothing more. The credit chooses between two ways that do the same, so no proof
-// is about it, and it may wrap around.
+// Whether it is worth while to come back to the gate, decided while the program runs. Between two visits the loop always makes `AgainTurns` turns of its own.
+//
+// If only the byte decides whether a turn can be skipped, a loop starts with a credit of `First` bytes. Each visit costs `Ask` of them and earns the bytes that it
+// skipped, up to `Cap`. Once the credit is below zero the loop goes back to its original code for good, and pays nothing more: such a text is full of bytes that matter.
+//
+// If the state of the loop decides as well (AsksState), a visit that skipped nothing says little about the text: there may be no kernel for this state, and the next
+// one has a thousand bytes to skip. So such a loop never gives up. A visit that skipped fewer than `Ask` bytes makes it wait, for one round of copies at first (1 turn
+// for a single-block loop, 4 for a multi-block loop) and for twice as many rounds each time, and one that skipped enough makes it forget that. Then the visits that were
+// for nothing are no more than the logarithm of the turns, and what a run loses in front of it is no more than what the loop has waited already. `First` and `Cap` say
+// nothing there.
+//
+// Both only choose between two ways that do the same, so no proof is about them, and their numbers may wrap around.
 struct CreditRule {
   int64_t First = 8, Ask = 8, Cap = 64;
 };
@@ -56,6 +64,7 @@ struct ByteRunSpec {
   SearchText Text = SearchText::Run;
   Steps Moves; // every header phi, and what one turn on a byte of the set adds to it
   CopyMode Copy = CopyMode::None;
+  bool AsksState = false; // whether a turn can be skipped depends on more than its byte: on a header phi, or on what is in memory
   bool GoesOn = false; // a byte that is not in the set may be followed by another turn. In a search it never is
   ReenterMode Reenter = ReenterMode::Never;
   CreditRule Credit;
@@ -141,8 +150,7 @@ void emitByteRun(const ByteRunSpec &R, const ByteRunSite &S);
 
 // One to four runs behind one gate that stands behind copies of the first turns: seq_parser_run. The front end knows what has to hold in front of a run, and what
 // else a run does.
-//   Enough(i, G, n, T)            in the block of the gate: whether run i has n turns left, as far as that can be told without a load. If T is not null it gets
-//                                 their number, or stays null if no counter says one there
+//   Enough(i, G, n)               in the block of the gate: whether run i has n turns left, as far as that can be told without a load
 //   Emit(i, G, Fast, No, Far)     run i from Fast on. Whoever may not run goes to No and has changed nothing. Returns the last block, which has no
 //                                 terminator yet, and the number of turns that are done there. Far: the kernels are to be called
 struct RunEnd {
@@ -150,7 +158,7 @@ struct RunEnd {
   llvm::Value *Turns;
 };
 void emitGatedRuns(llvm::Function &F, llvm::Loop &L, const llvm::DominatorTree &DT, const llvm::LoopInfo &LI, const llvm::DebugLoc &Where, llvm::ArrayRef<ByteRunSpec> Runs,
-                   llvm::function_ref<llvm::Value *(size_t, LoopGuard::TurnGate &, int64_t, llvm::Value **)> Enough,
+                   llvm::function_ref<llvm::Value *(size_t, LoopGuard::TurnGate &, int64_t)> Enough,
                    llvm::function_ref<RunEnd(size_t, LoopGuard::TurnGate &, llvm::BasicBlock *, llvm::BasicBlock *, bool)> Emit);
 
 } // namespace evis::seq::detail

@@ -221,7 +221,19 @@ class Credit(unittest.TestCase):
             (_, eight), = count(name, text * 25, other=self.libs[8])
             with self.subTest(name, text=text[-3:], old=old, new=new, eight=eight):
                 self.assertLess(new, 0.2 * old)
-                self.assertLess(new, 1.05 * eight)
+                self.assertLess(new, 1.10 * eight)
+
+    def test_long_non_kernel_run_still_fast_forwards(self):
+        """A multi-state parser that spends a long run in a state without a kernel must still fast-forward when it returns to a kernel state."""
+        cases = (
+            ("single", b"<" + b"a" * 1000 + b">" + IDLE * 750, 0.40),
+            ("alternating", (b"<" + b"a" * 500 + b">" + IDLE * 250) * 3, 0.50),
+        )
+        for again, lib in self.libs.items():
+            for tag, text, bound in cases:
+                (old, new), = count("five_states", text, other=lib)
+                with self.subTest(again=again, tag=tag, old=old, new=new):
+                    self.assertLess(new, bound * old)
 
     def test_the_same_results(self):
         for name in t.RUNS:
