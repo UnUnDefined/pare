@@ -12,11 +12,16 @@
 // module can be looked at as a whole before the link optimizes it: fullLinkContract, a module pass for FullLinkTimeOptimizationEarly. Its contracts
 // say "full_lto_early", and the function pass keeps quiet about that module afterwards. The code is not yet what the vectorizer will see, so
 // blocks and fingerprints of such a contract are those of the start of the link.
+//
+// Next to the contracts lies loop_profile.evisprof: how often LLVM believes that every loop runs. It is a file of its own, and not one of the
+// *.jsonl, because digests and proofs are made from those, and a guess about speed must not change either.
 
 #include "evis_contract.h"
 
 #include "src/contract_internal.h"
 
+#include "llvm/Analysis/BlockFrequencyInfo.h"
+#include "llvm/Analysis/BranchProbabilityInfo.h"
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Dominators.h"
@@ -966,6 +971,85 @@ SmallPtrSet<const Function *, 16> below(ArrayRef<const Function *> Asked) {
   return R;
 }
 
+// Whether I pushes a return address while F runs. A function without any does not have to align the stack. A call that never comes back does not count:
+// it stands in a cold block, and that is where LLVM then puts the push as well.
+bool isRealCall(const Instruction &I) {
+  auto *C = dyn_cast<CallBase>(&I);
+  if (!C || C->isInlineAsm() || C->doesNotReturn() || C->isMustTailCall())
+    return false;
+  if (auto *M = dyn_cast<MemIntrinsic>(C)) { // short ones of a known length become moves
+    auto *N = dyn_cast<ConstantInt>(M->getLength());
+    return !N || N->getValue().ugt(128);
+  }
+  return !isa<IntrinsicInst>(C);
+}
+
+// How often LLVM believes that the loops of F run, one line for each loop in loop_profile.evisprof, "evis.loop_profile.v1":
+//
+//   header             the number of its block, header_block in the contract
+//   header_freq_milli  visits of the header for 1000 calls of the function
+//   backedge_ppm       of a million visits of the header, those after which it is visited again
+//   exit_ppms          and those after which the loop is left, for every edge out of it
+//   is_leaf            the function calls nothing, see isRealCall
+//   has_pgo            the numbers come from a profile. Otherwise they are LLVM's guesses, about 32 turns for every loop: good for comparing two places
+//                      of a function, and worthless as a number of turns
+//
+// Everything is built here and thrown away again, so no cached analysis is touched.
+void profile(Function &F, StringRef Hook) {
+  if (EvisConfig::get().Contract.Legacy || F.isDeclaration() || F.hasAvailableExternallyLinkage() || !mayLoop(F))
+    return; // Legacy: the folder is to look as the old plugin left it
+  DominatorTree DT(F);
+  LoopInfo LI(DT);
+  if (LI.empty())
+    return;
+  const BranchProbabilityInfo BPI(F, LI, /*TLI=*/nullptr, &DT);
+  const BlockFrequencyInfo BFI(F, BPI, LI);
+  // Doubles: a frequency has up to 64 bits, and nobody needs more than the first few digits of a guess.
+  auto Often = [&](const BasicBlock *B) { return double(BFI.getBlockFreq(B).getFrequency()); };
+  auto Whole = [](double X, double Most) { return int64_t(std::min(X, Most) + 0.5); };
+  const double Entry = std::max(1.0, double(BFI.getEntryFreq().getFrequency()));
+  const bool Leaf = none_of(instructions(F), isRealCall), Measured = F.hasProfileData();
+  DenseMap<const BasicBlock *, int64_t> Number;
+  for (const BasicBlock &B : F)
+    Number.insert({&B, int64_t(Number.size())});
+
+  std::string Lines;
+  for (const Loop *L : LI.getLoopsInPreorder()) {
+    const BasicBlock *H = L->getHeader();
+    const double Visits = std::max(1.0, Often(H));
+    double Back = 0;
+    SmallVector<int64_t, 4> Exits;
+    for (const BasicBlock *B : L->blocks())
+      for (auto [I, To] : enumerate(successors(B))) {
+        const BranchProbability P = BPI.getEdgeProbability(B, unsigned(I));
+        const double Taken = Often(B) * double(P.getNumerator()) / double(BranchProbability::getDenominator());
+        if (To == H)
+          Back += Taken;
+        else if (!L->contains(To))
+          Exits.push_back(Whole(Taken * 1e6 / Visits, 1e6));
+      }
+    Json J(256);
+    J.object([&] {
+      J.attribute("schema", "evis.loop_profile.v1");
+      J.attribute("function", F.getName());
+      J.attribute("hook", Hook);
+      J.attribute("header", Number.lookup(H));
+      J.attribute("header_freq_milli", Whole(Often(H) * 1000 / Entry, 9e15));
+      J.attribute("backedge_ppm", Whole(Back * 1e6 / Visits, 1e6));
+      J.attributeArray("exit_ppms", [&] {
+        for (const int64_t X : Exits)
+          J.value(X);
+      });
+      J.attribute("is_leaf", Leaf);
+      J.attribute("has_pgo", Measured);
+    });
+    if (!Lines.empty())
+      Lines += '\n';
+    Lines += J.text();
+  }
+  JsonLog::append(config().OutDir + "/loop_profile.evisprof", Lines);
+}
+
 } // namespace
 
 PreservedAnalyses EvisContractPass::run(Module &M, ModuleAnalysisManager &MAM) {
@@ -1002,16 +1086,21 @@ PreservedAnalyses EvisContractPass::run(Module &M, ModuleAnalysisManager &MAM) {
     Ctx->AtOnce = true;
   }
   Regions R(FAM, Level, Ctx.get(), /*Early=*/true);
+  const StringRef Hook = FullLink ? HookFullLink : HookOptimizerEarly;
   if (!Ctx) {
-    for (const Function *F : Asked)
+    for (const Function *F : Asked) {
+      profile(const_cast<Function &>(*F), Hook);
       R.function(const_cast<Function &>(*F), want(*F));
+    }
     return PreservedAnalyses::all();
   }
   const SaveAndRestore Place(PlaceInstead, FullLink ? HookFullLink : nullptr);
   const SmallPtrSet<const Function *, 16> Below = C.ExtractMode == Mode::OnDemand ? below(Asked) : SmallPtrSet<const Function *, 16>();
   for (Callee *X : Ctx->Order)
-    if (const Want *W = want(*X->Fn); W || Below.contains(X->Fn))
+    if (const Want *W = want(*X->Fn); W || Below.contains(X->Fn)) {
+      profile(const_cast<Function &>(*X->Fn), Hook);
       R.function(const_cast<Function &>(*X->Fn), W);
+    }
   R.settle();
   return PreservedAnalyses::all();
 }
@@ -1042,6 +1131,7 @@ PreservedAnalyses EvisContractPass::run(Function &F, FunctionAnalysisManager &FA
     if (!W)
       return PreservedAnalyses::all();
     AnalysisCacheGuard Keep(F, FAM);
+    profile(F, HookVectorizerStart);
     Regions(FAM, Level, nullptr, /*Early=*/false).function(F, W);
     return PreservedAnalyses::all();
   }
@@ -1063,6 +1153,7 @@ PreservedAnalyses EvisContractPass::run(Function &F, FunctionAnalysisManager &FA
     return PreservedAnalyses::all();
   {
     AnalysisCacheGuard Keep(F, FAM);
+    profile(F, HookVectorizerStart);
     Regions(FAM, Level, Late.get(), /*Early=*/false).function(F, W);
   }
   // Backwards, since a function can be there twice.

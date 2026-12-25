@@ -17,6 +17,7 @@ into the contract of the function. Either way the evidence names it, under `call
 The planners prove, `adapters` puts what they say into the words of the arbiter, and nothing is proved here. What is missing in the survey is
 left out. If a survey belongs to another plugin, its planner raises SystemExit, and that goes on to whoever called.
 """
+import collections
 import dataclasses
 import functools
 import hashlib
@@ -88,12 +89,73 @@ def hooked(entries, hooks):
 NARROWER = 8, 4  # turns at once, where the best number is not proved
 
 
+PACK = 2  # uops that bring the operands of a vector together: a broadcast, a shuffle
+FREE = {"const", "sym", "turn", "phi", "ext", "zext"}  # nodes of a turn that are no instruction, or a part of another one
+
+
 def packs(turn):
-    """Does a turn store results of arithmetic next to each other, sixteen bytes of them or more? In a function that does this LLVM makes vectors out of a
-    single turn (its SLP pass, which runs long after the survey), and the steps of the turn say too much about how long that takes."""
-    from pare_opt_x86_ext import strided_proofs, turns
-    parts = [[(off, off + turn.nodes[n]["w"] // 8) for off, n in out["elements"] if turn.nodes[n]["op"] in turns.ARITHMETIC] for out in turn.d["outs"]]
-    return any(hi - lo >= 16 for some in parts for lo, hi in strided_proofs.joined(some))
+    """The vectors that LLVM makes out of a single turn, each as a list of the nodes that it stores: results of arithmetic next to each other, 32 bytes of them
+    or else 16. Its SLP pass does that, long after the survey, and mostly in functions that are nothing but such a turn."""
+    from pare_opt_x86_ext import turns
+    out = []
+    for some in turn.d["outs"]:
+        runs = []  # elements of one width that touch
+        for off, n in sorted(some["elements"]):
+            x = turn.nodes[n]
+            if x["op"] in turns.ARITHMETIC:
+                if not runs or runs[-1][:2] != [off, x["w"]]:
+                    runs.append([off, x["w"], []])
+                runs[-1][0] += x["w"] // 8
+                runs[-1][2].append(n)
+        for _, w, run in runs:
+            for lanes in (256 // w, 128 // w):
+                while lanes > 1 and len(run) >= lanes:
+                    out.append(run[:lanes])
+                    run = run[lanes:]
+    return out
+
+
+def after_slp(turn):
+    """Uops of a turn once LLVM has made `packs` of it, or None if there are none. Counted are loads, stores and what is done with the numbers, and two for the loop. Addresses are a
+    part of the instruction that uses them. In a pack all lanes cost as much as the longest one, and `PACK` besides. What several lanes need stays as it is.
+
+    With this and `adapters.SPILL` the ratio of `adapters.block_cost` is 1.4 times what was timed, for the three functions that were (WG-5, 16 to 1000 turns at a time):
+
+      inverse of a 2x2 matrix, f64    16 uops against 13.6   1.18 / 1.4 = 0.84x   timed 0.78 to 0.92
+      inverse of a 4x4 matrix, f64   102 uops against 65.7   1.55 / 1.4 = 1.11x   timed 1.07 to 1.15
+      product of 4x4 matrices, f32    48 uops against 102    0.47 / 1.4 = 0.34x   timed 0.21 to 0.45
+
+    So a block that needs two thirds of the uops, which is what `planner.width` asks for, is just about faster. Two numbers were fitted to three functions, and that is not much."""
+    from pare_opt_x86_ext import turns
+    nodes, vectors = turn.nodes, packs(turn)
+    if not vectors:
+        return None
+
+    def made_of(n):
+        """The nodes of a value, down to what is loaded"""
+        seen, todo = set(), [n]
+        while todo:
+            if (i := todo.pop()) not in seen:
+                seen.add(i)
+                todo += () if nodes[i]["op"] == "load" else nodes[i]["a"]
+        return seen
+    stored = [n for some in turn.d["outs"] for _, n in some["elements"]]
+    trees = [made_of(n) for n in stored]
+    everything = {i for t in trees for i in t if nodes[i]["op"] not in FREE}
+    users = collections.Counter(i for t in trees for i in t if nodes[i]["op"] in turns.ARITHMETIC)
+    total = len(everything) + len(stored) + 2
+    for some in vectors:
+        own = [1 + sum(users[i] == 1 for i in made_of(n)) for n in some]  # and its store
+        total += max(own) + PACK - sum(own)
+    return total
+
+
+def stack_ops(code):
+    """Instructions of a block that read or write the stack. Registers that it saves for its caller do not count: that is gone once it stands in the loop"""
+    import iced_x86 as iced
+    from pare_opt_x86_ext import machine
+    full, info = iced.RegisterExt.full_register, machine._INFO
+    return sum(any(full(m.base) == iced.Register.RSP for m in info.info(i).used_memory()) for i in machine.decode(code) if i.mnemonic not in (machine.M.PUSH, machine.M.POP))
 
 
 def with_functions(ctx, one, where, workers, there, texts, only):
@@ -103,9 +165,9 @@ def with_functions(ctx, one, where, workers, there, texts, only):
       a call                is followed into the contract of the function, see `inside`
       fewer turns at once   are tried if the best number is not proved. A turn with a whole function in it needs many registers, and a wide block then more
                             stack than its proof knows
-      what pays             is what pays for `planner.width`, but if `packs` holds for the turn the block must need a third of its steps. Timed on two loops:
-                            the inverse of a 2x2 matrix (13 for 20) was slower than the call, 0.8x to 0.9x, and that of a 4x4 matrix (56 for 178) 1.1x.
-                            Only where the block really has a function in it. A call that no turn makes is not in there, and says nothing about the loop"""
+      what pays             is what pays for `planner.width`, but with the numbers of `adapters.block_cost`: the stack counts, and so does what LLVM makes of the function by
+                            itself. The latter only where the block really has a function in it. A call that no turn makes is not in there, and says
+                            nothing about the loop"""
     from pare_opt_x86_ext import turns
     at, calling = lambda x: (x["function"], x["header"]), {}  # noqa: E731
     for c in ctx.regions:
@@ -120,15 +182,22 @@ def with_functions(ctx, one, where, workers, there, texts, only):
     def follows(r):
         return bool(calling[at(r)]["metadata"].get("inlined_calls") or r["turn_proof"].get("callees"))
 
+    def numbers(r):
+        """What the evidence says besides, for `adapters.from_x86_ext`"""
+        spill = spills.get((*at(r), r["lanes"]), 0)
+        return {**({"spill_ops": spill} if spill else {}), **({"slp_uops": packed[at(r)]} if at(r) in packed and follows(r) else {})}
+
     def pays(r):
-        return (3 if at(r) in packed and follows(r) else 2 if r["forks"] else 1.5) * r["cost"] <= r["steps"] and r["steps"] - r["cost"] >= 4
+        scalar, kernel = adapters.block_cost(r["steps"], r["cost"], r["lanes"], **numbers(r))
+        return scalar >= (2 if r["forks"] else 1.5) * kernel and scalar - kernel >= 4
 
     out = []
     if rest := there - set(calling):
         out.append(run(rest)[:2])
     if not calling:
         return out
-    packed = {k for k in calling if any(t and packs(turns.Turn(t)) for t in texts.get(k, ()))}
+    packed = {k: min(some) for k in calling if (some := [n for t in texts.get(k, ()) if t and (n := after_slp(turns.Turn(t))) is not None])}
+    spills = stacks(where, calling)
     follow = functools.partial(one_turn, {whole(c): ctx.region(c) for c in calling.values() if any(e["kind"] == "fn_call" for e in c["effects"])})
     some, left = set(calling), {}
     for force in (None, *NARROWER):
@@ -136,21 +205,39 @@ def with_functions(ctx, one, where, workers, there, texts, only):
             continue
         entries, evidence, rows = run(some, force, turn_of=follow)
         good = {k for k, r in rows.items() if not r["why"] and pays(r)}
-        out.append(named([e for e in entries if at(e) in good], evidence, calling))
+        out.append(named([e for e in entries if at(e) in good], evidence, calling, {k: numbers(rows[k]) for k in good}))
         left = {k: n for k, n in left.items() if k not in good} | ({k: r["lanes"] for k, r in rows.items() if r["why"].startswith("not proved")} if force is None else {})
     return out
 
 
-def named(entries, evidence, calling):
-    """The same, and the evidence says which functions are in the turns: `callees`, each with the digest of the contract that has its instructions"""
+def stacks(where, loops):
+    """{(function, header, turns at once): `stack_ops` of that block}, for these loops. Of two modules with the same loop the larger number"""
+    from pare_opt_x86_ext import kernels, machine
+    out = {}
+    for m in kernels.survey(where) if where else ():
+        some = {(x["function"], x["header"]): m["turns"][x["turn"]] for x in m["loops"] if "turn" in x and (x["function"], x["header"]) in loops}
+        blocks = [(*k, b["lanes"], b["name"]) for k, t in some.items() for b in t["blocks"] if isinstance(b, dict)]
+        codes = machine.compiled(m["blocks"], [name for *_, name in blocks]) if blocks else {}
+        for *k, name in blocks:
+            try:
+                out[tuple(k)] = max(stack_ops(codes[name]), out.get(tuple(k), 0))
+            except ValueError:  # a block with a branch or a call, which the planner does not take either
+                continue
+    return out
+
+
+def named(entries, evidence, calling, numbers=None):
+    """The same, and the evidence says which functions are in the turns: `callees`, each with the digest of the contract that has its instructions. `numbers`: what it says
+    besides about these loops"""
     out, said = [], {}
     for e in entries:
         x, c = evidence[e["proof"]], calling.get((e["function"], e["header"]))
         if c is not None:
             some = [{"function": y["callee"], "digest": x["turn_proof"]["contract"], "in": "the contract of the loop"} for y in c["metadata"].get("inlined_calls", ())]
             some = list({y["function"]: y for y in [*x["turn_proof"].get("callees", ()), *some]}.values())
-            if some:
-                x = {**x, "callees": some}
+            more = (numbers or {}).get((e["function"], e["header"]))
+            if some or more:
+                x = {**x, **({"callees": some} if some else {}), **(more or {})}
                 e = {**e, "proof": hashlib.sha256(json.dumps(x, sort_keys=True).encode()).hexdigest()}
         out.append(e)
         said[e["proof"]] = x
@@ -319,7 +406,7 @@ def reductions(ctx, survey, workers):
         return found
 
     found = _context.remembered("evis-opt-reduce", lambda: _context.depends(ctx, where), names, work, cache_missing=True)
-    return [candidate(x) for at in sorted(found) for x in found[at]]
+    return [ctx.loops.again(candidate(x)) for at in sorted(found) for x in found[at]]
 
 
 def later(ctx, survey, others, workers):
@@ -356,13 +443,14 @@ def moving():
     """The kinds of loops with a cursor that are planned. Set to 0 or 1:
 
       EVIS_DYNOUT_COMPACT   (0)  elements that are kept go next to each other. 13 times as fast if data keeps half of them, and 0.76 to 0.86 times if it keeps one in
-                                 twenty, which nobody knows beforehand
+                                 twenty, which nobody knows beforehand. So the arbiter takes only a kernel that finds out by itself (`has_runtime_backoff`), and
+                                 the planner has none yet: the switch alone changes no plan
       EVIS_DYNOUT_COPIES    (0)  copies of areas that may overlap, and texts in which some elements become several (escapes). The last ones lose about 10% if every
-                                 tenth element is unusual
+                                 tenth element is unusual, and keep count of that
       EVIS_DYNOUT_BLOCKS    (0)  blocks that a loop copies with memcpy or memmove, 16 to 31 bytes in place. Any other length pays for the question and then for the call
 
-    None of them unless somebody asks for it. What they gain depends on the data, and each costs its function something for certain: a function with a kernel gets no
-    hints, see `arbiter`. Decompressors have lost more by that than the short copies gave them."""
+    None of them unless somebody asks for it. What they gain depends on the data, and each can cost its function the hints, see `arbiter.keeps_kernels`. Decompressors
+    have lost more by that than the short copies gave them."""
     return {mode for name, modes in (("COMPACT", ("compact",)), ("COPIES", ("expand", "copy")), ("BLOCKS", ("blocks",))) if _context.switch(f"EVIS_DYNOUT_{name}", False) for mode in modes}
 
 

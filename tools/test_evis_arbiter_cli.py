@@ -267,8 +267,8 @@ class Gates(unittest.TestCase):
         c = CostVector(**{**GOOD, "scalar_uops_per_turn": 6, "kernel_uops_per_turn": 2, "entry_overhead_uops": 41, "min_turns": 8})
         self.assertEqual((c.steady, c.breakeven, arbiter.needed_turns(c)), (3.0, 11, 22))
         self.assertAlmostEqual(arbiter.score(c), 3 / (1 + 41 / 32))
-        self.assertAlmostEqual(arbiter.score(dataclasses.replace(c, code_size_bytes=129)), 0.95 * 3 / (1 + 41 / 32))
-        self.assertAlmostEqual(arbiter.score(dataclasses.replace(c, code_size_bytes=129, outlined=True)), 3 / (1 + 41 / 32))
+        self.assertAlmostEqual(arbiter.score(dataclasses.replace(c, code_size_bytes=129)), 3 / (1 + 41 / 32) / (1 + 1 / 512))
+        self.assertAlmostEqual(arbiter.score(dataclasses.replace(c, code_size_bytes=129, outlined=True, peel_turns=0)), 3 / (1 + 41 / 32))
         self.assertEqual(arbiter.score(dataclasses.replace(c, scalar_uops_per_turn=900, entry_overhead_uops=0)), 16)
         self.assertEqual(arbiter.needed_turns(dataclasses.replace(c, entry_overhead_uops=0)), 16)
         self.assertEqual(arbiter.needed_turns(dataclasses.replace(c, min_turns=99)), 99)
@@ -322,11 +322,64 @@ class Gates(unittest.TestCase):
         self.check(["short_runs"], "prefix_xor", loop=dict(data_dependent_exit=True, idle_bytes=250, states_replaced=1))
 
     def test_code_size(self):
-        many = dict(function_loops=2)
-        self.check(["code_size"], loop=many, code_size_bytes=161)
-        self.check([], loop=many, code_size_bytes=160)
-        self.check([], loop=many, code_size_bytes=161, outlined=True)
-        self.check([], code_size_bytes=161)  # the only loop of its function
+        """No size is too much by itself: a kernel has to gain what its size costs. 8 times as fast with 2346 bytes is 1.5 times."""
+        many, only = dict(function_loops=2), ["code_size"]
+        for bytes_, ok in ((161, True), (1100, True), (2346, True), (2347, False), (9000, False)):
+            self.check([] if ok else only, loop=many, code_size_bytes=bytes_, peel_turns=0)
+            self.check([], code_size_bytes=bytes_)  # the only loop of its function
+        self.check([], loop=many, code_size_bytes=9000, outlined=True, peel_turns=0)  # the size of a helper that nobody has weighed
+        self.check(only, loop=many, code_size_bytes=9000, outlined=True, peel_turns=0, inline_bytes=24, helper_bytes=17750)
+        self.check([], loop=many, code_size_bytes=9000, outlined=True, peel_turns=0, inline_bytes=24, helper_bytes=17700)
+        # Big32x40::mul_pow2 has 162 bytes, two more than the old limit.
+        c = CostVector(**{**GOOD, "code_size_bytes": 162})
+        self.assertAlmostEqual(arbiter.size_factor(c), 0.9377, 4)
+        self.check([], loop=many, code_size_bytes=162, scalar_uops_per_turn=3.3, kernel_uops_per_turn=2, entry_overhead_uops=1)
+        self.check(only, loop=many, code_size_bytes=162, scalar_uops_per_turn=3.1, kernel_uops_per_turn=2, entry_overhead_uops=1)
+        # A kernel that is too slow anyway is not called too large as well.
+        self.check(["steady_state"], loop=many, code_size_bytes=9000, peel_turns=0, scalar_uops_per_turn=2.9, kernel_uops_per_turn=2, entry_overhead_uops=1)
+        # And copies of turns have a limit of their own, however fast the kernel is.
+        self.check([], loop=many, code_size_bytes=arbiter.COPIES_MAX, scalar_uops_per_turn=16)
+        self.check(only, loop=many, code_size_bytes=arbiter.COPIES_MAX + 1, scalar_uops_per_turn=16)
+        self.check(only, loop=many, code_size_bytes=24, outlined=True, inline_bytes=arbiter.COPIES_MAX + 1, scalar_uops_per_turn=16)
+
+    def test_copies_behind_a_run(self):
+        """csv_core, `Reader::read_field`: 8 copies in front of the gate and 8 behind a run. The limit is for the first ones, the second ones only cost score."""
+        loop = dict(function_loops=2, depth=2, data_dependent_exit=True, idle_bytes=240, states_replaced=3)
+        csv = dict(scalar_uops_per_turn=18.5, kernel_uops_per_turn=0.46875, entry_overhead_uops=21, short_exit_uops=0, min_turns=16, code_size_bytes=24, outlined=True)
+        for kind in ("state_skip", "prefix_xor"):
+            self.check([], kind, loop=loop, inline_bytes=1800, **csv)
+            self.check([], kind, loop=loop, inline_bytes=2 * arbiter.COPIES_MAX, **csv)
+            self.check(["code_size"], kind, loop=loop, inline_bytes=2 * arbiter.COPIES_MAX + 2, **csv)
+        self.check(["code_size"], loop=dict(function_loops=2), code_size_bytes=24, outlined=True, inline_bytes=1800, scalar_uops_per_turn=16)
+
+    def test_size_factor(self):
+        c = CostVector(**GOOD)
+        size = lambda **k: arbiter.size_factor(dataclasses.replace(c, **k))  # noqa: E731
+        self.assertEqual([size(code_size_bytes=n) for n in (0, 128, 640, 1664)], [1, 1, 0.5, 0.25])
+        self.assertEqual([size(helper_bytes=n) for n in (0, 4096, 12288)], [1, 0.5, 0.25])
+        self.assertEqual(size(code_size_bytes=9999, inline_bytes=640, helper_bytes=4096), 0.25)
+        self.assertEqual(size(code_size_bytes=9999, inline_bytes=0), 1)
+        falls = [size(code_size_bytes=n, helper_bytes=n) for n in range(0, 5000, 7)]
+        self.assertEqual(falls, sorted(falls, reverse=True))
+        for bad in (dict(inline_bytes=-1), dict(helper_bytes=None), dict(helper_bytes=float("inf")), dict(spill_ops="1"), dict(slp_uops=-0.5), dict(has_runtime_backoff=1)):
+            self.assertRaises(ValueError, size, **bad)
+        old = CostVector(9, 2, 8, 0, 16, 100, True, False, 2)  # planners give these by position
+        self.assertEqual((old.inline_bytes, old.helper_bytes, old.has_runtime_backoff, old.spill_ops, old.slp_uops, old.short_exit_uops), (None, 0, False, 0, None, 2))
+
+    def test_backoff(self):
+        """A parser that keeps count of its tries may come back at once and after any run, and data may choose what a kernel keeps if that one notices when it does not pay"""
+        for kind, more in (("state_skip", {}), ("prefix_xor", dict(states_replaced=2))):
+            loop = dict(data_dependent_exit=True, idle_bytes=250, **more)
+            for params in (dict(again=1), dict(again=7, long=None), dict(again=1, long=0)):
+                self.check(["short_runs"], kind, loop=loop, params=params)
+                self.check([], kind, loop=loop, params=params, has_runtime_backoff=True)
+            for again in (0, None, "1", True):
+                self.check(["short_runs"], kind, loop=loop, params=dict(again=again), has_runtime_backoff=True)
+        for params, evidence, ok in ((dict(dynout=dict(mode="compact")), {}, False), (dict(dynout=dict(mode="expand")), {}, True), (dict(dynout=dict(mode="copy")), {}, True),
+                                     (dict(walker=1), dict(cursors=1), False), (dict(walker=1), dict(cursors=0), True), ({}, dict(cursors=1), True)):
+            for backoff in (False, True):
+                c = dataclasses.replace(cand("lanes", params=params, cost=dict(has_runtime_backoff=backoff)), evidence=evidence)
+                self.assertEqual(self.failed(c), [] if ok or backoff else ["steady_state"], (params, evidence, backoff))
 
     def test_llvm_vectorized(self):
         v = dict(llvm_vectorized=True)
@@ -340,7 +393,9 @@ class Gates(unittest.TestCase):
     def test_regressions_of_wave_d(self):
         """The five losses that the blueprint names, each with the shape that lost."""
         self.check(["steady_state", "short_runs"], "scan", loop=dict(depth=2, data_dependent_exit=True), scalar_uops_per_turn=4, kernel_uops_per_turn=2.2, peel_turns=0)  # qoi_decode
-        self.check(["code_size"], "copy", loop=dict(function_loops=5), code_size_bytes=1100)  # yazi_decompress
+        # yazi_decompress lost its hints to copy kernels. Their size alone does not refuse them any more, see `Conflicts.test_kernels_or_hints`.
+        self.check([], "copy", loop=dict(function_loops=5), code_size_bytes=1100)
+        self.check(["code_size"], "copy", loop=dict(function_loops=5), code_size_bytes=1100, scalar_uops_per_turn=4)
         self.check(["short_runs"], "state_skip", loop=dict(data_dependent_exit=True, idle_bytes=66), peel_turns=0)  # urlencoding, no peel
         self.check(["short_runs"], "prefix_xor", loop=dict(data_dependent_exit=True, idle_bytes=200, states_replaced=1))  # http
         self.check(["breakeven"], "vec_prefix", loop=dict(max_turns=32), scalar_uops_per_turn=3, kernel_uops_per_turn=1.5, entry_overhead_uops=26, min_turns=8)  # 8 to 32 elements
@@ -425,7 +480,7 @@ class Conflicts(unittest.TestCase):
         self.assertEqual(winners(cand("lanes"), cand("version")), ["lanes"])
         self.assertEqual(winners(cand("lanes", cost=low), cand("version")), ["version"])
         self.assertEqual(winners(cand("lanes", cost=low)), ["lanes"])
-        self.assertEqual(winners(cand("lanes", cost=low), cand("version", header=8)), ["lanes"])
+        self.assertEqual(winners(cand("lanes", cost=low), cand("version", header=8)), ["version"])  # it cannot have both, and 1.6 is not enough to do without hints
         self.assertEqual(winners(cand("lanes", cost=low), cand("version", "g", header=8)), ["lanes", "version"])
         self.assertEqual(winners(cand("lanes", cost=low), cand("version"), cand("edge")), ["version", "edge"])
         # A loop that gets a second version instead of a kernel does not count as replaced. The kernel inside it wins, and then there are no hints.
@@ -435,6 +490,55 @@ class Conflicts(unittest.TestCase):
         self.assertEqual(winners(cand("lanes", cost=low), cand("version"), cand("scan", header=12, hook="VectorizerStart")), ["version", "scan"])
         # An outer kernel takes both.
         self.assertEqual(winners(cand("lanes", header=1), cand("version", loop=dict(parents=(1,))), cand("scan", loop=dict(parents=(1,)))), ["lanes"])
+
+    def test_kernels_or_hints(self):
+        """A function has kernels or hints. Which of them is a sum over the function, and one weak kernel does not take the hints of a decompressor away."""
+        edges = lambda n, header, **loop: [cand("edge", header=header, loop=loop, params=dict(id=f"e{header}.{i}", to=i)) for i in range(n)]  # noqa: E731
+        seen = lambda freq, turns=32: dict(header_freq_milli=freq, backedge_ppm=round(1e6 * (1 - 1 / turns)))  # noqa: E731
+
+        def outcome(*cs):
+            said = arbiter.arbitrate(cs).decisions
+            return [d.verdict for d in said if d.candidate.replaces], {d.verdict for d in said if not d.candidate.replaces}
+        kept, gone = (["accepted"], {"inside_replaced_loop"}), (["superseded"], {"accepted"})
+        # Nobody knows how often: the best score decides.
+        for scalar, want in ((4.99, gone), (5.0, kept)):  # an entry of 8 uops takes a fifth of it
+            self.assertEqual(outcome(cand("copy", cost=dict(scalar_uops_per_turn=scalar)), *edges(9, 3)), want)
+        self.assertEqual(outcome(cand("copy", cost=dict(scalar_uops_per_turn=2)), cand("scan", header=12), *edges(1, 3)), (["accepted"] * 2, {"inside_replaced_loop"}))
+        # Known: 32 turns, 7 uops saved in each, 8 for the entry. That is 216 uops in a call.
+        k = cand("copy", loop=seen(32000))
+        self.assertAlmostEqual(arbiter.kernel_gain(k), 216, 2)
+        for n, want in ((6, kept), (7, gone)):
+            self.assertEqual(outcome(k, *edges(n, 3, **seen(32000))), want, n)  # as hot as the kernel, one uop for each edge
+        self.assertEqual(outcome(k, *edges(200, 3)), kept)  # in no loop: once in a call
+        self.assertEqual(outcome(k, *edges(1, 3, **seen(1024000))), gone)  # one hint in a hotter loop
+        self.assertEqual(outcome(cand("copy", loop=dict(seen(32000), has_pgo=True)), *edges(1, 3, **seen(1024000))), gone)
+        self.assertEqual(outcome(cand("copy", loop=seen(32000, 1)), *edges(1, 3)), gone)  # entered again for every turn, it loses 1 uop
+        # A large kernel gains less. Halved it is worth 104, and four hints 128.
+        self.assertEqual(outcome(cand("copy", loop=seen(32000), cost=dict(code_size_bytes=640)), *edges(3, 3, **seen(32000))), kept)
+        self.assertEqual(outcome(cand("copy", loop=seen(32000), cost=dict(code_size_bytes=640)), *edges(4, 3, **seen(32000))), gone)
+        # Tables and second versions take out two uops, and the same hints in another module are the same hints.
+        table = [cand("table", header=3, loop=seen(32000), params=dict(id=f"t{i}"), module=m) for i in range(3) for m in ("m", "n")]
+        self.assertEqual(outcome(k, *table), kept)
+        self.assertEqual(outcome(k, *table, cand("table", header=3, loop=seen(32000), params=dict(id="t3"))), gone)
+        # One kernel of two without numbers: the score again. And another function, or another hook, has nothing to do with it.
+        self.assertEqual(outcome(k, cand("scan", header=12), *edges(9, 3, **seen(32000))), (["accepted"] * 2, {"inside_replaced_loop"}))
+        self.assertEqual(outcome(k, cand("edge", "g", header=3, loop=seen(10**9)), cand("edge", header=3, hook="VectorizerStart", loop=seen(10**9))), (["accepted"], {"accepted"}))
+
+    def test_when_the_hints_win(self):
+        """All kernels of the function go, also those that lost to one of them or lay inside of one, and the record says why. The other stages do not notice."""
+        low = dict(scalar_uops_per_turn=3)
+        cs = [cand("lanes", header=1, cost=low), cand("copy", header=1, cost=dict(scalar_uops_per_turn=2.5)), cand("scan", header=9, cost=low, loop=dict(parents=(1,))), cand("lanes", header=12, cost=low),
+              cand("scan", header=14, cost=dict(scalar_uops_per_turn=1)), cand("edge", header=1), cand("bit", header=9, params=dict(requires=["hedge1"])), cand("anti_slp", header=1, params=dict(widths=[64], mode="suppress_64"))]
+        r = arbiter.arbitrate(cs)
+        self.assertEqual([d.verdict for d in r.decisions], ["superseded"] * 4 + ["margin_rejected"] + ["accepted"] * 3)
+        for d in r.decisions[:4]:
+            self.assertEqual(d.winner, "evis_hints:bit f#9")
+            self.assertIn("the hints of this function are worth more: the best kernel scores 2.40, 4 needed to do without 2 hints", d.reason)
+        plan, _ = arbiter.make_plan(r, VEC, SEQ)
+        self.assertEqual((len(plan["stage2_lowering"]), len(plan["stage1_hints"][0]["hints"]), len(plan["stage3_anti_slp"])), (0, 2, 1))
+        for _ in range(5):
+            random.shuffle(cs)
+            self.assertEqual(arbiter.make_plan(arbiter.arbitrate(cs), VEC, SEQ)[0], plan)
 
     def test_other_stages(self):
         slp = cand("anti_slp", header=-1, params=dict(widths=[64], mode="suppress_64"))
@@ -546,6 +650,30 @@ class Adapters(unittest.TestCase):
         self.assertEqual((bits.plan_kind, bits.loop.idle_bytes, bits.loop.states_replaced), ("seq_parser_bits", 252, 2))
         # 189 bytes and nothing known about the function, so it counts as one with several loops. There the plugin makes a function of the kernel.
         self.assertEqual((a.cost.outlined, a.loop.function_loops > 1, winners(a, b)), (True, True, ["state_skip"] * 2))
+        # Who stops in the copied turns pays nothing. In the function are the way out, 8 copies in front and 8 behind a run, of 8 uops each. The kernel is somewhere else.
+        self.assertEqual((a.cost.short_exit_uops, a.cost.inline_bytes, a.cost.helper_bytes, a.cost.code_size_bytes), (0, 24 + 16 * 8 * 6, 189, 24))
+        self.assertEqual((bits.cost.short_exit_uops, bits.cost.inline_bytes, bits.cost.helper_bytes), (0, 24 + adapters._copies(16, 9), 420))
+        for size, copies in ((96, 16), (97, 0)):  # the plugin does not copy a turn of more than 96 instructions
+            c = self.contracts().rename(self.d / f"c{size}")
+            (c / "m.jsonl").write_text((c / "m.jsonl").read_text().replace('"instructions": 20', f'"instructions": {size}'))
+            a = adapters.from_parsers(self.d / "par.json", adapters.Loops(c))[0]
+            self.assertEqual(a.cost.inline_bytes, 24 + adapters._copies(copies, size / 2))
+
+    def test_backoff_in_a_plan(self):
+        """`first`, `ask` and `cap` go from an older plan into the new one as they are. Without them nothing changes"""
+        from pare_opt_parsers import kernels as parsers
+        from pare_opt_x86 import kernels
+        for more in ({}, dict(first=8, ask=8, cap=64), dict(ask=0), dict(cap=64)):
+            (scan,) = adapters.from_x86(self.x86(dict(self.SCAN, **more)))
+            self.parsers()
+            runs = [{k: x for k, x in e.items() if k != "digest"} for e in json.loads((self.d / "par.json").read_text())["entries"]]
+            parsers.write_plan(self.d / "par.json", [{**e, **more} for e in runs])
+            for c in (scan, *adapters.from_parsers(self.d / "par.json")):
+                self.assertEqual(({k: c.params[k] for k in adapters.BACKOFF if k in c.params}, c.cost.has_runtime_backoff), (more, bool(more)), c.label)
+        for bad in (True, "8", -1, 1.5):
+            kernels.write_plan(self.d / "bad.json", [dict(self.SCAN, ask=bad)])
+            with self.assertRaisesRegex(adapters.AdapterError, "ask is not a number"):
+                adapters.from_x86(self.d / "bad.json")
 
     def test_pixel(self):
         asm = "vmovdqa ymm1, [rip + .Lk0]\n.p2align 6\n.Lround:\nvmovdqu ymm0, [rsi]\nadd rsi, 32\nsub rdx, 16\njne .Lround\nvzeroupper\nret\n.Lk0:\n.byte 1\n"

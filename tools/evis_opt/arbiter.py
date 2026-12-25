@@ -6,7 +6,8 @@ Every candidate is right, and that is no question here. The question is whether 
   2. slots       one winner for each (function, hook, header). Up to four `seq_parser_run` that read the same byte count as one
   3. nesting     when a loop is replaced, nothing inside it is touched
   4. hints       a function gets kernels or hints, not both: a hint changes the code, and the plugin puts a kernel only into the very code that
-                 it was proved for. A second version of a loop competes with the kernels for it
+                 it was proved for. Which of the two is weighed for the function as a whole, see `keeps_kernels`. A second version of a loop
+                 competes with the kernels for it
 
 `arbitrate` decides, `make_plan` writes the winners down, `write` makes evis_plan.json and evis_plan.proofs.json. Nothing here depends on the
 order in which candidates come in.
@@ -22,19 +23,27 @@ FEWEST_TURNS = 16                          # no kernel is entered with fewer tur
 HEAVY_ENTRY, HEAVY_TURNS = 24, 32          # an entry that costs more than the first needs at least the second
 PEEL = 8                                   # turns as before in front of a kernel whose loop may end early
 SHORT_EXIT, SHORT_EXIT_NESTED = 12, 10     # what a run may pay that ends within these turns
-CODE_MAX, CODE_BIG = 160, 128              # bytes: only outlined above the first, a small malus above the second
+INLINE_FREE, INLINE_HALF, HELPER_HALF = 128, 512, 4096  # bytes, see `size_factor`: that many in the function cost nothing, and so many more, or so many in a helper, halve the gain
 COPIES_MAX = 1620                          # bytes of peeled turns, which stay in line whatever is outlined. LLVM at -O3 peels no further than to 300 instructions with the
                                            # loop itself: that leaves 270 for nine copies, of `adapters.BYTES_PER_INSTRUCTION` each
 CHEAP_EXIT = 2                             # one test of the length and its branch
+SECOND_BOUND = 3                           # another counter that can end the loop: a subtraction, and the smaller one of two
+PUSH = 2                                   # aligning the stack for a call and putting it back, in a function that made none
 IDLE_MIN, STATES_MIN = 64, 2               # parsers: bytes skipped, branchy states replaced
 # and when they try again. A try that skips fewer than `long` bytes is the last one until the loop begins anew. After a longer one the loop makes `again` turns as
 # before and then comes back to the gate. So whoever fails pays once, and everybody else has skipped so many bytes for each try.
+# A kernel that keeps count of what its tries bring (`has_runtime_backoff`) waits longer after each one that failed, so it may come back at once, and after a run of any length.
 AGAIN_MIN, LONG_MIN = 8, 16
+AGAIN_MIN_BACKOFF = 1
 # seq_subset_scan: bytes skipped. Few are enough where the test for them is short: a range, up to three bytes that stop it, one table of nibbles, the sign. With a longer one
 # it takes as many as for a parser, and for the same reason: a small set makes short tokens, and those end before the search has paid for its entry.
 IDLE_SHORT_TEST, IDLE_LONG_TEST, SHORT_TESTS = 10, IDLE_MIN, {"range", "eq1", "eq2", "eq3", "nib", "sign"}
 SCAN_PEEL = 4                              # and turns as before in front of it if data can end the loop. A short text is a token there, not a short input
 SCORE_CAP, VERSION_BAR = 16.0, 2.0         # a kernel that scores less than the second leaves the loop to `hints:version`
+# Kernels or hints? Uops that a hint takes out of its block each time that runs: a test with its branch, half a load, a mask. By count, not measured. And the score that the best
+# kernel of a function needs to drive out its hints if nobody knows how often anything runs.
+REMOVED = {"edge": 1, "bit": 1, "table": 2, "version": 2}
+KERNEL_BEATS_HINTS_MIN = 4.0
 
 BEATS_LLVM = {"vec_pixel", "seq_hex_decode", "seq_hex_encode", "seq_crc_fold", "seq_crc32c", "seq_crc32c_step", "seq_adler4"}  # even where LLVM vectorizes
 # The first is preferred to the second whatever the scores say: it knows more about the loop.
@@ -52,9 +61,36 @@ def needed_turns(cost):
     return max(cost.min_turns, 2 * cost.breakeven, FEWEST_TURNS)
 
 
+def inline_bytes(cost):
+    """What the kernel adds to the function itself. If nobody says it, `code_size_bytes` does, except for an outlined kernel without copies of a turn: there it is the size of the helper"""
+    if cost.inline_bytes is not None:
+        return cost.inline_bytes
+    return 0 if cost.outlined and not cost.peel_turns else cost.code_size_bytes
+
+
+def inline_factor(cost):
+    return 1.0 / (1.0 + max(0, inline_bytes(cost) - INLINE_FREE) / INLINE_HALF)
+
+
+def size_factor(cost):
+    """How much of the gain is left once the code has grown. What stands in the function pushes other loops out of the cache of decoded instructions, and registers of
+    theirs to the stack. What stands in a helper only takes its place in the cache. No size is too much by itself: a larger kernel has to be so much faster."""
+    return inline_factor(cost) / (1.0 + cost.helper_bytes / HELPER_HALF)
+
+
 def score(cost):
-    malus = 0.05 if cost.code_size_bytes > CODE_BIG and not cost.outlined else 0.0
-    return min(cost.steady, SCORE_CAP) / (1 + cost.entry_overhead_uops / 32.0) * (1 - malus)
+    return min(cost.steady, SCORE_CAP) / (1 + cost.entry_overhead_uops / 32.0) * size_factor(cost)
+
+
+def push(cost, loop):
+    """Uops that the function pays for making a call at all. It pays them once, however often it gets to the kernel, so they are no reason to refuse one"""
+    return PUSH if cost.outlined and loop.is_leaf else 0
+
+
+def compacts(c):
+    """Does the kernel put the elements next to each other that data wants to keep? 13 times as fast if that is half of them, and slower than before if it is one in twenty"""
+    moved = c.params.get("dynout")
+    return isinstance(moved, dict) and moved.get("mode") == "compact" or "walker" in c.params and bool(c.evidence.get("cursors"))
 
 
 def needed_speedup(cost, loop):
@@ -63,16 +99,16 @@ def needed_speedup(cost, loop):
     enters in vain, and a run that is too short is found out by one test."""
     if loop.depth < 2:
         return STEADY_MIN
-    calm = cost.outlined and not loop.data_dependent_exit and cost.short_exit_uops is not None and cost.short_exit_uops <= CHEAP_EXIT
+    calm = cost.outlined and not loop.data_dependent_exit and cost.short_exit_uops is not None and cost.short_exit_uops <= CHEAP_EXIT + push(cost, loop)
     return STEADY_NESTED_OUTLINED if calm else STEADY_NESTED
 
 
 def most_in_front(c):
     """Uops that a kernel of LENGTH_FIRST may ask of an input that is too short for it. One test is always allowed. More than that is fine where a turn is expensive:
     half of what a single turn costs, and never more than any other short run may pay. Texts are short more often than not and a turn of them is cheap, so a scan
-    gets one test and no more."""
+    gets one test, and what it takes to find the smaller one of two lengths: the end of a slice and that of its output, say. A third one is too much."""
     if c.plan_kind == "seq_subset_scan":
-        return CHEAP_EXIT
+        return CHEAP_EXIT + SECOND_BOUND + push(c.cost, c.loop)
     return max(CHEAP_EXIT, min(c.cost.scalar_uops_per_turn / 2, SHORT_EXIT_NESTED if c.loop.depth >= 2 else SHORT_EXIT))
 
 
@@ -112,6 +148,14 @@ def length_first(c):
         yield f"data may end the loop at once, after an entry of {cost.entry_overhead_uops:g} uops"
 
 
+def peeled_bytes(c):
+    """What COPIES_MAX is about: the bytes of the turns in front of a kernel. A parser has `again` more of them behind a run, and only who has just skipped `long` bytes gets
+    there. Those are left to `size_factor` (csv_core: `read_field`, 8 and 8 copies with 1776 bytes, takes 0.55 of the time)."""
+    behind = c.params.get("again") if c.plan_kind in ("seq_parser_run", "seq_parser_bits") else 0
+    peel = c.cost.peel_turns
+    return inline_bytes(c.cost) * peel // (peel + (behind if type(behind) is int and behind > 0 else 0)) if peel else 0
+
+
 def gates(c):
     """The five gates, each with its numbers. All are asked, so that the record says everything that is wrong."""
     cost, loop, kind, out = c.cost, c.loop, c.plan_kind, []
@@ -119,7 +163,9 @@ def gates(c):
 
     least = needed_speedup(cost, loop)
     ok = cost.steady >= least or cost.beats_llvm_vec_measured
-    out.append(Gate("steady_state", ok, f"{cost.steady:.2f}x per turn, {least}x needed" + (", measured to beat LLVM" if cost.beats_llvm_vec_measured else "")))
+    blind = compacts(c) and not cost.has_runtime_backoff
+    out.append(Gate("steady_state", ok and not blind, f"{cost.steady:.2f}x per turn, {least}x needed" + (", measured to beat LLVM" if cost.beats_llvm_vec_measured else "")
+                    + (", but slower than before where data keeps few elements, and nothing in the kernel notices that" if blind else "")))
 
     turns, why = needed_turns(cost), []
     if loop.max_turns is not None and loop.max_turns < turns:
@@ -143,19 +189,22 @@ def gates(c):
     if kind in ("seq_parser_run", "seq_parser_bits"):
         if loop.idle_bytes is None or loop.idle_bytes < IDLE_MIN:
             why.append(f"{loop.idle_bytes if loop.idle_bytes is not None else 'an unknown number of'} bytes are skipped, {IDLE_MIN} needed")
-        again, long = c.params.get("again"), c.params.get("long")
-        if type(again) is not int or again < AGAIN_MIN:
-            why.append(f"{again if type(again) is int else 'an unknown number of'} turns between two tries, {AGAIN_MIN} needed")
-        if type(long) is not int or long < LONG_MIN:
+        again, long, some = c.params.get("again"), c.params.get("long"), AGAIN_MIN_BACKOFF if cost.has_runtime_backoff else AGAIN_MIN
+        if type(again) is not int or again < some:
+            why.append(f"{again if type(again) is int else 'an unknown number of'} turns between two tries, {some} needed")
+        if not cost.has_runtime_backoff and (type(long) is not int or long < LONG_MIN):
             why.append(f"another try after {long if type(long) is int else 'an unknown number of'} bytes that were skipped, {LONG_MIN} needed")
     if kind == "seq_parser_bits" and (loop.states_replaced or 0) < STATES_MIN:
         why.append(f"{loop.states_replaced or 0} states with branches are replaced, {STATES_MIN} needed")
     out.append(Gate("short_runs", not why, "; ".join(why) or "short runs are as fast as before"))
 
-    copies = cost.outlined and cost.peel_turns > 0  # then `code_size_bytes` is what stays in the function: these copies and the way to the kernel
-    big = cost.code_size_bytes > (COPIES_MAX if copies else CODE_MAX) and (copies or not cost.outlined) and loop.function_loops > 1
-    where = f"in line for {cost.peel_turns} copies of a turn" if copies else "outlined" if cost.outlined else "inline"
-    out.append(Gate("code_size", not big, f"{cost.code_size_bytes} bytes {where} in a function with {loop.function_loops} loops"))
+    # Only a kernel that is fast enough by itself can be too large. The helper of a calm one (`needed_speedup`) is left out here: its 1.75 was found with such a helper in the
+    # program (biguint: 1.83x per turn, 327 bytes), so its size is in that number already. The score has it all the same.
+    inline, left = inline_bytes(cost), min(cost.steady, SCORE_CAP) * (inline_factor(cost) if least == STEADY_NESTED_OUTLINED else size_factor(cost))
+    slowed, many = cost.steady >= least > left, peeled_bytes(c) > COPIES_MAX
+    size = f"{inline} bytes in line{f' for {cost.peel_turns} copies of a turn' if cost.peel_turns else ''}{f' and {cost.helper_bytes} in a helper' if cost.helper_bytes else ''}"
+    size += f" in a function with {loop.function_loops} loop{'s' * (loop.function_loops > 1)}: {left:.2f}x are left of {min(cost.steady, SCORE_CAP):.2f}x"
+    out.append(Gate("code_size", loop.function_loops < 2 or not (slowed or many), size + (f", {least}x needed" if slowed else "") + (f", {COPIES_MAX} bytes at most" if many else "")))
 
     taken = loop.llvm_vectorized and kind not in BEATS_LLVM and not (kind == "vec_lanes" and loop.tables)
     out.append(Gate("llvm_vectorized", not taken, "LLVM makes vector code of this loop by itself" if taken else "LLVM leaves it scalar" if not loop.llvm_vectorized else "vector code of LLVM is known to be slower here"))
@@ -164,6 +213,31 @@ def gates(c):
 
 def _text(params):
     return plan_schema.canonical_json(params, skip_top_key=None)
+
+
+def kernel_gain(c):
+    """Uops that a kernel saves in one call of its function, or None if nobody knows how often its loop runs. The number of turns is LLVM's guess unless there is a profile, so
+    this is for comparing with something in the same function, and for nothing else."""
+    cost, loop = c.cost, c.loop
+    if loop.entry_freq_milli is None:
+        return None
+    return (loop.header_freq_milli * (cost.scalar - cost.kernel_uops_per_turn) * size_factor(cost) - loop.entry_freq_milli * cost.entry_overhead_uops) / 1000
+
+
+def hint_gain(c):
+    """The same for a hint. One that stands in no loop runs once, and so does one in a loop that nobody knows anything about."""
+    often = c.loop.header_freq_milli if c.loop is not None else None
+    return REMOVED[c.kind] * (1000 if often is None else often) / 1000
+
+
+def keeps_kernels(kernels, hints):
+    """(whether a function is better off with its kernels than with its hints, why). It cannot have both. `hints`: those of one module"""
+    gains = [kernel_gain(c) for c in kernels]
+    if None in gains:
+        best = max(score(c.cost) for c in kernels)
+        return best >= KERNEL_BEATS_HINTS_MIN, f"the best kernel scores {best:.2f}, {KERNEL_BEATS_HINTS_MIN:g} needed to do without {len(hints)} hints"
+    a, b = sum(gains), sum(map(hint_gain, hints))
+    return a > b, f"the kernels save {a:.1f} uops in a call of the function, and {len(hints)} hints {b:.1f}"
 
 
 class _Round:
@@ -293,9 +367,33 @@ class _Round:
                 first[formula] = i
                 self.say(i, ACCEPTED, "the plugin finds the loop by its formula")
 
+    def bundles(self, replaced):
+        """Kernels or hints, for every function that has both. If the hints win, they win all of it: a single one changes the fingerprint that all its kernels were
+        proved for. So a function with many hints does not lose them to one kernel that hardly pays (yazi: `decompress`)."""
+        kernels, hints = {}, {}
+        for i, d in self.said.items():
+            if d.verdict == ACCEPTED and d.candidate.section == "stage2_lowering":
+                kernels.setdefault(d.candidate.slot[:2], []).append(i)
+        for i in self.open(lambda c: c.section == "stage1_hints"):
+            c = self.all[i]
+            hints.setdefault(c.slot[:2], {}).setdefault(c.module, []).append(i)
+        for where in sorted(kernels.keys() & hints.keys()):
+            mine, some = [self.all[i] for i in kernels[where]], [[self.all[i] for i in m] for _, m in sorted(hints[where].items())]
+            keep, why = keeps_kernels(mine, max(some, key=lambda m: sum(map(hint_gain, m))))  # the same function in two modules is one function
+            if keep:
+                continue
+            first = min((i for m in hints[where].values() for i in m), key=self.order)
+            # Also those that one of these kernels has beaten, or lay around. What had to make room for a second version of its loop has its reason already.
+            for i, d in list(self.said.items()):
+                if d.candidate.section == "stage2_lowering" and d.candidate.slot[:2] == where and d.verdict in (ACCEPTED, LOST, OUTER) and not (d.winner or "").startswith("evis_hints:"):
+                    self.say(i, LOST, f"the hints of this function are worth more: {why}", first)
+            for slot in [s for s in replaced if s[:2] == where]:
+                del replaced[slot]
+
     def hints(self, replaced):
         """What changes the code around the kernels: hints, guards of C loops, and the stop for SLP. Hints run in front of the kernels, and after one
         the function has another fingerprint, so the plugin would refuse every kernel in it. SLP comes behind them and changes nothing there."""
+        self.bundles(replaced)
         functions = {}
         for (function, hook, _), i in replaced.items():
             functions.setdefault((function, hook), i)

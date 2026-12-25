@@ -117,6 +117,7 @@ def slot_of(contract):
 def _stamp(folder):
     """Changes with every file that is written, removed or replaced."""
     files = sorted(Path(folder).glob("*.jsonl")) if Path(folder).is_dir() else ()
+    files = files and [*files, *sorted(Path(folder).glob(adapters.PROFILE_FILES))]
     return tuple((f.name, s.st_mtime_ns, s.st_size) for f, s in ((f, f.stat()) for f in files))
 
 
@@ -290,6 +291,8 @@ READS = {"vec": ("copy", "x86_ext"), "reduce": ("copy", "x86_ext"), "seq": ("seq
 LOADS_PLUGIN = {"seq", "parsers", "subset_scan.jsonl", "vec"}  # `compiled` / `bitops_proofs` let libevis.so write kernels: opt -load-pass-plugin
 CHECKS_DIGEST = {"vec", "reduce", "seq", "parsers", "subset_scan.jsonl"}  # refuse a survey that was not made with these kernels
 MAKES_COSTS = {"reduce", "subset_scan.jsonl"}  # their answers are whole candidates, with costs and facts from adapters.py and types.py
+# So are these, though it does not show from their folder: that one is also read for answers without a cost. The names are those that `remembered` is given.
+KEEPS_COSTS = {"evis-opt-coldexit", "evis-opt-dynout", "evis-opt-walker", "evis-opt-varint"}
 
 
 def _hashed(paths, root=None):
@@ -601,10 +604,11 @@ def remembered(kind, about, names, work, whole=lambda: True, cache_missing=False
     unfinished = _unfinished() if kept else None
     if kept:
         what = about()
+        costs = [_hashed([ROOT / "tools" / x for x in AFTERWARDS], ROOT)] if kind in KEEPS_COSTS else []
         others = what.prints() if isinstance(what, Depends) else others
         for n in names:
             digest, prints = what.of(n) if isinstance(what, Depends) else (what, ())
-            places[n] = [digest, list(n)], prints
+            places[n] = [digest, list(n), *costs], prints
             if (x := artifact_cache.get(kind, places[n][0])) is not None and (x := _filled(x, prints)) is not None:
                 known[n] = x
             elif unfinished and (x := unfinished.get(kind, places[n][0])) is not None and (x := _filled(x, prints)) is not None:

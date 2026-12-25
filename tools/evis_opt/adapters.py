@@ -10,8 +10,9 @@
 
 Each reads a plan file as its planner wrote it and checks the digests in it first. The planners of Wave G have no format of their own. They make
 candidates, and `from_subset_scan`, `from_coldexit`, `from_dynout`, `from_walker` and `from_varint` take those: they look at what the plugin cannot do without, and
-count the front of a kernel as the arbiter does. Proofs are taken over by their ids, and the evidence goes along. Nothing is proved here and nothing is made up: what a plan does not say about its loop comes from the contracts (`Loops`), and
-where there are none, from the assumption written down in `Loops.facts`.
+add what only shows from here: which bytes stay in the function, and that a function without calls has to align its stack for one. Proofs are taken over by
+their ids, and the evidence goes along. Nothing is proved here and nothing is made up: what a plan does not say about its loop comes from the contracts
+(`Loops`), and where there are none, from the assumption written down in `Loops.facts`.
 
 The older plans have no costs. The numbers in `KERNELS` are counts of the instructions in the kernels that the older plugins emit (Wave D,
 `tools/pare_opt_x86/proofs.py: compiled`, and the assembly texts). What the scalar loop costs is an estimate: half of its LLVM instructions,
@@ -79,8 +80,12 @@ SEARCH_SCALAR, LANES_ENTRY, BYTES_PER_INSTRUCTION = 4, 9, 6
 
 # -- what is known about the loops ------------------------------------------------------------------------------------------
 
+PROFILE, PROFILE_FILES = "evis.loop_profile.v1", "*.evisprof"
+
+
 class Loops:
-    """The facts of the gates for every loop in a folder of contracts, as layer 1 wrote them."""
+    """The facts of the gates for every loop in a folder of contracts, as layer 1 wrote them. How often a loop runs stands in a file of its own next to them
+    (loop_profile.evisprof). Contracts from before that file are as good as ever, and then nobody knows it."""
 
     def __init__(self, folder=None):
         self.of, vector = {}, set()
@@ -94,6 +99,7 @@ class Loops:
                     vector |= {(x["function"], y["source"]) for y in x["loops"] if y["kind"] == "vector" and y.get("source")}
         self.vector = vector
         self.count = collections.Counter(k[:2] for k in self.of)
+        self.profile = _profile(folder) if folder else {}
 
     def __bool__(self):
         return bool(self.of)
@@ -111,7 +117,7 @@ class Loops:
     def facts(self, function, hook, header, data_exit, **more):
         """Without a contract: one loop around nothing, but in a function with others, which is the harder case for code size. The older
         planners have left out what LLVM vectorizes, if that was known."""
-        c = self.contract(function, hook, header)
+        c, more = self.contract(function, hook, header), {**self.seen(function, hook, header), **more}
         if c is None:
             return LoopFacts(data_dependent_exit=data_exit, depth=1, function_loops=2, llvm_vectorized=False, **more)
         m, most = c["metadata"], c.get("trip", {}).get("constant_max")
@@ -124,6 +130,33 @@ class Loops:
     def scalar(self, function, hook, header, least):
         c = self.contract(function, hook, header)
         return max(least, c["metadata"].get("instructions", 0) / 2) if c else least
+
+    def seen(self, function, hook, header):
+        """What the profile says about a loop, as fields of `LoopFacts`"""
+        return self.profile.get((function, hook, header), {})
+
+    def again(self, c):
+        """A candidate with the profile of this folder. Its planner may have been asked for other contracts of the same loop: a profile is in no key of a cache."""
+        nobody = {"header_freq_milli": None, "backedge_ppm": None, "is_leaf": False, "has_pgo": False}
+        return c if c.loop is None else dataclasses.replace(c, loop=dataclasses.replace(c.loop, **{**nobody, **self.seen(c.function, c.plan_hook, c.header_block)}))
+
+
+def _profile(folder):
+    """{(function, hook, header): fields of `LoopFacts`}. Speed is all that depends on it, so a line that cannot be read is no reason to stop. Of a function that is
+    not the same in two modules nothing is known: a plan has one entry for both."""
+    out, number = {}, lambda x: type(x) is int and x >= 0  # noqa: E731
+    for f in sorted(Path(folder).glob(PROFILE_FILES)):
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                x = json.loads(line)
+                if x["schema"] != PROFILE or not number(x["header_freq_milli"]) or not number(x["backedge_ppm"]) or x["backedge_ppm"] > 10**6:
+                    continue
+                at, said = (x["function"], x["hook"], x["header"]), {"header_freq_milli": x["header_freq_milli"], "backedge_ppm": x["backedge_ppm"], "is_leaf": x["is_leaf"] is True, "has_pgo": x["has_pgo"] is True}
+                if out.setdefault(at, said) != said:
+                    out[at] = {}
+            except (ValueError, KeyError, TypeError):
+                continue
+    return out
 
 
 NOTHING = Loops()
@@ -170,12 +203,52 @@ def _outlined(facts):
 
 
 LENGTH_TEST = 2  # uops of one test in front of a kernel: take one number from the other, then compare and jump, which the processor does as one
+FORKS = 3  # uops more if data decides what a turn does: the kernel then keeps count of whether it pays, and asks that before it begins
+APART = 4  # uops that ask whether two areas are apart
 STUB = 24  # bytes that stay in the function if the way behind a gate is moved out: compare, branch, call, and the branch on what comes back
+LONGEST = 96  # LLVM instructions of a turn that the plugin still copies (kLongest in evis_seq_parsers.cpp)
+SPILL = 0.25  # uops for an instruction of a block that goes to the stack, on top of the one that it is anyway. Fitted, see `vec.after_slp`
 
 
 def _copies(turns, scalar):
     """Bytes of the turns that are peeled. They are copies of the turn in front of the loop, also where the kernel behind them is a function of its own."""
     return round(turns * scalar * BYTES_PER_INSTRUCTION)
+
+
+def _bytes(apart, kernel, copies=0):
+    """What stays in the function and what goes into one of its own, as fields of `CostVector`"""
+    return {"inline_bytes": (STUB if apart else kernel) + copies, "helper_bytes": kernel if apart else 0}
+
+
+def _front(uops, facts, apart):
+    """What a run pays that is too short, `uops` without the call. A function that calls nothing does not align its stack. With a kernel of its own it has to, and that
+    stands at its beginning, where everybody comes by."""
+    return uops + (arbiter.PUSH if apart and facts.is_leaf else 0)
+
+
+BACKOFF = "first", "ask", "cap"  # of a kernel that notices when it does not pay: bytes until the first try, turns until the next one, and how far that number may grow
+
+
+def _backoff(e, where):
+    """Those of the three numbers that an entry has. They go into the plan as they are. Without them the plugin does what it always did"""
+    out = {k: e[k] for k in BACKOFF if e.get(k) is not None}
+    if bad := [k for k, x in out.items() if type(x) is not int or x < 0]:
+        raise AdapterError(f"{where}: {bad[0]} is not a number: {out[bad[0]]!r}")
+    return out
+
+
+def _backs_off(c):
+    """Does this kernel stop trying where it does not pay? Those over bytes say so with their numbers. One for vectors says `backoff`, or it writes several elements for some:
+    those that the plugin makes always keep count (`Credit` in evis_vec_dynout.cpp)."""
+    moved = c.params.get("dynout")
+    moved = moved if isinstance(moved, dict) else {}
+    return bool(_backoff(c.params, c.label)) or any(x.get("backoff") for x in (c.params, moved, c.evidence)) or moved.get("mode") == "expand" and bool(c.evidence.get("forks"))
+
+
+def block_cost(steps, cost, lanes, spill_ops=0, slp_uops=None):
+    """(what a turn costs without a block of vectors, what it costs in it). `cost`: instructions of the block for each turn. A block with more values than registers keeps
+    the rest on the stack, and where LLVM makes vectors out of a single turn by itself the steps of that turn say too much."""
+    return steps if slp_uops is None else slp_uops, cost + SPILL * spill_ops / lanes
 
 
 def _hook(path, e):
@@ -198,17 +271,18 @@ def from_x86(path, loops=NOTHING):
             n, rows = CLASS[e["class"]][0], len(_list(e["tables"]))
             fold = e["peel"] == 0  # such a loop never leaves early, so nothing is peeled (planner.py: `folds`)
             facts = loops.facts(*at, data_exit=not fold)
-            scalar, apart = loops.scalar(*at, SEARCH_SCALAR), _outlined(facts)
+            scalar, apart, more = loops.scalar(*at, SEARCH_SCALAR), _outlined(facts), _backoff(e, path)
             # In front of a fold stands one test of the length. In front of peeled turns there may be one too: `lowerScan` puts it there if the search begins
             # where its text begins. The plan does not say so, and here it is always counted.
             cost = CostVector(scalar, (SEARCH_LOOP + n) / 32, GUARD + SEARCH_ENTRY + n + rows, e["peel"], e["min"], (STUB if apart else SCAN_SIZE[e["class"]]) + _copies(e["peel"], scalar), apart,
-                              short_exit_uops=LENGTH_TEST)
-            params = {"loads": _list(e["loads"]), "class": e["class"], "tables": e["tables"], "every_turn": e["every_turn"], "peel": e["peel"], "min": e["min"], **({"entry": e["entry"]} if "entry" in e else {})}
+                              short_exit_uops=_front(LENGTH_TEST, facts, apart), **_bytes(apart, SCAN_SIZE[e["class"]], _copies(e["peel"], scalar)), has_runtime_backoff=bool(more))
+            params = {"loads": _list(e["loads"]), "class": e["class"], "tables": e["tables"], "every_turn": e["every_turn"], "peel": e["peel"], "min": e["min"], **more, **({"entry": e["entry"]} if "entry" in e else {})}
         elif kind in KERNELS:
             k = KERNELS[kind]
             wide = len(_list(e["loads"])) if kind == "crc_fold" else 1  # bytes in a turn
             facts = loops.facts(*at, data_exit=False)  # a wrong hex digit is an error, not the usual end
-            cost = CostVector(loops.scalar(*at, k.scalar * wide), k.per_turn * wide, k.entry, 0, _enough(e["min"], k.entry), k.size, k.outlined or (kind == "crc_fold" and _outlined(facts)), short_exit_uops=2)
+            apart = k.outlined or (kind == "crc_fold" and _outlined(facts))
+            cost = CostVector(loops.scalar(*at, k.scalar * wide), k.per_turn * wide, k.entry, 0, _enough(e["min"], k.entry), k.size, apart, short_exit_uops=_front(2, facts, apart), **_bytes(apart, k.size))
             params = {**({"loads": _list(e["loads"])} if "loads" in e else {}), **{k: e[k] for k in ("width", "order", "poly") if k in e}, "min": e["min"]}
         else:
             raise AdapterError(f"{path}: unknown kind {kind}")
@@ -223,14 +297,16 @@ def from_x86_ext(path, loops=NOTHING):
         at, x = (e["function"], hook, e["header"]), proofs.get(e["proof"], {})
         if e["kind"] == "copy":
             k = KERNELS["copy"]
-            cost = CostVector(loops.scalar(*at, k.scalar), k.per_turn, k.entry, 0, 16, k.size, k.outlined, short_exit_uops=2)
             facts, params = loops.facts(*at, data_exit=False), {"lanes": 0, "turn_sha256": e["turn"]}
+            cost = CostVector(loops.scalar(*at, k.scalar), k.per_turn, k.entry, 0, 16, k.size, k.outlined, short_exit_uops=_front(2, facts, k.outlined), **_bytes(k.outlined, k.size))
         else:
             if "cost" not in x:
                 raise AdapterError(f"{path}: no cost for {e['function']}: the .proofs.json is missing")
             stops = any(p.get("name", "").startswith("page") or p.get("kind") == "page" for p in x.get("proofs", ()))
             facts, params = loops.facts(*at, data_exit=stops), {"lanes": e["lanes"], "turn_sha256": e["turn"]}
-            cost = CostVector(x["steps"], x["cost"], LANES_ENTRY, 0, e["lanes"], round(x["cost"] * e["lanes"] * BYTES_PER_INSTRUCTION), _outlined(facts), short_exit_uops=2)
+            apart, size = _outlined(facts), round(x["cost"] * e["lanes"] * BYTES_PER_INSTRUCTION)
+            more = {k: x[k] for k in ("spill_ops", "slp_uops") if k in x}
+            cost = CostVector(x["steps"], block_cost(x["steps"], x["cost"], e["lanes"], **more)[1], LANES_ENTRY, 0, e["lanes"], size, apart, short_exit_uops=_front(2, facts, apart), **_bytes(apart, size), **more)
         out.append(_candidate(e, "evis_vec", e["kind"], _HOOK[hook], params, cost, facts, {**x, "contract": (x.get("turn_proof") or {}).get("contract", "")}))
     return out
 
@@ -251,8 +327,14 @@ def from_callee_vec(path, loops=NOTHING):
     return out
 
 
-def _ready(made, engine, kind, asks, loops, front=lambda c: c.cost.short_exit_uops):
+def _split(cost):
+    """`code_size_bytes` of these planners is what stays in the function if turns are peeled, else the kernel, wherever that is"""
+    return {"inline_bytes": cost.code_size_bytes} if cost.outlined and cost.peel_turns else _bytes(cost.outlined, cost.code_size_bytes)
+
+
+def _ready(made, engine, kind, asks, loops, front=lambda c: c.cost.short_exit_uops, pushes=lambda c: False, size=lambda c: _split(c.cost)):
     """Candidates of Wave G as the arbiter wants them. `asks`: parameters without which the plugin refuses the entry. `front`: uops of a run that is too short.
+    `pushes`: whether the stack is among these. `size`: which bytes stay in the function, if the planner does not say it.
     Where a contract is at hand, what surrounds the loop is read from there; what data does to the loop only its planner knows."""
     out = []
     for c in made:
@@ -263,19 +345,23 @@ def _ready(made, engine, kind, asks, loops, front=lambda c: c.cost.short_exit_uo
         at, loop = (c.function, c.plan_hook, c.header_block), c.loop
         if loops.contract(*at) is not None:
             loop = loops.facts(*at, data_exit=loop.data_dependent_exit, idle_bytes=loop.idle_bytes, states_replaced=loop.states_replaced)
-        out.append(dataclasses.replace(c, cost=dataclasses.replace(c.cost, short_exit_uops=front(c)), loop=loop))
+        short = front(c)
+        short = None if short is None else _front(short, loop, c.cost.outlined and not pushes(c))
+        cost = dataclasses.replace(c.cost, short_exit_uops=short, has_runtime_backoff=c.cost.has_runtime_backoff or _backs_off(c), **(size(c) if c.cost.inline_bytes is None else {}))
+        out.append(dataclasses.replace(c, cost=cost, loop=loop))
     return out
 
 
 def from_subset_scan(made, loops=NOTHING):
-    """Its planner counts instructions in front of a short text: three for the length, and one push that the function pays once, however often it gets here.
-    The arbiter counts uops for each time."""
-    return _ready(made, "evis_seq", "subset_scan", ("loads", "class", "tables", "set", "copy", "min"), loops, lambda c: LENGTH_TEST)
+    """What a short text pays is what its planner has counted: nothing if turns are peeled, else one test of the length, and three uops more for every further counter
+    that can end the loop. Its `code_size_bytes` are those in the function: the copies of a turn, and the way to the search."""
+    return _ready(made, "evis_seq", "subset_scan", ("loads", "class", "tables", "set", "copy", "min"), loops,
+                  size=lambda c: {"inline_bytes": c.cost.code_size_bytes, "helper_bytes": CLASS.get(c.params["class"], (0, 0))[1]})
 
 
 def from_varint(made, loops=NOTHING):
     """What a short input pays is what the planner has counted: one limit in front, or two and the stack if numbers are stored"""
-    return _ready(made, "evis_seq", "varint_decode", ("loads", "sink", "width", "kernel", "min"), loops)
+    return _ready(made, "evis_seq", "varint_decode", ("loads", "sink", "width", "kernel", "min"), loops, pushes=lambda c: str(c.params["sink"]).startswith("decode_"))
 
 
 def from_coldexit(made, loops=NOTHING):
@@ -283,7 +369,13 @@ def from_coldexit(made, loops=NOTHING):
 
 
 def from_dynout(made, loops=NOTHING):
-    return _ready(made, "evis_vec", "lanes", ("lanes", "turn_sha256", "min", "dynout"), loops)
+    """The plugin asks for the length before anything else, so a short input never gets to the question whether two areas are apart. If data decides what a turn does, it pays for
+    `FORKS` besides. Blocks ask for the length first as well (`lengthFirst` in evis_vec_dynout.cpp). `apart_first`: areas that are asked about before that, should there ever be some."""
+    def front(c):
+        d, short = c.params["dynout"], c.cost.short_exit_uops
+        more = APART * d.get("apart_first", 0) if d["mode"] == "blocks" else FORKS if d["mode"] in ("compact", "expand") and c.evidence.get("forks") else 0
+        return None if short is None else short + more
+    return _ready(made, "evis_vec", "lanes", ("lanes", "turn_sha256", "min", "dynout"), loops, front)
 
 
 def from_walker(made, loops=NOTHING):
@@ -299,21 +391,28 @@ def from_parsers(path, loops=NOTHING):
     for e in plan["entries"]:
         hook = _hook(path, e)
         at, x = (e["function"], hook, e["header"]), proofs.get(e["proof"], {})
-        tuning = {k: e[k] for k in ("peel", "again", "long", "alone", "min") if k in e}
+        more = _backoff(e, path)
+        tuning = {**{k: e[k] for k in ("peel", "again", "long", "alone", "min") if k in e}, **more}
+        # The turns in front of the gate are copies, with nothing added: who stops there pays nothing. Behind a run come `again` copies more.
+        turn = (loops.contract(*at) or {"metadata": {}})["metadata"].get("instructions", 0)
+        copied = e["peel"] + e.get("again", 0) if turn <= LONGEST else 0
         if e["kind"] == "run":
             n, size = CLASS[e["class"]]
             idle = bin(int(e["set"], 16)).count("1") if e["set"] else None
             facts = loops.facts(*at, data_exit=True, idle_bytes=idle)
             apart = bool(e.get("outline")) or _outlined(facts)
-            cost = CostVector(loops.scalar(*at, 8), (SEARCH_LOOP + n) / 32, GUARD + SEARCH_ENTRY + n, e["peel"], e["min"], STUB if apart else size, apart,
-                              short_exit_uops=e["peel"])  # a counter in the header, once a turn
+            scalar = loops.scalar(*at, 8)
+            cost = CostVector(scalar, (SEARCH_LOOP + n) / 32, GUARD + SEARCH_ENTRY + n, e["peel"], e["min"], STUB if apart else size, apart,
+                              short_exit_uops=_front(0, facts, apart), **_bytes(apart, size, _copies(copied, scalar)), has_runtime_backoff=bool(more))
             params = {"loads": _list(e["loads"]), "ways": e["ways"], "fold": e["fold"], "gate": "turn", "class": e["class"], "tables": e["tables"], "set": e["set"], **tuning, **({"outline": True} if apart else {})}
             out.append(_candidate(e, "evis_seq", "state_skip", _HOOK[hook], params, cost, facts, x))
         elif e["kind"] == "bits":
             k, states = KERNELS["bits"], e["states"].split(";")
             facts = loops.facts(*at, data_exit=True, idle_bytes=_least_idle(x), states_replaced=len(states))
             apart = bool(e.get("outline")) or _outlined(facts)
-            cost = CostVector(loops.scalar(*at, k.scalar), k.per_turn, k.entry, e["peel"], _enough(e["min"], k.entry), STUB if apart else k.size, apart, short_exit_uops=e["peel"])
+            scalar = loops.scalar(*at, k.scalar)
+            cost = CostVector(scalar, k.per_turn, k.entry, e["peel"], _enough(e["min"], k.entry), STUB if apart else k.size, apart,
+                              short_exit_uops=_front(0, facts, apart), **_bytes(apart, k.size, _copies(copied, scalar)), has_runtime_backoff=bool(more))
             params = {"loads": _list(e["loads"]), **{k: e[k] for k in ("phis", "layers", "codes", "states", "fold")}, **tuning, **({"outline": True} if apart else {})}
             out.append(_candidate(e, "evis_seq", "prefix_xor", _HOOK[hook], params, cost, facts, x))
         else:
@@ -350,7 +449,7 @@ def from_pixel(path, survey=None, loops=NOTHING, measured=False):
             raise AdapterError(f"{path}: a kernel was changed: {e['formula'][:80]}")
         loop, whole = _asm_loop(e["asm"])
         terms = len(re.findall(r"\b[a-z]?\d+(?:\.\d+)?\b", e["formula"].partition(";")[2])) or 8
-        cost = CostVector(terms, loop / 16, GUARD + max(0, whole - loop) + 6, 0, e["min"], 6 * whole, True, beats_llvm_vec_measured=measured)
+        cost = CostVector(terms, loop / 16, GUARD + max(0, whole - loop) + 6, 0, e["min"], 6 * whole, True, beats_llvm_vec_measured=measured, **_bytes(True, 6 * whole))
         params = {"formula": e["formula"], "asm": e["asm"], "min": e["min"]}
         for r in rows.get(e["formula"]) or [None]:
             where = (r["function"], r.get("hook", "optimizer_early"), r["header"]) if r else ("", "optimizer_early", -1)
