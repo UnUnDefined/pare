@@ -51,8 +51,12 @@ class CostVector:
                 continue
             if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) or x < 0:
                 raise ValueError(f"{k} = {x!r}")
-        if not isinstance(self.has_runtime_backoff, bool):
-            raise ValueError(f"has_runtime_backoff = {self.has_runtime_backoff!r}")
+        for k in ("peel_turns", "min_turns"):  # numbers of turns go into the plan, which has no fractions
+            if not isinstance(getattr(self, k), int):
+                raise ValueError(f"{k} = {getattr(self, k)!r}, not a whole number")
+        for k in ("outlined", "beats_llvm_vec_measured", "has_runtime_backoff"):
+            if not isinstance(getattr(self, k), bool):
+                raise ValueError(f"{k} = {getattr(self, k)!r}, neither True nor False")
 
     @property
     def scalar(self):
@@ -94,6 +98,19 @@ class LoopFacts:
     is_leaf: bool = False            # the function calls nothing, so it has not aligned its stack for a call
     has_pgo: bool = False
 
+    def __post_init__(self):
+        for k in ("data_dependent_exit", "llvm_vectorized", "is_leaf", "has_pgo"):
+            if not isinstance(getattr(self, k), bool):
+                raise ValueError(f"{k} = {getattr(self, k)!r}, neither True nor False")
+        for k, least in (("depth", 1), ("function_loops", 0), ("tables", 0), ("max_turns", 0), ("idle_bytes", 0), ("states_replaced", 0), ("header_freq_milli", 0), ("backedge_ppm", 0)):
+            x = getattr(self, k)
+            if x is None and k not in ("depth", "function_loops", "tables"):
+                continue
+            if isinstance(x, bool) or not isinstance(x, int) or x < least:
+                raise ValueError(f"{k} = {x!r}, not a whole number from {least} on")
+        if not isinstance(self.parents, tuple) or any(isinstance(p, bool) or not isinstance(p, int) for p in self.parents):
+            raise ValueError(f"parents = {self.parents!r}, not a tuple of headers")
+
     @property
     def entry_freq_milli(self):
         """How often the loop is entered for 1000 calls of the function, or None"""
@@ -123,12 +140,21 @@ class OptCandidate:
         if (self.engine, self.kind) not in PLACES:
             raise ValueError(f"evis.plan.v1 has no place for {self.engine}:{self.kind}")
         if self.hook not in HOOKS:
-            raise ValueError(f"no such hook: {self.hook}")
+            raise ValueError(f"{self.engine}:{self.kind} {self.function}: no such hook: {self.hook}")
+        if not isinstance(self.function, str) or isinstance(self.header_block, bool) or not isinstance(self.header_block, int):
+            raise ValueError(f"{self.label}: a function that is no name, or a header that is no number")
+        if not isinstance(self.params, dict):
+            raise ValueError(f"{self.label}: params = {self.params!r:.80}, not a dict")
+        if not isinstance(self.cost, (CostVector, type(None))) or not isinstance(self.loop, (LoopFacts, type(None))):
+            raise ValueError(f"{self.label}: cost or loop is of another type")
         if not isinstance(self.proof_id, str) or not self.proof_id.strip():
             raise ValueError(f"{self.label}: not proved")
         if self.replaces and (self.cost is None or self.loop is None):
             raise ValueError(f"{self.label}: a kernel needs a cost and the facts of its loop")
-        plan_schema.canonical_json(self.params, skip_top_key=None)  # raises if the plugin would read something else
+        try:
+            plan_schema.canonical_json(self.params, skip_top_key=None)  # raises if the plugin would read something else
+        except plan_schema.PlanError as why:
+            raise plan_schema.PlanError(f"{self.label}: params{str(why).removeprefix('$')}") from why
 
     @property
     def label(self):

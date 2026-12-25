@@ -25,6 +25,8 @@ How many rounds per order. Kalibera and Jones (2013): sqrt(cost of an order / co
 `least` orders are run with `rounds` rounds, which is also the most, and the rest with what the formula says, unless `most` orders of that would not be
 enough for the target.
 """
+import fcntl
+import hashlib
 import math
 import os
 import random
@@ -45,6 +47,8 @@ def t95(df):
 def interval(values):
     """(mean, half-width of its 95% interval)"""
     n = len(values)
+    if not n:
+        raise ValueError("no values, so no mean")
     if n < 2:
         return values[0], math.inf
     return statistics.fmean(values), t95(n - 1) * statistics.stdev(values) / math.sqrt(n)
@@ -64,7 +68,7 @@ def best_rounds(within, between, order_seconds, run_seconds, most):
     """`within` and `between` are standard deviations: of one run inside an order, and of the orders."""
     if between <= 0:
         return most
-    return max(5, min(most, math.ceil(math.sqrt(max(order_seconds, 1e-9) / max(run_seconds, 1e-9)) * within / between)))
+    return min(most, max(5, math.ceil(math.sqrt(max(order_seconds, 1e-9) / max(run_seconds, 1e-9)) * within / between)))
 
 
 def compare(linkers, run, target=0.008, least=8, most=64, step=4, rounds=15, seeds=None, log=None, against=None):
@@ -72,7 +76,13 @@ def compare(linkers, run, target=0.008, least=8, most=64, step=4, rounds=15, see
     arms = list(linkers)
     if len(arms) < 2:
         raise ValueError("two arms at least")
-    seeds, against = seeds or range(1, most + 1), against or {a: arms[0] for a in arms[1:]}
+    if rounds < 2 or least < 2 or step < 1:
+        raise ValueError(f"at least two rounds, two orders and a step of one, not rounds={rounds}, least={least}, step={step}")  # one alone has no spread
+    seeds, against = range(1, most + 1) if seeds is None else list(seeds), against or {a: arms[0] for a in arms[1:]}
+    if not seeds:
+        raise ValueError(f"no orders, most={most}")
+    if unknown := sorted({*against, *against.values()} - set(arms)):
+        raise ValueError(f"no arms with these names: {unknown}")
     ratios, times, halves = {a: [] for a in against}, {a: [] for a in arms}, []
     link_cost, run_cost, runs, now, met = [], [], 0, rounds, 0
     for n, seed in enumerate(seeds, 1):
@@ -146,17 +156,19 @@ class Clock:
         p.stdout.close(), p.stderr.close()
         if p.returncode:
             raise SystemExit(f"{program} {self.name}: exit code {p.returncode} {err[-400:]}")
-        result = out.split()[1]
+        said, printed = err.split(), out.split()
+        if len(printed) < 2 or not said or not (said[0].isdigit() and said[-1].isdigit()):
+            raise SystemExit(f"{program} {self.name}: printed {out[-200:]!r} and {err[-200:]!r}, but not a result and the time of its runs")
+        result = printed[1]
         if self.expected is not None and result != self.expected:
             raise SystemExit(f"{program} {self.name}: computed {result}, expected {self.expected}")
         # one switch per 20 ms is what the kernel does for its own work
-        said = err.split()
         return (int(said[0]), int(said[-1])), usage.ru_nivcsw <= 1 + int((time.monotonic() - start) * 50)
 
     def settle(self, program, seconds=0.02, most=200):
         """Choose REPS so that one process works for about this long. Work that is long by itself is done twice, short work five times at least."""
         self.reps = 2
-        once = self(program) / 1e9
+        once = max(1, self(program)) / 1e9
         self.reps = max(2 if once > seconds else 5, min(most, round(seconds / once)))
         return self
 
@@ -186,10 +198,29 @@ class Orders:
     Paths have the same length for all arms, since the name of a program is on its stack."""
 
     def __init__(self, target, tag, folder, name="workloads", flags=("-Wl,--strip-debug",)):
-        if len(tag) != 2:
+        if len(tag) != 2 or not tag.isalnum():
             raise ValueError("a tag has two letters")
         self.target, self.tag, self.folder, self.name, self.flags = Path(target), tag, Path(folder), name, flags
         self.folder.mkdir(parents=True, exist_ok=True)
+        self.renew()
+
+    def origin(self):
+        """What the programs are linked from: which build, which objects, which flags."""
+        from pare_thinlto import builds
+        files = [(f.name, f.stat().st_size, f.stat().st_mtime_ns) for d in builds.links(self.target, self.name) for f in sorted(d.iterdir())]
+        return hashlib.sha256(repr((str(self.target.resolve()), self.name, tuple(self.flags), files)).encode()).hexdigest()
+
+    def renew(self):
+        """Throw away what was linked under this tag from another build, or from this one before it was made again. Its times would be those of old code."""
+        from pare_thinlto import builds
+        now, mark = self.origin(), self.folder / f"{self.tag}.from"
+        with open(self.folder / f"{self.tag}.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not mark.exists() or mark.read_text() != now:
+                for old in self.folder.glob(f"{self.tag}[0-9][0-9][0-9][0-9]*"):
+                    if old.name[2:].isdecimal() and not old.is_dir():
+                        old.unlink(missing_ok=True)
+                builds.write(mark, now)
 
     def path(self, seed):
         return self.folder / f"{self.tag}{seed:04}"
@@ -198,7 +229,7 @@ class Orders:
         from pare_thinlto import builds
         out = self.path(seed)
         if not out.exists():
-            part = out.with_suffix(".part")
+            part = out.with_name(f"{out.name}.{os.getpid()}")  # another process may be at the same order
             builds.relink(self.target, self.name, part, *self.flags, f"-Wl,--shuffle-sections=.text*={seed}")
             part.rename(out)
         return out

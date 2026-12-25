@@ -99,32 +99,34 @@ def main_rs(split):
 
 def source(split=SPLIT):
     """The program and its crates, exported from the pinned commits. All modes share it."""
-    w = BASE / ("source" if split == SPLIT else f"source-{split}")
-    if not (w / "bin/Cargo.lock").exists():
+    w, lock = BASE / ("source" if split == SPLIT else f"source-{split}"), rb.HERE / f"{split}.lock"
+    manifest, pinned, main = w / "bin/Cargo.toml", w / "bin/Cargo.lock", w / "bin/src/main.rs"
+    toml, program = rb.cargo_toml(split), main_rs(split)
+    if not (pinned.is_file() and manifest.is_file() and pinned.read_bytes() == lock.read_bytes() and manifest.read_text() == toml):
         shutil.rmtree(w, ignore_errors=True)
         for crate in dict.fromkeys(corpus.WORKLOADS[x]["crate"] for x in rb.workloads(split)):
             rb.export(crate, w / "src" / crate)
         (w / "bin/src").mkdir(parents=True)
-        (w / "bin/src/main.rs").write_text(main_rs(split))
-        (w / "bin/Cargo.toml").write_text(rb.cargo_toml(split))
-        shutil.copy(rb.HERE / f"{split}.lock", w / "bin/Cargo.lock")
-    if (w / "bin/src/main.rs").read_text() != main_rs(split):
-        (w / "bin/src/main.rs").write_text(main_rs(split))
+        builds.write(manifest, toml)
+        shutil.copy(lock, pinned)
+    if not main.is_file() or main.read_text() != program:
+        builds.write(main, program)
     return w
 
 
 def current(folder, made_from=None):
     """Was this build made from the program and with the options as they are now?"""
-    path = Path(folder) / "build.json"
-    return path.exists() and json.loads(path.read_text()).get("main") == (made_from or stamp())
+    record = builds.reread(Path(folder) / "build.json")
+    return isinstance(record, dict) and record.get("main") == (made_from or stamp())
+
+
+def digest(split, *options):
+    """What a build of this split is made from: the program, its crates, the options, the compiler."""
+    return hashlib.sha256("\n".join([main_rs(split), rb.cargo_toml(split), (rb.HERE / f"{split}.lock").read_text(), builds.compiler(), *options]).encode()).hexdigest()[:16]
 
 
 def stamp():
-    return hashlib.sha256((main_rs(SPLIT) + " ".join(FLAGS)).encode()).hexdigest()[:16]
-
-
-def digest(split):
-    return hashlib.sha256(main_rs(split).encode()).hexdigest()[:16]
+    return digest(SPLIT, *FLAGS, repr(builds.MODES))
 
 
 def target(mode, arm):
@@ -142,9 +144,7 @@ def update(path, key, value):
         fcntl.flock(lock, fcntl.LOCK_EX)
         known = json.loads(path.read_text()) if path.exists() else {}
         known[key] = value
-        part = path.with_suffix(".part")
-        part.write_text(json.dumps(known, indent=1))
-        part.rename(path)
+        builds.write(path, json.dumps(known, indent=1))
 
 
 def done(path, key):
@@ -174,6 +174,8 @@ def same_code(a, b):
 
 
 def build(mode, arm):
+    if arm not in ARMS:
+        raise SystemExit(f"no such arm: {arm}. There are {' '.join(ARMS)}")  # what is none of the others would be built as the placebo
     w = where(mode)
     w.mkdir(parents=True, exist_ok=True)
     src = source()
@@ -420,7 +422,9 @@ def narrow(contracts, out, hot):
                 j = here.get((c["metadata"]["module"], k))
                 if j is not None:
                     stack.append(j)
-        if keep and last:
+        if keep and not last:
+            raise SystemExit(f"{f}: no summary at its end, so the compiler was stopped in the middle of it")
+        if keep:
             (out / f.name).write_text("".join(lines[i][1] for i in sorted(keep)) + last)
             kept += len(keep)
     return kept
@@ -643,12 +647,28 @@ def slim(r):
     return r | {"ratios": {a: [round(x, 5) for x in v] for a, v in r["ratios"].items()}, "times": {a: list(map(round, v)) for a, v in r["times"].items()}}
 
 
+def check(p, a):
+    """Every name before anything is built"""
+    modes = a.mode.split(",") if a.step in ("clock", "compile") else [a.mode]
+    if unknown := [m for m in modes if m not in builds.MODES]:
+        p.error(f"no such modes: {' '.join(unknown)}. There are {' '.join(builds.MODES)}")
+    known = ARMS if a.step == "build" else rb.workloads(SPLIT) if a.step == "clock" else None
+    if a.step == "tests":
+        from pare_opt_x86 import crate_tests
+        known = (*MORE, *crate_tests.CRATES)
+    if known and (not a.rest or (unknown := [x for x in a.rest if x not in known])):
+        p.error(f"{a.step}: {'no such name: ' + ' '.join(unknown) if a.rest else 'nothing to do'}. There are {' '.join(known)}")
+    if a.step == "compile" and not (len(a.rest) == 1 and a.rest[0].isdigit()):
+        p.error("compile MODE,MODE N, with the number of the round")
+
+
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("step", choices=("build", "cover", "prove", "reach", "stopped", "plan", "count", "tests", "clock", "compile"))
     p.add_argument("mode", help="off, thin100 or thin300; for clock and compile several with a comma between them")
     p.add_argument("rest", nargs="*", help="arms, crates, workloads or the number of the round")
     a = p.parse_args(argv)
+    check(p, a)
     if a.step == "build":
         for arm in a.rest:
             build(a.mode, arm)

@@ -35,6 +35,8 @@ def data():
 
 def blocked_most(d):
     """The Train workloads with the largest share that needs a call into another crate, without LTO."""
+    if "cover" not in d["off"]:
+        raise SystemExit("no results yet: thinlto_harness.py cover off")
     w = d["off"]["cover"]["workloads"]
     return sorted(w, key=lambda n: -w[n]["stopped"]["touched"].get("other crate", 0))[:TOP]
 
@@ -43,6 +45,9 @@ def compile_(d):
     rows = []
     for m in MODES:
         r = d[m]
+        if missing := [x for x in ("build native", "build survey", "survey is native") if x not in r or "build native" not in d["off"]]:
+            print(f"{NAMES[m]}: no {', '.join(missing)} yet")
+            continue
         n = r["build native"]
         rows.append([NAMES[m], step(d["off"]["build native"]["cpu"], n["cpu"]), step(n["cpu"], r["build survey"]["cpu"]), step(n["cpu"], r["build pare"]["cpu"]) if "build pare" in r else "",
                      step(d["off"]["build native"]["text"] / 1e3, n["text"] / 1e3, 0), step(n["text"] / 1e3, r["build pare"]["text"] / 1e3, 0) if "build pare" in r else "", r["survey is native"]])
@@ -115,7 +120,7 @@ def clock(d):
 def tests(d):
     d = {m: {k[6:]: r for k, r in d[m].items() if k.startswith("tests ")} for m in MODES}
     crates = sorted({c for m in MODES for c in d[m]})
-    say = lambda r: "" if r is None else r["error"].splitlines()[0][:60] if "error" in r else f"{r['passed']} pass, {'same' if r['same'] else 'DIFFERENT'}, {r['hints']} hints, {sum(r['lowered'].values())} kernels"  # noqa: E731
+    say = lambda r: "" if r is None else (r["error"].strip() or "failed without a message").splitlines()[0][:60] if "error" in r else f"{r['passed']} pass, {'same' if r['same'] else 'DIFFERENT'}, {r['hints']} hints, {sum(r['lowered'].values())} kernels"  # noqa: E731
     table(["own tests, native against Pare", *(NAMES[m] for m in MODES)], [[c, *(say(d[m].get(c)) for m in MODES)] for c in crates])
 
 
@@ -144,6 +149,8 @@ def layout(_):
 STEPS = {"compile": compile_, "rounds": compile_rounds, "coverage": coverage, "blocked": blocked, "instructions": instructions, "clock": clock, "tests": tests, "layout": layout}
 
 if __name__ == "__main__":
+    if set(sys.argv[1:]) - set(STEPS):
+        raise SystemExit(f"no such tables: {' '.join(sorted(set(sys.argv[1:]) - set(STEPS)))}. There are {' '.join(STEPS)}")
     for name in sys.argv[1:] or STEPS:
         print(f"\n## {name}")
         STEPS[name](data())

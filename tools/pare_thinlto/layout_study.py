@@ -23,6 +23,7 @@ import argparse
 import collections
 import json
 import math
+import os
 import random
 import shutil
 import statistics
@@ -43,7 +44,7 @@ NOISY, CONTROL = ("toml", "http", "roxmltree", "url_parse", "urlencoding"), ("js
 
 
 def split_of(name):
-    split = h.corpus.WORKLOADS[name]["split"]
+    split = h.corpus.WORKLOADS.get(name, {}).get("split")
     if split not in ("train", "val"):
         raise SystemExit(f"{name} is not in Train or Val-1")
     return split
@@ -53,8 +54,13 @@ def target(split, arm):
     return OUT / split / f"target-{arm}"
 
 
+def made_from(split, arm):
+    """What a build depends on"""
+    return h.digest(split, *BASE, *FLAGS[arm], repr(builds.MODES["off"]))
+
+
 def build(split, arm):
-    row = builds.build(h.source(split) / "bin", "off", target(split, arm), (*BASE, *FLAGS[arm]), main=h.digest(split))
+    row = builds.build(h.source(split) / "bin", "off", target(split, arm), (*BASE, *FLAGS[arm]), main=made_from(split, arm))
     print(split, arm, json.dumps(row), flush=True)
 
 
@@ -66,7 +72,8 @@ def orders(split, arm):
 
     def copy(seed):
         if not same.path(seed).exists():
-            shutil.copy(one(1), same.path(seed))
+            shutil.copy(one(1), part := same.path(seed).with_name(f"{same.path(seed).name}.{os.getpid()}"))
+            part.rename(same.path(seed))
         return same.path(seed)
     return copy
 
@@ -112,17 +119,20 @@ def against(base, arm, rng):
     return {"time": ratio(everything), "time_95": bootstrap(ratio, len(a), rng), "spread": calm(everything), "spread_95": bootstrap(calm, len(a), rng)}
 
 
+def measured(name):
+    row = builds.reread(OUT / f"{name}.json")
+    if row is None:
+        raise SystemExit(f"{name} was not measured yet: layout_study.py measure {name}")
+    return row
+
+
 # -- measuring ----------------------------------------------------------------------------------------------------------------
 
 def measure(name, n, rounds):
     split, arms = split_of(name), ("A", "B", "C", "S")
     for a in "ABC":
-        if not h.current(target(split, a), h.digest(split)):
-            for old in (OUT / "orders").glob(f"{split[0]}{a}*"):
-                old.unlink()
-            for old in (OUT / "orders").glob(f"{split[0]}S*") if a == "A" else ():
-                old.unlink()
-            build(split, a)
+        if not h.current(target(split, a), made_from(split, a)):
+            build(split, a)  # `Orders` sees that what it linked before is from another build
     programs = {(a, s): orders(split, a)(s) for a in arms for s in range(1, n + 1)}
     clock = al.Clock(name, h.source(split) / "src", h.corpus.WORKLOADS[name]["result"]).settle(programs["A", 1])
     times, rng, keys = collections.defaultdict(list), random.Random(name), list(programs)
@@ -132,7 +142,7 @@ def measure(name, n, rounds):
             times[k].append(clock.both(programs[k], (k[1], r)))
     row = {"split": split, "orders": n, "rounds": rounds, "times": {a: [[t[1] for t in times[a, s]] for s in range(1, n + 1)] for a in arms},
            "cold": {a: [[t[0] for t in times[a, s]] for s in range(1, n + 1)] for a in arms}, "clock": {"runs": clock.runs, "reps": clock.reps, "repeated": clock.repeated, "kept_disturbed": clock.kept_disturbed}}
-    (OUT / f"{name}.json").write_text(json.dumps(row))
+    builds.write(OUT / f"{name}.json", json.dumps(row))
     show(name, row)
 
 
@@ -188,7 +198,7 @@ def chance(groups, values, rng, draws=2000):
 
 
 def place(name):
-    row, split, rng = json.loads((OUT / f"{name}.json").read_text()), split_of(name), random.Random(1)
+    split, row, rng = split_of(name), measured(name), random.Random(1)
     each = [al.low(t) for t in row["times"]["A"]]
     maps, out = [addresses(orders(split, "A")(s)) for s in range(1, row["orders"] + 1)], []
     for f, share in hottest(name):
@@ -198,23 +208,23 @@ def place(name):
         out.append({"function": f, "share": round(share, 1), "explains": round(100 * explained(phase, each), 1), "p": round(chance(phase, each, rng), 4),
                     "mean_by_phase": {16 * k: round(statistics.fmean(t for t, q in zip(each, phase) if q == k) / statistics.fmean(each), 4) for k in sorted(set(phase))}})
     row["where"] = out
-    (OUT / f"{name}.json").write_text(json.dumps(row))
+    builds.write(OUT / f"{name}.json", json.dumps(row))
     print(name, json.dumps(out, indent=1), flush=True)
 
 
 def stack(name, sizes=16, rounds=31):
     """One program, one order, 16 sizes of the environment, with and without random addresses."""
-    split, rng, times = split_of(name), random.Random(2), collections.defaultdict(list)
+    split, reps, rng, times = split_of(name), measured(name)["clock"]["reps"], random.Random(2), collections.defaultdict(list)
     program, src = orders(split, "A")(1), h.source(split) / "src"
-    clocks = {k: al.Clock(name, src, h.corpus.WORKLOADS[name]["result"], prefix=p, reps=json.loads((OUT / f"{name}.json").read_text())["clock"]["reps"]) for k, p in (("random", ()), ("fixed", ("setarch", "-R")))}
+    clocks = {k: al.Clock(name, src, h.corpus.WORKLOADS[name]["result"], prefix=p, reps=reps) for k, p in (("random", ()), ("fixed", ("setarch", "-R")))}
     keys = [(k, i) for k in clocks for i in range(sizes)]
     for _ in range(rounds):
         rng.shuffle(keys)
         for k, i in keys:
             times[k, i].append(clocks[k].quiet(program, 272 * i)[1])
-    row = json.loads((OUT / f"{name}.json").read_text())
+    row = measured(name)
     row["stack"] = {k: spread([times[k, i] for i in range(sizes)]) for k in clocks}
-    (OUT / f"{name}.json").write_text(json.dumps(row))
+    builds.write(OUT / f"{name}.json", json.dumps(row))
     print(name, {k: {a: round(b, 2) for a, b in v.items()} for k, v in row["stack"].items()}, flush=True)
 
 
@@ -225,6 +235,10 @@ def main(argv):
     p.add_argument("--orders", type=int, default=32)
     p.add_argument("--rounds", type=int, default=31)
     a = p.parse_args(argv)
+    if a.orders < 2 or a.rounds < 4:
+        p.error("two orders and four rounds at least, or there is no spread")
+    if a.step == "build" and (not a.rest or a.rest[0] not in ("train", "val") or not a.rest[1:] or set(a.rest[1:]) - set(FLAGS)):
+        p.error(f"build SPLIT ARM ..., with train or val and arms out of {' '.join(FLAGS)}. S is linked from A")
     if a.step == "build":
         for arm in a.rest[1:]:
             build(a.rest[0], arm)
@@ -237,7 +251,7 @@ def main(argv):
         elif a.step == "stack":
             stack(name)
         else:
-            show(name, json.loads((OUT / f"{name}.json").read_text()))
+            show(name, measured(name))
 
 
 if __name__ == "__main__":

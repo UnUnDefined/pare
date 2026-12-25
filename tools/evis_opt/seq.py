@@ -35,7 +35,7 @@ def loops_of(ctx, family, where):
     """(loops that are worth a question, (function, fingerprint, header) -> hooks) for a folder of surveys"""
     seen, listed, hooks = set(), None, {}
     for f in _context.files(where):
-        m = json.loads(f.read_text(encoding="utf-8"))
+        m = _context.read(f)
         hook = m.get("hook") or _context.EARLY
         for name, x in m["functions"].items():
             seen.add((name, hook))
@@ -95,7 +95,7 @@ def varints(ctx, survey, workers):
     """Numbers of seven bits per byte. Where they are read by a loop inside of another one, the survey names the outer one, and so does the router."""
     names = []
     for f in _context.files(survey / "seq"):
-        m = json.loads(f.read_text(encoding="utf-8"))
+        m = _context.read(f)
         hook = m.get("hook") or _context.EARLY
         names += [at for name, some in m.get("varint", {}).items() for x in some if not x.get("why") and ctx.permits("varint", *(at := (name, hook, x["header"])))]
 

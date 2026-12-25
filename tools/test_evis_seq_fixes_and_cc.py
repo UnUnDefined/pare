@@ -399,7 +399,10 @@ class Plans(unittest.TestCase):
         self.assertEqual((len(asked), overlap(asked), {x[1] for x in asked}), (3, 0, {1}), "one worker is one planner at a time")
         os.environ["STUB_SECONDS"] = "1.5"
         _, asked, _, _ = self.go(self.surveys(*"def"), workers=6)
-        self.assertEqual((len(asked), overlap(asked), {x[1] for x in asked}), (3, 3, {2}), "six workers are three planners with two each")
+        self.assertEqual((len(asked), overlap(asked)), (3, 3), "three planners run side by side")
+        workers = {text[0]: n for text, n, *_ in asked}
+        order = sorted(zip(dc.SPLITS, "def"), key=lambda pair: -dev84.PLANNING[pair[0]])
+        self.assertEqual([workers[name] for _, name in order], [3, 2, 1], "the longest split gets the most workers")
 
     def test_3_only_what_changed_is_planned_again(self):
         self.go(self.surveys(*"abc"))

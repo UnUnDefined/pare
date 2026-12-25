@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -21,10 +22,27 @@ CALLERS = ("call_small", "call_copied_only", "call_copied_only_again", "call_med
 
 
 def fixture(folder):
-    if not folder.exists():
-        shutil.copytree(builds.HERE / "fixture", folder)
-        subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=folder / "caller", check=True, capture_output=True)
+    lock = folder / "caller/Cargo.lock"
+    if not lock.is_file():
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
+            part = Path(tmp) / "fixture"
+            shutil.copytree(builds.HERE / "fixture", part)
+            r = subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=part / "caller", capture_output=True, text=True)
+            if r.returncode:
+                raise SystemExit(f"{folder}: no lock file\n{r.stderr[-2000:]}")
+            try:
+                part.rename(folder)
+            except OSError:
+                if not lock.is_file():  # another builder may have published the complete fixture first
+                    raise
     return folder / "caller"
+
+
+def label(flag):
+    """`-Cllvm-args=-import-instr-limit=100` is import-instr-limit100. A flag without a value is itself."""
+    *_, name, value = ("", *flag.rsplit("=", 2))
+    return (name.strip("-") + value).replace("/", "_")
 
 
 def observe(mode, extra=(), jobs=1):
@@ -39,7 +57,7 @@ def observe(mode, extra=(), jobs=1):
 
 def observed(mode, extra, jobs):
     """{hooks: what each hook saw, contracts: {caller: state}, output: what the program printed}"""
-    w = builds.OUT / "hooks" / "-".join((f"{mode}-j{jobs}", *(x.rsplit("=", 2)[-2].strip("-") + x.rsplit("=", 1)[-1] for x in extra)))
+    w = builds.OUT / "hooks" / "-".join((f"{mode}-j{jobs}", *map(label, extra)))
     shutil.rmtree(w, ignore_errors=True)
     for x in ("contracts", "survey", "record"):
         (w / x).mkdir(parents=True)
@@ -83,11 +101,13 @@ def show(r):
 
 
 def main(argv):
+    if unknown := [x for x in argv if x.split(",")[0] not in builds.MODES]:
+        raise SystemExit(f"no such modes: {' '.join(unknown)}. There are {' '.join(builds.MODES)}")
     for mode in argv or ["off", "thin", "thin100", "thin300", "fat", "release"]:
         mode, *extra = mode.split(",")
         r = observe(mode, tuple(extra))
         show(r)
-        (builds.OUT / "hooks" / f"{Path(r['mode'] + ''.join(extra).replace('/', '_')).name}.json").write_text(json.dumps(r, indent=1))
+        builds.write(builds.OUT / "hooks" / f"{Path(r['mode'] + ''.join(extra).replace('/', '_')).name}.json", json.dumps(r, indent=1))
 
 
 if __name__ == "__main__":

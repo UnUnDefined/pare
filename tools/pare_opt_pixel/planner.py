@@ -29,7 +29,7 @@ if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 from pare_opt_pixel import codegen, proofs, refit  # noqa: E402
-from pare_x86_core import solver  # noqa: E402
+from pare_x86_core import cache, solver  # noqa: E402
 
 PLAIN = "nothing is rounded or clamped"
 CACHE = ROOT / "target/pare-x86-pixel/proofs"
@@ -37,8 +37,8 @@ CACHE = ROOT / "target/pare-x86-pixel/proofs"
 
 def plugin():
     r = subprocess.run(["bash", ROOT / "llvm-plugin/build_x86_pixel.sh"], capture_output=True, text=True)
-    if r.returncode:
-        raise SystemExit(r.stderr[-4000:])
+    if r.returncode or not Path(r.stdout.strip()).is_file():
+        raise SystemExit(f"build_x86_pixel.sh made no plugin\n{r.stdout[-400:]}\n{r.stderr[-4000:]}")
     return r.stdout.strip()
 
 
@@ -54,8 +54,6 @@ def kernel(text):
     """(code, None) or (None, why there is no kernel)"""
     try:
         k = refit.parse_kernel(text)
-        if str(k) != text:
-            return None, f"the plugin spells this formula differently: {k}"
         if not computes(k):
             return None, PLAIN
         return codegen.generate(refit.refit(k)), None
@@ -119,7 +117,7 @@ def make(formulas, path=None, cpu=None):
         left.update({e["formula"]: got[e["formula"]]["why"] for e in entries if not got[e["formula"]]["least"]})
         entries = [entry(e["formula"], e["asm"], e["proof"], got[e["formula"]]["least"]) for e in entries if got[e["formula"]]["least"]]
     if path:
-        Path(path).write_text(json.dumps({"version": 1, "kernels": entries}, indent=1))
+        cache.publish(Path(path), json.dumps({"version": 1, "kernels": entries}, indent=1).encode())
     return entries, left
 
 
@@ -131,6 +129,8 @@ def main(argv):
     a.add_argument("--cpu", default="native", help="the -Ctarget-cpu of the build")
     a.add_argument("--all", action="store_true", help="every proved kernel, also those that are slower than LLVM's code")
     a = a.parse_args(argv)
+    if not Path(a.survey).exists():  # a build without a single loop writes none
+        print(f"there is no {a.survey}, so there are no loops", file=sys.stderr)
     rows = read(a.survey)
     entries, left = make([r["formula"] for r in rows if r["formula"]], a.plan, None if a.all else a.cpu)
     print(f"{len(rows)} loops, {sum(bool(r['formula']) for r in rows)} with a formula, {len(entries)} kernels")

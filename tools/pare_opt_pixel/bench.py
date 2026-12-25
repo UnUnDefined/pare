@@ -139,7 +139,10 @@ def decoder(what, arm, cpu):
     def build(folder, flags, env):
         extern = []
         for x, edition in NEEDS[what].items():
-            source, = Path.home().glob(f".cargo/registry/src/*/{x}/src/lib.rs")
+            found = sorted(Path.home().glob(f".cargo/registry/src/*/{x}/src/lib.rs"))  # the same in every registry
+            if not found:
+                raise SystemExit(f"{x} is not in Cargo's registry on this machine")
+            source = found[0]
             part = x.rsplit("-", 1)[0].replace("-", "_")
             extern += ["--extern", f"{part}={rustc(source, folder / f'lib{part}.rlib', '--crate-type=rlib', f'--crate-name={part}', f'--edition={edition}', '--cfg', 'feature="std"', cpu=cpu)}"]
         rustc(sources(what) / "src/lib.rs", folder / f"lib{name}.rlib", "--crate-type=rlib", f"--crate-name={name}", *extern, *FEATURES[what]["pixel" if arm == "tuned" else arm], *flags, cpu=cpu, env=env)

@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
 from pare_opt_pixel import bench, planner  # noqa: E402
+from pare_x86_core import cache  # noqa: E402
 
 OUT = bench.OUT / "census"
 MEDIA = "jpeg-decoder image-webp image-gif qoi bmp hound claxon exrs tiny-skia fdeflate".split()
@@ -25,9 +26,9 @@ MEDIA = "jpeg-decoder image-webp image-gif qoi bmp hound claxon exrs tiny-skia f
 
 def survey(crate):
     """(rows of the crate itself, why it did not build)"""
-    entry = bench.corpus.CRATES[crate]
-    if entry["split"] not in ("train", "val"):
-        raise SystemExit(f"{crate} is in {entry['split']}")
+    entry = bench.corpus.CRATES.get(crate)
+    if entry is None or entry["split"] not in ("train", "val"):
+        raise SystemExit(f"{crate} is not in Train or Val-1")
     w = OUT / crate
     file = w / "survey.jsonl"
     shutil.rmtree(w, ignore_errors=True)
@@ -62,8 +63,9 @@ def main(argv):
         for f, k in x["other"].items():
             print("     no kernel:", k, "\n         ", f)
         print("     left:", x["why none"])
-    old = json.loads((OUT / "census.json").read_text()) if (OUT / "census.json").exists() else {}
-    (OUT / "census.json").write_text(json.dumps({**old, **out}, indent=1))
+    with cache.locked(OUT / "census.json"):
+        old = json.loads((OUT / "census.json").read_text()) if (OUT / "census.json").exists() else {}
+        cache.publish(OUT / "census.json", json.dumps({**old, **out}, indent=1).encode())
 
 
 if __name__ == "__main__":

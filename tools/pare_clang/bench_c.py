@@ -14,6 +14,7 @@ import ctypes
 import functools
 import json
 import math
+import os
 import random
 import shutil
 import statistics
@@ -28,6 +29,7 @@ if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 from pare_clang import driver  # noqa: E402
+from pare_x86_core import cache  # noqa: E402
 
 OUT = driver.OUT / "bench"
 HERE = Path(__file__).resolve().parent / "workloads"
@@ -143,11 +145,17 @@ def sources():
     return {**{f: HERE / f for f in OWN}, **{f: where / f for f in LIBRARIES}}, where
 
 
+def chosen(files):
+    """All files, or those that were named"""
+    if unknown := set(files) - {*OWN, *LIBRARIES}:
+        raise SystemExit(f"no such files: {' '.join(sorted(unknown))}. There are {' '.join((*OWN, *LIBRARIES))}")
+    return [f for f in (*OWN, *LIBRARIES) if not files or f in files]
+
+
 def build(files=()):
+    files = chosen(files)
     all_, where = sources()
-    for f, source in all_.items():
-        if files and f not in files:
-            continue
+    for f, source in ((f, all_[f]) for f in files):
         stem = f.replace(".", "_")
         for arm, (compiler, flags) in ARMS.items():
             if arm == "by hand":
@@ -175,11 +183,14 @@ def linker():
     """clang wants lld under the name ld.lld. It is in the same archive as `opt`."""
     d = OUT / "ld"
     d.mkdir(parents=True, exist_ok=True)
-    if not (d / "ld.lld").exists():
+    if not (d / "ld.lld").exists():  # not there, or a link to an archive that is gone
         found = next((p for p in (driver.llvm() / "lld", driver.llvm() / "rust-lld", driver.llvm() / "ld.lld") if p.exists()), None)
         if found is None:
             raise driver.Failed("no lld next to opt")
-        (d / "ld.lld").symlink_to(found)
+        new = d / f"ld.lld.{os.getpid()}"
+        new.unlink(missing_ok=True)
+        new.symlink_to(found)
+        new.replace(d / "ld.lld")
     return (f"-B{d}", "-fuse-ld=lld")
 
 
@@ -211,14 +222,17 @@ def time_all(seeds=7, rounds=2, microseconds=2500):
             r = subprocess.run(["taskset", "-c", "0", programs[arm, seed], jobs], capture_output=True, text=True)
             if r.returncode:
                 raise driver.Failed(f"{arm} seed {seed} ended with {r.returncode} {r.stderr[-500:]}")
-            for (name, size), line in zip(wanted, r.stdout.splitlines()):
+            rows = r.stdout.splitlines()
+            if len(rows) != len(wanted):
+                raise driver.Failed(f"{arm} seed {seed}: {len(rows)} results for {len(wanted)} inputs")
+            for (name, size), line in zip(wanted, rows):
                 _, _, ns, check = line.split()
                 key = f"{name} {size} {arm}"
                 best.setdefault(key, {})
                 best[key][seed] = min(float(ns), best[key].get(seed, math.inf))
                 if sums.setdefault((name, size), check) != check:
                     raise driver.Failed(f"{name} {size}: {arm} computes something else")
-    (OUT / "times.json").write_text(json.dumps({"seeds": seeds, "rounds": rounds, "ns": best}, indent=1))
+    cache.publish(OUT / "times.json", json.dumps({"seeds": seeds, "rounds": rounds, "ns": best}, indent=1).encode())
     print(f"{len(wanted)} inputs, {len(ARMS)} arms, {seeds} seeds: all results are the same")
 
 
@@ -265,6 +279,9 @@ def table():
                 everything[group] = rows
                 print(f"| **{group}** | | | | **{mean(x[0] for x in rows):.2f}x** | **{mean(x[1] for x in rows):.2f}x** | {mean(x[2] for x in rows):.2f}x | {mean(x[3] for x in rows):.2f}x | {f'{mean(x[4] for x in rows):.2f}x' if group == 'missing noalias' else ''} |")
         own = [x for g, rows in everything.items() if g != "libraries" for x in rows]
+        if not own:
+            print(f"nothing of our own was measured on {size} inputs")
+            continue
         print(f"| **all of our own** | | | | **{mean(x[0] for x in own):.2f}x** | **{mean(x[1] for x in own):.2f}x** | {mean(x[2] for x in own):.2f}x | {mean(x[3] for x in own):.2f}x | |")
     print_laws()
 
@@ -272,9 +289,7 @@ def table():
 # -- layer 1 ------------------------------------------------------------------------------------------------------------------
 
 def laws(files=()):
-    for f in (*OWN, *LIBRARIES):
-        if files and f not in files:
-            continue
+    for f in chosen(files):
         rows = [x for x in driver.laws(OUT / "work/pare" / f.replace(".", "_") / "contracts-a") if ".pare." not in x["symbol"]]
         (OUT / "laws").mkdir(exist_ok=True)
         (OUT / "laws" / f"{f}.json").write_text(json.dumps(rows, indent=1))
@@ -284,9 +299,7 @@ def laws(files=()):
 def hints(files=()):
     """How much of layer 2A there would be: facts for libpare_hints.so, proved about these files. It was made for the panics of Rust."""
     from pare_opt_hints import planner
-    for f in (*OWN, *LIBRARIES):
-        if files and f not in files:
-            continue
+    for f in chosen(files):
         work = OUT / "work/pare" / f.replace(".", "_")
         contracts, record = driver.folder(work / "contracts-h"), driver.folder(work / "record")
         driver.opt(work / "raw.ll", work / "record.ll", "contract", "hints", PARE_HINTS_RECORD=record, **driver.contract_env(contracts))

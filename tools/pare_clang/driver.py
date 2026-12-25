@@ -17,6 +17,7 @@ import argparse
 import collections
 import ctypes
 import functools
+import hashlib
 import json
 import os
 import re
@@ -53,7 +54,10 @@ def run(*command, **env):
 
 
 def script(*command):
-    return run("bash", *command).stdout.strip().splitlines()[-1]
+    said = run("bash", *command).stdout.strip().splitlines()
+    if not said:
+        raise Failed(f"{' '.join(map(str, command))} did not say where its result is")
+    return said[-1]
 
 
 @functools.lru_cache(None)
@@ -217,6 +221,12 @@ def laws(contracts, budget=20, kinds=("loop",)):
 EXPLAINED = set(census.EXPLAINED)
 
 
+def place(source):
+    """The name of the work folder of a file. `a-b.c` and `a_b.c`, or two long paths with the same end, are not the same file."""
+    path = str(source.resolve())
+    return f"{re.sub(r'[^A-Za-z0-9_]', '_', path)[-70:]}_{hashlib.sha256(path.encode()).hexdigest()[:8]}"
+
+
 def main(argv):
     ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE, 0
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -224,7 +234,9 @@ def main(argv):
     a.add_argument("--flags", default=" ".join(FLAGS)), a.add_argument("--scans", action="store_true"), a.add_argument("--laws", action="store_true")
     a.add_argument("--no-guard", action="store_true"), a.add_argument("--guard-all", action="store_true")
     a = a.parse_args(argv)
-    work = a.work or OUT / "files" / re.sub(r"\W", "_", str(a.source.resolve()))[-80:]
+    if not a.source.is_file():
+        raise SystemExit(f"no such file: {a.source}")
+    work = a.work or OUT / "files" / place(a.source)
     r = compile_file(a.source, work, a.flags.split(), a.scans, not a.no_guard, a.guard_all)
     for k, x in r["guards"].items():
         fast = "vectorized" if r["vectorized"]["after"].get(k.replace("#", ".pare.fast.")) else "scalar"

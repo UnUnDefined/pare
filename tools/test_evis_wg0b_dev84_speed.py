@@ -810,8 +810,11 @@ with open(log, "a") as f:
         self.assertEqual(self.go("--workers", "4")[1], [], "now all are known")
 
     def test_the_longest_first(self):
+        """The order comes from `dev84.PLANNING`, and splits that take equally long keep the order of `SPLITS`."""
+        self.assertEqual(set(dev84.PLANNING), set(dc.SPLITS))
+        order = sorted(dc.SPLITS, key=dev84.PLANNING.get, reverse=True)
         _, rows = self.go("--workers", "1")
-        self.assertEqual([s for _, _, s, *_ in rows], ["train", "train", "val", "val", "val2", "val2"])
+        self.assertEqual([s for _, _, s, *_ in rows], [s for s in order for _ in range(2)], "the two builds of a split one after the other")
         self.assertTrue(all(b[0] >= a[1] for a, b in zip(rows, rows[1:])), "one worker, one planner")
 
     def test_a_part_is_planned_from_its_packages(self):
