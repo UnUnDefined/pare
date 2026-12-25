@@ -587,8 +587,9 @@ def reductions(ctx, survey, workers):
 def later(ctx, survey, others, workers):
     """The candidates so far, and those of Wave G: turns that leave through a cold exit, and what is stored at a place that the data moves"""
     cold = surveyed_by(ctx, survey, "coldexit", "pare_opt_x86_ext.coldexit_planner", workers)
-    some = moving()
-    moved = surveyed_by(ctx, survey, "dynout", "pare_opt_x86_ext.dynout_planner", workers, lambda x: x.get("mode") in some, copies=True) if some else []
+    some, free = moving(), _context.switch("EVIS_DYNOUT_COMPACT", True)
+    moved = surveyed_by(ctx, survey, "dynout", "pare_opt_x86_ext.dynout_planner", workers, lambda x: free if branch_free(x) else x.get("mode") in some, copies=True) if some or free else []
+    moved = [steadied(c) for c in moved if c.params["dynout"]["mode"] in some or c.evidence.get("steady")]
     if cold:
         from pare_opt_x86_ext import coldexit_planner
         others = coldexit_planner.merged(others, cold)
@@ -614,12 +615,33 @@ def allowed(ctx, family, at, turn):
     return any(isinstance(b, dict) for b in (turn or {}).get("blocks", ())) and not ctx.refused(*at)
 
 
+STEADY_LEAST = 64  # turns of a filter without a branch from which its kernel is no loss. LLVM makes one turn of such a loop take one cycle. Measured for 8 and 32 bits: 0.86x and
+# 0.78x for 16 turns, 1.02x and 1.23x for 64, 1.18x and 1.57x for 1024, and the same whatever data keeps
+
+
+def branch_free(x):
+    """May this loop of the survey be one that puts what it keeps side by side without a branch (`*out = x; out += keep`)? Then it takes the same time whether data keeps one element in
+    twenty or all of them, and so does the kernel. `arbiter.blind` protects loops with an `if`, which are fast if data keeps little, when the kernel is not. Two kinds: offsets of one
+    byte that go to a buffer on the stack, which the plugin takes for a partition with one output, and loops that store in every turn. Of these the planner looks at the contract, and
+    only a loop of a single block is `steady` for it."""
+    about = x.get("about") or {}
+    return x.get("mode") == "partition" and bool(about.get("own")) or x.get("mode") == "compact" and about.get("scribbles") is True
+
+
+def steadied(c):
+    """What the arbiter is told of a kernel for a loop without a branch. There is nothing to notice while it runs, and the only word that the arbiter has for that is `has_runtime_backoff`"""
+    if not c.evidence.get("steady"):
+        return c
+    return dataclasses.replace(c, cost=dataclasses.replace(c.cost, has_runtime_backoff=True, min_turns=max(c.cost.min_turns, STEADY_LEAST)))
+
+
 def moving():
     """The kinds of loops with a cursor that are planned. Set to 0 or 1:
 
       EVIS_DYNOUT_COMPACT   (0)  elements that are kept go next to each other. 13 times as fast if data keeps half of them, and 0.76 to 0.86 times if it keeps one in
                                  twenty, which nobody knows beforehand. So the arbiter takes only a kernel that finds out by itself (`has_runtime_backoff`), and
-                                 the planner has none yet: the switch alone changes no plan. `walked` still offers its own kernel for such a loop
+                                 the planner has none yet: the switch alone changes no plan. `walked` still offers its own kernel for such a loop.
+                                 Loops without a branch (`branch_free`) are no gamble, so `later` plans those unless this is 0. They are not in this list
       EVIS_DYNOUT_COPIES    (0)  copies of areas that may overlap, and texts in which some elements become several (escapes). The last ones lose about 10% if every
                                  tenth element is unusual, and keep count of that
       EVIS_DYNOUT_BLOCKS    (0)  blocks that a loop copies with memcpy or memmove, 16 to 31 bytes in place. Any other length pays for the question and then for the call

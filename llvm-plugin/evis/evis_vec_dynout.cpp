@@ -38,6 +38,7 @@
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/InlineAsm.h"
@@ -74,8 +75,11 @@ constexpr unsigned MostStreams = 3; // areas that are read: a sample has six arg
 constexpr unsigned MostWays = 64;   // ways through a turn
 constexpr unsigned MostGrowth = 4;  // elements that a turn writes
 constexpr unsigned Four = 4;        // steps of a partition at once: 16 masks
+constexpr unsigned Eight = 8;       // or 256 masks, where a step only writes if its element stays: `writeEight`
+constexpr unsigned FewestLifted = 16; // turns that a loop has to be able to make before some of them are made at once. The arbiter wants as many
 constexpr unsigned MostSteps = 16;  // steps of a partition that count for one cursor, in one turn
 constexpr unsigned MostTargets = 4; // outputs of a partition
+constexpr uint64_t MostSaved = 256; // bytes of a buffer that is copied in front of a loop: `Private`
 constexpr uint64_t MostTurns = uint64_t(1) << 55; // and its last turn. All that two areas of a partition get in so many turns is less than 2^64 bytes
 
 // Copies rsi[0 .. rdx) to rdi, rdx >= 4. Every store lies inside rdi[0 .. rdx). Right if rdi - rsi is 0 or, unsigned, at least rdx. This is kParserCopy of
@@ -205,9 +209,11 @@ struct Walker {
     return X;
   }
 
-  // Every way from the header back to it, and the number of the first fork.
-  End walk(ArrayRef<N> Begin) {
+  // Every way from the header back to it, and the number of the first fork. `Before`: what the turns in front of this one did, if several of them are one.
+  End walk(ArrayRef<N> Begin, const Way *Before = nullptr) {
     Path P;
+    if (Before)
+      P.Does = *Before;
     for (auto [X, Y] : zip_equal(L.getHeader()->phis(), Begin))
       P.Env[&X] = Y;
     return go(L.getHeader(), nullptr, std::move(P));
@@ -626,7 +632,7 @@ struct Room { // a condition about cursors, in units
 };
 struct Stream { // an area that is read
   N Root;
-  int64_t Stride, Lo, Hi; // a turn reads bytes Lo to Hi, seen from Root + Stride * turn
+  int64_t Stride, Lo, Hi; // a turn reads bytes Lo to Hi, seen from Root + Stride * turn. Stride 0, in a partition: every turn reads the same bytes again
   bool Ask;               // does the program have to ask how it lies to the output?
 };
 struct Element {
@@ -645,11 +651,16 @@ struct Target { // an output: elements side by side from Root on
   unsigned Size;          // bytes of an element
   N Root;
   SmallVector<N, 8> Vals; // what each step writes, whether it stays or not
+  bool Tight = false;     // a step writes only if it stays: *(bit ? a++ : b++) = x
+  bool Over = false;      // eight bytes are stored at once, whatever stays. What lies behind the last element is put back when the loop is done: `Private`
+  bool Index = false;     // with Over: step k writes what the first step does and k more, and the next turn eight more than this one. So a row of the table and a sum are all it takes
 };
 struct Carried { // a phi of the header: + Always + Unit * how many bits of the group are 1
   PHINode *P;
   APInt Always, Unit;
-  int Group; // -1: Unit is 0
+  int Group; // -1: Unit is 0. -2: it is calculated from what the others end the turn with, and nothing else looks at it
+  APInt Once = APInt(); // what one turn of the loop adds. Always, unless several turns are one
+  N Next = nullptr, Form = nullptr; // Group -2: what it ends the turn with, and the same with `Op::Start` of a phi for what that one ends with
 };
 struct Pair { // two areas, of which at least the first is written
   enum KindT : uint8_t { Apart, Behind } How; // no byte in common, or the output runs behind the input that its elements come from
@@ -657,6 +668,12 @@ struct Pair { // two areas, of which at least the first is written
   bool Read; // the second one is stream With, else target With
   unsigned With;
   bool Ask;
+  unsigned Spare = 0; // Apart, and the second one is read again and again: the last steps of a turn, which come behind the last read. In the last turn nobody looks at what they write
+};
+struct Private { // a small buffer on the stack whose address never leaves the function: a pointer that is not made of it leads somewhere else
+  AllocaInst *A = nullptr;
+  uint64_t Size = 0;
+  SmallPtrSet<const Value *, 32> Mine; // the pointers that are made of it
 };
 
 } // namespace
@@ -686,7 +703,10 @@ struct PreparedDynOut { // what is known about one loop. Points into the functio
   SmallVector<Pair, 16> Pairs;
   SmallVector<std::pair<unsigned, unsigned>, 16> Order; // the stores of a turn as the program does them: target, step
   SmallVector<N, 4> Free;                               // these are 0 whenever a turn begins
+  unsigned Lift = 1;                                    // so many turns of the loop are one turn of all this. `More` and `Carried::Once` are about a single one
+  unsigned Wide = Four;                                 // steps that a vector holds
   std::optional<Guard> More;                            // the loop goes on behind a turn that begins like this
+  std::optional<Private> Own;                           // where the output lies that has `Over`
   DenseMap<N, std::pair<unsigned, int64_t>> Where; // load -> stream, offset
   MapVector<Value *, N> Outer;
   DenseMap<N, unsigned> Listed; // numbers in Text
@@ -695,14 +715,14 @@ struct PreparedDynOut { // what is known about one loop. Points into the functio
   bool asks() const { return How == Mode::Expand && !When->isConst(); }
   unsigned element() const { return unsigned(Stride); }
   bool fits(unsigned W) const;
-  bool understand(LoopSite &S, bool Cut); // Cut: is it a partition? Otherwise: is it anything else?
+  bool understand(LoopSite &S, unsigned Cut); // Cut: is it a partition, with so many turns as one? 0: is it anything else?
   json::Object describe(function_ref<json::Value(const Value *)> Names, bool Keep);
 
 private:
   bool compact(LoopSite &S, Walker &W, unsigned First, ArrayRef<N> Begin, ArrayRef<unsigned> Open);
   bool expand(LoopSite &S, Walker &W, unsigned First, ArrayRef<N> Begin, ArrayRef<unsigned> Open);
   bool copy(LoopSite &S);
-  std::optional<bool> partition(LoopSite &S);
+  std::optional<bool> partition(LoopSite &S, unsigned Turns);
   bool reads(LoopSite &S, N X, SmallPtrSetImpl<N> &Seen);
   bool guards(LoopSite &S, const Walker &W, ArrayRef<N> Begin, ArrayRef<unsigned> Open);
   bool memory(LoopSite &S, const Walker &W);
@@ -986,8 +1006,15 @@ bool PreparedDynOut::copy(LoopSite &S) {
 // output are: the elements that stay, side by side, and behind them the last element of all if that one does not stay. Four steps at once read all of their elements first,
 // make a mask of the four bits, and write exactly these bytes: a table of 16 rows says which element goes where, and which places are written at all.
 //
+// Or a step writes its element to one place, and that is the end of one output or of the other: *(x < pivot ? a++ : b++) = x. LLVM makes one store of it, to an address that is
+// a `select`. That is taken for two stores, each of which happens only if the element stays there (`Target::Tight`), and then no byte behind the elements that stay is written.
+//
+// What the elements are compared with may lie in memory and be read again for each of them, since a store might change it. The question in front makes sure that none does. Such an
+// area is a stream that does not move. The very last store of the loop comes behind the last read, and may go there (`Pair::Spare`): sorts keep the pivot behind the elements.
+//
 // THE REWRITE is another one than for the other kinds. One turn of the loop stays one turn, with the same exit, so that no turns are left over. In front of the loop stands
-// one question for all turns, and who does not pass goes to an untouched copy of the loop.
+// one question for all turns, and who does not pass goes to an untouched copy of the loop. A loop with one step, or a few, in a turn is another matter: there 4 or 8 turns
+// become one of a new loop (`Lift`), and the loop itself does what is left over, which is at least one turn.
 //
 // ALIASING. All that a turn reads is read before it writes. That is right if no store of the turn changes what a later step reads, and if two outputs have no byte in common.
 // Areas are asked to be apart for all turns together. Where an output runs behind the input of its own steps, as when a sort partitions in place, they need not be: the
@@ -1040,6 +1067,22 @@ bool tally(LeanTerms &T, N X, const APInt &K, Widen How, Tally &Out) {
       return false;
     Out.Rest.C -= K;
     return tally(T, X->A[0], -K, How, Out);
+  case Op::Select: { // bit ? 4 : 0, or bit ? p + 4 : p
+    N A = X->A[1], B = X->A[2];
+    if (X->W == 1)
+      return false;
+    if (A->isConst() && B->isConst()) {
+      auto Far = [&](N Y) { return How == Widen::Unsigned ? Y->C[0].zext(W) : Y->C[0].sextOrTrunc(W); };
+      Out.bit(X->A[0], K * (Far(A) - Far(B)));
+      Out.Rest.C += K * Far(B);
+      return true;
+    }
+    N D = T.sub(A, B);
+    if (How != Widen::No || !D->isConst())
+      return false;
+    Out.bit(X->A[0], K * D->C[0]);
+    return tally(T, B, K, How, Out);
+  }
   default: return false;
   }
 }
@@ -1053,7 +1096,7 @@ SmallVector<N, 4> operands(N Y, N A) {
   return R;
 }
 
-// Are these four the same formula about four elements? Then `Pack` makes one vector of them. What no data decides may differ by a number.
+// Are these the same formula about four elements, or eight? Then `Pack` makes one vector of them. What no data decides may differ by a number.
 bool alike(LeanTerms &T, ArrayRef<N> X) {
   N A = X[0];
   if (none_of(X, [](N Y) { return Y->Data; }))
@@ -1065,14 +1108,14 @@ bool alike(LeanTerms &T, ArrayRef<N> X) {
   for (unsigned I = A->K == Op::Sum ? 1 : 0; I < A->C.size(); ++I)
     if (!all_of(X, [&](N Y) { return Y->C[I] == A->C[I]; }))
       return false;
-  SmallVector<SmallVector<N, 4>, Four> Of;
+  SmallVector<SmallVector<N, 4>, Eight> Of;
   for (N Y : X)
     Of.push_back(operands(Y, A));
   for (unsigned I = 0; I < A->A.size(); ++I) {
     for (unsigned J = 0; J < I; ++J) // `Maker` asks for operands by what they are, and that has to be the same operand in all four
       if (A->A[I] == A->A[J] && !all_of(Of, [&](const auto &Y) { return Y[I] == Y[J]; }))
         return false;
-    SmallVector<N, Four> Y;
+    SmallVector<N, Eight> Y;
     for (const auto &Z : Of)
       Y.push_back(Z[I]);
     if (!alike(T, Y))
@@ -1087,10 +1130,20 @@ std::optional<Guard> turnsFor(LeanTerms &T, const PreparedDynOut &S) {
   for (const Carried &C : S.Phis) {
     const unsigned W = C.Always.getBitWidth();
     N Now = T.make(Op::Sym, W, {}, {}, C.P);
-    To[Now] = C.Group < 0 ? T.add(Now, T.times(T.turn(W), C.Always)) : T.make(Op::Start, W, {}, {}, C.P);
+    To[Now] = C.Group == -1 ? T.add(Now, T.times(T.turn(W), C.Once)) : T.make(Op::Start, W, {}, {}, C.P);
   }
   const Guard G{Guard::Fact, T.with(S.More->X, To), S.More->Is};
   return !G.X->isConst() && !G.X->Open && !G.X->Data && countable(T, G) ? std::optional(G) : std::nullopt;
+}
+
+// Everything that these formulas are made of
+SmallPtrSet<N, 32> below(ArrayRef<N> Some) {
+  SmallVector<N, 16> Todo(Some);
+  SmallPtrSet<N, 32> Seen;
+  while (!Todo.empty())
+    if (N X = Todo.pop_back_val(); Seen.insert(X).second)
+      append_range(Todo, X->A);
+  return Seen;
 }
 
 } // namespace
@@ -1117,14 +1170,14 @@ bool PreparedDynOut::reads(LoopSite &S, N X, SmallPtrSetImpl<N> &Seen) {
     DenseMap<N, N> Later;
     for (const Carried &C : Phis) {
       N Now = T.make(Op::Sym, C.Always.getBitWidth(), {}, {}, C.P);
-      if (C.Group < 0)
+      if (C.Group == -1)
         Later[Now] = T.add(Now, T.num(C.Always));
       else // a formula that is no number, wherever it stands
         Later[Now] = T.make(Op::Start, C.Always.getBitWidth(), {}, {}, C.P);
     }
     N Moves = T.sub(T.with(Root, Later), Root);
-    if (!Moves->isConst() || Moves->isConst(0))
-      return S.fail(Moves->isConst() ? "reads one place in every turn" : "a cursor decides about an address that is read");
+    if (!Moves->isConst())
+      return S.fail("a cursor decides about an address that is read");
     Streams.push_back({Root, Moves->C[0].getSExtValue(), Off, End, true});
     It = &Streams.back();
   }
@@ -1133,41 +1186,155 @@ bool PreparedDynOut::reads(LoopSite &S, N X, SmallPtrSetImpl<N> &Seen) {
   return true;
 }
 
-// Nothing: this is a loop of another kind. False: it is one of this kind, and S.Why says why it is left alone.
-std::optional<bool> PreparedDynOut::partition(LoopSite &S) {
+// Is the memory at P such a buffer? An address that was made a number may be compared, and numbers may be made of it that say how far something is from something else, but no
+// pointer, and it may not be stored or handed to a function. LLVM's own analyses take every such number for a way out.
+static std::optional<Private> privateRoom(Value *P, LoopSite &Site) {
+  if (auto *X = dyn_cast_or_null<PHINode>(P); X && X->getParent() == Site.L.getHeader())
+    P = X->getIncomingValueForBlock(Site.L.getLoopPredecessor());
+  auto *A = dyn_cast_or_null<AllocaInst>(P ? getUnderlyingObject(P, 4096) : nullptr);
+  if (!A || !A->isStaticAlloca() || A->getAddressSpace())
+    return std::nullopt;
+  const auto Size = A->getAllocationSize(Site.DL);
+  if (!Size || Size->isScalable() || Size->getFixedValue() < 2 * Eight || Size->getFixedValue() > MostSaved)
+    return std::nullopt;
+  Private R{A, Size->getFixedValue(), {}};
+  SmallVector<const Value *, 32> Todo{A};
+  SmallPtrSet<const Value *, 32> Seen;
+  while (!Todo.empty()) {
+    const Value *V = Todo.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    if (Seen.size() > 512)
+      return std::nullopt;
+    const bool Pointer = V->getType()->isPointerTy();
+    if (!Pointer && !V->getType()->isIntegerTy())
+      return std::nullopt;
+    if (Pointer)
+      R.Mine.insert(V);
+    for (const Use &U : V->uses()) {
+      const auto *I = dyn_cast<Instruction>(U.getUser());
+      if (!I)
+        return std::nullopt;
+      if (isa<ICmpInst, SwitchInst, ReturnInst>(I) || I->isLifetimeStartOrEnd()) // when the function returns the buffer is gone
+        continue;
+      if (isa<PHINode, SelectInst, FreezeInst>(I) || (Pointer && isa<BitCastInst, PtrToIntInst, PtrToAddrInst>(I)) || (!Pointer && isa<BinaryOperator, TruncInst, ZExtInst, SExtInst>(I))) {
+        Todo.push_back(I);
+        continue;
+      }
+      if (isa<GetElementPtrInst>(I)) { // as a number it only says how far another pointer goes, which still leads to where it came from
+        if (Pointer)
+          Todo.push_back(I);
+        continue;
+      }
+      if (const auto *C = dyn_cast<CallBase>(I)) {
+        if (Pointer && C->isDataOperand(&U) && C->isArgOperand(&U) && C->doesNotCapture(C->getArgOperandNo(&U)))
+          continue;
+        if (!Pointer && isa<MemIntrinsic>(C)) // how many bytes, or which one
+          continue;
+        const auto *K = dyn_cast<IntrinsicInst>(C);
+        if (!K || Pointer || !K->doesNotAccessMemory())
+          return std::nullopt;
+        Todo.push_back(K); // the smaller one of two numbers, and the like
+        continue;
+      }
+      if (Pointer && (isa<LoadInst>(I) || (isa<StoreInst>(I) && U.getOperandNo() == StoreInst::getPointerOperandIndex())))
+        continue;
+      return std::nullopt;
+    }
+  }
+  return R;
+}
+
+// Nothing: this is a loop of another kind. False: it is one of this kind, and S.Why says why it is left alone. `Turns`: so many turns are looked at as if they were one.
+std::optional<bool> PreparedDynOut::partition(LoopSite &S, unsigned Turns) {
   Loop &L = S.L;
   BasicBlock *H = L.getHeader();
-  if (L.getNumBlocks() != 1 || L.getExitingBlock() != H || count_if(*H, [](const Instruction &I) { return isa<StoreInst>(I); }) < int(Four))
+  if (L.getNumBlocks() != 1 || L.getExitingBlock() != H || count_if(*H, [](const Instruction &I) { return isa<StoreInst>(I); }) < (Turns > 1 ? 1 : int(Four)))
     return std::nullopt;
+  Lift = Turns;
   Walker W(T, S, /*Explained=*/true);
   W.Alone = true;
   SmallVector<N, 8> Begin;
   for (PHINode &P : H->phis())
     Begin.push_back(W.now(P));
-  if (!W.walk(Begin) || W.Ways.size() != 1)
+  SmallVector<APInt, 8> Once; // what a single turn adds to a carried value, if that is a number
+  std::optional<Way> All;
+  SmallVector<Guard, 8> Goes;
+  for (unsigned I = 0; I < Turns; ++I) {
+    const SmallVector<N, 8> Now = All ? std::move(All->Next) : Begin;
+    if (All)
+      All->Next.clear(), All->Guards.clear();
+    W.Ways.clear(), W.Forks.clear();
+    if (!W.walk(Now, All ? &*All : nullptr) || W.Ways.size() != 1)
+      return std::nullopt;
+    All = std::move(W.Ways[0]);
+    if (I)
+      continue;
+    Goes = All->Guards, Steps = All->Steps;
+    for (auto [X, Y] : zip_equal(Begin, All->Next)) {
+      Tally R(X->W);
+      const bool Ok = tally(T, T.sub(Y, X), APInt(X->W, 1), Widen::No, R);
+      Once.push_back(Ok ? R.Rest.C : APInt(X->W, 0));
+    }
+  }
+  const Way &Turn = *All;
+  if (Turns > 1 && !W.Free.empty())
     return std::nullopt;
-  const Way &Turn = W.Ways[0];
 
   // Carried values: a number is added in every turn, and one for each bit that is 1.
   SmallVector<Tally, 8> Ends;
+  SmallVector<bool, 8> Counts;
+  DenseMap<N, N> Later; // what those that data moves end with -> a name for it
   size_t Most = 0;
   for (auto [P, X, Y] : zip_equal(H->phis(), Begin, Turn.Next)) {
     Tally R(X->W);
-    if (!tally(T, T.sub(Y, X), APInt(X->W, 1), Widen::No, R) || !T.sum(R.Rest)->isConst())
-      return std::nullopt;
+    Counts.push_back(tally(T, T.sub(Y, X), APInt(X->W, 1), Widen::No, R) && T.sum(R.Rest)->isConst());
+    if (!Counts.back())
+      R = Tally(X->W);
+    if (!R.Bits.empty())
+      Later[Y] = T.make(Op::Start, X->W, {}, {}, &P);
     Most = std::max(Most, R.Bits.size());
     Ends.push_back(std::move(R));
   }
   if (Most < Four)
     return std::nullopt;
+  // Or it is calculated from where the others end: run = a == a.begin || b == b.begin ? i : run
+  SmallVector<N, 8> Forms;
+  for (auto [P, Ok, Y] : zip_equal(H->phis(), Counts, Turn.Next)) {
+    Forms.push_back(Ok ? nullptr : T.with(Y, Later));
+    if (!Ok && (!P.getType()->isIntegerTy() || Forms.back()->Data || Forms.back()->Shifts))
+      return std::nullopt;
+  }
 
-  // Stores, sorted by where they go. The step that a store belongs to is the number of bits that its address knows.
+  // Stores. One whose address is a choice between two that have nothing to do with each other is two, of which one happens.
+  struct Put {
+    N At, Val, Only; // Only: the bit that has to be `Is`, or null
+    bool Is;
+  };
+  SmallVector<Put, 16> Puts;
+  SmallVector<unsigned, 17> Before{0}; // so many of them stand for the first 0, 1, .. stores
+  for (const Store &X : Turn.Stores) {
+    Lin R = T.lin(X.At);
+    auto *Two = find_if(R.T, [&](auto &Y) { return Y.first->K == Op::Select && Y.second.isOne() && !T.sub(Y.first->A[1], Y.first->A[2])->isConst(); });
+    if (Two == R.T.end())
+      Puts.push_back({X.At, X.Val, nullptr, true});
+    else {
+      N Choice = Two->first;
+      R.T.erase(Two);
+      N Rest = T.sum(R);
+      for (bool Is : {true, false})
+        Puts.push_back({T.add(Rest, Choice->A[Is ? 1 : 2]), X.Val, Choice->A[0], Is});
+    }
+    Before.push_back(unsigned(Puts.size()));
+  }
+
+  // They are sorted by where they go. The step that a store belongs to is the number of bits that its address knows.
   struct Written {
     Tally At;
     unsigned Number;
   };
   MapVector<N, SmallVector<Written, 8>> Outs;
-  for (auto [I, X] : enumerate(Turn.Stores)) {
+  for (auto [I, X] : enumerate(Puts)) {
     Tally R(64);
     if (!tally(T, X.At, APInt(64, 1), Widen::No, R))
       return S.fail("data decides about an address that is written");
@@ -1179,7 +1346,7 @@ std::optional<bool> PreparedDynOut::partition(LoopSite &S) {
     return S.fail("writes nothing");
   if (Outs.size() > MostTargets)
     return S.fail("more outputs than are handled");
-  Order.assign(Turn.Stores.size(), {0, 0});
+  Order.assign(Puts.size(), {0, 0});
   for (auto &[Root, List] : Outs) {
     llvm::sort(List, [](const Written &X, const Written &Y) { return std::make_pair(X.At.Bits.size(), X.Number) < std::make_pair(Y.At.Bits.size(), Y.Number); });
     const unsigned Steps = unsigned(List.size());
@@ -1204,10 +1371,11 @@ std::optional<bool> PreparedDynOut::partition(LoopSite &S) {
           return S.fail("an output that does not follow its cursor");
     const APInt Unit = Kept ? K : -K;
     Target O{0, Kept, !Unit.isNegative(), unsigned(Unit.abs().getLimitedValue(64)), T.add(Root, T.num(C)), {}};
-    if (O.Size != 4 && O.Size != 8)
+    O.Tight = Puts[List[0].Number].Only != nullptr;
+    if (O.Size != 4 && O.Size != 8 && !(O.Size == 1 && O.Up && (O.Tight || Lift > 1)))
       return S.fail("elements of another size than 4 or 8 bytes");
     for (const Written &X : List) {
-      O.Vals.push_back(Turn.Stores[X.Number].Val);
+      O.Vals.push_back(Puts[X.Number].Val);
       if (O.Vals.back()->W != 8 * O.Size)
         return S.fail("elements with gaps, or on top of each other");
       Order[X.Number] = {unsigned(Targets.size()), unsigned(O.Vals.size() - 1)};
@@ -1219,24 +1387,61 @@ std::optional<bool> PreparedDynOut::partition(LoopSite &S) {
     for (auto &[X, Z] : End->Bits)
       if (!is_contained(Bits, X))
         Bits.push_back(X);
+    for (auto [X, Bit] : zip_equal(List, Bits)) { // a step that writes for some data only does so if it moves the cursor on
+      const Put &Y = Puts[X.Number];
+      const bool Not = Y.Only && Y.Only->K == Op::Not;
+      if ((Y.Only != nullptr) != O.Tight || (Y.Only && ((Not ? Y.Only->A[0] : Y.Only) != Bit || (Y.Is != Not) != Kept)))
+        return S.fail("a step that writes somewhere else than where its cursor moves on");
+    }
     auto *G = find_if(Groups, [&](const Group &X) { return X.When == Bits; });
     O.Group = unsigned(G - Groups.begin());
     if (G == Groups.end())
       Groups.push_back({Bits, false});
     Targets.push_back(std::move(O));
   }
+  if (Lift > 1 && Targets.size() < 2) { // a filter without a branch. Those that write into memory that others know are for `compact`, but for elements of 8 bytes, which it does not know
+    Target &O = Targets[0];
+    if (O.Size == 1)
+      Own = privateRoom(T.base(O.Root), S), O.Over = Own.has_value();
+    if (O.Size != 8 && !O.Over)
+      return std::nullopt;
+  }
+  // One or two steps in a turn of the program. Three of them would make 12 or 24, and nobody has seen that in a program yet
+  if (Lift > 1 && any_of(Groups, [&](const Group &G) { return G.When.size() != Lift && G.When.size() != 2 * Lift; }))
+    return std::nullopt;
   for (const Group &G : Groups)
     if (G.When.size() % Four || G.When.size() > MostSteps)
       return S.fail("not 4, 8, 12 or 16 steps in one turn");
-  for (auto [P, R] : zip_equal(H->phis(), Ends)) {
-    Carried X{&P, R.Rest.C, APInt(R.Rest.C.getBitWidth(), 0), -1};
+  for (auto [I, P] : enumerate(H->phis())) {
+    const Tally &R = Ends[I];
+    Carried X{&P, R.Rest.C, APInt(R.Rest.C.getBitWidth(), 0), -1, Once[I]};
     if (!R.Bits.empty()) {
-      auto *G = find_if(Groups, [&, &R = R](const Group &Y) { return Y.When.size() == R.Bits.size() && all_of(R.Bits, [&](auto &Z) { return is_contained(Y.When, Z.first); }); });
-      if (G == Groups.end() || !all_of(R.Bits, [&, &R = R](auto &Z) { return Z.second == R.Bits[0].second; }))
+      auto *G = find_if(Groups, [&](const Group &Y) { return Y.When.size() == R.Bits.size() && all_of(R.Bits, [&](auto &Z) { return is_contained(Y.When, Z.first); }); });
+      if (G == Groups.end() || !all_of(R.Bits, [&](auto &Z) { return Z.second == R.Bits[0].second; }))
         return S.fail("a carried value that counts something else than the steps of one output");
       X.Unit = R.Bits[0].second, X.Group = int(G - Groups.begin());
-    }
+    } else if (!Counts[I])
+      X.Group = -2, X.Next = Turn.Next[I], X.Form = Forms[I];
     Phis.push_back(std::move(X));
+  }
+  if (Own) {
+    Target &O = Targets[0];
+    if (!O.Kept) { // bits that say which elements stay, so that the number of them is what the cursor moves by
+      O.Kept = true;
+      for (N &X : Groups[0].When)
+        X = T.notOf(X);
+      for (Carried &X : Phis)
+        if (X.Group == 0)
+          X.Always += X.Unit * APInt(X.Unit.getBitWidth(), Eight), X.Unit.negate();
+    }
+    DenseMap<N, N> Then;
+    for (const Carried &X : Phis) {
+      const unsigned Bits = X.Always.getBitWidth();
+      N Now = T.make(Op::Sym, Bits, {}, {}, X.P);
+      Then[Now] = X.Group == -1 ? T.add(Now, T.num(X.Always)) : T.make(Op::Start, Bits, {}, {}, X.P);
+    }
+    N First = O.Vals[0];
+    O.Index = !First->Data && T.sub(T.with(First, Then), First)->isConst(Eight) && all_of(enumerate(O.Vals), [&](auto X) { return T.sub(X.value(), First)->isConst(X.index()); });
   }
 
   // What is read, and in which order.
@@ -1254,6 +1459,8 @@ std::optional<bool> PreparedDynOut::partition(LoopSite &S) {
       for (N X : Seen)
         if (X->K == Op::Load) {
           auto [Stream, Off] = Where.lookup(X);
+          if (!Streams[Stream].Stride)
+            continue;
           Reads[I] |= 1u << Stream;
           if (Step < 2)
             First[Step][Stream] = std::min(First[Step][Stream], Off);
@@ -1261,11 +1468,27 @@ std::optional<bool> PreparedDynOut::partition(LoopSite &S) {
     }
     if (!Reads[I])
       return S.fail("nothing that is read decides where something goes");
-    G.Reversed = First[1][countr_zero(Reads[I])] < First[0][countr_zero(Reads[I])];
+    G.Reversed = (!Own || Targets[0].Index) && First[1][countr_zero(Reads[I])] < First[0][countr_zero(Reads[I])]; // else the table for `Over` only knows the order of the steps
+  }
+  // Areas that do not move come last.
+  SmallVector<unsigned, MostStreams> Place(Streams.size());
+  SmallVector<Stream, MostStreams> Sorted;
+  for (bool Steady : {false, true})
+    for (auto [I, X] : enumerate(Streams))
+      if (!X.Stride == Steady)
+        Place[I] = unsigned(Sorted.size()), Sorted.push_back(X);
+  Streams = std::move(Sorted);
+  for (auto &Y : Where)
+    Y.second.first = Place[Y.second.first];
+  for (uint32_t &X : Reads) {
+    uint32_t Now = 0;
+    for (auto [I, J] : enumerate(Place))
+      Now |= (X >> I & 1) << J;
+    X = Now;
   }
   for (const Stream &X : Streams) {
     const uint64_t Moves = uint64_t(std::abs(X.Stride));
-    if (uint64_t(X.Hi - X.Lo) != Moves)
+    if (X.Stride ? uint64_t(X.Hi - X.Lo) != Moves : X.Hi - X.Lo > 64)
       return S.fail("a turn does not read all of what it moves on by, or more");
     SmallVector<bool, 128> Has(size_t(X.Hi - X.Lo), false);
     for (auto &[Y, At] : Where)
@@ -1274,12 +1497,17 @@ std::optional<bool> PreparedDynOut::partition(LoopSite &S) {
     if (is_contained(Has, false))
       return S.fail("bytes between the elements that the loop does not read");
   }
+  // Eight steps at once for elements of one byte, and for those of four bytes where only what stays is written, upwards. Else four.
+  const bool Bytes = any_of(Targets, [](const Target &O) { return O.Size == 1; });
+  Wide = Own || all_of(Targets, [&](const Target &O) { return O.Tight && O.Up && O.Size == (Bytes ? 1 : 4) && !Groups[O.Group].Reversed && Groups[O.Group].When.size() % Eight == 0; }) ? Eight : Four;
+  if (Bytes && Wide != Eight)
+    return S.fail("elements of one byte in another order, or of another size besides");
   auto Same = [&](const Group &G, ArrayRef<N> All) {
-    for (unsigned I = 0; I < All.size(); I += Four) {
-      const ArrayRef<N> X = All.slice(I, Four);
+    for (unsigned I = 0; I < All.size(); I += Wide) {
+      const ArrayRef<N> X = All.slice(I, Wide);
       if (!alike(T, X))
         return false;
-      // Every load of these four lies in one window of four elements
+      // Every load of these lies in one window of as many elements
       SmallVector<N, 16> Todo(X);
       DenseMap<unsigned, int64_t> Window;
       SmallPtrSet<N, 32> Seen;
@@ -1292,8 +1520,10 @@ std::optional<bool> PreparedDynOut::partition(LoopSite &S) {
           continue;
         auto [K, Off] = Where.lookup(Y);
         const Stream &Z = Streams[K];
-        const int64_t Wide = (Z.Hi - Z.Lo) / int64_t(G.When.size() / Four), At = (Off - Z.Lo) / Wide;
-        if ((Off - Z.Lo) % Wide + Y->W / 8 > Wide || Window.try_emplace(K, At).first->second != At)
+        if (!Z.Stride)
+          continue;
+        const int64_t Bytes = (Z.Hi - Z.Lo) / int64_t(G.When.size() / Wide), At = (Off - Z.Lo) / Bytes;
+        if ((Off - Z.Lo) % Bytes + Y->W / 8 > Bytes || Window.try_emplace(K, At).first->second != At)
           return false;
       }
     }
@@ -1301,7 +1531,7 @@ std::optional<bool> PreparedDynOut::partition(LoopSite &S) {
   };
   for (const Group &G : Groups) {
     for (const Stream &X : Streams)
-      if ((X.Hi - X.Lo) % int64_t(G.When.size()) || (X.Hi - X.Lo) / int64_t(G.When.size() / Four) > 64)
+      if (X.Stride && ((X.Hi - X.Lo) % int64_t(G.When.size()) || (X.Hi - X.Lo) / int64_t(G.When.size() / Wide) > 64))
         return S.fail("steps that read another number of bytes each");
     if (!Same(G, G.When))
       return S.fail("steps that decide in different ways");
@@ -1311,45 +1541,76 @@ std::optional<bool> PreparedDynOut::partition(LoopSite &S) {
       return S.fail("steps that write different things");
 
   // When does the loop end?
-  if (Turn.Guards.size() != 1 || Turn.Guards[0].Kind != Guard::Fact)
+  if (Goes.size() != 1 || Goes[0].Kind != Guard::Fact)
     return S.fail("not one way out that counts");
-  More = Turn.Guards[0];
+  More = Goes[0];
   Free.assign(W.Free.begin(), W.Free.end());
 
+  // Nobody may ask for a value that is only known when a turn is over.
+  SmallVector<N, 32> Asked{More->X};
+  append_range(Asked, Free);
+  for (const Group &G : Groups)
+    append_range(Asked, G.When);
+  for (const Target &O : Targets)
+    append_range(Asked, O.Vals), Asked.push_back(O.Root);
+  for (const Stream &X : Streams)
+    Asked.push_back(X.Root);
+  const auto Known = below(Asked);
+  for (const Carried &X : Phis)
+    if (X.Group == -2) {
+      N Now = T.make(Op::Sym, X.Always.getBitWidth(), {}, {}, X.P);
+      if (Known.contains(Now) || any_of(Phis, [&](const Carried &Y) { return Y.Form && Y.P != X.P && below({Y.Form}).contains(Now); }))
+        return S.fail("a carried value that is calculated last, and something else needs it");
+    }
+
   // Which areas may lie on top of each other?
+  if (Own && any_of(Streams, [&](const Stream &X) { return !T.base(X.Root) || Own->Mine.contains(T.base(X.Root)); }))
+    return std::nullopt; // it reads what it writes
   auto Based = [&](N X) { return T.base(X) != nullptr; };
   if (!all_of(Targets, [&](const Target &X) { return Based(X.Root); }) || !all_of(Streams, [&](const Stream &X) { return Based(X.Root); }))
     return S.fail("an address that is based on no pointer");
-  auto Unknown = [&](N X, N Y) { return !S.AA || !S.AA->isNoAlias(MemoryLocation::getBeforeOrAfter(T.base(X)), MemoryLocation::getBeforeOrAfter(T.base(Y))); };
+  auto Unknown = [&](N X, N Y) { return !Own && (!S.AA || !S.AA->isNoAlias(MemoryLocation::getBeforeOrAfter(T.base(X)), MemoryLocation::getBeforeOrAfter(T.base(Y)))); };
+  auto Stored = [&](unsigned Loads) { return ArrayRef(Order).take_front(Before[Loads]); }; // what the turn has written in front of a load
   for (auto [I, O] : enumerate(Targets)) {
     const int64_t Moves = int64_t(O.Size * O.Vals.size());
     for (auto [J, X] : enumerate(Streams)) {
       // An output may run behind the input if a step writes only where the turn does not read any more, or what is there anyway.
-      const bool Own = (Reads[O.Group] >> J & 1) && X.Stride == (O.Up ? Moves : -Moves) && Groups[O.Group].Reversed == !O.Up && all_of(Turn.After, [&, &O = O, &X = X, I = I, J = J](const std::pair<N, unsigned> &Y) {
+      const bool Runs = !Own && (Reads[O.Group] >> J & 1) && X.Stride == (O.Up ? Moves : -Moves) && Groups[O.Group].Reversed == !O.Up && all_of(Turn.After, [&, &O = O, &X = X, I = I, J = J](const std::pair<N, unsigned> &Y) {
         auto At = Where.find(Y.first);
         if (At == Where.end())
           return false;
         auto [Stream, Off] = At->second;
         const int64_t Wide = Y.first->W / 8, Ahead = O.Up ? Off - X.Lo : X.Hi - Off - Wide, Size = O.Size;
-        return Stream != J || all_of(ArrayRef(Order).take_front(Y.second), [&](auto &Z) {
+        return Stream != J || all_of(Stored(Y.second), [&](auto &Z) {
                  const int64_t Written = int64_t(Z.second) * Size; // as far as this step may be from where the turn begins
                  return Z.first != I || Ahead >= Written + Size || (Ahead == Written && O.Vals[Z.second] == Y.first);
                });
       });
-      Pairs.push_back({Own ? Pair::Behind : Pair::Apart, unsigned(I), true, unsigned(J), Unknown(O.Root, X.Root)});
+      unsigned Spare = 0;
+      if (!X.Stride) { // the steps behind the last read
+        unsigned Last = 0;
+        for (auto &[Y, Loads] : Turn.After)
+          if (auto At = Where.find(Y); At == Where.end() || At->second.first == J)
+            for (auto &Z : Stored(Loads))
+              if (Z.first == I)
+                Last = std::max(Last, Z.second + 1);
+        Spare = unsigned(O.Vals.size()) - Last;
+      }
+      const bool All = Spare == O.Vals.size(); // nothing is read behind a store, and what other turns do to it does not matter: it is read again
+      Pairs.push_back({Runs ? Pair::Behind : Pair::Apart, unsigned(I), true, unsigned(J), !All && Unknown(O.Root, X.Root), Spare});
     }
     for (unsigned J = unsigned(I) + 1; J < Targets.size(); ++J)
       Pairs.push_back({Pair::Apart, unsigned(I), false, J, Unknown(O.Root, Targets[J].Root)});
   }
   for (Stream &X : Streams)
     X.Ask = any_of(Pairs, [&](const Pair &Y) { return Y.Ask && Y.Read && &Streams[Y.With] == &X; });
-  How = Mode::Partition, Outer = W.Outer, Steps = Turn.Steps;
+  How = Mode::Partition, Outer = W.Outer;
   if (!turnsFor(T, *this))
     return S.fail("an exit whose turn cannot be computed");
   return true;
 }
 
-bool PreparedDynOut::understand(LoopSite &S, bool Cut) {
+bool PreparedDynOut::understand(LoopSite &S, unsigned Cut) {
   Loop &L = S.L;
   BasicBlock *H = L.getHeader(), *From = L.getLoopPredecessor(), *Latch = L.getLoopLatch();
   Header = H;
@@ -1380,7 +1641,7 @@ bool PreparedDynOut::understand(LoopSite &S, bool Cut) {
   if (Size > 600 || Phis > 32)
     return S.fail("a large loop");
   if (Cut)
-    return partition(S).value_or(false) && Seal();
+    return partition(S, Cut).value_or(false) && Seal();
 
   // First walk: which phis count, and which are moved by data?
   SmallVector<N, 8> Begin;
@@ -1437,16 +1698,34 @@ bool PreparedDynOut::understand(LoopSite &S, bool Cut) {
   return Seal();
 }
 
+// So many turns of a loop with one step in a turn, or two, fill a vector of 32 bytes. 0: this cannot be one
+static unsigned turnsAtOnce(const Loop &L) {
+  if (L.getNumBlocks() == 1)
+    for (const Instruction &I : *L.getHeader())
+      if (auto *X = dyn_cast<StoreInst>(&I)) {
+        const unsigned W = Walker::bits(X->getValueOperand()->getType());
+        return W == 64 ? Four : W == 8 || W == 32 ? Eight : 0;
+      }
+  return 0;
+}
+
 // What kind of loop is this? One that is nearly a partition may still be of another kind. If it is none at all, the reason is the one of the partition, if there is one.
 static std::shared_ptr<PreparedDynOut> understood(LoopSite &S) {
   std::string Why;
-  for (bool Cut : {true, false}) {
+  auto Try = [&](unsigned Cut) -> std::shared_ptr<PreparedDynOut> {
     auto R = std::make_shared<PreparedDynOut>();
-    if (R->understand(S, Cut))
+    return R->understand(S, Cut) ? R : nullptr;
+  };
+  if (auto R = Try(1))
+    return R;
+  std::swap(Why, S.Why);
+  if (const unsigned Turns = Why.empty() ? turnsAtOnce(S.L) : 0) {
+    if (auto R = Try(Turns))
       return R;
-    if (Cut)
-      std::swap(Why, S.Why);
+    S.Why.clear(); // nobody has asked for that
   }
+  if (auto R = Try(0))
+    return R;
   if (!Why.empty())
     S.Why = std::move(Why);
   return nullptr;
@@ -1477,7 +1756,7 @@ json::Object PreparedDynOut::describe(function_ref<json::Value(const Value *)> N
   auto About = [&](const Guard &G) {
     return json::Object{{"kind", G.Kind == Guard::Fact ? "fact" : G.Kind == Guard::Unsigned ? "unsigned" : "signed"}, {"node", Num(G.X)}, {"is", G.Is}};
   };
-  json::Array SlotsJ, CursorsJ, OnceJ, CountJ, RoomJ, StreamsJ, ElementsJ, Nodes;
+  json::Array SlotsJ, CursorsJ, OnceJ, CountJ, RoomJ, StreamsJ, SteadyJ, ElementsJ, Nodes;
   auto Bare = [](const APInt &X) { return toString(X, 10, false); };
   if (How == Mode::Partition) {
     json::Array GroupsJ, TargetsJ, PhisJ, PairsJ, OrderJ, FreeJ;
@@ -1487,14 +1766,38 @@ json::Object PreparedDynOut::describe(function_ref<json::Value(const Value *)> N
         R.push_back(Num(Y));
       return R;
     };
-    for (const Carried &X : Phis)
-      PhisJ.push_back(json::Object{{"phi", Place(X.P)}, {"first", Num(T.make(Op::Sym, X.Always.getBitWidth(), {}, {}, X.P))}, {"always", Bare(X.Always)}, {"unit", Bare(X.Unit)}, {"group", X.Group}});
+    for (const Carried &X : Phis) {
+      json::Object Y{{"phi", Place(X.P)}, {"first", Num(T.make(Op::Sym, X.Always.getBitWidth(), {}, {}, X.P))}, {"always", Bare(X.Always)}, {"unit", Bare(X.Unit)}, {"group", X.Group}};
+      if (X.Next)
+        Y["next"] = Num(X.Next);
+      if (Lift > 1)
+        Y["once"] = Bare(X.Once);
+      PhisJ.push_back(std::move(Y));
+    }
     for (const Group &X : Groups)
       GroupsJ.push_back(json::Object{{"when", All(X.When)}, {"reversed", X.Reversed}});
-    for (const Target &X : Targets)
-      TargetsJ.push_back(json::Object{{"group", int64_t(X.Group)}, {"kept", X.Kept}, {"up", X.Up}, {"size", int64_t(X.Size)}, {"root", Num(X.Root)}, {"vals", All(X.Vals)}});
-    for (const Pair &X : Pairs)
-      PairsJ.push_back(json::Object{{"how", X.How == Pair::Behind ? "behind" : "apart"}, {"out", int64_t(X.Out)}, {"read", X.Read}, {"with", int64_t(X.With)}, {"ask", X.Ask}});
+    for (const Target &X : Targets) {
+      json::Object Y{{"group", int64_t(X.Group)}, {"kept", X.Kept}, {"up", X.Up}, {"size", int64_t(X.Size)}, {"root", Num(X.Root)}, {"vals", All(X.Vals)}};
+      if (X.Tight)
+        Y["tight"] = true;
+      if (X.Over)
+        Y["over"] = true;
+      if (X.Index)
+        Y["index"] = true;
+      TargetsJ.push_back(std::move(Y));
+    }
+    for (const Pair &X : Pairs) {
+      json::Object Y{{"how", X.How == Pair::Behind ? "behind" : "apart"}, {"out", int64_t(X.Out)}, {"read", X.Read}, {"with", int64_t(X.With)}, {"ask", X.Ask}};
+      if (X.Spare)
+        Y["spare"] = int64_t(X.Spare);
+      PairsJ.push_back(std::move(Y));
+    }
+    if (Lift > 1)
+      O["lift"] = int64_t(Lift);
+    if (Wide != Four)
+      O["wide"] = int64_t(Wide);
+    if (Own)
+      O["own"] = int64_t(Own->Size);
     for (auto [X, Y] : this->Order)
       OrderJ.push_back(json::Array{int64_t(X), int64_t(Y)});
     O["phis"] = std::move(PhisJ), O["groups"] = std::move(GroupsJ), O["targets"] = std::move(TargetsJ), O["pairs"] = std::move(PairsJ), O["order"] = std::move(OrderJ);
@@ -1513,12 +1816,14 @@ json::Object PreparedDynOut::describe(function_ref<json::Value(const Value *)> N
     R["step"] = int64_t(X.Step), R["most"] = int64_t(X.Most);
     RoomJ.push_back(std::move(R));
   }
-  for (const Stream &X : Streams)
-    StreamsJ.push_back(json::Object{{"root", Num(X.Root)}, {"stride", X.Stride}, {"lo", X.Lo}, {"hi", X.Hi}, {"ask", X.Ask}});
+  for (const Stream &X : Streams) // for turns.py a stream is something that moves. The others are counted on behind these
+    (X.Stride ? StreamsJ : SteadyJ).push_back(json::Object{{"root", Num(X.Root)}, {"stride", X.Stride}, {"lo", X.Lo}, {"hi", X.Hi}, {"ask", X.Ask}});
   for (const Element &X : Elements)
     ElementsJ.push_back(json::Array{X.Off, Num(X.Val)});
   O["slots"] = std::move(SlotsJ), O["cursors"] = std::move(CursorsJ), O["once"] = std::move(OnceJ), O["count"] = std::move(CountJ), O["room"] = std::move(RoomJ);
   O["streams"] = std::move(StreamsJ);
+  if (!SteadyJ.empty())
+    O["steady"] = std::move(SteadyJ);
   if (How != Mode::Partition) {
     O["when"] = Num(When), O["elements"] = std::move(ElementsJ), O["scribbles"] = Scribbles, O["rereads"] = Rereads;
     O["out"] = json::Object{{"root", Num(Out)}, {"stride", Stride}};
@@ -1765,26 +2070,27 @@ Value *compactEight(IR &B, Value *V, Value *Mask, unsigned E, unsigned Half, Val
   return Count;
 }
 
-// Four steps of a partition at once, in the order of memory: what they read, decide and write.
+// Four steps of a partition at once, or eight, in the order of memory: what they read, decide and write.
 struct Pack {
-  using Lanes4 = std::array<N, Four>;
+  using Some = SmallVector<N, Eight>;
   IR &B;
   PreparedDynOut &S;
   function_ref<Value *(N)> Fixed;          // a number that no data decides
   function_ref<Value *(unsigned)> Pointer; // the root of a stream in this turn
+  const unsigned W = S.Wide;
   std::map<std::pair<unsigned, int64_t>, Value *> Read = std::map<std::pair<unsigned, int64_t>, Value *>();
-  std::map<Lanes4, Value *> Memo = std::map<Lanes4, Value *>();
+  std::map<Some, Value *> Memo = std::map<Some, Value *>();
 
-  Lanes4 lanes(const Group &G, ArrayRef<N> Steps, unsigned Chunk) const {
-    Lanes4 R;
-    for (unsigned I = 0; I < Four; ++I)
-      R[G.Reversed ? Four - 1 - I : I] = Steps[Four * Chunk + I];
+  Some lanes(const Group &G, ArrayRef<N> Steps, unsigned Chunk) const {
+    Some R(Steps.slice(W * Chunk, W));
+    if (G.Reversed)
+      std::reverse(R.begin(), R.end());
     return R;
   }
-  Value *load(const Lanes4 &X, unsigned Chunks) { // all four elements in one piece, once and frozen: who goes where and what is written have to be about the same numbers
+  Value *load(const Some &X, unsigned Chunks) { // all elements in one piece, once and frozen: who goes where and what is written have to be about the same numbers
     const auto [K, First] = S.Where.lookup(X[0]);
     const Stream &Y = S.Streams[K];
-    const int64_t Wide = (Y.Hi - Y.Lo) / Chunks, At = Y.Lo + (First - Y.Lo) / Wide * Wide;
+    const int64_t Wide = Y.Stride ? (Y.Hi - Y.Lo) / Chunks : Y.Hi - Y.Lo, At = Y.Lo + (First - Y.Lo) / Wide * Wide; // what does not move is one piece for all steps
     Value *&All = Read[{K, At}];
     if (!All)
       All = B.CreateFreeze(B.CreateAlignedLoad(FixedVectorType::get(B.getInt8Ty(), unsigned(Wide)), bytesAt(B, Pointer(K), B.getInt64(uint64_t(At))), Align(1)));
@@ -1792,25 +2098,33 @@ struct Pack {
     for (N Z : X)
       for (unsigned J = 0; J < Z->W / 8; ++J)
         Mine.push_back(int(S.Where.lookup(Z).second - At + J));
-    const bool Whole = Mine.size() == size_t(Wide) && all_of(seq(Mine.size()), [&](size_t J) { return Mine[J] == int(J); });
-    return B.CreateBitCast(Whole ? All : B.CreateShuffleVector(All, Mine), FixedVectorType::get(B.getIntNTy(X[0]->W), Four));
+    auto Taken = [&](ArrayRef<int> I) { // these bytes
+      const bool Whole = I.size() == size_t(Wide) && all_of(seq(I.size()), [&](size_t J) { return I[J] == int(J); });
+      return Whole ? All : B.CreateShuffleVector(All, I);
+    };
+    if (all_of(X, [&](N Z) { return Z == X[0]; })) // the same number for all of them
+      return B.CreateVectorSplat(W, B.CreateBitCast(Taken(ArrayRef(Mine).take_front(X[0]->W / 8)), B.getIntNTy(X[0]->W)));
+    return B.CreateBitCast(Taken(Mine), FixedVectorType::get(B.getIntNTy(X[0]->W), W));
   }
-  Value *operator()(const Lanes4 &X, unsigned Chunks) {
+  Value *operator()(const Some &X, unsigned Chunks) {
     if (auto It = Memo.find(X); It != Memo.end())
       return It->second;
     N A = X[0];
-    SmallVector<Constant *, Four> More; // what the others have more than the first one
+    SmallVector<Constant *, Eight> More; // what the others have more than the first one
     Value *V;
     if (!A->Data) {
       for (N Y : X)
         More.push_back(ConstantInt::get(B.getContext(), S.T.sub(Y, A)->C[0]));
-      V = B.CreateVectorSplat(Four, Fixed(A));
+      V = B.CreateVectorSplat(W, Fixed(A));
     } else if (A->K == Op::Load)
       V = load(X, Chunks);
     else {
-      V = Maker{B, Four, Dialect::DynOut}(A, [&](N Y) {
+      V = Maker{B, W, Dialect::DynOut}(A, [&](N Y) {
         const unsigned I = unsigned(find(A->A, Y) - A->A.begin());
-        return (*this)({Y, operands(X[1], A)[I], operands(X[2], A)[I], operands(X[3], A)[I]}, Chunks);
+        Some Z{Y};
+        for (N O : ArrayRef(X).drop_front())
+          Z.push_back(operands(O, A)[I]);
+        return (*this)(Z, Chunks);
       });
       if (A->K == Op::Sum)
         for (N Y : X)
@@ -1823,37 +2137,45 @@ struct Pack {
 };
 
 // 16 rows for the masks of four steps, whose bits are in the order of memory. In a row stand the lanes that go to each place of a vector, as operands of vpermd or vpermilps, and
-// then, all ones or zero, which places are written: those of the steps that stay, side by side, and the next one for the last step if that one does not. The first place is
-// the lowest one if the output grows upwards, and else the highest one.
+// then, all ones or zero, which places are written: those of the steps that stay, side by side, and the next one for the last step if that one does not. With `Tight` only those
+// that stay. The first place is the lowest one if the output grows upwards, and else the highest one.
 struct Row4 {
   std::array<int, Four> Lane; // -1: not written
 };
-Row4 row4(unsigned Mask, bool Kept, bool Up, bool Reversed) {
+Row4 row4(unsigned Mask, bool Kept, bool Up, bool Reversed, bool Tight) {
   Row4 R{{-1, -1, -1, -1}};
   unsigned Count = 0;
   for (unsigned Step = 0; Step < Four; ++Step) { // as the program does it: write, and move on if the bit says so
     const unsigned Lane = Reversed ? Four - 1 - Step : Step;
-    R.Lane[Up ? Count : Four - 1 - Count] = int(Lane);
-    Count += (Mask >> Lane & 1) == unsigned(Kept);
+    const bool Stays = (Mask >> Lane & 1) == unsigned(Kept);
+    if (Stays || !Tight)
+      R.Lane[Up ? Count : Four - 1 - Count] = int(Lane);
+    Count += Stays;
   }
   return R;
 }
-std::string variant(const Target &O, bool Reversed) { return (Twine(O.Size) + "_" + (O.Kept ? "yes" : "no") + (O.Up ? "up" : "down") + (Reversed ? "rev" : "fwd")).str(); }
+std::string variant(const Target &O, bool Reversed) { return (Twine(O.Size) + "_" + (O.Kept ? "yes" : "no") + (O.Up ? "up" : "down") + (Reversed ? "rev" : "fwd") + (O.Tight ? "_tight" : "") + (O.Over ? "_over" : "") + (O.Index ? "_index" : "")).str(); }
 unsigned kind(const Target &O, bool Reversed) { return unsigned(O.Kept) | unsigned(O.Up) << 1 | unsigned(Reversed) << 2; }
 // The rows of all 8 kinds, in the order of `kind`, for elements of one size: a loop that writes to four outputs needs one address for them and not four.
-GlobalVariable *places(Module &M, unsigned Size) {
+GlobalVariable *places(Module &M, unsigned Size, bool Tight) {
   const unsigned Each = Size / 4; // numbers of 32 bits for each element
   SmallVector<uint32_t, 0> All;
   for (unsigned Kind = 0; Kind < 8; ++Kind)
     for (unsigned Mask = 0; Mask < 1u << Four; ++Mask) {
-      const Row4 R = row4(Mask, Kind & 1, Kind >> 1 & 1, Kind >> 2 & 1);
+      const Row4 R = row4(Mask, Kind & 1, Kind >> 1 & 1, Kind >> 2 & 1, Tight);
       for (int Lane : R.Lane)
         for (unsigned J = 0; J < Each; ++J)
           All.push_back(Lane < 0 ? 0 : unsigned(Lane) * Each + J);
       for (int Lane : R.Lane)
         All.append(Each, Lane < 0 ? 0 : ~0u);
     }
-  return table(M, "evis.partition." + std::to_string(Size), ConstantDataArray::get(M.getContext(), All));
+  return table(M, (Tight ? "evis.partition.tight." : "evis.partition.") + std::to_string(Size), ConstantDataArray::get(M.getContext(), All));
+}
+// Eight times all ones and eight times zero: from element 8 - n on stands the mask of the first n places of a vector
+GlobalVariable *firsts(Module &M) {
+  SmallVector<uint32_t, 16> All(8, ~0u);
+  All.append(8, 0);
+  return table(M, "evis.partition.first", ConstantDataArray::get(M.getContext(), All));
 }
 
 // Four steps write to one output, at To. Exactly the bytes that the program writes: nothing behind them is touched. Returns by how many elements To moves, which is less than 0
@@ -1862,7 +2184,7 @@ Value *writeFour(IR &B, const Target &O, bool Reversed, Value *V, Value *Mask, V
   Module &M = *B.GetInsertBlock()->getModule();
   const bool Wide = O.Size == 8;
   const unsigned Bytes = Four * O.Size;
-  Value *Row = bytesAt(B, bytesAt(B, places(M, O.Size), B.CreateShl(Mask, uint64_t(Wide ? 6 : 5))), B.getInt64((kind(O, Reversed) << Four) * 2 * Bytes));
+  Value *Row = bytesAt(B, bytesAt(B, places(M, O.Size, O.Tight), B.CreateShl(Mask, uint64_t(Wide ? 6 : 5))), B.getInt64((kind(O, Reversed) << Four) * 2 * Bytes));
   auto *Dwords = FixedVectorType::get(B.getInt32Ty(), Bytes / 4);
   auto *Elements = FixedVectorType::get(B.getIntNTy(8 * O.Size), Four);
   Value *Lane = B.CreateAlignedLoad(Dwords, Row, Align(Bytes)), *Which = B.CreateAlignedLoad(Elements, bytesAt(B, Row, B.getInt64(Bytes)), Align(Bytes));
@@ -1878,19 +2200,65 @@ Value *writeFour(IR &B, const Target &O, bool Reversed, Value *V, Value *Mask, V
   return O.Up ? Moves : B.CreateNeg(Moves);
 }
 
+// 256 rows of 8 bytes: row m names the steps whose lanes m keeps, one after the other, if the first step has the highest lane. In the usual order that is what `rows` has.
+GlobalVariable *stepsBack(Module &M) {
+  SmallVector<uint8_t, 0> Bytes;
+  for (unsigned Mask = 0; Mask < 256; ++Mask) {
+    for (unsigned Step = 0; Step < 8; ++Step)
+      if (Mask >> (7 - Step) & 1)
+        Bytes.push_back(uint8_t(Step));
+    Bytes.append(8 * (Mask + 1) - Bytes.size(), 0x80);
+  }
+  return table(M, "evis.compact.steps.back", ConstantDataArray::get(M.getContext(), Bytes));
+}
+
+// The same for `Target::Index`: all bytes of V are what the first step writes
+Value *writeIndex(IR &B, bool Reversed, Value *V, Value *Mask, Value *To) {
+  Module &M = *B.GetInsertBlock()->getModule();
+  Value *Row = B.CreateAlignedLoad(V->getType(), bytesAt(B, Reversed ? stepsBack(M) : rows(M, 1), B.CreateShl(Mask, uint64_t(3))), Align(8));
+  B.CreateAlignedStore(B.CreateAdd(V, Row), To, Align(1));
+  return B.CreateUnaryIntrinsic(Intrinsic::ctpop, Mask);
+}
+Value *nextIndex(IR &B, Value *V) { return B.CreateAdd(V, ConstantInt::get(V->getType(), Eight)); }
+
+// Eight steps that go upwards in the order of memory, of which each one writes only if its element stays. Those that stay go to To, side by side, and nothing else is written.
+// With `Over` the others of the eight bytes at To are anything.
+Value *writeEight(IR &B, const Target &O, bool Reversed, Value *V, Value *Mask, Value *To, Value *Aside) {
+  if (O.Index)
+    return writeIndex(B, Reversed, V, Mask, To);
+  Module &M = *B.GetInsertBlock()->getModule();
+  Value *Mine = O.Kept ? Mask : B.CreateXor(Mask, B.getInt64(255));
+  if (O.Size == 1) {
+    SmallVector<int, 16> Wide;
+    for (int I = 0; I < 16; ++I)
+      Wide.push_back(I < 8 ? I : -1);
+    return compactEight(B, B.CreateShuffleVector(V, Wide), Mine, 1, 0, To, O.Over ? nullptr : Aside);
+  }
+  Value *Ones = B.CreateUnaryIntrinsic(Intrinsic::ctpop, Mask), *Zeros = B.CreateSub(B.getInt64(8), Ones); // both outputs need one of them and the other
+  auto *Dwords = FixedVectorType::get(B.getInt32Ty(), 8);
+  Value *Which = B.CreateAlignedLoad(Dwords, bytesAt(B, firsts(M), B.CreateShl(O.Kept ? Zeros : Ones, uint64_t(2))), Align(4));
+  V = shuffled(B, 4, V, B.CreateAlignedLoad(Dwords, bytesAt(B, rows(M, 4), B.CreateShl(Mine, uint64_t(5))), Align(32)));
+  B.CreateIntrinsic(Intrinsic::x86_avx2_maskstore_d_256, {To, Which, V});
+  return O.Kept ? Ones : Zeros;
+}
+Value *writeSteps(IR &B, const PreparedDynOut &S, const Target &O, Value *V, Value *Mask, Value *To, Value *Aside) {
+  const bool Reversed = S.Groups[O.Group].Reversed;
+  return S.Wide == Eight ? writeEight(B, O, Reversed, V, Mask, To, Aside) : writeFour(B, O, Reversed, V, Mask, To);
+}
+
 // All that a turn of a partition reads, decides and computes, before it writes anything
-struct TurnOf4 {
-  SmallVector<SmallVector<Value *, 4>, 4> Masks; // for each group and each four steps, 64 bits
+struct TurnOf {
+  SmallVector<SmallVector<Value *, 4>, 4> Masks; // for each group and each four steps, or eight, 64 bits
   SmallVector<SmallVector<Value *, 4>, 4> Vals;  // the same for each target
   SmallVector<Value *, 4> Ones;                  // for each group: how many bits are 1
 
-  TurnOf4(IR &B, PreparedDynOut &S, Pack &Do) {
+  TurnOf(IR &B, PreparedDynOut &S, Pack &Do) {
     for (const Group &G : S.Groups) {
-      const unsigned Chunks = unsigned(G.When.size() / Four);
+      const unsigned Chunks = unsigned(G.When.size() / S.Wide);
       Value *Sum = nullptr;
       Masks.emplace_back();
       for (unsigned I = 0; I < Chunks; ++I) {
-        Value *Bits = B.CreateFreeze(B.CreateBitCast(Do(Do.lanes(G, G.When, I), Chunks), B.getIntNTy(Four)));
+        Value *Bits = B.CreateFreeze(B.CreateBitCast(Do(Do.lanes(G, G.When, I), Chunks), B.getIntNTy(S.Wide)));
         Masks.back().push_back(B.CreateZExt(Bits, B.getInt64Ty()));
         Value *N1 = B.CreateUnaryIntrinsic(Intrinsic::ctpop, Masks.back().back());
         Sum = Sum ? B.CreateAdd(Sum, N1) : N1;
@@ -1899,16 +2267,27 @@ struct TurnOf4 {
     }
     for (const Target &O : S.Targets) {
       const Group &G = S.Groups[O.Group];
-      const unsigned Chunks = unsigned(G.When.size() / Four);
+      const unsigned Chunks = unsigned(G.When.size() / S.Wide);
       Vals.emplace_back();
       for (unsigned I = 0; I < Chunks; ++I)
-        Vals.back().push_back(Do(Do.lanes(G, O.Vals, I), Chunks));
+        Vals.back().push_back(Do(O.Index ? Pack::Some(Eight, O.Vals[0]) : Do.lanes(G, O.Vals, I), Chunks));
     }
   }
   // What a carried value ends the turn with
   Value *next(IR &B, const Carried &X, Value *Now) const {
     Value *By = B.CreateAdd(B.CreateMul(B.CreateZExtOrTrunc(Ones[unsigned(X.Group)], B.getIntNTy(X.Unit.getBitWidth())), ConstantInt::get(B.getContext(), X.Unit)), ConstantInt::get(B.getContext(), X.Always));
     return Now->getType()->isPointerTy() ? bytesAt(B, Now, By) : B.CreateAdd(Now, By);
+  }
+  // The same for one that is calculated from those (`Carried::Form`). `Ends`: what they end with, as a number
+  static Value *calculated(IR &B, const Carried &X, function_ref<Value *(const PHINode *)> Ends, function_ref<Value *(N)> Fixed) {
+    DenseMap<N, Value *> Memo;
+    std::function<Value *(N)> Make = [&](N Y) -> Value * {
+      if (Value *V = Memo.lookup(Y))
+        return V;
+      Value *V = Y->K == Op::Start ? Ends(cast<PHINode>(Y->V)) : Y->Open ? Maker{B, 0, Dialect::DynOut}(Y, Make) : Fixed(Y);
+      return Memo[Y] = V;
+    };
+    return Make(X.Form);
   }
 };
 
@@ -2072,15 +2451,31 @@ Value *conditions(IR &B, PreparedDynOut &S, Scalars &At, Value *Turns, const Fre
 // the condition for another one does not hold any more.
 Value *lastTurn(IR &B, PreparedDynOut &S, Scalars &At) { return turnsUntil(B, At, *turnsFor(S.T, S)); }
 
+// Does the loop end behind that turn? A number that grows by 8 until it is larger than a limit may jump from below the limit over 2^64, and then the loop goes on. So where that can
+// happen the condition is asked once more, for that turn. Null: it cannot, or the loop as it was makes the last turns and asks by itself.
+Value *endsBehind(IR &B, PreparedDynOut &S, Scalars &At, Value *Last) {
+  const Guard G = *turnsFor(S.T, S);
+  if (S.Lift > 1 || G.Kind != Guard::Fact || G.X->K == Op::Eq)
+    return nullptr;
+  auto Slow = [&](unsigned I) { return S.T.moves(G.X->A[I])->second.abs().ule(1); };
+  if (G.Is && Slow(0) && Slow(1)) // X < Y becomes false where X = Y, and there is no way around that
+    return nullptr;
+  Scalars Then{B, S.T, At.Out, Last, At.Memo};
+  Value *More = Then(G.X);
+  return G.Is ? B.CreateNot(More) : More;
+}
+
 // What has to be true once, for `Turns` turns of a partition
 Value *partitionApart(IR &B, PreparedDynOut &S, Scalars &At, Value *Turns) {
   Value *Ok = B.getTrue();
   for (N X : S.Free)
     Ok = B.CreateAnd(Ok, B.CreateICmpEQ(At(X), ConstantInt::get(B.getContext(), APInt(X->W, 0))));
   SmallDenseMap<uint64_t, Value *, 4> Sizes;
-  auto Size = [&](uint64_t Each) {
+  auto Size = [&](uint64_t Each, uint64_t Less = 0) { // Less: bytes of the last turn that do not count
     Value *&V = Sizes[Each];
-    return V ? V : V = B.CreateMul(Turns, B.getInt64(Each));
+    if (!V)
+      V = B.CreateMul(Turns, B.getInt64(Each));
+    return Less ? B.CreateSub(V, B.getInt64(Less)) : V;
   };
   auto Moves = [&](unsigned I) { return uint64_t(S.Targets[I].Size) * S.Targets[I].Vals.size(); };
   SmallVector<Value *, MostTargets> Written(S.Targets.size(), nullptr);
@@ -2110,6 +2505,16 @@ Value *partitionApart(IR &B, PreparedDynOut &S, Scalars &At, Value *Turns) {
     if (!X.Ask)
       continue;
     const Target &O = S.Targets[X.Out];
+    if (X.How == Pair::Apart && X.Read && !S.Streams[X.With].Stride) { // the bytes that every turn reads again
+      const Stream &Y = S.Streams[X.With];
+      const uint64_t Spare = uint64_t(X.Spare) * O.Size;
+      Value *Whole = Size(Moves(X.Out), Spare), *Low = Out(X.Out);
+      if (Spare && !O.Up)
+        Low = B.CreateAdd(Low, B.getInt64(Spare));
+      Value *Away = B.CreateSub(B.CreateSub(At(S.T.plus(Y.Root, Y.Lo)), Whole), Low);
+      Ok = B.CreateAnd(Ok, B.CreateICmpULE(Away, B.CreateNeg(B.CreateAdd(Whole, B.getInt64(uint64_t(Y.Hi - Y.Lo))))));
+      continue;
+    }
     if (X.How == Pair::Apart) {
       Ok = B.CreateAnd(Ok, Far(Out(X.Out), Moves(X.Out), X.Read ? In(X.With) : Out(X.With), X.Read ? uint64_t(std::abs(S.Streams[X.With].Stride)) : Moves(X.With)));
       continue;
@@ -2117,8 +2522,8 @@ Value *partitionApart(IR &B, PreparedDynOut &S, Scalars &At, Value *Turns) {
     // How far the input is ahead of the output: 0, or whole elements, and less than all around minus all that is written
     const Stream &Y = S.Streams[X.With];
     Value *Ahead = O.Up ? B.CreateSub(At(S.T.plus(Y.Root, Y.Lo)), At(O.Root)) : B.CreateSub(At(O.Root), At(S.T.plus(Y.Root, Y.Hi - int64_t(O.Size))));
-    Value *&Any = Odd[O.Size == 8];
-    Any = Any ? B.CreateOr(Any, Ahead) : Ahead;
+    if (Value *&Any = Odd[O.Size == 8]; O.Size > 1)
+      Any = Any ? B.CreateOr(Any, Ahead) : Ahead;
     Ok = B.CreateAnd(Ok, B.CreateICmpULE(Ahead, B.CreateNeg(Size(Moves(X.Out)))));
   }
   for (unsigned I = 0; I < 2; ++I)
@@ -2385,7 +2790,165 @@ void lower(PreparedDynOut &S, LoopSite &Site, unsigned W, int64_t Least, const F
   ConstantFoldTerminator(P.Test);
 }
 
-// One turn of a partition stays one turn. All that is written, and the values that count, are computed four steps at once; everything else stays as it was.
+// A turn of a partition, or as many as `Lift` says: all of it is read, then all is written. `In` knows the carried values, and what comes back is what those end the turn with that
+// data moves or that are calculated from such. `Index`: what the first step writes, if somebody keeps count of that.
+MapVector<PHINode *, Value *> emitTurn(IR &V, PreparedDynOut &S, Outside &In, Value *Aside, Value *Index = nullptr) {
+  Scalars Do{V, S.T, In};
+  auto Fixed = [&](N X) { return Do(X); };
+  auto Pointer = [&](unsigned I) { return Do.ptr(S.Streams[I].Root); };
+  Pack Lanes{V, S, Fixed, Pointer};
+  const TurnOf Turn(V, S, Lanes);
+  for (auto [I, O] : enumerate(S.Targets)) {
+    Value *To = Do.ptr(O.Root);
+    for (auto [J, X] : enumerate(Turn.Vals[I])) {
+      Value *Moves = writeSteps(V, S, O, Index ? Index : X, Turn.Masks[O.Group][J], To, Aside);
+      if (J + 1 < Turn.Vals[I].size())
+        To = bytesAt(V, To, V.CreateMul(Moves, V.getInt64(O.Size)));
+    }
+  }
+  MapVector<PHINode *, Value *> Ends;
+  for (const Carried &X : S.Phis)
+    if (X.Group >= 0)
+      Ends[X.P] = Turn.next(V, X, In.get(X.P));
+  auto Number = [&](const PHINode *P) {
+    Value *E = Ends.lookup(const_cast<PHINode *>(P));
+    return E->getType()->isPointerTy() ? V.CreatePtrToInt(E, V.getInt64Ty()) : E;
+  };
+  for (const Carried &X : S.Phis)
+    if (X.Group == -2)
+      Ends[X.P] = TurnOf::calculated(V, X, Number, Fixed);
+  return Ends;
+}
+
+// A private buffer that whole vectors are written to. Each of them is right up to where the cursor goes, and the next one begins there. Behind the cursor at the end, and in no more than
+// eight bytes, lies what the loop would not have written. So the buffer is copied in front of the loop, and these eight bytes are put back. Afterwards the loop makes at least
+// one more turn, which writes where the cursor is, so the program finds the memory as the loop alone would have left it.
+void saveRoom(IR &B, Value *Shadow, Value *Object, uint64_t Size) { B.CreateMemCpy(Shadow, Align(32), Object, Align(1), Size); }
+void putBack(IR &B, Value *Shadow, Value *Off, Value *To) { // as eight elements: some of them may be poison and others not
+  B.CreateAlignedStore(B.CreateAlignedLoad(FixedVectorType::get(B.getInt8Ty(), Eight), bytesAt(B, Shadow, Off), Align(1)), To, Align(1));
+}
+// Is there room behind the cursor for eight bytes in each of so many turns, and for eight more?
+Value *roomFor(IR &B, PreparedDynOut &S, Scalars &At, Value *Turns, Value *Object, Value *Size) {
+  Value *Used = B.CreateSub(At(S.Targets[0].Root), Object), *Need = B.CreateShl(B.CreateAdd(Turns, B.getInt64(1)), uint64_t(3));
+  return B.CreateAnd(B.CreateICmpULE(Used, Size), B.CreateICmpULE(Need, B.CreateSub(Size, Used)));
+}
+
+// Where the stores of elements of one byte go that must have no effect
+Value *asideFor(IR &B, const PreparedDynOut &S) { return any_of(S.Targets, [](const Target &O) { return O.Size == 1 && !O.Over; }) ? aside(B) : nullptr; }
+
+// `Lift` turns of a loop become one turn of a new one, which stands in front of it, as long as another turn follows. The loop does what is left, 1 to Lift turns.
+void lowerLifted(PreparedDynOut &S, LoopSite &Site, int64_t Least) {
+  Loop &L = Site.L;
+  Function &F = Site.F;
+  LLVMContext &C = F.getContext();
+  const DebugLoc Loc = L.getLoopPredecessor()->getTerminator()->getDebugLoc();
+  Untouched Plain(Site);
+  LoopGuard::markLoweredLoop(L, /*DisableVectorize=*/true, /*DisableUnroll=*/true, /*AlignBytes=*/0);
+  LoopGuard::PreheaderFork P(L, /*EveryTurn=*/false);
+  auto New = [&](const char *Name) { return BasicBlock::Create(C, Name, &F, P.Rest); };
+  BasicBlock *Ask = New("evis.ask"), *Apart = New("evis.apart"), *Enter = New("evis.enter"), *Fast = New("evis.fast"), *End = New("evis.end");
+  Instruction *Old = P.Test->getTerminator();
+  Outside Out(Old, Old, &P.At);
+  IR B(Old);
+  Out.B.SetCurrentDebugLocation(Loc), Out.Here->SetCurrentDebugLocation(Loc), B.SetCurrentDebugLocation(Loc);
+  Scalars At{B, S.T, Out};
+  for (const Carried &X : S.Phis) // the loop goes on from where the new one stops, so both have to begin with the same numbers
+    Out.get(X.P);
+  auto Unless = [&](Value *Ok, BasicBlock *Go) {
+    B.CreateCondBr(Ok, Go, Plain.Entry);
+    Plain.enter(B.GetInsertBlock(), P.At);
+    B.SetInsertPoint(Go);
+  };
+  B.SetInsertPoint(Ask);
+  Value *Last = lastTurn(B, S, At);
+  const uint64_t Fewest = uint64_t(std::max<int64_t>(Least, S.Lift + 1));
+  Unless(B.CreateICmpULE(B.CreateSub(Last, B.getInt64(Fewest - 1)), B.getInt64(MostTurns - (Fewest - 1))), Apart);
+  Value *Many = B.CreateLShr(Last, uint64_t(Log2_32(S.Lift)));
+  Value *Ok = partitionApart(B, S, At, Many), *Shadow = nullptr, *Object = nullptr;
+  if (S.Own) {
+    Object = B.CreatePtrToInt(S.Own->A, B.getInt64Ty());
+    Ok = B.CreateAnd(Ok, roomFor(B, S, At, Many, Object, B.getInt64(S.Own->Size)));
+  }
+  Unless(Ok, Enter);
+  if (S.Own) {
+    IR Entry(&*F.getEntryBlock().getFirstNonPHIOrDbgOrAlloca());
+    AllocaInst *A = Entry.CreateAlloca(ArrayType::get(B.getInt8Ty(), S.Own->Size), nullptr, "evis.shadow");
+    A->setAlignment(Align(32));
+    saveRoom(B, Shadow = A, S.Own->A, S.Own->Size);
+  }
+  Value *Aside = asideFor(B, S), *First = S.Own && S.Targets[0].Index ? B.CreateVectorSplat(Eight, At(S.Targets[0].Vals[0])) : nullptr;
+  Instruction *Front = B.CreateBr(Fast);
+
+  IR V(Fast);
+  V.SetCurrentDebugLocation(Loc);
+  Now Same;
+  SmallVector<PHINode *, 8> Mine;
+  for (const Carried &X : S.Phis) {
+    PHINode *Q = V.CreatePHI(X.P->getType(), 2);
+    Q->addIncoming(Out.get(X.P), Enter);
+    Same[X.P] = Q, Mine.push_back(Q);
+  }
+  PHINode *K = V.CreatePHI(V.getInt64Ty(), 2), *Index = First ? V.CreatePHI(First->getType(), 2, "evis.index") : nullptr;
+  K->addIncoming(Many, Enter);
+  if (Index)
+    Index->addIncoming(First, Enter);
+  Instruction *Mark = V.CreateUnreachable();
+  V.SetInsertPoint(Mark);
+  Outside In(Front, Mark, &Same);
+  In.Frozen = Out.Frozen;
+  for (const Carried &X : S.Phis)
+    In.Frozen[Same[X.P]] = Same[X.P]; // made of frozen numbers
+  In.B.SetCurrentDebugLocation(Loc), In.Here->SetCurrentDebugLocation(Loc);
+  MapVector<PHINode *, Value *> Ends = emitTurn(V, S, In, Aside, Index);
+  if (Index)
+    Index->addIncoming(nextIndex(V, Index), Fast);
+  DenseMap<PHINode *, Value *> States;
+  for (auto [X, Q] : zip_equal(S.Phis, Mine)) {
+    Value *&Next = Ends[X.P];
+    if (!Next)
+      Next = X.Always.isZero() ? Q : Q->getType()->isPointerTy() ? bytesAt(V, Q, V.getInt(X.Always)) : V.CreateAdd(Q, V.getInt(X.Always));
+    Q->addIncoming(Next, Fast);
+  }
+  Value *Left = V.CreateSub(K, V.getInt64(1));
+  K->addIncoming(Left, Fast);
+  Instruction *Latch = V.CreateCondBr(V.CreateICmpNE(Left, V.getInt64(0)), Fast, End);
+  Mark->eraseFromParent();
+  LoopGuard::markLoweredLatch(*Latch, /*DisableVectorize=*/true, /*DisableUnroll=*/true, /*AlignBytes=*/32);
+  B.SetInsertPoint(End);
+  for (const Carried &X : S.Phis) {
+    if (X.Group == -1) // known without the loop, and then the loop need not keep count of what it does not look at
+      continue;
+    PHINode *Q = B.CreatePHI(X.P->getType(), 1);
+    Q->addIncoming(Ends[X.P], Fast);
+    States[X.P] = Q;
+  }
+  for (const Carried &X : S.Phis)
+    if (X.Group == -1) {
+      Value *First = Out.get(X.P);
+      Value *By = B.CreateMul(B.CreateZExtOrTrunc(Many, B.getIntNTy(X.Always.getBitWidth())), B.getInt(X.Always));
+      States[X.P] = X.Always.isZero() ? First : moved(B, First, By);
+    }
+  if (S.Own) {
+    Instruction *Behind = B.CreateUnreachable();
+    B.SetInsertPoint(Behind);
+    Now Then;
+    for (auto &[X, V] : States)
+      Then[X] = V;
+    Outside Done(Behind, Behind, &Then);
+    Done.B.SetCurrentDebugLocation(Loc), Done.Here->SetCurrentDebugLocation(Loc);
+    for (const Carried &X : S.Phis)
+      Done.Frozen[States[X.P]] = States[X.P]; // made of frozen numbers
+    Scalars Late{B, S.T, Done};
+    N To = S.Targets[0].Root;
+    putBack(B, Shadow, B.CreateSub(Late(To), Object), Late.ptr(To));
+    Behind->eraseFromParent();
+    B.SetInsertPoint(End);
+  }
+  P.close(B.getTrue(), Ask, End, Many, Steps(), States);
+  ConstantFoldTerminator(P.Test);
+}
+
+// One turn of a partition stays one turn. All that is written, and the values that count, are computed four or eight steps at once; everything else stays as it was.
 void lowerPartition(PreparedDynOut &S, LoopSite &Site, int64_t Least) {
   Loop &L = Site.L;
   Function &F = Site.F;
@@ -2418,6 +2981,8 @@ void lowerPartition(PreparedDynOut &S, LoopSite &Site, int64_t Least) {
   B.SetInsertPoint(End);
   B.SetCurrentDebugLocation(Loc);
   Value *Ok = partitionApart(B, S, At, B.CreateAdd(Last, B.getInt64(1)));
+  if (Value *Ends = endsBehind(B, S, At, Last))
+    Ok = B.CreateAnd(Ok, Ends);
   for (auto [Where, Is, Then] : {std::tuple(Mark, Enough, Apart), std::tuple(End, Ok, H)}) {
     B.SetInsertPoint(Where);
     B.CreateCondBr(Is, Then, Plain.Entry);
@@ -2441,25 +3006,13 @@ void lowerPartition(PreparedDynOut &S, LoopSite &Site, int64_t Least) {
   In.Frozen = Out.Frozen; // one number for the question in front and for the loop
   IR V(Latch);
   V.SetCurrentDebugLocation(Loc), In.B.SetCurrentDebugLocation(Loc), In.Here->SetCurrentDebugLocation(Loc);
-  Scalars Do{V, S.T, In};
-  auto Fixed = [&](N X) { return Do(X); };
-  auto Pointer = [&](unsigned I) { return Do.ptr(S.Streams[I].Root); };
-  Pack Four4{V, S, Fixed, Pointer};
-  const TurnOf4 Turn(V, S, Four4);
-  for (auto [I, O] : enumerate(S.Targets)) {
-    Value *To = Do.ptr(O.Root);
-    for (auto [J, X] : enumerate(Turn.Vals[I])) {
-      Value *Moves = writeFour(V, O, S.Groups[O.Group].Reversed, X, Turn.Masks[O.Group][J], To);
-      if (J + 1 < Turn.Vals[I].size())
-        To = bytesAt(V, To, V.CreateMul(Moves, V.getInt64(O.Size)));
-    }
+  IR Early(Ask->getTerminator());
+  Early.SetCurrentDebugLocation(Loc);
+  for (auto &[X, Is] : emitTurn(V, S, In, asideFor(Early, S))) {
+    Value *Was = X->getIncomingValueForBlock(H);
+    X->setIncomingValueForBlock(H, Is);
+    Was->replaceUsesOutsideBlock(Is, H);
   }
-  for (const Carried &X : S.Phis)
-    if (X.Group >= 0) {
-      Value *Was = X.P->getIncomingValueForBlock(H), *Is = Turn.next(V, X, In.get(X.P));
-      X.P->setIncomingValueForBlock(H, Is);
-      Was->replaceUsesOutsideBlock(Is, H);
-    }
   for (Instruction *I : Old)
     I->eraseFromParent();
   for (Instruction &I : make_early_inc_range(reverse(*H)))
@@ -2591,9 +3144,19 @@ json::Value entrance(Module &K, PreparedDynOut &S, unsigned W, const std::string
     B.CreateRet(R);
     return json::Object{{"name", Name}, {"numbers", std::move(Nums)}, {"lanes", int64_t(W)}};
   };
-  if (S.How == Mode::Partition) { // how many turns the loop has, or 0 if the program goes to the copy of the loop
-    Value *Last = lastTurn(B, S, At), *Turns = B.CreateAdd(Last, B.getInt64(1));
+  if (S.How == Mode::Partition) { // how many turns the loop has, or the new one in front of it, or 0 if the program goes to the copy of the loop
+    Value *Last = lastTurn(B, S, At), *Turns = S.Lift > 1 ? B.CreateLShr(Last, uint64_t(Log2_32(S.Lift))) : B.CreateAdd(Last, B.getInt64(1));
     Value *Ok = B.CreateAnd(B.CreateICmpULE(Last, B.getInt64(MostTurns)), partitionApart(B, S, At, Turns));
+    if (S.Lift > 1)
+      Ok = B.CreateAnd(Ok, B.CreateICmpUGE(Last, B.getInt64(S.Lift)));
+    if (S.Own) {
+      Value *Is[2];
+      for (Value *&X : Is)
+        X = B.CreateAlignedLoad(B.getInt64Ty(), field(B, F->getArg(0), 8 * Nums.size()), Align(1)), Nums.push_back(&X == Is ? -2 : -3);
+      Ok = B.CreateAnd(Ok, roomFor(B, S, At, Turns, Is[0], Is[1]));
+    }
+    if (Value *Ends = endsBehind(B, S, At, Last))
+      Ok = B.CreateAnd(Ok, Ends);
     return Leave(B.CreateSelect(Ok, Turns, B.getInt64(0)));
   }
   Fresh Room{nullptr, nullptr};
@@ -2710,23 +3273,47 @@ json::Value emitDynOutSample(Module &K, const Function &Like, PreparedDynOut &S,
   return O;
 }
 
-// i64 f(ptr vals, ptr to, i64 mask): `writeFour` for elements that lie in `vals`. Returns by how many elements `to` moves.
-std::string emitFourSample(Module &K, const Function &Like, const Target &O, bool Reversed) {
-  const std::string Name = "pare_dynout_four_" + variant(O, Reversed) + "_" + flavour(Like);
+// i64 f(ptr vals, ptr to, i64 mask): `writeSteps` for elements that lie in `vals`. Returns by how many elements `to` moves. With `Index` it leaves in `vals` what the next turn needs.
+std::string emitStepsSample(Module &K, const Function &Like, const PreparedDynOut &S, const Target &O) {
+  const std::string Name = (S.Wide == Eight ? "pare_dynout_eight_" : "pare_dynout_four_") + variant(O, S.Groups[O.Group].Reversed) + "_" + flavour(Like);
   if (K.getFunction(Name))
     return Name;
   Type *Ptr = PointerType::get(K.getContext(), 0), *I64 = Type::getInt64Ty(K.getContext());
   Function *F = sample(K, &Like, I64, {Ptr, Ptr, I64}, Name);
   IR B(&F->getEntryBlock());
-  Value *V = B.CreateAlignedLoad(FixedVectorType::get(B.getIntNTy(8 * O.Size), Four), F->getArg(0), Align(1), /*isVolatile=*/true);
-  B.CreateRet(writeFour(B, O, Reversed, V, F->getArg(2), F->getArg(1)));
+  Value *V = B.CreateAlignedLoad(FixedVectorType::get(B.getIntNTy(8 * O.Size), S.Wide), F->getArg(0), Align(1), /*isVolatile=*/true);
+  if (O.Index)
+    B.CreateAlignedStore(nextIndex(B, V), F->getArg(0), Align(1), /*isVolatile=*/true);
+  B.CreateRet(writeSteps(B, S, O, V, F->getArg(2), F->getArg(1), O.Size == 1 && !O.Over ? aside(B) : nullptr));
   return Name;
 }
 
-// i64 pare_dynout_turn_<hash>_4(ptr numbers, ptr vals, ptr stream0, ..): all of a turn of a partition but its stores. Returns the masks of all groups, four bits for four steps, the
+// void f(ptr shadow, ptr buffer): `saveRoom`. And void f(ptr shadow, ptr buffer, ptr to): `putBack`
+json::Value emitRoomSamples(Module &K, const Function &Like, uint64_t Size) {
+  json::Object O{{"size", int64_t(Size)}};
+  Type *Ptr = PointerType::get(K.getContext(), 0), *None = Type::getVoidTy(K.getContext());
+  for (bool Back : {false, true}) {
+    const std::string Name = (Twine("pare_dynout_") + (Back ? "back_" : "save_") + Twine(Size) + "_" + flavour(Like)).str();
+    if (!K.getFunction(Name)) {
+      Function *F = sample(K, &Like, None, SmallVector<Type *, 3>(Back ? 3 : 2, Ptr), Name);
+      F->addParamAttr(0, Attribute::getWithAlignment(K.getContext(), Align(32)));
+      F->addParamAttr(0, Attribute::NoAlias);
+      IR B(&F->getEntryBlock());
+      if (Back)
+        putBack(B, F->getArg(0), B.CreateSub(B.CreatePtrToInt(F->getArg(2), B.getInt64Ty()), B.CreatePtrToInt(F->getArg(1), B.getInt64Ty())), F->getArg(2));
+      else
+        saveRoom(B, F->getArg(0), F->getArg(1), Size);
+      B.CreateRetVoid();
+    }
+    O[Back ? "back" : "save"] = Name;
+  }
+  return O;
+}
+
+// i64 pare_dynout_turn_<hash>_<4 or 8>(ptr numbers, ptr vals, ptr stream0, ..): all of a turn of a partition but its stores. Returns the masks of all groups, a bit for each step, the
 // first ones lowest. `vals` gets what each target would be given, in the order of memory, and then what the carried values end with, 8 bytes each.
 json::Value emitPartitionSample(Module &K, const Function &Like, PreparedDynOut &S) {
-  const std::string Id = S.Turn.substr(0, 24) + "_" + std::to_string(Four), Name = "pare_dynout_turn_" + Id;
+  const std::string Id = S.Turn.substr(0, 24) + "_" + std::to_string(S.Wide), Name = "pare_dynout_turn_" + Id;
   LLVMContext &C = K.getContext();
   SmallVector<Type *, 6> Types(2 + S.Streams.size(), PointerType::get(C, 0));
   Function *F = sample(K, &Like, Type::getInt64Ty(C), Types, Name);
@@ -2742,7 +3329,8 @@ json::Value emitPartitionSample(Module &K, const Function &Like, PreparedDynOut 
     auto It = S.Listed.find(X);
     if (X->isConst() || It == S.Listed.end())
       return Got[X] = Maker{Front, 0, Dialect::DynOut}(X, Number);
-    Value *V = Front.CreateAlignedLoad(Front.getIntNTy(std::max(X->W, 8u)), field(Front, F->getArg(0), 8 * Nums.size()), Align(1));
+    // Volatile where something is calculated from them: these loads stand for registers, and LLVM would choose an address and not a number.
+    Value *V = Front.CreateAlignedLoad(Front.getIntNTy(std::max(X->W, 8u)), field(Front, F->getArg(0), 8 * Nums.size()), Align(1), /*isVolatile=*/any_of(S.Phis, [](const Carried &Y) { return Y.Group == -2; }));
     Nums.push_back(int64_t(It->second));
     return Got[X] = Front.CreateTrunc(V, Front.getIntNTy(X->W));
   };
@@ -2750,28 +3338,37 @@ json::Value emitPartitionSample(Module &K, const Function &Like, PreparedDynOut 
   BasicBlock *Body = BasicBlock::Create(C, "", F);
   IR B(Body);
   Pack Do{B, S, Number, Pointer};
-  const TurnOf4 Turn(B, S, Do);
+  const TurnOf Turn(B, S, Do);
   uint64_t At = 0;
   for (auto [I, O] : enumerate(S.Targets)) {
     for (Value *V : Turn.Vals[I])
-      B.CreateAlignedStore(V, field(B, F->getArg(1), At), Align(1), /*isVolatile=*/true), At += Four * O.Size;
-    Units.push_back(emitFourSample(K, Like, O, S.Groups[O.Group].Reversed));
+      B.CreateAlignedStore(V, field(B, F->getArg(1), At), Align(1), /*isVolatile=*/true), At += S.Wide * O.Size;
+    Units.push_back(emitStepsSample(K, Like, S, O));
   }
+  DenseMap<const PHINode *, Value *> Ends;
+  auto Tell = [&](const Carried &X, Value *V) {
+    Ends[X.P] = V;
+    B.CreateAlignedStore(B.CreateZExt(V, B.getInt64Ty()), field(B, F->getArg(1), At), Align(1)), At += 8;
+  };
   for (const Carried &X : S.Phis)
-    if (X.Group >= 0) {
-      Value *Now = Number(S.T.make(Op::Sym, X.Always.getBitWidth(), {}, {}, X.P));
-      B.CreateAlignedStore(B.CreateZExt(Turn.next(B, X, Now), B.getInt64Ty()), field(B, F->getArg(1), At), Align(1)), At += 8;
-    }
+    if (X.Group >= 0)
+      Tell(X, Turn.next(B, X, Number(S.T.make(Op::Sym, X.Always.getBitWidth(), {}, {}, X.P))));
+  for (const Carried &X : S.Phis) // these come last, whatever their place among the others
+    if (X.Group == -2)
+      Tell(X, TurnOf::calculated(B, X, [&](const PHINode *P) { return Ends.lookup(P); }, Number));
   Value *All = B.getInt64(0);
   unsigned Shift = 0;
   for (auto &G : Turn.Masks)
     for (Value *M : G)
-      All = B.CreateOr(All, B.CreateShl(M, uint64_t(Shift))), Shift += Four;
+      All = B.CreateOr(All, B.CreateShl(M, uint64_t(Shift))), Shift += S.Wide;
   B.CreateRet(All);
   Instruction *End = F->getEntryBlock().getTerminator();
   Front.CreateBr(Body);
   End->eraseFromParent();
-  return json::Object{{"name", Name}, {"lanes", int64_t(Four)}, {"numbers", std::move(Nums)}, {"units", std::move(Units)}, {"entrance", entrance(K, S, Four, "pare_enter_" + Id + "_dynout")}};
+  json::Object O{{"name", Name}, {"lanes", int64_t(S.Wide)}, {"numbers", std::move(Nums)}, {"units", std::move(Units)}, {"entrance", entrance(K, S, S.Wide, "pare_enter_" + Id + "_dynout")}};
+  if (S.Own)
+    O["own"] = emitRoomSamples(K, Like, S.Own->Size);
+  return O;
 }
 
 // Which loops does LLVM turn into vectors itself? Asked on a copy, with the passes that come before its vectorizer.
@@ -2833,6 +3430,12 @@ void look(SurveyFile &X, Function &F, FunctionAnalysisManager &FAM, const Functi
       continue;
     }
     PreparedDynOut &S = *Known;
+    if (S.Lift > 1) // what an unrolled loop has left over is a loop of the same kind, and never long enough
+      if (const unsigned Most = FAM.getResult<ScalarEvolutionAnalysis>(F).getSmallConstantMaxTripCount(L); Most && Most < FewestLifted) {
+        O["why"] = "a loop of a few turns";
+        X.Loops.push_back(std::move(O));
+        continue;
+      }
     if (!X.Turns.get(S.Turn)) { // many functions share a turn
       json::Array Ks;
       json::Object Is{{"text", S.Text}};
@@ -2921,7 +3524,7 @@ std::shared_ptr<PreparedDynOut> prepareDynOut(LoopSite &S, const LoweringEntry &
   }
   const int64_t W = E.paramInt("lanes");
   if (R->How == Mode::Partition) {
-    if (W != int64_t(Four) || E.paramInt("width", W) != W)
+    if (W != int64_t(R->Wide) || E.paramInt("width", W) != W)
       return No("no such number of lanes");
     return R;
   }
@@ -2945,7 +3548,7 @@ bool lowerDynOut(LoopSite &S, const LoweringEntry &E, const PreparedDynOut *Know
   if (R->How == Mode::Copy)
     lowerCopy(*R, S);
   else if (R->How == Mode::Partition)
-    lowerPartition(*R, S, E.min());
+    (R->Lift > 1 ? lowerLifted : lowerPartition)(*R, S, E.min());
   else if (R->How == Mode::Blocks)
     lowerBlocks(*R, S, uint64_t(std::clamp<int64_t>(Want.getInteger("longest").value_or(0), 0, int64_t(1) << 40)));
   else {

@@ -20,6 +20,9 @@ are planned with --copies only, as in `planner.py`: LLVM has vectors for them, w
 EVIS_DYNOUT_COMPACT, EVIS_DYNOUT_COPIES, EVIS_DYNOUT_BLOCKS and EVIS_DYNOUT_PARTITION, 0 or 1, say which kinds are planned, as for `moving` in evis_opt/vec.py. There a kind that nobody names is
 off. Here nothing changes if they are not set, because whoever calls this planner has asked for all kinds. Each row says what was set.
 
+A compaction without a branch (`*out = x; out += keep`) is `steady`: it takes the same time whatever data keeps, and so does its kernel. evis_opt/vec.py plans those alone, and only for loops that are
+long enough.
+
 What comes out are `OptCandidate`s for the arbiter, or by `entries` lines of a plan without one.
 """
 import argparse
@@ -56,6 +59,7 @@ HEAVY = 24, 32  # `HEAVY_ENTRY` and `HEAVY_TURNS` of the arbiter, which lets a l
 HOOK = {"optimizer_early": "OptimizerEarly", "vectorizer_start": "VectorizerStart"}
 MOVES = (M.VMOVDQU, M.VMOVDQA, M.VMOVUPS, M.VMOVAPS, M.VMOVUPD, M.VMOVAPD, M.VMOVD, M.VMOVQ, M.MOV)
 NOT_PROVED = ["areas with `ask` false are apart, and with slack nobody has written to the output yet: LLVM's analyses in the plugin", "that LLVM compiles these pieces in their new place as it did alone",
+              "that nobody else knows the address of a buffer on the stack (`privateRoom` in the plugin)",
               "that the plugin freezes what it loads and what comes from outside, once for all uses: undef and poison are numbers for the proofs",
               "the branches around them, the copy of the loop and the values behind it: tested with compiled loops"]
 
@@ -95,6 +99,12 @@ def asks(x, text):
     """Does the loop keep count of whether the kernel pays (`PreparedDynOut::asks` in the plugin)? An expansion does if data decides whether a turn is of the usual kind. Ways
     through a turn that all write the same elements are no reason for it."""
     return x["mode"] == "expand" and text["when"] is not None and text["nodes"][text["when"]]["op"] != "const"
+
+
+def steady(x, contract):
+    """Is this a compaction whose loop does the same for all data? It is a single block, so nothing branches but the end of a turn, and it writes in every turn, whether the element
+    stays or not."""
+    return x["mode"] == "compact" and x["about"].get("scribbles") is True and contract["metadata"].get("blocks") == 1
 
 
 def front(t, mode):
@@ -153,14 +163,18 @@ def price(x, turn, spec, codes, slack=False, longest=0, parsed=None):
         return dataclasses.replace(first, min_turns=max(16, 2 * first.breakeven))
     w, code = spec["lanes"], codes[spec["name"]]
     t = parsed if parsed is not None else turns.Turn(d["text"])
-    if mode == "partition":  # one turn stays one turn, and every piece runs once for four of its steps
+    if mode == "partition":  # every piece runs once for `lanes` steps. One turn stays one turn, or `lift` of them become one
         about, _ = dynout_proofs.cut_of(t)
+        lift = about["lift"]
         each = LATCH + spent(code, STREAMS[:len(t.streams)], R.RSI)
         each += sum((CURSOR + spent(codes[n], (R.RDI, R.RSI, R.RDX), R.RDI)) * (len(o["vals"]) // w) for n, o in zip(spec["units"], about["targets"], strict=True))
+        each += sum(p["group"] == -1 and int(p["always"]) != 0 for p in about["phis"]) * (lift > 1)  # a loop that was not unrolled does that in each turn, so its `steps` have it
         entry = LANES_ENTRY + PAIR * sum(x["ask"] for x in about["pairs"])
+        if about["own"]:  # is there room, and the copy of the buffer
+            entry += APART + sum(len(dynout_isa.reached(codes[spec["own"][k]])) - 1 for k in ("save", "back"))
         # `places_table` lives in `.rodata` (data, not I-cache executable code), matching `compact` below (`helper_bytes=0`).
         size = round((each + entry) * BYTES_PER_INSTRUCTION)
-        return CostVector(x["steps"], each, entry, 0, HEAVY[1] if entry > HEAVY[0] else CUT_LEAST, size, False, short_exit_uops=LENGTH_TEST + 2, inline_bytes=size)
+        return CostVector(x["steps"], each / lift, entry, 0, HEAVY[1] if entry > HEAVY[0] else CUT_LEAST * lift, size, False, short_exit_uops=LENGTH_TEST + 2, inline_bytes=size)
     each = LATCH + spent(code, STREAMS[:len(t.streams)], R.RSI if mode == "compact" else None)
     if mode == "compact":
         each += sum(CURSOR + spent(codes[n], (R.RDI, R.RSI, R.RDX), R.RDI) for n in spec["slack" if slack else "units"])
@@ -226,7 +240,7 @@ def gather(contracts, survey, only=None, refused=None, force=None):
     for m in kernels.survey(Path(survey) / "dynout"):
         mine = turns.selected(m, only, refused, force)
         if mine:
-            names = {n for _, t in mine for b in t["blocks"] if isinstance(b, dict) for n in (b["name"], *b.get("units", ()), *b.get("slack", ()))}
+            names = {n for _, t in mine for b in t["blocks"] if isinstance(b, dict) for n in (b["name"], *b.get("units", ()), *b.get("slack", ()), *(b["own"][k] for k in ("save", "back") if "own" in b))}
             codes, enter = dynout_proofs.compiled(m["blocks"], names), proofs.functions(m["blocks"])
             out += [(known.get((x["function"], x["header"]), []), x, t, codes, enter, m) for x, t in mine]
     return out
@@ -240,9 +254,12 @@ def needed(x, turn, spec, codes, enter, longest):
     head = spec["entrance_slack" if x["fresh"] else "entrance"]
     if mode == "partition":
         about, _ = dynout_proofs.cut_of(dynout_proofs.turn_of(text))
-        if len(spec["units"]) != len(about["targets"]) or not all(n.startswith(dynout_proofs.four_name(o, about["groups"][o["group"]])) for n, o in zip(spec["units"], about["targets"])):
+        if len(spec["units"]) != len(about["targets"]) or not all(n.startswith(dynout_proofs.four_name(o, about["groups"][o["group"]], about["wide"])) for n, o in zip(spec["units"], about["targets"])):
             raise ValueError("pieces for other outputs")
-        return [("cut_entrance", (text, head, enter[head["name"]])), ("whole", (text, spec, codes[spec["name"]]))] + [("four", (n, codes[n])) for n in spec["units"]]
+        if bool(about["own"]) != ("own" in spec) or about["own"] and spec["own"]["size"] != about["own"]:
+            raise ValueError("pieces for another buffer")
+        out = [("saved", (about["own"], codes[spec["own"]["save"]], codes[spec["own"]["back"]]))] if about["own"] else []
+        return [("cut_entrance", (text, head, enter[head["name"]])), ("whole", (text, spec, codes[spec["name"]]))] + [("four", (n, codes[n])) for n in spec["units"]] + out
     out = [("entrance", (text, head, enter[head["name"]], x["fresh"]))]
     if mode == "copy":
         return out + [("pair", (spec["name"], codes[spec["name"]])), ("overlapping", ())]
@@ -319,7 +336,7 @@ def make(contracts, survey, workers=None, only=None, force=None, copies=False, l
         if row["why"]:
             continue
         hook = m.get("hook", "optimizer_early")
-        more = {**{k: row[k] for k in ("function", "header", "source", "turn", "mode", "slack", "lanes", "cost", "steps", "forks", "turn_proof", "proofs")}, "module": m.get("module", ""), "not_proved_here": NOT_PROVED}
+        more = {**{k: row[k] for k in ("function", "header", "source", "turn", "mode", "slack", "lanes", "cost", "steps", "forks", "turn_proof", "proofs")}, "module": m.get("module", ""), "not_proved_here": NOT_PROVED, **({"steady": True} if steady(x, c) else {})}
         proof = hashlib.sha256(json.dumps(more, sort_keys=True).encode()).hexdigest()
         evidence[proof] = more
         params = {"lanes": row["lanes"], "width": row["lanes"], "turn_sha256": x["turn"], "min": CUT_LEAST if x["mode"] == "partition" else cost.min_turns,
