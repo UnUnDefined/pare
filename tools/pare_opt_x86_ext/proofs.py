@@ -242,7 +242,8 @@ def fresh():
 def doubt(name, subject, files, *more):
     """The question under which a refusal is kept. A proof holds however it was found, but whether one is found is also a matter of time and of the code that looks for
     it. So here are the budget of a query, the limit for the proof, and the functions of the core as they are now: a test that puts others there keeps its refusals."""
-    return ["refused", *_question(name, subject, files), BUDGET_MS, _limit, hashlib.sha256(repr([machine.functions_of(m) for m in (solver, sys.modules[__name__])]).encode()).hexdigest(), *more]
+    core = [[(k, v) for k, v in machine.functions_of(solver) if k != "default_jobs"], machine.functions_of(sys.modules[__name__])]
+    return ["refused", *_question(name, subject, files), BUDGET_MS, _limit, hashlib.sha256(repr(core).encode()).hexdigest(), *more]
 
 
 def refusal(question):
@@ -667,9 +668,14 @@ def fact(turn, on, get, g, time):
     return on.eq(wide(get(g["node"], time), 128), on.add(wide(base, 128), far) if step > 0 else on.sub(wide(base, 128), far))
 
 
-def variables(x, known={}):
+_VARIABLES = {}
+
+
+def variables(x):
     """The names of the symbols in a formula."""
-    if x.get_id() not in known:
+    if x.get_id() not in _VARIABLES:
+        if len(_VARIABLES) > 65536:
+            _VARIABLES.clear()
         seen, out, todo = set(), set(), [x]
         while todo:
             y = todo.pop()
@@ -678,8 +684,8 @@ def variables(x, known={}):
                 if z.is_const(y) and y.decl().kind() == z.Z3_OP_UNINTERPRETED:
                     out.add(str(y))
                 todo += y.children()
-        known[x.get_id()] = x, out  # the formula itself keeps the number from being used again
-    return known[x.get_id()][1]
+        _VARIABLES[x.get_id()] = x, out  # the formula itself keeps the number from being used again
+    return _VARIABLES[x.get_id()][1]
 
 
 class Count:

@@ -397,5 +397,21 @@ class Pool(Case):
         self.assertEqual(collections.Counter(map(len, out)), {1: 10, 2: 15})
 
 
+    def test_doubt_stable_across_variables_and_default_jobs(self):
+        """P13b: calling variables() or swapping solver.default_jobs must never split negative-cache keys."""
+        import z3 as z
+        q0 = proofs.doubt("block", "stub", [])
+        self.assertEqual(proofs.variables(z.BitVec("p13b_a", 64) + z.BitVec("p13b_b", 64)), {"p13b_a", "p13b_b"})
+        q1 = proofs.doubt("block", "stub", [])
+        self.assertEqual(q0, q1)
+        old_jobs = proofs.solver.default_jobs
+        try:
+            proofs.solver.default_jobs = lambda: 7
+            q2 = proofs.doubt("block", "stub", [])
+            self.assertEqual(q0, q2)
+        finally:
+            proofs.solver.default_jobs = old_jobs
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
