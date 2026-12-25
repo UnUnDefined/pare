@@ -265,7 +265,7 @@ class Hints(unittest.TestCase):
         _, m, _ = everything()
         plain = planner.plan(WORK / "main/record/contracts", WORK / "main/record/record", workers=WORKERS, only={"straight", "sum_squares", "fill_at"})
         self.assertEqual({f["function"] for f in plain["functions"]}, {"sum_squares", "fill_at"})
-        self.assertEqual(plain["summary"]["not_used"]["hint dropped: no loop of the function changes"], len(of(m, "straight")))
+        self.assertEqual(plain["summary"]["not_used"][planner.NO_LOOP], 1)
 
     def test_only_where_a_run_says_so(self):
         """What a profile keeps: not what the same simplification does without a hint, and nothing that never ran."""
