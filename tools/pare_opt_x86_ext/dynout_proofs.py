@@ -543,7 +543,7 @@ def assembled(text, names):
         machine.run(kernels.LLVM / "llc", "-O3", "-relocation-model=pic", "-function-sections", "-filetype=obj", d / "k.bc", "-o", d / "k.o")
         for n in names:
             (d / "one.ld").write_text("SECTIONS { .text 0 : SUBALIGN(32) { *(.text.%s) *(.rodata*) } /DISCARD/ : { *(*) } }" % n)
-            machine.run("ld", "-T", d / "one.ld", "-e", n, d / "k.o", "-o", d / "k.elf")
+            machine.run("ld", "--unresolved-symbols=ignore-all", "-T", d / "one.ld", "-e", n, d / "k.o", "-o", d / "k.elf")  # calls like memset are refused by symbolic exec
             machine.run("objcopy", "-O", "binary", "--only-section=.text", d / "k.elf", d / "k.bin")
             out[n] = (d / "k.bin").read_bytes()
     return out
