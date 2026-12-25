@@ -14,6 +14,9 @@ import random
 LARGE = 3000  # terms, more than anybody would call a formula
 SAMPLES = 12  # inputs on which a claim is tried before any solver sees it
 BOUNDARY = 8  # and so many in which every symbol is at some edge, see `boundary`
+NEST = 40  # rewrites inside each other, before they go on with a stack of their own and not with Python's
+PAIRS = 1024  # sums of two values that are written out below the choices they share. Values that are mixed again and again have 2^n of them
+THROUGH = frozenset(("ite", "xor", "and", "or", "lin", "concat"))  # `Builder.ext` goes down into these, and others share them
 
 
 def mask(w):
@@ -310,6 +313,8 @@ class Builder:
         self.answers = {}  # (hypotheses, goal) -> what verify.prove found out
         self.models = {}  # what laws.Model knows about a contract, whatever is claimed about it
         self.cut = {}  # (term id, first bit, bits) -> those bits of it
+        self.same = {}  # (term id, number) -> whether it is that number, see `_is`
+        self.nested, self.sums, self.room = 0, 0, 0  # how deep in `ext` or `eq` it is just now, and in `_both`, and how many of PAIRS are left there
         self.wasted = 0  # ms that verify.prove spent on goals that stayed open
         self.free = {}  # term id -> ids of the symbols and arrays below it
         self.big = {}  # term id -> is it made of more than LARGE terms?
@@ -377,6 +382,35 @@ class Builder:
             return self.const(w, evaluate(op, w, val, args, [a.val for a in args]))
         return self._raw(op, w, args, val)
 
+    @staticmethod
+    def _from_below(done, first, below, make):
+        """done[ids of first], and before it all that it needs, from the leaves up and each only once. Python's stack stays as it is. An item is a
+        tuple of terms and numbers, `below` gives those that an item needs, the first one first, and `make` its result once they are done."""
+        key = lambda item: tuple(x.id if isinstance(x, Term) else x for x in item)  # noqa: E731
+        stack = [first]
+        while stack:
+            item = stack[-1]
+            if key(item) in done:
+                stack.pop()
+                continue
+            todo = [x for x in below(*item) if key(x) not in done]
+            if todo:
+                stack += reversed(todo)
+                continue
+            done[key(item)] = make(*item)
+            stack.pop()
+        return done[key(first)]
+
+    def _down(self, done, item, below, make):
+        """The same for a rewrite that calls itself: as it is written down there, until that gets too deep."""
+        if self.nested >= NEST:
+            return self._from_below(done, item, below, make)
+        self.nested += 1
+        try:
+            return make(*item)
+        finally:
+            self.nested -= 1
+
     def const(self, w, v):
         return self._raw("const", w, (), v & mask(w))
 
@@ -411,7 +445,9 @@ class Builder:
         for x, k in items if len(items) > 1 else ():
             if x.op == "ite" and first.setdefault(x.args[0], (x, k))[0] is not x:  # two choices made by the same condition
                 y, m = first[x.args[0]]
-                return self.add(self._both(y, m, x, k), self._lin(w, c, {a: n for a, n in items if a is not x and a is not y}))
+                both = self._both(y, m, x, k)
+                if both is not None:
+                    return self.add(both, self._lin(w, c, {a: n for a, n in items if a is not x and a is not y}))
             q = x.args[0] if x.op == "zext" else x
             if q.op == "udiv" and q.args[1].op == "const" and q.args[1].val and k == -q.args[1].val & mask(w):  # x - c * (x / c)
                 if self._lin(w, c, {a: m for a, m in items if a is not x}) is self.zext(q.args[0], w):
@@ -437,10 +473,29 @@ class Builder:
         return out
 
     def _both(self, a, ka, b, kb):
-        """ka * a + kb * b, with the choices they share made once."""
-        if a.op == b.op == "ite" and a.args[0] is b.args[0]:
-            return self.ite(a.args[0], self._both(a.args[1], ka, b.args[1], kb), self._both(a.args[2], ka, b.args[2], kb))
-        return self.combine(a, ka, b, kb)
+        """ka * a + kb * b, with the choices they share made once. Two values that change places again and again come back in the same pairs. None if it
+        would take more than PAIRS of them, all those inside each other counted: then the sum stays as it is."""
+        done = {}
+        shared = lambda x, y: x.op == y.op == "ite" and x.args[0] is y.args[0]  # noqa: E731
+        self.room = self.room if self.sums else PAIRS
+        seen, stack = {(a.id, b.id)}, [(a, b)]
+        while stack:
+            x, y = stack.pop()
+            for p, q in zip(x.args[1:], y.args[1:]) if shared(x, y) else ():
+                if (p.id, q.id) not in seen:
+                    seen.add((p.id, q.id))
+                    stack.append((p, q))
+            if len(seen) > self.room:
+                return None
+        self.room -= len(seen)
+
+        def make(x, y):
+            return self.ite(x.args[0], *(done[p.id, q.id] for p, q in zip(x.args[1:], y.args[1:]))) if shared(x, y) else self.combine(x, ka, y, kb)
+        self.sums += 1
+        try:
+            return self._from_below(done, (a, b), lambda x, y: list(zip(x.args[1:], y.args[1:])) if shared(x, y) else (), make)
+        finally:
+            self.sums -= 1
 
     def _each(self, t, f):
         """The same choices between f(value)."""
@@ -609,12 +664,42 @@ class Builder:
     def ext(self, a, lo, w):
         if lo == 0 and w == a.w:
             return a
-        if a.op in ("ite", "xor", "and", "or", "lin", "concat"):  # goes down into terms that others share
+        if a.op in THROUGH:
             key = a.id, lo, w
             if key not in self.cut:
-                self.cut[key] = self._ext(a, lo, w)
+                self.cut[key] = self._down(self.cut, (a, lo, w), self._cuts, self._ext)
             return self.cut[key]
         return self._ext(a, lo, w)
+
+    def _cuts(self, a, lo, w):
+        """The parts of what `a` is made of that `_ext` is going to ask for, as far as they are in terms that it goes through."""
+        if a.op == "concat":
+            some, base = [], 0
+            for x in reversed(a.args):
+                s, e = max(lo, base), min(lo + w, base + x.w)
+                some += [(x, s - base, e - s)] if s < e else []
+                base += x.w
+        elif a.op == "lin" and lo and shifted(a):
+            up = a.val[1][0].bit_length() - 1
+            low = min(max(up - lo, 0), w)
+            some = [(a.args[0], max(lo - up, 0), w - low)] if low < w else []
+        elif a.op == "lin" and lo:
+            some = []
+        else:
+            some = [(x, lo, w) for x in (a.args[1:] if a.op == "ite" else a.args)]
+        out = []
+        for x, at, n in some:
+            while x.op in ("ext", "zext", "sext"):
+                if x.op == "ext":
+                    at += x.val
+                elif at >= x.args[0].w or x.op == "sext" and at + n > x.args[0].w:
+                    break
+                else:
+                    n = min(n, x.args[0].w - at)
+                x = x.args[0]
+            if x.op in THROUGH and n < x.w:
+                out.append((x, at, n))
+        return out
 
     def _ext(self, a, lo, w):
         if a.op == "ext":
@@ -743,8 +828,8 @@ class Builder:
             return self.const(1, not d.val)
         if d.op == "zext":
             return self.eq(d.args[0], self.const(d.args[0].w, 0))
-        if d.op == "or":  # nothing is set in x | y if nothing is set in x and nothing in y
-            return self.and_(*(self.eq(x, self.const(d.w, 0)) for x in d.args))
+        if d.op == "or":
+            return self._is(d, 0)
         # x * 2^s == c where x is zero-extended compares the narrow value
         c, atoms = self._parts(d)
         if len(atoms) == 1:
@@ -753,9 +838,8 @@ class Builder:
             if n is not None and power_of_two(size) and n.w + size.bit_length() - 1 <= d.w:
                 v = -c * (1 if k == size else -1) & mask(d.w)
                 return self.eq(n, self.const(n.w, v // size)) if not v % size and v // size <= mask(n.w) else self.const(1, 0)
-            if x.op == "ite" and k in (1, mask(d.w)) and "const" in (x.args[1].op, x.args[2].op):  # one side is decided already
-                v = self.const(d.w, -c * (1 if k == 1 else -1))
-                return self.ite(x.args[0], self.eq(x.args[1], v), self.eq(x.args[2], v))
+            if k in (1, mask(d.w)) and self._opens(x, 1):
+                return self._is(x, -c * (1 if k == 1 else -1) & mask(d.w))
         elif atoms:  # an odd factor has an inverse, so it does not matter
             parts = [signed(k, d.w) for k in (c, *atoms.values())]
             factor = math.gcd(*parts)
@@ -765,6 +849,25 @@ class Builder:
         neg = self.scale(d, -1)
         pick = d if self._key(d) <= self._key(neg) else neg
         return self._raw("eq0", 1, [pick])
+
+    @staticmethod
+    def _opens(x, v):
+        """Is x == v a question about the parts of x? For a choice of which one side is a number, which is decided already, and for x | y if v is 0."""
+        return x.w > 1 and (x.op == "or" and not v or x.op == "ite" and "const" in (x.args[1].op, x.args[2].op))
+
+    def _is(self, x, v):
+        """x == v for such an x. The parts can be shared, and there can be thousands of them."""
+        def below(x, v):
+            return [(y, v) for y in (x.args if x.op == "or" else x.args[1:]) if self._opens(y, v)]
+
+        def make(x, v):
+            n = self.const(x.w, v)
+            if x.op == "or":  # nothing is set in x | y if nothing is set in x and nothing in y
+                return self.and_(*(self.eq(y, n) for y in x.args))
+            return self.ite(x.args[0], self.eq(x.args[1], n), self.eq(x.args[2], n))
+        if (x.id, v) not in self.same:
+            self.same[x.id, v] = self._down(self.same, (x, v), below, make)
+        return self.same[x.id, v]
 
     @staticmethod
     def _key(t):

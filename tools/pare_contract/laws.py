@@ -29,7 +29,6 @@ A loop is described in full ("identified") if each formula consists of at most L
 and all of them together of at most TOTAL. Otherwise only its "shape" is known: how the carried values
 move, while some of what goes in is left as the expression the compiler had.
 """
-import contextlib
 import functools
 import json
 import sys
@@ -38,7 +37,7 @@ from dataclasses import dataclass, field
 
 from . import isa, schema
 from .terms import evaluate_all, more_than
-from .verify import Region, Stats, Unknowns, _closure, _literals, builder, falsified, induct, mask, prove, run_terms, satisfiable, signed
+from .verify import Region, Stats, Unknowns, _closure, _literals, builder, deep, falsified, induct, mask, prove, run_terms, satisfiable, signed
 
 LIMIT = 4
 TOTAL = 16
@@ -92,17 +91,6 @@ class Refused(Exception):
 def need(ok, why):
     if not ok:
         raise Refused(why)
-
-
-@contextlib.contextmanager
-def deep():
-    """Expression graphs can be deeper than Python's usual limit."""
-    old = sys.getrecursionlimit()
-    sys.setrecursionlimit(max(old, 20000))
-    try:
-        yield
-    finally:
-        sys.setrecursionlimit(old)
 
 
 def unit(op, w):
@@ -346,9 +334,12 @@ class Reader(Model):
         if op in ("sym", "const"):
             return None, ()
         if op in ("and", "or"):
-            out, stack = [], list(reversed(a))
+            out, stack, seen = [], list(reversed(a)), set()
             while stack:
                 x = stack.pop()
+                if x.id in seen:  # x & x is x, and parts that are shared again and again would come 2^n times
+                    continue
+                seen.add(x.id)
                 if x.op == op and x.id not in self.whole:
                     stack.extend(reversed(x.args))
                 else:
@@ -578,9 +569,12 @@ class Reader(Model):
 
     def _flat(self, t):
         """The conditions of which t is the conjunction. Neither of two is one of them too: not the first, and not the second."""
-        out, stack = {}, [t]
+        out, stack, seen = {}, [t], set()
         while stack:
             x = stack.pop()
+            if x.id in seen:
+                continue
+            seen.add(x.id)
             if x.op == "and":
                 stack += x.args
             elif x.op == "xor" and x.val and len(x.args) == 1 and x.args[0].op == "or":

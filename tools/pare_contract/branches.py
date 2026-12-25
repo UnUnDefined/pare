@@ -32,6 +32,7 @@ BASES = 8  # inputs that are changed to find one that turns a condition around
 ENOUGH = 32  # samples of a case
 MOST_INPUTS = 600  # samples of a region
 TRIES = 3
+ASIDE = 256  # parts of a condition that `aim` looks at for one sample. Parts used twice are reached twice, so without an end there would be 2^n of them
 TRIED = 12  # conditions looked at for one split
 LARGE = 2000  # nodes. The largest region that was ever explained in cases has 946
 LARGE_OUTER = 1200  # nodes of one that runs others. There the largest has 592
@@ -221,10 +222,13 @@ class Wording(Phrases, Cases):
         self.b.samples.rows += [row for i, row in enumerate(rows) if good >> i & 1][:ALIKE]
 
 
-def aim(t, want, at, k):
+def aim(t, want, at, k, room=None):
     """Values for symbols that make t come to `want` while the other symbols stay as they are, or None if there is no simple way.
-    `at` gives the value of a term now. Where there is a choice, k makes it."""
-    out = {}
+    `at` gives the value of a term now. Where there is a choice, k makes it. `room`: how many more parts are looked at on the way, as they can be shared."""
+    out, room = {}, [ASIDE] if room is None else room
+    room[0] -= 1
+    if room[0] < 0:
+        return None
     while True:
         op, a, w = t.op, t.args, t.w
         if op == "sym":
@@ -275,7 +279,7 @@ def aim(t, want, at, k):
             for y in rest:
                 free = at(y) | want if op == "and" else at(y) & want
                 if free != at(y):
-                    more = aim(y, free, at, k)
+                    more = aim(y, free, at, k, room)
                     if more is None:
                         return None
                     out |= more
@@ -284,7 +288,7 @@ def aim(t, want, at, k):
             for x in reversed(a[1:]):
                 part, want = want & mask(x.w), want >> x.w
                 if at(x) != part:
-                    more = aim(x, part, at, k)
+                    more = aim(x, part, at, k, room)
                     if more is None:
                         return None
                     out |= more

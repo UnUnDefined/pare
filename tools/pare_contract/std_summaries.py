@@ -961,7 +961,7 @@ def verify_summary(symbol, region=None):
             touched = _touches(r)
             for w in (False, True):
                 allowed = {i for i, m in s.memory.items() if "w" in m.split(">")[0] or not w} | ({"load"} if any("w" in m.split(">")[1] or not w for m in s.memory.values() if ">" in m) else set()) | (set() if w else {"global"})
-                bad += [f"{'writes' if w else 'reads'} {x}, which is not registered" for x in touched[w] - allowed]
+                bad += [f"{'writes' if w else 'reads'} {x}, which is not registered" for x in sorted(touched[w] - allowed, key=str)]
             for i, c in enumerate(calls if not bad else ()):
                 why, n = compare(s, c, r, probe, name)
                 left_open += n

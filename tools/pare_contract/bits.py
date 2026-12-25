@@ -10,6 +10,7 @@ from .terms import mask
 FEWEST = 3  # samples in which the turn goes on
 STEPS = 6
 SIZES = 400  # nodes looked at for the number of bits a refill brings
+PARTS = 256  # of one sum. More than there are bits to fill
 
 
 class Steps:
@@ -42,6 +43,8 @@ class Steps:
             return None if before is None else [*before, ("down" if op == "lshr" else "up", x["a"][1])]
         if op in ("or", "add", "xor"):
             parts, own = self._leaves(n, op), None
+            if parts is None:
+                return None
             for p in parts:
                 before = self.to(p)
                 if before is not None:
@@ -66,8 +69,17 @@ class Steps:
         return None
 
     def _leaves(self, n, op):
-        x = self.nodes[n]
-        return [n] if x["op"] != op or n == self.root else [p for a in x["a"] for p in self._leaves(a, op)]
+        """What is added up here, or None for more than PARTS: where sums share their parts, there can be 2^n of them."""
+        out, stack = [], [n]
+        while stack:
+            n = stack.pop()
+            if self.nodes[n]["op"] != op or n == self.root:
+                out.append(n)
+            else:
+                stack += reversed(self.nodes[n]["a"])
+            if len(out) + len(stack) > PARTS:
+                return None
+        return out
 
     def _load(self, n):
         """(when, value, place) of something that is or'ed in."""

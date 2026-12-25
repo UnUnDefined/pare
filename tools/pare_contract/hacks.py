@@ -166,6 +166,14 @@ def _without_summaries():
 
 def _gate(region, candidate):
     try:
+        with verify.deep():
+            return _decide(region, candidate)
+    except RecursionError:  # not an answer about the claim, so nobody remembers it
+        return ProofResult(False, verify.TOO_DEEP, region.id, region.digest, candidate)
+
+
+def _decide(region, candidate):
+    try:
         schema.validate(region.contract)
         words = in_words(candidate.claim)
         question = ("gate", region.deep(), json.dumps(words, sort_keys=True), verify.TIMEOUT_MS, verify.STRICT_SMT)
@@ -178,16 +186,17 @@ def _gate(region, candidate):
     attach = lambda p: dataclasses.replace(p, requires=tuple(dict.fromkeys((*p.requires, *(n.text for n in ruling.requires))))) if p.proved and ruling.requires else p  # noqa: E731
     write = lambda p: [p.proved, p.reason, p.requires, p.queries, p.rewritten, p.summary]  # noqa: E731
     read = lambda x: ProofResult(x[0], x[1], region.id, region.digest, candidate, tuple(x[2]), *x[3:])  # noqa: E731
+    keep = lambda p: verify.TOO_DEEP not in p.reason  # noqa: E731  how deep is too deep depends on who asks
     if not _here:
-        return attach(proof_cache.answer(lambda: _judge(region, candidate), *question, write=write, read=read))
+        return attach(proof_cache.answer(lambda: _judge(region, candidate), *question, write=write, read=read, keep=keep))
     if region.digest in _here:
         p, cache = _judge(region, candidate), proof_cache.current()
-        if cache is not None:
+        if cache is not None and keep(p):
             cache.put({"is": write(p)}, *question)
         return attach(p)
     try:
         with verify.aside(BUDGET), here(None):
-            return attach(proof_cache.answer(lambda: _judge(region, candidate), *question, write=write, read=read))
+            return attach(proof_cache.answer(lambda: _judge(region, candidate), *question, write=write, read=read, keep=keep))
     except Hung:
         raise
     except TimeoutError:

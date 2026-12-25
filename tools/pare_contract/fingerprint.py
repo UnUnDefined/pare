@@ -417,29 +417,38 @@ class Turn:
     def _repairs(self, n, truth):
         """A condition such as x + 3 < y or x == 7 is rarely met by chance, but easily by solving for x.
         Yields (how, program for both sides, atom to solve for)."""
-        nodes = self.c["body"]["nodes"]
-        if type(n) is tuple:  # K <= count
-            yield "le", Program(self.c, [n[1]]), None
-            return
-        x = nodes[n]
-        op, a = x["op"], x.get("a", ())
-        if op == "not":
-            yield from self._repairs(a[0], not truth)
-        elif x["w"] == 1 and op == ("and" if truth else "or"):
-            yield from self._repairs(a[0], truth)
-            yield from self._repairs(a[1], truth)
-        elif x["w"] == 1 and op == ("or" if truth else "and"):
-            yield from self._repairs(a[1], truth)
-        elif op in COMPARE:
-            how = op if truth else COMPARE[op]
-            for side in (0, 1):
-                mine = {k for k in support(self.c, a[side]) if k[0] != "global"}
-                p = Program(self.c, [a[side], a[1 - side]])
-                for atom in sorted(mine - support(self.c, a[1 - side])):
-                    if p.atoms[p.index[atom]][2] == nodes[a[side]]["w"]:
-                        self.program.atom(*p.atoms[p.index[atom]])
-                        yield how if side == 0 else MIRROR.get(how, how), p, atom
-                        return
+        nodes, stack, seen = self.c["body"]["nodes"], [(n, truth)], set()
+        while stack:  # each part once, though conditions share theirs
+            n, truth = here = stack.pop()
+            if here in seen:
+                continue
+            seen.add(here)
+            if type(n) is tuple:  # K <= count
+                yield "le", Program(self.c, [n[1]]), None
+                continue
+            x = nodes[n]
+            op, a = x["op"], x.get("a", ())
+            if op == "not":
+                stack.append((a[0], not truth))
+            elif x["w"] == 1 and op == ("and" if truth else "or"):
+                stack += (a[1], truth), (a[0], truth)
+            elif x["w"] == 1 and op == ("or" if truth else "and"):
+                stack.append((a[1], truth))
+            elif op in COMPARE:
+                found = self._solved(op if truth else COMPARE[op], a)
+                if found:
+                    yield found
+
+    def _solved(self, how, a):
+        """A comparison as something to solve for an atom that stands on one side only, or None."""
+        for side in (0, 1):
+            mine = {k for k in support(self.c, a[side]) if k[0] != "global"}
+            p = Program(self.c, [a[side], a[1 - side]])
+            for atom in sorted(mine - support(self.c, a[1 - side])):
+                if p.atoms[p.index[atom]][2] == self.c["body"]["nodes"][a[side]]["w"]:
+                    self.program.atom(*p.atoms[p.index[atom]])
+                    return how if side == 0 else MIRROR.get(how, how), p, atom
+        return None
 
     def _repair(self, row, where, rng):
         for how, p, atom in self.repairs:

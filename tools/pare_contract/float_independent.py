@@ -51,6 +51,7 @@ WHOLE = {"ffloor": "RTN", "fceil": "RTP", "ftrunc": "RTZ", "fround": "RNA", "fro
 PICKS = ("minnum", "maxnum", "minimum", "maximum", "minimumnum", "maximumnum")
 TO_INT = ("fptosi", "fptoui", "fptosi_sat", "fptoui_sat")
 FROM_INT = ("sitofp", "uitofp")
+UNDECIDED = ("fmuladd", "minnum", "maxnum")  # LLVM can do more than one thing here, and something else in the next instruction with the same operands
 COPIES = ("fneg", "fabs", "copysign", "xmin", "xmax", "fcmp", *TO_INT)  # what comes out of these is not a new NaN
 LEAVES = ("node", "const", "in", "acc")
 
@@ -76,6 +77,7 @@ def meaning(name):
     """(parameters, result, body) of a function by its name, or no body where nobody says what it gives."""
     op, w, *more = name.split("_")
     w = int(w)
+    own = "".join(f"_{x}" for x in more)  # of UNDECIDED: the node whose choice it is
     got = int(more[0]) if more else w
     f, bv = sort(w) if w in SHAPES else "", f"(_ BitVec {w})"
     if op in TWO:
@@ -89,7 +91,7 @@ def meaning(name):
     if op == "fma":
         return f"(x {f}) (y {f}) (z {f})", f, "(fp.fma RNE x y z)"
     if op == "fmuladd":
-        return f"(x {f}) (y {f}) (z {f})", f, f"(ite (fused_{w} x y z) (fp.fma RNE x y z) (fp.add RNE (fp.mul RNE x y) z))"
+        return f"(x {f}) (y {f}) (z {f})", f, f"(ite (fused_{w}{own} x y z) (fp.fma RNE x y z) (fp.add RNE (fp.mul RNE x y) z))"
     if op in ("fpext", "fptrunc"):
         return f"(x {sort(got)})", f, f"((_ to_fp {SHAPES[w][0]} {SHAPES[w][1]}) RNE x)"
     if op in FROM_INT:
@@ -203,9 +205,9 @@ def ask_z3(text, ms):
 
 # -- numbers -------------------------------------------------------------------------------------
 
-def operation(s, op, w, a, pred=None):
+def operation(s, op, w, a, pred=None, own=""):
     """What an operation gives, from operands that have .bits() and .number(): ('number', text) for one that is rounded or picked,
-    else ('bits', T)."""
+    else ('bits', T). `own`: "_" and the number of the node that decides what is open about one of UNDECIDED."""
     top = S.num(w, 1 << w - 1)
     if op == "fneg":
         return "bits", S.app("bvxor", a[0].bits(), top)
@@ -225,9 +227,9 @@ def operation(s, op, w, a, pred=None):
     if op in ("fpext", "fptrunc"):
         return "number", f"({op}_{w}_{a[0].w} {x[0]})"
     if op in PICKS:
-        return "number", picked(op, w, *x)
+        return "number", picked(op, w, *x, own)
     S.need(op in S.FLOATS, f"operator {op}")
-    return "number", f"({op}_{w} {' '.join(x)})"
+    return "number", f"({op}_{w}{own} {' '.join(x)})"
 
 
 def fits(op, w, got):
@@ -258,18 +260,18 @@ def compared(pred, x, y):
     return f"(and {ordered} {test})" if pred[0] == "o" else f"(or (not {ordered}) {test})"
 
 
-def picked(op, w, x, y):
+def picked(op, w, x, y, own=""):
     """The smaller or larger of two. They are the same number if neither is smaller, or zeros with different signs."""
     small = op.startswith("min")
     less, more = ("fp.lt", "fp.gt") if small else ("fp.gt", "fp.lt")
-    first = f"(tie_{w} {x} {y} {'false' if small else 'true'})" if op in ("minnum", "maxnum") else f"(fp.is{'Negative' if small else 'Positive'} {x})"
+    first = f"(tie_{w}{own} {x} {y} {'false' if small else 'true'})" if op in ("minnum", "maxnum") else f"(fp.is{'Negative' if small else 'Positive'} {x})"
     both = f"(ite ({less} {x} {y}) {x} (ite ({more} {x} {y}) {y} (ite {first} {x} {y})))"
     nan = f"(_ NaN {SHAPES[w][0]} {SHAPES[w][1]})"
     if op in ("minimum", "maximum"):
         return f"(ite (or {is_nan(x)} {is_nan(y)}) {nan} {both})"
     other = f"(ite {is_nan(x)} {y} {x})"
     if op in ("minnum", "maxnum"):  # a signaling NaN may win
-        other = f"(ite (quiet_{w} {x} {y} {'false' if small else 'true'}) {other} {nan})"
+        other = f"(ite (quiet_{w}{own} {x} {y} {'false' if small else 'true'}) {other} {nan})"
     return f"(ite (or {is_nan(x)} {is_nan(y)}) {other} {both})"
 
 
@@ -316,7 +318,7 @@ class Turn(S.Turn):
                 return self.named_bits(j, out)
             return super().node(j, n)
         a = [self.of(k) for k in n["a"]]
-        kind, x = operation(self.s, op, w, a, n.get("pred"))
+        kind, x = operation(self.s, op, w, a, n.get("pred"), f"_{j}" if op in UNDECIDED else "")
         if kind == "bits":
             number = f"(fp.neg {a[0].number()})" if op == "fneg" else f"(fp.abs {a[0].number()})" if op == "fabs" else None
             self.numbers[j] = Value(self.s, w, x, number and self.s.number(number, w))
@@ -398,13 +400,25 @@ class Formula:
                 both = f"(ite {test} {a[1].number()} {a[2].number()})"
                 return Value(self.s, w, None, self.s.number(both, w), self.pick)
         if op in S.FLOATS or op in ("xmin", "xmax"):
-            kind, x = operation(self.s, op, w, a, f[2] if op == "fcmp" else None)
+            kind, x = self.as_in_the_code(op, w, a) if op in UNDECIDED else operation(self.s, op, w, a, f[2] if op == "fcmp" else None)
             if kind == "bits":
                 return Value(self.s, w, self.s.call(x))
             return Value(self.s, w, None, self.s.number(x, w), None if op in FROM_INT else self.pick)
         r = S.operator(self.s, op, w, [v.bits() for v in a])
         S.need(r.w == w, "a formula of another width")
         return Value(self.s, w, self.s.call(r))
+
+    def as_in_the_code(self, op, w, a):
+        """One of UNDECIDED, decided as the node with the same operands does it, if there is one."""
+        mine = [v.number() for v in a]
+        near = [(j, [self.at.of(k).number() for k in n["a"]]) for j, n in enumerate(self.at.nodes) if (n["op"], n["w"]) == (op, w)] if self.at else []
+        for j, given in near:
+            if given == mine:
+                return operation(self.s, op, w, a, None, f"_{j}")
+        kind, out = operation(self.s, op, w, a)
+        for j, given in near[7::-1]:
+            out = f"(ite (and {' '.join(f'(= {x} {y})' for x, y in zip(mine, given))}) {operation(self.s, op, w, a, None, f'_{j}')[1]} {out})"
+        return kind, out
 
     def computed(self, f, acc):
         """Does this formula come out of floating-point arithmetic? Only then are the bits of a NaN open. An integer of 32 bits looks

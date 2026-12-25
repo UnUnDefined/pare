@@ -20,6 +20,7 @@ import hashlib
 import itertools
 import json
 import random
+import sys
 from dataclasses import dataclass, field, replace
 
 import z3
@@ -75,7 +76,7 @@ def closure(ts):
 def _literals(b, hyps):
     """Hypotheses split at conjunctions, and the map term id -> truth value they fix. Of a choice of which one side is known
     to be false, the other side is left."""
-    out, known, stack, choices = [], {}, list(reversed(hyps)), []
+    out, known, stack, choices, taken = [], {}, list(reversed(hyps)), [], set()  # `taken`: conjunctions, which can share their parts
     while stack or choices:
         if not stack:
             for h in choices:
@@ -88,9 +89,13 @@ def _literals(b, hyps):
             else:
                 break
         h = stack.pop()
+        if h.id in taken:
+            continue
         if h.op == "and":
+            taken.add(h.id)
             stack.extend(reversed(h.args))
         elif h.op == "xor" and b.inv(h).op == "or":  # neither side holds
+            taken.add(h.id)
             stack.extend(b.inv(x) for x in reversed(b.inv(h).args))
         elif h.op == "const" and h.val:
             continue
@@ -213,25 +218,39 @@ def _by_slices(b, goal, stats):
     one byte. Each of those cases goes to the solvers. Other operators are generalised to inputs."""
     if goal.op != "eq0" or not goal.uses("xor"):
         return False
-    inputs, memo = {}, {}
+    inputs, memo, plain = {}, {}, {}  # and term id -> (goes on in its operands, is a table, is a top bit, what is needed for it)
 
-    def linear(t):  # t with every non-linear sub-term replaced by a fresh input
-        if t.id in memo:
-            return memo[t.id]
-        a = t.args
-        ok = t.op in ("const", "xor", "ext", "zext", "sext", "concat")
-        ok |= t.op == "and" and any(x.op == "const" for x in a)
-        ok |= t.op == "ite" and b.xor(a[1], a[2]).op == "const"
-        ok |= t.op == "lin" and len(a) == 1 and not t.val[0] and not t.val[1][0] & (t.val[1][0] - 1)
-        if t.op == "lut" and _linear_table(t) is not None:  # only the narrow index matters
-            y = _entries(t)[0]
-            memo[t.id] = b._again(t, [b.rebuild(a[0], {y.id: linear(y)}, {})])
-        elif t.op == "slt" and a[1].op == "const" and not a[1].val:  # x < 0 is the top bit of x
-            memo[t.id] = b.ext(linear(a[0]), a[0].w - 1, 1)
-        elif not ok:
-            memo[t.id] = inputs[t.id] = b.sym(f"input{t.id}", t.w)
-        else:
-            memo[t.id] = b._again(t, [linear(x) for x in a]) if a else t
+    def linear(t):  # t with every non-linear sub-term replaced by a fresh input. A checksum over many bytes is as deep as it is long
+        stack = [t]
+        while stack:
+            t = stack[-1]
+            if t.id in memo:
+                stack.pop()
+                continue
+            a = t.args
+            if t.id not in plain:
+                ok = t.op in ("const", "xor", "ext", "zext", "sext", "concat")
+                ok |= t.op == "and" and any(x.op == "const" for x in a)
+                ok |= t.op == "ite" and b.xor(a[1], a[2]).op == "const"
+                ok |= t.op == "lin" and len(a) == 1 and not t.val[0] and not t.val[1][0] & (t.val[1][0] - 1)
+                table = t.op == "lut" and _linear_table(t) is not None  # only the narrow index matters
+                top = t.op == "slt" and a[1].op == "const" and not a[1].val  # x < 0 is the top bit of x
+                plain[t.id] = ok, table, top, _entries(t)[:1] if table else a[:1] if top else a if ok else ()
+            ok, table, top, needs = plain[t.id]
+            todo = [x for x in needs if x.id not in memo]
+            if todo:
+                stack += reversed(todo)
+                continue
+            if table:
+                y = needs[0]
+                memo[t.id] = b._again(t, [b.rebuild(a[0], {y.id: memo[y.id]}, {})])
+            elif top:
+                memo[t.id] = b.ext(memo[a[0].id], a[0].w - 1, 1)
+            elif not ok:
+                memo[t.id] = inputs[t.id] = b.sym(f"input{t.id}", t.w)
+            else:
+                memo[t.id] = b._again(t, [memo[x.id] for x in a]) if a else t
+            stack.pop()
         return memo[t.id]
 
     x = linear(goal.args[0])
@@ -287,15 +306,32 @@ def _apart(b, hyps, goal, stats):
 
 def _alternatives(b, goal):
     """The statements one of which is enough."""
-    out, stack = [], [goal]
+    out, stack, seen = [], [goal], set()
     while stack:
         t = stack.pop()
+        if t.id in seen:  # they can share their parts
+            continue
+        seen.add(t.id)
         if t.op == "or":
             stack += t.args
         elif t.op == "xor" and b.inv(t).op == "and":
             stack += [b.inv(x) for x in b.inv(t).args]
         else:
             out.append(t)
+    return out
+
+
+def _all_of(goal):
+    """The statements that have to hold for this one, in their order and each once."""
+    out, stack, seen = [], [goal], set()
+    while stack:
+        t = stack.pop()
+        if t.id not in seen:
+            seen.add(t.id)
+            if t.op == "and":
+                stack.extend(reversed(t.args))
+            else:
+                out.append(t)
     return out
 
 
@@ -322,11 +358,19 @@ def by_truth_table(hyps, goal, most=12):
     known = {n: rows // ((1 << (1 << i)) + 1) << (1 << i) for i, n in enumerate(names)}
 
     def value(t):
-        if t.id not in known:
-            v = [value(a) for a in t.args]
-            known[t.id] = (rows if t.val else 0) if t.op == "const" else v[0] & v[1] if t.op == "and" else v[0] | v[1] if t.op == "or" else \
-                functools.reduce(int.__xor__, v, rows if t.val else 0) if t.op == "xor" else v[0] & v[1] | (rows ^ v[0]) & v[2]
-        return known[t.id]
+        root, stack = t.id, [t]
+        while stack:
+            t = stack[-1]
+            todo = [a for a in t.args if a.id not in known] if t.id not in known else ()
+            if todo:
+                stack += todo
+                continue
+            stack.pop()
+            if t.id not in known:
+                v = [known[a.id] for a in t.args]
+                known[t.id] = (rows if t.val else 0) if t.op == "const" else v[0] & v[1] if t.op == "and" else v[0] | v[1] if t.op == "or" else \
+                    functools.reduce(int.__xor__, v, rows if t.val else 0) if t.op == "xor" else v[0] & v[1] | (rows ^ v[0]) & v[2]
+        return known[root]
 
     def about(t):  # nothing but these conditions
         seen, stack = set(), [t]
@@ -525,28 +569,30 @@ def _prove(b, hyps, goal, stats, splits):
     """hyps |- goal. Hypotheses are first used as rewriting facts. If the solvers do not answer in a
     short first round: change variables, split on `ite` conditions, cancel pointer bases, and only
     then spend the full time limit. Every step is itself a rewrite or two solver answers."""
-    if CLOCK.ms > 1000 * stats.until:
-        return False
-    hyps, known = _literals(b, hyps)
-    goal = b.rebuild(goal, known, {})
-    if goal.op == "const" and goal.val:
-        stats.rewritten += 1
-        return True
-    if any(h.op == "const" for h in hyps):  # a false hypothesis
-        return True
-    if goal.op == "and" and splits:
-        return all(_prove(b, hyps, g, stats, splits) for g in goal.args)
-    if by_truth_table(hyps, goal):
-        stats.rewritten += 1
-        return True
-    if any(_apart(b, hyps, t, stats) for t in _alternatives(b, goal)):
-        return True
-    neg = b.inv(goal)
-    if splits and goal.w == 1 and (goal.op == "or" or neg.op == "and"):  # assume one side, show the other
-        x, y = goal.args if goal.op == "or" else (b.inv(t) for t in neg.args)
+    while True:
+        if CLOCK.ms > 1000 * stats.until:
+            return False
+        hyps, known = _literals(b, hyps)
+        goal = b.rebuild(goal, known, {})
+        if goal.op == "const" and goal.val:
+            stats.rewritten += 1
+            return True
+        if any(h.op == "const" for h in hyps):  # a false hypothesis
+            return True
+        if goal.op == "and" and splits:
+            return all(_prove(b, hyps, g, stats, splits) for g in _all_of(goal))
+        if by_truth_table(hyps, goal):
+            stats.rewritten += 1
+            return True
+        if any(_apart(b, hyps, t, stats) for t in _alternatives(b, goal)):
+            return True
+        neg = b.inv(goal)
+        if not (splits and goal.w == 1 and (goal.op == "or" or neg.op == "and")):
+            break
+        x, y = goal.args if goal.op == "or" else (b.inv(t) for t in neg.args)  # assume one side, show the other
         if y.op == "eq0":
             x, y = y, x
-        return _prove(b, hyps + [b.inv(x)], y, stats, splits)
+        hyps, goal = hyps + [b.inv(x)], y
     if _shifted(b, hyps, goal, stats):
         return True
     about = b.symbols(goal)
@@ -946,13 +992,32 @@ def aside(seconds=float("inf")):
         _shared = old
 
 
+TOO_DEEP = "nested too deeply to be checked"
+
+
+@contextlib.contextmanager
+def deep():
+    """Expression graphs can be deeper than Python's usual limit. What is deeper than this limit as well ends in a RecursionError, and whoever
+    has to give an answer says then that nothing is proved."""
+    old = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(old, 20000))
+    try:
+        yield
+    finally:
+        sys.setrecursionlimit(old)
+
+
 def on_its_own(compare):
     """compare(b, ...) gets a new builder. Under STRICT_SMT its steps are proved as well, whatever it says."""
     @functools.wraps(compare)
     def run(*args, **more):
         with _own_z3() if _shared is None else contextlib.nullcontext():
             b = _new_builder()
-            verdict = compare(b, *args, **more)
+            try:
+                with deep():
+                    verdict = compare(b, *args, **more)
+            except RecursionError:
+                verdict = Verdict(False, TOO_DEEP, Stats())
         if STRICT_SMT:
             STRICT_LOG.update(b.audit())
         return verdict
@@ -1059,7 +1124,7 @@ class Region:
 
     def no_value(self, i, memo, frame):
         """When may the source leave the value of node i open? One bit, or None for never. Loads, arguments and results of calls count as
-        values: a symbol stands for whatever is there."""
+        values: a symbol stands for whatever is there. Of what the contract does not explain (`opaque`), only the address of a stack slot is one."""
         b, gone, stack = self.b, {}, [i]
         while stack:
             j = stack[-1]
@@ -1067,7 +1132,7 @@ class Region:
             if j in gone:
                 stack.pop()
                 continue
-            if n["op"] in IEEE or n["op"] == "undef":  # nnan and ninf are promises as well
+            if n["op"] in IEEE or n["op"] in ("undef", "loopout") or n["op"] == "opaque" and self.c["body"]["opaque"][n["x"]] != "alloca":  # nnan and ninf are promises as well
                 gone[j] = b.const(1, 1)
             elif "a" not in n and noundef_gate.promised(self.c, j) is False:  # an argument, a load, a result or a phi that nobody says is initialized
                 gone[j] = b.const(1, 1)
@@ -1342,7 +1407,10 @@ def check_self(contract):
     key = _check_key(contract)
     if key not in _checks:
         with aside():
-            _keep(key, _check_self(contract))
+            r = _check_self(contract)
+        if r.problems == [TOO_DEEP]:  # that depends on who asks
+            return r
+        _keep(key, r)
     r = _checks[key]
     return SelfCheck(r.ok, list(r.problems), replace(r.stats), list(r.lost))
 
@@ -1354,7 +1422,8 @@ def check_here(contract, discharged_disjoint=frozenset()):
     r = _check_self(contract, discharged_disjoint)
     if discharged_disjoint and not r.ok and not STRICT_SMT:
         r = _check_self(contract)
-    _keep(_check_key(contract), r)
+    if r.problems != [TOO_DEEP]:
+        _keep(_check_key(contract), r)
     return r
 
 
@@ -1376,6 +1445,14 @@ def _sooner(share):
 
 
 def _check_self(contract, discharged_disjoint=frozenset()):
+    try:
+        with deep():
+            return _check_twice(contract, discharged_disjoint)
+    except RecursionError:  # no reason for a worker to die, and with it all that it was asked
+        return SelfCheck(False, [TOO_DEEP], Stats(), [("run",)])
+
+
+def _check_twice(contract, discharged_disjoint):
     """First with unknown memory contents, and if that is not enough with every load and store in order."""
     with one_builder(), _sooner(CHECK_SHARE):
         r = _check(contract, Unknowns, discharged_disjoint)
@@ -2021,8 +2098,10 @@ class ConcreteMemory:
             return self.b.const(64, 0), [], n
         at, v, most = self._known(p, c, n)
         for i in range(min(most, self.LIMIT)):
-            if self.data[at + i] == v:
+            if self.data[at + i & mask(64)] == v:
                 return self.b.const(64, at + i), [], self.b.const(64, i + 1)
+        if most > self.LIMIT:  # it may stand further on, so "not found" would be made up
+            raise Unsupported("length")
         return self.b.const(64, 0), [], n
 
 

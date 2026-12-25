@@ -344,6 +344,7 @@ CRASHES_MOST = 3  # tries for one job. This machine has a bad core, and a job th
 CRASHES = []  # every worker that died since the program started, as {"job", "how", "try"}
 HANGS = []  # every worker that had to be killed, as {"job", "seconds"}
 LOOK = 2.0  # seconds between two looks at workers that say nothing
+GRACE = 10.0  # seconds for a worker to end after it has closed its pipe
 HARD = "hard_timeout"  # in every answer that stands for a job whose worker was killed
 
 
@@ -425,12 +426,22 @@ class Worker:
         if self.done < ROUNDS:  # else it stops by itself
             with contextlib.suppress(BrokenPipeError):
                 self.pipe.send(None)
-        self.process.join(10.0)
+        self.gone(10.0)
         self.kill()
+
+    def gone(self, seconds):
+        """Waits for its end, but no longer than this. `Process.join(seconds)` does not promise that: it waits for a pipe that the process holds, and once that is closed
+        it takes the process for dead and waits for as long as it takes."""
+        until = time.monotonic() + seconds
+        multiprocessing.connection.wait([self.process.sentinel], seconds)
+        while self.process.exitcode is None and time.monotonic() < until:
+            time.sleep(0.01)
+        if self.process.exitcode is not None:
+            self.process.join()  # now it does not wait, and multiprocessing forgets the process
 
     def kill(self):
         self.process.kill()  # nothing happens if it is gone already
-        self.process.join(2.0)
+        self.gone(2.0)
         self.pipe.close()
 
 
@@ -465,8 +476,8 @@ def in_processes(fn, jobs, n, timeout_s=None, lost=None):
                     result, _ = pipe.recv()
                 except (EOFError, ConnectionResetError):  # it died without an answer
                     del live[pipe]
-                    w.process.join()
-                    pipe.close()
+                    w.gone(GRACE)
+                    w.kill()  # its end of the pipe is gone. If the rest of it is still there, nobody waits for that
                     name = job_name(w.job) or str(w.job)[:160]
                     CRASHES.append({"job": name, "how": how_it_ended(w.process.exitcode), "try": w.tries + 1})
                     print(f"worker {w.process.pid} died with {how_it_ended(w.process.exitcode)} on {name}, try {w.tries + 1} of {CRASHES_MOST}", flush=True)
@@ -493,9 +504,11 @@ def in_processes(fn, jobs, n, timeout_s=None, lost=None):
                     yield lost(w.job, seconds)
                 else:
                     unanswered.append(name)
-    finally:
+    finally:  # also if whoever asked wants no more answers. Then these are at work, and nothing of them may stay behind
         for w in live.values():
             w.process.kill()
+        for w in live.values():
+            w.kill()
     if unanswered:
         raise SystemExit(f"{HARD}: no answer for {len(unanswered)} of {len(jobs)} jobs, their workers hung: {', '.join(unanswered[:9])}")
 

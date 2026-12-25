@@ -35,6 +35,46 @@ def deep_digest(own, children):
     return hashlib.sha256(json.dumps([own, sorted(children.items())]).encode()).hexdigest() if children else own
 
 
+def from_below(top, children, name, make, above=()):
+    """make(x, {name: result}) for the region `top`, worked out from what it runs. `children(x)` gives (name, region or None), and in place of a result there is
+    "missing" for a region without a contract, and "itself" for one that is being worked out: it stands somewhere above. So a result depends on the way that
+    led there, but only through the names that come up again further down. For all other ways it is the same, and it is worked out once: many ways can lead
+    to one region, 2^n of them if each of n functions calls the next one in two places."""
+    done, names = {}, {}
+
+    def met(x):  # all that can come up below x
+        if id(x) not in names:
+            seen, stack = set(), [x]
+            while stack:
+                for k, y in children(stack.pop()):
+                    if k not in seen:
+                        seen.add(k)
+                        stack += [y] if y is not None else []
+            names[id(x)] = seen
+        return names[id(x)]
+    first = top, frozenset(above) & met(top)
+    stack = [first]
+    while stack:
+        x, over = stack[-1]
+        if (id(x), over) not in done:
+            under, parts, todo = over | {name(x)}, {}, []
+            for k, y in children(x):
+                if y is None or k in over:
+                    parts[k] = "missing" if y is None else "itself"
+                    continue
+                way = y, under & met(y)
+                if (id(y), way[1]) in done:
+                    parts[k] = done[id(y), way[1]]
+                else:
+                    todo.append(way)
+            if todo:
+                stack += todo
+                continue
+            done[id(x), over] = make(x, parts)
+        stack.pop()
+    return done[id(top), first[1]]
+
+
 def _tuples(x):
     return tuple(map(_tuples, x)) if isinstance(x, list) else x
 
@@ -44,7 +84,8 @@ def _checked(text, limit, strict):
     contract = json.loads(text)
     write = lambda r: [r.ok, r.problems, [r.stats.queries, r.stats.sampled, r.stats.rewritten, r.stats.failed], r.lost]  # noqa: E731
     read = lambda x: verify.SelfCheck(x[0], x[1], verify.Stats(*x[2]), list(map(_tuples, x[3])))  # noqa: E731
-    return proof_cache.answer(lambda: verify.check_self(contract), "check_self", without_names(contract), limit, strict, write=write, read=read)
+    return proof_cache.answer(lambda: verify.check_self(contract), "check_self", without_names(contract), limit, strict, write=write, read=read,
+                              keep=lambda r: r.problems != [verify.TOO_DEEP])  # how deep is too deep, that depends on who asks
 
 
 class RegionContract:
@@ -135,17 +176,27 @@ class RegionContract:
 
     def deep(self, above=()):
         """The digest of this region and of all it runs, however deep."""
-        inside = {e["child" if e["kind"] == "loop_call" else "callee"] for e in self.contract.get("effects", ()) if e["kind"] in schema.CALLS}
-        known = {name: self.regions.get(name) for name in inside}
         used = sys.modules.get("evis_contract.summary_verify")  # whoever has not loaded that cannot have put summaries to use
-        said = used.in_force(self) if used is not None else None
-        return deep_digest(self.digest if said is None else f"{self.digest} with {said}", {name: "missing" if r is None else "itself" if name in above else r.deep((*above, self.id)) for name, r in known.items()})
+        known = {}  # what each region runs is looked up a few times
+
+        def children(r):
+            if id(r) not in known:
+                inside = {e["child" if e["kind"] == "loop_call" else "callee"] for e in r.contract.get("effects", ()) if e["kind"] in schema.CALLS}
+                known[id(r)] = [(name, r.regions.get(name)) for name in sorted(inside)]
+            return known[id(r)]
+
+        def make(r, parts):
+            said = used.in_force(r) if used is not None else None
+            return deep_digest(r.digest if said is None else f"{r.digest} with {said}", parts)
+        return from_below(self, children, lambda r: r.id, make, above)
 
     def check(self):
         """`verify.check_self` on the contract as it is now, and for nested loops and called functions, whether
         what is said about them agrees with their own contracts. Remembered by content, so an edited contract is
         checked again."""
         r = _checked(json.dumps(self.contract, sort_keys=True), verify.TIMEOUT_MS, verify.STRICT_SMT)
+        if r.problems == [verify.TOO_DEEP]:
+            _checked.cache_clear()
         wrong = self._child_problems()
         return verify.SelfCheck(False, r.problems + wrong, r.stats, r.lost + [("child",)] * len(wrong)) if wrong else r
 
