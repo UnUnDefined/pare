@@ -15,6 +15,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -327,6 +328,13 @@ Value *emitTableHolds(IR &B, Value *Base, function_ref<std::optional<uint8_t>(un
 
 // A row has one bit per high half for each low half; the first one is for bytes below 0x80. Both are in both lanes.
 std::pair<Value *, Value *> emitRowsOf(IR &B, Value *Table, Value *Want, const ByteSet &Never) {
+  // Keep the 256-byte table loads inside the scan block: hoisting them across an outer gate loop makes the allocator keep
+  // eight ymm registers live through the wait loop and spill/reload them around the scan on every visit.
+  auto *FT = FunctionType::get(Table->getType(), {Table->getType()}, false);
+  CallInst *Keep = B.CreateCall(FT, InlineAsm::get(FT, "", "=r,0", /*hasSideEffects=*/true), {Table});
+  Keep->setDoesNotThrow();
+  Keep->addFnAttr(Attribute::WillReturn);
+  Table = Keep;
   auto *V32 = FixedVectorType::get(B.getInt8Ty(), 32);
   Value *All = B.CreateVectorSplat(32, Want), *Row[2];
   SmallVector<int, 32> Swap;
@@ -406,7 +414,7 @@ LoopGuard::Peeled peelAnew(const Loop &L, unsigned Count) {
 // evis_loop_utils.cpp does it, but there may be no copies in front.
 LoopGuard::Peeled wayBack(const Loop &L, unsigned Again) {
   LoopGuard::Peeled R = peelAnew(L, Again);
-  BasicBlock *Before = R.Phis[0]->getIncomingBlock(0u); // nobody else comes to the first copy
+  BasicBlock *Before = R.First->getSinglePredecessor(); // nobody else comes to the first copy
   Before->getTerminator()->replaceSuccessorWith(R.First, R.Gate);
   for (auto [Q, P] : zip_equal(R.Phis, R.Gate->phis()))
     P.addIncoming(Q->removeIncomingValue(0u, /*DeletePHIIfEmpty=*/false), Before);
@@ -419,7 +427,7 @@ LoopGuard::Peeled wayBack(const Loop &L, unsigned Again) {
 void shortTextsApart(const ByteRunSite &S, int64_t Least) {
   const MDNode *Notes = S.L.getLoopID();
   const LoopGuard::Peeled R = LoopGuard::peelLoop(S.L, 1, S.DT, S.LI); // one turn, which goes on to R.Gate. Now it goes on to itself
-  BasicBlock *Before = R.Phis[0]->getIncomingBlock(0u);
+  BasicBlock *Before = R.First->getSinglePredecessor();
   LLVMContext &X = Before->getContext();
   MDNode *Mine = nullptr;
   if (Notes) { // a node says which loop it is, so each has its own
@@ -449,41 +457,113 @@ void shortTextsApart(const ByteRunSite &S, int64_t Least) {
   Old->eraseFromParent();
 }
 
-// The credit of a loop, see CreditRule.
+// The edges to `Old` from copies to which nobody comes yet lead to `To` in place of it. Returns what the header phis have there.
+SmallVector<PHINode *, 8> lead(BasicBlock *Old, BasicBlock *To) {
+  const DominatorTree Tree(*Old->getParent());
+  SmallVector<BasicBlock *, 4> Ends; // one for each edge
+  copy_if(predecessors(Old), std::back_inserter(Ends), [&](BasicBlock *X) { return !Tree.isReachableFromEntry(X); });
+  SmallVector<PHINode *, 8> Out;
+  for (PHINode &G : Old->phis()) {
+    PHINode *P = PHINode::Create(G.getType(), unsigned(Ends.size()), "", To);
+    for (BasicBlock *X : Ends)
+      P->addIncoming(G.removeIncomingValue(X, /*DeletePHIIfEmpty=*/false), X);
+    Out.push_back(P);
+  }
+  for (BasicBlock *X : Ends)
+    X->getTerminator()->replaceSuccessorWith(Old, To);
+  return Out;
+}
+
+// How likely a branch goes the one way and the other. Without that LLVM takes the gate for the inside of a hot loop, and what its kernels need is kept in registers,
+// or saved and loaded again, also for those who never get to them. That was 1% of csv_core.
+MDNode *likely(LLVMContext &X, uint32_t Yes, uint32_t No) { return MDBuilder(X).createBranchWeights(Yes, No); }
+
+// The credit of a loop in which only the byte decides, see CreditRule. It is settled on the way back and not right behind a run, so a loop that ends
+// in the turns in between pays nothing for it.
 class Purse {
 public:
-  // Gate: where every visit begins. Back: the first of the turns between two visits, to which nobody comes yet.
-  Purse(BasicBlock *Gate, BasicBlock *Back, const CreditRule &C) : Back(Back) {
-    const DominatorTree Tree(*Gate->getParent());
-    Type *I64 = Type::getInt64Ty(Gate->getContext());
-    Kept = PHINode::Create(I64, 4, "", Back->getFirstNonPHIIt());
+  // P.Test is the gate, and the copies in Back lead there. Nobody comes to them yet.
+  Purse(const LoopGuard::PreheaderFork &P, const LoopGuard::Peeled &Back, const CreditRule &C, const DebugLoc &Where) : Back(Back), Where(Where) {
+    BasicBlock *Gate = P.Test;
+    LLVMContext &X = Gate->getContext();
+    Type *I64 = Type::getInt64Ty(X);
+    BasicBlock *Check = BasicBlock::Create(X, "evis.credit", Gate->getParent(), P.Rest);
+    const SmallVector<PHINode *, 8> At = lead(Gate, Check);
+    for (auto [G, M, V] : zip_equal(Gate->phis(), P.Merged, At))
+      G.addIncoming(V, Check), M.second->addIncoming(V, Check);
+    Sum = PHINode::Create(I64, 4, "", Back.First->getFirstNonPHIIt());
     Now = PHINode::Create(I64, 4, "", Gate->getFirstNonPHIIt());
-    for (BasicBlock *X : predecessors(Gate))
-      Now->addIncoming(Tree.isReachableFromEntry(X) ? static_cast<Value *>(ConstantInt::getSigned(I64, C.First)) : Kept, X);
+    IR B(Check);
+    B.SetCurrentDebugLocation(Where);
+    Value *Next = B.CreateBinaryIntrinsic(Intrinsic::smin, B.CreateSub(Sum, B.getInt64(uint64_t(C.Ask))), B.getInt64(uint64_t(C.Cap)));
+    B.CreateCondBr(B.CreateICmpSGE(Next, B.getInt64(0)), Gate, P.Rest)->setMetadata(LLVMContext::MD_prof, likely(X, 1, 1));
+    for (BasicBlock *E : predecessors(Gate))
+      Now->addIncoming(E == Check ? Next : ConstantInt::getSigned(I64, C.First), E);
   }
 
-  // K turns are done at End, which goes to Rest: from now on only if the credit is used up, or if the counters leave less than Room of the Turns that there
-  // were at the gate. Null if they are not known. The phis of Back have their values from End already, if it has phis.
-  void settle(BasicBlock *End, BasicBlock *Rest, const CreditRule &C, Value *K, Value *Turns, int64_t Room, const DebugLoc &Where) {
+  // K turns are done at End, which goes to Rest or to Back. From now on it always goes to Back, whose phis have their values from End already.
+  void ran(BasicBlock *End, Value *K) {
     Instruction *Old = End->getTerminator();
     auto *Asked = isa<CondBrInst>(Old) ? dyn_cast<Instruction>(cast<CondBrInst>(Old)->getCondition()) : nullptr;
+    for (BasicBlock *S : SmallVector<BasicBlock *, 2>(successors(End)))
+      if (S != Back.First)
+        S->removePredecessor(End, /*KeepOneInputPHIs=*/true);
     IR B(Old);
     B.SetCurrentDebugLocation(Where);
-    Value *Sum = B.CreateAdd(Now, B.CreateSub(K, B.getInt64(uint64_t(C.Ask))));
-    Value *Next = B.CreateBinaryIntrinsic(Intrinsic::smin, Sum, B.getInt64(uint64_t(C.Cap)));
-    Value *Go = B.CreateICmpSGE(Next, B.getInt64(0));
-    if (Turns)
-      Go = B.CreateAnd(Go, B.CreateICmpUGE(B.CreateSub(Turns, K), B.getInt64(uint64_t(Room))));
-    B.CreateCondBr(Go, Back, Rest);
-    Kept->addIncoming(Next, End);
+    Sum->addIncoming(B.CreateAdd(Now, K), End);
+    B.CreateBr(Back.First);
     Old->eraseFromParent();
     if (Asked && Asked->use_empty())
       Asked->eraseFromParent();
   }
 
 private:
-  BasicBlock *Back;
-  PHINode *Now, *Kept;
+  const LoopGuard::Peeled &Back;
+  const DebugLoc Where;
+  PHINode *Now, *Sum; // the credit at the gate, and what a visit has made of it
+};
+
+constexpr unsigned kRoundMulti = 4; // turns per wait round for multi-block loops (single-block loops use 1 turn/round so the wait loop fits in one cache line)
+
+// The other half of CreditRule, for a loop whose state decides as well. A visit that was worth it goes back to the gate as it would without a credit, and
+// pays nothing for this. Any other goes through rounds of copies, and at the gate stands only how many of them it will be the next time.
+class Patience {
+public:
+  // P.Test is the gate, and the copies in Round lead to a block in front of it. Nobody comes to them yet.
+  Patience(LoopGuard::PreheaderFork &P, const LoopGuard::Peeled &Round, bool AllowUnroll, const DebugLoc &Where) : P(P), Round(Round) {
+    BasicBlock *Gate = P.Test;
+    LLVMContext &X = Gate->getContext();
+    Type *I64 = Type::getInt64Ty(X);
+    BasicBlock *Turned = BasicBlock::Create(X, "evis.wait", Gate->getParent(), P.Rest);
+    const SmallVector<PHINode *, 8> At = lead(Round.Gate, Turned);
+    for (auto [Q, G, V] : zip_equal(Round.Phis, Gate->phis(), At))
+      Q->addIncoming(V, Turned), G.addIncoming(V, Turned);
+    Left = PHINode::Create(I64, 4, "", Round.First->getFirstNonPHIIt());
+    Now = PHINode::Create(I64, 4, "", Gate->getFirstNonPHIIt());
+    IR B(Turned);
+    B.SetCurrentDebugLocation(Where);
+    Value *Fewer = B.CreateSub(Left, B.getInt64(1)), *Twice = B.CreateShl(Now, 1);
+    auto *Latch = B.CreateCondBr(B.CreateICmpEQ(Fewer, B.getInt64(0)), Gate, Round.First);
+    LoopGuard::markLoweredLatch(*Latch, /*DisableVectorize=*/true, /*DisableUnroll=*/!AllowUnroll, /*AlignBytes=*/64);
+    Latch->setMetadata(LLVMContext::MD_prof, likely(X, 1, 31));
+    Left->addIncoming(Fewer, Turned);
+    for (BasicBlock *E : predecessors(Gate))
+      Now->addIncoming(E == Turned ? Twice : B.getInt64(1), E);
+  }
+
+  // End goes to Rest, in some cases or always. Now it waits in place of that.
+  void wait(BasicBlock *End) {
+    for (auto [Q, M] : zip_equal(Round.Phis, P.Merged))
+      Q->addIncoming(M.second->getIncomingValueForBlock(End), End);
+    Left->addIncoming(Now, End);
+    P.Rest->removePredecessor(End, /*KeepOneInputPHIs=*/true);
+    End->getTerminator()->replaceSuccessorWith(P.Rest, Round.First);
+  }
+
+private:
+  const LoopGuard::PreheaderFork &P;
+  const LoopGuard::Peeled Round;
+  PHINode *Now, *Left; // rounds: how many if this visit is for nothing, and how many are still to come
 };
 
 } // namespace
@@ -578,7 +658,7 @@ void emitByteRun(const ByteRunSpec &R, const ByteRunSite &S) {
   const SmallVector<Value *, 8> Moved = P.close(Due, First, End, K, R.Moves);
 
   if (Twice && !Credit) {
-    BasicBlock *Before = Front.Phis[0]->getIncomingBlock(0u); // nobody else comes to the first copy yet
+    BasicBlock *Before = Front.First->getSinglePredecessor(); // nobody else comes to the first copy yet
     Now Start;
     for (auto [Q, M] : zip_equal(Front.Phis, P.Merged))
       Start[M.first] = Q->getIncomingValue(0u);
@@ -607,7 +687,7 @@ void emitByteRun(const ByteRunSpec &R, const ByteRunSite &S) {
   if (Credit) {
     for (auto [Q, V] : zip_equal(Back.Phis, Moved))
       Q->addIncoming(V, End);
-    Purse(P.Test, Back.First, R.Credit).settle(End, P.Rest, R.Credit, K, Turns, R.MinTurns + int64_t(R.AgainTurns), S.Where);
+    Purse(P, Back, R.Credit, S.Where).ran(End, K);
   }
   if (R.Place == Placement::RegionFar)
     moveOut(F, Cold, "evis.subset_scan", "seq_subset_scan");
@@ -616,7 +696,7 @@ void emitByteRun(const ByteRunSpec &R, const ByteRunSite &S) {
 // -- up to four runs behind one gate ----------------------------------------------------------------------------------------
 
 void emitGatedRuns(Function &F, Loop &L, const DominatorTree &DT, const LoopInfo &LI, const DebugLoc &Where, ArrayRef<ByteRunSpec> Runs,
-                   function_ref<Value *(size_t, LoopGuard::TurnGate &, int64_t, Value **)> Enough,
+                   function_ref<Value *(size_t, LoopGuard::TurnGate &, int64_t)> Enough,
                    function_ref<RunEnd(size_t, LoopGuard::TurnGate &, BasicBlock *, BasicBlock *, bool)> Emit) {
   int64_t Peel = kMostCopies;
   for (const ByteRunSpec &R : Runs)
@@ -636,22 +716,60 @@ void emitGatedRuns(Function &F, Loop &L, const DominatorTree &DT, const LoopInfo
     Copies = copies(L, Knows && uint64_t(Most) * turnSize(L) <= kSearchCopied ? Most : std::min<int64_t>(Peel, kSearchCopies));
   }
   const unsigned Again = GoesOn ? copies(L, Runs[0].AgainTurns) : 0;
-  const bool Credit = Knows && Again;
+  const bool Credit = Knows && Again, Waits = Credit && any_of(Runs, [](const ByteRunSpec &R) { return R.AsksState; });
   LoopGuard::markLoweredLoop(L); // now, while the LoopInfo still knows the loop
-  LoopGuard::TurnGate G(L, DT, LI, Where, Copies, Again);
+  BasicBlock *BeforePeels = L.getHeader()->getPrevNode();
+  const unsigned PerRound = L.getNumBlocks() == 1 ? 1u : kRoundMulti;
+  LoopGuard::Peeled Round;
+  if (Waits)
+    Round = wayBack(L, PerRound);
+  std::optional<DominatorTree> Tree; // of the function with these copies in it
+  std::optional<LoopInfo> Loops;
+  if (Waits)
+    Tree.emplace(F), Loops.emplace(*Tree);
+  LoopGuard::TurnGate G(Waits ? *Loops->getLoopFor(L.getHeader()) : L, Waits ? *Tree : DT, Waits ? *Loops : LI, Where, Copies, Again);
   Value *Due = nullptr;
-  SmallVector<Value *, 4> Left(Runs.size(), nullptr);
   for (size_t I = 0; I < Runs.size(); ++I) {
-    Value *Ok = Enough(I, G, Copies ? Runs[I].MinTurns : Runs[I].Alone, Credit ? &Left[I] : nullptr);
+    Value *Ok = Enough(I, G, Copies ? Runs[I].MinTurns : Runs[I].Alone);
     Due = Due ? G.B.CreateOr(Due, Ok) : Ok;
   }
   std::optional<Purse> Money;
-  if (Credit)
-    Money.emplace(G.P.Test, G.Back.First, Runs[0].Credit);
+  std::optional<Patience> Calm;
+  if (Waits) {
+    Calm.emplace(G.P, Round, PerRound == 1, Where);
+    // Without weights on the peeled copies' loop-exit checks, LLVM assumes 50% exit per copy (0.5^8 < 0.004 at the gate)
+    // and marks the wait loop cold, skipping loop alignment and spilling registers inside it.
+    SmallPtrSet<BasicBlock *, 32> Inside;
+    for (BasicBlock *X = BeforePeels ? BeforePeels->getNextNode() : &F.front(); X != G.P.Rest; X = X->getNextNode())
+      Inside.insert(X);
+    for (BasicBlock *X : Inside)
+      if (X != G.P.Test && X != G.No)
+        if (auto *Br = dyn_cast<CondBrInst>(X->getTerminator()); Br && !Br->getMetadata(LLVMContext::MD_prof))
+          if (const bool A = Inside.count(Br->getSuccessor(0)), B = Inside.count(Br->getSuccessor(1)); A != B)
+            Br->setMetadata(LLVMContext::MD_prof, likely(F.getContext(), A ? 15 : 1, B ? 15 : 1));
+  } else if (Credit) {
+    Money.emplace(G.P, G.Back, Runs[0].Credit, Where);
+  }
   auto Leave = [&](BasicBlock *End, Value *K, size_t I) {
-    G.leave(End, K, Runs[I].Long, Runs[I].Moves);
+    G.leave(End, K, Calm ? Runs[I].Credit.Ask : Runs[I].Long, Runs[I].Moves);
     if (Money)
-      Money->settle(End, G.P.Rest, Runs[I].Credit, K, Left[I], Runs[I].MinTurns + Again, Where);
+      Money->ran(End, K);
+    if (Calm)
+      Calm->wait(End);
+  };
+  // No run could be asked. With a credit that is a visit too, one that skipped nothing.
+  auto Missed = [&](BasicBlock *End) {
+    if (!Calm)
+      return Leave(End, G.B.getInt64(0), 0);
+    G.B.SetInsertPoint(End);
+    G.B.CreateBr(G.P.Rest);
+    G.P.skip(End);
+    Calm->wait(End);
+  };
+  auto Close = [&](BasicBlock *Fast) {
+    G.close(Fast, Due);
+    if (Credit)
+      G.P.Test->getTerminator()->setMetadata(LLVMContext::MD_prof, likely(F.getContext(), Waits ? 7 : 1, Waits ? 1 : 7));
   };
   // If it is moved out, all ways end in Out, with the number of turns that are done: 0 if there was no run. What follows from it is computed behind the
   // call, so that one number comes back, and with several ways also which one was taken. Both in one register was tried: the call got shorter,
@@ -661,7 +779,7 @@ void emitGatedRuns(Function &F, Loop &L, const DominatorTree &DT, const LoopInfo
   SmallVector<BasicBlock *, 5> Begin;
   for (size_t I = 0; I < Runs.size(); ++I)
     Begin.push_back(G.block("evis.gate"));
-  BasicBlock *Out = Cold ? G.block("evis.out") : nullptr, *Miss = Cold || Money ? G.block("evis.miss") : G.No;
+  BasicBlock *Out = Cold ? G.block("evis.out") : nullptr, *Miss = Cold || Credit ? G.block("evis.miss") : G.No;
   Begin.push_back(Miss);
   SmallVector<RunEnd, 4> Ends;
   for (size_t I = 0; I < Runs.size(); ++I) {
@@ -672,9 +790,9 @@ void emitGatedRuns(Function &F, Loop &L, const DominatorTree &DT, const LoopInfo
       Leave(Ends[I].End, Ends[I].Turns, I);
   }
   if (!Cold) {
-    if (Money) // a visit without a run costs as much as any other, and may have come one byte too early
-      Leave(Miss, B.getInt64(0), 0);
-    G.close(Begin[0], Due);
+    if (Credit)
+      Missed(Miss);
+    Close(Begin[0]);
     return;
   }
   B.SetInsertPoint(Miss);
@@ -698,20 +816,22 @@ void emitGatedRuns(Function &F, Loop &L, const DominatorTree &DT, const LoopInfo
       Way->addIncoming(B.getInt64(I), Ends[I].End);
     Behind.push_back(G.block("evis.leave"));
   }
-  BasicBlock *None = Money ? Behind[0] : G.No; // as above: with K = 0 nothing moves
+  BasicBlock *None = Waits ? G.block("evis.none") : Credit ? Behind[0] : G.No; // with K = 0 nothing moves
   B.SetInsertPoint(After);
   if (Way) {
     SwitchInst *S = B.CreateSwitch(Way, None, Ways);
     for (unsigned I = 0; I < Ways; ++I)
       S->addCase(B.getInt64(I), Behind[I]);
-  } else if (Money) {
+  } else if (None == Behind[0]) {
     B.CreateBr(None);
   } else {
     B.CreateCondBr(B.CreateICmpNE(K, B.getInt64(0)), Behind[0], None);
   }
   for (unsigned I = 0; I < Ways; ++I)
     Leave(Behind[I], K, I);
-  G.close(Begin[0], Due);
+  if (Waits)
+    Missed(None);
+  Close(Begin[0]);
   moveOut(F, Blocks, "evis.parser_run", "seq_parser_run");
 }
 
