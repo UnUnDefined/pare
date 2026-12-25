@@ -12,6 +12,8 @@ Several classes can say the same set. Which one is taken is a preference, and th
 No byte is special here, and nothing asks what a loop is for.
 """
 
+from collections.abc import Iterable
+
 ORDERS = {
     "x86": ("eq1", "eq2", "eq3", "sign", "range", "low", "high", "full"),              # seq_scan. Its text has no proof with `nib`
     "parsers": ("eq1", "nib", "eq2", "eq3", "sign", "range", "low", "high", "full"),   # seq_parser_run: one row for as many stops as it takes
@@ -19,13 +21,41 @@ ORDERS = {
 }
 
 
+TABLES = {"eq1": 1, "eq2": 2, "eq3": 3, "sign": 0, "range": 2, "nib": 1, "low": 4, "high": 4, "full": 6}  # how many rows: `classFits` of the plugin asks for just as many
+
+
 def _same(x):
     return bytes([x]) * 16
 
 
+def _fits(name, tables):
+    """`classFits` of the plugin once more: which tables are ones of this class at all"""
+    if len(tables) != TABLES[name] or any(len(r) != 16 for r in tables):
+        return False
+    if name in ("low", "high", "full"):
+        return all(tables[i] == _same(x) for i, x in ((2, 15), (3, 0), (5, 128))[:3 if name == "full" else 2])
+    return name == "nib" or all(r == _same(r[0]) for r in tables)
+
+
+def _known(name):
+    if not isinstance(name, str) or name not in TABLES:
+        raise ValueError(f"no such class of bytes: {name}")
+
+
+def _checked(some):
+    """Validate before deduplicating. False and 0, for example, compare equal."""
+    if not isinstance(some, Iterable):
+        raise ValueError("something else than bytes")
+    for x in some:
+        if type(x) is not int or not 0 <= x < 256:
+            raise ValueError("something else than bytes")
+        yield x
+
+
 def rows(name, idle):
-    """The tables, 16 bytes each, with which this class skips `idle` and nothing else. None if it cannot."""
-    idle = frozenset(idle)
+    """The tables, 16 bytes each, with which this class skips `idle` and nothing else. None if it cannot: no class can say no byte, or every byte."""
+    _known(name)
+    idle = frozenset(_checked(idle))
     stops = sorted(set(range(256)) - idle)
     if not idle or not stops:
         return None
@@ -43,20 +73,20 @@ def rows(name, idle):
             for x in stops:
                 row[x & 15] = x
             out = [bytes(row)]
-    elif name in ("low", "high", "full"):
+    else:  # low, high, full
         above = {x in idle for x in range(128, 256)}
         if name == "full" or above == {name == "low"}:
             want = idle if name == "high" else frozenset(stops)  # what a set bit means
             row = lambda half: bytes(sum(1 << h for h in range(8) if 16 * (h + 8 * half) + lo in want) for lo in range(16))  # noqa: E731
             out = [row(0), bytes(1 << (h & 7) for h in range(16)), _same(15), _same(0)] + ([row(1), _same(128)] if name == "full" else [])
-    else:
-        raise ValueError(f"no such class of bytes: {name}")
     return out if out is not None and skipped(name, out) == idle else None
 
 
 def choose(kind, idle):
     """(class, tables) for a set of bytes: the first in ORDERS[kind] that can say it. There is always one, for `full` can say everything but no byte and every byte."""
-    idle = frozenset(idle)
+    if not isinstance(kind, str) or kind not in ORDERS:
+        raise ValueError(f"no such order of classes: {kind}")
+    idle = frozenset(_checked(idle))
     for name in ORDERS[kind]:
         if (out := rows(name, idle)) is not None:
             return name, out
@@ -64,7 +94,15 @@ def choose(kind, idle):
 
 
 def skipped(name, rows):
-    """The set of bytes that a class with these tables skips: `classSkips` of the plugin once more."""
+    """The set of bytes that a class with these tables skips: `classSkips` of the plugin once more. Tables that the plugin would not take are an error."""
+    _known(name)
+    # Validate and interpret the same snapshot, even when given iterators. bytes(n) would allocate n zeros.
+    if not isinstance(rows, Iterable):
+        raise ValueError(f"tables that do not fit the class {name}")
+    rows = [r if isinstance(r, bytes) else bytes(_checked(r)) for r in rows]
+    if not _fits(name, rows):
+        raise ValueError(f"tables that do not fit the class {name}")
+
     def skip(b):
         if name == "nib":
             return (rows[0][b & 15] if b < 128 else 0) != b

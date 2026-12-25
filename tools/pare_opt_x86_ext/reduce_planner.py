@@ -62,40 +62,13 @@ def moving(code, streams):
     return out
 
 
-def linear(turn, i, by=1):
-    """(constant, {node: factor}, turns) of node `i`, times `by`: `turns` is the factor of the turn number. What is no sum counts as one number."""
-    n = turn.nodes[i]
-    if n["op"] == "turn":
-        return 0, {}, by
-    if n["op"] == "const":
-        return by * int(n["c"][0]), {}, 0
-    if n["op"] != "sum":
-        return 0, {i: by}, 0
-    c, rest, t = by * int(n["c"][0]), {}, 0
-    for a, k in zip(n["a"], n["c"][1:]):
-        c2, rest2, t2 = linear(turn, a, by * int(k))
-        c, t = c + c2, t + t2
-        for x, f in rest2.items():
-            rest[x] = rest.get(x, 0) + f
-    return c, rest, t
-
-
 def front(turn):
     """Uops until a run knows that it has too few turns: the number of turns that each counter allows (`turnsOf` in the plugin), the smallest of these numbers, and the
     test. A counter that goes from zero to a number costs nothing, the bytes between two pointers one, and a step that is no power of two a multiplication
     and two shifts."""
     out = LENGTH_TEST
-    for at, g in enumerate(turn.d["count"]):
-        n = turn.nodes[g["node"]]
-        w = n["w"] if g["kind"] != "fact" else turn.nodes[n["a"][0]]["w"]
-        c, rest, step = linear(turn, g["node"]) if g["kind"] != "fact" else linear(turn, n["a"][0])
-        if g["kind"] == "fact":
-            c2, rest2, step2 = linear(turn, n["a"][1])
-            c, step = c - c2, step - step2
-            rest = {x: rest.get(x, 0) - rest2.get(x, 0) for x in {*rest, *rest2}}
-        signed = lambda x: ((x + (1 << w - 1)) & (1 << w) - 1) - (1 << w - 1)  # noqa: B023, E731
-        c, step, rest = signed(c), abs(signed(step)), [f for f in map(signed, rest.values()) if f]
-        out += max(0, len(rest) + (c != 0) - 1) + (0 if step <= 1 else 1 if step & step - 1 == 0 else 3) + (at > 0)
+    for at, (c, known, step) in enumerate(map(turn.counter, turn.d["count"])):
+        out += max(0, len(known) + (c != 0) - 1) + turns.dividing(step) + (at > 0)
     return out
 
 
@@ -128,74 +101,87 @@ def width(turn, steps, forks, blocks, codes, force=None):
 
 def one_turn(job):
     machine.quiet()
-    return reduce_proofs.turn(*job)
+    said, why = turns.answer(reduce_proofs.turn, job)
+    return said or (None, why)
 
 
 def one_proof(job):
     """One of the other proofs, or what went wrong with it"""
     machine.quiet()
     kind, args = job
-    try:
-        return getattr(reduce_proofs, kind)(*args)
-    except (proofs.solver.Reject, ValueError, KeyError, IndexError) as e:
-        return {"name": kind, "proved": False, "queries": 0, "seconds": 0, "why": f"error {e!r}"}
+    said, why = turns.answer(getattr(reduce_proofs, kind), args)
+    return {"name": kind, "proved": False, "queries": 0, "seconds": 0, "why": why} if why else said
 
 
-def gather(contracts, survey, only=None):
-    """[(contracts of this loop, loop of the survey, its turn, machine code, entrances, module)]"""
+def usable(turn, codes):
+    """`machine.usable`. A block that the file beside the survey does not have is none"""
+    here = lambda b: not isinstance(b, dict) or all(b.get(k) in codes for k in ("name", "fold"))  # noqa: E731
+    return machine.usable({**turn, "blocks": [b if here(b) else f"{b.get('lanes')} turns at once have no code" for b in turn["blocks"]]}, codes)
+
+
+def gather(contracts, survey, only=None, refused=None, force=None):
+    """[(contracts of this loop, loop of the survey, its turn, machine code, entrances, module)]. `refused` gets a row for each of the others."""
     known, out = {}, []
     for c in schema.load(contracts, check=False).contracts:
         if c["kind"] == "loop" and c["contract_complete"]:
             known.setdefault(planner.key(c), []).append(c)
     for m in kernels.survey(Path(survey) / "reduce"):
-        mine = [x for x in m["loops"] if "turn" in x and x.get("reductions") and (only is None or only(x))]
+        mine = turns.selected(m, only, refused, force, "reductions")
         if mine:
-            of = lambda x, m=m: m["turns"][x.get("samples", x["turn"])]  # noqa: E731  the same turn, compiled for the processor of this function
-            names = [b[k] for x in mine for b in of(x)["blocks"] if isinstance(b, dict) for k in ("name", "fold")]
+            names = [b.get(k) for _, t in mine for b in t["blocks"] if isinstance(b, dict) for k in ("name", "fold")]
             codes, enter = reduce_proofs.compiled(m["blocks"], names), proofs.functions(m["blocks"])
-            out += [(known.get((x["function"], x["header"]), []), x, machine.usable(of(x), codes), codes, enter, m) for x in mine]
+            out += [(known.get((x["function"], x["header"]), []), x, usable(t, codes), codes, enter, m) for x, t in mine]
     return out
 
 
 def make(contracts, survey, workers=None, only=None, force=None):
-    """(candidates, evidence by proof id, a row for every loop with a reduction). `force`, for tests: this many lanes, or "any" for the best
+    """(candidates, evidence by proof id, a row for every loop: the planned ones have an empty `why`, and all others a reason). `force`, for tests: this many lanes, or "any" for the best
     number, whether it pays or not and whatever LLVM does itself."""
-    rows, wanted, loops = [], [], Loops(contracts)
-    for found, x, turn, codes, enter, m in gather(contracts, survey, only):
+    rows, refused, wanted, loops = [], [], [], Loops(contracts)
+    for found, x, turn, codes, enter, m in gather(contracts, survey, only, refused, force):
         row = {"function": x["function"], "header": x["header"], "source": x.get("source", ""), "turn": x["turn"], "steps": x["steps"], "forks": x["forks"], "reductions": x["reductions"], "why": ""}
         rows.append(row)
-        t = turns.Turn(turn["text"])
-        choice = width(t, x["steps"], x["forks"], turn["blocks"], codes, force)
+        try:
+            choice = width(turns.Turn(turn["text"]), x["steps"], x["forks"], turn["blocks"], codes, force)
+        except turns.MALFORMED as e:
+            row["why"] = turns.unread(e)
+            continue
         if x["vectorized"] and force is None:
             row["why"] = "LLVM vectorizes this loop itself"
         elif len(found) != 1:
             row["why"] = "no single contract"
         elif choice is None:
-            row["why"] = "not cheaper"
+            row["why"] = "not cheaper" if any(isinstance(b, dict) for b in turn["blocks"]) else turns.no_block(turn["blocks"])
         else:
             spec, cost = choice
             row["lanes"], row["cost"] = spec["lanes"], round(cost.kernel_uops_per_turn, 2)
             wanted.append((row, found[0], x, turn, codes, enter, m, spec, cost))
     checked = planner.each(one_turn, [(c, x["about"], turn["text"]) for _, c, x, turn, *_ in wanted], workers)
     jobs = []
-    for (row, _, x, turn, codes, enter, m, spec, _), (facts, why) in zip(wanted, checked):
-        row["why"], row["turn_proof"] = why or "", facts
+    for (row, _, x, turn, codes, enter, m, spec, _), (facts, why) in zip(wanted, checked, strict=True):
+        row["turn_proof"] = facts
+        row["why"] = why or ("" if facts else "the turn is not proved, and nobody says why")
         if not facts:
             continue
-        head, sums = turn["lanes"], [[r["op"], r["width"]] for r in x["reductions"]]
+        try:
+            head, sums = turn["lanes"], [[r["op"], r["width"]] for r in x["reductions"]]
+            entrance = enter[head["name"]]
+        except turns.MALFORMED as e:
+            row["why"] = turns.unread(e)
+            continue
         jobs += [(row, (kind, tuple(s))) for s in sorted({tuple(s) for s in sums}) for kind in ("laws", "induction")]
-        jobs += [(row, ("block", (turn["text"], spec, codes[spec["name"]]))), (row, ("fold", (sums, spec["lanes"], spec["fold"], codes[spec["fold"]]))), (row, ("entrance", (turn["text"], head, enter[head["name"]])))]
+        jobs += [(row, ("block", (turn["text"], spec, codes[spec["name"]]))), (row, ("fold", (sums, spec["lanes"], spec["fold"], codes[spec["fold"]]))), (row, ("entrance", (turn["text"], head, entrance)))]
         if x["about"]["outs"]:
             jobs.append((row, ("order", (turn["text"],))))
     first = {}  # each question once
     for i, (_, job) in enumerate(jobs):
         first.setdefault(planner.question(job), i)
-    said = dict(zip(first, planner.each(one_proof, [jobs[i][1] for i in first.values()], workers)))
+    said = dict(zip(first, planner.each(one_proof, [jobs[i][1] for i in first.values()], workers), strict=True))
     for row, job in jobs:
         r = said[planner.question(job)]
         row.setdefault("proofs", []).append(r)
         if not r["proved"]:
-            row["why"] = row["why"] or f"not proved: {r['name']} {r['why']}"[:200]
+            row["why"] = row["why"] or f"not proved: {r['name']} {r.get('why') or 'no reason given'}"[:200]
     candidates, evidence = [], {}
     for row, c, x, turn, codes, enter, m, spec, cost in wanted:
         if row["why"]:
@@ -209,7 +195,7 @@ def make(contracts, survey, workers=None, only=None, force=None):
         candidates.append(OptCandidate("evis_vec", "lanes", more["module"], x["function"], HOOK[hook], m["functions"][x["function"]], x["header"], row["turn_proof"]["region"], row["turn_proof"]["contract"],
                                        params, cost, proof, more, loops.facts(x["function"], hook, x["header"], data_exit=False)))
     candidates.sort(key=lambda c: (c.function, c.header_block))
-    return candidates, evidence, rows
+    return candidates, evidence, rows + refused
 
 
 # -- a plan ----------------------------------------------------------------------------------------------------------------------
@@ -236,7 +222,7 @@ def main(argv):
     candidates, evidence, rows = make(a.contracts, a.survey, a.workers, lambda x: a.only in x["function"])
     write_plan(a.plan, candidates, kernels.evis_digest())
     proofs.publish(Path(a.plan).with_suffix(".proofs.json"), json.dumps({"entries": evidence, "loops": rows}, indent=1))
-    print(f"{len(rows)} loops with reductions, {len(candidates)} planned")
+    print(f"{sum('turn' in r for r in rows)} loops with reductions, {len(candidates)} planned")
     for r in rows:
         if not r["why"]:
             print(f"  {r['lanes']:2} lanes, {r['cost']:5.2f} instructions for {r['steps']:3} steps  {'+'.join(x['op'] + str(x['width']) for x in r['reductions'])}  {r['function'][-60:]} {r['header']}  {r['source'][-50:]}")

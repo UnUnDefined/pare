@@ -18,8 +18,6 @@ It is a turn of `coldexit_proofs.py` with these besides:
 
 `refused` is the table of what goes together. evis_vec_walker.cpp has the same one, and this one counts.
 """
-import json
-
 from pare_opt_x86_ext import coldexit_proofs, reduce_proofs, turns
 
 VERSION = 2
@@ -38,9 +36,10 @@ def need(ok, why):
 
 class Turn(coldexit_proofs.Turn):
     def __init__(self, text):
-        d = json.loads(text) if isinstance(text, str) else text
-        need(d.get("v") == VERSION and KEYS <= set(d) <= KEYS | {"live"}, "a turn of another version")
+        d = turns.parse(text)
+        need(isinstance(d, dict) and d.get("v") == VERSION and KEYS <= set(d) <= KEYS | {"live"}, "a turn of another version")
         super().__init__(dict(d, scratch=[]))  # there a turn with stack slots is one of another kind. Here they are areas like all others
+        self.well_formed(d)
         self.d = d
         self.folds, self.cursors, self.ahead = d["folds"], d["cursors"], d["lookahead"]
         self.masks = list(dict.fromkeys(c["mask"] for c in self.cursors))  # each different one once: cursors that move in the same turns have one count
@@ -50,10 +49,21 @@ class Turn(coldexit_proofs.Turn):
         self.guards = self.below([g["node"] for g in d["stop"]])  # what has to be known before a block does anything
         self.described_well()
 
+    @staticmethod
+    def well_formed(d):
+        """What `turns.described` does not know: everything that only these turns have. Before anybody looks at it, so that a text of any kind is refused and never a TypeError"""
+        whole = turns.whole
+        node = lambda x: whole(x) and 0 <= x < len(d["nodes"])  # noqa: E731
+        need(isinstance(d["scratch"], list) and all(isinstance(x, dict) and whole(x["lo"], x["hi"]) and node(x["root"]) for x in d["scratch"]), "invalid scratch area")
+        need(all(isinstance(x["op"], str) for x in d["folds"]), "a reduction with something else than an operation")
+        need(isinstance(d["callees"], list), "callees that are not a list")
+        need(whole(d["lookahead"]), "a lookahead that is no number")
+        need(all(node(x["node"]) and (x["mask"] is None or node(x["mask"])) for x in d["folds"]) and all(node(x["mask"]) for x in d["cursors"]), "a mask or a number that is not there")
+        need(all(0 <= x["stream"] < len(d["streams"]) for x in d["asks"]), "a page of a stream that is not there")
+
     def described_well(self):
         """Whatever the numbers in the text say about each other"""
         d, nodes = self.d, self.nodes
-        need(all(0 <= a < i for i, n in enumerate(nodes) for a in n["a"]), "a formula that is made of a later one")
         phis = [x["phi"] for k in ("slots", "folds", "cursors") for x in d[k] if "phi" in x]
         need(len(set(phis)) == len(phis), "a carried value that is there twice")
         need(all(("phi" in x) != ("at" in x) and ("at" in x) == ("bytes" in x) for k in ("slots", "cursors") for x in d[k]) and all("phi" in x and "at" not in x for x in d["folds"]), "a carried value that is nowhere, or a reduction that lies in memory")

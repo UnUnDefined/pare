@@ -16,13 +16,18 @@ planned if everything in `dynout_proofs.py` that its kind needs is proved:
 and if it pays, which nobody can know for sure: it depends on the data. docs/wave_g_t3_dynout_report.md has the times. Copies of areas that may overlap
 are planned with --copies only, as in `planner.py`: LLVM has vectors for them, which are better for some lengths and distances.
 
+EVIS_DYNOUT_COMPACT, EVIS_DYNOUT_COPIES and EVIS_DYNOUT_BLOCKS, 0 or 1, say which kinds are planned, as for `moving` in evis_opt/vec.py. There a kind that nobody names is
+off. Here nothing changes if they are not set, because whoever calls this planner has asked for all kinds. Each row says what was set.
+
 What comes out are `OptCandidate`s for the arbiter, or by `entries` lines of a plan without one.
 """
 import argparse
 import collections
 import dataclasses
+import functools
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -32,12 +37,13 @@ if str(ROOT / "tools") not in sys.path:
 
 import iced_x86 as iced  # noqa: E402
 from evis_opt import plan_schema  # noqa: E402
-from evis_opt.adapters import BYTES_PER_INSTRUCTION, LANES_ENTRY, Loops  # noqa: E402
+from evis_opt.adapters import BYTES_PER_INSTRUCTION, KERNELS, LANES_ENTRY, LENGTH_TEST, STUB, Loops  # noqa: E402
 from evis_opt.types import CostVector, OptCandidate  # noqa: E402
 from pare_contract import region as regions, schema  # noqa: E402
-from pare_opt_x86_ext import dynout_isa, dynout_proofs, kernels, machine, planner, proofs  # noqa: E402
+from pare_opt_x86_ext import dynout_isa, dynout_proofs, kernels, machine, planner, proofs, turns  # noqa: E402
 from pare_opt_x86_ext.machine import M  # noqa: E402
 
+SWITCHES = {"compact": "EVIS_DYNOUT_COMPACT", "expand": "EVIS_DYNOUT_COPIES", "copy": "EVIS_DYNOUT_COPIES", "blocks": "EVIS_DYNOUT_BLOCKS"}
 APART = 4  # instructions that ask whether two areas are apart
 LATCH = 2  # counting and jumping, once for each block
 CURSOR = 1  # moving on, once for each eight elements
@@ -74,79 +80,141 @@ def spent(code, moving, registers=None):
 
 R = iced.Register
 STREAMS = (R.RDX, R.RCX, R.R8, R.R9)
+KNOWN = ("const", "sym", "init", "start", "turn")  # formulas that nobody has to compute in front of a loop
+LEAST = 2  # uops of the smaller one of two numbers: compare, and move if
+CLAMP = 3  # the same with 2^56, a number that has to be brought into a register first. It keeps sizes from wrapping
+SIGN = 2  # a signed number as an unsigned one with another zero. That one is as long as 2^56
+COUNTS = 10  # instructions of a loop that keeps count of whether its kernel pays: two numbers more in each turn, asked in front of the kernel and set behind it
 
 
-def price(x, turn, spec, codes, slack=False):
-    """What the arbiter wants to know. `spec`: the sample of a block, or none for copies"""
+def asks(x, text):
+    """Does the loop keep count of whether the kernel pays (`PreparedDynOut::asks` in the plugin)? An expansion does if data decides whether a turn is of the usual kind. Ways
+    through a turn that all write the same elements are no reason for it."""
+    return x["mode"] == "expand" and text["when"] is not None and text["nodes"][text["when"]]["op"] != "const"
+
+
+def front(t, mode):
+    """Uops until a run knows that it has too few turns: the turns that each counter and each cursor allows (`turnsOf` in the plugin), the smallest of these numbers, and the
+    test, which has one subtraction in it already. Counters and cursors begin at a number that the compiler knows, nearly always at zero, so a condition about nothing else is
+    gone before the program runs. In front of a copy two things more stand before the first branch: the clamp, and everything that has to be true once."""
+    d, out, some = t.d, 2 * bool(t.d["scribbles"]), 0
+    begin = {x["first"] for k in ("slots", "cursors") for x in d.get(k, ())}
+    for g, clock in [(g, "turn") for g in d["count"]] + [(g, "kept") for g in d["room"]]:
+        c, known, step = t.counter(g, clock)
+        if not (known := set(known) - begin):
+            continue
+        out += len(known) + (c != 0) - 1 + turns.dividing(step) + SIGN * (g["kind"] == "signed") + LEAST * bool(some)
+        some += 1
+        if clock == "kept" and (g["step"], g["most"]) != (1, 1):  # `turnsWithin`: less what the last block may take, over what a turn takes, and nothing if there is not even that
+            out += 1 + LEAST + (1 + turns.dividing(g["step"]) if g["step"] else 0)
+    return LENGTH_TEST + max(0, out + (CLAMP + once(t) if mode == "copy" else 0) - 1)
+
+
+def once(t):
+    """Uops of the conditions that have to be true once, whatever the length"""
+    some = t.below([g["node"] for g in t.d["once"]])
+    return len(t.d["once"]) + sum(t.nodes[i]["op"] not in KNOWN for i in some)
+
+
+@functools.lru_cache(None)
+def wide_size():
+    """Bytes of the function that copies longer blocks"""
+    kernel, before, after = dynout_proofs.wide_copy()
+    return len(dynout_proofs.elf.assemble("copy", before + kernel + after)[0])
+
+
+def price(x, turn, spec, codes, slack=False, longest=0, parsed=None):
+    """What the arbiter wants to know. `spec`: the sample of a block, or none for copies. `longest`: as for `make`"""
     d, mode = turn, x["mode"]
     if mode in ("copy", "blocks"):
+        if not all(isinstance(b, dict) for b in d["blocks"]):
+            raise ValueError(turns.no_block(d["blocks"]))
         pieces = [len(dynout_isa.reached(codes[b["name"]])) for b in d["blocks"]]
-        if mode == "copy":  # a turn is one byte
-            return CostVector(x["steps"], pieces[0] / 16, LANES_ENTRY, 0, 16, (pieces[0] + LANES_ENTRY + x["steps"]) * BYTES_PER_INSTRUCTION, True, short_exit_uops=2)
+        if mode == "copy":  # a turn is one byte. Only the kernel for long copies is a function of its own. The way there and the two moves stand in front of the loop
+            short = front(turns.Turn(d["text"]), mode)
+            entry = LANES_ENTRY + short - LENGTH_TEST
+            size = (pieces[0] + short) * BYTES_PER_INSTRUCTION + STUB
+            return CostVector(x["steps"], pieces[0] / 16, entry, 0, 16, size, True, short_exit_uops=short, inline_bytes=size, helper_bytes=KERNELS["copy"].size)
         # A turn is one of the loop around the calls. Nothing stands in front of that loop. Every block pays for the questions about its length, and one that is too
         # short or too long pays for them and then for its call. So that is what goes in vain, and nobody knows how often: a loop has to make enough turns that a
         # few blocks of the right length can be expected. The plugin does not count them. It is the arbiter that leaves out loops that are known to be shorter.
-        calls = len(x["about"]["copies"])
-        asks, each = ASKS * calls, (max(pieces) + ASKS) * calls
-        first = CostVector(CALL * calls, each, asks, 0, 0, each * BYTES_PER_INSTRUCTION, False, short_exit_uops=asks)
+        about = x["about"]
+        if turns.parse(d["text"]) != about or not isinstance(about.get("copies"), list) or not about["copies"] or any(k not in ("memcpy", "memmove") for k in about["copies"]):
+            raise ValueError("inconsistent block copies")
+        calls = len(about["copies"])
+        test = (ASKS + bool(longest)) * calls  # is it too long for the kernel as well?
+        each = max(pieces) * calls + test
+        size = each * BYTES_PER_INSTRUCTION + STUB * calls * bool(longest)
+        first = CostVector(CALL * calls, each, test, 0, 0, size, False, short_exit_uops=test, inline_bytes=size, helper_bytes=wide_size() if longest else 0)
         return dataclasses.replace(first, min_turns=max(16, 2 * first.breakeven))
     w, code = spec["lanes"], codes[spec["name"]]
-    streams = json.loads(d["text"])["streams"]
-    each = LATCH + spent(code, STREAMS[:len(streams)], R.RSI if mode == "compact" else None)
+    t = parsed if parsed is not None else turns.Turn(d["text"])
+    each = LATCH + spent(code, STREAMS[:len(t.streams)], R.RSI if mode == "compact" else None)
     if mode == "compact":
         each += sum(CURSOR + spent(codes[n], (R.RDI, R.RSI, R.RDX), R.RDI) for n in spec["slack" if slack else "units"])
-    asks = mode == "expand" and x["forks"] > 0
-    entry = LANES_ENTRY + APART * sum(bool(s["ask"]) for s in streams) + 2 * asks
-    least = w if mode == "compact" else 4 * w if asks else 2 * w
-    return CostVector(x["steps"], each / w, entry, 0, least, round((each + entry + x["steps"]) * BYTES_PER_INSTRUCTION), False, short_exit_uops=2)
+    counts, short = asks(x, t.d), front(t, mode)
+    entry = LANES_ENTRY + APART * (sum(bool(s["ask"]) for s in t.streams) + bool(slack)) + 2 * counts + once(t) + short - LENGTH_TEST
+    least = w if mode == "compact" else 4 * w if counts else 2 * w
+    size = round((each + entry + COUNTS * counts + x["steps"]) * BYTES_PER_INSTRUCTION)
+    return CostVector(x["steps"], each / w, entry, 0, least, size, False, short_exit_uops=short, inline_bytes=size, has_runtime_backoff=counts)
 
 
 def width(x, turn, codes, force=None):
     """(sample, cost) of the number of turns at once, or None. More turns at once are cheaper as long as all of them are of the usual kind, and more expensive
     if not, and more turns are left over. Eight is nearly as good as sixteen for long inputs and better for short ones, so those that ask take
     eight; the others the narrowest that is nearly as good as the best one."""
-    costs = {b["lanes"]: (b, price(x, turn, b, codes, x["fresh"])) for b in turn["blocks"] if isinstance(b, dict)}
+    parsed = turns.Turn(turn["text"])
+    costs = {b["lanes"]: (b, price(x, turn, b, codes, x["fresh"], parsed=parsed)) for b in turn["blocks"] if isinstance(b, dict)}
     if not costs:
         return None
     each = {w: c.kernel_uops_per_turn for w, (_, c) in costs.items()}
     if force not in (None, "any"):
         return costs.get(force)
-    good = [min(each)] if x["mode"] == "expand" and x["forks"] else [w for w in each if each[w] <= 1.25 * min(each.values())]
+    text = parsed.d
+    good = [min(each)] if asks(x, text) else [w for w in each if each[w] <= 1.25 * min(each.values())]
     if force is None:  # a branch that data decides about is a wrong guess now and then, so for a loop with one it is enough to be as good
-        branchless = json.loads(turn["text"])["scribbles"] or not x["forks"]
+        branchless = text["scribbles"] or not x["forks"]
         good = [w for w in good if (1.5 if branchless else 1) * each[w] <= x["steps"]]
     return costs[min(good)] if good else None
 
 
 # -- choosing and proving -------------------------------------------------------------------------------------------------------
 
+def switched(mode):
+    """(True or False if the environment says whether loops of this kind are planned, else None; the same in words). A typing mistake must not look like a measurement."""
+    name = SWITCHES[mode]
+    value = os.environ.get(name) or None
+    if value not in (None, "0", "1"):
+        raise SystemExit(f"{name}={value}: 0 or 1")
+    return value and value == "1", f"{name}={value}" if value else f"{name} is not set"
+
+
 def one_turn(job):
     machine.quiet()
-    return dynout_proofs.turn(*job)
+    said, why = turns.answer(dynout_proofs.turn, job)
+    return said or (None, why)
 
 
 def one_proof(job):
     """One of the other proofs, or what went wrong with it"""
     machine.quiet()
     kind, args = job
-    try:
-        return getattr(dynout_proofs, kind)(*args)
-    except (proofs.solver.Reject, ValueError, KeyError, IndexError) as e:
-        return {"name": kind, "proved": False, "queries": 0, "seconds": 0, "why": f"error {e!r}"}
+    said, why = turns.answer(getattr(dynout_proofs, kind), args)
+    return {"name": kind, "proved": False, "queries": 0, "seconds": 0, "why": why} if why else said
 
 
-def gather(contracts, survey, only=None):
-    """[(contracts of this loop, loop of the survey, its turn, machine code, entrances, module)]"""
+def gather(contracts, survey, only=None, refused=None, force=None):
+    """[(contracts of this loop, loop of the survey, its turn, machine code, entrances, module)]. `refused` gets a row for each of the others."""
     known, out = {}, []
     for c in schema.load(contracts, check=False).contracts:
         if c["kind"] == "loop" and c["contract_complete"]:
             known.setdefault(planner.key(c), []).append(c)
     for m in kernels.survey(Path(survey) / "dynout"):
-        mine = [x for x in m["loops"] if "turn" in x and (only is None or only(x))]
+        mine = turns.selected(m, only, refused, force)
         if mine:
-            names = {n for x in mine for b in m["turns"][x["turn"]]["blocks"] if isinstance(b, dict) for n in (b["name"], *b.get("units", ()), *b.get("slack", ())) if x["mode"] != "copy" or n == b["name"]}
+            names = {n for _, t in mine for b in t["blocks"] if isinstance(b, dict) for n in (b["name"], *b.get("units", ()), *b.get("slack", ()))}
             codes, enter = dynout_proofs.compiled(m["blocks"], names), proofs.functions(m["blocks"])
-            out += [(known.get((x["function"], x["header"]), []), x, m["turns"][x["turn"]], codes, enter, m) for x in mine]
+            out += [(known.get((x["function"], x["header"]), []), x, t, codes, enter, m) for x, t in mine]
     return out
 
 
@@ -171,39 +239,50 @@ def region(contract):
 
 
 def make(contracts, survey, workers=None, only=None, force=None, copies=False, longest=0):
-    """(candidates, evidence by proof id, a row for every loop that the plugin understands). `copies`: also copies of areas that may overlap. `longest`: blocks of 32 to so many
+    """(candidates, evidence by proof id, a row for every loop: the planned ones have an empty `why`, and all others a reason). `copies`: also copies of areas that may overlap. `longest`: blocks of 32 to so many
     bytes are copied by the kernel. `force`, for tests: this many turns at once, or "any" for the best number, whether it pays or not and
     whatever LLVM does itself."""
-    rows, wanted, loops = [], [], Loops(contracts)
-    for found, x, turn, codes, enter, m in gather(contracts, survey, only):
+    rows, refused, wanted, loops = [], [], [], Loops(contracts)
+    for found, x, turn, codes, enter, m in gather(contracts, survey, only, refused, force):
         mode = x["mode"]
         row = {"function": x["function"], "header": x["header"], "source": x.get("source", ""), "turn": x["turn"], "mode": mode, "slack": x["fresh"], "steps": x["steps"], "forks": x["forks"], "why": ""}
         rows.append(row)
-        if mode in ("copy", "blocks"):
-            spec = turn["blocks"][0]
-            choice = spec, price(x, turn, spec, codes)
-        else:
-            choice = width(x, turn, codes, force)
-        if mode == "copy" and not copies and force is None:
+        there = any(isinstance(b, dict) for b in turn["blocks"])
+        try:
+            on, row["switch"] = switched(mode)
+            if mode in ("copy", "blocks"):
+                choice = (turn["blocks"][0], price(x, turn, turn["blocks"][0], codes, longest=longest)) if there else None
+            else:
+                choice = width(x, turn, codes, force)
+        except turns.MALFORMED as e:
+            row["why"] = turns.unread(e)
+            continue
+        if on is False and force is None:
+            row["why"] = f"loops of this kind are switched off: only with {SWITCHES[mode]}=1"
+        elif mode == "copy" and not copies and not on and force is None:
             row["why"] = "areas that may overlap: only with --copies"
         elif x["vectorized"] and mode != "copy" and force is None:
             row["why"] = "LLVM vectorizes this loop itself"
         elif len(found) != 1:
             row["why"] = "no single contract"
         elif choice is None:
-            row["why"] = "not cheaper"
+            row["why"] = "not cheaper" if there else turns.no_block(turn["blocks"])
         else:
             spec, cost = choice
             row["lanes"], row["cost"] = spec.get("lanes", 1), round(cost.kernel_uops_per_turn, 2)
             wanted.append((row, found[0], x, turn, codes, enter, m, spec, cost))
     ask = [w for w in wanted if w[0]["mode"] != "blocks"]
-    checked = dict(zip((id(w[0]) for w in ask), planner.each(one_turn, [(c, x["about"], turn["text"]) for _, c, x, turn, *_ in ask], workers)))
+    checked = dict(zip((id(w[0]) for w in ask), planner.each(one_turn, [(c, x["about"], turn["text"]) for _, c, x, turn, *_ in ask], workers), strict=True))
     jobs = []
     for row, c, x, turn, codes, enter, m, spec, _ in wanted:
-        facts, why = checked[id(row)] if id(row) in checked else (region(c), None)
-        row["why"], row["turn_proof"] = why or "", facts
+        facts, why = (region(c), None) if row["mode"] == "blocks" else checked[id(row)]
+        row["turn_proof"] = facts
+        row["why"] = why or ("" if facts else "the turn is not proved, and nobody says why")
         if facts:
-            jobs += [(row, job) for job in needed(x, turn, spec, codes, enter, longest)]
+            try:
+                jobs += [(row, job) for job in needed(x, turn, spec, codes, enter, longest)]
+            except turns.MALFORMED as e:
+                row["why"] = turns.unread(e)
     first = {}  # each question once. The proof of the copy kernel shares itself out among processes, so it is not given to one of ours
     for i, (_, job) in enumerate(jobs):
         first.setdefault(planner.question(job), i)
@@ -215,7 +294,7 @@ def make(contracts, survey, workers=None, only=None, force=None, copies=False, l
         r = said[planner.question(job)]
         row.setdefault("proofs", []).append(r)
         if not r["proved"]:
-            row["why"] = row["why"] or f"not proved: {r['name']} {r['why']}"[:200]
+            row["why"] = row["why"] or f"not proved: {r['name']} {r.get('why') or 'no reason given'}"[:200]
     candidates, evidence = [], {}
     for row, c, x, turn, codes, enter, m, spec, cost in wanted:
         if row["why"]:
@@ -229,7 +308,7 @@ def make(contracts, survey, workers=None, only=None, force=None, copies=False, l
         candidates.append(OptCandidate("evis_vec", "lanes", more["module"], x["function"], HOOK[hook], m["functions"][x["function"]], x["header"], row["turn_proof"]["region"], row["turn_proof"]["contract"],
                                        params, cost, proof, more, loops.facts(x["function"], hook, x["header"], data_exit=False)))
     candidates.sort(key=lambda c: (c.function, c.header_block))
-    return candidates, evidence, rows
+    return candidates, evidence, rows + refused
 
 
 # -- a plan ----------------------------------------------------------------------------------------------------------------------
@@ -258,7 +337,7 @@ def main(argv):
     candidates, evidence, rows = make(a.contracts, a.survey, a.workers, lambda x: a.only in x["function"], copies=a.copies, longest=a.longest)
     write_plan(a.plan, candidates, kernels.evis_digest())
     proofs.publish(Path(a.plan).with_suffix(".proofs.json"), json.dumps({"entries": evidence, "loops": rows}, indent=1))
-    print(f"{len(rows)} loops with a cursor or a copy, {len(candidates)} planned")
+    print(f"{sum('turn' in r for r in rows)} loops with a cursor or a copy, {len(candidates)} planned")
     for r in rows:
         if not r["why"]:
             print(f"  {r['mode']:7} {r['lanes']:2} turns at once, {r['cost']:5.2f} instructions for {r['steps']:3} steps  {r['function'][-60:]} {r['header']}  {r['source'][-50:]}")
