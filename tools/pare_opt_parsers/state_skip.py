@@ -44,7 +44,7 @@ FEWEST = 32  # a set with fewer bytes is not worth a kernel
 # min: turns that must be left behind them, or the loop goes on as rustc made it. alone: the same, if a turn is too long to be copied.
 # long, again: a run of this length leads back to the gate, through as many copies. After a shorter one the loop goes on to its end.
 # outline (only there if it is 1): the way behind the gate becomes a function of its own, see `outline`.
-TUNING = {"peel": 8, "again": 8, "min": 16, "alone": 48, "long": 16}
+TUNING = {"peel": 8, "again": 8, "min": 16, "alone": 48, "long": 16, "first": 8, "ask": 8, "cap": 64}
 NEEDS = [("the bytes, tables and cells do not overlap with what is written", "checked", "alias analysis across turns, else a test of the addresses in front of the run"),
          ("nothing is read that the loop would not read", "checked", "the dry run follows the loop's own order; the scan stays in pages the loop reads; tables have 256 readable bytes"),
          ("the run ends before a counter matters", "derived", "by the plugin, from the exits that it sees")]

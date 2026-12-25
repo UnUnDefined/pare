@@ -99,6 +99,7 @@ struct Outcome {
   CopyMode Mode = CopyMode::None;
   bool Variable = false;              // the turn goes on, and the address moves by another constant than one
   bool Leaves = false;                // the byte, and no counter, ends the loop, or may do so
+  bool Ends = false;                  // it does. Else the turn gets to the latch, or to a block from which it may: every block of a loop has a way there
 
   bool sameAs(const Outcome &O) const {
     return Mode == O.Mode && By == O.By && (Mode == CopyMode::None || To == O.To) && Exits.size() == O.Exits.size() && all_of(Exits, [&](const Exit &E) { return is_contained(O.Exits, E); }) &&
@@ -121,6 +122,7 @@ public:
   SmallVector<PHINode *, 8> Phis;
   bool VariableStride = false;   // some byte not in Groups[0] moves the address by another constant than one
   unsigned Leaving = 0;          // bytes that end the loop, or may do so, by themselves. What that means for the cost is up to the planner
+  bool GoesOn = false;           // behind some byte not in Groups[0] the loop may make another turn. If not it is a search, and there is nothing to come back for
 
   Probe(Loop &L, const LoopInfo &LI, LoadInst *Byte, const DataLayout &DL) : L(L), LI(LI), Byte(Byte), DL(DL) { run(); }
 
@@ -477,7 +479,7 @@ private:
       }
       From = X;
       if (!L.contains(To)) {
-        O.Leaves = true;
+        O.Leaves = O.Ends = true;
         return Stop("the loop ends");
       }
       if (To == H)
@@ -527,7 +529,7 @@ private:
     std::string First; // why a byte does not count, for a loop in which none does
     bool Placed = false;
     std::vector<Subset> Out;
-    std::array<bool, 256> Other{};
+    std::array<bool, 256> Other{}, Ends{};
     for (B = 0; B < 256; ++B) {
       Outcome O;
       const bool Whole = follow(O);
@@ -543,7 +545,7 @@ private:
         }
         Address = A.L, Placed = true;
       }
-      Leaving += O.Leaves;
+      Leaving += O.Leaves, Ends[B] = O.Ends;
       if (!Whole) {
         if (First.empty())
           First = O.Why;
@@ -580,7 +582,7 @@ private:
       return;
     }
     for (unsigned I = 0; I < 256; ++I)
-      VariableStride |= Other[I] && !Out[0].Set[I];
+      VariableStride |= Other[I] && !Out[0].Set[I], GoesOn |= !Ends[I] && !Out[0].Set[I];
     Groups = std::move(Out);
   }
 };
@@ -614,14 +616,6 @@ bool count(const Probe &P, const Subset &S, const Loop &L, Counted &C, std::stri
 }
 
 } // namespace
-
-// LLVM instructions in one turn, at most
-static uint64_t turnSize(const Loop &L) {
-  uint64_t N = 0;
-  for (const BasicBlock *B : L.blocks())
-    N += B->size();
-  return N;
-}
 
 // -- the survey -------------------------------------------------------------------------------------------------------
 
@@ -683,6 +677,7 @@ void surveySubsetScan(Function &F, StringRef Print, StringRef OutDir) {
                                     {"copies", S.Does.Copy ? Spot(S.Does.Copy) : ""},
                                     {"has_variable_stride_complement", P.VariableStride},
                                     {"leaves", int64_t(P.Leaving)},
+                                    {"goes_on", P.GoesOn},
                                     {"size", int64_t(turnSize(*L))},
                                     {"copyable", LoopGuard::canPeelLoop(*L, Why)},
                                     {"bounds", int64_t(C.Bounds.size())}});
@@ -725,12 +720,16 @@ bool lowerSubsetScan(LoopSite &S) {
     return S.fail(StringRef(Why).starts_with("a table") ? Why : "no such class of bytes, or other tables than it needs");
   if (R.Set != Run.Set)
     return S.fail("the tables are for another set of bytes");
-  const int64_t Count = E.paramInt("peel", 0);
-  if (Count < 0 || Count > kMostPeeled)
+  if (std::string Why; !readCredit(E, R, Why))
+    return S.fail(Why);
+  R.GoesOn = P.GoesOn;
+  const bool Credit = R.HasCredit && R.GoesOn;
+  const int64_t Count = E.paramInt("peel", 0), Again = Credit ? E.paramInt("again", 8) : 0;
+  if (Count < 0 || Count > kMostPeeled || Again < Credit || Again > kMostPeeled)
     return S.fail("no such number of turns to peel");
-  if (Count && uint64_t(Count) * turnSize(S.L) > kMostCopied)
+  if (const int64_t Copies = Count + Again + (Credit && !Count); Copies && uint64_t(Copies) * turnSize(S.L) > kMostCopied)
     return S.fail("a turn is too long to be copied so often");
-  if (Count && !LoopGuard::canPeelLoop(S.L, S.Why))
+  else if (Copies && !LoopGuard::canPeelLoop(S.L, S.Why))
     return false;
   if (Mode == CopyMode::Widen1to4) {
     Function *Widen = widenKernel(*S.F.getParent());
@@ -747,7 +746,8 @@ bool lowerSubsetScan(LoopSite &S) {
   R.Copy = Mode;
   R.Entry = Count ? EntryOrder::PeelFirst : EntryOrder::LengthFirst;
   R.Place = E.paramBool("outline", true) ? Placement::RegionFar : Placement::KernelFar;
-  R.PeelTurns = unsigned(Count);
+  R.Reenter = Credit ? ReenterMode::Credit : ReenterMode::Never;
+  R.PeelTurns = unsigned(Count), R.AgainTurns = unsigned(Again);
   R.MinTurns = E.min();
   emitByteRun(R, {S.L, S.DT, S.LI, Byte->getDebugLoc(), C, P.Address, Mode != CopyMode::None ? &Run.Does.To : nullptr});
   return true;

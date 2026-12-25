@@ -9,7 +9,8 @@ for it depends on nothing but the set (`choose`). No byte is special here, and n
 
 A candidate says how many turns have to be left (`MIN`). With fewer, a few instructions run in front of the loop and nothing else. Where data can end the loop, the number of
 turns that are left says nothing about how long the text is. There the first turns are copied in front of all that (`peel`), and a text that ends within them pays nothing.
-The loop itself is never changed.
+Where the loop goes on behind a byte that is not in the set, it makes some turns of its own (`again`) and then searches once more, for as long as that pays: `first`, `ask` and
+`cap` are the numbers of `CreditRule` in evis_seq_byterun.h. The loop itself is never changed.
 """
 import argparse
 import collections
@@ -43,7 +44,15 @@ SHORT, SHORT_MORE = 2, 3
 # Turns in front of the search if data can end the loop: a token of eight bytes and the byte behind it, which ends the loop. Measured with eight loops (`test_evis_subset_scan.py
 # --times`): with four a token of 4 to 7 bytes took up to twice as long as before, and with eight one of 8 bytes, for then it is the search that finds out that nothing is left.
 PEEL = 9
-LONGEST = 96  # LLVM instructions in a turn that is copied. As in evis_seq_parsers.cpp. The plugin wants no more than 1024 in all copies together
+# The same if no byte outside the set lets the loop go on: such a search comes once, and a token of up to 15 bytes ends in front of it. Against 9 turns this is better for tokens that
+# all have about the same length, and costs a third of the gain at 16 to 40 bytes (`test_evis_byterun.py --times`).
+PEEL_SEARCH = 16
+LONGEST = 96  # LLVM instructions in a turn that is copied. As in evis_seq_byterun.cpp
+COPIED, INLINE = 1024, 1620  # what the plugin wants at most in all copies together, and bytes of machine code that the arbiter allows them (`COPIES_MAX`)
+AGAIN = 8                    # turns between two searches
+CREDIT = {"first": 8, "ask": 8, "cap": 64}  # bytes
+# Not for a copy that widens: two calls and a test of the areas against a turn of less than one cycle. It gained only if fewer than 1 in 50 bytes stopped it, and lost up to 6% if more did
+COMES_BACK = ("none", "copy1")
 COPYING = {"none": (0, 0), "copy1": (5 / 32, 12), "widen1to4": (5 / 8, 14)}  # copy_mode -> (instructions for each byte, for the test and the call)
 NOT_PROVED = ["that areas which the loop reads through other pointers stay as they are: a turn on a byte of the set reads nothing else",
               "that the plugin finds the same loop, byte and set in the code: it does so on its own, for all 256 bytes, and refuses a plan that says otherwise",
@@ -91,19 +100,39 @@ def one_turn(job):
 def turns_in_front(row):
     """How many turns to peel. None if only counters end the loop: then the first test knows all. Also none if a turn cannot be copied or is too long, and the arbiter refuses
     such a loop."""
-    return PEEL if row["leaves"] and row["copyable"] and row["size"] <= LONGEST else 0
+    if not row["leaves"] or not row["copyable"] or row["size"] > LONGEST:
+        return 0
+    return PEEL if row["goes_on"] or not fits(row, PEEL_SEARCH) else PEEL_SEARCH
 
 
-def price(name, rows, mode, scalar, least, peel, bounds, size):
+def turns_between(row, mode, peel):
+    """How many turns lead back to the search, behind `peel` in front of it. None if there is nothing to come back for, or if all copies together would be too much code."""
+    return AGAIN if row["goes_on"] and mode in COMES_BACK and row["copyable"] and row["size"] <= LONGEST and fits(row, copied(peel, AGAIN)) else 0
+
+
+def copied(peel, again):
+    """Turns that are in the function once more. Where nothing is peeled, texts that are too short from the start have a loop of their own (`shortTextsApart` in the plugin)."""
+    return peel + again + (again > 0 and not peel)
+
+
+def fits(row, turns):
+    return turns * row["size"] <= COPIED and inline(turns, adapters.SEARCH_SCALAR, row["size"]) <= INLINE
+
+
+def inline(turns, scalar, size):
+    """Bytes of machine code that stay in the function: the copies of the turns and the way to the search. `size`: LLVM instructions in a turn. As in `adapters`, half of them are
+    free or a part of others."""
+    return adapters.STUB + adapters._copies(turns, max(scalar, size / 2))
+
+
+def price(name, rows, mode, scalar, least, peel, bounds, size, again=0):
     """What the arbiter wants to know. By count, from the source of the kernels, and without the way into the cold function and back, as in `adapters.from_parsers`:
-    the gates were set with numbers like these. `size`: LLVM instructions in a turn. The search is a function of its own, but the copies of the turns in front of it are
-    not. As in `adapters`, half of the instructions of a turn are free or a part of others."""
+    the gates were set with numbers like these. The search is a function of its own, but the copies of the turns in front of it and on the way back are not."""
     each, once = COPYING[mode]
     n, _ = adapters.CLASS[name]
     entry = adapters.GUARD + adapters.SEARCH_ENTRY + n + len(rows) + once
     short = 0 if peel else SHORT + SHORT_MORE * (bounds - 1)  # the peeled turns are copies of the loop's own, with nothing added
-    inline = adapters.STUB + adapters._copies(peel, max(scalar, size / 2))
-    return types.CostVector(scalar, (adapters.SEARCH_LOOP + n) / 32 + each, entry, peel, least, inline, True, short_exit_uops=short)
+    return types.CostVector(scalar, (adapters.SEARCH_LOOP + n) / 32 + each, entry, peel, least, inline(copied(peel, again), scalar, size), True, short_exit_uops=short)
 
 
 def places(survey):
@@ -173,13 +202,15 @@ def make(contracts, survey, workers=1, only=None, least=None):
             continue
         at = m["function"], hook, m["header_block"]
         about = loops.facts(*at, data_exit=row["leaves"] > 0, idle_bytes=len(idle))
-        cost = price(name, rows, mode, float(adapters.SEARCH_SCALAR), least or (MIN[name] if mode == "none" else max(MIN[name], MIN_COPY)), turns_in_front(row), row["bounds"], row["size"])
-        params = dict(sorted({"loads": [row["loads"]], "class": name, "tables": list(hexed), "set": row["set"], "copy": mode, "min": cost.min_turns, "peel": cost.peel_turns, "outline": True}.items()))
+        peel = turns_in_front(row)
+        again = turns_between(row, mode, peel)
+        cost = price(name, rows, mode, float(adapters.SEARCH_SCALAR), least or (MIN[name] if mode == "none" else max(MIN[name], MIN_COPY)), peel, row["bounds"], row["size"], again)
+        params = dict(sorted({"loads": [row["loads"]], "class": name, "tables": list(hexed), "set": row["set"], "copy": mode, "min": cost.min_turns, "peel": peel, "outline": True, **({"again": again, **CREDIT} if again else {})}.items()))
         if mode == "widen1to4":
             params["widen"] = proofs.compiled()[0]
         more = {"claim": "a turn on one of these bytes counts" + (" and copies the byte" if mode != "none" else "") + ", and does nothing else", "idle": show(idle), "idle_bytes": len(idle), "turn": facts,
                 "kernel": proofs.search_name(name, rows), "proofs": [{k: r[k] for k in ("name", "queries", "proved")} for r in done.values()], "moves": row["moves"], "copy": mode,
-                "variable_stride": row["has_variable_stride_complement"], "bytes_that_end_the_loop": row["leaves"], "contract": facts["contract"], "module": row["module"], "function": m["function"], "demangled": m.get("demangled", ""),
+                "variable_stride": row["has_variable_stride_complement"], "bytes_that_end_the_loop": row["leaves"], "goes_on": row["goes_on"], "contract": facts["contract"], "module": row["module"], "function": m["function"], "demangled": m.get("demangled", ""),
                 "source": m.get("source", ""), "not_proved_here": NOT_PROVED}
         proof = hashlib.sha256(json.dumps([*at, params, more], sort_keys=True).encode()).hexdigest()
         evidence[proof] = more

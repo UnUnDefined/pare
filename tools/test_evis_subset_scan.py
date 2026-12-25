@@ -622,10 +622,41 @@ attributes #0 = { nounwind "target-cpu"="x86-64-v3" }
                     self.assertEqual([g.name for g in arbiter.gates(x) if not g.passed], want, (c.function, peel, short))
 
     def test_how_many_copies(self):
-        row = {"leaves": 1, "copyable": True, "size": 20}
+        row = {"leaves": 1, "copyable": True, "size": 20, "goes_on": True}
         self.assertEqual([subset_scan.turns_in_front({**row, "size": n}) for n in (1, 96, 97, 4096)], [9, 9, 0, 0])
         self.assertEqual(subset_scan.turns_in_front({**row, "leaves": 0}), 0)
         self.assertEqual(subset_scan.turns_in_front({**row, "copyable": False}), 0)
+        # A search that comes once has more of them, unless they are more code than the arbiter allows. Then it is as before
+        self.assertEqual(subset_scan.INLINE, arbiter.COPIES_MAX)
+        self.assertEqual([subset_scan.turns_in_front({**row, "goes_on": False, "size": n}) for n in (1, 20, 30, 40, 96, 97)], [16, 16, 16, 9, 9, 0])
+
+    def test_how_many_turns_between_two_searches(self):
+        """As many as `arbiter.AGAIN_MIN`, if the loop goes on behind a byte that stops the search, and if all copies together are not too much code"""
+        row = {"leaves": 0, "copyable": True, "size": 20, "goes_on": True}
+        self.assertEqual(subset_scan.AGAIN, arbiter.AGAIN_MIN)
+        for mode, n in (("none", 8), ("copy1", 8), ("widen1to4", 0)):
+            self.assertEqual(subset_scan.turns_between(row, mode, 0), n)
+        for other in ({"goes_on": False}, {"copyable": False}, {"size": 97}):
+            self.assertEqual(subset_scan.turns_between({**row, **other}, "none", 0), 0)
+        self.assertEqual([subset_scan.turns_between({**row, "size": n}, "none", peel) for n, peel in ((31, 9), (32, 9), (59, 0), (60, 0))], [8, 0, 8, 0])
+        for size, peel in ((31, 9), (59, 0)):
+            cost = subset_scan.price("eq1", [b""], "none", 4.0, 16, peel, 1, size, 8)
+            self.assertLessEqual(cost.code_size_bytes, arbiter.COPIES_MAX)
+            self.assertGreater(cost.code_size_bytes, subset_scan.price("eq1", [b""], "none", 4.0, 16, peel, 1, size).code_size_bytes)
+
+    def test_who_comes_back(self):
+        """Behind some byte outside the set each of these loops may go on, and the plan says so. Not where the copy widens."""
+        d, found, *_ = planned()
+        rows = {(x["function"], x["header"]): x for x in map(json.loads, (d / "survey/subset_scan.jsonl").read_text().splitlines())}
+        for c in found:
+            row = rows[c.function, c.header_block]
+            self.assertTrue(row["goes_on"], c.function)
+            again = subset_scan.turns_between(row, c.params["copy"], c.params["peel"])
+            self.assertEqual({k: c.params.get(k) for k in ("again", *subset_scan.CREDIT)}, {"again": 8, **subset_scan.CREDIT} if again else dict.fromkeys(("again", *subset_scan.CREDIT)), c.function)
+        back = {c.function for c in found if "again" in c.params}
+        self.assertGreaterEqual(back, {"b_eq1", "b_eq2", "b_copy", "b_space", "d_token"})
+        self.assertFalse(back & {k for k, v in WANTED.items() if v and v[1] == "widen1to4"})
+        print(f"{len(back)} of {len(found)} come back", end=" ", flush=True)
 
 
 class Loops(unittest.TestCase):
@@ -656,10 +687,10 @@ class Loops(unittest.TestCase):
         print(f"{same.count} calls", end=" ", flush=True)
 
     def test_3b_loops_that_data_ends(self):
-        """With 0, 1, 4, 8 and 9 turns in front, all of them with the end of the text at a forbidden page: the byte that ends the loop at every place around the copies and around the
+        """With 0, 1, 4, 8, 9 and 16 turns in front, all of them with the end of the text at a forbidden page: the byte that ends the loop at every place around the copies and around the
         first block of the search, copies that move on by two to four bytes each, and texts that end within the copies"""
         old, count = built()[1], 0
-        for peel in (0, 1, 4, 8, 9):
+        for peel in (0, 1, 4, 8, 9, 16):
             same, rng = Same(old, peeled(peel)[0]), random.Random(100 + peel)
             for name in DATA:
                 for n in (*range(0, 80), 95, 96, 97, 128, 129, 1000):
@@ -828,8 +859,9 @@ class Refused(unittest.TestCase):
         after, said = lowered(d, [line], "evis-lower")
         self.assertEqual(said, {"hand": ("skipped", "an instruction that cannot be copied")})
         self.assertEqual(after.split("\n", 2)[2], before.split("\n", 2)[2])
-        _, said = lowered(d, [{**line, "params": {**line["params"], "peel": 0}}], "evis-lower")
-        self.assertEqual(said, {"hand": ("lowered", "")})
+        none = {k: v for k, v in line["params"].items() if k not in ("again", *subset_scan.CREDIT)} | {"peel": 0}  # the turns on the way back are copies too
+        self.assertEqual(lowered(d, [{**line, "params": none | subset_scan.CREDIT}], "evis-lower")[1], {"hand": ("skipped", "an instruction that cannot be copied")})
+        self.assertEqual(lowered(d, [{**line, "params": none}], "evis-lower")[1], {"hand": ("lowered", "")})
 
     def test_contracts_that_are_not_complete(self):
         """Also not if they say that they are about a fast path alone. That path has to be described whole."""
@@ -880,22 +912,50 @@ class Audit(unittest.TestCase):
                 out[m[1]] = [x.split("\t", 1)[1].strip() for x in part.splitlines()[1:] if "\t" in x]
         return out
 
+    def fewest_saved(self, file, name):
+        """How many callee-saved registers are written to the stack on the way that saves the fewest, from the start of a function through a load of a byte to its end"""
+        text = run(["objdump", "-d", "-M", "intel", "--no-show-raw-insn", f"--disassemble={name}", file]).stdout
+        code = [(int(m[1], 16), m[2]) for m in re.finditer(r"^\s+([0-9a-f]+):\t(.*?)\s*$", text, re.M)]
+        at = {a: i for i, (a, _) in enumerate(code)}
+        best, todo, ends = {(0, False): 0}, collections.deque([(0, False)]), []
+        while todo:
+            i, read = spot = todo.popleft()
+            x, now = code[i][1], best[spot]
+            if x.startswith("ret"):
+                if read:
+                    ends.append(now)
+                continue
+            jump, saves = re.match(r"j\w+\s+([0-9a-f]+)", x), re.match(r"push\s+(rbx|rbp|r1[2-5])", x) is not None
+            to = ([] if x.startswith("jmp") else [i + 1]) + ([at[int(jump[1], 16)]] if jump and int(jump[1], 16) in at else [])
+            for j in to:
+                after = j, read or "BYTE PTR [" in x
+                if now + saves < best.get(after, 99):
+                    best[after] = now + saves
+                    todo.append(after)
+        return min(ends)
+
     def test_no_register_is_saved_for_short_inputs(self):
-        """No callee-saved register more than before, no vector register at all, and the cold part is a function of its own. With turns in front it may be one more."""
+        """A short text saves no register that it did not save before, no vector register is used at all, and the cold part is a function of its own. With turns in front it may be
+        one more. A loop that comes back to its search has a copy of its own for short texts, but both copies share the way out: where LLVM keeps a result of the big one in a register
+        that has to be saved, the short one saves it too. That is up to three, a cycle or two for a text of 1 to 8 bytes, and only few loops may be like that."""
         d, *_ = built()
         old, new = self.functions(d / "old.o"), self.functions(d / "new.o")
-        saved = lambda code: sorted(x for x in code if re.match(r"push\s+(rbx|rbp|r1[2-5])", x))  # noqa: E731
-        aligned = []
+        aligned, back, share = [], {c.function for c in planned()[1] if "again" in c.params}, []
         for name in LOOPS:
             with self.subTest(loop=name):
-                self.assertLessEqual(len(saved(new[name])), len(saved(old[name])) + (name in DATA))
+                more = self.fewest_saved(d / "new.o", name) - self.fewest_saved(d / "old.o", name)
+                self.assertLessEqual(more, 3 if name in back else name in DATA)
+                if more > 0 and name in back:
+                    share.append(name)
                 self.assertFalse([x for x in new[name] if re.search(r"\b[xyz]mm\d", x)] if not [x for x in old[name] if re.search(r"\b[xyz]mm\d", x)] else [])
                 self.assertIn(f"{name}.evis.subset_scan", new)
                 push = lambda code: sum(x.startswith("push") for x in code)  # noqa: E731
-                self.assertLessEqual(push(new[name]) - push(old[name]), 1 + (name in DATA))  # a leaf function has to align its stack for the call
+                if name not in back:
+                    self.assertLessEqual(push(new[name]) - push(old[name]), 1 + (name in DATA))  # a leaf function has to align its stack for the call
                 if push(new[name]) > push(old[name]):
                     aligned.append(name)
-        print(f"{len(aligned)} of {len(LOOPS)} align their stack", end=" ", flush=True)
+        self.assertLessEqual(3 * len(share), len(back), share)
+        print(f"{len(aligned)} of {len(LOOPS)} align their stack; short texts save more in {len(share)} of {len(back)} that come back: {' '.join(share)}", end=" ", flush=True)
 
 
 CLOCK = r"""

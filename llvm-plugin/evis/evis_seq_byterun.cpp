@@ -4,9 +4,13 @@
 // here is asked of the values that the header phis have at that very moment, on every visit: that enough turns are left, and that a table of the
 // program still says what the plan expects. The kernels are the texts of evis_seq_kernels.inc, proved for every address, length and content. The loop itself is never
 // changed, and does every turn that is left.
+//
+// A visit after another one is no new case: it asks everything again, of the values that the phis have then. In between lies at least one turn of the
+// loop itself, so the program gets on even if a visit has skipped nothing.
 #include "evis_seq_byterun.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Dominators.h"
@@ -111,6 +115,18 @@ bool readClass(const LoweringEntry &E, ByteRunSpec &R, std::string &Why) {
   for (unsigned B = 0; B < 256; ++B)
     R.Set[B] = classSkips(*R.Class, R.Tables, B);
   return true;
+}
+
+bool readCredit(const LoweringEntry &E, ByteRunSpec &R, std::string &Why) {
+  constexpr int64_t kMost = 1 << 20;
+  const CreditRule Usual;
+  R.HasCredit = E.has("first") || E.has("ask") || E.has("cap");
+  R.Credit = {E.paramInt("first", Usual.First), E.paramInt("ask", Usual.Ask), E.paramInt("cap", Usual.Cap)};
+  const auto &[First, Ask, Cap] = R.Credit;
+  if (First >= 0 && First <= kMost && Ask >= 1 && Ask <= kMost && Cap >= 0 && Cap <= kMost) // for nothing, a text full of bytes that matter would be asked for ever
+    return true;
+  Why = "a credit that makes no sense";
+  return false;
 }
 
 // -- kernels ------------------------------------------------------------------------------------------------------------
@@ -375,14 +391,113 @@ size_t liveIns(const Loop &L) {
 
 constexpr size_t kMostArguments = 6; // in registers: rdi, rsi, rdx, rcx, r8, r9
 
+// Turns in front of a search. Every copy of a turn takes a place in the branch predictor, so there were few of them. But who gets to the gate with a token of 9 to 15 bytes has paid
+// for it and for the call, and saved nothing. So with a plan that counts the turns on the way back as copies too, a search gets those as well, for it has no such way.
+constexpr unsigned kSearchCopies = 4, kSearchCopiesMost = 16, kSearchCopied = 1024; // the last one: LLVM instructions in all of them
+
+// LoopGuard::peelLoop for a function that has changed since anybody looked at it
+LoopGuard::Peeled peelAnew(const Loop &L, unsigned Count) {
+  const DominatorTree Tree(*L.getHeader()->getParent());
+  const LoopInfo Loops(Tree);
+  return LoopGuard::peelLoop(*Loops.getLoopFor(L.getHeader()), Count, Tree, Loops);
+}
+
+// `Again` more copies of a turn that lead to the gate, for a loop that has none on the way back. Nobody comes to them yet. As `turns` in
+// evis_loop_utils.cpp does it, but there may be no copies in front.
+LoopGuard::Peeled wayBack(const Loop &L, unsigned Again) {
+  LoopGuard::Peeled R = peelAnew(L, Again);
+  BasicBlock *Before = R.Phis[0]->getIncomingBlock(0u); // nobody else comes to the first copy
+  Before->getTerminator()->replaceSuccessorWith(R.First, R.Gate);
+  for (auto [Q, P] : zip_equal(R.Phis, R.Gate->phis()))
+    P.addIncoming(Q->removeIncomingValue(0u, /*DeletePHIIfEmpty=*/false), Before);
+  return R;
+}
+
+// Who has fewer than `Least` turns from the start gets a loop of his own, which is a copy of this one as it is, notes and all. Around a gate to which one comes back
+// more values have to be kept than there are registers for free, and a loop that both use would make the short text save and restore them: that was 20% of a text of
+// 9 to 15 bytes.
+void shortTextsApart(const ByteRunSite &S, int64_t Least) {
+  const MDNode *Notes = S.L.getLoopID();
+  const LoopGuard::Peeled R = LoopGuard::peelLoop(S.L, 1, S.DT, S.LI); // one turn, which goes on to R.Gate. Now it goes on to itself
+  BasicBlock *Before = R.Phis[0]->getIncomingBlock(0u);
+  LLVMContext &X = Before->getContext();
+  MDNode *Mine = nullptr;
+  if (Notes) { // a node says which loop it is, so each has its own
+    SmallVector<Metadata *, 8> Ops{nullptr};
+    append_range(Ops, drop_begin(Notes->operands()));
+    Mine = MDNode::getDistinct(X, Ops);
+    Mine->replaceOperandWith(0, Mine);
+  }
+  Now Start;
+  for (auto [Q, G, P] : zip_equal(R.Phis, R.Gate->phis(), S.L.getHeader()->phis())) {
+    Start[&P] = Q->getIncomingValue(0u);
+    for (unsigned I = 0; I < G.getNumIncomingValues(); ++I)
+      Q->addIncoming(G.getIncomingValue(I), G.getIncomingBlock(I));
+    while (G.getNumIncomingValues())
+      G.removeIncomingValue(0u, /*DeletePHIIfEmpty=*/false);
+    G.addIncoming(Start[&P], Before);
+  }
+  const SmallSetVector<BasicBlock *, 4> Latches(pred_begin(R.Gate), pred_end(R.Gate));
+  for (BasicBlock *B : Latches) {
+    B->getTerminator()->replaceSuccessorWith(R.Gate, R.First);
+    B->getTerminator()->setMetadata(LLVMContext::MD_loop, Mine);
+  }
+  Instruction *Old = Before->getTerminator();
+  IR A(Old);
+  A.SetCurrentDebugLocation(S.Where);
+  A.CreateCondBr(A.CreateICmpUGE(S.Turns.emit(LinearEmitter{A, Start}), A.getInt64(uint64_t(Least))), R.Gate, R.First);
+  Old->eraseFromParent();
+}
+
+// The credit of a loop, see CreditRule.
+class Purse {
+public:
+  // Gate: where every visit begins. Back: the first of the turns between two visits, to which nobody comes yet.
+  Purse(BasicBlock *Gate, BasicBlock *Back, const CreditRule &C) : Back(Back) {
+    const DominatorTree Tree(*Gate->getParent());
+    Type *I64 = Type::getInt64Ty(Gate->getContext());
+    Kept = PHINode::Create(I64, 4, "", Back->getFirstNonPHIIt());
+    Now = PHINode::Create(I64, 4, "", Gate->getFirstNonPHIIt());
+    for (BasicBlock *X : predecessors(Gate))
+      Now->addIncoming(Tree.isReachableFromEntry(X) ? static_cast<Value *>(ConstantInt::getSigned(I64, C.First)) : Kept, X);
+  }
+
+  // K turns are done at End, which goes to Rest: from now on only if the credit is used up, or if the counters leave less than Room of the Turns that there
+  // were at the gate. Null if they are not known. The phis of Back have their values from End already, if it has phis.
+  void settle(BasicBlock *End, BasicBlock *Rest, const CreditRule &C, Value *K, Value *Turns, int64_t Room, const DebugLoc &Where) {
+    Instruction *Old = End->getTerminator();
+    auto *Asked = isa<CondBrInst>(Old) ? dyn_cast<Instruction>(cast<CondBrInst>(Old)->getCondition()) : nullptr;
+    IR B(Old);
+    B.SetCurrentDebugLocation(Where);
+    Value *Sum = B.CreateAdd(Now, B.CreateSub(K, B.getInt64(uint64_t(C.Ask))));
+    Value *Next = B.CreateBinaryIntrinsic(Intrinsic::smin, Sum, B.getInt64(uint64_t(C.Cap)));
+    Value *Go = B.CreateICmpSGE(Next, B.getInt64(0));
+    if (Turns)
+      Go = B.CreateAnd(Go, B.CreateICmpUGE(B.CreateSub(Turns, K), B.getInt64(uint64_t(Room))));
+    B.CreateCondBr(Go, Back, Rest);
+    Kept->addIncoming(Next, End);
+    Old->eraseFromParent();
+    if (Asked && Asked->use_empty())
+      Asked->eraseFromParent();
+  }
+
+private:
+  BasicBlock *Back;
+  PHINode *Now, *Kept;
+};
+
 } // namespace
 
+uint64_t turnSize(const Loop &L) {
+  uint64_t N = 0;
+  for (const BasicBlock *B : L.blocks())
+    N += B->size();
+  return N;
+}
+
 unsigned copies(const Loop &L, int64_t Turns) {
-  unsigned Size = 0;
-  for (const BasicBlock *X : L.blocks())
-    Size += X->size();
   std::string Why;
-  return Size <= kLongest && LoopGuard::canPeelLoop(L, Why) ? unsigned(std::clamp<int64_t>(Turns, 0, kMostCopies)) : 0;
+  return turnSize(L) <= kLongest && LoopGuard::canPeelLoop(L, Why) ? unsigned(std::clamp<int64_t>(Turns, 0, kMostCopies)) : 0;
 }
 
 // -- one run in front of a loop -------------------------------------------------------------------------------------------
@@ -393,9 +508,16 @@ void emitByteRun(const ByteRunSpec &R, const ByteRunSite &S) {
   LLVMContext &X = F.getContext();
   const bool Scan = R.Text == SearchText::Scan;
   const int64_t Peel = R.PeelTurns;
-  LoopGuard::Peeled Front;
+  const bool Credit = R.Reenter == ReenterMode::Credit;
+  LoopGuard::Peeled Front, Back;
+  // Who has no more turns than there are copies never gets behind them.
+  const int64_t AtFirst = std::max<int64_t>(R.MinTurns, Peel + 1);
+  if (Credit && R.Entry == EntryOrder::LengthFirst)
+    shortTextsApart(S, AtFirst);
   if (Peel)
-    Front = LoopGuard::peelLoop(S.L, R.PeelTurns, S.DT, S.LI);
+    Front = Credit ? peelAnew(S.L, R.PeelTurns) : LoopGuard::peelLoop(S.L, R.PeelTurns, S.DT, S.LI);
+  if (Credit)
+    Back = wayBack(S.L, R.AgainTurns);
   LoopGuard::PreheaderFork P(S.L, R.Entry == EntryOrder::EveryTurn); // behind the copies. `P.At` is what the last of them hands on
   auto New = [&](const char *Name) { return BasicBlock::Create(X, Name, &F, P.Rest); };
 
@@ -455,7 +577,7 @@ void emitByteRun(const ByteRunSpec &R, const ByteRunSite &S) {
   }
   const SmallVector<Value *, 8> Moved = P.close(Due, First, End, K, R.Moves);
 
-  if (Twice) {
+  if (Twice && !Credit) {
     BasicBlock *Before = Front.Phis[0]->getIncomingBlock(0u); // nobody else comes to the first copy yet
     Now Start;
     for (auto [Q, M] : zip_equal(Front.Phis, P.Merged))
@@ -463,8 +585,7 @@ void emitByteRun(const ByteRunSpec &R, const ByteRunSite &S) {
     Instruction *Old = Before->getTerminator();
     IR A(Old);
     A.SetCurrentDebugLocation(S.Where);
-    // Who has no more turns than there are copies never gets behind them.
-    Value *Long = A.CreateICmpUGE(S.Turns.emit(LinearEmitter{A, Start}), A.getInt64(uint64_t(std::max<int64_t>(R.MinTurns, Peel + 1))));
+    Value *Long = A.CreateICmpUGE(S.Turns.emit(LinearEmitter{A, Start}), A.getInt64(uint64_t(AtFirst)));
     A.CreateCondBr(Long, Front.First, P.Rest);
     Old->eraseFromParent();
     for (auto &[Phi, M] : P.Merged)
@@ -483,6 +604,11 @@ void emitByteRun(const ByteRunSpec &R, const ByteRunSite &S) {
     for (auto [Q, V] : zip_equal(Front.Phis, Moved))
       Q->addIncoming(V, End);
   }
+  if (Credit) {
+    for (auto [Q, V] : zip_equal(Back.Phis, Moved))
+      Q->addIncoming(V, End);
+    Purse(P.Test, Back.First, R.Credit).settle(End, P.Rest, R.Credit, K, Turns, R.MinTurns + int64_t(R.AgainTurns), S.Where);
+  }
   if (R.Place == Placement::RegionFar)
     moveOut(F, Cold, "evis.subset_scan", "seq_subset_scan");
 }
@@ -490,7 +616,7 @@ void emitByteRun(const ByteRunSpec &R, const ByteRunSite &S) {
 // -- up to four runs behind one gate ----------------------------------------------------------------------------------------
 
 void emitGatedRuns(Function &F, Loop &L, const DominatorTree &DT, const LoopInfo &LI, const DebugLoc &Where, ArrayRef<ByteRunSpec> Runs,
-                   function_ref<Value *(size_t, LoopGuard::TurnGate &, int64_t)> Enough,
+                   function_ref<Value *(size_t, LoopGuard::TurnGate &, int64_t, Value **)> Enough,
                    function_ref<RunEnd(size_t, LoopGuard::TurnGate &, BasicBlock *, BasicBlock *, bool)> Emit) {
   int64_t Peel = kMostCopies;
   for (const ByteRunSpec &R : Runs)
@@ -504,16 +630,29 @@ void emitGatedRuns(Function &F, Loop &L, const DominatorTree &DT, const LoopInfo
   const bool Asked = any_of(Runs, [](const ByteRunSpec &R) { return R.Place == Placement::RegionFar; }), Many = keepsKernelsFar(F, LI);
   const bool Heavy = GoesOn && liveIns(L) > kMostArguments, Cold = !Heavy && (Asked || Many || (!GoesOn && Copies));
   const bool Far = !Cold && (Many || (Asked && F.getParent()->getTargetTriple().isOSBinFormatELF()));
-  if (Cold && !GoesOn) // every copy of a turn takes a place in the branch predictor
-    Copies = copies(L, std::min<int64_t>(Peel, 4));
+  const bool Knows = all_of(Runs, [](const ByteRunSpec &R) { return R.HasCredit; });
+  if (Cold && !GoesOn) {
+    const int64_t Most = std::min<int64_t>(Peel + Runs[0].AgainTurns, kSearchCopiesMost);
+    Copies = copies(L, Knows && uint64_t(Most) * turnSize(L) <= kSearchCopied ? Most : std::min<int64_t>(Peel, kSearchCopies));
+  }
   const unsigned Again = GoesOn ? copies(L, Runs[0].AgainTurns) : 0;
+  const bool Credit = Knows && Again;
   LoopGuard::markLoweredLoop(L); // now, while the LoopInfo still knows the loop
   LoopGuard::TurnGate G(L, DT, LI, Where, Copies, Again);
   Value *Due = nullptr;
+  SmallVector<Value *, 4> Left(Runs.size(), nullptr);
   for (size_t I = 0; I < Runs.size(); ++I) {
-    Value *Ok = Enough(I, G, Copies ? Runs[I].MinTurns : Runs[I].Alone);
+    Value *Ok = Enough(I, G, Copies ? Runs[I].MinTurns : Runs[I].Alone, Credit ? &Left[I] : nullptr);
     Due = Due ? G.B.CreateOr(Due, Ok) : Ok;
   }
+  std::optional<Purse> Money;
+  if (Credit)
+    Money.emplace(G.P.Test, G.Back.First, Runs[0].Credit);
+  auto Leave = [&](BasicBlock *End, Value *K, size_t I) {
+    G.leave(End, K, Runs[I].Long, Runs[I].Moves);
+    if (Money)
+      Money->settle(End, G.P.Rest, Runs[I].Credit, K, Left[I], Runs[I].MinTurns + Again, Where);
+  };
   // If it is moved out, all ways end in Out, with the number of turns that are done: 0 if there was no run. What follows from it is computed behind the
   // call, so that one number comes back, and with several ways also which one was taken. Both in one register was tried: the call got shorter,
   // but LLVM then kept fewer values of the loop in registers, and the program that has such a loop was slower.
@@ -522,7 +661,7 @@ void emitGatedRuns(Function &F, Loop &L, const DominatorTree &DT, const LoopInfo
   SmallVector<BasicBlock *, 5> Begin;
   for (size_t I = 0; I < Runs.size(); ++I)
     Begin.push_back(G.block("evis.gate"));
-  BasicBlock *Out = Cold ? G.block("evis.out") : nullptr, *Miss = Cold ? G.block("evis.miss") : G.No;
+  BasicBlock *Out = Cold ? G.block("evis.out") : nullptr, *Miss = Cold || Money ? G.block("evis.miss") : G.No;
   Begin.push_back(Miss);
   SmallVector<RunEnd, 4> Ends;
   for (size_t I = 0; I < Runs.size(); ++I) {
@@ -530,9 +669,11 @@ void emitGatedRuns(Function &F, Loop &L, const DominatorTree &DT, const LoopInfo
     if (Out)
       B.CreateBr(Out);
     else
-      G.leave(Ends[I].End, Ends[I].Turns, Runs[I].Long, Runs[I].Moves);
+      Leave(Ends[I].End, Ends[I].Turns, I);
   }
   if (!Cold) {
+    if (Money) // a visit without a run costs as much as any other, and may have come one byte too early
+      Leave(Miss, B.getInt64(0), 0);
     G.close(Begin[0], Due);
     return;
   }
@@ -550,23 +691,26 @@ void emitGatedRuns(Function &F, Loop &L, const DominatorTree &DT, const LoopInfo
     Way->addIncoming(B.getInt64(Ways), Miss);
   BasicBlock *After = G.block("evis.after");
   B.CreateBr(After);
-  SmallVector<BasicBlock *, 4> Leave;
+  SmallVector<BasicBlock *, 4> Behind;
   for (unsigned I = 0; I < Ways; ++I) {
     K->addIncoming(Ends[I].Turns, Ends[I].End);
     if (Way)
       Way->addIncoming(B.getInt64(I), Ends[I].End);
-    Leave.push_back(G.block("evis.leave"));
+    Behind.push_back(G.block("evis.leave"));
   }
+  BasicBlock *None = Money ? Behind[0] : G.No; // as above: with K = 0 nothing moves
   B.SetInsertPoint(After);
   if (Way) {
-    SwitchInst *S = B.CreateSwitch(Way, G.No, Ways);
+    SwitchInst *S = B.CreateSwitch(Way, None, Ways);
     for (unsigned I = 0; I < Ways; ++I)
-      S->addCase(B.getInt64(I), Leave[I]);
+      S->addCase(B.getInt64(I), Behind[I]);
+  } else if (Money) {
+    B.CreateBr(None);
   } else {
-    B.CreateCondBr(B.CreateICmpNE(K, B.getInt64(0)), Leave[0], G.No);
+    B.CreateCondBr(B.CreateICmpNE(K, B.getInt64(0)), Behind[0], None);
   }
   for (unsigned I = 0; I < Ways; ++I)
-    G.leave(Leave[I], K, Runs[I].Long, Runs[I].Moves);
+    Leave(Behind[I], K, I);
   G.close(Begin[0], Due);
   moveOut(F, Blocks, "evis.parser_run", "seq_parser_run");
 }

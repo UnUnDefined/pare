@@ -37,9 +37,14 @@ bool classFits(const ClassRow &R, llvm::ArrayRef<std::string> Tables);          
 // -- what a run is ------------------------------------------------------------------------------------------------------
 
 enum class CopyMode : uint8_t { None, Copy1, Widen1to4 };
-enum class ReenterMode : uint8_t { Never, Paid, Credit };           // Paid: after a run of at least `Long` bytes
+enum class ReenterMode : uint8_t { Never, Paid, Credit };           // Paid: after a run of at least `Long` bytes. Credit: see CreditRule
 enum class EntryOrder : uint8_t { LengthFirst, PeelFirst, EveryTurn }; // LengthFirst with PeelTurns: the length, the copies, and what is left of the length
 enum class Placement : uint8_t { Inline, KernelFar, RegionFar };    // RegionFar: all that stands behind the gate
+
+// Whether it is worth while to come back to the gate, decided while the program runs. A loop starts with a credit of `First` bytes. Each visit costs `Ask` of
+// them and earns the bytes that it skipped, up to `Cap`. As long as the credit is not below zero the loop makes `AgainTurns` turns of its own and asks again.
+// Once it is, the loop goes back to its original code for good, and pays nothing more. The credit chooses between two ways that do the same, so no proof
+// is about it, and it may wrap around.
 struct CreditRule {
   int64_t First = 8, Ask = 8, Cap = 64;
 };
@@ -54,9 +59,10 @@ struct ByteRunSpec {
   bool GoesOn = false; // a byte that is not in the set may be followed by another turn. In a search it never is
   ReenterMode Reenter = ReenterMode::Never;
   CreditRule Credit;
+  bool HasCredit = false; // the plan speaks of a credit, which is worth nothing in a loop that never goes on
   EntryOrder Entry = EntryOrder::LengthFirst;
   Placement Place = Placement::RegionFar;
-  unsigned PeelTurns = 0, AgainTurns = 0; // turns as before in front of the gate, and on the way back to it
+  unsigned PeelTurns = 0, AgainTurns = 0; // turns as before in front of the gate, and on the way back to it: with Credit, and where a TurnGate stands
   int64_t MinTurns = 16;                  // that have to be left at the gate
   int64_t Alone = 48;                     // the same if nothing could be peeled, for a loop with a TurnGate
   int64_t Long = 16;
@@ -64,6 +70,10 @@ struct ByteRunSpec {
 
 // Class, Tables and Set, from "class" and "tables" of an entry. False, and Why, if there is no such class or the rows do not fit it.
 bool readClass(const LoweringEntry &E, ByteRunSpec &R, std::string &Why);
+
+// Credit and HasCredit, from "first", "ask" and "cap" of an entry. If none of them is there the loop comes back as it did before there was a credit, if at
+// all. False, and Why, if they make no sense.
+bool readCredit(const LoweringEntry &E, ByteRunSpec &R, std::string &Why);
 
 // -- kernels ------------------------------------------------------------------------------------------------------------
 
@@ -101,6 +111,9 @@ std::pair<llvm::Value *, llvm::Value *> emitRowsOf(llvm::IRBuilder<> &B, llvm::V
 // Whether kernels stand in functions of their own: the function has several loops, which should stay close together. Asked before anything is changed.
 bool keepsKernelsFar(const llvm::Function &F, const llvm::LoopInfo &LI);
 
+// LLVM instructions in one turn, at most
+uint64_t turnSize(const llvm::Loop &L);
+
 // So many turns can be copied: what is asked for, or 0 if a turn is too long or may not be copied. Asked before anything is changed.
 unsigned copies(const llvm::Loop &L, int64_t Turns);
 
@@ -128,7 +141,8 @@ void emitByteRun(const ByteRunSpec &R, const ByteRunSite &S);
 
 // One to four runs behind one gate that stands behind copies of the first turns: seq_parser_run. The front end knows what has to hold in front of a run, and what
 // else a run does.
-//   Enough(i, G, n)               in the block of the gate: whether run i has n turns left, as far as that can be told without a load
+//   Enough(i, G, n, T)            in the block of the gate: whether run i has n turns left, as far as that can be told without a load. If T is not null it gets
+//                                 their number, or stays null if no counter says one there
 //   Emit(i, G, Fast, No, Far)     run i from Fast on. Whoever may not run goes to No and has changed nothing. Returns the last block, which has no
 //                                 terminator yet, and the number of turns that are done there. Far: the kernels are to be called
 struct RunEnd {
@@ -136,7 +150,7 @@ struct RunEnd {
   llvm::Value *Turns;
 };
 void emitGatedRuns(llvm::Function &F, llvm::Loop &L, const llvm::DominatorTree &DT, const llvm::LoopInfo &LI, const llvm::DebugLoc &Where, llvm::ArrayRef<ByteRunSpec> Runs,
-                   llvm::function_ref<llvm::Value *(size_t, LoopGuard::TurnGate &, int64_t)> Enough,
+                   llvm::function_ref<llvm::Value *(size_t, LoopGuard::TurnGate &, int64_t, llvm::Value **)> Enough,
                    llvm::function_ref<RunEnd(size_t, LoopGuard::TurnGate &, llvm::BasicBlock *, llvm::BasicBlock *, bool)> Emit);
 
 } // namespace evis::seq::detail

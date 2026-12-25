@@ -554,18 +554,22 @@ bool scan(Site &S) {
     return S.fail("the table is not known to have 256 bytes");
 
   const int64_t Count = S.Entry->paramInt("peel", 0);
-  const bool EveryTurn = S.Entry->paramBool("every_turn");
-  if (Count < 0 || Count > 64)
+  if (std::string Why; !readCredit(*S.Entry, R, Why))
+    return S.fail(Why);
+  // With a credit the turns on the way back are copies, and the loop itself has no gate in it
+  const bool GoesOn = S.Entry->paramBool("every_turn"), Credit = GoesOn && R.HasCredit, EveryTurn = GoesOn && !Credit;
+  const int64_t Again = Credit ? S.Entry->paramInt("again", 8) : 0;
+  if (Count < 0 || Count > 64 || Again < Credit || Again > 64)
     return S.fail("no such number of turns to peel");
-  if (Count && !LoopGuard::canPeelLoop(L, S.Why))
+  if ((Count || Again) && !LoopGuard::canPeelLoop(L, S.Why))
     return false;
 
   // Does the length come before the copies? Only if a counter knows it there. A test that is the same in every turn says nothing about it.
   const bool Sized = Count && Known.Whole && any_of(N.Bounds, [](const Bound &E) { return E.Kind == Bound::Equal || E.Kind == Bound::Down || E.Kind == Bound::Up; });
   R.Entry = Count ? (Sized ? EntryOrder::LengthFirst : EntryOrder::PeelFirst) : EveryTurn ? EntryOrder::EveryTurn : EntryOrder::LengthFirst;
   R.Place = keepsKernelsFar(F, S.LI) ? Placement::KernelFar : Placement::Inline;
-  R.Reenter = Count && EveryTurn ? ReenterMode::Paid : ReenterMode::Never;
-  R.PeelTurns = unsigned(Count);
+  R.Reenter = Credit ? ReenterMode::Credit : Count && EveryTurn ? ReenterMode::Paid : ReenterMode::Never;
+  R.PeelTurns = unsigned(Count), R.AgainTurns = unsigned(Again);
   R.MinTurns = S.Entry->min();
   R.Long = S.Entry->paramInt("paid", 16);
   // Now, while the LoopInfo still knows the loop. With `Sized` every short text falls into it, past what would fill it up to a cache line.
