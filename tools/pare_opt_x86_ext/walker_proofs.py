@@ -66,7 +66,7 @@ if str(ROOT / "tools") not in sys.path:
 import z3 as z  # noqa: E402
 from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import region as regions, schema, verify  # noqa: E402
-from pare_opt_x86_ext import coldexit_proofs, dynout_proofs, machine, planner as shared, proofs, reduce_isa, reduce_proofs, turns, walker_turn  # noqa: E402
+from pare_opt_x86_ext import coldexit_proofs, dynout_proofs, machine, planner as shared, proofs, reduce_isa, reduce_proofs, strided_proofs, turns, walker_turn  # noqa: E402
 from pare_opt_x86_ext.machine import I, X, Z3  # noqa: E402
 from pare_opt_x86_ext.walker_turn import REASSOC, Turn  # noqa: E402
 from pare_x86_core import solver  # noqa: E402
@@ -593,9 +593,33 @@ class _Watched(coldexit_proofs._Watched):
         return found
 
 
+def _without_cursors(turn):
+    """Shallow view of `turn` with cursor-driven outputs excluded (cursors are dense and proved via `compact`)."""
+    t = copy.copy(turn)
+    t.d = dict(turn.d, outs=[o for o in turn.d["outs"] if "cursor" not in o])
+    t.streams = [{**s, "writes": False} if k in turn.cursor_of else s for k, s in enumerate(turn.streams)]
+    return t
+
+
+def is_sparse(turn):
+    """True when any non-cursor stream has inter-element read/write gaps or needs the FAR turn limit."""
+    t = _without_cursors(turn)
+    if coldexit_proofs._needs_strided_order(t):
+        return True
+    for k, s in enumerate(t.streams):
+        if k in turn.cursor_of:
+            continue
+        step = abs(s["stride"])
+        if s["reads"]:
+            gets = strided_proofs.joined(strided_proofs.fetched(t, k))
+            if not gets or len(gets) > 1 or gets[0][1] - gets[0][0] < step:
+                return True
+    return False
+
+
 def ran(code, spec, turn):
     """(proof, the memory that it begins with). Whatever does not fit into the six registers of the calling convention lies behind the return address."""
-    w, names = spec["lanes"], pointers(turn, spec)
+    w, names, sparse = spec["lanes"], pointers(turn, spec), is_sparse(turn)
     regs = len(proofs.ARGS)
     at = {n: z.BitVec(n if i < regs else f"arguments_{8 * (i - regs)}", 64) for i, n in enumerate(names)}
     nothing, _, _ = ((0, 0),), None, None
@@ -614,9 +638,13 @@ def ran(code, spec, turn):
         if i in turn.cursor_of:
             continue
         lo, hi = proofs.extent(s, w)
-        size = {turn.nodes[j]["w"] // 8 for j, n in enumerate(turn.nodes) if n["op"] == "load" and turn.place(j)[:2] == ("stream", i)} | {abs(s["stride"])}
-        areas.append(I.Region(f"stream{i}", at[f"stream{i}"], hi - lo, word=size.pop() if len(size) == 1 else 1, writable=s["writes"],
-                              reads=((lo, hi) if s["reads"] else (0, 0),), writes=((lo, hi) if s["writes"] else (0, 0),)))
+        if sparse:
+            around = ((lo - strided_proofs.AROUND, hi + strided_proofs.AROUND),)
+            areas.append(I.Region(f"stream{i}", at[f"stream{i}"], hi - lo, word=1, writable=True, reads=around, writes=around))
+        else:
+            size = {turn.nodes[j]["w"] // 8 for j, n in enumerate(turn.nodes) if n["op"] == "load" and turn.place(j)[:2] == ("stream", i)} | {abs(s["stride"])}
+            areas.append(I.Region(f"stream{i}", at[f"stream{i}"], hi - lo, word=size.pop() if len(size) == 1 else 1, writable=s["writes"],
+                                  reads=((lo, hi) if s["reads"] else (0, 0),), writes=((lo, hi) if s["writes"] else (0, 0),)))
     prog = I.Program(code)
     coldexit_proofs.harmless(prog)
     proof = I.Bounded(prog, spec["name"], {r: at[n] for r, n in zip(proofs.ARGS, names)}, areas)
@@ -631,7 +659,7 @@ def ran(code, spec, turn):
 
 
 def block_queries(turn, spec, code):
-    w, streams = spec["lanes"], turn.streams
+    w, streams, sparse = spec["lanes"], turn.streams, is_sparse(turn)
     require(walker_turn.refused(turn) is None, "a turn that no block may do")
     require(w in walker_turn.lanes_of(turn), "a block with this many turns")
     asks = {k: (low, high) for k, low, high in spec["asks"]}
@@ -674,7 +702,13 @@ def block_queries(turn, spec, code):
         if never:
             continue
         done += 1
-        require(written == promised, f"the block writes other bytes than its turns: {sorted(written ^ promised)[:4]}")
+        if sparse:
+            other_written = {at for at in written if not at[0].startswith("stream")}
+            other_promised = {at for at in promised if not at[0].startswith("stream")}
+            require(other_written == other_promised, f"the block writes other bytes than its turns: {sorted(other_written ^ other_promised)[:4]}")
+            coldexit_proofs.sparse_stream_claims(proof, st, turn, w, env, went, skip_streams=set(turn.cursor_of))
+        else:
+            require(written == promised, f"the block writes other bytes than its turns: {sorted(written ^ promised)[:4]}")
         for area, at, size, lane, n in outs:
             (got,) = proofs.narrow([env.read(area, at, size)])
             proof.claim(f"seen {area} byte {at}", st, z.Implies(conj(went, *value.sane(lane, n)), got == value(lane, n)))
@@ -703,6 +737,10 @@ def block_queries(turn, spec, code):
             for lane, x in zip(lanes, proofs.narrow([env.read("vals", SLOT * i + size * lane, size) for lane in lanes])):
                 proof.claim(f"seen kept {i} turn {lane}", st, z.Implies(conj(went, one(lane, mask), *value.sane(lane, n), *value.sane(lane, mask)), x == value(lane, n)))
     require(done, "a block that never does anything")
+    if sparse:
+        sums = strided_proofs.Sums()
+        out = [(name, coldexit_proofs.lanewise(sums.goal(q))) for name, q in proof.queries()]
+        return out + [(f"sums {i}", bad) for i, bad in enumerate(sums.asked.values())]
     return [(name, coldexit_proofs.lanewise(q)) for name, q in proof.queries()]
 
 
@@ -712,7 +750,7 @@ def block(text, spec, code):
     whole = t.carried().d
     # A sum over real numbers is an operation on them as well, though no node: what comes out of it is never looked at, and LLVM leaves open which NaN it is.
     whole = json.dumps(dict(whole, nodes=whole["nodes"] + [{"op": "fadd", "w": f["width"], "a": [f["node"], f["node"]], "c": []} for f in t.folds if f["op"] == REASSOC]), sort_keys=True)
-    return proofs.remembered(f"block {spec['name']}", ["walker", text, spec, about["code"]], lambda: proofs.conclude_block(whole, spec, code, about, lambda _, spec, code: block_queries(t, spec, code)))
+    return coldexit_proofs._remembered(f"block {spec['name']}", ["walker", text, spec, about["code"]], lambda: proofs.conclude_block(whole, spec, code, about, lambda _, spec, code: block_queries(t, spec, code)), HERE)
 
 
 def leaves(x):
@@ -760,7 +798,7 @@ def fold_queries(sums, lanes, name, code):
 
 def fold(sums, lanes, name, code):
     about = {"code": hashlib.sha256(code).hexdigest(), "lanes": lanes}
-    return proofs.remembered(f"fold {name}", ["walker", sums, lanes, about["code"]], lambda: solver.conclude(name, lambda: fold_queries([tuple(x) for x in sums], lanes, name, code), about, budget_ms=proofs.BUDGET_MS))
+    return coldexit_proofs._remembered(f"fold {name}", ["walker", sums, lanes, about["code"]], lambda: solver.conclude(name, lambda: fold_queries([tuple(x) for x in sums], lanes, name, code), about, budget_ms=proofs.BUDGET_MS), HERE)
 
 
 def compact_queries(name, code, masks=tuple(range(256))):
@@ -772,7 +810,7 @@ def compact_queries(name, code, masks=tuple(range(256))):
 
 def compact(name, code):
     about = {"code": hashlib.sha256(code).hexdigest()}
-    return proofs.remembered(f"compact {name}", ["walker", about["code"]], lambda: solver.conclude(name, lambda: compact_queries(name, code), about, budget_ms=proofs.BUDGET_MS))
+    return coldexit_proofs._remembered(f"compact {name}", ["walker", about["code"]], lambda: solver.conclude(name, lambda: compact_queries(name, code), about, budget_ms=proofs.BUDGET_MS), HERE)
 
 
 def unit_of(name):
@@ -807,10 +845,11 @@ def about(q, turn, known, areas, *more):
 
 def beside_queries(turn, bound):
     """As `coldexit_proofs.beside_queries`: a table [root, root + end * scale + bytes) and an area that the loop writes, where LLVM does not know that they are apart. There the code leaves no
-    turns alone, and with a count of that kind `reach` would stand for nothing here. That the count is at most MOST is the first of the questions about the entrance."""
+    turns alone, and with a count of that kind `reach` would stand for nothing here. That the count is at most `most(turn)` is the first of the questions about the entrance."""
+    limit = strided_proofs.most(turn)
     steps = sorted({abs(s["stride"]) for s in turn.streams})
     swaps = [((bound.value - bv(1)) * bv(d), z.BitVec(f"reach{d}", 64)) for d in steps]  # no multiplication is left in the question
-    limits = [z.ULE(new, bv(proofs.MOST * d)) for d, (_, new) in zip(steps, swaps)]
+    limits = [z.ULE(new, bv(limit * d)) for d, (_, new) in zip(steps, swaps)]
     near = [g for g in (z.substitute(g, *swaps) for g in bound.given) if "turns" not in proofs.variables(g)]
     known, areas = proofs.Outside(turn, bound.numbers), turn.streams + turn.blocks + turn.d["scratch"]
     for k, a, ask in turn.d["beside"]:
@@ -828,6 +867,7 @@ def beside_queries(turn, bound):
 def entrance_queries(turn, spec, body, lanes):
     """The last turn is the loop's own, and as many more as a block looks ahead. `need` is what the turn asks for, `left` what the code does; if that is less there is a turn t in
     which a guard may fire, and both solvers find it."""
+    require(all(0 < abs(s["stride"]) <= strided_proofs.LONGEST_STEP for s in turn.streams), "steps that are too long")
     need, d, head = turn.ahead + 1, dict(turn.d, stop=[], lookahead=turn.ahead + 1), spec["enter"]
     body = unshifted(body)
     require(set(head["numbers"]) <= set(range(len(turn.nodes))), "conditions of another kind")
@@ -840,9 +880,26 @@ def entrance_queries(turn, spec, body, lanes):
     left = proofs.Count.left_alone(value)
     require(left <= 8, "an entrance that leaves many turns alone")
     areas = turn.streams + turn.blocks + turn.d["scratch"]
-    for name, q in proofs.entrance_queries(turns.Turn(d), head, body, True, left):
+    limit = strided_proofs.most(turn)
+    use_strided = is_sparse(turn) or any(s["stride"] < 0 for s in turn.streams)
+    mod = strided_proofs._far if limit == strided_proofs.FAR else proofs
+    for name, q in mod.entrance_queries(turns.Turn(d), head, body, True, left):
+        if use_strided and name.startswith("inside "):
+            continue
         what, *which = name.split()
         yield name, about(q, turn, known, [areas[int(k)] for k in which]) if what == "apart" else q
+    if use_strided:
+        t, count, x, o, now, rest = z.BitVecs("t count x o now rest", 64)
+        yield "inside: turns", conj(z.UGE(count, bv(1)), z.ULE(count, bv(limit)), z.ULT(t, count), z.Not(conj(z.ULT(t, bv(limit)), z.ULT(count - bv(1), bv(limit)), z.ULT(count - bv(1) - t, bv(limit)))))
+        for k, a in enumerate(turn.streams):
+            step, far, last = a["stride"], abs(a["stride"]), now + rest
+            yield f"inside {k}: share", (count - bv(1)) * bv(far) != t * bv(far) + (count - bv(1) - t) * bv(far)
+            yield f"inside {k}: no wrap", conj(z.ULT(x, bv(limit)), z.Not(conj(z.ULT(x * bv(far), bv(1 << 63)), z.ULE(x * bv(far), bv(limit * far)))))
+            if step < 0:
+                yield f"inside {k}: sign", t * bv(step) != -(t * bv(far))
+            moved, up, down = (now, last, bv(0)) if step > 0 else (-now, bv(0), last)
+            yield f"inside {k}", conj(z.ULT(now, bv(1 << 63)), z.ULT(rest, bv(1 << 63)), z.ULE(last, bv(limit * far)), o >= bv(a["lo"]), o < bv(a["hi"]),
+                                      z.Not(conj(o + moved >= bv(a["lo"]) - down, o + moved < bv(a["hi"]) + up)))
     bound = proofs.Count(value, quotients, minima, z.BitVec("t", 64), left, need)
     bound.numbers = head["numbers"]
     yield from beside_queries(turn, bound)
@@ -850,7 +907,7 @@ def entrance_queries(turn, spec, body, lanes):
 
 
 def entrance(text, spec, body, lanes):
-    return proofs.remembered(f"entrance {spec['name']}", ["walker", text, spec["enter"], body, lanes], lambda: solver.conclude(spec["name"], lambda: [(f"entrance {n}", q) for n, q in entrance_queries(Turn(text), spec, body, lanes)], {}, budget_ms=proofs.BUDGET_MS))
+    return coldexit_proofs._remembered(f"entrance {spec['name']}", ["walker", text, spec["enter"], body, lanes], lambda: solver.conclude(spec["name"], lambda: [(f"entrance {n}", q) for n, q in entrance_queries(Turn(text), spec, body, lanes)], {}, budget_ms=proofs.BUDGET_MS), HERE)
 
 
 def page_queries(turn, spec, body):
@@ -876,7 +933,7 @@ def page_queries(turn, spec, body):
 
 
 def page(text, spec, body):
-    return proofs.remembered(f"page {spec['page']['name']}", ["walker", text, spec, body], lambda: solver.conclude("page", lambda: list(page_queries(Turn(text), spec, body)), {}, budget_ms=proofs.BUDGET_MS))
+    return coldexit_proofs._remembered(f"page {spec['page']['name']}", ["walker", text, spec, body], lambda: solver.conclude("page", lambda: list(page_queries(Turn(text), spec, body)), {}, budget_ms=proofs.BUDGET_MS), HERE)
 
 
 def done_queries(turn, spec, bodies):
@@ -913,29 +970,30 @@ def done_queries(turn, spec, bodies):
         if "phi" in x:
             yield f"done {name}", got(rows["phi", x["phi"]]) != first[c] + bv(x["unit"]) * kept[m]
         more = z.BitVec("more", 64)
-        yield f"done {name} no further than the turns", conj(z.ULE(kept[m], k), z.ULT(k, bv(proofs.MOST)), z.ULE(more, bv(1)), z.Not(z.ULE(kept[m] + more, k + bv(1))))
+        yield f"done {name} no further than the turns", conj(z.ULE(kept[m], k), z.ULT(k, bv(strided_proofs.most(turn))), z.ULE(more, bv(1)), z.Not(z.ULE(kept[m] + more, k + bv(1))))
     for i, x in enumerate(turn.d["kept"]):  # the last one of K turns was turn K - 1. What a cursor leaves behind depends on how far it has moved, and on no turn
         want = known.at(x["now"], None if "cursor" in x else k - bv(1))
         yield f"done cell {i}", extract(want.size() - 1, 0, got(rows["cell", i])) != want
 
 
 def done(text, spec, bodies):
-    return proofs.remembered(f"done {spec['name']}", ["walker", text, spec["done"], bodies], lambda: solver.conclude("done", lambda: list(done_queries(Turn(text), spec, bodies)), {}, budget_ms=proofs.BUDGET_MS))
+    return coldexit_proofs._remembered(f"done {spec['name']}", ["walker", text, spec["done"], bodies], lambda: solver.conclude("done", lambda: list(done_queries(Turn(text), spec, bodies)), {}, budget_ms=proofs.BUDGET_MS), HERE)
 
 
 def order_queries(turn):
     """A block does the loads of all its turns before any store, and so does a turn: none may read what an earlier turn wrote. What is written at a cursor is read by nobody (`walker_turn`), and
     `compact` says in which order it lies there."""
-    t = copy.copy(turn)  # it knows tables, and nothing that the loop writes lies in one: "beside"
-    t.d = dict(turn.d, outs=[o for o in turn.d["outs"] if "cursor" not in o])
-    return [(f"seen {name}", q) for name, q in proofs.order_queries(t)]
+    require(all(0 < abs(s["stride"]) <= strided_proofs.LONGEST_STEP for s in turn.streams), "steps that are too long")
+    t = _without_cursors(turn)  # it knows tables, and nothing that the loop writes lies in one: "beside"
+    asked = strided_proofs.order_queries(t) if coldexit_proofs._needs_strided_order(t) else proofs.order_queries(t)
+    return [(f"seen {name}", q) for name, q in asked]
 
 
 def order(text):
     """None if there is nothing to ask"""
     if all("cursor" in o for o in Turn(text).d["outs"]):
         return None
-    return proofs.remembered("order walker", text, lambda: solver.conclude("order", lambda: order_queries(Turn(text))))
+    return coldexit_proofs._remembered("order walker", text, lambda: solver.conclude("order", lambda: order_queries(Turn(text))), HERE)
 
 
 # -- the text of a block --------------------------------------------------------------------------------------------------------------------
