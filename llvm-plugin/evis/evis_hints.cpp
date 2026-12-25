@@ -38,6 +38,7 @@
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Scalar/ADCE.h"
 #include "llvm/Transforms/Scalar/LICM.h"
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
 #include "llvm/Transforms/Scalar/LoopRotation.h"
@@ -862,12 +863,27 @@ FunctionPassManager vectorizer() {
   return P;
 }
 
+// Lightweight local cleanup at OptimizerEarlyEP: removes unreachable panic blocks, folds constant
+// branches/PHIs, and sweeps dead instructions without re-running a second full -O3 function
+// simplification pipeline across unrelated loops right before LLVM's own default<O3> pipeline.
+FunctionPassManager lightCleanup() {
+  FunctionPassManager P;
+  P.addPass(SimplifyCFGPass());
+  P.addPass(ADCEPass());
+  P.addPass(SimplifyCFGPass());
+  if (EvisConfig::get().Hints.Vector == EvisConfig::VectorMode::Early)
+    P.addPass(vectorizer());
+  return P;
+}
+
 // Whether the plan speaks about this place. The old manifests do not say from which one they are, and there the fingerprint decides alone.
 bool proved(const HintPlan &P, StringRef Hook) { return P.Origin != PlanOrigin::Evis || P.Hook == Hook; }
 
 // Puts the hints of `Mine` into M. True if a function was changed or at least simplified once more.
-bool apply(Module &M, FunctionAnalysisManager &FAM, FunctionPassManager &Cleanup, ArrayRef<const HintPlan *> Mine, StringRef Hook,
-           function_ref<std::string(const Function &, Scheme)> PrintOf) {
+// `RehearsalCleanup` probes on a throwaway clone whether downstream -O3 simplification would unroll
+// an enclosing loop around an early-exit loop; `Cleanup` performs the actual post-hint simplification.
+bool apply(Module &M, FunctionAnalysisManager &FAM, FunctionPassManager &Cleanup, FunctionPassManager &RehearsalCleanup,
+           ArrayRef<const HintPlan *> Mine, StringRef Hook, function_ref<std::string(const Function &, Scheme)> PrintOf) {
   if (all_of(Mine, [](const HintPlan *P) { return P->Hints.empty(); }))
     return false;
   const EvisConfig::HintsEnv &Env = EvisConfig::get().Hints;
@@ -896,7 +912,7 @@ bool apply(Module &M, FunctionAnalysisManager &FAM, FunctionPassManager &Cleanup
   for (const Job &J : Jobs) {
     bool Nothing = false;
     bool PinUnroll = false;
-    if (!A.rehearse(J, FAM, Cleanup, PinUnroll))
+    if (!A.rehearse(J, FAM, RehearsalCleanup, PinUnroll))
       continue;
     ++Functions;
     Before.add(*J.F);
@@ -985,7 +1001,8 @@ PreservedAnalyses EvisHintsPass::run(Module &M, ModuleAnalysisManager &MAM) {
   for (const HintPlan &P : PlanLoader::get().Stage1Hints)
     if (P.Module == M.getModuleIdentifier())
       Mine.push_back(&P);
-  if (!apply(M, FAM, *Cleanup, Mine, HookOptimizerEarly, [&](const Function &F, Scheme How) { return All.transitive(F, How); }))
+  FunctionPassManager Light = lightCleanup();
+  if (!apply(M, FAM, Light, *Cleanup, Mine, HookOptimizerEarly, [&](const Function &F, Scheme How) { return All.transitive(F, How); }))
     return PreservedAnalyses::all();
   PreservedAnalyses PA; // function analyses of what was changed have been thrown away one by one
   PA.preserveSet<AllAnalysesOn<Function>>();
@@ -1015,8 +1032,8 @@ PreservedAnalyses EvisHintsPass::run(Function &F, FunctionAnalysisManager &FAM) 
   if (!Rewrite || !Link->Applies)
     return PreservedAnalyses::all();
   const auto Mine = PlanLoader::get().hints(M.getModuleIdentifier(), F.getName());
-  return apply(M, FAM, *Cleanup, Mine, HookVectorizerStart, [&](const Function &, Scheme How) { return Now[HintsLinkState::index(How)]; }) ? PreservedAnalyses::none()
-                                                                                                                                          : PreservedAnalyses::all();
+  return apply(M, FAM, *Cleanup, *Cleanup, Mine, HookVectorizerStart, [&](const Function &, Scheme How) { return Now[HintsLinkState::index(How)]; }) ? PreservedAnalyses::none()
+                                                                                                                                                     : PreservedAnalyses::all();
 }
 
 PreservedAnalyses EvisHintsLinkEndPass::run(Module &M, ModuleAnalysisManager &) {
