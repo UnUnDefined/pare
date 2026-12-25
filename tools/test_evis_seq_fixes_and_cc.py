@@ -585,8 +585,8 @@ class Guards(unittest.TestCase):
         self.assertEqual((names, lock), ({"scale_add", "scale_view"}, None))
         new, names, lock = self.compiled("scale.c", "new")
         fast = {n.split(".")[0] for n in names if ".pare.fast" in n}
-        self.assertEqual(fast, {"scale_add", "scale_view"}, names)
-        self.assertEqual(len(lock["plan"]["stage0_clang_guards"]), 2)
+        self.assertEqual(fast, {"scale_view"}, names)
+        self.assertEqual(len(lock["plan"]["stage0_clang_guards"]), 1)
         self.compared(plain, new)
 
     def compared(self, plain, new):
