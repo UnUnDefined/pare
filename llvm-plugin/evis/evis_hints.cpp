@@ -24,6 +24,7 @@
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/LoopIterator.h"
+#include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
@@ -267,7 +268,8 @@ public:
   }
 
   // Does it, on the function or on a copy of it. Places are found before anything moves. Returns what came to nothing, and why.
-  std::map<const HintItem *, const char *> edit(Function &F, const Job &J) {
+  // If ExitLost is non-null, appends headers of loops (and their ancestors) that lose an exit during hint application.
+  std::map<const HintItem *, const char *> edit(Function &F, const Job &J, SmallVectorImpl<WeakTrackingVH> *ExitLost = nullptr) {
     std::vector<BasicBlock *> At;
     for (BasicBlock &B : F)
       At.push_back(&B);
@@ -288,6 +290,36 @@ public:
         if (X.What == HintOp::Arg || X.What == HintOp::Outer)
           C.Values.push_back(WeakTrackingVH(outer(F, At, X)));
       Copies.push_back(std::move(C));
+    }
+    SmallVector<std::pair<WeakTrackingVH, unsigned>, 8> LoopExitsBefore;
+    auto countExitEdges = [](const Loop &L) {
+      SmallVector<std::pair<BasicBlock *, BasicBlock *>, 8> Edges;
+      L.getExitEdges(Edges);
+      return unsigned(Edges.size());
+    };
+    auto recordAncestors = [&](Loop *L) {
+      for (; L; L = L->getParentLoop())
+        ExitLost->push_back(WeakTrackingVH(L->getHeader()));
+    };
+    if (ExitLost) {
+      DominatorTree PreDT(F);
+      LoopInfo PreLI(PreDT);
+      for (Loop *L : PreLI.getLoopsInPreorder())
+        LoopExitsBefore.push_back({WeakTrackingVH(L->getHeader()), countExitEdges(*L)});
+      for (const HintItem *H : J.Use)
+        if (H->Kind == HintItem::Edge)
+          if (Loop *L = PreLI.getLoopFor(At[size_t(H->Block)]); L && !L->contains(At[size_t(H->To)]))
+            recordAncestors(L);
+      for (auto &[I, H] : Bits) {
+        (void)H;
+        if (Loop *L = PreLI.getLoopFor(I->getParent()))
+          for (const User *U : I->users())
+            if (auto *Br = dyn_cast<CondBrInst>(U);
+                Br && L->contains(Br->getParent()) && (!L->contains(Br->getSuccessor(0)) || !L->contains(Br->getSuccessor(1)))) {
+              recordAncestors(L);
+              break;
+            }
+      }
     }
     SmallVector<WeakTrackingVH, 8> Dead; // deleted at the end: the condition of a closed branch may have a hint of its own
     for (const HintItem *H : J.Use)
@@ -328,7 +360,17 @@ public:
     for (Copy &C : Copies) {
       if (const char *Why = version(F, C, Dead))
         Left[C.H] = Why;
+      else if (ExitLost)
+        ExitLost->push_back(C.Header);
       Sweep();
+    }
+    if (ExitLost && !LoopExitsBefore.empty()) {
+      DominatorTree PostDT(F);
+      LoopInfo PostLI(PostDT);
+      for (auto &[Hdr, OldExits] : LoopExitsBefore)
+        if (auto *H = dyn_cast_or_null<BasicBlock>(static_cast<Value *>(Hdr)))
+          if (Loop *L = PostLI.getLoopFor(H); L && L->getHeader() == H && countExitEdges(*L) < OldExits)
+            recordAncestors(L);
     }
     return Left;
   }
@@ -403,21 +445,67 @@ public:
     return P && P->getParent() == L.getHeader() && !By->isNegative() ? By->getLimitedValue() : 0;
   }
 
+  // Innermost loops with multiple exits or an uncountable (data-dependent) exit, e.g. linked-list walks or search loops.
+  // Unrolling an enclosing loop around one of these duplicates unpredictable branches across static copies.
+  static unsigned earlyExitLoops(Function &F, FunctionAnalysisManager &FAM) {
+    const LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
+    ScalarEvolution &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
+    unsigned N = 0;
+    for (const Loop *L : LI.getLoopsInPreorder()) {
+      if (!L->isInnermost())
+        continue;
+      SmallVector<BasicBlock *, 8> Exits;
+      L->getExitingBlocks(Exits);
+      if (Exits.size() > 1 || isa<SCEVCouldNotCompute>(SE.getBackedgeTakenCount(L)))
+        ++N;
+    }
+    return N;
+  }
+
+  // Metadata-only unroll pin on loops that lost an exit and all their ancestor loops (same metadata mechanism as `mark`).
+  static void pinUnroll(Function &F, ArrayRef<WeakTrackingVH> ExitLost) {
+    if (ExitLost.empty())
+      return;
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+    SmallPtrSet<Loop *, 8> Seen;
+    for (const WeakTrackingVH &V : ExitLost) {
+      auto *H = dyn_cast_or_null<BasicBlock>(static_cast<Value *>(V));
+      if (!H)
+        continue;
+      for (Loop *L = LI.getLoopFor(H); L; L = L->getParentLoop())
+        if (Seen.insert(L).second)
+          L->setLoopAlreadyUnrolled();
+    }
+  }
+
   // The same on a copy that is thrown away, whatever comes out. False if LLVM does not accept it.
-  bool rehearse(const Job &J, FunctionAnalysisManager &FAM) {
+  // Also rehearses Cleanup when an exit was removed from a loop, setting PinUnroll if Cleanup proliferates innermost early-exit loops.
+  bool rehearse(const Job &J, FunctionAnalysisManager &FAM, FunctionPassManager &Cleanup, bool &PinUnroll) {
+    PinUnroll = false;
     CloneRehearsal Trial(*J.F, &FAM);
-    edit(Trial.fn(), J);
+    SmallVector<WeakTrackingVH, 8> ExitLost;
+    const auto Left = edit(Trial.fn(), J, &ExitLost);
     for (GlobalVariable *G : Made)
       Trial.track(G);
     Made.clear();
     std::string Why;
-    if (Trial.verify(Why, Cfg.FaultInject))
+    if (!Trial.verify(Why, Cfg.FaultInject)) {
+      errs() << "evis_hints: " << J.F->getName() << " is left as it was, LLVM does not accept the changed copy: " << Why << "\n";
+      ++Rejected;
+      for (const HintItem *H : J.Use)
+        skip(*H, "refused by the verifier");
+      return false;
+    }
+    if (!Cfg.Hints.Cleanup || Cfg.Hints.Placebo || Left.size() == J.Use.size() || ExitLost.empty())
       return true;
-    errs() << "evis_hints: " << J.F->getName() << " is left as it was, LLVM does not accept the changed copy: " << Why << "\n";
-    ++Rejected;
-    for (const HintItem *H : J.Use)
-      skip(*H, "refused by the verifier");
-    return false;
+    const unsigned Versions = unsigned(count_if(J.Use, [&](const HintItem *H) { return H->Kind == HintItem::Version && !Left.count(H); }));
+    FAM.invalidate(Trial.fn(), PreservedAnalyses::none());
+    const unsigned Before = earlyExitLoops(Trial.fn(), FAM);
+    FAM.invalidate(Trial.fn(), Cleanup.run(Trial.fn(), FAM));
+    const unsigned After = earlyExitLoops(Trial.fn(), FAM);
+    PinUnroll = After > Before + Versions;
+    return true;
   }
 
   void write(const Size &Before, const Size &Edited, const Size &After, size_t Functions) const {
@@ -807,17 +895,21 @@ bool apply(Module &M, FunctionAnalysisManager &FAM, FunctionPassManager &Cleanup
   size_t Functions = 0;
   for (const Job &J : Jobs) {
     bool Nothing = false;
-    if (!A.rehearse(J, FAM))
+    bool PinUnroll = false;
+    if (!A.rehearse(J, FAM, Cleanup, PinUnroll))
       continue;
     ++Functions;
     Before.add(*J.F);
     if (!Env.Placebo) {
-      const auto Left = A.edit(*J.F, J);
+      SmallVector<WeakTrackingVH, 8> ExitLost;
+      const auto Left = A.edit(*J.F, J, PinUnroll ? &ExitLost : nullptr);
       A.keep();
       if (verifyFunction(*J.F, &errs())) // the copy was fine, so this cannot happen. If it does, no code is better than wrong code
         report_fatal_error("evis_hints: broken IR");
       A.done(J, Left);
       Nothing = Left.size() == J.Use.size();
+      if (PinUnroll && !Nothing && Env.Cleanup)
+        Applier::pinUnroll(*J.F, ExitLost);
     }
     Edited.add(*J.F);
     if (!Nothing && !Env.Placebo) // else the function is what it was
