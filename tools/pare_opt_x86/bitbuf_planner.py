@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
-from evis_opt import plan_schema  # noqa: E402
+from evis_opt import arbiter, plan_schema  # noqa: E402
 from evis_opt.adapters import Loops  # noqa: E402
 from evis_opt.types import PLACES, CostVector, OptCandidate  # noqa: E402
 from pare_contract import region as regions  # noqa: E402
@@ -40,23 +40,26 @@ NOT_PROVED = ["the number of turns that the plugin computes in front: it derives
 
 # -- what it costs ----------------------------------------------------------------------------------------------------------------
 
-# The kernel has no loop: it costs the same for one byte and for eight, so all of it is an entry, and `ROUND` stands for the nothing that is left for a turn. The entry is
-# counted in the machine code that is proved, for x86-64-v3, with a comparison and its jump as one (`test_the_price`): tests, load, shifts, and three numbers that move.
-# About half of the LLVM instructions of a turn become instructions of the processor, and `UNFORESEEN` stands for the wrong guesses about a loop that ends in another
-# turn each time. Then the entry is earned back in the third turn. Measured, with `tools/test_evis_seq_bitbuf.py --bench` on an i9-14900K, with the call around it: a kernel
-# takes 2.1 to 3.0 ns, a loop 1.8 to 2.4 ns for one byte, 2.6 to 3.6 for three, 3.7 to 4.9 for eight, and 4.3 to 6.2 if it is one to eight in no order. msb_skew takes a
-# little more of both. So a buffer that lacks a single byte each time gets slower, by up to 40%, and nobody can see that in the loop.
-KERNEL = {"msb": 23, "msb_top": 23, "lsb": 23, "msb_skew": 28}
-GUARD, APART, STORE = 6, 5, 1  # the tests on counters and on the page; is the reader somewhere else, if LLVM does not know; for each number that is written back
-UNFORESEEN = 3
-ROUND = 0.25
-FEWEST = 8     # bytes left. The plugin never takes less
+# Truthful one-shot <=8-byte refill cost model (no fake `ROUND = 0.25` artifact).
+# The kernel has no loop: it executes `entry` uops once for a burst of `MIN_BYTES..most_turns(form)` bytes (3..8 bytes, or 3..7 for msb_skew),
+# so its truthful amortized cost per refilled byte over a full one-shot refill window is `entry / most_turns(form)` (~3.0-4.4 uops/byte,
+# giving a truthful ~3.5-4.5x steady-state speedup rather than a 54x model artifact).
+# The entry count matches the proved x86-64-v3 machine code (`test_the_price`), with a comparison and its jump counted as one uop.
+# About half of the LLVM instructions of a scalar byte-at-a-time turn become uops, plus `UNFORESEEN` (~6 uops/turn) for the branch-misprediction
+# and loop-exit overhead of a variable-trip (1..8 byte) refill loop. With the runtime `MIN_BYTES = 3` guard, 1-2 byte refills exit in `GUARD` uops
+# and stay on the scalar path; 3..8 byte refills break even at turn 3.
+KERNEL = {"msb": 24, "msb_top": 24, "lsb": 24, "msb_skew": 30}
+GUARD, APART, STORE = 7, 5, 1  # the tests on need_bytes>=3, counters and page; reader-apart check if LLVM does not know; per stored state field
+UNFORESEEN = 6
+FEWEST = 8     # bytes left in input window (`min`). The plugin never takes less
 BYTES = 4      # for an instruction
 
 
 def price(row):
-    entry = KERNEL[row["form"]] + APART * row["checks"] + STORE * row["stores"]
-    return CostVector(row["size"] / 2 + UNFORESEEN, ROUND, entry, 0, FEWEST, BYTES * entry, False, short_exit_uops=GUARD)
+    form = row["form"]
+    entry = KERNEL[form] + APART * row["checks"] + STORE * row["stores"]
+    per_turn = entry / bitbuf_proofs.most_turns(form)
+    return CostVector(row["size"] / 2 + UNFORESEEN, per_turn, entry, 0, FEWEST, BYTES * entry, False, short_exit_uops=GUARD)
 
 
 # -- choosing and proving ---------------------------------------------------------------------------------------------------------
@@ -115,12 +118,43 @@ def differs(row, facts):
     return next((f"the plugin has {k} {row[k]}, and the contract says {facts[k]}" for k in SAME if row[k] != facts[k]), "")
 
 
+def _refusal_stage(why, origin):
+    if origin == "survey":
+        return "survey_rejected"
+    if not why:
+        return "proof_rejected"
+    low = why.lower()
+    if "no single contract" in low:
+        return "missing_contract"
+    if "never more than one turn" in low or "never at least" in low or "min_bytes" in low:
+        return "trip_rejected"
+    if "kernel" in low:
+        return "kernel_rejected"
+    return "proof_rejected"
+
+
+def _record_refusals(refusals):
+    if not refusals:
+        return
+    log = arbiter.pending_log.get()
+    if log is None:
+        log = arbiter.PlannerLog()
+        arbiter.pending_log.set(log)
+    log.refusals.extend(refusals)
+
+
 def make(contracts, survey, workers=None, only=None):
     """(candidates, evidence by proof id, a row for every loop that the plugin has recognized). `only`: a test on names of functions"""
     found_rows = [x for x in surveyed(survey) if only is None or only(x[2])]
     if not found_rows:
         return [], {}, []
-    known, loops, rows, wanted = collections.defaultdict(list), Loops(contracts), [], []
+    known, loops, rows, wanted, refusals = collections.defaultdict(list), Loops(contracts), [], [], []
+
+    def refuse(row, origin):
+        refusals.append(dict(family="bitbuf", hook=row["hook"], module=row.get("module", ""), function=row["function"],
+                             header=row["header"], source="", width=None, stage=_refusal_stage(row["why"], origin),
+                             reason=row["why"], origin=origin))
+
     for r in regions.load(contracts):
         m = r.metadata
         if r.is_loop:
@@ -129,10 +163,12 @@ def make(contracts, survey, workers=None, only=None):
         row = {**x, "hook": hook, "why": x["why"]}
         rows.append(row)
         if row["why"]:  # the plugin has said no
+            refuse(row, "survey")
             continue
         found = known.get((module, hook, function, x["header"]), [])
         if len(found) != 1:
             row["why"] = "no single contract"
+            refuse(row, "planner")
         else:
             wanted.append((row, found[0], prints))
     jobs = [([y.contract for y in (r, *r.below())], r.id, row) for row, r, _ in wanted]
@@ -150,10 +186,12 @@ def make(contracts, survey, workers=None, only=None):
         if not row["why"]:
             facts, row["why"] = kernel[row["form"]][0], kernel[row["form"]][1] or ""
         if row["why"]:
+            refuse(row, "planner")
             continue
         around = loops.facts(row["function"], row["hook"], row["header"], data_exit=False)
-        if around.max_turns is not None and around.max_turns < 2:
-            row["why"] = "there is never more than one turn"
+        if around.max_turns is not None and around.max_turns < bitbuf_proofs.MIN_BYTES:
+            row["why"] = f"there are never at least {bitbuf_proofs.MIN_BYTES} turns"
+            refuse(row, "planner")
             continue
         cost = price(row)
         more = {**{k: row[k] for k in ("function", "hook", "module", "header", *SAME, "turn")}, "kernel": facts, "not_proved_here": NOT_PROVED}
@@ -161,6 +199,7 @@ def make(contracts, survey, workers=None, only=None):
         evidence[proof] = more
         params = {"loads": row["loads"], "form": row["form"], "goal": row["goal"], "offset": row["offset"], "kernel": facts["kernel"], "min": cost.min_turns}
         candidates.append(OptCandidate(ENGINE, KIND, row["module"], row["function"], HOOK[row["hook"]], prints, row["header"], r.id, r.digest, params, cost, proof, more, around))
+    _record_refusals(refusals)
     candidates.sort(key=lambda c: (c.function, c.hook, c.header_block))
     return candidates, evidence, rows
 

@@ -61,11 +61,15 @@ using namespace llvm;
 namespace evis::hints {
 namespace {
 
-constexpr uint64_t MinTurns = 32;            // below this the tests cost more than they can bring back
+constexpr uint64_t MinTurns = 32;            // below this alias tests cost more than they can bring back
+constexpr uint64_t MinNoWrapTurns = 4;       // pure inlined 32-bit index no-wrap guard: pays from 4 turns on
 constexpr uint64_t MaxTurns = 1ull << 40;    // so that no size wraps: a step has at most 2^16 bytes
+constexpr uint64_t MaxU32 = 0xFFFFFFFFull;
+constexpr uint64_t MaxU16 = 0xFFFFull;
+constexpr uint64_t MaxU16Prod = MaxU16 * MaxU16; // 0xFFFE0001 < MaxU32, provable in 16x16 BV without 64-bit mul
 constexpr uint64_t MaxStep = 1ull << 16;
 constexpr uint64_t MaxTable = 1ull << 20;    // how far an address that is not linear may wander
-constexpr unsigned MaxTests = 16;
+constexpr unsigned MaxTests = 24;
 
 // -- one loop -----------------------------------------------------------------------------------------------------
 
@@ -84,6 +88,9 @@ struct Draft {
   SmallVector<Cell, 8> Cells;
   SmallVector<WeakTrackingVH, 16> Given; // what the parameters of both functions stand for in the caller, before `freeze`
   unsigned Tests = 0;
+  bool HasStore = false;
+  unsigned NoWrapCount = 0;
+  uint64_t FloorTurns = MinTurns;
   std::string Digest;
 };
 
@@ -223,11 +230,365 @@ struct Maker {
            });
   }
 
+  // True if GEP feeds a LoadInst or StoreInst in L (through up to 4 chained GEPs).
+  static bool gepFeedsMem(const GetElementPtrInst *GEP, const Loop &L, unsigned Depth = 0) {
+    if (Depth > 4)
+      return false;
+    for (const User *U : GEP->users()) {
+      if (auto *I = dyn_cast<Instruction>(U); I && L.contains(I)) {
+        if (isa<LoadInst, StoreInst>(I))
+          return true;
+        if (auto *Sub = dyn_cast<GetElementPtrInst>(I); Sub && gepFeedsMem(Sub, L, Depth + 1))
+          return true;
+      }
+    }
+    return false;
+  }
+
+  // True if V (inside L) is an i32 arithmetic/trunc expression lacking guaranteed no-wrap.
+  static bool exprMayWrapU32(const Value *V, const Loop &L, unsigned Depth = 0) {
+    if (Depth > 8)
+      return false;
+    auto *I = dyn_cast<Instruction>(V);
+    if (!I || !L.contains(I))
+      return false;
+    if (isa<TruncInst>(I))
+      return true;
+    if (isa<PHINode>(I))
+      return I->getType()->isIntegerTy(32);
+    if (auto *BO = dyn_cast<BinaryOperator>(I)) {
+      const unsigned Op = BO->getOpcode();
+      if (Op == Instruction::Add || Op == Instruction::Sub || Op == Instruction::Mul) {
+        if (!BO->hasNoUnsignedWrap())
+          return true;
+        return exprMayWrapU32(BO->getOperand(0), L, Depth + 1) || exprMayWrapU32(BO->getOperand(1), L, Depth + 1);
+      }
+    }
+    return false;
+  }
+
+  // True if I is a 32-bit unsigned index wrap root feeding a memory GEP in L:
+  //   (1) zext i32 (expr) to i64 where expr is an i32 add/sub/mul/trunc/phi in L lacking nuw, or
+  //   (2) and i64 (expr), 0xFFFFFFFF where expr is an i64 add/sub/mul in L (IndVarSimplify-widened u32 mask).
+  static bool isNoWrapRoot(const Instruction &I, const Loop &L) {
+    bool Match = false;
+    if (auto *Z = dyn_cast<ZExtInst>(&I); Z && Z->getSrcTy()->isIntegerTy(32) && Z->getDestTy()->isIntegerTy(64)) {
+      Match = exprMayWrapU32(Z->getOperand(0), L);
+    } else if (auto *BO = dyn_cast<BinaryOperator>(&I); BO && BO->getOpcode() == Instruction::And && BO->getType()->isIntegerTy(64)) {
+      const Value *Inner = nullptr;
+      if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1)); C && C->getZExtValue() == MaxU32)
+        Inner = BO->getOperand(0);
+      else if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(0)); C && C->getZExtValue() == MaxU32)
+        Inner = BO->getOperand(1);
+      if (auto *InnerI = dyn_cast_or_null<Instruction>(Inner); InnerI && L.contains(InnerI))
+        if (auto *IBO = dyn_cast<BinaryOperator>(InnerI))
+          Match = IBO->getOpcode() == Instruction::Add || IBO->getOpcode() == Instruction::Sub || IBO->getOpcode() == Instruction::Mul;
+    }
+    if (!Match)
+      return false;
+    for (const User *U : I.users())
+      if (auto *GEP = dyn_cast<GetElementPtrInst>(U); GEP && L.contains(GEP) && gepFeedsMem(GEP, L))
+        return true;
+    return false;
+  }
+
+  static bool hasNoWrapCandidate(const Loop &L) {
+    return any_of(L.blocks(), [&](const BasicBlock *B) { return any_of(*B, [&](const Instruction &I) { return isNoWrapRoot(I, L); }); });
+  }
+
+  // Matches a single-latch modular equality exit `icmp eq/ne (trunc? {Start, +, Step}), Limit` where Step is a small power of 2.
+  struct ModEqInfo {
+    const SCEV *Start = nullptr, *Limit = nullptr;
+    uint64_t Step = 0;
+    unsigned Bits = 0;
+  };
+  static bool matchModEq(ScalarEvolution &SE, const Loop &FL, ModEqInfo &Out) {
+    BasicBlock *Latch = FL.getLoopLatch();
+    if (!Latch || FL.getExitingBlock() != Latch)
+      return false;
+    auto *Br = dyn_cast<CondBrInst>(Latch->getTerminator());
+    if (!Br)
+      return false;
+    auto *IC = dyn_cast<ICmpInst>(Br->getCondition());
+    if (!IC)
+      return false;
+    const bool ExitOnTrue = !FL.contains(Br->getSuccessor(0));
+    if (ExitOnTrue != (IC->getPredicate() == ICmpInst::ICMP_EQ) || (!ExitOnTrue && IC->getPredicate() != ICmpInst::ICMP_NE))
+      return false;
+    Type *CmpTy = IC->getOperand(0)->getType();
+    if (!CmpTy->isIntegerTy(32) && !CmpTy->isIntegerTy(64))
+      return false;
+    Value *LimV = nullptr, *IvV = nullptr;
+    if (FL.isLoopInvariant(IC->getOperand(0)) && !FL.isLoopInvariant(IC->getOperand(1)))
+      LimV = IC->getOperand(0), IvV = IC->getOperand(1);
+    else if (FL.isLoopInvariant(IC->getOperand(1)) && !FL.isLoopInvariant(IC->getOperand(0)))
+      LimV = IC->getOperand(1), IvV = IC->getOperand(0);
+    else
+      return false;
+    auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(IvV));
+    if (!AR || AR->getLoop() != &FL || !AR->isAffine())
+      return false;
+    auto *StepC = dyn_cast<SCEVConstant>(AR->getStepRecurrence(SE));
+    if (!StepC || StepC->getAPInt().isNegative() || StepC->getAPInt().isZero())
+      return false;
+    const uint64_t S = StepC->getAPInt().getZExtValue();
+    if (S > 64 || !isPowerOf2_64(S))
+      return false;
+    Out = {AR->getStart(), SE.getSCEV(LimV), S, CmpTy->getIntegerBitWidth()};
+    return true;
+  }
+
+  // Exact overflow-free u64 interval analysis + i64 index widening for 32-bit unsigned index wrap roots in FL.
+  // Maintains the invariant: whenever all emitted Conds hold, for every iteration k in [0, N],
+  //   Lo <= Wide(k) <= Hi <= 0xFFFFFFFF (exact u64, no wrap/underflow), and Wide(k) equals the zext32/masked original.
+  struct NoWrapBound {
+    Value *Lo = nullptr, *Hi = nullptr, *Wide = nullptr;
+  };
+  static unsigned applyNoWrap(ScalarEvolution &SE, Loop &FL, Value *N, IRBuilder<> &GB, Emitter &E, SmallVectorImpl<Value *> &Conds) {
+    BasicBlock *Pre = FL.getLoopPreheader();
+    if (!Pre)
+      return 0;
+    SmallVector<Instruction *, 8> Roots;
+    for (BasicBlock *B : FL.blocks())
+      for (Instruction &I : *B)
+        if (isNoWrapRoot(I, FL))
+          Roots.push_back(&I);
+    if (Roots.empty())
+      return 0;
+    Type *I64 = GB.getInt64Ty();
+    SmallPtrSet<Value *, 16> CondSeen;
+    auto AddCond = [&](Value *C) {
+      if (auto *CI = dyn_cast<ConstantInt>(C); CI && CI->isOne())
+        return;
+      if (CondSeen.insert(C).second)
+        Conds.push_back(C);
+    };
+    std::function<bool(Value *, unsigned)> Can = [&](Value *V, unsigned Depth) -> bool {
+      if (Depth > 10)
+        return false;
+      if (auto *CI = dyn_cast<ConstantInt>(V))
+        return CI->getBitWidth() <= 64 && CI->getZExtValue() <= MaxU32;
+      if (FL.isLoopInvariant(V)) {
+        if (!V->getType()->isIntegerTy(32) && !V->getType()->isIntegerTy(64))
+          return false;
+        const SCEV *S = SE.getSCEV(V);
+        if (isa<SCEVCouldNotCompute>(S))
+          return false;
+        // Dry-check via E.Known/Args/Global/Constant without mutating? Emitter only builds in GB if we emit; check simple SCEV support.
+        SmallVector<const SCEV *, 8> Stack{S};
+        while (!Stack.empty()) {
+          const SCEV *Cur = Stack.pop_back_val();
+          if (isa<SCEVConstant>(Cur))
+            continue;
+          if (auto *U = dyn_cast<SCEVUnknown>(Cur)) {
+            if (!E.Args.count(U->getValue()) && !isa<GlobalVariable>(U->getValue()))
+              return false;
+            continue;
+          }
+          if (auto *C = dyn_cast<SCEVCastExpr>(Cur)) {
+            Stack.push_back(C->getOperand(0));
+            continue;
+          }
+          if (auto *NA = dyn_cast<SCEVNAryExpr>(Cur); NA && isa<SCEVAddExpr, SCEVMulExpr, SCEVUMaxExpr, SCEVSMaxExpr, SCEVUMinExpr, SCEVSMinExpr>(Cur)) {
+            for (const SCEV *Op : NA->operands())
+              Stack.push_back(Op);
+            continue;
+          }
+          return false;
+        }
+        return true;
+      }
+      if (auto *Tr = dyn_cast<TruncInst>(V); Tr && Tr->getSrcTy()->isIntegerTy(64) && Tr->getDestTy()->isIntegerTy(32))
+        return Can(Tr->getOperand(0), Depth + 1);
+      if (auto *Z = dyn_cast<ZExtInst>(V); Z && Z->getSrcTy()->isIntegerTy(32) && Z->getDestTy()->isIntegerTy(64))
+        return Can(Z->getOperand(0), Depth + 1);
+      if (auto *P = dyn_cast<PHINode>(V); P && P->getParent() == FL.getHeader() && (P->getType()->isIntegerTy(32) || P->getType()->isIntegerTy(64))) {
+        auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(P));
+        if (!AR || AR->getLoop() != &FL || !AR->isAffine())
+          return false;
+        const SCEV *StartS = AR->getStart(), *StepS = AR->getStepRecurrence(SE);
+        if (!SE.isLoopInvariant(StartS, &FL) || !SE.isLoopInvariant(StepS, &FL))
+          return false;
+        if (P->getType()->isIntegerTy(64)) {
+          auto *K = dyn_cast<SCEVConstant>(StepS);
+          if (!K || K->getAPInt().isNegative() || K->getAPInt().ugt(MaxU32))
+            return false;
+        }
+        // Verify StartS (and StepS) can be emitted by checking unknowns.
+        auto Emittable = [&](const SCEV *S) {
+          SmallVector<const SCEV *, 8> Stack{S};
+          while (!Stack.empty()) {
+            const SCEV *Cur = Stack.pop_back_val();
+            if (isa<SCEVConstant>(Cur))
+              continue;
+            if (auto *U = dyn_cast<SCEVUnknown>(Cur)) {
+              if (!E.Args.count(U->getValue()) && !isa<GlobalVariable>(U->getValue()))
+                return false;
+              continue;
+            }
+            if (auto *C = dyn_cast<SCEVCastExpr>(Cur)) {
+              Stack.push_back(C->getOperand(0));
+              continue;
+            }
+            if (auto *NA = dyn_cast<SCEVNAryExpr>(Cur); NA && isa<SCEVAddExpr, SCEVMulExpr, SCEVUMaxExpr, SCEVSMaxExpr, SCEVUMinExpr, SCEVSMinExpr>(Cur)) {
+              for (const SCEV *Op : NA->operands())
+                Stack.push_back(Op);
+              continue;
+            }
+            return false;
+          }
+          return true;
+        };
+        return Emittable(StartS) && Emittable(StepS);
+      }
+      if (auto *BO = dyn_cast<BinaryOperator>(V); BO && (BO->getType()->isIntegerTy(32) || BO->getType()->isIntegerTy(64))) {
+        const unsigned Op = BO->getOpcode();
+        if (Op == Instruction::Add || Op == Instruction::Sub || Op == Instruction::Mul)
+          return Can(BO->getOperand(0), Depth + 1) && Can(BO->getOperand(1), Depth + 1);
+      }
+      return false;
+    };
+
+    DenseMap<Value *, NoWrapBound> Memo;
+    std::function<NoWrapBound(Value *)> Build = [&](Value *V) -> NoWrapBound {
+      if (auto It = Memo.find(V); It != Memo.end())
+        return It->second;
+      NoWrapBound Res;
+      if (auto *CI = dyn_cast<ConstantInt>(V)) {
+        Value *K = GB.getInt64(CI->getZExtValue());
+        Res = {K, K, ConstantInt::get(I64, CI->getZExtValue())};
+      } else if (FL.isLoopInvariant(V)) {
+        Value *GV = E.emit(SE.getSCEV(V));
+        if (V->getType()->isIntegerTy(32)) {
+          Value *GZ = GB.CreateZExt(GV, I64);
+          Value *FZ = IRBuilder<>(Pre->getTerminator()).CreateZExt(V, I64);
+          Res = {GZ, GZ, FZ};
+        } else {
+          AddCond(GB.CreateICmpULE(GV, GB.getInt64(MaxU32)));
+          Res = {GV, GV, V};
+        }
+      } else if (auto *Tr = dyn_cast<TruncInst>(V)) {
+        Res = Build(Tr->getOperand(0));
+      } else if (auto *Z = dyn_cast<ZExtInst>(V)) {
+        Res = Build(Z->getOperand(0));
+      } else if (auto *P = dyn_cast<PHINode>(V)) {
+        auto *AR = cast<SCEVAddRecExpr>(SE.getSCEV(P));
+        const SCEV *StartS = AR->getStart(), *StepS = AR->getStepRecurrence(SE);
+        Value *GStart = E.emit(StartS);
+        if (P->getType()->isIntegerTy(32))
+          GStart = GB.CreateZExt(GStart, I64);
+        else
+          AddCond(GB.CreateICmpULE(GStart, GB.getInt64(MaxU32)));
+        Value *Hi = GStart;
+        if (auto *K = dyn_cast<SCEVConstant>(StepS)) {
+          const uint64_t StepC = K->getAPInt().getZExtValue();
+          if (StepC > 0) {
+            AddCond(GB.CreateICmpULE(N, GB.getInt64(MaxU32 / StepC)));
+            Value *Span = StepC == 1 ? N : GB.CreateMul(N, GB.getInt64(StepC));
+            Hi = GB.CreateAdd(GStart, Span);
+            AddCond(GB.CreateICmpULE(Hi, GB.getInt64(MaxU32)));
+          }
+        } else {
+          Value *GStep = GB.CreateZExt(E.emit(StepS), I64);
+          Value *IsZero = GB.CreateICmpEQ(GStep, GB.getInt64(0));
+          AddCond(GB.CreateOr(IsZero, GB.CreateICmpULE(N, GB.getInt64(MaxU32))));
+          Value *SafeN = GB.CreateSelect(IsZero, GB.getInt64(0), N);
+          Value *Prod = GB.CreateMul(SafeN, GStep);
+          Value *Rem = GB.CreateSub(GB.getInt64(MaxU32), GStart);
+          AddCond(GB.CreateICmpULE(Prod, Rem));
+          Hi = GB.CreateAdd(GStart, Prod);
+        }
+        Value *Wide = P;
+        if (P->getType()->isIntegerTy(32)) {
+          IRBuilder<> HB(FL.getHeader(), FL.getHeader()->getFirstInsertionPt());
+          Wide = HB.CreateZExt(P, I64);
+        }
+        Res = {GStart, Hi, Wide};
+      } else {
+        auto *BO = cast<BinaryOperator>(V);
+        NoWrapBound A = Build(BO->getOperand(0)), B = Build(BO->getOperand(1));
+        IRBuilder<> FB(BO);
+        const bool SameOps = BO->getType()->isIntegerTy(64) && A.Wide == BO->getOperand(0) && B.Wide == BO->getOperand(1);
+        Value *Lo = nullptr, *Hi = nullptr, *Wide = nullptr;
+        switch (BO->getOpcode()) {
+        case Instruction::Add:
+          Lo = GB.CreateAdd(A.Lo, B.Lo);
+          Hi = GB.CreateAdd(A.Hi, B.Hi);
+          AddCond(GB.CreateICmpULE(Hi, GB.getInt64(MaxU32)));
+          Wide = SameOps ? static_cast<Value *>(BO) : FB.CreateAdd(A.Wide, B.Wide);
+          break;
+        case Instruction::Sub:
+          AddCond(GB.CreateICmpUGE(A.Lo, B.Hi));
+          Lo = GB.CreateSub(A.Lo, B.Hi);
+          Hi = GB.CreateSub(A.Hi, B.Lo);
+          Wide = SameOps ? static_cast<Value *>(BO) : FB.CreateSub(A.Wide, B.Wide);
+          break;
+        case Instruction::Mul:
+          if (auto *CA = dyn_cast<ConstantInt>(A.Hi); CA && CA == dyn_cast<ConstantInt>(A.Lo)) {
+            Lo = GB.CreateMul(A.Lo, B.Lo);
+            Hi = GB.CreateMul(A.Hi, B.Hi);
+            AddCond(GB.CreateICmpULE(Hi, GB.getInt64(MaxU32)));
+          } else if (auto *CB = dyn_cast<ConstantInt>(B.Hi); CB && CB == dyn_cast<ConstantInt>(B.Lo)) {
+            Lo = GB.CreateMul(A.Lo, B.Lo);
+            Hi = GB.CreateMul(A.Hi, B.Hi);
+            AddCond(GB.CreateICmpULE(Hi, GB.getInt64(MaxU32)));
+          } else {
+            // Runtime x Runtime product: guarding both operands <= 0xFFFF ensures product <= 0xFFFE0001 < UINT32_MAX
+            // with zero preheader multiplies and instant 16x16 Bitwuzla+Z3 verification.
+            AddCond(GB.CreateICmpULE(A.Hi, GB.getInt64(MaxU16)));
+            AddCond(GB.CreateICmpULE(B.Hi, GB.getInt64(MaxU16)));
+            if (auto *CB = dyn_cast<ConstantInt>(B.Lo); CB && CB->isOne())
+              Lo = A.Lo;
+            else if (auto *CA = dyn_cast<ConstantInt>(A.Lo); CA && CA->isOne())
+              Lo = B.Lo;
+            else if (auto *CB = dyn_cast<ConstantInt>(B.Lo); CB && CB->isZero())
+              Lo = GB.getInt64(0);
+            else if (auto *CA = dyn_cast<ConstantInt>(A.Lo); CA && CA->isZero())
+              Lo = GB.getInt64(0);
+            else
+              Lo = GB.getInt64(0);
+            Hi = GB.getInt64(MaxU16Prod);
+          }
+          Wide = SameOps ? static_cast<Value *>(BO) : FB.CreateMul(A.Wide, B.Wide);
+          break;
+        default:
+          llvm_unreachable("unexpected binary op in applyNoWrap");
+        }
+        Res = {Lo, Hi, Wide};
+      }
+      Memo[V] = Res;
+      return Res;
+    };
+
+    SmallVector<WeakTrackingVH, 8> Dead;
+    unsigned Rewritten = 0;
+    for (Instruction *Root : Roots) {
+      Value *Inner = nullptr;
+      if (auto *Z = dyn_cast<ZExtInst>(Root))
+        Inner = Z->getOperand(0);
+      else if (auto *BO = dyn_cast<BinaryOperator>(Root)) {
+        auto *C1 = dyn_cast<ConstantInt>(BO->getOperand(1));
+        Inner = (C1 && C1->getZExtValue() == MaxU32) ? BO->getOperand(0) : BO->getOperand(1);
+      }
+      if (!Inner || !Can(Inner, 0))
+        continue;
+      NoWrapBound B = Build(Inner);
+      Root->replaceAllUsesWith(B.Wide);
+      Dead.push_back(Root);
+      ++Rewritten;
+    }
+    for (WeakTrackingVH &V : Dead)
+      if (auto *I = dyn_cast_or_null<Instruction>(V))
+        RecursivelyDeleteTriviallyDeadInstructions(I);
+    return Rewritten;
+  }
+
   // Why nothing can come of this loop, as far as that can be seen without touching it, or null.
   static const char *refused(const Loop &L) {
     if (const char *W = unwelcome(L))
       return W;
-    if (none_of(L.blocks(), [](const BasicBlock *B) { return any_of(*B, [](const Instruction &I) { return isa<StoreInst>(I); }); }))
+    const bool HasStore = any_of(L.blocks(), [](const BasicBlock *B) { return any_of(*B, [](const Instruction &I) { return isa<StoreInst>(I); }); });
+    if (!HasStore && !hasNoWrapCandidate(L))
       return "the loop writes nothing";
     BasicBlock *Header = L.getHeader();
     if (!L.isSafeToClone() || Header->isEHPad() || any_of(predecessors(Header), [](BasicBlock *P) { return !isa<UncondBrInst, CondBrInst, SwitchInst>(P->getTerminator()); }))
@@ -496,12 +857,54 @@ struct Maker {
     Loop *Copy = cloneLoopWithPreheader(Slow, Test, L, Map, ".pare", &LI, &DT, Blocks);
     remapInstructionsInBlocks(Blocks, Map);
     L->getUniqueExitBlocks(Exits);
+    // Count distinct values defined in Copy that escape through Exits. When there are >= 2 live-outs,
+    // LLVM's CodeExtractor stores each live-out through an out-pointer parameter right at its definition;
+    // inserting a dedicated LCSSA exit block inside `Blocks` keeps those stores outside the loop body.
+    SmallPtrSet<Value *, 8> LiveOuts;
     for (BasicBlock *E : Exits)
       for (PHINode &P : E->phis())
-        for (unsigned I = 0, N = P.getNumIncomingValues(); I < N; ++I) {
-          Value *V = P.getIncomingValue(I), *W = Map.lookup(V);
-          P.addIncoming(W ? W : V, cast<BasicBlock>(Map.lookup(P.getIncomingBlock(I))));
+        for (unsigned I = 0, N = P.getNumIncomingValues(); I < N; ++I)
+          if (Value *W = Map.lookup(P.getIncomingValue(I)); W && isa<Instruction>(W) && Copy->contains(cast<Instruction>(W)))
+            LiveOuts.insert(W);
+    if (LiveOuts.size() >= 2) {
+      SmallVector<BasicBlock *, 4> AddedExits;
+      for (BasicBlock *E : Exits) {
+        BasicBlock *CopyExit = BasicBlock::Create(F.getContext(), E->getName() + ".pare.exit", &F, E);
+        IRBuilder<>(CopyExit).CreateBr(E);
+        SmallVector<BasicBlock *, 4> FromCopy;
+        for (BasicBlock *CB : Blocks) {
+          Instruction *Term = CB->getTerminator();
+          bool Edges = false;
+          for (unsigned S = 0; S < Term->getNumSuccessors(); ++S)
+            if (Term->getSuccessor(S) == E) {
+              Term->setSuccessor(S, CopyExit);
+              Edges = true;
+            }
+          if (Edges)
+            FromCopy.push_back(CB);
         }
+        for (PHINode &P : E->phis()) {
+          PHINode *LP = PHINode::Create(P.getType(), FromCopy.size(), P.getName() + ".pare.lcssa", CopyExit->begin());
+          for (unsigned I = 0, N = P.getNumIncomingValues(); I < N; ++I) {
+            auto *Pred = cast<BasicBlock>(Map.lookup(P.getIncomingBlock(I)));
+            if (is_contained(FromCopy, Pred)) {
+              Value *V = P.getIncomingValue(I), *W = Map.lookup(V);
+              LP->addIncoming(W ? W : V, Pred);
+            }
+          }
+          P.addIncoming(LP, CopyExit);
+        }
+        AddedExits.push_back(CopyExit);
+      }
+      append_range(Blocks, AddedExits);
+    } else {
+      for (BasicBlock *E : Exits)
+        for (PHINode &P : E->phis())
+          for (unsigned I = 0, N = P.getNumIncomingValues(); I < N; ++I) {
+            Value *V = P.getIncomingValue(I), *W = Map.lookup(V);
+            P.addIncoming(W ? W : V, cast<BasicBlock>(Map.lookup(P.getIncomingBlock(I))));
+          }
+    }
     Instruction *Old = Test->getTerminator();
     auto *Fork = IRBuilder<>(Old).CreateCondBr(ConstantInt::getTrue(F.getContext()), Blocks[0], Slow);
     Old->eraseFromParent();
@@ -511,8 +914,11 @@ struct Maker {
         if (Value *V = Map.lookup(&I))
           Back[V] = &I;
     DT.recalculate(F);
-    hold(*Copy, Test, Back, *L, DT, D);
-    if (D.Cells.empty() && !EvisConfig::get().ClangGuard.All)
+    D.HasStore = any_of(L->blocks(), [](const BasicBlock *B) { return any_of(*B, [](const Instruction &I) { return isa<StoreInst>(I); }); });
+    if (D.HasStore)
+      hold(*Copy, Test, Back, *L, DT, D);
+    const bool WantNoWrap = hasNoWrapCandidate(*Copy);
+    if (!WantNoWrap && D.Cells.empty() && !EvisConfig::get().ClangGuard.All)
       return no("reads no length or pointer from memory: LLVM tests such loops by itself");
 
     DT.recalculate(F);
@@ -554,20 +960,21 @@ struct Maker {
       return no("not one loop");
     Loop *FL = FLI.getTopLevelLoops()[0];
     const SCEV *Turns = SE.getBackedgeTakenCount(FL);
-    if (isa<SCEVCouldNotCompute>(Turns))
+    ModEqInfo ModInfo;
+    // For modular equality exits `icmp eq/ne {Start,+,Step}, Limit` with Step > 1, SCEV's trip count
+    // assumes `(Limit - Start) % Step == 0`; always emit the explicit divisibility check in D.Guard.
+    const bool HasModEq = !D.HasStore && matchModEq(SE, *FL, ModInfo) && (ModInfo.Step > 1 || isa<SCEVCouldNotCompute>(Turns));
+    if (!HasModEq && isa<SCEVCouldNotCompute>(Turns))
       Turns = SE.getSymbolicMaxBackedgeTakenCount(FL);
-    if (isa<SCEVCouldNotCompute>(Turns) || SE.getTypeSizeInBits(Turns->getType()) > 64)
-      return no("no bound for the number of turns");
-    if (Turns->getType()->isPointerTy())
-      return no("a number of turns that is a pointer");
-    Turns = SE.getNoopOrZeroExtend(Turns, Type::getInt64Ty(F.getContext()));
-    if (auto *K = dyn_cast<SCEVConstant>(Turns); K && K->getAPInt().ult(MinTurns - 1))
-      return no("too few turns");
-    SmallVector<Span, 8> Ranges;
-    if (!spans(SE, *FL, Turns, Ranges))
-      return std::nullopt;
+    if (!HasModEq) {
+      if (isa<SCEVCouldNotCompute>(Turns) || SE.getTypeSizeInBits(Turns->getType()) > 64)
+        return no("no bound for the number of turns");
+      if (Turns->getType()->isPointerTy())
+        return no("a number of turns that is a pointer");
+      Turns = SE.getNoopOrZeroExtend(Turns, Type::getInt64Ty(F.getContext()));
+    }
     SmallVector<std::pair<Value *, uint64_t>, 4> Hulls;
-    if (!hulls(D, Hulls))
+    if (D.HasStore && !hulls(D, Hulls))
       return std::nullopt;
 
     // The guard: a function of the same values and one pointer for each group of cells.
@@ -587,33 +994,73 @@ struct Maker {
     Emitter E(B);
     for (Argument &A : D.Fast->args())
       E.Args[&A] = D.Guard->getArg(A.getArgNo());
-    Value *N = E.emit(Turns);
-    if (!N)
-      return no("a number of turns that the guard cannot compute");
-    Value *Ok = B.CreateICmpULT(B.CreateSub(N, B.getInt64(MinTurns - 1)), B.getInt64(MaxTurns));
-    struct Place {
-      const Value *Base;
-      Value *At, *Size;
-      bool Write;
-    };
-    SmallVector<Place, 8> Places;
-    for (const Span &S : Ranges) {
-      Value *Lo = E.emit(SE.getAddExpr(SE.getPtrToIntExpr(SE.getSCEV(S.Base), B.getInt64Ty()), S.Lo));
-      if (!Lo)
-        return no("an address that the guard cannot compute");
-      Value *Size = S.Step ? B.CreateAdd(B.CreateMul(N, B.getInt64(S.Step)), B.getInt64(S.Bytes)) : B.getInt64(S.Bytes);
-      Places.push_back({S.Base, Lo, Size, S.Write});
+    Value *N = nullptr, *DivOk = nullptr;
+    if (HasModEq) {
+      Value *StartV = E.emit(ModInfo.Start), *LimV = E.emit(ModInfo.Limit);
+      if (!StartV || !LimV)
+        return no("a number of turns that the guard cannot compute");
+      Type *CmpTy = StartV->getType();
+      Value *Diff = B.CreateSub(LimV, StartV);
+      if (ModInfo.Step > 1)
+        DivOk = B.CreateICmpEQ(B.CreateAnd(Diff, ConstantInt::get(CmpTy, ModInfo.Step - 1)), ConstantInt::get(CmpTy, 0));
+      Value *TurnsCmp = ModInfo.Step > 1 ? B.CreateLShr(Diff, ConstantInt::get(CmpTy, Log2_64(ModInfo.Step))) : Diff;
+      N = ModInfo.Bits == 32 ? B.CreateZExt(TurnsCmp, B.getInt64Ty()) : TurnsCmp;
+    } else {
+      N = E.emit(Turns);
+      if (!N)
+        return no("a number of turns that the guard cannot compute");
     }
-    for (unsigned I = 0; I < Hulls.size(); ++I)
-      Places.push_back({nullptr, B.CreatePtrToInt(D.Guard->getArg(D.Fast->arg_size() + I), B.getInt64Ty()), B.getInt64(Hulls[I].second), false});
-    for (unsigned I = 0; I < Places.size(); ++I)
-      for (unsigned J = I + 1; J < Places.size(); ++J) {
-        const Place &X = Places[I], &Y = Places[J];
-        if (!(X.Write || Y.Write) || X.Base == Y.Base)
-          continue;
-        Ok = B.CreateAnd(Ok, emitApart(B, X.At, X.Size, Y.At, Y.Size));
-        ++D.Tests;
+    SmallVector<Value *, 8> NoWrapConds;
+    if (WantNoWrap) {
+      D.NoWrapCount = applyNoWrap(SE, *FL, N, B, E, NoWrapConds);
+      if (D.NoWrapCount)
+        SE.forgetLoop(FL);
+    }
+    if (!D.HasStore && !D.NoWrapCount)
+      return no("no 32-bit index wrap to guard");
+    if (D.HasStore && !D.NoWrapCount && D.Cells.empty() && !EvisConfig::get().ClangGuard.All)
+      return no("reads no length or pointer from memory: LLVM tests such loops by itself");
+    D.FloorTurns = (D.NoWrapCount > 0 && !D.HasStore) ? MinNoWrapTurns : MinTurns;
+    if (!HasModEq)
+      if (auto *K = dyn_cast<SCEVConstant>(Turns); K && K->getAPInt().ult(D.FloorTurns - 1))
+        return no("too few turns");
+    Value *Ok = B.CreateICmpULT(B.CreateSub(N, B.getInt64(D.FloorTurns - 1)), B.getInt64(MaxTurns));
+    if (DivOk) {
+      Ok = B.CreateAnd(Ok, DivOk);
+      ++D.Tests;
+    }
+    for (Value *C : NoWrapConds) {
+      Ok = B.CreateAnd(Ok, C);
+      ++D.Tests;
+    }
+    if (D.HasStore) {
+      SmallVector<Span, 8> Ranges;
+      if (!spans(SE, *FL, Turns, Ranges))
+        return std::nullopt;
+      struct Place {
+        const Value *Base;
+        Value *At, *Size;
+        bool Write;
+      };
+      SmallVector<Place, 8> Places;
+      for (const Span &S : Ranges) {
+        Value *Lo = E.emit(SE.getAddExpr(SE.getPtrToIntExpr(SE.getSCEV(S.Base), B.getInt64Ty()), S.Lo));
+        if (!Lo)
+          return no("an address that the guard cannot compute");
+        Value *Size = S.Step ? B.CreateAdd(B.CreateMul(N, B.getInt64(S.Step)), B.getInt64(S.Bytes)) : B.getInt64(S.Bytes);
+        Places.push_back({S.Base, Lo, Size, S.Write});
       }
+      for (unsigned I = 0; I < Hulls.size(); ++I)
+        Places.push_back({nullptr, B.CreatePtrToInt(D.Guard->getArg(D.Fast->arg_size() + I), B.getInt64Ty()), B.getInt64(Hulls[I].second), false});
+      for (unsigned I = 0; I < Places.size(); ++I)
+        for (unsigned J = I + 1; J < Places.size(); ++J) {
+          const Place &X = Places[I], &Y = Places[J];
+          if (!(X.Write || Y.Write) || X.Base == Y.Base)
+            continue;
+          Ok = B.CreateAnd(Ok, emitApart(B, X.At, X.Size, Y.At, Y.Size));
+          ++D.Tests;
+        }
+    }
     if (!D.Tests)
       return no("nothing to test");
     if (D.Tests > MaxTests)
@@ -702,8 +1149,17 @@ json::Object describe(const Draft &D, StringRef Id) {
                                  {"held", isa<Instruction>(Raw) ? json::Value(placeOf(Raw)) : json::Value(nullptr)}});
   }
   const auto *H = cast<BasicBlock>(D.Header);
-  return json::Object{{"id", Id},           {"function", H->getParent()->getName()}, {"header_block", numberOf(H)}, {"fast", D.Fast->getName()}, {"guard", D.Guard->getName()},
-                      {"digest", D.Digest}, {"tests", int64_t(D.Tests)},              {"args", std::move(Args)},     {"cells", std::move(Cells)}};
+  return json::Object{{"id", Id},
+                      {"function", H->getParent()->getName()},
+                      {"header_block", numberOf(H)},
+                      {"fast", D.Fast->getName()},
+                      {"guard", D.Guard->getName()},
+                      {"digest", D.Digest},
+                      {"tests", int64_t(D.Tests)},
+                      {"no_wrap", int64_t(D.NoWrapCount)},
+                      {"min_turns", int64_t(D.FloorTurns)},
+                      {"args", std::move(Args)},
+                      {"cells", std::move(Cells)}};
 }
 
 // Why the proof cannot be about this draft, or null.

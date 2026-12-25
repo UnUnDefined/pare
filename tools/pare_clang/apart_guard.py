@@ -44,8 +44,11 @@ from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import laws, region as regions, schema, strict, verify  # noqa: E402
 from pare_x86_core import cache, solver  # noqa: E402
 
-MIN_TURNS, GUARD_TURNS = 32, 1 << 40  # as in the plugin. If these ever differ from it, a proof fails or gets slow, nothing worse
+MIN_TURNS, MIN_NOWRAP_TURNS, GUARD_TURNS = 32, 4, 1 << 40  # as in the plugin. If these ever differ from it, a proof fails or gets slow, nothing worse
 MAX_TURNS = 1 << 41
+MAX_U32 = 0xFFFFFFFF
+MAX_U16 = 0xFFFF
+MAX_U16_PROD = MAX_U16 * MAX_U16  # 0xFFFE0001 < MAX_U32
 
 
 class No(Exception):
@@ -64,8 +67,52 @@ def conflict(x, s, y, t):
     return z.And(z.ULT(x, y + t), z.ULT(y, x + s))
 
 
+def nowrap_affine_guard(start, trips, step, offset):
+    """Exact overflow-free u64 preheader guard ensuring `start + k * step + offset <= UINT32_MAX` for all `k < trips` (handles trips==0 and step==0)."""
+    max32 = z.BitVecVal(MAX_U32, 64)
+    zero, one = z.BitVecVal(0, 64), z.BitVecVal(1, 64)
+    last = trips - one
+    safe_last = z.If(step == zero, zero, last)
+    prod = safe_last * step
+    return z.Or(
+        trips == zero,
+        z.And(
+            z.ULE(start, max32),
+            z.ULE(step, max32),
+            z.ULE(offset, max32),
+            z.Or(step == zero, z.ULE(last, max32)),
+            z.ULE(prod, max32 - start),
+            z.ULE(start + prod, max32 - offset),
+        ),
+    )
+
+
+def nowrap_mul_sub_add_guard(a, b, c, turns):
+    """Exact overflow-free u64 guard for `a * (k + 1) - b + c` (32-bit unsigned) over all `k <= turns`."""
+    max16 = z.BitVecVal(MAX_U16, 64)
+    a64, b64, c64 = z.ZeroExt(32, a), z.ZeroExt(32, b), z.ZeroExt(32, c)
+    return z.And(
+        z.ULE(a64, max16),
+        z.ULE(turns, z.BitVecVal(MAX_U16 - 1, 64)),
+        z.UGE(a64, b64),
+        z.ULE(c64, max16),
+    )
+
+
+def _run_lemma_groups(good, bad):
+    out = []
+    for group, expected in ((good, True), (bad, False)):
+        for name, queries in group.items():
+            r = solver.conclude(name, lambda q=queries: [(f"{name} {k}", c) for k, c in enumerate(q)])
+            said = r.bitwuzla_status, r.z3_status
+            if r.verified != expected or not expected and said != ("sat", "sat"):  # "unknown" would refute nothing
+                raise No(f"lemma: {name}: {said}, {r.details}")
+            out.append((name, r.verified, expected))
+    return out
+
+
 def lemmas():
-    """[(name, proved, expected)]. The last ones are wrong on purpose: they have to be refuted."""
+    """[(name, proved, expected)] for `apart` alias guards. The last ones are wrong on purpose: they have to be refuted."""
     x, y, s, t, i, j, v = z.BitVecs("x y s t i j v", 64)
     one = z.BitVecVal(1, 64)
     inside = z.And(z.ULT(i, s), z.ULT(j, t))
@@ -87,23 +134,87 @@ def lemmas():
         "only one of the two distances": [z.And(z.UGE(y - x, s), inside, x + i == y + j)],
         "the first byte alone": [z.And(x != y, inside, x + i == y + j)],
     }
-    out = []
-    for group, expected in ((good, True), (bad, False)):
-        for name, queries in group.items():
-            r = solver.conclude(name, lambda q=queries: [(f"{name} {k}", c) for k, c in enumerate(q)])
-            said = r.bitwuzla_status, r.z3_status
-            if r.verified != expected or not expected and said != ("sat", "sat"):  # "unknown" would refute nothing
-                raise No(f"lemma: {name}: {said}, {r.details}")
-            out.append((name, r.verified, expected))
-    return out
+    return _run_lemma_groups(good, bad)
+
+
+def nowrap_lemmas():
+    """[(name, proved, expected)] for 32-bit unsigned index no-wrap guards in Bitwuzla + Z3."""
+    one = z.BitVecVal(1, 64)
+    max32 = z.BitVecVal(MAX_U32, 64)
+    max16_32 = z.BitVecVal(MAX_U16, 32)
+    max16_64 = z.BitVecVal(MAX_U16, 64)
+    start, trips, step, off, k, p64 = z.BitVecs("start trips step off k p64", 64)
+    a32, b32, c32, x32, q32 = z.BitVecs("a32 b32 c32 x32 q32", 32)
+    a64, b64, c64, x64 = z.ZeroExt(32, a32), z.ZeroExt(32, b32), z.ZeroExt(32, c32), z.ZeroExt(32, x32)
+    in_trips = z.ULT(k, trips)
+    u32_of = lambda w: z.ZeroExt(32, z.Extract(31, 0, w))  # noqa: E731
+    c_step = z.BitVecVal(4, 64)
+    wide_c4 = start + k * c_step + off
+    u32_c4 = z.ZeroExt(32, z.Extract(31, 0, start) + z.Extract(31, 0, k) * z.BitVecVal(4, 32) + z.Extract(31, 0, off))
+    wrong_trips_m2 = z.And(
+        z.ULE(start, max32), z.ULE(off, max32),
+        z.UGE(trips, z.BitVecVal(2, 64)), z.ULE(trips, z.BitVecVal(MAX_U32 // 4, 64)),
+        z.ULE(start + (trips - z.BitVecVal(2, 64)) * c_step + off, max32),
+    )
+    wrong_no_sub_guard = z.And(
+        z.ULE(p64, z.BitVecVal(MAX_U16_PROD, 64)),
+        z.ULE(c64, max16_64),
+        z.ULE(a64, max16_64),
+        z.UGE(p64, a64),
+    )
+    naive_u32_guard = z.And(
+        z.ULE(start, max32), z.ULE(trips, max32), trips != 0,
+        z.UGE(z.Extract(31, 0, start) + z.Extract(31, 0, trips - one) * z.BitVecVal(4, 32), z.Extract(31, 0, start)),
+    )
+    good = {
+        "nowrap affine: preheader guard prevents u32 wrap for all k < trips (step=4)": [
+            z.And(nowrap_affine_guard(start, trips, c_step, off), in_trips, z.Or(z.UGT(wide_c4, max32), wide_c4 != u32_c4))
+        ],
+        "nowrap affine: mask removal exact for all k < trips (step=4)": [
+            z.And(nowrap_affine_guard(start, trips, c_step, off), in_trips, (wide_c4 & max32) != wide_c4)
+        ],
+        "nowrap affine: step==0, trips==0, and exact UINT32_MAX boundary are safe": [
+            z.And(nowrap_affine_guard(start, trips, z.BitVecVal(0, 64), off), in_trips,
+                  z.Or(z.UGT(start + off, max32), u32_of(start + off) != start + off)),
+            z.And(nowrap_affine_guard(max32, z.BitVecVal(0, 64), c_step, max32), z.ULT(k, z.BitVecVal(0, 64)), z.BoolVal(True)),
+            z.And(nowrap_affine_guard(max32, trips, z.BitVecVal(0, 64), z.BitVecVal(0, 64)), in_trips, u32_of(max32) != max32),
+        ],
+        "nowrap inductive step: arbitrary runtime step preserves u32 exactness": [
+            z.And(z.ULE(step, max32), p64 == z.ZeroExt(32, q32), z.ULE(p64, max32 - step),
+                  z.Or(z.UGT(p64 + step, max32), (p64 + step) != z.ZeroExt(32, q32 + z.Extract(31, 0, step))))
+        ],
+        "nowrap 16x16 mul: exact u32->u64 widening and upper bound 0xFFFE0001": [
+            z.And(z.ULE(a32, max16_32), z.ULE(x32, max16_32),
+                  z.Or(z.ZeroExt(32, a32 * x32) != a64 * x64, z.UGT(a64 * x64, z.BitVecVal(MAX_U16_PROD, 64))))
+        ],
+        "nowrap 16x16 mul: x >= 1 implies a * x >= a": [
+            z.And(z.ULE(a32, max16_32), z.UGE(x32, z.BitVecVal(1, 32)), z.ULE(x32, max16_32), z.ULT(a64 * x64, a64))
+        ],
+        "nowrap mul-sub-add: outer sub/add exact without wrap or underflow": [
+            z.And(z.ULE(p64, z.BitVecVal(MAX_U16_PROD, 64)), z.UGE(p64, a64), z.UGE(a64, b64), z.ULE(c64, max16_64),
+                  z.Or(z.UGT(p64 - b64 + c64, max32), (p64 - b64 + c64) != z.ZeroExt(32, z.Extract(31, 0, p64) - b32 + c32)))
+        ],
+    }
+    bad = {
+        "nowrap wrong: off-by-one using trips-2 instead of trips-1": [
+            z.And(wrong_trips_m2, in_trips, wide_c4 != u32_c4)
+        ],
+        "nowrap wrong: missing sub underflow check a >= b": [
+            z.And(wrong_no_sub_guard, (p64 - b64 + c64) != z.ZeroExt(32, z.Extract(31, 0, p64) - b32 + c32))
+        ],
+        "nowrap wrong: 32-bit guard wraps modulo 2^32": [
+            z.And(naive_u32_guard, in_trips, (start + k * c_step) != z.ZeroExt(32, z.Extract(31, 0, start) + z.Extract(31, 0, k) * z.BitVecVal(4, 32)))
+        ],
+    }
+    return _run_lemma_groups(good, bad)
 
 
 def ensure():
     """The lemmas, once for this text of them and these solvers. Later runs find the answer on disk."""
-    text = "".join([solver.solver_versions(), *map(inspect.getsource, (apart, conflict, lemmas))])
+    text = "".join([solver.solver_versions(), *map(inspect.getsource, (apart, conflict, nowrap_affine_guard, nowrap_mul_sub_add_guard, _run_lemma_groups, lemmas, nowrap_lemmas))])
     seen = ROOT / "target/pare-clang/lemmas" / hashlib.sha256(text.encode()).hexdigest()
     if not seen.exists():
-        rows = lemmas()
+        rows = lemmas() + nowrap_lemmas()
         seen.parent.mkdir(parents=True, exist_ok=True)
         cache.publish(seen, "".join(f"{'proved' if p else 'refuted'} {name}\n" for name, p, _ in rows).encode())
 
@@ -112,24 +223,33 @@ def ensure():
 
 class Shared(verify.Memory):
     """What both loops find in memory. A turn of either starts with the same bytes. The reads of a turn come in the order of the program;
-    those of a cell give the held value, all others a symbol that depends on the address and on how much was written before."""
+    those of a cell give the held value, all others a symbol that depends on the address (or read slot, when address equality is proved
+    separately under the guard) and on how much was written before."""
 
-    def __init__(self, b, held=(), count=None, writes=0):
+    def __init__(self, b, held=(), count=None, writes=0, by_slot=False, slot=None, write_marks=None):
         super().__init__(b, "M")
         self.held, self.count, self.writes = held, count if count is not None else [0], writes
+        self.by_slot = by_slot
+        self.slot = slot if slot is not None else [0]
+        self.write_marks = write_marks if write_marks is not None else []
 
     def again(self):
-        return Shared(self.b, self.held)
+        return Shared(self.b, self.held, by_slot=self.by_slot)
 
     def read(self, guard, addr, n):
         k = self.count[0]
         self.count[0] += 1
         if k < len(self.held) and self.held[k] is not None:
             return self.held[k]
+        if self.by_slot:
+            idx = self.slot[0]
+            self.slot[0] += 1
+            self.write_marks.append((self.writes, n))
+            return self.b.sym(f"memory{self.writes}:slot{idx}:{n}", 8 * n)
         return self.b.sym(f"memory{self.writes}:{addr.id}:{n}", 8 * n)
 
     def write(self, guard, addr, value):
-        return Shared(self.b, self.held, self.count, self.writes + 1)
+        return Shared(self.b, self.held, self.count, self.writes + 1, self.by_slot, self.slot, self.write_marks)
 
     def byte(self, addr):
         raise verify.Unsupported("a single byte")
@@ -173,6 +293,19 @@ def believed(c, name):
     return region.contract
 
 
+class CongruentRegion(verify.Region):
+    """Region subclass giving identical deterministic IEEE floating-point operations (same opcode,
+    width, fast-math flags, operand term IDs, and turn) a shared symbol across `old` and `copy`."""
+
+    def _any(self, what, i, w, frame, of=""):
+        if what == "float":
+            n = self.nodes[i]
+            fmf = ",".join(sorted(n.get("fmf", ())))
+            turn = frame.get("turn") if frame else None
+            return self.b.sym(f"ieee:{n['op']}:{w}:{fmf}{of}@{turn}", w)
+        return super()._any(what, i, w, frame, of)
+
+
 class Loop:
     """The three contracts of a draft over the terms of one builder."""
 
@@ -201,8 +334,8 @@ class Loop:
             self.held.setdefault(k, self.held[twin] if twin is not None else b.sym(f"held{k}", 8 * p[2]))
         self.place = place
         at = {("arg", x["arg"]) if "arg" in x else ("at", *x["at"]): self.given[i] for i, x in enumerate(entry["args"]) if ("arg" in x or "at" in x) and i in self.given}
-        self.f = verify.Region(self.new, b, "copy:", dict(self.given))
-        self.o = verify.Region(old, b, "old:")
+        self.f = CongruentRegion(self.new, b, "copy:", dict(self.given))
+        self.o = CongruentRegion(old, b, "old:")
         for k, x in enumerate(entry["cells"]):  # a value that was already loaded in front of the loop is a live-in of the old one
             if x["held"] is not None:
                 at.setdefault(("at", *x["held"]), self.held[k])
@@ -248,29 +381,159 @@ class Loop:
         """The number of turns after the first one, if possible in the words of the guard: proved once to be the one that Layer 1 has proved,
         it makes the goals below the same terms as the tests of the guard."""
         b = self.b
+        floor = self.entry.get("min_turns", MIN_TURNS)
         for t in self.tests(ok):
             if t.op == "ult" and t.args[1].op == "const" and t.args[1].val == GUARD_TURNS:
-                mine = b.add(t.args[0], b.const(64, MIN_TURNS - 1))
-                if any(verify.prove(b, self.f.entry_hypotheses(), b.eq(mine, c), self.stats) for c in counts):
-                    return mine
+                for base in dict.fromkeys((floor, MIN_TURNS, MIN_NOWRAP_TURNS)):
+                    mine = b.add(t.args[0], b.const(64, base - 1))
+                    if any(verify.prove(b, [ok, *self.f.entry_hypotheses()], b.eq(mine, c), self.stats) for c in counts):
+                        return mine
         return counts[0]
 
+    def eval_guard(self, first):
+        """Evaluate the guard contract over `self.given` + cell hulls `first`. Returns the guard boolean term `ok`."""
+        b, n = self.b, len(self.entry["args"])
+        if len(self.guard["args"]) != n + len(first):
+            raise No("a guard with other parameters")
+        g = verify.Region(self.guard, b, "guard:", {**self.given, **{n + h: a for h, a in first.items()}})
+        step = g.step([], None, verify.Memory(b, "none"))
+        if self.guard["effects"]:
+            raise No("a guard that touches memory")
+        returns, (ok,) = verify._returns(g, step)
+        self.proved([], returns, "the guard returns")
+        self.possible([ok, *self.f.entry_hypotheses()], "a guard that says yes")
+        return ok
+
     def run(self):
-        b, f, o = self.b, self.f, self.o
-        inv = verify.induct(f, self.stats, memory=Shared(b))
+        b, f = self.b, self.f
+        no_wrap = int(self.entry.get("no_wrap") or 0)
+        has_stores = any(e["kind"] == "store" for e in self.new["effects"])
+        # When there are no cell hulls, evaluate the guard upfront so both conditional trip counts
+        # (e.g. modular stride exits) and no-wrap read-address equivalence can use `ok` directly.
+        ok = self.eval_guard({}) if not self.entry["cells"] else None
+        inv = verify.induct(f, self.stats, memory=Shared(b, by_slot=bool(no_wrap)))
         counts = [f.counts()[i] for i in sorted(inv.counted)]
+        if not counts and ok is not None and f.conditions():
+            self.implied(ok, f.conditions(), "the guard ensures the loop count condition")
+            inv = verify.induct(f, self.stats, memory=Shared(b, by_slot=bool(no_wrap)), conditional=True)
+            counts = [f.counts(conditional=True)[i] for i in sorted(inv.counted)]
         if not counts:
             raise No("no proved number of turns for the copy")
         self.k = inv.k
-        new = f.step(inv.phis, inv.k, Shared(b))
+        new_mem = Shared(b, by_slot=bool(no_wrap))
+        new = f.step(inv.phis, inv.k, new_mem)
         hyps = inv.hyps + new.facts
-        cells = self.turn(inv, new, hyps)
-        said = [self.cells(cells, hyps), self.disjoint(cells, new, hyps, counts)]
-        return said[1], {"cells": len(cells), "queries": self.stats.queries, "rewritten": self.stats.rewritten}
+        if ok is not None:
+            turns = self.turns(ok, counts)
+            self.implied(ok, [b.ult(turns, b.const(64, MAX_TURNS))], "the guard limits the number of turns")
+            hyps = hyps + [ok, b.ule(self.k, turns), b.ult(turns, b.const(64, MAX_TURNS))]
+        cells = self.turn(inv, new, hyps, by_slot=bool(no_wrap), new_marks=new_mem.write_marks)
+        if not has_stores:
+            if not no_wrap:
+                raise No("the copy writes nothing and has no 32-bit no-wrap rewrite")
+            return [], {"cells": 0, "no_wrap": no_wrap, "queries": self.stats.queries, "rewritten": self.stats.rewritten}
+        self.cells(cells, hyps)
+        params = self.disjoint(cells, new, hyps, counts, ok=ok, allow_empty=bool(no_wrap))
+        return params, {"cells": len(cells), "no_wrap": no_wrap, "queries": self.stats.queries, "rewritten": self.stats.rewritten}
 
     # -- one turn of each --
 
-    def turn(self, inv, new, hyps):
+    def proved_addr_eq(self, hyps, addr_old, addr_new, what):
+        """Prove `addr_old == addr_new` under `hyps`. Uses sound congruence steps so both Bitwuzla and Z3
+        close complex address expressions (stride-24 GEPs, 16x16 runtime products) in milliseconds:
+          1. Mask elimination: for any `(X & 0xFFFFFFFF)` in `addr_old`, if `hyps => X <= 0xFFFFFFFF`,
+             prove `and(X, 0xFFFFFFFF) == X` and substitute `X` before outer stride scaling;
+          2. 16x16 product widening: when both sides contain matching 16x16-bounded runtime products
+             (`i32 mul` in `old` vs `i64 mul` in `new`), prove both operands fit in u16 and match,
+             prove `zext32(a * b) == zext32(a) * zext32(b) <= 0xFFFE0001`, substitute a shared fresh
+             symbol `p64`, and prove outer address equality linearly."""
+        b = self.b
+        # Step 1: congruence-eliminate redundant 32-bit masking / zero-extension of linear terms BEFORE
+        # outer stride scaling (e.g. stride-24 GEP in fann_run):
+        #   - `zext(ext(X, 0, 32), 64)` or `and(X, 0xFFFFFFFF)` -> `X` when `X <= 0xFFFFFFFF`;
+        #   - `zext(lin32(c + sum k_i * a_i), 64)` -> `lin64(c + sum k_i * lift(a_i))` when proved equal.
+        c32 = b.const(64, MAX_U32)
+        mask_map = {}
+        for t in verify.closure([addr_old]):
+            other = None
+            if t.op == "zext" and t.w == 64 and t.args[0].w == 32:
+                inner = t.args[0]
+                if inner.op == "ext" and inner.val == 0 and inner.args[0].w == 64:
+                    other = inner.args[0]
+                elif inner.op == "lin":
+                    const, coeffs = inner.val
+                    wide = b.const(64, const)
+                    ok_lift = True
+                    for arg, coef in zip(inner.args, coeffs):
+                        if arg.op == "ext" and arg.val == 0 and arg.args[0].w == 64:
+                            lifted = arg.args[0]
+                        elif arg.w == 32:
+                            lifted = b.zext(arg, 64)
+                        else:
+                            ok_lift = False
+                            break
+                        wide = b.combine(wide, 1, lifted, coef)
+                    if ok_lift:
+                        other = wide
+            elif t.op == "and" and t.w == 64 and len(t.args) == 2:
+                other = t.args[0] if t.args[1].op == "const" and t.args[1].val == MAX_U32 else (
+                    t.args[1] if t.args[0].op == "const" and t.args[0].val == MAX_U32 else None)
+            if other is not None and verify.prove(b, hyps, b.ule(other, c32), self.stats) and verify.prove(b, hyps, b.eq(t, other), self.stats):
+                mask_map[t.id] = other
+        if mask_map:
+            addr_old = b.rebuild(addr_old, mask_map, {})
+            if addr_old is addr_new:
+                return
+        # Step 2: 16x16 product congruence when both sides contain runtime*runtime products.
+        muls64 = [t for t in verify.closure([addr_new]) if t.op == "mul" and t.w == 64 and all(a.op != "const" for a in t.args)]
+        muls32 = [t for t in verify.closure([addr_old]) if t.op == "mul" and t.w == 32 and all(a.op != "const" for a in t.args)]
+        if muls64 and muls32:
+            sub_map, extra = {}, []
+            c16 = b.const(64, MAX_U16)
+            c1 = b.const(64, 1)
+            for idx, m64 in enumerate(muls64):
+                a64, b64 = m64.args
+                if not (verify.prove(b, hyps, b.ule(a64, c16), self.stats) and verify.prove(b, hyps, b.ule(b64, c16), self.stats)):
+                    continue
+                ea, eb = b.ext(a64, 0, 32), b.ext(b64, 0, 32)
+                matched32 = []
+                for m32 in muls32:
+                    x32, y32 = m32.args
+                    same_dir = (verify.prove(b, hyps, b.eq(x32, ea), self.stats) and verify.prove(b, hyps, b.eq(y32, eb), self.stats))
+                    flip_dir = (not same_dir and verify.prove(b, hyps, b.eq(x32, eb), self.stats) and verify.prove(b, hyps, b.eq(y32, ea), self.stats))
+                    if same_dir or flip_dir:
+                        matched32.append(m32)
+                if not matched32:
+                    continue
+                # Verify the 16x16 widening equality directly on fresh 32-bit symbols (0.02s in both Bitwuzla and Z3).
+                sa, sb = b.sym(f"nw16_a_{idx}", 32), b.sym(f"nw16_b_{idx}", 32)
+                sa64, sb64 = b.zext(sa, 64), b.zext(sb, 64)
+                c16_32 = b.const(32, MAX_U16)
+                prod64 = b.mul(sa64, sb64)
+                prod32 = b.mul(sa, sb)
+                self.proved([b.ule(sa, c16_32), b.ule(sb, c16_32)],
+                            b.and_(b.eq(b.zext(prod32, 64), prod64), b.ule(prod64, b.const(64, MAX_U16_PROD))),
+                            "16x16 product widening")
+                p = b.sym(f"nw_prod_{idx}", 64)
+                sub_map[m64.id] = p
+                for m32 in matched32:
+                    sub_map[m32.id] = b.ext(p, 0, 32)
+                extra.append(b.ule(p, b.const(64, MAX_U16_PROD)))
+                if verify.prove(b, hyps, b.ule(c1, b64), self.stats):
+                    self.proved([b.ule(sa, c16_32), b.ule(sb, c16_32), b.ule(b.const(32, 1), sb)], b.ule(sa64, prod64), "16x16 product lower bound")
+                    extra.append(b.ule(a64, p))
+                elif verify.prove(b, hyps, b.ule(c1, a64), self.stats):
+                    self.proved([b.ule(sa, c16_32), b.ule(sb, c16_32), b.ule(b.const(32, 1), sa)], b.ule(sb64, prod64), "16x16 product lower bound")
+                    extra.append(b.ule(b64, p))
+            if sub_map:
+                memo = {}
+                o_rew = b.rebuild(addr_old, sub_map, memo)
+                n_rew = b.rebuild(addr_new, sub_map, memo)
+                self.proved(hyps + extra, b.eq(o_rew, n_rew), what)
+                return
+        self.proved(hyps, b.eq(addr_old, addr_new), what)
+
+    def turn(self, inv, new, hyps, by_slot=False, new_marks=()):
         """Old loop and copy do the same in a turn. Returns the cells as (address, bytes, effect of the old loop)."""
         b, f, o, entry = self.b, self.f, self.o, self.entry
         effects = self.old["effects"]
@@ -289,7 +552,7 @@ class Loop:
         for p in self.old["body"]["phis"]:
             w, init = self.old["body"]["nodes"][p["node"]]["w"], o.value(p["init"], {})
             q = self.new["body"]["phis"][j] if j < len(self.new["body"]["phis"]) else None
-            if q is not None and self.new["body"]["nodes"][q["node"]]["w"] == w and verify.prove(b, inv.hyps, b.eq(init, f.value(q["init"], {})), self.stats):
+            if q is not None and self.new["body"]["nodes"][q["node"]]["w"] == w and verify.prove(b, hyps, b.eq(init, f.value(q["init"], {})), self.stats):
                 pairs.append(("phi", j))
                 j += 1
             elif any(init is t for t in self.held.values()):
@@ -298,16 +561,23 @@ class Loop:
                 raise No("a value of the old loop that the copy does not have")
         if j != len(self.new["body"]["phis"]):
             raise No("a value of the copy that the old loop does not have")
-        old = o.step([inv.phis[x] if kind == "phi" else x for kind, x in pairs], inv.k, Shared(b, held))
+        old_mem = Shared(b, held, by_slot=by_slot)
+        old = o.step([inv.phis[x] if kind == "phi" else x for kind, x in pairs], inv.k, old_mem)
         hyps = hyps + old.facts  # the old program has no undefined behaviour here
         self.possible(hyps, "a turn of both loops")
 
         reads = [r for r, h in zip(old.reads, held) if h is None]
         if len(reads) != len(new.reads) or len(old.writes) != len(new.writes) or len(old.exits) != len(new.exits):
             raise No("the copy makes other accesses")
+        if by_slot and list(old_mem.write_marks) != list(new_marks):
+            raise No("the copy reorders reads across writes or changes read widths")
         self.looks([k for kind, k in pairs], {y[3]: x[3] for x, y in zip(reads, new.reads)}, [kind == "phi" for kind, _ in pairs])
         for x, y in zip(reads, new.reads):
             self.proved(hyps, b.eq(x[0], y[0]), "the copy reads when the old loop does")
+            if by_slot:
+                if x[2] != y[2]:
+                    raise No("the copy reads a different width")
+                self.proved_addr_eq(hyps + [x[0]], x[1], y[1], "the copy reads the same address")
         for x, y in zip(old.writes, new.writes):
             self.proved(hyps, b.eq(x[0], y[0]), "the copy writes when the old loop does")
             self.proved(hyps + [x[0]], b.and_(b.eq(x[1], y[1]), b.eq(x[2], y[2])), "the copy writes the same")
@@ -317,7 +587,8 @@ class Loop:
         for (kind, x), after in zip(pairs, old.next):
             self.proved(hyps + [old.back], b.eq(after, new.next[x] if kind == "phi" else x), "the next value")
         address = {i: a for _, a, _, i in old.reads}
-        self.first_store = min(e["ord"] for e in effects if e["kind"] == "store")
+        store_ords = [e["ord"] for e in effects if e["kind"] == "store"]
+        self.first_store = min(store_ords) if store_ords else None
         self.old_guards = {i: g for g, _, _, i in old.reads}
         return [(address[i], effects[i]["bytes"], i) for i in mine]
 
@@ -404,8 +675,8 @@ class Loop:
             where[i] = g
         return {i: (g[0], g[1], b.add(b.scale(turns, g[2]), b.const(64, g[3]))) for i, g in where.items()}
 
-    def disjoint(self, cells, new, hyps, counts):
-        b, entry, n = self.b, self.entry, len(self.entry["args"])
+    def disjoint(self, cells, new, hyps, counts, ok=None, allow_empty=False):
+        b, entry = self.b, self.entry
         # The guard gets the values of the copy, and for each group of cells the address of its first one.
         first, reach = {}, {}
         for (a, size, _), x in zip(cells, entry["cells"]):
@@ -416,15 +687,8 @@ class Loop:
             reach[x["hull"]] = max(reach.get(x["hull"], 0), x["offset"] + size)
         for (a, _, _), x in zip(cells, entry["cells"]):
             self.proved(hyps, b.eq(a, b.add(first[x["hull"]], b.const(64, x["offset"]))), "where a cell lies")
-        if len(self.guard["args"]) != n + len(first):
-            raise No("a guard with other parameters")
-        g = verify.Region(self.guard, b, "guard:", {**self.given, **{n + h: a for h, a in first.items()}})
-        step = g.step([], None, verify.Memory(b, "none"))
-        if self.guard["effects"]:
-            raise No("a guard that touches memory")
-        returns, (ok,) = verify._returns(g, step)
-        self.proved([], returns, "the guard returns")
-        self.possible([ok, *self.f.entry_hypotheses()], "a guard that says yes")
+        if ok is None:
+            ok = self.eval_guard(first)
         where = {i: (guard, a) for guard, a, _, i in (*new.reads, *new.writes)}
         turns = self.turns(ok, counts)
         self.implied(ok, [b.ult(turns, b.const(64, MAX_TURNS))], "the guard limits the number of turns")
@@ -456,6 +720,8 @@ class Loop:
                     done.add(key)
                     tests += 1
         if not tests:
+            if allow_empty:
+                return []
             raise No("nothing to keep apart")
         return sorted({h[0][1] for h in hulls.values() if h[0][0] == "arg"})
 
@@ -523,6 +789,10 @@ def main(argv):
     ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE, 0
     if argv[:1] == ["lemmas"]:
         for name, proved, expected in lemmas():
+            print(f"{'proved' if proved else 'refuted':8} {name}")
+        return 0
+    if argv[:1] == ["nowrap-lemmas"]:
+        for name, proved, expected in nowrap_lemmas():
             print(f"{'proved' if proved else 'refuted':8} {name}")
         return 0
     if argv[:1] == ["plan"] and len(argv) == 4:

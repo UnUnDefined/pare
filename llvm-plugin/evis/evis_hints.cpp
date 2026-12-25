@@ -28,6 +28,7 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
@@ -1085,15 +1086,16 @@ class AntiSlpVeto {
   const AntiSlpEntry *Named = nullptr; // the plan about it
   std::string Print;                   // of it, as it came to VectorizerStart
 
-  struct Count { // vectors of products, of floating point, of anything else, and moves between the two kinds of registers
-    unsigned Packed64 = 0, Packed32 = 0, Floats = 0, Others = 0, Crossings = 0;
+  struct Count { // vectors of products, byte-assembled loads, floating point, anything else, and moves between the two kinds of registers
+    unsigned Packed64 = 0, Packed32 = 0, PackedByteLoad = 0, Floats = 0, Others = 0, Crossings = 0;
     unsigned Lanes32 = 0; // of the widest vector of 32-bit products
     std::map<unsigned, unsigned> ByLanes; // how many vectors of 32-bit products there are of each width
   };
-  struct Shape { // which of the two rules has something to say, by what stands in the function
-    bool Wide = false, Narrow = false;
-    bool any() const { return Wide || Narrow; }
+  struct Shape { // which of the rules has something to say, by what stands in the function
+    bool Wide = false, Narrow = false, ByteLoad = false;
+    bool any() const { return Wide || Narrow || ByteLoad; }
   };
+  static constexpr unsigned kMostOthersByteLoad = 2;
 
 public:
   explicit AntiSlpVeto(const AntiSlpConfig &C) : Cfg(C) {}
@@ -1107,7 +1109,7 @@ public:
       Named = P.antiSlp(F.getName(), HookOptimizerEarly);
     // The log says the fingerprint too, for a plan that is to hold for this version of the function only.
     const bool Says = !EvisConfig::get().logPath(Engine_AntiSlp).empty() &&
-                      any_of(F, [&](const BasicBlock &B) { return (wants(64) && several(B, 64)) || (wants(32) && several(B, 32)); });
+                      any_of(F, [&](const BasicBlock &B) { return (wants(64) && several(B, 64)) || (wants(32) && several(B, 32)) || hasByteAssembledLoad(B); });
     Print = (Named && !Named->IrSha256.empty()) || (Says && ours(F)) ? FunctionFingerprint(*F.getParent()).own(F) : "";
   }
 
@@ -1127,8 +1129,8 @@ public:
         return say(F, "the function is not the one of the plan", Named->Id, S, {}, "");
     }
     const Count N = trial(const_cast<Function &>(F));
-    const bool Wide = S.Wide && N.Packed64, Narrow = S.Narrow && N.Packed32;
-    if (!Wide && !Narrow)
+    const bool Wide = S.Wide && N.Packed64, Narrow = S.Narrow && N.Packed32, ByteLd = S.ByteLoad && N.PackedByteLoad;
+    if (!Wide && !Narrow && !ByteLd)
       return say(F, "SLP packs none of them", "", S, N, "");
     if (N.Floats)
       return say(F, "SLP packs floating point too", "", S, N, "");
@@ -1138,7 +1140,9 @@ public:
     const bool Slower = N.Lanes32 <= kFewLanes32 || N.Crossings >= Cfg.MinExtractInsert;
     if (Narrow && Slower && N.Others + (Wide ? 0 : N.Packed64) <= kMostOthers32 * N.Packed32)
       return say(F, "without SLP", "", S, N, "32-bit products in a chain around a loop");
-    return say(F, Narrow && !Wide && !Slower ? "SLP packs many lanes and moves little" : "SLP packs much else", "", S, N, "");
+    if (ByteLd && N.Others + (Wide ? 0 : N.Packed64) + (Narrow ? 0 : N.Packed32) <= kMostOthersByteLoad * N.PackedByteLoad)
+      return say(F, "without SLP", "", S, N, "byte-assembled integer load");
+    return say(F, Narrow && !Wide && !ByteLd && !Slower ? "SLP packs many lanes and moves little" : "SLP packs much else", "", S, N, "");
   }
 
 private:
@@ -1152,6 +1156,7 @@ private:
     Count New;
     New.Packed64 = More(Before.Packed64, After.Packed64);
     New.Packed32 = More(Before.Packed32, After.Packed32);
+    New.PackedByteLoad = More(Before.PackedByteLoad, After.PackedByteLoad);
     New.Floats = More(Before.Floats, After.Floats);
     New.Others = More(Before.Others, After.Others);
     New.Crossings = More(Before.Crossings, After.Crossings);
@@ -1176,6 +1181,8 @@ private:
                                         {"multiplications", int64_t(N.Packed64 + N.Packed32)}, // vectors of them that SLP makes
                                         {"packed_64", int64_t(N.Packed64)},
                                         {"packed_32", int64_t(N.Packed32)},
+                                        {"byte_load", S.ByteLoad},
+                                        {"packed_byte_load", int64_t(N.PackedByteLoad)},
                                         {"lanes_32", int64_t(N.Lanes32)},
                                         {"loop_carried_32", S.Narrow},
                                         {"floats", int64_t(N.Floats)},
@@ -1201,6 +1208,7 @@ private:
       LoopInfo LI(DT);
       S.Narrow = any_of(F, [&](const BasicBlock &B) { return side32(B, LI); });
     }
+    S.ByteLoad = lacks32(F) && any_of(F, [&](const BasicBlock &B) { return hasByteAssembledLoad(B); });
     return S;
   }
 
@@ -1345,13 +1353,293 @@ private:
     return false;
   }
 
+  // Decomposes an integer index expression into linear terms + constant offset.
+  static bool decomposeIndex(const Value *V, int64_t Scale, SmallVectorImpl<std::pair<const Value *, int64_t>> &Terms, int64_t &Offset, unsigned Depth = 0) {
+    if (Depth > 8)
+      return false;
+    if (auto *CI = dyn_cast<ConstantInt>(V)) {
+      if (CI->getBitWidth() > 64)
+        return false;
+      Offset += CI->getSExtValue() * Scale;
+      return true;
+    }
+    if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+      const unsigned Op = BO->getOpcode();
+      if (Op == Instruction::Add)
+        return decomposeIndex(BO->getOperand(0), Scale, Terms, Offset, Depth + 1) && decomposeIndex(BO->getOperand(1), Scale, Terms, Offset, Depth + 1);
+      if (Op == Instruction::Sub)
+        return decomposeIndex(BO->getOperand(0), Scale, Terms, Offset, Depth + 1) && decomposeIndex(BO->getOperand(1), -Scale, Terms, Offset, Depth + 1);
+      if (Op == Instruction::Or) {
+        if (auto *PDI = dyn_cast<PossiblyDisjointInst>(BO); PDI && PDI->isDisjoint())
+          return decomposeIndex(BO->getOperand(0), Scale, Terms, Offset, Depth + 1) && decomposeIndex(BO->getOperand(1), Scale, Terms, Offset, Depth + 1);
+      }
+      if (Op == Instruction::Shl) {
+        if (auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1)); CI && CI->getValue().ult(62))
+          return decomposeIndex(BO->getOperand(0), Scale << CI->getZExtValue(), Terms, Offset, Depth + 1);
+      }
+      if (Op == Instruction::Mul) {
+        if (auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1)); CI && CI->getBitWidth() <= 64)
+          return decomposeIndex(BO->getOperand(0), Scale * CI->getSExtValue(), Terms, Offset, Depth + 1);
+        if (auto *CI = dyn_cast<ConstantInt>(BO->getOperand(0)); CI && CI->getBitWidth() <= 64)
+          return decomposeIndex(BO->getOperand(1), Scale * CI->getSExtValue(), Terms, Offset, Depth + 1);
+      }
+    }
+    Terms.push_back({V, Scale});
+    return true;
+  }
+
+  // Decomposes a byte pointer into (base pointer, normalized linear terms, constant byte offset). Null on failure.
+  static const Value *decomposeByteAddr(const Value *Ptr, const DataLayout &DL, SmallVectorImpl<std::pair<const Value *, int64_t>> &Terms, int64_t &Offset) {
+    Terms.clear();
+    Offset = 0;
+    const Value *Cur = Ptr;
+    for (unsigned Depth = 0; Depth < 16; ++Depth) {
+      if (auto *BC = dyn_cast<BitCastOperator>(Cur)) {
+        Cur = BC->getOperand(0);
+        continue;
+      }
+      auto *GEP = dyn_cast<GEPOperator>(Cur);
+      if (!GEP)
+        break;
+      for (gep_type_iterator GTI = gep_type_begin(GEP), E = gep_type_end(GEP); GTI != E; ++GTI) {
+        Value *Idx = GTI.getOperand();
+        if (StructType *STy = GTI.getStructTypeOrNull()) {
+          auto *CI = dyn_cast<ConstantInt>(Idx);
+          if (!CI)
+            return nullptr;
+          Offset += int64_t(DL.getStructLayout(STy)->getElementOffset(CI->getZExtValue()));
+        } else {
+          const TypeSize Stride = GTI.getSequentialElementStride(DL);
+          if (!Stride.isFixed())
+            return nullptr;
+          if (!decomposeIndex(Idx, int64_t(Stride.getFixedValue()), Terms, Offset))
+            return nullptr;
+        }
+      }
+      Cur = GEP->getPointerOperand();
+    }
+    llvm::sort(Terms, [](const auto &A, const auto &B) { return A.first < B.first; });
+    SmallVector<std::pair<const Value *, int64_t>, 4> Merged;
+    for (const auto &[Val, Scale] : Terms) {
+      if (!Merged.empty() && Merged.back().first == Val)
+        Merged.back().second += Scale;
+      else
+        Merged.push_back({Val, Scale});
+    }
+    Terms.clear();
+    for (const auto &P : Merged)
+      if (P.second != 0)
+        Terms.push_back(P);
+    return Cur;
+  }
+
+  // Detects an OR-reduction tree of 4 (i32) or 8 (i64) byte loads from contiguous offsets shifted by
+  // contiguous multiples of 8 (little-endian 0,8,...,56 or big-endian 56,...,8,0) with no intervening writes.
+  static bool hasByteAssembledLoad(const BasicBlock &B) {
+    const DataLayout &DL = B.getDataLayout();
+    DenseMap<const Instruction *, unsigned> Ord;
+    SmallVector<unsigned, 8> Writes;
+    unsigned Pos = 0;
+    for (const Instruction &I : B) {
+      Ord[&I] = Pos;
+      if (I.mayWriteToMemory()) {
+        const bool Benign = isa<AssumeInst>(I) || (isa<IntrinsicInst>(I) && cast<IntrinsicInst>(I).onlyAccessesInaccessibleMemory());
+        if (!Benign)
+          Writes.push_back(Pos);
+      }
+      ++Pos;
+    }
+    for (const Instruction &I : B) {
+      auto *Root = dyn_cast<BinaryOperator>(&I);
+      if (!Root || Root->getOpcode() != Instruction::Or)
+        continue;
+      const unsigned Bits = Root->getType()->isIntegerTy(64) ? 64 : Root->getType()->isIntegerTy(32) ? 32 : 0;
+      if (!Bits)
+        continue;
+      // Only start at the root of an OR tree in this block.
+      const bool FedIntoOr = any_of(Root->users(), [&](const User *U) {
+        auto *BO = dyn_cast<BinaryOperator>(U);
+        return BO && BO->getOpcode() == Instruction::Or && BO->getParent() == &B;
+      });
+      if (FedIntoOr)
+        continue;
+      const unsigned Bytes = Bits / 8;
+      SmallVector<const Value *, 8> Leaves;
+      SmallVector<const Value *, 8> Work{Root};
+      SmallPtrSet<const Value *, 16> Visited;
+      bool Bad = false;
+      while (!Work.empty()) {
+        const Value *V = Work.pop_back_val();
+        if (!Visited.insert(V).second) {
+          Bad = true;
+          break;
+        }
+        if (auto *BO = dyn_cast<BinaryOperator>(V); BO && BO->getOpcode() == Instruction::Or && BO->getParent() == &B) {
+          Work.push_back(BO->getOperand(0));
+          Work.push_back(BO->getOperand(1));
+        } else {
+          Leaves.push_back(V);
+          if (Leaves.size() > Bytes) {
+            Bad = true;
+            break;
+          }
+        }
+      }
+      if (Bad || Leaves.size() != Bytes)
+        continue;
+      const Value *CommonBase = nullptr;
+      SmallVector<std::pair<const Value *, int64_t>, 4> CommonTerms, Terms;
+      SmallVector<std::pair<int64_t, unsigned>, 8> OffShifts;
+      unsigned MinOrd = UINT_MAX, MaxOrd = 0;
+      bool Ok = true;
+      for (const Value *Leaf : Leaves) {
+        unsigned Shift = 0;
+        const Value *Inner = Leaf;
+        if (auto *BO = dyn_cast<BinaryOperator>(Leaf); BO && BO->getOpcode() == Instruction::Shl) {
+          auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1));
+          if (!CI || CI->getValue().uge(Bits) || (CI->getZExtValue() % 8) != 0) {
+            Ok = false;
+            break;
+          }
+          Shift = unsigned(CI->getZExtValue());
+          Inner = BO->getOperand(0);
+        }
+        auto *Z = dyn_cast<ZExtInst>(Inner);
+        if (!Z || !Z->getSrcTy()->isIntegerTy(8)) {
+          Ok = false;
+          break;
+        }
+        auto *Ld = dyn_cast<LoadInst>(Z->getOperand(0));
+        if (!Ld || !Ld->isSimple() || Ld->getParent() != &B || !Ld->getType()->isIntegerTy(8)) {
+          Ok = false;
+          break;
+        }
+        int64_t Off = 0;
+        const Value *Base = decomposeByteAddr(Ld->getPointerOperand(), DL, Terms, Off);
+        if (!Base) {
+          Ok = false;
+          break;
+        }
+        if (!CommonBase) {
+          CommonBase = Base;
+          CommonTerms = Terms;
+        } else if (CommonBase != Base || CommonTerms != Terms) {
+          Ok = false;
+          break;
+        }
+        const unsigned LdOrd = Ord.lookup(Ld);
+        MinOrd = std::min(MinOrd, LdOrd);
+        MaxOrd = std::max(MaxOrd, LdOrd);
+        OffShifts.push_back({Off, Shift});
+      }
+      if (!Ok)
+        continue;
+      if (any_of(Writes, [&](unsigned W) { return W > MinOrd && W < MaxOrd; }))
+        continue;
+      llvm::sort(OffShifts, [](const auto &A, const auto &B) { return A.first < B.first; });
+      const int64_t BaseOff = OffShifts[0].first;
+      bool IsLE = true, IsBE = true;
+      for (unsigned K = 0; K < Bytes; ++K) {
+        if (OffShifts[K].first != BaseOff + int64_t(K)) {
+          IsLE = IsBE = false;
+          break;
+        }
+        IsLE &= OffShifts[K].second == 8 * K;
+        IsBE &= OffShifts[K].second == 8 * (Bytes - 1 - K);
+      }
+      if (IsLE || IsBE)
+        return true;
+    }
+    return false;
+  }
+
+  // Checks if `I` is an SLP-packed byte-assembled load: vector_reduce_or(shl(zext(<N x i8> load), <LE/BE *8>)).
+  static bool matchPackedByteLoad(const Instruction &I, SmallPtrSetImpl<const Instruction *> &Idiom) {
+    auto *II = dyn_cast<IntrinsicInst>(&I);
+    if (!II || II->getIntrinsicID() != Intrinsic::vector_reduce_or)
+      return false;
+    auto *Shl = dyn_cast<BinaryOperator>(II->getArgOperand(0));
+    if (!Shl || Shl->getOpcode() != Instruction::Shl)
+      return false;
+    auto *VTy = dyn_cast<FixedVectorType>(Shl->getType());
+    if (!VTy)
+      return false;
+    const unsigned N = VTy->getNumElements();
+    const unsigned Bits = VTy->getElementType()->isIntegerTy(64) ? 64 : VTy->getElementType()->isIntegerTy(32) ? 32 : 0;
+    if (!((N == 8 && Bits == 64) || (N == 4 && Bits == 32)))
+      return false;
+    auto *CShift = dyn_cast<Constant>(Shl->getOperand(1));
+    if (!CShift)
+      return false;
+    SmallVector<unsigned, 8> Shifts(N);
+    for (unsigned K = 0; K < N; ++K) {
+      auto *Elem = dyn_cast_or_null<ConstantInt>(CShift->getAggregateElement(K));
+      if (!Elem || Elem->getValue().uge(Bits) || (Elem->getZExtValue() % 8) != 0)
+        return false;
+      Shifts[K] = unsigned(Elem->getZExtValue());
+    }
+    const Value *Src = Shl->getOperand(0);
+    const ShuffleVectorInst *Shuf = nullptr;
+    if (auto *SV = dyn_cast<ShuffleVectorInst>(Src)) {
+      Shuf = SV;
+      Src = SV->getOperand(0);
+    }
+    auto *Z = dyn_cast<ZExtInst>(Src);
+    if (!Z)
+      return false;
+    auto *SrcVTy = dyn_cast<FixedVectorType>(Z->getSrcTy());
+    if (!SrcVTy || SrcVTy->getNumElements() != N || !SrcVTy->getElementType()->isIntegerTy(8))
+      return false;
+    const Value *ZSrc = Z->getOperand(0);
+    if (!Shuf) {
+      if (auto *SV = dyn_cast<ShuffleVectorInst>(ZSrc)) {
+        Shuf = SV;
+        ZSrc = SV->getOperand(0);
+      }
+    }
+    auto *Ld = dyn_cast<LoadInst>(ZSrc);
+    if (!Ld || !Ld->isSimple())
+      return false;
+    SmallVector<int, 8> ByteShift(N, -1);
+    for (unsigned K = 0; K < N; ++K) {
+      int Lane = int(K);
+      if (Shuf) {
+        Lane = Shuf->getMaskValue(K);
+        if (Lane < 0 || Lane >= int(N))
+          return false;
+      }
+      if (ByteShift[Lane] != -1)
+        return false;
+      ByteShift[Lane] = int(Shifts[K]);
+    }
+    bool IsLE = true, IsBE = true;
+    for (unsigned K = 0; K < N; ++K) {
+      IsLE &= ByteShift[K] == int(8 * K);
+      IsBE &= ByteShift[K] == int(8 * (N - 1 - K));
+    }
+    if (!IsLE && !IsBE)
+      return false;
+    Idiom.insert(Shl);
+    Idiom.insert(Z);
+    if (Shuf)
+      Idiom.insert(Shuf);
+    return true;
+  }
+
   static Count count(const Function &F) {
     Count N;
+    SmallPtrSet<const Instruction *, 16> ByteLoadIdiom;
+    for (const BasicBlock &B : F)
+      for (const Instruction &I : B)
+        if (matchPackedByteLoad(I, ByteLoadIdiom))
+          ++N.PackedByteLoad;
     for (const BasicBlock &B : F)
       for (const Instruction &I : B) {
         const bool Vector = I.getType()->isVectorTy();
         N.Crossings += isa<ExtractElementInst>(I) || isa<InsertElementInst>(I) || (isa<BitCastInst>(I) && Vector != I.getOperand(0)->getType()->isVectorTy());
         if (!Vector || !(isa<BinaryOperator>(I) || isa<UnaryOperator>(I) || isa<CallBase>(I) || isa<CastInst>(I)))
+          continue;
+        if (ByteLoadIdiom.contains(&I))
           continue;
         if (I.getType()->isFPOrFPVectorTy())
           ++N.Floats;

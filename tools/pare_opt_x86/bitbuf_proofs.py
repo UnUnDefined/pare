@@ -52,6 +52,8 @@ OUT = ROOT / "target/pare-opt-x86"
 FORMS = ("msb", "msb_top", "lsb", "msb_skew")
 CPUS = ("x86-64", "x86-64-v2", "x86-64-v3", "raptorlake")
 WINDOW, PAGE, READER = 8, 4096, 24  # bytes: of the load, of a page, of what a kernel with a reader reads and writes there
+MIN_BYTES = 3                       # runtime need_bytes threshold: 1-2 byte refills stay on the scalar path
+MIN_BITS_NEED = 8 * (MIN_BYTES - 1) + 1  # 17 bits -> ceil((t - n) / 8) >= 3 bytes
 BUDGET_MS = 60000
 
 
@@ -211,8 +213,9 @@ class Kernel(I.Obligations):
         self.emit(what, st.env.hyps + st.pc, goal)
 
     def guard(self):
-        """When the kernel does something, in full"""
-        out = [z.ULT(self.n, self.t), z.ULE(self.t, bv(most_bits(self.form))), z.UGE(self.left, bv(WINDOW)), z.ULE(self.p & bv(PAGE - 1), bv(PAGE - WINDOW))]
+        """When the kernel does something, in full (including the runtime MIN_BYTES check: T - N >= MIN_BITS_NEED)."""
+        out = [z.ULT(self.n, self.t), z.ULE(self.t, bv(most_bits(self.form))), z.UGE(self.t - self.n, bv(MIN_BITS_NEED)),
+               z.UGE(self.left, bv(WINDOW)), z.ULE(self.p & bv(PAGE - 1), bv(PAGE - WINDOW))]
         if self.form == "msb_skew":
             out += [z.ULE(self.t - self.n, bv(8 * most_turns(self.form))), z.UGE(self.skew, bv(1)), z.ULE(self.skew, bv(7))]
         if self.cell:
@@ -255,7 +258,8 @@ class Kernel(I.Obligations):
                 here("buffer", buf == self.turns(k))
                 here("count", count == self.n + bv(8 * k))
                 here("place", place == self.p + bv(k))
-            self.claim("no other k", st, disj(*cases))
+            self.claim("min_bytes enforced", st, z.UGE(st.gpr[X.RAX], bv(MIN_BYTES)))
+            self.claim("no other k", st, disj(*cases[MIN_BYTES - 1:]))
         require(seen == {0, 1}, "the kernel never does anything, or always")
         return self.queries()
 
@@ -330,6 +334,16 @@ def seven_left(form="lsb", cell=False, cpu="raptorlake"):
     return changed(code_of(form, cell, cpu), lambda i: i.mnemonic == M.CMP and i.op0_register == iced.Register.RSI, lambda raw: raw[:-1] + bytes([raw[-1] - 1]))
 
 
+def two_bytes_allowed(form="lsb", cell=False, cpu="raptorlake"):
+    """Mutant: lowers the MIN_BYTES check by 1 bit so k = 2 (T - N = 16) leaks onto the fast path."""
+    return changed(code_of(form, cell, cpu),
+                   lambda i: i.mnemonic in (M.LEA, M.ADD, M.SUB) and i.op_count >= 2 and (
+                       (i.op1_kind == iced.OpKind.MEMORY and (i.memory_displacement & 0xFFFFFFFF) == (0x100000000 - MIN_BITS_NEED))
+                       or (i.op1_kind in (iced.OpKind.IMMEDIATE8TO64, iced.OpKind.IMMEDIATE8, iced.OpKind.IMMEDIATE32TO64)
+                           and (i.immediate(1) & 0xFF) in (MIN_BITS_NEED, (256 - MIN_BITS_NEED) & 0xFF))),
+                   lambda raw: raw[:-1] + bytes([(raw[-1] + 1) & 0xFF]))
+
+
 MUTANTS = {  # name -> (form, its code, the claims that have to fall)
     "no bswap": ("msb", no_bswap, r"k = \d: buffer"),
     "no bswap, at the top": ("msb_top", lambda: no_bswap("msb_top"), r"k = \d: buffer"),
@@ -338,6 +352,7 @@ MUTANTS = {  # name -> (form, its code, the claims that have to fall)
     "lsb: a shift by 64 at k = 8": ("lsb", lambda: by_hand("lsb", "jae", 64), "k = 8: buffer"),
     "lsb: a shift by 64 at k = 0": ("lsb", lambda: by_hand("lsb_ones", "ja", 56), "k = 0: buffer"),
     "seven bytes left": ("lsb", seven_left, "eight bytes left"),
+    "min_bytes off by one": ("lsb", two_bytes_allowed, "the test in front"),
 }
 
 

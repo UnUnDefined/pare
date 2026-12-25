@@ -67,6 +67,8 @@ using IR = IRBuilder<>;
 constexpr uint64_t Window = 8;    // bytes read at once
 constexpr uint64_t PageBytes = 4096;
 constexpr unsigned MostTurns = 8; // that one read can do
+constexpr uint64_t MinBytes = 3;  // runtime threshold: 1-2 byte refills stay on the scalar path
+constexpr uint64_t MinBitsNeed = 8 * (MinBytes - 1) + 1; // 17 bits -> ceil((T - N) / 8) >= 3 bytes
 
 enum class Form : uint8_t { Msb, MsbTop, Lsb, MsbSkew };
 constexpr Form kForms[] = {Form::Msb, Form::MsbTop, Form::Lsb, Form::MsbSkew};
@@ -122,8 +124,11 @@ Refilled refill(IR &B, Form F, Value *In, Value *Buf, Value *N, Value *T, Value 
 }
 
 // `Left` counts bytes, or turns that are certain to have one, and has to be at least `Least`.
+// Requires `ceil((T - N) / 8) >= MinBytes` (i.e. `N < T <= mostBits(F)` and `T - N >= MinBitsNeed`)
+// so 1-2 byte refills stay on the fast scalar path.
 Value *mayRefill(IR &B, Form F, Value *In, Value *Left, uint64_t Least, Value *N, Value *T, Value *Skew) {
-  Value *Ok = B.CreateAnd(B.CreateICmpULT(N, T), B.CreateICmpULE(T, B.getInt64(mostBits(F))));
+  Value *Rem = B.CreateSub(T, B.getInt64(MinBitsNeed));
+  Value *Ok = B.CreateAnd(B.CreateICmpULE(Rem, B.getInt64(mostBits(F) - MinBitsNeed)), B.CreateICmpULE(N, Rem));
   if (F == Form::MsbSkew) {
     Ok = B.CreateAnd(Ok, B.CreateICmpULE(B.CreateSub(T, N), B.getInt64(8 * mostTurns(F))));
     Ok = B.CreateAnd(Ok, B.CreateICmpULT(B.CreateSub(Skew, B.getInt64(1)), B.getInt64(7)));

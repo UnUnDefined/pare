@@ -24,6 +24,7 @@ STEADY_MIN, STEADY_NESTED = 1.5, 2.0       # how much cheaper a turn has to get,
 STEADY_NESTED_OUTLINED = 1.75              # the same if the outer loop hardly notices the kernel, see `needed_speedup`
 FEWEST_TURNS = 16                          # no kernel is entered with fewer turns left
 HEAVY_ENTRY, HEAVY_TURNS = 24, 32          # an entry that costs more than the first needs at least the second
+BITBUF_MIN_BYTES, BITBUF_MAX_ENTRY = 3, 36 # one-shot <=8-byte refill: runtime need_bytes>=3 check and one-shot entry budget
 PEEL = 8                                   # turns as before in front of a kernel whose loop may end early
 SHORT_EXIT, SHORT_EXIT_NESTED = 12, 10     # what a run may pay that ends within these turns
 INLINE_FREE, INLINE_HALF, HELPER_HALF = 128, 512, 4096  # bytes, see `size_factor`: that many in the function cost nothing, and so many more, or so many in a helper, halve the gain
@@ -131,6 +132,8 @@ def one_test(c):
     cost, loop = c.cost, c.loop
     if c.plan_kind in LENGTH_FIRST:
         return True
+    if c.plan_kind == "seq_bitbuf_refill":
+        return cost.short_exit_uops is not None
     if loop.data_dependent_exit or cost.min_turns < FEWEST_TURNS or cost.short_exit_uops is None:
         return False
     return "reductions" not in c.params or loop.depth < 2 or cost.short_exit_uops <= CHEAP_EXIT
@@ -211,17 +214,30 @@ def gates(c):
     out.append(Gate("steady_state", ok and not unseen, f"{cost.steady:.2f}x per turn, {least}x needed" + (", measured to beat LLVM" if cost.beats_llvm_vec_measured else "")
                     + (", but slower than before where data keeps few elements, and nothing in the kernel notices that" if unseen else "")))
 
-    turns, why = needed_turns(cost), []
-    if loop.max_turns is not None and loop.max_turns < turns:
-        why.append(f"the loop never makes more than {loop.max_turns} turns")
-    if cost.entry_overhead_uops > heavy_entry(c) and turns < HEAVY_TURNS:
-        why.append(f"an entry of {cost.entry_overhead_uops:g} uops is too much for {turns} turns")
     nested_short = cost.short_exit_uops if one_test(c) and cost.short_exit_uops is not None else cost.short_exit
-    if cost.entry_overhead_uops > HEAVY_ENTRY and nested and cost.peel_turns < PEEL and nested_short > SHORT_EXIT_NESTED:
-        why.append(f"an entry of {cost.entry_overhead_uops:g} uops for every turn of the outer loop, and nothing peeled")
-    if kind == "seq_scan" and (dear := off_the_way(c)):
-        why.append(dear)
-    out.append(Gate("breakeven", not why, "; ".join(why) or f"{turns} turns needed, {cost.breakeven} earn back the entry of {cost.entry_overhead_uops:g} uops"))
+    if kind == "seq_bitbuf_refill":
+        max_possible = 7 if c.params.get("form") == "msb_skew" else 8
+        turns, why = max(BITBUF_MIN_BYTES, cost.breakeven), []
+        if loop.max_turns is not None and loop.max_turns < turns:
+            why.append(f"the loop never makes more than {loop.max_turns} turns")
+        if cost.breakeven > max_possible:
+            why.append(f"one-shot refill needs {cost.breakeven} turns to earn back {cost.entry_overhead_uops:g} uops, at most {max_possible} possible")
+        if cost.entry_overhead_uops > BITBUF_MAX_ENTRY:
+            why.append(f"an entry of {cost.entry_overhead_uops:g} uops exceeds one-shot bitbuf budget of {BITBUF_MAX_ENTRY} uops")
+        if nested and nested_short > SHORT_EXIT_NESTED:
+            why.append(f"an entry guard of {nested_short:g} uops for every turn of the outer loop")
+        out.append(Gate("breakeven", not why, "; ".join(why) or f"one-shot refill: {turns}..{max_possible} bytes, {cost.breakeven} earn back {cost.entry_overhead_uops:g} uops"))
+    else:
+        turns, why = needed_turns(cost), []
+        if loop.max_turns is not None and loop.max_turns < turns:
+            why.append(f"the loop never makes more than {loop.max_turns} turns")
+        if cost.entry_overhead_uops > heavy_entry(c) and turns < HEAVY_TURNS:
+            why.append(f"an entry of {cost.entry_overhead_uops:g} uops is too much for {turns} turns")
+        if cost.entry_overhead_uops > HEAVY_ENTRY and nested and cost.peel_turns < PEEL and nested_short > SHORT_EXIT_NESTED:
+            why.append(f"an entry of {cost.entry_overhead_uops:g} uops for every turn of the outer loop, and nothing peeled")
+        if kind == "seq_scan" and (dear := off_the_way(c)):
+            why.append(dear)
+        out.append(Gate("breakeven", not why, "; ".join(why) or f"{turns} turns needed, {cost.breakeven} earn back the entry of {cost.entry_overhead_uops:g} uops"))
 
     why = list(length_first(c)) if kind in LENGTH_FIRST else []
     if loop.data_dependent_exit and kind not in LENGTH_FIRST:
@@ -297,7 +313,7 @@ class _Round:
 
     def say(self, i, verdict, reason, winner=None):
         c = self.all[i]
-        turns = needed_turns(c.cost) if i in self.gates else None
+        turns = (c.cost.min_turns if c.plan_kind == "seq_bitbuf_refill" else needed_turns(c.cost)) if i in self.gates else None
         self.said[i] = ArbiterDecision(c, verdict, reason, self.gates.get(i, ()), self.score.get(i), turns, None if winner is None else self.all[winner].label)
 
     def order(self, i):
@@ -527,10 +543,13 @@ def _gate_refusals(decisions, modules):
     """Describe refusals of proved vector loops using the gates already evaluated by this round."""
     for d in decisions:
         c = d.candidate
-        if d.verdict != REJECTED or c.plan_kind not in ("vec_lanes", "vec_copy"):
+        if d.verdict != REJECTED or c.plan_kind not in ("vec_lanes", "vec_copy", "seq_bitbuf_refill"):
             continue
-        family = next((name for key, name in (("reductions", "reduction"), ("walker", "walker"), ("cold", "coldexit"), ("dynout", "dynout"))
-                       if key in c.params), "strided" if "instructions" in c.evidence else "ordinary")
+        if c.plan_kind == "seq_bitbuf_refill":
+            family = "bitbuf"
+        else:
+            family = next((name for key, name in (("reductions", "reduction"), ("walker", "walker"), ("cold", "coldexit"), ("dynout", "dynout"))
+                           if key in c.params), "strided" if "instructions" in c.evidence else "ordinary")
         module = c.module or modules.get((c.slot, c.ir_fingerprint, c.params.get("turn_sha256")), "")
         bad = [g for g in d.gates if not g.passed]
         for llvm in (False, True):
