@@ -219,6 +219,12 @@ def drafted(seen):
 
 NAME = r'(?:"[^"\n]*"|[-\w$.]+)'
 VECTOR = re.compile(r"<(\d+) x (?:i(\d+)|half|bfloat|(float)|(double|ptr))>")
+WRAP32 = re.compile(r"\bzext\s+i32\b[^,\n]*\bto\s+i64\b|\band\s+i64\b[^,\n]*,\s*4294967295\b")
+
+
+def wrap32_ops(lines):
+    """Count 32-bit unsigned index wrap/zero-extend operations in IR lines."""
+    return sum(len(WRAP32.findall(x)) for x in lines)
 
 
 def wide(lines):
@@ -301,7 +307,8 @@ def useful(guards, result, ir):
     functions = {m[1].strip('"'): m[0] for m in re.finditer(rf"^define [^\n]*?@({NAME})\(.*?^\}}$", text, re.M | re.S)}
     kernels = {d.candidate.function: d.candidate.plan_kind for d in result.accepted if d.candidate.section == "stage2_lowering"}
 
-    def say(name):
+    def say(g):
+        name = fast_name(g)
         if name in kernels:
             return f"kept: {kernels[name]}"
         callee = re.compile(rf'@"?{re.escape(name)}"?\(')
@@ -310,15 +317,33 @@ def useful(guards, result, ir):
         if name not in functions or not beside:
             return "dropped: nothing calls the copy"
         copy = Body(functions[name], marked)
-        if not copy.vectorized(set(copy.lines)):
-            calls = sorted(set(re.findall(r"@llvm\.(mem(?:cpy|move|set))\.", functions[name])))  # the work of another pass, and most such loops are short
-            return "dropped: no kernel, and no vector loop in the copy" + (f", only {' and '.join(calls)}" if calls else "")
+        no_wrap = bool((getattr(g, "evidence", None) or {}).get("no_wrap"))
         if any(blocks is None for _, blocks in beside):
+            if not copy.vectorized(set(copy.lines)) and not no_wrap:
+                calls = sorted(set(re.findall(r"@llvm\.(mem(?:cpy|move|set))\.", functions[name])))
+                return "dropped: no kernel, and no vector loop in the copy" + (f", only {' and '.join(calls)}" if calls else "")
             return "dropped: the loop itself was not found"
-        if any(body.vectorized(blocks) for body, blocks in beside):
+        if copy.vectorized(set(copy.lines)):
+            if not any(body.vectorized(blocks) for body, blocks in beside):
+                return "kept: LLVM makes vector code of the copy, and not of the loop itself"
+            if no_wrap:
+                copy_lines = [x for b in copy.lines for x in copy.lines[b]]
+                min_beside_wraps = min(wrap32_ops(x for b in blocks for x in body.lines[b]) for body, blocks in beside)
+                if wrap32_ops(copy_lines) < min_beside_wraps:
+                    return "kept: proved 32-bit no-wrap guard eliminates index wrapping"
             return "dropped: LLVM makes vector code of the loop itself"
-        return "kept: LLVM makes vector code of the copy, and not of the loop itself"
-    return {g.params["id"]: say(fast_name(g)) for g in guards}
+        if no_wrap:
+            calls = sorted(set(re.findall(r"@llvm\.(mem(?:cpy|move|set))\.", functions[name])))
+            if not (calls and not list(copy.loops(set(copy.lines)))):
+                copy_lines = [x for b in copy.lines for x in copy.lines[b]]
+                if wide(copy_lines) and not any(wide(x for b in blocks for x in body.lines[b]) for body, blocks in beside):
+                    return "kept: proved 32-bit no-wrap guard enables vector code"
+                min_beside_wraps = min(wrap32_ops(x for b in blocks for x in body.lines[b]) for body, blocks in beside)
+                if wrap32_ops(copy_lines) < min_beside_wraps:
+                    return "kept: proved 32-bit no-wrap guard eliminates index wrapping"
+        calls = sorted(set(re.findall(r"@llvm\.(mem(?:cpy|move|set))\.", functions[name])))  # the work of another pass, and most such loops are short
+        return "dropped: no kernel, and no vector loop in the copy" + (f", only {' and '.join(calls)}" if calls else "")
+    return {g.params["id"]: say(g) for g in guards}
 
 
 def proved_guards(seen, only):

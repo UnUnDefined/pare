@@ -228,25 +228,25 @@ class Calls(unittest.TestCase):
 # -- cursors -----------------------------------------------------------------------------------------------------------------------------
 
 class Cursors(unittest.TestCase):
-    NAMES = ("EVIS_DYNOUT_COMPACT", "EVIS_DYNOUT_COPIES", "EVIS_DYNOUT_BLOCKS")
+    NAMES = ("EVIS_DYNOUT_COMPACT", "EVIS_DYNOUT_COPIES", "EVIS_DYNOUT_BLOCKS", "EVIS_DYNOUT_PARTITION")
 
     def moving(self, **env):
         with _context.environment(**{**dict.fromkeys(self.NAMES), **{f"EVIS_DYNOUT_{k}": v for k, v in env.items()}}):
             return vec.moving()
 
     def test_switches(self):
-        self.assertEqual(self.moving(), set())
-        self.assertEqual(self.moving(COMPACT=0, COPIES=0, BLOCKS=0), set())
-        self.assertEqual(self.moving(COMPACT=1), {"compact"})
-        self.assertEqual(self.moving(COPIES=1), {"expand", "copy"})
-        self.assertEqual(self.moving(BLOCKS=1), {"blocks"})
-        self.assertEqual(self.moving(COMPACT=1, COPIES=1, BLOCKS=1), {"compact", "expand", "copy", "blocks"})
-        for name in ("COMPACT", "COPIES", "BLOCKS"):
+        self.assertEqual(self.moving(), {"partition"})
+        self.assertEqual(self.moving(COMPACT=0, COPIES=0, BLOCKS=0, PARTITION=0), set())
+        self.assertEqual(self.moving(COMPACT=1, PARTITION=0), {"compact"})
+        self.assertEqual(self.moving(COPIES=1, PARTITION=0), {"expand", "copy"})
+        self.assertEqual(self.moving(BLOCKS=1, PARTITION=0), {"blocks"})
+        self.assertEqual(self.moving(COMPACT=1, COPIES=1, BLOCKS=1, PARTITION=1), {"compact", "expand", "copy", "blocks", "partition"})
+        for name in ("COMPACT", "COPIES", "BLOCKS", "PARTITION"):
             self.assertRaises(SystemExit, self.moving, **{name: "yes"})
 
     def test_nobody_is_asked(self):
         """With all of them off the planner is not even looked at"""
-        with _context.environment(**dict.fromkeys(self.NAMES)), mock.patch.object(vec, "surveyed_by", side_effect=lambda ctx, survey, family, *a, **k: [] if family == "coldexit" else self.fail(family)):
+        with _context.environment(**{k: "0" for k in self.NAMES}), mock.patch.object(vec, "surveyed_by", side_effect=lambda ctx, survey, family, *a, **k: [] if family == "coldexit" else self.fail(family)):
             self.assertEqual(vec.later(None, None, ["x"], 1), ["x"])
 
     def price(self, *copies):

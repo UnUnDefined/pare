@@ -491,8 +491,8 @@ class BuildAndSymbols(unittest.TestCase):
 
     def test_plugin_asm_matches_python_byte_for_byte(self):
         extracted = limbs_unrolled.extract_plugin_asm()
-        self.assertEqual(sorted(extracted), [4, 6, 8])
-        for n in (4, 6, 8):
+        self.assertEqual(sorted(extracted), [3, 4, 5, 6, 7, 8])
+        for n in (3, 4, 5, 6, 7, 8):
             self.assertEqual(extracted[n], limbs_unrolled.mem_kernel_asm(n))
 
     def test_comdat_leaf_kernels_emit_link_and_run_with_guard_pages(self):

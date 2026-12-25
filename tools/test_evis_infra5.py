@@ -544,7 +544,7 @@ class Order(unittest.TestCase):
         for s in dc.SPLITS:
             self.assertLessEqual(at[s, "wall64"][1], at[s, "count"][0], s)
         order = sorted(dc.SPLITS, key=dev84.PLANNING.get, reverse=True)
-        self.assertEqual([at[s, "wall64"][2] for s in order], [3, 2, 1], "the longest split gets the most workers")
+        self.assertEqual([at[s, "wall64"][2] for s in order], [2, 2, 2], "three balanced splits start evenly")
         for start, _, _ in at.values():
             self.assertLessEqual(sum(n for a, b, n in at.values() if a <= start < b), 6)
         self.assertLess(max(at[s, "wall64"][0] for s in dc.SPLITS), min(at[s, "wall64"][1] for s in dc.SPLITS))

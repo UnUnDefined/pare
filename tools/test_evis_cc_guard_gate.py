@@ -336,6 +336,22 @@ class Text(unittest.TestCase):
         self.assertEqual(sorted((sorted(x), m) for x, m in b.loops(set(b.lines))), [(["i"], True), (["i", "o"], True)])
         self.assertEqual(list(b.loops({"o"})), [])
 
+    def test_no_wrap_guard_retention(self):
+        """Proved 32-bit no-wrap guards stay when they enable SLP vectors or eliminate 32-bit wrap ops, and drop otherwise."""
+        def say_nw(text, no_wrap=1):
+            guards = [SimpleNamespace(params={"id": "f#0"}, evidence={"no_wrap": no_wrap})]
+            f = place("text") / f"{self.id()}_{no_wrap}_{abs(hash(text))}.ll"
+            f.write_text(text + MARKS)
+            return cc.useful(guards, SimpleNamespace(accepted=[]), f)["f#0"]
+
+        wrap_slow = "slow:\n  %z = zext i32 %i to i64\n  %x = load float, ptr %p, align 4\n  br i1 %c, label %end, label %slow, !llvm.loop !3\n"
+        clean_scalar = "l:\n  %x = load float, ptr %p, align 4\n  br i1 %c, label %done, label %l, !llvm.loop !3\n"
+        slp_vec = loop("l", "done", "<4 x float>", 3)
+        self.assertIn("eliminates index wrapping", say_nw(caller(wrap_slow) + copy(clean_scalar), no_wrap=1))
+        self.assertIn("enables vector code", say_nw(caller(SCALAR) + copy(slp_vec), no_wrap=1))
+        self.assertTrue(say_nw(caller(SCALAR) + copy(clean_scalar), no_wrap=1).startswith("dropped"))
+        self.assertTrue(say_nw(caller(wrap_slow) + copy(clean_scalar), no_wrap=0).startswith("dropped"))
+
 
 # -- running it ---------------------------------------------------------------------------------------------------------------
 

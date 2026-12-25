@@ -1026,7 +1026,7 @@ def assembled(text, names):
             (d / "one.ld").write_text("SECTIONS { .text 0 : SUBALIGN(32) { *(.text.%s) *(.rodata*) } /DISCARD/ : { *(*) } }" % n)
             machine.run("ld", "--unresolved-symbols=ignore-all", "-T", d / "one.ld", "-e", n, d / "k.o", "-o", d / "k.elf")  # calls like memset are refused by symbolic exec
             machine.run("objcopy", "-O", "binary", "--only-section=.text", d / "k.elf", d / "k.bin")
-            out[n] = (d / "k.bin").read_bytes()
+            out[n] = machine.strip_unreferenced_rodata((d / "k.bin").read_bytes())
     return out
 
 

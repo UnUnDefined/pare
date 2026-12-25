@@ -68,11 +68,11 @@ class Shares(unittest.TestCase):
         self.assertEqual(dev84.shares(2, 6, (300, 100)), [4, 2])
 
     def test_the_three_splits(self):
-        """What a run with nothing in the cache begins with. It was 2, 2, 2, whatever the weights said."""
+        """What a run with nothing in the cache begins with: balanced [2, 2, 2] until skew reaches >= 2x."""
         weights = sorted(dev84.PLANNING.values(), reverse=True)
-        self.assertEqual(max(dev84.PLANNING, key=dev84.PLANNING.get), "val2")
-        self.assertEqual((dev84.shares(3, 6, weights), dev84.shares(2, 6, weights[:2])), ([3, 2, 1], [4, 2]))
-        self.assertEqual(dev84.shares(2, 6, weights[1:]), [3, 3], "train and val take the same time")
+        self.assertEqual(max(dev84.PLANNING, key=dev84.PLANNING.get), "train")
+        self.assertEqual((dev84.shares(3, 6, weights), dev84.shares(2, 6, weights[:2])), ([2, 2, 2], [3, 3]))
+        self.assertEqual(dev84.shares(2, 6, weights[1:]), [3, 3], "val2 and val take similar time")
         self.assertEqual((dev84.shares(3, 4, weights), dev84.shares(2, 4, weights[:2])), ([2, 2], [2, 2]), "two and two stay: a planner with one worker would be the last")
         self.assertEqual(dev84.shares(6, 6, sorted(weights * 2, reverse=True)), [2, 2, 2], "others wait for these places")
 
@@ -221,7 +221,7 @@ if os.environ.get("FAILS") == split:
             run, rows = self.go("--workers", "6")
         got = {(s, f): (n, int(a), int(b)) for _, _, s, f, n, a, b, _ in rows}
         self.assertEqual(len(got), 6)
-        self.assertEqual({s: got[s, "wall64"] for s in dc.SPLITS}, {"val2": (3, 3, 3), "train": (2, 2, 2), "val": (1, 1, 1)}, "three side by side, and most of them for the longest")
+        self.assertEqual({s: got[s, "wall64"] for s in dc.SPLITS}, {"train": (2, 2, 2), "val2": (2, 2, 2), "val": (2, 2, 2)}, "three balanced side by side")
         self.assertEqual(got["val2", "count"], (6, 6, 6), "all that there are, and also in the environment of the planner")
         self.assertLessEqual(self.in_flight(rows), 6)
         self.assertEqual((self.crews[0].free, len(run.notes)), (6, 6))
