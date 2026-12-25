@@ -79,29 +79,96 @@ def compiler(source):
     return clang() / "bin" / ("clang" if Path(source).suffix == ".c" else "clang++")
 
 
-def raw(source, out, flags=FLAGS):
-    """The IR of the front end for -O3, before any optimization. rustc writes "+64bit" into the features of every x86-64 function and
-    the kernels ask for it. clang takes it for granted, so it is said here."""
-    run(compiler(source), "-O3", *flags, "-Xclang", "-target-feature", "-Xclang", "+64bit", "-Xclang", "-disable-llvm-passes", "-emit-llvm", "-S", source, "-o", out)
+def relocation_model(flags=()):
+    """Clang's relocation model on Linux x86-64: PIE/PIC by default, static only when explicitly disabled last."""
+    model = "pic"
+    for f in flags:
+        if f in ("-fPIC", "-fpic", "-fPIE", "-fpie"):
+            model = "pic"
+        elif f in ("-fno-PIC", "-fno-pic", "-fno-PIE", "-fno-pie"):
+            model = "static"
+    return model
+
+
+def opt_flags(flags=(), *, preserve_ll=True):
+    """opt flags matching Clang's middle-end settings plus use-list order preservation for byte-identical untouched codegen.
+    Set preserve_ll=False when writing bitcode (use -preserve-bc-uselistorder) or text IR whose moduleDigest must match
+    plain `opt` without -preserve-ll-uselistorder (LLVM's AsmWriter includes uselistorder in Module::print when enabled)."""
+    out = [f"-relocation-model={relocation_model(flags)}"]
+    if preserve_ll:
+        out.append("-preserve-ll-uselistorder")
+    vec, slp, unroll = True, True, True
+    for f in flags:
+        if f == "-fvectorize":
+            vec = True
+        elif f == "-fno-vectorize":
+            vec = False
+        elif f == "-fslp-vectorize":
+            slp = True
+        elif f == "-fno-slp-vectorize":
+            slp = False
+        elif f == "-funroll-loops":
+            unroll = True
+        elif f == "-fno-unroll-loops":
+            unroll = False
+    if not vec:
+        out.append("-vectorize-loops=false")
+    if not slp:
+        out.append("-vectorize-slp=false")
+    if not unroll:
+        out.append("-disable-loop-unrolling")
     return out
 
 
-def opt(ir, out, *, load=False, passes="default<O3>", **env):
+def llc_flags(flags=None, level="3", default_function_sections=True):
+    """llc flags matching Clang's backend settings (keeping legacy -function-sections by default for pare_clang callers)."""
+    reloc = relocation_model(flags or ())
+    fn_sec, data_sec = default_function_sections, False
+    for f in (flags or ()):
+        if f == "-ffunction-sections":
+            fn_sec = True
+        elif f == "-fno-function-sections":
+            fn_sec = False
+        elif f == "-fdata-sections":
+            data_sec = True
+        elif f == "-fno-data-sections":
+            data_sec = False
+    out = [f"-O{level}", f"-relocation-model={reloc}"]
+    if fn_sec:
+        out.append("-function-sections")
+    if data_sec:
+        out.append("-data-sections")
+    return out
+
+
+def raw(source, out, flags=FLAGS, level="3"):
+    """The IR of the front end for -O<level>, before any optimization. rustc writes "+64bit" into the features of every x86-64 function and
+    the kernels ask for it. clang takes it for granted, so it is said here. Preserve use-list order and value names so round-tripping
+    through text IR matches Clang's in-process pipeline (and keeps blockaddress labels named for LLParser)."""
+    run(compiler(source), f"-O{level}", *flags, "-Xclang", "-target-feature", "-Xclang", "+64bit", "-Xclang", "-disable-llvm-passes",
+        "-Xclang", "-emit-llvm-uselists", "-fno-discard-value-names", "-emit-llvm", "-S", source, "-o", out)
+    return out
+
+
+def opt(ir, out, *, load=False, passes="default<O3>", flags=(), **env):
     """Run the pipeline once. libevis.so orders the guard before contracts and lowering."""
-    flags = [f"-load-pass-plugin={plugin()}"] if load else []
-    return run(llvm() / "opt", *flags, f"-passes={passes}", "-S", ir, "-o", out, **env)
+    extra = [f"-load-pass-plugin={plugin()}"] if load else []
+    bitcode = str(out).endswith(".bc")
+    fmt = ["-preserve-bc-uselistorder"] if bitcode else ["-S"]
+    return run(llvm() / "opt", *extra, f"-passes={passes}", *opt_flags(flags, preserve_ll=not bitcode), *fmt, ir, "-o", out, **env)
 
 
-def llc(ir, out):
-    run(llvm() / "llc", "-O3", "-relocation-model=pic", "-function-sections", "-filetype=" + ("asm" if str(out).endswith(".s") else "obj"), ir, "-o", out)
+def llc(ir, out, flags=None, level="3", default_function_sections=True):
+    run(llvm() / "llc", *llc_flags(flags, level, default_function_sections=default_function_sections),
+        "-filetype=" + ("asm" if str(out).endswith(".s") else "obj"), ir, "-o", out)
     return out
 
 
-def plain(source, work, flags=FLAGS):
+def plain(source, work, flags=FLAGS, level="3"):
     """The control: the same detour without any plugin."""
-    ir = raw(source, work / "raw.ll", flags)
-    opt(ir, work / "plain.ll")
-    return llc(work / "plain.ll", work / "plain.o")
+    ir = raw(source, work / "raw.ll", flags, level=level)
+    opt(ir, work / "plain.ll", passes=f"default<O{level}>", flags=flags)
+    return llc(work / "plain.ll", work / "plain.o", flags=flags, level=level)
 
 
 def folder(path):
@@ -134,7 +201,7 @@ def compile_file(source, work, flags=FLAGS, scans=False, guard=True, every=False
     more = {"PARE_GUARD_ALL": "1"} if every else {}
     log = work / "guard.jsonl"
     log.unlink(missing_ok=True)
-    opt(ir, work / "draft.ll", load=True, PARE_GUARD_DRAFT=drafts, PARE_GUARD_LOG=log, **more, **contract_env(first))
+    opt(ir, work / "draft.ll", load=True, flags=flags, PARE_GUARD_DRAFT=drafts, PARE_GUARD_LOG=log, **more, **contract_env(first))
     said = {x["loop"]: x for x in lines(log) if "loop" in x}
     clock("opt with drafts")
     found = sorted(drafts.glob("*.json"))
@@ -149,7 +216,7 @@ def compile_file(source, work, flags=FLAGS, scans=False, guard=True, every=False
     # B: the same with the proved guards
     second, survey = folder(work / "contracts-b"), folder(work / "survey")
     log.unlink(missing_ok=True)
-    opt(ir, work / "survey.ll", load=True, PARE_GUARD_LOG=log, PARE_X86_SURVEY=survey, **use, **contract_env(second))
+    opt(ir, work / "survey.ll", load=True, flags=flags, PARE_GUARD_LOG=log, PARE_X86_SURVEY=survey, **use, **contract_env(second))
     finished = [x["loop"] for x in lines(log) if x["action"] == "guarded"]
     if sorted(finished) != sorted(proved):
         raise Failed(f"proved {sorted(proved)}, but the plugin guarded {sorted(finished)}: {lines(log)[:3]}")
@@ -163,8 +230,8 @@ def compile_file(source, work, flags=FLAGS, scans=False, guard=True, every=False
     # C: both plans, no contracts
     done = work / "x86.jsonl"
     done.unlink(missing_ok=True)
-    opt(ir, work / "pare.ll", load=True, PARE_X86_PLAN=work / "x86_plan.json", PARE_X86_LOG=done, **use)
-    llc(work / "pare.ll", work / "pare.o")
+    opt(ir, work / "pare.ll", load=True, flags=flags, PARE_X86_PLAN=work / "x86_plan.json", PARE_X86_LOG=done, **use)
+    llc(work / "pare.ll", work / "pare.o", flags=flags)
     clock("opt and llc")
     report = {"source": str(source), "flags": list(flags), "object": str(work / "pare.o"), "guards": proved, "guards_refused": refused,
               "guards_not_drafted": {k: x["why"] for k, x in said.items() if x["action"] == "skipped"},

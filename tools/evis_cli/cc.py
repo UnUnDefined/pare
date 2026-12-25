@@ -101,8 +101,11 @@ def with_libevis(source, flags, level, work, back):
     every = {"EVIS_CLANG_GUARD_ALL": "1" if os.environ.get("EVIS_CLANG_GUARD_ALL") == "1" else "0"}  # it decides which loops are drafted, so all steps get the same
     late = {"EVIS_PIPELINE_HOOK": LATE} if hook_for(source) == LATE else {}
 
-    def opt(out, **env):
-        command = [old.llvm() / "opt", f"-load-pass-plugin={back.so}", f"-passes=default<O{level}>", "-S", work / "raw.ll", "-o", out]
+    def opt(out, *, bitcode=False, **env):
+        # Preserve use-list order via bitcode on the final llc handoff without enabling -preserve-ll-uselistorder
+        # (which alters LLVM's Module::print output and therefore FunctionFingerprint::moduleDigest).
+        fmt = ["-preserve-bc-uselistorder"] if bitcode else ["-S"]
+        command = [old.llvm() / "opt", f"-load-pass-plugin={back.so}", f"-passes=default<O{level}>", *old.opt_flags(flags, preserve_ll=False), *fmt, work / "raw.ll", "-o", out]
         r = subprocess.run([str(x) for x in command], env=driver.clean(**env), capture_output=True, text=True, stdin=subprocess.DEVNULL)
         if r.returncode:
             raise driver.Failed(f"opt with {back.so.name} failed: {r.stderr[-600:]}")
@@ -120,7 +123,7 @@ def with_libevis(source, flags, level, work, back):
         """(the plan that lies in `work`, what the arbiter said)"""
         result = arbiter.arbitrate(found)
         return arbiter.write(work / "evis_plan.json", result, *back.digests(), plan_schema.read_key()), result
-    old.raw(source.resolve(), work / "raw.ll", flags)
+    old.raw(source.resolve(), work / "raw.ll", flags, level=level)
     guards, seen = [], None
     if driver.engines() & {"all", "clang_guard"}:
         first = look("draft", EVIS_CLANG_GUARD="draft", **every)  # always described at EARLY: a proof is about the blocks at the place where the drafts are made
@@ -149,8 +152,10 @@ def with_libevis(source, flags, level, work, back):
     made, result = planned(found)
     if not plan_schema.entries_of(made):
         return None
-    opt(work / "won.ll", **back.apply_env(work, result), **every, **late)
-    return old.llc(work / "won.ll", work / "won.o"), made, back.log(work)
+    opt(work / "won.bc", bitcode=True, **back.apply_env(work, result), **every, **late)
+    if os.environ.get("EVIS_KEEP"):
+        old.run(old.llvm() / "llvm-dis", work / "won.bc", "-o", work / "won.ll")
+    return old.llc(work / "won.bc", work / "won.o", flags=flags, level=level, default_function_sections=False), made, back.log(work)
 
 
 @contextlib.contextmanager
