@@ -905,7 +905,7 @@ def entrance_queries(turn, spec, body, lanes):
     use_strided = is_sparse(turn) or any(s["stride"] < 0 for s in turn.streams)
     mod = strided_proofs._far if limit == strided_proofs.FAR else proofs
     for name, q in mod.entrance_queries(turns.Turn(d), head, body, True, left):
-        if use_strided and name.startswith("inside "):
+        if use_strided and name.startswith(("inside ", "inside:")):
             continue
         what, *which = name.split()
         yield name, about(q, turn, known, [areas[int(k)] for k in which]) if what == "apart" else q

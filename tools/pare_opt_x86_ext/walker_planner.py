@@ -235,6 +235,7 @@ def considered(found, x, turn, codes, force, blackboards):
         if why := walker_turn.refused(t):
             return why, None, None
         blocks = [b for b in turn["blocks"] if isinstance(b, dict) and b["lanes"] in walker_turn.lanes_of(t)]
+        idle = force is None and not t.folds and not any("cursor" in o for o in t.d["outs"]) and planner.idle(t, x["steps"])
         choice = width(t, x["steps"], blocks, codes, force, bool(x.get("again", False)), found[0] if len(found) == 1 else None)
     except (proofs.solver.Reject, ValueError, KeyError, IndexError, TypeError) as e:  # a survey that is not as it should be is no reason to do without all other loops
         return f"error {e!r}"[:200], None, None
@@ -244,6 +245,8 @@ def considered(found, x, turn, codes, force, blackboards):
         return "no single contract", None, None
     if why := planner.promised(found[0], blackboards):
         return why, None, None
+    if idle:
+        return "only moves or fills, in few steps", None, None
     if choice is None:
         return "not cheaper" if blocks else f"no block: {next((b for b in turn['blocks'] if isinstance(b, str)), 'none of a size that can be proved')}", None, None
     return "", *choice
