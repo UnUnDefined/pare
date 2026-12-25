@@ -4,7 +4,6 @@
 with the same content has the same regions. The contracts themselves stay on disk until a worker needs them.
 """
 import collections
-import functools
 import hashlib
 import json
 import sys
@@ -57,6 +56,7 @@ class Corpus:
         """`jobs`: every distinct contract of these kinds, `copies`: how often each of them was written, `regions`: how many
         there are of these kinds, usable or not. Without `fast` the guarded ones are left out."""
         self.places, self.final, self.copies, self.regions, self.jobs = {}, {}, collections.Counter(), 0, []
+        self.digests, self.levels = {}, {}  # Entry -> what `deep` and `level` say
         for crate, file, regions, final in looked:
             for module, function, how in final:
                 self.final[file, module, function] = how
@@ -91,12 +91,14 @@ class Corpus:
                     stack.append(x)
         return out
 
-    @functools.lru_cache(None)
-    def deep(self, e, above=()):
+    def deep(self, e):
         """What `RegionContract.deep` is for this region."""
-        return region.deep_digest(e.key, {name: "missing" if x is None else "itself" if name in above else self.deep(x, (*above, e.region)) for name, x in self.children(e)})
+        if e not in self.digests:
+            self.digests[e] = region.from_below(e, self.children, lambda x: x.region, lambda x, parts: region.deep_digest(x.key, parts))
+        return self.digests[e]
 
-    @functools.lru_cache(None)
-    def level(self, e, above=()):
+    def level(self, e):
         """0 for a region that runs no other, else one more than the highest of those."""
-        return max((1 + self.level(x, (*above, e.region)) for name, x in self.children(e) if x is not None and name not in above), default=0)
+        if e not in self.levels:
+            self.levels[e] = region.from_below(e, self.children, lambda x: x.region, lambda x, parts: max((1 + n for n in parts.values() if type(n) is int), default=0))
+        return self.levels[e]

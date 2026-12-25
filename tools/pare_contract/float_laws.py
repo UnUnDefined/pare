@@ -70,6 +70,9 @@ FORMAT = {16: (5, 11), 32: (8, 24), 64: (11, 53)}  # bits of the exponent, preci
 
 SIGN = {"fneg", "fabs", "copysign"}  # copy bits, NaN or not
 CHOOSE = {"minnum", "maxnum", "minimum", "maximum", "minimumnum", "maximumnum"}
+FEW = 8  # nodes that a formula is compared with where none has the very same operands
+OPEN = {"fmuladd", "minnum", "maxnum"}  # LLVM may carry these out in more than one way, and each instruction in another one: rounded once or twice,
+# which of two zeros, whether a signaling NaN wins. So two of them with the same operands need not give the same, see `may`
 TO_INT = {"fptosi", "fptoui", "fptosi_sat", "fptoui_sat"}
 ROUND = set(schema.IEEE) - SIGN - CHOOSE - {"fcmp"}  # these become unknown functions in the first question
 NEVER_EXACT = {"frem"}  # SMT-LIB's fp.rem rounds the quotient to nearest, frem cuts it off: always an unknown function
@@ -290,6 +293,7 @@ class OnBitwuzla:
         self.memo, self.inputs, self.count, self.functions, self.formulas = {}, {}, 0, {}, {}
         self.side, self.inside = {}, {}  # id of a term -> what is known about it, id of a term -> the terms it is made of
         self.shared = {}  # see `where`
+        self.who, self.takers = None, {}  # the node that is being computed, and (operator, width) -> the nodes with it, see `may`
 
     # terms
     def mk(self, kind, *a, i=()):
@@ -462,10 +466,13 @@ class OnBitwuzla:
             else:
                 a = [self.memo[k] for k in n["a"]]
                 exact = self.exact is True or j in self.exact
+                self.who = j
                 try:
                     self.memo[j] = self.compute(n["op"], n["w"], a, n.get("pred"), exact)
                 except NotImplementedError:
                     self.memo[j] = self.of_bits(n["w"], self.unknown(n["w"]), *a)
+                finally:
+                    self.who = None
             stack.pop()
         return self.memo[i]
 
@@ -591,6 +598,22 @@ class OnBitwuzla:
             self.functions[name] = self.t.mk_const(self.t.mk_fun_sort([x.sort() for x in a], result), name)
         return self.mk(K.APPLY, self.functions[name], *a)
 
+    def may(self, name, op, w, x, result):
+        """An unknown function that stands for what is open about an operation (see OPEN): each node has one of its own. A formula says what
+        nodes give, so it goes with the node that has the same operands. One that no node has can go either way."""
+        if self.who is not None:
+            return self.function(f"{name}@{self.who}", x, result)
+        r = self.function(name, x, result)
+        if (op, w) not in self.takers:
+            self.takers[op, w] = [(j, [self.number(self.node(k)) for k in n["a"]]) for j, n in enumerate(self.nodes) if (n["op"], n["w"]) == (op, w)]
+        some = self.takers[op, w]
+        for j, y in some:
+            if all(p.id() == q.id() for p, q in zip(x, y)):
+                return self.function(f"{name}@{j}", x, result)
+        for j, y in reversed(some[:FEW]):
+            r = self.mk(K.ITE, self.mk(K.AND, *(self.mk(K.EQUAL, p, q) for p, q in zip(x, y))), self.function(f"{name}@{j}", x, result), r)
+        return r
+
     def ieee(self, op, w, a, pred, exact):
         if op == "fcmp":
             x, y = self.number(a[0]), self.number(a[1])
@@ -637,7 +660,7 @@ class OnBitwuzla:
             if self.lemmas > 1 and op in ("fadd", "fsub", "fmul", "fdiv", "fma"):
                 op, x, flip = self.normal(op, w, a)
                 name = f"{op}.{w}.{w}"
-            r = self.function(name, x, result)
+            r = self.may(name, op, w, x, result) if op in OPEN else self.function(name, x, result)
             if self.lemmas:
                 self.classify(op, w, x, r)
             r = self.mk(K.FP_NEG, r) if flip else r
@@ -646,7 +669,7 @@ class OnBitwuzla:
         elif op in self.ROUNDED:
             r = self.mk(self.ROUNDED[op], self.rm(), *x)
         elif op == "fmuladd":  # one rounding or two, nobody says which
-            once = self.function("fused?" + name, x, self.t.mk_bool_sort())
+            once = self.may("fused?" + name, op, w, x, self.t.mk_bool_sort())
             r = self.mk(K.ITE, once, self.mk(K.FP_FMA, self.rm(), *x), self.mk(K.FP_ADD, self.rm(), self.mk(K.FP_MUL, self.rm(), x[0], x[1]), x[2]))
         elif op in self.NEAREST:
             r = self.mk(K.FP_RTI, self.rm(self.NEAREST[op]), x[0])
@@ -734,14 +757,14 @@ class OnBitwuzla:
         # equal numbers are the same number, or two zeros: then the sign decides
         first = self.mk(K.FP_IS_NEG if op.startswith("min") else K.FP_IS_POS, x)
         if op in ("minnum", "maxnum"):  # either zero
-            first = self.function(f"{op}.zero.{w}", [x, y], self.t.mk_bool_sort())
+            first = self.may(f"{op}.zero.{w}", op, w, [x, y], self.t.mk_bool_sort())
         r = self.mk(K.ITE, self.mk(less, x, y), x, self.mk(K.ITE, self.mk(less, y, x), y, self.mk(K.ITE, first, x, y)))
         nan = self.t.mk_fp_nan(self.t.mk_fp_sort(*FORMAT[w]))
         if op in ("minimum", "maximum"):
             return self.mk(K.ITE, self.mk(K.OR, nx, ny), nan, r)
         one_nan = self.mk(K.ITE, nx, y, x)
         if op in ("minnum", "maxnum"):  # with a signaling NaN the result may be a NaN as well
-            one_nan = self.mk(K.ITE, self.function(f"{op}.nan.{w}", [x, y], self.t.mk_bool_sort()), one_nan, nan)
+            one_nan = self.mk(K.ITE, self.may(f"{op}.nan.{w}", op, w, [x, y], self.t.mk_bool_sort()), one_nan, nan)
         return self.mk(K.ITE, self.mk(K.OR, nx, ny), one_nan, r)
 
     # questions
@@ -897,6 +920,7 @@ class OnZ3:
         self.lemmas, self.used, self.agnostic = lemmas, set(), False
         self.native, self.opposite = {}, {}  # id of a pattern -> (pattern, its term), id of a value -> (value, the one with the other sign)
         self.shared = {}  # see `where`
+        self.mine, self.alike = None, {}  # the node whose meaning is worked out, and (operator, width) -> the nodes with it: see `left_open`
 
     # patterns
     @staticmethod
@@ -1078,10 +1102,13 @@ class OnZ3:
             own = op in ("undef", "call_exit", "call_out", "loopout", "freeze")  # one of its own for each node
             name = f"{op}{j}" if own else f"{op}{n.get('x', '')}"
             return self.names.get(name, None) if name in self.names else self.symbol(w, name), None, False
+        self.mine = j
         try:
             return self.apply(op, w, a, n.get("pred"), self.exact is True or j in self.exact)
         except NotImplementedError:
             return self.symbol(w), None, any(x[2] for x in a)
+        finally:
+            self.mine = None
 
     def formula(self, f, acc=None):
         key = id(f), None if acc is None else id(acc)
@@ -1263,19 +1290,36 @@ class OnZ3:
     def unknown(self, name, a, result):
         return z3.Function(name, *(x.sort() for x in a), result)(*a)
 
+    def left_open(self, name, op, a, result):
+        """What LLVM decides anew for each instruction (OPEN), as `OnBitwuzla.may`: a function that belongs to the node. Outside of any node
+        it is the one of the first node that was given these operands."""
+        if self.mine is not None:
+            return self.unknown(f"{name}@{self.mine}", a, result)
+        key = op, a[0].size()
+        if key not in self.alike:
+            nodes = self.contract["body"]["nodes"] if self.contract else ()
+            self.alike[key] = [(j, [self.read(self.node(k)) for k in n["a"]]) for j, n in enumerate(nodes) if (n["op"], n["w"]) == key]
+        for j, given in self.alike[key]:
+            if all(x.eq(y) for x, y in zip(a, given)):
+                return self.unknown(f"{name}@{j}", a, result)
+        out = self.unknown(name, a, result)
+        for j, given in self.alike[key][:FEW][::-1]:
+            out = z3.If(z3.And(*[x == y for x, y in zip(a, given)]), self.unknown(f"{name}@{j}", a, result), out)
+        return out
+
     def extreme(self, op, x, y):
         w, small = x.size(), op.startswith("min")
         nan = z3.BitVecVal(self.layout(w)[2], w)
         x_first = self.below(x, y) if small else self.below(y, x)
         y_first = self.below(y, x) if small else self.below(x, y)
-        tie = self.unknown(f"{op}.zero", [x, y], z3.BoolSort()) if op in ("minnum", "maxnum") else self.negative(x) == z3.BoolVal(small)
+        tie = self.left_open(f"{op}.zero", op, [x, y], z3.BoolSort()) if op in ("minnum", "maxnum") else self.negative(x) == z3.BoolVal(small)
         r = z3.If(x_first, x, z3.If(y_first, y, z3.If(tie, x, y)))
         some = z3.Or(self.is_nan(x), self.is_nan(y))
         if op in ("minimum", "maximum"):
             return z3.If(some, nan, r)
         other = z3.If(self.is_nan(x), y, x)
         if op in ("minnum", "maxnum"):
-            other = z3.If(self.unknown(f"{op}.nan", [x, y], z3.BoolSort()), other, nan)
+            other = z3.If(self.left_open(f"{op}.nan", op, [x, y], z3.BoolSort()), other, nan)
         return z3.If(some, other, r)
 
     def rounded(self, op, w, values, exact):
@@ -1287,7 +1331,7 @@ class OnZ3:
             flip = False
             if self.lemmas > 1 and op in ("fadd", "fsub", "fmul", "fdiv", "fma"):
                 op, x, flip = self.one_spelling(op, w, values)
-            r = self.unknown(f"{op}.{got}.{w}", x, z3.BitVecSort(w))
+            r = self.left_open(f"{op}.{got}.{w}", op, x, z3.BitVecSort(w)) if op in OPEN else self.unknown(f"{op}.{got}.{w}", x, z3.BitVecSort(w))
             if op in TO_INT:
                 return r
             if whole:  # the only thing known about it here: it is no NaN
@@ -1307,7 +1351,7 @@ class OnZ3:
             if op in ("fpext", "fptrunc"):
                 r = z3.fpFPToFP(near, v[0], into)
             elif op == "fmuladd":
-                once = self.unknown("fused?", x, z3.BoolSort())
+                once = self.left_open("fused?", op, x, z3.BoolSort())
                 r = z3.If(once, z3.fpFMA(near, *v), z3.fpAdd(near, z3.fpMul(near, v[0], v[1]), v[2]))
             elif op in ("ffloor", "fceil", "ftrunc", "fround", "froundeven"):
                 r = z3.fpRoundToIntegral({"ffloor": z3.RTN(), "fceil": z3.RTP(), "ftrunc": z3.RTZ(), "fround": z3.RNA(), "froundeven": near}[op], v[0])
