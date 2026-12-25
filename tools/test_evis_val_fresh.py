@@ -22,7 +22,7 @@ import threading
 import time
 import tomllib
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -304,7 +304,7 @@ totals: 100
 
 class Workers(unittest.TestCase):
     def test_split(self):
-        self.assertEqual({n: vf.split(n) for n in (1, 2, 3, 4, 6, 8, 12)}, {1: (1, 1), 2: (1, 2), 3: (1, 3), 4: (2, 2), 6: (2, 3), 8: (2, 4), 12: (3, 4)}, "cargo: nobody knows what is still to come")
+        self.assertEqual({n: vf.split(n) for n in (1, 2, 3, 4, 6, 8, 12)}, {1: (1, 1), 2: (1, 2), 3: (1, 2), 4: (2, 2), 6: (3, 2), 8: (4, 2), 12: (6, 2)}, "cargo: nobody knows what is still to come")
         self.assertEqual([vf.split(6, n) for n in (1, 2, 4, 6, 100)], [(1, 6), (2, 3), (4, 1), (6, 1), (6, 1)], "so many files")
         self.assertEqual((vf.split(0), vf.split(0, 0)), ((1, 1), (1, 1)))
 
@@ -315,6 +315,200 @@ class Workers(unittest.TestCase):
                 self.assertGreaterEqual(min(at_once, each), 1)
                 self.assertLessEqual(at_once * each, workers)
                 self.assertLessEqual(at_once, jobs or workers)
+
+    def test_rust_and_cc_lanes(self):
+        rows = {"a": {"lang": "rust"}, "b": {"lang": "rust"}, "c": {"lang": "cpp"}}
+        flavours = ("count", "wall")
+        for workers, cc_first in ((2, False), (5, True), (6, False), (6, True), (9, True)):
+            with self.subTest(workers=workers, cc_first=cc_first):
+                both = threading.Barrier(2, timeout=5)
+                done, wall = threading.Event(), threading.Event()
+                budgets = []
+
+                class Lane(ThreadPoolExecutor):
+                    def submit(self, *args, **kwargs):
+                        future = super().submit(*args, **kwargs)
+                        future.add_done_callback(lambda _: done.set())
+                        return future
+
+                def cc_lane(cc_rows, fs, plugin, budget):
+                    self.assertEqual((list(cc_rows), fs, plugin), (["c"], flavours, "so"))
+                    self.assertEqual(budget, max(1, workers // 3))
+                    both.wait()
+                    if not cc_first:
+                        self.assertTrue(wall.wait(5))
+                    return {("c", f): object() for f in fs}
+
+                def rust(flavour, plugin, budget):
+                    budgets.append((flavour, budget))
+                    if flavour == "count":
+                        both.wait()
+                        if cc_first:
+                            self.assertTrue(done.wait(5))
+                    else:
+                        wall.set()
+                    return object()
+
+                with mock.patch.multiple(vf, ThreadPoolExecutor=Lane, rust_program=rust, cc_programs=cc_lane):
+                    made = vf.programs(rows, flavours, "so", workers)
+                rust_w = workers - max(1, workers // 3)
+                self.assertEqual(budgets, [("count", rust_w), ("wall", workers if cc_first else rust_w)])
+                self.assertEqual(list(made), [(n, f) for f in flavours for n in rows])
+                self.assertIs(made["a", "count"], made["b", "count"])
+
+    def test_one_lane(self):
+        rust, cc = {"r": {"lang": "rust"}}, {"c": {"lang": "c"}}
+        for rows, workers in ((rust, 6), (cc, 6), (rust | cc, 1)):
+            seen = []
+
+            def cargo(f, plugin, w):
+                seen.append(("rust", w))
+
+            def files(rows, flavours, plugin, w):
+                seen.append(("cc", w))
+                return {("c", "count"): None}
+
+            with mock.patch.multiple(vf, rust_program=cargo, cc_programs=files, ThreadPoolExecutor=mock.Mock(side_effect=AssertionError)):
+                vf.programs(rows, ("count",), workers=workers)
+            self.assertEqual(seen, [("rust" if n == "r" else "cc", workers) for n in rows])
+
+
+class Compilation(unittest.TestCase):
+    """Real cache entries and link manifests, with compilers replaced by recorders."""
+
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name, size in (("tiny.c", 1), ("mid.cpp", 20), ("large.c", 100)):
+            (self.home / name).write_bytes(b"x" * size)
+        base = dict(flags=[], include=[], harness=[], sha256="abc")
+        self.rows = {"a": dict(base, lang="c", sources=["tiny.c", "large.c"]), "b": dict(base, lang="cpp", sources=["mid.cpp"])}
+        self.events = []
+        self.enterContext(mock.patch.multiple(vf, cache=lambda: self.home / "cache", archive=lambda row: self.home,
+                                              versions=dict, evis_key=str, run=self.compile))
+        self.enterContext(mock.patch.object(vf.Program, "link", self.link))
+
+    def compile(self, args, cwd, env):
+        self.events.append((Path(args[-3]).name, cwd.name.split("-")[1], int(env["EVIS_WORKERS"])))
+        Path(args[-1]).touch()
+        return argparse.Namespace(stderr="evis: made a file")
+
+    def link(self, out):
+        self.events.append(("link", out.parent.parent.name, out.parent.name.split("-")[1]))
+        out.touch()
+
+    def test_flat_lpt_and_cache(self):
+        args = self.rows, ("wall", "count"), "so"
+        made = vf.cc_programs(*args, 1, self.home)
+        self.assertEqual(self.events, [
+            ("large.c", "count", 1), ("large.c", "wall", 1),
+            ("mid.cpp", "count", 1), ("link", "b", "count"),
+            ("mid.cpp", "wall", 1), ("link", "b", "wall"),
+            ("tiny.c", "count", 1), ("link", "a", "count"),
+            ("tiny.c", "wall", 1), ("link", "a", "wall")])
+        keep = made["a", "wall"].folder / "keep/args"
+        self.assertEqual(keep.read_text().splitlines()[1:3], ["@KEEP@/00-tiny.o", "@KEEP@/01-large.o"])
+        self.assertEqual(len(made["a", "wall"].about()["said"]), 2)
+        self.events.clear()
+        (made["b", "wall"].folder / ".ready").unlink()
+        again = vf.cc_programs(*args, 6, self.home)
+        self.assertEqual(self.events, [("mid.cpp", "wall", 6), ("link", "b", "wall")])
+        for k, p in made.items():
+            self.assertEqual(p.folder, again[k].folder)
+            self.assertTrue((p.folder / ".ready").exists())
+
+    def test_one_pool_across_workloads_and_flavours(self):
+        # All three files of each flavour must be running together, even though no single program has six files.
+        together = threading.Barrier(6, timeout=5)
+
+        def compile(*args, **kwargs):
+            result = self.compile(*args, **kwargs)
+            together.wait()
+            return result
+
+        with mock.patch.object(vf, "run", compile), mock.patch.object(vf, "ThreadPoolExecutor", wraps=ThreadPoolExecutor) as pool:
+            vf.programs(self.rows, ("count", "wall"), "so", 6)
+        pool.assert_called_once_with(6)
+        self.assertEqual([e[2] for e in self.events[:6]], [1] * 6)
+        self.assertEqual(sum(e[0] == "link" for e in self.events), 4)
+
+    def test_workers_as_the_queue_drains(self):
+        # Finish each task immediately so every drop in the number of outstanding files is observable.
+        class Immediate(ThreadPoolExecutor):
+            def submit(self, fn, *args):
+                future = Future()
+                future.set_result(fn(*args))
+                return future
+
+        with mock.patch.object(vf, "ThreadPoolExecutor", Immediate):
+            vf.cc_programs(self.rows | {"c": self.rows["b"]}, ("count", "wall"), "so", 6, self.home)
+        self.assertEqual([e[2] for e in self.events if e[0] != "link"], [1, 1, 1, 1, 1, 2, 3, 6])
+
+    def test_compile_failure_is_retried(self):
+        with mock.patch.object(vf, "run", side_effect=vf.Failed("bad source")) as run, self.assertRaisesRegex(vf.Failed, "bad source"):
+            vf.cc_programs(self.rows, ("count", "wall"), "so", 2, self.home)
+        self.assertLessEqual(run.call_count, 2)
+        self.assertFalse(list((self.home / "cache/build").rglob(".ready")))
+        vf.cc_program("a", self.rows["a"], "count", "so", 6, self.home)
+        self.assertCountEqual(self.events, [("large.c", "count", 3), ("tiny.c", "count", 3), ("link", "a", "count")])
+
+    def test_train_cc_small_selection_shares_the_budget(self):
+        from evis_bench import train_cc as tc
+        both = threading.Barrier(2, timeout=5)
+        pools, active, lock = [], 0, threading.Lock()
+        run = tc.vf.CCPool.run
+
+        def together(pool, tasks):
+            pools.append(pool)
+            both.wait()
+            run(pool, tasks)
+
+        def compile(args, cwd, env):
+            nonlocal active
+            self.assertEqual(env["EVIS_DISCOVERY_MODE"], "compile")
+            each = int(env["EVIS_WORKERS"])
+            with lock:
+                active += each
+                self.assertLessEqual(active, 4)
+            try:
+                return self.compile(args, cwd, env)
+            finally:
+                with lock:
+                    active -= each
+
+        with mock.patch.multiple(tc.vf, cache=vf.cache, archive=vf.archive, versions=dict, evis_key=str, run=compile), \
+                mock.patch.object(tc.vf.Program, "link", self.link), mock.patch.object(tc.vf.CCPool, "run", together):
+            tc.programs(self.rows, ("wall",), "so", 4)
+        self.assertIs(pools[0], pools[1])
+        self.assertEqual((active, len(self.events), tc.vf._cc_pools), (0, 5, {}))
+
+
+class Orders(unittest.TestCase):
+    def test_parallel_prelink_once_per_folder_and_seed(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        rows, calls, both = ("r1", "r2"), [], threading.Barrier(2, timeout=5)
+        for side in ("old", "new"):
+            (home / side / "orders").mkdir(parents=True)
+        (home / "old/orders/00001").write_bytes(b"cached")
+        old, new = ({(n, "wall"): vf.Program(home / side) for n in rows} for side in ("old", "new"))
+
+        def link(p, out, seed, threads=1):
+            calls.append((p.folder.name, seed, threads))
+            if seed in (2, 3) and p.folder.name == "old":
+                both.wait()
+            if seed == 24 and p.folder.name == "new":
+                raise vf.Failed("bad layout")
+            out.touch()
+            return out
+
+        with mock.patch.object(vf.Program, "link", link):
+            linkers = vf.prelink(rows, old, new, "wall", 24, 2, home)
+        self.assertCountEqual(calls, [(side, seed, 1) for side in ("old", "new") for seed in range(1, 25) if (side, seed) != ("old", 1)])
+        for n in rows:
+            self.assertEqual(linkers[n]["old"](1).read_bytes(), b"cached")
+            self.assertEqual(linkers[n]["new"](23), home / f"new-{n}-00023")
+            with self.assertRaisesRegex(vf.Failed, "bad layout"):
+                linkers[n]["new"](24)
+        self.assertTrue(linkers["r1"]["old"](24).samefile(linkers["r2"]["old"](24)))
 
 
 LOOP = """void blend(unsigned char *restrict out, const unsigned char *restrict a, const unsigned char *restrict b, unsigned long n) {
@@ -448,7 +642,7 @@ class Plumbing(unittest.TestCase):
         self.assertEqual(len({vf.result(x, "toy_sum", "") for x in (old.folder / "workloads", new.folder / "workloads", old.ordered(3), new.ordered(3))}), 1)
 
     def test_workers_of_crates(self):
-        """Cargo compiles two crates at once with three provers each, and the program, which comes last and alone, has all six. How many there are changes nothing else."""
+        """Cargo gives each dependency two provers, and the program, which comes last and alone, has all six. How many there are changes nothing else."""
         package, stub, log = self.dir / "package", self.dir / "evis", self.dir / "log"
         for name, more in (("one", ""), ("two", ""), ("workloads_fresh", 'one = { path = "one" }\ntwo = { path = "two" }\n')):
             home = package if more else package / name
@@ -467,7 +661,7 @@ class Plumbing(unittest.TestCase):
                 p = vf.rust_program("wall64", plugin, workers, package)
             seen[workers] = sorted(x for x in log.read_text().split("\n")[:-1] if not x.startswith("___ "))  # with that name Cargo asks rustc about itself
             made[workers] = p.folder.name, p.about()["sha256"]
-        self.assertEqual(seen, {6: ["one 3", "two 3", "workloads_fresh 6"], 1: ["one 1", "two 1", "workloads_fresh 1"]})
+        self.assertEqual(seen, {6: ["one 2", "two 2", "workloads_fresh 6"], 1: ["one 1", "two 1", "workloads_fresh 1"]})
         self.assertEqual(made[6][0], made[1][0], "the workers are not in the key")
 
     def test_workers_of_files(self):
@@ -509,16 +703,25 @@ class Plumbing(unittest.TestCase):
         rows = {"toy_blend": dict(self.row)}
         manifest, before, seen, real = self.expected(rows, build), threading.active_count(), [], vf.compare
 
+        def calm(patience):
+            self.assertEqual(threading.active_count(), before)
+            self.assertEqual(len(list(vf.cache().glob("run-*/*"))), 4)
+            self.assertEqual(len(list(vf.cache().glob("build/cc/*/*/orders/*"))), 2)  # both arms share one program
+            self.enterContext(mock.patch.object(vf.Program, "ordered", side_effect=AssertionError("link during timing")))
+            self.enterContext(mock.patch.object(os, "link", side_effect=AssertionError("hard link during timing")))
+            seen.append("calm")
+            return 1.0
+
         def compare(mode, linkers, clock):
             seen.append((mode, clock.cpu, threading.active_count() - before))
             out = real(mode, linkers, clock)
             seen.append("done")
             return out
         self.args.plugin, self.args.mode, self.args.workers = plugin, "final", 6
-        with mock.patch("builtins.print"), mock.patch.object(vf, "compare", compare), mock.patch.object(vf.builds, "calm", lambda patience: 1.0), mock.patch.dict(vf.FINAL, {"orders": 2, "rounds": 2, "seconds": 0.001}):
+        with mock.patch("builtins.print"), mock.patch.object(vf, "compare", compare), mock.patch.object(vf.builds, "calm", calm), mock.patch.dict(vf.FINAL, {"orders": 2, "rounds": 2, "seconds": 0.001}):
             r = vf.score(self.args, manifest, rows, build)
         self.assertEqual((r["wrong"], r["machine"]["cpu"]), ([], 0))
-        self.assertEqual(seen, [("final", "0", 0), "done"])
+        self.assertEqual(seen, ["calm", ("final", "0", 0), "done"])
 
     @unittest.skipUnless(vf.plugin_path().is_file(), "target/evis/libevis.so is not built")
     def test_the_real_plugin_on_a_loop_of_ten_lines(self):
