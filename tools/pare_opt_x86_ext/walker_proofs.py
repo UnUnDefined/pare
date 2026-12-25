@@ -10,7 +10,8 @@ all in one. Bitwuzla and Z3 both have to agree to everything. `walker_planner.py
   rollback     when it says so it has stored nothing, and the numbers that it hands on are those that it was given                 `block`
   seen         else it has stored what its turns store and nothing more, each in its place, and what it has read before it         `block`, `order`
                knew whether all turns take place is only what a guard needs
-  done         the cursors stand where W turns leave them; and what the loop goes on with is what it had after as many turns       `block`, `done`
+  done         the cursors stand where W turns leave them; and what the loop goes on with, in its phis and in memory, is what     `block`, `done`
+               it had after as many turns
   fold         lane = lane op (kept ? number : identity), that is the same as leaving a lane alone, and all lanes together         `block`, `fold`
                with the first number are what the loop has after as many turns
   compact      eight elements next to each other, for each of the 256 masks by itself                                              `compact`
@@ -23,26 +24,33 @@ all in one. Bitwuzla and Z3 both have to agree to everything. `walker_planner.py
 THE SAMPLES. For each number of turns W, <survey>/vec/walker/*.ll has these functions, and "blocks" of a turn has a row that names them:
 
   {"name": .., "lanes": W, "numbers": [..], "args": [..], "asks": [[stream, low, high], ..], "enter": {"name", "numbers"}, "page": {"name", "numbers"} or null,
-   "fold": name or null, "units": [name, ..], "done": [{"phi", "name", "numbers"}, ..]}
+   "fold": name or null, "units": [name, ..], "done": [{"phi" or "cell", "name", "numbers"}, ..]}
 
   i32 pare_walker_<x>_<W>(ptr, ..)          one block. `args` says what the pointers are, in this order if it is missing, each only if there is any:
       numbers                               8 bytes for each entry of `numbers`: a node that comes from outside, or -1 for the number of the first turn
       acc_in, acc_out                       the lanes of the folds, one behind the other, each from a multiple of 32 bytes on. acc_out gets them after the block
-      kept_in, kept_out                     8 bytes for each cursor: how many turns have moved it since the fast loop began
-      vals, masks                           for each entry of `outs` with a cursor, 32 bytes apart, the elements of all W turns; for each cursor 8 bytes, bit i says whether turn i keeps
+      kept_in, kept_out                     8 bytes for each mask: how many turns have moved its cursors since the fast loop began. Masks are the different ones of `cursors`, in their order
+      vals, masks                           for each entry of `outs` with a cursor, 32 bytes apart, the elements of all W turns; for each mask 8 bytes, bit i says whether turn i keeps
       stream<k>                             byte 0 of stream k in the first turn, for all streams that no cursor writes to
       table<k>                              the root of entry k of `looks`
   void pare_walker_fold_<x>_<W>(ptr acc_in, ptr init_in, ptr scalar_out)      behind the fast loop. init_in and scalar_out have 8 bytes for each fold
-  i64 pare_dynout_compact_<size>_<half>_<cpu>(ptr vals, ptr out, i64 mask)    eight elements, as evis_vec_dynout.cpp has them. `pare_walker_compact_` will do as well
+  i64 pare_walker_compact_<size>_<half>_<cpu>(ptr vals, ptr out, i64 mask)    eight elements. `pare_dynout_compact_` of evis_vec_dynout.cpp will do as well
   i64 pare_walker_enter_<x>_<W>(ptr numbers)      how many turns the fast loop may do, 0 for none. These three have no branches: they are read, not run
   i64 pare_walker_page_<x>_<W>(ptr numbers)       numbers: -1, how many turns are done, and the streams, for the address of byte 0 of each in the next turn. By how many turns the
                                                   block has to begin earlier; W or more: it cannot be done, leave
   i64 pare_walker_done_<x>_<W>_<phi>(ptr numbers) what the loop goes on with in this phi. numbers: nodes, -1 for how many turns are done, {"first": c} for the value of cursor c when
-                                                  the fast loop began, {"kept": c} for how many turns have moved it
+                                                  the fast loop began, {"kept": m} for how many turns have moved the cursors of mask m
+  i64 pare_walker_done_<x>_<W>_cell<i>(ptr numbers)   the same for entry i of `kept`, a number that goes back into memory
+
+STATE IN MEMORY. A length that the program loads and stores in each turn is a slot or a cursor with `at` in place of `phi`. The fast loop works with the value that it had in front of it, and
+puts back what `kept` says. So `Check` asks of each byte of `blocks`: in turn K it holds what the formula of its slot says; a turn that writes it leaves what `kept` says, one that does not leaves it
+alone; and a byte that nobody puts back never changes. A stack slot in `scratch` lives for one turn: a turn may read there what it has written itself, and nobody asks what it leaves.
 
 What is not proved is the same as in `proofs.py`: that LLVM compiles a block in its place to what it makes of it alone, that areas with `ask` false are apart, and what
-`lowerTurn` does around these pieces: tools/test_evis_vec_walker.py runs compiled loops for that.
+`lowerWhole` does around these pieces: tools/test_evis_vec_walker.py runs compiled loops for that. Two more things are up to LLVM: that memory which a turn reads at an address that does not move
+may be read in front of the loop, and that a stack slot in `scratch` is dead between two turns.
 """
+import copy
 import functools
 import hashlib
 import json
@@ -155,10 +163,14 @@ class Areas(coldexit_proofs.Areas):
     def place(self, addr):
         b, t = self.b, self.t
         for k, s in enumerate(t.streams):
-            steps = self.c.j[t.cursor_of[k]] if k in t.cursor_of else self.said.k
+            steps = self.c.j[t.mask_of[t.cursor_of[k]]] if k in t.cursor_of else self.said.k
             x = self.c.tidy(b.sub(addr, b.add(self.said.at(s["root"]), b.scale(steps, s["stride"]))))
             if x.op == "const":
                 return "stream", k, turns.signed(x.val, 64)
+        for k, s in enumerate(self.fixed):  # blocks, and behind them stack slots
+            x = self.c.tidy(b.sub(addr, self.said.at(s["root"])))
+            if x.op == "const":
+                return "fixed", k, turns.signed(x.val, 64)
         raise planner.No("a turn uses memory that the plugin does not mention")
 
     def read(self, guard, addr, n):
@@ -167,15 +179,15 @@ class Areas(coldexit_proofs.Areas):
                 at = self.place(addr)
             except planner.No:  # a table, or nothing that anybody knows
                 at = None
-            if at is not None and at[1] in self.t.cursor_of:
+            if at is not None and at[0] == "stream" and at[1] in self.t.cursor_of:
                 raise No("a turn that reads what it has put at a cursor")
         return super().read(guard, addr, n)
 
     def put(self, guard, addr, value):
         if self.c.decide(guard) is False:
             return self
-        _, k, off = self.place(addr)
-        if k not in self.t.cursor_of:
+        kind, k, off = self.place(addr)
+        if kind != "stream" or k not in self.t.cursor_of:
             return super().put(guard, addr, value)
         self.within(self.t.streams[k], off, value.w // 8)
         self.moved.setdefault(k, []).append((guard, off, value))
@@ -194,8 +206,8 @@ class Areas(coldexit_proofs.Areas):
 class Check(coldexit_proofs.Check):
     """One turn of the contract is one turn of the plugin, whatever the folds hold and however far the cursors have moved.
 
-    J, how many turns have moved a cursor, is never more than K, the number of the turn. A counting guard holds in every turn up to this one (`entrance`), so also for J in place of
-    the turn: that is how `len == cap` is known to be false when only the number of turns was compared with cap - len."""
+    J, how many turns have moved the cursors of a mask, is never more than K, the number of the turn. A counting guard holds in every turn up to this one (`entrance`), so also for J in
+    place of the turn: that is how `len == cap` is known to be false when only the number of turns was compared with cap - len."""
 
     def __init__(self, contract, about, text, numbers=None):
         turn = Turn(text)
@@ -204,10 +216,13 @@ class Check(coldexit_proofs.Check):
         if numbers is None:
             live = about.get("live", [])
             numbers = planner.numbers_only(contract, {**turn.carried().d, "live": live})
-        super().__init__(contract, about, text, numbers)
+        if not turns.same(about, text):
+            raise No("the description is not the one that was hashed")
+        # The checks that this one is made of know no stack slots. They get the turn without them, and `run` asks about them
+        super().__init__(contract, dict(about, scratch=[]), json.dumps(dict(turn.d, scratch=[])), numbers)
         b, said = self.b, self.said
-        t = said.t = Turn(said.t.d)
-        self.j = [b.sym(f"J{c}", 64) for c in range(len(t.cursors))]
+        t = said.t = Turn({**said.t.d, "scratch": turn.d["scratch"]})
+        self.j = [b.sym(f"J{m}", 64) for m in range(len(t.masks))]
         self.more = [b.ule(j, said.k) for j in self.j] + [self.then(g, j) for j in self.j for g in t.d["count"] if g["kind"] == "fact"]
         some = [self.tidy(h) for h in self.more]
         self.counts, self.hyps = self.counts + some, self.hyps + some
@@ -228,10 +243,11 @@ class Check(coldexit_proofs.Check):
         return super().plain() + self.more
 
     def begins(self):
-        """What each phi is when turn K of the fast loop begins: ({number of the phi: slot}, {..: fold}, {..: (cursor, its number)}, the values). `self.again`: does all this hold for a fast
-        loop that is entered again as well? Then every value has to be named as that of the phi, and not as what the loop began with."""
+        """What each phi is when turn K of the fast loop begins: ({number of the phi: slot}, {..: fold}, {..: (cursor, its number)}, the values), and in `self.cells` what lies in
+        memory then: [(address, value)]. `self.again`: does all this hold for a fast loop that is entered again as well? Then every value has to be named as that of the phi, and not as what
+        the loop began with. Memory is read again each time."""
         b, said, header = self.b, self.said, self.loop.c["metadata"]["header_block"]
-        phis, t, self.again = {tuple(p["made_at"]): i for i, p in enumerate(self.loop.phis)}, said.t, True
+        phis, t, self.again, self.cells = {tuple(p["made_at"]): i for i, p in enumerate(self.loop.phis)}, said.t, True, []
         slots, sums, moves, start = {}, {}, {}, [None] * len(phis)
 
         def carried(x):
@@ -243,12 +259,16 @@ class Check(coldexit_proofs.Check):
         def own(phi):  # the names that the value of this phi may have
             return {"begins": [header, phi]}, {"at": [header, phi]}
         for s in t.slots:
-            i, first, form = carried(s), said.at(s["first"], None), said.at(s["form"])
+            first, form = said.at(s["first"], None), said.at(s["form"])
             self.claim(b.eq(first, said.at(s["form"], None)), "a carried value begins with something else", self.entry)
+            self.claim(b.eq(said.at(s["now"]), said.at(s["form"], 1)), "a carried value has another formula in the next turn")
+            if "at" in s:  # `first` is what is in memory there: `walker_turn`
+                self.cells.append((s["at"], form))
+                continue
+            i = carried(s)
             if t.nodes[s["first"]].get("of") not in own(s["phi"]):
                 self.again = False
                 self.claim(b.eq(self.loop.value(self.loop.phis[i]["init"], {}), first), "a carried value begins with something else", self.entry)
-            self.claim(b.eq(said.at(s["now"]), said.at(s["form"], 1)), "a carried value has another formula in the next turn")
             slots[i], start[i] = s, form
         for f in t.folds:
             i = carried(f)
@@ -256,20 +276,38 @@ class Check(coldexit_proofs.Check):
             if start[i].w != f["width"]:
                 raise No("a reduction of another width")
         for c, x in enumerate(t.cursors):
+            far = lambda w: b.ext(b.scale(self.j[t.mask_of[c]], x["unit"]), 0, w)  # noqa: B023, E731
+            if "at" in x:  # the same number in memory. If a formula knows what it began with, it has this name
+                w = 8 * x["bytes"]
+                first = next((said.at(i, None) for i, n in enumerate(t.nodes) if n["op"] == "init" and n["a"] == [x["at"]] and n["w"] == w), None)
+                self.cells.append((x["at"], b.add(b.sym(f"cursor{c} in memory", w) if first is None else first, far(w))))
+                continue
             i = carried(x)
             name = next((n["of"] for n in t.nodes if n.get("of") in own(x["phi"])), None)
             self.again = self.again and name is not None
             first = said.symbol(name, self.width(i)) if name is not None else self.loop.value(self.loop.phis[i]["init"], {})
-            moves[i], start[i] = (x, c), b.add(first, b.ext(b.scale(self.j[c], x["unit"]), 0, first.w))
+            moves[i], start[i] = (x, c), b.add(first, far(first.w))
         if None in start:
             raise No("a carried value that the plugin does not mention")
         return slots, sums, moves, start
+
+    def memory(self):
+        """All that lies in memory when turn K begins, as far as anybody knows"""
+        out, inside = Areas(self), len(self.said.t.blocks)
+        for at, value in self.cells:
+            k, off = self.fixed(out, at)
+            for i in range(value.w // 8):
+                if k >= inside or (k, off + i) in out.cells:
+                    raise No("state that is mentioned twice, or that does not outlive a turn")
+                out.within(out.fixed[k], off + i, 1)
+                out.cells[k, off + i] = value, i
+        return out
 
     def width(self, i):
         return next(n["w"] for n in self.loop.nodes if n["op"] == "phi" and n["x"] == i)
 
     def once(self, start):
-        memory = Areas(self)  # the contract counts from its own first turn. How many turns there have been before is not known
+        memory = self.memory()  # the contract counts from its own first turn. How many turns there have been before is not known
         return self.loop.step(start, self.b.add(self.said.k, self.b.sym("turns before", 64)), memory), memory
 
     def alone(self, slots, sums, moves, start):
@@ -295,6 +333,13 @@ class Check(coldexit_proofs.Check):
                 self.claim(b.and_(b.eq(when, others[off][0]), b.implies(when, b.eq(value, others[off][1]))), "a store sees a reduction")
         for (*_, x), (*_, y) in zip(first.did, second.did):
             self.claim(b.eq(x, y), "a reduction decides whether something is read")
+        inside, always = len(self.said.t.blocks), b.const(1, 1)
+        some, others = [{at: x.when.get(("fixed", *at), b.const(1, 0)) for at in x.cells if at[0] < inside} for x in (first, second)]
+        if some.keys() != others.keys():
+            raise No("a reduction decides about an address")
+        for at in some:
+            self.claim(b.eq(*(always if x is None else x for x in (some[at], others[at]))), "a store sees a reduction")
+            self.claim(b.eq(first.glue([first.cells[at]]), second.glue([second.cells[at]])), "a store sees a reduction")
         for i, f in sums.items():
             self.folded(f, other[i], two.next[i])
         return one, first
@@ -324,7 +369,7 @@ class Check(coldexit_proofs.Check):
                 memory.never(self.loop.value(e["guard"], step.memo, self.loop.frame), "a turn calls something")
         self.hyps = self.hyps + [f for f in map(self.tidy, step.facts) if f.op != "const"]
         cold = self.shut(step)
-        for when in {x.id: x for x in memory.when.values() if x is not None}.values():
+        for when in {x.id: x for (kind, *_), x in memory.when.items() if kind == "stream" and x is not None}.values():
             self.claim(when, "a turn writes something for some data only")
         self.both_ways(t.carried())
         for i, s in slots.items():
@@ -334,9 +379,10 @@ class Check(coldexit_proofs.Check):
         for i, (x, _) in moves.items():
             self.claim(b.eq(step.next[i], b.ite(said.at(x["mask"]), b.add(start[i], b.const(start[i].w, x["unit"])), start[i])), "a cursor moves by something else")
         self.written(memory)
+        self.state(memory)
         self.tables(memory)
         self.readable(memory)
-        writes = [s["writes"] for s in t.streams]
+        writes = [s["writes"] for s in t.streams] + [x["writes"] for x in t.blocks] + [True] * len(t.d["scratch"])
         if {(i, j) for i in range(len(writes)) for j in range(i + 1, len(writes)) if writes[i] or writes[j]} != {(i, j) for i, j, _ in t.d["apart"]}:
             raise No("nobody asks whether two areas are apart")
         if {(k, i) for k in range(len(t.looks)) for i, w in enumerate(writes) if w} != {(k, i) for k, i, _ in t.d["beside"]}:
@@ -367,6 +413,53 @@ class Check(coldexit_proofs.Check):
             left.update(some)
         if left:
             raise No("a turn writes more than the plugin says")
+
+    def left(self, node, count):
+        """What stands in `kept` for a cursor, behind so many turns that have moved it. `Turn.state_well` says that nothing else in there changes"""
+        said = self.said
+        said.memos.setdefault(("kept", count.id), {i: count for i, n in enumerate(said.t.nodes) if n["op"] == "kept"})
+        return said.at(node, ("kept", count.id))
+
+    def state(self, memory):
+        """What a turn leaves in memory that does not move. Behind K turns the program has there: for a slot its formula; for a number that only some turns write what the last one of them has
+        left, or what was there before the fast loop; and for all else what was there before. The fast loop puts back `kept` and nothing else. By induction both are the same: a turn that writes
+        a byte leaves what `kept` says, one that does not write it leaves it alone, and what is not in `kept` never changes."""
+        b, said, t = self.b, self.said, self.said.t
+        inside, yes, back = len(t.blocks), b.const(1, 1), set()
+        wrote = {(k, i): yes if when is None else when for (kind, k, i), when in memory.when.items() if kind == "fixed" and k < inside}
+        there = lambda at, n: [(k, off + i) for k, off in [at] for i in range(n)]  # noqa: E731
+        for x in t.d["kept"]:
+            here = there((t.block_of(x), x["off"]), t.nodes[x["now"]]["w"] // 8)
+            if not set(here) <= wrote.keys():
+                raise No("a turn writes less than the plugin says")
+            back |= set(here)
+            got = memory.glue([memory.cells[at] for at in here])
+            if "cursor" not in x:
+                for when in {wrote[at].id: wrote[at] for at in here}.values():
+                    self.claim(when, "a turn writes something for some data only")
+                self.claim(b.eq(got, said.at(x["now"])), "a turn leaves other state behind")
+                continue
+            m = t.mask_of[x["cursor"]]
+            keeps = said.at(t.masks[m])
+            for when in {wrote[at].id: wrote[at] for at in here}.values():
+                self.claim(b.implies(keeps, when), "a turn writes less than the plugin says")
+                self.claim(b.or_(keeps, b.inv(when)), "a turn that keeps nothing writes something")
+            self.claim(b.implies(keeps, b.eq(got, self.left(x["now"], b.add(self.j[m], b.const(64, 1))))), "a turn leaves other state behind")
+        if wrote.keys() - back:
+            raise No("a turn changes state that the plugin does not mention")
+        for s in t.slots:
+            if "at" in s:
+                here = there(self.fixed(memory, s["at"]), s["bytes"])
+                self.claim(b.eq(memory.glue([memory.cells[at] for at in here]), said.at(s["now"])), "a carried value ends as something else")
+                if not set(here) <= back:
+                    self.claim(b.eq(said.at(s["now"]), said.at(s["first"], None)), "state that changes, and nobody puts it back")
+        for c, x in enumerate(t.cursors):
+            if "at" in x:
+                here, before = there(self.fixed(memory, x["at"]), x["bytes"]), self.memory().cells
+                got, old = (memory.glue([cells[at] for at in here]) for cells in (memory.cells, before))
+                self.claim(b.eq(got, b.ite(said.at(x["mask"]), b.add(old, b.const(old.w, x["unit"])), old)), "a cursor moves by something else")
+                if not set(here) <= back:
+                    raise No("state that changes, and nobody puts it back")
 
     def readable(self, memory):
         """What a block reads before it knows whether all turns take place is read by its first turn for certain, at `first_min` and at `sure`; `page` does the rest. Everything else belongs to
@@ -512,7 +605,7 @@ def ran(code, spec, turn):
         unit = min(f["width"] for f in turn.folds) // 8
         areas += [I.Region("acc_in", at["acc_in"], size, word=unit, reads=full), I.Region("acc_out", at["acc_out"], size, writable=True, reads=nothing, writes=full)]
     if turn.cursors:
-        size = 8 * len(turn.cursors)
+        size = 8 * len(turn.masks)
         areas += [I.Region("kept_in", at["kept_in"], size, word=8), I.Region("kept_out", at["kept_out"], size, writable=True, reads=nothing), I.Region("masks", at["masks"], size, writable=True, reads=nothing)]
     if turn.moved:
         spans = tuple((SLOT * i, SLOT * i + w * turn.nodes[o["elements"][0][1]]["w"] // 8) for i, o in enumerate(turn.moved))
@@ -550,7 +643,7 @@ def block_queries(turn, spec, code):
     stops = [(lane, i, value(lane, g["node"]) == bv(0 if g["is"] else 1, 1), value.sane(lane, g["node"])) for lane in lanes for i, g in enumerate(turn.d["stop"])]
     outs = [(f"stream{o['stream']}", off + lane * streams[o["stream"]]["stride"], turn.nodes[n]["w"] // 8, lane, n) for o in turn.d["outs"] if "cursor" not in o for off, n in o["elements"] for lane in lanes]
     promised = {(area, at + i) for area, at, size, *_ in outs for i in range(size)}
-    promised |= {("acc_out", i) for lo, hi in full for i in range(lo, hi)} | {(k, i) for k in ("kept_out", "masks") for i in range(8 * len(turn.cursors))}
+    promised |= {("acc_out", i) for lo, hi in full for i in range(lo, hi)} | {(k, i) for k in ("kept_out", "masks") for i in range(8 * len(turn.masks))}
     promised |= {("vals", SLOT * i + j) for i, o in enumerate(turn.moved) for j in range(w * turn.nodes[o["elements"][0][1]]["w"] // 8)}
     given = lambda area, at, size: start.initial(area, at, size)  # noqa: E731
     before = {(i, lane): given("acc_in", offs[i] + lane * f["width"] // 8, f["width"] // 8) for i, f in enumerate(turn.folds) for lane in lanes}
@@ -569,7 +662,7 @@ def block_queries(turn, spec, code):
         if not always:
             for (i, lane), x in before.items():
                 proof.claim(f"rollback fold {i} lane {lane}", st, z.Implies(gone, env.read("acc_out", offs[i] + lane * x.size() // 8, x.size() // 8) == x))
-            for c in range(len(turn.cursors)):
+            for c in range(len(turn.masks)):
                 proof.claim(f"rollback cursor {c}", st, z.Implies(gone, env.read("kept_out", 8 * c, 8) == given("kept_in", 8 * c, 8)))
         for k, far, n in env.looked:
             own, size = [value.far(lane, k) for lane in lanes], turn.looks[k]["bytes"]
@@ -596,11 +689,11 @@ def block_queries(turn, spec, code):
                 if op in ("add", "xor") and (rest := reduce_proofs.without(x, before[i, lane], z.Z3_OP_BADD if op == "add" else z.Z3_OP_BXOR)) is not None:
                     x, want = rest, number
                 proof.claim(f"fold {i} lane {lane}", st, z.Implies(conj(went, *sane), x == want))
-        for c, x in enumerate(turn.cursors):
-            clean = [went, *(s for lane in lanes for s in value.sane(lane, x["mask"]))]
+        for c, mask in enumerate(turn.masks):
+            clean = [went, *(s for lane in lanes for s in value.sane(lane, mask))]
             word, count = env.read("masks", 8 * c, 8), env.read("kept_out", 8 * c, 8)
             for lane in lanes:
-                proof.claim(f"done cursor {c} turn {lane}", st, z.Implies(conj(*clean), extract(lane, lane, word) == value(lane, x["mask"])))
+                proof.claim(f"done cursor {c} turn {lane}", st, z.Implies(conj(*clean), extract(lane, lane, word) == value(lane, mask)))
             proof.claim(f"done cursor {c} no other turn", st, z.Implies(went, extract(63, w, word) == bv(0, 64 - w)))
             total = functools.reduce(lambda a, b: a + b, (z.ZeroExt(63, extract(lane, lane, word)) for lane in lanes))
             proof.claim(f"done cursor {c}", st, z.Implies(went, count == given("kept_in", 8 * c, 8) + total))
@@ -694,10 +787,61 @@ def units_of(turn, lanes):
 
 # -- in front of the block, and behind the loop --------------------------------------------------------------------------------------------
 
+_SHIFT = re.compile(r"= shl (?:nuw |nsw )*i(\d+) ([^,\n]+), (\d+)$", re.M)
+
+
+def unshifted(body):
+    """`x << 1` as `x * 2`: the same number, in the form that the formulas of a turn have. With one form on each side of a question about elements of 2 or 4 bytes nothing cancels out, and
+    neither solver finishes."""
+    return _SHIFT.sub(lambda m: f"= mul i{m[1]} {m[2]}, {1 << int(m[3])}" if int(m[3]) < int(m[1]) else m[0], body)
+
+
+def conditions(q):
+    """What a question asks for together, one by one. `Count.pieces` means to do that, but looks for the 1 of `x == 1` on the right, and z3 writes `1 == x`: a number is of a class
+    derived from that of `x`, so Python asks it first."""
+    if z.is_and(q):
+        return [p for x in q.children() for p in conditions(x)]
+    if z.is_eq(q) and q.arg(0).sort() == z.BitVecSort(1):
+        one, x = q.children() if z.is_bv_value(q.arg(0)) else q.children()[::-1]
+        if z.is_bv_value(one) and one.as_long() == 1:
+            if z.is_app_of(x, z.Z3_OP_BAND):
+                return [p for y in x.children() for p in conditions(y == one)]
+            if z.is_app_of(x, z.Z3_OP_ITE) and z.is_bv_value(x.arg(1)) and x.arg(1).as_long() == 1 and z.is_bv_value(x.arg(2)) and x.arg(2).as_long() == 0:
+                return conditions(x.arg(0))
+    return [q]
+
+
+def about(q, turn, known, areas, *more):
+    """The question without all that is said of other areas. Fewer conditions can only make it harder to prove. Bitwuzla does not finish with all of them where a loop has three areas."""
+    names = set().union(*(proofs.variables(known.at(a["root"], None)) for a in areas), *(proofs.variables(known.at(n, None)) for n in more))
+    return conj(*[g for g in conditions(q) if all(v in names or v in ("o", "p", "i", "r") or v.startswith("reach") for v in proofs.variables(g))])
+
+
+def beside_queries(turn, bound):
+    """As `coldexit_proofs.beside_queries`: a table [root, root + end * scale + bytes) and an area that the loop writes, where LLVM does not know that they are apart. There the code leaves no
+    turns alone, and with a count of that kind `reach` would stand for nothing here. That the count is at most MOST is the first of the questions about the entrance."""
+    steps = sorted({abs(s["stride"]) for s in turn.streams})
+    swaps = [((bound.value - bv(1)) * bv(d), z.BitVec(f"reach{d}", 64)) for d in steps]  # no multiplication is left in the question
+    limits = [z.ULE(new, bv(proofs.MOST * d)) for d, (_, new) in zip(steps, swaps)]
+    near = [g for g in (z.substitute(g, *swaps) for g in bound.given) if "turns" not in proofs.variables(g)]
+    known, areas, (o, i, r) = proofs.Outside(turn, bound.numbers), turn.streams + turn.blocks + turn.d["scratch"], z.BitVecs("o i r", 64)
+    for k, a, ask in turn.d["beside"]:
+        if not ask:
+            continue
+        x, area = turn.looks[k], areas[a]
+        table, end, root = (known.at(n, None) for n in (x["root"], x["bound"], area["root"]))
+        end = z.ZeroExt(64 - end.size(), end) if end.size() < 64 else end
+        reach = z.BitVec(f"reach{abs(area['stride'])}", 64) if "stride" in area else bv(0)
+        up, down = (reach, bv(0)) if area.get("stride", 1) > 0 else (bv(0), reach)
+        q = conj(*near, *limits, o >= bv(area["lo"]) - down, o < bv(area["hi"]) + up, z.ULT(i, end), z.ULT(r, bv(x["bytes"])), root + o == table + i * bv(x["scale"]) + r)
+        yield f"beside {k} {a}", about(q, turn, known, [area], x["root"], x["bound"])
+
+
 def entrance_queries(turn, spec, body, lanes):
     """The last turn is the loop's own, and as many more as a block looks ahead. `need` is what the turn asks for, `left` what the code does; if that is less there is a turn t in
     which a guard may fire, and both solvers find it."""
     need, d, head = turn.ahead + 1, dict(turn.d, stop=[], lookahead=turn.ahead + 1), spec["enter"]
+    body = unshifted(body)
     require(set(head["numbers"]) <= set(range(len(turn.nodes))), "conditions of another kind")
     known = proofs.Outside(turn, head["numbers"])
 
@@ -707,9 +851,13 @@ def entrance_queries(turn, spec, body, lanes):
     value, quotients, minima = proofs.read_ir(body, number)
     left = proofs.Count.left_alone(value)
     require(left <= 8, "an entrance that leaves many turns alone")
-    yield from proofs.entrance_queries(turns.Turn(d), head, body, True, left)
-    yield from coldexit_proofs.beside_queries(turn, head, body)
+    areas = turn.streams + turn.blocks + turn.d["scratch"]
+    for name, q in proofs.entrance_queries(turns.Turn(d), head, body, True, left):
+        what, *which = name.split()
+        yield name, about(q, turn, known, [areas[int(k)] for k in which]) if what == "apart" else q
     bound = proofs.Count(value, quotients, minima, z.BitVec("t", 64), left, need)
+    bound.numbers = head["numbers"]
+    yield from beside_queries(turn, bound)
     yield "a whole block", conj(*bound.sure, z.ULT(bound.value, bv(lanes)))
 
 
@@ -744,33 +892,43 @@ def page(text, spec, body):
 
 
 def done_queries(turn, spec, bodies):
-    """What each phi is when the loop goes on, after K turns of the fast loop: the slots by their formula, the cursors by how many turns have moved them. The folds are for `fold`."""
-    rows = {x["phi"]: x for x in spec["done"]}
-    require(len(rows) == len(spec["done"]) and set(rows) == {x["phi"] for x in turn.slots + turn.cursors}, "nobody says what the loop goes on with")
+    """What each phi is when the loop goes on, after K turns of the fast loop: the slots by their formula, the cursors by how many turns have moved them. The same for all that goes back into
+    memory. The folds are for `fold`."""
+    rows = {(what, x[what]): x for x in spec["done"] for what in ("phi", "cell") if what in x}
+    wanted = {("phi", x["phi"]) for x in turn.slots + turn.cursors if "phi" in x} | {("cell", i) for i in range(len(turn.d["kept"]))}
+    require(len(rows) == len(spec["done"]) and set(rows) == wanted, "nobody says what the loop goes on with")
     k = z.BitVec("turns", 64)
-    outside = [i for i, n in enumerate(turn.nodes) if n["op"] == "sym"]
-    known = proofs.Outside(turn, outside)
-    first, kept = [[z.BitVec(f"{what}{c}", 64) for c in range(len(turn.cursors))] for what in ("first", "kept")]
+    known = proofs.Outside(turn, [i for i, n in enumerate(turn.nodes) if n["op"] in ("sym", "init")])
+    first, kept = [z.BitVec(f"first{c}", 64) for c in range(len(turn.cursors))], [z.BitVec(f"kept{m}", 64) for m in range(len(turn.masks))]
+    known.atoms.update({i: kept[int(n["c"][0])] for i, n in enumerate(turn.nodes) if n["op"] == "kept"})
 
     def got(row):
         def number(at):
             n = row["numbers"][at // 8]
             if isinstance(n, dict):
                 ((what, c),) = n.items()
+                require(0 <= c, "a number of another kind")
                 return {"first": first, "kept": kept}[what][c]
             x = k if n == -1 else known.atoms[n]
             return z.ZeroExt(64 - x.size(), x) if x.size() < 64 else x
         value, quotients, minima = proofs.read_ir(bodies[row["name"]], number)
         require(not quotients and not minima, "a value of another kind")
         return value
-    for s in turn.slots:
-        want = known.at(s["form"], k)
-        yield f"done phi {s['phi']}", extract(want.size() - 1, 0, got(rows[s["phi"]])) != want
-        yield f"done phi {s['phi']} next turn", known.at(s["now"], k) != known.at(s["form"], k + bv(1))
+    for i, s in enumerate(turn.slots):
+        name = f"phi {s['phi']}" if "phi" in s else f"slot {i} in memory"
+        if "phi" in s:
+            want = known.at(s["form"], k)
+            yield f"done {name}", extract(want.size() - 1, 0, got(rows["phi", s["phi"]])) != want
+        yield f"done {name} next turn", known.at(s["now"], k) != known.at(s["form"], k + bv(1))
     for c, x in enumerate(turn.cursors):
-        yield f"done phi {x['phi']}", got(rows[x["phi"]]) != first[c] + bv(x["unit"]) * kept[c]
+        m, name = turn.mask_of[c], f"phi {x['phi']}" if "phi" in x else f"cursor {c} in memory"
+        if "phi" in x:
+            yield f"done {name}", got(rows["phi", x["phi"]]) != first[c] + bv(x["unit"]) * kept[m]
         more = z.BitVec("more", 64)
-        yield f"done phi {x['phi']} no further than the turns", conj(z.ULE(kept[c], k), z.ULT(k, bv(proofs.MOST)), z.ULE(more, bv(1)), z.Not(z.ULE(kept[c] + more, k + bv(1))))
+        yield f"done {name} no further than the turns", conj(z.ULE(kept[m], k), z.ULT(k, bv(proofs.MOST)), z.ULE(more, bv(1)), z.Not(z.ULE(kept[m] + more, k + bv(1))))
+    for i, x in enumerate(turn.d["kept"]):  # the last one of K turns was turn K - 1. What a cursor leaves behind depends on how far it has moved, and on no turn
+        want = known.at(x["now"], None if "cursor" in x else k - bv(1))
+        yield f"done cell {i}", extract(want.size() - 1, 0, got(rows["cell", i])) != want
 
 
 def done(text, spec, bodies):
@@ -780,8 +938,9 @@ def done(text, spec, bodies):
 def order_queries(turn):
     """A block does the loads of all its turns before any store, and so does a turn: none may read what an earlier turn wrote. What is written at a cursor is read by nobody (`walker_turn`), and
     `compact` says in which order it lies there."""
-    d = dict(turn.d, outs=[o for o in turn.d["outs"] if "cursor" not in o])
-    return [(f"seen {name}", q) for name, q in proofs.order_queries(turns.Turn(d))]
+    t = copy.copy(turn)  # it knows tables, and nothing that the loop writes lies in one: "beside"
+    t.d = dict(turn.d, outs=[o for o in turn.d["outs"] if "cursor" not in o])
+    return [(f"seen {name}", q) for name, q in proofs.order_queries(t)]
 
 
 def order(text):

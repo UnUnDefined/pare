@@ -37,9 +37,12 @@ from pare_opt_x86_ext.machine import M  # noqa: E402
 # What was timed for the passes that do one thing at a time holds here too
 APART, LATCH, PAGE, LOOK, CURSOR, HOOK = coldexit_planner.APART, coldexit_planner.LATCH, coldexit_planner.PAGE, coldexit_planner.LOOK, dynout_planner.CURSOR, coldexit_planner.HOOK
 MOVES, R = dynout_planner.MOVES, iced.Register
+TRIAL = 64  # `Backoff::Trial` in evis_vec_lower.cpp: a filter that nobody comes back to looks at so many turns first, and at fewer if the entry says that fewer are enough
 CHECKER = walker_proofs.__name__
 NOT_PROVED = ["areas with `ask` false are apart: LLVM's analyses in the plugin", "that LLVM compiles the pieces in their new place as it did alone",
-              "the branches around the block, where the numbers that it hands on are kept, and the way back into the loop: tested with compiled loops"]
+              "the branches around the block, where the numbers that it hands on are kept, and the way back into the loop: tested with compiled loops",
+              "where the eight elements of a unit go: behind those that were kept before. Tested with compiled loops",
+              "that state at an address that does not move may be read in front of the loop, and that a stack slot of one turn is dead in the next one: LLVM's analyses in the plugin"]
 
 
 # -- what it costs ----------------------------------------------------------------------------------------------------------------------
@@ -85,7 +88,12 @@ def cost(code, spec, names):
     return most
 
 
-def price(turn, steps, spec, codes):
+def tried(turn, again=False):
+    """Does the plugin first look at some turns, to see whether the filter pays? `lowerWhole` does if nothing but the end of the data ends the loop and nobody comes back to the fast loop"""
+    return bool(turn.cursors) and not turn.d["stop"] and not again
+
+
+def price(turn, steps, spec, codes, again=False):
     """What the arbiter wants to know"""
     lanes, asks, folds = spec["lanes"], sum(bool(ask) for k in ("apart", "beside") for *_, ask in turn.d[k]), len(turn.folds)
     short = APART * asks + 2 * len(turn.d["count"])  # to find out that there are too few turns
@@ -95,12 +103,13 @@ def price(turn, steps, spec, codes):
     size = round((block + entry) * BYTES_PER_INSTRUCTION)
     each = block / lanes + LOOK * len(turn.looks)
     first = CostVector(steps, each, entry, 0, 0, size, False)
-    return CostVector(steps, each, entry, 0, max(16, 2 * lanes + turn.ahead + 1, 2 * first.breakeven), size, False, short_exit_uops=short)
+    least = max(16, 2 * lanes + turn.ahead + 1, 2 * first.breakeven, TRIAL if tried(turn, again) else 0)
+    return CostVector(steps, each, entry, 0, least, size, False, short_exit_uops=short)
 
 
-def width(turn, steps, blocks, codes, force=None):
+def width(turn, steps, blocks, codes, force=None, again=False):
     """(block, cost) of the narrowest block that is nearly as good as the best one, or None: `coldexit_planner.width` with the costs from here"""
-    costs = {x["lanes"]: (x, price(turn, steps, x, codes)) for x in blocks if isinstance(x, dict)}
+    costs = {x["lanes"]: (x, price(turn, steps, x, codes, again)) for x in blocks if isinstance(x, dict)}
     if not costs:
         return None
     each = {w: c.kernel_uops_per_turn for w, (_, c) in costs.items()}
@@ -169,7 +178,7 @@ def considered(found, x, turn, codes, force, blackboards):
         if why := walker_turn.refused(t):
             return why, None, None
         blocks = [b for b in turn["blocks"] if isinstance(b, dict) and b["lanes"] in walker_turn.lanes_of(t)]
-        choice = width(t, x["steps"], blocks, codes, force)
+        choice = width(t, x["steps"], blocks, codes, force, bool(x.get("again", False)))
     except (proofs.solver.Reject, ValueError, KeyError, IndexError, TypeError) as e:  # a survey that is not as it should be is no reason to do without all other loops
         return f"error {e!r}"[:200], None, None
     if x.get("vectorized") and force is None:

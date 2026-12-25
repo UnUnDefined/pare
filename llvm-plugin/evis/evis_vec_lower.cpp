@@ -97,6 +97,7 @@ struct WholeTurn : TurnPlan {
   SmallVector<BasicBlock *, 4> Rejoin;             // cold blocks that come back into the loop
   DenseMap<N, unsigned> Listed;                    // the numbers of the formulas in Text
   SmallVector<N, 64> Order;
+  SmallVector<std::pair<Value *, N>, 8> Outer;     // values from outside that the loop uses, and what they are in terms of the symbols
   bool Rooms = false; // a cursor says how many turns there are: when they are over there may be room for more
   bool Again = false; // the first values are symbols, so the program may come back to the fast loop
   unsigned Executed = 0, Avoided = 0;
@@ -116,6 +117,9 @@ bool lowerWhole(LoopSite &S, const LoweringEntry &E, Terms &T, const WholeTurn &
 json::Value sampleBlock(Module &K, const Function &Like, Terms &T, const WholeTurn &P, unsigned W, const std::string &Name); // an object, or a string: why not
 json::Value sampleEntrance(Module &K, Terms &T, const WholeTurn &P, unsigned W, const std::string &Name);
 json::Value samplePaging(Module &K, const WholeTurn &P, unsigned W, const std::string &Name); // null if no block looks at a page before it knows
+json::Value sampleFold(Module &K, const Function &Like, const WholeTurn &P, unsigned W, const std::string &Name); // null if there are no sums
+json::Value sampleUnits(Module &K, const Function &Like, const WholeTurn &P, unsigned W);
+json::Value sampleDone(Module &K, Terms &T, const WholeTurn &P, const std::string &Name);
 bool processorFits(const TargetFeatures &Has, const WholeTurn &P);
 
 // -- shared: the end --------------------------------------------------------------------------------------------------------------------------
@@ -313,6 +317,7 @@ struct Lanes {
   ByNumber Stream, Table; // the address of byte 0 of a stream at the first of these turns, or where a cursor has begun; that of one of `Looks` for index 0
   Value *Time;            // the first of these turns
   Value *Aside = nullptr; // see `exactWrite`
+  Value *Vals = nullptr, *Words = nullptr; // only in `sampleBlock`: where the elements for the cursors go, all of them, and the bits that say which ones are kept
   bool Acting = false;    // the phase Ask is over
   std::string Why;
   DenseMap<N, Value *> Memo;
@@ -343,7 +348,8 @@ struct Lanes {
     C->addParamAttr(0, Attribute::get(B.getContext(), Attribute::ElementType, Read));
     C->setDoesNotThrow();
     C->addFnAttr(Attribute::WillReturn);
-    return Size >= 16 ? (Value *)C : B.CreateShuffleVector(C, to_vector(seq<int>(0, Size)));
+    Value *V = B.CreateFreeze(C); // LLVM promises nothing about what assembly returns
+    return Size >= 16 ? V : B.CreateShuffleVector(V, to_vector(seq<int>(0, Size)));
   }
   // Does the program read this number in one piece? If not, a part of it may be poison, and in a larger number that would spoil the bytes beside it.
   bool whole(N X) const {
@@ -519,7 +525,7 @@ struct Lanes {
     for (const StorePlan &X : P.SideEffects)
       Values.push_back(get(X.Val));
     for (unsigned M = 0; M < P.Masks.size(); ++M) {
-      const bool Stores = any_of(P.SideEffects, [&](const StorePlan &X) { return X.Cursor >= 0 && P.MaskOfCursor[unsigned(X.Cursor)] == M; });
+      const bool Stores = Words || any_of(P.SideEffects, [&](const StorePlan &X) { return X.Cursor >= 0 && P.MaskOfCursor[unsigned(X.Cursor)] == M; });
       Bits.push_back(Stores ? eights(P.Masks[M]) : SmallVector<Value *, 4>{count(P.Masks[M])});
     }
     for (const ReductionPlan &X : P.Folds) {
@@ -532,9 +538,13 @@ struct Lanes {
       return no("a value that has no form in lanes") != nullptr;
 
     Out.Kept.assign(P.Masks.size(), nullptr);
+    int64_t Behind = 0;
     for (auto [X, V] : zip_equal(P.SideEffects, Values)) {
       const int64_t Step = P.Streams[X.Stream].Stride;
-      if (X.Cursor >= 0) {
+      if (X.Cursor >= 0 && Vals) { // `compactEight` is proved by itself
+        B.CreateAlignedStore(V, bytesAt(B, Vals, Behind), Align(1));
+        Behind += int64_t(alignTo(W * X.Val->W / 8, 32));
+      } else if (X.Cursor >= 0) {
         const unsigned M = P.MaskOfCursor[unsigned(X.Cursor)];
         Value *Now = In.Kept[M];
         for (unsigned Half = 0; Half < W / 8; ++Half) {
@@ -549,7 +559,15 @@ struct Lanes {
           B.CreateAlignedStore(B.CreateExtractElement(V, Lane), bytesAt(B, Stream(X.Stream), X.Off + int64_t(Lane) * Step), Align(1));
     }
     for (unsigned M = 0; M < P.Masks.size(); ++M)
-      if (!Out.Kept[M]) // nothing is stored there, but the cursor moves
+      if (Words) {
+        Value *Word = B.getInt64(0), *Now = In.Kept[M];
+        for (unsigned Half = 0; Half < W / 8; ++Half) {
+          Word = B.CreateOr(Word, B.CreateShl(Bits[M][Half], uint64_t(8 * Half)));
+          Now = B.CreateAdd(Now, B.CreateUnaryIntrinsic(Intrinsic::ctpop, Bits[M][Half]));
+        }
+        B.CreateAlignedStore(Word, bytesAt(B, Words, int64_t(8 * M)), Align(1));
+        Out.Kept[M] = Now;
+      } else if (!Out.Kept[M]) // nothing is stored there, but the cursor moves
         Out.Kept[M] = B.CreateAdd(In.Kept[M], Bits[M][0]);
 
     for (unsigned I = 0; I < P.Folds.size(); ++I)
@@ -628,8 +646,7 @@ Value *turnsOf(IR &B, const WholeTurn &P, Scalars &At) {
   Value *Turns = B.getInt64(uint64_t(1) << (Long ? 50 : 56));
   for (const Guard &G : P.Count)
     Turns = B.CreateBinaryIntrinsic(Intrinsic::umin, Turns, turnsUntil(B, At, G));
-  Value *Stay = B.getInt64(P.Lookahead + 1);
-  return B.CreateSub(B.CreateBinaryIntrinsic(Intrinsic::umax, Turns, Stay), Stay);
+  return B.CreateBinaryIntrinsic(Intrinsic::usub_sat, Turns, B.getInt64(P.Lookahead + 1));
 }
 constexpr int64_t kMostEntries = int64_t(1) << 40; // of a table whose place is asked for
 
@@ -673,63 +690,95 @@ bool processorFits(const TargetFeatures &Has, const WholeTurn &P) { return Has.h
 
 // -- blocks in functions of their own, to be compiled and proved ----------------------------------------------------------------------------
 //
-//   i32 f(ptr numbers, ptr acc_in, ptr acc_out, ptr kept_in, ptr kept_out, ptr stream0, .., ptr table0, ..)
+// tools/pare_opt_x86_ext/walker_proofs.py proves all of them, and says the same about their arguments as this:
 //
-// numbers: what does not change and the number of the first turn (-1 in "numbers"), 8 bytes each. acc_in and acc_out: the sums, W lanes of each, at the offsets in "folds". kept_in and
-// kept_out: 8 bytes for each different mask, how many turns have kept something. A stream that a cursor moves comes as the place where nothing was kept yet, any other one as
-// its byte 0 at the first of these turns. Returns 1 behind the phase Ask if a turn would leave because of data. Then no byte of any stream was written, and what is out is what came in.
-// Else 0, behind the phase Fold.
-json::Value sampleBlock(Module &K, const Function &Like, Terms &T, const WholeTurn &P, unsigned W, const std::string &Name) {
-  if (const char *No = refusal(P, W))
-    return No;
-  LLVMContext &C = K.getContext();
-  constexpr unsigned Before = 5;
-  const unsigned Count = Before + P.Streams.size() + P.Looks.size();
-  SmallVector<Type *, 12> Args(Count, PointerType::get(C, 0));
-  Function *F = Function::Create(FunctionType::get(Type::getInt32Ty(C), Args, false), GlobalValue::ExternalLinkage, Name, K);
+//   i32 pare_walker_<x>_<W>(ptr, ..)               a block. "args" names the pointers, each of them there only if there is something behind it:
+//       numbers                                    what does not change and the number of the first turn (-1 in "numbers"), 8 bytes each
+//       acc_in, acc_out                            the sums, W lanes of each, every one from a multiple of 32 bytes on
+//       kept_in, kept_out                          8 bytes for each different mask, in the order of the cursors: how many turns have kept something since the fast loop began
+//       vals, masks                                for each store at a cursor all W elements, from a multiple of 32 bytes on; for each different mask 8 bytes, one bit for each turn
+//       stream<k>, table<k>                        byte 0 of stream k at the first of these turns, if no cursor writes there; index 0 of table k
+//     Returns 1 behind the phase Ask if a turn would leave because of data. Then no byte of any stream was written, and acc_out and kept_out are what came in. Else 0, behind the phase Fold.
+//   void pare_walker_fold_<x>_<W>(ptr acc_in, ptr init_in, ptr scalar_out)      all lanes of each sum and its first value into one number
+//   i64 pare_walker_compact_<size>_<half>_<cpu>(ptr vals, ptr out, i64 mask)    `compactEight`, for one half of `vals` and of the bits of `mask`
+//   i64 pare_walker_enter_<x>_<W>, _page_<x>_<W>, _done_<x>_<W>_<phi>(ptr numbers)      these have no branches: they are read and not run
+//   i64 pare_walker_done_<x>_<W>_cell<i>(ptr numbers)      the same for entry i of "kept", which goes back into memory
+
+namespace {
+
+Function *sample(Module &K, const Function &Like, Type *Result, ArrayRef<Type *> Types, const std::string &Name) {
+  Function *F = Function::Create(FunctionType::get(Result, Types, false), GlobalValue::ExternalLinkage, Name, K);
   F->setDoesNotThrow();
   for (const char *X : {"target-cpu", "target-features"})
     if (Like.hasFnAttribute(X)) // -Ctarget-cpu=x86-64-v3 sets the first one alone
       F->addFnAttr(Like.getFnAttribute(X));
+  BasicBlock::Create(K.getContext(), "", F);
+  return F;
+}
+int64_t whole32(uint64_t Bytes) { return int64_t(alignTo(Bytes, 32)); }
+
+} // namespace
+
+json::Value sampleBlock(Module &K, const Function &Like, Terms &T, const WholeTurn &P, unsigned W, const std::string &Name) {
+  if (const char *No = refusal(P, W))
+    return No;
+  LLVMContext &C = K.getContext();
+  SmallVector<std::string, 12> Args{"numbers"};
+  if (!P.Folds.empty())
+    Args.append({"acc_in", "acc_out"});
+  if (!P.Masks.empty())
+    Args.append({"kept_in", "kept_out"});
+  if (any_of(P.SideEffects, [](const StorePlan &X) { return X.Cursor >= 0; }))
+    Args.push_back("vals");
+  if (!P.Masks.empty())
+    Args.push_back("masks");
+  const unsigned Ours = Args.size(); // the others are memory of the program
+  for (unsigned I = 0; I < P.Streams.size(); ++I)
+    if (P.MaskOf[I] < 0)
+      Args.push_back("stream" + std::to_string(I));
+  for (unsigned I = 0; I < P.Looks.size(); ++I)
+    Args.push_back("table" + std::to_string(I));
+  Function *F = sample(K, Like, Type::getInt32Ty(C), SmallVector<Type *, 12>(Args.size(), PointerType::get(C, 0)), Name);
+  auto Arg = [&](const std::string &X) -> Value * {
+    const auto *It = find(Args, X);
+    return It == Args.end() ? nullptr : F->getArg(unsigned(It - Args.begin()));
+  };
   if (P.Inside.empty())
-    for (unsigned I = Before; I < Count; ++I)
+    for (unsigned I = Ours; I < Args.size(); ++I)
       F->addParamAttr(I, Attribute::NoAlias); // the program has made sure of it
-  BasicBlock *Entry = BasicBlock::Create(C, "", F), *First = BasicBlock::Create(C, "ask", F);
-  IR Setup(Entry), B(First);
+  BasicBlock *First = BasicBlock::Create(C, "ask", F);
+  IR Setup(&F->getEntryBlock()), B(First);
   Setup.SetInsertPoint(Setup.CreateBr(First));
   SmallVector<N, 8> Numbers;
   DenseMap<N, Value *> Got;
   auto Number = [&](N X) {
     Value *&V = Got[X];
     if (!V) {
-      V = Setup.CreateAlignedLoad(Setup.getIntNTy(std::max(X->W, 8u)), bytesAt(Setup, F->getArg(0), int64_t(8 * Numbers.size())), Align(1));
+      V = Setup.CreateAlignedLoad(Setup.getIntNTy(std::max(X->W, 8u)), bytesAt(Setup, Arg("numbers"), int64_t(8 * Numbers.size())), Align(1));
       V = Setup.CreateTrunc(V, Setup.getIntNTy(X->W));
       Numbers.push_back(X);
     }
     return V;
   };
   Carry In, Out;
-  json::Array FoldsJ;
   SmallVector<int64_t, 4> At;
   int64_t Size = 0;
   for (const ReductionPlan &X : P.Folds) {
     At.push_back(Size);
-    In.Acc.push_back(Setup.CreateAlignedLoad(vec(Setup, W, X.Width), bytesAt(Setup, F->getArg(1), Size), Align(1)));
-    FoldsJ.push_back(json::Object{{"at", Size}, {"op", name(X.Op)}, {"width", int64_t(X.Width)}});
-    Size += int64_t(alignTo(W * X.Width / 8, 32));
+    In.Acc.push_back(Setup.CreateAlignedLoad(vec(Setup, W, X.Width), bytesAt(Setup, Arg("acc_in"), Size), Align(1)));
+    Size += whole32(W * X.Width / 8);
   }
   for (unsigned I = 0; I < P.Masks.size(); ++I)
-    In.Kept.push_back(Setup.CreateAlignedLoad(Setup.getInt64Ty(), bytesAt(Setup, F->getArg(3), 8 * I), Align(1)));
+    In.Kept.push_back(Setup.CreateAlignedLoad(Setup.getInt64Ty(), bytesAt(Setup, Arg("kept_in"), 8 * I), Align(1)));
   auto Return = [&](const Carry &Is, unsigned Code) {
     for (auto [V, To] : zip_equal(Is.Acc, At))
-      B.CreateAlignedStore(V, bytesAt(B, F->getArg(2), To), Align(1));
+      B.CreateAlignedStore(V, bytesAt(B, Arg("acc_out"), To), Align(1));
     for (unsigned I = 0; I < Is.Kept.size(); ++I)
-      B.CreateAlignedStore(Is.Kept[I], bytesAt(B, F->getArg(4), 8 * I), Align(1));
+      B.CreateAlignedStore(Is.Kept[I], bytesAt(B, Arg("kept_out"), 8 * I), Align(1));
     B.CreateRet(B.getInt32(Code));
   };
-  Lanes Do(Setup, B, T, P, W, Number, [&](unsigned I) { return F->getArg(Before + I); }, [&](unsigned I) { return F->getArg(Before + P.Streams.size() + I); }, Number(T.turn()));
-  if (!P.Masks.empty())
-    Do.Aside = aside(Setup);
+  Lanes Do(Setup, B, T, P, W, Number, [&](unsigned I) { return Arg("stream" + std::to_string(I)); }, [&](unsigned I) { return Arg("table" + std::to_string(I)); }, Number(T.turn()));
+  Do.Vals = Arg("vals"), Do.Words = Arg("masks");
   if (Value *Stop = Do.ask()) {
     BasicBlock *Go = BasicBlock::Create(C, "act", F), *Leave = BasicBlock::Create(C, "leave", F);
     B.CreateCondBr(Stop, Leave, Go);
@@ -742,15 +791,69 @@ json::Value sampleBlock(Module &K, const Function &Like, Terms &T, const WholeTu
     return Do.Why;
   }
   Return(Out, 0);
-  json::Array Nums, Asks, Masks; // as in the text of the turn
+  json::Array Nums, Asks; // as in the text of the turn
   for (N X : Numbers)
     Nums.push_back(X->K == Op::Turn ? -1 : int64_t(P.Listed.lookup(X)));
-  for (N X : P.Masks)
-    Masks.push_back(int64_t(P.Listed.lookup(X)));
   for (const StreamPlan &X : P.Streams)
     if (X.Page)
       Asks.push_back(json::Array{int64_t(X.Page->Stream), X.Page->Low, X.Page->High + int64_t(W - 1) * X.Stride});
-  return json::Object{{"name", Name}, {"lanes", int64_t(W)}, {"numbers", std::move(Nums)}, {"asks", std::move(Asks)}, {"folds", std::move(FoldsJ)}, {"kept", std::move(Masks)}};
+  return json::Object{{"name", Name}, {"lanes", int64_t(W)}, {"numbers", std::move(Nums)}, {"args", json::Array(Args)}, {"asks", std::move(Asks)}};
+}
+
+// Behind the fast loop: the lanes of every sum, and what it began with, are one number.
+json::Value sampleFold(Module &K, const Function &Like, const WholeTurn &P, unsigned W, const std::string &Name) {
+  if (P.Folds.empty())
+    return nullptr;
+  LLVMContext &C = K.getContext();
+  Type *Ptr = PointerType::get(C, 0);
+  Function *F = sample(K, Like, Type::getVoidTy(C), {Ptr, Ptr, Ptr}, Name);
+  F->addParamAttr(2, Attribute::NoAlias);
+  IR B(&F->getEntryBlock());
+  int64_t At = 0;
+  for (unsigned I = 0; I < P.Folds.size(); ++I) {
+    const ReductionPlan &X = P.Folds[I];
+    Value *Acc = B.CreateAlignedLoad(vec(B, W, X.Width), bytesAt(B, F->getArg(0), At), Align(1));
+    Value *Init = B.CreateAlignedLoad(B.getIntNTy(X.Width), bytesAt(B, F->getArg(1), int64_t(8 * I)), Align(1));
+    B.CreateAlignedStore(foldAll(B, X.Op, Acc, Init), bytesAt(B, F->getArg(2), int64_t(8 * I)), Align(1));
+    At += whole32(W * X.Width / 8);
+  }
+  B.CreateRetVoid();
+  return Name;
+}
+
+// `compactEight` for each size of elements that a cursor writes and each eight of the turns. These do not depend on the turn, so all turns of a module share them.
+json::Value sampleUnits(Module &K, const Function &Like, const WholeTurn &P, unsigned W) {
+  SmallVector<unsigned, 2> Sizes;
+  for (const StorePlan &X : P.SideEffects)
+    if (X.Cursor >= 0 && !is_contained(Sizes, X.Val->W / 8))
+      Sizes.push_back(X.Val->W / 8);
+  std::string Cpu;
+  for (const char *X : {"target-cpu", "target-features"})
+    Cpu += Like.getFnAttribute(X).getValueAsString().str() + "\n";
+  Cpu = sha256Hex(Cpu).substr(0, 8);
+  json::Array R;
+  for (unsigned E : Sizes)
+    for (unsigned Half = 0; Half < W / 8; ++Half) {
+      const std::string Name = (Twine("pare_walker_compact_") + Twine(E) + "_" + Twine(Half) + "_" + Cpu).str();
+      R.push_back(Name);
+      if (K.getFunction(Name))
+        continue;
+      Type *Ptr = PointerType::get(K.getContext(), 0), *I64 = Type::getInt64Ty(K.getContext());
+      Function *F = sample(K, Like, I64, {Ptr, Ptr, I64}, Name);
+      IR B(&F->getEntryBlock());
+      // Volatile: this load stands for a register of the fast loop, and LLVM would take it apart.
+      const unsigned Of = unsigned(PowerOf2Ceil(std::max(E == 1 ? 16u : 8u, 8 * (Half + 1))));
+      Value *V = B.CreateAlignedLoad(vec(B, Of, 8 * E), F->getArg(0), Align(1), /*isVolatile=*/true);
+      Value *Mine = B.CreateAnd(Half ? B.CreateLShr(F->getArg(2), uint64_t(8 * Half)) : F->getArg(2), B.getInt64(255));
+      B.CreateRet(compactEight(B, V, Mine, E, Half, F->getArg(1), aside(B)));
+    }
+  return R;
+}
+
+// Where a cursor stands that began at First, an address or 64 bits, once so many turns have moved it.
+static Value *movedOn(IR &B, Value *First, Value *Kept, int64_t Unit) {
+  Value *By = B.CreateMul(Kept, B.getInt64(uint64_t(Unit)));
+  return First->getType()->isPointerTy() ? bytesAt(B, First, By) : B.CreateAdd(First, By);
 }
 
 // A function without branches that returns an i64, to be read and proved. Its arguments are 8 bytes each behind one pointer.
@@ -761,9 +864,9 @@ template <class Make> static json::Value reading(Module &K, const std::string &N
   Instruction *End = B.CreateRet(B.getInt64(0));
   B.SetInsertPoint(End);
   json::Array Nums;
-  auto Number = [&](int64_t What) {
+  auto Number = [&](json::Value What) {
     Value *V = B.CreateAlignedLoad(B.getInt64Ty(), bytesAt(B, F->getArg(0), int64_t(8 * Nums.size())), Align(1));
-    Nums.push_back(What);
+    Nums.push_back(std::move(What));
     return V;
   };
   Value *R = Of(B, End, Number);
@@ -779,7 +882,7 @@ json::Value sampleEntrance(Module &K, Terms &T, const WholeTurn &P, unsigned W, 
     Scalars At{B, T, None, nullptr};
     for (N X : P.Order)
       if (X->K == Op::Sym || X->K == Op::Init)
-        At.Memo[X] = B.CreateTrunc(Number(P.Listed.lookup(X)), B.getIntNTy(X->W));
+        At.Memo[X] = B.CreateTrunc(Number(int64_t(P.Listed.lookup(X))), B.getIntNTy(X->W));
     Value *Turns = turnsOf(B, P, At);
     Value *Ok = B.CreateAnd(B.CreateICmpUGE(Turns, B.getInt64(W)), conditions(B, P, At, Turns));
     return B.CreateSelect(Ok, Turns, B.getInt64(0));
@@ -793,12 +896,59 @@ json::Value samplePaging(Module &K, const WholeTurn &P, unsigned W, const std::s
   return reading(K, Name, [&](IR &B, Instruction *, auto Number) {
     const Page X{B, P, W};
     Value *Done = Number(-1);
-    const auto E = X.ends([&](unsigned I) { return Number(I); });
+    const auto E = X.ends([&](unsigned I) { return Number(int64_t(I)); });
     if (P.Rewind == TurnPlan::None)
       return B.CreateSelect(X.near(E), B.getInt64(0), B.getInt64(W));
     Value *By = X.back(E);
     return B.CreateSelect(X.near(E), B.getInt64(0), B.CreateSelect(X.fine(E, Done, By), By, B.getInt64(W)));
   });
+}
+// What the program goes on with behind `Done` turns, as `lowerWhole` calculates it in evis.end: a row for each phi that is no sum, {"phi", "name", "numbers"}, and one for each number that goes
+// back into memory, {"cell", ..}, its place in "kept". Among the numbers {"first": c} is what cursor c began with, {"kept": m} how many turns have kept something by mask m. What the last turn has
+// loaded gets no row: behind the loop it is read again, and nothing here says that it is still the same. So nobody can prove such a turn.
+json::Value sampleDone(Module &K, Terms &T, const WholeTurn &P, const std::string &Name) {
+  json::Array Rows;
+  auto Add = [&](const char *What, int64_t Which, json::Value Row) {
+    (*Row.getAsObject())[What] = Which;
+    Rows.push_back(std::move(Row));
+  };
+  auto Formula = [&](const char *What, int64_t Which, const std::string &End, N X) {
+    if (X->Data)
+      return;
+    Add(What, Which, reading(K, Name + "_" + End, [&](IR &B, Instruction *Last, auto Number) {
+      Outside None(Last);
+      Scalars Fin{B, T, None, X->Turns ? B.CreateSub(Number(-1), B.getInt64(1)) : nullptr};
+      SmallVector<N, 8> Todo{X};
+      SmallPtrSet<N, 16> Seen;
+      while (!Todo.empty()) {
+        N Y = Todo.pop_back_val();
+        if (!Seen.insert(Y).second)
+          continue;
+        if (Y->K == Op::Kept)
+          Fin.Memo[Y] = Number(json::Object{{"kept", int64_t(Y->C[0].getZExtValue())}});
+        else if (Y->K == Op::Sym || Y->K == Op::Init)
+          Fin.Memo[Y] = B.CreateTrunc(Number(int64_t(P.Listed.lookup(Y))), B.getIntNTy(Y->W));
+        else
+          append_range(Todo, Y->A);
+      }
+      return B.CreateZExt(Fin(X), B.getInt64Ty());
+    }));
+  };
+  for (const auto &S : P.Slots) {
+    if (!S.P || S.Fold >= 0)
+      continue;
+    const int64_t Phi = std::distance(S.P->getParent()->begin(), S.P->getIterator());
+    if (S.Cursor < 0)
+      Formula("phi", Phi, std::to_string(Phi), S.Now);
+    else
+      Add("phi", Phi, reading(K, Name + "_" + std::to_string(Phi), [&](IR &B, Instruction *, auto Number) {
+        Value *First = Number(json::Object{{"first", int64_t(S.Cursor)}});
+        return movedOn(B, First, Number(json::Object{{"kept", int64_t(P.MaskOfCursor[unsigned(S.Cursor)])}}), P.Cursors[unsigned(S.Cursor)].Unit);
+      }));
+  }
+  for (unsigned I = 0; I < P.Kept.size(); ++I)
+    Formula("cell", I, "cell" + std::to_string(I), P.Kept[I].Val);
+  return Rows;
 }
 
 namespace {
@@ -1205,9 +1355,9 @@ bool lowerWhole(LoopSite &Site, const LoweringEntry &E, Terms &T, const WholeTur
     Type *Ty = X->getType();
     Value *Is;
     if (S.Cursor >= 0) {
-      const CursorPlan &Of = P.Cursors[unsigned(S.Cursor)];
-      Value *By = B.CreateMul(Final.Kept[P.MaskOfCursor[unsigned(S.Cursor)]], B.getInt64(uint64_t(Of.Unit)));
-      Is = Ty->isPointerTy() ? bytesAt(B, Fin.ptr(S.First), By) : B.CreateAdd(Fin(S.First), B.CreateTrunc(By, Ty));
+      Value *Kept = Final.Kept[P.MaskOfCursor[unsigned(S.Cursor)]];
+      const int64_t Unit = P.Cursors[unsigned(S.Cursor)].Unit;
+      Is = Ty->isPointerTy() ? movedOn(B, Fin.ptr(S.First), Kept, Unit) : B.CreateTrunc(movedOn(B, B.CreateZExt(Fin(S.First), I64), Kept, Unit), Ty);
     } else if (S.Fold >= 0)
       Is = foldAll(B, P.Folds[unsigned(S.Fold)].Op, Final.Acc[unsigned(S.Fold)], Fin(S.First));
     else

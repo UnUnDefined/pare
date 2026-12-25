@@ -97,6 +97,7 @@ struct WholeTurn : TurnPlan {
   SmallVector<BasicBlock *, 4> Rejoin;             // cold blocks that come back into the loop
   DenseMap<N, unsigned> Listed;                    // the numbers of the formulas in Text
   SmallVector<N, 64> Order;
+  SmallVector<std::pair<Value *, N>, 8> Outer;     // values from outside that the loop uses, and what they are in terms of the symbols
   bool Rooms = false; // a cursor says how many turns there are: when they are over there may be room for more
   bool Again = false; // the first values are symbols, so the program may come back to the fast loop
   unsigned Executed = 0, Avoided = 0;
@@ -116,6 +117,9 @@ bool lowerWhole(LoopSite &S, const LoweringEntry &E, Terms &T, const WholeTurn &
 json::Value sampleBlock(Module &K, const Function &Like, Terms &T, const WholeTurn &P, unsigned W, const std::string &Name); // an object, or a string: why not
 json::Value sampleEntrance(Module &K, Terms &T, const WholeTurn &P, unsigned W, const std::string &Name);
 json::Value samplePaging(Module &K, const WholeTurn &P, unsigned W, const std::string &Name); // null if no block looks at a page before it knows
+json::Value sampleFold(Module &K, const Function &Like, const WholeTurn &P, unsigned W, const std::string &Name); // null if there are no sums
+json::Value sampleUnits(Module &K, const Function &Like, const WholeTurn &P, unsigned W);
+json::Value sampleDone(Module &K, Terms &T, const WholeTurn &P, const std::string &Name);
 bool processorFits(const TargetFeatures &Has, const WholeTurn &P);
 
 // -- shared: the end --------------------------------------------------------------------------------------------------------------------------
@@ -209,6 +213,7 @@ struct Walker : Doings {
   SmallVector<unsigned, 2> CursorSlot;
 
   DenseMap<Value *, N> Env;
+  MapVector<Value *, N> Outer; // values from outside
   DenseMap<Value *, std::pair<N, N>> Pairs; // a result and whether it wrapped
   SmallVector<Asked, 16> Guards;
   Facts Known;
@@ -283,9 +288,9 @@ struct Walker : Doings {
     if (V->getType()->isPointerTy()) {
       APInt Off(64, 0);
       Value *Base = V->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/true);
-      return T.add(T.make(Op::Sym, 64, {}, {}, Base), T.num(Off));
+      return Outer[V] = T.add(T.make(Op::Sym, 64, {}, {}, Base), T.num(Off));
     }
-    return T.make(Op::Sym, W, {}, {}, V);
+    return Outer[V] = T.make(Op::Sym, W, {}, {}, V);
   }
   N value(Value *V) {
     if (auto It = Env.find(V); It != Env.end()) {
@@ -1971,7 +1976,7 @@ struct Reader {
     Loop &L = W.L;
     P.Slots.assign(W.Slots.begin(), W.Slots.end()), P.Cursors = W.Cursors, P.Folds = W.Folds;
     P.Executed = W.Executed, P.Avoided = W.Avoided, P.Usual = W.Usual;
-    P.SlotOf.assign(W.CursorSlot.begin(), W.CursorSlot.end());
+    P.SlotOf.assign(W.CursorSlot.begin(), W.CursorSlot.end()), P.Outer.assign(W.Outer.begin(), W.Outer.end());
     for (const CursorPlan &C : P.Cursors) {
       if (!is_contained(P.Masks, C.Mask))
         P.Masks.push_back(C.Mask);
@@ -2106,6 +2111,12 @@ struct Reader {
     O["asks"] = std::move(AsksJ), O["folds"] = std::move(FoldsJ), O["cursors"] = std::move(CursorsJ), O["callees"] = std::move(CalleesJ);
     O["lookahead"] = int64_t(P.Lookahead), O["rewind"] = P.Rewind == TurnPlan::Idempotent ? "idempotent" : "none", O["freeze"] = P.HasFreeze;
     O["late"] = json::Array(), O["tables"] = json::Array(), O["paged"] = nullptr, O["copy"] = false; // turns of other kinds have these, and turns.py reads all of them
+    if (Names) { // for whoever reads the loop on his own. These nodes come behind all others, so the numbers in the text stay what they are
+      json::Array Live;
+      for (auto &[V, X] : P.Outer)
+        Live.push_back(json::Object{{"what", Names(V)}, {"node", Num(X)}});
+      O["live"] = std::move(Live);
+    }
     json::Array Nodes;
     unsigned Syms = 0;
     for (N X : Li) {
@@ -2286,8 +2297,10 @@ void look(SurveyFile &X, Function &F, FunctionAnalysisManager &FAM, const Functi
       for (unsigned W : {4u, 8u, 16u, 32u}) {
         const std::string End = P->Turn.substr(0, 24) + "_" + std::to_string(W);
         json::Value Block = sampleBlock(X.K, F, T, *P, W, "pare_walker_" + End);
-        if (json::Object *Y = Block.getAsObject())
+        if (json::Object *Y = Block.getAsObject()) {
           (*Y)["enter"] = sampleEntrance(X.K, T, *P, W, "pare_walker_enter_" + End), (*Y)["page"] = samplePaging(X.K, *P, W, "pare_walker_page_" + End);
+          (*Y)["fold"] = sampleFold(X.K, F, *P, W, "pare_walker_fold_" + End), (*Y)["units"] = sampleUnits(X.K, F, *P, W), (*Y)["done"] = sampleDone(X.K, T, *P, "pare_walker_done_" + End);
+        }
         Ks.push_back(std::move(Block));
       }
       X.Turns[P->Turn] = json::Object{{"blocks", std::move(Ks)}, {"text", P->Text}};
