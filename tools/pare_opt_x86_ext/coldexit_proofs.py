@@ -36,7 +36,7 @@ import iced_x86 as iced  # noqa: E402
 import z3 as z  # noqa: E402
 from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import region as regions, schema, verify  # noqa: E402
-from pare_opt_x86_ext import kernels, machine, proofs, turns  # noqa: E402
+from pare_opt_x86_ext import kernels, machine, proofs, strided_proofs, turns  # noqa: E402
 from pare_opt_x86_ext.machine import I, M, X, Z3  # noqa: E402
 from pare_x86_core import solver  # noqa: E402
 from pare_x86_core.solver import bv, conj, disj, extract, from_bytes, require  # noqa: E402
@@ -193,7 +193,7 @@ class Check(planner.Check):
     def plain(self):
         """The conditions as they are, before anything was simplified or widened"""
         b, said, d = self.b, self.said, self.said.t.d
-        return self.loop.entry_hypotheses() + [said.fact(g, None) for g in d["once"]] + [b.ult(said.k, b.const(64, proofs.MOST))] + [said.fact(g) for k in ("count", "stop") for g in d[k]]
+        return self.loop.entry_hypotheses() + [said.fact(g, None) for g in d["once"]] + [b.ult(said.k, b.const(64, strided_proofs.most(self.said.t)))] + [said.fact(g) for k in ("count", "stop") for g in d[k]]
 
     def shut(self, step):
         """No way out is taken. First those behind which there was a cold call: the contract says nothing about what comes after them. This is what all the
@@ -451,19 +451,23 @@ def harmless(prog):
 
 
 class _Watched(I.RegionEnv):
-    """Memory that writes down what is read on the way: `reads`, (stream, offset, bytes); `looked`, (table, how far from its root, bytes). A table holds a
-    function of that distance, one byte at a time. How large it is nobody knows here, so an access has to be shown to be one of a turn."""
-    tables, reads, looked = (), (), ()
+    """Memory that writes down what is read and written on the way: `reads` and `writes` as (stream, offset, bytes);
+    `looked` as (table, how far from its root, bytes). A table holds a function of that distance, one byte at a time.
+    How large it is nobody knows here, so an access has to be shown to be one of a turn."""
+    tables, reads, writes, looked = (), (), (), ()
 
     def fork(self):
         other = super().fork()
-        other.__class__, other.tables, other.reads, other.looked = _Watched, self.tables, self.reads, self.looked
+        other.__class__, other.tables, other.reads, other.writes, other.looked = _Watched, self.tables, self.reads, self.writes, self.looked
         return other
 
     def _check(self, st, r, delta, n, align, ip, write):
         super()._check(st, r, delta, n, align, ip, write)
-        if r.name.startswith("stream") and not write:
-            self.reads += ((int(r.name[6:]), delta, n),)
+        if r.name.startswith("stream"):
+            if write:
+                self.writes += ((int(r.name[6:]), delta, n),)
+            else:
+                self.reads += ((int(r.name[6:]), delta, n),)
 
     def _lookup(self, st, addr, n, align, ip):
         for k, (base, holds) in enumerate(self.tables):
@@ -475,18 +479,95 @@ class _Watched(I.RegionEnv):
         return super()._lookup(st, addr, n, align, ip)
 
 
+def _needs_strided_order(turn):
+    """True when any written stream has inter-element gaps or any stream uses the smaller FAR turn limit."""
+    if strided_proofs.most(turn) != proofs.MOST:
+        return True
+    by_stream = {}
+    for o in turn.d["outs"]:
+        by_stream.setdefault(o["stream"], []).extend(o["elements"])
+    for k, elems in by_stream.items():
+        step = abs(turn.streams[k]["stride"])
+        covered = sorted((off, off + turn.nodes[n]["w"] // 8) for off, n in elems)
+        if not covered or covered[-1][1] - covered[0][0] != step or any(a[1] != b[0] for a, b in zip(covered, covered[1:])):
+            return True
+    return False
+
+
+def is_sparse(turn):
+    """True when any stream has inter-element read/write gaps or needs the FAR turn limit."""
+    if _needs_strided_order(turn):
+        return True
+    for k, s in enumerate(turn.streams):
+        step = abs(s["stride"])
+        if s["reads"]:
+            gets = strided_proofs.joined(strided_proofs.fetched(turn, k))
+            if not gets or len(gets) > 1 or gets[0][1] - gets[0][0] < step:
+                return True
+    return False
+
+
+def sparse_stream_claims(proof, st, turn, w, env, went, skip_streams=frozenset()):
+    """Per-byte SMT claims for sparse streams: every read is loaded by a turn, every write is stored by a turn,
+    and every byte outside stored offsets holds its initial value (mirrors `strided_proofs._questions`)."""
+    o, g, before = z.BitVec("offset", 64), z.BitVec("gap", 64), z.BitVec("before", 8)
+    for k, s in enumerate(turn.streams):
+        if k in skip_streams:
+            continue
+        step = s["stride"]
+        reads_allowed = strided_proofs.loaded(turn, k, w)
+        writes_allowed = strided_proofs.together(strided_proofs.stored(turn, k), step, w)
+        touched_r = sorted({(delta, delta + n) for j, delta, n in env.reads if j == k})
+        if touched_r:
+            proof.claim(f"reads of stream {k}", st, z.Implies(went, z.Implies(strided_proofs.one_of(o, touched_r), strided_proofs.one_of(o, reads_allowed))))
+        touched_w = sorted({(delta, delta + n) for j, delta, n in env.writes if j == k})
+        if touched_w:
+            proof.claim(f"writes of stream {k}", st, z.Implies(went, z.Implies(strided_proofs.one_of(o, touched_w), strided_proofs.one_of(o, writes_allowed))))
+        after, links, own = before, [], {at for lo, hi in writes_allowed for at in range(lo, hi)}
+        for (name, at), (val, i) in sorted((x for x in env.written.items() if x[0][0] == f"stream{k}"), key=lambda x: x[0][1]):
+            if at in own:
+                after = z.If(g == bv(at), z.BitVec(f"stored_{k}_{at & 0xFFFFFFFFFFFFFFFF:x}", 8), after)
+            else:
+                after = z.If(g == bv(at), extract(8 * i + 7, 8 * i, val), after)
+                links.append(z.Implies(g == bv(at), before == env.initial(name, at, 1)))
+        proof.claim(f"gaps of stream {k}", st, z.Implies(conj(went, z.Not(strided_proofs.one_of(g, writes_allowed)), *links), after == before))
+
+
+def _remembered(name, subject, prove, files=HERE):
+    """`proofs.remembered`, preserving solver verdicts (`bitwuzla_status`, `z3_status`) on failed proofs without touching proved rows."""
+    verdicts = {}
+
+    def run():
+        r = prove()
+        if not r.verified and r.details.get("failed"):
+            verdicts["status"] = {"bitwuzla_status": r.bitwuzla_status, "z3_status": r.z3_status}
+            verdicts["lasting"] = proofs.lasting(r.details)
+        return r
+
+    row = proofs.remembered(name, subject, run, files)
+    if not row.get("proved") and verdicts and "bitwuzla_status" not in row:
+        row = {**row, **verdicts["status"]}
+        if verdicts["lasting"]:
+            proofs.refuse(proofs.doubt(name, subject, files), row)
+    return row
+
+
 def ran(code, spec, turn):
     """(proof, the state at the end of each path, the pointers). `spec` says what the first phase may read."""
-    w, streams = spec["lanes"], turn.streams
+    w, streams, sparse = spec["lanes"], turn.streams, is_sparse(turn)
     names = ["numbers", *(f"stream{i}" for i in range(len(streams))), *(f"table{i}" for i in range(len(turn.looks)))]
     require(len(names) <= len(ARGS), "too many arguments")
     pointers = z.BitVecs(" ".join(names), 64)
     areas = [I.Region("numbers", pointers[0], 8 * len(spec["numbers"]), word=8)]
     for i, s in enumerate(streams):
         lo, hi = proofs.extent(s, w)
-        size = {turn.nodes[j]["w"] // 8 for j, n in enumerate(turn.nodes) if n["op"] == "load" and turn.place(j)[:2] == ("stream", i)} | {abs(s["stride"])}
-        areas.append(I.Region(f"stream{i}", pointers[1 + i], hi - lo, word=size.pop() if len(size) == 1 else 1, writable=s["writes"],
-                              reads=((lo, hi) if s["reads"] else (0, 0),), writes=((lo, hi) if s["writes"] else (0, 0),)))
+        if sparse:
+            around = ((lo - strided_proofs.AROUND, hi + strided_proofs.AROUND),)
+            areas.append(I.Region(f"stream{i}", pointers[1 + i], hi - lo, word=1, writable=True, reads=around, writes=around))
+        else:
+            size = {turn.nodes[j]["w"] // 8 for j, n in enumerate(turn.nodes) if n["op"] == "load" and turn.place(j)[:2] == ("stream", i)} | {abs(s["stride"])}
+            areas.append(I.Region(f"stream{i}", pointers[1 + i], hi - lo, word=size.pop() if len(size) == 1 else 1, writable=s["writes"],
+                                  reads=((lo, hi) if s["reads"] else (0, 0),), writes=((lo, hi) if s["writes"] else (0, 0),)))
     prog = I.Program(code)
     harmless(prog)
     proof = I.Bounded(prog, spec["name"], dict(zip(ARGS, pointers)), areas)
@@ -571,7 +652,7 @@ def lanewise(x):
 
 
 def block_queries(turn, spec, code):
-    w, streams = spec["lanes"], turn.streams
+    w, streams, sparse = spec["lanes"], turn.streams, is_sparse(turn)
     require(w in LANES and turn.d["outs"], "a block of another kind")
     asks = {k: (low, high) for k, low, high in spec["asks"]}
     require(asks == {a["stream"]: (a["low"], a["high"] + (w - 1) * streams[a["stream"]]["stride"]) for a in turn.asks} and len(asks) == len(spec["asks"]), "the block asks about other bytes than the turn")
@@ -604,7 +685,10 @@ def block_queries(turn, spec, code):
             continue
         # CI-2 (3): who does not, has done all turns, and nothing else.
         done += 1
-        require(written == promised, "the block writes other bytes than its turns")
+        if sparse:
+            sparse_stream_claims(proof, st, turn, w, env, went)
+        else:
+            require(written == promised, "the block writes other bytes than its turns")
         for o in turn.d["outs"]:
             for off, node in o["elements"]:
                 for lane in range(w):
@@ -612,12 +696,16 @@ def block_queries(turn, spec, code):
                     (got,) = proofs.narrow([env.read(f"stream{o['stream']}", at, n)])
                     proof.claim(f"stream {o['stream']} byte {at}", st, z.Implies(conj(went, *value.sane(lane, node)), got == value(lane, node)))
     require(done, "a block that never does anything")
+    if sparse:
+        sums = strided_proofs.Sums()
+        out = [(name, lanewise(sums.goal(q))) for name, q in proof.queries()]
+        return out + [(f"sums {i}", bad) for i, bad in enumerate(sums.asked.values())]
     return [(name, lanewise(q)) for name, q in proof.queries()]
 
 
 def block(text, spec, code):
     about = {"code": hashlib.sha256(code).hexdigest(), "lanes": spec["lanes"]}
-    return proofs.remembered(f"block {spec['name']}", [text, spec, about["code"]], lambda: solver.conclude(spec["name"], lambda: block_queries(Turn(text), spec, code), about, budget_ms=proofs.BUDGET_MS), HERE)
+    return _remembered(f"block {spec['name']}", [text, spec, about["code"]], lambda: solver.conclude(spec["name"], lambda: block_queries(Turn(text), spec, code), about, budget_ms=proofs.BUDGET_MS), HERE)
 
 
 # -- CI-4: the code in front, and pages -------------------------------------------------------------------------------------------------
@@ -657,10 +745,11 @@ def beside_queries(turn, spec, body):
         return
     known, bound = least_turns(turn, spec, body)
     count, areas = bound.count, turn.streams + turn.blocks
+    limit = strided_proofs.most(turn)
     steps = sorted({abs(s["stride"]) for s in turn.streams})
     swaps = [((bound.value - bv(1)) * bv(d), z.BitVec(f"reach{d}", 64)) for d in steps]  # no multiplication is left in the question
-    limits = [z.ULE(new, bv(proofs.MOST * d)) for d, (_, new) in zip(steps, swaps)]
-    yield "at most, beside", conj(*bound.given, z.UGT(count, bv(proofs.MOST)))
+    limits = [z.ULE(new, bv(limit * d)) for d, (_, new) in zip(steps, swaps)]
+    yield "at most, beside", conj(*bound.given, z.UGT(count, bv(limit)))
     for k, a, ask in turn.d["beside"]:
         if not ask:
             continue
@@ -675,14 +764,18 @@ def beside_queries(turn, spec, body):
 
 
 def entrance_queries(turn, spec, body, lanes):
-    yield from proofs.entrance_queries(turn, spec, body, True)
+    require(all(0 < abs(s["stride"]) <= strided_proofs.LONGEST_STEP for s in turn.streams), "steps that are too long")
+    if is_sparse(turn) or any(s["stride"] < 0 for s in turn.streams):
+        yield from strided_proofs.entrance_queries(turn, spec, body, True)
+    else:
+        yield from proofs.entrance_queries(turn, spec, body, True)
     yield from beside_queries(turn, spec, body)
     _, bound = least_turns(turn, spec, body)
     yield "a whole block", conj(*bound.sure, z.ULT(bound.value, bv(lanes)))
 
 
 def entrance(text, spec, body, lanes):
-    return proofs.remembered(f"entrance {spec['name']}", [text, spec, body, lanes], lambda: solver.conclude(spec["name"], lambda: list(entrance_queries(Turn(text), spec, body, lanes)), {}, budget_ms=proofs.BUDGET_MS), HERE)
+    return _remembered(f"entrance {spec['name']}", [text, spec, body, lanes], lambda: solver.conclude(spec["name"], lambda: list(entrance_queries(Turn(text), spec, body, lanes)), {}, budget_ms=proofs.BUDGET_MS), HERE)
 
 
 def page_queries(turn, spec, body):
@@ -704,9 +797,15 @@ def page_queries(turn, spec, body):
 
 
 def page(text, spec, body):
-    return proofs.remembered(f"page {spec['page']['name']}", [text, spec, body], lambda: solver.conclude("page", lambda: list(page_queries(Turn(text), spec, body)), {}, budget_ms=proofs.BUDGET_MS), HERE)
+    return _remembered(f"page {spec['page']['name']}", [text, spec, body], lambda: solver.conclude("page", lambda: list(page_queries(Turn(text), spec, body)), {}, budget_ms=proofs.BUDGET_MS), HERE)
+
+
+def order_queries(turn):
+    """A block does the loads of all its turns before any store, and so does a turn: none may read what an earlier turn wrote."""
+    require(all(0 < abs(s["stride"]) <= strided_proofs.LONGEST_STEP for s in turn.streams), "steps that are too long")
+    return list(strided_proofs.order_queries(turn) if _needs_strided_order(turn) else proofs.order_queries(turn))
 
 
 def order(text):
     """A block does the loads of all its turns before any store, and so does a turn: none may read what an earlier turn wrote."""
-    return proofs.remembered("order coldexit", text, lambda: solver.conclude("order", lambda: list(proofs.order_queries(Turn(text)))), HERE)
+    return _remembered("order coldexit", text, lambda: solver.conclude("order", lambda: order_queries(Turn(text))), HERE)

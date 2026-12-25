@@ -184,7 +184,7 @@ def static(job):
         if kind == "frozen":
             r = walker_proofs.frozen(*args)
             return None if r["proved"] else r
-        if kind == "order":  # can it be stated? That there are no gaps between the elements for example
+        if kind == "order":  # can it be stated? Duplicate writes or carried values read from written streams, for example
             walker_proofs.order_queries(walker_turn.Turn(args[0]))
         if kind == "block" and (at := unaligned(args[2])) is not None:
             raise proofs.solver.Reject(f"an aligned access at {at:#x} to an address that may not be aligned")

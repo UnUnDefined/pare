@@ -23,6 +23,7 @@ import functools
 import hashlib
 import importlib
 import json
+import re
 import signal
 import tempfile
 from pathlib import Path
@@ -42,11 +43,75 @@ def candidates(contracts, survey, workers=1):
     return found
 
 
+_SAT_TOKEN = re.compile(r"(?<![a-z0-9_.-])sat(?![a-z0-9_-]|\.[a-z0-9_])")
+_REFUTED_WORD = re.compile(r"(?<!\bnot\s)\brefuted\b|(?<!\bno\s)(?<!\bwithout\s)\bcounterexample\b")
+_UNKNOWN_VERDICT = re.compile(
+    r"(?:bitwuzla|z3)\s*[:=]\s*['\"]?unknown['\"]?"
+    r"|\(\s*['\"]?(?:unknown|unsat)['\"]?\s*,\s*['\"]?unknown['\"]?\s*\)"
+    r"|\(\s*['\"]?unknown['\"]?\s*,\s*['\"]?(?:unknown|unsat)['\"]?\s*\)"
+)
+_SOLVER_FIELDS = (
+    "bitwuzla", "z3", "bitwuzla_status", "z3_status", "bz_res", "z3_res",
+    "status", "statuses", "solver_status", "solver_statuses", "answers", "verdicts", "solvers", "failed",
+)
+
+
+def _verdict_has(value, target):
+    """True if a structured solver verdict field contains `target` ('sat' or 'unknown')."""
+    if isinstance(value, str):
+        return value.strip().lower() == target
+    if isinstance(value, dict):
+        return any(_verdict_has(v, target) for v in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return any(_verdict_has(v, target) for v in value)
+    return False
+
+
+def _solver_records(row, failed):
+    out = [row]
+    if isinstance(row.get("details"), dict):
+        out.append(row["details"])
+    if isinstance(row.get("turn_proof"), dict):
+        out.append(row["turn_proof"])
+    for p in failed:
+        out.append(p)
+        if isinstance(p.get("details"), dict):
+            out.append(p["details"])
+    return out
+
+
+def _has_sat(records, texts):
+    """True whenever ANY solver returned `sat` (counterexample found), taking precedence over timeout/unknown."""
+    for d in records:
+        if d.get("sat") is True or d.get("refuted") is True or bool(d.get("counterexample")):
+            return True
+        if any(k in d and _verdict_has(d[k], "sat") for k in _SOLVER_FIELDS):
+            return True
+    return any(_SAT_TOKEN.search(text) or _REFUTED_WORD.search(text) for text in texts)
+
+
+def _has_timeout(records, texts):
+    """True strictly for genuine solver budget expiry / `unknown` (called only when zero `sat` was seen)."""
+    if any(d.get("timeout") for d in records):
+        return True
+    if any(k in d and _verdict_has(d[k], "unknown") for d in records for k in _SOLVER_FIELDS):
+        return True
+    return any(
+        any(s in text for s in ("timeout", "timed out", "not decided in", "proof exceeded", "budget exceeded", "budget exhausted"))
+        or bool(_UNKNOWN_VERDICT.search(text))
+        for text in texts
+    )
+
+
 def refusal_stage(row):
     """Classify the planner's first failure. Keep its wording separately, including details of the obligation."""
     why = row["why"].lower()
-    failed = next((p for p in row.get("proofs", ()) if not p.get("proved")), {})
-    if row.get("timeout") or failed.get("timeout") or any(s in why for s in ("timeout", "timed out", "not decided in", "proof exceeded", "budget exceeded", "budget exhausted")):
+    failed = [p for p in row.get("proofs", ()) if isinstance(p, dict) and not p.get("proved")]
+    records = _solver_records(row, failed)
+    texts = [why, *(str(p.get("why", "")).lower() for p in failed)]
+    if _has_sat(records, texts):
+        return "refuted"
+    if _has_timeout(records, texts):
         return "timeout"
     if any(s in why for s in ("wd-01", "wd01", "undef or poison", "undef and poison", "may be undefined", "noundef")):
         return "wd01_vetoed"

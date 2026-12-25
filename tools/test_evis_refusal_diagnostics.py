@@ -148,6 +148,107 @@ class Refusals(Case):
         self.assertEqual(vec.refusal_stage(dict(why="not proved: block", proofs=[dict(proved=False, timeout=True)])), "timeout")
         self.assertEqual(vec.refusal_stage(dict(why="unmentioned memory", turn_proof=None)), "proof_failed")
 
+    def test_refuted_vs_timeout_classification(self):
+        refuted_rows = [
+            dict(why="not proved: block proof exceeded 45s", proofs=[dict(proved=False, timeout=True, bitwuzla_status="unknown", z3_status="sat")]),
+            dict(why="not proved: block", proofs=[dict(proved=False, bitwuzla_status="sat", z3_status="unknown")]),
+            dict(why="not proved: block", proofs=[dict(proved=False, bitwuzla_status="sat", z3_status="sat")]),
+            dict(why="not proved: block", proofs=[dict(proved=False, bitwuzla_status="unsat", z3_status="sat")]),
+            dict(why="not proved: block", proofs=[dict(proved=False, timeout=True, why="proof exceeded 45s"), dict(proved=False, bitwuzla="unknown", z3="sat")]),
+            dict(why="not proved: block", proofs=[dict(proved=False, answers=["unknown", "sat"])]),
+            dict(why="not proved: block", proofs=[dict(proved=False, failed={"q": ["unknown", "sat"]})]),
+            dict(why="not proved: block (bitwuzla=unknown, z3=sat)"),
+            dict(why="not proved: block proof exceeded 45s; z3 returned sat."),
+            dict(why="not proved: block", details=dict(counterexample=dict(x=1)), timeout=True),
+            dict(why="not proved: turn", turn_proof=dict(bitwuzla_status="unknown", z3_status="sat")),
+        ]
+        for row in refuted_rows:
+            with self.subTest(expected="refuted", row=row):
+                self.assertEqual(vec.refusal_stage(row), "refuted")
+
+        timeout_rows = [
+            dict(why="not decided in 8 s"),
+            dict(why="not proved: block proof exceeded 45s", proofs=[dict(proved=False, timeout=True)]),
+            dict(why="not proved: block", proofs=[dict(proved=False, bitwuzla_status="unknown", z3_status="unknown")]),
+            dict(why="not proved: block", proofs=[dict(proved=False, bitwuzla_status="unsat", z3_status="unknown")]),
+            dict(why="not proved: block", proofs=[dict(proved=False, bitwuzla_status="unknown", z3_status="unsat")]),
+            dict(why="not proved: block (bitwuzla=unknown, z3=unknown)"),
+            dict(why="not proved: block ('unknown', 'unsat')"),
+            dict(why="not proved: block", proofs=[dict(proved=True, z3_status="sat"), dict(proved=False, timeout=True)]),
+        ]
+        for row in timeout_rows:
+            with self.subTest(expected="timeout", row=row):
+                self.assertEqual(vec.refusal_stage(row), "timeout")
+
+        non_sat_rows = [
+            (dict(why="not proved: block llvm.uadd.sat.i8"), "proof_failed"),
+            (dict(why="not proved: block uadd_sat"), "proof_failed"),
+            (dict(why="not proved: block usub.sat"), "proof_failed"),
+            (dict(why="not proved: block unsat"), "proof_failed"),
+            (dict(why="not proved: block not refuted, no counterexample"), "proof_failed"),
+            (dict(why="not proved: block saturating add"), "proof_failed"),
+            (dict(why="unknown callee foo"), "planner_refused"),
+        ]
+        for row, expected in non_sat_rows:
+            with self.subTest(expected=expected, row=row):
+                self.assertEqual(vec.refusal_stage(row), expected)
+
+    def test_refuted_and_timeout_cold_warm_negative_cache(self):
+        self.survey_file("vec/walker", loop("refuted_w"), loop("timed_w"),
+                         turns={TURN: dict(blocks=[dict(lanes=8)])})
+        self.survey_file("vec/coldexit", loop("refuted_c"), loop("timed_c"))
+        w_rows = [
+            dict(loop("refuted_w"), lanes=8, why="not proved: block proof exceeded 45s",
+                 proofs=[dict(name="block", proved=False, timeout=True, bitwuzla_status="unknown", z3_status="sat", why="proof exceeded 45s")]),
+            dict(loop("timed_w"), lanes=8, why="not proved: block proof exceeded 45s",
+                 proofs=[dict(name="block", proved=False, timeout=True, bitwuzla_status="unknown", z3_status="unknown", why="proof exceeded 45s")]),
+        ]
+        c_rows = [
+            dict(loop("refuted_c"), lanes=4, why="not proved: order ['own bytes 0']",
+                 proofs=[dict(name="order coldexit", proved=False, bitwuzla_status="sat", z3_status="sat", why="['own bytes 0']")]),
+            dict(loop("timed_c"), lanes=4, why="not proved: block ['q0']",
+                 proofs=[dict(name="block", proved=False, bitwuzla_status="unknown", z3_status="unsat", why="['q0']")]),
+        ]
+        with mock.patch.object(walker_planner, "make", return_value=([], {}, w_rows)) as wm, \
+                mock.patch.object(coldexit_planner, "make", return_value=([], {}, c_rows)) as cm:
+            cold = self.result()
+            warm = self.result()
+            self.assertEqual((wm.call_count, cm.call_count), (1, 1))
+        self.assertEqual(cold.planner_refusals, warm.planner_refusals)
+        self.assertEqual({r["function"]: r["stage"] for r in cold.planner_refusals}, {
+            "refuted_w": "refuted", "timed_w": "timeout", "refuted_c": "refuted", "timed_c": "timeout"})
+        self.assertEqual({tuple(sorted(r)) for r in cold.planner_refusals}, {
+            ("family", "function", "header", "hook", "module", "origin", "reason", "source", "stage", "width")})
+
+    def test_remembered_preserves_solver_verdicts_without_touching_proved_rows(self):
+        from pare_opt_x86_ext import coldexit_proofs, machine
+        out = self.d / "proofs_out"
+        with mock.patch.object(machine, "OUT", out):
+            calls = []
+            def ask(bz, z3_st, verified):
+                calls.append((bz, z3_st, verified))
+                details = {"queries": 3} if verified else {"queries": 3, "failed": ["q0"]}
+                return solver.DualSmtResult("p", bz, z3_st, verified, 120.0, details)
+
+            refuted_cold = coldexit_proofs._remembered("p_ref", ["s1"], lambda: ask("unknown", "sat", False))
+            refuted_warm = coldexit_proofs._remembered("p_ref", ["s1"], lambda: self.fail("should hit negative cache"))
+            self.assertEqual(refuted_cold, refuted_warm)
+            self.assertEqual((refuted_cold["bitwuzla_status"], refuted_cold["z3_status"]), ("unknown", "sat"))
+            self.assertEqual(vec.refusal_stage(dict(why="not proved: p_ref proof exceeded 45s", proofs=[{**refuted_warm, "timeout": True}])), "refuted")
+
+            timeout_cold = coldexit_proofs._remembered("p_to", ["s2"], lambda: ask("unknown", "unknown", False))
+            timeout_warm = coldexit_proofs._remembered("p_to", ["s2"], lambda: self.fail("should hit negative cache"))
+            self.assertEqual(timeout_cold, timeout_warm)
+            self.assertEqual((timeout_cold["bitwuzla_status"], timeout_cold["z3_status"]), ("unknown", "unknown"))
+            self.assertEqual(vec.refusal_stage(dict(why="not proved: p_to ['q0']", proofs=[timeout_warm])), "timeout")
+
+            ok_cold = coldexit_proofs._remembered("p_ok", ["s3"], lambda: ask("unsat", "unsat", True))
+            ok_warm = coldexit_proofs._remembered("p_ok", ["s3"], lambda: self.fail("should hit positive cache"))
+            self.assertEqual(ok_cold, ok_warm)
+            self.assertNotIn("bitwuzla_status", ok_cold)
+            self.assertNotIn("z3_status", ok_cold)
+            self.assertEqual(len(calls), 3)
+
     def test_real_reduction_and_surveyed_planner_rows_without_turn(self):
         # turns.selected emits a refusal without a turn id when the survey lost its text.
         self.survey_file("reduce", loop("sum", reductions=[{"op": "add"}]))
@@ -329,6 +430,25 @@ class Plans(Case):
         self.assertEqual([d.candidate.params["lanes"] for d in cold.accepted], [4])
         self.assertEqual(cold.planner_refusals, warm.planner_refusals)
         self.assertEqual([(r["width"], r["stage"]) for r in cold.planner_refusals], [(16, "proof_failed"), (8, "price_rejected")])
+
+    def test_refuted_alongside_accepted_preserves_plan_sha256_cold_and_warm(self):
+        self.survey_file("vec", loop("won"), loop("cgmath_refuted"), loop("genuine_to"))
+        entries, evidence, rows = accepted()
+        rows.append(dict(loop("cgmath_refuted"), lanes=8, why="not proved: block proof exceeded 45s",
+                         proofs=[dict(name="block", proved=False, timeout=True, bitwuzla_status="unknown", z3_status="sat", why="proof exceeded 45s")]))
+        rows.append(dict(loop("genuine_to"), lanes=8, why="not proved: block proof exceeded 45s",
+                         proofs=[dict(name="block", proved=False, timeout=True, bitwuzla_status="unknown", z3_status="unknown", why="proof exceeded 45s")]))
+        with mock.patch.object(planner, "make", return_value=(entries, evidence, rows)) as make:
+            cold = self.result()
+            warm = self.result()
+            self.assertEqual(make.call_count, 1)
+        self.assertEqual(cold.decisions, warm.decisions)
+        self.assertEqual(cold.planner_refusals, warm.planner_refusals)
+        self.assertEqual({r["function"]: r["stage"] for r in cold.planner_refusals},
+                         {"cgmath_refuted": "refuted", "genuine_to": "timeout"})
+        for tag, res in (("cold_ref", cold), ("warm_ref", warm)):
+            made = arbiter.write(self.d / f"{tag}.json", res, *DIGESTS, b"k" * 32)
+            self.assertEqual(made["digests"]["plan_sha256"], "d5cc19f02165aede90bf8ccffa89572db35aff4cc3039482841097a88071654e")
 
 
 if __name__ == "__main__":

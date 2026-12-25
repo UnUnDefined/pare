@@ -124,6 +124,17 @@ def gather(contracts, survey, only=None, refused=None, force=None):
     return out
 
 
+def static(job):
+    """Fast static check before launching solver workers: only ever says no."""
+    kind, args = job
+    try:
+        if kind == "order":
+            coldexit_proofs.order_queries(coldexit_proofs.Turn(args[0]))
+    except (proofs.solver.Reject, ValueError, KeyError, IndexError) as e:
+        return {"name": kind, "proved": False, "queries": 0, "seconds": 0, "why": str(e)}
+    return None
+
+
 def questions(turn, spec, codes, read):
     """The proofs of one loop besides that of its turn, as (kind, arguments)"""
     text = turn["text"]
@@ -162,7 +173,11 @@ def make(contracts, survey, workers=None, only=None, force=None):
         row["why"] = why or ("" if facts else "the turn is not proved, and nobody says why")
         if facts:
             try:
-                jobs += [(row, job) for job in questions(turn, spec, codes, read)]
+                some = questions(turn, spec, codes, read)
+                if no := next(filter(None, map(static, some)), None):
+                    row["proofs"], row["why"] = [no], f"not proved: {no['name']} {no['why']}"[:200]
+                else:
+                    jobs += [(row, job) for job in some]
             except turns.MALFORMED as e:
                 row["why"] = turns.unread(e)
     first = {}  # each question once
