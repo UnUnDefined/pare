@@ -12,8 +12,8 @@ import hashlib
 import json
 import os
 import re
-import signal
 import sys
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -485,10 +485,6 @@ def filled(region, known):
 SECONDS = {"crc_fold": 600}  # for one kernel and one loop, else 30. A new polynomial is proved on the way, once
 
 
-def _late(*_):
-    raise TimeoutError
-
-
 def plan_region(job):
     """(entry, evidence) or (None, {kind: why not}) for one loop. Runs in a process of its own."""
     contract, tables, print_, kinds, known = job
@@ -497,26 +493,35 @@ def plan_region(job):
     if not r.usable or contract["kind"] != "loop" or meta.get("header_block") is None:
         return None, {"": "not a loop with a complete contract"}
     whole = None
+
+    def turn(kind):
+        nonlocal whole
+        whole = whole or filled(r, known)
+        full, facts = whole
+        entry, evidence = KINDS[kind](full, tables) if kind == "scan" else KINDS[kind](full)
+        if facts:
+            evidence["lookups"] = facts
+        return entry, evidence
+
     for kind in kinds:
-        signal.signal(signal.SIGALRM, _late)
-        signal.setitimer(signal.ITIMER_REAL, SECONDS.get(kind, 30))
-        try:
-            whole = whole or filled(r, known)
-            (full, facts) = whole
-            entry, evidence = KINDS[kind](full, tables) if kind == "scan" else KINDS[kind](full)
-            if facts:
-                evidence["lookups"] = facts
+        seconds = SECONDS.get(kind, 30)
+        try:  # `limited` and no alarm of our own: one that rings only once is lost if whoever runs then takes a TimeoutError for a file that cannot be read
+            found, late = census.limited(lambda kind=kind: turn(kind), seconds)
         except No as e:
             why[kind] = str(e)
             continue
-        except TimeoutError:
-            why[kind] = f"not decided in {SECONDS.get(kind, 30)} s"
-            continue
-        except (verify.Unsupported, KeyError, ValueError, IndexError) as e:
+        except (verify.Unsupported, solver.Reject) as e:
             why[kind] = f"error {e!r}"
             continue
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
+        except (KeyError, ValueError, IndexError) as e:  # the loop stays as it is, and that is safe, but it is a mistake in here and somebody should hear of it
+            why[kind] = f"error {e!r}"
+            at = traceback.extract_tb(e.__traceback__)[-1]
+            print(f"pare_opt_x86: {kind} failed on {meta.get('function')} with {e!r} at {Path(at.filename).name}:{at.lineno}, the loop stays as it is", file=sys.stderr, flush=True)
+            continue
+        if late:
+            why[kind] = f"not decided in {seconds} s"
+            continue
+        entry, evidence = found
         evidence["preconditions"] = [{"need": n, "status": s, "by": by} for n, s, by in COMMON + NEEDS[kind]]
         evidence.update(region=r.id, contract=r.digest, function=meta["function"], demangled=meta.get("demangled", ""), source=meta.get("source", ""))
         proof = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
@@ -580,14 +585,26 @@ def make(contracts, survey, workers=2, only=None):
 
 
 def main(argv):
-    a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument("contracts"), a.add_argument("survey"), a.add_argument("plan")
-    a.add_argument("--workers", type=int, default=2)
-    a = a.parse_args(argv)
-    os.environ.setdefault("EVIS_USE_LIBEVIS", "0")  # the plan written here is for the old plugin
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("contracts")
+    p.add_argument("survey")
+    p.add_argument("plan", type=Path)
+    p.add_argument("--workers", type=int, default=2)
+    a = p.parse_args(argv)
+    for what, folder in (("contracts", a.contracts), ("survey", a.survey)):  # a folder that is not there has no loops, and an empty plan looks like an answer
+        if not Path(folder).is_dir():
+            p.error(f"{what}: {folder} is not a folder")
+    if not a.plan.parent.is_dir():
+        p.error(f"plan: there is no folder {a.plan.parent}")
+    if a.plan.is_dir() or a.plan.with_suffix(".proofs.json").is_dir():
+        p.error("plan and proof outputs must be files")
+    if a.workers < 1:
+        p.error(f"--workers {a.workers}: at least 1")
+    if kernels.LEGACY_BUILD.is_file():
+        os.environ.setdefault("EVIS_USE_LIBEVIS", "0")  # the plan written here is for the old plugin, as long as there is one
     entries, evidence, refused = make(a.contracts, a.survey, a.workers)
     kernels.write_plan(a.plan, entries)
-    Path(a.plan).with_suffix(".proofs.json").write_text(json.dumps(evidence, indent=1))
+    a.plan.with_suffix(".proofs.json").write_text(json.dumps(evidence, indent=1))
     print(f"{len(entries)} loops planned: {dict(collections.Counter(e['kind'] for e in entries))}")
     for k, n in refused.most_common(20):
         print(f"{n:6} {k}")

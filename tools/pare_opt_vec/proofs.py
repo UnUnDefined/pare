@@ -35,6 +35,7 @@ Not proved: that the plugin reads the code right. tools/test_pare_opt_vec.py tes
 import argparse
 import ctypes
 import json
+import re
 import resource
 import sys
 import time
@@ -43,7 +44,7 @@ from pathlib import Path
 import bitwuzla
 import z3
 
-MAX_STEP, MAX_SPAN, MAX_STRIDE, MAX_TURNS = 1024, 1024, 4096, 1 << 40  # as in pare_vec_prefix.cpp, the test compares them
+MAX_STEP, MAX_SPAN, MAX_STRIDE, MAX_TURNS = 1024, 1024, 4096, 1 << 40  # as in llvm-plugin/evis/evis_seq_vec_prefix.cpp, the tests compare them
 WIDTHS = (8, 16, 32, 64)
 LIMIT_MS = 60000
 
@@ -425,39 +426,75 @@ def check(q):
 # -- what the plugin wrote ---------------------------------------------------------------------------------------
 
 def covers(form):
-    """Is this test among the claims?"""
-    if form["form"] == "same":
+    """Check the parameters of a prefix guard against the proved cases."""
+    if not isinstance(form, dict):
+        return False
+    kind, width = form.get("form"), form.get("width")
+    if type(width) is not int or width not in WIDTHS:
+        return False
+    if kind == "same":
         return True  # the answer does not change from turn to turn, and it is asked in front
-    fits = max(form["m"], form["span"]) < 1 << form["width"]
-    return fits and form["width"] in WIDTHS and 1 <= form["m"] <= MAX_STEP and 0 <= form["span"] <= MAX_SPAN and (form["span"] == 0 or not form["exact"])
+    m, span, exact = form.get("m"), form.get("span"), form.get("exact")
+    if kind not in ("up", "down") or type(m) is not int or type(span) is not int or type(exact) is not bool:
+        return False
+    # The plugin records the predicate. Callers checking just the arithmetic can omit it.
+    predicates = ("eq", "uge", "ugt", "sge", "sgt") if kind == "up" else ("eq", "ule", "ult", "sle", "slt")
+    if "test" in form and form["test"] not in predicates:
+        return False
+    return max(m, span) < 1 << width and 1 <= m <= MAX_STEP and 0 <= span <= MAX_SPAN and (span == 0 or not exact)
+
+
+def ranges_covered(x):
+    """The same for the test that two ranges of addresses have no byte in common."""
+    if not isinstance(x, dict):
+        return False
+    stride, span = x.get("stride"), x.get("span")
+    return x.get("way") in ("up", "down") and type(stride) is int and type(span) is int and 0 <= stride <= MAX_STRIDE and 0 < span <= 1 << 22
 
 
 def from_log(path):
     """[what is not proved], and how many tests there were."""
     bad, n = [], 0
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
+    for i, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
         r = json.loads(line)
+        if not isinstance(r, dict) or any(type(r.get(k)) is not bool for k in ("applied", "vector")):
+            raise ValueError(f"line {i}: expected boolean applied and vector fields")
         if r["applied"] or r["vector"]:
+            if not isinstance(r.get("function"), str) or any(not isinstance(r.get(k), list) for k in ("forms", "ranges")):
+                raise ValueError(f"line {i}: expected a function name and lists of forms and ranges")
             n += len(r["forms"]) + len(r["ranges"])
             bad += [f"{r['function']}: {f}" for f in r["forms"] if not covers(f)]
-            bad += [f"{r['function']}: {x}" for x in r["ranges"] if not (x["way"] in ("up", "down") and 0 <= x["stride"] <= MAX_STRIDE and 0 < x["span"] <= 1 << 22)]
+            bad += [f"{r['function']}: {x}" for x in r["ranges"] if not ranges_covered(x)]
     return bad, n
 
 
 def main(argv=None):
-    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("--part", default="0/1")
-    a.add_argument("--only")
-    a.add_argument("--log")
-    a = a.parse_args(argv)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--part", default="0/1")
+    p.add_argument("--only")
+    p.add_argument("--log", type=Path)
+    a = p.parse_args(argv)
+    if a.log is not None and not a.log.is_file():
+        p.error(f"--log: there is no file {a.log}")
+    part = re.fullmatch(r"(\d+)/(\d+)", a.part)
+    if not part or int(part[1]) >= int(part[2]):
+        p.error(f"--part {a.part}: I/N with 0 <= I < N")
     ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE: a crash must not stall WSL
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    if a.log:
-        bad, n = from_log(a.log)
+    if a.log is not None:
+        try:
+            bad, n = from_log(a.log)
+        except (OSError, ValueError) as e:
+            p.error(f"--log {a.log}: {e}")
         print(f"{n} tests in the log, {len(bad)} not proved", *bad, sep="\n  ")
         return bool(bad)
-    i, of = map(int, a.part.split("/"))
-    todo = [q for q in claims() + spoiled() if not a.only or a.only in q.name][i::of]
+    i, of = map(int, part.groups())
+    asked = [q for q in claims() + spoiled() if not a.only or a.only in q.name]
+    if not asked:
+        p.error(f"--only {a.only}: no claim has this in its name")  # else nothing is asked, and that looks like a proof
+    todo = asked[i::of]
+    if not todo:
+        p.error(f"--part {a.part}: no claims in this part")
     start, bad, slow = time.monotonic(), [], (0, "")
     for q in todo:
         began = time.monotonic()

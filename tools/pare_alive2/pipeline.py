@@ -28,7 +28,14 @@ def quiet():
 
 
 def plugin():
-    return Path(subprocess.run(["bash", ROOT / "llvm-plugin/build.sh"], capture_output=True, text=True, check=True).stdout.strip())
+    """The plugin that writes contracts. The one of its own as long as its script is there, else libevis.so: that has the same pass and the same variables."""
+    script = next((x for x in (ROOT / "llvm-plugin/build.sh", ROOT / "llvm-plugin/build_evis.sh") if x.is_file()), None)
+    if script is None:
+        raise SystemExit("llvm-plugin has neither build.sh nor build_evis.sh")
+    r = subprocess.run(["bash", script], capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit(f"{script.name}: the plugin does not build\n{r.stderr[-3000:]}")
+    return Path(r.stdout.strip())
 
 
 def tool(name, *args, text=None, ok=True):
@@ -42,7 +49,7 @@ def extract(ir, so, mode="full", passes="pare-contract"):
     """Every contract the plugin writes about this IR, as it is on disk."""
     with tempfile.TemporaryDirectory(prefix="pare-wd-") as d:
         Path(d, "in.ll").write_text(ir)
-        env = {**{k: v for k, v in os.environ.items() if not k.startswith("PARE_CONTRACT")}, "LD_LIBRARY_PATH": str(DEV / "lib"), "PARE_CONTRACT_OUT": d,
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith(("PARE_", "EVIS_"))}, "LD_LIBRARY_PATH": str(DEV / "lib"), "PARE_CONTRACT_OUT": d,
                **{f"PARE_CONTRACT_{k}": v for k, v in MODES[mode].items()}}
         r = subprocess.run([DEV / "bin/opt", f"-load-pass-plugin={so}", f"-passes={passes}", "-disable-output", Path(d, "in.ll")], capture_output=True, text=True, env=env, timeout=120)
         if r.returncode:

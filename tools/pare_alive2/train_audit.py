@@ -15,6 +15,7 @@ import collections
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,7 +24,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tools/pare_bench")]
+sys.path.insert(0, str(ROOT / "tools"))
 OUT = ROOT / "target/wd-audit"
 HOT = 0.1  # percent
 SIDES = ("old", "new")
@@ -37,14 +38,18 @@ def read(name):
 # -- the corpus through both plugins ------------------------------------------------------------------
 
 def build(old):
-    import runtime_bench as rb
     from pare_alive2 import pipeline
+    new = pipeline.plugin()
+    if not new.is_file():
+        raise SystemExit(f"the build did not produce a plugin at {new}")
+    sys.path.insert(0, str(ROOT / "tools/pare_bench"))
+    import runtime_bench as rb
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
     rb.OUT, so = OUT / "run", OUT / "libpare_contract.so"  # one path for both, since the flags are part of the names of symbols
     rb.plugin = lambda: str(so)
     binaries = []
-    for side, plugin in zip(SIDES, (Path(old), pipeline.plugin())):
+    for side, plugin in zip(SIDES, (Path(old), new)):
         start = time.monotonic()
         shutil.copy(plugin, so)
         rb.build("train", 1)
@@ -264,7 +269,6 @@ def rewritten(bc, work):
 
 def alive(files, name, turns, seconds):
     """What Alive2 says to the same rewrite: one word, and why."""
-    import re
     tool = Path.home() / ".cache/pare-alive2/bin/alive-tv"
     if not tool.exists():
         return "not built", ""
@@ -288,7 +292,6 @@ OPPOSITE = {"eq": "ne", "ne": "eq", "ult": "uge", "uge": "ult", "ugt": "ule", "u
 
 def broken(before, after, name, most=4):
     """The rewritten function with one comparison turned round. First those that the rewrite put in, then some of the others."""
-    import re
     start = next(m.start() for m in re.finditer(r"^define .*", after, re.M) if f"{name}(" in m[0])
     end, old, new, rest = after.index("\n}", start), set(re.findall(r"= (icmp .*)", before)), [], []
     for m in re.finditer(r"= (icmp (?:samesign )?)(\w+)( .*)", after[start:end]):
@@ -351,7 +354,18 @@ def main(argv):
     p.add_argument("--seconds", type=int, default=30, help="for one part of a function")
     p.add_argument("--into", default="refine", help="folder for the answers")
     a = p.parse_args(argv)
-    part = int(a.part.split("/")[0]) - 1, int(a.part.split("/")[1])
+    part = re.fullmatch(r"(\d+)/(\d+)", a.part)
+    if not part or not 1 <= int(part[1]) <= int(part[2]):
+        p.error(f"--part {a.part}: I/N with 1 <= I <= N")
+    part = int(part[1]) - 1, int(part[2])
+    if a.what == "build":
+        if not a.old or not a.old.is_file():
+            p.error(f"build needs --old FILE, and {a.old} is no file" if a.old else "build needs --old FILE")
+        a.old = a.old.resolve()
+        if a.old.is_relative_to(OUT.resolve()):
+            p.error(f"--old must be outside {OUT}, which build replaces")
+    if a.what == "refine" and not a.crates:
+        p.error("refine needs the name of a crate")
     os.environ["PARE_WORKERS"] = "1"
     {"build": lambda: build(a.old), "count": count, "prove": lambda: prove(part, a.budget), "report": report, "refine": lambda: refine(a.crates, part, a.turns, a.seconds, a.into)}[a.what]()
 

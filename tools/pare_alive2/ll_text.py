@@ -107,14 +107,23 @@ class Reader:
         return self.t[self.i + k] if self.i + k < len(self.t) else ""
 
     def next(self):
+        # peek() can signal EOF. Consuming a token must either advance or refuse the line.
+        need(self.i < len(self.t), "unexpected end of LLVM IR")
         self.i += 1
-        return self.t[self.i - 1] if self.i <= len(self.t) else ""
+        return self.t[self.i - 1]
 
     def take(self, x):
         if self.peek() == x:
             self.i += 1
             return True
         return False
+
+    def number(self):
+        x = self.next()
+        try:
+            return int(x)
+        except ValueError as e:
+            raise Unsupported(f"expected a number, got {x!r}") from e
 
     def expect(self, x):
         got = self.next()
@@ -126,7 +135,7 @@ class Reader:
         while True:
             x = self.next()
             depth += (x in "([{<") - (x in ")]}>") if len(x) == 1 else 0
-            if depth <= 0 or not x:
+            if depth <= 0:
                 return
 
     def type(self):
@@ -146,7 +155,7 @@ class Reader:
             t = ("other", x)
         elif x in ("[", "<") and self.peek() != "{":
             need(self.peek() != "vscale", "a scalable vector")
-            n = int(self.next())
+            n = self.number()
             self.expect("x")
             t = ("arr" if x == "[" else "vec", n, self.type())
             self.expect("]" if x == "[" else ">")
@@ -172,9 +181,9 @@ class Reader:
             x = self.peek()
             if x == "range":
                 self.next(), self.expect("("), self.type()
-                lo = int(self.next())
+                lo = self.number()
                 self.expect(",")
-                out["range"] = [(lo, int(self.next()))]
+                out["range"] = [(lo, self.number())]
                 self.expect(")")
             elif x in ("align", "dereferenceable", "dereferenceable_or_null", "captures", "sret", "byval", "memory", "initializes", "allocsize", "nofpclass", "elementtype", "preallocated", "inalloca", "alignstack"):
                 self.next()
@@ -184,7 +193,7 @@ class Reader:
                     inside = self.t[at + 1:self.i - 1]
                     out[x] = int(inside[0]) if len(inside) == 1 and inside[0].isdigit() else True
                 else:
-                    out[x] = int(self.next())
+                    out[x] = self.number()
             elif re.fullmatch(r"[a-z_]+", x) and x not in ("null", "true", "false", "undef", "poison", "zeroinitializer", "splat", "getelementptr", "asm", "none", "dso_local", "dso_local_equivalent", "void", "ptr", "label", "metadata", "token", *FLOATS, "no_cfi", "blockaddress", *CASTS, *BINARY):
                 out[self.next()] = True
             elif x[:1] == '"':
@@ -264,7 +273,6 @@ class Reader:
             a = self.attributes()
             out.append((u, self.value(u), a))
             self.take(",")
-            need(self.i <= len(self.t), "an operand list without an end")
         return out
 
     def metadata(self):
@@ -273,7 +281,7 @@ class Reader:
         while self.i < len(self.t):
             x = self.next()
             if x == "align":
-                out["align"] = int(self.next())
+                out["align"] = self.number()
             elif x[:1] == "!" and self.peek()[:1] == "!":
                 key, at = x[1:].replace("align", "aligned"), self.next()  # of the loaded pointer. "align" is where the load is
                 if at == "!":  # written in place: !{}
@@ -323,7 +331,11 @@ class Module:
             if m:
                 text = re.sub(r'"[^"]*"', "", m[2])
                 does = re.search(r"\bmemory\(([^)]*)\)", text)
-                self.groups[m[1]] = set(re.findall(r"[a-z]\w*", text)) | ({ONLY_READS} if does and all(x.split()[-1] in ("none", "read") for x in does[1].split(",")) else set())
+                effects = [x.split() for x in does[1].split(",")] if does else []
+                need(all(effects), "empty memory effect")
+                self.groups[m[1]] = set(re.findall(r"[a-z]\w*", text))
+                if effects and all(words[-1] in ("none", "read") for words in effects):
+                    self.groups[m[1]].add(ONLY_READS)
         for x in lines:  # a call may stand before the function that it calls
             if x.startswith(("declare", "define")):
                 f = self._head(x)
@@ -337,9 +349,10 @@ class Module:
                 f = self._head(x)
                 i += 1
                 body = []
-                while lines[i] != "}":
+                while i < len(lines) and lines[i] != "}":
                     body.append(lines[i])
                     i += 1
+                need(i < len(lines), f"{f.name} has no end")
                 self._body(f, body)
                 self.functions[f.name] = f
             i += 1
@@ -357,6 +370,7 @@ class Module:
 
     def _global(self, line):
         m = re.match(r'(@"[^"]*"|@[-\w.$]+) = (.*)', line)
+        need(m, f"the global {line[:80]}")
         words = m[2]
         k = re.search(r"(?:^|\s)(global|constant)\s", words)
         if not k:
@@ -385,6 +399,7 @@ class Module:
                 r.i = at
                 attrs.update(r.attributes())
                 if r.i == at:
+                    need(not r.peek().startswith("@"), f"the type in the head of {line[:80]}")
                     r.next()  # hidden, unnamed_addr and the like
         name = r.next()
         need(name[:1] == "@", f"the head of {line[:80]}")
@@ -506,7 +521,7 @@ class Module:
             v, path, u = r.value(t), [], t
             while r.peek() == "," and r.peek(1).isdigit():
                 r.next()
-                path.append(int(r.next()))
+                path.append(r.number())
                 u = u[1][path[-1]] if u[0] == "struct" else u[2]
             return done(u, [(t, v)], path=path)
         if op == "insertvalue":
@@ -517,7 +532,7 @@ class Module:
             w, path = r.value(u), []
             while r.peek() == "," and r.peek(1).isdigit():
                 r.next()
-                path.append(int(r.next()))
+                path.append(r.number())
             return done(t, [(t, v), (u, w)], path=path)
         if op == "alloca":
             t = r.type()
