@@ -3,6 +3,7 @@
 //! allocates nothing. The meaning of every operator is that of `fingerprint._expression` in Python.
 use super::contract::{flag, Kind, Node, Op, Region};
 use super::wide::U256;
+use std::collections::HashMap;
 
 pub const LANES: usize = 64;
 pub const NONE: u32 = u32::MAX;
@@ -150,6 +151,7 @@ impl<'r> Program<'r> {
             constants: vec![],
             planes: 1,
         };
+        let mut atoms = HashMap::from([((Op::Iter, 0, 64), TURN)]);
         let (mut stack, mut open) = (vec![], vec![false; count]);
         for root in 0..count as u32 {
             stack.push(root);
@@ -166,7 +168,7 @@ impl<'r> Program<'r> {
                 stack.extend(todo);
                 if stack.len() == before {
                     stack.pop();
-                    p.emit(i, below);
+                    p.emit(i, below, &mut atoms);
                 } else if std::mem::replace(&mut open[i as usize], true) {
                     return Err(format!("node {i} depends on itself"));
                 }
@@ -180,7 +182,7 @@ impl<'r> Program<'r> {
         self.planes - limbs(w) as u32
     }
 
-    fn emit(&mut self, i: u32, below: [u32; 3]) {
+    fn emit(&mut self, i: u32, below: [u32; 3], atoms: &mut HashMap<(Op, u32, u16), usize>) {
         let n = self.region.nodes[i as usize];
         if n.op == Op::Const {
             let slot = self.room(n.w);
@@ -200,23 +202,18 @@ impl<'r> Program<'r> {
             }
         };
         let ((a, na), (b, nb), (c, _)) = (at(0), at(1), at(2));
-        let code = match n.op {
-            Op::Livein if a != NONE => Code::Copy,
-            Op::Phi if a != NONE => Code::Affine,
-            Op::Load if a != NONE => {
-                let (_, bytes, table) = self.region.table_of(&n).expect("checked by `under`");
-                Code::Table(table, bytes)
-            }
+        let code = match (n.op, self.region.table_of(&n)) {
+            (Op::Livein, _) if a != NONE => Code::Copy,
+            (Op::Phi, _) if a != NONE => Code::Affine,
+            (Op::Load, Some((_, bytes, table))) => Code::Table(table, bytes),
             // Any overlap is poison, so the sum is as good a value, and the one the checker takes.
-            Op::Or if n.flags & flag::DISJOINT != 0 => Code::Op(Op::Add),
-            op if op.arity() > 0 => Code::Op(op),
-            op => {
+            (Op::Or, _) if n.flags & flag::DISJOINT != 0 => Code::Op(Op::Add),
+            (op, _) if op.arity() > 0 => Code::Op(op),
+            (op, _) => {
                 let x = if op == Op::Iter { 0 } else { n.x };
-                let known = self
-                    .atoms
-                    .iter()
-                    .position(|t| (t.kind, t.x) == (op, x) && (t.w == n.w || op == Op::Iter));
-                let Some(k) = known else {
+                let key = (op, x, if op == Op::Iter { 64 } else { n.w });
+                let Some(&k) = atoms.get(&key) else {
+                    atoms.insert(key, self.atoms.len());
                     let slot = self.room(n.w);
                     self.atom_of[i as usize] = self.atoms.len() as u32;
                     self.atoms.push(Atom {
@@ -454,7 +451,13 @@ impl<'r> Program<'r> {
                 Code::Affine => x
                     .add(y.mul(U256::from(before[0].0[i])))
                     .and(U256::mask(s.w as u32)),
-                Code::Table(table, bytes) => lookup(self.table(table), bytes, x.0[0]),
+                Code::Table(table, bytes) => {
+                    if x.bits() > 64 {
+                        U256::ZERO
+                    } else {
+                        lookup(self.table(table), bytes, x.0[0])
+                    }
+                }
                 Code::Op(op) => wide(op, s.w as u32, s.n as u32, s.m as u32, x, y, z),
             };
             put(rest, 0, s.w, i, v);
@@ -1126,7 +1129,12 @@ impl Check {
             x,
             w,
             lo: lo.and(U256::mask(w as u32)),
-            size: hi.sub(lo).and(U256::mask(w as u32)),
+            // [0, 2^w) covers every value. Masking its size would make it empty.
+            size: if w < 256 && hi > lo && hi.sub(lo) == U256::bit(w as u32) {
+                hi.sub(lo)
+            } else {
+                hi.sub(lo).and(U256::mask(w as u32))
+            },
         };
         for n in r.nodes.iter().enumerate().filter(|(_, n)| n.op == Op::Arg) {
             if let (i, Some(a)) = (n.0 as u32, r.args.get(n.1.x as usize)) {
@@ -1138,6 +1146,10 @@ impl Check {
             }
         }
         for &(n, _, known) in &r.live_ins {
+            out.extend(known.nonnull.then(|| Check::NotZero {
+                x: slot(n),
+                w: r.nodes[n as usize].w,
+            }));
             out.extend(
                 known
                     .range
@@ -1617,5 +1629,63 @@ mod tests {
             ),
             (1 << 11) - 2
         );
+    }
+
+    #[test]
+    fn width_boundaries_and_whole_limb_shifts() {
+        for w in [1, 24, 64, 128, 256] {
+            for k in [0, 1, 63, 64, 127, 128, 192, 255, 256] {
+                if U256::from(k as u64).bits() > w {
+                    continue;
+                }
+                let nodes = format!(
+                    r#"{{"op":"const","w":{w},"v":"1"}},{{"op":"const","w":{w},"v":"{k}"}},{{"op":"shl","w":{w},"a":[1,2]}},{{"op":"lshr","w":{w},"a":[3,2]}},{{"op":"fshl","w":{w},"a":[1,1,2]}}"#
+                );
+                let r = region(&function(&nodes, "")).unwrap();
+                let p = Program::new(&r).unwrap();
+                let mut planes = vec![];
+                p.prepare(&mut planes);
+                p.run(&mut planes);
+                let expected = if k < w { U256::bit(k) } else { U256::ZERO };
+                assert_eq!(p.value(&planes, 3, 0), expected, "i{w} << {k}");
+                assert_eq!(p.value(&planes, 4, 0), U256::from((k < w) as u64));
+                assert_eq!(p.value(&planes, 5, 0), U256::bit(k % w));
+            }
+        }
+    }
+
+    #[test]
+    fn full_range_and_nonnull_livein() {
+        let text = function(
+            r#"{"op":"arg","w":8,"x":0},{"op":"livein","w":8,"x":0}"#,
+            r#"{"range":[0,256]}"#,
+        )
+        .replace(
+            r#""globals":[]"#,
+            r#""globals":[],"live_ins":[{"node":2,"def":1,"nonnull":true}]"#,
+        );
+        let r = region(&text).unwrap();
+        let p = Program::new(&r).unwrap();
+        let mut planes = vec![];
+        p.prepare(&mut planes);
+        planes[p.slot[1] as usize].0[0] = 255;
+        p.run(&mut planes);
+        assert_eq!(Check::every(&Check::all(&p), &planes), 1);
+        let cyclic = region(&text.replace(r#""def":1"#, r#""def":2"#)).unwrap();
+        assert!(Program::new(&cyclic).is_err());
+    }
+
+    #[test]
+    fn high_table_offset_cannot_wrap_to_zero() {
+        let text = function(r#"{"op":"const","w":128,"v":"18446744073709551616"},{"op":"load","w":8,"x":0}"#, "")
+            .replace(r#""globals":[]"#, r#""globals":[{"bytes":"ff"}]"#)
+            .replace(r#""ranges":[]"#, r#""ranges":[{"kind":"lut"}]"#)
+            .replace(r#""effects":[]"#, r#""effects":[{"kind":"load","guard":0,"addr":0,"value":2,"bytes":1,"global":0,"object_offset":1}]"#);
+        let r = region(&text).unwrap();
+        let p = Program::new(&r).unwrap();
+        let mut planes = vec![];
+        p.prepare(&mut planes);
+        p.run(&mut planes);
+        assert_eq!(p.value(&planes, 2, 0), U256::ZERO);
     }
 }

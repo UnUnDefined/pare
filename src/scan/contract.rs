@@ -204,6 +204,10 @@ fn field<'a>(v: Value<'a>, key: &str) -> Result<Value<'a>, Fail> {
     v.get(key).ok_or_else(|| format!("no field {key}"))
 }
 
+fn optional_array<'a>(v: Option<Value<'a>>) -> Result<impl Iterator<Item = Value<'a>>, Fail> {
+    Ok(v.map(Value::array).transpose()?.into_iter().flatten())
+}
+
 fn yes(v: Value, key: &str) -> bool {
     v.get(key).and_then(Value::truth) == Some(true)
 }
@@ -234,18 +238,20 @@ impl Checker {
     }
 
     fn list(&self, v: Value, key: &str) -> Result<Vec<u32>, Fail> {
-        field(v, key)?.items().map(|x| self.node(x, key)).collect()
+        field(v, key)?.array()?.map(|x| self.node(x, key)).collect()
     }
 
     fn pairs(&self, v: Value, key: &str) -> Result<Vec<(u32, u32)>, Fail> {
         let pair = |x: Value| {
-            let mut it = x.items().map(|y| self.node(y, key));
-            Ok((
-                it.next().ok_or("half a pair")??,
-                it.next().ok_or("half a pair")??,
-            ))
+            let mut it = x.array()?;
+            let a = self.node(it.next().ok_or("half a pair")?, key)?;
+            let b = self.node(it.next().ok_or("half a pair")?, key)?;
+            if it.next().is_some() {
+                return Err(format!("{key}: expected a pair"));
+            }
+            Ok((a, b))
         };
-        field(v, key)?.items().map(pair).collect()
+        field(v, key)?.array()?.map(pair).collect()
     }
 }
 
@@ -258,44 +264,51 @@ fn read_node(
 ) -> Result<Node, Fail> {
     let bad = |why: &str| format!("node {i}: {why}");
     let (mut op, mut w, mut x, mut value) = (None, None, None, None);
-    let (mut args, mut given, mut flags) = ([0u32; 3], 0, 0u8);
+    // Like get() and canonical(), decode keys and use the last occurrence.
+    let (mut operands, mut attributes) = (None, None);
     for (k, v) in v.fields() {
-        match k.raw() {
-            b"op" if ieee(v.raw()) => op = Some(Op::Float),
-            b"op" => op = Op::named(v.raw()).filter(|&op| op != Op::Float),
-            b"w" => w = v.index().filter(|w| (1..=256).contains(w)),
-            b"x" => x = v.index(),
-            b"v" => value = v.wide(),
-            b"a" => {
-                for a in v.items() {
-                    let a = a
-                        .index()
-                        .filter(|&a| (a as usize) < i)
-                        .ok_or_else(|| bad("forward or missing reference"))?;
-                    *args
-                        .get_mut(given)
-                        .ok_or_else(|| bad("too many operands"))? = a;
-                    given += 1;
-                }
-            }
-            b"f" => {
-                for f in v.items() {
-                    flags |= match f.raw() {
-                        b"nuw" => flag::NUW,
-                        b"nsw" | b"inbounds" | b"nusw" => flag::NSW,
-                        b"disjoint" => flag::DISJOINT,
-                        b"nneg" => flag::NNEG,
-                        _ => 0,
-                    };
-                }
-            }
+        match k.text().as_deref() {
+            Some("op") => op = v.text(),
+            Some("w") => w = v.index().filter(|w| (1..=256).contains(w)),
+            Some("x") => x = Some(v),
+            Some("v") => value = v.wide(),
+            Some("a") => operands = Some(v),
+            Some("f") => attributes = Some(v),
             _ => (),
         }
     }
-    let (op, w) = (
-        op.ok_or_else(|| bad("operator"))?,
-        w.ok_or_else(|| bad("width"))?,
-    );
+    let name = op.ok_or_else(|| bad("operator"))?;
+    let op = if ieee(name.as_bytes()) {
+        Op::Float
+    } else {
+        Op::named(name.as_bytes())
+            .filter(|&op| op != Op::Float)
+            .ok_or_else(|| bad("operator"))?
+    };
+    let w = w.ok_or_else(|| bad("width"))?;
+    let mut x = x
+        .map(|v| v.index().ok_or_else(|| bad("index")))
+        .transpose()?;
+    let (mut args, mut given, mut flags) = ([0u32; 3], 0, 0u8);
+    for a in optional_array(operands)? {
+        let a = a
+            .index()
+            .filter(|&a| (a as usize) < i)
+            .ok_or_else(|| bad("forward or missing reference"))?;
+        *args
+            .get_mut(given)
+            .ok_or_else(|| bad("too many operands"))? = a;
+        given += 1;
+    }
+    for f in optional_array(attributes)? {
+        flags |= match f.text().as_deref().ok_or_else(|| bad("flag"))? {
+            "nuw" => flag::NUW,
+            "nsw" | "inbounds" | "nusw" => flag::NSW,
+            "disjoint" => flag::DISJOINT,
+            "nneg" => flag::NNEG,
+            _ => 0,
+        };
+    }
     if op == Op::Float {
         floats.insert(i as u32, args[..given].to_vec());
         (args, given, x) = ([0; 3], 0, Some(i as u32));
@@ -342,19 +355,26 @@ fn check_widths(n: &Node, of: impl Fn(usize) -> u16) -> Result<(), &'static str>
 }
 
 fn fact(v: Value) -> Result<Fact, Fail> {
+    if !v.is_object() {
+        return Err("expected argument facts".into());
+    }
     let range = match v.get("range") {
         None => None,
         Some(r) => {
-            let mut it = r.items().map(Value::wide);
+            let mut it = r.array()?.map(Value::wide);
             match (it.next().flatten(), it.next().flatten()) {
-                (Some(lo), Some(hi)) => Some((lo, hi)),
+                (Some(lo), Some(hi)) if it.next().is_none() => Some((lo, hi)),
                 _ => return Err("range".into()),
             }
         }
     };
     Ok(Fact {
         range,
-        nonnull: yes(v, "nonnull"),
+        nonnull: v
+            .get("nonnull")
+            .map(|n| n.truth().ok_or("nonnull"))
+            .transpose()?
+            .unwrap_or(false),
     })
 }
 
@@ -365,7 +385,11 @@ fn read_effect(
     tables: &[Option<Vec<u8>>],
     nodes: &[Node],
 ) -> Result<Effect, Fail> {
-    let kind = match field(v, "kind")?.raw() {
+    let kind = match field(v, "kind")?
+        .text()
+        .ok_or("expected string")?
+        .as_bytes()
+    {
         b"load" => Kind::Load,
         b"store" => Kind::Store,
         b"bulk_copy_disjoint" => Kind::CopyDisjoint,
@@ -442,7 +466,11 @@ fn read_effect(
 impl Region {
     /// A contract that claims to be complete, as typed data.
     pub fn read(c: Value) -> Result<Region, Fail> {
-        let is_loop = match field(c, "kind")?.raw() {
+        let is_loop = match field(c, "kind")?
+            .text()
+            .ok_or("expected string")?
+            .as_bytes()
+        {
             b"loop" => true,
             b"acyclic_function" | b"function" | b"straight_block" => false,
             _ => return Err("unknown kind of region".into()),
@@ -452,32 +480,36 @@ impl Region {
             ..Region::default()
         };
         let body = field(c, "body")?;
-        for (i, v) in field(body, "nodes")?.items().enumerate() {
+        for (i, v) in field(body, "nodes")?.array()?.enumerate() {
             let n = read_node(v, i, &r.nodes, &mut r.constants, &mut r.floats)?;
             r.nodes.push(n);
         }
         let k = Checker {
             count: r.nodes.len() as u32,
         };
-        for g in field(c, "globals")?.items() {
+        for g in field(c, "globals")?.array()? {
             let bytes = field(g, "bytes")?;
             r.tables.push(if bytes.is_null() {
                 None
             } else {
-                Some(unhex(bytes.raw()).ok_or("table bytes")?)
+                Some(unhex(bytes.text().ok_or("table bytes")?.as_bytes()).ok_or("table bytes")?)
             });
         }
         let ranges = field(field(c, "footprint")?, "ranges")?;
-        let mut ranges = ranges.items();
-        for e in field(c, "effects")?.items() {
+        let mut ranges = ranges.array()?;
+        for e in field(c, "effects")?.array()? {
             let range = ranges
                 .next()
                 .ok_or("footprint does not cover every effect")?;
             r.effects
                 .push(read_effect(e, range, &k, &r.tables, &r.nodes)?);
         }
-        for x in field(c, "exits")?.items() {
-            let leaves = match field(x, "target_kind")?.raw() {
+        for x in field(c, "exits")?.array()? {
+            let leaves = match field(x, "target_kind")?
+                .text()
+                .ok_or("expected string")?
+                .as_bytes()
+            {
                 b"normal" => Leaves::Normal,
                 b"return" => Leaves::Return,
                 b"noreturn_panic" => Leaves::Panic,
@@ -490,8 +522,8 @@ impl Region {
                 vec![]
             };
             let mut live_outs = vec![];
-            for some in x.get("live_outs").into_iter().flat_map(Value::items) {
-                for n in some.items() {
+            for some in optional_array(x.get("live_outs"))? {
+                for n in some.array()? {
                     live_outs.push(k.node(n, "live_outs")?);
                 }
             }
@@ -502,7 +534,7 @@ impl Region {
                 live_outs,
             });
         }
-        for p in body.get("phis").into_iter().flat_map(Value::items) {
+        for p in optional_array(body.get("phis"))? {
             let affine = match field(p, "affine")? {
                 a if a.is_null() => None,
                 a => Some((k.at(a, "start")?, k.at(a, "step")?)),
@@ -514,7 +546,7 @@ impl Region {
                 affine,
             });
         }
-        for v in c.get("live_ins").into_iter().flat_map(Value::items) {
+        for v in optional_array(c.get("live_ins"))? {
             let def = field(v, "def")?;
             let def = if def.is_null() {
                 None
@@ -524,11 +556,11 @@ impl Region {
             r.live_ins.push((k.at(v, "node")?, def, fact(v)?));
         }
         let function = c.get("function");
-        let args = c
-            .get("args")
-            .filter(|a| a.items().next().is_some())
-            .or(function.and_then(|f| f.get("args")));
-        for a in args.into_iter().flat_map(Value::items) {
+        let args = match c.get("args") {
+            Some(a) if a.array()?.next().is_some() => Some(a),
+            _ => function.and_then(|f| f.get("args")),
+        };
+        for a in optional_array(args)? {
             r.args.push(fact(a)?);
         }
         r.entry = k.list(body, "entry_conditions")?;
@@ -536,7 +568,7 @@ impl Region {
         r.assumes = k.pairs(body, "assumes")?;
         if is_loop {
             r.backedge = Some(k.at(body, "backedge")?);
-            for x in field(field(c, "trip")?, "counted_exits")?.items() {
+            for x in field(field(c, "trip")?, "counted_exits")?.array()? {
                 if field(x, "requires")?.is_null() {
                     r.counts.push(k.at(x, "count")?);
                 }
@@ -573,10 +605,8 @@ impl Region {
                 return Err(format!("node {i}: dangling {}", n.op.name()));
             }
             let fits = match n.op {
-                Op::Livein => self.live_ins[n.x as usize].1.is_none_or(|d| w(d) == n.w),
-                Op::Phi => self.phis[n.x as usize]
-                    .affine
-                    .is_none_or(|(a, b)| w(a) == n.w && w(b) == n.w),
+                Op::Livein => w(self.live_ins[n.x as usize].0) == n.w,
+                Op::Phi => w(self.phis[n.x as usize].node) == n.w,
                 Op::Load => {
                     self.effects[n.x as usize].kind == Kind::Load
                         && self.effects[n.x as usize].bytes * 8 == n.w as u32
@@ -587,8 +617,21 @@ impl Region {
                 return Err(format!("node {i}: {} of another width", n.op.name()));
             }
         }
-        for p in &self.phis {
-            if w(p.node) != w(p.init) || w(p.node) != w(p.next) {
+        for (i, &(node, def, _)) in self.live_ins.iter().enumerate() {
+            let n = self.nodes[node as usize];
+            if n.op != Op::Livein || n.x as usize != i || def.is_some_and(|d| w(d) != n.w) {
+                return Err("inconsistent live-in".into());
+            }
+        }
+        for (i, p) in self.phis.iter().enumerate() {
+            let n = self.nodes[p.node as usize];
+            if n.op != Op::Phi || n.x as usize != i {
+                return Err("inconsistent phi".into());
+            }
+            if n.w != w(p.init)
+                || n.w != w(p.next)
+                || p.affine.is_some_and(|(a, b)| w(a) != n.w || w(b) != n.w)
+            {
                 return Err("carried value of changing width".into());
             }
         }
@@ -728,5 +771,38 @@ pub mod tests {
             assert_eq!(Op::named(op.name().as_bytes()), Some(op));
         }
         assert_eq!(Op::named(b"concat"), None); // the schema has no such operator
+    }
+
+    #[test]
+    fn malformed_containers_indices_and_pairs_are_rejected() {
+        let good = function(r#"{"op":"arg","w":8,"x":0}"#, "{}");
+        for bad in [
+            good.replace(r#""effects":[]"#, r#""effects":{}"#),
+            good.replace(r#""entry_conditions":[]"#, r#""entry_conditions":null"#),
+            good.replace(r#""assumes":[]"#, r#""assumes":[[0,0,0]]"#),
+            good.replace(r#""args":[{}]"#, r#""args":[false]"#),
+            good.replace(r#""args":[{}]"#, r#""args":[{"range":[1,2,3]}]"#),
+            good.replace(r#""x":0"#, r#""x":-1"#),
+            good.replace(r#""x":0"#, r#""x":0,"a":{}"#),
+            good.replace(r#""x":0"#, r#""x":0,"f":[1]"#),
+            good.replace(r#""args":[{}]"#, r#""live_ins":[{"node":1,"def":null}]"#),
+            good.replace(
+                r#""opaque":[]"#,
+                r#""phis":[{"node":1,"init":1,"next":1,"affine":null}]"#,
+            ),
+        ] {
+            assert!(region(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn node_fields_agree_with_canonical_json() {
+        let text = function(
+            r#"{"op":"arg","w":8,"x":0},{"op":"not","w":1,"\u0077":8,"a":[0],"a":[1],"\u006fp":"\u0066reeze"}"#,
+            "{}",
+        );
+        let r = region(&text).unwrap();
+        assert_eq!(r.nodes[2].op, Op::Freeze);
+        assert_eq!(r.nodes[2].args(), &[1]);
     }
 }

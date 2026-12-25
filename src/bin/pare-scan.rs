@@ -6,6 +6,8 @@
 //! line of JSON per region: which guards were never seen one way or the other, which laws its carried values
 //! did not contradict, and which pieces answer like a single instruction. A guard, law or instruction that is
 //! missing from the result was refuted by a run. One that is listed is a guess and still needs its proof.
+#[path = "common/paths.rs"]
+mod paths;
 #[path = "../scan/mod.rs"]
 mod scan;
 #[path = "common/sha256.rs"]
@@ -13,12 +15,13 @@ mod sha256;
 
 use scan::contract::{Region, POST_OPT, REGION, SUMMARY};
 use scan::json::{self, canonical_text, Tape, Value};
-use scan::probe::{probe, trace, Scratch, Tally};
+use scan::probe::{probe, trace, Scratch, Tally, TraceRows};
 use std::collections::HashMap;
-use std::io::{BufWriter, Write};
+use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 const USAGE: &str = "usage: pare-scan <directory or file of contracts>... [--jobs N] [--out FILE] [--summary]
@@ -40,32 +43,46 @@ struct Options {
     rows: Option<PathBuf>,
 }
 
-fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
+fn options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>, String> {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut o = Options {
         jobs: cores.min(6),
         ..Options::default()
     };
     while let Some(a) = args.next() {
-        let mut value = || args.next().ok_or_else(|| format!("{a} needs a value"));
-        match a.as_str() {
+        let flag = a.to_string_lossy();
+        let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
+        match flag.as_ref() {
             "--jobs" | "-j" => {
-                let n = value()?.parse().ok().filter(|n| *n > 0);
+                let n = value()?
+                    .to_str()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|n| *n > 0);
                 o.jobs = n.ok_or("--jobs needs a positive number")?;
             }
             "--out" | "-o" => o.out = Some(value()?.into()),
             "--trace" => o.trace = Some(value()?.into()),
             "--rows" => o.rows = Some(value()?.into()),
             "--summary" => o.summary = true,
-            "--help" | "-h" => return Err(USAGE.into()),
-            _ if a.starts_with('-') => return Err(format!("unknown option {a}\n{USAGE}")),
+            "--help" | "-h" => return Ok(None),
+            "--" => {
+                o.paths.extend(args.map(PathBuf::from));
+                break;
+            }
+            _ if flag.starts_with('-') => return Err(format!("unknown option {flag}\n{USAGE}")),
             _ => o.paths.push(a.into()),
         }
     }
     if o.paths.is_empty() {
         return Err(USAGE.into());
     }
-    Ok(o)
+    if o.rows.is_some() && o.trace.is_none() {
+        return Err("--rows requires --trace".into());
+    }
+    if o.trace.is_some() && o.out.is_some() {
+        return Err("choose either --trace or --out".into());
+    }
+    Ok(Some(o))
 }
 
 /// All `*.jsonl` below a directory, or the file itself.
@@ -74,12 +91,19 @@ fn collect(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         out.push(path.into());
         return Ok(());
     }
-    for entry in std::fs::read_dir(path)? {
-        let p = entry?.path();
-        if p.is_dir() {
-            collect(&p, out)?;
-        } else if p.extension().is_some_and(|e| e == "jsonl") {
-            out.push(p);
+    let mut dirs = vec![path.to_path_buf()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(dir) = dirs.pop() {
+        if !seen.insert(dir.canonicalize()?) {
+            continue;
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let p = entry?.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|e| e == "jsonl") {
+                out.push(p);
+            }
         }
     }
     Ok(())
@@ -90,16 +114,29 @@ fn spread<T: Send>(
     jobs: usize,
     count: usize,
     work: impl Fn(&dyn Fn() -> Option<usize>) -> T + Sync,
-) -> Vec<T> {
+) -> Result<Vec<T>, String> {
     let next = AtomicUsize::new(0);
     let take = || Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&i| i < count);
     std::thread::scope(|s| {
-        let all: Vec<_> = (0..jobs.clamp(1, count.max(1)))
-            .map(|_| s.spawn(|| work(&take)))
-            .collect();
-        all.into_iter()
-            .map(|t| t.join().expect("a worker panicked"))
-            .collect()
+        let mut workers = vec![];
+        for _ in 0..jobs.min(count) {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(s, || work(&take))
+                .map_err(|e| format!("cannot start worker: {e}"))?;
+            workers.push(worker);
+        }
+        let mut results = Vec::with_capacity(workers.len());
+        let mut failed = false;
+        for worker in workers {
+            match worker.join() {
+                Ok(result) => results.push(result),
+                Err(_) => failed = true,
+            }
+        }
+        if failed {
+            return Err("a worker panicked".into());
+        }
+        Ok(results)
     })
 }
 
@@ -126,7 +163,7 @@ struct Header {
 struct Found {
     copies: Vec<Copy>,
     /// (file, module, function) -> is the final code vectorized?
-    last: Vec<((usize, String, String), bool)>,
+    last: Vec<((usize, String, String), usize, bool)>,
     results: Vec<(String, String, Tally)>,
     traces: Vec<u8>,
     errors: Vec<String>,
@@ -145,10 +182,14 @@ struct Room {
     scratch: Scratch,
 }
 
+// Cache errors as well as successes so each malformed copy gets its own
+// diagnostic and cannot become a child of a valid region.
+type Outcome = Arc<OnceLock<Result<(), String>>>;
+
 struct Scan<'a> {
     files: &'a [(PathBuf, Vec<u8>)],
-    seen: Vec<Mutex<HashMap<String, ()>>>,
-    rows: Option<HashMap<String, String>>,
+    seen: Vec<Mutex<HashMap<String, Outcome>>>,
+    rows: Option<HashMap<String, TraceRows>>,
     trace: bool,
 }
 
@@ -176,6 +217,7 @@ impl Scan<'_> {
                 .ok_or("is_vectorized")?;
             out.last.push((
                 (file, text(c.get("module")), text(c.get("function"))),
+                offset,
                 vector,
             ));
             return Ok(());
@@ -195,7 +237,10 @@ impl Scan<'_> {
             .get("contract_complete")
             .and_then(Value::truth)
             .ok_or("contract_complete")?;
-        let m = c.get("metadata").ok_or("no metadata")?;
+        let m = c
+            .get("metadata")
+            .filter(|m| m.is_object())
+            .ok_or("expected metadata object")?;
         let mut copy = Copy {
             file,
             offset,
@@ -225,38 +270,39 @@ impl Scan<'_> {
             guarded,
             children: effects.filter_map(target).collect(),
         };
-        out.copies.push(copy);
         let shelf = usize::from_str_radix(&digest[..2], 16).unwrap_or(0) % self.seen.len();
-        let new = self.seen[shelf]
+        let outcome = self.seen[shelf]
             .lock()
-            .expect("no panics")
-            .insert(digest.clone(), ())
-            .is_none();
+            .map_err(|_| "worker failed while recording a digest")?
+            .entry(digest.clone())
+            .or_default()
+            .clone();
         out.seconds += start.elapsed().as_secs_f64();
-        if !new {
-            return Ok(());
-        }
-        let seed = u64::from_str_radix(&digest[..16], 16).unwrap_or(0);
-        let region = Region::read(c)?;
-        if self.trace {
-            let rows = self
-                .rows
-                .as_ref()
-                .map(|r| r.get(&digest).map_or("", String::as_str));
-            if rows != Some("") {
-                trace(
-                    &region,
-                    &digest,
-                    seed,
-                    rows,
-                    &mut room.scratch,
-                    &mut out.traces,
-                )?;
-            }
-        } else {
-            let (result, tally) = probe(&region, seed, &mut room.scratch)?;
-            out.results.push((digest, result, tally));
-        }
+        outcome
+            .get_or_init(|| {
+                let seed = u64::from_str_radix(&digest[..16], 16).unwrap_or(0);
+                let region = Region::read(c)?;
+                if self.trace {
+                    let rows = self.rows.as_ref().and_then(|r| r.get(&digest));
+                    if self.rows.is_none() || rows.is_some() {
+                        trace(
+                            &region,
+                            &digest,
+                            seed,
+                            rows,
+                            &mut room.scratch,
+                            &mut out.traces,
+                        )?;
+                    }
+                } else {
+                    let (result, tally) = probe(&region, seed, &mut room.scratch)?;
+                    out.results.push((digest, result, tally));
+                }
+                Ok(())
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        out.copies.push(copy);
         Ok(())
     }
 
@@ -268,7 +314,10 @@ impl Scan<'_> {
             for line in self.files[file].1[from..to].split_inclusive(|&b| b == b'\n') {
                 let here = at;
                 at += line.len();
-                if line.trim_ascii().is_empty() {
+                if line
+                    .iter()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                {
                     continue;
                 }
                 out.lines += 1;
@@ -303,6 +352,27 @@ fn chunks(files: &[(PathBuf, Vec<u8>)]) -> Vec<(usize, usize, usize)> {
     out
 }
 
+fn parse_rows(text: &str) -> Result<HashMap<String, TraceRows>, String> {
+    let mut rows = HashMap::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        let at = |why: &str| format!("line {}: {why}", i + 1);
+        let (digest, json) = line
+            .split_once('\t')
+            .ok_or_else(|| at("expected digest and rows separated by a tab"))?;
+        if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(at("invalid digest"));
+        }
+        let input = TraceRows::parse(json).map_err(|e| at(&e))?;
+        if rows.insert(digest.to_ascii_lowercase(), input).is_some() {
+            return Err(at("duplicate digest"));
+        }
+    }
+    Ok(rows)
+}
+
 fn run(o: &Options) -> Result<bool, String> {
     let start = Instant::now();
     let mut paths = vec![];
@@ -311,6 +381,10 @@ fn run(o: &Options) -> Result<bool, String> {
     }
     paths.sort();
     paths.dedup();
+    if let Some(output) = o.trace.as_ref().or(o.out.as_ref()) {
+        paths::separate(output, paths.iter().chain(&o.rows).map(PathBuf::as_path))
+            .map_err(|e| format!("{}: {e}", output.display()))?;
+    }
     let read = spread(o.jobs, paths.len(), |take| {
         let mut out = vec![];
         while let Some(i) = take() {
@@ -320,7 +394,7 @@ fn run(o: &Options) -> Result<bool, String> {
             ));
         }
         out
-    });
+    })?;
     let mut read: Vec<_> = read.into_iter().flatten().collect();
     read.sort_by_key(|r| r.0);
     let mut files = vec![];
@@ -334,12 +408,7 @@ fn run(o: &Options) -> Result<bool, String> {
         None => None,
         Some(p) => {
             let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
-            Some(
-                text.lines()
-                    .filter_map(|l| l.split_once('\t'))
-                    .map(|(d, r)| (d.to_string(), r.to_string()))
-                    .collect(),
-            )
+            Some(parse_rows(&text).map_err(|e| format!("{}: {e}", p.display()))?)
         }
     };
     let seen = (0..64).map(|_| Mutex::default()).collect();
@@ -351,7 +420,7 @@ fn run(o: &Options) -> Result<bool, String> {
     };
     let chunks = chunks(&files);
     let mut all = Found::default();
-    for f in spread(o.jobs, chunks.len(), |take| scan.work(&chunks, take)) {
+    for f in spread(o.jobs, chunks.len(), |take| scan.work(&chunks, take))? {
         all.copies.extend(f.copies);
         all.last.extend(f.last);
         all.results.extend(f.results);
@@ -364,7 +433,9 @@ fn run(o: &Options) -> Result<bool, String> {
     }
     let scanned = start.elapsed().as_secs_f64();
     all.errors.sort();
-    all.errors.iter().for_each(|e| eprintln!("pare-scan: {e}"));
+    for e in &all.errors {
+        let _ = writeln!(std::io::stderr(), "pare-scan: {e}");
+    }
     if let Some(p) = &o.trace {
         std::fs::write(p, &all.traces).map_err(|e| format!("{}: {e}", p.display()))?;
         return Ok(all.errors.is_empty());
@@ -380,10 +451,11 @@ fn run(o: &Options) -> Result<bool, String> {
             *count.entry(d).or_default() += 1;
         }
     }
+    all.last.sort_by_key(|(key, offset, _)| (key.0, *offset));
     let last: HashMap<_, _> = all
         .last
         .iter()
-        .map(|(k, v)| ((k.0, k.1.as_str(), k.2.as_str()), *v))
+        .map(|(k, _, v)| ((k.0, k.1.as_str(), k.2.as_str()), *v))
         .collect();
     let results: HashMap<&str, &str> = all
         .results
@@ -439,16 +511,17 @@ fn run(o: &Options) -> Result<bool, String> {
     let written = match &o.out {
         Some(p) => std::fs::write(p, &out).map_err(|e| format!("{}: {e}", p.display())),
         None if o.summary => Ok(()),
-        None => BufWriter::new(std::io::stdout())
-            .write_all(&out)
-            .map_err(|e| e.to_string()),
+        None => write_stdout(&out),
     };
     written?;
     if o.summary {
+        let mut summary = String::new();
+        use std::fmt::Write as _;
         let sum = |f: &dyn Fn(&Tally) -> usize| all.results.iter().map(|r| f(&r.2)).sum::<usize>();
         let (guards, early, left) = (sum(&|t| t.guards), sum(&|t| t.early), sum(&|t| t.left));
         let share = |n: usize, of: usize| 100.0 * n as f64 / of.max(1) as f64;
-        println!(
+        let _ = writeln!(
+            summary,
             "{} files, {:.1} MB, {} lines: {} regions, {} notes on final code, {} module summaries",
             files.len(),
             bytes as f64 / 1e6,
@@ -457,42 +530,59 @@ fn run(o: &Options) -> Result<bool, String> {
             all.last.len(),
             all.summaries
         );
-        println!("{} complete or guarded, {} distinct (final code: {} vectorized, {} scalar, {} inlined away)", count.values().sum::<usize>(), all.results.len(), post[1], post[0], post[2]);
-        println!("guards    {guards:8} asked about, {early} constant after the first inputs, {left} at the end ({:.1}% refuted)", share(guards - left, guards));
-        println!(
+        let _ = writeln!(summary, "{} complete or guarded, {} distinct (final code: {} vectorized, {} scalar, {} inlined away)", count.values().sum::<usize>(), all.results.len(), post[1], post[0], post[2]);
+        let _ = writeln!(summary, "guards    {guards:8} asked about, {early} constant after the first inputs, {left} at the end ({:.1}% refuted)", share(guards - left, guards));
+        let (pieces, matched) = (sum(&|t| t.pieces), sum(&|t| t.covers));
+        let _ = writeln!(
+            summary,
             "pieces    {:8} compared with instructions, {} fit ({:.1}% refuted)",
-            sum(&|t| t.pieces),
-            sum(&|t| t.covers),
-            100.0 - share(sum(&|t| t.covers), sum(&|t| t.pieces))
+            pieces,
+            matched,
+            share(pieces - matched, pieces)
         );
-        println!(
+        let _ = writeln!(
+            summary,
             "carried   {:8} values, {} with a possible law, {} laws in all",
             sum(&|t| t.states),
             sum(&|t| t.lawful),
             sum(&|t| t.laws)
         );
-        println!(
+        let _ = writeln!(
+            summary,
             "untested  {:8} regions without enough inputs that meet their conditions",
             sum(&|t| t.untested)
         );
         let end = start.elapsed().as_secs_f64();
-        println!(
+        let _ = writeln!(
+            summary,
             "{end:.3} s: {loaded:.3} loading, {:.3} scanning, {:.3} writing",
             scanned - loaded,
             end - scanned
         );
         let phase = |k: usize| all.results.iter().map(|r| r.2.seconds[k]).sum::<f64>();
-        println!("{} threads: {:.2} s parsing and hashing, {:.2} random inputs, {:.2} pushing guards, {:.2} laws, {:.2} instructions", o.jobs, all.seconds, phase(0), phase(1), phase(2), phase(3));
+        let _ = writeln!(summary, "{} threads: {:.2} s parsing and hashing, {:.2} random inputs, {:.2} pushing guards, {:.2} laws, {:.2} instructions", o.jobs, all.seconds, phase(0), phase(1), phase(2), phase(3));
+        write_stdout(summary.as_bytes())?;
     }
     Ok(all.errors.is_empty())
 }
 
+fn write_stdout(bytes: &[u8]) -> Result<(), String> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(bytes)
+        .and_then(|_| out.flush())
+        .map_err(|e| format!("stdout: {e}"))
+}
+
 fn main() -> std::process::ExitCode {
-    match options(std::env::args().skip(1)).and_then(|o| run(&o)) {
+    let result = options(std::env::args_os().skip(1)).and_then(|o| match o {
+        Some(o) => run(&o),
+        None => write_stdout(format!("{USAGE}\n").as_bytes()).map(|_| true),
+    });
+    match result {
         Ok(true) => std::process::ExitCode::SUCCESS,
         Ok(false) => std::process::ExitCode::FAILURE,
         Err(e) => {
-            eprintln!("{e}");
+            let _ = writeln!(std::io::stderr(), "{e}");
             std::process::ExitCode::from(2)
         }
     }
@@ -537,11 +627,144 @@ mod tests {
 
     #[test]
     fn command_line() {
-        let parse = |s: &str| options(s.split(' ').map(String::from));
-        let o = parse("a b --jobs 3 --out c --summary").unwrap();
+        let parse = |s: &str| options(s.split(' ').map(OsString::from));
+        let o = parse("a b --jobs 3 --out c --summary").unwrap().unwrap();
+        assert!(parse("--help").unwrap().is_none());
+        assert_eq!(
+            parse("-- -a").unwrap().unwrap().paths,
+            [PathBuf::from("-a")]
+        );
+        assert!(parse("a --rows b").is_err());
+        assert!(parse("a --out b --trace c").is_err());
         assert_eq!((o.paths.len(), o.jobs, o.summary), (2, 3, true));
         assert!(
             parse("--jobs 0 a").is_err() && parse("--frob a").is_err() && parse("--out").is_err()
         );
+    }
+
+    fn scan_bytes(data: Vec<u8>) -> Found {
+        let files = vec![(PathBuf::from("example.jsonl"), data)];
+        let scan = Scan {
+            files: &files,
+            seen: vec![Mutex::default()],
+            rows: None,
+            trace: false,
+        };
+        let chunks = chunks(&files);
+        let next = AtomicUsize::new(0);
+        scan.work(&chunks, &|| {
+            Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&i| i < chunks.len())
+        })
+    }
+
+    #[test]
+    fn malformed_lines_do_not_hide_valid_neighbors() {
+        let valid =
+            scan::contract::tests::function(r#"{"op":"arg","w":1,"x":0}"#, "{}").replace('\n', "");
+        let mut data = b"\n{\n\x0c\n\"\xff\"\n".to_vec();
+        data.extend_from_slice(br#"{"schema":"\ud800\u0000"}"#);
+        data.extend_from_slice(format!("\r\n{valid}\n{{}}\n{valid}").as_bytes());
+        let found = scan_bytes(data);
+        assert_eq!((found.lines, found.errors.len()), (7, 5));
+        assert!(found.errors[0].starts_with("example.jsonl, byte 1: JSON:"));
+        assert_eq!((found.copies.len(), found.results.len()), (2, 1));
+        assert_eq!(scan_bytes(vec![]).lines, 0);
+    }
+
+    #[test]
+    fn long_line_runs_deep_shared_guard_to_completion() {
+        use std::fmt::Write;
+        let mut nodes = String::from(r#"{"op":"arg","w":1,"x":0}"#);
+        for i in 1..=10_000 {
+            write!(nodes, r#",{{"op":"and","w":1,"a":[{i},{i}]}}"#).unwrap();
+        }
+        let text = scan::contract::tests::function(&nodes, "{}")
+            .replace(r#""entry_conditions":[]"#, r#""entry_conditions":[10001]"#)
+            .replace('\n', "");
+        assert!(text.len() > 328 * 1024);
+        let found = scan_bytes(text.into_bytes());
+        assert!(found.errors.is_empty(), "{:?}", found.errors);
+        assert_eq!(found.results.len(), 1);
+        assert!(found.results[0].1.contains(r#""tested":true"#));
+    }
+
+    #[test]
+    fn malformed_rows_files_are_errors() {
+        let digest = "a".repeat(64);
+        let line = format!("{digest}\t{}", r#"{"atoms":[],"rows":[[]]}"#);
+        assert!(parse_rows(&line).is_ok());
+        for s in [
+            "no tab".into(),
+            "bad\t{}".into(),
+            format!("{digest}\t["),
+            format!("{line}\n{line}"),
+        ] {
+            assert!(parse_rows(&s).is_err());
+        }
+    }
+
+    #[test]
+    fn parallel_work_is_bounded_by_the_input() {
+        assert!(spread(usize::MAX, 0, |_| ()).unwrap().is_empty());
+        assert_eq!(spread(usize::MAX, 1, |take| take()).unwrap(), [Some(0)]);
+        assert!(spread(1, 1, |_| panic!("worker error")).is_err());
+    }
+
+    #[test]
+    fn invalid_copies_do_not_register_children() {
+        let bad =
+            scan::contract::tests::function(r#"{"op":"arg","w":0,"x":0}"#, "{}").replace('\n', "");
+        let found = scan_bytes(format!("{bad}\n{bad}").into_bytes());
+        assert_eq!(found.errors.len(), 2);
+        assert!(found.copies.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_cycle_and_post_opt_order() {
+        use std::fs;
+        let dir = PathBuf::from(format!("src/.scan-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let input = dir.join("a b.jsonl");
+        let output = dir.join("a b.out");
+        std::os::unix::fs::symlink(".", dir.join("loop")).unwrap();
+        let valid =
+            scan::contract::tests::function(r#"{"op":"arg","w":1,"x":0}"#, "{}").replace('\n', "");
+        let note = r#"{"schema":"pare.llvm_post_opt.v1","module":"m","function":"f","is_vectorized":true}"#;
+        // Sort the later chunk first, even on one worker.
+        let data = format!(
+            "{valid}\n{note}{}\n{}{}\n",
+            " ".repeat(CHUNK),
+            note.replace("true", "false"),
+            " ".repeat(CHUNK + 1000)
+        );
+        fs::write(&input, &data).unwrap();
+        let mut o = Options {
+            paths: vec![dir.clone()],
+            jobs: 1,
+            out: Some(output.clone()),
+            ..Default::default()
+        };
+        assert!(run(&o).unwrap());
+        let result = fs::read_to_string(&output).unwrap();
+        assert!(result.contains(r#""llvm":"scalar""#), "{result}");
+        let alias = dir.join("alias");
+        fs::hard_link(&input, &alias).unwrap();
+        o.out = Some(alias.clone());
+        assert!(run(&o).is_err());
+        assert_eq!(fs::read_to_string(&input).unwrap(), data);
+        for f in [input, output, alias, dir.join("loop")] {
+            fs::remove_file(f).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_need_not_be_unicode() {
+        use std::os::unix::ffi::OsStringExt;
+        let path = OsString::from_vec(vec![0xff]);
+        let o = options([path.clone()].into_iter()).unwrap().unwrap();
+        assert_eq!(o.paths, [PathBuf::from(path)]);
     }
 }

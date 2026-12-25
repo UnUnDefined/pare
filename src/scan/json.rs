@@ -125,7 +125,7 @@ impl Reader<'_> {
                 }
                 Some(&c) if c < 0x20 => return self.bad("control character"),
                 Some(&c) => {
-                    plain &= c < 0x80;
+                    plain &= c < 0x7f;
                     self.at += 1;
                 }
             }
@@ -220,8 +220,11 @@ fn unescape(s: &[u8]) -> Result<String, &'static str> {
                 rest = &rest[4..];
                 if (0xd800..0xdc00).contains(&v) {
                     let low = hex(rest.strip_prefix("\\u").ok_or("half a surrogate pair")?)?;
+                    if !(0xdc00..=0xdfff).contains(&low) {
+                        return Err("half a surrogate pair");
+                    }
                     rest = &rest[6..];
-                    v = 0x10000 + ((v - 0xd800) << 10) + low.wrapping_sub(0xdc00);
+                    v = 0x10000 + ((v - 0xd800) << 10) + (low - 0xdc00);
                 }
                 char::from_u32(v).ok_or("half a surrogate pair")?
             }
@@ -288,6 +291,17 @@ impl<'a> Value<'a> {
         })
     }
 
+    pub fn is_object(self) -> bool {
+        self.entry().tag == Tag::Object
+    }
+
+    pub fn array(self) -> Result<impl Iterator<Item = Value<'a>>, &'static str> {
+        if self.entry().tag != Tag::Array {
+            return Err("expected an array");
+        }
+        Ok(self.inside())
+    }
+
     /// The members of an array. Nothing for any other value.
     pub fn items(self) -> impl Iterator<Item = Value<'a>> {
         let array = self.entry().tag == Tag::Array;
@@ -341,20 +355,7 @@ impl<'a> Value<'a> {
         if self.entry().tag != Tag::Number {
             return None;
         }
-        let s = self.raw();
-        let (minus, digits) = if s[0] == b'-' {
-            (true, &s[1..])
-        } else {
-            (false, s)
-        };
-        let mut v = 0i64;
-        for &d in digits {
-            if !d.is_ascii_digit() {
-                return None;
-            }
-            v = v.checked_mul(10)?.checked_add((d - b'0') as i64)?;
-        }
-        Some(if minus { -v } else { v })
+        std::str::from_utf8(self.raw()).ok()?.parse().ok()
     }
 
     pub fn index(self) -> Option<u32> {
@@ -365,6 +366,7 @@ impl<'a> Value<'a> {
     pub fn wide(self) -> Option<U256> {
         match self.entry().tag {
             Tag::Number | Tag::Text => U256::parse(self.raw()),
+            Tag::Escaped => U256::parse(self.text()?.as_bytes()),
             _ => None,
         }
     }
@@ -508,7 +510,7 @@ pub fn canonical_text(s: &str, out: &mut Vec<u8>) {
             '\t' => out.extend_from_slice(b"\\t"),
             '\x08' => out.extend_from_slice(b"\\b"),
             '\x0c' => out.extend_from_slice(b"\\f"),
-            ' '..='\x7f' => out.push(c as u8),
+            ' '..='~' => out.push(c as u8),
             _ => {
                 for u in c.encode_utf16(&mut [0; 2]) {
                     out.extend_from_slice(format!("\\u{u:04x}").as_bytes());
@@ -565,6 +567,35 @@ mod tests {
             canon(&format!("{{{}}}", many.trim_end_matches(',')), "").unwrap(),
             format!("{{{}}}", sorted.join(", "))
         );
+    }
+
+    #[test]
+    fn unicode_and_integer_boundaries() {
+        for bad in [
+            r#""\ud800\u0000""#,
+            r#""\ud800\ud800""#,
+            r#""\ud800\ue000""#,
+            r#""\udfff""#,
+        ] {
+            assert!(canon(bad, "").is_err());
+        }
+        assert_eq!(canon("\"\x7f\"", "").unwrap(), r#""\u007f""#);
+        assert_eq!(canon(r#""\udbff\udfff""#, "").unwrap(), r#""\udbff\udfff""#);
+        let mut tape = Tape::default();
+        assert_eq!(
+            parse(b"-9223372036854775808", &mut tape).unwrap().int(),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            parse(br#""\u0031""#, &mut tape).unwrap().wide(),
+            Some(U256::ONE)
+        );
+        let deepest = format!(
+            "{}0{}",
+            r#"{"x":"#.repeat(DEEPEST as usize),
+            "}".repeat(DEEPEST as usize)
+        );
+        assert!(canon(&deepest, "").is_ok());
     }
 
     #[test]

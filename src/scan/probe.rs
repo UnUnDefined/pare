@@ -6,7 +6,9 @@ use super::eval::{Check, Marks, Plane, Program, LANES};
 use super::gf2;
 use super::inputs::{Inputs, Rng, Rows};
 use super::isa::{self, Library};
+use super::json::{self, Tape};
 use super::laws;
+use super::wide::U256;
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::time::Instant;
@@ -343,7 +345,9 @@ fn byte_maps(r: &Region, p: &Program, planes: &mut [Plane], checks: &mut Marks) 
         let steps = p.cone(&[root], &[], checks);
         let mut table = vec![];
         for first in (0..1u64 << a.w).step_by(LANES) {
-            planes[a.slot as usize] = Plane(std::array::from_fn(|lane| first + lane as u64));
+            planes[a.slot as usize] = Plane(std::array::from_fn(|lane| {
+                (first + lane as u64) & ((1 << a.w) - 1)
+            }));
             p.run_some(planes, &steps);
             table.extend((0..LANES.min(1 << a.w)).map(|lane| p.value(planes, root, lane).low128()));
         }
@@ -449,13 +453,13 @@ pub fn probe(region: &Region, seed: u64, scratch: &mut Scratch) -> Result<(Strin
     } else {
         vec![]
     };
-    let (covers, tried) = if region.nodes.len() <= COVER_NODES {
+    let (covers, tried, matched) = if region.nodes.len() <= COVER_NODES {
         isa::covers(region, &program, &mut scratch.planes, &mut scratch.library)
     } else {
-        (vec![], 0)
+        (vec![], 0, 0)
     };
     tally.seconds[3] = lap();
-    (tally.pieces, tally.covers) = (tried, covers.len());
+    (tally.pieces, tally.covers) = (tried, matched);
     for law in laws
         .found
         .iter()
@@ -549,13 +553,65 @@ pub fn probe(region: &Region, seed: u64, scratch: &mut Scratch) -> Result<(Strin
     Ok((out, tally))
 }
 
+pub struct TraceRows {
+    atoms: Vec<(Op, u32, u16)>,
+    values: Vec<Vec<U256>>,
+}
+
+impl TraceRows {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut tape = Tape::default();
+        let v = json::parse(text.as_bytes(), &mut tape).map_err(|e| e.to_string())?;
+        let mut atoms = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for name in v.get("atoms").ok_or("missing atoms")?.array()? {
+            let mut fields = name.array()?;
+            let kind = fields
+                .next()
+                .and_then(|v| v.text())
+                .and_then(|s| Op::named(s.as_bytes()))
+                .filter(|op| op.arity() == 0 && *op != Op::Const)
+                .ok_or("invalid atom kind")?;
+            let x = fields
+                .next()
+                .and_then(|v| v.index())
+                .ok_or("invalid atom index")?;
+            let width = fields
+                .next()
+                .and_then(|v| v.index())
+                .filter(|w| (1..=256).contains(w))
+                .ok_or("invalid atom width")? as u16;
+            let key = (kind, x, width);
+            if fields.next().is_some() || !seen.insert(key) {
+                return Err("invalid or duplicate atom".into());
+            }
+            atoms.push(key);
+        }
+        let mut values = Vec::new();
+        for row in v.get("rows").ok_or("missing rows")?.array()? {
+            if values.len() == LANES {
+                return Err(format!("expected at most {LANES} rows"));
+            }
+            let row = row
+                .array()?
+                .map(|v| v.wide().ok_or("invalid row value"))
+                .collect::<Result<Vec<_>, _>>()?;
+            if row.len() != atoms.len() {
+                return Err("expected one value per atom".into());
+            }
+            values.push(row);
+        }
+        Ok(Self { atoms, values })
+    }
+}
+
 /// For tests: inputs, which conditions they meet, and the value of every node, in hexadecimal. `given` are
 /// rows as [[kind, x, width], ...] and [[value, ...], ...] that take the place of made-up ones.
 pub fn trace(
     region: &Region,
     digest: &str,
     seed: u64,
-    given: Option<&str>,
+    given: Option<&TraceRows>,
     scratch: &mut Scratch,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
@@ -563,34 +619,18 @@ pub fn trace(
     let planes = &mut scratch.planes;
     program.prepare(planes);
     let (inputs, mut rng, mut count) = (Inputs::new(region, &program), Rng(seed), LANES);
-    if let Some(text) = given {
-        let mut tape = super::json::Tape::default();
-        let v = super::json::parse(text.as_bytes(), &mut tape).map_err(|e| e.to_string())?;
-        let rows: Vec<Vec<_>> = v
-            .get("rows")
-            .ok_or("rows")?
-            .items()
-            .map(|r| r.items().collect())
+    if let Some(rows) = given {
+        let slots: HashMap<_, _> = program
+            .atoms
+            .iter()
+            .map(|a| ((a.kind, a.x, a.w), a.slot))
             .collect();
-        count = rows.len().min(LANES);
-        for (k, name) in v.get("atoms").ok_or("atoms")?.items().enumerate() {
-            let name: Vec<_> = name.items().collect();
-            let kind = Op::named(name[0].raw()).ok_or("kind of atom")?;
-            for a in program
-                .atoms
-                .iter()
-                .filter(|a| a.kind == kind && Some(a.x) == name[1].index())
-            {
-                for (lane, row) in rows.iter().take(LANES).enumerate() {
-                    let value = row[k].wide().ok_or("value")?;
-                    super::eval::put(
-                        planes,
-                        a.slot,
-                        a.w,
-                        lane,
-                        value.and(super::wide::U256::mask(a.w as u32)),
-                    );
-                }
+        count = rows.values.len();
+        for (k, &key) in rows.atoms.iter().enumerate() {
+            let &slot = slots.get(&key).ok_or("atom does not match contract")?;
+            let w = key.2;
+            for (lane, row) in rows.values.iter().enumerate() {
+                super::eval::put(planes, slot, w, lane, row[k].and(U256::mask(w as u32)));
             }
         }
         program.run(planes);
@@ -666,5 +706,55 @@ mod tests {
             out.contains(r#""node":{"tried":3,"never_true":[7],"never_false":[3]}"#),
             "{out}"
         );
+    }
+
+    #[test]
+    fn small_byte_map_and_unreachable_region() {
+        let nodes = r#"{"op":"arg","w":2,"x":0},{"op":"ctlz","w":2,"a":[1]}"#;
+        assert!(scan(nodes, "{}", "[]").contains(r#""table":"2100""#));
+        let never = scan(r#"{"op":"const","w":1,"v":0}"#, "", "[1]");
+        assert!(never.contains(r#""runs":0,"tested":false"#));
+        let empty = probe(&Region::default(), 1, &mut Scratch::default()).unwrap();
+        assert!(empty.0.contains(r#""nodes":0"#));
+    }
+
+    #[test]
+    fn rows_check_shape_and_select_atoms_by_width() {
+        for bad in [
+            r#"{"rows":[],"atoms":[[]]}"#,
+            r#"{"rows":{},"atoms":[]}"#,
+            r#"{"rows":[[]],"atoms":[["arg",0,8]]}"#,
+            r#"{"rows":[[1]],"atoms":[["arg",0]]}"#,
+            r#"{"rows":[["?"]],"atoms":[["arg",0,8]]}"#,
+            r#"{"rows":[[1,2]],"atoms":[["arg",0,8],["arg",0,8]]}"#,
+        ] {
+            assert!(TraceRows::parse(bad).is_err(), "{bad}");
+        }
+        let r = region(&function(
+            r#"{"op":"arg","w":8,"x":0},{"op":"arg","w":24,"x":0}"#,
+            "",
+        ))
+        .unwrap();
+        let rows =
+            TraceRows::parse(r#"{"rows":[[255,17]],"atoms":[["arg",0,8],["arg",0,24]]}"#).unwrap();
+        let mut out = vec![];
+        trace(&r, "d", 1, Some(&rows), &mut Scratch::default(), &mut out).unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains(r#""values":[["1","ff","11"]]"#));
+    }
+
+    #[test]
+    fn one_piece_can_have_multiple_covers() {
+        let r = region(&function(
+            r#"{"op":"arg","w":4,"x":0},{"op":"const","w":4,"v":1},
+            {"op":"and","w":4,"a":[1,2]},{"op":"and","w":4,"a":[3,2]},
+            {"op":"and","w":4,"a":[4,2]},{"op":"and","w":4,"a":[5,2]}"#,
+            "{}",
+        ))
+        .unwrap();
+        let (output, tally) = probe(&r, 1, &mut Scratch::default()).unwrap();
+        assert_eq!((tally.pieces, tally.covers), (1, 1));
+        assert_eq!(output.matches(r#""root":6"#).count(), 2);
     }
 }

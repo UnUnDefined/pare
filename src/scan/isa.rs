@@ -580,6 +580,7 @@ fn by_matrix(n: u32, w: u32, cols: &[u128], zero: u128, out: &mut Vec<(&'static 
                 .all(|(j, &c)| c == 1 << ((j as u32 + k) % n))
         });
         let swapped = n > 8
+            && n.is_multiple_of(8)
             && cols
                 .iter()
                 .enumerate()
@@ -1046,13 +1047,13 @@ fn dot_leaves(r: &Region, root: u32) -> Option<Vec<u32>> {
 }
 
 /// Every piece of the region that fits an instruction on all samples, largest roots first, and how many pieces
-/// were tried.
+/// were tried and matched. Multiple instructions can cover the same piece.
 pub fn covers(
     region: &Region,
     program: &Program,
     planes: &mut Vec<Plane>,
     lib: &mut Library,
-) -> (Vec<Cover>, usize) {
+) -> (Vec<Cover>, usize, usize) {
     let live = region.live();
     let sets = cuts(region, &live);
     program.prepare(planes);
@@ -1065,7 +1066,7 @@ pub fn covers(
     // Pieces with the same leaves run together.
     let mut groups: HashMap<Cut, Vec<u32>> = HashMap::new();
     let mut order = vec![];
-    let (mut out, mut tried) = (vec![], 0);
+    let (mut out, mut tried, mut matched) = (vec![], 0, 0);
     for root in (0..region.nodes.len() as u32).rev() {
         let n = &region.nodes[root as usize];
         if !live[root as usize] || n.op == Op::Const || n.op.free() || n.w > WIDEST {
@@ -1092,7 +1093,10 @@ pub fn covers(
                 .filter(|l| l.len() > 2 && l.iter().all(|&i| bench.width(i) == 8));
             if let Some(piece) = leaves.and_then(|l| bench.piece(root, &l)) {
                 tried += 1;
-                out.extend(dot(&mut bench, &piece));
+                if let Some(cover) = dot(&mut bench, &piece) {
+                    out.push(cover);
+                    matched += 1;
+                }
             }
         }
     }
@@ -1124,6 +1128,7 @@ pub fn covers(
             if got.iter().all(|v| *v == got[0]) && (widths.len() > 1 || widths[0] <= 8 || w > 1) {
                 continue;
             }
+            let before = out.len();
             for hit in lib.matching(&widths, w, got) {
                 if widths.len() > 1 || widths[0] > 8 {
                     let (rows, answers) = lib.exam(&widths, w, &hit);
@@ -1169,6 +1174,7 @@ pub fn covers(
                 params,
                 work: p.work,
             }));
+            matched += usize::from(out.len() > before);
         }
     }
     out.sort_by_key(|c| {
@@ -1178,7 +1184,7 @@ pub fn covers(
             c.leaves.iter().map(|&l| l as u64).sum::<u64>(),
         )
     });
-    (out, tried)
+    (out, tried, matched)
 }
 
 /// pmaddubsw and its relatives: bytes times small constants, added up.
@@ -1243,7 +1249,7 @@ mod tests {
         let r = region(&function(nodes, "{},{},{}")).unwrap();
         let p = Program::new(&r).unwrap();
         let last = r.nodes.len() as u32 - 1;
-        let (all, _) = covers(&r, &p, &mut vec![], &mut Library::default());
+        let (all, _, _) = covers(&r, &p, &mut vec![], &mut Library::default());
         all.iter()
             .filter(|c| c.root == last)
             .map(|c| format!("{}{{{}}}", c.op, c.params))
@@ -1368,5 +1374,13 @@ mod tests {
         );
         let got = found(&nodes);
         assert!(got.iter().any(|g| g.starts_with("pavg")), "{got:?}");
+    }
+
+    #[test]
+    fn partial_byte_is_not_a_byte_swap() {
+        let cols: Vec<u128> = (0..9).map(|j| 1 << ((j + 1) % 9)).collect();
+        let mut found = vec![];
+        by_matrix(9, 9, &cols, 0, &mut found);
+        assert!(!found.iter().any(|x| x.0 == "bswap"));
     }
 }

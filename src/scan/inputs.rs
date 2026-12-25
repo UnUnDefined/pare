@@ -5,6 +5,7 @@ use super::eval::{
     get, limbs, low_mask, put, saturated, Check, Marks, Plane, Program, LANES, NONE, TURN, ZERO,
 };
 use super::wide::U256;
+use std::collections::HashSet;
 
 /// SplitMix64.
 pub struct Rng(pub u64);
@@ -179,7 +180,7 @@ impl<'p, 'r> Inputs<'p, 'r> {
         me.find_facts();
         me.find_hints();
         for &c in region.entry.iter().take(64) {
-            me.plan(c, true, 0, &mut vec![])
+            me.plan(c, true, 0)
                 .into_iter()
                 .for_each(|r| me.entry.push(r));
         }
@@ -190,31 +191,21 @@ impl<'p, 'r> Inputs<'p, 'r> {
         me
     }
 
-    fn atom(&self, kind: Op, x: u32) -> Option<usize> {
-        self.program
-            .atoms
-            .iter()
-            .position(|a| (a.kind, a.x) == (kind, x))
-    }
-
     fn find_facts(&mut self) {
-        let mut known = vec![];
-        for (i, a) in self.region.args.iter().enumerate() {
-            known.push((self.atom(Op::Arg, i as u32), *a));
+        let mut record = |a: usize, (lo, hi): (U256, U256)| {
+            let m = U256::mask(self.program.atoms[a].w as u32);
+            self.facts[a] = Some((lo.and(m), hi.sub(lo).and(m)));
+        };
+        for (i, atom) in self.program.atoms.iter().enumerate() {
+            if atom.kind == Op::Arg {
+                if let Some(range) = self.region.args.get(atom.x as usize).and_then(|a| a.range) {
+                    record(i, range);
+                }
+            }
         }
-        for (i, &(node, def, fact)) in self.region.live_ins.iter().enumerate() {
-            let n = &self.region.nodes[def.unwrap_or(node) as usize];
-            let atom = if def.is_none() {
-                self.atom(Op::Livein, i as u32)
-            } else {
-                self.atom(n.op, n.x)
-            };
-            known.push((atom, fact));
-        }
-        for (atom, fact) in known {
-            if let (Some(a), Some((lo, hi))) = (atom, fact.range) {
-                let m = U256::mask(self.program.atoms[a].w as u32);
-                self.facts[a] = Some((lo.and(m), hi.sub(lo).and(m)));
+        for &(node, def, fact) in &self.region.live_ins {
+            if let (Some(a), Some(range)) = (self.program.atom(def.unwrap_or(node)), fact.range) {
+                record(a, range);
             }
         }
     }
@@ -292,71 +283,75 @@ impl<'p, 'r> Inputs<'p, 'r> {
 
     /// What to change so that node n becomes `truth`. A condition such as x + 3 < y or x == 7 is rarely met by
     /// chance, but easily by solving for x. `choose` picks one way where there are several.
-    fn plan(&mut self, n: u32, truth: bool, choose: usize, path: &mut Vec<u32>) -> Vec<Repair> {
-        let node = self.region.nodes[n as usize];
-        let a = node.args();
-        if path.len() > 40 || path.contains(&n) {
-            return vec![];
-        }
-        path.push(n);
-        let out = match node.op {
-            Op::Not => self.plan(a[0], !truth, choose, path),
-            Op::And | Op::Or if node.w == 1 => {
-                if (node.op == Op::And) == truth {
-                    let mut some = self.plan(a[0], truth, choose, path);
-                    some.extend(self.plan(a[1], truth, choose, path));
-                    some
-                } else {
-                    self.plan(a[1 - choose % 2], truth, choose / 2, path)
-                }
+    fn plan(&mut self, n: u32, truth: bool, choose: usize) -> Vec<Repair> {
+        // Reaching the same subexpression through another branch adds no new repairs.
+        // Polarity and the remaining branch choices are part of the request.
+        let mut pending = vec![(n, truth, choose)];
+        let mut visited = HashSet::new();
+        let mut repairs = vec![];
+        while let Some((n, truth, choose)) = pending.pop() {
+            if !visited.insert((n, truth, choose)) {
+                continue;
             }
-            op if plain_comparison(op) => {
-                let op = if truth { op } else { negated(op) };
-                let sides: [Vec<u32>; 2] =
-                    [0, 1].map(|k| self.program.support(a[k], &mut self.seen));
-                let mut ways = vec![];
-                for side in 0..2 {
-                    for &t in sides[side].iter().filter(|t| !sides[1 - side].contains(t)) {
-                        let goal = Goal::Compare(if side == 0 { op } else { mirrored(op) });
-                        let atom = &self.program.atoms[t as usize];
-                        // Where something is stored in memory is the last thing to change.
-                        let awkward = (atom.kind == Op::Global) as u8
-                            + (atom.w != self.region.nodes[a[side] as usize].w) as u8;
-                        ways.push((awkward, goal, a[side], a[1 - side], t as usize));
+            let node = self.region.nodes[n as usize];
+            let a = node.args();
+            match node.op {
+                Op::Not => pending.push((a[0], !truth, choose)),
+                Op::And | Op::Or if node.w == 1 => {
+                    if (node.op == Op::And) == truth {
+                        pending.push((a[1], truth, choose));
+                        pending.push((a[0], truth, choose));
+                    } else {
+                        pending.push((a[1 - choose % 2], truth, choose / 2));
                     }
                 }
-                ways.sort_by_key(|w| w.0);
-                // The next way only matters where the one before it did not work.
-                let n = ways.len();
-                let some = (0..n.min(3)).map(|k| ways[(choose + k) % n]);
-                let program = self.program;
-                some.map(|(_, goal, x, y, atom)| Repair {
-                    goal,
-                    a: x,
-                    b: y,
-                    atom,
-                    steps: program.cone(&[x, y], &[], &mut self.seen),
-                })
-                .collect()
-            }
-            _ => {
-                let some = self.program.support(n, &mut self.seen);
-                if some.is_empty() {
-                    vec![]
-                } else {
-                    let steps = self.program.cone(&[n], &[], &mut self.seen);
-                    vec![Repair {
-                        goal: Goal::Bit(truth),
-                        a: n,
-                        b: NONE,
-                        atom: some[choose % some.len()] as usize,
-                        steps,
-                    }]
+                op if plain_comparison(op) => {
+                    let op = if truth { op } else { negated(op) };
+                    let sides: [Vec<u32>; 2] =
+                        [0, 1].map(|k| self.program.support(a[k], &mut self.seen));
+                    let mut ways = vec![];
+                    for side in 0..2 {
+                        for &t in sides[side]
+                            .iter()
+                            .filter(|t| sides[1 - side].binary_search(t).is_err())
+                        {
+                            let goal = Goal::Compare(if side == 0 { op } else { mirrored(op) });
+                            let atom = &self.program.atoms[t as usize];
+                            // Where something is stored in memory is the last thing to change.
+                            let awkward = (atom.kind == Op::Global) as u8
+                                + (atom.w != self.region.nodes[a[side] as usize].w) as u8;
+                            ways.push((awkward, goal, a[side], a[1 - side], t as usize));
+                        }
+                    }
+                    ways.sort_by_key(|w| w.0);
+                    // The next way only matters where the one before it did not work.
+                    let n = ways.len();
+                    let some = (0..n.min(3)).map(|k| ways[(choose + k) % n]);
+                    let program = self.program;
+                    repairs.extend(some.map(|(_, goal, x, y, atom)| Repair {
+                        goal,
+                        a: x,
+                        b: y,
+                        atom,
+                        steps: program.cone(&[x, y], &[], &mut self.seen),
+                    }));
+                }
+                _ => {
+                    let some = self.program.support(n, &mut self.seen);
+                    if !some.is_empty() {
+                        let steps = self.program.cone(&[n], &[], &mut self.seen);
+                        repairs.push(Repair {
+                            goal: Goal::Bit(truth),
+                            a: n,
+                            b: NONE,
+                            atom: some[choose % some.len()] as usize,
+                            steps,
+                        });
+                    }
                 }
             }
-        };
-        path.pop();
-        out
+        }
+        repairs
     }
 
     /// The lanes where the comparison comes out as wanted.
@@ -577,7 +572,7 @@ impl<'p, 'r> Inputs<'p, 'r> {
         if atom.kind == Op::Global
             || atom.w == 64 && outside && rng.chance([20, 50, 35, 50][round % 4])
         {
-            return U256::from((1 + rng.below((1 << 30) - 1)) << 16); // looks like an address
+            return U256::from((1 + rng.below((1 << 30) - 1)) << 16).and(m); // looks like an address
         }
         if atom.w >= 32 && (outside && round % 2 == 1 || rng.chance([5, 30, 15, 50][round % 4])) {
             return U256::from(rng.below([40, 40, 300, 5][round % 4])); // looks like a length
@@ -656,7 +651,7 @@ impl<'p, 'r> Inputs<'p, 'r> {
         choose: usize,
         rng: &mut Rng,
     ) -> Option<u64> {
-        let plan = self.plan(n, truth, choose, &mut vec![]);
+        let plan = self.plan(n, truth, choose);
         if plan.is_empty() || rows.count == 0 {
             return None;
         }
@@ -762,7 +757,17 @@ mod tests {
         }
         assert_eq!(rows.count, LANES);
         for row in 0..LANES {
-            let of = |x: u32| i.read(&rows, i.atom(Op::Arg, x).unwrap(), row).0[0];
+            let of = |x: u32| {
+                i.read(
+                    &rows,
+                    p.atoms
+                        .iter()
+                        .position(|a| a.kind == Op::Arg && a.x == x)
+                        .unwrap(),
+                    row,
+                )
+                .0[0]
+            };
             assert!(
                 of(0).wrapping_add(3) < of(1)
                     && (of(2) as u32).wrapping_mul(12345) == of(3) as u32
@@ -772,5 +777,42 @@ mod tests {
         i.load(&rows, &mut planes, |lane| lane);
         p.run(&mut planes);
         assert_eq!(Check::every(&i.checks, &planes), !0);
+    }
+
+    #[test]
+    fn diamond_repairs_are_unique_and_preserve_polarity() {
+        use std::fmt::Write;
+        let mut nodes = String::from(r#"{"op":"arg","w":1,"x":0}"#);
+        for i in 1..=40 {
+            write!(nodes, r#",{{"op":"and","w":1,"a":[{i},{i}]}}"#).unwrap();
+        }
+        nodes.push_str(r#",{"op":"not","w":1,"a":[41]},{"op":"and","w":1,"a":[41,42]}"#);
+        let r = region(&function(&nodes, "{}")).unwrap();
+        let p = Program::new(&r).unwrap();
+        let mut inputs = Inputs::new(&r, &p);
+        let plan = inputs.plan(43, true, 0);
+        assert_eq!(plan.len(), 2);
+        assert!(matches!(plan[0].goal, Goal::Bit(true)));
+        assert!(matches!(plan[1].goal, Goal::Bit(false)));
+        assert_eq!(inputs.plan(41, true, 0).len(), 1);
+    }
+
+    #[test]
+    fn narrow_global_never_exceeds_its_width() {
+        let text = function(
+            r#"{"op":"global","w":24,"x":0},{"op":"ctlz","w":24,"a":[1]}"#,
+            "",
+        )
+        .replace(r#""globals":[]"#, r#""globals":[{"bytes":null}]"#);
+        let r = region(&text).unwrap();
+        let p = Program::new(&r).unwrap();
+        let mut planes = vec![];
+        p.prepare(&mut planes);
+        let inputs = Inputs::new(&r, &p);
+        inputs.block(&mut planes, 1, &mut Rng(7));
+        for lane in 0..LANES {
+            assert!(p.value(&planes, 1, lane).bits() <= 24);
+            assert!(p.value(&planes, 2, lane) <= U256::from(24u64));
+        }
     }
 }
