@@ -461,7 +461,7 @@ class _Watched(I.RegionEnv):
     def _lookup(self, st, addr, n, align, ip):
         for k, (base, holds) in enumerate(self.tables):
             far = z.simplify(addr - base)
-            if not proofs.variables(far, {}) & {str(b) for b, _ in self.tables}:
+            if not proofs.variables(far) & {str(b) for b, _ in self.tables}:
                 require(align == 1, f"an aligned load from a table at {ip:#x}")
                 self.looked += ((k, far, n),)
                 return from_bytes([holds(far + bv(i)) for i in range(n)])
@@ -645,7 +645,7 @@ def beside_queries(turn, spec, body):
         reach = z.BitVec(f"reach{abs(area['stride'])}", 64) if "stride" in area else bv(0)
         up, down = (reach, bv(0)) if area.get("stride", 1) > 0 else (bv(0), reach)
         near = [z.substitute(g, *swaps) for g in bound.given]
-        near = [g for g in near if not proofs.variables(g, {}) & {"turns"}]
+        near = [g for g in near if not proofs.variables(g) & {"turns"}]
         yield f"beside {k} {a}", conj(*near, *limits, o >= bv(area["lo"]) - down, o < bv(area["hi"]) + up, z.ULT(i, end), z.ULT(r, bv(x["bytes"])), root + o == table + i * bv(x["scale"]) + r)
 
 
