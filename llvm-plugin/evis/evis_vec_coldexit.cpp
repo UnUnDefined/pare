@@ -62,6 +62,9 @@ namespace evis::vec::detail {
 
 using namespace ir;
 
+// An address that the program writes down as a number. In evis_vec_symbolic.cpp.
+std::optional<APInt> constantAddress(const Value *V, const DataLayout &DL);
+
 // -- cold blocks ----------------------------------------------------------------------------------------------------------
 
 namespace {
@@ -238,8 +241,8 @@ struct Walker {
       return T.num(C->getValue());
     if (auto *C = dyn_cast<ConstantFP>(V))
       return T.num(C->getValueAPF().bitcastToAPInt());
-    if (isa<ConstantPointerNull>(V))
-      return T.num(64, 0);
+    if (auto A = constantAddress(V, DL))
+      return T.num(*A);
     if (V->getType()->isPointerTy()) {
       APInt Off(DL.getIndexTypeSizeInBits(V->getType()), 0);
       Value *Base = V->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/true);

@@ -45,6 +45,7 @@
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -334,6 +335,33 @@ static const char kCopy[] = R"pare(
     .byte 15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15
 )pare";
 
+namespace detail {
+
+// An address that the program writes down as a number: null, or what Rust gives a slice without elements, `inttoptr (i64 8 to ptr)`, also with a constant
+// distance to it. The contract has a number there as well. Nothing for globals: only the linker knows where they are, and to ask what their address is as a
+// number would leave a new use of them in the module. Nothing for other address spaces either, where a pointer may be no number or have fewer bits.
+std::optional<APInt> constantAddress(const Value *V, const DataLayout &DL) {
+  auto Flat = [&](const Value *X) {
+    auto *P = dyn_cast<PointerType>(X->getType());
+    return P && !P->getAddressSpace() && DL.getPointerSizeInBits(0) == 64 && DL.getIndexSizeInBits(0) == 64 && !DL.isNonIntegralAddressSpace(0);
+  };
+  if (!isa<Constant>(V) || !Flat(V))
+    return std::nullopt;
+  APInt Off(64, 0);
+  auto *Base = dyn_cast<Constant>(V->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/true));
+  if (!Base || !Flat(Base))
+    return std::nullopt;
+  if (isa<ConstantPointerNull>(Base))
+    return Off;
+  auto *E = dyn_cast<ConstantExpr>(Base);
+  if (!E || E->getOpcode() != Instruction::IntToPtr || !isa<ConstantInt>(E->getOperand(0)))
+    return std::nullopt;
+  auto *Is = dyn_cast_or_null<ConstantInt>(ConstantFoldCastOperand(Instruction::PtrToInt, const_cast<Constant *>(Base), DL.getIntPtrType(Base->getType()), DL));
+  return Is && Is->getBitWidth() == 64 ? std::optional(Is->getValue() + Off) : std::nullopt;
+}
+
+} // namespace detail
+
 namespace {
 
 // -- one turn, executed -------------------------------------------------------------------------------------------
@@ -447,8 +475,8 @@ struct Walker : Doings {
       return T.num(C->getValue());
     if (auto *C = dyn_cast<ConstantFP>(V))
       return T.num(C->getValueAPF().bitcastToAPInt());
-    if (isa<ConstantPointerNull>(V))
-      return T.num(64, 0);
+    if (auto A = detail::constantAddress(V, DL))
+      return T.num(*A);
     if (V->getType()->isPointerTy()) {
       APInt Off(DL.getIndexTypeSizeInBits(V->getType()), 0);
       Value *Base = V->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/true);
@@ -1532,6 +1560,7 @@ struct Stream { // memory that is walked through: turn t is at Root + Stride * t
   int64_t Stride, Lo = INT64_MAX, Hi = INT64_MIN; // bytes [Lo, Hi) belong to one turn
   bool Reads = false, Writes = false;
   SmallVector<Span, 4> Put; // what a turn writes, in order, with a gap between any two
+  unsigned Part = 0;        // other streams may have the same root and step, see `Summary::separate`
   void cover(int64_t A, int64_t B) { Lo = std::min(Lo, A), Hi = std::max(Hi, B); }
   // Every byte of a step is written. The hull [Lo, Hi) does not say so: there may be gaps inside of it.
   bool dense() const { return Put.size() == 1 && Put[0].Bytes == std::abs(Stride); }
@@ -1650,15 +1679,118 @@ struct Summary {
       return std::nullopt;
     return std::tuple{Root, M->second.getSExtValue(), Off};
   }
-  unsigned stream(N Root, int64_t Stride) {
+  unsigned stream(N Root, int64_t Stride, int64_t Off) {
+    unsigned Part = 0;
+    if (auto It = Parts.find({Root, Stride}); It != Parts.end())
+      Part = unsigned(upper_bound(It->second, Off) - It->second.begin());
     for (unsigned I = 0; I < Streams.size(); ++I)
-      if (Streams[I].Root == Root && Streams[I].Stride == Stride)
+      if (Streams[I].Root == Root && Streams[I].Stride == Stride && Streams[I].Part == Part)
         return I;
     Stream S;
-    S.Root = Root, S.Stride = Stride;
+    S.Root = Root, S.Stride = Stride, S.Part = Part;
     Streams.push_back(S);
     return Streams.size() - 1;
   }
+
+  // Not more turns than this, if the program says so with constants: turn T is one that a counter ends.
+  std::optional<uint64_t> mostTurns() {
+    std::optional<uint64_t> Most;
+    for (const Guard &G : Count) {
+      if (G.Kind != Guard::Fact || !countable(G))
+        continue;
+      const bool Equal = G.X->K == Op::Eq, Signed = G.X->K == Op::SLt;
+      const auto A = *T.moves(G.X->A[0]), C = Equal ? std::pair(T.num(G.X->A[0]->W, 0), APInt(G.X->A[0]->W, 0)) : *T.moves(G.X->A[1]);
+      if (!A.first->isConst() || !C.first->isConst() || A.first->W > 64)
+        continue;
+      // The difference goes from Gap by Step each turn. A guess when it gets to where the loop ends, as if nothing wrapped around ..
+      const unsigned W = A.first->W;
+      auto Is = [&](const APInt &X) { return Signed ? __int128(X.getSExtValue()) : __int128(X.getZExtValue()); };
+      __int128 Gap = Is(A.first->C[0]) - Is(C.first->C[0]), Step = __int128(A.second.getSExtValue()) - C.second.getSExtValue();
+      const bool Up = Step > 0;
+      if (Step < 0)
+        Gap = -Gap, Step = -Step;
+      if (!Step || (!Equal && Up != G.Is))
+        continue;
+      if (Equal && Gap > 0)
+        Gap -= __int128(1) << W;
+      const bool Past = !Equal && !Up; // it goes on at 0 and ends behind it
+      const __int128 At = Gap > 0 ? 0 : (-Gap + Step - 1) / Step + (Past && -Gap % Step == 0);
+      if (At > INT64_MAX)
+        continue;
+      // .. and whether this turn is one that does not take place, in the numbers of the program. Without that there is no bound.
+      const APInt Turn = APInt(64, uint64_t(At)).zextOrTrunc(W), X = A.first->C[0] + A.second * Turn, Y = C.first->C[0] + C.second * Turn;
+      if ((Equal ? X == Y : Signed ? X.slt(Y) : X.ult(Y)) != G.Is)
+        Most = std::min(Most.value_or(UINT64_MAX), uint64_t(At));
+    }
+    return Most;
+  }
+
+  // Two halves of one array, `a[i]` and `a[i + 128]` for i < 128, have one root and one step. As one stream a turn writes further than a step, or reads what an earlier turn may have
+  // written. But with M turns at most, places that are at least (M - 1) steps apart never meet: each is a stream of its own. That is only the reason to try it. Whether the two are apart is
+  // asked when the program runs, like for any two streams, and the proofs know them as two. An array that nobody has to take apart stays one stream, and its turn the text that it was.
+  void separate(Walker &W) {
+    const auto Most = mostTurns();
+    if (!Most || *Most < 4) // no block is that short
+      return;
+    struct Piece {
+      int64_t Lo, Hi;
+      bool Put;
+    };
+    MapVector<std::pair<N, int64_t>, SmallVector<Piece, 16>> All;
+    auto Note = [&](N At, int64_t Bytes, bool Put) {
+      if (const auto P = place(At))
+        All[{std::get<0>(*P), std::get<1>(*P)}].push_back({std::get<2>(*P), std::get<2>(*P) + Bytes, Put});
+    };
+    SmallVector<N, 32> Todo;
+    for (const Write &X : W.Writes)
+      Note(X.At, 1, true), append_values(Todo, X.Val, X.Word);
+    for (const Guard &G : Stop)
+      Todo.push_back(G.X);
+    for (const Slot &S : Slots)
+      Todo.push_back(S.Now);
+    for (const Cell &X : W.Cells)
+      Todo.push_back(X.Val);
+    for (SmallPtrSet<N, 32> Seen; !Todo.empty();) {
+      N X = Todo.pop_back_val();
+      if (!X || !Seen.insert(X).second || X->K == Op::Init)
+        continue;
+      if (X->K == Op::Load && !X->A[0]->Data)
+        Note(X->A[0], X->W / 8, false);
+      else
+        append_range(Todo, X->A);
+    }
+    for (auto &[Of, Pieces] : All) {
+      const int64_t Step = Of.second;
+      const uint64_t Width = uint64_t(std::abs(Step));
+      SmallVector<Span, 8> Put;
+      llvm::sort(Pieces, [](const Piece &X, const Piece &Y) { return std::tuple(X.Lo, X.Hi, X.Put) < std::tuple(Y.Lo, Y.Hi, Y.Put); });
+      for (const Piece &X : Pieces)
+        if (X.Put && !Put.empty() && X.Lo <= Put.back().Off + Put.back().Bytes)
+          Put.back().Bytes = std::max(Put.back().Bytes, X.Hi - Put.back().Off);
+        else if (X.Put)
+          Put.push_back({X.Lo, X.Hi - X.Lo});
+      if (Put.empty())
+        continue;
+      if (uint64_t(Put.back().Off + Put.back().Bytes - Put.front().Off) <= Width &&
+          none_of(Pieces, [&](const Piece &X) { return !X.Put && any_of(Put, [&](const Span &Y) { return readsBack(Y, {X.Lo, X.Hi - X.Lo}, Step); }); }))
+        continue; // good as it is
+      struct Group {
+        int64_t Lo, Hi;
+        bool Put;
+      };
+      SmallVector<Group, 8> Groups;
+      for (const Piece &X : Pieces) // the numbers are those of `farOffset` at most, so no difference wraps
+        if (!Groups.empty() && (X.Lo < Groups.back().Hi || uint64_t(X.Lo - Groups.back().Hi) / Width < *Most - 1))
+          Groups.back().Hi = std::max(Groups.back().Hi, X.Hi), Groups.back().Put |= X.Put;
+        else
+          Groups.push_back({X.Lo, X.Hi, X.Put});
+      auto &Cuts = Parts[Of];
+      for (unsigned I = 1; I < Groups.size(); ++I) // two that are only read may stay together: a block has a pointer for each stream, and not many
+        if (Groups[I - 1].Put || Groups[I].Put)
+          Cuts.push_back(Groups[I].Lo);
+    }
+  }
+  DenseMap<std::pair<N, int64_t>, SmallVector<int64_t, 4>> Parts; // root and step -> where the next part of this memory begins, in order
   bool visit(Walker &W, N X, SmallPtrSetImpl<N> &Seen) {
     if (!Seen.insert(X).second)
       return true;
@@ -1672,7 +1804,7 @@ struct Summary {
       if (!P)
         return no("an address that does not move in steps");
       auto [Root, Stride, Off] = *P;
-      unsigned S = stream(Root, Stride);
+      unsigned S = stream(Root, Stride, Off);
       Streams[S].Reads = true, Streams[S].cover(Off, Off + X->W / 8);
       Where[X] = {S, Off};
       if (W.Real.contains(X))
@@ -1756,6 +1888,7 @@ struct Summary {
       else
         Once.push_back({Guard::Fact, Same, true});
     }
+    separate(W);
     // The bytes that are written, in elements that are as large as possible.
     std::map<std::pair<unsigned, int64_t>, const Write *> From;
     for (const Write &X : W.Writes) {
@@ -1763,7 +1896,7 @@ struct Summary {
       if (!P)
         return no("writes to an address that does not move in steps");
       auto [Root, Stride, Off] = *P;
-      unsigned S = stream(Root, Stride);
+      unsigned S = stream(Root, Stride, Off);
       Streams[S].Writes = true, Streams[S].cover(Off, Off + 1);
       auto *O = find_if(Outs, [&](auto &Y) { return Y.first == S; });
       if (O == Outs.end())
@@ -2188,11 +2321,16 @@ struct Lanes {
     }
     if (Size != 16 && Size != 32)
       return no("a block of an odd size, and data can end the loop");
+    return peek(P, Size);
+  }
+  // 4, 8, 16 or 32 bytes. Of 4 and 8 this is a whole register, with zeros behind them.
+  Value *peek(Value *P, unsigned Size) {
     // That it reads memory is not enough: only what has an effect stays behind every store and test that it stands behind. The scheduler of LLVM 23.1
     // moved the assembly in front of a store without that.
-    auto *Ty = FunctionType::get(V, {B.getPtrTy()}, false);
-    CallInst *C = B.CreateCall(Ty, InlineAsm::get(Ty, Size == 32 ? "vmovdqu $0, ymmword ptr $1" : "vmovdqu $0, xmmword ptr $1", "=x,*m,~{memory},~{dirflag},~{fpsr},~{flags}", /*hasSideEffects=*/true, false, InlineAsm::AD_Intel), {P});
-    C->addParamAttr(0, Attribute::get(B.getContext(), Attribute::ElementType, V));
+    const char *Text = Size == 32 ? "vmovdqu $0, ymmword ptr $1" : Size == 16 ? "vmovdqu $0, xmmword ptr $1" : Size == 8 ? "vmovq $0, qword ptr $1" : "vmovd $0, dword ptr $1";
+    auto *Ty = FunctionType::get(vec(B, std::max(Size, 16u), 8), {B.getPtrTy()}, false);
+    CallInst *C = B.CreateCall(Ty, InlineAsm::get(Ty, Text, "=x,*m,~{memory},~{dirflag},~{fpsr},~{flags}", /*hasSideEffects=*/true, false, InlineAsm::AD_Intel), {P});
+    C->addParamAttr(0, Attribute::get(B.getContext(), Attribute::ElementType, vec(B, Size, 8)));
     C->setDoesNotThrow();
     C->addFnAttr(Attribute::WillReturn);
     return C;
@@ -2272,8 +2410,15 @@ struct Lanes {
   bool gather(Value *Base, int64_t Step, std::pair<int64_t, N> Need) {
     auto [Off, X] = Need;
     const unsigned Size = X->W / 8;
-    if (loose()) // a turn that the loop never gets to may lie in a page that is not there
-      return no("parts of large or backward elements");
+    if (loose()) {
+      // A turn that the loop never gets to may lie in a page that is not there. So no vpgatherdd, whose lanes LLVM could take for ordinary loads, but one load in
+      // assembly for each turn: exactly the bytes of the element. `fetch` has counted all of them, up to the last turn, to what the block looks at. `PageBounds::safe`, the
+      // test in front of the block and the proof `page` are about these numbers, whatever the size of a load is.
+      if (Step <= 0 || Size > Step || (Size != 4 && Size != 8) || X->W != 8 * Size)
+        return no("parts of large or backward elements");
+      Fetched[X] = laneByLane(Base, Step, Off, Size);
+      return true;
+    }
     if (Size > std::abs(Step))
       return no("an element that is larger than a step");
     if (X->W % 8 || !isPowerOf2_32(Size) || Size > 8)
@@ -2301,6 +2446,24 @@ struct Lanes {
       Parts.push_back(solid(B.CreateIntrinsic(Id, {}, {Constant::getNullValue(Some), at(Base, Off + L * Step), ConstantVector::get(Far), Constant::getAllOnesValue(Some), B.getInt8(1)})));
     Fetched[X] = Parts.size() == 1 ? Parts[0] : concatenateVectors(B, Parts);
     return true;
+  }
+  // `Size` bytes, 4 or 8, of each turn. The registers are put together in pairs: vpunpckldq, vpunpcklqdq, vinserti128.
+  Value *laneByLane(Value *Base, int64_t Step, int64_t Off, unsigned Size) {
+    SmallVector<Value *, 32> Row;
+    for (unsigned L = 0; L < W; ++L) // frozen: LLVM promises nothing about what assembly returns
+      Row.push_back(B.CreateBitCast(solid(peek(at(Base, Off + L * Step), Size)), vec(B, 16 / Size, 8 * Size)));
+    for (unsigned Has = 1; Row.size() > 1; Has *= 2) { // so many elements at the beginning of each of them
+      SmallVector<Value *, 32> Next;
+      for (unsigned I = 0; I < Row.size(); I += 2) {
+        const unsigned Wide = cast<FixedVectorType>(Row[I]->getType())->getNumElements(), Get = std::max(Wide, 2 * Has);
+        SmallVector<int, 32> From(Get, PoisonMaskElem);
+        for (unsigned K = 0; K < Has; ++K)
+          From[K] = int(K), From[Has + K] = int(Wide + K);
+        Next.push_back(B.CreateShuffleVector(Row[I], Row[I + 1], From));
+      }
+      Row = std::move(Next);
+    }
+    return Row[0];
   }
   bool gatherAll(Value *Base, int64_t Step, ArrayRef<std::pair<int64_t, N>> Need, const char *Else) {
     if (loose())

@@ -648,6 +648,58 @@ Value *turnsOf(IR &B, const WholeTurn &P, Scalars &At) {
     Turns = B.CreateBinaryIntrinsic(Intrinsic::umin, Turns, turnsUntil(B, At, G));
   return B.CreateBinaryIntrinsic(Intrinsic::usub_sat, Turns, B.getInt64(P.Lookahead + 1));
 }
+// May there be `Least` turns? One difference and one comparison for each bound of the loop, as the program has it: a loop that is too short goes on before anything is computed for a block.
+// Where this says no, one of the numbers that `turnsOf` takes the smallest of is too small. Where it says yes nothing is known yet, and `turnsOf` has the last word. Null: nothing to ask.
+// `Again`: the program may come back after an unusual turn, and whoever is sent away here does not. An unusual turn may make room: a `Vec` that is full gets a new place and more of it. So this is
+// not asked about memory, a cursor, or a number that only such turns change. It is about time and nothing else: the loop is right without a block.
+Value *longEnough(IR &B, const WholeTurn &P, Scalars &At, uint64_t Least, bool Again) {
+  auto Final = [&](N X) {
+    SmallPtrSet<N, 16> Seen;
+    for (SmallVector<N, 16> Todo{X}; !Todo.empty();) {
+      N Y = Todo.pop_back_val();
+      if (!Seen.insert(Y).second)
+        continue;
+      if (Y->K == Op::Init || Y->K == Op::Load || (Y->K == Op::Sym && any_of(P.Slots, [&](const WholeTurn::Slot &S) { return S.P && S.P == Y->V && (S.Cursor >= 0 || S.Now == S.Form); })))
+        return false;
+      append_range(Todo, Y->A);
+    }
+    return true;
+  };
+  Formulas &T = At.T;
+  const unsigned __int128 Need = static_cast<unsigned __int128>(Least) + P.Lookahead + 1; // of what `turnsUntil` counts
+  Value *Ok = nullptr;
+  for (const Guard &G : P.Count) {
+    if (G.Kind != Guard::Fact)
+      continue; // a number that wraps around some day
+    const bool Equal = G.X->K == Op::Eq;
+    N X = G.X->A[0], Y = Equal ? T.num(X->W, 0) : G.X->A[1];
+    if (G.X->K == Op::SLt) { // as unsigned numbers with another zero
+      N Zero = T.num(APInt::getSignMask(X->W));
+      X = T.add(X, Zero), Y = T.add(Y, Zero);
+    }
+    const auto [A, DA] = *T.moves(X);
+    const auto [C, DC] = *T.moves(Y);
+    const bool Up = DA.isZero() ? DC.isNegative() : !DA.isNegative(); // A comes closer to C from below
+    const APInt &D = DA.isZero() ? DC : DA;
+    if (D.isZero() || (!Equal && Up != G.Is))
+      continue; // it runs to the end of all numbers of this width
+    // Between the two there are so many steps, and behind the last one of `A < C` at least 1 is left.
+    const unsigned __int128 Far = (Equal ? Need : Need - 1) * D.abs().getZExtValue() + (!Equal && G.Is);
+    N Span = Up ? T.sub(C, A) : T.sub(A, C);
+    if (Span->isConst() || Far >> X->W || (Again && !Final(Span)))
+      continue;
+    Value *Is = B.CreateICmpUGE(At(Span), ConstantInt::get(B.getContext(), APInt(X->W, uint64_t(Far))));
+    Ok = Ok ? B.CreateAnd(Ok, Is) : Is;
+  }
+  return Ok;
+}
+// Is it worth it to clear the upper halves of the ymm registers as soon as the vectors are done? Without that LLVM does it in front of every call and return that this loop can get to, also for a
+// program that never came to a block. Nobody can see here whether a block fills them: LLVM takes ymm registers for vectors of 64 bits, too, vpmovzxbw for one.
+// Around a loop without calls there is only the return, and constants of a block that LLVM has moved out there would have to be loaded again each time.
+bool clearsEarly(const Loop &L) {
+  const Loop *Out = L.getOutermostLoop();
+  return Out == &L || any_of(Out->blocks(), [&](const BasicBlock *X) { return !L.contains(X) && any_of(*X, [](const Instruction &I) { return isa<CallBase>(I) && !isa<IntrinsicInst>(I); }); });
+}
 constexpr int64_t kMostEntries = int64_t(1) << 40; // of a table whose place is asked for
 
 // Everything that has to be true once, for `Turns` >= 1 turns. A cursor moves by one element per turn at most, so its area is that of a stream.
@@ -1136,6 +1188,15 @@ bool lowerWhole(LoopSite &Site, const LoweringEntry &E, Terms &T, const WholeTur
   const DebugLoc Loc = Before->getTerminator()->getDebugLoc();
   // The rest of the turns stay with this loop, and LLVM may do with it what it likes. Only nobody should lower it for a second time.
   LoopGuard::markLoweredLoop(L, /*DisableVectorize=*/false, /*DisableUnroll=*/false, /*AlignBytes=*/0);
+  const bool Early = clearsEarly(L);
+  MapVector<BasicBlock *, SmallVector<BasicBlock *, 4>> Exits; // where the loop goes when it ends -> from which of its blocks
+  for (BasicBlock *X : L.blocks())
+    for (BasicBlock *To : successors(X))
+      if (!L.contains(To) && !To->isEHPad() && !is_contained(Exits[To], X))
+        Exits[To].push_back(X);
+  Now First; // a phi of the header -> what it begins with when the program comes here
+  for (PHINode &X : H->phis())
+    First[&X] = X.getIncomingValueForBlock(Before);
   Reentry Way;
   BasicBlock *Test = Before;
   if (Again)
@@ -1143,7 +1204,7 @@ bool lowerWhole(LoopSite &Site, const LoweringEntry &E, Terms &T, const WholeTur
 
   Instruction *Old = Test->getTerminator();
   auto New = [&](const char *Name) { return BasicBlock::Create(C, Name, &F, H); };
-  BasicBlock *Count = New("evis.count"), *Apart = New("evis.apart"), *Enter = New("evis.enter"), *Fast = New("evis.fast"), *End = New("evis.end"), *Rest = New("evis.rest");
+  BasicBlock *Short = New("evis.short"), *Count = New("evis.count"), *Apart = New("evis.apart"), *Enter = New("evis.enter"), *Fast = New("evis.fast"), *End = New("evis.end"), *Rest = New("evis.rest");
   Type *I64 = Type::getInt64Ty(C);
   SmallVector<std::pair<PHINode *, PHINode *>, 8> Merged;
   IR R(Rest);
@@ -1165,11 +1226,38 @@ bool lowerWhole(LoopSite &Site, const LoweringEntry &E, Terms &T, const WholeTur
   IR B(Old);
   B.SetCurrentDebugLocation(Loc);
   Value *Zero = B.getInt64(0);
-  if (Again && Plain) {
+  // The first question, for what the program has when it comes here or, `Outer`, before anything that comes back. LLVM moves the constants of a block out of the cycle that `Reentry` makes. So a loop
+  // that is too short has to leave in front of that, and for the copy that nobody comes back from.
+  const bool Outer = Again && Plain;
+  {
+    IR Q(Short);
+    Q.SetCurrentDebugLocation(Loc);
+    auto *Front = cast<Instruction>(Q.CreateFreeze(PoisonValue::get(Type::getInt1Ty(C))));
+    Outside Raw(Front, nullptr, Outer ? &First : &Begins);
+    Raw.Fences = P.Fences;
+    Raw.B.SetCurrentDebugLocation(Loc);
+    Scalars There{Q, T, Raw, nullptr};
+    Value *Long = longEnough(Q, P, There, Least, Again);
+    BasicBlock *On = Outer ? Way.Top : Count;
+    if (!Long)
+      Q.CreateBr(On);
+    else {
+      Q.CreateCondBr(Long, On, Outer ? Plain->Entry : Rest);
+      if (Outer)
+        Plain->enter(Short, First);
+      else
+        Skip(Short, Zero, Q.getInt64(uint64_t(-1))); // there will not be more turns than now, so nobody has to come back
+    }
+    Front->eraseFromParent();
+  }
+  if (Outer) {
+    Before->getTerminator()->replaceSuccessorWith(Way.Top, Short);
+    Way.Top->replacePhiUsesWith(Before, Short);
+    Short->moveBefore(Way.Top);
     B.CreateCondBr(Backoff::broke(B, Way.Credit), Plain->Entry, Count);
     Plain->enter(Test, Begins);
   } else
-    B.CreateBr(Count);
+    B.CreateBr(Short);
   B.SetInsertPoint(Count);
   Value *Credit = Again ? Backoff::asked(B, Way.Credit) : B.getInt64(Backoff::First);
   // Values from outside go in front of everything that uses them.
@@ -1195,6 +1283,7 @@ bool lowerWhole(LoopSite &Site, const LoweringEntry &E, Terms &T, const WholeTur
   for (const auto &X : P.Looks)
     Tables.push_back(Fix.ptr(X.Root));
   Value *Aside = Filters ? aside(B) : nullptr;
+  SmallVector<BasicBlock *, 2> Gone; // from here the program goes to Rest although a block has begun
   auto Number = [&](N X) { return Fix(X); };
   auto Of = [&](unsigned I) { return Tables[I]; };
   if (Plain && !Again && P.Stop.empty()) {
@@ -1217,6 +1306,7 @@ bool lowerWhole(LoopSite &Site, const LoweringEntry &E, Terms &T, const WholeTur
     }
     Try.CreateCondBr(Backoff::pays(Try, Kept, Turns), Fast, Rest);
     Skip(Trial, Zero, Credit);
+    Gone.push_back(Trial);
     Enter = Trial;
   } else
     B.SetInsertPoint(B.CreateBr(Fast));
@@ -1259,6 +1349,7 @@ bool lowerWhole(LoopSite &Site, const LoweringEntry &E, Terms &T, const WholeTur
     Later = Q.CreatePHI(I64, 2);
     Q.CreateCondBr(Q.CreateICmpEQ(K, Zero), Rest, End);
     Skip(Leave, Later, Filters ? static_cast<Value *>(Balance) : Credit);
+    Gone.push_back(Leave);
 
     BasicBlock *Page0 = Inner(Rewinds ? "evis.back" : "evis.page"), *Ask = Inner("evis.ask");
     const Page X{V, P, W};
@@ -1367,6 +1458,23 @@ bool lowerWhole(LoopSite &Site, const LoweringEntry &E, Terms &T, const WholeTur
   for (const Put &X : Stores)
     if (X.Mask < 0)
       B.CreateAlignedStore(X.V, X.To, Align(1));
+  // Whoever may have filled the upper halves of the registers clears them. Else LLVM does it in front of the return, which the way without a block shares: then a loop of three turns pays for a block that
+  // never ran. What LLVM wants in front of calls and returns it still finds out for itself.
+  auto Clear = [](IR &At) { At.CreateIntrinsic(Intrinsic::x86_avx_vzeroupper, ArrayRef<Type *>(), ArrayRef<Value *>()); };
+  auto ClearBetween = [&](BasicBlock *X, BasicBlock *To) {
+    BasicBlock *Clean = BasicBlock::Create(C, "evis.clean", &F, To);
+    X->getTerminator()->replaceSuccessorWith(To, Clean);
+    To->replacePhiUsesWith(X, Clean);
+    IR Q(Clean);
+    Q.SetCurrentDebugLocation(Loc);
+    Clear(Q);
+    Q.CreateBr(To);
+  };
+  if (Early && !Again) { // here, behind the last use of any of them
+    Clear(B);
+    for (BasicBlock *X : Gone)
+      ClearBetween(X, Rest);
+  }
   for (int I = 0; I < int(P.Masks.size()); ++I) { // what only turns that keep something write, if there was one
     if (none_of(Stores, [&](const Put &X) { return X.Mask == I; }))
       continue;
@@ -1409,6 +1517,16 @@ bool lowerWhole(LoopSite &Site, const LoweringEntry &E, Terms &T, const WholeTur
   Mark->eraseFromParent();
   if (Again)
     Way.close(Rest, Wait, Owed, Plain != nullptr, Loc);
+  if (Early && Outer) { // whoever comes back needs the constants again. So this is done where the program leaves for good: a loop that was too short goes on in the copy and never gets here
+    ClearBetween(Test, Plain->Entry);
+    if (is_contained(successors(Finish), Plain->Entry))
+      ClearBetween(Finish, Plain->Entry);
+    for (auto &[To, From] : Exits) {
+      IR Q(&*SplitBlockPredecessors(To, From, ".evis.clean", static_cast<DominatorTree *>(nullptr))->getFirstInsertionPt());
+      Q.SetCurrentDebugLocation(Loc);
+      Clear(Q);
+    }
+  }
   return true;
 }
 
