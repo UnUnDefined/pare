@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Tests of train_cc: its manifest, its plain programs, and the runner with the real libevis.so on two of the twelve libraries.
 
-    ~/work/pare-ood/pare_slot.py --slots 2 -- python3 -B tools/test_evis_train_cc.py [-v] [name of a test]
+    python3 -B tools/evis_slot.py --slots 2 -- python3 -B tools/test_evis_train_cc.py [-v] [name of a test]
+
+Set EVIS_PLUGIN to use a matching libevis.so built in another worktree.
 
 A few seconds if the programs are in ~/.cache/evis-train-cc, and one or two minutes if everything has to be downloaded and built. train_cc is open, so evis
 may see it. Of Val-Fresh only the manifest is read here.
@@ -28,6 +30,7 @@ from evis_bench import val_fresh  # noqa: E402
 from evis_cli import cc  # noqa: E402
 
 WORKERS = int(os.environ.get("EVIS_WORKERS") or 1)
+PLUGIN = Path(os.environ.get("EVIS_PLUGIN") or tc.vf.plugin_path()).resolve()
 MANIFEST = json.loads(tc.MANIFEST.read_text(encoding="utf-8"))
 ROWS = MANIFEST["workloads"]
 SPEC = ["miniz_deflate", "stb_dxt_blocks", "stb_vorbis_audio", "cjson_doc", "libtommath_arith", "nanopb_wire", "tre_regex", "wren_vm", "csparse_la", "clipper2_bool", "nanoflann_kdtree", "timsort_records"]
@@ -208,6 +211,100 @@ totals: 100
         self.assertIn("fn=(5) 0x00000000049d4999", tc.stubs_named(self.TEXT))
         self.assertEqual(tc.stubs_named(self.TEXT.replace("0x00000000049d4210", "f")), self.TEXT.replace("0x00000000049d4210", "f"))
 
+    def test_run_profiles(self):
+        """Both arms use their own count binary. Call edges and the top-twelve cut never change the denominator."""
+        name = "cjson_doc"
+        row = ROWS[name]
+        checksum = row["expected_checksum"]
+
+        def build(rows, flavours, plugin=None, workers=1):
+            arm = "evis" if plugin else "plain"
+            p = tc.vf.Program(tc.cache() / arm)
+            p.folder.mkdir(exist_ok=True)
+            (p.folder / "about.json").write_text(json.dumps({"sha256": arm, "changed": True, "said": []}))
+            return {(name, f): p for f in flavours}
+
+        def dump(p, workload, inputs, *flags):
+            self.assertEqual((workload, flags), (name, ("--dump-instr=yes", "--compress-pos=no")))
+            hot = 40 if p.folder.name == "evis" else 60
+            text = self.TEXT.replace("0x10 1 60", f"0x10 1 {hot}")
+            tail = "".join(f"fn=small{i}\n0x600 0 1\n" for i in range(10))
+            label = "summary" if p.folder.name == "plain" else "totals"
+            return text.replace("totals: 100", tail + f"{label}: {hot + 50}"), checksum
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"EVIS_TRAIN_CC_CACHE": d}), contextlib.ExitStack() as stack:
+            plugin = Path(d, "libevis.so")
+            plugin.touch()
+            a = argparse.Namespace(mode="dev", only=name, plugin=plugin, workers=2, cpu=0)
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            call = stack.enter_context(mock.patch.object(tc.vf, "callgrind", side_effect=dump))
+            stack.enter_context(mock.patch.object(tc.vf, "owner", return_value=lambda path: True))
+            stack.enter_context(mock.patch.object(tc.vf, "stacks", return_value={0x10: ["/lib/a.cpp"]}))
+            stack.enter_context(mock.patch.object(tc.vf, "versions", return_value={"valgrind": "test"}))
+            stack.enter_context(mock.patch.object(tc.builds, "calm", return_value=1))
+            stack.enter_context(mock.patch.object(tc.builds, "pace", return_value=1))
+            stack.enter_context(mock.patch.object(tc, "compare", return_value={"ratio": 1, "half_width": 0}))
+            for _ in range(2):
+                r = json.loads(json.dumps(tc.run(a, {"data": []}, {name: row}, build)))
+                self.assertEqual(set(r), {"schema", "about", "versions", "machine", "summary", "workloads", "said", "wrong", "errors", "seconds"})
+                self.assertEqual((r["schema"], r["summary"]["same_result"], r["wrong"], r["errors"]), ("evis.train_cc.run.v1", 1, [], []))
+                w = r["workloads"][name]
+                self.assertEqual((w["result"], w["plain_ir"], w["evis_ir"]), (checksum, 110, 90))
+                for arm, hot in (("plain", 60), ("evis", 40)):
+                    total, functions = w[arm + "_ir"], w[arm + "_functions"]
+                    self.assertEqual(len(functions), 12)
+                    self.assertEqual(functions[0], {"name": "hot", "ir": hot, "share": hot / total})
+                    self.assertEqual(functions[1]["ir"], 26)  # malloc and its stub
+                    self.assertLess(sum(f["ir"] for f in functions), total)
+            self.assertEqual(call.call_count, 2, "warm profiles should not start Callgrind again")
+            r = tc.run(a, {"data": []}, {name: {**row, "expected_checksum": "0" * 16}}, build)
+            self.assertEqual(r["summary"]["same_result"], 0)
+            self.assertIn(f"plain computes {checksum}, evis {checksum}", r["wrong"][0])
+
+
+class Keep(unittest.TestCase):
+    def test_environment(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"EVIS_TRAIN_CC_CACHE": f"{d}/cache"}):
+            for value in ("", "0"):
+                os.environ["EVIS_KEEP"] = value
+                self.assertNotIn("EVIS_KEEP", tc.vf.evis_environment("so", 2))
+            self.assertFalse(tc.cache().exists())
+            del os.environ["EVIS_KEEP"]
+            other = Path(d, "other", "dir")
+            for dest in (tc.cache() / "keep", other):
+                if dest == other:
+                    os.environ["EVIS_KEEP"] = str(dest)
+                env = tc.vf.evis_environment("so", 2)
+                self.assertEqual(env, {**val_fresh.evis_environment("so", 2), "EVIS_KEEP": str(dest), "EVIS_DISCOVERY_MODE": "compile"})
+                self.assertTrue(dest.is_dir())
+                self.assertNotIn("EVIS_KEEP", val_fresh.evis_environment("so", 2))
+
+    def test_cached_build_keeps_binary(self):
+        """One cold build, then one replay for a new destination even if two callers arrive together."""
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"EVIS_TRAIN_CC_CACHE": d}):
+            os.environ.pop("EVIS_KEEP", None)
+            entry = "build/cc/test/evis-count-key"
+            folder = tc.cache() / entry
+            compiled = []
+
+            def jobs(name, row, flavour, plugin, sources, out):
+                def compile_one(workers):
+                    compiled.append(out)
+                    (out / ".ready").touch()
+                yield 0, compile_one
+
+            with mock.patch.object(tc.vf, "cc_entry", return_value=entry), mock.patch.object(tc.vf, "cc_tasks", jobs):
+                for keep, expected in ((None, 1), ("", 1), ("0", 1), (f"{d}/another", 2)):
+                    if keep is not None:
+                        os.environ["EVIS_KEEP"] = keep
+                    with ThreadPoolExecutor(2) as pool:
+                        results = [pool.submit(tc.program, "test", {}, "count", "so", 2) for _ in range(2)]
+                        self.assertEqual([r.result().folder for r in results], [folder, folder])
+                    self.assertEqual(len(compiled), expected)
+            self.assertEqual(compiled[0], folder)
+            self.assertNotEqual(compiled[1], folder)
+            self.assertFalse(compiled[1].exists())
+
 
 class Downloads(unittest.TestCase):
     def test_hash_folder_and_copies(self):
@@ -254,25 +351,35 @@ class Report(unittest.TestCase):
         self.assertEqual(tc.vf.evis_environment("so", 1)["EVIS_DISCOVERY_MODE"], "compile")
 
 
-@unittest.skipUnless(tc.vf.plugin_path().is_file(), "target/evis/libevis.so is not built")
+@unittest.skipUnless(PLUGIN.is_file(), "libevis.so is not built")
 class Evis(unittest.TestCase):
     def test_run(self):
         """The command that people type, with the real evis-cc, evis-c++ and libevis.so: the same results bit for bit, and something was changed."""
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as said:
-            code = tc.main(["run", "--mode", "dev", "--only", ",".join(SMOKE), "--out", f"{d}/run.json", "--workers", str(WORKERS)])
+            code = tc.main(["run", "--mode", "dev", "--only", ",".join(SMOKE), "--out", f"{d}/run.json", "--workers", str(WORKERS), "--plugin", str(PLUGIN)])
             r = json.loads(Path(d, "run.json").read_text())
         self.assertEqual((code, r["wrong"], r["errors"]), (0, [], []))
         self.assertEqual(sorted(r["workloads"]), sorted(SMOKE))
         for name, w in r["workloads"].items():
             self.assertEqual(w["result"], ROWS[name]["expected_checksum"])
             self.assertGreater(w["time"]["new_ns"], 0)
+            for arm, plugin in (("plain", None), ("evis", PLUGIN)):
+                p = tc.program(name, ROWS[name], "count", plugin, WORKERS)
+                original = tc.vf.counted(p, name, tc.data(MANIFEST))
+                self.assertEqual((w[arm + "_ir"], w["result"]), (original["ir"], original["result"]))
+                functions = w[arm + "_functions"]
+                self.assertTrue(0 < len(functions) <= 12)
+                self.assertEqual(functions, sorted(functions, key=lambda f: -f["ir"]))
+                for f in functions:
+                    self.assertTrue(f["name"] and f["ir"] > 0)
+                    self.assertEqual(f["share"], f["ir"] / original["ir"])
         self.assertTrue(r["workloads"]["cjson_doc"]["changes"], "evis-cc left cJSON as it was")
         self.assertIn("Layer-2 Summary", said.getvalue())
         print(f"\n  {', '.join(f'''{n} x{w['plain_ir'] / w['evis_ir']:.3f} instructions, {sum(w['changes'].values())} changes''' for n, w in r['workloads'].items())}", file=sys.stderr)
 
     def test_evis_cc_goes_through_libevis(self):
         """The object of cJSON.c has a lock that names libevis.so, so it did not come from clang alone or from the older plugins."""
-        p = tc.program("cjson_doc", ROWS["cjson_doc"], "wall64", tc.vf.plugin_path(), WORKERS)
+        p = tc.program("cjson_doc", ROWS["cjson_doc"], "wall64", PLUGIN, WORKERS)
         lock = json.loads(next((p.folder / "keep").glob("*cJSON.o.evis-lock.json")).read_text())
         self.assertEqual((lock["backend"], list(lock["plugins"])), ("libevis", ["libevis.so"]))
         self.assertTrue(lock["applied"])
