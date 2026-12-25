@@ -68,7 +68,7 @@ if str(ROOT / "tools") not in sys.path:
 import z3 as z  # noqa: E402
 from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import region as regions, schema, verify  # noqa: E402
-from pare_opt_x86_ext import coldexit_proofs, dynout_proofs, machine, planner as shared, proofs, reduce_isa, reduce_proofs, strided_proofs, turns, walker_turn  # noqa: E402
+from pare_opt_x86_ext import coldexit_proofs, dynout_proofs, elf_extract, machine, planner as shared, proofs, reduce_isa, reduce_proofs, strided_proofs, turns, walker_turn  # noqa: E402
 from pare_opt_x86_ext.machine import I, X, Z3  # noqa: E402
 from pare_opt_x86_ext.walker_turn import ORDERED, REASSOC, Turn  # noqa: E402
 from pare_x86_core import solver  # noqa: E402
@@ -556,12 +556,14 @@ def texts(path):
 def compiled(path, names=None):
     """{function: machine code} of blocks, folds and units, made in the way of `dynout_proofs`: tables are found from the next instruction"""
     text = Path(path).read_bytes()
-    store = machine.OUT / "blocks" / hashlib.sha256(b"walker" + text + b"".join(Path(x.__file__).read_bytes() for x in (dynout_proofs, machine))).hexdigest()[:24]
+    store = machine.OUT / "blocks" / hashlib.sha256(b"walker" + text + b"".join(Path(x.__file__).read_bytes() for x in (dynout_proofs, machine)) + elf_extract.cache_salt()).hexdigest()[:24]
     names = [n for n in re.findall(rf"^define [^@\n]*@({NAME}|{FOLD}|{UNITS})\(", text.decode(), re.M) if names is None or n in names]
-    todo = [n for n in names if not (store / n).exists()]
+    got = {n: bytes.fromhex((store / n).read_text()) for n in names if (store / n).exists()}
+    todo = [n for n in names if n not in got]
     for n, code in (dynout_proofs.assembled(text, todo) if todo else {}).items():
-        proofs.publish(store / n, machine.strip_unreferenced_rodata(code).hex())
-    return {n: bytes.fromhex((store / n).read_text()) for n in names}
+        proofs.publish(store / n, code.hex())
+        got[n] = code
+    return {n: got[n] for n in names}
 
 
 def numbers_in(op, lanes):

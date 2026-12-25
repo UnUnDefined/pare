@@ -19,7 +19,7 @@ if str(ROOT / "tools") not in sys.path:
 
 import iced_x86 as iced  # noqa: E402
 import z3 as z  # noqa: E402
-from pare_opt_x86_ext import kernels, turns  # noqa: E402
+from pare_opt_x86_ext import elf_extract, kernels, turns  # noqa: E402
 from pare_x86_audit import binary_check  # noqa: E402
 from pare_x86_core import solver  # noqa: E402
 from pare_x86_core.solver import bv, extract, from_bytes, require  # noqa: E402
@@ -597,29 +597,26 @@ def compiled(path, names=None):
     """{function: machine code with the constants behind it} for the module of blocks at `path`, as LLVM compiles it for this
     processor. The target features stand in the functions, so both flavours of a build have blocks of their own."""
     text = Path(path).read_bytes()
-    store = OUT / "blocks" / hashlib.sha256(text + Path(__file__).read_bytes()).hexdigest()[:24]
+    store = OUT / "blocks" / hashlib.sha256(text + Path(__file__).read_bytes() + elf_extract.cache_salt()).hexdigest()[:24]
     names = [n for n in re.findall(r"^define [^@]*@(pare_ext_\w+)\(", text.decode(), re.M) if names is None or n in names]
-    todo = [n for n in names if not (store / n).exists()]
+    got = {n: (store / n).read_bytes() for n in names if (store / n).exists()}
+    todo = [n for n in names if n not in got]
     if todo:
         store.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory() as d:
-            d = Path(d)
-            run(kernels.LLVM / "opt", "-passes=default<O3>", path, "-o", d / "k.bc")
-            run(kernels.LLVM / "llc", "-O3", "-function-sections", "-filetype=obj", d / "k.bc", "-o", d / "k.o")
-            for n in todo:
-                (d / "one.ld").write_text("SECTIONS { .text 0 : SUBALIGN(32) { *(.text.%s) *(.rodata*) } /DISCARD/ : { *(*) } }" % n)
-                run("ld", "--unresolved-symbols=ignore-all", "-T", d / "one.ld", "-e", n, d / "k.o", "-o", d / "k.elf")  # what it calls is not here, see `usable`
-                run("objcopy", "-O", "binary", "--only-section=.text", d / "k.elf", d / "k.bin")
-                stripped = strip_unreferenced_rodata((d / "k.bin").read_bytes())
-                fd, part = tempfile.mkstemp(dir=store, prefix=f".{n}.")
-                try:
-                    with os.fdopen(fd, "wb") as f:
-                        f.write(stripped)
-                    os.replace(part, store / n)
-                except BaseException:
-                    Path(part).unlink(missing_ok=True)
-                    raise
-    return {n: (store / n).read_bytes() for n in names}
+        fresh = elf_extract.compile_ll_to_blocks(
+            path, todo, llvm_dir=kernels.LLVM, run_cmd=run, strip_fn=strip_unreferenced_rodata, pic=False
+        )
+        for n, stripped in fresh.items():
+            fd, part = tempfile.mkstemp(dir=store, prefix=f".{n}.")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(stripped)
+                os.replace(part, store / n)
+            except BaseException:
+                Path(part).unlink(missing_ok=True)
+                raise
+            got[n] = stripped
+    return {n: got[n] for n in names}
 
 
 _INFO = iced.InstructionInfoFactory()

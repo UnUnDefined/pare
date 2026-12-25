@@ -25,7 +25,6 @@ import json
 import re
 import signal
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,7 +35,7 @@ import iced_x86 as iced  # noqa: E402
 import z3 as z  # noqa: E402
 from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import region as regions, schema, verify  # noqa: E402
-from pare_opt_x86_ext import kernels, machine, proofs, strided_proofs, turns  # noqa: E402
+from pare_opt_x86_ext import elf_extract, kernels, machine, proofs, strided_proofs, turns  # noqa: E402
 from pare_opt_x86_ext.machine import I, M, X, Z3  # noqa: E402
 from pare_x86_core import solver  # noqa: E402
 from pare_x86_core.solver import bv, conj, disj, extract, from_bytes, require  # noqa: E402
@@ -397,21 +396,19 @@ def functions(path):
 def compiled(path, names=None):
     """{function: machine code} of the blocks, in the way of `machine.compiled`, which knows other names"""
     text = Path(path).read_bytes()
-    store = machine.OUT / "blocks" / hashlib.sha256(b"coldexit" + text + Path(__file__).read_bytes() + Path(machine.__file__).read_bytes()).hexdigest()[:24]
+    store = machine.OUT / "blocks" / hashlib.sha256(b"coldexit" + text + Path(__file__).read_bytes() + Path(machine.__file__).read_bytes() + elf_extract.cache_salt()).hexdigest()[:24]
     names = [n for n in re.findall(rf"^define [^@]*@({NAME})\(", text.decode(), re.M) if names is None or n in names]
-    todo = [n for n in names if not (store / n).exists()]
+    got = {n: bytes.fromhex((store / n).read_text()) for n in names if (store / n).exists()}
+    todo = [n for n in names if n not in got]
     if todo:
         store.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory() as d:
-            d = Path(d)
-            machine.run(kernels.LLVM / "opt", "-passes=default<O3>", path, "-o", d / "k.bc")
-            machine.run(kernels.LLVM / "llc", "-O3", "-function-sections", "-filetype=obj", d / "k.bc", "-o", d / "k.o")
-            for n in todo:
-                (d / "one.ld").write_text("SECTIONS { .text 0 : SUBALIGN(32) { *(.text.%s) *(.rodata*) } /DISCARD/ : { *(*) } }" % n)
-                machine.run("ld", "--unresolved-symbols=ignore-all", "-T", d / "one.ld", "-e", n, d / "k.o", "-o", d / "k.elf")  # a call of `memcpy` is refused by `harmless`
-                machine.run("objcopy", "-O", "binary", "--only-section=.text", d / "k.elf", d / "k.bin")
-                proofs.publish(store / n, machine.strip_unreferenced_rodata((d / "k.bin").read_bytes()).hex())
-    return {n: bytes.fromhex((store / n).read_text()) for n in names}
+        fresh = elf_extract.compile_ll_to_blocks(
+            path, todo, llvm_dir=kernels.LLVM, run_cmd=machine.run, strip_fn=machine.strip_unreferenced_rodata, pic=False
+        )
+        for n, code in fresh.items():
+            proofs.publish(store / n, code.hex())
+            got[n] = code
+    return {n: got[n] for n in names}
 
 
 CALLED = 1000  # instructions that a call stands for in `paths`. Nobody knows what it runs, and no block with one may look cheaper than another one

@@ -44,7 +44,6 @@ import json
 import re
 import signal
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -56,7 +55,7 @@ import z3 as z  # noqa: E402
 from pare_alive2 import noundef_gate  # noqa: E402
 from pare_contract import region as regions, verify  # noqa: E402
 from pare_opt_parsers import proofs as parsers  # noqa: E402
-from pare_opt_x86_ext import kernels, machine, planner, proofs, turns  # noqa: E402
+from pare_opt_x86_ext import elf_extract, kernels, machine, planner, proofs, turns  # noqa: E402
 from pare_opt_x86_ext.machine import I, M, X, Z3  # noqa: E402
 from pare_x86_core import elf, solver  # noqa: E402
 from pare_x86_core.solver import bv, conj, disj, extract, require  # noqa: E402
@@ -1222,29 +1221,22 @@ def entrance(text, spec, body, slack=False):
 
 def assembled(text, names):
     """{function: its machine code, with all constants of the module behind it}. As a shared library is made: tables are found from the next instruction."""
-    out = {}
-    with tempfile.TemporaryDirectory() as d:
-        d = Path(d)
-        (d / "k.ll").write_bytes(text)
-        machine.run(kernels.LLVM / "opt", "-passes=default<O3>", d / "k.ll", "-o", d / "k.bc")
-        machine.run(kernels.LLVM / "llc", "-O3", "-relocation-model=pic", "-function-sections", "-filetype=obj", d / "k.bc", "-o", d / "k.o")
-        for n in names:
-            (d / "one.ld").write_text("SECTIONS { .text 0 : SUBALIGN(32) { *(.text.%s) *(.rodata*) } /DISCARD/ : { *(*) } }" % n)
-            machine.run("ld", "--unresolved-symbols=ignore-all", "-T", d / "one.ld", "-e", n, d / "k.o", "-o", d / "k.elf")  # calls like memset are refused by symbolic exec
-            machine.run("objcopy", "-O", "binary", "--only-section=.text", d / "k.elf", d / "k.bin")
-            out[n] = machine.strip_unreferenced_rodata((d / "k.bin").read_bytes())
-    return out
+    return elf_extract.compile_ll_to_blocks(
+        text, list(names), llvm_dir=kernels.LLVM, run_cmd=machine.run, strip_fn=machine.strip_unreferenced_rodata, pic=True
+    )
 
 
 def compiled(path, names=None):
     """`assembled` for the functions of a module of blocks that are proved, remembered"""
     text = Path(path).read_bytes()
-    store = machine.OUT / "blocks" / hashlib.sha256(b"dynout" + text + Path(__file__).read_bytes() + Path(machine.__file__).read_bytes()).hexdigest()[:24]
+    store = machine.OUT / "blocks" / hashlib.sha256(b"dynout" + text + Path(__file__).read_bytes() + Path(machine.__file__).read_bytes() + elf_extract.cache_salt()).hexdigest()[:24]
     names = [n for n in re.findall(r"^define [^@]*@(pare_dynout_\w+)\(", text.decode(), re.M) if names is None or n in names]
-    todo = [n for n in names if not (store / n).exists()]
+    got = {n: bytes.fromhex((store / n).read_text()) for n in names if (store / n).exists()}
+    todo = [n for n in names if n not in got]
     for n, code in (assembled(text, todo) if todo else {}).items():
         proofs.publish(store / n, code.hex())
-    return {n: bytes.fromhex((store / n).read_text()) for n in names}
+        got[n] = code
+    return {n: got[n] for n in names}
 
 
 def run(code, name, args, areas):
