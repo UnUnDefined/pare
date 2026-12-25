@@ -34,6 +34,7 @@ if str(ROOT / "tools") not in sys.path:
 
 from evis_opt import arbiter, plan_schema  # noqa: E402
 from evis_opt.types import CostVector, LoopFacts, OptCandidate  # noqa: E402
+from pare_opt_x86 import byte_class  # noqa: E402
 
 EARLY, LATE = "OptimizerEarly", "VectorizerStart"
 _HOOK = {"optimizer_early": EARLY, "vectorizer_start": LATE}
@@ -229,6 +230,18 @@ def _front(uops, facts, apart):
 BACKOFF = "first", "ask", "cap"  # of a kernel that notices when it does not pay: bytes until the first try, turns until the next one, and how far that number may grow
 
 
+def _skipped(e):
+    """How many of the 256 bytes a search runs over. The planner writes it down for people only (`idle` in the evidence), so it is read off the tables that the kernel gets:
+    those are what was proved, and an older plan without evidence has them as well. None if they are not the tables of this class: then nobody knows, and the arbiter says no."""
+    try:
+        name, rows = e["class"], [bytes.fromhex(x) for x in _list(e["tables"])]
+        if (name in ("eq1", "eq2", "eq3") and len(rows) != int(name[2])) or any(len(r) != 16 for r in rows):
+            return None
+        return len(byte_class.skipped(name, rows))
+    except (ValueError, IndexError):
+        return None
+
+
 def _backoff(e, where):
     """Those of the three numbers that an entry has. They go into the plan as they are. Without them the plugin does what it always did"""
     out = {k: e[k] for k in BACKOFF if e.get(k) is not None}
@@ -270,7 +283,7 @@ def from_x86(path, loops=NOTHING):
         if kind == "scan":
             n, rows = CLASS[e["class"]][0], len(_list(e["tables"]))
             fold = e["peel"] == 0  # such a loop never leaves early, so nothing is peeled (planner.py: `folds`)
-            facts = loops.facts(*at, data_exit=not fold)
+            facts = loops.facts(*at, data_exit=not fold, idle_bytes=_skipped(e))
             scalar, apart, more = loops.scalar(*at, SEARCH_SCALAR), _outlined(facts), _backoff(e, path)
             # In front of a fold stands one test of the length. In front of peeled turns there may be one too: `lowerScan` puts it there if the search begins
             # where its text begins. The plan does not say so, and here it is always counted.

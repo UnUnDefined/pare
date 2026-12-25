@@ -7,7 +7,8 @@
     pass 2, apply                    the same command line into a folder of its own. Only the finished library or program is moved over
     audit                            the file is an ELF file for x86-64 or an archive, and <file>.evis-lock.json says what is in it
 
-Whatever goes wrong on our side ends with what plain rustc would have made. EVIS_STRICT=1 makes it an error instead.
+Whatever goes wrong on our side ends with what plain rustc would have made. EVIS_STRICT=1 makes it an error instead. A planner that breaks down is never taken for
+one that found nothing: "when a planner breaks down" below says what happens then.
 
 Pass 2 has the same command line because the options of rustc become part of the metadata that other crates are checked against, and it goes
 into another folder because Cargo starts those crates as soon as pass 1 has written the .rmeta file. That file is never touched again.
@@ -35,6 +36,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,6 +46,9 @@ if str(ROOT / "tools") not in sys.path:
 TARGET = "x86_64-unknown-linux-gnu"
 ENGINES = ("evis_opt.vec", "evis_opt.seq", "evis_opt.hints")  # each has candidates(contracts, survey, workers) -> [OptCandidate]
 MAKES = {"evis_opt.vec": ("vec", "clang_guard"), "evis_opt.seq": ("seq",), "evis_opt.hints": ("hints", "anti_slp")}  # words of EVIS_ENGINES for each
+# The planners in each engine, and what stands in for the answer of one that breaks down: nothing, or its n-th argument (the candidates that the others had found before it).
+PARTS = {"evis_opt.vec": {"lanes": None, "reductions": None, "surveyed_by": None, "walked": 2, "later": 2, "pixels": None, "guards": None},
+         "evis_opt.seq": {"kernels": None, "parsers": None, "varints": None, "subsets": None, "prefixes": None}, "evis_opt.hints": {"stage1": None, "anti_slp": None}}
 CONTRACT = {"CALLS": "1", "UNDEF": "1", "FLOAT": "1", "BLOCKS": "1", "ACYCLIC": "400", "FUNCTION": "1", "LOCS": "1"}  # as tools/pare_bench asks for them
 DONE = ("lowered", "applied", "guarded")  # what the plugins call an entry that they carried out
 OWN = ("PARE_", "EVIS_")  # nobody outside steers the plugins
@@ -55,6 +60,10 @@ class Unavailable(RuntimeError):
 
 class Failed(RuntimeError):
     """Our part went wrong. The program that is compiled is not to blame."""
+
+
+class Broken(RuntimeError):
+    """The worker processes of a planner died of the same job again and again, or hung. Their own words, if they had any, are on stderr."""
 
 
 # -- arguments of rustc -------------------------------------------------------------------------------------------------------
@@ -185,7 +194,7 @@ class Libevis:
     name = "libevis"
 
     def __init__(self):
-        self.so = plugin_path()
+        self.so, self.crate, self.broken = plugin_path(), "", []
         if not self.so.is_file():
             build = ROOT / "llvm-plugin/build_evis.sh"
             how = f"build it with: bash {build}" if build.exists() else "this checkout has no llvm-plugin/build_evis.sh yet"
@@ -212,7 +221,20 @@ class Libevis:
         raise Failed(f"no evis_digests.cpp with both kernel digests below {self.so.parent}")
 
     def candidates(self, work):
-        return candidates(work / "contracts", work / "survey", int(os.environ.get("EVIS_WORKERS") or 1))
+        """`broken` has a record for each planner that broke down. evis-cc asks more than once for one file, and hears of each of them once."""
+        found = []
+        try:
+            return candidates(work / "contracts", work / "survey", int(os.environ.get("EVIS_WORKERS") or 1), None if strict() else found)
+        finally:
+            known = {(x["planner"], x["error"], x["where"]) for x in self.broken}
+            for x in found:
+                x["crate"] = self.crate or work.name
+                key = (x["planner"], x["error"], x["where"])
+                if key not in known:
+                    known.add(key)
+                    self.broken.append(x)
+                    shout(x)
+            write_errors(work, self.broken)
 
     def apply_env(self, work, result):
         # EVIS_ENGINES has already done its work in `wanted`. In the plugin, "vec" would switch the contracts off.
@@ -301,22 +323,123 @@ def engines():
     return names
 
 
-def candidates(contracts, survey, workers=1):
+def candidates(contracts, survey, workers=1, broken=None):
     """What the engines in tools/evis_opt have to offer for one compilation. One that nobody asked for proves nothing. Somebody waits for this, so
     regions that cannot end in faster code are not looked into (hacks.mode_of), unless EVIS_DISCOVERY_MODE says otherwise. After a link with fat LTO they
-    get the functions as they are now, and not as they were before it (_context.after_link)."""
+    get the functions as they are now, and not as they were before it (_context.after_link).
+    `broken`: a list for the records of planners that break down, and then the others go on. Without it the first of them ends this, see `attempt`."""
     from evis_opt import _context
     out = []
     with tempfile.TemporaryDirectory(prefix="evis-linked-") as d, _context.environment(EVIS_DISCOVERY_MODE=os.environ.get("EVIS_DISCOVERY_MODE") or "compile"):
         contracts, survey = _context.after_link(contracts, survey, d)
         for name in ENGINES:
-            try:
-                found = importlib.util.find_spec(name)
-            except ModuleNotFoundError:
-                found = None
-            if found and engines() & {"all", *MAKES[name]} and hasattr(engine := importlib.import_module(name), "candidates"):
-                out += engine.candidates(contracts, survey, workers)
+            if engines() & {"all", *MAKES[name]}:
+                out += attempt(name, lambda name=name: _ask(name, contracts, survey, workers, broken), broken)
     return out
+
+
+# -- when a planner breaks down ---------------------------------------------------------------------------------------------------
+# A planner says no in two ways. It offers nothing for a loop, or it raises one of `refusals` or SystemExit with a sentence about what is wrong with its input: a survey of
+# another plugin, a kernel that is not proved. Everything else is a mistake in evis itself, and "nothing to do" is the wrong name for it: a wrong number of arguments in one
+# proof has cost whole crates all their kernels, and all that was seen of it was one line in a log. So:
+#
+#   EVIS_STRICT=1, and plan.py always    the exception goes on as it is, with a note which planner it was. There is no plan, and the exit status is not 0
+#   otherwise                            this planner offers nothing, and all others keep what they have proved. There is a banner on stderr with the place of the mistake, and a
+#                                        record "planner_error": as a line of JSON below the banner, in planner_errors.json next to the survey (EVIS_KEEP keeps that folder), and
+#                                        under "planner_errors" in the lock of the finished file
+#
+# Nothing of a planner that broke down gets into a cache (`_context.remembered` keeps what is returned), so it is asked again next time.
+
+def refusals():
+    """The exceptions with which our programs say no on purpose, from modules that are loaded: another one has raised nothing"""
+    named = (("evis_opt.plan_schema", "PlanError"), ("evis_opt.adapters", "AdapterError"))
+    return (Failed, Unavailable, *(getattr(m, x) for f, x in named if hasattr(m := sys.modules.get(f), x)))
+
+
+def worker_died(e, before=0):
+    """How a worker process of `census.in_processes` ended if that is what this SystemExit is about, else None. A mistake in a proof kills the process that runs it, three times over, and
+    then all that arrives here is a SystemExit. `before`: deaths that were known earlier"""
+    c = sys.modules.get("pare_contract.census")
+    if not isinstance(e, SystemExit) or c is None:
+        return None
+    if str(e).startswith(c.HARD):
+        return "its workers hung"
+    last = c.CRASHES[-1] if len(c.CRASHES) > before else {}
+    return last["how"] if last.get("try") == c.CRASHES_MOST and str(e) == f"{last['job']} crashed {last['try']} times" else None
+
+
+def broke_down(e, before=0):
+    """Is this a mistake in evis, and not an answer?"""
+    return worker_died(e, before) is not None or isinstance(e, Exception) and not isinstance(e, refusals())
+
+
+def attempt(name, work, broken=None, left=()):
+    """What `work` returns. If it breaks down and there is a list `broken`, that gets a record and the answer is `left`"""
+    deaths = lambda: len(c.CRASHES) if (c := sys.modules.get("pare_contract.census")) else 0  # noqa: E731
+    before = deaths()
+    try:
+        return work()
+    except (Exception, SystemExit) as e:  # noqa: BLE001  (which of them it is, `broke_down` says)
+        if not broke_down(e, before):
+            raise
+        how = worker_died(e, before)
+        if broken is not None:
+            broken.append(planner_error(name, e, how))
+            return left
+        if how is not None:
+            e = Broken(f"{e} ({how})")
+        if not hasattr(e, "planner"):  # the innermost one
+            e.planner = name
+            e.add_note(f"evis: the planner {name} broke down. This is a mistake in evis, not in the program")
+        raise e
+
+
+def _ask(name, contracts, survey, workers, broken):
+    engine = importlib.import_module(name)
+    with _apart(engine, name, broken):
+        return engine.candidates(contracts, survey, workers)
+
+
+@contextlib.contextmanager
+def _apart(engine, name, broken):
+    """While this lasts, each planner in PARTS runs in an `attempt` of its own. An engine is one function that puts its planners together, and would else be lost as a whole."""
+    def alone(part, work, left):
+        def run(*a, **k):
+            family = f"({a[2]})" if part == "surveyed_by" and len(a) > 2 else ""  # one function for coldexit, dynout and walker
+            return attempt(f"{name}.{part}{family}", lambda: work(*a, **k), broken, [] if left is None else a[left])
+        return run
+    real = {part: getattr(engine, part) for part in PARTS[name] if hasattr(engine, part)}
+    try:
+        for part, work in real.items():
+            setattr(engine, part, alone(part, work, PARTS[name][part]))
+        yield
+    finally:
+        for part, work in real.items():
+            setattr(engine, part, work)
+
+
+def planner_error(name, e, how=None, crate=""):
+    """The record of a planner that broke down"""
+    at = traceback.extract_tb(e.__traceback__)
+    ours = [f for f in at if Path(f.filename).is_relative_to(ROOT / "tools")] or at
+    where = f"{Path(ours[-1].filename).relative_to(ROOT) if Path(ours[-1].filename).is_relative_to(ROOT) else ours[-1].filename}:{ours[-1].lineno} in {ours[-1].name}" if ours else ""
+    return {"diagnostic": "planner_error", "crate": crate, "planner": name, "mistake": how is not None or broke_down(e), "error": "worker" if how else type(e).__name__,
+            "says": f"{e}{f' ({how})' if how else ''}"[:2000], "where": where, "traceback": "".join(traceback.format_exception(e))[-8000:]}
+
+
+def shout(x, rest="Nothing of this planner is in the finished file, all others keep what they have proved. EVIS_STRICT=1 makes this an error.", trace=False):
+    """The banner of a record, and the record itself without the traceback, as one line of JSON"""
+    where = f"at {x['where']}" + (", where its answer was missing. What the worker said stands above this" if x["error"] == "worker" else "")
+    lines = ["=" * 100, f"planner_error: {x['planner']} {'broke down' if x['mistake'] else 'gave up'}{' in ' + x['crate'] if x['crate'] else ''}", f"{x['error']}: {x['says']}", where,
+             f"{'This is a mistake in evis, not in your program. ' if x['mistake'] else ''}{rest}",
+             *(x["traceback"].splitlines() if trace else ()), json.dumps({k: v for k, v in x.items() if k != "traceback"}), "=" * 100]
+    print("\n".join(f"[evis ERROR] {line}" for y in lines for line in y.splitlines() or [""]), file=sys.stderr, flush=True)
+
+
+def write_errors(work, broken):
+    if broken:
+        with contextlib.suppress(OSError):  # they are on stderr already
+            (Path(work) / "planner_errors.json").write_text(json.dumps(broken, indent=1) + "\n")
 
 
 def wanted(candidates):
@@ -380,6 +503,8 @@ def write_lock(path, back, made, log):
     lock = {"schema": "evis.lock.v1", "file": Path(path).name, "kind": binary_kind(path), "sha256": file_sha256(path), "backend": back.name,
             "plugins": {p.name: file_sha256(p) for p in back.plugins}, "applied": [keep(x) for x in log if x.get("action") in DONE],
             "skipped": [keep(x) for x in log if x.get("action") not in DONE], "plan": made}
+    if broken := getattr(back, "broken", None):  # this file could be faster
+        lock["planner_errors"] = [{k: v for k, v in x.items() if k != "traceback"} for x in broken]
     plan_schema.write_text(lock_path(path), json.dumps(lock, indent=1) + "\n")
     return lock
 
@@ -434,6 +559,10 @@ def strict():
 
 
 def say(text):
+    """One line. If it is said while a mistake in evis is being handled, the banner comes first: evis-cc catches everything in one place and says one line about it."""
+    e = sys.exc_info()[1]
+    if e is not None and broke_down(e):
+        shout(planner_error(getattr(e, "planner", "evis"), e, worker_died(e)), "The file is what the compiler makes of it by itself.", trace=strict())
     print(f"evis: {text}", file=sys.stderr)
 
 
@@ -461,12 +590,19 @@ def two_pass(compiler, args, back, run=subprocess.run, make_plan=plan):
         sys.stdout.buffer.write(first.stdout)
         sys.stderr.buffer.write(first.stderr)
         sys.stdout.flush(), sys.stderr.flush()
+        back.crate, planned = crate, False
         try:
             count, made, result = make_plan(back, work)
+            planned = True
             if count:
                 apply(command, back, work, made, result, crate, run)
         except (Exception, SystemExit) as e:  # noqa: BLE001  (the older planners end with SystemExit)
-            say(f"{crate}: unchanged. {type(e).__name__}: {e}"[:900])
+            if planned and not broke_down(e):
+                say(f"{crate}: unchanged. {type(e).__name__}: {e}"[:900])
+            else:  # no plan at all, or a mistake in what comes after it
+                x = planner_error(getattr(e, "planner", "the plan as a whole" if not planned else "the second pass"), e, worker_died(e), crate)
+                write_errors(work, [*getattr(back, "broken", ()), x])
+                shout(x, "The build stops, because of EVIS_STRICT=1." if strict() else "The crate is what plain rustc makes of it. EVIS_STRICT=1 makes this an error.", trace=strict())
             return 1 if strict() else 0
         return 0
     finally:
