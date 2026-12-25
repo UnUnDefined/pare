@@ -7,8 +7,11 @@
 import functools
 import json
 import os
+import re
 import secrets
+import shutil
 import stat
+import subprocess
 from pathlib import Path
 
 OFF, ON = ("", "0", "off", "none"), ("1", "on")
@@ -75,7 +78,91 @@ def _solvers():
     return {"z3": z3.get_full_version(), "bitwuzla": f"{bitwuzla.version()} {bitwuzla.git_id()}", "gate": GATE_VERSION}
 
 
+def second_solver_mode():
+    """Configured 2nd-solver routing mode: 'auto' (default), 'yices2', or 'z3'."""
+    mode = (os.environ.get("EVIS_SECOND_SOLVER") or "auto").strip().lower()
+    return mode if mode in ("auto", "yices2", "z3") else "auto"
+
+
+def bitwuzla_sat_mode():
+    """Configured Bitwuzla SAT backend mode: 'auto' (default), 'cadical', 'kissat', or 'cms'."""
+    mode = (os.environ.get("EVIS_BZ_SAT_SOLVER") or "auto").strip().lower()
+    return mode if mode in ("auto", "cadical", "kissat", "cms") else "auto"
+
+
+@functools.lru_cache(None)
+def bitwuzla_sat_backends():
+    """SAT backends compiled into the imported Bitwuzla build."""
+    import bitwuzla
+    found = []
+    for name in ("cadical", "kissat", "cms"):
+        opts = bitwuzla.Options()
+        try:
+            opts.set(bitwuzla.Option.SAT_SOLVER, name)
+            found.append(name)
+        except Exception:
+            pass
+    return tuple(found)
+
+
+def yices2_binary():
+    """Locate an installed `yices-smt2` binary (EVIS_YICES_BIN, PATH, or ~/.cache/evis-solvers/yices2)."""
+    env_bin = (os.environ.get("EVIS_YICES_BIN") or "").strip()
+    if env_bin:
+        p = Path(env_bin).expanduser()
+        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
+    found = shutil.which("yices-smt2")
+    if found:
+        return found
+    root = Path.home() / ".cache/evis-solvers/yices2"
+    if root.is_dir():
+        cands = sorted(root.glob("*/bin/yices-smt2"), reverse=True)
+        for cand in cands:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        direct = root / "bin/yices-smt2"
+        if direct.is_file() and os.access(direct, os.X_OK):
+            return str(direct)
+    return None
+
+
+@functools.lru_cache(16)
+def _yices2_version_for(binary_path):
+    """Exact Yices2 version + revision string for `binary_path`, or None if unusable."""
+    try:
+        r = subprocess.run([binary_path, "--version"], capture_output=True, text=True, timeout=5)
+        if r.returncode != 0:
+            return None
+        lines = [line.strip() for line in (r.stdout + "\n" + r.stderr).splitlines() if line.strip()]
+        ver = next((l for l in lines if l.startswith("Yices ")), None)
+        rev = next((l.split(":", 1)[1].strip()[:12] for l in lines if l.startswith("Revision:")), "")
+        return f"{ver} {rev}".strip() if ver else None
+    except Exception:
+        return None
+
+
+def yices2_version():
+    """Exact Yices2 version string if installed and runnable, else None."""
+    binary = yices2_binary()
+    return _yices2_version_for(binary) if binary else None
+
+
+def _runtime_solver_meta():
+    """Deterministic active solver backend metadata (disjoint SAT backends + Yices2 when enabled)."""
+    meta = {}
+    mode = second_solver_mode()
+    if mode != "z3":
+        yv = yices2_version()
+        if yv:
+            meta["yices2"] = f"{mode}:{yv}"
+    bz_mode = bitwuzla_sat_mode()
+    backends = bitwuzla_sat_backends()
+    if bz_mode != "cadical" and (bz_mode != "auto" or any(b in backends for b in ("kissat", "cms"))):
+        meta["bz_sat"] = f"{bz_mode}:{','.join(backends)}"
+    return meta
+
+
 def solver_fingerprint(extra=None):
     """Names both solvers to the exact build, what counts as proved, and whatever else the caller says about how he asks (JSON values).
     An answer is only found again under the same fingerprint."""
-    return json.dumps({**_solvers(), "options": extra or {}}, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return json.dumps({**_solvers(), **_runtime_solver_meta(), "options": extra or {}}, sort_keys=True, separators=(",", ":"), allow_nan=False)

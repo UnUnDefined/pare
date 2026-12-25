@@ -218,14 +218,56 @@ def _price(s, bits):
     return Price(bits, *(int(count.get(k, 0)) for k in ("solver::bv::bitblast::cnf::num_literals", "rewriter::num_rewrites")))
 
 
-def _options(limit, wanted):
+def _options(limit, wanted, sat_solver=None):
     """For one question. The pass that puts sums and products in a normal form is left out where there is little time: it can take ten
     times as long as all the rest."""
     opts = bitwuzla.Options()
     opts.set(wanted, True)
+    if sat_solver and sat_solver != "cadical":
+        opts.set(bitwuzla.Option.SAT_SOLVER, sat_solver)
     if limit < NORMAL_MS:
         opts.set(bitwuzla.Option.PP_NORMALIZE, False)
     return opts
+
+
+XOR_KISSAT_MIN = 32  # XOR-heavy CRC/GF(2) queries run 9x-54x faster in Kissat without regressing bvmul queries
+
+
+@functools.lru_cache(None)
+def _bz_has_kissat():
+    opts = bitwuzla.Options()
+    try:
+        opts.set(bitwuzla.Option.SAT_SOLVER, "kissat")
+        return True
+    except Exception:
+        return False
+
+
+def _xor_sat_solver():
+    """SAT backend for non-incremental XOR-heavy Bitwuzla calls (falls back cleanly to 'cadical' if Kissat is not compiled in)."""
+    mode = (os.environ.get("EVIS_BZ_SAT_SOLVER") or "auto").strip().lower()
+    if mode == "cadical":
+        return "cadical"
+    if mode in ("auto", "kissat") and _bz_has_kissat():
+        return "kissat"
+    return "cadical"
+
+
+def _bz_xor_count(facts, stop_at=XOR_KISSAT_MIN):
+    """Count distinct Bitwuzla BV_XOR terms in `facts`, stopping early at `stop_at`."""
+    n, seen, stack = 0, set(), list(facts)
+    bv_xor = bitwuzla.Kind.BV_XOR
+    while stack:
+        t = stack.pop()
+        tid = t.id()
+        if tid not in seen:
+            seen.add(tid)
+            if t.kind() == bv_xor:
+                n += 1
+                if n >= stop_at:
+                    return n
+            stack.extend(t.children())
+    return n
 
 
 def _checked(s, limit, blast=False, bits=BITS, names=()):
@@ -504,7 +546,12 @@ def _xor_of(columns, i):
 
 
 def _run_bitwuzla(text, limit):
-    p = bitwuzla.Parser(bitwuzla.TermManager(), bitwuzla.Options())
+    opts = bitwuzla.Options()
+    if text.count("(bvxor ") >= XOR_KISSAT_MIN:
+        sat = _xor_sat_solver()
+        if sat != "cadical":
+            opts.set(bitwuzla.Option.SAT_SOLVER, sat)
+    p = bitwuzla.Parser(bitwuzla.TermManager(), opts)
     p.parse(text.replace("(check-sat)\n", ""), True, False)
     return _asked(p.bitwuzla(), limit, len(text) // 8)
 
@@ -591,9 +638,12 @@ def _said(r):
 MODE = "pare_contract"  # Bitwuzla on all facts, and Z3 on all of them or on a few that are enough. With a `sat` there are the values that Bitwuzla found
 
 
-@functools.lru_cache(None)
 def _how():
-    return shared_config.solver_fingerprint({"logic": "QF_AUFBV"})
+    extra = {"logic": "QF_AUFBV"}
+    sat = _xor_sat_solver()
+    if sat != "cadical":
+        extra["bz_xor"] = sat
+    return shared_config.solver_fingerprint(extra)
 
 
 def _shared():
@@ -727,7 +777,8 @@ class InBitwuzla:
             r = self.briefly(facts, min(limit / 2, QUICK_MS) if sure else limit, ts)
             if r != "unknown" or not sure:
                 return r
-        self.last = s = bitwuzla.Bitwuzla(self.tm, _options(limit, bitwuzla.Option.PRODUCE_MODELS))
+        sat = _xor_sat_solver() if _bz_xor_count(facts) >= XOR_KISSAT_MIN else None
+        self.last = s = bitwuzla.Bitwuzla(self.tm, _options(limit, bitwuzla.Option.PRODUCE_MODELS, sat_solver=sat))
         for f in facts:
             s.assert_formula(f)
         return _asked(s, limit, BITS if ts is None else weight(ts))

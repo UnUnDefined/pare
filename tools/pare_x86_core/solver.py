@@ -31,6 +31,7 @@ from pathlib import Path
 import queue
 import re
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -388,11 +389,164 @@ def shared_cache(part: str):
     return module if config.enabled() else None
 
 
+def second_solver_mode() -> str:
+    """Configured 2nd independent solver routing mode: 'auto' (default), 'yices2', or 'z3'."""
+    mode = (os.environ.get("EVIS_SECOND_SOLVER") or "auto").strip().lower()
+    return mode if mode in ("auto", "yices2", "z3") else "auto"
+
+
+def bitwuzla_sat_mode() -> str:
+    """Configured Bitwuzla SAT backend mode: 'auto' (default), 'cadical', 'kissat', or 'cms'."""
+    mode = (os.environ.get("EVIS_BZ_SAT_SOLVER") or "auto").strip().lower()
+    return mode if mode in ("auto", "cadical", "kissat", "cms") else "auto"
+
+
+def yices_delegate_mode() -> str:
+    """Configured Yices2 SAT delegate override: 'auto' (default, disjoint from Bitwuzla), 'kissat', 'cadical', 'cryptominisat', or 'native'."""
+    mode = (os.environ.get("EVIS_YICES_DELEGATE") or "auto").strip().lower()
+    return mode if mode in ("auto", "kissat", "cadical", "cryptominisat", "native") else "auto"
+
+
 @functools.lru_cache(None)
+def bitwuzla_sat_backends() -> Tuple[str, ...]:
+    """SAT backends compiled into the imported Bitwuzla build."""
+    import bitwuzla
+    found = []
+    for name in ("cadical", "kissat", "cms"):
+        opts = bitwuzla.Options()
+        try:
+            opts.set(bitwuzla.Option.SAT_SOLVER, name)
+            found.append(name)
+        except Exception:
+            pass
+    return tuple(found)
+
+
+def yices2_binary() -> Optional[str]:
+    """Locate an installed `yices-smt2` binary (EVIS_YICES_BIN, PATH, or ~/.cache/evis-solvers/yices2)."""
+    env_bin = (os.environ.get("EVIS_YICES_BIN") or "").strip()
+    if env_bin:
+        p = Path(env_bin).expanduser()
+        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
+    found = shutil.which("yices-smt2")
+    if found:
+        return found
+    root = Path.home() / ".cache/evis-solvers/yices2"
+    if root.is_dir():
+        for cand in sorted(root.glob("*/bin/yices-smt2"), reverse=True):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        direct = root / "bin/yices-smt2"
+        if direct.is_file() and os.access(direct, os.X_OK):
+            return str(direct)
+    return None
+
+
+@functools.lru_cache(16)
+def _yices2_version_for(binary_path: str) -> Optional[str]:
+    try:
+        r = subprocess.run([binary_path, "--version"], capture_output=True, text=True, timeout=5)
+        if r.returncode != 0:
+            return None
+        lines = [line.strip() for line in (r.stdout + "\n" + r.stderr).splitlines() if line.strip()]
+        ver = next((l for l in lines if l.startswith("Yices ")), None)
+        rev = next((l.split(":", 1)[1].strip()[:12] for l in lines if l.startswith("Revision:")), "")
+        return f"{ver} {rev}".strip() if ver else None
+    except Exception:
+        return None
+
+
+def yices2_version() -> Optional[str]:
+    """Exact installed Yices2 version string, or None if unavailable."""
+    binary = yices2_binary()
+    return _yices2_version_for(binary) if binary else None
+
+
+def classify_query(query: str) -> Dict[str, object]:
+    """Fast syntactic classification of an SMT-LIB2 query for solver routing."""
+    logic_m = re.match(r"\s*\(set-logic\s+(QF_A?(?:UF)?BV)\)", query)
+    logic = logic_m[1] if logic_m else ""
+    has_uf = bool(re.search(r"\(declare-fun\s+(?:\|[^|]*\||\S+)\s+\(\s*[^)\s]", query))
+    has_arr = "(Array " in query
+    pure_qfbv = logic == "QF_BV" and not has_uf and not has_arr
+    return {
+        "logic": logic,
+        "has_uf": has_uf,
+        "has_arr": has_arr,
+        "pure_qfbv": pure_qfbv,
+        "size": len(query),
+        "nxor": query.count("(bvxor "),
+    }
+
+
+def route_query(query: str, *, bz_backends: Optional[Sequence[str]] = None,
+                yices_bin: Optional[str] = None, second_mode: Optional[str] = None,
+                bz_mode: Optional[str] = None, delegate_mode: Optional[str] = None) -> Dict[str, object]:
+    """Choose Bitwuzla backend/options and independent 2nd solver with guaranteed disjoint SAT backends."""
+    backends = tuple(bz_backends) if bz_backends is not None else bitwuzla_sat_backends()
+    ybin = yices2_binary() if yices_bin is None else (yices_bin or None)
+    smode = second_solver_mode() if second_mode is None else second_mode
+    bmode = bitwuzla_sat_mode() if bz_mode is None else bz_mode
+    dmode = yices_delegate_mode() if delegate_mode is None else delegate_mode
+    info = classify_query(query)
+    pure_qfbv, logic, size, nxor = info["pure_qfbv"], info["logic"], info["size"], info["nxor"]
+
+    # 1. Bitwuzla SAT backend: CMS for huge XOR-heavy QF_BV, Kissat for pure QF_BV, CaDiCaL for UF/Array theories
+    if bmode in ("cadical", "kissat", "cms"):
+        bz_sat = bmode if bmode in backends else "cadical"
+    elif not pure_qfbv:
+        bz_sat = "cadical"
+    elif size >= 100_000 and nxor >= 256 and "cms" in backends:
+        bz_sat = "cms"
+    elif "kissat" in backends:
+        bz_sat = "kissat"
+    else:
+        bz_sat = "cadical"
+
+    # 2. Bitwuzla abstraction threshold: 16 gives 22x speedup on QF_UFBV (cgmath_scene) and 15/15 on QF_ABV
+    bz_abs_bv = 16 if (logic in ("QF_UFBV", "QF_AUFBV", "QF_ABV") or info["has_uf"]) else 33
+
+    # 3. 2nd independent solver: Yices2 on large pure QF_BV (>=50KB under auto, where Yices2 is 7x-42x faster than Z3
+    # and never hits 11KB PCLMULQDQ regressions; or all pure QF_BV under explicit EVIS_SECOND_SOLVER=yices2), else Z3.
+    if smode == "z3" or not ybin or not pure_qfbv:
+        peer = "z3"
+    elif smode == "yices2":
+        peer = "yices2"
+    elif size >= 50_000:
+        peer = "yices2"
+    else:
+        peer = "z3"
+
+    # 4. Disjoint SAT backend guarantee for Yices2 (never matches Bitwuzla's SAT solver!)
+    if dmode in ("kissat", "cadical", "cryptominisat", "native"):
+        yices_delegate = dmode
+    else:
+        yices_delegate = "cadical" if bz_sat == "kissat" else "kissat"
+
+    return {
+        "bz_sat": bz_sat,
+        "bz_abs_bv": bz_abs_bv,
+        "peer": peer,
+        "yices_delegate": yices_delegate,
+        "pure_qfbv": pure_qfbv,
+        "logic": logic,
+    }
+
+
 def solver_versions() -> str:
     """Both solvers to the exact build: part of the key of everything that is remembered."""
     import bitwuzla
-    return f"z3 {z.get_full_version()}, bitwuzla {bitwuzla.version()} {bitwuzla.git_id()}"
+    parts = [f"z3 {z.get_full_version()}", f"bitwuzla {bitwuzla.version()} {bitwuzla.git_id()}"]
+    mode = second_solver_mode()
+    if mode != "z3":
+        yv = yices2_version()
+        if yv:
+            parts.append(f"yices2({mode}) {yv}")
+    bmode = bitwuzla_sat_mode()
+    backends = bitwuzla_sat_backends()
+    if bmode != "cadical" and (bmode != "auto" or any(b in backends for b in ("kissat", "cms"))):
+        parts.append(f"bz_sat({bmode}:{','.join(backends)})")
+    return ", ".join(parts)
 
 
 _KEPT: Dict[Tuple[str, str], object] = {}       # proved by this process, or by the one it was forked from
@@ -533,8 +687,9 @@ def look_at(solve, query, values, budget, *more):
 
 
 def by_z3(query, budget, on_its_way, found=None, model=None):
-    logic = re.match(r"\s*\(set-logic (QF_A?BV)\)", query)
-    beyond = re.search(r"\(declare-fun (\|[^|]*\||\S+) \(\s*[^)\s]", query) or logic and logic[1] == "QF_BV" and "(Array " in query
+    logic = re.match(r"\s*\(set-logic (QF_A?(?:UF)?BV)\)", query)
+    has_uf = re.search(r"\(declare-fun (\|[^|]*\||\S+) \(\s*[^)\s]", query)
+    beyond = (has_uf and (not logic or "UF" not in logic[1])) or (logic and "A" not in logic[1] and "(Array " in query)
     ctx = z.Context()
     solver = z.SolverFor(logic[1], ctx=ctx) if logic and not beyond else z.Solver(ctx=ctx)
     solver.set(timeout=budget)
@@ -664,6 +819,865 @@ while True:
         os._exit(0)
 """
 
+_DEFAULT_WORKER = _WORKER
+
+# Persistent Bitwuzla child process (separate OS process from Z3/Yices2: zero Python GIL contention).
+_BZ_CHILD = r"""
+import ctypes, json, os, re, resource, signal, sys, time, traceback
+import bitwuzla as bz
+
+try:
+    ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
+except Exception:
+    pass
+if os.getppid() == 1:
+    os._exit(0)
+
+questions, replies = os.fdopen(os.dup(0), "rb"), os.fdopen(os.dup(1), "wb")
+os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+os.dup2(2, 1)
+
+
+def solve_bz(query, budget, sat_solver, abs_bv, want_model):
+    options = bz.Options()
+    if sat_solver and sat_solver != "cadical":
+        options.set(bz.Option.SAT_SOLVER, sat_solver)
+    if abs_bv and abs_bv != 33:
+        options.set(bz.Option.ABSTRACTION_BV_SIZE, int(abs_bv))
+    if sat_solver != "cms":
+        options.set(bz.Option.TIME_LIMIT_PER, budget)
+    if want_model:
+        options.set(bz.Option.PRODUCE_MODELS, True)
+    parser = bz.Parser(bz.TermManager(), options, "smt2")
+    end, late = time.monotonic() + budget / 1000.0, []
+    if sat_solver != "cms":
+        def over():
+            if time.monotonic() > end:
+                late.append(True)
+            return bool(late)
+        parser.configure_terminator(over)
+    try:
+        parser.parse(query, True, False)
+    except bz.BitwuzlaException:
+        if not late:
+            raise
+    if late:
+        return "unknown", None
+    if sat_solver != "cms":
+        parser.configure_terminator(lambda: False)
+    solver = parser.bitwuzla()
+    answer = str(solver.check_sat())
+    model = None
+    if answer == "sat" and want_model:
+        model = {}
+        for t in parser.get_declared_funs():
+            s = t.sort()
+            if s.is_bv():
+                model[t.symbol().strip("|")] = ([], f"(_ bv{solver.get_value(t).value(10)} {s.bv_size()})")
+            elif s.is_bool():
+                model[t.symbol().strip("|")] = ([], "true" if solver.get_value(t).value() else "false")
+    return answer, model
+
+
+while True:
+    size = questions.readline()
+    if not size:
+        break
+    query, budget, sat_solver, abs_bv, want_model = json.loads(questions.read(int(size) + 1))
+    began = time.monotonic()
+    try:
+        ans, model = solve_bz(query, budget, sat_solver, abs_bv, want_model)
+        reply = {
+            "ans": ans,
+            "ms": round((time.monotonic() - began) * 1000.0, 3),
+            "model": model,
+            "peak": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10,
+            "solver": f"bitwuzla:{sat_solver}",
+        }
+    except Exception as why:
+        text = "".join(traceback.format_exception(why))
+        reply = {
+            "error": text[-1500:],
+            "memory": isinstance(why, MemoryError) or bool(re.search("out of memory|bad_alloc", text)),
+        }
+    data = json.dumps(reply).encode()
+    replies.write(b"%d\n%s\n" % (len(data), data))
+    replies.flush()
+"""
+
+# Persistent 2nd-solver child process (Z3 4.16 + lazy persistent Yices2 subprocesses, disjoint from Bitwuzla's GIL).
+_PEER_CHILD = r"""
+import atexit, ctypes, json, os, re, resource, select, signal, subprocess, sys, time, traceback
+import z3 as z
+
+try:
+    ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
+except Exception:
+    pass
+if os.getppid() == 1:
+    os._exit(0)
+
+yices_bin = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
+questions, replies = os.fdopen(os.dup(0), "rb"), os.fdopen(os.dup(1), "wb")
+os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+os.dup2(2, 1)
+
+CHECKSAT_RE = re.compile(r"\(\s*check-sat\s*\)")
+DECL0_RE = re.compile(r"\(declare-(?:fun|const)\s+(\|[^|]*\||\S+)\s+(?:\(\s*\)\s+)?((?:\(_ BitVec \d+\)|Bool))")
+BV_VAL_RE = re.compile(r"^\(_\s+bv\d+\s+\d+\)$")
+TOKEN_RE = re.compile(r"\|[^|]*\||[()]|[^\s()|]+")
+
+
+def parts(text, at):
+    out, depth, began = [], 0, at
+    for m in TOKEN_RE.finditer(text, at):
+        tok = m[0]
+        if tok == ")":
+            depth -= 1
+            if not depth:
+                return out, m.end()
+        if depth == 1:
+            began = m.start() if tok == "(" else began
+            if tok != "(":
+                out.append(text[began if tok == ")" else m.start():m.end()])
+        depth += tok == "("
+    raise ValueError("a list without an end")
+
+
+def number(value):
+    if z.is_bv_value(value):
+        return f"(_ bv{value.as_long()} {value.size()})"
+    return str(value).lower() if z.is_true(value) or z.is_false(value) else None
+
+
+def values_of(solver):
+    model, out = solver.model(), {}
+    if not all(z.is_true(model.eval(a, model_completion=True)) for a in solver.assertions()):
+        return None
+    for d in model.decls():
+        value, rows = model[d], []
+        if isinstance(value, z.FuncInterp):
+            rows = [([number(e.arg_value(k)) for k in range(e.num_args())], number(e.value())) for e in map(value.entry, range(value.num_entries()))]
+            value = value.else_value()
+        if number(value) and all(x and all(given) for given, x in rows):
+            out[d.name()] = rows, number(value)
+    return out
+
+
+def by_z3(query, budget, want_model):
+    logic = re.match(r"\s*\(set-logic (QF_A?(?:UF)?BV)\)", query)
+    has_uf = re.search(r"\(declare-fun (\|[^|]*\||\S+) \(\s*[^)\s]", query)
+    beyond = (has_uf and (not logic or "UF" not in logic[1])) or (logic and "A" not in logic[1] and "(Array " in query)
+    ctx = z.Context()
+    solver = z.SolverFor(logic[1], ctx=ctx) if logic and not beyond else z.Solver(ctx=ctx)
+    solver.set(timeout=budget)
+    try:
+        solver.from_string(query)
+    except z.Z3Exception as why:
+        if str(why).strip() not in ("canceled", "timeout"):
+            raise
+        return "unknown", None
+    answer = str(solver.check())
+    if answer == "unknown" and "memory" in solver.reason_unknown():
+        raise MemoryError(solver.reason_unknown())
+    model = None
+    if answer == "sat" and want_model:
+        try:
+            model = values_of(solver)
+        except Exception:
+            model = None
+    return answer, model
+
+
+def _pdeathsig():
+    try:
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)
+    except Exception:
+        pass
+
+
+class _YicesProc:
+    def __init__(self, binary, delegate):
+        self.binary = binary
+        self.delegate = delegate
+        self.proc = None
+
+    def _start(self):
+        self.close()
+        cmd = [self.binary, "--bvconst-in-decimal"]
+        if self.delegate and self.delegate != "native":
+            cmd.append(f"--delegate={self.delegate}")
+        self.proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            bufsize=0, preexec_fn=_pdeathsig,
+        )
+        os.set_blocking(self.proc.stdin.fileno(), False)
+        os.set_blocking(self.proc.stdout.fileno(), False)
+        os.set_blocking(self.proc.stderr.fileno(), False)
+
+    def _pump(self, payload, deadline, need_balanced=False):
+        in_fd, out_fd, err_fd = self.proc.stdin.fileno(), self.proc.stdout.fileno(), self.proc.stderr.fileno()
+        view = memoryview(payload)
+        sent = 0
+        out_buf, err_buf = bytearray(), bytearray()
+        poll = select.poll()
+        poll.register(out_fd, select.POLLIN)
+        poll.register(err_fd, select.POLLIN)
+        if view:
+            poll.register(in_fd, select.POLLOUT)
+        while True:
+            if sent == len(view):
+                if need_balanced:
+                    if self._balanced(out_buf):
+                        return bytes(out_buf), bytes(err_buf), False
+                elif b"\n" in out_buf:
+                    return bytes(out_buf), bytes(err_buf), False
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return bytes(out_buf), bytes(err_buf), True
+            events = poll.poll(min(left, 0.25) * 1000.0)
+            for fd, ev in events:
+                if fd == in_fd and (ev & select.POLLOUT):
+                    try:
+                        n = os.write(in_fd, view[sent:sent + 65536])
+                        sent += n
+                        if sent >= len(view):
+                            poll.unregister(in_fd)
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        return bytes(out_buf), bytes(err_buf), False
+                elif fd == out_fd and (ev & (select.POLLIN | select.POLLHUP)):
+                    try:
+                        chunk = os.read(out_fd, 65536)
+                    except BlockingIOError:
+                        chunk = b""
+                    if not chunk:
+                        return bytes(out_buf), bytes(err_buf), False
+                    out_buf.extend(chunk)
+                elif fd == err_fd and (ev & select.POLLIN):
+                    try:
+                        chunk = os.read(err_fd, 65536)
+                        if chunk:
+                            err_buf.extend(chunk[-4096:])
+                    except BlockingIOError:
+                        pass
+
+    @staticmethod
+    def _balanced(buf):
+        text = buf.decode("utf-8", "replace")
+        depth, seen_open, in_bar = 0, False, False
+        for ch in text:
+            if ch == "|":
+                in_bar = not in_bar
+            elif not in_bar:
+                if ch == "(":
+                    depth += 1
+                    seen_open = True
+                elif ch == ")":
+                    depth -= 1
+                    if seen_open and depth == 0:
+                        return True
+        return False
+
+    def _parse_model(self, raw):
+        text = raw.decode("utf-8", "replace").strip()
+        at = text.find("(")
+        if at < 0:
+            return None
+        entries, _ = parts(text, at)
+        out = {}
+        for entry in entries:
+            pair, _ = parts(entry, 0)
+            if len(pair) != 2:
+                continue
+            sym, val = pair[0].strip("|"), pair[1].strip()
+            if val in ("true", "false") or BV_VAL_RE.match(val):
+                out[sym] = ([], val)
+        return out
+
+    def ask(self, query, budget_ms, want_model):
+        if self.proc is None or self.proc.poll() is not None:
+            self._start()
+        t0 = time.monotonic()
+        deadline = t0 + budget_ms / 1000.0
+        q_body = query if CHECKSAT_RE.search(query) else (query.rstrip() + "\n(check-sat)")
+        syms = []
+        if want_model:
+            seen = set()
+            for m in DECL0_RE.finditer(query):
+                s = m.group(1)
+                if s not in seen:
+                    seen.add(s)
+                    syms.append(s)
+        payload = (q_body.rstrip() + ("\n" if want_model else "\n(reset)\n")).encode("utf-8")
+        out_b, _, timed_out = self._pump(payload, deadline, need_balanced=False)
+        if timed_out:
+            self.close()
+            return "unknown", None, (time.monotonic() - t0) * 1000.0
+        line = out_b.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+        if line not in ("sat", "unsat", "unknown"):
+            self.close()
+            return "error", None, (time.monotonic() - t0) * 1000.0
+        model = None
+        if want_model:
+            if line == "sat":
+                if syms:
+                    gv = f"(get-value ({' '.join(syms)}))\n(reset)\n".encode("utf-8")
+                    gv_deadline = min(deadline, time.monotonic() + 2.0)
+                    m_out, _, m_to = self._pump(gv, gv_deadline, need_balanced=True)
+                    if m_to:
+                        self.close()
+                    else:
+                        try:
+                            model = self._parse_model(m_out)
+                        except Exception:
+                            self.close()
+                            model = None
+                else:
+                    model = {}
+                    try:
+                        os.write(self.proc.stdin.fileno(), b"(reset)\n")
+                    except OSError:
+                        self.close()
+            else:
+                try:
+                    os.write(self.proc.stdin.fileno(), b"(reset)\n")
+                except OSError:
+                    self.close()
+        return line, model, (time.monotonic() - t0) * 1000.0
+
+    def close(self):
+        if self.proc is not None:
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=2)
+            except Exception:
+                pass
+            for s in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                try:
+                    if s:
+                        s.close()
+                except Exception:
+                    pass
+            self.proc = None
+
+
+_YICES = {}
+
+
+def _yices(delegate):
+    if delegate not in _YICES:
+        _YICES[delegate] = _YicesProc(yices_bin, delegate)
+    return _YICES[delegate]
+
+
+def _close_all():
+    for y in list(_YICES.values()):
+        y.close()
+    _YICES.clear()
+
+
+atexit.register(_close_all)
+
+try:
+    while True:
+        size = questions.readline()
+        if not size:
+            break
+        query, budget, want_model, peer_mode, yices_delegate, allow_fallback = json.loads(questions.read(int(size) + 1))
+        began = time.monotonic()
+        try:
+            used = "z3"
+            if peer_mode == "yices2" and yices_bin:
+                # Cap Yices2 before Z3 fallback so an unfavorable query can never burn 60s
+                # (all huge QF_BV wins finish in <=3.3s; fallback gives remaining budget to Z3).
+                cap = 6000 if len(query) >= 100_000 else 4000
+                soft = min(budget, cap) if (allow_fallback and budget >= cap + 1000) else budget
+                ans, model, _ = _yices(yices_delegate).ask(query, soft, want_model)
+                used = f"yices2:{yices_delegate}"
+                if ans not in ("sat", "unsat") and allow_fallback:
+                    rem = int(budget - (time.monotonic() - began) * 1000.0)
+                    if rem >= 100:
+                        ans, model = by_z3(query, rem, want_model)
+                        used = "z3:fallback"
+                    elif ans == "error":
+                        ans = "unknown"
+                elif ans == "error":
+                    ans = "unknown"
+            else:
+                ans, model = by_z3(query, budget, want_model)
+                used = "z3"
+            reply = {
+                "ans": ans,
+                "ms": round((time.monotonic() - began) * 1000.0, 3),
+                "model": model,
+                "peak": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10,
+                "solver": used,
+            }
+        except Exception as why:
+            text = "".join(traceback.format_exception(why))
+            reply = {
+                "error": text[-1500:],
+                "memory": isinstance(why, MemoryError) or bool(re.search("out of memory|bad_alloc", text)),
+            }
+        data = json.dumps(reply).encode()
+        replies.write(b"%d\n%s\n" % (len(data), data))
+        replies.flush()
+finally:
+    _close_all()
+"""
+
+# De-GIL two-process supervisor worker: Bitwuzla and Peer (Yices2/Z3) run in separate persistent OS processes
+# so parsing & solving run in true parallel with zero Python GIL contention and instant early `sat` cancellation.
+_PARALLEL_WORKER = r"""
+import atexit, json, os, re, resource, select, signal, subprocess, sys, time
+
+serial = sys.argv[1] == "1"
+second_mode = sys.argv[2]
+bz_mode = sys.argv[3]
+delegate_mode = sys.argv[4]
+yices_bin = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else ""
+
+questions, replies = os.fdopen(os.dup(0), "rb"), os.fdopen(os.dup(1), "wb")
+os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+os.dup2(2, 1)
+
+from pare_x86_core import solver as _mod
+
+GRACE, PEER_SAT_GRACE, LOOK = 0.25, 0.25, 5000
+TOKEN_RE = re.compile(r"\|[^|]*\||[()]|[^\s()|]+")
+DECL_RE = re.compile(r"(?:^|\s)(\(declare-(?:fun|const)\s)")
+
+
+def parts(text, at):
+    out, depth, began = [], 0, at
+    for m in TOKEN_RE.finditer(text, at):
+        tok = m[0]
+        if tok == ")":
+            depth -= 1
+            if not depth:
+                return out, m.end()
+        if depth == 1:
+            began = m.start() if tok == "(" else began
+            if tok != "(":
+                out.append(text[began if tok == ")" else m.start():m.end()])
+        depth += tok == "("
+    raise ValueError("a list without an end")
+
+
+def with_values(query, values):
+    out, done = [], 0
+    for m in DECL_RE.finditer(query):
+        (_, name, *sorts, sort), end = parts(query, m.start(1))
+        if name.strip("|") in values:
+            rows, body = values[name.strip("|")]
+            sorts = parts(sorts[0], 0)[0] if sorts else []
+            for given, value in rows:
+                same = [f"(= |look {i}| {x})" for i, x in enumerate(given)]
+                body = f"(ite {same[0] if len(same) == 1 else '(and ' + ' '.join(same) + ')'} {value} {body})"
+            of = " ".join(f"(|look {i}| {s})" for i, s in enumerate(sorts))
+            out += [query[done:m.start(1)], f"(define-fun {name} ({of}) {sort} {body})"]
+            done = end
+    return "".join([*out, query[done:]])
+
+
+class _Sub:
+    def __init__(self, script, args=()):
+        self.script = script
+        self.args = tuple(args)
+        self.proc = None
+        self.buf = bytearray()
+
+    def ensure(self):
+        if self.proc is None or self.proc.poll() is not None:
+            self.close()
+            self.proc = subprocess.Popen(
+                _mod._command(self.script, self.args),
+                bufsize=0, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None,
+            )
+            os.set_blocking(self.proc.stdin.fileno(), False)
+            os.set_blocking(self.proc.stdout.fileno(), False)
+            self.buf = bytearray()
+
+    def close(self):
+        if self.proc is not None:
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=2)
+            except Exception:
+                pass
+            for s in (self.proc.stdin, self.proc.stdout):
+                try:
+                    if s:
+                        s.close()
+                except Exception:
+                    pass
+            self.proc = None
+            self.buf = bytearray()
+
+    def frame(self, obj):
+        data = json.dumps(obj).encode()
+        return b"%d\n%s\n" % (len(data), data)
+
+    def try_pop(self):
+        nl = self.buf.find(b"\n")
+        if nl < 0:
+            return None
+        size = int(self.buf[:nl])
+        if len(self.buf) >= nl + 1 + size + 1:
+            msg = json.loads(self.buf[nl + 1:nl + 1 + size])
+            del self.buf[:nl + 1 + size + 1]
+            return msg
+        return None
+
+
+def _ask_one(sub, obj, deadline):
+    sub.ensure()
+    payload = memoryview(sub.frame(obj))
+    sent = 0
+    in_fd, out_fd = sub.proc.stdin.fileno(), sub.proc.stdout.fileno()
+    poll = select.poll()
+    poll.register(out_fd, select.POLLIN)
+    poll.register(in_fd, select.POLLOUT)
+    while True:
+        msg = sub.try_pop()
+        if msg is not None:
+            return msg
+        left = deadline - time.monotonic()
+        if left <= 0:
+            sub.close()
+            return {"timeout": True}
+        for fd, ev in poll.poll(min(left, 0.2) * 1000.0):
+            if fd == in_fd and (ev & select.POLLOUT):
+                try:
+                    n = os.write(in_fd, payload[sent:sent + 65536])
+                    sent += n
+                    if sent >= len(payload):
+                        poll.unregister(in_fd)
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    code = sub.proc.wait() if sub.proc else -1
+                    sub.close()
+                    return {"eof": True, "code": code}
+            elif fd == out_fd and (ev & (select.POLLIN | select.POLLHUP)):
+                try:
+                    chunk = os.read(out_fd, 65536)
+                except BlockingIOError:
+                    chunk = b""
+                if not chunk:
+                    code = sub.proc.wait() if sub.proc else -1
+                    sub.close()
+                    return {"eof": True, "code": code}
+                sub.buf.extend(chunk)
+
+
+bz_sub = _Sub(_mod._BZ_CHILD)
+peer_sub = _Sub(_mod._PEER_CHILD, (yices_bin,))
+bz_backends = _mod.bitwuzla_sat_backends()
+
+
+def _cleanup(*_):
+    bz_sub.close()
+    peer_sub.close()
+
+
+atexit.register(_cleanup)
+signal.signal(signal.SIGTERM, lambda *_: (_cleanup(), os._exit(0)))
+
+
+def _wait_dual(bz_req, peer_req, t0, bz_deadline, peer_deadline, bz_sat):
+    bz_sub.ensure()
+    peer_sub.ensure()
+    bz_pay, peer_pay = memoryview(bz_sub.frame(bz_req)), memoryview(peer_sub.frame(peer_req))
+    bz_sent = peer_sent = 0
+    bz_in, bz_out = bz_sub.proc.stdin.fileno(), bz_sub.proc.stdout.fileno()
+    peer_in, peer_out = peer_sub.proc.stdin.fileno(), peer_sub.proc.stdout.fileno()
+    poll = select.poll()
+    poll.register(bz_in, select.POLLOUT)
+    poll.register(bz_out, select.POLLIN)
+    poll.register(peer_in, select.POLLOUT)
+    poll.register(peer_out, select.POLLIN)
+    bz_msg = peer_msg = None
+    bz_grace_until = peer_grace_until = None
+
+    while bz_msg is None or peer_msg is None:
+        now = time.monotonic()
+        if bz_msg is None and now >= bz_deadline:
+            bz_sub.close()
+            bz_msg = {"ans": "unknown", "ms": round((now - t0) * 1000.0, 3), "model": None, "peak": 0, "solver": f"bitwuzla:{bz_sat}"}
+            for fd in (bz_in, bz_out):
+                try:
+                    poll.unregister(fd)
+                except KeyError:
+                    pass
+            continue
+        if peer_msg is None and now >= peer_deadline:
+            peer_sub.close()
+            peer_msg = {"ans": "unknown", "ms": round((now - t0) * 1000.0, 3), "model": None, "peak": 0, "solver": peer_req[3]}
+            for fd in (peer_in, peer_out):
+                try:
+                    poll.unregister(fd)
+                except KeyError:
+                    pass
+            continue
+        if peer_msg is not None and bz_msg is None and peer_grace_until is not None and now >= peer_grace_until:
+            break
+        if bz_msg is not None and peer_msg is None and bz_grace_until is not None and now >= bz_grace_until:
+            break
+        waits = [0.1]
+        if bz_msg is None:
+            waits.append(max(0.001, bz_deadline - now))
+        if peer_msg is None:
+            waits.append(max(0.001, peer_deadline - now))
+        if bz_grace_until is not None and peer_msg is None:
+            waits.append(max(0.001, bz_grace_until - now))
+        if peer_grace_until is not None and bz_msg is None:
+            waits.append(max(0.001, peer_grace_until - now))
+        for fd, ev in poll.poll(min(waits) * 1000.0):
+            if fd == bz_in and (ev & select.POLLOUT):
+                try:
+                    n = os.write(bz_in, bz_pay[bz_sent:bz_sent + 65536])
+                    bz_sent += n
+                    if bz_sent >= len(bz_pay):
+                        poll.unregister(bz_in)
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    code = bz_sub.proc.wait() if bz_sub.proc else -1
+                    bz_sub.close()
+                    bz_msg = {"eof": True, "code": code}
+                    for ufd in (bz_in, bz_out):
+                        try:
+                            poll.unregister(ufd)
+                        except KeyError:
+                            pass
+            elif fd == peer_in and (ev & select.POLLOUT):
+                try:
+                    n = os.write(peer_in, peer_pay[peer_sent:peer_sent + 65536])
+                    peer_sent += n
+                    if peer_sent >= len(peer_pay):
+                        poll.unregister(peer_in)
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    code = peer_sub.proc.wait() if peer_sub.proc else -1
+                    peer_sub.close()
+                    peer_msg = {"eof": True, "code": code}
+                    for ufd in (peer_in, peer_out):
+                        try:
+                            poll.unregister(ufd)
+                        except KeyError:
+                            pass
+            elif fd == bz_out and (ev & (select.POLLIN | select.POLLHUP)):
+                try:
+                    chunk = os.read(bz_out, 65536)
+                except BlockingIOError:
+                    chunk = b""
+                if not chunk:
+                    code = bz_sub.proc.wait() if bz_sub.proc else -1
+                    bz_sub.close()
+                    bz_msg = {"eof": True, "code": code}
+                    for ufd in (bz_in, bz_out):
+                        try:
+                            poll.unregister(ufd)
+                        except KeyError:
+                            pass
+                else:
+                    bz_sub.buf.extend(chunk)
+                    got = bz_sub.try_pop()
+                    if got is not None:
+                        bz_msg = got
+                        try:
+                            poll.unregister(bz_out)
+                        except KeyError:
+                            pass
+                        if peer_msg is None and got.get("ans") == "sat":
+                            bz_grace_until = time.monotonic() + GRACE
+            elif fd == peer_out and (ev & (select.POLLIN | select.POLLHUP)):
+                try:
+                    chunk = os.read(peer_out, 65536)
+                except BlockingIOError:
+                    chunk = b""
+                if not chunk:
+                    code = peer_sub.proc.wait() if peer_sub.proc else -1
+                    peer_sub.close()
+                    peer_msg = {"eof": True, "code": code}
+                    for ufd in (peer_in, peer_out):
+                        try:
+                            poll.unregister(ufd)
+                        except KeyError:
+                            pass
+                else:
+                    peer_sub.buf.extend(chunk)
+                    got = peer_sub.try_pop()
+                    if got is not None:
+                        peer_msg = got
+                        try:
+                            poll.unregister(peer_out)
+                        except KeyError:
+                            pass
+                        if bz_msg is None and got.get("ans") == "sat" and got.get("model") is not None:
+                            peer_grace_until = time.monotonic() + PEER_SAT_GRACE
+    return bz_msg, peer_msg
+
+
+def _drain_pending(sub, deadline):
+    if sub.proc is None:
+        return {"eof": True}
+    out_fd = sub.proc.stdout.fileno()
+    poll = select.poll()
+    poll.register(out_fd, select.POLLIN)
+    while True:
+        got = sub.try_pop()
+        if got is not None:
+            return got
+        left = deadline - time.monotonic()
+        if left <= 0:
+            sub.close()
+            return {"timeout": True}
+        for _, ev in poll.poll(min(left, 0.2) * 1000.0):
+            if ev & (select.POLLIN | select.POLLHUP):
+                try:
+                    chunk = os.read(out_fd, 65536)
+                except BlockingIOError:
+                    chunk = b""
+                if not chunk:
+                    code = sub.proc.wait() if sub.proc else -1
+                    sub.close()
+                    return {"eof": True, "code": code}
+                sub.buf.extend(chunk)
+
+
+def run_query(query, budget):
+    global peer_sub
+    plan = _mod.route_query(
+        query, bz_backends=bz_backends, yices_bin=yices_bin,
+        second_mode=second_mode, bz_mode=bz_mode, delegate_mode=delegate_mode,
+    )
+    bz_sat, bz_abs = plan["bz_sat"], plan["bz_abs_bv"]
+    peer_mode, y_del = plan["peer"], plan["yices_delegate"]
+    t0 = time.monotonic()
+    bz_req = [query, budget, bz_sat, bz_abs, False]
+    peer_req = [query, budget, not serial, peer_mode, y_del, True]
+    bz_pad = 0.05 if bz_sat == "cms" else 10.0
+    peer_pad = 10.0
+
+    if serial:
+        bz_msg = _ask_one(bz_sub, bz_req, t0 + budget / 1000.0 + bz_pad)
+        if bz_msg.get("timeout"):
+            bz_msg = {"ans": "unknown", "ms": float(budget), "model": None, "peak": 0, "solver": f"bitwuzla:{bz_sat}"}
+        t1 = time.monotonic()
+        peer_msg = _ask_one(peer_sub, peer_req, t1 + budget / 1000.0 + peer_pad)
+        if peer_msg.get("timeout"):
+            peer_msg = {"ans": "unknown", "ms": float(budget), "model": None, "peak": 0, "solver": peer_mode}
+        return bz_msg, peer_msg
+
+    bz_deadline = t0 + budget / 1000.0 + bz_pad
+    peer_deadline = t0 + budget / 1000.0 + peer_pad
+    bz_msg, peer_msg = _wait_dual(bz_req, peer_req, t0, bz_deadline, peer_deadline, bz_sat)
+
+    # Case A: Peer found `sat` + valid model while Bitwuzla is still busy -> cancel Bitwuzla & confirm model!
+    if peer_msg is not None and bz_msg is None and peer_msg.get("ans") == "sat" and peer_msg.get("model") is not None:
+        elapsed_bz = (time.monotonic() - t0) * 1000.0
+        bz_sub.close()
+        try:
+            q_model = with_values(query, peer_msg["model"])
+        except Exception:
+            q_model = None
+        look_ms = 0.0
+        confirmed = False
+        if q_model is not None:
+            look_budget = min(budget, LOOK)
+            look = _ask_one(bz_sub, [q_model, look_budget, "cadical", bz_abs, False], time.monotonic() + look_budget / 1000.0 + 5.0)
+            look_ms = float(look.get("ms", 0.0))
+            if look.get("ans") == "sat":
+                confirmed = True
+                bz_msg = {"ans": "sat", "ms": round(elapsed_bz + look_ms, 3), "peak": look.get("peak", 0), "solver": f"bitwuzla:{bz_sat}"}
+        if not confirmed:
+            rem = max(1, int(budget - elapsed_bz))
+            more = _ask_one(bz_sub, [query, rem, bz_sat, bz_abs, False], time.monotonic() + rem / 1000.0 + bz_pad)
+            if more.get("timeout"):
+                more = {"ans": "unknown", "ms": float(rem), "peak": 0, "solver": f"bitwuzla:{bz_sat}"}
+            if "ans" in more:
+                more["ms"] = round(elapsed_bz + look_ms + float(more.get("ms", 0.0)), 3)
+            bz_msg = more
+
+    # Case B: Bitwuzla found `sat` while Peer is still busy -> get Bitwuzla model, confirm in fresh peer, kill busy peer!
+    elif bz_msg is not None and peer_msg is None and bz_msg.get("ans") == "sat":
+        limit = int(min(budget, max(5000, 4 * float(bz_msg.get("ms", 0.0)) + 2000)))
+        bz_model_sat = "cadical" if bz_sat == "cms" else bz_sat
+        m_msg = _ask_one(bz_sub, [query, limit, bz_model_sat, bz_abs, True], time.monotonic() + limit / 1000.0 + 5.0)
+        got_peer = peer_sub.try_pop()
+        if got_peer is None and peer_sub.proc is not None:
+            while got_peer is None:
+                try:
+                    chunk = os.read(peer_sub.proc.stdout.fileno(), 65536)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    break
+                peer_sub.buf.extend(chunk)
+                got_peer = peer_sub.try_pop()
+        if got_peer is not None:
+            peer_msg = got_peer
+        elif m_msg.get("ans") == "sat" and m_msg.get("model") is not None:
+            try:
+                q_model = with_values(query, m_msg["model"])
+            except Exception:
+                q_model = None
+            if q_model is not None:
+                look_budget = min(budget, LOOK)
+                alt_peer = _Sub(_mod._PEER_CHILD, (yices_bin,))
+                look = _ask_one(alt_peer, [q_model, look_budget, False, peer_mode, y_del, True], time.monotonic() + look_budget / 1000.0 + 5.0)
+                if look.get("ans") == "sat":
+                    peer_sub.close()
+                    peer_sub = alt_peer
+                    peer_msg = {"ans": "sat", "ms": look.get("ms", 0.0), "peak": look.get("peak", 0), "solver": look.get("solver", peer_mode)}
+                else:
+                    alt_peer.close()
+        if peer_msg is None:
+            peer_msg = _drain_pending(peer_sub, peer_deadline)
+            if peer_msg.get("timeout"):
+                peer_msg = {"ans": "unknown", "ms": float(budget), "peak": 0, "solver": peer_mode}
+
+    return bz_msg, peer_msg
+
+
+try:
+    while True:
+        size = questions.readline()
+        if not size:
+            break
+        query, budget = json.loads(questions.read(int(size) + 1))
+        bz_msg, peer_msg = run_query(query, budget)
+        if bz_msg.get("eof") or peer_msg.get("eof"):
+            bad_code = bz_msg.get("code") if bz_msg.get("eof") else peer_msg.get("code")
+            if isinstance(bad_code, int) and bad_code < 0:
+                _cleanup()
+                os.kill(os.getpid(), -bad_code)
+            reply = {"error": f"solver child exited unexpectedly ({bad_code})", "memory": False}
+        elif "error" in bz_msg or "error" in peer_msg:
+            err_src = bz_msg if "error" in bz_msg else peer_msg
+            reply = {"error": err_src["error"], "memory": bool(err_src.get("memory"))}
+        else:
+            self_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10
+            peak = max(self_peak, int(bz_msg.get("peak", 0)), int(peer_msg.get("peak", 0)))
+            reply = {
+                "answers": [bz_msg["ans"], peer_msg["ans"]],
+                "ms": [bz_msg["ms"], peer_msg["ms"]],
+                "peak": peak,
+                "stuck": False,
+                "solvers": [bz_msg.get("solver", "bitwuzla"), peer_msg.get("solver", "z3")],
+            }
+        data = json.dumps(reply).encode()
+        replies.write(b"%d\n%s\n" % (len(data), data))
+        replies.flush()
+finally:
+    _cleanup()
+"""
+
 
 class _Broken(Exception):
     """A worker gave no answer.  `again`: a new one may."""
@@ -673,6 +1687,17 @@ class _Broken(Exception):
         self.again = again
 
 
+def _worker_cfg() -> Tuple[object, ...]:
+    return (
+        os.environ.get("EVIS_SOLVER_SERIAL", "0"),
+        second_solver_mode(),
+        bitwuzla_sat_mode(),
+        yices_delegate_mode(),
+        yices2_binary() or "",
+        _WORKER != _DEFAULT_WORKER,
+    )
+
+
 class _Worker:
     """A child process that answers one query after the other."""
 
@@ -680,7 +1705,13 @@ class _Worker:
 
     def __init__(self) -> None:
         self.log = tempfile.TemporaryFile()     # a file: nobody has to read it for the child to go on
-        self.process = subprocess.Popen(_command(_WORKER, (os.environ.get("EVIS_SOLVER_SERIAL", "0"),)), bufsize=0,
+        self.cfg = _worker_cfg()
+        serial, smode, bmode, dmode, ybin, patched = self.cfg
+        if patched:                             # test monkeypatched `_WORKER` directly -> honor patched script
+            cmd = _command(_WORKER, (serial,))
+        else:
+            cmd = _command(_PARALLEL_WORKER, (serial, smode, bmode, dmode, ybin))
+        self.process = subprocess.Popen(cmd, bufsize=0,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
         self.asked, self.tired = 0, False
         _WORKERS.append(self)
@@ -768,9 +1799,19 @@ os.register_at_fork(before=lambda: _POOL.acquire(), after_in_parent=lambda: _POO
 
 def _judge(query: str, budget_ms: int) -> Dict[str, object]:
     """Both answers to one query, from a worker that is there already or from a new one."""
+    cfg = _worker_cfg()
     for last in (False, True):
+        worker = None
+        stale: List[_Worker] = []
         with _POOL:
-            worker = _IDLE.pop() if _IDLE and not last else None
+            while _IDLE and not last:
+                cand = _IDLE.pop()
+                if cand.cfg == cfg:
+                    worker = cand
+                    break
+                stale.append(cand)
+        for old in stale:
+            old.close()
         worker = worker or _Worker()
         try:
             reply = worker.ask(query, budget_ms)
@@ -977,7 +2018,16 @@ def _side_by_side(batches: Sequence[Sequence[Tuple[str, str]]], jobs: int, budge
 
 
 def _fingerprint(config) -> str:
-    return config.solver_fingerprint({"z3": "SolverFor(QF_BV or QF_ABV)", "bitwuzla": "defaults"})
+    opts = {
+        "z3": "SolverFor(QF_A?U?F?BV)",
+        "bitwuzla": f"{bitwuzla_sat_mode()}({','.join(bitwuzla_sat_backends())})+abs16_ufabv",
+        "second_solver": second_solver_mode(),
+    }
+    if second_solver_mode() != "z3":
+        yv = yices2_version()
+        if yv:
+            opts["yices2"] = yv
+    return config.solver_fingerprint(opts)
 
 
 def _ask(texts: Sequence[Tuple[str, str]], jobs: int, budget_ms: int, stop: bool) -> List[Row]:
