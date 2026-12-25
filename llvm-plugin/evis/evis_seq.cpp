@@ -3,6 +3,7 @@
 //   evis_seq_lower.cpp       scans, limbs, codecs, sums and checksums
 //   evis_seq_parsers.cpp     runs of idle bytes in a state of a parser, and states as bits
 //   evis_seq_vec_prefix.cpp  the turns of a loop that do not grow a buffer
+//   evis_seq_bitbuf.cpp      bit buffers that are filled up byte by byte
 //   evis_seq_byterun.cpp     what all searches for the end of a run of bytes have in common: classes, kernels, gates, the way back
 //
 // Who calls lowerSingle or lowerParserRunGroup has found the header and the loads of all entries of a function before the first rewrite, for a
@@ -46,6 +47,9 @@ void emitSubsetWidenKernel(Module &M);
 bool lowerVarint(LoopSite &S); // evis_seq_varint.cpp
 json::Array surveyVarint(Function &F);
 void emitVarintKernels(Module &M);
+bool lowerBitbuf(LoopSite &S);                                     // evis_seq_bitbuf.cpp
+void surveyBitbuf(Function &F, StringRef Print, StringRef OutDir); // appends lines to <OutDir>/bitbuf.jsonl
+void emitBitbufKernels(Module &M);
 } // namespace detail
 
 namespace {
@@ -103,6 +107,8 @@ bool lowerSingle(LoopSite &S, const LoweringEntry &E, FunctionAnalysisManager &F
     Done = detail::lowerSubsetScan(S);
   else if (E.Kind == "seq_varint_decode")
     Done = detail::lowerVarint(S);
+  else if (E.Kind == "seq_bitbuf_refill")
+    Done = detail::lowerBitbuf(S);
   else
     Done = detail::lowerCounted(S);
   if (Done && verifyFunction(S.F, &errs()))
@@ -121,6 +127,7 @@ void SeqSurvey::lower(Function &F, const FunctionFingerprint &FP) {
     return;
   Functions[F.getName().str()] = FP.own(F);
   detail::surveySubsetScan(F, FP.own(F), EvisConfig::get().Survey); // nothing if only an older variable has asked for a survey
+  detail::surveyBitbuf(F, FP.own(F), EvisConfig::get().Survey);
   if (json::Array Found = detail::surveyVarint(F); !Found.empty())
     Varint[F.getName().str()] = std::move(Found);
 }
@@ -189,6 +196,7 @@ PreservedAnalyses EvisSeqKernelsPass::run(Module &M, ModuleAnalysisManager &) {
   detail::emitParserKernels(M);
   detail::emitSubsetWidenKernel(M);
   detail::emitVarintKernels(M);
+  detail::emitBitbufKernels(M);
   if (verifyModule(M, &errs()))
     report_fatal_error("evis: broken IR in the kernels of Engine B");
   return PreservedAnalyses::none();

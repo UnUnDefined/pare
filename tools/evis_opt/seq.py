@@ -6,6 +6,7 @@
     <survey>/parsers/*.json         tools/pare_opt_parsers/plan.py       seq_parser_run
     <survey>/seq/*.json             .../varint_planner.py                seq_varint_decode, from the part "varint" that a plugin with that pass writes
     <survey>/subset_scan.jsonl      tools/pare_opt_parsers/subset_scan.py  seq_subset_scan
+    <survey>/bitbuf.jsonl           tools/pare_opt_x86/bitbuf_planner.py seq_bitbuf_refill
     <survey>/vec_prefix.jsonl       tools/pare_opt_vec/proofs.py         seq_vec_prefix
 
 Proofs of IR kernels check machine code emitted by the selected libevis.so.
@@ -21,13 +22,15 @@ from evis_opt import _context, adapters
 from evis_opt.types import PLACES, CostVector, OptCandidate
 from evis_opt.vec import candidate, hooked
 
+PLACES.setdefault(("evis_seq", "bitbuf_refill"), ("stage2_lowering", "seq", "seq_bitbuf_refill"))  # until types.py has this line itself
 TURNS = 16  # fewer pushes than this do not go through the vector copy
 
 
 def candidates(contracts, survey, workers=1):
     ctx, survey, workers = _context.load(contracts), Path(survey), max(1, workers)
     with tempfile.TemporaryDirectory(prefix="evis-seq-") as d:
-        return [*kernels(ctx, survey, Path(d), workers), *parsers(ctx, survey, Path(d), workers), *varints(ctx, survey, workers), *subsets(ctx, survey, workers), *prefixes(ctx, survey, workers)]
+        return [*kernels(ctx, survey, Path(d), workers), *parsers(ctx, survey, Path(d), workers), *varints(ctx, survey, workers), *subsets(ctx, survey, workers), *bitbufs(ctx, survey, workers),
+                *prefixes(ctx, survey, workers)]
 
 
 def loops_of(ctx, family, where):
@@ -116,8 +119,23 @@ def subsets(ctx, survey, workers):
     return wave_g(ctx, "subset_scan", "subset_scan", names, make, survey / "subset_scan.jsonl")
 
 
-def wave_g(ctx, family, kind, names, make, *seen):
-    """The candidates of one planner, from the cache if it was asked before"""
+def bitbufs(ctx, survey, workers):
+    """Buffers of 64 bits that a loop fills up byte by byte. The router does not know this family, so it is not asked, except whether a proof is possible at all."""
+    rows = [r for r in _context.rows(survey / "bitbuf.jsonl") if not r.get("why")]
+    prints = _context.fp_index(survey) if rows else {}
+    names = [(r["function"], hook, r["header"]) for r in rows for (name, hook), ir in prints.items() if (name, ir) == (r["function"], r["ir"]) and not ctx.refused(name, hook, r["header"])]
+
+    def make(left):
+        from pare_opt_x86 import bitbuf_planner, proofs
+        proofs.JOBS, functions = workers, {f for f, *_ in left}
+        found = bitbuf_planner.make(ctx.contracts, survey, workers=workers, only=lambda f: f in functions)[0]
+        return [c for c in found if (c.function, c.plan_hook, c.header_block) in left]
+    return wave_g(ctx, "bitbuf", "bitbuf_refill", names, make, survey / "bitbuf.jsonl", survey / "seq",
+                  ready=lambda made, loops: adapters._ready(made, "evis_seq", "bitbuf_refill", ("loads", "form", "goal", "offset", "kernel", "min"), loops))
+
+
+def wave_g(ctx, family, kind, names, make, *seen, ready=None):
+    """The candidates of one planner, from the cache if it was asked before. `ready`: makes them into what the arbiter wants, if adapters.py has no function for it"""
     if not names:
         return []
     if ("evis_seq", kind) not in PLACES:  # all those proofs, and nowhere to write them down
@@ -130,7 +148,7 @@ def wave_g(ctx, family, kind, names, make, *seen):
             found.setdefault((c.function, c.plan_hook, c.header_block), []).append(dataclasses.asdict(c))
         return found
     found = _context.remembered(f"evis-opt-{family}", lambda: _context.depends(ctx, *(p for p in seen if p.exists())), names, work, cache_missing=True)
-    return getattr(adapters, f"from_{family}")([candidate(x) for at in sorted(found) for x in found[at]], ctx.loops)
+    return (ready or getattr(adapters, f"from_{family}"))([candidate(x) for at in sorted(found) for x in found[at]], ctx.loops)
 
 
 # -- pushes ---------------------------------------------------------------------------------------------------------------------

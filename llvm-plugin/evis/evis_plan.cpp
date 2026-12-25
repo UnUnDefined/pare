@@ -255,24 +255,33 @@ unsigned rankOf(ArrayRef<std::string> TieBreak, StringRef Kind) { // seq_crc32c_
 bool isKind(StringRef Engine, StringRef Kind) {
   if (Engine == "vec")
     return Kind == "vec_lanes" || Kind == "vec_copy" || Kind == "vec_pixel";
-  // The first three have no name in kTieBreak and come last. That list stands in every plan, so it stays as it is.
-  return Kind == "seq_crc32c_step" || Kind == "seq_subset_scan" || Kind == "seq_varint_decode" || (Kind.starts_with("seq_") && is_contained(kTieBreak, Kind));
+  // The first four have no name in kTieBreak and come last. That list stands in every plan, so it stays as it is.
+  return Kind == "seq_crc32c_step" || Kind == "seq_subset_scan" || Kind == "seq_varint_decode" || Kind == "seq_bitbuf_refill" || (Kind.starts_with("seq_") && is_contained(kTieBreak, Kind));
 }
 
-// What the plan has to say about a loop of the two kinds that came last. Whether it is true of the loop is for the engine to find out.
+// What the plan has to say about a loop of the three kinds that came last. Whether it is true of the loop is for the engine to find out.
 const char *badParams(StringRef Kind, const json::Object &P) {
-  if (Kind != "seq_subset_scan" && Kind != "seq_varint_decode")
+  if (Kind != "seq_subset_scan" && Kind != "seq_varint_decode" && Kind != "seq_bitbuf_refill")
     return nullptr;
   auto Words = [&](StringRef Key) { // a list of texts
     const json::Array *A = P.getArray(Key);
     return A && all_of(*A, [](const json::Value &V) { return V.getAsString().has_value(); });
   };
-  if (!Words("loads") || P.getArray("loads")->size() != 1)
-    return "params: loads is not one load";
+  const size_t Loads = Kind == "seq_bitbuf_refill" && P.getString("form").value_or("") == "msb_skew" ? 2 : 1; // there a turn reads two bytes
+  if (!Words("loads") || P.getArray("loads")->size() != Loads)
+    return Loads == 1 ? "params: loads is not one load" : "params: loads is not two loads";
   if (P.getInteger("min").value_or(0) < 1)
     return "params: min is less than 1";
   if (Kind == "seq_varint_decode")
     return misfit(P.get("sink"), Want::Word) || misfit(P.get("width"), Want::Int) || misfit(P.get("kernel"), Want::Hash) ? "params: sink, width or the hash of the kernel is missing" : nullptr;
+  if (Kind == "seq_bitbuf_refill") {
+    const StringRef Form = P.getString("form").value_or(""), Goal = P.getString("goal").value_or("");
+    if (Form != "msb" && Form != "msb_top" && Form != "lsb" && Form != "msb_skew")
+      return "params: no such form of a bit buffer";
+    if (Goal != "fixed" && Goal != "value" && Goal != "left")
+      return "params: no such goal";
+    return misfit(P.get("offset"), Want::Int) || misfit(P.get("kernel"), Want::Hash) ? "params: offset or the hash of the kernel is missing" : nullptr;
+  }
   if (misfit(P.get("set"), Want::Hash) || misfit(P.get("class"), Want::Word) || !Words("tables"))
     return "params: set, class or tables is missing";
   const StringRef Copy = P.getString("copy").value_or("");
