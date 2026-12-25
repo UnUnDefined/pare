@@ -93,6 +93,11 @@ def compacts(c):
     return isinstance(moved, dict) and moved.get("mode") == "compact" or "walker" in c.params and bool(c.evidence.get("cursors"))
 
 
+def blind(c):
+    """Such a kernel, and nothing in it notices that data keeps few elements. No loop gets it, however fast it is on paper."""
+    return compacts(c) and not c.cost.has_runtime_backoff
+
+
 def needed_speedup(cost, loop):
     """In a loop within a loop everything around the kernel is paid again and again, and the registers of the outer loop are at stake: twice as fast, or
     it is not worth it. Less will do if there is little to pay: the kernel is a function of its own, data does not end the loop, so nobody
@@ -163,9 +168,9 @@ def gates(c):
 
     least = needed_speedup(cost, loop)
     ok = cost.steady >= least or cost.beats_llvm_vec_measured
-    blind = compacts(c) and not cost.has_runtime_backoff
-    out.append(Gate("steady_state", ok and not blind, f"{cost.steady:.2f}x per turn, {least}x needed" + (", measured to beat LLVM" if cost.beats_llvm_vec_measured else "")
-                    + (", but slower than before where data keeps few elements, and nothing in the kernel notices that" if blind else "")))
+    unseen = blind(c)
+    out.append(Gate("steady_state", ok and not unseen, f"{cost.steady:.2f}x per turn, {least}x needed" + (", measured to beat LLVM" if cost.beats_llvm_vec_measured else "")
+                    + (", but slower than before where data keeps few elements, and nothing in the kernel notices that" if unseen else "")))
 
     turns, why = needed_turns(cost), []
     if loop.max_turns is not None and loop.max_turns < turns:

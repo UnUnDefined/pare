@@ -796,25 +796,13 @@ def unshifted(body):
     return _SHIFT.sub(lambda m: f"= mul i{m[1]} {m[2]}, {1 << int(m[3])}" if int(m[3]) < int(m[1]) else m[0], body)
 
 
-def conditions(q):
-    """What a question asks for together, one by one. `Count.pieces` means to do that, but looks for the 1 of `x == 1` on the right, and z3 writes `1 == x`: a number is of a class
-    derived from that of `x`, so Python asks it first."""
-    if z.is_and(q):
-        return [p for x in q.children() for p in conditions(x)]
-    if z.is_eq(q) and q.arg(0).sort() == z.BitVecSort(1):
-        one, x = q.children() if z.is_bv_value(q.arg(0)) else q.children()[::-1]
-        if z.is_bv_value(one) and one.as_long() == 1:
-            if z.is_app_of(x, z.Z3_OP_BAND):
-                return [p for y in x.children() for p in conditions(y == one)]
-            if z.is_app_of(x, z.Z3_OP_ITE) and z.is_bv_value(x.arg(1)) and x.arg(1).as_long() == 1 and z.is_bv_value(x.arg(2)) and x.arg(2).as_long() == 0:
-                return conditions(x.arg(0))
-    return [q]
+conditions = proofs.Count.pieces  # what a question asks for together, one by one
 
 
 def about(q, turn, known, areas, *more):
     """The question without all that is said of other areas. Fewer conditions can only make it harder to prove. Bitwuzla does not finish with all of them where a loop has three areas."""
     names = set().union(*(proofs.variables(known.at(a["root"], None)) for a in areas), *(proofs.variables(known.at(n, None)) for n in more))
-    return conj(*[g for g in conditions(q) if all(v in names or v in ("o", "p", "i", "r") or v.startswith("reach") for v in proofs.variables(g))])
+    return conj(*[g for g in conditions(q) if all(v in names or v in ("o", "p", "i", "r", "gap") or v.startswith("reach") for v in proofs.variables(g))])
 
 
 def beside_queries(turn, bound):

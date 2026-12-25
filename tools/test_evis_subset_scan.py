@@ -631,16 +631,16 @@ attributes #0 = { nounwind "target-cpu"="x86-64-v3" }
         self.assertEqual([subset_scan.turns_in_front({**row, "goes_on": False, "size": n}) for n in (1, 20, 30, 40, 96, 97)], [16, 16, 16, 9, 9, 0])
 
     def test_how_many_turns_between_two_searches(self):
-        """As many as `arbiter.AGAIN_MIN`, if the loop goes on behind a byte that stops the search, and if all copies together are not too much code"""
+        """As many as the arbiter asks of a search with a credit, if the loop goes on behind a byte that stops the search, and if all copies together are not too much code"""
         row = {"leaves": 0, "copyable": True, "size": 20, "goes_on": True}
-        self.assertEqual(subset_scan.AGAIN, arbiter.AGAIN_MIN)
-        for mode, n in (("none", 8), ("copy1", 8), ("widen1to4", 0)):
+        self.assertEqual(subset_scan.AGAIN, arbiter.AGAIN_MIN_BACKOFF)
+        for mode, n in (("none", 1), ("copy1", 1), ("widen1to4", 0)):
             self.assertEqual(subset_scan.turns_between(row, mode, 0), n)
         for other in ({"goes_on": False}, {"copyable": False}, {"size": 97}):
             self.assertEqual(subset_scan.turns_between({**row, **other}, "none", 0), 0)
-        self.assertEqual([subset_scan.turns_between({**row, "size": n}, "none", peel) for n, peel in ((31, 9), (32, 9), (59, 0), (60, 0))], [8, 0, 8, 0])
-        for size, peel in ((31, 9), (59, 0)):
-            cost = subset_scan.price("eq1", [b""], "none", 4.0, 16, peel, 1, size, 8)
+        self.assertEqual([subset_scan.turns_between({**row, "size": n}, "none", peel) for n, peel in ((53, 9), (54, 9), (96, 0), (97, 0))], [1, 0, 1, 0])
+        for size, peel in ((53, 9), (96, 0)):
+            cost = subset_scan.price("eq1", [b""], "none", 4.0, 16, peel, 1, size, 1)
             self.assertLessEqual(cost.code_size_bytes, arbiter.COPIES_MAX)
             self.assertGreater(cost.code_size_bytes, subset_scan.price("eq1", [b""], "none", 4.0, 16, peel, 1, size).code_size_bytes)
 
@@ -652,7 +652,7 @@ attributes #0 = { nounwind "target-cpu"="x86-64-v3" }
             row = rows[c.function, c.header_block]
             self.assertTrue(row["goes_on"], c.function)
             again = subset_scan.turns_between(row, c.params["copy"], c.params["peel"])
-            self.assertEqual({k: c.params.get(k) for k in ("again", *subset_scan.CREDIT)}, {"again": 8, **subset_scan.CREDIT} if again else dict.fromkeys(("again", *subset_scan.CREDIT)), c.function)
+            self.assertEqual({k: c.params.get(k) for k in ("again", *subset_scan.CREDIT)}, {"again": subset_scan.AGAIN, **subset_scan.CREDIT} if again else dict.fromkeys(("again", *subset_scan.CREDIT)), c.function)
         back = {c.function for c in found if "again" in c.params}
         self.assertGreaterEqual(back, {"b_eq1", "b_eq2", "b_copy", "b_space", "d_token"})
         self.assertFalse(back & {k for k, v in WANTED.items() if v and v[1] == "widen1to4"})
@@ -937,14 +937,15 @@ class Audit(unittest.TestCase):
     def test_no_register_is_saved_for_short_inputs(self):
         """A short text saves no register that it did not save before, no vector register is used at all, and the cold part is a function of its own. With turns in front it may be
         one more. A loop that comes back to its search has a copy of its own for short texts, but both copies share the way out: where LLVM keeps a result of the big one in a register
-        that has to be saved, the short one saves it too. That is up to three, a cycle or two for a text of 1 to 8 bytes, and only few loops may be like that."""
+        that has to be saved, the short one saves it too. That is up to four, a cycle or two for a text of 1 to 8 bytes, and only few loops may be like that. (The four are those of
+        `b_space` with one turn between two searches: 8.6 cycles for such a text. With eight turns they were three, and it was 8.7.)"""
         d, *_ = built()
         old, new = self.functions(d / "old.o"), self.functions(d / "new.o")
         aligned, back, share = [], {c.function for c in planned()[1] if "again" in c.params}, []
         for name in LOOPS:
             with self.subTest(loop=name):
                 more = self.fewest_saved(d / "new.o", name) - self.fewest_saved(d / "old.o", name)
-                self.assertLessEqual(more, 3 if name in back else name in DATA)
+                self.assertLessEqual(more, 4 if name in back else name in DATA)
                 if more > 0 and name in back:
                     share.append(name)
                 self.assertFalse([x for x in new[name] if re.search(r"\b[xyz]mm\d", x)] if not [x for x in old[name] if re.search(r"\b[xyz]mm\d", x)] else [])
