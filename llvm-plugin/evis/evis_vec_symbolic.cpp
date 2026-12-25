@@ -54,6 +54,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/IntrinsicsX86.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/ValueHandle.h"
@@ -63,7 +64,9 @@
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
 #include "llvm/Transforms/Scalar/LoopRotation.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include "llvm/Transforms/Vectorize/LoopVectorize.h"
 
 #include <functional>
@@ -2885,6 +2888,20 @@ std::optional<PageBounds> rehearse(const Summary &S, unsigned Width, std::string
   return PageBounds{S.Paged, Try.Low, S.FirstMin, S.First, Try.High};
 }
 
+// May a loop be cloned for a bounded scalar page-boundary bridge? As `LoopGuard::canPeelLoop`, plus `invoke` to a landing pad.
+bool copyable(const Loop &L) {
+  return all_of(L.blocks(), [](const BasicBlock *B) {
+    const Instruction *End = B->getTerminator();
+    if (B->isEHPad() || B->hasAddressTaken() || !isa<UncondBrInst, CondBrInst, SwitchInst, InvokeInst>(End) ||
+        (isa<InvokeInst>(End) && !isa<LandingPadInst>(cast<InvokeInst>(End)->getUnwindDest()->getFirstNonPHIIt())))
+      return false;
+    return none_of(*B, [](const Instruction &I) {
+      auto *C = dyn_cast<CallBase>(&I);
+      return I.getType()->isTokenTy() || isa<AllocaInst>(I) || (C && (C->cannotDuplicate() || C->isConvergent()));
+    });
+  });
+}
+
 // Put the fast loop in front of the loop. `Width` = 0: the copy kernel. `Least`: with fewer turns than this the loop stays as it is.
 bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Replaced &Now) {
   Function &F = S.F;
@@ -2916,6 +2933,32 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
   }
   Least = std::max<int64_t>(Least, Width ? Width : 16); // a block needs as many, and the copy kernel was measured from there on
 
+  // Speculative early-exit loops cross 4 KB page boundaries via a bounded scalar bridge (cloned from L) and re-enter the vector loop on the next page.
+  const bool MultiPage = Width && !S.Stop.empty() && copyable(L);
+  struct ExitPhi {
+    PHINode *P;
+    BasicBlock *From;
+    Value *V;
+  };
+  SmallVector<BasicBlock *, 16> LoopBlocks;
+  SmallPtrSet<BasicBlock *, 16> InLoop;
+  SmallVector<MDNode *, 4> LoopScopes;
+  SmallVector<ExitPhi, 8> ExitPhis;
+  if (MultiPage) {
+    formLCSSA(L, Site.DT, &Site.LI, nullptr);
+    LoopBlocks.assign(L.block_begin(), L.block_end());
+    InLoop.insert(LoopBlocks.begin(), LoopBlocks.end());
+    identifyNoAliasScopesToClone(LoopBlocks, LoopScopes);
+    SmallPtrSet<BasicBlock *, 4> Exits;
+    for (BasicBlock *BB : LoopBlocks)
+      for (BasicBlock *To : successors(BB))
+        if (!InLoop.contains(To) && Exits.insert(To).second)
+          for (PHINode &P : To->phis())
+            for (unsigned I = 0; I < P.getNumIncomingValues(); ++I)
+              if (InLoop.contains(P.getIncomingBlock(I)))
+                ExitPhis.push_back({&P, P.getIncomingBlock(I), P.getIncomingValue(I)});
+  }
+
   // With other loops around, the block goes into a function of its own.
   const bool Far = Width && Site.LI.getLoopsInPreorder().size() > 1;
   BasicBlock *H = L.getHeader(), *Test = L.getLoopPreheader();
@@ -2926,14 +2969,17 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
   auto New = [&](const char *Name) { return BasicBlock::Create(C, Name, &F, H); };
   BasicBlock *Ask = New("evis.ask"), *Enter = New("evis.enter"), *End = New("evis.end"), *Rest = New("evis.rest");
   SmallVector<std::pair<PHINode *, PHINode *>, 8> Merged;
+  SmallVector<Value *, 8> Initial;
   IR R(Rest);
   R.SetCurrentDebugLocation(Loc);
-  for (PHINode &P : H->phis())
+  for (PHINode &P : H->phis()) {
     Merged.push_back({&P, R.CreatePHI(P.getType(), 4)});
+    Initial.push_back(P.getIncomingValueForBlock(Test));
+  }
   R.CreateBr(H);
   auto Skip = [&](BasicBlock *From) {
-    for (auto &[P, M] : Merged)
-      M->addIncoming(P->getIncomingValueForBlock(Test), From);
+    for (unsigned I = 0; I < Merged.size(); ++I)
+      Merged[I].second->addIncoming(Initial[I], From);
   };
   Skip(Test), Skip(Ask);
 
@@ -2966,7 +3012,8 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
   B.CreateCondBr(Ok, Enter, Rest);
 
   B.SetInsertPoint(Enter);
-  Value *Done; // turns
+  BasicBlock *OutlineBegin = Enter;
+  Value *Done = nullptr; // turns
   BasicBlock *Last = End;
   if (!Width) {
     Value *To = Here.ptr(T.plus(S.Streams[S.Outs[0].first].Root, S.Streams[S.Outs[0].first].Lo));
@@ -2974,6 +3021,210 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
     B.CreateBr(End);
     B.SetInsertPoint(End);
     Done = Turns;
+  } else if (MultiPage) {
+    // Outer page loop: run vector blocks across the current 4 KB page; at a page boundary (with >= Width turns still left after crossing),
+    // execute the exact minimal number of original scalar turns (`Ahead >= 1`) in a cloned bridge and re-enter the vector loop on the next page.
+    // Every outer iteration strictly advances K by >= 1 (either >= 1 vector turn or Ahead >= 1 bridge turns) while K <= Limit.
+    BasicBlock *PageLoop = New("evis.page"), *Page = New("evis.page.enter"), *Head = New("evis.fast");
+    BasicBlock *Back = New("evis.back"), *PageHit = New("evis.pagehit"), *Go = New("evis.go");
+    BasicBlock *Body = New("evis.write"), *Leave = New("evis.leave");
+    PageLoop->moveBefore(End), Page->moveBefore(End), Head->moveBefore(End);
+    Back->moveBefore(End), PageHit->moveBefore(End), Go->moveBefore(End);
+    Body->moveBefore(End), Leave->moveBefore(End);
+    BasicBlock *AfterPage = New("evis.after"), *MakeState = New("evis.state"), *Dispatch = New("evis.dispatch");
+    AfterPage->moveBefore(Rest), MakeState->moveBefore(Rest), Dispatch->moveBefore(Rest);
+    OutlineBegin = Page;
+
+    Scalars Fix{B, T, Out, nullptr};
+    Value *Limit = B.CreateSub(Turns, B.getInt64(Width));
+    SmallVector<Value *, 8> Base;
+    for (const Stream &X : S.Streams)
+      Base.push_back(Fix.ptr(X.Root));
+    B.CreateBr(PageLoop);
+    B.SetInsertPoint(Enter->getTerminator()); // scalar invariant values live in Enter
+
+    IR PL(PageLoop);
+    PL.SetCurrentDebugLocation(Loc);
+    PHINode *KIn = PL.CreatePHI(PL.getInt64Ty(), 2, "evis.k.in");
+    KIn->addIncoming(PL.getInt64(0), Enter);
+    SmallVector<PHINode *, 8> CurPhis;
+    for (unsigned I = 0; I < Merged.size(); ++I) {
+      PHINode *Q = PL.CreatePHI(Merged[I].first->getType(), 2);
+      Q->addIncoming(Initial[I], Enter);
+      CurPhis.push_back(Q);
+    }
+    PL.CreateBr(Page);
+
+    IR PInit(Page);
+    PInit.SetCurrentDebugLocation(Loc);
+    PInit.CreateBr(Head);
+    IR Setup(Page->getTerminator()), V(Head);
+    Setup.SetCurrentDebugLocation(Loc), V.SetCurrentDebugLocation(Loc);
+
+    MDNode *Often = MDBuilder(C).createLikelyBranchWeights(), *Rare = MDBuilder(C).createUnlikelyBranchWeights();
+    PHINode *K = V.CreatePHI(V.getInt64Ty(), 2, "evis.k");
+    K->addIncoming(KIn, Page);
+    const Stream &X = S.Streams[S.Paged];
+    Value *Start = V.CreatePtrToInt(V.CreateGEP(V.getInt8Ty(), Base[S.Paged], V.CreateMul(K, V.getInt64(X.Stride))), V.getInt64Ty());
+    Value *Sure = V.CreateAdd(Start, V.getInt64(Reads.Sure)), *FarByte = V.CreateAdd(Start, V.getInt64(Reads.High - 1));
+    Value *Same = V.CreateICmpULT(V.CreateXor(Sure, FarByte), V.getInt64(4096));
+    V.CreateCondBr(Same, Go, Back, Often);
+
+    V.SetInsertPoint(Back);
+    // FarByte - Stride * By is in the page before FarByte's.
+    Value *By = V.CreateAdd(V.CreateUDiv(V.CreateAnd(FarByte, V.getInt64(4095)), V.getInt64(X.Stride)), V.getInt64(1));
+    Value *Fine = V.CreateAnd(V.CreateICmpUGE(K, By), V.CreateICmpULT(By, V.getInt64(Width)));
+    Value *Earlier = V.CreateSub(K, By);
+    Value *Near = V.CreateICmpULT(V.CreateXor(Sure, V.CreateSub(FarByte, V.CreateMul(By, V.getInt64(X.Stride)))), V.getInt64(4096));
+    V.CreateCondBr(V.CreateAnd(Fine, Near), Go, PageHit);
+
+    V.SetInsertPoint(PageHit);
+    // Exact number of scalar turns until turn K + Ahead reads Sure on the next 4 KB page (>= 1).
+    Value *Ahead = V.CreateAdd(V.CreateUDiv(V.CreateAnd(V.CreateNot(Sure), V.getInt64(4095)), V.getInt64(X.Stride)), V.getInt64(1));
+    Value *CanReenter = V.CreateICmpULE(Ahead, V.CreateSub(Limit, K));
+    Value *HitSteps = V.CreateSelect(CanReenter, Ahead, V.getInt64(0));
+    V.CreateBr(End);
+
+    V.SetInsertPoint(Go);
+    PHINode *Here = V.CreatePHI(V.getInt64Ty(), 2);
+    Here->addIncoming(K, Head), Here->addIncoming(Earlier, Back);
+    Value *Time = Here;
+    Lanes Do(Setup, V, S, Width, [&](N Node) { return Fix(Node); },
+             [&](unsigned I) { return V.CreateGEP(V.getInt8Ty(), Base[I], V.CreateMul(Time, V.getInt64(S.Streams[I].Stride))); },
+             [&](unsigned I) { return Fix.ptr(S.Tables[I].Root); }, Time);
+    if (!Do.begin())
+      report_fatal_error("evis vec: a block that was possible is not");
+    Value *Stop = Do.stops();
+    if (!Stop)
+      report_fatal_error("evis vec: a stop condition that was possible is not");
+    V.CreateCondBr(Stop, Leave, Body, Rare);
+
+    IR Q(Leave);
+    Q.SetCurrentDebugLocation(Loc);
+    Q.CreateBr(End);
+
+    V.SetInsertPoint(Body);
+    if (!Do.finish())
+      report_fatal_error("evis vec: a block that was possible is not");
+    Value *Next = V.CreateAdd(Time, V.getInt64(Width));
+    K->addIncoming(Next, Body);
+    Instruction *Latch = V.CreateCondBr(V.CreateICmpULE(Next, Limit), Head, End);
+    LoopGuard::markLoweredLatch(*Latch); // these are vectors already
+
+    B.SetInsertPoint(End);
+    PHINode *Sum = B.CreatePHI(B.getInt64Ty(), 3, "evis.done");
+    Sum->addIncoming(Next, Body);
+    Sum->addIncoming(K, Leave);
+    Sum->addIncoming(K, PageHit);
+    PHINode *Steps = B.CreatePHI(B.getInt64Ty(), 3, "evis.steps");
+    Steps->addIncoming(B.getInt64(0), Body);
+    Steps->addIncoming(B.getInt64(0), Leave);
+    Steps->addIncoming(HitSteps, PageHit);
+    B.CreateBr(AfterPage);
+    Done = Sum;
+
+    B.SetInsertPoint(AfterPage);
+    B.CreateCondBr(B.CreateICmpNE(Done, KIn), MakeState, Dispatch, Often);
+
+    // Materialize state after `Done` >= 1 turns when at least one vector turn ran on this page.
+    B.SetInsertPoint(MakeState);
+    Scalars Final{B, T, Out, B.CreateSub(Done, B.getInt64(1))};
+    SmallVector<std::pair<Value *, Value *>, 16> Stores;
+    for (const Cell &CellX : S.Kept) {
+      if (CellX.Val->K == Op::Init && CellX.Val->A[0] == T.plus(CellX.Root, CellX.Off))
+        continue; // as it was
+      Value *Val = Scalars::isPointer(CellX.Val) ? Final.ptr(CellX.Val) : Final(CellX.Val);
+      Stores.push_back({Val, Final.ptr(T.plus(CellX.Root, CellX.Off))});
+    }
+    SmallVector<Value *, 8> StatePhis;
+    for (auto &[P, M] : Merged) {
+      const Slot *SlotX = find_if(S.Slots, [&, P = P](const Slot &Y) { return Y.P == P; });
+      Value *Val;
+      if (P->getType()->isPointerTy())
+        Val = Final.ptr(SlotX->Now);
+      else {
+        Val = Final(SlotX->Now);
+        if (P->getType()->isFloatingPointTy())
+          Val = B.CreateBitCast(Val, P->getType());
+      }
+      StatePhis.push_back(Val);
+    }
+    for (auto &[Val, Ptr] : Stores)
+      B.CreateAlignedStore(Val, Ptr, Align(1));
+    B.CreateBr(Dispatch);
+
+    B.SetInsertPoint(Dispatch);
+    SmallVector<PHINode *, 8> NextPhis;
+    for (unsigned I = 0; I < Merged.size(); ++I) {
+      PHINode *NP = B.CreatePHI(Merged[I].first->getType(), 2);
+      NP->addIncoming(CurPhis[I], AfterPage);
+      NP->addIncoming(StatePhis[I], MakeState);
+      NextPhis.push_back(NP);
+      Merged[I].second->addIncoming(NP, Dispatch);
+    }
+    Value *BridgeNextK = B.CreateAdd(Done, Steps);
+
+    // Clone L's body once for the bounded scalar page-boundary bridge.
+    ValueToValueMapTy Map;
+    SmallVector<BasicBlock *, 16> Cloned;
+    for (BasicBlock *BB : LoopBlocks) {
+      BasicBlock *CB = CloneBasicBlock(BB, Map, ".bridge", &F);
+      Map[BB] = CB;
+      CB->moveBefore(Rest);
+      if (is_contained(successors(BB), H))
+        CB->getTerminator()->setMetadata(LLVMContext::MD_loop, nullptr);
+      Cloned.push_back(CB);
+    }
+    remapInstructionsInBlocks(Cloned, Map);
+    cloneAndAdaptNoAliasScopes(LoopScopes, Cloned, C, "bridge");
+    auto In = [&](Value *Val) -> Value * {
+      auto It = Map.find(Val);
+      return It == Map.end() ? Val : static_cast<Value *>(It->second);
+    };
+    for (const ExitPhi &EX : ExitPhis)
+      EX.P->addIncoming(In(EX.V), cast<BasicBlock>(In(EX.From)));
+
+    BasicBlock *BridgeHead = cast<BasicBlock>(In(H));
+    BasicBlock *BridgeLatch = New("evis.bridge.latch"), *BridgeDone = New("evis.bridge.done");
+    BridgeLatch->moveBefore(Rest), BridgeDone->moveBefore(Rest);
+
+    SmallVector<PHINode *, 8> LatchPhis;
+    for (auto &[P, M] : Merged) {
+      PHINode *LP = PHINode::Create(P->getType(), 2, "", BridgeLatch);
+      for (unsigned I = 0; I < P->getNumIncomingValues(); ++I)
+        if (InLoop.contains(P->getIncomingBlock(I)))
+          LP->addIncoming(In(P->getIncomingValue(I)), cast<BasicBlock>(In(P->getIncomingBlock(I))));
+      LatchPhis.push_back(LP);
+    }
+    for (BasicBlock *BB : LoopBlocks)
+      if (is_contained(successors(BB), H))
+        cast<BasicBlock>(In(BB))->getTerminator()->replaceSuccessorWith(BridgeHead, BridgeLatch);
+
+    for (unsigned I = 0; I < Merged.size(); ++I) {
+      auto *BP = cast<PHINode>(In(Merged[I].first));
+      while (BP->getNumIncomingValues())
+        BP->removeIncomingValue(0u, /*DeletePHIIfEmpty=*/false);
+      BP->addIncoming(NextPhis[I], Dispatch);
+      BP->addIncoming(LatchPhis[I], BridgeLatch);
+    }
+    PHINode *BridgeLeft = PHINode::Create(B.getInt64Ty(), 2, "evis.bridge.left", BridgeHead->begin());
+    BridgeLeft->addIncoming(Steps, Dispatch);
+
+    B.SetInsertPoint(Dispatch);
+    B.CreateCondBr(B.CreateICmpNE(Steps, B.getInt64(0)), BridgeHead, Rest);
+
+    B.SetInsertPoint(BridgeLatch);
+    Value *BridgeDec = B.CreateSub(BridgeLeft, B.getInt64(1));
+    BridgeLeft->addIncoming(BridgeDec, BridgeLatch);
+    Instruction *BridgeBr = B.CreateCondBr(B.CreateICmpNE(BridgeDec, B.getInt64(0)), BridgeHead, BridgeDone, Rare);
+    LoopGuard::markLoweredLatch(*BridgeBr, /*DisableVectorize=*/true, /*DisableUnroll=*/true, /*AlignBytes=*/0);
+
+    B.SetInsertPoint(BridgeDone);
+    Instruction *PageBack = B.CreateBr(PageLoop);
+    LoopGuard::markLoweredLatch(*PageBack, /*DisableVectorize=*/true, /*DisableUnroll=*/true, /*AlignBytes=*/0);
+    KIn->addIncoming(BridgeNextK, BridgeDone);
+    for (unsigned I = 0; I < Merged.size(); ++I)
+      CurPhis[I]->addIncoming(LatchPhis[I], BridgeDone);
   } else {
     BasicBlock *Head = New("evis.fast"), *Body = Head;
     Head->moveBefore(End);
@@ -3061,30 +3312,32 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
     }
   }
 
-  // The state after `Done` >= 1 turns is what turn Done - 1 leaves behind.
-  Scalars Final{B, T, Out, B.CreateSub(Done, B.getInt64(1))};
-  SmallVector<std::pair<Value *, Value *>, 16> Stores;
-  for (const Cell &X : S.Kept) {
-    if (X.Val->K == Op::Init && X.Val->A[0] == T.plus(X.Root, X.Off))
-      continue; // as it was
-    Value *V = Scalars::isPointer(X.Val) ? Final.ptr(X.Val) : Final(X.Val);
-    Stores.push_back({V, Final.ptr(T.plus(X.Root, X.Off))});
-  }
-  for (auto &[P, M] : Merged) {
-    const Slot *X = find_if(S.Slots, [&, P = P](const Slot &Y) { return Y.P == P; });
-    Value *V;
-    if (P->getType()->isPointerTy())
-      V = Final.ptr(X->Now);
-    else {
-      V = Final(X->Now);
-      if (P->getType()->isFloatingPointTy())
-        V = B.CreateBitCast(V, P->getType());
+  if (!MultiPage) {
+    // The state after `Done` >= 1 turns is what turn Done - 1 leaves behind.
+    Scalars Final{B, T, Out, B.CreateSub(Done, B.getInt64(1))};
+    SmallVector<std::pair<Value *, Value *>, 16> Stores;
+    for (const Cell &X : S.Kept) {
+      if (X.Val->K == Op::Init && X.Val->A[0] == T.plus(X.Root, X.Off))
+        continue; // as it was
+      Value *V = Scalars::isPointer(X.Val) ? Final.ptr(X.Val) : Final(X.Val);
+      Stores.push_back({V, Final.ptr(T.plus(X.Root, X.Off))});
     }
-    M->addIncoming(V, Last);
+    for (auto &[P, M] : Merged) {
+      const Slot *X = find_if(S.Slots, [&, P = P](const Slot &Y) { return Y.P == P; });
+      Value *V;
+      if (P->getType()->isPointerTy())
+        V = Final.ptr(X->Now);
+      else {
+        V = Final(X->Now);
+        if (P->getType()->isFloatingPointTy())
+          V = B.CreateBitCast(V, P->getType());
+      }
+      M->addIncoming(V, Last);
+    }
+    for (auto &[V, P] : Stores)
+      B.CreateAlignedStore(V, P, Align(1));
+    B.CreateBr(Rest);
   }
-  for (auto &[V, P] : Stores)
-    B.CreateAlignedStore(V, P, Align(1));
-  B.CreateBr(Rest);
 
   for (auto &[P, M] : Merged) {
     int I = P->getBasicBlockIndex(Test);
@@ -3096,7 +3349,7 @@ bool lower(Summary &S, LoopSite &Site, unsigned Width, int64_t Least, const Repl
   LoopGuard::markLoweredLoop(L, /*DisableVectorize=*/false, /*DisableUnroll=*/false, /*AlignBytes=*/0);
   if (Far) {
     SmallVector<BasicBlock *, 8> Blocks;
-    for (BasicBlock &X : make_range(Enter->getIterator(), std::next(End->getIterator())))
+    for (BasicBlock &X : make_range(OutlineBegin->getIterator(), std::next(End->getIterator())))
       Blocks.push_back(&X);
     DominatorTree Tree(F);
     OutlineOptions O;
