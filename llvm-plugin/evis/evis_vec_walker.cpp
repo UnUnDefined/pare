@@ -964,13 +964,18 @@ struct Walker : Doings {
         }
         BasicBlock *R = nullptr;
         for (BasicBlock *Y : successors(X)) {
-          if (!stays(Y))
+          if (!stays(Y) || (Y != H && !After.lookup(Y)))
             continue;
           if (!R)
             R = Y;
           while (R != Y) {
             BasicBlock *&Later = Rank.lookup(R) > Rank.lookup(Y) ? R : Y;
-            Later = After.lookup(Later);
+            BasicBlock *Next = After.lookup(Later);
+            if (!Next) {
+              After.clear(), Tangled = true;
+              return nullptr;
+            }
+            Later = Next;
           }
         }
         After[X] = R;
