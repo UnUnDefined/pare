@@ -15,7 +15,9 @@ both have to agree to everything. `reduce_planner.py` asks for them, loop by loo
 `entrance` and `order` are those of `proofs.py`. What is not proved is the same as there: that LLVM compiles block and fold in their place to
 what it makes of them alone, and what `lowerReduce` does around them. `tools/test_evis_vec_reduce.py` runs compiled loops for that reason.
 
-Floating-point sums have no entry here: (a + b) + c is not a + (b + c), and no flag of an instruction is taken for a proof that it does not matter.
+Floating-point sums have no lanes here: (a + b) + c is not a + (b + c), and no flag of an instruction is taken for a proof that it does not matter.
+The walker keeps their order (`ORDERED`): W turns at a time calculate what goes into the sum, and one number after the other goes into the one sum that there is.
+No law stands behind that. `in_order` is all that a block of it has to be, and the solvers know nothing of fadd but that equal bits give equal bits.
 """
 import functools
 import hashlib
@@ -61,6 +63,24 @@ def known(op, w):
     require(op in OPS, f"{op} is not one of the reductions that are proved: {', '.join(OPS)}")
     require(w in WIDTHS, f"a reduction of {w} bits")
     return OPS[op]
+
+
+# Sums that keep the order of the loop, by the operation that a turn does: phi' = op(phi, number), the phi first. x - y is one of its own, since x + (-y) can be another NaN.
+ORDERED = {"fadd_ordered": "fadd", "fsub_ordered": "fsub", "fmul_ordered": "fmul"}
+ORDERED_WIDTHS = (32, 64)
+
+
+def in_order(op, w, first, numbers, masks=None):
+    """op(.. op(op(first, number 0), number 1) .., number W - 1), as Z3 terms. `masks`: a turn whose bit is 0 leaves the number as it is.
+
+    `ieee_fadd_64_64_64` and its like are functions without a meaning, so this is equal to what a block leaves only if the block does the same operations on the same bits in the same
+    order: whatever the processor does with -0.0, a denormal number, an infinity or two NaNs, it does it here and there. The lemma that x + y is y + x must not be on."""
+    require(op in ORDERED and w in ORDERED_WIDTHS, f"{op} of {w} bits is no sum that keeps its order")
+    require(not Z3.loose, "a sum in the order of the loop is compared bit for bit")
+    for k, x in enumerate(numbers):
+        after = Z3.ieee(ORDERED[op], w, [first, x])
+        first = after if masks is None else z.If(masks[k], after, first)
+    return first
 
 
 def in_terms(b, op, x, y):

@@ -83,6 +83,31 @@ def price(turn, steps, lanes, code, fold):
     return CostVector(steps, per_turn, entry, 0, max(16, 2 * lanes, 2 * first.breakeven), size, False, short_exit_uops=front(turn))
 
 
+# A sum that keeps its order (`reduce_proofs.ORDERED`). Its operations wait for each other in the block as they do in the loop, so what counts is time and not how many instructions there
+# are. Cycles of a turn on an i9-14900K, in the loop and in a block of 256 bits: docs/w2a_fp_ordered_report.md says how they were timed. Where an addition takes four cycles instead of two
+# the loop waits longer for the sum itself, and a block gains less.
+CHAIN = {"fadd_ordered": (2, 2.2), "fsub_ordered": (2, 2.2), "fmul_ordered": (4, 4.2)}
+CHOSEN = 3.2  # what choosing between the sum and the next one adds to that, if only some turns count
+DIVIDER = {("fdiv", 64): (4, 2), ("fsqrt", 64): (6, 3), ("fdiv", 32): (3, 0.65), ("fsqrt", 32): (3, 0.75)}  # one unit does all of these, one after the other
+REAL_PER_CYCLE, PER_CYCLE = 2.5, 3  # operations on numbers with a point in the loop, instructions of a block
+
+
+def waiting(turn, each):
+    """How long a turn takes in a block, measured in turns of the loop: 1 is as fast as before. `turn`: one of the walker with a sum that keeps its order. `each`: instructions of the block
+    for each turn. Only what stands in front of the sum gets faster: a loop that does nothing but add up, or one multiplication, waits for its sum either way. What only a turn needs that
+    counts is no work of the loop here: the loop jumps over it, and where data lets few turns count a block that does it all takes four times as long."""
+    some = [f for f in turn.folds if f["op"] in reduce_proofs.ORDERED]
+    chain = [max(CHAIN[f["op"]][k] + (CHOSEN if k and f["mask"] is not None else 0) for f in some) for k in (0, 1)]
+    maybe = [f["node"] for f in some if f["mask"] is not None]
+    always = turn.below(list((collections.Counter(turn.results()) - collections.Counter(maybe)).elements()))
+    real, loop, block = sum(f["mask"] is None for f in some), 0, 0
+    for i in turn.below(turn.results()):
+        op, w = turn.nodes[i]["op"], turn.nodes[i]["w"]
+        one, lane = DIVIDER.get((op, w), (0, 0))
+        real, loop, block = real + (op in turns.ARITHMETIC and i in always), loop + one * (i in always), block + lane
+    return max(chain[1], block, each / PER_CYCLE) / max(chain[0], loop, real / REAL_PER_CYCLE)
+
+
 def width(turn, steps, forks, blocks, codes, force=None):
     """(sample, cost) of the narrowest block that is nearly as good as the best one, as in `planner.width`, or None"""
     costs = {}

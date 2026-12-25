@@ -1378,6 +1378,24 @@ struct Walker : Doings {
     }
     return nullptr;
   }
+  // Is X = A op Lane for floating-point numbers, in the turns of Mask and A in the others? Then the turns can be added up in the order of the loop. A turn may do only one such step, or
+  // the same one on both sides of a choice: nothing is regrouped here. A has to stand in front. That is where LLVM's Reassociate puts it, and which one of two NaNs comes out depends on it.
+  std::optional<Part> inOrder(N X, N A, Op K) {
+    if (X == A)
+      return Part();
+    if (!X->Open)
+      return std::nullopt;
+    if (X->K == K)
+      return X->A[0] == A && !X->A[1]->Open ? std::optional(Part{X->A[1]}) : std::nullopt;
+    if (X->K != Op::Select || X->A[0]->Open)
+      return std::nullopt;
+    const auto P = inOrder(X->A[1], A, K), Q = P ? inOrder(X->A[2], A, K) : std::nullopt;
+    if (!P || !Q)
+      return std::nullopt;
+    auto When = [&](const Part &Y) { return !Y.Lane ? T.bit(false) : Y.Mask ? Y.Mask : T.bit(true); };
+    N C = X->A[0], Mask = T.select(C, When(*P), When(*Q));
+    return Part{!P->Lane ? Q->Lane : !Q->Lane ? P->Lane : T.select(C, P->Lane, Q->Lane), Mask->isConst(1) ? nullptr : Mask};
+  }
   static APInt neutral(ReduceOp K, unsigned W) { return K == ReduceOp::FAddReassoc ? APInt::getSignMask(W) : identity(K, W); }
   // Is X = K(A, Lane), in the turns of Mask and A in the others, for a Lane that knows nothing of any carried value?
   std::optional<Part> peel(N X, N A, ReduceOp K) {
@@ -1485,6 +1503,12 @@ struct Walker : Doings {
             if (Found)
               break;
           }
+        if (!Found && S.P && S.P->getType()->isFloatingPointTy() && (W == 32 || W == 64))
+          for (auto [K, By] : {std::pair{FAddOrdered, Op::FAdd}, {FSubOrdered, Op::FSub}, {FMulOrdered, Op::FMul}})
+            if (auto Y = inOrder(S.Now, S.Symbol, By); Y && Y->Lane) {
+              Found = Y, R.Op = K, R.StrictOrder = true;
+              break;
+            }
         if (!Found) {
           SmallVector<N, 8> Todo{S.Now};
           SmallPtrSet<N, 8> Been;
@@ -1901,6 +1925,9 @@ struct Reader {
   bool matrix() {
     if (P.Folds.size() > 4)
       return no("too many sums");
+    // Numbers that are loaded and added up in the order of the loop, and nothing else: there is no work that lanes could share.
+    if (!P.Folds.empty() && P.SideEffects.empty() && P.Cursors.empty() && P.Stop.empty() && all_of(P.Folds, [](const ReductionPlan &R) { return R.StrictOrder && !R.Mask && R.Lane->K == Op::Load; }))
+      return no("a sum of floating-point numbers, whose order decides how it is rounded");
     if (P.Masks.size() > 2)
       return no("more than two cursors that go up in different turns");
     if (P.Cursors.size() > 1 && any_of(P.Folds, [](const ReductionPlan &R) { return R.Mask != nullptr; }))
@@ -2146,6 +2173,8 @@ struct Reader {
       if (S.Fold >= 0) {
         const ReductionPlan &R = P.Folds[unsigned(S.Fold)];
         json::Object X{{"op", name(R.Op)}, {"width", int64_t(R.Width)}, {"node", Num(R.Lane)}, {"mask", R.Mask ? json::Value(Num(R.Mask)) : json::Value(nullptr)}};
+        if (R.StrictOrder) // only there, so that no other turn has another text than before
+          X["strict_order"] = true;
         Whose(X, S);
         FoldsJ.push_back(std::move(X));
       }

@@ -6,7 +6,8 @@ contracts of layer 1 and a survey -> entries of evis.plan.v1.
 
 Contracts and survey come from one module, see `planner.py`; what `surveyWalker` wrote lies in `<survey>/walker`. Nothing in it is believed. `walker_proofs.py` says what a
 sample has to look like and what is asked about it, and a loop is planned if all of that holds, if LLVM does not make vectors out of the loop itself, and if a block needs
-clearly fewer instructions per turn than the turn has steps. If the turn runs a function, what counts is what LLVM makes of that function by itself, as for the other blocks (`besides`).
+clearly fewer instructions per turn than the turn has steps. A block with a sum that keeps its order also has to wait less than the loop does (`reduce_planner.waiting`), and its entry has
+`fp_ordered: true`. If the turn runs a function, what counts is what LLVM makes of that function by itself, as for the other blocks (`besides`).
 
 An entry is one of `vec_lanes` with `walker: 2` among its parameters, the version of the text of the turn. It never has `cold`, `dynout` or `reductions`: those are for the
 passes that can do one thing at a time. `again: 1` lets the program come back to the fast loop.
@@ -31,7 +32,7 @@ from evis_opt import plan_schema, vec  # noqa: E402
 from evis_opt.adapters import BYTES_PER_INSTRUCTION, LANES_ENTRY, Loops, block_cost  # noqa: E402
 from evis_opt.types import CostVector, OptCandidate  # noqa: E402
 from pare_contract import schema  # noqa: E402
-from pare_opt_x86_ext import coldexit_planner, coldexit_proofs, dynout_planner, kernels, machine, planner, proofs, walker_proofs, walker_turn  # noqa: E402
+from pare_opt_x86_ext import coldexit_planner, coldexit_proofs, dynout_planner, kernels, machine, planner, proofs, reduce_planner, walker_proofs, walker_turn  # noqa: E402
 from pare_opt_x86_ext.machine import I, M  # noqa: E402
 
 # What was timed for the passes that do one thing at a time holds here too
@@ -110,15 +111,17 @@ def tried(turn, again=False):
 
 def price(turn, steps, spec, codes, again=False, contract=None):
     """What the arbiter wants to know. `contract`: that of the loop, which says whether it runs a function"""
-    lanes, asks, folds = spec["lanes"], sum(bool(ask) for k in ("apart", "beside") for *_, ask in turn.d[k]), len(turn.folds)
+    lanes, asks, ordered = spec["lanes"], sum(bool(ask) for k in ("apart", "beside") for *_, ask in turn.d[k]), sum(f["op"] in walker_turn.ORDERED for f in turn.folds)
     short = APART * asks + 2 * len(turn.d["count"])  # to find out that there are too few turns
-    entry = LANES_ENTRY + short + folds * (2 + 4 * math.ceil(math.log2(lanes)))  # a fold begins with its identity, and in the end all lanes go into one
+    entry = LANES_ENTRY + short + (len(turn.folds) - ordered) * (2 + 4 * math.ceil(math.log2(lanes))) + ordered  # a fold begins with its identity, and in the end all lanes go into one
     block, stack = measured(codes[spec["name"]], spec, walker_proofs.pointers(turn, spec))
     block += LATCH + PAGE * len(turn.d["asks"])
     block += sum(CURSOR + dynout_planner.spent(codes[n], (R.RDI, R.RSI, R.RDX), R.RDI) for n in spec["units"]) * len(turn.moved)
     size = round((block + entry) * BYTES_PER_INSTRUCTION)
     more = besides(turn, contract, stack)
     each = block_cost(steps, block / lanes, lanes, **more)[1] + LOOK * len(turn.looks)
+    if ordered:
+        each = max(each, more.get("slp_uops", steps) * reduce_planner.waiting(turn, each))
     first = CostVector(steps, each, entry, 0, 0, size, False, **more)
     least = max(16, 2 * lanes + turn.ahead + 1, 2 * first.breakeven, TRIAL if tried(turn, again) else 0)
     return CostVector(steps, each, entry, 0, least, size, False, short_exit_uops=short, **more)
@@ -296,6 +299,8 @@ def make(contracts, survey, workers=None, only=None, force=None, summaries=None,
         proof = hashlib.sha256(json.dumps(more, sort_keys=True).encode()).hexdigest()
         evidence[proof] = more
         params = {"lanes": spec["lanes"], "turn_sha256": x["turn"], "min": c.min_turns, "walker": walker_turn.VERSION, "again": int(row["again"])}
+        if any(f["op"] in walker_turn.ORDERED for f in t.folds):
+            params["fp_ordered"] = True
         candidates.append(OptCandidate("evis_vec", "lanes", more["module"], x["function"], HOOK[hook], m["functions"][x["function"]], x["header"], row["turn_proof"]["region"], row["turn_proof"]["contract"],
                                        params, c, proof, more, loops.facts(x["function"], hook, x["header"], data_exit=row["usual"])))  # a panic is an error, not the usual end of a loop
     candidates.sort(key=lambda c: (c.function, c.header_block))

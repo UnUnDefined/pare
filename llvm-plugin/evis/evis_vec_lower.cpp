@@ -275,9 +275,47 @@ Value *foldAll(IR &B, ReduceOp K, Value *Lanes, Value *Init) {
   return B.CreateBitCast(anyOrder(B.CreateFAddReduce(B.CreateBitCast(Init, realsLike(B, Init->getType())), B.CreateBitCast(Lanes, realsLike(B, Lanes->getType())))), Init->getType());
 }
 
+// Sums in the order of the loop: Acc = ((Acc op lane 0) op lane 1) .. , each step as the program does it. `llvm.vector.reduce.fadd` without a flag says just that, and Reassociate does not
+// change the places of its two numbers, as it does with `fadd`: of two NaNs the processor hands on the first one. The code generator may still change them, here as in the loop of the
+// program. A sample in which it did is not proved.
+struct OrderedSum {
+  ReduceOp K;
+  Value *Acc, *Lanes, *Mask; // Mask, or null: a turn that does not count leaves Acc as it is
+
+  bool whole() const { return K != FSubOrdered && !Mask; } // one instruction of LLVM does all lanes
+  Value *steps(IR &B, Value *Of) const { return K == FMulOrdered ? B.CreateFMulReduce(Acc, Of) : B.CreateFAddReduce(Acc, Of); }
+  void step(IR &B, unsigned I) {
+    Value *Next = K == FSubOrdered ? B.CreateFSub(Acc, B.CreateExtractElement(Lanes, I)) : steps(B, B.CreateShuffleVector(Lanes, ArrayRef<int>{int(I)}));
+    if (Mask) { // Chosen in a vector register: between two numbers LLVM makes a jump. To add -0.0 in such a turn would be cheaper, but makes a quiet NaN of a signaling one
+      const unsigned Size = Acc->getType()->getPrimitiveSizeInBits(), Many = 128 / Size; // of one register
+      SmallVector<int, 4> Mine(Many, PoisonMaskElem);
+      Mine[0] = int(I);
+      auto InFront = [&](Value *X) { return B.CreateInsertElement(PoisonValue::get(FixedVectorType::get(Acc->getType(), Many)), X, uint64_t(0)); };
+      Next = B.CreateExtractElement(B.CreateIntrinsic(Size == 32 ? Intrinsic::x86_sse41_blendvps : Intrinsic::x86_sse41_blendvpd, ArrayRef<Type *>(), {InFront(Acc), InFront(Next), B.CreateShuffleVector(Mask, Mine)}), uint64_t(0));
+    }
+    Acc = Next;
+  }
+};
+
+// All sums of a block that keep their order. Several of them go lane by lane, so that a lane which more than one needs is not kept in a register until the last sum gets there.
+void inOrder(IR &B, MutableArrayRef<OrderedSum> Sums, unsigned W) {
+  for (OrderedSum &X : Sums) {
+    X.Lanes = B.CreateBitCast(X.Lanes, realsLike(B, X.Lanes->getType()));
+    if (X.Mask)
+      X.Mask = B.CreateBitCast(B.CreateSExt(X.Mask, vec(B, W, X.Acc->getType()->getPrimitiveSizeInBits())), X.Lanes->getType());
+  }
+  if (Sums.size() == 1 && Sums[0].whole()) {
+    Sums[0].Acc = Sums[0].steps(B, Sums[0].Lanes);
+    return;
+  }
+  for (unsigned I = 0; I < W; ++I)
+    for (OrderedSum &X : Sums)
+      X.step(B, I);
+}
+
 // -- a block --------------------------------------------------------------------------------------------------------------------------------
 
-struct Carry { // from block to block: the sums, W lanes of each, and for each of the masks how many turns have kept something
+struct Carry { // from block to block: the sums, W lanes of each or, with `StrictOrder`, one number, and for each of the masks how many turns have kept something
   SmallVector<Value *, 4> Acc;
   SmallVector<Value *, 2> Kept;
 };
@@ -289,12 +327,19 @@ const char *refusal(const WholeTurn &P, unsigned W) {
   for (const StorePlan &X : P.SideEffects)
     if (X.Cursor >= 0 && X.Val->W != 8 && X.Val->W != 16 && X.Val->W != 32)
       return "a filter of elements of another size than 1, 2 or 4 bytes";
+  unsigned Ordered = 0;
   for (const ReductionPlan &X : P.Folds) {
     if (X.Width != 8 && X.Width != 16 && X.Width != 32 && X.Width != 64)
       return "a sum of an odd width";
     if (X.Width * W > 1024)
       return "a sum that is too wide for so many lanes";
+    if (X.StrictOrder) // the steps in order take as long for any number of lanes
+      Ordered = std::max(Ordered, X.Width * W);
   }
+  if (Ordered && Ordered < 256)
+    return "a sum in the order of the loop, and lanes that do not fill a register";
+  if (Ordered > 512)
+    return "a sum in the order of the loop, which gains nothing from so many lanes";
   for (const StreamPlan &X : P.Streams)
     if (X.Page) {
       PageBounds Block = *X.Page;
@@ -520,7 +565,7 @@ struct Lanes {
   // COMPUTE, COMMIT, FOLD, for turns that all take place. False: `Why`.
   bool act(const Carry &In, Carry &Out) {
     Acting = true;
-    SmallVector<Value *, 8> Values, Each;
+    SmallVector<Value *, 8> Values, Each, Counts;
     SmallVector<SmallVector<Value *, 4>, 2> Bits;
     for (const StorePlan &X : P.SideEffects)
       Values.push_back(get(X.Val));
@@ -530,7 +575,8 @@ struct Lanes {
     }
     for (const ReductionPlan &X : P.Folds) {
       Value *V = get(X.Lane), *M = X.Mask ? get(X.Mask) : nullptr;
-      if (V && M)
+      Counts.push_back(M);
+      if (V && M && !X.StrictOrder)
         V = B.CreateSelect(M, V, ConstantInt::get(V->getType(), neutral(X.Op, X.Width)));
       Each.push_back(X.Mask && !M ? nullptr : V);
     }
@@ -570,8 +616,14 @@ struct Lanes {
       } else if (!Out.Kept[M]) // nothing is stored there, but the cursor moves
         Out.Kept[M] = B.CreateAdd(In.Kept[M], Bits[M][0]);
 
+    SmallVector<OrderedSum, 4> Sums;
     for (unsigned I = 0; I < P.Folds.size(); ++I)
-      Out.Acc.push_back(combine(B, P.Folds[I].Op, In.Acc[I], Each[I]));
+      if (P.Folds[I].StrictOrder)
+        Sums.push_back({P.Folds[I].Op, In.Acc[I], Each[I], Counts[I]});
+    inOrder(B, Sums, W);
+    const OrderedSum *Done = Sums.begin();
+    for (unsigned I = 0; I < P.Folds.size(); ++I)
+      Out.Acc.push_back(P.Folds[I].StrictOrder ? (Done++)->Acc : combine(B, P.Folds[I].Op, In.Acc[I], Each[I]));
     return true;
   }
 };
@@ -768,6 +820,8 @@ Function *sample(Module &K, const Function &Like, Type *Result, ArrayRef<Type *>
   return F;
 }
 int64_t whole32(uint64_t Bytes) { return int64_t(alignTo(Bytes, 32)); }
+Type *carried(IR &B, const ReductionPlan &X, unsigned W) { return X.StrictOrder ? realsLike(B, B.getIntNTy(X.Width)) : vec(B, W, X.Width); } // from block to block
+int64_t spanOf(const ReductionPlan &X, unsigned W) { return whole32((X.StrictOrder ? 1 : W) * X.Width / 8); } // of `carried` in the memory of a sample
 
 } // namespace
 
@@ -817,8 +871,11 @@ json::Value sampleBlock(Module &K, const Function &Like, Terms &T, const WholeTu
   int64_t Size = 0;
   for (const ReductionPlan &X : P.Folds) {
     At.push_back(Size);
-    In.Acc.push_back(Setup.CreateAlignedLoad(vec(Setup, W, X.Width), bytesAt(Setup, Arg("acc_in"), Size), Align(1)));
-    Size += whole32(W * X.Width / 8);
+    In.Acc.push_back(Setup.CreateAlignedLoad(carried(Setup, X, W), bytesAt(Setup, Arg("acc_in"), Size), Align(1)));
+    // In the loop this number is in a register. Here LLVM would add it straight from memory, and changes the places of the two numbers for that. So somebody else has to need it too.
+    if (X.StrictOrder)
+      Setup.CreateAlignedStore(In.Acc.back(), bytesAt(Setup, Arg("acc_out"), Size), Align(1), /*isVolatile=*/true);
+    Size += spanOf(X, W);
   }
   for (unsigned I = 0; I < P.Masks.size(); ++I)
     In.Kept.push_back(Setup.CreateAlignedLoad(Setup.getInt64Ty(), bytesAt(Setup, Arg("kept_in"), 8 * I), Align(1)));
@@ -852,7 +909,7 @@ json::Value sampleBlock(Module &K, const Function &Like, Terms &T, const WholeTu
   return json::Object{{"name", Name}, {"lanes", int64_t(W)}, {"numbers", std::move(Nums)}, {"args", json::Array(Args)}, {"asks", std::move(Asks)}};
 }
 
-// Behind the fast loop: the lanes of every sum, and what it began with, are one number.
+// Behind the fast loop: the lanes of every sum, and what it began with, are one number. One in the order of the loop is that number already, and began with it.
 json::Value sampleFold(Module &K, const Function &Like, const WholeTurn &P, unsigned W, const std::string &Name) {
   if (P.Folds.empty())
     return nullptr;
@@ -864,10 +921,11 @@ json::Value sampleFold(Module &K, const Function &Like, const WholeTurn &P, unsi
   int64_t At = 0;
   for (unsigned I = 0; I < P.Folds.size(); ++I) {
     const ReductionPlan &X = P.Folds[I];
-    Value *Acc = B.CreateAlignedLoad(vec(B, W, X.Width), bytesAt(B, F->getArg(0), At), Align(1));
-    Value *Init = B.CreateAlignedLoad(B.getIntNTy(X.Width), bytesAt(B, F->getArg(1), int64_t(8 * I)), Align(1));
-    B.CreateAlignedStore(foldAll(B, X.Op, Acc, Init), bytesAt(B, F->getArg(2), int64_t(8 * I)), Align(1));
-    At += whole32(W * X.Width / 8);
+    Value *Acc = B.CreateAlignedLoad(carried(B, X, W), bytesAt(B, F->getArg(0), At), Align(1));
+    if (!X.StrictOrder)
+      Acc = foldAll(B, X.Op, Acc, B.CreateAlignedLoad(B.getIntNTy(X.Width), bytesAt(B, F->getArg(1), int64_t(8 * I)), Align(1)));
+    B.CreateAlignedStore(Acc, bytesAt(B, F->getArg(2), int64_t(8 * I)), Align(1));
+    At += spanOf(X, W);
   }
   B.CreateRetVoid();
   return Name;
@@ -1317,9 +1375,13 @@ bool lowerWhole(LoopSite &Site, const LoweringEntry &E, Terms &T, const WholeTur
   PHINode *K = V.CreatePHI(I64, 2, "evis.k"), *Balance = nullptr, *Settled = nullptr; // Settled: what was kept when the account was settled
   K->addIncoming(Zero, Enter);
   Carry In, Next;
-  for (const ReductionPlan &X : P.Folds) {
-    PHINode *Q = V.CreatePHI(vec(V, W, X.Width), 2, "evis.acc");
-    Q->addIncoming(ConstantInt::get(Q->getType(), neutral(X.Op, X.Width)), Enter);
+  for (unsigned I = 0; I < P.Folds.size(); ++I) {
+    const ReductionPlan &X = P.Folds[I];
+    PHINode *Q = V.CreatePHI(carried(V, X, W), 2, "evis.acc");
+    if (X.StrictOrder) // goes on where the program is
+      Q->addIncoming(Setup.CreateBitCast(Fix(find_if(P.Slots, [&](const WholeTurn::Slot &Y) { return Y.Fold == int(I); })->First), Q->getType()), Enter);
+    else
+      Q->addIncoming(ConstantInt::get(Q->getType(), neutral(X.Op, X.Width)), Enter);
     In.Acc.push_back(Q);
   }
   for (unsigned I = 0; I < P.Masks.size(); ++I) {
@@ -1449,7 +1511,9 @@ bool lowerWhole(LoopSite &Site, const LoweringEntry &E, Terms &T, const WholeTur
       Value *Kept = Final.Kept[P.MaskOfCursor[unsigned(S.Cursor)]];
       const int64_t Unit = P.Cursors[unsigned(S.Cursor)].Unit;
       Is = Ty->isPointerTy() ? movedOn(B, Fin.ptr(S.First), Kept, Unit) : B.CreateTrunc(movedOn(B, B.CreateZExt(Fin(S.First), I64), Kept, Unit), Ty);
-    } else if (S.Fold >= 0)
+    } else if (S.Fold >= 0 && P.Folds[unsigned(S.Fold)].StrictOrder)
+      Is = Final.Acc[unsigned(S.Fold)];
+    else if (S.Fold >= 0)
       Is = foldAll(B, P.Folds[unsigned(S.Fold)].Op, Final.Acc[unsigned(S.Fold)], Fin(S.First));
     else
       Is = Ty->isPointerTy() ? Fin.ptr(S.Now) : Fin(S.Now);

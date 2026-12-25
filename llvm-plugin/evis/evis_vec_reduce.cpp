@@ -9,7 +9,8 @@
 // reduction if a turn makes op(phi, X) of it, on all ways or on some of them (then the others contribute the number that changes nothing), and
 // if nothing else in the turn looks at any reduction: no address, no stored value, no condition, no other phi. Loops that also write are fine.
 //
-// NEVER: floating point, because the order of additions decides how they are rounded (ReduceOp::FAddReassoc); and a loop that data can end,
+// NEVER: floating point, because the order of additions decides how they are rounded (ReduceOp::FAddReassoc). Here every lane has a sum of its own, and the formulas are
+// `LeanTerms`, which know no such numbers. evis_vec_walker.cpp takes these loops and keeps the order (FAddOrdered). And a loop that data can end,
 // because a turn cannot be taken back.
 //
 // WHY IT MAY BE BELIEVED. A plan names the turn by its hash, and the turn is derived again here. tools/pare_opt_x86_ext/reduce_proofs.py proves with
