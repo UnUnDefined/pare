@@ -13,6 +13,7 @@ The first run compiles six Train crates into target/x86-audit (cargo -j2). At mo
 minutes; classes or single tests can be named to run less.
 """
 import collections
+import ctypes
 import sys
 import unittest
 from pathlib import Path
@@ -212,15 +213,17 @@ class Isa(unittest.TestCase):
 # -- preconditions ---------------------------------------------------------------------------------------------------
 
 LOOPS = """
-#[no_mangle] pub fn add(d: &mut [u64], s: &[u64]) -> bool { let mut c = false; for (x, y) in d.iter_mut().zip(s) { let (a, p) = x.overflowing_add(*y); let (b, q) = a.overflowing_add(c as u64); *x = b; c = p | q; } c }
-#[no_mangle] pub unsafe fn add_onto_itself(p: *mut u64, n: usize) -> bool { if n < 4 { return false } let mut c = false;
-    for i in 0..n { let (a, u) = (*p.add(i + 2)).overflowing_add(*p.add(i)); let (b, v) = a.overflowing_add(c as u64); *p.add(i + 2) = b; c = u | v; } c }
-#[no_mangle] pub unsafe fn add_every_other(d: *mut u64, s: *const u64, n: usize) -> bool { let mut c = false;
-    for i in 0..n { let (a, u) = (*d.add(2 * i)).overflowing_add(*s.add(2 * i)); let (b, v) = a.overflowing_add(c as u64); *d.add(2 * i) = b; c = u | v; } c }
+#[no_mangle] pub fn mac(d: &mut [u64], s: &[u64], m: u64) -> u64 { let mut c = 0; for (x, y) in d.iter_mut().zip(s) { let t = *y as u128 * m as u128 + *x as u128 + c as u128; *x = t as u64; c = (t >> 64) as u64; } c }
+#[no_mangle] pub unsafe fn mac_onto_itself(p: *mut u64, n: usize, m: u64) -> u64 { if n < 4 { return 0 } let mut c = 0;
+    for i in 0..n { let t = *p.add(i) as u128 * m as u128 + *p.add(i + 2) as u128 + c as u128; *p.add(i + 2) = t as u64; c = (t >> 64) as u64; } c }
+#[no_mangle] pub unsafe fn mac_every_other(d: *mut u64, s: *const u64, n: usize, m: u64) -> u64 { let mut c = 0;
+    for i in 0..n { let t = *s.add(2 * i) as u128 * m as u128 + *d.add(2 * i) as u128 + c as u128; *d.add(2 * i) = t as u64; c = (t >> 64) as u64; } c }
+#[no_mangle] pub unsafe fn mac_somewhere(d: *mut u64, s: *const u64, n: usize, m: u64) -> u64 { let mut c = 0;
+    for i in 0..n { let t = *s.add(i) as u128 * m as u128 + *d.add(i) as u128 + c as u128; *d.add(i) = t as u64; c = (t >> 64) as u64; } c }
 #[no_mangle] pub unsafe fn shift_by_four(p: *mut u8, n: usize) { if n < 4 { return } for i in 0..n { let v = (p.add(8 * i) as *const u64).read_unaligned(); (p.add(8 * i + 4) as *mut u64).write_unaligned(v) } }
 #[no_mangle] pub fn find(p: &[u8; 1000]) -> usize { let mut i = 0; while i < 1000 && p[i] != 0 && p[i] != 10 { i += 1 } i }
 """
-SUM = dict(operation="x + y + carry", limb_bits=64, direction="up", stops_when_carry_is_zero=False)
+SUM = dict(operation="y + x * m + carry", limb_bits=64, direction="up", stops_when_carry_is_zero=False)
 
 
 class Preconditions(unittest.TestCase):
@@ -244,15 +247,33 @@ class Preconditions(unittest.TestCase):
         return {n.status for n in found}
 
     def test_limbs(self):
-        """num-bigint: every hypothesis of the theorem follows, but that the buffers do not overlap needs a test."""
-        c, m, a = self.real("num-bigint", "limbs", "AddAssign", operation="x + y + carry")
+        """num-bigint: every hypothesis of the proof follows, and the kernel does what the loop does."""
+        c, m, a = self.real("num-bigint", "limbs", "montgomery", operation="y + x * m + carry")
         self.assertTrue(a.fits(), a.needs)
-        for part in ("8-aligned", "2^47", "writable", "readable", "carry is 0 or 1"):
+        for part in ("2^47", "writable", "readable"):
             self.assertEqual(self.status(a, part), {P.PROVED}, part)
-        self.assertEqual([n.name for n in a.guards() if not n.name.startswith("the processor")], ["dst <= src or src + 8 * len <= dst"])
+        self.assertEqual([n.name for n in a.guards() if not n.name.startswith("the processor")], [])
         compared, differ = P.rehearse(c, m, a, 40)
         self.assertGreater(compared, 20)
         self.assertEqual(differ, 0)
+
+    def test_limbs_that_may_overlap(self):
+        """With two plain pointers it needs a test. One limb apart the loop reads what it has just written, and the kernel has read it before."""
+        c = self.written["mac_somewhere"]
+        m = recognize.recognize(c)
+        a = P.audit(c, m)
+        self.assertTrue(a.fits(), a.needs)
+        self.assertEqual([n.name for n in a.guards() if not n.name.startswith("the processor")], ["dst == src or the two are apart"])
+        compared, differ = P.rehearse(c, m, a, 40)
+        self.assertGreater(compared, 20)
+        self.assertEqual(differ, 0)
+        words, run = (ctypes.c_uint64 * 33)(*range(3, 36)), P._machine(a, m)
+        want, carry = list(words), 0
+        for i in range(32):
+            t = want[i] * 7 + want[i + 1] + carry
+            want[i + 1], carry = t % 2**64, t >> 64
+        run({"src": ctypes.addressof(words), "dst": ctypes.addressof(words) + 8, "factor": 7, "carry": 0}, 32)
+        self.assertNotEqual(list(words), want)
 
     def test_limbs_with_another_operation(self):
         _, _, a = self.real("num-bigint", "limbs", "sub2", operation="x - y - borrow")
@@ -260,21 +281,19 @@ class Preconditions(unittest.TestCase):
         self.assertFalse(a.fits())
 
     def test_search(self):
-        """httparse: nobody says that the bytes after the one that is found can be read. The kernel does read them."""
+        """httparse: nobody says that the bytes after the one that is found can be read. The kernel does not need them."""
         c, m, a = self.real("httparse", "scan", "parse_headers_iter")
-        self.assertFalse(a.fits())
-        self.assertEqual(self.status(a, "[ptr, ptr + len) is readable"), {P.MISSING})
-        compared, differ = P.rehearse(c, m, a, 40)  # the result would be right
+        self.assertTrue(a.fits(), a.needs)
+        compared, differ = P.rehearse(c, m, a, 40)
         self.assertGreater(compared, 20)
         self.assertEqual(differ, 0)
-        self.assertEqual(P.faults_past_the_end(a, m), B.signal.SIGSEGV)  # but it crashes where the loop does not
+        self.assertEqual(P.faults_past_the_end(a, m), 0)
 
     def test_search_in_an_array(self):
-        """The same with a size that LLVM knows."""
         c = self.written["find"]
         a = P.audit(c)
-        self.assertEqual(self.status(a, "[ptr, ptr + len) is readable"), {P.PROVED}, a.needs)
-        self.assertTrue(a.fits())
+        self.assertTrue(a.fits(), a.needs)
+        self.assertEqual(P.rehearse(c, recognize.recognize(c), a, 40)[1], 0)
 
     def test_crc(self):
         c, m, a = self.real("crc32fast", "crc", "update_fast_16", bytes_per_iteration=16)
@@ -297,22 +316,21 @@ class Preconditions(unittest.TestCase):
         self.assertGreater(differ, 3)
 
     def test_buffers_known_to_be_apart(self):
-        a = P.audit(self.written["add"])
-        self.assertEqual(self.status(a, "dst <= src"), {P.LLVM}, a.needs)
+        a = P.audit(self.written["mac"])
+        self.assertEqual(self.status(a, "dst == src"), {P.LLVM}, a.needs)
         self.assertTrue(a.fits())
 
     def test_overlapping_buffers_are_refused(self):
-        c = self.written["add_onto_itself"]  # `recognize` does not know this shape of the carry, so the family is given
-        a = P.audit(c, recognize.Match("limbs", SUM))
+        a = P.audit(self.written["mac_onto_itself"], recognize.Match("limbs", SUM))
         self.assertFalse(a.computes)
-        self.assertEqual(self.status(a, "dst <= src"), {P.NEVER}, a.needs)
+        self.assertEqual(self.status(a, "dst == src"), {P.NEVER}, a.needs)
         self.assertFalse(a.fits())
         a = P.audit(self.written["shift_by_four"])  # eight bytes at a time, four bytes apart
         self.assertEqual(self.status(a, "as if byte by byte"), {P.NEVER}, a.needs)
         self.assertFalse(a.fits())
 
     def test_another_stride_is_refused(self):
-        c = self.written["add_every_other"]
+        c = self.written["mac_every_other"]
         self.assertIsNone(recognize.recognize(c))  # not limbs side by side, so no kernel is considered
         a = P.audit(c, recognize.Match("limbs", SUM))  # and if somebody claimed that they are
         self.assertIn("16 bytes apart", a.computes)

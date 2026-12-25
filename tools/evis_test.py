@@ -87,7 +87,6 @@ FAST = {
     "test_pare_crc64_wd": ("Definition",),
     "test_pare_float_laws": ("Encoders",),
     "test_pare_independent_smt": None,
-    "test_pare_math_ir_rewrite": ("MathIrSoundness",),
     "test_pare_mixers_varlen": None,
     "test_pare_opt_hints": ("NothingAsked", "BothLayers", "Layouts"),
     "test_pare_opt_parsers": None,
@@ -100,11 +99,7 @@ FAST = {
     "test_pare_std_summaries": None,
     "test_pare_thinlto": None,
     "test_pare_x86_audit": None,
-    "test_pare_x86_codec_opt": ("Tables", "Hygiene", "Model"),
     "test_pare_x86_core": ("Structure", "Features", "Strings", "Elf", "Solver"),
-    "test_pare_x86_loopsynth": ("TestDetectorAndFeatureGating", "TestQueryWorker"),
-    "test_pare_x86_math_synth": ("TestGroupAGf2AndSymbolicExtraction", "TestGroupBIrLifters"),
-    "test_pare_x86_model_engine": None,
 }
 
 

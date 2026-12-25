@@ -352,7 +352,7 @@ def spoiled(case, claims):
 
 def against_model(cases, specs, count=2, seed=0, core=True, timeout=280):
     """({case: None or what AnTT said}, {case: was the spoiled claim refused as it should?}, AnTT's own result)."""
-    from pare_x86_model_engine.antt_runner import run_antt_project
+    from pare_x86_core.antt_runner import run_antt_project
     names = {f"Case{i}": c for i, c in enumerate(cases)}
     claims = {m: claims_for(c, specs, count, seed) for m, c in names.items()}
     good = run_antt_project("PareIsaAudit", {m: module(c, claims[m]) for m, c in names.items()}, verify_core=core, jobs=1, timeout=timeout)

@@ -105,10 +105,7 @@ Measured on an Intel Core i9-14900K under WSL2, pinned to one CPU, with `-C opt-
 | Path | What is there |
 |---|---|
 | `src/bin/pare-llvm.rs`, `src/bin/llvm/`, `src/bin/common/` | check, print and compile LLVM IR with rustc's own `libLLVM` |
-| `tools/pare_x86_loopsynth/` | 64-bit carry chains and ASCII scans |
-| `tools/pare_x86_math_synth/` | CRC-32 with any polynomial, borrow chains, 32-bit limbs, dot products |
-| `tools/pare_x86_codec_opt/` | LZ77 match copies, and copy or fill loops with a CRC |
-| `tools/pare_x86_model_engine/` | Tier A theorems over `x86-model` |
+| `tools/pare_x86_core/` | what x86-64 instructions mean, proofs by induction with both solvers, the runner for AnTT |
 | `tools/kernel.py` | reads a linked kernel's bytes out of an ELF file |
 | `tools/test_*.py` | tests, named after what they test. `*_e2e` suites build and run real Rust |
 | `docs/` | the Tier A theorem, two audits and reports |

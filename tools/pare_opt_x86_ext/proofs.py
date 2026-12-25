@@ -133,7 +133,7 @@ def _code():
     the parsers, with a copy of the proofs of pare_opt_x86."""
     tools, h = ROOT / "tools", hashlib.sha256()
     older = [tools / f"{d}/{f}.py" for d, fs in (("pare_opt_x86", ("proofs", "kernels")), ("pare_opt_parsers", ("proofs", "kernels", "prefix_xor"))) for f in fs]
-    for f in sorted({tools / "pare_alive2/noundef_gate.py", *HERE, *older, *(f for d in ("evis_contract", "pare_contract", "pare_x86_audit", "pare_x86_core", "pare_x86_codec_opt", "pare_x86_math_synth") for f in (tools / d).glob("*.py"))}):
+    for f in sorted({tools / "pare_alive2/noundef_gate.py", *HERE, *older, *(f for d in ("evis_contract", "pare_contract", "pare_x86_audit", "pare_x86_core") for f in (tools / d).glob("*.py"))}):
         h.update(f"{f.relative_to(tools)} {hashlib.sha256(f.read_bytes()).hexdigest()}\n".encode())
     return h.hexdigest()
 
@@ -946,20 +946,20 @@ def page(text, spec):
 
 def _copy_kernel():
     """(the kernel, its machine code, the files that prove it). `kCopy` in the plugin has to be this very kernel."""
-    from pare_x86_codec_opt import lz77_synth, smt_verify
-    kernel = lz77_synth.synth_lz77_copy_avx2()
+    from pare_x86_core import lz77_copy, lz77_proof
+    kernel = lz77_copy.synth_lz77_copy_avx2()
     code, _ = elf.assemble("copy", kernels.copy_text())
     require(code == kernel.code_bytes, "kCopy is not the kernel that synth_lz77_copy_avx2 makes")
-    return kernel, code, (Path(smt_verify.__file__), Path(lz77_synth.__file__))
+    return kernel, code, (Path(lz77_proof.__file__), Path(lz77_copy.__file__))
 
 
 def copy_part(what):
-    """`kCopy` is the kernel of `pare_x86_codec_opt`, and that one is proved by induction for all lengths: for each distance below 32 by
+    """`kCopy` is the kernel of `pare_x86_core/lz77_copy.py`, and that one is proved by induction for all lengths: for each distance below 32 by
     itself, and for all others together ("far"). "cases": there are no other distances."""
-    from pare_x86_codec_opt import smt_verify
+    from pare_x86_core import lz77_proof
     kernel, code, files = _copy_kernel()
     task = ("cases", kernel, None, ()) if what == "cases" else ("inductive", kernel, None if what == "far" else what, ())
-    return remembered(f"copy {what}", hashlib.sha256(code).hexdigest(), lambda: solver.conclude(f"copy {what}", lambda: smt_verify.build_queries([task], 1), {}, budget_ms=120000), files)
+    return remembered(f"copy {what}", hashlib.sha256(code).hexdigest(), lambda: solver.conclude(f"copy {what}", lambda: lz77_proof.build_queries([task], 1), {}, budget_ms=120000), files)
 
 
 COPY = (*range(1, 16), "far", *range(16, 32), 0, "cases")  # the longest first, so that no process is left with one of them in the end

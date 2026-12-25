@@ -286,7 +286,7 @@ def model_says(lines, label, count=2, seed=0, timeout=280, aim=lambda state, lin
     """The same for any lines of assembly over the registers above. `aim` may change what state k of a line holds."""
     from pare_x86_audit import isa_x86model_check as formal_check
     from pare_x86_core import model_check
-    from pare_x86_model_engine.antt_runner import run_antt_project
+    from pare_x86_core.antt_runner import run_antt_project
     cases = [formal_check.Case(x, formal_check.SINGLE, [y.strip() for y in x.split(";")], [], []) for x in lines]
     cpu, good, bad = model_check.Machine(), {}, {}
     try:

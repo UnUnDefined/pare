@@ -14,7 +14,7 @@ caller or guessed here (`Stream` carries over whatever register still holds an
 expression of the arguments): a wrong one cannot be established.
 
     Bounded        a whole run at concrete sizes, for kernels without an induction
-    Induction      the cut-point driver; `pare_x86_codec_opt` builds LZ77 on it directly
+    Induction      the cut-point driver; `lz77_proof` builds LZ77 on it directly
     Stream         loops that walk memory regions front to back in step with a counter
     LimbProof      multi-limb add, subtract and multiply-accumulate, for all lengths
     CrcProof       CRC kernels that fold with carry-less multiplication, for all lengths

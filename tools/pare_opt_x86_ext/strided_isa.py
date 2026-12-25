@@ -269,7 +269,7 @@ def against_model(lines=None, per_module=8, seed=0, timeout=560, verify_core=Tru
     the 48 forms with repeated registers: x86-model has to raise #UD. And one wrong bit for each kind of claim, which it has to refuse.
     {"agree": how many, "ud": how many, "errors": {module: text}, "refused": [bool], "axioms": text}"""
     from pare_x86_core import model_check
-    from pare_x86_model_engine.antt_runner import run_antt_project
+    from pare_x86_core.antt_runner import run_antt_project
     if lines is None:
         lines = [encode(form(code, size, index, scale, (0, 24, -40)[k % 3])) for k, (code, size, index) in enumerate(codes()) for scale in (1, 2, 4, 8)]
     rng, cpu = random.Random(f"model:{seed}"), model_check.Machine()

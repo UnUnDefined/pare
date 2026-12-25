@@ -138,7 +138,7 @@ def stores_against_model(stores=STORES, seed=0, timeout=280):
     """({line: None or the complaint}, {line: were a wrong byte and a byte too many refused}). The processor stores into a page full of other bytes;
     what has changed there is the claim."""
     from pare_x86_core import model_check
-    from pare_x86_model_engine.antt_runner import run_antt_project
+    from pare_x86_core.antt_runner import run_antt_project
     cpu, rng, good, bad = model_check.Machine(), random.Random(f"stores:{seed}"), {}, {}
     try:
         for n, line in enumerate(stores):
