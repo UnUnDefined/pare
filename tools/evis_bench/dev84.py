@@ -29,8 +29,8 @@ more than 1 is better. A result that differs from the plain one in a single bit 
                      instructions of this processor. A plan of such a run is good for later runs without it
     --mode final     the alignment that users get, 24 orders, processor 0, and it waits for a quiet machine. Leaves nothing out, as with --force-all
     --workers N      compilers and Callgrinds at once (EVIS_WORKERS, else 1). Both use 6 at most, the clock always runs alone. Planners share them: only plans
-                     that are missing get any, and the split that takes longest starts first. When all splits fit side by side they share evenly (2, 2, 2 of six)
-                     unless the longest takes at least twice as long as the shortest (3, 2, 1). Else each planner has two or more. The two builds of a split are planned one after the other: what was found out about a loop
+                     that are missing get any, and the split that takes longest starts first. When all splits fit side by side they share by measured work
+                     (3, 2, 1 of six for train, val, val2). Queued splits start with at least two workers when possible. The two builds of a split are planned one after the other: what was found out about a loop
                      in the first one is not asked again in the second. When a split is done, its workers go to the next planner that starts, so the last one has them all
     --lto off|thin|fat    link-time optimization for both programs, `prev` and `newest` (off). With `fat` the whole split becomes one module, so a loop sees functions of
                      other crates, and the plugin works in the link. A planner cannot be shown a part of that: with the step `plan`, --only, --profile and --tier
@@ -82,7 +82,7 @@ SMOKE15 = {
 }
 MOST_COMPILERS = 6  # whatever --workers says. The gate for the processors of this machine gives nobody more
 SECONDS = {"val": 58, "train": 25, "val2": 22}  # what one compiler needs for each split. Only says who starts first
-PLANNING = {"train": 550, "val2": 400, "val": 330}  # measured planning weights (s) without a warm cache. Also only for the order and balance
+PLANNING = {"train": 700, "val": 555, "val2": 390}  # post-P18/P19a cold planning weights, in seconds
 CLOCK = {  # rounds per order, orders at least and at most, seconds of work per process
     "dev": {"flavour": "wall64", "least": 4, "most": 6, "rounds": 5, "target": 0.015, "seconds": 0.01},
     "final": {"flavour": "wall", "least": 24, "most": 24, "rounds": 7, "target": 0.0, "seconds": 0.02},
@@ -137,19 +137,22 @@ def choose(splits, only=(), profile=None, tier=()):
 
 
 def shares(jobs, workers, weights=None):
-    """Workers for each planner of those that start side by side, if `jobs` plans are missing. Two for each if possible, and never more than `workers` in all.
-    `weights`: how long each of the jobs takes, in their order. Every worker beyond the two goes to the one that has the most work per worker.
-
-    If that leaves all with the same number and the longest job takes at least twice as long as the shortest, the longest gets one worker of the shortest:
-    3, 2, 1 instead of 2, 2, 2. Otherwise the even split stays, so a medium split is not starved on a single worker. Not if there are only two for each of two,
-    nor if more jobs wait for their turn: those would come into a place with a single worker."""
+    """Start chains with two workers when possible, then balance work per
+    worker. In an even split, lend one worker to the longest chain if it
+    takes twice as long, or the shortest chain is further from every other
+    chain than they are from each other. Keep queued starts at two.
+    """
+    if not jobs:
+        return []
     side = min(jobs, max(1, workers // 2))
     out = [min(2, workers)] * side
     for _ in range(workers - sum(out)):
         out[max(range(side), key=lambda i: (weights[i] if weights else 1) / out[i])] += 1
-    if weights and side == jobs and workers > 4 and len(set(out)) == 1 and len(set(weights)) > 1 and max(weights) >= 2 * min(weights):
-        out[max(range(side), key=lambda i: weights[i])] += 1
-        out[min(reversed(range(side)), key=lambda i: weights[i])] -= 1
+    if weights and side == jobs and jobs > 1 and workers > 4 and len(set(out)) == 1:
+        light, *middle, heavy = sorted(weights)
+        if heavy > light and (heavy >= 2 * light or middle and middle[0] - light > heavy - middle[0]):
+            out[max(range(side), key=lambda i: weights[i])] += 1
+            out[min(reversed(range(side)), key=lambda i: weights[i])] -= 1
     return out
 
 

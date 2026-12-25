@@ -2,11 +2,12 @@
 """One gate for the processors that all agents on this machine share, version 2: a fair queue.
 
     evis_slot.py [--slots N] [--] CMD ...          wait for N slots (default 1), run CMD, give them back
+    evis_slot.py --fast [--slots 1|2] -- CMD ...   short normal job (45 s at most), may backfill while an exclusive waiter drains long jobs
     evis_slot.py --fast-lane -- CMD ...            a short job (45 s at most) in one of two extra slots, past the queue
     evis_slot.py --exclusive [--pin-cpu C] -- CMD  wait until nothing else runs, then keep everybody out (timing)
     evis_slot.py --status [--json]                 who runs, who waits
 
-Options: --slots N, --fast-lane, --exclusive, --pin-cpu C, --timeout SECONDS, --tag TEXT. The old command line of pare_slot.py works unchanged.
+Options: --slots N, --fast, --fast-lane, --exclusive, --pin-cpu C, --timeout SECONDS, --tag TEXT. The old command line of pare_slot.py works unchanged.
 
 From Python, one lease per phase:
 
@@ -14,8 +15,9 @@ From Python, one lease per phase:
         subprocess.run(cmd, env=lease.env())
 
 Rules:
-  * First come, first served, with one exception: a job for 1 or 2 slots may use slots that lie idle because the head of the queue needs more of them.
-    That ends as soon as anybody ahead of it has waited 45 s ($EVIS_SLOT_BACKFILL_S), so big jobs cannot starve. Nobody passes an exclusive job.
+  * First come, first served: a job for 1 or 2 slots may use slots that lie idle because the head of the queue needs more of them.
+    That ends as soon as anybody ahead of it has waited 45 s ($EVIS_SLOT_BACKFILL_S), so big jobs cannot starve. Only --fast can pass an exclusive head,
+    and only while a non-fast normal holder still runs. No new backfill can prolong the drain once that holder leaves.
   * A request for more slots than there are gets all of them.
   * Whoever died without giving its slots back is thrown out at the next look at the state, and what is left of its command is killed.
   * A command that is stopped, by a signal to the gate or by its timeout, is stopped with everything it started, also in other sessions and process groups.
@@ -235,6 +237,7 @@ def _is_job(job, active=False) -> bool:
     return (process(job) and isinstance(job.get("ticket_id"), str) and bool(job["ticket_id"])
             and type(job.get("slots")) is int and job["slots"] > 0 and timestamp(job.get("enqueued_ts"))
             and isinstance(job.get("tag"), str) and isinstance(job.get("fast_lane"), bool) and isinstance(job.get("exclusive"), bool)
+            and isinstance(job.get("fast", False), bool)
             and "parent" in job and isinstance(job["parent"], str | None)
             and (job.get("child") is None or process(job["child"]))
             and (not active or timestamp(job.get("start_ts"))))
@@ -358,12 +361,22 @@ def _lets_pass(job: dict) -> bool:
     return not job["exclusive"] and 0 <= time.time() - job["enqueued_ts"] < backfill_grace()
 
 
+def _draining(state: dict) -> bool:
+    """Only existing ordinary holders can keep the backfill window open."""
+    return any(_lane(state, j) == "normal" and not j.get("fast") and not j["exclusive"] for j in state["active"].values())
+
+
 def _may_pass(state: dict, job: dict, cap: int) -> bool:
     """Whether a job that is not the head of the normal queue may take idle slots."""
     if _lane(state, job) != "normal" or job["exclusive"] or min(job["slots"], cap) > BACKFILL_SLOTS:
         return False
     ahead = [other for other in state["queue"] if _lane(state, other) == "normal"][:_ahead(state, job)]
     idle = cap - _in_use(state, "normal")
+    if ahead and ahead[0]["exclusive"] and job.get("fast"):
+        # An exclusive ticket's slots field is its worker budget, not its demand.
+        # Ordinary waiters behind it cannot start, even if they would fit.
+        return (job["slots"] <= idle and _draining(state)
+                and not any(other.get("fast") and other["slots"] <= idle for other in ahead))
     # Somebody ahead who could start right now has only not looked yet. Those slots are not left over.
     could_start = any(min(other["slots"], cap) <= (min(idle, BACKFILL_SLOTS) if i else idle) for i, other in enumerate(ahead))
     return all(map(_lets_pass, ahead)) and not could_start
@@ -394,20 +407,26 @@ def _grant(state: dict, job: dict, cap: int, grab) -> int:
 class Lease:
     """Slots that are held, made by acquire(). slots is how many, workers is how many processes the holder should start."""
 
-    def __init__(self, slots, fast_lane, exclusive, tag, timeout):
+    def __init__(self, slots, fast_lane, exclusive, tag, timeout, fast=False):
+        if fast and (fast_lane or exclusive or (slots or 1) > BACKFILL_SLOTS):
+            raise SlotError("--fast needs 1 or 2 normal slots, without --exclusive or --fast-lane")
+        if fast and timeout is not None and not 0 < timeout <= FAST_TIMEOUT:
+            raise SlotError(f"--fast allows at most {FAST_TIMEOUT:g} seconds")
         if fast_lane and exclusive:
             raise SlotError("fast lane and exclusive exclude each other")
         self.depth = _depth()
         self._check_depth(tag)
         self.ticket_id = f"{os.getpid()}-{os.urandom(4).hex()}"
         self.slots = self.workers = 0
-        self.timeout = FAST_TIMEOUT if fast_lane and timeout is None else timeout
+        self.timeout = FAST_TIMEOUT if (fast_lane or fast) and timeout is None else timeout
         self._budget = slots
         self._v1_locks: dict[int, int] = {}
         self._held = True
         self._job = {"ticket_id": self.ticket_id, "pid": os.getpid(), "born": (_stat(os.getpid()) or (0, None))[1],
                      "slots": 1 if fast_lane else max(1, slots or 1), "enqueued_ts": time.time(), "tag": tag, "fast_lane": fast_lane,
                      "exclusive": exclusive, "parent": os.environ.get(TICKET_VAR)}
+        if fast:
+            self._job["fast"] = True
 
     def _check_depth(self, tag: str) -> None:
         most = MOST_DEPTH
@@ -470,7 +489,12 @@ class Lease:
             got = _grant(state, job, cap, self._grab_v1)
             if not got:
                 ahead = _ahead(state, job)
-                if ahead or _lets_pass(job):  # what the head keeps, nobody can pass it with, and two that collect could block each other for ever
+                # Keep the legacy lock reservation unless a fast request can
+                # actually use the idle slots. Only the head may collect.
+                backfill = job["exclusive"] and _draining(state) and any(
+                    other.get("fast") and _lane(state, other) == "normal" and _may_pass(state, other, cap)
+                    for other in state["queue"])
+                if ahead or _lets_pass(job) or backfill:
                     self._drop_v1()
                 return 0, ahead, MOST_NAP if _exclusive_runs(state) else min(NAP * (ahead + 1), MOST_NAP)  # a timing run wants quiet
             state["queue"].remove(job)
@@ -527,14 +551,15 @@ class Lease:
         self.release()
 
 
-def acquire(slots: int | None = None, fast_lane: bool = False, exclusive: bool = False, tag: str = "", timeout: float | None = None, _stop=None) -> Lease:
+def acquire(slots: int | None = None, fast_lane: bool = False, exclusive: bool = False, tag: str = "", timeout: float | None = None, _stop=None, *, fast: bool = False) -> Lease:
     """Wait for the slots and return the lease, for a with statement or for release().
 
     slots: default 1. With exclusive, the number of workers and not of slots, default all.
+    fast: a short normal job eligible for backfill during an exclusive drain.
     timeout: how long the job may run. Only the command line enforces it. From Python, pass lease.timeout to subprocess.run().
     Do not call this again while the same process holds a lease: it would wait for itself as soon as the slots run out.
     """
-    lease = Lease(slots, fast_lane, exclusive, tag, timeout)
+    lease = Lease(slots, fast_lane, exclusive, tag, timeout, fast)
     lease._wait(_stop)
     return lease
 
@@ -559,6 +584,8 @@ def status() -> dict:
 def status_text(s: dict) -> str:
     def line(word, job, since):
         kind = "exclusive" if job["exclusive"] else "fast lane" if job["fast_lane"] else f"{job['slots']} slot(s)"
+        if job.get("fast"):
+            kind = f"fast {job['slots']}"
         return f"  {word:<8}{kind:<11}{max(0, time.time() - since):>7.0f} s  pid {job['pid']:<9}{job['tag']}"
 
     fast = s["fast_lane"]
@@ -652,7 +679,7 @@ def _run(lease: Lease, cmd: list[str], got: list[int], wake: int, pin_cpu: int |
 def main(argv: list[str]) -> int:
     usage = __doc__.split("\n\n")[1]
     opts = {"--slots": None, "--pin-cpu": None, "--timeout": None, "--tag": None}
-    flags = dict.fromkeys(("--fast-lane", "--exclusive", "--status", "--json"), False)
+    flags = dict.fromkeys(("--fast", "--fast-lane", "--exclusive", "--status", "--json"), False)
     args = list(argv)
     try:
         while args and args[0].startswith("--"):
@@ -700,7 +727,7 @@ def main(argv: list[str]) -> int:
     try:
         command = " ".join(args)
         tag = opts["--tag"] or (command if len(command) <= 100 else command[:47] + " ... " + command[-48:])
-        with acquire(slots, flags["--fast-lane"], flags["--exclusive"], tag, timeout, _stop=lambda: got) as lease:
+        with acquire(slots, flags["--fast-lane"], flags["--exclusive"], tag, timeout, _stop=lambda: got, fast=flags["--fast"]) as lease:
             if pin_cpu is not None:
                 lease.workers = 1
             if not got:

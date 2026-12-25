@@ -20,6 +20,10 @@ if __name__ == "__main__":  # Python looks into the folder of the program first,
 import argparse  # noqa: E402
 import collections  # noqa: E402
 import ctypes  # noqa: E402
+import multiprocessing  # noqa: E402
+import tempfile  # noqa: E402
+import threading  # noqa: E402
+import traceback  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,6 +34,73 @@ from evis_cli import driver  # noqa: E402
 from evis_opt import _context, arbiter, plan_schema  # noqa: E402
 
 
+def _engine(name, contracts, survey, workers):
+    # driver._apart temporarily replaces module functions. Keep each lane
+    # single-threaded and budget both explicit and environment-based pools.
+    with _context.environment(EVIS_WORKERS=workers, PARE_WORKERS=workers, PARE_JOBS=workers):
+        return driver.attempt(name, lambda: driver._ask(name, contracts, survey, workers, None))
+
+
+def _kernels(send, done, engines, contracts, survey, workers, reserved):
+    try:
+        out = []
+        for name in engines:
+            # Hints may have finished while vec ran. Lend those slots to seq.
+            n = workers if done.is_set() else workers - reserved
+            out.extend(_engine(name, contracts, survey, n))
+        send.send((out, arbiter.pending_log.get(), _context.LATE))
+    except BaseException as e:
+        e.add_note(traceback.format_exc())
+        send.send(e)
+    finally:
+        send.close()
+
+
+def candidates(contracts, survey, workers):
+    """Overlap independent hints with the ordered vec/seq chain. The latter
+    share a refusal log. Hints stay with dev84's timeout observer in this
+    process, and their candidates always come last, as in driver.candidates.
+    """
+    enabled = driver.engines()
+    engines = [name for name in driver.ENGINES if enabled & {"all", *driver.MAKES[name]}]
+    if (workers < 2 or len(engines) < 2 or engines[-1] != "evis_opt.hints"
+            or not _context.files(survey / "hints", "record-*.jsonl")
+            or threading.active_count() != 1 or "fork" not in multiprocessing.get_all_start_methods()):
+        return driver.candidates(contracts, survey, workers)
+
+    mode = os.environ.get("EVIS_DISCOVERY_MODE") or "compile"
+    with tempfile.TemporaryDirectory(prefix="evis-linked-") as d, _context.environment(EVIS_DISCOVERY_MODE=mode):
+        contracts, survey = _context.after_link(contracts, survey, d)
+        _context.load(contracts)  # share the expensive read-only analysis by copy-on-write
+        ctx = multiprocessing.get_context("fork")
+        done, reserved = ctx.Event(), max(1, workers // 3)
+        # No pool management thread: both engines fork their own workers.
+        receive, send = ctx.Pipe(duplex=False)
+        with receive, send:
+            child = ctx.Process(target=_kernels, args=(send, done, engines[:-1], contracts, survey, workers, reserved))
+            child.start()
+            send.close()
+            try:
+                hints = _engine(engines[-1], contracts, survey, reserved)
+            finally:
+                done.set()
+                # Drain before joining even on failure. A large plan can fill the pipe.
+                try:
+                    reply = receive.recv()
+                except EOFError:
+                    reply = None
+                finally:
+                    child.join()
+            if child.exitcode or reply is None:
+                raise driver.Failed(f"kernel planner exited without a result (exit {child.exitcode})")
+            if isinstance(reply, BaseException):
+                raise reply
+            kernels, log, late = reply
+            arbiter.pending_log.set(log)
+            _context.LATE.update(late)
+            return kernels + hints
+
+
 def make(contracts, survey, out, workers=1):
     """(the plan as it lies there, the result of the arbiter). Ends with SystemExit if anything is wrong."""
     for name, folder in (("contracts", contracts), ("survey", survey)):
@@ -37,7 +108,7 @@ def make(contracts, survey, out, workers=1):
             raise SystemExit(f"{folder}: no folder of {name}")
     try:
         digests = driver.Libevis().digests()  # first of all, since proofs may take long
-        result = arbiter.arbitrate(driver.wanted(driver.candidates(Path(contracts), Path(survey), workers)))
+        result = arbiter.arbitrate(driver.wanted(candidates(Path(contracts), Path(survey), workers)))
         arbiter.write(out, result, *digests, plan_schema.read_key())  # writes nothing that is not valid
         plan = plan_schema.parse_plan(Path(out).read_bytes())
     except (driver.Unavailable, driver.Failed, plan_schema.PlanError) as e:

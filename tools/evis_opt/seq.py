@@ -23,6 +23,14 @@ from evis_opt.types import PLACES, CostVector, OptCandidate
 from evis_opt.vec import candidate, hooked, refusal_stage
 
 PLACES.setdefault(("evis_seq", "bitbuf_refill"), ("stage2_lowering", "seq", "seq_bitbuf_refill"))  # until types.py has this line itself
+# A single JSONL survey enables Depends.of, including contract and callee
+# digests, IR renumbering and the target-reader safety check. Bitbuf keeps
+# complete candidates and validates the same plugin kernels as seq.
+_context.READS["bitbuf.jsonl"] = ("seq",)
+_context.LOADS_PLUGIN.add("bitbuf.jsonl")
+_context.CHECKS_DIGEST.add("bitbuf.jsonl")
+_context.MAKES_COSTS.add("bitbuf.jsonl")
+
 TURNS = 16  # fewer pushes than this do not go through the vector copy
 
 
@@ -171,17 +179,31 @@ def subsets(ctx, survey, workers):
 
 def bitbufs(ctx, survey, workers):
     """Buffers of 64 bits that a loop fills up byte by byte. The router does not know this family, so it is not asked, except whether a proof is possible at all."""
-    rows = [r for r in _context.rows(survey / "bitbuf.jsonl") if not r.get("why")]
+    if not any(not r.get("why") for r in _context.rows(survey / "bitbuf.jsonl")):
+        return []
+    from pare_opt_x86 import bitbuf_planner, proofs
+
+    # Join only the module/function/IR -> hook binding that the planner
+    # consumes. This also validates the kernel digest on a warm hit.
+    rows = bitbuf_planner.surveyed(survey)
     prints = _context.fp_index(survey) if rows else {}
-    names = [(r["function"], hook, r["header"]) for r in rows for (name, hook), ir in prints.items() if (name, ir) == (r["function"], r["ir"]) and not ctx.refused(name, hook, r["header"])]
+    names = [(name, hook, r["header"]) for hook, _, name, ir, r in rows
+             if not r.get("why") and prints.get((name, hook)) == ir and not ctx.refused(name, hook, r["header"])]
+    if not names:
+        return []
 
     def make(left):
-        from pare_opt_x86 import bitbuf_planner, proofs
         proofs.JOBS, functions = workers, {f for f, *_ in left}
         found = bitbuf_planner.make(ctx.contracts, survey, workers=workers, only=lambda f: f in functions)[0]
         return [c for c in found if (c.function, c.plan_hook, c.header_block) in left]
-    return wave_g(ctx, "bitbuf", "bitbuf_refill", names, make, survey / "bitbuf.jsonl", survey / "seq",
-                  ready=lambda made, loops: adapters._ready(made, "evis_seq", "bitbuf_refill", ("loads", "form", "goal", "offset", "kernel", "min"), loops))
+
+    # A row has no hook of its own. Keep the resolved hooks in the key so
+    # swapping two modules' bindings cannot reuse the wrong loop.
+    with tempfile.TemporaryDirectory(prefix="evis-bitbuf-") as d:
+        inputs = Path(d) / "bitbuf.jsonl"
+        inputs.write_text("".join(json.dumps({**r, "hook": hook}, sort_keys=True) + "\n" for hook, _, _, _, r in rows))
+        return wave_g(ctx, "bitbuf", "bitbuf_refill", names, make, inputs,
+                      ready=lambda made, loops: adapters._ready(made, "evis_seq", "bitbuf_refill", ("loads", "form", "goal", "offset", "kernel", "min"), loops))
 
 
 def wave_g(ctx, family, kind, names, make, *seen, ready=None):

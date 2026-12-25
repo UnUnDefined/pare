@@ -6,6 +6,7 @@
     python3 -B tools/evis_bench/val_fresh.py --run-evis --mode dev            the same with a quick clock
 
     --lang all|rust|cc      which half, --only a,b which workloads (a part of a name is enough if it fits only one), --json FILE the results for programs
+                            With --only, evis sees just the selected C/C++ programs, Rust owners and workloads_fresh driver.
     --plugin SO             libevis.so, else target/evis/libevis.so of this checkout
     --workers N             compilers, provers and Callgrinds at once (EVIS_WORKERS, else 1), see `split`. The clock always runs alone
     --cpu N                 the processor for the clock. Else 0 with --mode final, and the quietest one in all other cases
@@ -93,13 +94,44 @@ done
 exec "$@"
 """
 EVIS = """#!/bin/bash
-# evis for cargo. The program itself comes last, when all that it uses is compiled and nothing else runs: its planners get all workers. Any other crate gets EVIS_WORKERS.
-last=
+# Cargo passes rustc and all target flags as "$@". Unselected dependencies
+# still build normally, including packages whose library has another name.
+set -euo pipefail
+last= crate=
 for a in "$@"; do
-  [ "$last" = --crate-name ] && [ "$a" = workloads_fresh ] && export EVIS_WORKERS=$VF_WORKERS
+  if [[ $last == --crate-name ]]; then crate=$a; break; fi
+  if [[ $a == --crate-name=* ]]; then crate=${a#*=}; break; fi
   last=$a
 done
-exec "$VF_EVIS_IS" "$@"
+package=${CARGO_PKG_NAME-}
+if [[ -n ${EVIS_ONLY_CRATES-} && $crate != workloads_fresh &&
+      ,$EVIS_ONLY_CRATES, != *",$crate,"* && ,$EVIS_ONLY_CRATES, != *",${package//-/_},"* ]]; then
+  exec "$@"
+fi
+
+# Serialize registration and counting, never compilation. A live wrapper
+# holds its own lock. Even SIGKILL leaves only an unlocked, reclaimable file.
+state=${BASH_SOURCE[0]%/*}/.active-crates
+mkdir -p "$state"
+exec 9>"$state/lock"
+flock 9
+entry=$state/$$.active
+exec 8>"$entry"
+flock 8
+trap 'rm -f "$entry"' EXIT
+active=1
+for file in "$state"/*.active; do
+  [[ $file == "$entry" ]] && continue
+  if flock -n "$file" true; then
+    rm -f "$file"
+  else
+    active=$((active + 1))
+  fi
+done
+flock -u 9
+share=$((VF_WORKERS / active))
+export EVIS_WORKERS=$((VF_WORKERS == 1 ? 1 : share < 2 ? 2 : share))
+"$VF_EVIS_IS" "$@" 8>&- 9>&-
 """
 KEEP = """#!/bin/bash
 # The linker: `cc`, and all that is needed to link the program once more goes to $VF_KEEP/1. evis links twice, the second time into a folder of its own: that is $VF_KEEP/2.
@@ -300,7 +332,7 @@ def evis_environment(plugin, workers):
 
 
 def split(workers, jobs=None):
-    """Cargo gets two provers per crate, except with one worker. For a known file count divide the workers among the files."""
+    """Allow one Cargo job per pair of workers. The wrapper divides workers at launch. For known file counts divide among the files."""
     workers = max(1, workers)
     if jobs is None:
         return max(1, workers // 2), min(2, workers)
@@ -339,18 +371,52 @@ class Program:
         return out
 
 
+def clean_skips(lock):
+    """Drop only the empty duplicate of a successful lowering. The prefix
+    detail row loses its schema and applied flag when the CLI packs the lock.
+    """
+    def slot(row):
+        return row.get("module"), row.get("function"), row.get("header")
+
+    lowered = {(*slot(r), r.get("kind"), r.get("region")) for r in lock["applied"]
+               if r.get("action") == "lowered" and r.get("function") and r.get("header") is not None}
+    prefixes = {key[:3] for key in lowered if key[3] == "seq_vec_prefix"}
+
+    def duplicate(r):
+        if r.get("why") != [] or r.get("action") not in (None, "skipped"):
+            return False
+        if "kind" not in r and "region" not in r:
+            return slot(r) in prefixes
+        return (*slot(r), r.get("kind"), r.get("region")) in lowered
+
+    return [r for r in lock.get("skipped", ()) if not duplicate(r)]
+
+
 def locks(folder):
-    """What evis changed: {file: number of entries that were carried out}"""
+    """Normalize this build's diagnostics before publishing its cache entry."""
     out = {}
     for f in sorted(folder.rglob("*.evis-lock.json")):
-        out[f.name.removesuffix(".evis-lock.json")] = len(json.loads(f.read_text())["applied"])
+        lock = json.loads(f.read_text())
+        skipped = clean_skips(lock)
+        if skipped != lock.get("skipped", []):
+            from evis_opt import plan_schema
+            plan_schema.write_text(f, json.dumps({**lock, "skipped": skipped}, indent=1) + "\n")
+        out[f.name.removesuffix(".evis-lock.json")] = len(lock["applied"])
     return out
 
 
-def rust_program(flavour, plugin=None, workers=1, package=SOURCES / "rust"):
+def rust_owners(rows):
+    """Manifest package names (Cargo reports hyphens as underscores to rustc)."""
+    owners = {name.replace("-", "_") for row in rows.values() if row["lang"] == "rust"
+              for name in (row["library"], *row.get("own", ()))}
+    return tuple(sorted(owners | {"workloads_fresh"})) if owners else ()
+
+
+def rust_program(flavour, plugin=None, workers=1, package=SOURCES / "rust", *, only_crates=()):
     """All Rust workloads in one program, made by cargo. `plugin`: through evis, with this libevis.so."""
     files = {str(f.relative_to(package)): sha256(f) for f in sorted(package.rglob("*")) if f.is_file()}
-    key = digest(files, RUST[flavour], versions(), WRAP, KEEP, evis_key(plugin) if plugin else None)
+    selected = ",".join(sorted(set(only_crates) | {"workloads_fresh"})) if plugin and only_crates else ""
+    key = digest(files, RUST[flavour], versions(), WRAP, KEEP, (evis_key(plugin), EVIS, selected) if plugin else None)
 
     def make(out):
         shutil.copytree(package, out / "src")
@@ -361,6 +427,8 @@ def rust_program(flavour, plugin=None, workers=1, package=SOURCES / "rust"):
             (out / "evis.sh").chmod(0o755)
         env = environment(RUSTC_WRAPPER=tools() / "wrap.sh", VF_BASE=out / "base", VF_KEEP=out / "links", CARGO_TARGET_DIR=out / "target", CARGO_INCREMENTAL=0,
                           **({"VF_EVIS": out / "evis.sh", "VF_EVIS_IS": evis(), "VF_WORKERS": workers, **evis_environment(plugin, each)} if plugin else {}))
+        if selected:
+            env["EVIS_ONLY_CRATES"] = selected
         start = time.monotonic()
         r = run(["cargo", "build", "--release", "--locked", "--target", TRIPLE, "--jobs", jobs], cwd=out / "src", env=env)
         made = out / "target" / TRIPLE / "release"
@@ -609,7 +677,7 @@ def cc_program(name, row, flavour, plugin=None, workers=1, sources=SOURCES / "cc
     return cc_programs({name: row}, (flavour,), plugin, workers, sources)[name, flavour]
 
 
-def programs(rows, flavours, plugin=None, workers=1):
+def programs(rows, flavours, plugin=None, workers=1, *, only_crates=()):
     """{(workload, flavour): Program}. Keep Cargo builds sequential so the next flavour can reuse proofs."""
     workers, flavours = max(1, workers), tuple(dict.fromkeys(flavours))
     rust = [n for n, w in rows.items() if w["lang"] == "rust"]
@@ -621,7 +689,7 @@ def programs(rows, flavours, plugin=None, workers=1):
             if other is not None and other.done():
                 other.result()  # surface C/C++ failures before starting another Cargo build
                 reserved = 0
-            p = rust_program(flavour, plugin, workers - reserved)
+            p = rust_program(flavour, plugin, workers - reserved, **({"only_crates": only_crates} if only_crates else {}))
             out.update(((n, flavour), p) for n in rust)
 
     if rust and cc and workers >= 2:
@@ -905,7 +973,9 @@ def score(a, manifest, rows, build=programs):
     timed, inputs, start = "wall" if a.mode == "final" else "wall64", data(manifest), time.monotonic()
     old = build(rows, ("count", timed), workers=a.workers)
     print(f"plain programs: {time.monotonic() - start:.0f} s", flush=True)
-    new = build(rows, ("count", timed), plugin=plugin, workers=a.workers)
+    # C/C++ already gets only the selected programs and their translation units.
+    selected = rust_owners(rows) if a.only else ()
+    new = build(rows, ("count", timed), plugin=plugin, workers=a.workers, **({"only_crates": selected} if selected else {}))
     print(f"evis programs: {time.monotonic() - start:.0f} s", flush=True)
     out, wrong, errors = {}, [], []
     with ThreadPoolExecutor(max(1, a.workers)) as pool:
