@@ -10,15 +10,17 @@
     Invariants    the four rules I1 to I4 in the code of every loop, and that the check finds code that breaks them
     Blocks        the blocks that a prover gets, run on numbers against the text of their turn
     Rust          `Vec::push` and the like with rustc: results, messages of panics, unwinding, what is dropped
+    Proved        the whole way: survey, contracts, the real planner with Bitwuzla and Z3, its plan, the plugin, compiled loops and a Rust program
     Refused       what must not go together, and why. Plans that ask for something else
     Hooks         the survey of one function says what that of its module says
     Sanitized     the plugin with ASan and UBSan, and the loops with ASan
     Account       when the fast loop gives up, without a clock
     Times         filters that keep 5 of 100 lose nothing, those that keep half gain
 
-Nothing is proved here: entries say "none, this is a test of the plugin".
+Only `Proved` proves something: the entries of all others say "none, this is a test of the plugin".
 """
 import collections
+import contextlib
 import ctypes
 import functools
 import itertools
@@ -27,7 +29,7 @@ import mmap
 import os
 import random
 import re
-import shutil
+import sqlite3
 import statistics
 import sys
 import unittest
@@ -39,9 +41,10 @@ sys.path.insert(0, str(TOOLS))
 
 import test_evis_vec_dynout as dynout  # noqa: E402  memory with a page behind it, and the clock
 import test_evis_vec_plugin as T  # noqa: E402  how `opt` runs, and entries of plans
+from evis_cache import smt_cache  # noqa: E402
 from evis_opt import plan_schema  # noqa: E402
 from evis_test_plugin import evis  # noqa: E402
-from pare_opt_x86_ext import coldexit_proofs, kernels, turns as reader  # noqa: E402
+from pare_opt_x86_ext import coldexit_proofs, kernels, turns as reader, walker_turn  # noqa: E402
 
 BASE = ROOT / "target/wh-h2a-test"
 WORK = BASE / f"work-{os.getpid()}"
@@ -525,22 +528,22 @@ def built(lanes, plugin="release"):
 LENGTHS = (*range(1, 70), 100, 257, 1000, 4096)
 
 
-class Everything(unittest.TestCase):
-    def one(self, lanes):
-        now, log, slow, fast, _ = built(lanes)
-        self.assertEqual(log, {name: ("lowered", "") if lanes > 4 or name not in KEEPS else ("skipped", "a filter with fewer than eight lanes") for name in every()})
-        run, rng, ran = Run(slow, fast), random.Random(lanes), {}
-        for name in (x for x in every() if log[x][0] == "lowered"):
-            run.ran[:] = [0] * 8
-            leaves = 0
-            for n in LENGTHS:
+def compared(test, names, slow, fast, rng, lengths=LENGTHS):
+    """These loops with all kinds of data, as LLVM alone makes them and as they are behind Engine A: what they return, all they have seen at every way out, and all memory, with a page behind
+    each area that nobody may touch. {name: (how often each block ran, how often the loop ended early)}"""
+    run, out = Run(slow, fast), {}
+    for name in names:
+        run.ran[:] = [0] * 8
+        leaves = 0
+        with test.subTest(name):
+            for n in lengths:
                 for share in ((0, 5, 50, 95, 100) if n in (40, 257, 1000) else (50, rng.choice((5, 95)))):
                     for stop in ((), (rng.randrange(n),), (0, n - 1), tuple(rng.sample(range(n), n // 60))) if name in STOPS or name == "told" else ((),):
                         kinds = kinds_of(n, share, stop, rng)
                         data, room = run.data(name, kinds, rng), rng.choice((None, None, rng.randrange(n + 1)))
                         got = run.both(name, run.arguments(name, data, n, rng, None, room))
-                        self.assertEqual(got[0][:2], got[1][:2], (name, n, share, stop, room))
-                        self.assertTrue(got[0] == got[1], (name, n, share, stop, room, "memory"))
+                        test.assertEqual(got[0][:2], got[1][:2], (name, n, share, stop, room))
+                        test.assertTrue(got[0] == got[1], (name, n, share, stop, room, "memory"))
                         leaves += got[0][0] < 0
                         if name in KEEPS or name in STOPS:  # and now nobody may touch anything behind what the loop itself needs
                             seen = got[0][1]
@@ -551,14 +554,23 @@ class Everything(unittest.TestCase):
                             if name == "looks_ahead" or name == "grown":
                                 continue
                             again = run.both(name, run.arguments(name, short, m + more, rng, moved if name in KEEPS else (m, m), room))
-                            self.assertEqual(again[0][:2], again[1][:2], (name, n, share, stop, room, "exact"))
-                            self.assertTrue(again[0] == again[1], (name, n, share, stop, room, "exact memory"))
-            ran[name] = dict(zip(BLOCKS, run.ran))
+                            test.assertEqual(again[0][:2], again[1][:2], (name, n, share, stop, room, "exact"))
+                            test.assertTrue(again[0] == again[1], (name, n, share, stop, room, "exact memory"))
+        out[name] = dict(zip(BLOCKS, run.ran)), leaves
+    return out
+
+
+class Everything(unittest.TestCase):
+    def one(self, lanes):
+        _, log, slow, fast, _ = built(lanes)
+        self.assertEqual(log, {name: ("lowered", "") if lanes > 4 or name not in KEEPS else ("skipped", "a filter with fewer than eight lanes") for name in every()})
+        ran = compared(self, [x for x in every() if log[x][0] == "lowered"], slow, fast, random.Random(lanes))
+        for name, (blocks, leaves) in ran.items():
             with self.subTest(name):
-                self.assertGreater(run.ran[0], 100, name)
+                self.assertGreater(blocks["evis.fast"], 100)
                 if name in STOPS:
-                    self.assertTrue(run.ran[1] > 100 and run.ran[2] > 10 and leaves > 20, (name, ran[name], leaves))
-        print(f"\n  {lanes} lanes: " + ", ".join(f"{k} {v['evis.fast']}" for k, v in ran.items()), file=sys.stderr)
+                    self.assertTrue(blocks["evis.act"] > 100 and blocks["evis.leave"] > 10 and leaves > 20, (blocks, leaves))
+        print(f"\n  {lanes} lanes: " + ", ".join(f"{k} {v['evis.fast']}" for k, (v, _) in ran.items()), file=sys.stderr)
 
     def test_4(self):
         self.one(4)
@@ -711,7 +723,7 @@ def broken(text):
     clamps = [x for x in code.blocks[count] if re.search(r"@llvm\.umin\.i64\(i64 (72057594037927936|1125899906842624),", x)]
     if len(clamps) != 1:
         out.append("I4: the number of turns is not limited")
-    if not re.search(r"@llvm\.umax\.i64\(i64 %\S+, i64 [1-9]\d*\)", "\n".join(code.blocks[count])):
+    if not re.search(r"@llvm\.usub\.sat\.i64\(i64 %\S+, i64 [1-9]\d*\)", "\n".join(code.blocks[count])):
         out.append("I4: no turn stays with the loop")
     return out
 
@@ -739,7 +751,7 @@ class Invariants(unittest.TestCase):
         later = next(v for b, v in dict(code.phis("evis.fast"))[kept].items() if b != "evis.enter")
         first = ask.splitlines()[0]
         for rule, old, new in (("I1", first, f"  {store}\n{first}"), ("I1", first, f"  {load}\n{first}"), ("I1", ",~{memory}", ""), ("I2", f"[ {kept}, %evis.leave ]", f"[ {later}, %evis.leave ]"),
-                               ("I3", next("  " + x for x in code.blocks["evis.count"] if " = freeze " in x), "  %zz = load i64, ptr %a, align 1"), ("I4", "@llvm.umin.i64(i64 72057594037927936,", "@llvm.umin.i64(i64 -1,"), ("I4", "@llvm.umax.i64(", "@llvm.smax.i64(")):
+                               ("I3", next("  " + x for x in code.blocks["evis.count"] if " = freeze " in x), "  %zz = load i64, ptr %a, align 1"), ("I4", "@llvm.umin.i64(i64 72057594037927936,", "@llvm.umin.i64(i64 -1,"), ("I4", "@llvm.usub.sat.i64(", "@llvm.uadd.sat.i64(")):
             with self.subTest(rule, old=old):
                 self.assertIn(old, text)
                 self.assertIn(rule, {x[:2] for x in broken(text.replace(old, new))})
@@ -773,6 +785,21 @@ impl Drop for Seen { fn drop(&mut self) { println!("dropped {}", self.0); } }
 #[inline(never)] pub fn to_slice(s: &[u32], q: &mut [u32], t: u32) -> usize { let mut k = 0; for &x in s { if x < t { q[k] = x; k += 1; } } k }
 #[inline(never)] pub fn until(s: &[u8], q: &mut [u8]) -> usize { let n = s.len().min(q.len()); let mut i = 0; while i < n && s[i] != 0 { q[i] = s[i].to_ascii_uppercase(); i += 1; } i }
 #[inline(never)] pub fn zeros(s: &[u32]) -> u32 { let mut n = 0u32; for &x in s { n += x.leading_zeros(); } n }
+#[inline(never)] pub fn swap_checked(s: &[u16], q: &mut [u16]) -> usize { let _seen = Seen("swap_checked"); for (i, (&x, to)) in s.iter().zip(q.iter_mut()).enumerate() { let y = x.swap_bytes(); assert!(y != 255, "bad half at {i}: {x}"); *to = y.reverse_bits(); } s.len() }
+#[inline(never)] pub fn sum_fits(s: &[u8], k: u8) -> u32 { let mut sum = 0u32; for &x in s { if fits(x, k) { sum = sum.wrapping_add(x as u32); } } sum }
+extern "C" { fn mmap(at: *mut u8, size: usize, may: i32, how: i32, file: i32, from: i64) -> *mut u8; fn mprotect(at: *mut u8, size: usize, may: i32) -> i32; }
+// a copy that ends in front of a page that nobody may touch
+#[inline(never)] fn guarded<T: Copy>(v: &[T]) -> &'static mut [T] {
+    unsafe {
+        let size = std::mem::size_of_val(v);
+        let room = (size + 4095) / 4096 * 4096;
+        let at = mmap(std::ptr::null_mut(), room + 4096, 3, 0x22, -1, 0);
+        assert!(at as isize != -1 && mprotect(at.add(room), 4096, 0) == 0);
+        let to = at.add(room - size) as *mut T;
+        std::ptr::copy_nonoverlapping(v.as_ptr(), to, v.len());
+        std::slice::from_raw_parts_mut(to, v.len())
+    }
+}
 fn say(name: &str, n: usize, k: usize, f: impl FnOnce() -> String) {
     let what = match catch_unwind(AssertUnwindSafe(f)) { Ok(x) => x, Err(e) => format!("PANIC {}", e.downcast_ref::<String>().cloned().or(e.downcast_ref::<&str>().map(|x| x.to_string())).unwrap_or("?".into())) };
     println!("{name} {n} {k}: {what}");
@@ -782,8 +809,9 @@ fn main() {
     for n in [0usize, 1, 7, 16, 40, 65, 200, 3000] {
         for (j, k) in [0usize, 1, 15, 16, 17, 33, 64, 150, 2999, usize::MAX].into_iter().enumerate() {
             let some: Vec<u32> = (0..n as u32).map(|i| i.wrapping_mul(2654435761) >> 8 & 0xff).map(|x| x.min(254).max(1)).collect();
-            let mut bytes: Vec<u8> = some.iter().map(|&x| x as u8).collect();
-            let half: Vec<u16> = some.iter().map(|&x| x as u16 * 256).collect();
+            let bytes = guarded(&some.iter().map(|&x| x as u8).collect::<Vec<u8>>());
+            let half = guarded(&some.iter().map(|&x| x as u16 * 256).collect::<Vec<u16>>());
+            let some = guarded(&some);
             let t = [128u32, 10, 250, 0, 256][j % 5];
             say("push_new", n, k, || { let v = push_new(&some, t); format!("{v:?} {}", v.capacity()) });
             say("push_cap", n, k, || { let v = push_cap(&half, (t * 256).min(65535) as u16); format!("{v:?} {}", v.capacity()) });
@@ -791,55 +819,182 @@ fn main() {
             say("push_all", n, k, || { let mut v = vec![9u8; j]; push_all(&bytes, &mut v, t.min(255) as u8); format!("{v:?} {}", v.capacity()) });
             say("push_fits", n, k, || { let v = push_fits(&bytes, t as u8); format!("{v:?} {}", v.capacity()) });
             say("sum_kept", n, k, || { let mut v = Vec::new(); let s = sum_kept(&bytes, &mut v, t.min(255) as u8); format!("{s} {v:?} {}", v.capacity()) });
-            say("to_slice", n, k, || { let mut q = vec![7u32; k.min(n)]; let r = catch_unwind(AssertUnwindSafe(|| to_slice(&some, &mut q, t))); format!("{:?} {q:?}", r.ok()) });
+            say("to_slice", n, k, || { let q = guarded(&vec![7u32; k.min(n)]); let r = catch_unwind(AssertUnwindSafe(|| to_slice(&some, q, t))); format!("{:?} {q:?}", r.ok()) });
             say("zeros", n, k, || format!("{}", zeros(&some)));
-            if k < n { bytes[k] = 255; }
+            say("sum_fits", n, k, || format!("{}", sum_fits(&bytes, t as u8)));
+            if k < n { bytes[k] = 255; half[k] = 0xFF00; }
+            say("swap_checked", n, k, || { let q = guarded(&vec![7u16; n]); let r = catch_unwind(AssertUnwindSafe(|| swap_checked(&half, q))); format!("{:?} {q:?}", r.ok()) });
             say("push_checked", n, k, || format!("{:?}", push_checked(&bytes, t.min(255) as u8)));
             say("sum_checked", n, k, || format!("{}", sum_checked(&bytes, 254)));
             if k < n { bytes[k] = 0; }
-            say("until", n, k, || { let mut q = vec![7u8; n]; let i = until(&bytes, &mut q); format!("{i} {q:?}") });
+            say("until", n, k, || { let q = guarded(&vec![7u8; n]); let i = until(&bytes, q); format!("{i} {q:?}") });
         }
     }
 }
 """
 
 
+RUST = {"push_new", "push_cap", "push_mut", "push_all", "push_checked", "push_fits", "sum_checked", "sum_kept", "to_slice", "until", "zeros", "swap_checked", "sum_fits"}
+
+
+def short(f):
+    """The last part of a mangled name"""
+    return re.sub(r".*?(\d+)([a-z_]+)$", lambda m: m[2][:int(m[1])], f)
+
+
+@once
+def rust():
+    """(a folder, how rustc is called, what the program says without Engine A). In the folder are s: the survey, and c: the contracts of all loops, both from one call of rustc"""
+    d = fresh("rust")
+    (d / "in.rs").write_text(PROGRAM)
+    (d / "s").mkdir(), (d / "c").mkdir()
+    command = ["rustc", "--edition=2021", "-Copt-level=3", "-Ctarget-cpu=x86-64-v3", "-Ccodegen-units=1", "--cap-lints=allow", d / "in.rs", "-o"]
+    T.run([*command, d / "plain"])
+    T.run([*command, d / "x", f"-Zllvm-plugins={evis()}"], {"EVIS_SURVEY": d / "s", "EVIS_SURVEY_ENGINES": "vec", "EVIS_CONTRACT_OUT": d / "c", **CONTRACTS})
+    return d, command, T.run([d / "plain"]).stdout
+
+
+CONTRACTS = {"EVIS_CONTRACT_MODE": "full", "EVIS_CONTRACT_FLAGS": "calls,undef,float,blocks"}  # as in a build
+
+
+def rust_with(test, name, plan, want):
+    """The program with this plan: these functions are lowered, and it says the same as before"""
+    d, command, text = rust()
+    T.run([*command, d / name, f"-Zllvm-plugins={evis()}"], {"EVIS_PLAN": plan, "EVIS_LOG": d / f"{name}.log"})
+    log = [json.loads(x) for x in (d / f"{name}.log").read_text().splitlines()]
+    test.assertEqual(sorted((short(x["function"]), x["action"], x["why"]) for x in log), sorted((x, "lowered", "") for x in want))
+    apart = [(x[:500], y[:500]) for x, y in itertools.zip_longest(text.splitlines(), T.run([d / name]).stdout.splitlines(), fillvalue="") if x != y]
+    test.assertEqual(apart[:3], [], f"{name}: the program says something else")
+
+
 class Rust(unittest.TestCase):
     """rustc with libevis.so: the way `Vec` is written, real panics, and what is dropped on the way out"""
 
     def test_program(self):
-        d = fresh("rust")
-        (d / "in.rs").write_text(PROGRAM)
-        command = ["rustc", "--edition=2021", "-Copt-level=3", "-Ctarget-cpu=x86-64-v3", "-Ccodegen-units=1", "--cap-lints=allow", d / "in.rs", "-o"]
-        plugin = f"-Zllvm-plugins={evis()}"
-        (d / "s").mkdir()
-        T.run([*command, d / "plain"])
-        T.run([*command, d / "x", plugin], {"EVIS_SURVEY": d / "s", "EVIS_SURVEY_ENGINES": "vec"})
+        d, _, text = rust()
         survey = [json.loads(f.read_text()) for f in sorted((d / "s/vec/walker").glob("*.json"))]
-        short = lambda f: re.sub(r".*?(\d+)([a-z_]+)$", lambda m: m[2][:int(m[1])], f)  # the last part of a mangled name  # noqa: E731
         named = {short(f): x for f, x in loops_of(survey).items()}
-        want = {"push_new", "push_cap", "push_mut", "push_all", "push_checked", "push_fits", "sum_checked", "sum_kept", "to_slice", "until", "zeros"}
-        self.assertLessEqual(want, set(named), refused(survey))
-        self.assertEqual({k for k in want if named[k]["again"]}, want - {"until", "zeros"})
+        self.assertLessEqual(RUST, set(named), refused(survey))
+        self.assertEqual({k for k in RUST if named[k]["again"]}, RUST - {"until", "zeros", "sum_fits", "swap_checked"})
         turn = lambda k: json.loads(next(m["turns"] for m in survey if named[k]["turn"] in m["turns"])[named[k]["turn"]]["text"])  # noqa: E731
-        self.assertEqual({k: (len(turn(k)["cursors"]), len(turn(k)["folds"]), bool(turn(k)["stop"])) for k in ("push_checked", "sum_checked", "sum_kept", "push_all")},
-                         {"push_checked": (1, 0, True), "sum_checked": (0, 1, True), "sum_kept": (1, 1, False), "push_all": (0, 0, False)})
-        out = {"plain": T.run([d / "plain"]).stdout}
+        self.assertEqual({k: (len(turn(k)["cursors"]), len(turn(k)["folds"]), bool(turn(k)["stop"])) for k in ("push_checked", "sum_checked", "sum_kept", "push_all", "swap_checked", "sum_fits")},
+                         {"push_checked": (1, 0, True), "sum_checked": (0, 1, True), "sum_kept": (1, 1, False), "push_all": (0, 0, False), "swap_checked": (0, 0, True), "sum_fits": (0, 1, False)})
         for lanes in LANES:
-            lines = [x for x in entries(survey, lanes) if short(x["function"]) in want]
+            lines = [x for x in entries(survey, lanes) if short(x["function"]) in RUST]
             plan_schema.write_plan(d / f"plan{lanes}.json", plan_schema.build_plan({"stage2_lowering": lines}, kernels.evis_digest(), "0" * 64))
-            T.run([*command, d / f"fast{lanes}", plugin], {"EVIS_PLAN": d / f"plan{lanes}.json", "EVIS_LOG": d / f"log{lanes}"})
-            log = [json.loads(x) for x in (d / f"log{lanes}").read_text().splitlines()]
-            self.assertEqual([(x["action"], x["why"]) for x in log], [("lowered", "")] * len(want))
-            out[lanes] = T.run([d / f"fast{lanes}"]).stdout
-            apart = [(x[:500], y[:500]) for x, y in itertools.zip_longest(out["plain"].splitlines(), out[lanes].splitlines(), fillvalue="") if x != y]
-            self.assertEqual(apart[:3], [], f"with {lanes} lanes the program says something else")
-        text = out["plain"]
-        for x in ("bad byte", "too much: 255 at 150, ", "index out of bounds: the len is 33 but the index is 33"):
+            rust_with(self, f"fast{lanes}", d / f"plan{lanes}.json", RUST)
+        for x in ("bad byte", "too much: 255 at 150, ", "index out of bounds: the len is 33 but the index is 33", "bad half at 64: 65280"):
             self.assertIn(x, text)
         self.assertGreater(text.count("PANIC"), 50)
-        self.assertEqual((text.count("dropped push_checked"), text.count("dropped sum_checked")), (80, 80))
+        self.assertEqual([text.count(f"dropped {x}") for x in ("push_checked", "sum_checked", "swap_checked")], [80] * 3)
 
+
+# -- the whole way ----------------------------------------------------------------------------------------------------------------------------------------------
+
+LEFT = {  # what the planner does not take, and why. All others it has to prove
+    "one_of_two": "a turn writes something else", "retain8": "a filter in place", "retain32": "a filter in place", "looked_up": "not cheaper",
+    **dict.fromkeys(("zeros", "chosen_sum", "more_folds", "every_other"), "LLVM vectorizes this loop itself")}
+SIX = {  # what Wave H2.1 is about -> (loops in IR, functions in Rust)
+    "a cold way out x a filter": (("push", "push16", "push32", "grown"), ("push_new", "push_cap", "push_mut", "push_checked")), "a cold way out x a sum": (("checked_sum", "sum_of_some", "four_folds"), ("sum_checked",)),
+    "a filter x a sum": (("kept_sum",), ("sum_kept",)), "bits x a cold way out, a call x a sum": (("swapped", "called_sum"), ("swap_checked", "sum_fits")),
+    "a slot for one turn x a cold way out": (("slot_ask", "all_of_it"), ("sum_checked",)), "a call that only an unusual turn makes": (("told", "grown"), ("push_new", "push_mut"))}
+
+
+PLANNER = """import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+contracts, survey, out = map(Path, sys.argv[2:])
+from evis_opt import _context
+from pare_opt_x86_ext import kernels, machine, planner, walker_planner
+machine.OUT = out / "kept"  # an empty folder, here and in each of the processes that prove: what this worktree has proved before is not looked at
+stages, each = iter(("turn", "proofs")), planner.each
+
+
+def one_stage(*all_):  # the answers to each of the two stages, first all turns and then all other proofs, go to a cache of their own
+    with _context.environment(EVIS_PROOF_CACHE=str(out / next(stages))):
+        return each(*all_)
+
+
+if __name__ == "__main__":
+    planner.each = one_stage
+    with _context.environment(EVIS_FRESH_PROOFS="1"):
+        ctx = _context.load(contracts)
+        candidates, evidence, rows = walker_planner.make(contracts, survey / "vec", summaries=ctx.summaries, blackboards=ctx.blackboards)
+    walker_planner.write_plan(out / "plan.json", candidates, kernels.evis_digest())
+    (out / "said.json").write_text(json.dumps([[{"function": c.function, "params": c.params, "proof": evidence[c.proof_id]} for c in candidates], rows]))
+"""
+
+
+def planned(name, contracts, survey):
+    """({function: what the real planner says about it}, a row for each loop, {"turn", "proofs"}: [(what Bitwuzla said, what Z3 said, ms, ms)] for every question, its plan)"""
+    d = fresh(name)
+    (d / "plan.py").write_text(PLANNER)
+    T.run([sys.executable, "-B", d / "plan.py", TOOLS, contracts, survey, d])
+    candidates, rows = json.loads((d / "said.json").read_text())
+    said = {}
+    for stage in ("turn", "proofs"):
+        (file,) = (d / stage).rglob(smt_cache.FILE)
+        with contextlib.closing(sqlite3.connect(file)) as db:
+            said[stage] = db.execute("SELECT bz_res, z3_res, bz_ms, z3_ms FROM smt").fetchall()
+    return {c["function"]: c for c in candidates}, rows, said, d / "plan.json"
+
+
+class Proved(unittest.TestCase):
+    """Nothing here is made up: the plugin says what a loop is, Layer 1 what it does, `walker_planner` proves with Bitwuzla and Z3 that the blocks do that, and the plugin lowers its plan"""
+
+    def every_proof(self, survey, taken, rows, said):
+        """Each loop that is planned has all of the eleven obligations behind it, and both solvers have answered each question, now"""
+        # The proof of a turn also asks which way a branch goes, and there `sat` says that data decides. What it claims has to be `unsat`, or there is no candidate. All other proofs only claim.
+        self.assertEqual({x[:2] for x in said["proofs"]}, {("unsat", "unsat")})
+        self.assertLessEqual({x[:2] for x in said["turn"]}, {("unsat", "unsat"), ("sat", "sat")})
+        self.assertTrue(all(a > 0 and b > 0 for x in said.values() for got, _, a, b in x if got == "unsat"))  # each of them has worked on it
+        for name, c in taken.items():
+            e, params = c["proof"], c["params"]
+            t = walker_turn.Turn(next(m["turns"] for m in survey if e["turn"] in m["turns"])[e["turn"]]["text"])
+            with self.subTest(name):
+                want = {"block", "entrance", "done", "frozen"}  # block: early, rollback, seen. `undefined` is part of the proof of the turn
+                want |= {k for k, x in (("fold", t.folds), ("compact", t.cursors), ("page", t.d["stop"]), ("order", [x for x in t.d["outs"] if "cursor" not in x])) if x}
+                self.assertEqual({p["name"].split()[0] for p in e["proofs"]}, want)
+                self.assertTrue(all(p["proved"] is True and p["why"] == "" for p in e["proofs"]), e["proofs"])
+                self.assertEqual({p["name"].split()[0] for p in e["proofs"] if not p["queries"]}, {"frozen"})  # this one is about the text of the block
+                self.assertGreater(e["turn_proof"]["goals"], 0)
+                self.assertGreaterEqual(params["min"], max(16, 2 * params["lanes"] + 1))
+                if t.cursors and not t.d["stop"] and not params["again"]:
+                    self.assertGreaterEqual(params["min"], 64)  # `Backoff` looks at so many turns first
+        print(f"\n  {len(taken)} of {len(rows)} loops proved, with {len(said['turn'])} different questions about turns and {len(said['proofs'])} others to both solvers", file=sys.stderr)
+        self.assertGreater(len(said["proofs"]), 1000)
+
+    def test_loops(self):
+        """Loops in IR, and memory with a page behind it that nobody may touch"""
+        d, survey, _, _ = look("proved", text := module(*every().values()))
+        (d / "c").mkdir()
+        T.llvm("opt", f"-load-pass-plugin={evis()}", "-passes=evis-contract", "-disable-output", d / "in.ll", env={"EVIS_CONTRACT_OUT": d / "c", **CONTRACTS})
+        taken, rows, said, plan = planned("proved_loops", d / "c", d / "survey")
+        self.every_proof(survey, taken, rows, said)
+        self.assertEqual({r["function"]: r["why"] for r in rows}, {**dict.fromkeys(every(), ""), **LEFT})
+        self.assertEqual(set(taken), set(every()) - set(LEFT))
+        for what, (names, _) in SIX.items():
+            self.assertLessEqual(set(names), set(taken), what)
+        T.llvm("opt", f"-load-pass-plugin={evis()}", "-passes=evis-lower,verify", "-S", d / "in.ll", "-o", d / "proved.ll", env={"EVIS_PLAN": plan, "EVIS_LOG": d / "proved.log"})
+        self.assertEqual({k: v[0][1:] for k, v in T.log(d / "proved.log").items()}, dict.fromkeys(taken, ("lowered", "")))
+        ran = compared(self, sorted(taken), library(d, "plain", text), library(d, "fast", counted((d / "proved.ll").read_text())), random.Random(21), (*range(1, 70, 6), 63, 64, 65, 80, 100, 130, 257, 500, 777, 1000, 1000, 4096))
+        for name, (blocks, leaves) in ran.items():
+            with self.subTest(name):
+                self.assertGreater(blocks["evis.fast"], 50)
+                if name in STOPS:
+                    self.assertTrue(blocks["evis.leave"] > 0 and leaves > 10, (blocks, leaves))
+
+    def test_rust(self):
+        """rustc: real panics with their messages, unwinding, what is dropped, and slices that end in front of such a page"""
+        d, _, _ = rust()
+        survey = [json.loads(f.read_text()) for f in sorted((d / "s/vec/walker").glob("*.json"))]
+        taken, rows, said, plan = planned("proved_rust", d / "c", d / "s")
+        self.every_proof(survey, taken, rows, said)
+        self.assertEqual({short(r["function"]): r["why"] for r in rows if short(r["function"]) in RUST}, {**dict.fromkeys(RUST, ""), "zeros": LEFT["zeros"]})
+        self.assertEqual({short(f) for f in taken}, RUST - {"zeros"})
+        for what, (_, names) in SIX.items():
+            self.assertLessEqual(set(names), {short(f) for f in taken}, what)
+        rust_with(self, "proved", plan, RUST - {"zeros"})
 
 
 # -- the blocks that a prover gets ----------------------------------------------------------------------------------------------------------------------------------
@@ -850,7 +1005,7 @@ class Numbers(reader.Turn):
     def __init__(self, text, given, rng):
         super().__init__(text)
         self.on, self.tables_ = reader.OnNumbers(), {x["load"]: (k, x) for k, x in enumerate(self.d["looks"])}
-        self.known = {j: (given.get(j, rng.getrandbits(n["w"])) & (1 << n["w"]) - 1, n["w"]) for j, n in enumerate(self.nodes) if n["op"] in ("sym", "init")}
+        self.known = {j: (given.get(j, rng.getrandbits(n["w"])) & (1 << n["w"]) - 1, n["w"]) for j, n in enumerate(self.nodes) if n["op"] in ("sym", "init", "kept")}
         self.streams_, self.tables_at, self.memo = [], [], {}
 
     def at(self, node, t):
@@ -901,6 +1056,15 @@ def samples():
     return out, dynout.library(d, "blocks", ll.read_text())
 
 
+def distinct(d):
+    """The masks of the cursors, each once, in their order"""
+    return list(dict.fromkeys(x["mask"] for x in d["cursors"]))
+
+
+def whole32(n):
+    return (n + 31) // 32 * 32
+
+
 class Blocks(unittest.TestCase):
     def given(self, name, nodes, rng, **more):
         """node -> number for the arguments whose value matters"""
@@ -913,12 +1077,9 @@ class Blocks(unittest.TestCase):
         W = block["lanes"]
         t = Numbers(text, self.given(name, nodes, rng), rng)
         d, first = t.d, rng.choice((0, 1, rng.randrange(1000), (1 << 32) - 5))
-        inside = [(x["stream"], rng.randrange(40)) for x in d["outs"] if "cursor" in x and d["cursors"][x["cursor"]]["in_place"]]
         kinds = kinds_of(W, rng.choice((0, 20, 50, 80, 100)), stop, rng)
-        masks, moved = block["kept"], {}
-        for x in d["outs"]:
-            if "cursor" in x:
-                moved[x["stream"]] = masks.index(d["cursors"][x["cursor"]]["mask"])
+        masks = distinct(d)
+        lines, folds = [x for x in d["outs"] if "cursor" in x], [(x, t.nodes[x["node"]]["w"] // 8) for x in d["folds"]]
         kept = [rng.randrange(50) for _ in masks]
         # what the streams hold. Byte 0 of stream k at the first of these turns has the offset 0 here
         spans = []  # [low, high) of what W turns touch
@@ -933,66 +1094,51 @@ class Blocks(unittest.TestCase):
 
         leaves = any(not t.holds(g, first + i) for g in d["stop"] for i in range(W))
         count = [sum(t.at(m, first + i)[0] for i in range(W)) for m in masks]
-        writes = []  # (stream, how far from its pointer, bytes)
+        # memory: each stream ends in front of the page. Where a cursor writes the block says only what and which turns: `compactEight` is for `test_units`
+        at, wants = {}, {}
+        for k, x in enumerate(d["streams"]):
+            if k not in {y["stream"] for y in lines}:
+                at[f"stream{k}"] = areas[k].put(bytes(held[k])) - spans[k][0]
+                wants[k] = bytearray(areas[k].all())
         for i in range(W) if not leaves else ():
             for x in d["outs"]:
-                for off, node in x["elements"]:
-                    step, v = d["streams"][x["stream"]]["stride"], t.at(node, first + i)
-                    if "cursor" in x:
-                        m = masks[moved[x["stream"]]]
-                        if not t.at(m, first + i)[0]:
-                            continue
-                        off += step * (kept[moved[x["stream"]]] + sum(t.at(m, first + j)[0] for j in range(i)))
-                    else:
-                        off += step * i
-                    writes.append((x["stream"], off, v[0].to_bytes(v[1] // 8, "little")))
-
-        # memory: each stream ends in front of the page
-        pointers, wants = [], []
-        for k, x in enumerate(d["streams"]):
-            if inside and k == inside[0][0]:  # in the same area: what it reads begins `gap` elements behind the last one that was kept
-                pointers.append(pointers[0] - x["stride"] * (kept[0] + inside[0][1]))
-                wants.append(None)
-                continue
-            size = x["stride"] * (kept[moved[k]] + count[moved[k]]) if k in moved else spans[k][1]
-            low = 0 if k in moved else spans[k][0]
-            at = areas[k].put(bytes(size) if k in moved else bytes(held[k]))
-            pointers.append(at - low)
-            wants.append((at - areas[k].at, bytearray(areas[k].all())))
-        for k, off, v in writes:
-            home = 0 if wants[k] is None else k
-            to = pointers[k] + off - areas[home].at
-            wants[home][1][to:to + len(v)] = v
-        tables = [ctypes.create_string_buffer(x, 256) for x in t.tables_at]
-
-        numbers = (ctypes.c_uint64 * max(1, len(block["numbers"])))(*[first if j == -1 else t.at(j, first)[0] for j in block["numbers"]])
-        folds = block["folds"]
-        size = max([32] + [x["at"] + W * x["width"] // 8 for x in folds])
-        acc_in = bytearray(rng.randbytes(size))
-        for x in folds:
-            if x["op"] == "fadd_reassoc":
-                acc_in[x["at"]:x["at"] + 4 * W] = b"".join(bytes(ctypes.c_float(rng.randrange(1000))) for _ in range(W))
-        want = bytearray(acc_in)
-        for x, y in zip(folds, d["folds"]):
-            b = x["width"] // 8
-            for i in range(W) if not leaves else ():
-                if y["mask"] is None or t.at(y["mask"], first + i)[0]:
-                    at = x["at"] + i * b
-                    want[at:at + b] = t.combined(x["op"], (int.from_bytes(acc_in[at:at + b], "little"), x["width"]), t.at(y["node"], first + i))[0].to_bytes(b, "little")
-        given, out = ctypes.create_string_buffer(bytes(acc_in), size), ctypes.create_string_buffer(size)
-        kept_in, kept_out = (ctypes.c_uint64 * 4)(*kept), (ctypes.c_uint64 * 4)()
+                if "cursor" not in x:
+                    for off, node in x["elements"]:
+                        k, v = x["stream"], t.at(node, first + i)
+                        to = at[f"stream{k}"] + off + i * d["streams"][k]["stride"] - areas[k].at
+                        wants[k][to:to + v[1] // 8] = v[0].to_bytes(v[1] // 8, "little")
+        lanes, size = [], 0  # of each sum: where it begins, and what it is afterwards
+        for x, b in folds:
+            now = [bytes(ctypes.c_float(rng.randrange(1000))) if x["op"] == "fadd_reassoc" else rng.randbytes(b) for _ in range(W)]
+            then = [t.combined(x["op"], (int.from_bytes(v, "little"), 8 * b), t.at(x["node"], first + i))[0].to_bytes(b, "little") if not leaves and (x["mask"] is None or t.at(x["mask"], first + i)[0]) else v for i, v in enumerate(now)]
+            lanes.append((size, b"".join(now), b"".join(then)))
+            size += whole32(W * b)
+        given = bytearray(rng.randbytes(size))
+        for a, now, _ in lanes:
+            given[a:a + len(now)] = now
+        values = [b"".join(t.at(x["elements"][0][1], first + i)[0].to_bytes(t.nodes[x["elements"][0][1]]["w"] // 8, "little") for i in range(W)) for x in lines]
+        words = [sum(t.at(m, first + i)[0] << i for i in range(W)) for m in masks]
+        untouched = b"\x5a" * 512
+        buffers = {"numbers": b"".join((first if j == -1 else t.at(j, first)[0]).to_bytes(8, "little") for j in block["numbers"]) or bytes(8), "acc_in": bytes(given), "kept_in": b"".join(x.to_bytes(8, "little") for x in kept),
+                   **{x: untouched for x in ("acc_out", "kept_out", "vals", "masks")}, **{f"table{k}": x for k, x in enumerate(t.tables_at)}}
+        there = {x: ctypes.create_string_buffer(v, len(v) or 1) for x, v in buffers.items()}
+        self.assertLessEqual(max(size, sum(whole32(len(v)) for v in values)), len(untouched))
+        self.assertEqual(block["args"], ["numbers", *(["acc_in", "acc_out"] if folds else []), *(["kept_in", "kept_out"] if masks else []), *(["vals"] if lines else []), *(["masks"] if masks else []), *at, *(f"table{k}" for k in range(len(t.tables_at)))])
         f = getattr(lib, block["name"])
-        f.restype, f.argtypes = ctypes.c_int32, [ctypes.c_void_p] * (5 + len(pointers) + len(tables))
-        code = f(ctypes.addressof(numbers), ctypes.addressof(given), ctypes.addressof(out), ctypes.addressof(kept_in), ctypes.addressof(kept_out), *pointers, *map(ctypes.addressof, tables))
+        f.restype, f.argtypes = ctypes.c_int32, [ctypes.c_void_p] * len(block["args"])
+        code = f(*[at[x] if x in at else ctypes.addressof(there[x]) for x in block["args"]])
 
         self.assertEqual(code, int(leaves))
-        for k, x in enumerate(wants):
-            if x is not None:
-                self.assertTrue(areas[k].all() == x[1], f"stream {k}")
-        for x in folds:
-            a, b = x["at"], x["at"] + W * x["width"] // 8
-            self.assertEqual(out.raw[a:b], bytes(want[a:b]), x)
-        self.assertEqual(list(kept_out)[:len(kept)], kept if leaves else [a + b for a, b in zip(kept, count)])
+        for k, x in wants.items():
+            self.assertTrue(areas[k].all() == x, f"stream {k}")
+        for a, _, then in lanes:
+            self.assertEqual(there["acc_out"].raw[a:a + len(then)], then)
+        if masks:
+            self.assertEqual(there["kept_out"].raw, (b"".join(x.to_bytes(8, "little") for x in (kept if leaves else [a + b for a, b in zip(kept, count)])) + untouched)[:512])
+        self.assertEqual(there["masks"].raw, (b"".join(x.to_bytes(8, "little") for x in words if not leaves) + untouched)[:512])
+        for k, v in enumerate(values):
+            a = sum(whole32(len(x)) for x in values[:k])
+            self.assertEqual(there["vals"].raw[a:a + len(v)], untouched[:len(v)] if leaves else v, f"vals {k}")
         return leaves
 
     def test_blocks(self):
@@ -1011,6 +1157,75 @@ class Blocks(unittest.TestCase):
                     self.assertEqual(sorted(set(left)), [False, True] if json.loads(text)["stop"] else [False])
                     ran[W] += len(left)
         self.assertGreater(min(ran[W] for W in (8, 16, 32)), 700)
+
+    def test_sums(self):
+        """All lanes of a sum and what it began with, in one number"""
+        known, lib = samples()
+        ran = 0
+        for name, text, _, blocks in known:
+            rng, t = random.Random(name), Numbers(text, {}, random.Random(name))
+            folds = [(x["op"], t.nodes[x["node"]]["w"]) for x in t.d["folds"]]
+            for W, block in blocks.items():
+                if isinstance(block, str) or not folds:
+                    self.assertTrue(isinstance(block, str) or block["fold"] is None, name)
+                    continue
+                f = getattr(lib, block["fold"])
+                f.restype, f.argtypes = None, [ctypes.c_void_p] * 3
+                for _ in range(20):
+                    given, first, want = b"", b"", []
+                    for op, w in folds:
+                        bits = lambda: int.from_bytes(bytes(ctypes.c_float(rng.randrange(1000))), "little") if op == "fadd_reassoc" else rng.getrandbits(w)  # noqa: B023, E731
+                        now, all_ = [bits() for _ in range(W)], bits()
+                        given += (b"".join(x.to_bytes(w // 8, "little") for x in now) + bytes(32))[:whole32(W * w // 8)]
+                        first += all_.to_bytes(8, "little")
+                        want.append(functools.reduce(lambda x, y: t.combined(op, (x, w), (y, w))[0], now, all_))  # noqa: B023
+                    out = (ctypes.c_uint64 * len(folds))()
+                    f(ctypes.create_string_buffer(given, len(given)), ctypes.create_string_buffer(first, len(first)), out)
+                    self.assertEqual([x & (1 << w) - 1 for x, (_, w) in zip(out, folds)], want, (name, W))
+                    ran += 1
+        self.assertGreater(ran, 500)
+
+    def test_units(self):
+        """Eight elements next to each other, for all 256 masks. Up to eight elements from `out` on may be anything, and nothing else changes"""
+        known, lib = samples()
+        names, area, rng = {x for *_, blocks in known for b in blocks.values() if not isinstance(b, str) for x in b["units"]}, Arena(1), random.Random(5)
+        self.assertEqual({tuple(x.split("_")[3:5]) for x in names}, {(str(e), str(half)) for e in (1, 2, 4) for half in range(4)})
+        for name in names:
+            size, half = map(int, name.split("_")[3:5])
+            f = getattr(lib, name)
+            f.restype, f.argtypes = ctypes.c_uint64, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64]
+            for mask in range(256):
+                values, bits = rng.randbytes(32 * 4), rng.getrandbits(32) & ~(255 << 8 * half) | mask << 8 * half
+                want = b"".join(values[size * i:][:size] for i in range(8 * half, 8 * half + 8) if bits >> i & 1)
+                out = area.put(bytes(8 * size))
+                before = area.all()[:out - area.at]
+                self.assertEqual(f(ctypes.create_string_buffer(values, len(values)), out, bits), mask.bit_count(), (name, mask))
+                self.assertEqual(ctypes.string_at(out, len(want)), want, (name, mask))
+                self.assertTrue(area.all()[:out - area.at] == before, (name, mask))
+
+    def test_ends(self):
+        """What the loop goes on with in each phi and each number in memory, after so many turns, against the text"""
+        known, lib = samples()
+        ran = collections.Counter()
+        for name, text, nodes, blocks in known:
+            rng, d = random.Random(name), json.loads(text)
+            for block in (b for b in blocks.values() if not isinstance(b, str)):
+                rows = {(what, x[what]): x for x in block["done"] for what in ("phi", "cell") if what in x}
+                self.assertEqual(set(rows), {("phi", x["phi"]) for x in d["slots"] + d["cursors"] if "phi" in x} | {("cell", i) for i in range(len(d["kept"]))}, name)
+                for turns in (1, 7, 64, 1000, (1 << 40) + 3):
+                    t = Numbers(text, self.given(name, nodes, rng), rng)
+                    first, kept = [rng.getrandbits(64) for _ in d["cursors"]], [rng.randrange(turns + 1) for _ in distinct(d)]
+                    t.known.update({j: (kept[int(n["c"][0])], 64) for j, n in enumerate(t.nodes) if n["op"] == "kept"})
+                    want = {("phi", x["phi"]): t.at(x["form"], turns) for x in d["slots"] if "phi" in x}
+                    want |= {("phi", x["phi"]): (first[c] + x["unit"] * kept[distinct(d).index(x["mask"])] & (1 << 64) - 1, 64) for c, x in enumerate(d["cursors"]) if "phi" in x}
+                    want |= {("cell", i): t.at(x["now"], turns - 1) for i, x in enumerate(d["kept"])}
+                    for key, x in rows.items():
+                        f = getattr(lib, x["name"])
+                        f.restype, f.argtypes = ctypes.c_uint64, [ctypes.c_void_p]
+                        given = [turns if n == -1 else first[n["first"]] if isinstance(n, dict) and "first" in n else kept[n["kept"]] if isinstance(n, dict) else t.known[n][0] for n in x["numbers"]]
+                        self.assertEqual(f((ctypes.c_uint64 * max(1, len(given)))(*given)) & (1 << want[key][1]) - 1, want[key][0], (name, key, turns))
+                        ran[key[0]] += 1
+        self.assertTrue(ran["phi"] > 500 and ran["cell"] >= 15, ran)  # one loop has a length in memory
 
     def test_entrances(self):
         """How many turns the fast loop gets, and where areas may lie, against counting them one by one"""
@@ -1210,35 +1425,12 @@ class Refused(unittest.TestCase):
 
 # -- one function at a time -------------------------------------------------------------------------------------------------------------------------------------------
 
-CALL = "  detail::surveyLanesFunction(F, FAM, FP, Hook, OutDir);\n"
-
-
-@once
-def wired():
-    """This library, but the pass for one function also asks the walker. Nobody calls `surveyWalkerFunction` yet, that is for Wave H2c"""
-    source = BASE / "hooks-src"
-    for f in (f for f in (ROOT / "llvm-plugin").rglob("*") if f.is_file()):
-        text = f.read_bytes()
-        if f.name == "evis_vec.cpp":
-            assert text.count(CALL.encode()) == 1 and b"surveyWalkerFunction(F, " not in text
-            text = text.replace(CALL.encode(), (CALL + CALL.replace("surveyLanesFunction", "surveyWalkerFunction")).encode())
-        to = source / f.relative_to(ROOT / "llvm-plugin")
-        if not to.exists() or to.read_bytes() != text:
-            to.parent.mkdir(parents=True, exist_ok=True)
-            to.write_bytes(text)
-        shutil.copymode(f, to)
-    r = T.run(["bash", source / "build_evis.sh", BASE / "hooks"], {"EVIS_BUILD_JOBS": os.environ.get("EVIS_WORKERS", "1")}, ok=False)
-    if r.returncode or "warning" in r.stderr:
-        raise AssertionError(r.stderr[-4000:])
-    return Path(r.stdout.split()[-1])
-
-
 class Hooks(unittest.TestCase):
     def test_a_function_and_its_module(self):
         """What the survey of a module says about all functions, the survey of one says about it: loops, turns and blocks"""
         text = module(*every().values(), *(x for x, _ in more_refusals().values()))
         _, whole, lls, _ = look("whole", text)
-        _, parts, few, _ = look("parts", text, plugin=wired(), passes="function(evis-survey)")
+        _, parts, few, _ = look("parts", text, passes="function(evis-survey)")
         rows = lambda ms, key: sorted(json.dumps(x, sort_keys=True) for m in ms for x in m.get(key, ()))  # noqa: E731
         self.assertGreater(len(parts), 40)
         for key in ("loops", "refused"):

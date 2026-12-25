@@ -3,14 +3,15 @@
 
     /home/micah/work/pare-ood/pare_slot.py --slots 2 -- python3 -B tools/test_evis_walker_proofs.py [Class ...]
 
-The turns are those of tools/fixtures/walker_turns.json. evis_vec_walker.cpp does not write any blocks yet, so `Sample` writes them: the five phases as LLVM IR, compiled like the blocks of
-the plugin. The contracts are real ones, of the loops in LOOPS.
+The turns are those of tools/fixtures/walker_turns.json, and `Sample` writes a block for each: the five phases as LLVM IR, compiled like the blocks of the plugin. So a block can be wrong in
+one place without another plugin. `Real` takes what libevis.so writes, and `Proved` in test_evis_vec_walker.py goes the whole way. The contracts are real ones, of the loops in LOOPS.
 
   Rules         what goes together and what does not, with the words of the fixture
   Turns         a turn is one turn of its contract; turns that are wrong in one way
   Blocks        all other proofs, for each turn that is allowed and several numbers of lanes
   Mutants       for each of the eleven obligations something that breaks it, and both solvers have to say so
   Digest        what the instructions mean is in the name of each proof
+  Real          surveys that libevis.so has written: numbers in memory, cursors with different masks, tables, and each of these wrong in one place
   Entrances     areas that are read backwards (`reversed8`), which Bitwuzla did not finish in 200 s
   Upgrades      the stack that a proof knows, and the inverse of a 4x4 matrix of f64 within seconds
   Planner       from a survey to candidates, and what vec.py makes of them
@@ -37,6 +38,7 @@ sys.path.insert(0, str(TOOLS))
 
 BASE = ROOT / "target/wh-h2b-test"
 
+import test_evis_vec_walker as walker  # noqa: E402  its loops
 from evis_opt import _context, adapters, vec  # noqa: E402
 from evis_test_plugin import evis  # noqa: E402
 from pare_contract import schema  # noqa: E402
@@ -896,6 +898,139 @@ out.block:
 """
 
 
+# -- what the plugin writes ------------------------------------------------------------------------------------------------------------------------------
+
+@once
+def real():
+    """{function: what `walker_planner.gather` finds for it} of a survey by libevis.so: state in memory, two cursors, a slot, a table, elements of 2 bytes, and a turn that ends with what it loaded"""
+    loops_ = {**walker.every(), "last_seen": walker.loop("last_seen", "a n k out", [("l", "i8", "0", "%x")], walker.get() + walker.ASK.replace("ok", "back") + "  %v = xor i8 %x, %k\n" + walker.put("%v", at="%i"), blocks=walker.bad(("i8", "%l")), end=[("i8", "%x")])}
+    d = fresh("real")
+    (d / "in.ll").write_text(walker.module(*(loops_[n] for n in ("grown", "parted", "slot_ask", "looked_up", "push16", "kept_sum", "last_seen"))))
+    for name, passes, env in (("c", "evis-contract", {"EVIS_CONTRACT_OUT": d / "c", **walker.CONTRACTS}), ("s", "evis-survey", {"EVIS_SURVEY": d / "s", "EVIS_SURVEY_ENGINES": "vec"})):
+        (d / name).mkdir()
+        llvm("opt", f"-load-pass-plugin={evis()}", f"-passes={passes}", "-disable-output", d / "in.ll", env=env)
+    return {x[1]["function"]: x for x in walker_planner.gather(d / "c", d / "s/vec")}
+
+
+class Real(unittest.TestCase):
+    """Turns and samples as libevis.so writes them, with one thing changed. What both sides have agreed on in Wave H2.1: numbers in memory, one count for each mask, `done` for each number that
+    goes back, and an entrance that leaves the last turns to the loop"""
+
+    def turn(self, name, change=lambda t: None):
+        """(evidence, why not, what the solvers said) if the plugin had said this about the turn"""
+        (found, x, turn, *_) = real()[name]
+        about, text = copy.deepcopy(x["about"]), json.loads(turn["text"])
+        change(about), change(text)
+        return walker_proofs.check(found[0], about, json.dumps(text, sort_keys=True))
+
+    def spec(self, name, lanes=8):
+        (_, _, turn, _, bodies, _, _) = real()[name]
+        return walker_turn.Turn(turn["text"]), next(b for b in turn["blocks"] if not isinstance(b, str) and b["lanes"] == lanes), dict(bodies)
+
+    def test_a_turn_as_it_is(self):
+        for name in real():
+            with self.subTest(name):
+                self.assertEqual(self.turn(name)[1], None if name != "last_seen" else "the loop goes on with something that its last turn has loaded, and behind the fast loop it would be loaded again")
+
+    def test_state_in_memory(self):
+        """`grown` loads its room and its place in each turn, and some turns write a new length"""
+        def node(i, **change):
+            return lambda t: t["nodes"][i].update(change)
+
+        def kept(**change):
+            return lambda t: t["kept"][0].update(change)
+        t = json.loads(real()["grown"][2]["text"])
+        ((k,), slots, (cursor,)) = t["kept"], [x for x in t["slots"] if "at" in x], t["cursors"]
+        self.assertEqual((k["cursor"], len(slots), k["off"], cursor["phi"]), (0, 2, 16, 1))
+        cap = next(i for i, n in enumerate(t["nodes"]) if n["op"] == "init")
+        found = {"another number": node(k["now"], c=["1", "1", "1"]), "twice as far": node(k["now"], c=["0", "2", "1"]), "in every turn": lambda t: t.update(kept=[{**{x: y for x, y in k.items() if x != "cursor"}, "now": cap}])}
+        for what, change in found.items():
+            with self.subTest(what):
+                facts, why, answers = self.turn("grown", change)
+                self.assertIsNone(facts)
+                self.assertEqual(answers and tuple(answers), SPOILED, why)
+        for what, change, why in (("nobody puts it back", lambda t: t.update(kept=[]), "a turn changes state that the plugin does not mention"), ("where the place lies", kept(off=8), "a turn writes less than the plugin says")):
+            with self.subTest(what):
+                self.assertEqual(self.turn("grown", change), (None, why, None))
+        begin = "state that begins with something else than what is in memory"
+        for what, change, why in (("nowhere", kept(off=24), "state that is nowhere"), ("twice", lambda t: t.update(kept=2 * t["kept"]), "state that is put back twice, or where nothing is written"),
+                                  ("where nothing is written", lambda t: t["blocks"][0].update(writes=False), "state that is put back twice, or where nothing is written"), ("of a turn", kept(now=0), "state of a cursor that depends on the turn"),
+                                  ("a slot that begins with something else", lambda t: next(x for x in t["slots"] if "at" in x).update(first=t["slots"][0]["first"]), begin), ("state that moves", lambda t: t["blocks"][0].update(root=0), "state that moves"),
+                                  ("a count in a slot", lambda t: t["slots"][0].update(now=k["now"]), "how many turns have moved a cursor, where nobody knows it")):
+            with self.subTest(what):
+                self.assertEqual(self.turn("grown", change), (None, f"error {ValueError(why)!r}", None))
+
+    def test_a_slot_of_one_turn(self):
+        self.assertEqual(self.turn("slot_ask", lambda t: t.update(scratch=[], apart=[x for x in t["apart"] if max(x[:2]) < 2]))[:2], (None, "a turn uses memory that the plugin does not mention"))
+
+    def test_two_cursors(self):
+        """Each has a mask of its own, and what one of them keeps the other one does not"""
+        t = json.loads(real()["parted"][2]["text"])
+        self.assertEqual(len({c["mask"] for c in t["cursors"]}), 2)
+
+        def swap(t):
+            a, b = t["cursors"]
+            a["mask"], b["mask"] = b["mask"], a["mask"]
+        facts, why, answers = self.turn("parted", swap)
+        self.assertIsNone(facts)
+        self.assertEqual(answers and tuple(answers), SPOILED, why)
+
+    def done(self, name, change=lambda rows, bodies: None):
+        t, spec, bodies = self.spec(name)
+        spec = {**spec, "done": copy.deepcopy(spec["done"])}
+        change(spec["done"], bodies)
+        return says(walker_proofs.done_queries(t, spec, bodies))
+
+    def test_what_the_loop_goes_on_with(self):
+        """Obligation 6, for numbers in memory and for cursors with different masks"""
+        def plus_one(row):
+            return lambda rows, bodies: bodies.update({rows[row]["name"]: re.sub(r"ret i64 (\S+)", r"%more = add i64 \1, 1\n  ret i64 %more", bodies[rows[row]["name"]])})
+
+        def other(rows, _):
+            (x,) = [x for x in rows if x.get("phi") == json.loads(real()["parted"][2]["text"])["cursors"][0]["phi"]]
+            (n,) = [n for n in x["numbers"] if isinstance(n, dict) and "kept" in n]
+            n["kept"] = 1
+        self.assertEqual((self.done("grown"), self.done("parted")), ({}, {}))
+        rows = self.spec("grown")[1]["done"]
+        cell = next(i for i, x in enumerate(rows) if "cell" in x)
+        self.assertEqual(self.done("grown", plus_one(cell)), {"done cell 0": SPOILED})
+        self.assertEqual(self.done("parted", other), {f"done phi {json.loads(real()['parted'][2]['text'])['cursors'][0]['phi']}": SPOILED})
+        for change in (lambda rows, _: rows.pop(cell), lambda rows, _: rows.append(rows[cell]), lambda rows, _: rows[cell].update(cell=1)):
+            with self.assertRaisesRegex(solver.Reject, "nobody says what the loop goes on with"):
+                self.done("grown", change)
+
+    def entrance(self, name, change=lambda body: body, lanes=8):
+        t, spec, bodies = self.spec(name, lanes)
+        return says(walker_proofs.entrance_queries(t, spec, change(bodies[spec["enter"]["name"]]), lanes))
+
+    def test_the_way_in(self):
+        """Obligation 9. The distance of the table is asked with the turns that the loop keeps, and elements of 2 bytes do not keep a solver busy"""
+        for name in ("looked_up", "push16", "parted", "grown"):
+            with self.subTest(name):
+                self.assertEqual(self.entrance(name), {})
+        self.assertEqual(self.entrance("looked_up", lambda b: re.sub(r"(icmp uge i64 %\d+), 257", r"\1, 1", b)), {"beside 0 1": SPOILED})
+        for name in ("push16", "looked_up"):  # one of the two distances between what is read and what is written
+            body = self.spec(name)[2][self.spec(name)[1]["enter"]["name"]]
+            first = re.search(r"icmp uge i64 (%\d+), (%\d+)", body)[0]
+            self.assertIn("apart 0 1", self.entrance(name, lambda b: b.replace(first, first.replace("uge", "ne"), 1)))  # noqa: B023
+
+    def test_no_turn_is_left_for_the_loop(self):
+        """The last turn is the loop's own: without the subtraction the proof cannot even be stated"""
+        with self.assertRaises(solver.Reject):
+            self.entrance("push16", lambda b: re.sub(r"= call i64 @llvm\.usub\.sat\.i64\(i64 (%\d+), i64 1\)", r"= add i64 \1, 0", b))
+
+    def test_the_conditions_of_a_guard(self):
+        """`x == 1` is `1 == x` for z3, and each condition has to be found on its own"""
+        x, y = solver.z.BitVecs("x y", 64)
+        bit = lambda c: solver.z.If(c, solver.bv(1, 1), solver.bv(0, 1))  # noqa: E731
+        both = bit(x == 5) & bit(solver.z.ULT(y, 7)) & solver.bv(1, 1)
+        for q in (both == solver.bv(1, 1), solver.conj(both == solver.bv(1, 1), y != x)):
+            self.assertIn(str(x == 5), [str(c) for c in walker_proofs.conditions(q)])
+            self.assertEqual(asked([("same", solver.z.Not(solver.conj(*walker_proofs.conditions(q)) == q))]), {"same": PROVED})
+        self.assertEqual(walker_proofs.unshifted("  %1 = shl i64 %0, 3\n  %2 = shl nuw nsw i64 %1, 1\n  %3 = shl i64 %2, %1\n  %4 = shl i8 %x, 9\n"),
+                         "  %1 = mul i64 %0, 8\n  %2 = mul i64 %1, 2\n  %3 = shl i64 %2, %1\n  %4 = shl i8 %x, 9\n")
+
+
 class Entrances(unittest.TestCase):
     """The question whether two areas are apart, if one of them is read backwards"""
 
@@ -1097,6 +1232,9 @@ class Planner(unittest.TestCase):
             self.assertTrue(evidence[c.proof_id]["proofs"])
             self.assertGreaterEqual(c.params["min"], max(16, 2 * c.params["lanes"] + 1))
             self.assertFalse({"cold", "dynout", "reductions"} & set(c.params))
+            if c.function in ("kept_sum", "called"):  # filters that nobody comes back to: `Backoff` in evis_vec_lower.cpp looks at 64 turns before the first block
+                self.assertGreaterEqual(c.params["min"], walker_planner.TRIAL)
+        self.assertEqual(walker_planner.TRIAL, int(re.search(r"constexpr unsigned Trial = (\d+)", (ROOT / "llvm-plugin/evis/evis_vec_lower.cpp").read_text())[1]))
         self.assertEqual({c.function: c.loop.data_dependent_exit for c in candidates}["until_zero"], True)
         plan = walker_planner.write_plan(fresh("plan") / "p.json", candidates, kernels.evis_digest())
         self.assertEqual(len(plan["stage2_lowering"]), len(self.SOME))

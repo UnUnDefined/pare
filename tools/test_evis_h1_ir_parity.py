@@ -8,7 +8,7 @@
               them afterwards is not compared: one `freeze` more is enough for another order of instructions
     Refusals  every loop that a survey has looked at stands in its file, under "loops" or under "refused" (H1c)
     Hooks     the surveys of single functions, which only a link will use, say what the survey of the whole module says
-    Entries   an entry for the walker that Wave H2 is to bring is refused, and changes nothing
+    Entries   an entry for the walker of Wave H2 goes to it, and one for two files of Engine A is refused and changes nothing
     Fixture   the turns of tools/fixtures/walker_turns.json are what the loops beside them do
 
 Compared with the library built from BEFORE, the commit that H1 started from, in target/wh-h1/base. Nothing is checked in as an expected result. The loops are those of the suites
@@ -141,10 +141,10 @@ def folder(*names):
 
 @once
 def surveyed(which, name):
-    """{file: text} of a survey"""
+    """{file: text} of a survey, without what the walker says: it has its own version of a turn, and test_evis_vec_walker.py reads that"""
     d, (source, passes, _, _) = folder("survey", which, name), module(name)
     T.llvm("opt", f"-load-pass-plugin={PLUGINS[which]()}", f"-passes={passes}", "-disable-output", source, env={"EVIS_SURVEY": d, "EVIS_SURVEY_ENGINES": "vec"})
-    return {str(f.relative_to(d)): f.read_text() for f in sorted(d.rglob("*")) if f.is_file()}
+    return {str(f.relative_to(d)): f.read_text() for f in sorted(d.rglob("*")) if f.is_file() and f.parent.name != "walker"}
 
 
 def turns(which, name):
@@ -524,22 +524,34 @@ class Hooks(unittest.TestCase):
         """Wave H2c wired all single-function Engine A survey hooks into evis_vec.cpp"""
         d = folder("hooks", "now")
         T.llvm("opt", f"-load-pass-plugin={evis()}", "-passes=function(evis-survey)", "-disable-output", module("reduce")[0], env={"EVIS_SURVEY": d, "EVIS_SURVEY_ENGINES": "vec"})
-        self.assertEqual({str(f.parent.relative_to(d)) for f in d.rglob("*.json")}, {"reduce", "vec", "vec/coldexit", "vec/dynout"})
+        self.assertEqual({str(f.parent.relative_to(d)) for f in d.rglob("*.json")}, {"reduce", "vec", "vec/coldexit", "vec/dynout", "vec/walker"})
 
 
 class Entries(unittest.TestCase):
-    def test_the_walker_is_not_there_yet(self):
-        (_, x, ir, key), hook = turns("now", "reduce")[0], module("reduce")[3]
-        source = module("reduce")[0]
-        for more, why in (({"walker": 2}, "no walker yet"), ({"walker": 2, "cold": 1}, "an entry for more than one file of Engine A"),
-                          ({"walker": 2, "reductions": [{"op": "add", "width": 8}]}, "an entry for more than one file of Engine A")):
-            with self.subTest(more):
-                d = folder("walker", str(len(more)), *sorted(more))
-                plan_schema.write_plan(d / "plan.json", plan_schema.build_plan({"stage2_lowering": [T.entry(x["function"], ir, x["header"], "vec_lanes", hook, lanes=16, turn_sha256=x["turn"], min=16, **more)]}, key, "0" * 64))
-                T.llvm("opt", f"-load-pass-plugin={evis()}", "-passes=evis-lower,verify", "-S", source, "-o", d / "out.ll", env={"EVIS_PLAN": d / "plan.json", "EVIS_LOG": d / "log"})
-                self.assertEqual(T.log(d / "log")[x["function"]], [("vec_lanes", "skipped", why)])
-                T.llvm("opt", "-passes=verify", "-S", source, "-o", d / "plain.ll")
-                self.assertEqual(module_text((d / "out.ll").read_text()), module_text((d / "plain.ll").read_text()))
+    def test_the_walker_has_entries_of_its_own(self):
+        """`{"walker": 2}` goes to the walker of Wave H2a and nowhere else, and nobody may ask for two files of Engine A at once"""
+        source, passes, _, hook = module("reduce")
+        d = folder("walker", "survey")
+        T.llvm("opt", f"-load-pass-plugin={evis()}", f"-passes={passes}", "-disable-output", source, env={"EVIS_SURVEY": d, "EVIS_SURVEY_ENGINES": "vec"})
+        (m,) = [json.loads(f.read_text()) for f in (d / "vec/walker").glob("*.json")]
+        mine = next(x for x in m["loops"] if "turn" in x and "reductions" not in x)
+        _, theirs, ir, key = next(x for x in turns("now", "reduce") if x[1]["function"] == mine["function"] and x[0] == "reduce")
+        twice = "an entry for more than one file of Engine A"
+        T.llvm("opt", "-passes=verify", "-S", source, "-o", d / "plain.ll")
+        plain = module_text((d / "plain.ll").read_text())
+        for i, (turn, more, said) in enumerate(((mine["turn"], {"walker": 2}, ("lowered", "")), (theirs["turn"], {"walker": 2}, None), (mine["turn"], {"walker": 2, "cold": 1}, ("skipped", twice)),
+                                                (theirs["turn"], {"walker": 2, "reductions": [{"op": r["op"], "width": r["width"]} for r in theirs["reductions"]]}, ("skipped", twice)))):
+            with self.subTest(more, turn=turn):
+                e = T.entry(mine["function"], ir, mine["header"], "vec_lanes", hook, lanes=16, turn_sha256=turn, min=16, **more)
+                plan_schema.write_plan(d / f"plan{i}.json", plan_schema.build_plan({"stage2_lowering": [e]}, key, "0" * 64))
+                T.llvm("opt", f"-load-pass-plugin={evis()}", "-passes=evis-lower,verify", "-S", source, "-o", d / f"out{i}.ll", env={"EVIS_PLAN": d / f"plan{i}.json", "EVIS_LOG": d / f"log{i}"})
+                ((kind, did, why),) = T.log(d / f"log{i}")[mine["function"]]
+                if said:
+                    self.assertEqual((kind, did, why), ("vec_lanes", *said))
+                else:  # the walker has looked at the loop, and it is not the turn that somebody has proved
+                    self.assertEqual((kind, did), ("vec_lanes", "skipped"))
+                    self.assertNotIn(why, ("", "no walker yet", twice))
+                self.assertEqual(module_text((d / f"out{i}.ll").read_text()) == plain, did == "skipped")
 
 
 # -- turns for Wave H2 --------------------------------------------------------------------------------------------------------------
