@@ -25,10 +25,21 @@ questions that were answered here, so a later one that is close to its limit can
 turn it off with EVIS_NO_PROOF_CACHE=1. It is also off with verify.STRICT_SMT and in a process where somebody has put another function in the place of one
 of those here (`_untouched`).
 """
+import atexit
 import contextlib
+import ctypes
 import functools
+import json
 import os
+from pathlib import Path
+import re
+import resource
+import select
+import shutil
+import signal
+import subprocess
 import sys
+import threading
 import time
 
 import bitwuzla
@@ -251,6 +262,193 @@ def _xor_sat_solver():
     if mode in ("auto", "kissat") and _bz_has_kissat():
         return "kissat"
     return "cadical"
+
+
+_L1_UF_RE = re.compile(r"\(declare-fun\s+(?:\|[^|]*\||\S+)\s+\(\s*[^)\s]")
+
+
+def _lee_binary():
+    raw = (os.environ.get("EVIS_LEE_SAT") or "auto").strip().lower()
+    if raw in ("0", "off", "false", "no"):
+        return None
+    if shared_config is not None:
+        return shared_config.lee_sat_binary()
+    env_bin = (os.environ.get("EVIS_PARE_BV_SAT") or "").strip()
+    if env_bin:
+        p = Path(env_bin).expanduser()
+        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
+    found = shutil.which("pare-bv-sat")
+    if found:
+        return found
+    direct = Path.home() / ".cache/evis-solvers/pare-bv-sat/bin/pare-bv-sat"
+    return str(direct) if direct.is_file() and os.access(direct, os.X_OK) else None
+
+
+def _lee_enabled():
+    return _lee_binary() is not None
+
+
+def _is_pure_bv_text(text):
+    return (
+        "(Array " not in text
+        and "FloatingPoint" not in text
+        and "(fp." not in text
+        and not _L1_UF_RE.search(text)
+    )
+
+
+def _l1_lee_preexec():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_AS, (12 << 30, 12 << 30))
+    try:
+        libc = ctypes.CDLL(None)
+        libc.prctl(4, 0, 0, 0, 0)
+        libc.prctl(1, signal.SIGKILL, 0, 0, 0)
+    except Exception:
+        pass
+    if os.getppid() == 1:
+        os._exit(0)
+
+
+class _L1LeeProc:
+    """Persistent single-threaded `pare-bv-sat --serve --threads 1` worker for Layer-1 pure-BV XOR queries."""
+
+    def __init__(self):
+        self.binary = None
+        self.proc = None
+        self.buf = bytearray()
+
+    def close(self, kill=True):
+        if self.proc is not None:
+            for s in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                try:
+                    if s:
+                        s.close()
+                except Exception:
+                    pass
+            if kill:
+                try:
+                    self.proc.kill()
+                    self.proc.wait(timeout=2)
+                except Exception:
+                    pass
+            self.proc = None
+            self.buf = bytearray()
+
+    def _ensure(self, binary):
+        if self.proc is None or self.proc.poll() is not None or self.binary != binary:
+            self.close()
+            self.binary = binary
+            self.proc = subprocess.Popen(
+                [binary, "--serve", "--threads", "1"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                bufsize=0, preexec_fn=_l1_lee_preexec,
+            )
+            os.set_blocking(self.proc.stdin.fileno(), False)
+            os.set_blocking(self.proc.stdout.fileno(), False)
+            os.set_blocking(self.proc.stderr.fileno(), False)
+            self.buf = bytearray()
+
+    def ask(self, binary, text, limit_ms, want_model=False):
+        try:
+            self._ensure(binary)
+        except Exception:
+            return "unknown", None, QUESTION_MS, False
+        payload = memoryview((json.dumps({
+            "cmd": "solve_smt2",
+            "smt2": text,
+            "timeout_ms": max(1, int(limit_ms)),
+            "produce_model": bool(want_model),
+            "fraig": True,
+            "emit_cuts": False,
+            "max_threads": 1,
+        }, separators=(",", ":")) + "\n").encode("utf-8"))
+        sent = 0
+        deadline = time.monotonic() + max(AT_LEAST, PATIENCE * limit_ms) / 1000.0
+        in_fd, out_fd, err_fd = self.proc.stdin.fileno(), self.proc.stdout.fileno(), self.proc.stderr.fileno()
+        poll = select.poll()
+        poll.register(in_fd, select.POLLOUT)
+        poll.register(out_fd, select.POLLIN)
+        poll.register(err_fd, select.POLLIN)
+        while True:
+            nl = self.buf.find(b"\n")
+            if nl >= 0:
+                line = bytes(self.buf[:nl])
+                del self.buf[:nl + 1]
+                try:
+                    obj = json.loads(line.decode("utf-8", "replace"))
+                except Exception:
+                    self.close()
+                    return "unknown", None, QUESTION_MS, False
+                if not isinstance(obj, dict) or not obj.get("ok"):
+                    return "unknown", None, QUESTION_MS, False
+                ans = obj.get("status", "unknown")
+                if ans not in ("unsat", "sat", "unknown"):
+                    return "unknown", None, QUESTION_MS, False
+                cost = QUESTION_MS + 1e-4 * int(obj.get("aig_nodes", 0)) + 0.05 * int(obj.get("fraig_sat_checks", 0))
+                model = obj.get("model") if (want_model and ans == "sat" and isinstance(obj.get("model"), dict)) else None
+                return ans, model, cost, False
+            left = deadline - time.monotonic()
+            if left <= 0:
+                self.close()
+                return "unknown", None, float(limit_ms), True
+            for fd, ev in poll.poll(min(left, 0.2) * 1000.0):
+                if fd == in_fd and (ev & select.POLLOUT):
+                    try:
+                        n = os.write(in_fd, payload[sent:sent + 65536])
+                        sent += n
+                        if sent >= len(payload):
+                            poll.unregister(in_fd)
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        self.close()
+                        return "unknown", None, QUESTION_MS, False
+                elif fd == out_fd and (ev & (select.POLLIN | select.POLLHUP)):
+                    try:
+                        chunk = os.read(out_fd, 65536)
+                    except BlockingIOError:
+                        chunk = b""
+                    if not chunk:
+                        self.close()
+                        return "unknown", None, QUESTION_MS, False
+                    self.buf.extend(chunk)
+                elif fd == err_fd and (ev & select.POLLIN):
+                    try:
+                        os.read(err_fd, 65536)
+                    except BlockingIOError:
+                        pass
+
+
+_L1_LEE = _L1LeeProc()
+_L1_LEE_LOCK = threading.RLock()
+
+
+def _l1_lee_close():
+    with _L1_LEE_LOCK:
+        _L1_LEE.close(kill=True)
+
+
+def _l1_lee_forked():
+    global _L1_LEE_LOCK
+    _L1_LEE_LOCK = threading.RLock()
+    _L1_LEE.close(kill=False)
+
+
+atexit.register(_l1_lee_close)
+os.register_at_fork(before=lambda: _L1_LEE_LOCK.acquire(), after_in_parent=lambda: _L1_LEE_LOCK.release(), after_in_child=_l1_lee_forked)
+
+
+def _run_lee_text(text, limit, want_model=False):
+    binary = _lee_binary()
+    if not binary:
+        return "unknown", None
+    with _L1_LEE_LOCK:
+        ans, model, cost, late = _L1_LEE.ask(binary, text, limit, want_model)
+    if ans in ("unsat", "sat"):
+        CLOCK.overdue += late
+        CLOCK.spend(cost)
+    return ans, model
 
 
 def _bz_xor_count(facts, stop_at=XOR_KISSAT_MIN):
@@ -593,16 +791,24 @@ def _run_z3(text, limit):
     return got[0]
 
 
+def _run_primary_text(text, limit):
+    if _lee_enabled() and _is_pure_bv_text(text) and text.count("(bvxor ") >= XOR_KISSAT_MIN:
+        r, _ = _run_lee_text(text, limit, want_model=False)
+        if r in ("unsat", "sat"):
+            return r
+    return _run_bitwuzla(text, limit)
+
+
 def _run_both(text, limit):
-    """(what Bitwuzla says, what Z3 says or None if it was not needed, what the first one cost). Both at once if there is time enough for that to pay."""
+    """(what primary solver says, what Z3 says or None if it was not needed, what the first one cost). Both at once if there is time enough for that to pay."""
     start = CLOCK.ms
     if side_by_side(limit):
         other = _TextInZ3(text, limit)
-        a, b = DualRunner().run(lambda: (_run_bitwuzla(text, limit), CLOCK.ms - start), other.ask, other.stop)
+        a, b = DualRunner().run(lambda: (_run_primary_text(text, limit), CLOCK.ms - start), other.ask, other.stop)
         if b:
             other.pay(b)
         return a[0], b and b[0], a[1]
-    a, first = _run_bitwuzla(text, limit), CLOCK.ms - start
+    a, first = _run_primary_text(text, limit), CLOCK.ms - start
     return a, _run_z3(text, limit) if a == "unsat" else None, first
 
 
@@ -643,6 +849,10 @@ def _how():
     sat = _xor_sat_solver()
     if sat != "cadical":
         extra["bz_xor"] = sat
+    if _lee_enabled():
+        lv = shared_config.lee_sat_version() if shared_config is not None else None
+        if lv:
+            extra["lee_xor"] = lv
     return shared_config.solver_fingerprint(extra)
 
 
@@ -1039,7 +1249,30 @@ class Session:
             self.asked[key] = hit.bz_res, limit
             return hit.bz_res
         start = CLOCK.ms
-        r = self.ask(InBitwuzla, ts, exact, limit, True)
+        r = "unknown"
+        if _lee_enabled() and limit > MIDDLE_MS and not any(t.uses("select") or (t.uses("lut") and not exact) for t in ts):
+            q_text = text
+            if q_text is None:
+                try:
+                    q_text = smtlib(ts, exact, True)
+                except Unsupported:
+                    q_text = None
+            if q_text and _is_pure_bv_text(q_text) and q_text.count("(bvxor ") >= XOR_KISSAT_MIN:
+                r, model = _run_lee_text(q_text, limit, want_model=True)
+                if r == "sat" and model is not None:
+                    order = _in_order(ts)
+                    vals = {}
+                    for i, t in enumerate(order):
+                        if t.op == "sym":
+                            raw = model.get(f"t{i}")
+                            if isinstance(raw, str) and raw.startswith("0x"):
+                                vals[t.val] = int(raw, 16)
+                    if len(vals) == sum(1 for t in order if t.op == "sym"):
+                        self.given = self.values_of[key] = vals
+                    else:
+                        r = "unknown"
+        if r == "unknown":
+            r = self.ask(InBitwuzla, ts, exact, limit, True)
         first = CLOCK.ms - start
         if r == "unsat":  # Z3 gets what is left. What takes the two of them longer is better asked in another way
             r = self._second(ts, exact, int(max(min(limit, CORE_MS), limit - CLOCK.ms + start)))
@@ -1073,13 +1306,13 @@ class Session:
         smt_cache.put_many([(text, r, r, bz_ms, z3_ms, note)], MODE, _how())
 
     def _second(self, ts, exact, limit):
-        """Z3 on what Bitwuzla refuted, in both of its ways. Most facts have no part in it. Bitwuzla names a few that are enough, at
+        """Z3 on what primary solver refuted, in both of its ways. Most facts have no part in it. Bitwuzla names a few that are enough, at
         once or if the whole is not easy, and if Z3 refutes those, it refutes all."""
-        few = self.solvers[InBitwuzla][0].few
+        few = self.solvers[InBitwuzla][0].few if InBitwuzla in self.solvers else None
         some = ts if few is None else [ts[i] for i in few]
         r = _agree(self.ask(InZ3, some, exact, min(limit, EASY_MS)))
         if r == "unknown" and limit > EASY_MS:
-            if few is None:
+            if few is None and InBitwuzla in self.solvers:
                 to, facts = self._terms(InBitwuzla, ts, exact)
                 core = to.core(facts, min(limit, CORE_MS), weight(ts))
                 some = [ts[i] for i in core] if core is not None else ts

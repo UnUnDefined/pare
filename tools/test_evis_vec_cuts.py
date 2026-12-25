@@ -866,12 +866,14 @@ class Fast(unittest.TestCase):
         """`unsat` of one solver ends nothing: the other one has to find it by itself, and if it does not, nothing is proved"""
         a, b, c, d, e = z.BitVecs("a b c d e", 32)
         hard = filtered(c * a * b + d * b + e * a) != filtered(a * e + (b * (a * c) + b * d))
-        answers, _, said = self.ask(hard, 1500)
-        self.assertEqual(answers, ("unsat", "unknown"))
-        self.assertGreater(said["ms"][1], 1000)  # Z3 had its time
-        with mock.patch.object(solver, "shared_cache", lambda part: None):
-            got = solver.decide([("hard", hard)], budget_ms=1500)
-        self.assertEqual((got["proved"], got["failed"]), (False, {"hard": ("unsat", "unknown")}))
+        with mock.patch.dict(os.environ, {"EVIS_SECOND_SOLVER": "z3"}):
+            solver.close_workers()
+            answers, _, said = self.ask(hard, 1500)
+            self.assertEqual(answers, ("unsat", "unknown"))
+            self.assertGreater(said["ms"][1], 1000)  # Z3 had its time
+            with mock.patch.object(solver, "shared_cache", lambda part: None):
+                got = solver.decide([("hard", hard)], budget_ms=1500)
+            self.assertEqual((got["proved"], got["failed"]), (False, {"hard": ("unsat", "unknown")}))
         for old, new, want in (("answer = str(solver.check())", 'answer = "unknown"', ("unsat", "unknown")), ("return str(parser.bitwuzla().check_sat())", 'return "unknown"', ("unknown", "unsat"))):
             with self.subTest(new), worker_with((old, new)), mock.patch.object(solver, "shared_cache", lambda part: None):
                 a = z.BitVec("a", 32)

@@ -5,6 +5,7 @@
     EVIS_CACHE_KEY         another key file than ~/.config/evis/cache.key. $PARE_CONTRACT_CACHE_KEY is taken if this one is not set
 """
 import functools
+import hashlib
 import json
 import os
 import re
@@ -79,9 +80,19 @@ def _solvers():
 
 
 def second_solver_mode():
-    """Configured 2nd-solver routing mode: 'auto' (default), 'yices2', or 'z3'."""
+    """Configured 2nd-solver routing mode: 'auto' (default), 'yices2', 'z3', or 'lee'."""
     mode = (os.environ.get("EVIS_SECOND_SOLVER") or "auto").strip().lower()
-    return mode if mode in ("auto", "yices2", "z3") else "auto"
+    return mode if mode in ("auto", "yices2", "z3", "lee") else "auto"
+
+
+def lee_sat_mode():
+    """Configured Lee-SAT (`pare-bv-sat`) mode: 'auto' (default), '1', or '0'."""
+    raw = (os.environ.get("EVIS_LEE_SAT") or "auto").strip().lower()
+    if raw in ("0", "off", "false", "no"):
+        return "0"
+    if raw in ("1", "on", "true", "yes"):
+        return "1"
+    return "auto"
 
 
 def bitwuzla_sat_mode():
@@ -147,14 +158,76 @@ def yices2_version():
     return _yices2_version_for(binary) if binary else None
 
 
+def lee_sat_binary():
+    """Locate an installed `pare-bv-sat` binary (EVIS_PARE_BV_SAT, PATH, or ~/.cache/evis-solvers/pare-bv-sat)."""
+    env_bin = (os.environ.get("EVIS_PARE_BV_SAT") or "").strip()
+    if env_bin:
+        p = Path(env_bin).expanduser()
+        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
+    found = shutil.which("pare-bv-sat")
+    if found:
+        return found
+    root = Path.home() / ".cache/evis-solvers/pare-bv-sat"
+    if root.is_dir():
+        direct = root / "bin/pare-bv-sat"
+        if direct.is_file() and os.access(direct, os.X_OK):
+            return str(direct)
+        for cand in sorted(root.glob("*/bin/pare-bv-sat"), reverse=True):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    return None
+
+
+@functools.lru_cache(16)
+def _lee_sat_version_for(binary_path, mtime_ns, size):
+    """Exact `pare-bv-sat` identity string (git rev + binary sha256 prefix) for `binary_path`."""
+    try:
+        p = Path(binary_path)
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        digest = h.hexdigest()
+        rev = ""
+        ver_file = p.parent.parent / "VERSION"
+        if ver_file.is_file():
+            meta = {}
+            for line in ver_file.read_text(errors="replace").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    meta[k.strip()] = v.strip()
+            if meta.get("sha256") == digest and meta.get("git_short"):
+                rev = meta["git_short"]
+        return f"pare-bv-sat {rev} {digest[:12]}".strip() if rev else f"pare-bv-sat {digest[:12]}"
+    except Exception:
+        return None
+
+
+def lee_sat_version():
+    """Exact `pare-bv-sat` identity string if installed and executable, else None."""
+    binary = lee_sat_binary()
+    if not binary:
+        return None
+    try:
+        st = os.stat(binary)
+    except OSError:
+        return None
+    return _lee_sat_version_for(binary, st.st_mtime_ns, st.st_size)
+
+
 def _runtime_solver_meta():
-    """Deterministic active solver backend metadata (disjoint SAT backends + Yices2 when enabled)."""
+    """Deterministic active solver backend metadata (disjoint SAT backends + Yices2 + pare-bv-sat when enabled)."""
     meta = {}
     mode = second_solver_mode()
-    if mode != "z3":
+    if mode not in ("z3", "lee"):
         yv = yices2_version()
         if yv:
             meta["yices2"] = f"{mode}:{yv}"
+    lmode = lee_sat_mode()
+    if lmode != "0" and mode in ("auto", "lee"):
+        lv = lee_sat_version()
+        if lv:
+            meta["pare_bv_sat"] = f"{lmode}:{lv}"
     bz_mode = bitwuzla_sat_mode()
     backends = bitwuzla_sat_backends()
     if bz_mode != "cadical" and (bz_mode != "auto" or any(b in backends for b in ("kissat", "cms"))):
