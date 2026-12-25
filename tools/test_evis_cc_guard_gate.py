@@ -59,6 +59,18 @@ uint32_t chain(struct view *s, uint32_t acc, int rounds) {
   return acc;
 }
 """
+# As in cJSON (`depth` tabs) and in tre (`num_tags` integers). A store may change the length, so LLVM leaves the loops as they are.
+IDIOMS_C = HEAD_C + """
+struct printer { uint8_t *to; size_t depth; };
+uint8_t *tabs(struct printer *p, uint8_t *to) {
+  for (size_t i = 0; i < p->depth; i++) *to++ = '\\t';
+  return to;
+}
+struct tnfa { int states; int num_tags; };
+void copy_tags(const struct tnfa *t, int *to, const int *from) {
+  for (int i = 0; i < t->num_tags; i++) to[i] = from[i];
+}
+"""
 VIEWS_C = HEAD_C + """
 void scale_view(struct view *dst, const struct view *src) {
   for (size_t i = 0; i < dst->len; i++) dst->at[i] = (uint8_t)(dst->at[i] + 3 * src->at[i]);
@@ -278,6 +290,16 @@ class Text(unittest.TestCase):
         """The vectorizer has not done that, and the call is there for a loop that may be three turns long. But the answer names it."""
         body = lambda f: "l:\n  call void @llvm.%s.p0.p0.i64(ptr %%q, ptr %%p, i64 %%n, i1 false)\n  br label %%done\n" % f  # noqa: E731
         self.assertEqual(self.say(caller(SCALAR) + copy(body("memcpy"))), "dropped: no kernel, and no vector loop in the copy, only memcpy")
+        for f in ("memset", "memmove"):
+            for outer in (False, True):
+                self.assertEqual(self.say(caller(SCALAR, outer=outer) + copy(body(f))), f"dropped: no kernel, and no vector loop in the copy, only {f}")
+
+    def test_a_call_of_memcpy_beside_something_better(self):
+        """The call says nothing against the guard either: a kernel or a vector loop in the same copy is still a reason to keep it."""
+        both = copy("l:\n  call void @llvm.memcpy.p0.p0.i64(ptr %q, ptr %p, i64 %n, i1 false)\n  br label %m\n" + loop("m", "done"))
+        self.assertTrue(self.say(caller(SCALAR) + both).startswith("kept: LLVM"))
+        only = copy("l:\n  call void @llvm.memcpy.p0.p0.i64(ptr %q, ptr %p, i64 %n, i1 false)\n  br label %done\n")
+        self.assertEqual(self.say(caller(SCALAR) + only, kernels=[("f.pare.fast.0", "stage2_lowering")]), "kept: vec_lanes")
 
     def test_a_kernel(self):
         """Whatever LLVM does. But only a kernel, and only in the copy"""
@@ -413,6 +435,52 @@ class Gate(Native):
         self.assertEqual(r.o.read_bytes(), plain(CHAIN_C).o.read_bytes())
         self.assertIn(".pare.fast.0", (r.work / "survey.ll").read_text())  # this is how it would have been
         self.assertNotIn(".pare.", (r.work / "survey2.ll").read_text())
+
+    def test_copies_that_became_memset_or_memcpy(self):
+        """The loops of cJSON's print_object and of tre's backtracking. LLVM can only see a memset and a memcpy in them behind a guard, and still the guard is a loss: with fewer than
+        32 turns, which is what they have in practice, the comparisons are all that anybody gets. So the guard goes, and without other engines the object is what clang made."""
+        r = made(IDIOMS_C, EVIS_ENGINES="clang_guard")
+        self.assertEqual(r.drafted, {"tabs#0", "copy_tags#0"})
+        self.assertEqual(r.rounds[0], {"tabs#0": "dropped: no kernel, and no vector loop in the copy, only memset", "copy_tags#0": "dropped: no kernel, and no vector loop in the copy, only memcpy"})
+        text = (r.work / "survey.ll").read_text()
+        for f, called, least in (("tabs", "memset", 32), ("copy_tags", "memcpy", 32)):
+            bodies = {k: re.search(rf"^define [^\n]*@{re.escape(k)}\(.*?^}}", text, re.M | re.S)[0] for k in (f, f"{f}.pare.fast.0")}
+            self.assertIn(f"@llvm.{called}.", bodies[f"{f}.pare.fast.0"])
+            self.assertNotIn("@llvm.mem", bodies[f])  # the loop itself is no such call, so this is the case that a rule for them would be about
+            self.assertRegex(bodies[f], rf"icmp ugt i(32|64) [^\n]*, {least - 1}\b|icmp ult i(32|64) [^\n]*, {1 << 40}\b")
+        self.assertEqual(r.lock, None)
+        self.assertEqual(r.o.read_bytes(), plain(IDIOMS_C).o.read_bytes())
+
+    def test_the_same_loops_with_all_engines(self):
+        """Engine A may still take the loops as the programmer wrote them, with a proof of its own and no guard of ours. Whatever it does, the results are those of clang, also if a
+        store changes the length that the loop reads again in each turn."""
+        r = made(IDIOMS_C)
+        self.assertTrue(all(x.startswith("dropped") for x in r.rounds[0].values()), r.rounds)
+        if r.plan:
+            self.assertEqual((r.plan["stage0_clang_guards"], fast_calls(r.work)), ([], set()))
+        mem, seen = ctypes.create_string_buffer(8192), 0
+        base, libs = ctypes.addressof(mem), (library(plain(IDIOMS_C).o), library(r.o))
+
+        def tabs(lib, to, n):  # the struct is at 4096, and its length at 4104
+            ctypes.c_uint64.from_address(base + 4104).value = n
+            lib.tabs.restype, lib.tabs.argtypes = ctypes.c_uint64, [ctypes.c_void_p] * 2
+            return lib.tabs(base + 4096, base + to) - base
+
+        def copy_tags(lib, to, n, back=2048):
+            (ctypes.c_int32 * 512).from_address(base + 4096 - back)[:] = [(7 * i) % 5 for i in range(512)]
+            ctypes.c_int32.from_address(base + 4100).value = n
+            lib.copy_tags.restype, lib.copy_tags.argtypes = None, [ctypes.c_void_p] * 3
+            return lib.copy_tags(base + 4096, base + to, base + 4096 - back)
+        for n in (*range(0, 70), 100, 127, 128, 129, 255):
+            for f, places in ((tabs, (0, 1, 4112, 4104 - 9, 4104 - 20, 4104 - 40, 4104 - 100)), (copy_tags, (0, 4104, 2048, 2052, 2044, 4100 - 12, 4100 - 80, 4100 - 160, 4100 - 400))):
+                for to in places:
+                    got = []
+                    for lib in libs:
+                        ctypes.memmove(mem, bytes(range(251)) * 32, 8032)
+                        got.append((f(lib, to, n), mem.raw))
+                    self.assertEqual(got[0], got[1], (f.__name__, to, n))
+                    seen += 1
+        self.assertGreater(seen, 1000)
 
     def test_guards_that_stay(self):
         r = made(VIEWS_C)

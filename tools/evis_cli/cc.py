@@ -279,7 +279,11 @@ def useful(guards, result, ir):
     """{id of a guard: "kept: ..." or "dropped: ..."}. `result`: what the arbiter says with all of them. `ir`: the file that LLVM made of the code with all of them. One stays if
       * the arbiter has put a kernel into its copy of the loop, or
       * LLVM's vectorizer has made vector code of the copy, and none of the loop itself, which still stands beside the call.
-    If that cannot be seen the guard goes. Then the loop is what the programmer wrote."""
+    If that cannot be seen the guard goes. Then the loop is what the programmer wrote.
+
+    A copy that has become memcpy or memset is not enough. It is only entered from 32 turns on, and the loops of this kind in evis_bench/train_cc.py write as many tabs as a
+    JSON value is deep (cJSON) or copy the few tags of a pattern (tre). There the guard is all that runs: 1.4% more instructions in cJSON_Print, 5.8% in a search of tre with a
+    back-reference. See docs/fix_cc_and_fmuladd_report.md."""
     text = Path(ir).read_text(encoding="utf-8", errors="replace")
     marks = set(re.findall(r'^!(\d+) = !\{!"llvm\.loop\.isvectorized", i32 1\}$', text, re.M))
     marked = {n for n, x in re.findall(r"^!(\d+) = distinct !\{(.*)\}$", text, re.M) if marks & set(re.findall(r"!(\d+)", x))}
