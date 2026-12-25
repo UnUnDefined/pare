@@ -6,6 +6,11 @@ Taken out of pare_contract/float_laws.py (`normal` and `one_spelling`), without 
 there. An argument is ("const", w, bits), an operation (op, w, args...), or anything else that can be hashed, which is a value nobody
 looks into. The result has the meaning of (op, w, args...), and ("copy", (x,), used) says that it is the value x itself.
 
+x * 1.0 has no operation left: it is x. The two are the same number, or a NaN each, as with every lemma of DUAL. But x may be something that nobody calculated, a number
+from memory, and then its NaN has bits that count. So this one has a direction. An operation may be replaced with x where the source has the operation, for LLVM lets it give
+any NaN, that of x too. Where the source has x and somebody else calculates x * 1.0, which makes a quiet NaN of a signaling one, the two are not the same. Whoever gets "copy"
+has to remember that the result came from arithmetic: `float_laws` marks it as any NaN, `pare_opt_x86_ext.turns` keeps the operation and looks through it.
+
 Which lemmas there are:
 
   BITS   hold for every bit pattern, a NaN included. Always used.
@@ -25,7 +30,7 @@ FORMAT = {16: (5, 11), 32: (8, 24), 64: (11, 53)}  # bits of the exponent, preci
 
 BITS = ("-(-x) is x", "|-x| is |x|")
 DUAL = ("x - y is x + (-y)", "(-x) * y is -(x * y)", "x * (-y) is -(x * y)", "(-x) * (-y) is x * y", "(-x) / y is -(x / y)",
-        "x / (-y) is -(x / y)", "x * 2 is x + x", "x / 2^k is x * 2^-k")
+        "x / (-y) is -(x / y)", "x * 2 is x + x", "x / 2^k is x * 2^-k", "x * 1 is x")
 ALONE = ("x + y is y + x", "x * y is y * x", "fma(x, y, z) is fma(y, x, z)")
 FMA_SIGN = "fma(-x, y, z) is fma(x, -y, z)"  # as DUAL: equal unless the result is a NaN, and then a NaN on both sides
 COMMUTES = dict(zip(("fadd", "fmul", "fma"), ALONE))
@@ -45,6 +50,12 @@ def two(w):
     """The bits of 2.0."""
     e, p = FORMAT[w]
     return 1 << e - 1 << p - 1
+
+
+def one(w):
+    """The bits of 1.0."""
+    e, p = FORMAT[w]
+    return (1 << e - 1) - 1 << p - 1
 
 
 def reciprocal(k, w):
@@ -114,7 +125,10 @@ def normalize_fp_op(op, w, args, allow_arith_nan=True, allow_alone=False):
             used.append("x / 2^k is x * 2^-k")
             op, y = "fmul", ("const", w, reciprocal(y[2], w))
         if op == "fmul":
-            twice = ("const", w, two(w))
+            same, twice = ("const", w, one(w)), ("const", w, two(w))
+            if same in (x, y):  # nothing is left to calculate, and of -1.0 only the sign
+                x = x if y == same else y
+                return (*_as_operation(negated(x, w) if out else x, w), tuple(dict.fromkeys([*used, "x * 1 is x"])))
             if twice in (x, y):
                 used.append("x * 2 is x + x")
                 op, x = "fadd", x if y == twice else y

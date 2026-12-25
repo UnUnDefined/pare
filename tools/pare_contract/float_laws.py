@@ -202,9 +202,10 @@ def lemmas(w):
     bit = lambda op, *a: (op, 1, *a)  # noqa: E731
     is_nan, sign = lambda v: bit("fcmp", "uno", v, v), lambda v: ("bits", 1, w - 1, v)
     zero, inf = lambda v: bit("fcmp", "oeq", v, ("const", w, 0)), lambda v: bit("fcmp", "oeq", f("fabs", v), ("const", w, (1 << e) - 1 << p - 1))
-    neg, two, yes = lambda v: f("fneg", v), ("const", w, bias + 1 << p - 1), ("const", 1, 1)
+    neg, one, two, yes = lambda v: f("fneg", v), ("const", w, bias << p - 1), ("const", w, bias + 1 << p - 1), ("const", 1, 1)
     power = lambda e_: ("concat", w, ("const", p - 1, 0), e_, ("const", 1, 0))  # noqa: E731
     any_nan, bits = "a NaN on one side is a NaN on the other, its bits stay open", "the same bits, NaN or not"
+    same = f("fmul", x, one)  # x itself may be a NaN whose bits are known, so what is said about them has to be said here
     out = {
         "x - y is x + (-y)": (f("fsub", x, y), f("fadd", x, neg(y)), (), any_nan),
         "(-x) * y is -(x * y)": (f("fmul", neg(x), y), neg(f("fmul", x, y)), (), any_nan),
@@ -213,6 +214,7 @@ def lemmas(w):
         "(-x) / y is -(x / y)": (f("fdiv", neg(x), y), neg(f("fdiv", x, y)), (), any_nan),
         "x / (-y) is -(x / y)": (f("fdiv", x, neg(y)), neg(f("fdiv", x, y)), (), any_nan),
         "x * 2 is x + x": (f("fmul", x, two), f("fadd", x, x), (), any_nan),
+        "x * 1 is x": (bit("and", bit("eq", is_nan(same), is_nan(x)), bit("or", is_nan(same), bit("eq", same, x))), yes, (), any_nan),
         "x / 2^k is x * 2^-k": (f("fdiv", x, power(k)), f("fmul", x, power(("sub", e, ("const", e, 2 * bias), k))), (("uge", 1, k, ("const", e, 1)), ("ule", 1, k, ("const", e, 2 * bias - 1))), any_nan),
         "x + y is y + x": (f("fadd", x, y), f("fadd", y, x), (), any_nan),
         "x * y is y * x": (f("fmul", x, y), f("fmul", y, x), (), any_nan),
@@ -244,12 +246,14 @@ def lemmas(w):
 def one_way(op, w, signs, known, numbers):
     """(operator, operands, is the result negated, lemmas used). The operands are numbered, `signs` says which of them are the negative of
     something, `known(i)` is what number i is without that sign if it is a constant. An operand that comes out is the number of one, a
-    constant, or the negative of either, as in fp_lemmas.py. The sign of a product inside an fma stays where it is: nobody needs that here
-    so far, and Z3 cannot confirm it for f64 with the whole question at once, as test_as_applied asks it."""
+    constant, or the negative of either, as in fp_lemmas.py. The operator "copy" says that nothing is left to do: the result is the only operand, or some NaN if that is
+    one. The sign of a product inside an fma stays where it is: nobody needs that here so far, and Z3 cannot confirm it for f64 with the whole question at once, as
+    test_as_applied asks it."""
     op, x, used = canonical_fp_node(op, w, [("fneg", w, i) if s else i for i, s in enumerate(signs)], known, allow_arith_nan=numbers, fma_sign=False)
     if op == "fneg":
-        op, _, *x = x[0]
-        return op, x, True, set(used)
+        inside = x[0]
+        op, x = (inside[0], inside[2:]) if type(inside) is tuple and inside[0] not in ("const", "fneg") else ("copy", x)
+        return op, [*x], True, set(used)
     return op, x, False, set(used)
 
 
@@ -660,8 +664,8 @@ class OnBitwuzla:
             if self.lemmas > 1 and op in ("fadd", "fsub", "fmul", "fdiv", "fma"):
                 op, x, flip = self.normal(op, w, a)
                 name = f"{op}.{w}.{w}"
-            r = self.may(name, op, w, x, result) if op in OPEN else self.function(name, x, result)
-            if self.lemmas:
+            r = x[0] if op == "copy" else self.may(name, op, w, x, result) if op in OPEN else self.function(name, x, result)
+            if self.lemmas and op != "copy":  # that one says itself what it is
                 self.classify(op, w, x, r)
             r = self.mk(K.FP_NEG, r) if flip else r
             if op in ("sitofp", "uitofp"):  # an integer is a number
@@ -1331,6 +1335,8 @@ class OnZ3:
             flip = False
             if self.lemmas > 1 and op in ("fadd", "fsub", "fmul", "fdiv", "fma"):
                 op, x, flip = self.one_spelling(op, w, values)
+            if op == "copy":  # `apply` makes any NaN of it if it is one, as of every result
+                return self.signed("fneg", x[0]) if flip else x[0]
             r = self.left_open(f"{op}.{got}.{w}", op, x, z3.BitVecSort(w)) if op in OPEN else self.unknown(f"{op}.{got}.{w}", x, z3.BitVecSort(w))
             if op in TO_INT:
                 return r

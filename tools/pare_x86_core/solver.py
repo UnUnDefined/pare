@@ -444,6 +444,19 @@ def keep(kind: str, key: str, folder: Path, value) -> None:
 #             text that was not read to its end is `unknown`, and nothing is searched.
 #   Z3        looks at neither its timeout nor an interrupt.  Only the end of the process ends it:
 #             the answer is `unknown`, and the child is not used again.
+#
+# `unsat` is never cut short: each solver has to come to it by itself, in its whole budget.  A model
+# of one solver ends the search of the other, since nothing is proved any more.  A model is only
+# believed after a look at it: the other solver gets the query with a definition in the place of
+# each declaration that this model has a value for.  That leaves nothing to search for, and it has
+# to answer `sat` as well.  So `sat` and `sat` still means that both have found it satisfiable.  If
+# the look fails, the search goes on as if there were no model.
+#   Z3 first        it puts the values into all assertions, and only then Bitwuzla is stopped, by the
+#                   callback that also polices the reading.  The callback waits while Z3 writes its
+#                   model down, for Bitwuzla has Python's lock at all other times.
+#   Bitwuzla first  gives no model unless it is told so before the search.  Z3 gets a moment to
+#                   finish.  Then Bitwuzla searches once more, for a model, and if Z3 confirms that
+#                   one, the search that is still running is interrupted.
 _WORKER = r"""
 import json, os, re, threading, time, traceback
 import bitwuzla as bz
@@ -455,7 +468,71 @@ os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
 os.dup2(2, 1)
 
 
-def by_z3(query, budget, on_its_way):
+GRACE, LOOK = 0.25, 5000  # seconds for Z3 to finish after Bitwuzla has a model, ms to look at the model of the other one
+
+
+def parts(text, at):
+    # What the list in parentheses that begins at `at` is made of, and where it ends
+    out, depth, began = [], 0, at
+    for m in re.compile(r"\|[^|]*\||[()]|[^\s()|]+").finditer(text, at):
+        if m[0] == ")":
+            depth -= 1
+            if not depth:
+                return out, m.end()
+        if depth == 1:
+            began = m.start() if m[0] == "(" else began
+            if m[0] != "(":
+                out.append(text[began if m[0] == ")" else m.start():m.end()])
+        depth += m[0] == "("
+    raise ValueError("a list without an end")
+
+
+def with_values(query, values):
+    # The question whether this assignment is a model.  `values`: {symbol: ([(arguments, value)], value for all others)}.
+    # One that is left out stays declared, so there is more to find, and that is no mistake.
+    out, done = [], 0
+    for m in re.finditer(r"^\s*(\(declare-(?:fun|const)\s)", query, re.M):
+        (_, name, *sorts, sort), end = parts(query, m.start(1))
+        if name.strip("|") in values:
+            rows, body = values[name.strip("|")]
+            sorts = parts(sorts[0], 0)[0] if sorts else []
+            for given, value in rows:
+                same = [f"(= |look {i}| {x})" for i, x in enumerate(given)]
+                body = f"(ite {same[0] if len(same) == 1 else '(and ' + ' '.join(same) + ')'} {value} {body})"
+            of = " ".join(f"(|look {i}| {s})" for i, s in enumerate(sorts))
+            out += [query[done:m.start(1)], f"(define-fun {name} ({of}) {sort} {body})"]
+            done = end
+    return "".join([*out, query[done:]])
+
+
+def number(value):
+    # A value of Z3 as text, or None if it is no bit vector and no truth value
+    if z.is_bv_value(value):
+        return f"(_ bv{value.as_long()} {value.size()})"
+    return str(value).lower() if z.is_true(value) or z.is_false(value) else None
+
+
+def values_of(solver):
+    # The model for `with_values`, or None if it is none after all.  Arrays are left to whoever looks at it.
+    model, out = solver.model(), {}
+    if not all(z.is_true(model.eval(a, model_completion=True)) for a in solver.assertions()):
+        return None
+    for d in model.decls():
+        value, rows = model[d], []
+        if isinstance(value, z.FuncInterp):
+            rows = [([number(e.arg_value(k)) for k in range(e.num_args())], number(e.value())) for e in map(value.entry, range(value.num_entries()))]
+            value = value.else_value()
+        if number(value) and all(x and all(given) for given, x in rows):
+            out[d.name()] = rows, number(value)
+    return out
+
+
+def look_at(solve, query, values, budget, *more):
+    # Does this solver say that it is a model?
+    return timed(lambda: solve(with_values(query, values), min(budget, LOOK), *more))
+
+
+def by_z3(query, budget, on_its_way, found=None, model=None):
     logic = re.match(r"\s*\(set-logic (QF_A?BV)\)", query)
     beyond = re.search(r"\(declare-fun (\|[^|]*\||\S+) \(\s*[^)\s]", query) or logic and logic[1] == "QF_BV" and "(Array " in query
     ctx = z.Context()
@@ -467,21 +544,31 @@ def by_z3(query, budget, on_its_way):
         if str(why).strip() not in ("canceled", "timeout"):
             raise
         return "unknown"
-    on_its_way()
+    on_its_way(ctx)
     answer = str(solver.check())
     if answer == "unknown" and "memory" in solver.reason_unknown():
         raise MemoryError(solver.reason_unknown())
+    if answer == "sat" and model is not None:
+        found.set()
+        try:
+            values = values_of(solver)
+        except Exception:  # without the model the other solver goes on, and the answer is what it was
+            values = None
+        if values is not None:
+            model.append(values)
     return answer
 
 
-def by_bitwuzla(query, budget):
+def by_bitwuzla(query, budget, stop=lambda: False, model=None):
     options = bz.Options()
     options.set(bz.Option.TIME_LIMIT_PER, budget)
+    if model is not None:
+        options.set(bz.Option.PRODUCE_MODELS, True)
     parser = bz.Parser(bz.TermManager(), options, "smt2")
     end, late = time.monotonic() + budget / 1000, []
 
     def over():
-        if time.monotonic() > end:
+        if time.monotonic() > end or stop():
             late.append(True)
         return bool(late)
     parser.configure_terminator(over)
@@ -492,8 +579,14 @@ def by_bitwuzla(query, budget):
             raise
     if late:
         return "unknown"
-    parser.configure_terminator(lambda: False)  # the search has TIME_LIMIT_PER.  None would be called like a function
-    return str(parser.bitwuzla().check_sat())
+    parser.configure_terminator(stop)  # the search has TIME_LIMIT_PER.  None would be called like a function
+    if model is None:
+        return str(parser.bitwuzla().check_sat())
+    solver = parser.bitwuzla()
+    answer = str(solver.check_sat())
+    if answer == "sat":
+        model.append({t.symbol().strip("|"): ([], f"(_ bv{solver.get_value(t).value(10)} {t.sort().bv_size()})") for t in parser.get_declared_funs() if t.sort().is_bv()})
+    return answer
 
 
 def timed(call, *args):
@@ -505,19 +598,50 @@ def timed(call, *args):
 
 
 def both(query, budget):
-    # What `timed` says about Bitwuzla and about Z3, and whether Z3 is still reading.
-    started, got = threading.Event(), []
+    # What `timed` says about Bitwuzla and about Z3, and whether Z3 is still at work.
+    started, found, got, model, context, stopped = threading.Event(), threading.Event(), [], [], [], []
+
+    def on_its_way(ctx):
+        context.append(ctx)
+        started.set()
 
     def run():
-        got.append(timed(by_z3, query, budget, started.set))
+        got.append(timed(by_z3, query, budget, on_its_way, found, model))
         started.set()
+
+    def stop():
+        if found.is_set() and not stopped:
+            thread.join()  # it only writes its model down
+            if model:
+                stopped.append(True)
+        return bool(stopped)
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     if not started.wait(budget / 1000):
         return ("unknown", 0, None), ("unknown", budget, None), True
     if serial:
         thread.join()
-    first = timed(by_bitwuzla, query, budget)
+    first = timed(by_bitwuzla, query, budget, stop)
+    if first[0] == "unknown" and found.is_set():
+        thread.join()
+        look = look_at(by_bitwuzla, query, model[0], budget) if model else (None, 0, None)
+        if look[0] == "sat":
+            first = "sat", round(first[1] + look[1], 3), None
+        elif stopped:  # for nothing
+            more = timed(by_bitwuzla, query, max(1, int(budget - first[1])))
+            first = more[0], round(first[1] + look[1] + more[1], 3), more[2]
+    elif first[0] == "sat":
+        thread.join(GRACE)
+        if thread.is_alive():
+            mine, limit = [], int(min(budget, 2 * first[1] + 1000))
+            timed(by_bitwuzla, query, limit, lambda: not thread.is_alive(), mine)
+            look = look_at(by_z3, query, mine[0], budget, lambda ctx: None) if mine and thread.is_alive() else (None, 0, None)
+            if look[0] == "sat":
+                end = time.monotonic() + 5
+                while thread.is_alive() and time.monotonic() < end:  # an interrupt that comes too early is not heard
+                    context[0].interrupt()
+                    thread.join(0.02)
+                return first, ("sat", look[1], None), thread.is_alive()
     thread.join()
     return first, got[0], False
 

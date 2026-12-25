@@ -12,6 +12,11 @@ only allowed where nobody looks at the bits of a NaN that arithmetic made: `turn
 machine code. A sign that is put on or taken off is a real change of one bit in both ways of writing, so that -(-x) is x needs nobody's leave.
 The order of two factors is such a lemma too: of two NaNs the processor hands on the first one. Whoever is not loose keeps it.
 
+x * 1.0 is x is a lemma with a direction. The source may take x for x * 1.0, NaN or not: LLVM does. But code that multiplies where the source only copies makes a quiet NaN of a
+signaling one, and that is another number. So the operation stays what it is, a function of x, and `copies` knows what of. Three places look through it: the operands of arithmetic
+and of comparisons on both sides (`bare`), a value of the source (`settled`, by `Turn.value`), and a stored result where the source says that it is one of arithmetic
+(`proofs.block_queries`). Machine code that stores x * 1.0 where the source stores x is refused, and `nan_marks` sees the operation as it sees any other.
+
 The operations of `evis_vec_bitops.cpp` stand at the end: bitreverse, ctlz, cttz, sums and differences that saturate, and divisions by a constant. For machine
 code a division is the formula with the multiplier, and only after `bitops_proofs.theorem` has shown that this is the division.
 """
@@ -22,7 +27,7 @@ import math
 import struct
 
 import z3 as z
-from evis_contract.fp_lemmas import COMMUTES, canonical_fp_node, product_sign
+from evis_contract.fp_lemmas import COMMUTES, canonical_fp_node, one, product_sign
 from pare_x86_core.solver import bv, extract, require
 
 # LLVM's predicates by number, in terms of three relations: (less x y | less y x | equal | unordered), a sum of 1, 2, 4, 8
@@ -36,13 +41,15 @@ SPELLED = ("fadd", "fsub", "fmul", "fdiv", "fma")  # what the lemmas are about
 
 
 def spelled(on, name, w, args):
-    """(operator, operands, is the product of an fma negated, is the result negated), equal to name(args) but for the bits of a NaN."""
+    """(operator, operands, is the product of an fma negated, is the result negated), equal to name(args) but for the bits of a NaN. The operator "copy" leaves nothing to do: the
+    result is the only operand."""
     base, minus, known = zip(*(on.unsigned(a, w) for a in args))
     op, out, used = canonical_fp_node(name, w, [("fneg", w, i) if s else i for i, s in enumerate(minus)], known.__getitem__, allow_arith_nan=True)
     on.lemmas.update(used)
     negative, product = op == "fneg", False
     if negative:
-        op, _, *out = out[0]
+        inside = out[0]
+        op, out = (inside[0], inside[2:]) if type(inside) is tuple and inside[0] not in ("const", "fneg") else ("copy", out)
     if op == "fma":
         x, y, product = product_sign(*out[:2], w)
         out = x, y, out[2]
@@ -65,25 +72,28 @@ class OnZ3:
 
     The lemma that x * y is y * x needs an order of the operands, and each is as good as any other: they are the same two operands. `loose` is True:
     the order of the terms. Two sides that do the same then are the same term, also with a dozen products inside of each other. "value": the smaller
-    number goes first, which is a choice for the solver. That finds equal operands which are written in different ways, and is slow."""
+    number goes first, which is a choice for the solver. That finds equal operands which are written in different ways, and is slow.
+
+    `copies`: {id of the term for x * 1.0: (that term, x)}. `settles`: does a value of the source become x then? Only within `being`, for a proof about machine code.
+    `turn_observes_nan_payload` has an encoder of its own, where every NaN that arithmetic makes can be seen."""
     functions = {}
 
     def __init__(self, loose=False):
-        self.loose, self.made, self.lemmas = loose, {}, set()
+        self.loose, self.made, self.lemmas, self.copies, self.settles = loose, {}, set(), {}, False
 
     @contextlib.contextmanager
     def being(self, loose):
         """The encoder is loose, or is not, for a while. The meaning of all instructions shares one."""
-        before = self.loose, self.made, self.lemmas
-        self.loose, self.made, self.lemmas = loose, {}, set()
+        before = self.loose, self.made, self.lemmas, self.copies, self.settles
+        self.loose, self.made, self.lemmas, self.copies, self.settles = loose, {}, set(), {}, bool(loose)
         try:
             yield self
         finally:
-            self.loose, self.made, self.lemmas = before
+            self.loose, self.made, self.lemmas, self.copies, self.settles = before
 
     def unsigned(self, x, w):
         """(x without the signs that were put on it, is it the negative of that?, its bits if it is a constant). A lane of a vector is looked for in
-        what the whole vector was combined with."""
+        what the whole vector was combined with. Of y * 1.0 it is y: only for operands of arithmetic, see `copies`."""
         top, minus = 1 << w - 1, False
         while True:
             kind, hi, lo = x.decl().kind(), w - 1, 0
@@ -91,6 +101,9 @@ class OnZ3:
             if kind == z.Z3_OP_EXTRACT:
                 (hi, lo), whole = x.decl().params(), x.arg(0)
             if whole.decl().kind() != z.Z3_OP_BXOR or whole.num_args() != 2:
+                if x.get_id() in self.copies:
+                    x = self.copies[x.get_id()][1]
+                    continue
                 return x, minus, constant(x)
             for a, b in (whole.children(), reversed(whole.children())):
                 k = constant(extract(hi, lo, b))
@@ -99,6 +112,20 @@ class OnZ3:
                     break
             else:
                 return x, minus, None
+
+    def bare(self, x):
+        """A number that goes into an operation or a comparison: y for y * 1.0, with the signs that were put on it. Which NaN it is does not matter there."""
+        if not self.copies:
+            return x
+        y, minus, _ = self.unsigned(x, x.size())
+        return self.xor(y, self.const(x.size(), 1 << x.size() - 1)) if minus else y
+
+    def settled(self, x):
+        """A value of the source, with y for each y * 1.0 in it. Machine code does not go through here."""
+        if self.settles and self.copies:
+            while not (y := z.substitute(x, *self.copies.values())).eq(x):  # one copy may stand inside of another
+                x = y
+        return x
 
     def const(self, w, v): return z.BitVecVal(v, w)
     def bit(self, x): return z.If(x, z.BitVecVal(1, 1), z.BitVecVal(0, 1))
@@ -129,7 +156,13 @@ class OnZ3:
         given, asked, product, negative = args, name, False, False
         if name in SPELLED:
             name, args, product, negative = spelled(self, name, w, args)
-        r = self.call(name, w, args, product)
+        elif name != "sitofp":  # that one takes an integer
+            args = [self.bare(a) for a in args]
+        if name == "copy":
+            r = self.function("fmul", w, [args[0], self.const(w, one(w))])
+            self.copies[r.get_id()] = r, args[0]
+        else:
+            r = self.call(name, w, args, product)
         self.made.setdefault(r.get_id(), (r, asked, []))[2].append(given)
         return self.xor(r, self.const(w, 1 << w - 1)) if negative else r
 
@@ -145,6 +178,10 @@ class OnZ3:
                 args = [*sorted((a, b), key=lambda x: (x.hash(), x.get_id())), *args[2:]]
         if product:
             args[0] = self.xor(args[0], self.const(w, 1 << w - 1))
+        return self.function(name, w, args)
+
+    def function(self, name, w, args):
+        """name(args), with the operands as they are"""
         if name == "fma":  # `solver.as_text` does not see functions with a declaration longer than a line
             args = [z.Concat(*args[:2]), args[2]]
         sorts = [a.sort() for a in args] + [z.BitVecSort(w)]
@@ -160,6 +197,7 @@ class OnTerms:
 
     def __init__(self, b, loose=False):
         self.b, self.loose, self.lemmas = b, loose, set()
+        self.copies = {}  # id of the term for x * 1.0 -> x, as in `OnZ3`. Here no result becomes x, for this encoder does not know which of its two sides is the source
         self.const, self.add, self.mul, self.and_, self.or_, self.inv = b.const, b.add, b.mul, b.and_, b.or_, b.inv
         self.zext, self.sext, self.ext, self.eq, self.ult, self.slt, self.ite = b.zext, b.sext, b.ext, b.eq, b.ult, b.slt, b.ite
 
@@ -171,15 +209,31 @@ class OnTerms:
     def concat(self, low_first): return self.b.concat(*reversed(low_first))
 
     def unsigned(self, x, w):
-        minus = x.op == "xor" and len(x.args) == 1 and x.val == 1 << w - 1
-        x = self.b.xor(x, self.b.const(w, 1 << w - 1)) if minus else x
-        return x, minus, x.val if x.op == "const" else None
+        minus = False
+        while True:
+            if x.op == "xor" and len(x.args) == 1 and x.val == 1 << w - 1:
+                x, minus = self.b.xor(x, self.b.const(w, 1 << w - 1)), not minus
+            elif x.id in self.copies:
+                x = self.copies[x.id]
+            else:
+                return x, minus, x.val if x.op == "const" else None
+
+    def bare(self, x):
+        if not self.copies:
+            return x
+        y, minus, _ = self.unsigned(x, x.w)
+        return self.xor(y, self.b.const(x.w, 1 << x.w - 1)) if minus else y
 
     def ieee(self, name, w, args):
         product = negative = False
         if self.loose and name in SPELLED:
             name, args, product, negative = spelled(self, name, w, args)
-        if self.loose and name in COMMUTE:
+        elif self.loose and name != "sitofp":
+            args = [self.bare(a) for a in args]
+        copied = args[0] if name == "copy" else None
+        if copied is not None:
+            name, args = "fmul", [copied, self.b.const(w, one(w))]
+        elif self.loose and name in COMMUTE:
             if args[0] is not args[1]:
                 self.lemmas.add(COMMUTES[name])
             args = [*order(self, *args[:2]), *args[2:]]
@@ -187,6 +241,8 @@ class OnTerms:
         if product:
             args[0] = self.xor(args[0], sign)
         r = self.b.sym(f"ieee_{name}.{w}:" + ":".join(str(a.id) for a in args), w)
+        if copied is not None:
+            self.copies[r.id] = copied
         return self.xor(r, sign) if negative else r
 
 
@@ -430,6 +486,8 @@ def compare(on, relation, x, y):
     out = on.const(1, 0)
     if relation == 15:
         return on.const(1, 1)
+    if getattr(on, "copies", None):  # before they are put in order
+        x, y = on.bare(x), on.bare(y)
     for k, (name, p, q) in enumerate((("less", x, y), ("less", y, x), ("equal", x, y), ("unordered", x, y))):
         if relation >> k & 1:
             if name in ("equal", "unordered"):  # these do not care about the order
@@ -439,8 +497,15 @@ def compare(on, relation, x, y):
 
 
 def order(on, p, q):
+    """The two operands of `equal` or `unordered`, which do not care which one is first, in an order that is the same whoever wrote them down. That is true of every bit pattern, so it
+    needs nobody's leave, and `loose` only says how: as in `OnZ3.call` the order of the terms is enough where the two sides are written in one way. Everywhere else the smaller
+    number goes first, or operands that are equal and written in two ways could change places on one side only."""
     if isinstance(on, OnTerms):
         return (p, q) if p.id <= q.id else (q, p)
+    if isinstance(on, OnZ3) and not p.eq(q):
+        p, q = sorted((p, q), key=lambda x: (x.hash(), x.get_id()))
+        if on.loose is not True:
+            return z.If(z.ULE(p, q), p, q), z.If(z.ULE(p, q), q, p)
     return p, q
 
 
@@ -791,7 +856,7 @@ class Turn:
                 todo += left
                 continue
             memo[j] = self.compute(on, n, [memo[a] for a in n["a"]])
-        return memo[i]
+        return on.settled(memo[i]) if isinstance(on, OnZ3) else memo[i]
 
     def compute(self, on, n, a):
         op, w, c = n["op"], n["w"], [int(x) for x in n["c"]]

@@ -421,25 +421,9 @@ def block(text, spec, code):
 # -- the conditions in front --------------------------------------------------------------------------------------------
 
 def entrance_queries(turn, spec, body, lanes=True):
-    """`inside k` says that the first and the last turn bound what a stream touches: byte o of turn t is not in front of the first of these two
-    turns nor behind the last. It is asked in another way than in `proofs`, where the solvers run out of time for steps like -24 and 2000:
-    now = far t and rest = far (count - 1 - t) are symbols, and what is said about them is asked on its own."""
+    """The same as in `proofs`, with as many turns as `most` allows. `proofs.inside_queries` is what was here first: steps like -24 and 2000 needed it."""
     require(lanes, "the copy kernel has no gaps")
-    for name, bad in (_far if most(turn) == FAR else proofs).entrance_queries(turn, spec, body, True):
-        if not name.startswith("inside "):
-            yield name, bad
-    limit = most(turn)
-    t, count, x, o, now, rest = z.BitVecs("t count x o now rest", 64)
-    yield "inside: turns", conj(z.UGE(count, bv(1)), z.ULE(count, bv(limit)), z.ULT(t, count), z.Not(conj(z.ULT(t, bv(limit)), z.ULT(count - bv(1), bv(limit)), z.ULT(count - bv(1) - t, bv(limit)))))
-    for k, a in enumerate(turn.streams):
-        step, far, last = a["stride"], abs(a["stride"]), now + rest
-        yield f"inside {k}: share", (count - bv(1)) * bv(far) != t * bv(far) + (count - bv(1) - t) * bv(far)
-        yield f"inside {k}: no wrap", conj(z.ULT(x, bv(limit)), z.Not(conj(z.ULT(x * bv(far), bv(1 << 63)), z.ULE(x * bv(far), bv(limit * far)))))
-        if step < 0:
-            yield f"inside {k}: sign", t * bv(step) != -(t * bv(far))
-        moved, up, down = (now, last, bv(0)) if step > 0 else (-now, bv(0), last)
-        yield f"inside {k}", conj(z.ULT(now, bv(1 << 63)), z.ULT(rest, bv(1 << 63)), z.ULE(last, bv(limit * far)), o >= bv(a["lo"]), o < bv(a["hi"]),
-                                  z.Not(conj(o + moved >= bv(a["lo"]) - down, o + moved < bv(a["hi"]) + up)))
+    yield from (_far if most(turn) == FAR else proofs).entrance_queries(turn, spec, body, True)
 
 
 def entrance(text, spec, body, lanes=True):
