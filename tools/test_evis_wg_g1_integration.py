@@ -31,6 +31,7 @@ sys.path.insert(0, str(TOOLS))
 
 from evis_cli import driver  # noqa: E402
 from evis_opt import _context, arbiter, plan, plan_schema, seq, vec  # noqa: E402
+from evis_opt.types import ACCEPTED, REJECTED  # noqa: E402
 from evis_test_plugin import evis  # noqa: E402
 from pare_opt_x86_ext import bitops_proofs, coldexit_proofs, dynout_proofs, kernels, machine, planner, proofs, reduce_proofs, strided_proofs  # noqa: E402
 
@@ -158,7 +159,7 @@ WANT = {
     "subset_chars": ("seq_subset_scan", lambda p: p["copy"] == "widen1to4"),
     "cold_sum": ("vec_lanes", lambda p: p["cold"] == 1 and not p["again"]),
     "cold_push": ("vec_lanes", lambda p: p["cold"] == 1 and p["again"] == 1),
-    "moved_keep": ("vec_lanes", lambda p: p["dynout"]["mode"] == "compact"),
+    "moved_keep": ("vec_lanes", lambda p: "walker" in p and "dynout" not in p),  # the one that keeps count, see `test_a_filter_keeps_count`
     "moved_again": ("vec_lanes", lambda p: p["dynout"]["mode"] == "copy"),
     "moved_escape": ("vec_lanes", lambda p: p["dynout"]["mode"] == "expand"),
     "bits_mixed": ("vec_lanes", lambda p: "cold" not in p and "dynout" not in p),
@@ -243,6 +244,16 @@ class Shipped(unittest.TestCase):
         self.assertLessEqual({"udiv", "urem"}, {n["op"] for n in turns["bits_digit"]["nodes"]})
         for name, t in turns.items():
             self.assertEqual([len(x) for x in t["callees"]], [64], name)
+
+    def test_a_filter_keeps_count(self):
+        """Two kernels are offered for `moved_keep`. The one of the cursors does not notice that data keeps few elements, so no loop gets it, and it does not keep the other one away"""
+        said = [(x["verdict"], x["reason"]) for x in self.said["arbiter_decisions"] if "moved_keep" in str(x.get("label") or x.get("function")) and x["kind"] == "lanes"]
+        self.assertEqual([v for v, why in said if "nothing in the kernel notices that" in why], [REJECTED], said)
+        self.assertEqual(sorted(v for v, _ in said), sorted([ACCEPTED, REJECTED]), said)
+        (e,) = self.entries["moved_keep"]
+        x = self.said["evidence"][e["proof"].split(":")[1]]
+        self.assertTrue(x["cursors"] and x["backoff"], sorted(x))
+        self.assertTrue(x["proofs"] and all(p["proved"] for p in x["proofs"]))
 
     def test_folders_of_the_survey(self):
         """One layout for the plugin and for the planners"""

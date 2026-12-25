@@ -437,9 +437,12 @@ class Check:
                     self.claim(b.eq(self.loop.value(init, {}), first), "a carried value begins with something else", self.entry)
                 slots[i], start[i] = s, form if told else b.sym(f"free{i}", form.w)  # nobody looks at it in the first turn: then in none
             else:
-                if not told:
-                    raise No("state that begins with something else")
+                begin = t.nodes[s["first"]]
+                if not told or begin["op"] != "init" or begin["a"] != [s["at"]] or begin["w"] != 8 * s["bytes"]:
+                    raise No("state that begins with something else than what is in memory")
                 k, off = self.fixed(memory, s["at"])
+                if any((k, off + i) in memory.cells for i in range(s["bytes"])):
+                    raise No("state that is mentioned twice")
                 for i in range(s["bytes"]):
                     memory.cells[k, off + i] = form, i
             self.claim(b.eq(said.at(s["now"]), said.at(s["form"], 1)), "a carried value has another formula in the next turn")
@@ -477,8 +480,8 @@ class Check:
         for s in t.slots:
             if "at" in s:
                 k, off = self.fixed(memory, s["at"])
-                for i in range(s["bytes"]):
-                    ends.setdefault((k, off + i), b.ext(said.at(s["now"]), 8 * i, 8))
+                for i in range(s["bytes"]):  # the fast loop puts back what is `kept` and nothing else, so all other state has to end as it began: `coldexit_proofs.Check.state`
+                    ends.setdefault((k, off + i), b.ext(said.at(s["form"]), 8 * i, 8))
         for (k, off), x in memory.cells.items():
             if k < len(t.blocks):  # behind these are slots that end with the turn
                 if (k, off) not in ends:

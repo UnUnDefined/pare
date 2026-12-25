@@ -43,9 +43,17 @@ SECONDS = 60  # for one loop
 FEWEST = 32  # a set with fewer bytes is not worth a kernel
 # peel: the first turns are copies of the loop's own turn, without a counter. An input that ends in there pays nothing.
 # min: turns that must be left behind them, or the loop goes on as rustc made it. alone: the same, if a turn is too long to be copied.
-# long, again: a run of this length leads back to the gate, through as many copies. After a shorter one the loop goes on to its end.
+# again: a run leads back to the gate through as many copies, for as long as there is credit: `first`, `ask` and `cap`, see `CreditRule` in evis_seq_byterun.h. With a credit one is enough.
+# long: without a credit only a run of this length does, and through eight copies at least (`arbiter.AGAIN_MIN`). After a shorter one the loop goes on to its end.
 # outline (only there if it is 1): the way behind the gate becomes a function of its own, see `outline`.
-TUNING = {"peel": 8, "again": 8, "min": 16, "alone": 48, "long": 16, "first": 8, "ask": 8, "cap": 64}
+TUNING = {"peel": 8, "again": 1, "min": 16, "alone": 48, "long": 16, "first": 8, "ask": 8, "cap": 64}
+
+
+def tuning():
+    """The older plugin knows no credit. There a run that is shorter than `long` ends all of them, and right behind a stop that is what comes. So its plans keep eight turns."""
+    return {**TUNING, "again": 8} if os.environ.get("EVIS_USE_LIBEVIS", "1") == "0" else TUNING
+
+
 NEEDS = [("the bytes, tables and cells do not overlap with what is written", "checked", "alias analysis across turns, else a test of the addresses in front of the run"),
          ("nothing is read that the loop would not read", "checked", "the dry run follows the loop's own order; the scan stays in pages the loop reads; tables have 256 readable bytes"),
          ("the run ends before a counter matters", "derived", "by the plugin, from the exits that it sees")]
@@ -311,7 +319,7 @@ def plan_loop(job):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
     meta = c["metadata"]
-    entry = {**outline({}, 1, goes_on), "kind": "run", "class": name, "tables": ",".join(x.hex() for x in rows), "set": cand["set"], "loads": cand["loads"], "ways": cand["ways"], "fold": int(cand["fold"]), **TUNING}
+    entry = {**outline({}, 1, goes_on), "kind": "run", "class": name, "tables": ",".join(x.hex() for x in rows), "set": cand["set"], "loads": cand["loads"], "ways": cand["ways"], "fold": int(cand["fold"]), **tuning()}
     evidence = {"claim": "a turn on one of these bytes keeps the state, moves the counters" + (" and copies the byte" if cand["copies"] else " and writes no byte"), "idle": show(run.set), "goals": goals,
                 "solver_queries": stats.queries, "rewritten": stats.rewritten, "the_program_checks": len(run.checks), "tables_at_run_time": len(cand["tables"]), "cells": len(cand["cells"]),
                 "preconditions": [{"need": n, "status": s, "by": by} for n, s, by in COMMON + NEEDS],

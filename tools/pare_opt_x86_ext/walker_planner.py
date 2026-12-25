@@ -32,7 +32,7 @@ from evis_opt.adapters import BYTES_PER_INSTRUCTION, LANES_ENTRY, Loops  # noqa:
 from evis_opt.types import CostVector, OptCandidate  # noqa: E402
 from pare_contract import schema  # noqa: E402
 from pare_opt_x86_ext import coldexit_planner, coldexit_proofs, dynout_planner, kernels, machine, planner, proofs, walker_proofs, walker_turn  # noqa: E402
-from pare_opt_x86_ext.machine import M  # noqa: E402
+from pare_opt_x86_ext.machine import I, M  # noqa: E402
 
 # What was timed for the passes that do one thing at a time holds here too
 APART, LATCH, PAGE, LOOK, CURSOR, HOOK = coldexit_planner.APART, coldexit_planner.LATCH, coldexit_planner.PAGE, coldexit_planner.LOOK, dynout_planner.CURSOR, coldexit_planner.HOOK
@@ -139,6 +139,36 @@ def one_proof(job):
         return {"name": kind, "proved": False, "queries": 0, "seconds": 0, "why": f"error {e!r}"}
 
 
+ALIGNED = {M.MOVDQA, M.MOVAPS, M.MOVAPD, M.VMOVDQA, M.VMOVAPS, M.VMOVAPD}
+
+
+def unaligned(code):
+    """Where a block asks for an address that is a multiple of 16 or 32 though nobody promises one, or None. Constants are aligned, so this says nothing about a block that has the
+    address of one in a register."""
+    prog = I.Program(code)
+    ins = [prog.ins[ip] for ip in sorted(prog.reachable)]
+    if any(i.mnemonic == M.LEA and i.is_ip_rel_memory_operand for i in ins):
+        return None
+    return next((i.ip for i in ins if i.mnemonic in ALIGNED and iced.OpKind.MEMORY in (i.op0_kind, i.op1_kind) and not i.is_ip_rel_memory_operand), None)
+
+
+def static(job):
+    """The no to one of `questions` that needs no solver, as the row of this proof, or None: somebody has to think about it. Asked for all questions of a loop before the first of them goes
+    to another process, since `block` may take 90 s and `entrance` 40. On Dev-84 29 of 147 loops end here. It can only say no: whatever counts as proved is proved in `one_proof`."""
+    kind, args = job
+    try:
+        if kind == "frozen":
+            r = walker_proofs.frozen(*args)
+            return None if r["proved"] else r
+        if kind == "order":  # can it be stated? That there are no gaps between the elements for example
+            walker_proofs.order_queries(walker_turn.Turn(args[0]))
+        if kind == "block" and (at := unaligned(args[2])) is not None:
+            raise proofs.solver.Reject(f"an aligned access at {at:#x} to an address that may not be aligned")
+    except (proofs.solver.Reject, ValueError, KeyError, IndexError) as e:
+        return {"name": f"{kind} {args[1]['name']}" if len(args) > 1 else kind, "proved": False, "queries": 0, "seconds": 0, "why": str(e)}
+    return None
+
+
 def gather(contracts, survey, only=None):
     """[(contracts of this loop, loop of the survey, its turn, machine code, functions that are read, texts of the blocks, module)]"""
     known, out = {}, []
@@ -216,7 +246,11 @@ def make(contracts, survey, workers=None, only=None, force=None, summaries=None,
             row["why"] = "the plugin comes back to the fast loop, and nothing says that it may"
         if not row["why"]:
             try:
-                jobs += [(row, job) for job in questions(turn, spec, codes, read, texts)]
+                some = questions(turn, spec, codes, read, texts)
+                if no := next(filter(None, map(static, some)), None):
+                    row["proofs"], row["why"] = [no], f"not proved: {no['name']} {no['why']}"[:200]
+                else:
+                    jobs += [(row, job) for job in some]
             except (proofs.solver.Reject, ValueError, KeyError, IndexError, TypeError) as e:
                 row["why"] = f"error {e!r}"[:200]
     first = {}  # each question once

@@ -28,7 +28,7 @@ import tempfile
 from pathlib import Path
 
 from evis_contract import summaries
-from evis_opt import _context, adapters
+from evis_opt import _context, adapters, arbiter
 from evis_opt.types import CostVector, LoopFacts, OptCandidate
 
 
@@ -422,12 +422,12 @@ def later(ctx, survey, others, workers):
 
 def walked(ctx, survey, others, workers):
     """The candidates so far, and those of evis_vec_walker.cpp for loops that none of the other passes takes: one that asks and stores what is kept, or adds up besides. If
-    another one takes the loop, that one keeps it, as before.
+    another one takes the loop, that one keeps it, as before. A filter that the arbiter refuses in any case (`arbiter.blind`) does not take it: the walker's own keeps count.
 
       EVIS_WALKER           (1)  0 leaves all of them out. Without a folder <survey>/vec/walker, which only a plugin with that pass writes, there are none anyway"""
     if not _context.switch("EVIS_WALKER", True) or not (survey and _context.files(survey / "vec/walker")):
         return others
-    taken = {(c.function, c.plan_hook, c.header_block) for c in others if c.plan_kind == "vec_lanes"}
+    taken = {(c.function, c.plan_hook, c.header_block) for c in others if c.plan_kind == "vec_lanes" and not arbiter.blind(c)}
     return [*others, *surveyed_by(ctx, survey, "walker", "pare_opt_x86_ext.walker_planner", workers, taken=taken)]
 
 
@@ -444,7 +444,7 @@ def moving():
 
       EVIS_DYNOUT_COMPACT   (0)  elements that are kept go next to each other. 13 times as fast if data keeps half of them, and 0.76 to 0.86 times if it keeps one in
                                  twenty, which nobody knows beforehand. So the arbiter takes only a kernel that finds out by itself (`has_runtime_backoff`), and
-                                 the planner has none yet: the switch alone changes no plan
+                                 the planner has none yet: the switch alone changes no plan. `walked` still offers its own kernel for such a loop
       EVIS_DYNOUT_COPIES    (0)  copies of areas that may overlap, and texts in which some elements become several (escapes). The last ones lose about 10% if every
                                  tenth element is unusual, and keep count of that
       EVIS_DYNOUT_BLOCKS    (0)  blocks that a loop copies with memcpy or memmove, 16 to 31 bytes in place. Any other length pays for the question and then for the call

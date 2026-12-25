@@ -898,6 +898,29 @@ out.block:
 """
 
 
+PIXELS = HEAD + """define void @pixels3(ptr noundef %d, ptr noundef %s, i64 noundef %from, i64 noundef %n, i8 noundef %k) nounwind "target-cpu"="x86-64-v3" {
+start:
+  %none = icmp ult i64 %from, %n
+  br i1 %none, label %loop, label %out.block
+loop:
+  %i = phi i64 [ %from, %start ], [ %next, %loop ]
+  %three = mul nuw nsw i64 %i, 3
+""" + "".join(f"""  %s{c} = getelementptr inbounds nuw i8, ptr %s, i64 %three
+  %p{c} = getelementptr inbounds nuw i8, ptr %s{c}, i64 {c}
+  %x{c} = load i8, ptr %p{c}, align 1, !noundef !0
+  %y{c} = xor i8 %x{c}, %k
+  %d{c} = getelementptr inbounds nuw i8, ptr %d, i64 %three
+  %q{c} = getelementptr inbounds nuw i8, ptr %d{c}, i64 {2 - c}
+""" for c in range(3)) + "".join(f"  store i8 %y{c}, ptr %q{c}, align 1\n" for c in range(3)) + """  %next = add nuw i64 %i, 1
+  %done = icmp eq i64 %next, %n
+  br i1 %done, label %out.block, label %loop
+out.block:
+  ret void
+}
+!0 = !{}
+"""
+
+
 # -- what the plugin writes ------------------------------------------------------------------------------------------------------------------------------
 
 @once
@@ -1032,14 +1055,15 @@ class Real(unittest.TestCase):
 
 
 class Entrances(unittest.TestCase):
-    """The question whether two areas are apart, if one of them is read backwards"""
+    """The question whether two areas are apart, if one of them is read backwards. `Pixels` asks the same for three bytes in each turn"""
+    SOURCE, STRIDES = BACKWARDS, {8, -8}
 
     @classmethod
     def setUpClass(cls):
-        d = fresh("backwards")
-        (d / "in.ll").write_text(BACKWARDS)
+        d = fresh(cls.__name__)
+        (d / "in.ll").write_text(cls.SOURCE)
         llvm("opt", f"-load-pass-plugin={evis()}", "-passes=evis-survey", "-disable-output", d / "in.ll", env={"EVIS_SURVEY": d / "survey", "EVIS_SURVEY_ENGINES": "vec"})
-        ((_, _, turn, _, enter, _),) = planner.gather(contracts_in(BACKWARDS, "backwards-contract"), d / "survey/vec")
+        ((_, _, turn, _, enter, _),) = planner.gather(contracts_in(cls.SOURCE, f"{cls.__name__}-contract"), d / "survey/vec")
         cls.turn, cls.head = turns.Turn(turn["text"]), turn["lanes"]
         cls.body = enter[cls.head["name"]]
 
@@ -1047,14 +1071,15 @@ class Entrances(unittest.TestCase):
         return list(proofs.entrance_queries(self.turn, self.head, body or self.body, True))
 
     def test_both_solvers_finish(self):
-        self.assertEqual({s["stride"] for s in self.turn.streams}, {8, -8})
+        self.assertEqual({s["stride"] for s in self.turn.streams}, self.STRIDES)
         self.assertEqual([ask for *_, ask in self.turn.d["apart"]], [True])
         names = [n for n, _ in self.queries()]
-        self.assertTrue({"offsets", "pointer 0 1", "apart 0 1"} <= set(names), names)
-        began = time.monotonic()
+        self.assertTrue({"offsets", "intervals", "pointer 0 1", "apart 0 1"} <= set(names), names)
         with mock.patch.dict(os.environ, {"EVIS_NO_PROOF_CACHE": "1"}):  # both have to think about it now
             self.assertEqual(set(asked(self.queries()).values()), {PROVED})
-        self.assertLess(time.monotonic() - began, 60)
+            began = time.monotonic()
+            self.assertEqual(set(asked([q for q in self.queries() if q[0].split()[0] in ("offsets", "intervals", "pointer", "apart")]).values()), {PROVED})
+        self.assertLess(time.monotonic() - began, 5)
 
     def test_a_distance_that_is_too_short(self):
         """The condition in front of the loop still has to be the right one, for either area"""
@@ -1075,6 +1100,74 @@ class Entrances(unittest.TestCase):
             return at and (at[0], at[1] + solver.bv(1))
         with mock.patch.object(proofs, "solved", other):
             self.assertEqual(says(self.queries()).get("pointer 0 1"), SPOILED)
+
+    def test_every_condition_stands_alone(self):
+        """`Count.pieces` takes `1 == a & b & ..` apart as well as `a & b & .. == 1`. In one piece the condition about two areas was hidden among all others"""
+        known = proofs.Outside(self.turn, self.head["numbers"])
+        x = solver.z.BitVec("t", 64)
+        given = proofs.Count(*proofs.read_ir(self.body, lambda at: known.atoms[self.head["numbers"][at // 8]]), x).given
+        self.assertFalse([str(g) for g in given if solver.z.is_eq(g) and g.arg(0).sort() == solver.z.BitVecSort(1)])
+        self.assertGreaterEqual(sum(g.decl().kind() == solver.z.Z3_OP_ULEQ or g.decl().kind() == solver.z.Z3_OP_UGEQ for g in given), 4)
+
+    def test_what_a_distance_says(self):
+        """`apart` asks for two distances. `intervals` says that they are enough, and here is why no smaller ones are"""
+        z, bv = solver.z, solver.bv
+        a, b, m, n, o, p = z.BitVecs("a b m n o p", 64)
+        same = solver.conj(z.ULT(o, m), z.ULT(p, n), a + o == b + p)
+        for less, more in ((z.UGE(b - a, m - bv(1)), z.UGE(a - b, n)), (z.UGE(b - a, m), z.UGE(a - b, n - bv(1)))):
+            self.assertEqual(asked([("too near", solver.conj(z.UGT(m, bv(1)), z.UGT(n, bv(1)), less, more, same))]), {"too near": SPOILED})
+
+
+class Pixels(Entrances):
+    """Positive strides that are no power of two, and areas that begin at 3 * from. The first way to do without a pointer took 38 s here and had no answer: `jpeg_decoder` and `bmp` lost their loops"""
+    SOURCE, STRIDES = PIXELS, {3}
+
+
+TALLY = HEAD + """define void @tally(ptr noalias noundef %d, ptr noalias noundef %s, ptr noalias noundef align 8 dereferenceable(8) %c, i8 noundef %k, i64 noundef %n) nounwind "target-cpu"="x86-64-v3" {
+start:
+  %none = icmp eq i64 %n, 0
+  br i1 %none, label %out.block, label %loop
+loop:
+  %i = phi i64 [ 0, %start ], [ %next, %loop ]
+  %from = getelementptr inbounds nuw i8, ptr %s, i64 %i
+  %x = load i8, ptr %from, align 1, !noundef !0
+  %y = add i8 %x, %k
+  %to = getelementptr inbounds nuw i8, ptr %d, i64 %i
+  store i8 %y, ptr %to, align 1
+  %old = load i64, ptr %c, align 8, !noundef !0
+  %new = add i64 %old, 1
+  store i64 %new, ptr %c, align 8
+  %next = add nuw i64 %i, 1
+  %done = icmp eq i64 %next, %n
+  br i1 %done, label %out.block, label %loop
+out.block:
+  ret void
+}
+!0 = !{}
+"""
+
+
+class Memory(unittest.TestCase):
+    def test_state_that_nobody_puts_back(self):
+        """`planner.Check.run` for a loop that counts in memory. The fast loop puts back what is `kept` and nothing else: with that emptied the count would stay as it was, and the turn was accepted"""
+        d = fresh("tally")
+        (d / "in.ll").write_text(TALLY)
+        llvm("opt", f"-load-pass-plugin={evis()}", "-passes=evis-survey", "-disable-output", d / "in.ll", env={"EVIS_SURVEY": d / "survey", "EVIS_SURVEY_ENGINES": "vec"})
+        ((found, x, turn, *_),) = planner.gather(contracts_in(TALLY, "tally-contract"), d / "survey/vec")
+        about, text = x["about"], json.loads(turn["text"])
+        ((slot,), (kept,)) = [s for s in text["slots"] if "at" in s], text["kept"]
+
+        def says(node={}, **change):  # both say the same, but the names of what comes from outside stand in one of them only
+            some = [{**d, **change, "nodes": [dict(n, **node) if i == slot["first"] else n for i, n in enumerate(d["nodes"])]} for d in (about, text)]
+            return planner.check(found[0], some[0], json.dumps(some[1], sort_keys=True))
+        self.assertIsNone(says()[1])
+        self.assertEqual(says(kept=[]), (None, "a turn leaves other state behind"))
+        self.assertIsNone(says(kept=[{**kept, "now": slot["form"]}])[0])  # it is put back as it was
+        for change, why in (({"node": {"op": "const", "a": [], "c": ["0"]}}, "begins with something else than what is in memory"), ({"slots": [*text["slots"], dict(slot)]}, "mentioned twice")):
+            with self.subTest(why):  # it begins with 0 whatever is there; the same number twice
+                facts, said = says(**change)
+                self.assertIsNone(facts)
+                self.assertIn(why, said)
 
 
 class Upgrades(unittest.TestCase):
@@ -1238,6 +1331,58 @@ class Planner(unittest.TestCase):
         self.assertEqual({c.function: c.loop.data_dependent_exit for c in candidates}["until_zero"], True)
         plan = walker_planner.write_plan(fresh("plan") / "p.json", candidates, kernels.evis_digest())
         self.assertEqual(len(plan["stage2_lowering"]), len(self.SOME))
+
+    def asked_for(self, survey, turned=lambda function: ({"region": "r", "contract": "c", "again": False}, None)):
+        """({function: the proofs that other processes are asked for}, {function: its row}) with turns that nobody checks and proofs that nobody makes"""
+        jobs = {}
+
+        def each(task, some, workers, names=()):
+            if task is not walker_planner.one_proof:
+                return [turned(n.split()[1]) for n in names]
+            for (kind, _), n in zip(some, names, strict=True):
+                jobs.setdefault(n.split()[1], set()).add(kind)
+            return [{"name": kind, "proved": True, "queries": 1, "seconds": 0, "why": ""} for kind, _ in some]
+        with mock.patch.object(planner, "each", each):
+            rows = self.make(survey)[2]
+        return jobs, {r["function"]: r for r in rows}
+
+    def test_what_needs_no_solver_comes_first(self):
+        """A loop that fails there never gets as far as `block` and `entrance`, which may take 90 s and 40 s"""
+        heavy = {"block", "entrance"}
+        jobs, rows = self.asked_for(None)
+        self.assertEqual({f for f, kinds in jobs.items() if heavy <= kinds}, set(self.SOME))
+        self.assertEqual({r["why"] for r in rows.values()}, {""})
+
+        def refused(survey, who, why, **more):
+            jobs, rows = self.asked_for(survey, **more)
+            self.assertEqual(set(jobs), set(self.SOME) - who)
+            self.assertEqual({f for f, r in rows.items() if r["why"]}, who)
+            for f in who:
+                self.assertRegex(rows[f]["why"], why)
+            return rows
+        with self.subTest("frozen"):
+            d = self.changed(lambda m: None)
+            ll = d / "vec/walker/m.ll"
+            ll.write_text(re.sub(r"= freeze (<\d+ x \w+>) (%[\w.]+)", r"= bitcast \1 \2 to \1", ll.read_text()))
+            for r in refused(d, set(self.SOME), "a load that is not frozen").values():
+                self.assertEqual([(p["proved"], p["queries"]) for p in r["proofs"]], [(False, 0)])
+        with self.subTest("order"):
+            def gaps(m):
+                (x,) = [x for x in m["loops"] if x["function"] == "until_zero"]
+                t = json.loads(m["turns"][x["turn"]]["text"])
+                t["streams"][t["outs"][0]["stream"]]["stride"] = 2
+                m["turns"][x["turn"]]["text"] = json.dumps(t, sort_keys=True)
+            refused(self.changed(gaps), {"until_zero"}, "elements with gaps")
+        with self.subTest("undefined"):
+            refused(None, {"push"}, "undef or poison", turned=lambda f: (None, "undef or poison: something") if f == "push" else ({"region": "r", "contract": "c", "again": False}, None))
+        with self.subTest("aligned"):
+            with mock.patch.object(walker_planner, "unaligned", lambda code: 0x47):
+                refused(None, set(self.SOME), "an aligned access at 0x47")
+
+    def test_an_aligned_access(self):
+        """The same answer as from `RegionEnv`, before the block is followed"""
+        for code, at in (("c5fd6f06c3", 0), ("90c5f96f06c3", 1), ("c5fe6f06c3", None), ("c5fd6fc1c3", None), ("c5fd6f0500000000c3", None), ("488d0500000000c5fd6f00c3", None), ("c5fc294424e0c3", 0)):
+            self.assertEqual(walker_planner.unaligned(bytes.fromhex(code)), at, code)
 
     def test_what_a_block_costs(self):
         """More turns at once are cheaper for each of them. What only brings the sums of a block into registers is not counted: in the loop they are there"""

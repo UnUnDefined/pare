@@ -590,6 +590,8 @@ def read_ir(body, load):
         v = turns.signed(b.as_long(), b.size()) if z.is_bv_value(b) else 0
         return -(a * bv(-v, b.size())) if v < 0 else a * b
     two["mul"] = times
+    # `x << 3` and `x * 8` are the same number. With one form on each side of a question nothing cancels out, and the solvers do not finish: the formulas of a turn have the second.
+    two["shl"] = lambda a, b: times(a, bv(1 << b.as_long(), b.size())) if z.is_bv_value(b) and b.as_long() < b.size() else a << b
     order = {"umax": z.UGT, "smin": lambda a, b: a < b, "smax": lambda a, b: a > b}
     for line in body.splitlines():
         if not line.strip() or line.strip().endswith(":"):
@@ -739,15 +741,18 @@ class Count:
 
     @staticmethod
     def pieces(c):
-        """A condition as a list: `(if a then 1 else 0) & .. == 1`"""
+        """A condition as a list: `(if a then 1 else 0) & .. == 1`. The 1 may stand on either side: z3 writes `1 == x` for `x == 1`, since Python asks the number first."""
         if z.is_and(c):
             return [p for x in c.children() for p in Count.pieces(x)]
-        if z.is_eq(c) and c.arg(1).sort() == z.BitVecSort(1) and z.is_bv_value(c.arg(1)) and c.arg(1).as_long() == 1:
-            x = c.arg(0)
-            if z.is_app_of(x, z.Z3_OP_BAND):
-                return [p for y in x.children() for p in Count.pieces(y == ONE)]
-            if z.is_app_of(x, z.Z3_OP_ITE) and z.is_bv_value(x.arg(1)) and x.arg(1).as_long() == 1 and x.arg(2).as_long() == 0:
-                return Count.pieces(x.arg(0))
+        if z.is_eq(c) and c.arg(0).sort() == z.BitVecSort(1):
+            one, x = c.children() if z.is_bv_value(c.arg(0)) else c.children()[::-1]
+            if z.is_bv_value(one) and one.as_long() == 1:
+                if z.is_bv_value(x) and x.as_long() == 1:
+                    return []
+                if z.is_app_of(x, z.Z3_OP_BAND):
+                    return [p for y in x.children() for p in Count.pieces(y == ONE)]
+                if z.is_app_of(x, z.Z3_OP_ITE) and z.is_bv_value(x.arg(1)) and x.arg(1).as_long() == 1 and z.is_bv_value(x.arg(2)) and x.arg(2).as_long() == 0:
+                    return Count.pieces(x.arg(0))
         return [c]
 
     def about(self, goal, only=None):
@@ -779,8 +784,8 @@ class Count:
 
 def solved(turn, known, k, x, y):
     """x == y with y = the root of an area + something: (the symbol of a pointer that the root of this area has once, what it is then), or None if there is no such
-    symbol or more than one place where it stands. With the pointer gone a question is about distances only. Bitwuzla did not finish without that for loops that read
-    backwards (`reversed8`), and needs a tenth of a second with it. Nobody has to believe this: `entrance_queries` asks both solvers whether it is so."""
+    symbol or more than one place where it stands. With the pointer gone a question is about distances only. Nobody has to believe this: `entrance_queries` asks both
+    solvers whether it is so."""
     root = (turn.streams + turn.tables + turn.blocks + turn.d["scratch"])[k]["root"]
     for n, f in turn.lin(root)[1].items():
         s = known.atoms.get(n)
@@ -818,23 +823,26 @@ def entrance_queries(turn, spec, body, lanes, left=None):
 
     far = lambda k: abs(areas[k]["stride"])  # noqa: E731
 
-    def touches(k, off):
-        """(the address of a byte of area k in any of the turns, a condition on `off`, which counts from the first byte of all of them). `inside k` says where they lie as seen
-        from the root, first <= x < end, and `offsets` that x - first is then below end - first."""
+    def extent_of(k):
+        """(the address of the first byte that any of the turns touches in area k, how many bytes there are from it to the last one). `inside k` says where they lie as seen from
+        the root, first <= x < end, and `offsets` that x - first is then below end - first."""
         a, root = areas[k], known.at(areas[k]["root"], None)
         lo, hi = (0, max(a["size"], 16)) if "size" in a else (a["lo"], a["hi"])
         if k >= len(turn.streams):
-            return root + bv(lo) + off, z.ULT(off, bv(hi - lo))
+            return root + bv(lo), bv(hi - lo)
         reach = z.BitVec(f"reach{far(k)}", 64)
-        return root + (bv(lo) if a["stride"] > 0 else bv(lo) - reach) + off, z.ULT(off, bv(hi - lo) + reach)
+        return root + (bv(lo) if a["stride"] > 0 else bv(lo) - reach), bv(hi - lo) + reach
     for k, a in enumerate(turn.streams):
         o, last = z.BitVec("o", 64), (count - bv(1)) * bv(far(k))
         up, down = (last, bv(0)) if a["stride"] > 0 else (bv(0), last)
         yield f"inside {k}", conj(z.UGE(count, bv(1)), z.ULE(count, bv(MOST)), z.ULT(t, count), o >= bv(a["lo"]), o < bv(a["hi"]),
                                   z.Not(conj(o + bv(a["stride"]) * t >= bv(a["lo"]) - down, o + bv(a["stride"]) * t < bv(a["hi"]) + up, z.ULE(last, bv(MOST * far(k))))))
-    o, p = z.BitVecs("o p", 64)
     first, x, end = z.BitVecs("first x end", 64)
     yield "offsets", conj(first <= x, x < end, z.Not(z.ULT(x - first, end - first)))
+    # [a, a + m) and [b, b + n) have no byte in common if b - a >= m and a - b >= n, in 64 bits that wrap. If either of the two is wrong they have one, unless m or n is 0: so nothing
+    # is lost by asking `apart` for the two distances and not for bytes, and that is what the code in front of the loop asks as well.
+    a, b, m, n, o, p = z.BitVecs("a b m n o p", 64)
+    yield "intervals", conj(z.UGE(b - a, m), z.UGE(a - b, n), z.ULT(o, m), z.ULT(p, n), a + o == b + p)
     reaches = sorted({far(k) for k in range(len(turn.streams))})
     swaps = [((bound.value - bv(1)) * bv(d), z.BitVec(f"reach{d}", 64)) for d in reaches]
     limits = [z.ULE(new, bv(MOST * d)) for d, (_, new) in zip(reaches, swaps)]
@@ -845,18 +853,19 @@ def entrance_queries(turn, spec, body, lanes, left=None):
     for a, b, ask in turn.d["apart"]:
         if not ask or {a, b} == {target, source}:
             continue  # LLVM's alias analysis answers for these; the copy kernel has a condition of its own
-        (x, c), (y, d) = touches(a, o), touches(b, p)
+        (x, m), (y, n) = extent_of(a), extent_of(b)
         # Only the conditions about both areas: with fewer, what is proved is more.
         names = variables(known.at(areas[a]["root"], None)) | variables(known.at(areas[b]["root"], None))
-        near = [z.substitute(g, *swaps) for g in given if names <= variables(g)]
-        for one, (l, r) in ((b, (x, y)), (a, (y, x))):
+        near, gap = [z.substitute(g, *swaps) for g in given if names <= variables(g)], z.BitVec("gap", 64)
+        for one, l, r in ((b, x + gap, y), (a, y - gap, x)):
             if (pointer := solved(turn, known, one, l, r)) is not None:
-                # If the two addresses are the same, the pointer is this. So it may stand in its place, and the first question is whether that is true.
-                yield f"pointer {a} {b}", conj(x == y, pointer[0] != pointer[1])
-                yield f"apart {a} {b}", z.substitute(conj(*near, *limits, c, d), pointer)
+                # The distance is a symbol, and one of the pointers is what follows from it. So it may stand in its place, and the first question is whether that is true. What is
+                # left are two conditions about `gap` in which all else cancels out: 38 s and no answer became 6 ms for pixels of three bytes, and for loops that read backwards.
+                yield f"pointer {a} {b}", conj(gap == y - x, pointer[0] != pointer[1])
+                yield f"apart {a} {b}", z.substitute(conj(*near, *limits, z.Not(conj(z.UGE(gap, m), z.UGE(-gap, n)))), pointer)
                 break
         else:
-            yield f"apart {a} {b}", conj(*near, *limits, c, d, x == y)
+            yield f"apart {a} {b}", conj(*near, *limits, z.Not(conj(z.UGE(y - x, m), z.UGE(x - y, n))))
     if not lanes:
         to, off = (known.at(turn.streams[k]["root"], None) + bv(turn.streams[k]["lo"]) for k in (target, source))
         step = turn.streams[target]["stride"]

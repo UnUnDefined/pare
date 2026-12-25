@@ -201,16 +201,28 @@ class Calls(unittest.TestCase):
         self.assertTrue(c.evidence["proofs"] and all(p["proved"] for p in c.evidence["proofs"]))
 
     def test_the_bar_for_functions(self):
-        """A block with a function in it that stores results next to each other needs a third of the steps. One that only has a dead call next to it needs what every block needs."""
+        """What every block needs: two thirds of the uops, half if data decides, and four less. Three things are different for a turn with a function in it. If LLVM makes vectors of
+        that function by itself, its uops count and not the steps of the turn. If it does not, nothing is held against the block. And what a block keeps on the stack counts for all
+        of them. A call that no turn makes says nothing about the loop."""
         about = lambda inlined: {"kind": "loop", "contract_complete": True, "effects": [{"kind": "fn_call", "callee": "g"}], "metadata": {"function": "f", "header_block": 1, "inlined_calls": inlined}}  # noqa: E731
-        for inlined, callees, cost, fine in (([], [], 8, True), ([], [], 14, False), ([], [{"function": "g"}], 8, False), ([], [{"function": "g"}], 6, True), ([{"callee": "g"}], [], 8, False)):
-            c = about(inlined)
-            row = {"function": "f", "header": 1, "lanes": 8, "steps": 20, "forks": 0, "cost": cost, "why": "", "turn_proof": {"contract": "0" * 64, "callees": callees}}
+        dead, followed, inlined = ([], []), ([], [{"function": "g"}]), ([{"callee": "g"}], [])
+        for (inside, callees), cost, slp, forks, stack, fine in (
+                (dead, 13, None, 0, 0, True), (dead, 14, None, 0, 0, False), (dead, 13, 12, 0, 0, True),  # 12 uops are those of the function, which is not in the turn
+                (followed, 13, None, 0, 0, True), (followed, 8, 12, 0, 0, True), (followed, 9, 12, 0, 0, False), (followed, 6, 9, 0, 0, False),  # 1.5x, and three less
+                (inlined, 8, 12, 0, 0, True), (inlined, 9, 12, 0, 0, False), (inlined, 13, None, 0, 0, True),
+                (followed, 10, None, 1, 0, True), (followed, 11, None, 1, 0, False),
+                (dead, 13, None, 0, 8, True), (dead, 13, None, 0, 16, False), (followed, 8, 12, 0, 1, False)):
+            c = about(inside)
+            row = {"function": "f", "header": 1, "lanes": 8, "steps": 20, "forks": forks, "cost": cost, "why": "", "turn_proof": {"contract": "0" * 64, "callees": callees}}
             one = types.SimpleNamespace(make=lambda *a, row=row, **k: ([{"function": "f", "header": 1, "proof": "p"}], {"p": {"turn_proof": row["turn_proof"]}}, [row]))
             ctx = types.SimpleNamespace(regions=[c], contracts=None, region=lambda c: None, summaries={}, blackboards={})
-            with mock.patch.object(vec, "packs", lambda t: True), mock.patch("pare_opt_x86_ext.turns.Turn", lambda t: t):
-                out = vec.with_functions(ctx, one, None, 1, {("f", 1)}, {("f", 1): {"text"}}, lambda x: True)
-            self.assertEqual([len(entries) for entries, _ in out], [int(fine)], (inlined, callees, cost))
+            with mock.patch.object(vec, "after_slp", lambda t, slp=slp: slp), mock.patch.object(vec, "stacks", lambda *_, stack=stack: {("f", 1, 8): stack}), mock.patch("pare_opt_x86_ext.turns.Turn", lambda t: t):
+                ((entries, evidence),) = vec.with_functions(ctx, one, None, 1, {("f", 1)}, {("f", 1): {"text"}}, lambda x: True)
+            case = inside, callees, cost, slp, forks, stack
+            self.assertEqual(len(entries), int(fine), case)
+            if fine:  # the arbiter gets the same numbers
+                want = {**({"spill_ops": stack} if stack else {}), **({"slp_uops": slp} if slp and (inside or callees) else {})}
+                self.assertEqual({k: evidence[entries[0]["proof"]].get(k) for k in ("spill_ops", "slp_uops")}, {"spill_ops": None, "slp_uops": None, **want}, case)
 
 
 # -- cursors -----------------------------------------------------------------------------------------------------------------------------

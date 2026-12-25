@@ -527,7 +527,7 @@ class CrossCrate(unittest.TestCase):
 
     def test_lowered_in_the_link(self):
         entries, log = self.plan("fat")
-        for name, key in (("far_cold", "cold"), ("far_keep", "dynout")):
+        for name, key in (("far_cold", "cold"), ("far_keep", "walker")):
             (e,) = entries[name]
             self.assertEqual((e["hook"], key in e["params"]), (LINKED, True))
             self.assertEqual(log[e["function"], e["header"]], ("lowered", ""))

@@ -7,6 +7,7 @@
     Edges      the same results as rustc's own code with 1 to 32 copies in front of the gate and with none, next to
                pages without access and with input and output on top of each other
     Plans      which loops get a gate; prefix-XOR only if asked for; numbers that make no sense do no harm
+    Credit     the same with libevis.so, where a loop comes back after one turn for as long as that pays
     Processor  -Ctarget-cpu=x86-64-v3 gets the kernels, a processor without AVX2 does not
 
 Classes can run at the same time if each has a folder of its own: PARE_PARSERS_WORK=target/some-name
@@ -17,12 +18,15 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TOOLS = Path(__file__).resolve().parent
 os.environ.setdefault("PARE_PARSERS_WORK", "target/pare-parsers-gate-test")
 sys.path.insert(0, str(TOOLS))
 
 import test_pare_opt_parsers as t  # noqa: E402
+from evis_opt import arbiter  # noqa: E402
+from evis_test_plugin import evis  # noqa: E402
 from pare_opt_parsers import plan, prefix_xor, state_skip  # noqa: E402
 
 IDLE = b"abcdefgh"
@@ -37,11 +41,11 @@ def steps(plain, other, name, *data):
     return [(t.steps(name, plain, bytes.fromhex(d)), t.steps(name, other, bytes.fromhex(d))) for d in data]
 
 
-def count(name, *data):
-    """The same in a process of its own, for a loop of the test library."""
+def count(name, *data, other=None):
+    """The same in a process of its own, for a loop of the test library, or of `other`."""
     b = t.built()
     code = f"import sys, json; sys.path.insert(0, {str(TOOLS)!r}); import test_pare_opt_parsers_gate as g; g.setUpModule(); print(json.dumps(g.steps(*sys.argv[1:])))"
-    r = subprocess.run([sys.executable, "-B", "-c", code, str(b["plain"]), str(b["lowered"]), name, *(d.hex() for d in data)], capture_output=True, text=True, timeout=300)
+    r = subprocess.run([sys.executable, "-B", "-c", code, str(b["plain"]), str(other or b["lowered"]), name, *(d.hex() for d in data)], capture_output=True, text=True, timeout=300)
     if r.returncode:
         raise AssertionError(f"{name} ended with {r.returncode}: {r.stderr[-1500:]}")
     return json.loads(r.stdout)
@@ -178,7 +182,7 @@ class Plans(unittest.TestCase):
 
     def test_the_plan_says_how_many_turns_are_free(self):
         for e in runs():
-            self.assertEqual((e["peel"], e["again"], e["min"]), (8, 8, 16), e["function"])
+            self.assertEqual((e["peel"], e["again"], e["min"]), (8, 8, 16), e["function"])  # the plugin of this suite knows no credit
             self.assertNotIn("pause", e)
         self.assertGreaterEqual(prefix_xor.TUNING["min"], 64)
         self.assertGreaterEqual(state_skip.TUNING["alone"], 32)
@@ -192,6 +196,37 @@ class Plans(unittest.TestCase):
                 self.assertEqual(actions, {"skipped"} if "long" in change else {"lowered"}, said)
                 for name in ("copy_until", "five_states"):
                     self.assertGreater(t.in_process("exact", name, b["plain"], so), 1000)
+
+
+class Credit(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        """What libevis.so makes of the plan as it is, and of one with eight turns between two visits"""
+        with mock.patch.dict(os.environ, {"EVIS_USE_LIBEVIS": "1"}):
+            cls.usual = state_skip.tuning()
+        cls.libs = {}
+        for again in (cls.usual["again"], 8):
+            cls.libs[again], said = t.lowered(f"credit{again}", runs(**{**cls.usual, "again": again}), plugins=(t.bench.rb.plugin(), evis()))
+            assert {a for s in said.values() for a, _ in s} == {"lowered"}, said
+
+    def test_who_gets_which_plan(self):
+        self.assertEqual({k: self.usual[k] for k in ("again", "first", "ask", "cap")}, {"again": arbiter.AGAIN_MIN_BACKOFF, "first": 8, "ask": 8, "cap": 64})
+        with mock.patch.dict(os.environ, {"EVIS_USE_LIBEVIS": "0"}):
+            self.assertEqual(state_skip.tuning(), {**self.usual, "again": arbiter.AGAIN_MIN})
+
+    def test_runs_that_come_again_are_found_again(self):
+        """Also where the first turn behind a stop leads to a state without a kernel, or to another stop. What eight turns find, one finds for about the same price at most"""
+        for name, text in (("five_states", IDLE * 25 + b"<b>"), ("dfa_skip", IDLE * 25 + b","), ("dfa_skip", IDLE * 25 + b",x,")):
+            (old, new), = count(name, text * 25, other=self.libs[1])
+            (_, eight), = count(name, text * 25, other=self.libs[8])
+            with self.subTest(name, text=text[-3:], old=old, new=new, eight=eight):
+                self.assertLess(new, 0.2 * old)
+                self.assertLess(new, 1.05 * eight)
+
+    def test_the_same_results(self):
+        for name in t.RUNS:
+            with self.subTest(name):
+                self.assertGreater(t.in_process("exact", name, t.built()["plain"], self.libs[1]), 1000)
 
 
 class Processor(unittest.TestCase):

@@ -49,7 +49,9 @@ PEEL = 9
 PEEL_SEARCH = 16
 LONGEST = 96  # LLVM instructions in a turn that is copied. As in evis_seq_byterun.cpp
 COPIED, INLINE = 1024, 1620  # what the plugin wants at most in all copies together, and bytes of machine code that the arbiter allows them (`COPIES_MAX`)
-AGAIN = 8                    # turns between two searches
+# Turns between two searches. One is enough, as the credit sees to it that a search which finds little is not tried again soon (`arbiter.AGAIN_MIN_BACKOFF`). Against eight turns that is
+# up to 2.5 times as fast where 2% of the bytes or less stop a search, up to a fifth slower where 5 to 10% do, and the same from 20% on. And the function has seven copies of a turn less.
+AGAIN = 1
 CREDIT = {"first": 8, "ask": 8, "cap": 64}  # bytes
 # Not for a copy that widens: two calls and a test of the areas against a turn of less than one cycle. It gained only if fewer than 1 in 50 bytes stopped it, and lost up to 6% if more did
 COMES_BACK = ("none", "copy1")
