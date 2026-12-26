@@ -129,17 +129,19 @@ class TestBitwuzlaRoutingAndOptions(unittest.TestCase):
             self.assertEqual(p["bz_abs_bv"], 16)
             self.assertEqual(p["peer"], "z3")
 
-        # 4. Medium (<50KB) XOR-heavy PCLMULQDQ-style queries stay on Z3 under auto (avoiding 4s+ Yices2 regressions)
+        # 4. Medium (<50KB) XOR-heavy PCLMULQDQ-style queries keep Z3 ahead of Yices2 under auto (avoiding 4s+ Yices2 regressions)
         med_xor = _make_large_xor_qfbv(rounds=80)
         self.assertLess(len(med_xor), 50_000)
         self.assertGreaterEqual(med_xor.count("(bvxor "), 32)
         p_med = solver.route_query(med_xor, bz_backends=("cadical", "kissat", "cms"), yices_bin="/bin/yices", second_mode="auto", bz_mode="auto", delegate_mode="auto")
         self.assertEqual(p_med["peer"], "z3")
+        self.assertLess(p_med["order"].index("z3"), p_med["order"].index("yices"))
 
         # 5. Graceful fallback when requested backend isn't compiled in or Yices2 missing
         p_fb = solver.route_query(huge_xor, bz_backends=("cadical",), yices_bin="", second_mode="yices2", bz_mode="cms", delegate_mode="auto")
         self.assertEqual(p_fb["bz_sat"], "cadical")
         self.assertEqual(p_fb["peer"], "z3")
+        self.assertEqual(p_fb["order"], ("bz", "z3"))
 
     def test_verdicts_across_all_logics_and_modes(self):
         x, y = z.BitVecs("x y", 32)

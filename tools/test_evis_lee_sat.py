@@ -120,19 +120,84 @@ class TestLeeSatDiscoveryAndLifecycle(unittest.TestCase):
 
         small_qfbv = "(set-logic QF_BV)\n(declare-const x (_ BitVec 32))\n(assert (distinct x x))\n(check-sat)\n"
         huge_qfbv = _make_large_xor_qfbv(rounds=900)
+        bvmul_qfbv = (
+            "(set-logic QF_BV)\n"
+            "(declare-const a (_ BitVec 16))\n(declare-const b (_ BitVec 16))\n"
+            "(define-fun m1 () (_ BitVec 16) (bvmul a (_ bv3 16)))\n"
+            "(define-fun m2 () (_ BitVec 16) (bvmul b (_ bv5 16)))\n"
+            "(define-fun m3 () (_ BitVec 16) (bvmul m1 (_ bv7 16)))\n"
+            "(define-fun m4 () (_ BitVec 16) (bvmul m2 (_ bv11 16)))\n"
+            "(assert (distinct (bvadd m3 m4) (bvadd (bvmul a (_ bv21 16)) (bvmul b (_ bv55 16)))))\n"
+            "(check-sat)\n"
+        )
+        # Large >=50KB LUT/shuffle-like query (low XOR density, high ITE count like base32)
+        large_lut_lines = ["(set-logic QF_BV)", "(declare-const x (_ BitVec 8))", "(define-fun a0 () (_ BitVec 8) x)"]
+        for i in range(1, 1000):
+            large_lut_lines.append(f"(define-fun a{i} () (_ BitVec 8) (ite (= a{i - 1} (_ bv{i & 255} 8)) (_ bv{(i * 7) & 255} 8) a{i - 1}))")
+        large_lut_lines += ["(assert (distinct a999 a999))", "(check-sat)"]
+        large_lut = "\n".join(large_lut_lines) + "\n"
+        self.assertGreater(len(large_lut), 50_000)
 
-        # EVIS_LEE_SAT=auto/1 activates Lee-SAT on pure QF_BV under EVIS_SECOND_SOLVER=auto
+        # EVIS_LEE_SAT=auto/1 activates true symmetric 2-of-4 Best-2 routing on pure QF_BV under EVIS_SECOND_SOLVER=auto
+        ybin = solver.yices2_binary()
         for mode in ("auto", "1"):
-            p_small = solver.route_query(small_qfbv, lee_bin=lbin, lee_mode=mode, second_mode="auto")
+            p_small = solver.route_query(small_qfbv, yices_bin=ybin, lee_bin=lbin, lee_mode=mode, second_mode="auto")
             self.assertTrue(p_small["use_lee"])
-            self.assertEqual(p_small["lee_hedge_ms"], 150)
-            p_huge = solver.route_query(huge_qfbv, lee_bin=lbin, lee_mode=mode, second_mode="auto")
-            self.assertTrue(p_huge["use_lee"])
-            self.assertEqual(p_huge["lee_hedge_ms"], 0)
+            self.assertEqual(p_small["bucket"], "small_plain")
+            self.assertEqual(p_small["primary"], ("bz", "lee"))
+            self.assertEqual(p_small["hedge_ms"][0], 120)
+            if ybin:
+                self.assertEqual(p_small["order"], ("bz", "lee", "yices", "z3"))
 
-        # EVIS_LEE_SAT=0 cleanly disables Lee-SAT
-        p_off = solver.route_query(small_qfbv, lee_bin=lbin, lee_mode="0", second_mode="auto")
+            med_xor = _make_large_xor_qfbv(rounds=80)
+            p_sxor = solver.route_query(med_xor, yices_bin=ybin, lee_bin=lbin, lee_mode=mode, second_mode="auto")
+            self.assertEqual(p_sxor["bucket"], "small_xor")
+            self.assertEqual(p_sxor["primary"], ("bz", "lee"))
+            if ybin:
+                self.assertEqual(p_sxor["order"], ("bz", "lee", "z3", "yices"))
+
+            p_mul = solver.route_query(bvmul_qfbv, yices_bin=ybin, lee_bin=lbin, lee_mode=mode, second_mode="auto")
+            self.assertTrue(p_mul["use_lee"])
+            self.assertEqual(p_mul["bucket"], "small_bvmul")
+            if ybin:
+                self.assertEqual(p_mul["primary"], ("yices", "z3"))
+                self.assertEqual(p_mul["order"], ("yices", "z3", "lee", "bz"))
+
+            p_huge = solver.route_query(huge_qfbv, yices_bin=ybin, lee_bin=lbin, lee_mode=mode, second_mode="auto")
+            self.assertTrue(p_huge["use_lee"])
+            self.assertEqual(p_huge["bucket"], "large_xor")
+            if ybin:
+                self.assertEqual(p_huge["primary"], ("lee", "yices"))
+                self.assertEqual(p_huge["order"], ("lee", "yices", "bz", "z3"))
+
+            p_lut = solver.route_query(large_lut, yices_bin=ybin, lee_bin=lbin, lee_mode=mode, second_mode="auto")
+            self.assertTrue(p_lut["use_lee"])
+            self.assertEqual(p_lut["bucket"], "large_plain")
+            if ybin:
+                self.assertEqual(p_lut["primary"], ("yices", "bz"))
+                self.assertEqual(p_lut["order"], ("yices", "bz", "lee", "z3"))
+
+        # EVIS_LEE_SAT=0 cleanly disables Lee-SAT while keeping symmetric 2-of-3 across {bz, yices, z3}!
+        p_off = solver.route_query(small_qfbv, yices_bin=ybin, lee_bin=lbin, lee_mode="0", second_mode="auto")
         self.assertFalse(p_off["use_lee"])
+        self.assertNotIn("lee", p_off["order"])
+        if ybin:
+            self.assertEqual(p_off["quorum_mode"], "symmetric_2of3")
+            p_mul_off = solver.route_query(bvmul_qfbv, yices_bin=ybin, lee_bin=lbin, lee_mode="0", second_mode="auto")
+            self.assertEqual(p_mul_off["primary"], ("yices", "z3"))
+            self.assertEqual(p_mul_off["order"], ("yices", "z3", "bz"))
+
+        # Explicit EVIS_SECOND_SOLVER overrides pin the requested pair
+        p_pin_z3 = solver.route_query(bvmul_qfbv, yices_bin=ybin, lee_bin=lbin, lee_mode="1", second_mode="z3")
+        self.assertEqual(p_pin_z3["order"], ("bz", "z3"))
+        self.assertEqual(p_pin_z3["quorum_mode"], "pin_z3")
+        p_pin_lee = solver.route_query(bvmul_qfbv, yices_bin=ybin, lee_bin=lbin, lee_mode="1", second_mode="lee")
+        self.assertEqual(p_pin_lee["order"], ("bz", "lee", "z3"))
+        self.assertEqual(p_pin_lee["pin_second"], "lee")
+        if ybin:
+            p_pin_y = solver.route_query(bvmul_qfbv, yices_bin=ybin, lee_bin=lbin, lee_mode="1", second_mode="yices2")
+            self.assertEqual(p_pin_y["order"], ("bz", "yices", "z3"))
+            self.assertEqual(p_pin_y["pin_second"], "yices")
 
         # Missing EVIS_PARE_BV_SAT falls back cleanly
         with mock.patch.dict(os.environ, {"EVIS_PARE_BV_SAT": "/nonexistent/pare-bv-sat", "EVIS_LEE_SAT": "1"}):
@@ -491,6 +556,293 @@ class TestLeeSatCacheFingerprintsAndLayer1(unittest.TestCase):
             with mock.patch.dict(os.environ, {"EVIS_LEE_SAT": "1", "EVIS_PARE_BV_SAT": crash_stub, "EVIS_NO_PROOF_CACHE": "1"}):
                 self.assertEqual(l1_solvers.refute(text_ok, 10000), "unsat")
                 self.assertEqual(l1_solvers.refute(text_bad, 10000), "sat")
+
+
+class TestSymmetric2Of4AdaptiveQuorum(unittest.TestCase):
+    def setUp(self):
+        solver.close_workers()
+
+    def tearDown(self):
+        solver.close_workers()
+
+    @staticmethod
+    def _make_bvmul_query(broken: bool = False) -> str:
+        # 6x bvmul small (<50KB) query modeled after YCbCr green-channel color conversion
+        y, cb, cr = z.BitVecs("y cb cr", 16)
+        lhs = (y * bv(256, 16) - cb * bv(88, 16) - cr * bv(183, 16)) + (y * bv(3, 16) + cb * bv(5, 16) + cr * bv(7, 16))
+        rhs = y * bv(259, 16) - cb * bv(83, 16) - cr * bv(176, 16) + (bv(1, 16) if broken else bv(0, 16))
+        return solver.Printer().query(lhs != rhs)
+
+    @staticmethod
+    def _make_large_lut_query(n_steps: int = 900, broken: bool = False) -> str:
+        # >50KB low-XOR LUT/MUX query modeled after base32::decode_buf
+        lines = ["(set-logic QF_BV)", "(declare-fun |x| () (_ BitVec 8))", "(define-fun a0 () (_ BitVec 8) |x|)", "(define-fun b0 () (_ BitVec 8) |x|)"]
+        for i in range(1, n_steps + 1):
+            c1 = f"(_ bv{i & 255} 8)"
+            c2 = f"(_ bv{(i * 13 + 7) & 255} 8)"
+            c2b = f"(_ bv{((i * 13 + 7) ^ (1 if broken and i == n_steps // 2 else 0)) & 255} 8)"
+            lines.append(f"(define-fun a{i} () (_ BitVec 8) (ite (= a{i - 1} {c1}) {c2} a{i - 1}))")
+            lines.append(f"(define-fun b{i} () (_ BitVec 8) (ite (= b{i - 1} {c1}) {c2b} b{i - 1}))")
+        lines.append(f"(assert (distinct a{n_steps} b{n_steps}))")
+        lines.append("(check-sat)")
+        return "\n".join(lines) + "\n"
+
+    def test_yices_z3_quorum_when_bitwuzla_and_lee_unknown_or_bypassed(self):
+        """True symmetric 2-of-4: `{Yices2, Z3}` forms a valid quorum both on `small_bvmul` and when BOTH Bitwuzla & Lee return `unknown`."""
+        if not solver.yices2_binary():
+            self.skipTest("yices-smt2 not installed")
+
+        # 1. Direct `small_bvmul` (>=4 bvmul): launches `{yices, z3}` primary (works under both EVIS_LEE_SAT=1 and 0!)
+        q_mul_u = self._make_bvmul_query(broken=False)
+        q_mul_s = self._make_bvmul_query(broken=True)
+        for lee_flag in ("1", "0"):
+            with mock.patch.dict(os.environ, {"EVIS_NO_PROOF_CACHE": "1", "EVIS_LEE_SAT": lee_flag, "EVIS_SECOND_SOLVER": "auto"}):
+                solver.close_workers()
+                ru = solver._judge(q_mul_u, 15000)
+                self.assertEqual(tuple(ru["answers"]), YES, (lee_flag, ru))
+                self.assertEqual({_engine_family(s) for s in ru["solvers"]}, {"yices2", "z3"}, (lee_flag, ru))
+                rs = solver._judge(q_mul_s, 15000)
+                self.assertEqual(tuple(rs["answers"]), NO, (lee_flag, rs))
+                self.assertEqual({_engine_family(s) for s in rs["solvers"]}, {"yices2", "z3"}, (lee_flag, rs))
+
+        # 2. Fault-injected small_plain where BOTH Bitwuzla and pare-bv-sat return `unknown` -> hedges `{z3, yices}` and proves!
+        x, y = z.BitVecs("x y", 16)
+        q_u = solver.Printer().query(z.Not((x ^ y) + ((x & y) << 1) == x + y))
+        q_s = solver.Printer().query(z.Not((x ^ y) + (x & y) == x + y))
+        fake_bz_unknown = r"""
+import ctypes, json, os, resource, signal, sys
+try: ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)
+except Exception: pass
+questions, replies = os.fdopen(os.dup(0), "rb"), os.fdopen(os.dup(1), "wb")
+while True:
+    hdr = questions.readline()
+    if not hdr: break
+    if hdr.startswith(b"R "):
+        _, ml, ql = hdr.split()
+        questions.read(int(ml)); questions.read(int(ql))
+    else:
+        questions.read(int(hdr) + 1)
+    data = json.dumps({"ans": "unknown", "ms": 0.5, "model": None, "peak": 0, "solver": "bitwuzla:cadical"}).encode()
+    replies.write(b"%d\n%s\n" % (len(data), data))
+    replies.flush()
+"""
+        with tempfile.TemporaryDirectory() as td:
+            lee_unk = _write_stub_lee(
+                Path(td), "lee-unk",
+                "import json, sys\nfor line in sys.stdin:\n    print(json.dumps({'ok': True, 'status': 'unknown', 'elapsed_ms': 0.1}), flush=True)\n",
+            )
+            patched_pw = solver._PARALLEL_WORKER.replace(
+                "bz_sub = _Sub(_mod._BZ_CHILD)",
+                f"bz_sub = _Sub({fake_bz_unknown!r})",
+                1,
+            )
+            self.assertNotEqual(patched_pw, solver._PARALLEL_WORKER)
+            with mock.patch.object(solver, "_PARALLEL_WORKER", patched_pw), mock.patch.dict(
+                os.environ, {"EVIS_NO_PROOF_CACHE": "1", "EVIS_LEE_SAT": "1", "EVIS_SECOND_SOLVER": "auto", "EVIS_PARE_BV_SAT": lee_unk}
+            ):
+                solver.close_workers()
+                ru = solver._judge(q_u, 15000)
+                self.assertEqual(tuple(ru["answers"]), YES, ru)
+                self.assertEqual({_engine_family(s) for s in ru["solvers"]}, {"yices2", "z3"}, ru)
+                rs = solver._judge(q_s, 15000)
+                self.assertEqual(tuple(rs["answers"]), NO, rs)
+                self.assertEqual({_engine_family(s) for s in rs["solvers"]}, {"yices2", "z3"}, rs)
+
+    def test_lee_yices_quorum_on_large_xor_and_when_bz_unknown(self):
+        """`{pare-bv-sat, Yices2}` forms a symmetric 2-of-4 quorum on `large_xor` without waking Bitwuzla/Z3."""
+        if not solver.yices2_binary():
+            self.skipTest("yices-smt2 not installed")
+        huge_u = _make_large_xor_qfbv(rounds=600, broken=False)
+        huge_s = _make_large_xor_qfbv(rounds=600, broken=True)
+        with mock.patch.dict(os.environ, {"EVIS_NO_PROOF_CACHE": "1", "EVIS_LEE_SAT": "1", "EVIS_SECOND_SOLVER": "auto"}):
+            solver.close_workers()
+            ru = solver._judge(huge_u, 20000)
+            self.assertEqual(tuple(ru["answers"]), YES, ru)
+            self.assertEqual({_engine_family(s) for s in ru["solvers"]}, {"pare-bv-sat", "yices2"}, ru)
+            rs = solver._judge(huge_s, 20000)
+            self.assertEqual(tuple(rs["answers"]), NO, rs)
+            self.assertEqual({_engine_family(s) for s in rs["solvers"]}, {"pare-bv-sat", "yices2"}, rs)
+
+    def test_four_way_disagreement_never_accepts_majority(self):
+        """ANY disagreement between ANY 2 of the 4 solvers immediately fails closed (including lying Yices2 on `small_bvmul`)."""
+        q_mul_u = self._make_bvmul_query(broken=False)
+        q_mul_s = self._make_bvmul_query(broken=True)
+        with tempfile.TemporaryDirectory() as td:
+            y_lie_unsat = Path(td) / "yices-lie-unsat"
+            y_lie_unsat.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "$1" == "--version" ]]; then echo "Yices 2.8.0"; exit 0; fi\n'
+                'while IFS= read -r line; do if [[ "$line" == *"(check-sat)"* ]]; then echo "unsat"; fi; done\n'
+            )
+            y_lie_unsat.chmod(0o755)
+            y_lie_sat = Path(td) / "yices-lie-sat"
+            y_lie_sat.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "$1" == "--version" ]]; then echo "Yices 2.8.0"; exit 0; fi\n'
+                'while IFS= read -r line; do\n'
+                '  if [[ "$line" == *"(check-sat)"* ]]; then echo "sat"; fi\n'
+                '  if [[ "$line" == *"(get-value"* ]]; then echo "((|y| (_ bv0 16)) (|cb| (_ bv0 16)) (|cr| (_ bv0 16)))"; fi\n'
+                'done\n'
+            )
+            y_lie_sat.chmod(0o755)
+
+            # Lying Yices2 says `unsat` on a `sat` bvmul query -> Z3 says `sat` -> MUST fail closed!
+            with mock.patch.dict(os.environ, {"EVIS_NO_PROOF_CACHE": "1", "EVIS_LEE_SAT": "1", "EVIS_SECOND_SOLVER": "auto", "EVIS_YICES_BIN": str(y_lie_unsat)}):
+                solver.close_workers()
+                out = solver.decide([("mul_sat", q_mul_s)], jobs=1, budget_ms=10000)
+                self.assertFalse(out["proved"])
+                self.assertEqual(set(out["failed"]["mul_sat"]), {"sat", "unsat"}, out)
+
+            # Lying Yices2 says `sat` + bogus model on an `unsat` bvmul query -> Z3 says `unsat` -> MUST fail closed!
+            with mock.patch.dict(os.environ, {"EVIS_NO_PROOF_CACHE": "1", "EVIS_LEE_SAT": "1", "EVIS_SECOND_SOLVER": "auto", "EVIS_YICES_BIN": str(y_lie_sat)}):
+                solver.close_workers()
+                out = solver.decide([("mul_unsat", q_mul_u)], jobs=1, budget_ms=10000)
+                self.assertFalse(out["proved"])
+                self.assertEqual(set(out["failed"]["mul_unsat"]), {"sat", "unsat"}, out)
+
+    def test_zero_kill_thrash_daemon_persistence_across_20_queries(self):
+        """Best-2 launch keeps persistent solver daemons alive with ZERO SIGKILL respawns across 20 queries."""
+        if not solver.yices2_binary():
+            self.skipTest("yices-smt2 not installed")
+
+        # 1. 20 small_plain queries -> {bz, lee} stay alive with identical PIDs; z3 & yices never spawned!
+        with mock.patch.dict(os.environ, {"EVIS_NO_PROOF_CACHE": "1", "EVIS_LEE_SAT": "1", "EVIS_SECOND_SOLVER": "auto"}):
+            solver.close_workers()
+            x, y = z.BitVecs("x y", 32)
+            for i in range(20):
+                q = solver.Printer().query(z.Not(((x ^ y) + ((x & y) << 1) + bv(i, 32)) == (x + y + bv(i, 32))))
+                r = solver._judge(q, 10000)
+                self.assertEqual(tuple(r["answers"]), YES, (i, r))
+                self.assertEqual({_engine_family(s) for s in r["solvers"]}, {"bitwuzla", "pare-bv-sat"}, (i, r))
+                if i == 0:
+                    (w,) = solver._WORKERS
+                    pids_1 = _descendant_pids(w.process.pid)
+                    self.assertEqual(len(pids_1), 2, f"expected exactly 2 persistent daemons (bz+lee), got {pids_1}")
+            pids_20 = _descendant_pids(w.process.pid)
+            self.assertEqual(pids_1, pids_20, f"daemons were killed/respawned! before={pids_1} after={pids_20}")
+
+        # 2. 20 large_plain (>=50KB LUT) queries -> {yices, bz} stay alive with identical PIDs; lee & z3 never spawned!
+        large_lut = self._make_large_lut_query(n_steps=900, broken=False)
+        self.assertGreater(len(large_lut), 50_000)
+        with mock.patch.dict(os.environ, {"EVIS_NO_PROOF_CACHE": "1", "EVIS_LEE_SAT": "1", "EVIS_SECOND_SOLVER": "auto"}):
+            solver.close_workers()
+            for i in range(20):
+                r = solver._judge(large_lut, 15000)
+                self.assertEqual(tuple(r["answers"]), YES, (i, r))
+                self.assertEqual({_engine_family(s) for s in r["solvers"]}, {"bitwuzla", "yices2"}, (i, r))
+                if i == 0:
+                    (w,) = solver._WORKERS
+                    pids_1 = _descendant_pids(w.process.pid)
+                    self.assertEqual(len(pids_1), 2, f"expected exactly 2 persistent daemons (bz+yices), got {pids_1}")
+            pids_20 = _descendant_pids(w.process.pid)
+            self.assertEqual(pids_1, pids_20, f"large_plain daemons were killed/respawned! before={pids_1} after={pids_20}")
+
+    def test_adaptive_bandit_promotes_winning_hedged_solver_in_batch(self):
+        """When a primary solver repeatedly returns `unknown` in a batch, the bandit promotes the winning hedged solver."""
+        x, y = z.BitVecs("x y", 16)
+        with tempfile.TemporaryDirectory() as td:
+            count_file = Path(td) / "lee_calls.txt"
+            lee_unk = _write_stub_lee(
+                Path(td), "lee-count-unk",
+                "import json, sys\n"
+                f"cf = {str(count_file)!r}\n"
+                "for line in sys.stdin:\n"
+                "    if not line.strip(): continue\n"
+                "    with open(cf, 'a') as f: f.write('1\\n')\n"
+                "    print(json.dumps({'ok': True, 'status': 'unknown', 'elapsed_ms': 0.1}), flush=True)\n",
+            )
+            with mock.patch.dict(os.environ, {"EVIS_NO_PROOF_CACHE": "1", "EVIS_LEE_SAT": "1", "EVIS_SECOND_SOLVER": "auto", "EVIS_PARE_BV_SAT": lee_unk}):
+                solver.close_workers()
+                for i in range(8):
+                    q = solver.Printer().query(z.Not(((x ^ y) + ((x & y) << 1) + bv(i, 16)) == (x + y + bv(i, 16))))
+                    r = solver._judge(q, 10000)
+                    self.assertEqual(tuple(r["answers"]), YES, (i, r))
+                calls = len(count_file.read_text().splitlines()) if count_file.exists() else 0
+                # Failing primary `lee` should be demoted after 2 consecutive unknowns -> called only 2 times across 8 queries!
+                self.assertEqual(calls, 2, f"expected bandit to demote failing lee after 2 queries, got {calls} calls")
+
+    def test_explore_single_helper_never_touches_dual_unsat_cache(self):
+        """`explore_single` runs 1 solver for CEGIS filtering and explicitly NEVER reads/writes `dual_unsat` `smt_cache`."""
+        x, y = z.BitVecs("x y", 16)
+        claim_ok = z.Not((x ^ y) + ((x & y) << 1) == x + y)
+        claim_bad = z.Not((x ^ y) + (x & y) == x + y)
+        q_ok = solver.Printer().query(claim_ok)
+        q_bad = solver.Printer().query(claim_bad)
+        arr = z.Array("m", z.BitVecSort(8), z.BitVecSort(8))
+        q_abv = solver.Printer().query(z.Select(z.Store(arr, bv(2, 8), bv(5, 8)), bv(2, 8)) != bv(5, 8))
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td) / "proof_cache"
+            key_path = Path(td) / "cache.key"
+            env = {
+                "EVIS_PROOF_CACHE": str(cache_dir),
+                "EVIS_CACHE_KEY": str(key_path),
+                "EVIS_NO_PROOF_CACHE": "0",
+                "EVIS_FRESH_PROOFS": "0",
+                "EVIS_LEE_SAT": "1",
+                "EVIS_SECOND_SOLVER": "auto",
+            }
+            with mock.patch.dict(os.environ, env):
+                solver.close_workers()
+                solver._ANSWERED.clear()
+
+                r_ok = solver.explore_single(claim_ok, budget_ms=5000)
+                self.assertEqual(r_ok["status"], "unsat", r_ok)
+                self.assertFalse(r_ok["verified"])
+                self.assertEqual(r_ok["solver"], "pare-bv-sat")
+
+                r_bad = solver.explore_single(q_bad, budget_ms=5000)
+                self.assertEqual(r_bad["status"], "sat", r_bad)
+                self.assertFalse(r_bad["verified"])
+                self.assertIsInstance(r_bad["model"], dict)
+                self.assertIn("x", r_bad["model"])
+                self.assertIn("y", r_bad["model"])
+                # Verify returned integer model actually satisfies the counterexample formula via Evaluator!
+                ev = solver.Evaluator([claim_bad])
+                self.assertEqual(ev.run(r_bad["model"]), [1])
+
+                # Non-pure-BV automatically uses Bitwuzla solo
+                r_abv = solver.explore_single(q_abv, budget_ms=5000)
+                self.assertEqual(r_abv["status"], "unsat", r_abv)
+                self.assertFalse(r_abv["verified"])
+                self.assertTrue(r_abv["solver"].startswith("bitwuzla:"))
+
+                # Explicit bitwuzla preference works cleanly
+                r_bz = solver.explore_single(q_ok, budget_ms=5000, solver_preference="bitwuzla")
+                self.assertEqual(r_bz["status"], "unsat", r_bz)
+                self.assertTrue(r_bz["solver"].startswith("bitwuzla:"))
+
+                # CRITICAL SOUNDNESS INVARIANT: `smt_cache` (`dual_unsat`) and `_ANSWERED` MUST remain 100% untouched!
+                shared = solver.shared_cache("smt_cache")
+                self.assertIsNotNone(shared)
+                fp = solver._fingerprint(shared.config)
+                cached = shared.get_many([q_ok, q_bad, q_abv], mode="dual_unsat", solver_fp=fp)
+                self.assertEqual(cached, {}, f"explore_single polluted dual_unsat smt_cache: {cached}")
+                self.assertEqual(solver._ANSWERED, {})
+
+                # Now commit via strict 2-of-4 decide() -> verifies & populates dual_unsat cache cleanly!
+                dec = solver.decide([("ok", q_ok)], jobs=1, budget_ms=10000)
+                self.assertTrue(dec["proved"])
+                cached_after = shared.get_many([q_ok], mode="dual_unsat", solver_fp=fp)
+                self.assertEqual({k: tuple(v) for k, v in cached_after.items()}, {0: ("unsat", "unsat")})
+
+    def test_explicit_overrides_z3_yices2_lee_and_lee_off(self):
+        """Explicit `EVIS_LEE_SAT=0` and `EVIS_SECOND_SOLVER=z3|yices2|lee` overrides behave cleanly."""
+        x, y = z.BitVecs("x y", 16)
+        q_ok = solver.Printer().query(z.Not((x ^ y) + ((x & y) << 1) == x + y))
+        has_y = bool(solver.yices2_binary())
+        for env, expected_fams in (
+            ({"EVIS_LEE_SAT": "0", "EVIS_SECOND_SOLVER": "auto"}, {"bitwuzla", "yices2"} if has_y else {"bitwuzla", "z3"}),
+            ({"EVIS_LEE_SAT": "1", "EVIS_SECOND_SOLVER": "z3"}, {"bitwuzla", "z3"}),
+            ({"EVIS_LEE_SAT": "1", "EVIS_SECOND_SOLVER": "lee"}, {"bitwuzla", "pare-bv-sat"}),
+            ({"EVIS_LEE_SAT": "1", "EVIS_SECOND_SOLVER": "yices2"}, {"bitwuzla", "yices2"} if has_y else {"bitwuzla", "z3"}),
+        ):
+            with self.subTest(env=env):
+                with mock.patch.dict(os.environ, {"EVIS_NO_PROOF_CACHE": "1", **env}):
+                    solver.close_workers()
+                    r = solver._judge(q_ok, 10000)
+                    self.assertEqual(tuple(r["answers"]), YES, (env, r))
+                    self.assertEqual({_engine_family(s) for s in r["solvers"]}, expected_fams, (env, r))
 
 
 if __name__ == "__main__":
