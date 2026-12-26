@@ -46,6 +46,15 @@ _libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_
 _libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
 _libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
 _MAP_FAILED = ctypes.c_void_p(-1).value
+_KEEP_SIGNALS = frozenset((
+    signal.SIGILL, signal.SIGTRAP, signal.SIGBUS, signal.SIGFPE, signal.SIGSEGV,
+    signal.SIGKILL, signal.SIGSTOP,
+))
+_MASKED_SIGNALS = (
+    frozenset(signal.valid_signals()) - _KEEP_SIGNALS
+    if hasattr(signal, "valid_signals")
+    else frozenset((signal.SIGPROF, signal.SIGALRM, signal.SIGCHLD))
+)
 
 
 # ---------------------------------------------------------------------------
@@ -328,6 +337,15 @@ def _relocate(raw: bytes, ip: int, data: int) -> bytes:
     return raw[:at] + (data + 1024 - ins.next_ip).to_bytes(4, "little", signed=True) + raw[at + 4:]
 
 
+def _run_quiet(machine: Machine, state: Dict[str, int], memory: bytes) -> Tuple[Dict[str, int], bytes]:
+    """Run the native stub with async signals blocked so the kernel never pushes a signal frame onto `machine.data`."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, _MASKED_SIGNALS)
+    try:
+        return machine.run(state, memory)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
 def check_instructions(encodings: Iterable[bytes], trials: int = 200, constant_trials: int = 6,
                        seed: int = 0) -> Dict[str, object]:
     """Run each encoding natively and through the model.  `mismatches` must come back empty."""
@@ -356,7 +374,7 @@ def check_instructions(encodings: Iterable[bytes], trials: int = 200, constant_t
                 memory = rng.randbytes(PAGE)
                 model = general if trial < trials else Model(ins, state)
                 want, after = model.predict(state, memory, machine.data)
-                got, stored = machine.run(state, memory)
+                got, stored = _run_quiet(machine, state, memory)
                 runs += 1
                 wrong = [n for n, (v, k) in want.items() if (got[n] ^ v) & k]
                 if stored != after:
@@ -376,7 +394,7 @@ def check_instructions(encodings: Iterable[bytes], trials: int = 200, constant_t
                 state = _random_state(rng)
                 state.update({f: word >> i & 1 for i, f in enumerate(STATUS)}, rsp=machine.data + 2048)
                 want, _ = model.predict(state, bytes(PAGE), machine.data)
-                got, _ = machine.run(state, bytes(PAGE))
+                got, _ = _run_quiet(machine, state, bytes(PAGE))
                 runs += 1
                 if got["rcx"] != want["rcx"][0]:
                     mismatches.append((f"condition {cc}", f"flags {word:#x}"))

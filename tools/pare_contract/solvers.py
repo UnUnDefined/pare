@@ -290,6 +290,8 @@ def _lee_enabled():
 
 
 def _ackermann_mode():
+    if shared_config is not None:
+        return shared_config.ackermann_lee_mode()
     raw = (os.environ.get("EVIS_ACKERMANN_LEE") or "auto").strip().lower()
     if raw in ("0", "off", "false", "no"):
         return "0"
@@ -304,12 +306,16 @@ def _ackermann_enabled():
 
 def _ackermann_verify_mode():
     """2nd-solver verification mode for Ackermann-primary proofs: 'orig' (zero-trust original QF_AUFBV), 'ack' (pure QF_BV Ack), or 'auto' (orig then ack fallback)."""
+    if shared_config is not None:
+        return shared_config.ackermann_verify_mode()
     raw = (os.environ.get("EVIS_ACKERMANN_VERIFY") or "auto").strip().lower()
     return raw if raw in ("auto", "orig", "ack") else "auto"
 
 
 def _ackermann_order_mode():
     """Layer-1 Session routing order: 'second' (default), 'after_kept', or 'first'."""
+    if shared_config is not None:
+        return shared_config.ackermann_order_mode()
     raw = (os.environ.get("EVIS_ACKERMANN_ORDER") or "second").strip().lower()
     return raw if raw in ("after_kept", "second", "first") else "second"
 
@@ -382,9 +388,11 @@ class _L1LeeProc:
                     proc.wait(timeout=2)
                 except BaseException:
                     pass
-            elif proc.returncode is None:
+            else:
                 # Detached in a forked child: parent owns this subprocess, silence Popen.__del__ ResourceWarning.
-                proc.returncode = 0
+                proc._child_created = False
+                if proc.returncode is None:
+                    proc.returncode = 0
 
     def _ensure(self, binary):
         if self.proc is None or self.proc.poll() is not None or self.binary != binary:
@@ -1004,6 +1012,12 @@ def _how():
             extra["lee_xor"] = lv
             if _ackermann_enabled():
                 extra["ack_lee"] = f"{ackermann.VERSION}:{lv}"
+                vmode = _ackermann_verify_mode()
+                if vmode != "auto":
+                    extra["ack_verify"] = vmode
+                omode = _ackermann_order_mode()
+                if omode != "second":
+                    extra["ack_order"] = omode
     return shared_config.solver_fingerprint(extra)
 
 
@@ -1584,7 +1598,7 @@ class Session:
         """
         few = self.solvers[InBitwuzla][0].few if InBitwuzla in self.solvers else None
         some = ts if few is None else [ts[i] for i in few]
-        if _ackermann_enabled():
+        if _ackermann_enabled() and InZ3.check is _ORIG_INZ3_CHECK:
             ack = ackermann.ackermannize_terms(some, exact_tables=exact, own_numbers=True)
             if ack is not None:
                 ACKERMANN_STATS["ack_lowered"] += 1
@@ -1617,5 +1631,6 @@ class Session:
         return out
 
 
+_ORIG_INZ3_CHECK = InZ3.check
 _OURS = [(space, name, x) for space in (vars(sys.modules[__name__]), *map(vars, (Session, InBitwuzla, InZ3, Kept, Clock, Price, Again)))
          for name, x in space.items() if callable(x) or isinstance(x, staticmethod)]  # see `_untouched`

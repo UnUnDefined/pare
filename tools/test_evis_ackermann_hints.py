@@ -496,6 +496,26 @@ class TestSolversAckermannIntegration(unittest.TestCase):
             self.assertIn("ack_lee", h_ack_on)
             self.assertNotEqual(h_ack_off, h_ack_on)
 
+        # Normalized verify/order overrides: auto/second and unset produce identical fingerprints,
+        # while non-default verify/order produce distinct cache keys in both _how() and config.solver_fingerprint().
+        clean_ack = {k: v for k, v in os.environ.items() if not k.startswith("EVIS_ACKERMANN_")}
+        with mock.patch.dict(os.environ, {**clean_ack, "EVIS_LEE_SAT": "1"}, clear=True):
+            h_unset = solvers._how()
+            fp_unset = solvers.shared_config.solver_fingerprint()
+        with mock.patch.dict(os.environ, {**clean_ack, "EVIS_LEE_SAT": "1", "EVIS_ACKERMANN_LEE": "auto", "EVIS_ACKERMANN_VERIFY": "auto", "EVIS_ACKERMANN_ORDER": "second"}, clear=True):
+            self.assertEqual(solvers._how(), h_unset)
+            self.assertEqual(solvers.shared_config.solver_fingerprint(), fp_unset)
+        with mock.patch.dict(os.environ, {**clean_ack, "EVIS_LEE_SAT": "1", "EVIS_ACKERMANN_VERIFY": "orig"}, clear=True):
+            h_orig = solvers._how()
+            self.assertIn("ack_verify", h_orig)
+            self.assertNotEqual(h_orig, h_unset)
+            self.assertNotEqual(solvers.shared_config.solver_fingerprint(), fp_unset)
+        with mock.patch.dict(os.environ, {**clean_ack, "EVIS_LEE_SAT": "1", "EVIS_ACKERMANN_ORDER": "first"}, clear=True):
+            h_first = solvers._how()
+            self.assertIn("ack_order", h_first)
+            self.assertNotEqual(h_first, h_unset)
+            self.assertNotEqual(solvers.shared_config.solver_fingerprint(), fp_unset)
+
     def test_refute_text_and_session_toggle_parity_and_array_eq_fallback(self):
         _, ts_u = self._build_mem_terms(make_unsat=True)
         _, ts_s = self._build_mem_terms(make_unsat=False)

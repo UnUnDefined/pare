@@ -101,6 +101,44 @@ def bitwuzla_sat_mode():
     return mode if mode in ("auto", "cadical", "kissat", "cms") else "auto"
 
 
+def yices_delegate_mode():
+    """Configured Yices2 SAT delegate override: 'auto' (default, disjoint from Bitwuzla), 'kissat', 'cadical', 'cryptominisat', or 'native'."""
+    mode = (os.environ.get("EVIS_YICES_DELEGATE") or "auto").strip().lower()
+    return mode if mode in ("auto", "kissat", "cadical", "cryptominisat", "native") else "auto"
+
+
+def ackermann_lee_mode():
+    """Configured Layer-1 Ackermannizer mode: 'auto' (default), '1', or '0'."""
+    raw = (os.environ.get("EVIS_ACKERMANN_LEE") or "auto").strip().lower()
+    if raw in ("0", "off", "false", "no"):
+        return "0"
+    if raw in ("1", "on", "true", "yes"):
+        return "1"
+    return "auto"
+
+
+def ackermann_verify_mode():
+    """Configured Layer-1 Ackermannizer verification mode: 'auto' (default), 'orig', or 'ack'."""
+    raw = (os.environ.get("EVIS_ACKERMANN_VERIFY") or "auto").strip().lower()
+    return raw if raw in ("auto", "orig", "ack") else "auto"
+
+
+def ackermann_order_mode():
+    """Configured Layer-1 Ackermannizer Session routing order: 'second' (default), 'after_kept', or 'first'."""
+    raw = (os.environ.get("EVIS_ACKERMANN_ORDER") or "second").strip().lower()
+    return raw if raw in ("after_kept", "second", "first") else "second"
+
+
+def sat_biclique_mode():
+    """Configured SAT biclique byte-class synthesis mode: 'auto' (default), '1', or '0'."""
+    raw = (os.environ.get("EVIS_SAT_BICLIQUE") or "auto").strip().lower()
+    if raw in ("0", "off", "false", "no"):
+        return "0"
+    if raw in ("1", "on", "true", "yes"):
+        return "1"
+    return "auto"
+
+
 @functools.lru_cache(None)
 def bitwuzla_sat_backends():
     """SAT backends compiled into the imported Bitwuzla build."""
@@ -111,7 +149,7 @@ def bitwuzla_sat_backends():
         try:
             opts.set(bitwuzla.Option.SAT_SOLVER, name)
             found.append(name)
-        except Exception:
+        except (bitwuzla.BitwuzlaException, ValueError, RuntimeError):
             pass
     return tuple(found)
 
@@ -148,7 +186,7 @@ def _yices2_version_for(binary_path):
         ver = next((l for l in lines if l.startswith("Yices ")), None)
         rev = next((l.split(":", 1)[1].strip()[:12] for l in lines if l.startswith("Revision:")), "")
         return f"{ver} {rev}".strip() if ver else None
-    except Exception:
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
 
@@ -199,7 +237,7 @@ def _lee_sat_version_for(binary_path, mtime_ns, size):
             if meta.get("sha256") == digest and meta.get("git_short"):
                 rev = meta["git_short"]
         return f"pare-bv-sat {rev} {digest[:12]}".strip() if rev else f"pare-bv-sat {digest[:12]}"
-    except Exception:
+    except (OSError, ValueError):
         return None
 
 
@@ -216,18 +254,31 @@ def lee_sat_version():
 
 
 def _runtime_solver_meta():
-    """Deterministic active solver backend metadata (disjoint SAT backends + Yices2 + pare-bv-sat when enabled)."""
+    """Deterministic active solver backend metadata (disjoint SAT backends + Yices2 + pare-bv-sat + Ackermann + biclique)."""
     meta = {}
     mode = second_solver_mode()
     if mode not in ("z3", "lee"):
         yv = yices2_version()
         if yv:
             meta["yices2"] = f"{mode}:{yv}"
+            dmode = yices_delegate_mode()
+            if dmode != "auto":
+                meta["yices_delegate"] = dmode
     lmode = lee_sat_mode()
-    if lmode != "0" and mode in ("auto", "lee"):
-        lv = lee_sat_version()
-        if lv:
-            meta["pare_bv_sat"] = f"{lmode}:{lv}"
+    lv = lee_sat_version() if lmode != "0" else None
+    if lv and mode in ("auto", "lee"):
+        meta["pare_bv_sat"] = f"{lmode}:{lv}"
+    if lv:
+        ack_lee = ackermann_lee_mode()
+        if ack_lee == "0":
+            meta["ackermann"] = "0"
+        else:
+            ack_verify = ackermann_verify_mode()
+            ack_order = ackermann_order_mode()
+            if ack_verify != "auto" or ack_order != "second":
+                meta["ackermann"] = f"verify={ack_verify},order={ack_order}"
+    if sat_biclique_mode() == "0":
+        meta["sat_biclique"] = "0"
     bz_mode = bitwuzla_sat_mode()
     backends = bitwuzla_sat_backends()
     if bz_mode != "cadical" and (bz_mode != "auto" or any(b in backends for b in ("kissat", "cms"))):

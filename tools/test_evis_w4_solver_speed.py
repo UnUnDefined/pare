@@ -408,6 +408,19 @@ class TestYices2IndependenceAndSoundness(unittest.TestCase):
             self.assertNotEqual(fp_z3, fp_y)
             self.assertNotEqual(sv_z3, sv_y)
             self.assertIn("yices2", fp_y)
+            # Normalized EVIS_YICES_DELEGATE & EVIS_SAT_BICLIQUE: auto/unset match, overrides change fingerprint
+            clean = {k: v for k, v in os.environ.items() if k not in ("EVIS_YICES_DELEGATE", "EVIS_SAT_BICLIQUE")}
+            with mock.patch.dict(os.environ, {**clean, "EVIS_SECOND_SOLVER": "auto"}, clear=True):
+                fp_def = cache_config.solver_fingerprint()
+                sv_def = solver.solver_versions()
+            with mock.patch.dict(os.environ, {**clean, "EVIS_SECOND_SOLVER": "auto", "EVIS_YICES_DELEGATE": "auto", "EVIS_SAT_BICLIQUE": "auto"}, clear=True):
+                self.assertEqual(cache_config.solver_fingerprint(), fp_def)
+                self.assertEqual(solver.solver_versions(), sv_def)
+            with mock.patch.dict(os.environ, {**clean, "EVIS_SECOND_SOLVER": "auto", "EVIS_YICES_DELEGATE": "native"}, clear=True):
+                self.assertNotEqual(cache_config.solver_fingerprint(), fp_def)
+                self.assertNotEqual(solver.solver_versions(), sv_def)
+            with mock.patch.dict(os.environ, {**clean, "EVIS_SECOND_SOLVER": "auto", "EVIS_SAT_BICLIQUE": "0"}, clear=True):
+                self.assertNotEqual(cache_config.solver_fingerprint(), fp_def)
 
 
 class TestLayer1XorAndSoundness(unittest.TestCase):

@@ -40,6 +40,7 @@ import platform
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from typing import Callable, Dict, List, Optional
@@ -54,7 +55,7 @@ REFERENCES = {"solver.py": "126eb0817d378b5f6eb7b4da839490589b86a78f1259e8f255aa
               "fast_reject.py": "f5c7738b23a50bf1b29e729e2aaacdbcedc15c88b72c961e5f181dfbfa728ccc",
               "z3.py": "4b6130ea4f9f98d1c119e3e854802b11182a6f83c0057a29bb0bd53550299ca1",
               "inductive.py": "e3deb76f5d8d08d68cb6b0765e116ba2af3b80f5edfbaada2dd0e6ca6df8ad8a",
-              "model_check.py": "9151ea705bfd45ef5744f39d2797b4fc5d08de898173dae59dfb4cebcaf13e28"}
+              "model_check.py": "7b2d75a5669196e0a6c82d41dbd6898f6fc66b61de30689ff2e163f704c0751b"}
 PARTS = {"solver.py": "Printer Symbols Evaluator Reject _OPS _z3_text bv byte_of extract from_bytes is_constant require subterms".split(),
          "inductive.py": "affine_queries affine_zero require_affine".split()}       # of these files no more than that counts
 
@@ -385,9 +386,13 @@ def _agree(mc, ins, model, machine, rng, trials: int) -> int:
         return 0
     done, after = got[0], (version, got[1], gauss)
     if CHECK:
-        for trial in range(done):
-            if wrong := _trial(mc, ins, model, machine, rng):
-                raise Differs(f"check_instructions: trial {trial} of {ins} agrees in Rust, not in Python: {wrong}")
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, mc._MASKED_SIGNALS)
+        try:
+            for trial in range(done):
+                if wrong := _trial(mc, ins, model, machine, rng):
+                    raise Differs(f"check_instructions: trial {trial} of {ins} agrees in Rust, not in Python: {wrong}")
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
         if rng.getstate() != after:
             raise Differs(f"check_instructions: other random numbers for {ins}")
         STATS["compared"] += done
@@ -432,7 +437,12 @@ def _speed_up(mc) -> None:
                 runs += done
                 for trial in range(done, trials + constant_trials):
                     runs += 1
-                    if wrong := _trial(mc, ins, general, machine, rng, trial >= trials):
+                    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, mc._MASKED_SIGNALS)
+                    try:
+                        wrong = _trial(mc, ins, general, machine, rng, trial >= trials)
+                    finally:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+                    if wrong:
                         mismatches.append((formatter.format(ins), ",".join(wrong)))
                         break
         finally:

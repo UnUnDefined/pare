@@ -421,33 +421,99 @@ class TestLeeSatAdversarialMutantsAndSoundness(unittest.TestCase):
                         self.assertEqual(tuple(r_s["answers"]), NO, (label, r_s))
 
     def test_mixed_logics_and_unsupported_ops_cleanly_bypass_lee_sat(self):
-        """QF_ABV, QF_UFBV, QF_AUFBV, QF_FP bypass Lee-SAT; unsupported pure QF_BV op `bvsmod` falls back cleanly."""
+        """pare-bv-sat 942ac3d solves QF_ABV/QF_UFBV/QF_AUFBV & bvsmod with 2-solver quorum; QF_FP, array extensionality, and >64 sites bypass/fall back to {bz, z3}."""
         arr = z.Array("m", z.BitVecSort(8), z.BitVecSort(8))
         fn = z.Function("f", z.BitVecSort(16), z.BitVecSort(16))
         x, y = z.BitVecs("x y", 16)
         q_abv = solver.Printer().query(z.Select(z.Store(arr, bv(3, 8), bv(9, 8)), bv(3, 8)) != bv(9, 8))
+        q_abv_sat = solver.Printer().query(z.Select(z.Store(arr, bv(3, 8), bv(9, 8)), bv(4, 8)) != bv(9, 8))
         q_ufbv = solver.Printer().query(z.And(x == y, fn(x) != fn(y)))
+        q_ufbv_sat = solver.Printer().query(z.And(x != y, fn(x) != fn(y)))
         q_aufbv = "(set-logic QF_AUFBV)\n(declare-const m (Array (_ BitVec 8) (_ BitVec 8)))\n(declare-fun f ((_ BitVec 8)) (_ BitVec 8))\n(assert (distinct (f (select (store m #x01 #x02) #x01)) (f #x02)))\n(check-sat)\n"
         q_fp = "(set-logic QF_FP)\n(declare-const a Float32)\n(assert (fp.eq a a))\n(check-sat)\n"
         q_bvsmod = "(set-logic QF_BV)\n(declare-const x (_ BitVec 8))\n(assert (distinct (bvsmod x #x01) #x00))\n(check-sat)\n"
+        q_bvsmod_sat = "(set-logic QF_BV)\n(declare-const x (_ BitVec 8))\n(assert (= (bvsmod x #x03) #x02))\n(check-sat)\n"
+        q_arr_ext = (
+            "(set-logic QF_ABV)\n"
+            "(declare-const m1 (Array (_ BitVec 8) (_ BitVec 8)))\n"
+            "(declare-const m2 (Array (_ BitVec 8) (_ BitVec 8)))\n"
+            "(declare-const a (_ BitVec 8))\n"
+            "(assert (= m1 m2))\n"
+            "(assert (distinct (select m1 a) (select m2 a)))\n"
+            "(check-sat)\n"
+        )
+        gt64_lines = ["(set-logic QF_ABV)", "(declare-const m (Array (_ BitVec 8) (_ BitVec 8)))"]
+        for i in range(70):
+            gt64_lines.append(f"(declare-const a{i} (_ BitVec 8))")
+            gt64_lines.append(f"(assert (= (select m a{i}) #x00))")
+        gt64_lines.append("(assert (distinct (select m a0) #x00))")
+        gt64_lines.append("(check-sat)")
+        q_gt64 = "\n".join(gt64_lines) + "\n"
 
-        # Routing filter immediately bypasses Lee-SAT on non-pure-QF_BV logics
-        for text in (q_abv, q_ufbv, q_aufbv, q_fp):
+        # Routing: QF_ABV / QF_UFBV / QF_AUFBV activate {lee, bz(abs=16)} primary with z3 hedged at 300ms; QF_FP stays strictly on {bz, z3}
+        for text, expected_logic in ((q_abv, "QF_ABV"), (q_ufbv, "QF_UFBV"), (q_aufbv, "QF_AUFBV")):
             plan = solver.route_query(text, lee_mode="1", second_mode="auto")
-            self.assertFalse(plan["use_lee"], (text[:40], plan))
+            self.assertTrue(plan["use_lee"], (expected_logic, plan))
+            self.assertEqual(plan["primary"], ("lee", "bz"), (expected_logic, plan))
+            self.assertEqual(plan["hedges"], ("z3",), (expected_logic, plan))
+            self.assertEqual(plan["hedge_ms"], (300,), (expected_logic, plan))
+            self.assertEqual(plan["bz_abs_bv"], 16, (expected_logic, plan))
+            self.assertEqual(plan["bz_sat"], "cadical", (expected_logic, plan))
+            self.assertFalse(plan["use_fraig"], (expected_logic, plan))
+
+        plan_fp = solver.route_query(q_fp, lee_mode="1", second_mode="auto")
+        self.assertFalse(plan_fp["use_lee"], plan_fp)
+        self.assertEqual(plan_fp["order"], ("bz", "z3"), plan_fp)
+
+        # Smart fraig gating: False for small non-XOR non-bvmul queries, True for XOR-heavy / large / bvmul queries
+        self.assertFalse(solver.route_query(q_bvsmod, lee_mode="1", second_mode="auto")["use_fraig"])
+        self.assertTrue(solver.route_query(_make_large_xor_qfbv(rounds=80), lee_mode="1", second_mode="auto")["use_fraig"])
+        self.assertTrue(solver.route_query(_make_large_xor_qfbv(rounds=900), lee_mode="1", second_mode="auto")["use_fraig"])
 
         with mock.patch.dict(os.environ, {"EVIS_NO_PROOF_CACHE": "1", "EVIS_LEE_SAT": "1", "EVIS_SECOND_SOLVER": "auto"}):
             solver.close_workers()
+            # 1. Native 942ac3d support: QF_ABV, QF_UFBV, QF_AUFBV, and bvsmod solved with 2-solver verification including pare-bv-sat!
             for name, q, want in (
-                ("QF_ABV", q_abv, YES),
-                ("QF_UFBV", q_ufbv, YES),
-                ("QF_AUFBV", q_aufbv, YES),
-                ("bvsmod_fallback", q_bvsmod, YES),
+                ("QF_ABV_unsat", q_abv, YES),
+                ("QF_ABV_sat", q_abv_sat, NO),
+                ("QF_UFBV_unsat", q_ufbv, YES),
+                ("QF_UFBV_sat", q_ufbv_sat, NO),
+                ("QF_AUFBV_unsat", q_aufbv, YES),
+                ("bvsmod_unsat", q_bvsmod, YES),
+                ("bvsmod_sat", q_bvsmod_sat, NO),
+            ):
+                with self.subTest(name=name):
+                    r = solver._judge(q, 15000)
+                    self.assertEqual(tuple(r["answers"]), want, (name, r))
+                    self.assertIn("pare-bv-sat", r["solvers"], (name, r))
+                    self.assertEqual(len({_engine_family(s) for s in r["solvers"]}), 2, (name, r))
+
+            # 2. Unsupported array extensionality (= m1 m2), >64 select sites, and QF_FP cleanly bypass/fall back to {bz, z3}!
+            for name, q, want in (
+                ("QF_FP_bypass", q_fp, NO),
+                ("arr_ext_fallback", q_arr_ext, YES),
+                ("gt64_sites_fallback", q_gt64, YES),
             ):
                 with self.subTest(name=name):
                     r = solver._judge(q, 15000)
                     self.assertEqual(tuple(r["answers"]), want, (name, r))
                     self.assertNotIn("pare-bv-sat", r["solvers"], (name, r))
+                    self.assertEqual({_engine_family(s) for s in r["solvers"]}, {"bitwuzla", "z3"}, (name, r))
+
+        # 3. Lying pare-bv-sat on QF_UFBV/QF_ABV STILL triggers disagreement and fails closed!
+        with tempfile.TemporaryDirectory() as td:
+            lie_unsat = _write_stub_lee(
+                Path(td), "lee-ufbv-lie-unsat",
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    if not line.strip(): continue\n"
+                "    print(json.dumps({'ok': True, 'status': 'unsat', 'elapsed_ms': 0.1}), flush=True)\n",
+            )
+            with mock.patch.dict(os.environ, {"EVIS_NO_PROOF_CACHE": "1", "EVIS_LEE_SAT": "1", "EVIS_SECOND_SOLVER": "auto", "EVIS_PARE_BV_SAT": lie_unsat}):
+                solver.close_workers()
+                out = solver.decide([("ufbv_sat_lie", q_ufbv_sat)], jobs=1, budget_ms=10000)
+                self.assertFalse(out["proved"])
+                self.assertEqual(set(out["failed"]["ufbv_sat_lie"]), {"sat", "unsat"}, out)
 
 
 class TestLeeSatCacheFingerprintsAndLayer1(unittest.TestCase):

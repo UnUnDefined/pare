@@ -22,7 +22,6 @@ import atexit
 import concurrent.futures
 import concurrent.futures.process
 from dataclasses import dataclass, field, replace
-import functools
 from hashlib import sha256
 import importlib
 import json
@@ -31,7 +30,6 @@ from pathlib import Path
 import queue
 import re
 import select
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -389,143 +387,19 @@ def shared_cache(part: str):
     return module if config.enabled() else None
 
 
-def second_solver_mode() -> str:
-    """Configured 2nd independent solver routing mode: 'auto' (default), 'yices2', 'z3', or 'lee'."""
-    mode = (os.environ.get("EVIS_SECOND_SOLVER") or "auto").strip().lower()
-    return mode if mode in ("auto", "yices2", "z3", "lee") else "auto"
-
-
-def lee_sat_mode() -> str:
-    """Configured Lee-SAT (`pare-bv-sat`) mode: 'auto' (default), '1', or '0'."""
-    raw = (os.environ.get("EVIS_LEE_SAT") or "auto").strip().lower()
-    if raw in ("0", "off", "false", "no"):
-        return "0"
-    if raw in ("1", "on", "true", "yes"):
-        return "1"
-    return "auto"
-
-
-def bitwuzla_sat_mode() -> str:
-    """Configured Bitwuzla SAT backend mode: 'auto' (default), 'cadical', 'kissat', or 'cms'."""
-    mode = (os.environ.get("EVIS_BZ_SAT_SOLVER") or "auto").strip().lower()
-    return mode if mode in ("auto", "cadical", "kissat", "cms") else "auto"
-
-
-def yices_delegate_mode() -> str:
-    """Configured Yices2 SAT delegate override: 'auto' (default, disjoint from Bitwuzla), 'kissat', 'cadical', 'cryptominisat', or 'native'."""
-    mode = (os.environ.get("EVIS_YICES_DELEGATE") or "auto").strip().lower()
-    return mode if mode in ("auto", "kissat", "cadical", "cryptominisat", "native") else "auto"
-
-
-@functools.lru_cache(None)
-def bitwuzla_sat_backends() -> Tuple[str, ...]:
-    """SAT backends compiled into the imported Bitwuzla build."""
-    import bitwuzla
-    found = []
-    for name in ("cadical", "kissat", "cms"):
-        opts = bitwuzla.Options()
-        try:
-            opts.set(bitwuzla.Option.SAT_SOLVER, name)
-            found.append(name)
-        except Exception:
-            pass
-    return tuple(found)
-
-
-def yices2_binary() -> Optional[str]:
-    """Locate an installed `yices-smt2` binary (EVIS_YICES_BIN, PATH, or ~/.cache/evis-solvers/yices2)."""
-    env_bin = (os.environ.get("EVIS_YICES_BIN") or "").strip()
-    if env_bin:
-        p = Path(env_bin).expanduser()
-        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
-    found = shutil.which("yices-smt2")
-    if found:
-        return found
-    root = Path.home() / ".cache/evis-solvers/yices2"
-    if root.is_dir():
-        for cand in sorted(root.glob("*/bin/yices-smt2"), reverse=True):
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return str(cand)
-        direct = root / "bin/yices-smt2"
-        if direct.is_file() and os.access(direct, os.X_OK):
-            return str(direct)
-    return None
-
-
-@functools.lru_cache(16)
-def _yices2_version_for(binary_path: str) -> Optional[str]:
-    try:
-        r = subprocess.run([binary_path, "--version"], capture_output=True, text=True, timeout=5)
-        if r.returncode != 0:
-            return None
-        lines = [line.strip() for line in (r.stdout + "\n" + r.stderr).splitlines() if line.strip()]
-        ver = next((l for l in lines if l.startswith("Yices ")), None)
-        rev = next((l.split(":", 1)[1].strip()[:12] for l in lines if l.startswith("Revision:")), "")
-        return f"{ver} {rev}".strip() if ver else None
-    except Exception:
-        return None
-
-
-def yices2_version() -> Optional[str]:
-    """Exact installed Yices2 version string, or None if unavailable."""
-    binary = yices2_binary()
-    return _yices2_version_for(binary) if binary else None
-
-
-def lee_sat_binary() -> Optional[str]:
-    """Locate an installed `pare-bv-sat` binary (EVIS_PARE_BV_SAT, PATH, or ~/.cache/evis-solvers/pare-bv-sat)."""
-    env_bin = (os.environ.get("EVIS_PARE_BV_SAT") or "").strip()
-    if env_bin:
-        p = Path(env_bin).expanduser()
-        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
-    found = shutil.which("pare-bv-sat")
-    if found:
-        return found
-    root = Path.home() / ".cache/evis-solvers/pare-bv-sat"
-    if root.is_dir():
-        direct = root / "bin/pare-bv-sat"
-        if direct.is_file() and os.access(direct, os.X_OK):
-            return str(direct)
-        for cand in sorted(root.glob("*/bin/pare-bv-sat"), reverse=True):
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return str(cand)
-    return None
-
-
-@functools.lru_cache(16)
-def _lee_sat_version_for(binary_path: str, mtime_ns: int, size: int) -> Optional[str]:
-    try:
-        p = Path(binary_path)
-        h = sha256()
-        with open(p, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                h.update(chunk)
-        bin_sha = h.hexdigest()
-        rev = ""
-        ver_file = p.parent.parent / "VERSION"
-        if ver_file.is_file():
-            meta = {}
-            for line in ver_file.read_text(errors="replace").splitlines():
-                if "=" in line:
-                    k, v = line.split("=", 1)
-                    meta[k.strip()] = v.strip()
-            if meta.get("sha256") == bin_sha and meta.get("git_short"):
-                rev = meta["git_short"]
-        return f"pare-bv-sat {rev} {bin_sha[:12]}".strip() if rev else f"pare-bv-sat {bin_sha[:12]}"
-    except Exception:
-        return None
-
-
-def lee_sat_version() -> Optional[str]:
-    """Exact installed `pare-bv-sat` identity string, or None if unavailable."""
-    binary = lee_sat_binary()
-    if not binary:
-        return None
-    try:
-        st = os.stat(binary)
-    except OSError:
-        return None
-    return _lee_sat_version_for(binary, st.st_mtime_ns, st.st_size)
+from evis_cache.config import (
+    _lee_sat_version_for,
+    _yices2_version_for,
+    bitwuzla_sat_backends,
+    bitwuzla_sat_mode,
+    lee_sat_binary,
+    lee_sat_mode,
+    lee_sat_version,
+    second_solver_mode,
+    yices2_binary,
+    yices2_version,
+    yices_delegate_mode,
+)
 
 
 def classify_query(query: str) -> Dict[str, object]:
@@ -542,22 +416,42 @@ def classify_query(query: str) -> Dict[str, object]:
         or "Float64" in query
         or "RoundingMode" in query
     )
-    pure_qfbv = logic == "QF_BV" and not has_uf and not has_arr and not has_fp
+    has_quant = "(forall " in query or "(exists " in query
+    has_int_real = (
+        "LIA" in logic
+        or "NIA" in logic
+        or "LRA" in logic
+        or "NRA" in logic
+        or " Int)" in query
+        or " Real)" in query
+    )
+    pure_qfbv = logic == "QF_BV" and not has_uf and not has_arr and not has_fp and not has_quant and not has_int_real
+    lee_theory = (
+        logic in ("QF_ABV", "QF_UFBV", "QF_AUFBV")
+        and not has_fp
+        and not has_quant
+        and not has_int_real
+    )
     size = len(query)
     nxor = query.count("(bvxor ")
     nbvmul = query.count("(bvmul ")
     nite = query.count("(ite ")
+    # Smart fraig gating: fraig helps large SIMD miters (>=50KB), XOR-heavy circuits (>=32 bvxor),
+    # and multi-multiplier BV circuits (>=2 bvmul); skipping fraig speeds up small/theory queries.
+    use_fraig = nxor >= 32 or size >= 50_000 or nbvmul >= 2
     return {
         "logic": logic,
         "has_uf": has_uf,
         "has_arr": has_arr,
         "has_fp": has_fp,
         "pure_qfbv": pure_qfbv,
+        "lee_theory": lee_theory,
         "size": size,
         "nxor": nxor,
         "nbvmul": nbvmul,
         "has_bvmul": nbvmul > 0,
         "nite": nite,
+        "use_fraig": use_fraig,
     }
 
 
@@ -567,10 +461,12 @@ def route_query(query: str, *, bz_backends: Optional[Sequence[str]] = None,
                 lee_bin: Optional[str] = None, lee_mode: Optional[str] = None) -> Dict[str, object]:
     """Choose symmetric 2-of-4 adaptive quorum ordering, Bitwuzla options, and disjoint SAT backends.
 
-    Under `EVIS_SECOND_SOLVER=auto` on pure `QF_BV`, ALL available independent solvers among
-    `{pare-bv-sat, Bitwuzla, Yices2, Z3}` are symmetric peers: any 2 distinct solver families
-    form a valid quorum, and any disagreement immediately fails closed. Only the Best-2 primary
-    pair is launched at `t = 0`, with sequential 3rd and 4th solver hedging on stall or `unknown`.
+    Under `EVIS_SECOND_SOLVER=auto`:
+    - Pure `QF_BV`: symmetric 2-of-4 across `{pare-bv-sat, Bitwuzla, Yices2, Z3}`.
+    - `QF_ABV` / `QF_UFBV` / `QF_AUFBV` (excluding `QF_FP`): `pare-bv-sat 942ac3d` supports lazy CEGAR
+      Ackermannization (<=64 sites) natively, so primary pair is `{lee, bz(abs=16)}` with `z3` hedged
+      at `300 ms` or immediately on `unknown`/error (e.g., >64 sites or array extensionality).
+    - `QF_FP` / float ops: strictly `{bz, z3}` (never sent to `pare-bv-sat`).
     """
     backends = tuple(bz_backends) if bz_backends is not None else bitwuzla_sat_backends()
     ybin = yices2_binary() if yices_bin is None else (yices_bin or None)
@@ -581,11 +477,13 @@ def route_query(query: str, *, bz_backends: Optional[Sequence[str]] = None,
     lmode = lee_sat_mode() if lee_mode is None else lee_mode
     info = classify_query(query)
     pure_qfbv = bool(info["pure_qfbv"])
+    lee_theory = bool(info["lee_theory"])
     logic = str(info["logic"])
     size = int(info["size"])
     nxor = int(info["nxor"])
     nbvmul = int(info["nbvmul"])
     nite = int(info["nite"])
+    use_fraig = bool(info["use_fraig"])
 
     # 1. Bitwuzla SAT backend: CMS for huge XOR-heavy QF_BV, Kissat for pure QF_BV, CaDiCaL for UF/Array theories
     if bmode in ("cadical", "kissat", "cms"):
@@ -619,14 +517,31 @@ def route_query(query: str, *, bz_backends: Optional[Sequence[str]] = None,
         peer = "z3"
 
     # 5. Symmetric 2-of-4 Best-2 primary selection & sequential hedging
-    use_lee = bool(pure_qfbv and lbin and lmode != "0" and smode in ("auto", "lee"))
+    use_lee = bool((pure_qfbv or lee_theory) and lbin and lmode != "0" and smode in ("auto", "lee"))
     pin_second: Optional[str] = None
 
-    if not pure_qfbv:
+    if not pure_qfbv and not lee_theory:
         bucket = f"nonbv:{logic or 'other'}"
         order: Tuple[str, ...] = ("bz", "z3")
         hedge_ms: Tuple[int, ...] = ()
         quorum_mode = "non_qfbv"
+    elif lee_theory:
+        if smode in ("z3", "yices2") or not use_lee:
+            bucket = f"nonbv:{logic}"
+            order = ("bz", "z3")
+            hedge_ms = ()
+            quorum_mode = "pin_z3" if smode == "z3" else "non_qfbv"
+        elif smode == "lee":
+            bucket = f"pin_lee:{logic}"
+            order = ("bz", "lee", "z3")
+            hedge_ms = ()
+            pin_second = "lee"
+            quorum_mode = "pin_lee"
+        else:
+            bucket = f"theory:{logic}"
+            order = ("lee", "bz", "z3")
+            hedge_ms = (300,)
+            quorum_mode = "symmetric_2of3"
     elif smode == "z3":
         bucket = "pin_z3"
         order = ("bz", "z3")
@@ -714,8 +629,10 @@ def route_query(query: str, *, bz_backends: Optional[Sequence[str]] = None,
         "peer": peer,
         "yices_delegate": yices_delegate,
         "pure_qfbv": pure_qfbv,
+        "lee_theory": lee_theory,
         "logic": logic,
         "use_lee": use_lee,
+        "use_fraig": use_fraig,
         "lee_hedge_ms": lee_hedge_ms,
         "quorum_mode": quorum_mode,
         "bucket": bucket,
@@ -739,7 +656,8 @@ def solver_versions() -> str:
     if mode not in ("z3", "lee"):
         yv = yices2_version()
         if yv:
-            parts.append(f"yices2({mode}) {yv}")
+            dmode = yices_delegate_mode()
+            parts.append(f"yices2({mode}/{dmode}) {yv}" if dmode != "auto" else f"yices2({mode}) {yv}")
     lmode = lee_sat_mode()
     if lmode != "0" and mode in ("auto", "lee"):
         lv = lee_sat_version()
@@ -1409,13 +1327,13 @@ class _LeeProc:
             self.buf = bytearray()
 
     @staticmethod
-    def frame(query, budget_ms, want_model):
+    def frame(query, budget_ms, want_model, use_fraig=True):
         return (json.dumps({
             "cmd": "solve_smt2",
             "smt2": query,
             "timeout_ms": max(1, int(budget_ms)),
             "produce_model": bool(want_model),
-            "fraig": True,
+            "fraig": bool(use_fraig),
             "emit_cuts": False,
             "max_threads": 1,
         }, separators=(",", ":")) + "\n").encode("utf-8")
@@ -1445,13 +1363,13 @@ class _LeeProc:
             "solver": "pare-bv-sat",
         }
 
-    def ask_one(self, query, budget_ms, want_model, deadline):
+    def ask_one(self, query, budget_ms, want_model, deadline, use_fraig=True):
         t0 = time.monotonic()
         try:
             self.ensure()
         except Exception as why:
             return {"ans": "unknown", "ms": 0.0, "model": None, "peak": 0, "solver": "pare-bv-sat", "lee_error": str(why)}
-        payload = memoryview(self.frame(query, budget_ms, want_model))
+        payload = memoryview(self.frame(query, budget_ms, want_model, use_fraig=use_fraig))
         sent = 0
         in_fd, out_fd, err_fd = self.proc.stdin.fileno(), self.proc.stdout.fileno(), self.proc.stderr.fileno()
         poll = select.poll()
@@ -1975,7 +1893,7 @@ def _ask_slot_sync(slot, query, budget_ms, want_model, plan, deadline):
     if slot == "lee":
         if lee_sub is None:
             return {"ans": "unknown", "ms": 0.0, "model": None, "peak": 0, "solver": "pare-bv-sat"}
-        return lee_sub.ask_one(query, budget_ms, want_model, deadline)
+        return lee_sub.ask_one(query, budget_ms, want_model, deadline, use_fraig=bool(plan.get("use_fraig", True)))
     if slot == "yices":
         if not yices_bin:
             return {"ans": "unknown", "ms": 0.0, "model": None, "peak": 0, "solver": f"yices2:{plan['yices_delegate']}"}
@@ -2085,7 +2003,7 @@ def _run_quorum(query, budget, plan):
                 except Exception as why:
                     done["lee"] = {"ans": "unknown", "ms": 0.0, "model": None, "peak": 0, "solver": "pare-bv-sat", "lee_error": str(why)}
                     return
-                pay = memoryview(lee_sub.frame(query, rem, True))
+                pay = memoryview(lee_sub.frame(query, rem, True, use_fraig=bool(plan.get("use_fraig", True))))
                 in_fd, out_fd, err_fd = lee_sub.proc.stdin.fileno(), lee_sub.proc.stdout.fileno(), lee_sub.proc.stderr.fileno()
                 poll.register(in_fd, select.POLLOUT)
                 poll.register(out_fd, select.POLLIN)
@@ -2252,7 +2170,7 @@ def _run_quorum(query, budget, plan):
                         look = alt.ask_one(q_model, look_budget, False, dl)
                     elif ver == "lee" and lee_bin:
                         alt = _LeeProc(lee_bin)
-                        look = alt.ask_one(q_model, look_budget, False, dl)
+                        look = alt.ask_one(q_model, look_budget, False, dl, use_fraig=False)
                     else:
                         continue
                     if look.get("ans") == "sat":
@@ -2490,7 +2408,9 @@ def run_explore(query, budget, prefer):
         slot = "z3"
     elif pref in ("yices", "yices2") and plan["pure_qfbv"] and yices_bin:
         slot = "yices"
-    elif pref in ("auto", "lee") and plan["pure_qfbv"] and lee_sub is not None and (pref == "lee" or plan["use_lee"]):
+    elif pref in ("auto", "lee") and lee_sub is not None and (
+        (pref == "lee" and plan["use_lee"]) or (pref == "auto" and plan["pure_qfbv"] and plan["use_lee"])
+    ):
         slot = "lee"
     else:
         slot = "bz"
@@ -2686,6 +2606,7 @@ class _Worker:
             self.process.kill()
             self.process.wait()
         else:
+            self.process._child_created = False
             self.process.returncode = 0
 
 
@@ -3007,6 +2928,7 @@ def _fingerprint(config) -> str:
         lv = lee_sat_version()
         if lv:
             opts["pare_bv_sat"] = f"{lmode}:{lv}"
+            opts["lee_theories"] = "abv_ufbv_aufbv"
             has_l = True
     if smode == "auto":
         opts["quorum"] = f"2of{2 + int(has_y) + int(has_l)}_sym"
